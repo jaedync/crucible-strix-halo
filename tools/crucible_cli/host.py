@@ -2,8 +2,10 @@
 import errno
 import grp
 import os
+import re
 import shutil
 import socket
+import stat
 import sys
 import time
 from dataclasses import dataclass, field
@@ -22,6 +24,17 @@ def _disk_free(path):
     while not p.exists() and p != p.parent:
         p = p.parent
     return shutil.disk_usage(p).free
+
+
+def _local_mount(proc, device):
+    """Match the kernel device number, not a mount name or a prefix of the proposed path."""
+    with (proc / "self/mountinfo").open(errors="surrogateescape") as mounts:
+        for line in mounts:
+            fields = line.split()
+            if len(fields) >= 10 and fields[2] == device:
+                return (fields[-4] == "-" and fields[-3] in ("ext4", "xfs", "btrfs", "f2fs")
+                        and fields[-2].startswith("/dev/"))
+    return False
 
 
 def _fs_usage(path):
@@ -136,6 +149,7 @@ class Host:
     platform: str = sys.platform
     which: Callable[[str], Any] = shutil.which
     disk_free: Callable[[Path], int] = _disk_free
+    path_stat: Callable[[Path], os.stat_result] = os.stat
     fs_usage: Callable[[Path], Any] = None  # _fs_usage (set in real()); fake hosts keep None unless provided
     port_free: Callable[[str, int], bool] = _port_free
     disk_measure: Callable[[Path, int], Any] = None  # diskmeasure.measure (set in real()); tests give a fake
@@ -151,6 +165,38 @@ class Host:
     out: Callable[[str], None] = print
     is_tty: bool = False
     tty_prompt: Any = None  # asks on /dev/tty when stdin is a pipe; None when the run has no terminal at all
+
+    def is_local_ssd(self, folder):
+        """Recommend a disk cache only on a known local, non-rotating drive. Never create the folder to check it."""
+        if self.platform != "linux":
+            return False
+        try:
+            while True:
+                try:
+                    st = self.path_stat(folder)
+                    break
+                except FileNotFoundError:
+                    if folder == folder.parent or folder.is_symlink():
+                        return False
+                    folder = folder.parent
+            device = f"{os.major(st.st_dev)}:{os.minor(st.st_dev)}"
+            if not stat.S_ISDIR(st.st_mode) or not _local_mount(self.proc, device):
+                return False
+            drive = (self.sysfs / "dev/block" / device).resolve(strict=True)
+            if (drive / "partition").is_file():
+                drive = drive.parent  # partitions share the queue of the whole disk
+            # Virtual and network devices can also report rotational=0. Require a physical PCIe NVMe or SATA path.
+            parts = drive.relative_to(self.sysfs / "devices").parts
+            if not parts or not parts[0].startswith("pci"):
+                return False
+            nvme = re.fullmatch(r"nvme\d+n\d+", drive.name) and drive.parent.parent.name == "nvme"
+            sata = re.fullmatch(r"sd[a-z]+", drive.name) and any(re.fullmatch(r"ata\d+", p) for p in parts)
+            block = self.sysfs / "block" / drive.name
+            if not (nvme or sata) or not block.samefile(drive):
+                return False
+            return (block / "queue/rotational").read_bytes().strip() == b"0"
+        except (OSError, ValueError, RuntimeError):  # unavailable mount or sysfs data, including broken links
+            return False
 
     @classmethod
     def real(cls):

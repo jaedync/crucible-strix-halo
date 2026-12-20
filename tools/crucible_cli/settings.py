@@ -53,6 +53,7 @@ class Settings:
     memory: object = None      # the machine.Fit of this machine (not saved); None: the measured 128 GB values
     state_off_yarn: bool = False  # a saved or default state folder that a YaRN context turned off (not saved; issue 17)
     no_state_dir: bool = False    # no state folder: --no-state-dir, or "none" to the folder question
+    state_off_ssd: bool = False   # setup could not confirm a local SSD for the proposed folder (not saved)
 
     def __post_init__(self):
         self.repo = Path(self.repo)
@@ -236,6 +237,10 @@ def build(repo, host, **kw):
         if not no_state and explicit_state:
             raise ValueError(STATE_DIR_YARN_REFUSAL)
         s.state_off_yarn = s.state_dir is not None
+        s.state_dir = None
+    elif state_dir is UNSET and s.state_dir is not None and not host.is_local_ssd(s.state_dir):
+        # Only the proposed folder needs a local SSD. Keep explicit and saved paths.
+        s.state_off_ssd = True
         s.state_dir = None
     return s
 

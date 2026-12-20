@@ -13,6 +13,7 @@ inline constexpr int kServePrefillAuto = -1, kServeMaxPrefillRows = 4096;
 // The host's memory (the test host: 128 GiB), not a fit: batch startup admission checks the cache budget against free
 // memory, and serial serve keeps the 8 GiB host reserve at each save.
 inline constexpr int kServeMaxCacheMib = 131072;
+inline constexpr int kLegacyCacheMib = 2048;
 // The MemAvailable that each conversation cache save keeps free (--host-reserve-mib). The engine's own startup
 // admission keeps a separate, smaller reserve.
 inline constexpr int kServeHostReserveMib = 8192, kServeMinHostReserveMib = 1024;
@@ -22,7 +23,7 @@ inline void CheckHostReserve(int mib) {
 }
 struct ServeSettings {
   int ctx = 32768;
-  int cache_mib = 0, prefill_rows = kServePrefillAuto;
+  int cache_mib = kLegacyCacheMib, prefill_rows = kServePrefillAuto;
   int host_reserve_mib = kServeHostReserveMib;
   DecodePolicy policy;
   bool exact_retry = false;

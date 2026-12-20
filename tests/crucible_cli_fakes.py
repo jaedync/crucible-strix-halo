@@ -5,6 +5,7 @@ import os
 import shutil
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
@@ -183,6 +184,25 @@ SHELL_CGROUP = "0::/user.slice/user-1000.slice/app.slice/app-term-1234.scope\n"
 TIMER_CGROUP = "0::/user.slice/user-1000.slice/app.slice/crucible-update.service\n"
 
 
+def state_disk(host, disk="pci0000:00/0000:01:00.0/nvme/nvme0/nvme0n1", partition="nvme0n1p2", *,
+               device=(259, 2), fs="ext4", rotational="0"):
+    """Map each existing folder to a synthetic Linux device. Keep real errors for absent folders."""
+    host.path_stat = lambda path: SimpleNamespace(st_mode=path.stat().st_mode, st_dev=os.makedev(*device))
+    number = f"{device[0]}:{device[1]}"
+    drive = host.sysfs / "devices" / disk
+    volume = drive / partition
+    volume.mkdir(parents=True, exist_ok=True)
+    if partition:
+        (volume / "partition").write_text("2\n")
+    for link, target in ((host.sysfs / "dev/block" / number, volume), (host.sysfs / "block" / drive.name, drive)):
+        link.parent.mkdir(parents=True, exist_ok=True)
+        link.unlink(missing_ok=True)
+        link.symlink_to(target)
+    (drive / "queue").mkdir(exist_ok=True)
+    (drive / "queue/rotational").write_text(rotational + "\n")
+    (host.proc / "self/mountinfo").write_text(f"25 1 {number} / / rw - {fs} /dev/{volume.name} rw\n")
+
+
 def make_machine(tmp, *, gtt=GTT_OK, gtt_used=2_000_000, vram_used=600_000_000, version="10.2.0", rocm=True,
                  hipcc=True, mem_total_kb=130_000_000, cmdline="root=/dev/nvme0n1p2 rw", py=(3, 14, 0),
                  free=2_000_000_000_000, busy_ports=(), deny=(), tools=("make", "g++", "git", "sudo"),
@@ -231,7 +251,7 @@ def make_machine(tmp, *, gtt=GTT_OK, gtt_used=2_000_000, vram_used=600_000_000, 
     home.mkdir(exist_ok=True)
     bins = {t: f"/usr/bin/{t}" for t in tools}
     denied = {str(m / d) for d in deny}
-    return hostmod.Host(
+    host = hostmod.Host(
         proc=m / "proc", sysfs=m / "sys", dev=m / "dev", rocm=r, etc=m / "etc", run_dir=m / "run", boot_dirs=(m / "boot", m / "efi"), home=home, env={"HOME": str(home), **(env or {})},
         py_version=py, platform=platform, which=lambda n: bins.get(n),
         disk_free=lambda p: free, port_free=lambda h, p: p not in busy_ports, port_in_use=lambda h, p: p in busy_ports,
@@ -239,6 +259,8 @@ def make_machine(tmp, *, gtt=GTT_OK, gtt_used=2_000_000, vram_used=600_000_000, 
         disk_measure=lambda p, n: {"write_mbps": 3000, "read_mbps": 5000, "bytes": n},
         runner=None, http=None, prompt=NoPrompt(), clock=lambda: 1000.0, sleep=lambda s: None, out=lambda s: None,
         is_tty=False)
+    state_disk(host)
+    return host
 
 
 def wire(tmp, runner=None, http=None, prompt=None, **machine):

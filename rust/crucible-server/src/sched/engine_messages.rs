@@ -8,7 +8,7 @@ pub const PREFIXES: [&str; 3] =
     ["duplicate request field: ", "MTP cache allocation failed: ", "MTP cache initialization failed: "];
 
 /// server/engine_messages.py: KNOWN
-pub const KNOWN: [&str; 362] = [
+pub const KNOWN: [&str; 364] = [
     "--dflash is only supported on Qwen4 GPU builds",
     "--kv-idle-shrink-seconds must be finite and nonnegative",
     "--kv-min-segments must be in [0,256]",
@@ -90,7 +90,7 @@ pub const KNOWN: [&str; 362] = [
     "batch token list has an empty field",
     "batch worker state is uncertain; restart the worker",
     "batched --dflash requires a single target pass",
-    "cache-idle-minutes must be in [1,10080]",
+    "cache-idle-minutes must be in [0,10080]",
     "cache-probation must be 0 or 1",
     "cache_control must be auto, bypass, or refresh",
     "cache_prefix_tokens must be inside the prompt",
@@ -303,8 +303,10 @@ pub const KNOWN: [&str; 362] = [
     "state-disk-gib, state-disk-write-gib-per-day and state-disk-write-delay-ms need --state-dir",
     "state-disk-ladder must be 0 or 1",
     "state-disk-ladder needs --state-dir",
+    "state-disk-max-temp-c must be a non-negative integer",
+    "state-disk-max-temp-c needs --state-dir",
     "state-disk-write-delay-ms must be in [0,60000]",
-    "state-disk-write-gib-per-day must be in [0,65536]",
+    "state-disk-write-gib-per-day must be in [0,65536] or unlimited",
     "static layout byte count overflow",
     "static layout geometry is invalid",
     "static layout is empty",
@@ -426,7 +428,7 @@ mod tests {
 
     #[test]
     fn test_known_messages_are_sorted() {
-        assert_eq!(KNOWN.len(), 362);
+        assert_eq!(KNOWN.len(), 364);
         assert!(KNOWN.windows(2).all(|w| w[0] < w[1]), "sorted for the binary search");
     }
 

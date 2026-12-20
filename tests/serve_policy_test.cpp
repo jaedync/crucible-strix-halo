@@ -17,7 +17,8 @@ static void Rejected(std::initializer_list<const char*> args) {
 
 int main() {
   const auto defaults = Settings({});
-  assert(defaults.ctx == 32768 && defaults.cache_mib == 0 && defaults.prefill_rows == kServePrefillAuto);
+  assert(defaults.ctx == 32768 && defaults.cache_mib == 2048 && defaults.prefill_rows == kServePrefillAuto);
+  assert(Settings({"--conversation-cache-mib", "0"}).cache_mib == 0);
   const auto cached = Settings({"--conversation-cache-mib", "1024", "--prefill", "24", "--mtp-prefix", "8"});
   assert(cached.cache_mib == 1024 && cached.prefill_rows == 24 && cached.policy.mtp_prefix == 8);
   assert(Settings({"--conversation-cache-mib", "28672"}).cache_mib == 28672);

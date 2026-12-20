@@ -12,6 +12,9 @@ Crucible keeps the attention state of each conversation, so a later turn pays on
 
 ## Pauses between turns
 
+The host cache uses pressure and capacity limits by default (`--cache-idle-minutes 0`).
+Set a positive value to make idle sessions eligible for eviction after that many minutes.
+
 With normal memory headroom, idle contraction keeps cached prefixes in RAM, even without `--state-dir`.
 The paged KV pool can release unused capacity after 45 seconds.
 Use `--kv-idle-shrink-seconds 0` to disable idle contraction.
@@ -86,17 +89,21 @@ States with equal blocks share the block files, so the disk gets fewer bytes tha
 
 ## SSD wear
 
-- A guard limits the state writes to 300 GiB (322 GB) in one local calendar day
+- By default, a guard limits the state writes to 300 GiB (322 GB) in one local calendar day
   (server option `--state-disk-write-gib-per-day`, 0 to 65536, default 300). The paged pool uses `kv_pages_v1/write-ledger`.
   The legacy cache uses `write-ledger` in the state folder. Both files preserve the count across restarts. Above the limit every state write is refused, also at a stop.
   A refused state costs one cold prompt later. `0` makes the folder read only.
-- The largest possible wear is 300 GiB x 365 = 118 TB a year. Compare it with the rating of your SSD (TBW divided by
+- `--state-disk-write-gib-per-day unlimited` removes the daily write limit. The server prints a warning at startup.
+  Disk capacity and queue limits still apply. The server continues to count writes.
+- `--state-disk-max-temp-c N` pauses writes at N °C. Reads continue. The default is 0 (off).
+- The default write limit is 300 GiB x 365 = 118 TB a year. Compare it with the rating of your SSD (TBW divided by
   the warranty years). A 2 TB drive rated 1,200 TBW over 5 years allows 240 TB a year: the limit is 49% of it.
   For a drive rated 600 TBW, lower the limit (for example to 100).
 - The guard counts one state folder. Two servers with two folders have two budgets.
 
 ## Where the state folder can be
 
+`serve` uses memory only unless you specify `--state-dir`. Setup suggests a folder only on a confirmed local SSD.
 The state folder can be on any disk, also outside your home folder (for example a second, faster SSD).
 Set it with `./crucible setup --state-dir DIR`, or start the server with `--state-dir DIR`.
 The engine, setup, doctor and uninstall use the same rule:

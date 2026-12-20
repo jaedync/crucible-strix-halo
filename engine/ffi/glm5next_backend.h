@@ -1473,7 +1473,7 @@ class Glm5NextHostServe final : public ServeBackend {
       } else if (a == "--cache-probation") {
         sc.cache_probation = ParseStrictIntArg(need_val("--cache-probation"), 0, 1, "--cache-probation");
       } else if (a == "--cache-idle-minutes") {
-        sc.cache_idle_minutes = ParseStrictIntArg(need_val("--cache-idle-minutes"), 1, 10080, "--cache-idle-minutes");
+        sc.cache_idle_minutes = ParseStrictIntArg(need_val("--cache-idle-minutes"), 0, 10080, "--cache-idle-minutes");
       } else if (a == "--kv-idle-shrink-seconds") {
         sc.kv_idle_shrink_seconds = ParseKvIdleShrinkSeconds(need_val(a.c_str()));
       } else if (a == "--kv-min-segments") {
@@ -1481,8 +1481,9 @@ class Glm5NextHostServe final : public ServeBackend {
       } else if (a == "--state-disk-gib") {
         sc.state_disk_gib = ParseStrictIntArg(need_val("--state-disk-gib"), 1, 65536, "--state-disk-gib");
       } else if (a == "--state-disk-write-gib-per-day") {
-        sc.state_disk_write_gib_per_day =
-            ParseStrictIntArg(need_val("--state-disk-write-gib-per-day"), 0, 65536, "--state-disk-write-gib-per-day");
+        sc.state_disk_write_gib_per_day = ParseServeDiskLimit(ParseDailyWriteGiB, need_val(a.c_str()));
+      } else if (a == "--state-disk-max-temp-c") {
+        sc.state_disk_max_temp_c = ParseServeDiskLimit(ParseDiskMaxTemp, need_val(a.c_str()));
       } else if (a == "--state-disk-write-delay-ms") {
         sc.state_disk_write_delay_ms =
             ParseStrictIntArg(need_val("--state-disk-write-delay-ms"), 0, 60000, "--state-disk-write-delay-ms");

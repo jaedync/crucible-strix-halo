@@ -98,7 +98,7 @@ class DockerRunMatchesServiceTest(unittest.TestCase):
 
 
 class ConversationCacheNoticeTest(unittest.TestCase):
-    def test_off_cache_gets_one_line_that_names_the_flag_and_the_service_value(self):
+    def test_off_cache_notice_names_the_flag_and_the_legacy_default(self):
         run_rs = (ROOT / "rust/crucible-server/src/cli/run.rs").read_text()
         self.assertIn("pub fn conversation_cache_notice(", run_rs)
         self.assertIn("--conversation-cache-mib {CONVERSATION_CACHE_MIB_DEFAULT}", run_rs)
@@ -107,16 +107,18 @@ class ConversationCacheNoticeTest(unittest.TestCase):
 
 
 class RawServerDefaultsTest(unittest.TestCase):
-    """crucible serve with no flags starts with the context and cache of ./crucible start."""
+    """The measured service passes an explicit cache budget instead of the legacy fallback."""
 
-    def test_the_server_defaults_are_the_measured_values(self):
+    def test_the_server_and_engine_agree_on_the_legacy_cache(self):
         run_rs = (ROOT / "rust/crucible-server/src/cli/run.rs").read_text()
         ctx = int(re.search(r"pub const CTX_DEFAULT:\s*i64\s*=\s*(\d+);", run_rs)[1])
         cache = int(re.search(r"pub const CONVERSATION_CACHE_MIB_DEFAULT:\s*i64\s*=\s*(\d+);", run_rs)[1])
         reserve = int(re.search(r"pub const HOST_RESERVE_MIB_DEFAULT:\s*i64\s*=\s*(\d+);", run_rs)[1])
         self.assertEqual(str(ctx), measured.SERVER_FLAGS["--ctx"])
         self.assertEqual(ctx, measured.PLAIN_CTX)  # the highest context without YaRN
-        self.assertEqual(str(cache), measured.SERVER_FLAGS["--conversation-cache-mib"])
+        settings = (ROOT / "engine/serve/serve_settings.h").read_text()
+        self.assertEqual(cache, 2048)
+        self.assertEqual(int(re.search(r"kLegacyCacheMib\s*=\s*(\d+);", settings)[1]), cache)
         self.assertEqual(str(reserve), measured.SERVER_FLAGS["--host-reserve-mib"])
 
     def test_the_service_still_passes_every_value(self):

@@ -96,6 +96,8 @@ int main() {
   assert(parse({"--streams","1","--prefill","0"}).prefill_rows==0);
   assert(parse({"--streams","1","--prefill","-1"}).prefill_rows==kServePrefillAuto);
   assert(parse({"--streams","2"}).cache_mib==0);
+  assert(parse({"--streams","2","--short-streams","1","--short-ctx","8192"}).cache_mib==2048);
+  assert(parse({"--streams","2","--short-streams","1","--short-ctx","8192","--conversation-cache-mib","0"}).cache_mib==0);
   assert(parse({"--streams","2","--conversation-cache-mib","4096"}).cache_mib==4096);
   const auto classed=parse({"--streams","8","--ctx","131072","--short-streams","5","--short-ctx","32768"});
   assert(classed.short_streams==5 && classed.short_ctx==32768);
@@ -158,9 +160,10 @@ int main() {
   }
   // Cache probation (batch_conversation_cache.h): on unless turned off.
   assert(parse({"--streams","4"}).cache_probation && !parse({"--streams","4","--cache-probation","0"}).cache_probation);
-  assert(parse({"--streams","4"}).cache_idle_minutes==30 &&
+  assert(parse({"--streams","4"}).cache_idle_minutes==0 &&
+         parse({"--streams","4","--cache-idle-minutes","0"}).cache_idle_minutes==0 &&
          parse({"--streams","4","--cache-idle-minutes","5"}).cache_idle_minutes==5);
-  for (const char* bad : {"0","10081","x"}) {
+  for (const char* bad : {"-1","10081","x"}) {
     bool threw=false;
     try { parse({"--streams","4","--cache-idle-minutes",bad}); } catch (const std::exception&) { threw=true; }
     assert(threw);
@@ -169,6 +172,11 @@ int main() {
   assert(parse({"--streams","4"}).state_dir.empty());
   const auto disk=parse({"--streams","4","--conversation-cache-mib","64","--session-replay","1",
                          "--state-dir","/home/u/.cache/crucible/states","--state-disk-gib","200"});
+  assert(parse({"--streams","4","--conversation-cache-mib","64","--session-replay","1","--state-dir","/x",
+                "--state-disk-write-gib-per-day","UnLiMiTeD","--state-disk-max-temp-c","75"}).state_write_gib_per_day==-1);
+  assert(disk.state_disk_max_temp_c==0);
+  assert(parse({"--streams","4","--conversation-cache-mib","64","--session-replay","1","--state-dir","/x",
+                "--state-disk-max-temp-c","75"}).state_disk_max_temp_c==75);
   assert(disk.state_dir=="/home/u/.cache/crucible/states" && disk.state_disk_gib==200 && disk.state_write_gib_per_day==300);
   assert(parse({"--streams","4","--conversation-cache-mib","64","--session-replay","1","--state-dir","/x",
                 "--state-disk-write-gib-per-day","0"}).state_write_gib_per_day==0);
@@ -190,6 +198,11 @@ int main() {
                 "--state-disk-fork","1"}).state_disk_fork);
   for (const auto& args:std::vector<std::vector<std::string_view>>{
       {"--streams","4","--state-dir","/x"},
+      {"--streams","4","--state-disk-max-temp-c","75"},
+      {"--streams","4","--conversation-cache-mib","64","--session-replay","1","--state-dir","/x",
+       "--state-disk-max-temp-c","-1"},
+      {"--streams","4","--conversation-cache-mib","64","--session-replay","1","--state-dir","/x",
+       "--state-disk-write-gib-per-day","unlimited!"},
       {"--streams","4","--conversation-cache-mib","64","--state-dir","/x"},
       {"--streams","4","--conversation-cache-mib","64","--session-replay","1","--state-dir","x"},
       {"--streams","4","--conversation-cache-mib","64","--session-replay","1","--state-dir",""},
@@ -223,7 +236,7 @@ int main() {
       {"--streams","2","--short-streams","2","--short-ctx","64"},{"--streams","2","--short-streams","1"},
       {"--streams","2","--short-streams","1","--short-ctx","32768"},{"--streams","2","--short-ctx","64"},
       {"--streams","2","--short-streams","-1","--short-ctx","64"},{"--streams","2","--short-streams","1","--short-ctx","0"},
-      {"--streams","2","--session-replay","1"},{"--streams","2","--conversation-cache-mib","64","--session-replay","2"}}) {
+      {"--streams","2","--short-streams","1","--short-ctx","8192","--conversation-cache-mib","0","--session-replay","1"},{"--streams","2","--conversation-cache-mib","64","--session-replay","2"}}) {
     bool rejected=false;try {ParseBatchedServeSettings(args);}catch(const std::exception&){rejected=true;}assert(rejected);
   }
 }

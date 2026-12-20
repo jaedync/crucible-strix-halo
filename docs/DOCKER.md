@@ -128,9 +128,8 @@ docker run --rm --name crucible \
   that `./crucible start` sets. The service also sets `--default-thinking on` and a state folder; add them if you want them.
   `--clamp-max-tokens` is on by default (`--no-clamp-max-tokens` turns it off).
 - The line is the layout of the speed table: the 4.05 pack, 4 sessions of 262,144 tokens, images on. For less memory, lower `--streams` or `--ctx` and keep the other words.
-- Without `--ctx` and `--conversation-cache-mib`, the server uses the values of this line: a context of 262,144 tokens and a
-  9,700 MiB conversation cache with `--host-reserve-mib 11264`. With `--conversation-cache-mib 0`, the server keeps no
-  conversation state and prefills the whole conversation again on every follow-up turn. It prints a notice at start in that case.
+- The example explicitly sets a 9,700 MiB cache budget. Qwen4 and Flash-Next normally share prefixes in the paged KV pool.
+  Their separate host cache defaults to 0 MiB, or 2,048 MiB with serial execution, fixed short slots or a loop adapter.
 - `CRUCIBLE_DRAFT_HEAD` and `CRUCIBLE_DRAFT_CHAIN` change the drafts only. The verify pass checks every draft, so the tokens do not change.
 - `CRUCIBLE_TWIN=1` (it needs `CRUCIBLE_EXACT_RESUME=1`): when several sessions send the same new prompt, one session prefills it
   and the others copy its state. Each session gets the tokens of the prompt alone.
@@ -246,5 +245,5 @@ docker run --rm --name crucible \
 
 ## Updates
 
-The container image sets `CRUCIBLE_NO_UPDATE_CHECK=1` and `CRUCIBLE_CONTAINER_OPEN_BIND=1` to disable the unified server's automatic startup update checks.
+The image sets `CRUCIBLE_NO_UPDATE_CHECK=1` and `CRUCIBLE_CONTAINER_OPEN_BIND=1`. Both settings suppress startup release checks.
 For a new release, pull the new GHCR tag or build the image again with a new `CRUCIBLE_VERSION`. Host `./crucible update` does not apply inside a container image.

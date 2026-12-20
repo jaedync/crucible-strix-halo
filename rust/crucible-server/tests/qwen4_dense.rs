@@ -363,7 +363,7 @@ fn qwen4_dense_uma_fit_zero_config_and_plugin_routing_end_to_end() {
     assert_eq!(rec96.streams, 4);
     assert_eq!(rec96.ctx, 262_144);
     assert_eq!(rec96.short_streams, 0);
-    assert_eq!(rec96.conversation_cache_mib, 4096);
+    assert_eq!(rec96.conversation_cache_mib, 0);
 
     // Regression (R1 H2): 40-layer 27B dense with default CRUCIBLE_COMPACT_STATE=0 must NOT overcommit 96G (54 GiB BF16)
     // or 128G (78 GiB) hosts, and must charge +2.50 GiB/slot vs compact_state=true plus MTP cache when mtp.* exists.

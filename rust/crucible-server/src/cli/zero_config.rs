@@ -26,12 +26,10 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-/// Minimum free space on the SSD state-dir mount required to auto-enable SSD KV spillover (48 GiB).
+/// Minimum free space on the SSD state-dir mount for the setup suggestion (48 GiB).
 pub const AUTO_STATE_DIR_MIN_FREE_BYTES: u64 = 48u64 << 30;
-/// Maximum automatic SSD KV spillover cap (64 GiB).
+/// Maximum suggested SSD KV spillover cap (64 GiB).
 pub const AUTO_STATE_DIR_MAX_CAP_GIB: u64 = 64;
-/// Default SSD wear guard applied alongside auto-enabled `--state-dir` (300 GiB/day).
-pub const AUTO_STATE_DIR_WRITE_GIB_PER_DAY: i64 = 300;
 
 /// Zero-argument flags derived directly from `cli::options::parser(...)` (so `scan_serve_argv` can never drift from
 /// `cli::run`'s real argparse table) plus the `crucible`-only pre-flight flags.
@@ -56,7 +54,7 @@ pub struct PreFlightFlags {
     pub offline: bool,
     pub no_auto_fit: bool,
     pub no_auto_mtp: bool,
-    pub no_state_dir: bool,
+    pub update_check: bool,
     pub no_update_check: bool,
     pub systemd: bool,
     pub help_or_version: bool,
@@ -138,10 +136,10 @@ pub fn scan_serve_argv(argv: &[String]) -> (Vec<String>, Option<usize>, PreFligh
                     continue;
                 }
                 "--no-state-dir" => {
-                    flags.no_state_dir = true;
                     i += 1;
                     continue;
                 }
+                "--update-check" if inline.is_none() => flags.update_check = true,
                 "--no-update-check" => flags.no_update_check = true,
                 "--systemd" => flags.systemd = true,
                 n if is_help_or_version_flag(n) => flags.help_or_version = true,
@@ -206,14 +204,14 @@ pub fn should_auto_ple_host(checkpoint: &Path, existing_ple_env: Option<&str>) -
     formats::is_qwen4_moe(checkpoint) && super::uma_fit::has_ple_sidecar(checkpoint)
 }
 
-/// Probed filesystem info for automatic SSD KV cache spillover (`--state-dir`).
+/// Probed filesystem info for the optional SSD cache (`--state-dir`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StateDirProbe {
     pub path: PathBuf,
     pub free_bytes: u64,
 }
 
-/// Default auto-managed SSD KV spillover directory (`$XDG_CACHE_HOME/crucible/states` or `$HOME/.cache/crucible/states`).
+/// Suggested SSD KV spillover directory (`$XDG_CACHE_HOME/crucible/states` or `$HOME/.cache/crucible/states`).
 pub fn default_auto_state_dir() -> Option<PathBuf> {
     if let Ok(xdg) = std::env::var("XDG_CACHE_HOME") {
         let p = PathBuf::from(&xdg);
@@ -296,12 +294,41 @@ fn state_dir_has_no_foreign_files(path: &Path, my_uid: u32) -> Result<(), String
     Ok(())
 }
 
+// A local filesystem and its actual block device must both be identifiable.
+fn local_ssd(sys: &Path, dev: libc::dev_t, fs_type: i64) -> bool {
+    if !matches!(fs_type, 0xef53 | 0x5846_5342 | 0xf2f5_2010 | 0x9123_683e) {
+        return false; // ext, XFS, F2FS or Btrfs only
+    }
+    let id = format!("{}:{}", libc::major(dev), libc::minor(dev));
+    let Ok(mut disk) = sys.join("dev/block").join(id).canonicalize() else { return false };
+    if disk.join("partition").exists() {
+        disk.pop();
+    }
+    let Ok(relative) = disk.strip_prefix(sys.join("devices")) else { return false };
+    let Some(first) = relative.iter().next() else { return false };
+    let Some(name) = disk.file_name().and_then(|n| n.to_str()) else { return false };
+    // Device-mapper, virtio and network volumes can report zero without a local SSD.
+    let nvme = name.starts_with("nvme") && disk.ancestors().nth(2).and_then(Path::file_name) == Some("nvme".as_ref());
+    let sata = name.starts_with("sd") && relative.iter().any(|p| {
+        p.to_str().and_then(|s| s.strip_prefix("ata")).is_some_and(|n| n.parse::<u32>().is_ok())
+    });
+    let block = sys.join("block").join(name);
+    if !first.as_bytes().starts_with(b"pci") || !(nvme || sata) || !block.canonicalize().is_ok_and(|p| p == disk) {
+        return false;
+    }
+    std::fs::read_to_string(block.join("queue/rotational")).is_ok_and(|v| v.trim() == "0")
+}
+
+fn suggest_state_dir(family: &str, rope: Option<&str>) -> bool {
+    matches!(family, "qwen4" | "flashnext" | "nemochonk" | "glm5next" | "deepseekv41") && !is_rope_non_plain(rope)
+}
+
 fn is_rope_non_plain(rope_env: Option<&str>) -> bool {
     rope_env.map(str::trim).is_some_and(|v| !v.is_empty() && !v.eq_ignore_ascii_case("plain"))
 }
 
 /// Inspect `path` against `engine/runtime/state_root.h` rules (ownership, permissions, no symlink ancestors,
-/// non-system path, `statfs` local FS, `statvfs` free space) for safe automatic SSD KV spillover.
+/// non-system path, `statfs` local FS, `statvfs` free space) for the setup suggestion.
 pub fn probe_live_state_dir(path: &Path) -> Result<StateDirProbe, String> {
     if !path.is_absolute() {
         return Err("state directory path is not absolute".into());
@@ -381,6 +408,10 @@ pub fn probe_live_state_dir(path: &Path) -> Result<StateDirProbe, String> {
     if let Some(fs_name) = unsuitable_state_fs_name(sfs.f_type) {
         return Err(format!("filesystem on {} is {fs_name}", probe.display()));
     }
+    let dev = std::fs::metadata(probe).map_err(|e| e.to_string())?.dev();
+    if !local_ssd(Path::new("/sys"), dev, sfs.f_type) {
+        return Err("cannot confirm a local SSD".into());
+    }
     let free_bytes = hf_hub::available_disk_bytes(probe)?;
     Ok(StateDirProbe { path: path.to_path_buf(), free_bytes })
 }
@@ -391,7 +422,7 @@ pub fn decide_auto_state_dir(probe: Result<StateDirProbe, String>) -> Result<(Pa
     let info = probe?;
     if info.free_bytes < AUTO_STATE_DIR_MIN_FREE_BYTES {
         return Err(format!(
-            "only {:.1} GiB free on {} (auto SSD KV cache requires at least 48 GiB free)",
+            "only {:.1} GiB free on {} (setup recommends at least 48 GiB free)",
             info.free_bytes as f64 / (1u64 << 30) as f64,
             info.path.display()
         ));
@@ -417,9 +448,9 @@ fn step_down_glm_defaults(
     let short = parsed.int("short_streams").unwrap_or(rec.short_streams);
     let cache = parsed.int("conversation_cache_mib");
     // A zero cache must also pass the startup checks for replay and cache options.
-    let needs_cache = ["host_reserve_mib", "cache_idle_minutes", "cache_probation", "state_dir"]
+    let needs_cache = ["host_reserve_mib", "cache_probation", "state_dir"]
         .iter().any(|key| !parsed.get(key).is_none())
-        || ["session_replay", "extend_tool_tails"].iter().any(|key| parsed.int(key).is_some_and(|n| n != 0));
+        || ["session_replay", "extend_tool_tails", "cache_idle_minutes"].iter().any(|key| parsed.int(key).is_some_and(|n| n != 0));
     let initial = cache.unwrap_or(rec.conversation_cache_mib);
     let smaller = [1024, 0].into_iter().filter(|&mib| cache.is_none() && mib < initial && (mib > 0 || !needs_cache));
     for mib in std::iter::once(initial).chain(smaller) {
@@ -676,31 +707,14 @@ fn apply_ple_margin(
     }
     let cache = flags.explicit_cache_mib.unwrap_or(rec.conversation_cache_mib);
     let reserve = dec.effective_host_reserve_mib;
-    if !flags.has_host_reserve && cache > 0 {
+    if !flags.has_host_reserve || dec.raised_reserve {
         rec.host_reserve_mib = reserve;
         need.reserve = need.reserve.max((reserve as u64) << 20);
     }
     if !dec.raised_reserve && cache == requested_cache_mib {
         return None;
     }
-    let mut note = format!("crucible: PLE page-cache RAM margin ({margin_gib} GiB): --conversation-cache-mib {cache}");
-    if cache > 0 {
-        note.push_str(&format!(" --host-reserve-mib {reserve}"));
-    }
-    Some(note)
-}
-
-/// Run the M3b zero-config pre-flight on `serve` argv using injectable host memory, env, and fetch options.
-/// Does NOT mutate process environment itself; returns `set_ple_host: true` so the caller sets `CRUCIBLE_PLE_HOST=1`
-/// on the single-threaded startup path before `NativeStartup::new`.
-pub fn prepare_serve_with(
-    argv: &[String],
-    existing_ple_env: Option<&str>,
-    host: &HostMemory,
-    hf_opts: &HfOptions,
-    mtp_opts: &MtpFetchOptions,
-) -> Result<PreparedServe, String> {
-    prepare_serve_full(argv, existing_ple_env, host, hf_opts, mtp_opts, None)
+    Some(format!("crucible: PLE page-cache RAM margin ({margin_gib} GiB): --conversation-cache-mib {cache} --host-reserve-mib {reserve}"))
 }
 
 /// Resolve `--dsv41-expert-store` the way `run.rs` resolves `m.expanduser` + `m.fs`: expand a
@@ -732,14 +746,24 @@ fn resolve_dsv41_expert_store_path(raw: &str) -> Result<String, String> {
     }
 }
 
-/// Same as [`prepare_serve_with`], with an optional injectable SSD state-dir probe for auto-managed KV spillover.
-pub fn prepare_serve_full(
+/// Resolve the serve layout without probing or enabling an SSD state directory.
+pub fn prepare_serve_with(
     argv: &[String],
     existing_ple_env: Option<&str>,
     host: &HostMemory,
     hf_opts: &HfOptions,
     mtp_opts: &MtpFetchOptions,
-    auto_state_probe: Option<&dyn Fn() -> Result<StateDirProbe, String>>,
+) -> Result<PreparedServe, String> {
+    prepare_for_backend(argv, existing_ple_env, host, hf_opts, mtp_opts, std::env::var_os("CRUCIBLE_LOOP_ADAPTER").is_some())
+}
+
+fn prepare_for_backend(
+    argv: &[String],
+    existing_ple_env: Option<&str>,
+    host: &HostMemory,
+    hf_opts: &HfOptions,
+    mtp_opts: &MtpFetchOptions,
+    static_backend: bool,
 ) -> Result<PreparedServe, String> {
     let (mut out, ckpt_idx, flags) = scan_serve_argv(argv);
     if flags.help_or_version {
@@ -953,6 +977,9 @@ pub fn prepare_serve_full(
             vision_mode == options::VisionMode::Auto && initial_vision && !options::vision_required_by_flags(&parsed);
         let attempts: &[bool] = if can_degrade { &[true, false] } else { &[initial_vision] };
         let mut resolved = None;
+        let supports_paging = qwen4 || formats::is_flashnext(&ckpt);
+        let full_paged = supports_paging && !static_backend;
+        let full_cache = uma_fit::qsa_cache_mib(full_paged, parsed.str("pd_config").is_some());
         for (idx_try, &try_vision) in attempts.iter().enumerate() {
             let (fp, storage, moe) = uma_fit::measure_checkpoint_for_run(
                 &ckpt,
@@ -976,6 +1003,7 @@ pub fn prepare_serve_full(
                 run,
                 moe,
                 flags.explicit_uma_reserve_mib,
+                full_cache,
             ) else {
                 break;
             };
@@ -999,13 +1027,17 @@ pub fn prepare_serve_full(
             // Price only the slots that will reach the engine. Explicit --ctx or --streams suppresses
             // recommended short slots. The PLE margin must use the same pool as the vision check.
             let mut ple_margin_note = None;
-            let qsa = (!fp.is_deepseekv41 && !fp.is_glm5next && !fp.is_inkling2 && !fp.is_hy4).then(|| {
+            let short_streams = if inject_short { rec.short_streams } else { flags.explicit_short_streams.unwrap_or(0) };
+            let is_qsa = !fp.is_deepseekv41 && !fp.is_glm5next && !fp.is_inkling2 && !fp.is_hy4;
+            let paged_qsa = full_paged && short_streams == 0;
+            let qsa = is_qsa.then(|| {
+                rec.conversation_cache_mib = if short_streams == 0 { full_cache } else { super::run::CONVERSATION_CACHE_MIB_DEFAULT };
                 let mut need = uma_fit::QsaLayout {
                     streams: flags.explicit_streams.unwrap_or(rec.streams),
                     ctx,
-                    short_streams: if inject_short { rec.short_streams } else { flags.explicit_short_streams.unwrap_or(0) },
+                    short_streams,
                     short_ctx: if inject_short { rec.short_ctx } else { flags.explicit_short_ctx.unwrap_or(0) },
-                    static_backend: std::env::var_os("CRUCIBLE_LOOP_ADAPTER").is_some(),
+                    static_backend,
                     kv_min_segments,
                     cache_mib: flags.explicit_cache_mib.unwrap_or(rec.conversation_cache_mib),
                     reserve_mib: flags.explicit_uma_reserve_mib.unwrap_or(rec.host_reserve_mib),
@@ -1064,7 +1096,7 @@ pub fn prepare_serve_full(
                 kv_delta,
             ) {
                 FitCheck::Ok => {
-                    resolved = Some((fp, rec, idx_try > 0, inject_short, ple_margin_note));
+                    resolved = Some((fp, rec, idx_try > 0, inject_short, ple_margin_note, paged_qsa));
                     break;
                 }
                 FitCheck::UmaRefused(msg) => {
@@ -1076,7 +1108,7 @@ pub fn prepare_serve_full(
                 FitCheck::HardError(msg) => return Err(msg),
             }
         }
-        if let Some((fp, rec, vision_degraded, inject_short, ple_margin_note)) = resolved {
+        if let Some((fp, rec, vision_degraded, inject_short, ple_margin_note, paged_qsa)) = resolved {
             if vision_degraded {
                 let insert_pos = usize::from(!out.is_empty());
                 out.insert(insert_pos, "--no-vision".into());
@@ -1109,7 +1141,7 @@ pub fn prepare_serve_full(
                 injected.push("--conversation-cache-mib".into());
                 injected.push(chosen_cache_mib.to_string());
                 applied.push(format!("--conversation-cache-mib {chosen_cache_mib}"));
-                if !flags.has_host_reserve && (chosen_cache_mib > 0 || fp.is_deepseekv41) {
+                if !flags.has_host_reserve && (chosen_cache_mib > 0 || fp.is_deepseekv41 || paged_qsa) {
                     injected.push("--host-reserve-mib".into());
                     injected.push(chosen_reserve_mib.to_string());
                     applied.push(format!("--host-reserve-mib {chosen_reserve_mib}"));
@@ -1117,7 +1149,7 @@ pub fn prepare_serve_full(
             } else if flags.has_cache_mib
                 && !flags.has_host_reserve
                 && (fp.is_deepseekv41
-                    || (flags.explicit_cache_mib.is_some_and(|c| c > 0)
+                    || ((paged_qsa || flags.explicit_cache_mib.is_some_and(|c| c > 0))
                         && ple_host_active
                         && fp.ple_bytes > 0
                         && chosen_reserve_mib > 8192))
@@ -1139,70 +1171,6 @@ pub fn prepare_serve_full(
                     wt_gb,
                     applied.join(" ")
                 ));
-            }
-            // 5. Auto-managed conservative SSD KV spillover for Flash-Next / Qwen4 MoE when free space >= 48 GiB.
-            let supports_disk_tier = (fp.is_qwen4 || formats::is_flashnext(&ckpt))
-                && !fp.is_qwen4_dense
-                && !fp.is_hy4
-                && !fp.is_inkling2
-                && !fp.is_glm5next
-                && !fp.is_deepseekv41;
-            if let Some(probe_fn) = auto_state_probe {
-                let eff_cache_mib = flags.explicit_cache_mib.unwrap_or(rec.conversation_cache_mib);
-                let eff_ctx = flags.explicit_ctx.unwrap_or(if inject_ctx { rec.ctx } else { CTX_DEFAULT });
-                let native_ctx = if fp.is_qwen4 {
-                    crate::rope::ROPE_MAX_POSITIONS
-                } else {
-                    crate::rope::ROPE_NATIVE_POSITIONS
-                };
-                let rope_env = std::env::var("CRUCIBLE_ROPE_MODE").ok();
-                let yarn_blocked = is_rope_non_plain(rope_env.as_deref())
-                    || crate::rope::state_dir_error(rope_env.as_deref(), eff_ctx, native_ctx).is_some();
-                if supports_disk_tier
-                    && !flags.no_state_dir
-                    && !flags.has_dflash
-                    && parsed.str("state_dir").is_none()
-                    && parsed.int("session_replay") != Some(0)
-                    && eff_cache_mib > 0
-                    && !yarn_blocked
-                {
-                    match decide_auto_state_dir(probe_fn()) {
-                        Ok((state_path, cap_gib)) => {
-                            let mut state_args = vec![
-                                "--state-dir".to_string(),
-                                state_path.to_string_lossy().into_owned(),
-                            ];
-                            let mut eff_cap = parsed
-                                .int("state_disk_gib")
-                                .filter(|&v| v > 0)
-                                .map(|v| v as u64)
-                                .unwrap_or(cap_gib);
-                            if parsed.int("state_disk_gib").is_none() {
-                                state_args.push("--state-disk-gib".into());
-                                state_args.push(cap_gib.to_string());
-                                eff_cap = cap_gib;
-                            }
-                            let eff_wear = parsed
-                                .int("state_disk_write_gib_per_day")
-                                .unwrap_or(AUTO_STATE_DIR_WRITE_GIB_PER_DAY);
-                            if parsed.int("state_disk_write_gib_per_day").is_none() {
-                                state_args.push("--state-disk-write-gib-per-day".into());
-                                state_args.push(AUTO_STATE_DIR_WRITE_GIB_PER_DAY.to_string());
-                            }
-                            let insert_pos = usize::from(!out.is_empty());
-                            out.splice(insert_pos..insert_pos, state_args);
-                            notes.push(format!(
-                                "crucible: SSD KV cache enabled at {} (cap {eff_cap} GiB, wear guard {eff_wear} GiB/day, 16 GiB free floor).",
-                                state_path.display()
-                            ));
-                        }
-                        Err(reason) => {
-                            notes.push(format!(
-                                "crucible: SSD KV cache off ({reason}); using RAM-only cache."
-                            ));
-                        }
-                    }
-                }
             }
         }
     }
@@ -1248,7 +1216,7 @@ pub fn run_serve(argv: Vec<String>) -> i32 {
         let exe_before = std::env::current_exe().ok();
         let outcome = update_check::maybe_prompt_on_cli(
             &crate::version::binary_version(),
-            flags.no_update_check,
+            update_check::startup_disabled(flags.update_check, flags.no_update_check, std::env::var("CRUCIBLE_UPDATE_CHECK").ok().as_deref()),
             flags.offline,
             flags.systemd,
             true,
@@ -1262,18 +1230,7 @@ pub fn run_serve(argv: Vec<String>) -> i32 {
     let host = uma_fit::probe_host(Path::new("/proc"), Path::new("/sys"));
     let hf_opts = HfOptions::default();
     let mtp_opts = MtpFetchOptions::default();
-    let live_state_probe = || {
-        let dir = default_auto_state_dir().ok_or_else(|| "HOME is not set".to_string())?;
-        probe_live_state_dir(&dir)
-    };
-    let prepared = match prepare_serve_full(
-        &argv,
-        existing_ple.as_deref(),
-        &host,
-        &hf_opts,
-        &mtp_opts,
-        Some(&live_state_probe),
-    ) {
+    let prepared = match prepare_serve_with(&argv, existing_ple.as_deref(), &host, &hf_opts, &mtp_opts) {
         Ok(p) => p,
         Err(err) => {
             eprintln!("crucible: error: {err}");
@@ -1290,21 +1247,23 @@ pub fn run_serve(argv: Vec<String>) -> i32 {
     super::native::serve(prepared.argv)
 }
 
-/// Entrypoint for `crucible models [--json] [--no-update-check]`.
+/// Entrypoint for `crucible models [--json] [--update-check | --no-update-check]`.
 pub fn run_models(args: &[String]) -> i32 {
     let mut as_json = false;
     let mut no_update_check = false;
+    let mut check_updates = false;
     for arg in args {
         match arg.as_str() {
             "--help" | "-h" => {
                 println!(
-                    "usage: crucible models [--json] [--no-update-check]\n\
+                    "usage: crucible models [--json] [--update-check | --no-update-check]\n\
                      \n\
                      List verified Crucible models, RAM fit for this host, disk sizes, and local cache status."
                 );
                 return 0;
             }
             "--json" => as_json = true,
+            "--update-check" => check_updates = true,
             "--no-update-check" => no_update_check = true,
             other => {
                 eprintln!("crucible models: unknown option {other:?}");
@@ -1312,7 +1271,9 @@ pub fn run_models(args: &[String]) -> i32 {
             }
         }
     }
-    if !as_json && !no_update_check {
+    if !as_json && !update_check::startup_disabled(
+        check_updates, no_update_check, std::env::var("CRUCIBLE_UPDATE_CHECK").ok().as_deref(),
+    ) {
         let exe_before = std::env::current_exe().ok();
         let outcome = update_check::maybe_prompt_on_cli(
             &crate::version::binary_version(),
@@ -1332,23 +1293,25 @@ pub fn run_models(args: &[String]) -> i32 {
     0
 }
 
-/// Entrypoint for `crucible list [--json] [--dir DIR]... [--no-update-check]`.
+/// Entrypoint for `crucible list [--json] [--dir DIR]... [--update-check | --no-update-check]`.
 pub fn run_list(args: &[String]) -> i32 {
     let mut as_json = false;
     let mut no_update_check = false;
+    let mut check_updates = false;
     let mut extra_dirs: Vec<PathBuf> = Vec::new();
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--help" | "-h" => {
                 println!(
-                    "usage: crucible list [--json] [--dir DIR]... [--no-update-check]\n\
+                    "usage: crucible list [--json] [--dir DIR]... [--update-check | --no-update-check]\n\
                      \n\
                      List cached Hugging Face and local Crucible checkpoints with family, disk size, status, and modifiers."
                 );
                 return 0;
             }
             "--json" => as_json = true,
+            "--update-check" => check_updates = true,
             "--no-update-check" => no_update_check = true,
             "--dir" => {
                 let Some(v) = args.get(i + 1) else {
@@ -1365,7 +1328,9 @@ pub fn run_list(args: &[String]) -> i32 {
         }
         i += 1;
     }
-    if !as_json && !no_update_check {
+    if !as_json && !update_check::startup_disabled(
+        check_updates, no_update_check, std::env::var("CRUCIBLE_UPDATE_CHECK").ok().as_deref(),
+    ) {
         let exe_before = std::env::current_exe().ok();
         let outcome = update_check::maybe_prompt_on_cli(
             &crate::version::binary_version(),
@@ -1590,10 +1555,14 @@ pub fn run_guided_model_step<R: BufRead, W: Write>(
     let _ = writeln!(writer, "\nStep 3: Safe host defaults summary:");
     let _ = writeln!(writer, "  - UMA auto-fit: sizes sessions and context for {} memory", opts.host.class.label());
     let _ = writeln!(writer, "  - Host RAM guard: keeps host reserve and 14 GiB PLE page-cache margin");
-    let _ = writeln!(
-        writer,
-        "  - SSD KV cache: auto-enabled when >= 48 GiB free (cap <= 64 GiB, 16 GiB free floor, 300 GiB/day wear guard, 73 C NVMe thermal pause)"
-    );
+    let _ = writeln!(writer, "  - SSD KV cache: off by default");
+    if suggest_state_dir(entry.family, std::env::var("CRUCIBLE_ROPE_MODE").ok().as_deref()) {
+        if let Some(path) = default_auto_state_dir() {
+            if let Ok((dir, cap)) = decide_auto_state_dir(probe_live_state_dir(&path)) {
+                let _ = writeln!(writer, "    Optional local SSD (300 GiB/day): --state-dir {} --state-disk-gib {cap}", dir.display());
+            }
+        }
+    }
     let _ = writeln!(writer, "\nReady to serve:\n  crucible serve {}", entry.alias);
     Ok(Some((entry.alias.to_string(), snap_path)))
 }
@@ -1605,6 +1574,7 @@ pub fn run_setup(args: &[String]) -> i32 {
     let mut offline = false;
     let mut yes = false;
     let mut no_update_check = false;
+    let mut check_updates = false;
     let mut allow_insecure_local = false;
     let mut model_alias: Option<String> = None;
     let mut dest: Option<PathBuf> = None;
@@ -1614,7 +1584,7 @@ pub fn run_setup(args: &[String]) -> i32 {
         match args[i].as_str() {
             "--help" | "-h" => {
                 println!(
-                    "usage: crucible setup [--check] [--dry-run] [--offline] [--model ALIAS] [--yes] [--no-update-check] [--dest DIR] [--pin-file PATH]\n\
+                    "usage: crucible setup [--check] [--dry-run] [--offline] [--model ALIAS] [--yes] [--update-check | --no-update-check] [--dest DIR] [--pin-file PATH]\n\
                      \n\
                      Check host GPU, GTT memory, NVMe health, plugins, install the pinned ROCm runtime, and pick a model."
                 );
@@ -1624,6 +1594,7 @@ pub fn run_setup(args: &[String]) -> i32 {
             "--dry-run" => dry_run = true,
             "--offline" => offline = true,
             "--yes" | "-y" => yes = true,
+            "--update-check" => check_updates = true,
             "--no-update-check" => no_update_check = true,
             "--allow-insecure-local" => allow_insecure_local = true,
             "--model" => {
@@ -1658,7 +1629,9 @@ pub fn run_setup(args: &[String]) -> i32 {
         i += 1;
     }
 
-    if !check_only && !dry_run && !offline && !no_update_check {
+    if !check_only && !dry_run && !offline && !update_check::startup_disabled(
+        check_updates, no_update_check, std::env::var("CRUCIBLE_UPDATE_CHECK").ok().as_deref(),
+    ) {
         let exe_before = std::env::current_exe().ok();
         let outcome = update_check::maybe_prompt_on_cli(
             &crate::version::binary_version(),
@@ -1718,7 +1691,7 @@ pub fn run_setup(args: &[String]) -> i32 {
     println!("GPU memory (GTT): {}", check_kernel_gtt(Path::new("/proc"), Path::new("/sys"), &host));
     if let Some(temp_c) = read_nvme_max_temp_c(Path::new("/sys")) {
         if temp_c >= 70 {
-            println!("NVMe temperature: {temp_c} C (warning: improve M.2 cooling; spills pause at 73 C)");
+            println!("NVMe temperature: {temp_c} C (warning: improve M.2 cooling)");
         } else {
             println!("NVMe temperature: {temp_c} C (ok)");
         }
@@ -2073,7 +2046,7 @@ mod tests {
             uma_fit::measure_checkpoint_for_window(&dir, 4096, None, crate::cli::moe_fit::MoeFit::default());
         // Native K fits the phase arena in the remaining 512 MiB. A wider launch also needs its full grid.
         let budget =
-            fp.weights_bytes + fp.head_screen_bytes + 12 * fp.slot_256k_bytes + ((11264 + 9700 + 4096 + 512) << 20);
+            fp.weights_bytes + fp.head_screen_bytes + 12 * fp.slot_256k_bytes + ((11264 + 4096 + 512) << 20);
         let host = HostMemory {
             mem_total_kb: Some(budget / 1024),
             mem_available_kb: None,
@@ -2096,11 +2069,11 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("crucible-zc-window-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("config.json"), r#"{"model_type":"qwen4_moe","hidden_size":2048}"#).unwrap();
-        // 122 GiB minus 11 GiB reserve, 9700 MiB cache, 4 GiB cushion, phase scratch and 30 GiB weights:
+        // 113 GiB minus 11 GiB reserve, 4 GiB cushion, phase scratch and 30 GiB weights:
         // 12 bounded slots fit, but 12 full slots do not (both BF16 and FP32 pools).
         std::fs::write(dir.join("model.safetensors.index.json"), r#"{"metadata":{"total_size":32212254720}}"#).unwrap();
         let host = HostMemory {
-            mem_total_kb: Some(122 * 1024 * 1024),
+            mem_total_kb: Some(113 * 1024 * 1024),
             mem_available_kb: None,
             hard_cap_kb: None,
             kfd_gfx: vec![],
@@ -2246,7 +2219,7 @@ mod tests {
             "--ctx", "524288", "--vision", "--fit", "off"].map(String::from);
         let prepare = |args: &[String]| prepare_serve_with(args, Some("1"), &host, &HfOptions::default(), &MtpFetchOptions::default());
         let prepared = prepare(&argv).unwrap();
-        for pair in [["--streams", "3"], ["--conversation-cache-mib", "9700"], ["--host-reserve-mib", "14336"]] {
+        for pair in [["--streams", "3"], ["--conversation-cache-mib", "0"], ["--host-reserve-mib", "14336"]] {
             assert!(prepared.argv.windows(2).any(|w| w == pair), "{:?}", prepared.argv);
         }
         let mut raised = argv.to_vec();
@@ -2264,7 +2237,7 @@ mod tests {
             let pos = prep.argv.iter().position(|a| a == "--conversation-cache-mib").unwrap();
             prep.argv[pos + 1].parse::<i64>().unwrap()
         };
-        assert!((1..4096).contains(&cache(&admitted)), "{:?}", admitted.argv);
+        assert_eq!(cache(&admitted), 0, "{:?}", admitted.argv);
         reserved.extend(["--host-reserve-mib".into(), "14336".into()]);
         assert_eq!(cache(&prepare_reserved(&reserved).unwrap()), cache(&admitted));
         reserved.extend(["--conversation-cache-mib".into(), "9700".into()]);
@@ -2273,6 +2246,44 @@ mod tests {
         large.extend(["--kv-min-segments".into(), "128".into()]);
         let err = prepare(&large).unwrap_err();
         assert!(err.contains("shared KV pool (segment floor)") && err.contains("cache 0 MiB"), "{err}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn opt_in_update_requires_a_bare_flag() {
+        for arg in ["--update-check=false", "--update-check=0", "--update-check="] {
+            let (_, _, flags) = scan_serve_argv(&["crucible", arg, "ckpt"].map(String::from));
+            assert!(!flags.update_check, "{arg}");
+        }
+    }
+
+    #[test]
+    fn opt_in_zero_idle_allows_glm_to_drop_the_host_cache() {
+        let parser = options::parser("serve", "", 80);
+        let args = options::Args(parser.parse_args(&["model", "--cache-idle-minutes", "0"].map(String::from)).unwrap());
+        let mut rec = uma_fit::UmaDefaults {
+            class: MemoryClass::Full128G, streams: 2, ctx: 262144, short_streams: 0, short_ctx: 0,
+            conversation_cache_mib: 2048, host_reserve_mib: 11264,
+        };
+        assert!(step_down_glm_defaults(&mut rec, &args, |_, cache| cache == 0));
+        assert_eq!(rec.conversation_cache_mib, 0);
+    }
+
+    #[test]
+    fn opt_in_loop_adapter_prices_cache_before_stream_selection() {
+        let dir = std::env::temp_dir().join(format!("crucible-zc-loop-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config.json"), r#"{"model_type":"qwen4_moe","hidden_size":2048}"#).unwrap();
+        std::fs::write(dir.join("model.safetensors.index.json"), r#"{"metadata":{"total_size":64424509440}}"#).unwrap();
+        let host = HostMemory {
+            mem_total_kb: Some(94 << 20), mem_available_kb: None, hard_cap_kb: None,
+            kfd_gfx: vec![], class: MemoryClass::Mid96G,
+        };
+        let argv = ["crucible", "--offline", "--no-auto-mtp", dir.to_str().unwrap()].map(String::from);
+        let prep = prepare_for_backend(&argv, None, &host, &Default::default(), &Default::default(), true).unwrap();
+        for pair in [["--streams", "3"], ["--short-streams", "1"], ["--conversation-cache-mib", "2048"]] {
+            assert!(prep.argv.windows(2).any(|w| w == pair), "{:?}", prep.argv);
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -2306,12 +2317,12 @@ mod tests {
         // ServeBytes charges 20,741,830,656 bytes with one short slot, or 19,211,008,000 with bounded MTP.
         // Charge 428,371,200 more bytes for phase routes. Spans above eight double the pending GDN rows.
         let expected = match std::env::var("CRUCIBLE_SPEC_SPAN").as_deref() {
-            Ok("9" | "10" | "11" | "12" | "13" | "14" | "15" | "16") => [4096, 260, 1720],
-            _ => [4096, 290, 1750],
+            Ok("9" | "10" | "11" | "12" | "13" | "14" | "15" | "16") => [0, 260, 1720],
+            _ => [0, 290, 1750],
         };
         assert_eq!([cache(false, "0"), cache(true, "0"), cache(true, "4096")], expected);
 
-        // A floor below one full context must not cause a refusal before the implicit cache shrinks.
+        // A larger segment floor does not allocate separate host snapshots.
         let clamped = |floor: &str| {
             let argv = ["crucible", "--no-auto-mtp", dir.to_str().unwrap(), "--streams", "1", "--ctx", "262144",
                 "--mtp-window", "0", "--host-reserve-mib", "26624", "--no-vision", "--kv-min-segments", floor]
@@ -2321,7 +2332,7 @@ mod tests {
             prep.argv[pos + 1].parse::<i64>().unwrap()
         };
         assert_eq!(clamped("0"), clamped("1"));
-        assert_eq!(clamped("16") - clamped("17"), 340);
+        assert_eq!((clamped("16"), clamped("17")), (0, 0));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -2398,7 +2409,7 @@ mod tests {
     }
 
     #[test]
-    fn auto_state_dir_enables_conservatively_and_falls_back_cleanly_on_low_space_tmpfs_or_opt_out() {
+    fn opt_in_state_dir_even_with_free_space() {
         let dir = std::env::temp_dir().join(format!("crucible-zc-statedir-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -2414,51 +2425,34 @@ mod tests {
         };
         let argv = ["crucible", "--no-auto-mtp", dir.to_str().unwrap()].map(String::from);
 
-        // 1. 100 GiB free -> cap 25 GiB (25% of free), wear guard 300 GiB/day.
-        let p_100 = || Ok(StateDirProbe { path: PathBuf::from("/var/cache/crucible-test/states"), free_bytes: 100u64 << 30 });
-        let prep = prepare_serve_full(&argv, None, &host_128, &HfOptions::default(), &MtpFetchOptions::default(), Some(&p_100)).unwrap();
-        assert!(prep.argv.windows(2).any(|w| w == ["--state-dir", "/var/cache/crucible-test/states"]), "{:?}", prep.argv);
-        assert!(prep.argv.windows(2).any(|w| w == ["--state-disk-gib", "25"]), "{:?}", prep.argv);
-        assert!(prep.argv.windows(2).any(|w| w == ["--state-disk-write-gib-per-day", "300"]), "{:?}", prep.argv);
-
-        // 2. 500 GiB free -> cap clamped to 64 GiB.
         let p_500 = || Ok(StateDirProbe { path: PathBuf::from("/var/cache/crucible-test/states"), free_bytes: 500u64 << 30 });
-        let prep500 = prepare_serve_full(&argv, None, &host_128, &HfOptions::default(), &MtpFetchOptions::default(), Some(&p_500)).unwrap();
-        assert!(prep500.argv.windows(2).any(|w| w == ["--state-disk-gib", "64"]), "{:?}", prep500.argv);
-
-        // 3. 32 GiB free (< 48 GiB floor) -> RAM-only with clean note, zero crash.
-        let p_low = || Ok(StateDirProbe { path: PathBuf::from("/var/cache/crucible-test/states"), free_bytes: 32u64 << 30 });
-        let prep_low = prepare_serve_full(&argv, None, &host_128, &HfOptions::default(), &MtpFetchOptions::default(), Some(&p_low)).unwrap();
-        assert!(!prep_low.argv.iter().any(|a| a == "--state-dir"), "{:?}", prep_low.argv);
-        assert!(prep_low.notes.iter().any(|n| n.contains("RAM-only")), "{:?}", prep_low.notes);
-
-        // 4. tmpfs/ZFS -> RAM-only fallback.
+        let prep = prepare_serve_with(&argv, None, &host_128, &HfOptions::default(), &MtpFetchOptions::default()).unwrap();
+        assert!(!prep.argv.iter().any(|a| a.starts_with("--state-")), "{:?}", prep.argv);
+        assert!(prep.argv.windows(2).any(|w| w == ["--conversation-cache-mib", "0"]), "{:?}", prep.argv);
+        assert_eq!(decide_auto_state_dir(p_500()).unwrap().1, 64);
+        assert!(decide_auto_state_dir(Ok(StateDirProbe { path: dir.clone(), free_bytes: 32u64 << 30 })).is_err());
         assert_eq!(unsuitable_state_fs_name(0x0102_1994), Some("tmpfs"));
         assert_eq!(unsuitable_state_fs_name(0x2fc1_2fc1), Some("ZFS"));
         assert_eq!(unsuitable_state_fs_name(0x0000_6969), Some("NFS"));
-        assert_eq!(unsuitable_state_fs_name(0xEF53), None); // ext4
-        let p_tmpfs = || Err("filesystem on /tmp is tmpfs".into());
-        let prep_tmpfs = prepare_serve_full(&argv, None, &host_128, &HfOptions::default(), &MtpFetchOptions::default(), Some(&p_tmpfs)).unwrap();
-        assert!(!prep_tmpfs.argv.iter().any(|a| a == "--state-dir"));
-        assert!(prep_tmpfs.notes.iter().any(|n| n.contains("tmpfs")));
+        assert_eq!(unsuitable_state_fs_name(0xEF53), None);
 
-        // 5. --no-state-dir opts out cleanly and is stripped from serve argv.
+        // --no-state-dir opts out cleanly and is stripped from serve argv.
         let argv_no = ["crucible", "--no-auto-mtp", "--no-state-dir", dir.to_str().unwrap()].map(String::from);
-        let prep_no = prepare_serve_full(&argv_no, None, &host_128, &HfOptions::default(), &MtpFetchOptions::default(), Some(&p_500)).unwrap();
+        let prep_no = prepare_serve_with(&argv_no, None, &host_128, &HfOptions::default(), &MtpFetchOptions::default()).unwrap();
         assert!(!prep_no.argv.iter().any(|a| a == "--state-dir" || a == "--no-state-dir"), "{:?}", prep_no.argv);
 
-        // 6. Explicit --state-dir is preserved without overriding.
+        // Explicit --state-dir is preserved without overriding.
         let argv_exp = ["crucible", "--no-auto-mtp", "--state-dir", "/mnt/nvme/states", dir.to_str().unwrap()].map(String::from);
-        let prep_exp = prepare_serve_full(&argv_exp, None, &host_128, &HfOptions::default(), &MtpFetchOptions::default(), Some(&p_500)).unwrap();
+        let prep_exp = prepare_serve_with(&argv_exp, None, &host_128, &HfOptions::default(), &MtpFetchOptions::default()).unwrap();
         assert_eq!(prep_exp.argv.iter().filter(|a| a.as_str() == "--state-dir").count(), 1);
 
-        // 7. H2: --offline appends --no-update-check so NativeStartup never contacts GitHub.
+        // --offline appends --no-update-check so NativeStartup never contacts GitHub.
         let argv_off = ["crucible", "--no-auto-mtp", "--offline", dir.to_str().unwrap()].map(String::from);
-        let prep_off = prepare_serve_full(&argv_off, None, &host_128, &HfOptions::default(), &MtpFetchOptions::default(), Some(&p_500)).unwrap();
+        let prep_off = prepare_serve_with(&argv_off, None, &host_128, &HfOptions::default(), &MtpFetchOptions::default()).unwrap();
         assert!(prep_off.argv.iter().any(|a| a == "--no-update-check"), "{:?}", prep_off.argv);
 
         // 8. H4: probe_live_state_dir rejects system dirs, symlink ancestors, and world-writable non-sticky parents;
-        // non-plain CRUCIBLE_ROPE_MODE (e.g. auto:2 on Qwen4) blocks auto state-dir.
+        // Non-plain RoPE suppresses the setup suggestion.
         assert!(is_rope_non_plain(Some("auto:2")));
         assert!(is_rope_non_plain(Some("yarn:4")));
         assert!(!is_rope_non_plain(Some("plain")));
@@ -2502,6 +2496,54 @@ mod tests {
         let _ = std::fs::remove_dir_all(&probe_tmp);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn opt_in_setup_only_recommends_supported_disk_tiers() {
+        for family in ["qwen4", "flashnext", "nemochonk", "glm5next", "deepseekv41"] {
+            assert!(suggest_state_dir(family, None));
+            assert!(!suggest_state_dir(family, Some("yarn:2")));
+        }
+        assert!(!suggest_state_dir("inkling2", None));
+        assert!(!suggest_state_dir("unknown", None));
+    }
+
+    #[test]
+    fn opt_in_setup_requires_a_local_solid_state_device() {
+        let sys = std::env::temp_dir().join(format!("crucible-ssd-sys-{}", std::process::id()));
+        let disk = sys.join("devices/pci0000:00/0000:01:00.0/nvme/nvme0/nvme0n1");
+        std::fs::create_dir_all(sys.join("block")).unwrap();
+        std::os::unix::fs::symlink(&disk, sys.join("block/nvme0n1")).unwrap();
+        std::fs::create_dir_all(disk.join("nvme0n1p1")).unwrap();
+        std::fs::create_dir_all(disk.join("queue")).unwrap();
+        std::fs::create_dir_all(sys.join("dev/block")).unwrap();
+        std::os::unix::fs::symlink(disk.join("nvme0n1p1"), sys.join("dev/block/259:1")).unwrap();
+        std::fs::write(disk.join("nvme0n1p1/partition"), "1").unwrap();
+        let dev = libc::makedev(259, 1);
+        let check = |fs| local_ssd(&sys, dev, fs);
+        assert!(!check(0xef53));
+        for (value, expected) in [("0\n", true), ("1", false), ("?", false), ("0", true)] {
+            std::fs::write(disk.join("queue/rotational"), value).unwrap();
+            assert_eq!(check(0xef53), expected);
+            for fs in [0x6969, 0xff53_4d42, 0x0102_1994, 0x794c_7630, 0] {
+                assert!(!check(fs));
+            }
+        }
+        assert!(!local_ssd(&sys, libc::makedev(8, 0), 0xef53));
+        for (id, path, expected) in [
+            (0, "pci0000:00/ata1/host1/block/sda", true),
+            (1, "pci0000:00/virtio0/block/vda", false),
+            (2, "virtual/block/loop0", false),
+            (3, "virtual/nvme-fabrics/ctl/nvme1/nvme1n1", false),
+        ] {
+            let device = sys.join("devices").join(path);
+            std::fs::create_dir_all(device.join("queue")).unwrap();
+            std::fs::write(device.join("queue/rotational"), "0").unwrap();
+            std::os::unix::fs::symlink(&device, sys.join("dev/block").join(format!("8:{id}"))).unwrap();
+            std::os::unix::fs::symlink(&device, sys.join("block").join(device.file_name().unwrap())).unwrap();
+            assert_eq!(local_ssd(&sys, libc::makedev(8, id), 0xef53), expected, "{path}");
+        }
+        std::fs::remove_dir_all(sys).unwrap();
     }
 
     #[test]
@@ -2553,7 +2595,7 @@ mod tests {
         assert_eq!(chosen.as_ref().map(|(_, p)| p.as_path()), Some(cache_dir.join("fake-snap").as_path()));
         assert_eq!(pulled.as_deref(), Some("heni86/Qwen4-35B-A3B-exl3-4.0bpw-hq"));
         let txt = String::from_utf8(out).unwrap();
-        assert!(txt.contains("crucible serve qwen4") && txt.contains("73 C NVMe thermal pause"), "{txt}");
+        assert!(txt.contains("crucible serve qwen4") && txt.contains("SSD KV cache: off by default"), "{txt}");
 
         // EOF on stdin (Ctrl-D) skips cleanly without downloading pick #1 (M4 regression).
         let mut out_eof = Vec::new();

@@ -59,17 +59,18 @@ To build per-family `.so` plugins locally from source, use CMake and Ninja (`CMa
 
 ## Release notifications
 
-**Automatic startup check.** `build/crucible serve`, `setup`, `models`, and `list` check GitHub Releases once every 12 hours with a 3-second timeout (`--json` skips prompts).
+**Startup check (off by default).** Use `--update-check` or `CRUCIBLE_UPDATE_CHECK=1` with `build/crucible serve`, `setup`, `models` or `list`.
+The CLI checks GitHub Releases at most once every 12 hours with a 3-second timeout. `--json` skips the check.
 The check caches the latest tag and timestamp in `~/.cache/crucible/update-check.json` (mode `0600`).
 In an interactive terminal, an available update prints the release URL and asks `Update now? [y/N]`.
 If you answer `y`, Crucible runs the verified self-update and starts the new binary directly.
 In non-interactive terminals, `--systemd`, or background runs, Crucible prints one notice line and continues without blocking.
 
-Disable startup checks with any of these settings:
+These settings override the opt-in:
 
-- `--no-update-check` (all subcommands) or `--offline` (`serve`, `setup`, and `pull`)
+- `--no-update-check` (also accepted for compatibility) or `--offline` (`serve`, `setup`, and `pull`)
 - `CRUCIBLE_NO_UPDATE_CHECK=1`
-- `CI=1` (or `CI=true`; `CI=0` or `CI=false` keeps checks active)
+- `CI=1` (or `CI=true`)
 - `CRUCIBLE_CONTAINER_OPEN_BIND=1`
 
 **Manual check.** Check GitHub for a newer release without changing files:

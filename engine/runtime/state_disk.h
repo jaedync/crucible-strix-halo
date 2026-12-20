@@ -15,6 +15,7 @@
 #include "state_format.h"
 #include "state_root.h"
 #include "state_switches.h"
+#include "state_disk_limits.h"
 #include "../switches.h"
 #include <algorithm>
 #include <atomic>
@@ -184,7 +185,7 @@ struct StateDiskOptions {
   std::function<void()> after_root_check;  // tests: runs at start after the first root check, before the folders are made
   // NVMe thermal guard: skip background disk spills when the NVMe max sensor reaches thermal_pause_celsius.
   // Reads stay active so serving never stalls; <= 0 disables the guard.
-  int thermal_pause_celsius = 73;
+  int thermal_pause_celsius = 0;
   double thermal_poll_seconds = 5.0;
   double thermal_log_seconds = 60.0;
   std::function<std::optional<int>()> nvme_temp_celsius;  // tests; default read-only sysfs hwmon probe
@@ -535,7 +536,7 @@ class StateDisk {
         refused = "present";
       } else if (queued_names_.contains(meta.name)) {
         refused = "queued";
-      } else if (FileEstimate(meta) > DailyRoomLocked()) {
+      } else if (ExceedsDailyLimit(day_written_, queued_file_bytes_, FileEstimate(meta), options_.write_per_day)) {
         ++stats_.refused_daily;
         refused = "daily";
       } else if (!flush && held > room) {
@@ -793,6 +794,7 @@ class StateDisk {
   bool OverDailyBudget(size_t payload) {
     std::lock_guard lock(mutex_);
     RollDay();
+    if (options_.write_per_day == kUnlimitedWriteBytes) return false;
     const uint64_t room = DailyRoomLocked();
     // Round the available space down so even a maximum payload cannot wrap.
     return room < kStateAlign || payload > room - room % kStateAlign - kStateAlign;
@@ -1810,7 +1812,7 @@ class StateDisk {
       std::lock_guard lock(mutex_);
       RollDay();
       day_written_ = std::max(day_written_, shared);
-      if (day_written_ > options_.write_per_day || write_bytes > options_.write_per_day - day_written_) {
+      if (ExceedsDailyLimit(day_written_, 0, write_bytes, options_.write_per_day)) {
         ++stats_.refused_daily;
         return "result=refused reason=daily";
       }

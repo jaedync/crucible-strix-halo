@@ -32,7 +32,7 @@ const QWEN4_PLE_FALLBACK_BYTES: u64 = 10_737_418_240; // ~10.0 GiB
 fn mtp_rows(context: i64, window: i64) -> i64 {
     if window == 0 { context } else { context.min((window + 32_768 + 256).min(crate::api::MAX_MTP_WINDOW)) }
 }
-/// Runtime scratch and demand-paged working-set cushion required when auto-fitting above 4 concurrent streams.
+/// Runtime scratch and working set for wide layouts, including four dense streams.
 const WIDE_STREAM_SCRATCH_CUSHION_BYTES: u64 = 4 * BYTES_PER_GIB;
 /// Vision encoder scratch allowance for Qwen4 and Flash-Next at default 2560x1440 pixels (matches VisionEncoder::ScratchBytesFor).
 pub const QWEN_VISION_SCRATCH_BYTES: u64 = 448 * BYTES_PER_MIB;
@@ -1699,7 +1699,7 @@ fn recommend_inkling2_defaults(
     let cfg = ckpt.inkling2_config.clone().unwrap_or_else(|| formats::Inkling2Config::mini(true));
     let candidates: &[(i64, i64, i64)] = match host.class {
         MemoryClass::Full128G | MemoryClass::Unknown => &[
-            (4, CTX_DEFAULT.min(cfg.max_position_embeddings), CONVERSATION_CACHE_MIB_DEFAULT),
+            (4, CTX_DEFAULT.min(cfg.max_position_embeddings), super::run::OTHER_BATCH_CACHE_MIB),
             (3, CTX_DEFAULT.min(cfg.max_position_embeddings), CACHE_96G_MIB),
             (2, CTX_DEFAULT.min(cfg.max_position_embeddings), CACHE_96G_MIB),
             (2, 131_072.min(cfg.max_position_embeddings), CACHE_TIGHT_MIB),
@@ -1918,7 +1918,12 @@ pub fn recommend_defaults(host: &HostMemory, ckpt: &CheckpointFootprint, ple_hos
         vision,
         ..memory_fit::GlmRun::default()
     };
-    recommend_with_run(host, ckpt, ple_host, run, moe, None)
+    recommend_with_run(host, ckpt, ple_host, run, moe, None, 0)
+}
+
+// Native PD also reserves host memory for transfer buffers on the paged path.
+pub(super) fn qsa_cache_mib(paged: bool, native_pd: bool) -> i64 {
+    if paged && !native_pd { 0 } else { CONVERSATION_CACHE_MIB_DEFAULT }
 }
 
 pub(super) fn recommend_with_run(
@@ -1928,12 +1933,16 @@ pub(super) fn recommend_with_run(
     run: memory_fit::GlmRun,
     moe: MoeFit,
     reserve_override_mib: Option<i64>,
+    full_cache_mib: i64,
 ) -> Option<UmaDefaults> {
     if ckpt.is_hy4 {
         return None;
     }
     let Some(budget_bytes) = effective_budget_bytes(host) else {
-        let mut defaults = full_128g_defaults(host.class);
+        let mut defaults = full_128g_defaults(host.class, full_cache_mib);
+        if ckpt.is_deepseekv41 || ckpt.is_glm5next || ckpt.is_inkling2 {
+            defaults.conversation_cache_mib = super::run::OTHER_BATCH_CACHE_MIB;
+        }
         if let Some(r) = reserve_override_mib {
             defaults.host_reserve_mib = r;
         }
@@ -1974,34 +1983,39 @@ pub(super) fn recommend_with_run(
         flashnext_slot_256k_bytes(true)
     };
 
+    // Full slots use the shared pool unless a loop adapter or native PD requires host memory.
+    let full_headroom = headroom.saturating_sub((full_cache_mib as u64) * BYTES_PER_MIB);
+    // Four dense slots also need the scratch margin, independent of the snapshot budget.
+    let four_need = slot_bytes.saturating_mul(4)
+        .saturating_add(if ckpt.is_qwen4_dense { WIDE_STREAM_SCRATCH_CUSHION_BYTES } else { 0 });
+    let short_need = slot_bytes.saturating_mul(3)
+        .saturating_add((CONVERSATION_CACHE_MIB_DEFAULT as u64) * BYTES_PER_MIB);
     match host.class {
         MemoryClass::Full128G | MemoryClass::Unknown => {
             // 128 GB Strix Halo: auto-fit up to 12 full 256K streams when RAM comfortably permits
             // (with a 4 GiB runtime scratch/working-set cushion above 4 streams), keeping 4 streams as the floor
-            // whenever headroom fits 4 full slots + 9,700 MiB conversation cache.
-            let cache_bytes = (CONVERSATION_CACHE_MIB_DEFAULT as u64) * BYTES_PER_MIB;
+            // whenever headroom fits 4 full slots.
             if ckpt.weights_bytes > 0 {
                 for &streams in &[12i64, 8, 6] {
                     let need = slot_bytes
                         .saturating_mul(streams as u64)
-                        .saturating_add(cache_bytes)
                         .saturating_add(WIDE_STREAM_SCRATCH_CUSHION_BYTES);
-                    if headroom >= need {
+                    if full_headroom >= need {
                         return Some(UmaDefaults {
                             class: host.class,
                             streams,
                             ctx: CTX_DEFAULT,
                             short_streams: 0,
                             short_ctx: 0,
-                            conversation_cache_mib: CONVERSATION_CACHE_MIB_DEFAULT,
+                            conversation_cache_mib: full_cache_mib,
                             host_reserve_mib: reserve_mib,
                         });
                     }
                 }
             }
-            if ckpt.weights_bytes == 0 || headroom >= slot_bytes.saturating_mul(4).saturating_add(cache_bytes) {
-                Some(UmaDefaults { host_reserve_mib: reserve_mib, ..full_128g_defaults(host.class) })
-            } else if headroom >= slot_bytes.saturating_mul(3).saturating_add((CACHE_96G_MIB as u64) * BYTES_PER_MIB) {
+            if ckpt.weights_bytes == 0 || full_headroom >= four_need {
+                Some(UmaDefaults { host_reserve_mib: reserve_mib, ..full_128g_defaults(host.class, full_cache_mib) })
+            } else if headroom >= short_need {
                 // Tighter headroom on 128 GB (e.g. 80-95 GB pack with background memory pressure): 2 full + 2 short.
                 // Require 3 full-slot equivalents so static KV (2 full + 2 short 64K slots) stays inside budget.
                 Some(UmaDefaults {
@@ -2010,7 +2024,7 @@ pub(super) fn recommend_with_run(
                     ctx: CTX_DEFAULT,
                     short_streams: 2,
                     short_ctx: 65536,
-                    conversation_cache_mib: CACHE_96G_MIB,
+                    conversation_cache_mib: CONVERSATION_CACHE_MIB_DEFAULT,
                     host_reserve_mib: reserve_mib,
                 })
             } else {
@@ -2020,7 +2034,7 @@ pub(super) fn recommend_with_run(
                     ctx: CTX_DEFAULT,
                     short_streams: 0,
                     short_ctx: 0,
-                    conversation_cache_mib: CACHE_96G_MIB,
+                    conversation_cache_mib: full_cache_mib,
                     host_reserve_mib: reserve_mib,
                 })
             }
@@ -2028,52 +2042,51 @@ pub(super) fn recommend_with_run(
         MemoryClass::Mid96G => {
             // 96 GB Strix Halo: compact Qwen4 MoE packs (~20-26 GB weights, demand-paged PLE) can fit 6-8 full
             // 256K streams; dense ~14-18 GB packs fit 4 full 256K streams; larger packs step down smoothly.
-            let cache_bytes = (CACHE_96G_MIB as u64) * BYTES_PER_MIB;
             if ckpt.is_qwen4 && !ckpt.is_qwen4_dense && ckpt.weights_bytes > 0 {
                 for &streams in &[8i64, 6, 4] {
                     let cushion = if streams > 4 { WIDE_STREAM_SCRATCH_CUSHION_BYTES } else { 0 };
-                    let need = slot_bytes.saturating_mul(streams as u64).saturating_add(cache_bytes).saturating_add(cushion);
-                    if headroom >= need {
+                    let need = slot_bytes.saturating_mul(streams as u64).saturating_add(cushion);
+                    if full_headroom >= need {
                         return Some(UmaDefaults {
                             class: host.class,
                             streams,
                             ctx: CTX_DEFAULT,
                             short_streams: 0,
                             short_ctx: 0,
-                            conversation_cache_mib: CACHE_96G_MIB,
+                            conversation_cache_mib: full_cache_mib,
                             host_reserve_mib: reserve_mib,
                         });
                     }
                 }
             }
-            if ckpt.is_qwen4_dense && ckpt.weights_bytes > 0 && headroom >= slot_bytes.saturating_mul(4).saturating_add(cache_bytes) {
+            if ckpt.is_qwen4_dense && ckpt.weights_bytes > 0 && full_headroom >= four_need {
                 Some(UmaDefaults {
                     class: host.class,
                     streams: 4,
                     ctx: CTX_DEFAULT,
                     short_streams: 0,
                     short_ctx: 0,
-                    conversation_cache_mib: CACHE_96G_MIB,
+                    conversation_cache_mib: full_cache_mib,
                     host_reserve_mib: reserve_mib,
                 })
-            } else if ckpt.is_qwen4 && ckpt.weights_bytes > 0 && headroom >= slot_bytes.saturating_mul(3).saturating_add(cache_bytes) {
+            } else if ckpt.is_qwen4 && ckpt.weights_bytes > 0 && headroom >= short_need {
                 Some(UmaDefaults {
                     class: host.class,
                     streams: 3,
                     ctx: CTX_DEFAULT,
                     short_streams: 1,
                     short_ctx: 65536,
-                    conversation_cache_mib: CACHE_96G_MIB,
+                    conversation_cache_mib: CONVERSATION_CACHE_MIB_DEFAULT,
                     host_reserve_mib: reserve_mib,
                 })
-            } else if headroom >= slot_bytes.saturating_mul(2).saturating_add(cache_bytes) || ckpt.weights_bytes == 0 {
+            } else if full_headroom >= slot_bytes.saturating_mul(2) || ckpt.weights_bytes == 0 {
                 Some(UmaDefaults {
                     class: host.class,
                     streams: 2,
                     ctx: CTX_DEFAULT,
                     short_streams: 0,
                     short_ctx: 0,
-                    conversation_cache_mib: CACHE_96G_MIB,
+                    conversation_cache_mib: full_cache_mib,
                     host_reserve_mib: reserve_mib,
                 })
             } else {
@@ -2083,7 +2096,7 @@ pub(super) fn recommend_with_run(
                     ctx: 131072,
                     short_streams: 1,
                     short_ctx: 32768,
-                    conversation_cache_mib: CACHE_TIGHT_MIB,
+                    conversation_cache_mib: CONVERSATION_CACHE_MIB_DEFAULT,
                     host_reserve_mib: reserve_mib,
                 })
             }
@@ -2094,20 +2107,20 @@ pub(super) fn recommend_with_run(
             ctx: 32768,
             short_streams: 0,
             short_ctx: 0,
-            conversation_cache_mib: CACHE_TIGHT_MIB,
+            conversation_cache_mib: full_cache_mib,
             host_reserve_mib: reserve_mib,
         }),
     }
 }
 
-fn full_128g_defaults(class: MemoryClass) -> UmaDefaults {
+fn full_128g_defaults(class: MemoryClass, full_cache_mib: i64) -> UmaDefaults {
     UmaDefaults {
         class,
         streams: 4,
         ctx: CTX_DEFAULT,
         short_streams: 0,
         short_ctx: 0,
-        conversation_cache_mib: CONVERSATION_CACHE_MIB_DEFAULT,
+        conversation_cache_mib: full_cache_mib,
         host_reserve_mib: HOST_RESERVE_MIB_DEFAULT,
     }
 }
@@ -2720,7 +2733,7 @@ mod tests {
         let d128_q4 = recommend_defaults(&host_128, &q4_408, true).unwrap();
         assert_eq!(d128_q4.streams, 12);
         assert_eq!(d128_q4.ctx, 262144);
-        assert_eq!(d128_q4.conversation_cache_mib, 9700);
+        assert_eq!(d128_q4.conversation_cache_mib, 0);
 
         // Under CRUCIBLE_PLE_HOST=1, demand-paged PLE (20 GiB) is not double-charged against UMA headroom;
         // with ple_host=false (GPU-resident PLE), ple_bytes IS charged and reduces auto-fitted streams.
@@ -2751,11 +2764,11 @@ mod tests {
 
         let d96_q4 = recommend_defaults(&host_96, &q4_408, true).unwrap();
         assert!(d96_q4.streams >= 6, "96 GB with 20 GiB Qwen4 EXL3 + ple_host=true fits >=6 streams: {d96_q4:?}");
-        assert_eq!(d96_q4.conversation_cache_mib, 4096);
+        assert_eq!(d96_q4.conversation_cache_mib, 0);
 
         let d96_fn = recommend_defaults(&host_96, &fn_305, true).unwrap();
         assert_eq!(d96_fn.streams, 2);
-        assert_eq!(d96_fn.conversation_cache_mib, 2048);
+        assert_eq!(d96_fn.conversation_cache_mib, qsa_cache_mib(d96_fn.short_streams == 0, false));
 
         assert_eq!(recommend_defaults(&host_128, &hy4, true), None);
     }
@@ -3038,18 +3051,18 @@ mod tests {
         assert!((fp16_fp8_1m as f64 / gib - 23.46).abs() < 0.05);
         assert!((q8_fp8_1m as f64 / gib - 13.14).abs() < 0.05);
 
-        // 128 GiB UMA headroom (125.08 GiB MemTotal - 11 GiB reserve - 4.55 GiB prefill arena - 9.47 GiB conv cache):
+        // 128 GiB UMA headroom (125.08 GiB MemTotal - 11 GiB reserve - 4.55 GiB prefill arena - 2 GiB legacy cache):
         let mem_total = 131_156_768u64 * 1024;
         let overhead = (HOST_RESERVE_MIB_DEFAULT as u64 + 4656 + CONVERSATION_CACHE_MIB_DEFAULT as u64) * BYTES_PER_MIB;
         let headroom_408 = mem_total - overhead - (20_100u64 * BYTES_PER_MIB);
         let headroom_fp8 = mem_total - overhead - (37_400u64 * BYTES_PER_MIB);
         let slots_fp16_408 = headroom_408 / fp16_exl3_37k;
         let slots_q8_408 = headroom_408 / q8_exl3_37k;
-        assert_eq!(slots_fp16_408, 3);
+        assert_eq!(slots_fp16_408, 4);
         assert!(slots_q8_408 >= 6, "expected >=6 1M slots on 4.08bpw under Q8, got {slots_q8_408}");
         let slots_fp16_fp8 = headroom_fp8 / fp16_fp8_1m;
         let slots_q8_fp8 = headroom_fp8 / q8_fp8_1m;
-        assert_eq!(slots_fp16_fp8, 2);
+        assert_eq!(slots_fp16_fp8, 3);
         assert!(slots_q8_fp8 >= 4, "expected >=4 1M slots on FP8 under Q8, got {slots_q8_fp8}");
 
         // 256K Q8 slot savings (~5.47 GiB -> ~3.09 GiB, -43.5% with FP32 pool)

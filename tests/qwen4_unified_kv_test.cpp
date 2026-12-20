@@ -370,7 +370,7 @@ void TestPrefixSharingAndTenantIsolation() {
   std::printf("PASS TestPrefixSharingAndTenantIsolation\n");
 }
 
-// 4. Thermal-safe async SSD spill & SHA-256 reload (--state-dir) + 73.0 C fail-closed guard.
+// 4. Thermal-safe async SSD spill & SHA-256 reload (--state-dir) + 75.0 C fail-closed guard.
 void TestThermalSafeSsdSpillAndReload() {
   namespace fs = std::filesystem;
   const fs::path tmp_dir = fs::temp_directory_path() / ("qwen4_kv_spill_test_" + std::to_string(::getpid()));
@@ -393,11 +393,14 @@ void TestThermalSafeSsdSpillAndReload() {
   opts.cache_budget_bytes = 16 * kGdnBytes;
   opts.state_dir = tmp_dir.string();
   opts.state_disk_gib = 1;
-  opts.state_disk_write_gib_per_day = 10;
+  opts.state_disk_write_gib_per_day = -1;
+  opts.state_disk_max_temp_c = 75;
   opts.runtime_identity_key = "qwen4_moe|fp16|bf16|exact=0|ablate=off|v1";
 
   {
     QsaUnifiedKvController ctrl(slab, opts);
+    CHECK(ctrl.KvPoolStatusJson().find(R"("daily_budget_bytes":null)") != std::string::npos);
+    CHECK(ctrl.KvPoolStatusJson().find(R"("nvme_throttle_c":75.0)") != std::string::npos);
     auto& thermal = ctrl.ThermalReaderForTest();
     fs::create_directories(tmp_dir / "proc/self");
     std::ofstream(tmp_dir / "proc/self/mountinfo") << "1 0 0:42 / / rw - nfs4 server:/state rw\n";
@@ -439,8 +442,8 @@ void TestThermalSafeSsdSpillAndReload() {
     CHECK(slab.ReadGdn(0) == saved_gdn);
     ctrl.ReleaseSlot(0, 128, /*keep_in_cache=*/true);
 
-    // Thermal gate at >= 73.0 C MUST fail closed (O(1) DropThermal, zero disk writes)!
-    ctrl.SetNvmeTempOverrideForTest(73.0);
+    // Thermal gate at >= 75.0 C MUST fail closed (O(1) DropThermal, zero disk writes)!
+    ctrl.SetNvmeTempOverrideForTest(75.0);
     const std::string hot_json = ctrl.KvPoolStatusJson();
     CHECK(hot_json.find("\"state\":\"throttled_thermal\"") != std::string::npos);
     const uint64_t spills_before = ctrl.Pool().Stats().spills_completed;
@@ -449,6 +452,26 @@ void TestThermalSafeSsdSpillAndReload() {
     CHECK(ctrl.Pool().Stats().spills_completed == spills_before);
     CHECK(ctrl.Pool().GetSpillBudget().Stats().drop_thermal == 2);
     spill_test::CheckDropCounters(ctrl.KvPoolStatusJson(), ctrl.Pool().GetSpillBudget().Stats());
+  }
+  // A read-only restart must reuse the same pages, without a sampler or any new writes.
+  opts.state_disk_write_gib_per_day = 0;
+  opts.state_disk_max_temp_c = 0;
+  {
+    QsaUnifiedKvController ctrl(slab, opts);
+    CHECK(!ctrl.ThermalReaderForTest().SamplerRunningForTest());
+    const auto status = ctrl.KvPoolStatusJson();
+    CHECK(status.find(R"("daily_budget_bytes":0)") != std::string::npos);
+    CHECK(status.find(R"("state":"throttled_cap")") != std::string::npos);
+    CHECK(status.find(R"("nvme_temp_c":null)") != std::string::npos);
+    auto prompt = MakeTokens(300, 128);
+    prompt.push_back(9999);
+    auto resumed = ctrl.OpenRequest(3, 0, 3, kLocalTenant, prompt, {}, "auto");
+    CHECK(resumed.ok && resumed.matched_tokens == 128);
+    ctrl.ReleaseSlot(0, 128, true);
+    ctrl.SpillColdPages(4);
+    ctrl.FlushSpills();
+    CHECK(ctrl.Pool().Stats().spills_completed == 0);
+    CHECK(ctrl.Pool().GetSpillBudget().Stats().drop_write_cap > 0);
   }
   fs::remove_all(tmp_dir);
   std::printf("PASS TestThermalSafeSsdSpillAndReload\n");
@@ -530,7 +553,8 @@ void TestKvPoolStatusJsonSchemaAndSanitization() {
   CHECK(json.find("\"page_bytes\":1351680") != std::string::npos);
   CHECK(json.find("\"pages_shared\":0") != std::string::npos);
   CHECK(json.find("\"psi_some_avg10\":0.42") != std::string::npos);
-  CHECK(json.find("\"nvme_throttle_c\":73.0") != std::string::npos);
+  CHECK(json.find("\"nvme_throttle_c\":0.0") != std::string::npos);
+  CHECK(json.find(R"("daily_budget_bytes":322122547200)") != std::string::npos);
   CHECK(json.find("\"state\":\"disabled\"") != std::string::npos);
   CHECK(json.find("/secret/path") == std::string::npos);
   std::printf("PASS TestKvPoolStatusJsonSchemaAndSanitization\n");
@@ -1334,6 +1358,7 @@ void TestEagerWriteThroughSharedPrefixAndThermalGate() {
   opts.recurrent_checkpoint_bytes = kGdnBytes;
   opts.state_dir = tmp_dir.string();
   opts.state_disk_gib = 1;
+  opts.state_disk_max_temp_c = 73;
   opts.state_disk_write_gib_per_day = 10;
   opts.runtime_identity_key = "qwen4-test-wt";
 
@@ -1502,6 +1527,7 @@ void TestDecodeCommandsDoNoHostProbes() {
   opts.cache_budget_bytes = 16 * kGdnBytes;
   opts.state_dir = (root / "state").string();
   opts.state_disk_gib = 1;
+  opts.state_disk_max_temp_c = 73;
   opts.state_disk_write_gib_per_day = 10;
   opts.runtime_identity_key = "qwen4-test-hotpath";
   {
@@ -1819,6 +1845,7 @@ static void TestRetryMissingCheckpointAtShutdown() {
   opts.recurrent_checkpoint_bytes = 256;
   opts.state_dir = dir.string();
   opts.state_disk_gib = 1;
+  opts.state_disk_max_temp_c = 73;
   opts.state_disk_write_gib_per_day = 10;
   opts.runtime_identity_key = "qwen4-stop";
   auto ids = MakeTokens(500, 128);
@@ -2030,6 +2057,7 @@ static void TestControllerTransitions() {
   opts.recurrent_checkpoint_bytes = 32;
   opts.cache_budget_bytes = 128;
   opts.state_dir = dir.string();
+  opts.state_disk_max_temp_c = 73;
   opts.state_disk_gib = opts.state_disk_write_gib_per_day = 1;
   opts.runtime_identity_key = "qwen-trace";
   std::mt19937 rng(0x51a17);

@@ -65,7 +65,7 @@ class BatchPrefixCache {
                    bool slot_resume = true, bool checkpoints = false,
                    uint64_t host_reserve = crucible::kDefaultHostReserve,
                    std::optional<crucible::StateDiskOptions> disk = std::nullopt, bool probation = true,
-                   int idle_minutes = 30, const crucible::pd::Options& pd = {})
+                   int idle_minutes = 0, const crucible::pd::Options& pd = {})
       : engine_(engine), session_replay_(session_replay), slot_resume_(slot_resume),
         checkpoint_bytes_(session_replay && checkpoints ? CheckpointBytes(engine, streams, budget) : 0),
         cut_bytes_(CutBytes(engine, budget - checkpoint_bytes_)),
@@ -2645,7 +2645,7 @@ class BatchSpecDecoder : public BatchMtpSlots {
 // The disk tier's stop rule (kStateFlushSeconds, KeepRunningOnTerm): engine/serve/state_stop.h.
 // The disk tier's options: the directory names the state epoch, the checkpoint and every state-changing setting.
 inline crucible::StateDiskOptions BatchStateDiskOptions(const std::string& checkpoint, const std::string& dir, int gib,
-                                                        int prefill_rows, bool vision, int write_gib_per_day,
+                                                        int prefill_rows, bool vision, int write_gib_per_day, int max_temp_c,
                                                         int mtp_rows, int write_delay_ms = 0, bool ladder = false,
                                                         const std::string& lora_sha256 = {}) {
   // The state epoch (state_epoch.h): stamped into the binary by the build. An unstamped binary uses its own sha256.
@@ -2666,7 +2666,8 @@ inline crucible::StateDiskOptions BatchStateDiskOptions(const std::string& check
   options.identity = identity.sha;
   options.directory = identity.directory;
   options.budget = uint64_t(gib) << 30;
-  options.write_per_day = uint64_t(write_gib_per_day) << 30;
+  options.write_per_day = crucible::DailyWriteBytes(write_gib_per_day);
+  options.thermal_pause_celsius = max_temp_c;
   options.write_delay_ms = unsigned(std::max(write_delay_ms, 0));
   options.ladder = ladder;
   return options;
@@ -2720,7 +2721,7 @@ class BatchedServeLoop {
                         settings.short_streams,settings.short_ctx,settings.session_replay,settings.slot_resume,
                         settings.slot_checkpoints,settings.vision,settings.host_reserve_mib,settings.state_dir,
                         settings.state_disk_gib,settings.cache_probation,settings.state_write_gib_per_day,
-                        settings.cache_idle_minutes,settings.mtp_window,draft_blocks,settings.state_write_delay_ms,
+                        settings.state_disk_max_temp_c,settings.cache_idle_minutes,settings.mtp_window,draft_blocks,settings.state_write_delay_ms,
                         settings.state_disk_ladder,settings.state_disk_fork,settings.fit,cli,
                         settings.dflash, settings.pd, settings.kv_min_segments, settings.kv_idle_shrink_seconds,
                         lora_host ? &*lora_host : nullptr))
@@ -2761,7 +2762,7 @@ class BatchedServeLoop {
   int Setup(const std::string& checkpoint, int context, int streams, int prefill_rows, int cache_mib,
             int short_streams, int short_ctx, bool session_replay, bool slot_resume, bool slot_checkpoints,
             bool vision, int host_reserve_mib, const std::string& state_dir, int state_disk_gib,
-            bool cache_probation, int state_write_gib_per_day, int cache_idle_minutes, int mtp_window,
+            bool cache_probation, int state_write_gib_per_day, int state_disk_max_temp_c, int cache_idle_minutes, int mtp_window,
             const std::vector<int>& draft_blocks, int state_write_delay_ms, bool state_disk_ladder,
             bool state_disk_fork, bool fit, bool cli, const std::string& dflash, const crucible::pd::Options& pd,
             uint32_t kv_min_segments, double kv_idle_shrink_seconds,
@@ -2850,6 +2851,7 @@ class BatchedServeLoop {
     pool_opts.state_dir = state_dir;
     pool_opts.state_disk_gib = state_disk_gib;
     pool_opts.state_disk_write_gib_per_day = state_write_gib_per_day;
+    pool_opts.state_disk_max_temp_c = state_disk_max_temp_c;
     pool_opts.state_disk_write_delay_ms = state_write_delay_ms;
     pool_opts.runtime_identity_key = engine.PagedSpillIdentityKey(checkpoint, vision);
     engine.ConfigurePagedKvPool(std::move(pool_opts));
@@ -2866,7 +2868,7 @@ class BatchedServeLoop {
     std::optional<crucible::StateDiskOptions> disk;
     if (!state_dir.empty())
       disk = BatchStateDiskOptions(checkpoint, state_dir, state_disk_gib, engine.PrefillRows(), vision,
-                                   state_write_gib_per_day, mtp_rows, state_write_delay_ms, state_disk_ladder,
+                                   state_write_gib_per_day, state_disk_max_temp_c, mtp_rows, state_write_delay_ms, state_disk_ladder,
                                    engine.LmHeadLoraSha256());
     cache_ = std::make_unique<BatchPrefixCache>(engine, cache_budget, session_replay, streams, slot_resume,
                                                 slot_checkpoints, uint64_t(host_reserve_mib) << 20, std::move(disk),

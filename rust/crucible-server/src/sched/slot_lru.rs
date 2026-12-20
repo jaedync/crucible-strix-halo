@@ -602,7 +602,7 @@ pub fn guard_prompt_cache_ram_margin(req: PromptCacheRamMarginRequest) -> Prompt
     let margin_gib = req.prompt_cache_ram_margin_gib.clamp(0, MAX_PROMPT_CACHE_RAM_MARGIN_GIB);
     let requested_cache = req.requested_cache_mib.max(0);
     let base_reserve = req.host_reserve_mib.max(0);
-    if !req.ple_host_streaming || margin_gib == 0 || requested_cache == 0 {
+    if !req.ple_host_streaming || margin_gib == 0 {
         return PromptCacheMarginDecision {
             effective_cache_mib: requested_cache,
             effective_host_reserve_mib: base_reserve,
@@ -784,6 +784,19 @@ mod tests {
 
     #[test]
     fn ple_page_cache_ram_margin_guard_clamps_cache_and_respects_flags() {
+        // Paged QSA still needs space for PLE when no separate host snapshots are allocated.
+        let paged = guard_prompt_cache_ram_margin(PromptCacheRamMarginRequest {
+            available_for_cache_and_reserve_mib: Some(20 * 1024),
+            requested_cache_mib: 0,
+            host_reserve_mib: 11264,
+            explicit_host_reserve: false,
+            ple_host_streaming: true,
+            prompt_cache_ram_margin_gib: DEFAULT_PROMPT_CACHE_RAM_MARGIN_GIB,
+            explicit_margin: false,
+        });
+        assert_eq!(paged.effective_host_reserve_mib, 14 * 1024);
+        assert_eq!(paged.effective_cache_mib, 0);
+
         // Default 14 GiB margin under PLE host streaming: 20 GiB available => reserve raised to 14336 MiB, cache clamped to 6144 MiB.
         let dec = guard_prompt_cache_ram_margin(PromptCacheRamMarginRequest {
             available_for_cache_and_reserve_mib: Some(20 * 1024),
@@ -1119,7 +1132,7 @@ mod tests {
             });
             prop_assert!(dec.effective_cache_mib >= 0);
             prop_assert!(dec.effective_cache_mib <= requested_cache_mib);
-            if margin_gib > 0 && requested_cache_mib > 0 {
+            if margin_gib > 0 {
                 if !explicit_reserve || explicit_margin {
                     prop_assert!(dec.effective_host_reserve_mib >= margin_gib * 1024);
                 }

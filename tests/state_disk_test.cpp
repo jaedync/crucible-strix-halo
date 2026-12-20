@@ -2199,6 +2199,7 @@ void ThermalGuard() {
   std::atomic<int> temp_c = 45;
   std::atomic<int> polls = 0;
   auto opts = Options("z", logs, "thermal-guard");
+  assert(opts.thermal_pause_celsius == 0);
   opts.thermal_pause_celsius = 73;
   opts.thermal_poll_seconds = 0.05;
   opts.thermal_log_seconds = 60.0;

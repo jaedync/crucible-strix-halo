@@ -79,8 +79,8 @@ def _common(p):
     p.add_argument("--pack", choices=sorted(packs.PACKS), default=None, help="model pack in bits per weight (default 4.05; 3.05 on a 96 GB machine)")
     p.add_argument("--models-dir", type=Path, default=None, help="folder for the pack (default: models/ in this folder)")
     p.add_argument("--state-dir", type=Path, default=None,
-                   help="conversation cache on the disk; a new folder that only you can change, also on another disk "
-                        "(default ~/.cache/crucible/states)")
+                   help="save the conversation cache in a private folder "
+                        "(default: ~/.cache/crucible/states if setup detects a local SSD, otherwise memory only)")
     p.add_argument("--no-state-dir", action="store_true", help="keep the conversation cache in memory only")
     p.add_argument("--state-disk-gib", type=int, default=None, help="largest size of the cache on the disk (default 200)")
     p.add_argument("--state-write-gib-day", type=_gib_day, default=None, metavar="N",
@@ -290,13 +290,13 @@ def _validate(s, host):
         sd = Path(os.path.abspath(s.state_dir))
         problem = settings_mod.state_dir_problem(home, s.repo, sd)
         if problem and settings_mod.state_dir_verdict(home, s.repo, sd).code not in doctor.CONTENT_CODES:
-            host.out(f"The state folder is not accepted: {problem} Use a folder that only you can change, for example "
-                     "--state-dir ~/.cache/crucible/states or a folder of its own on another disk, or --no-state-dir.")
+            host.out(f"The state folder is not accepted: {problem} "
+                     "Use --state-dir DIR with a private folder on a local SSD, or use --no-state-dir.")
             return False
         if problem:
             host.out(f"The state folder is not accepted: {problem} Crucible removes this folder with "
                      "./crucible uninstall --remove-models, so it must be a new or empty folder. "
-                     "Use --state-dir ~/.cache/crucible/states or --no-state-dir.")
+                     "Use --state-dir DIR on a local SSD, or use --no-state-dir.")
             return False
     return True
 

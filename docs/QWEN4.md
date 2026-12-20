@@ -78,10 +78,10 @@ The draft model needs about 10 MiB of KV storage per slot in addition to its sha
 `ngram_embedding.safetensors` file is present (pass `CRUCIBLE_PLE_HOST=1` explicitly for sharded FP8 checkpoints), sets
 the default model ID to `qwen4-35b-a3b`, and prepends `.crucible/rocm-runtime/lib` automatically when a private ROCm
 runtime is installed.
-Without extra flags, it starts with `--ctx 262144` (native RoPE without YaRN; Qwen4 supports native RoPE up to 1M
-tokens), `--conversation-cache-mib 9700 --host-reserve-mib 11264` on the batched server (with automatic memory-fit
-fallback on smaller-memory hosts; `--serial` and `--dflash` start with the cache off, and `--serial` keeps the requested context), and `--clamp-max-tokens` enabled (use `--no-clamp-max-tokens` to reject oversized
-`max_tokens` with HTTP 400). A request with no `max_tokens` gets all the context room after its prompt
+The default context is 262144 tokens before memory fit. Qwen4 supports native RoPE up to 1M tokens.
+The paged pool shares prefixes without a separate host cache. Serial execution, fixed short slots and loop adapters use 2048 MiB by default.
+Use `--conversation-cache-mib N` to change this budget. The server clamps oversized `max_tokens` by default.
+Use `--no-clamp-max-tokens` to reject oversized values with HTTP 400. A request with no `max_tokens` gets all the context room after its prompt
 (`--default-max-tokens max`; give a number to cap it). Avoid `--ctx 1048576` unless you need full 1M context, as it
 allocates about 35 GB of KV cache per slot. Leave `CRUCIBLE_DRAFT_HEAD` unset so Qwen4 uses the fast adaptive `q2`
 draft head instead of the larger `exl3` draft head.

@@ -126,6 +126,10 @@ fn env_truthy(val: Option<&str>) -> bool {
     !v.is_empty() && !matches!(v.to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off")
 }
 
+pub(super) fn startup_disabled(enabled: bool, disabled: bool, env: Option<&str>) -> bool {
+    disabled || !(enabled || env == Some("1"))
+}
+
 /// True when environment variables opt out of automatic update checks (`CRUCIBLE_NO_UPDATE_CHECK`, `CI`, container mode).
 pub fn is_env_disabled_with<F: Fn(&str) -> Option<String>>(get_env: F) -> bool {
     if env_truthy(get_env("CRUCIBLE_NO_UPDATE_CHECK").as_deref()) {

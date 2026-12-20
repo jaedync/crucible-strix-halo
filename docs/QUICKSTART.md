@@ -4,7 +4,7 @@ This guide sets up Crucible the way we run it every day:
 
 - the **4.05 bpw pack** (the higher-quality pack),
 - the n-gram table read from the SSD (`CRUCIBLE_PLE_HOST=1`),
-- the conversation cache on the SSD (`--state-dir`), so a later turn or a restarted server continues without a full prefill,
+- the optional SSD conversation cache (`--state-dir`) for reuse across restarts,
 - 4 sessions of 262,144 tokens, image input, and an OpenAI-compatible server on `127.0.0.1:8790`.
 
 The 3.05 bpw pack (faster, lower quality), the 4.18 bpw pack (the quality of 4.05, slower) and the 16-bit
@@ -75,8 +75,8 @@ curl -fsSL https://raw.githubusercontent.com/jaedync/crucible-strix-halo/main/in
 - `--port N` sets the server port. Use it when port 8790 is busy.
 - `--dir FOLDER` sets the install folder. The folder must be new or empty. The installer refuses a folder that holds other files.
 - `--models-dir FOLDER` names the folder of the model pack. If the pack is there, setup does not download it.
-- `--no-state-dir` keeps the conversation cache in memory only. Nothing is saved at a stop. The stop messages then say
-  that the cache is in memory only and is lost.
+- `./crucible setup` suggests the default state folder only when Linux identifies a local SSD.
+  Use `--state-dir DIR` to choose a folder or `--no-state-dir` to keep states in memory.
 
 Setup uses `sudo` in one case only: the kernel parameters of step 2, after you type `yes`. It shows the exact commands first, makes a
 backup of the file, and never restarts the machine. Any other answer changes nothing. `--yes` never applies this change. The installer asks
@@ -119,7 +119,9 @@ build/crucible setup             # guided host check (GTT, NVMe temp, ROCm, TMPD
 - **Curated aliases:** `qwen4`, `qwen4-4.5`, `qwen4-5.05`, `flash-next`, `flash-next-96g`, `flash-next-4.18`, `nemochonk`, `inkling2`, `inkling2-5.10`, `glm5`, `glm5-91g`, `deepseek`, and `deepseek-1017`. `./crucible models` prints the same catalog from a source checkout.
 - **Download controls:** `build/crucible pull` shows a single-line TTY progress bar (about 4 Hz) with file size, MB/s, ETA, and total percent. Piped or non-TTY output prints clean newline summaries with zero control codes. Pass `--limit-rate <MB/s>` to cap bandwidth. Before any download starts, Crucible checks remaining bytes plus a 16 GiB SSD safety reserve (`--force-space` overrides the reserve).
 - **Guided setup:** `build/crucible setup` checks GPU GTT capacity, NVMe temperature, ROCm runtime, and `TMPDIR`. It filters the model picker to host RAM, prints safe defaults, and offers immediate launch. Pass `--check`, `--dry-run`, `--offline`, or `--model <alias>` for non-interactive runs.
-- **Automatic SSD spillover and thermal protection:** On batched Qwen4 MoE and Flash-Next runs, Crucible enables `~/.cache/crucible/states` automatically when no opt-out or YaRN switch is set. It uses only a local non-tmpfs, non-ZFS volume with at least 48 GiB free. It caps the cache at `min(64 GiB, 25% of free space)` and keeps the 300 GiB/day wear guard active. Pass `--no-state-dir` to keep KV states in memory only. If the backing NVMe controller reaches 73 C, the engine pauses new background KV spills. Reads of cached states continue until the drive cools below 73 C.
+- **Disk storage:** `serve` keeps state in memory unless you specify `--state-dir DIR`. The daily write limit is 300 GiB.
+  Use `--state-disk-max-temp-c 75` to pause writes at 75 °C. The default is 0 (off).
+  See [SSD wear](CONVERSATION_CACHE.md#ssd-wear) for read-only and unlimited writes.
 
 ## For an LLM agent that follows this guide
 
@@ -321,7 +323,7 @@ What each part does:
 | `CRUCIBLE_DRAFT_HEAD=q2` `CRUCIBLE_DRAFT_CHAIN=hc8,lead` | Faster drafts. They change the drafts only; the verify pass checks every draft. |
 | `CRUCIBLE_PF_LAUNCH_ROWS=16384+128` | Prefill launches of 16,384 rows. This is the engine default; it is named here to match the speed table. |
 | `--streams 4 --ctx 262144` | 4 sessions at the same time, each up to 262,144 tokens. |
-| `--conversation-cache-mib 9700` | Memory for the states of earlier turns, so a later turn pays only for its new tokens. With `--conversation-cache-mib 0`, every turn prefills the whole conversation again. |
+| `--conversation-cache-mib 9700` | Explicit budget for this configuration. The paged Qwen4 and Flash-Next pool can reuse prefixes with a separate host cache of 0 MiB. |
 | `--state-dir ... --state-disk-gib 200` | States that leave the memory cache go to the SSD (at most 200 GiB), also at a stop. The folder can be on any disk and holds only the states (rules: docs/CONVERSATION_CACHE.md, "Where the state folder can be"). A guard limits the writes to 300 GiB per day. |
 | `--vision` | Accepts images in requests. |
 | `--clamp-max-tokens` | Lowers `max_tokens` to the room that is left instead of refusing the request. |
@@ -329,9 +331,8 @@ What each part does:
 
 If the server stops with an out-of-memory message, lower `--streams` or `--ctx`. The server needs no key on
 `127.0.0.1`, and it has no TLS. Keep the default address, or read "Other machines and the API key" below
-([security](../SECURITY.md)). At start, `build/crucible serve` checks GitHub Releases once every 12 hours (3-second timeout).
-Interactive terminals offer an immediate verified update; non-interactive and `--systemd` runs print one notice line.
-Pass `--no-update-check`, `--offline`, or `CRUCIBLE_NO_UPDATE_CHECK=1` to disable startup checks (see [Updates](UPDATES.md)).
+([security](../SECURITY.md)). Use `--update-check` or `CRUCIBLE_UPDATE_CHECK=1` for [startup release checks](UPDATES.md).
+The default is off.
 
 **Check:**
 
@@ -422,7 +423,7 @@ curl -sS http://127.0.0.1:8790/v1/chat/completions -H 'Content-Type: application
 ```
 
 **Check:** the reply is JSON, and `choices[0].message.content` holds a short answer. With thinking on, the reply
-also holds the model's reasoning. A `max_tokens` below 1,280 turns thinking off for that request.
+also holds the model's reasoning. Use `--thinking-answer-room N` to reserve N tokens for the answer.
 
 To use Crucible from a client, set the base URL to `http://127.0.0.1:8790/v1`, the model to `crucible`, and any
 API key. More in [OpenAI clients](OPENAI_CLIENTS.md).

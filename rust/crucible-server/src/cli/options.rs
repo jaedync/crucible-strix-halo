@@ -122,6 +122,19 @@ pub fn parser(prog: &str, version: &str, columns: usize) -> Parser {
     p
 }
 
+// The wire sentinel is reserved for the word, never a negative numeric input.
+pub(crate) const UNLIMITED_WRITE_GIB: i64 = -1;
+
+fn daily_write_limit(text: &str) -> Result<Arg, Conv> {
+    if text.eq_ignore_ascii_case("unlimited") {
+        return Ok(Arg::Int(UNLIMITED_WRITE_GIB));
+    }
+    match to_int(text) {
+        Ok(n @ Arg::Int(0..=65536)) => Ok(n),
+        _ => Err(Conv::Message("expected 0..65536 or unlimited".into())),
+    }
+}
+
 fn actions() -> Vec<Action> {
     vec![
         Action {
@@ -146,6 +159,18 @@ fn actions() -> Vec<Action> {
             default_is_str: false,
             metavar: None,
             help: Some("show program's version number and exit".into()),
+            required: false,
+        },
+        Action {
+            option_strings: vec!["--update-check".into()],
+            dest: "update_check".into(),
+            kind: Kind::StoreTrue,
+            convert: None,
+            choices: None,
+            default: Arg::Bool(false),
+            default_is_str: false,
+            metavar: None,
+            help: Some("Check GitHub for a newer release at startup (off by default). CRUCIBLE_UPDATE_CHECK=1 does the same.".into()),
             required: false,
         },
         Action {
@@ -387,7 +412,7 @@ fn actions() -> Vec<Action> {
             default: Arg::None,
             default_is_str: false,
             metavar: Some("MiB".into()),
-            help: Some("Host memory for conversation snapshots in MiB. The default is 9700 with --host-reserve-mib 11264, 2048 for NemoChonk, and 0 for --serial or Hy4-flash. Set 0 to disable host snapshots. The memory fit can start a smaller cache.".into()),
+            help: Some("Host memory for conversation snapshots in MiB. Qwen4 and Flash-Next use 0 with the shared KV pool and 2048 with serial or fixed slots. Set 0 to disable host snapshots. The memory fit can start a smaller cache.".into()),
             required: false,
         },
         Action {
@@ -602,8 +627,8 @@ fn actions() -> Vec<Action> {
             choices: None,
             default: Arg::None,
             default_is_str: false,
-            metavar: Some("1..10080".into()),
-            help: Some("Batch serve with a conversation cache (default 30): a session state that no request used for this many minutes may leave the host cache (to --state-dir when set).".into()),
+            metavar: Some("0..10080".into()),
+            help: Some("Allow eviction from the host cache after N idle minutes. The default is 0 (memory pressure or a full cache only).".into()),
             required: false,
         },
         Action {
@@ -615,7 +640,19 @@ fn actions() -> Vec<Action> {
             default: Arg::None,
             default_is_str: false,
             metavar: Some("DIR".into()),
-            help: Some("Use a private directory for conversation state across restarts (absolute path, mode 0700). Paged models write 64-token .kvp pages and .gdp checkpoints in kv_pages_v1/<identity>/ on prefix reuse, eviction and bounded shutdown. Thermal and write limits apply. The legacy host cache writes a small state file and 4,096-token blocks. Example: ~/.cache/crucible/states".into()),
+            help: Some("Use a private directory for conversation state across restarts (absolute path, mode 0700). Paged models write 64-token .kvp pages and .gdp checkpoints in kv_pages_v1/<identity>/ on prefix reuse, eviction and bounded shutdown. The default daily write limit is 300 GiB. The legacy host cache writes a small state file and 4,096-token blocks. Example: ~/.cache/crucible/states".into()),
+            required: false,
+        },
+        Action {
+            option_strings: vec!["--state-disk-max-temp-c".into()],
+            dest: "state_disk_max_temp_c".into(),
+            kind: Kind::Store,
+            convert: Some(to_int),
+            choices: None,
+            default: Arg::None,
+            default_is_str: false,
+            metavar: Some("N".into()),
+            help: Some("Pause new writes to --state-dir at N degrees Celsius. The default is 0 (off).".into()),
             required: false,
         },
         Action {
@@ -634,12 +671,12 @@ fn actions() -> Vec<Action> {
             option_strings: vec!["--state-disk-write-gib-per-day".into()],
             dest: "state_disk_write_gib_per_day".into(),
             kind: Kind::Store,
-            convert: Some(to_int),
+            convert: Some(daily_write_limit),
             choices: None,
             default: Arg::None,
             default_is_str: false,
-            metavar: Some("0..65536".into()),
-            help: Some("SSD wear guard: GiB that --state-dir may write in one local day, across restarts (default 300). Above it, spills and stop flushes are refused; 0 only reads.".into()),
+            metavar: Some("0..65536|unlimited".into()),
+            help: Some("Limit SSD writes to --state-dir in GiB per local day across restarts (default 300). Use 0 for read-only access or unlimited to remove the daily limit.".into()),
             required: false,
         },
         Action {
@@ -888,10 +925,10 @@ fn actions() -> Vec<Action> {
             kind: Kind::Store,
             convert: None,
             choices: None,
-            default: Arg::Str("auto".into()),
+            default: Arg::Str("0".into()),
             default_is_str: true,
             metavar: Some("auto|N".into()),
-            help: Some("Tokens of max_tokens kept for the answer of a thinking request. auto is Halogen's max(1024, 15%% of max_tokens); 0 lets thinking use all of max_tokens.".into()),
+            help: Some("Reserve N tokens for the answer. The default is 0 (off). Use auto for the larger of 1024 tokens and 15%% of max_tokens.".into()),
             required: false,
         },
         Action {

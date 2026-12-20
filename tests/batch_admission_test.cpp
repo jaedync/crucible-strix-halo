@@ -242,9 +242,14 @@ void CheckFitRequested() {
   // The exact boundary: the requested setting at the last byte still fits.
   const Pack full;
   const AdmissionCharge charge = full.Charge(4, 262144);
-  const uint64_t exact = kAdmissionReserve + charge.new_states_bytes + 9700 * MiB;
-  assert(Fit(full, exact, 9700 * MiB, 4, 262144).step == FitStep::kRequested);
-  assert(Fit(full, exact - 1, 9700 * MiB, 4, 262144).step == FitStep::kCache);
+  for (const uint64_t cache : {2048 * MiB, 9700 * MiB}) {
+    const uint64_t exact = kAdmissionReserve + charge.new_states_bytes + cache;
+    assert(Fit(full, exact, cache, 4, 262144).step == FitStep::kRequested);
+    // At the 2048 MiB floor, a one-byte shortfall must reduce streams, not cache.
+    const auto below = Fit(full, exact - 1, cache, 4, 262144);
+    assert(below.step == (cache == 2048 * MiB ? FitStep::kStreams : FitStep::kCache));
+    assert(below.cache_budget >= 2048 * MiB);
+  }
 }
 
 void CheckFitCache() {
