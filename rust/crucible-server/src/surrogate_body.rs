@@ -3,7 +3,7 @@
 //! (ED A0 80), a UTF-16 or UTF-32 body a lone code unit, and any body a "\ud800" escape. Each one stays in Python's str.
 //! Here each one becomes its stand-in in a block that no other character of the body uses, and that block becomes the
 //! active block of the thread.
-use crucible_chat::pyjson::{self, LoadOptions};
+use crucible_chat::pyjson::{self, Duplicates, LoadOptions};
 use crucible_chat::surrogates;
 use crucible_chat::Value;
 use std::collections::BTreeSet;
@@ -104,14 +104,25 @@ fn decode(b: &[u8], base: u32) -> Option<Decoded> {
 pub fn parse(raw: &[u8], options: LoadOptions) -> Option<Value> {
     let mut base = surrogates::candidates().next()?;
     // The used blocks do not depend on base, so a second pass with a free block is the last.
-    for _ in 0..2 {
+    for pass in 0..2 {
         let decoded = decode(raw, base)?;
-        let (value, report) = pyjson::loads_lone(&decoded.text, options, base).ok()?;
+        let (value, report) = match pyjson::loads_lone(&decoded.text, options, base) {
+            Ok((value, report)) => (Some(value), report),
+            Err(_) if pass == 0 && options.duplicates == Duplicates::Refuse => {
+                // A stand-in can temporarily duplicate a real key. Probe only for occupied blocks.
+                // Never return the probe's value: the retry must still refuse real duplicates.
+                let probe = LoadOptions { duplicates: Duplicates::LastWins, ..options };
+                let (_, report) = pyjson::loads_lone(&decoded.text, probe, base).ok()?;
+                (None, report)
+            }
+            Err(_) => return None,
+        };
         if !decoded.lone && !report.lone {
-            return Some(value);
+            return value;
         }
         let used: BTreeSet<u32> = decoded.blocks.union(&report.blocks).copied().collect();
         if !used.contains(&base) {
+            let value = value?;
             surrogates::set(Some(base));
             return Some(value);
         }
@@ -125,10 +136,76 @@ mod tests {
     use crate::api::{parse_body, validate_request, ValidateOptions};
     use crucible_chat::pyjson::{dumps_with, DumpOptions};
     use crucible_chat::surrogates::{self, Scope};
+    use crucible_chat::Value;
+    use proptest::prelude::*;
 
     fn ascii(raw: &[u8]) -> String {
         let value = parse_body(raw).unwrap_or_else(|e| panic!("parse_body: {}", e.message));
         dumps_with(&value, &DumpOptions::python(true)).unwrap()
+    }
+
+    proptest! {
+        #[test]
+        fn nested_keys_and_values_preserve_utf16_units(
+            units in prop::collection::vec(0xd800u16..=0xdfff, 1..12),
+            ch in prop::char::range('\u{80}', '\u{10ffff}'),
+            slashes in 1usize..10,
+            little_endian in any::<bool>(),
+        ) {
+            let prefix = format!(r#"{{"outer":[{{"{ch}{}uD800":"雪"#, "\\".repeat(slashes));
+            let suffix = r#""}]}"#;
+            let escapes: String = units.iter().map(|u| format!(r"\u{u:04x}")).collect();
+            let utf8 = format!("{prefix}{escapes}{suffix}");
+            let utf16: Vec<_> = prefix.encode_utf16().chain(units.iter().copied()).chain(suffix.encode_utf16())
+                .flat_map(|u| if little_endian { u.to_le_bytes() } else { u.to_be_bytes() }).collect();
+
+            let mut key: Vec<_> = format!("{ch}{}", "\\".repeat(slashes / 2)).chars().map(u32::from).collect();
+            if slashes % 2 == 1 {
+                key.push(0xd800);
+            } else {
+                key.extend("uD800".chars().map(u32::from));
+            }
+            let mut text = vec![u32::from('雪')];
+            text.extend(char::decode_utf16(units).map(|r| {
+                r.map(u32::from).unwrap_or_else(|e| u32::from(e.unpaired_surrogate()))
+            }));
+            for raw in [utf8.as_bytes(), &utf16] {
+                let _scope = Scope::request();
+                let body = parse_body(raw).unwrap();
+                let object = body.get("outer").unwrap().as_list().unwrap()[0].as_dict().unwrap();
+                let (name, value) = object.first().unwrap();
+                let codes = |s: &str| s.chars().map(surrogates::py_code).collect::<Vec<_>>();
+                prop_assert_eq!(codes(name), &key[..]);
+                prop_assert_eq!(codes(value.as_str().unwrap()), &text[..]);
+                let encoded = dumps_with(&body, &DumpOptions::python(true)).unwrap();
+                let _next = Scope::request();
+                prop_assert_eq!(ascii(encoded.as_bytes()), encoded);
+            }
+        }
+
+        #[test]
+        fn a_block_collision_never_hides_a_duplicate_key(offset in 0u32..0x800, escaped in any::<bool>()) {
+            let real = char::from_u32(0xdf800 + offset).unwrap();
+            let key = if escaped {
+                dumps_with(&Value::str(real), &DumpOptions::python(true)).unwrap()
+            } else {
+                format!(r#""{real}""#)
+            };
+            let lone = format!(r#""\u{:04x}""#, 0xd800 + offset);
+            let cases = [(String::new(), true), (format!(",{lone}:3"), false), (format!(",{key}:3"), false)];
+            for (tail, expected) in cases {
+                let _scope = Scope::request();
+                let raw = format!(r#"{{"nested":{{{key}:1,{lone}:2{tail}}}}}"#);
+                let body = parse_body(raw.as_bytes());
+                prop_assert_eq!(body.is_ok(), expected);
+                prop_assert_eq!(surrogates::active(), expected.then_some(0xdf000));
+                if let Ok(body) = body {
+                    let map = body.get("nested").unwrap().as_dict().unwrap();
+                    prop_assert_eq!(map.len(), 2);
+                    prop_assert!(matches!(map[&real.to_string()], Value::Int(1)));
+                }
+            }
+        }
     }
 
     #[test]
@@ -181,6 +258,14 @@ mod tests {
         let raw = "{\"a\": \"\u{DF800}\\udb3c\\udc00\", \"\\ud800\": 1}";
         assert_eq!(ascii(raw.as_bytes()), r#"{"a": "\udb3e\udc00\udb3c\udc00", "\ud800": 1}"#);
         assert_eq!(surrogates::active(), Some(0xDF000 - 0x800));
+    }
+
+    #[test]
+    fn a_surrogate_key_does_not_duplicate_a_real_character_in_the_first_block() {
+        let _scope = Scope::request();
+        let raw = br#"{"\ud800": 1, "\udb3e\udc00": 2}"#;
+        assert_eq!(ascii(raw), std::str::from_utf8(raw).unwrap());
+        assert_eq!(surrogates::active(), Some(0xDF000));
     }
 
     #[test]
