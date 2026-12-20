@@ -142,6 +142,43 @@ impl StopSequences {
 mod tests {
     use super::*;
 
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn partitions_match_first_complete_stop(
+            text in "[ab水🦀]{0,48}",
+            mut stops in prop::collection::vec("[ab水🦀]{1,6}", 0..3),
+            suffix in "[ab水🦀]{1,3}",
+            cuts in prop::collection::vec(0usize..49, 0..16),
+        ) {
+            stops.extend([format!("a{suffix}"), suffix]);
+            // Earliest end wins. For simultaneous matches the longest removes the most text.
+            let found = stops.iter().filter_map(|s| text.find(s).map(|at| (at + s.len(), at, s))).min();
+            let visible = &text[..found.map_or(text.len(), |(_, at, _)| at)];
+            let expected = found.map(|(_, _, s)| s);
+            let mut offsets: Vec<_> = text.char_indices().map(|(i, _)| i).collect();
+            offsets.push(text.len());
+            let mut random: Vec<_> = cuts.iter().map(|i| offsets[i % offsets.len()]).collect();
+            random.sort_unstable();
+            for split in [vec![], random, offsets] {
+                let mut filter = StopSequences::new(&stops);
+                let mut output = String::new();
+                let mut start = 0;
+                for end in split.into_iter().chain([text.len()]) {
+                    output.push_str(&filter.feed(&text[start..end]));
+                    prop_assert!(visible.starts_with(&output));
+                    prop_assert_eq!(filter.stopped, found.is_some_and(|(pos, _, _)| pos <= end));
+                    start = end;
+                }
+                output.push_str(&filter.flush());
+                prop_assert_eq!(output, visible);
+                prop_assert_eq!(filter.matched.as_ref(), expected);
+                prop_assert!(filter.flush().is_empty());
+            }
+        }
+    }
+
     #[test]
     fn stop_holds_and_cuts() {
         let mut s = StopSequences::new(&["-STOP-".into()]);

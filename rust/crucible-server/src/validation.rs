@@ -208,7 +208,10 @@ fn checked_tool(function: &Dict, parameters: &Value, budget: &mut WorkBudget) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api::{validate_request, ValidateOptions};
+    use crate::dict;
     use crucible_chat::pyjson::dumps;
+    use proptest::{prelude::*, sample::select};
 
     fn v(text: &str) -> Value {
         pyjson::loads(text).expect("test JSON")
@@ -235,6 +238,138 @@ mod tests {
                 ])),
             ),
         ]))])
+    }
+
+    proptest! {
+        #[test]
+        fn only_history_closes_streamed_json_strings(key in ".{0,12}", text in ".{0,24}") {
+            let object = Value::Dict(dict! { &key => format!("{text}\n\"\\雪") });
+            let full = dumps(&object);
+            for cut in [1, 2] {
+                let prefix = Value::str(&full[..full.len() - cut]);
+                prop_assert!(json_arguments(&prefix, "messages").is_err());
+                prop_assert_eq!(dumps(&history_arguments(&prefix, "messages").unwrap()), full.as_str());
+            }
+            let key = dumps(&Value::str(key));
+            for bad in [format!("{{{key}:1,{key}:2"), format!(r#"{{{key}:"\"#), format!("{{{key}:NaN")] {
+                let error = history_arguments(&Value::str(bad), "messages").unwrap_err();
+                prop_assert_eq!((error.status, error.param.as_deref()), (400, Some("messages")));
+            }
+        }
+
+        #[test]
+        fn tools_require_unique_names_and_at_most_128_entries(
+            count in prop_oneof![8 => 0usize..8, 1 => 127usize..=129],
+            duplicate in any::<bool>(),
+        ) {
+            let tools = (0..count).map(|i| {
+                let n = if duplicate && i + 1 == count { 0 } else { i };
+                Value::Dict(dict! { "type" => "function", "function" => dict! { "name" => format!("f{n}") } })
+            }).collect();
+            let input = Value::List(tools);
+            if count > 128 || duplicate && count > 1 {
+                prop_assert!(!tools_error(&input).is_empty());
+            } else {
+                let out = validate_tools(&input).unwrap();
+                prop_assert_eq!(out.len(), count);
+                for tool in out {
+                    let params = tool.get("function").unwrap().get("parameters").unwrap();
+                    prop_assert_eq!(dumps(params), r#"{"type": "object", "properties": {}}"#);
+                }
+            }
+        }
+
+        #[test]
+        fn tool_names_count_ascii_and_parameter_names_count_characters(
+            size in select(&[0usize, 1, 63, 64, 65]),
+            first in select(&['a', '_', '-', '9', '.', 'é']),
+            width in select(&[0usize, 1, 255, 256, 257]),
+            ch in select(&['x', 'é', '雪', '🚀', '<', '>', '\n', '\r']),
+            strict in prop::option::of(any::<bool>()),
+        ) {
+            let name = first.to_string().repeat(size);
+            let key = ch.to_string().repeat(width);
+            let params = dict! { "properties" => dict! { key => true } };
+            let function = dict! { "name" => name, "strict" => strict, "parameters" => params };
+            let input = Value::List(vec![Value::Dict(dict! { "type" => "function", "function" => function })]);
+            let valid = (1..=64).contains(&size) && !matches!(first, '.' | 'é')
+                && (1..=256).contains(&width) && !"<>\n\r".contains(ch);
+            if valid {
+                let tools = validate_tools(&input).unwrap();
+                let function = tools[0].get("function").unwrap();
+                prop_assert_eq!(function.get("strict").is_some(), strict.is_some());
+                let normalized = Value::List(tools);
+                prop_assert_eq!(dumps(&Value::List(validate_tools(&normalized).unwrap())), dumps(&normalized));
+            } else {
+                prop_assert!(!tools_error(&input).is_empty());
+            }
+        }
+
+        #[test]
+        fn stop_limits_count_utf8_bytes_and_list_entries(
+            bytes in select(&[0usize, 1, 4095, 4096, 4097]),
+            ch in any::<char>(),
+            count in 0usize..=5,
+            single in any::<bool>(),
+            non_text in any::<bool>(),
+        ) {
+            let text = ch.to_string().repeat(bytes / ch.len_utf8()) + &"a".repeat(bytes % ch.len_utf8());
+            let mut values = vec![Value::str("end"); count];
+            let item = if non_text { Value::Int(1) } else { Value::str(&text) };
+            let stop = if single {
+                item
+            } else {
+                if let Some(last) = values.last_mut() { *last = item; }
+                Value::List(values)
+            };
+            let body = Value::Dict(dict! { "prompt" => "x", "seed" => 0, "stop" => stop });
+            let request = validate_request(&body, "completion", &ValidateOptions::new("m"));
+            if !single && count == 0 {
+                prop_assert!(request.unwrap().stop.is_empty());
+            } else if non_text || !(1..=4096).contains(&bytes) || !single && count > 4 {
+                let error = request.unwrap_err();
+                prop_assert_eq!((error.status, error.param.as_deref()), (400, Some("stop")));
+            } else {
+                let mut expected = vec!["end".to_string(); if single { 0 } else { count - 1 }];
+                expected.push(text);
+                prop_assert_eq!(request.unwrap().stop, expected);
+            }
+        }
+
+        #[test]
+        fn response_format_respects_route_shape_and_engine_support(
+            kind in select(&["completion", "chat"]),
+            format in select(&["text", "json_object", "json_schema", "json"]),
+            structured in any::<bool>(),
+            extra in any::<bool>(),
+            strict in select(vec![Value::Null, Value::Bool(false), Value::Bool(true), Value::Int(1)]),
+        ) {
+            let mut fields = dict! { "type" => format };
+            let bad_strict = format == "json_schema" && matches!(strict, Value::Int(_));
+            if format == "json_schema" {
+                let spec = dict! { "schema" => dict! { "type" => "object" }, "strict" => strict };
+                fields.insert("json_schema".into(), Value::Dict(spec));
+            }
+            if extra { fields.insert("unknown".into(), Value::Null); }
+            let mut body = if kind == "chat" {
+                dict! { "messages" => vec![v(r#"{"role":"user","content":"hi"}"#)] }
+            } else {
+                dict! { "prompt" => "hi" }
+            };
+            body.insert("response_format".into(), Value::Dict(fields));
+            body.insert("seed".into(), Value::Int(0));
+            let mut options = ValidateOptions::new("m");
+            options.structured = structured;
+            let result = validate_request(&Value::Dict(body), kind, &options);
+            if kind == "chat" && format != "json" && !extra && !bad_strict && (structured || format == "text") {
+                let request = result.unwrap();
+                let actual = request.constraint.as_ref().and_then(|v| v.get("kind")).and_then(Value::as_str);
+                prop_assert_eq!(actual, (format != "text").then_some(format));
+            } else {
+                let error = result.unwrap_err();
+                prop_assert_eq!((error.status, error.param.as_deref()), (400, Some("response_format")));
+            }
+        }
     }
 
     #[test]

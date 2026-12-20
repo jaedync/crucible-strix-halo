@@ -418,6 +418,79 @@ impl Request {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api::{validate_request, ValidateOptions, OUTPUT_SAMPLING_FIELDS};
+    use crucible_chat::pyjson::{dumps, loads};
+    use proptest::prelude::*;
+
+    fn phase_patch() -> impl Strategy<Value = Option<Dict>> {
+        // A supplied neutral value must survive a rebase, unlike a missing or null field.
+        prop::option::of(prop::array::uniform7(0..4u8).prop_map(|choices| {
+            let mut fields = Dict::new();
+            for (name, choice) in OUTPUT_SAMPLING_FIELDS.into_iter().zip(choices) {
+                let value = match choice {
+                    0 => continue,
+                    1 => Value::Null,
+                    2 => Value::Int(i64::from(matches!(name, "top_p" | "repetition_penalty"))),
+                    _ => Value::Int(match name {
+                        "top_p" => 0,
+                        "repetition_penalty" => 2,
+                        _ => 1,
+                    }),
+                };
+                fields.insert(name.into(), value);
+            }
+            fields
+        }))
+    }
+
+    fn overlay(active: &mut Dict, patch: Option<&Dict>) -> Option<OutputSampling> {
+        for (key, value) in patch? {
+            if !value.is_null() {
+                active.insert(key.clone(), value.clone());
+            }
+        }
+        Some(OutputSampling::from_value(active).unwrap())
+    }
+
+    proptest! {
+        #[test]
+        fn validated_phases_survive_rpc_and_rebase_in_order(
+            output in phase_patch(), tool in phase_patch(), seed in any::<u64>(),
+            k in prop::option::of(1..=MAX_THINK_MOE_TOP_K),
+            phase_prompt in prop::option::of(0..=100_000i64), in_thinking in prop::option::of(any::<bool>()),
+        ) {
+            let user = Value::Dict(dict! { "role" => "user", "content" => "hi" });
+            let body = Value::Dict(dict! {
+                "messages" => vec![user], "seed" => seed, "think_moe_top_k" => k,
+                "output_sampling" => output.clone(), "tool_sampling" => tool.clone(),
+            });
+            let mut r = validate_request(&body, "chat", &ValidateOptions::new("m")).unwrap();
+            r.phase_prompt = phase_prompt;
+            r.in_thinking = in_thinking;
+            let wire = dumps(&r.to_value());
+            let decoded = loads(&wire).unwrap();
+            let mut r = Request::from_value(decoded.as_dict().unwrap()).unwrap();
+            prop_assert_eq!(dumps(&r.to_value()), wire);
+            prop_assert_eq!((r.seed, r.phase_prompt, r.in_thinking), (seed, phase_prompt, in_thinking));
+            prop_assert_eq!(r.phased(), output.is_some() || tool.is_some() || k.is_some());
+            prop_assert_eq!(r.supplied_output_sampling, output.is_some());
+            for rebase in [false, true] {
+                if rebase {
+                    r.temperature = 0.75;
+                    r.top_k = 17;
+                    r.top_p = 0.95;
+                    r.min_p = 0.1;
+                    r.presence_penalty = -0.5;
+                    r.frequency_penalty = -1.0;
+                    r.repetition_penalty = 1.25;
+                    r.rebase_phase_sampling();
+                }
+                let mut active = r.base_sampling().engine_dict();
+                prop_assert_eq!(&r.output_sampling, &overlay(&mut active, output.as_ref()));
+                prop_assert_eq!(&r.tool_sampling, &overlay(&mut active, tool.as_ref()));
+            }
+        }
+    }
 
     #[test]
     fn from_value_reverses_to_value() {

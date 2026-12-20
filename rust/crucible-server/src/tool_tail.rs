@@ -334,3 +334,50 @@ fn drain(job: &JobRef, mut fields: Dict, pending: &PendingHandle, entry: &Entry,
 
 /// The pending list as the drain thread holds it.
 pub type PendingHandle = Arc<dyn TailPending>;
+
+#[cfg(test)]
+mod properties {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn only_unfinished_prefixes_block_a_prompt(
+            prompt in prop::collection::vec(0i64..4, 0..18),
+            operations in prop::collection::vec((any::<bool>(), 0usize..20, any::<bool>()), 1..30),
+        ) {
+            let pending = Pending::default();
+            let mut active: Vec<(Vec<i64>, Entry)> = vec![];
+            for (add, index, differs) in operations {
+                if add || active.is_empty() {
+                    let mut ids = prompt[..index.min(prompt.len())].to_vec();
+                    if differs {
+                        ids.push(4);
+                    }
+                    active.push((ids.clone(), pending.add(&ids).unwrap()));
+                } else {
+                    let (_, entry) = active.remove(index % active.len());
+                    pending.finish(&entry);
+                    prop_assert!(entry.is_set());
+                }
+                let found = pending.found(&prompt).unwrap();
+                let mut matches = active.iter().filter(|(ids, _)| prompt.starts_with(ids));
+                for entry in &found {
+                    prop_assert!(!entry.is_set());
+                    prop_assert!(matches.next().is_some_and(|(_, expected)| Arc::ptr_eq(expected, entry)));
+                }
+                prop_assert!(matches.next().is_none());
+                prop_assert_eq!(running(&pending, &prompt).unwrap(), !found.is_empty());
+            }
+        }
+
+        #[test]
+        fn common_prefix_crosses_block_boundaries(n in 0usize..800, left in 0usize..8, right in 0usize..8) {
+            let mut a = vec![7; n];
+            let mut b = a.clone();
+            a.extend(std::iter::repeat_n(1, left));
+            b.extend(std::iter::repeat_n(2, right));
+            prop_assert_eq!(shared(&a, &b), n);
+        }
+    }
+}
