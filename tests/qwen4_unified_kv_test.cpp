@@ -1708,6 +1708,29 @@ void TestBackoffSuppressesLowWaterProbesWithZeroColdPages() {
   ctrl.ReleaseSlot(2, 64, /*keep_in_cache=*/false);
   ctrl.ReleaseSlot(1, 64, /*keep_in_cache=*/false);
   ctrl.ReleaseSlot(0, 384, /*keep_in_cache=*/false);
+  // H1 regression: successful expansion clears expand_backoff_until_s_ immediately so a multi-segment
+  // request after host-RAM recovery grows without evicting cold cache.
+  {
+    MockQsaKvSlab rslab(kPageBytes, kGdnBytes, 4);
+    QsaUnifiedKvController rctrl(rslab, opts);
+    uint64_t avail_ram = 4ULL << 30;  // Below 8 GiB reserve
+    rctrl.SetHostPressureProbeForTest([&]() { return nemochonk::HostPressureSample{avail_ram, 0.0, true}; });
+    CHECK(rctrl.OpenRequest(10, 0, 10, kLocalTenant, MakeTokens(100, 256), {}, "auto").ok);
+    rctrl.ReleaseSlot(0, 256, /*keep_in_cache=*/true);  // 4 cold pages, 4 free
+    CHECK(rctrl.Pool().Counts().cold_cached_pages == 4);
+    // Trigger ceiling backoff with a 4-page request (free=4 < 4+2 -> ceiling hit, backoff set).
+    CHECK(rctrl.OpenRequest(11, 1, 11, kLocalTenant, MakeTokens(2000, 256), {}, "bypass").ok);
+    CHECK(rctrl.Pool().AllocatedSegments() == 1);
+    // Host RAM recovers immediately (still inside 5s window). Request needing 10 pages must expand 1->2->3
+    // without evicting the 4 cold pages!
+    avail_ram = 64ULL << 30;
+    const uint64_t evicts_before = rctrl.Pool().Stats().cold_evictions;
+    CHECK(rctrl.OpenRequest(12, 2, 12, kLocalTenant, MakeTokens(6000, 640), {}, "bypass").ok);
+    CHECK(rctrl.Pool().AllocatedSegments() >= 3);
+    CHECK(rctrl.Pool().Stats().cold_evictions == evicts_before);
+    rctrl.ReleaseSlot(2, 640, /*keep_in_cache=*/false);
+    rctrl.ReleaseSlot(1, 256, /*keep_in_cache=*/false);
+  }
   std::printf("PASS TestBackoffSuppressesLowWaterProbesWithZeroColdPages\n");
 }
 

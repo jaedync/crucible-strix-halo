@@ -859,8 +859,11 @@ class Dsv41PagedKvManager {
 
   bool NeedsLowWaterExpand(uint32_t need_pages, uint32_t cold_matched_pages) const noexcept {
     if (!kv_pool_->CanExpandSegment()) return false;
-    const uint64_t avail = ExpandAvailablePages(cold_matched_pages);
-    if (ElapsedSeconds() < expand_backoff_until_s_) {
+    const bool in_backoff = ElapsedSeconds() < expand_backoff_until_s_;
+    uint64_t avail = kv_pool_->AllocatableFreePages();
+    if (in_backoff) {
+      const uint32_t cold = kv_pool_->Counts().cold_cached_pages;
+      avail += cold >= cold_matched_pages ? cold - cold_matched_pages : 0;
       return avail < uint64_t(need_pages);
     }
     const uint32_t low_water = std::max<uint32_t>(1u, kv_pool_->PagesPerSegment() / 4u);
@@ -1228,6 +1231,8 @@ class Dsv41PagedKvManager {
     storage_.FreeSegment(*ret);
     pressure_.Invalidate();
     NotePoolBytes();
+    pressure_ceiling_ = false;
+    expand_backoff_until_s_ = -1e9;
     last_shrink_s_ = ElapsedSeconds();
     last_high_usage_s_ = last_shrink_s_;
     return true;

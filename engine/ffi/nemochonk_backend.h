@@ -1093,8 +1093,11 @@ class NemoSession final : public ffi::SessionBackend {
   }
   bool NeedsLowWaterExpand(uint32_t need_pages, uint32_t cold_matched_pages) const noexcept {
     if (!kv_pool_ || !kv_pool_->CanExpandSegment()) return false;
-    const uint64_t avail = ExpandAvailablePages(cold_matched_pages);
-    if (ElapsedSeconds() < expand_backoff_until_s_) {
+    const bool in_backoff = ElapsedSeconds() < expand_backoff_until_s_;
+    uint64_t avail = kv_pool_->AllocatableFreePages();
+    if (in_backoff) {
+      const uint32_t cold = kv_pool_->Counts().cold_cached_pages;
+      avail += cold >= cold_matched_pages ? cold - cold_matched_pages : 0;
       return avail < uint64_t(need_pages);
     }
     const uint32_t low_water = std::max<uint32_t>(1u, kv_pool_->PagesPerSegment() / 4u);
@@ -1354,8 +1357,9 @@ class NemoSession final : public ffi::SessionBackend {
       std::vector<uint8_t> gdp_buf;
       if (spill_store_->TryReloadGdpCheckpoint(key, gdp_buf, kNemoGdpCheckpointBytes)) {
         const uint64_t cid = ++next_gdp_ckpt_id_;
-        StoreGdpPayload(cid, std::move(gdp_buf));
-        kv_pool_->AttachGdpCheckpointByKey(key, uint32_t((b + 1) * kKvPageTokens), cid);
+        if (kv_pool_->AttachGdpCheckpointByKey(key, uint32_t((b + 1) * kKvPageTokens), cid)) {
+          StoreGdpPayload(cid, std::move(gdp_buf));
+        }
       }
       parent_hash = blk_h;
       ReclaimEvictedGdpCheckpoints();
@@ -1644,14 +1648,15 @@ class NemoSession final : public ffi::SessionBackend {
     if (rem == 0) {
       // Full 64-token boundary: attach O(1) GDP checkpoint directly to the prefix-tree node (zero KV copy!).
       const size_t block_idx = n / kKvPageTokens - 1;
-      if (const auto existing = kv_pool_->GetGdpCheckpoint(s.pool_seq_id, block_idx); existing.has_value() && !refresh) {
-        if (gdp_store_.contains(existing->checkpoint_id)) return;
-      }
+      const auto existing = kv_pool_->GetGdpCheckpoint(s.pool_seq_id, block_idx);
+      if (existing.has_value() && !refresh && gdp_store_.contains(existing->checkpoint_id)) return;
       std::vector<uint8_t> gdp(kNemoGdpCheckpointBytes);
       model_.ExtractGdpCheckpoint(s.index, gdp.data());
       const uint64_t cid = ++next_gdp_ckpt_id_;
-      StoreGdpPayload(cid, std::move(gdp));
-      kv_pool_->AttachGdpCheckpoint(s.pool_seq_id, block_idx, cid);
+      if (kv_pool_->AttachGdpCheckpoint(s.pool_seq_id, block_idx, cid)) {
+        if (existing.has_value()) EraseGdpPayload(existing->checkpoint_id);
+        StoreGdpPayload(cid, std::move(gdp));
+      }
       if (!branch_point) SupersedeOffGridLineage(s.pool_tenant, ids, meta);
       return;
     }
