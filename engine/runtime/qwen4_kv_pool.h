@@ -176,7 +176,7 @@ class QsaUnifiedKvController {
       scfg.page_payload_bytes = static_cast<size_t>(opts_.page_payload_bytes);
       scfg.runtime_identity = nemochonk::KvPageSpillStore::ComputeRuntimeIdentity(opts_.runtime_identity_key);
       spill_store_ = std::make_unique<nemochonk::KvPageSpillStore>(std::move(scfg));
-      // The decode path reads the temperature from an atomic; this thread does the sysfs probes.
+      thermal_.Configure(spill_store_->PageDirectory());
       thermal_.StartSampler();
       const PoolClock init_clk = NowClock();
       kv_pool_->RestoreDailyWrittenBytes(init_clk.day_id, spill_store_->ReadDailyLedger(init_clk.day_id));

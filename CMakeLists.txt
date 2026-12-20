@@ -1054,6 +1054,11 @@ target_compile_options(kv_page_pool_test PRIVATE -UNDEBUG)
 target_include_directories(kv_page_pool_test PRIVATE "${CMAKE_SOURCE_DIR}")
 add_test(NAME kv_page_pool_test COMMAND kv_page_pool_test)
 
+add_executable(kv_spill_thermal_test tests/kv_spill_thermal_test.cpp)
+target_compile_options(kv_spill_thermal_test PRIVATE -UNDEBUG)
+target_link_libraries(kv_spill_thermal_test PRIVATE crucible_host Threads::Threads)
+add_test(NAME kv_spill_thermal_test COMMAND kv_spill_thermal_test)
+
 add_executable(qwen4_unified_kv_test tests/qwen4_unified_kv_test.cpp)
 target_compile_options(qwen4_unified_kv_test PRIVATE -O2 -UNDEBUG)
 target_include_directories(qwen4_unified_kv_test PRIVATE "${CMAKE_SOURCE_DIR}")

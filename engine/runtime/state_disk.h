@@ -6,6 +6,7 @@
 // Files hold state derived from prompts: directory 0700, files 0600, and logs carry counts and sizes only.
 #pragma once
 #include "conversation_resume.h"
+#include "nvme_controller.h"
 #include "retained_prefix.h"
 #include "sha256.h"
 #include "snapshot_bytes.h"
@@ -199,15 +200,6 @@ struct StateDiskStats {
   uint64_t blocks_written = 0, blocks_shared = 0, pruned = 0;
   uint64_t branch_checks = 0;  // branch (prefix) checks under the lock: the eviction work that tests count
 };
-// Parse an NVMe controller name ("nvme0") from a block device name ("nvme0n1p2" or multipath "nvme0c0n1" -> "nvme0").
-inline std::string NvmeControllerName(std::string_view dev) {
-  if (dev.size() < 5 || !dev.starts_with("nvme")) return {};
-  size_t i = 4;
-  while (i < dev.size() && dev[i] >= '0' && dev[i] <= '9') ++i;
-  if (i == 4) return {};
-  if (i < dev.size() && dev[i] != 'n' && dev[i] != 'c') return {};
-  return std::string(dev.substr(0, i));
-}
 // Read the highest valid NVMe hwmon temperature (Celsius) under sysfs_root/class/nvme for `controllers` (or all nvme*
 // controllers when `controllers` is empty). Strictly read-only, non-privileged, never throws.
 inline std::optional<int> ReadNvmeTempFromSysfs(const std::filesystem::path& sysfs_root,

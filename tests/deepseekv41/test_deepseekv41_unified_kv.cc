@@ -1044,8 +1044,10 @@ static void TestH2_ReleaseSequenceFreshThermalAndStaleSampler() {
       mgr.MarkWrittenTokens(2, 128);
       mgr.CanonicalizeCompletedBlocks(1, 2, 2);
 
-      // Stop sampler and expire the reading without refreshing cached_temp_c_.
+      // The test directory may be on tmpfs, where the nominal temperature never expires.
       mgr.ThermalReaderForTest().StopSampler();
+      mgr.ThermalReaderForTest().SetHwmonRootForTest(spill_dir / "empty-hwmon");
+      mgr.ThermalReaderForTest().RefreshNow();
       mgr.ThermalReaderForTest().SetOverride(std::nullopt);
       mgr.ThermalReaderForTest().SetMaxReadingAgeForTest(std::chrono::milliseconds(0));
       usleep(2000);

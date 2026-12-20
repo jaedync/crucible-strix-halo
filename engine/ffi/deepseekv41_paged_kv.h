@@ -270,7 +270,7 @@ class Dsv41PagedKvManager {
       scfg.runtime_identity = crucible::nemochonk::KvPageSpillStore::ComputeRuntimeIdentity(
           opts_.spill_identity.empty() ? "deepseekv41-v1" : opts_.spill_identity);
       spill_store_ = std::make_unique<crucible::nemochonk::KvPageSpillStore>(std::move(scfg));
-      // The decode path reads the temperature from an atomic; this thread does the sysfs probes.
+      thermal_.Configure(spill_store_->PageDirectory());
       thermal_.StartSampler();
       const PoolClock init_clk = NowClock();
       kv_pool_->RestoreDailyWrittenBytes(init_clk.day_id, spill_store_->ReadDailyLedger(init_clk.day_id));
