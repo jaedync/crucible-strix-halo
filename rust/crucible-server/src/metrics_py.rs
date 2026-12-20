@@ -237,6 +237,44 @@ pub fn is_hex(b: u8) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn arithmetic_matches_wide_reference(a in any::<i64>(), b in any::<i64>()) {
+            let (x, y) = (Value::Int(a), Value::Int(b));
+            let (a, b) = (i128::from(a), i128::from(b));
+            for (result, expected) in
+                [(add(&x, &y), a + b), (sub(&x, &y), a - b), (mul(&x, &y), a * b), (sum([&x, &y]), a + b)]
+            {
+                let got = result.map(|n| match n {
+                    Value::Int(i) => i,
+                    _ => panic!("expected integer"),
+                });
+                prop_assert_eq!(got, i64::try_from(expected).map_err(|_| PyErr));
+            }
+        }
+
+        #[test]
+        fn division_rejects_signed_zero_and_false(n in any::<i64>(), divisor in -10i64..11) {
+            let x = Value::Int(n);
+            for zero in [Value::Float(-0.0), Value::Float(0.0), Value::Bool(false), Value::Int(0)] {
+                prop_assert!(div(&x, &zero).is_err());
+            }
+            let quotient = div(&x, &Value::Int(divisor));
+            prop_assert_eq!(quotient.is_ok(), divisor != 0);
+            if let Ok(y) = quotient {
+                prop_assert_eq!(as_float(&y).unwrap(), n as f64 / divisor as f64);
+            }
+        }
+
+        #[test]
+        fn compensated_sum_preserves_small_residual(n in -10000i64..10000, exp in 56i32..100) {
+            let huge = 2.0_f64.powi(exp);
+            let values = [Value::Float(huge), Value::Int(n), Value::Float(-huge)];
+            prop_assert_eq!(as_float(&sum(&values).unwrap()).unwrap(), n as f64);
+        }
+    }
 
     include!("metrics_py_vectors.rs");
 

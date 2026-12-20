@@ -40,6 +40,20 @@ pub(crate) fn client_value(d: &mut Dict, value: Option<&Value>) {
     client(d, value.and_then(Value::as_str));
 }
 
+pub(crate) fn finite(value: &Value) -> bool {
+    match value {
+        Value::Float(f) => f.is_finite(),
+        Value::Dict(fields) => fields.values().all(finite),
+        Value::List(items) => items.iter().all(finite),
+        _ => true,
+    }
+}
+
+// A fallback log must still be valid JSON when the request ID caused the original error.
+pub(crate) fn log_id(id: Option<&Value>) -> Value {
+    id.filter(|v| finite(v)).cloned().unwrap_or(Value::Null)
+}
+
 /// emit(line): one write per line to the process stderr, so the line does not split against engine output.
 pub fn emit(line: &str) {
     crate::conn::stderr_write(&format!("{line}\n"));
@@ -136,8 +150,9 @@ pub fn client_error_line(
 }
 
 pub fn cancel_line(request_id: &Value, completion_tokens: i64, streamed: bool, crid: Option<&str>) -> String {
-    let mut d =
-        dict! {"request_id" => request_id.clone(), "streamed" => streamed, "completion_tokens" => completion_tokens};
+    let mut d = dict! {
+        "request_id" => log_id(Some(request_id)), "streamed" => streamed, "completion_tokens" => completion_tokens,
+    };
     client(&mut d, crid);
     format!("crucible_cancel {}", dumps_log(&Value::Dict(d)))
 }
@@ -150,7 +165,7 @@ pub fn fallback_line(
     crid: Option<&str>,
     violation: bool,
 ) -> String {
-    let mut d = dict! {"request_id" => request_id.clone(), "status" => 200i64, "streamed" => streamed,
+    let mut d = dict! {"request_id" => log_id(Some(request_id)), "status" => 200i64, "streamed" => streamed,
     "error" => "tool_call_fallback", "completion_tokens" => completion_tokens};
     if let Some(i) = invalid.filter(|i| !i.is_empty()) {
         d.insert("invalid".into(), Value::str(i));
@@ -166,13 +181,13 @@ pub fn tool_pass_line(request_id: &Value, streamed: bool, calls: usize, reasons:
     let mut r: Vec<&str> = reasons.to_vec();
     r.sort();
     r.dedup();
-    let d = dict! {"request_id" => request_id.clone(), "streamed" => streamed, "calls" => calls,
+    let d = dict! {"request_id" => log_id(Some(request_id)), "streamed" => streamed, "calls" => calls,
     "reasons" => r.into_iter().map(Value::str).collect::<Vec<_>>()};
     format!("crucible_tool_pass {}", dumps_log(&Value::Dict(d)))
 }
 
 pub fn end_of_turn_kept_line(request_id: &Value, where_: &str, completion_tokens: i64, kept: i64) -> String {
-    let d = dict! {"request_id" => request_id.clone(), "where" => where_, "completion_tokens" => completion_tokens,
+    let d = dict! {"request_id" => log_id(Some(request_id)), "where" => where_, "completion_tokens" => completion_tokens,
     "kept" => kept};
     format!("crucible_end_of_turn_kept {}", dumps_log(&Value::Dict(d)))
 }
@@ -203,6 +218,27 @@ pub fn final_decode_line(turn_text: &str, owner: &Dict) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn error_log_is_one_bounded_json_record(
+            id in "[0-9a-z:_ .水-]{0,68}",
+            count in 0usize..350,
+            code in 400u16..600,
+        ) {
+            let message = "\n水\"".repeat(count);
+            let line = error_line(&Value::Int(2), code, &message, true, Some(&id));
+            prop_assert_eq!(line.lines().count(), 1);
+            let fields = pyjson::loads(line.strip_prefix("crucible_error ").unwrap()).unwrap();
+            prop_assert_eq!(
+                fields.get("error").unwrap().as_str().unwrap(),
+                message.chars().take(300).collect::<String>()
+            );
+            let valid = (1..=64).contains(&id.len()) && !id.contains([' ', '水']);
+            prop_assert_eq!(fields.get("client_request_id").and_then(Value::as_str), valid.then_some(id.as_str()));
+        }
+    }
 
     #[test]
     fn error_line_survives_a_nan_request_id() {
@@ -218,5 +254,25 @@ mod tests {
                 "x".repeat(300)
             )
         );
+    }
+
+    #[test]
+    fn log_lines_remain_json_with_a_nonfinite_request_id() {
+        let id = Value::Float(f64::NAN);
+        let turn = new_turn_for(id.clone());
+        for line in [
+            turn_line(Some(&turn), &Dict::new(), None, None),
+            prefill_line(&turn, 0, 1, 1.0, None),
+            cancel_line(&id, 1, true, None),
+            fallback_line(&id, 1, true, None, None, false),
+            tool_pass_line(&id, true, 1, &[]),
+            end_of_turn_kept_line(&id, "tool", 1, 1),
+            engine_error_line(&id, "open", None, false, false),
+        ] {
+            let options = pyjson::LoadOptions { finite_only: true, ..Default::default() };
+            let body =
+                pyjson::loads_with(line.split_once(' ').unwrap().1, options).unwrap_or_else(|_| panic!("{line}"));
+            assert!(body.get("request_id").unwrap().is_null());
+        }
     }
 }

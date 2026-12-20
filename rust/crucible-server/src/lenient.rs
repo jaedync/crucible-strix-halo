@@ -215,6 +215,29 @@ mod tests {
     use crate::api::{parse_body, validate_request, ValidateOptions};
     use crucible_chat::pyjson::dumps;
     use proptest::{prelude::*, sample::select};
+    proptest! {
+        #[test]
+        fn leniency_cannot_hide_duplicate_json_fields(field in select(&IGNORED), n in any::<i64>()) {
+            let raw = format!(r#"{{"prompt":"p","{field}":{n},"{field}":null}}"#);
+            let parsed = parse_body(raw.as_bytes()).and_then(lenient_body);
+            prop_assert_eq!(parsed.unwrap_err().status, 400);
+        }
+
+        #[test]
+        fn neutral_fields_and_null_are_interchangeable(
+            field in select(&["best_of", "suffix", "modalities", "echo", "logit_bias", "top_n_sigma"]),
+            text in ".{1,14}",
+        ) {
+            let known = Value::Dict(dict! {"prompt" => &text});
+            for value in [Value::Null, neutral_value(field).unwrap()] {
+                let (body, ignored) = lenient_body(Value::Dict(dict! {field => value, "prompt" => &text})).unwrap();
+                prop_assert_eq!(dumps(&body), dumps(&known));
+                prop_assert_eq!(ignored, [field]);
+            }
+            let err = lenient_body(Value::Dict(dict! {field => text})).unwrap_err();
+            prop_assert_eq!(err.param.as_deref(), Some(field));
+        }
+    }
 
     proptest! {
         #[test]

@@ -42,12 +42,23 @@ pub fn get() -> Tunables {
 
 /// The http.py names and values that the test process sent. An unknown name or a value of the wrong type is an error.
 pub fn apply(values: &Dict) -> Result<(), String> {
-    let mut t = get();
+    let mut current = CURRENT.write().unwrap_or_else(|e| e.into_inner());
+    *current = patched(*current, values)?;
+    Ok(())
+}
+
+fn patched(mut t: Tunables, values: &Dict) -> Result<Tunables, String> {
     for (name, value) in values {
-        let seconds = || match value {
-            Value::Int(i) => Ok(*i as f64),
-            Value::Float(f) => Ok(*f),
-            _ => Err(format!("{name}: a number")),
+        let seconds = || {
+            // The listener converts these values to Duration before sleeping.
+            let seconds = match value {
+                Value::Int(i) => *i as f64,
+                Value::Float(f) => *f,
+                _ => return Err(format!("{name}: a number")),
+            };
+            std::time::Duration::try_from_secs_f64(seconds)
+                .map(|_| seconds)
+                .map_err(|_| format!("{name}: expected a nonnegative duration"))
         };
         let count = || match value {
             Value::Int(i) if *i >= 0 => Ok(*i as usize),
@@ -68,13 +79,42 @@ pub fn apply(values: &Dict) -> Result<(), String> {
             other => return Err(format!("the tunable {other} is not mapped")),
         }
     }
-    *CURRENT.write().unwrap_or_else(|e| e.into_inner()) = t;
-    Ok(())
+    Ok(t)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn duration_patches_are_bounded(
+            bits in any::<u64>(),
+            key in prop::sample::select(&[
+                "POLL_SECONDS", "KEEPALIVE_SECONDS", "FIRST_EVENT_SECONDS", "NEXT_EVENT_SECONDS", "WATCH_SECONDS",
+                "READ_DEADLINE_SECONDS", "HEAD_DEADLINE_SECONDS", "UNKEYED_ROOM_WAIT_SECONDS", "UNKEYED_GRACE_SECONDS",
+            ]),
+        ) {
+            let seconds = f64::from_bits(bits);
+            let values = crate::dict! {key => seconds};
+            prop_assert_eq!(patched(DEFAULT, &values).is_ok(), (0.0..2.0_f64.powi(64)).contains(&seconds));
+        }
+
+        #[test]
+        fn patches_preserve_unrelated_fields(n in -10i64..1024, a in 0.0..1.0, b in 1.0..100.0) {
+            let first = patched(DEFAULT, &crate::dict! {"POLL_SECONDS" => a, "UNKEYED_PER_ADDRESS" => 4}).unwrap();
+            let second = patched(first, &crate::dict! {"POLL_SECONDS" => b, "MAX_CONNECTIONS" => n});
+            if n < 0 {
+                prop_assert!(second.is_err());
+            } else {
+                prop_assert_eq!(
+                    second.unwrap(),
+                    Tunables { poll_seconds: b, max_connections: n as usize, unkeyed_per_address: 4, ..DEFAULT }
+                );
+            }
+        }
+    }
 
     #[test]
     fn defaults_are_the_python_constants() {
@@ -95,5 +135,21 @@ mod tests {
         let mut d = Dict::new();
         d.insert("MAX_CONNECTIONS".into(), Value::Float(1.5));
         assert!(apply(&d).is_err());
+    }
+
+    #[test]
+    fn invalid_seconds_do_not_change_tunables() {
+        let before = get();
+        for invalid in [
+            Value::Int(-1),
+            Value::Float(-0.5),
+            Value::Float(f64::NAN),
+            Value::Float(f64::INFINITY),
+            Value::Float(f64::MAX),
+        ] {
+            let patch = crate::dict! {"MAX_CONNECTIONS" => 12, "WATCH_SECONDS" => invalid};
+            assert!(apply(&patch).is_err());
+            assert_eq!(get(), before);
+        }
     }
 }

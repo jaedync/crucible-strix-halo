@@ -167,7 +167,7 @@ pub fn count_pass(turn: &mut Dict, decoders: i64, rows: i64) {
 /// with no counter is left out. A bad counter leaves all of them out. A closed think turn's first job is first.
 pub fn load_fields(turns: &[&Dict]) -> Dict {
     // A counter must never fail a request.
-    load(turns).unwrap_or_default()
+    load(turns).ok().filter(|fields| fields.values().all(crate::metrics::finite)).unwrap_or_default()
 }
 
 /// _load_fields
@@ -275,4 +275,75 @@ fn prefix_fields(marks: Option<&Value>) -> Dict {
         }
     }
     fields
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn delimiter_progress_matches_longest_suffix(
+            pattern in prop::collection::vec(0i64..3, 0..17),
+            ids in prop::collection::vec(0i64..3, 0..48),
+        ) {
+            let mut matched = 0;
+            for (k, token) in ids.iter().enumerate() {
+                matched = advance_seq_match(&pattern, matched, *token);
+                let want = (0..=pattern.len()).rev().find(|&n| ids[..=k].ends_with(&pattern[..n])).unwrap();
+                prop_assert_eq!(matched, want);
+            }
+        }
+
+        #[test]
+        fn marker_encodings_count_every_token_once(
+            ids in prop::collection::vec(0i64..5, 0..50),
+            thinking in any::<bool>(),
+        ) {
+            let mut one = crate::dict! {"think_open" => thinking};
+            let mut seq = one.clone();
+            let mut matched = 0;
+            for &id in &ids {
+                count_token(&mut one, id, [1, 2, 3]);
+                count_token_seqs(&mut seq, id, 1, &[2], &[3], &mut matched);
+            }
+            let counts =
+                |d: &Dict| crate::metrics_turn::CLASS_KEYS.map(|key| crate::pyval::as_int(d.get(key)).unwrap_or(0));
+            prop_assert_eq!(counts(&one), counts(&seq));
+            prop_assert_eq!(counts(&one).into_iter().sum::<i64>(), ids.len() as i64);
+        }
+
+        #[test]
+        fn pass_averages_use_the_combined_denominator(
+            jobs in prop::collection::vec(prop::collection::vec((1i64..16,1i64..512), 0..8), 0..6),
+        ) {
+            let turns: Vec<_> = jobs
+                .iter()
+                .map(|job| {
+                    let mut turn = Dict::new();
+                    for &(d, r) in job {
+                        count_pass(&mut turn, d, r);
+                    }
+                    turn
+                })
+                .collect();
+            let fields = load_fields(&turns.iter().collect::<Vec<_>>());
+            let n = jobs.iter().flatten().count();
+            if n == 0 {
+                prop_assert!(fields.is_empty());
+            } else {
+                prop_assert_eq!(crate::pyval::as_int(fields.get("passes")), Some(n as i64));
+                let (d, r) = jobs.iter().flatten().fold((0, 0), |(a, b), (x, y)| (a + x, b + y));
+                prop_assert_eq!(crate::pyval::as_f64(fields.get("decoders_per_pass")), Some(d as f64 / n as f64));
+                prop_assert_eq!(crate::pyval::as_f64(fields.get("rows_per_pass")), Some(r as f64 / n as f64));
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_times_cannot_poison_the_combined_load() {
+        let fields = load_fields(&[&crate::dict! {"passes" => 1, "stall_s" => f64::INFINITY}]);
+        assert!(fields.is_empty());
+    }
 }

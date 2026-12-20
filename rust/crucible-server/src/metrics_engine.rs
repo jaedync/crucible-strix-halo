@@ -388,6 +388,28 @@ pub fn loggable(text: Option<&str>) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crucible_chat::Value;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn prefixed_engine_errors_require_a_complete_identifier(
+            prefix in prop::sample::select(&PREFIXES),
+            suffix in "[a-zA-Z0-9_]{0,43}",
+            extra in prop::sample::select(&["", "-", " ", "水", "\n"]),
+        ) {
+            let input = format!("{prefix}{suffix}{extra}");
+            let accepted = extra.is_empty()
+                && (1..=40).contains(&suffix.len())
+                && !suffix.starts_with(|c: char| c.is_ascii_digit());
+            prop_assert_eq!(loggable(Some(&input)), if accepted { input.as_str() } else { "other" });
+            let line = crate::metrics::engine_error_line(&Value::Null, "op", Some(&input), false, false);
+            let record =
+                crucible_chat::pyjson::loads(line.strip_prefix("crucible_engine_error ").unwrap()).unwrap();
+            prop_assert_eq!(record.get("error_sha256").is_some(), !accepted);
+            prop_assert!(record.get("text").is_none());
+        }
+    }
 
     #[test]
     fn known_texts_are_sorted() {

@@ -134,6 +134,8 @@ impl StopSequences {
     }
 
     pub fn flush(&mut self) -> String {
+        // A later feed cannot retract a prefix that the caller has already received.
+        self.counts.fill(0);
         std::mem::take(&mut self.pending).into_iter().collect()
     }
 }
@@ -143,6 +145,28 @@ mod tests {
     use super::*;
 
     use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn flushed_segments_never_match_across_a_boundary(segments in prop::collection::vec("[水🍏ab]{0,9}", 1..15)) {
+            let stop = "水🍏";
+            let mut filter = StopSequences::new(&[stop.into()]);
+            for segment in segments {
+                let mut visible = String::new();
+                for c in segment.chars() {
+                    visible += &filter.feed_owned(c.to_string());
+                }
+                visible += &filter.flush();
+                let expected = segment.split_once(stop);
+                prop_assert_eq!(visible, expected.map_or(segment.as_str(), |(s, _)| s));
+                prop_assert_eq!(filter.stopped, expected.is_some());
+                if filter.stopped {
+                    prop_assert!(filter.feed_owned(segment).is_empty());
+                    break;
+                }
+            }
+        }
+    }
 
     proptest! {
         #[test]
@@ -186,5 +210,14 @@ mod tests {
         assert_eq!(s.feed("OP-tail"), "");
         assert!(s.stopped);
         assert_eq!(s.matched.as_deref(), Some("-STOP-"));
+    }
+
+    #[test]
+    fn flush_releases_the_partial_match() {
+        let mut filter = StopSequences::new(&["水a".into()]);
+        assert_eq!(filter.feed("水"), "");
+        assert_eq!(filter.flush(), "水");
+        assert_eq!(filter.feed("a"), "a");
+        assert!(!filter.stopped);
     }
 }

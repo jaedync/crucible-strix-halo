@@ -212,6 +212,35 @@ mod tests {
     use crate::dict;
     use crucible_chat::pyjson::dumps;
     use proptest::{prelude::*, sample::select};
+    proptest! {
+        #[test]
+        fn argument_object_and_json_text_are_equivalent(
+            key in "[a-z水]{1,10}",
+            value in ".{0,18}",
+            n in any::<i64>(),
+        ) {
+            let args = Value::Dict(dict! {&key => vec![Value::str(value), Value::Dict(dict! {"n" => n})]});
+            let encoded = dumps(&args);
+            for input in [args, Value::str(&encoded)] {
+                prop_assert_eq!(&dumps(&json_arguments(&input, "tools").unwrap()), &encoded);
+                prop_assert_eq!(&dumps(&history_arguments(&input, "messages").unwrap()), &encoded);
+            }
+        }
+
+        #[test]
+        fn duplicate_arguments_stay_invalid_after_history_repair(key in "[a-z]{1,10}", number in any::<i64>()) {
+            let prefix = format!(r#"{{"{key}":null,"{key}":{number}"#);
+            for text in [format!("{prefix}}}"), prefix] {
+                let arg = Value::str(text);
+                let invalid = json_arguments(&arg, "messages").unwrap_err();
+                let history = history_arguments(&arg, "messages").unwrap_err();
+                prop_assert_eq!(
+                    (history.status, history.param, history.message),
+                    (400, Some("messages".into()), invalid.message)
+                );
+            }
+        }
+    }
 
     fn v(text: &str) -> Value {
         pyjson::loads(text).expect("test JSON")
