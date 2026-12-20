@@ -171,6 +171,35 @@ fn admission_excludes_cma_pages_and_fails_closed_on_bad_meminfo() {
     assert!(host_from_meminfo("MemAvailable: -1 kB").is_err());
 }
 
+#[test]
+fn admission_credits_gpu_reclaim_pool_at_start() {
+    use crucible_server::cli::nemochonk::host_from_meminfo;
+    // Kernels 7.x list the freed-GPU-buffer pool (TTM page pool) as GPUReclaim. It is not part of MemAvailable, but the
+    // next GPU allocation takes pages from it first, so a start right after another GPU process ended would be refused.
+    // MemTotal 96 GiB, MemFree 10 GiB, Cached 2 GiB: 84 GiB are not accounted by any line.
+    let base = "MemTotal: 100663296 kB\nMemFree: 10485760 kB\nMemAvailable: 41943040 kB\nCached: 2097152 kB\n";
+    let before = host_from_meminfo(base).unwrap();
+    assert_eq!(before.mem_available_kb, Some(40 << 20));
+    assert!(admit(&before, 1 << 20, 16384, 0).is_err());
+    let host = host_from_meminfo(&format!("{base}GPUActive: 1024 kB\nGPUReclaim: 41943040 kB\n")).unwrap();
+    assert_eq!(host.mem_available_kb, Some(80 << 20));
+    assert!(admit(&host, 1 << 20, 16384, 0).is_ok());
+    // CMA is still subtracted.
+    let host = host_from_meminfo(&format!("{base}CmaFree: 9437184 kB\nGPUReclaim: 41943040 kB\n")).unwrap();
+    assert_eq!(host.mem_available_kb, Some(71 << 20));
+    // The sum never exceeds MemTotal, and a counter above the unaccounted memory is cut to it (seen: 283 GiB on a 123 GiB host).
+    let host = host_from_meminfo(&format!("{base}GPUReclaim: 296884436 kB\n")).unwrap();
+    assert_eq!(host.mem_available_kb, Some(96 << 20));
+    // A running GPU program shows a pool of 0: no credit. A kernel without the field, or without the lines that the rest
+    // needs, behaves as before. A malformed GPUReclaim line fails closed like CmaFree.
+    assert_eq!(host_from_meminfo(&format!("{base}GPUReclaim: 0 kB\n")).unwrap().mem_available_kb, before.mem_available_kb);
+    let bare = "MemTotal: 100663296 kB\nMemAvailable: 41943040 kB\nGPUReclaim: 41943040 kB\n";
+    assert_eq!(host_from_meminfo(bare).unwrap().mem_available_kb, Some(40 << 20));
+    for bad in ["x kB", "9 KiB", "9 kB x", "18446744073709551615 kB"] {
+        assert!(host_from_meminfo(&format!("{base}GPUReclaim: {bad}\n")).is_err());
+    }
+}
+
 fn chat(extra: &str) -> Result<crucible_server::request::Request, String> {
     use crucible_server::api::{validate_request, ValidateOptions};
     let mut options = ValidateOptions::new("nano");

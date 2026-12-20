@@ -48,11 +48,75 @@ inline std::optional<uint64_t> HostMemoryFromMeminfo(const std::string& text) {
   return *available > cma_free ? *available - cma_free : 0;
 }
 
+// The credit that the amdgpu TTM page pool of freed GPU buffers (GPUReclaim, kernels 7.x) adds at a start fit. The kernel
+// keeps the pool out of MemAvailable, but the next GPU allocation takes pages from it first, so a start right after
+// another GPU process ended would be refused for memory that is free. The run-time guards do not use it: a host
+// allocation does not reliably make the kernel shrink the pool. The counter is not always right (a host with 123 GiB
+// showed 283 GiB), so the credit is the smaller of GPUReclaim and the memory that no other /proc/meminfo line accounts
+// for (MemTotal less MemFree, the page cache, slab, anonymous pages, GPUActive and the other kernel lines). That rest holds
+// the pool and the memory of running GPU programs. 0 without a GPUReclaim line, with a pool of 0, or when a line that
+// the rest needs is missing or malformed. nullopt for a malformed GPUReclaim line, like CmaFree. The device counters cap
+// the sum on the Rust side (cap_host) and by hipMemGetInfo in the session fit.
+inline std::optional<uint64_t> GpuReclaimCreditFromMeminfo(const std::string& text, uint64_t* total_bytes = nullptr) {
+  static constexpr const char* kRestKeys[] = {"MemFree:",   "Buffers:",     "Cached:",    "SwapCached:", "Slab:",
+                                              "AnonPages:", "KernelStack:", "PageTables:", "Percpu:",     "VmallocUsed:",
+                                              "Hugetlb:",   "GPUActive:"};
+  std::optional<uint64_t> total;
+  uint64_t gpu_reclaim = 0, accounted = 0;
+  bool rest_ok = true, has_free = false, has_cached = false;
+  std::istringstream file(text);
+  for (std::string line; std::getline(file, line);) {
+    const bool is_reclaim = line.starts_with("GPUReclaim:"), is_total = line.starts_with("MemTotal:");
+    bool is_rest = false;
+    for (const char* key : kRestKeys) is_rest = is_rest || line.starts_with(key);
+    if (!is_reclaim && !is_total && !is_rest) continue;
+    std::istringstream input(line);
+    std::string key, unit, extra;
+    uint64_t kib;
+    const bool well_formed = (input >> key >> kib >> unit) && unit == "kB" && !(input >> extra) && kib <= UINT64_MAX / 1024;
+    if (is_reclaim) {
+      if (!well_formed) return std::nullopt;
+      gpu_reclaim = kib * 1024;
+    } else if (!well_formed) {
+      rest_ok = false;
+    } else if (is_total) {
+      total = kib * 1024;
+    } else {
+      accounted += kib * 1024;
+      has_free = has_free || key == "MemFree:";
+      has_cached = has_cached || key == "Cached:";
+    }
+  }
+  if (total_bytes && total) *total_bytes = *total;
+  if (!rest_ok || !has_free || !has_cached || !total || *total <= accounted) return 0;
+  return std::min(gpu_reclaim, *total - accounted);
+}
+
+// The host memory that a start fit reads: HostMemoryFromMeminfo plus the credit above, never above MemTotal. The credit
+// leaves the value as it is when it is 0.
+inline std::optional<uint64_t> StartHostMemoryFromMeminfo(const std::string& text) {
+  const auto base = HostMemoryFromMeminfo(text);
+  uint64_t total = 0;
+  const auto credit = GpuReclaimCreditFromMeminfo(text, &total);
+  if (!base || !credit) return std::nullopt;
+  if (*credit == 0) return base;
+  const uint64_t sum = *base > UINT64_MAX - *credit ? UINT64_MAX : *base + *credit;
+  return std::min(sum, std::max(total, *base));
+}
+
 inline std::optional<uint64_t> AvailableHostMemory() {
   std::ifstream file("/proc/meminfo");
   std::ostringstream text;
   text << file.rdbuf();
   return HostMemoryFromMeminfo(text.str());
+}
+
+// The same for a start fit: with the credit of the GPU page pool.
+inline std::optional<uint64_t> AvailableHostMemoryForStart() {
+  std::ifstream file("/proc/meminfo");
+  std::ostringstream text;
+  text << file.rdbuf();
+  return StartHostMemoryFromMeminfo(text.str());
 }
 
 // The reserve that start-time admission keeps free ("Memory before start"). The OS holds 8 GiB;

@@ -311,6 +311,42 @@ void CheckHostMemoryCma() {
   assert(no_cma && Fit(full, *no_cma, cache, 4, 262144).step == FitStep::kRequested);  // the test machine: as before
 }
 
+// Kernels 7.x list the amdgpu TTM page pool of freed GPU buffers as GPUReclaim. A start fit credits it (bounded by the memory
+// that no other meminfo line accounts for, and by MemTotal); the run-time guards read HostMemoryFromMeminfo, which does not.
+void CheckStartHostMemoryGpuReclaim() {
+  // Meminfo(): MemTotal 131156752 kB, MemFree 11017780 kB, Cached 1948760 kB; the rest is 118,190,212 kB (112.7 GiB).
+  const std::string base = Meminfo(41943040, std::nullopt);  // MemAvailable 40 GiB
+  const std::string pool = base + "GPUActive: 1024 kB\nGPUReclaim: 31457280 kB\n";
+  assert(HostMemoryFromMeminfo(pool) == 41943040ull * 1024);  // the run-time guards do not credit the pool
+  assert(StartHostMemoryFromMeminfo(base) == 41943040ull * 1024);
+  assert(StartHostMemoryFromMeminfo(pool) == (41943040ull + 31457280) * 1024);
+  assert(StartHostMemoryFromMeminfo(base + "GPUReclaim: 0 kB\n") == 41943040ull * 1024);  // a running GPU program
+  assert(StartHostMemoryFromMeminfo(Meminfo(41943040, 9437184) + "GPUReclaim: 31457280 kB\n") ==
+         (41943040ull - 9437184 + 31457280) * 1024);  // CMA still comes off
+  assert(StartHostMemoryFromMeminfo(base + "GPUReclaim: 104857600 kB\n") == 131156752ull * 1024);  // never above MemTotal
+  // A counter above MemTotal (seen: 296,884,436 kB on a 123 GiB host) is cut to the memory that no line accounts for.
+  const std::string seen =
+      "MemTotal: 129451432 kB\nMemFree: 60215928 kB\nMemAvailable: 61401508 kB\nBuffers: 0 kB\nCached: 7615768 kB\n"
+      "AnonPages: 99784 kB\nGPUActive: 0 kB\nGPUReclaim: 296884436 kB\n";
+  assert(StartHostMemoryFromMeminfo(seen) == (61401508ull + 129451432 - 60215928 - 7615768 - 99784) * 1024);
+  // No credit when a line that the rest needs is missing or bad; a bad GPUReclaim line gives no number.
+  assert(StartHostMemoryFromMeminfo("MemTotal: 134217728 kB\nMemAvailable: 41943040 kB\nGPUReclaim: 31457280 kB\n") ==
+         41943040ull * 1024);
+  assert(StartHostMemoryFromMeminfo(base + "Slab: x kB\nGPUReclaim: 31457280 kB\n") == 41943040ull * 1024);
+  assert(!StartHostMemoryFromMeminfo(base + "GPUReclaim: x kB\n"));
+  assert(!StartHostMemoryFromMeminfo(base + "GPUReclaim: 9 KiB\n"));
+  assert(!StartHostMemoryFromMeminfo(base + "GPUReclaim: 18446744073709551615 kB\n"));
+  // The start fit: the default layout needs more than MemAvailable alone shows, and fits with the pool credited.
+  const Pack full;
+  const uint64_t cache = 9700 * MiB;
+  const uint64_t exact = kAdmissionReserve + full.Charge(4, 262144).new_states_bytes + cache;
+  const auto without = StartHostMemoryFromMeminfo(Meminfo(exact / 1024 / 2, std::nullopt));
+  const auto with = StartHostMemoryFromMeminfo(Meminfo(exact / 1024 / 2, std::nullopt) + "GPUReclaim: " +
+                                               std::to_string(exact / 1024 / 2 + 1024) + " kB\n");
+  assert(without && Fit(full, *without, cache, 4, 262144).step != FitStep::kRequested);
+  assert(with && Fit(full, *with, cache, 4, 262144).step == FitStep::kRequested);
+}
+
 void CheckFitStreams() {
   // Step 2: no budget at or above the floor fits 4 slots; 3 slots at the same --ctx do. The budget then takes the
   // largest value that fits 3 slots, up to the request.
@@ -636,7 +672,7 @@ int main() {
   for (void (*check)() : {CheckFormat, CheckPredicate, CheckReserveChangesTheCheck, CheckReserveFlag, CheckReserveParts,
                           CheckMtpStepFollowsReserve, CheckMtpRefusalText,
                           CheckFitRequested, CheckFitCache, CheckFitStreams, CheckFitContext, CheckFitRefused,
-                          CheckFitOrder, CheckFitMargin, CheckFitRefusalNote, CheckHostMemoryCma}) {
+                          CheckFitOrder, CheckFitMargin, CheckFitRefusalNote, CheckHostMemoryCma, CheckStartHostMemoryGpuReclaim}) {
     assert(AdmissionReserveBytes() == kAdmissionReserve);
     check();
     assert(AdmissionReserveBytes() == kAdmissionReserve);

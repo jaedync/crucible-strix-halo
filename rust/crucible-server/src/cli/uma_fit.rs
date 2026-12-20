@@ -278,7 +278,54 @@ pub fn classify_mem_kb(mem_total_kb: Option<u64>) -> MemoryClass {
     }
 }
 
-/// Parse total and pinnable memory in KiB. Free CMA pages cannot back GTT or pinned allocations.
+/// Memory (KiB) that the amdgpu TTM page pool of freed GPU buffers adds to `MemAvailable`.
+/// Kernels 7.x list the pool as `GPUReclaim`. It is not part of `MemAvailable`, but the next GPU allocation takes pages from
+/// it first. The counter is not always right (seen: 283 GiB on a 123 GiB host), so the credit is the smaller of
+/// `GPUReclaim` and the memory that no other `/proc/meminfo` line accounts for (`MemTotal` less `MemFree`, the page cache,
+/// slab, anonymous pages and the other kernel lines). That rest holds the pool and the memory of running GPU programs.
+/// No credit without a `GPUReclaim` line, with a pool of 0, or when a line that the rest needs is missing or malformed.
+/// A malformed `GPUReclaim` line is an error.
+pub fn gpu_reclaim_credit_kb(text: &str) -> Result<u64, String> {
+    const REST: [&str; 12] = [
+        "MemFree:", "Buffers:", "Cached:", "SwapCached:", "Slab:", "AnonPages:", "KernelStack:", "PageTables:", "Percpu:",
+        "VmallocUsed:", "Hugetlb:", "GPUActive:",
+    ];
+    let (mut total, mut reclaim) = (None, None);
+    let (mut accounted, mut rest_ok, mut has_free, mut has_cached) = (0u64, true, false, false);
+    for line in text.lines() {
+        let mut columns = line.split_ascii_whitespace();
+        let name = columns.next();
+        let kb = columns.next().and_then(|s| s.parse::<u64>().ok()).filter(|v| v.checked_mul(1024).is_some());
+        let well_formed = kb.is_some() && columns.next() == Some("kB") && columns.next().is_none();
+        match name {
+            Some(n) if REST.contains(&n) => match kb {
+                Some(v) if well_formed => {
+                    accounted = accounted.saturating_add(v);
+                    has_free |= n == "MemFree:";
+                    has_cached |= n == "Cached:";
+                }
+                _ => rest_ok = false,
+            },
+            Some("MemTotal:") if well_formed => total = kb,
+            Some("MemTotal:") => rest_ok = false,
+            Some("GPUReclaim:") => {
+                if !well_formed || reclaim.is_some() {
+                    return Err("invalid GPUReclaim count in /proc/meminfo".into());
+                }
+                reclaim = kb;
+            }
+            _ => {}
+        }
+    }
+    Ok(match total {
+        Some(t) if rest_ok && has_free && has_cached && t > accounted => reclaim.unwrap_or(0).min(t - accounted),
+        _ => 0,
+    })
+}
+
+/// Parse total and pinnable memory in KiB. Free CMA pages cannot back GTT or pinned allocations. The amdgpu page pool of
+/// freed GPU buffers (`GPUReclaim`, see `gpu_reclaim_credit_kb`) counts as pinnable memory, never above `MemTotal`.
+/// Only start-time fits read this. The run-time guards in the engine do not credit the pool.
 pub fn parse_meminfo(text: &str) -> (Option<u64>, Option<u64>) {
     let mut total = None;
     let mut avail = None;
@@ -299,7 +346,13 @@ pub fn parse_meminfo(text: &str) -> (Option<u64>, Option<u64>) {
             _ => {}
         }
     }
-    (total, avail.map(|kb| kb.saturating_sub(cma)))
+    let credit = gpu_reclaim_credit_kb(text).unwrap_or(0);
+    let avail = avail.map(|kb| {
+        let free = kb.saturating_sub(cma);
+        // Without a credit the value stays as before. With one, the sum never exceeds MemTotal.
+        if credit == 0 { free } else { free.saturating_add(credit).min(total.unwrap_or(u64::MAX).max(free)) }
+    });
+    (total, avail)
 }
 
 fn counter(path: &Path, name: &str) -> Option<u64> {
@@ -2653,6 +2706,50 @@ mod tests {
         assert!(matches!(decision, VisionUmaOutcome::Refuse(msg) if msg.contains("50.0 GiB budget")));
         fs::write(parent.join("memory.current"), u64::MAX.to_string()).unwrap();
         check(0);
+    }
+
+    // /proc/meminfo of a 123 GiB host right after a GPU process ended (kernel 7.3): the pool is in no line, and the
+    // counter (116 GiB) is above what is left over.
+    const POOL_MEMINFO: &str = "MemTotal: 129451432 kB\nMemFree: 6464416 kB\nMemAvailable: 61840260 kB\nBuffers: 28 kB\n\
+        Cached: 61838252 kB\nSwapCached: 320 kB\nSlab: 318164 kB\nAnonPages: 115892 kB\nKernelStack: 13584 kB\n\
+        PageTables: 87532 kB\nPercpu: 21504 kB\nVmallocUsed: 601080 kB\nGPUActive: 0 kB\nGPUReclaim: 121825232 kB\n\
+        Hugetlb: 0 kB\n";
+
+    #[test]
+    fn parse_meminfo_credits_the_gpu_page_pool_up_to_the_unaccounted_memory() {
+        let rest = 129451432u64 - (6464416 + 28 + 61838252 + 320 + 318164 + 115892 + 13584 + 87532 + 21504 + 601080);
+        assert_eq!(parse_meminfo(POOL_MEMINFO), (Some(129_451_432), Some((61_840_260 + rest).min(129_451_432))));
+        // A counter below the rest is used as it is; a pool of 0 (a running GPU program) adds nothing. CMA still comes off.
+        let small = POOL_MEMINFO.replace("GPUReclaim: 121825232 kB", "GPUReclaim: 1048576 kB");
+        assert_eq!(parse_meminfo(&small).1, Some(61_840_260 + 1_048_576));
+        assert_eq!(parse_meminfo(&format!("{small}CmaFree: 1048576 kB\n")).1, Some(61_840_260));
+        let busy = POOL_MEMINFO.replace("GPUReclaim: 121825232 kB", "GPUReclaim: 0 kB");
+        assert_eq!(parse_meminfo(&busy).1, Some(61_840_260));
+        // No credit without the lines that the rest needs, or without the field.
+        let bare = "MemTotal: 129451432 kB\nMemAvailable: 61840260 kB\nGPUReclaim: 121825232 kB\n";
+        assert_eq!(parse_meminfo(bare).1, Some(61_840_260));
+        let no_field = "MemTotal: 129451432 kB\nMemFree: 1 kB\nCached: 1 kB\nMemAvailable: 5 kB\n";
+        assert_eq!(parse_meminfo(no_field).1, Some(5));
+        let bad = POOL_MEMINFO.replace("GPUReclaim: 121825232 kB", "GPUReclaim: x kB");
+        assert!(gpu_reclaim_credit_kb(&bad).is_err());
+        assert_eq!(parse_meminfo(&bad).1, Some(61_840_260));
+    }
+
+    #[test]
+    fn gpu_page_pool_credit_cannot_pass_the_gpu_headroom() {
+        // A wrong counter while a GPU program runs: the DRM counters still show what the device can give.
+        let tmp = TempDir::new("crucible-gpureclaim-credit");
+        let root = &tmp.0;
+        let dev = root.join("class/drm/card0/device");
+        fs::create_dir_all(&dev).unwrap();
+        fs::write(root.join("meminfo"), POOL_MEMINFO).unwrap();
+        fs::write(dev.join("mem_info_gtt_total"), (96 * BYTES_PER_GIB).to_string()).unwrap();
+        fs::write(dev.join("mem_info_gtt_used"), (60 * BYTES_PER_GIB).to_string()).unwrap();
+        let host = probe_host(root, root);
+        assert_eq!(host.mem_available_kb, Some(36 * KIB_PER_GIB));
+        fs::write(dev.join("mem_info_gtt_used"), (10 * BYTES_PER_GIB).to_string()).unwrap();
+        let credited = probe_host(root, root).mem_available_kb.unwrap();
+        assert_eq!(credited, 86 * KIB_PER_GIB); // GTT 96 GiB less 10 GiB in use; the meminfo credit alone would be 117 GiB
     }
 
     #[test]
