@@ -3,6 +3,20 @@
 Releases are numbered `v0.<train>.<fix>`. This file lists the newest release first.
 The same text is in the notes of each release on GitHub.
 
+## v0.51.2 (2026-12-20)
+
+### Cold KV prefix retention across idle pauses (`#209`), shared QSA KV pool UMA admission (`#212`), and Mistral 5 Nano routed thinking MTP & phase sampling (`#211`)
+
+- Fixed idle KV-pool contraction evicting resident cold cached prefixes under normal host headroom (`#209`, closes `#207`):
+  - Counted `active_unique_pages + cold_cached_pages` in `WithinIdleShrinkCap()` and `TouchHighUsageIfNeeded()` across all four paged KV controllers (`nemochonk`, `qwen4`/`flashnext`, `glm5next`, `deepseekv41`), and retired idle tail segments only when `TailSegmentColdPages() == 0` and relocating active pages requires zero cold evictions in lower segments while keeping immediate host-pressure contraction active.
+  - Exposed `--kv-idle-shrink-seconds <SECONDS>` (default `45`, `0` disables idle contraction while preserving host-pressure contraction) and `--kv-min-segments <N>` (`0..=256`, `0` = auto) on `crucible serve`, plus `stats.idle_shrink_evicted_pages`, `stats.pressure_shrink_evicted_pages`, and 30-second rate-limited stderr shrink-eviction logs.
+- Fixed startup UMA admission for paged-pool Qwen4 (MoE and Dense) and Qwen3.8-Flash-Next layouts (`#212`, closes `#210`):
+  - Budgeted one shared paged QSA KV pool (`max(ceil(ctx / 16384), kv_min_segments)` segments) plus per-slot fixed state instead of multiplying full static `serve_slot_bytes(ctx)` by `streams`, dropping co-located Qwen4-35B (`--ctx 524288 --streams 3 --vision`, `CRUCIBLE_PLE_HOST=1`) from `73.9 GiB` to `53.3 GiB` while retaining static per-slot accounting for `--serial`, fixed short slots, and `CRUCIBLE_LOOP_ADAPTER`.
+  - Applied the PLE cache margin before checking the final layout and itemized weights, KV budget, state/scratch, cache, and reserve in UMA refusal messages across Qwen4, Flash-Next, and NemoChonk.
+- Enabled routed thinking MTP/lookup speculation and phase sampling (`output_sampling` and `tool_sampling`) on Mistral 5 Nano (`#211`):
+  - Verified 1-slot MTP trees, multi-slot MTP batches, and lookup windows under non-native `think_moe_top_k` (`k != 10`), stopping speculative acceptance at route or active-sampling phase boundaries for bit-exact parity (`4,148/4,148` live speculative IDs matched; paired Radeon 8060S `k=12` thinking throughput rose from `50.54` to `77.25 tok/s` `+52.8%` at `T=0` MTP-3, `50.58` to `78.70 tok/s` `+55.6%` at `T=0` MTP-5, `50.50` to `71.88 tok/s` `+42.3%` at `T=1` MTP-3, and `50.47` to `70.54 tok/s` `+39.8%` at `T=1` MTP-5).
+  - Advertised `output_sampling`, `tool_sampling`, and `tool_match_len` on Mistral 5 Nano with per-phase GPU `SetRace` screening, direct-answer/tool handling without `[THINK]`, and LIFO pause/resume tool-delimiter restoration.
+
 ## v0.51.1 (2026-12-20)
 
 ### Paged KV restart persistence & shutdown flush (`#205`), O(P) linear-time spilled prefix reload (`#203`), contended NemoChonk prefill decode bursts (`#204`), and NemoChonk `think_moe_top_k` (`#198`)
