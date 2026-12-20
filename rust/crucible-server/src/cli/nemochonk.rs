@@ -1,8 +1,8 @@
 //! Nano Preview admission for uniform slots. The four header hashes bind the memory plan to all 60,861
 //! tensor names, shapes, dtypes and offsets at revision 9cd610c3f4de49ebdaed5ca745acee74757713d6.
 //! The hashes include the eight-byte length. No tensor data enters the server process here.
-use super::options::Args;
-use super::uma_fit::{reserve_mib_for_class, HostMemory, MemoryClass};
+use super::options::{Args, VisionMode};
+use super::uma_fit::{reserve_mib_for_class, HostMemory, MemoryClass, UmaBudget};
 pub use crucible_chat::nemochonk::is_nano;
 use sha2::{Digest, Sha256};
 use std::io::Read;
@@ -172,53 +172,11 @@ pub fn unified_kv_pool_pages(
     cache_mib: i64,
     mode: AdmissionMode,
 ) -> Result<u64, String> {
-    check_streams(streams)?;
-    if !(1..=MAX_CONTEXT).contains(&ctx) {
-        return Err(format!("NemoChonk needs --ctx in 1..={MAX_CONTEXT}."));
-    }
-    if !(0..=super::run::MAX_CONVERSATION_CACHE_MIB).contains(&cache_mib) {
-        return Err("--conversation-cache-mib must be in [0,131072] MiB".into());
-    }
-    let weights = if mode.exact { TEXT_AND_MTP } else { PACKED_TEXT_AND_MTP };
-    let vision = if mode.vision { VISION_WEIGHTS + VISION_WORKSPACE } else { 0 };
-    let mut fixed = weights + vision + POINTERS + WORKSPACE + DSA_SCRATCH + 64 * MIB;
-    fixed += streams as u64 * (64 * ctx as u64 + MIB);
-    if streams > 1 {
-        let n = streams as u64;
-        // O(1) GDP recurrent bank + rollback snapshots + prior logits per peer; KV pages are pooled.
-        fixed += (n - 1) * (272 * MIB);
-        if resume {
-            fixed += n * 32 * MIB;
-        }
-    }
-    let reserve = u64::try_from(reserve_mib)
-        .ok()
-        .and_then(|m| m.checked_mul(MIB))
-        .ok_or("NemoChonk: invalid admission reserve")?;
-    let fixed_total = fixed
-        .checked_add(cache_mib as u64 * MIB)
-        .and_then(|v| v.checked_add(reserve))
-        .ok_or("NemoChonk: invalid admission reserve")?;
-    // M2: Reserve full 1024-page dynamic segments (ceil(min_pages / 1024) * 1024) so any admitted
-    // non-64K-aligned --ctx fits its full prompt inside dynamically allocated segments.
-    let min_pages = (ctx as u64).div_ceil(PAGE_TOKENS);
-    let min_seg_pages = min_pages.div_ceil(PAGES_PER_SEGMENT) * PAGES_PER_SEGMENT;
-    let overflow_bytes = streams as u64 * PAGE_BUDGET_BYTES;
-    let min_kv_bytes = min_seg_pages * PAGE_BUDGET_BYTES + overflow_bytes;
-    let budget = host
-        .mem_available_kb
-        .map(|a| a.min(host.mem_total_kb.unwrap_or(a)))
-        .and_then(|kb| kb.checked_mul(1024))
-        .ok_or("NemoChonk: cannot determine available UMA memory")?;
-    if fixed_total.saturating_add(min_kv_bytes) > budget {
-        let need = fixed_total.saturating_add(min_kv_bytes);
-        return Err(format!(
-            "NemoChonk UMA memory fit refused: --streams {streams}, --ctx {ctx}, a {cache_mib} MiB cache and a {reserve_mib} MiB reserve need {need} bytes. Only {budget} bytes are available."
-        ));
-    }
-    let avail_for_kv = budget - fixed_total - overflow_bytes;
-    let raw_pages = avail_for_kv / PAGE_BUDGET_BYTES;
-    Ok(raw_pages.max(min_seg_pages))
+    let pages = (ctx.max(0) as u64).div_ceil(PAGE_TOKENS);
+    let segments = pages.div_ceil(PAGES_PER_SEGMENT);
+    let fit = Admission { host, ctx, resume, reserve_mib, cache_mib, min_segments: segments };
+    let (need, available) = fit.check(streams, mode)?;
+    Ok((available - need.total() + need.kv) / PAGE_BUDGET_BYTES)
 }
 
 /// Return minimum device bytes before the host cache and reserve for default (`exact = false`) or
@@ -233,40 +191,89 @@ pub fn admit_layout_for(
     cache_mib: i64,
     mode: AdmissionMode,
 ) -> Result<u64, String> {
-    check_streams(streams)?;
-    if !(0..=super::run::MAX_CONVERSATION_CACHE_MIB).contains(&cache_mib) {
-        return Err("--conversation-cache-mib must be in [0,131072] MiB".into());
-    }
-    // A single slot can also use a packed pass with seven lookup proposals.
-    // resident_bytes_for(ctx) includes the minimum 1-context unified KV pool floor;
-    // each stream also reserves one private 64-token speculative overflow page.
-    let mut device = resident_bytes_for(ctx, mode.exact, mode.vision)? + 64 * MIB + streams as u64 * PAGE_BUDGET_BYTES;
-    // Reserve the full-context suffix index even for clients that enable it after startup.
-    device += streams as u64 * (64 * ctx as u64 + MIB);
-    if streams > 1 {
-        // Slot zero is in the base allocation. Each peer needs only O(1) GDP and rollback banks;
-        // KV and index pages are dynamically shared from the unified UMA pool.
-        let n = streams as u64;
-        device += (n - 1) * (272 * MIB);
-        if resume {
-            device += n * 32 * MIB;
+    let fit = Admission { host, ctx, resume, reserve_mib, cache_mib, min_segments: 0 };
+    fit.check(streams, mode).map(|(need, _)| need.device())
+}
+
+struct Admission<'a> {
+    host: &'a HostMemory,
+    ctx: i64,
+    resume: bool,
+    reserve_mib: i64,
+    cache_mib: i64,
+    min_segments: u64,
+}
+
+impl Admission<'_> {
+    fn check(&self, streams: i64, mode: AdmissionMode) -> Result<(UmaBudget, u64), String> {
+        check_streams(streams)?;
+        if !(0..=super::run::MAX_CONVERSATION_CACHE_MIB).contains(&self.cache_mib) {
+            return Err("--conversation-cache-mib must be in [0,131072] MiB".into());
         }
+        let ctx = self.ctx;
+        let base = resident_bytes_for(ctx, mode.exact, mode.vision)?;
+        let weights = if mode.exact { TEXT_AND_MTP } else { PACKED_TEXT_AND_MTP }
+            + if mode.vision { VISION_WEIGHTS } else { 0 };
+        // The base includes one context. Count any higher floor in the pool, not against available RAM.
+        let context = ctx as u64 * (DSA_ROWS + 4);
+        let floor = self.min_segments * PAGES_PER_SEGMENT * PAGE_BUDGET_BYTES;
+        let n = streams as u64;
+        // Each slot has a private overflow page and suffix index. Slot zero already has its GDP bank.
+        let mut state = base - weights - context + 64 * MIB + n * (PAGE_BUDGET_BYTES + 64 * ctx as u64 + MIB);
+        state += (n - 1) * 272 * MIB;
+        if n > 1 && self.resume {
+            state += n * 32 * MIB;
+        }
+        let reserve = u64::try_from(self.reserve_mib)
+            .ok()
+            .and_then(|m| m.checked_mul(MIB))
+            .ok_or("NemoChonk: invalid admission reserve")?;
+        let need = UmaBudget {
+            weights, state_and_scratch: state, kv: context.max(floor),
+            kv_label: if floor > context { "shared KV pool (segment floor)" } else { "shared KV pool (1x ctx)" },
+            cache: self.cache_mib as u64 * MIB, reserve,
+        };
+        let available = self.host.mem_available_kb
+            .map(|a| a.min(self.host.mem_total_kb.unwrap_or(a)))
+            .and_then(|kb| kb.checked_mul(1024))
+            .ok_or("NemoChonk: cannot determine available UMA memory")?;
+        if need.total() > available {
+            let layout = format!("NemoChonk UMA memory fit refused: --streams {streams}, --ctx {ctx}");
+            return Err(need.refusal(&layout, available));
+        }
+        Ok((need, available))
     }
-    let resident = device + cache_mib as u64 * MIB;
-    let need = u64::try_from(reserve_mib)
-        .ok()
-        .and_then(|m| m.checked_mul(MIB))
-        .and_then(|r| resident.checked_add(r))
-        .ok_or("NemoChonk: invalid admission reserve")?;
-    let budget = host
-        .mem_available_kb
-        .map(|a| a.min(host.mem_total_kb.unwrap_or(a)))
-        .and_then(|kb| kb.checked_mul(1024))
-        .ok_or("NemoChonk: cannot determine available UMA memory")?;
-    if need > budget {
-        return Err(format!("NemoChonk UMA memory fit refused: --streams {streams}, --ctx {ctx}, a {cache_mib} MiB cache and a {reserve_mib} MiB reserve need {need} bytes. Only {budget} bytes are available."));
+
+    fn select(&self, explicit: Option<i64>, mode: VisionMode) -> Result<(i64, u64, bool, bool), String> {
+        let target = default_streams_for_class(self.host.class);
+        let mut candidates = Vec::with_capacity(4);
+        if let Some(streams) = explicit {
+            candidates.push(streams);
+        } else {
+            for streams in [target, 4, 2, 1] {
+                if streams <= target && !candidates.contains(&streams) {
+                    candidates.push(streams);
+                }
+            }
+        }
+        // Prefer one stream with vision over more streams without it.
+        let attempts: &[bool] = match mode {
+            VisionMode::On => &[true],
+            VisionMode::Off => &[false],
+            VisionMode::Auto => &[true, false],
+        };
+        let exact = exact_mode()?;
+        let mut last_err = String::new();
+        for &vision in attempts {
+            for &streams in &candidates {
+                match self.check(streams, AdmissionMode { exact, vision }) {
+                    Ok((need, _)) => return Ok((streams, need.device(), vision, !vision && mode == VisionMode::Auto)),
+                    Err(e) => last_err = e,
+                }
+            }
+        }
+        Err(last_err)
     }
-    Ok(device)
 }
 
 /// Mirror HostMemoryFromMeminfo in engine/runtime/batch_admission.h. Linux includes free CMA
@@ -325,41 +332,7 @@ pub fn auto_fit_streams(
     cache_mib: i64,
     mode: super::options::VisionMode,
 ) -> Result<(i64, u64, bool, bool), String> {
-    let target = default_streams_for_class(host.class);
-    let mut candidates = Vec::with_capacity(4);
-    for c in [target, 4, 2, 1] {
-        if c <= target && !candidates.contains(&c) {
-            candidates.push(c);
-        }
-    }
-    match mode {
-        super::options::VisionMode::On | super::options::VisionMode::Off => {
-            let mut last_err = String::new();
-            for s in candidates {
-                match admit_for_vision_mode(host, ctx, s, resume, reserve_mib, cache_mib, mode) {
-                    Ok((dev, vision, degraded)) => return Ok((s, dev, vision, degraded)),
-                    Err(e) => last_err = e,
-                }
-            }
-            Err(last_err)
-        }
-        super::options::VisionMode::Auto => {
-            // Prefer keeping vision ON at the highest stream count that fits; degrade vision only if even 1 stream cannot fit it.
-            for &s in &candidates {
-                if let Ok(dev) = admit_layout_with_vision(host, ctx, s, resume, reserve_mib, cache_mib, true) {
-                    return Ok((s, dev, true, false));
-                }
-            }
-            let mut last_err = String::new();
-            for s in candidates {
-                match admit_layout_with_vision(host, ctx, s, resume, reserve_mib, cache_mib, false) {
-                    Ok(dev) => return Ok((s, dev, false, true)),
-                    Err(e) => last_err = e,
-                }
-            }
-            Err(last_err)
-        }
-    }
+    Admission { host, ctx, resume, reserve_mib, cache_mib, min_segments: 0 }.select(None, mode)
 }
 
 /// Apply the same allocation checks to the zero-config CLI and direct server starts.
@@ -426,23 +399,11 @@ pub(super) fn preflight(root: &Path, args: &Args, host: &HostMemory) -> Result<L
         }
         mode => mode,
     };
-    // resident_bytes_for already includes one context. Reserve only the excess before fitting streams and vision.
-    let (_, segments) = args.kv_pool_controls()?;
-    let floor_bytes = segments * PAGES_PER_SEGMENT * PAGE_BUDGET_BYTES;
-    let extra_kv = floor_bytes.saturating_sub((ctx.max(0) as u64).saturating_mul(DSA_ROWS + 4));
-    let fit_host = HostMemory {
-        mem_available_kb: host.mem_available_kb.map(|kb| kb.saturating_sub(extra_kv.div_ceil(1024))),
-        ..host.clone()
-    };
-    let (streams, device, vision, vision_degraded) = match explicit_streams {
-        Some(s) => {
-            let (dev, vis, deg) = admit_for_vision_mode(&fit_host, ctx, s, resume, reserve, cache, mode)?;
-            (s, dev, vis, deg)
-        }
-        None => auto_fit_streams(&fit_host, ctx, resume, reserve, cache, mode)?,
-    };
+    let (_, min_segments) = args.kv_pool_controls()?;
+    let fit = Admission { host, ctx, resume, reserve_mib: reserve, cache_mib: cache, min_segments };
+    let (streams, device, vision, vision_degraded) = fit.select(explicit_streams, mode)?;
     check_snapshot(root)?;
-    Ok(Layout { ctx, streams, reserve, device: device + extra_kv, vision, vision_degraded })
+    Ok(Layout { ctx, streams, reserve, device, vision, vision_degraded })
 }
 
 pub fn admit_for_vision_mode(
@@ -454,23 +415,9 @@ pub fn admit_for_vision_mode(
     cache_mib: i64,
     mode: super::options::VisionMode,
 ) -> Result<(u64, bool, bool), String> {
-    match mode {
-        super::options::VisionMode::On => {
-            Ok((admit_layout_with_vision(host, ctx, streams, resume, reserve_mib, cache_mib, true)?, true, false))
-        }
-        super::options::VisionMode::Off => {
-            Ok((admit_layout_with_vision(host, ctx, streams, resume, reserve_mib, cache_mib, false)?, false, false))
-        }
-        super::options::VisionMode::Auto => {
-            match admit_layout_with_vision(host, ctx, streams, resume, reserve_mib, cache_mib, true) {
-                Ok(dev) => Ok((dev, true, false)),
-                Err(_) => match admit_layout_with_vision(host, ctx, streams, resume, reserve_mib, cache_mib, false) {
-                    Ok(dev) => Ok((dev, false, true)),
-                    Err(err) => Err(err),
-                },
-            }
-        }
-    }
+    let fit = Admission { host, ctx, resume, reserve_mib, cache_mib, min_segments: 0 };
+    let (_, device, vision, degraded) = fit.select(Some(streams), mode)?;
+    Ok((device, vision, degraded))
 }
 
 #[cfg(test)]
@@ -486,6 +433,21 @@ mod tests {
             mem_available_kb: Some(free << 20),
             kfd_gfx: vec![],
             class: classify_mem_kb(t),
+        }
+    }
+
+    #[test]
+    fn refusal_prices_one_shared_context_for_four_streams() {
+        let host = host_gib(128, 32);
+        let mode = AdmissionMode { exact: false, vision: true };
+        let errors = [
+            unified_kv_pool_pages(&host, MAX_CONTEXT, 4, true, 8192, 2048, mode).unwrap_err(),
+            admit_layout_for(&host, MAX_CONTEXT, 4, true, 8192, 2048, mode).unwrap_err(),
+        ];
+        for err in errors {
+            for part in ["weights", "shared KV pool (1x ctx) 6.3 GiB", "cache 2048 MiB", "reserve 8192 MiB"] {
+                assert!(err.contains(part), "{err}");
+            }
         }
     }
 
@@ -563,6 +525,8 @@ mod tests {
         floor.set("kv_min_segments", super::super::argparse::Arg::Int(128));
         let err = preflight(&dir, &floor, &tight_for_12g).unwrap_err();
         assert!(err.contains("UMA memory fit refused"), "{err}");
+        assert!(err.contains("shared KV pool (segment floor) 50.3 GiB"), "{err}");
+        assert!(err.contains("65.0 GiB budget"), "{err}");
 
         // M1: --vision-max-pixels or --max-body-mib > 64 on tight host fails UMA closed (does not degrade silently).
         let tight_vis = host_gib(96, 63);

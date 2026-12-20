@@ -359,9 +359,33 @@ In each `segments.items[]` entry, `pages_active` is the total count of active pa
 
 Phase 3A brings the same unified 64-token paged KV pool, dynamic power-of-2 GPU segments, O(1) recurrent checkpoints, thermal-safe async SSD spill, live LIFO pause and resume, and `GET /v1/crucible/kv-pool` (`schema_version: 1`) telemetry to both Qwen4 (`qwen4_moe`, `qwen4_dense`) and Flash-Next (`qwen4_exp`) through shared engine code ([qwen4_kv_pool.h](../engine/runtime/qwen4_kv_pool.h), [qsa_kv_slab.h](../engine/runtime/qsa_kv_slab.h), [batch_session.h](../engine/serve/batch_session.h), and [batched_serve.h](../engine/serve/batched_serve.h)).
 
+### Startup memory check
+
+The UMA check estimates the memory for one full request, not the resident memory at startup.
+In a paged batch, all streams share one pool for the trunk KV and indexer data.
+Both `--fit auto` and `--fit off` use this check.
+
+- The check counts `max(ceil(ctx / 16384), minimum)` segments once per pool.
+  The minimum is two segments unless you set `--kv-min-segments` to a positive value.
+- Each stream needs its own recurrent state, raw indexer rings, page map and overflow page.
+  The check also counts the PLE ring and MTP cache where applicable.
+  With `--mtp-window 0`, each MTP cache holds the full context.
+- The estimate includes weights, scratch space, the conversation cache and the host reserve.
+  The refusal message lists these costs separately from the shared KV pool.
+
+For example, three Qwen4 MoE EXL3 streams at `--ctx 524288` share a budget of 32 segments (10.31 GiB) for trunk KV.
+The engine normally starts with two segments (660 MiB) and allocates more as needed.
+The budget covers one full context, not three simultaneous full contexts.
+
+The CLI uses conservative estimates for simultaneous requests when it selects a default stream count.
+It checks the selected layout separately.
+With `--serial`, a positive `--short-streams` or `CRUCIBLE_LOOP_ADAPTER`, the engine uses static KV instead.
+The check counts each full slot and each short slot at its own capacity, including verification rows for short slots.
+
 ### Qwen4 and Flash-Next exact byte math (FP16 default)
 
-The default QSA KV cache stays `FP16` (`2,048` bytes per position per QSA layer: `1,024 B` K and `1,024 B` V).
+The default FP16 layout has two KV heads of width 256 (2,048 bytes per position per QSA layer).
+For Dense models, the estimate uses the KV dimensions, layer count and indexer settings from the checkpoint.
 Each 64-token page holds `64` K rows, `64` V rows, and `16` closed 4-token `ik_pool` indexer blocks (`64 % 4 == 0`, so indexer blocks never cross page boundaries).
 Each dynamic GPU segment holds `256` pages (`16,384` token-positions; `kQsaSegShift = 8`, zero integer division in HIP kernels), up to `kQsaMaxSegments = 256` (`4,194,304` token-positions).
 Dedicated segment table slot `256` (`kQsaOverflowSegId`) holds private per-slot speculative overflow pages.

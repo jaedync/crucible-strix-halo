@@ -594,16 +594,19 @@ impl Qwen4DenseConfig {
         if ctx <= 0 {
             return 0;
         }
+        self.trunk_bytes(ctx, qsa_pool_bf16, compact_raw)
+            .saturating_add(self.private_slot_bytes(qsa_pool_bf16, compact_raw, ctx.min(mtp_rows)))
+    }
+
+    pub(super) fn trunk_bytes(&self, ctx: i64, pool_bf16: bool, compact: bool) -> u64 {
+        (self.qsa_layer_count() as u64).saturating_mul(self.qsa_layer_slot_bytes(ctx, pool_bf16, compact))
+    }
+
+    pub(super) fn private_slot_bytes(&self, pool_bf16: bool, compact: bool, mtp_rows: i64) -> u64 {
         const GDN_SCALE_MIN_FLOATS: u64 = 64;
         const GDN_HIST_ROWS: u64 = 16;
         const GDN_PEND_ROWS: u64 = 16;
-        let mut qsa_total = (self.qsa_layer_count() as u64)
-            .saturating_mul(self.qsa_layer_slot_bytes(ctx, qsa_pool_bf16, compact_raw));
-        if mtp_rows > 0 {
-            let eff_mtp = ctx.min(mtp_rows);
-            qsa_total = qsa_total.saturating_add(self.qsa_layer_slot_bytes(eff_mtp, qsa_pool_bf16, compact_raw));
-        }
-
+        let mtp = if mtp_rows > 0 { self.qsa_layer_slot_bytes(mtp_rows, pool_bf16, compact) } else { 0 };
         let scale_floats = GDN_SCALE_MIN_FLOATS.max(self.linear_num_value_heads as u64);
         let gdn_state_elems = (self.linear_num_value_heads as u64)
             .saturating_mul(self.linear_key_head_dim as u64)
@@ -624,7 +627,7 @@ impl Qwen4DenseConfig {
             .saturating_mul(4);
         let gdn_total = (self.gdn_layer_count() as u64)
             .saturating_mul(gdn_state.saturating_add(gdn_hist).saturating_add(gdn_pend));
-        qsa_total.saturating_add(gdn_total)
+        mtp.saturating_add(gdn_total)
     }
 }
 

@@ -798,9 +798,10 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
         )));
     }
     let short_streams = args.int("short_streams").unwrap_or(0);
+    let static_backend = serial || m.s.env_os("CRUCIBLE_LOOP_ADAPTER").is_some();
     if kv_idle_seconds.is_some() || kv_min_segments != 0 {
         let qsa = matches!(family.model, ModelFamily::Qwen4Moe | ModelFamily::Qwen4Dense | ModelFamily::FlashNext);
-        let fixed_slots = serial || short_streams != 0 || m.s.env_os("CRUCIBLE_LOOP_ADAPTER").is_some();
+        let fixed_slots = static_backend || short_streams != 0;
         if matches!(family.model, ModelFamily::Hy4 | ModelFamily::Inkling) || (qsa && fixed_slots) {
             return Err(m.error("--kv-idle-shrink-seconds and --kv-min-segments require a paged KV pool"));
         }
@@ -958,6 +959,7 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
                 kv_cache_dtype: kv_dtype.as_deref(),
                 moe_base,
                 ple_host_active,
+                static_backend,
                 streams: if serial { 1 } else { streams.unwrap_or(1) },
                 ctx,
                 short_streams: if serial { 0 } else { short_streams },
@@ -2551,6 +2553,80 @@ mod tests {
     }
 
     #[test]
+    fn qsa_pool_admits_colocated_vision_but_static_slots_exceed_budget() {
+        use super::super::uma_fit::{HostMemory, MemoryClass};
+        let dir = Scratch::new("qsa-colocated");
+        std::fs::write(dir.0.join("config.json"), r#"{"model_type":"qwen4_moe","hidden_size":2048}"#).unwrap();
+        // Synthetic EXL3 index calibrated to the 73.9 GiB static estimate in #210, without loading weights.
+        std::fs::write(
+            dir.0.join("model.safetensors.index.json"),
+            r#"{"metadata":{"total_size":16299065344},"weight_map":{"model.language_model.layers.0.linear_attn.in_proj_qkv.trellis":"model.safetensors"}}"#,
+        ).unwrap();
+        std::fs::write(dir.0.join("vision_k6.safetensors"), [0; 4096]).unwrap();
+        std::fs::write(dir.0.join("ngram_embedding.safetensors"), [0; 64]).unwrap();
+        let serve = |fit: &str, available: u64| {
+            let argv = [
+                "crucible-server", dir.0.to_str().unwrap(), "--ctx", "524288", "--streams", "3", "--vision",
+                "--conversation-cache-mib", "9700", "--host-reserve-mib", "14336", "--fit", fit, "--no-update-check",
+            ];
+            SpyStartup::new(argv.map(String::from).to_vec()).with_env("CRUCIBLE_PLE_HOST", "1").with_host_memory(HostMemory {
+                mem_total_kb: Some(128 << 20), mem_available_kb: Some(available << 20),
+                kfd_gfx: vec![], class: MemoryClass::Full128G,
+            })
+        };
+        // Exact mode uses the FP32 indexer pool and omits the EXL3 head screen.
+        let (paged_need, static_need) = if std::env::var("CRUCIBLE_EXACT").as_deref() == Ok("1") {
+            ("needs 53.6 GiB", "needs 74.8 GiB")
+        } else {
+            ("needs 53.3 GiB", "needs 73.9 GiB")
+        };
+        for fit in ["off", "auto"] {
+            let mut spy = serve(fit, 64);
+            assert_eq!(main(&mut spy), Flow::Return(0), "{}", spy.stderr);
+            assert_eq!(spy.service_has_vision, Some(true));
+            let mut tight = serve(fit, 49);
+            assert_eq!(main(&mut tight), Flow::Exit(2));
+            for part in [paged_need, "weights", "shared KV pool (1x ctx)", "cache 9700 MiB", "reserve 14336 MiB"] {
+                assert!(tight.stderr.contains(part), "{}", tight.stderr);
+            }
+        }
+        let mut fixed = serve("off", 64).with_env("CRUCIBLE_LOOP_ADAPTER", "adapter");
+        assert_eq!(main(&mut fixed), Flow::Exit(2));
+        assert!(fixed.stderr.contains(static_need) && fixed.stderr.contains("static KV"), "{}", fixed.stderr);
+    }
+
+    #[test]
+    fn qsa_serial_and_short_slots_keep_static_kv_across_families() {
+        use super::super::uma_fit::{HostMemory, MemoryClass};
+        let dir = Scratch::new("qsa-backends");
+        std::fs::write(dir.0.join("model.safetensors.index.json"), r#"{"metadata":{"total_size":21474836480}}"#).unwrap();
+        std::fs::write(dir.0.join("vision_k6.safetensors"), [0; 4096]).unwrap();
+        let serve = |extra: &[&str], gib: u64| {
+            let mut argv = vec!["crucible-server", dir.0.to_str().unwrap(), "--ctx", "524288", "--vision", "--no-update-check"];
+            argv.extend_from_slice(extra);
+            SpyStartup::new(argv.into_iter().map(String::from).collect()).with_host_memory(HostMemory {
+                mem_total_kb: Some(gib << 20), mem_available_kb: None, kfd_gfx: vec![], class: MemoryClass::Small,
+            })
+        };
+        for config in [
+            r#"{"model_type":"qwen4_moe","hidden_size":2048}"#,
+            r#"{"model_type":"qwen4_exp","hidden_size":2560}"#,
+            r#"{"model_type":"qwen4","num_hidden_layers":40,"indexer_head_dim":256}"#,
+        ] {
+            std::fs::write(dir.0.join("config.json"), config).unwrap();
+            let mut paged = serve(&["--streams", "3", "--conversation-cache-mib", "9700", "--host-reserve-mib", "14336"], 68);
+            assert_eq!(main(&mut paged), Flow::Return(0), "{config}: {}", paged.stderr);
+            let mut short = serve(&["--streams", "3", "--short-streams", "1", "--short-ctx", "262144",
+                "--conversation-cache-mib", "9700", "--host-reserve-mib", "14336"], 68);
+            let mut serial = serve(&["--serial"], 32);
+            for fixed in [&mut short, &mut serial] {
+                assert_eq!(main(fixed), Flow::Exit(2), "{config}: {}", fixed.stderr);
+                assert!(fixed.stderr.contains("static KV"), "{config}: {}", fixed.stderr);
+            }
+        }
+    }
+
+    #[test]
     fn direct_run_main_degrades_auto_vision_across_non_nemochonk_families_and_serial() {
         use super::super::moe_fit::MoeFit;
         use super::super::uma_fit::{self, HostMemory, MemoryClass};
@@ -2577,9 +2653,9 @@ mod tests {
             None,
         )
         .unwrap();
-        let text_need_1 = uma_fit::qwen_or_flashnext_need_bytes(
-            &q4.0, &fp_txt, &st_txt, &moe_txt, false, false, 1, 262_144, 0, 0, 2048, 8192,
-        );
+        let text_need_1 = uma_fit::QsaLayout {
+            streams: 1, ctx: 262_144, cache_mib: 2048, reserve_mib: 8192, ..Default::default()
+        }.budget(&q4.0, &fp_txt, st_txt, moe_txt).total();
         let tight_q4 = host_kb(text_need_1 + (64 << 20), MemoryClass::Small);
         let mut spy_q4 = SpyStartup::new(vec![
             "crucible-server".into(),
@@ -2607,9 +2683,9 @@ mod tests {
         assert!(floor.stderr.contains("UMA memory fit"), "{}", floor.stderr);
 
         // --serial mode also degrades auto-vision on tight UMA.
-        let text_need_serial = uma_fit::qwen_or_flashnext_need_bytes(
-            &q4.0, &fp_txt, &st_txt, &moe_txt, false, false, 1, 262_144, 0, 0, 0, 6144,
-        );
+        let text_need_serial = uma_fit::QsaLayout {
+            streams: 1, ctx: 262_144, static_backend: true, reserve_mib: 6144, ..Default::default()
+        }.budget(&q4.0, &fp_txt, st_txt, moe_txt).total();
         let tight_serial = host_kb(text_need_serial + (64 << 20), MemoryClass::Small);
         let mut spy_ser = SpyStartup::new(vec![
             "crucible-server".into(),
@@ -2684,9 +2760,9 @@ mod tests {
             None,
         )
         .unwrap();
-        let fn_need = uma_fit::qwen_or_flashnext_need_bytes(
-            &fn_dir.0, &fp_fn, &st_fn, &moe_fn, false, false, 1, 262_144, 0, 0, 2048, 8192,
-        );
+        let fn_need = uma_fit::QsaLayout {
+            streams: 1, ctx: 262_144, cache_mib: 2048, reserve_mib: 8192, ..Default::default()
+        }.budget(&fn_dir.0, &fp_fn, st_fn, moe_fn).total();
         let mut spy_fn = SpyStartup::new(vec![
             "crucible-server".into(),
             fn_dir.0.to_string_lossy().into_owned(),
