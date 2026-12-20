@@ -1736,7 +1736,7 @@ template<class Network> class NemoEngine final : public ffi::EngineBackend {
         constraints_(StartConstraintService([ckpt = cfg.checkpoint] {
           return LoadTekkenConstraintVocab(ckpt + "/tekken.json", kVocab, kEos, {kToolCalls, kArgs});
         })),
-        network_(cfg.checkpoint,context_,cfg.vision) {}
+        network_(cfg.checkpoint,context_,cfg.vision,cfg.draft_overlay,cfg.draft_overlay_sha256) {}
   ffi::EngineInfo Info() const override {
     return {kVocab,context_,kPrefillGrid,2,72,kWidth,false,network_.AblateRequestMode(),network_.HasVision()};
   }
