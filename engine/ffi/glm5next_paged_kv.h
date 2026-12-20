@@ -7,7 +7,7 @@
 #include "../model/glm5next/kv_pool_layout.h"
 #include "../model/glm5next/vision_cache.h"
 #include "../runtime/kv_page_pool.h"
-#include "../runtime/kv_spill_io.h"
+#include "../runtime/kv_spill_policy.h"
 #include "../runtime/sha256.h"
 #include "../runtime/tenant.h"
 
@@ -115,6 +115,7 @@ class Glm5NextPagedKvManager {
     StateTenant tenant{};
     std::vector<int> ids;
     std::vector<crucible::glm5next::Glm5NextCachedImageMeta> images;
+    std::optional<PageKey> last_full_key;
     std::vector<uint8_t> kda_bytes;
     std::vector<uint8_t> tail_bytes;
     size_t charge = 0;
@@ -181,12 +182,7 @@ class Glm5NextPagedKvManager {
     slot_seq_map_.assign(std::max<size_t>(1u, size_t(opts_.max_slots)), 0);
   }
 
-  ~Glm5NextPagedKvManager() {
-    if (spill_store_) {
-      spill_store_->Flush();
-      DrainSpillCompletions();
-    }
-  }
+  ~Glm5NextPagedKvManager() { FlushSpillsOnClose(*this); }
 
   Glm5NextPagedKvManager(const Glm5NextPagedKvManager&) = delete;
   Glm5NextPagedKvManager& operator=(const Glm5NextPagedKvManager&) = delete;
@@ -215,15 +211,29 @@ class Glm5NextPagedKvManager {
   void SetIdleShrinkSecondsForTest(double seconds) { idle_shrink_seconds_ = seconds; }
   void AdvanceTimeForTest(std::chrono::seconds delta) { start_time_ -= delta; }
 
+  // A KDA snapshot cannot be reconstructed from the state after a partial page.
+  static size_t NextPrefillCapture(size_t off, size_t length, size_t cache, size_t shared) {
+    if (off >= length) return length;
+    size_t next = length;
+    for (size_t end : {length, std::min(cache, length - 1), std::min(shared, length - 1)}) {
+      if (end < kKvPageTokens || end <= off) continue;
+      const size_t grid = end - end % kKvPageTokens;
+      next = std::min(next, grid > off ? grid : end);
+    }
+    return next;
+  }
+
   void FlushSpills() {
     if (!spill_store_) return;
-    spill_store_->Flush();
-    DrainSpillCompletions();
+    FlushColdSpills(*kv_pool_, *spill_store_, /*include_probation=*/false,
+                    [this](size_t n) { return EnqueueProvenWriteThroughs(n); },
+                    [this] { DrainSpillCompletions(); });
   }
 
   void TickMaintenance() {
     NotePoolBytes();
     DrainSpillCompletions();
+    EnqueueProvenWriteThroughs();
     MaybeContractSegments();
   }
 
@@ -267,7 +277,7 @@ class Glm5NextPagedKvManager {
     if (allow_hit && !bypass && !refresh && spill_store_ &&
         prompt_ids.size() > crucible::glm5next::kGlm5NextKvPageTokens &&
         (counts_pre.free_pages > 0 || counts_pre.cold_cached_pages > 0)) {
-      ReloadSpilledPrefixPages(eff_tenant, prompt_ids.first(prompt_ids.size() - 1), img_spans);
+      ReloadSpilledPrefixPages(eff_tenant, prompt_ids.first(prompt_ids.size() - 1), img_spans, imgs);
     }
 
     auto best_off = off_grid_ckpts_.end();
@@ -275,7 +285,7 @@ class Glm5NextPagedKvManager {
     size_t matched = 0;
     if (allow_hit && !bypass && !refresh && prompt_ids.size() > 1) {
       matched = FindPagedMatch(eff_tenant, prompt_ids.first(prompt_ids.size() - 1), imgs, img_spans, best_off,
-                               best_full_cid);
+                               best_full_cid, /*allow_reload=*/true);
     }
 
     // Strict FIFO admission + dynamic segment expansion before refusing.
@@ -499,12 +509,6 @@ class Glm5NextPagedKvManager {
         EraseKdaPayload(existing->checkpoint_id);
       }
       StoreKdaPayload(cid, std::move(kda));
-      const auto img_spans = ToGlm5NextImageSpanDescs(imgs, cfg_.vision);
-      const PrefixPlan plan = kv_pool_->PlanPrefix(eff_tenant, ids, img_spans);
-      if (plan.matched_hashes.size() > block_idx) {
-        const BlockDigest img_d = ComputeBlockImageDigest(img_spans, block_idx * kKvPageTokens, kKvPageTokens);
-        BindKdaKey(cid, PageKey{eff_tenant, plan.matched_hashes[block_idx], img_d});
-      }
       return;
     }
 
@@ -532,6 +536,7 @@ class Glm5NextPagedKvManager {
     OffGridCheckpoint ckpt;
     ckpt.tenant = eff_tenant;
     ckpt.ids.assign(ids.begin(), ids.end());
+    if (n >= kKvPageTokens) ckpt.last_full_key = kv_pool_->SequenceBlockKey(seq_id, n / kKvPageTokens - 1);
     ckpt.images = std::move(meta);
     ckpt.kda_bytes.resize(geom_.kda_checkpoint_bytes);
     ckpt.tail_bytes.resize(tail_bytes_len);
@@ -773,28 +778,7 @@ class Glm5NextPagedKvManager {
     if (!spill_store_) return 0;
     DrainSpillCompletions();
     const PoolClock clk = NowClock();
-    auto items = kv_pool_->DrainProvenWriteThroughs(clk, max_pages);
-    size_t enqueued = 0;
-    for (auto& item : items) {
-      if (spill_store_->HasPage(item.key)) {
-        kv_pool_->CompleteAuxiliarySpill(item.ticket, /*succeeded=*/false);
-        continue;
-      }
-      std::vector<uint8_t> buf(geom_.page_payload_bytes);
-      storage_.ExtractKvPage(item.page_id, buf.data());
-      if (item.gdp_checkpoint.has_value()) {
-        auto it = kda_store_.find(item.gdp_checkpoint->checkpoint_id);
-        if (it != kda_store_.end()) {
-          SpillTicket aux_ticket{};
-          if (kv_pool_->TryReserveAuxiliarySpill(it->second.size(), clk, aux_ticket) == SpillDecision::Enqueue) {
-            spill_store_->EnqueueGdpSpill(item.key, it->second, aux_ticket, clk.day_id, /*is_protected=*/true);
-          }
-        }
-      }
-      spill_store_->EnqueueWriteThrough(item.key, std::move(buf), item.ticket, clk.day_id, /*is_protected=*/true);
-      ++enqueued;
-    }
-    return enqueued;
+    return KvSpillWriter{*kv_pool_, *spill_store_, clk, storage_, kda_store_}.Proven(max_pages);
   }
 
   uint32_t SpillColdPages(uint32_t max_pages) {
@@ -808,19 +792,8 @@ class Glm5NextPagedKvManager {
       if (!ev.evicted) break;
       auto spills = kv_pool_->DrainEnqueuedSpills();
       for (const auto& item : spills) {
-        std::vector<uint8_t> buf(geom_.page_payload_bytes);
-        storage_.ExtractKvPage(item.page_id, buf.data());
-        spill_store_->EnqueueSpill(item.page_id, item.key, std::move(buf), clk.day_id, item.is_protected);
+        KvSpillWriter{*kv_pool_, *spill_store_, clk, storage_, kda_store_}.Evicted(item);
         ++enqueued_count;
-        if (ev.evicted_gdp_checkpoint.has_value()) {
-          auto it = kda_store_.find(ev.evicted_gdp_checkpoint->checkpoint_id);
-          if (it != kda_store_.end()) {
-            SpillTicket aux_ticket{};
-            if (kv_pool_->TryReserveAuxiliarySpill(it->second.size(), clk, aux_ticket) == SpillDecision::Enqueue) {
-              spill_store_->EnqueueGdpSpill(item.key, it->second, aux_ticket, clk.day_id, item.is_protected);
-            }
-          }
-        }
       }
       ReclaimEvictedKdaCheckpoints();
       if (spills.empty() && ev.spill_decision != SpillDecision::Enqueue) break;
@@ -918,20 +891,9 @@ class Glm5NextPagedKvManager {
     if (!sr.started) return false;
 
     auto enqueued = kv_pool_->DrainEnqueuedSpills();
-    if (spill_store_ && !enqueued.empty()) {
+    if (spill_store_) {
       for (const auto& item : enqueued) {
-        std::vector<uint8_t> buf(geom_.page_payload_bytes);
-        storage_.ExtractKvPage(item.page_id, buf.data());
-        spill_store_->EnqueueSpill(item.page_id, item.key, std::move(buf), clk.day_id);
-        // H3: Enqueue attached KDA (.gdp) checkpoint BEFORE ReclaimEvictedKdaCheckpoints() deletes it.
-        if (auto kit = kda_key_to_cid_.find(item.key); kit != kda_key_to_cid_.end()) {
-          if (auto pit = kda_store_.find(kit->second); pit != kda_store_.end()) {
-            SpillTicket aux_ticket{};
-            if (kv_pool_->TryReserveAuxiliarySpill(pit->second.size(), clk, aux_ticket) == SpillDecision::Enqueue) {
-              spill_store_->EnqueueGdpSpill(item.key, pit->second, aux_ticket, clk.day_id);
-            }
-          }
-        }
+        KvSpillWriter{*kv_pool_, *spill_store_, clk, storage_, kda_store_}.Evicted(item);
       }
     }
     if (!sr.relocations.empty()) {
@@ -1012,8 +974,6 @@ class Glm5NextPagedKvManager {
     const double nvme_temp =
         spill_enabled ? thermal_.CachedCelsius() : std::numeric_limits<double>::quiet_NaN();
     const auto& sb = kv_pool_->GetSpillBudget();
-    const auto& sbs = sb.Stats();
-    const uint64_t dropped_total = sbs.drop_write_cap + sbs.drop_rate_limited + sbs.drop_queue_full + sbs.drop_thermal;
     const char* spill_state = "disabled";
     if (spill_enabled) {
       if (sb.Config().thermal_gate_enabled && (!std::isfinite(nvme_temp) || !(nvme_temp < sb.Config().max_nvme_temp_c))) {
@@ -1111,9 +1071,9 @@ class Glm5NextPagedKvManager {
         << R"(,"write_rate_mb_s":)" << std::setprecision(2) << (spill_store_ ? spill_store_->WriteRateMbPerSec() : 0.0)
         << R"(,"pending_bytes":)" << sb.PendingBytes()
         << R"(,"pages_spilled_total":)" << stats.spills_completed
-        << R"(,"pages_reloaded_total":)" << (spill_store_ ? spill_store_->PagesReloadedTotal() : 0)
-        << R"(,"pages_dropped_total":)" << dropped_total
-        << R"(},"stats":{"prefix_page_hits":)" << hits
+        << R"(,"pages_reloaded_total":)" << (spill_store_ ? spill_store_->PagesReloadedTotal() : 0);
+    AppendSpillDrops(out, sb.Stats());
+    out << R"(},"stats":{"prefix_page_hits":)" << hits
         << R"(,"prefix_page_misses":)" << misses
         << R"(,"hit_rate":)" << std::setprecision(4) << hit_rate
         << R"(,"deduplicated_pages":)" << stats.deduplicated_pages
@@ -1211,22 +1171,11 @@ class Glm5NextPagedKvManager {
     TryFinalizeRetiringSegment();
   }
 
-  void BindKdaKey(uint64_t cid, const PageKey& key) {
-    kda_key_to_cid_[key] = cid;
-    kda_cid_to_key_[cid] = key;
-  }
-
   void EraseKdaPayload(uint64_t cid) {
     kda_store_.erase(cid);
     if (auto lit = kda_lru_pos_.find(cid); lit != kda_lru_pos_.end()) {
       kda_lru_.erase(lit->second);
       kda_lru_pos_.erase(lit);
-    }
-    if (auto kit = kda_cid_to_key_.find(cid); kit != kda_cid_to_key_.end()) {
-      if (auto rev = kda_key_to_cid_.find(kit->second); rev != kda_key_to_cid_.end() && rev->second == cid) {
-        kda_key_to_cid_.erase(rev);
-      }
-      kda_cid_to_key_.erase(kit);
     }
   }
 
@@ -1298,22 +1247,25 @@ class Glm5NextPagedKvManager {
   }
 
   void ReloadSpilledPrefixPages(const StateTenant& tenant, std::span<const int> tokens,
-                                std::span<const ImageSpanDesc> imgs) {
+                                std::span<const ImageSpanDesc> imgs, const std::vector<crucible::glm5next::Glm5NextImageInput>& inputs) {
     if (!spill_store_ || tokens.size() < kKvPageTokens) return;
-    const size_t full_blocks = tokens.size() / kKvPageTokens;
     const PrefixPlan plan = kv_pool_->PlanPrefix(tenant, tokens, imgs);
+    const auto keys = PlanSpilledPrefix(*spill_store_, plan, tenant, tokens, imgs, [&](const PageKey& key, size_t blocks) {
+      for (const auto& c : off_grid_ckpts_) {
+        if (c.ids.size() / kKvPageTokens == blocks && c.last_full_key == key && PrefixMatches(c.ids, tokens) &&
+            crucible::glm5next::Glm5NextImagesPrefixMatch(c.images, inputs, cfg_.vision, c.ids.size())) return true;
+      }
+      return false;
+    });
+    if (keys.empty()) return;
     uint32_t parent_node = plan.matched_nodes.empty() ? kInvalidTreeNode : plan.matched_nodes.back();
-    BlockDigest parent_hash = plan.matched_hashes.empty() ? BlockDigest{} : plan.matched_hashes.back();
     std::vector<uint8_t> page_buf(geom_.page_payload_bytes);
     const PoolClock clk = NowClock();
-    for (size_t b = plan.matched_nodes.size(); b < full_blocks; ++b) {
-      const size_t start = b * kKvPageTokens;
-      const auto blk = tokens.subspan(start, kKvPageTokens);
-      const BlockDigest img_d = ComputeBlockImageDigest(imgs, start, kKvPageTokens);
-      const BlockDigest blk_h = ComputePrefixBlockHash(tenant, parent_hash, blk, img_d);
-      const PageKey key{tenant, blk_h, img_d};
-      if (!spill_store_->HasPage(key)) break;
-      // ReloadColdPage allocates with urgent allocation, which evicts cold pages of other
+    for (size_t i = 0; i < keys.size(); ++i) {
+      const auto& key = keys[i];
+      const size_t b = plan.matched_nodes.size() + i;
+      const auto blk = tokens.subspan(b * kKvPageTokens, kKvPageTokens);
+      // ReloadColdPageAfter allocates with urgent allocation, which evicts cold pages of other
       // conversations at once. While headroom permits, grow a segment first. The cold pages already
       // matched or reloaded for this prompt do not count as available.
       const uint32_t reload_matched = uint32_t(plan.cold_matched_pages + (b - plan.matched_nodes.size()));
@@ -1323,16 +1275,6 @@ class Glm5NextPagedKvManager {
       bool already = false;
       if (!kv_pool_->ReloadColdPageAfter(parent_node, key, blk, clk, pid, &already)) break;
       if (!already) storage_.RestoreKvPage(pid, page_buf.data());
-      std::vector<uint8_t> kda_buf;
-      if (spill_store_->TryReloadGdpCheckpoint(key, kda_buf, geom_.kda_checkpoint_bytes)) {
-        const uint64_t cid = ++next_kda_ckpt_id_;
-        if (kv_pool_->AttachGdpCheckpointByKey(key, uint32_t((b + 1) * kKvPageTokens), cid,
-                                               geom_.kda_checkpoint_bytes)) {
-          StoreKdaPayload(cid, std::move(kda_buf));
-          BindKdaKey(cid, key);
-        }
-      }
-      parent_hash = blk_h;
       ReclaimEvictedKdaCheckpoints();
     }
   }
@@ -1340,22 +1282,13 @@ class Glm5NextPagedKvManager {
   size_t FindPagedMatch(const StateTenant& tenant, std::span<const int> ids,
                         const std::vector<crucible::glm5next::Glm5NextImageInput>& imgs,
                         const std::vector<ImageSpanDesc>& img_spans,
-                        std::list<OffGridCheckpoint>::iterator& best_off, uint64_t& best_full_cid) {
+                        std::list<OffGridCheckpoint>::iterator& best_off, uint64_t& best_full_cid,
+                        bool allow_reload = false) {
     best_off = off_grid_ckpts_.end();
     best_full_cid = 0;
     const PrefixPlan plan = kv_pool_->PlanPrefix(tenant, ids, img_spans);
     const size_t avail_full = plan.matched_nodes.size();
     size_t match = 0;
-    for (size_t b = avail_full; b-- > 0;) {
-      const auto meta = kv_pool_->GetNodeGdpCheckpoint(plan.matched_nodes[b]);
-      if (!meta.has_value() || !kda_store_.contains(meta->checkpoint_id)) continue;
-      const size_t n = (b + 1) * kKvPageTokens;
-      if (crucible::glm5next::ClampGlm5NextCachedTokens(n, imgs, cfg_.vision) == n) {
-        match = n;
-        best_full_cid = meta->checkpoint_id;
-        break;
-      }
-    }
     for (auto it = off_grid_ckpts_.begin(); it != off_grid_ckpts_.end(); ++it) {
       const size_t n = it->ids.size();
       if (n <= match || (n / kKvPageTokens) > avail_full || it->tenant != tenant) continue;
@@ -1365,7 +1298,28 @@ class Glm5NextPagedKvManager {
       if (crucible::glm5next::ClampGlm5NextCachedTokens(n, imgs, cfg_.vision) != n) continue;
       match = n;
       best_off = it;
-      best_full_cid = 0;
+    }
+    // Host state has its own LRU. A page can still be resident after its checkpoint left RAM.
+    for (size_t b = avail_full; b-- > 0;) {
+      const size_t n = (b + 1) * kKvPageTokens;
+      if (n <= match) break;
+      if (crucible::glm5next::ClampGlm5NextCachedTokens(n, imgs, cfg_.vision) != n) continue;
+      const auto meta = kv_pool_->GetNodeGdpCheckpoint(plan.matched_nodes[b]);
+      if (meta && kda_store_.contains(meta->checkpoint_id)) {
+        best_full_cid = meta->checkpoint_id;
+      } else {
+        if (!spill_store_ || !allow_reload) continue;
+        const auto image = ComputeBlockImageDigest(img_spans, b * kKvPageTokens, kKvPageTokens);
+        const PageKey key{tenant, plan.matched_hashes[b], image};
+        std::vector<uint8_t> bytes;
+        if (!spill_store_->TryReloadGdpCheckpoint(key, bytes, geom_.kda_checkpoint_bytes)) continue;
+        const auto id = ++next_kda_ckpt_id_;
+        if (!kv_pool_->AttachGdpCheckpointByKey(key, uint32_t(n), id, geom_.kda_checkpoint_bytes)) continue;
+        StoreKdaPayload(id, std::move(bytes));
+        best_full_cid = id;
+      }
+      best_off = off_grid_ckpts_.end();
+      return n;
     }
     return match;
   }
@@ -1415,8 +1369,6 @@ class Glm5NextPagedKvManager {
   std::unordered_map<uint64_t, std::vector<uint8_t>> kda_store_;
   std::list<uint64_t> kda_lru_;
   std::unordered_map<uint64_t, std::list<uint64_t>::iterator> kda_lru_pos_;
-  std::unordered_map<PageKey, uint64_t, PageKeyHash> kda_key_to_cid_;
-  std::unordered_map<uint64_t, PageKey> kda_cid_to_key_;
   std::list<OffGridCheckpoint> off_grid_ckpts_;
   size_t off_grid_used_bytes_ = 0;
 };

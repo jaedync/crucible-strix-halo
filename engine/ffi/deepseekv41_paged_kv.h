@@ -11,7 +11,7 @@
 #include "../model/deepseekv41/kv_pool_layout.h"
 #include "../model/deepseekv41/vision_ref.h"
 #include "../runtime/kv_page_pool.h"
-#include "../runtime/kv_spill_io.h"
+#include "../runtime/kv_spill_policy.h"
 #include "../runtime/sha256.h"
 #include "../runtime/tenant.h"
 
@@ -32,6 +32,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -261,15 +262,7 @@ class Dsv41PagedKvManager {
     slot_seq_map_.assign(std::max<size_t>(1u, size_t(opts_.max_slots)), 0);
   }
 
-  ~Dsv41PagedKvManager() {
-    if (spill_store_) {
-      try {
-        spill_store_->Flush();
-        DrainSpillCompletions();
-      } catch (...) {
-      }
-    }
-  }
+  ~Dsv41PagedKvManager() { FlushSpillsOnClose(*this); }
 
   Dsv41PagedKvManager(const Dsv41PagedKvManager&) = delete;
   Dsv41PagedKvManager& operator=(const Dsv41PagedKvManager&) = delete;
@@ -306,8 +299,9 @@ class Dsv41PagedKvManager {
 
   void FlushSpills() {
     if (!spill_store_) return;
-    spill_store_->Flush();
-    DrainSpillCompletions();
+    FlushColdSpills(*kv_pool_, *spill_store_, /*include_probation=*/false,
+                    [this](size_t n) { return EnqueueProvenWriteThroughs(n); },
+                    [this] { DrainSpillCompletions(); });
   }
 
   // Maintenance path (between batch commands): refreshes the cached wall day and NVMe temperature, drains
@@ -316,6 +310,7 @@ class Dsv41PagedKvManager {
     NotePoolBytes();
     RefreshCachedClock();
     DrainSpillCompletions();
+    EnqueueProvenWriteThroughs();
     PruneOrphanedOffGridCheckpoints();
     MaybeContractSegments();
   }
@@ -527,12 +522,8 @@ class Dsv41PagedKvManager {
       if (!kv_pool_->AttachGdpCheckpoint(seq_id, block_idx, cid, StoredCheckpointBytes())) return false;
       if (existing.has_value()) EraseCheckpoint(existing->checkpoint_id);
       StoreCheckpoint(cid, std::move(bytes));
-      const auto img_spans = ToDsv41ImageSpanDescs(imgs, cfg_.vision);
-      const PrefixPlan plan = kv_pool_->PlanPrefix(eff_tenant, ids, img_spans);
-      if (plan.matched_hashes.size() > block_idx) {
-        const BlockDigest img_d = ComputeBlockImageDigest(img_spans, block_idx * kKvPageTokens, kKvPageTokens);
-        BindCheckpointKey(cid, PageKey{eff_tenant, plan.matched_hashes[block_idx], img_d});
-      }
+      // The same page key can also name an older state without a DSpark window.
+      if (mtp_valid && spill_store_) upgraded_checkpoints_.insert(cid);
       return true;
     }
 
@@ -775,32 +766,15 @@ class Dsv41PagedKvManager {
     MaybeContractSegments();
   }
 
+  auto SpillWriter(PoolClock clk) {
+    return KvSpillWriter{*kv_pool_, *spill_store_, clk, storage_, ckpt_store_, &upgraded_checkpoints_};
+  }
+
   size_t EnqueueProvenWriteThroughs(size_t max_pages = 64) {
     if (!spill_store_) return 0;
     DrainSpillCompletions();
     const PoolClock clk = NowClock();
-    auto items = kv_pool_->DrainProvenWriteThroughs(clk, max_pages);
-    size_t enqueued = 0;
-    for (auto& item : items) {
-      if (spill_store_->HasPage(item.key)) {
-        kv_pool_->CompleteAuxiliarySpill(item.ticket, /*succeeded=*/false);
-        continue;
-      }
-      std::vector<uint8_t> buf(geom_.page_payload_bytes);
-      storage_.ExtractKvPage(item.page_id, buf.data());
-      if (item.gdp_checkpoint.has_value()) {
-        auto it = ckpt_store_.find(item.gdp_checkpoint->checkpoint_id);
-        if (it != ckpt_store_.end()) {
-          SpillTicket aux_ticket{};
-          if (kv_pool_->TryReserveAuxiliarySpill(it->second.size(), clk, aux_ticket) == SpillDecision::Enqueue) {
-            spill_store_->EnqueueGdpSpill(item.key, it->second, aux_ticket, clk.day_id, /*is_protected=*/true);
-          }
-        }
-      }
-      spill_store_->EnqueueWriteThrough(item.key, std::move(buf), item.ticket, clk.day_id, /*is_protected=*/true);
-      ++enqueued;
-    }
-    return enqueued;
+    return SpillWriter(clk).Proven(max_pages);
   }
 
   uint32_t SpillColdPages(uint32_t max_pages) {
@@ -814,19 +788,8 @@ class Dsv41PagedKvManager {
       if (!ev.evicted) break;
       auto spills = kv_pool_->DrainEnqueuedSpills();
       for (const auto& item : spills) {
-        std::vector<uint8_t> buf(geom_.page_payload_bytes);
-        storage_.ExtractKvPage(item.page_id, buf.data());
-        spill_store_->EnqueueSpill(item.page_id, item.key, std::move(buf), clk.day_id, item.is_protected);
+        SpillWriter(clk).Evicted(item);
         ++enqueued_count;
-        if (ev.evicted_gdp_checkpoint.has_value()) {
-          auto it = ckpt_store_.find(ev.evicted_gdp_checkpoint->checkpoint_id);
-          if (it != ckpt_store_.end()) {
-            SpillTicket aux_ticket{};
-            if (kv_pool_->TryReserveAuxiliarySpill(it->second.size(), clk, aux_ticket) == SpillDecision::Enqueue) {
-              spill_store_->EnqueueGdpSpill(item.key, it->second, aux_ticket, clk.day_id, item.is_protected);
-            }
-          }
-        }
       }
       ReclaimEvictedCheckpoints();
       if (spills.empty() && ev.spill_decision != SpillDecision::Enqueue) break;
@@ -924,20 +887,9 @@ class Dsv41PagedKvManager {
     if (!sr.started) return false;
 
     auto enqueued = kv_pool_->DrainEnqueuedSpills();
-    if (spill_store_ && !enqueued.empty()) {
+    if (spill_store_) {
       for (const auto& item : enqueued) {
-        std::vector<uint8_t> buf(geom_.page_payload_bytes);
-        storage_.ExtractKvPage(item.page_id, buf.data());
-        spill_store_->EnqueueSpill(item.page_id, item.key, std::move(buf), clk.day_id, item.is_protected);
-        // Enqueue the attached checkpoint before ReclaimEvictedCheckpoints() deletes it.
-        if (auto kit = ckpt_key_to_cid_.find(item.key); kit != ckpt_key_to_cid_.end()) {
-          if (auto pit = ckpt_store_.find(kit->second); pit != ckpt_store_.end()) {
-            SpillTicket aux_ticket{};
-            if (kv_pool_->TryReserveAuxiliarySpill(pit->second.size(), clk, aux_ticket) == SpillDecision::Enqueue) {
-              spill_store_->EnqueueGdpSpill(item.key, pit->second, aux_ticket, clk.day_id, item.is_protected);
-            }
-          }
-        }
+        SpillWriter(clk).Evicted(item);
       }
     }
     if (!sr.relocations.empty()) {
@@ -1014,8 +966,6 @@ class Dsv41PagedKvManager {
     // Without --state-dir no sampler runs, so report null rather than a nominal 40 C.
     const double nvme_temp = spill_enabled ? ReadThermal() : std::numeric_limits<double>::quiet_NaN();
     const auto& sb = kv_pool_->GetSpillBudget();
-    const auto& sbs = sb.Stats();
-    const uint64_t dropped_total = sbs.drop_write_cap + sbs.drop_rate_limited + sbs.drop_queue_full + sbs.drop_thermal;
     const char* spill_state = "disabled";
     if (spill_enabled) {
       if (sb.Config().thermal_gate_enabled && (!std::isfinite(nvme_temp) || !(nvme_temp < sb.Config().max_nvme_temp_c))) {
@@ -1113,9 +1063,9 @@ class Dsv41PagedKvManager {
         << R"(,"write_rate_mb_s":)" << std::setprecision(2) << (spill_store_ ? spill_store_->WriteRateMbPerSec() : 0.0)
         << R"(,"pending_bytes":)" << sb.PendingBytes()
         << R"(,"pages_spilled_total":)" << stats.spills_completed
-        << R"(,"pages_reloaded_total":)" << (spill_store_ ? spill_store_->PagesReloadedTotal() : 0)
-        << R"(,"pages_dropped_total":)" << dropped_total
-        << R"(},"stats":{"prefix_page_hits":)" << hits
+        << R"(,"pages_reloaded_total":)" << (spill_store_ ? spill_store_->PagesReloadedTotal() : 0);
+    AppendSpillDrops(out, sb.Stats());
+    out << R"(},"stats":{"prefix_page_hits":)" << hits
         << R"(,"prefix_page_misses":)" << misses
         << R"(,"hit_rate":)" << std::setprecision(4) << hit_rate
         << R"(,"deduplicated_pages":)" << stats.deduplicated_pages
@@ -1255,22 +1205,12 @@ class Dsv41PagedKvManager {
     TryFinalizeRetiringSegment();
   }
 
-  void BindCheckpointKey(uint64_t cid, const PageKey& key) {
-    ckpt_key_to_cid_[key] = cid;
-    ckpt_cid_to_key_[cid] = key;
-  }
-
   void EraseCheckpoint(uint64_t cid) {
+    upgraded_checkpoints_.erase(cid);
     ckpt_store_.erase(cid);
     if (auto lit = ckpt_lru_pos_.find(cid); lit != ckpt_lru_pos_.end()) {
       ckpt_lru_.erase(lit->second);
       ckpt_lru_pos_.erase(lit);
-    }
-    if (auto kit = ckpt_cid_to_key_.find(cid); kit != ckpt_cid_to_key_.end()) {
-      if (auto rev = ckpt_key_to_cid_.find(kit->second); rev != ckpt_key_to_cid_.end() && rev->second == cid) {
-        ckpt_key_to_cid_.erase(rev);
-      }
-      ckpt_cid_to_key_.erase(kit);
     }
   }
 
@@ -1430,9 +1370,7 @@ class Dsv41PagedKvManager {
       if (spill_store_->TryReloadGdpCheckpoint(key, ckpt_buf, StoredCheckpointBytes())) {
         const uint64_t cid = ++next_ckpt_id_;
         if (StoreCheckpoint(cid, std::move(ckpt_buf), pinned_cids, /*optional=*/true, protected_off)) {
-          if (kv_pool_->AttachGdpCheckpointByKey(key, uint32_t((b + 1) * kKvPageTokens), cid, StoredCheckpointBytes())) {
-            BindCheckpointKey(cid, key);
-          } else {
+          if (!kv_pool_->AttachGdpCheckpointByKey(key, uint32_t((b + 1) * kKvPageTokens), cid, StoredCheckpointBytes())) {
             EraseCheckpoint(cid);
           }
         }
@@ -1528,10 +1466,9 @@ class Dsv41PagedKvManager {
   std::unordered_map<uint64_t, uint64_t> seq_admit_order_;
   std::unordered_map<uint64_t, size_t> seq_written_tokens_;
   std::unordered_map<uint64_t, std::vector<uint8_t>> ckpt_store_;
+  std::unordered_set<uint64_t> upgraded_checkpoints_;
   std::list<uint64_t> ckpt_lru_;
   std::unordered_map<uint64_t, std::list<uint64_t>::iterator> ckpt_lru_pos_;
-  std::unordered_map<PageKey, uint64_t, PageKeyHash> ckpt_key_to_cid_;
-  std::unordered_map<uint64_t, PageKey> ckpt_cid_to_key_;
   std::list<OffGridCheckpoint> off_grid_ckpts_;
   size_t off_grid_used_bytes_ = 0;
   uint64_t pruned_at_evictions_ = 0;

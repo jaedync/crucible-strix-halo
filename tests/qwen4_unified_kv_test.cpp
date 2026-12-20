@@ -10,6 +10,8 @@
 #include "../engine/serve/batch_serve_loop.h"
 #include "batch_mock_engine.h"
 
+#include "spill_test_helpers.h"
+
 #include <algorithm>
 #include <cassert>
 #include <cmath>
@@ -428,6 +430,7 @@ void TestThermalSafeSsdSpillAndReload() {
     ctrl.FlushSpills();
     CHECK(ctrl.Pool().Stats().spills_completed == spills_before);
     CHECK(ctrl.Pool().GetSpillBudget().Stats().drop_thermal == 2);
+    spill_test::CheckDropCounters(ctrl.KvPoolStatusJson(), ctrl.Pool().GetSpillBudget().Stats());
   }
   fs::remove_all(tmp_dir);
   std::printf("PASS TestThermalSafeSsdSpillAndReload\n");
@@ -1734,7 +1737,64 @@ void TestBackoffSuppressesLowWaterProbesWithZeroColdPages() {
   std::printf("PASS TestBackoffSuppressesLowWaterProbesWithZeroColdPages\n");
 }
 
+static void TestRetryMissingCheckpointAtShutdown() {
+  namespace fs = std::filesystem;
+  const auto dir = fs::temp_directory_path() / ("qwen4-stop-" + std::to_string(::getpid()));
+  QsaKvPoolOptions opts;
+  opts.max_slots = 2;
+  opts.pages_per_segment = 8;
+  opts.min_segments = opts.max_segments = 1;
+  opts.page_payload_bytes = opts.page_budget_bytes = 8192;
+  opts.recurrent_checkpoint_bytes = 256;
+  opts.state_dir = dir.string();
+  opts.state_disk_gib = 1;
+  opts.state_disk_write_gib_per_day = 10;
+  opts.runtime_identity_key = "qwen4-stop";
+  auto ids = MakeTokens(500, 128);
+  {
+    MockQsaKvSlab slab(8192, 256, 2);
+    QsaUnifiedKvController ctrl(slab, opts);
+    ctrl.SetNvmeTempOverrideForTest(40);
+    CHECK(ctrl.OpenRequest(1, 0, 1, kLocalTenant, ids, {}, "auto").ok);
+    ctrl.CanonicalizeCompleted(0, 128);
+    slab.StampGdn(0, 0x67);
+    ctrl.SaveRecurrentCheckpointAt(0, 128);
+    ctrl.ReleaseSlot(0, 128, true);
+    const auto key = spill_test::BlockKey(ids, 2);
+    ctrl.SpillStore()->EnqueueSpill(1, key, std::vector<uint8_t>(8192));
+    ctrl.SpillStore()->Flush();
+    ids.push_back(21);
+    CHECK(ctrl.OpenRequest(2, 0, 2, kLocalTenant, ids, {}, "auto").matched_tokens == 128);
+    ctrl.SetNvmeTempOverrideForTest(75);
+    ctrl.ReleaseSlot(0, 128, true);
+    ctrl.SetNvmeTempOverrideForTest(40);
+    SpillTicket held;
+    const auto& budget = ctrl.Pool().GetSpillBudget();
+    CHECK(ctrl.Pool().TryReserveAuxiliarySpill(budget.Config().max_pending_aux_bytes,
+                                              PoolClock{0, budget.CurrentDayId(), 40}, held) == SpillDecision::Enqueue);
+    CHECK(ctrl.EnqueueProvenWriteThroughs() == 1);
+    CHECK(budget.Stats().drop_queue_full == 1);
+    ctrl.SpillStore()->Flush();
+    CHECK(ctrl.SpillStore()->HasPage(key) && !ctrl.SpillStore()->HasGdpCheckpoint(key));
+    CHECK(ctrl.Pool().CompleteAuxiliarySpill(held, false));
+    CHECK(ctrl.EnqueueProvenWriteThroughs() == 1);
+    ctrl.FlushSpills();
+    CHECK(ctrl.SpillStore()->HasGdpCheckpoint(key));
+    CHECK(ctrl.SpillStore()->DiskFileCount() == 3);
+    CHECK(ctrl.Pool().GetSpillBudget().Stats().completed == 2);
+  }
+  {
+    MockQsaKvSlab slab(8192, 256, 2);
+    QsaUnifiedKvController ctrl(slab, opts);
+    CHECK(ctrl.OpenRequest(3, 0, 3, kLocalTenant, ids, {}, "auto").matched_tokens == 128);
+    CHECK(slab.ReadGdn(0)[0] == 0x67);
+    ctrl.ReleaseSlot(0, 128, false);
+  }
+  fs::remove_all(dir);
+}
+
 int main() {
+  TestRetryMissingCheckpointAtShutdown();
   TestQwen4ExactByteMath();
   TestDynamicExpandShrinkRelocationAndOomRollback();
   TestPrefixSharingAndTenantIsolation();

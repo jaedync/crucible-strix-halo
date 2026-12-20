@@ -6,6 +6,8 @@
 #include "../../engine/ffi/glm5next_paged_kv.h"
 #include "../../engine/model/glm5next/kv_pool_layout.h"
 
+#include "../spill_test_helpers.h"
+
 #include <algorithm>
 #include <cassert>
 #include <cmath>
@@ -379,6 +381,7 @@ static void TestPrefixSharingTenantIsolationAndSsdSpill() {
   CHECK(json_hot.find("\"state\":\"throttled_thermal\"") != std::string::npos);
   mgr.SpillColdPages(4);
   CHECK(mgr.Pool().Stats().spills_enqueued == spills_before);
+  spill_test::CheckDropCounters(mgr.StatusJson("glm", {}, 0), mgr.Pool().GetSpillBudget().Stats());
 
   fs::remove_all(spill_dir);
 }
@@ -1370,7 +1373,119 @@ static void TestBackoffZeroColdAndSharedCheckpointBudget() {
   }
 }
 
+static void TestCheckpointBackpressure() {
+  const auto tiny = MakeTinyConfig();
+  const auto dir = fs::temp_directory_path() / ("glm-aux-" + std::to_string(::getpid()));
+  Glm5NextPagedKvOptions opts;
+  opts.pages_per_segment = 8;
+  opts.min_segments = opts.initial_segments = opts.max_segments = 1;
+  opts.max_slots = 4;
+  opts.cache_budget_bytes = 1;  // Force host checkpoint eviction after four grid snapshots.
+  opts.state_dir = dir.string();
+  opts.state_disk_gib = 1;
+  opts.state_disk_write_gib_per_day = 10;
+  opts.spill_identity = "glm-backpressure";
+  std::vector<int> ids(64, 19);
+  {
+    FakePagedStorage storage(tiny, 8, 1, 1, 4);
+    Glm5NextPagedKvManager mgr(tiny, storage, opts);
+    mgr.SetNvmeTempOverrideForTest(40);
+    CHECK(mgr.OpenSequence(0, 1, 1, kLocalTenant, ids, {}, 16, "auto", true).admitted);
+    mgr.MarkWrittenTokens(1, 64);
+    mgr.CanonicalizeCompletedBlocks(0, 1, 1);
+    mgr.CaptureCheckpoint(0, 1, kLocalTenant, ids, {}, false);
+    mgr.ReleaseSequence(0, 1, true);
+    const auto& budget = mgr.Pool().GetSpillBudget();
+    SpillTicket held;
+    CHECK(mgr.Pool().TryReserveAuxiliarySpill(budget.Config().max_pending_aux_bytes,
+                                             PoolClock{0, budget.CurrentDayId(), 40}, held) == SpillDecision::Enqueue);
+    mgr.SpillColdPages(1);
+    CHECK(mgr.Pool().CompleteAuxiliarySpill(held, false));
+    mgr.FlushSpills();
+    const auto key = spill_test::BlockKey(ids, 1);
+    CHECK(mgr.SpillStore()->HasPage(key) && mgr.SpillStore()->HasGdpCheckpoint(key));
+    // Evict only the host snapshot. The page stays resident and needs no disk read.
+    for (int id = 2; id <= 5; ++id) {
+      const std::vector<int> other(64, id);
+      CHECK(mgr.OpenSequence(0, id, id, kLocalTenant, other, {}, 1, "auto", false).admitted);
+      mgr.MarkWrittenTokens(id, 64);
+      mgr.CanonicalizeCompletedBlocks(0, id, 1);
+      mgr.CaptureCheckpoint(0, id, kLocalTenant, other, {}, false);
+      mgr.ReleaseSequence(0, id, true);
+    }
+    CHECK(mgr.KdaStoreSizeForTest() == 4 && mgr.Pool().HasPrefixKey(key));
+    ids.push_back(6);
+    CHECK(mgr.OpenSequence(0, 6, 6, kLocalTenant, ids, {}, 1, "auto", true).matched_tokens == 64);
+    CHECK(mgr.SpillStore()->PagesReloadedTotal() == 0);
+    mgr.ReleaseSequence(0, 6, false);
+    mgr.Pool().CheckInvariants();
+  }
+  fs::remove_all(dir);
+}
+
+static void TestSpillRestart() {
+  const auto tiny = MakeTinyConfig();
+  const auto dir = fs::temp_directory_path() / ("glm-restart-" + std::to_string(::getpid()));
+  Glm5NextPagedKvOptions opts;
+  opts.pages_per_segment = 4;
+  opts.min_segments = opts.initial_segments = opts.max_segments = 2;
+  opts.max_slots = 4;
+  opts.cache_budget_bytes = 32ULL << 20;
+  opts.state_disk_gib = 1;
+  opts.state_disk_write_gib_per_day = 10;
+  opts.spill_identity = "glm-restart";
+  for (size_t expected : {0, 128, 192}) {
+    std::vector<int> ids(expected == 192 ? 200 : 257, 7);
+    opts.state_dir = (dir / std::to_string(expected)).string();
+    {
+      FakePagedStorage storage(tiny, 4, 2, 2, 4);
+      Glm5NextPagedKvManager mgr(tiny, storage, opts);
+      if (expected != 192) {
+        spill_test::SeedFourPages(*mgr.SpillStore(), ids, storage.geom.page_payload_bytes,
+                                  expected ? storage.geom.kda_checkpoint_bytes : 0);
+      } else {
+        mgr.SetNvmeTempOverrideForTest(75);
+        CHECK(mgr.OpenSequence(0, 1, 1, kLocalTenant, ids, {}, 16, "auto", true).admitted);
+        CHECK(mgr.NextPrefillCapture(0, 200, 0, 0) == 192);
+        CHECK(mgr.NextPrefillCapture(192, 200, 0, 0) == 200);
+        CHECK(mgr.NextPrefillCapture(0, 79278, 0, 0) == 79232);
+        CHECK(mgr.NextPrefillCapture(0, 500, 270, 201) == 192);
+        CHECK(mgr.NextPrefillCapture(192, 500, 270, 201) == 201);
+        CHECK(mgr.NextPrefillCapture(201, 500, 270, 201) == 256);
+        for (size_t end = 0; end < ids.size();) {
+          end = mgr.NextPrefillCapture(end, ids.size(), 0, 0);
+          mgr.MarkWrittenTokens(1, end);
+          mgr.CanonicalizeCompletedBlocks(0, 1, end / 64);
+          storage.slot_kda[0][0] = uint8_t(end);
+          mgr.CaptureCheckpoint(0, 1, kLocalTenant, std::span(ids).first(end), {}, false);
+        }
+        mgr.ReleaseSequence(0, 1, true);
+        auto longer = ids;
+        longer.push_back(42);
+        CHECK(mgr.OpenSequence(0, 2, 2, kLocalTenant, longer, {}, 16, "auto", true).matched_tokens == 200);
+        mgr.ReleaseSequence(0, 2, true);
+        CHECK(mgr.SpillStore()->SpilledPagesOnDisk() == 0);
+        mgr.SetNvmeTempOverrideForTest(40);
+        mgr.FlushSpills();
+        CHECK(mgr.SpillStore()->SpilledPagesOnDisk() == 3);
+        CHECK(mgr.SpillStore()->DiskFileCount() == 4);
+        CHECK(mgr.SpillStore()->HasGdpCheckpoint(spill_test::BlockKey(ids, 3)));
+      }
+    }
+    FakePagedStorage storage(tiny, 4, 2, 2, 4);
+    Glm5NextPagedKvManager restart(tiny, storage, opts);
+    const auto hit = restart.OpenSequence(0, 3, 3, kLocalTenant, ids, {}, 16, "auto", true);
+    CHECK(hit.admitted && hit.matched_tokens == expected);
+    CHECK(restart.SpillStore()->PagesReloadedTotal() == expected / 64);
+    if (expected == 192) CHECK(storage.slot_kda[0][0] == 192);
+    restart.ReleaseSequence(0, 3, false);
+  }
+  fs::remove_all(dir);
+}
+
 int main() {
+  TestCheckpointBackpressure();
+  TestSpillRestart();
   TestExactFlashByteMath();
   TestDynamicExpandOomRollbackAndShrinkRelocation();
   TestPrefixSharingTenantIsolationAndSsdSpill();
@@ -1383,7 +1498,7 @@ int main() {
   TestIdleTimerResetsAboveShrinkCap();
   TestBackoffZeroColdAndSharedCheckpointBudget();
   if (g_failures == 0) {
-    std::printf("PASS glm5next_unified_kv_test (all 11 suites)\n");
+    std::printf("PASS glm5next_unified_kv_test (all 13 suites)\n");
     return 0;
   }
   std::fprintf(stderr, "FAILED glm5next_unified_kv_test (%d failures)\n", g_failures);

@@ -4,6 +4,7 @@
 #include "../engine/runtime/kv_page_pool.h"
 
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <cmath>
 #include <cstdint>
@@ -1537,7 +1538,66 @@ void TestDynamicSegmentRandomizedFuzzer() {
 
 }  // namespace
 
+static void TestInterleavedCheckpointAccounting() {
+  SpillBudgetConfig config;
+  config.max_pending_pages = 3;
+  config.max_pending_bytes = 30;
+  config.max_pending_aux_bytes = 100;
+  SpillBudget budget(config);
+  std::vector<SpillTicket> pending;
+  std::mt19937 rng(199);
+  uint64_t bytes = 0;
+  unsigned pages = 0, evictions = 0;
+  for (int i = 0; i < 2000; ++i) {
+    if (!pending.empty() && rng() % 3 == 0) {
+      const size_t j = rng() % pending.size();
+      auto ticket = pending[j];
+      bytes -= ticket.bytes;
+      pages -= ticket.bytes < 20;
+      evictions -= ticket.bytes == 10;
+      CHECK(budget.Complete(ticket, rng() % 2));
+      CHECK(!budget.Complete(pending[j], true));
+      pending.erase(pending.begin() + j);
+    } else {
+      SpillTicket ticket;
+      const int kind = int(rng() % 3);
+      const auto result = kind == 0 ? budget.TryEnqueue(10, i, 1, 40, ticket)
+                          : kind == 1 ? budget.TryReserveWriteThrough(9, i, 1, 40, ticket)
+                                      : budget.TryReserveAuxiliaryWrite(50, i, 1, 40, ticket);
+      const bool full = kind == 2 ? pending.size() - pages >= 2 : pages >= 3;
+      CHECK(result == (full ? SpillDecision::DropQueueFull : SpillDecision::Enqueue));
+      if (!full) {
+        pending.push_back(ticket);
+        bytes += ticket.bytes;
+        pages += kind != 2;
+        evictions += kind == 0;
+      }
+    }
+    CHECK(budget.PendingPages() == evictions);
+    CHECK(budget.PendingBytes() == bytes && budget.DayReservedBytes() == bytes);
+  }
+}
+
+static void TestCheckpointHeadroom() {
+  SpillBudget budget;
+  std::vector<SpillTicket> pages(256);
+  for (auto& page : pages) {
+    CHECK(budget.TryEnqueue(512u << 10, 1, 1, 40, page) == SpillDecision::Enqueue);
+  }
+  for (uint64_t bytes : std::array<uint64_t, 2>{kNemoGdpCheckpointBytes, 78u << 20}) {
+    SpillTicket checkpoint;
+    CHECK(budget.TryReserveAuxiliaryWrite(bytes, 1, 1, 40, checkpoint) == SpillDecision::Enqueue);
+    CHECK(budget.PendingPages() == 256);
+    CHECK(budget.PendingBytes() == (128u << 20) + bytes);
+    CHECK(budget.Complete(checkpoint, true));
+  }
+  for (auto& page : pages) CHECK(budget.Complete(page, true));
+  CHECK(budget.PendingBytes() == 0);
+}
+
 int main() {
+  TestCheckpointHeadroom();
+  TestInterleavedCheckpointAccounting();
   TestGeometryPageTableAndGdpCheckpoints();
   TestZeroUseAfterEvictAndCowPartialFork();
   TestTenantAndMultimodalIsolation();
@@ -1553,6 +1613,6 @@ int main() {
   TestDeferredCanonicalizationAndAuxiliarySpillBudget();
   TestDynamicSegmentExpandShrinkAndRelocation();
   TestDynamicSegmentRandomizedFuzzer();
-  std::printf("PASS kv_page_pool_test all 15 suites\n");
+  std::printf("PASS kv_page_pool_test all 17 suites\n");
   return 0;
 }
