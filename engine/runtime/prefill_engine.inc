@@ -430,9 +430,10 @@ void Engine::PrefillBlock(int li, const Layer& L, const PrefillLayer& P, int R, 
       if (direct) { a.pack_rows=R; a.pack_off=o; }
       a.q+=(size_t)o*kQsaQWidth; a.k+=(size_t)o*kQsaKvWidth; a.v+=(size_t)o*kQsaKvWidth; a.idx+=(size_t)o*kQsaIdxWidth;
       const auto mark=[&](const char* n) { Mark(n); };
-      const bool use_union8 = !NumericsExact() && !pf_split_;
-      const prefill::QsaPrefill qp{a,pf_context_,pf_qhi_,pf_qlo_,pf_qsa_select_,use_union8};
-      if (pf_qsa_union_.list) prefill::LaunchQsaPrefillUnion(qp,pf_qsa_union_,mark,nullptr,skip,window.k ? &window : nullptr);
+      const auto mode = prefill::QsaUnionModeFor(a.pos0 + n, NumericsExact(), pf_split_, pf_exact_resume_);
+      const prefill::QsaPrefill qp{a, pf_context_, pf_qhi_, pf_qlo_, pf_qsa_select_, mode == prefill::QsaUnionMode::AllowEight};
+      if (pf_qsa_union_.list && mode != prefill::QsaUnionMode::PerRow)
+        prefill::LaunchQsaPrefillUnion(qp, pf_qsa_union_, mark, nullptr, skip, window.k ? &window : nullptr);
       else prefill::LaunchQsaPrefill(qp,mark,nullptr,skip);
       if (!warming_) CaptureQsa(a,li,false);
       PrefillCutAfter(o+n,{sequence_->qc.at(sli).ik_raw,PrefillCutPool(sli,pos0)});
@@ -759,7 +760,7 @@ void Engine::BeginPrefillJoin(int R, int pos0) {
     for (const auto& [layer,cache] : sequence_->qc)
       if (layer!=kLayers)
         spans.emplace_back(QsaPoolTilePtr(cache.ik_pool, at/128, cache.pool_bf16), QsaPoolTileBytes(cache.pool_bf16));
-  if (!crucible::PrefillJoinValid(join,R,prefill_rows_,spans) || (join.pre && join.start!=size_t(pos0))) {
+  if (!crucible::PrefillJoinValid(join,R,prefill_rows_,spans,NumericsExact()) || (join.pre && join.start!=size_t(pos0))) {
     std::fprintf(stderr,"prefill join plan fault (x4-tail): rows %d, ledger %d, cut %d, %zu copies\n",R,join.ledger,
                  join.cut,join.copies.size());
     std::abort();
@@ -1028,9 +1029,10 @@ void Engine::PrefillBlockBatch(int li, const Layer& L, const PrefillLayer& P, co
       a.k += (size_t)o * kQsaKvWidth;
       a.v += (size_t)o * kQsaKvWidth;
       a.idx += (size_t)o * kQsaIdxWidth;
-      const bool use_union8 = !NumericsExact() && !pf_split_;
-      const prefill::QsaPrefill qp{a, pf_context_, pf_qhi_, pf_qlo_, pf_qsa_select_, use_union8};
-      if (pf_qsa_union_.list) prefill::LaunchQsaPrefillUnion(qp, pf_qsa_union_, mark, nullptr, 0);
+      const auto mode = prefill::QsaUnionModeFor(a.pos0 + n, NumericsExact(), pf_split_, pf_exact_resume_);
+      const prefill::QsaPrefill qp{a, pf_context_, pf_qhi_, pf_qlo_, pf_qsa_select_, mode == prefill::QsaUnionMode::AllowEight};
+      if (pf_qsa_union_.list && mode != prefill::QsaUnionMode::PerRow)
+        prefill::LaunchQsaPrefillUnion(qp, pf_qsa_union_, mark, nullptr, 0);
       else prefill::LaunchQsaPrefill(qp, mark, nullptr, 0);
     }
     Mark("qsa_gate");

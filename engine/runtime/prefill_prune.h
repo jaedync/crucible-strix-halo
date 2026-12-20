@@ -22,9 +22,8 @@ constexpr int PruneFirstRow(int R, bool predict, int keep, int align) {
 // not hold that: when the part ends at or before row 2,048 it groups rows in 16-row dense blocks, and above that it
 // runs one row per block (prefill_qsa.h LaunchQsaFlashSplit). A piece that starts off the 16-row grid can then group
 // its rows differently from the cold run (CRUCIBLE_PF_QSA_ROWS=1), so PreCutReady keeps the cut off with that switch
-// on. The union/per-row choice is part of PrefillPreCutValid, which rejects a cut whose first piece would run the
-// union flash while the whole part runs the per-row flash. skip == rows: no output row of the piece is read (cache
-// kernels only).
+// on. The bitmap and merge builders preserve the same union order across a cut.
+// skip == rows: no output row of the piece is read (cache kernels only).
 constexpr int PrunePieceSkip(int first, int offset, int rows) {
   if (first >= offset + rows) return rows;  // the whole piece is below first
   const int skip = first > offset ? first - offset : 0;

@@ -1,13 +1,20 @@
-// The LDS budget of the QSA union flash. One part's block mask and its fixed tables must fit in 64 KiB;
-// a part that does not fit runs the per-row flash instead. The choice depends only on the part's end (pos0 + R), so a
-// Pre cut piece must end on the same side of the budget as the whole part (PrefillPreCutValid).
+// Both builders use the same key order. Only the byte mask scales with context.
 #pragma once
 
 namespace crucible::prefill {
 constexpr int kUnionStaticLds = (16 * 256 + 2 * 16) * (int)sizeof(int), kUnionMaxLds = 65536;
-// True when a part of `R` rows from `pos0` runs the union flash; false runs the per-row flash.
-inline bool QsaUnionFits(int pos0, int R) {
-  return (pos0 + R - 1) / 4 + 1 + kUnionStaticLds <= kUnionMaxLds;
+constexpr int QsaUnionBitmapBytes(int end) { return (end - 1) / 4 + 1; }
+constexpr bool QsaUnionUseBitmap(int end) {
+  return QsaUnionBitmapBytes(end) + kUnionStaticLds <= kUnionMaxLds;
+}
+
+// Exact numerics keeps the baseline's 64-key per-row reduction above the
+// bitmap limit. Exact checkpoint resumes use the four-row grid even when
+// exact numerics is off: a cut may split an eight-row sparse mask bucket.
+enum class QsaUnionMode { PerRow, FourRows, AllowEight };
+constexpr QsaUnionMode QsaUnionModeFor(int end, bool exact, bool split, bool exact_resume) {
+  if (exact && !QsaUnionUseBitmap(end)) return QsaUnionMode::PerRow;
+  return exact || split || exact_resume ? QsaUnionMode::FourRows : QsaUnionMode::AllowEight;
 }
 
 // 8-wave work partition for QsaUnionStageKernel (4-row tile) and QsaUnionStage8Kernel (Qwen4 8-row tile):

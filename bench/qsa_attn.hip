@@ -140,8 +140,10 @@ enum Kernel { kTrunk, kStage, kStageM1, kStageM2, kStageM3, kStage0, kStageMem }
 
 void Build(bool trunk, const QsaArgs& q, QsaUnion u) {
   const int tiles = (q.R + kUnionRows - 1) / kUnionRows, blocks = (q.pos0 + q.R - 1) / 4 + 1;
-  if (trunk) trunk27e0::QsaUnionBuildKernel<<<tiles, 256, blocks>>>(q, u);
-  else QsaUnionBuildKernel<<<tiles, 256, blocks>>>(q, u);
+  // The historical builder cannot launch above the bitmap limit. Both
+  // timing arms use the same merge there; the flash kernels still differ.
+  if (trunk && QsaUnionUseBitmap(q.pos0 + q.R)) trunk27e0::QsaUnionBuildKernel<<<tiles, 256, blocks>>>(q, u);
+  else LaunchQsaUnionBuild<kUnionRows>(q, u);
 }
 
 template <bool Gate> void Flash(Kernel kernel, const QsaPrefill& f, QsaUnion u) {

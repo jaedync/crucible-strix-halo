@@ -6,6 +6,7 @@
 #pragma once
 #include "prefill_qsa.h"
 #include "qsa_union_lds.h"
+#include "qsa_union_merge.h"
 #include <cstdlib>
 #include <string>
 
@@ -16,7 +17,7 @@ constexpr int kUnionKeys = 32;                                    // keys per fl
 constexpr int kUnionPad = kUnionKeys + 8;
 
 struct QsaUnion {
-  int* list;   // [tiles][kUnionCap]: block | row mask << 24, ascending blocks
+  int* list;   // [tiles][kUnionCap]: block | row mask << 24, ascending within each bucket
   int* count;  // [tiles]
 };
 
@@ -298,15 +299,16 @@ static_assert(kUnionM * 256 * 2 <= kUnionLoopBytes);
 // Grid (2, tiles): the two KV groups of a tile run side by side and read the
 // two halves of the same K and V rows at the same steps (DRAM locality). CU
 // mode keeps the 8 waves on one CU, so the 3 waves that load the same K
-// fragments share its L0, and barriers need no L0 invalidate. Occupancy stays
-// 2 workgroups per CU (LDS and VGPRs).
+// fragments share its L0, and barriers need no L0 invalidate. Forcing eight
+// waves/EU spills a VGPR in the Flash-Next context-only fallback.
 #ifdef __HIP_DEVICE_COMPILE__
 #define QSA_UNION_CU_MODE __attribute__((target("cumode")))
 #else
 #define QSA_UNION_CU_MODE  // the host compile does not know the feature
 #endif
 template <bool Gate = true>
-__global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(8, 8))) QSA_UNION_CU_MODE
+__global__ void __launch_bounds__(256)
+__attribute__((amdgpu_waves_per_eu(!Gate && kUnionMTiles == 3 ? 7 : 8, 8))) QSA_UNION_CU_MODE
 QsaUnionHalfQKernel(QsaPrefill a, QsaUnion u) {
   __shared__ __attribute__((aligned(16))) unsigned char smem[kUnionLoopBytes];
   __shared__ float maxima[kUnionM], sums[kUnionM], scale[kUnionM];
@@ -1481,17 +1483,54 @@ inline bool UseQsaUnion8(const QsaPrefill& a) {
   return kQsaUnionStage && a.allow_union8 && !a.q_lo && a.input.R > kUnionRows;
 }
 
+// Keep the bitmap path at its measured shapes. Beyond its LDS limit the
+// merge emits the same mask buckets, so a prefill cut may span both builders.
+template<int Rows>
+__global__ void __launch_bounds__(Rows * 32) QsaUnionMergeKernel(QsaArgs a, QsaUnion u) {
+  using Merge = QsaUnionMerge<Rows, kSelBlocks>;
+  static_assert(sizeof(Merge) <= kUnionMaxLds);
+  static_assert(Merge::capacity == (Rows == 4 ? kUnionCap : kUnion8Cap));
+  __shared__ Merge merge;
+  const int tile = blockIdx.x, r0 = tile * Rows, t = threadIdx.x;
+  merge.Load(t, a.pos0 + r0, min(Rows, a.R - r0), a.nsel + r0, a.sel + size_t(r0) * kSelBlocks);
+  __syncthreads();
+#pragma unroll
+  for (int width = 1; width < Rows; width *= 2) {
+    merge.MergePairs(t, width);
+    __syncthreads();
+  }
+  merge.Count(t);
+  __syncthreads();
+  if (t > 0 && t < 16) merge.Scan(t);
+  __syncthreads();
+  if (t == 0) u.count[tile] = merge.Bases();
+  __syncthreads();
+  merge.Emit(t, u.list + size_t(tile) * Merge::capacity);
+}
+
+template<int Rows>
+inline void LaunchQsaUnionBuild(QsaArgs q, QsaUnion u, hipStream_t stream = nullptr) {
+  const int tiles = (q.R + Rows - 1) / Rows, end = q.pos0 + q.R;
+  if (!QsaUnionUseBitmap(end)) {
+    constexpr int threads = QsaUnionMerge<Rows, kSelBlocks>::threads;
+    QsaUnionMergeKernel<Rows><<<tiles, threads, 0, stream>>>(q, u);
+  } else if constexpr (Rows == kUnion8Rows) {
+    QsaUnionBuild8Kernel<<<tiles, 256, QsaUnionBitmapBytes(end), stream>>>(q, u);
+  } else {
+    QsaUnionBuildKernel<<<tiles, 256, QsaUnionBitmapBytes(end), stream>>>(q, u);
+  }
+}
+
 template <bool Gate, int Layout, bool Paged>
 inline void LaunchQsaUnionStage(QsaPrefill a, QsaUnion u, hipStream_t stream) {
   const auto q = a.input;
-  const int blocks = (q.pos0 + q.R - 1) / 4 + 1;
   if (UseQsaUnion8(a)) {
     const int tiles = (q.R + kUnion8Rows - 1) / kUnion8Rows;
-    QsaUnionBuild8Kernel<<<tiles, 256, blocks, stream>>>(q, u);
+    LaunchQsaUnionBuild<kUnion8Rows>(q, u, stream);
     QsaUnionStage8Kernel<Gate, 0, 1, Layout, Paged><<<dim3(2, tiles), 256, 0, stream>>>(a, u);
   } else {
     const int tiles = (q.R + kUnionRows - 1) / kUnionRows;
-    QsaUnionBuildKernel<<<tiles, 256, blocks, stream>>>(q, u);
+    LaunchQsaUnionBuild<kUnionRows>(q, u, stream);
     QsaUnionStageKernel<Gate, 0, 1, Layout, Paged><<<dim3(2, tiles), 256, 0, stream>>>(a, u);
   }
 }
@@ -1505,8 +1544,7 @@ inline void LaunchQsaUnionLayout(QsaPrefill a, QsaUnion u, hipStream_t stream) {
     return;
   }
   const int tiles = (q.R + kUnionRows - 1) / kUnionRows;
-  const int blocks = (q.pos0 + q.R - 1) / 4 + 1;
-  QsaUnionBuildKernel<<<tiles, 256, blocks, stream>>>(q, u);
+  LaunchQsaUnionBuild<kUnionRows>(q, u, stream);
   if (a.q_lo) {
     QsaUnionFlashKernel<true, Layout><<<dim3(tiles, 2), 256, 0, stream>>>(a, u);
   } else if (q.c.page_ids) {
@@ -1576,9 +1614,6 @@ inline void LaunchQsaPrefillUnion(QsaPrefill a, QsaUnion u, Mark mark, hipStream
     std::fprintf(stderr, "QSA prefill requires 1..2048 rows and sufficient score storage\n");
     std::abort();
   }
-  // The block mask lives in LDS; past about 196K positions use the per-row flash.
-  // The choice depends on the part's end only, so skipped rows do not change it.
-  if (!QsaUnionFits(q.pos0, q.R)) return LaunchQsaPrefill(a, mark, stream, skip);
   if (skip < 0 || skip >= q.R || skip % 16) { std::fprintf(stderr, "QSA prefill skip must be a multiple of 16 below R\n"); std::abort(); }
   LaunchQsaPrefillCache(q, stream, true);
   QsaPrefillQueryKernel<2><<<dim3(kQHeads / 2, q.R - skip), 256, 0, stream>>>(a, skip);

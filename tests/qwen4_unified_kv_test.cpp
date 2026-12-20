@@ -277,8 +277,8 @@ void TestPageBindingChanges() {
   int unchanged = 0, changes = 0, forks = 0, remaps = 0;
   for (int i = 0; i < 20000; ++i) {
     const int s = rng() % 4, op = rng() % 10;
-    const int binds = slab.bind_calls;
-    const auto pages = ctrl.SlotPages(s);
+    int binds = slab.bind_calls;
+    auto pages = ctrl.SlotPages(s);
     const int n = int(ctrl.SlotTokenCount(s));
     if (!ctrl.SlotActive(s)) {
       ids[s] = open(s, 1 + rng() % 192);
@@ -290,7 +290,12 @@ void TestPageBindingChanges() {
       ctrl.CanonicalizeCompleted(s, n);
     } else {
       const bool fork = op == 4 && n % 64 != 0;
-      if (fork) CHECK(ctrl.Pool().ForkSequence(ids[s], UINT64_MAX, 0));
+      if (fork) {
+        ctrl.CanonicalizeCompleted(s, n);
+        binds = slab.bind_calls;
+        pages = ctrl.SlotPages(s);
+        CHECK(ctrl.Pool().ForkSequence(ids[s], UINT64_MAX, 0));
+      }
       const auto tokens = MakeTokens(n, 1 + rng() % 13);
       CHECK(ctrl.CommitDecodeTokens(s, tokens).outcome == QsaCommitOutcome::Ok);
       if (fork) {

@@ -5,6 +5,7 @@
 // Build: hipcc -O3 -std=c++20 --offload-arch=gfx1151 -o build/qsa_union_flash_test tests/qsa_union_flash_test.hip
 #include "../bench/prefill_common.h"
 #include "../engine/layers/kernels/prefill_qsa_union.h"
+#include "qsa_union_reference.h"
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -30,6 +31,32 @@ void Selections(int pos0, int R, std::vector<int>& sel, std::vector<int>& nsel) 
     std::sort(all.begin(), all.begin() + kSelBlocks);
     std::copy(all.begin(), all.begin() + kSelBlocks, sel.begin() + (size_t)r * kSelBlocks);
     nsel[r] = kSelBlocks;
+  }
+}
+
+// Exercise the real launch decision, tile stride and final partial tile without
+// allocating a million rows of K/V. Compare every packed mask and block ID.
+template<int Rows>
+void CheckBuilder(int end) {
+  constexpr int R = 19, tiles = (R + Rows - 1) / Rows;
+  constexpr int cap = Rows == 4 ? kUnionCap : kUnion8Cap;
+  std::vector<int> ids, counts;
+  Selections(end - R, R, ids, counts);
+  Buffer<int> sel(ids), nsel(counts), list(QsaUnionListInts(R)), count(tiles);
+  list.Nan();
+  QsaArgs q{};
+  q.R = R; q.pos0 = end - R; q.sel = sel.p; q.nsel = nsel.p;
+  LaunchQsaUnionBuild<Rows>(q, QsaUnion{list.p, count.p});
+  CheckLaunch();
+  const auto actual = list.Get(), sizes = count.Get();
+  for (int tile = 0; tile < tiles; ++tile) {
+    const int r0 = tile * Rows;
+    const auto ref = qsa_test::ReferenceUnion<Rows>(q.pos0 + r0, std::min(Rows, R - r0),
+                                                    counts.data() + r0, ids.data() + r0 * kSelBlocks);
+    if (sizes[tile] != int(ref.size()) || !std::equal(ref.begin(), ref.end(), actual.begin() + tile * cap)) {
+      std::fprintf(stderr, "FAIL union builder rows=%d end=%d tile=%d\n", Rows, end, tile);
+      std::exit(1);
+    }
   }
 }
 
@@ -66,12 +93,12 @@ void Check(int pos0, int R, bool null_suh = false) {
   a.c.k = ck.p; a.c.v = cv.p; a.sel = sel.p; a.nsel = nsel.p; a.pos0 = pos0; a.R = R;
   a.q = gates.p; a.suh_o = null_suh ? nullptr : suh.p; a.xh_o = xh.p;
   QsaPrefill f{a, context.p, qhi.p, nullptr};
-  const int tiles = (R + kUnionRows - 1) / kUnionRows, blocks = (pos0 + R - 1) / 4 + 1;
+  const int tiles = (R + kUnionRows - 1) / kUnionRows;
   Buffer<int> ulist(QsaUnionListInts(R)), ucount(tiles);
   QsaUnion u{ulist.p, ucount.p};
 
   context.Zero(); xh.Zero();
-  QsaUnionBuildKernel<<<tiles, 256, blocks>>>(a, u);
+  LaunchQsaUnionBuild<kUnionRows>(a, u);
   QsaUnionFlashKernel<false><<<dim3(tiles, 2), 256>>>(f, u);
   QsaPrefillGateKernel<<<dim3(kQHeads, R), 256>>>(f);
   CheckLaunch();
@@ -115,6 +142,10 @@ void Check(int pos0, int R, bool null_suh = false) {
 
 int main() {
   if (setenv("HSA_USERPTR_FOR_PAGED_MEM", "0", 0) != 0) return 2;
+  for (int end : {64, 4096, 32768, 196096, 196097, 262144, 524288, 1048576}) {
+    CheckBuilder<4>(end);
+    CheckBuilder<8>(end);
+  }
   Check(0, 1);
   Check(0, 2048);
   Check(1, 5);

@@ -888,6 +888,16 @@ void SplitResume() {
 // ends there), and lever 1 no longer drops it for a length that is a multiple of 4. A cut that PrefillPreCutValid
 // refuses (fewer than 16 rows in) keeps the old launch end.
 void ExactResumeCut() {
+  // The engine must use the same four-row tile grid for cold and resumed launches.
+  struct ResumeEngine : MockEngine {
+    bool exact_resume = false;
+    void SetExactResume(bool on) { exact_resume = on; }
+  };
+  FixtureT<ResumeEngine> session;
+  session.session.SetExactResume(true);
+  assert(session.engine.exact_resume);
+  session.session.SetExactResume(false);
+  assert(!session.engine.exact_resume);
   const auto extend = [](const ServeRequest& base, size_t extra) {
     auto r = base;
     for (size_t i = 0; i < extra; ++i) r.ids.push_back(int((i * 7 + 3) % 16));
