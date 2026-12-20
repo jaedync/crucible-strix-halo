@@ -63,6 +63,7 @@ fn fits(function: &Dict, budget: &Budget, choice: Option<&Value>, call_form: Opt
     match call_form {
         Some("deepseekv41") => crate::structured::deepseekv41::call_format(&tool, true).ok()?,
         Some("hy4") => crate::structured::hy4::call_format(&tool, true).ok()?,
+        Some("nemochonk") => crate::structured::nemochonk::call_format(&tool, true).ok()?,
         _ => call_format(&tool, true).ok()?,
     };
     let mut trial_grammar = grammar.clone();
@@ -269,6 +270,22 @@ mod tests {
         let mut body = chat(&[with_strict("true"), with_strict("false")]);
         strict_default(&mut body, true, None);
         assert_eq!(strict_flags(&body), ["true", "false"]);
+    }
+
+    #[test]
+    fn nemochonk_defaults_use_native_json_parameters() {
+        let api = json(
+            r#"{"input":"test","tools":[{"type":"function","name":"find",
+            "parameters":{"type":"object","properties":{"term":{"type":"string","maxLength":8}},
+                          "required":["term"],"additionalProperties":false}}]}"#,
+        );
+        let mut body = crate::responses_api::chat_body(&api).unwrap();
+        let mut options = crate::api::ValidateOptions::new("test");
+        options.call_form = Some("nemochonk".into());
+        strict_default(&mut body, true, options.call_form.as_deref());
+        let request = crate::api::validate_request(&body, "chat", &options).unwrap();
+        assert_eq!(strict_flags(&body), ["true"]);
+        assert!(request.constraint.is_some());
     }
 
     #[test]
