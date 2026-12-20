@@ -322,7 +322,11 @@ class LookupIndex {
   static constexpr int kSpliceScanMax = 64;
   static constexpr int kSpliceLookback = 24;
 
-  static constexpr size_t ExpectedMemoryBytes(int min_match, size_t max_window = kDefaultWindow) {
+  // Fixed-minimum callers never query the second table used by StackedDraft.
+  enum class Mode { Stacked, PrimaryOnly };
+
+  static constexpr size_t ExpectedMemoryBytes(int min_match, size_t max_window = kDefaultWindow,
+                                              Mode mode = Mode::Stacked) {
     const size_t lo = size_t(min_match > 0 ? min_match : 1) + 2;
     const size_t win = max_window < lo ? lo : (max_window > kMaxWindow ? kMaxWindow : max_window);
     const size_t cap = NextPow2(win + 1);
@@ -330,10 +334,10 @@ class LookupIndex {
     const size_t ring_bytes = cap * sizeof(int);
     const size_t one_table =
         cap * (sizeof(int64_t) + sizeof(uint32_t) + sizeof(uint16_t)) + table_size * sizeof(int64_t);
-    return ring_bytes + (min_match > kShortAnchor ? 2 * one_table : one_table);
+    return ring_bytes + (mode == Mode::Stacked && min_match > kShortAnchor ? 2 * one_table : one_table);
   }
 
-  explicit LookupIndex(int min_match = 8, size_t max_window = kDefaultWindow)
+  explicit LookupIndex(int min_match = 8, size_t max_window = kDefaultWindow, Mode mode = Mode::Stacked)
       : min_(min_match),
         window_(std::clamp(max_window, size_t(min_match > 0 ? min_match : 1) + 2, kMaxWindow)),
         stacked_min_(std::min(min_match, kStackedInit)) {
@@ -342,7 +346,7 @@ class LookupIndex {
     mask_ = cap_ - 1;
     table_size_ = std::min<size_t>(cap_, kMaxBuckets);
     table_mask_ = table_size_ - 1;
-    has_short_ = (min_ > kShortAnchor);
+    has_short_ = mode == Mode::Stacked && min_ > kShortAnchor;
   }
 
   // Append prompt tokens and build the O(1) prompt-line-end table for list-entry splicing (gufo#1655).

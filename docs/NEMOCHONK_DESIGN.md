@@ -128,7 +128,7 @@ Use `--mtp-window 0` at startup or send `"spec": 0` in a request to disable it.
 The third linear proposal requires a lead of at least 3 on both previous decisions.
 
 With one GPU slot and the vendor sampler, a full MTP-3 window can use a tree instead.
-The four target rows hold a chain or a main path with one extra leaf.
+MTP-3 can verify up to six rows, including the root and up to two extra branches.
 In default mode, set `spec` to 4 or 5 for a longer tree with up to seven or eight target rows, respectively.
 The draft can add one leaf at the root and another at the first proposal.
 Each leaf competes with the primary token at the same position. The draft estimates the probability of reaching each candidate.
@@ -165,11 +165,20 @@ Set `--lookup 7` to propose up to seven tokens from a matching suffix before MTP
 The HTTP scheduler enables lookup on speculative requests. The native protocol also accepts lookup without MTP.
 The index covers the complete prompt and committed output. It checks token IDs after a hash match.
 The default minimum is eight IDs. The longest match wins, up to 32 IDs. A tie uses the latest match.
-A miss falls back to the configured draft policy.
+A miss keeps the configured MTP depth. A hit replaces MTP for that pass only.
+Nano uses the primary host index. It does not build the four-token table for adaptive lookup.
+Both lookup settings use the same GPU buffers and rollback banks.
 
 Each request can use at most `floor(32 / active) - 1` proposals. The pass also respects the remaining output limit.
 The target samples each row with the original request settings. The first mismatch ends the span.
 Only accepted inputs advance the recurrent state. Rejected rows stay outside the next attention prefix and the visible logits.
+
+Run `python3 tools/bench_nano_lookup_p1.py "$CHECKPOINT" > nano.json` with a local build to compare depths 0 and 7.
+The benchmark starts four single-slot servers in order 0, 7, 7, 0. Each server runs alone.
+It checks token IDs and requires at least 99.5% of baseline speed for each prose and math case.
+With `CRUCIBLE_SPEC_STATS=1`, the plugin writes one `spec_stats` line per completed speculative request to stderr.
+`rows` counts passes at widths 1 through 8. `lookup_steps` counts suffix hits, including rejected copies.
+`lookup_probes` counts passes that tried lookup. The first output token comes from prefill.
 
 ## Concurrent decode
 

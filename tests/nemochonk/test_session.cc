@@ -1049,6 +1049,58 @@ void FuzzPacked() {
   for (size_t i=0;i<clients.size();++i) if (clients[i].active) session.Close(i+1);
   assert(finished>200 && cancelled>50 && hits>200 && !session.Poisoned());
 }
+// A miss must keep the full requested tree depth and the greedy screen.
+void CheckLookupDispatch() {
+  struct Constant : Fake {
+    Race race{};
+    std::vector<int> depths;
+    void SetRace(Race r) override { race=r; }
+    void Target(std::span<const int> ids,int pos,int rows) override {
+      Fake::Target(ids,pos,rows);
+      greedy.fill(3);
+    }
+    std::vector<int> Propose(int,int,int depth) override { return std::vector<int>(depth,3); }
+    void DecodeBatch(std::span<const DecodeRow> rows,const AcceptRows& accept) override {
+      assert(rows.size()==1 && rows.front().mtp && race.screen && race.temperature==0);
+      const auto& r=rows.front();
+      depths.push_back(r.lookup.empty() ? r.depth : -int(r.lookup.size()));
+      Model::DecodeBatch(rows,accept);
+    }
+  } model;
+  NemoSession session(model,1024,true);
+  for (int spec:{3,5}) for (int lookup:{0,7}) for (bool repeat:{false,true}) {
+    OpenRequest r;
+    r.spec=spec;
+    r.lookup=lookup;
+    r.lookup_min=8;
+    r.cache_control="bypass";
+    r.max_tokens=7;
+    r.ids={4,5,6,7,8,9,10,3,3,3,3,3,3,2,4,5,6,7,8,9,10};
+    if (!repeat) r.ids[7]=42;
+    model.depths.clear();
+    session.Open(1,r);
+    auto events=session.PrefillBatch({1});
+    while (events.back().kind!=CRUCIBLE_EVENT_DONE) events=session.SpecStep(1);
+    assert(events.back().completion_tokens==7);
+    if (lookup && repeat) assert(model.depths==std::vector<int>{-5});
+    else assert((model.depths==std::vector<int>{spec,1}));
+  }
+  // Eight prompt IDs plus the prefill draw are just enough for one overlapping match.
+  for (int n:{7,8}) {
+    OpenRequest r;
+    r.ids.assign(n,3);
+    r.max_tokens=3;
+    r.lookup=7;
+    r.spec=5;
+    r.cache_control="bypass";
+    model.depths.clear();
+    session.Open(1,r);
+    session.PrefillBatch({1});
+    assert(session.SpecStep(1).back().kind==CRUCIBLE_EVENT_DONE);
+    assert(model.depths==std::vector<int>{n==8 ? -1 : 1});
+  }
+}
+
 // Force the same suffix with all eight possible rollback frontiers. The
 // checksum includes all committed inputs, even when the output repeats.
 void CheckLookup() {
@@ -2490,7 +2542,11 @@ static void CheckFullPoolReload() {
   fs::remove_all(dir);
 }
 
-int main() {
+int main(int argc,char** argv) {
+  if (argc==2 && std::string_view(argv[1])=="--lookup-stats") {
+    CheckLookupDispatch();
+    return 0;
+  }
   CheckRoutedRestart();
   for (bool paged : {false, true}) {
     CheckRouteIsolation(paged);
@@ -2511,6 +2567,7 @@ int main() {
   CheckOptionalThinking();
   CheckPhaseSpeculation();
   CheckRoutedPages();
+  CheckLookupDispatch();
   CheckLookup();
   for (int width=1;width<=kMaxSlots;++width) {
     assert(UseBatchDraft(width,true)==(width<=8));

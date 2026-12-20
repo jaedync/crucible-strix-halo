@@ -1,5 +1,7 @@
 #pragma once
 #include "nemochonk_cache.h"
+#include "../switches.h"
+#include <cstdio>
 #include "../model/nemochonk/model.h"
 #include "../model/nemochonk/schema.h"
 #include "../runtime/ablate_request.h"
@@ -146,6 +148,12 @@ class NemoSession final : public ffi::SessionBackend {
     size_t safe_prompt_tokens;
     bool Routed() const { return thinking.top_k != kTop; }
   };
+  // draft_steps excludes root-only passes. Keep the complete width distribution
+  // separate so the diagnostic denominator includes every target pass.
+  struct SpecStats {
+    int probes=0, hits=0, proposed=0, accepted=0;
+    std::array<int,kLookupRows> widths{};
+  };
   struct Slot {
     PromptRoute route{};
     int index = 0, cursor = 0, last = 0;
@@ -164,6 +172,7 @@ class NemoSession final : public ffi::SessionBackend {
     sampling::PenaltyHistory history;
     PrefixCache::Resident cache;
     std::optional<LookupIndex> lookup;
+    SpecStats stats;
     std::shared_ptr<Constraint> grammar;
     bool dead_end = false;
     std::vector<ImageInput> images;
@@ -617,10 +626,12 @@ class NemoSession final : public ffi::SessionBackend {
     s.progress.slot_context = cap;
     s.progress.prompt_tokens = r.ids.size();
     s.progress.has_draft = r.spec > 0 || r.lookup > 0;
+    s.stats = {};
     s.lookup.reset();
-    if (r.lookup) {
+    // Prefill emits the first token. A copy needs room for a draft and a correction.
+    if (r.lookup && r.max_tokens>=3 && r.ids.size()+size_t(r.max_tokens)>size_t(r.lookup_min)+2) {
       // A copied span may start anywhere in the prompt, even after a prefix hit.
-      s.lookup.emplace(r.lookup_min,r.ids.size()+size_t(r.max_tokens));
+      s.lookup.emplace(r.lookup_min,r.ids.size()+size_t(r.max_tokens),LookupIndex::Mode::PrimaryOnly);
       s.lookup->Append(r.ids);
     }
     generation_ = next_gen;
@@ -1011,6 +1022,19 @@ class NemoSession final : public ffi::SessionBackend {
     if (s.request.top_logprobs) event.logprobs = TopLogprobs(model_.Logits(row),s.request.top_logprobs);
     out.push_back(std::move(event));
   }
+  static void PrintSpecStats(const Slot& s) {
+    const auto& p=s.progress;
+    const auto& stats=s.stats;
+    std::ostringstream line;
+    line.imbue(std::locale::classic());
+    line << "spec_stats id=" << s.id << " lookup=" << s.request.lookup << " spec=" << s.request.spec
+         << " generated=" << p.completion_tokens << " proposed=" << p.draft_proposed
+         << " accepted=" << p.draft_accepted << " steps=" << p.draft_steps
+         << " lookup_probes=" << stats.probes << " lookup_steps=" << stats.hits
+         << " lookup_proposed=" << stats.proposed << " lookup_accepted=" << stats.accepted << " rows=";
+    for (size_t i=0;i<stats.widths.size();++i) line << (i ? "," : "") << stats.widths[i];
+    std::fprintf(stderr,"%s\n",line.str().c_str());
+  }
   void Finish(Slot& s, Events& out) {
     if (s.dead_end) {
       Release(s);
@@ -1019,6 +1043,7 @@ class NemoSession final : public ffi::SessionBackend {
     if (!s.progress.stopped && !s.progress.pool_limit &&
         s.progress.completion_tokens<uint64_t(s.request.max_tokens)) return;
     if (s.grammar) s.progress.constraint_counts = s.grammar->counts;
+    if (spec_stats_ && s.progress.has_draft) PrintSpecStats(s);
     Release(s);
     s.progress.cache_bytes = paged_ ? PagedCacheBytes() : cache_.Bytes();
     s.progress.kind = CRUCIBLE_EVENT_DONE;
@@ -1091,12 +1116,26 @@ class NemoSession final : public ffi::SessionBackend {
           model_.SetRace(RaceFor(s));
         }
         const int depth = verify ? std::min({s.request.spec,remaining-1,slots_.size()==1 ? kTreeDepth : 3}) : 0;
-        if (verify && s.lookup) matches[i]=s.lookup->Draft(std::min({limit,s.request.lookup,remaining-1}));
+        if (verify && s.lookup && remaining>1) {
+          matches[i]=s.lookup->Draft(std::min({limit,s.request.lookup,remaining-1}));
+          if (spec_stats_) ++s.stats.probes;
+        }
         rows[i] = {s.index,s.last,s.cursor,matches[i].empty() ? depth : 0,
                    draft_ && (s.request.spec || s.cache.live),matches[i],route};
       }
       model_.DecodeBatch(std::span(rows).first(ids.size()),[&](int i, int offset, std::span<const int> input, TreeFork fork) {
-        return Accept(*batch[i],events[i],offset,input,fork, paged_ ? &committed[i] : nullptr);
+        auto& s=*batch[i];
+        const auto before=s.progress.draft_accepted;
+        const int kept=Accept(s,events[i],offset,input,fork,paged_ ? &committed[i] : nullptr);
+        if (spec_stats_) {
+          ++s.stats.widths.at(input.size()-1);
+          if (!matches[i].empty()) {
+            ++s.stats.hits;
+            s.stats.proposed+=int(matches[i].size());
+            s.stats.accepted+=int(s.progress.draft_accepted-before);
+          }
+        }
+        return kept;
       });
       const double seconds = Seconds(start);
       std::array<bool, kMaxSlots> done_or_paused{};
@@ -1901,6 +1940,7 @@ class NemoSession final : public ffi::SessionBackend {
     model_.BindSlotPages(s.index, {});
   }
   Model& model_;
+  const bool spec_stats_ = SwitchText("CRUCIBLE_SPEC_STATS") != nullptr;
   PrefixCache cache_;
   int capacity_;
   bool draft_, poisoned_ = false, paged_ = false;
