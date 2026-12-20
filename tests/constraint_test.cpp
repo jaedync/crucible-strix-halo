@@ -616,6 +616,32 @@ void MaskedKeyedDrawBitExactProperty() {
              ReferenceMaskedKeyedDraw(tied, greedy_opt, mask, 1, 0));
     }
 
+    // H1 regressions: rank-order summation parity when legal_count <= top_k or top_k >= logits.size() with top_p < 1.
+    {
+      // Repro A: legal_count == top_k < logits.size().
+      const std::vector<float> logits_a{-36.1f, -36.1f, 0.0f, 0.0f, -10.0f};
+      const std::vector<uint32_t> mask_a{0b01111u};
+      const sampling::Options opt_a{.temperature = 1.0, .top_k = 4, .top_p = 0.5};
+      const int want_a = ReferenceMaskedKeyedDraw(logits_a, opt_a, mask_a, 1, 0);
+      const int got_a = MaskedKeyedDraw(logits_a, opt_a, mask_a, 1, 0);
+      assert(got_a == want_a);
+      Constraint ca(std::make_unique<CountingMaskGrammar>(mask_a), 5, 3, false);
+      assert(ChooseKeyed(ca, logits_a, opt_a, 1, 0) == want_a);
+
+      // Repro B: top_k == logits.size() and top_k > logits.size(), all tokens legal.
+      const std::vector<float> logits_b{-36.1f, -36.1f, 0.0f, 0.0f};
+      const std::vector<uint32_t> mask_b{0b1111u};
+      for (const int tk : {4, 5}) {
+        const sampling::Options opt_b{.temperature = 1.0, .top_k = tk, .top_p = 0.5};
+        const int want_b = ReferenceMaskedKeyedDraw(logits_b, opt_b, mask_b, 1, 0);
+        const int free_b = sampling::FromLogits(logits_b, opt_b).KeyedSample(1, 0);
+        const int masked_b = MaskedKeyedDraw(logits_b, opt_b, mask_b, 1, 0);
+        Constraint cb(std::make_unique<CountingMaskGrammar>(mask_b), 4, 3, false);
+        const int armed_b = ChooseKeyed(cb, logits_b, opt_b, 1, 0);
+        assert(free_b == want_b && masked_b == want_b && armed_b == want_b);
+      }
+    }
+
     // Nonfinite logits on ILLEGAL tokens must still throw "nonfinite model logits" even with top_k > 0.
     for (const float bad_val : {qnan, pinf}) {
       for (const int tk : {0, 1, 4}) {

@@ -293,7 +293,8 @@ static void GeneratedVerification() {
     Rng actual(seed), replay(seed);
     const int proposed = q.Ids()[rng() % q.Ids().size()];
     const auto result = Verify(p, q, proposed, actual);
-    assert(result.accepted == (replay.Unit() * q.Probability(proposed) < p.Probability(proposed)));
+    const double acceptance = std::min(1., p.Probability(proposed) / q.Probability(proposed));
+    assert(result.accepted == (replay.Unit() < acceptance));
     if (result.accepted) assert(result.token == proposed);
     else assert(p.Probability(result.token) > q.Probability(result.token));
     assert(Verify(p, p, p.Ids().front(), actual).accepted);

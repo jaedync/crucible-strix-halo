@@ -16,7 +16,7 @@ static Distribution Reference(std::span<const float> logits, const Options& opti
     candidates.push_back(item);
   }
   if (options.temperature == 0) return Distribution::Point(best.token);
-  if (options.top_k > 0 && size_t(options.top_k) <= logits.size()) {
+  if (options.top_k > 0) {
     // Top-k sums in rank order. A partition alone changes the crossing near top_p = 1.
     std::sort(candidates.begin(), candidates.end(), Higher);
     candidates.resize(std::min(candidates.size(), size_t(options.top_k)));
@@ -52,7 +52,7 @@ static void GeneratedFilters() {
     if (trial % 3 == 0) logits[0] = trial % 2 ? peak : -peak;
     Options o;
     o.temperature = temps[rng() % std::size(temps)];
-    o.top_k = int(rng() % (logits.size() + 1));
+    o.top_k = int(rng() % (logits.size() + 8));
     o.top_p = cutoffs[rng() % std::size(cutoffs)];
     o.min_p = cutoffs[rng() % std::size(cutoffs)];
     o.seed = rng();
@@ -71,6 +71,18 @@ static void GeneratedFilters() {
 }
 
 int main() {
+  {
+    // H2 regression: top_k > logits.size() with top_p < 1 must keep rank-order summation and stay monotonic.
+    const float wide[] = {-36.1f, -36.1f, 0.0f, 0.0f};
+    const Options k4{.temperature = 1.0, .top_k = 4, .top_p = 0.5};
+    const Options k5{.temperature = 1.0, .top_k = 5, .top_p = 0.5};
+    const auto d4 = FromLogits(wide, k4);
+    const auto d5 = FromLogits(wide, k5);
+    const auto r5 = Reference(wide, k5, {});
+    assert(d5.Ids() == r5.Ids() && d5.Probabilities() == r5.Probabilities());
+    assert(d5.Ids() == d4.Ids() && d5.Probabilities() == d4.Probabilities());
+    assert(d5.KeyedSample(1, 0) == d4.KeyedSample(1, 0));
+  }
   GeneratedFilters();
   std::mt19937_64 random(7654321);
   size_t cases = 0;
