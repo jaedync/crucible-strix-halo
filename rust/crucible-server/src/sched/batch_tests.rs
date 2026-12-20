@@ -2540,7 +2540,7 @@ fn test_prefix_cache_logging_lifo_pause_resume_emits_once_with_original_id_and_p
     assert_eq!(lines.len(), 1, "LIFO pause/resume must emit exactly one line, got {lines:?}");
     assert_eq!(
         lines[0],
-        r#"crucible_prefix_cache {"request_id": 1, "client_request_id": "sess-pause", "prompt_tokens": 10, "cached_tokens": 10, "hit_pct": 100.0, "prefill_tokens": 0, "restore_ms": 4.0, "cache_control": "auto"}"#
+        r#"crucible_prefix_cache {"request_id": 1, "client_request_id": "sess-pause", "prompt_tokens": 10, "cached_tokens": 6, "hit_pct": 60.0, "prefill_tokens": 4, "restore_ms": 4.0, "cache_control": "auto"}"#
     );
 }
 

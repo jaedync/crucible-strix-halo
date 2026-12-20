@@ -20,7 +20,7 @@ fn range(a: i64, b: i64) -> Vec<i64> {
 /// EngineBackend("unused", "unused", context) on fake_engine.py with these FAKE_* variables.
 fn serial_options(context: i64, env: &[(&str, &str)]) -> SerialOptions {
     let mut environ = os_environ();
-    environ.retain(|k, _| !k.starts_with("FAKE_"));
+    environ.retain(|k, _| !k.starts_with("FAKE_") && k != "CRUCIBLE_LOG_PREFIX_CACHE");
     for (k, val) in env {
         environ.insert(k.to_string(), val.to_string());
     }
