@@ -37,6 +37,9 @@ struct AttentionScratch {
   // An attention panel consumes at most 256 queries per pass.
   int ids[8*kSplits/2*k::kDsaTopK];
   k::DsaIndexQuery queries[kChunk];
+  // The score/partial union is overwritten between batches, but this tail
+  // remains valid until the next projection. Keep it inside the same allocation.
+  k::dsa_detail::IndexPanel retained[k::dsa_detail::kRetainedKeys / 16];
 };
 
 struct Scratch {
@@ -50,6 +53,7 @@ struct Scratch {
     float draft_logits[kVocab];
     Packet packets[kBatchRows];
   };
+  static_assert(sizeof(AttentionScratch) <= sizeof(prepared));
   int perm[kTop*kChunk], ordinal[kTop*kChunk];
   k::Tile tiles[kTop*kChunk];  // At most one descriptor per route.
   int tokens[kChunk];
@@ -820,6 +824,7 @@ class Cache {
       DecodeKV<<<(pos + end + 3) / 4, 256>>>(static_cast<const k::DsaKvRow*>(kv_), decoded, pos + end, dev_page_ids_, dev_kv_segs_);
       HIP_OK(hipGetLastError());
     }
+    bool packed_keys = false;
     for (int r = 0; r < m;) {
       const bool tiled = r >= first && r < end;
       const int boundary = tiled ? end : r < first ? std::min(m, first) : m;
@@ -850,7 +855,9 @@ class Cache {
           auto* packed = wide ? reinterpret_cast<IndexPanel*>(a->scores)
                               : reinterpret_cast<IndexPanel*>(decoded + kPanelLimit);
           HIP_OK(k::launch_dsa_panel_scores(a->queries + r, pages_, scores, batch, packed,
-                                            window_panel || r == first, nullptr, window_panel ? kPanelWindow : 0));
+                                            !packed_keys, nullptr, window_panel ? kPanelWindow : 0,
+                                            window_panel ? a->retained : nullptr));
+          packed_keys = true;
         } else {
           if (draft) HIP_OK((k::launch_dsa_index_scores<6, true>(a->queries + r, pages_, scores, batch, nullptr)));
           else HIP_OK((k::launch_dsa_index_scores<6, false>(a->queries + r, pages_, scores, batch, nullptr)));

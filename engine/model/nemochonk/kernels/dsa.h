@@ -95,6 +95,55 @@ NEMO_DSA_HD constexpr uint32_t score_key(float score) {
   return bits >> 31 ? ~bits : bits ^ 0x80000000u;
 }
 
+// Wave32 ballots give the two inclusive counts without a five-step shuffle scan.
+NEMO_DSA_HD constexpr unsigned winner_prefix(unsigned above, unsigned equal, unsigned lane) {
+  const unsigned mask = ~0u >> (31 - lane);
+  return unsigned(__builtin_popcount(above & mask)) | (unsigned(__builtin_popcount(equal & mask)) << 16);
+}
+
+struct RadixCut { unsigned pivot, need; };
+
+// When the entire bin fits, all its suffixes win. Use a strict lower
+// bound so emission needs no further tie break. Key zero is always excluded.
+NEMO_DSA_HD constexpr RadixCut radix_cut(unsigned prefix, unsigned count, unsigned need) {
+  return count == need ? RadixCut{prefix ? prefix - 1 : 0, 0} : RadixCut{prefix, need};
+}
+
+template <class T>
+NEMO_DSA_HD inline const T* resolve_seg_row_const(const T* flat, void* const* segs, int phys, int slot) {
+  return segs ? (static_cast<const T*>(segs[phys >> kDsaSegShift]) + size_t(phys & kDsaSegMask) * 64 + size_t(slot))
+              : (flat + size_t(phys) * 64 + size_t(slot));
+}
+
+NEMO_DSA_HD inline const DsaIndexPage* resolve_seg_page_const(const DsaIndexPage* flat,
+                                                             DsaIndexPage* const* segs, int phys) {
+  return segs ? (segs[phys >> kDsaSegShift] + size_t(phys & kDsaSegMask)) : (flat + size_t(phys));
+}
+
+// Consecutive groups of eight belong to consecutive splits.
+NEMO_DSA_HD constexpr int split_position(int split, int splits, int i) {
+  return (split + (i / 8) * splits) * 8 + (i & 7);
+}
+
+template <bool Draft, class Row>
+NEMO_DSA_HD inline const Row* selected_row(const Row* cache, void* const* segs, const int32_t* pages,
+                                           const int* ids, int pos, int span, int visible) {
+  if (pos >= span) return nullptr;
+  const int id = ids ? ids[pos] : pos;
+  if (unsigned(id) >= unsigned(visible)) return nullptr;
+  if (!pages) return cache + id;
+  const int sp = id + int(Draft);
+  return resolve_seg_row_const(cache, segs, pages[sp >> 6], sp & 63);
+}
+
+// The launch requires a multiple of 16 for each window start. Every lane
+// in the wave therefore uses the same page, including on a partial tile.
+NEMO_DSA_HD inline const DsaIndexPage* tile_page(const DsaIndexPage* pages, DsaIndexPage* const* segs,
+                                               const int32_t* ids, int start) {
+  const int page = start >> 6;
+  return ids ? resolve_seg_page_const(pages, segs, ids[page]) : pages + page;
+}
+
 struct alignas(16) Partial {
   float numerator[256], residual[256];
   float maximum, denominator, denom_error;
@@ -105,6 +154,13 @@ struct alignas(16) Partial {
 inline constexpr int kPanelStart = 128, kPanelLimit = 32768;
 // Keep a long prompt's packed keys to 12 MiB per window on a 32 MiB MALL.
 inline constexpr int kPanelWindow = 16384;
+// The unused tail of Scratch::prepared fits ten full windows during attention.
+inline constexpr int kRetainedKeys = 10 * kPanelWindow;
+inline constexpr bool retain_window(int end) { return end <= kRetainedKeys; }
+// With separate storage, MQA can overwrite even a single oversized window.
+inline constexpr bool pack_window(bool pack_keys, bool retained, int end) {
+  return pack_keys || (retained && !retain_window(end));
+}
 inline constexpr int kQueryTiles = 2;
 // One PanelIndexScores X-block scores 4 * kQueryTiles = 8 queries. Below this
 // width, per-batch key packing exceeds the scalar fallback cost.
@@ -194,18 +250,7 @@ __device__ __forceinline__ T* resolve_seg_row(T* flat, void* const* segs, int ph
               : (flat + size_t(phys) * 64 + size_t(slot));
 }
 
-template <class T>
-__device__ __forceinline__ const T* resolve_seg_row_const(const T* flat, void* const* segs, int phys, int slot) {
-  return segs ? (static_cast<const T*>(segs[phys >> kDsaSegShift]) + size_t(phys & kDsaSegMask) * 64 + size_t(slot))
-              : (flat + size_t(phys) * 64 + size_t(slot));
-}
-
 __device__ __forceinline__ DsaIndexPage* resolve_seg_page(DsaIndexPage* flat, DsaIndexPage* const* segs, int phys) {
-  return segs ? (segs[phys >> kDsaSegShift] + size_t(phys & kDsaSegMask)) : (flat + size_t(phys));
-}
-
-__device__ __forceinline__ const DsaIndexPage* resolve_seg_page_const(const DsaIndexPage* flat,
-                                                                      DsaIndexPage* const* segs, int phys) {
   return segs ? (segs[phys >> kDsaSegShift] + size_t(phys & kDsaSegMask)) : (flat + size_t(phys));
 }
 
@@ -353,13 +398,18 @@ __global__ void __launch_bounds__(128) index_scores(const DsaIndexQuery* __restr
 }
 
 // 256 lanes. The second barrier lets the caller immediately reuse the same LDS.
+template <bool Winners = false>
 __device__ __forceinline__ unsigned exclusive(unsigned x, unsigned* tails, unsigned& total) {
   const unsigned lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
   unsigned prefix = x;
+  if constexpr (Winners) {
+    prefix = winner_prefix(__ballot(x & 1), __ballot(x >> 16), lane);
+  } else {
 #pragma unroll
-  for (unsigned d = 1; d < 32; d <<= 1) {
-    const unsigned v = __shfl_up(prefix, d, 32);
-    if (lane >= d) prefix += v;
+    for (unsigned d = 1; d < 32; d <<= 1) {
+      const unsigned v = __shfl_up(prefix, d, 32);
+      if (lane >= d) prefix += v;
+    }
   }
   if (lane == 31) tails[wave] = prefix;
   __syncthreads();
@@ -373,12 +423,13 @@ __device__ __forceinline__ unsigned exclusive(unsigned x, unsigned* tails, unsig
   return prefix - x;
 }
 
-// Find the cutoff by four high-to-low radix passes. Scatter winners in cache
+// Find the cutoff by up to four high-to-low radix passes. Scatter winners in cache
 // order. At the cutoff, consume only the first 'need' equal positions.
 template <class Batch=DsaBatch>
 __global__ void __launch_bounds__(256) select_ids(const float* __restrict__ scores,
                                                   int* __restrict__ ids, Batch batch, int k) {
-  __shared__ unsigned bins[256], tails[8], cutoff, ties;
+  __shared__ unsigned bins[256], tails[8];
+  __shared__ RadixCut cut;
   const int tid = threadIdx.x, r = blockIdx.x, n = batch.visible(r);
   ids += r * k;
   for (int i = tid; i < k; i += 256) ids[i] = -1;
@@ -403,12 +454,11 @@ __global__ void __launch_bounds__(256) select_ids(const float* __restrict__ scor
       break;
     }
     if (prior < need && prior + count >= need) {
-      cutoff = pivot | (unsigned(255 - tid) << shift);
-      ties = need - prior;
+      cut = radix_cut(pivot | (unsigned(255 - tid) << shift), count, need - prior);
     }
     __syncthreads();
-    pivot = cutoff;
-    need = ties;
+    pivot = cut.pivot;
+    need = cut.need;
     mask |= 255u << shift;
   }
   unsigned greater = 0, equal = 0;
@@ -418,7 +468,7 @@ __global__ void __launch_bounds__(256) select_ids(const float* __restrict__ scor
     // A tile has at most 256 entries. Its two counts fit in disjoint halfwords.
     const unsigned flags = unsigned(key > pivot) | (unsigned(key && key == pivot) << 16);
     unsigned total;
-    const unsigned prior = exclusive(flags, tails, total);
+    const unsigned prior = exclusive<true>(flags, tails, total);
     const unsigned eq = equal + (prior >> 16);
     if (key > pivot || (key && key == pivot && eq < need)) {
       ids[greater + (prior & 65535u) + (eq < need ? eq : need)] = p;
@@ -498,29 +548,24 @@ __global__ void __launch_bounds__(512) mqa(const float* __restrict__ query, cons
   // The prefill planner emits a compact, causal prefix with padding only
   // at the end. The general control also accepts arbitrary holes and order.
   const int span = Prefill ? min(k,visible) : k;
-  int cached_lp = -1;
-  const Row* cached_page_ptr = nullptr;
-  for (int base = split * 8; base < span; base += splits * 8) {
-    const int pos = base + slot;
-    const int id = pos < k ? (ids ? ids[r * k + pos] : pos) : -1;
-    const bool valid = unsigned(id) < unsigned(visible);
-    if (!part && !lane) live[slot] = valid;
-    const Row* row_ptr = cache;
-    if (valid) {
-      const int uid = __builtin_amdgcn_readfirstlane(id);
-      if (pt) {
-        const int sp = uid + (kDraftShift ? 1 : 0);
-        const int lp = sp >> 6;
-        if (lp != cached_lp) {
-          cached_lp = lp;
-          const int phys = __builtin_amdgcn_readfirstlane(pt[lp]);
-          cached_page_ptr = resolve_seg_row_const(cache, kv_segs, phys, 0);
-        }
-        row_ptr = cached_page_ptr + size_t(sp & 63);
-      } else {
-        row_ptr = cache + size_t(uid);
+  // Resolve a split in groups of 16 tiles. Coalesce ID loads and share
+  // each resulting address between the K and V waves. The barrier at
+  // the end of the tile protects these entries before the next refill.
+  constexpr int staged = 128;
+  __shared__ const Row* rows[staged];
+  if (ids) ids += r * k;
+  for (int base = split * 8, i = 0; base < span; base += splits * 8, i += 8) {
+    const int offset = i % staged;
+    if (!offset) {
+      if (threadIdx.x < staged) {
+        const int pos = split_position(split, splits, i + threadIdx.x);
+        rows[threadIdx.x] = selected_row<kDraftShift>(cache, kv_segs, pt, ids, pos, span, visible);
       }
+      __syncthreads();
     }
+    const Row* row_ptr = rows[offset + slot];
+    const bool valid = row_ptr != nullptr;
+    if (!part && !lane) live[slot] = valid;
     const auto resource = __builtin_amdgcn_make_buffer_rsrc(
         const_cast<Row*>(row_ptr), short(0), valid ? unsigned(sizeof(Row)) : 0u, 0x31004000);
 #pragma unroll
@@ -665,6 +710,7 @@ __global__ void __launch_bounds__(256) merge(const Partial* __restrict__ partial
 // WMMAs then recover the full product, including all cancellation bits.
 struct IndexPanel {
   I32x4 data[8][6][16];  // [16-column group][digit or pair][key or head]
+  float scale[16];       // Key panels only. Reuse with every query block.
 };
 
 static __global__ void PackIndexPanels(const DsaIndexQuery* query, const DsaIndexPage* pages,
@@ -675,13 +721,12 @@ static __global__ void PackIndexPanels(const DsaIndexQuery* query, const DsaInde
   const int tile = key ? blockIdx.x : blockIdx.x - key_tiles;
   DsaU32x4 raw = {};
   if (key) {
-    const int p = key_start + tile * 16 + i;
-    if (p < key_end) {
-      const DsaIndexPage* pg = batch.page_ids
-          ? resolve_seg_page_const(pages, batch.idx_segs, batch.page_ids[p >> 6])
-          : (pages + size_t(p >> 6));
-      __builtin_memcpy(&raw, pg->k[p & 63] + 16 * j, 16);
-    }
+    const int start = key_start + tile * 16;
+    const auto* pg = tile_page(pages, batch.idx_segs, batch.page_ids, start);
+    if (start + i < key_end) __builtin_memcpy(&raw, pg->k[(start & 63) + i] + 16 * j, 16);
+    // One contiguous scale load per tile. Never read beyond a short last page.
+    if (threadIdx.x < 16 && start + int(threadIdx.x) < key_end)
+      keys[tile].scale[threadIdx.x] = pg->scale[(start & 63) + threadIdx.x];
   } else {
     // WMMA gives alternating rows to the two half waves. Interleave two
     // queries so that each lane gets all four heads in projection order.
@@ -709,7 +754,7 @@ static __global__ void PackIndexPanels(const DsaIndexQuery* query, const DsaInde
 }
 
 static __global__ void __launch_bounds__(256)
-    PanelIndexScores(const DsaIndexQuery* __restrict__ query, const DsaIndexPage* __restrict__ pages,
+    PanelIndexScores(const DsaIndexQuery* __restrict__ query,
                      const IndexPanel* __restrict__ keys, const IndexPanel* __restrict__ queries,
                      float* __restrict__ scores, DsaBatch batch, int key_start, int key_end) {
   const int tile = blockIdx.y * 8 + threadIdx.x / 32, lane = threadIdx.x % 16;
@@ -731,13 +776,7 @@ static __global__ void __launch_bounds__(256)
     }
   }
   if (p >= key_end) return;
-  // A 16-key tile lies entirely within one 64-token page, even in later windows.
-  const int page = (key_start + tile * 16) >> 6;
-  const int phys_page = batch.page_ids ? __builtin_amdgcn_readfirstlane(batch.page_ids[page]) : page;
-  const DsaIndexPage* pg = batch.page_ids
-      ? resolve_seg_page_const(pages, batch.idx_segs, phys_page)
-      : (pages + size_t(phys_page));
-  const float page_scale = pg->scale[p & 63];
+  const float page_scale = keys[tile].scale[lane];
 #pragma unroll
   for (int t = 0; t < kQueryTiles; ++t) {
 #pragma unroll
@@ -903,15 +942,18 @@ static __global__ void __launch_bounds__(256)
 // panels and allows pack_keys=false reuse. Multi-window mode (key_window > 0 and context > key_window)
 // needs ceil(key_window/16) + ceil(queries/4) panels, packs queries once, and scans key windows of
 // key_window positions (must be a multiple of 16 so every 16-key tile stays inside one 64-token page).
+// Optional retained[kRetainedKeys/16] survives MQA. For the same keys and window size,
+// pack_keys=false skips complete retained windows and repacks only the streamed tail.
 inline hipError_t launch_dsa_panel_scores(const DsaIndexQuery* query, const DsaIndexPage* pages,
                                           float* scores, DsaBatch batch, dsa_detail::IndexPanel* panels,
-                                          bool pack_keys, hipStream_t stream, int key_window = 0) {
+                                          bool pack_keys, hipStream_t stream, int key_window = 0,
+                                          dsa_detail::IndexPanel* retained = nullptr) {
   if (!batch.valid()) return hipErrorInvalidValue;
   if (key_window < 0 || (key_window & 15)) return hipErrorInvalidValue;
   if (!batch.queries || !batch.context) return hipSuccess;
   if (!query || (!pages && !batch.idx_segs) || !scores || !panels) return hipErrorInvalidValue;
   const int width = key_window && key_window < batch.context ? key_window : batch.context;
-  if (!pack_keys && width < batch.context) return hipErrorInvalidValue;
+  if (!pack_keys && !retained && width < batch.context) return hipErrorInvalidValue;
   const int queries = (batch.queries + 3) / 4;
   // The final window can be short. Keep queries at a fixed offset and pack them only once.
   auto* packed_queries = panels + (width + 15) / 16;
@@ -919,15 +961,20 @@ inline hipError_t launch_dsa_panel_scores(const DsaIndexQuery* query, const DsaI
   for (int start = 0; start < batch.context; start += width) {
     const int end = std::min(start + width, batch.context);
     const int keys = (end - start + 15) / 16;
-    const int count = pack_keys ? keys : 0;
-    dsa_detail::PackIndexPanels<<<count + (start ? 0 : queries), 128, 0, stream>>>(
-        query, pages, panels, packed_queries, batch, count, start, end);
-    auto status = hipGetLastError();
-    if (status != hipSuccess) return status;
+    const bool keep = retained && dsa_detail::retain_window(end);
+    auto* packed_keys = keep ? retained + start / 16 : panels;
+    const int count = dsa_detail::pack_window(pack_keys, retained != nullptr, end) ? keys : 0;
+    const int blocks = count + (start ? 0 : queries);
+    if (blocks) {
+      dsa_detail::PackIndexPanels<<<blocks, 128, 0, stream>>>(
+          query, pages, packed_keys, packed_queries, batch, count, start, end);
+      const auto status = hipGetLastError();
+      if (status != hipSuccess) return status;
+    }
     const dim3 grid((queries + tiles - 1) / tiles, (keys + 7) / 8);
     dsa_detail::PanelIndexScores<<<grid, 256, 0, stream>>>(
-        query, pages, panels, packed_queries, scores, batch, start, end);
-    status = hipGetLastError();
+        query, packed_keys, packed_queries, scores, batch, start, end);
+    const auto status = hipGetLastError();
     if (status != hipSuccess) return status;
   }
   return hipSuccess;
