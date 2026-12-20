@@ -1,0 +1,233 @@
+use super::{cuts, functions, output, partitions, text};
+use crate::glm5next::Glm5NextStreamParser;
+use crate::thinking::{ThinkSplitter, END};
+use crate::tools::output::Flavor;
+use crate::tools::qwen4::{Qwen4ToolParser, StreamingParseResult};
+use proptest::prelude::*;
+use serde_json::json;
+
+fn glm_call(arg: &str) -> String {
+    format!("<tool_call>f<arg_key>x</arg_key><arg_value>{arg}</arg_value></tool_call>")
+}
+
+#[test]
+fn glm_literal_value_end() {
+    check_literal("</arg_value>");
+}
+
+#[test]
+fn glm_literal_call_boundary() {
+    check_literal("</tool_call><tool_call>");
+}
+
+#[test]
+fn glm_literal_value_and_call_end() {
+    check_literal("</arg_value></tool_call>");
+}
+
+fn check_literal(literal: &str) {
+    let arg = json!({"text":literal});
+    let input = glm_call(&arg.to_string());
+    for pieces in partitions(&input, &[32, 48, 65]) {
+        let mut p = Glm5NextStreamParser::new(false);
+        for piece in &pieces {
+            p.feed(piece);
+        }
+        let done = p.finish("stop");
+        assert_eq!(functions(&done.tool_calls), [("f".into(), json!({"x":arg}))], "{literal}: {done:?}");
+        assert!(done.content.is_empty());
+        let req = output::request(true);
+        let out = output::parse(Flavor::Glm5Next, &req, &pieces);
+        assert_eq!(out, output::batch(Flavor::Glm5Next, &req, &input));
+        assert_eq!(out.calls, functions(&done.tool_calls));
+    }
+}
+
+#[test]
+fn glm_scalar_string_can_quote_tag_sequences() {
+    for text in ["</arg_value><arg_key>", "</arg_value></tool_call><tool_call>"] {
+        let input = glm_call(&json!(text).to_string());
+        for pieces in partitions(&input, &[32, 56]) {
+            let mut parser = Glm5NextStreamParser::new(false);
+            for piece in pieces {
+                parser.feed(piece);
+            }
+            let done = parser.finish("stop");
+            assert_eq!(functions(&done.tool_calls), [("f".into(), json!({"x":text}))]);
+            assert!(done.malformed.is_empty() && done.content.is_empty());
+        }
+    }
+}
+
+#[test]
+fn glm_adjacent_raw_quotes_stay_separate() {
+    let call = |s: &str| format!("<tool_call>f<arg_key>雪</arg_key><arg_value>{s}</arg_value></tool_call>");
+    for (first, second) in [("\"", "\""), ("[\"", "\"]"), (r#"{"a":""#, "\"}")] {
+        let input = call(first) + &call(second);
+        let expected = [first, second].map(|s| ("f".into(), json!({"雪":s})));
+        for pieces in partitions(&input, &[17, 39, 65]) {
+            let mut parser = Glm5NextStreamParser::new(false);
+            for piece in &pieces {
+                parser.feed(piece);
+            }
+            assert_eq!(functions(&parser.finish("stop").tool_calls), expected);
+            assert_eq!(output::parse(Flavor::Glm5Next, &output::request(true), &pieces).calls, expected);
+        }
+    }
+}
+
+#[test]
+fn glm_cut_value_cannot_take_a_quote_from_the_next_call() {
+    let req = output::request(true);
+    let opening = "<tool_call>f<arg_key>雪</arg_key><arg_value>";
+    for (first, second) in [("\"", "\""), ("[\"", "\"]"), (r#"{"a":""#, "\"}")] {
+        let cut = format!("{opening}{first}</tool_call>");
+        let input = format!("{cut}{opening}{second}</arg_value></tool_call>");
+        let batch = output::batch(Flavor::Glm5Next, &req, &input);
+        assert!(batch.invalid.is_some() && batch.calls.is_empty(), "{batch:?}");
+        for pieces in partitions(&input, &[cut.chars().count()]) {
+            let run = output::parse(Flavor::Glm5Next, &req, &pieces);
+            assert!(run.invalid.is_some() && run.calls.is_empty());
+            assert_eq!(run.content, input);
+        }
+    }
+}
+
+#[test]
+fn glm_stop_limits_the_json_scan() {
+    let input = format!("{}<|user|>\"</arg_value></tool_call>", glm_call("\""));
+    for pieces in partitions(&input, &[input.find("<|user|>").unwrap() + "<|user|>".len()]) {
+        let mut parser = Glm5NextStreamParser::new(false);
+        for piece in pieces {
+            parser.feed(piece);
+        }
+        assert!(parser.stopped());
+        assert_eq!(functions(&parser.finish("stop").tool_calls), [("f".into(), json!({"x":"\""}))]);
+    }
+}
+
+fn qwen_call(arg: &str) -> String {
+    format!("<tool_call>\n<function=f>\n<parameter=x>\n{arg}\n</parameter>\n</function>\n</tool_call>")
+}
+
+proptest! {
+    #[test]
+    fn strict_json_and_parallel_calls(s in text(), cuts in cuts(), truncated in any::<bool>()) {
+        let arg = json!({"k":[s,"</tool_call><tool_call>","</parameter>","</arg_value></tool_call>"]});
+        let raw = arg.to_string();
+        let req = output::request(true);
+        for (flavor, first, empty) in [
+            (Flavor::Glm5Next, glm_call(&raw), "<tool_call>f</tool_call>"),
+            (Flavor::Qwen4, qwen_call(&raw), "<tool_call>\n<function=f>\n</function>\n</tool_call>"),
+        ] {
+            let mut input = format!("雪{first}{empty}");
+            if truncated {
+                input.pop();
+            }
+            let batch = output::batch(flavor, &req, &input);
+            let whole = output::parse(flavor, &req, &[&input]);
+            prop_assert_eq!((&batch.content, &batch.calls), (&whole.content, &whole.calls));
+            if truncated {
+                prop_assert_eq!(&whole.content, &input);
+                prop_assert!(whole.invalid.is_some() && whole.calls.is_empty());
+            } else {
+                prop_assert_eq!(whole.content.as_str(), "雪");
+                prop_assert_eq!(whole.reason.as_str(), "tool_calls");
+                prop_assert_eq!(&whole.calls, &vec![("f".into(), json!({"x":arg})), ("f".into(), json!({}))]);
+            }
+            for pieces in partitions(&input, &cuts).into_iter().skip(1) {
+                prop_assert_eq!(&output::parse(flavor, &req, &pieces), &whole);
+            }
+        }
+    }
+
+    #[test]
+    fn qwen_detector_matches_batch(s in text(), cuts in cuts(), complete in any::<bool>()) {
+        let args = json!({"text":s, "tags":"<think></tool_call>"});
+        let mut raw = format!("雪{}<tool_call><function=f></function></tool_call>", qwen_call(&args.to_string()));
+        if !complete {
+            raw.pop();
+        }
+        let tools = output::request(false).tools;
+        let batch = Qwen4ToolParser::detect_and_parse(&raw, &tools).unwrap();
+        prop_assert_eq!(batch.calls.len(), 1 + usize::from(complete));
+        prop_assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&batch.calls[0].parameters).unwrap(),
+            json!({"x":args})
+        );
+        for pieces in partitions(&raw, &cuts) {
+            let mut parser = Qwen4ToolParser::new();
+            let mut actual = StreamingParseResult::default();
+            for part in pieces {
+                let delta = parser.parse_streaming_increment(part, &tools).unwrap();
+                actual.normal_text.push_str(&delta.normal_text);
+                actual.calls.extend(delta.calls);
+            }
+            let tail = parser.finish(&tools).unwrap();
+            actual.normal_text.push_str(&tail.normal_text);
+            actual.calls.extend(tail.calls);
+            prop_assert_eq!(&actual, &batch);
+        }
+    }
+
+    #[test]
+    fn glm_channels_and_eof(s in text(), cuts in cuts(), closed in any::<bool>(), raw in any::<bool>()) {
+        // The generated reasoning must not contain a second channel boundary.
+        let s = s.replace("</think>", "&lt;/think>");
+        let arg = if raw { format!("{{unclosed:{s}") } else { json!([s, "</arg_value>"]).to_string() };
+        let expected = if raw { json!(arg) } else { json!([s, "</arg_value>"]) };
+        let mut input = format!("{s}</think>雪{}<tool_call>f</tool_call>", glm_call(&arg));
+        if !closed {
+            input.pop();
+        }
+        for pieces in partitions(&input, &cuts) {
+            let mut parser = Glm5NextStreamParser::new(true);
+            let (mut thought, mut answer, mut calls) = (String::new(), String::new(), Vec::new());
+            for part in pieces {
+                let delta = parser.feed(part);
+                thought.push_str(&delta.reasoning_content);
+                answer.push_str(&delta.content);
+                calls.extend(delta.tool_calls);
+            }
+            let done = parser.finish("stop");
+            thought.push_str(&done.tail_reasoning_content);
+            answer.push_str(&done.tail_content);
+            calls.extend(done.tail_tool_calls);
+            prop_assert_eq!((&thought, answer.as_str()), (&s, "雪"));
+            prop_assert_eq!((done.reasoning_content, done.content), (thought, answer));
+            prop_assert_eq!(done.malformed.len(), usize::from(!closed));
+            let mut want = vec![("f".into(), json!({"x":expected}))];
+            if closed {
+                want.push(("f".into(), json!({})));
+            }
+            prop_assert_eq!(functions(&done.tool_calls), want.clone());
+            let streamed: Vec<_> =
+                calls.iter().map(|d| d.get("tool_calls").unwrap().as_list().unwrap()[0].clone()).collect();
+            prop_assert_eq!(functions(&streamed), want);
+        }
+    }
+
+    #[test]
+    fn thinking_closes_once_or_flushes(s in text(), reply in text(), cuts in cuts(), end in 0..=8usize) {
+        let mut input = format!("\n\n{s}{}", &END[..end]);
+        if end == END.len() {
+            input.push_str(&format!("\n{reply}</think>"));
+        }
+        let (left, right) = input.split_once(END).unwrap_or((&input, ""));
+        for parts in partitions(&input, &cuts) {
+            let mut p = ThinkSplitter::new(true, END, None);
+            let (mut reasoning, mut answer) = (String::new(), String::new());
+            for piece in parts {
+                let (r, a) = p.feed(piece, None);
+                reasoning.push_str(&r);
+                answer.push_str(&a);
+            }
+            let (r, a) = p.flush();
+            reasoning.push_str(&r);
+            answer.push_str(&a);
+            prop_assert_eq!(reasoning.as_str(), left.trim_start_matches('\n'));
+            prop_assert_eq!(answer.as_str(), right.trim_start_matches('\n'));
+            prop_assert_eq!((p.reasoning, p.answer), (reasoning, answer));
+        }
+    }
+}

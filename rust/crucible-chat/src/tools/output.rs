@@ -372,7 +372,7 @@ impl ToolOutput {
             }
             if text[pos..].starts_with(START) {
                 if self.flavor == Flavor::Glm5Next {
-                    match crate::glm5next::call_end(&text[pos + START.len()..]) {
+                    match crate::glm5next::call_end(&text[pos + START.len()..], false) {
                         Some(rel) => {
                             pos += START.len() + rel + END.len();
                             free = false;
@@ -764,7 +764,7 @@ impl ToolOutput {
             if remaining.starts_with(START) {
                 self.free_text = false;
                 let end = if self.flavor == Flavor::Glm5Next {
-                    let Some(rel) = crate::glm5next::call_end(&remaining[START.len()..]) else {
+                    let Some(rel) = crate::glm5next::call_end(&remaining[START.len()..], true) else {
                         return Err(malformed("the tool-call end tag is missing.", "incomplete_call"));
                     };
                     START.len() + rel

@@ -71,7 +71,9 @@ pub fn strict_end(text: &str, pos: usize, definitions: &Definitions, b: &mut Wor
         }
         let key_start = index + ARG_KEY.len();
         let Some(key_end) = text[key_start..].find(ARG_KEY_END).map(|i| key_start + i) else {
-            return Ok(if text[key_start..].contains('<') { Scan::Off } else { Scan::Open });
+            // A partial closing tag must not trigger the loose scan: an earlier JSON value may contain CALL_END.
+            let partial = text[key_start..].split_once('<').is_none_or(|(_, tail)| ARG_KEY_END[1..].starts_with(tail));
+            return Ok(if partial { Scan::Open } else { Scan::Off });
         };
         let key = &text[key_start..key_end];
         let value = key_end + ARG_KEY_END.len();

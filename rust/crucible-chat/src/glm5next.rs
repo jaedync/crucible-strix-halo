@@ -12,7 +12,7 @@
 //!   `<tool_call>{name}<arg_key>{k}</arg_key><arg_value>{v}</arg_value>...</tool_call>`.
 use crate::pyjson::{self, DumpOptions, Duplicates, LoadOptions};
 use crate::pystr;
-use crate::tools::frame::Definitions;
+use crate::tools::frame::{json_end, skip, Definitions};
 use crate::tools::output::{argument_value, call_value, pass_name, tool_calls_delta, unchecked, Soft};
 use crate::tools::schema::{matches, resolve, WorkBudget};
 use crate::tools::{dict_get, held_suffix, malformed, new_call_id, ToolResult, EMPTY_DICT};
@@ -65,8 +65,56 @@ const STOP_TAGS: [&str; 3] = [ENDOFTEXT_TOKEN, USER_TOKEN, OBSERVATION_TOKEN];
 const THINK_DELIMS: [&str; 4] = [THINK_END, ENDOFTEXT_TOKEN, USER_TOKEN, OBSERVATION_TOKEN];
 const CONTENT_DELIMS: [&str; 5] = [TOOL_CALL_START, THINK_START, ENDOFTEXT_TOKEN, USER_TOKEN, OBSERVATION_TOKEN];
 
-pub(crate) fn call_end(body: &str) -> Option<usize> {
-    crate::tools::frame::delimited_end(body, ARG_VALUE_START, ARG_VALUE_END)
+/// GLM emits both raw text and JSON. A tag in a JSON string is data. If the
+/// apparent JSON never closes, EOF disambiguates raw text such as an unmatched quote.
+fn value_end(raw: &str, eof: bool) -> Option<(usize, bool)> {
+    let first = raw.find(ARG_VALUE_END)?;
+    let plain = Some((first, false));
+    let start = skip(raw, 0);
+    if !matches!(raw.as_bytes().get(start), Some(b'{' | b'[' | b'"')) {
+        return plain;
+    }
+    let Some(end) = json_end(raw, start) else { return if eof { plain } else { None } };
+    let close = skip(raw, end);
+    if !raw[close..].starts_with(ARG_VALUE_END) {
+        return if !eof && ARG_VALUE_END.starts_with(&raw[close..]) { None } else { plain };
+    }
+    // Two raw fragments can look like one JSON value. Do not read past a
+    // new argument after either delimiter, even if the first value was cut.
+    let boundary = raw[..close].find(TOOL_CALL_END).map_or(first, |end| first.min(end));
+    if boundary == close {
+        return plain;
+    }
+    let next_argument = raw[boundary..close].split(ARG_KEY_START).skip(1).any(|arg| {
+        arg.split_once(ARG_KEY_END).is_some_and(|(_, tail)| pystr::lstrip(tail).starts_with(ARG_VALUE_START))
+    });
+    if next_argument {
+        return plain;
+    }
+    if pyjson::loads(&raw[start..end]).is_ok() {
+        Some((close, true))
+    } else {
+        plain
+    }
+}
+
+pub(crate) fn call_end(body: &str, eof: bool) -> Option<usize> {
+    let mut cursor = 0;
+    let mut end = body.find(TOOL_CALL_END)?;
+    while let Some(open) = body[cursor..end].find(ARG_VALUE_START) {
+        let start = cursor + open + ARG_VALUE_START.len();
+        let (len, json) = value_end(&body[start..], eof)?;
+        let close = start + len;
+        // A missing raw terminator must not consume the next call's value.
+        if !json && close > end && body[end..close].contains(TOOL_CALL_START) {
+            return Some(end);
+        }
+        cursor = close + ARG_VALUE_END.len();
+        if cursor > end {
+            end = cursor + body[cursor..].find(TOOL_CALL_END)?;
+        }
+    }
+    Some(end)
 }
 
 /// True when `model_type` identifies a GLM-5.3-Flash (`glm5_next` or `glm5_next_text`) checkpoint.
@@ -260,7 +308,7 @@ pub fn split_tool_call_body(body: &str) -> std::result::Result<RawToolCall<'_>, 
             return Err("missing <arg_value> after </arg_key> inside <tool_call>".into());
         }
         let after_val_open = &after_key[ARG_VALUE_START.len()..];
-        let Some(val_end) = after_val_open.find(ARG_VALUE_END) else {
+        let Some((val_end, _)) = value_end(after_val_open, true) else {
             return Err("missing </arg_value> inside <tool_call>".into());
         };
         let raw_val = &after_val_open[..val_end];
@@ -426,24 +474,23 @@ impl Glm5NextStreamParser {
                 self.buf.push_str(ENDOFTEXT_TOKEN);
             }
         }
-        self.pump(&mut delta);
+        self.pump(&mut delta, false);
         delta
     }
 
     pub fn finish(&mut self, upstream_reason: &str) -> Glm5NextFinished {
-        let mut tail_reasoning = String::new();
-        let mut tail_content = String::new();
-        let tail_tool_calls = Vec::new();
+        let mut tail = Glm5NextDelta::default();
         if self.finish_reason.is_none() {
+            self.pump(&mut tail, true);
             let remaining = std::mem::take(&mut self.buf);
             match self.state {
                 ParserState::Thinking if !remaining.is_empty() => {
                     self.reasoning_content.push_str(&remaining);
-                    tail_reasoning.push_str(&remaining);
+                    tail.reasoning_content.push_str(&remaining);
                 }
                 ParserState::Content if !remaining.is_empty() => {
                     self.content.push_str(&remaining);
-                    tail_content.push_str(&remaining);
+                    tail.content.push_str(&remaining);
                 }
                 ParserState::ToolCall => {
                     // Always diagnose an open <tool_call> at EOF even when zero body bytes followed it.
@@ -465,9 +512,9 @@ impl Glm5NextStreamParser {
             reasoning_content: self.reasoning_content.clone(),
             content: self.content.clone(),
             tool_calls: self.tool_calls.clone(),
-            tail_reasoning_content: tail_reasoning,
-            tail_content,
-            tail_tool_calls,
+            tail_reasoning_content: tail.reasoning_content,
+            tail_content: tail.content,
+            tail_tool_calls: tail.tool_calls,
             malformed: self.malformed.clone(),
             finish_reason: self.finish_reason.clone().unwrap_or_else(|| "stop".into()),
         }
@@ -485,7 +532,7 @@ impl Glm5NextStreamParser {
         best
     }
 
-    fn pump(&mut self, delta: &mut Glm5NextDelta) {
+    fn pump(&mut self, delta: &mut Glm5NextDelta, eof: bool) {
         loop {
             match self.state {
                 ParserState::Stopped => return,
@@ -549,7 +596,8 @@ impl Glm5NextStreamParser {
                 }
                 ParserState::ToolCall => {
                     let stop = Self::earliest_tag(&self.buf, &STOP_TAGS);
-                    let end = call_end(&self.buf).map(|i| (i, TOOL_CALL_END));
+                    let body = stop.map_or(self.buf.as_str(), |(pos, _)| &self.buf[..pos]);
+                    let end = call_end(body, eof || stop.is_some()).map(|i| (i, TOOL_CALL_END));
                     if let Some((pos, tag)) = stop.into_iter().chain(end).min_by_key(|(i, _)| *i) {
                         let body = self.buf[..pos].to_string();
                         self.buf.drain(..pos + tag.len());
