@@ -198,8 +198,15 @@ fn nemochonk_http_chat_matches_the_v15_tool_prompt_and_routes_real_ids() {
         let req = format!("POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
         http_req(port, &req)
     };
-    let (status, _) = ask(r#"{"messages":[{"role":"user","content":"Hi"}],"reasoning_effort":"medium"}"#);
-    assert_eq!(status, 400);
+    for field in [
+        r#""reasoning_effort":"turbo""#,
+        r#""think_moe_top_k":0"#,
+        r#""think_moe_top_k":33"#,
+        r#""think_moe_alpha_norm":true"#,
+    ] {
+        let (status, _) = ask(&format!(r#"{{"messages":[{{"role":"user","content":"Hi"}}],{field}}}"#));
+        assert_eq!(status, 400, "{field}");
+    }
     assert!(backend.submissions.lock().unwrap().is_empty());
     for stream in [false, true] {
         let mut events: Vec<_> =

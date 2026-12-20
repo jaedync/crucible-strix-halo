@@ -223,7 +223,7 @@ inline void Network::VerifyTree(int pos,TreeWindow window,const AcceptRows& acce
 
 inline void Network::DecodeBatch(std::span<const DecodeRow> rows,const AcceptRows& accept) {
   if (!exact_ && metadata_.Data() && !slots_[1] && rows.size()==1 && rows[0].depth>=3 &&
-      rows[0].mtp && rows[0].lookup.empty()) {
+      rows[0].mtp && rows[0].lookup.empty() && rows[0].route.top_k==kTop) {
     const auto& r=rows.front();
     Require(!r.slot && r.depth<=kTreeDepth && r.pos>0 && r.pos<cap_-r.depth,"invalid tree span");
     Select(0);
@@ -313,7 +313,15 @@ inline void Network::DecodeBatch(std::span<const DecodeRow> rows,const AcceptRow
     }
   }
   Buffer::Upload(DevicePass(),&p,sizeof(p));
-  Target({p.tokens,size_t(p.count)},0,p.count);
+  auto target=[&] { Target({p.tokens,size_t(p.count)},0,p.count); };
+  if (std::any_of(rows.begin(),rows.end(),[](const auto& r){ return r.route.top_k!=kTop; })) {
+    // Native peers may have several verification rows. Preserve their offsets
+    // for sampling, rollback and the ABI's compacted logits.
+    std::array<MoeRoute,gpu::kBatchRows> routes;
+    for (size_t i=0;i<rows.size();++i)
+      std::fill_n(routes.begin()+windows[i].first,windows[i].count,rows[i].route);
+    WithRoutes(std::span(routes).first(p.count),target);
+  } else target();
   for (size_t i=0;i<rows.size();++i) {
     auto& w=windows[i];
     w.kept=accept(int(i),w.first,{w.input,size_t(w.count)},{});

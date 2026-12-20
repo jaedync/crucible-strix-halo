@@ -37,6 +37,7 @@ struct DecodeRow {
   int slot, token, pos, depth;
   bool mtp;
   std::span<const int> lookup{};
+  MoeRoute route{};
 };
 // Return one past the last physical target row on the committed path.
 // This equals the committed length for linear windows. Only the callback
@@ -47,6 +48,31 @@ using AcceptRows = std::function<int(int index, int offset, std::span<const int>
 class Model {
  public:
   virtual ~Model() = default;
+  // Routes live only for the target pass. A draft, a cache rebase or an interleaved
+  // slot must not inherit the previous target's policy, even after an exception.
+  template<class F> void WithRoutes(std::span<const MoeRoute> routes, F run) {
+    struct Restore {
+      std::span<const MoeRoute>& current;
+      std::span<const MoeRoute> saved;
+      ~Restore() { current=saved; }
+    } restore{routes_,routes_};
+    for (const auto route : routes)
+      if (route.top_k<1 || route.top_k>kMaxRouteK) throw std::invalid_argument("invalid NemoChonk route width");
+    routes_=routes;
+    run();
+  }
+  MoeRoute RouteAt(int row) const {
+    return routes_.empty() ? MoeRoute{} : routes_[routes_.size()==1 ? 0 : row];
+  }
+  bool Routed() const { return !routes_.empty(); }
+  int RouteRows(int first,int remaining,int capacity) const {
+    const auto route=RouteAt(first);
+    const int limit=std::min(remaining,capacity/route.top_k);
+    if (routes_.size()<=1) return limit;
+    int rows=1;
+    while (rows<limit && RouteAt(first+rows)==route) ++rows;
+    return rows;
+  }
   virtual void Configure(int, bool) {}
   virtual void Select(int) {}
   virtual bool AblateRequestMode() const { return false; }
@@ -69,7 +95,9 @@ class Model {
         input.insert(input.end(),proposal.begin(),proposal.end());
         Save();
       }
-      Target(input,r.pos,int(input.size()));
+      auto target=[&] { Target(input,r.pos,int(input.size())); };
+      if (r.route.top_k==kTop) target();
+      else WithRoutes({&r.route,1},target);
       const int kept = accept(index++,0,input,{});
       if (kept<1 || kept>int(input.size())) throw std::runtime_error("invalid committed window");
       if (kept<int(input.size())) {
@@ -139,5 +167,7 @@ class Model {
   virtual void RestoreKvPage(int32_t /*page_id*/, const uint8_t* /*src_host*/) {}
   virtual void TransferPartialTail(int /*slot*/, int /*page_idx*/, int /*rem_tokens*/, uint8_t* /*host*/,
                                    bool /*restore*/, bool /*mtp*/) {}
+ private:
+  std::span<const MoeRoute> routes_{};
 };
 }  // namespace crucible::nemochonk

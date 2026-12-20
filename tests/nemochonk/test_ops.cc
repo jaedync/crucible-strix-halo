@@ -5,7 +5,43 @@
 #include <cmath>
 #include <numeric>
 using namespace crucible::nemochonk;
+static void CheckRouteWidths() {
+  std::array<float,2*kExperts> logits{};
+  std::array<float,kExperts> bias{};
+  bias[511]=1;
+  logits[511]=-2;
+  logits[kExperts+42]=2;
+  std::array<int,2*kTop> stock;
+  std::array<float,2*kTop> native;
+  CpuOps::Route(stock.data(),native.data(),logits.data(),bias.data(),2);
+  for (int k=1;k<=32;++k) for (bool alpha : {false,true}) {
+    std::array<int,65> ids{};
+    std::array<float,65> weights{};
+    ids[2*k]=-1;
+    CpuOps::Route(ids.data(),weights.data(),logits.data(),bias.data(),2,{k,alpha});
+    assert(ids[2*k]==-1 && weights[2*k]==0);
+    for (int r=0;r<2;++r) {
+      auto expected=[&](int i) { return !i ? 511 : r && i==1 ? 42 : i-1-r; };
+      auto score=[&](int i) { return 1.f/(1.f+std::exp(-logits[r*kExperts+expected(i)])); };
+      float denom=0;
+      for (int i=0;i<(alpha ? kTop : k);++i) denom+=score(i);
+      for (int i=0;i<k;++i) {
+        const int j=r*k+i;
+        assert(ids[j]==expected(i) && weights[j]==score(i)/denom*3.16f);
+        if (k==kTop) assert(ids[j]==stock[j] && std::bit_cast<unsigned>(weights[j])==std::bit_cast<unsigned>(native[j]));
+      }
+    }
+    std::array<float,64> values{};
+    values[k-1]=2;
+    values[2*k-1]=3;
+    float mixed[2];
+    CpuOps::Mix(mixed,values.data(),weights.data(),1,2,k);
+    assert(mixed[0]==RoundBf(2*weights[k-1]) && mixed[1]==RoundBf(3*weights[2*k-1]));
+  }
+}
+
 int main() {
+  CheckRouteWidths();
   assert(RoundBf(1.00390625f) == 1.f && RoundBf(1.01171875f) == 1.015625f);
   float streams[12] = {1,2,3,4,5,6, 1,1,1,1,1,1};
   float input[4] = {1,1,0,0}, out[4];

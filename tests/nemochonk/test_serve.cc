@@ -268,6 +268,7 @@ void Startup() {
   CHECK(ready.at("prefill_rows") == "16" && ready.at("line_bytes") == std::to_string(crucible::ServeLineBytes(65536)));
   CHECK(ready.at("ping") == "true" && ready.at("prefill_interleave") == "false" && ready.at("has_vision") == "false");
   CHECK(ready.at("constraint") == "1");
+  CHECK(ready.at("think_moe_top_k_max") == "32");
   CHECK(!ready.contains("ablate_request") && !ready.contains("output_sampling"));
   CHECK(Fields(ready.at("model")) == Fields(R"({"arch":"nemochonk","vocab":262144,"eos":2,"layers":72,"hidden":3072})"));
   CHECK(mock.load.checkpoint == "model" && mock.load.context == 65536 && mock.load.prefill_rows == 16);
@@ -600,6 +601,18 @@ void DeepTree() {
   }
 }
 
+void RoutedThinking() {
+  Test t;
+  t.Send(R"({"op":"open","request_id":1,"request":{"ids":[1,34],"in_thinking":1,"think_end_id":35,)"
+         R"("think_moe_top_k":32,"think_moe_alpha_norm":true}})", "open");
+  const auto& p = mock.active.at(1).request.phases;
+  CHECK(p.in_thinking && p.think_end_id == 35 && p.think_moe_top_k == 32 && p.think_moe_alpha_norm);
+  t.Send(R"({"op":"close","request_id":1})", "close");
+  t.Send(R"({"op":"open","request_id":2,"request":{"ids":[1,34,9,35],"think_moe_end":3,"think_moe_top_k":8}})", "open");
+  CHECK(mock.active.at(2).request.phases.think_moe_end == 3);
+  t.Send(R"({"op":"close","request_id":2})", "close");
+}
+
 void Rejections() {
   Test t;
   for (const std::string fields : {R"("ids":[])", R"("ids":[-1])", R"("ids":[262144])", R"("ids":[4294967297])",
@@ -610,6 +623,9 @@ void Rejections() {
        R"("ids":[1],"repetition_penalty":0)", R"("ids":[1],"penalty_prompt":2)", R"("ids":[1],"lookup":8)",
        R"("ids":[1],"draft_q":2)", R"("ids":[1],"tenant":"not-hex")", R"("ids":[1],"cache_control":"invalid")",
        R"("ids":[1],"cache_prefix_tokens":2)", R"("ids":[1],"shared_prefix_tokens":-1)", R"("ids":[1],"slot_context":65)",
+       R"("ids":[1],"think_moe_top_k":0)", R"("ids":[1],"think_moe_top_k":33)",
+       R"("ids":[1],"think_moe_alpha_norm":false)", R"("ids":[1],"think_moe_alpha_norm":1)",
+       R"("ids":[1],"think_moe_top_k":8,"think_moe_end":2)", R"("ids":[1],"think_moe_top_k":8,"in_thinking":1)",
        R"("ids":[1],"reasoning_effort":"max")",
        R"("ids":[1,10,13],"images":[{"offset":1,"height":28,"width":28,"digest":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","path":"/tmp/x.rgb"}])",
        R"("ids":[1],"constraint":{})",
@@ -716,6 +732,7 @@ int main() {
   ExplicitStops();
   LongPrompt();
   DeepTree();
+  RoutedThinking();
   Rejections();
   FatalErrors();
   // Verify structured output and top_logprobs protocol fields, emission, and JSON serialization.

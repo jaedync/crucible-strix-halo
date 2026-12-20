@@ -29,6 +29,16 @@ The verifier can check two extra alternatives at the first two steps, up to eigh
 Only the target selects tokens. No pass emits more than `spec + 1` tokens from MTP.
 Exact mode and sessions with multiple slots limit MTP to three steps.
 
+Set `think_moe_top_k` to 1 through 32 to change the number of experts during thinking.
+The router ranks experts by sigmoid score plus bias. The bias does not enter the weights.
+By default, the router divides each score by the sum of the selected scores and multiplies by 3.16.
+With `think_moe_alpha_norm: true`, the denominator uses the top 10 scores instead.
+The native width of 10 uses the original kernels with either setting.
+
+A non-native width bypasses prefix reuse for the request. During thinking, the target processes one token per step.
+The target consumes `[/THINK]` at width 10. MTP and lookup can resume at that step.
+For a continuation, `think_moe_end` gives the zero-based position of the closing token in the prompt.
+
 Use `--lookup 7` for exact suffix proposals on copy and edit requests.
 At six or more active requests, default mode skips MTP and keeps the draft cache current.
 A session can use one to eight slots. Each slot owns its KV and GDP state.

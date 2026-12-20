@@ -253,7 +253,8 @@ void CheckSampling() {
   request=r; request.top_p=.9; screen(request,false);
   request=r; request.top_logprobs=1; screen(request,false);
   request=r; request.phases.output_sampling=crucible::sampling::Options{}; screen(request,false);
-  request=r; request.phases.tool_sampling=crucible::sampling::Options{}; screen(request,false);
+  request=r; request.phases.tool_sampling=crucible::sampling::Options{};
+  request.phases.tool_start_id=7; request.phases.tool_end_id=8; screen(request,false);
   // Device arrival order differs from vocabulary order.
   model.packet.count=3;
   model.packet.items[0]={2,-2.f};
@@ -997,6 +998,8 @@ void FuzzPacked() {
       if (rng()%3==0) {
         r.phases.in_thinking = true;
         r.phases.think_end_id = 10;
+        r.phases.think_moe_top_k = 1 + rng()%32;
+        r.phases.think_moe_alpha_norm = rng()%2;
         r.phases.output_sampling = crucible::sampling::Options{1,0,1,.005,rng()};
       }
       c.expected = Scalar(r);
@@ -1633,7 +1636,112 @@ void CheckGpuCountersRefreshInBackground() {
   fs::remove_all(drm);
   std::puts("NemoChonk GPU counters refresh in the background passed");
 }
+void CheckRouteSpans() {
+  Fake model;
+  assert(!model.Routed());
+  const MoeRoute wide{32,true};
+  model.WithRoutes({&wide,1},[&] {
+    assert(model.RouteRows(0,4096,40960)==1280);
+    assert(model.RouteRows(3840,256,40960)==256);
+    const MoeRoute mixed[]={{8,false},{8,false},{8,true},{10,false},{10,false},{12,true}};
+    model.WithRoutes(mixed,[&] {
+      assert(model.RouteRows(0,6,20480)==2);
+      assert(model.RouteRows(2,4,20480)==1);
+      assert(model.RouteRows(3,3,20480)==2);
+      assert(model.RouteAt(5).top_k==12);
+    });
+    assert(model.RouteAt(0)==wide);
+  });
+  assert(!model.Routed());
+}
+
+void CheckThinkingRoutes() {
+  struct Trace : Fake {
+    std::vector<int> widths;
+    void Target(std::span<const int> ids, int pos, int rows) override {
+      Fake::Target(ids,pos,rows);
+      const auto route=RouteAt(0);
+      assert(route.alpha_norm==(route.top_k!=kTop));
+      widths.insert(widths.end(),ids.size(),route.top_k);
+      if (pos==0 && rows) greedy[0]=9;
+      if (pos==2 && rows) greedy[0]=35;
+    }
+  } model;
+  NemoSession session(model,1024,true,1,true);
+  OpenRequest r;
+  r.ids={1,34};
+  r.max_tokens=8;
+  r.spec=3;
+  r.phases.in_thinking=true;
+  r.phases.think_end_id=35;
+  r.phases.think_moe_alpha_norm=true;
+  for (int k : {-1,0,33}) {
+    r.phases.think_moe_top_k=k;
+    Refused([&] { session.Open(1,r); });
+  }
+  r.phases.think_moe_top_k=12;
+  session.Open(1,r);
+  session.PrefillBatch({1});
+  assert(session.VerifyStep({1}).front().token==35);
+  assert(model.proposed==0 && model.widths==std::vector<int>({12,12,12}));
+  session.VerifyStep({1});
+  assert(model.proposed>0 && model.rollbacks==1);
+  assert(std::all_of(model.widths.begin()+3,model.widths.end(),[](int k){return k==kTop;}));
+  session.Close(1);
+  r.ids={1,34,9,35,7};
+  r.phases.in_thinking=false;
+  r.phases.think_moe_end=6;
+  Refused([&] { session.Open(1,r); });
+  r.phases.think_moe_end=3;
+  model.widths.clear();
+  assert(!session.Open(1,r).front().cached_tokens);
+  session.PrefillBatch({1});
+  assert(model.widths==std::vector<int>({12,12,12,10,10}));
+  session.Close(1);
+  r.phases={};
+  assert(!session.Open(1,r).front().cached_tokens);
+  session.Close(1);
+}
+
+void CheckRoutedPages() {
+  HotPathPagedMock model;
+  NemoPagedOptions opts;
+  opts.kv_pages_per_segment=4;
+  opts.kv_min_segments=1;
+  opts.kv_max_segments=4;
+  NemoSession session(model,1024,false,64,true,2,{},opts);
+  OpenRequest r;
+  r.ids.assign(127,34);
+  r.max_tokens=5;
+  r.phases.in_thinking=true;
+  r.phases.think_end_id=35;
+  r.phases.think_moe_top_k=8;
+  session.Open(1,r);
+  const int first=session.PrefillBatch({1}).front().token;
+  session.VerifyStep({1});
+  session.Close(1);
+  assert(!session.GdpCheckpointCountForTest() && !session.OffGridCheckpointCountForTest());
+  assert(!session.PagePool()->Counts().cold_cached_pages);
+  r.ids.push_back(first);
+  r.phases={};
+  assert(!session.Open(2,r).front().cached_tokens);
+  session.PrefillBatch({2});
+  session.Close(2);
+  r.phases.think_moe_top_k=10;
+  r.phases.think_moe_alpha_norm=true;
+  assert(session.Open(3,r).front().cached_tokens==128);
+  session.Close(3);
+  r.phases.think_moe_top_k=16;
+  r.phases.in_thinking=true;
+  r.phases.think_end_id=35;
+  assert(!session.Open(4,r).front().cached_tokens);
+  session.Close(4);
+}
+
 int main() {
+  CheckRouteSpans();
+  CheckThinkingRoutes();
+  CheckRoutedPages();
   CheckLookup();
   for (int width=1;width<=kMaxSlots;++width) {
     assert(UseBatchDraft(width,true)==(width<=8));

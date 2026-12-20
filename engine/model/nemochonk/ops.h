@@ -73,12 +73,17 @@ struct Mix {
   float* dst;
   const float *x, *w;
   int width;
-  NEMO_HD void operator()(int i) const {
+  NEMO_HD void operator()(int i) const { Apply(i,kTop); }
+  NEMO_HD void Apply(int i,int top_k) const {
     float sum = 0;
-    const int base = (i/width)*kTop;
-    for (int e = base; e < base+kTop; ++e) sum = fmaf(RoundBf(x[e*width+i%width]), w[e], sum);
+    const int base = (i/width)*top_k;
+    for (int e = base; e < base+top_k; ++e) sum = fmaf(RoundBf(x[e*width+i%width]), w[e], sum);
     dst[i] = RoundBf(sum);
   }
+};
+struct DynamicMix : Mix {
+  int top_k;
+  NEMO_HD void operator()(int i) const { Apply(i,top_k); }
 };
 struct Normalize {
   float* y;
@@ -101,12 +106,22 @@ struct Router {
   int* ids;
   float* weights;
   const float *logits, *bias;
-  NEMO_HD Router Row(int r) const {
-    return {ids+r*kTop, weights+r*kTop, logits+r*kExperts, bias};
+  NEMO_HD Router Row(int r, int stride=kTop) const {
+    return {ids+r*stride, weights+r*stride, logits+r*kExperts, bias};
   }
   NEMO_HD float Score(int i) const { return Logistic(logits[i]) + bias[i]; }
   NEMO_HD bool Better(int lhs, int rhs) const {
     return Score(lhs) > Score(rhs) || (Score(lhs) == Score(rhs) && lhs < rhs);
+  }
+  // Eq. 4 can require more scores than output slots. Keep denominator-only
+  // ranks private so a narrow route never writes into the following row.
+  NEMO_HD void FinishRanks(const int* ranked,int top_k,int denom_k) const {
+    float sum=0;
+    for (int i=0;i<denom_k;++i) sum+=Logistic(logits[ranked[i]]);
+    for (int i=0;i<top_k;++i) {
+      ids[i]=ranked[i];
+      weights[i]=Logistic(logits[ranked[i]])/(sum+1e-20f)*3.16f;
+    }
   }
   NEMO_HD void Finish() const {
     // The bias changes the selected set, not the mixture coefficients.
@@ -145,16 +160,27 @@ struct Cpu {
   static void Route(Router op, int rows) {
     for (int r=0; r<rows; ++r) RouteOne(op.Row(r));
   }
-  static void RouteOne(Router op) {
-    for (int i = 0; i < kExperts; ++i) {
-      int j = i < kTop ? i : kTop;
-      while (j && op.Better(i,op.ids[j-1])) {
-        if (j < kTop) op.ids[j] = op.ids[j-1];
+  static void Rank(Router op,int* ids,int count) {
+    for (int i=0;i<kExperts;++i) {
+      int j=std::min(i,count);
+      while (j && op.Better(i,ids[j-1])) {
+        if (j<count) ids[j]=ids[j-1];
         --j;
       }
-      if (j < kTop) op.ids[j] = i;
+      if (j<count) ids[j]=i;
     }
+  }
+  static void RouteOne(Router op) {
+    Rank(op,op.ids,kTop);
     op.Finish();
+  }
+  static void RouteDynamic(Router batch,int rows,MoeRoutingConfig cfg) {
+    int ranked[kMaxRouteK];
+    for (int r=0;r<rows;++r) {
+      const auto op=batch.Row(r,cfg.top_k);
+      Rank(op,ranked,cfg.SelectTopK());
+      op.FinishRanks(ranked,cfg.top_k,cfg.DenomTopK());
+    }
   }
 };
 #ifdef __HIPCC__
@@ -189,8 +215,7 @@ __global__ void NormKernel(Normalize op) {
   float inv = op.Inv(Sum(sum));
   for (int i = first; i < end; i += kNormThreads) op.Store(i, mean, inv);
 }
-__global__ void RouteKernel(Router batch) {
-  const Router op = batch.Row(blockIdx.x);
+__device__ __forceinline__ void RankRow(Router op,int* ranked,int count) {
   __shared__ float scores[kExperts];
   __shared__ int order[kExperts];
   int t = threadIdx.x;
@@ -198,7 +223,7 @@ __global__ void RouteKernel(Router batch) {
   order[t] = t;
   __syncthreads();
   // Keep a total order for ties. Recompute the maximum only along the live lanes.
-  for (int rank = 0; rank < kTop; ++rank) {
+  for (int rank = 0; rank < count; ++rank) {
     for (int d = kExperts/2; d; d /= 2) {
       if (t < d) {
         int a = order[t], b = order[t+d];
@@ -207,15 +232,28 @@ __global__ void RouteKernel(Router batch) {
       __syncthreads();
     }
     if (!t) {
-      op.ids[rank] = order[0];
+      ranked[rank] = order[0];
       scores[order[0]] = -INFINITY;
     }
     order[t] = t;
     __syncthreads();
   }
-  if (!t) op.Finish();
+}
+__global__ void RouteKernel(Router batch) {
+  const auto op=batch.Row(blockIdx.x);
+  RankRow(op,op.ids,kTop);
+  if (!threadIdx.x) op.Finish();
+}
+__global__ void DynamicRouteKernel(Router batch,int top_k,int denom_k,int count) {
+  __shared__ int ranked[kMaxRouteK];
+  const auto op=batch.Row(blockIdx.x,top_k);
+  RankRow(op,ranked,count);
+  if (!threadIdx.x) op.FinishRanks(ranked,top_k,denom_k);
 }
 struct Gpu {
+  static void RouteDynamic(Router batch,int rows,MoeRoutingConfig cfg) {
+    DynamicRouteKernel<<<rows,kExperts>>>(batch,cfg.top_k,cfg.DenomTopK(),cfg.SelectTopK());
+  }
   template<class F> static void Each(int n, F f) { MapKernel<<<(n+255)/256,256>>>(n,f); }
   static void Norm(int rows, Normalize op) { NormKernel<<<rows,kNormThreads>>>(op); }
   static void Route(Router op, int rows) { RouteKernel<<<rows,kExperts>>>(op); }
@@ -232,12 +270,16 @@ template<class Device> struct Ops {
   static void Norm(float* y, const float* x, const uint16_t* w, const uint16_t* bias, int m, int n, bool native=false) {
     Device::Norm(m, Normalize{y,x,w,bias,n,native});
   }
-  static void Route(int* ids, float* w, const float* x, const float* bias, int m=1) {
-    Device::Route(Router{ids,w,x,bias},m);
+  static void Route(int* ids, float* w, const float* x, const float* bias, int m=1, MoeRoute route={}) {
+    if (route.top_k==kTop) return Device::Route(Router{ids,w,x,bias},m);
+    if (route.top_k<1 || route.top_k>kMaxRouteK) throw std::invalid_argument("invalid NemoChonk route width");
+    Device::RouteDynamic({ids,w,x,bias},m,{route.top_k,kTop,route.alpha_norm});
   }
   static void Activate(float* y, int n, bool routed=false) { Device::Each(n, vector_ops::Activate{y,routed}); }
-  static void Mix(float* y, const float* x, const float* w, int n, int m=1) {
-    Device::Each(m*n, vector_ops::Mix{y,x,w,n});
+  static void Mix(float* y, const float* x, const float* w, int n, int m=1, int top_k=kTop) {
+    const vector_ops::Mix op{y,x,w,n};
+    if (top_k==kTop) Device::Each(m*n,op);
+    else Device::Each(m*n,DynamicMix{op,top_k});
   }
   static void Embed(float* y, const uint16_t* w, int count) { Device::Each(count*kWidth, vector_ops::Embed{y,w}); }
   static void Add(float* y, const float* x, const float* z, int n, bool round=true) {

@@ -181,6 +181,34 @@ fn chat(extra: &str) -> Result<crucible_server::request::Request, String> {
 }
 
 #[test]
+fn nano_thinking_route_replays_only_the_committed_prefix() {
+    use crucible_chat::Value;
+    use crucible_server::handler::continuation_request;
+    use crucible_server::sched::backend::{build_job, EngineConfig, Shared, SubmitOptions};
+    use crucible_server::sched::clock::SystemClock;
+    use crucible_server::sched::lines::CaptureSink;
+    use std::sync::Arc;
+
+    for bad in [r#", "think_moe_top_k":0"#, r#", "think_moe_top_k":33"#, r#", "think_moe_alpha_norm":false"#] {
+        assert!(chat(bad).is_err());
+    }
+    let request = chat(r#", "think_moe_top_k":14, "think_moe_alpha_norm":true, "max_tokens":8"#).unwrap();
+    let config = EngineConfig { context: 128, markers: [35, 9, 2], think_moe_top_k_max: 32, ..Default::default() };
+    let engine = Shared::new(config, Arc::new(SystemClock), Arc::new(CaptureSink::default()));
+    let opts = SubmitOptions::new();
+    let ids = [1, 34, 6, 35, 34];
+    let initial = build_job(&engine, &ids, &request, &opts).unwrap();
+    assert!(matches!(initial.payload["in_thinking"], Value::Int(1)));
+    assert!(matches!(initial.payload["think_end_id"], Value::Int(35)));
+    assert!(matches!(initial.payload["think_moe_top_k"], Value::Int(14)));
+    assert!(matches!(initial.payload["think_moe_alpha_norm"], Value::Int(1)));
+    let follow = continuation_request(&request, 4, &ids, Some(false));
+    let replay = build_job(&engine, &[1, 34, 6, 35, 34, 7, 35, 8], &follow, &opts).unwrap();
+    assert!(matches!(replay.payload["in_thinking"], Value::Int(0)));
+    assert!(matches!(replay.payload["think_moe_end"], Value::Int(6)));
+}
+
+#[test]
 fn http_validation_maps_openai_efforts_to_v15_levels() {
     let default_req = chat("").unwrap();
     assert_eq!(default_req.reasoning_effort, "high");
@@ -310,9 +338,12 @@ fn batch_v1_serves_real_chat_ids_through_the_cpu_bridge() {
     })
     .unwrap();
     assert_eq!(backend.model_info_vocab(), 262144);
-    for spec in [0, 3] {
+    assert_eq!(backend.sampling_limits().think_moe_top_k_max, 32);
+    for (spec, width) in [(0, None), (3, None), (3, Some(12)), (0, Some(8))] {
         let mut request = chat(r#", "max_tokens":8, "reasoning_effort":"max", "tools":[{"type":"function","function":{"name":"run","parameters":{"type":"object"}}}]"#).unwrap();
         request.spec = spec;
+        request.think_moe_top_k = width;
+        request.think_moe_alpha_norm = width.is_some();
         let ids = tokenizer.encode(&request).unwrap();
         assert!(ids.len() > 32 && ids.starts_with(&[1, 5]));
         let job = backend.submit(&ids, &request, &Dict::new()).unwrap();
@@ -455,27 +486,30 @@ fn pinned_headers_and_zero_config() {
         args.extend(options.iter().map(ToString::to_string));
         zero_config::prepare_serve_with(&args, None, &mem, &Default::default(), &Default::default())
     };
-    for gib in [96, 128] {
+    for (gib, streams) in [(96, "4"), (128, "8")] {
         let opts = prepare(host(gib, gib - 8), &[]).unwrap();
-        for pair in [["--streams", "1"], ["--ctx", "1048576"], ["--conversation-cache-mib", "2048"]] {
+        for pair in [["--streams", streams], ["--ctx", "1048576"], ["--conversation-cache-mib", "2048"]] {
             assert!(opts.argv.windows(2).any(|w| w == pair), "{:?}", opts.argv);
         }
     }
-    for (streams, ctx) in [("2", "524288"), ("4", "262144"), ("8", "131072")] {
+    // The unified KV pool shares pages instead of dividing the context across slots.
+    for streams in ["2", "4", "8", "16"] {
         let opts = prepare(host(96, 86), &["--streams", streams]).unwrap();
-        assert!(opts.argv.windows(2).any(|w| w == ["--ctx", ctx]));
+        assert!(opts.argv.windows(2).any(|w| w == ["--ctx", "1048576"]));
         assert_eq!(opts.argv.iter().filter(|s| s.as_str() == "--streams").count(), 1);
     }
-    assert!(prepare(host(96, 86), &["--streams", "8", "--ctx", "1048576", "--no-auto-fit"]).is_err());
-    // The shared CLI parser rejects zero before the model-specific checks.
-    for opts in [["--ctx", "1048577"], ["--streams", "9"], ["--conversation-cache-mib", "131073"]] {
+    prepare(host(96, 86), &["--streams", "8", "--ctx", "1048576", "--no-auto-fit"]).unwrap();
+    for opts in [["--ctx", "1048577"], ["--conversation-cache-mib", "131073"]] {
         assert!(prepare(host(128, 120), &opts).is_err(), "{opts:?}");
     }
     assert!(prepare(host(96, 40), &["--no-auto-fit"]).is_err());
     prepare(host(128, 120), &["--lookup", "7"]).unwrap();
     let parser = crucible_server::cli::options::parser("crucible", "", 80);
-    let invalid = [root.to_string_lossy().into_owned(), "--lookup".into(), "8".into()];
-    assert!(parser.parse_args(&invalid).is_err());
+    // For invalid parser choices, zero-config leaves the error to native serve.
+    for (flag, value) in [("--lookup", "8"), ("--streams", "17")] {
+        let invalid = [root.to_string_lossy().into_owned(), flag.into(), value.into()];
+        assert!(parser.parse_args(&invalid).is_err());
+    }
     assert!(prepare(host(128, 120), &["--max-thinking-tokens", "1"]).is_err());
     prepare(host(128, 120), &["--slot-resume", "1", "--session-replay", "1", "--conversation-cache-mib", "256"])
         .unwrap();
