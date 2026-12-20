@@ -189,8 +189,16 @@ W1 and W2 share a permutation of all routes. Grouping does not change the order 
 Only committed rows appear in the logit API. An interrupted pass publishes zero rows.
 The draft uses the last committed row of its own slot.
 
-With multiple slots, prefill yields after 512 tokens or 256 in exact mode.
+With multiple slots, the engine processes up to 4,096 prompt rows when no other slot decodes.
+With an active decoder, it processes up to 512 rows. Exact mode limits both sizes to 256 rows.
 An interleaved command runs one decode pass before that chunk. It never interrupts a speculative update.
+
+With interleaving enabled, the server can give the only active decoder extra steps when it has at most 512 tokens left.
+This applies to the default 512-row grid when all pending prompts have more than 4,096 rows left and none is a continuation.
+The server stops adding steps after 32 extra steps or 750 ms, whichever comes first. It finishes the current step.
+It checks output capacity and cancellation between steps. Multiple active decoders keep the normal schedule.
+In `crucible_prefill`, the `chunk_rows` field counts prompt rows for that command. It excludes rows copied from cache.
+
 In default mode, an unaligned prefill chunk above 512 tokens splits into `(m / 512) * 512` aligned rows and an `m % 512` tail.
 The tiled 512-row kernels run on the aligned bulk, and visual embedding overrides slice cleanly across the boundary.
 

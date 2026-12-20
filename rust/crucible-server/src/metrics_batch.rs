@@ -104,12 +104,26 @@ impl Trace {
 /// continuation job has its own request_id; turn_request_id (the first job's id) lets the gateway pair its prefill
 /// lines with the turn. Other lines keep their keys.
 pub fn prefill_line(turn: &Dict, done: i64, total: i64, end: f64, turn_request_id: Option<&Value>) -> String {
+    prefill_line_with_rows(turn, done, total, end, turn_request_id, None)
+}
+
+pub(crate) fn prefill_line_with_rows(
+    turn: &Dict,
+    done: i64,
+    total: i64,
+    end: f64,
+    turn_request_id: Option<&Value>,
+    chunk_rows: Option<i64>,
+) -> String {
     let crid = turn.get("client_request_id");
     let full = || -> Option<String> {
         let mut fields = Dict::new();
         fields.insert("request_id".into(), get(turn, "request_id"));
         fields.insert("done".into(), Value::Int(done));
         fields.insert("total".into(), Value::Int(total));
+        if let Some(rows) = chunk_rows {
+            fields.insert("chunk_rows".into(), Value::Int(rows));
+        }
         fields.insert("elapsed_s".into(), round4(&span(Some(&Value::Float(end)), turn.get("t_first_gpu")).ok()?));
         if let Some(id) = turn_request_id.filter(|id| !id.is_null()) {
             fields.insert("turn_request_id".into(), id.clone());

@@ -436,14 +436,12 @@ class NemoServe final : public ServeBackend {
     session_ = engine_->CreateSession(settings.session);
     if (!session_ || session_->Poisoned()) throw Failure(CRUCIBLE_E_ENGINE, "NemoChonk session did not start");
     const auto si = session_->Info();
-    const int full_rows = si.full_pass_rows ? si.full_pass_rows : si.pass_rows;
+    const int full_rows = si.PrefillChunkRows(false);
     if (si.slots != settings.session.slots || si.context != info_.context || si.pass_rows < kGrid ||
         si.pass_rows > (si.slots==1 ? nemochonk::kPromptRows : 2048) || si.pass_rows % kGrid != 0 ||
         full_rows < si.pass_rows || full_rows > nemochonk::kPromptRows || full_rows % kGrid != 0)
       throw Failure(CRUCIBLE_E_ENGINE, "invalid NemoChonk slot layout");
-    capacity_ = si.slots;
-    pass_rows_ = si.pass_rows;
-    full_pass_rows_ = full_rows;
+    layout_ = si;
     sink_(NemoReady(info_, si));
   }
 
@@ -538,7 +536,7 @@ class NemoServe final : public ServeBackend {
 
   void Open(const CommandLine& cmd) {
     if (slots_.contains(cmd.id)) throw Failure(CRUCIBLE_E_REFUSED, "duplicate active request ID");
-    if (slots_.size() == capacity_) throw Failure(CRUCIBLE_E_REFUSED, "all NemoChonk slots are busy");
+    if (slots_.size() == size_t(layout_.slots)) throw Failure(CRUCIBLE_E_REFUSED, "all NemoChonk slots are busy");
     const auto& request = *cmd.request;
     if (request.spec && no_mtp_) throw Failure(CRUCIBLE_E_REFUSED, "spec requires MTP");
     const auto events = session_->Open(cmd.id, request);
@@ -660,13 +658,13 @@ class NemoServe final : public ServeBackend {
       rows += slot.prompt - slot.cursor;
     }
     if (cmd.op == "prefill_batch") {
-      if (rows > pass_rows_) throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "prefill_batch exceeds the pass row limit");
+      if (rows > size_t(layout_.pass_rows)) throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "prefill_batch exceeds the pass row limit");
       Publish(cmd.ids, session_->PrefillBatch(cmd.ids), false);
     } else if (cmd.op == "step") Publish(cmd.ids, session_->Step(cmd.ids), false);
     else if (cmd.op == "verify_step") return Publish(cmd.ids, session_->VerifyStep(cmd.ids), true);
     else {
       const auto& pre_slot = Active(cmd.id, true);
-      const size_t chunk_rows = (!cmd.ids.empty() || HasActiveDecoder(cmd.id)) ? pass_rows_ : full_pass_rows_;
+      const size_t chunk_rows = layout_.PrefillChunkRows(!cmd.ids.empty() || HasActiveDecoder(cmd.id));
       const bool partial = pre_slot.prompt - pre_slot.cursor > chunk_rows;
       PartCallback part;
       if (!cmd.ids.empty()) part = [&](const Events& events) {
@@ -698,7 +696,7 @@ class NemoServe final : public ServeBackend {
   std::unique_ptr<EngineBackend> engine_;
   std::unique_ptr<SessionBackend> session_;
   EngineInfo info_;
-  size_t capacity_, pass_rows_, full_pass_rows_;
+  SessionInfo layout_;
   bool no_mtp_;
   std::map<uint64_t, Slot> slots_;
   std::optional<int> exit_;
