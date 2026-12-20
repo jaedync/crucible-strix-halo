@@ -5,6 +5,7 @@
 #include "../model/nemochonk/tree.h"
 #include "../model/nemochonk/vision_cache.h"
 #include "../runtime/batch_admission.h"
+#include "../serve/phase_protocol.h"
 #include "../serve/serve_line.h"
 #include "../serve/serve_settings.h"
 
@@ -134,7 +135,7 @@ std::string NemoReady(const EngineInfo& info, const SessionInfo& session) {
          R"(],"prefill_rows":)" + rows + R"(,"ping":true,"kv_pool":true,"cache_tail":false,"has_vision":)" +
          (info.has_vision ? "true," : "false,") +
          (info.ablate_request ? R"("ablate_request":1,)" : "") +
-         R"("constraint":1,)" + features +
+         R"("constraint":1,"think_moe_top_k_max":)" + std::to_string(nemochonk::kMaxRouteK) + "," + features +
          R"(,"line_bytes":)" + std::to_string(ServeLineBytes(info.context)) +
          R"(,"model":{"arch":"nemochonk",)" + model + R"(,"hidden":)" + std::to_string(info.hidden) + "}}";
 }
@@ -191,6 +192,7 @@ OpenRequest ParseRequest(std::string_view json, const EngineInfo& info) {
   // Rust sends generic draft hints even for plain decode. Check their wire ranges;
   // the native MTP head has a fixed layout. Only spec and lookup select work.
   DecodePolicy draft;
+  PhaseParser phases;
   std::set<std::string> fields;
   s.Expect('{');
   while (!s.Peek('}')) {
@@ -245,6 +247,9 @@ OpenRequest ParseRequest(std::string_view json, const EngineInfo& info) {
       r.constraint_from = RequestInt(s);
       if (r.constraint_from < 0)
         throw std::runtime_error("constraint_from needs a constraint and must be inside the prompt");
+    } else if (k == "think_moe_top_k" || k == "think_moe_alpha_norm" || k == "think_moe_end" ||
+               k == "think_end_id" || k == "in_thinking") {
+      phases.Read(k, s);
     } else if (k == "rope") {
       if (s.Str() != "plain") throw std::runtime_error("NemoChonk does not support RoPE scaling");
     } else if (k == "images") {
@@ -280,6 +285,8 @@ OpenRequest ParseRequest(std::string_view json, const EngineInfo& info) {
   const sampling::Options options{r.temperature, r.top_k, r.top_p, r.min_p, r.seed, r.presence_penalty,
                                   r.frequency_penalty, r.repetition_penalty, r.penalty_prompt};
   if (const auto error = options.Error(info.vocab); !error.empty()) throw std::runtime_error(error);
+  phases.Apply(r.phases, options, info.vocab, nemochonk::kMaxRouteK);
+  if (r.phases.think_moe_end > int64_t(r.ids.size())) throw std::runtime_error("think_moe_end exceeds prompt length");
   if (r.penalty_prompt > int64_t(r.ids.size())) throw std::runtime_error("penalty_prompt exceeds prompt length");
   if (r.top_logprobs < 0 || r.top_logprobs > kMaxTopLogprobs ||
       (r.top_logprobs > 0 && (r.max_tokens != 1 || r.temperature != 0)))

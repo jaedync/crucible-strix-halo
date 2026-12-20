@@ -41,6 +41,28 @@ template<size_t N> void compare(const float (&cpu)[N], const float (&gpu)[N], co
   }
   std::printf("%s max_abs=%.9g\n",label,worst);
 }
+void CheckRouteWidths() {
+  constexpr int rows=4;
+  std::vector<float> scores(rows*kExperts),bias(kExperts);
+  for (int i=kExperts;i<rows*kExperts;++i) scores[i]=(i*37%73-36)*.03125f;
+  bias[511]=1;
+  fixture::Buffer<float> logits(scores),offset(bias);
+  for (int k : {1,8,10,12,14,16,31,32}) for (bool alpha : {false,true}) {
+    const int slots=rows*k;
+    std::vector<int> ref(slots);
+    std::vector<float> factors(slots);
+    CpuOps::Route(ref.data(),factors.data(),scores.data(),bias.data(),rows,{k,alpha});
+    fixture::Buffer<int> ids(slots);
+    fixture::Buffer<float> weights(slots);
+    GpuOps::Route(ids.ptr,weights.ptr,logits.ptr,offset.ptr,rows,{k,alpha});
+    check(hipGetLastError());
+    if (ids.Get()!=ref) throw std::runtime_error("routed rank or stride mismatch");
+    const auto actual=weights.Get();
+    for (int i=0;i<slots;++i)
+      if (!(std::abs(actual[i]-factors[i])<1e-6f)) throw std::runtime_error("routed weight mismatch");
+  }
+}
+
 void CheckFusedMixture() {
   // Exercise entire ties, including a smaller ID in a different wave, and
   // nonuniform route weights. Compare the FP32 bits before the up projection.
@@ -384,6 +406,7 @@ void CheckDraftCache() {
 }  // namespace
 
 int main() {
+  CheckRouteWidths();
   CheckFusedMixture();
   CheckWideDecode();
   CheckDecodeGrids();

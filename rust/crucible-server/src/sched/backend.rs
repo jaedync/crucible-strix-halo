@@ -389,7 +389,9 @@ impl EngineConfig {
             tool_sampling_multi: self.tool_sampling_ready && self.tool_sampling_multi_ready,
             // A positive protocol limit alone cannot give a dense or fixed-route model an MoE override.
             think_moe_top_k_max: match self.model.arch.as_str() {
-                "qwen4_moe" | "qwen4_exp" | "glm5_next" | "inkling2_loop" | "deepseek_v41" if self.model_reported => {
+                "qwen4_moe" | "qwen4_exp" | "glm5_next" | "inkling2_loop" | "deepseek_v41" | "nemochonk"
+                    if self.model_reported =>
+                {
                     self.think_moe_top_k_max
                 }
                 _ => 0,
@@ -1562,6 +1564,8 @@ mod tests {
             ("qwen4_moe", 0, false),
             ("qwen4_dense", 32, false),
             ("deepseek_v41", 32, true),
+            ("nemochonk", 32, true),
+            ("nemochonk", 0, false),
             ("unknown", 32, false),
         ] {
             let model = MODEL.replace("qwen4_exp", arch);

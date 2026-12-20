@@ -405,7 +405,7 @@ class NemoSession final : public ffi::SessionBackend {
     auto imgs = ToImageInputs(eff.images);
     SequenceRequest sr;
     sr.request_id = id;
-    sr.tenant = eff.tenant;
+    sr.tenant = RouteFor(eff.phases,sampling::Phase::Thinking).top_k==kTop ? eff.tenant : EphemeralBypassTenant(id);
     sr.prompt_tokens = eff.ids;
     sr.images = ToImageSpanDescs(imgs);
     sr.max_new_tokens = uint32_t(std::max(0, eff.max_tokens));
@@ -442,7 +442,9 @@ class NemoSession final : public ffi::SessionBackend {
           r.shared_prefix_tokens >= 0 && size_t(r.shared_prefix_tokens) <= r.ids.size(), "invalid cache prefix");
     Check(r.lookup>=0 && r.lookup<kLookupRows && r.lookup_min>=1 && r.lookup_min<=32,
           "lookup must be in [0,7] and lookup_min in [1,32]");
-    Check(!r.phases.think_moe_top_k, "unsupported request option");
+    if (const auto error=r.phases.Error(kVocab,kMaxRouteK); !error.empty())
+      throw ffi::Failure(CRUCIBLE_E_REFUSED,error);
+    Check(r.phases.think_moe_end<=int64_t(r.ids.size()), "think_moe_end exceeds prompt length");
     Check(!r.ablate || model_.AblateRequestMode(), "ablate needs an engine started with CRUCIBLE_ABLATE_MODE=request");
     Check(r.top_logprobs >= 0 && r.top_logprobs <= kMaxTopLogprobs, "invalid logprob count");
     if (r.top_logprobs > 0) {
@@ -454,8 +456,6 @@ class NemoSession final : public ffi::SessionBackend {
     sampling::Options o{r.temperature,r.top_k,r.top_p,r.min_p,r.seed,r.presence_penalty,
                         r.frequency_penalty,r.repetition_penalty,r.penalty_prompt};
     Check(o.Error(kVocab).empty() && o.penalty_prompt <= int(r.ids.size()), "invalid sampling parameters");
-    if (r.phases.output_sampling) Check(r.phases.output_sampling->Error(kVocab).empty(), "invalid output sampling");
-    if (r.phases.tool_sampling) Check(r.phases.tool_sampling->Error(kVocab).empty(), "invalid tool sampling");
     std::shared_ptr<Constraint> grammar;
     if (r.constraint) {
       if (!constraints_)
@@ -486,6 +486,9 @@ class NemoSession final : public ffi::SessionBackend {
     }
     ffi::OpenRequest eff = r;
     if (eff.ablate) eff.tenant = crucible::AblatedTenant(eff.tenant);
+    // A decoded tail can contain both widths. Token IDs alone do not locate
+    // that boundary. Bypass isolates GDP snapshots, live slots and spill too.
+    if (RouteFor(r.phases,sampling::Phase::Thinking).top_k!=kTop) eff.cache_control="bypass";
     std::vector<ImageSpanDesc> img_spans;
     StateTenant pool_tenant = eff.tenant;
     size_t paged_match = 0;
@@ -701,6 +704,10 @@ class NemoSession final : public ffi::SessionBackend {
     const auto info = Info();
     return (has_decoders || HasActiveDecoder(id)) ? info.pass_rows : info.full_pass_rows;
   }
+  static MoeRoute RouteFor(const sampling::Phases& phases, sampling::Phase phase) {
+    const int k=phases.RouteK(phase,kTop,kTop);
+    return {k,k!=kTop && phases.RouteAlpha(phase,false)};
+  }
   void PrefillOne(Slot& s, Events& out, int chunk_rows) {
     auto start = Clock::now();
     model_.Select(s.index);
@@ -717,7 +724,14 @@ class NemoSession final : public ffi::SessionBackend {
         if (s.cursor<prefix && prefix<end) PrefillTo(s,prompt,prefix,false);
       }
     }
-    PrefillTo(s,prompt,end,final);
+    const auto& phases=s.request.phases;
+    const auto thinking=RouteFor(phases,sampling::Phase::Thinking);
+    // The closing delimiter is the first row of the native pass.
+    if (thinking.top_k!=kTop && (s.phase.phase==sampling::Phase::Thinking || s.cursor<phases.think_moe_end)) {
+      const int stop=phases.think_moe_end<0 ? end : std::min(end,phases.think_moe_end);
+      model_.WithRoutes({&thinking,1},[&] { PrefillTo(s,prompt,stop,final && stop==end); });
+      if (stop<end) PrefillTo(s,prompt,end,final);
+    } else PrefillTo(s,prompt,end,final);
     if (final && s.cache.live && s.request.max_tokens>1) model_.SavePrompt();
     if (final && s.request.max_tokens) Emit(s,out,0);
     s.progress.prefill_seconds += Seconds(start);
@@ -946,10 +960,14 @@ class NemoSession final : public ffi::SessionBackend {
       for (size_t i=0;i<ids.size();++i) {
         const auto& s = *batch[i];
         const int remaining = s.request.max_tokens-int(s.progress.completion_tokens);
-        const int depth = verify ? std::min({s.request.spec,remaining-1,slots_.size()==1 ? kTreeDepth : 3}) : 0;
-        if (verify && s.lookup) matches[i]=s.lookup->Draft(std::min({limit,s.request.lookup,remaining-1}));
+        const auto route=RouteFor(s.request.phases,s.phase.phase);
+        // Neither an MTP tree nor a lookup window may consume a proposed close
+        // under the thinking route. Keep teacher forcing for the first native step.
+        const bool speculate=verify && route.top_k==kTop;
+        const int depth = speculate ? std::min({s.request.spec,remaining-1,slots_.size()==1 ? kTreeDepth : 3}) : 0;
+        if (speculate && s.lookup) matches[i]=s.lookup->Draft(std::min({limit,s.request.lookup,remaining-1}));
         rows[i] = {s.index,s.last,s.cursor,matches[i].empty() ? depth : 0,
-                   draft_ && (s.request.spec || s.cache.live),matches[i]};
+                   draft_ && (s.request.spec || s.cache.live),matches[i],route};
       }
       model_.DecodeBatch(std::span(rows).first(ids.size()),[&](int i, int offset, std::span<const int> input, TreeFork fork) {
         return Accept(*batch[i],events[i],offset,input,fork, paged_ ? &committed[i] : nullptr);

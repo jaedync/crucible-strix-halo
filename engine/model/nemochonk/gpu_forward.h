@@ -244,6 +244,54 @@ inline k::GdpState State(uint8_t* base, int layer, bool snapshot) {
   return {matrix,matrix+(snapshot ? kLookupRows : 1)*k::kGdpMatrix};
 }
 
+// Only W1 broadcasts its input across ranks. Keep the stock grouped and
+// fused kernels specialized for ten, including their merge-mask limits.
+__global__ void GroupDynamicInput(const float* x,uint16_t* dst,const int* perm,int slots,int top_k) {
+  constexpr int vectors=kLatent/8;
+  const int i=blockIdx.x*256+threadIdx.x,r=i/vectors,col=i%vectors;
+  if (r<slots) reinterpret_cast<U32x4*>(dst)[col*slots+r]=
+      k::linear::Prepared(x+(perm[r]/top_k)*kLatent+col*8);
+}
+
+inline void PanelExperts(Scratch* a,k::ExpertTable table,const int* ids,float* down,float* mid,
+                         float* out,int slots,int top_k) {
+  HIP_OK((k::GroupRoutes<false,128>(ids,slots,a->tiles,a->perm,a->ordinal,nullptr)));
+  // The first panel rounds the activation and packs it for W2. Its
+  // destination can reuse the larger FP32 decode/verification buffer.
+  auto* packed=reinterpret_cast<uint16_t*>(mid);
+  const int bound=k::TileBound<128>(slots);
+  // W2 first writes out after W1 has finished reading the grouped rows.
+  auto* grouped_x=reinterpret_cast<uint16_t*>(out);
+  const int blocks=(slots*(kLatent/8)+255)/256;
+  if (top_k==kTop) k::linear::GroupInput<<<blocks,256>>>(down,grouped_x,a->perm,slots);
+  else GroupDynamicInput<<<blocks,256>>>(down,grouped_x,a->perm,slots,top_k);
+  HIP_OK(hipGetLastError());
+  k::linear::PackedW1<true><<<dim3(kInner/128,bound),128>>>(table,a->tiles,grouped_x,packed,a->activation,slots);
+  HIP_OK(hipGetLastError());
+  k::linear::PackedW2<true><<<dim3(kLatent/64,bound),128>>>(table,a->tiles,a->perm,packed,out,slots);
+  HIP_OK(hipGetLastError());
+}
+
+template<int Cols,bool Packed>
+__global__ void __launch_bounds__(k::linear::kNemoThreads) DynamicW1(
+    k::ExpertTable table,const int* ids,const float* down,float* mid,int top_k) {
+  const int slot=blockIdx.y, zero=0;
+  k::linear::ExpertRows<k::linear::kCold,kLatent,kInner,false,1,false,Cols,Packed>(
+      table,ids[slot],&zero,down+(slot/top_k)*kLatent,mid+slot*kInner,true);
+}
+
+template<int Cols,bool Packed>
+inline void DynamicDecode(k::ExpertTable table,const int* ids,float* down,float* mid,float* out,int slots,int top_k) {
+  namespace l=k::linear;
+  constexpr int tile=l::kWaves*Cols;
+  DynamicW1<Cols,Packed><<<dim3(kInner/tile,slots),l::kNemoThreads>>>(table,ids,down,mid,top_k);
+  HIP_OK(hipGetLastError());
+  HIP_OK(k::PrepareInput(mid,mid,slots*kInner,true,nullptr));
+  l::ExpertKernel<l::kCold,kInner,kLatent,true,false,true,Cols,Packed>
+      <<<dim3(kLatent/tile,slots),l::kNemoThreads>>>(table,ids,mid,out,false);
+  HIP_OK(hipGetLastError());
+}
+
 inline void Experts(Scratch* a, k::ExpertTable table, const int* ids, float* down, float* mid,
                     float* out, int m, bool exact, bool prefill, bool batched=false) {
   const int slots = m*kTop;
@@ -257,22 +305,7 @@ inline void Experts(Scratch* a, k::ExpertTable table, const int* ids, float* dow
     HIP_OK(project(table,a->tiles,a->perm,slots,mid,out,true,false,nullptr));
     return;
   }
-  if (grouped) {
-    HIP_OK((k::GroupRoutes<false,128>(ids,slots,a->tiles,a->perm,a->ordinal,nullptr)));
-    // The first panel rounds the activation and packs it for W2. Its
-    // destination can reuse the larger FP32 decode/verification buffer.
-    auto* packed=reinterpret_cast<uint16_t*>(mid);
-    const int bound=k::TileBound<128>(slots);
-    // W2 first writes out after W1 has finished reading the grouped rows.
-    auto* grouped_x=reinterpret_cast<uint16_t*>(out);
-    k::linear::GroupInput<<<(slots*(kLatent/8)+255)/256,256>>>(down,grouped_x,a->perm,slots);
-    HIP_OK(hipGetLastError());
-    k::linear::PackedW1<true><<<dim3(kInner/128,bound),128>>>(table,a->tiles,grouped_x,packed,a->activation,slots);
-    HIP_OK(hipGetLastError());
-    k::linear::PackedW2<true><<<dim3(kLatent/64,bound),128>>>(table,a->tiles,a->perm,packed,out,slots);
-    HIP_OK(hipGetLastError());
-    return;
-  }
+  if (grouped) return PanelExperts(a,table,ids,down,mid,out,slots,kTop);
   auto project=exact ? k::ExpertDecode<true> : k::ExpertDecode<true,2,true>;
   HIP_OK(project(table,ids,m,down,mid,false,true,nullptr));
   HIP_OK(k::PrepareInput(mid,mid,slots*kInner,true,nullptr));

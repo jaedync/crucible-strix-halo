@@ -1,5 +1,6 @@
 #pragma once
 
+#include "../../layers/moe_routing_config.h"
 #include <cstdint>
 #include <stdexcept>
 #include <string>
@@ -13,6 +14,12 @@ inline constexpr std::string_view kPattern =
 inline constexpr int kWidth = 3072, kVocab = 262144, kNemoContext = 1 << 20;
 inline constexpr int kDenseWidth = 4*kWidth, kVisionInner = 3*2048;
 inline constexpr int kExperts = 512, kTop = 10, kLatent = 768, kInner = 4096;
+inline constexpr int kMaxRouteK = std::min(kMaxRuntimeMoeTopK,kExperts);
+struct MoeRoute {
+  int top_k = kTop;
+  bool alpha_norm = false;
+  bool operator==(const MoeRoute&) const = default;
+};
 inline constexpr int kMaxSlots = 16;
 inline constexpr int kGdp = 32, kDsa = 8, kMoe = 28, kExactChunk = 256;
 inline constexpr int kPromptRows = 4096;

@@ -60,7 +60,7 @@ struct Workspace {
   float temp[kChunk*kWidth], iq[kChunk*512], ik[kChunk*128], iw[kChunk*4];
   float mid[kChunk*kDenseWidth], routing[kChunk*kExperts], down[kChunk*kLatent];
   float mixture[kChunk*kLatent], routed[kChunk*kWidth];
-  float expert_mid[kTop*kInner], expert_out[kTop*kLatent];
+  float expert_mid[kMaxRouteK*kInner], expert_out[kMaxRouteK*kLatent];
 #endif
   float weights[kChunk*kTop];
   int indices[kChunk*kTop];
@@ -815,7 +815,32 @@ class Network final : public Model {
   int LogitRows() const { return logit_rows_; }
  private:
 #ifdef __HIPCC__
-  bool FuseDecode(int m) const { return !exact_ && !prefill_ && m<=gpu::kFusedRows; }
+  bool FuseDecode(int m) const { return !exact_ && !prefill_ && m<=gpu::kFusedRows && !Routed(); }
+  // Keep the existing workspace. FP32 W1 fits half as many routes as the
+  // BF16 panels. Split only expert work, never attention or recurrent state.
+  void RoutedMixture(const ExpertWeights& w,int m) {
+    const bool panel=!exact_ && prefill_;
+    constexpr int slots=sizeof(Workspace::expert_mid)/sizeof(float)/kInner;
+    static_assert(slots>=kMaxRouteK && 2*slots==kChunk*kTop);
+    const int capacity=panel ? 2*slots : slots;
+    for (int first=0;first<m;) {
+      const auto route=RouteAt(first);
+      const int k=route.top_k;
+      const int rows=RouteRows(first,m-first,capacity);
+      float* down=a_->down+first*kLatent;
+      Ops::Route(a_->indices,a_->weights,a_->routing+first*kExperts,w.bias,rows,route);
+      HIP_OK(hipGetLastError());
+      HIP_OK(kernels::PrepareInput(down,down,rows*kLatent,true,nullptr));
+      auto* out=a_->gpu.expert_out;
+      if (panel) gpu::PanelExperts(&a_->gpu,w.table,a_->indices,down,a_->expert_mid,out,rows*k,k);
+      else if (exact_) gpu::DynamicDecode<1,false>(w.table,a_->indices,down,a_->expert_mid,out,rows*k,k);
+      else gpu::DynamicDecode<2,true>(w.table,a_->indices,down,a_->expert_mid,out,rows*k,k);
+      Ops::Mix(a_->mixture+first*kLatent,out,a_->weights,kLatent,rows,k);
+      first+=rows;
+    }
+    Norm(a_->mixture,a_->mixture,w.norm,m,kLatent);
+  }
+
   void MaterializeLive(SlotState& s) {
     if (s.gdp_map.Canonical()) return;
     gpu::Materialize(s.live.Data(), s.saved.Data(), s.gdp_map);
@@ -1194,21 +1219,28 @@ class Network final : public Model {
     }
     auto table = w.table;
 #ifdef __HIPCC__
-    if (exact_) Ops::Route(a_->indices,a_->weights,a_->routing,w.bias,m);
-    else gpu::RouteAndPrepare(a_->indices,a_->weights,a_->routing,w.bias,a_->down,m);
-    gpu::Experts(&a_->gpu,table,a_->indices,a_->down,a_->expert_mid,a_->gpu.expert_out,m,exact_,prefill_,pass_!=nullptr);
-    if (exact_) Ops::Mix(a_->mixture,a_->gpu.expert_out,a_->weights,kLatent,m);
-    else gpu::MixAndNormalize(a_->mixture,a_->gpu.expert_out,a_->weights,w.norm,m);
+    if (!draft && Routed()) RoutedMixture(w,m);
+    else {
+      if (exact_) Ops::Route(a_->indices,a_->weights,a_->routing,w.bias,m);
+      else gpu::RouteAndPrepare(a_->indices,a_->weights,a_->routing,w.bias,a_->down,m);
+      gpu::Experts(&a_->gpu,table,a_->indices,a_->down,a_->expert_mid,a_->gpu.expert_out,m,exact_,prefill_,pass_!=nullptr);
+      if (exact_) {
+        Ops::Mix(a_->mixture,a_->gpu.expert_out,a_->weights,kLatent,m);
+        Norm(a_->mixture,a_->mixture,w.norm,m,kLatent);
+      } else gpu::MixAndNormalize(a_->mixture,a_->gpu.expert_out,a_->weights,w.norm,m);
+    }
 #else
     for (int i=0;i<m;++i) {
-      Ops::Route(a_->indices,a_->weights,a_->routing+i*kExperts,w.bias);
-      Experts(a_->expert_mid,a_->down+i*kLatent,table,table+kExperts,a_->indices,kTop,kInner,kLatent,true);
-      Ops::Activate(a_->expert_mid,kTop*kInner,true);
-      Experts(a_->expert_out,a_->expert_mid,table+2*kExperts,table+3*kExperts,a_->indices,kTop,kLatent,kInner,false);
-      Ops::Mix(a_->mixture+i*kLatent,a_->expert_out,a_->weights,kLatent);
+      const auto route=draft ? MoeRoute{} : RouteAt(i);
+      const int k=route.top_k;
+      Ops::Route(a_->indices,a_->weights,a_->routing+i*kExperts,w.bias,1,route);
+      Experts(a_->expert_mid,a_->down+i*kLatent,table,table+kExperts,a_->indices,k,kInner,kLatent,true);
+      Ops::Activate(a_->expert_mid,k*kInner,true);
+      Experts(a_->expert_out,a_->expert_mid,table+2*kExperts,table+3*kExperts,a_->indices,k,kLatent,kInner,false);
+      Ops::Mix(a_->mixture+i*kLatent,a_->expert_out,a_->weights,kLatent,1,k);
     }
+    Norm(a_->mixture,a_->mixture,w.norm,m,kLatent);
 #endif
-    if (exact_) Norm(a_->mixture,a_->mixture,w.norm,m,kLatent);
     Bf(a_->routed,a_->mixture,w.up,m,kWidth,kLatent);
     Dense(w.shared,m);
     // Target wide writes add the branches in FP32. The draft has no wide writer.
