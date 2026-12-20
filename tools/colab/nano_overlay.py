@@ -126,14 +126,18 @@ def routed(x, ids, w1, w2):
         mid = F.grouped_mm(grouped, w1.mT, offs=ends)
         result = F.grouped_mm(relu2(mid), w2.mT, offs=ends)
     else:
-        # SM120 lacks PyTorch's SM90 grouped kernel. Pad within each expert.
-        offsets = counts.cumsum(0) - counts
-        expert = ids.flatten()[order]
-        rank = torch.arange(len(order), device=x.device) - offsets[expert]
-        padded = x.new_zeros(len(w1), int(counts.max()), x.size(1))
-        padded[expert, rank] = grouped
-        mid = torch.bmm(padded, w1.mT)
-        result = torch.bmm(relu2(mid), w2.mT)[expert, rank]
+        # Non-SM90 GPUs (A100, L4, RTX PRO 6000) slice active experts directly so
+        # retained activation memory stays O(N * top_k) instead of O(E * max_count).
+        chunks = []
+        offset = 0
+        for e, count in enumerate(counts.tolist()):
+            if not count:
+                continue
+            end = offset + count
+            mid = F.linear(grouped[offset:end], w1[e])
+            chunks.append(F.linear(relu2(mid), w2[e]))
+            offset = end
+        result = torch.cat(chunks, dim=0) if chunks else grouped.new_empty(0, w2.size(1))
     return result[order.argsort()].reshape(*ids.shape, -1)
 
 

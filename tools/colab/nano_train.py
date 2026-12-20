@@ -117,7 +117,7 @@ def train(args, config):
             "cursor": cursor,
         }
         atomic(path, lambda tmp: torch.save(state, tmp))
-        print(cursor, round(tokens / (time.monotonic() - start), 1), "completion tok/s", flush=True)
+        print(cursor, round(tokens / max(time.monotonic() - start, 1e-6), 1), "completion tok/s", flush=True)
 
     while cursor["shard"] < manifest["shards"] and (not args.steps or cursor["step"] < args.steps):
         with safe_open(shard(args.run, cursor["shard"]), framework="pt") as file:

@@ -304,7 +304,7 @@ def generate_traces(args):
             path.name,
             progress["tokens"],
             "completion tokens",
-            round((progress["tokens"] - before) / (time.monotonic() - start), 1),
+            round((progress["tokens"] - before) / max(time.monotonic() - start, 1e-6), 1),
             "tok/s",
             flush=True,
         )

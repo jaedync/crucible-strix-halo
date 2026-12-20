@@ -440,3 +440,34 @@ def test_resume_after_first_shard_write(tiny, monkeypatch):
             run(tiny, base, *args)
     result = run(tiny, base, *args)
     assert (result["shards"], result["samples"], result["tokens"]) == (1, 1, 7)
+
+
+def test_routed_non_sm90_memory_bounded_under_skew(monkeypatch):
+    import nano_overlay as overlay
+    import torch
+
+    monkeypatch.setattr(overlay, "use_grouped", lambda _: False)
+    experts, rows, top_k, latent, hidden = 64, 32, 2, 16, 128
+    # Skew all rows onto experts 0 and 1 so 62 experts are empty (max_count == 32).
+    ids = torch.tensor([[0, 1]] * rows, dtype=torch.long)
+    x = torch.randn(rows, latent, dtype=torch.bfloat16, requires_grad=True)
+    w1 = torch.randn(experts, hidden, latent, dtype=torch.bfloat16)
+    w2 = torch.randn(experts, latent, hidden, dtype=torch.bfloat16)
+
+    saved = {}
+
+    def pack(t):
+        if t.data_ptr() not in (w1.data_ptr(), w2.data_ptr()):
+            saved.setdefault(id(t), t.numel() * t.element_size())
+        return t
+
+    with torch.autograd.graph.saved_tensors_hooks(pack, lambda t: t):
+        out = overlay.routed(x, ids, w1, w2)
+        out.square().sum().backward()
+
+    # Old padded [64, 32, 128] would save > 2 MiB; active-only stays ~160 KiB.
+    assert sum(saved.values()) < 512 * 1024
+    # Exact parity against direct per-expert reference.
+    ref0 = torch.nn.functional.linear(overlay.relu2(torch.nn.functional.linear(x, w1[0])), w2[0])
+    ref1 = torch.nn.functional.linear(overlay.relu2(torch.nn.functional.linear(x, w1[1])), w2[1])
+    torch.testing.assert_close(out, torch.stack([ref0, ref1], dim=1))
