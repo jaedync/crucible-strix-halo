@@ -29,6 +29,8 @@ class FakeRunner:
     def __init__(self, fail=()):
         self.calls = []
         self.spawned = []
+        self.execed = []
+        self.exec_rc = 0
         self.terminated = []
         self.fail = set(fail)  # names: "download", "make", "pip", "venv"
         self.gfx = "gfx1151"
@@ -111,6 +113,12 @@ class FakeRunner:
         if not self.server_dies:
             self.live.add(proc.pid)
         return proc
+
+    def exec(self, argv, env=None):
+        argv = [str(a) for a in argv]
+        self.calls.append(argv)
+        self.execed.append({"argv": argv, "env": dict(env or {})})
+        return self.exec_rc
 
     def alive(self, pid):
         return pid in self.live
