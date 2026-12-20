@@ -71,7 +71,14 @@ pub fn strict_end(text: &str, pos: usize, definitions: &Definitions, b: &mut Wor
         }
         let key_start = index + ARG_KEY.len();
         let Some(key_end) = text[key_start..].find(ARG_KEY_END).map(|i| key_start + i) else {
-            return Ok(if text[key_start..].contains('<') { Scan::Off } else { Scan::Open });
+            // Match against declared property keys directly so keys containing `<` stay Open until `</arg_key>`.
+            let rem = &text[key_start..];
+            let partial = properties.as_dict().is_some_and(|p| {
+                p.keys().any(|k| {
+                    k.starts_with(rem) || rem.strip_prefix(k.as_str()).is_some_and(|tail| ARG_KEY_END.starts_with(tail))
+                })
+            });
+            return Ok(if partial { Scan::Open } else { Scan::Off });
         };
         let key = &text[key_start..key_end];
         let value = key_end + ARG_KEY_END.len();
