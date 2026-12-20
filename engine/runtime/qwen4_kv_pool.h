@@ -22,6 +22,7 @@
 #include <optional>
 #include <span>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -114,6 +115,7 @@ class QsaUnifiedKvController {
     uint64_t request_id = 0;
     uint64_t slot_generation = 0;
     uint64_t pool_seq_id = 0;
+    uint64_t bound_generation = 0;
     uint64_t admit_order = 0;
     StateTenant pool_tenant{};
     std::string cache_control = "auto";
@@ -317,13 +319,13 @@ class QsaUnifiedKvController {
     entry.matched_ckpt_id = best_ckpt_id;
 
     try {
-      slab_.BindSlotPages(slot, PageSpan(next_seq_id), /*attach_overflow=*/true);
+      PrepareSlotForDecode(slot);
       if (matched_tokens > 0 && best_ckpt_id != 0) {
         slab_.RestoreRecurrentCheckpoint(slot, ckpt_store_.at(best_ckpt_id).data.data());
       }
     } catch (...) {
       // The caller takes ownership only after OpenRequest returns. Keep the verified
-      // prefix, but drop this lease and its uninitialized private pages.
+      // prefix, but drop this lease and its uninitialized private pages and binding.
       entry = SlotEntry{};
       kv_pool_->ReleaseSequence(next_seq_id, /*keep_in_cache=*/true);
       ReclaimEvictedCheckpoints();
@@ -364,7 +366,7 @@ class QsaUnifiedKvController {
     const size_t done_blocks = entry.written_tokens / kKvPageTokens;
     if (done_blocks == 0) return;
     if (kv_pool_->CanonicalizeCompletedBlocks(entry.pool_seq_id, done_blocks) > 0) {
-      slab_.BindSlotPages(slot, PageSpan(entry.pool_seq_id), /*attach_overflow=*/true);
+      PrepareSlotForDecode(slot);
     }
   }
 
@@ -385,11 +387,11 @@ class QsaUnifiedKvController {
     }
   }
 
-  // Rebinds a slot's device page table with its dedicated overflow page attached before decode/verify.
+  // All active bindings include the slot's fixed overflow page. Release and
+  // preemption detach it and reset the generation, even on slot reuse.
   void PrepareSlotForDecode(int slot) {
-    const auto& entry = slots_.at(size_t(slot));
-    if (!entry.active) return;
-    slab_.BindSlotPages(slot, PageSpan(entry.pool_seq_id), /*attach_overflow=*/true);
+    auto& entry = slots_.at(size_t(slot));
+    if (entry.active) BindIfChanged(slot, entry, kv_pool_->GetPageTableView(entry.pool_seq_id));
   }
 
   // Commits newly accepted decode/verify tokens on `slot`. Promotes rows from the dedicated overflow
@@ -483,15 +485,15 @@ class QsaUnifiedKvController {
       slab_.CopyPageRows(gr.cow_copy->dst_page_id, 0, gr.cow_copy->src_page_id, 0,
                          static_cast<int>(gr.cow_copy->partial_len));
     }
-    const auto pages_after = PageSpan(entry.pool_seq_id);
-    if (overflow_rows > 0 && !pages_after.empty()) {
-      slab_.CopyFromOverflow(pages_after.back(), slot, overflow_rows);
+    const auto pages_after = kv_pool_->GetPageTableView(entry.pool_seq_id);
+    if (overflow_rows > 0 && pages_after.num_pages > 0) {
+      slab_.CopyFromOverflow(pages_after.page_ids[pages_after.num_pages - 1], slot, overflow_rows);
     }
 
     entry.token_count += committed_tokens.size();
     entry.written_tokens = entry.token_count;
     entry.generated_tokens += committed_tokens.size();
-    slab_.BindSlotPages(slot, pages_after, /*attach_overflow=*/true);
+    BindIfChanged(slot, entry, pages_after);
     TouchHighUsageIfNeeded();
     return out;
   }
@@ -513,8 +515,8 @@ class QsaUnifiedKvController {
     }
     kv_pool_->ReleaseSequence(entry.pool_seq_id, keep_in_cache && entry.cache_control != "bypass");
     ReclaimEvictedCheckpoints();
-    slab_.BindSlotPages(slot, {}, /*attach_overflow=*/false);
     entry = SlotEntry{};
+    slab_.BindSlotPages(slot, {}, /*attach_overflow=*/false);
     pressure_ceiling_ = false;
     EnqueueProvenWriteThroughs();
     MaybeContractSegments();
@@ -730,9 +732,13 @@ class QsaUnifiedKvController {
     return PoolClock{now_s, day_id, thermal_.CachedCelsius()};
   }
 
-  std::span<const int32_t> PageSpan(uint64_t seq_id) const {
-    const auto v = kv_pool_->GetPageTableView(seq_id);
-    return {v.page_ids, size_t(std::max(0, v.num_pages))};
+  void BindIfChanged(int slot, SlotEntry& entry, PageTableView view) {
+    if (view.mapping_generation == 0) throw std::logic_error("active QSA slot has no page table");
+    if (entry.bound_generation == view.mapping_generation) return;
+    // A failed upload can leave a partial table. Retry even if the caller rolls back.
+    entry.bound_generation = 0;
+    slab_.BindSlotPages(slot, {view.page_ids, size_t(view.num_pages)}, /*attach_overflow=*/true);
+    entry.bound_generation = view.mapping_generation;
   }
 
   QsaPausedSlot PauseSlotLifoInternal(int victim_slot) {
@@ -744,8 +750,8 @@ class QsaUnifiedKvController {
     kv_pool_->ReleaseSequence(victim.pool_seq_id, /*keep_in_cache=*/victim.cache_control != "bypass");
     kv_pool_->RecordPreemption();
     ReclaimEvictedCheckpoints();
-    slab_.BindSlotPages(victim_slot, {}, /*attach_overflow=*/false);
     victim = SlotEntry{};
+    slab_.BindSlotPages(victim_slot, {}, /*attach_overflow=*/false);
     return info;
   }
 
@@ -966,7 +972,7 @@ class QsaUnifiedKvController {
       for (uint64_t seq_id : sr.remapped_seq_ids) {
         for (size_t i = 0; i < slots_.size(); ++i) {
           if (slots_[i].active && slots_[i].pool_seq_id == seq_id) {
-            slab_.BindSlotPages(static_cast<int>(i), PageSpan(seq_id), /*attach_overflow=*/true);
+            PrepareSlotForDecode(static_cast<int>(i));
             break;
           }
         }
