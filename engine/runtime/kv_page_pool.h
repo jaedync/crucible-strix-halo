@@ -1111,61 +1111,52 @@ class KvPagePool {
     out_page_id = kInvalidPageId;
     if (already_present) *already_present = false;
     if (full_prefix_tokens.empty() || (full_prefix_tokens.size() % kKvPageTokens) != 0) return false;
-    const size_t total_blocks = full_prefix_tokens.size() / kKvPageTokens;
-    BlockDigest parent_hash{};
-    uint32_t parent_node = kInvalidTreeNode;
-    for (size_t b = 0; b + 1 < total_blocks; ++b) {
-      const size_t start = b * kKvPageTokens;
-      const auto blk = full_prefix_tokens.subspan(start, kKvPageTokens);
-      const BlockDigest img_d = ComputeBlockImageDigest(images, start, kKvPageTokens);
-      const BlockDigest blk_h = ComputePrefixBlockHash(tenant, parent_hash, blk, img_d);
-      const auto it = hash_index_.find(PageKey{tenant, blk_h, img_d});
-      if (it == hash_index_.end()) return false;
-      const TreeNode& node = nodes_[it->second];
-      if (!node.alive || node.parent != parent_node ||
-          !std::equal(node.tokens.begin(), node.tokens.end(), blk.begin())) {
-        return false;
-      }
-      parent_hash = blk_h;
-      parent_node = it->second;
-    }
+    const size_t start = full_prefix_tokens.size() - kKvPageTokens;
+    const auto plan = PlanPrefix(tenant, full_prefix_tokens.first(start), images);
+    if (plan.matched_nodes.size() != start / kKvPageTokens) return false;
+    uint32_t parent = plan.matched_nodes.empty() ? kInvalidTreeNode : plan.matched_nodes.back();
+    const BlockDigest hash = plan.matched_hashes.empty() ? BlockDigest{} : plan.matched_hashes.back();
+    const auto block = full_prefix_tokens.last(kKvPageTokens);
+    const auto image = ComputeBlockImageDigest(images, start, kKvPageTokens);
+    const PageKey key{tenant, ComputePrefixBlockHash(tenant, hash, block, image), image};
+    return ReloadColdPageAfter(parent, key, block, clock, out_page_id, already_present);
+  }
 
-    const size_t last_start = (total_blocks - 1) * kKvPageTokens;
-    const auto last_blk = full_prefix_tokens.subspan(last_start, kKvPageTokens);
-    const BlockDigest last_img = ComputeBlockImageDigest(images, last_start, kKvPageTokens);
-    const BlockDigest last_hash = ComputePrefixBlockHash(tenant, parent_hash, last_blk, last_img);
-    const PageKey key{tenant, last_hash, last_img};
+  // Start at the last node matched by PlanPrefix (or kInvalidTreeNode for an empty prefix).
+  // Advance only on success, including when another reload already inserted the page.
+  bool ReloadColdPageAfter(uint32_t& parent, const PageKey& key, std::span<const int32_t> block,
+                           PoolClock clock, int32_t& out_page_id, bool* already_present = nullptr) {
+    out_page_id = kInvalidPageId;
+    if (already_present) *already_present = false;
+    if (block.size() != kKvPageTokens) return false;
+
+    // Node slots can be recycled. Verify the spill key against the live parent before allocating.
+    BlockDigest parent_hash{};
+    if (parent != kInvalidTreeNode) {
+      if (parent >= nodes_.size() || !nodes_[parent].alive || nodes_[parent].key.tenant != key.tenant) return false;
+      parent_hash = nodes_[parent].key.prefix_block_hash;
+    }
+    if (ComputePrefixBlockHash(key.tenant, parent_hash, block, key.image_digest) != key.prefix_block_hash) return false;
     if (const auto it = hash_index_.find(key); it != hash_index_.end()) {
       const TreeNode& existing = nodes_[it->second];
-      if (existing.alive && existing.parent == parent_node &&
-          std::equal(existing.tokens.begin(), existing.tokens.end(), last_blk.begin())) {
-        out_page_id = existing.page_id;
-        if (already_present) *already_present = true;
-        return true;
-      }
-      return false;
+      if (!existing.alive || existing.parent != parent ||
+          !std::equal(existing.tokens.begin(), existing.tokens.end(), block.begin())) return false;
+      parent = it->second;
+      out_page_id = existing.page_id;
+      if (already_present) *already_present = true;
+      return true;
     }
 
-    // Never evict an ancestor of this reload while allocating the destination page.
-    std::vector<uint32_t> pinned_ancestors;
-    for (uint32_t cur = parent_node; cur != kInvalidTreeNode; cur = nodes_[cur].parent) {
-      PinTreeNodeActive(cur, /*promote=*/false);
-      pinned_ancestors.push_back(cur);
-    }
-    const std::vector<int32_t> fresh = AllocateUrgentPages(1, clock);
-    if (fresh.empty()) {
-      for (uint32_t nid : pinned_ancestors) {
-        ReleaseActivePage(nodes_[nid].page_id, /*keep_in_cache=*/true);
-      }
-      return false;
-    }
-    const int32_t pid = fresh[0];
-    AttachFullPageToTree(pid, tenant, parent_node, last_hash, last_img, last_blk);
-    ReleaseActivePage(pid, /*keep_in_cache=*/true);
-    for (uint32_t nid : pinned_ancestors) {
-      ReleaseActivePage(nodes_[nid].page_id, /*keep_in_cache=*/true);
-    }
-    out_page_id = pid;
+    // Only cold leaves can be evicted. Pinning the parent protects the entire ancestor chain.
+    const bool pin_parent = parent != kInvalidTreeNode && AllocatableFreePages() == 0;
+    if (pin_parent) PinTreeNodeActive(parent, /*promote=*/false);
+    const auto fresh = AllocateUrgentPages(1, clock);
+    if (pin_parent) ReleaseActivePage(nodes_[parent].page_id, /*keep_in_cache=*/true);
+    if (fresh.empty()) return false;
+
+    out_page_id = fresh.front();
+    parent = AttachFullPageToTree(out_page_id, key.tenant, parent, key.prefix_block_hash, key.image_digest, block);
+    ReleaseActivePage(out_page_id, /*keep_in_cache=*/true);
     return true;
   }
 

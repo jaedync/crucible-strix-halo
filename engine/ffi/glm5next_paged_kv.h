@@ -1302,6 +1302,7 @@ class Glm5NextPagedKvManager {
     if (!spill_store_ || tokens.size() < kKvPageTokens) return;
     const size_t full_blocks = tokens.size() / kKvPageTokens;
     const PrefixPlan plan = kv_pool_->PlanPrefix(tenant, tokens, imgs);
+    uint32_t parent_node = plan.matched_nodes.empty() ? kInvalidTreeNode : plan.matched_nodes.back();
     BlockDigest parent_hash = plan.matched_hashes.empty() ? BlockDigest{} : plan.matched_hashes.back();
     std::vector<uint8_t> page_buf(geom_.page_payload_bytes);
     const PoolClock clk = NowClock();
@@ -1320,7 +1321,7 @@ class Glm5NextPagedKvManager {
       if (!spill_store_->TryReloadPage(key, page_buf.data(), page_buf.size())) break;
       int32_t pid = kInvalidPageId;
       bool already = false;
-      if (!kv_pool_->ReloadColdPage(tenant, tokens.first((b + 1) * kKvPageTokens), imgs, clk, pid, &already)) break;
+      if (!kv_pool_->ReloadColdPageAfter(parent_node, key, blk, clk, pid, &already)) break;
       if (!already) storage_.RestoreKvPage(pid, page_buf.data());
       std::vector<uint8_t> kda_buf;
       if (spill_store_->TryReloadGdpCheckpoint(key, kda_buf, geom_.kda_checkpoint_bytes)) {
