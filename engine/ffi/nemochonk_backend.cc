@@ -1,3 +1,5 @@
+// The standalone plugin uses only the templated EXL3 operations, not the engine's shared grids.
+#define MODULAR_SKIP_SHARED_GLOBALS 1
 #include "nemochonk_backend.h"
 #include "../model/nemochonk/forward.h"
 

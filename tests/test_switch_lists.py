@@ -51,6 +51,13 @@ class SwitchListTests(unittest.TestCase):
             self.assertEqual(sorted(others), sorted(set(reg.external()) - {'HOME'} | RUNTIME_ONLY))
         self.assertEqual(set(g.RUNTIME_KNOBS), set(bgr.RUNTIME_KNOBS))
 
+    def test_nano_trunk_directory_stays_private(self):
+        name = 'CRUCIBLE_NEMO_TRUNK'
+        for module in (g, bgr):
+            self.assertEqual(module.runtime_environment({name: '/model/sidecar'})[name], 'set')
+            self.assertIsNone(module.runtime_environment({})[name])
+        self.assertNotIn(name, g.CACHE_PUBLIC_KNOBS)
+
     def test_every_path_switch_is_recorded(self):
         # A gate with a numerics, exact-speed, layout or profile switch set must not pass as a default-path gate.
         paths = {s.name for s in self.switches if s.kind in ('numerics', 'exact-speed', 'layout', 'profile')}

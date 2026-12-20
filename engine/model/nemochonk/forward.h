@@ -378,6 +378,9 @@ class Network final : public Model {
     if (!ablation_active_) key += "none";
     else key += std::string(ablate_request_mode_ ? "req:" : "proc:") + ablation_sha256_;
     if (!exact_ && !NeedsRebase()) key += "|reply=decode";
+#ifdef __HIPCC__
+    if (!w_.TrunkDigest().empty()) key += "|trunk=front-v1:" + w_.TrunkDigest();
+#endif
     if (draft && !w_.DraftOverlaySha256().empty()) {
       key += "|draft_overlay=" + w_.DraftOverlaySha256();
     }
@@ -718,7 +721,6 @@ class Network final : public Model {
           case 'M': DecodeGdp(l.recurrent,m,l.index,next); break;
           case '*': Attention(l.attention,m,pos,l.index,next); break;
           case '-':
-            gpu::DenseInput(l.dense.w1.q8,a_->x,a_->mid,m);
             FinishDense(l.dense,m,i);
             break;
           case 'E': DecodeMixture(l.experts,m,i); break;
@@ -1027,6 +1029,7 @@ class Network final : public Model {
   }
   void Bf(float* y, const float* x, Plain w, int m, int n, int k=kWidth, bool round=true) {
 #ifdef __HIPCC__
+    if (w.sidecar) return trunk::Project(*w.sidecar,x,y,m,0,nullptr,nullptr,DecodeProjection(m));
     if (!exact_) {
       if (round && m%512==0 && k==1536 && w.q8.bits!=8) {
         auto* packed=reinterpret_cast<uint16_t*>(a_->gpu.prepared);
@@ -1056,6 +1059,7 @@ class Network final : public Model {
       Ops::Round(y,m*w.n);
       return;
     }
+    if (w.sidecar) return trunk::Project(*w.sidecar,prepared,y,m,0,nullptr,nullptr,DecodeProjection(m));
     if (exact_) HIP_OK(kernels::Mx8Project<true>(w.mx,prepared,y,m,w.n,true,nullptr));
     else if (m%512==0 && w.q8.bits==6 && w.n>=kWidth) {
       // The Q and O projections fit alongside a second, transposed input.
@@ -1086,7 +1090,7 @@ class Network final : public Model {
       float* mid=kPattern[i]=='E' && !Routed() ? a_->expert_mid : nullptr;
       gpu::WideDecode(a_->streams,{r.read,r.norm,y},second,write,wide_[i-1],mx,mid,m);
     } else if (!exact_ && i) {
-      if (m%512==0 && i<kPattern.size() && kPattern[i]=='M')
+      if (m%512==0 && i<kPattern.size() && kPattern[i]=='M' && !plan_.layers[i].recurrent.sidecar.q)
         HIP_OK(kernels::ApplyWide<true>(nullptr,m,a_->packed_streams,{r.read,r.norm,y},second,write,wide_[i-1]));
       else if (!pass_ && m>gpu::kMaxVerify)
         HIP_OK(kernels::ApplyWide(nullptr,m,a_->packed_streams,{r.read,r.norm,y},second,write,wide_[i-1]));
@@ -1112,8 +1116,12 @@ class Network final : public Model {
   void Recurrent(const RecurrentWeights& w, int m, int layer) {
 #ifdef __HIPCC__
     kernels::GdpRows io{};
-    const bool compact=!exact_ && layer && m%512==0 && !pass_ && !verifying_;
-    if (!exact_ && m%128==0) {
+    const bool compact=!w.sidecar.q && !exact_ && layer && m%512==0 && !pass_ && !verifying_;
+    if (w.sidecar.q) {
+      w.sidecar.ProjectInto(a_->x,a_->expert_mid,m,DecodeProjection(m));
+      HIP_OK(kernels::g64::Project<true>(w.logits,a_->x,a_->routing,m,prefill_,DecodeProjection(m)));
+      io={a_->expert_mid,a_->routing,a_->heads,kernels::kGdpInput,kernels::kGdpLogits,kernels::kGdpOutput,true};
+    } else if (!exact_ && m%128==0) {
       auto* packed=reinterpret_cast<uint16_t*>(a_->gpu.prepared);
       // The first GDP layer reads the embedding without a residual update.
       if (layer && m%512==0) {
@@ -1183,6 +1191,7 @@ class Network final : public Model {
       const bool routed=!draft && Routed();
       gpu::InputGrid grid{a_->gpu.prepared,a_->x,a_->shortcut,{w.q.q8,a_->q},{w.k.q8,a_->k},
                           {w.v.q8,a_->v},{w.ik.q8,a_->ik},{next->gate.q8,a_->routing},{next->down.q8,a_->down}};
+      if (w.q.sidecar) trunk::Project(*w.q.sidecar,a_->gpu.prepared,a_->q,m,4096,a_->k,a_->v,true);
       if (draft) gpu::ProjectInput<4,4>(grid,m);
       else gpu::ProjectInput<6,5>(grid,m);
       const int context=pass_ ? pass_->attention[layer].context : pos+m;
@@ -1195,6 +1204,7 @@ class Network final : public Model {
               {nullptr,a_->ik,w.k_norm,w.k_bias,128,false},a_->heads,m,context,
               routed ? gpu::Routing{} : route,Draft ? draft_fork_ : fork_);
           if (routed) return Mx(a_->update,a_->heads,w.out,m);
+          if (w.out.sidecar) trunk::Project(*w.out.sidecar,a_->heads,a_->update,m,0,nullptr,nullptr,true);
           gpu::ProjectExperts<Draft ? 4 : 6,false>({next->table,a_->indices,a_->down,a_->expert_mid,&a_->gpu},
                                                    {w.out.q8,a_->update},a_->heads,m);
         };
@@ -1209,8 +1219,17 @@ class Network final : public Model {
 #endif
     {
       const auto* prepared = Prepare(a_->x,m*kWidth);
-      Mx(a_->q,prepared,w.q,m);
-      Keys(w,prepared,m);
+#ifdef __HIPCC__
+      if (w.q.sidecar) {
+        trunk::Project(*w.q.sidecar,prepared,a_->q,m,4096,a_->k,a_->v,DecodeProjection(m));
+        Bf(a_->ik,a_->x,w.ik,m,128);
+        Norm(a_->ik,a_->ik,w.k_norm,m,128,w.k_bias);
+      } else
+#endif
+      {
+        Mx(a_->q,prepared,w.q,m);
+        Keys(w,prepared,m);
+      }
     }
     // Before eviction, every visible position participates. Store index
     // keys for later queries, but omit queries and scores that cannot filter.
@@ -1243,6 +1262,7 @@ class Network final : public Model {
     const auto* input=Prepare(a_->heads,m*4096);
 #ifdef __HIPCC__
     if (next) {
+      if (w.out.sidecar) trunk::Project(*w.out.sidecar,input,a_->update,m,0,nullptr,nullptr,true);
       const gpu::ExpertGrid grid{next->table,a_->indices,a_->down,a_->expert_mid,&a_->gpu};
       if (layer==kDsa) return gpu::ProjectExperts<4,false>(grid,{w.out.q8,a_->update},input,m);
       return gpu::ProjectExperts<6,false>(grid,{w.out.q8,a_->update},input,m);
@@ -1259,7 +1279,7 @@ class Network final : public Model {
       HIP_OK((kernels::g64::PreparedBatch<5,true>(w.w2.q8,a_->mid,a_->update,m,a_->gpu.prepared)));
       return;
     }
-    if (!exact_ && m%128==0) {
+    if (!w.w1.sidecar && !exact_ && m%128==0) {
       auto* packed=reinterpret_cast<uint16_t*>(a_->gpu.prepared);
       if (m%512==0 && w.w1.q8.bits==5 && w.w2.q8.bits==5) {
         auto* mid=reinterpret_cast<uint16_t*>(a_->mid);
@@ -1288,7 +1308,7 @@ class Network final : public Model {
       // Both projections reuse the shortcut panel from the GDP reader.
       // After attention the shortcut still needs a separate transpose.
       auto* packed=reinterpret_cast<uint16_t*>(a_->gpu.prepared);
-      if (after_gdp) {
+      if (after_gdp && !w.shared.w1.sidecar) {
         packed=reinterpret_cast<uint16_t*>(a_->shortcut);
         HIP_OK(kernels::g64::ProjectTiles<false>(w.down.q8,packed,a_->down,m,Tiles()));
       } else HIP_OK((kernels::g64::ProjectPanel<false,false,false>(w.down.q8,a_->shortcut,a_->down,m,packed,Tiles())));

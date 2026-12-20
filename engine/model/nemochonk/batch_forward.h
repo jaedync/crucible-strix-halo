@@ -315,6 +315,8 @@ inline void Network::DecodeBatch(std::span<const DecodeRow> rows,const AcceptRow
     }
   }
   Buffer::Upload(DevicePass(),&p,sizeof(p));
+  // Keep all packed rows in one target call. The projection plan can then
+  // share each weight tile across sequences, including tentative rows.
   auto target=[&] { Target({p.tokens,size_t(p.count)},0,p.count); };
   if (std::any_of(rows.begin(),rows.end(),[](const auto& r){ return r.route.top_k!=kTop; })) {
     // Native peers may have several verification rows. Preserve their offsets

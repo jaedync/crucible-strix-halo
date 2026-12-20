@@ -1,5 +1,6 @@
 #pragma once
 #include "draft_loader.h"
+#include "../../switches.h"
 #include "loader.h"
 #include "vision.h"
 #include <array>
@@ -12,6 +13,7 @@
 #include "kernels/gdp.h"
 #include "kernels/huffman_device.h"
 #include "kernels/g64.h"
+#include "trunk_device.h"
 #endif
 
 namespace crucible::nemochonk {
@@ -98,7 +100,13 @@ inline uint64_t Reservation(int context, bool exact = true, bool vision = false)
   Require(context > 0 && context <= kNemoContext, "context outside 1..1048576");
   // Covers sizeof(Workspace) + kBank + gpu::kSnapshots (< 1280 MiB per forward.h:73).
   const uint64_t base = (exact ? kResident : kPackedResident) + kTables + (1280ULL<<20) + 262144 + 6440ULL*context;
-  return vision ? base + kVisionResident + kVisionWorkspaceBytes : base;
+  const auto stock = vision ? base + kVisionResident + kVisionWorkspaceBytes : base;
+#ifdef __HIPCC__
+  const auto* dir = SwitchText("CRUCIBLE_NEMO_TRUNK");
+  trunk::CheckOption(dir, exact);
+  if (dir) return trunk::Reservation(stock, trunk::Pack{});
+#endif
+  return stock;
 }
 // Admission at session creation covers only allocations after engine load.
 // Unified dynamic paged KV pool shares physical pages across all 1..16 slots.
@@ -192,6 +200,12 @@ class Weights {
                    const std::string& draft_overlay_sha256={}, bool raw_bf16=false)
       : exact_(exact), vision_(vision), raw_bf16_(raw_bf16) {
     Require(!raw_bf16 || exact, "raw BF16 projections require exact mode");
+    const char* trunk_dir = SwitchText("CRUCIBLE_NEMO_TRUNK");
+#ifdef __HIPCC__
+    trunk::CheckOption(trunk_dir, exact_);
+#else
+    Require(!trunk_dir, "CRUCIBLE_NEMO_TRUNK requires a HIP build");
+#endif
     ValidateParams(ReadText(root + "/params.json"));
     auto schema = Schema(vision_,raw_bf16_);
     auto index = ParseIndex(ReadText(root + "/consolidated.safetensors.index.json"),schema);
@@ -221,6 +235,7 @@ class Weights {
     size_t available = 0, total = 0;
     HIP_OK(hipMemGetInfo(&available,&total));
     if (available < need) throw NemoCapacityError("insufficient GPU memory for this context");
+    if (trunk_dir) trunk_.Load(trunk_dir,root,schema);
     if (exact_) PackProjections(root,schema,index,offsets);
     else PackG64(root,schema,index,offsets,draft);
 #else
@@ -276,6 +291,8 @@ class Weights {
   bool RawBf16() const noexcept { return raw_bf16_; }
   const std::string& DraftOverlaySha256() const noexcept { return draft_overlay_sha256_; }
 #ifdef __HIPCC__
+  const LinJob* Trunk(const std::string& key) const { return trunk_.Find(key); }
+  const std::string& TrunkDigest() const { return trunk_.Digest(); }
   kernels::Mx8Matrix Mx8(const std::string& key) const { return scaled_.at(key).view; }
   kernels::huffman::View Lossless(const std::string& key) const { return lossless_.at(key).view; }
   kernels::GdpWeights Gdp(int layer) const { return gdp_[layer]; }
@@ -288,6 +305,7 @@ class Weights {
   const bool raw_bf16_;
   std::string draft_overlay_sha256_;
 #ifdef __HIPCC__
+  trunk::Sidecar<Buffer> trunk_;
   using Offsets = std::unordered_map<std::string,uint64_t>;
   // Preserve routing and index scores at eight bits. Pack the readout separately.
   // GDP output needs a finer scale than the concatenated input.
@@ -349,9 +367,11 @@ class Weights {
     };
     for (size_t i=0;i<kPattern.size();++i) if (kPattern[i]=='M') {
       const auto p="layers."+std::to_string(i)+".attention.";
-      auto input=grouped_[p+"input"].Allocate(kernels::kGdpInput,kWidth,4);
-      int first=0;
-      for (auto part:{"wq","wk","wv","wo_gate"}) first+=append(p+part,input,first);
+      if (schema.at(p+"wq.weight").resident) {
+        auto input=grouped_[p+"input"].Allocate(kernels::kGdpInput,kWidth,4);
+        int first=0;
+        for (auto part:{"wq","wk","wv","wo_gate"}) first+=append(p+part,input,first);
+      }
       auto logits=grouped_[p+"logits"].Allocate(kernels::kGdpLogits,kWidth);
       const int beta_start=append(p+"w_decay",logits,0);
       append(p+"w_beta",logits,beta_start);
@@ -498,9 +518,9 @@ using BfWeight = const uint16_t*;
 #ifdef __HIPCC__
 using WideLogits = const float*;
 using Quantized = kernels::g64::Matrix;
-struct Scaled { kernels::Mx8Matrix mx; Quantized q8; int n; BfWeight raw=nullptr; int k=0; };
+struct Scaled { kernels::Mx8Matrix mx; Quantized q8; int n; BfWeight raw=nullptr; int k=0; const LinJob* sidecar=nullptr; };
 using Lossless = kernels::huffman::View;
-struct Plain { Lossless lossless; Quantized q8; };
+struct Plain { Lossless lossless; Quantized q8; const LinJob* sidecar=nullptr; };
 #else
 using WideLogits = BfWeight;
 using Plain = BfWeight;
@@ -523,6 +543,7 @@ struct RecurrentWeights {
 #ifdef __HIPCC__
   kernels::GdpWeights params;
   Quantized input,logits;
+  trunk::GdpInput sidecar{};
 #else
   BfWeight qc,kc,vc,log,bias,norm;
 #endif
@@ -636,6 +657,7 @@ struct WeightPlan {
   Scaled Mx(const std::string& key, int n, int k=kWidth) const {
 #ifdef __HIPCC__
     if (w_.RawBf16()) return {{},{},n,w_.Bf(key+".weight"),k};
+    if (auto* job=w_.Trunk(key)) return {{},{},n,nullptr,0,job};
     if (w_.Exact()) return {w_.Mx8(key),{},n};
     return {{},w_.Q8(key),n};
 #else
@@ -644,6 +666,7 @@ struct WeightPlan {
   }
   Plain Projection(const std::string& key) const {
 #ifdef __HIPCC__
+    if (auto* job=w_.Trunk(key)) return {{},{},job};
     if (!w_.Exact()) return {{},w_.Q8(key)};
     return {View(key),{}};
 #else
@@ -660,6 +683,11 @@ struct WeightPlan {
   }
   RecurrentWeights GdpLayer(const std::string& p, int index) const {
 #ifdef __HIPCC__
+    if (auto* q=w_.Trunk(p+"wq")) {
+      trunk::GdpInput input{q,w_.Trunk(p+"wk"),w_.Trunk(p+"wv"),w_.Trunk(p+"wo_gate")};
+      Require(input.k && input.v && input.gate,"incomplete GDP input");
+      return {{},{},{},{},{},{},Projection(p+"wo"),w_.Gdp(index),{},w_.Q8(p+"logits"),input};
+    }
     if (!w_.Exact()) return {{},{},{},{},{},{},Projection(p+"wo"),w_.Gdp(index),
                               w_.Q8(p+"input"),w_.Q8(p+"logits")};
 #endif
@@ -674,7 +702,13 @@ struct WeightPlan {
   }
   AttentionWeights Attention(const std::string& p) const {
     const auto i=p+"indexer.";
-    return {Mx(p+"wq",4096),Mx(p+"wk",256),Mx(p+"wv",256),Mx(i+"wq_b",512),Mx(p+"wo",kWidth,4096),
+#ifdef __HIPCC__
+    const bool stacked=w_.Trunk(p+"qkv")!=nullptr;
+#else
+    constexpr bool stacked=false;
+#endif
+    return {stacked ? Mx(p+"qkv",4608) : Mx(p+"wq",4096),stacked ? Scaled{} : Mx(p+"wk",256),
+            stacked ? Scaled{} : Mx(p+"wv",256),Mx(i+"wq_b",512),Mx(p+"wo",kWidth,4096),
             Projection(i+"wk"),Projection(i+"weights_proj"),w_.Bf(i+"q_input_norm.weight"),
             w_.Bf(i+"q_input_norm.bias"),w_.Bf(i+"k_norm.weight"),w_.Bf(i+"k_norm.bias")};
   }

@@ -563,11 +563,7 @@ void LaunchQsaSelect(QsaArgs a, float* scratch = nullptr, hipStream_t stream = n
 }
 #endif  // MODULAR_BUILD && !MODULAR_QSA_TU
 
-#ifndef CRUCIBLE_QSA_SPLITS
-#define CRUCIBLE_QSA_SPLITS 32
-#endif
-constexpr int kQsaSplits = CRUCIBLE_QSA_SPLITS;
-static_assert(kQsaSplits == 16 || kQsaSplits == 32 || kQsaSplits == 64);
+constexpr int kQsaSplits = 32;
 constexpr int kQsaSplitTokens = 2048/kQsaSplits;
 constexpr int kQsaPart = 258;  // max, denominator, 256 weighted values
 constexpr size_t QsaScratchFloats(int rows) { return (size_t)rows * kQHeads * kQsaSplits * kQsaPart; }

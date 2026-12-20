@@ -1046,7 +1046,7 @@ foreach(unit IN ITEMS rollback cache lookup unified_kv)
   add_custom_target(nemochonk_${unit}_gpu DEPENDS "${NEMO_CHECK}")
 endforeach()
 
-foreach(unit IN ITEMS loader ops session plugin linear gdp dsa serve ablation routed_grouped_moe)
+foreach(unit IN ITEMS loader ops session plugin linear gdp dsa serve ablation routed_grouped_moe trunk)
   set(check nemochonk_${unit}_test)
   add_executable(${check} tests/nemochonk/test_${unit}.cc)
   target_compile_options(${check} PRIVATE -UNDEBUG)

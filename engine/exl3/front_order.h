@@ -26,6 +26,7 @@ inline size_t FrontTile(int b, int a, int A, int B, int S) {
          (b % kFrontCols) * kFrontTiles + a2 % kFrontTiles;
 }
 
+#if defined(__HIPCC__) || defined(__HIP__)
 #if defined(MODULAR_BUILD) && !defined(MODULAR_EXL3_TU)
 void LaunchFrontColumns(const uint32_t* src, uint32_t* dst, int A, int B, int T, int S, int g);
 void LaunchEngineToFront(const uint32_t* src, uint32_t* dst, int A, int B, int T);
@@ -69,5 +70,6 @@ void LaunchEngineToFront(const uint32_t* src, uint32_t* dst, int A, int B, int T
   EngineToFrontKernel<<<256, 256>>>(src, dst, A, B, T);
 }
 #endif
+#endif  // HIP
 
 }  // namespace crucible

@@ -299,6 +299,20 @@ __global__ void __launch_bounds__(256) WideGdp(WideFinish finish,k::WideWrite w)
     });
 }
 
+// Both projection formats apply the ablation after the projection, before the residual write.
+template<bool Routed>
+inline void FinishWide(float* update,float* extra,int rows,WideFinish finish) {
+  const k::WideWrite w{update,extra,nullptr,nullptr,finish.ablate};
+  const bool abl = finish.ablate.rank > 0;
+  if (finish.second.output) {
+    if (abl) WideGdp<Routed,true,true><<<rows,256>>>(finish,w);
+    else WideGdp<Routed,true,false><<<rows,256>>>(finish,w);
+  } else {
+    if (abl) WideGdp<Routed,false,true><<<rows,256>>>(finish,w);
+    else WideGdp<Routed,false,false><<<rows,256>>>(finish,w);
+  }
+}
+
 template<bool Routed=true>
 inline void ProjectWide(const float* x,Projection shared,const float* mixture,Projection up,int rows,WideFinish finish) {
   DecodeWidth(rows,[&]<int R>() {
@@ -315,15 +329,7 @@ inline void ProjectWide(const float* x,Projection shared,const float* mixture,Pr
     }
     HIP_OK(hipGetLastError());
     if constexpr (!packed) finish.packed=nullptr;
-    const k::WideWrite w{shared.y,up.y,nullptr,nullptr,finish.ablate};
-    const bool abl = finish.ablate.rank > 0;
-    if (finish.second.output) {
-      if (abl) WideGdp<Routed,true,true><<<rows,256>>>(finish,w);
-      else WideGdp<Routed,true,false><<<rows,256>>>(finish,w);
-    } else {
-      if (abl) WideGdp<Routed,false,true><<<rows,256>>>(finish,w);
-      else WideGdp<Routed,false,false><<<rows,256>>>(finish,w);
-    }
+    FinishWide<Routed>(shared.y,up.y,rows,finish);
   });
 }
 }  // namespace crucible::nemochonk::gpu
