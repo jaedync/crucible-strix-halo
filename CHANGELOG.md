@@ -8,7 +8,7 @@ The same text is in the notes of each release on GitHub.
 ### Paged KV restart persistence & shutdown flush (`#205`), O(P) linear-time spilled prefix reload (`#203`), contended NemoChonk prefill decode bursts (`#204`), and NemoChonk `think_moe_top_k` (`#198`)
 
 - Fixed paged KV restart persistence, clean-shutdown flushing, and spill-drop telemetry (`#205`, closes `#199`, `#200`, `#201`):
-  - Persisted page-aligned 64-token `.gdp`/`.kda` checkpoints before partial prompt tails and every 512 decode tokens on Mistral 5 Nano, isolated auxiliary spill queues (`256 MiB` / `512 MiB` separate budget with retry), and skipped disk reads (`PlanSpilledPrefix`, `0` pages read, `6.3 ms`, `restore_miss reason=no_checkpoint`) when no checkpoint file exists on disk.
+  - Persisted page-aligned 64-token GDP/KDA (`.gdp`) checkpoints before partial prompt tails (Mistral 5 Nano and GLM-5.3) and every 512 decode tokens on Mistral 5 Nano, isolated auxiliary spill queues (`256 MiB` / `512 MiB` separate budget with retry), and skipped disk reads (`PlanSpilledPrefix`, `0` pages read, `6.3 ms`, `restore_miss reason=no_checkpoint`) when no checkpoint file exists on disk.
   - Added bounded clean-shutdown cold-page flushing (`<= 1,024` pages in batches of `16`, `2 s` batch-add cap) and aligned `kv_pages_v1` directory validation across C++ and Python `state_root` checks.
   - Added `dropped_thermal`, `dropped_write_cap`, `dropped_queue_full`, and `dropped_rate_limited` counters to `spill` in `GET /v1/crucible/kv-pool` across all four paged KV controllers, with a 30-second rate-limited stderr drop summary.
 - Made spilled prefix reload incremental in linear O(P) time (`#203` by `@zyf0717`):
