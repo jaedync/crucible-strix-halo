@@ -4,8 +4,10 @@
 import hashlib
 import json
 import math
+import os
 import random
 import re
+import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -34,20 +36,28 @@ def test_notebook():
         assert cmd in code
     compile(code, "colab", "exec")
     pytest.importorskip("nbformat").validate(nb)
+    assert "compute_cap" in code or "gpu(capture)" in code
+    assert '"H100" not in name' not in code
 
 
 def test_estimate():
-    rows = cli.main(["estimate", "--h100-cu", "12", "--rtx-cu", "6"])
+    rows = cli.main(["estimate", "--h100-cu", "12", "--rtx-cu", "6", "--a100-cu", "12"])
     assert {r["gib"] for r in rows} == {80, 96}
+    for row in rows[1:]:
+        assert row["resident_weight_bytes"] == 57_880_252_862
+        assert (row["gdp_bytes_per_seq"] + row["kv_bytes_per_seq"]) * 16 == 538_443_776
+        assert row["dequant_bank_bytes"] == 0
+    assert {r["sm"]: r["tb_s"] for r in rows} == {90: 3.35, 120: 1.8, 80: 2.0}
     for r in rows:
         assert r["target_bytes"] == 58_066_149_822
-        assert r["kv_bytes_per_seq"] == 8 * 660 * r["context"]
+        assert r["kv_bytes_per_seq"] == 8 * (660 if r["sm"] == 90 else 1024) * r["context"]
         assert r["total_bytes"] <= r["gib"] * 2**30 < r["total_bytes"] + r["sequence_bytes"]
         assert [p["tokens"] for p in r["plans"]] == [5_000_000, 20_000_000, 50_000_000]
         a, b, c = r["plans"]
         assert c["train_hours"] == pytest.approx(a["train_hours"] * 10, rel=0.001)
         assert a["train_cu"] == pytest.approx(a["train_hours"] * (12 if r["gib"] == 80 else 6), rel=0.001)
-        assert (b["trace_hours"] is None) == (r["gib"] == 96)
+        assert b["trace_hours"] > 0 and b["trace_cu"] > 0
+        assert r["modeled_bytes_at_batch"] <= (r["gib"] - 6) * 2**30
 
 
 def test_schema():
@@ -176,6 +186,8 @@ def test_pipeline(tiny, monkeypatch):
     second = run(tiny, roots[0], *train, "--steps", "2")
     assert second["step"] == 2 and 0 < second["loss"] < first["loss"]
     assert run(tiny, roots[1], *train) == second
+    probe = run(tiny, roots[1], *train, "--pilot-check")
+    assert 0 < probe["loss_after"] < probe["loss_before"]
     assert run(tiny, roots[0], *train) == second
     for root in roots:
         run(tiny, root, "export-overlay")
@@ -276,8 +288,12 @@ def test_teacher_adapter(tiny, monkeypatch):
     args = cli.parse(
         ["generate-traces", "--base", "x", "--run", "x", "--tokens", "1", "--batch", "10", "--mix"]
     )
-    with pytest.raises(RuntimeError, match="H100"):
-        traces.teacher(args)
+    import nano_teacher
+
+    monkeypatch.setattr(nano_teacher, "portable_teacher", lambda args: "packed")
+    for sm in [(12, 0), (8, 0), (8, 9)]:
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda sm=sm: sm)
+        assert traces.teacher(args) == "packed"
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (9, 0))
     monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
 
@@ -442,12 +458,83 @@ def test_resume_after_first_shard_write(tiny, monkeypatch):
     assert (result["shards"], result["samples"], result["tokens"]) == (1, 1, 7)
 
 
-def test_routed_non_sm90_memory_bounded_under_skew(monkeypatch):
-    import nano_overlay as overlay
+def test_job_cpu_pilot_and_resume(tiny, monkeypatch):
+    import nano_job
+    import nano_traces
+
+    c, base, _ = tiny
+    marker = base / "nano.stop"
+    monkeypatch.setenv("NANO_STOP_FILE", str(marker))
+    monkeypatch.setattr(nano_traces, "teacher", lambda args: lambda a, n: [synthetic(c)])
+    commands = []
+
+    def stage(command, *opts):
+        commands.append(command)
+        extra = ["--device", "cpu", "--lr", "0.0002"] if command == "train-overlay" else []
+        return run(tiny, base, command, *map(str, opts), *extra)
+
+    marker.touch()
+    with pytest.raises(InterruptedError):
+        stage("generate-traces", "--tokens", 14)
+    monkeypatch.delenv("NANO_STOP_FILE")
+    # Use the same recipe after a checkpoint request.
+    stage("generate-traces", "--tokens", 14)
+    monkeypatch.setenv("NANO_STOP_FILE", str(marker))
+    with pytest.raises(InterruptedError):
+        stage("train-overlay")
+    monkeypatch.delenv("NANO_STOP_FILE")
+    assert stage("train-overlay")["step"] == 2
+    pilot = base / "pilot"
+    base = pilot
+    pilot.mkdir()
+    commands.clear()
+    result = nano_job.pipeline(stage, 14, pilot=True)
+    assert commands == ["generate-traces", "train-overlay", "export-overlay", "verify-overlay"]
+    assert result["loss_after"] < result["loss_before"] and result["tokens"] == 14
+    dest = pilot / "out"
+    dest.mkdir()
+    nano_job.package(pilot, dest, result)
+    assert json.loads((dest / "metrics.json").read_text())["chunks"] == 1
+    assert (dest / "overlay-0.bin").read_bytes() == (pilot / "draft_overlay.safetensors").read_bytes()
+
+
+def test_gemv_interpreter():
+    pytest.importorskip("torch")
+    pytest.importorskip("safetensors")
+    pytest.importorskip("triton")
+    # Triton selects interpreter mode once, at import time.
+    subprocess.run(
+        [sys.executable, "-c", "from test_colab_nemochonk_mtp import check_gemv; check_gemv()"],
+        cwd=Path(__file__).parent,
+        env={**os.environ, "TRITON_INTERPRET": "1"},
+        check=True,
+        timeout=60,
+    )
+
+
+def check_gemv():
+    import nano_mx
     import torch
+    from nano_overlay import unpack
+
+    rng = torch.Generator().manual_seed(11)
+    ids = torch.tensor([[1, 0], [1, 1]])
+    for repeat, k in [(1, 4096), (2, 768)]:
+        w = torch.randint(0, 256, (2, 8, k // 2), dtype=torch.uint8, generator=rng)
+        s = torch.randint(121, 125, (2, 8, k // 32), dtype=torch.uint8, generator=rng)
+        x = torch.randint(-5, 6, (4 // repeat, k), generator=rng).bfloat16()
+        got = nano_mx.gemv(x, ids, w, s, repeat)
+        inputs = x.float().repeat_interleave(repeat, 0).unsqueeze(-1)
+        expected = torch.bmm(unpack(w, s)[ids.flatten()].float(), inputs).squeeze(-1)
+        torch.testing.assert_close(got.float(), expected, rtol=0.008, atol=0.001)
+
+
+def test_routed_non_sm90_memory_bounded_under_skew(monkeypatch):
+    torch = pytest.importorskip("torch")
+    import nano_overlay as overlay
 
     monkeypatch.setattr(overlay, "use_grouped", lambda _: False)
-    experts, rows, top_k, latent, hidden = 64, 32, 2, 16, 128
+    experts, rows, latent, hidden = 64, 32, 16, 128
     # Skew all rows onto experts 0 and 1 so 62 experts are empty (max_count == 32).
     ids = torch.tensor([[0, 1]] * rows, dtype=torch.long)
     x = torch.randn(rows, latent, dtype=torch.bfloat16, requires_grad=True)
@@ -471,3 +558,234 @@ def test_routed_non_sm90_memory_bounded_under_skew(monkeypatch):
     ref0 = torch.nn.functional.linear(overlay.relu2(torch.nn.functional.linear(x, w1[0])), w2[0])
     ref1 = torch.nn.functional.linear(overlay.relu2(torch.nn.functional.linear(x, w1[1])), w2[1])
     torch.testing.assert_close(out, torch.stack([ref0, ref1], dim=1))
+
+
+@pytest.mark.parametrize("sm", [(8, 0), (8, 9), (9, 0), (10, 0), (10, 3), (12, 0)])
+def test_gpu_limits(sm):
+    assert cli.backend(sm, 74 * 1024) in {"vllm", "packed"}
+    for free in (40 * 1024, 74 * 1024 - 1):
+        with pytest.raises(RuntimeError, match="74 GiB"):
+            cli.backend(sm, free)
+        assert cli.backend(sm, free, capture=False) == "train"
+    with pytest.raises(RuntimeError, match="24 GiB"):
+        cli.backend(sm, 24 * 1024 - 1, capture=False)
+    with pytest.raises(RuntimeError, match="capability"):
+        cli.backend((7, 5), 96 * 1024)
+
+
+def test_train_other_bf16_device():
+    assert cli.backend((8, 6), 24 * 1024, capture=False) == "train"
+    with pytest.raises(RuntimeError, match="capability"):
+        cli.backend((8, 6), 80 * 1024)
+
+
+def test_resume_keeps_memory_peaks(tiny, monkeypatch):
+    import nano_traces
+    import torch
+
+    c, base, _ = tiny
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    peaks = iter([100, 80])
+    monkeypatch.setattr(torch.cuda, "max_memory_reserved", lambda: next(peaks))
+
+    def generate(args, start):
+        return [synthetic(c)]
+
+    generate.max_sampled_device_bytes = 110
+    monkeypatch.setattr(nano_traces, "teacher", lambda _: generate)
+    run(tiny, base, "generate-traces", "--tokens", "7")
+    del generate.max_sampled_device_bytes
+    result = run(tiny, base, "generate-traces", "--tokens", "14")
+    assert result["max_sampled_device_bytes"] == 110 and result["peak_reserved_bytes"] == 100
+
+
+def test_packed_teacher_matches_oracle(tiny):
+    import torch
+    from nano_teacher import Decoder
+    from nemochonk_oracle import TinyModel
+
+    c, base, weights = tiny
+    decoder = Decoder(base, c, "cpu")
+    ref = TinyModel(c, weights)
+    batch = torch.tensor([[1, 9, 5], [4, 3, 1]])
+    expected = [ref.forward(seq) for seq in batch]
+    for _ in range(2):
+        decoder.reset(len(batch))
+        for pos, ids in enumerate(batch.T):
+            hidden, logits = decoder.step(ids, torch.tensor([pos]))
+            for got, index in ((hidden.float(), 0), (logits, 1)):
+                want = torch.stack([result[index][pos] for result in expected])
+                torch.testing.assert_close(got, want, rtol=0.025, atol=0.025)
+
+
+def test_packed_full_pattern(tmp_path, single_thread):
+    import torch
+    from nano_teacher import Decoder
+    from nemochonk_oracle import TinyConfig, TinyModel, tiny_weights
+    from safetensors.torch import save_file
+
+    # A BF16 accumulation difference at sublayer 50 can change a later route.
+    c = TinyConfig(
+        pattern="M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-", index_topk=2048
+    )
+    weights = tiny_weights(c, seed=917)
+    name = "consolidated-00001-of-00004.safetensors"
+    save_file(weights, tmp_path / name)
+    (tmp_path / "consolidated.safetensors.index.json").write_text(
+        json.dumps({"weight_map": dict.fromkeys(weights, name)})
+    )
+    tokens = torch.arange(1, 9)
+    hidden, logits, _ = TinyModel(c, weights).forward(tokens)
+    decoder = Decoder(tmp_path, c, "cpu")
+    decoder.reset(1)
+    for pos, token in enumerate(tokens):
+        h, scores = decoder.step(token.view(1), torch.tensor([pos]))
+        torch.testing.assert_close(h[0].float(), hidden[pos], rtol=0.025, atol=0.025)
+        torch.testing.assert_close(scores[0], logits[pos], rtol=0.025, atol=0.025)
+
+
+def test_capture_memory_budget(monkeypatch):
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("safetensors")
+    import nano_teacher
+
+    for free, limit in [(74, 74), (79, 74), (95, 90)]:
+        settings = []
+        monkeypatch.setattr(torch.cuda, "set_per_process_memory_fraction", settings.append)
+        monkeypatch.setattr(torch.cuda, "mem_get_info", lambda free=free: (free * 2**30, 96 * 2**30))
+        check = nano_teacher.memory_guard()
+        assert settings == [(limit - 2) / 96]
+        monkeypatch.setattr(torch.cuda, "mem_get_info", lambda free=free: ((free - 67) * 2**30, 96 * 2**30))
+        assert check() == 67 * 2**30
+        monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (0, 96 * 2**30))
+        if free > limit:
+            with pytest.raises(RuntimeError, match="budget"):
+                check()
+
+
+def test_packed_per_request_seed_and_invalid_logits(tiny):
+    import torch
+    from nano_teacher import sample_batch
+
+    class Uniform:
+        c = tiny[0]
+        device = "cpu"
+        value = 0.0
+
+        def prepare(self, batch):
+            self.batch = batch
+
+        def decode(self, ids, pos):
+            return torch.zeros(self.batch, self.c.dim), torch.full(
+                (self.batch, self.c.vocab_size), self.value
+            )
+
+    decoder = Uniform()
+    args = SimpleNamespace(top_k=0, top_p=1, min_p=0, max_new=8)
+    prompts = [[1, 2], [1, 5, 6, 7]]
+    both = sample_batch(decoder, prompts, [1.0, 1.0], -1, args, 10)
+    for i, prompt in enumerate(prompts):
+        single = sample_batch(decoder, [prompt], [1.0], -1, args, 10 + i)
+        assert torch.equal(single[0]["ids"], both[i]["ids"])
+    decoder.value = math.nan
+    with pytest.raises(ValueError, match="Nonfinite"):
+        sample_batch(decoder, prompts, [1.0, 1.0], -1, args, 10)
+
+
+@pytest.mark.parametrize(
+    "key,value", [("layers.3.experts.0.w2.weight_scale", 255), ("layers.1.ffn.ffn.w1.qscale_weight", 0)]
+)
+def test_reject_invalid_scales(tiny, key, value):
+    from nano_teacher import Decoder
+    from safetensors.torch import save_file
+
+    c, base, weights = tiny
+    weights[key].flatten()[0] = value
+    save_file(weights, base / "consolidated-00001-of-00004.safetensors")
+    with pytest.raises(ValueError, match="scale"):
+        Decoder(base, c, "cpu")
+
+
+def test_packed_sampling_alignment(tiny):
+    import torch
+    from nano_teacher import Decoder, sample_batch
+
+    c, base, _ = tiny
+    decoder = Decoder(base, c, "cpu")
+    prompts = [[1, 4], [1, 2, 4, 6]]
+    args = SimpleNamespace(top_p=0.9, min_p=0.005, max_new=3, top_k=16)
+    rows = sample_batch(decoder, prompts, [0.0, 1.0], -1, args, 12)
+    for prompt, row in zip(prompts, rows):
+        assert row["ids"][: len(prompt)].tolist() == prompt
+        assert len(row["ids"]) == len(prompt) + 3
+        decoder.reset(1)
+        for pos, token in enumerate(row["ids"][:-1]):
+            h, logits = decoder.step(token.view(1), torch.tensor([pos]))
+            torch.testing.assert_close(row["hidden"][pos], h[0])
+            j = pos + 1 - len(prompt)
+            if j >= 0:
+                scores, ids = logits[0].log_softmax(-1).topk(16)
+                torch.testing.assert_close(row["logp"][j], scores)
+                assert row["top_ids"][j].tolist() == ids.tolist()
+                if not row["temperature"]:
+                    assert row["ids"][pos + 1] == ids[0]
+
+
+@pytest.mark.parametrize("phase", ["pilot", "full"])
+def test_runtime_phases(tmp_path, monkeypatch, phase):
+    import nano_job as job
+
+    monkeypatch.setattr(job, "ROOT", tmp_path)
+    monkeypatch.setattr(job, "HERE", tmp_path)
+    monkeypatch.setattr(job, "gpu", lambda _: "packed")
+    monkeypatch.setattr(job.shutil, "disk_usage", lambda _: SimpleNamespace(free=96 * 2**30))
+    calls = []
+    monkeypatch.setattr(job, "setup", lambda method: calls.append(method))
+    tokens = 8192 if phase == "pilot" else 5000000
+    if phase == "full":
+        with pytest.raises(RuntimeError, match="Drive"):
+            job.main(phase, tokens)
+        (tmp_path / "drive/MyDrive").mkdir(parents=True)
+
+    def run(argv, *, check, env):
+        assert check and env["NANO_STOP_FILE"] == str(tmp_path / "nano.stop")
+        command = argv[2]
+        calls.append(command)
+        target = argv[argv.index("--run") + 1]
+        target.mkdir(exist_ok=True)
+        assert target.name == ("nano-pilot" if phase == "pilot" else "nano-mtp-full")
+        if command == "train-overlay":
+            assert ("--pilot-check" in argv) == (phase == "pilot")
+        if command == "export-overlay":
+            (target / job.OVERLAY).write_bytes(b"overlay")
+            (target / (job.OVERLAY + ".sha256")).write_text("fixture")
+        result = argv[argv.index("--result") + 1]
+        result.write_text(json.dumps({"tokens": tokens, "loss_before": 3.0, "loss_after": 2.0}))
+
+    monkeypatch.setattr(subprocess, "run", run)
+    job.main(phase, tokens)
+    assert calls == (["packed"] if phase == "pilot" else []) + [
+        "generate-traces",
+        "train-overlay",
+        "export-overlay",
+        "verify-overlay",
+    ]
+    assert json.loads((tmp_path / "metrics.json").read_text())["tokens"] == tokens
+    assert (tmp_path / "overlay-0.bin").read_bytes() == b"overlay"
+
+
+def test_setup_pin_and_gpu_preflight(monkeypatch, tmp_path):
+    import nano_job
+
+    monkeypatch.setattr(subprocess, "check_output", lambda *a, **kw: "NVIDIA RTX PRO 6000, 12.0, 89000\n")
+    assert nano_job.gpu(True) == "packed"
+    commands = []
+    monkeypatch.setattr(subprocess, "run", lambda argv, **kw: commands.append(list(map(str, argv))))
+    nano_job.setup("packed", tmp_path)
+    flat = " ".join(arg for cmd in commands for arg in cmd)
+    assert "torch==2.14.0" in flat and "mistral-common==2.0.0rc1" in flat
+    assert "vllm" not in flat and "9cd610c3" in flat
+    monkeypatch.setattr(subprocess, "check_output", lambda *a, **kw: "A100, 8.0, 40100\n")
+    with pytest.raises(RuntimeError, match="74 GiB"):
+        nano_job.gpu(True)
+    assert nano_job.gpu(False) == "train"

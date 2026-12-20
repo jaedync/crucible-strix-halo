@@ -6,7 +6,7 @@ import time
 
 import torch
 from nano_overlay import Draft
-from nano_traces import CONTEXT, atomic, read_manifest, shard
+from nano_traces import CONTEXT, atomic, read_manifest, shard, stop_requested
 from safetensors import safe_open
 from torch.nn import functional as F
 from torch.utils.checkpoint import checkpoint
@@ -90,12 +90,27 @@ def restore(path, draft, optimizer, recipe):
 def train(args, config):
     if not math.isfinite(args.lr) or args.lr <= 0:
         raise ValueError("Use a positive finite learning rate.")
-    if args.device == "cuda" and (not torch.cuda.is_available() or torch.cuda.mem_get_info()[0] < 24 * 2**30):
-        raise RuntimeError("Start a fresh BF16 GPU runtime with at least 24 GiB free.")
+    if args.device == "cuda":
+        from nemochonk_mtp_distill import check_gpu
+
+        check_gpu(capture=False)
     manifest = read_manifest(args.run)
     recipe = {"trace": manifest["recipe"], "lr": args.lr, "depth": args.depth, "run_id": manifest["run_id"]}
     draft = Draft(args.base, config, args.device)
     optimizer = torch.optim.AdamW(draft.master.values(), lr=args.lr, weight_decay=0.0)
+    if args.pilot_check:
+        with safe_open(shard(args.run, 0), framework="pt") as file:
+            probe = read_sample(file, 0, config, recipe["trace"]["top_k"])
+        with torch.no_grad():
+            before = loss(draft, probe, args.depth).item()
+
+    def result():
+        if not args.pilot_check:
+            return cursor
+        with torch.no_grad():
+            after = loss(draft, probe, args.depth).item()
+        return dict(cursor, loss_before=before, loss_after=after)
+
     path = args.run / "train.pt"
     cursor = restore(path, draft, optimizer, recipe)
     index, row = cursor["shard"], cursor["row"]
@@ -139,8 +154,11 @@ def train(args, config):
                     "loss": value.item(),
                 }
                 done = cursor["step"] == args.steps or cursor["shard"] == manifest["shards"]
+                if stop_requested():
+                    save()
+                    raise InterruptedError("Training checkpoint saved.")
                 if done or cursor["step"] % args.save_every == 0:
                     save()
                 if done:
-                    return cursor
-    return cursor
+                    return result()
+    return result()
