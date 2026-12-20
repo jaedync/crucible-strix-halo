@@ -277,7 +277,34 @@ fn hy4_start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Family, Ear
         );
     }
     let path_text = |p: PathBuf| normalize_path(&p.to_string_lossy());
-    if super::nemochonk::is_nano(&ckpt) {
+    let is_nemo = super::nemochonk::is_nano(&ckpt);
+    if let Some(overlay_raw) = args.str("draft_overlay") {
+        if !is_nemo {
+            return Err(m.error("--draft-overlay is only supported for NemoChonk checkpoints"));
+        }
+        let overlay = m.expanduser(&overlay_raw).map_err(Flow::Raise)?;
+        if overlay.is_empty() || overlay.len() > 4096 || overlay.chars().any(char::is_control) {
+            return Err(m.error("--draft-overlay must be a valid file path"));
+        }
+        let overlay_fs = m.fs(&overlay);
+        if !overlay_fs.is_file() {
+            return Err(m.error(&format!("--draft-overlay must be an existing file: {}", overlay_fs.display())));
+        }
+        args.set("draft_overlay", Arg::Str(normalize_path(&overlay_fs.to_string_lossy())));
+    }
+    if let Some(sha_raw) = args.str("draft_overlay_sha256") {
+        if !is_nemo {
+            return Err(m.error("--draft-overlay-sha256 is only supported for NemoChonk checkpoints"));
+        }
+        if args.str("draft_overlay").is_none() {
+            return Err(m.error("--draft-overlay-sha256 requires --draft-overlay PATH"));
+        }
+        if sha_raw.len() != 64 || !sha_raw.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(m.error("--draft-overlay-sha256 must be 64 hexadecimal characters"));
+        }
+        args.set("draft_overlay_sha256", Arg::Str(sha_raw.to_ascii_lowercase()));
+    }
+    if is_nemo {
         // Direct crucible-server starts bypass zero_config. Check the final options and current free memory too.
         let meminfo = std::fs::read_to_string("/proc/meminfo").map_err(|e| m.error(&format!("/proc/meminfo: {e}")))?;
         let host = super::nemochonk::host_from_meminfo(&meminfo).map_err(|msg| m.error(&msg))?;
@@ -783,14 +810,15 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
     }
     let memory_reserve_mib = memory_reserve_gib.map(|g| g * 1024);
     let mut host_reserve = args.int("host_reserve_mib");
-    if host_reserve.is_some_and(|h| (conversation_cache_mib == 0 && family.model != ModelFamily::NemoChonk) || !(1024..=MAX_CONVERSATION_CACHE_MIB).contains(&h)) {
+    let pool_uses_host_reserve = matches!(family.model, ModelFamily::NemoChonk | ModelFamily::DeepseekV41);
+    if host_reserve.is_some_and(|h| (conversation_cache_mib == 0 && !pool_uses_host_reserve) || !(1024..=MAX_CONVERSATION_CACHE_MIB).contains(&h)) {
         return Err(m.error(&format!(
             "--host-reserve-mib needs --conversation-cache-mib and a value in [1024,{MAX_CONVERSATION_CACHE_MIB}]"
         )));
     }
     if host_reserve.is_none()
         && memory_reserve_mib.is_some()
-        && (conversation_cache_mib != 0 || family.model == ModelFamily::NemoChonk)
+        && (conversation_cache_mib != 0 || pool_uses_host_reserve)
     {
         host_reserve = memory_reserve_mib;
     }
@@ -1043,6 +1071,12 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
     }
     if let Some(l) = args.str("lora") {
         engine_options.extend(["--lora".into(), l]);
+    }
+    if let Some(p) = args.str("draft_overlay") {
+        engine_options.extend(["--draft-overlay".into(), p]);
+    }
+    if let Some(h) = args.str("draft_overlay_sha256") {
+        engine_options.extend(["--draft-overlay-sha256".into(), h]);
     }
     if let Some(mib) = args.int("dsv41_expert_cache") {
         engine_options.extend(["--dsv41-expert-cache".into(), mib.to_string()]);
@@ -2681,5 +2715,73 @@ mod tests {
         assert_eq!(main(&mut spy_dsv), Flow::Return(0));
         assert_eq!(spy_dsv.service_has_vision, Some(false));
         assert!(spy_dsv.stderr.contains(formats::VISION_DEGRADED_NOTE), "{}", spy_dsv.stderr);
+    }
+
+    #[test]
+    fn deepseekv41_host_reserve_allowed_with_zero_cache_and_injected_on_stepdown() {
+        use super::super::uma_fit::{HostMemory, MemoryClass};
+        use super::super::zero_config;
+
+        let dsv = Scratch::new("r3-h1-dsv");
+        std::fs::write(dsv.0.join("config.json"), r#"{"model_type":"deepseek_v41"}"#).unwrap();
+        let weights_tight: u64 = 112u64 << 30; // Fits 1 x 1M at cache=0 (~121.5 GiB <= 121.6 GiB), exceeds at cache=1024
+        std::fs::write(
+            dsv.0.join("model.safetensors.index.json"),
+            format!(
+                r#"{{"metadata":{{"total_size":{weights_tight}}},"weight_map":{{"model.embed_tokens.weight":"missing.safetensors"}}}}"#,
+            ),
+        )
+        .unwrap();
+
+        // Repro A: explicit --streams 1 --ctx 1048576 --host-reserve-mib 6144 when cache steps down to 0.
+        let host = HostMemory {
+            mem_total_kb: Some(128 * 1024 * 1024),
+            mem_available_kb: Some(124_500 * 1024),
+            class: MemoryClass::Full128G,
+            kfd_gfx: vec![],
+        };
+        let argv_a = vec![
+            "crucible-server".into(),
+            dsv.0.to_string_lossy().into_owned(),
+            "--streams".into(),
+            "1".into(),
+            "--ctx".into(),
+            "1048576".into(),
+            "--host-reserve-mib".into(),
+            "6144".into(),
+            "--no-update-check".into(),
+        ];
+        let hf_opts = super::super::hf_hub::HfOptions { offline: true, ..Default::default() };
+        let mtp_opts = super::super::mtp_fetch::MtpFetchOptions { offline: true, ..Default::default() };
+        let prep_a = zero_config::prepare_serve_with(&argv_a, None, &host, &hf_opts, &mtp_opts).unwrap();
+        assert!(prep_a.argv.windows(2).any(|w| w == ["--conversation-cache-mib", "0"]), "{:?}", prep_a.argv);
+        let mut spy_a = SpyStartup::new(prep_a.argv.clone()).with_host_memory(host.clone());
+        assert_eq!(main(&mut spy_a), Flow::Return(0), "stderr={}", spy_a.stderr);
+        assert!(
+            spy_a.engine_options.windows(2).any(|w| w == ["--host-reserve-mib", "6144"]),
+            "{:?}",
+            spy_a.engine_options
+        );
+
+        // Repro B: without explicit --host-reserve-mib, step-down to cache=0 must still inject --host-reserve-mib 6144.
+        let argv_b = vec![
+            "crucible-server".into(),
+            dsv.0.to_string_lossy().into_owned(),
+            "--streams".into(),
+            "1".into(),
+            "--ctx".into(),
+            "1048576".into(),
+            "--no-update-check".into(),
+        ];
+        let prep_b = zero_config::prepare_serve_with(&argv_b, None, &host, &hf_opts, &mtp_opts).unwrap();
+        assert!(prep_b.argv.windows(2).any(|w| w == ["--conversation-cache-mib", "0"]), "{:?}", prep_b.argv);
+        assert!(prep_b.argv.windows(2).any(|w| w == ["--host-reserve-mib", "6144"]), "{:?}", prep_b.argv);
+        let mut spy_b = SpyStartup::new(prep_b.argv.clone()).with_host_memory(host);
+        assert_eq!(main(&mut spy_b), Flow::Return(0), "stderr={}", spy_b.stderr);
+        assert!(
+            spy_b.engine_options.windows(2).any(|w| w == ["--host-reserve-mib", "6144"]),
+            "{:?}",
+            spy_b.engine_options
+        );
     }
 }

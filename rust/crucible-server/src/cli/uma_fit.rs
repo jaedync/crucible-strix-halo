@@ -1600,35 +1600,30 @@ fn recommend_deepseekv41_defaults(
     let reserve_bytes = (reserve_mib as u64).saturating_mul(BYTES_PER_MIB);
     let cap = |c: i64| c.min(cfg.max_position_embeddings);
     let include_mtp = ckpt.mtp_window != 0 && cfg.num_nextn_predict_layers > 0;
+    // Unified dynamic paged KV pool ladder: O(1) fixed per-slot state (~3.09 MiB with DSpark) plus shared
+    // 222.50 MiB segments unlocks up to 8 concurrent streams on 128 GB UMA (4 on 96 GB, 2 on smaller hosts).
+    // Strictly decreasing pooled footprints so every fallback row is reachable.
     let candidates: &[(i64, i64, i64)] = match host.class {
         MemoryClass::Full128G | MemoryClass::Unknown => &[
-            (4, cap(CTX_DEFAULT), CACHE_TIGHT_MIB),
-            (4, cap(CTX_DEFAULT), 1024),
+            (8, cap(CTX_DEFAULT), CACHE_TIGHT_MIB),
+            (8, cap(CTX_DEFAULT), 1024),
+            (8, cap(CTX_DEFAULT), 0),
             (4, cap(CTX_DEFAULT), 0),
-            (2, cap(524_288), CACHE_TIGHT_MIB),
-            (2, cap(524_288), 1024),
-            (2, cap(524_288), 0),
-            (1, cap(1_048_576), CACHE_TIGHT_MIB),
-            (1, cap(1_048_576), 1024),
-            (1, cap(1_048_576), 0),
-            (2, cap(CTX_DEFAULT), CACHE_TIGHT_MIB),
-            (2, cap(CTX_DEFAULT), 1024),
             (2, cap(CTX_DEFAULT), 0),
-            (1, cap(CTX_DEFAULT), 1024),
             (1, cap(CTX_DEFAULT), 0),
             (1, cap(65_536), 0),
             (1, cap(16_384), 0),
         ],
         MemoryClass::Mid96G => &[
-            (2, cap(CTX_DEFAULT), CACHE_TIGHT_MIB),
-            (2, cap(CTX_DEFAULT), 1024),
+            (4, cap(CTX_DEFAULT), CACHE_TIGHT_MIB),
+            (4, cap(CTX_DEFAULT), 1024),
+            (4, cap(CTX_DEFAULT), 0),
             (2, cap(CTX_DEFAULT), 0),
-            (1, cap(CTX_DEFAULT), 1024),
             (1, cap(CTX_DEFAULT), 0),
             (1, cap(65_536), 0),
             (1, cap(16_384), 0),
         ],
-        MemoryClass::Small => &[(1, cap(65_536), 0), (1, cap(16_384), 0)],
+        MemoryClass::Small => &[(2, cap(65_536), 0), (1, cap(65_536), 0), (1, cap(16_384), 0)],
     };
     for &(streams, ctx, cache_mib) in candidates {
         if ckpt.weights_bytes == 0

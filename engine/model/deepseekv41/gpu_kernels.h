@@ -20,6 +20,7 @@
 #include "../../gfx1151/common.h"
 #include "gpu_state.h"
 #include "native_kv.h"
+#include "kv_paging.h"
 #include "gpu_weights.h"
 #include "prefill_policy.h"
 
@@ -1040,15 +1041,25 @@ Dsv41CompressorPoolKernel(const float* __restrict__ kv_in, const float* __restri
 struct Dsv41KvBank {
   const uint8_t* data;
   bool native;
+  Dsv41KvPaging pg{};
 
   __host__ __device__ Dsv41KvBank(const uint8_t* p, bool packed) : data(p), native(packed) {}
+  __host__ __device__ Dsv41KvBank(const uint8_t* p, bool packed, Dsv41KvPaging paging)
+      : data(p), native(packed), pg(paging) {}
   __host__ __device__ Dsv41KvBank(const uint16_t* p) : data(reinterpret_cast<const uint8_t*>(p)), native(false) {}
+
+  // True when the bank has rows: a flat base pointer or a page table.
+  __host__ __device__ bool HasRows() const { return data != nullptr || pg.Paged(); }
+
+  __device__ __forceinline__ const uint8_t* Row(int row, size_t stride) const {
+    return Dsv41RowPtr(const_cast<uint8_t*>(data), pg, row, stride);
+  }
 
   template <bool Index>
   __device__ __forceinline__ float Load(int row, int width, int d) const {
-    if (!native) return Dsv41Bf16BitsToF32(reinterpret_cast<const uint16_t*>(data)[size_t(row) * width + d]);
+    if (!native) return Dsv41Bf16BitsToF32(reinterpret_cast<const uint16_t*>(Row(row, size_t(width) * 2))[d]);
     constexpr int group = Index ? 32 : 16;
-    const auto* p = data + size_t(row) * (width / 2 + width / group);
+    const auto* p = Row(row, size_t(width / 2 + width / group));
     const uint8_t s = p[width / 2 + d / group];
     const float scale = Index ? __uint_as_float(unsigned(s) << 23) : Dsv41F8E4M3FnToF32(s);
     return Dsv41Fp4Value(p[d / 2] >> ((d & 1) * 4)) * scale;
@@ -1057,8 +1068,8 @@ struct Dsv41KvBank {
   // The WMMA kernels read aligned octets. A 32-bit load covers eight
   // nibbles and never straddles a group boundary.
   __device__ __forceinline__ uint4 Load8(int row, int d) const {
-    if (!native) return *reinterpret_cast<const uint4*>(data + size_t(row) * 1024 + 2 * d);
-    const auto* p = data + size_t(row) * 288;
+    if (!native) return *reinterpret_cast<const uint4*>(Row(row, 1024) + 2 * d);
+    const auto* p = Row(row, 288);
     const uint32_t word = *reinterpret_cast<const uint32_t*>(p + d / 2);
     const float scale = Dsv41F8E4M3FnToF32(p[256 + d / 16]);
     unsigned out[4];
@@ -1083,12 +1094,12 @@ Dsv41ExpandPrefillKeysKernel(Dsv41KvBank bank, int rows, uint4* __restrict__ out
 
 __global__ void __launch_bounds__(256)
 Dsv41StoreFp4Kernel(const float* __restrict__ src, uint8_t* __restrict__ dst, int rows, int width, bool index,
-                    int first, const int* positions, int ratio) {
+                    int first, const int* positions, int ratio, Dsv41KvPaging pg = {}) {
   const int row = blockIdx.x;
   if (row >= rows) return;
   if (positions) first = positions[0] / ratio;
   const int group = index ? 32 : 16;
-  auto* out = dst + size_t(first + row) * (width / 2 + width / group);
+  auto* out = Dsv41RowPtr(dst, pg, first + row, size_t(width / 2 + width / group));
   for (int d = threadIdx.x; d < width; d += 256) {
     const float v = src[size_t(row) * width + d];
     float peak = fabsf(v);
@@ -1103,6 +1114,24 @@ Dsv41StoreFp4Kernel(const float* __restrict__ src, uint8_t* __restrict__ dst, in
     if (!(d & 1)) out[d / 2] = static_cast<uint8_t>(x | (other << 4));
     if (!(d % group)) out[width / 2 + d / group] = code;
   }
+}
+
+// Paged BF16 key rows (unquantized reference tier): one block per row, through the slot page table.
+__global__ void __launch_bounds__(256)
+Dsv41StoreBf16PagedKernel(const float* __restrict__ src, uint8_t* __restrict__ dst, int rows, int width, int first,
+                          const int* positions, int ratio, Dsv41KvPaging pg) {
+  const int row = blockIdx.x;
+  if (row >= rows) return;
+  if (positions) first = positions[0] / ratio;
+  auto* out = reinterpret_cast<uint16_t*>(Dsv41RowPtr(dst, pg, first + row, size_t(width) * 2u));
+  for (int d = threadIdx.x; d < width; d += 256) out[d] = Dsv41F32ToBf16Bits(src[size_t(row) * width + d]);
+}
+
+// Zeroes rows [first, first + n) of a paged bank (verify rollback of rejected compressed rows).
+__global__ void __launch_bounds__(256)
+Dsv41ClearPagedRowsKernel(uint8_t* __restrict__ flat, Dsv41KvPaging pg, int first, int stride) {
+  uint8_t* row = Dsv41RowPtr(flat, pg, first + int(blockIdx.x), size_t(stride));
+  for (int b = threadIdx.x; b < stride; b += 256) row[b] = 0;
 }
 
 __global__ void __launch_bounds__(256)
@@ -3725,10 +3754,14 @@ Dsv41SigmoidInplaceKernel(float* __restrict__ x, int n) {
 inline constexpr int kDsv41MaxBatchSlots = 8;
 inline constexpr int kDsv41MaxBatchRows = 64;
 
+// The kernels take these structs by value and index their arrays with a slot or row number that the kernel
+// computes. Keep every array element 4 or 8 bytes wide. With a byte array, the gfx1151 compiler (ROCm 10.2) can
+// form a scalar load whose base is the kernel argument address plus a byte index, and the hardware clears the
+// two low bits of that base. Slot b then reads the fields of slot b - 1 (win_bank_len, win_k, comp_k, ring).
 struct Dsv41RowMoeRouteArgs {
-  uint8_t topk[kDsv41MaxBatchRows];
-  uint8_t denom_k[kDsv41MaxBatchRows];
-  uint8_t do_norm[kDsv41MaxBatchRows];
+  int32_t topk[kDsv41MaxBatchRows];
+  int32_t denom_k[kDsv41MaxBatchRows];
+  int32_t do_norm[kDsv41MaxBatchRows];
 };
 
 struct Dsv41BatchedWindowArgs {
@@ -3739,8 +3772,8 @@ struct Dsv41BatchedWindowArgs {
   int row_cnt[kDsv41MaxBatchSlots];
   int prev_len[kDsv41MaxBatchSlots];
   int win_bank_off[kDsv41MaxBatchSlots];
-  uint8_t win_mode[kDsv41MaxBatchSlots];
-  uint8_t row_slot[kDsv41MaxBatchRows];
+  int32_t win_mode[kDsv41MaxBatchSlots];
+  int32_t row_slot[kDsv41MaxBatchRows];
 };
 
 struct Dsv41BatchedCompStepArgs {
@@ -3756,24 +3789,26 @@ struct Dsv41BatchedCompStepArgs {
 
 struct Dsv41BatchedStoreKeyArgs {
   uint8_t* dst_base[kDsv41MaxBatchSlots];
+  Dsv41KvPaging dst_pg[kDsv41MaxBatchSlots];
   int grp_idx[kDsv41MaxBatchRows];
-  uint8_t grp_slot[kDsv41MaxBatchRows];
+  int32_t grp_slot[kDsv41MaxBatchRows];
 };
 
 struct Dsv41BatchedAttnArgs {
   const uint8_t* comp_data[kDsv41MaxBatchSlots];
+  Dsv41KvPaging comp_pg[kDsv41MaxBatchSlots];
   int win_bank_off[kDsv41MaxBatchSlots];
   int win_bank_len[kDsv41MaxBatchSlots];
   int win_k[kDsv41MaxBatchSlots];
   int comp_k[kDsv41MaxBatchSlots];
   int start_pos[kDsv41MaxBatchSlots];
   int row_off[kDsv41MaxBatchSlots];
-  uint8_t win_mode[kDsv41MaxBatchSlots];
-  uint8_t row_slot[kDsv41MaxBatchRows];
+  int32_t win_mode[kDsv41MaxBatchSlots];
+  int32_t row_slot[kDsv41MaxBatchRows];
 };
 
 struct Dsv41GatherRowsArgs {
-  uint8_t src_row[kDsv41MaxBatchRows];
+  int32_t src_row[kDsv41MaxBatchRows];
 };
 
 // Per-row heterogeneous MoE gate supporting mixed (think_moe_top_k, alpha_norm) across slots in one batch.
@@ -4106,13 +4141,14 @@ Dsv41BatchedStoreKeysKernel(const float* __restrict__ src, Dsv41BatchedStoreKeyA
   const int b = static_cast<int>(args.grp_slot[g]);
   const int dst_row = args.grp_idx[g];
   if (!native) {
-    auto* out = reinterpret_cast<uint16_t*>(args.dst_base[b]) + static_cast<size_t>(dst_row) * static_cast<size_t>(width);
+    auto* out = reinterpret_cast<uint16_t*>(
+        Dsv41RowPtr(args.dst_base[b], args.dst_pg[b], dst_row, static_cast<size_t>(width) * 2u));
     const float* sr = src + static_cast<size_t>(g) * static_cast<size_t>(width);
     for (int d = static_cast<int>(threadIdx.x); d < width; d += 256) out[d] = Dsv41F32ToBf16Bits(sr[d]);
     return;
   }
   const int group = index ? 32 : 16;
-  auto* out = args.dst_base[b] + static_cast<size_t>(dst_row) * static_cast<size_t>(width / 2 + width / group);
+  auto* out = Dsv41RowPtr(args.dst_base[b], args.dst_pg[b], dst_row, static_cast<size_t>(width / 2 + width / group));
   const float* sr = src + static_cast<size_t>(g) * static_cast<size_t>(width);
   for (int d = static_cast<int>(threadIdx.x); d < width; d += 256) {
     const float v = sr[d];
@@ -4196,7 +4232,7 @@ Dsv41BatchedSparseAttnSplitKernel(const float* __restrict__ q, const float* __re
   const int b = static_cast<int>(args.row_slot[row]);
   const float* win_bank = win_bank_base + static_cast<size_t>(args.win_bank_off[b]) * static_cast<size_t>(head_dim);
   const int win_bank_len = args.win_bank_len[b];
-  const Dsv41KvBank comp_bank(args.comp_data[b], native);
+  const Dsv41KvBank comp_bank(args.comp_data[b], native, args.comp_pg[b]);
   const int n_topk = args.win_k[b] + args.comp_k[b];
 
   __shared__ float s_red[8];
@@ -4269,7 +4305,7 @@ Dsv41BatchedSparseAttnSplitWmmaKernel(const float* __restrict__ q, const float* 
   const int b = static_cast<int>(args.row_slot[row]);
   const float* win_bank = win_bank_base + static_cast<size_t>(args.win_bank_off[b]) * static_cast<size_t>(R);
   const int win_bank_len = args.win_bank_len[b];
-  const Dsv41KvBank comp_bank(args.comp_data[b], native);
+  const Dsv41KvBank comp_bank(args.comp_data[b], native, args.comp_pg[b]);
   int n_topk = args.win_k[b] + args.comp_k[b];
 
   const int tid = static_cast<int>(threadIdx.x);

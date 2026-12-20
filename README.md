@@ -14,7 +14,7 @@ A native C++/HIP and Rust inference engine for AMD Strix Halo (`gfx1151`), servi
 
 ## Install and serve
 
-**Build from source (recommended)** on system ROCm 10.2 (~9 minutes for all five plugins, ~2 to 3 minutes for one family):
+**Build from source (recommended)** on system ROCm 10.2 (~20 minutes for `./crucible setup`, or ~9 minutes for all plugins / ~2 to 3 for one):
 
 <!-- results:start clone -->
 ```sh

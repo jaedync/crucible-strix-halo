@@ -66,6 +66,7 @@ void Exercise(EngineBackend& engine, SessionBackend& session, int n) {
   first.cache_prefix_tokens = n-7;
   auto reply = Generate(engine,session,first,0);
   auto append = first;
+  append.shared_prefix_tokens = n;  // Preserve the first prompt for the later retry.
   append.ids.insert(append.ids.end(),reply.tokens.begin(),reply.tokens.end());
   append.ids.insert(append.ids.end(),{2,3,110870,4});
   auto follow = Generate(engine,session,append,n+kSteps-1);
@@ -81,6 +82,7 @@ void Exercise(EngineBackend& engine, SessionBackend& session, int n) {
   for (auto* r : {&append,&branch}) {
     r->cache_control = "bypass";
     r->cache_prefix_tokens = 0;
+    r->shared_prefix_tokens = 0;
     r->spec = 0;
   }
   Compare(follow,Generate(engine,session,append,0));

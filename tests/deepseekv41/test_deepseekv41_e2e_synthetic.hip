@@ -29,6 +29,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <string>
 #include <thread>
 #include <unistd.h>
@@ -652,6 +653,118 @@ int main(int argc, char** argv) {
                       t2.done_cached, t3.done_cached, t4.done_cached, t5.done_cached, exact_mode ? 1 : 0);
         }
       }
+    }
+
+    // 3. Unified paged KV pool behind the serve switch (--kv-pages-per-segment): the same conversation through a
+    //    flat serve and a paged serve (with --state-dir) emits the same tokens and cached_tokens counts.
+    {
+      struct ServeRun {
+        std::string ready;
+        std::string pool_status;
+        std::map<int, std::vector<int>> tokens;
+        std::map<int, int> cached;
+      };
+      auto run_serve = [&](std::vector<std::string> extra) -> ServeRun {
+        ServeRun out;
+        std::vector<std::string> argv = {"--streams", "2", "--ctx", "512", "--conversation-cache-mib", "64"};
+        argv.insert(argv.end(), extra.begin(), extra.end());
+        std::vector<const char*> cargs;
+        for (const auto& a : argv) cargs.push_back(a.c_str());
+        LineCapture pcap;
+        crucible_serve_cfg_t pcfg{};
+        pcfg.struct_size = sizeof(pcfg);
+        pcfg.checkpoint = base.c_str();
+        pcfg.args = cargs.data();
+        pcfg.n_args = cargs.size();
+        crucible_serve_t* psrv = nullptr;
+        int32_t pexit = -1;
+        if (vt.serve_start(&pcfg, &CaptureLine, &pcap, &psrv, &pexit) != CRUCIBLE_OK || !psrv) {
+          std::fprintf(stderr, "FAIL paged serve_start exit=%d\n", pexit);
+          ++g_failures;
+          return out;
+        }
+        out.ready = pcap.lines.empty() ? std::string{} : pcap.lines[0];
+        auto psend = [&](const std::string& cmd) {
+          const size_t before = pcap.lines.size();
+          CHECK(vt.serve_command(psrv, cmd.data(), cmd.size()) == CRUCIBLE_OK);
+          std::vector<std::string> evs(pcap.lines.begin() + static_cast<ptrdiff_t>(before), pcap.lines.end());
+          for (const auto& l : evs) {
+            int rid = -1;
+            if (!ExtractIntField(l, "request_id", rid)) continue;
+            int v = -1;
+            if (l.find("\"event\":\"token\"") != std::string::npos && ExtractIntField(l, "id", v)) {
+              out.tokens[rid].push_back(v);
+            } else if (l.find("\"event\":\"done\"") != std::string::npos && ExtractIntField(l, "cached_tokens", v)) {
+              out.cached[rid] = v;
+            } else if (l.find("\"event\":\"error\"") != std::string::npos) {
+              std::fprintf(stderr, "FAIL paged serve error: %s\n", l.c_str());
+              ++g_failures;
+              out.cached[rid] = -1;
+            }
+          }
+          return evs;
+        };
+        auto ids_json = [](const std::vector<int>& ids) {
+          std::string s = "[";
+          for (size_t i = 0; i < ids.size(); ++i) s += (i ? "," : "") + std::to_string(ids[i]);
+          return s + "]";
+        };
+        auto turn = [&](std::vector<std::pair<int, std::vector<int>>> reqs, int max_tokens, int spec) {
+          std::string idlist;
+          for (const auto& [rid, ids] : reqs) {
+            psend("{\"op\":\"open\",\"request_id\":" + std::to_string(rid) + ",\"request\":{\"ids\":" + ids_json(ids) +
+                  ",\"max_tokens\":" + std::to_string(max_tokens) + ",\"spec\":" + std::to_string(spec) +
+                  ",\"temperature\":0.0,\"default_stop\":false}}");
+            idlist += (idlist.empty() ? "" : ",") + std::to_string(rid);
+          }
+          for (const auto& [rid, ids] : reqs) psend("{\"op\":\"prefill\",\"request_id\":" + std::to_string(rid) + "}");
+          const std::string op = spec > 0 ? "verify_step" : "step";
+          for (int guard = 0; guard < 64; ++guard) {
+            std::string live;
+            for (const auto& [rid, ids] : reqs) {
+              if (!out.cached.contains(rid)) live += (live.empty() ? "" : ",") + std::to_string(rid);
+            }
+            if (live.empty()) break;
+            psend("{\"op\":\"" + op + "\",\"request_ids\":[" + live + "]}");
+          }
+        };
+        std::vector<int> p1;
+        for (int i = 0; i < 100; ++i) p1.push_back((i * 7 + 3) % 240 + 5);
+        turn({{201, p1}}, 20, 0);
+        std::vector<int> p2 = p1;
+        p2.insert(p2.end(), out.tokens[201].begin(), out.tokens[201].end());
+        for (int i = 0; i < 5; ++i) p2.push_back(17 + 11 * i);
+        turn({{202, p2}}, 16, 5);
+        std::vector<int> p3(p1.begin(), p1.end());
+        p3.insert(p3.end(), {9, 99, 199});
+        std::vector<int> p4;
+        for (int i = 0; i < 70; ++i) p4.push_back((i * 13 + 1) % 240 + 5);
+        turn({{203, p3}, {204, p4}}, 12, 0);
+        for (const auto& l : psend(R"({"op":"kv_pool_status"})")) {
+          if (l.find("\"event\":\"kv_pool\"") != std::string::npos) out.pool_status = l;
+        }
+        (void)psend(R"({"op":"shutdown"})");
+        int32_t pfin = -1;
+        CHECK(vt.serve_stop(psrv, &pfin) == CRUCIBLE_OK && pfin == 0);
+        return out;
+      };
+      const ServeRun def_paged = run_serve({});
+      const std::string state_dir = (base / "kv_states").string();
+      const ServeRun paged = run_serve({"--kv-pages-per-segment", "4", "--kv-min-segments", "2", "--kv-max-segments",
+                                        "16", "--state-dir", state_dir});
+      CHECK(def_paged.ready.find("\"kv_pool\":true") != std::string::npos);
+      CHECK(paged.ready.find("\"kv_pool\":true") != std::string::npos);
+      CHECK(def_paged.pool_status.find("\"supported\":true") != std::string::npos);
+      CHECK(paged.pool_status.find("\"supported\":true") != std::string::npos);
+      CHECK(paged.pool_status.find("\"spill_enabled\":true") != std::string::npos ||
+            paged.pool_status.find("\"enabled\":true") != std::string::npos);
+      CHECK(def_paged.tokens == paged.tokens);
+      CHECK(def_paged.cached == paged.cached);
+      CHECK(paged.cached.size() == 4u && paged.cached.at(202) > 0 && paged.cached.at(203) > 0);
+      std::printf("  [OK] Default-on paged serve vs small-seg paged+spill: cached 201=%d 202=%d 203=%d 204=%d, identical=%d\n",
+                  paged.cached.count(201) ? paged.cached.at(201) : -1, paged.cached.count(202) ? paged.cached.at(202) : -1,
+                  paged.cached.count(203) ? paged.cached.at(203) : -1, paged.cached.count(204) ? paged.cached.at(204) : -1,
+                  def_paged.tokens == paged.tokens ? 1 : 0);
     }
   } else {
     ++g_failures;

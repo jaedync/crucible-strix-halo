@@ -1704,6 +1704,7 @@ class KvPagePool {
     PageDesc& page = pages_[static_cast<size_t>(page_id)];
     if (page.state != PageState::ColdCached) return;
 
+    const bool is_protected = node.proven;
     RemoveFromEvictionList(node_id);
     const PageKey key = node.key;
     const auto evicted_ckpt = DetachColdLeafNode(node_id);
@@ -1724,7 +1725,7 @@ class KvPagePool {
         --seg.pages_cold;
         ++seg.pages_spilling;
         spilling_.emplace(page_id, SpillingEntry{key, ticket});
-        enqueued_spills_.push_back(EnqueuedSpillDesc{page_id, key, evicted_ckpt});
+        enqueued_spills_.push_back(EnqueuedSpillDesc{page_id, key, evicted_ckpt, is_protected});
         ++stats_.spills_enqueued;
         return;
       }

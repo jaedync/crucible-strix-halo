@@ -103,6 +103,11 @@ class Runner:
         return subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=log or subprocess.DEVNULL,
                                 stderr=subprocess.STDOUT, start_new_session=True)
 
+    def exec(self, argv, env=None):
+        """Replace this process with ARGV (used to forward subcommands to build/crucible)."""
+        argv = _check(argv)
+        os.execvpe(argv[0], argv, dict(os.environ if env is None else env))
+
     def alive(self, pid):
         """True when pid is a running Crucible server. A reused pid of another program does not count."""
         try:

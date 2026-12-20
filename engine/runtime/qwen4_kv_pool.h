@@ -227,6 +227,12 @@ class QsaUnifiedKvController {
     return slot >= 0 && size_t(slot) < slots_.size() && slots_[size_t(slot)].active;
   }
 
+  // Single-threaded engine-loop page I/O for PD export/import (default HIP stream only).
+  size_t PagePayloadBytes() const noexcept { return static_cast<size_t>(opts_.page_payload_bytes); }
+  void ExtractPage(int32_t pool_pid, uint8_t* dst_host) { slab_.ExtractKvPage(pool_pid, dst_host); }
+  void RestorePage(int32_t pool_pid, const uint8_t* src_host) { slab_.RestoreKvPage(pool_pid, src_host); }
+  void Synchronize() { slab_.Synchronize(); }
+
   // Opens a request on `slot`, sharing any cached 64-token prefix pages that have a stored O(1)
   // recurrent checkpoint, expanding GPU segments on demand, and binding the slot page table.
   QsaOpenResult OpenRequest(uint64_t request_id, int slot, uint64_t slot_generation,

@@ -658,14 +658,40 @@ pub fn deepseekv41_live_workspace_bytes(
     persist.saturating_add(phase_engram.max(phase_attn).max(phase_moe).max(phase_post))
 }
 
-/// The native slot includes the packed banks and the reserved int32 token history.
-fn deepseekv41_live_slot_bytes(cfg: &super::formats::DeepseekV41Config, ctx: i64, mtp: bool) -> u64 {
-    let total = deepseekv41_stream_bytes(cfg, ctx, mtp);
-    if !mtp || cfg.num_nextn_predict_layers <= 0 {
-        return total;
+pub const DEEPSEEKV41_KV_PAGE_TOKENS: u64 = 64;
+pub const DEEPSEEKV41_KV_PAGES_PER_SEGMENT: u64 = 4096;
+pub const DEEPSEEKV41_KV_MIN_SEGMENTS: u64 = 2;
+
+/// O(1) fixed per-slot device state (sliding-window rings, DSpark windows, compressor groups).
+/// Mirrors `engine/model/deepseekv41/kv_pool_layout.h::ComputeDsv41PagedKvGeometry().fixed_slot_bytes` byte-for-byte.
+pub fn deepseekv41_fixed_slot_bytes(cfg: &super::formats::DeepseekV41Config, include_mtp: bool) -> u64 {
+    let hd = cfg.head_dim.max(0) as u64;
+    let win_pos = hd.saturating_add(hd / 32);
+    let win_cap = cfg.sliding_window.max(0) as u64;
+    let per_layer_win = align_up_256(win_cap.saturating_mul(win_pos));
+    let window_kv_bytes = align_up_256((cfg.num_hidden_layers.max(0) as u64).saturating_mul(per_layer_win));
+    let mtp_window_kv_bytes = if include_mtp && cfg.num_nextn_predict_layers > 0 {
+        align_up_256((cfg.num_nextn_predict_layers as u64).saturating_mul(per_layer_win))
+    } else {
+        0
+    };
+    let mut comp_state_bytes: u64 = 0;
+    for &src in &cfg.kv_source_layer_ids {
+        let r = cfg.compress_ratio(src);
+        if r > 1 {
+            let state = align_up_256((r as u64).saturating_mul(hd).saturating_mul(4));
+            comp_state_bytes = comp_state_bytes.saturating_add(state.saturating_mul(2));
+        }
     }
-    // Dsv41VerifyRollback saves just the overwritten rows unless a pass
-    // can wrap past the window. FP32 compressor state remains unquantized.
+    window_kv_bytes.saturating_add(mtp_window_kv_bytes).saturating_add(comp_state_bytes)
+}
+
+/// DSpark verify rollback buffer bytes per slot.
+/// Mirrors `engine/model/deepseekv41/kv_pool_layout.h::ComputeDsv41PagedKvGeometry().rollback_bytes` byte-for-byte.
+pub fn deepseekv41_rollback_bytes(cfg: &super::formats::DeepseekV41Config, include_mtp: bool) -> u64 {
+    if !include_mtp || cfg.num_nextn_predict_layers <= 0 {
+        return 0;
+    }
     const VERIFY: u64 = 6;
     let hd = cfg.head_dim.max(0) as u64;
     let window = cfg.sliding_window.max(0) as u64;
@@ -681,7 +707,73 @@ fn deepseekv41_live_slot_bytes(cfg: &super::formats::DeepseekV41Config, ctx: i64
             rollback = rollback.saturating_add(saved.saturating_mul(2));
         }
     }
-    total.saturating_add(rollback)
+    rollback
+}
+
+/// Exact payload bytes of one 64-token unified paged KV page across all KV source layers (native FP4/FP8 tier).
+/// Mirrors `engine/model/deepseekv41/kv_pool_layout.h::ComputeDsv41PagedKvGeometry().page_payload_bytes` byte-for-byte.
+pub fn deepseekv41_page_payload_bytes(cfg: &super::formats::DeepseekV41Config) -> u64 {
+    let hd = cfg.head_dim.max(0) as u64;
+    let ihd = cfg.index_head_dim.max(0) as u64;
+    let comp_pos = hd / 2 + hd / 16;
+    let idx_pos = ihd / 2 + ihd / 32;
+    let mut total: u64 = 0;
+    for &src in &cfg.kv_source_layer_ids {
+        let r = cfg.compress_ratio(src);
+        if r <= 0 {
+            continue;
+        }
+        let rows_per_page = DEEPSEEKV41_KV_PAGE_TOKENS / (r as u64);
+        total = total.saturating_add(rows_per_page.saturating_mul(comp_pos.saturating_add(idx_pos)));
+    }
+    total
+}
+
+/// Exact 256-byte-aligned allocation bytes for one dynamic GPU KV segment of `pages_per_segment` pages.
+/// Mirrors `engine/model/deepseekv41/kv_pool_layout.h::Dsv41PagedKvGeometry::SegmentAllocBytes` byte-for-byte.
+pub fn deepseekv41_segment_alloc_bytes(cfg: &super::formats::DeepseekV41Config, pages_per_segment: u64) -> u64 {
+    if pages_per_segment == 0 {
+        return 0;
+    }
+    let hd = cfg.head_dim.max(0) as u64;
+    let ihd = cfg.index_head_dim.max(0) as u64;
+    let comp_pos = hd / 2 + hd / 16;
+    let idx_pos = ihd / 2 + ihd / 32;
+    let mut total: u64 = 0;
+    for &src in &cfg.kv_source_layer_ids {
+        let r = cfg.compress_ratio(src);
+        if r <= 0 {
+            continue;
+        }
+        let rows_per_page = DEEPSEEKV41_KV_PAGE_TOKENS / (r as u64);
+        let comp_bytes = align_up_256(pages_per_segment.saturating_mul(rows_per_page).saturating_mul(comp_pos));
+        let idx_bytes = align_up_256(pages_per_segment.saturating_mul(rows_per_page).saturating_mul(idx_pos));
+        total = total.saturating_add(comp_bytes).saturating_add(idx_bytes);
+    }
+    total
+}
+
+/// Unified dynamic paged KV pool admission footprint for DeepSeek-V4.1: O(1) fixed per-slot state plus
+/// rollback buffers across `streams`, per-slot speculative overflow pages plus one staging page, and the
+/// minimum pooled segment floor required so at least one full `full_ctx` sequence fits.
+pub fn deepseekv41_pooled_kv_and_slots_bytes(
+    cfg: &super::formats::DeepseekV41Config,
+    streams: i64,
+    full_ctx: i64,
+    include_mtp: bool,
+) -> u64 {
+    if streams <= 0 || full_ctx <= 0 {
+        return 0;
+    }
+    let s = streams as u64;
+    let fixed = s.saturating_mul(
+        deepseekv41_fixed_slot_bytes(cfg, include_mtp).saturating_add(deepseekv41_rollback_bytes(cfg, include_mtp)),
+    );
+    let overflow_and_stage = s.saturating_add(1).saturating_mul(deepseekv41_page_payload_bytes(cfg));
+    let min_pages = (full_ctx as u64).div_ceil(DEEPSEEKV41_KV_PAGE_TOKENS);
+    let min_segs = min_pages.div_ceil(DEEPSEEKV41_KV_PAGES_PER_SEGMENT).max(DEEPSEEKV41_KV_MIN_SEGMENTS);
+    let pool_floor = min_segs.saturating_mul(deepseekv41_segment_alloc_bytes(cfg, DEEPSEEKV41_KV_PAGES_PER_SEGMENT));
+    fixed.saturating_add(overflow_and_stage).saturating_add(pool_floor)
 }
 
 /// Phase-aliased DeepSeek-V4.1 GPU vision workspace bytes, mirroring
@@ -792,8 +884,7 @@ pub fn deepseekv41_layout_fits_uma_with_vision(
         return Err(u64::MAX);
     }
     let prefill = if max_prefill_rows > 0 { max_prefill_rows } else { full_ctx.min(4096) };
-    let full_bytes = (full_streams as u64).saturating_mul(deepseekv41_live_slot_bytes(cfg, full_ctx, include_mtp));
-    let short_bytes = (short_streams as u64).saturating_mul(deepseekv41_live_slot_bytes(cfg, short_ctx, include_mtp));
+    let pooled_slots = deepseekv41_pooled_kv_and_slots_bytes(cfg, streams, full_ctx, include_mtp);
     let workspace = deepseekv41_live_workspace_bytes(cfg, prefill, full_ctx);
     // When --vision 1 is active, reserve the phase-aliased GPU vision scratch workspace (212.5 MiB on Flash 4.1).
     // The checkpoint measurement includes the tower weights only when vision is on.
@@ -814,8 +905,7 @@ pub fn deepseekv41_layout_fits_uma_with_vision(
         .saturating_add(screen)
         .saturating_add(row_cache)
         .saturating_add(pins)
-        .saturating_add(full_bytes)
-        .saturating_add(short_bytes)
+        .saturating_add(pooled_slots)
         .saturating_add(cache_bytes);
     if need < u64::MAX && need <= budget_bytes {
         Ok(need)
@@ -1093,8 +1183,31 @@ mod tests {
         let expanded = 629_145_600 + 537_001_984; // Engram wkv in F16 and BF16 tensors promoted to F32
         let text = native + exl3 + embeddings + expanded + 169_262_336 + 2_667_008; // F32 + descriptor tables
         assert_eq!(text, 117_088_865_024);
-        for (vision, expected) in [(false, 127_293_808_640), (true, 128_488_796_160)] {
+        // Exact Phase 3D paged KV constants matching engine/model/deepseekv41/kv_pool_layout.h.
+        assert_eq!(deepseekv41_fixed_slot_bytes(&cfg, true), 2_930_688);
+        assert_eq!(deepseekv41_rollback_bytes(&cfg, true), 305_152);
+        assert_eq!(deepseekv41_fixed_slot_bytes(&cfg, false), 2_930_688 - 202_752);
+        assert_eq!(deepseekv41_rollback_bytes(&cfg, false), 0);
+        assert_eq!(deepseekv41_page_payload_bytes(&cfg), 56_960);
+        assert_eq!(deepseekv41_segment_alloc_bytes(&cfg, DEEPSEEKV41_KV_PAGES_PER_SEGMENT), 233_308_160);
+        assert_eq!(
+            deepseekv41_pooled_kv_and_slots_bytes(&cfg, 8, 262_144, true),
+            8 * (2_930_688 + 305_152) + 9 * 56_960 + 2 * 233_308_160
+        );
+        assert_eq!(
+            deepseekv41_pooled_kv_and_slots_bytes(&cfg, 1, 1_048_576, true),
+            (2_930_688 + 305_152) + 2 * 56_960 + 4 * 233_308_160
+        );
+        let pooled_1m = deepseekv41_pooled_kv_and_slots_bytes(&cfg, 1, 1_048_576, true);
+        let base_overhead = (6u64 << 30)
+            + deepseekv41_live_workspace_bytes(&cfg, 4096, 1_048_576)
+            + 186_250_496
+            + (256u64 << 20)
+            + 2 * 4096 * cfg.engram_concat_dim() * 4
+            + pooled_1m;
+        for vision in [false, true] {
             let weights = text + if vision { deepseekv41_vision_weight_bytes(&cfg, false) } else { 0 };
+            let expected = weights + base_overhead + if vision { deepseekv41_vision_workspace_bytes(&cfg) } else { 0 };
             let fit = |budget| {
                 deepseekv41_layout_fits_uma_with_vision(
                     budget, weights, 6 << 30, &cfg, 1, 1_048_576, 0, 0, 0, 4096, true, vision,
