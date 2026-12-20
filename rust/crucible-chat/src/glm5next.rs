@@ -84,6 +84,7 @@ enum CallWait {
 
 enum ValueScan {
     At(usize, bool),
+    Cut,
     Wait(CallWait),
 }
 
@@ -166,13 +167,24 @@ fn has_next_argument(slice: &str) -> bool {
 /// GLM emits both raw text and JSON. A tag in a JSON string is data. If the
 /// apparent JSON never closes, EOF disambiguates raw text such as an unmatched quote.
 fn value_end(raw: &str, eof: bool, need_call_end: bool) -> ValueScan {
-    let Some(first) = raw.find(ARG_VALUE_END) else { return ValueScan::Wait(CallWait::Tag) };
-    let plain = ValueScan::At(first, false);
+    let plain_scan = if need_call_end {
+        find_bounded_close(raw, 0)
+    } else {
+        raw.find(ARG_VALUE_END).map_or(Scan::Open, Scan::At)
+    };
+    let plain = match plain_scan {
+        Scan::At(first) => ValueScan::At(first, false),
+        Scan::Off => ValueScan::Cut,
+        Scan::Open | Scan::Broken => ValueScan::Wait(CallWait::Tag),
+    };
     let start = skip(raw, 0);
     if !matches!(raw.as_bytes().get(start), Some(b'{' | b'[' | b'"')) {
         return plain;
     }
-    let boundary = raw[..first].find(TOOL_CALL_END).unwrap_or(first);
+    let boundary = match plain_scan {
+        Scan::At(first) => raw[..first].find(TOOL_CALL_END).unwrap_or(first),
+        Scan::Off | Scan::Open | Scan::Broken => raw.find(TOOL_CALL_END).unwrap_or(raw.len()),
+    };
     let end = match json_end_strict(raw, start) {
         JsonScan::At(end) => end,
         JsonScan::Invalid => return plain,
@@ -201,10 +213,16 @@ fn value_end(raw: &str, eof: bool, need_call_end: bool) -> ValueScan {
     }
     // Two raw fragments can look like one JSON value. Do not read past a
     // new argument after either delimiter, even if the first value was cut.
-    let bound = raw[..close].find(TOOL_CALL_END).map_or(first, |end| first.min(end));
-    if close <= bound {
-        return plain;
-    }
+    let bound = match plain_scan {
+        Scan::At(first) => {
+            let b = raw[..close].find(TOOL_CALL_END).map_or(first, |end| first.min(end));
+            if close <= b {
+                return plain;
+            }
+            b
+        }
+        Scan::Off | Scan::Open | Scan::Broken => raw[..close].find(TOOL_CALL_END).unwrap_or(close),
+    };
     if has_next_argument(&raw[bound..close]) {
         return plain;
     }
@@ -242,6 +260,7 @@ fn call_end(body: &str, eof: bool) -> CallScan {
         let start = cursor + open + ARG_VALUE_START.len();
         let (len, json) = match value_end(&body[start..], eof, true) {
             ValueScan::At(len, json) => (len, json),
+            ValueScan::Cut => return CallScan::At(end),
             ValueScan::Wait(wait) => return CallScan::Wait(wait),
         };
         let close = start + len;
@@ -365,8 +384,13 @@ fn strict_call_end(body: &str, definitions: &Definitions, b: &mut WorkBudget, eo
         }
         let key_start = index + ARG_KEY_START.len();
         let Some(key_end) = body[key_start..].find(ARG_KEY_END).map(|i| key_start + i) else {
-            // A partial closing tag must not trigger the loose scan: an earlier JSON value may contain TOOL_CALL_END.
-            let partial = body[key_start..].split_once('<').is_none_or(|(_, tail)| ARG_KEY_END[1..].starts_with(tail));
+            // Match against declared property keys directly so keys containing `<` stay Open until `</arg_key>`.
+            let rem = &body[key_start..];
+            let partial = properties.as_dict().is_some_and(|p| {
+                p.keys().any(|k| {
+                    k.starts_with(rem) || rem.strip_prefix(k.as_str()).is_some_and(|tail| ARG_KEY_END.starts_with(tail))
+                })
+            });
             return Ok(if partial { Scan::Open } else { Scan::Off });
         };
         let key = &body[key_start..key_end];
@@ -641,7 +665,7 @@ fn split_tool_call_body_for<'a>(
             } else {
                 match value_end(after_val_open, true, false) {
                     ValueScan::At(end, _) => end,
-                    ValueScan::Wait(_) => {
+                    ValueScan::Cut | ValueScan::Wait(_) => {
                         return Err(malformed("missing </arg_value> inside <tool_call>", "parameter_tag"))
                     }
                 }
@@ -649,7 +673,7 @@ fn split_tool_call_body_for<'a>(
         } else {
             match value_end(after_val_open, true, false) {
                 ValueScan::At(end, _) => end,
-                ValueScan::Wait(_) => {
+                ValueScan::Cut | ValueScan::Wait(_) => {
                     return Err(malformed("missing </arg_value> inside <tool_call>", "parameter_tag"))
                 }
             }

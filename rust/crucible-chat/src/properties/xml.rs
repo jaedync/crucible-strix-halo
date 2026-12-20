@@ -144,7 +144,10 @@ fn glm_strict_nullable_untyped_and_typed_parameters_close_open_call() {
             "obj":{"type":"object"},
             "arr":{"type":"array"},
             "num":{"type":"integer"},
-            "flag":{"type":"boolean"}
+            "flt":{"type":"number"},
+            "nil":{"type":"null"},
+            "flag":{"type":"boolean"},
+            "a<b":{"type":"string"}
         }}
     }}));
     let req = crate::tools::output::ToolRequest {
@@ -162,13 +165,38 @@ fn glm_strict_nullable_untyped_and_typed_parameters_close_open_call() {
             assert_eq!(output::parse(Flavor::Glm5Next, &req, &pieces), batch, "{key} {raw:?}");
         }
     }
-    // Adjacent raw quotes on a strict nullable string parameter must stay separate calls.
+    // Adjacent raw quotes on a strict nullable string parameter must stay separate calls across all partitions.
     let pair = "<tool_call>f<arg_key>opt</arg_key><arg_value>\"</arg_value></tool_call>\
                 <tool_call>f<arg_key>opt</arg_key><arg_value>\"</arg_value></tool_call>";
+    for pieces in partitions(pair, &[25, 60]) {
+        assert_eq!(
+            output::parse(Flavor::Glm5Next, &req, &pieces).calls,
+            [("f".into(), json!({"opt": "\""})), ("f".into(), json!({"opt": "\""}))]
+        );
+    }
+    // Property names containing `<` must stay Open when chunked before `</arg_key>` after a JSON value with tags.
+    let lt_call = "<tool_call>f<arg_key>any</arg_key><arg_value>{\"s\":\"</arg_value></tool_call>\"}</arg_value>\
+                   <arg_key>a<b</arg_key><arg_value>ok</arg_value></tool_call>";
+    let lt_batch = output::batch(Flavor::Glm5Next, &req, lt_call);
     assert_eq!(
-        output::parse(Flavor::Glm5Next, &req, &partitions(pair, &[25, 60])[2]).calls,
-        [("f".into(), json!({"opt": "\""})), ("f".into(), json!({"opt": "\""}))]
+        lt_batch.calls,
+        [("f".into(), json!({"any": {"s": "</arg_value></tool_call>"}, "a<b": "ok"}))]
     );
+    let split_mid_key = lt_call.find("a<b").unwrap() + 3;
+    assert_eq!(
+        output::parse(Flavor::Glm5Next, &req, &[&lt_call[..split_mid_key], &lt_call[split_mid_key..]]),
+        lt_batch
+    );
+    for pieces in partitions(lt_call, &[split_mid_key, split_mid_key + 4]) {
+        assert_eq!(output::parse(Flavor::Glm5Next, &req, &pieces), lt_batch);
+    }
+    // Multi-byte UTF-8 right before `</tool_call>` must stream cleanly across every char boundary.
+    let utf8_call = "<tool_call>f<arg_key>opt</arg_key><arg_value>雪雪雪雪</arg_value></tool_call>";
+    let utf8_batch = output::batch(Flavor::Glm5Next, &req, utf8_call);
+    assert_eq!(utf8_batch.calls, [("f".into(), json!({"opt": "雪雪雪雪"}))]);
+    for pieces in partitions(utf8_call, &[46, 55]) {
+        assert_eq!(output::parse(Flavor::Glm5Next, &req, &pieces), utf8_batch);
+    }
     // Malformed wrong-delimiter or invalid-escape values on non-string strict parameters must close open_call().
     for (key, bad) in [
         ("obj", "\"hello"),
@@ -177,6 +205,8 @@ fn glm_strict_nullable_untyped_and_typed_parameters_close_open_call() {
         ("arr", "\"hello"),
         ("arr", "[item"),
         ("num", "\"hello"),
+        ("flt", "\"hello"),
+        ("nil", "\"hello"),
         ("flag", "{unclosed"),
     ] {
         let input = format!("<tool_call>f<arg_key>{key}</arg_key><arg_value>{bad}</arg_value></tool_call>");
@@ -234,7 +264,7 @@ fn glm_long_multi_parameter_stream_keeps_streaming_without_budget_exhaustion() {
 
 #[test]
 fn glm_repeated_cut_calls_and_long_trailing_prose_stay_linear() {
-    // MEDIUM-1: 2,000 repeated cut raw calls followed by one valid call in open_call().
+    // MEDIUM-1: 2,000 repeated cut raw calls followed by one valid call stay O(N) in both ToolOutput and Glm5NextStreamParser.
     let mut cut_seq = String::new();
     for _ in 0..2000 {
         cut_seq.push_str("<tool_call>f<arg_key>雪</arg_key><arg_value>a</tool_call>");
@@ -246,6 +276,17 @@ fn glm_repeated_cut_calls_and_long_trailing_prose_stay_linear() {
         let _ = out.feed(&cut_seq).unwrap();
         assert!(!out.open_call().unwrap());
     }
+    let mut cut_parser = Glm5NextStreamParser::new(false);
+    let _ = cut_parser.feed(&cut_seq);
+    let cut_done = cut_parser.finish("stop");
+    assert_eq!(cut_done.malformed.len(), 2000);
+    assert_eq!(functions(&cut_done.tool_calls), [("f".into(), json!({"雪": "ok"}))]);
+    // A cut raw call followed by an empty call recovers the empty call cleanly.
+    let mut rec_parser = Glm5NextStreamParser::new(false);
+    let _ = rec_parser.feed("<tool_call>f<arg_key>x</arg_key><arg_value>a</tool_call><tool_call>g</tool_call>");
+    let rec_done = rec_parser.finish("stop");
+    assert_eq!(rec_done.malformed.len(), 1);
+    assert_eq!(functions(&rec_done.tool_calls), [("g".into(), json!({}))]);
     // MEDIUM-2: 10,000 streamed prose chunks after a raw quote call stay O(N).
     let mut parser = Glm5NextStreamParser::new(false);
     let _ = parser.feed(&glm_call("\""));
