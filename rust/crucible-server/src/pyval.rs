@@ -45,7 +45,7 @@ impl IntoValue for i64 {
 }
 impl IntoValue for usize {
     fn into_value(self) -> Value {
-        Value::Int(self as i64)
+        (self as u64).into_value()
     }
 }
 impl IntoValue for i32 {
@@ -215,8 +215,62 @@ pub fn monotonic() -> f64 {
 pub fn int_eq(v: Option<&Value>, n: i64) -> bool {
     match v {
         Some(Value::Int(i)) => *i == n,
-        Some(Value::Float(f)) => *f == n as f64,
+        Some(Value::Float(f)) => crucible_chat::value::int_eq_float(n, *f),
         Some(Value::Bool(b)) => (*b as i64) == n,
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn ascii_reply_round_trips_nested_values(
+            key in ".{0,12}",
+            text in ".{0,16}",
+            n in any::<usize>(),
+            signed in any::<i64>(),
+        ) {
+            let object = Value::Dict(
+                crate::dict! {&key => vec![text.into_value(), n.into_value(), signed.into_value(), None::<i64>.into_value()]},
+            );
+            let wire = dumps_reply(&object).unwrap();
+            prop_assert!(wire.is_ascii());
+            let decoded = pyjson::loads(&wire).unwrap();
+            prop_assert_eq!(dumps_log(&decoded), wire);
+            let values = decoded.get(&key).unwrap().as_list().unwrap();
+            prop_assert_eq!(dumps_log(&values[1]), n.to_string());
+            prop_assert_eq!(as_int(Some(&values[2])), Some(signed));
+            prop_assert!(values[3].is_null());
+        }
+
+        #[test]
+        fn exact_integer_float_comparison(n in any::<i64>()) {
+            let rounded = n as f64;
+            prop_assert_eq!(int_eq(Some(&Value::Float(rounded)), n), rounded as i128 == i128::from(n));
+        }
+
+        #[test]
+        fn unicode_offsets_count_scalars(text in ".{0,40}", offset in 0usize..50) {
+            let chars: Vec<_> = text.chars().collect();
+            prop_assert_eq!(py_len(&text), chars.len());
+            prop_assert_eq!(
+                py_slice_from(&text, offset),
+                chars[offset.min(chars.len())..].iter().collect::<String>()
+            );
+        }
+    }
+
+    #[test]
+    fn float_equality_does_not_round_the_integer() {
+        assert!(!int_eq(Some(&Value::Float(9007199254740992.0)), 9007199254740993));
+    }
+
+    #[test]
+    fn usize_preserves_the_full_unsigned_range() {
+        assert_eq!(dumps_reply(&usize::MAX.into_value()).unwrap(), usize::MAX.to_string());
     }
 }

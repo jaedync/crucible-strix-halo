@@ -136,11 +136,19 @@ pub(crate) fn resolve<'a>(body: &'a Dict, o: &'a ValidateOptions) -> Result<(&'a
         return Ok((name, Modifiers { passes: DEFAULT_LOOP_PASSES, ..Modifiers::default() }));
     }
     let roots = std::iter::once(&o.model).chain(aliases());
+    let mut best_mode: Option<(usize, Modifiers)> = None;
     let mut best_err: Option<(usize, SuffixError)> = None;
     for base in roots {
         let Some(tail) = name.strip_prefix(base.as_str()) else { continue };
         match parse_suffix(tail) {
-            Ok(mode) => return Ok((name, mode)),
+            // Discovery lists combinations relative to the primary ID, not the aliases.
+            Ok(mode) if base == &o.model => return Ok((name, mode)),
+            Ok(mode) => {
+                // An alias can contain a valid modifier sequence of a shorter root.
+                if best_mode.is_none_or(|(len, _)| base.len() > len) {
+                    best_mode = Some((base.len(), mode));
+                }
+            }
             Err(SuffixError::NotModifier) => {}
             Err(err) => {
                 // Keep the error from the longest matching base when aliases share a prefix.
@@ -149,6 +157,9 @@ pub(crate) fn resolve<'a>(body: &'a Dict, o: &'a ValidateOptions) -> Result<(&'a
                 }
             }
         }
+    }
+    if let Some((_, mode)) = best_mode {
+        return Ok((name, mode));
     }
     match best_err.map(|(_, err)| err) {
         Some(SuffixError::BadPasses) => Err(ApiError::param(
@@ -165,6 +176,42 @@ pub(crate) fn resolve<'a>(body: &'a Dict, o: &'a ValidateOptions) -> Result<(&'a
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn advertised_modes_round_trip_opaque_roots(root in "[水a-z-]{1,12}", mask in 0u8..8) {
+            let alias = format!("{root}-canon");
+            let options = opts_with_aliases("primary", &[&root, &alias]);
+            let modes: Vec<_> = Modifiers::advertised(mask & 4 != 0, mask & 2 != 0, mask & 1 != 0).collect();
+            prop_assert_eq!(modes.len(), 1 << mask.count_ones());
+            for mode in modes {
+                let body = req(&mode.id(&alias));
+                let (_, actual) = resolve(&body, &options).unwrap();
+                prop_assert_eq!(actual.names().collect::<Vec<_>>(), mode.names().collect::<Vec<_>>());
+                prop_assert_eq!(actual.passes, mode.passes);
+            }
+        }
+
+        #[test]
+        fn explicit_loop_counts_have_one_decimal_form(
+            n in -12i64..16,
+            padded in any::<bool>(),
+            legacy in any::<bool>(),
+        ) {
+            let marker = if legacy { "looped" } else { "loop" };
+            let zero = if padded { "0" } else { "" };
+            let body = req(&format!("m-{marker}-t{zero}{n}"));
+            let opts = ValidateOptions::new("m");
+            let mode = resolve(&body, &opts);
+            if !padded && (1..=MAX_LOOP_PASSES).contains(&n) {
+                prop_assert_eq!(mode.unwrap().1.passes, n);
+            } else {
+                let err = mode.unwrap_err();
+                prop_assert_eq!((err.status, err.param.as_deref()), (400, Some("model")));
+            }
+        }
+    }
 
     fn opts_with_aliases(model: &str, aliases: &[&str]) -> ValidateOptions {
         let mut o = ValidateOptions::new(model);
@@ -237,5 +284,23 @@ mod tests {
         let err = resolve(&overlap_bad_passes, &overlap).unwrap_err();
         assert_eq!(err.status, 400);
         assert!(err.message.contains(&format!("1 to {MAX_LOOP_PASSES}")), "got {:?}", err.message);
+    }
+
+    #[test]
+    fn advertised_primary_mode_precedes_an_alias_suffix() {
+        let options = opts_with_aliases("m", &["m-loop"]);
+        let body = req("m-loop-ablit");
+        let (_, mode) = resolve(&body, &options).unwrap();
+        assert!(mode.ablate);
+        assert_eq!(mode.passes, DEFAULT_LOOP_PASSES);
+    }
+
+    #[test]
+    fn a_modifier_in_the_longest_alias_is_opaque() {
+        let options = opts_with_aliases("primary", &["m", "m-canon"]);
+        let body = req("m-canon-loop");
+        let (_, mode) = resolve(&body, &options).unwrap();
+        assert!(!mode.canon);
+        assert_eq!(mode.passes, DEFAULT_LOOP_PASSES);
     }
 }

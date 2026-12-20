@@ -46,3 +46,32 @@ pub(super) fn finish(
     let answer = delta.content + &end.tail_content;
     (reasoning, answer, Some(end))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crucible_chat::inkling2::{CONTENT_TEXT, CONTENT_THINKING, END_MESSAGE, EOS_TOKEN, MESSAGE_MODEL};
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn channel_boundaries_survive_delayed_decode(
+            thought in "[ab水]{0,12}",
+            answer in "[xy🍏]{0,12}",
+            end in any::<bool>(),
+            cut in any::<usize>(),
+        ) {
+            let eos = if end { EOS_TOKEN } else { "" };
+            let text = format!(
+                "{MESSAGE_MODEL}{CONTENT_THINKING}{thought}{END_MESSAGE}{MESSAGE_MODEL}{CONTENT_TEXT}{answer}{eos}"
+            );
+            let at = text.floor_char_boundary(cut % (text.len() + 1));
+            let mut parser = Inkling2StreamParser::default();
+            let delta = parser.feed(&text[..at]);
+            let (r, a, finished) = finish(&mut parser, &text[at..], "length");
+            prop_assert_eq!(delta.reasoning_content + &r, thought);
+            prop_assert_eq!(delta.content + &a, answer);
+            prop_assert_eq!(finished.unwrap().finish_reason, if end { "stop" } else { "length" });
+        }
+    }
+}

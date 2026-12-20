@@ -223,7 +223,6 @@ fn decode_fields(
     {
         return Ok(None);
     }
-    owner.insert("decode_line_t".into(), now.clone());
     let mut fields = Dict::new();
     fields.insert("request_id".into(), get(owner, "request_id"));
     fields.insert("completion_tokens".into(), done);
@@ -234,7 +233,11 @@ fn decode_fields(
     }
     fields.insert("elapsed_s".into(), sub(&now, &start)?);
     client_value(&mut fields, owner.get("client_request_id"));
-    Ok(decode_text(&fields))
+    let line = decode_text(&fields);
+    if line.is_some() {
+        owner.insert("decode_line_t".into(), now);
+    }
+    Ok(line)
 }
 
 /// final_decode_line(turn_text, owner): the last crucible_decode line of a speculative turn, with the values of its
@@ -271,4 +274,86 @@ pub fn emit_turn(turn_text: &str, owner: &mut Dict, emit: &mut dyn FnMut(&str)) 
         emit(&decode);
     }
     emit(turn_text);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dict;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn draft_columns_sum_only_complete_histograms(
+            counts in prop::collection::vec(0i64..32, 1..6),
+            index in 0usize..4,
+        ) {
+            let mut jobs: Vec<_> = counts
+                .iter()
+                .map(|&n| {
+                    let mut fields = dict! {"draft_ms" => n as f64, "draft_passes" => n};
+                    for (name, len) in DRAFT_LIST_FIELDS {
+                        fields
+                            .insert(name.into(), Value::List((0..len).map(|k| Value::Int(n + k as i64)).collect()));
+                    }
+                    fields
+                })
+                .collect();
+            let combined = |jobs: &[Dict]| draft_position_fields(&jobs.iter().collect::<Vec<_>>());
+            let fields = combined(&jobs);
+            for (name, len) in DRAFT_LIST_FIELDS {
+                let column = fields[name].as_list().unwrap();
+                prop_assert_eq!(column.len(), len);
+                for (k, cell) in column.iter().enumerate() {
+                    prop_assert_eq!(
+                        crate::pyval::as_int(Some(cell)),
+                        Some(counts.iter().map(|n| n + k as i64).sum::<i64>())
+                    );
+                }
+            }
+            jobs[0].shift_remove(DRAFT_LIST_FIELDS[index].0);
+            prop_assert!(combined(&jobs).is_empty());
+        }
+
+        #[test]
+        fn decode_lines_obey_the_interval_and_final_state(
+            ticks in prop::collection::vec(0u16..9, 1..18),
+            cap in 1i64..12,
+        ) {
+            let mut owner = dict! {"speculative" => true, "t_first_token" => 0.0};
+            let (mut last, mut now) = (0, 0);
+            for (step, tick) in ticks.iter().enumerate() {
+                now += tick;
+                note_token(
+                    &mut owner,
+                    &dict! {"spec_steps" => step + 1, "draft_proposed" => 2 * step, "draft_accepted" => step},
+                );
+                let line = decode_line(&mut owner, None, Some(cap), f64::from(now) / 4.0, 1.0);
+                prop_assert_eq!(line.is_some(), now - last >= 4);
+                if let Some(line) = line {
+                    last = now;
+                    let body = pyjson::loads(line.strip_prefix("crucible_decode ").unwrap()).unwrap();
+                    prop_assert_eq!(
+                        crate::pyval::as_int(body.get("completion_tokens")),
+                        Some(cap.min(step as i64 + 1))
+                    );
+                }
+            }
+            let mut lines = vec![];
+            emit_turn(r#"crucible_turn {"spec_rounds":1,"draft_proposed":1}"#, &mut owner, &mut |s| {
+                lines.push(s.to_owned())
+            });
+            prop_assert_eq!(lines.len(), 2);
+            prop_assert!(lines[0].starts_with("crucible_decode "));
+            prop_assert!(decode_line(&mut owner, None, None, 100.0, 1.0).is_none());
+        }
+    }
+
+    #[test]
+    fn failed_log_does_not_suppress_the_next_decode() {
+        let mut owner = crate::dict! {"speculative" => true, "t_first_token" => 0.0};
+        note_token(&mut owner, &crate::dict! {"spec_steps" => 1, "draft_proposed" => 2, "draft_accepted" => 1});
+        assert!(decode_line(&mut owner, None, None, f64::INFINITY, 1.0).is_none());
+        assert!(decode_line(&mut owner, None, None, 1.0, 1.0).is_some());
+    }
 }

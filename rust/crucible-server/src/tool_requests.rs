@@ -336,3 +336,72 @@ pub fn chat_messages(
 }
 
 pub fn _unused(_: Dict) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn named(name: &str) -> Value {
+        Value::Dict(dict! {"type" => "function", "function" => dict! {"name" => name}})
+    }
+
+    proptest! {
+        #[test]
+        fn choices_must_name_an_advertised_function(name in "[a-z_-]{1,20}", advertised in any::<bool>()) {
+            let tools = if advertised { validate_tools(&Value::List(vec![named(&name)])).unwrap() } else { vec![] };
+            for (choice, ok) in [
+                (named(&name), advertised),
+                (named("other1"), false),
+                (Value::str("required"), advertised),
+                (Value::str("auto"), true),
+                (Value::str("none"), true),
+            ] {
+                match validate_choice(&choice, &tools) {
+                    Ok(v) => {
+                        prop_assert!(ok);
+                        prop_assert!(crucible_chat::value::py_eq(&v, &choice));
+                    }
+                    Err(e) => {
+                        prop_assert!(!ok);
+                        prop_assert_eq!((e.status, e.param.as_deref()), (400, Some("tool_choice")));
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn each_pending_call_needs_one_result(n in 1usize..7, reverse in any::<bool>(), bad in 0u8..4) {
+            let calls = (0..n)
+                .map(|k| {
+                    Value::Dict(dict! {"id" => k.to_string(), "type" => "function",
+                    "function" => dict! {"name" => "get", "arguments" => "{}"}})
+                })
+                .collect::<Vec<_>>();
+            let mut items = vec![
+                Value::Dict(dict! {"role" => "user", "content" => "query"}),
+                Value::Dict(dict! {"role" => "assistant", "tool_calls" => calls}),
+            ];
+            let result = |id: usize, name: &str| {
+                Value::Dict(
+                    dict! {"role" => "tool", "tool_call_id" => id.to_string(), "name" => name, "content" => "水"},
+                )
+            };
+            items.extend((0..n).map(|k| result(if reverse { n - 1 - k } else { k }, "get")));
+            let normalize = |items| chat_messages(Some(&Value::List(items)), None, &mut vec![]);
+            let valid = normalize(items.clone()).unwrap();
+            let again = normalize(valid.clone()).unwrap();
+            prop_assert!(crucible_chat::value::py_eq(&Value::List(valid), &Value::List(again)));
+            match bad {
+                0 => {
+                    items.pop();
+                }
+                1 => items.push(result(0, "get")),
+                2 => items[2] = result(n, "get"),
+                _ => items[2] = result(if reverse { n - 1 } else { 0 }, "put"),
+            }
+            let e = normalize(items).unwrap_err();
+            prop_assert_eq!((e.status, e.param.as_deref()), (400, Some("messages")));
+        }
+    }
+}

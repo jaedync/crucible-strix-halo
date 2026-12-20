@@ -136,7 +136,7 @@ pub(crate) fn prefill_line_with_rows(
         return format!("crucible_prefill {text}");
     }
     let mut fields = Dict::new();
-    fields.insert("request_id".into(), get(turn, "request_id"));
+    fields.insert("request_id".into(), crate::metrics::log_id(turn.get("request_id")));
     fields.insert("error".into(), Value::str("unloggable metrics"));
     client_value(&mut fields, crid);
     format!("crucible_prefill {}", dumps_log(&Value::Dict(fields)))
@@ -210,7 +210,7 @@ pub fn engine_error_line(
     use sha2::{Digest, Sha256};
     let word = crate::metrics_engine::loggable(error);
     let mut fields = Dict::new();
-    fields.insert("request_id".into(), request_id.clone());
+    fields.insert("request_id".into(), crate::metrics::log_id(Some(request_id)));
     fields.insert("op".into(), Value::str(op));
     fields.insert("error".into(), Value::str(word));
     fields.insert("recoverable".into(), Value::Bool(recoverable));
@@ -281,6 +281,45 @@ pub fn worker_error_line(error: &WorkerError) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn prefix_counts_conserve_prompt_tokens(
+            prompt in any::<i64>(),
+            cached in any::<i64>(),
+            bits in any::<u64>(),
+        ) {
+            let elapsed = f64::from_bits(bits);
+            let line = prefix_cache_line(&Value::Int(1), None, prompt, cached, Some(elapsed), None);
+            let v =
+                crate::api::parse_body(line.strip_prefix("crucible_prefix_cache ").unwrap().as_bytes()).unwrap();
+            let n = |key| crate::pyval::as_int(v.get(key)).unwrap();
+            prop_assert_eq!(n("prompt_tokens"), prompt.max(0));
+            prop_assert_eq!(n("cached_tokens"), cached.max(0).min(prompt.max(0)));
+            prop_assert_eq!(n("prefill_tokens") + n("cached_tokens"), n("prompt_tokens"));
+            let pct = crate::pyval::as_f64(v.get("hit_pct")).unwrap();
+            let expected = if prompt <= 0 { 0.0 } else { n("cached_tokens") as f64 / prompt as f64 * 100.0 };
+            prop_assert!((pct - expected).abs() <= 0.005000001);
+            prop_assert_eq!(v.get("restore_ms").is_some(), elapsed >= 0.0 && (elapsed * 1000.0).is_finite());
+        }
+
+        #[test]
+        fn trace_matches_bounded_history(
+            limit in 0usize..12,
+            ends in prop::collection::vec(0u16..100, 0..30),
+            threshold in 0u16..100,
+        ) {
+            let trace = Trace::new(limit);
+            for &end in &ends {
+                trace.add(entry(f64::from(end)));
+            }
+            let actual: Vec<_> = trace.since(f64::from(threshold)).iter().map(|e| e.t_end as u16).collect();
+            let expected: Vec<_> =
+                ends[ends.len().saturating_sub(limit)..].iter().copied().filter(|&n| n >= threshold).collect();
+            prop_assert_eq!(actual, expected);
+        }
+    }
 
     fn entry(t_end: f64) -> TraceEntry {
         TraceEntry {

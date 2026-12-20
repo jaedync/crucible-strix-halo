@@ -88,7 +88,14 @@ pub const CLASS_KEYS: [&str; 3] = ["think_tokens", "tool_tokens", "answer_tokens
 
 /// finalize(turn, event): usage.crucible_metrics. A metrics fault must not stop the worker, so it yields None.
 pub fn finalize(turn: &Dict, event: &Dict) -> Option<Dict> {
-    finalize_fields(turn, event).ok()
+    // Isolate a bad measurement so strict replies and turn logs retain the other fields.
+    let mut fields = finalize_fields(turn, event).ok()?;
+    for value in fields.values_mut() {
+        if !crate::metrics::finite(value) {
+            *value = Value::Null;
+        }
+    }
+    Some(fields)
 }
 
 /// _finalize
@@ -162,8 +169,8 @@ fn finalize_fields(turn: &Dict, event: &Dict) -> Py<Dict> {
 fn non_negative_float(v: Option<&Value>) -> Option<f64> {
     match v {
         Some(Value::Int(i)) if *i >= 0 => Some(*i as f64),
-        Some(Value::Float(f)) if *f >= 0.0 => Some(*f),
-        Some(Value::Big(b)) if !b.starts_with('-') => b.parse().ok(),
+        Some(Value::Float(f)) if f.is_finite() && *f >= 0.0 => Some(*f),
+        Some(Value::Big(b)) if !b.starts_with('-') => b.parse::<f64>().ok().filter(|f| f.is_finite()),
         _ => None,
     }
 }
@@ -298,7 +305,7 @@ pub fn turn_line(summary: Option<&Dict>, event: &Dict, draft: Option<&Dict>, loa
         // A log line must never stop the worker.
         None => {
             let mut short = Dict::new();
-            short.insert("request_id".into(), get(&fields, "request_id"));
+            short.insert("request_id".into(), crate::metrics::log_id(fields.get("request_id")));
             short.insert("error".into(), Value::str("unloggable metrics"));
             client_value(&mut short, fields.get("client_request_id"));
             format!("crucible_turn {}", crate::pyval::dumps_log(&Value::Dict(short)))
@@ -341,14 +348,14 @@ fn closed_classes(first: &Dict, cont: &Dict, closed_at: i64, forced: i64, total:
     if ![first, cont].iter().any(|t| t.contains_key("think_tokens") || t.contains_key("answer_tokens")) {
         return fields;
     }
-    let think = closed_at + forced;
+    let Some(think) = closed_at.checked_add(forced) else { return fields };
     let tool = match cont.get("tool_tokens") {
         None => 0,
         Some(Value::Int(n)) => *n,
         Some(Value::Bool(b)) => i64::from(*b),
         Some(_) => return fields,
     };
-    if think.min(tool).min(total - think - tool) < 0 {
+    if !(0..=total).contains(&think) || !(0..=total - think).contains(&tool) {
         return fields;
     }
     fields.insert("think_tokens".into(), Value::Int(think));
@@ -450,4 +457,96 @@ fn merge_line(line: &str, extra: Dict) -> Option<String> {
     merged.extend(extra.iter().map(|(k, v)| (k.clone(), round4(v))));
     let options = DumpOptions { allow_nan: false, ..DumpOptions::python(true) };
     pyjson::dumps_with(&Value::Dict(merged), &options).ok().map(|text| format!("crucible_turn {text}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dict;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn continuation_conserves_generated_and_forced_tokens(
+            before in 0i64..1000,
+            forced in 0i64..10,
+            tools in 0i64..100,
+            answer in 0i64..500,
+        ) {
+            let mut first = crate::metrics::new_turn_for(Value::Int(1));
+            let mut cont = crate::metrics::new_turn_for(Value::Int(2));
+            first.insert("think_tokens".into(), Value::Int(before));
+            cont.insert("tool_tokens".into(), Value::Int(tools));
+            let closed = ThinkCap { tokens: before, by: "budget" };
+            let event = dict! {"completion_tokens" => before + forced + tools + answer};
+            let next = dict! {"completion_tokens" => tools + answer};
+            let line = request_line(&first, &event, Some((&cont, &closed, &next)));
+            let v = pyjson::loads(line.strip_prefix("crucible_turn ").unwrap()).unwrap();
+            for (key, expected) in [
+                ("generated_tokens", before + tools + answer),
+                ("forced_tokens", forced),
+                ("think_tokens", before + forced),
+                ("tool_tokens", tools),
+                ("answer_tokens", answer),
+                ("cont_request_id", 2),
+            ] {
+                prop_assert_eq!(crate::pyval::as_int(v.get(key)), Some(expected));
+            }
+        }
+
+        #[test]
+        fn chunk_times_preserve_gaps_and_rows(
+            chunks in prop::collection::vec((0u16..10, 1u16..30,1i64..128), 1..12),
+        ) {
+            let mut turn = crate::metrics::new_turn();
+            let (mut now, mut work, mut rows) = (0.0, 0.0, 0);
+            turn.insert("t_first_gpu".into(), Value::Float(now));
+            for (gap, duration, count) in chunks {
+                let start = now + f64::from(gap);
+                now = start + f64::from(duration);
+                work += f64::from(duration);
+                rows += count;
+                crate::metrics::add_chunk(&mut turn, start, now, Some(count)).unwrap();
+            }
+            turn.insert("t_prefill_end".into(), Value::Float(now));
+            let summary = finalize(&turn, &Dict::new()).unwrap();
+            prop_assert_eq!(crate::pyval::as_f64(summary.get("prefill_s")), Some(work));
+            prop_assert_eq!(crate::pyval::as_f64(summary.get("between_chunks_s")), Some(now - work));
+            prop_assert_eq!(crate::pyval::as_int(Some(&chunk_rows(&turn))), Some(rows));
+        }
+    }
+
+    #[test]
+    fn invalid_closed_counts_cannot_overflow() {
+        let first = dict! {"think_tokens" => 1};
+        let turn = dict! {"tool_tokens" => i64::MAX};
+        assert!(closed_classes(&first, &turn, 2, 0, 0).is_empty());
+        assert!(closed_classes(&first, &turn, i64::MAX, 1, 1).is_empty());
+    }
+
+    #[test]
+    fn cache_time_overflow_does_not_discard_valid_metrics() {
+        let event = dict! {"restore_seconds" => f64::INFINITY, "cache_bytes" => 9};
+        let line = turn_line(None, &event, None, None);
+        assert!(line.contains(r#""cache_bytes": 9"#), "{line}");
+        assert!(!line.contains("restore_s"));
+    }
+
+    #[test]
+    fn bad_optional_memory_preserves_the_turn_identity() {
+        let event = dict! {"memory" => dict! {"bytes" => f64::NAN}};
+        let summary = finalize(&crate::metrics::new_turn_for(Value::Int(7)), &event).unwrap();
+        assert!(summary["memory"].is_null());
+        assert!(matches!(summary["request_id"], Value::Int(7)));
+        crate::pyval::dumps_reply(&Value::Dict(summary)).unwrap();
+    }
+
+    #[test]
+    fn invalid_timing_cannot_break_the_metrics_reply() {
+        let event = dict! {"restore_seconds" => f64::INFINITY, "prefill_seconds" => f64::NAN};
+        let fields = finalize(&crate::metrics::new_turn(), &event).unwrap();
+        assert!(fields["prefill_s"].is_null());
+        assert!(fields["restore_s"].is_null());
+        crate::pyval::dumps_reply(&Value::Dict(fields)).unwrap();
+    }
 }

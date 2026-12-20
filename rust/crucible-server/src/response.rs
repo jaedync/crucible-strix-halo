@@ -504,6 +504,8 @@ impl CompletionResponse {
             None => return Err(ApiError::status(format!("{family} returned an unrequested tool call."), 502).into()),
         };
         if calls.is_empty() {
+            // An explicit end marker on the last allowed token is not a truncation.
+            let reason = if eos_seen && reason == "length" { "stop" } else { reason };
             return Ok((Value::Dict(message), deltas, reason.into()));
         }
         if text.is_empty() {
@@ -725,6 +727,213 @@ impl CompletionResponse {
 mod tests {
     //! Mirrors of server/tests/test_hy4_format.py ResponseWiringTests.
     use super::*;
+    use crate::conn::Conn;
+    use crate::service::StderrLog;
+    use crate::traits::{Backend, JobRef, Tokenizer};
+    use crucible_chat::pyjson;
+    use proptest::prelude::*;
+    use std::sync::Arc;
+
+    struct Capture(Vec<u8>);
+    impl Conn for Capture {
+        fn send_response(&mut self, status: u16) {
+            assert_eq!(status, 200);
+        }
+        fn send_header(&mut self, _: &str, _: &str) {}
+        fn end_headers(&mut self) -> Res<()> {
+            Ok(())
+        }
+        fn write(&mut self, data: &[u8]) -> Res<()> {
+            self.0.extend_from_slice(data);
+            Ok(())
+        }
+        fn client_gone(&mut self) -> bool {
+            false
+        }
+        fn read_body(&mut self, _: usize) -> Res<Vec<u8>> {
+            unreachable!()
+        }
+        fn client_address(&self) -> Option<String> {
+            None
+        }
+        fn log(&self, _: &str) {}
+        fn local_port(&self) -> u16 {
+            0
+        }
+        fn into_any(self: Box<Self>) -> Box<dyn std::any::Any> {
+            self
+        }
+    }
+
+    // Step can hold a partial scalar or the entire suffix until decode.
+    struct Pieces {
+        family: &'static str,
+        text: String,
+        cuts: [usize; 3],
+    }
+    impl Backend for Pieces {
+        fn submit(&self, _: &[i64], _: &Request, _: &Dict) -> Res<JobRef> {
+            unreachable!()
+        }
+    }
+
+    impl Tokenizer for Pieces {
+        fn has(&self, _: &str) -> bool {
+            false
+        }
+        fn flag(&self, name: &str) -> bool {
+            name == self.family
+        }
+        fn encode(&self, _: &Request) -> Res<Vec<i64>> {
+            unreachable!()
+        }
+        fn encode_images(&self, _: &Request) -> Res<(Vec<i64>, Vec<i64>)> {
+            unreachable!()
+        }
+        fn render_chat(&self, _: &Request) -> Res<String> {
+            unreachable!()
+        }
+        fn stream(&self) -> Res<StreamState> {
+            Ok(Value::Null.into())
+        }
+        fn step(&self, _: &StreamState, token: i64) -> Res<String> {
+            if token == i64::from(crucible_chat::inkling2::EOS_TOKEN_ID) {
+                return Ok(String::new());
+            }
+            let i = token as usize;
+            Ok(self.text[self.cuts[i]..self.cuts[i + 1]].into())
+        }
+        fn decode(&self, _: &[i64]) -> Res<String> {
+            Ok(self.text.clone())
+        }
+    }
+
+    fn frames(request: &Request, family: &'static str, text: &str, offsets: [usize; 2], last_id: i64) -> Vec<Value> {
+        let [a, b] = offsets.map(|offset| text.floor_char_boundary(offset % (text.len() + 1)));
+        let pieces = Arc::new(Pieces { family, text: text.into(), cuts: [0, a.min(b), a.max(b)] });
+        let log = Arc::new(StderrLog);
+        let service = Service::new(pieces.clone(), pieces, Default::default(), None, None, log.clone());
+        let mut wire = Wire {
+            conn: Box::new(Capture(vec![])),
+            response_started: false,
+            close_connection: false,
+            last_write: 0.0,
+            jobs: vec![],
+            client_request_id: None,
+            log,
+            canary: false,
+        };
+        let mut response = CompletionResponse::new(&service, request, &[1], None).unwrap();
+        response.start(&mut wire).unwrap();
+        if !text.is_empty() {
+            for id in [0, last_id] {
+                response.token(&mut wire, &service, id, Value::Null).unwrap();
+            }
+        }
+        response.finish(&mut wire, &service, &dict! {"finish_reason" => "length"}).unwrap();
+        assert!(wire.close_connection);
+        let raw = wire.conn.into_any().downcast::<Capture>().unwrap().0;
+        let body = String::from_utf8(raw).unwrap();
+        if !request.stream {
+            return vec![pyjson::loads(&body).unwrap()];
+        }
+        let data = body.strip_suffix("data: [DONE]\n\n").unwrap();
+        data.split_terminator("\n\n").map(|s| pyjson::loads(s.strip_prefix("data: ").unwrap()).unwrap()).collect()
+    }
+
+    proptest! {
+        #[test]
+        fn inkling_end_marker_beats_length_only_when_complete(
+            cut in any::<usize>(),
+            end in any::<bool>(),
+            stream in any::<bool>(),
+        ) {
+            let mut request = Request::new("chat", "m", 2, 0);
+            request.stream = stream;
+            let mut text = String::from("<|message_model|><|content_text|>answer");
+            if end {
+                text.push_str(crucible_chat::inkling2::EOS_TOKEN);
+            }
+            let output = frames(&request, "inkling2", &text, [cut, text.len()], 1);
+            let last = choice(output.last().unwrap());
+            prop_assert_eq!(
+                last.get("finish_reason").and_then(Value::as_str),
+                Some(if end { "stop" } else { "length" })
+            );
+        }
+    }
+
+    fn choice(frame: &Value) -> &Value {
+        &frame.get("choices").unwrap().as_list().unwrap()[0]
+    }
+
+    #[test]
+    fn native_eos_id_needs_no_decoded_marker() {
+        let mut request = Request::new("chat", "m", 2, 0);
+        let text = "<|message_model|><|content_text|>水";
+        let eos = i64::from(crucible_chat::inkling2::EOS_TOKEN_ID);
+        for stream in [true, false] {
+            request.stream = stream;
+            let output = frames(&request, "inkling2", text, [text.len(); 2], eos);
+            let reason = choice(output.last().unwrap()).get("finish_reason").and_then(Value::as_str);
+            assert_eq!(reason, Some("stop"));
+        }
+    }
+
+    #[test]
+    fn native_eos_at_the_token_limit_is_a_stop() {
+        let request = Request::new("chat", "m", 2, 0);
+        let text = "<|message_model|><|content_text|>水<|content_model_end_sampling|>";
+        let output = frames(&request, "inkling2", text, [0, text.len()], 1);
+        assert_eq!(choice(&output[0]).get("finish_reason").and_then(Value::as_str), Some("stop"));
+    }
+
+    proptest! {
+        #[test]
+        fn split_output_matches_whole_reply(
+            prefix in "[水🍏ab]{0,16}",
+            suffix in prop::sample::select(&["", "止", "止🌎x"]),
+            offsets in any::<[usize; 2]>(),
+            chat in any::<bool>(),
+        ) {
+            let mut request = Request::new(if chat { "chat" } else { "completion" }, "m", 2, 0);
+            request.stop = vec!["止🌎".into()];
+            let text = prefix + suffix;
+            let whole = frames(&request, "", &text, [0, text.len()], 1);
+            let full = choice(&whole[0]);
+            request.stream = true;
+            request.include_usage = true;
+            let mut stream = frames(&request, "", &text, offsets, 1);
+            let usage = stream.pop().unwrap();
+            prop_assert_eq!(
+                pyjson::dumps(usage.get("usage").unwrap()),
+                pyjson::dumps(whole[0].get("usage").unwrap())
+            );
+            let last = choice(stream.last().unwrap());
+            let expected = text.split_once("止🌎");
+            let visible = expected.map_or(text.as_str(), |(s, _)| s);
+            let content = |v: &Value| {
+                if chat {
+                    v.get("content").and_then(Value::as_str).unwrap_or("").to_owned()
+                } else {
+                    v.as_str().unwrap().to_owned()
+                }
+            };
+            let joined: String = stream
+                .iter()
+                .map(|v| content(choice(v).get(if chat { "delta" } else { "text" }).unwrap()))
+                .collect();
+            prop_assert_eq!(joined, visible);
+            prop_assert_eq!(content(full.get(if chat { "message" } else { "text" }).unwrap()), visible);
+            for result in [last, full] {
+                prop_assert_eq!(
+                    result.get("finish_reason").and_then(Value::as_str),
+                    Some(if expected.is_some() { "stop" } else { "length" })
+                );
+                prop_assert_eq!(result.get("stop_reason").and_then(Value::as_str), expected.map(|_| "止🌎"));
+            }
+        }
+    }
 
     #[test]
     fn a_hy4_tokenizer_selects_the_hy4_parsers() {

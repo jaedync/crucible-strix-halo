@@ -1,5 +1,6 @@
 use super::*;
 use crate::dict;
+use proptest::prelude::*;
 
 #[test]
 fn only_nonempty_compatible_recipes_can_enable_canon() {
@@ -210,4 +211,35 @@ fn verified_accepts_multi_token_tool_delimiters_only_when_engine_supports_multi(
     let with_multi = SamplingLimits { tool_sampling_multi: true, ..no_multi.clone() };
     assert!(verified(&no_multi, &FakeMultiBackend, &FakeMultiTok).is_none());
     assert!(verified(&with_multi, &FakeMultiBackend, &FakeMultiTok).is_some());
+}
+
+proptest! {
+    #[test]
+    fn canon_overrides_are_idempotent(tools in any::<bool>(), seed in any::<u64>(), t in 0.0..=2.0) {
+        let recipe = VERIFIED.iter().find(|(name, _)| *name == "synthetic_matrix").unwrap().1();
+        let mut body = dict! {
+            "temperature" => t, "repeat_penalty" => t,
+            "extra_body" => dict! {"temperature" => t, "seed" => seed, "think_moe_top_k" => 3},
+            "output_sampling" => dict! {"temperature" => t}, "tool_sampling" => dict! {"temperature" => t},
+        };
+        recipe.apply(&mut body, tools, &mut vec![]).unwrap();
+        let expected = Value::Dict(dict! {
+            "temperature" => if tools { 0.3 } else { 0.4 }, "repetition_penalty" => 1.0,
+            "output_sampling" => dict! {"temperature" => if tools { 0.3 } else { 0.2 }},
+            "tool_sampling" => dict! {"temperature" => if tools { 0.3 } else { 0.1 }},
+            "think_moe_top_k" => 5, "think_moe_alpha_norm" => true, "extra_body" => dict! {"seed" => seed},
+        });
+        prop_assert!(crucible_chat::value::py_eq(&Value::Dict(body.clone()), &expected));
+        recipe.apply(&mut body, tools, &mut vec![]).unwrap();
+        prop_assert!(crucible_chat::value::py_eq(&Value::Dict(body), &expected));
+    }
+
+    #[test]
+    fn recipe_needs_valid_routing_and_sampling(k in -1i64..35, limit in 0i64..33, bits in any::<u64>()) {
+        let temp = f64::from_bits(bits);
+        let recipe =
+            Recipe { routing: Some((k, true)), base: dict! {"temperature" => temp}, ..Recipe::default() };
+        let limits = SamplingLimits { think_moe_top_k_max: limit, ..Default::default() };
+        prop_assert_eq!(recipe.valid(256, &limits), (1..=limit).contains(&k) && (0.0..=2.0).contains(&temp));
+    }
 }

@@ -360,12 +360,10 @@ impl Request {
                 "tools" => r.tools = list()?,
                 "tool_choice" => r.tool_choice = v.clone(),
                 "parallel_tool_calls" => r.parallel_tool_calls = boolean()?,
-                "stop" => {
-                    r.stop = list()?
-                        .iter()
-                        .map(|s| s.as_str().map(str::to_string).ok_or_else(bad))
-                        .collect::<Result<_, _>>()?
+                "stop" if matches!(v, Value::List(_)) => {
+                    r.stop = crate::stop::validate_stop(Some(v)).map_err(|e| e.message)?;
                 }
+                "stop" => return Err(bad()),
                 "crucible_metrics" => r.crucible_metrics = boolean()?,
                 "preserve_thinking" => r.preserve_thinking = if v.is_null() { None } else { Some(boolean()?) },
                 "thinking_budget" => r.thinking_budget = opt_int()?,
@@ -421,6 +419,33 @@ mod tests {
     use crate::api::{validate_request, ValidateOptions, OUTPUT_SAMPLING_FIELDS};
     use crucible_chat::pyjson::{dumps, loads};
     use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn rpc_seed_validates_unsigned_bounds(n in any::<u64>(), high in any::<bool>()) {
+            let input = if high { u128::from(u64::MAX) + 1 + u128::from(n) } else { u128::from(n) };
+            let fields = dict! {"seed" => loads(&input.to_string()).unwrap()};
+            let decoded = Request::from_value(&fields);
+            if high {
+                prop_assert_eq!(decoded.unwrap_err(), "Request.seed: wrong type");
+            } else {
+                prop_assert_eq!(decoded.unwrap().seed, n);
+            }
+        }
+
+        #[test]
+        fn rpc_and_http_agree_on_stop_lists(stops in prop::collection::vec("[水🌍abc]{0,9}", 0..7)) {
+            let stop = Value::List(stops.iter().map(Value::str).collect());
+            let rpc = Request::from_value(&dict! {"stop" => stop.clone()});
+            let body = Value::Dict(dict! {"prompt" => "abc", "stop" => stop, "seed" => 0});
+            let http = validate_request(&body, "completion", &ValidateOptions::new("m"));
+            prop_assert_eq!(rpc.is_ok(), http.is_ok());
+            if let Ok(request) = rpc {
+                prop_assert_eq!(&request.stop, &stops);
+                prop_assert_eq!(http.unwrap().stop, stops);
+            }
+        }
+    }
 
     fn phase_patch() -> impl Strategy<Value = Option<Dict>> {
         // A supplied neutral value must survive a rebase, unlike a missing or null field.
@@ -513,6 +538,12 @@ mod tests {
         assert_eq!(Request::from_value(&d).unwrap_err(), "Request.max_tokens: wrong type");
         let mut d = Dict::new();
         d.insert("nope".into(), Value::Int(1));
+        assert!(Request::from_value(&d).is_err());
+    }
+
+    #[test]
+    fn rpc_rejects_an_empty_stop_before_filter_construction() {
+        let d = dict! {"stop" => vec![Value::str("")]};
         assert!(Request::from_value(&d).is_err());
     }
 }

@@ -172,8 +172,7 @@ pub fn shared(left: &[i64], right: &[i64]) -> usize {
     n
 }
 
-/// next_prompt_ids: the IDs that the next request renders up to the end of this reply.
-fn next_prompt_ids(service: &Service, request: &Request, message: &Value) -> Res<Vec<i64>> {
+fn replay_message(message: &Value, index: usize) -> Result<Value, ApiError> {
     let mut reply = Dict::new();
     reply.insert("role".into(), Value::str("assistant"));
     reply.insert("content".into(), message.get("content").cloned().unwrap_or(Value::Null));
@@ -181,9 +180,12 @@ fn next_prompt_ids(service: &Service, request: &Request, message: &Value) -> Res
     if message.get("reasoning_content").is_some_and(Value::truthy) {
         reply.insert("reasoning_content".into(), message.get("reasoning_content").cloned().unwrap_or(Value::Null));
     }
-    let mut images = vec![];
-    let normalized =
-        crate::tool_requests::normalize_message(&Value::Dict(reply), request.messages.len(), None, &mut images)?;
+    crate::tool_requests::normalize_message(&Value::Dict(reply), index, None, &mut vec![])
+}
+
+/// next_prompt_ids: the IDs that the next request renders up to the end of this reply.
+fn next_prompt_ids(service: &Service, request: &Request, message: &Value) -> Res<Vec<i64>> {
+    let normalized = replay_message(message, request.messages.len())?;
     let mut following = request.clone();
     following.messages.push(normalized);
     service.tokenizer.next_prompt_ids(&following)
@@ -283,18 +285,32 @@ pub fn extend(
             return None;
         }
     };
-    let (drained, log) = (job.clone(), service.log.clone());
-    let pending = service.tail_extensions.clone();
+    let log = service.log.clone();
+    let task = Drain { job: job.clone(), pending: service.tail_extensions.clone(), entry };
     std::thread::Builder::new()
         .name("tail-extend".into())
-        .spawn(move || drain(&drained, fields, &pending, &entry, log.as_ref()))
+        .spawn(move || drain(task, fields, log.as_ref()))
         .map_err(|e| service.log.stderr(&format!("tail-extend thread: {}\n", e.kind())))
         .ok()?;
     Some(job)
 }
 
-/// drain: read the job's events to its end and write one line of counts (no text).
-fn drain(job: &JobRef, mut fields: Dict, pending: &PendingHandle, entry: &Entry, log: &dyn Log) {
+struct Drain {
+    job: JobRef,
+    pending: PendingHandle,
+    entry: Entry,
+}
+
+// Thread creation can fail after submission. A dropped closure must also unblock waiting requests.
+impl Drop for Drain {
+    fn drop(&mut self) {
+        self.job.cancel();
+        self.pending.finish(&self.entry);
+    }
+}
+
+/// Read the job's events to its end and write one line of counts (no text).
+fn drain(task: Drain, mut fields: Dict, log: &dyn Log) {
     let start = monotonic();
     let deadline = start + EXTEND_SECONDS;
     let (mut outcome, mut cached) = ("expired", Value::Null);
@@ -303,7 +319,7 @@ fn drain(job: &JobRef, mut fields: Dict, pending: &PendingHandle, entry: &Entry,
         if left <= 0.0 {
             break;
         }
-        let event = match job.next_event(left) {
+        let event = match task.job.next_event(left) {
             Ok(Some(event)) => event,
             Ok(None) => break,
             Err(_) => {
@@ -324,8 +340,7 @@ fn drain(job: &JobRef, mut fields: Dict, pending: &PendingHandle, entry: &Entry,
             _ => {}
         }
     }
-    job.cancel();
-    pending.finish(entry);
+    drop(task);
     fields.insert("outcome".into(), Value::str(outcome));
     fields.insert("cached_tokens".into(), cached);
     fields.insert("seconds".into(), Value::Float(round3(monotonic() - start)));
@@ -339,6 +354,68 @@ pub type PendingHandle = Arc<dyn TailPending>;
 mod properties {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn unstarted_drain_releases_the_job_and_prefix() {
+        struct Job(Event);
+        impl crate::traits::Job for Job {
+            fn next_event(&self, _: f64) -> Res<Option<Value>> {
+                unreachable!()
+            }
+            fn cancel(&self) {
+                self.0.set();
+            }
+        }
+        let job = Arc::new(Job(Event::default()));
+        let pending = Arc::new(Pending::default());
+        let entry = pending.add(&[1]).unwrap();
+        let task = Drain { job: job.clone(), pending: pending.clone(), entry: entry.clone() };
+        // Spawn failure drops the closure without calling it.
+        drop(move || drain(task, Dict::new(), &crate::service::StderrLog));
+        assert!(!running(pending.as_ref(), &[1, 2]).unwrap());
+        assert!(entry.is_set());
+        assert!(job.0.is_set());
+    }
+
+    proptest! {
+        #[test]
+        fn replay_prefix_is_independent_of_token_chunks(
+            prefix in prop::collection::vec(0i64..8, 0..16),
+            chunks in prop::collection::vec(prop::collection::vec(0i64..8, 0..12), 1..12),
+            cut in 0usize..144,
+        ) {
+            let ids: Vec<_> = prefix.iter().chain(chunks.iter().flatten()).copied().collect();
+            let end = cut.min(ids.len());
+            let pending = Pending::default();
+            let job = pending.add(&ids[..end]).unwrap();
+            let mut replay = prefix;
+            for chunk in chunks {
+                replay.extend(chunk);
+                prop_assert_eq!(running(&pending, &replay).unwrap(), replay.len() >= end);
+                prop_assert_eq!(shared(&replay, &ids), replay.len());
+            }
+            pending.finish(&job);
+            prop_assert!(job.wait(0.0));
+            prop_assert!(!running(&pending, &ids).unwrap());
+        }
+
+        #[test]
+        fn replay_recovers_trailing_argument_prefixes(text in "[ab水🍏]{0,18}", cut in 0usize..3) {
+            let expected = Value::Dict(crate::dict! {"query" => text});
+            let mut arguments = dumps_log(&expected);
+            arguments.truncate(arguments.len() - cut);
+            let call = Value::Dict(
+                crate::dict! {"type" => "function", "id" => "id", "function" => crate::dict! {"name" => "f", "arguments" => arguments}},
+            );
+            let reply = Value::Dict(
+                crate::dict! {"role" => "assistant", "content" => Value::Null, "tool_calls" => vec![call]},
+            );
+            let normalized = replay_message(&reply, 1).unwrap();
+            let calls = normalized.get("tool_calls").unwrap().as_list().unwrap();
+            let args = calls[0].get("function").unwrap().get("arguments").unwrap();
+            prop_assert_eq!(dumps_log(args), dumps_log(&expected));
+        }
+    }
 
     proptest! {
         #[test]
