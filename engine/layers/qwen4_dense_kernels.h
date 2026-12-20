@@ -115,6 +115,8 @@ __global__ void __launch_bounds__(256) QsaDenseScoreRowsKernel(QsaArgs a, bool f
   if (rows_here <= 0) return;
   const int nb_max = (a.pos0 + r0 + rows_here) / 4;
   if (!force_score && nb_max <= kSelBlocks) return;
+  // Inactive lanes still populate the shared query tile, but must not read the page table.
+  const auto* page = a.c.page_ids && b < nb_max ? QsaPoolPageBaseOf<kQsaPoolBf16, IdxDim>(a.c, b) : nullptr;
 
   __shared__ float iq[MR][IdxHeads][kTileD];
   float d[MR][IdxHeads];
@@ -140,7 +142,8 @@ __global__ void __launch_bounds__(256) QsaDenseScoreRowsKernel(QsaArgs a, bool f
         QsaPoolWord keys[kPf / kDw];
 #pragma unroll
         for (int j = 0; j < kPf / kDw; ++j)
-          keys[j] = QsaCachePoolLoadWordOf<kQsaPoolBf16, IdxDim>(a.c, b, d0 + p0 + j * kDw);
+          keys[j] = page ? QsaPoolLoadPagedWordOf<kQsaPoolBf16, IdxDim>(page, b & 15, d0 + p0 + j * kDw)
+                         : QsaPoolLoadWordDim<IdxDim>(a.c.ik_pool, b, d0 + p0 + j * kDw);
 #pragma unroll
         for (int j = 0; j < kPf; ++j) {
           const float kv = QsaPoolWordDim(keys[j / kDw], j % kDw);

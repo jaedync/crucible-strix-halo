@@ -29,6 +29,14 @@ __global__ void __launch_bounds__(128) QsaPrefillExactScoreKernel(QsaArgs a) {
       (uint32_t)(QsaPoolElems(a.pos0+a.R)*kElemBytes));
   // The OOB check may skip soffset, so dead tiles must stay inside the pool.
   const int last_tile = (int)(QsaPoolElems(a.pos0+a.R)/4096)-1;
+  const uint8_t* pages[NK];
+  if constexpr (!BufferLoads) {
+#pragma unroll
+    for (int n = 0; n < NK; ++n) {
+      const int b = b0+n*Threads;
+      pages[n] = a.c.page_ids && b < total ? QsaPoolPageBaseOf<PoolBf16>(a.c, b) : nullptr;
+    }
+  }
   float dots[MR][4][NK] = {};
 #pragma clang loop unroll(disable)
   for (int dim = 0; dim < 128; dim += PF) {
@@ -43,7 +51,11 @@ __global__ void __launch_bounds__(128) QsaPrefillExactScoreKernel(QsaArgs a) {
           const int scalar = tile*4096*(int)kElemBytes+(dim/DW+j)*32*(int)sizeof(uint32_t);
           const uint32_t bits = __builtin_amdgcn_raw_buffer_load_b32(pool,lane*sizeof(float),scalar,0);
           keys[j][n] = QsaPoolWordFromBitsOf<PoolBf16>(bits);
-        } else keys[j][n] = b < total ? QsaCachePoolLoadWordOf<PoolBf16>(a.c, b, dim + j * DW) : QsaPoolWordOf<PoolBf16>{};
+        } else if (pages[n]) {
+          keys[j][n] = QsaPoolLoadPagedWordOf<PoolBf16>(pages[n], b & 15, dim + j * DW);
+        } else {
+          keys[j][n] = b < total ? QsaPoolLoadWordOf<PoolBf16>(a.c.ik_pool, b, dim + j * DW) : QsaPoolWordOf<PoolBf16>{};
+        }
       }
 #pragma unroll
     for (int j = 0; j < PF; ++j)
