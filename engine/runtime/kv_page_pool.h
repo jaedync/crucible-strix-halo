@@ -802,28 +802,19 @@ class KvPagePool {
 
       size_t fresh_idx = 0;
       const size_t full_blocks = tokens.size() / kKvPageTokens;
-      BlockDigest parent_hash = seq.block_hashes.empty() ? BlockDigest{} : seq.block_hashes.back();
-      uint32_t parent_node = plan.matched_nodes.empty() ? kInvalidTreeNode : plan.matched_nodes.back();
-
       for (size_t b = plan.matched_nodes.size(); b < full_blocks; ++b) {
-        const size_t start = b * kKvPageTokens;
-        const auto block_tokens = tokens.subspan(start, kKvPageTokens);
         const int32_t page_id = fresh[fresh_idx++];
+        seq.page_ids.push_back(page_id);
+        ++stats_.prefix_page_misses;
         if (canonicalize_unmatched) {
-          const BlockDigest img_digest = ComputeBlockImageDigest(images, start, kKvPageTokens);
-          const BlockDigest block_hash = ComputePrefixBlockHash(tenant, parent_hash, block_tokens, img_digest);
-          const uint32_t node_id =
-              AttachFullPageToTree(page_id, tenant, parent_node, block_hash, img_digest, block_tokens);
-          seq.block_hashes.push_back(block_hash);
-          parent_hash = block_hash;
-          parent_node = node_id;
+          // A bounded restore can leave an identical block beyond the match limit.
+          if (CanonicalizeBlockAt(seq, b)) continue;
         } else {
+          const auto block_tokens = tokens.subspan(b * kKvPageTokens, kKvPageTokens);
           PageDesc& desc = pages_[static_cast<size_t>(page_id)];
           desc.partial_len = kKvPageTokens;
           std::copy(block_tokens.begin(), block_tokens.end(), desc.partial_tokens.begin());
         }
-        seq.page_ids.push_back(page_id);
-        ++stats_.prefix_page_misses;
         ++allocated;
       }
 
@@ -858,6 +849,9 @@ class KvPagePool {
     const auto it = sequences_.find(src_seq_id);
     if (it == sequences_.end()) return false;
 
+    // A deferred full block is private. Publishing it from either fork would index
+    // the other fork's unwritten page without committing its prefix metadata.
+    if (it->second.block_hashes.size() < it->second.tokens.size() / kKvPageTokens) return false;
     ActiveSequence copy = it->second;
     copy.request_id = dst_seq_id;
     copy.admit_order = admit_order;
