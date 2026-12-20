@@ -180,6 +180,16 @@ static void TestSingleSlotPrefillDecode(DeepseekV41GpuModel& m, const Dsv41Devic
   flat.Init(cfg, kCtx, true, w.engram_token_map, native);
   paged.InitPaged(cfg, kCtx, true, slab.device, Dsv41OverflowGpuPageId(0), w.engram_token_map, native);
   PagedSlot ps{slab, paged, 0, Scatter(0, 6), {}, stream};
+  // Remapping can change a prefix without changing its length. Shrinking must clear the entire suffix.
+  const auto* host_ids = paged.host_page_ids.data();
+  std::vector<int32_t> actual(paged.page_table_entries);
+  for (const auto& ids : std::vector<std::vector<int32_t>>{{0, 1}, {1, 0}, {1}, {}}) {
+    paged.BindPageTable(ids, ps.Overflow(), stream);
+    CHECK(host_ids == paged.host_page_ids.data());
+    HIP_OK(hipMemcpyWithStream(actual.data(), paged.d_page_ids, actual.size() * sizeof(int32_t),
+                               hipMemcpyDeviceToHost, stream));
+    for (size_t i = 0; i < actual.size(); ++i) CHECK(actual[i] == (i < ids.size() ? ids[i] : ps.Overflow()));
+  }
 
   // Dirty the pages with an unrelated sequence first, as a reused pool page would be.
   {

@@ -108,8 +108,9 @@ __global__ void __launch_bounds__(256) Dsv41PackIu4IndexKernel(
       val[2] = q4.z;
       val[3] = q4.w;
     } else {
+      const auto* key = k.Row<true>(row, 128);
 #pragma unroll
-      for (int i = 0; i < 4; ++i) val[i] = k.Load<true>(row, 128, lane * 4 + i);
+      for (int i = 0; i < 4; ++i) val[i] = k.Load<true>(key, 128, lane * 4 + i);
     }
 
     int lane_fail = 0;

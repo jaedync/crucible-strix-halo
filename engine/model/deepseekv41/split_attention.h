@@ -29,6 +29,8 @@ __global__ void __launch_bounds__(256) Dsv41SplitScoreKernel(
   const int part = warp >> 1, col = (warp & 1) * 16 + (lane & 15);
   const int j = tile * 32 + col;
   const int key = j < count ? indices[row * count + j] : -1;
+  // Each half-wave selects 16 independent keys, including window and padding lanes.
+  const auto* comp_row = key >= win_len ? comp.Row<false>(key - win_len, 512) : nullptr;
   const int qt = (row * heads + group * 16 + (lane & 15)) * 512 + part * 128;
   Dsv41Acc8 acc = {};
   __shared__ float partial[4][16][32];
@@ -39,8 +41,8 @@ __global__ void __launch_bounds__(256) Dsv41SplitScoreKernel(
     Dsv41B16 b = {};
     if (key >= 0 && key < win_len) b = Dsv41ReadBf16(win + key * 512 + d);
     if (key >= win_len) {
-      const uint4 lo = comp.Load8(key - win_len, d);
-      const uint4 hi = comp.Load8(key - win_len, d + 8);
+      const uint4 lo = comp.Load8From(comp_row, d);
+      const uint4 hi = comp.Load8From(comp_row, d + 8);
       __builtin_memcpy(&b, &lo, sizeof(lo));
       __builtin_memcpy(reinterpret_cast<char*>(&b) + sizeof(lo), &hi, sizeof(hi));
     }
@@ -79,6 +81,8 @@ __global__ void __launch_bounds__(256) Dsv41BatchedSplitScoreKernel(
   const int part = warp >> 1, col = (warp & 1) * 16 + (lane & 15);
   const int j = tile * 32 + col;
   const int key = j < row_count ? indices[row * idx_stride + j] : -1;
+  // Each half-wave selects 16 independent keys, including window and padding lanes.
+  const auto* comp_row = key >= win_len ? comp.Row<false>(key - win_len, 512) : nullptr;
   const int qt = (row * heads + group * 16 + (lane & 15)) * 512 + part * 128;
   Dsv41Acc8 acc = {};
   __shared__ float partial[4][16][32];
@@ -89,8 +93,8 @@ __global__ void __launch_bounds__(256) Dsv41BatchedSplitScoreKernel(
     Dsv41B16 bv = {};
     if (key >= 0 && key < win_len) bv = Dsv41ReadBf16(win + key * 512 + d);
     if (key >= win_len) {
-      const uint4 lo = comp.Load8(key - win_len, d);
-      const uint4 hi = comp.Load8(key - win_len, d + 8);
+      const uint4 lo = comp.Load8From(comp_row, d);
+      const uint4 hi = comp.Load8From(comp_row, d + 8);
       __builtin_memcpy(&bv, &lo, sizeof(lo));
       __builtin_memcpy(reinterpret_cast<char*>(&bv) + sizeof(lo), &hi, sizeof(hi));
     }

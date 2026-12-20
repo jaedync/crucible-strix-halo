@@ -156,6 +156,7 @@ struct Dsv41DeviceState {
   bool paged = false;
   Dsv41DeviceArena page_table_arena;
   int32_t* d_page_ids = nullptr;
+  std::vector<int32_t> host_page_ids;
   int page_table_entries = 0;
   const Dsv41KvSegTables* d_seg_tables = nullptr;
   std::vector<int> kv_src_rows_shift;
@@ -184,6 +185,7 @@ struct Dsv41DeviceState {
     arena.Release();
     page_table_arena.Release();
     d_page_ids = nullptr;
+    host_page_ids.clear();
     page_table_entries = 0;
     paged = false;
     d_seg_tables = nullptr;
@@ -233,8 +235,8 @@ struct Dsv41DeviceState {
       page_table_entries = PageTableEntries(max_len);
       page_table_arena = Dsv41DeviceArena(size_t(page_table_entries) * sizeof(int32_t));
       d_page_ids = reinterpret_cast<int32_t*>(page_table_arena.AllocBytes(size_t(page_table_entries) * sizeof(int32_t)));
-      const std::vector<int32_t> init(size_t(page_table_entries), overflow_gpu_pid);
-      HIP_OK(hipMemcpy(d_page_ids, init.data(), init.size() * sizeof(int32_t), hipMemcpyHostToDevice));
+      host_page_ids.assign(size_t(page_table_entries), overflow_gpu_pid);
+      HIP_OK(hipMemcpy(d_page_ids, host_page_ids.data(), host_page_ids.size() * sizeof(int32_t), hipMemcpyHostToDevice));
     } catch (...) {
       Release();
       throw;
@@ -247,9 +249,11 @@ struct Dsv41DeviceState {
     if (gpu_pids.size() + 1 > size_t(page_table_entries)) {
       throw std::out_of_range("deepseek_v41 state: page table exceeds slot capacity");
     }
-    std::vector<int32_t> table(size_t(page_table_entries), overflow_gpu_pid);
-    std::copy(gpu_pids.begin(), gpu_pids.end(), table.begin());
-    HIP_OK(hipMemcpyWithStream(d_page_ids, table.data(), table.size() * sizeof(int32_t), hipMemcpyHostToDevice, stream));
+    // A remap can replace any prefix entry. The synchronous copy permits reuse on the next bind.
+    auto tail = std::copy(gpu_pids.begin(), gpu_pids.end(), host_page_ids.begin());
+    std::fill(tail, host_page_ids.end(), overflow_gpu_pid);
+    HIP_OK(hipMemcpyWithStream(d_page_ids, host_page_ids.data(), host_page_ids.size() * sizeof(int32_t),
+                               hipMemcpyHostToDevice, stream));
   }
 
   void Init(const DeepseekV41Config& cfg, int max_len, bool include_mtp,

@@ -20,7 +20,6 @@
 #include "../../gfx1151/common.h"
 #include "gpu_state.h"
 #include "native_kv.h"
-#include "kv_paging.h"
 #include "gpu_weights.h"
 #include "prefill_policy.h"
 
@@ -109,26 +108,6 @@ __device__ __forceinline__ float Dsv41BlockSum256(float v, float* smem) {
 __device__ __forceinline__ float Dsv41BlockScale(uint8_t code) {
   // UE8M0 code zero is 2^-127, not zero. The uploader rejects code 255.
   return __uint_as_float(code ? unsigned(code) << 23 : 0x00400000u);
-}
-
-__device__ __forceinline__ float Dsv41F8E4M3FnToF32(uint8_t b) {
-  const uint32_t sign = static_cast<uint32_t>(b & 0x80u) << 24;
-  const uint32_t exp = (b >> 3) & 0x0Fu;
-  const uint32_t man = b & 0x07u;
-  uint32_t bits = 0;
-  if (exp == 0x0Fu && man == 0x07u) {
-    bits = sign | 0x7FC00000u;
-  } else if (exp == 0u) {
-    if (man == 0u) {
-      bits = sign;
-    } else {
-      const float val = static_cast<float>(man) * 0.001953125f;  // 2^-9
-      bits = sign | __float_as_uint(val);
-    }
-  } else {
-    bits = sign | ((exp + 120u) << 23) | (man << 20);
-  }
-  return __uint_as_float(bits);
 }
 
 __device__ __forceinline__ uint8_t Dsv41F32ToF8E4M3Fn(float x) {
@@ -1036,53 +1015,6 @@ Dsv41CompressorPoolKernel(const float* __restrict__ kv_in, const float* __restri
   }
 }
 
-// A packed row holds the nibbles in dimension order, then the scales. The
-// unquantized CPU parity test supplies a BF16 bank instead of packed data.
-struct Dsv41KvBank {
-  const uint8_t* data;
-  bool native;
-  Dsv41KvPaging pg{};
-
-  __host__ __device__ Dsv41KvBank(const uint8_t* p, bool packed) : data(p), native(packed) {}
-  __host__ __device__ Dsv41KvBank(const uint8_t* p, bool packed, Dsv41KvPaging paging)
-      : data(p), native(packed), pg(paging) {}
-  __host__ __device__ Dsv41KvBank(const uint16_t* p) : data(reinterpret_cast<const uint8_t*>(p)), native(false) {}
-
-  // True when the bank has rows: a flat base pointer or a page table.
-  __host__ __device__ bool HasRows() const { return data != nullptr || pg.Paged(); }
-
-  __device__ __forceinline__ const uint8_t* Row(int row, size_t stride) const {
-    return Dsv41RowPtr(const_cast<uint8_t*>(data), pg, row, stride);
-  }
-
-  template <bool Index>
-  __device__ __forceinline__ float Load(int row, int width, int d) const {
-    if (!native) return Dsv41Bf16BitsToF32(reinterpret_cast<const uint16_t*>(Row(row, size_t(width) * 2))[d]);
-    constexpr int group = Index ? 32 : 16;
-    const auto* p = Row(row, size_t(width / 2 + width / group));
-    const uint8_t s = p[width / 2 + d / group];
-    const float scale = Index ? __uint_as_float(unsigned(s) << 23) : Dsv41F8E4M3FnToF32(s);
-    return Dsv41Fp4Value(p[d / 2] >> ((d & 1) * 4)) * scale;
-  }
-
-  // The WMMA kernels read aligned octets. A 32-bit load covers eight
-  // nibbles and never straddles a group boundary.
-  __device__ __forceinline__ uint4 Load8(int row, int d) const {
-    if (!native) return *reinterpret_cast<const uint4*>(Row(row, 1024) + 2 * d);
-    const auto* p = Row(row, 288);
-    const uint32_t word = *reinterpret_cast<const uint32_t*>(p + d / 2);
-    const float scale = Dsv41F8E4M3FnToF32(p[256 + d / 16]);
-    unsigned out[4];
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-      const float a = Dsv41Fp4Value(word >> (8 * i)) * scale;
-      const float b = Dsv41Fp4Value(word >> (8 * i + 4)) * scale;
-      out[i] = (__float_as_uint(a) >> 16) | (__float_as_uint(b) & 0xffff0000u);
-    }
-    return make_uint4(out[0], out[1], out[2], out[3]);
-  }
-};
-
 // Each 512-wide key has 64 aligned octets. Expand once when the prefill
 // reuses the same key across many queries and head blocks.
 __global__ void __launch_bounds__(256)
@@ -1290,9 +1222,10 @@ Dsv41SparseAttnSplitKernel(const float* __restrict__ q, const float* __restrict_
     if (kv_idx < 0) continue;
     const bool from_win = (kv_idx < win_bank_len);
     const float* kv_f32 = from_win ? (win_bank + static_cast<size_t>(kv_idx) * static_cast<size_t>(head_dim)) : nullptr;
+    const auto* comp_row = from_win ? nullptr : comp_bank.Row<false>(kv_idx - win_bank_len, head_dim);
     float part = 0.0f;
     for (int d = static_cast<int>(threadIdx.x); d < head_dim; d += 256) {
-      const float kv_val = from_win ? kv_f32[d] : comp_bank.Load<false>(kv_idx - win_bank_len, head_dim, d);
+      const float kv_val = from_win ? kv_f32[d] : comp_bank.Load<false>(comp_row, head_dim, d);
       part = fmaf(s_q[d], kv_val, part);
     }
     const float score = Dsv41BlockSum256(part, s_red) * scale;
@@ -1302,7 +1235,7 @@ Dsv41SparseAttnSplitKernel(const float* __restrict__ q, const float* __restrict_
     sum_exp = sum_exp * corr + w;
     max_s = new_max;
     for (int d = static_cast<int>(threadIdx.x); d < head_dim; d += 256) {
-      const float kv_val = from_win ? kv_f32[d] : comp_bank.Load<false>(kv_idx - win_bank_len, head_dim, d);
+      const float kv_val = from_win ? kv_f32[d] : comp_bank.Load<false>(comp_row, head_dim, d);
       s_acc[d] = fmaf(w, kv_val, s_acc[d] * corr);
     }
     __syncthreads();
@@ -1872,6 +1805,7 @@ Dsv41IndexerScoreKernel(const float* __restrict__ q_idx, const float* __restrict
   __shared__ float s_red[8];
   const float* qr = q_idx + static_cast<size_t>(row) * static_cast<size_t>(n_heads * head_dim);
   const float* wr = head_w + static_cast<size_t>(row) * static_cast<size_t>(n_heads);
+  const auto* key = k_cache.Row<true>(c, head_dim);
 
   float acc = 0.0f;
   const int lane = threadIdx.x & 31;
@@ -1879,7 +1813,7 @@ Dsv41IndexerScoreKernel(const float* __restrict__ q_idx, const float* __restrict
   for (int h = wave; h < n_heads; h += 8) {
     const float* qh = qr + static_cast<size_t>(h) * static_cast<size_t>(head_dim);
     float dot = 0.0f;
-    for (int d = lane; d < head_dim; d += 32) dot = fmaf(qh[d], k_cache.Load<true>(c, head_dim, d), dot);
+    for (int d = lane; d < head_dim; d += 32) dot = fmaf(qh[d], k_cache.Load<true>(key, head_dim, d), dot);
     dot = Dsv41WaveSum(dot);
     if (lane == 0 && dot > 0.0f) acc = fmaf(dot, wr[h] * w_scale, acc);
   }
@@ -4255,9 +4189,10 @@ Dsv41BatchedSparseAttnSplitKernel(const float* __restrict__ q, const float* __re
     if (kv_idx < 0) continue;
     const bool from_win = (kv_idx < win_bank_len);
     const float* kv_f32 = from_win ? (win_bank + static_cast<size_t>(kv_idx) * static_cast<size_t>(head_dim)) : nullptr;
+    const auto* comp_row = from_win ? nullptr : comp_bank.Row<false>(kv_idx - win_bank_len, head_dim);
     float part = 0.0f;
     for (int d = static_cast<int>(threadIdx.x); d < head_dim; d += 256) {
-      const float kv_val = from_win ? kv_f32[d] : comp_bank.Load<false>(kv_idx - win_bank_len, head_dim, d);
+      const float kv_val = from_win ? kv_f32[d] : comp_bank.Load<false>(comp_row, head_dim, d);
       part = fmaf(s_q[d], kv_val, part);
     }
     const float score = Dsv41BlockSum256(part, s_red) * scale;
@@ -4267,7 +4202,7 @@ Dsv41BatchedSparseAttnSplitKernel(const float* __restrict__ q, const float* __re
     sum_exp = sum_exp * corr + w;
     max_s = new_max;
     for (int d = static_cast<int>(threadIdx.x); d < head_dim; d += 256) {
-      const float kv_val = from_win ? kv_f32[d] : comp_bank.Load<false>(kv_idx - win_bank_len, head_dim, d);
+      const float kv_val = from_win ? kv_f32[d] : comp_bank.Load<false>(comp_row, head_dim, d);
       s_acc[d] = fmaf(w, kv_val, s_acc[d] * corr);
     }
     __syncthreads();

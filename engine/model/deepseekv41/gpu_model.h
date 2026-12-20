@@ -62,19 +62,16 @@ inline bool UseByteIndex(int batch, int rows, int keys, size_t capacity) {
 }
 
 inline Dsv41KvBank StagePrefillKeys(Dsv41KvBank bank, int rows, float* scratch, size_t words, hipStream_t stream) {
-  constexpr size_t words_per_key = 512 * sizeof(uint16_t) / sizeof(float);
-  if (!bank.native || rows <= 0 || size_t(rows) > words / words_per_key) return bank;
+  if (!scratch || !bank.CanStage(rows, words)) return bank;
   hipLaunchKernelGGL(Dsv41ExpandPrefillKeysKernel, dim3((rows + 3) / 4), dim3(256), 0, stream,
                      bank, rows, reinterpret_cast<uint4*>(scratch));
   CheckLaunch("ExpandPrefillKeys");
   return reinterpret_cast<const uint16_t*>(scratch);
 }
 
-// The expanded prefill kernel reads 512-wide BF16 keys straight through bank.data. Only a flat BF16 bank (the
-// staged scratch or the unquantized tier) has that layout. A paged BF16 bank has no base pointer, so it must
-// take the Load8 path, which resolves each row through the page table.
+// Direct reads require flat BF16 storage, either original or gathered into scratch.
 inline bool UseExpandedPrefillKeys(Dsv41KvBank bank) {
-  return !(bank.native && bank.HasRows()) && !bank.pg.Paged();
+  return bank.data && !bank.native && !bank.pg.Paged();
 }
 
 inline void RunByteIndex(const float* q, const float* weights, Dsv41KvBank keys, const int* lengths,
@@ -529,6 +526,23 @@ inline void RunHcMixesAndPreNormGpu(const float* streams, const float* hc_fn, co
 inline bool BlockFp8Groups(const std::vector<Dsv41DeviceLinear>& groups) {
   return !groups.empty() && groups.front().IsBlockFp8() &&
          std::all_of(groups.begin(), groups.end(), [](const auto& lin) { return lin.IsBlockFp8(); });
+}
+
+// Flash32 only runs outside exact mode. A short final strip can switch either projection back to
+// EXL3 partials, which overwrite the staged keys. All full strips have the same dispatch.
+inline bool CanHoistPrefillKeys(const Dsv41DeviceLayerWeights& dl, const DeepseekV41Geometry& g,
+                                int rows, int strip_cap, bool has_xh) {
+  const bool grouped = dl.wo_a_exl3_k > 0 && dl.d_wo_a_groups && (g.OGroupInDim() & 127) == 0 &&
+                       (g.o_lora_rank & 127) == 0;
+  const bool fp8 = dl.d_wo_a_groups && BlockFp8Groups(dl.wo_a_groups);
+  auto safe = [&](int count) {
+    const auto& q = dl.wq_b;
+    const bool q_safe = !q.IsExl3() || Dsv41UsePackedDense(false, count, has_xh, q.exl3_k, false, q.in_dim, q.out_dim);
+    return q_safe && (fp8 || Dsv41UsePackedWoA(false, grouped, count, dl.wo_a_exl3_k, g.OGroupInDim()));
+  };
+  if (rows <= 0 || strip_cap <= 0) return false;
+  const int tail = rows % strip_cap;
+  return (rows < strip_cap || safe(strip_cap)) && (!tail || safe(tail));
 }
 
 inline void RunWoAGroupsGpu(const std::vector<Dsv41DeviceLinear>& wo_a_groups, const Dsv41DeviceLinear* d_wo_a_groups,
@@ -3176,27 +3190,8 @@ class DeepseekV41GpuModel {
     const bool use_flash32 = flash && NH % 32 == 0 && seqlen >= 6 && n_topk_total >= 256 &&
                              n_topk_total <= max_split_keys;
     const bool stage = use_flash32 && !limit && seqlen >= 32 && compress_len <= seqlen * 128;
-    // Hoist StagePrefillKeys across strips only when neither wq_b nor wo_a writes exl3_part_attn inside any strip.
-    const bool packed_f16_wqb =
-        dl.wq_b.IsDenseF16() && dl.wq_b.out_dim >= 1024 &&
-        static_cast<size_t>(dl.wq_b.out_dim) * dl.wq_b.in_dim * sizeof(__half) <= (1ull << 31);
-    const bool woa_grouped = dl.wo_a_exl3_k > 0 && dl.d_wo_a_groups && (g.OGroupInDim() & 127) == 0 &&
-                             (g.o_lora_rank & 127) == 0;
-    bool can_hoist_stage = stage;
-    if (can_hoist_stage) {
-      for (int s0 = 0; s0 < seqlen; s0 += strip_cap) {
-        const int sc = std::min(strip_cap, seqlen - s0);
-        const bool wqb_no_part =
-            !dl.wq_b.IsExl3() ||
-            Dsv41UsePackedDense(exact_mode, sc, true, dl.wq_b.exl3_k, packed_f16_wqb, dl.wq_b.in_dim, dl.wq_b.out_dim);
-        const bool woa_no_part = gpu_detail::BlockFp8Groups(dl.wo_a_groups) ||
-            Dsv41UsePackedWoA(exact_mode, woa_grouped, sc, dl.wo_a_exl3_k, g.OGroupInDim());
-        if (!wqb_no_part || !woa_no_part) {
-          can_hoist_stage = false;
-          break;
-        }
-      }
-    }
+    const bool can_hoist_stage = stage &&
+        gpu_detail::CanHoistPrefillKeys(dl, g, seqlen, strip_cap, ws_.exl3_xh_attn != nullptr);
     const auto hoisted_bank =
         can_hoist_stage
             ? gpu_detail::StagePrefillKeys(comp_bank, compress_len, ws_.exl3_part_attn, ws_.exl3_part_attn_cap, stream)
