@@ -74,12 +74,24 @@ pub fn parse_scheme_host(url: &str) -> Result<(&str, String), String> {
     }
     let parsed = authority.parse::<ureq::http::uri::Authority>().map_err(|_| format!("invalid URL authority: {url}"))?;
     let host = parsed.host();
-    if host.is_empty() || (host.len() != authority.len() && parsed.port_u16().is_none()) {
+    if host.is_empty() {
+        return Err(format!("invalid URL host or port: {url}"));
+    }
+    let port_ok = match authority.strip_prefix(host) {
+        Some("") => true,
+        Some(rest) => rest
+            .strip_prefix(':')
+            .is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) && p.parse::<u16>().is_ok()),
+        None => false,
+    };
+    if !port_ok {
         return Err(format!("invalid URL host or port: {url}"));
     }
     let host = if let Some(literal) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
         literal.parse::<std::net::Ipv6Addr>().map_err(|_| format!("invalid IPv6 host: {url}"))?;
         literal
+    } else if host.contains('[') || host.contains(']') {
+        return Err(format!("invalid URL host: {url}"));
     } else {
         host
     };
@@ -397,7 +409,17 @@ mod tests {
 
     #[test]
     fn regression_authority_requires_valid_host_and_port() {
-        for authority in ["example.org:65536", "example.org:port", "[::1]extra", "[not-an-ip]", "two hosts"] {
+        for authority in [
+            "example.org:65536",
+            "example.org:port",
+            "[::1]extra",
+            "[::1]extra:80",
+            "huggingface.co:[evil]:443",
+            "example.org[]:80",
+            "example.org:+80",
+            "[not-an-ip]",
+            "two hosts",
+        ] {
             assert!(parse_scheme_host(&format!("https://{authority}/")).is_err(), "{authority}");
         }
     }
