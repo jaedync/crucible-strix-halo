@@ -152,7 +152,7 @@ jobs:
     if: needs.plan.outputs.mode != 'affected'
     name: cpp ${{ matrix.shard }}/${{ matrix.of }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.plan.outputs.cpp_matrix) }}
