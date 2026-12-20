@@ -3,6 +3,20 @@
 Releases are numbered `v0.<train>.<fix>`. This file lists the newest release first.
 The same text is in the notes of each release on GitHub.
 
+## v0.51.1 (2026-12-20)
+
+### Paged KV restart persistence & shutdown flush (`#205`), O(P) linear-time spilled prefix reload (`#203`), contended NemoChonk prefill decode bursts (`#204`), and NemoChonk `think_moe_top_k` (`#198`)
+
+- Fixed paged KV restart persistence, clean-shutdown flushing, and spill-drop telemetry (`#205`, closes `#199`, `#200`, `#201`):
+  - Persisted page-aligned 64-token GDP/KDA (`.gdp`) checkpoints before partial prompt tails (Mistral 5 Nano and GLM-5.3) and every 512 decode tokens on Mistral 5 Nano, isolated auxiliary spill queues (`256 MiB` / `512 MiB` separate budget with retry), and skipped disk reads (`PlanSpilledPrefix`, `0` pages read, `6.3 ms`, `restore_miss reason=no_checkpoint`) when no checkpoint file exists on disk.
+  - Added bounded clean-shutdown cold-page flushing (`<= 1,024` pages in batches of `16`, `2 s` batch-add cap) and aligned `kv_pages_v1` directory validation across C++ and Python `state_root` checks.
+  - Added `dropped_thermal`, `dropped_write_cap`, `dropped_queue_full`, and `dropped_rate_limited` counters to `spill` in `GET /v1/crucible/kv-pool` across all four paged KV controllers, with a 30-second rate-limited stderr drop summary.
+- Made spilled prefix reload incremental in linear O(P) time (`#203` by `@zyf0717`):
+  - Added `ReloadColdPageAfter` to extend the active radix tree node directly instead of rescanning from root per page (`2.59 s` to `5.27 ms` at 128K tokens, `10.40 s` to `10.63 ms` at 256K tokens).
+- Fixed contended prefill decode stalls on Mistral 5 Nano (`#204`, closes `#202`):
+  - Bounded single short-decoder bursts (`<= 32` steps or `<= 750 ms` for `1..=512` remaining tokens) during contended prefill and added `chunk_rows` to `crucible_prefill` progress events (paired 8060S runs: short decode `40.34 s` to `6.36 s`, `-84.2%`; short p95 ITL `400.08` to `26.60 ms`; long 79.7K TTFT `52.91` to `45.43 s`, `-14.1%`).
+- Added per-request `think_moe_top_k` and `think_moe_alpha_norm` support to Mistral 5 Nano (`#198`), bringing dynamic thinking-phase MoE top-k routing to all six model families (`0.0000` nats stock KLD, bit-exact stock path).
+
 ## v0.51.0 (2026-12-19)
 
 ### DeepSeek-V4.1 unified dynamic GPU KV pool (`#189`), Mistral 5 Nano `--draft-overlay` (`#177`), opt-in `--log-prefix-cache` (`#195`), native PD unified KV (`#180`), and KV pool hardening (`#193`)
