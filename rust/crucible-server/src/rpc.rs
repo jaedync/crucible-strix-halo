@@ -35,6 +35,17 @@ thread_local! {
     static RPC: RefCell<Option<(BufReader<UnixStream>, UnixStream)>> = const { RefCell::new(None) };
 }
 
+// A parity frame can carry a full vision body as base64 plus its JSON envelope.
+const MAX_FRAME_BYTES: usize = 2 * (crate::vision::VISION_BODY_MIB_MAX as usize) * (1 << 20);
+
+fn read_frame(reader: &mut impl BufRead, limit: usize) -> std::io::Result<Vec<u8>> {
+    let line = crate::conn::read_line(reader, limit)?;
+    if !line.ends_with(b"\n") {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "incomplete or oversized RPC line"));
+    }
+    Ok(line)
+}
+
 /// One call into the test process. A lost RPC socket ends this server: the test process is gone.
 pub fn call(op: Dict) -> Dict {
     let line = pyjson::dumps_with(&Value::Dict(op), &pyjson::DumpOptions::compact()).expect("finite values") + "\n";
@@ -52,10 +63,7 @@ pub fn call(op: Dict) -> Dict {
         if stream.write_all(&line).is_err() {
             fatal("rpc write");
         }
-        let mut reply = Vec::new();
-        if reader.read_until(b'\n', &mut reply).unwrap_or(0) == 0 {
-            fatal("rpc closed");
-        }
+        let reply = read_frame(reader, MAX_FRAME_BYTES).unwrap_or_else(|e| fatal(&format!("rpc read: {e}")));
         let Some(reply) = crucible_chat::surrogates::from_utf8_surrogatepass(reply) else { fatal("rpc reply text") };
         match pyjson::loads(&reply) {
             Ok(Value::Dict(d)) => d,
@@ -554,14 +562,12 @@ fn options_of(d: &Dict) -> Result<ServiceOptions, String> {
                     Value::List(items) => Some(
                         items
                             .iter()
-                            .map(|p| {
-                                let l = p.as_list().map(<[Value]>::to_vec).unwrap_or_default();
-                                (
-                                    l[0].as_str().unwrap_or("").to_string(),
-                                    l.get(1).and_then(Value::as_str).map(str::to_string),
-                                )
+                            .map(|p| match p.as_list() {
+                                Some([Value::Str(host)] | [Value::Str(host), Value::Null]) => Ok((host.clone(), None)),
+                                Some([Value::Str(host), Value::Str(port)]) => Ok((host.clone(), Some(port.clone()))),
+                                _ => Err("allowed_hosts: expected a host and optional port"),
                             })
-                            .collect(),
+                            .collect::<Result<_, _>>()?,
                     ),
                     _ => return Err("allowed_hosts".into()),
                 }
@@ -722,11 +728,9 @@ fn control(stream: UnixStream, state: Arc<Mutex<State>>) {
     let mut reader = BufReader::new(stream.try_clone().unwrap());
     let mut writer = stream;
     loop {
-        let mut line = String::new();
-        if reader.read_line(&mut line).unwrap_or(0) == 0 {
-            return;
-        }
-        let reply = match pyjson::loads(&line) {
+        let Ok(line) = read_frame(&mut reader, MAX_FRAME_BYTES) else { return };
+        let Ok(line) = std::str::from_utf8(&line) else { return };
+        let reply = match pyjson::loads(line) {
             // server/__main__.py main(): the collaborator calls go back over this connection (cli/rpc_startup.rs).
             Ok(Value::Dict(op)) if op.get("op").and_then(Value::as_str) == Some("main") => {
                 crate::cli::rpc_startup::main(&op, &mut reader, &mut writer)
@@ -902,5 +906,63 @@ fn control_op(op: &Dict, state: &Arc<Mutex<State>>) -> Dict {
             dict! {"ok" => true}
         }
         _ => dict! {"err" => "unknown op"},
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+    use std::io::Read;
+
+    proptest! {
+        #[test]
+        fn rpc_json_frames_survive_fragmentation(value in ".{0,48}", capacity in 1usize..32) {
+            let obj = Value::Dict(dict! {"ok" => format!("{value}\n\r{value}")});
+            let line = pyjson::dumps_compact(&obj).unwrap() + "\n";
+            let input = format!("{line}{{}}\n");
+            let mut reader = BufReader::with_capacity(capacity, input.as_bytes());
+            let frame = read_frame(&mut reader, line.len()).unwrap();
+            let decoded = pyjson::loads(std::str::from_utf8(&frame).unwrap()).unwrap();
+            prop_assert_eq!(decoded.get("ok").and_then(Value::as_str), obj.get("ok").and_then(Value::as_str));
+            prop_assert_eq!(read_frame(&mut reader, 3).unwrap(), b"{}\n");
+        }
+
+        #[test]
+        fn rpc_limit_includes_the_line_terminator(size in 0usize..512, room in 1usize..520) {
+            let line = format!("\"{}\"\n", "a".repeat(size));
+            let mut input = line.as_bytes();
+            let result = read_frame(&mut input, room);
+            prop_assert_eq!(result.is_ok(), line.len() <= room);
+            prop_assert_eq!(input.len(), line.len().saturating_sub(room));
+        }
+    }
+
+    #[test]
+    fn empty_host_entry_is_an_option_error() {
+        let options = dict! {"allowed_hosts" => Value::List(vec![Value::List(vec![])])};
+        assert!(options_of(&options).is_err());
+    }
+
+    #[test]
+    fn rpc_options_keep_optional_host_ports() {
+        let options = pyjson::loads(r#"{"allowed_hosts":[["a"],["b",null],["c","8000"]]}"#).unwrap();
+        let parsed = options_of(options.as_dict().unwrap()).unwrap();
+        assert_eq!(
+            parsed.allowed_hosts,
+            Some(vec![("a".into(), None), ("b".into(), None), ("c".into(), Some("8000".into()))])
+        );
+    }
+
+    #[test]
+    fn control_dispatches_only_complete_lines() {
+        let (mut client, server) = UnixStream::pair().unwrap();
+        client.write_all(b"{\"op\":\"served\"}\n{\"op\":\"served\"}").unwrap();
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+        let state = State { services: HashMap::new(), servers: HashMap::new(), next: 1 };
+        control(server, Arc::new(Mutex::new(state)));
+        let mut replies = String::new();
+        client.read_to_string(&mut replies).unwrap();
+        assert_eq!(replies.lines().count(), 1);
     }
 }

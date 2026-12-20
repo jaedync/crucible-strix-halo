@@ -4,11 +4,21 @@ use crate::metrics_draft::draft_fields;
 use crate::traits::JobRef;
 use crucible_chat::{Dict, Value};
 
+fn elapsed_ms(start: f64, end: f64) -> f64 {
+    let ms = (end - start) * 1000.0;
+    if ms.is_finite() {
+        ms.max(0.0)
+    } else {
+        0.0
+    }
+}
+
 fn rate(count: i64, ms: f64) -> (f64, f64) {
     if count <= 0 || ms <= 0.0 {
         return (0.0, 0.0);
     }
-    (ms / count as f64, count as f64 * 1000.0 / ms)
+    let per_second = count as f64 * 1000.0 / ms;
+    (ms / count as f64, if per_second.is_finite() { per_second } else { 0.0 })
 }
 
 fn clock(jobs: &[JobRef], index: isize, name: &str) -> Option<f64> {
@@ -39,9 +49,9 @@ pub fn timings(
         _ => 0,
     };
     let prompt_n = (prompt_count - cache_n).max(0);
-    let prompt_ms = ((first.unwrap_or(done) - submit) * 1000.0).max(0.0);
+    let prompt_ms = elapsed_ms(submit, first.unwrap_or(done));
     let predicted_ms = match first {
-        Some(f) if completion_count != 0 => ((done - f) * 1000.0).max(0.0),
+        Some(f) if completion_count != 0 => elapsed_ms(f, done),
         _ => 0.0,
     };
     let (ppt, pps) = rate(prompt_n, prompt_ms);

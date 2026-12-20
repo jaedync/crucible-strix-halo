@@ -720,6 +720,11 @@ fn migrate_dir(dir: &Path) -> Result<(), CaptureErr> {
             let n = f.read(&mut head).map_err(CaptureErr::io)?;
             head.truncate(n);
             drop(f);
+            // A first write can stop after file creation. A bare canary trailer is not a spool header.
+            if head.is_empty() {
+                rewrite_preserving_times(dir, &path, |out| out.write_all(&header).map_err(CaptureErr::io))?;
+                continue;
+            }
             if head.get(..SPOOL_MAGIC.len()) != Some(SPOOL_MAGIC.as_slice()) {
                 if !bytes_contain(&head, cb) {
                     let data = fs::read(&path).map_err(CaptureErr::io)?;

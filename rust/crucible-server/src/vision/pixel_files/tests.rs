@@ -4,14 +4,14 @@ use super::*;
 use std::sync::Mutex as StdMutex;
 
 /// A scratch folder that is removed when the test ends.
-struct Scratch(PathBuf);
+pub(in crate::vision) struct Scratch(PathBuf);
 
 impl Scratch {
-    fn new() -> Scratch {
+    pub(in crate::vision) fn new() -> Scratch {
         Scratch(mkdtemp(&std::env::temp_dir(), "crucible-pixel-test-").expect("scratch folder"))
     }
 
-    fn dir(&self, name: &str) -> PathBuf {
+    pub(in crate::vision) fn dir(&self, name: &str) -> PathBuf {
         let path = self.0.join(name);
         fs::create_dir(&path).expect("make the folder");
         path
@@ -31,6 +31,18 @@ impl Drop for Scratch {
 }
 
 const SIZE: u64 = 256 * 256 * 3;
+
+proptest::proptest! {
+    #[test]
+    fn staging_accounts_for_pending_bytes_and_margin(
+        size in 1u64..=SIZE, pending in 0u64..=SIZE, free in SHM_MARGIN..=SHM_MARGIN + 2 * SIZE,
+    ) {
+        let store = PixelStore::new(None, None).with_free_bytes(move |_| Some(free));
+        let mut state = store.lock();
+        state.pending = pending;
+        proptest::prop_assert_eq!(store.has_room(&state, size), free - SHM_MARGIN >= size + pending);
+    }
+}
 
 fn image(height: i64, width: i64, fill: u8) -> VisionImage {
     let rgb = vec![fill; (height * width * 3) as usize];

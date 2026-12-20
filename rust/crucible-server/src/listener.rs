@@ -431,6 +431,35 @@ impl Server {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn mapped_ipv4_and_ipv6_subnets_share_client_counts(ip in any::<u32>(), suffix in any::<u64>()) {
+            let v4 = std::net::Ipv4Addr::from(ip);
+            prop_assert_eq!(address_key(Some(&v4.to_ipv6_mapped().to_string())), v4.to_string());
+            let prefix = (0x20010db8_u128 << 96) | ((ip as u128) << 64);
+            let scoped = format!("{}%eth0", std::net::Ipv6Addr::from(prefix | suffix as u128));
+            prop_assert_eq!(address_key(Some(&scoped)), format!("{}/64", std::net::Ipv6Addr::from(prefix)));
+        }
+
+        #[test]
+        fn slot_balance_matches_admissions(capacity in 1usize..16, actions in prop::collection::vec(any::<bool>(), 1..96)) {
+            let slots = Slots::new(capacity);
+            let mut active = 0;
+            for acquire in actions {
+                if acquire {
+                    let admitted = slots.acquire(None);
+                    prop_assert_eq!(admitted, active < capacity);
+                    active += usize::from(admitted);
+                } else if active > 0 {
+                    slots.release();
+                    active -= 1;
+                }
+                prop_assert_eq!(*slots.free.lock().unwrap() + active, capacity);
+            }
+        }
+    }
 
     #[test]
     fn arena_env_override_honors_malloc_arena_max_and_glibc_tunables() {

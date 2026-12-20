@@ -4,7 +4,45 @@ use crucible_server::error::Res;
 use crucible_server::timings::{draft_counters, timings};
 use crucible_server::traits::{Job, JobRef};
 use crucible_server::{Dict, Value};
+use proptest::prelude::*;
 use std::sync::Arc;
+
+proptest! {
+    #[test]
+    fn rates_use_uncached_tokens_and_elapsed_seconds(
+        prompt in 1i64..=1_000_000, cached in 0i64..=1_000_000, output in 0i64..1024, seconds in 0u32..120,
+    ) {
+        let elapsed = f64::from(seconds);
+        let job = turn(Some(0.0), Some(elapsed), Some(2.0 * elapsed));
+        let result = timings(&[job], prompt, output, Some(&Value::Int(cached)), None, None).unwrap();
+        prop_assert!(finite(&result));
+        let fresh = (prompt - cached).max(0);
+        prop_assert_eq!(i(&result, "prompt_n"), fresh);
+        for (name, count) in [("prompt", fresh), ("predicted", output)] {
+            let per_second = f(&result, &format!("{name}_per_second"));
+            let per_token = f(&result, &format!("{name}_per_token_ms"));
+            if seconds == 0 || count == 0 {
+                prop_assert_eq!((per_second, per_token), (0.0, 0.0));
+            } else {
+                prop_assert!(approx(per_second * elapsed, count as f64));
+                prop_assert!(approx(per_second * per_token, 1000.0));
+            }
+        }
+    }
+
+    #[test]
+    fn accepted_draft_count_is_monotone_in_visible_tokens(
+        proposed in 1i64..1024, accepted in 0i64..1024, visible in 0i64..1024, extra in 0i64..1024,
+    ) {
+        let event = done_event(Some((proposed, accepted, 1)));
+        let count = |n| k(&draft_counters(&[default_turn()], &event, n).unwrap(), "draft_n_accepted");
+        let before = count(visible);
+        let after = count(visible + extra);
+        prop_assert_eq!(before, accepted.min(proposed).min(visible));
+        prop_assert!((before..=before + extra).contains(&after));
+        prop_assert_eq!(after, accepted.min(proposed).min(visible + extra));
+    }
+}
 
 const FIELDS: [&str; 9] = [
     "cache_n",
@@ -69,6 +107,15 @@ fn approx(a: f64, b: f64) -> bool {
 
 fn finite(result: &Dict) -> bool {
     result.values().all(|v| !matches!(v, Value::Float(x) if !x.is_finite()))
+}
+
+#[test]
+fn timings_keep_unrepresentable_intervals_and_rates_out_of_json() {
+    for first in [f64::MAX, f64::MIN_POSITIVE, f64::INFINITY] {
+        let job = turn(Some(0.0), Some(first), Some(2.0));
+        let result = timings(&[job], 1000, 1, None, None, None).unwrap();
+        assert!(finite(&result), "{result:?}");
+    }
 }
 
 /// server/tests/test_timings.py::test_llama_cpp_names_and_units

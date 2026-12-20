@@ -48,6 +48,21 @@ fn fixed_clock(ts: f64) -> Arc<dyn Fn() -> f64 + Send + Sync> {
     Arc::new(move || ts)
 }
 
+#[test]
+fn empty_spool_recovers_with_one_header_within_budget() {
+    let scratch = Scratch::new("empty-spool");
+    let path = scratch.0.join(format!("draft-tokens-{}.bin", format_utc_day(DAY)));
+    fs::write(&path, b"").unwrap();
+    let budget = (spool_header().len() + RECORD_HEADER_SIZE + 8) as u64;
+    let cap = DraftCapture::with_clock(scratch.0.clone(), "tokens", budget, false, fixed_clock(DAY)).unwrap();
+    cap.record_turn(false, false, &[1], &[2]).unwrap();
+    cap.record_turn(true, true, &[3], &[4]).unwrap();
+    cap.close().unwrap();
+    assert_eq!(cap.dropped(), 1);
+    assert_eq!(read_spool(&path).unwrap(), vec![("chat".into(), vec![1], vec![2])]);
+    assert_eq!(fs::metadata(path).unwrap().len(), budget);
+}
+
 fn doc_numbers_only(value: &Value, key: Option<&str>) -> bool {
     match value {
         Value::Dict(map) => map.iter().all(|(k, v)| doc_numbers_only(v, Some(k.as_str()))),

@@ -84,15 +84,16 @@ pub fn reserve_word(word: Option<&str>) -> bool {
 
 /// plain_max_tokens: the max_tokens of a plain request, or None when the request runs YaRN.
 pub fn plain_max_tokens(prompt_count: i64, max_tokens: i64, reserve: i64) -> Option<i64> {
-    if prompt_count + max_tokens.min(reserve) - 1 > ROPE_NATIVE_POSITIONS {
+    let room = ROPE_NATIVE_POSITIONS - prompt_count + 1;
+    if max_tokens.min(reserve) > room {
         return None;
     }
-    Some(max_tokens.min(ROPE_NATIVE_POSITIONS - prompt_count + 1))
+    Some(max_tokens.min(room))
 }
 
 /// request_mode: "plain", "yarn2", "yarn4", or None.
 pub fn request_mode(word: &str, prompt_count: i64, max_tokens: i64) -> Option<String> {
-    let fed = prompt_count + max_tokens.max(1) - 1;
+    let fed = prompt_count.checked_add(max_tokens.max(1) - 1)?;
     if fed <= ROPE_NATIVE_POSITIONS {
         return Some("plain".into());
     }
@@ -112,3 +113,53 @@ pub struct RopeCounters {
 }
 
 pub static COUNTERS: RopeCounters = RopeCounters { inner: Mutex::new((0, 0, 0, 0)) };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn request_mode_uses_the_smallest_permitted_grid(
+            prompt in 1i64..=ROPE_MAX_POSITIONS, output in 0i64..=ROPE_MAX_POSITIONS, factor in prop_oneof![Just(2), Just(4)],
+        ) {
+            let fed = prompt + output.max(1) - 1;
+            let expected = match (fed - 1) / ROPE_NATIVE_POSITIONS {
+                0 => Some("plain"),
+                1 => Some("yarn2"),
+                2 | 3 if factor == 4 => Some("yarn4"),
+                _ => None,
+            };
+            let mode = request_mode(&format!("auto:{factor}"), prompt, output);
+            prop_assert_eq!(mode.as_deref(), expected);
+        }
+
+        #[test]
+        fn context_caps_match_explicit_words(native in 1i64..=2_000_000, ctx in 0i64..=2_000_000) {
+            for (word, cap) in [("plain", native), ("auto:2.0", native.max(ROPE_DEFAULT_LONG)),
+                                ("yarn:4", native.max(ROPE_MAX_POSITIONS))] {
+                prop_assert_eq!(context_error(ctx, Some(word), native).is_none(), (1..=cap).contains(&ctx));
+            }
+        }
+
+        #[test]
+        fn plain_reserve_fits_iff_it_can_be_fed(
+            prompt in 1i64..=ROPE_NATIVE_POSITIONS, output in 1i64..=i64::MAX, reserve in 1i64..=ROPE_NATIVE_POSITIONS,
+        ) {
+            let room = ROPE_NATIVE_POSITIONS + 1 - prompt;
+            let expected = (output.min(reserve) <= room).then_some(output.min(room));
+            prop_assert_eq!(plain_max_tokens(prompt, output, reserve), expected);
+        }
+    }
+
+    #[test]
+    fn large_output_limit_exceeds_every_mode() {
+        assert_eq!(request_mode("auto:4", 10, i64::MAX), None);
+    }
+
+    #[test]
+    fn large_reserve_exceeds_native_room() {
+        assert_eq!(plain_max_tokens(10, i64::MAX, i64::MAX), None);
+    }
+}
