@@ -1044,6 +1044,16 @@ pub(crate) fn validate_with_recipe(
         }
         constraint = None;
     }
+    if constraint.is_none()
+        && nemochonk
+        && kind == "chat"
+        && o.structured
+        && choice.as_str() == Some("none")
+        && stop.is_empty()
+        && top == 0
+    {
+        constraint = Some(crate::structured::nemochonk::forbid_tool_tokens()?);
+    }
     if kind != "chat" {
         for name in ["output_sampling", "tool_sampling", "think_moe_top_k", "think_moe_alpha_norm"] {
             if controls.contains_key(name) && !recipe.is_some_and(|r| r.forces(name)) {

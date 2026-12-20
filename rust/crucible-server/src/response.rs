@@ -176,7 +176,9 @@ impl CompletionResponse {
             _ => None,
         };
         let inkling = (chat && service.tokenizer.flag("inkling2")).then(Box::default);
-        let nemochonk = (chat && service.tokenizer.flag("nemochonk")).then(Box::default);
+        let parse_nemochonk_tools = tools.is_some() && request.tool_choice.as_str() != Some("none");
+        let nemochonk = (chat && service.tokenizer.flag("nemochonk"))
+            .then(|| Box::new(crucible_chat::nemochonk::Parser::with_tools(parse_nemochonk_tools)));
         let mut think = ThinkSplitter::new(opens_thinking(request, glm5next), think_end, end_id);
         if inkling.is_some() || nemochonk.is_some() {
             // The model generates its own opening marker. Do not start in the Qwen reasoning channel.

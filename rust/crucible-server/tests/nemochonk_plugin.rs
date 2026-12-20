@@ -641,3 +641,74 @@ fn vision_resize_expand_prompt_and_admission() {
     assert_eq!(offsets, vec![3]);
     assert_eq!(expanded, vec![1, 3, 1000, 10, 10, 10, 12, 10, 10, 10, 13, 1001, 4]);
 }
+
+#[test]
+fn nemochonk_tool_choice_none_constrains_tool_tokens_when_compatible() {
+    use crucible_chat::Value;
+    use crucible_server::api::{validate_request, ValidateOptions};
+
+    let validate_with = |extra: &str, call_form: Option<&str>, structured: bool| {
+        let mut options = ValidateOptions::new("nano");
+        options.default_thinking = true;
+        options.vocab = 262144;
+        options.call_form = call_form.map(str::to_owned);
+        options.structured = structured;
+        let body = format!(r#"{{"messages":[{{"role":"user","content":"Hello"}}]{extra}}}"#);
+        validate_request(&pyjson::loads(&body).unwrap(), "chat", &options).map_err(|e| e.message)
+    };
+
+    // Plain chat without tools keeps constraint = None (preserves GPU Race and zero grammar overhead).
+    let plain = validate_with("", Some("nemochonk"), true).unwrap();
+    assert!(plain.constraint.is_none());
+
+    // Explicit tool_choice: "none" (with or without tools) constrains away [TOOL_CALLS] (9) and [ARGS] (32).
+    for extra in [
+        r#", "tool_choice":"none""#,
+        r#", "tools":[{"type":"function","function":{"name":"bash"}}], "tool_choice":"none""#,
+    ] {
+        let req = validate_with(extra, Some("nemochonk"), true).unwrap();
+        let c = req.constraint.as_ref().expect("any_tokens constraint for tool_choice=none");
+        assert_eq!(c.get("kind").and_then(Value::as_str), Some("structural_tag"));
+        let spec = pyjson::loads(c.get("spec").and_then(Value::as_str).unwrap()).unwrap();
+        let fmt = spec.get("format").unwrap();
+        assert_eq!(fmt.get("type").and_then(Value::as_str), Some("any_tokens"));
+        let excluded: Vec<i64> = fmt
+            .get("exclude_tokens")
+            .and_then(Value::as_list)
+            .unwrap()
+            .iter()
+            .filter_map(|v| match v {
+                Value::Int(i) => Some(*i),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(excluded, vec![9, 32]);
+    }
+
+    // Compatible guards: stop strings, response_format, enable_thinking, non-structured engine, and non-NemoChonk.
+    let with_stop = validate_with(r#", "tool_choice":"none", "stop":["DONE"]"#, Some("nemochonk"), true).unwrap();
+    assert!(with_stop.constraint.is_none());
+    assert_eq!(with_stop.stop, vec!["DONE"]);
+
+    for (thinking, want_reasoning) in [(true, 1i64), (false, 0i64)] {
+        let req = validate_with(
+            &format!(r#", "tool_choice":"none", "enable_thinking":{thinking}"#),
+            Some("nemochonk"),
+            true,
+        )
+        .unwrap();
+        let ec = crucible_server::structured::engine_constraint(&req).expect("engine_constraint");
+        assert!(matches!(ec.get("reasoning"), Some(Value::Int(v)) if *v == want_reasoning));
+    }
+
+    let with_json =
+        validate_with(r#", "tool_choice":"none", "response_format":{"type":"json_object"}"#, Some("nemochonk"), true)
+            .unwrap();
+    assert_eq!(with_json.constraint.as_ref().unwrap().get("kind").and_then(Value::as_str), Some("json_object"));
+
+    let no_structured = validate_with(r#", "tool_choice":"none""#, Some("nemochonk"), false).unwrap();
+    assert!(no_structured.constraint.is_none());
+
+    let other_family = validate_with(r#", "tool_choice":"none""#, None, true).unwrap();
+    assert!(other_family.constraint.is_none());
+}

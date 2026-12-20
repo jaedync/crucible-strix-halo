@@ -114,6 +114,55 @@ fn the_stream_distinguishes_control_ids_from_literal_text_and_validates_every_ca
 }
 
 #[test]
+fn parser_without_tools_treats_tool_controls_as_content_fallback() {
+    // Answer-phase spontaneous [TOOL_CALLS] and [ARGS] stay in Answer and strip only the controls.
+    let mut parser = Parser::with_tools(false);
+    let mut thought = String::new();
+    let mut answer = String::new();
+    for (id, raw) in [
+        (34, "[THINK]"),
+        (1001, "plan"),
+        (35, "[/THINK]"),
+        (1002, "hi "),
+        (9, "\u{FFFD}[TOOL_CALLS]"),
+        (1003, "bash"),
+        (32, "[ARGS]"),
+        (1004, r#"{"cmd":"ls"}"#),
+        (9, "[TOOL_CALLS]"),
+        (1005, "incomplete"),
+        (2, ""),
+    ] {
+        let delta = parser.feed(id, raw);
+        thought.push_str(delta.reasoning);
+        answer.push_str(delta.content);
+    }
+    assert_eq!(thought, "plan");
+    assert_eq!(answer, "hi \u{FFFD}bash{\"cmd\":\"ls\"}incomplete");
+    assert!(parser.finish().unwrap().is_empty());
+
+    // Spontaneous [TOOL_CALLS] inside reasoning flushes preceding bytes to reasoning, then moves to Answer.
+    let mut mid_think = Parser::with_tools(false);
+    let mut r = String::new();
+    let mut c = String::new();
+    for (id, raw) in [
+        (34, "[THINK]"),
+        (1001, "thinking"),
+        (32, "[ARGS]"),
+        (1002, " still"),
+        (9, "\u{FFFD}[TOOL_CALLS]"),
+        (1003, r#"{"action":"read"}"#),
+        (2, ""),
+    ] {
+        let delta = mid_think.feed(id, raw);
+        r.push_str(delta.reasoning);
+        c.push_str(delta.content);
+    }
+    assert_eq!(r, "thinking still\u{FFFD}");
+    assert_eq!(c, r#"{"action":"read"}"#);
+    assert!(mid_think.finish().unwrap().is_empty());
+}
+
+#[test]
 fn checked_json_calls_rejects_non_object_and_non_finite_arguments_as_parameter_json() {
     let tools = list(r#"[{"type":"function","function":{"name":"edit","parameters":{"type":"object"}}}]"#);
     for bad_args in [r#"[1,2]"#, r#""str""#, r#"{"x":1e999}"#, r#"{"x":1,"x":2}"#, r#"{"x":"#] {

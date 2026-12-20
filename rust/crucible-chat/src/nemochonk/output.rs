@@ -16,12 +16,18 @@ enum State {
     Done,
 }
 
-#[derive(Default)]
 pub struct Parser {
     state: State,
+    parse_tools: bool,
     name: String,
     arguments: String,
     calls: Vec<Value>,
+}
+
+impl Default for Parser {
+    fn default() -> Self {
+        Self::with_tools(true)
+    }
 }
 
 #[derive(Default)]
@@ -45,6 +51,12 @@ fn call_id() -> String {
 }
 
 impl Parser {
+    /// When `parse_tools` is false (no tools offered or `tool_choice: "none"`), spontaneous
+    /// `[TOOL_CALLS]` and `[ARGS]` control tokens fall back to plain text instead of failing.
+    pub fn with_tools(parse_tools: bool) -> Self {
+        Self { state: State::Answer, parse_tools, name: String::new(), arguments: String::new(), calls: Vec::new() }
+    }
+
     pub fn in_reasoning(&self) -> bool {
         self.state == State::Reasoning
     }
@@ -81,8 +93,11 @@ impl Parser {
             (Invalid, _) => Invalid,
             (Answer | Reasoning, THINK) => Reasoning,
             (Answer | Reasoning, END_THINK) => Answer,
-            (Answer | Reasoning, TOOL_CALLS) => Name,
+            (Answer | Reasoning, TOOL_CALLS) if self.parse_tools => Name,
+            (Answer | Reasoning, TOOL_CALLS) => Answer,
             (Name, ARGS) => Arguments,
+            (Answer, ARGS) if !self.parse_tools => Answer,
+            (Reasoning, ARGS) if !self.parse_tools => Reasoning,
             (Arguments, TOOL_CALLS | EOS) => {
                 if self.complete_call().is_none() {
                     Invalid

@@ -517,6 +517,95 @@ fn nemochonk_stream_and_message_check_parallel_calls_before_release() {
 }
 
 #[test]
+fn nemochonk_unrequested_tool_calls_fall_back_to_content_without_502() {
+    use crucible_server::error::Res;
+    use crucible_server::request::Request;
+    use crucible_server::service::Service;
+    use crucible_server::traits::{StreamState, Tokenizer};
+    struct Pieces;
+    impl Tokenizer for Pieces {
+        fn has(&self, _: &str) -> bool {
+            false
+        }
+        fn flag(&self, name: &str) -> bool {
+            name == "nemochonk"
+        }
+        fn encode(&self, _: &Request) -> Res<Vec<i64>> {
+            unreachable!()
+        }
+        fn encode_images(&self, _: &Request) -> Res<(Vec<i64>, Vec<i64>)> {
+            unreachable!()
+        }
+        fn render_chat(&self, _: &Request) -> Res<String> {
+            unreachable!()
+        }
+        fn stream(&self) -> Res<StreamState> {
+            Ok(StreamState::Value(Value::Null))
+        }
+        fn step(&self, _: &StreamState, token: i64) -> Res<String> {
+            self.decode(&[token])
+        }
+        fn decode(&self, ids: &[i64]) -> Res<String> {
+            Ok(ids
+                .iter()
+                .map(|id| match id {
+                    34 => "[THINK]",
+                    35 => "[/THINK]",
+                    9 => "[TOOL_CALLS]",
+                    32 => "[ARGS]",
+                    2 => "",
+                    1001 => " plan ",
+                    1002 => "answer",
+                    1003 => "ping",
+                    1004 => r#"{"n":1}"#,
+                    1005 => "{bad",
+                    _ => unreachable!(),
+                })
+                .collect())
+        }
+    }
+    let s = Service::new(
+        Arc::new(FakeBackend::new(Value::Null)),
+        Arc::new(Pieces),
+        named("nano"),
+        None,
+        None,
+        Arc::new(Lines::default()),
+    );
+    let no_tools = r#"{"messages":[{"role":"user","content":"hi"}]}"#;
+    let none_with_tools = r#"{"messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"ping"}}],"tool_choice":"none"}"#;
+    for body in [no_tools, none_with_tools] {
+        let mut req = validate(body, "chat", &opts("crucible")).unwrap();
+        for stream in [false, true] {
+            req.stream = stream;
+            // Answer-phase spontaneous [TOOL_CALLS] + [ARGS] must return HTTP 200 content, never HTTP 502.
+            for (tokens, finish, want_reason, want_content) in [
+                (vec![34, 1001, 35, 1002, 9, 1003, 32, 1004, 2], "stop", Some(" plan "), r#"answerping{"n":1}"#),
+                (vec![34, 1001, 9, 1003, 32, 1004, 2], "stop", Some(" plan "), r#"ping{"n":1}"#),
+                (vec![9, 1003, 32, 1005], "length", None, "ping{bad"),
+                (vec![1002, 32, 1004, 2], "stop", None, r#"answer{"n":1}"#),
+            ] {
+                let (mut w, raw) = wire();
+                let mut response = CompletionResponse::new(&s, &req, &[1], None).unwrap();
+                for token in tokens {
+                    response.token(&mut w, &s, token, Value::Null).unwrap();
+                }
+                response
+                    .finish(&mut w, &s, &crucible_server::dict! {"finish_reason" => finish})
+                    .unwrap();
+                let m = response.message.unwrap();
+                assert_eq!(m.get("content").and_then(Value::as_str), Some(want_content));
+                assert_eq!(m.get("reasoning_content").and_then(Value::as_str), want_reason);
+                assert!(m.get("tool_calls").is_none());
+                let wire_text = String::from_utf8(raw.lock().unwrap().clone()).unwrap();
+                assert!(!wire_text.contains("[TOOL_CALLS]") && !wire_text.contains("[ARGS]"), "{wire_text}");
+                assert!(!wire_text.contains("tool_calls"), "{wire_text}");
+            }
+        }
+    }
+}
+
+#[test]
 fn a_cut_inkling_call_returns_length_without_executable_calls() {
     let mut t = FakeTokenizer::new(vec![]);
     t.flags = vec!["inkling2"];
