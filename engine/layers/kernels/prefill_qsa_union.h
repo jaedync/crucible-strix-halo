@@ -1509,8 +1509,16 @@ inline void LaunchQsaUnionLayout(QsaPrefill a, QsaUnion u, hipStream_t stream) {
   QsaUnionBuildKernel<<<tiles, 256, blocks, stream>>>(q, u);
   if (a.q_lo) {
     QsaUnionFlashKernel<true, Layout><<<dim3(tiles, 2), 256, 0, stream>>>(a, u);
-  } else {
+  } else if (q.c.page_ids) {
     QsaUnionFlashKernel<false, Layout><<<dim3(tiles, 2), 256, 0, stream>>>(a, u);
+  } else {
+    if constexpr (Layout != kQsaKvLayoutFp16) {
+      std::fprintf(stderr, "quantized QSA KV requires kQsaUnionStage\n");
+      std::abort();
+    } else {
+      QsaUnionHalfQKernel<Gate><<<dim3(2, tiles), 256, 0, stream>>>(a, u);
+      return;
+    }
   }
   if constexpr (Gate) QsaPrefillGateKernel<<<dim3(kQHeads, q.R), 256, 0, stream>>>(a);
 }
