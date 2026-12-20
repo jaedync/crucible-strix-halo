@@ -181,7 +181,7 @@ inline void Network::CommitBatch(std::span<const DecodeRow> rows,const gpu::Wind
   CheckLaunch();
 }
 
-inline void Network::VerifyTree(int pos,TreeWindow window,const AcceptRows& accept) {
+inline void Network::VerifyTree(int pos,TreeWindow window,MoeRoute route,const AcceptRows& accept) {
   const auto fork=window.fork;
   Require(!exact_ && !slots_[1] && pos>0 && window.Valid() && pos<=cap_-window.count,
           "invalid tree window");
@@ -189,7 +189,9 @@ inline void Network::VerifyTree(int pos,TreeWindow window,const AcceptRows& acce
   Save();
   fork_=fork;
   try {
-    Target(window.Input(),pos,window.count);
+    auto target=[&] { Target(window.Input(),pos,window.count); };
+    if (route.top_k==kTop) target();
+    else WithRoutes({&route,1},target);
     const int end=accept(0,0,window.Input(),fork);
     Require(end>=1 && end<=window.count,"invalid tree commit");
     const int last=end-1;
@@ -223,7 +225,7 @@ inline void Network::VerifyTree(int pos,TreeWindow window,const AcceptRows& acce
 
 inline void Network::DecodeBatch(std::span<const DecodeRow> rows,const AcceptRows& accept) {
   if (!exact_ && metadata_.Data() && !slots_[1] && rows.size()==1 && rows[0].depth>=3 &&
-      rows[0].mtp && rows[0].lookup.empty() && rows[0].route.top_k==kTop) {
+      rows[0].mtp && rows[0].lookup.empty()) {
     const auto& r=rows.front();
     Require(!r.slot && r.depth<=kTreeDepth && r.pos>0 && r.pos<cap_-r.depth,"invalid tree span");
     Select(0);
@@ -260,7 +262,7 @@ inline void Network::DecodeBatch(std::span<const DecodeRow> rows,const AcceptRow
     const bool allow_pair=r.pos+2<cap_;
     const auto window=PlanTree2(r.token,propose_one,propose_pair,r.depth,
                                 std::min(cap_-r.pos,TreeRows(r.depth)),allow_pair);
-    return VerifyTree(r.pos,window,accept);
+    return VerifyTree(r.pos,window,r.route,accept);
   }
   if (!metadata_.Data() || (!slots_[1] && rows.size()==1 && rows[0].lookup.empty()))
     return Model::DecodeBatch(rows,accept);

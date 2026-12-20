@@ -8,7 +8,7 @@ pub const PREFIXES: [&str; 3] =
     ["duplicate request field: ", "MTP cache allocation failed: ", "MTP cache initialization failed: "];
 
 /// server/engine_messages.py: KNOWN
-pub const KNOWN: [&str; 361] = [
+pub const KNOWN: [&str; 362] = [
     "--dflash is only supported on Qwen4 GPU builds",
     "--kv-idle-shrink-seconds must be finite and nonnegative",
     "--kv-min-segments must be in [0,256]",
@@ -199,6 +199,7 @@ pub const KNOWN: [&str; 361] = [
     "invalid sampled generation request; check sampling, IDs, lengths, and context",
     "invalid sampling logit count",
     "invalid sampling logit rows",
+    "invalid tool delimiter prefix length",
     "invalid verification limits",
     "kv_pool_status takes no fields",
     "lookup history does not match the emitted tokens",
@@ -425,7 +426,7 @@ mod tests {
 
     #[test]
     fn test_known_messages_are_sorted() {
-        assert_eq!(KNOWN.len(), 361);
+        assert_eq!(KNOWN.len(), 362);
         assert!(KNOWN.windows(2).all(|w| w[0] < w[1]), "sorted for the binary search");
     }
 

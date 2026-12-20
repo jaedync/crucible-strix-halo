@@ -1817,7 +1817,13 @@ impl Batch {
             self.forget_job(&pj.job);
             return Ok(true);
         }
-        let resumed_payload = pj.job.payload.with_resumed_tokens(&pj.generated_tokens, remaining, pj.original_prompt_len);
+        let resumed_payload = pj.job.payload.with_resumed_tokens(
+            &pj.generated_tokens,
+            remaining,
+            pj.original_prompt_len,
+            int_of(pj.job.turn_get("optional_think_start").as_ref()),
+            self.shared.config().tool_match_ready,
+        );
         self.open_resumed(pj, slot_context, resumed_payload)
     }
 

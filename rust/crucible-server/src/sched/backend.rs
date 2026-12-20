@@ -338,6 +338,7 @@ pub struct EngineConfig {
     pub output_sampling_ready: bool,
     pub tool_sampling_ready: bool,
     pub tool_sampling_multi_ready: bool,
+    pub tool_match_ready: bool,
     pub think_moe_top_k_max: i64,
     pub model: ModelInfo,
     pub model_reported: bool,
@@ -371,6 +372,7 @@ impl Default for EngineConfig {
             output_sampling_ready: false,
             tool_sampling_ready: false,
             tool_sampling_multi_ready: false,
+            tool_match_ready: false,
             think_moe_top_k_max: 0,
             model: legacy_model(),
             model_reported: false,
@@ -458,6 +460,7 @@ pub fn validate_ready_base(config: &mut EngineConfig, ready: &Value) -> SchedRes
         ready.get("output_sampling").is_some_and(|v| crucible_chat::value::py_eq(v, &Value::Int(1)));
     config.tool_sampling_ready = int_of(ready.get("tool_sampling")) == Some(1);
     config.tool_sampling_multi_ready = int_of(ready.get("tool_sampling_multi")) == Some(1);
+    config.tool_match_ready = config.tool_sampling_multi_ready && int_of(ready.get("tool_match_len")) == Some(1);
     config.think_moe_top_k_max = match ready.get("think_moe_top_k_max") {
         None => 0,
         Some(Value::Int(n)) if (0..=MAX_THINK_MOE_TOP_K).contains(n) => *n,
@@ -841,6 +844,11 @@ impl Shared {
             Some("token") => {
                 if turn.get("t_first_token").is_none_or(Value::is_null) {
                     turn.insert("t_first_token".into(), Value::Float(t));
+                    if let Some(start) = int_of(turn.get("optional_think_start")) {
+                        if int_of(event.get("id")) != Some(start) {
+                            turn.insert("think_open".into(), Value::Bool(false));
+                        }
+                    }
                 }
                 if let Some(id) = int_of(event.get("id")) {
                     if let Some((ref start_seq, ref end_seq)) = job.tool_seqs {
@@ -991,14 +999,19 @@ pub fn dumps_line(value: &Value, allow_nan: bool) -> Option<String> {
 
 const MAX_TOOL_DELIMITER_TOKENS: usize = 16;
 
+/// Tekken v15 can emit an answer or a tool call directly after [/INST] or [/TOOL_RESULTS].
+fn optional_think_start(config: &EngineConfig, prompt: &[i64]) -> Option<i64> {
+    (config.model.arch == "nemochonk" && matches!(prompt.last(), Some(4 | 8)))
+        .then_some(i64::from(crucible_chat::nemochonk::THINK))
+}
+
 /// Replay only committed output in the actual continuation prompt, after any canonicalization.
 /// The close token itself is the first row with native routing. Ignore tool tags before that token.
 fn resume_phases(
     request: &Request,
     ids: &[i64],
-    [end, start, stop]: [i64; 3],
-    tool_seqs: Option<&(Vec<i64>, Vec<i64>)>,
-    glm: bool,
+    end: i64,
+    config: &EngineConfig,
     policy: &mut Dict,
 ) -> Result<(), ApiError> {
     let Some(prompt) = request.phase_prompt else { return Ok(()) };
@@ -1006,41 +1019,17 @@ fn resume_phases(
         return Err(ApiError::new("The original prompt exceeds the continuation length."));
     };
     let mut output = generated;
+    let glm = config.markers == GLM5NEXT_MARKER_IDS;
     if crate::response::should_split_thinking(request.is_chat(), request.enable_thinking, glm) {
-        if let Some(index) = generated.iter().position(|&token| token == end) {
+        let start = optional_think_start(config, &ids[..prompt as usize]);
+        if let Some((index, tail)) = super::payload::thinking_boundary(generated, start, end) {
             if request.think_moe_top_k.is_some() {
                 policy.insert("think_moe_end".into(), Value::Int(prompt + index as i64));
             }
-            output = &generated[index + 1..];
+            output = tail;
         }
     }
-    if request.tool_sampling.is_some() {
-        let in_tool = if let Some((start_seq, end_seq)) = tool_seqs {
-            let mut active = false;
-            let mut matched = 0usize;
-            for &tok in output {
-                if active {
-                    matched = lines::advance_seq_match(end_seq, matched, tok);
-                    if matched == end_seq.len() {
-                        active = false;
-                        matched = 0;
-                    }
-                } else {
-                    matched = lines::advance_seq_match(start_seq, matched, tok);
-                    if matched == start_seq.len() {
-                        active = true;
-                        matched = 0;
-                    }
-                }
-            }
-            active
-        } else {
-            output.iter().rev().find(|&&id| id == start || id == stop) == Some(&start)
-        };
-        if in_tool {
-            policy.insert("in_tool_call".into(), Value::Int(1));
-        }
-    }
+    super::payload::resume_tool_phase(policy, output, config.tool_match_ready);
     Ok(())
 }
 
@@ -1168,7 +1157,7 @@ fn phase_fields(
         return Err(ApiError::param(format!("This model has no think-end token for {field}."), field));
     }
     if !thinking {
-        resume_phases(request, ids, markers, tool_seqs.as_ref(), config.markers == GLM5NEXT_MARKER_IDS, policy)?;
+        resume_phases(request, ids, markers[0], config, policy)?;
     }
     Ok((markers, tool_seqs))
 }
@@ -1370,6 +1359,11 @@ pub fn build_job(
             turn.insert("prefix_marks".into(), marks.clone());
         }
         turn.insert("think_open".into(), Value::Bool(think_open));
+        if think_open {
+            if let Some(start) = optional_think_start(&config, ids) {
+                turn.insert("optional_think_start".into(), Value::Int(start));
+            }
+        }
         if payload.fields.contains_key("in_tool_call") {
             turn.insert("in_tool".into(), Value::Bool(true));
         }
@@ -1572,10 +1566,10 @@ mod tests {
             let mut config = EngineConfig { context: 64, ..Default::default() };
             let event = ready(&format!(
                 r#"{{"event":"ready","context":64,"model":{model},
-                "output_sampling":1,"tool_sampling":1,"think_moe_top_k_max":{max}}}"#
+                "output_sampling":1,"tool_sampling":1,"tool_sampling_multi":1,"tool_match_len":1,"think_moe_top_k_max":{max}}}"#
             ));
             validate_ready_base(&mut config, &event).unwrap();
-            assert!(config.output_sampling_ready);
+            assert!(config.output_sampling_ready && config.tool_sampling_ready && config.tool_match_ready);
             let limits = config.sampling_limits();
             assert_eq!(limits.arch.as_deref(), Some(arch));
             assert_eq!(limits.think_moe_top_k_max > 0, supported, "{arch}");

@@ -66,7 +66,7 @@ Each entry has a `capabilities` object. Its booleans describe the loaded engine.
 | Field | Meaning |
 | --- | --- |
 | `phase_sampling` | The engine supports separate reasoning, output, and tool settings (`tool_sampling` includes multi-token DeepSeek-V4.1 DSML delimiters). |
-| `think_moe_top_k` | The engine accepts an expert count (`1..=32`) for reasoning. All five MoE families (Qwen4 MoE, Flash-Next, GLM-5.3, Inkling-2, and DeepSeek-V4.1) support this option. Dense models use fixed routing. |
+| `think_moe_top_k` | The engine accepts an expert count (`1..=32`) for reasoning. This includes Mistral 5 Nano. Dense models use fixed routing. |
 | `ablate` | The engine accepts ablation per request (`CRUCIBLE_ABLATE=<file> CRUCIBLE_ABLATE_MODE=request`). |
 | `loop` | The engine accepts loop passes per request (`CRUCIBLE_LOOP_ADAPTER=...,mode=request`). |
 | `canon` | The server has a verified recipe for this family and the engine supports it. In v0.46.0, `qwen4_moe` (`Qwen4-35B-A3B`) and `qwen4_exp` (`Qwen3.8-Flash-Next`) carry verified `-canon` recipes (`k=12`, `alpha_norm`; `qwen4_moe` also locks phase sampling). |
@@ -619,7 +619,8 @@ Both objects accept `temperature`, `top_k`, `top_p`, `min_p`, `presence_penalty`
 Output inherits omitted fields from the request. Tool calls inherit them from output. All phases use the same seed and penalty history.
 For single-token tool delimiters, the server sends `tool_start_id` and `tool_end_id`. On plugins that advertise `tool_sampling_multi: 1` (such as DeepSeek-V4.1 DSML), the server sends multi-token delimiter sequences and matches them in-stream. On plugins without `tool_sampling_multi: 1`, a multi-token delimiter returns HTTP 400.
 
-All five MoE families (Qwen4 MoE, Flash-Next, GLM, Inkling, and DeepSeek-V4.1) accept `think_moe_top_k` from 1 through the model limit, at most 32.
+Qwen4 MoE, Flash-Next, GLM, Inkling, DeepSeek-V4.1 and Mistral 5 Nano accept `think_moe_top_k`.
+The minimum is 1. The maximum is the model limit or 32, whichever is lower.
 With `enable_thinking: true`, the requested count applies to the prompt and reasoning.
 The engine uses the native count for the reasoning close and subsequent tokens.
 With reasoning off, the engine uses the native count from the first prompt token.
@@ -629,8 +630,15 @@ This option requires `think_moe_top_k`. Dense models return HTTP 400 for a routi
 
 The batch-v1 ready event reports `output_sampling`, `tool_sampling` and `think_moe_top_k_max`.
 The server resolves delimiter IDs from the tokenizer. The worker accepts `think_end_id`, `tool_start_id` and `tool_end_id`.
-Continuation jobs can start inside a tool call with `in_tool_call: 1`.
 The `think_moe_end` prefix length excludes the closing token. The worker uses this boundary to replay a routed prompt.
+Continuation jobs can start inside a tool call with `in_tool_call: 1`.
+On plugins that advertise `tool_match_len: 1`, a resumed job can continue a partial delimiter.
+The request field `tool_match_len` gives the number of matched tokens in the current start or end sequence.
+
+Mistral 5 Nano uses `[/THINK]` (35), `[TOOL_CALLS]` (9) and `</s>` (2) as its phase delimiters.
+The model can skip `[THINK]` after a user message or tool result.
+In that case, the first generated token selects the output or tool settings for the next token.
+MTP and lookup can run at all thinking widths. A change of route or sampling settings ends the current verification pass.
 
 ## Image input
 

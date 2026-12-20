@@ -1,6 +1,7 @@
 //! Keep the prompt in compact form between submission and the engine. A Value per ID
 //! costs much more than the integer, especially when a stage poll copies a long request.
-use super::backend::dumps_line;
+use super::backend::{dumps_line, SubmitOptions};
+use super::lines::{advance_seq_match, int_of};
 use crucible_chat::{Dict, Value};
 use std::fmt::Write;
 use std::sync::OnceLock;
@@ -32,6 +33,50 @@ impl Prompt {
     }
 }
 
+/// The input route changes at the close, but tool matching starts after it.
+/// If the optional opening is absent, the first token is already output.
+pub(super) fn thinking_boundary(generated: &[i64], start: Option<i64>, end: i64) -> Option<(usize, &[i64])> {
+    if start.zip(generated.first()).is_some_and(|(open, &first)| open != first) {
+        return Some((0, generated));
+    }
+    let index = generated.iter().position(|&token| token == end)?;
+    Some((index, &generated[index + 1..]))
+}
+
+/// Both a continuation and a LIFO resume replay committed output, never prompt or thinking tokens.
+pub(super) fn resume_tool_phase(fields: &mut Dict, output: &[i64], tool_match_ready: bool) {
+    if !fields.contains_key("tool_sampling") || output.is_empty() {
+        return;
+    }
+    let options = SubmitOptions::from_dict(fields);
+    let mut active = int_of(fields.get("in_tool_call")) == Some(1);
+    if let (Some(Some(start)), Some(Some(end))) = (options.tool_start_ids, options.tool_end_ids) {
+        let mut matched = int_of(fields.get("tool_match_len")).unwrap_or(0) as usize;
+        for &token in output {
+            let pattern = if active { &end } else { &start };
+            matched = advance_seq_match(pattern, matched, token);
+            if matched == pattern.len() {
+                active = !active;
+                matched = 0;
+            }
+        }
+        if matched == 0 || !tool_match_ready {
+            fields.shift_remove("tool_match_len");
+        } else {
+            fields.insert("tool_match_len".into(), Value::Int(matched as i64));
+        }
+    } else if let (Some(Some(start)), Some(Some(end))) = (options.tool_start_id, options.tool_end_id) {
+        if let Some(&last) = output.iter().rev().find(|&&id| id == start || id == end) {
+            active = last == start;
+        }
+    }
+    if active {
+        fields.insert("in_tool_call".into(), Value::Int(1));
+    } else {
+        fields.shift_remove("in_tool_call");
+    }
+}
+
 impl Payload {
     pub(super) fn with_shared_prefix(&self, cut: usize) -> Self {
         let mut fields = self.fields.clone();
@@ -49,6 +94,8 @@ impl Payload {
         generated: &[i64],
         remaining_max_tokens: i64,
         original_prompt_len: i64,
+        optional_think_start: Option<i64>,
+        tool_match_ready: bool,
     ) -> Self {
         let mut fields = self.fields.clone();
         fields.insert("max_tokens".into(), Value::Int(remaining_max_tokens));
@@ -62,15 +109,18 @@ impl Payload {
         if !fields.contains_key("penalty_prompt") {
             fields.insert("penalty_prompt".into(), Value::Int(original_prompt_len));
         }
-        if super::lines::int_of(fields.get("in_thinking")) == Some(1) {
-            if let Some(end_id) = super::lines::int_of(fields.get("think_end_id")) {
-                if let Some(idx) = generated.iter().position(|&tok| tok == end_id) {
-                    fields.insert("in_thinking".into(), Value::Int(0));
-                    if fields.contains_key("think_moe_top_k") {
-                        fields.insert("think_moe_end".into(), Value::Int(original_prompt_len + idx as i64));
-                    }
+        if int_of(fields.get("in_thinking")) == Some(1) {
+            let boundary = int_of(fields.get("think_end_id"))
+                .and_then(|end| thinking_boundary(generated, optional_think_start, end));
+            if let Some((idx, output)) = boundary {
+                fields.insert("in_thinking".into(), Value::Int(0));
+                if fields.contains_key("think_moe_top_k") {
+                    fields.insert("think_moe_end".into(), Value::Int(original_prompt_len + idx as i64));
                 }
+                resume_tool_phase(&mut fields, output, tool_match_ready);
             }
+        } else {
+            resume_tool_phase(&mut fields, generated, tool_match_ready);
         }
         let mut combined: Vec<i64> = match &self.prompt {
             Some(prompt) => prompt.ids().to_vec(),
@@ -137,6 +187,60 @@ mod tests {
     use proptest::prelude::*;
 
     #[test]
+    fn optional_think_replays_direct_tool_but_ignores_markers_inside_thinking() {
+        let fields = crate::dict! {
+            "in_thinking" => 1i64, "think_end_id" => 35i64, "think_moe_top_k" => 12i64,
+            "tool_sampling" => crate::dict! {"temperature" => 0.0}, "tool_start_id" => 9i64, "tool_end_id" => 2i64
+        };
+        let (payload, _) = Payload::prepare(fields, &[1, 3, 4]);
+        let direct = payload.with_resumed_tokens(&[9, 1234], 8, 3, Some(34), false);
+        assert_eq!(int_of(direct.get("think_moe_end")), Some(3));
+        assert_eq!(int_of(direct.get("in_tool_call")), Some(1));
+        let thinking = payload.with_resumed_tokens(&[34, 9], 8, 3, Some(34), false);
+        assert_eq!(int_of(thinking.get("in_thinking")), Some(1));
+        assert!(!thinking.contains_key("in_tool_call"));
+    }
+
+    #[test]
+    fn resumed_tool_phase_preserves_partial_delimiters_and_inherited_settings() {
+        let fields = crate::dict! {
+            "in_thinking" => 1i64, "think_end_id" => 35i64, "think_moe_top_k" => 12i64,
+            "output_sampling" => crate::dict! {"temperature" => 0.6},
+            "tool_sampling" => crate::dict! {"temperature" => 0.0},
+            "tool_start_ids" => crate::pyval::ints(&[9, 9, 8]), "tool_end_ids" => crate::pyval::ints(&[7, 2])
+        };
+        let (payload, _) = Payload::prepare(fields, &[1, 34]);
+        let tokens = [9, 9, 8, 35, 9, 9, 9, 8, 7, 2];
+        let legacy = payload.with_resumed_tokens(&tokens[..7], 13, 2, None, false);
+        assert!(!legacy.contains_key("tool_match_len"));
+        for (n, active, matched) in [(3, 0, 0), (4, 0, 0), (7, 0, 2), (8, 1, 0), (9, 1, 1), (10, 0, 0)] {
+            let resumed = payload.with_resumed_tokens(&tokens[..n], 20 - n as i64, 2, None, true);
+            let get = |key: &str| super::super::lines::int_of(resumed.fields.get(key)).unwrap_or(0);
+            assert_eq!(get("in_thinking"), i64::from(n < 4));
+            assert_eq!(get("think_moe_end"), if n < 4 { 0 } else { 5 });
+            assert_eq!(get("in_tool_call"), active);
+            assert_eq!(get("tool_match_len"), matched);
+            for field in ["output_sampling", "tool_sampling", "tool_start_ids", "tool_end_ids"] {
+                assert!(crucible_chat::value::py_eq(&resumed.fields[field], &payload.fields[field]));
+            }
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn resumed_nano_tool_phase(initial in any::<bool>(), tokens in prop::collection::vec(prop_oneof![Just(9i64), Just(2), Just(35), Just(5)], 0..64)) {
+            let fields = crate::dict! {
+                "in_tool_call" => i64::from(initial), "tool_sampling" => crate::dict! {"temperature" => 0.0},
+                "tool_start_id" => 9i64, "tool_end_id" => 2i64
+            };
+            let (payload, _) = Payload::prepare(fields, &[1]);
+            let resumed = payload.with_resumed_tokens(&tokens, 10, 1, None, false);
+            let expected = tokens.iter().fold(initial, |active, &id| id == 9 || (active && id != 2));
+            prop_assert_eq!(super::super::lines::int_of(resumed.fields.get("in_tool_call")) == Some(1), expected);
+        }
+    }
+
+    #[test]
     fn with_resumed_tokens_transitions_thinking_phase_and_sets_think_moe_end() {
         let fields = crate::dict! {
             "max_tokens" => 20i64,
@@ -148,12 +252,12 @@ mod tests {
         let (payload, _) = Payload::prepare(fields, &[1, 34]);
 
         // Still inside thinking: phase and think_moe_end remain unchanged.
-        let still_thinking = payload.with_resumed_tokens(&[9, 10], 18, 2);
+        let still_thinking = payload.with_resumed_tokens(&[9, 10], 18, 2, None, false);
         assert_eq!(super::super::lines::int_of(still_thinking.fields.get("in_thinking")), Some(1));
         assert!(!still_thinking.fields.contains_key("think_moe_end"));
 
         // Crossed think_end_id at generated[1] (global index 2 + 1 = 3): switch to output and set think_moe_end.
-        let crossed = payload.with_resumed_tokens(&[9, 35, 100, 101], 16, 2);
+        let crossed = payload.with_resumed_tokens(&[9, 35, 100, 101], 16, 2, None, false);
         assert_eq!(super::super::lines::int_of(crossed.fields.get("in_thinking")), Some(0));
         assert_eq!(super::super::lines::int_of(crossed.fields.get("think_moe_end")), Some(3));
         assert_eq!(crossed.prompt.as_ref().unwrap().ids(), &[1, 34, 9, 35, 100, 101]);
@@ -165,7 +269,7 @@ mod tests {
             "think_end_id" => 35i64
         };
         let (plain_payload, _) = Payload::prepare(plain_fields, &[1, 34]);
-        let plain_crossed = plain_payload.with_resumed_tokens(&[35, 100], 18, 2);
+        let plain_crossed = plain_payload.with_resumed_tokens(&[35, 100], 18, 2, None, false);
         assert_eq!(super::super::lines::int_of(plain_crossed.fields.get("in_thinking")), Some(0));
         assert!(!plain_crossed.fields.contains_key("think_moe_end"));
 
@@ -178,7 +282,7 @@ mod tests {
             "think_moe_end" => 3i64
         };
         let (cont_payload, _) = Payload::prepare(cont_fields, &[1, 34, 9, 35, 100]);
-        let cont_resumed = cont_payload.with_resumed_tokens(&[101, 35, 102], 17, 5);
+        let cont_resumed = cont_payload.with_resumed_tokens(&[101, 35, 102], 17, 5, None, false);
         assert_eq!(super::super::lines::int_of(cont_resumed.fields.get("in_thinking")), Some(0));
         assert_eq!(super::super::lines::int_of(cont_resumed.fields.get("think_moe_end")), Some(3));
     }

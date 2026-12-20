@@ -235,8 +235,7 @@ void CheckSampling() {
   r.min_p=.005;
   r.max_tokens=3;
   r.spec=1;
-  // A raw maximum and one min-p margin do not certify a different
-  // sampling phase, penalties, top-k/p or a log probability request.
+  // Screening depends on the active phase, not on overrides in later phases.
   auto screen=[&](OpenRequest request,bool expected) {
     session.Open(1,request);
     assert(model.race.screen==expected);
@@ -255,9 +254,12 @@ void CheckSampling() {
   request=r; request.top_k=5; screen(request,false);
   request=r; request.top_p=.9; screen(request,false);
   request=r; request.top_logprobs=1; screen(request,false);
-  request=r; request.phases.output_sampling=crucible::sampling::Options{}; screen(request,false);
+  request=r; request.phases.output_sampling=crucible::sampling::Options{}; screen(request,true);
+  request.phases.output_sampling->top_p=.9;
+  request.phases.output_sampling->temperature=1;
+  screen(request,false);
   request=r; request.phases.tool_sampling=crucible::sampling::Options{};
-  request.phases.tool_start_id=7; request.phases.tool_end_id=8; screen(request,false);
+  request.phases.tool_start_id=7; request.phases.tool_end_id=8; screen(request,true);
   // Device arrival order differs from vocabulary order.
   model.packet.count=3;
   model.packet.items[0]={2,-2.f};
@@ -1720,6 +1722,11 @@ void CheckRouteSpans() {
 void CheckThinkingRoutes() {
   struct Trace : Fake {
     std::vector<int> widths;
+    std::vector<int> Propose(int id,int pos,int depth) override {
+      auto result=Fake::Propose(id,pos,depth);
+      if (pos==2) result.front()=35;  // The route alone must stop a matching draft.
+      return result;
+    }
     void Target(std::span<const int> ids, int pos, int rows) override {
       Fake::Target(ids,pos,rows);
       const auto route=RouteAt(0);
@@ -1744,11 +1751,13 @@ void CheckThinkingRoutes() {
   r.phases.think_moe_top_k=12;
   session.Open(1,r);
   session.PrefillBatch({1});
-  assert(session.VerifyStep({1}).front().token==35);
-  assert(model.proposed==0 && model.widths==std::vector<int>({12,12,12}));
+  const auto close=session.VerifyStep({1});
+  assert(close.size()==1 && close.front().token==35);
+  // Four tentative rows, then one replayed root. Replay must also use the thinking route.
+  assert(model.proposed==3 && model.widths==std::vector<int>(7,12));
   session.VerifyStep({1});
-  assert(model.proposed>0 && model.rollbacks==1);
-  assert(std::all_of(model.widths.begin()+3,model.widths.end(),[](int k){return k==kTop;}));
+  assert(model.proposed==6 && model.rollbacks==2);
+  assert(std::all_of(model.widths.begin()+7,model.widths.end(),[](int k){return k==kTop;}));
   session.Close(1);
   r.ids={1,34,9,35,7};
   r.phases.in_thinking=false;
@@ -1763,6 +1772,144 @@ void CheckThinkingRoutes() {
   r.phases={};
   assert(!session.Open(1,r).front().cached_tokens);
   session.Close(1);
+}
+
+// Every draft matches, including the delimiters. A pass that commits one row too
+// many will use the old route or the old packet on the next input.
+struct PhaseTrace : Fake {
+  static constexpr std::array script{31,16,15,7,9,16,2,4,5};
+  static constexpr int prompt=script.size()+1;
+  struct Trace {
+    Race race{};
+    std::vector<MoeRoute> routes;
+    std::vector<Race> races;
+    int first_window=0;
+  } traces[4];
+  int slot=0;
+  void Select(int i) override { slot=i; }
+  void SetRace(Race race) override { traces[slot].race=race; }
+  std::vector<int> Propose(int,int pos,int depth) override {
+    assert(!Routed());
+    auto first=script.begin()+(pos-prompt+1);
+    return {first,first+depth};
+  }
+  void Target(std::span<const int> input,int pos,int rows) override {
+    auto& t=traces[slot];
+    if (pos==prompt && rows) t.first_window=rows;
+    std::fill(scores.begin(),scores.end(),-100.f);
+    for (int i=0;i<rows;++i) {
+      const int n=pos+int(input.size())-rows+i-prompt+1;
+      Score(i,script.at(n));
+      if (n==5 && slot==2) scores[32*i+17]=99.5f;
+    }
+    t.routes.resize(pos);
+    t.races.resize(pos);
+    for (size_t i=0;i<input.size();++i) {
+      t.routes.push_back(RouteAt(i));
+      t.races.push_back(t.race);
+    }
+  }
+  void Rollback(std::span<const int> kept,int pos) override { Target(kept,pos,0); }
+  void Commit(std::span<const int>,int,bool) override {}
+};
+
+static auto PhaseRun(int slots,int spec,int lookup) {
+  PhaseTrace model;
+  NemoSession session(model,128,true,0,false,slots);
+  const auto& script=PhaseTrace::script;
+  std::array<std::vector<int>,4> tokens;
+  std::vector<uint64_t> ids;
+  constexpr int widths[]={12,10,32,32};
+  for (int i=0;i<slots;++i) {
+    OpenRequest r;
+    r.ids.assign(script.begin(),script.end());
+    r.ids.push_back(1);
+    r.max_tokens=script.size();
+    r.default_stop=false;
+    r.spec=spec;
+    r.lookup=lookup;
+    r.lookup_min=1;
+    r.temperature=.6; r.min_p=.005; r.seed=42;
+    auto& p=r.phases;
+    p.in_thinking=true; p.think_end_id=15; p.think_moe_top_k=widths[i];
+    p.think_moe_alpha_norm=i==3;
+    p.tool_start_id=9; p.tool_end_id=2;
+    p.output_sampling=crucible::sampling::Options{};
+    p.tool_sampling=crucible::sampling::Options{1,0,1,.005,42};
+    if (i==2) { p.tool_sampling->temperature=0; p.tool_sampling->presence_penalty=1; }
+    if (i==3) p.tool_sampling->top_k=1;
+    ids.push_back(i+1);
+    session.Open(i+1,r);
+  }
+  auto events=session.PrefillBatch(ids);
+  for (;;) {
+    for (const auto& e:events) {
+      if (e.kind==CRUCIBLE_EVENT_TOKEN) tokens[e.request_id-1].push_back(e.token);
+      else { assert(e.kind==CRUCIBLE_EVENT_DONE); std::erase(ids,e.request_id); }
+    }
+    if (ids.empty()) break;
+    events=session.VerifyStep(ids);
+  }
+  for (int i=0;i<slots;++i) {
+    const auto& t=model.traces[i];
+    assert(t.first_window==(lookup ? 8 : 1+std::min(3,spec)));
+    assert(t.routes.size()==PhaseTrace::prompt+script.size()-1);
+    for (size_t j=0;j<t.routes.size();++j) {
+      const int n=int(j)-PhaseTrace::prompt+1;
+      const bool thinking=n<=2, tool=n==5 || n==6;
+      const MoeRoute expected=thinking ? MoeRoute{widths[i],i==3} : MoeRoute{};
+      assert(t.routes[j]==expected);
+      const auto& race=t.races[j];
+      assert(race.screen==(!tool || i<2));
+      assert(race.temperature==(thinking ? .6 : tool && i<2 ? 1. : 0.));
+      if (race.temperature) assert(race.seed==42);
+    }
+    auto expected=script;
+    if (i==2) expected[5]=17;  // Presence penalty includes token 16 from thinking.
+    assert(std::ranges::equal(tokens[i],expected));
+  }
+  return tokens;
+}
+
+void CheckOptionalThinking() {
+  struct Direct : Fake {
+    Race race{};
+    int first=0;
+    void SetRace(Race r) override { race=r; }
+    void Target(std::span<const int> ids,int pos,int rows) override {
+      Fake::Target(ids,pos,rows);
+      if (!pos) {
+        assert(RouteAt(0).top_k==12);
+        greedy[0]=first;
+      } else {
+        assert(RouteAt(0).top_k==(first==kThinkStart ? 12 : kTop));
+        assert(race.temperature==(first==kThinkStart ? 0 : first==kToolCalls ? .7 : .5));
+      }
+    }
+  } model;
+  NemoSession session(model,64,true);
+  for (int last:{4,8}) for (int first:{kThinkStart,kToolCalls,1234}) {
+    OpenRequest r;
+    r.ids={1,last}; r.max_tokens=2;
+    r.phases.in_thinking=true; r.phases.think_end_id=kThinkEnd; r.phases.think_moe_top_k=12;
+    r.phases.output_sampling=crucible::sampling::Options{.5,0,1,.005,42};
+    r.phases.tool_sampling=crucible::sampling::Options{.7,0,1,.005,42};
+    r.phases.tool_start_id=kToolCalls; r.phases.tool_end_id=kEos;
+    model.first=first;
+    session.Open(1,r);
+    assert(session.PrefillBatch({1}).front().token==first);
+    session.Step({1});
+  }
+}
+
+void CheckPhaseSpeculation() {
+  for (int slots:{1,4}) {
+    const auto teacher=PhaseRun(slots,0,0);
+    for (int spec:{0,3,5}) {
+      assert(PhaseRun(slots,spec,7)==teacher);
+      if (spec) assert(PhaseRun(slots,spec,0)==teacher);
+    }
+  }
 }
 
 void CheckRoutedPages() {
@@ -1958,6 +2105,8 @@ int main() {
   CheckSpillRestart();
   CheckRouteSpans();
   CheckThinkingRoutes();
+  CheckOptionalThinking();
+  CheckPhaseSpeculation();
   CheckRoutedPages();
   CheckLookup();
   for (int width=1;width<=kMaxSlots;++width) {
@@ -2251,6 +2400,8 @@ int main() {
 
     // End-to-end NemoSession with constraint + MTP-3 verification (greedy + sampled).
     struct ConstrainedFake : Model {
+      Race race{};
+      void SetRace(Race r) override { race=r; }
       std::vector<int> want;
       std::vector<float> logits = std::vector<float>(8 * 192, -10.f);
       std::array<int, 8> greedy{};
@@ -2306,7 +2457,10 @@ int main() {
       req.top_k = temp > 0 ? 16 : 0;
       req.seed = 42;
       req.constraint = crucible::ConstraintSpec{"json_schema", json_spec.spec, false};
+      // Even a compact min-p policy needs all logits when the grammar masks the maximum.
+      req.phases.output_sampling=crucible::sampling::Options{temp,0,1,.005,42};
       cs.Open(1, req);
+      assert(cf.race.screen==(temp==0) && cf.race.temperature==0);
       std::string got;
       bool done = false;
       auto ev = cs.Prefill(1, {}, 16, {});

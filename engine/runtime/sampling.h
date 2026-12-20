@@ -27,6 +27,7 @@ struct Options {
   // same request (a server continuation). -1: every ID is prompt.
   int penalty_prompt = -1;
 
+  bool operator==(const Options&) const = default;
   bool Penalized() const { return presence_penalty != 0 || frequency_penalty != 0 || repetition_penalty != 1; }
   // The token comes from the host's copy of the logits row, not from the device's greedy ID.
   bool HostDraw() const { return temperature > 0 || Penalized(); }
@@ -64,6 +65,7 @@ struct Phases {
   bool in_thinking = false, in_tool_call = false;
   int think_moe_top_k = 0, think_moe_end = -1;
   bool think_moe_alpha_norm = false;
+  int tool_match_len = 0;
 
   std::span<const int> ToolStartSeq() const {
     if (!tool_start_ids.empty()) return tool_start_ids;
@@ -80,7 +82,7 @@ struct Phases {
   Phase Initial() const {
     return in_thinking ? Phase::Thinking : in_tool_call ? Phase::ToolCall : Phase::Output;
   }
-  PhaseState InitialState() const { return {Initial(), 0}; }
+  PhaseState InitialState() const { return {Initial(), static_cast<uint8_t>(tool_match_len)}; }
   Phase Next(Phase p, int token) const {
     if (token < 0) return p;
     if (p == Phase::Thinking) return token == think_end_id ? Phase::Output : p;
@@ -186,6 +188,10 @@ struct Phases {
       }
     }
     if (in_tool_call && (!tool_sampling || in_thinking)) return "invalid in_tool_call phase";
+    // A resume can split a delimiter. A full match must already have advanced the phase.
+    if (tool_match_len && (!tool_sampling || in_thinking || tool_match_len < 0 ||
+        size_t(tool_match_len) >= (in_tool_call ? ToolEndSeq() : ToolStartSeq()).size()))
+      return "invalid tool delimiter prefix length";
     if (think_moe_top_k < 0 || think_moe_top_k > std::min(32, max_route_k))
       return "think_moe_top_k exceeds the model routing limit";
     if (!think_moe_top_k && think_moe_alpha_norm) return "think_moe_alpha_norm requires think_moe_top_k";

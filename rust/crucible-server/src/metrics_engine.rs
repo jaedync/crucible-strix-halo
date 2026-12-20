@@ -9,7 +9,7 @@ pub const PREFIXES: [&str; 3] =
     ["duplicate request field: ", "MTP cache allocation failed: ", "MTP cache initialization failed: "];
 
 /// KNOWN: the engine's fixed serve messages (sorted; generated from server/engine_messages.py v0.42.11).
-pub const KNOWN: [&str; 340] = [
+pub const KNOWN: [&str; 341] = [
     "--dflash is only supported on Qwen4 GPU builds",
     "--kv-idle-shrink-seconds must be finite and nonnegative",
     "--kv-min-segments must be in [0,256]",
@@ -194,6 +194,7 @@ pub const KNOWN: [&str; 340] = [
     "invalid sampled generation request; check sampling, IDs, lengths, and context",
     "invalid sampling logit count",
     "invalid sampling logit rows",
+    "invalid tool delimiter prefix length",
     "invalid verification limits",
     "kv_pool_status takes no fields",
     "lookup history does not match the emitted tokens",

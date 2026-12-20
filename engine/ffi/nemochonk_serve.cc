@@ -140,6 +140,7 @@ std::string NemoReady(const EngineInfo& info, const SessionInfo& session) {
          R"(],"prefill_rows":)" + rows + R"(,"ping":true,"kv_pool":true,"cache_tail":false,"has_vision":)" +
          (info.has_vision ? "true," : "false,") +
          (info.ablate_request ? R"("ablate_request":1,)" : "") +
+         R"("output_sampling":1,"tool_sampling":1,"tool_sampling_multi":1,"tool_match_len":1,)"
          R"("constraint":1,"think_moe_top_k_max":)" + std::to_string(nemochonk::kMaxRouteK) + "," + features +
          R"(,"line_bytes":)" + std::to_string(ServeLineBytes(info.context)) +
          R"(,"model":{"arch":"nemochonk",)" + model + R"(,"hidden":)" + std::to_string(info.hidden) + "}}";
@@ -252,9 +253,6 @@ OpenRequest ParseRequest(std::string_view json, const EngineInfo& info) {
       r.constraint_from = RequestInt(s);
       if (r.constraint_from < 0)
         throw std::runtime_error("constraint_from needs a constraint and must be inside the prompt");
-    } else if (k == "think_moe_top_k" || k == "think_moe_alpha_norm" || k == "think_moe_end" ||
-               k == "think_end_id" || k == "in_thinking") {
-      phases.Read(k, s);
     } else if (k == "rope") {
       if (s.Str() != "plain") throw std::runtime_error("NemoChonk does not support RoPE scaling");
     } else if (k == "images") {
@@ -262,7 +260,7 @@ OpenRequest ParseRequest(std::string_view json, const EngineInfo& info) {
       r.images.reserve(parsed.size());
       for (auto& img : parsed)
         r.images.push_back({img.offset, img.height, img.width, std::move(img.digest), std::move(img.path)});
-    } else {
+    } else if (!phases.Read(k, s)) {
       throw std::runtime_error("unsupported request field" + (ProtocolName(k) ? ": " + k : std::string{}));
     }
     s.Separator('}');
@@ -290,12 +288,14 @@ OpenRequest ParseRequest(std::string_view json, const EngineInfo& info) {
   const sampling::Options options{r.temperature, r.top_k, r.top_p, r.min_p, r.seed, r.presence_penalty,
                                   r.frequency_penalty, r.repetition_penalty, r.penalty_prompt};
   if (const auto error = options.Error(info.vocab); !error.empty()) throw std::runtime_error(error);
-  phases.Apply(r.phases, options, info.vocab, nemochonk::kMaxRouteK);
+  phases.Apply(r.phases, options, info.vocab, nemochonk::kMaxRouteK, /*allow_multi_tool=*/true);
   if (r.phases.think_moe_end > int64_t(r.ids.size())) throw std::runtime_error("think_moe_end exceeds prompt length");
   if (r.penalty_prompt > int64_t(r.ids.size())) throw std::runtime_error("penalty_prompt exceeds prompt length");
   if (r.top_logprobs < 0 || r.top_logprobs > kMaxTopLogprobs ||
       (r.top_logprobs > 0 && (r.max_tokens != 1 || r.temperature != 0)))
     throw std::runtime_error("top_logprobs must be 0 to 20 and needs max_tokens 1 and temperature 0");
+  if (r.top_logprobs > 0 && r.phases.HasSampling())
+    throw std::runtime_error("top_logprobs is not supported with phase sampling");
   if (r.top_logprobs > 0 && r.constraint)
     throw std::runtime_error("constraint_scoring: a constrained request has no top_logprobs");
   if (r.constraint_from >= 0 && (!r.constraint || size_t(r.constraint_from) > r.ids.size()))

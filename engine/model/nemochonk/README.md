@@ -16,7 +16,8 @@ The target checks all 262,144 IDs. For eligible greedy and min-p requests, it fi
 A Cauchy-Schwarz bound covers the difference from the stored Q8 and Q6 weights, including a rounding allowance.
 The target skips an ID only if its upper bound is strictly below the cutoff from an exact candidate.
 It computes the original score for every survivor. A full-logit request repeats the original projection from the saved input.
-Penalties, sampling changes, logprob requests, wide margins and batches above eight rows use the full projection directly.
+Each phase can use the screen for greedy or unpenalized min-p draws.
+Penalties, sampled grammar constraints, top-k or top-p filtering, logprob requests, wide margins and batches above eight rows use the full projection.
 Both modes keep the routed experts in MXFP4.
 
 Exact mode uses the original MXFP8 and BF16 projections.
@@ -35,8 +36,10 @@ By default, the router divides each score by the sum of the selected scores and 
 With `think_moe_alpha_norm: true`, the denominator uses the top 10 scores instead.
 The native width of 10 uses the original kernels with either setting.
 
-A non-native width bypasses prefix reuse for the request. During thinking, the target processes one token per step.
-The target consumes `[/THINK]` at width 10. MTP and lookup can resume at that step.
+A non-native width bypasses prefix reuse for the request. MTP and lookup can propose tokens during thinking.
+The draft uses its native experts. The target verifies all proposed rows with the route and sampler of the first row.
+When an emitted delimiter changes either setting, the verifier stops before it accepts the delimiter as an input.
+The next pass consumes `[/THINK]` at width 10 with the output sampler.
 For a continuation, `think_moe_end` gives the zero-based position of the closing token in the prompt.
 
 Use `--lookup 7` for exact suffix proposals on copy and edit requests.

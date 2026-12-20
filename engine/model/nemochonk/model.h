@@ -95,15 +95,18 @@ class Model {
         input.insert(input.end(),proposal.begin(),proposal.end());
         Save();
       }
-      auto target=[&] { Target(input,r.pos,int(input.size())); };
-      if (r.route.top_k==kTop) target();
-      else WithRoutes({&r.route,1},target);
-      const int kept = accept(index++,0,input,{});
-      if (kept<1 || kept>int(input.size())) throw std::runtime_error("invalid committed window");
-      if (kept<int(input.size())) {
-        input.resize(kept);
-        Rollback(input,r.pos);
-      }
+      auto verify=[&] {
+        Target(input,r.pos,int(input.size()));
+        const int kept = accept(index++,0,input,{});
+        if (kept<1 || kept>int(input.size())) throw std::runtime_error("invalid committed window");
+        if (kept<int(input.size())) {
+          input.resize(kept);
+          // The CPU oracle replays the accepted inputs with the target route.
+          Rollback(input,r.pos);
+        }
+      };
+      if (r.route.top_k==kTop) verify();
+      else WithRoutes({&r.route,1},verify);
       Commit(input,r.pos,r.mtp);
     }
   }

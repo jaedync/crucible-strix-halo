@@ -383,9 +383,6 @@ pub(super) fn preflight(root: &Path, args: &Args, host: &HostMemory) -> Result<L
     if args.str("content_special_tokens").as_deref() == Some("parse") {
         return Err("NemoChonk requires --content-special-tokens text.".into());
     }
-    if args.str("output_sampling_preset").is_some_and(|s| s != "none") {
-        return Err("NemoChonk does not support an output sampling preset.".into());
-    }
     for key in ["dflash", "lora", "kv_cache_dtype", "draft_blocks", "draft_capture", "moe_top_k", "max_thinking_tokens"]
     {
         if !args.get(key).is_none() {

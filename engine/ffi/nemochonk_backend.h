@@ -30,7 +30,8 @@
 #include <unordered_map>
 
 namespace crucible::nemochonk {
-inline constexpr int kEos = 2, kToolCalls = 9, kArgs = 32, kThinkStart = 34, kThinkEnd = 35;
+inline constexpr int kEos = 2, kEndInst = 4, kEndToolResults = 8;
+inline constexpr int kToolCalls = 9, kArgs = 32, kThinkStart = 34, kThinkEnd = 35;
 
 inline bool FitsNano(uint64_t need, uint64_t available, int reserve_mib) {
   return reserve_mib >= 0 && available >= need && available-need >= (uint64_t(reserve_mib) << 20);
@@ -413,7 +414,7 @@ class NemoSession final : public ffi::SessionBackend {
           r.shared_prefix_tokens >= 0 && size_t(r.shared_prefix_tokens) <= r.ids.size(), "invalid cache prefix");
     Check(r.lookup>=0 && r.lookup<kLookupRows && r.lookup_min>=1 && r.lookup_min<=32,
           "lookup must be in [0,7] and lookup_min in [1,32]");
-    if (const auto error=r.phases.Error(kVocab,kMaxRouteK); !error.empty())
+    if (const auto error=r.phases.Error(kVocab,kMaxRouteK,/*allow_multi_tool=*/true); !error.empty())
       throw ffi::Failure(CRUCIBLE_E_REFUSED,error);
     Check(r.phases.think_moe_end<=int64_t(r.ids.size()), "think_moe_end exceeds prompt length");
     Check(!r.ablate || model_.AblateRequestMode(), "ablate needs an engine started with CRUCIBLE_ABLATE_MODE=request");
@@ -562,15 +563,7 @@ class NemoSession final : public ffi::SessionBackend {
       auto start = Clock::now();
       model_.Select(s.index);
       model_.SetAblate(s.request.ablate);
-      // The compact path needs one unpenalized min-p filter for every row.
-      // Constrained sampled requests need full exact logits before filtering.
-      Race race{};
-      if (!s.grammar && o.temperature>0 && o.top_k==0 && o.top_p==1 && o.min_p>0 && !o.Penalized() && !s.request.phases.HasSampling()) {
-        // Round outward. The host repeats the exact min-p comparison.
-        race = {o.temperature,o.temperature*(std::log(o.min_p)-1e-6),o.seed};
-      }
-      race.screen=!s.request.top_logprobs && !s.request.phases.HasSampling() && (!o.HostDraw() || race.temperature>0);
-      model_.SetRace(race);
+      model_.SetRace(RaceFor(s));
       s.cursor = paged_ ? RestoreOpenedPagedSequence(s, paged_match, best_off, best_full_cid)
                         : cache_.Open(s.cache,s.request,s.images);
       s.progress.cached_tokens = s.cursor;
@@ -670,6 +663,17 @@ class NemoSession final : public ffi::SessionBackend {
       if (s.id && s.id != exclude_id && s.progress.completion_tokens > 0) return true;
     }
     return false;
+  }
+  static Race RaceFor(const Slot& s) {
+    const auto& o=s.request.phases.Active(s.options,s.phase.phase);
+    Race race{};
+    if (!s.grammar && o.temperature>0 && o.top_k==0 && o.top_p==1 && o.min_p>0 && !o.Penalized()) {
+      // Round outward. The host repeats the exact min-p comparison.
+      race={o.temperature,o.temperature*(std::log(o.min_p)-1e-6),o.seed};
+    }
+    // Greedy grammar rejection can still request a full projection from the saved hidden row.
+    race.screen=!s.request.top_logprobs && (!o.HostDraw() || race.temperature>0);
+    return race;
   }
   static MoeRoute RouteFor(const sampling::Phases& phases, sampling::Phase phase) {
     const int k=phases.RouteK(phase,kTop,kTop);
@@ -879,6 +883,13 @@ class NemoSession final : public ffi::SessionBackend {
     // Rejected proposals must never become suffix matches on a later pass.
     if (s.lookup) s.lookup->Append({&s.last,1});
     if (s.history.Active()) s.history.Add(s.last);
+    // Tekken v15 can skip [THINK] after a user turn or tool results. In that
+    // case the first draw can itself start a tool call. Never reinterpret a
+    // marker inside an actual reasoning span or a resumed thinking prefix.
+    if (!s.progress.completion_tokens && s.phase.phase==sampling::Phase::Thinking &&
+        s.request.phases.think_end_id==kThinkEnd && s.last!=kThinkStart &&
+        (s.request.ids.back()==kEndInst || s.request.ids.back()==kEndToolResults))
+      s.phase={sampling::Phase::Output,0};
     s.phase = s.request.phases.Step(s.phase,s.last);
     auto& stops = s.request.stop_ids;
     s.progress.stopped = (s.request.default_stop && s.last == kEos) ||
@@ -909,10 +920,18 @@ class NemoSession final : public ffi::SessionBackend {
       s.progress.draft_proposed += int(input.size())-1;
       ++s.progress.draft_steps;
     }
+    const auto& phases=s.request.phases;
+    const auto start_phase=s.phase.phase;
+    const auto start_route=RouteFor(phases,start_phase);
+    const auto& start_active=phases.Active(s.options,start_phase);
     int row=0;
     for (;;) {
       Emit(s,out,offset+row);
       if (s.dead_end) break;
+      // This row predicted the delimiter under the old policy. Its child would
+      // consume it under that same policy. Leave it as the next pass's root.
+      if (s.phase.phase!=start_phase && (RouteFor(phases,s.phase.phase)!=start_route ||
+          phases.Active(s.options,s.phase.phase)!=start_active)) break;
       const int next=fork.Child(input,row,s.last);
       if (next<0) break;
       ++s.progress.draft_accepted;
@@ -954,11 +973,12 @@ class NemoSession final : public ffi::SessionBackend {
           remaining = std::min(remaining, kDecodeCheckpointRows - s.cursor % kDecodeCheckpointRows);
         }
         const auto route=RouteFor(s.request.phases,s.phase.phase);
-        // Neither an MTP tree nor a lookup window may consume a proposed close
-        // under the thinking route. Keep teacher forcing for the first native step.
-        const bool speculate=verify && route.top_k==kTop;
-        const int depth = speculate ? std::min({s.request.spec,remaining-1,slots_.size()==1 ? kTreeDepth : 3}) : 0;
-        if (speculate && s.lookup) matches[i]=s.lookup->Draft(std::min({limit,s.request.lookup,remaining-1}));
+        if (s.request.phases.HasSampling()) {
+          model_.Select(s.index);
+          model_.SetRace(RaceFor(s));
+        }
+        const int depth = verify ? std::min({s.request.spec,remaining-1,slots_.size()==1 ? kTreeDepth : 3}) : 0;
+        if (verify && s.lookup) matches[i]=s.lookup->Draft(std::min({limit,s.request.lookup,remaining-1}));
         rows[i] = {s.index,s.last,s.cursor,matches[i].empty() ? depth : 0,
                    draft_ && (s.request.spec || s.cache.live),matches[i],route};
       }

@@ -193,7 +193,15 @@ fn nano_thinking_route_replays_only_the_committed_prefix() {
         assert!(chat(bad).is_err());
     }
     let request = chat(r#", "think_moe_top_k":14, "think_moe_alpha_norm":true, "max_tokens":8"#).unwrap();
-    let config = EngineConfig { context: 128, markers: [35, 9, 2], think_moe_top_k_max: 32, ..Default::default() };
+    let mut config = EngineConfig {
+        context: 128,
+        markers: [35, 9, 2],
+        think_moe_top_k_max: 32,
+        output_sampling_ready: true,
+        tool_sampling_ready: true,
+        ..Default::default()
+    };
+    config.model.arch = "nemochonk".into();
     let engine = Shared::new(config, Arc::new(SystemClock), Arc::new(CaptureSink::default()));
     let opts = SubmitOptions::new();
     let ids = [1, 34, 6, 35, 34];
@@ -206,6 +214,20 @@ fn nano_thinking_route_replays_only_the_committed_prefix() {
     let replay = build_job(&engine, &[1, 34, 6, 35, 34, 7, 35, 8], &follow, &opts).unwrap();
     assert!(matches!(replay.payload["in_thinking"], Value::Int(0)));
     assert!(matches!(replay.payload["think_moe_end"], Value::Int(6)));
+    let phased = chat(r#", "max_tokens":8, "think_moe_top_k":12, "output_sampling":{"temperature":0.6}, "tool_sampling":{"temperature":0}"#).unwrap();
+    let initial = build_job(&engine, &[1, 3, 4], &phased, &opts).unwrap();
+    engine.stamp(&initial, pyjson::loads(r#"{"event":"token","id":9}"#).unwrap());
+    assert!(matches!(initial.turn_get("in_tool"), Some(Value::Bool(true))));
+    assert!(matches!(initial.turn_get("think_open"), Some(Value::Bool(false))));
+    let direct = continuation_request(&phased, 4, &[1, 3, 4], Some(false));
+    let skipped = build_job(&engine, &[1, 3, 4, 9, 1234], &direct, &opts).unwrap();
+    assert!(matches!(skipped.payload["think_moe_end"], Value::Int(3)));
+    assert!(matches!(skipped.payload["in_tool_call"], Value::Int(1)));
+    let follow = continuation_request(&phased, 4, &ids, Some(false));
+    let tool = build_job(&engine, &[1, 34, 6, 35, 34, 9, 35, 9, 32], &follow, &opts).unwrap();
+    for (key, expected) in [("think_moe_end", 6), ("in_tool_call", 1), ("tool_start_id", 9), ("tool_end_id", 2)] {
+        assert!(matches!(tool.payload[key], Value::Int(n) if n == expected));
+    }
 }
 
 #[test]
@@ -504,6 +526,7 @@ fn pinned_headers_and_zero_config() {
     }
     assert!(prepare(host(96, 40), &["--no-auto-fit"]).is_err());
     prepare(host(128, 120), &["--lookup", "7"]).unwrap();
+    prepare(host(128, 120), &["--output-sampling-preset", "vendor-non-thinking"]).unwrap();
     let parser = crucible_server::cli::options::parser("crucible", "", 80);
     // For invalid parser choices, zero-config leaves the error to native serve.
     for (flag, value) in [("--lookup", "8"), ("--streams", "17")] {
