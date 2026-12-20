@@ -64,12 +64,14 @@ fn run(flavor: Flavor, req: &ToolRequest, pieces: &[&str], streaming: bool) -> O
         emitted.push_str(&stream.feed(piece).unwrap());
         deltas.extend(stream.take_deltas());
     }
+    let open_at_end = stream.open_call().unwrap();
     let (message, tail, reason) = stream.finish("stop").unwrap();
     deltas.extend(tail);
     let calls = message.get("tool_calls").and_then(Value::as_list).unwrap_or_default();
     let content = message.get("content").unwrap().as_str().unwrap_or_default().to_owned();
     assert!(content.starts_with(&emitted));
     if !calls.is_empty() {
+        assert!(!open_at_end, "completed {flavor:?} calls must not leave open_call() true");
         assert_eq!(emitted, content);
         check_deltas(calls, &deltas);
     } else if !deltas.is_empty() {

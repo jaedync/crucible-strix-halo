@@ -372,13 +372,17 @@ impl ToolOutput {
             }
             if text[pos..].starts_with(START) {
                 if self.flavor == Flavor::Glm5Next {
-                    match crate::glm5next::call_end(&text[pos + START.len()..], false) {
-                        Some(rel) => {
+                    match crate::glm5next::tool_call_end(
+                        &text[pos + START.len()..],
+                        &self.definitions,
+                        &mut WorkBudget::new(),
+                    )? {
+                        Scan::At(rel) => {
                             pos += START.len() + rel + END.len();
                             free = false;
                             continue;
                         }
-                        None => return Ok(true),
+                        _ => return Ok(true),
                     }
                 }
                 match call_end(text, pos, &self.definitions, &mut WorkBudget::new())? {
@@ -764,7 +768,11 @@ impl ToolOutput {
             if remaining.starts_with(START) {
                 self.free_text = false;
                 let end = if self.flavor == Flavor::Glm5Next {
-                    let Some(rel) = crate::glm5next::call_end(&remaining[START.len()..], true) else {
+                    let Scan::At(rel) = crate::glm5next::tool_call_end(
+                        &remaining[START.len()..],
+                        &self.definitions,
+                        &mut b,
+                    )? else {
                         return Err(malformed("the tool-call end tag is missing.", "incomplete_call"));
                     };
                     START.len() + rel

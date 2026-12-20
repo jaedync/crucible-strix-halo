@@ -94,6 +94,106 @@ fn glm_cut_value_cannot_take_a_quote_from_the_next_call() {
 }
 
 #[test]
+fn glm_open_call_closes_on_raw_string_and_non_strict_unclosed_delimiters() {
+    for strict in [true, false] {
+        let req = output::request(strict);
+        for raw in ["\"hello", "{unclosed", "[item", "\""] {
+            let input = format!("<tool_call>f<arg_key>雪</arg_key><arg_value>{raw}</arg_value></tool_call>");
+            let mut out = crate::tools::output::ToolOutput::new(Flavor::Glm5Next, req.clone(), true, false).unwrap();
+            let _ = out.feed(&input).unwrap();
+            assert!(!out.open_call().unwrap(), "strict={strict} raw={raw:?} must close open_call");
+            let (message, _, reason) = out.finish("stop").unwrap();
+            assert_eq!(reason, "tool_calls");
+            let calls = message.get("tool_calls").and_then(crate::Value::as_list).unwrap();
+            assert_eq!(functions(calls), [("f".into(), json!({"雪": raw}))]);
+        }
+    }
+}
+
+#[test]
+fn glm_trailing_prose_after_raw_quote_stays_separate() {
+    let input = format!("{} note \"</arg_value>", glm_call("\""));
+    for pieces in partitions(&input, &[30, 56, 68]) {
+        let mut parser = Glm5NextStreamParser::new(false);
+        let mut content = String::new();
+        for piece in pieces {
+            content.push_str(&parser.feed(piece).content);
+        }
+        let done = parser.finish("stop");
+        content.push_str(&done.tail_content);
+        assert!(done.malformed.is_empty(), "{done:?}");
+        assert_eq!(functions(&done.tool_calls), [("f".into(), json!({"x": "\""}))]);
+        assert_eq!(done.content, " note \"</arg_value>");
+        assert_eq!(content, done.content);
+    }
+}
+
+#[test]
+fn glm_strict_object_quotes_multi_argument_sequence_and_replaces_lone_surrogates() {
+    let embedded = json!({"k": "a</arg_value><arg_key>雪</arg_key><arg_value>b"});
+    let input = glm_call(&embedded.to_string());
+    let req = output::request(true);
+    let mut out = crate::tools::output::ToolOutput::new(Flavor::Glm5Next, req.clone(), true, false).unwrap();
+    let _ = out.feed(&input).unwrap();
+    assert!(!out.open_call().unwrap());
+    let batch = output::batch(Flavor::Glm5Next, &req, &input);
+    assert_eq!(batch.calls, [("f".into(), json!({"x": embedded}))]);
+    for pieces in partitions(&input, &[24, 48, 72]) {
+        assert_eq!(output::parse(Flavor::Glm5Next, &req, &pieces), batch);
+    }
+
+    // Schemaless parser must apply the same lone-surrogate replacement in both framing and decoding.
+    let lone = glm_call(r#""\ud800</arg_value>""#);
+    let mut parser = Glm5NextStreamParser::new(false);
+    parser.feed(&lone);
+    let done = parser.finish("stop");
+    assert!(done.malformed.is_empty(), "{done:?}");
+    assert_eq!(functions(&done.tool_calls), [("f".into(), json!({"x": "\u{fffd}</arg_value>"}))]);
+}
+
+#[test]
+fn glm_many_unclosed_raw_arguments_scan_linearly() {
+    for raw in ["{", "\"", "[\""] {
+        let mut body = String::from("<tool_call>f");
+        for i in 0..2000 {
+            body.push_str(&format!("<arg_key>a{i}</arg_key><arg_value>{raw}</arg_value>"));
+        }
+        body.push_str("</tool_call>");
+        let mut parser = Glm5NextStreamParser::new(false);
+        parser.feed(&body);
+        let done = parser.finish("stop");
+        assert!(done.malformed.is_empty(), "{raw}: {:?}", done.malformed);
+        assert_eq!(done.tool_calls.len(), 1);
+        let args = done.tool_calls[0].get("function").unwrap().get("arguments").unwrap().as_str().unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(args).unwrap();
+        assert_eq!(parsed.as_object().unwrap().len(), 2000);
+        assert_eq!(parsed["a0"], raw);
+        assert_eq!(parsed["a1999"], raw);
+    }
+}
+
+#[test]
+fn glm_tool_choice_none_emits_no_calls_and_closes_open_call() {
+    let mut req = output::request(true);
+    req.tool_choice = crate::Value::str("none");
+    let input = format!("prose {}", glm_call(r#"{"a":1}"#));
+    for pieces in partitions(&input, &[11, 29]) {
+        let mut out = crate::tools::output::ToolOutput::new(Flavor::Glm5Next, req.clone(), true, false).unwrap();
+        for piece in pieces {
+            let _ = out.feed(piece).unwrap();
+            assert!(out.take_deltas().is_empty());
+        }
+        assert!(!out.open_call().unwrap());
+        let (message, tail, reason) = out.finish("stop").unwrap();
+        assert!(tail.is_empty());
+        assert_eq!(reason, "stop");
+        assert_eq!(out.invalid.as_deref(), Some("tool_choice"));
+        assert!(message.get("tool_calls").is_none());
+        assert_eq!(message.get("content").and_then(crate::Value::as_str), Some(input.as_str()));
+    }
+}
+
+#[test]
 fn glm_stop_limits_the_json_scan() {
     let input = format!("{}<|user|>\"</arg_value></tool_call>", glm_call("\""));
     for pieces in partitions(&input, &[input.find("<|user|>").unwrap() + "<|user|>".len()]) {
@@ -172,8 +272,12 @@ proptest! {
 
     #[test]
     fn glm_channels_and_eof(s in text(), cuts in cuts(), closed in any::<bool>(), raw in any::<bool>()) {
-        // The generated reasoning must not contain a second channel boundary.
-        let s = s.replace("</think>", "&lt;/think>");
+        // The generated reasoning must not contain a second channel or turn boundary.
+        let s = s
+            .replace("</think>", "&lt;/think>")
+            .replace("<|user|>", "&lt;|user|>")
+            .replace("<|endoftext|>", "&lt;|endoftext|>")
+            .replace("<|observation|>", "&lt;|observation|>");
         let arg = if raw { format!("{{unclosed:{s}") } else { json!([s, "</arg_value>"]).to_string() };
         let expected = if raw { json!(arg) } else { json!([s, "</arg_value>"]) };
         let mut input = format!("{s}</think>雪{}<tool_call>f</tool_call>", glm_call(&arg));

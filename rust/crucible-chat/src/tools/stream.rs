@@ -485,7 +485,9 @@ impl ToolCallStream {
             }
             State::CallEnd => {
                 let rest = &text[self.call_start..];
-                let Some(rel) = crate::glm5next::call_end(rest, false) else { return Ok(false) };
+                let Scan::At(rel) = crate::glm5next::tool_call_end(rest, &self.definitions, &mut self.budget)? else {
+                    return Ok(false);
+                };
                 let block = &rest[..rel];
                 let definitions = self.definitions.clone();
                 let mut soft = Vec::new();
