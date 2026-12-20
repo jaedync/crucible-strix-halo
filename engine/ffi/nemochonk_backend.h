@@ -1276,14 +1276,21 @@ class NemoSession final : public ffi::SessionBackend {
     return gdp_store_.size() * size_t(kNemoGdpCheckpointBytes) + off_grid_used_bytes_;
   }
   void EvictHostCheckpointsFor(size_t incoming, size_t budget, bool prefer_evict_off_grid) {
+    auto evict_oldest_gdp = [&]() -> bool {
+      if (gdp_lru_.empty()) return false;
+      const uint64_t cid = gdp_lru_.front();
+      gdp_lru_.pop_front();
+      gdp_lru_pos_.erase(cid);
+      gdp_store_.erase(cid);
+      return true;
+    };
     while (HostCheckpointBytes() + incoming > budget) {
       const size_t gdp_bytes = gdp_store_.size() * size_t(kNemoGdpCheckpointBytes);
       if (prefer_evict_off_grid) {
         if (off_grid_used_bytes_ > budget / 2 && !off_grid_ckpts_.empty()) {
           off_grid_used_bytes_ -= off_grid_ckpts_.back().charge;
           off_grid_ckpts_.pop_back();
-        } else if (!gdp_lru_.empty()) {
-          EraseGdpPayload(gdp_lru_.front());
+        } else if (evict_oldest_gdp()) {
         } else if (!off_grid_ckpts_.empty()) {
           off_grid_used_bytes_ -= off_grid_ckpts_.back().charge;
           off_grid_ckpts_.pop_back();
@@ -1291,13 +1298,11 @@ class NemoSession final : public ffi::SessionBackend {
           break;
         }
       } else {
-        if (gdp_bytes > budget / 2 && !gdp_lru_.empty()) {
-          EraseGdpPayload(gdp_lru_.front());
+        if (gdp_bytes > budget / 2 && evict_oldest_gdp()) {
         } else if (!off_grid_ckpts_.empty()) {
           off_grid_used_bytes_ -= off_grid_ckpts_.back().charge;
           off_grid_ckpts_.pop_back();
-        } else if (!gdp_lru_.empty()) {
-          EraseGdpPayload(gdp_lru_.front());
+        } else if (evict_oldest_gdp()) {
         } else {
           break;
         }
@@ -1370,9 +1375,22 @@ class NemoSession final : public ffi::SessionBackend {
     const size_t entry = size_t(kNemoGdpCheckpointBytes);
     const size_t budget = std::max<size_t>(cache_budget_bytes_, 4 * entry);
     EvictHostCheckpointsFor(entry, budget, /*prefer_evict_off_grid=*/true);
-    gdp_store_[cid] = std::move(payload);
-    gdp_lru_.push_back(cid);
-    gdp_lru_pos_[cid] = std::prev(gdp_lru_.end());
+    bool pushed = false;
+    try {
+      gdp_lru_.push_back(cid);
+      pushed = true;
+      gdp_lru_pos_[cid] = std::prev(gdp_lru_.end());
+      gdp_store_.emplace(cid, std::move(payload));
+    } catch (...) {
+      gdp_store_.erase(cid);
+      if (auto pit = gdp_lru_pos_.find(cid); pit != gdp_lru_pos_.end()) {
+        gdp_lru_.erase(pit->second);
+        gdp_lru_pos_.erase(pit);
+      } else if (pushed) {
+        gdp_lru_.pop_back();
+      }
+      throw;
+    }
   }
   size_t FindPagedMatch(const StateTenant& tenant, std::span<const int> ids,
                         const std::vector<ImageInput>& imgs, const std::vector<ImageSpanDesc>& img_spans,

@@ -1714,6 +1714,89 @@ static void TestBackoffZeroColdAndSharedCheckpointBudget() {
     CHECK(mgr.CheckpointStoreSizeForTest() >= 1u);
     CHECK(mgr.OffGridCheckpointCountForTest() >= 1u);
   }
+  // 3) Astra H2 + M2 regressions: reload over many spilled blocks never exceeds cache_budget_bytes
+  //    and never evicts the best matching off-grid checkpoint for the incoming prompt.
+  {
+    const std::string spill_dir = "/tmp/crucible-dsv41-h2m2-" + std::to_string(::getpid());
+    std::filesystem::remove_all(spill_dir);
+    FakePagedStorage storage(tiny, true, /*pps=*/32, /*init_segs=*/1, /*max_segs=*/1, /*slots=*/2);
+    const auto geom = crucible::deepseekv41::ComputeDsv41PagedKvGeometry(tiny, true);
+    const size_t ckpt_bytes = geom.checkpoint_bytes + 4;
+    const size_t budget = 4 * ckpt_bytes + geom.PartialTailBytes(1) + 1024;
+    Dsv41PagedKvOptions opts;
+    opts.pages_per_segment = 32;
+    opts.min_segments = 1;
+    opts.initial_segments = 1;
+    opts.max_segments = 1;
+    opts.max_slots = 2;
+    opts.cache_budget_bytes = budget;
+    opts.mtp_enabled = true;
+    opts.state_dir = spill_dir;
+    opts.state_disk_gib = 1;
+    opts.state_disk_write_gib_per_day = 10;
+    opts.spill_identity = "dsv41-h2m2-v1";
+    {
+      Dsv41PagedKvManager mgr(tiny, storage, opts);
+      mgr.SetNvmeTempOverrideForTest(40.0);
+      // Seed 10 spilled prefix blocks of a 641-token prompt -> evict to SSD -> reload progressively.
+      const auto long_seq = Seq(641, 77);
+      auto r_seed = mgr.OpenSequence(0, 1, 1, kLocalTenant, "", long_seq, kNoImages, true, "auto", false);
+      CHECK(r_seed.admitted);
+      mgr.MarkWrittenTokens(1, long_seq.size());
+      mgr.CanonicalizeCompletedBlocks(0, 1, 10);
+      for (size_t b = 1; b <= 10; ++b) {
+        std::span<const int> pref(long_seq.data(), b * 64);
+        CHECK(mgr.CaptureCheckpoint(0, 1, r_seed.effective_tenant, pref, kNoImages, Coherent(b * 64, true), true));
+      }
+      mgr.ReleaseSequence(0, 1, true);
+      mgr.SpillColdPages(32);
+      mgr.FlushSpills();
+      // Open progressively longer prefixes (1..10 blocks + 1): reloaded checkpoints MUST stay <= budget.
+      for (size_t b = 1; b <= 10; ++b) {
+        std::vector<int> sub(long_seq.begin(), long_seq.begin() + ptrdiff_t(b * 64 + 1));
+        auto ro = mgr.OpenSequence(0, uint64_t(10 + b), uint64_t(10 + b), kLocalTenant, "", sub, kNoImages, true, "auto", true);
+        CHECK(ro.admitted);
+        CHECK(mgr.HostCheckpointBytesForTest() <= budget);
+        mgr.ReleaseSequence(0, uint64_t(10 + b), true);
+      }
+      // M2: off-grid MTP-valid 65-token prefix must survive reload of an MTP-invalid block 2.
+      const auto p129 = Seq(129, 300);
+      auto rs = mgr.OpenSequence(0, 50, 50, kLocalTenant, "", p129, kNoImages, true, "auto", false);
+      CHECK(rs.admitted);
+      mgr.MarkWrittenTokens(50, 129);
+      mgr.CanonicalizeCompletedBlocks(0, 50, 2);
+      CHECK(mgr.CaptureCheckpoint(0, 50, rs.effective_tenant, std::span<const int>(p129.data(), 128), kNoImages,
+                                  Coherent(128, false), true));
+      mgr.ReleaseSequence(0, 50, true);
+      mgr.SpillColdPages(32);
+      mgr.FlushSpills();
+      // Now cache the 65-token MTP-valid off-grid prefix in RAM (plus fill budget with unrelated entries).
+      std::vector<int> p65(p129.begin(), p129.begin() + 65);
+      auto r65 = mgr.OpenSequence(0, 51, 51, kLocalTenant, "", p65, kNoImages, true, "auto", true);
+      CHECK(r65.admitted);
+      mgr.MarkWrittenTokens(51, 65);
+      mgr.CanonicalizeCompletedBlocks(0, 51, 1);
+      CHECK(mgr.CaptureCheckpoint(0, 51, r65.effective_tenant, p65, kNoImages, Coherent(65, true), true));
+      mgr.ReleaseSequence(0, 51, true);
+      for (int u = 0; u < 3; ++u) {
+        auto other = Seq(64, 9000 + u * 200);
+        auto ru = mgr.OpenSequence(0, uint64_t(60 + u), uint64_t(60 + u), kLocalTenant, "", other, kNoImages, true, "auto", false);
+        CHECK(ru.admitted);
+        mgr.MarkWrittenTokens(uint64_t(60 + u), 64);
+        mgr.CanonicalizeCompletedBlocks(0, uint64_t(60 + u), 1);
+        CHECK(mgr.CaptureCheckpoint(0, uint64_t(60 + u), ru.effective_tenant, other, kNoImages, Coherent(64, true), true));
+        mgr.ReleaseSequence(0, uint64_t(60 + u), true);
+      }
+      // Reopen 129 tokens requiring MTP: reload of block 2 (MTP-invalid) MUST NOT evict the 65-token off-grid hit!
+      auto r129 = mgr.OpenSequence(0, 99, 99, kLocalTenant, "", p129, kNoImages, true, "auto", true);
+      CHECK(r129.admitted);
+      CHECK(r129.matched_tokens == 65u);
+      CHECK(r129.matched_mtp_valid);
+      CHECK(mgr.HostCheckpointBytesForTest() <= budget);
+      mgr.ReleaseSequence(0, 99, false);
+    }
+    std::filesystem::remove_all(spill_dir);
+  }
 }
 
 int main() {

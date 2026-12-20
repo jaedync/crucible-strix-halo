@@ -1240,14 +1240,21 @@ class Glm5NextPagedKvManager {
   }
 
   void EvictHostCheckpointsFor(size_t incoming, size_t budget, bool prefer_evict_off_grid) {
+    auto evict_oldest_kda = [&]() -> bool {
+      if (kda_lru_.empty()) return false;
+      const uint64_t cid = kda_lru_.front();
+      kda_lru_.pop_front();
+      kda_lru_pos_.erase(cid);
+      EraseKdaPayload(cid);
+      return true;
+    };
     while (HostCheckpointBytes() + incoming > budget) {
       const size_t kda_bytes = kda_store_.size() * geom_.kda_checkpoint_bytes;
       if (prefer_evict_off_grid) {
         if (off_grid_used_bytes_ > budget / 2 && !off_grid_ckpts_.empty()) {
           off_grid_used_bytes_ -= off_grid_ckpts_.back().charge;
           off_grid_ckpts_.pop_back();
-        } else if (!kda_lru_.empty()) {
-          EraseKdaPayload(kda_lru_.front());
+        } else if (evict_oldest_kda()) {
         } else if (!off_grid_ckpts_.empty()) {
           off_grid_used_bytes_ -= off_grid_ckpts_.back().charge;
           off_grid_ckpts_.pop_back();
@@ -1255,13 +1262,11 @@ class Glm5NextPagedKvManager {
           break;
         }
       } else {
-        if (kda_bytes > budget / 2 && !kda_lru_.empty()) {
-          EraseKdaPayload(kda_lru_.front());
+        if (kda_bytes > budget / 2 && evict_oldest_kda()) {
         } else if (!off_grid_ckpts_.empty()) {
           off_grid_used_bytes_ -= off_grid_ckpts_.back().charge;
           off_grid_ckpts_.pop_back();
-        } else if (!kda_lru_.empty()) {
-          EraseKdaPayload(kda_lru_.front());
+        } else if (evict_oldest_kda()) {
         } else {
           break;
         }
@@ -1274,9 +1279,22 @@ class Glm5NextPagedKvManager {
     const size_t entry = geom_.kda_checkpoint_bytes;
     const size_t budget = std::max<size_t>(cache_budget_bytes_, 4 * entry);
     EvictHostCheckpointsFor(entry, budget, /*prefer_evict_off_grid=*/true);
-    kda_store_[cid] = std::move(payload);
-    kda_lru_.push_back(cid);
-    kda_lru_pos_[cid] = std::prev(kda_lru_.end());
+    bool pushed = false;
+    try {
+      kda_lru_.push_back(cid);
+      pushed = true;
+      kda_lru_pos_[cid] = std::prev(kda_lru_.end());
+      kda_store_.emplace(cid, std::move(payload));
+    } catch (...) {
+      kda_store_.erase(cid);
+      if (auto pit = kda_lru_pos_.find(cid); pit != kda_lru_pos_.end()) {
+        kda_lru_.erase(pit->second);
+        kda_lru_pos_.erase(pit);
+      } else if (pushed) {
+        kda_lru_.pop_back();
+      }
+      throw;
+    }
   }
 
   void ReloadSpilledPrefixPages(const StateTenant& tenant, std::span<const int> tokens,

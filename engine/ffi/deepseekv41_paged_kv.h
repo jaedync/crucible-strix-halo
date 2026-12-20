@@ -1290,39 +1290,43 @@ class Dsv41PagedKvManager {
   }
 
   void EvictHostCheckpointsFor(size_t incoming, size_t budget, bool prefer_evict_off_grid,
-                               std::span<const uint64_t> pinned = {}) {
+                               std::span<const uint64_t> pinned = {},
+                               const OffGridCheckpoint* protected_off = nullptr) {
     auto is_pinned = [&](uint64_t id) {
       return std::find(pinned.begin(), pinned.end(), id) != pinned.end();
     };
-    auto find_unpinned = [&]() {
-      return std::find_if(ckpt_lru_.begin(), ckpt_lru_.end(), [&](uint64_t id) { return !is_pinned(id); });
+    auto evict_oldest_grid = [&]() -> bool {
+      auto victim = std::find_if(ckpt_lru_.begin(), ckpt_lru_.end(), [&](uint64_t id) { return !is_pinned(id); });
+      if (victim == ckpt_lru_.end()) return false;
+      const uint64_t cid = *victim;
+      ckpt_lru_.erase(victim);
+      ckpt_lru_pos_.erase(cid);
+      EraseCheckpoint(cid);
+      return true;
+    };
+    auto evict_oldest_off_grid = [&]() -> bool {
+      for (auto it = off_grid_ckpts_.end(); it != off_grid_ckpts_.begin();) {
+        --it;
+        if (&(*it) == protected_off) continue;
+        off_grid_used_bytes_ -= it->charge;
+        off_grid_ckpts_.erase(it);
+        return true;
+      }
+      return false;
     };
     while (HostCheckpointBytes() + incoming > budget) {
       const size_t grid_bytes = ckpt_store_.size() * StoredCheckpointBytes();
       if (prefer_evict_off_grid) {
-        if (off_grid_used_bytes_ > budget / 2 && !off_grid_ckpts_.empty()) {
-          off_grid_used_bytes_ -= off_grid_ckpts_.back().charge;
-          off_grid_ckpts_.pop_back();
-        } else if (auto victim = find_unpinned(); victim != ckpt_lru_.end()) {
-          EraseCheckpoint(*victim);
-        } else if (!off_grid_ckpts_.empty()) {
-          off_grid_used_bytes_ -= off_grid_ckpts_.back().charge;
-          off_grid_ckpts_.pop_back();
+        if (off_grid_used_bytes_ > budget / 2 && evict_oldest_off_grid()) {
+        } else if (evict_oldest_grid()) {
+        } else if (evict_oldest_off_grid()) {
         } else {
           break;
         }
       } else {
-        if (grid_bytes > budget / 2) {
-          if (auto victim = find_unpinned(); victim != ckpt_lru_.end()) {
-            EraseCheckpoint(*victim);
-            continue;
-          }
-        }
-        if (!off_grid_ckpts_.empty()) {
-          off_grid_used_bytes_ -= off_grid_ckpts_.back().charge;
-          off_grid_ckpts_.pop_back();
-        } else if (auto victim = find_unpinned(); victim != ckpt_lru_.end()) {
-          EraseCheckpoint(*victim);
+        if (grid_bytes > budget / 2 && evict_oldest_grid()) {
+        } else if (evict_oldest_off_grid()) {
+        } else if (evict_oldest_grid()) {
         } else {
           break;
         }
@@ -1330,14 +1334,30 @@ class Dsv41PagedKvManager {
     }
   }
 
-  void StoreCheckpoint(uint64_t cid, std::vector<uint8_t> payload, std::span<const uint64_t> pinned = {}) {
+  bool StoreCheckpoint(uint64_t cid, std::vector<uint8_t> payload, std::span<const uint64_t> pinned = {},
+                       bool optional = false, const OffGridCheckpoint* protected_off = nullptr) {
     EraseCheckpoint(cid);
     const size_t entry = StoredCheckpointBytes();
     const size_t budget = std::max<size_t>(cache_budget_bytes_, 4 * entry);
-    EvictHostCheckpointsFor(entry, budget, /*prefer_evict_off_grid=*/true, pinned);
-    ckpt_store_[cid] = std::move(payload);
-    ckpt_lru_.push_back(cid);
-    ckpt_lru_pos_[cid] = std::prev(ckpt_lru_.end());
+    EvictHostCheckpointsFor(entry, budget, /*prefer_evict_off_grid=*/true, pinned, protected_off);
+    if (optional && HostCheckpointBytes() + entry > budget) return false;
+    bool pushed = false;
+    try {
+      ckpt_lru_.push_back(cid);
+      pushed = true;
+      ckpt_lru_pos_[cid] = std::prev(ckpt_lru_.end());
+      ckpt_store_.emplace(cid, std::move(payload));
+    } catch (...) {
+      ckpt_store_.erase(cid);
+      if (auto pit = ckpt_lru_pos_.find(cid); pit != ckpt_lru_pos_.end()) {
+        ckpt_lru_.erase(pit->second);
+        ckpt_lru_pos_.erase(pit);
+      } else if (pushed) {
+        ckpt_lru_.pop_back();
+      }
+      throw;
+    }
+    return true;
   }
 
   // Drops off-grid checkpoints whose last full page left both the pool and the spill tier.
@@ -1372,14 +1392,34 @@ class Dsv41PagedKvManager {
     if (!spill_store_ || tokens.size() < kKvPageTokens) return;
     const size_t full_blocks = tokens.size() / kKvPageTokens;
     const PrefixPlan plan = kv_pool_->PlanPrefix(tenant, tokens, imgs);
-    // Touch and pin checkpoints already in RAM along the matched prefix so reloading later spilled
-    // .gdp checkpoints cannot LRU-evict an eligible checkpoint matched by PeekMatchTokens.
+    // Touch and pin only the best eligible in-RAM restore points (latest grid checkpoint and latest
+    // MTP-valid grid checkpoint) plus the best matching off-grid entry so reload cannot evict the
+    // already-matched prefix while still keeping host checkpoints strictly bounded by cache_budget_bytes_.
     std::vector<uint64_t> pinned_cids;
-    pinned_cids.reserve(plan.matched_nodes.size());
-    for (uint32_t node_id : plan.matched_nodes) {
-      if (const auto meta = kv_pool_->GetNodeGdpCheckpoint(node_id); meta.has_value()) {
-        TouchCheckpoint(meta->checkpoint_id);
-        pinned_cids.push_back(meta->checkpoint_id);
+    uint64_t best_any = 0, best_mtp = 0;
+    for (size_t b = plan.matched_nodes.size(); b-- > 0;) {
+      if (const auto meta = kv_pool_->GetNodeGdpCheckpoint(plan.matched_nodes[b]);
+          meta.has_value() && ckpt_store_.contains(meta->checkpoint_id)) {
+        if (best_any == 0) best_any = meta->checkpoint_id;
+        if (best_mtp == 0 && CheckpointMtpValid(ckpt_store_.at(meta->checkpoint_id))) best_mtp = meta->checkpoint_id;
+        if (best_any != 0 && (!opts_.mtp_enabled || best_mtp != 0)) break;
+      }
+    }
+    if (best_any != 0) {
+      TouchCheckpoint(best_any);
+      pinned_cids.push_back(best_any);
+    }
+    if (best_mtp != 0 && best_mtp != best_any) {
+      TouchCheckpoint(best_mtp);
+      pinned_cids.push_back(best_mtp);
+    }
+    const OffGridCheckpoint* protected_off = nullptr;
+    size_t best_off_len = 0;
+    for (const auto& ckpt : off_grid_ckpts_) {
+      if (ckpt.tenant == tenant && ckpt.ids.size() <= tokens.size() && ckpt.ids.size() > best_off_len &&
+          (ckpt.ids.size() / kKvPageTokens) <= plan.matched_nodes.size() && PrefixMatches(ckpt.ids, tokens)) {
+        best_off_len = ckpt.ids.size();
+        protected_off = &ckpt;
       }
     }
     BlockDigest parent_hash = plan.matched_hashes.empty() ? BlockDigest{} : plan.matched_hashes.back();
@@ -1404,9 +1444,12 @@ class Dsv41PagedKvManager {
       std::vector<uint8_t> ckpt_buf;
       if (spill_store_->TryReloadGdpCheckpoint(key, ckpt_buf, StoredCheckpointBytes())) {
         const uint64_t cid = ++next_ckpt_id_;
-        if (kv_pool_->AttachGdpCheckpointByKey(key, uint32_t((b + 1) * kKvPageTokens), cid, StoredCheckpointBytes())) {
-          StoreCheckpoint(cid, std::move(ckpt_buf), pinned_cids);
-          BindCheckpointKey(cid, key);
+        if (StoreCheckpoint(cid, std::move(ckpt_buf), pinned_cids, /*optional=*/true, protected_off)) {
+          if (kv_pool_->AttachGdpCheckpointByKey(key, uint32_t((b + 1) * kKvPageTokens), cid, StoredCheckpointBytes())) {
+            BindCheckpointKey(cid, key);
+          } else {
+            EraseCheckpoint(cid);
+          }
         }
       }
       parent_hash = blk_h;
