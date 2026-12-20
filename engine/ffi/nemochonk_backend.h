@@ -480,7 +480,7 @@ class NemoSession final : public ffi::SessionBackend {
       }
       const auto counts_pre = kv_pool_->Counts();
       if (eff.cache_control == "auto" && spill_store_ &&
-          (counts_pre.free_pages > 0 || counts_pre.cold_cached_pages > 0)) {
+          (counts_pre.free_pages > 0 || counts_pre.cold_cached_pages > 0 || kv_pool_->CanExpandSegment())) {
         ReloadSpilledPrefixPages(pool_tenant, eff.ids, img_spans, imgs);
       }
       if (eff.cache_control == "auto") {
@@ -1376,11 +1376,12 @@ class NemoSession final : public ffi::SessionBackend {
       const uint32_t reload_matched = uint32_t(plan.cold_matched_pages + (b - plan.matched_nodes.size()));
       if (NeedsLowWaterExpand(1, reload_matched)) EnsurePagesOrExpand(1, reload_matched);
       if (!spill_store_->TryReloadPage(key, page_buf.data(), page_buf.size())) break;
-      int32_t pid = kInvalidPageId;
-      bool already = false;
-      if (!kv_pool_->ReloadColdPageAfter(parent_node, key, blk, clk, pid, &already)) break;
-      if (!already) model_.RestoreKvPage(pid, page_buf.data());
-      ReclaimEvictedGdpCheckpoints();
+      const auto restore = [&](int32_t pid) {
+        // Allocation already evicted the old leaf, even if the copy fails.
+        ReclaimEvictedGdpCheckpoints();
+        model_.RestoreKvPage(pid, page_buf.data());
+      };
+      if (!kv_pool_->RestoreColdPageAfter(parent_node, key, blk, clk, restore)) break;
     }
   }
   void StoreGdpPayload(uint64_t cid, std::vector<uint8_t> payload) {

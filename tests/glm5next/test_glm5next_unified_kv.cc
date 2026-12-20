@@ -1535,7 +1535,43 @@ static void TestSpillRestart() {
   fs::remove_all(dir);
 }
 
+// With no spare pages under pressure, a later open must consider expansion before skipping disk.
+static void TestFullPoolReload() {
+  const auto tiny = MakeTinyConfig();
+  const auto dir = fs::temp_directory_path() / ("glm-expand-reload-" + std::to_string(::getpid()));
+  {
+    FakePagedStorage storage(tiny, 4, 1, 3, 2);
+    Glm5NextPagedKvOptions opts;
+    opts.pages_per_segment = 4;
+    opts.min_segments = opts.initial_segments = 1;
+    opts.max_segments = 3;
+    opts.max_slots = 2;
+    opts.cache_budget_bytes = 32ULL << 20;
+    opts.state_dir = dir.string();
+    opts.state_disk_gib = 1;
+    opts.state_disk_write_gib_per_day = 10;
+    opts.spill_identity = "glm-expand-reload";
+    Glm5NextPagedKvManager mgr(tiny, storage, opts);
+    const std::vector<int> ids(257, 7), pin(256, 11);
+    spill_test::SeedFourPages(*mgr.SpillStore(), ids, storage.geom.page_payload_bytes, storage.geom.kda_checkpoint_bytes);
+    mgr.SetHostPressureOverrideForTest(nemochonk::HostPressureSample{0, 0.0, true});
+    CHECK(mgr.OpenSequence(0, 1, 1, kLocalTenant, pin, {}, 16, "auto", false).admitted);
+    const auto& pool = mgr.Pool();
+    CHECK(pool.Counts().free_pages == 0 && pool.Counts().cold_cached_pages == 0 && pool.CanExpandSegment());
+    mgr.SetHostPressureOverrideForTest(nemochonk::HostPressureSample{64ULL << 30, 0.0, true});
+    const auto hit = mgr.OpenSequence(1, 2, 2, kLocalTenant, ids, {}, 16, "auto", true);
+    CHECK(hit.admitted && hit.matched_tokens == 128);
+    CHECK(mgr.SpillStore()->PagesReloadedTotal() == 2);
+    spill_test::CheckResidentCounters(mgr.StatusJson("glm", {}, 2), pool);
+    mgr.ReleaseSequence(1, 2, false);
+    mgr.ReleaseSequence(0, 1, false);
+    pool.CheckInvariants();
+  }
+  fs::remove_all(dir);
+}
+
 int main() {
+  TestFullPoolReload();
   TestCheckpointBackpressure();
   TestSpillRestart();
   TestExactFlashByteMath();

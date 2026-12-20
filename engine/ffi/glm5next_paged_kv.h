@@ -276,7 +276,7 @@ class Glm5NextPagedKvManager {
     const auto counts_pre = kv_pool_->Counts();
     if (allow_hit && !bypass && !refresh && spill_store_ &&
         prompt_ids.size() > crucible::glm5next::kGlm5NextKvPageTokens &&
-        (counts_pre.free_pages > 0 || counts_pre.cold_cached_pages > 0)) {
+        (counts_pre.free_pages > 0 || counts_pre.cold_cached_pages > 0 || kv_pool_->CanExpandSegment())) {
       ReloadSpilledPrefixPages(eff_tenant, prompt_ids.first(prompt_ids.size() - 1), img_spans, imgs);
     }
 
@@ -1263,11 +1263,12 @@ class Glm5NextPagedKvManager {
       const uint32_t reload_matched = uint32_t(plan.cold_matched_pages + (b - plan.matched_nodes.size()));
       if (NeedsLowWaterExpand(1, reload_matched)) EnsurePagesOrExpand(1, reload_matched);
       if (!spill_store_->TryReloadPage(key, page_buf.data(), page_buf.size())) break;
-      int32_t pid = kInvalidPageId;
-      bool already = false;
-      if (!kv_pool_->ReloadColdPageAfter(parent_node, key, blk, clk, pid, &already)) break;
-      if (!already) storage_.RestoreKvPage(pid, page_buf.data());
-      ReclaimEvictedKdaCheckpoints();
+      const auto restore = [&](int32_t pid) {
+        // Allocation already evicted the old leaf, even if the copy fails.
+        ReclaimEvictedKdaCheckpoints();
+        storage_.RestoreKvPage(pid, page_buf.data());
+      };
+      if (!kv_pool_->RestoreColdPageAfter(parent_node, key, blk, clk, restore)) break;
     }
   }
 
