@@ -541,10 +541,17 @@ fn dsv41_file_sha256(path: &Path) -> String {
     hex_digest(&hash.finalize())
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static DSV41_HASH_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Bind the sidecar to checkpoint metadata plus source weight content (all direct non-hidden,
 /// non-Engram `*.safetensors` shards), matching `engine/model/deepseekv41/expert_store.h` and
 /// `tools/build_dsv41_expert_sidecar.py`.
 pub(super) fn dsv41_checkpoint_fingerprint(checkpoint: &Path) -> String {
+    #[cfg(test)]
+    DSV41_HASH_CALLS.set(DSV41_HASH_CALLS.get() + 1);
     let mut files = vec![
         "config.json".to_string(),
         "quantization_config.json".to_string(),
@@ -625,7 +632,7 @@ fn open_dsv41_sidecar_regular(path: &Path) -> std::io::Result<(fs::File, fs::Met
 struct Dsv41ExpertSidecarAccounting {
     cache_bytes: u64,
     staging_bytes: u64,
-    fingerprint: String,
+    declared_fingerprint: String,
 }
 
 /// Fail closed when the sidecar directory, manifest or checkpoint fingerprint cannot be used.
@@ -635,12 +642,25 @@ pub(super) fn validate_dsv41_expert_stream(
     cfg: &formats::DeepseekV41Config,
     stream: &Dsv41ExpertStream,
 ) -> Result<String, String> {
-    dsv41_expert_sidecar_accounting(checkpoint, cfg, stream).map(|a| a.fingerprint)
+    dsv41_expert_sidecar_accounting(checkpoint, cfg, stream).map(|a| a.declared_fingerprint)
 }
 
 /// Validate the sidecar manifest and compute its UMA cache plus the two pinned staging buffers.
 fn dsv41_expert_sidecar_accounting(
     checkpoint: &Path,
+    cfg: &formats::DeepseekV41Config,
+    stream: &Dsv41ExpertStream,
+) -> Result<Dsv41ExpertSidecarAccounting, String> {
+    let layout = dsv41_expert_sidecar_layout(cfg, stream)?;
+    if layout.declared_fingerprint != dsv41_checkpoint_fingerprint(checkpoint) {
+        return Err(format!("{}: fingerprint does not match the checkpoint", stream.store_dir.display()));
+    }
+    Ok(layout)
+}
+
+/// Auto-fit needs only sizes. A manifest fingerprint is a claim, never a source of trust.
+/// After admission, check it against the verified digest on every subsequent layout pass.
+fn dsv41_expert_sidecar_layout(
     cfg: &formats::DeepseekV41Config,
     stream: &Dsv41ExpertStream,
 ) -> Result<Dsv41ExpertSidecarAccounting, String> {
@@ -688,10 +708,6 @@ fn dsv41_expert_sidecar_accounting(
         .checked_mul(experts)
         .filter(|&n| n <= DSV41_MAX_EXPERT_RECORDS)
         .ok_or_else(|| format!("DeepSeek-V4.1 expert streaming geometry {layers}x{experts} is too large"))?;
-    let expected_fp = stream
-        .fingerprint
-        .clone()
-        .unwrap_or_else(|| dsv41_checkpoint_fingerprint(checkpoint));
     let mut meta = BTreeMap::<&str, &str>::new();
     let mut saw_columns = false;
     let mut rows = 0u64;
@@ -730,6 +746,7 @@ fn dsv41_expert_sidecar_accounting(
                 "w3_tiles_off", "w3_tiles_bytes", "w3_in_off", "w3_in_bytes", "w3_out_off",
                 "w3_out_bytes", "sha256",
             ];
+            let declared_fingerprint = *expect("checkpoint_fingerprint")?;
             if meta.len() != 7
                 || *expect("format")? != "crucible-dsv41-expert-sidecar"
                 || *expect("version")? != "3"
@@ -737,7 +754,8 @@ fn dsv41_expert_sidecar_accounting(
                 || parse_u64_field(expect("experts")?, "experts")? != experts
                 || parse_u64_field(expect("hidden")?, "hidden")? != hidden
                 || parse_u64_field(expect("inter")?, "inter")? != inter
-                || *expect("checkpoint_fingerprint")? != expected_fp
+                || !dsv41_is_lower_hex_sha256(declared_fingerprint)
+                || stream.fingerprint.as_deref().is_some_and(|fp| fp != declared_fingerprint)
                 || cols.as_slice() != expected_cols
             {
                 return Err(format!("{}: metadata or column header does not match the checkpoint", manifest.display()));
@@ -846,7 +864,11 @@ fn dsv41_expert_sidecar_accounting(
     let staging_bytes = max_record
         .checked_mul(2)
         .ok_or_else(|| "DeepSeek-V4.1 expert streaming staging size overflows".to_string())?;
-    Ok(Dsv41ExpertSidecarAccounting { cache_bytes, staging_bytes, fingerprint: expected_fp })
+    Ok(Dsv41ExpertSidecarAccounting {
+        cache_bytes,
+        staging_bytes,
+        declared_fingerprint: meta["checkpoint_fingerprint"].to_string(),
+    })
 }
 
 struct StorageModes<'a> {
@@ -1070,7 +1092,7 @@ fn measure_storage(
             let cfg = deepseekv41_config
                 .as_ref()
                 .ok_or_else(|| "DeepSeek-V4.1 expert streaming needs a readable config.json".to_string())?;
-            let sidecar = dsv41_expert_sidecar_accounting(checkpoint, cfg, stream)?;
+            let sidecar = dsv41_expert_sidecar_layout(cfg, stream)?;
             if routed_expert_bytes == 0 {
                 return Err(
                     "DeepSeek-V4.1 expert streaming found no main-layer routed-expert tensors in the checkpoint index"
@@ -2671,6 +2693,15 @@ mod tests {
         let stream = write_dsv41_test_sidecar(&dir, &store, &cfg, 512);
         assert!(dsv41_expert_sidecar_accounting(&dir, &cfg, &stream).is_ok());
         let original = fs::read_to_string(store.join("manifest.tsv")).unwrap();
+        let verified = Dsv41ExpertStream { fingerprint: Some(fp2.clone()), ..stream.clone() };
+        assert!(dsv41_expert_sidecar_layout(&cfg, &verified).is_ok());
+        fs::write(store.join("manifest.tsv"), original.replace(&fp2, &fp1)).unwrap();
+        // An estimate may use the layout. Neither admission nor a verified fit may accept a stale digest.
+        assert!(dsv41_expert_sidecar_layout(&cfg, &stream).is_ok());
+        assert!(validate_dsv41_expert_stream(&dir, &cfg, &stream).is_err());
+        assert!(dsv41_expert_sidecar_layout(&cfg, &verified).is_err());
+        fs::write(store.join("manifest.tsv"), original.replace(&fp2, "bad")).unwrap();
+        assert!(dsv41_expert_sidecar_layout(&cfg, &stream).is_err());
         let bad_digest = original.replace(&{
             let first = original.lines().find(|l| l.starts_with("0\t0\t")).unwrap().to_string();
             first.rsplit('\t').next().unwrap().to_string()

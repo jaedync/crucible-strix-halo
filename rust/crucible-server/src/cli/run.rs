@@ -2401,10 +2401,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn direct_text_startup_enforces_uma_fit_and_default_store_strips_trailing_slash() {
-        use super::super::uma_fit::{self, HostMemory, MemoryClass};
-        let s = Scratch::new("spy-dsv41-text-uma");
+    fn dsv41_stream_fixture(s: &Scratch) -> formats::DeepseekV41Config {
         std::fs::write(
             s.0.join("config.json"),
             r#"{"model_type":"deepseek_v41","hidden_size":128,"num_hidden_layers":1,"n_routed_experts":1,"num_experts_per_tok":1,"moe_intermediate_size":128}"#,
@@ -2418,8 +2415,64 @@ mod tests {
         let header = r#"{"model.layers.0.ffn.experts.0.w1.weight":{"dtype":"BF16","shape":[128,128]},"model.layers.0.attn_norm.weight":{"dtype":"BF16","shape":[128]}}"#;
         let mut shard = (header.len() as u64).to_le_bytes().to_vec();
         shard.extend_from_slice(header.as_bytes());
+        shard.extend([0, 0]);
         std::fs::write(s.0.join("model.safetensors"), shard).unwrap();
-        let cfg = formats::deepseekv41_config(&s.0).unwrap();
+        formats::deepseekv41_config(&s.0).unwrap()
+    }
+
+    #[test]
+    fn dsv41_zero_config_hashes_once_per_startup() {
+        use super::super::uma_fit::{self, HostMemory, MemoryClass};
+        use super::super::zero_config;
+        let s = Scratch::new("spy-dsv41-single-pass");
+        let cfg = dsv41_stream_fixture(&s);
+        let store = s.0.join("sidecar");
+        uma_fit::write_dsv41_test_sidecar(&s.0, &store, &cfg, 512);
+        let expected = uma_fit::dsv41_checkpoint_fingerprint(&s.0);
+        let host = HostMemory {
+            mem_total_kb: Some(512 << 20),
+            mem_available_kb: Some(512 << 20),
+            kfd_gfx: vec!["gfx1151".into()],
+            class: MemoryClass::Full128G,
+        };
+        let argv = vec![
+            "crucible".into(),
+            s.0.display().to_string(),
+            "--dsv41-expert-cache".into(),
+            "512".into(),
+            "--dsv41-expert-store".into(),
+            store.display().to_string(),
+            "--no-update-check".into(),
+        ];
+        let prepare = || zero_config::prepare_serve_with(&argv, None, &host, &Default::default(), &Default::default());
+        uma_fit::DSV41_HASH_CALLS.set(0);
+        let prepared = prepare().unwrap();
+        // Auto-fit must not cache a source digest. Writes through a live shared mapping
+        // can change the bytes without changing any of the file timestamps.
+        assert_eq!(uma_fit::DSV41_HASH_CALLS.get(), 0);
+        let mut spy = SpyStartup::new(prepared.argv).with_host_memory(host.clone());
+        assert_eq!(main(&mut spy), Flow::Return(0), "{}", spy.stderr);
+        assert_eq!(uma_fit::DSV41_HASH_CALLS.get(), 1);
+        assert!(spy.engine_options.windows(2).any(|w| w == ["--dsv41-expert-fingerprint", &expected]));
+
+        // Same-length in-place changes between auto-fit and admission must invalidate the sidecar.
+        let stale = prepare().unwrap();
+        let path = s.0.join("model.safetensors");
+        let mut bytes = std::fs::read(&path).unwrap();
+        *bytes.last_mut().unwrap() ^= 1;
+        std::fs::write(path, bytes).unwrap();
+        let mut spy = SpyStartup::new(stale.argv).with_host_memory(host.clone());
+        assert_eq!(main(&mut spy), Flow::Exit(2));
+        assert!(spy.stderr.contains("does not match the checkpoint"), "{}", spy.stderr);
+        assert!(spy.engine_options.is_empty());
+        assert_eq!(uma_fit::DSV41_HASH_CALLS.get(), 2);
+    }
+
+    #[test]
+    fn direct_text_startup_enforces_uma_fit_and_default_store_strips_trailing_slash() {
+        use super::super::uma_fit::{self, HostMemory, MemoryClass};
+        let s = Scratch::new("spy-dsv41-text-uma");
+        let cfg = dsv41_stream_fixture(&s);
         // Place the sidecar at the default sibling path; --dsv41-expert-store is omitted.
         let sidecar = std::path::PathBuf::from(format!("{}-expert-sidecar", s.0.to_string_lossy()));
         let _ = std::fs::remove_dir_all(&sidecar);
