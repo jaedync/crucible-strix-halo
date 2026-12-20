@@ -1763,7 +1763,7 @@ template<class Network> class NemoEngine final : public ffi::EngineBackend {
     paged_opts.state_disk_write_gib_per_day = cfg.state_disk_write_gib_per_day;
     paged_opts.state_disk_write_delay_ms = cfg.state_disk_write_delay_ms;
 #ifdef __HIPCC__
-    const auto need = AdditionalReservation(context_,cfg.slots,cfg.slot_resume,0);
+    const auto need = AdditionalReservation(context_,cfg.slots,cfg.slot_resume && network_.NeedsRebase(),0);
     size_t available=0, total=0;
     HIP_OK(hipMemGetInfo(&available,&total));
     const uint64_t host_avail = AvailableHostMemory().value_or(0);

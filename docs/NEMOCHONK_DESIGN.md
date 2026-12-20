@@ -219,6 +219,14 @@ With multiple slots, it retains up to 512 such tokens. The next turn processes t
 Exact mode reuses the decode state directly.
 Run `build/bin/nemochonk_cache_gpu CHECKPOINT` in each mode to compare all logits with cold requests.
 
+For experiments, configure CMake with `-DNEMOCHONK_REUSE_REPLY=ON` and build `crucible_plugin_nemochonk`.
+The packed GPU backend then keeps the full committed decode state on resume, including replies longer than
+512 tokens. The last emitted token still needs a forward pass. Follow-up logits can differ from cold prefill
+and the difference can accumulate across turns, including when shared KV pages match prefill pages with the
+same token IDs. This build uses a separate spill identity for packed state.
+The option defaults to OFF and leaves exact numerics unchanged. Build `nemochonk_unified_kv_gpu` and run
+`build/bin/nemochonk_unified_kv_gpu CHECKPOINT --reply-reuse` to check full and partial reply checkpoints.
+
 ## Tekken and chat
 
 The model card calls the tokenizer n4-v6. The serialized format is Tekken v15.
@@ -269,7 +277,7 @@ For N slots, add these allowances to the base:
 - `(N - 1) × (6440 × C bytes + 272 MiB)` for the other caches, live banks, verification states and prior logits.
 - 64 MiB for shared buffers.
 - `N × (64 × C bytes + 1 MiB)` for suffix indexes.
-- 32 MiB per slot if N exceeds one and resume is on.
+- 32 MiB per slot if N exceeds one and resume needs a prompt bank for tail recomputation.
 
 At 1,048,576 positions in one slot, the base reservation before shared buffers, suffix index, host cache, and reserve is:
 

@@ -1424,16 +1424,21 @@ void CheckOffGridCheckpointsSupersededAndPruned() {
   OpenRequest r;
   r.ids.resize(100);
   for (int i = 0; i < 100; ++i) r.ids[i] = 200 + i;
-  r.max_tokens = 9;
   r.default_stop = false;
   OpenRequest last_prompt;
   size_t prev_turn_end = 0;
   for (int turn = 0; turn < 5; ++turn) {
+    // Direct reuse must keep committed rows past the multi-slot rebase limit.
+    r.max_tokens = turn == 0 ? 601 : 9;
     int cached = 0;
     last_prompt = r;
     const auto gen = RunTurn(session, uint64_t(10 + turn), r, &cached);
     // Each turn resumes from the previous turn end (prompt + generated tokens except the last).
     assert(size_t(cached) == prev_turn_end);
+    uint32_t state = 0;
+    int next = 0;
+    for (int token : r.ids) next = Fake::Next(state, token);
+    assert(gen.front() == next);
     prev_turn_end = r.ids.size() + gen.size() - 1;
     // Prompt end and turn end of the newest turn only, not 2 more per turn.
     assert(session.OffGridCheckpointCountForTest() == 2);
