@@ -112,14 +112,29 @@ pub const ENGINE_KEEP_SWITCHES: [&str; 52] = [
     "CRUCIBLE_VERIFY_QSA_CHECK",
     "CRUCIBLE_WARMUP",
 ];
+/// Opt-in server-only env var for per-request prefix-cache hit/miss telemetry logging (`--log-prefix-cache`).
+pub const LOG_PREFIX_CACHE_ENV: &str = "CRUCIBLE_LOG_PREFIX_CACHE";
 /// server/backend.py: SERVER_ONLY_VARIABLES (+ M3 plugin/root/re-exec server-only vars).
-pub const SERVER_ONLY_VARIABLES: [&str; 5] = [
+pub const SERVER_ONLY_VARIABLES: [&str; 6] = [
     "CRUCIBLE_NO_UPDATE_CHECK",
     "CRUCIBLE_CLIENT_REQUEST_ID_HEADER",
+    LOG_PREFIX_CACHE_ENV,
     "CRUCIBLE_PLUGIN_DIR",
     "CRUCIBLE_ROOT",
     "CRUCIBLE_PRIVATE_RUNTIME_REEXEC",
 ];
+
+/// Resolve opt-in prefix-cache telemetry logging from `--log-prefix-cache` or `CRUCIBLE_LOG_PREFIX_CACHE`.
+/// Default off; explicit CLI flag wins over a falsy env value.
+pub fn log_prefix_cache_enabled(flag: bool, env_value: Option<&str>) -> bool {
+    if flag {
+        return true;
+    }
+    let Some(v) = env_value.map(str::trim) else {
+        return false;
+    };
+    !v.is_empty() && !matches!(v.to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off")
+}
 /// server/hosts.py: ALLOWED_HOSTS_ENV
 pub const ALLOWED_HOSTS_ENV: &str = "CRUCIBLE_ALLOWED_HOSTS";
 /// server/sd_notify.py: ENV_NAMES
@@ -306,6 +321,8 @@ pub struct EngineConfig {
     pub lookup: i64,
     /// Batch mode with serve --draft-stats (#122)
     pub draft_detail: bool,
+    /// Opt-in per-request prefix-cache hit/miss stderr telemetry (`--log-prefix-cache` / `CRUCIBLE_LOG_PREFIX_CACHE=1`).
+    pub log_prefix_cache: bool,
     /// Client event queue size per job
     pub event_capacity: usize,
     /// The serial worker bounds a think cap; the batch worker pauses a job at its cap.
@@ -343,6 +360,7 @@ impl Default for EngineConfig {
             engine_id: None,
             lookup: LOOKUP_DEPTH,
             draft_detail: false,
+            log_prefix_cache: false,
             event_capacity: 32,
             bounds_think_cap: true,
             counts_stall: false,
@@ -1754,5 +1772,35 @@ mod tests {
         let mut with_env = Environ::new();
         with_env.insert("CRUCIBLE_ROOT".into(), "/custom/root".into());
         assert_eq!(repo_root(&with_env), std::path::PathBuf::from("/custom/root"));
+    }
+
+    #[test]
+    fn engine_environment_treats_log_prefix_cache_as_server_only() {
+        let environ: Environ = [
+            ("CRUCIBLE_LOG_PREFIX_CACHE", "1"),
+            ("CRUCIBLE_FUSE", "1"),
+            ("CRUCIBLE_UNKNOWN_DEBUG", "x"),
+            ("PATH", "/bin"),
+        ]
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        let (kept, removed) = engine_environment(&environ, None);
+        assert_eq!(removed, vec!["CRUCIBLE_UNKNOWN_DEBUG".to_string()]);
+        assert!(!kept.contains_key(LOG_PREFIX_CACHE_ENV));
+        assert!(kept.contains_key("CRUCIBLE_FUSE"));
+    }
+
+    #[test]
+    fn log_prefix_cache_enabled_respects_flag_and_env() {
+        assert!(!log_prefix_cache_enabled(false, None));
+        assert!(log_prefix_cache_enabled(true, None));
+        assert!(log_prefix_cache_enabled(true, Some("0")));
+        for truthy in ["1", "true", "TRUE", "yes", "on", " 1 "] {
+            assert!(log_prefix_cache_enabled(false, Some(truthy)), "{truthy}");
+        }
+        for falsy in ["", "   ", "0", "false", "FALSE", "no", "off"] {
+            assert!(!log_prefix_cache_enabled(false, Some(falsy)), "{falsy}");
+        }
     }
 }

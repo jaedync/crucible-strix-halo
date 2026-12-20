@@ -6,8 +6,8 @@
 use crate::dict;
 use crate::error::ApiError;
 pub use crate::metrics_batch::{
-    add_chunk, code_frames, engine_error_line, engine_exit_line, prefill_line, worker_error_line, Frame, Trace,
-    TraceEntry, WorkerError, CHUNK_LIMIT, TRACE_LIMIT,
+    add_chunk, code_frames, engine_error_line, engine_exit_line, prefix_cache_line, prefill_line, restore_seconds_of,
+    worker_error_line, Frame, Trace, TraceEntry, WorkerError, CHUNK_LIMIT, TRACE_LIMIT,
 };
 pub use crate::metrics_draft::{
     decode_line, draft_fields, draft_position_fields, emit_turn, note_token, DECODE_LINE_SECONDS,

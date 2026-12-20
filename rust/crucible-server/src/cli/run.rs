@@ -1246,6 +1246,10 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
         mtp_window,
         fit: args.str("fit").unwrap_or_else(|| "auto".into()),
         draft_stats,
+        log_prefix_cache: crate::sched::backend::log_prefix_cache_enabled(
+            args.flag("log_prefix_cache"),
+            m.s.env(crate::sched::backend::LOG_PREFIX_CACHE_ENV).as_deref(),
+        ),
         content_special_tokens: args.str("content_special_tokens").unwrap_or_default(),
         model_id,
         model_name,
@@ -1363,6 +1367,7 @@ struct Plan {
     mtp_window: i64,
     fit: String,
     draft_stats: bool,
+    log_prefix_cache: bool,
     content_special_tokens: String,
     model_id: String,
     model_name: String,
@@ -1437,7 +1442,8 @@ fn serve<S: Startup>(
                 A::opt_int(p.prefill),
             ])
             .kw("engine_options", A::strs(&options))
-            .kw("lookup", A::int(p.lookup)),
+            .kw("lookup", A::int(p.lookup))
+            .kw("log_prefix_cache", A::bool(p.log_prefix_cache)),
         )?;
         held.backend = Some(b.clone());
         b
@@ -1463,7 +1469,8 @@ fn serve<S: Startup>(
             .kw("engine_options", A::strs(&p.engine_options))
             .kw("lookup", A::int(p.lookup))
             .kw("mtp_window", A::int(p.mtp_window))
-            .kw("fit", A::str(&p.fit));
+            .kw("fit", A::str(&p.fit))
+            .kw("log_prefix_cache", A::bool(p.log_prefix_cache));
         let b = s.batched_backend(call)?;
         held.backend = Some(b.clone());
         s.set_attr(&b, "draft_detail", Value::Bool(p.draft_stats))?;
@@ -2051,12 +2058,14 @@ mod tests {
         argv: Vec<String>,
         stderr: String,
         engine_options: Vec<String>,
+        backend_log_prefix_cache: Option<bool>,
         vision_family: Option<String>,
         vision_max_pixels: Option<i64>,
         service_has_vision: Option<bool>,
         service_max_body_mib: Option<i64>,
         host_memory: Option<super::super::uma_fit::HostMemory>,
         home: Option<String>,
+        env_extra: std::collections::HashMap<String, String>,
     }
 
     impl SpyStartup {
@@ -2065,12 +2074,14 @@ mod tests {
                 argv,
                 stderr: String::new(),
                 engine_options: Vec::new(),
+                backend_log_prefix_cache: None,
                 vision_family: None,
                 vision_max_pixels: None,
                 service_has_vision: None,
                 service_max_body_mib: None,
                 host_memory: None,
                 home: None,
+                env_extra: std::collections::HashMap::new(),
             }
         }
 
@@ -2081,6 +2092,11 @@ mod tests {
 
         fn with_home(mut self, home: String) -> Self {
             self.home = Some(home);
+            self
+        }
+
+        fn with_env(mut self, key: &str, value: &str) -> Self {
+            self.env_extra.insert(key.to_string(), value.to_string());
             self
         }
     }
@@ -2095,6 +2111,9 @@ mod tests {
         fn uid(&self) -> u32 { 1000 }
         fn root(&self) -> PathBuf { std::env::temp_dir() }
         fn env(&self, name: &str) -> Option<String> {
+            if let Some(v) = self.env_extra.get(name) {
+                return Some(v.clone());
+            }
             if name == "HOME" { self.home.clone() } else { None }
         }
         fn env_pop(&mut self, _name: &str) -> Option<String> { None }
@@ -2114,6 +2133,9 @@ mod tests {
         fn tokenizer(&mut self, _call: Call<Self::Obj>) -> R<Self::Obj> { Ok("tok") }
         fn serial_backend(&mut self, call: Call<Self::Obj>) -> R<Self::Obj> { self.batched_backend(call) }
         fn batched_backend(&mut self, call: Call<Self::Obj>) -> R<Self::Obj> {
+            if let Some(A::V(Value::Bool(v))) = call.get("log_prefix_cache") {
+                self.backend_log_prefix_cache = Some(*v);
+            }
             if let Some(A::Tuple(items)) = call.get("engine_options") {
                 self.engine_options = items
                     .iter()
@@ -2750,5 +2772,58 @@ mod tests {
             "{:?}",
             spy_b.engine_options
         );
+    }
+
+    #[test]
+    fn log_prefix_cache_wires_from_cli_flag_and_env_var() {
+        let dir = Scratch::new("spy-pfx-log");
+        std::fs::write(dir.0.join("config.json"), r#"{"model_type":"qwen4_moe","hidden_size":2048}"#).unwrap();
+        let ckpt = dir.0.to_string_lossy().into_owned();
+
+        // Default off.
+        let mut spy_off = SpyStartup::new(vec!["crucible".into(), ckpt.clone(), "--no-update-check".into()]);
+        assert_eq!(main(&mut spy_off), Flow::Return(0), "stderr={}", spy_off.stderr);
+        assert_eq!(spy_off.backend_log_prefix_cache, Some(false));
+
+        // CLI --log-prefix-cache enables batch backend logging.
+        let mut spy_flag = SpyStartup::new(vec![
+            "crucible".into(),
+            ckpt.clone(),
+            "--log-prefix-cache".into(),
+            "--no-update-check".into(),
+        ]);
+        assert_eq!(main(&mut spy_flag), Flow::Return(0), "stderr={}", spy_flag.stderr);
+        assert_eq!(spy_flag.backend_log_prefix_cache, Some(true));
+
+        // Env var CRUCIBLE_LOG_PREFIX_CACHE=1 enables logging without CLI flag.
+        let mut spy_env = SpyStartup::new(vec!["crucible".into(), ckpt.clone(), "--no-update-check".into()])
+            .with_env("CRUCIBLE_LOG_PREFIX_CACHE", "1");
+        assert_eq!(main(&mut spy_env), Flow::Return(0), "stderr={}", spy_env.stderr);
+        assert_eq!(spy_env.backend_log_prefix_cache, Some(true));
+
+        // Env var CRUCIBLE_LOG_PREFIX_CACHE=0 keeps logging off.
+        let mut spy_env_off = SpyStartup::new(vec!["crucible".into(), ckpt.clone(), "--no-update-check".into()])
+            .with_env("CRUCIBLE_LOG_PREFIX_CACHE", "0");
+        assert_eq!(main(&mut spy_env_off), Flow::Return(0), "stderr={}", spy_env_off.stderr);
+        assert_eq!(spy_env_off.backend_log_prefix_cache, Some(false));
+
+        // Serial mode forwards --log-prefix-cache too.
+        let mut spy_serial = SpyStartup::new(vec![
+            "crucible".into(),
+            ckpt.clone(),
+            "--serial".into(),
+            "--log-prefix-cache".into(),
+            "--no-update-check".into(),
+        ]);
+        assert_eq!(main(&mut spy_serial), Flow::Return(0), "stderr={}", spy_serial.stderr);
+        assert_eq!(spy_serial.backend_log_prefix_cache, Some(true));
+
+        // Zero-config wrapper treats --log-prefix-cache as a boolean flag before the positional checkpoint.
+        let (scanned, ckpt_idx, _) = super::super::zero_config::scan_serve_argv(&[
+            "crucible".into(),
+            "--log-prefix-cache".into(),
+            ckpt,
+        ]);
+        assert_eq!(ckpt_idx, Some(2), "scanned={scanned:?}");
     }
 }

@@ -325,3 +325,27 @@ fn test_serial_session_counts() {
     collect(&job);
     wait_for("no owned job", || b.counts() == (0, 1));
 }
+
+#[test]
+fn test_serial_prefix_cache_logging_opt_in_and_default_off() {
+    let off = serial(32, &[]);
+    let j0 = off.submit_job(&[1, 2, 3, 4], &request(2), &none()).expect("submit off");
+    collect(&j0);
+    assert!(
+        !off.sink_lines().iter().any(|l| l.starts_with("crucible_prefix_cache ")),
+        "default off must emit no prefix cache line: {:?}",
+        off.sink_lines()
+    );
+
+    let on = serial(32, &[("CRUCIBLE_LOG_PREFIX_CACHE", "1")]);
+    let mut opts = none();
+    opts.client_request_id = Some(Value::str("serial-sess-1"));
+    let j1 = on.submit_job(&[1, 2, 3, 4], &request(2), &opts).expect("submit on");
+    collect(&j1);
+    let lines: Vec<String> =
+        on.sink_lines().into_iter().filter(|l| l.starts_with("crucible_prefix_cache ")).collect();
+    assert_eq!(lines.len(), 1, "expected 1 serial prefix cache line, got {:?}", on.sink_lines());
+    assert!(lines[0].contains(r#""client_request_id": "serial-sess-1""#), "{}", lines[0]);
+    assert!(lines[0].contains(r#""prompt_tokens": 4"#), "{}", lines[0]);
+    assert!(lines[0].contains(r#""cache_control": "auto""#), "{}", lines[0]);
+}

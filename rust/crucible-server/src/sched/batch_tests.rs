@@ -2402,5 +2402,65 @@ fn test_phase2c_audit_regressions_c1_h2_m1_m4_l2() {
     }
 }
 
+#[test]
+fn test_prefix_cache_logging_default_off_emits_nothing() {
+    let mut s = scripted();
+    s.batch.free_contexts = vec![128];
+    s.link.respond(|_| {
+        vec![
+            v(r#"{"event":"opened","request_id":1,"slot_generation":1,"slot_context":128,"cached_tokens":3}"#),
+            batch_end("open"),
+        ]
+    });
+    let j = job(r#"{"ids": [1, 2, 3, 4, 5], "max_tokens": 4, "cache_control": "auto"}"#);
+    assert!(s.batch.open(&j, 128).expect("open"));
+    assert!(
+        !s.sink.lines().iter().any(|l| l.starts_with("crucible_prefix_cache ")),
+        "expected no prefix cache line when disabled, got {:?}",
+        s.sink.lines()
+    );
+}
+
+#[test]
+fn test_prefix_cache_logging_emits_one_line_per_opened_request() {
+    let mut s = scripted();
+    s.batch.shared.config_mut().log_prefix_cache = true;
+    s.batch.free_contexts = vec![128, 128];
+    s.link.respond(|cmd| {
+        let rid = int_of(cmd.get("request_id")).unwrap_or(1);
+        if rid == 1 {
+            vec![
+                v(r#"{"event":"opened","request_id":1,"slot_generation":1,"slot_context":128,"cached_tokens":6,"restore_seconds":0.0125}"#),
+                batch_end("open"),
+            ]
+        } else {
+            vec![
+                v(r#"{"event":"opened","request_id":2,"slot_generation":2,"slot_context":128,"cached_tokens":0}"#),
+                batch_end("open"),
+            ]
+        }
+    });
+
+    let j1 = job(r#"{"ids": [1,2,3,4,5,6,7,8,9,10], "max_tokens": 4, "cache_control": "auto"}"#);
+    j1.turn_set("client_request_id", Value::str("sess-a-1"));
+    assert!(s.batch.open(&j1, 128).expect("open 1"));
+
+    let j2 = job(r#"{"ids": [1,2,3,4,5,6,7,8], "max_tokens": 4, "cache_control": "bypass"}"#);
+    j2.turn_set("client_request_id", Value::str("bad\nsecret"));
+    assert!(s.batch.open(&j2, 128).expect("open 2"));
+
+    let lines: Vec<String> =
+        s.sink.lines().into_iter().filter(|l| l.starts_with("crucible_prefix_cache ")).collect();
+    assert_eq!(lines.len(), 2, "expected one line per opened request, got {lines:?}");
+    assert_eq!(
+        lines[0],
+        r#"crucible_prefix_cache {"request_id": 1, "client_request_id": "sess-a-1", "prompt_tokens": 10, "cached_tokens": 6, "hit_pct": 60.0, "prefill_tokens": 4, "restore_ms": 12.5, "cache_control": "auto"}"#
+    );
+    assert_eq!(
+        lines[1],
+        r#"crucible_prefix_cache {"request_id": 2, "prompt_tokens": 8, "cached_tokens": 0, "hit_pct": 0.0, "prefill_tokens": 8, "cache_control": "bypass"}"#
+    );
+}
+
 #[allow(dead_code)] // a type check of the test seam
 fn _uses(_: LiveRequest, _: SubmitOptions) {}

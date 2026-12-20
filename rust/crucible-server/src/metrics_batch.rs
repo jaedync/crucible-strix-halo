@@ -1,7 +1,7 @@
 //! server/metrics.py: the lines and records that only the batch worker writes (add_chunk, Trace, prefill_line,
 //! engine_error_line, engine_exit_line, worker_error_line, code_frames). The Rust batch scheduler calls them.
 use crate::metrics::client_value;
-use crate::metrics_py::{add, get, item, round4, span, sub, Py, PyErr};
+use crate::metrics_py::{add, get, item, round4, round_float, span, sub, Py, PyErr};
 use crate::pyval::dumps_log;
 use crucible_chat::pyjson::{self, DumpOptions};
 use crucible_chat::{Dict, Value};
@@ -126,6 +126,57 @@ pub fn prefill_line(turn: &Dict, done: i64, total: i64, end: f64, turn_request_i
     fields.insert("error".into(), Value::str("unloggable metrics"));
     client_value(&mut fields, crid);
     format!("crucible_prefill {}", dumps_log(&Value::Dict(fields)))
+}
+
+/// Extract a finite non-negative restore duration in seconds from an engine event (`restore_seconds` or `restore_s`).
+pub fn restore_seconds_of(event: &Value) -> Option<f64> {
+    let parse = |v: Option<&Value>| match v {
+        Some(Value::Float(f)) if f.is_finite() && *f >= 0.0 => Some(*f),
+        Some(Value::Int(i)) if *i >= 0 => Some(*i as f64),
+        _ => None,
+    };
+    parse(event.get("restore_seconds")).or_else(|| parse(event.get("restore_s")))
+}
+
+/// One sanitized stderr telemetry line per opened/prefilled request for opt-in prefix-cache diagnosis
+/// (`--log-prefix-cache` / `CRUCIBLE_LOG_PREFIX_CACHE=1`). Never logs prompt text or untrusted strings.
+pub fn prefix_cache_line(
+    request_id: &Value,
+    client_request_id: Option<&Value>,
+    prompt_tokens: i64,
+    cached_tokens: i64,
+    restore_s: Option<f64>,
+    cache_control: Option<&str>,
+) -> String {
+    let req_id = match request_id {
+        Value::Int(_) | Value::Big(_) => request_id.clone(),
+        _ => Value::Null,
+    };
+    let prompt = prompt_tokens.max(0);
+    let cached = cached_tokens.clamp(0, prompt);
+    let prefill = prompt - cached;
+    let hit_pct = if prompt > 0 { round_float((cached as f64) * 100.0 / (prompt as f64), 2) } else { 0.0 };
+    let mode = match cache_control {
+        Some("auto") | None => "auto",
+        Some("bypass") => "bypass",
+        Some("refresh") => "refresh",
+        Some(_) => "unknown",
+    };
+    let mut fields = Dict::new();
+    fields.insert("request_id".into(), req_id);
+    client_value(&mut fields, client_request_id);
+    fields.insert("prompt_tokens".into(), Value::Int(prompt));
+    fields.insert("cached_tokens".into(), Value::Int(cached));
+    fields.insert("hit_pct".into(), Value::Float(hit_pct));
+    fields.insert("prefill_tokens".into(), Value::Int(prefill));
+    if let Some(s) = restore_s.filter(|s| s.is_finite() && *s >= 0.0) {
+        fields.insert("restore_ms".into(), Value::Float(round_float(s * 1000.0, 2)));
+    }
+    fields.insert("cache_control".into(), Value::str(mode));
+    let options = DumpOptions { allow_nan: false, ..DumpOptions::python(true) };
+    let body = pyjson::dumps_with(&Value::Dict(fields), &options)
+        .unwrap_or_else(|_| r#"{"error": "unloggable metrics"}"#.into());
+    format!("crucible_prefix_cache {body}")
 }
 
 /// engine_error_line(request_id, op, error, recoverable): the engine's error for an engine command (server log only;
@@ -315,5 +366,71 @@ mod tests {
         assert_eq!(crate::metrics::file_id(&path).as_deref(), Some("ba7816bf8f01"));
         std::fs::remove_dir_all(&dir).expect("cleanup");
         assert_eq!(crate::metrics::file_id(&dir.join("missing")), None);
+    }
+
+    #[test]
+    fn prefix_cache_line_formats_hit_miss_partial_and_zero_prompt() {
+        let hit = prefix_cache_line(
+            &Value::Int(7),
+            Some(&Value::str("sess-a-12")),
+            20480,
+            20480,
+            Some(0.0125),
+            Some("auto"),
+        );
+        assert_eq!(
+            hit,
+            r#"crucible_prefix_cache {"request_id": 7, "client_request_id": "sess-a-12", "prompt_tokens": 20480, "cached_tokens": 20480, "hit_pct": 100.0, "prefill_tokens": 0, "restore_ms": 12.5, "cache_control": "auto"}"#
+        );
+
+        let partial = prefix_cache_line(&Value::Int(8), None, 20480, 18432, None, Some("refresh"));
+        assert_eq!(
+            partial,
+            r#"crucible_prefix_cache {"request_id": 8, "prompt_tokens": 20480, "cached_tokens": 18432, "hit_pct": 90.0, "prefill_tokens": 2048, "cache_control": "refresh"}"#
+        );
+
+        let miss = prefix_cache_line(&Value::Int(9), None, 4096, 0, Some(0.0), Some("bypass"));
+        assert_eq!(
+            miss,
+            r#"crucible_prefix_cache {"request_id": 9, "prompt_tokens": 4096, "cached_tokens": 0, "hit_pct": 0.0, "prefill_tokens": 4096, "restore_ms": 0.0, "cache_control": "bypass"}"#
+        );
+
+        let zero_prompt = prefix_cache_line(&Value::Int(10), None, 0, 0, None, None);
+        assert_eq!(
+            zero_prompt,
+            r#"crucible_prefix_cache {"request_id": 10, "prompt_tokens": 0, "cached_tokens": 0, "hit_pct": 0.0, "prefill_tokens": 0, "cache_control": "auto"}"#
+        );
+
+        // Over-clamped, negative, and untrusted inputs are sanitized and never leak prompt text or NaN.
+        let clamped = prefix_cache_line(
+            &Value::str("secret prompt"),
+            Some(&Value::str("bad id\nforged=1")),
+            100,
+            250,
+            Some(f64::NAN),
+            Some("secret-mode\n"),
+        );
+        assert_eq!(
+            clamped,
+            r#"crucible_prefix_cache {"request_id": null, "prompt_tokens": 100, "cached_tokens": 100, "hit_pct": 100.0, "prefill_tokens": 0, "cache_control": "unknown"}"#
+        );
+
+        let neg = prefix_cache_line(&Value::Int(11), None, -5, -2, Some(-0.5), Some("auto"));
+        assert_eq!(
+            neg,
+            r#"crucible_prefix_cache {"request_id": 11, "prompt_tokens": 0, "cached_tokens": 0, "hit_pct": 0.0, "prefill_tokens": 0, "cache_control": "auto"}"#
+        );
+    }
+
+    #[test]
+    fn restore_seconds_of_extracts_valid_non_negative_numbers() {
+        let ev1 = Value::Dict(crate::dict! {"restore_seconds" => 0.025f64});
+        assert_eq!(restore_seconds_of(&ev1), Some(0.025));
+        let ev2 = Value::Dict(crate::dict! {"restore_s" => 2i64});
+        assert_eq!(restore_seconds_of(&ev2), Some(2.0));
+        let ev_bad = Value::Dict(crate::dict! {"restore_seconds" => -1.0f64, "restore_s" => f64::INFINITY});
+        assert_eq!(restore_seconds_of(&ev_bad), None);
+        let ev_str = Value::Dict(crate::dict! {"restore_seconds" => "0.1"});
+        assert_eq!(restore_seconds_of(&ev_str), None);
     }
 }

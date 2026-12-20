@@ -1003,6 +1003,26 @@ impl Batch {
                             entry.vision_slices = slices;
                         }
                     }
+                    if self.shared.config().log_prefix_cache {
+                        let prompt_tokens = int_of(event.get("prompt_tokens"))
+                            .filter(|&p| p >= 0)
+                            .unwrap_or_else(|| entry.effective_prompt_len());
+                        let cached_tokens = int_of(event.get("cached_tokens"))
+                            .filter(|c| (0..=prompt_tokens).contains(c))
+                            .unwrap_or(0);
+                        let restore_s = lines::restore_seconds_of(&event);
+                        let cache_control = entry.job.payload.fields.get("cache_control").and_then(Value::as_str);
+                        let crid = entry.job.turn_get("client_request_id");
+                        let line = lines::prefix_cache_line(
+                            &id_value(id),
+                            crid.as_ref(),
+                            prompt_tokens,
+                            cached_tokens,
+                            restore_s,
+                            cache_control,
+                        );
+                        self.shared.emit(&line);
+                    }
                 }
                 "token" => {
                     entry.ready = true;
