@@ -764,11 +764,11 @@ class NemoSession final : public ffi::SessionBackend {
   static StateTenant RoutedTenant(const StateTenant& tenant, int top_k, bool alpha_norm) {
     static constexpr char kTag[] = "crucible-nemochonk-route-v1";
     static_assert(kMaxRouteK <= 255);
-    const uint8_t policy[] = {uint8_t(top_k), uint8_t(alpha_norm)};
+    const uint8_t route_bytes[] = {uint8_t(top_k), uint8_t(alpha_norm)};
     Sha256 sha;
     sha.Update(reinterpret_cast<const uint8_t*>(kTag), sizeof(kTag) - 1);
     sha.Update(tenant.data(), tenant.size());
-    sha.Update(policy, sizeof(policy));
+    sha.Update(route_bytes, sizeof(route_bytes));
     return sha.Digest();
   }
   static StateTenant CacheTenant(const ffi::OpenRequest& r, const PromptRoute& route) {
