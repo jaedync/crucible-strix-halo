@@ -1,6 +1,8 @@
-"""The command line: setup, doctor, start, stop."""
+"""The command line: setup, doctor, start, stop, serve, pull, list."""
 import argparse
+import errno
 import os
+import sys
 from pathlib import Path
 
 from . import doctor, keyfile, logcause, machine, measured, options, packs, rocm, runtime, service, settings as settings_mod, steps, update
@@ -8,10 +10,21 @@ from .host import Host
 from .commands import output_text
 from .settings import UNSET
 
+FORWARDED_COMMANDS = ("serve", "pull", "list", "fetch-mtp")
+_FORWARDED_HELP = {
+    "serve": "serve a model by alias, HF repo, or path (via build/crucible)",
+    "pull": "download a model by alias or ORG/REPO[@REV] into the local cache",
+    "list": "list cached and local Crucible checkpoints",
+    "fetch-mtp": "fetch or extract Qwen4 mtp_fc_hidden_bf16.safetensors",
+}
+
 DESCRIPTION = """Run Crucible on a Strix Halo machine.
 
   ./crucible setup    check the machine, download the pack, build, start the server, test it
   ./crucible models   list supported models, disk sizes and RAM fit for this machine
+  ./crucible pull     download a model by alias or ORG/REPO[@REV] into the local cache
+  ./crucible list     list cached and local Crucible checkpoints
+  ./crucible serve    serve a model by alias, HF repo, or path (sets private ROCm LD_LIBRARY_PATH)
   ./crucible doctor   check the machine and print the fix for each problem
   ./crucible start    start the server again after a stop or a restart
   ./crucible stop     stop the server that this tool started
@@ -153,6 +166,9 @@ def parser(repo=None):
     sub.add_parser("status", help="the server, the state folder and its writes today against the daily limit")
     mo = sub.add_parser("models", help="list supported models and RAM fit")
     mo.add_argument("--json", action="store_true", help="print the result as JSON")
+    for name in FORWARDED_COMMANDS:
+        fw = sub.add_parser(name, add_help=False, help=_FORWARDED_HELP[name])
+        fw.add_argument("args", nargs=argparse.REMAINDER)
     sv = sub.add_parser("service", help="the systemd user service")
     ssub = sv.add_subparsers(dest="service_cmd", required=True)
     si = ssub.add_parser("install", help="write the unit, enable it, start it")
@@ -450,8 +466,75 @@ def status(host, repo):
     return 0
 
 
+def _resolve_crucible_bin(repo):
+    """Return build/crucible (or rust/target/release/crucible fallback) when present, else None."""
+    root = Path(repo)
+    for candidate in (root / "build" / "crucible", root / "rust" / "target" / "release" / "crucible"):
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _private_runtime_lib(repo):
+    """Return <repo>/.crucible/rocm-runtime/lib when it holds a usable libamdhip64.so.7+ library, else None."""
+    rt = rocm.private(Path(repo) / ".crucible")
+    return rt.lib if rt is not None else None
+
+
+def _prepend_ld_library_path(env, lib_dir):
+    """Return a copy of ENV with LIB_DIR prepended to LD_LIBRARY_PATH unless already present."""
+    merged = dict(env)
+    lib_str = os.path.abspath(os.fspath(lib_dir))
+    existing = merged.get("LD_LIBRARY_PATH", "")
+    if lib_str in (os.path.normpath(entry) for entry in existing.split(":") if entry):
+        return merged
+    merged["LD_LIBRARY_PATH"] = f"{lib_str}:{existing}" if existing else lib_str
+    return merged
+
+
+def _wants_help(args):
+    """True when -h or --help appears before any '--' end-of-options marker."""
+    for arg in args:
+        if arg == "--":
+            return False
+        if arg in ("-h", "--help"):
+            return True
+    return False
+
+
+def _forward_binary(argv, host, repo):
+    """Forward serve, pull, list, or fetch-mtp to build/crucible with private ROCm LD_LIBRARY_PATH when installed."""
+    cmd = argv[0]
+    read_only = cmd == "list" or _wants_help(argv[1:])
+    if host.uid == 0 and not read_only:
+        host.out("Run ./crucible without sudo. The server runs as your user.")
+        return 2
+    binary = _resolve_crucible_bin(repo)
+    if binary is None:
+        expected = Path(repo) / "build" / "crucible"
+        host.out(f"No Crucible binary found at {expected}. Run ./crucible setup or make crucible first.")
+        return 1
+    env = dict(host.env)
+    rt_lib = _private_runtime_lib(repo)
+    if rt_lib is not None:
+        env = _prepend_ld_library_path(env, rt_lib)
+    full_argv = [os.path.abspath(os.fspath(binary)), *argv]
+    try:
+        return host.runner.exec(full_argv, env=env)
+    except OSError as exc:
+        host.out(f"Failed to run {binary}: {exc}")
+        return 126 if exc.errno == errno.EACCES else 127
+
+
 def main(argv=None, host=None, repo=None):
     repo = Path(repo) if repo else Path(__file__).resolve().parents[2]
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv and raw_argv[0] in FORWARDED_COMMANDS:
+        host = host or Host.real()
+        from dataclasses import replace
+        emit = host.out
+        host = replace(host, out=lambda text: emit(output_text(repo, text)))
+        return _forward_binary(raw_argv, host, repo)
     args = parser(repo).parse_args(argv)
     host = host or Host.real()
     # Keep the caller's Host unchanged. All command hints, including JSON fixes, use this install's launcher.

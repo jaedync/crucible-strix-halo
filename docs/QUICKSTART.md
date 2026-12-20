@@ -106,7 +106,7 @@ same install in single steps, for a person or an agent that does not use the scr
 
 ## Fast path: discover, pull, and serve
 
-Use the unified `build/crucible` binary from `~/crucible` (or your source checkout) to browse models, pull weights, check local caches, and start serving. If `install.sh` started a Flash-Next server on port `8790`, stop it or pass `--port` before serving another model:
+Use the unified `build/crucible` binary from `~/crucible` (or your source checkout) to browse models, pull weights, check local caches, and start serving. With the private ROCm runtime in `.crucible/rocm-runtime`, run `./crucible` for `models`, `pull`, `list`, and `serve`. The wrapper prepends `.crucible/rocm-runtime/lib` to `LD_LIBRARY_PATH` before it runs `build/crucible`. If `install.sh` started a Flash-Next server on port `8790`, stop it or pass `--port` before serving another model:
 
 ```sh
 build/crucible models            # curated models, disk sizes, and host RAM fit (--json for scripts)
