@@ -11,6 +11,9 @@ constexpr auto Linear = gpu_linear;
 constexpr auto Experts = gpu_experts;
 constexpr auto Gdp = gpu_gdp;
 constexpr auto Dsa = gpu_dsa;
+#else
+// A function pointer drops the default arguments for the optional page tables.
+constexpr auto Dsa = [](auto... args) { cpu_dsa(args...); };
 #endif
 
 template<class T> struct Input {

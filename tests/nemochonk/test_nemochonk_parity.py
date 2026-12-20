@@ -16,6 +16,8 @@ try:
     import torch
     import torch.nn.functional as F
 except ModuleNotFoundError as exc:
+    if exc.name == "torch" and sys.argv[1:2] == ["--driver"]:
+        sys.exit(77)  # CTest on hosts without the optional PyTorch reference.
     if exc.name != "torch" or __name__ == "__main__":
         raise
     raise unittest.SkipTest("The Nano parity driver needs PyTorch") from exc
@@ -94,4 +96,7 @@ def test_cpp_against_torch(tmp_path):
 
 if __name__ == "__main__":
     torch.set_num_threads(1)
-    sys.stdout.buffer.write(fixture())
+    if sys.argv[1:2] == ["--driver"]:
+        subprocess.run([sys.argv[2]], input=fixture(), check=True, timeout=45)
+    else:
+        sys.stdout.buffer.write(fixture())

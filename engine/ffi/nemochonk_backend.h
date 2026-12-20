@@ -887,6 +887,7 @@ class NemoSession final : public ffi::SessionBackend {
     // case the first draw can itself start a tool call. Never reinterpret a
     // marker inside an actual reasoning span or a resumed thinking prefix.
     if (!s.progress.completion_tokens && s.phase.phase==sampling::Phase::Thinking &&
+        (s.options.penalty_prompt < 0 || size_t(s.options.penalty_prompt)==s.request.ids.size()) &&
         s.request.phases.think_end_id==kThinkEnd && s.last!=kThinkStart &&
         (s.request.ids.back()==kEndInst || s.request.ids.back()==kEndToolResults))
       s.phase={sampling::Phase::Output,0};

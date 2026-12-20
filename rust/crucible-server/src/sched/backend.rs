@@ -1158,6 +1158,11 @@ fn phase_fields(
     }
     if !thinking {
         resume_phases(request, ids, markers[0], config, policy)?;
+    } else if config.model.arch == "nemochonk" {
+        // Nano also needs the original boundary for phase routing when penalties are neutral.
+        if let Some(prompt) = request.phase_prompt {
+            policy.insert("penalty_prompt".into(), Value::Int(prompt));
+        }
     }
     Ok((markers, tool_seqs))
 }
@@ -1359,7 +1364,7 @@ pub fn build_job(
             turn.insert("prefix_marks".into(), marks.clone());
         }
         turn.insert("think_open".into(), Value::Bool(think_open));
-        if think_open {
+        if think_open && request.phase_prompt.is_none() {
             if let Some(start) = optional_think_start(&config, ids) {
                 turn.insert("optional_think_start".into(), Value::Int(start));
             }

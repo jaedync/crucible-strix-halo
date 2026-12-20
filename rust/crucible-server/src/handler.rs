@@ -148,10 +148,8 @@ pub fn continuation_request(request: &Request, room: i64, prompt_ids: &[i64], in
     if request.penalized() {
         follow.penalty_prompt = Some(prompt_ids.len() as i64);
     }
-    if request.tool_sampling.is_some() || request.think_moe_top_k.is_some() {
-        follow.phase_prompt = Some(prompt_ids.len() as i64);
-    }
     if request.phased() {
+        follow.phase_prompt = Some(prompt_ids.len() as i64);
         if let Some(thinking) = in_thinking {
             follow.in_thinking = Some(thinking);
         }
