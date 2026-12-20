@@ -1646,11 +1646,11 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
       if (outcome == Dsv41PagedKvManager::CommitOutcome::Ok) {
         const int new_pos = sl->dev_state.pos;
         kv_mgr_->MarkWrittenTokens(sl->pool_seq_id, static_cast<size_t>(std::max(0, new_pos)));
-        const int prev_pos = new_pos - static_cast<int>(tokens.size());
         if (sl->dev_state.pending_decoder_begin == 0 && new_pos > 0 &&
+            tokens.size() <= static_cast<size_t>(new_pos) &&
             sl->history.size() == static_cast<size_t>(new_pos) &&
-            ShouldCaptureDsv41PeriodicDecodeCheckpoint(prev_pos, new_pos, can_cache, can_canon,
-                                                       kv_mgr_->SequencePoolTokenCount(sl->pool_seq_id),
+            ShouldCaptureDsv41PeriodicDecodeCheckpoint(new_pos - static_cast<int>(tokens.size()), new_pos, can_cache,
+                                                       can_canon, kv_mgr_->SequencePoolTokenCount(sl->pool_seq_id),
                                                        sl->cache_key.size())) {
           const int W = std::max(1, cfg_.geom.sliding_window);
           const bool dec_ok = sl->dev_state.decoder_window_valid && sl->decoder_contiguous_rows >= std::min(new_pos, W);
@@ -1660,7 +1660,7 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
           (void)MaybeCaptureDsv41PeriodicDecodeCheckpoint(
               *kv_mgr_, SlotIndex(*sl), sl->pool_seq_id, sl->pool_tenant, sl->cache_key, sl->images,
               PagedCheckpointState(*sl, dec_ok, mtp_ok, sl->req.phases.think_moe_top_k),
-              static_cast<int>(tokens.size()), can_cache, can_canon);
+              static_cast<int>(tokens.size()), can_cache, can_canon, sl->req.cache_control == "refresh");
           sl->capture_s += std::max(0.0, SteadyNowSeconds() - t0);
         }
       } else if (outcome == Dsv41PagedKvManager::CommitOutcome::SingleSessionCeiling) {

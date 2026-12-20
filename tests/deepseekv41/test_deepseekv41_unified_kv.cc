@@ -1759,6 +1759,72 @@ static void TestPeriodicDecodeCheckpointPolicyAndManager() {
     mgr.ReleaseSequence(1, 2, false);
   }
 
+  // (b2) M1 + L1/L2: Multi-token speculative crossing (510 -> 514) with MTP enabled:
+  // rejects incoherent mtp_window_valid && mtp_pos != pos, rejects committed_count > new_pos,
+  // captures coherent MTP off-grid checkpoint, restores matched_mtp_valid == true on need_mtp=true,
+  // and honors refresh=true forwarding.
+  {
+    FakePagedStorage storage(tiny, /*mtp=*/true, 16, 1, 2, 4);
+    Dsv41PagedKvManager mgr(tiny, storage, Opts(16, 1, 1, 2, /*mtp=*/true));
+    mgr.SetHostPressureOverrideForTest(crucible::nemochonk::HostPressureSample{100ULL << 30, 0.1, true});
+
+    std::vector<int> history = Seq(510, 95);
+    auto r1 = mgr.OpenSequence(0, 1, 1, kLocalTenant, "", history, kNoImages, /*need_mtp=*/true, "auto", true);
+    CHECK(r1.admitted);
+    mgr.MarkWrittenTokens(1, history.size());
+    mgr.CanonicalizeCompletedBlocks(0, 1, history.size() / kKvPageTokens);
+
+    const std::vector<int> spec_toks = {851, 852, 853, 854};
+    history.insert(history.end(), spec_toks.begin(), spec_toks.end());
+    std::memset(storage.slot_ckpt[0].data(), 0x6B, storage.geom.checkpoint_bytes);
+    std::memset(storage.overflow_pages[0].data(), 0x2D, storage.geom.page_payload_bytes);
+    CHECK(mgr.CommitDecodeTokens(0, 1, spec_toks, true, false, [](uint64_t) {}) ==
+          Dsv41PagedKvManager::CommitOutcome::Ok);
+
+    // L2 guard: committed_count > new_pos rejected before subtraction.
+    CHECK(!MaybeCaptureDsv41PeriodicDecodeCheckpoint(mgr, 0, 1, r1.effective_tenant, history, kNoImages,
+                                                     Coherent(history.size(), /*mtp=*/true),
+                                                     /*committed_count=*/int(history.size()) + 1,
+                                                     /*can_cache=*/true, /*can_canon=*/true));
+    // M1: incoherent MTP state (mtp_window_valid && mtp_pos != pos) must be rejected.
+    Dsv41CheckpointState bad_mtp = Coherent(history.size(), /*mtp=*/true);
+    bad_mtp.mtp_pos = int(history.size()) - 1;
+    CHECK(!MaybeCaptureDsv41PeriodicDecodeCheckpoint(mgr, 0, 1, r1.effective_tenant, history, kNoImages, bad_mtp,
+                                                     static_cast<int>(spec_toks.size()), /*can_cache=*/true,
+                                                     /*can_canon=*/true));
+    CHECK(mgr.CheckpointStoreSizeForTest() == 0u);
+    CHECK(mgr.OffGridCheckpointCountForTest() == 0u);
+
+    // Coherent MTP state captures off-grid checkpoint at 514 with valid MTP flag.
+    CHECK(MaybeCaptureDsv41PeriodicDecodeCheckpoint(mgr, 0, 1, r1.effective_tenant, history, kNoImages,
+                                                    Coherent(history.size(), /*mtp=*/true),
+                                                    static_cast<int>(spec_toks.size()), /*can_cache=*/true,
+                                                    /*can_canon=*/true, /*refresh=*/false));
+    CHECK(mgr.OffGridCheckpointCountForTest() == 1u);
+
+    // L1: refresh=true overwrites the existing off-grid checkpoint payload with updated bytes.
+    std::memset(storage.slot_ckpt[0].data(), 0x9E, storage.geom.checkpoint_bytes);
+    CHECK(MaybeCaptureDsv41PeriodicDecodeCheckpoint(mgr, 0, 1, r1.effective_tenant, history, kNoImages,
+                                                    Coherent(history.size(), /*mtp=*/true),
+                                                    static_cast<int>(spec_toks.size()), /*can_cache=*/true,
+                                                    /*can_canon=*/true, /*refresh=*/true));
+    CHECK(mgr.OffGridCheckpointCountForTest() == 1u);
+
+    mgr.ReleaseSequence(0, 1, /*keep_in_cache=*/true);
+    std::memset(storage.slot_ckpt[1].data(), 0x00, storage.geom.checkpoint_bytes);
+    auto probe = history;
+    probe.push_back(855);
+    auto r2 = mgr.OpenSequence(1, 2, 2, kLocalTenant, "", probe, kNoImages, /*need_mtp=*/true, "auto", true);
+    CHECK(r2.admitted);
+    CHECK(r2.matched_tokens == 514u);
+    CHECK(r2.matched_mtp_valid);
+    CHECK(storage.slot_ckpt[1][0] == 0x9E);
+    const auto pages = Pages(mgr, 2);
+    CHECK(pages.size() >= 9u);
+    CHECK(storage.PageBuf(pages[8])[0] == 0x2D);
+    mgr.ReleaseSequence(1, 2, false);
+  }
+
   // (c) Routed thinking (can_canon == false, H1): skips periodic checkpoint on both single-token and spec commits.
   {
     FakePagedStorage storage(tiny, false, 16, 1, 2, 4);

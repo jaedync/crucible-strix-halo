@@ -31,15 +31,15 @@ inline bool MaybeCaptureDsv41PeriodicDecodeCheckpoint(Dsv41PagedKvManager& kv_mg
                                                       const StateTenant& eff_tenant, std::span<const int> cache_key,
                                                       std::span<const dsv::Dsv41ImageInput> imgs,
                                                       const Dsv41CheckpointState& state, int committed_count,
-                                                      bool can_cache, bool can_canon) {
-  if (committed_count <= 0) return false;
+                                                      bool can_cache, bool can_canon, bool refresh = false) {
   const int new_pos = state.pos;
+  if (committed_count <= 0 || new_pos <= 0 || committed_count > new_pos) return false;
   const int prev_pos = new_pos - committed_count;
   if (!ShouldCaptureDsv41PeriodicDecodeCheckpoint(prev_pos, new_pos, can_cache, can_canon,
                                                   kv_mgr.SequencePoolTokenCount(seq_id), cache_key.size())) {
     return false;
   }
-  return kv_mgr.CaptureCheckpoint(slot_idx, seq_id, eff_tenant, cache_key, imgs, state, /*refresh=*/false);
+  return kv_mgr.CaptureCheckpoint(slot_idx, seq_id, eff_tenant, cache_key, imgs, state, refresh);
 }
 
 }  // namespace crucible::ffi::deepseekv41
