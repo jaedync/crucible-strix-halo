@@ -16,7 +16,9 @@ using namespace crucible::nemochonk;
 // The rolling checksum changes on every input, including rejected draft rows.
 struct Fake : Model {
   Fake() = default;
-  Fake(const std::string& root, int, bool = false) { if (root.empty()) throw std::runtime_error("bad checkpoint"); }
+  Fake(const std::string& root, int, bool = false, const std::string& = {}, const std::string& = {}) {
+    if (root.empty()) throw std::runtime_error("bad checkpoint");
+  }
   int LogitRows() const { return 0; }
   uint32_t state = 0, saved = 0;
   int end = 0, rollbacks = 0, limit = 0, committed = 0, waits = 0;

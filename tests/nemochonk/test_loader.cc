@@ -1,7 +1,9 @@
 #include "../../engine/model/nemochonk/weights.h"
 #include "../../engine/model/nemochonk/kernels/expert_scales.h"
 #include <cassert>
+#include <functional>
 #include <iostream>
+#include <limits>
 #include <filesystem>
 #include <fstream>
 
@@ -90,6 +92,169 @@ static void ScalePacking() {
   try { scales::Pack<Down>(raw); assert(false); } catch (const std::invalid_argument&) {}
 }
 
+void DraftOverlayFixture(const Layout& schema) {
+  namespace fs = std::filesystem;
+  const std::vector<std::string> bf16_names = {
+      "mtp_linear.weight",
+      "mtp_norm.weight",
+      "mtp_norm_e.weight",
+      "mtp_norm_h.weight",
+      "mtp_layers.0.attention.wq.weight",
+      "mtp_layers.0.attention.wk.weight",
+      "mtp_layers.0.attention.wv.weight",
+      "mtp_layers.0.attention.wo.weight",
+      "mtp_layers.0.attention_norm.weight",
+      "mtp_layers.0.ffn_norm.weight",
+      "mtp_layers.0.gate.weight",
+      "mtp_layers.0.routed_expert_down_proj.weight",
+      "mtp_layers.0.routed_expert_norm.weight",
+      "mtp_layers.0.routed_expert_up_proj.weight",
+      "mtp_layers.0.shared_experts.w1.weight",
+      "mtp_layers.0.shared_experts.w2.weight",
+      "mtp_layers.0.shortcut_moe_pre_norm.weight",
+  };
+  constexpr const char* kBiasName = "mtp_layers.0.router_biases";
+
+  char pattern[] = "nemo-draft-XXXXXX";
+  assert(mkdtemp(pattern));
+  const fs::path root = pattern;
+  struct Cleanup {
+    fs::path dir;
+    ~Cleanup() { std::error_code ec; fs::remove_all(dir, ec); }
+  } cleanup{root};
+
+  auto build = [&](const std::string& filename, const std::vector<std::string>& names,
+                   const std::function<void(const std::string&, std::vector<uint8_t>&)>& mutate = {}) {
+    std::string header = "{";
+    size_t offset = 0;
+    for (size_t i = 0; i < names.size(); ++i) {
+      if (i) header += ",";
+      const auto& name = names[i];
+      const auto it = schema.find(name);
+      const std::string dtype = it != schema.end() ? it->second.dtype : "BF16";
+      const auto shape = it != schema.end() ? it->second.shape : std::vector<int64_t>{2};
+      const size_t bytes = it != schema.end() ? it->second.Bytes() : 4;
+      header += "\"" + name + "\":{\"dtype\":\"" + dtype + "\",\"shape\":[";
+      for (size_t s = 0; s < shape.size(); ++s) {
+        if (s) header += ",";
+        header += std::to_string(shape[s]);
+      }
+      header += "],\"data_offsets\":[" + std::to_string(offset) + "," + std::to_string(offset + bytes) + "]}";
+      offset += bytes;
+    }
+    header += "}";
+    std::vector<uint8_t> payload(offset, 0);
+    if (mutate) {
+      size_t cur = 0;
+      for (const auto& name : names) {
+        const size_t bytes = schema.contains(name) ? schema.at(name).Bytes() : 4;
+        std::vector<uint8_t> slice(bytes, 0);
+        mutate(name, slice);
+        std::memcpy(payload.data() + cur, slice.data(), bytes);
+        cur += bytes;
+      }
+    }
+    const uint64_t hlen = header.size();
+    const fs::path p = root / filename;
+    std::ofstream out(p, std::ios::binary);
+    out.write(reinterpret_cast<const char*>(&hlen), sizeof(hlen));
+    out.write(header.data(), static_cast<std::streamsize>(header.size()));
+    out.write(reinterpret_cast<const char*>(payload.data()), static_cast<std::streamsize>(payload.size()));
+    assert(out.good());
+    crucible::Sha256 d;
+    d.Update(reinterpret_cast<const uint8_t*>(&hlen), sizeof(hlen));
+    d.Update(reinterpret_cast<const uint8_t*>(header.data()), header.size());
+    d.Update(payload.data(), payload.size());
+    return std::pair{p.string(), d.HexDigest()};
+  };
+
+  // Empty-string option handling.
+  {
+    DraftOverlay empty(false, schema, "", "");
+    assert(!empty.Loaded());
+    assert(empty.Sha256Hex().empty());
+    empty.Finish();
+  }
+  rejects([&] { DraftOverlay(false, schema, "", std::string(64, 'a')); });
+
+  // Valid 17-tensor overlay + empty SHA-256 accepted + exact refusal + SHA mismatch.
+  auto [p17, sha17] = build("ov17.safetensors", bf16_names);
+  {
+    DraftOverlay ok(false, schema, p17, sha17);
+    assert(ok.Loaded());
+    assert(ok.Sha256Hex() == sha17);
+    // Non-sequential / out-of-order read rejected.
+    rejects([&] { ok.Find("mtp_norm.weight", 2, 2); });
+    // Slice overrun rejected.
+    rejects([&] { ok.Find("mtp_norm.weight", schema.at("mtp_norm.weight").Bytes(), 2); });
+    for (const auto& name : bf16_names) {
+      const size_t bytes = schema.at(name).Bytes();
+      assert(ok.Find(name, 0, bytes) != nullptr);
+    }
+    // Repeated read rejected.
+    rejects([&] { ok.Find("mtp_norm.weight", 0, 2); });
+    ok.Finish();
+  }
+  {
+    DraftOverlay ok_nosha(false, schema, p17, "");
+    assert(ok_nosha.Loaded() && ok_nosha.Sha256Hex() == sha17);
+    // Missing one tensor read fails Finish().
+    for (size_t i = 0; i + 1 < bf16_names.size(); ++i) {
+      assert(ok_nosha.Find(bf16_names[i], 0, schema.at(bf16_names[i]).Bytes()) != nullptr);
+    }
+    rejects([&] { ok_nosha.Finish(); });
+  }
+  rejects([&] { DraftOverlay(true, schema, p17, sha17); });
+  rejects([&] { DraftOverlay(false, schema, p17, std::string(64, '0')); });
+  rejects([&] { DraftOverlay(false, schema, p17, "not-hex"); });
+
+  // Valid 18-tensor overlay with FP32 router_biases.
+  auto names18 = bf16_names;
+  names18.push_back(kBiasName);
+  auto [p18, sha18] = build("ov18.safetensors", names18);
+  {
+    DraftOverlay ok18(false, schema, p18, sha18);
+    assert(ok18.Loaded() && ok18.Sha256Hex() == sha18);
+    for (const auto& name : names18) {
+      assert(ok18.Find(name, 0, schema.at(name).Bytes()) != nullptr);
+    }
+    ok18.Finish();
+  }
+
+  // Wrong tensor count: 16 and 19.
+  auto names16 = bf16_names;
+  names16.pop_back();
+  auto [p16, sha16] = build("ov16.safetensors", names16);
+  rejects([&] { DraftOverlay(false, schema, p16, sha16); });
+
+  auto names19 = names18;
+  names19.push_back("mtp_layers.0.attention.indexer.wq_b.weight");
+  auto [p19, sha19] = build("ov19.safetensors", names19);
+  rejects([&] { DraftOverlay(false, schema, p19, sha19); });
+
+  // Unexpected tensor name (17 tensors, last replaced with non-allowed tensor).
+  auto names_bad = bf16_names;
+  names_bad.back() = "mtp_layers.0.attention.indexer.wq_b.weight";
+  auto [pbad, shabad] = build("ov_badname.safetensors", names_bad);
+  rejects([&] { DraftOverlay(false, schema, pbad, shabad); });
+
+  // Non-finite BF16 weight (Inf 0x7f80 and NaN 0x7fc0).
+  for (uint16_t bad_bf16 : {uint16_t{0x7f80}, uint16_t{0x7fc0}}) {
+    auto [pnf, shanf] = build("ov_nf_bf16.safetensors", bf16_names, [&](const std::string& name, std::vector<uint8_t>& slice) {
+      if (name == "mtp_norm.weight") std::memcpy(slice.data(), &bad_bf16, 2);
+    });
+    rejects([&] { DraftOverlay(false, schema, pnf, shanf); });
+  }
+
+  // Non-finite FP32 router bias (Inf and NaN).
+  for (float bad_f32 : {std::numeric_limits<float>::infinity(), std::numeric_limits<float>::quiet_NaN()}) {
+    auto [pnfb, shanfb] = build("ov_nf_bias.safetensors", names18, [&](const std::string& name, std::vector<uint8_t>& slice) {
+      if (name == kBiasName) std::memcpy(slice.data(), &bad_f32, 4);
+    });
+    rejects([&] { DraftOverlay(false, schema, pnfb, shanfb); });
+  }
+}
+
 int main(int argc, char** argv) {
   StreamFixture();
   ScalePacking<false>();
@@ -134,6 +299,7 @@ int main(int argc, char** argv) {
     if (t.resident) resident += Aligned(t.Bytes());
   }
   assert(total == 63283851710ULL && resident == 59944695040ULL);
+  DraftOverlayFixture(schema);
   const std::string good = R"({"x":{"shape":[2],"dtype":"BF16","data_offsets":[0,4]}})";
   const Layout small{{"x", {"BF16", {2}}}};
   assert(ParseNemoHeader(good, small, 4).size() == 1);
