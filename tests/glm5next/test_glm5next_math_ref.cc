@@ -9,6 +9,8 @@
 #include "../../engine/model/glm5next/cpu_ref.h"
 #include "../../engine/model/glm5next/geometry.h"
 #include "../../engine/model/glm5next/projection_policy.h"
+#include "../../engine/model/glm5next/scratch_plan.h"
+#include "dsa_long_cases.h"
 #include "dsa_oracle.h"
 
 #include <algorithm>
@@ -246,6 +248,84 @@ static void TestFp8LatentKvRoundTrip() {
   const double rel_rmse = std::sqrt(mse / na);
   CHECK(cos_sim > 0.999);
   CHECK(rel_rmse < 0.03);
+}
+
+// Model the wave partitions and the ordered emit with scalar scans. DsaOracle
+// ranks individual token IDs by score instead of using radix keys or waves.
+static std::vector<int> SelectWaveTiles(const float* scores, int visible, int max_visible) {
+  const auto shape = DsaPoolShape(max_visible);
+  const int pools = visible / 4, waves = shape.threads / 32;
+  CHECK(waves > 0 && waves <= 32 && pools <= shape.threads * shape.items);
+  std::vector<uint32_t> keys(pools);
+  for (int w = 0; w < waves; ++w) {
+    const auto tile = DsaWaveTile(pools, shape.threads, w);
+    for (int lane = 0; lane < 32; ++lane) {
+      const int count = tile.Count(lane);
+      CHECK(count <= shape.items);
+      for (int i = 0; i < count; ++i) {
+        const int b = tile.begin + lane + 32 * i;
+        keys.at(b) = DsaFloatToOrderKey(scores[b]);
+      }
+    }
+  }
+  DsaRadixCut cut{0, 512};
+  unsigned mask = 0;
+  for (int shift = 24; shift >= 0; shift -= 8) {
+    unsigned hist[256]{};
+    for (unsigned key : keys) if ((key & mask) == cut.key) ++hist[(key >> shift) & 255];
+    unsigned inclusive = 0;
+    for (int bin = 255; bin >= 0; --bin) {
+      inclusive += hist[bin];
+      if (cut.Advance(bin, shift, inclusive, hist[bin])) break;
+    }
+    mask |= 255u << shift;
+  }
+  std::vector<int> ids(2048, -1);
+  unsigned greater = 0, equal = 0;
+  for (int w = 0; w < waves; ++w) {
+    const auto tile = DsaWaveTile(pools, shape.threads, w);
+    unsigned slot = greater + std::min(equal, cut.remaining);
+    for (int b = tile.begin; b < tile.end; ++b) {
+      greater += keys[b] > cut.key;
+      if (keys[b] > cut.key || (keys[b] == cut.key && equal++ < cut.remaining)) {
+        for (int t = 0; t < 4; ++t) ids.at(4 * slot + t) = 4 * b + t;
+        ++slot;
+      }
+    }
+  }
+  CHECK(greater + cut.remaining == 512 && equal >= cut.remaining);
+  for (int t = 4 * pools; t < visible; ++t) ids.push_back(t);
+  return ids;
+}
+
+static void TestLongDsaPrefill() {
+  const auto& g = kGlm5NextFlash;
+  std::mt19937 gen(5103);
+  for (int keys : glm5next_test::kLongDsaLengths) {
+    for (bool fast : {false, true}) {
+      const auto plan = PlanDsaPrefill(g, 2048, 2048, keys, fast);
+      CHECK(plan.batch == 512);
+      CHECK(plan.expand == (fast && keys <= 196608));
+      CHECK(plan.stride == DsaScorePitch((keys + 3) / 4));
+      CHECK(plan.batch * (plan.stride + 2052 + 1) <= 2048u * 3 * g.KdaProjWidth());
+    }
+    for (int pattern = 0; pattern < glm5next_test::kDsaPatterns; ++pattern) {
+      std::vector<float> scores((keys + 3) / 4);
+      for (auto& s : scores) s = glm5next_test::DsaTestScore(gen, pattern);
+      if (keys % 4) scores.back() = INFINITY;
+      for (int visible : {keys - 3, keys}) {
+        const auto expected = glm5next_test::DsaOracle(scores.data(), visible, 4, 2048, true);
+        CHECK(SelectWaveTiles(scores.data(), visible, keys) == expected);
+      }
+    }
+  }
+  CHECK(DsaFloatToOrderKey(NAN) < DsaFloatToOrderKey(-INFINITY));
+  CHECK(DsaPoolShape(262148).threads == 0);
+  CHECK(PlanDsaPrefill(g, 2048, 2048, 196608, true).expand);
+  CHECK(!PlanDsaPrefill(g, 2048, 2048, 196609, true).expand);
+  CHECK(PlanDsaPrefill(g, 1024, 1024, 262144, true).batch == 256);
+  CHECK(PlanDsaPrefill(g, 64, 64, 262144, true).batch == 64);
+  CHECK(PlanDsaPrefill(kGlm5NextTiny, 2048, 2048, 32769, false).batch == 64);
 }
 
 static void TestDsaHistoryAndTail() {
@@ -554,6 +634,7 @@ int main() {
   TestKdaStepEqualsChunkwise();
   TestFp8LatentKvRoundTrip();
   TestDsaHistoryAndTail();
+  TestLongDsaPrefill();
   TestMlaAbsorbedEqualsDecompressedAndDsaIndexer();
   TestMoeRoutingClampedSwiGluSharedAndMtp();
   TestFastExl3LaneStatesBitExact();

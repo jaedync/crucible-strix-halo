@@ -17,6 +17,7 @@
 #include "../../engine/model/glm5next/gpu_moe_kernels.h"
 #include "../../engine/model/glm5next/gpu_vision_kernels.h"
 #include "../../engine/model/glm5next/vision_ref.h"
+#include "dsa_long_cases.h"
 #include "dsa_oracle.h"
 
 #include <hip/hip_runtime.h>
@@ -2980,21 +2981,22 @@ static void TestDsaPoolOrder() {
   constexpr int rows = 17, topk = 2048, kpool = 4;
   constexpr int sel_stride = DsaSelectionStride(topk, kpool);
   std::mt19937 rng(2911);
-  for (int pos : {2039, 2048, 12287, 32768 - rows}) {
+  std::vector<int> starts{2039, 2048, 12287};
+  for (int keys : glm5next_test::kLongDsaLengths) starts.push_back(keys - rows);
+  for (int pos : starts) {
     const int stride = (pos + rows + 3) / 4;
     std::vector<float> scores(size_t(rows) * stride);
     for (int q = 0; q < rows; ++q) {
       for (int b = 0; b < stride; ++b) {
-        const int range = (q % 3 == 0) ? 1 : ((q % 3 == 1) ? 9 : 100000);
-        scores[size_t(q) * stride + b] = float(int(rng() % range) - range / 2);
+        scores[size_t(q) * stride + b] = glm5next_test::DsaTestScore(rng, q);
       }
     }
     DevBuf<float> input(scores);
     DevBuf<int> ref(rows * sel_stride), got(rows * sel_stride), ref_count(rows), got_count(rows);
     hipLaunchKernelGGL(Glm5NextDsaTopKSelectBatchKernel, dim3(rows), dim3(256), 0, nullptr,
                        input.ptr, size_t(stride), rows, pos, kpool, topk, 1, sel_stride, ref.ptr, ref_count.ptr);
-    hipLaunchKernelGGL(Glm5NextDsaSelectPools4Kernel, dim3(rows), dim3(256), 0, nullptr,
-                       input.ptr, size_t(stride), rows, pos, topk, sel_stride, got.ptr, got_count.ptr);
+    LaunchGlm5NextDsaPrefillSelect(input.ptr, stride, rows, pos, kpool, topk, true, sel_stride,
+                                  got.ptr, got_count.ptr, nullptr);
     HIP_CHECK(hipDeviceSynchronize());
     const auto count = ref_count.ToHost();
     const auto got_cnt = got_count.ToHost();
