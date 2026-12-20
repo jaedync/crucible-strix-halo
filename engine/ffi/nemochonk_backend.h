@@ -174,6 +174,11 @@ class NemoSession final : public ffi::SessionBackend {
   NvmeThermalReader& ThermalReaderForTest() noexcept { return thermal_; }
   size_t OffGridCheckpointCountForTest() const noexcept { return off_grid_ckpts_.size(); }
   size_t OffGridCheckpointBytesForTest() const noexcept { return off_grid_used_bytes_; }
+  size_t GdpCheckpointCountForTest() const noexcept { return gdp_store_.size(); }
+  size_t GdpLruSizeForTest() const noexcept { return gdp_lru_.size(); }
+  size_t HostCheckpointBytesForTest() const noexcept {
+    return gdp_store_.size() * size_t(kNemoGdpCheckpointBytes) + off_grid_used_bytes_;
+  }
   void SetHostPressureOverrideForTest(std::optional<HostPressureSample> sample) { pressure_.SetOverrideForTest(sample); }
   void SetHostPressureProbeForTest(std::function<HostPressureSample()> hook) {
     pressure_.SetProbeHookForTest(std::move(hook));
@@ -1088,7 +1093,13 @@ class NemoSession final : public ffi::SessionBackend {
   }
   bool NeedsLowWaterExpand(uint32_t need_pages, uint32_t cold_matched_pages) const noexcept {
     if (!kv_pool_ || !kv_pool_->CanExpandSegment()) return false;
-    const uint64_t avail = ExpandAvailablePages(cold_matched_pages);
+    const bool in_backoff = ElapsedSeconds() < expand_backoff_until_s_;
+    uint64_t avail = kv_pool_->AllocatableFreePages();
+    if (in_backoff) {
+      const uint32_t cold = kv_pool_->Counts().cold_cached_pages;
+      avail += cold >= cold_matched_pages ? cold - cold_matched_pages : 0;
+      return avail < uint64_t(need_pages);
+    }
     const uint32_t low_water = std::max<uint32_t>(1u, kv_pool_->PagesPerSegment() / 4u);
     return avail < uint64_t(need_pages) + uint64_t(low_water);
   }
@@ -1101,6 +1112,8 @@ class NemoSession final : public ffi::SessionBackend {
     model_.FreeKvSegment(*ret);
     pressure_.Invalidate();
     NotePoolBytes();
+    pressure_ceiling_ = false;
+    expand_backoff_until_s_ = -1e9;
     last_shrink_s_ = ElapsedSeconds();
     last_high_usage_s_ = last_shrink_s_;
     return true;
@@ -1143,6 +1156,7 @@ class NemoSession final : public ffi::SessionBackend {
       last_expand_s_ = ElapsedSeconds();
       last_high_usage_s_ = last_expand_s_;
       pressure_ceiling_ = false;
+      expand_backoff_until_s_ = -1e9;
       expanded_any = true;
     }
     return expanded_any;
@@ -1251,10 +1265,54 @@ class NemoSession final : public ffi::SessionBackend {
     // H1: Finalize retiring tail segment as soon as its in-flight spills drain.
     TryFinalizeRetiringSegment();
   }
+  void EraseGdpPayload(uint64_t cid) {
+    gdp_store_.erase(cid);
+    if (auto lit = gdp_lru_pos_.find(cid); lit != gdp_lru_pos_.end()) {
+      gdp_lru_.erase(lit->second);
+      gdp_lru_pos_.erase(lit);
+    }
+  }
+  size_t HostCheckpointBytes() const noexcept {
+    return gdp_store_.size() * size_t(kNemoGdpCheckpointBytes) + off_grid_used_bytes_;
+  }
+  void EvictHostCheckpointsFor(size_t incoming, size_t budget, bool prefer_evict_off_grid) {
+    auto evict_oldest_gdp = [&]() -> bool {
+      if (gdp_lru_.empty()) return false;
+      const uint64_t cid = gdp_lru_.front();
+      gdp_lru_.pop_front();
+      gdp_lru_pos_.erase(cid);
+      gdp_store_.erase(cid);
+      return true;
+    };
+    while (HostCheckpointBytes() + incoming > budget) {
+      const size_t gdp_bytes = gdp_store_.size() * size_t(kNemoGdpCheckpointBytes);
+      if (prefer_evict_off_grid) {
+        if (off_grid_used_bytes_ > budget / 2 && !off_grid_ckpts_.empty()) {
+          off_grid_used_bytes_ -= off_grid_ckpts_.back().charge;
+          off_grid_ckpts_.pop_back();
+        } else if (evict_oldest_gdp()) {
+        } else if (!off_grid_ckpts_.empty()) {
+          off_grid_used_bytes_ -= off_grid_ckpts_.back().charge;
+          off_grid_ckpts_.pop_back();
+        } else {
+          break;
+        }
+      } else {
+        if (gdp_bytes > budget / 2 && evict_oldest_gdp()) {
+        } else if (!off_grid_ckpts_.empty()) {
+          off_grid_used_bytes_ -= off_grid_ckpts_.back().charge;
+          off_grid_ckpts_.pop_back();
+        } else if (evict_oldest_gdp()) {
+        } else {
+          break;
+        }
+      }
+    }
+  }
   void ReclaimEvictedGdpCheckpoints() {
     if (!kv_pool_) return;
     const auto evicted = kv_pool_->DrainEvictedGdpCheckpoints();
-    for (const auto& meta : evicted) gdp_store_.erase(meta.checkpoint_id);
+    for (const auto& meta : evicted) EraseGdpPayload(meta.checkpoint_id);
   }
   size_t PagedCacheBytes() const noexcept {
     if (!kv_pool_) return 0;
@@ -1304,22 +1362,35 @@ class NemoSession final : public ffi::SessionBackend {
       std::vector<uint8_t> gdp_buf;
       if (spill_store_->TryReloadGdpCheckpoint(key, gdp_buf, kNemoGdpCheckpointBytes)) {
         const uint64_t cid = ++next_gdp_ckpt_id_;
-        StoreGdpPayload(cid, std::move(gdp_buf));
-        kv_pool_->AttachGdpCheckpointByKey(key, uint32_t((b + 1) * kKvPageTokens), cid);
+        if (kv_pool_->AttachGdpCheckpointByKey(key, uint32_t((b + 1) * kKvPageTokens), cid)) {
+          StoreGdpPayload(cid, std::move(gdp_buf));
+        }
       }
       parent_hash = blk_h;
       ReclaimEvictedGdpCheckpoints();
     }
   }
   void StoreGdpPayload(uint64_t cid, std::vector<uint8_t> payload) {
-    const size_t cap = std::max<size_t>(4, cache_budget_bytes_ / size_t(kNemoGdpCheckpointBytes));
-    while (gdp_store_.size() >= cap && !gdp_lru_.empty()) {
-      const uint64_t oldest = gdp_lru_.front();
-      gdp_lru_.pop_front();
-      gdp_store_.erase(oldest);
+    EraseGdpPayload(cid);
+    const size_t entry = size_t(kNemoGdpCheckpointBytes);
+    const size_t budget = std::max<size_t>(cache_budget_bytes_, 4 * entry);
+    EvictHostCheckpointsFor(entry, budget, /*prefer_evict_off_grid=*/true);
+    bool pushed = false;
+    try {
+      gdp_lru_.push_back(cid);
+      pushed = true;
+      gdp_lru_pos_[cid] = std::prev(gdp_lru_.end());
+      gdp_store_.emplace(cid, std::move(payload));
+    } catch (...) {
+      gdp_store_.erase(cid);
+      if (auto pit = gdp_lru_pos_.find(cid); pit != gdp_lru_pos_.end()) {
+        gdp_lru_.erase(pit->second);
+        gdp_lru_pos_.erase(pit);
+      } else if (pushed) {
+        gdp_lru_.pop_back();
+      }
+      throw;
     }
-    gdp_store_[cid] = std::move(payload);
-    gdp_lru_.push_back(cid);
   }
   size_t FindPagedMatch(const StateTenant& tenant, std::span<const int> ids,
                         const std::vector<ImageInput>& imgs, const std::vector<ImageSpanDesc>& img_spans,
@@ -1595,14 +1666,15 @@ class NemoSession final : public ffi::SessionBackend {
     if (rem == 0) {
       // Full 64-token boundary: attach O(1) GDP checkpoint directly to the prefix-tree node (zero KV copy!).
       const size_t block_idx = n / kKvPageTokens - 1;
-      if (const auto existing = kv_pool_->GetGdpCheckpoint(s.pool_seq_id, block_idx); existing.has_value() && !refresh) {
-        if (gdp_store_.contains(existing->checkpoint_id)) return;
-      }
+      const auto existing = kv_pool_->GetGdpCheckpoint(s.pool_seq_id, block_idx);
+      if (existing.has_value() && !refresh && gdp_store_.contains(existing->checkpoint_id)) return;
       std::vector<uint8_t> gdp(kNemoGdpCheckpointBytes);
       model_.ExtractGdpCheckpoint(s.index, gdp.data());
       const uint64_t cid = ++next_gdp_ckpt_id_;
-      StoreGdpPayload(cid, std::move(gdp));
-      kv_pool_->AttachGdpCheckpoint(s.pool_seq_id, block_idx, cid);
+      if (kv_pool_->AttachGdpCheckpoint(s.pool_seq_id, block_idx, cid)) {
+        if (existing.has_value()) EraseGdpPayload(existing->checkpoint_id);
+        StoreGdpPayload(cid, std::move(gdp));
+      }
       if (!branch_point) SupersedeOffGridLineage(s.pool_tenant, ids, meta);
       return;
     }
@@ -1626,10 +1698,7 @@ class NemoSession final : public ffi::SessionBackend {
       }
     }
     if (!branch_point) SupersedeOffGridLineage(s.pool_tenant, ids, meta);
-    while (off_grid_used_bytes_ + charge > eff_budget && !off_grid_ckpts_.empty()) {
-      off_grid_used_bytes_ -= off_grid_ckpts_.back().charge;
-      off_grid_ckpts_.pop_back();
-    }
+    EvictHostCheckpointsFor(charge, eff_budget, /*prefer_evict_off_grid=*/false);
     OffGridCheckpoint ckpt;
     ckpt.tenant = s.pool_tenant;
     if (n >= kKvPageTokens) ckpt.last_full_key = kv_pool_->SequenceBlockKey(s.pool_seq_id, n / kKvPageTokens - 1);
@@ -1703,7 +1772,8 @@ class NemoSession final : public ffi::SessionBackend {
   NvmeThermalReader thermal_;
   HostPressureReader pressure_;
   std::unordered_map<uint64_t, std::vector<uint8_t>> gdp_store_;
-  std::deque<uint64_t> gdp_lru_;
+  std::list<uint64_t> gdp_lru_;
+  std::unordered_map<uint64_t, std::list<uint64_t>::iterator> gdp_lru_pos_;
   std::list<OffGridCheckpoint> off_grid_ckpts_;
   size_t off_grid_used_bytes_ = 0;
   uint64_t pruned_at_evictions_ = 0;

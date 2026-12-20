@@ -694,16 +694,27 @@ impl Shared {
 
     /// server/backend.py: _note_event. While the worker waits for the engine, the silence since the last line (or
     /// since the wait began) is a busy gap; a new largest one of 1 s or more is logged.
-    pub fn note_event_at(&self, now: f64) {
+    pub(crate) fn note_event_line_at(&self, now: f64) -> Option<String> {
         let mut w = lock(&self.watch);
+        let mut line = None;
         if w.measure_gaps && w.awaiting {
             let gap = now - w.last_event_at.max(w.awaiting_since);
             if gap >= 1.0 && (gap * 10.0).round() > (w.largest_busy_gap * 10.0).round() {
                 w.largest_busy_gap = gap;
-                eprintln!("watchdog: largest busy engine gap {gap:.1} s");
+                line = Some(match w.in_flight.as_ref().map(|snap| snap.format(now)) {
+                    Some(detail) => format!("watchdog: largest busy engine gap {gap:.1} s ({detail})"),
+                    None => format!("watchdog: largest busy engine gap {gap:.1} s"),
+                });
             }
         }
         w.last_event_at = now;
+        line
+    }
+
+    pub fn note_event_at(&self, now: f64) {
+        if let Some(line) = self.note_event_line_at(now) {
+            eprintln!("{line}");
+        }
     }
 
     /// Format the currently blocked engine command and active slots without taking the scheduler mutex.
@@ -1766,6 +1777,47 @@ mod tests {
         let mut with_env = Environ::new();
         with_env.insert("CRUCIBLE_ROOT".into(), "/custom/root".into());
         assert_eq!(repo_root(&with_env), std::path::PathBuf::from("/custom/root"));
+    }
+
+    #[test]
+    fn note_event_line_at_includes_in_flight_detail_when_present() {
+        let shared = Shared::new(
+            EngineConfig::default(),
+            Arc::new(super::super::clock::SystemClock),
+            Arc::new(super::super::lines::CaptureSink::default()),
+        );
+        {
+            let mut w = lock(&shared.watch);
+            w.measure_gaps = true;
+            w.awaiting = true;
+            w.awaiting_since = 100.0;
+            w.last_event_at = 100.0;
+            w.in_flight = Some(InFlightSnapshot {
+                op: "prefill".into(),
+                started_at: 100.0,
+                active: vec![ActiveSlotDiag {
+                    engine_id: 22,
+                    client_request_id: Some("req-22".into()),
+                    phase: "prefill",
+                    prompt_tokens: 127_072,
+                    prefilled: 97_792,
+                    generated: 0,
+                    slot_context: 1_048_576,
+                    in_cmd: true,
+                }],
+            });
+        }
+        let line = shared.note_event_line_at(149.4).expect("expected busy gap line");
+        assert!(line.starts_with("watchdog: largest busy engine gap 49.4 s ("), "got: {line}");
+        assert!(line.contains("op=prefill"), "got: {line}");
+        assert!(line.contains("id=22*"), "got: {line}");
+        assert!(line.contains("prefilled=97792"), "got: {line}");
+        // Smaller gap does not emit a new line.
+        assert!(shared.note_event_line_at(155.0).is_none());
+        // Larger gap with no in_flight snapshot omits parenthesized detail.
+        lock(&shared.watch).in_flight = None;
+        let plain = shared.note_event_line_at(210.0).expect("expected plain busy gap line");
+        assert_eq!(plain, "watchdog: largest busy engine gap 55.0 s");
     }
 
     #[test]

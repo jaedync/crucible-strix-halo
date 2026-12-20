@@ -269,6 +269,7 @@ static void TestDynamicExpandOomRollbackAndShrinkRelocation() {
   CHECK(mgr.Pool().AllocatedSegments() == segs_before_oom);
   CHECK(mgr.Pool().Counts().Conserved());
   storage.force_oom = false;
+  mgr.AdvanceTimeForTest(std::chrono::seconds(6));
 
   // Expand to 3 segments by admitting seq 2 with distinct 256-token prompt (4 pages -> free=4 < 4+1).
   std::vector<int> p2(256);
@@ -1291,6 +1292,84 @@ static void TestIdleTimerResetsAboveShrinkCap() {
   CHECK(mgr.Pool().AllocatedSegments() == 1u);
 }
 
+static void TestBackoffZeroColdAndSharedCheckpointBudget() {
+  const auto tiny = MakeTinyConfig();
+  // 1) Low-water expand backoff must suppress repeated probes even when cold_cached_pages == 0.
+  {
+    FakePagedStorage storage(tiny, /*pps=*/8, /*init_segs=*/1, /*max_segs=*/4, /*slots=*/4);
+    Glm5NextPagedKvOptions opts;
+    opts.pages_per_segment = 8;  // low_water = 2
+    opts.min_segments = 1;
+    opts.initial_segments = 1;
+    opts.max_segments = 4;
+    opts.max_slots = 4;
+    opts.reserve_bytes = 8ULL << 30;
+    opts.mtp_enabled = false;
+    opts.spill_identity = "glm5next-backoff-zero-cold-v1";
+    Glm5NextPagedKvManager mgr(tiny, storage, opts);
+    int probes = 0;
+    mgr.SetHostPressureProbeForTest([&]() {
+      ++probes;
+      return crucible::nemochonk::HostPressureSample{4ULL << 30, 0.0, true};
+    });
+    std::vector<int> p1(384, 11);  // 6 pages -> free=2, cold=0; 8 >= 6 + 2 -> 0 probes
+    CHECK(mgr.OpenSequence(0, 1, 1, kLocalTenant, p1, {}, 16, "auto", false).admitted);
+    CHECK(mgr.Pool().Counts().cold_cached_pages == 0u);
+    CHECK(probes == 0);
+    std::vector<int> p2(64, 22);  // 1 page; free=2 < 1 + 2 -> 1 probe, enters backoff; leaves free=1
+    CHECK(mgr.OpenSequence(1, 2, 2, kLocalTenant, p2, {}, 16, "auto", false).admitted);
+    CHECK(mgr.Pool().Counts().cold_cached_pages == 0u);
+    const int probes_after_second = probes;
+    CHECK(probes_after_second == 1);
+    std::vector<int> p3(64, 33);  // 1 page; free=1 >= 1, cold=0 -> must NOT re-probe during backoff
+    CHECK(mgr.OpenSequence(2, 3, 3, kLocalTenant, p3, {}, 16, "bypass", false).admitted);
+    CHECK(probes == probes_after_second);
+    mgr.ReleaseSequence(2, 3, false);
+    mgr.AdvanceTimeForTest(std::chrono::seconds(6));
+    std::vector<int> p4(64, 44);
+    CHECK(mgr.OpenSequence(2, 4, 4, kLocalTenant, p4, {}, 16, "bypass", false).admitted);
+    CHECK(probes > probes_after_second);
+    mgr.ReleaseSequence(2, 4, false);
+    mgr.ReleaseSequence(1, 2, false);
+    mgr.ReleaseSequence(0, 1, false);
+  }
+  // 2) Combined KDA + off-grid checkpoint bytes must stay within cache_budget_bytes.
+  {
+    FakePagedStorage storage(tiny, /*pps=*/64, /*init_segs=*/1, /*max_segs=*/2, /*slots=*/2);
+    const auto geom = crucible::glm5next::ComputeGlm5NextPagedKvGeometry(tiny);
+    const size_t budget = 5 * geom.kda_checkpoint_bytes + 4096;
+    Glm5NextPagedKvOptions opts;
+    opts.pages_per_segment = 64;
+    opts.min_segments = 1;
+    opts.initial_segments = 1;
+    opts.max_segments = 2;
+    opts.max_slots = 2;
+    opts.cache_budget_bytes = budget;
+    opts.mtp_enabled = false;
+    opts.spill_identity = "glm5next-shared-budget-v1";
+    Glm5NextPagedKvManager mgr(tiny, storage, opts);
+    for (int i = 0; i < 6; ++i) {
+      std::vector<int> g(64);
+      for (int t = 0; t < 64; ++t) g[t] = 1000 * (i + 1) + t;
+      CHECK(mgr.OpenSequence(0, uint64_t(10 + i), uint64_t(10 + i), kLocalTenant, g, {}, 16, "auto", false).admitted);
+      mgr.MarkWrittenTokens(uint64_t(10 + i), g.size());
+      mgr.CanonicalizeCompletedBlocks(0, uint64_t(10 + i), g.size() / 64);
+      mgr.CaptureCheckpoint(0, uint64_t(10 + i), kLocalTenant, g, {}, true);
+      mgr.ReleaseSequence(0, uint64_t(10 + i), true);
+      std::vector<int> o(70);
+      for (int t = 0; t < 70; ++t) o[t] = 20000 * (i + 1) + t;
+      CHECK(mgr.OpenSequence(0, uint64_t(100 + i), uint64_t(100 + i), kLocalTenant, o, {}, 16, "auto", false).admitted);
+      mgr.MarkWrittenTokens(uint64_t(100 + i), o.size());
+      mgr.CanonicalizeCompletedBlocks(0, uint64_t(100 + i), o.size() / 64);
+      mgr.CaptureCheckpoint(0, uint64_t(100 + i), kLocalTenant, o, {}, true);
+      mgr.ReleaseSequence(0, uint64_t(100 + i), true);
+      CHECK(mgr.HostCheckpointBytesForTest() <= budget);
+    }
+    CHECK(mgr.KdaStoreSizeForTest() >= 1u);
+    CHECK(mgr.OffGridCheckpointCountForTest() >= 1u);
+  }
+}
+
 int main() {
   TestExactFlashByteMath();
   TestDynamicExpandOomRollbackAndShrinkRelocation();
@@ -1302,8 +1381,9 @@ int main() {
   TestDecodeCommitDoesNoThermalSysfsProbes();
   TestExpandBeforeEvictingColdPages();
   TestIdleTimerResetsAboveShrinkCap();
+  TestBackoffZeroColdAndSharedCheckpointBudget();
   if (g_failures == 0) {
-    std::printf("PASS glm5next_unified_kv_test (all 10 suites)\n");
+    std::printf("PASS glm5next_unified_kv_test (all 11 suites)\n");
     return 0;
   }
   std::fprintf(stderr, "FAILED glm5next_unified_kv_test (%d failures)\n", g_failures);

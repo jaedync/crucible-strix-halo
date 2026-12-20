@@ -199,6 +199,10 @@ class Glm5NextPagedKvManager {
   bool PressureCeiling() const noexcept { return pressure_ceiling_; }
   size_t KdaStoreSizeForTest() const noexcept { return kda_store_.size(); }
   size_t KdaLruSizeForTest() const noexcept { return kda_lru_.size(); }
+  size_t OffGridCheckpointCountForTest() const noexcept { return off_grid_ckpts_.size(); }
+  size_t HostCheckpointBytesForTest() const noexcept {
+    return kda_store_.size() * geom_.kda_checkpoint_bytes + off_grid_used_bytes_;
+  }
 
   void SetNvmeTempOverrideForTest(std::optional<double> temp_c) { thermal_.SetOverride(temp_c); }
   crucible::nemochonk::NvmeThermalReader& ThermalReaderForTest() noexcept { return thermal_; }
@@ -524,10 +528,7 @@ class Glm5NextPagedKvManager {
         return;
       }
     }
-    while (off_grid_used_bytes_ + charge > eff_budget && !off_grid_ckpts_.empty()) {
-      off_grid_used_bytes_ -= off_grid_ckpts_.back().charge;
-      off_grid_ckpts_.pop_back();
-    }
+    EvictHostCheckpointsFor(charge, eff_budget, /*prefer_evict_off_grid=*/false);
     OffGridCheckpoint ckpt;
     ckpt.tenant = eff_tenant;
     ckpt.ids.assign(ids.begin(), ids.end());
@@ -852,7 +853,13 @@ class Glm5NextPagedKvManager {
 
   bool NeedsLowWaterExpand(uint32_t need_pages, uint32_t cold_matched_pages) const noexcept {
     if (!kv_pool_->CanExpandSegment()) return false;
-    const uint64_t avail = ExpandAvailablePages(cold_matched_pages);
+    const bool in_backoff = ElapsedSeconds() < expand_backoff_until_s_;
+    uint64_t avail = kv_pool_->AllocatableFreePages();
+    if (in_backoff) {
+      const uint32_t cold = kv_pool_->Counts().cold_cached_pages;
+      avail += cold >= cold_matched_pages ? cold - cold_matched_pages : 0;
+      return avail < uint64_t(need_pages);
+    }
     const uint32_t low_water = std::max<uint32_t>(1u, kv_pool_->PagesPerSegment() / 4u);
     return avail < uint64_t(need_pages) + uint64_t(low_water);
   }
@@ -894,6 +901,7 @@ class Glm5NextPagedKvManager {
       last_expand_s_ = ElapsedSeconds();
       last_high_usage_s_ = last_expand_s_;
       pressure_ceiling_ = false;
+      expand_backoff_until_s_ = -1e9;
       expanded_any = true;
     }
     return expanded_any;
@@ -1179,6 +1187,8 @@ class Glm5NextPagedKvManager {
     storage_.FreeSegment(*ret);
     pressure_.Invalidate();
     NotePoolBytes();
+    pressure_ceiling_ = false;
+    expand_backoff_until_s_ = -1e9;
     last_shrink_s_ = ElapsedSeconds();
     last_high_usage_s_ = last_shrink_s_;
     return true;
@@ -1225,16 +1235,66 @@ class Glm5NextPagedKvManager {
     for (const auto& meta : evicted) EraseKdaPayload(meta.checkpoint_id);
   }
 
-  void StoreKdaPayload(uint64_t cid, std::vector<uint8_t> payload) {
-    const size_t cap = std::max<size_t>(4, cache_budget_bytes_ / std::max<size_t>(1, geom_.kda_checkpoint_bytes));
-    while (kda_store_.size() >= cap && !kda_lru_.empty()) {
-      const uint64_t oldest = kda_lru_.front();
-      EraseKdaPayload(oldest);
+  size_t HostCheckpointBytes() const noexcept {
+    return kda_store_.size() * geom_.kda_checkpoint_bytes + off_grid_used_bytes_;
+  }
+
+  void EvictHostCheckpointsFor(size_t incoming, size_t budget, bool prefer_evict_off_grid) {
+    auto evict_oldest_kda = [&]() -> bool {
+      if (kda_lru_.empty()) return false;
+      const uint64_t cid = kda_lru_.front();
+      kda_lru_.pop_front();
+      kda_lru_pos_.erase(cid);
+      EraseKdaPayload(cid);
+      return true;
+    };
+    while (HostCheckpointBytes() + incoming > budget) {
+      const size_t kda_bytes = kda_store_.size() * geom_.kda_checkpoint_bytes;
+      if (prefer_evict_off_grid) {
+        if (off_grid_used_bytes_ > budget / 2 && !off_grid_ckpts_.empty()) {
+          off_grid_used_bytes_ -= off_grid_ckpts_.back().charge;
+          off_grid_ckpts_.pop_back();
+        } else if (evict_oldest_kda()) {
+        } else if (!off_grid_ckpts_.empty()) {
+          off_grid_used_bytes_ -= off_grid_ckpts_.back().charge;
+          off_grid_ckpts_.pop_back();
+        } else {
+          break;
+        }
+      } else {
+        if (kda_bytes > budget / 2 && evict_oldest_kda()) {
+        } else if (!off_grid_ckpts_.empty()) {
+          off_grid_used_bytes_ -= off_grid_ckpts_.back().charge;
+          off_grid_ckpts_.pop_back();
+        } else if (evict_oldest_kda()) {
+        } else {
+          break;
+        }
+      }
     }
+  }
+
+  void StoreKdaPayload(uint64_t cid, std::vector<uint8_t> payload) {
     EraseKdaPayload(cid);
-    kda_store_[cid] = std::move(payload);
-    kda_lru_.push_back(cid);
-    kda_lru_pos_[cid] = std::prev(kda_lru_.end());
+    const size_t entry = geom_.kda_checkpoint_bytes;
+    const size_t budget = std::max<size_t>(cache_budget_bytes_, 4 * entry);
+    EvictHostCheckpointsFor(entry, budget, /*prefer_evict_off_grid=*/true);
+    bool pushed = false;
+    try {
+      kda_lru_.push_back(cid);
+      pushed = true;
+      kda_lru_pos_[cid] = std::prev(kda_lru_.end());
+      kda_store_.emplace(cid, std::move(payload));
+    } catch (...) {
+      kda_store_.erase(cid);
+      if (auto pit = kda_lru_pos_.find(cid); pit != kda_lru_pos_.end()) {
+        kda_lru_.erase(pit->second);
+        kda_lru_pos_.erase(pit);
+      } else if (pushed) {
+        kda_lru_.pop_back();
+      }
+      throw;
+    }
   }
 
   void ReloadSpilledPrefixPages(const StateTenant& tenant, std::span<const int> tokens,

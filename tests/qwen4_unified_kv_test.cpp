@@ -1674,6 +1674,66 @@ void TestIdleTimerResetsAboveShrinkCap() {
   std::printf("PASS TestIdleTimerResetsAboveShrinkCap\n");
 }
 
+void TestBackoffSuppressesLowWaterProbesWithZeroColdPages() {
+  constexpr size_t kPageBytes = 64 * 128;
+  constexpr size_t kGdnBytes = 256;
+  MockQsaKvSlab slab(kPageBytes, kGdnBytes, 4);
+  QsaKvPoolOptions opts;
+  opts.max_slots = 4;
+  opts.pages_per_segment = 8;  // low_water = 2
+  opts.min_segments = 1;
+  opts.max_segments = 4;
+  opts.reserve_bytes = 8ULL << 30;
+  opts.page_payload_bytes = kPageBytes;
+  opts.recurrent_checkpoint_bytes = kGdnBytes;
+  QsaUnifiedKvController ctrl(slab, opts);
+  int probes = 0;
+  ctrl.SetHostPressureProbeForTest([&]() {
+    ++probes;
+    return nemochonk::HostPressureSample{4ULL << 30, 0.0, true};
+  });
+  CHECK(ctrl.OpenRequest(1, 0, 1, kLocalTenant, MakeTokens(1000, 384), {}, "auto").ok);
+  CHECK(ctrl.Pool().Counts().cold_cached_pages == 0);
+  CHECK(probes == 0);
+  CHECK(ctrl.OpenRequest(2, 1, 2, kLocalTenant, MakeTokens(5000, 64), {}, "auto").ok);
+  CHECK(ctrl.Pool().Counts().cold_cached_pages == 0);
+  const int probes_after_second = probes;
+  CHECK(probes_after_second == 1);
+  CHECK(ctrl.OpenRequest(3, 2, 3, kLocalTenant, MakeTokens(9000, 64), {}, "bypass").ok);
+  CHECK(probes == probes_after_second);
+  ctrl.ReleaseSlot(2, 64, /*keep_in_cache=*/false);
+  ctrl.AdvanceTimeForTest(std::chrono::seconds(6));
+  CHECK(ctrl.OpenRequest(4, 2, 4, kLocalTenant, MakeTokens(13000, 64), {}, "bypass").ok);
+  CHECK(probes > probes_after_second);
+  ctrl.ReleaseSlot(2, 64, /*keep_in_cache=*/false);
+  ctrl.ReleaseSlot(1, 64, /*keep_in_cache=*/false);
+  ctrl.ReleaseSlot(0, 384, /*keep_in_cache=*/false);
+  // H1 regression: successful expansion clears expand_backoff_until_s_ immediately so a multi-segment
+  // request after host-RAM recovery grows without evicting cold cache.
+  {
+    MockQsaKvSlab rslab(kPageBytes, kGdnBytes, 4);
+    QsaUnifiedKvController rctrl(rslab, opts);
+    uint64_t avail_ram = 4ULL << 30;  // Below 8 GiB reserve
+    rctrl.SetHostPressureProbeForTest([&]() { return nemochonk::HostPressureSample{avail_ram, 0.0, true}; });
+    CHECK(rctrl.OpenRequest(10, 0, 10, kLocalTenant, MakeTokens(100, 256), {}, "auto").ok);
+    rctrl.ReleaseSlot(0, 256, /*keep_in_cache=*/true);  // 4 cold pages, 4 free
+    CHECK(rctrl.Pool().Counts().cold_cached_pages == 4);
+    // Trigger ceiling backoff with a 4-page request (free=4 < 4+2 -> ceiling hit, backoff set).
+    CHECK(rctrl.OpenRequest(11, 1, 11, kLocalTenant, MakeTokens(2000, 256), {}, "bypass").ok);
+    CHECK(rctrl.Pool().AllocatedSegments() == 1);
+    // Host RAM recovers immediately (still inside 5s window). Request needing 10 pages must expand 1->2->3
+    // without evicting the 4 cold pages!
+    avail_ram = 64ULL << 30;
+    const uint64_t evicts_before = rctrl.Pool().Stats().cold_evictions;
+    CHECK(rctrl.OpenRequest(12, 2, 12, kLocalTenant, MakeTokens(6000, 640), {}, "bypass").ok);
+    CHECK(rctrl.Pool().AllocatedSegments() >= 3);
+    CHECK(rctrl.Pool().Stats().cold_evictions == evicts_before);
+    rctrl.ReleaseSlot(2, 640, /*keep_in_cache=*/false);
+    rctrl.ReleaseSlot(1, 256, /*keep_in_cache=*/false);
+  }
+  std::printf("PASS TestBackoffSuppressesLowWaterProbesWithZeroColdPages\n");
+}
+
 int main() {
   TestQwen4ExactByteMath();
   TestDynamicExpandShrinkRelocationAndOomRollback();
@@ -1696,6 +1756,7 @@ int main() {
   TestExpandBeforeEvictingColdPages();
   TestIdleTimerResetsAboveShrinkCap();
   TestSsdReloadExpandsBeforeEvicting();
-  std::printf("ALL qwen4_unified_kv_test PASSED (21/21)\n");
+  TestBackoffSuppressesLowWaterProbesWithZeroColdPages();
+  std::printf("ALL qwen4_unified_kv_test PASSED (22/22)\n");
   return 0;
 }
