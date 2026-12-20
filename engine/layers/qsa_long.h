@@ -2,6 +2,7 @@
 #pragma once
 #include "ops.h"
 #include "qsa_top_plan.h"
+#include "qsa_kv_pair.h"
 
 namespace crucible {
 
@@ -572,16 +573,26 @@ constexpr int kQsaPart = 258;  // max, denominator, 256 weighted values
 constexpr size_t QsaScratchFloats(int rows) { return (size_t)rows * kQHeads * kQsaSplits * kQsaPart; }
 static_assert(QsaScratchFloats(1) >= QsaSelectScratchFloats(1));
 
-__device__ __forceinline__ int QsaPosition(QsaArgs a, int r, int t, int ns, int nb) {
-  return ns < 0 ? t : (t < ns*4 ? a.sel[r*kSelBlocks+t/4]*4+(t&3) : nb*4+t-ns*4);
+// A wave resolves one aligned four-token block. The last block can have fewer than four rows.
+template<int Layout, class Store>
+__device__ __forceinline__ void QsaStageKvBlock(const QsaArgs& a, int g, int r, int tile, int count,
+                                               int ns, int nb, Store store) {
+  static_assert(kQsaGqa >= 4 && kQsaSplitTokens % 4 == 0);
+  const int first = __builtin_amdgcn_readfirstlane(threadIdx.x >> 5) * 4;
+  if (first >= count) return;
+  const int pos = QsaKvBlockPosition(a.sel, r, tile + first, ns, nb);
+  const auto pair = QsaResolveKv<Layout>(a.c, pos, g);
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    if (first + i < count) store(first + i, pair.K(i), pair.V(i));
+  }
 }
 
-// Twelve query waves share a tiled fp16 KV load. Staging 16 positions at a
+// The query waves share a tiled fp16 KV load. Staging 16 positions at a
 // time amortizes barriers without rounding Q or softmax probabilities.
 // Split `split` of KV group g for row r; partial is the row span's base.
 __device__ __forceinline__ void QsaGqaSplitBody(const QsaArgs& a, float* partial, int g, int r, int split,
                                                 uint4 (&keys)[16][32], uint4 (&values)[16][32]) {
-  constexpr int kGqaThreads = kQsaGqa * 32;
   const int lane = threadIdx.x&31, h = g*kQsaGqa+threadIdx.x/32;
   const int ns = a.nsel[r], nb = (a.pos0+r+1)/4;
   const int n = ns < 0 ? a.pos0+r+1 : ns*4+(a.pos0+r+1)%4;
@@ -594,12 +605,11 @@ __device__ __forceinline__ void QsaGqaSplitBody(const QsaArgs& a, float* partial
   float m = -INFINITY, l = 0;
   for (int tile = begin; tile < end; tile += 16) {
     const int count = min(16,end-tile);
-    for (int i = threadIdx.x; i < count*32; i += kGqaThreads) {
-      const int p = QsaPosition(a,r,tile+i/32,ns,nb);
-      const size_t local = size_t(g) * 256 + size_t(i % 32) * 8;
-      keys[i/32][i%32] = *reinterpret_cast<const uint4*>(QsaCacheKHalfPosPtr(a.c, p) + local);
-      values[i/32][i%32] = *reinterpret_cast<const uint4*>(QsaCacheVHalfPosPtr(a.c, p) + local);
-    }
+    QsaStageKvBlock<kQsaKvLayoutFp16>(a, g, r, tile, count, ns, nb,
+        [&](int ti, const uint8_t* kp, const uint8_t* vp) {
+      keys[ti][lane] = reinterpret_cast<const uint4*>(kp)[lane];
+      values[ti][lane] = reinterpret_cast<const uint4*>(vp)[lane];
+    });
     __syncthreads();
     for (int t = 0; t < count; ++t) {
       const uint4 kr = keys[t][lane], vr = values[t][lane];
@@ -635,7 +645,6 @@ static_assert(sizeof(QsaQ8Tile) >= 256 * sizeof(float), "QsaAttnTailKernel alias
 
 __device__ __forceinline__ void QsaGqaSplitBodyQ8(const QsaArgs& a, float* partial, int g, int r, int split,
                                                   QsaQ8Tile& tile_mem) {
-  constexpr int kGqaThreads = kQsaGqa * 32;
   const int lane = threadIdx.x & 31, h = g * kQsaGqa + threadIdx.x / 32;
   const int ns = a.nsel[r], nb = (a.pos0 + r + 1) / 4;
   const int n = ns < 0 ? a.pos0 + r + 1 : ns * 4 + (a.pos0 + r + 1) % 4;
@@ -649,18 +658,15 @@ __device__ __forceinline__ void QsaGqaSplitBodyQ8(const QsaArgs& a, float* parti
   float m = -INFINITY, l = 0;
   for (int tile = begin; tile < end; tile += 16) {
     const int count = min(16, end - tile);
-    for (int i = threadIdx.x; i < count * 32; i += kGqaThreads) {
-      const int ti = i >> 5, li = i & 31;
-      const int p = QsaPosition(a, r, tile + ti, ns, nb);
-      const uint8_t* kp = QsaCacheKPosPtr<kQsaQ8PosBytes>(a.c, p) + size_t(g) * kQsaQ8HeadBytes;
-      const uint8_t* vp = QsaCacheVPosPtr<kQsaQ8PosBytes>(a.c, p) + size_t(g) * kQsaQ8HeadBytes;
-      tile_mem.kq[ti][li] = *reinterpret_cast<const uint2*>(kp + li * 8);
-      tile_mem.vq[ti][li] = *reinterpret_cast<const uint2*>(vp + li * 8);
-      if (li == 0) {
+    QsaStageKvBlock<kQsaKvLayoutQ8>(a, g, r, tile, count, ns, nb,
+        [&](int ti, const uint8_t* kp, const uint8_t* vp) {
+      tile_mem.kq[ti][lane] = *reinterpret_cast<const uint2*>(kp + lane * 8);
+      tile_mem.vq[ti][lane] = *reinterpret_cast<const uint2*>(vp + lane * 8);
+      if (lane == 0) {
         *reinterpret_cast<uint4*>(tile_mem.ks[ti]) = *reinterpret_cast<const uint4*>(kp + kHeadDim);
         *reinterpret_cast<uint4*>(tile_mem.vs[ti]) = *reinterpret_cast<const uint4*>(vp + kHeadDim);
       }
-    }
+    });
     __syncthreads();
     for (int t = 0; t < count; ++t) {
       const uint2 kr = tile_mem.kq[t][lane], vr = tile_mem.vq[t][lane];
@@ -715,7 +721,6 @@ static_assert(sizeof(QsaQ8Q4_1Tile) == 6912 && sizeof(QsaQ8Q4_1Tile) >= 256 * si
 template <bool PackedOffset = true>
 __device__ __forceinline__ void QsaGqaSplitBodyQ8Q4_1(const QsaArgs& a, float* partial, int g, int r, int split,
                                                       QsaQ8Q4_1Tile& tile_mem) {
-  constexpr int kGqaThreads = kQsaGqa * 32;
   const int lane = threadIdx.x & 31, h = g * kQsaGqa + threadIdx.x / 32;
   const int ns = a.nsel[r], nb = (a.pos0 + r + 1) / 4;
   const int n = ns < 0 ? a.pos0 + r + 1 : ns * 4 + (a.pos0 + r + 1) % 4;
@@ -729,19 +734,16 @@ __device__ __forceinline__ void QsaGqaSplitBodyQ8Q4_1(const QsaArgs& a, float* p
   float m = -INFINITY, l = 0.f, bias = 0.f;
   for (int tile = begin; tile < end; tile += 16) {
     const int count = min(16, end - tile);
-    for (int i = threadIdx.x; i < count * 32; i += kGqaThreads) {
-      const int ti = i >> 5, li = i & 31;
-      const int p = QsaPosition(a, r, tile + ti, ns, nb);
-      const uint8_t* kp = QsaCacheKPosPtr<kQsaQ8PosBytes>(a.c, p) + size_t(g) * kQsaQ8HeadBytes;
-      const uint8_t* vp = QsaCacheVPosPtr<kQsaQ4_1PosBytes>(a.c, p) + size_t(g) * kQsaQ4_1HeadBytes;
-      tile_mem.kq[ti][li] = *reinterpret_cast<const uint2*>(kp + li * 8);
-      tile_mem.vq[ti][li] = *reinterpret_cast<const uint32_t*>(vp + li * 4);
-      if (li == 0) {
+    QsaStageKvBlock<kQsaKvLayoutQ8Q4_1>(a, g, r, tile, count, ns, nb,
+        [&](int ti, const uint8_t* kp, const uint8_t* vp) {
+      tile_mem.kq[ti][lane] = *reinterpret_cast<const uint2*>(kp + lane * 8);
+      tile_mem.vq[ti][lane] = *reinterpret_cast<const uint32_t*>(vp + lane * 4);
+      if (lane == 0) {
         *reinterpret_cast<uint4*>(tile_mem.ks[ti]) = *reinterpret_cast<const uint4*>(kp + kHeadDim);
         *reinterpret_cast<uint4*>(tile_mem.vs[ti]) = *reinterpret_cast<const uint4*>(vp + kQsaQ4_1ScaleOffset);
         *reinterpret_cast<uint4*>(tile_mem.vm[ti]) = *reinterpret_cast<const uint4*>(vp + kQsaQ4_1MinOffset);
       }
-    }
+    });
     __syncthreads();
     for (int t = 0; t < count; ++t) {
       const uint2 kr = tile_mem.kq[t][lane];
