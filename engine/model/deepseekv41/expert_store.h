@@ -35,6 +35,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
@@ -200,7 +201,8 @@ class Dsv41ExpertStore {
       if (fd_ >= 0) direct_ = true;
       if (fd_ < 0) fd_ = ::open(bin.c_str(), open_flags);
       if (fd_ < 0) {
-        throw std::runtime_error("deepseek_v41 expert_store: cannot open " + bin + ": " + std::strerror(errno));
+        throw std::runtime_error("deepseek_v41 expert_store: cannot open " + bin + ": " +
+                                 std::system_category().message(errno));
       }
       struct stat sb{};
       if (::fstat(fd_, &sb) != 0 || !S_ISREG(sb.st_mode) || sb.st_size <= 0) {
@@ -271,6 +273,10 @@ class Dsv41ExpertStore {
         }
       }
       if (!use_host_arena) {
+        // A failed optional host-arena probe (hipHostMalloc or hipHostGetDevicePointer) leaves a
+        // sticky error in ROCm CLR that successful fallback calls do not clear. Consume it before
+        // the fallback allocation so the next hipGetLastError() check sees a clean state.
+        (void)hipGetLastError();
         HIP_OK(hipMalloc(&arena_, arena_cap));
         arena_dev_ = arena_;
         host_arena_ = false;
@@ -301,7 +307,15 @@ class Dsv41ExpertStore {
           // O_DIRECT needs a 4 KiB-aligned host buffer; register that same allocation for async DMA.
           dst = static_cast<uint8_t*>(std::aligned_alloc(4096, stage_cap));
           pinned = false;
-          if (dst && hipHostRegister(dst, stage_cap, hipHostRegisterDefault) == hipSuccess) pinned = true;
+          if (dst) {
+            if (hipHostRegister(dst, stage_cap, hipHostRegisterDefault) == hipSuccess) {
+              pinned = true;
+            } else {
+              // Pinning is optional for staging; consume the sticky error so later HIP_OK checks
+              // are not aborted by this failed probe.
+              (void)hipGetLastError();
+            }
+          }
         };
         alloc_stage(stage_, stage_pinned_);
         alloc_stage(stage2_, stage2_pinned_);
@@ -652,7 +666,8 @@ class Dsv41ExpertStore {
     const std::string path = settings_.store_dir + "/manifest.tsv";
     const int manifest_fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
     if (manifest_fd < 0) {
-      throw std::runtime_error("deepseek_v41 expert_store: cannot open " + path + ": " + std::strerror(errno));
+      throw std::runtime_error("deepseek_v41 expert_store: cannot open " + path + ": " +
+                               std::system_category().message(errno));
     }
     struct ManifestFd {
       int fd;
@@ -1011,13 +1026,17 @@ class Dsv41ExpertStore {
     if (!direct_) return;
     const int flags = ::fcntl(fd_, F_GETFL);
     if (flags < 0) {
-      throw std::runtime_error(std::string("deepseek_v41 expert_store: cannot read file flags: ") + std::strerror(errno));
+      throw std::runtime_error(std::string("deepseek_v41 expert_store: cannot read file flags: ") +
+                               std::system_category().message(errno));
     }
     if (::fcntl(fd_, F_SETFL, flags & ~O_DIRECT) != 0) {
       throw std::runtime_error(std::string("deepseek_v41 expert_store: cannot switch to buffered I/O: ") +
-                               std::strerror(errno));
+                               std::system_category().message(errno));
     }
     direct_ = false;
+    // Record reads are random, not sequential metadata scans. Without this hint, buffered pread
+    // of multi-MiB records triggers readahead past the record end and wastes NVMe bandwidth.
+    (void)::posix_fadvise(fd_, 0, 0, POSIX_FADV_RANDOM);
   }
 
   enum class RawRead { kOk, kRetryBuffered, kFailed };
@@ -1030,22 +1049,28 @@ class Dsv41ExpertStore {
       if (got < 0 && errno == EINTR) continue;
       if (got < 0 && (errno == EINVAL || errno == EFAULT) && direct_) return RawRead::kRetryBuffered;
       if (got < 0) {
-        err = std::string("deepseek_v41 expert_store: pread failed: ") + std::strerror(errno);
+        const int saved_errno = errno;
+        err = std::string("deepseek_v41 expert_store: pread failed: ") +
+              std::system_category().message(saved_errno);
         return RawRead::kFailed;
       }
       if (got == 0) {
         err = "deepseek_v41 expert_store: unexpected EOF at offset " + std::to_string(off + done);
         return RawRead::kFailed;
       }
-      const size_t before = done;
       done += static_cast<size_t>(got);
       if (direct_ && static_cast<size_t>(got) < want && (static_cast<size_t>(got) % 4096u) != 0) {
         return RawRead::kRetryBuffered;
       }
-      if (!direct_) {
-        (void)::posix_fadvise(fd_, static_cast<off_t>(off + before), static_cast<off_t>(got),
-                              POSIX_FADV_DONTNEED);
-      }
+    }
+    if (!direct_) {
+      // Drop the whole record from the page cache in one 4 KiB-aligned range. Per-chunk advice
+      // can leave an unaligned tail page resident on 128 GiB UMA machines.
+      constexpr uint64_t kPage = 4096ull;
+      const uint64_t aligned_off = off & ~(kPage - 1ull);
+      const uint64_t aligned_end = (off + n + kPage - 1ull) & ~(kPage - 1ull);
+      (void)::posix_fadvise(fd_, static_cast<off_t>(aligned_off),
+                            static_cast<off_t>(aligned_end - aligned_off), POSIX_FADV_DONTNEED);
     }
     return RawRead::kOk;
   }
@@ -1118,6 +1143,12 @@ class Dsv41ExpertStore {
   void RunWorkerJob() noexcept {
     const auto& misses = *job_.misses;
     for (;;) {
+      // Once any worker has reported a fatal error or asked for the buffered retry, remaining
+      // workers skip queued records instead of issuing reads that will be rolled back.
+      if (job_.fatal.load(std::memory_order_relaxed) ||
+          job_.retry_buffered.load(std::memory_order_relaxed)) {
+        return;
+      }
       const size_t i = job_.next.fetch_add(1, std::memory_order_relaxed);
       if (i >= misses.size()) return;
       std::string err;
@@ -1236,7 +1267,9 @@ class Dsv41ExpertStore {
         continue;
       }
       if (got < 0) {
-        throw std::runtime_error(std::string("deepseek_v41 expert_store: pread failed: ") + std::strerror(errno));
+        const int saved_errno = errno;
+        throw std::runtime_error(std::string("deepseek_v41 expert_store: pread failed: ") +
+                                 std::system_category().message(saved_errno));
       }
       if (got == 0) {
         throw std::runtime_error("deepseek_v41 expert_store: unexpected EOF at offset " +
