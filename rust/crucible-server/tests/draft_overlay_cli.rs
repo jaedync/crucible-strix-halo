@@ -104,12 +104,12 @@ fn cli_rejects_missing_file_orphan_sha_bad_hex_and_non_nemochonk_family() {
     fs::create_dir_all(&nemo).unwrap();
     fs::write(
         nemo.join("params.json"),
-        r#"{"dim":3072,"n_layers":72,"vocab_size":131072,"gdp":{"num_householder":3},"moe":{"num_experts":512},"converted":{"PackMxfp4RoutedExperts":true}}"#,
+        r#"{"dim":3072,"n_layers":72,"vocab_size":262144,"gdp":{"num_householder":3},"moe":{"num_experts":512},"converted":{"PackMxfp4RoutedExperts":true}}"#,
     )
     .unwrap();
     fs::write(
         nemo.join("tekken.json"),
-        r#"{"config":{"default_vocab_size":131072},"vocab":[],"special_tokens":[]}"#,
+        r#"{"config":{"default_vocab_size":262144},"vocab":[],"special_tokens":[]}"#,
     )
     .unwrap();
     fs::write(nemo.join("consolidated.safetensors.index.json"), r#"{"weight_map":{}}"#).unwrap();

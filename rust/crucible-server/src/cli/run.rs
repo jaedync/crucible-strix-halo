@@ -277,7 +277,34 @@ fn hy4_start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Family, Ear
         );
     }
     let path_text = |p: PathBuf| normalize_path(&p.to_string_lossy());
-    if super::nemochonk::is_nano(&ckpt) {
+    let is_nemo = super::nemochonk::is_nano(&ckpt);
+    if let Some(overlay_raw) = args.str("draft_overlay") {
+        if !is_nemo {
+            return Err(m.error("--draft-overlay is only supported for NemoChonk checkpoints"));
+        }
+        let overlay = m.expanduser(&overlay_raw).map_err(Flow::Raise)?;
+        if overlay.is_empty() || overlay.len() > 4096 || overlay.chars().any(char::is_control) {
+            return Err(m.error("--draft-overlay must be a valid file path"));
+        }
+        let overlay_fs = m.fs(&overlay);
+        if !overlay_fs.is_file() {
+            return Err(m.error(&format!("--draft-overlay must be an existing file: {}", overlay_fs.display())));
+        }
+        args.set("draft_overlay", Arg::Str(normalize_path(&overlay_fs.to_string_lossy())));
+    }
+    if let Some(sha_raw) = args.str("draft_overlay_sha256") {
+        if !is_nemo {
+            return Err(m.error("--draft-overlay-sha256 is only supported for NemoChonk checkpoints"));
+        }
+        if args.str("draft_overlay").is_none() {
+            return Err(m.error("--draft-overlay-sha256 requires --draft-overlay PATH"));
+        }
+        if sha_raw.len() != 64 || !sha_raw.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(m.error("--draft-overlay-sha256 must be 64 hexadecimal characters"));
+        }
+        args.set("draft_overlay_sha256", Arg::Str(sha_raw.to_ascii_lowercase()));
+    }
+    if is_nemo {
         // Direct crucible-server starts bypass zero_config. Check the final options and current free memory too.
         let meminfo = std::fs::read_to_string("/proc/meminfo").map_err(|e| m.error(&format!("/proc/meminfo: {e}")))?;
         let host = super::nemochonk::host_from_meminfo(&meminfo).map_err(|msg| m.error(&msg))?;
@@ -694,32 +721,6 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
         && m.s.env("CRUCIBLE_ABLATE").is_none_or(|v| v.is_empty())
     {
         return Err(m.error("--ablate-mode requires --ablate PATH (or CRUCIBLE_ABLATE)"));
-    }
-    if let Some(overlay_raw) = args.str("draft_overlay") {
-        if family.model != ModelFamily::NemoChonk {
-            return Err(m.error("--draft-overlay is only supported for NemoChonk checkpoints"));
-        }
-        let overlay = m.expanduser(&overlay_raw).map_err(Flow::Raise)?;
-        if overlay.is_empty() || overlay.len() > 4096 || overlay.chars().any(char::is_control) {
-            return Err(m.error("--draft-overlay must be a valid file path"));
-        }
-        let overlay_fs = m.fs(&overlay);
-        if !overlay_fs.is_file() {
-            return Err(m.error(&format!("--draft-overlay must be an existing file: {}", overlay_fs.display())));
-        }
-        args.set("draft_overlay", Arg::Str(normalize_path(&overlay_fs.to_string_lossy())));
-    }
-    if let Some(sha_raw) = args.str("draft_overlay_sha256") {
-        if family.model != ModelFamily::NemoChonk {
-            return Err(m.error("--draft-overlay-sha256 is only supported for NemoChonk checkpoints"));
-        }
-        if args.str("draft_overlay").is_none() {
-            return Err(m.error("--draft-overlay-sha256 requires --draft-overlay PATH"));
-        }
-        if sha_raw.len() != 64 || !sha_raw.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(m.error("--draft-overlay-sha256 must be 64 hexadecimal characters"));
-        }
-        args.set("draft_overlay_sha256", Arg::Str(sha_raw.to_ascii_lowercase()));
     }
     let conversation_cache_mib = args.int("conversation_cache_mib").unwrap_or(0);
     if let Some(dflash) = args.str("dflash") {
