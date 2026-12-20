@@ -1135,6 +1135,57 @@ void TestCowSameCallDedupClearsCowCopyAndReload() {
   pool.CheckInvariants();
 }
 
+void TestIncrementalColdReload() {
+  KvPagePoolConfig cfg;
+  cfg.total_pages = 3;
+  KvPagePool pool(cfg);
+  const PoolClock clk{1.0, 1, 45.0};
+  const auto ids = MakeTokens(100, 4 * kKvPageTokens);
+  const std::span<const int32_t> tokens(ids);
+  const std::vector<ImageSpanDesc> images = {{80, 96, 280, 280, MakeDigest(7)}};
+  auto block = [&](size_t i) { return tokens.subspan(i * kKvPageTokens, kKvPageTokens); };
+  auto key = [&](size_t i, const BlockDigest& parent) {
+    const auto img = ComputeBlockImageDigest(images, i * kKvPageTokens, kKvPageTokens);
+    return PageKey{kLocalTenant, ComputePrefixBlockHash(kLocalTenant, parent, block(i), img), img};
+  };
+
+  // Resume from a resident prefix, evicting an unrelated leaf to fit the third page.
+  int32_t pid;
+  CHECK(pool.ReloadColdPage(kLocalTenant, block(0), images, clk, pid));
+  const auto plan = pool.PlanPrefix(kLocalTenant, tokens, images);
+  CHECK(plan.matched_nodes.size() == 1);
+  uint32_t parent = plan.matched_nodes.back();
+  const auto second = key(1, plan.matched_hashes.back());
+  const auto third = key(2, second.prefix_block_hash);
+  uint32_t retry = parent;
+  bool already = true;
+  CHECK(!pool.ReloadColdPageAfter(parent, second, block(2), clk, pid));
+  CHECK(parent == retry && pid == kInvalidPageId);
+  CHECK(pool.ReloadColdPageAfter(parent, second, block(1), clk, pid, &already) && !already);
+  const int32_t second_pid = pid;
+  CHECK(pool.ReloadColdPageAfter(retry, second, block(1), clk, pid, &already) && already);
+  CHECK(retry == parent && pid == second_pid);
+  CHECK(pool.ReloadColdPage(MakeTenant(1), block(0), {}, clk, pid));
+  CHECK(pool.ReloadColdPageAfter(parent, third, block(2), clk, pid));
+  CHECK(pool.PlanPrefix(kLocalTenant, tokens, images).matched_nodes.size() == 3);
+  CHECK(pool.PlanPrefix(kLocalTenant, tokens).matched_nodes.size() == 1);
+
+  // The parent is now the only cold leaf. Failed allocation must leave it evictable.
+  const auto fourth = key(3, third.prefix_block_hash);
+  const uint32_t saved = parent;
+  CHECK(!pool.ReloadColdPageAfter(parent, fourth, block(3), clk, pid));
+  CHECK(parent == saved && pool.ColdLeafCount() == 1);
+  pool.CheckInvariants();
+
+  // Recycle the parent's node slot for different tokens under the same tenant.
+  CHECK(pool.EvictOneColdLeaf(clk, false).evicted);
+  CHECK(pool.ReloadColdPage(kLocalTenant, block(3), {}, clk, pid));
+  CHECK(pool.PlanPrefix(kLocalTenant, block(3)).matched_nodes == std::vector<uint32_t>{saved});
+  CHECK(!pool.ReloadColdPageAfter(parent, fourth, block(3), clk, pid));
+  CHECK(pool.Counts().cold_cached_pages == 3);
+  pool.CheckInvariants();
+}
+
 // ============================================================================
 // Suite 12: Deferred canonicalization invariants (M1/M5) and auxiliary GDP budget (H2).
 // ============================================================================
@@ -1498,9 +1549,10 @@ int main() {
   TestReviewRegressionsH1ToH4AndM1M2();
   TestRandomizedStateMachineFuzzer();
   TestCowSameCallDedupClearsCowCopyAndReload();
+  TestIncrementalColdReload();
   TestDeferredCanonicalizationAndAuxiliarySpillBudget();
   TestDynamicSegmentExpandShrinkAndRelocation();
   TestDynamicSegmentRandomizedFuzzer();
-  std::printf("PASS kv_page_pool_test all 14 suites\n");
+  std::printf("PASS kv_page_pool_test all 15 suites\n");
   return 0;
 }

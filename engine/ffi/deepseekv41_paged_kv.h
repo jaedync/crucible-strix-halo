@@ -1406,6 +1406,7 @@ class Dsv41PagedKvManager {
       pinned_cids.push_back(best_full_cid);
     }
     const OffGridCheckpoint* protected_off = (best_off != off_grid_ckpts_.end()) ? &(*best_off) : nullptr;
+    uint32_t parent_node = plan.matched_nodes.empty() ? kInvalidTreeNode : plan.matched_nodes.back();
     BlockDigest parent_hash = plan.matched_hashes.empty() ? BlockDigest{} : plan.matched_hashes.back();
     std::vector<uint8_t> page_buf(geom_.page_payload_bytes);
     const PoolClock clk = CheapClock();
@@ -1423,7 +1424,7 @@ class Dsv41PagedKvManager {
       if (!spill_store_->TryReloadPage(key, page_buf.data(), page_buf.size())) break;
       int32_t pid = kInvalidPageId;
       bool already = false;
-      if (!kv_pool_->ReloadColdPage(tenant, tokens.first((b + 1) * kKvPageTokens), imgs, clk, pid, &already)) break;
+      if (!kv_pool_->ReloadColdPageAfter(parent_node, key, blk, clk, pid, &already)) break;
       if (!already) storage_.RestoreKvPage(pid, page_buf.data());
       std::vector<uint8_t> ckpt_buf;
       if (spill_store_->TryReloadGdpCheckpoint(key, ckpt_buf, StoredCheckpointBytes())) {

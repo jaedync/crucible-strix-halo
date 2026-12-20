@@ -840,6 +840,7 @@ class QsaUnifiedKvController {
     const size_t bound = std::min(tokens.size() - 1, max_safe_match);
     const size_t full_blocks = bound / kKvPageTokens;
     const PrefixPlan plan = kv_pool_->PlanPrefix(tenant, tokens, imgs);
+    uint32_t parent_node = plan.matched_nodes.empty() ? kInvalidTreeNode : plan.matched_nodes.back();
     BlockDigest parent_hash = plan.matched_hashes.empty() ? BlockDigest{} : plan.matched_hashes.back();
     std::vector<uint8_t> page_buf(static_cast<size_t>(opts_.page_payload_bytes));
     const PoolClock clk = NowClock();
@@ -858,7 +859,7 @@ class QsaUnifiedKvController {
       if (!spill_store_->TryReloadPage(key, page_buf.data(), page_buf.size())) break;
       int32_t pid = kInvalidPageId;
       bool already = false;
-      if (!kv_pool_->ReloadColdPage(tenant, tokens.first((b + 1) * kKvPageTokens), imgs, clk, pid, &already)) break;
+      if (!kv_pool_->ReloadColdPageAfter(parent_node, key, blk, clk, pid, &already)) break;
       if (!already) slab_.RestoreKvPage(pid, page_buf.data());
       if (opts_.recurrent_checkpoint_bytes > 0) {
         std::vector<uint8_t> gdn_buf;
