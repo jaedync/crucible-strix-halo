@@ -221,7 +221,17 @@ class Distribution {
       if (weights[i] > 0) { ids_.push_back(ids[i]); probabilities_.push_back(weights[i]); sum += weights[i]; }
     }
     if (!(sum > 0) || !std::isfinite(sum)) throw std::invalid_argument("distribution has no finite positive mass");
-    for (double& p : probabilities_) p /= sum;
+    // A positive weight can round to zero during normalization. Keep the
+    // support exact for constrained draws, including an empty legal subset.
+    size_t kept = 0;
+    for (size_t i = 0; i < probabilities_.size(); ++i) {
+      const double p = probabilities_[i] / sum;
+      if (p == 0) continue;
+      if (kept != i) ids_[kept] = ids_[i];
+      probabilities_[kept++] = p;
+    }
+    ids_.resize(kept);
+    probabilities_.resize(kept);
   }
 
   static Distribution Point(int token) { return Distribution({token}, {1}); }
@@ -413,10 +423,13 @@ inline Distribution FromLogits(std::span<const float> logits, const Options& opt
     throw std::invalid_argument("empty logits or mismatched token mapping");
   if (const std::string error = options.Error(std::numeric_limits<int>::max()); !error.empty())
     throw std::invalid_argument(error);
-  const bool fast_top_k = options.temperature > 0 && options.top_k > 0 && size_t(options.top_k) < logits.size();
-  std::vector<Candidate> candidates = fast_top_k ? TopCandidates(logits, mapping, size_t(options.top_k))
-                                                 : AllCandidates(logits, mapping);
-  return FromCandidates(std::move(candidates), options, fast_top_k);
+  // Any active top-k with nucleus filtering must match the shortlist's rank-ordered sum.
+  const bool use_top_k = options.temperature > 0 && options.top_k > 0 && size_t(options.top_k) < logits.size();
+  const bool rank_order = use_top_k || (options.temperature > 0 && options.top_k > 0 && options.top_p < 1);
+  std::vector<Candidate> candidates = use_top_k ? TopCandidates(logits, mapping, size_t(options.top_k))
+                                                : AllCandidates(logits, mapping);
+  if (rank_order && !use_top_k) std::sort(candidates.begin(), candidates.end(), Higher);
+  return FromCandidates(std::move(candidates), options, rank_order);
 }
 
 // Only a finite top-k lets a strict subset reproduce the host's normalization sum.
@@ -440,9 +453,23 @@ CandidateRows TargetCandidates(Engine& eng, const Options& o, int rows, int firs
 inline Distribution FromShortlist(std::vector<Candidate> candidates, const Options& options) {
   if (const std::string error = options.Error(std::numeric_limits<int>::max()); !error.empty())
     throw std::invalid_argument(error);
-  std::sort(candidates.begin(), candidates.end(), Higher);
-  if (candidates.size() > size_t(options.top_k)) candidates.resize(options.top_k);
-  return FromCandidates(std::move(candidates), options, true);
+  // Match AllCandidates before sorting: NaNs break the comparator's ordering.
+  std::erase_if(candidates, [](const Candidate& item) {
+    if (std::isnan(item.value) || item.value == std::numeric_limits<double>::infinity())
+      throw std::invalid_argument("nonfinite model logits");
+    if (!std::isfinite(item.value)) return true;
+    if (item.token < 0) throw std::invalid_argument("negative token mapping");
+    return false;
+  });
+  const bool rank_order = options.top_k > 0;
+  if (rank_order) {
+    std::sort(candidates.begin(), candidates.end(), Higher);
+    if (candidates.size() > size_t(options.top_k)) candidates.resize(options.top_k);
+  } else {
+    std::sort(candidates.begin(), candidates.end(),
+              [](const Candidate& a, const Candidate& b) { return a.token < b.token; });
+  }
+  return FromCandidates(std::move(candidates), options, rank_order);
 }
 
 inline Distribution Residual(const Distribution& p, const Distribution& q) {

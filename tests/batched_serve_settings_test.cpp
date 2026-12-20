@@ -1,7 +1,34 @@
 #include "../engine/serve/batched_serve_settings.h"
 #include <cassert>
 #include <vector>
+#include <random>
+
+static void GeneratedSettings() {
+  std::mt19937 rng(9223);
+  for (int trial = 0; trial < 2048; ++trial) {
+    const int rows = int(rng() % (crucible::kServeMaxPrefillRows + 2)) - 1;
+    const int reserve = 1024 + int(rng() % (crucible::kServeMaxCacheMib - 1023));
+    const auto r = std::to_string(rows), m = std::to_string(reserve);
+    const std::string_view args[] = {"--host-reserve-mib", m, "--prefill", r, "--streams", "1"};
+    const auto batch = crucible::ParseBatchedServeSettings(args);
+    const auto serial = crucible::ParseServeSettings(std::span(args).first(4));
+    assert(batch.prefill_rows == rows && serial.prefill_rows == rows);
+    assert(batch.host_reserve_mib == reserve && serial.host_reserve_mib == reserve);
+    const auto bad = r + (trial % 2 ? "e0" : ".0");
+    const std::string_view malformed[] = {"--prefill", bad, "--streams", "1"};
+    try {
+      crucible::ParseBatchedServeSettings(malformed);
+      assert(false);
+    } catch (const std::runtime_error&) {}
+    try {
+      crucible::ParseServeSettings(std::span(malformed).first(2));
+      assert(false);
+    } catch (const std::runtime_error&) {}
+  }
+}
+
 int main() {
+  GeneratedSettings();
   using namespace crucible;
   const auto parse=[](std::initializer_list<std::string_view> args) {
     const std::vector<std::string_view> values(args); return ParseBatchedServeSettings(values);

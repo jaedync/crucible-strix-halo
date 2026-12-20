@@ -2,7 +2,43 @@
 #include "../engine/serve/batched_serve_settings.h"
 #include "../engine/runtime/draft_warmup.h"
 #include <cassert>
+#include <random>
+
+static void GeneratedRequests() {
+  std::mt19937_64 rng(70143);
+  for (int trial = 0; trial < 4096; ++trial) {
+    const uint64_t id = rng() | 1, seed = rng();
+    const int token = int(rng() % crucible::kVocab), k = int(rng() % 65);
+    const int eighths = int(rng() % 9);
+    const std::string base = R"("ids":[)" + std::to_string(token) + R"(],"spec":0,"max_tokens":1,"seed":)" +
+        std::to_string(seed) + R"(,"temperature":5e-1,"top_k":)" + std::to_string(k);
+    const std::string patch = R"("output_sampling":{"top_p":)" + std::to_string(eighths * 125) + "e-3}";
+    const std::string fields = trial % 2 ? base + "," + patch : patch + "," + base;
+    const auto open = [&](const std::string& body) {
+      return crucible::ParseBatchCommand(R"({"op":"open","request_id":)" + std::to_string(id) +
+          R"(,"request":{)" + body + "}}", 32);
+    };
+    const auto cmd = open(fields);
+    assert(cmd.request_id == id && cmd.request && cmd.request->ids == std::vector<int>{token});
+    const auto direct = crucible::ParseServeRequest("{" + fields + "}", 32);
+    assert(direct.sampling == cmd.request->sampling && direct.output_sampling == cmd.request->output_sampling);
+    assert(direct.sampling.seed == seed && direct.sampling.temperature == 0.5 && direct.sampling.top_k == k);
+    auto expected = direct.sampling;
+    expected.top_p = eighths / 8.;
+    assert(direct.output_sampling == expected);
+    const char* invalid[] = {R"(,"\u0073eed":1)", R"(,"unknown":0)", R"(,"min_p":1.01)",
+                             R"(,"min_p":01)", R"(,"min_p":1e+)", R"(,"min_p":1e999)",
+                             R"(,"penalty_prompt":2)", R"(,"think_end_id":2147483648)",
+                             R"(,"tool_sampling":{"top_p":1,"top_p":0},"tool_start_id":1,"tool_end_id":2)"};
+    try {
+      open(fields + invalid[rng() % std::size(invalid)]);
+      assert(false);
+    } catch (const std::runtime_error&) {}
+  }
+}
+
 int main() {
+  GeneratedRequests();
   using crucible::ParseBatchCommand;
   const auto open = ParseBatchCommand(R"({"op":"open","request_id":1,"request":{"ids":[1,2],"max_tokens":3,"spec":0}})", 32);
   assert(open.op == "open" && open.request_id == 1 && open.request->spec == 0);

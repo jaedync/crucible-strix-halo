@@ -269,7 +269,46 @@ void FastTopK() {
   try { (void)FromLogits(bad, o, negative); assert(false); } catch (const std::invalid_argument&) {}
 }
 
+static void GeneratedVerification() {
+  std::mt19937_64 rng(7303);
+  for (int trial = 0; trial < 4096; ++trial) {
+    const std::vector<int> ids{0, 1, 2, 3, 4, 5};
+    std::vector<double> target, draft;
+    for (int id : ids) {
+      target.push_back(id == 0 ? 1 : rng() % 9);
+      draft.push_back(id == 1 ? 1 : rng() % 9);
+    }
+    const Distribution p(ids, target), q(ids, draft);
+    double accepted = 0;
+    for (int id : ids) accepted += std::min(p.Probability(id), q.Probability(id));
+    assert(accepted >= 0 && accepted <= 1 + 1e-12);
+    if (accepted < 1 - 1e-12) {
+      const auto residual = Residual(p, q);
+      for (int id : ids) {
+        const double common = std::min(p.Probability(id), q.Probability(id));
+        assert(Close(common + (1 - accepted) * residual.Probability(id), p.Probability(id)));
+      }
+    }
+    const auto seed = rng();
+    Rng actual(seed), replay(seed);
+    const int proposed = q.Ids()[rng() % q.Ids().size()];
+    const auto result = Verify(p, q, proposed, actual);
+    const double acceptance = std::min(1., p.Probability(proposed) / q.Probability(proposed));
+    assert(result.accepted == (replay.Unit() < acceptance));
+    if (result.accepted) assert(result.token == proposed);
+    else assert(p.Probability(result.token) > q.Probability(result.token));
+    assert(Verify(p, p, p.Ids().front(), actual).accepted);
+  }
+}
+
 int main() {
+  GeneratedVerification();
+  // Normalization can round a positive subnormal weight to zero. A legal-only
+  // draw must then report an empty support, not return the zero-mass token.
+  const Distribution tiny({0, 1}, {2., std::numeric_limits<double>::denorm_min()});
+  assert(tiny.Probability(1) == 0);
+  assert(tiny.KeyedSampleWhere(1, 2, [](int id) { return id == 1; }) == -1);
+  assert(tiny.Ids() == std::vector<int>{0});
   FastTopK();
   KeyedLaw();
   Filters();

@@ -262,14 +262,13 @@ inline void ReplaceHeapTop(std::vector<sampling::Candidate>& heap, const samplin
 }
 
 inline std::vector<sampling::Candidate> MaskedTopCandidates(std::span<const float> logits,
-                                                            std::span<const uint32_t> mask, size_t k,
-                                                            bool& more_than_k) {
+                                                            std::span<const uint32_t> mask, size_t k) {
   constexpr float kPInf = std::numeric_limits<float>::infinity();
   const size_t n = logits.size(), nwords = mask.size(), word_limit = std::min(nwords, (n + 31) >> 5);
   std::vector<sampling::Candidate> heap;
   heap.reserve(std::min(k, n));
   float floor = -kPInf;
-  more_than_k = false;
+  bool more_than_k = false;
   size_t id = 0;
   // Phase 1: skip all-zero mask words with a vectorizable nonfinite scan until k + 1 legal finite tokens are seen.
   for (size_t w = 0; w < word_limit && !more_than_k; ++w) {
@@ -303,13 +302,12 @@ inline std::vector<sampling::Candidate> MaskedTopCandidates(std::span<const floa
       if (std::isfinite(v) && w < nwords && ((mask[w] >> (id & 31)) & 1u))
         ReplaceHeapTop(heap, {int(id), v}, floor);
     }
-    std::sort(heap.begin(), heap.end(), sampling::Higher);
-  } else {
-    if (id < n) RequireUpperFinite(logits.subspan(id));
-    // Match AllCandidates ascending token-ID accumulation order when legal_count <= top_k.
-    std::sort(heap.begin(), heap.end(),
-              [](const sampling::Candidate& a, const sampling::Candidate& b) { return a.token < b.token; });
+  } else if (id < n) {
+    RequireUpperFinite(logits.subspan(id));
   }
+  // Any active top_k sums in rank order so MaskedKeyedDraw matches FromLogits and FromShortlist
+  // bit for bit even when legal_count <= top_k.
+  std::sort(heap.begin(), heap.end(), sampling::Higher);
   return heap;
 }
 
@@ -387,14 +385,15 @@ inline int MaskedKeyedDraw(std::span<const float> logits, const sampling::Option
     return best;
   }
   if (options.top_k > 0 && size_t(options.top_k) < logits.size()) {
-    bool more_than_k = false;
-    auto candidates = constraint_detail::MaskedTopCandidates(logits, mask, size_t(options.top_k), more_than_k);
+    auto candidates = constraint_detail::MaskedTopCandidates(logits, mask, size_t(options.top_k));
     if (candidates.empty()) return -1;
-    return sampling::FromCandidates(std::move(candidates), options, more_than_k).KeyedSample(seed, position);
+    return sampling::FromCandidates(std::move(candidates), options, true).KeyedSample(seed, position);
   }
   auto candidates = constraint_detail::MaskedAllCandidates(logits, mask);
   if (candidates.empty()) return -1;
-  return sampling::FromCandidates(std::move(candidates), options, false).KeyedSample(seed, position);
+  const bool rank_order = options.top_k > 0 && options.top_p < 1;
+  if (rank_order) std::sort(candidates.begin(), candidates.end(), sampling::Higher);
+  return sampling::FromCandidates(std::move(candidates), options, rank_order).KeyedSample(seed, position);
 }
 // Commits the returned token. Unarmed (reasoning) or unfiltered draws keep the lazy unmasked fast path; when armed
 // with top_k, top_p or min_p, the grammar mask runs before the filters. When top_k > 0 and every global top-k

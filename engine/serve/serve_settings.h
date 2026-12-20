@@ -76,14 +76,11 @@ inline ServeSettings ParseServeSettings(std::span<const std::string_view> args) 
     else if (key == "--draft-adapt") {
       settings.policy.draft_adapt = ServeNumber<int>(value);
       if (settings.policy.draft_adapt < 0) throw std::runtime_error("draft-adapt must be 0 or 1");
-    } else if (key == "--dflash") {
-      if (value.empty()) throw std::runtime_error("dflash requires a directory path");
-      settings.dflash = std::string(value);
-    } else if (key == "--lora") {
+    } else if (key == "--dflash" || key == "--lora") {
       if (value.empty() || value.size() > 4096 ||
           std::any_of(value.begin(), value.end(), [](char c) { return static_cast<unsigned char>(c) < 0x20 || c == 0x7f; }))
-        throw std::runtime_error("lora requires a directory path");
-      settings.lora = std::string(value);
+        throw std::runtime_error(std::string(key.substr(2)) + " requires a directory path");
+      (key == "--dflash" ? settings.dflash : settings.lora) = value;
     } else throw std::runtime_error("unknown serve option");
   }
   settings.draft_q_set = seen.count("--draft-q") != 0;

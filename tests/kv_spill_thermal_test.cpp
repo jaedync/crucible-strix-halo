@@ -323,13 +323,43 @@ void TestSensorChanges() {
   NvmeThermalReader reader;
   reader.Configure(h.state, h.sys, h.proc);
   std::mt19937 rng(221);
-  for (int step = 0; step < 100; ++step) {
+  crucible::SpillBudgetConfig cfg;
+  cfg.daily_write_cap_bytes = 32;
+  cfg.max_rate_bytes_per_sec = 4;
+  cfg.burst_bytes = 8;
+  crucible::SpillBudget budget(cfg);
+  uint64_t tokens = cfg.burst_bytes, written = 0;
+  double now = 0;
+  for (int step = 0; step < 2048; ++step) {
     const int temperature = 30 + rng() % 65;
     const bool readable = rng() % 3 != 0;
     Write(target / "temp3_input", readable ? std::to_string(1000 * temperature) : "bad");
     Write(other / "temp3_input", std::to_string(rng() % 100000));
-    assert(reader.RefreshNow() == (readable ? temperature : INFINITY));
+    const double measured = reader.RefreshNow();
+    assert(measured == (readable ? temperature : INFINITY));
+    assert(reader.CachedCelsius() == measured);
+    // Quarter-second ticks add one byte of credit. Midnight resets wear but not rate.
+    const uint64_t ticks = step ? rng() % 5 : 0;
+    now += ticks / 4.;
+    tokens = std::min(cfg.burst_bytes, tokens + ticks);
+    if (step % 64 == 0) written = 0;
+    const uint64_t bytes = 1 + rng() % 8;
+    const auto expected = measured >= cfg.max_nvme_temp_c ? SpillDecision::DropThermal :
+        written + bytes > cfg.daily_write_cap_bytes ? SpillDecision::DropWriteCap :
+        bytes > tokens ? SpillDecision::DropRateLimited : SpillDecision::Enqueue;
+    crucible::SpillTicket ticket;
+    assert(budget.TryEnqueue(bytes, now, 1 + step / 64, measured, ticket) == expected);
+    if (expected == SpillDecision::Enqueue) {
+      const bool success = rng() % 4 != 0;
+      tokens -= bytes;
+      if (success) written += bytes;
+      assert(budget.Complete(ticket, success));
+    }
+    assert(budget.AvailableTokens() == tokens && budget.DayWrittenBytes() == written);
+    assert(!ticket.active && budget.PendingBytes() == 0);
   }
+  const auto& stats = budget.Stats();
+  assert(stats.completed && stats.failed && stats.drop_thermal && stats.drop_write_cap && stats.drop_rate_limited);
 }
 
 void TestSingleSensorBackingDrive() {

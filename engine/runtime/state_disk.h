@@ -535,7 +535,7 @@ class StateDisk {
         refused = "present";
       } else if (queued_names_.contains(meta.name)) {
         refused = "queued";
-      } else if (day_written_ + queued_file_bytes_ + FileEstimate(meta) > options_.write_per_day) {
+      } else if (FileEstimate(meta) > DailyRoomLocked()) {
         ++stats_.refused_daily;
         refused = "daily";
       } else if (!flush && held > room) {
@@ -793,7 +793,9 @@ class StateDisk {
   bool OverDailyBudget(size_t payload) {
     std::lock_guard lock(mutex_);
     RollDay();
-    return day_written_ + queued_file_bytes_ + StateRoundUp(payload) + kStateAlign > options_.write_per_day;
+    const uint64_t room = DailyRoomLocked();
+    // Round the available space down so even a maximum payload cannot wrap.
+    return room < kStateAlign || payload > room - room % kStateAlign - kStateAlign;
   }
   // A spill of `payload` bytes would be refused as `busy` (the caller can skip the device copy of a direct spill).
   bool QueueFull(uint64_t payload) const { std::lock_guard lock(mutex_); return QueueFullLocked(payload); }
@@ -814,7 +816,7 @@ class StateDisk {
   // `leaving`: waiting bytes that leave the queue before this state joins it (DropSupersededLocked).
   bool QueueFullLocked(uint64_t payload, uint64_t leaving = 0) const {
     const uint64_t waiting = queued_bytes_ - writing_bytes_ - leaving;
-    return waiting && waiting + payload > options_.queue_bytes;
+    return waiting && (waiting > options_.queue_bytes || payload > options_.queue_bytes - waiting);
   }
   struct Job {
     StateMeta meta;
@@ -937,6 +939,12 @@ class StateDisk {
   }
   // A queued job's estimate (StateMeta::file_bytes holds it until the write).
   static uint64_t FileEstimate(const StateMeta& meta) { return meta.file_bytes; }
+  // An existing ledger can exceed a reduced daily limit. Subtract only available bytes.
+  uint64_t DailyRoomLocked() const {
+    if (day_written_ >= options_.write_per_day) return 0;
+    const uint64_t left = options_.write_per_day - day_written_;
+    return queued_file_bytes_ >= left ? 0 : left - queued_file_bytes_;
+  }
   // Holds mutex_. A new local day starts the day's totals at zero.
   void RollDay() {
     const std::string today = options_.today();
@@ -1785,14 +1793,24 @@ class StateDisk {
         }
       }
     }
-    // Step 4: the checks that can refuse run before eviction, so a refused write evicts nothing. Other engines on this
-    // root write to the same ledger: read it, so their writes count against the budget.
+    // Serialize admission through the last charge across identities. The ledger's
+    // own lock protects individual updates, not the interval between them.
+    StateFd admission(::open(options_.root.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
+    if (!admission.Valid()) return "result=refused reason=" + StateIoReason(errno);
+    while (::flock(admission.Get(), LOCK_EX | LOCK_NB) != 0) {
+      if (errno == EINTR) continue;
+      if (errno != EWOULDBLOCK) return "result=refused reason=" + StateIoReason(errno);
+      // A stopped engine must not wait for another engine's disk I/O.
+      constexpr auto retry = std::chrono::milliseconds(20);
+      std::unique_lock lock(mutex_);
+      if (work_.wait_for(lock, retry, [this] { return stop_; })) return "result=refused reason=stopped";
+    }
     const uint64_t shared = LedgerAdd(0);
     {
       std::lock_guard lock(mutex_);
       RollDay();
       day_written_ = std::max(day_written_, shared);
-      if (day_written_ + write_bytes > options_.write_per_day) {
+      if (day_written_ > options_.write_per_day || write_bytes > options_.write_per_day - day_written_) {
         ++stats_.refused_daily;
         return "result=refused reason=daily";
       }

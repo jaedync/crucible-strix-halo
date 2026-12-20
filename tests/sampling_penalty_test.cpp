@@ -281,7 +281,47 @@ static void PackedGreedyPenalties() {
   assert(!PenaltiesKeepWinner(Penalties(1.5, 0, 0), history, 5));
 }
 
+// Recompute from the committed sequence after every speculative add or rollback.
+static void GeneratedHistories() {
+  std::mt19937 rng(14391);
+  constexpr int vocab = 11;
+  for (int trial = 0; trial < 2048; ++trial) {
+    std::vector<int> ids(rng() % 16);
+    for (int& id : ids) id = int(rng() % vocab);
+    const size_t prompt = rng() % (ids.size() + 1);
+    PenaltyHistory history(ids, prompt, vocab);
+    const double reps[] = {0.01, 0.5, 1., 2.};
+    const auto opts = Penalties(reps[rng() % 4], int(rng() % 5) - 2, int(rng() % 5) - 2);
+    for (int step = 0; step < 12; ++step) {
+      std::vector<float> row(vocab);
+      for (float& value : row) value = float(int(rng() % 129) - 64) / 8;
+      auto expected = row;
+      const auto output = ids.begin() + prompt;
+      for (int id = 0; id < vocab; ++id) {
+        const int n = int(std::count(output, ids.end(), id));
+        const bool seen = std::find(ids.begin(), output, id) != output;
+        assert(history.Count(id) == n && history.InPrompt(id) == seen);
+        float& x = expected[id];
+        const float r = float(opts.repetition_penalty);
+        if (seen || n) x = x > 0 ? x / r : x * r;
+        if (n) x = x - float(opts.frequency_penalty) * n - float(opts.presence_penalty);
+      }
+      assert(Draw(row, opts, history, step) == std::max_element(expected.begin(), expected.end()) - expected.begin());
+      history.Apply(row, opts);
+      assert(row == expected);
+      if (ids.size() > prompt && rng() % 2) {
+        history.Remove(ids.back());
+        ids.pop_back();
+      } else {
+        ids.push_back(int(rng() % vocab));
+        history.Add(ids.back());
+      }
+    }
+  }
+}
+
 int main() {
+  GeneratedHistories();
   PackedGreedyPenalties();
   HandComputed();
   Ranges();
