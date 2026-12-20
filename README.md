@@ -18,7 +18,7 @@ A native C++/HIP and Rust inference engine for AMD Strix Halo (`gfx1151`), servi
 
 <!-- results:start clone -->
 ```sh
-git clone --branch v0.51.1 https://github.com/jaedync/crucible-strix-halo.git
+git clone --branch v0.51.2 https://github.com/jaedync/crucible-strix-halo.git
 cd crucible-strix-halo
 ./crucible setup
 ```
