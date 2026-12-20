@@ -182,7 +182,7 @@ mod tests {
         #[test]
         fn advertised_modes_round_trip_opaque_roots(root in "[水a-z-]{1,12}", mask in 0u8..8) {
             let alias = format!("{root}-canon");
-            let options = opts_with_aliases("primary", &[&root, &alias]);
+            let options = opts_with_aliases("primary0", &[&root, &alias]);
             let modes: Vec<_> = Modifiers::advertised(mask & 4 != 0, mask & 2 != 0, mask & 1 != 0).collect();
             prop_assert_eq!(modes.len(), 1 << mask.count_ones());
             for mode in modes {
