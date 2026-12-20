@@ -89,6 +89,7 @@ std::vector<Transcript> Generate(EngineBackend& engine,SessionBackend& session,i
       r.phases.in_thinking=true;
       r.phases.think_end_id=35;
       r.phases.think_moe_top_k=widths[policy];
+      r.phases.think_moe_alpha_norm=policy==2;
     }
     r.min_p=r.temperature ? 0.005 : 0;
     session.Open(id,r);
@@ -117,8 +118,9 @@ int main(int argc,char** argv) {
       auto session=engine->CreateSession(config);
       if (width==1) {
         for (int t=0;t<3;++t) routed[t]=Generate(*engine,*session,1,t,0,0,Routing::Mixed).front();
-      } else if (width==4) {
+      } else {
         for (auto mode:{Routing::Widest,Routing::Mixed}) {
+          if (width>4 && mode==Routing::Widest) continue;  // Four eight-row windows fill the batch.
           const auto runs=Generate(*engine,*session,width,0,mode==Routing::Mixed ? 3 : 0,7,mode);
           for (int i=0;i<width;++i) {
             const auto& run=runs[i];
@@ -126,7 +128,7 @@ int main(int argc,char** argv) {
             Check(run.ids==reference.ids && run.hashes==reference.hashes,"routed lookup differs from serial AR");
             if (mode==Routing::Widest) Check(run.peak==7 && run.accepted>0,"missing full-width routed lookup");
           }
-          std::printf("PASS slots=4 routed=%s lookup=7 full_rows=%d\n",
+          std::printf("PASS slots=%d routed=%s lookup=7 full_rows=%d\n",width,
                       mode==Routing::Widest ? "k32" : "mixed",width*kLength);
         }
       }
