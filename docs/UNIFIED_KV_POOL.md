@@ -128,6 +128,12 @@ Each accepted batch flushes to disk before shutdown completes.
 3. **Queue limits**: eviction and write-through share `max_pending_pages` and `max_pending_bytes`. Checkpoints have a separate 256 MiB allowance (512 MiB for Qwen4 and Flash-Next). Both queues use the same temperature, wear and rate limits.
 4. **Instantaneous MB/s token bucket**: refills at `max_rate_bytes_per_sec` up to `burst_bytes`. When tokens are below `page_bytes`, returns `SpillDecision::DropRateLimited`.
 
+At startup, the pool resolves the storage behind `--state-dir`.
+
+- For local NVMe storage, the pool uses the highest Sensor 2 temperature across the backing controllers. A missing or unreadable sensor stops spills.
+- For confirmed non-NVMe storage, including NFS and tmpfs, the pool skips polling. The status reports a nominal `40.0 C`.
+- For an unknown destination, the pool keeps the host-wide scan. This includes containers that hide the block topology and ZFS pools that `zpool list` cannot enumerate.
+
 In `GET /v1/crucible/kv-pool`, `spill.pages_dropped_total` counts rejected reservations, including checkpoint writes and retries.
 It equals the sum of `dropped_thermal`, `dropped_write_cap`, `dropped_queue_full` and `dropped_rate_limited`.
 Each pool logs cumulative counts to stderr on a rejection, at most once every 30 seconds.

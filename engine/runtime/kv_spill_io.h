@@ -5,6 +5,7 @@
 
 #include "batch_admission.h"
 #include "kv_page_pool.h"
+#include "kv_spill_storage.h"
 #include "sha256.h"
 #include "state_private_dir.h"
 
@@ -281,9 +282,8 @@ class HostPressureReader {
   std::thread gpu_sampler_;
 };
 
-// NVMe temperature for the spill thermal gate: the maximum across all NVMe hwmon devices,
-// preferring Sensor 2 per device. It fails closed (+inf -> DropThermal) if hwmon enumeration fails
-// or an NVMe Sensor 2 is unreadable, and returns a nominal 40.0 C if the host has no NVMe hwmon.
+// The hottest Sensor 2 on the spill path governs writes. Unknown topology and unconfigured
+// readers retain the host scan; confirmed non-NVMe storage needs no SMART commands.
 //
 // Readers never touch sysfs. A temp*_input read on an NVMe hwmon device issues a SMART admin
 // command to the drive and can block for milliseconds. When each decode step probed it on the GPU
@@ -295,6 +295,22 @@ class NvmeThermalReader {
   NvmeThermalReader(const NvmeThermalReader&) = delete;
   NvmeThermalReader& operator=(const NvmeThermalReader&) = delete;
   ~NvmeThermalReader() { StopSampler(); }
+
+  // Startup only, serialized with StartSampler and StopSampler. A nominal value has no expiry.
+  void Configure(const std::filesystem::path& state_dir, const std::filesystem::path& sys = "/sys",
+                 const std::filesystem::path& proc = "/proc",
+                 spill_storage::Resolver::DeviceCount count = spill_storage::BtrfsDeviceCount) {
+    StopSampler();
+    std::lock_guard<std::mutex> lock(probe_mu_);
+    target_ = spill_storage::Resolver(sys, proc, spill_storage::ListZpool, count).Resolve(state_dir);
+    hwmon_root_ = sys / "class/hwmon";
+    layout_.reset();
+    max_devices_seen_ = 0;
+    published_c_.store(GateApplicable() ? std::numeric_limits<double>::infinity() : 40.0, std::memory_order_relaxed);
+    published_at_ns_.store(0, std::memory_order_release);
+  }
+
+  bool SamplerRunningForTest() const { return sampler_.joinable(); }
 
   // The last published reading, or the override. Safe on any thread; does no I/O. A reading older
   // than the maximum age (a stalled sampler, a sysfs read that hangs) reads as +inf: fail closed.
@@ -318,7 +334,12 @@ class NvmeThermalReader {
   // Publishes a first reading synchronously, then refreshes it on a background thread.
   void StartSampler() {
     if (sampler_.joinable()) return;
-    RefreshNow();
+    sampler_requested_ = true;
+    {
+      std::lock_guard<std::mutex> lock(probe_mu_);
+      if (!GateApplicable()) return;
+      RefreshLocked();
+    }
     {
       std::lock_guard<std::mutex> lock(stop_mu_);
       stop_ = false;
@@ -327,6 +348,7 @@ class NvmeThermalReader {
   }
 
   void StopSampler() {
+    sampler_requested_ = false;
     {
       std::lock_guard<std::mutex> lock(stop_mu_);
       stop_ = true;
@@ -341,10 +363,15 @@ class NvmeThermalReader {
   }
 
   void SetHwmonRootForTest(std::filesystem::path root) {
-    std::lock_guard<std::mutex> lock(probe_mu_);
-    hwmon_root_ = std::move(root);
-    layout_.reset();
-    max_devices_seen_ = 0;
+    {
+      std::lock_guard<std::mutex> lock(probe_mu_);
+      // A standalone fixture replaces the host topology, including a test directory on tmpfs.
+      target_.reset();
+      hwmon_root_ = std::move(root);
+      layout_.reset();
+      max_devices_seen_ = 0;
+    }
+    if (sampler_requested_) StartSampler();
   }
 
   void SetMaxReadingAgeForTest(std::chrono::milliseconds age) {
@@ -368,11 +395,16 @@ class NvmeThermalReader {
   }
 
  private:
+  bool GateApplicable() const { return !target_ || !target_->empty(); }
+
   struct Sensor {
     std::filesystem::path input;
     bool sensor2 = false;
+    std::filesystem::path label;
   };
   struct Device {
+    std::filesystem::path hwmon;
+    std::string controller;
     std::vector<Sensor> sensors;
     bool has_sensor2_label = false;
     bool sensor2_input_missing = false;
@@ -389,13 +421,13 @@ class NvmeThermalReader {
   }
 
   // Scans the hwmon root once: name files, labels and which temp*_input files exist.
-  static Layout ResolveLayout(const std::filesystem::path& root) {
+  static Layout ResolveLayout(const std::filesystem::path& root, const spill_storage::Target& target = std::nullopt) {
     namespace fs = std::filesystem;
     ++ThreadProbes();
     Layout layout;
     std::error_code root_ec;
     if (!fs::exists(root, root_ec)) {
-      layout.failed = static_cast<bool>(root_ec);
+      layout.failed = target.has_value() || static_cast<bool>(root_ec);
       return layout;
     }
     std::error_code dir_ec;
@@ -404,17 +436,30 @@ class NvmeThermalReader {
       layout.failed = true;
       return layout;
     }
+    spill_storage::Controllers found;
     const fs::directory_iterator end;
     for (; it != end; it.increment(dir_ec)) {
       if (dir_ec) break;
       const auto name = ReadSmallFile(it->path() / "name");
       if (!name || *name != "nvme") continue;
-      layout.found_nvme = true;
       Device dev;
+      auto hwmon = it->path();
+      if (target) {
+        // Pin the physical path: a new drive may reuse a class/hwmon index after hotplug.
+        std::error_code ec;
+        hwmon = fs::canonical(hwmon, ec);
+        if (ec) continue;
+        dev.hwmon = hwmon;
+        dev.controller = spill_storage::ControllerAt(hwmon / "device");
+        if (!target->contains(dev.controller)) continue;
+        found.insert(dev.controller);
+      }
+      layout.found_nvme = true;
       for (int idx = 1; idx <= 16; ++idx) {
-        const fs::path input_path = it->path() / ("temp" + std::to_string(idx) + "_input");
-        const auto label = ReadSmallFile(it->path() / ("temp" + std::to_string(idx) + "_label"));
-        const bool is_sensor2 = label && (*label == "Sensor 2" || *label == "sensor 2");
+        const fs::path input_path = hwmon / ("temp" + std::to_string(idx) + "_input");
+        const fs::path label = hwmon / ("temp" + std::to_string(idx) + "_label");
+        const bool is_sensor2 = IsSensor2(label);
+        if (target && !is_sensor2) continue;
         if (is_sensor2) dev.has_sensor2_label = true;
         std::error_code file_ec;
         const bool exists = fs::exists(input_path, file_ec);
@@ -422,15 +467,15 @@ class NvmeThermalReader {
           if (is_sensor2) dev.sensor2_input_missing = true;
           continue;
         }
-        dev.sensors.push_back(Sensor{input_path, is_sensor2});
+        dev.sensors.push_back(Sensor{input_path, is_sensor2, label});
       }
       layout.devices.push_back(std::move(dev));
     }
-    if (dir_ec) layout.failed = true;
+    if (dir_ec || (target && found != *target)) layout.failed = true;
     return layout;
   }
 
-  // Reads only the resolved temp*_input files.
+  // A driver rebind can change the controller or channel behind a cached path.
   static double ReadLayout(const Layout& layout) {
     constexpr double kFailClosed = std::numeric_limits<double>::infinity();
     ++ThreadProbes();
@@ -439,11 +484,14 @@ class NvmeThermalReader {
     double host_max = -std::numeric_limits<double>::infinity();
     for (const Device& dev : layout.devices) {
       if (dev.sensor2_input_missing) return kFailClosed;
+      if (!dev.controller.empty() && spill_storage::ControllerAt(dev.hwmon / "device") != dev.controller)
+        return kFailClosed;
       bool read_any = false;
       bool sensor2_ok = false;
       double sensor2_max = -std::numeric_limits<double>::infinity();
       double fallback_max = -std::numeric_limits<double>::infinity();
       for (const Sensor& s : dev.sensors) {
+        if (!dev.controller.empty() && !IsSensor2(s.label)) return kFailClosed;
         const auto temp_c = ReadMilliCelsius(s.input);
         if (!temp_c) {
           if (s.sensor2) return kFailClosed;
@@ -468,6 +516,11 @@ class NvmeThermalReader {
     return host_max;
   }
 
+  static bool IsSensor2(const std::filesystem::path& path) {
+    const auto label = ReadSmallFile(path);
+    return label && (*label == "Sensor 2" || *label == "sensor 2");
+  }
+
   static std::optional<double> ReadMilliCelsius(const std::filesystem::path& p) {
     const auto raw = ReadSmallFile(p);
     if (!raw || raw->empty()) return std::nullopt;
@@ -482,13 +535,14 @@ class NvmeThermalReader {
   }
 
   double RefreshLocked() {
+    if (!GateApplicable()) return 40.0;
     // A failed read can mean the device set changed (hotplug, driver rebind), so resolve again.
     // Without an NVMe device every sample retries discovery, so a drive that appears or comes
     // back is read on the next sample. The periodic re-resolve catches other layout changes.
     const auto now = std::chrono::steady_clock::now();
     if (!layout_.has_value() || !layout_->found_nvme || !std::isfinite(published_c_.load(std::memory_order_relaxed)) ||
         now - resolved_at_ >= std::chrono::seconds(60)) {
-      layout_ = ResolveLayout(hwmon_root_);
+      layout_ = ResolveLayout(hwmon_root_, target_);
       resolved_at_ = now;
     }
     double temp_c = ReadLayout(*layout_);
@@ -533,7 +587,8 @@ class NvmeThermalReader {
     return Trim(std::move(line));
   }
 
-  std::mutex probe_mu_;  // guards hwmon_root_, layout_, resolved_at_
+  std::mutex probe_mu_;  // guards target_, hwmon_root_, layout_, resolved_at_
+  spill_storage::Target target_;
   std::filesystem::path hwmon_root_ = "/sys/class/hwmon";
   std::optional<Layout> layout_;
   std::chrono::steady_clock::time_point resolved_at_{};
@@ -551,6 +606,7 @@ class NvmeThermalReader {
   std::condition_variable stop_cv_;
   bool stop_ = false;
   std::chrono::milliseconds period_{500};
+  bool sampler_requested_ = false;
   std::thread sampler_;
 };
 
@@ -620,6 +676,11 @@ class KvPageSpillStore {
       out.push_back(kHex[id[i] & 0x0f]);
     }
     return out;
+  }
+
+  // A nested bind mount can put the page files on a different device from --state-dir.
+  std::filesystem::path PageDirectory() const {
+    return std::filesystem::path(cfg_.state_dir) / "kv_pages_v1" / IdentityDirName(cfg_.runtime_identity);
   }
 
   std::string PageFileStem(const PageKey& key) const {

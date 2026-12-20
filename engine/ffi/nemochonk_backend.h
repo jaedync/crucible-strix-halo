@@ -151,7 +151,7 @@ class NemoSession final : public ffi::SessionBackend {
         scfg.page_payload_bytes = kNemoPagePayloadBytes;
         scfg.runtime_identity = KvPageSpillStore::ComputeRuntimeIdentity(model_.SpillIdentityKey(draft_));
         spill_store_ = std::make_unique<KvPageSpillStore>(std::move(scfg));
-        // The decode path reads the temperature from an atomic; this thread does the sysfs probes.
+        thermal_.Configure(spill_store_->PageDirectory());
         thermal_.StartSampler();
         const PoolClock init_clk = NowClock();
         kv_pool_->RestoreDailyWrittenBytes(init_clk.day_id, spill_store_->ReadDailyLedger(init_clk.day_id));

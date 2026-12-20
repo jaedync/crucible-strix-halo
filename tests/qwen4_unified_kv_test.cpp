@@ -387,7 +387,13 @@ void TestThermalSafeSsdSpillAndReload() {
 
   {
     QsaUnifiedKvController ctrl(slab, opts);
-    ctrl.SetNvmeTempOverrideForTest(48.0);
+    auto& thermal = ctrl.ThermalReaderForTest();
+    fs::create_directories(tmp_dir / "proc/self");
+    std::ofstream(tmp_dir / "proc/self/mountinfo") << "1 0 0:42 / / rw - nfs4 server:/state rw\n";
+    thermal.Configure(tmp_dir, tmp_dir / "sys", tmp_dir / "proc");
+    thermal.StartSampler();
+    CHECK(!thermal.SamplerRunningForTest());
+    CHECK(ctrl.KvPoolStatusJson().find(R"("spill":{"enabled":true,"state":"idle","nvme_temp_c":40.0)") != std::string::npos);
     const auto prompt = MakeTokens(300, 128);  // 2 full pages.
     auto o1 = ctrl.OpenRequest(1, 0, 1, kLocalTenant, prompt, {}, "auto");
     CHECK(o1.ok);
@@ -408,6 +414,7 @@ void TestThermalSafeSsdSpillAndReload() {
     ctrl.FlushSpills();
     CHECK(ctrl.Pool().Counts().cold_cached_pages == 0);
     CHECK(ctrl.Pool().Stats().spills_completed == 2);
+    CHECK(ctrl.KvPoolStatusJson().find(R"("pages_spilled_total":2)") != std::string::npos);
 
     // Reopen continuation (128 cached + 1 new token) -> reloads both pages + GDN checkpoint from SSD!
     auto prompt_ext = prompt;
