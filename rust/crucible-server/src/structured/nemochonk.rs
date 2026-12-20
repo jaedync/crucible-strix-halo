@@ -115,6 +115,17 @@ pub fn call_format(tool: &Value, strict: bool) -> Result<Value, ApiError> {
     }))
 }
 
+/// Structural-tag constraint that allows any regular token (and EOS) while excluding NemoChonk's
+/// native tool-call control tokens (`[TOOL_CALLS]` and `[ARGS]`) at sampling time.
+pub fn forbid_tool_tokens() -> Result<Value, ApiError> {
+    let format = Value::Dict(dict! {
+        "type" => "any_tokens",
+        "exclude_tokens" => vec![Value::Int(i64::from(TOOL_CALLS)), Value::Int(i64::from(ARGS))],
+    });
+    let spec = super::compact(&Value::Dict(dict! {"type" => "structural_tag", "format" => format}))?;
+    Ok(Value::Dict(dict! {"kind" => "structural_tag", "spec" => spec}))
+}
+
 /// Built NemoChonk tool-call grammar: either a complete call block (for `required`, named, or `auto`
 /// without `response_format`) or a `calls_sequence` that `structured::constraint` pairs with
 /// `answer_format` under `or` when `response_format` is also set.
@@ -267,5 +278,25 @@ mod tests {
         }
         let all_obj = v(r#"{"tools": [{"type": "function", "function": {"name": "f", "strict": true, "parameters": {"anyOf": [{"type": "object", "properties": {"a": {"type": "integer"}}, "required": ["a"], "additionalProperties": false}, {"type": "object", "properties": {"b": {"type": "string"}}, "required": ["b"], "additionalProperties": false}]}}}]}"#);
         assert!(chat_form(&all_obj, Some("nemochonk")).unwrap().is_some());
+    }
+
+    #[test]
+    fn forbid_tool_tokens_excludes_tool_calls_and_args() {
+        let c = forbid_tool_tokens().unwrap();
+        assert_eq!(c.get("kind").and_then(Value::as_str), Some("structural_tag"));
+        let parsed = spec(&Some(c));
+        let fmt = parsed.get("format").unwrap();
+        assert_eq!(fmt.get("type").and_then(Value::as_str), Some("any_tokens"));
+        let ids: Vec<i64> = fmt
+            .get("exclude_tokens")
+            .and_then(Value::as_list)
+            .unwrap()
+            .iter()
+            .filter_map(|x| match x {
+                Value::Int(i) => Some(*i),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ids, vec![i64::from(TOOL_CALLS), i64::from(ARGS)]);
     }
 }

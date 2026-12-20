@@ -2801,6 +2801,46 @@ int main() {
       assert(td_prose->Accept(tok('o')) && td_prose->Accept(tok('k')) && td_prose->Accept(kEos) && td_prose->Terminated());
     }
 
+    // Path F (Issue #233): tool_choice: "none" uses any_tokens excluding [TOOL_CALLS] (9) and [ARGS] (32).
+    const std::string forbid_tools =
+        R"({"type":"structural_tag","format":{"type":"any_tokens","exclude_tokens":[9,32]}})";
+    for (bool reasoning : {false, true}) {
+      auto nc = crucible::MakeConstraint(*vocab, {"structural_tag", forbid_tools, reasoning}, kThinkEnd, kThinkStart);
+      if (reasoning) {
+        assert(!nc->Armed() && nc->Allows(kThinkStart) && nc->Allows(tok('{')) && nc->Allows(kEos));
+        assert(!nc->Allows(kToolCalls) && !nc->Allows(kArgs) && !nc->Allows(kThinkEnd) && !nc->Allows(10));
+        assert(nc->Accept(kThinkStart));
+        assert(!nc->Allows(kToolCalls) && !nc->Allows(kArgs) && !nc->Allows(kEos) && !nc->Allows(10));
+        assert(nc->Accept(tok('p')) && nc->Accept(kThinkEnd) && nc->Armed());
+        nc->Rollback(2);
+        assert(!nc->Armed() && !nc->Allows(kToolCalls) && nc->Allows(kThinkEnd));
+        assert(nc->Accept(tok('p')) && nc->Accept(kThinkEnd) && nc->Armed());
+      } else {
+        assert(nc->Armed() && !nc->Allows(kThinkStart));
+      }
+      assert(!nc->Allows(kToolCalls) && !nc->Allows(kArgs) && !nc->Allows(kThinkStart) && !nc->Allows(kThinkEnd) &&
+             !nc->Allows(10));
+      std::vector<uint32_t> mask;
+      nc->FillMask(mask);
+      for (int forbidden : {kToolCalls, kArgs, kThinkStart, kThinkEnd, 10}) assert(!crucible::MaskAllows(mask, forbidden));
+      assert(crucible::MaskAllows(mask, kEos) && crucible::MaskAllows(mask, tok('{')) && crucible::MaskAllows(mask, tok('a')));
+      // Greedy and sampled selection must skip [TOOL_CALLS] and [ARGS] even when their logits win.
+      std::vector<float> logits(192, -10.f);
+      logits[kToolCalls] = 30.f;
+      logits[kArgs] = 29.f;
+      logits[tok('{')] = 15.f;
+      assert(crucible::ChooseGreedy(*nc, kToolCalls, [&] { return logits; }) == tok('{'));
+      crucible::sampling::Options opts;
+      opts.temperature = 0.7;
+      opts.top_k = 4;
+      opts.min_p = 0.05;
+      opts.seed = 11;
+      assert(crucible::ChooseKeyed(*nc, logits, opts, 11, 1) == tok('{'));
+      for (char ch : std::string(R"({"action":"ls"})")) assert(nc->Accept(tok(ch)));
+      assert(!nc->Accept(kToolCalls) && !nc->Accept(kArgs));
+      assert(nc->Accept(kEos) && nc->Terminated());
+    }
+
     // End-to-end NemoSession with constraint + MTP-3 verification (greedy + sampled).
     struct ConstrainedFake : Model {
       Race race{};
