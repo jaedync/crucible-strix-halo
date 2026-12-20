@@ -100,7 +100,7 @@ struct DevBuf {
 template <int IdxHeads, int IdxDim>
 void TestQsaDenseVariant(const char* label) {
   constexpr int kWidth = (IdxHeads + 1) * IdxDim;
-  constexpr int kPrefix = 64;  // 16 closed 4-token blocks
+  constexpr int kPrefix = 76;  // 19 complete blocks, including three in the overflow page
   constexpr int kMaxR = 20;
   constexpr int kCtx = kPrefix + kMaxR;
   constexpr int kMaxBlocks = kCtx / 4;
@@ -198,6 +198,30 @@ void TestQsaDenseVariant(const char* label) {
   Expect(all_exact && worst_diff == 0.f,
          std::string(label) + ": R=1..8 and R=20 bit-exact vs QsaIndexScoreRowF32 (max_diff=" +
              std::to_string(worst_diff) + ")");
+
+  // Compare a full page and a partial page in separate segments, including the private overflow slot.
+  DevBuf<int32_t> pages(2);
+  pages.Upload({(7 << kQsaSegShift) | 1, int(kQsaOverflowSegId << kQsaSegShift)});
+  DevBuf<QsaPoolElem> scattered(3 * 16 * IdxDim);
+  QsaPagedLayerSegs segs{};
+  segs.pool[7] = reinterpret_cast<uint8_t*>(scattered.p);
+  segs.pool[kQsaOverflowSegId] = reinterpret_cast<uint8_t*>(scattered.p + 2 * 16 * IdxDim);
+  DevBuf<QsaPagedLayerSegs> table(1);
+  table.Upload({segs});
+  QsaArgs paged = a;
+  paged.c.ik_pool = nullptr;
+  paged.c.page_ids = pages.p;
+  paged.c.paged_segs = table.p;
+  LaunchQsaDensePool(paged, IdxHeads, IdxDim);
+  paged.pos0 = kPrefix;
+  paged.R = kMaxR;
+  paged.idx = d_q.p;
+  const auto flat_scores = d_scores.Download();
+  CK(hipMemset(d_scores.p, 0, d_scores.n * sizeof(float)));
+  LaunchQsaDenseScore(paged, IdxHeads, IdxDim, nullptr, /*force_score=*/true);
+  const auto paged_scores = d_scores.Download();
+  Expect(std::memcmp(paged_scores.data(), flat_scores.data(), d_scores.n * sizeof(float)) == 0,
+         std::string(label) + ": scattered pool scores match flat scores");
 
   // NaN propagation parity check (inject NaN in head IdxHeads-1 of row 1).
   auto h_q_nan = h_q;

@@ -20,17 +20,27 @@ struct QsaUnion {
   int* count;  // [tiles]
 };
 
+// One layer, one prompt launch. The GDN work buffers are idle in QSA layers.
+// Append each piece once so later pieces can reuse the same dense K/V prefix.
+struct QsaKvWindow {
+  __half* k = nullptr;
+  __half* v = nullptr;
+  int capacity = 0;
+  int copied = 0;
+};
+
 inline size_t QsaUnionListInts(int rows) {
   return (size_t)((rows + 7) / 8) * 2 * kUnionCap;
 }
 
 #if defined(MODULAR_BUILD) && !defined(MODULAR_QSA_TU)
 void LaunchQsaPrefillUnionCb(QsaPrefill a, QsaUnion u, void (*mark)(void*, const char*), void* ctx,
-                             hipStream_t stream = nullptr, int skip = 0);
+                             hipStream_t stream = nullptr, int skip = 0, QsaKvWindow* window = nullptr);
 template <class Mark>
-inline void LaunchQsaPrefillUnion(QsaPrefill a, QsaUnion u, Mark mark, hipStream_t stream = nullptr, int skip = 0) {
+inline void LaunchQsaPrefillUnion(QsaPrefill a, QsaUnion u, Mark mark, hipStream_t stream = nullptr,
+                                  int skip = 0, QsaKvWindow* window = nullptr) {
   auto cb = [](void* p, const char* name) { (*static_cast<Mark*>(p))(name); };
-  LaunchQsaPrefillUnionCb(a, u, cb, &mark, stream, skip);
+  LaunchQsaPrefillUnionCb(a, u, cb, &mark, stream, skip, window);
 }
 #else
 // mask[b] bit t: row t of the tile attends block b. Dense rows see blocks
@@ -557,6 +567,43 @@ typedef unsigned StageU2 __attribute__((ext_vector_type(2)));
 __device__ __forceinline__ __amdgpu_buffer_rsrc_t StageRsrcQ4_1(const __half* cache, int end) {
   return StreamRsrc(reinterpret_cast<const uint32_t*>(cache), (uint32_t)((size_t)end * kQsaQ4_1PosBytes));
 }
+// The causal mask uses logical positions. Only the loader waves translate them.
+// Keep both addresses across the K/V pipeline so each key needs one page lookup.
+template <bool Paged>
+struct StageKeyRows {
+  using Row = std::conditional_t<Paged, const uint8_t*, int>;
+  Row k, v;
+};
+
+template <bool Paged, int Layout>
+__device__ __forceinline__ StageKeyRows<Paged> StageRows(const QsaCache& c, int pos) {
+  if constexpr (!Paged) {
+    return {pos, pos};
+  } else {
+    if (pos < 0) return {};
+    constexpr int KBytes = Layout == kQsaKvLayoutFp16 ? 1024 : kQsaQ8PosBytes;
+    constexpr int VBytes = Layout == kQsaKvLayoutQ8Q4_1 ? kQsaQ4_1PosBytes : KBytes;
+    const uint32_t pid = c.page_ids[pos >> 6];
+    const int seg = pid >> kQsaSegShift;
+    const int local = (pid & kQsaSegMask) * 64 + (pos & 63);
+    return {c.paged_segs->k[seg] + local * KBytes, c.paged_segs->v[seg] + local * VBytes};
+  }
+}
+
+// Null rows in the speculative lookahead and the last step must give the same
+// zeros as an out-of-bounds buffer load, including quantization metadata.
+template <class T, int Stride, class Row>
+__device__ __forceinline__ T StageRead(__amdgpu_buffer_rsrc_t rs, Row row, int end, int base, int offset) {
+  if constexpr (std::is_pointer_v<Row>) {
+    return row ? *reinterpret_cast<const T*>(row + base + offset) : T{};
+  } else {
+    const int addr = row >= 0 ? row * Stride + base : end * Stride;
+    if constexpr (sizeof(T) == 16) return __builtin_amdgcn_raw_buffer_load_b128(rs, addr, offset, 0);
+    else if constexpr (sizeof(T) == 8) return __builtin_amdgcn_raw_buffer_load_b64(rs, addr, offset, 0);
+    else return __builtin_amdgcn_raw_buffer_load_b32(rs, addr, offset, 0);
+  }
+}
+
 // Q8_0-g32 loader staging buffer (Map == 1): hi=0 owns the lower LoaderDims/2 dims, hi=1 owns the upper
 // LoaderDims/2 dims. Halves VMEM traffic and loader VGPRs relative to FP16 StageU4[Vecs].
 template <int Vecs = kStageLoaderVecs>
@@ -569,26 +616,21 @@ struct StageQ8Buf {
 };
 template <int Vecs = kStageLoaderVecs, int LoaderDims = kStageLoaderDims>
 __device__ __forceinline__ void StageLoadQ8(StageQ8Buf<Vecs>& buf, __amdgpu_buffer_rsrc_t rs, int end,
-                                            int pa, int pb, int g, int slice, int hi) {
+                                            auto pa, auto pb, int g, int slice, int hi) {
   constexpr int kHalfVecs = StageQ8Buf<Vecs>::kHalfVecs;
   constexpr int kPosBytes = (int)kQsaQ8PosBytes;
   constexpr int kHeadBytes = (int)kQsaQ8HeadBytes;
   const int q_base = g * kHeadBytes + slice * LoaderDims + hi * (LoaderDims >> 1);
   const int s_base = g * kHeadBytes + kHeadDim +
                      (kHalfVecs == 2 ? slice * 4 : (slice * 4 + hi * 2) * 2);
-  const int out = end * kPosBytes;
-  const int va = pa >= 0 ? pa * kPosBytes + q_base : out;
-  const int vb = pb >= 0 ? pb * kPosBytes + q_base : out;
-  const int vsa = pa >= 0 ? pa * kPosBytes + s_base : out;
-  const int vsb = pb >= 0 ? pb * kPosBytes + s_base : out;
 #pragma unroll
   for (int i = 0; i < kHalfVecs; ++i)
-    buf.q[i] = __builtin_amdgcn_raw_buffer_load_b128(rs, va, i * 16, 0);
-  buf.sa = __builtin_amdgcn_raw_buffer_load_b32(rs, vsa, 0, 0);
+    buf.q[i] = StageRead<StageU4, kPosBytes>(rs, pa, end, q_base, i * 16);
+  buf.sa = StageRead<uint32_t, kPosBytes>(rs, pa, end, s_base, 0);
 #pragma unroll
   for (int i = 0; i < kHalfVecs; ++i)
-    buf.q[kHalfVecs + i] = __builtin_amdgcn_raw_buffer_load_b128(rs, vb, i * 16, 0);
-  buf.sb = __builtin_amdgcn_raw_buffer_load_b32(rs, vsb, 0, 0);
+    buf.q[kHalfVecs + i] = StageRead<StageU4, kPosBytes>(rs, pb, end, q_base, i * 16);
+  buf.sb = StageRead<uint32_t, kPosBytes>(rs, pb, end, s_base, 0);
 }
 __device__ __forceinline__ StageU4 QsaQ8Unpack8ToU4(uint32_t w0, uint32_t w1, _Float16 scale) {
   const uint2 a = QsaQ8Unpack4(w0, scale), b = QsaQ8Unpack4(w1, scale);
@@ -673,7 +715,7 @@ struct StageQ4_1Buf {
 };
 template <int Vecs = kStageLoaderVecs, int LoaderDims = kStageLoaderDims>
 __device__ __forceinline__ void StageLoadQ4_1(StageQ4_1Buf<Vecs>& buf, __amdgpu_buffer_rsrc_t rs, int end,
-                                              int pa, int pb, int g, int slice, int hi) {
+                                              auto pa, auto pb, int g, int slice, int hi) {
   constexpr int kHalfVecs = StageQ4_1Buf<Vecs>::kHalfVecs;
   constexpr int kPosBytes = (int)kQsaQ4_1PosBytes;
   constexpr int kHeadBytes = (int)kQsaQ4_1HeadBytes;
@@ -681,23 +723,16 @@ __device__ __forceinline__ void StageLoadQ4_1(StageQ4_1Buf<Vecs>& buf, __amdgpu_
   const int meta_off = (kHalfVecs == 2 ? slice * 4 : (slice * 4 + hi * 2) * 2);
   const int s_base = g * kHeadBytes + (int)kQsaQ4_1ScaleOffset + meta_off;
   const int m_base = g * kHeadBytes + (int)kQsaQ4_1MinOffset + meta_off;
-  const int out = end * kPosBytes;
-  const int va = pa >= 0 ? pa * kPosBytes + q_base : out;
-  const int vb = pb >= 0 ? pb * kPosBytes + q_base : out;
-  const int vsa = pa >= 0 ? pa * kPosBytes + s_base : out;
-  const int vsb = pb >= 0 ? pb * kPosBytes + s_base : out;
-  const int vma = pa >= 0 ? pa * kPosBytes + m_base : out;
-  const int vmb = pb >= 0 ? pb * kPosBytes + m_base : out;
 #pragma unroll
   for (int i = 0; i < kHalfVecs; ++i)
-    buf.q[i] = __builtin_amdgcn_raw_buffer_load_b64(rs, va, i * 8, 0);
-  buf.sa = __builtin_amdgcn_raw_buffer_load_b32(rs, vsa, 0, 0);
-  buf.ma = __builtin_amdgcn_raw_buffer_load_b32(rs, vma, 0, 0);
+    buf.q[i] = StageRead<StageU2, kPosBytes>(rs, pa, end, q_base, i * 8);
+  buf.sa = StageRead<uint32_t, kPosBytes>(rs, pa, end, s_base, 0);
+  buf.ma = StageRead<uint32_t, kPosBytes>(rs, pa, end, m_base, 0);
 #pragma unroll
   for (int i = 0; i < kHalfVecs; ++i)
-    buf.q[kHalfVecs + i] = __builtin_amdgcn_raw_buffer_load_b64(rs, vb, i * 8, 0);
-  buf.sb = __builtin_amdgcn_raw_buffer_load_b32(rs, vsb, 0, 0);
-  buf.mb = __builtin_amdgcn_raw_buffer_load_b32(rs, vmb, 0, 0);
+    buf.q[kHalfVecs + i] = StageRead<StageU2, kPosBytes>(rs, pb, end, q_base, i * 8);
+  buf.sb = StageRead<uint32_t, kPosBytes>(rs, pb, end, s_base, 0);
+  buf.mb = StageRead<uint32_t, kPosBytes>(rs, pb, end, m_base, 0);
 }
 __device__ __forceinline__ StageU4 QsaQ4_1Unpack8ToU4(uint32_t word, _Float16 scale, _Float16 minv) {
   const uint4 u = QsaQ4_1Unpack8(word, scale, minv);
@@ -753,16 +788,15 @@ __device__ __forceinline__ void StageStoreVQ4_1(_Float16 (*vt)[kUnionPad], const
 // hi = lane >> 4), so the two lane halves read neighbouring 16-byte chunks of the same 16 rows: 16 cache
 // lines per load, not 32.
 template <int Map, int Vecs = kStageLoaderVecs>
-__device__ __forceinline__ void StageLoad(StageU4 (&r)[Vecs], __amdgpu_buffer_rsrc_t rs, int end, int pa, int pb,
+__device__ __forceinline__ void StageLoad(StageU4 (&r)[Vecs], __amdgpu_buffer_rsrc_t rs, int end, auto pa, auto pb,
                                           int g, int slice, int hi) {
   constexpr int kHalfVecs = Vecs >> 1;
   constexpr int kSliceBytes = Vecs * 16;  // kStageLoaderDims * 2 bytes
-  const int base = g * 512 + slice * kSliceBytes + (Map == 1 ? hi * 16 : 0), out = end * 1024;
-  const int va = pa >= 0 ? pa * 1024 + base : out, vb = pb >= 0 ? pb * 1024 + base : out;
+  const int base = g * 512 + slice * kSliceBytes + (Map == 1 ? hi * 16 : 0);
 #pragma unroll
   for (int i = 0; i < Vecs; ++i)
-    r[i] = __builtin_amdgcn_raw_buffer_load_b128(
-        rs, Map == 0 || i < kHalfVecs ? va : vb, Map == 0 ? i * 16 : (i & (kHalfVecs - 1)) * 32, 0);
+    r[i] = StageRead<StageU4, 1024>(rs, Map == 0 || i < kHalfVecs ? pa : pb, end, base,
+                                    Map == 0 ? i * 16 : (i & (kHalfVecs - 1)) * 32);
 }
 
 __device__ __forceinline__ float DppXor1F(float x) {
@@ -892,7 +926,7 @@ __device__ __forceinline__ void QsaStageGateEpilogue(const QsaArgs& q, unsigned 
   }
 }
 
-template <bool Gate = true, int Mut = 0, int Map = 1, int KvLayout = kQsaKvLayoutFp16>
+template <bool Gate = true, int Mut = 0, int Map = 1, int KvLayout = kQsaKvLayoutFp16, bool Paged = false>
 __global__ void __launch_bounds__(256) QsaUnionStageKernel(QsaPrefill a, QsaUnion u) {
   static_assert(KvLayout == kQsaKvLayoutFp16 || KvLayout == kQsaKvLayoutQ8 || KvLayout == kQsaKvLayoutQ8Q4_1,
                 "unsupported QSA KV layout");
@@ -955,7 +989,8 @@ __global__ void __launch_bounds__(256) QsaUnionStageKernel(QsaPrefill a, QsaUnio
                                                              StageU4[kStageLoaderVecs]>>;
     KLoaderBuf kr;
     VLoaderBuf vr;
-    int ka, kb;  // the StageLoad positions of kr
+    using Key = StageKeyRows<Paged>;
+    Key ka, kb;  // the StageLoad positions of kr
     auto publish = [&](int j, int pos, int mask) {
       if (slice == 0) {
         keypos[j & 3][lane] = pos; keymask[j & 3][lane] = mask;
@@ -969,21 +1004,23 @@ __global__ void __launch_bounds__(256) QsaUnionStageKernel(QsaPrefill a, QsaUnio
       }
     };
     // The StageLoad positions of step j; publishes key `lane` of step j.
-    auto keys = [&](int j, int& pa, int& pb) {
-      int ma, mb;
+    auto keys = [&](int j, Key& akey, Key& bkey) {
+      int pa, pb, ma, mb;
       StageKey(slist, n, end, j, Map == 0 ? lane : lo, pa, ma);
       if (Map == 1) StageKey(slist, n, end, j, 16 + lo, pb, mb);
       else { pb = pa; mb = ma; }
       publish(j, Map == 1 && hi ? pb : pa, Map == 1 && hi ? mb : ma);
+      akey = StageRows<Paged, KvLayout>(q.c, pa);
+      bkey = StageRows<Paged, KvLayout>(q.c, pb);
     };
-    auto load_k = [&](int pa, int pb) {
-      if constexpr (kQuantK) StageLoadQ8<kStageLoaderVecs, kStageLoaderDims>(kr, krs, end, pa, pb, g, slice, hi);
-      else StageLoad<Map>(kr, krs, end, pa, pb, g, slice, hi);
+    auto load_k = [&](Key pa, Key pb) {
+      if constexpr (kQuantK) StageLoadQ8<kStageLoaderVecs, kStageLoaderDims>(kr, krs, end, pa.k, pb.k, g, slice, hi);
+      else StageLoad<Map>(kr, krs, end, pa.k, pb.k, g, slice, hi);
     };
-    auto load_v = [&](int pa, int pb) {
-      if constexpr (KvLayout == kQsaKvLayoutQ8Q4_1) StageLoadQ4_1<kStageLoaderVecs, kStageLoaderDims>(vr, vrs, end, pa, pb, g, slice, hi);
-      else if constexpr (KvLayout == kQsaKvLayoutQ8) StageLoadQ8<kStageLoaderVecs, kStageLoaderDims>(vr, vrs, end, pa, pb, g, slice, hi);
-      else StageLoad<Map>(vr, vrs, end, pa, pb, g, slice, hi);
+    auto load_v = [&](Key pa, Key pb) {
+      if constexpr (KvLayout == kQsaKvLayoutQ8Q4_1) StageLoadQ4_1<kStageLoaderVecs, kStageLoaderDims>(vr, vrs, end, pa.v, pb.v, g, slice, hi);
+      else if constexpr (KvLayout == kQsaKvLayoutQ8) StageLoadQ8<kStageLoaderVecs, kStageLoaderDims>(vr, vrs, end, pa.v, pb.v, g, slice, hi);
+      else StageLoad<Map>(vr, vrs, end, pa.v, pb.v, g, slice, hi);
     };
     auto store_k = [&] {
       if constexpr (kQuantK) {
@@ -1000,7 +1037,7 @@ __global__ void __launch_bounds__(256) QsaUnionStageKernel(QsaPrefill a, QsaUnio
       else StageStoreV<Map, kStageLoaderVecs, kStageLoaderDims>(vt, vr, slice, lane);
     };
     StageBarrier();  // slist
-    int a0, b0, a1, b1;
+    Key a0, b0, a1, b1;
     keys(0, a0, b0);
     keys(1, a1, b1);
     load_k(a0, b0);
@@ -1011,7 +1048,7 @@ __global__ void __launch_bounds__(256) QsaUnionStageKernel(QsaPrefill a, QsaUnio
     for (int s = 0; s < steps; ++s) {
       // QK phase: V(s) to LDS, V(s + 1) loads (the positions of K(s + 1)), keys of step s + 2.
       store_v();
-      int a2, b2;
+      Key a2, b2;
       keys(s + 2, a2, b2);
       load_v(ka, kb);
       StageBarrier();
@@ -1181,7 +1218,7 @@ __global__ void __launch_bounds__(256) QsaUnionBuild8Kernel(QsaArgs a, QsaUnion 
   }
 }
 
-template <bool Gate = true, int Mut = 0, int Map = 1, int KvLayout = kQsaKvLayoutFp16>
+template <bool Gate = true, int Mut = 0, int Map = 1, int KvLayout = kQsaKvLayoutFp16, bool Paged = false>
 __global__ void __launch_bounds__(256) QsaUnionStage8Kernel(QsaPrefill a, QsaUnion u) {
   static_assert(KvLayout == kQsaKvLayoutFp16 || KvLayout == kQsaKvLayoutQ8 || KvLayout == kQsaKvLayoutQ8Q4_1,
                 "unsupported QSA KV layout");
@@ -1241,7 +1278,8 @@ __global__ void __launch_bounds__(256) QsaUnionStage8Kernel(QsaPrefill a, QsaUni
                                                              StageU4[kStage8LoaderVecs]>>;
     KLoaderBuf kr;
     VLoaderBuf vr;
-    int ka, kb;
+    using Key = StageKeyRows<Paged>;
+    Key ka, kb;
     auto publish = [&](int j, int pos, int mask) {
       if (slice == 0) {
         keypos[j & 3][lane] = pos; keymask[j & 3][lane] = mask;
@@ -1255,8 +1293,8 @@ __global__ void __launch_bounds__(256) QsaUnionStage8Kernel(QsaPrefill a, QsaUni
       }
     };
     // Uniform SMEM s_load of 8 ints/step (lgkmcnt, zero vmcnt) keeps K/V buffer loads in flight.
-    auto keys = [&](int j, int& pa, int& pb) {
-      int ma, mb;
+    auto keys = [&](int j, Key& akey, Key& bkey) {
+      int pa, pb, ma, mb;
       if constexpr (Map == 1) {
         StageKeys8Scalar(list, n, end, j, lo, pa, ma, pb, mb);
       } else {
@@ -1264,15 +1302,17 @@ __global__ void __launch_bounds__(256) QsaUnionStage8Kernel(QsaPrefill a, QsaUni
         pb = pa; mb = ma;
       }
       publish(j, Map == 1 && hi ? pb : pa, Map == 1 && hi ? mb : ma);
+      akey = StageRows<Paged, KvLayout>(q.c, pa);
+      bkey = StageRows<Paged, KvLayout>(q.c, pb);
     };
-    auto load_k = [&](int pa, int pb) {
-      if constexpr (kQuantK) StageLoadQ8<kStage8LoaderVecs, kStage8LoaderDims>(kr, krs, end, pa, pb, g, slice, hi);
-      else StageLoad<Map, kStage8LoaderVecs>(kr, krs, end, pa, pb, g, slice, hi);
+    auto load_k = [&](Key pa, Key pb) {
+      if constexpr (kQuantK) StageLoadQ8<kStage8LoaderVecs, kStage8LoaderDims>(kr, krs, end, pa.k, pb.k, g, slice, hi);
+      else StageLoad<Map, kStage8LoaderVecs>(kr, krs, end, pa.k, pb.k, g, slice, hi);
     };
-    auto load_v = [&](int pa, int pb) {
-      if constexpr (KvLayout == kQsaKvLayoutQ8Q4_1) StageLoadQ4_1<kStage8LoaderVecs, kStage8LoaderDims>(vr, vrs, end, pa, pb, g, slice, hi);
-      else if constexpr (KvLayout == kQsaKvLayoutQ8) StageLoadQ8<kStage8LoaderVecs, kStage8LoaderDims>(vr, vrs, end, pa, pb, g, slice, hi);
-      else StageLoad<Map, kStage8LoaderVecs>(vr, vrs, end, pa, pb, g, slice, hi);
+    auto load_v = [&](Key pa, Key pb) {
+      if constexpr (KvLayout == kQsaKvLayoutQ8Q4_1) StageLoadQ4_1<kStage8LoaderVecs, kStage8LoaderDims>(vr, vrs, end, pa.v, pb.v, g, slice, hi);
+      else if constexpr (KvLayout == kQsaKvLayoutQ8) StageLoadQ8<kStage8LoaderVecs, kStage8LoaderDims>(vr, vrs, end, pa.v, pb.v, g, slice, hi);
+      else StageLoad<Map, kStage8LoaderVecs>(vr, vrs, end, pa.v, pb.v, g, slice, hi);
     };
     auto store_k = [&] {
       if constexpr (kQuantK) {
@@ -1288,7 +1328,7 @@ __global__ void __launch_bounds__(256) QsaUnionStage8Kernel(QsaPrefill a, QsaUni
       else if constexpr (KvLayout == kQsaKvLayoutQ8) StageStoreVQ8<kStage8LoaderVecs, kStage8LoaderDims>(vt, vr, slice, lane);
       else StageStoreV<Map, kStage8LoaderVecs, kStage8LoaderDims>(vt, vr, slice, lane);
     };
-    int a0, b0, a1, b1;
+    Key a0, b0, a1, b1;
     keys(0, a0, b0);
     keys(1, a1, b1);
     load_k(a0, b0);
@@ -1313,7 +1353,7 @@ __global__ void __launch_bounds__(256) QsaUnionStage8Kernel(QsaPrefill a, QsaUni
         StageBarrier();
       } else {
         store_v();
-        int a2, b2;
+        Key a2, b2;
         keys(s + 2, a2, b2);
         load_v(ka, kb);
         StageBarrier();
@@ -1438,84 +1478,89 @@ __global__ void __launch_bounds__(256) QsaUnionStage8Kernel(QsaPrefill a, QsaUni
 constexpr bool kQsaUnionStage = true;
 
 inline bool UseQsaUnion8(const QsaPrefill& a) {
-  return kQsaUnionStage && !a.input.c.page_ids && a.allow_union8 && !a.q_lo && a.input.R > kUnionRows;
+  return kQsaUnionStage && a.allow_union8 && !a.q_lo && a.input.R > kUnionRows;
 }
 
-// Same work as LaunchQsaFlash for one part (pos0 + R <= context).
+template <bool Gate, int Layout, bool Paged>
+inline void LaunchQsaUnionStage(QsaPrefill a, QsaUnion u, hipStream_t stream) {
+  const auto q = a.input;
+  const int blocks = (q.pos0 + q.R - 1) / 4 + 1;
+  if (UseQsaUnion8(a)) {
+    const int tiles = (q.R + kUnion8Rows - 1) / kUnion8Rows;
+    QsaUnionBuild8Kernel<<<tiles, 256, blocks, stream>>>(q, u);
+    QsaUnionStage8Kernel<Gate, 0, 1, Layout, Paged><<<dim3(2, tiles), 256, 0, stream>>>(a, u);
+  } else {
+    const int tiles = (q.R + kUnionRows - 1) / kUnionRows;
+    QsaUnionBuildKernel<<<tiles, 256, blocks, stream>>>(q, u);
+    QsaUnionStageKernel<Gate, 0, 1, Layout, Paged><<<dim3(2, tiles), 256, 0, stream>>>(a, u);
+  }
+}
+
+template <bool Gate, int Layout>
+inline void LaunchQsaUnionLayout(QsaPrefill a, QsaUnion u, hipStream_t stream) {
+  const auto q = a.input;
+  if (!a.q_lo && kQsaUnionStage) {
+    if (q.c.page_ids) LaunchQsaUnionStage<Gate, Layout, true>(a, u, stream);
+    else LaunchQsaUnionStage<Gate, Layout, false>(a, u, stream);
+    return;
+  }
+  const int tiles = (q.R + kUnionRows - 1) / kUnionRows;
+  const int blocks = (q.pos0 + q.R - 1) / 4 + 1;
+  QsaUnionBuildKernel<<<tiles, 256, blocks, stream>>>(q, u);
+  if (a.q_lo) {
+    QsaUnionFlashKernel<true, Layout><<<dim3(tiles, 2), 256, 0, stream>>>(a, u);
+  } else {
+    QsaUnionFlashKernel<false, Layout><<<dim3(tiles, 2), 256, 0, stream>>>(a, u);
+  }
+  if constexpr (Gate) QsaPrefillGateKernel<<<dim3(kQHeads, q.R), 256, 0, stream>>>(a);
+}
+
+template <bool Gate>
+inline void LaunchQsaUnion(QsaPrefill a, QsaUnion u, hipStream_t stream) {
+  const int layout = a.input.c.kv_layout;
+  if (layout == kQsaKvLayoutQ8Q4_1) LaunchQsaUnionLayout<Gate, kQsaKvLayoutQ8Q4_1>(a, u, stream);
+  else if (layout == kQsaKvLayoutQ8) LaunchQsaUnionLayout<Gate, kQsaKvLayoutQ8>(a, u, stream);
+  else LaunchQsaUnionLayout<Gate, kQsaKvLayoutFp16>(a, u, stream);
+}
+
 inline void LaunchQsaUnionFlash(QsaPrefill a, QsaUnion u, hipStream_t stream = nullptr) {
-  const auto q = a.input;
-  const int blocks = (q.pos0 + q.R - 1) / 4 + 1;
-  const int kvl = q.c.kv_layout;
-  if (UseQsaUnion8(a)) {
-    const int tiles8 = (q.R + kUnion8Rows - 1) / kUnion8Rows;
-    QsaUnionBuild8Kernel<<<tiles8, 256, blocks, stream>>>(q, u);
-    if (kvl == kQsaKvLayoutQ8Q4_1) QsaUnionStage8Kernel<false, 0, 1, kQsaKvLayoutQ8Q4_1><<<dim3(2, tiles8), 256, 0, stream>>>(a, u);
-    else if (kvl == kQsaKvLayoutQ8) QsaUnionStage8Kernel<false, 0, 1, kQsaKvLayoutQ8><<<dim3(2, tiles8), 256, 0, stream>>>(a, u);
-    else QsaUnionStage8Kernel<false, 0, 1, kQsaKvLayoutFp16><<<dim3(2, tiles8), 256, 0, stream>>>(a, u);
-    return;
-  }
-  const int tiles = (q.R + kUnionRows - 1) / kUnionRows;
-  QsaUnionBuildKernel<<<tiles, 256, blocks, stream>>>(q, u);
-  if (a.q_lo || q.c.page_ids) {
-    if (a.q_lo) {
-      if (kvl == kQsaKvLayoutQ8Q4_1) QsaUnionFlashKernel<true, kQsaKvLayoutQ8Q4_1><<<dim3(tiles, 2), 256, 0, stream>>>(a, u);
-      else if (kvl == kQsaKvLayoutQ8) QsaUnionFlashKernel<true, kQsaKvLayoutQ8><<<dim3(tiles, 2), 256, 0, stream>>>(a, u);
-      else QsaUnionFlashKernel<true, kQsaKvLayoutFp16><<<dim3(tiles, 2), 256, 0, stream>>>(a, u);
-    } else {
-      if (kvl == kQsaKvLayoutQ8Q4_1) QsaUnionFlashKernel<false, kQsaKvLayoutQ8Q4_1><<<dim3(tiles, 2), 256, 0, stream>>>(a, u);
-      else if (kvl == kQsaKvLayoutQ8) QsaUnionFlashKernel<false, kQsaKvLayoutQ8><<<dim3(tiles, 2), 256, 0, stream>>>(a, u);
-      else QsaUnionFlashKernel<false, kQsaKvLayoutFp16><<<dim3(tiles, 2), 256, 0, stream>>>(a, u);
-    }
-  } else if constexpr (kQsaUnionStage) {
-    if (kvl == kQsaKvLayoutQ8Q4_1) QsaUnionStageKernel<false, 0, 1, kQsaKvLayoutQ8Q4_1><<<dim3(2, tiles), 256, 0, stream>>>(a, u);
-    else if (kvl == kQsaKvLayoutQ8) QsaUnionStageKernel<false, 0, 1, kQsaKvLayoutQ8><<<dim3(2, tiles), 256, 0, stream>>>(a, u);
-    else QsaUnionStageKernel<false, 0, 1, kQsaKvLayoutFp16><<<dim3(2, tiles), 256, 0, stream>>>(a, u);
-  } else {
-    if (kvl != kQsaKvLayoutFp16) {
-      std::fprintf(stderr, "quantized QSA KV requires kQsaUnionStage\n");
-      std::abort();
-    }
-    QsaUnionHalfQKernel<false><<<dim3(2, tiles), 256, 0, stream>>>(a, u);
-  }
+  LaunchQsaUnion<false>(a, u, stream);
 }
 
-// LaunchQsaUnionFlash followed by QsaPrefillGateKernel. The no-lo path runs
-// both in one kernel.
 inline void LaunchQsaUnionFlashGate(QsaPrefill a, QsaUnion u, hipStream_t stream = nullptr) {
-  const auto q = a.input;
-  const int blocks = (q.pos0 + q.R - 1) / 4 + 1;
-  const int kvl = q.c.kv_layout;
-  if (a.q_lo || q.c.page_ids) {
-    LaunchQsaUnionFlash(a, u, stream);
-    QsaPrefillGateKernel<<<dim3(kQHeads, q.R), 256, 0, stream>>>(a);
-    return;
+  LaunchQsaUnion<true>(a, u, stream);
+}
+
+__global__ void __launch_bounds__(256) QsaGatherKvKernel(QsaCache c, uint4* k, uint4* v, int first, int end) {
+  constexpr int vectors = kQsaKvWidth * sizeof(__half) / sizeof(uint4);
+  const int pos = first + (blockIdx.x * blockDim.x + threadIdx.x) / vectors;
+  if (pos >= end) return;
+  const int i = threadIdx.x % vectors;
+  const auto row = StageRows<true, kQsaKvLayoutFp16>(c, pos);
+  k[pos * vectors + i] = reinterpret_cast<const uint4*>(row.k)[i];
+  v[pos * vectors + i] = reinterpret_cast<const uint4*>(row.v)[i];
+}
+
+inline void StageQsaWindow(QsaArgs& a, QsaKvWindow& w, hipStream_t stream) {
+  const int end = a.pos0 + a.R;
+  if (!a.c.page_ids || a.c.kv_layout != kQsaKvLayoutFp16 || end > w.capacity) return;
+  constexpr int rows = 256 * sizeof(uint4) / (kQsaKvWidth * sizeof(__half));
+  static_assert(rows * kQsaKvWidth * sizeof(__half) == 256 * sizeof(uint4));
+  if (end > w.copied) {
+    QsaGatherKvKernel<<<(end - w.copied + rows - 1) / rows, 256, 0, stream>>>(
+        a.c, reinterpret_cast<uint4*>(w.k), reinterpret_cast<uint4*>(w.v), w.copied, end);
+    w.copied = end;
   }
-  if (UseQsaUnion8(a)) {
-    const int tiles8 = (q.R + kUnion8Rows - 1) / kUnion8Rows;
-    QsaUnionBuild8Kernel<<<tiles8, 256, blocks, stream>>>(q, u);
-    if (kvl == kQsaKvLayoutQ8Q4_1) QsaUnionStage8Kernel<true, 0, 1, kQsaKvLayoutQ8Q4_1><<<dim3(2, tiles8), 256, 0, stream>>>(a, u);
-    else if (kvl == kQsaKvLayoutQ8) QsaUnionStage8Kernel<true, 0, 1, kQsaKvLayoutQ8><<<dim3(2, tiles8), 256, 0, stream>>>(a, u);
-    else QsaUnionStage8Kernel<true, 0, 1, kQsaKvLayoutFp16><<<dim3(2, tiles8), 256, 0, stream>>>(a, u);
-    return;
-  }
-  const int tiles = (q.R + kUnionRows - 1) / kUnionRows;
-  QsaUnionBuildKernel<<<tiles, 256, blocks, stream>>>(q, u);
-  if constexpr (kQsaUnionStage) {
-    if (kvl == kQsaKvLayoutQ8Q4_1) QsaUnionStageKernel<true, 0, 1, kQsaKvLayoutQ8Q4_1><<<dim3(2, tiles), 256, 0, stream>>>(a, u);
-    else if (kvl == kQsaKvLayoutQ8) QsaUnionStageKernel<true, 0, 1, kQsaKvLayoutQ8><<<dim3(2, tiles), 256, 0, stream>>>(a, u);
-    else QsaUnionStageKernel<true, 0, 1, kQsaKvLayoutFp16><<<dim3(2, tiles), 256, 0, stream>>>(a, u);
-  } else {
-    if (kvl != kQsaKvLayoutFp16) {
-      std::fprintf(stderr, "quantized QSA KV requires kQsaUnionStage\n");
-      std::abort();
-    }
-    QsaUnionHalfQKernel<true><<<dim3(2, tiles), 256, 0, stream>>>(a, u);
-  }
+  a.c.k = w.k;
+  a.c.v = w.v;
+  a.c.page_ids = nullptr;
+  a.c.paged_segs = nullptr;
 }
 
 // LaunchQsaPrefill with the row-tile union flash in place of the per-row one.
 template <class Mark>
-inline void LaunchQsaPrefillUnion(QsaPrefill a, QsaUnion u, Mark mark, hipStream_t stream = nullptr, int skip = 0) {
+inline void LaunchQsaPrefillUnion(QsaPrefill a, QsaUnion u, Mark mark, hipStream_t stream = nullptr,
+                                  int skip = 0, QsaKvWindow* window = nullptr) {
   const auto q = a.input;
   if (q.R < 1 || q.R > 2048 || q.pos0 < 0 || q.sstride < (q.pos0 + q.R) / 4
       || !a.context || !a.q_hi || !u.list || !u.count
@@ -1536,14 +1581,18 @@ inline void LaunchQsaPrefillUnion(QsaPrefill a, QsaUnion u, Mark mark, hipStream
   // query tiles there: QsaQueryTileFloats(R) <= R * 6144 floats.
   LaunchQsaPrefillSelect(out, a.select_scratch, a.context, stream);
   mark("qsa_select");
+  // Sparse four- and eight-row unions sort masks differently. Keep the paged
+  // engine's four-row reduction order even when K/V now has a flat view.
+  if (q.c.page_ids && (q.pos0 + q.R) / 4 > kSelBlocks) a.allow_union8 = false;
+  if (window) StageQsaWindow(a.input, *window, stream);
   // The gate runs inside the flash stage, so "qsa_flash" includes it.
   LaunchQsaUnionFlashGate(a, u, stream);
   mark("qsa_flash");
 }
 #ifdef MODULAR_QSA_TU
 void LaunchQsaPrefillUnionCb(QsaPrefill a, QsaUnion u, void (*mark)(void*, const char*), void* ctx,
-                             hipStream_t stream = nullptr, int skip = 0) {
-  LaunchQsaPrefillUnion(a, u, [mark, ctx](const char* name) { if (mark) mark(ctx, name); }, stream, skip);
+                             hipStream_t stream = nullptr, int skip = 0, QsaKvWindow* window = nullptr) {
+  LaunchQsaPrefillUnion(a, u, [mark, ctx](const char* name) { if (mark) mark(ctx, name); }, stream, skip, window);
 }
 #endif
 #endif  // MODULAR_BUILD && !MODULAR_QSA_TU

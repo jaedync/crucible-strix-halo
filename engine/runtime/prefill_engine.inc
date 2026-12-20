@@ -403,6 +403,15 @@ void Engine::PrefillBlock(int li, const Layer& L, const PrefillLayer& P, int R, 
   const bool direct=P.output.repack && !pf_gdn_micro_ && !loop_out_lora && !(abl_attn && AblAttnIn(li));
   __half* out=direct ? P.output.repack : P.output.jobs[0].xh;
   if (L.attn) {
+    // Amortize the page gather over multiple parts. Allocate nothing: each GDN
+    // input buffer already holds at least one kGdnPrepPartFloats span per part.
+    prefill::QsaKvWindow window{};
+    if (R >= 2 * kPrefillCoreRows && sequence_->qc.at(sli).page_ids && !pf_split_) {
+      const size_t parts = (size_t(pf_room_rows_) + kPrefillCoreRows - 1) / kPrefillCoreRows;
+      const size_t bytes = parts * prefill::kGdnPrepPartFloats * sizeof(float);
+      window = {reinterpret_cast<__half*>(pf_gdn_.q), reinterpret_cast<__half*>(pf_gdn_.k),
+                int(bytes / (kQsaKvWidth * sizeof(__half)))};
+    }
     // The QSA and GDN prefill kernels take at most kPrefillCoreRows rows; later
     // parts see earlier parts through the cache or state, as chunks do.
     for (const auto& piece : pieces) {
@@ -423,7 +432,7 @@ void Engine::PrefillBlock(int li, const Layer& L, const PrefillLayer& P, int R, 
       const auto mark=[&](const char* n) { Mark(n); };
       const bool use_union8 = !NumericsExact() && !pf_split_;
       const prefill::QsaPrefill qp{a,pf_context_,pf_qhi_,pf_qlo_,pf_qsa_select_,use_union8};
-      if (pf_qsa_union_.list) prefill::LaunchQsaPrefillUnion(qp,pf_qsa_union_,mark,nullptr,skip);
+      if (pf_qsa_union_.list) prefill::LaunchQsaPrefillUnion(qp,pf_qsa_union_,mark,nullptr,skip,window.k ? &window : nullptr);
       else prefill::LaunchQsaPrefill(qp,mark,nullptr,skip);
       if (!warming_) CaptureQsa(a,li,false);
       PrefillCutAfter(o+n,{sequence_->qc.at(sli).ik_raw,PrefillCutPool(sli,pos0)});

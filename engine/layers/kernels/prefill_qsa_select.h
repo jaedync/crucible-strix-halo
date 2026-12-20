@@ -126,13 +126,8 @@ static_assert(CRUCIBLE_PF_QSA_SCORE_MODE >= 0 && CRUCIBLE_PF_QSA_SCORE_MODE <= 2
 // grid keeps the current key tile in L2 for all resident row tiles.
 inline void LaunchQsaBlockedPrefillSelect(QsaArgs a, float* scratch, float* qtiles, hipStream_t stream) {
   if (a.R <= 8) { LaunchQsaSelect(a,scratch,stream); return; }
-  if (a.c.page_ids) {
-    // Paged unified KV pool uses per-page ik_pool blocks; exact serial FMA without flat StreamRsrc.
-    LaunchQsaPrefillScores<4,4,8,false,false>(a,stream);
-    LaunchQsaTop(a,scratch,stream);
-    return;
-  }
   if (qtiles) LaunchQsaPrefillSgprScores<8,4>(a,qtiles,stream);
+  else if (a.c.page_ids) LaunchQsaPrefillScores<4,8,2,false,true>(a,stream);
   else LaunchQsaPrefillScores<4,8,2,true,true>(a,stream);
   LaunchQsaTop(a,scratch,stream);
 }
