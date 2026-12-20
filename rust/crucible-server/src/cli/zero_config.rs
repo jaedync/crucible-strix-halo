@@ -937,10 +937,11 @@ pub fn prepare_serve_full(
         flags.has_short_ctx = flags.explicit_short_ctx.is_some();
         flags.has_short_streams = flags.explicit_short_streams.is_some();
         let dtype = parsed.str("kv_cache_dtype");
+        flags.has_dflash = parsed.str("dflash").is_some();
         let moe_base = super::moe_fit::MoeFit::resolve(
             parsed.int("moe_top_k"),
             parsed.int("prefill"),
-            parsed.str("dflash").is_some(),
+            flags.has_dflash,
         );
         let has_vision = formats::has_runnable_vision_tower(&ckpt);
         let initial_vision = match vision_mode {
@@ -1011,7 +1012,7 @@ pub fn prepare_serve_full(
                     ple_host_active,
                     vision: try_vision,
                 }.budget(&ckpt, &fp, storage, moe);
-                if ple_host_active && fp.ple_bytes > 0 && !flags.has_dflash {
+                if ple_host_active && fp.ple_bytes > 0 {
                     ple_margin_note = apply_ple_margin(host, &flags, explicit_margin, &mut rec, &mut need);
                 }
                 need
@@ -1104,7 +1105,7 @@ pub fn prepare_serve_full(
                 injected.push(rec.short_ctx.to_string());
                 applied.push(format!("--short-streams {} --short-ctx {}", rec.short_streams, rec.short_ctx));
             }
-            if !flags.has_cache_mib && !flags.has_dflash {
+            if !flags.has_cache_mib {
                 injected.push("--conversation-cache-mib".into());
                 injected.push(chosen_cache_mib.to_string());
                 applied.push(format!("--conversation-cache-mib {chosen_cache_mib}"));
@@ -1115,7 +1116,6 @@ pub fn prepare_serve_full(
                 }
             } else if flags.has_cache_mib
                 && !flags.has_host_reserve
-                && !flags.has_dflash
                 && (fp.is_deepseekv41
                     || (flags.explicit_cache_mib.is_some_and(|c| c > 0)
                         && ple_host_active

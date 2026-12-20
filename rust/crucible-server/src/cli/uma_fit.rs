@@ -1720,8 +1720,7 @@ fn recommend_inkling2_defaults(
     for &(streams, ctx, cache_mib) in candidates {
         let layout = UmaDefaults {
             class: host.class, streams, ctx, short_streams: 0, short_ctx: 0,
-            // The CLI skips automatic cache flags with --dflash. The server defaults to zero.
-            conversation_cache_mib: if moe.dflash { 0 } else { cache_mib },
+            conversation_cache_mib: cache_mib,
             host_reserve_mib: reserve_mib,
         };
         if ckpt.weights_bytes == 0 || layout.inkling_fit(budget_bytes, ckpt, &cfg, moe, exact).is_ok() {
@@ -2002,8 +2001,9 @@ pub(super) fn recommend_with_run(
             }
             if ckpt.weights_bytes == 0 || headroom >= slot_bytes.saturating_mul(4).saturating_add(cache_bytes) {
                 Some(UmaDefaults { host_reserve_mib: reserve_mib, ..full_128g_defaults(host.class) })
-            } else if headroom >= slot_bytes.saturating_mul(2).saturating_add((CACHE_96G_MIB as u64) * BYTES_PER_MIB) {
+            } else if headroom >= slot_bytes.saturating_mul(3).saturating_add((CACHE_96G_MIB as u64) * BYTES_PER_MIB) {
                 // Tighter headroom on 128 GB (e.g. 80-95 GB pack with background memory pressure): 2 full + 2 short.
+                // Require 3 full-slot equivalents so static KV (2 full + 2 short 64K slots) stays inside budget.
                 Some(UmaDefaults {
                     class: host.class,
                     streams: 4,
@@ -2366,16 +2366,30 @@ mod tests {
         }
     }
 
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("{name}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
     #[test]
     fn inkling_dflash_matches_both_phases_at_the_kib_boundary() {
         use crate::cli::zero_config;
-        let dir = std::env::temp_dir().join(format!("crucible-dflash-boundary-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let tmp = TempDir::new("crucible-dflash-boundary");
+        let dir = &tmp.0;
         fs::write(dir.join("config.json"), r#"{"model_type":"inkling2_loop"}"#).unwrap();
         fs::write(dir.join("model.safetensors.index.json"), r#"{"metadata":{"total_size":15032385536}}"#).unwrap();
         fs::write(dir.join("mtp.safetensors"), [0; 1024]).unwrap();
-        let cfg = formats::inkling2_config(&dir).unwrap();
+        let cfg = formats::inkling2_config(dir).unwrap();
         assert!(cfg.has_mtp);
         let moe = MoeFit::resolve(None, Some(4096), true);
         let draft = 1_861_578_752;
@@ -2397,24 +2411,21 @@ mod tests {
                     kfd_gfx: vec![], class: MemoryClass::Full128G,
                 };
                 let outcome = check_serve_text_uma(&ServeVisionCheck {
-                    checkpoint: &dir, host: &host, streams: 8, ctx, short_streams: 0, short_ctx: 0,
+                    checkpoint: dir, host: &host, streams: 8, ctx, short_streams: 0, short_ctx: 0,
                     cache_mib: 0, reserve_override_mib: Some(1024), static_backend: false, kv_min_segments: 0,
                     moe_base: moe, ple_host_active: false, mtp_window: 0, kv_cache_dtype: None, expert_stream: None,
                 });
                 assert_eq!(matches!(outcome, VisionUmaOutcome::Fit), fits, "ctx {ctx}, {host:?}");
-                for args in [&argv[..], &argv[..argv.len() - 1]] {
-                    let result = zero_config::prepare_serve_with(args, None, &host, &Default::default(), &Default::default());
-                    assert_eq!(result.is_ok(), fits, "{args:?}, limit {limit} KiB: {result:?}");
-                }
+                let result = zero_config::prepare_serve_with(&argv, None, &host, &Default::default(), &Default::default());
+                assert_eq!(result.is_ok(), fits, "{argv:?}, limit {limit} KiB: {result:?}");
             }
         }
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn inkling_dflash_replaces_mtp_and_charges_the_draft_once() {
-        let dir = std::env::temp_dir().join(format!("crucible-dflash-admission-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
+        let tmp = TempDir::new("crucible-dflash-admission");
+        let dir = &tmp.0;
         fs::write(dir.join("config.json"), r#"{"model_type":"inkling2_loop"}"#).unwrap();
         fs::write(dir.join("model.safetensors.index.json"), r#"{"metadata":{"total_size":15032385536}}"#).unwrap();
         let moe = MoeFit { dflash: true, prefill: Some(256), ..Default::default() };
@@ -2427,7 +2438,7 @@ mod tests {
         let check = |kb| {
             let host = HostMemory { mem_total_kb: Some(kb), mem_available_kb: None, hard_cap_kb: None, kfd_gfx: vec![], class: MemoryClass::Small };
             check_serve_text_uma(&ServeVisionCheck {
-                checkpoint: &dir, host: &host, streams: 2, ctx, short_streams: 0, short_ctx: 0,
+                checkpoint: dir, host: &host, streams: 2, ctx, short_streams: 0, short_ctx: 0,
                 cache_mib: 0, reserve_override_mib: Some(1024), static_backend: false, kv_min_segments: 0,
                 moe_base: moe, ple_host_active: false, mtp_window: 0, kv_cache_dtype: None, expert_stream: None,
             })
@@ -2437,7 +2448,6 @@ mod tests {
         let exact = check(kb);
         fs::write(dir.join("config.json"), r#"{"model_type":"inkling2_loop","mtp_config":{}}"#).unwrap();
         let with_mtp = check(kb);
-        fs::remove_dir_all(dir).unwrap();
         assert!(matches!(tight, VisionUmaOutcome::Refuse(_)));
         assert!(matches!(exact, VisionUmaOutcome::Fit));
         assert!(matches!(with_mtp, VisionUmaOutcome::Fit));
@@ -2445,37 +2455,36 @@ mod tests {
 
     #[test]
     fn direct_inkling_refuses_when_even_one_stream_exceeds_the_budget() {
-        let dir = std::env::temp_dir().join(format!("crucible-direct-inkling-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
+        let tmp = TempDir::new("crucible-direct-inkling");
+        let dir = &tmp.0;
         fs::write(dir.join("config.json"), r#"{"model_type":"inkling2_loop"}"#).unwrap();
         fs::write(dir.join("model.safetensors.index.json"), r#"{"metadata":{"total_size":15032385536}}"#).unwrap();
         let host = HostMemory {
             mem_total_kb: Some(32 << 20), mem_available_kb: Some(32 << 20), hard_cap_kb: None, kfd_gfx: vec![], class: MemoryClass::Small,
         };
         let mut req = ServeVisionCheck {
-            checkpoint: &dir, host: &host, streams: 1, ctx: 1_048_576, short_streams: 0, short_ctx: 0,
+            checkpoint: dir, host: &host, streams: 1, ctx: 1_048_576, short_streams: 0, short_ctx: 0,
             cache_mib: 0, reserve_override_mib: None, static_backend: true, kv_min_segments: 0, moe_base: MoeFit::default(),
             ple_host_active: false, mtp_window: 0, kv_cache_dtype: None, expert_stream: None,
         };
         let large = check_serve_text_uma(&req);
         req.ctx = 32_768;
         let small = check_serve_text_uma(&req);
-        fs::remove_dir_all(dir).unwrap();
         assert!(matches!(small, VisionUmaOutcome::Fit));
         assert!(matches!(large, VisionUmaOutcome::Refuse(msg) if msg.contains("Inkling") && msg.contains("--ctx")));
     }
 
     #[test]
     fn cgroup_v2_credits_only_clean_inactive_files() {
-        let root = std::env::temp_dir().join(format!("crucible-v2-clean-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
+        let tmp = TempDir::new("crucible-v2-clean");
+        let root = &tmp.0;
         let group = root.join("fs/cgroup/job");
         fs::create_dir_all(root.join("self")).unwrap();
         fs::create_dir_all(&group).unwrap();
         fs::write(root.join("self/cgroup"), "0::/job\n").unwrap();
         fs::write(group.join("memory.max"), (120 * BYTES_PER_GIB).to_string()).unwrap();
         fs::write(group.join("memory.current"), (115 * BYTES_PER_GIB).to_string()).unwrap();
-        let room = || cgroup_room(&root, &root).unwrap();
+        let room = || cgroup_room(root, root).unwrap();
         let stat = group.join("memory.stat");
         assert_eq!(room(), 5 * BYTES_PER_GIB);
         fs::write(&stat, "inactive_file 4096\nfile_dirty invalid\nfile_writeback 0").unwrap();
@@ -2485,38 +2494,36 @@ mod tests {
         assert_eq!(room(), 112 * BYTES_PER_GIB);
         fs::write(&stat, format!("inactive_file 4096\nfile_dirty {}\nfile_writeback 1", u64::MAX)).unwrap();
         assert_eq!(room(), 5 * BYTES_PER_GIB);
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn cgroup_v1_credits_only_clean_inactive_files_in_the_subtree() {
-        let root = std::env::temp_dir().join(format!("crucible-v1-clean-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
+        let tmp = TempDir::new("crucible-v1-clean");
+        let root = &tmp.0;
         let group = root.join("fs/cgroup/memory/job");
         fs::create_dir_all(root.join("self")).unwrap();
         fs::create_dir_all(&group).unwrap();
         fs::write(root.join("self/cgroup"), "5:memory:/job/child\n").unwrap();
         fs::write(group.join("memory.limit_in_bytes"), (64 * BYTES_PER_GIB).to_string()).unwrap();
         fs::write(group.join("memory.usage_in_bytes"), (65 * BYTES_PER_GIB).to_string()).unwrap();
-        assert_eq!(cgroup_room(&root, &root), Some(0));
+        assert_eq!(cgroup_room(root, root), Some(0));
         fs::write(group.join("memory.stat"), format!(
             "inactive_file 0\ntotal_inactive_file {}\ntotal_dirty {}\ntotal_writeback {}\n",
             56 * BYTES_PER_GIB, BYTES_PER_GIB, 2 * BYTES_PER_GIB)).unwrap();
-        assert_eq!(cgroup_room(&root, &root), Some(52 * BYTES_PER_GIB));
-        fs::remove_dir_all(root).unwrap();
+        assert_eq!(cgroup_room(root, root), Some(52 * BYTES_PER_GIB));
     }
 
     #[test]
     fn incomplete_pressure_counters_do_not_create_free_ram() {
-        let root = std::env::temp_dir().join(format!("crucible-bad-usage-{}", std::process::id()));
+        let tmp = TempDir::new("crucible-bad-usage");
+        let root = &tmp.0;
         let group = root.join("fs/cgroup");
         fs::create_dir_all(root.join("self")).unwrap();
         fs::create_dir_all(&group).unwrap();
         fs::write(root.join("self/cgroup"), "0::/\n").unwrap();
         fs::write(group.join("memory.max"), (64 * BYTES_PER_GIB).to_string()).unwrap();
         fs::write(group.join("memory.current"), "invalid").unwrap();
-        let available = probe_host(&root, &root).mem_available_kb;
-        fs::remove_dir_all(root).unwrap();
+        let available = probe_host(root, root).mem_available_kb;
         assert_eq!(available, Some(0));
         assert_eq!(parse_meminfo("MemAvailable: 7 kB\nCmaFree: -1 kB\n").1, Some(0));
     }
@@ -2536,7 +2543,8 @@ mod tests {
 
     #[test]
     fn legacy_memory_limit_can_be_lower_than_lxc_meminfo() {
-        let root = std::env::temp_dir().join(format!("crucible-legacy-limit-{}", std::process::id()));
+        let tmp = TempDir::new("crucible-legacy-limit");
+        let root = &tmp.0;
         let group = root.join("fs/cgroup/memory/job");
         fs::create_dir_all(root.join("self")).unwrap();
         fs::create_dir_all(&group).unwrap();
@@ -2544,22 +2552,21 @@ mod tests {
         fs::write(root.join("self/cgroup"), "5:memory:/job\n").unwrap();
         fs::write(group.join("memory.limit_in_bytes"), (64 * BYTES_PER_GIB).to_string()).unwrap();
         fs::write(group.join("memory.usage_in_bytes"), (9 * BYTES_PER_GIB).to_string()).unwrap();
-        let budget = admission_budget_bytes(&probe_host(&root, &root));
-        fs::remove_dir_all(root).unwrap();
+        let budget = admission_budget_bytes(&probe_host(root, root));
         assert_eq!(budget, Some(55 * BYTES_PER_GIB));
     }
 
     #[test]
     fn low_gtt_limits_admission_not_the_setup_target() {
-        let root = std::env::temp_dir().join(format!("crucible-gtt-target-{}", std::process::id()));
+        let tmp = TempDir::new("crucible-gtt-target");
+        let root = &tmp.0;
         let dev = root.join("class/drm/card0/device");
         fs::create_dir_all(&dev).unwrap();
         fs::write(root.join("meminfo"), "MemTotal: 98566144 kB\nMemAvailable: 94371840 kB\n").unwrap();
         fs::write(dev.join("mem_info_gtt_total"), (47 * BYTES_PER_GIB).to_string()).unwrap();
         fs::write(dev.join("mem_info_gtt_used"), "0").unwrap();
-        let host = probe_host(&root, &root);
-        let status = crate::cli::zero_config::check_kernel_gtt(&root, &root, &host);
-        fs::remove_dir_all(root).unwrap();
+        let host = probe_host(root, root);
+        let status = crate::cli::zero_config::check_kernel_gtt(root, root, &host);
         assert_eq!(admission_budget_bytes(&host), Some(47 * BYTES_PER_GIB));
         assert_eq!(host.mem_total_kb, Some(94 * KIB_PER_GIB));
         assert!(status.contains("below"), "{status}");
@@ -2567,38 +2574,39 @@ mod tests {
 
     #[test]
     fn unreadable_gtt_usage_cannot_turn_host_ram_into_device_capacity() {
-        let root = std::env::temp_dir().join(format!("crucible-gtt-usage-{}", std::process::id()));
+        let tmp = TempDir::new("crucible-gtt-usage");
+        let root = &tmp.0;
         let dev = root.join("class/drm/card0/device");
         fs::create_dir_all(&dev).unwrap();
         fs::write(root.join("meminfo"), "MemTotal: 134217728 kB\nMemAvailable: 125829120 kB\n").unwrap();
         fs::write(dev.join("mem_info_gtt_total"), (47 * BYTES_PER_GIB).to_string()).unwrap();
-        let missing = probe_host(&root, &root);
+        let missing = probe_host(root, root);
         fs::write(dev.join("mem_info_gtt_used"), "unknown").unwrap();
         fs::write(dev.join("mem_info_vram_total"), (4 * BYTES_PER_GIB).to_string()).unwrap();
         fs::write(dev.join("mem_info_vram_used"), BYTES_PER_GIB.to_string()).unwrap();
-        let partial = probe_host(&root, &root);
-        fs::remove_dir_all(root).unwrap();
+        let partial = probe_host(root, root);
         assert_eq!(admission_budget_bytes(&missing), Some(0));
         assert_eq!(admission_budget_bytes(&partial), Some(3 * BYTES_PER_GIB));
     }
 
     #[test]
     fn exhausted_gtt_without_vram_usage_does_not_count_vram_as_free() {
-        let root = std::env::temp_dir().join(format!("crucible-gtt-limit-{}", std::process::id()));
+        let tmp = TempDir::new("crucible-gtt-limit");
+        let root = &tmp.0;
         let dev = root.join("class/drm/card0/device");
         fs::create_dir_all(&dev).unwrap();
         fs::write(root.join("meminfo"), "MemTotal: 134217728 kB\nMemAvailable: 125829120 kB\n").unwrap();
         fs::write(dev.join("mem_info_gtt_total"), (96 * BYTES_PER_GIB).to_string()).unwrap();
         fs::write(dev.join("mem_info_gtt_used"), u64::MAX.to_string()).unwrap();
         fs::write(dev.join("mem_info_vram_total"), (4 * BYTES_PER_GIB).to_string()).unwrap();
-        let budget = effective_budget_bytes(&probe_host(&root, &root));
-        fs::remove_dir_all(root).unwrap();
+        let budget = effective_budget_bytes(&probe_host(root, root));
         assert_eq!(budget, Some(0));
     }
 
     #[test]
     fn hard_limits_survive_the_reclaimable_memory_allowance() {
-        let root = std::env::temp_dir().join(format!("crucible-hard-limits-{}", std::process::id()));
+        let tmp = TempDir::new("crucible-hard-limits");
+        let root = &tmp.0;
         let group = root.join("fs/cgroup/parent/job");
         let dev = root.join("class/drm/card0/device");
         for dir in [root.join("self"), group.clone(), dev.clone()] {
@@ -2608,7 +2616,7 @@ mod tests {
         fs::write(root.join("self/cgroup"), "0::/parent/job\n").unwrap();
         fs::write(group.join("memory.max"), "max").unwrap();
         let check = |gib: u64| {
-            let host = probe_host(&root, &root);
+            let host = probe_host(root, root);
             assert_eq!(host.mem_available_kb, Some(gib * KIB_PER_GIB));
             assert_eq!(admission_budget_bytes(&host), Some(gib * BYTES_PER_GIB));
         };
@@ -2623,16 +2631,15 @@ mod tests {
         // The QSA planning allowance cannot turn a 50 GiB physical ceiling into 54 GiB at startup.
         fs::write(root.join("config.json"), r#"{"model_type":"qwen4"}"#).unwrap();
         fs::write(root.join("model.safetensors.index.json"), r#"{"metadata":{"total_size":53687091200}}"#).unwrap();
-        let host = probe_host(&root, &root);
+        let host = probe_host(root, root);
         let decision = check_serve_text_uma(&ServeVisionCheck {
-            checkpoint: &root, host: &host, streams: 1, ctx: 4096, short_streams: 0, short_ctx: 0,
+            checkpoint: root, host: &host, streams: 1, ctx: 4096, short_streams: 0, short_ctx: 0,
             cache_mib: 0, reserve_override_mib: Some(1024), static_backend: false, kv_min_segments: 1,
             moe_base: MoeFit::default(), ple_host_active: false, mtp_window: 0, kv_cache_dtype: None, expert_stream: None,
         });
         assert!(matches!(decision, VisionUmaOutcome::Refuse(msg) if msg.contains("50.0 GiB budget")));
         fs::write(parent.join("memory.current"), u64::MAX.to_string()).unwrap();
         check(0);
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

@@ -2703,6 +2703,48 @@ mod tests {
     }
 
     #[test]
+    fn dflash_and_no_ple_qsa_replay_match_both_phases_in_run_main() {
+        use super::super::uma_fit::{HostMemory, MemoryClass};
+
+        // Repro 1 (R2-H1): 96 GB Inkling 2 with --dflash and no --conversation-cache-mib must not self-refuse in run::main.
+        let ink = Scratch::new("inkling-dflash-replay-96g");
+        std::fs::write(ink.0.join("config.json"), r#"{"model_type":"inkling2_loop"}"#).unwrap();
+        std::fs::write(ink.0.join("model.safetensors.index.json"), format!(r#"{{"metadata":{{"total_size":{}}}}}"#, 14u64 << 30)).unwrap();
+        let host_96 = HostMemory {
+            mem_total_kb: Some(93 << 20), mem_available_kb: Some(88 << 20),
+            hard_cap_kb: None, kfd_gfx: vec!["gfx1151".into()], class: MemoryClass::Mid96G,
+        };
+        let ink_s = ink.0.to_str().unwrap();
+        let argv = ["crucible", "--offline", "--no-state-dir", ink_s, "--dflash", ink_s].map(String::from);
+        let prepared = super::super::zero_config::prepare_serve_with(&argv, None, &host_96, &Default::default(), &Default::default()).unwrap();
+        assert!(prepared.argv.iter().any(|a| a == "--conversation-cache-mib"), "{:?}", prepared.argv);
+        let mut spy = SpyStartup::new(prepared.argv).with_host_memory(host_96.clone());
+        assert_eq!(main(&mut spy), Flow::Return(0), "{:?}: {}", spy.argv, spy.stderr);
+
+        // Repro 3 (R2-H1): busy 96 GB Qwen4 MoE with --dflash and no --conversation-cache-mib must not self-refuse in run::main.
+        let q4 = qsa_checkpoint("qwen4-dflash-replay-busy-96g", "qwen4_moe", 24);
+        let host_busy_96 = HostMemory {
+            mem_total_kb: Some(93 << 20), mem_available_kb: Some(42 << 20),
+            hard_cap_kb: None, kfd_gfx: vec!["gfx1151".into()], class: MemoryClass::Mid96G,
+        };
+        let q4_s = q4.0.to_str().unwrap();
+        replay_qsa(&q4.0, &host_busy_96, &["--dflash", q4_s]).unwrap();
+
+        // Repro M1: 128 GB qwen4_exp 93 GiB without a PLE sidecar must step down cleanly instead of over-committing 2 full + 2 short.
+        let fn_no_ple = Scratch::new("flash-next-93g-no-ple");
+        std::fs::write(fn_no_ple.0.join("config.json"), r#"{"model_type":"qwen4_exp","hidden_size":2048}"#).unwrap();
+        std::fs::write(
+            fn_no_ple.0.join("model.safetensors.index.json"),
+            format!(r#"{{"metadata":{{"total_size":{}}}}}"#, 93u64 << 30),
+        ).unwrap();
+        let host_128 = HostMemory {
+            mem_total_kb: Some(131_156_768), mem_available_kb: Some(120 << 20),
+            hard_cap_kb: None, kfd_gfx: vec![], class: MemoryClass::Full128G,
+        };
+        replay_qsa(&fn_no_ple.0, &host_128, &[]).unwrap();
+    }
+
+    #[test]
     fn qsa_replay_colocated_vision() {
         use super::super::uma_fit::{HostMemory, MemoryClass};
         let host = HostMemory {
