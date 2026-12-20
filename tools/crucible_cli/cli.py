@@ -466,6 +466,9 @@ def status(host, repo):
     return 0
 
 
+_EXEC_NOEXEC_ERRNOS = frozenset({errno.EACCES, errno.ENOEXEC, errno.EISDIR, errno.ETXTBSY})
+
+
 def _resolve_crucible_bin(repo):
     """Return build/crucible (or rust/target/release/crucible fallback) when present, else None."""
     root = Path(repo)
@@ -475,16 +478,20 @@ def _resolve_crucible_bin(repo):
     return None
 
 
-def _private_runtime_lib(repo):
-    """Return <repo>/.crucible/rocm-runtime/lib when it holds a usable libamdhip64.so.7+ library, else None."""
+def _private_runtime_lib(host, repo):
+    """Return <repo>/.crucible/rocm-runtime/lib when no supported system/env ROCm runtime is present, else None."""
+    if rocm.detect(host).state in ("current", "tested"):
+        return None
     rt = rocm.private(Path(repo) / ".crucible")
     return rt.lib if rt is not None else None
 
 
 def _prepend_ld_library_path(env, lib_dir):
-    """Return a copy of ENV with LIB_DIR prepended to LD_LIBRARY_PATH unless already present."""
+    """Return a copy of ENV with LIB_DIR prepended to LD_LIBRARY_PATH unless already present or unsafe."""
     merged = dict(env)
     lib_str = os.path.abspath(os.fspath(lib_dir))
+    if not lib_str or ":" in lib_str:
+        return merged
     existing = merged.get("LD_LIBRARY_PATH", "")
     if lib_str in (os.path.normpath(entry) for entry in existing.split(":") if entry):
         return merged
@@ -493,13 +500,8 @@ def _prepend_ld_library_path(env, lib_dir):
 
 
 def _wants_help(args):
-    """True when -h or --help appears before any '--' end-of-options marker."""
-    for arg in args:
-        if arg == "--":
-            return False
-        if arg in ("-h", "--help"):
-            return True
-    return False
+    """True only when the first argument after the subcommand is -h or --help."""
+    return bool(args) and args[0] in ("-h", "--help")
 
 
 def _forward_binary(argv, host, repo):
@@ -515,7 +517,9 @@ def _forward_binary(argv, host, repo):
         host.out(f"No Crucible binary found at {expected}. Run ./crucible setup or make crucible first.")
         return 1
     env = dict(host.env)
-    rt_lib = _private_runtime_lib(repo)
+    if host.uid == 0:
+        env.setdefault("CRUCIBLE_NO_UPDATE_CHECK", "1")
+    rt_lib = _private_runtime_lib(host, repo)
     if rt_lib is not None:
         env = _prepend_ld_library_path(env, rt_lib)
     full_argv = [os.path.abspath(os.fspath(binary)), *argv]
@@ -523,24 +527,28 @@ def _forward_binary(argv, host, repo):
         return host.runner.exec(full_argv, env=env)
     except OSError as exc:
         host.out(f"Failed to run {binary}: {exc}")
-        return 126 if exc.errno == errno.EACCES else 127
+        return 126 if exc.errno in _EXEC_NOEXEC_ERRNOS else 127
 
 
 def main(argv=None, host=None, repo=None):
     repo = Path(repo) if repo else Path(__file__).resolve().parents[2]
     raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv[:1] == ["--"] and len(raw_argv) >= 2 and raw_argv[1] in FORWARDED_COMMANDS:
+        raw_argv = raw_argv[1:]
     if raw_argv and raw_argv[0] in FORWARDED_COMMANDS:
         host = host or Host.real()
         from dataclasses import replace
         emit = host.out
         host = replace(host, out=lambda text: emit(output_text(repo, text)))
         return _forward_binary(raw_argv, host, repo)
-    args = parser(repo).parse_args(argv)
+    args = parser(repo).parse_args(raw_argv)
     host = host or Host.real()
     # Keep the caller's Host unchanged. All command hints, including JSON fixes, use this install's launcher.
     from dataclasses import replace
     emit = host.out
     host = replace(host, out=lambda text: emit(output_text(repo, text)))
+    if args.cmd in FORWARDED_COMMANDS:
+        return _forward_binary([args.cmd, *args.args], host, repo)
     read_only = args.cmd in ("doctor", "models") or (args.cmd == "service" and args.service_cmd in ("status", "logs")) or (
         args.cmd == "update" and args.check)
     if host.uid == 0 and not read_only:
