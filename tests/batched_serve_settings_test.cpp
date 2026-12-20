@@ -122,6 +122,13 @@ int main() {
     catch (const std::invalid_argument& error) { threw=std::string(error.what())=="fit must be auto or off"; }
     assert(threw);
   }
+  const auto kv = parse({"--streams", "1", "--kv-min-segments", "4", "--kv-idle-shrink-seconds", "0.25"});
+  assert(kv.kv_min_segments == 4 && kv.kv_idle_shrink_seconds == 0.25);
+  for (const char* bad : {"-1", "nan", "inf", "1.0x"}) {
+    bool threw = false;
+    try { parse({"--streams", "1", "--kv-idle-shrink-seconds", bad}); } catch (const std::exception&) { threw = true; }
+    assert(threw);
+  }
   // Cache probation (batch_conversation_cache.h): on unless turned off.
   assert(parse({"--streams","4"}).cache_probation && !parse({"--streams","4","--cache-probation","0"}).cache_probation);
   assert(parse({"--streams","4"}).cache_idle_minutes==30 &&

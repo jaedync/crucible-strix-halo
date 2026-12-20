@@ -261,7 +261,8 @@ struct Test {
 
 void Startup() {
   Test t({"--streams", "1", "--prefill", "16", "--ctx", "65536", "--mtp-window", "4096", "--vision", "0",
-          "--conversation-cache-mib", "0", "--host-reserve-mib", "11264", "--fit", "off"});
+          "--conversation-cache-mib", "0", "--host-reserve-mib", "11264", "--fit", "off",
+          "--kv-min-segments", "4", "--kv-idle-shrink-seconds", "0"});
   const auto& ready = t.lines[0];
   CHECK(ready.at("protocol") == "\"batch-v1\"" && ready.at("family") == "\"nemochonk\"");
   CHECK(ready.at("context") == "65536" && ready.at("streams") == "1" && ready.at("slot_contexts") == "[65536]");
@@ -275,6 +276,7 @@ void Startup() {
   CHECK(mock.load.mtp_window == 4096 && mock.config.slots == 1 && mock.config.slot_contexts == std::vector<int>{65536});
   CHECK(mock.config.cache_mib == 0 && !mock.config.fit && mock.config.host_reserve_mib == 11264);
   CHECK(mock.load.host_reserve_mib == 11264);
+  CHECK(mock.config.kv_min_segments == 4 && mock.config.kv_idle_shrink_seconds == 0.0);
   t.Send(R"({"op":"ping"})", "ping");
   CHECK(t.lines.size() == 1);
   t.Send(R"({"op":"shutdown"})", "shutdown");
@@ -318,6 +320,7 @@ void StartupErrors() {
   };
   mock = {};
   for (const auto& args : std::vector<std::vector<std::string>>{
+           {"--kv-idle-shrink-seconds", "-1"}, {"--kv-min-segments", "257"},
            {"--streams", "0"}, {"--streams", "17"}, {"--streams", "1x"}, {"--streams", "1", "--ctx"},
            {"--streams", "1", "--ctx", "0"}, {"--streams", "1", "--ctx", "1048577"},
            {"--streams", "1", "--prefill", "32"}, {"--streams", "1", "--mtp-window", "262145"},

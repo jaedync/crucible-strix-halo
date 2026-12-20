@@ -538,6 +538,7 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
     if let Err(msg) = super::temp_env::check_temp_env_os_in_with(&cwd, |name| m.s.env_os(name)) {
         return Err(m.error(&msg));
     }
+    let (kv_idle_seconds, kv_min_segments) = args.kv_pool_controls().map_err(|msg| m.error(msg))?;
     let family = hy4_start(m, args)?;
     let hy4 = family.model == ModelFamily::Hy4;
     let mut expert_fingerprint: Option<String> = None;
@@ -797,6 +798,13 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
         )));
     }
     let short_streams = args.int("short_streams").unwrap_or(0);
+    if kv_idle_seconds.is_some() || kv_min_segments != 0 {
+        let qsa = matches!(family.model, ModelFamily::Qwen4Moe | ModelFamily::Qwen4Dense | ModelFamily::FlashNext);
+        let fixed_slots = serial || short_streams != 0 || m.s.env_os("CRUCIBLE_LOOP_ADAPTER").is_some();
+        if matches!(family.model, ModelFamily::Hy4 | ModelFamily::Inkling) || (qsa && fixed_slots) {
+            return Err(m.error("--kv-idle-shrink-seconds and --kv-min-segments require a paged KV pool"));
+        }
+    }
     let short_ctx = args.int("short_ctx").unwrap_or(0);
     let streams = args.int("streams");
     if (short_streams != 0 || short_ctx != 0)
@@ -956,6 +964,7 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
                 short_ctx: if serial { 0 } else { short_ctx },
                 cache_mib: conversation_cache_mib,
                 reserve_override_mib: uma_reserve_override,
+                kv_min_segments,
                 expert_stream: expert_stream.as_ref(),
             };
             if vision_on {
@@ -1056,7 +1065,13 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
         }
         engine_options.extend(["--pd-config".into(), path]);
     }
-    // Sent only when set, so the default engine command stays as before.
+    // Both serve paths use crucible_serve_cfg_t.args. Omit defaults for older plugins.
+    if let Some(seconds) = kv_idle_seconds {
+        engine_options.extend(["--kv-idle-shrink-seconds".into(), seconds.to_string()]);
+    }
+    if kv_min_segments != 0 {
+        engine_options.extend(["--kv-min-segments".into(), kv_min_segments.to_string()]);
+    }
     if let Some(h) = host_reserve {
         engine_options.extend(["--host-reserve-mib".into(), h.to_string()]);
     }
@@ -2448,6 +2463,39 @@ mod tests {
     }
 
     #[test]
+    fn kv_shrink_options_reach_the_engine_and_reject_invalid_values() {
+        let q4 = Scratch::new("spy-kv-shrink");
+        std::fs::write(q4.0.join("config.json"), r#"{"model_type":"qwen4_moe","hidden_size":2048}"#).unwrap();
+        let spy = |extra: &[&str]| {
+            let mut argv = vec!["crucible".into(), q4.0.to_string_lossy().into_owned(), "--no-update-check".into()];
+            argv.extend(extra.iter().map(|s| s.to_string()));
+            SpyStartup::new(argv)
+        };
+        let idle = "--kv-idle-shrink-seconds";
+        let floor = "--kv-min-segments";
+        let mut defaults = spy(&[]);
+        assert_eq!(main(&mut defaults), Flow::Return(0));
+        assert!(!defaults.engine_options.iter().any(|s| s == idle || s == floor));
+        let mut looped = spy(&[idle, "0"]).with_env("CRUCIBLE_LOOP_ADAPTER", "adapter");
+        assert_ne!(main(&mut looped), Flow::Return(0));
+        assert!(looped.stderr.contains("require a paged KV pool"));
+        let mut auto = spy(&[floor, "0"]);
+        assert_eq!(main(&mut auto), Flow::Return(0));
+        assert_eq!(auto.engine_options, defaults.engine_options);
+        for seconds in ["0", "3.25"] {
+            let mut custom = spy(&[idle, seconds, floor, "4"]);
+            assert_eq!(main(&mut custom), Flow::Return(0));
+            assert!(custom.engine_options.windows(2).any(|w| w == [idle, seconds]));
+            assert!(custom.engine_options.windows(2).any(|w| w == [floor, "4"]));
+        }
+        for bad in [[idle, "-1"], [idle, "nan"], [idle, "inf"], [idle, "1e999"], [floor, "-1"], [floor, "4294967296"]] {
+            let mut invalid = spy(&bad);
+            assert_ne!(main(&mut invalid), Flow::Return(0), "{bad:?}");
+            assert!(invalid.engine_options.is_empty());
+        }
+    }
+
+    #[test]
     fn memory_reserve_gib_sets_both_reserves_and_respects_specific_overrides() {
         let q4 = Scratch::new("spy-mem-res");
         std::fs::write(q4.0.join("config.json"), r#"{"model_type":"qwen4_moe","hidden_size":2048}"#).unwrap();
@@ -2550,6 +2598,13 @@ mod tests {
         assert_eq!(main(&mut spy_q4), Flow::Return(0));
         assert_eq!(spy_q4.service_has_vision, Some(false));
         assert!(spy_q4.stderr.contains(formats::VISION_DEGRADED_NOTE), "{}", spy_q4.stderr);
+
+        // One 262144-token stream already budgets 16 segments. The 17th exceeds the 64 MiB margin.
+        let mut floor_args = spy_q4.argv.clone();
+        floor_args.extend(["--kv-min-segments".into(), "17".into()]);
+        let mut floor = SpyStartup::new(floor_args).with_host_memory(tight_q4.clone());
+        assert_ne!(main(&mut floor), Flow::Return(0));
+        assert!(floor.stderr.contains("UMA memory fit"), "{}", floor.stderr);
 
         // --serial mode also degrades auto-vision on tight UMA.
         let text_need_serial = uma_fit::qwen_or_flashnext_need_bytes(
@@ -2737,6 +2792,21 @@ mod tests {
         assert_eq!(main(&mut spy_dsv), Flow::Return(0));
         assert_eq!(spy_dsv.service_has_vision, Some(false));
         assert!(spy_dsv.stderr.contains(formats::VISION_DEGRADED_NOTE), "{}", spy_dsv.stderr);
+
+        // A single segment holds one 256K DeepSeek context. An explicit floor of one frees 222.5 MiB.
+        let mut single = spy_dsv.argv.clone();
+        single.extend(["--kv-min-segments".into(), "1".into(), "--no-vision".into()]);
+        let mut single = SpyStartup::new(single)
+            .with_host_memory(host_kb(dsv_text_need - (128 << 20), MemoryClass::Full128G));
+        assert_eq!(main(&mut single), Flow::Return(0), "{}", single.stderr);
+
+        // Both fits include the context floor already. One more segment exceeds the 64 MiB margin.
+        for (mut spy, segments) in [(spy_glm, "17"), (spy_dsv, "3")] {
+            spy.argv.extend(["--kv-min-segments".into(), segments.into()]);
+            spy.stderr.clear();
+            assert_ne!(main(&mut spy), Flow::Return(0));
+            assert!(spy.stderr.contains("UMA memory fit"), "{}", spy.stderr);
+        }
     }
 
     #[test]

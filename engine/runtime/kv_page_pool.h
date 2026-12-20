@@ -10,6 +10,7 @@
 #include <array>
 #include <cctype>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <deque>
 #include <limits>
@@ -290,7 +291,10 @@ struct PageRelocationDesc {
   bool operator==(const PageRelocationDesc&) const = default;
 };
 
+enum class ShrinkReason { Manual, Idle, Pressure };
+
 struct ShrinkResult {
+  uint32_t cold_pages_evicted = 0;
   bool started = false;
   bool ready_to_finalize = false;
   uint32_t segment_id = 0;
@@ -309,6 +313,8 @@ struct PoolStats {
   uint64_t deduplicated_pages = 0;
   uint64_t cow_copies = 0;
   uint64_t cold_evictions = 0;
+  uint64_t idle_shrink_evicted_pages = 0;
+  uint64_t pressure_shrink_evicted_pages = 0;
   uint64_t probation_evictions = 0;
   uint64_t protected_evictions = 0;
   uint64_t probation_promotions = 0;
@@ -505,6 +511,22 @@ class KvPagePool {
     return seg_id;
   }
 
+  uint32_t TailSegmentId() const noexcept { return segments_.empty() ? 0 : AllocatedSegments() - 1; }
+  uint32_t TailSegmentColdPages() const noexcept { return segments_.empty() ? 0 : segments_.back().pages_cold; }
+
+  // The timer and the retirement decision must use the same occupancy threshold (#176).
+  bool WithinIdleShrinkCap() const noexcept {
+    const uint32_t occupied = counts_.active_unique_pages + counts_.cold_cached_pages;
+    return AllocatedSegments() > min_segments_ && occupied <= TailSegmentId() * pages_per_segment_ / 2;
+  }
+
+  bool CanIdleShrinkTailSegment() const noexcept {
+    if (!WithinIdleShrinkCap() || TailSegmentColdPages() != 0 || retiring_seg_) return false;
+    // In-flight spills can leave too few free destinations. Never evict a prefix to relocate active pages.
+    const auto& tail = segments_.back();
+    return counts_.free_pages - tail.pages_free >= tail.pages_active;
+  }
+
   bool CanShrinkTailSegment() const noexcept {
     if (retiring_seg_.has_value()) return false;
     if (segments_.size() <= min_segments_) return false;
@@ -520,10 +542,12 @@ class KvPagePool {
   // touching it (spilling cold leaves in the retiring segment if allow_spill_cold), and relocates
   // every active page in it to non-retiring segments. Caller must execute GPU copies for
   // res.relocations, rebind res.remapped_seq_ids, synchronize GPU, and then call FinalizeShrinkTailSegment.
-  ShrinkResult BeginShrinkTailSegment(PoolClock clock, bool allow_spill_cold) {
+  ShrinkResult BeginShrinkTailSegment(PoolClock clock, bool allow_spill_cold,
+                                      ShrinkReason reason = ShrinkReason::Manual) {
     ShrinkResult res;
-    if (!CanShrinkTailSegment()) return res;
-    const uint32_t tail_id = static_cast<uint32_t>(segments_.size()) - 1;
+    if (!CanShrinkTailSegment() || (reason == ShrinkReason::Idle && !CanIdleShrinkTailSegment())) return res;
+    const uint64_t before = stats_.cold_evictions;
+    const uint32_t tail_id = TailSegmentId();
     segments_[tail_id].state = SegmentState::Retiring;
     retiring_seg_ = tail_id;
     res.started = true;
@@ -560,6 +584,9 @@ class KvPagePool {
     res.ready_to_finalize =
         (tail.pages_active == 0 && tail.pages_cold == 0 && tail.pages_spilling == 0 &&
          tail.pages_free == pages_per_segment_);
+    // Count descendants in other segments and any cold victims needed for relocation.
+    res.cold_pages_evicted = static_cast<uint32_t>(stats_.cold_evictions - before);
+    if (res.cold_pages_evicted) RecordShrinkEvictions(res, reason, clock.now_s);
     return res;
   }
 
@@ -1697,6 +1724,19 @@ class KvPagePool {
     return seg_id;
   }
 
+  void RecordShrinkEvictions(const ShrinkResult& res, ShrinkReason reason, double now_s) {
+    if (reason == ShrinkReason::Pressure) stats_.pressure_shrink_evicted_pages += res.cold_pages_evicted;
+    if (reason == ShrinkReason::Idle) stats_.idle_shrink_evicted_pages += res.cold_pages_evicted;
+    constexpr double kLogIntervalSeconds = 30.0;
+    if (now_s - last_shrink_log_s_ < kLogIntervalSeconds) return;
+    last_shrink_log_s_ = now_s;
+    const char* label = reason == ShrinkReason::Pressure ? "pressure" : reason == ShrinkReason::Idle ? "idle" : "manual";
+    std::fprintf(stderr, "kv_pool: shrink evicted %u cold pages (~%llu tokens) from segment %u "
+                         "(reason=%s, cold_remaining=%u, segments=%u)\n",
+                 res.cold_pages_evicted, static_cast<unsigned long long>(res.cold_pages_evicted) * kKvPageTokens,
+                 res.segment_id, label, counts_.cold_cached_pages, AllocatedSegments() - 1);
+  }
+
   void EvictColdSubtree(uint32_t node_id, uint32_t retiring_seg_id, PoolClock clock, bool allow_spill_retiring) {
     if (node_id == kInvalidTreeNode || !nodes_[node_id].alive) return;
     // Post-order detach all cold children first so this node becomes a leaf.
@@ -2006,6 +2046,7 @@ class KvPagePool {
   SpillBudget spill_budget_;
   PoolCounts counts_{};
   PoolStats stats_{};
+  double last_shrink_log_s_ = -std::numeric_limits<double>::infinity();
 
   uint32_t pages_per_segment_ = 0;
   uint32_t min_segments_ = 1;

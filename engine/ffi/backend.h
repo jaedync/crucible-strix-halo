@@ -4,6 +4,8 @@
 // libcrucible_inkling2.so and inkling2_backend.cc for host CPU tests), and the CPU fake (fake_backend.cc). A shared
 // library links exactly one.
 #pragma once
+#include <charconv>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -77,7 +79,7 @@ struct SessionConfig {
   uint32_t kv_pages_per_segment = 0;  // 0 => default 1024 in dynamic segment mode.
   uint32_t kv_min_segments = 0;       // 0 => default 2 (lean startup).
   uint32_t kv_max_segments = 0;       // 0 => auto-fit from host UMA headroom.
-  double kv_idle_shrink_seconds = 45.0;  // Idle contraction hysteresis (30-60s).
+  double kv_idle_shrink_seconds = 45.0;  // Zero disables idle contraction, not pressure relief.
   // Internal C++ test toggle (no CLI/env switch): false keeps flat slots for bit-exact parity tests.
   bool kv_pool_enabled = true;
   std::string state_dir;           // Optional async SSD spill directory (--state-dir).
@@ -209,6 +211,15 @@ class ServeEnded : public Failure {
  private:
   int exit_status_;
 };
+
+inline double ParseKvIdleShrinkSeconds(std::string_view value) {
+  double seconds = 0;
+  const auto end = value.data() + value.size();
+  const auto parsed = std::from_chars(value.data(), end, seconds);
+  if (parsed.ec != std::errc{} || parsed.ptr != end || !std::isfinite(seconds) || seconds < 0.0)
+    throw ServeEnded(CRUCIBLE_E_INVALID_ARGUMENT, 2, "--kv-idle-shrink-seconds must be finite and nonnegative");
+  return seconds;
+}
 
 class ServeBackend {
  public:

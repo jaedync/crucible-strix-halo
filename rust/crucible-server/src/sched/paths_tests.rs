@@ -535,6 +535,19 @@ fn test_a_layout_that_fits_keeps_the_ready_event_and_the_engine_arguments() {
 }
 
 #[test]
+fn kv_shrink_options_cross_the_serve_ffi() {
+    let scratch = Scratch::new();
+    let log = scratch.file("argv.json");
+    let flags = ["--kv-min-segments", "4", "--kv-idle-shrink-seconds", "0"];
+    let _b = fit_backend(&[("FAKE_SLOT_CONTEXTS", "128,128"), ("FAKE_ARGV_LOG", &log)], |o| {
+        o.engine_options = flags.iter().map(|s| s.to_string()).collect();
+    });
+    let argv = v(&scratch.read("argv.json"));
+    let args: Vec<_> = argv.as_list().unwrap().iter().filter_map(|a| a.as_str()).collect();
+    assert!(args.windows(flags.len()).any(|w| w == flags));
+}
+
+#[test]
 fn test_fit_off_reaches_the_engine() {
     let scratch = Scratch::new();
     let log = scratch.file("argv.json");

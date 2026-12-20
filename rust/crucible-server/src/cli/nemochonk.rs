@@ -27,6 +27,7 @@ pub const VISION_WORKSPACE: u64 = 528 * MIB;
 const POINTERS: u64 = 475_136;
 const WORKSPACE: u64 = 1280 * MIB; // Covers sizeof(Workspace) + kBank + gpu::kSnapshots (< 1280 MiB per forward.h:73).
 const DSA_ROWS: u64 = 8 * (528 + 132) + (1024 + 132); // FP8 target, BF16 draft, FP8 index per layer.
+const PAGES_PER_SEGMENT: u64 = 1024;
 pub const PAGE_BUDGET_BYTES: u64 = PAGE_TOKENS * (DSA_ROWS + 4); // 64 * 6,440 = 412,160 B per unified KV page.
 const DSA_SCRATCH: u64 = 262_144;
 
@@ -200,7 +201,6 @@ pub fn unified_kv_pool_pages(
         .ok_or("NemoChonk: invalid admission reserve")?;
     // M2: Reserve full 1024-page dynamic segments (ceil(min_pages / 1024) * 1024) so any admitted
     // non-64K-aligned --ctx fits its full prompt inside dynamically allocated segments.
-    const PAGES_PER_SEGMENT: u64 = 1024;
     let min_pages = (ctx as u64).div_ceil(PAGE_TOKENS);
     let min_seg_pages = min_pages.div_ceil(PAGES_PER_SEGMENT) * PAGES_PER_SEGMENT;
     let overflow_bytes = streams as u64 * PAGE_BUDGET_BYTES;
@@ -429,15 +429,23 @@ pub(super) fn preflight(root: &Path, args: &Args, host: &HostMemory) -> Result<L
         }
         mode => mode,
     };
+    // resident_bytes_for already includes one context. Reserve only the excess before fitting streams and vision.
+    let (_, segments) = args.kv_pool_controls()?;
+    let floor_bytes = segments * PAGES_PER_SEGMENT * PAGE_BUDGET_BYTES;
+    let extra_kv = floor_bytes.saturating_sub((ctx.max(0) as u64).saturating_mul(DSA_ROWS + 4));
+    let fit_host = HostMemory {
+        mem_available_kb: host.mem_available_kb.map(|kb| kb.saturating_sub(extra_kv.div_ceil(1024))),
+        ..host.clone()
+    };
     let (streams, device, vision, vision_degraded) = match explicit_streams {
         Some(s) => {
-            let (dev, vis, deg) = admit_for_vision_mode(host, ctx, s, resume, reserve, cache, mode)?;
+            let (dev, vis, deg) = admit_for_vision_mode(&fit_host, ctx, s, resume, reserve, cache, mode)?;
             (s, dev, vis, deg)
         }
-        None => auto_fit_streams(host, ctx, resume, reserve, cache, mode)?,
+        None => auto_fit_streams(&fit_host, ctx, resume, reserve, cache, mode)?,
     };
     check_snapshot(root)?;
-    Ok(Layout { ctx, streams, reserve, device, vision, vision_degraded })
+    Ok(Layout { ctx, streams, reserve, device: device + extra_kv, vision, vision_degraded })
 }
 
 pub fn admit_for_vision_mode(
@@ -553,6 +561,11 @@ mod tests {
         if let Err(ref msg) = res_adm {
             assert!(!msg.contains("reserve") && !msg.contains("MiB") && !msg.contains("GiB"), "unexpected UMA error: {msg}");
         }
+
+        let mut floor = args_adm;
+        floor.set("kv_min_segments", super::super::argparse::Arg::Int(128));
+        let err = preflight(&dir, &floor, &tight_for_12g).unwrap_err();
+        assert!(err.contains("UMA memory fit refused"), "{err}");
 
         // M1: --vision-max-pixels or --max-body-mib > 64 on tight host fails UMA closed (does not degrade silently).
         let tight_vis = host_gib(96, 63);

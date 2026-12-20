@@ -131,7 +131,7 @@ class QsaUnifiedKvController {
       : slab_(slab),
         opts_(std::move(opts)),
         start_time_(Clock::now()),
-        idle_shrink_seconds_(opts_.idle_shrink_seconds > 0.0 ? opts_.idle_shrink_seconds : 45.0) {
+        idle_shrink_seconds_(opts_.idle_shrink_seconds >= 0.0 ? opts_.idle_shrink_seconds : 45.0) {
     if (opts_.max_slots < 1 || opts_.max_slots > 16) {
       throw std::invalid_argument("QsaUnifiedKvController max_slots must be in [1,16]");
     }
@@ -688,6 +688,8 @@ class QsaUnifiedKvController {
         << R"(,"deduplicated_pages":)" << stats.deduplicated_pages
         << R"(,"cow_copies":)" << stats.cow_copies
         << R"(,"cold_evictions":)" << stats.cold_evictions
+        << R"(,"idle_shrink_evicted_pages":)" << stats.idle_shrink_evicted_pages
+        << R"(,"pressure_shrink_evicted_pages":)" << stats.pressure_shrink_evicted_pages
         << R"(,"preemptions":)" << stats.preemptions
         << R"(,"segment_expands":)" << stats.segment_expands
         << R"(,"segment_shrinks":)" << stats.segment_shrinks << "}}";
@@ -833,17 +835,7 @@ class QsaUnifiedKvController {
   }
 
   void TouchHighUsageIfNeeded() {
-    const uint32_t segs = kv_pool_->AllocatedSegments();
-    const uint32_t pps = kv_pool_->PagesPerSegment();
-    if (segs <= kv_pool_->MinSegments()) {
-      last_high_usage_s_ = ElapsedSeconds();
-      return;
-    }
-    // Equal to the idle shrink cap (#176): usage above the cap must restart the idle timer.
-    const uint32_t high_threshold = (segs - 1) * pps / 2;
-    if (kv_pool_->Counts().active_unique_pages > high_threshold) {
-      last_high_usage_s_ = ElapsedSeconds();
-    }
+    if (!kv_pool_->WithinIdleShrinkCap()) last_high_usage_s_ = ElapsedSeconds();
   }
 
   // Pages that a new allocation can use without evicting cold cache. Cold pages count only while a
@@ -943,7 +935,7 @@ class QsaUnifiedKvController {
     return expanded_any;
   }
 
-  bool ExecuteShrinkTailSegment(bool allow_spill_cold) {
+  bool ExecuteShrinkTailSegment(bool allow_spill_cold, ShrinkReason reason = ShrinkReason::Manual) {
     DrainSpillCompletions();
     if (kv_pool_->HasRetiringSegment()) {
       return TryFinalizeRetiringSegment();
@@ -952,7 +944,7 @@ class QsaUnifiedKvController {
     const PoolClock clk = NowClock();
     // Phase 2C M3: never transition cold pages to Spilling without --state-dir.
     const bool can_spill = allow_spill_cold && spill_store_ != nullptr;
-    const auto sr = kv_pool_->BeginShrinkTailSegment(clk, can_spill);
+    const auto sr = kv_pool_->BeginShrinkTailSegment(clk, can_spill, reason);
     if (!sr.started) return false;
     auto enqueued = kv_pool_->DrainEnqueuedSpills();
     if (spill_store_) {
@@ -994,7 +986,7 @@ class QsaUnifiedKvController {
                             (ps.psi_some_avg10.has_value() && *ps.psi_some_avg10 >= 10.0);
     if (host_tight) {
       while (kv_pool_->CanShrinkTailSegment()) {
-        if (!ExecuteShrinkTailSegment(/*allow_spill_cold=*/false)) break;
+        if (!ExecuteShrinkTailSegment(/*allow_spill_cold=*/false, ShrinkReason::Pressure)) break;
         const nemochonk::HostPressureSample after = pressure_.ReadFresh();
         if (after.valid && after.host_available_bytes >= opts_.reserve_bytes &&
             (!after.psi_some_avg10.has_value() || *after.psi_some_avg10 < 10.0)) {
@@ -1003,12 +995,9 @@ class QsaUnifiedKvController {
       }
       return;
     }
-    const double now_s = ElapsedSeconds();
-    const uint32_t segs = kv_pool_->AllocatedSegments();
-    const uint32_t pps = kv_pool_->PagesPerSegment();
-    const uint32_t idle_cap = (segs - 1) * pps / 2;
-    if (kv_pool_->Counts().active_unique_pages <= idle_cap && (now_s - last_high_usage_s_) >= idle_shrink_seconds_) {
-      ExecuteShrinkTailSegment(/*allow_spill_cold=*/spill_store_ != nullptr);
+    if (idle_shrink_seconds_ > 0.0 && ElapsedSeconds() - last_high_usage_s_ >= idle_shrink_seconds_ &&
+        kv_pool_->CanIdleShrinkTailSegment()) {
+      ExecuteShrinkTailSegment(/*allow_spill_cold=*/false, ShrinkReason::Idle);
     }
   }
 

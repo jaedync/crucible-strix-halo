@@ -4,6 +4,7 @@
 #include "pd_options.h"
 #include "../model/flashnext/geometry.h"
 #include <algorithm>
+#include <cmath>
 #include <string>
 namespace crucible {
 inline constexpr int kServeBatchSlots = kMaxStreams;
@@ -25,6 +26,8 @@ struct BatchedServeSettings {
   bool cache_probation=true;
   // A session state that no request used for this many minutes may leave the host cache (to disk with a state dir).
   int cache_idle_minutes=30;
+  uint32_t kv_min_segments=0;
+  double kv_idle_shrink_seconds=45.0;
   // The disk tier (state_disk.h): a directory inside $HOME for spilled states, empty for off, and its size limit.
   std::string state_dir;
   int state_disk_gib=64;
@@ -83,6 +86,15 @@ inline BatchedServeSettings ParseBatchedServeSettings(std::span<const std::strin
     else if (key=="--prefill") result.prefill_rows=ServeNumber<int>(value);
     else if (key=="--conversation-cache-mib") result.cache_mib=ServeNumber<int>(value);
     else if (key=="--host-reserve-mib") result.host_reserve_mib=ServeNumber<int>(value);
+    else if (key=="--kv-idle-shrink-seconds") {
+      result.kv_idle_shrink_seconds=ServeNumber<double>(value);
+      if (!std::isfinite(result.kv_idle_shrink_seconds) || result.kv_idle_shrink_seconds<0.0)
+        throw std::invalid_argument("--kv-idle-shrink-seconds must be finite and nonnegative");
+    }
+    else if (key=="--kv-min-segments") {
+      result.kv_min_segments=ServeNumber<uint32_t>(value);
+      if (result.kv_min_segments>256) throw std::invalid_argument("--kv-min-segments must be in [0,256]");
+    }
     else if (key=="--admission-reserve-mib") {
       const int parsed=ServeNumber<int>(value);
       if (parsed<1024 || parsed>1048576) throw std::invalid_argument("admission-reserve-mib must be an integer in [1024,1048576]");

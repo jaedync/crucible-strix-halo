@@ -1193,7 +1193,56 @@ pub(super) struct ServeVisionCheck<'a> {
     pub short_ctx: i64,
     pub cache_mib: i64,
     pub reserve_override_mib: Option<i64>,
+    pub kv_min_segments: u64,
     pub expert_stream: Option<&'a Dsv41ExpertStream>,
+}
+
+// The layout already budgets a context. Replace its pool floor once, not once per slot.
+// A one-segment override can also reduce the two-segment GLM and DeepSeek defaults.
+pub(super) fn kv_floor_delta(
+    checkpoint: &Path,
+    fp: &CheckpointFootprint,
+    storage: SlotStorage,
+    ctx: i64,
+    streams: i64,
+    segments: u64,
+) -> i64 {
+    use super::glm5next_fit as glm;
+    if segments == 0 || fp.is_inkling2 || fp.is_hy4 {
+        return 0;
+    }
+    let ctx = ctx.max(0) as u64;
+    let pooled = |page_tokens: u64, pages: u64, default: u64, bytes: u64| {
+        let required = ctx.div_ceil(page_tokens * pages);
+        let delta = required.max(segments) as i64 - required.max(default) as i64;
+        delta.saturating_mul(i64::try_from(bytes).unwrap_or(i64::MAX))
+    };
+    if let Some(cfg) = &fp.deepseekv41_config {
+        let pages = memory_fit::DEEPSEEKV41_KV_PAGES_PER_SEGMENT;
+        return pooled(
+            memory_fit::DEEPSEEKV41_KV_PAGE_TOKENS, pages, memory_fit::DEEPSEEKV41_KV_MIN_SEGMENTS,
+            memory_fit::deepseekv41_segment_alloc_bytes(cfg, pages),
+        );
+    }
+    if let Some(cfg) = &fp.glm5next_config {
+        let pages = glm::KV_PAGES_PER_SEGMENT;
+        return pooled(glm::KV_PAGE_TOKENS, pages, glm::KV_MIN_SEGMENTS, glm::segment_alloc_bytes(cfg, pages));
+    }
+    // QSA layout estimates already include the trunk KV payload of every stream.
+    let (layers, dim) = if fp.is_qwen4_dense {
+        formats::qwen4_dense_config(checkpoint)
+            .map(|cfg| (cfg.qsa_layer_count() as u64, cfg.indexer_head_dim as u64))
+            .unwrap_or((10, 256))
+    } else if fp.is_qwen4 {
+        (10, 128)
+    } else {
+        (12, 128)
+    };
+    let segment_bytes = qwen4_unified_kv_segment_bytes(layers, dim, storage.kv_layout, storage.pool_bf16);
+    let segment_tokens = QWEN4_UNIFIED_KV_PAGES_PER_SEGMENT * QWEN4_UNIFIED_KV_PAGE_TOKENS;
+    let included = ctx.saturating_mul(streams.max(1) as u64);
+    let extra = (segments * segment_tokens).saturating_sub(included).saturating_mul(segment_bytes / segment_tokens);
+    i64::try_from(extra).unwrap_or(i64::MAX)
 }
 
 /// Shared UMA fit check for vision-enabled startup on Qwen4, Flash-Next, GLM-5.3-Flash, and DeepSeek-V4.1-Flash.
@@ -1221,6 +1270,7 @@ fn check_serve_uma(req: &ServeVisionCheck<'_>, vision: bool) -> VisionUmaOutcome
     if fp.weights_bytes == 0 || fp.is_inkling2 || fp.is_hy4 {
         return VisionUmaOutcome::Fit;
     }
+    let delta = kv_floor_delta(req.checkpoint, &fp, storage, req.ctx, req.streams, req.kv_min_segments);
     let eff_streams = req.streams.max(1);
     let short = req.short_streams.clamp(0, eff_streams);
     let full = eff_streams - short;
@@ -1230,7 +1280,7 @@ fn check_serve_uma(req: &ServeVisionCheck<'_>, vision: bool) -> VisionUmaOutcome
             return VisionUmaOutcome::Fit;
         };
         let reserve_mib = req.reserve_override_mib.unwrap_or(DEEPSEEKV41_RESERVE_MIB_128G);
-        let reserve_bytes = (reserve_mib.max(0) as u64).saturating_mul(BYTES_PER_MIB);
+        let reserve_bytes = (reserve_mib.max(0) as u64).saturating_mul(BYTES_PER_MIB).saturating_add_signed(delta);
         let prefill = moe.prefill.unwrap_or(0);
         let include_mtp = req.mtp_window != 0 && cfg.num_nextn_predict_layers > 0;
         let Err(need) = memory_fit::deepseekv41_layout_fits_uma_with_vision(
@@ -1305,7 +1355,7 @@ fn check_serve_uma(req: &ServeVisionCheck<'_>, vision: bool) -> VisionUmaOutcome
             return VisionUmaOutcome::Fit;
         };
         let reserve_mib = req.reserve_override_mib.unwrap_or_else(|| reserve_mib_for_class(req.host.class));
-        let reserve_bytes = (reserve_mib.max(0) as u64).saturating_mul(BYTES_PER_MIB);
+        let reserve_bytes = (reserve_mib.max(0) as u64).saturating_mul(BYTES_PER_MIB).saturating_add_signed(delta);
         let run = memory_fit::GlmRun {
             prefill: moe.prefill.unwrap_or(0),
             mtp: req.mtp_window != 0,
@@ -1382,7 +1432,8 @@ fn check_serve_uma(req: &ServeVisionCheck<'_>, vision: bool) -> VisionUmaOutcome
         req.short_ctx,
         req.cache_mib,
         reserve_mib,
-    );
+    )
+    .saturating_add_signed(delta);
     if need <= budget {
         return VisionUmaOutcome::Fit;
     }
@@ -1425,7 +1476,8 @@ fn check_serve_uma(req: &ServeVisionCheck<'_>, vision: bool) -> VisionUmaOutcome
         req.short_ctx,
         req.cache_mib,
         reserve_mib,
-    );
+    )
+    .saturating_add_signed(delta);
     if need_txt <= budget {
         VisionUmaOutcome::DegradeToText(msg)
     } else {

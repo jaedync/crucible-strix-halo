@@ -576,6 +576,30 @@ fn actions() -> Vec<Action> {
             required: false,
         },
         Action {
+            option_strings: vec!["--kv-idle-shrink-seconds".into()],
+            dest: "kv_idle_shrink_seconds".into(),
+            kind: Kind::Store,
+            convert: Some(to_float),
+            choices: None,
+            default: Arg::None,
+            default_is_str: false,
+            metavar: Some("SECONDS".into()),
+            help: Some("Wait this long before the paged KV pool releases unused capacity (default 45 seconds). Use 0 to disable idle contraction. Memory pressure can still release segments.".into()),
+            required: false,
+        },
+        Action {
+            option_strings: vec!["--kv-min-segments".into()],
+            dest: "kv_min_segments".into(),
+            kind: Kind::Store,
+            convert: Some(to_int),
+            choices: None,
+            default: Arg::None,
+            default_is_str: false,
+            metavar: Some("N".into()),
+            help: Some("Keep at least N paged KV segments in memory (0 selects the model default, usually 2).".into()),
+            required: false,
+        },
+        Action {
             option_strings: vec!["--cache-idle-minutes".into()],
             dest: "cache_idle_minutes".into(),
             kind: Kind::Store,
@@ -1178,6 +1202,17 @@ impl Args {
     }
     pub fn int(&self, dest: &str) -> Option<i64> {
         self.get(dest).int()
+    }
+    pub(super) fn kv_pool_controls(&self) -> Result<(Option<f64>, u64), &'static str> {
+        let idle = self.get("kv_idle_shrink_seconds").float();
+        if idle.is_some_and(|s| !s.is_finite() || s < 0.0) {
+            return Err("--kv-idle-shrink-seconds must be finite and nonnegative (0 disables idle contraction)");
+        }
+        let segments = self.int("kv_min_segments").unwrap_or(0);
+        if !(0..=256).contains(&segments) {
+            return Err("--kv-min-segments must be in [0,256] (0 selects the model default)");
+        }
+        Ok((idle, segments as u64))
     }
     pub fn flag(&self, dest: &str) -> bool {
         self.get(dest).flag()

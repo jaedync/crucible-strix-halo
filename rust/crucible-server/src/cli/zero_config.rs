@@ -421,6 +421,7 @@ fn check_family_uma_fit(
     run: memory_fit::GlmRun,
     inject_ctx: bool,
     check_qwen_text_fallback: bool,
+    kv_delta: i64,
 ) -> FitCheck {
     if fp.is_deepseekv41 {
         if let (Some(budget), Some(ref cfg)) = (uma_fit::glm5next_budget_bytes(host), &fp.deepseekv41_config) {
@@ -458,7 +459,7 @@ fn check_family_uma_fit(
                 if let Err(need) = memory_fit::deepseekv41_layout_fits_uma_with_vision(
                     budget,
                     fp.weights_bytes,
-                    reserve_bytes,
+                    reserve_bytes.saturating_add_signed(kv_delta),
                     cfg,
                     full_streams,
                     eff_ctx,
@@ -527,7 +528,7 @@ fn check_family_uma_fit(
                 if let Err(need) = memory_fit::glm5next_layout_fits_uma(
                     budget,
                     fp.weights_bytes,
-                    reserve_bytes,
+                    reserve_bytes.saturating_add_signed(kv_delta),
                     cfg,
                     full_streams,
                     eff_ctx,
@@ -623,7 +624,7 @@ fn check_family_uma_fit(
         }
         return FitCheck::Ok;
     }
-    if (run.vision || check_qwen_text_fallback) && fp.weights_bytes > 0 && !fp.is_inkling2 && !fp.is_hy4 {
+    if (run.vision || check_qwen_text_fallback || kv_delta > 0) && fp.weights_bytes > 0 && !fp.is_inkling2 && !fp.is_hy4 {
         if let Some(budget) = uma_fit::effective_budget_bytes(host) {
             let eff_streams = flags.explicit_streams.unwrap_or(rec.streams).max(1);
             let eff_ctx = flags.explicit_ctx.unwrap_or(if inject_ctx { rec.ctx } else { CTX_DEFAULT });
@@ -650,7 +651,8 @@ fn check_family_uma_fit(
                 short_ctx,
                 eff_cache,
                 eff_reserve_mib,
-            );
+            )
+            .saturating_add_signed(kv_delta);
             if need > budget {
                 let mode = if run.vision { "layout with vision" } else { "text-only layout" };
                 return FitCheck::UmaRefused(format!(
@@ -798,6 +800,7 @@ pub fn prepare_serve_full(
         return Ok(PreparedServe { argv: out, set_ple_host, notes });
     };
     let parsed = options::Args(parsed);
+    let (kv_idle_seconds, kv_min_segments) = parsed.kv_pool_controls()?;
     let dsv41_expert_stream = if is_deepseekv41 {
         let expert_store = match parsed.str("dsv41_expert_store") {
             Some(raw) => Some(resolve_dsv41_expert_store_path(&raw)?),
@@ -926,7 +929,7 @@ pub fn prepare_serve_full(
         let can_degrade =
             vision_mode == options::VisionMode::Auto && initial_vision && !options::vision_required_by_flags(&parsed);
         let attempts: &[bool] = if can_degrade { &[true, false] } else { &[initial_vision] };
-        let mut resolved: Option<(uma_fit::CheckpointFootprint, uma_fit::SlotStorage, super::moe_fit::MoeFit, uma_fit::UmaDefaults, bool, bool)> = None;
+        let mut resolved = None;
         for (idx_try, &try_vision) in attempts.iter().enumerate() {
             let (fp, storage, moe) = uma_fit::measure_checkpoint_for_run(
                 &ckpt,
@@ -954,10 +957,26 @@ pub fn prepare_serve_full(
                 break;
             };
             let inject_ctx = !flags.has_ctx && !(flags.has_short_ctx && rec.ctx < CTX_DEFAULT);
+            // Short QSA slots select a non-paged backend. Keep the full slots when paged controls are explicit.
+            if (kv_idle_seconds.is_some() || kv_min_segments != 0)
+                && rec.short_streams > 0
+                && !flags.has_streams && !flags.has_ctx && !flags.has_short_streams && !flags.has_short_ctx
+            {
+                rec.streams -= rec.short_streams;
+                rec.short_streams = 0;
+                rec.short_ctx = 0;
+            }
+            let kv_delta = uma_fit::kv_floor_delta(
+                &ckpt, &fp, storage,
+                flags.explicit_ctx.unwrap_or(if inject_ctx { rec.ctx } else { CTX_DEFAULT }),
+                flags.explicit_streams.unwrap_or(rec.streams), kv_min_segments,
+            );
             // When the user explicitly sets --ctx or --streams on DeepSeek-V4.1 without an explicit
             // --conversation-cache-mib, step the implicit cache down (e.g. 2048 -> 1024 -> 0 MiB) so a valid
             // explicit 1M layout is not refused by a 256K default cache size.
-            if fp.is_deepseekv41 && !flags.has_cache_mib && (flags.has_ctx || flags.has_streams) && fp.weights_bytes > 0 {
+            if fp.is_deepseekv41 && !flags.has_cache_mib && fp.weights_bytes > 0
+                && (flags.has_ctx || flags.has_streams || kv_min_segments != 0)
+            {
                 if let (Some(budget), Some(ref cfg)) = (uma_fit::glm5next_budget_bytes(host), &fp.deepseekv41_config) {
                     let eff_streams = flags.explicit_streams.unwrap_or(rec.streams);
                     let eff_ctx = flags.explicit_ctx.unwrap_or(if inject_ctx { rec.ctx } else { CTX_DEFAULT });
@@ -974,7 +993,7 @@ pub fn prepare_serve_full(
                         if memory_fit::deepseekv41_layout_fits_uma_with_vision(
                             budget,
                             fp.weights_bytes,
-                            reserve_bytes,
+                            reserve_bytes.saturating_add_signed(kv_delta),
                             cfg,
                             full_streams,
                             eff_ctx,
@@ -1007,9 +1026,10 @@ pub fn prepare_serve_full(
                 run,
                 inject_ctx,
                 idx_try > 0,
+                kv_delta,
             ) {
                 FitCheck::Ok => {
-                    resolved = Some((fp, storage, moe, rec, try_vision, idx_try > 0));
+                    resolved = Some((fp, storage, moe, rec, try_vision, idx_try > 0, kv_delta));
                     break;
                 }
                 FitCheck::UmaRefused(msg) => {
@@ -1021,7 +1041,7 @@ pub fn prepare_serve_full(
                 FitCheck::HardError(msg) => return Err(msg),
             }
         }
-        if let Some((fp, storage, moe, rec, resolved_vision, vision_degraded)) = resolved {
+        if let Some((fp, storage, moe, rec, resolved_vision, vision_degraded, kv_delta)) = resolved {
             if vision_degraded {
                 let insert_pos = usize::from(!out.is_empty());
                 out.insert(insert_pos, "--no-vision".into());
@@ -1065,7 +1085,8 @@ pub fn prepare_serve_full(
                 let fixed = fp
                     .weights_bytes
                     .saturating_add(moe.stage_bytes(fp.is_qwen4))
-                    .saturating_add(vision_scratch);
+                    .saturating_add(vision_scratch)
+                    .saturating_add_signed(kv_delta);
                 let available_for_cache_and_reserve_mib = uma_fit::effective_budget_bytes(host)
                     .map(|budget| budget.saturating_sub(fixed).saturating_sub(slots_bytes) / (1u64 << 20));
                 let margin_gib =
@@ -2145,6 +2166,32 @@ mod tests {
     }
 
     #[test]
+    fn paged_kv_controls_keep_auto_fit_from_selecting_short_slots() {
+        let dir = std::env::temp_dir().join(format!("crucible-kv-fit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config.json"), r#"{"model_type":"qwen4_moe","hidden_size":2048}"#).unwrap();
+        std::fs::write(dir.join("model.safetensors.index.json"), r#"{"metadata":{"total_size":64424509440}}"#).unwrap();
+        let host = HostMemory {
+            mem_total_kb: Some(94 * 1024 * 1024),
+            mem_available_kb: Some(76 * 1024 * 1024),
+            kfd_gfx: vec!["gfx1151".into()],
+            class: MemoryClass::Mid96G,
+        };
+        let prepare = |extra: &[&str]| {
+            let mut argv = vec!["crucible".into(), "--offline".into(), "--no-state-dir".into(), dir.to_string_lossy().into_owned()];
+            argv.extend(extra.iter().map(|s| s.to_string()));
+            prepare_serve_with(&argv, None, &host, &HfOptions::default(), &MtpFetchOptions::default()).unwrap().argv
+        };
+        assert!(prepare(&[]).iter().any(|s| s == "--short-streams"));
+        for option in [["--kv-idle-shrink-seconds", "0"], ["--kv-min-segments", "2"]] {
+            let args = prepare(&option);
+            assert!(!args.iter().any(|s| s == "--short-streams"), "{args:?}");
+            assert!(args.windows(2).any(|w| w == ["--streams", "1"]), "{args:?}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn prepare_serve_inserts_before_double_dash_and_respects_short_ctx_and_mtp_window_zero() {
         let dir = std::env::temp_dir().join(format!("crucible-zc-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -2584,6 +2631,11 @@ mod tests {
         .unwrap();
         assert!(prep_deg.argv.iter().any(|a| a == "--no-vision"), "{:?}", prep_deg.argv);
         assert!(prep_deg.notes.iter().any(|n| n == formats::VISION_DEGRADED_NOTE), "{:?}", prep_deg.notes);
+
+        let mut large_floor = prep_deg.argv.clone();
+        large_floor.extend(["--kv-min-segments".into(), "128".into(), "--no-auto-mtp".into()]);
+        let refused = prepare_serve_with(&large_floor, None, &tight_host, &hf, &mtp);
+        assert!(matches!(refused, Err(ref msg) if msg.contains("UMA memory fit")));
 
         // Explicit --no-vision produces no degradation note and no duplicate flag.
         let prep_off = prepare_serve_with(

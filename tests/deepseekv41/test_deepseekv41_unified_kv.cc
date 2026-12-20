@@ -778,6 +778,53 @@ static void TestImageBoundaryClamp() {
   CHECK(ClampDsv41CachedTokens(10, imgs, vg) == 10u);
 }
 
+// #207: the two-page prefix spans the last two segments and fits exactly at the idle cap.
+static void CheckIdleContraction(double seconds, bool cache) {
+  const auto tiny = MakeTinyConfig();
+  FakePagedStorage storage(tiny, false, 2, 2, 3, 4);
+  auto opts = Opts(2, 2, 2, 3);
+  opts.idle_shrink_seconds = seconds;
+  Dsv41PagedKvManager mgr(tiny, storage, opts);
+  mgr.SetHostPressureOverrideForTest(crucible::nemochonk::HostPressureSample{64ULL << 30, 0.0, true});
+  auto prefix = Seq(128, 22);
+  CHECK(mgr.OpenSequence(0, 1, 1, kLocalTenant, "", Seq(192, 11), kNoImages, false, "auto", false).admitted);
+  const auto r = mgr.OpenSequence(1, 2, 2, kLocalTenant, "", prefix, kNoImages, false, "auto", true);
+  CHECK(r.admitted);
+  if (cache) {
+    mgr.MarkWrittenTokens(2, 128);
+    mgr.CanonicalizeCompletedBlocks(1, 2, 2);
+    CHECK(mgr.CaptureCheckpoint(1, 2, r.effective_tenant, prefix, kNoImages, Coherent(128), false));
+  }
+  mgr.ReleaseSequence(1, 2, cache);
+  mgr.ReleaseSequence(0, 1, false);
+  const auto& pool = mgr.Pool();
+  CHECK(pool.AllocatedSegments() == 3);
+  CHECK(pool.Counts().cold_cached_pages == (cache ? 2u : 0u));
+  CHECK(pool.SegmentSnapshots().back().pages_cold == (cache ? 1u : 0u));
+  mgr.AdvanceTimeForTest(std::chrono::seconds(3600));
+  mgr.TickMaintenance();
+  CHECK(pool.AllocatedSegments() == (cache || seconds == 0.0 ? 3u : 2u));
+  CHECK(pool.Stats().cold_evictions == 0);
+  if (cache) {
+    prefix.push_back(42);
+    const auto hit = mgr.OpenSequence(1, 3, 3, kLocalTenant, "", prefix, kNoImages, false, "auto", true);
+    CHECK(hit.admitted && hit.matched_tokens == 128);
+    mgr.ReleaseSequence(1, 3, true);
+  }
+  CHECK(mgr.OpenSequence(0, 4, 4, kLocalTenant, "", Seq(1, 91), kNoImages, false, "auto", false).admitted);
+  mgr.SetHostPressureOverrideForTest(crucible::nemochonk::HostPressureSample{64ULL << 30, 10.0, true});
+  mgr.TickMaintenance();
+  CHECK(pool.AllocatedSegments() == 2);
+  CHECK(pool.Counts().active_unique_pages == 1);
+  CHECK(pool.Stats().cold_evictions == (cache ? 1u : 0u));
+  const auto json = mgr.StatusJson("test", {}, 1);
+  CHECK(json.find(R"("idle_shrink_evicted_pages":0)") != std::string::npos);
+  CHECK(json.find(cache ? R"("pressure_shrink_evicted_pages":1)" : R"("pressure_shrink_evicted_pages":0)") !=
+        std::string::npos);
+  mgr.ReleaseSequence(0, 4, false);
+  pool.CheckInvariants();
+}
+
 static void TestIdleShrinkHighUsageThreshold() {
   // 3 segments of 4 pages: the shrink cap and the high-usage threshold are both (3 - 1) * 4 / 2 = 4 pages.
   const auto tiny = MakeTinyConfig();
@@ -1224,6 +1271,7 @@ static void TestM2_PoolCliValidationAndStartupHeadroom() {
     }
     CHECK(rejected);
   };
+  expect_serve_rejected({"--kv-idle-shrink-seconds", "nan"});
   // Reject --kv-min-segments > --kv-max-segments.
   expect_serve_rejected({"--kv-pages-per-segment", "4", "--kv-min-segments", "4", "--kv-max-segments", "2"});
   expect_serve_rejected({"--kv-min-segments", "4", "--kv-max-segments", "2"});
@@ -1236,7 +1284,8 @@ static void TestM2_PoolCliValidationAndStartupHeadroom() {
   {
     ServeConfig sc_ok;
     sc_ok.checkpoint = cfg_dir.string();
-    sc_ok.args = {"--ctx", "128", "--streams", "1", "--kv-min-segments", "1", "--kv-max-segments", "4"};
+    sc_ok.args = {"--ctx", "128", "--streams", "1", "--kv-min-segments", "1", "--kv-max-segments", "4",
+                  "--kv-idle-shrink-seconds", "0"};
     DeepseekV41HostServe srv_ok(sc_ok, [](std::string_view) {});
     (void)srv_ok.Command(R"({"op":"shutdown"})");
     CHECK(srv_ok.Finish() == 0);
@@ -1403,6 +1452,7 @@ static void TestM3_ReloadSpilledPrefixWhenCanExpand() {
     // Fill both pages of segment 0 with active seq 2 while host pressure prevents expansion so
     // free_pages == 0 and cold_cached_pages == 0; then restore headroom so CanExpandSegment() succeeds on seq 3.
     mgr.SetHostPressureOverrideForTest(crucible::nemochonk::HostPressureSample{0, 0.1, true});
+    mgr.TickMaintenance();  // Retire the empty expansion under pressure, even with the idle timer disabled.
     const auto p2 = Seq(128, 62);
     CHECK(mgr.OpenSequence(1, 2, 2, kLocalTenant, "", p2, kNoImages, false, "auto", false).admitted);
     CHECK(mgr.Pool().AllocatedSegments() == 1u);
@@ -2232,6 +2282,10 @@ int main() {
   TestDecodeHotPathAndOverflowPromotion();
   TestWrittenGuardExactMultipleCapAndSpeculativeCapacity();
   TestImageBoundaryClamp();
+  CheckIdleContraction(45.0, true);
+  CheckIdleContraction(45.0, false);
+  CheckIdleContraction(0.0, false);
+  CheckIdleContraction(0.0, true);
   TestIdleShrinkHighUsageThreshold();
   TestCommitNeverWritesIntoSharedPage();
   TestSessionPoolPlan();

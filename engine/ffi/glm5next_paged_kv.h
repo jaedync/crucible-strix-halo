@@ -883,14 +883,14 @@ class Glm5NextPagedKvManager {
     return expanded_any;
   }
 
-  bool ShrinkTailSegmentNow(bool allow_spill_cold) {
+  bool ShrinkTailSegmentNow(bool allow_spill_cold, ShrinkReason reason = ShrinkReason::Manual) {
     DrainSpillCompletions();
     if (kv_pool_->HasRetiringSegment()) return TryFinalizeRetiringSegment();
     if (!kv_pool_->CanShrinkTailSegment()) return false;
     const PoolClock clk = NowClock();
     // M3: Never transition cold pages into Spilling when --state-dir is not configured.
     const bool can_spill = allow_spill_cold && spill_store_ != nullptr;
-    const auto sr = kv_pool_->BeginShrinkTailSegment(clk, can_spill);
+    const auto sr = kv_pool_->BeginShrinkTailSegment(clk, can_spill, reason);
     if (!sr.started) return false;
 
     auto enqueued = kv_pool_->DrainEnqueuedSpills();
@@ -931,7 +931,7 @@ class Glm5NextPagedKvManager {
         (ps.psi_some_avg10.has_value() && *ps.psi_some_avg10 >= 10.0);
     if (host_tight) {
       while (kv_pool_->CanShrinkTailSegment()) {
-        if (!ShrinkTailSegmentNow(/*allow_spill_cold=*/false)) break;
+        if (!ShrinkTailSegmentNow(/*allow_spill_cold=*/false, ShrinkReason::Pressure)) break;
         const auto after = pressure_.ReadFresh();
         if (after.valid && after.host_available_bytes >= reserve_bytes_ &&
             (!after.psi_some_avg10.has_value() || *after.psi_some_avg10 < 10.0)) {
@@ -940,12 +940,9 @@ class Glm5NextPagedKvManager {
       }
       return;
     }
-    const double now_s = ElapsedSeconds();
-    const uint32_t segs = kv_pool_->AllocatedSegments();
-    const uint32_t pps = kv_pool_->PagesPerSegment();
-    const uint32_t idle_cap = (segs - 1) * pps / 2;
-    if (kv_pool_->Counts().active_unique_pages <= idle_cap && (now_s - last_high_usage_s_) >= idle_shrink_seconds_) {
-      ShrinkTailSegmentNow(/*allow_spill_cold=*/spill_store_ != nullptr);
+    if (idle_shrink_seconds_ > 0.0 && ElapsedSeconds() - last_high_usage_s_ >= idle_shrink_seconds_ &&
+        kv_pool_->CanIdleShrinkTailSegment()) {
+      ShrinkTailSegmentNow(/*allow_spill_cold=*/false, ShrinkReason::Idle);
     }
   }
 
@@ -1082,6 +1079,8 @@ class Glm5NextPagedKvManager {
         << R"(,"deduplicated_pages":)" << stats.deduplicated_pages
         << R"(,"cow_copies":)" << stats.cow_copies
         << R"(,"cold_evictions":)" << stats.cold_evictions
+        << R"(,"idle_shrink_evicted_pages":)" << stats.idle_shrink_evicted_pages
+        << R"(,"pressure_shrink_evicted_pages":)" << stats.pressure_shrink_evicted_pages
         << R"(,"preemptions":)" << stats.preemptions
         << R"(,"segment_expands":)" << stats.segment_expands
         << R"(,"segment_shrinks":)" << stats.segment_shrinks << "}}";
@@ -1128,17 +1127,7 @@ class Glm5NextPagedKvManager {
   }
 
   void TouchHighUsageIfNeeded() {
-    const uint32_t segs = kv_pool_->AllocatedSegments();
-    const uint32_t pps = kv_pool_->PagesPerSegment();
-    if (segs <= kv_pool_->MinSegments()) {
-      last_high_usage_s_ = ElapsedSeconds();
-      return;
-    }
-    // Equal to the idle shrink cap (#176): usage above the cap must restart the idle timer.
-    const uint32_t high_threshold = (segs - 1) * pps / 2;
-    if (kv_pool_->Counts().active_unique_pages > high_threshold) {
-      last_high_usage_s_ = ElapsedSeconds();
-    }
+    if (!kv_pool_->WithinIdleShrinkCap()) last_high_usage_s_ = ElapsedSeconds();
   }
 
   bool TryFinalizeRetiringSegment() {

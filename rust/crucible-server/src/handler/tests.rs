@@ -718,6 +718,7 @@ fn kv_pool_endpoint_enforces_auth_local_host_and_returns_pooled_and_non_pooled_s
     // 2. Pooled backend returns full schema with model injected and pages_shared preserved.
     let sample = dict! {
         "timestamp_s" => 1797645000.12f64,
+        "stats" => dict! {"idle_shrink_evicted_pages" => 0i64, "pressure_shrink_evicted_pages" => 17i64},
         "pages" => dict! {"page_tokens" => 64i64, "page_bytes" => 412160i64, "total_pages" => 2048i64},
         "segments" => dict! {
             "items" => Value::List(vec![Value::Dict(dict! {
@@ -741,6 +742,9 @@ fn kv_pool_endpoint_enforces_auth_local_host_and_returns_pooled_and_non_pooled_s
     assert_eq!(p_json.get("model").and_then(Value::as_str), Some("nemochonk-nano-95b-a7b-preview"));
     let seg0 = &p_json.get("segments").unwrap().get("items").unwrap().as_list().unwrap()[0];
     assert!(matches!(seg0.get("pages_shared"), Some(Value::Int(32))));
+    let stats = p_json.get("stats").unwrap();
+    assert!(matches!(stats.get("idle_shrink_evicted_pages"), Some(Value::Int(0))));
+    assert!(matches!(stats.get("pressure_shrink_evicted_pages"), Some(Value::Int(17))));
 
     // 3. Missing API key returns 401; non-local Host returns 403!
     let unauth = get_pool(PoolBackend(Some(sample.clone())), "127.0.0.1:8080", Some("Bearer secret"), None);

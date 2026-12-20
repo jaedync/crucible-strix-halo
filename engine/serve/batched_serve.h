@@ -2722,7 +2722,8 @@ class BatchedServeLoop {
                         settings.state_disk_gib,settings.cache_probation,settings.state_write_gib_per_day,
                         settings.cache_idle_minutes,settings.mtp_window,draft_blocks,settings.state_write_delay_ms,
                         settings.state_disk_ladder,settings.state_disk_fork,settings.fit,cli,
-                        settings.dflash, settings.pd, lora_host ? &*lora_host : nullptr))
+                        settings.dflash, settings.pd, settings.kv_min_segments, settings.kv_idle_shrink_seconds,
+                        lora_host ? &*lora_host : nullptr))
       return status;
     loop = std::move(self);
     return 0;
@@ -2763,6 +2764,7 @@ class BatchedServeLoop {
             bool cache_probation, int state_write_gib_per_day, int cache_idle_minutes, int mtp_window,
             const std::vector<int>& draft_blocks, int state_write_delay_ms, bool state_disk_ladder,
             bool state_disk_fork, bool fit, bool cli, const std::string& dflash, const crucible::pd::Options& pd,
+            uint32_t kv_min_segments, double kv_idle_shrink_seconds,
             const crucible::LmHeadLoraHost* lora_host = nullptr) {
   // Each slot's MTP cache holds the positions that the server's default window needs, not the context.
   int mtp_rows = crucible::MtpSlotRows(context, mtp_window);
@@ -2833,7 +2835,7 @@ class BatchedServeLoop {
       if (host_avail >= seg_bytes + pd_reserve_bytes + (uint64_t(512) << 20)) max_segments = 1;
       else throw crucible::AdmissionRefused("unified KV pool: insufficient memory for minimum Qwen4 KV segment");
     }
-    const uint32_t min_segments = std::min<uint32_t>(2u, max_segments);
+    const uint32_t min_segments = std::min(kv_min_segments ? kv_min_segments : 2u, max_segments);
     crucible::QsaKvPoolOptions pool_opts;
     pool_opts.max_slots = streams;
     pool_opts.pages_per_segment = crucible::kQsaPagesPerSegment;
@@ -2844,7 +2846,7 @@ class BatchedServeLoop {
         cache_budget > 0
             ? (uint64_t(cache_budget) > pd_reserve_bytes ? uint64_t(cache_budget) - pd_reserve_bytes : uint64_t(0))
             : (uint64_t(2048) << 20);
-    pool_opts.idle_shrink_seconds = 45.0;
+    pool_opts.idle_shrink_seconds = kv_idle_shrink_seconds;
     pool_opts.state_dir = state_dir;
     pool_opts.state_disk_gib = state_disk_gib;
     pool_opts.state_disk_write_gib_per_day = state_write_gib_per_day;
