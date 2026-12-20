@@ -8,7 +8,7 @@
 namespace {
 using namespace crucible::nemochonk;
 
-void Exercise(Network& net,int pos) {
+void Exercise(Network& net,int pos,MoeRoute route={}) {
   std::vector<int> prefix(pos,1460);
   prefix.front()=1;
   net.Reset();
@@ -61,7 +61,7 @@ void Exercise(Network& net,int pos) {
       std::vector<float> raw;
       struct Cancel {};
       try {
-        net.VerifyTree(pos,window,[&](int,int,std::span<const int> tokens,TreeFork plan) {
+        net.VerifyTree(pos,window,route,[&](int,int,std::span<const int> tokens,TreeFork plan) {
           Require(plan==fork && tokens.size()==input.size(),"tree changed");
           if (last<0) throw Cancel{};
           for (int j=0;j<window.count;++j) {
@@ -84,14 +84,21 @@ void Exercise(Network& net,int pos) {
       std::vector<uint8_t> expected(net.SnapshotBytes(pos+kept,true)),actual(expected.size());
       net.Transfer(pos+kept,actual.data(),false,true);
       auto check=[&](int j,int row) {
-        Require(!std::memcmp(raw.data()+j*kVocab,net.Logits(row).data(),kVocab*sizeof(float)),"tree logit mismatch");
+        const auto logits=net.Logits(row);
+        if (std::memcmp(raw.data()+j*kVocab,logits.data(),kVocab*sizeof(float))) {
+          std::fprintf(stderr,"pos=%d k=%d count=%d last=%d physical=%d logical=%d\n",
+                       pos,route.top_k,count,last,j,row);
+          throw std::runtime_error("tree logit mismatch");
+        }
       };
       for (int j=0;j<kept;++j) check(path[j],j);
       restore();
       for (int j=0;j<kept;++j) {
         const int index=path[j];
         auto token=input.subspan(index,1);
-        net.Target(token,pos+j,1);
+        auto target=[&] { net.Target(token,pos+j,1); };
+        if (route.top_k==kTop) target();
+        else net.WithRoutes({&route,1},target);
         net.Commit(token,pos+j,true);
         check(index,0);
         ++rows;
@@ -101,7 +108,7 @@ void Exercise(Network& net,int pos) {
       ++commits;
     }
   }
-  std::printf("pos=%d rows=%d commits=%d full-logit and full-state parity\n",pos,rows,commits);
+  std::printf("pos=%d k=%d rows=%d commits=%d full-logit and full-state parity\n",pos,route.top_k,rows,commits);
 }
 }  // namespace
 
@@ -114,6 +121,8 @@ int main(int argc,char** argv) {
     net.Configure(1,false);
     // Cross a 64-entry index page and the first sparse-selection boundary.
     for (int pos:{62,2046,2110}) Exercise(net,pos);
+    Exercise(net,62,{12,false});
+    Exercise(net,2046,{32,true});
   } catch (const std::exception& e) {
     std::fprintf(stderr,"tree: %s\n",e.what());
     return 1;

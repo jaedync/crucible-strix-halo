@@ -65,6 +65,7 @@ class PhaseParser {
     else if (key == "tool_end_ids") options_.tool_end_ids = ToolSeq(s);
     else if (key == "in_thinking") options_.in_thinking = Flag(key, s);
     else if (key == "in_tool_call") options_.in_tool_call = Flag(key, s);
+    else if (key == "tool_match_len") options_.tool_match_len = RequestInt(s);
     else if (key == "think_moe_top_k") {
       options_.think_moe_top_k = RequestInt(s);
       if (options_.think_moe_top_k < 1) throw std::runtime_error("think_moe_top_k must be positive");

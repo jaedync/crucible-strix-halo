@@ -283,7 +283,7 @@ fn tokenizer_overrides_family_defaults_and_inkling_shares_the_end_marker() {
     check(&ds_job.payload, "tool_start_ids", "[60,128806,100,62]");
     check(&ds_job.payload, "tool_end_ids", "[60,47,128806,100,62]");
 
-    // Continuation resume_phases replays multi-token open/close sequences and ignores partial prefixes.
+    // Replay complete delimiters and retain a prefix only when it reaches the pause.
     let prompt = [10, 11];
     let mut ids = prompt.to_vec();
     ids.extend([60, 128_806, 100, 62, 128_799]); // tool tag during thinking is ignored; think_end at index 6
@@ -292,7 +292,15 @@ fn tokenizer_overrides_family_defaults_and_inkling_shares_the_end_marker() {
     let j_false = build_job(&ds, &ids, &after_false, &ds_opts).unwrap();
     check(&j_false.payload, "think_moe_end", "6");
     assert!(!j_false.payload.contains_key("in_tool_call"));
-    ids.extend([60, 128_806, 100, 62, 55]); // full DSML open -> now inside tool call
+    ids.extend([60, 128_806]);
+    // Older multi-token plugins reject the new resume field.
+    let legacy = build_job(&ds, &ids, &after_false, &ds_opts).unwrap();
+    assert!(!legacy.payload.contains_key("tool_match_len"));
+    ds.config_mut().tool_match_ready = true;
+    let j_partial = build_job(&ds, &ids, &after_false, &ds_opts).unwrap();
+    check(&j_partial.payload, "tool_match_len", "2");
+    assert_eq!(*j_partial.tool_match.lock().unwrap(), 2);
+    ids.extend([100, 62, 55]); // full DSML open -> now inside tool call
     let j_open = build_job(&ds, &ids, &after_false, &ds_opts).unwrap();
     check(&j_open.payload, "in_tool_call", "1");
     assert!(matches!(j_open.turn_get("in_tool"), Some(Value::Bool(true))));

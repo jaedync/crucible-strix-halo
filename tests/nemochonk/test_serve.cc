@@ -270,7 +270,9 @@ void Startup() {
   CHECK(ready.at("ping") == "true" && ready.at("prefill_interleave") == "false" && ready.at("has_vision") == "false");
   CHECK(ready.at("constraint") == "1");
   CHECK(ready.at("think_moe_top_k_max") == "32");
-  CHECK(!ready.contains("ablate_request") && !ready.contains("output_sampling"));
+  CHECK(!ready.contains("ablate_request"));
+  CHECK(ready.at("output_sampling") == "1" && ready.at("tool_sampling") == "1");
+  CHECK(ready.at("tool_sampling_multi") == "1" && ready.at("tool_match_len") == "1");
   CHECK(Fields(ready.at("model")) == Fields(R"({"arch":"nemochonk","vocab":262144,"eos":2,"layers":72,"hidden":3072})"));
   CHECK(mock.load.checkpoint == "model" && mock.load.context == 65536 && mock.load.prefill_rows == 16);
   CHECK(mock.load.mtp_window == 4096 && mock.config.slots == 1 && mock.config.slot_contexts == std::vector<int>{65536});
@@ -614,6 +616,18 @@ void RoutedThinking() {
   t.Send(R"({"op":"open","request_id":2,"request":{"ids":[1,34,9,35],"think_moe_end":3,"think_moe_top_k":8}})", "open");
   CHECK(mock.active.at(2).request.phases.think_moe_end == 3);
   t.Send(R"({"op":"close","request_id":2})", "close");
+  t.Send(R"({"op":"open","request_id":3,"request":{"ids":[1,34,35,9],"in_tool_call":1,)"
+         R"("tool_sampling":{"temperature":0},"tool_start_id":9,"tool_end_id":2,)"
+         R"("output_sampling":{"temperature":0.6,"top_k":4},"seed":42,"min_p":0.005}})", "open");
+  const auto& tool = mock.active.at(3).request.phases;
+  CHECK(tool.in_tool_call && tool.output_sampling->temperature == 0.6 && tool.tool_sampling->temperature == 0);
+  CHECK(tool.tool_sampling->top_k == 4 && tool.tool_sampling->seed == 42 && tool.tool_sampling->min_p == .005);
+  t.Send(R"({"op":"close","request_id":3})", "close");
+  t.Send(R"({"op":"open","request_id":4,"request":{"ids":[1,9],"tool_sampling":{},"tool_match_len":1,)"
+         R"("tool_start_ids":[9,8],"tool_end_ids":[7,2]}})", "open");
+  const auto& multi = mock.active.at(4).request.phases;
+  CHECK(multi.Step(multi.InitialState(),8).phase == crucible::sampling::Phase::ToolCall);
+  t.Send(R"({"op":"close","request_id":4})", "close");
 }
 
 void Rejections() {
@@ -632,7 +646,14 @@ void Rejections() {
        R"("ids":[1],"reasoning_effort":"max")",
        R"("ids":[1,10,13],"images":[{"offset":1,"height":28,"width":28,"digest":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","path":"/tmp/x.rgb"}])",
        R"("ids":[1],"constraint":{})",
-       R"("ids":[1],"ablate":1)", R"("ids":[1],"top_logprobs":3)", R"("ids":[1],"output_sampling":{})"}) {
+       R"("ids":[1],"ablate":1)", R"("ids":[1],"top_logprobs":3)", R"("ids":[1],"output_sampling":{"top_k":-1})",
+       R"("ids":[1],"output_sampling":{"temperature":1,"temperature":0})",
+       R"("ids":[1],"max_tokens":1,"top_logprobs":1,"output_sampling":{"temperature":1})",
+       R"("ids":[1],"tool_sampling":{})", R"("ids":[1],"in_tool_call":1)",
+       R"("ids":[1],"tool_sampling":{"seed":0},"tool_start_id":9,"tool_end_id":2)",
+       R"("ids":[1],"tool_sampling":{"top_p":2},"tool_start_id":9,"tool_end_id":2)",
+       R"("ids":[1],"tool_sampling":{},"tool_start_ids":[9],"tool_end_ids":[9])",
+       R"("ids":[1],"tool_sampling":{},"tool_start_ids":[9,8],"tool_end_ids":[2],"tool_match_len":2)"}) {
     t.Bad(R"({"request":{)" + fields + R"(},"op":"open","request_id":1})", "open", true);
     CHECK(t.lines[0].at("error").find("not-hex") == std::string::npos);
   }

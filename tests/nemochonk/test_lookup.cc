@@ -65,7 +65,10 @@ void Record(EngineBackend& engine,const Events& events,std::vector<Transcript>& 
 }
 
 constexpr double temperatures[]={0,0.7,1};
-std::vector<Transcript> Generate(EngineBackend& engine,SessionBackend& session,int width,int start,int spec,int lookup) {
+// Align all four widest streams so one pass fills all 32 physical rows.
+enum class Routing { Native, Mixed, Widest };
+std::vector<Transcript> Generate(EngineBackend& engine,SessionBackend& session,int width,int start,int spec,int lookup,
+                                 Routing routing=Routing::Native) {
   OpenRequest r;
   r.ids.assign(std::begin(prompt),std::end(prompt));
   r.default_stop=false;
@@ -79,7 +82,14 @@ std::vector<Transcript> Generate(EngineBackend& engine,SessionBackend& session,i
   std::iota(active.begin(),active.end(),1);
   for (auto id:active) {
     // Different draws expose a swapped row map even for identical prompts.
-    r.temperature=temperatures[(start+id-1)%3];
+    const int policy=routing==Routing::Widest ? 0 : (start+id-1)%3;
+    r.temperature=temperatures[policy];
+    if (routing!=Routing::Native) {
+      constexpr int widths[]={32,10,12};
+      r.phases.in_thinking=true;
+      r.phases.think_end_id=35;
+      r.phases.think_moe_top_k=widths[policy];
+    }
     r.min_p=r.temperature ? 0.005 : 0;
     session.Open(id,r);
     Record(engine,session.Prefill(id,{},0,{}),runs);
@@ -98,13 +108,28 @@ std::vector<Transcript> Generate(EngineBackend& engine,SessionBackend& session,i
 int main(int argc,char** argv) {
   if (argc!=2) return 2;
   try {
-    std::array<Transcript,3> serial;
+    std::array<Transcript,3> serial,routed;
     for (int width:{1,4,8}) {
       auto engine=LoadEngineBackend({argv[1],1048576/width,16,-1});
       SessionConfig config;
       config.slots=width;
       config.slot_resume=false;
       auto session=engine->CreateSession(config);
+      if (width==1) {
+        for (int t=0;t<3;++t) routed[t]=Generate(*engine,*session,1,t,0,0,Routing::Mixed).front();
+      } else if (width==4) {
+        for (auto mode:{Routing::Widest,Routing::Mixed}) {
+          const auto runs=Generate(*engine,*session,width,0,mode==Routing::Mixed ? 3 : 0,7,mode);
+          for (int i=0;i<width;++i) {
+            const auto& run=runs[i];
+            const auto& reference=routed[mode==Routing::Widest ? 0 : i%3];
+            Check(run.ids==reference.ids && run.hashes==reference.hashes,"routed lookup differs from serial AR");
+            if (mode==Routing::Widest) Check(run.peak==7 && run.accepted>0,"missing full-width routed lookup");
+          }
+          std::printf("PASS slots=4 routed=%s lookup=7 full_rows=%d\n",
+                      mode==Routing::Widest ? "k32" : "mixed",width*kLength);
+        }
+      }
       for (int t=0;t<3;++t) {
         const double temp=temperatures[t];
         if (width==1) serial[t]=Generate(*engine,*session,1,t,0,0).front();

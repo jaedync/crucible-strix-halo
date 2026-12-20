@@ -2278,7 +2278,8 @@ fn test_lifo_pause_resume_zero_lost_or_duplicated_tokens_and_cancel_while_paused
     let mut s = scripted();
     s.batch.free_contexts = vec![];
     let j1 = job(r#"{"ids": [1, 2, 3], "max_tokens": 2}"#);
-    let j2 = job(r#"{"ids": [10, 11, 12], "max_tokens": 3}"#);
+    let j2 = job(r#"{"ids": [10, 11, 12], "max_tokens": 3, "tool_start_id": 60, "tool_end_id": 62,
+        "output_sampling": {"temperature": 0.6}, "tool_sampling": {"temperature": 0}}"#);
     let mut e1 = live(j1.clone());
     e1.generation = 1;
     e1.slot_context = 128;
@@ -2348,6 +2349,9 @@ fn test_lifo_pause_resume_zero_lost_or_duplicated_tokens_and_cancel_while_paused
     let ids_list = req.get("ids").and_then(Value::as_list).expect("ids list");
     let ids_vals: Vec<i64> = ids_list.iter().filter_map(|x| int_of(Some(x))).collect();
     assert_eq!(ids_vals, vec![10, 11, 12, 60]);
+    assert_eq!(int_of(req.get("in_tool_call")), Some(1));
+    assert_eq!(int_of(req.get("tool_end_id")), Some(62));
+    assert_eq!(int_of(req.get("penalty_prompt")), Some(3));
 
     // Prefill resumed j2 -> emits exact next token 61, then step emits 62 + done!
     let resumed_id = *s.batch.active.keys().next().unwrap();

@@ -803,7 +803,7 @@ class Network final : public Model {
 #ifdef __HIPCC__
   void DecodeBatch(std::span<const DecodeRow>, const AcceptRows&) override;
   // The first draft has already stored its KV using the real anchor.
-  void VerifyTree(int pos,TreeWindow window,const AcceptRows&);
+  void VerifyTree(int pos,TreeWindow window,MoeRoute route,const AcceptRows&);
   void SetRace(Race race) override { slot_->race=race; }
   const Packet* Candidates(int row) const override {
     return !exact_ && (pass_ ? selected_[row]==-2 : slot_->race.temperature>0) ? &packets_[row] : nullptr;
@@ -816,12 +816,18 @@ class Network final : public Model {
  private:
 #ifdef __HIPCC__
   bool FuseDecode(int m) const { return !exact_ && !prefill_ && m<=gpu::kFusedRows && !Routed(); }
+  // A routed tree bypasses fused MoE, but it still needs decode reductions.
+  // Prompt panels change the arithmetic above four Q8 or six low-bit rows.
+  bool DecodeProjection(int m) const { return pass_ || verifying_ || FuseDecode(m); }
   // Keep the existing workspace. FP32 W1 fits half as many routes as the
   // BF16 panels. Split only expert work, never attention or recurrent state.
   void RoutedMixture(const ExpertWeights& w,int m) {
     const bool panel=!exact_ && prefill_;
     constexpr int slots=sizeof(Workspace::expert_mid)/sizeof(float)/kInner;
-    static_assert(slots>=kMaxRouteK && 2*slots==kChunk*kTop);
+    static_assert(kTreeMaxRows<=gpu::kBatchRows && gpu::kBatchRows*kMaxRouteK<=slots);
+    static_assert(2*slots==kChunk*kTop);
+    static_assert(sizeof(Workspace::indices)>=2*slots*sizeof(int) && sizeof(Workspace::weights)>=2*slots*sizeof(float));
+    static_assert(sizeof(gpu::Scratch::expert_out)>=2*slots*kLatent*sizeof(float));
     const int capacity=panel ? 2*slots : slots;
     for (int first=0;first<m;) {
       const auto route=RouteAt(first);
@@ -918,7 +924,7 @@ class Network final : public Model {
     if (slot_->prompt.Data()) return slot_->prompt.Data();
     // The packed decode rows use only the front of the prompt workspace.
     constexpr size_t offset = sizeof(a_->expert_mid)-kBank-(kWidth*sizeof(float));
-    static_assert(offset >= gpu::kBatchRows*kTop*kInner*sizeof(float));
+    static_assert(offset >= gpu::kBatchRows*kMaxRouteK*kInner*sizeof(float));
     return reinterpret_cast<uint8_t*>(a_->expert_mid)+offset;
   }
 #endif
@@ -958,8 +964,8 @@ class Network final : public Model {
       if (round && m%512==0 && k==1536 && w.q8.bits!=8) {
         auto* packed=reinterpret_cast<uint16_t*>(a_->gpu.prepared);
         HIP_OK(kernels::g64::ProjectPanel(w.q8,x,y,m,packed,Tiles()));
-      } else if (round) HIP_OK(kernels::g64::Project<true>(w.q8,x,y,m,prefill_,pass_ || FuseDecode(m)));
-      else HIP_OK(kernels::g64::Project<false>(w.q8,x,y,m,prefill_,pass_ || FuseDecode(m)));
+      } else if (round) HIP_OK(kernels::g64::Project<true>(w.q8,x,y,m,prefill_,DecodeProjection(m)));
+      else HIP_OK(kernels::g64::Project<false>(w.q8,x,y,m,prefill_,DecodeProjection(m)));
       return;
     }
     gpu::Dense(w.bf,x,y,m,n,k,true);
@@ -984,7 +990,7 @@ class Network final : public Model {
       // Keep the original input intact for K and V.
       auto* packed=Tiles()+size_t(w.n)*w.q8.k;
       HIP_OK(kernels::g64::ProjectPanel(w.q8,prepared,y,m,packed,Tiles()));
-    } else HIP_OK(kernels::g64::Project<true>(w.q8,prepared,y,m,prefill_,pass_ || FuseDecode(m)));
+    } else HIP_OK(kernels::g64::Project<true>(w.q8,prepared,y,m,prefill_,DecodeProjection(m)));
 #else
     Linear(y,prepared,w.weight,w.scales,m,w.n,w.k);
     Ops::Round(y,m*w.n);
@@ -1059,10 +1065,10 @@ class Network final : public Model {
       // GDP and MoE run on separate layers. Reuse the two expert buffers
       // for the contiguous Q/K/V/gate and decay/beta projections.
       static_assert(kTop*kInner/2>=kernels::kGdpInput && kExperts>=kernels::kGdpLogits);
-      if (pass_ && m>6)
+      if (DecodeProjection(m) && m>6)
         HIP_OK(kernels::g64::ProjectBf(w.input,a_->x,a_->expert_mid,m,reinterpret_cast<uint32_t*>(a_->gpu.prepared),true));
-      else HIP_OK(kernels::g64::Project<true>(w.input,a_->x,a_->expert_mid,m,prefill_,pass_!=nullptr));
-      HIP_OK(kernels::g64::Project<true>(w.logits,a_->x,a_->routing,m,prefill_,pass_!=nullptr));
+      else HIP_OK(kernels::g64::Project<true>(w.input,a_->x,a_->expert_mid,m,prefill_,DecodeProjection(m)));
+      HIP_OK(kernels::g64::Project<true>(w.logits,a_->x,a_->routing,m,prefill_,DecodeProjection(m)));
       io={a_->expert_mid,a_->routing,a_->heads,kernels::kGdpInput,kernels::kGdpLogits,kernels::kGdpOutput,true};
     }
     const auto state = gpu::State(slot_->live.Data(),layer,false);

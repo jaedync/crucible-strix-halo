@@ -74,6 +74,7 @@ impl SchedJob {
     }
 
     pub(super) fn with_prompt(parts: JobParts, prompt: Option<Prompt>) -> Arc<SchedJob> {
+        let tool_match = lines::int_of(parts.payload.get("tool_match_len")).unwrap_or(0) as usize;
         let job = Arc::new(SchedJob {
             payload: Payload { fields: parts.payload, prompt },
             events: BoundedQueue::new(parts.capacity),
@@ -86,7 +87,7 @@ impl SchedJob {
             bounded_at: parts.bounded_at,
             markers: parts.markers,
             tool_seqs: parts.tool_seqs,
-            tool_match: Mutex::new(0),
+            tool_match: Mutex::new(tool_match),
             session_key: AtomicU64::new(0),
             pd_threshold: AtomicUsize::new(0),
             pd_lease: Mutex::new(None),
