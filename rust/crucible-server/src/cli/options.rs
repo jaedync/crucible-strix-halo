@@ -10,11 +10,6 @@ fn strings(items: &[&str]) -> Vec<String> {
     items.iter().map(|s| s.to_string()).collect()
 }
 
-/// str.strip() whitespace of int() and float().
-fn py_space(c: char) -> bool {
-    c.is_whitespace() || ('\x1c'..='\x1f').contains(&c)
-}
-
 /// The digits of int() and float() with "_" only between two digits; the text without the underscores.
 fn digits_with_underscores(text: &str) -> Option<String> {
     let b: Vec<char> = text.chars().collect();
@@ -28,7 +23,7 @@ fn digits_with_underscores(text: &str) -> Option<String> {
 
 /// int(text) in base 10 (ASCII digits; a value beyond 64 bits keeps the sign at the i64 limit).
 pub fn to_int(text: &str) -> Result<Arg, Conv> {
-    let t = text.trim_matches(py_space);
+    let t = text.trim();
     let (negative, body) = match t.strip_prefix('-') {
         Some(rest) => (true, rest),
         None => (false, t.strip_prefix('+').unwrap_or(t)),
@@ -47,7 +42,7 @@ pub fn to_int(text: &str) -> Result<Arg, Conv> {
 
 /// float(text)
 pub fn to_float(text: &str) -> Result<Arg, Conv> {
-    let t = text.trim_matches(py_space);
+    let t = text.trim();
     let lower = t.to_ascii_lowercase();
     let unsigned = lower.trim_start_matches(['+', '-']);
     if lower.len() - unsigned.len() > 1 {
@@ -1262,6 +1257,62 @@ pub fn vision_required_by_flags(args: &Args) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
+
+    #[test]
+    fn regression_numeric_whitespace_matches_python() {
+        // Python's numeric conversions accept Unicode spaces, but not ASCII record separators.
+        for sep in '\x1c'..='\x1f' {
+            assert!(to_int(&format!("{sep}5")).is_err());
+            assert!(to_float(&format!("5{sep}")).is_err());
+        }
+        assert_eq!(to_int("\u{2003}5\t").ok(), Some(Arg::Int(5)));
+        assert_eq!(to_float("\t5\u{2003}").ok(), Some(Arg::Float(5.0)));
+    }
+
+    proptest! {
+        #[test]
+        fn prop_signed_option_forms_agree(value in any::<i64>()) {
+            let p = parser("crucible", "test", 80);
+            let split = p.parse_args(&["--port".into(), value.to_string(), "model".into()]).unwrap();
+            let joined = p.parse_args(&["model".into(), format!("--port={value}")]).unwrap();
+            prop_assert_eq!(split["port"].int(), Some(value));
+            prop_assert_eq!(split, joined);
+        }
+
+        #[test]
+        fn prop_decimal_clamps_after_applying_sign(
+            value in prop_oneof![any::<i128>(), any::<i64>().prop_map(i128::from)],
+        ) {
+            let digits = value.unsigned_abs().to_string();
+            let sign = if value < 0 { '-' } else { '+' };
+            let expected = value.clamp(i64::MIN as i128, i64::MAX as i128) as i64;
+            prop_assert_eq!(to_int(&format!(" {sign}000_{digits} ")).ok(), Some(Arg::Int(expected)));
+        }
+
+        #[test]
+        fn prop_float_digit_separators(a in any::<u16>(), b in any::<u16>(), exp in -30i8..30) {
+            let plain = format!("-{a}{b}.5e{exp}");
+            let grouped = format!("-{a}_{b}.5E{exp}");
+            prop_assert_eq!(to_float(&grouped).ok(), Some(Arg::Float(plain.parse().unwrap())));
+            let invalid = format!("-{a}_.{b}e{exp}");
+            prop_assert!(to_float(&invalid).is_err());
+        }
+
+        #[test]
+        fn prop_last_vision_flag_and_limits_are_independent(
+            flags in prop::collection::vec(any::<bool>(), 0..7), body in 60..70i64, pixels in any::<bool>()
+        ) {
+            let mut args = vec!["model".to_owned(), format!("--max-body-mib={body}")];
+            args.extend(flags.iter().map(|&on| if on { "--vision".into() } else { "--no-vision".into() }));
+            if pixels {
+                args.push("--vision-max-pixels=4096".into());
+            }
+            let parsed = Args(parser("crucible", "test", 80).parse_args(&args).unwrap());
+            prop_assert_eq!(parsed.opt_flag("vision"), flags.last().copied());
+            prop_assert_eq!(vision_required_by_flags(&parsed), pixels || body > 64);
+        }
+    }
 
     #[test]
     fn int_follows_python() {

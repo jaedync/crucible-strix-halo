@@ -72,14 +72,17 @@ pub fn parse_scheme_host(url: &str) -> Result<(&str, String), String> {
     if authority.is_empty() || authority.contains('@') {
         return Err(format!("invalid URL authority: {url}"));
     }
-    let host = if let Some(bracketed) = authority.strip_prefix('[') {
-        bracketed.split_once(']').map(|(h, _)| h).ok_or_else(|| format!("invalid IPv6 host: {url}"))?
-    } else {
-        authority.split_once(':').map(|(h, _)| h).unwrap_or(authority)
-    };
-    if host.is_empty() {
-        return Err(format!("empty URL host: {url}"));
+    let parsed = authority.parse::<ureq::http::uri::Authority>().map_err(|_| format!("invalid URL authority: {url}"))?;
+    let host = parsed.host();
+    if host.is_empty() || (host.len() != authority.len() && parsed.port_u16().is_none()) {
+        return Err(format!("invalid URL host or port: {url}"));
     }
+    let host = if let Some(literal) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        literal.parse::<std::net::Ipv6Addr>().map_err(|_| format!("invalid IPv6 host: {url}"))?;
+        literal
+    } else {
+        host
+    };
     Ok((scheme, host.to_ascii_lowercase()))
 }
 
@@ -176,7 +179,9 @@ fn verify_content_range_start(resp: &ureq::http::Response<ureq::Body>, expected_
         .ok_or_else(|| format!("HTTP 206 missing Content-Range header for {url}"))?;
     let rest = header
         .trim()
-        .strip_prefix("bytes ")
+        .split_once(' ')
+        .filter(|(unit, _)| unit.eq_ignore_ascii_case("bytes"))
+        .map(|(_, range)| range)
         .ok_or_else(|| format!("unsupported Content-Range {header:?} for {url}"))?;
     let start_str = rest.split('-').next().unwrap_or("");
     let got_start: u64 = start_str
@@ -388,6 +393,61 @@ pub fn hex_digest(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
+
+    #[test]
+    fn regression_authority_requires_valid_host_and_port() {
+        for authority in ["example.org:65536", "example.org:port", "[::1]extra", "[not-an-ip]", "two hosts"] {
+            assert!(parse_scheme_host(&format!("https://{authority}/")).is_err(), "{authority}");
+        }
+    }
+
+    #[test]
+    fn regression_range_unit_is_case_insensitive() {
+        let response = ureq::http::Response::builder()
+            .status(206)
+            .header("Content-Range", "Bytes 4-7/8")
+            .body(ureq::Body::builder().data(Vec::new()))
+            .unwrap();
+        assert!(verify_content_range_start(&response, 4, "test").is_ok());
+        assert!(verify_content_range_start(&response, 3, "test").is_err());
+    }
+
+    proptest! {
+        #[test]
+        fn prop_authority_preserves_ipv6_and_folds_host_case(port in any::<u16>(), bits in any::<u128>()) {
+            let address = std::net::Ipv6Addr::from(bits).to_string();
+            let url = format!("https://[{address}]:{port}/file");
+            prop_assert_eq!(parse_scheme_host(&url).unwrap(), ("https", address));
+            let domain = format!("https://MiRrOr.example:{port}?file=1");
+            prop_assert_eq!(parse_scheme_host(&domain).unwrap().1, "mirror.example");
+        }
+
+        #[test]
+        fn prop_decimal_and_binary_rates(value in 1u32..1_000_000) {
+            let n = u64::from(value);
+            for (unit, factor) in [("", 1_000_000), ("MB/s", 1_000_000), ("MiB", 1 << 20), ("KiB/s", 1024)] {
+                prop_assert_eq!(parse_rate_limit(&format!("{value}{unit}")).unwrap(), n * factor);
+            }
+        }
+
+        #[test]
+        fn prop_body_limit_and_progress_agree(size in 0usize..1024, limit in 0u64..1024) {
+            let input = vec![42; size];
+            let mut out = Vec::new();
+            let mut reported = 0u64;
+            let mut cb = |n| reported += n;
+            let hooks = TransferHooks { on_bytes: Some(&mut cb), ..Default::default() };
+            let result = copy_bounded_with(input.as_slice(), limit, "test", &mut out, hooks);
+            prop_assert_eq!(result.is_ok(), size as u64 <= limit);
+            prop_assert_eq!(reported, out.len() as u64);
+            prop_assert!(reported <= limit);
+            if let Ok(n) = result {
+                prop_assert_eq!(n, reported);
+                prop_assert_eq!(out, input);
+            }
+        }
+    }
 
     #[test]
     fn validate_url_enforces_https_and_rejects_userinfo_spoofing() {

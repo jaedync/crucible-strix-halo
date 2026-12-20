@@ -704,7 +704,7 @@ fn parse_tree(bytes: &[u8]) -> Result<Vec<RemoteFile>, String> {
             .and_then(|l| l.get("oid"))
             .and_then(Value::as_str)
             .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
-            .map(str::to_string);
+            .map(str::to_ascii_lowercase);
         let oid = lfs_sha256
             .clone()
             .or_else(|| item.get("oid").and_then(Value::as_str).map(str::to_string))
@@ -949,7 +949,6 @@ pub fn resolve_or_pull(spec: &RepoSpec, opts: &HfOptions, log: &mut dyn FnMut(&s
     if files.is_empty() {
         return Err(format!("HF repository {}@{} has no downloadable files", spec.repo_id(), spec.revision));
     }
-    let total_bytes: u64 = files.iter().fold(0u64, |acc, f| acc.saturating_add(f.size));
     let model_dir = opts.cache_dir.join(spec.cache_folder_name());
     let blobs_dir = model_dir.join("blobs");
     let snaps_dir = model_dir.join("snapshots");
@@ -958,6 +957,8 @@ pub fn resolve_or_pull(spec: &RepoSpec, opts: &HfOptions, log: &mut dyn FnMut(&s
 
     // Pre-download statvfs free-space guard (fail closed before writing to disk).
     let (already_have, remaining_bytes) = estimate_remaining_bytes(&files, &blobs_dir, &snap_dir);
+    // Multiple snapshot paths can share one blob. Count its bytes once, just as the transfer does.
+    let total_bytes = already_have.saturating_add(remaining_bytes);
     if !opts.force_space && remaining_bytes > 0 {
         check_download_space(
             &opts.cache_dir,
@@ -1040,10 +1041,96 @@ pub fn resolve_or_pull(spec: &RepoSpec, opts: &HfOptions, log: &mut dyn FnMut(&s
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
     use std::collections::HashMap;
     use std::io::{BufRead, BufReader, Write};
     use std::net::TcpListener;
     use std::sync::Arc;
+
+    #[test]
+    fn regression_lfs_hex_case_matches_local_digest_and_cache_name() {
+        let digest = hex_digest(&Sha256::digest(b"weights"));
+        let upper = digest.to_ascii_uppercase();
+        let tree = format!(r#"[{{"type":"file","path":"weights","size":7,"lfs":{{"oid":"{upper}"}}}}]"#);
+        let file = parse_tree(tree.as_bytes()).unwrap().pop().unwrap();
+        assert_eq!(file.lfs_sha256.as_deref(), Some(digest.as_str()));
+        assert_eq!(file.oid, digest);
+    }
+
+    #[test]
+    fn regression_progress_counts_shared_blobs_once() {
+        // A cache hit would leave the mock server waiting for requests that never arrive.
+        let cache_dir = std::env::temp_dir().join(format!("crucible-hf-shared-{}", std::process::id()));
+        fs::create_dir(&cache_dir).unwrap();
+        let commit = "b".repeat(40);
+        let spec = parse_repo_spec_unconditional(&format!("org/shared@{commit}")).unwrap();
+        let tree = br#"[
+            {"type":"file","path":"config.json","size":2,"oid":"json"},
+            {"type":"file","path":"tokenizer.json","size":2,"oid":"json"},
+            {"type":"file","path":"model.safetensors","size":1,"oid":"weights"}
+        ]"#;
+        let routes = HashMap::from([
+            (format!("/api/models/org/shared/tree/{commit}?recursive=1"), tree.to_vec()),
+            (format!("/org/shared/resolve/{commit}/config.json"), b"{}".to_vec()),
+            (format!("/org/shared/resolve/{commit}/model.safetensors"), vec![1]),
+        ]);
+        let (endpoint, server) = spawn_mock_hf(routes, 3, true);
+        let opts = HfOptions {
+            endpoint,
+            cache_dir,
+            offline: false,
+            allow_insecure_local: true,
+            free_space_override: Some(100 << 30),
+            progress_tty_override: Some(false),
+            ..HfOptions::default()
+        };
+        let mut logs = Vec::new();
+        let snapshot = resolve_or_pull(&spec, &opts, &mut |s| logs.push(s.to_owned())).unwrap();
+        server.join().unwrap();
+        assert_eq!(fs::read(snapshot.join("tokenizer.json")).unwrap(), b"{}");
+        fs::remove_dir_all(&opts.cache_dir).unwrap();
+        assert!(logs.last().unwrap().ends_with("total 100.0%"), "{logs:?}");
+    }
+
+    proptest! {
+        #[test]
+        fn prop_repo_revision_round_trip(
+            org in "[A-Za-z0-9_]{1,16}", repo in "[A-Za-z0-9_-]{1,16}", pr in any::<u32>(),
+        ) {
+            let id = format!("{org}/{repo}");
+            let revision = format!("refs/pr/{pr}");
+            let spec = parse_repo_spec_unconditional(&format!("{id}@{revision}")).unwrap();
+            prop_assert_eq!(spec.repo_id(), id.as_str());
+            prop_assert_eq!(spec.revision, revision);
+            prop_assert_eq!(parse_repo_spec_unconditional(&id).unwrap().revision, "main");
+        }
+
+        #[test]
+        fn prop_tree_file_size_bounds(size in prop_oneof![-8i64..8, (1i64 << 36) - 8..(1i64 << 36) + 8]) {
+            let json = format!(r#"[{{"type":"file","path":"model.safetensors","size":{size}}}]"#);
+            prop_assert_eq!(parse_tree(json.as_bytes()).is_ok(), (0..=(1i64 << 36)).contains(&size));
+        }
+
+        #[test]
+        fn prop_progress_retries_separate_received_and_retained_bytes(
+            initial in 0..=1000u64, changes in prop::collection::vec(-1000i32..1000, 1..25)
+        ) {
+            let mut progress = DownloadProgress::new(1, 1000, initial, Some(false));
+            let mut retained = initial as i32;
+            let mut received = 0;
+            for delta in changes {
+                retained = (retained + delta).clamp(0, 1000);
+                if delta < 0 {
+                    progress.rewind((-delta) as u64);
+                } else {
+                    received += delta as u64;
+                    progress.on_chunk(1, "model", retained as u64, 1000, delta as u64, &mut |_| {});
+                }
+                prop_assert_eq!(progress.overall_done, retained as u64);
+                prop_assert_eq!(progress.session_bytes, received);
+            }
+        }
+    }
 
     #[test]
     fn parse_repo_spec_distinguishes_hf_ids_from_local_paths() {

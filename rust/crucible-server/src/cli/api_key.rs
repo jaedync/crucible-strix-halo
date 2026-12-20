@@ -191,6 +191,7 @@ pub fn parse(text: &str) -> Ip {
 mod tests {
     //! Mirrors the helper tests of server/tests/test_api_key.py (KeyFileTest, the authorize tests, BindRuleTest).
     use super::*;
+    use proptest::prelude::*;
     use std::os::unix::fs::PermissionsExt;
 
     fn key_value() -> String {
@@ -214,6 +215,38 @@ mod tests {
         std::fs::write(&p, text).unwrap();
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode)).unwrap();
         p
+    }
+
+    proptest! {
+        #[test]
+        fn prop_key_grammar_and_length(len in 0usize..300, ch in any::<char>()) {
+            let mut text = "z".repeat(len);
+            prop_assert_eq!(key_ok(&text), (32..=256).contains(&len));
+            text.insert(len / 2, ch);
+            let allowed = ch.is_ascii_alphanumeric() || "._~+/=-".contains(ch);
+            prop_assert_eq!(key_ok(&text), allowed && (31..=255).contains(&len));
+        }
+
+        #[test]
+        fn prop_header_formats_agree(token in "[a-zA-Z0-9._~+/=-]{32,64}", spaces in 1usize..5) {
+            let digest = digest_of(&token);
+            let bearer = format!("BeArEr{}{token}", " ".repeat(spaces));
+            let direct = format!("\t{token} ");
+            for h in [headers(&[("Authorization", &bearer)]), headers(&[("X-Api-Key", &direct)])] {
+                prop_assert!(authorize(&h, &digest).is_ok());
+            }
+        }
+
+        #[test]
+        fn prop_private_v4_matches_explicit_ranges(
+            a in prop_oneof![Just(10u8), Just(127), Just(169), Just(172), Just(192), any::<u8>()],
+            b in any::<u8>(), tail in any::<u16>()
+        ) {
+            let raw = u32::from_be_bytes([a, b, (tail >> 8) as u8, tail as u8]);
+            let expected = matches!((a, b), (10 | 127, _) | (169, 254) | (172, 16..=31) | (192, 168));
+            prop_assert_eq!(is_private_bind(Ip::V4(raw)), expected);
+            prop_assert!(!is_private_bind(Ip::V6((0xffffu128 << 32) | u128::from(raw))));
+        }
     }
 
     #[test]

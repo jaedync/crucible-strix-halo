@@ -140,11 +140,11 @@ impl Ip {
 
     /// ip in ip_network(net) for a network of the same version.
     pub fn in_network(&self, net: &str) -> bool {
-        let (base, bits) = net.split_once('/').expect("a network text");
-        let bits: u32 = bits.parse().expect("a prefix length");
+        let Some((base, bits)) = net.split_once('/') else { return false };
+        let Ok(bits) = bits.parse::<u32>() else { return false };
         match (self, ip_address(base)) {
-            (Ip::V4(v), Some(Ip::V4(b))) => bits == 0 || (v >> (32 - bits)) == (b >> (32 - bits)),
-            (Ip::V6(v), Some(Ip::V6(b))) => bits == 0 || (v >> (128 - bits)) == (b >> (128 - bits)),
+            (Ip::V4(v), Some(Ip::V4(b))) => (v ^ b).leading_zeros() >= bits,
+            (Ip::V6(v), Some(Ip::V6(b))) => (v ^ b).leading_zeros() >= bits,
             _ => false,
         }
     }
@@ -194,9 +194,51 @@ impl std::fmt::Display for Ip {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
 
     fn s(t: &str) -> String {
         ip_address(t).map(|i| i.to_string()).unwrap_or_else(|| "ERR".into())
+    }
+
+    #[test]
+    fn regression_invalid_network_prefixes_do_not_match() {
+        for net in ["127.0.0.0/33", "127.0.0.0", "127.0.0.0/", "127.0.0.0/-1"] {
+            assert!(!Ip::V4(0x7f00_0001).in_network(net));
+        }
+        assert!(!Ip::V6(1).in_network("::/129"));
+    }
+
+    proptest! {
+        #[test]
+        fn prop_ipv4_matches_standard_library(raw in any::<u32>()) {
+            let address = std::net::Ipv4Addr::from(raw);
+            prop_assert_eq!(ip_address(&address.to_string()), Some(Ip::V4(raw)));
+            prop_assert_eq!(Ip::V4(raw).to_string(), address.to_string());
+            let mapped = address.to_ipv6_mapped();
+            prop_assert_eq!(parse_v6(&mapped.to_string()), Some(u128::from(mapped)));
+        }
+
+        #[test]
+        fn prop_ipv6_compression_matches_standard_library(mut groups in any::<[u16; 8]>(), mask in any::<u8>()) {
+            for (i, group) in groups.iter_mut().enumerate() {
+                if mask & (1 << i) != 0 {
+                    *group = 0;
+                }
+            }
+            let addr = std::net::Ipv6Addr::from(groups);
+            let ip = Ip::V6(u128::from(addr));
+            prop_assert_eq!(ip.to_string(), addr.to_string());
+            prop_assert_eq!(ip_address(&addr.to_string().to_uppercase()), Some(ip));
+        }
+
+        #[test]
+        fn prop_network_membership_matches_prefix_mask(raw in any::<u128>(), bits in 0..=128u32, flip in 0..128u32) {
+            let mask = u128::MAX.checked_shl(128 - bits).unwrap_or(0);
+            let base = raw & mask;
+            let net = format!("{}/{bits}", std::net::Ipv6Addr::from(base));
+            let candidate = raw ^ (1 << flip);
+            prop_assert_eq!(Ip::V6(candidate).in_network(&net), candidate & mask == base);
+        }
     }
 
     #[test]
