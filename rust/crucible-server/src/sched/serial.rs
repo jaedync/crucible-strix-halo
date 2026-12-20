@@ -35,6 +35,7 @@ pub struct SerialOptions {
     pub prefill: Option<i64>,
     pub engine_options: Vec<String>,
     pub lookup: i64,
+    pub log_prefix_cache: bool,
     pub environ: Option<Environ>,
     pub launcher: Option<Vec<String>>,
     pub clock: Option<Arc<dyn Clock>>,
@@ -52,6 +53,7 @@ impl Default for SerialOptions {
             prefill: None,
             engine_options: vec![],
             lookup: LOOKUP_DEPTH,
+            log_prefix_cache: false,
             environ: None,
             launcher: None,
             clock: None,
@@ -99,6 +101,10 @@ impl EngineBackend {
             markers: family_markers(checkpoint),
             engine_id: lines::file_id(Path::new(&options.executable)),
             lookup: super::backend::check_lookup(options.lookup)?,
+            log_prefix_cache: super::backend::log_prefix_cache_enabled(
+                options.log_prefix_cache,
+                environ.get(super::backend::LOG_PREFIX_CACHE_ENV).map(String::as_str),
+            ),
             bounds_think_cap: true,
             counts_stall: false,
             ..EngineConfig::default()
@@ -247,6 +253,27 @@ fn serial_run(shared: &Shared, link: &dyn EngineLink, job: &Arc<SchedJob>) -> Sc
             let request_id = job.turn_get("request_id").unwrap_or(Value::Null);
             shared.emit(&lines::engine_error_line_now(&request_id, "generate", event.get("error"), true));
             event = error_event(ENGINE_REJECTED);
+        }
+        if kind.as_deref() == Some("done") && shared.config().log_prefix_cache {
+            let prompt_tokens = lines::int_of(event.get("prompt_tokens"))
+                .filter(|&p| p >= 0)
+                .unwrap_or_else(|| job.ids_len());
+            let cached_tokens = lines::int_of(event.get("cached_tokens"))
+                .filter(|&c| c >= 0)
+                .map(|c| c.clamp(0, prompt_tokens))
+                .unwrap_or(0);
+            let restore_s = lines::restore_seconds_of(&event);
+            let cache_control = job.payload.fields.get("cache_control").and_then(Value::as_str);
+            let req_id = event.get("request_id").cloned().or_else(|| job.turn_get("request_id")).unwrap_or(Value::Null);
+            let crid = job.turn_get("client_request_id");
+            shared.emit(&lines::prefix_cache_line(
+                &req_id,
+                crid.as_ref(),
+                prompt_tokens,
+                cached_tokens,
+                restore_s,
+                cache_control,
+            ));
         }
         let stamped = shared.stamp(job, event);
         shared.deliver_waiting(job, stamped);

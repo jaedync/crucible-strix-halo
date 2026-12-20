@@ -64,6 +64,8 @@ pub struct BatchOptions {
     pub fit: String,
     /// backend.draft_detail (serve --draft-stats)
     pub draft_detail: bool,
+    /// Opt-in per-request prefix-cache hit/miss stderr telemetry (`--log-prefix-cache` / `CRUCIBLE_LOG_PREFIX_CACHE=1`).
+    pub log_prefix_cache: bool,
     /// os.environ (None: the process environment)
     pub environ: Option<Environ>,
     /// The test's Popen patch: this command in place of the executable (the engine arguments follow it).
@@ -103,6 +105,7 @@ impl Default for BatchOptions {
             mtp_window: MTP_WINDOW,
             fit: "auto".into(),
             draft_detail: false,
+            log_prefix_cache: false,
             environ: None,
             launcher: None,
             clock: None,
@@ -446,6 +449,10 @@ impl BatchedEngineBackend {
             engine_id: lines::file_id(Path::new(&options.executable)),
             lookup: options.lookup,
             draft_detail: options.draft_detail,
+            log_prefix_cache: super::backend::log_prefix_cache_enabled(
+                options.log_prefix_cache,
+                environ.get(super::backend::LOG_PREFIX_CACHE_ENV).map(String::as_str),
+            ),
             event_capacity: plan.event_capacity,
             bounds_think_cap: false,
             counts_stall: true,

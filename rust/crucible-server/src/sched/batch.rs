@@ -992,6 +992,9 @@ impl Batch {
                     if let Some(cached) = int_of(event.get("cached_tokens")) {
                         if (0..=entry.effective_prompt_len()).contains(&cached) {
                             entry.job.turn_set("opened_cached", Value::Int(cached));
+                            if entry.already_emitted == 0 {
+                                entry.job.turn_set("initial_opened_cached", Value::Int(cached));
+                            }
                             entry.prefilled = cached;
                             entry.restored = cached > 0;
                         }
@@ -1070,6 +1073,7 @@ impl Batch {
                     let slot_context = entry.slot_context;
                     let already_emitted = entry.already_emitted;
                     let original_prompt_len = entry.original_prompt_len;
+                    let orig_id = entry.original_request_id.unwrap_or(id);
                     let total_tokens = (entry.effective_prompt_len() + entry.count).max(0) as u64;
                     let Value::Dict(mut done) = event else {
                         return protocol("The engine returned a non-object batch event.");
@@ -1089,7 +1093,34 @@ impl Batch {
                     });
                     self.slot_lru.finish_request(id, outcome, Some(total_tokens), mono);
                     done.insert("slot_context".into(), Value::Int(slot_context));
-                    let stamped = self.shared.stamp(&job, Value::Dict(done));
+                    let done_val = Value::Dict(done);
+                    if self.shared.config().log_prefix_cache {
+                        let prompt_tokens = int_of(done_val.get("prompt_tokens"))
+                            .filter(|&p| p >= 0)
+                            .unwrap_or(original_prompt_len);
+                        let raw_cached = if already_emitted > 0 {
+                            int_of(job.turn_get("initial_opened_cached").as_ref())
+                                .or_else(|| int_of(done_val.get("cached_tokens")))
+                        } else {
+                            int_of(done_val.get("cached_tokens"))
+                                .or_else(|| int_of(job.turn_get("opened_cached").as_ref()))
+                        };
+                        let cached_tokens =
+                            raw_cached.filter(|&c| c >= 0).map(|c| c.clamp(0, prompt_tokens)).unwrap_or(0);
+                        let restore_s = lines::restore_seconds_of(&done_val);
+                        let cache_control = job.wire_cache_control();
+                        let crid = job.turn_get("client_request_id");
+                        let line = lines::prefix_cache_line(
+                            &id_value(orig_id),
+                            crid.as_ref(),
+                            prompt_tokens,
+                            cached_tokens,
+                            restore_s,
+                            cache_control.as_deref(),
+                        );
+                        self.shared.emit(&line);
+                    }
+                    let stamped = self.shared.stamp(&job, done_val);
                     self.deliver(&job, stamped)?;
                 }
             }
@@ -1752,6 +1783,25 @@ impl Batch {
                 "completion_tokens" => already,
                 "slot_context" => slot_context,
             };
+            if self.shared.config().log_prefix_cache {
+                let prompt_tokens = pj.original_prompt_len.max(0);
+                let cached_tokens = int_of(pj.job.turn_get("initial_opened_cached").as_ref())
+                    .or_else(|| int_of(pj.job.turn_get("opened_cached").as_ref()))
+                    .filter(|&c| c >= 0)
+                    .map(|c| c.clamp(0, prompt_tokens))
+                    .unwrap_or(0);
+                let cache_control = pj.job.wire_cache_control();
+                let crid = pj.job.turn_get("client_request_id");
+                let line = lines::prefix_cache_line(
+                    &id_value(pj.original_request_id),
+                    crid.as_ref(),
+                    prompt_tokens,
+                    cached_tokens,
+                    None,
+                    cache_control.as_deref(),
+                );
+                self.shared.emit(&line);
+            }
             let stamped = self.shared.stamp(&pj.job, Value::Dict(done));
             self.deliver(&pj.job, stamped)?;
             self.forget_job(&pj.job);
@@ -1783,6 +1833,7 @@ impl Batch {
         entry.original_request_id = Some(pj.original_request_id);
         entry.admitted_at = self.mono();
         entry.slot_context = slot_context;
+        pj.job.set_wire_cache_control(resumed_payload.fields.get("cache_control").and_then(Value::as_str));
         self.active.insert(id, entry);
         self.resuming_job = Some(pj);
         self.sync_count();
@@ -2168,6 +2219,7 @@ impl Batch {
         let mut payload = crate::dict! {"op" => "open", "request_id" => id_value(id)};
         let upgraded = prepared.or_else(|| upgraded_shared.map(|n| job.payload.with_shared_prefix(n)));
         let request = upgraded.as_ref().unwrap_or(&job.payload);
+        job.set_wire_cache_control(request.fields.get("cache_control").and_then(Value::as_str));
         let prompt = request.prompt.as_ref().filter(|_| self.command_stub.is_none());
         if prompt.is_none() {
             payload.insert("request".into(), Value::Dict((**request).clone()));
