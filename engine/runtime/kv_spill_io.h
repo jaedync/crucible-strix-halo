@@ -306,6 +306,7 @@ class NvmeThermalReader {
     hwmon_root_ = sys / "class/hwmon";
     layout_.reset();
     max_devices_seen_ = 0;
+    sensor2_controllers_seen_.clear();
     published_c_.store(GateApplicable() ? std::numeric_limits<double>::infinity() : 40.0, std::memory_order_relaxed);
     published_at_ns_.store(0, std::memory_order_release);
   }
@@ -370,6 +371,7 @@ class NvmeThermalReader {
       hwmon_root_ = std::move(root);
       layout_.reset();
       max_devices_seen_ = 0;
+      sensor2_controllers_seen_.clear();
     }
     if (sampler_requested_) StartSampler();
   }
@@ -490,6 +492,7 @@ class NvmeThermalReader {
       double sensor2_max = -std::numeric_limits<double>::infinity();
       double fallback_max = -std::numeric_limits<double>::infinity();
       for (const Sensor& s : dev.sensors) {
+        if (dev.has_sensor2_label && !s.sensor2) continue;
         if (!dev.controller.empty() && s.sensor2 && !IsSensor2(s.label)) return kFailClosed;
         const auto temp_c = ReadMilliCelsius(s.input);
         if (!temp_c) {
@@ -545,6 +548,12 @@ class NvmeThermalReader {
       resolved_at_ = now;
     }
     double temp_c = ReadLayout(*layout_);
+    // Latch controllers that exposed Sensor 2 so a vanished/mutated label never fails open to Composite.
+    for (const Device& dev : layout_->devices) {
+      if (dev.controller.empty()) continue;
+      if (dev.has_sensor2_label) sensor2_controllers_seen_.insert(dev.controller);
+      else if (sensor2_controllers_seen_.contains(dev.controller)) temp_c = std::numeric_limits<double>::infinity();
+    }
     // A device that was seen and is now gone must not read as the nominal 40 C of a host without
     // NVMe: keep the gate closed until discovery finds as many devices again.
     max_devices_seen_ = std::max(max_devices_seen_, layout_->devices.size());
@@ -592,6 +601,7 @@ class NvmeThermalReader {
   std::optional<Layout> layout_;
   std::chrono::steady_clock::time_point resolved_at_{};
   size_t max_devices_seen_ = 0;
+  spill_storage::Controllers sensor2_controllers_seen_;
   // 40.0 C until the first reading, as before the sampler existed; only spill-enabled backends
   // consult the value, and they call StartSampler(), which publishes a reading first.
   std::atomic<double> published_c_{40.0};

@@ -98,6 +98,7 @@ void TestBackingSensors() {
   assert(reader.RefreshNow() == 40);
   Write(target / "temp3_label", "Sensor 1");
   assert(reader.RefreshNow() == INFINITY);
+  assert(reader.RefreshNow() == INFINITY);  // Stays fail-closed after re-resolve (no Composite fail-open).
   Write(target / "temp3_label", "Sensor 2");
   assert(reader.RefreshNow() == 40);
   Write(target / "temp3_input", "unreadable");
@@ -108,6 +109,10 @@ void TestBackingSensors() {
   Write(target / "temp1_input", "32000");
   fs::remove(target / "temp3_label");
   assert(reader.RefreshNow() == INFINITY);  // Cached Sensor 2 label disappearance fails closed.
+  assert(reader.RefreshNow() == INFINITY);  // Re-resolve keeps latched Sensor 2 controller fail-closed.
+  Write(target / "temp3_input", "unreadable");
+  assert(reader.RefreshNow() == INFINITY);  // Missing label + unreadable input never falls back to Composite.
+  Write(target / "temp3_input", "42000");
   Write(target / "temp3_label", "Sensor 2");
   assert(reader.RefreshNow() == 42);
   fs::remove(target / "temp3_input");
