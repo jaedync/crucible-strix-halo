@@ -2105,7 +2105,45 @@ static void CheckDecodeGridCapture() {
   fs::remove_all(dir);
 }
 
+// With no spare pages under pressure, a later open must consider expansion before skipping disk.
+static void CheckFullPoolReload() {
+  namespace fs = std::filesystem;
+  const auto dir = fs::temp_directory_path() / ("nemo-expand-reload-" + std::to_string(::getpid()));
+  {
+    HotPathPagedMock model;
+    NemoPagedOptions opts;
+    opts.kv_pages_per_segment = 4;
+    opts.kv_min_segments = 1;
+    opts.kv_max_segments = 3;
+    opts.state_dir = dir.string();
+    opts.state_disk_gib = 1;
+    opts.state_disk_write_gib_per_day = 10;
+    NemoSession session(model, 1024, true, 256, true, 2, {}, opts);
+    OpenRequest r;
+    r.max_tokens = 2;
+    r.default_stop = false;
+    r.ids.assign(257, 7);
+    crucible::spill_test::SeedFourPages(*session.SpillStore(), r.ids, crucible::kNemoPagePayloadBytes,
+                                        crucible::kNemoGdpCheckpointBytes);
+    OpenRequest pin = r;
+    pin.ids.assign(256, 11);
+    session.SetHostPressureOverrideForTest(HostPressureSample{0, 0.0, true});
+    session.Open(1, pin);
+    const auto& pool = *session.PagePool();
+    assert(pool.Counts().free_pages == 0 && pool.Counts().cold_cached_pages == 0 && pool.CanExpandSegment());
+    session.SetHostPressureOverrideForTest(HostPressureSample{64ULL << 30, 0.0, true});
+    assert(session.Open(2, r).front().cached_tokens == 128);
+    assert(session.SpillStore()->PagesReloadedTotal() == 2);
+    crucible::spill_test::CheckResidentCounters(session.KvPoolStatusJson(), pool);
+    session.Close(2);
+    session.Close(1);
+    pool.CheckInvariants();
+  }
+  fs::remove_all(dir);
+}
+
 int main() {
+  CheckFullPoolReload();
   CheckGridAtChunkEnd(0);
   CheckGridAtChunkEnd(200);
   CheckMaintenanceCompletesProvenPrefix();

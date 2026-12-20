@@ -8,6 +8,33 @@
 
 namespace crucible::spill_test {
 
+inline void CheckResidentCounters(std::string_view json, const KvPagePool& pool) {
+  const auto count = [&](std::string_view field) {
+    const auto pos = json.find(field);
+    assert(pos != json.npos);
+    uint64_t value = 0;
+    const auto end = json.data() + json.size();
+    const auto result = std::from_chars(json.data() + pos + field.size(), end, value);
+    assert(result.ec == std::errc{} && result.ptr != end && (*result.ptr == ',' || *result.ptr == '}'));
+    return value;
+  };
+  const auto c = pool.Counts();
+  assert(count(R"("total_pages":)") == c.total_pages);
+  assert(count(R"("active_unique_pages":)") == c.active_unique_pages);
+  assert(count(R"("active_shared_pages":)") == pool.ActiveSharedPageCount());
+  assert(count(R"("cold_cached_pages":)") == c.cold_cached_pages);
+  assert(count(R"("probation_pages":)") + count(R"("protected_pages":)") == c.cold_cached_pages);
+  assert(count(R"("spilling_pages":)") == c.spilling_pages);
+  assert(count(R"("free_pages":)") == c.free_pages);
+  assert(count(R"("cached_tokens":)") == uint64_t(c.cold_cached_pages) * kKvPageTokens);
+  assert(count(R"("active_tokens":)") == uint64_t(c.active_unique_pages) * kKvPageTokens);
+  assert(count(R"("dedup_saved_tokens":)") == pool.DedupSavedTokens());
+  assert(count(R"("allocated_segments":)") == pool.AllocatedSegments());
+  assert(count(R"("active_streams":)") == pool.ActiveSequenceCount());
+  assert(count(R"("pending_bytes":)") == pool.GetSpillBudget().PendingBytes());
+  assert(count(R"("written_today_bytes":)") == pool.GetSpillBudget().DayWrittenBytes());
+}
+
 inline void CheckDropCounters(std::string_view json, const SpillBudgetStats& stats) {
   const size_t start = json.find(R"("spill":{)");
   assert(start != json.npos);

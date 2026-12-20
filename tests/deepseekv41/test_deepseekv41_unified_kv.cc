@@ -2338,6 +2338,24 @@ static void TestSpillUpgradesDSparkWindow() {
     mgr.FlushSpills();
   }
   {
+    // A non-speculative run can leave a less capable host copy than the disk checkpoint.
+    FakePagedStorage storage(tiny, false, 16, 1, 1, 4);
+    Dsv41PagedKvManager mgr(tiny, storage, opts);
+    const auto r = mgr.OpenSequence(0, 1, 1, kLocalTenant, "", ids, kNoImages, false, "auto", false);
+    CHECK(r.admitted);
+    mgr.MarkWrittenTokens(1, 128);
+    mgr.CanonicalizeCompletedBlocks(0, 1, 2);
+    CHECK(mgr.CaptureCheckpoint(0, 1, r.effective_tenant, ids, kNoImages, Coherent(128, false), false));
+    mgr.ReleaseSequence(0, 1, true);
+    auto longer = ids;
+    longer.push_back(99);
+    CHECK(mgr.PeekMatchTokens(kLocalTenant, "", longer, kNoImages, true) == 0);
+    const auto hit = mgr.OpenSequence(0, 2, 2, kLocalTenant, "", longer, kNoImages, true, "auto", true);
+    CHECK(hit.admitted && hit.matched_tokens == 128 && hit.matched_mtp_valid);
+    CHECK(mgr.CheckpointStoreSizeForTest() == 1);
+    mgr.ReleaseSequence(0, 2, false);
+  }
+  {
     FakePagedStorage storage(tiny, false, 16, 1, 1, 4);
     Dsv41PagedKvManager mgr(tiny, storage, opts);
     ids.push_back(99);
@@ -2384,7 +2402,113 @@ static void TestShutdownWriteThrough() {
   fs::remove_all(dir);
 }
 
+// The checkpoint can be absent, on disk with its pages, or on disk while the pages stay resident.
+static void TestPartialDiskSnapshot() {
+  const auto tiny = MakeTinyConfig();
+  const auto dir = fs::temp_directory_path() / ("dsv41-reload-" + std::to_string(::getpid()));
+  const auto ids = Seq(257, 7);
+  enum class Snapshot { Missing, Disk, Resident };
+  for (auto mode : {Snapshot::Missing, Snapshot::Disk, Snapshot::Resident}) {
+    FakePagedStorage storage(tiny, false, 4, 2, 2, 4);
+    auto opts = Opts(4, 2, 2, 2);
+    opts.state_dir = (dir / std::to_string(int(mode))).string();
+    opts.state_disk_gib = 1;
+    opts.state_disk_write_gib_per_day = 10;
+    Dsv41PagedKvManager mgr(tiny, storage, opts);
+    spill_test::SeedFourPages(*mgr.SpillStore(), ids, storage.geom.page_payload_bytes,
+                              mode != Snapshot::Missing ? mgr.StoredCheckpointBytes() : 0);
+    if (mode == Snapshot::Resident) {
+      CHECK(mgr.OpenSequence(0, 1, 1, kLocalTenant, "", std::span(ids).first(128), kNoImages, false, "auto", false).admitted);
+      mgr.MarkWrittenTokens(1, 128);
+      mgr.CanonicalizeCompletedBlocks(0, 1, 2);
+      mgr.ReleaseSequence(0, 1, true);
+    }
+    const auto hit = mgr.OpenSequence(1, 2, 2, kLocalTenant, "", ids, kNoImages, false, "auto", true);
+    CHECK(hit.admitted && hit.matched_tokens == (mode != Snapshot::Missing ? 128u : 0u));
+    CHECK(mgr.SpillStore()->PagesReloadedTotal() == (mode == Snapshot::Disk ? 2u : 0u));
+    mgr.ReleaseSequence(1, 2, false);
+    mgr.Pool().CheckInvariants();
+  }
+  fs::remove_all(dir);
+}
+
+// An off-grid checkpoint in RAM needs every full ancestor and a matching private suffix.
+static void TestPartialTailsAfterSpill() {
+  const auto tiny = MakeTinyConfig();
+  const auto dir = fs::temp_directory_path() / ("dsv41-tails-" + std::to_string(::getpid()));
+  std::mt19937 rng(0xd5141);
+  {
+    FakePagedStorage storage(tiny, false, 2, 4, 4, 4);
+    auto opts = Opts(2, 4, 4, 4, true);
+    opts.state_dir = dir.string();
+    opts.state_disk_gib = opts.state_disk_write_gib_per_day = 1;
+    Dsv41PagedKvManager mgr(tiny, storage, opts);
+    mgr.SetNvmeTempOverrideForTest(40);
+    auto& store = *mgr.SpillStore();
+    for (int i = 0; i < 128; ++i) {
+      const size_t blocks = 1 + rng() % 5, rem = 1 + rng() % 63;
+      const size_t n = blocks * kKvPageTokens + rem;
+      auto ids = Seq(n, 1000 + i);
+      const bool mtp = rng() % 2;
+      const uint64_t seq = 2 * i + 1;
+      const auto first = mgr.OpenSequence(0, seq, seq, kLocalTenant, "", ids, kNoImages, mtp, "auto", false);
+      CHECK(first.admitted);
+      const auto pages = Pages(mgr, seq);
+      for (size_t b = 0; b < pages.size(); ++b) {
+        std::memset(storage.PageBuf(pages[b]), int(i + b), storage.geom.page_payload_bytes);
+      }
+      mgr.MarkWrittenTokens(seq, n);
+      mgr.CanonicalizeCompletedBlocks(0, seq, blocks);
+      CHECK(mgr.CaptureCheckpoint(0, seq, kLocalTenant, ids, kNoImages, Coherent(n, mtp), false));
+      mgr.ReleaseSequence(0, seq, true);
+      mgr.SpillColdPages(8);
+      mgr.FlushSpills();
+      CHECK(mgr.Pool().Counts().cold_cached_pages == 0);
+      const auto read_before = store.PagesReloadedTotal();
+      const auto mode = rng() % 4;
+      const auto key = spill_test::BlockKey(ids, blocks);
+      CHECK(store.HasPage(key));
+      if (mode == 1) ids.back() ^= 1;
+      if (mode == 2) {
+        // A bad digest must stop the chain before the checkpoint, even if all names match.
+        std::fstream file(store.PageDirectory() / (store.PageFileStem(key) + ".kvp"),
+                          std::ios::binary | std::ios::in | std::ios::out);
+        file.seekg(-1, std::ios::end);
+        const int byte = file.get();
+        CHECK(byte != EOF);
+        file.seekp(-1, std::ios::end);
+        file.put(char(byte ^ 1));
+        file.close();
+        CHECK(file.good());
+      }
+      ids.push_back(7);
+      const bool need_mtp = mtp || mode == 3;
+      const bool usable = mode != 1 && mode != 2 && (!need_mtp || mtp);
+      const auto hit = mgr.OpenSequence(1, seq + 1, seq + 1, kLocalTenant, "", ids, kNoImages, need_mtp, "auto", true);
+      CHECK(hit.admitted && hit.matched_tokens == (usable ? n : 0));
+      const size_t reads = mode == 2 ? blocks - 1 : usable ? blocks : 0;
+      CHECK(store.PagesReloadedTotal() == read_before + reads);
+      if (mode == 2) CHECK(!store.HasPage(key));
+      if (usable) {
+        CHECK(hit.matched_mtp_valid == mtp);
+        const auto restored = Pages(mgr, seq + 1);
+        for (size_t b = 0; b < blocks; ++b) CHECK(*storage.PageBuf(restored[b]) == uint8_t(i + b));
+        std::vector<uint8_t> tail(storage.geom.PartialTailBytes(int(rem)));
+        storage.TransferPartialTail(1, int(blocks), int(rem), tail.data(), false);
+        CHECK(std::all_of(tail.begin(), tail.end(), [&](uint8_t v) { return v == uint8_t(i + blocks); }));
+      }
+      spill_test::CheckResidentCounters(mgr.StatusJson("deepseek", {}, 1), mgr.Pool());
+      mgr.ReleaseSequence(1, seq + 1, false);
+      mgr.Pool().CheckInvariants();
+      CHECK(mgr.HostCheckpointBytesForTest() <= opts.cache_budget_bytes);
+    }
+  }
+  fs::remove_all(dir);
+}
+
 int main() {
+  TestPartialDiskSnapshot();
+  TestPartialTailsAfterSpill();
   TestShutdownWriteThrough();
   TestSpillUpgradesDSparkWindow();
   TestExactFlashByteMath();

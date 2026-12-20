@@ -1141,7 +1141,16 @@ class KvPagePool {
   // Advance only on success, including when another reload already inserted the page.
   bool ReloadColdPageAfter(uint32_t& parent, const PageKey& key, std::span<const int32_t> block,
                            PoolClock clock, int32_t& out_page_id, bool* already_present = nullptr) {
-    out_page_id = kInvalidPageId;
+    return RestoreColdPageAfter(parent, key, block, clock, [](int32_t) {}, &out_page_id, already_present);
+  }
+
+  // Publish a cold page only after the backend has populated it. A failed copy must
+  // leave the caller's cursor and the prefix index at the last complete block.
+  template<class Restore>
+  bool RestoreColdPageAfter(uint32_t& parent, const PageKey& key, std::span<const int32_t> block,
+                            PoolClock clock, Restore restore, int32_t* out_page_id = nullptr,
+                            bool* already_present = nullptr) {
+    if (out_page_id) *out_page_id = kInvalidPageId;
     if (already_present) *already_present = false;
     if (block.size() != kKvPageTokens) return false;
 
@@ -1157,7 +1166,7 @@ class KvPagePool {
       if (!existing.alive || existing.parent != parent ||
           !std::equal(existing.tokens.begin(), existing.tokens.end(), block.begin())) return false;
       parent = it->second;
-      out_page_id = existing.page_id;
+      if (out_page_id) *out_page_id = existing.page_id;
       if (already_present) *already_present = true;
       return true;
     }
@@ -1169,9 +1178,16 @@ class KvPagePool {
     if (pin_parent) ReleaseActivePage(nodes_[parent].page_id, /*keep_in_cache=*/true);
     if (fresh.empty()) return false;
 
-    out_page_id = fresh.front();
-    parent = AttachFullPageToTree(out_page_id, key.tenant, parent, key.prefix_block_hash, key.image_digest, block);
-    ReleaseActivePage(out_page_id, /*keep_in_cache=*/true);
+    const int32_t pid = fresh.front();
+    try {
+      restore(pid);
+    } catch (...) {
+      ReleaseActivePage(pid, /*keep_in_cache=*/false);
+      throw;
+    }
+    parent = AttachFullPageToTree(pid, key.tenant, parent, key.prefix_block_hash, key.image_digest, block);
+    ReleaseActivePage(pid, /*keep_in_cache=*/true);
+    if (out_page_id) *out_page_id = pid;
     return true;
   }
 

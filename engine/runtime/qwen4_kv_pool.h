@@ -267,7 +267,8 @@ class QsaUnifiedKvController {
     }
 
     const auto counts_pre = kv_pool_->Counts();
-    if (cache_control == "auto" && spill_store_ && (counts_pre.free_pages > 0 || counts_pre.cold_cached_pages > 0)) {
+    if (cache_control == "auto" && spill_store_ &&
+        (counts_pre.free_pages > 0 || counts_pre.cold_cached_pages > 0 || kv_pool_->CanExpandSegment())) {
       ReloadSpilledPrefixPages(pool_tenant, prompt_tokens, images, max_safe_match_tokens);
     }
 
@@ -315,12 +316,19 @@ class QsaUnifiedKvController {
     entry.opened_at = Clock::now();
     entry.matched_ckpt_id = best_ckpt_id;
 
-    slab_.BindSlotPages(slot, PageSpan(next_seq_id), /*attach_overflow=*/true);
-    if (matched_tokens > 0 && best_ckpt_id != 0) {
-      const auto it = ckpt_store_.find(best_ckpt_id);
-      if (it != ckpt_store_.end()) {
-        slab_.RestoreRecurrentCheckpoint(slot, it->second.data.data());
+    try {
+      slab_.BindSlotPages(slot, PageSpan(next_seq_id), /*attach_overflow=*/true);
+      if (matched_tokens > 0 && best_ckpt_id != 0) {
+        slab_.RestoreRecurrentCheckpoint(slot, ckpt_store_.at(best_ckpt_id).data.data());
       }
+    } catch (...) {
+      // The caller takes ownership only after OpenRequest returns. Keep the verified
+      // prefix, but drop this lease and its uninitialized private pages.
+      entry = SlotEntry{};
+      kv_pool_->ReleaseSequence(next_seq_id, /*keep_in_cache=*/true);
+      ReclaimEvictedCheckpoints();
+      slab_.BindSlotPages(slot, {}, /*attach_overflow=*/false);
+      throw;
     }
 
     // Decode commands skip TickMaintenance, so open and commit must restart the idle timer, as in
@@ -369,7 +377,9 @@ class QsaUnifiedKvController {
     const size_t block_idx = (token_pos / kKvPageTokens) - 1;
     std::vector<uint8_t> payload(static_cast<size_t>(opts_.recurrent_checkpoint_bytes));
     if (!slab_.SaveRecurrentCheckpoint(slot, payload.data())) return;
-    const uint64_t cid = ++next_ckpt_id_;
+    // Recomputing the last prompt block replaces its state, not its host cache charge.
+    const auto existing = kv_pool_->GetGdpCheckpoint(entry.pool_seq_id, block_idx);
+    const uint64_t cid = existing ? existing->checkpoint_id : ++next_ckpt_id_;
     if (kv_pool_->AttachGdpCheckpoint(entry.pool_seq_id, block_idx, cid, opts_.recurrent_checkpoint_bytes)) {
       StoreCheckpointPayload(cid, std::move(payload));
     }
@@ -768,14 +778,13 @@ class QsaUnifiedKvController {
 
   size_t FindPrefixCheckpointMatch(const StateTenant& tenant, std::span<const int32_t> tokens,
                                    std::span<const ImageSpanDesc> images, size_t max_safe_match,
-                                   uint64_t& out_ckpt_id) const {
+                                   uint64_t& out_ckpt_id) {
     out_ckpt_id = 0;
     if (tokens.size() <= 1 || max_safe_match == 0) return 0;
     const size_t bound = std::min(tokens.size() - 1, max_safe_match);
     const PrefixPlan plan = kv_pool_->PlanPrefix(tenant, tokens, images, bound);
     for (size_t b = plan.matched_nodes.size(); b-- > 0;) {
       const auto meta = kv_pool_->GetNodeGdpCheckpoint(plan.matched_nodes[b]);
-      if (!meta.has_value() || !ckpt_store_.contains(meta->checkpoint_id)) continue;
       const size_t pos = (b + 1) * kKvPageTokens;
       bool straddles_image = false;
       for (const auto& img : images) {
@@ -785,10 +794,22 @@ class QsaUnifiedKvController {
           break;
         }
       }
-      if (!straddles_image && pos <= bound) {
+      if (straddles_image || pos > bound) continue;
+      if (meta && ckpt_store_.contains(meta->checkpoint_id)) {
         out_ckpt_id = meta->checkpoint_id;
-        return pos;
+      } else {
+        // The host LRU can evict recurrent state while the page stays resident.
+        if (!spill_store_ || !opts_.recurrent_checkpoint_bytes) continue;
+        const auto image = ComputeBlockImageDigest(images, b * kKvPageTokens, kKvPageTokens);
+        const PageKey key{tenant, plan.matched_hashes[b], image};
+        std::vector<uint8_t> bytes;
+        if (!spill_store_->TryReloadGdpCheckpoint(key, bytes, opts_.recurrent_checkpoint_bytes)) continue;
+        const auto cid = ++next_ckpt_id_;
+        if (!kv_pool_->AttachGdpCheckpointByKey(key, uint32_t(pos), cid, bytes.size())) continue;
+        StoreCheckpointPayload(cid, std::move(bytes));
+        out_ckpt_id = cid;
       }
+      return pos;
     }
     return 0;
   }
@@ -797,40 +818,26 @@ class QsaUnifiedKvController {
                                 std::span<const ImageSpanDesc> imgs, size_t max_safe_match) {
     if (!spill_store_ || tokens.size() <= kKvPageTokens || max_safe_match < kKvPageTokens) return;
     const size_t bound = std::min(tokens.size() - 1, max_safe_match);
-    const size_t full_blocks = bound / kKvPageTokens;
-    const PrefixPlan plan = kv_pool_->PlanPrefix(tenant, tokens, imgs);
+    const PrefixPlan plan = kv_pool_->PlanPrefix(tenant, tokens, imgs, bound);
+    const auto keys = PlanSpilledPrefix(*spill_store_, plan, tenant, tokens.first(bound), imgs,
+                                        [](const PageKey&, size_t) { return false; });
+    if (keys.empty()) return;
     uint32_t parent_node = plan.matched_nodes.empty() ? kInvalidTreeNode : plan.matched_nodes.back();
-    BlockDigest parent_hash = plan.matched_hashes.empty() ? BlockDigest{} : plan.matched_hashes.back();
     std::vector<uint8_t> page_buf(static_cast<size_t>(opts_.page_payload_bytes));
     const PoolClock clk = NowClock();
-    for (size_t b = plan.matched_nodes.size(); b < full_blocks; ++b) {
-      const size_t start = b * kKvPageTokens;
-      const auto blk = tokens.subspan(start, kKvPageTokens);
-      const BlockDigest img_d = ComputeBlockImageDigest(imgs, start, kKvPageTokens);
-      const BlockDigest blk_h = ComputePrefixBlockHash(tenant, parent_hash, blk, img_d);
-      const PageKey key{tenant, blk_h, img_d};
-      if (!spill_store_->HasPage(key)) break;
-      // ReloadColdPage allocates with urgent allocation, which evicts cold pages of other
-      // conversations at once. While headroom permits, grow a segment first. The cold pages already
-      // matched or reloaded for this prompt do not count as available.
-      const uint32_t reload_matched = uint32_t(plan.cold_matched_pages + (b - plan.matched_nodes.size()));
+    for (size_t i = 0; i < keys.size(); ++i) {
+      const auto& key = keys[i];
+      const auto blk = tokens.subspan((plan.matched_nodes.size() + i) * kKvPageTokens, kKvPageTokens);
+      // Do not count the cold ancestors of this prefix as space for its next page.
+      const uint32_t reload_matched = uint32_t(plan.cold_matched_pages + i);
       if (NeedsLowWaterExpand(1, reload_matched)) EnsurePagesOrExpand(1, reload_matched);
       if (!spill_store_->TryReloadPage(key, page_buf.data(), page_buf.size())) break;
-      int32_t pid = kInvalidPageId;
-      bool already = false;
-      if (!kv_pool_->ReloadColdPageAfter(parent_node, key, blk, clk, pid, &already)) break;
-      if (!already) slab_.RestoreKvPage(pid, page_buf.data());
-      if (opts_.recurrent_checkpoint_bytes > 0) {
-        std::vector<uint8_t> gdn_buf;
-        if (spill_store_->TryReloadGdpCheckpoint(key, gdn_buf, static_cast<size_t>(opts_.recurrent_checkpoint_bytes))) {
-          const uint64_t cid = ++next_ckpt_id_;
-          StoreCheckpointPayload(cid, std::move(gdn_buf));
-          kv_pool_->AttachGdpCheckpointByKey(key, static_cast<uint32_t>((b + 1) * kKvPageTokens), cid,
-                                             opts_.recurrent_checkpoint_bytes);
-        }
-      }
-      parent_hash = blk_h;
-      ReclaimEvictedCheckpoints();
+      const auto restore = [&](int32_t pid) {
+        // Allocation already evicted the old leaf, even if the copy fails.
+        ReclaimEvictedCheckpoints();
+        slab_.RestoreKvPage(pid, page_buf.data());
+      };
+      if (!kv_pool_->RestoreColdPageAfter(parent_node, key, blk, clk, restore)) break;
     }
   }
 
