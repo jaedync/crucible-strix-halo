@@ -1719,10 +1719,12 @@ static void TestBackoffZeroColdAndSharedCheckpointBudget() {
   {
     const std::string spill_dir = "/tmp/crucible-dsv41-h2m2-" + std::to_string(::getpid());
     std::filesystem::remove_all(spill_dir);
-    FakePagedStorage storage(tiny, true, /*pps=*/32, /*init_segs=*/1, /*max_segs=*/1, /*slots=*/2);
-    const auto geom = crucible::deepseekv41::ComputeDsv41PagedKvGeometry(tiny, true);
+    auto cfg_m2 = tiny;
+    cfg_m2.geom.sliding_window = 128;
+    FakePagedStorage storage(cfg_m2, true, /*pps=*/32, /*init_segs=*/1, /*max_segs=*/1, /*slots=*/2);
+    const auto geom = crucible::deepseekv41::ComputeDsv41PagedKvGeometry(cfg_m2, true);
     const size_t ckpt_bytes = geom.checkpoint_bytes + 4;
-    const size_t budget = 4 * ckpt_bytes + geom.PartialTailBytes(1) + 1024;
+    const size_t budget = 4 * ckpt_bytes + geom.PartialTailBytes(1) + geom.PartialTailBytes(31) + 4096;
     Dsv41PagedKvOptions opts;
     opts.pages_per_segment = 32;
     opts.min_segments = 1;
@@ -1736,7 +1738,7 @@ static void TestBackoffZeroColdAndSharedCheckpointBudget() {
     opts.state_disk_write_gib_per_day = 10;
     opts.spill_identity = "dsv41-h2m2-v1";
     {
-      Dsv41PagedKvManager mgr(tiny, storage, opts);
+      Dsv41PagedKvManager mgr(cfg_m2, storage, opts);
       mgr.SetNvmeTempOverrideForTest(40.0);
       // Seed 10 spilled prefix blocks of a 641-token prompt -> evict to SSD -> reload progressively.
       const auto long_seq = Seq(641, 77);
@@ -1770,7 +1772,9 @@ static void TestBackoffZeroColdAndSharedCheckpointBudget() {
       mgr.ReleaseSequence(0, 50, true);
       mgr.SpillColdPages(32);
       mgr.FlushSpills();
-      // Now cache the 65-token MTP-valid off-grid prefix in RAM (plus fill budget with unrelated entries).
+      // M2 + mixed-MTP off-grid regression: cache 65 (MTP-valid) AND 95 (MTP-invalid) on p129,
+      // plus distinct unrelated fillers. Reloading MTP-invalid block 2 (128) for a 129-token
+      // prompt requiring MTP MUST protect the usable 65-token hit, not the unusable 95-token one!
       std::vector<int> p65(p129.begin(), p129.begin() + 65);
       auto r65 = mgr.OpenSequence(0, 51, 51, kLocalTenant, "", p65, kNoImages, true, "auto", true);
       CHECK(r65.admitted);
@@ -1778,8 +1782,15 @@ static void TestBackoffZeroColdAndSharedCheckpointBudget() {
       mgr.CanonicalizeCompletedBlocks(0, 51, 1);
       CHECK(mgr.CaptureCheckpoint(0, 51, r65.effective_tenant, p65, kNoImages, Coherent(65, true), true));
       mgr.ReleaseSequence(0, 51, true);
-      for (int u = 0; u < 3; ++u) {
-        auto other = Seq(64, 9000 + u * 200);
+      std::vector<int> p95(p129.begin(), p129.begin() + 95);
+      auto r95 = mgr.OpenSequence(0, 52, 52, kLocalTenant, "", p95, kNoImages, true, "auto", true);
+      CHECK(r95.admitted);
+      mgr.MarkWrittenTokens(52, 95);
+      mgr.CanonicalizeCompletedBlocks(0, 52, 1);
+      CHECK(mgr.CaptureCheckpoint(0, 52, r95.effective_tenant, p95, kNoImages, Coherent(95, false), true));
+      mgr.ReleaseSequence(0, 52, true);
+      for (int u = 0; u < 2; ++u) {
+        auto other = Seq(64, 11 + u * 31);
         auto ru = mgr.OpenSequence(0, uint64_t(60 + u), uint64_t(60 + u), kLocalTenant, "", other, kNoImages, true, "auto", false);
         CHECK(ru.admitted);
         mgr.MarkWrittenTokens(uint64_t(60 + u), 64);
@@ -1787,11 +1798,77 @@ static void TestBackoffZeroColdAndSharedCheckpointBudget() {
         CHECK(mgr.CaptureCheckpoint(0, uint64_t(60 + u), ru.effective_tenant, other, kNoImages, Coherent(64, true), true));
         mgr.ReleaseSequence(0, uint64_t(60 + u), true);
       }
-      // Reopen 129 tokens requiring MTP: reload of block 2 (MTP-invalid) MUST NOT evict the 65-token off-grid hit!
       auto r129 = mgr.OpenSequence(0, 99, 99, kLocalTenant, "", p129, kNoImages, true, "auto", true);
       CHECK(r129.admitted);
       CHECK(r129.matched_tokens == 65u);
       CHECK(r129.matched_mtp_valid);
+      CHECK(mgr.HostCheckpointBytesForTest() <= budget);
+      mgr.ReleaseSequence(0, 99, false);
+    }
+    std::filesystem::remove_all(spill_dir);
+  }
+  // 4) Astra R2 mixed-MTP grid regression: cache MTP-invalid grid checkpoints at 64 and 128 on
+  //    one prefix (with sliding_window=128) plus distinct unrelated fillers. Reloading MTP-invalid
+  //    block 3 (192) for a 193-token prompt requiring MTP MUST protect 64 (the only checkpoint
+  //    that leaves >= 128 suffix tokens to rebuild the MTP window), not 128.
+  {
+    const std::string spill_dir = "/tmp/crucible-dsv41-r2grid-" + std::to_string(::getpid());
+    std::filesystem::remove_all(spill_dir);
+    auto cfg_sw = tiny;
+    cfg_sw.geom.sliding_window = 128;
+    FakePagedStorage storage(cfg_sw, true, /*pps=*/32, /*init_segs=*/1, /*max_segs=*/1, /*slots=*/2);
+    const auto geom = crucible::deepseekv41::ComputeDsv41PagedKvGeometry(cfg_sw, true);
+    const size_t ckpt_bytes = geom.checkpoint_bytes + 4;
+    const size_t budget = 4 * ckpt_bytes;
+    Dsv41PagedKvOptions opts;
+    opts.pages_per_segment = 32;
+    opts.min_segments = 1;
+    opts.initial_segments = 1;
+    opts.max_segments = 1;
+    opts.max_slots = 2;
+    opts.cache_budget_bytes = budget;
+    opts.mtp_enabled = true;
+    opts.state_dir = spill_dir;
+    opts.state_disk_gib = 1;
+    opts.state_disk_write_gib_per_day = 10;
+    opts.spill_identity = "dsv41-r2grid-v1";
+    {
+      Dsv41PagedKvManager mgr(cfg_sw, storage, opts);
+      mgr.SetNvmeTempOverrideForTest(40.0);
+      const auto p193 = Seq(193, 53);
+      auto rs = mgr.OpenSequence(0, 1, 1, kLocalTenant, "", p193, kNoImages, true, "auto", false);
+      CHECK(rs.admitted);
+      mgr.MarkWrittenTokens(1, 193);
+      mgr.CanonicalizeCompletedBlocks(0, 1, 3);
+      CHECK(mgr.CaptureCheckpoint(0, 1, rs.effective_tenant, std::span<const int>(p193.data(), 192), kNoImages,
+                                  Coherent(192, false), true));
+      mgr.ReleaseSequence(0, 1, true);
+      mgr.SpillColdPages(32);
+      mgr.FlushSpills();
+      // Cache MTP-invalid checkpoints at 64 and 128 on the same prefix + 2 distinct unrelated 64s.
+      std::vector<int> p129_pre(p193.begin(), p193.begin() + 129);
+      auto r12 = mgr.OpenSequence(0, 2, 2, kLocalTenant, "", p129_pre, kNoImages, true, "auto", true);
+      CHECK(r12.admitted);
+      mgr.MarkWrittenTokens(2, 129);
+      mgr.CanonicalizeCompletedBlocks(0, 2, 2);
+      CHECK(mgr.CaptureCheckpoint(0, 2, r12.effective_tenant, std::span<const int>(p193.data(), 64), kNoImages,
+                                  Coherent(64, false), true));
+      CHECK(mgr.CaptureCheckpoint(0, 2, r12.effective_tenant, std::span<const int>(p193.data(), 128), kNoImages,
+                                  Coherent(128, false), true));
+      mgr.ReleaseSequence(0, 2, true);
+      for (int u = 0; u < 2; ++u) {
+        auto other = Seq(64, 19 + u * 37);
+        auto ru = mgr.OpenSequence(0, uint64_t(10 + u), uint64_t(10 + u), kLocalTenant, "", other, kNoImages, true, "auto", false);
+        CHECK(ru.admitted);
+        mgr.MarkWrittenTokens(uint64_t(10 + u), 64);
+        mgr.CanonicalizeCompletedBlocks(0, uint64_t(10 + u), 1);
+        CHECK(mgr.CaptureCheckpoint(0, uint64_t(10 + u), ru.effective_tenant, other, kNoImages, Coherent(64, true), true));
+        mgr.ReleaseSequence(0, uint64_t(10 + u), true);
+      }
+      // Open 193-token prompt requiring MTP: reload of invalid 192 MUST preserve 64 (193 - 64 = 129 >= 128).
+      auto r193 = mgr.OpenSequence(0, 99, 99, kLocalTenant, "", p193, kNoImages, true, "auto", true);
+      CHECK(r193.admitted);
+      CHECK(r193.matched_tokens == 64u);
       CHECK(mgr.HostCheckpointBytesForTest() <= budget);
       mgr.ReleaseSequence(0, 99, false);
     }

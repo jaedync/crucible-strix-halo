@@ -363,7 +363,7 @@ class Dsv41PagedKvManager {
     const auto counts_pre = kv_pool_->Counts();
     if (allow_hit && !bypass && !refresh && spill_store_ && prompt_ids.size() > kKvPageTokens &&
         (counts_pre.free_pages > 0 || counts_pre.cold_cached_pages > 0 || kv_pool_->CanExpandSegment())) {
-      ReloadSpilledPrefixPages(eff_tenant, prompt_ids.first(prompt_ids.size() - 1), img_spans);
+      ReloadSpilledPrefixPages(eff_tenant, prompt_ids.first(prompt_ids.size() - 1), imgs, img_spans, need_mtp);
     }
 
     auto best_off = off_grid_ckpts_.end();
@@ -1388,40 +1388,24 @@ class Dsv41PagedKvManager {
   }
 
   void ReloadSpilledPrefixPages(const StateTenant& tenant, std::span<const int> tokens,
-                                std::span<const ImageSpanDesc> imgs) {
+                                std::span<const dsv::Dsv41ImageInput> imgs_input,
+                                std::span<const ImageSpanDesc> imgs, bool need_mtp) {
     if (!spill_store_ || tokens.size() < kKvPageTokens) return;
     const size_t full_blocks = tokens.size() / kKvPageTokens;
     const PrefixPlan plan = kv_pool_->PlanPrefix(tenant, tokens, imgs);
-    // Touch and pin only the best eligible in-RAM restore points (latest grid checkpoint and latest
-    // MTP-valid grid checkpoint) plus the best matching off-grid entry so reload cannot evict the
-    // already-matched prefix while still keeping host checkpoints strictly bounded by cache_budget_bytes_.
+    // Protect the exact in-RAM restore point that FindPagedMatch would select (respecting MTP
+    // validity, sliding-window rebuild eligibility, and image boundaries) so reloading spilled
+    // checkpoints cannot evict a usable hit while keeping host checkpoints <= cache_budget_bytes_.
+    auto best_off = off_grid_ckpts_.end();
+    uint64_t best_full_cid = 0;
+    const std::vector<ImageSpanDesc> img_spans_vec(imgs.begin(), imgs.end());
+    FindPagedMatch(tenant, tokens, imgs_input, img_spans_vec, need_mtp, best_off, best_full_cid);
     std::vector<uint64_t> pinned_cids;
-    uint64_t best_any = 0, best_mtp = 0;
-    for (size_t b = plan.matched_nodes.size(); b-- > 0;) {
-      if (const auto meta = kv_pool_->GetNodeGdpCheckpoint(plan.matched_nodes[b]);
-          meta.has_value() && ckpt_store_.contains(meta->checkpoint_id)) {
-        if (best_any == 0) best_any = meta->checkpoint_id;
-        if (best_mtp == 0 && CheckpointMtpValid(ckpt_store_.at(meta->checkpoint_id))) best_mtp = meta->checkpoint_id;
-        if (best_any != 0 && (!opts_.mtp_enabled || best_mtp != 0)) break;
-      }
+    if (best_full_cid != 0) {
+      TouchCheckpoint(best_full_cid);
+      pinned_cids.push_back(best_full_cid);
     }
-    if (best_any != 0) {
-      TouchCheckpoint(best_any);
-      pinned_cids.push_back(best_any);
-    }
-    if (best_mtp != 0 && best_mtp != best_any) {
-      TouchCheckpoint(best_mtp);
-      pinned_cids.push_back(best_mtp);
-    }
-    const OffGridCheckpoint* protected_off = nullptr;
-    size_t best_off_len = 0;
-    for (const auto& ckpt : off_grid_ckpts_) {
-      if (ckpt.tenant == tenant && ckpt.ids.size() <= tokens.size() && ckpt.ids.size() > best_off_len &&
-          (ckpt.ids.size() / kKvPageTokens) <= plan.matched_nodes.size() && PrefixMatches(ckpt.ids, tokens)) {
-        best_off_len = ckpt.ids.size();
-        protected_off = &ckpt;
-      }
-    }
+    const OffGridCheckpoint* protected_off = (best_off != off_grid_ckpts_.end()) ? &(*best_off) : nullptr;
     BlockDigest parent_hash = plan.matched_hashes.empty() ? BlockDigest{} : plan.matched_hashes.back();
     std::vector<uint8_t> page_buf(geom_.page_payload_bytes);
     const PoolClock clk = CheapClock();
