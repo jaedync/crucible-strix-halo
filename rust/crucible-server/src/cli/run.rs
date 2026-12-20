@@ -802,7 +802,7 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
     if kv_idle_seconds.is_some() || kv_min_segments != 0 {
         let qsa = matches!(family.model, ModelFamily::Qwen4Moe | ModelFamily::Qwen4Dense | ModelFamily::FlashNext);
         let fixed_slots = static_backend || short_streams != 0;
-        if matches!(family.model, ModelFamily::Hy4 | ModelFamily::Inkling) || (qsa && fixed_slots) {
+        if serial || matches!(family.model, ModelFamily::Hy4 | ModelFamily::Inkling) || (qsa && fixed_slots) {
             return Err(m.error("--kv-idle-shrink-seconds and --kv-min-segments require a paged KV pool"));
         }
     }
@@ -2484,6 +2484,11 @@ mod tests {
         let mut auto = spy(&[floor, "0"]);
         assert_eq!(main(&mut auto), Flow::Return(0));
         assert_eq!(auto.engine_options, defaults.engine_options);
+        for negative_zero in ["-0", "-0.0"] {
+            let mut custom = spy(&[idle, negative_zero]);
+            assert_eq!(main(&mut custom), Flow::Return(0), "{}", custom.stderr);
+            assert!(custom.engine_options.windows(2).any(|w| w == [idle, "0"]), "{:?}", custom.engine_options);
+        }
         for seconds in ["0", "3.25"] {
             let mut custom = spy(&[idle, seconds, floor, "4"]);
             assert_eq!(main(&mut custom), Flow::Return(0));
@@ -2494,6 +2499,20 @@ mod tests {
             let mut invalid = spy(&bad);
             assert_ne!(main(&mut invalid), Flow::Return(0), "{bad:?}");
             assert!(invalid.engine_options.is_empty());
+        }
+    }
+
+    #[test]
+    fn serial_glm_rejects_paged_kv_controls() {
+        let glm = Scratch::new("spy-serial-glm");
+        std::fs::write(glm.0.join("config.json"), r#"{"model_type":"glm5_next"}"#).unwrap();
+        for (flag, value) in [("--kv-idle-shrink-seconds", "0"), ("--kv-min-segments", "1")] {
+            let mut spy = SpyStartup::new(vec![
+                "crucible".into(), glm.0.to_string_lossy().into_owned(), "--no-update-check".into(),
+                "--serial".into(), flag.into(), value.into(),
+            ]);
+            assert_ne!(main(&mut spy), Flow::Return(0));
+            assert!(spy.stderr.contains("require a paged KV pool"), "{}", spy.stderr);
         }
     }
 

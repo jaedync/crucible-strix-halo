@@ -219,6 +219,14 @@ fn nano_thinking_route_replays_only_the_committed_prefix() {
     engine.stamp(&initial, pyjson::loads(r#"{"event":"token","id":9}"#).unwrap());
     assert!(matches!(initial.turn_get("in_tool"), Some(Value::Bool(true))));
     assert!(matches!(initial.turn_get("think_open"), Some(Value::Bool(false))));
+    let output_only = chat(r#", "max_tokens":8, "output_sampling":{"temperature":0.6}"#).unwrap();
+    for (last, req) in [(4, &phased), (8, &phased), (4, &output_only)] {
+        let resumed = continuation_request(req, 4, &[1, 3, 4], Some(true));
+        let job = build_job(&engine, &[1, 3, 4, 34, 123, last], &resumed, &opts).unwrap();
+        engine.stamp(&job, pyjson::loads(r#"{"event":"token","id":9}"#).unwrap());
+        assert!(matches!(job.turn_get("think_open"), Some(Value::Bool(true))));
+        assert!(matches!(job.payload.get("penalty_prompt"), Some(Value::Int(3))));
+    }
     let direct = continuation_request(&phased, 4, &[1, 3, 4], Some(false));
     let skipped = build_job(&engine, &[1, 3, 4, 9, 1234], &direct, &opts).unwrap();
     assert!(matches!(skipped.payload["think_moe_end"], Value::Int(3)));

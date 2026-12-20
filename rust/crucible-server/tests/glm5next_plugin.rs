@@ -363,6 +363,25 @@ fn uma_fit_respects_the_available_budget_grid_and_mtp_mode() {
             ["crucible-server", &ckpt_s].into_iter().chain(flags.iter().copied()).map(String::from).collect::<Vec<_>>();
         zero_config::prepare_serve_with(&args, None, &host_128, &hf, &mtp)
     };
+    // A 16-segment floor costs as much as a 524K pool. A smaller layout still fits with vision.
+    let fixed = prepare(&["--kv-min-segments=16", "--streams=8", "--vision"]).unwrap();
+    assert!(fixed.argv.windows(2).any(|p| p == ["--conversation-cache-mib", "1024"]), "{:?}", fixed.argv);
+    let uncached = prepare(&["--kv-min-segments=22", "--streams=8", "--memory-reserve-gib=11", "--vision"]).unwrap();
+    assert!(uncached.argv.windows(2).any(|p| p == ["--conversation-cache-mib", "0"]));
+    for required in [
+        "--session-replay=1", "--extend-tool-tails=1", "--cache-idle-minutes=10", "--cache-probation=1",
+        "--state-dir=states", "--host-reserve-mib=11264",
+    ] {
+        let cached = prepare(&["--kv-min-segments=22", "--streams=8", "--memory-reserve-gib=11", required]).unwrap();
+        assert!(cached.argv.iter().any(|a| a == "--no-vision"), "{required}: {:?}", cached.argv);
+        assert!(cached.argv.windows(2).any(|p| p == ["--conversation-cache-mib", "2048"]));
+    }
+    let floored = prepare(&["--kv-min-segments=16"]).unwrap();
+    assert!(!floored.argv.iter().any(|a| a == "--no-vision"), "{:?}", floored.argv);
+    for pair in [["--streams", "4"], ["--conversation-cache-mib", "2048"]] {
+        assert!(floored.argv.windows(2).any(|p| p == pair), "{:?}", floored.argv);
+    }
+    assert!(prepare(&["--kv-min-segments=16", "--streams=8", "--conversation-cache-mib=2048", "--vision"]).is_err());
     // Explicit --vision at 1M context exceeds 128 GB UMA; implicit vision degrades cleanly to --no-vision,
     // while excessive conversation-cache-mib at 1M still exceeds UMA even without vision.
     assert!(prepare(&["--streams", "8", "--ctx", "1048576", "--conversation-cache-mib", "4096"]).is_err());

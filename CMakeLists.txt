@@ -1043,6 +1043,12 @@ foreach(unit IN ITEMS loader ops session plugin linear gdp dsa serve ablation)
   endif()
 endforeach()
 
+add_executable(nemochonk_parity_test tests/nemochonk/parity.cc)
+target_compile_options(nemochonk_parity_test PRIVATE -O1)
+add_test(NAME nemochonk_parity_test COMMAND "${Python3_EXECUTABLE}"
+  "${CMAKE_SOURCE_DIR}/tests/nemochonk/test_nemochonk_parity.py" --driver $<TARGET_FILE:nemochonk_parity_test>)
+set_tests_properties(nemochonk_parity_test PROPERTIES SKIP_RETURN_CODE 77)
+
 add_executable(kv_page_pool_test tests/kv_page_pool_test.cpp)
 target_compile_options(kv_page_pool_test PRIVATE -UNDEBUG)
 target_include_directories(kv_page_pool_test PRIVATE "${CMAKE_SOURCE_DIR}")

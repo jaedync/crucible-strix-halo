@@ -407,13 +407,42 @@ enum FitCheck {
     HardError(String),
 }
 
+// Keep the selected context and vision mode. Try smaller GLM stream counts before reducing the cache.
+fn step_down_glm_defaults(
+    rec: &mut uma_fit::UmaDefaults,
+    parsed: &options::Args,
+    fits: impl Fn(i64, i64) -> bool,
+) -> bool {
+    let streams = parsed.int("streams");
+    let short = parsed.int("short_streams").unwrap_or(rec.short_streams);
+    let cache = parsed.int("conversation_cache_mib");
+    // A zero cache must also pass the startup checks for replay and cache options.
+    let needs_cache = ["host_reserve_mib", "cache_idle_minutes", "cache_probation", "state_dir"]
+        .iter().any(|key| !parsed.get(key).is_none())
+        || ["session_replay", "extend_tool_tails"].iter().any(|key| parsed.int(key).is_some_and(|n| n != 0));
+    let initial = cache.unwrap_or(rec.conversation_cache_mib);
+    let smaller = [1024, 0].into_iter().filter(|&mib| cache.is_none() && mib < initial && (mib > 0 || !needs_cache));
+    for mib in std::iter::once(initial).chain(smaller) {
+        let target = streams.unwrap_or(rec.streams);
+        let fewer = [4, 2, 1].into_iter().filter(|&n| streams.is_none() && n < target && n > short);
+        for count in std::iter::once(target).chain(fewer) {
+            if fits(count, mib) {
+                rec.streams = count;
+                rec.conversation_cache_mib = mib;
+                return true;
+            }
+        }
+    }
+    false
+}
+
 #[allow(clippy::too_many_arguments)]
 fn check_family_uma_fit(
     host: &HostMemory,
     fp: &uma_fit::CheckpointFootprint,
     qsa: Option<uma_fit::UmaBudget>,
     moe: &super::moe_fit::MoeFit,
-    rec: &uma_fit::UmaDefaults,
+    rec: &mut uma_fit::UmaDefaults,
     flags: &PreFlightFlags,
     parsed: &options::Args,
     run: memory_fit::GlmRun,
@@ -523,18 +552,16 @@ fn check_family_uma_fit(
             }
             if fp.weights_bytes > 0 {
                 let full_streams = eff_streams - eff_short_streams;
-                if let Err(need) = memory_fit::glm5next_layout_fits_uma(
-                    budget,
-                    fp.weights_bytes,
-                    reserve_bytes.saturating_add_signed(kv_delta),
-                    cfg,
-                    full_streams,
-                    eff_ctx,
-                    eff_short_streams,
-                    eff_short_ctx,
-                    eff_cache,
-                    run,
-                ) {
+                let check = |streams: i64, cache| {
+                    memory_fit::glm5next_layout_fits_uma(
+                        budget, fp.weights_bytes, reserve_bytes.saturating_add_signed(kv_delta), cfg,
+                        streams - eff_short_streams, eff_ctx, eff_short_streams, eff_short_ctx, cache, run,
+                    )
+                };
+                if let Err(need) = check(eff_streams, eff_cache) {
+                    if kv_delta > 0 && step_down_glm_defaults(rec, parsed, |n, mib| check(n, mib).is_ok()) {
+                        return FitCheck::Ok;
+                    }
                     return FitCheck::UmaRefused(format!(
                         "GLM-5.3-Flash UMA memory fit refused: {full_streams} full x {eff_ctx} ctx + \
                          {eff_short_streams} short x {eff_short_ctx} ctx + {eff_cache} MiB cache + \
@@ -658,8 +685,13 @@ fn apply_ple_margin(
         explicit_margin: explicit_margin.is_some(),
     });
     if !flags.has_cache_mib {
-        rec.conversation_cache_mib = dec.effective_cache_mib;
-        need.cache = (rec.conversation_cache_mib as u64) << 20;
+        // The admission reserve can exceed the host margin without changing the host flag.
+        let mut cache = dec.effective_cache_mib;
+        if let (Some(available), Some(reserve)) = (available_for_cache_and_reserve_mib, flags.explicit_uma_reserve_mib) {
+            cache = cache.min(available.saturating_sub(reserve.max(0) as u64) as i64);
+        }
+        rec.conversation_cache_mib = cache;
+        need.cache = (cache as u64) << 20;
     }
     let cache = flags.explicit_cache_mib.unwrap_or(rec.conversation_cache_mib);
     let reserve = dec.effective_host_reserve_mib;
@@ -667,7 +699,7 @@ fn apply_ple_margin(
         rec.host_reserve_mib = reserve;
         need.reserve = need.reserve.max((reserve as u64) << 20);
     }
-    if !dec.raised_reserve && (flags.has_cache_mib || !dec.clamped_cache) {
+    if !dec.raised_reserve && cache == requested_cache_mib {
         return None;
     }
     let mut note = format!("crucible: PLE page-cache RAM margin ({margin_gib} GiB): --conversation-cache-mib {cache}");
@@ -1048,7 +1080,7 @@ pub fn prepare_serve_full(
             }
             let degrade_this = can_degrade && try_vision;
             match check_family_uma_fit(
-                host, &fp, qsa, &moe, &rec, &flags, &parsed, run, inject_ctx,
+                host, &fp, qsa, &moe, &mut rec, &flags, &parsed, run, inject_ctx,
                 idx_try > 0 || kv_min_segments != 0, kv_delta,
             ) {
                 FitCheck::Ok => {
@@ -2232,6 +2264,26 @@ mod tests {
         for pair in [["--streams", "3"], ["--conversation-cache-mib", "9700"], ["--host-reserve-mib", "14336"]] {
             assert!(prepared.argv.windows(2).any(|w| w == pair), "{:?}", prepared.argv);
         }
+        let mut raised = argv.to_vec();
+        raised.extend(["--host-reserve-mib=8192".into(), "--prompt-cache-ram-margin-gib=16".into()]);
+        let notes = prepare(&raised).unwrap().notes;
+        assert!(notes.iter().any(|n| n.contains("--host-reserve-mib 16384")), "{notes:?}");
+        let tight = HostMemory { mem_available_kb: Some(53 << 20), ..host.clone() };
+        let prepare_reserved = |args: &[String]| {
+            prepare_serve_with(args, Some("1"), &tight, &HfOptions::default(), &MtpFetchOptions::default())
+        };
+        let mut reserved = argv.to_vec();
+        reserved.extend(["--admission-reserve-mib".into(), "20480".into()]);
+        let admitted = prepare_reserved(&reserved).unwrap();
+        let cache = |prep: &PreparedServe| {
+            let pos = prep.argv.iter().position(|a| a == "--conversation-cache-mib").unwrap();
+            prep.argv[pos + 1].parse::<i64>().unwrap()
+        };
+        assert!((1..4096).contains(&cache(&admitted)), "{:?}", admitted.argv);
+        reserved.extend(["--host-reserve-mib".into(), "14336".into()]);
+        assert_eq!(cache(&prepare_reserved(&reserved).unwrap()), cache(&admitted));
+        reserved.extend(["--conversation-cache-mib".into(), "9700".into()]);
+        assert!(prepare_reserved(&reserved).unwrap_err().contains("cache 9700 MiB"));
         let mut large = argv.to_vec();
         large.extend(["--kv-min-segments".into(), "128".into()]);
         let err = prepare(&large).unwrap_err();
@@ -2268,7 +2320,7 @@ mod tests {
         // ServeBytes charges 20,741,830,656 bytes with one short slot, or 19,211,008,000 with bounded MTP.
         // Charge 428,371,200 more bytes for phase routes. Spans above eight double the pending GDN rows.
         let expected = match std::env::var("CRUCIBLE_SPEC_SPAN").as_deref() {
-            Ok("9" | "10" | "11" | "12" | "13") => [4096, 260, 1720],
+            Ok("9" | "10" | "11" | "12" | "13" | "14" | "15" | "16") => [4096, 260, 1720],
             _ => [4096, 290, 1750],
         };
         assert_eq!([cache(false, "0"), cache(true, "0"), cache(true, "4096")], expected);

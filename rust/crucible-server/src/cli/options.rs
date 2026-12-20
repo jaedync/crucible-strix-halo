@@ -1212,7 +1212,8 @@ impl Args {
         if !(0..=256).contains(&segments) {
             return Err("--kv-min-segments must be in [0,256] (0 selects the model default)");
         }
-        Ok((idle, segments as u64))
+        // Canonicalize signed zero before serializing the validated interval for the engine.
+        Ok((idle.map(f64::abs), segments as u64))
     }
     pub fn flag(&self, dest: &str) -> bool {
         self.get(dest).flag()

@@ -1875,6 +1875,7 @@ void CheckOptionalThinking() {
   struct Direct : Fake {
     Race race{};
     int first=0;
+    bool resumed=false;
     void SetRace(Race r) override { race=r; }
     void Target(std::span<const int> ids,int pos,int rows) override {
       Fake::Target(ids,pos,rows);
@@ -1882,23 +1883,30 @@ void CheckOptionalThinking() {
         assert(RouteAt(0).top_k==12);
         greedy[0]=first;
       } else {
-        assert(RouteAt(0).top_k==(first==kThinkStart ? 12 : kTop));
-        assert(race.temperature==(first==kThinkStart ? 0 : first==kToolCalls ? .7 : .5));
+        const bool thinking=resumed || first==kThinkStart;
+        assert(RouteAt(0).top_k==(thinking ? 12 : kTop));
+        assert(race.temperature==(thinking ? 0 : first==kToolCalls ? .7 : .5));
       }
     }
   } model;
   NemoSession session(model,64,true);
   for (int last:{4,8}) for (int first:{kThinkStart,kToolCalls,1234}) {
     OpenRequest r;
-    r.ids={1,last}; r.max_tokens=2;
+    r.max_tokens=2;
     r.phases.in_thinking=true; r.phases.think_end_id=kThinkEnd; r.phases.think_moe_top_k=12;
     r.phases.output_sampling=crucible::sampling::Options{.5,0,1,.005,42};
     r.phases.tool_sampling=crucible::sampling::Options{.7,0,1,.005,42};
     r.phases.tool_start_id=kToolCalls; r.phases.tool_end_id=kEos;
     model.first=first;
-    session.Open(1,r);
-    assert(session.PrefillBatch({1}).front().token==first);
-    session.Step({1});
+    for (int boundary:{-1,2,3}) {
+      model.resumed=boundary==3;
+      if (model.resumed) r.ids={1,3,4,kThinkStart,123,last};
+      else r.ids={1,last};
+      r.penalty_prompt=boundary;
+      session.Open(1,r);
+      assert(session.PrefillBatch({1}).front().token==first);
+      session.Step({1});
+    }
   }
 }
 

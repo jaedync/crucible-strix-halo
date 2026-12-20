@@ -9,7 +9,7 @@ pub const PREFIXES: [&str; 3] =
     ["duplicate request field: ", "MTP cache allocation failed: ", "MTP cache initialization failed: "];
 
 /// KNOWN: the engine's fixed serve messages (sorted; generated from server/engine_messages.py v0.42.11).
-pub const KNOWN: [&str; 341] = [
+pub const KNOWN: [&str; 342] = [
     "--dflash is only supported on Qwen4 GPU builds",
     "--kv-idle-shrink-seconds must be finite and nonnegative",
     "--kv-min-segments must be in [0,256]",
@@ -326,6 +326,7 @@ pub const KNOWN: [&str; 341] = [
     "tool token delimiter sequences must have 1 to 16 token IDs",
     "tool_sampling requires distinct tool delimiter sequences",
     "top_k must be in [0, vocabulary]",
+    "top_logprobs is not supported with phase sampling",
     "top_logprobs must be 0 to 20 and needs max_tokens 1 and temperature 0",
     "top_p must be in [0, 1]",
     "unknown batch command field",
@@ -398,6 +399,8 @@ mod tests {
         for text in ["--dflash is only supported on Qwen4 GPU builds", "batched --dflash requires a single target pass"] {
             assert_eq!(loggable(Some(text)), text);
         }
+        let phase_error = "top_logprobs is not supported with phase sampling";
+        assert_eq!(loggable(Some(phase_error)), phase_error);
         assert_eq!(loggable(Some("vision is not enabled")), "vision is not enabled");
         assert_eq!(loggable(Some("duplicate request field: max_tokens")), "duplicate request field: max_tokens");
         assert_eq!(
