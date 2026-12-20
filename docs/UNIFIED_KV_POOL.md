@@ -117,7 +117,7 @@ The pool retries a blocked checkpoint on a later maintenance pass, even when the
 When queued checkpoints fill the allowance, background eviction leaves the next checkpoint page in RAM for a later pass.
 At shutdown, the pool checks protected pages again. Qwen4 and Flash-Next also check probation pages.
 The pool adds up to 1,024 pages in batches of 16. It stops adding batches after two seconds or when the guards prevent progress.
-Accepted writes can finish later.
+Each accepted batch flushes to disk before shutdown completes.
 
 ## Rate-limited, wear-capped, and thermally gated async SSD spill
 

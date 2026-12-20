@@ -357,6 +357,11 @@ class NemoSession final : public ffi::SessionBackend {
   }
   void FlushSpills() {
     if (!spill_store_) return;
+    if (poisoned_ || !kv_pool_) {
+      spill_store_->Flush();
+      DrainSpillCompletions();
+      return;
+    }
     FlushColdSpills(*kv_pool_, *spill_store_, /*include_probation=*/false,
                     [this](size_t n) { return EnqueueProvenWriteThroughs(n); },
                     [this] { DrainSpillCompletions(); });
@@ -1702,6 +1707,9 @@ class NemoSession final : public ffi::SessionBackend {
           CachedImageMetaEqualPrefix(it->images, meta, n)) {
         off_grid_ckpts_.splice(off_grid_ckpts_.begin(), off_grid_ckpts_, it);
         it->branch_point = it->branch_point || branch_point;
+        if (!it->last_full_key.has_value() && n >= kKvPageTokens) {
+          it->last_full_key = kv_pool_->SequenceBlockKey(s.pool_seq_id, n / kKvPageTokens - 1);
+        }
         if (refresh) {
           model_.ExtractGdpCheckpoint(s.index, it->gdp_bytes.data());
           it->tail_bytes.resize(tail_bytes_len);

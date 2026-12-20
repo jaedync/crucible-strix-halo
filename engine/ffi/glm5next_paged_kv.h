@@ -523,6 +523,9 @@ class Glm5NextPagedKvManager {
       if (it->tenant == eff_tenant && it->ids.size() == n && PrefixMatches(it->ids, ids) &&
           crucible::glm5next::Glm5NextCachedImageMetaPrefixMatch(it->images, meta, n)) {
         off_grid_ckpts_.splice(off_grid_ckpts_.begin(), off_grid_ckpts_, it);
+        if (!it->last_full_key.has_value() && n >= kKvPageTokens) {
+          it->last_full_key = kv_pool_->SequenceBlockKey(seq_id, n / kKvPageTokens - 1);
+        }
         if (refresh) {
           storage_.ExtractKdaCheckpoint(slot_idx, it->kda_bytes.data());
           it->tail_bytes.resize(tail_bytes_len);
