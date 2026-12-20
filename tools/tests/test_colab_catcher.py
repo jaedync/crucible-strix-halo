@@ -361,7 +361,7 @@ def test_corrupt_rerun_preserves_results(fake, monkeypatch):
 def test_no_poll_after_wall_limit(fake, monkeypatch):
     now = [0]
     monkeypatch.setattr(catcher.time, "monotonic", lambda: now[0])
-    monkeypatch.setattr(catcher, "pause", lambda _: now.__setitem__(0, 500))
+    monkeypatch.setattr(catcher, "pause", lambda _: now.__setitem__(0, 900))
     monkeypatch.setattr(catcher, "usage", lambda: (200, 0, 0))
     checks = []
     monkeypatch.setattr(catcher, "idle", lambda: checks.append(now[0]) or True)
@@ -373,8 +373,8 @@ def test_no_poll_after_wall_limit(fake, monkeypatch):
         ),
     )
     with pytest.raises(RuntimeError):
-        catcher.main([*FULL, "--max-wall-s", "500"])
-    assert max(checks) < 500
+        catcher.main([*FULL, "--max-wall-s", "900"])
+    assert max(checks) < 900
 
 
 def test_budget_includes_three_bounded_stop_attempts():
@@ -397,25 +397,46 @@ def test_meter_bounds_even_with_lag():
 
 
 def test_known_cli_banners_ignored_and_unknown_rejected(monkeypatch):
-    banner = (
-        "[colab] A new version (0.8.2) is available.\n"
-        "[colab] Notice: maintenance window tomorrow.\n"
-        "[colab] Pruned 2 stale local session(s).\n"
-    )
+    banners = [
+        (
+            "[colab] A new version (0.8.2) is available.\n"
+            "[colab] You can run 'colab update --install' to upgrade in place.\n"
+            "[colab] Run 'uv tool install -U google-colab-cli' to update.\n"
+            '[colab] To silence this check, set "enable_update_check": false in ~/.config/colab-cli/settings.json\n'
+        ),
+        (
+            "[colab] A new version (0.8.2) is available.\n"
+            "[colab] Run 'colab update' to update.\n"
+            '[colab] To silence this check, set "enable_update_check": false in ~/.config/colab-cli/settings.json\n'
+        ),
+        (
+            "[colab] Notice: maintenance window tomorrow.\n"
+            '[colab] To silence this check, set "enable_update_check": false in ~/.config/colab-cli/settings.json\n'
+            "[colab] Pruned 2 stale local session(s).\n"
+        ),
+    ]
+    for banner in banners:
+        outputs = {
+            "usage": banner
+            + "Current balance: 199.50 compute units\nUsage rate: 10.00/hr\nActive assignments: 1\n",
+            "sessions": banner + "[colab] No active sessions found on server.\n",
+        }
+        monkeypatch.setattr(
+            catcher, "control", lambda cmd, *a, **kw: subprocess.CompletedProcess([], 0, outputs[cmd], "")
+        )
+        assert catcher.usage() == (199.5, 10.0, 1)
+        assert catcher.idle() is True
+
     outputs = {
-        "usage": banner
+        "usage": banners[0]
+        + "Unexpected extra line\n"
         + "Current balance: 199.50 compute units\nUsage rate: 10.00/hr\nActive assignments: 1\n",
-        "sessions": banner + "[colab] No active sessions found on server.\n",
+        "sessions": banners[0] + "[nano-1] vm | Hardware: GPU\n",
     }
     monkeypatch.setattr(
         catcher, "control", lambda cmd, *a, **kw: subprocess.CompletedProcess([], 0, outputs[cmd], "")
     )
-    assert catcher.usage() == (199.5, 10.0, 1)
-    assert catcher.idle() is True
-
-    outputs["sessions"] = banner + "[nano-1] vm | Hardware: GPU\n"
     assert catcher.idle() is False
-    outputs["usage"] = banner + "Unexpected extra line\n" + outputs["usage"]
     with pytest.raises(RuntimeError, match="balance"):
         catcher.usage()
 
@@ -468,5 +489,5 @@ def test_skip_sleep_when_remaining_wall_window_too_small(fake, monkeypatch):
 
     monkeypatch.setattr(catcher, "control", fake_control)
     with pytest.raises(RuntimeError, match="wall time"):
-        catcher.main([*FULL, "--max-wall-s", "460"])
+        catcher.main([*FULL, "--max-wall-s", "700"])
     assert waits == []

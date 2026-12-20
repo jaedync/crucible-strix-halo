@@ -42,7 +42,14 @@ GRACE = 60
 RESERVE = POLL + CONTROL * 2 + GRACE + 3 * (3 * CONTROL + 3)
 IDLE = "[colab] No active sessions found on server."
 NOTICE = re.compile(
-    r"^\[colab\] (?:A new version\b.*|Notice:.*|Pruned \d+ stale local session\(s\)\.?)$"
+    r"^\[colab\] (?:"
+    r"A new version\b.*"
+    r"|Notice:.*"
+    r"|Pruned \d+ stale local session\(s\)\.?"
+    r"|You can run 'colab update --install' to upgrade in place\."
+    r"|Run '[^']+' to update\."
+    r'|To silence this check, set "enable_update_check": false in ~/\.config/colab-cli/settings\.json'
+    r")$"
 )
 ENV = {"COLAB_CLI_ASSIGN_RETRIES": "0", "COLAB_CLI_REQUEST_TIMEOUT": "60"}
 CANCEL = threading.Event()
@@ -173,7 +180,7 @@ class Session:
                     break
                 if count > 1 or attempt + 1 >= attempts:
                     raise RuntimeError("Expected one assignment and a positive billing rate.")
-                if self.meter.deadline - time.monotonic() <= RESERVE + 2:
+                if self.meter.deadline - time.monotonic() <= RESERVE + 2 + CONTROL:
                     raise RuntimeError("Budget or time limit near. Stopping the session.")
                 pause(2)
                 interrupted()
@@ -362,9 +369,10 @@ def main(argv=None):
             interrupted()
             left = deadline - time.monotonic()
             min_window = ASSIGN + RESERVE + 2 * CONTROL
-            if left <= min_window:
+            delay = args.interval_s * random.uniform(0.9, 1.1)
+            if left - delay <= min_window:
                 raise RuntimeError("Insufficient wall time to check and start another assignment.")
-            pause(min(args.interval_s * random.uniform(0.9, 1.1), left - min_window))
+            pause(delay)
 
 
 if __name__ == "__main__":
