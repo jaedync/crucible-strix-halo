@@ -3,6 +3,24 @@
 Releases are numbered `v0.<train>.<fix>`. This file lists the newest release first.
 The same text is in the notes of each release on GitHub.
 
+## v0.51.0 (2026-12-19)
+
+### DeepSeek-V4.1 unified dynamic GPU KV pool (`#189`), Mistral 5 Nano `--draft-overlay` (`#177`), opt-in `--log-prefix-cache` (`#195`), native PD unified KV (`#180`), and KV pool hardening (`#193`)
+
+- Completed unified dynamic shared GPU KV pooling across all five model families with DeepSeek-V4.1 Phase 3D (`#189`, `#192`):
+  - Replaced upfront DeepSeek-V4.1 per-slot KV slabs with chunked dynamic GPU segments (`2` startup segments = `445.00 MiB`, `4,096` pages/segment, `8` default streams on `128 GB` UMA), content-addressed prefix sharing, LIFO pause and resume, SSD spill, and `GET /v1/crucible/kv-pool` telemetry (`234` zero-spill kernels; live `97.3%` multi-turn prefix hit; `+0.51%` A/B/B/A delta with `4/4` byte-identical outputs).
+  - Added periodic `512`-token decode checkpointing in `deepseekv41_ffi.hip` (`#192`) so long decode turns persist SSD reload points cleanly.
+  - Tightened the DeepSeek-V4.1 routed-expert runtime cache (`#188` by `@DravenRayne`) with `hipHostMalloc` UMA arena storage, parallel miss loading, and synchronous verify-before-use, and fixed `gfx1151` `s_load_b32` batched kernel-arg alignment (`#187`).
+- Added optional BF16 MTP draft overlay loading for Mistral 5 Nano (`#177` by `@abliter8-ai`):
+  - Added `--draft-overlay <path>` and `--draft-overlay-sha256 <hex>` to replace the 17 BF16 draft-layer tensors (and optional FP32 `router_biases`) at startup with fail-closed validation and SHA-256 spill-identity isolation.
+- Added opt-in Mistral 5 Nano reply state reuse (`#190` by `@zyf0717`) and cache-retry test fix (`#191` by `@zyf0717`):
+  - Added CMake option `-DNEMOCHONK_REUSE_REPLY=ON` (`OFF` by default) to keep committed decode state past `512` tokens in packed mode (`-82%` 32K follow-up TTFT) with an isolated spill identity.
+- Enabled unified dynamic paged KV pooling for native remote prefill (`#180` by `@JCFrags`) via `QsaUnifiedKvController`.
+- Hardened KV pool checkpoint budgets, zero-cold backoff, and stall observability (`#193`, `#195`):
+  - Enforced shared `cache_budget_bytes_` accounting across grid and off-grid checkpoints with `FindPagedMatch`-guided mixed-MTP reload protection, enforced `NeedsLowWaterExpand` backoff when `cold == 0` across all four KV controllers, and added `in_flight` op details to `watchdog: largest busy engine gap` lines (`#193`).
+  - Added opt-in `--log-prefix-cache` / `CRUCIBLE_LOG_PREFIX_CACHE=1` single-line `crucible_prefix_cache` telemetry on completion (`#195`).
+- Fixed `./crucible` wrapper forwarding (`#194`, closes `#175`) so `serve`, `pull`, `list`, and `fetch-mtp` inherit the private ROCm `LD_LIBRARY_PATH` when system ROCm `10.2+` is absent, and updated README source build timings from `v0.50.0` measurements (`#186`).
+
 ## v0.50.0 (2026-12-19)
 
 ### Unified dynamic GPU KV pools for Qwen4, Flash-Next, and GLM-5.3, decode-path NVMe/GPU sampler fix (`#168`), DeepSeek expert streaming (`#113`), Codex Responses `namespace` tools (`#181`), and unified five-family sweep
