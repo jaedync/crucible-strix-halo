@@ -94,6 +94,14 @@ void Replay(Network& net, Example& e, bool exact, Score& score) {
   int hits=0;
   e.tokens.reserve(e.limit);
   e.logits.reserve(size_t(e.limit)*kVocab);
+  // Exact mode takes a long prompt in shorter passes than the runtime.
+  while (input.size()>size_t(net.PassRows())) {
+    const auto part=input.first(net.PassRows());
+    net.Target(part,pos,0);
+    net.Commit(part,pos,false);
+    pos+=int(part.size());
+    input=input.subspan(part.size());
+  }
   for (int r=0;r<(exact ? e.limit : int(e.tokens.size()));++r) {
     net.Target(input,pos,1);
     net.Commit(input,pos,false);
@@ -125,8 +133,9 @@ int main(int argc, char** argv) {
   const std::string_view option=argc==3 ? argv[2] : "";
   const bool run_original=argc==2 || option=="--original";
   const bool run_heldout=argc==2 || option=="--heldout";
-  if ((!run_original && !run_heldout) || std::string_view(argv[1]).starts_with("--")) {
-    std::fprintf(stderr,"usage: nemochonk_kld_gpu CHECKPOINT [--original|--heldout]\n");
+  const bool run_prefill=option=="--prefill";
+  if ((!run_original && !run_heldout && !run_prefill) || std::string_view(argv[1]).starts_with("--")) {
+    std::fprintf(stderr,"usage: nemochonk_kld_gpu CHECKPOINT [--original|--heldout|--prefill]\n");
     return 2;
   }
   try {
@@ -135,7 +144,15 @@ int main(int argc, char** argv) {
     // Cap each domain at 72 rows. Even with early EOS, a passing set needs at least 40 from each.
     Example ood[]={{"heldout/code",heldout::code,72},{"heldout/prose",heldout::prose,72},
                    {"heldout/json",heldout::json,72},{"heldout/math",heldout::math,72}};
-    Score reference, held_out;
+    // Prompts of 128 tokens or more use the panel products. Only one held-out
+    // prompt is that long. Join them for a full scan tile and a partial one.
+    std::vector<int> joined{1};
+    while (joined.size()<1024)
+      for (const auto& e:ood) joined.insert(joined.end(),e.prompt.begin()+1,e.prompt.end());
+    const std::span<const int> text(joined);
+    Example panels[]={{"prefill/411",text.first(411),72},{"prefill/640",text.first(640),72},
+                      {"prefill/1024",text.first(1024),72}};
+    Score reference, held_out, prefill;
     // The reference must always use the original checkpoint. The production
     // loader rejects an explicit sidecar combined with exact inference.
     const char* dir=std::getenv("CRUCIBLE_NEMO_TRUNK");
@@ -152,14 +169,18 @@ int main(int argc, char** argv) {
       std::fflush(stdout);
       if (run_original) for (auto& e:original) Replay(net,e,exact,reference);
       if (run_heldout) for (auto& e:ood) Replay(net,e,exact,held_out);
+      if (run_prefill) for (auto& e:panels) Replay(net,e,exact,prefill);
       if (run_original) CheckInterruptedPass(net);
     }
     if (run_original) reference.Report("original");
     if (run_heldout) held_out.Report("heldout");
+    if (run_prefill) prefill.Report("prefill");
     // A changed dispatch can improve mean KL while losing a top-1 match.
     if (run_original) Require(reference.rows==162 && reference.Mean()<=0.0115 && reference.matches>=157,
                               "Nano reference accuracy gate failed");
     if (run_heldout) Require(held_out.rows>=256 && held_out.Mean()<=0.020,"Nano held-out accuracy gate failed");
+    // Joined prompts change topic often. The stock weights measure 0.030 here.
+    if (run_prefill) Require(prefill.rows>=128 && prefill.Mean()<=0.040,"Nano prefill accuracy gate failed");
   } catch (const std::exception& e) {
     std::fprintf(stderr,"KLD: %s\n",e.what());
     return 1;
