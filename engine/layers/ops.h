@@ -1612,9 +1612,10 @@ __global__ void __launch_bounds__(256) QsaRawSideCommitKernel(float* ik_raw, int
 
 // E = CN(embed[tok], 1 + w_e) over 2560 and N = CN(stack, 1 + w_h) over all
 // 10240 features (one full-width norm, not grouped). One block per row.
+template <class Stack>
 __global__ void __launch_bounds__(1024) MtpPrepKernel(const uint16_t* __restrict__ embed,
                                                       const int* __restrict__ tok,
-                                                      const float* __restrict__ stack,
+                                                      Stack stack,
                                                       const float* __restrict__ ne1,
                                                       const float* __restrict__ nh1,
                                                       float* __restrict__ E,
@@ -1627,7 +1628,9 @@ __global__ void __launch_bounds__(1024) MtpPrepKernel(const uint16_t* __restrict
     const float v = Bf16(er[d]);
     se += v * v;
   }
-  const float* hr = stack + (size_t)r * kWide;
+  const float* hr;
+  if constexpr (std::is_pointer_v<Stack>) hr = stack + (size_t)r * kWide;
+  else hr = stack.rows[r];
   for (int c = t; c < kWide; c += 1024) sh += hr[c] * hr[c];
   se = BlockSum<1024>(se, red);
   sh = BlockSum<1024>(sh, red);

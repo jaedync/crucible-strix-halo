@@ -1537,6 +1537,12 @@ class BatchSpecDecoder : public BatchMtpSlots {
       return Accept(states_.at(id), first, greedy, false, true, rows);
     };
     hooks.settle = [this] {
+#ifdef QWEN4_MODEL_TARGET
+      if (!draft_commits_.empty()) {
+        engine_.DFlashCommitPacked(draft_commits_);
+        draft_commits_.clear();
+      }
+#endif
       // Flushes overwrite the residual rows, so they wait until every request has read its rows of the pass.
       for (const uint64_t id : settle_) Flush(states_.at(id));
       settle_.clear();
@@ -2013,29 +2019,40 @@ class BatchSpecDecoder : public BatchMtpSlots {
   template <class Members, class F>
   decltype(auto) TimedShared(Members& members, F&& call) { return TimedShared(members, 0, members.size(), call); }
 #ifdef QWEN4_MODEL_TARGET
-  // With four decoders and a 16-row budget, each target span has room for at most
-  // three proposals. Reuse one weight read for two such requests, including their heads.
-  void PairDFlash(const std::vector<uint64_t>& ids, const std::vector<int>& last,
+  // A two-row prefix suffices when the target has room for just one proposal.
+  void PackDFlash(const std::vector<uint64_t>& ids, const std::vector<int>& last,
                   const std::vector<size_t>& remaining, const std::vector<int>& cap) {
-    size_t pending = ids.size();
+    std::array<size_t, kMaxStreams> index{};
+    std::array<int, kMaxStreams> budgets{};
+    size_t count = 0;
     for (size_t i = 0; i < ids.size(); ++i) {
       State& s = states_.at(ids[i]);
       if (!s.dflash || !s.spec || remaining[i] < 2 || cap[i] < 1 || cap[i] >= qwen4::kDFlashHalf) continue;
-      // The server enables lookup by default. Only an actual copy displaces a draft.
       if (s.lookup && Lookup(s, std::min(cap[i], crucible::DraftRoom(remaining[i]))).size() > 1) continue;
-      if (pending == ids.size()) {
-        pending = i;
-        continue;
+      index[count] = i;
+      budgets[count++] = cap[i];
+    }
+    auto run = [&]<int N>(size_t start) {
+      std::array<int, N> slots, tokens;
+      for (int j = 0; j < N; ++j) {
+        const size_t i = index[start + j];
+        slots[j] = states_.at(ids[i]).slot;
+        tokens[j] = last[i];
       }
-      State& other = states_.at(ids[pending]);
-      const auto start = std::chrono::steady_clock::now();
-      const auto blocks = engine_.DFlashPair(other.slot, last[pending], s.slot, last[i]);
-      const double share = HeadMs(start) / 2;
-      other.tally.Pass(share);
-      s.tally.Pass(share);
-      other.paired = blocks[0];
-      s.paired = blocks[1];
-      pending = ids.size();
+      const auto begin = std::chrono::steady_clock::now();
+      const auto blocks = engine_.DFlashPacked<N>(slots, tokens);
+      const double share = HeadMs(begin) / N;
+      for (int j = 0; j < N; ++j) {
+        State& s = states_.at(ids[index[start + j]]);
+        s.tally.Pass(share);
+        s.paired = blocks[j];
+      }
+    };
+    for (size_t i = 0; i + 1 < count;) {
+      const int n = qwen4::DFlashGroupSize(std::span(budgets).subspan(i, count - i));
+      if (n == 4) run.template operator()<4>(i);
+      else run.template operator()<2>(i);
+      i += n;
     }
   }
   void ProposeDFlash(State& s, Proposal& p, int last, size_t remaining, int cap) {
@@ -2126,7 +2143,7 @@ class BatchSpecDecoder : public BatchMtpSlots {
                                                const std::vector<size_t>& remaining,
                                                const std::vector<uint64_t>& position, const std::vector<int>& cap) {
     struct Chain {
-      State* s; size_t index; int rc = 0, depth = 0, copy_depth = 0, offset = 0;
+      State* s; size_t index; int rc = 0, depth = 0, copy_depth = 0;
       std::vector<int> drafts; float margin = 0, q = 1; crucible::DraftValue value;
       bool open = true;
       sampling::Phase draft_phase{};
@@ -2154,7 +2171,7 @@ class BatchSpecDecoder : public BatchMtpSlots {
       return out;
     }
 #ifdef QWEN4_MODEL_TARGET
-    if (engine_.HasDFlash2()) PairDFlash(ids, last, remaining, cap);
+    if (engine_.HasDFlash2()) PackDFlash(ids, last, remaining, cap);
 #endif
     const bool group_draws = ids.size() >= size_t(crucible::kWideDecoders);
     std::vector<Chain> chains;
@@ -2242,7 +2259,6 @@ class BatchSpecDecoder : public BatchMtpSlots {
       int rows = 0;
       for (; end < chains.size() && spans.size() < size_t(kMaxStreams) && rows + chains[end].rc <= mtp_row_cap; ++end) {
         State& s = *chains[end].s;
-        chains[end].offset = rows;
         rows += chains[end].rc;
         spans.push_back({s.slot, stk_[s.slot], s.ctoks, s.mpos, true});
       }
@@ -2254,7 +2270,8 @@ class BatchSpecDecoder : public BatchMtpSlots {
         c.margin = choices[k - begin].margin;
         c.draft_phase = c.s->phases.Next(c.draft_phase, c.drafts.back());
         c.s->mpos += c.rc;
-        CopyRows(engine_, stk_[c.s->slot], kMaxRows, c.offset + c.rc - 1, 1);
+        // All spans score, so MtpSpans leaves one stack per chain in span order.
+        if (c.depth > 1) CopyRows(engine_, stk_[c.s->slot], kMaxRows, int(k - begin), 1);
       }
       begin = end;
     }
@@ -2320,7 +2337,6 @@ class BatchSpecDecoder : public BatchMtpSlots {
         for (size_t j = 0; j < chunk_level.size(); ++j) {
           Chain& c = *chunk_level[j];
           State& s = *c.s;
-          CopyRows(engine_, stk_[s.slot], kMaxRows, int(j), 1);
           const int next = choices[j].token;
           const float margin = choices[j].margin;
           bool keep;
@@ -2355,6 +2371,7 @@ class BatchSpecDecoder : public BatchMtpSlots {
             c.draft_phase = s.phases.Next(c.draft_phase, next);
           } else c.open = false;
           if (keep && crucible::IsStopToken(s.stops, next)) c.open = false;
+          if (c.open) CopyRows(engine_, stk_[s.slot], kMaxRows, int(j), 1);
         }
       }
     }
@@ -2580,7 +2597,8 @@ class BatchSpecDecoder : public BatchMtpSlots {
     if (depth > 0) engine_.Truncate(p.base + accepted + 1);
 #ifdef QWEN4_MODEL_TARGET
     // Forward already commits a solo one-row step. Packed taps start at this span's first row.
-    if (s.dflash && (packed || depth > 0)) engine_.DFlashCommit(int(p.base), accepted + 1, first);
+    if (s.dflash && packed) draft_commits_.push_back({s.slot, int(p.base), first, accepted + 1});
+    else if (s.dflash && depth > 0) engine_.DFlashCommit(int(p.base), accepted + 1, first);
 #endif
     s.replay = accepted;
     s.proposed += depth;
@@ -2640,6 +2658,9 @@ class BatchSpecDecoder : public BatchMtpSlots {
   std::array<std::optional<Closed>, kMaxStreams> closed_{};
   std::map<uint64_t, State> states_;
   std::vector<uint64_t> settle_;
+#ifdef QWEN4_MODEL_TARGET
+  std::vector<qwen4::DFlashCommitSpan> draft_commits_;
+#endif
 };
 
 // The disk tier's stop rule (kStateFlushSeconds, KeepRunningOnTerm): engine/serve/state_stop.h.

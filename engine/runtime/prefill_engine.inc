@@ -406,7 +406,16 @@ void Engine::PrefillBlock(int li, const Layer& L, const PrefillLayer& P, int R, 
     // Amortize the page gather over multiple parts. Allocate nothing: each GDN
     // input buffer already holds at least one kGdnPrepPartFloats span per part.
     prefill::QsaKvWindow window{};
-    if (R >= 2 * kPrefillCoreRows && sequence_->qc.at(sli).page_ids && !pf_split_) {
+#ifdef QWEN4_MODEL_TARGET
+    if (paged_kv_slab_ && sequence_->qc.at(sli).page_ids && !pf_split_) {
+      // Cache preparation writes directly to this prefix before each flash launch.
+      // Mark it complete so StageQsaWindow never gathers into live KV storage.
+      const int end = pos0 + R;
+      const auto [k, v] = paged_kv_slab_->FlatPrefix(ActiveStream(), sli, end);
+      if (k) window = {k, v, end, end};
+    }
+#endif
+    if (!window.k && R >= 2 * kPrefillCoreRows && sequence_->qc.at(sli).page_ids && !pf_split_) {
       const size_t parts = (size_t(pf_room_rows_) + kPrefillCoreRows - 1) / kPrefillCoreRows;
       const size_t bytes = parts * prefill::kGdnPrepPartFloats * sizeof(float);
       window = {reinterpret_cast<__half*>(pf_gdn_.q), reinterpret_cast<__half*>(pf_gdn_.k),

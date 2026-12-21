@@ -2,6 +2,7 @@
 #pragma once
 #include <set>
 #include <vector>
+#include "../model/flashnext/geometry.h"
 #include "retained_prefix.h"
 namespace crucible {
 struct VerifySpan {
@@ -9,6 +10,26 @@ struct VerifySpan {
   std::vector<int> tokens;
   int replay=0,commit=1;
 };
+// The grouped kernel reads the caller's device stacks directly. The row table
+// travels in the launch arguments, not in another device allocation.
+struct MtpStackRows {
+  const float* rows[kPackedRows]{};
+  void Bind(int first, const float* stacks, int count) {
+    for (int i = 0; i < count; ++i) rows[first + i] = stacks + size_t(i) * kWide;
+  }
+};
+
+// Spans are ordered and nonempty, so each source is at or after its destination.
+// Copy in ascending order on one stream to avoid a second stack buffer.
+template <class Spans, class Copy>
+void CompactMtpLastRows(const Spans& spans, Copy copy) {
+  int dst = 0;
+  for (const auto& span : spans) {
+    const int src = span.row + span.rows - 1;
+    if (dst != src) copy(dst, src);
+    ++dst;
+  }
+}
 struct SpecPrefix {
   size_t length;
   int capacity;
