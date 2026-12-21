@@ -382,6 +382,11 @@ void test_long_select_helpers() {
   // Streaming windowed prefill fits inside the idle GDP input scratch (~99 MiB).
   const size_t stream_bytes = kd::dsa_stream_select_bytes(kd::kStreamMaxQueries, kernels::kDsaTopK, kd::kStreamWindow);
   CHECK(stream_bytes > 0 && stream_bytes <= size_t(16896) * 3072 * sizeof(uint16_t));
+  const size_t stream_f16_bytes =
+      kd::dsa_stream_select_bytes(kd::kStreamMaxQueries, kernels::kDsaTopK, kd::kStreamWindowF16);
+  CHECK(stream_f16_bytes > 0 && stream_f16_bytes <= size_t(16896) * 3072 * sizeof(uint16_t));
+  constexpr size_t kIndexPanelF16Bytes = 8 * 16 * 32 + 16 * sizeof(float);
+  CHECK(size_t(kd::kRetainedKeysF16 / 16) * kIndexPanelF16Bytes <= retained_bytes);
 }
 
 }  // namespace

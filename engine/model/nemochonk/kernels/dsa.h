@@ -161,11 +161,18 @@ inline constexpr bool retain_window(int end) { return end <= kRetainedKeys; }
 inline constexpr bool pack_window(bool pack_keys, bool retained, int end) {
   return pack_keys || (retained && !retain_window(end));
 }
+inline constexpr int kRetainedKeysF16 = 29 * kPanelWindow;  // 475,136 keys (123.5 MB <= retained Karatsuba storage)
+inline constexpr bool retain_window_f16(int end) { return end <= kRetainedKeysF16; }
+inline constexpr bool pack_window_f16(bool pack_keys, bool retained, int end) {
+  return pack_keys || (retained && !retain_window_f16(end));
+}
 inline constexpr int kQueryTiles = 2;
+inline constexpr int kQueryTilesF16 = 4;
 // One PanelIndexScores X-block scores 4 * kQueryTiles = 8 queries. Below this
 // width, per-batch key packing exceeds the scalar fallback cost.
 inline constexpr int kPanelMinQueries = 4 * kQueryTiles;
 static_assert(kPanelLimit % 64 == 0 && kPanelWindow % 64 == 0 && kPanelWindow <= kPanelLimit);
+static_assert(kRetainedKeysF16 % kPanelWindow == 0);
 
 }  // namespace dsa_detail
 #undef NEMO_DSA_HD
@@ -804,7 +811,101 @@ static __global__ void __launch_bounds__(256)
 }
 
 using B16 = short __attribute__((ext_vector_type(16)));
+using F16x16 = _Float16 __attribute__((ext_vector_type(16)));
 using F8 = float __attribute__((ext_vector_type(8)));
+
+// Convert bytes 0 and 2 of x from E4M3FN to exact normal binary16 values (2^-9 .. 448).
+__device__ __forceinline__ uint32_t half_pair_normal(uint32_t x) {
+  const Half2 v = __builtin_bit_cast(Half2, half_pair(x));
+  const Half2 scaled = v * Half2{_Float16(256.0f), _Float16(256.0f)};
+  return __builtin_bit_cast(uint32_t, scaled);
+}
+
+// Unpack 16 contiguous E4M3FN bytes into 16 exact normal FP16 values.
+__device__ __forceinline__ F16x16 unpack_e4m3_16(DsaU32x4 raw) {
+  uint32_t words[8];
+#pragma unroll
+  for (int d = 0; d < 4; ++d) {
+    const uint32_t even = half_pair_normal(raw[d]);
+    const uint32_t odd = half_pair_normal(raw[d] >> 8);
+    words[2 * d] = __builtin_amdgcn_perm(odd, even, 0x05040100u);
+    words[2 * d + 1] = __builtin_amdgcn_perm(odd, even, 0x07060302u);
+  }
+  return __builtin_bit_cast(F16x16, words);
+}
+
+// Compact FP16 index panel for non-exact prefill: 2.97x smaller than Karatsuba IndexPanel
+// and 6x fewer WMMAs, because every finite E4M3FN value is exact in binary16.
+struct alignas(32) IndexPanelF16 {
+  F16x16 data[8][16];  // [16-dim K chunk][key or head]
+  float scale[16];     // Key panels only. Reuse across query blocks.
+};
+static_assert(sizeof(IndexPanelF16) == 4160);
+static_assert(size_t(kRetainedKeysF16 / 16) * sizeof(IndexPanelF16) <=
+              size_t(kRetainedKeys / 16) * sizeof(IndexPanel));
+
+static __global__ void PackIndexPanelsF16(const DsaIndexQuery* query, const DsaIndexPage* pages,
+                                          IndexPanelF16* keys, IndexPanelF16* queries, DsaBatch batch,
+                                          int key_tiles, int key_start, int key_end) {
+  const int i = threadIdx.x / 8, j = threadIdx.x % 8;
+  const bool key = int(blockIdx.x) < key_tiles;
+  const int tile = key ? blockIdx.x : blockIdx.x - key_tiles;
+  DsaU32x4 raw = {};
+  if (key) {
+    const int start = key_start + tile * 16;
+    const auto* pg = tile_page(pages, batch.idx_segs, batch.page_ids, start);
+    if (start + i < key_end) __builtin_memcpy(&raw, pg->k[(start & 63) + i] + 16 * j, 16);
+    if (threadIdx.x < 16 && start + int(threadIdx.x) < key_end)
+      keys[tile].scale[threadIdx.x] = pg->scale[(start & 63) + threadIdx.x];
+  } else {
+    const int r = tile * 4 + (i / 8) * 2 + (i & 1), h = (i / 2) % 4;
+    if (r < batch.queries) __builtin_memcpy(&raw, query[r].q[h] + 16 * j, 16);
+  }
+  auto& panel = (key ? keys : queries)[tile];
+  panel.data[j][i] = unpack_e4m3_16(raw);
+}
+
+template <bool WindowLocal = false>
+static __global__ void __launch_bounds__(256)
+    PanelIndexScoresF16(const DsaIndexQuery* __restrict__ query,
+                        const IndexPanelF16* __restrict__ keys, const IndexPanelF16* __restrict__ queries,
+                        float* __restrict__ scores, DsaBatch batch, int key_start, int key_end,
+                        int score_stride = 0) {
+  const int tile = blockIdx.y * 8 + threadIdx.x / 32, lane = threadIdx.x % 16;
+  if (tile * 16 >= key_end - key_start) return;
+  const int p = key_start + tile * 16 + lane, first = blockIdx.x * kQueryTilesF16;
+  const int max_qtile = (batch.queries - 1) / 4;
+  F8 dot[kQueryTilesF16] = {};
+#pragma unroll 2
+  for (int j = 0; j < 8; ++j) {
+    const F16x16 k_frag = keys[tile].data[j][lane];
+#pragma unroll
+    for (int t = 0; t < kQueryTilesF16; ++t) {
+      const F16x16 q_frag = queries[min(first + t, max_qtile)].data[j][lane];
+      dot[t] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(q_frag, k_frag, dot[t]);
+    }
+  }
+  if (p >= key_end) return;
+  const float page_scale = keys[tile].scale[lane];
+#pragma unroll
+  for (int t = 0; t < kQueryTilesF16; ++t) {
+#pragma unroll
+    for (int pair = 0; pair < 2; ++pair) {
+      const int r = (first + t) * 4 + pair * 2 + (threadIdx.x / 16) % 2;
+      if (r >= batch.queries) continue;
+      float score = 0.0f;
+#pragma unroll
+      for (int h = 0; h < 4; ++h) {
+        score += fmaxf(0.0f, dot[t][pair * 4 + h]) * query[r].weight[h];
+      }
+      score *= page_scale;
+      const int col = WindowLocal ? (p - key_start) : p;
+      const int stride = WindowLocal ? score_stride : batch.context;
+      scores[size_t(r) * stride + col] = p < batch.visible(r) ? score : -inf;
+    }
+  }
+}
+
 struct alignas(32) Decoded {
   B16 key[16];
   uint16_t value[256];
@@ -939,7 +1040,267 @@ static __global__ void __launch_bounds__(256)
     partial.maximum = maximum;
   }
 }
+
+// On-the-fly FP8 -> FP16 WMMA attention directly over flat or paged DsaKvRow caches.
+// Eliminates the 32K DecodeKV prefix limit and replaces scalar P@V with FP16 WMMA.
+static __global__ void __launch_bounds__(256)
+    GatherAttentionFp8(const float* __restrict__ query, const DsaKvRow* __restrict__ cache,
+                       const int* __restrict__ ids, DsaBatch batch, int k, Partial* __restrict__ partials) {
+  constexpr int Splits = 2;
+  __shared__ F16x16 qs[16][16];
+  __shared__ float q_scale[16];
+  __shared__ const DsaKvRow* row_ptrs[128];
+  __shared__ float score[128][20];
+  __shared__ float v_scale[2][128];
+  __shared__ float rescale[16];
+  __shared__ uint8_t v_stage[8][16][36];
+  __shared__ float max_w_lds[8][16];
+
+  const int t = threadIdx.x, w = t >> 5, l = t & 31, l16 = l & 15, half = l >> 4;
+  const int r = blockIdx.y, split = blockIdx.x;
+  const int visible = batch.visible(r), span = min(k, visible);
+
+  // Normalize each query head to [-1, 1] in FP16 so Q*K never overflows or underflows binary16.
+  {
+    const int head = t >> 4, chunk = t & 15;
+    float q_vals[16];
+    float peak = 0.0f;
+    const float* q_src = query + size_t(r) * 4096 + head * 256 + chunk * 16;
+#pragma unroll
+    for (int d = 0; d < 16; ++d) {
+      q_vals[d] = q_src[d];
+      peak = fmaxf(peak, fabsf(q_vals[d]));
+    }
+    peak = fmaxf(peak, panel_peer<8>(peak));
+    peak = fmaxf(peak, panel_peer<4>(peak));
+    peak = fmaxf(peak, panel_peer<2>(peak));
+    peak = fmaxf(peak, panel_peer<1>(peak));
+    const float q_up = (peak > 0.0f && peak < 0x1p-120f) ? 0x1p64f : (peak > 0x1p120f ? 0x1p-64f : 1.0f);
+    const float qs_h = peak > 0.0f ? peak : 1.0f;
+    const float inv_q = peak > 0.0f ? 1.0f / (qs_h * q_up) : 0.0f;
+    if (!chunk) q_scale[head] = qs_h;
+    F16x16 qf;
+#pragma unroll
+    for (int d = 0; d < 16; ++d) qf[d] = _Float16((q_vals[d] * q_up) * inv_q);
+    qs[chunk][head] = qf;
+  }
+
+  float maximum = -inf, denominator = 0.0f;
+  F8 acc_v[2] = {};
+  const int* row_ids = ids ? ids + size_t(r) * k : nullptr;
+  const int v_grp = w >> 2;
+
+  for (int base = split * 128; base < span; base += 128 * Splits) {
+    panel_barrier();
+    // Resolve 128 selected physical DsaKvRow pointers once and stage V scales.
+    if (t < 128) {
+      const DsaKvRow* ptr =
+          selected_row<false>(cache, batch.kv_segs, batch.page_ids, row_ids, base + t, span, visible);
+      row_ptrs[t] = ptr;
+      v_scale[0][t] = ptr ? ptr->scale[2] : 0.0f;
+      v_scale[1][t] = ptr ? ptr->scale[3] : 0.0f;
+    }
+    panel_barrier();
+
+    // Q @ K via FP16 WMMA across two independent 128-dim scale groups.
+    const int key_i = w * 16 + l16;
+    const DsaKvRow* k_ptr = row_ptrs[key_i];
+    const bool valid = k_ptr != nullptr;
+    const float ks0 = valid ? k_ptr->scale[0] : 0.0f;
+    const float ks1 = valid ? k_ptr->scale[1] : 0.0f;
+    F8 acc0 = {}, acc1 = {};
+#pragma unroll 4
+    for (int j = 0; j < 8; ++j) {
+      DsaU32x4 raw = {};
+      if (valid) __builtin_memcpy(&raw, k_ptr->k + j * 16, 16);
+      const F16x16 b = unpack_e4m3_16(raw);
+      acc0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(qs[j][l16], b, acc0);
+    }
+#pragma unroll 4
+    for (int j = 8; j < 16; ++j) {
+      DsaU32x4 raw = {};
+      if (valid) __builtin_memcpy(&raw, k_ptr->k + j * 16, 16);
+      const F16x16 b = unpack_e4m3_16(raw);
+      acc1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(qs[j][l16], b, acc1);
+    }
+#pragma unroll
+    for (int h = 0; h < 8; ++h) {
+      const int head = 2 * h + half;
+      const float qs_h = q_scale[head];
+      // Pair k_scale with q_scale before multiplying acc0/acc1 so extreme scales
+      // (k_scale up to 2^120, q_scale down to 2^-125) avoid overflow and FTZ flush.
+      const float d0 = (acc0[h] == 0.0f || ks0 == 0.0f) ? 0.0f : (acc0[h] * 0.0625f) * (ks0 * qs_h);
+      const float d1 = (acc1[h] == 0.0f || ks1 == 0.0f) ? 0.0f : (acc1[h] * 0.0625f) * (ks1 * qs_h);
+      score[key_i][head] = valid ? (d0 + d1) : -inf;
+    }
+    panel_barrier();
+
+    // Online softmax: one 16-lane half-wave per head over the 128 keys.
+    {
+      const int sm_head = t >> 4, sm_lane = t & 15;
+      float peak = maximum;
+      float s[8];
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        s[j] = score[sm_lane + 16 * j][sm_head];
+        peak = fmaxf(peak, s[j]);
+      }
+      peak = fmaxf(peak, panel_peer<8>(peak));
+      peak = fmaxf(peak, panel_peer<4>(peak));
+      peak = fmaxf(peak, panel_peer<2>(peak));
+      peak = fmaxf(peak, panel_peer<1>(peak));
+      float local = 0.0f;
+      const float origin = peak == -inf ? 0.0f : peak;
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        const float p = expf(s[j] - origin);
+        local += p;
+        score[sm_lane + 16 * j][sm_head] = p;
+      }
+      local += panel_peer<8>(local);
+      local += panel_peer<4>(local);
+      local += panel_peer<2>(local);
+      local += panel_peer<1>(local);
+      const float sc = expf(maximum - origin);
+      denominator = fmaf(denominator, sc, local);
+      maximum = peak;
+      if (!sm_lane) rescale[sm_head] = sc;
+    }
+    panel_barrier();
+
+    // Rescale running V accumulators for this block's new softmax max.
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const float rs = rescale[2 * i + half];
+      acc_v[0][i] *= rs;
+      acc_v[1][i] *= rs;
+    }
+
+    // P @ V via FP16 WMMA: wave w owns value channels [w*32 .. w*32+31] inside one V scale group.
+    for (int sub = 0; sub < 8; ++sub) {
+      const int bk = sub * 16;
+      if (base + bk >= span) break;
+      const DsaKvRow* vp = row_ptrs[bk + l16];
+      DsaU32x4 v_raw = {};
+      if (vp) __builtin_memcpy(&v_raw, vp->v + w * 32 + half * 16, 16);
+      __builtin_memcpy(&v_stage[w][l16][half * 16], &v_raw, 16);
+
+      // Per-head dynamic scaling of w_val = p * v_scale prevents FP16 underflow/overflow across any scale range.
+      // Boost tiny tile v_scales (< 2^-64) before multiplying by score so subnormal FTZ cannot zero non-peak weights.
+      float vs_max = 0.0f;
+#pragma unroll
+      for (int kk = 0; kk < 16; ++kk) vs_max = fmaxf(vs_max, v_scale[v_grp][bk + kk]);
+      const bool tiny_vs = vs_max > 0.0f && vs_max < 0x1p-64f;
+      const float vs_up = tiny_vs ? 0x1p64f : 1.0f;
+      const float vs_down = tiny_vs ? 0x1p-64f : 1.0f;
+      float w_val[16];
+      float max_w = 0.0f;
+#pragma unroll
+      for (int kk = 0; kk < 16; ++kk) {
+        const float wv = score[bk + kk][l16] * (v_scale[v_grp][bk + kk] * vs_up);
+        w_val[kk] = wv;
+        max_w = fmaxf(max_w, wv);
+      }
+      if (!half) max_w_lds[w][l16] = max_w;
+      const float w_up = (max_w > 0.0f && max_w < 0x1p-120f) ? 0x1p64f : (max_w > 0x1p120f ? 0x1p-64f : 1.0f);
+      const float inv_w = max_w > 0.0f ? 1.0f / (max_w * w_up) : 0.0f;
+      F16x16 a_frag;
+#pragma unroll
+      for (int kk = 0; kk < 16; ++kk) a_frag[kk] = _Float16((w_val[kk] * w_up) * inv_w);
+      panel_barrier();
+
+      DsaU32x4 raw0, raw1;
+#pragma unroll
+      for (int g = 0; g < 4; ++g) {
+        raw0[g] = uint32_t(v_stage[w][4 * g][l16]) |
+                  (uint32_t(v_stage[w][4 * g + 1][l16]) << 8) |
+                  (uint32_t(v_stage[w][4 * g + 2][l16]) << 16) |
+                  (uint32_t(v_stage[w][4 * g + 3][l16]) << 24);
+        raw1[g] = uint32_t(v_stage[w][4 * g][16 + l16]) |
+                  (uint32_t(v_stage[w][4 * g + 1][16 + l16]) << 8) |
+                  (uint32_t(v_stage[w][4 * g + 2][16 + l16]) << 16) |
+                  (uint32_t(v_stage[w][4 * g + 3][16 + l16]) << 24);
+      }
+      const F16x16 b0 = unpack_e4m3_16(raw0);
+      const F16x16 b1 = unpack_e4m3_16(raw1);
+      F8 t0 = {}, t1 = {};
+      t0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a_frag, b0, t0);
+      t1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a_frag, b1, t1);
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const float mw = max_w_lds[w][2 * i + half];
+        acc_v[0][i] += (t0[i] * mw) * vs_down;
+        acc_v[1][i] += (t1[i] * mw) * vs_down;
+      }
+      panel_barrier();
+    }
+  }
+
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    auto& partial = partials[(r * 16 + 2 * i + half) * Splits + split];
+    partial.numerator[w * 32 + l16] = acc_v[0][i];
+    partial.residual[w * 32 + l16] = 0.0f;
+    partial.numerator[w * 32 + 16 + l16] = acc_v[1][i];
+    partial.residual[w * 32 + 16 + l16] = 0.0f;
+  }
+  if (!(t % 16)) {
+    auto& partial = partials[(r * 16 + t / 16) * Splits + split];
+    partial.denominator = denominator;
+    partial.denom_error = 0.0f;
+    partial.maximum = maximum;
+  }
+}
 }  // namespace dsa_detail
+
+inline hipError_t launch_dsa_panel_scores_f16(const DsaIndexQuery* query, const DsaIndexPage* pages,
+                                              float* scores, DsaBatch batch, dsa_detail::IndexPanelF16* panels,
+                                              bool pack_keys, hipStream_t stream, int key_window = 0,
+                                              dsa_detail::IndexPanelF16* retained = nullptr) {
+  if (!batch.valid()) return hipErrorInvalidValue;
+  if (key_window < 0 || (key_window & 15)) return hipErrorInvalidValue;
+  if (!batch.queries || !batch.context) return hipSuccess;
+  if (!query || (!pages && (!batch.idx_segs || !batch.page_ids)) || !scores || !panels) return hipErrorInvalidValue;
+  const int width = key_window && key_window < batch.context ? key_window : batch.context;
+  if (!pack_keys && !retained && width < batch.context) return hipErrorInvalidValue;
+  const int queries = (batch.queries + 3) / 4;
+  auto* packed_queries = panels + (width + 15) / 16;
+  constexpr int tiles = dsa_detail::kQueryTilesF16;
+  for (int start = 0; start < batch.context; start += width) {
+    const int end = std::min(start + width, batch.context);
+    const int keys = (end - start + 15) / 16;
+    const bool keep = retained && dsa_detail::retain_window_f16(end);
+    auto* packed_keys = keep ? retained + start / 16 : panels;
+    const int count = dsa_detail::pack_window_f16(pack_keys, retained != nullptr, end) ? keys : 0;
+    const int blocks = count + (start ? 0 : queries);
+    if (blocks) {
+      dsa_detail::PackIndexPanelsF16<<<blocks, 128, 0, stream>>>(
+          query, pages, packed_keys, packed_queries, batch, count, start, end);
+      const auto status = hipGetLastError();
+      if (status != hipSuccess) return status;
+    }
+    const dim3 grid((queries + tiles - 1) / tiles, (keys + 7) / 8);
+    dsa_detail::PanelIndexScoresF16<<<grid, 256, 0, stream>>>(
+        query, packed_keys, packed_queries, scores, batch, start, end);
+    const auto status = hipGetLastError();
+    if (status != hipSuccess) return status;
+  }
+  return hipSuccess;
+}
+
+inline hipError_t launch_dsa_gather_fp8(const float* q, const DsaKvRow* cache, const int* ids,
+                                        float* out, DsaBatch batch, int count, dsa_detail::Partial* scratch,
+                                        hipStream_t stream) {
+  if (!batch.valid() || count < 0 || count > kDsaTopK) return hipErrorInvalidValue;
+  if (!batch.queries) return hipSuccess;
+  if (!q || !out || !scratch || (batch.context && !cache && (!batch.kv_segs || !batch.page_ids)) || (count && !ids))
+    return hipErrorInvalidValue;
+  dsa_detail::GatherAttentionFp8<<<dim3(2, batch.queries), 256, 0, stream>>>(q, cache, ids, batch, count, scratch);
+  auto status = hipGetLastError();
+  if (status != hipSuccess) return status;
+  dsa_detail::merge<><<<batch.queries * 16, 256, 0, stream>>>(scratch, out, nullptr, 2);
+  return hipGetLastError();
+}
 
 // Reuse the keys for all score batches in this prompt chunk, not across calls to Attend.
 // Single-window mode (key_window == 0 or context <= key_window) needs ceil(context/16) + ceil(queries/4)
@@ -955,7 +1316,7 @@ inline hipError_t launch_dsa_panel_scores(const DsaIndexQuery* query, const DsaI
   if (!batch.valid()) return hipErrorInvalidValue;
   if (key_window < 0 || (key_window & 15)) return hipErrorInvalidValue;
   if (!batch.queries || !batch.context) return hipSuccess;
-  if (!query || (!pages && !batch.idx_segs) || !scores || !panels) return hipErrorInvalidValue;
+  if (!query || (!pages && (!batch.idx_segs || !batch.page_ids)) || !scores || !panels) return hipErrorInvalidValue;
   const int width = key_window && key_window < batch.context ? key_window : batch.context;
   if (!pack_keys && !retained && width < batch.context) return hipErrorInvalidValue;
   const int queries = (batch.queries + 3) / 4;
@@ -1107,7 +1468,7 @@ inline hipError_t launch_dsa_panel_select(const DsaIndexQuery* query, const DsaI
     dsa_detail::select_ids<><<<batch.queries, 256, 0, stream>>>(nullptr, ids0, batch, k);
     return hipGetLastError();
   }
-  if (!query || (!pages && !batch.idx_segs) || !panels) return hipErrorInvalidValue;
+  if (!query || (!pages && (!batch.idx_segs || !batch.page_ids)) || !panels) return hipErrorInvalidValue;
   const int width = key_window < batch.context ? key_window : batch.context;
   if (!pack_keys && !retained && width < batch.context) return hipErrorInvalidValue;
   const size_t need_bytes = dsa_detail::dsa_stream_select_bytes(batch.queries, k, width);
@@ -1167,6 +1528,99 @@ inline hipError_t launch_dsa_panel_select(const DsaIndexQuery* query, const DsaI
     const int score_keys_tiles = (score_end - start + 15) / 16;
     const dim3 grid((queries + tiles - 1) / tiles, (score_keys_tiles + 7) / 8);
     dsa_detail::PanelIndexScores<true><<<grid, 256, 0, stream>>>(
+        query, packed_keys, packed_queries, win_scores, batch, start, score_end, width);
+    auto status = hipGetLastError();
+    if (status != hipSuccess) return status;
+    const bool last_window = (score_end >= scan_end);
+    dsa_detail::select_window_merge<<<batch.queries, 256, 0, stream>>>(
+        win_scores, width, start, score_end, last_window, batch, k, kept_keys, kept_ids, meta);
+    status = hipGetLastError();
+    if (status != hipSuccess) return status;
+  }
+  return hipSuccess;
+}
+
+// Streaming windowed FP16 WMMA panel scoring + exact top-k selection for non-exact long prefill.
+inline hipError_t launch_dsa_panel_select_f16(const DsaIndexQuery* query, const DsaIndexPage* pages,
+                                              DsaBatch batch, int k, dsa_detail::IndexPanelF16* panels,
+                                              bool pack_keys, void* select_scratch, size_t select_scratch_bytes,
+                                              int** out_ids, hipStream_t stream,
+                                              int key_window = dsa_detail::kStreamWindowF16,
+                                              dsa_detail::IndexPanelF16* retained = nullptr) {
+  if (!batch.valid() || k <= 0 || k > kDsaTopK) return hipErrorInvalidValue;
+  if (key_window <= 0 || (key_window & 15)) return hipErrorInvalidValue;
+  if (!out_ids) return hipErrorInvalidValue;
+  if (!batch.queries) {
+    *out_ids = nullptr;
+    return hipSuccess;
+  }
+  if (!select_scratch || (reinterpret_cast<uintptr_t>(select_scratch) & 15u)) return hipErrorInvalidValue;
+  if (!batch.context) {
+    const size_t need_ids = size_t(batch.queries) * size_t(k) * sizeof(int);
+    if (select_scratch_bytes < need_ids) return hipErrorInvalidValue;
+    auto* ids0 = static_cast<int*>(select_scratch);
+    *out_ids = ids0;
+    dsa_detail::select_ids<><<<batch.queries, 256, 0, stream>>>(nullptr, ids0, batch, k);
+    return hipGetLastError();
+  }
+  if (!query || (!pages && (!batch.idx_segs || !batch.page_ids)) || !panels) return hipErrorInvalidValue;
+  const int width = key_window < batch.context ? key_window : batch.context;
+  if (!pack_keys && !retained && width < batch.context) return hipErrorInvalidValue;
+  const size_t need_bytes = dsa_detail::dsa_stream_select_bytes(batch.queries, k, width);
+  if (select_scratch_bytes < need_bytes) return hipErrorInvalidValue;
+
+  auto* win_scores = static_cast<float*>(select_scratch);
+  const size_t scores_floats = size_t(batch.queries) * size_t(width);
+  auto* kept_keys = reinterpret_cast<uint32_t*>(win_scores + scores_floats);
+  const size_t kept_count = 2 * size_t(batch.queries) * size_t(k);
+  auto* kept_ids = reinterpret_cast<int*>(kept_keys + kept_count);
+  auto* meta = reinterpret_cast<dsa_detail::StreamSelectMeta*>(kept_ids + kept_count);
+  *out_ids = kept_ids;
+
+  const int max_visible = batch.visible(batch.queries - 1);
+  const int scan_end = max_visible < batch.context ? max_visible : batch.context;
+  const int pack_limit =
+      !pack_keys ? scan_end
+                 : (retained ? std::min(batch.context, dsa_detail::kRetainedKeysF16)
+                             : (width == batch.context ? batch.context : scan_end));
+  const int loop_end = std::max(scan_end, pack_limit);
+
+  if (scan_end <= 0) {
+    dsa_detail::select_window_merge<<<batch.queries, 256, 0, stream>>>(
+        win_scores, width, 0, 0, true, batch, k, kept_keys, kept_ids, meta);
+    auto status = hipGetLastError();
+    if (status != hipSuccess) return status;
+  }
+
+  const int queries = (batch.queries + 3) / 4;
+  auto* packed_queries = panels + (width + 15) / 16;
+  constexpr int tiles = dsa_detail::kQueryTilesF16;
+  bool packed_q = false;
+  for (int start = 0; start < loop_end; start += width) {
+    const int full_end = std::min(start + width, batch.context);
+    const bool keep = retained && dsa_detail::retain_window_f16(full_end);
+    const bool reusable = keep || (!retained && width == batch.context);
+    const bool score_win = (start < scan_end);
+    const int score_end = std::min(start + width, scan_end);
+    const int pack_end = (pack_keys && reusable) ? full_end : score_end;
+    if (!score_win && !(pack_keys && reusable)) break;
+
+    const int pack_keys_tiles = (pack_end - start + 15) / 16;
+    auto* packed_keys = keep ? retained + start / 16 : panels;
+    const int count = dsa_detail::pack_window_f16(pack_keys, retained != nullptr, full_end) ? pack_keys_tiles : 0;
+    const int q_blocks = (score_win && !packed_q) ? queries : 0;
+    const int blocks = count + q_blocks;
+    if (blocks) {
+      dsa_detail::PackIndexPanelsF16<<<blocks, 128, 0, stream>>>(
+          query, pages, packed_keys, packed_queries, batch, count, start, pack_end);
+      const auto status = hipGetLastError();
+      if (status != hipSuccess) return status;
+      if (q_blocks) packed_q = true;
+    }
+    if (!score_win) continue;
+    const int score_keys_tiles = (score_end - start + 15) / 16;
+    const dim3 grid((queries + tiles - 1) / tiles, (score_keys_tiles + 7) / 8);
+    dsa_detail::PanelIndexScoresF16<true><<<grid, 256, 0, stream>>>(
         query, packed_keys, packed_queries, win_scores, batch, start, score_end, width);
     auto status = hipGetLastError();
     if (status != hipSuccess) return status;

@@ -240,6 +240,351 @@ void select_window_merge_stress_test(hipStream_t stream) {
   }
 }
 
+// Verify all 254 finite E4M3FN bytes convert bit-exact to normal FP16 via unpack_e4m3_16.
+__global__ void CheckE4m3F16(uint16_t* out) {
+  const int tid = threadIdx.x;
+  if (tid >= 16) return;
+  nk::dsa_detail::DsaU32x4 raw;
+  for (int d = 0; d < 4; ++d) {
+    const unsigned b = unsigned(tid * 16 + d * 4);
+    raw[d] = b | ((b + 1) << 8) | ((b + 2) << 16) | ((b + 3) << 24);
+  }
+  const nk::dsa_detail::F16x16 unpacked = nk::dsa_detail::unpack_e4m3_16(raw);
+  uint16_t bits[16];
+  __builtin_memcpy(bits, &unpacked, sizeof(bits));
+  for (int i = 0; i < 16; ++i) out[tid * 16 + i] = bits[i];
+}
+
+void e4m3_f16_exact_test(hipStream_t stream) {
+  Buffer<uint16_t> out(256);
+  CheckE4m3F16<<<1, 32, 0, stream>>>(out.data);
+  HIP_DSA(hipGetLastError());
+  const auto got = out.read(stream);
+  int exact = 0;
+  for (int b = 0; b < 256; ++b) {
+    if ((b & 0x7f) == 0x7f) continue;  // NaN codes
+    const float ref = dsa_ref::fp8(uint8_t(b));
+    const float val = float(std::bit_cast<_Float16>(got[b]));
+    check(val == ref, "E4M3FN -> FP16 exact bit conversion");
+    // Every non-zero finite E4M3FN value must be a normal FP16 (exponent != 0).
+    if (ref != 0.0f) check((got[b] & 0x7c00u) != 0u, "E4M3FN -> normal FP16 (no denormal)");
+    ++exact;
+  }
+  check(exact == 254, "all 254 finite E4M3FN codes checked");
+}
+
+void panel_index_f16_test(hipStream_t stream, bool bench) {
+  constexpr int n = 262144, rows = 37;
+  constexpr int pages_total = (n + 63) / 64;
+  std::vector<nk::DsaIndexPage> pages(pages_total + 16);
+  std::vector<nk::DsaIndexQuery> query(rows);
+  std::mt19937 rng(1456);
+  const auto code = [&] { return uint8_t((rng() & 128u) | (rng() % 121)); };
+  const float scales[] = {0.0f, 0x1p-126f, 0x1p-8f, 0.25f, 1.0f, 8.0f};
+  for (auto& page : pages) {
+    for (auto& row : page.k) for (auto& value : row) value = code();
+    for (auto& scale : page.scale) scale = scales[rng() % 6];
+  }
+  for (auto& q : query) {
+    for (auto& head : q.q) for (auto& value : head) value = code();
+    for (auto& weight : q.weight) weight = (int(rng() % 65536) - 32768) * 1.231e-7f;
+  }
+  Buffer<nk::DsaIndexQuery> dq(query);
+  Buffer<nk::DsaIndexPage> dp(pages);
+  std::vector<nk::DsaIndexPage*> h_segs(nk::kDsaSegmentTableSlots, nullptr);
+  for (int i = 0; i < pages_total; i += 1024) h_segs[i >> 10] = dp.data + i;
+  h_segs[256] = dp.data + pages_total;
+  Buffer<nk::DsaIndexPage*> d_segs(h_segs);
+  std::vector<int32_t> seg_pids(pages_total);
+  std::iota(seg_pids.begin(), seg_pids.end(), 0);
+  std::shuffle(seg_pids.begin(), seg_pids.end(), rng);
+  seg_pids[0] = (256 << nk::kDsaSegShift) | 1;
+  seg_pids[512] = (256 << nk::kDsaSegShift) | 7;
+  Buffer<int32_t> d_seg_pids(seg_pids);
+
+  const size_t f16_win_panels = nk::dsa_panel_scratch_panels(n, rows, nk::dsa_detail::kStreamWindowF16);
+  Buffer<nk::dsa_detail::IndexPanelF16> panels(f16_win_panels);
+  Buffer<nk::dsa_detail::IndexPanelF16> retained(nk::dsa_detail::kRetainedKeysF16 / 16);
+  Buffer<float> scores_ref(size_t(n) * rows), scores_f16(size_t(n) * rows);
+
+  // Compare FP16 WMMA scores against exact Karatsuba/scalar scores across flat and segmented layouts.
+  for (const auto& tc : {std::tuple{16384, 37, 16347, 0, false},
+                         std::tuple{65551, 37, 65514, nk::dsa_detail::kStreamWindowF16, true},
+                         std::tuple{262144, 19, 262125, nk::dsa_detail::kStreamWindowF16, true}}) {
+    const auto [ctx, qn, first, win, paged] = tc;
+    const nk::DsaBatch batch{qn, ctx, first, paged ? d_seg_pids.data : nullptr, nullptr,
+                             paged ? d_segs.data : nullptr};
+    const nk::DsaIndexPage* pg_arg = paged ? nullptr : dp.data;
+    HIP_DSA((nk::launch_dsa_index_scores<6, false>(dq.data, pg_arg, scores_ref.data, batch, stream)));
+    HIP_DSA(nk::launch_dsa_panel_scores_f16(dq.data, pg_arg, scores_f16.data, batch, panels.data, true, stream,
+                                            win, paged ? retained.data : nullptr));
+    const auto ref = scores_ref.read(stream);
+    const auto got = scores_f16.read(stream);
+    float max_rel_peak = 0.0f, max_abs = 0.0f, worst_ref = 0.0f, worst_got = 0.0f;
+    for (int r = 0; r < qn; ++r) {
+      float peak = 1e-6f;
+      for (int p = 0; p < ctx; ++p) {
+        const float rv = ref[size_t(r) * ctx + p];
+        if (rv != -dsa_ref::inf) peak = std::max(peak, std::abs(rv));
+      }
+      for (int p = 0; p < ctx; ++p) {
+        const size_t i = size_t(r) * ctx + p;
+        if (ref[i] == -dsa_ref::inf) {
+          check(got[i] == -dsa_ref::inf, "F16 index causal mask");
+          continue;
+        }
+        const float err = std::abs(got[i] - ref[i]);
+        const float rel = err / peak;
+        if (rel > max_rel_peak) {
+          max_rel_peak = rel;
+          worst_ref = ref[i];
+          worst_got = got[i];
+        }
+        max_abs = std::max(max_abs, err);
+      }
+    }
+    std::printf("F16 index ctx=%d q=%d paged=%d max_rel_peak=%.3e max_abs=%.3e (ref=%.6g got=%.6g)\n",
+                ctx, qn, int(paged), max_rel_peak, max_abs, worst_ref, worst_got);
+    check(max_rel_peak < 1e-5f, "F16 WMMA index score accuracy");
+
+    // Multi-batch streaming selection with retained F16 windows must match full-score select_ids.
+    const int swin = win ? win : nk::dsa_detail::kStreamWindowF16;
+    const size_t sbytes = nk::dsa_detail::dsa_stream_select_bytes(qn, nk::kDsaTopK, swin);
+    Buffer<uint8_t> sbuf(sbytes);
+    Buffer<int> ids_from_f16(size_t(qn) * nk::kDsaTopK);
+    HIP_DSA(nk::launch_dsa_select(scores_f16.data, ids_from_f16.data, batch, nk::kDsaTopK, stream));
+    const auto expected_ids = ids_from_f16.read(stream);
+    HIP_DSA(hipMemsetAsync(retained.data, 0x77, retained.bytes(), stream));
+    std::vector<int> streamed_ids(size_t(qn) * nk::kDsaTopK);
+    for (int r : {0, 8}) {
+      auto sub = batch;
+      sub.first += r;
+      sub.queries = r ? qn - r : 8;
+      int* ptr = nullptr;
+      HIP_DSA(nk::launch_dsa_panel_select_f16(dq.data + r, pg_arg, sub, nk::kDsaTopK, panels.data, !r,
+                                              sbuf.data, sbytes, &ptr, stream, swin, retained.data));
+      HIP_DSA(hipStreamSynchronize(stream));
+      HIP_DSA(hipMemcpy(streamed_ids.data() + size_t(r) * nk::kDsaTopK, ptr,
+                        size_t(sub.queries) * nk::kDsaTopK * sizeof(int), hipMemcpyDeviceToHost));
+    }
+    check(streamed_ids == expected_ids, "F16 streaming retained select parity");
+  }
+
+  // Streamed tail past kRetainedKeysF16 (475,136) exercises non-retained tail repacking across calls.
+  {
+    constexpr int tail_ctx = nk::dsa_detail::kRetainedKeysF16 + 16384;
+    constexpr int tail_pages = (tail_ctx + 63) / 64;
+    constexpr int tail_q = 12;
+    std::vector<int32_t> tail_pids(tail_pages);
+    for (int i = 0; i < tail_pages; ++i) tail_pids[i] = seg_pids[i % pages_total];
+    Buffer<int32_t> d_tail_pids(tail_pids);
+    const nk::DsaBatch tbatch{tail_q, tail_ctx, tail_ctx - tail_q, d_tail_pids.data, nullptr, d_segs.data};
+    const int swin = nk::dsa_detail::kStreamWindowF16;
+    const size_t sbytes = nk::dsa_detail::dsa_stream_select_bytes(tail_q, nk::kDsaTopK, swin);
+    Buffer<uint8_t> sbuf(sbytes);
+    Buffer<float> tscores(size_t(tail_ctx) * tail_q);
+    Buffer<int> expected_tail(size_t(tail_q) * nk::kDsaTopK);
+    HIP_DSA(nk::launch_dsa_panel_scores_f16(dq.data, nullptr, tscores.data, tbatch, panels.data, true, stream,
+                                            swin, retained.data));
+    HIP_DSA(nk::launch_dsa_select(tscores.data, expected_tail.data, tbatch, nk::kDsaTopK, stream));
+    const auto exp_t = expected_tail.read(stream);
+    HIP_DSA(hipMemsetAsync(retained.data, 0x55, retained.bytes(), stream));
+    std::vector<int> got_t(size_t(tail_q) * nk::kDsaTopK);
+    for (int r : {0, 5}) {
+      auto sub = tbatch;
+      sub.first += r;
+      sub.queries = r ? tail_q - r : 5;
+      int* ptr = nullptr;
+      HIP_DSA(nk::launch_dsa_panel_select_f16(dq.data + r, nullptr, sub, nk::kDsaTopK, panels.data, !r,
+                                              sbuf.data, sbytes, &ptr, stream, swin, retained.data));
+      HIP_DSA(hipStreamSynchronize(stream));
+      HIP_DSA(hipMemcpy(got_t.data() + size_t(r) * nk::kDsaTopK, ptr,
+                        size_t(sub.queries) * nk::kDsaTopK * sizeof(int), hipMemcpyDeviceToHost));
+    }
+    check(got_t == exp_t, "F16 streaming tail past kRetainedKeysF16 parity");
+    std::printf("F16 index tail ctx=%d q=%d retained+streamed parity PASS\n", tail_ctx, tail_q);
+  }
+
+  if (bench) {
+    constexpr int bctx = 131072, bq = 512;
+    std::vector<nk::DsaIndexQuery> bqueries(bq);
+    for (int i = 0; i < bq; ++i) bqueries[i] = query[i % rows];
+    Buffer<nk::DsaIndexQuery> dbq(bqueries);
+    Buffer<nk::dsa_detail::IndexPanel> k_panels(nk::dsa_panel_scratch_panels(bctx, bq, nk::dsa_detail::kStreamWindow));
+    Buffer<nk::dsa_detail::IndexPanel> k_ret(nk::dsa_detail::kRetainedKeys / 16);
+    Buffer<nk::dsa_detail::IndexPanelF16> f_panels(nk::dsa_panel_scratch_panels(bctx, bq, nk::dsa_detail::kStreamWindowF16));
+    const size_t sbytes = nk::dsa_detail::dsa_stream_select_bytes(bq, nk::kDsaTopK, nk::dsa_detail::kStreamWindowF16);
+    Buffer<uint8_t> sbuf(sbytes);
+    const nk::DsaBatch bbatch{bq, bctx, bctx - bq, d_seg_pids.data, nullptr, d_segs.data};
+    int* out_ids = nullptr;
+    dsa_bench::ColdAbba timing(stream);
+    timing.run("index_select 128K q=512 Karatsuba/F16", size_t(bctx) * 132, [&](bool cand) {
+      return cand ? nk::launch_dsa_panel_select_f16(dbq.data, nullptr, bbatch, nk::kDsaTopK, f_panels.data, true,
+                                                    sbuf.data, sbytes, &out_ids, stream,
+                                                    nk::dsa_detail::kStreamWindowF16, retained.data)
+                  : nk::launch_dsa_panel_select(dbq.data, nullptr, bbatch, nk::kDsaTopK, k_panels.data, true,
+                                                sbuf.data, sbytes, &out_ids, stream,
+                                                nk::dsa_detail::kStreamWindow, k_ret.data);
+    });
+  }
+}
+
+void gather_fp8_test(hipStream_t stream, bool bench) {
+  constexpr int pages = 4097, k = nk::kDsaTopK;
+  std::mt19937 rng(2913);
+  std::vector<int32_t> map(pages);
+  std::iota(map.begin(), map.end(), 0);
+  std::shuffle(map.begin(), map.end(), rng);
+  std::vector<nk::DsaKvRow> rows(pages * 64);
+  for (auto& row : rows) {
+    for (int d = 0; d < 256; ++d) {
+      row.k[d] = uint8_t((rng() & 128u) | (rng() % 96));
+      row.v[d] = uint8_t((rng() & 128u) | (rng() % 96));
+    }
+    row.scale[0] = 0.0625f;
+    row.scale[1] = 0.125f;
+    row.scale[2] = 0.0625f;
+    row.scale[3] = 0.25f;
+  }
+  Buffer<nk::DsaKvRow> kv(rows);
+  std::vector<void*> segments(nk::kDsaSegmentTableSlots, nullptr);
+  for (int p = 0; p < pages; p += 1024) segments[p >> 10] = kv.data + 64 * p;
+  Buffer<void*> segs(segments);
+  Buffer<int32_t> pt(map);
+
+  constexpr int qn = 8;
+  std::vector<float> hq(qn * 4096);
+  fill(hq, rng);
+  // Large query magnitude on head 0 to verify q_scale prevents FP16 overflow.
+  for (int d = 0; d < 256; ++d) hq[d] *= 512.0f;
+  Buffer<float> dq(hq), out_fp8(qn * 4096), out_mqa(qn * 4096);
+  Buffer<uint8_t> ws(nk::dsa_workspace_bytes(qn, 2));
+
+  // Normal-scale parity (including short span < 128 and long paged contexts up to 256K).
+  for (int ctx : {64, 2048, 32769, 122880, 262144}) {
+    const int k_use = std::min(k, ctx);
+    std::vector<int> ids(size_t(qn) * k_use);
+    for (int r = 0; r < qn; ++r) {
+      for (int i = 0; i < k_use; ++i) {
+        ids[size_t(r) * k_use + i] = (i < 4 && i < ctx) ? i : int(rng() % ctx);
+      }
+    }
+    Buffer<int> di(ids);
+    const nk::DsaBatch batch{qn, ctx, ctx - qn, pt.data, segs.data};
+    HIP_DSA((nk::launch_dsa_mqa<true, nk::DsaKvRow>(dq.data, nullptr, di.data, out_mqa.data, nullptr, batch, k_use, 2,
+                                                    ws.data, ws.bytes(), stream)));
+    HIP_DSA(nk::launch_dsa_gather_fp8(dq.data, nullptr, di.data, out_fp8.data, batch, k_use,
+                                      reinterpret_cast<nk::dsa_detail::Partial*>(ws.data), stream));
+    const auto ref = out_mqa.read(stream);
+    const auto got = out_fp8.read(stream);
+    compare("GatherAttentionFp8 vs MQA", got, ref, 2e-3f);
+    // Split prompt parity: single-query calls must be bit-identical to batched call.
+    Buffer<float> out_split(qn * 4096);
+    for (int r = 0; r < qn; ++r) {
+      const nk::DsaBatch one{1, ctx, ctx - qn + r, pt.data, segs.data};
+      HIP_DSA(nk::launch_dsa_gather_fp8(dq.data + r * 4096, nullptr, di.data + size_t(r) * k_use,
+                                        out_split.data + r * 4096, one, k_use,
+                                        reinterpret_cast<nk::dsa_detail::Partial*>(ws.data), stream));
+    }
+    check(got == out_split.read(stream), "GatherAttentionFp8 split parity");
+  }
+
+  // Boundary & extreme scale tests: visible==0, k_scale=2^120 with tiny q (2^-120 and 2^-125),
+  // v_scale=2^-126 on non-peak key, and v_scale=2^110.
+  {
+    std::vector<nk::DsaKvRow> erows(64);
+    for (auto& r : erows) {
+      for (int d = 0; d < 256; ++d) { r.k[d] = 0; r.v[d] = 0; }
+      r.scale[0] = r.scale[1] = r.scale[2] = r.scale[3] = 1.0f;
+    }
+    // Key 0: k_scale=2^120, k[0]=k[1]=240, v_scale=2^-126, v[0]=448 (non-peak weight with key 1).
+    erows[0].scale[0] = 0x1p120f;
+    erows[0].k[0] = erows[0].k[1] = dsa_ref::encode(240.0f);
+    erows[0].scale[2] = 0x1p-126f;
+    erows[0].v[0] = dsa_ref::encode(448.0f);
+    // Key 1: same logit as key 0 so both get weight 0.5, with v_scale=2^-126, v[1]=224.
+    erows[1].scale[0] = 0x1p120f;
+    erows[1].k[0] = erows[1].k[1] = dsa_ref::encode(240.0f);
+    erows[1].scale[2] = 0x1p-126f;
+    erows[1].v[1] = dsa_ref::encode(224.0f);
+    // Key 2: huge v_scale=2^110 on channel 2.
+    erows[2].scale[0] = 1.0f;
+    erows[2].k[2] = dsa_ref::encode(8.0f);
+    erows[2].scale[2] = 0x1p110f;
+    erows[2].v[2] = dsa_ref::encode(2.0f);
+
+    Buffer<nk::DsaKvRow> ekv(erows);
+    std::vector<float> eq(3 * 4096, 0.0f);
+    // Query 0: tiny_q = 2^-120 (H1 trace 1: dot = 30.0f, M1 non-peak 2^-126 v_scale).
+    eq[0 * 4096 + 0] = 0x1p-120f;
+    eq[0 * 4096 + 1] = 0x1p-120f;
+    // Query 1: tiny_q = 2^-125 (H1 trace 2: q_scale * 0.0625 would FTZ-flush to 0).
+    eq[1 * 4096 + 0] = 0x1p-125f;
+    // Query 2: huge v_scale=2^110 active.
+    eq[2 * 4096 + 2] = 16.0f;
+
+    Buffer<float> deq(eq), e_fp8(3 * 4096), e_mqa(3 * 4096);
+    // Keep q0/q1 on tiny-v_scale keys {0, 1} so M1 (v_scale=2^-126 FTZ) is tested cleanly,
+    // and q2 on {2, 0, 1} to test huge v_scale=2^110 alongside tiny v_scale.
+    std::vector<int> eids = {0, 1, 0, 0, 1, 0, 2, 0, 1};
+    Buffer<int> deids(eids);
+    Buffer<uint8_t> ews(nk::dsa_workspace_bytes(3, 2));
+    // visible == 0 check (first = -1 -> visible(0) = 0).
+    const nk::DsaBatch zero_vis{1, 3, -1};
+    HIP_DSA(nk::launch_dsa_gather_fp8(deq.data, ekv.data, deids.data, e_fp8.data, zero_vis, 3,
+                                      reinterpret_cast<nk::dsa_detail::Partial*>(ews.data), stream));
+    const auto zout = e_fp8.read(stream);
+    for (int d = 0; d < 4096; ++d) check(zout[d] == 0.0f, "GatherAttentionFp8 visible==0 output is zero");
+
+    const nk::DsaBatch ebatch{3, 3, 2};
+    HIP_DSA((nk::launch_dsa_mqa<true, nk::DsaKvRow>(deq.data, ekv.data, deids.data, e_mqa.data, nullptr, ebatch, 3, 2,
+                                                    ews.data, ews.bytes(), stream)));
+    HIP_DSA(nk::launch_dsa_gather_fp8(deq.data, ekv.data, deids.data, e_fp8.data, ebatch, 3,
+                                      reinterpret_cast<nk::dsa_detail::Partial*>(ews.data), stream));
+    const auto eref = e_mqa.read(stream);
+    const auto egot = e_fp8.read(stream);
+    float max_rel = 0.0f;
+    for (int r = 0; r < 3; ++r) {
+      for (int h = 0; h < 16; ++h) {
+        float hpeak = 0.0f;
+        const size_t base_i = size_t(r) * 4096 + size_t(h) * 256;
+        for (int d = 0; d < 256; ++d) hpeak = std::max(hpeak, std::abs(eref[base_i + d]));
+        for (int d = 0; d < 256; ++d) {
+          const size_t i = base_i + d;
+          check(std::isfinite(egot[i]) && std::isfinite(eref[i]), "GatherAttentionFp8 extreme scale finite");
+          if (hpeak > 0.0f) max_rel = std::max(max_rel, std::abs(egot[i] - eref[i]) / hpeak);
+          else check(std::abs(egot[i]) <= 1e-6f, "GatherAttentionFp8 extreme scale zero channel");
+        }
+      }
+    }
+    std::printf("GatherAttentionFp8 extreme scales max_rel=%.3e (q0v0=%.3e vs %.3e, q1v0=%.3e vs %.3e, q2v2=%.3e vs %.3e)\n",
+                max_rel, egot[0], eref[0], egot[4096], eref[4096], egot[2 * 4096 + 2], eref[2 * 4096 + 2]);
+    check(max_rel < 2e-3f && egot[0] > 0.0f && egot[4096] > 0.0f && egot[2 * 4096 + 2] > 0x1p109f,
+          "GatherAttentionFp8 extreme scale accuracy");
+  }
+
+  if (bench) {
+    constexpr int bq = 256, bctx = 131072;
+    std::vector<float> bq_host(bq * 4096);
+    for (int r = 0; r < bq; ++r) std::copy_n(hq.data() + (r % qn) * 4096, 4096, bq_host.data() + r * 4096);
+    std::vector<int> bids(size_t(bq) * k);
+    for (int r = 0; r < bq; ++r) {
+      for (int i = 0; i < k; ++i) bids[size_t(r) * k + i] = int(rng() % bctx);
+    }
+    Buffer<float> dbq(bq_host), dout(bq * 4096);
+    Buffer<int> dbi(bids);
+    Buffer<uint8_t> bws(nk::dsa_workspace_bytes(bq, 2));
+    const nk::DsaBatch bbatch{bq, bctx, bctx - bq, pt.data, segs.data};
+    dsa_bench::ColdAbba timing(stream);
+    timing.run("gather_attn 128K q=256 MQA/GatherFp8", size_t(bq) * k * 528, [&](bool cand) {
+      return cand ? nk::launch_dsa_gather_fp8(dbq.data, nullptr, dbi.data, dout.data, bbatch, k,
+                                              reinterpret_cast<nk::dsa_detail::Partial*>(bws.data), stream)
+                  : nk::launch_dsa_mqa<true, nk::DsaKvRow>(dbq.data, nullptr, dbi.data, dout.data, nullptr, bbatch,
+                                                           k, 2, bws.data, bws.bytes(), stream);
+    });
+  }
+}
+
 // Compare every bit with the signed 64-bit index. Include a partial page,
 // a partial query tile and a second call that reuses the packed keys.
 void panel_index_test(hipStream_t stream, int n, int rows, bool bench) {
@@ -851,6 +1196,9 @@ int main(int argc, char** argv) {
   select_test(479, 1, stream);
   select_mwg_edge_test(stream);
   select_window_merge_stress_test(stream);
+  e4m3_f16_exact_test(stream);
+  panel_index_f16_test(stream, bench);
+  gather_fp8_test(stream, bench);
   index_test(stream);
   panel_index_test(stream, 2115, 19, false);
   panel_index_test(stream, 16384, 256, bench);

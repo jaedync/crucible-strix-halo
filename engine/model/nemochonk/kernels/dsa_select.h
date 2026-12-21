@@ -8,10 +8,13 @@ namespace crucible::nemochonk::kernels {
 
 namespace dsa_detail {
 
-// 8,192 keys keeps 512-query window scores (16 MiB) + packed keys (6 MiB) inside the 32 MiB MALL.
+// 8,192 keys keeps 512-query window scores (16 MiB) + packed Karatsuba keys (6 MiB) inside the 32 MiB MALL.
+// With compact FP16 panels (4 MiB per 16,384 keys), 16,384-key windows halve window merges across long contexts.
 inline constexpr int kStreamWindow = 8192;
+inline constexpr int kStreamWindowF16 = 16384;
 inline constexpr int kStreamMaxQueries = 512;
 static_assert(kRetainedKeys % kStreamWindow == 0 && (kStreamWindow & 63) == 0);
+static_assert(kRetainedKeysF16 % kStreamWindowF16 == 0 && (kStreamWindowF16 & 63) == 0);
 
 // Scratch needed for streaming windowed prefill top-k selection (two ping-pong kept buffers + window scores).
 struct StreamSelectMeta {
