@@ -12,6 +12,7 @@
 #include <limits>
 #include <string>
 #include <tuple>
+#include <unistd.h>
 
 using namespace crucible;
 
@@ -370,6 +371,67 @@ void CheckStartHostMemoryGpuReclaim() {
                                                std::to_string(exact / 1024 / 2 + 1024) + " kB\n");
   assert(without && Fit(full, *without, cache, 4, 262144).step != FitStep::kRequested);
   assert(with && Fit(full, *with, cache, 4, 262144).step == FitStep::kRequested);
+
+  // DRM cap (parity with Rust uma_fit::cap_host / gpu_room): drifted GPUReclaim cannot exceed free GTT+VRAM.
+  namespace fs = std::filesystem;
+  const fs::path drm = fs::temp_directory_path() / ("crucible-drm-cap-test-" + std::to_string(getpid()));
+  fs::remove_all(drm);
+  auto write_file = [](const fs::path& p, const std::string& content) {
+    fs::create_directories(p.parent_path());
+    std::ofstream out(p);
+    out << content;
+  };
+  assert(!ProbeDrmRoomBytes(drm).has_value());  // missing root -> uncapped
+  // Drifted kernel 7.x GPUReclaim on a 123 GiB host where loaded weights hold 88 GiB of a 96 GiB GTT + 512 MiB VRAM.
+  const uint64_t gtt_total = 96ull << 30;
+  const uint64_t gtt_used = 88ull << 30;
+  const uint64_t vram_total = 512ull << 20;
+  write_file(drm / "card0/device/mem_info_gtt_total", std::to_string(gtt_total) + "\n");
+  write_file(drm / "card0/device/mem_info_gtt_used", std::to_string(gtt_used) + "\n");
+  write_file(drm / "card0/device/mem_info_vram_total", std::to_string(vram_total) + "\n");
+  write_file(drm / "card0/device/mem_info_vram_used", "0\n");
+  // Connectors must be ignored even if they had larger numbers.
+  write_file(drm / "card0-DP-1/device/mem_info_gtt_total", std::to_string(512ull << 30) + "\n");
+  write_file(drm / "card0-DP-1/device/mem_info_gtt_used", "0\n");
+  const auto room = ProbeDrmRoomBytes(drm);
+  assert(room && *room == (8ull << 30) + vram_total);
+  const std::string drifted =
+      "MemTotal: 129451432 kB\nMemFree: 1048576 kB\nMemAvailable: 1048576 kB\nCached: 0 kB\n"
+      "GPUActive: 0 kB\nGPUReclaim: 126877696 kB\n";
+  const uint64_t expected_drifted = (1048576ull + 126877696ull) * 1024;
+  assert(StartHostMemoryFromMeminfo(drifted) == expected_drifted);
+  assert(StartHostMemoryFromMeminfoCapped(drifted, room) == *room);
+  assert(StartHostMemoryFromMeminfoCapped(drifted, std::nullopt) == expected_drifted);
+  // Missing vram_used must NOT count vram_total as free.
+  fs::remove(drm / "card0/device/mem_info_vram_used");
+  assert(ProbeDrmRoomBytes(drm) == (8ull << 30));
+  // Missing gtt_used fails GTT closed to 0 free, while readable VRAM counters still contribute VRAM headroom.
+  write_file(drm / "card0/device/mem_info_vram_used", std::to_string(128ull << 20) + "\n");
+  fs::remove(drm / "card0/device/mem_info_gtt_used");
+  assert(ProbeDrmRoomBytes(drm) == vram_total - (128ull << 20));
+  fs::remove(drm / "card0/device/mem_info_vram_used");
+  assert(ProbeDrmRoomBytes(drm) == 0u);
+  // Zero gtt_total and malformed counter text are ignored.
+  write_file(drm / "card2/device/mem_info_gtt_total", "0\n");
+  write_file(drm / "card3/device/mem_info_gtt_total", "unknown\n");
+  write_file(drm / "card4/device/mem_info_gtt_total", "1 2\n");
+  // Multi-digit card10 with larger GTT beats smaller card0.
+  write_file(drm / "card0/device/mem_info_gtt_used", "0\n");
+  write_file(drm / "card10/device/mem_info_gtt_total", std::to_string(112ull << 30) + "\n");
+  write_file(drm / "card10/device/mem_info_gtt_used", std::to_string(100ull << 30) + "\n");
+  assert(ProbeDrmRoomBytes(drm) == (12ull << 30));
+  // 64-bit carry/borrow overflow safety: used > total clamps to 0, and gtt_total + vram_total > UINT64_MAX never wraps.
+  write_file(drm / "card10/device/mem_info_gtt_used", std::to_string(120ull << 30) + "\n");
+  assert(ProbeDrmRoomBytes(drm) == 0u);
+  write_file(drm / "card10/device/mem_info_gtt_total", std::to_string(UINT64_MAX) + "\n");
+  write_file(drm / "card10/device/mem_info_gtt_used", "0\n");
+  write_file(drm / "card10/device/mem_info_vram_total", "100\n");
+  write_file(drm / "card10/device/mem_info_vram_used", "50\n");
+  assert(ProbeDrmRoomBytes(drm) == UINT64_MAX);
+  write_file(drm / "card10/device/mem_info_gtt_used", "100\n");
+  write_file(drm / "card10/device/mem_info_vram_used", "10\n");
+  assert(ProbeDrmRoomBytes(drm) == UINT64_MAX - 10);
+  fs::remove_all(drm);
 }
 
 void CheckFitStreams() {

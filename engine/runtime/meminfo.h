@@ -4,6 +4,8 @@
 #include <algorithm>
 #include <charconv>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
 #include <optional>
 #include <set>
 #include <sstream>
@@ -64,7 +66,8 @@ inline std::optional<uint64_t> MemAvailableLessCmaFromMeminfo(const std::string&
 // optional lines of newer kernels and VMs; they come off the rest too. 0 without a GPUReclaim line, with a pool of 0, or
 // when a line that the rest needs is missing, malformed or twice in the text. A malformed or duplicate GPUReclaim line
 // also gives 0: dropping an optional credit cannot over-report memory. The Rust copy is uma_fit::gpu_reclaim_credit_kb.
-// The device counters cap the sum on the Rust side (cap_host) and by hipMemGetInfo in the session fit.
+// The device counters cap the sum on the Rust side (cap_host) and on the C++ side (ProbeDrmRoomBytes via
+// StartHostMemoryFromMeminfoCapped / AvailableHostMemoryForStart).
 inline uint64_t GpuReclaimCreditFromMeminfo(const std::string& text, uint64_t* total_bytes = nullptr) {
   static constexpr const char* kRestKeys[] = {
       "MemFree:",     "Buffers:", "Cached:",     "SwapCached:", "Slab:",   "AnonPages:",    "KernelStack:",
@@ -93,6 +96,72 @@ inline uint64_t GpuReclaimCreditFromMeminfo(const std::string& text, uint64_t* t
   if (!rest_ok || !seen.count("MemFree:") || !seen.count("Cached:") || !total || *total <= accounted) return 0;
   if (total_bytes) *total_bytes = *total;
   return std::min(gpu_reclaim.value_or(0), *total - accounted);
+}
+
+inline std::optional<uint64_t> ParseDrmCounterBytes(const std::filesystem::path& path) {
+  std::ifstream file(path);
+  if (!file.is_open()) return std::nullopt;
+  std::string token, extra;
+  if (!(file >> token) || (file >> extra) || token.empty()) return std::nullopt;
+  if (!std::all_of(token.begin(), token.end(), [](char c) { return c >= '0' && c <= '9'; })) return std::nullopt;
+  uint64_t value = 0;
+  const auto [end, error] = std::from_chars(token.data(), token.data() + token.size(), value);
+  if (error != std::errc() || end != token.data() + token.size()) return std::nullopt;
+  return value;
+}
+
+// Match Rust uma_fit::gpu_room and HostPressureReader::ProbeDrm: pick the amdgpu card with the largest GTT (never
+// summing cards or matching connectors). A missing gtt_used fails GTT closed to 0 free; VRAM adds capacity only when
+// both vram_total and vram_used are readable. Returns nullopt when no amdgpu DRM card exposes mem_info_gtt_total > 0.
+inline std::optional<uint64_t> ProbeDrmRoomBytes(const std::filesystem::path& drm_root = "/sys/class/drm") {
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  fs::directory_iterator it(drm_root, ec);
+  if (ec) return std::nullopt;
+  std::optional<std::pair<uint64_t, uint64_t>> best;  // (gtt_total, free_bytes)
+  for (const fs::directory_iterator end; it != end; it.increment(ec)) {
+    if (ec) break;
+    const std::string name = it->path().filename().string();
+    if (!name.starts_with("card") || name.size() == 4) continue;
+    if (!std::all_of(name.begin() + 4, name.end(), [](char c) { return c >= '0' && c <= '9'; })) continue;
+    const fs::path dev = it->path() / "device";
+    const auto gtt_total = ParseDrmCounterBytes(dev / "mem_info_gtt_total");
+    if (!gtt_total || *gtt_total == 0) continue;
+    // A missing use reading must not remove a known capacity ceiling.
+    const uint64_t gtt_used = ParseDrmCounterBytes(dev / "mem_info_gtt_used").value_or(*gtt_total);
+    const auto vram_total = ParseDrmCounterBytes(dev / "mem_info_vram_total");
+    const auto vram_used = ParseDrmCounterBytes(dev / "mem_info_vram_used");
+    const uint64_t vt = (vram_total && vram_used) ? *vram_total : 0;
+    const uint64_t vu = (vram_total && vram_used) ? *vram_used : 0;
+    const uint64_t cap_lo = *gtt_total + vt;
+    const uint64_t cap_hi = cap_lo < *gtt_total ? 1u : 0u;
+    const uint64_t used_lo = gtt_used + vu;
+    const uint64_t used_hi = used_lo < gtt_used ? 1u : 0u;
+    uint64_t free_bytes = 0;
+    if (cap_hi > used_hi || (cap_hi == used_hi && cap_lo > used_lo)) {
+      const uint64_t borrow = cap_lo < used_lo ? 1u : 0u;
+      const uint64_t diff_hi = cap_hi - used_hi - borrow;
+      const uint64_t diff_lo = cap_lo - used_lo;
+      free_bytes = diff_hi > 0 ? UINT64_MAX : diff_lo;
+    }
+    const std::pair<uint64_t, uint64_t> cand{*gtt_total, free_bytes};
+    if (!best || cand > *best) best = cand;
+  }
+  return best ? std::optional<uint64_t>(best->second) : std::nullopt;
+}
+
+// Start-time host memory from /proc/meminfo (MemAvailable less CmaFree plus bounded GPUReclaim credit, capped to
+// MemTotal), optionally capped by DRM GTT+VRAM headroom so drifted GPUReclaim counters cannot over-admit past free GPU
+// memory when weights or another GPU process already occupy the pool.
+inline std::optional<uint64_t> StartHostMemoryFromMeminfoCapped(
+    const std::string& text,
+    std::optional<uint64_t> drm_room = std::nullopt) {
+  const auto base = MemAvailableLessCmaFromMeminfo(text);
+  if (!base) return std::nullopt;
+  uint64_t total = 0;
+  const uint64_t credit = GpuReclaimCreditFromMeminfo(text, &total);
+  const uint64_t avail = credit == 0 ? *base : std::min(SaturatedSum(*base, credit), std::max(total, *base));
+  return drm_room ? std::min(avail, *drm_room) : avail;
 }
 
 }  // namespace crucible

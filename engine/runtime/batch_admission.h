@@ -37,12 +37,7 @@ inline std::optional<uint64_t> HostMemoryFromMeminfo(const std::string& text) {
 // The host memory that a start fit reads: HostMemoryFromMeminfo plus the credit above, never above MemTotal, and never
 // below the base. The credit leaves the value as it is when it is 0.
 inline std::optional<uint64_t> StartHostMemoryFromMeminfo(const std::string& text) {
-  const auto base = HostMemoryFromMeminfo(text);
-  if (!base) return std::nullopt;
-  uint64_t total = 0;
-  const uint64_t credit = GpuReclaimCreditFromMeminfo(text, &total);
-  if (credit == 0) return base;
-  return std::min(SaturatedSum(*base, credit), std::max(total, *base));
+  return StartHostMemoryFromMeminfoCapped(text, std::nullopt);
 }
 
 inline std::optional<uint64_t> AvailableHostMemory() {
@@ -52,12 +47,12 @@ inline std::optional<uint64_t> AvailableHostMemory() {
   return HostMemoryFromMeminfo(text.str());
 }
 
-// The same for a start fit: with the credit of the GPU page pool.
+// The same for a start fit: with the credit of the GPU page pool, capped by DRM GTT+VRAM headroom when readable.
 inline std::optional<uint64_t> AvailableHostMemoryForStart() {
   std::ifstream file("/proc/meminfo");
   std::ostringstream text;
   text << file.rdbuf();
-  return StartHostMemoryFromMeminfo(text.str());
+  return StartHostMemoryFromMeminfoCapped(text.str(), ProbeDrmRoomBytes());
 }
 
 // The reserve that start-time admission keeps free ("Memory before start"). The OS holds 8 GiB;

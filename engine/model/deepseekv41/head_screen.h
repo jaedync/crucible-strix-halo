@@ -377,19 +377,12 @@ __global__ void __launch_bounds__(256) RescoreKernel(const uint32_t* __restrict_
 
 // The model does not include runtime/batch_admission.h; it reads the same host guard here. Non-movable GTT allocations
 // cannot use free CMA pages. Unknown availability disables the screen. This is a start-time read, so it credits the
-// amdgpu page pool of freed GPU buffers (GPUReclaim) as StartHostMemoryFromMeminfo does.
+// amdgpu page pool of freed GPU buffers (GPUReclaim) and caps by DRM GTT+VRAM headroom as AvailableHostMemoryForStart does.
 inline size_t HostFreeBytes() {
   std::ifstream file("/proc/meminfo");
   std::ostringstream all;
   all << file.rdbuf();
-  const std::string text = all.str();
-  const std::optional<uint64_t> available = crucible::MemAvailableLessCmaFromMeminfo(text);
-  if (!available) return 0;
-  const size_t base = size_t(*available);
-  uint64_t total = 0;
-  const uint64_t credit = crucible::GpuReclaimCreditFromMeminfo(text, &total);
-  if (credit == 0) return base;
-  return size_t(std::min<uint64_t>(crucible::SaturatedSum(base, credit), std::max<uint64_t>(total, base)));
+  return size_t(crucible::StartHostMemoryFromMeminfoCapped(all.str(), crucible::ProbeDrmRoomBytes()).value_or(0));
 }
 
 }  // namespace head_screen

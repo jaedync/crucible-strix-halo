@@ -482,6 +482,7 @@ engine/exl3/head_screen_tu.hip	engine/exl3/head_screen_tu.hip	exl3	Standalone gf
 engine/model/flashnext/prefill_wide.h	engine/model/flashnext/prefill_wide.h	model/flashnext	Startup walk of wide K7/K8 group fuseability for ChoosePrefillRows.	New file (issue #102): ratchet R1 keeps layer walks out of engine/runtime/.
 engine/runtime/qsa_kv_slab.h	engine/runtime/qsa_kv_slab.h	runtime	HIP dynamic paged QSA KV segment slab, active-page relocation kernel, and spill serialization kernel.	Phase 3A Qwen4 unified KV pool.
 engine/runtime/paged_snapshot_io.h	engine/runtime/paged_snapshot_io.h	runtime	64-token paged KV scatter/gather helpers bridging ConversationStateIO and QsaUnifiedKvController for native PD.	Tests: tests/pd_native_test.cpp.
+engine/runtime/meminfo.h	engine/runtime/meminfo.h	runtime	Start-time /proc/meminfo and DRM headroom readers shared by runtime admission and DeepSeek-V4.1 head screen. A leaf: standard library only.	Tests: tests/batch_admission_test.cpp.
 engine/model/nemochonk/schema.h	engine/model/nemochonk/schema.h	model/nemochonk	Checkpoint tensor names, types and dimensions.	Tests: tests/nemochonk/.
 engine/model/nemochonk/ablation.h	engine/model/nemochonk/ablation.h	model/nemochonk	Opt-in runtime abliteration sidecar parsing, pinning and reference projection.	Tests: tests/nemochonk/.
 engine/model/nemochonk/draft_loader.h	engine/model/nemochonk/draft_loader.h	model/nemochonk	Optional BF16 MTP draft overlay loader and SHA-256 validator.	Tests: tests/nemochonk/test_loader.cc.
