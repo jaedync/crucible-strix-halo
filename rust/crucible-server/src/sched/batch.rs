@@ -127,8 +127,14 @@ pub struct LiveRequest {
     resumed_cached: i64,
     pub paused_since: Option<f64>,
     pub admitted_at: f64,
-    /// Seconds of own prefill progress or non-prefill commands since admission (excluded from starvation aging).
+    /// Initial uncached prefill rows (tokens + encoder rows) captured on opened.
+    pub initial_prefill_rows: Option<i64>,
+    /// Seconds of own prefill progress or non-exclusive commands since admission (excluded from starvation aging).
     pub prefill_credit_s: f64,
+    /// Monotonic time of this entry's most recent own prefill chunk.
+    pub last_prefill_at: Option<f64>,
+    /// Seconds of non-exclusive engine commands since last_prefill_at.
+    pub credit_since_prefill_s: f64,
     pub prefilled: i64,
     pub(super) prefix_cut: usize,
     pub slot_context: i64,
@@ -167,7 +173,10 @@ impl LiveRequest {
             resumed_cached: 0,
             paused_since: None,
             admitted_at: 0.0,
+            initial_prefill_rows: None,
             prefill_credit_s: 0.0,
+            last_prefill_at: None,
+            credit_since_prefill_s: 0.0,
             prefilled: 0,
             prefix_cut: 0,
             slot_context: 0,
@@ -1034,6 +1043,12 @@ impl Batch {
                             entry.vision_slices = slices;
                         }
                     }
+                    let enc = if entry.vision_slices > 0 {
+                        encoder_rows(entry.vision_slices, self.encoder_slice_seconds, self.prefill_rate)
+                    } else {
+                        0
+                    };
+                    entry.initial_prefill_rows = Some((entry.effective_prompt_len() - entry.prefilled).max(0) + enc);
                 }
                 "token" => {
                     entry.ready = true;
@@ -1200,17 +1215,24 @@ impl Batch {
         self.run_command(payload, rows, None)
     }
 
-    fn credit_pending_prefills(&mut self, op: &str, selected: &[u64], elapsed: f64) {
-        if !(elapsed.is_finite() && elapsed > 0.0) {
-            return;
-        }
+    fn credit_pending_prefills(&mut self, op: &str, selected: &[u64], elapsed: f64, now: f64, rejected: bool) {
         let is_prefill = op == "prefill" || op == "prefill_batch";
+        // Successful opens run synchronous KV/state restore for another request, so they do not credit waiting peers.
+        let exclusive = is_prefill || (op == "open" && !rejected);
+        let credit = if elapsed.is_finite() && elapsed > 0.0 { elapsed } else { 0.0 };
         for (id, entry) in self.active.iter_mut() {
             if entry.ready || entry.job.is_cancelled() {
                 continue;
             }
-            if !is_prefill || selected.contains(id) {
-                entry.prefill_credit_s += elapsed;
+            if is_prefill && selected.contains(id) {
+                entry.prefill_credit_s += credit;
+                entry.last_prefill_at = Some(now);
+                entry.credit_since_prefill_s = 0.0;
+            } else if !exclusive || selected.contains(id) {
+                entry.prefill_credit_s += credit;
+                if entry.last_prefill_at.is_some() {
+                    entry.credit_since_prefill_s += credit;
+                }
             }
         }
     }
@@ -1233,7 +1255,8 @@ impl Batch {
                 as_id(payload.get("request_id")).into_iter().collect()
             };
             let (start, end) = stub(&payload, rows);
-            self.credit_pending_prefills(&op, &selected, (end - start).max(0.0));
+            let now = self.mono();
+            self.credit_pending_prefills(&op, &selected, (end - start).max(0.0), now, false);
             return Ok((start, end));
         }
         let payload = Value::Dict(payload);
@@ -1482,8 +1505,9 @@ impl Batch {
                 return Err(SchedError::Protocol(fatal));
             }
             self.trace(start, end, op, sorted(selected.iter().copied()), rows, engine_s);
-            let cmd_elapsed = (self.mono() - in_flight_now).max(0.0);
-            self.credit_pending_prefills(op, &selected, cmd_elapsed);
+            let mono_now = self.mono();
+            let cmd_elapsed = (mono_now - in_flight_now).max(0.0);
+            self.credit_pending_prefills(op, &selected, cmd_elapsed, mono_now, true);
             let id = request_id.ok_or_else(|| key_error("batch_backend.py: payload request_id"))?;
             let error = rejection.get("error").and_then(Value::as_str);
             if op == "open" && constraint::pending(error) {
@@ -1574,7 +1598,8 @@ impl Batch {
             }
         }
         self.publish(events, &finished, &dead)?;
-        self.credit_pending_prefills(op, &selected, (self.mono() - in_flight_now).max(0.0));
+        let mono_now = self.mono();
+        self.credit_pending_prefills(op, &selected, (mono_now - in_flight_now).max(0.0), mono_now, false);
         self.decode_lines(&stepped, &finished, &dead);
         Ok((start, end))
     }
@@ -2502,14 +2527,17 @@ impl Batch {
         self.active
             .iter()
             .filter(|(_, entry)| !entry.ready && !entry.job.is_cancelled())
-            .map(|(id, entry)| PendingPrefill {
-                credit_s: entry.prefill_credit_s,
-                continuation: entry.job.after.is_some() || entry.already_emitted > 0,
-                ..PendingPrefill::new(
-                    *id,
-                    entry.effective_prompt_len() - entry.prefilled + self.encoder_rows_of(entry),
-                    entry.admitted_at,
-                )
+            .map(|(id, entry)| {
+                let rem = entry.effective_prompt_len() - entry.prefilled + self.encoder_rows_of(entry);
+                let init = entry.initial_prefill_rows.map_or(rem, |v| v.max(rem));
+                PendingPrefill {
+                    initial_remaining: init,
+                    credit_s: entry.prefill_credit_s,
+                    last_progress_at: entry.last_prefill_at,
+                    progress_credit_s: entry.credit_since_prefill_s,
+                    continuation: entry.job.after.is_some() || entry.already_emitted > 0,
+                    ..PendingPrefill::new(*id, rem, entry.admitted_at)
+                }
             })
             .collect()
     }
