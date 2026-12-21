@@ -519,6 +519,7 @@ engine/ffi/nemochonk_serve.cc	engine/ffi/nemochonk_serve.cc	ffi	Single-stream ba
 engine/model/nemochonk/kernels/README.md	engine/model/nemochonk/kernels/README.md	model/nemochonk/kernels	Module charter for NemoChonk Wave32 HIP kernels.	
 engine/model/nemochonk/kernels/decode.h	engine/model/nemochonk/kernels/decode.h	model/nemochonk/kernels	Wave32 R=1..4 dense and MXFP4 routed decode kernels.	Tests: tests/nemochonk/kernel_linear.hip.
 engine/model/nemochonk/kernels/dsa.h	engine/model/nemochonk/kernels/dsa.h	model/nemochonk/kernels	FP8 Lightning indexer and split-K sparse MQA kernels.	Tests: tests/nemochonk/kernel_dsa.hip.
+engine/model/nemochonk/kernels/dsa_select.h	engine/model/nemochonk/kernels/dsa_select.h	model/nemochonk/kernels	Streaming windowed prefill and multi-workgroup decode exact top-k selection for NemoChonk DSA.	Tests: tests/nemochonk/kernel_dsa.hip.
 engine/model/nemochonk/kernels/formats.h	engine/model/nemochonk/kernels/formats.h	model/nemochonk/kernels	MXFP4 E2M1, MXFP8 E4M3, and UE8M0 conversion helpers.	Tests: tests/nemochonk/kernel_formats.cc.
 engine/model/nemochonk/kernels/g32.h	engine/model/nemochonk/kernels/g32.h	model/nemochonk/kernels	Mixed projection packing, Wave32 verification and tiled BF16 WMMA.	Tests: tests/nemochonk/kernel_g64.hip.
 engine/model/nemochonk/kernels/g64.h	engine/model/nemochonk/kernels/g64.h	model/nemochonk/kernels	Symmetric Q8 and Q4 pack, Wave32 decode and BF16 WMMA projection.	Tests: tests/nemochonk/kernel_g64.hip.

@@ -798,13 +798,18 @@ class Cache {
     using namespace k::dsa_detail;
     const bool panel = !exact && (prefill || m > kLookupRows);
     const int splits = panel ? 2 : AttentionScratch::kSplits;
-    // Beyond the decoded prefix, swap scratch roles. Scores can use the entire idle projection
-    // buffer. A single window fits in the old score space and expires before MQA writes partials.
-    // A pass straddling the boundary still needs its decoded rows, so keep the original layout.
+    // Beyond the decoded prefix, swap scratch roles. Streaming windowed selection keeps a 16 MiB
+    // window score tile + running top-k inside scratch (32 MiB total <= 99 MiB) across 512 queries
+    // so packed keys and scores stay MALL-resident without materializing [queries][context].
     const bool wide = pos >= kPanelLimit && k::dsa_use_windowed_panel_scores(panel, draft, scratch != nullptr, context, m);
-    constexpr int capacity = size_t(k::kGdpInput) * kWidth * sizeof(uint16_t) / sizeof(float);
-    const int limit = std::min((wide ? capacity : AttentionScratch::kScoreCount) / context, 8 * AttentionScratch::kSplits / splits);
-    auto* scores = wide ? reinterpret_cast<float*>(scratch) : a->scores;
+    constexpr size_t kScratchBytes = size_t(k::kGdpInput) * kWidth * sizeof(uint16_t);
+    constexpr int kStreamBatch = k::dsa_detail::kStreamMaxQueries;
+    constexpr int kStreamWin = k::dsa_detail::kStreamWindow;
+    static_assert(k::dsa_detail::dsa_stream_select_bytes(kStreamBatch, k::kDsaTopK, kStreamWin) <= kScratchBytes);
+    static_assert(k::dsa_panel_scratch_panels(kNemoContext, kStreamBatch, kStreamWin) * sizeof(IndexPanel) <=
+                  sizeof(a->scores));
+    const int mqa_limit = 8 * AttentionScratch::kSplits / splits;
+    const int limit = std::min(AttentionScratch::kScoreCount / context, mqa_limit);
     // Split on absolute positions, not pass size. Appending to a restored
     // prefix must use the same reduction as prefilling it in one pass.
     const int first = panel && !draft ? std::max(0, kPanelStart - pos) : m;
@@ -816,6 +821,24 @@ class Cache {
     }
     bool packed_keys = false;
     for (int r = 0; r < m;) {
+      if (wide && m - r >= k::dsa_detail::kPanelMinQueries) {
+        const int q_batch = std::min(kStreamBatch, m - r);
+        k::DsaBatch score_batch{q_batch, context, pos + r, dev_page_ids_, dev_kv_segs_, dev_idx_segs_};
+        auto* packed = reinterpret_cast<IndexPanel*>(a->scores);
+        int* selected_ids = nullptr;
+        HIP_OK(k::launch_dsa_panel_select(a->queries + r, pages_, score_batch, count, packed, !packed_keys,
+                                          scratch, kScratchBytes, &selected_ids, nullptr, kStreamWin, a->retained));
+        packed_keys = true;
+        for (int sub = 0; sub < q_batch; sub += mqa_limit) {
+          const int sub_q = std::min(mqa_limit, q_batch - sub);
+          k::DsaBatch sub_batch{sub_q, context, pos + r + sub, dev_page_ids_, dev_kv_segs_, dev_idx_segs_};
+          HIP_OK((k::launch_dsa_mqa<true, k::DsaKvRow>(
+              q + (r + sub) * 4096, static_cast<const k::DsaKvRow*>(kv_), selected_ids + size_t(sub) * count,
+              out + (r + sub) * 4096, nullptr, sub_batch, count, splits, a->partials, sizeof(a->partials), nullptr)));
+        }
+        r += q_batch;
+        continue;
+      }
       const bool tiled = r >= first && r < end;
       const int boundary = tiled ? end : r < first ? std::min(m, first) : m;
       k::DsaBatch batch{std::min(limit, boundary - r), context, pos + r, dev_page_ids_, dev_kv_segs_, dev_idx_segs_};
@@ -827,7 +850,8 @@ class Cache {
           if (draft) HIP_OK((k::launch_dsa_index_scores<6, true>(a->queries, pages_, a->scores, batch, nullptr)));
           else HIP_OK((k::launch_dsa_index_scores<6, false>(a->queries, pages_, a->scores, batch, nullptr)));
           MaskSiblings<<<m, 32>>>(a->scores, context, pos, fork);
-          HIP_OK(k::launch_dsa_select(a->scores, a->ids, batch, count, nullptr));
+          HIP_OK(k::launch_dsa_select_fast(a->scores, a->ids, batch, batch.queries, count,
+                                           a->retained, sizeof(a->retained), nullptr));
         }
       } else if (context <= k::kDsaTopK) {
         ConsecutiveIds<<<dim3((count + 255) / 256, batch.queries), 256>>>(a->ids, count);
@@ -837,22 +861,24 @@ class Cache {
             k::dsa_use_windowed_panel_scores(panel, draft, scratch != nullptr, context, batch.queries);
         if (single_panel || window_panel) {
           constexpr size_t panels = k::dsa_panel_scratch_panels(kPanelLimit, kChunk);
-          static_assert(kPanelLimit * sizeof(Decoded) + panels * sizeof(IndexPanel) <=
-                        size_t(k::kGdpInput) * kWidth * sizeof(uint16_t));
+          static_assert(kPanelLimit * sizeof(Decoded) + panels * sizeof(IndexPanel) <= kScratchBytes);
           constexpr size_t window = k::dsa_panel_scratch_panels(kNemoContext, kChunk, kPanelWindow);
           static_assert(window <= panels && window * sizeof(IndexPanel) <= sizeof(a->scores));
           static_assert(alignof(AttentionScratch) >= alignof(IndexPanel));
-          auto* packed = wide ? reinterpret_cast<IndexPanel*>(a->scores)
-                              : reinterpret_cast<IndexPanel*>(decoded + kPanelLimit);
-          HIP_OK(k::launch_dsa_panel_scores(a->queries + r, pages_, scores, batch, packed,
+          auto* packed = reinterpret_cast<IndexPanel*>(decoded + kPanelLimit);
+          HIP_OK(k::launch_dsa_panel_scores(a->queries + r, pages_, a->scores, batch, packed,
                                             !packed_keys, nullptr, window_panel ? kPanelWindow : 0,
                                             window_panel ? a->retained : nullptr));
           packed_keys = true;
+          HIP_OK(k::launch_dsa_select(a->scores, a->ids, batch, count, nullptr));
         } else {
-          if (draft) HIP_OK((k::launch_dsa_index_scores<6, true>(a->queries + r, pages_, scores, batch, nullptr)));
-          else HIP_OK((k::launch_dsa_index_scores<6, false>(a->queries + r, pages_, scores, batch, nullptr)));
+          if (draft) HIP_OK((k::launch_dsa_index_scores<6, true>(a->queries + r, pages_, a->scores, batch, nullptr)));
+          else HIP_OK((k::launch_dsa_index_scores<6, false>(a->queries + r, pages_, a->scores, batch, nullptr)));
+          void* mwg_scratch = !panel ? static_cast<void*>(a->retained) : (wide ? scratch : nullptr);
+          const size_t mwg_bytes = !panel ? sizeof(a->retained) : (wide ? kScratchBytes : 0);
+          HIP_OK(k::launch_dsa_select_fast(a->scores, a->ids, batch, batch.queries, count,
+                                           mwg_scratch, mwg_bytes, nullptr));
         }
-        HIP_OK(k::launch_dsa_select(scores, a->ids, batch, count, nullptr));
       }
       auto attend = [&]<bool Prefill = false, class Row>() {
         HIP_OK((k::launch_dsa_mqa<Prefill, Row>(q + r * 4096, static_cast<const Row*>(kv_), a->ids, out + r * 4096, nullptr, batch, count, splits,

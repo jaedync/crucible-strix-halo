@@ -753,10 +753,12 @@ static __global__ void PackIndexPanels(const DsaIndexQuery* query, const DsaInde
   for (int d = 0; d < 6; ++d) panel.data[j][d][i] = __builtin_bit_cast(I32x4, terms[d]);
 }
 
+template <bool WindowLocal = false>
 static __global__ void __launch_bounds__(256)
     PanelIndexScores(const DsaIndexQuery* __restrict__ query,
                      const IndexPanel* __restrict__ keys, const IndexPanel* __restrict__ queries,
-                     float* __restrict__ scores, DsaBatch batch, int key_start, int key_end) {
+                     float* __restrict__ scores, DsaBatch batch, int key_start, int key_end,
+                     int score_stride = 0) {
   const int tile = blockIdx.y * 8 + threadIdx.x / 32, lane = threadIdx.x % 16;
   if (tile * 16 >= key_end - key_start) return;
   const int p = key_start + tile * 16 + lane, first = blockIdx.x * kQueryTiles;
@@ -794,7 +796,9 @@ static __global__ void __launch_bounds__(256)
         score += fmaxf(0.0f, index_dot(full)) * query[r].weight[h];
       }
       score *= page_scale;
-      scores[size_t(r) * batch.context + p] = p < batch.visible(r) ? score : -inf;
+      const int col = WindowLocal ? (p - key_start) : p;
+      const int stride = WindowLocal ? score_stride : batch.context;
+      scores[size_t(r) * stride + col] = p < batch.visible(r) ? score : -inf;
     }
   }
 }
@@ -1073,3 +1077,78 @@ inline hipError_t launch_dsa_mqa(const float* query, const Row* cache, const int
 #endif
 
 }  // namespace crucible::nemochonk::kernels
+
+#include "dsa_select.h"
+
+#if defined(__HIPCC__) || defined(__HIP__)
+namespace crucible::nemochonk::kernels {
+
+// Streaming windowed panel scoring + exact top-k selection without a full-context score buffer.
+// Writes final ascending global IDs into *out_ids (inside select_scratch, disjoint from panels/retained).
+inline hipError_t launch_dsa_panel_select(const DsaIndexQuery* query, const DsaIndexPage* pages,
+                                          DsaBatch batch, int k, dsa_detail::IndexPanel* panels,
+                                          bool pack_keys, void* select_scratch, size_t select_scratch_bytes,
+                                          int** out_ids, hipStream_t stream,
+                                          int key_window = dsa_detail::kStreamWindow,
+                                          dsa_detail::IndexPanel* retained = nullptr) {
+  if (!batch.valid() || k <= 0 || k > kDsaTopK) return hipErrorInvalidValue;
+  if (key_window <= 0 || (key_window & 15)) return hipErrorInvalidValue;
+  if (!out_ids) return hipErrorInvalidValue;
+  if (!batch.queries || !batch.context) {
+    *out_ids = nullptr;
+    return hipSuccess;
+  }
+  if (!query || (!pages && !batch.idx_segs) || !panels || !select_scratch) return hipErrorInvalidValue;
+  const int width = key_window < batch.context ? key_window : batch.context;
+  if (!pack_keys && !retained && width < batch.context) return hipErrorInvalidValue;
+  const size_t need_bytes = dsa_detail::dsa_stream_select_bytes(batch.queries, k, width);
+  if (select_scratch_bytes < need_bytes) return hipErrorInvalidValue;
+
+  auto* win_scores = static_cast<float*>(select_scratch);
+  const size_t scores_floats = size_t(batch.queries) * size_t(width);
+  auto* kept_keys = reinterpret_cast<uint32_t*>(win_scores + scores_floats);
+  const size_t kept_count = 2 * size_t(batch.queries) * size_t(k);
+  auto* kept_ids = reinterpret_cast<int*>(kept_keys + kept_count);
+  auto* meta = reinterpret_cast<dsa_detail::StreamSelectMeta*>(kept_ids + kept_count);
+  *out_ids = kept_ids;
+
+  const int max_visible = batch.visible(batch.queries - 1);
+  const int scan_end = max_visible < batch.context ? max_visible : batch.context;
+  if (scan_end <= 0) {
+    dsa_detail::select_window_merge<<<batch.queries, 256, 0, stream>>>(
+        win_scores, width, 0, 0, true, batch, k, kept_keys, kept_ids, meta);
+    return hipGetLastError();
+  }
+
+  const int queries = (batch.queries + 3) / 4;
+  auto* packed_queries = panels + (width + 15) / 16;
+  constexpr int tiles = dsa_detail::kQueryTiles;
+  for (int start = 0; start < scan_end; start += width) {
+    const int end = std::min(start + width, scan_end);
+    const bool last_window = (end >= scan_end);
+    const int keys = (end - start + 15) / 16;
+    const bool keep = retained && dsa_detail::retain_window(end);
+    auto* packed_keys = keep ? retained + start / 16 : panels;
+    const int count = dsa_detail::pack_window(pack_keys, retained != nullptr, end) ? keys : 0;
+    const int blocks = count + (start ? 0 : queries);
+    if (blocks) {
+      dsa_detail::PackIndexPanels<<<blocks, 128, 0, stream>>>(
+          query, pages, packed_keys, packed_queries, batch, count, start, end);
+      const auto status = hipGetLastError();
+      if (status != hipSuccess) return status;
+    }
+    const dim3 grid((queries + tiles - 1) / tiles, (keys + 7) / 8);
+    dsa_detail::PanelIndexScores<true><<<grid, 256, 0, stream>>>(
+        query, packed_keys, packed_queries, win_scores, batch, start, end, width);
+    auto status = hipGetLastError();
+    if (status != hipSuccess) return status;
+    dsa_detail::select_window_merge<<<batch.queries, 256, 0, stream>>>(
+        win_scores, width, start, end, last_window, batch, k, kept_keys, kept_ids, meta);
+    status = hipGetLastError();
+    if (status != hipSuccess) return status;
+  }
+  return hipSuccess;
+}
+
+}  // namespace crucible::nemochonk::kernels
+#endif

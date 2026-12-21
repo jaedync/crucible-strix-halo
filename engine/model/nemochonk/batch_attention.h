@@ -84,7 +84,7 @@ inline void AttendBatch(const AttentionMap& map, AttentionScratch* a, const floa
       AttentionView view{rows+i,map.context};
       if (sparse) {
         index_scores<6, AttentionView, kDraft><<<dim3((map.context+63)/64,n),128>>>(a->queries+i,nullptr,a->scores,view);
-        select_ids<<<n,256>>>(a->scores,a->ids,view,count);
+        HIP_OK(k::launch_dsa_select_fast(a->scores,a->ids,view,n,count,a->retained,sizeof(a->retained),nullptr));
       }
       mqa<Row,false><<<dim3(splits,n),512>>>(q+i*4096,nullptr,sparse ? a->ids : nullptr,
           out+i*4096,nullptr,view,count,splits,partials);
