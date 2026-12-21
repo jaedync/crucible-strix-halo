@@ -198,7 +198,7 @@ struct Phases {
     if (!think_moe_top_k && think_moe_alpha_norm) return "think_moe_alpha_norm requires think_moe_top_k";
     if (think_moe_start < -1) return "think_moe_start must be nonnegative";
     if (think_moe_start >= 0 && !think_moe_top_k) return "think_moe_start requires think_moe_top_k";
-    if (think_moe_end > 0 && think_moe_start > think_moe_end) return "think_moe_start exceeds think_moe_end";
+    if (think_moe_end >= 0 && think_moe_start > think_moe_end) return "think_moe_start exceeds think_moe_end";
     if (think_moe_end < -1 || (think_moe_end >= 0 && (!think_moe_top_k || in_thinking)))
       return "think_moe_end requires a routed continuation";
     return {};

@@ -651,6 +651,7 @@ void Rejections() {
        R"("ids":[1],"think_moe_start":0)", R"("ids":[1],"think_moe_top_k":14,"think_moe_start":-1)",
        R"("ids":[1],"think_moe_top_k":14,"think_moe_start":1.5)", R"("ids":[1],"think_moe_top_k":14,"think_moe_start":2)",
        R"("ids":[1,2],"think_moe_top_k":14,"think_moe_start":2,"think_moe_end":1)",
+       R"("ids":[1,2],"think_moe_top_k":14,"think_moe_start":1,"think_moe_end":0)",
        R"("ids":[1],"think_moe_top_k":0)", R"("ids":[1],"think_moe_top_k":33)",
        R"("ids":[1],"think_moe_alpha_norm":false)", R"("ids":[1],"think_moe_alpha_norm":1)",
        R"("ids":[1],"think_moe_top_k":8,"think_moe_end":2)", R"("ids":[1],"think_moe_top_k":8,"in_thinking":1)",

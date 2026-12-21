@@ -619,7 +619,8 @@ For single-token tool delimiters, the server sends `tool_start_id` and `tool_end
 
 Qwen4 MoE, Flash-Next, GLM, Inkling, DeepSeek-V4.1 and Mistral 5 Nano accept `think_moe_top_k`.
 The minimum is 1. The maximum is the model limit or 32, whichever is lower.
-With `enable_thinking: true`, the requested count applies to the prompt and reasoning.
+With `enable_thinking: true`, Mistral 5 Nano keeps prompt prefill at native width (`10`), shares native prompt prefixes across reasoning widths, and applies `think_moe_top_k` only to generated and resumed reasoning tokens.
+The other listed families apply the requested count to the prompt and reasoning.
 The engine uses the native count for the reasoning close and subsequent tokens.
 With reasoning off, the engine uses the native count from the first prompt token.
 The GLM-5.3-Flash chat template opens `<think>` even with `enable_thinking: false`.
@@ -627,6 +628,7 @@ With `think_moe_alpha_norm: true`, the router divides by the sum for the native 
 This option requires `think_moe_top_k`. Dense models return HTTP 400 for a routing override.
 
 The batch-v1 ready event reports `output_sampling`, `tool_sampling` and `think_moe_top_k_max`.
+Mistral 5 Nano also reports `think_moe_start: 1` and accepts `think_moe_start` on routed continuations and resumes to mark the start of replayed reasoning tokens after the native prompt prefix.
 The server resolves delimiter IDs from the tokenizer. The worker accepts `think_end_id`, `tool_start_id` and `tool_end_id`.
 The `think_moe_end` prefix length excludes the closing token. The worker uses this boundary to replay a routed prompt.
 Continuation jobs can start inside a tool call with `in_tool_call: 1`.
