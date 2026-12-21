@@ -150,10 +150,12 @@ __global__ void ExpandTile(LowPrefill<Bits> source, uint16_t* dst, int k) {
 // A wave computes 64 x 64 outputs. Adjacent blocks share weights across
 // 512 rows. Issue the next global reads before WMMA on the current LDS
 // stage. The final, unused prefetch falls outside each buffer descriptor.
-template <int Rows, bool Round, bool Compact=false, bool Partial=false, class Output>
+// Split writes a stacked attention projection to separate Q, K and V rows.
+template <int Rows, bool Round, bool Compact=false, bool Partial=false, bool Split=false, class Output>
 __global__ void __launch_bounds__(Rows)
     TileProduct(const uint16_t* __restrict__ x, const uint16_t* __restrict__ w, Output* __restrict__ y, int n,
-                int k, const uint16_t* activation = nullptr, int rows = 0) {
+                int k, const uint16_t* activation = nullptr, int rows = 0, float* key = nullptr,
+                float* value = nullptr) {
   using namespace linear;
   static_assert(Rows == 128 || Rows == 256);
   constexpr int group = 512 / Rows;
@@ -226,6 +228,13 @@ __global__ void __launch_bounds__(Rows)
       }
     }
   } else {
+    float* dst = y + cx * 128;
+    int pitch = n;
+    if constexpr (Split) {
+      constexpr int query = 4096 / 128, narrow = 256 / 128;
+      pitch = cx < query ? 4096 : 256;
+      if (cx >= query) dst = (cx < query + narrow ? key : value) + (cx - query) % narrow * 128;
+    }
 #pragma unroll
     for (int i = 0; i < 32; ++i) {
       const int r = ry * Rows + r0 + 2 * i + (lane >> 4);
@@ -233,7 +242,7 @@ __global__ void __launch_bounds__(Rows)
 #pragma unroll
       for (int h = 0; h < 4; ++h) {
         const float v = acc[i / 8][h][i % 8];
-        y[r * n + cx * 128 + c0 + h * 16] = Round ? format::Expand(format::Bfloat(v)) : v;
+        dst[r * pitch + c0 + h * 16] = Round ? format::Expand(format::Bfloat(v)) : v;
       }
     }
   }
@@ -373,24 +382,9 @@ inline hipError_t MultiplyGdp(Matrix a, const uint16_t* x, Output* y, int rows) 
   return hipGetLastError();
 }
 
-// GDP uses the rounded projection only. Keep those BF16 bits through the
-// scan, including when the weight expansion spans several prompt panels.
-inline hipError_t ProjectGdpTiles(Matrix a, const uint16_t* packed, uint16_t* y, int rows,
-                                  uint16_t* tile, bool direct) {
-  if (a.bits != 4 || a.n != 18432 || a.k != 3072 || rows <= 0) return hipErrorInvalidValue;
-  if (direct) return MultiplyGdp(a, packed, y, rows);
-  ExpandTile<4><<<a.n * a.k / 4096, 256>>>({a}, tile, a.k);
-  const auto status = hipGetLastError();
-  if (status != hipSuccess) return status;
-  return MultiplyTiles<256, true, true>(packed, tile, y, a.n, a.k, rows);
-}
-
-template <bool Round>
-inline hipError_t ProjectTiles(Matrix a, const uint16_t* packed, float* y, int rows, uint16_t* tile) {
-  // Longer batches amortize the separate expansion across more blocks.
-  if (rows <= 0 || a.n <= 0 || a.n % 128 || a.bits < 4 || a.bits > 6) return hipErrorInvalidValue;
-  if (Round && rows <= 2048 && a.bits == 4 && a.n == 18432 && a.k == 3072)
-    return MultiplyGdp(a, packed, y, rows);
+// Expand a low-bit matrix once for all rows of a prompt pass.
+inline hipError_t Expand(Matrix a, uint16_t* tile) {
+  if (a.n <= 0 || a.n % 128 || a.bits < 4 || a.bits > 6) return hipErrorInvalidValue;
   const int grid = a.n * a.k / 4096;
   if (a.bits == 4)
     ExpandTile<4><<<grid, 256>>>({a}, tile, a.k);
@@ -398,12 +392,50 @@ inline hipError_t ProjectTiles(Matrix a, const uint16_t* packed, float* y, int r
     ExpandTile<5><<<grid, 256>>>({a}, tile, a.k);
   else
     ExpandTile<6><<<grid, 256>>>({a}, tile, a.k);
-  auto status = hipGetLastError();
+  return hipGetLastError();
+}
+
+// GDP uses the rounded projection only. Keep those BF16 bits through the
+// scan, including when the weight expansion spans several prompt panels.
+inline hipError_t ProjectGdpTiles(Matrix a, const uint16_t* packed, uint16_t* y, int rows,
+                                  uint16_t* tile, bool direct) {
+  if (a.bits != 4 || a.n != 18432 || a.k != 3072 || rows <= 0) return hipErrorInvalidValue;
+  if (direct) return MultiplyGdp(a, packed, y, rows);
+  const auto status = Expand(a, tile);
   if (status != hipSuccess) return status;
+  return MultiplyTiles<256, true, true>(packed, tile, y, a.n, a.k, rows);
+}
+
+template <bool Round>
+inline hipError_t MultiplyPanel(const uint16_t* packed, const uint16_t* tile, float* y, int n, int k, int rows) {
   // Smaller matrices need more independent blocks to fill all SIMD units.
-  if (a.n <= 4096 && a.k <= 3072)
-    return MultiplyTiles<128, Round>(packed, tile, y, a.n, a.k, rows);
-  return MultiplyTiles<256, Round>(packed, tile, y, a.n, a.k, rows);
+  if (n <= 4096 && k <= 3072) return MultiplyTiles<128, Round>(packed, tile, y, n, k, rows);
+  return MultiplyTiles<256, Round>(packed, tile, y, n, k, rows);
+}
+
+template <bool Round>
+inline hipError_t ProjectTiles(Matrix a, const uint16_t* packed, float* y, int rows, uint16_t* tile) {
+  // Longer batches amortize the separate expansion across more blocks.
+  if (rows <= 0) return hipErrorInvalidValue;
+  if (Round && rows <= 2048 && a.bits == 4 && a.n == 18432 && a.k == 3072)
+    return MultiplyGdp(a, packed, y, rows);
+  const auto status = Expand(a, tile);
+  if (status != hipSuccess) return status;
+  return MultiplyPanel<Round>(packed, tile, y, a.n, a.k, rows);
+}
+
+// Q, K and V share the packed input. One grid of 36 column tiles keeps the
+// narrow K and V products busy beside Q.
+inline hipError_t MultiplyAttention(const uint16_t* packed, const uint16_t* tile, float* q, float* key,
+                                    float* value, int rows) {
+  constexpr int n = 4608, k = 3072;
+  if (rows <= 0 || !packed || !tile || !q || !key || !value) return hipErrorInvalidValue;
+  const int blocks = (rows + 255) / 256 * (n / 128);
+  if (rows % 512 == 0)
+    TileProduct<256, true, false, false, true><<<blocks, 256>>>(packed, tile, q, n, k, nullptr, 0, key, value);
+  else
+    TileProduct<256, true, false, true, true><<<blocks, 256>>>(packed, tile, q, n, k, nullptr, rows, key, value);
+  return hipGetLastError();
 }
 
 template <int Bits, bool Full=true>

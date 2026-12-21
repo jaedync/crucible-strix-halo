@@ -1322,7 +1322,18 @@ class Network final : public Model {
       capture::Input(prepared,m,kWidth);
 #endif
 #ifdef __HIPCC__
-      if (w.q.sidecar) {
+      if (!w.q.sidecar && UsePanels(m) && w.q.q8.bits==6 && w.k.q8.bits==6 && w.v.q8.bits==6) {
+        namespace g=kernels::g64;
+        constexpr size_t query=size_t(4096)*kWidth, narrow=size_t(256)*kWidth;
+        auto* tile=Tiles(), *packed=tile+query+2*narrow;
+        HIP_OK(g::PackInput<kWidth>(prepared,packed,m));
+        HIP_OK(g::Expand(w.q.q8,tile));
+        HIP_OK(g::Expand(w.k.q8,tile+query));
+        HIP_OK(g::Expand(w.v.q8,tile+query+narrow));
+        HIP_OK(g::MultiplyAttention(packed,tile,a_->q,a_->k,a_->v,m));
+        Bf(a_->ik,a_->x,w.ik,m,128);
+        Norm(a_->ik,a_->ik,w.k_norm,m,128,w.k_bias);
+      } else if (w.q.sidecar) {
         sidecar_.Run([&](hipStream_t stream) {
           trunk::Project(*w.q.sidecar,prepared,a_->q,m,4096,a_->k,a_->v,DecodeProjection(m),stream);
         },[&] { Bf(a_->ik,a_->x,w.ik,m,128); });
