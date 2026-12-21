@@ -58,7 +58,7 @@ struct Mock {
   bool poisoned = false;
   int loads = 0, opens = 0, closes = 0, settles = 0, prefills = 0, steps = 0;
   uint64_t generation = 0, stale_id = 0;
-  int batches = 0, draft_depth = 3, extra_leaves = 0, full_pass_rows = 0;
+  int batches = 0, draft_depth = 3, extra_leaves = 0, pass_rows_override = 0, full_pass_rows = 0, multi_part = 0;
   bool omit_last = false, early_token = false, ablate_request = false, pause_prefiller_in_part = false;
 };
 // Each Rust integration test runs the plugin on a dedicated owner thread.
@@ -68,7 +68,7 @@ class Session final : public SessionBackend {
  public:
   SessionInfo Info() const override {
     const int rows=mock.config.slots==1 && mock.load.context==(1<<20) ? 4096 : 256;
-    const int pass = mock.load.context > 256 ? rows : 16;
+    const int pass = mock.pass_rows_override ? mock.pass_rows_override : (mock.load.context > 256 ? rows : 16);
     const int full = mock.full_pass_rows ? mock.full_pass_rows : pass;
     return {mock.config.slots, mock.load.context, pass, full};
   }
@@ -93,16 +93,21 @@ class Session final : public SessionBackend {
     for (const auto& [other_id, other] : mock.active) {
       if (other_id != id && other.generated > 0) contended = true;
     }
-    const int chunk = contended ? info.pass_rows : info.full_pass_rows;
+    const int chunk = info.PrefillChunkRows(contended, !decoders.empty());
     ++mock.prefills;
     if (!decoders.empty()) {
-      Events pev = VerifyStep(decoders);
-      if (mock.pause_prefiller_in_part && mock.active.contains(id)) {
-        pev.push_back(Make(id, kEventPaused));
-        mock.active.erase(id);
+      const int passes = std::max(1, mock.multi_part);
+      std::vector<uint64_t> live = decoders;
+      for (int p = 0; p < passes && !live.empty(); ++p) {
+        Events pev = VerifyStep(live);
+        if (mock.pause_prefiller_in_part && mock.active.contains(id)) {
+          pev.push_back(Make(id, kEventPaused));
+          mock.active.erase(id);
+        }
+        part(pev);
+        std::erase_if(live, [](uint64_t did) { return !mock.active.contains(did); });
+        if (!mock.active.contains(id)) return {};
       }
-      part(pev);
-      if (!mock.active.contains(id)) return {};
     }
     if (mock.prefill_error) {
       Event error = Make(id, CRUCIBLE_EVENT_ERROR);
@@ -826,6 +831,58 @@ int main() {
     // Request 1 remains alive and can still step cleanly.
     t.Send(R"({"op":"step","request_ids":[1]})", "step");
     CHECK(t.lines[0].at("event") == "\"token\"" && t.lines[0].at("request_id") == "1");
+  }
+  // Issue #264: multi-pass layer-boundary interleave prunes a decoder that finishes on pass 1
+  // so subsequent batch_part passes validate only the surviving decoders.
+  {
+    Test t({"--ctx", "64", "--streams", "3"});
+    t.Send(R"({"op":"open","request_id":1,"request":{"ids":[7,8],"max_tokens":2,"stop_ids":[99]}})", "open");
+    t.Send(R"({"op":"open","request_id":2,"request":{"ids":[7,9],"max_tokens":16,"stop_ids":[99]}})", "open");
+    t.Send(R"({"op":"prefill_batch","request_ids":[1,2]})", "prefill_batch");
+    t.Send(R"({"op":"open","request_id":3,"request":{"ids":[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18],"max_tokens":4,"stop_ids":[99]}})", "open");
+    mock.multi_part = 3;
+    t.Send(R"({"op":"prefill","request_id":3,"request_ids":[1,2],"every":8})", "prefill");
+    int parts = 0, done_1 = 0, tok_2 = 0;
+    for (const auto& l : t.lines) {
+      if (l.at("event") == "\"batch_part\"") ++parts;
+      if (l.at("event") == "\"done\"" && l.at("request_id") == "1") ++done_1;
+      if (l.at("event") == "\"token\"" && l.at("request_id") == "2") ++tok_2;
+    }
+    CHECK(parts == 3 && done_1 == 1 && tok_2 == 3);
+    CHECK(t.lines.back().at("cursor") == "16");
+    // Decoder 2 remains alive and can still step; decoder 1 is closed.
+    t.Send(R"({"op":"step","request_ids":[2]})", "step");
+    CHECK(t.lines[0].at("event") == "\"token\"" && t.lines[0].at("request_id") == "2");
+  }
+  // M2 regression: with 2048/4096 pass_rows, contended prefill without decoders advances by 512
+  // while interleaved prefill with decoders advances by 2048.
+  {
+    mock = {};
+    mock.pass_rows_override = 2048;
+    mock.full_pass_rows = 4096;
+    std::vector<Object> lines;
+    auto serve = StartServeBackend({"model", {"--ctx", "8192", "--streams", "2"}}, [&](auto line) {
+      lines.push_back(Fields(line));
+    });
+    CHECK(lines.size() == 1 && lines[0].at("prefill_rows") == "2048");
+    auto send = [&](std::string_view cmd) {
+      lines.clear();
+      CHECK(!serve->Command(cmd));
+      CHECK(!lines.empty() && lines.back().at("event") == "\"batch_end\"");
+    };
+    send(R"({"op":"open","request_id":1,"request":{"ids":[7,8],"max_tokens":16,"stop_ids":[99]}})");
+    send(R"({"op":"prefill","request_id":1})");
+    std::string ids(4096 * 2 - 1, ',');
+    for (size_t i = 0; i < 4096; ++i) ids[i * 2] = '3';
+    send(std::string(R"({"op":"open","request_id":2,"request":{"ids":[)") + ids + R"(],"max_tokens":4,"stop_ids":[99]}})");
+    // Contended without interleave decoders -> 512-row chunk.
+    send(R"({"op":"prefill","request_id":2})");
+    CHECK(lines.back().at("cursor") == "512");
+    // Contended WITH interleave decoders -> 2048-row chunk (512 + 2048 = 2560).
+    mock.multi_part = 2;
+    send(R"({"op":"prefill","request_id":2,"request_ids":[1],"every":8})");
+    CHECK(lines.back().at("cursor") == "2560");
+    CHECK(serve->Finish() == 0);
   }
   std::puts("NemoChonk batch-v1 serve tests passed");
 }

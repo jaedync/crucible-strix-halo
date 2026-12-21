@@ -4,6 +4,7 @@
 // libcrucible_inkling2.so and inkling2_backend.cc for host CPU tests), and the CPU fake (fake_backend.cc). A shared
 // library links exactly one.
 #pragma once
+#include <algorithm>
 #include <charconv>
 #include <cmath>
 #include <cstddef>
@@ -94,9 +95,12 @@ struct SessionInfo {
   int slots = 0, context = 0, pass_rows = 0, full_pass_rows = 0;
 
   // Both the session and its protocol cursor must use the contention state before verification.
-  int PrefillChunkRows(bool contended) const {
-    return contended || !full_pass_rows ? pass_rows : full_pass_rows;
+  // Contended chunks without active layer-boundary interleave stay capped at 512 rows.
+  int PrefillChunkRows(bool contended, bool interleaved) const {
+    if (!contended) return full_pass_rows ? full_pass_rows : pass_rows;
+    return interleaved ? pass_rows : std::min(pass_rows, 512);
   }
+  int PrefillChunkRows(bool contended) const { return PrefillChunkRows(contended, true); }
 };
 
 struct OpenRequest {

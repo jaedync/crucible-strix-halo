@@ -804,6 +804,178 @@ void CheckInterleave() {
   assert(session.Prefill(3,{2},10,part).back().kind==CRUCIBLE_EVENT_DONE);
   assert(calls==3 && model.batches==3 && model.banks[2].end==1025);
 }
+void CheckLayerBoundaryInterleave() {
+  // 1. Schedule invariants: never pause before 'E' (a_->shortcut live), never at 0 or 71,
+  //    and total passes never exceed the raw 72-layer InterleavePasses(every, 72) budget.
+  for (int every = 1; every <= 71; ++every) {
+    int raw = 0;
+    for (int l = 0; l < int(kPattern.size()); ++l) {
+      raw += NemoLayerMatch(l, every);
+      if (NemoInterleaveAfterLayer(l, every)) {
+        assert(l >= 1 && l + 1 < int(kPattern.size()));
+        assert(kPattern[size_t(l) + 1] != 'E');
+      }
+    }
+    assert(NemoInterleavePasses(every) <= raw);
+  }
+  assert(NemoInterleavePasses(8) == 9);
+  std::vector<int> at8;
+  for (int l = 0; l < int(kPattern.size()); ++l)
+    if (NemoInterleaveAfterLayer(l, 8)) at8.push_back(l);
+  assert((at8 == std::vector<int>{3, 11, 19, 28, 35, 44, 51, 60, 67}));
+
+  struct LayerInterleaveModel : Packed {
+    int pause_callbacks = 0;
+    int max_rebase_len = 0;
+    int PassRows() const override { return 4096; }
+    bool SupportsLayerInterleave() const override { return true; }
+    bool NeedsRebase() const override { return true; }
+    void FinishTail(std::span<const int> tail, int pos, bool) override {
+      max_rebase_len = std::max(max_rebase_len, int(tail.size()));
+      auto& b = banks[selected];
+      b.state = b.prompt;
+      b.end = pos;
+      b.Prefill(tail, pos, 0, true);
+    }
+    void Prefill(std::span<const int> ids, int pos, int rows, bool mtp) override {
+      const int prefill_slot = selected;
+      if (Pause().run && int(ids.size()) >= 256) {
+        const int every = Pause().every;
+        for (int layer = 0; layer < int(kPattern.size()); ++layer) {
+          if (NemoInterleaveAfterLayer(layer, every)) {
+            LayerPause saved = Pause();
+            ClearPause();
+            ++pause_callbacks;
+            saved.run();
+            assert(selected == prefill_slot);
+            RestorePause(std::move(saved));
+          }
+        }
+      }
+      Packed::Prefill(ids, pos, rows, mtp);
+    }
+  };
+
+  // 2. Multi-slot Info() advertises 2048 contended / 4096 full; 1-slot stays 4096.
+  {
+    LayerInterleaveModel m1;
+    NemoSession s1(m1, 8192, true, 0, true, 1);
+    assert(s1.Info().pass_rows == 4096 && s1.Info().full_pass_rows == 4096);
+  }
+  LayerInterleaveModel model;
+  NemoSession session(model, 8192, true, 1, true, 4);
+  assert(session.Info().pass_rows == 2048 && session.Info().full_pass_rows == 4096);
+
+  // 3. Contended 2048-row chunk runs 9 layer-boundary passes, prunes decoder 1 when it finishes
+  //    on pass 1, and steps only decoder 2 for passes 2..9 while keeping exact prefill state.
+  OpenRequest d1;
+  d1.ids = {5, 6};
+  d1.spec = 3;
+  d1.max_tokens = 2;
+  d1.default_stop = false;
+  session.Open(1, d1);
+  OpenRequest d2 = d1;
+  d2.ids = {7, 8};
+  d2.max_tokens = 64;
+  session.Open(2, d2);
+  session.PrefillBatch({1, 2});
+
+  OpenRequest pf;
+  pf.ids.assign(2176, 17);
+  pf.max_tokens = 1;
+  pf.default_stop = false;
+  session.Open(3, pf);
+
+  int part_calls = 0;
+  int d1_done_pass = 0;
+  int d2_passes = 0;
+  auto part = [&](const Events& ev) {
+    ++part_calls;
+    bool saw_d1 = false, saw_d2 = false;
+    for (const auto& e : ev) {
+      if (e.request_id == 1) {
+        saw_d1 = true;
+        if (e.kind == CRUCIBLE_EVENT_DONE) d1_done_pass = part_calls;
+      }
+      if (e.request_id == 2 && e.kind == CRUCIBLE_EVENT_TOKEN) saw_d2 = true;
+    }
+    if (part_calls == 1) assert(saw_d1 && d1_done_pass == 1 && saw_d2);
+    else assert(!saw_d1 && saw_d2);
+    ++d2_passes;
+  };
+  // Invalid decoder list must be rejected before any prefill work.
+  Refused([&] { session.Prefill(3, {2, 3}, 8, part); });
+  assert(part_calls == 0 && model.pause_callbacks == 0 && model.banks[2].end == 0);
+
+  // Chunk 1: 2048 rows -> 9 mid-chunk layer-boundary passes.
+  assert(session.Prefill(3, {1, 2}, 8, part).empty());
+  assert(model.banks[2].end == 2048 && part_calls == 9 && model.pause_callbacks == 9 && d2_passes == 9);
+
+  // Chunk 2: remaining 128 rows (< 256) -> single pre-chunk VerifyStep fallback (no layer pauses).
+  const int callbacks_before_tail = model.pause_callbacks;
+  const auto final_ev = session.Prefill(3, {2}, 8, part);
+  assert(final_ev.size() == 2 && final_ev.back().kind == CRUCIBLE_EVENT_DONE);
+  assert(model.banks[2].end == 2176 && part_calls == 10 && model.pause_callbacks == callbacks_before_tail);
+  uint32_t expected_state = 0;
+  int expected_tok = 0;
+  for (int tok : pf.ids) expected_tok = Fake::Next(expected_state, tok);
+  assert(final_ev.front().token == expected_tok && model.banks[2].state == expected_state);
+
+  // 4. Split sub-spans inside a 2048-row chunk (cache_prefix_tokens = 1024) stay within budget.
+  OpenRequest split_req;
+  split_req.ids.assign(2048, 19);
+  split_req.cache_prefix_tokens = 1024;
+  split_req.max_tokens = 1;
+  split_req.default_stop = false;
+  session.Open(4, split_req);
+  int split_parts = 0;
+  const auto split_ev = session.Prefill(4, {2}, 8, [&](const Events&) { ++split_parts; });
+  assert(split_ev.size() == 2 && split_ev.back().kind == CRUCIBLE_EVENT_DONE);
+  assert(split_parts >= 1 && split_parts <= NemoInterleavePasses(8));
+
+  // 4b. M1 regression: split sub-spans ALL <256 rows (400 split at 200) must still yield once
+  //     via the M1 fallback (zero mid-layer pause callbacks) and emit the exact final token.
+  OpenRequest small_split;
+  small_split.ids.assign(400, 23);
+  small_split.cache_prefix_tokens = 200;
+  small_split.max_tokens = 1;
+  small_split.default_stop = false;
+  session.Open(6, small_split);
+  const int callbacks_before_small_split = model.pause_callbacks;
+  int small_split_parts = 0;
+  const auto small_split_ev = session.Prefill(6, {2}, 8, [&](const Events&) { ++small_split_parts; });
+  assert(small_split_ev.size() == 2 && small_split_ev.back().kind == CRUCIBLE_EVENT_DONE);
+  assert(small_split_parts == 1 && model.pause_callbacks == callbacks_before_small_split);
+  uint32_t ss_state = 0;
+  int ss_tok = 0;
+  for (int tok : small_split.ids) ss_tok = Fake::Next(ss_state, tok);
+  assert(small_split_ev.front().token == ss_tok);
+
+  // 4c. M2 regression: contended prefill WITHOUT interleave decoders (e.g., --prefill-interleave 0
+  //     or backpressured decoders) must stay at 512-row chunks, not 2048.
+  OpenRequest unint;
+  unint.ids.assign(1025, 29);
+  unint.max_tokens = 1;
+  unint.default_stop = false;
+  session.Open(7, unint);
+  const int slot7 = model.selected;
+  assert(session.Prefill(7, {}, 0, {}).empty() && model.banks[slot7].end == 512);
+  assert(session.Prefill(7, {}, 0, {}).empty() && model.banks[slot7].end == 1024);
+  assert(session.Prefill(7, {}, 0, {}).back().kind == CRUCIBLE_EVENT_DONE && model.banks[slot7].end == 1025);
+
+  // 5. Release() rebase cap stays bounded at 512 even though Info().pass_rows == 2048.
+  OpenRequest long_reply;
+  long_reply.ids = {1, 2, 3};
+  long_reply.max_tokens = 1024;
+  long_reply.default_stop = false;
+  session.Open(5, long_reply);
+  session.PrefillBatch({5});
+  for (int i = 0; i < 600; ++i) session.Step({5});
+  session.Close(5);
+  assert(model.max_rebase_len == 512);
+  session.Close(2);
+  std::puts("NemoChonk layer-boundary interleave test passed");
+}
 void CheckUncontendedMultiSlotPrefill() {
   struct Wide : Packed {
     int PassRows() const override { return 4096; }
@@ -1187,6 +1359,91 @@ struct HotPathPagedMock : Packed {
   void RestoreKvPage(int32_t, const uint8_t*) override {}
   void TransferPartialTail(int, int, int, uint8_t*, bool, bool) override {}
 };
+
+// H1 regression: paged KV pool 2*N+2 pool_room guard and pinned prefill exclusion in LIFO.
+void CheckPagedLayerInterleavePinning() {
+  struct PagedLayerMock : HotPathPagedMock {
+    int pause_callbacks = 0;
+    int PassRows() const override { return 4096; }
+    bool SupportsLayerInterleave() const override { return true; }
+    void Prefill(std::span<const int> ids, int pos, int rows, bool mtp) override {
+      const int prefill_slot = selected;
+      if (Pause().run && int(ids.size()) >= 256) {
+        const int every = Pause().every;
+        for (int layer = 0; layer < int(kPattern.size()); ++layer) {
+          if (NemoInterleaveAfterLayer(layer, every)) {
+            LayerPause saved = Pause();
+            ClearPause();
+            ++pause_callbacks;
+            saved.run();
+            assert(selected == prefill_slot);
+            RestorePause(std::move(saved));
+          }
+        }
+      }
+      HotPathPagedMock::Prefill(ids, pos, rows, mtp);
+    }
+  };
+  auto run_paged_case = [](uint32_t extra_free, bool expect_mid_chunk) {
+    PagedLayerMock pm;
+    NemoPagedOptions opts;
+    // 3 decoders (1 page each after open) + 512-token prefiller (8 pages) = 11 active pages + extra_free.
+    opts.kv_pool_pages = 11 + extra_free;
+    opts.kv_pages_per_segment = 11 + extra_free;
+    opts.kv_min_segments = 1;
+    opts.kv_max_segments = 1;
+    NemoSession ps(pm, 4096, true, 0, true, 4, {}, opts);
+    OpenRequest dec;
+    dec.ids.assign(62, 11);
+    dec.spec = 3;
+    dec.max_tokens = 32;
+    dec.default_stop = false;
+    for (uint64_t id = 1; id <= 3; ++id) {
+      dec.ids[0] = int(100 + id);
+      ps.Open(id, dec);
+      ps.PrefillBatch({id});
+    }
+    OpenRequest pre;
+    pre.ids.assign(512, 42);
+    pre.max_tokens = 1;
+    pre.default_stop = false;
+    ps.Open(4, pre);
+    bool saw_pool_limit = false;
+    int parts = 0;
+    ps.Prefill(4, {1, 2, 3}, 8, [&](const Events& ev) {
+      ++parts;
+      for (const auto& e : ev) {
+        if (e.pool_limit) saw_pool_limit = true;
+      }
+    });
+    assert(!saw_pool_limit);
+    assert(parts >= 1);
+    if (expect_mid_chunk) assert(pm.pause_callbacks >= 1);
+    else assert(pm.pause_callbacks == 0);
+  };
+  run_paged_case(5, false);  // Old N+2=5 threshold: now safely falls back to pre-chunk.
+  run_paged_case(7, false);  // Still < 2*N+2=8: falls back to pre-chunk.
+  run_paged_case(8, true);   // Exactly 2*N+2=8: enters mid-chunk layer interleave cleanly.
+
+  // Direct KvPagePool::NewestActiveSequence(pinned_seq) check: excluding newest prefiller P
+  // selects newer decoder D3 -> D2 -> D1 in strict LIFO order without breaking.
+  crucible::KvPagePoolConfig pool_cfg;
+  pool_cfg.total_pages = 32;
+  crucible::KvPagePool pool(pool_cfg);
+  const crucible::StateTenant ten{};
+  const std::vector<int> t1(64, 1), t2(64, 2), t3(64, 3), tp(64, 4);
+  assert(pool.OpenSequence(11, ten, t1, {}, {1, 1}, 1));
+  assert(pool.OpenSequence(12, ten, t2, {}, {2, 2}, 2));
+  assert(pool.OpenSequence(13, ten, t3, {}, {3, 3}, 3));
+  assert(pool.OpenSequence(14, ten, tp, {}, {4, 4}, 4));
+  assert(pool.NewestActiveSequence(0) == std::optional<uint64_t>(14));
+  assert(pool.NewestActiveSequence(14) == std::optional<uint64_t>(13));
+  pool.ReleaseSequence(13, false);
+  assert(pool.NewestActiveSequence(14) == std::optional<uint64_t>(12));
+  pool.ReleaseSequence(12, false);
+  assert(pool.NewestActiveSequence(14) == std::optional<uint64_t>(11));
+  std::puts("NemoChonk paged layer-boundary interleave pinning test passed");
+}
 
 static void WriteSmallFile(const std::filesystem::path& p, const std::string& s) {
   std::ofstream f(p);
@@ -2743,6 +3000,8 @@ int main(int argc,char** argv) {
   CheckPacked();
   FuzzPacked();
   CheckInterleave();
+  CheckLayerBoundaryInterleave();
+  CheckPagedLayerInterleavePinning();
   CheckUncontendedMultiSlotPrefill();
   CheckBoundedClose();
   CheckLiveChoice();
