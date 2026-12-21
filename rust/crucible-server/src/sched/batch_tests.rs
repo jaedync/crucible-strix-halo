@@ -1623,6 +1623,21 @@ fn stock_addons_and_sampling_only_keep_cold_prefill_batching() {
     s.batch.active.insert(2, live(job_with(payload, 77)));
     let pending = s.batch.pending_prefills();
     assert_eq!(s.batch.prefill_batch_candidates(1, &pending).unwrap(), vec![1, 2]);
+
+    // Fresh native-prefill routed prompt (think_moe_start == prompt_len) stays batch-eligible,
+    // while a routed prompt without think_moe_start (or with think_moe_start < prompt_len) does not.
+    let fresh_routed = d(&format!(
+        r#"{{"ids": {}, "max_tokens": 100, "think_moe_top_k": 14, "think_moe_start": 65, "in_thinking": 1}}"#,
+        range_ids(65)
+    ));
+    let wide_routed = d(&format!(
+        r#"{{"ids": {}, "max_tokens": 100, "think_moe_top_k": 14, "in_thinking": 1}}"#,
+        range_ids(65)
+    ));
+    s.batch.active.insert(3, live(job_with(fresh_routed, 78)));
+    s.batch.active.insert(4, live(job_with(wide_routed, 79)));
+    let pending = s.batch.pending_prefills();
+    assert_eq!(s.batch.prefill_batch_candidates(1, &pending).unwrap(), vec![1, 2, 3]);
 }
 
 #[test]

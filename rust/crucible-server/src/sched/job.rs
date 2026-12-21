@@ -173,15 +173,25 @@ impl SchedJob {
         lines::int_of(self.payload.fields.get("spec")).unwrap_or(0)
     }
 
-    /// Routing affects the KV prefix. Sampling alone does not.
-    pub(super) fn thinking_routes(&self) -> Option<[i64; 5]> {
+    /// Routing that alters the prompt KV prefix. Sampling alone does not.
+    /// When `think_moe_start >= prompt_len` (with no routed range past it), prompt prefill
+    /// uses native experts and shares KV prefixes, slot affinity, and prefill batches with stock turns.
+    pub(super) fn thinking_routes(&self) -> Option<[i64; 6]> {
         let field = |key: &str| lines::int_of(self.payload.fields.get(key));
+        let k = field("think_moe_top_k")?;
+        let start = field("think_moe_start").unwrap_or(-1);
+        let end = field("think_moe_end").unwrap_or(-1);
+        let prompt_len = self.ids_len();
+        if prompt_len > 0 && start >= prompt_len && end <= start {
+            return None;
+        }
         Some([
-            field("think_moe_top_k")?,
+            k,
             field("think_moe_alpha_norm").unwrap_or(0),
             field("in_thinking").unwrap_or(0),
             field("think_end_id").unwrap_or(-1),
-            field("think_moe_end").unwrap_or(-1),
+            end,
+            start,
         ])
     }
 

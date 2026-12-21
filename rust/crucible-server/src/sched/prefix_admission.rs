@@ -175,6 +175,43 @@ mod tests {
         assert_eq!(Batch::job_session_key(&producer), Batch::job_session_key(&same));
     }
 
+    #[test]
+    fn native_prefill_think_moe_start_shares_fresh_prompts_and_separates_resumed_routes() {
+        let make = |k: i64, start: Option<i64>, end: Option<i64>| {
+            let mut fields = crate::dict! {"ids" => ints(&[1, 2, 3, 4, 5]), "max_tokens" => 1_i64};
+            if k != 0 {
+                fields.insert("think_moe_top_k".into(), Value::Int(k));
+                fields.insert("think_moe_alpha_norm".into(), Value::Int(0));
+                fields.insert("in_thinking".into(), Value::Int(1));
+            }
+            if let Some(s) = start {
+                fields.insert("think_moe_start".into(), Value::Int(s));
+            }
+            if let Some(e) = end {
+                fields.insert("think_moe_end".into(), Value::Int(e));
+            }
+            SchedJob::new(fields)
+        };
+        let stock = make(0, None, None);
+        let fresh_k14 = make(14, Some(5), None);
+        let fresh_k12 = make(12, Some(5), None);
+        // Fresh prompts with think_moe_start == prompt_len run native prefill and share prefixes + slot keys.
+        assert_eq!(common_rows(&stock, &fresh_k14, 4, 2), 4);
+        assert_eq!(common_rows(&fresh_k14, &fresh_k12, 4, 2), 4);
+        assert_eq!(Batch::job_session_key(&stock), Batch::job_session_key(&fresh_k14));
+        assert_eq!(Batch::job_session_key(&fresh_k14), Batch::job_session_key(&fresh_k12));
+
+        // Resumed prompts with think_moe_start < prompt_len alter the prompt suffix and stay isolated.
+        let resumed_s3 = make(14, Some(3), None);
+        let resumed_s2 = make(14, Some(2), None);
+        assert_eq!(common_rows(&stock, &resumed_s3, 4, 2), 0);
+        assert_eq!(common_rows(&fresh_k14, &resumed_s3, 4, 2), 0);
+        assert_eq!(common_rows(&resumed_s3, &resumed_s2, 4, 2), 0);
+        assert_ne!(Batch::job_session_key(&stock), Batch::job_session_key(&resumed_s3));
+        assert_ne!(Batch::job_session_key(&resumed_s3), Batch::job_session_key(&resumed_s2));
+        assert_eq!(common_rows(&resumed_s3, &make(14, Some(3), None), 4, 2), 4);
+    }
+
     proptest! {
         #[test]
         fn shared_cut_stops_before_either_private_suffix(
