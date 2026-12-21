@@ -1183,7 +1183,7 @@ class NemoSession final : public ffi::SessionBackend {
         if (s.route.Routed() && s.cache.live) InvalidateLive(s);
         int remaining = s.request.max_tokens-int(s.progress.completion_tokens);
         // A speculative commit must not jump over a spill checkpoint.
-        if (spill_store_ && s.cache.live && !model_.NeedsRebase()) {
+        if (spill_store_ && s.cache.live && !model_.NeedsRebase() && s.request.cache_control == "auto") {
           remaining = std::min(remaining, kDecodeCheckpointRows - s.cursor % kDecodeCheckpointRows);
         }
         const auto route=RouteFor(s.request.phases,s.phase.phase);

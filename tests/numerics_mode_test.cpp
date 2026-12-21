@@ -123,6 +123,34 @@ int main() {
   setenv("CRUCIBLE_QSA_POOL_BF16", "bogus", 1);
   Reject([] { QsaPoolBf16FromEnv(false); });
   unsetenv("CRUCIBLE_QSA_POOL_BF16");
+  // Runtime CRUCIBLE_NEMO_REUSE_REPLY: default-on (unset/""/"1") in numerics B, "0" rolls back,
+  // CRUCIBLE_EXACT=1 ignores the switch, and invalid text fails closed in both modes.
+  unsetenv("CRUCIBLE_NEMO_REUSE_REPLY");
+  unsetenv("CRUCIBLE_EXACT");
+  assert(NemoReuseReplyFromEnv() == true);
+  setenv("CRUCIBLE_NEMO_REUSE_REPLY", "", 1);
+  assert(NemoReuseReplyFromEnv() == true);
+  setenv("CRUCIBLE_NEMO_REUSE_REPLY", "1", 1);
+  assert(NemoReuseReplyFromEnv() == true);
+  setenv("CRUCIBLE_NEMO_REUSE_REPLY", "0", 1);
+  assert(NemoReuseReplyFromEnv() == false);
+  setenv("CRUCIBLE_EXACT", "1", 1);
+  unsetenv("CRUCIBLE_NEMO_REUSE_REPLY");
+  assert(NemoReuseReplyFromEnv() == false);
+  for (const char* good : {"", "0", "1"}) {
+    setenv("CRUCIBLE_NEMO_REUSE_REPLY", good, 1);
+    assert(NemoReuseReplyFromEnv() == false);
+  }
+  for (const char* exact : {"", "1"}) {
+    if (*exact) setenv("CRUCIBLE_EXACT", exact, 1); else unsetenv("CRUCIBLE_EXACT");
+    for (const char* bad : {"true", "2", " 1", "on", "yes"}) {
+      setenv("CRUCIBLE_NEMO_REUSE_REPLY", bad, 1);
+      Reject([] { ValidateNumericsSwitches(); });
+      Reject([] { (void)NemoReuseReplyFromEnv(); });
+    }
+  }
+  unsetenv("CRUCIBLE_NEMO_REUSE_REPLY");
+  unsetenv("CRUCIBLE_EXACT");
   ValidateNumericsSwitches();
   return 0;
 }

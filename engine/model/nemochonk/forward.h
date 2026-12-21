@@ -318,10 +318,6 @@ struct SlotState {
   }
 };
 
-#ifndef NEMOCHONK_REUSE_REPLY
-#define NEMOCHONK_REUSE_REPLY 0
-#endif
-
 class Network final : public Model {
  public:
   Network(const std::string& root, int capacity, bool vision = false,
@@ -1589,12 +1585,8 @@ class Network final : public Model {
   }
 #endif
 #ifdef __HIPCC__
-  static bool ResolveReuseReply(bool exact) {
-    ValidateNumericsSwitches();
-    return !exact && (bool(NEMOCHONK_REUSE_REPLY) || NumericsOn("CRUCIBLE_NEMO_REUSE_REPLY"));
-  }
   const bool exact_ = NumericsExact();
-  const bool reuse_reply_ = ResolveReuseReply(exact_);
+  const bool reuse_reply_ = NemoReuseReplyFromEnv();
 #else
   static constexpr bool exact_ = true;
   static constexpr bool reuse_reply_ = false;
