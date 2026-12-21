@@ -337,7 +337,9 @@ class Network final : public Model {
       HIP_OK(hipMemsetAsync(&a_->gpu.output_done,0,sizeof(unsigned),nullptr));
       // The concatenated GDP input is the largest packed projection.
       static_assert(kernels::kGdpInput>=kDenseWidth);
-      static_assert(kernels::dsa_detail::kPanelLimit*sizeof(kernels::dsa_detail::Decoded) <=
+      static_assert(kernels::dsa_detail::dsa_stream_select_bytes(
+                        kernels::dsa_detail::kStreamMaxQueries, kernels::kDsaTopK,
+                        kernels::dsa_detail::kStreamWindowF16) <=
                     size_t(kernels::kGdpInput)*kWidth*sizeof(uint16_t));
       tiles_.Allocate(size_t(kernels::kGdpInput)*kWidth*sizeof(uint16_t));
       Buffer prepared(sizeof(wide_));
