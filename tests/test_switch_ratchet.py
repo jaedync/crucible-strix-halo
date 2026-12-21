@@ -20,7 +20,7 @@ REGISTRY = 'engine/switches.h'
 RAW_READ = re.compile(r'\b(?:secure_)?getenv\s*\(\s*([^()]*?)\s*\)|\b(environ)\b')
 
 # Lower it when a switch name leaves engine/ and kernels/. Never raise it. Target: 65 or fewer (user, Oct 10).
-SWITCH_CEILING = 68  # merge rule: Wave 1 Arch 3 Phase 0 retired 3 expired switches (65 -> 62); CRUCIBLE_GDN_STATE_BF16 adds one (62 -> 63); CRUCIBLE_LOOP_ADAPTER adds one (63 -> 64); CRUCIBLE_UMA_OVERLAP adds one (64 -> 65); v0.44.24 runtime MoE routing profile switches CRUCIBLE_MOE_TOP_K and CRUCIBLE_MOE_ALPHA_NORM add two kProfile switches (65 -> 67); CRUCIBLE_HEAD_SCREEN (2-bit lm_head screen rollback/auto toggle) adds one (67 -> 68).
+SWITCH_CEILING = 69  # merge rule: Wave 1 Arch 3 Phase 0 retired 3 expired switches (65 -> 62); CRUCIBLE_GDN_STATE_BF16 adds one (62 -> 63); CRUCIBLE_LOOP_ADAPTER adds one (63 -> 64); CRUCIBLE_UMA_OVERLAP adds one (64 -> 65); v0.44.24 runtime MoE routing profile switches CRUCIBLE_MOE_TOP_K and CRUCIBLE_MOE_ALPHA_NORM add two kProfile switches (65 -> 67); CRUCIBLE_HEAD_SCREEN (2-bit lm_head screen rollback/auto toggle) adds one (67 -> 68); CRUCIBLE_NEMO_REUSE_REPLY (#268 opt-in Nano decode reuse A/B toggle; remove when default decision lands) adds one (68 -> 69).
 # retire-pf19 left 54, CRUCIBLE_DEBUG_NONFINITE adds one,
 # CRUCIBLE_PLE_BF16 (16-bit n-gram table) adds one,
 # CRUCIBLE_EXACT_RESUME (exact resume of off-grid End points, exactly one new switch) adds one,

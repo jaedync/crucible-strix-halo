@@ -311,6 +311,10 @@ struct SlotState {
   }
 };
 
+#ifndef NEMOCHONK_REUSE_REPLY
+#define NEMOCHONK_REUSE_REPLY 0
+#endif
+
 class Network final : public Model {
  public:
   Network(const std::string& root, int capacity, bool vision = false,
@@ -608,16 +612,15 @@ class Network final : public Model {
     } scope(prefill_);
     Model::Prefill(ids,pos,logits,mtp);
   }
-#if !NEMOCHONK_REUSE_REPLY
-  bool NeedsRebase() const override { return !exact_; }
+  bool NeedsRebase() const override { return !exact_ && !reuse_reply_; }
   void SavePrompt() override {
-    if (exact_) return;
+    if (exact_ || reuse_reply_) return;
     MaterializeLive(*slot_);
     Buffer::Copy(PromptBank(),slot_->live.Data(),kBank);
     Buffer::Copy(PromptBank()+kBank,slot_->Anchor(),(kWidth*sizeof(float)));
   }
   void FinishTail(std::span<const int> ids, int pos, bool mtp) override {
-    if (exact_) return;
+    if (exact_ || reuse_reply_) return;
     // WMMA prefill and GEMV decode round differently. The old KV rows
     // are immutable. Recompute only committed output rows in prompt order.
     Buffer::Copy(slot_->live.Data(),PromptBank(),kBank);
@@ -630,7 +633,6 @@ class Network final : public Model {
       ids = ids.subspan(part.size());
     }
   }
-#endif  // !NEMOCHONK_REUSE_REPLY
 #endif
   void Save() override {
 #ifdef __HIPCC__
@@ -1558,9 +1560,15 @@ class Network final : public Model {
   }
 #endif
 #ifdef __HIPCC__
+  static bool ResolveReuseReply(bool exact) {
+    ValidateNumericsSwitches();
+    return !exact && (bool(NEMOCHONK_REUSE_REPLY) || NumericsOn("CRUCIBLE_NEMO_REUSE_REPLY"));
+  }
   const bool exact_ = NumericsExact();
+  const bool reuse_reply_ = ResolveReuseReply(exact_);
 #else
   static constexpr bool exact_ = true;
+  static constexpr bool reuse_reply_ = false;
 #endif
   std::string checkpoint_root_;
   std::string ablation_sha256_;
