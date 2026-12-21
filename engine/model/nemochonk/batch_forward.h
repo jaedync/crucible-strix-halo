@@ -99,6 +99,7 @@ inline void Network::ProposeBatch(std::span<const DecodeRow> rows,gpu::Windows& 
       const auto& w=windows[i];
       if (w.stopped || step>=r.depth) continue;
       auto& s=*slots_[r.slot];
+      if (!exact_ && s.prior.Data()) Require(s.prior_valid,"proposal needs a target row");
       active[p.count]=int(i);
       p.source[p.count]=step ? w.feedback : s.Anchor();
       p.prior[p.count]=reinterpret_cast<float*>(s.prior.Data());
@@ -173,6 +174,7 @@ inline void Network::CommitBatch(std::span<const DecodeRow> rows,const gpu::Wind
       // A one-slot lookup miss returns to scalar drafting on the next pass.
       float* prior=slots_[1] ? reinterpret_cast<float*>(s.prior.Data()) : a_->logits;
       Buffer::Copy(prior,Scores()+last*kVocab,kVocab*sizeof(float));
+      if (slots_[1]) s.prior_valid=true;
     }
     // The ABI may copy only emitted rows, never a rejected suffix.
     for (int j=w.first;j<=last;++j) published_[logit_rows_++]=j;

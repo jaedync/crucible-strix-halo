@@ -139,12 +139,15 @@ void ExerciseMultiSlotSingleActive(const char* ckpt) {
     auto run_steps = [&](Network& net, int target_slot, int peer_slot, int total_tokens) {
       std::vector<int> emitted;
       net.Select(target_slot);
+      net.Reset();
       net.SetRace(race);
       net.Prefill(p0, 0, 1, true);
       int pos = int(p0.size());
       int last = pick(net, 0, race, pos);
       emitted.push_back(last);
       int peer_pos = 0, peer_last = 0;
+      bool saw_peer_prefill = false, saw_two_slot_batch = false;
+      bool saw_post_batch_solo_tree = false, saw_solo_ar = false;
       auto accept_slot = [&](int offset, std::span<const int> input, TreeFork fork, int& cur_pos, int& cur_last,
                              std::vector<int>* record) {
         int row = 0;
@@ -166,10 +169,12 @@ void ExerciseMultiSlotSingleActive(const char* ckpt) {
         if (peer_slot >= 0 && round == 2) {
           // Peer prefill overwrites a_->logits; target_slot must keep its own prior intact.
           net.Select(peer_slot);
+          net.Reset();
           net.SetRace(race);
           net.Prefill(p1, 0, 1, true);
           peer_pos = int(p1.size());
           peer_last = pick(net, 0, race, peer_pos);
+          saw_peer_prefill = true;
         }
         if (peer_slot >= 0 && round == 4) {
           // Multi-slot 2-decoder pass, then return to solo decode on round 5.
@@ -181,14 +186,21 @@ void ExerciseMultiSlotSingleActive(const char* ckpt) {
             if (idx == 0) return accept_slot(offset, input, fork, peer_pos, peer_last, nullptr);
             return accept_slot(offset, input, fork, pos, last, &emitted);
           });
+          saw_two_slot_batch = true;
           continue;
         }
         // Solo step: depth=5 Tree MTP on most rounds, depth=0 AR on round 6.
         const int depth = (round == 6) ? 0 : std::min(5, total_tokens - int(emitted.size()));
+        if (round == 5) saw_post_batch_solo_tree = true;
+        if (round == 6) saw_solo_ar = true;
         DecodeRow solo[1] = {{target_slot, last, pos, depth, true, {}, {}}};
         net.DecodeBatch(solo, [&](int, int offset, std::span<const int> input, TreeFork fork) {
           return accept_slot(offset, input, fork, pos, last, &emitted);
         });
+      }
+      if (peer_slot >= 0) {
+        Require(saw_peer_prefill && saw_two_slot_batch && saw_post_batch_solo_tree && saw_solo_ar,
+                "multi-slot transition coverage incomplete");
       }
       return emitted;
     };
@@ -196,7 +208,7 @@ void ExerciseMultiSlotSingleActive(const char* ckpt) {
     {
       Network one(ckpt, 4096);
       one.Configure(1, false);
-      ref = run_steps(one, 0, -1, 20);
+      ref = run_steps(one, 0, -1, 48);
     }
     Network four(ckpt, 4096);
     four.Configure(4, false);
@@ -205,7 +217,7 @@ void ExerciseMultiSlotSingleActive(const char* ckpt) {
       four.Select(2);
       Exercise(four, 62);
     }
-    const auto multi = run_steps(four, 2, 1, 20);
+    const auto multi = run_steps(four, 2, 1, 48);
     Require(multi == ref, sampled ? "multi-slot solo sampled mismatch" : "multi-slot solo greedy mismatch");
     std::printf("multi-slot single-active parity PASS (sampled=%d, tokens=%zu)\n", int(sampled), multi.size());
   }
