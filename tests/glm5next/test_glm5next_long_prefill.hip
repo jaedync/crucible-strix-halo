@@ -3,7 +3,7 @@
 #define MODULAR_BUILD 1
 #define MODULAR_SKIP_SHARED_GLOBALS 1
 #define GLM5NEXT_HIP_PROFILE 1
-#include "engine/model/glm5next/gpu_model.h"
+#include "../../engine/model/glm5next/gpu_model.h"
 #include "dsa_oracle.h"
 
 #include <bit>
