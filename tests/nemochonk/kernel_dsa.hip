@@ -115,6 +115,129 @@ void select_test(int n, int k, hipStream_t stream) {
   }
   HIP_DSA(nk::launch_dsa_select(device_scores.data, ids.data, batch, k, stream));
   check(got == ids.read(stream), "deterministic selection");
+
+  // Multi-workgroup exact selection parity across all adversarial score patterns.
+  if (n >= nk::dsa_detail::kMwgMinContext) {
+    const size_t mwg_bytes = nk::dsa_detail::dsa_mwg_select_bytes(batch.queries, n, k);
+    Buffer<uint8_t> mwg_scratch(mwg_bytes);
+    HIP_DSA(hipMemsetAsync(mwg_scratch.data, 0xcd, mwg_bytes, stream));
+    HIP_DSA(hipMemsetAsync(ids.data, 0xab, ids.bytes(), stream));
+    HIP_DSA(nk::launch_dsa_select_fast(device_scores.data, ids.data, batch, batch.queries, k,
+                                       mwg_scratch.data, mwg_bytes, stream));
+    check(got == ids.read(stream), "multi-workgroup exact selection parity");
+  }
+}
+
+void select_mwg_edge_test(hipStream_t stream) {
+  constexpr int k = nk::kDsaTopK;
+  // Cover queries=1, 4, 8 at long context with monotonic, all-equal, late-tie, and mixed visible lengths.
+  for (int q : {1, 4, 8}) {
+    const int n = (q == 1) ? 262144 : 65551;
+    std::vector<float> scores(size_t(q) * n);
+    std::mt19937 rng(262 + q);
+    for (int r = 0; r < q; ++r) {
+      float* row = scores.data() + size_t(r) * n;
+      for (int p = 0; p < n; ++p) {
+        if (r == 0) row[p] = float(p) * 0.25f;                                   // strictly increasing
+        else if (r == 1) row[p] = float(n - p) * 0.25f;                          // strictly decreasing
+        else if (r == 2) row[p] = (p % 17 == 0) ? 3.5f : 1.25f;                  // massive ties spanning blocks
+        else if (r == 3) row[p] = (p == n - 1 || p == 5) ? 9.0f : -dsa_ref::inf; // < k finite scores
+        else if (r == 4) row[p] = (p & 1) ? -0.0f : 0.0f;                        // all equal +/-0.0
+        else if (r == 5) row[p] = (p % 3 == 0) ? 7.0f : (int(rng() % 5) - 2);    // tie cutoff mid-block
+        else if (r == 6) row[p] = std::numeric_limits<float>::quiet_NaN();       // all NaN
+        else row[p] = std::bit_cast<float>(uint32_t(rng()));                     // random bit patterns
+      }
+    }
+    const nk::DsaBatch batch{q, n, n - q};
+    Buffer<float> d_scores(scores);
+    Buffer<int> ref_ids(size_t(q) * k), mwg_ids(size_t(q) * k);
+    const size_t mwg_bytes = nk::dsa_detail::dsa_mwg_select_bytes(q, n, k);
+    Buffer<uint8_t> mwg_scratch(mwg_bytes);
+    HIP_DSA(nk::launch_dsa_select(d_scores.data, ref_ids.data, batch, k, stream));
+    HIP_DSA(hipMemsetAsync(mwg_scratch.data, 0xef, mwg_bytes, stream));
+    HIP_DSA(nk::launch_dsa_select_fast(d_scores.data, mwg_ids.data, batch, q, k,
+                                       mwg_scratch.data, mwg_bytes, stream));
+    check(ref_ids.read(stream) == mwg_ids.read(stream), "mwg edge-case exact parity");
+  }
+  // Mixed visible length: row 0 has visible == k (2048), row 1 has visible == k + 1 (2049) across n = 65551.
+  const int n = 65551;
+  std::vector<float> scores(size_t(2) * n);
+  for (int p = 0; p < n; ++p) {
+    scores[p] = (p % 3) ? float(p) : -dsa_ref::inf;
+    scores[n + p] = float((p * 37) % 1024) - 512.0f;
+  }
+  const nk::DsaBatch mixed{2, n, 2047};
+  Buffer<float> d_scores(scores);
+  Buffer<int> ref_ids(size_t(2) * k), mwg_ids(size_t(2) * k);
+  const size_t mwg_bytes = nk::dsa_detail::dsa_mwg_select_bytes(2, n, k);
+  Buffer<uint8_t> mwg_scratch(mwg_bytes);
+  HIP_DSA(nk::launch_dsa_select(d_scores.data, ref_ids.data, mixed, k, stream));
+  HIP_DSA(nk::launch_dsa_select_fast(d_scores.data, mwg_ids.data, mixed, 2, k,
+                                     mwg_scratch.data, mwg_bytes, stream));
+  check(ref_ids.read(stream) == mwg_ids.read(stream), "mwg mixed visible parity");
+}
+
+void select_window_merge_stress_test(hipStream_t stream) {
+  // Directly exercise every select_window_merge path: fast skip, Subcase A (<= k),
+  // Subcase B LDS (<= 2048), Subcase B fallback (> 2048), ping-pong buf=1 copy, causal masking,
+  // Wave-7-only LDS handoff (H1), and Subcase A last_window dst_buf=1 with new_count < k (H2).
+  constexpr int k = nk::kDsaTopK, win = 4096, n = 20500, q = 9;
+  std::vector<float> full_scores(size_t(q) * n);
+  std::mt19937 rng(26299);
+  for (int p = 0; p < n; ++p) {
+    full_scores[0 * n + p] = (p & 1) ? -0.0f : 0.0f;                           // fast skip on all later windows
+    full_scores[1 * n + p] = (p % 17 == 0) ? float(p) : -dsa_ref::inf;         // Subcase A (< k finite total)
+    full_scores[2 * n + p] = (p % 23 == 0) ? float(p) : 0.5f;                  // Subcase B LDS (<= 2048 qualifying)
+    full_scores[3 * n + p] = float(p) * 0.125f;                                // Subcase B fallback (> 2048 qualifying)
+    full_scores[4 * n + p] = (p < 6000) ? float(p) : -float(p);                // ping-pong buf=1 then skip to last window
+    full_scores[5 * n + p] = std::numeric_limits<float>::quiet_NaN();          // all NaN
+    full_scores[6 * n + p] = (int(rng() % 19) - 9) / 2.0f;                     // quantized ties across windows
+    full_scores[7 * n + p] = (p == 255 || p == 4096 + 255) ? 5.0f : -dsa_ref::inf; // H1: Wave-7-only qualifying entries
+    // H2: < k finite scores with old_count % 256 != 0 landing in Subcase A on last_window W5 [20480, 20500) with dst_buf == 1.
+    full_scores[8 * n + p] = ((p < 100) || (p >= 20480 && p < 20495)) ? float(p) : -dsa_ref::inf;
+  }
+  // Queries 0..6 hit mid-window causal mask; queries 7..8 see all windows through last_window.
+  std::vector<int> ref(size_t(q) * k);
+  for (int r = 0; r < q; ++r) {
+    const int vis = r < 7 ? (12300 + r + 1) : n;
+    const auto rvec = dsa_ref::select(full_scores.data() + size_t(r) * n, vis, k);
+    std::copy(rvec.begin(), rvec.end(), ref.begin() + size_t(r) * k);
+  }
+  // Test queries 0..6 with causal mask 12300 and queries 7..8 with full visibility n.
+  for (int group : {0, 1}) {
+    const int g0 = group == 0 ? 0 : 7;
+    const int gq = group == 0 ? 7 : 2;
+    const nk::DsaBatch batch{gq, n, group == 0 ? 12300 : (n - 1)};
+    const size_t scratch_bytes = nk::dsa_detail::dsa_stream_select_bytes(gq, k, win);
+    Buffer<uint8_t> d_scratch(scratch_bytes);
+    HIP_DSA(hipMemsetAsync(d_scratch.data, 0xaa, scratch_bytes, stream));
+    auto* win_scores = reinterpret_cast<float*>(d_scratch.data);
+    auto* kept_keys = reinterpret_cast<uint32_t*>(win_scores + size_t(gq) * win);
+    auto* kept_ids = reinterpret_cast<int*>(kept_keys + 2 * size_t(gq) * k);
+    auto* meta = reinterpret_cast<nk::dsa_detail::StreamSelectMeta*>(kept_ids + 2 * size_t(gq) * k);
+
+    std::vector<float> h_win(size_t(gq) * win);
+    for (int start = 0; start < n; start += win) {
+      const int end = std::min(start + win, n);
+      const bool last = (end >= n);
+      std::fill(h_win.begin(), h_win.end(), -dsa_ref::inf);
+      for (int r = 0; r < gq; ++r) {
+        for (int p = start; p < end; ++p) {
+          h_win[size_t(r) * win + (p - start)] =
+              p < batch.visible(r) ? full_scores[size_t(g0 + r) * n + p] : -dsa_ref::inf;
+        }
+      }
+      HIP_DSA(hipMemcpyAsync(win_scores, h_win.data(), h_win.size() * sizeof(float), hipMemcpyHostToDevice, stream));
+      nk::dsa_detail::select_window_merge<<<gq, 256, 0, stream>>>(
+          win_scores, win, start, end, last, batch, k, kept_keys, kept_ids, meta);
+      HIP_DSA(hipGetLastError());
+    }
+    HIP_DSA(hipStreamSynchronize(stream));
+    std::vector<int> got(size_t(gq) * k);
+    HIP_DSA(hipMemcpy(got.data(), kept_ids, got.size() * sizeof(int), hipMemcpyDeviceToHost));
+    check(std::equal(got.begin(), got.end(), ref.begin() + size_t(g0) * k),
+          "select_window_merge stress parity");
+  }
 }
 
 // Compare every bit with the signed 64-bit index. Include a partial page,
@@ -331,6 +454,19 @@ void panel_window_test(hipStream_t stream) {
     check(!std::memcmp(actual.data(), control.data(), bytes), "windowed WMMA index bit parity");
     check(std::equal(ref_ids.begin(), ref_ids.begin() + size_t(tc.q) * nk::kDsaTopK, got_ids.begin()),
           "windowed WMMA top-k ID parity");
+    // Streaming windowed prefill selection must match exact full-context top-k IDs bit-for-bit.
+    const int swin = tc.win == 128 ? 128 : nk::dsa_detail::kStreamWindow;
+    const size_t sbytes = nk::dsa_detail::dsa_stream_select_bytes(tc.q, nk::kDsaTopK, swin);
+    Buffer<uint8_t> stream_scratch(sbytes);
+    HIP_DSA(hipMemsetAsync(stream_scratch.data, 0xdd, sbytes, stream));
+    int* stream_ids_ptr = nullptr;
+    HIP_DSA(nk::launch_dsa_panel_select(dq.data, pg_arg, batch, nk::kDsaTopK, panels.data, true,
+                                        stream_scratch.data, sbytes, &stream_ids_ptr, stream, swin, nullptr));
+    HIP_DSA(hipStreamSynchronize(stream));
+    std::vector<int> stream_ids(size_t(tc.q) * nk::kDsaTopK);
+    HIP_DSA(hipMemcpy(stream_ids.data(), stream_ids_ptr, stream_ids.size() * sizeof(int), hipMemcpyDeviceToHost));
+    check(std::equal(ref_ids.begin(), ref_ids.begin() + stream_ids.size(), stream_ids.begin()),
+          "streaming windowed panel select ID parity");
     if (tc.q <= 8) continue;
     HIP_DSA(hipMemsetAsync(scores.data, 0xaa, bytes, stream));
     for (int r : {0, 8}) {
@@ -342,6 +478,25 @@ void panel_window_test(hipStream_t stream) {
                                           sub, panels.data, !r, stream, tc.win, retained.data));
     }
     check(!std::memcmp(scores.read(stream).data(), control.data(), bytes), "retained keys and scales");
+    // Multi-batch streaming selection with poisoned retained buffer (regression for C1:
+    // Batch 0 has scan_end < batch.context inside kRetainedKeys; Batch 1 must find packed keys).
+    HIP_DSA(hipMemsetAsync(retained.data, 0x77, retained.bytes(), stream));
+    std::vector<int> retained_stream_ids(size_t(tc.q) * nk::kDsaTopK);
+    for (int r : {0, 8}) {
+      auto sub = batch;
+      sub.first += r;
+      sub.queries = r ? tc.q - r : 8;
+      HIP_DSA(hipMemsetAsync(panels.data, 0x55, panels.bytes(), stream));
+      HIP_DSA(hipMemsetAsync(stream_scratch.data, 0xee, sbytes, stream));
+      int* sub_ptr = nullptr;
+      HIP_DSA(nk::launch_dsa_panel_select(dq.data + r, pg_arg, sub, nk::kDsaTopK, panels.data, !r,
+                                          stream_scratch.data, sbytes, &sub_ptr, stream, swin, retained.data));
+      HIP_DSA(hipStreamSynchronize(stream));
+      HIP_DSA(hipMemcpy(retained_stream_ids.data() + size_t(r) * nk::kDsaTopK, sub_ptr,
+                        size_t(sub.queries) * nk::kDsaTopK * sizeof(int), hipMemcpyDeviceToHost));
+    }
+    check(std::equal(ref_ids.begin(), ref_ids.begin() + retained_stream_ids.size(), retained_stream_ids.begin()),
+          "streaming retained panel select ID parity");
   }
 }
 
@@ -694,6 +849,8 @@ int main(int argc, char** argv) {
         "oversize top-k");
   for (int n : {0, 1, 2048, 2057, 32767, 32768, 32769, 65541, 65551, 122880, 262144}) select_test(n, 2048, stream);
   select_test(479, 1, stream);
+  select_mwg_edge_test(stream);
+  select_window_merge_stress_test(stream);
   index_test(stream);
   panel_index_test(stream, 2115, 19, false);
   panel_index_test(stream, 16384, 256, bench);

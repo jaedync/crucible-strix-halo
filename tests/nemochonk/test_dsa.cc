@@ -361,11 +361,35 @@ void test_long_dsa() {
   }
 }
 
+void test_long_select_helpers() {
+  namespace kd = kernels::dsa_detail;
+  // Multi-workgroup split selection stays bounded and inactive below threshold or >8 queries.
+  CHECK(kd::dsa_mwg_splits(1, 16383) == 1);
+  CHECK(kd::dsa_mwg_splits(1, 16384) == 4);
+  CHECK(kd::dsa_mwg_splits(1, 32768) == 8);
+  CHECK(kd::dsa_mwg_splits(1, 65536) == 16);
+  CHECK(kd::dsa_mwg_splits(1, 262144) == 40);
+  CHECK(kd::dsa_mwg_splits(8, 262144) == 8);
+  CHECK(kd::dsa_mwg_splits(9, 262144) == 1);
+  CHECK(kd::dsa_mwg_select_bytes(1, 16383) == 0);
+  const size_t mwg1 = kd::dsa_mwg_select_bytes(1, 262144, kernels::kDsaTopK);
+  const size_t mwg8 = kd::dsa_mwg_select_bytes(8, 262144, kernels::kDsaTopK);
+  CHECK(mwg1 > 0 && mwg8 > 0);
+  // Both fit well inside the retained panel buffer (~120 MiB; each IndexPanel is 12,352 bytes).
+  constexpr size_t kIndexPanelBytes = 8 * 6 * 16 * 16 + 16 * sizeof(float);
+  const size_t retained_bytes = size_t(kd::kRetainedKeys / 16) * kIndexPanelBytes;
+  CHECK(mwg1 <= retained_bytes && mwg8 <= retained_bytes);
+  // Streaming windowed prefill fits inside the idle GDP input scratch (~99 MiB).
+  const size_t stream_bytes = kd::dsa_stream_select_bytes(kd::kStreamMaxQueries, kernels::kDsaTopK, kd::kStreamWindow);
+  CHECK(stream_bytes > 0 && stream_bytes <= size_t(16896) * 3072 * sizeof(uint16_t));
+}
+
 }  // namespace
 
 int main() {
   test_panel_pages();
   test_radix();
+  test_long_select_helpers();
   test_long_dsa<false>();
   test_long_dsa<true>();
   for (bool mtp : {false, true}) {
