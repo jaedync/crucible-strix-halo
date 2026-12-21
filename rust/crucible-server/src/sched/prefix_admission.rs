@@ -53,15 +53,13 @@ pub(super) fn common_rows(a: &SchedJob, b: &SchedJob, limit: usize, grid: usize)
     // Each Batch has one loaded model, numerics mode, grid and cache. Compare the per-turn state here.
     if a.spec() != b.spec()
         || a.thinking_routes() != b.thinking_routes()
-        || ["tenant", "mtp_prefix", "model", "exact"].iter().any(|key| {
-            match (a.payload.fields.get(*key), b.payload.fields.get(*key)) {
+        || ["tenant", "mtp_prefix", "model", "exact", "ablate", "rope", "lora_ids", "steer_ids", "loop_passes"]
+            .iter()
+            .any(|key| match (a.payload.fields.get(*key), b.payload.fields.get(*key)) {
                 (None, None) => false,
-                (Some(Value::Str(a)), Some(Value::Str(b))) => a != b,
-                (Some(Value::Int(a)), Some(Value::Int(b))) => a != b,
-                (Some(Value::Bool(a)), Some(Value::Bool(b))) => a != b,
+                (Some(a), Some(b)) => !crucible_chat::value::py_eq(a, b),
                 _ => true,
-            }
-        })
+            })
     {
         return 0;
     }
@@ -81,14 +79,26 @@ impl Batch {
         let Some(grid) = self.prefix_grid else { return (0, None) };
         let Some(ids) = text(job) else { return (0, None) };
         let prefix = int_of(job.payload.fields.get("cache_prefix_tokens")).filter(|n| *n > 0);
-        if self.shared.config().model.arch == "nemochonk" {
+        let arch = self.shared.config().model.arch.clone();
+        if arch == "nemochonk" {
             // Only the explicit system/tools boundary is available while the producer is busy.
             // A short settings header costs less than a pass. Do not serialize unrelated prompts on it.
             let cut = prefix.filter(|&n| n >= 256 && n as usize <= ids.len()).unwrap_or(0);
             return (cut as usize, None);
         }
-        let bound = prefix.map_or(ids.len(), |n| n as usize);
-        let stable = ids.len().min(bound) / grid * grid;
+        let paged_qwen4 = grid >= 64 && matches!(arch.as_str(), "qwen4_moe" | "qwen4_exp" | "qwen4_dense");
+        if paged_qwen4 && job.payload.fields.get("exact").is_some_and(Value::truthy) {
+            return (0, None);
+        }
+        // Paged Qwen4/Flash-Next always leave > SMALL_ROW_CHUNK (8) trailing tokens (matching C++
+        // PagedPrefillCut) so the final chunk stays on bulk prefill kernels instead of small-row decode.
+        let tail_limit = if paged_qwen4 {
+            ids.len().saturating_sub(super::batch::SMALL_ROW_CHUNK as usize)
+        } else {
+            ids.len()
+        };
+        let bound = prefix.map_or(tail_limit, |n| (n as usize).min(tail_limit));
+        let stable = bound / grid * grid;
         if stable == 0 {
             return (0, None);
         }
@@ -98,16 +108,28 @@ impl Batch {
             .map_or(0, |n| stable.min(n as usize) / grid * grid);
         let cut = self.waiting.iter().map(|other| common_rows(job, other, stable, grid)).max().unwrap_or(0);
         if cut > marked {
-            (cut, Some(cut))
-        } else {
+            if cut >= self.prefix_min_cut {
+                (cut, Some(cut))
+            } else {
+                (0, None)
+            }
+        } else if marked >= self.prefix_min_cut {
             // A private frontier stays in the producer's slot until close. Only shared marks
             // can supply a portable snapshot while that slot is busy.
             (marked, None)
+        } else {
+            (0, None)
         }
     }
 
     pub(super) fn wait_for_prefix(&mut self, job: &Arc<SchedJob>) -> bool {
         let Some(grid) = self.prefix_grid else { return false };
+        if grid >= 64
+            && matches!(self.shared.config().model.arch.as_str(), "qwen4_moe" | "qwen4_exp" | "qwen4_dense")
+            && job.payload.fields.get("exact").is_some_and(Value::truthy)
+        {
+            return false;
+        }
         // Request IDs never repeat. A cancelled producer disappears before the next admission pass.
         if let Some(entry) = self.prefix_waits.get(&job.key()).and_then(|id| self.active.get(id)) {
             return !entry.ready && entry.prefilled < entry.prefix_cut as i64;
@@ -141,6 +163,11 @@ mod tests {
             ("exact", Value::Bool(true)),
             ("spec", Value::Int(3)),
             ("mtp_prefix", Value::Int(32)),
+            ("ablate", Value::Int(1)),
+            ("rope", Value::Str("yarn:2".into())),
+            ("lora_ids", Value::List(vec![Value::Int(1)])),
+            ("steer_ids", Value::List(vec![Value::Int(2)])),
+            ("loop_passes", Value::Int(2)),
         ] {
             let mut other = request.clone();
             other.insert(key.into(), value);
@@ -215,6 +242,25 @@ mod tests {
         let malformed = make(14, Some(5), Some(2));
         assert_eq!(common_rows(&stock, &malformed, 4, 2), 0);
         assert_ne!(Batch::job_session_key(&stock), Batch::job_session_key(&malformed));
+    }
+
+    #[test]
+    fn prefix_admission_plan_enables_paged_qwen4_with_zero_conversation_cache() {
+        use super::super::batch_backend::prefix_admission_plan;
+        // Auto-fit on Qwen4 with PLE margin sets conversation_cache_mib = 0 while kv_pool_op = true.
+        for arch in ["qwen4_moe", "qwen4_exp", "qwen4_dense"] {
+            assert_eq!(prefix_admission_plan(arch, 0, true, 8, Some(4096), false), (Some(64), 256), "{arch}");
+            assert_eq!(prefix_admission_plan(arch, 2048, true, 8, Some(4096), false), (Some(64), 256), "{arch}");
+            assert_eq!(prefix_admission_plan(arch, 2048, false, 8, Some(4096), false), (None, 0), "{arch}");
+            assert_eq!(prefix_admission_plan(arch, 0, true, 1, Some(4096), false), (None, 0), "{arch}");
+            // H2: CRUCIBLE_EXACT=1 disables off-grid prefix admission cuts on Qwen4/Flash-Next.
+            assert_eq!(prefix_admission_plan(arch, 0, true, 8, Some(4096), true), (None, 0), "{arch} exact");
+        }
+        assert_eq!(prefix_admission_plan("glm5_next", 0, true, 4, Some(2048), false), (Some(2048), 0));
+        assert_eq!(prefix_admission_plan("glm5_next", 0, false, 4, Some(2048), false), (None, 0));
+        // H3: NemoChonk disables host checkpoints when conversation_cache_mib == 0, even though kv_pool=true.
+        assert_eq!(prefix_admission_plan("nemochonk", 0, true, 4, Some(512), false), (None, 0));
+        assert_eq!(prefix_admission_plan("nemochonk", 256, true, 4, Some(512), false), (Some(1), 256));
     }
 
     proptest! {

@@ -306,6 +306,52 @@ struct BatchStageQueue {
 // slot that holds the finished state.
 struct BatchTailSource { bool replayed = false, guarded = false; int slot = -1; };
 
+// Minimum shared-prefix cut for paged KV (matches Rust prefix_admission_plan 256-token floor) so
+// tiny system headers never pay a double prefill launch or churn the host checkpoint LRU.
+inline constexpr size_t kPagedSharedMinTokens = 4 * kKvPageTokens;
+// Match PrefillBatch's kShortPromptRows ceiling (1024) so short prompts <= 1024 tokens never split
+// on tail_cut (preserving PrefillBatch batching and C=1 == C=2+ kernel parity).
+inline constexpr size_t kPagedPreTailMinTokens = 1024;
+
+// Returns a smaller bulk prefill row count when unified paged KV should end a chunk on a 64-token
+// page boundary to persist a reusable GDN checkpoint (either an explicit/inferred shared prefix
+// boundary >= 256 tokens or a pre-tail page boundary on a non-page-aligned prompt with >= 1024 new
+// page-aligned tokens). Always leaves > kMaxRows (8) trailing rows so the final chunk stays on bulk
+// prefill kernels instead of flipping to small-row decode kernels, and never cuts inside an image span.
+inline int PagedPrefillCut(size_t cursor, int rows, size_t prompt_len, int shared_prefix_tokens,
+                           std::span<const ImageInput> images = {}) {
+  if (rows <= 0 || cursor >= prompt_len) return rows;
+  const auto straddles_image = [&](size_t pos) {
+    for (const auto& img : images) {
+      if (img.offset >= 0 && img.End() > img.offset && size_t(img.offset) < pos && pos < size_t(img.End()))
+        return true;
+    }
+    return false;
+  };
+  const size_t chunk_end = cursor + size_t(rows);
+  if (shared_prefix_tokens >= int(kPagedSharedMinTokens)) {
+    size_t shared_cut = (size_t(shared_prefix_tokens) / kKvPageTokens) * kKvPageTokens;
+    if (prompt_len >= shared_cut && prompt_len - shared_cut <= size_t(kMaxRows)) {
+      shared_cut = shared_cut >= kKvPageTokens ? shared_cut - kKvPageTokens : 0;
+    }
+    if (shared_cut >= kPagedSharedMinTokens && shared_cut > cursor && shared_cut < chunk_end &&
+        prompt_len - shared_cut > size_t(kMaxRows) && !straddles_image(shared_cut)) {
+      return int(shared_cut - cursor);
+    }
+  }
+  if (chunk_end == prompt_len && (prompt_len % kKvPageTokens) != 0) {
+    size_t tail_cut = (prompt_len / kKvPageTokens) * kKvPageTokens;
+    if (prompt_len - tail_cut <= size_t(kMaxRows)) {
+      tail_cut = tail_cut >= kKvPageTokens ? tail_cut - kKvPageTokens : 0;
+    }
+    if (tail_cut > cursor && tail_cut - cursor >= kPagedPreTailMinTokens &&
+        prompt_len - tail_cut > size_t(kMaxRows) && !straddles_image(tail_cut)) {
+      return int(tail_cut - cursor);
+    }
+  }
+  return rows;
+}
+
 // Re-send fix B: the shortest prompt that ends a chunk at its final chunk's core cut, so that an
 // extended prompt resumes there. Below it the extra launch is a larger share of the prefill.
 inline constexpr size_t kPreEndMinTokens = 32768;
@@ -1272,14 +1318,14 @@ class BatchSession {
       joined.reset();
       pre_cut = header_cut = false;
     }
-    // Unified paged KV pool: if a shared system-prompt boundary falls inside this bulk chunk on a
-    // 64-token page boundary with > kMaxRows trailing tokens, cut there to save a reusable GDN checkpoint.
-    if (kv_pool_ && bulk && state.options.cache_control == "auto" &&
-        state.options.shared_prefix_tokens >= int(kKvPageTokens)) {
-      const size_t shared_cut = (size_t(state.options.shared_prefix_tokens) / kKvPageTokens) * kKvPageTokens;
-      if (shared_cut > state.cursor && shared_cut < state.cursor + size_t(rows) &&
-          ids.size() - shared_cut > size_t(kMaxRows)) {
-        rows = int(shared_cut - state.cursor);
+    // Unified paged KV pool: cut on a 64-token page boundary for a shared prefix or a non-page-aligned
+    // prompt tail so SaveRecurrentCheckpointAt persists a reusable GDN checkpoint before the final tail.
+    // Skip under CRUCIBLE_EXACT=1 so GDN materialization stays strictly on the cold anchor grid.
+    if (kv_pool_ && bulk && state.options.cache_control == "auto" && !NumericsExact()) {
+      const int cut_rows =
+          PagedPrefillCut(state.cursor, rows, ids.size(), state.options.shared_prefix_tokens, state.options.images);
+      if (cut_rows < rows) {
+        rows = cut_rows;
         joined.reset();
         pre_cut = header_cut = false;
       }
@@ -1481,8 +1527,11 @@ class BatchSession {
         }
         const bool stock_addons =
             state.options.loop_passes == 0 && state.options.ablate == 0 && state.options.addons.IsStock();
+        const bool paged_cut_free = !kv_pool_ || state.options.cache_control != "auto" || NumericsExact() ||
+            PagedPrefillCut(state.cursor, int(rem), state.options.ids.size(),
+                            state.options.shared_prefix_tokens, state.options.images) == int(rem);
         const bool eligible = engine_can_batch && prefill_budget > 0 && stock_addons && !state.from_tail &&
-            !state.options.think_moe_top_k &&
+            !state.options.think_moe_top_k && paged_cut_free &&
             !state.replay && !state.core_point && !has_vision && rem > size_t(kMaxRows) && rem <= kShortPromptRows &&
             (!state.spec || bool(spec_.chunk_stacks)) && total_rows + int(rem) <= prefill_budget &&
             (!cache_.capture || !cache_.next_capture || cache_.next_capture(state.options, state.cursor) >= state.options.ids.size());
@@ -1797,14 +1846,27 @@ class BatchSession {
   void SetPassRows(int rows, int wide_from = 0) {
     static_assert(kMaxRows == 8 && kPackedRows == 32, "the messages name the limits");
     if (rows < kMaxRows || rows > kPackedRows || wide_from < 0) throw std::invalid_argument("packed verify rows must be 8 to 32");
-    if (wide_from && rows > kMaxRows && (slots_ < wide_from || engine_.MaxPassRows() < rows)) rows = kMaxRows;
-    else if (!wide_from && rows > kMaxRows && rows > engine_.MaxPassRows())
+    int engine_max = kPackedRows;
+    if (wide_from && rows > kMaxRows) {
+      if (slots_ < wide_from) {
+        rows = kMaxRows;
+      } else {
+        engine_max = engine_.MaxPassRows();
+        if (engine_max < rows) rows = kMaxRows;
+      }
+    } else if (!wide_from && rows > kMaxRows && rows > engine_.MaxPassRows()) {
       throw std::invalid_argument("this engine runs packed verify passes of at most 8 rows");
+    }
     pass_rows_ = rows;
     wide_from_ = rows > kMaxRows ? wide_from : 0;
+    engine_max_pass_rows_ = std::clamp(engine_max, kMaxRows, kPackedRows);
   }
   int PassRows() const { return pass_rows_; }
   int WideFrom() const { return wide_from_; }
+  int PackedCap(int decoders) const {
+    const int cap = PackedPassRowCap(pass_rows_, wide_from_, decoders);
+    return wide_from_ > 0 ? std::min(engine_max_pass_rows_, cap) : cap;
+  }
 
   // One packed verification pass over every listed request (G6d). Speculative requests propose drafts within
   // their row caps; plain requests take one row. Each request's output equals its solo steps.
@@ -1879,7 +1941,7 @@ class BatchSession {
   std::vector<BatchEvent> VerifyEventsBucket(const std::vector<uint64_t>& ids, const std::vector<bool>& speculative) {
     const double start = Clock();
     BindRoute(*active_.at(ids.front()));
-    const int cap_rows = PackedPassRowCap(pass_rows_, wide_from_, int(ids.size()));
+    const int cap_rows = PackedCap(int(ids.size()));
     std::vector<int> want(ids.size(), 0);
     if (spec_.want && cap_rows > int(ids.size()))
       for (size_t i = 0; i < ids.size(); ++i)
@@ -3347,6 +3409,7 @@ class BatchSession {
   size_t pre_margin_ = kPreEndMargin, header_min_ = kHeaderMinRows;  // SetSavePoints
   int pass_rows_ = kMaxRows;  // SetPassRows
   int wide_from_ = 0;         // SetPassRows: decoders from which a pass uses pass_rows_ (0: always)
+  int engine_max_pass_rows_ = kPackedRows;  // SetPassRows: engine MaxPassRows ceiling in automatic mode
   std::map<uint64_t, std::unique_ptr<Request>> active_;
 };
 }  // namespace crucible

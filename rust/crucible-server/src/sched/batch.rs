@@ -96,6 +96,20 @@ pub fn pass_row_cap(setting: &str, decoders: i64, slots: i64) -> i64 {
     PASS_ROWS
 }
 
+/// Architecture-aware mirror of C++ `PackedPassRowCap` for telemetry (`rows_per_pass`).
+pub fn pass_row_cap_for_arch(arch: &str, setting: &str, decoders: i64, slots: i64) -> i64 {
+    if setting.is_empty() && slots >= WIDE_DECODERS && decoders >= WIDE_DECODERS {
+        match arch {
+            "qwen4_moe" | "qwen4_dense" => {
+                return (decoders * 4).clamp(DEFAULT_PACKED_ROWS, PACKED_ROWS);
+            }
+            "qwen4_exp" if decoders == AR_DECODERS => return PACKED_ROWS,
+            _ => {}
+        }
+    }
+    pass_row_cap(setting, decoders, slots)
+}
+
 /// Mid-generation LIFO-paused request waiting to resume once KV pool pages free up.
 #[derive(Clone)]
 pub struct PausedJob {
@@ -295,6 +309,7 @@ pub struct Batch {
     pub next_id: u128,
     pub prefill_rows: Option<i64>,
     pub(super) prefix_grid: Option<usize>,
+    pub(super) prefix_min_cut: usize,
     pub(super) prefix_waits: HashMap<usize, u64>,
     pub prefill_batch_op: bool,
     pub prefill_batch_rows: Option<i64>,
@@ -377,6 +392,7 @@ impl Batch {
             next_id: 1,
             prefill_rows: None,
             prefix_grid: None,
+            prefix_min_cut: 0,
             prefix_waits: HashMap::new(),
             prefill_batch_op: false,
             prefill_batch_rows: None,
@@ -937,7 +953,8 @@ impl Batch {
                 _ => return protocol("The engine returned an invalid decode row count."),
             }
         } else {
-            pass_row_cap(&self.packed_rows, tokens.len() as i64, self.streams).min(asked)
+            let arch = self.shared.config().model.arch.clone();
+            pass_row_cap_for_arch(arch.as_str(), &self.packed_rows, tokens.len() as i64, self.streams).min(asked)
         };
         let mut stepped = Vec::new();
         for (id, seen) in tokens {
@@ -2731,6 +2748,7 @@ impl Batch {
             || entry.restored
             || entry.vision_slices != 0
             || entry.already_emitted > 0
+            || entry.prefix_cut != 0
             || entry.job.after.is_some()
             // BatchSession runs routed prompts and non-stock addons in individual passes.
             || entry.job.thinking_routes().is_some()
