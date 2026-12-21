@@ -370,6 +370,9 @@ class Network final : public Model {
       }
     }
   }
+#ifdef __HIPCC__
+  const std::string& TrunkDigest() const { return w_.TrunkDigest(); }
+#endif
   bool SupportsPagedKv() const override { return true; }
   std::string SpillIdentityKey(bool draft) const override {
     std::string key = "nemochonk-kv-v2|ckpt=" + checkpoint_root_ +
@@ -1057,7 +1060,7 @@ class Network final : public Model {
   void Mx(float* y, const float* prepared, Scaled w, int m) {
 #ifdef __HIPCC__
     if (w.raw) {
-      gpu::Dense(w.raw,prepared,y,m,w.n,w.k,true);
+      HIP_OK(kernels::DenseDecode(w.raw,prepared,y,m,w.n,w.k,w.n,nullptr));
       Ops::Round(y,m*w.n);
       return;
     }

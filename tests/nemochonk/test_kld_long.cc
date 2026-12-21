@@ -50,6 +50,27 @@ int main() {
   assert(!miss_clear.top1 && !miss_clear.top5);
   q[2] = INFINITY;
   try { Compare(p,q,1); assert(false); } catch (const std::runtime_error&) {}
+  assert(TrunkField("")==R"("trunk":"stock")");
+  const std::string digest(64,'a');
+  assert(TrunkField(digest)=="\"trunk_digest\":\""+digest+"\"");
+  assert(setenv("CRUCIBLE_NEMO_TRUNK","test-pack",1)==0);
+  try {
+    WithStockTrunk([] {
+      assert(!std::getenv("CRUCIBLE_NEMO_TRUNK"));
+      throw std::runtime_error("oracle failed");
+    });
+    assert(false);
+  } catch (const std::runtime_error&) {}
+  auto restored=[] {
+    const auto* value=std::getenv("CRUCIBLE_NEMO_TRUNK");
+    return value && std::string(value)=="test-pack";
+  };
+  assert(restored());
+  WithStockTrunk([] { assert(!std::getenv("CRUCIBLE_NEMO_TRUNK")); });
+  assert(restored());
+  assert(unsetenv("CRUCIBLE_NEMO_TRUNK")==0);
+  WithStockTrunk([] { assert(!std::getenv("CRUCIBLE_NEMO_TRUNK")); });
+  assert(!std::getenv("CRUCIBLE_NEMO_TRUNK"));
   Fake net;
   for (int n : {2050, 4096, 8192}) {
     std::vector<int> ids(n);

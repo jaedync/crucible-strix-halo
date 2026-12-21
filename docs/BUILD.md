@@ -186,7 +186,12 @@ It scores all next-token positions using four-row teacher-forced replay (`kRepla
 The limit applies to the mean KL in each split and each corpus for each selected reference.
 Top-5 measures how often the runtime top five include the reference winner.
 The default reference uses official MXFP8. `--dual-oracle` (alias `--vs-bf16`) also measures raw BF16 trunk projections.
-Both references retain the checkpoint's MXFP4 experts. The candidate uses the built-in runtime pack.
+Both references retain the checkpoint's MXFP4 experts.
+By default, the candidate uses the built-in runtime pack. The JSON contains `"trunk":"stock"`.
+Set `CRUCIBLE_NEMO_TRUNK` to a full-k54 directory to test the sidecar only on the candidate.
+The JSON then contains the verified SHA-256 of `trunk.safetensors` in `trunk_digest`.
+Use `nemochonk_rollback_gpu "$CKPT" --timing-batch` to measure eight simultaneous greedy requests.
+The timing excludes loading, prompt processing and one warm-up trial.
 For a smoke test, run `build/bin/nemochonk_kld_long_gpu "$CKPT" --self-test`.
 For custom data, repeat `--corpus NAME:PATH` with little-endian `.i32` or whitespace-separated text IDs.
 

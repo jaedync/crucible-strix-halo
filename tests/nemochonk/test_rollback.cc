@@ -199,6 +199,41 @@ void TimeDecode(crucible_session_t* session, int spec) {
   }
 }
 
+// Measure the fixed eight-row AR grid. Mixed() checks logit parity, but its
+// variable row counts and host copies cannot measure batch throughput.
+void TimeBatch(crucible_session_t* session) {
+  constexpr int steps=96;
+  constexpr std::array<uint64_t,8> ids{1,2,3,4,5,6,7,8};
+  std::vector<int> reference;
+  for (int trial=0;trial<4;++trial) {
+    Batch batch;
+    for (auto id:ids) {
+      auto& run=batch.runs[id-1];
+      run.tokens.reserve(steps+1);
+      crucible_open_req_t r{};
+      r.struct_size=sizeof(r);
+      r.ids=prompt;
+      r.n_ids=std::size(prompt);
+      r.max_tokens=steps+1;
+      r.stop_mode=CRUCIBLE_STOP_LIST;
+      r.top_p=r.repetition_penalty=1;
+      Check(crucible_session_open(session,id,&r,Batch::Event,&batch));
+      Check(crucible_session_prefill(session,id,nullptr,0,0,Batch::Event,&batch));
+      if (run.error || run.tokens.size()!=1) throw std::runtime_error("missing batch first token");
+    }
+    const auto start=std::chrono::steady_clock::now();
+    for (int i=0;i<steps;++i)
+      Check(crucible_session_step(session,ids.data(),ids.size(),Batch::Event,&batch));
+    const double sec=std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count();
+    if (!trial) reference=batch.runs.front().tokens;
+    for (const auto& run:batch.runs)
+      if (!run.done || run.error || run.tokens.size()!=steps+1 || run.tokens!=reference)
+        throw std::runtime_error("incomplete or unstable batch replay");
+    constexpr int tokens=steps*int(ids.size());
+    if (trial) std::printf("slots=8 spec=0 trial=%d tokens=%d seconds=%.6f tok/s=%.3f\n",trial,tokens,sec,tokens/sec);
+  }
+}
+
 template<class F> void WithSession(const char* root,int slots,F test, int context=1048576) {
   crucible_load_cfg_t cfg{sizeof(cfg),root,context/slots,16,-1,0};
   crucible_engine_t* engine = nullptr;
@@ -221,8 +256,13 @@ template<class F> void WithSession(const char* root,int slots,F test, int contex
 int main(int argc, char** argv) {
   const bool batch=argc==3 && !std::strcmp(argv[2],"--batch");
   const bool timing=argc==3 && !std::strcmp(argv[2],"--timing");
-  if (argc!=2 && !batch && !timing) return 2;
+  const bool rate=argc==3 && !std::strcmp(argv[2],"--timing-batch");
+  if (argc!=2 && !batch && !timing && !rate) return 2;
   try {
+    if (rate) {
+      WithSession(argv[1],8,[](auto*,auto* session,int) { TimeBatch(session); },8*2048);
+      return 0;
+    }
     if (timing) {
       WithSession(argv[1],1,[](auto*,auto* session,int) {
         for (int spec : {0,3}) TimeDecode(session,spec);

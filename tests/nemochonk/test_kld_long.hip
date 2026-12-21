@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Runtime logits use one anonymous disk file (1 MiB per row), regardless of oracle count.
+#define MODULAR_SKIP_SHARED_GLOBALS 1
 #include "kld_long.h"
 #include "kld_heldout.h"
 #include "../../engine/gfx1151/runtime_memory_policy.h"
@@ -107,7 +108,7 @@ void Mode(bool exact) {
   Require(setenv("CRUCIBLE_EXACT",exact ? "1" : "0",1)==0 && crucible::NumericsExact()==exact,"mode error");
 }
 
-void Runtime(const Options& o, FILE* file) {
+std::string Runtime(const Options& o, FILE* file) {
   Mode(false);
   Network net(o.checkpoint,o.capacity);
   for (const auto& c:o.corpora) {
@@ -117,6 +118,7 @@ void Runtime(const Options& o, FILE* file) {
     });
   }
   Require(fflush(file)==0,"cannot flush runtime logits");
+  return net.TrunkDigest();
 }
 
 bool Oracle(const Options& o, FILE* file, bool raw, std::ostream& out) {
@@ -147,9 +149,6 @@ bool Oracle(const Options& o, FILE* file, bool raw, std::ostream& out) {
 int main(int argc, char** argv) {
   try {
     const auto o=Parse(argc,argv);
-    // This branch has the built-in runtime pack. Do not label it as a sidecar run.
-    const char* sidecar=std::getenv("CRUCIBLE_NEMO_TRUNK");
-    Require(!sidecar || !*sidecar,"this build evaluates the built-in Nano runtime; unset CRUCIBLE_NEMO_TRUNK");
     struct OutputGuard {
       std::string path;
       FILE* fp = nullptr;
@@ -169,15 +168,18 @@ int main(int argc, char** argv) {
     Require(fd>=0,"use --scratch-dir with a writable filesystem that supports O_TMPFILE");
     std::unique_ptr<FILE,decltype(&fclose)> file(fdopen(fd,"w+b"),fclose);
     if (!file) { close(fd); throw std::runtime_error("cannot open logit stream"); }
-    Runtime(o,file.get());
+    const auto digest=Runtime(o,file.get());
     std::ostringstream out;
     out << std::setprecision(17) << std::boolalpha << "{\"vocab\":" << kVocab
         << ",\"chunk_rows\":" << kReplayRows << ",\"max_kl\":";
     if (std::isfinite(o.limit)) out << o.limit;
     else out << "null";
-    out << ",\"results\":[";
-    bool pass=Oracle(o,file.get(),false,out);
-    if (o.dual) pass &= Oracle(o,file.get(),true,out);
+    out << ',' << TrunkField(digest) << ",\"results\":[";
+    bool pass=true;
+    WithStockTrunk([&] {
+      pass=Oracle(o,file.get(),false,out);
+      if (o.dual) pass &= Oracle(o,file.get(),true,out);
+    });
     out << "],\"pass\":" << pass << "}\n";
     std::cout << out.str();
     if (json_out.fp) {
