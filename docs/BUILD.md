@@ -191,7 +191,9 @@ By default, the candidate uses the built-in runtime pack. The JSON contains `"tr
 Set `CRUCIBLE_NEMO_TRUNK` to a full-k54 directory to test the sidecar only on the candidate.
 The JSON then contains the verified SHA-256 of `trunk.safetensors` in `trunk_digest`.
 Use `nemochonk_rollback_gpu "$CKPT" --timing-batch` to measure eight simultaneous greedy requests.
-The timing excludes loading, prompt processing and one warm-up trial.
+The batch timing excludes loading, prompt processing, one warm-up trial and request completion.
+For one request, `--timing` reports the original rate including the last call.
+It also reports `steady_tps` before that call, which can include a cache replay.
 For a smoke test, run `build/bin/nemochonk_kld_long_gpu "$CKPT" --self-test`.
 For custom data, repeat `--corpus NAME:PATH` with little-endian `.i32` or whitespace-separated text IDs.
 

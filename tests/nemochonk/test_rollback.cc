@@ -185,7 +185,13 @@ void TimeDecode(crucible_session_t* session, int spec) {
       Check(crucible_session_prefill(session,id,nullptr,0,0,Record,&run));
     if (run.error || run.tokens.size()!=1) throw std::runtime_error("missing first token");
     const auto start=std::chrono::steady_clock::now();
+    // Keep the original end-to-end interval. Also isolate the last step:
+    // it can replay the generated tail to make the KV prefix reusable.
+    auto last=start;
+    size_t steady=0;
     for (int i=0; !run.done && !run.error && i<=tokens; ++i) {
+      last=std::chrono::steady_clock::now();
+      steady=run.tokens.size()-1;
       if (spec) Check(crucible_session_spec_step(session,id,Record,&run));
       else Check(crucible_session_step(session,&id,1,Record,&run));
     }
@@ -194,8 +200,11 @@ void TimeDecode(crucible_session_t* session, int spec) {
       throw std::runtime_error("incomplete decode benchmark");
     if (!trial) { reference=run.tokens; continue; }
     if (reference!=run.tokens) throw std::runtime_error("unstable greedy replay");
-    std::printf("spec=%d trial=%d tokens=%d seconds=%.6f tok/s=%.3f accepted=%lld proposed=%lld\n",
-                spec,trial,tokens,sec,tokens/sec,(long long)run.accepted,(long long)run.proposed);
+    const double decode=std::chrono::duration<double>(last-start).count();
+    std::printf("spec=%d trial=%d tokens=%d seconds=%.6f tok/s=%.3f accepted=%lld proposed=%lld "
+                "steady_tokens=%zu steady_tps=%.3f last_ms=%.3f\n",
+                spec,trial,tokens,sec,tokens/sec,(long long)run.accepted,(long long)run.proposed,
+                steady,steady/decode,1000*(sec-decode));
   }
 }
 
@@ -214,7 +223,8 @@ void TimeBatch(crucible_session_t* session) {
       r.struct_size=sizeof(r);
       r.ids=prompt;
       r.n_ids=std::size(prompt);
-      r.max_tokens=steps+1;
+      // One more token keeps all eight FinishTail replays outside the interval.
+      r.max_tokens=steps+2;
       r.stop_mode=CRUCIBLE_STOP_LIST;
       r.top_p=r.repetition_penalty=1;
       Check(crucible_session_open(session,id,&r,Batch::Event,&batch));
@@ -227,8 +237,9 @@ void TimeBatch(crucible_session_t* session) {
     const double sec=std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count();
     if (!trial) reference=batch.runs.front().tokens;
     for (const auto& run:batch.runs)
-      if (!run.done || run.error || run.tokens.size()!=steps+1 || run.tokens!=reference)
-        throw std::runtime_error("incomplete or unstable batch replay");
+      if (run.done || run.error || run.tokens.size()!=steps+1 || run.tokens!=reference)
+        throw std::runtime_error("premature completion or unstable batch replay");
+    for (auto id:ids) Check(crucible_session_close(session,id));
     constexpr int tokens=steps*int(ids.size());
     if (trial) std::printf("slots=8 spec=0 trial=%d tokens=%d seconds=%.6f tok/s=%.3f\n",trial,tokens,sec,tokens/sec);
   }
