@@ -159,7 +159,7 @@ void select_mwg_edge_test(hipStream_t stream) {
                                        mwg_scratch.data, mwg_bytes, stream));
     check(ref_ids.read(stream) == mwg_ids.read(stream), "mwg edge-case exact parity");
   }
-  // Mixed visible length: row 0 has visible <= k, row 1 has visible = 65551.
+  // Mixed visible length: row 0 has visible == k (2048), row 1 has visible == k + 1 (2049) across n = 65551.
   const int n = 65551;
   std::vector<float> scores(size_t(2) * n);
   for (int p = 0; p < n; ++p) {
@@ -193,8 +193,8 @@ void select_window_merge_stress_test(hipStream_t stream) {
     full_scores[5 * n + p] = std::numeric_limits<float>::quiet_NaN();          // all NaN
     full_scores[6 * n + p] = (int(rng() % 19) - 9) / 2.0f;                     // quantized ties across windows
     full_scores[7 * n + p] = (p == 255 || p == 4096 + 255) ? 5.0f : -dsa_ref::inf; // H1: Wave-7-only qualifying entries
-    // H2: < k finite scores with old_count % 256 != 0 landing in Subcase A on last_window with dst_buf == 1.
-    full_scores[8 * n + p] = ((p < 100) || (p >= 16384 && p < 16434)) ? float(p) : -dsa_ref::inf;
+    // H2: < k finite scores with old_count % 256 != 0 landing in Subcase A on last_window W5 [20480, 20500) with dst_buf == 1.
+    full_scores[8 * n + p] = ((p < 100) || (p >= 20480 && p < 20495)) ? float(p) : -dsa_ref::inf;
   }
   // Queries 0..6 hit mid-window causal mask; queries 7..8 see all windows through last_window.
   std::vector<int> ref(size_t(q) * k);
