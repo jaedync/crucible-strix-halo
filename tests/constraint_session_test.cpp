@@ -475,6 +475,18 @@ void Refusals() {
   assert(refused(beyond));
   auto illegal = Constrained(5, 4); illegal.ids = {5, 13}; illegal.constraint_from = 1;  // "x" is no JSON start
   assert(refused(illegal));
+  // A secondary stop can be an ordinary vocabulary entry. It must not complete a mandatory
+  // answer during reasoning or during the free-text prefix, including on continuation replay.
+  for (bool thinking : {false, true}) {
+    auto r = Constrained(5, 4, thinking);
+    r.constraint = ConstraintSpec{"structural_tag",
+        R"({"type":"structural_tag","format":{"type":"sequence","elements":[)"
+        R"({"type":"any_text","excludes":["k"]},{"type":"const_string","value":"ka"}]}})", thinking, true};
+    r.stop_ids.push_back(13);  // x is text in this tokenizer.
+    r.ids.push_back(13);
+    r.constraint_from = 1;
+    assert(refused(r));
+  }
   auto scoring = Constrained(5, 1); scoring.top_logprobs = 2;
   assert(refused(scoring));
   // Review H1, plain path: an output so far that ends on the stop token leaves no legal token for the first sample.

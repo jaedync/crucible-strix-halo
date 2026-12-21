@@ -241,6 +241,14 @@ void TriggeredSuffix() {
 
   const ConstraintSpec required{"structural_tag", kVerdict, true, true};
   auto thinking = MakeConstraint(*vocab, required, kThink);
+  assert(thinking->counts.cache_hit && !thinking->Armed());
+  for (auto [end, start] : {std::pair{kStop, -1}, std::pair{kThink, kStop}}) {
+    bool rejected = false;
+    try { MakeConstraint(*vocab, required, end, start); }
+    catch (const ConstraintError& error) { rejected = std::string_view(error.what()).starts_with("constraint_stop:"); }
+    assert(rejected);
+  }
+  assert(!thinking->ExcludeOtherStops(std::vector<int>{kStop, kThink}));
   for (const int id : Ids("VERDICT: MAYBE")) assert(thinking->Accept(id));
   const auto free = Mask(*thinking);
   for (int id : {kStop, other_stop}) {
@@ -251,7 +259,7 @@ void TriggeredSuffix() {
   for (int id : span) assert(thinking->Accept(id));
   assert(thinking->Terminated());
   auto ordinary = MakeConstraint(*vocab, {"structural_tag", kVerdict, true}, kThink);
-  assert(ordinary->counts.cache_hit && ordinary->Allows(kStop));
+  assert(!ordinary->counts.cache_hit && ordinary->Allows(kStop));
   // The highest unmasked target is an early stop. Both samplers must choose the close token instead.
   for (double temperature : {0.0, 1.0}) {
     auto verify = MakeConstraint(*vocab, required, kThink);

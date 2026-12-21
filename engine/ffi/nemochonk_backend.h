@@ -518,7 +518,8 @@ class NemoSession final : public ffi::SessionBackend {
       const int stop_tok = grammar->StopToken();
       const bool has_stop = (r.default_stop && stop_tok == kEos) ||
                             std::find(r.stop_ids.begin(), r.stop_ids.end(), stop_tok) != r.stop_ids.end();
-      Check(has_stop, "constraint_stop: a constrained request must stop on the grammar's stop token");
+      Check(has_stop && grammar->ExcludeOtherStops(r.stop_ids),
+            "constraint_stop: a constrained request must stop on the grammar's stop token");
       const size_t from = r.constraint_from < 0 ? r.ids.size() : size_t(r.constraint_from);
       for (size_t i = from; i < r.ids.size(); ++i) {
         Check(grammar->Accept(r.ids[i]), "constraint_replay: the output so far breaks the constraint");

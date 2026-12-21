@@ -245,9 +245,9 @@ std::vector<uint8_t> SpecialRows(const std::vector<std::string>& tokens, int row
   if (stop >= 0 && stop < rows) special[size_t(stop)] = 0;
   return special;
 }
-// The primary stop is a grammar token. Other stop IDs are special rows. Build the text-only mask once
-// per vocabulary; each request adds its own think-end token when it uses the mask.
-std::vector<uint32_t> ReasoningMask(const std::vector<uint8_t>& special, int stop, int first) {
+// The matcher can consume control tokens that are invisible in the answer. Mandatory answers use
+// a text-only mask, with the phase delimiter and the grammar stop added only where legal.
+std::vector<uint32_t> TextMask(const std::vector<uint8_t>& special, int stop, int first) {
   std::vector<uint32_t> mask((special.size() + 31) / 32);
   for (size_t i = size_t(first); i < special.size(); ++i)
     if (!special[i] && i != size_t(stop)) mask[i / 32] |= 1u << (i % 32);
@@ -735,16 +735,21 @@ struct ConstraintVocab {
                   int think_min_token = 0)
       : info(std::move(info)), rows(rows), stop(stop), think_min_token(think_min_token),
         special(std::make_shared<const std::vector<uint8_t>>(std::move(special))),
-        reasoning_mask(std::make_shared<const std::vector<uint32_t>>(ReasoningMask(*this->special, stop, think_min_token))),
+        text_mask(std::make_shared<const std::vector<uint32_t>>(TextMask(*this->special, stop, think_min_token))),
         helper(std::move(init)) {}
   xgrammar::TokenizerInfo info;
   int rows, stop, think_min_token;
   // Tokens the grammar never takes (empty texts: added tokens and pad rows), except the stop token.
   std::shared_ptr<const std::vector<uint8_t>> special;
-  std::shared_ptr<const std::vector<uint32_t>> reasoning_mask;
+  std::shared_ptr<const std::vector<uint32_t>> text_mask;
   HelperClient helper;
   mutable std::mutex mutex;  // the cache and the last run
   using Key = std::tuple<std::string, std::string, bool>;
+  // A suffix starts with any_text, so the whitespace prefix would duplicate matcher paths.
+  // Cache by the compiled prefix, not the phase in which each request opens.
+  static Key GrammarKey(const ConstraintSpec& spec) {
+    return {spec.kind, spec.spec, spec.reasoning && !spec.require_answer};
+  }
   struct Entry {
     Key key;
     xgrammar::CompiledGrammar grammar;
@@ -776,13 +781,14 @@ struct ConstraintVocab {
       lru.pop_back();
     }
   }
-  // Compiles `spec` in the helper and caches the grammar. Throws ConstraintError.
-  xgrammar::CompiledGrammar CompileAndCache(const ConstraintSpec& spec) {
-    if (spec.spec.size() > kMaxSpecBytes) throw ConstraintError("constraint_spec: the spec exceeds kMaxSpecBytes = 1 MiB");
-    const uint32_t kind = KindCode(spec.kind);
+  // Compiles the spec in the helper and caches the grammar. Throws ConstraintError.
+  xgrammar::CompiledGrammar CompileAndCache(const Key& key) {
+    const auto& [name, spec, prefix] = key;
+    if (spec.size() > kMaxSpecBytes) throw ConstraintError("constraint_spec: the spec exceeds kMaxSpecBytes = 1 MiB");
+    const uint32_t kind = KindCode(name);
     if (kind == 3) Refuse(HelperStatus::kKind);
     std::string payload;
-    const ReplyHeader reply = helper.Compile(kind, spec.reasoning, spec.spec, payload);
+    const ReplyHeader reply = helper.Compile(kind, prefix, spec, payload);
     HelperStatus status = HelperStatus(reply.status);
     std::optional<xgrammar::CompiledGrammar> grammar;
     if (status == HelperStatus::kOk) {
@@ -802,13 +808,15 @@ struct ConstraintVocab {
       TrimHeap();
       Refuse(status);
     }
-    Insert(Key{spec.kind, spec.spec, spec.reasoning}, *grammar);
+    Insert(key, *grammar);
     // Return transient DecodeGrammar picojson DOM and any LRU-evicted grammar pages in one trim pass.
     TrimHeap();
     return *grammar;
   }
   std::shared_ptr<Constraint> Open(const xgrammar::CompiledGrammar& grammar, const ConstraintSpec& spec, int think_end,
                                    int think_start = -1) {
+    if (spec.require_answer && spec.reasoning && (think_end == stop || think_start == stop))
+      throw ConstraintError("constraint_stop: a constrained request must stop on the grammar's stop token");
     std::unique_ptr<GrammarState> state;
     try {
       state = std::make_unique<XgrammarState>(grammar, rows, special);
@@ -816,7 +824,7 @@ struct ConstraintVocab {
       Refuse(HelperStatus::kMatcher);
     }
     return std::make_shared<Constraint>(std::move(state), rows, stop, spec.reasoning, think_end, think_start,
-                                        think_min_token, spec.require_answer ? reasoning_mask : nullptr);
+                                        think_min_token, spec.require_answer ? text_mask : nullptr);
   }
 };
 
@@ -1019,12 +1027,12 @@ size_t ConstraintCacheEntries(const ConstraintVocab& vocab) {
 std::shared_ptr<Constraint> MakeConstraint(ConstraintVocab& vocab, const ConstraintSpec& spec, int think_end,
                                            int think_start) {
   const auto start = HelperClock::now();
-  const ConstraintVocab::Key key{spec.kind, spec.spec, spec.reasoning};
+  const auto key = ConstraintVocab::GrammarKey(spec);
   int hit = 1;
   auto grammar = vocab.Find(key);
   if (!grammar) {
     hit = 0;
-    grammar = vocab.CompileAndCache(spec);
+    grammar = vocab.CompileAndCache(key);
   }
   auto constraint = vocab.Open(*grammar, spec, think_end, think_start);
   constraint->counts.cache_hit = hit;
@@ -1046,7 +1054,7 @@ class ConstraintService {
   }
 
   CompileStatus Compile(const ConstraintSpec& spec) {
-    const ConstraintVocab::Key key{spec.kind, spec.spec, spec.reasoning};
+    const auto key = ConstraintVocab::GrammarKey(spec);
     std::lock_guard lock(mutex_);
     if (vocab_ && vocab_->Find(key)) return {CompileState::kReady, ""};
     if (const auto refused = refused_index_.find(key); refused != refused_index_.end())
@@ -1062,7 +1070,7 @@ class ConstraintService {
   }
 
   std::shared_ptr<Constraint> Open(const ConstraintSpec& spec, int think_end, int think_start = -1) {
-    const ConstraintVocab::Key key{spec.kind, spec.spec, spec.reasoning};
+    const auto key = ConstraintVocab::GrammarKey(spec);
     std::shared_ptr<ConstraintVocab> vocab;
     {
       std::lock_guard lock(mutex_);
@@ -1094,7 +1102,7 @@ class ConstraintService {
       std::string refusal;
       try {
         if (!vocab) vocab = load_();  // the first compile loads the vocabulary here, off the serve loop
-        vocab->CompileAndCache(ConstraintSpec{std::get<0>(key), std::get<1>(key), std::get<2>(key)});
+        vocab->CompileAndCache(key);
       } catch (const ConstraintError& error) {
         refusal = error.what();
       } catch (const std::exception&) {

@@ -3199,6 +3199,38 @@ int main(int argc,char** argv) {
         "json_schema",
         R"({"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"],"additionalProperties":false})",
         true};
+    // Native control tokens disappear from the answer. A control between VERD and ICT must not
+    // hide the first marker from the grammar and permit a conflicting second verdict.
+    const std::string verdict =
+        R"({"type":"structural_tag","format":{"type":"sequence","elements":[)"
+        R"({"type":"any_text","excludes":["VERDICT: "]},{"type":"const_string","value":"VERDICT: "},)"
+        R"({"type":"or","elements":[{"type":"const_string","value":"PASS"},{"type":"const_string","value":"FAIL"}]}]}})";
+    for (int phase : {0, 1, 2}) {
+      auto answer = crucible::MakeConstraint(*vocab, {"structural_tag", verdict, phase != 0, true}, kThinkEnd, kThinkStart);
+      std::vector<uint32_t> mask;
+      const auto check_controls = [&] {
+        answer->FillMask(mask);
+        for (int id : {kToolCalls, kArgs}) {
+          assert(!answer->Accept(id) && !answer->Allows(id) && !crucible::MaskAllows(mask, id));
+          assert(answer->WalkDrafts(std::vector<int>{id, tok('I')}) == 0);
+        }
+      };
+      check_controls();
+      if (phase == 2) {
+        assert(answer->Accept(kThinkStart) && answer->Accept(tok('x')));
+        check_controls();
+        assert(answer->Accept(kThinkEnd));
+        check_controls();
+      }
+      for (char ch : std::string("Notes\nVERD")) assert(answer->Accept(tok(ch)));
+      check_controls();
+      for (char ch : std::string("ICT: FA")) assert(answer->Accept(tok(ch)));
+      check_controls();
+      assert(answer->Accept(tok('I')) && answer->Accept(tok('L')));
+      answer->FillMask(mask);
+      assert(crucible::MaskAllows(mask, kEos) && answer->Accept(kEos) && answer->Terminated());
+    }
+
     // Path A: optional [THINK] -> masked reasoning (control tokens 0..63 except [/THINK] rejected) -> [/THINK] -> JSON -> EOS.
     auto c = crucible::MakeConstraint(*vocab, json_spec, kThinkEnd, kThinkStart);
     assert(!c->Armed() && !c->Free());

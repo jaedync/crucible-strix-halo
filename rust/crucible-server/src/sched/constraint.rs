@@ -14,33 +14,8 @@ pub static ENGINE_CODES: &[(&str, &str)] = &[
     ("constraint_scoring", "logprobs is not supported with structured output."),
 ];
 
-/// structured.py: ENGINE_TEXTS (the compile helper's refusals)
-pub static ENGINE_TEXTS: &[(&str, &str)] = &[
-    (
-        "constraint_limit: the grammar compile exceeds kHelperDeadlineMs = 5000",
-        "The response format or strict tool schema exceeds the grammar compile time limit (5 s).",
-    ),
-    (
-        "constraint_limit: the grammar compile exceeds kHelperMemoryBytes = 2 GiB",
-        "The response format or strict tool schema exceeds the grammar compile memory limit (2 GiB).",
-    ),
-    (
-        "constraint_limit: the compiled grammar exceeds kMaxGrammarBytes = 128 MiB",
-        "The response format or strict tool schema exceeds the compiled grammar size limit (128 MiB).",
-    ),
-    (
-        "constraint_compile: the grammar compiler stopped on this schema",
-        "The grammar compiler stopped on this response format or strict tool schema.",
-    ),
-    (
-        "constraint_spec: the spec exceeds kMaxSpecBytes = 1 MiB",
-        "The structured output spec exceeds its size limit (1 MiB).",
-    ),
-    (
-        "constraint_busy: the grammar compile queue is full (kCompileQueue = 8)",
-        "The engine is compiling too many structured output grammars. Retry the request.",
-    ),
-];
+/// Keep the batch and HTTP error messages identical for mixed engine and server versions.
+pub static ENGINE_TEXTS: &[(&str, &str)] = &crate::structured::ENGINE_TEXTS;
 
 /// structured.py: PENDING_CODE
 pub const PENDING_CODE: &str = "constraint_pending";

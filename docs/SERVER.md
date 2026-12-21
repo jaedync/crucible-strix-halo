@@ -686,7 +686,7 @@ For example, send this body to `POST /v1/chat/completions`:
 
 ```json
 {
-  "messages": [{"role": "user", "content": "Review the change: remove the null check. Give findings first. End with VERDICT: followed by a space and PASS or FAIL."}],
+  "messages": [{"role": "user", "content": "Review the change: remove the null check. Give findings first. End with plain text, without Markdown: VERDICT: followed by a space and PASS or FAIL."}],
   "enable_thinking": true,
   "max_tokens": 2048,
   "response_format": {
@@ -699,12 +699,14 @@ For example, send this body to `POST /v1/chat/completions`:
 
 The findings can have any format. The first exact `VERDICT: ` in the answer starts the suffix.
 The space is part of the trigger. A quoted marker also starts the suffix.
-The engine permits only `PASS` or `FAIL` after it.
+A near match such as `**VERDICT:** PASS` stays in the findings. Ask for a plain marker without Markdown.
+After the exact marker, the engine permits only `PASS` or `FAIL`.
 Then the engine permits only the end-of-turn token. It cannot add a newline or a second verdict.
 A marker in reasoning before `</think>` does not start the suffix.
 
 For `POST /v1/responses`, put the same format object in `text.format`.
 Read only the answer text, not the reasoning. Wait for `finish_reason: "stop"` on Chat or `status: "completed"` on Responses.
+Set `max_tokens` or `max_output_tokens` high enough for the reasoning, findings, verdict and end token.
 A token limit can interrupt the findings or the suffix. Treat an incomplete reply as a missing verdict, even if a label appears.
 Match the exact marker and label at the end of the answer.
 The grammar controls the format, not the accuracy of the verdict.

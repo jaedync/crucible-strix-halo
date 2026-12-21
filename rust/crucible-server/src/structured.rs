@@ -631,7 +631,11 @@ pub const ENGINE_CODES: [(&str, &str); 9] = [
 ];
 
 /// The compile helper's refusals (engine/runtime/constraint_helper.h HelperMessage).
-pub const ENGINE_TEXTS: [(&str, &str); 6] = [
+pub const ENGINE_TEXTS: [(&str, &str); 7] = [
+    (
+        "unknown constraint field; check the serve protocol documentation",
+        "This engine does not support the requested output constraint. Update the engine to match the server.",
+    ),
     (
         "constraint_limit: the grammar compile exceeds kHelperDeadlineMs = 5000",
         "The response format or strict tool schema exceeds the grammar compile time limit (5 s).",

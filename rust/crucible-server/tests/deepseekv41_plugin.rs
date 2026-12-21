@@ -599,6 +599,24 @@ fn check_triggered_suffix(link: &PluginServeLineLink, tokens: &[String]) {
     .unwrap();
     let request = validate_request(&body, "chat", &ValidateOptions::new("crucible")).unwrap();
     let constraint = crucible_server::structured::engine_constraint(&request).unwrap();
+    // The synthetic sampler prefers the ID after the last prompt ID: 7 is a secondary EOS,
+    // listed in the model config but not in the tokenizer's added tokens.
+    for ids in [vec![5, 6], vec![5, 3, 6]] {
+        let line = pyjson::dumps(&Value::Dict(crucible_server::dict! {
+            "op" => "open", "request_id" => 15,
+            "request" => crucible_server::dict! {
+                "ids" => ids.into_iter().map(Value::Int).collect::<Vec<_>>(), "constraint_from" => 1,
+                "constraint" => constraint.clone(), "max_tokens" => 1, "temperature" => 0.0, "think_end_id" => 3,
+            },
+        }));
+        open_constrained(link, &line);
+        link.send(r#"{"op":"prefill","request_id":15}"#).unwrap();
+        let token = link.recv(5.0).unwrap();
+        assert_ne!(int_of(token.get("id")), Some(7), "early EOS: {token:?}");
+        let done = link.recv(5.0).unwrap();
+        assert_eq!(done.get("finish_reason").and_then(Value::as_str), Some("length"));
+        assert_eq!(link.recv(5.0).unwrap().get("event").and_then(Value::as_str), Some("batch_end"));
+    }
     let mut ids = vec![Value::Int(5), Value::Int(6), Value::Int(3)]; // prompt, reasoning, </think>
     ids.extend("\n\nChecks.\nVERDICT: ".chars().map(|c| {
         let text = c.to_string();
@@ -633,8 +651,9 @@ fn check_triggered_suffix(link: &PluginServeLineLink, tokens: &[String]) {
 fn deepseekv41_live_dlopen_logprobs_xgrammar_and_multitoken_tool_sampling() {
     let so = find_deepseekv41_host_so();
     let ckpt = scratch("live-canon-full");
-    fs::write(ckpt.join("config.json"), tiny_deepseek_v41_config_json()).unwrap();
-    // Write a 256-token ByteLevel tokenizer matching tiny_deepseek_v41_config_json (vocab_size=256, eos=1).
+    let config = tiny_deepseek_v41_config_json().replace(r#""eos_token_id": 1"#, r#""eos_token_id": [1, 7]"#);
+    fs::write(ckpt.join("config.json"), config).unwrap();
+    // ID 1 is the primary EOS. ID 7 has a regular ByteLevel entry.
     let mut vocab = Dict::new();
     let mut id_to_text = vec![String::new(); 256];
     let added = [
