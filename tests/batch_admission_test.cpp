@@ -340,6 +340,12 @@ void CheckStartHostMemoryGpuReclaim() {
   assert(StartHostMemoryFromMeminfo(base + "GPUReclaim: 31457280 kB\nGPUReclaim: 31457280 kB\n") == none);
   assert(StartHostMemoryFromMeminfo(base + "GPUReclaim:extra 31457280 kB\n") == none);   // prefix spoofing
   assert(StartHostMemoryFromMeminfo(base + "GPUReclaim:pages 0\n") == none);
+  // Without MemAvailable there is no base, so the pool credit has nothing to add to (the DeepSeek head screen reads the same).
+  assert(!MemAvailableLessCmaFromMeminfo("MemTotal: 134217728 kB\nGPUReclaim: 31457280 kB\n"));
+  assert(!StartHostMemoryFromMeminfo("MemTotal: 134217728 kB\nMemFree: 1 kB\nCached: 1 kB\nGPUReclaim: 31457280 kB\n"));
+  assert(!MemAvailableLessCmaFromMeminfo("MemAvailable:extra 5 kB\n"));  // exact key
+  assert(!MemAvailableLessCmaFromMeminfo("MemAvailable: -0 kB\n"));      // digits only
+  assert(MemAvailableLessCmaFromMeminfo("MemAvailable: 4 kB\nCmaFree: 1 kB\n") == 3 * 1024);
   // A rest line twice, MemTotal twice, a bad rest line: no credit.
   for (const char* dup : {"Slab: 1 kB\nSlab: 1 kB\n", "MemTotal: 131156752 kB\n", "Slab: x kB\n", "Zswap: 9 KiB\n"})
     assert(StartHostMemoryFromMeminfo(base + dup + "GPUReclaim: 31457280 kB\n") == none);

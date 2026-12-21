@@ -383,17 +383,9 @@ inline size_t HostFreeBytes() {
   std::ostringstream all;
   all << file.rdbuf();
   const std::string text = all.str();
-  std::istringstream lines(text);
-  size_t available = 0, cma = 0;
-  for (std::string line; std::getline(lines, line);) {
-    if (!line.starts_with("MemAvailable:") && !line.starts_with("CmaFree:")) continue;
-    std::istringstream input(line);
-    std::string key, unit, extra;
-    size_t kib;
-    if (!(input >> key >> kib >> unit) || unit != "kB" || input >> extra || kib > SIZE_MAX / 1024) return 0;
-    (key == "MemAvailable:" ? available : cma) = kib * 1024;
-  }
-  const size_t base = available > cma ? available - cma : 0;
+  const std::optional<uint64_t> available = crucible::MemAvailableLessCmaFromMeminfo(text);
+  if (!available) return 0;
+  const size_t base = size_t(*available);
   uint64_t total = 0;
   const uint64_t credit = crucible::GpuReclaimCreditFromMeminfo(text, &total);
   if (credit == 0) return base;

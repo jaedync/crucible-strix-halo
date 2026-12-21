@@ -33,6 +33,27 @@ inline MeminfoLine ParseMeminfoLine(const std::string& line) {
   return parsed;
 }
 
+// MemAvailable less CmaFree, in bytes, from the text of /proc/meminfo: the base of every host-memory guard. The keys are
+// compared exactly and the values go through ParseMeminfoLine. A missing or malformed MemAvailable line (or a malformed
+// CmaFree line) gives no number; a missing CmaFree line counts as 0. The last line of a key wins.
+inline std::optional<uint64_t> MemAvailableLessCmaFromMeminfo(const std::string& text) {
+  std::optional<uint64_t> available;
+  uint64_t cma_free = 0;
+  std::istringstream file(text);
+  for (std::string line; std::getline(file, line);) {
+    std::istringstream first(line);
+    std::string key;
+    first >> key;
+    if (key != "MemAvailable:" && key != "CmaFree:") continue;
+    const MeminfoLine parsed = ParseMeminfoLine(line);
+    if (!parsed.bytes) return std::nullopt;
+    if (key == "MemAvailable:") available = *parsed.bytes;
+    else cma_free = *parsed.bytes;
+  }
+  if (!available) return std::nullopt;
+  return *available > cma_free ? *available - cma_free : 0;
+}
+
 // The credit that the amdgpu TTM page pool of freed GPU buffers (GPUReclaim, kernels 7.x) adds at a start fit. The kernel
 // keeps the pool out of MemAvailable, but the next GPU allocation takes pages from it first, so a start right after
 // another GPU process ended would be refused for memory that is free. The run-time guards do not use it: a host
@@ -69,8 +90,8 @@ inline uint64_t GpuReclaimCreditFromMeminfo(const std::string& text, uint64_t* t
     else if (is_total) total = parsed.bytes;
     else accounted = SaturatedSum(accounted, *parsed.bytes);
   }
-  if (total_bytes && total) *total_bytes = *total;
   if (!rest_ok || !seen.count("MemFree:") || !seen.count("Cached:") || !total || *total <= accounted) return 0;
+  if (total_bytes) *total_bytes = *total;
   return std::min(gpu_reclaim.value_or(0), *total - accounted);
 }
 

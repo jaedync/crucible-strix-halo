@@ -31,22 +31,7 @@ class AdmissionRefused : public std::runtime_error {
 // OOM kill. No CmaFree line (a kernel without CMA) counts as 0. A malformed MemAvailable or CmaFree line: no number.
 // Not counted: page cache inside CMA pages, which MemAvailable shows as reclaimable.
 inline std::optional<uint64_t> HostMemoryFromMeminfo(const std::string& text) {
-  std::optional<uint64_t> available;
-  uint64_t cma_free = 0;
-  std::istringstream file(text);
-  for (std::string line; std::getline(file, line);) {
-    const bool is_available = line.starts_with("MemAvailable:"), is_cma = line.starts_with("CmaFree:");
-    if (!is_available && !is_cma) continue;
-    std::istringstream input(line);
-    std::string key, unit, extra;
-    uint64_t kib;
-    if (!(input >> key >> kib >> unit) || unit != "kB" || input >> extra ||
-        kib > UINT64_MAX / 1024) return std::nullopt;
-    if (is_available) available = kib * 1024;
-    else cma_free = kib * 1024;
-  }
-  if (!available) return std::nullopt;
-  return *available > cma_free ? *available - cma_free : 0;
+  return MemAvailableLessCmaFromMeminfo(text);
 }
 
 // The host memory that a start fit reads: HostMemoryFromMeminfo plus the credit above, never above MemTotal, and never
