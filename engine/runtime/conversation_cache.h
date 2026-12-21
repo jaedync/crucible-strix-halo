@@ -147,12 +147,12 @@ class PrefixCache {
   // and the host can hold both copies above the reserve.
   template<class Tier, class Freed>
   bool ReserveHost(size_t bytes, size_t host_bytes, uint64_t available, uint64_t reserve, Tier tier, Freed freed,
-                   DeferredEviction* deferred = nullptr) {
-    if (!bytes || bytes > budget_) return false;
+                   DeferredEviction* deferred = nullptr, bool check_budget = true) {
+    if (!bytes || (check_budget && bytes > budget_)) return false;
     const uint64_t needed = reserve + host_bytes;
     const uint64_t short_by = needed > available ? needed - available : 0;
     const size_t held = bytes_ + Outside();
-    const size_t over = held + bytes > budget_ ? held + bytes - budget_ : 0;
+    const size_t over = check_budget && held + bytes > budget_ ? held + bytes - budget_ : 0;
     if (!over && !short_by) return true;
     std::vector<std::pair<int, typename std::list<Entry>::iterator>> order;
     for (auto it = entries_.end(); it != entries_.begin();) {

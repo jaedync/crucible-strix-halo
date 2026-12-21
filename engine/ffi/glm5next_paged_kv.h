@@ -327,9 +327,8 @@ class Glm5NextPagedKvManager {
     };
 
     AdmitStatus st = try_open();
-    if (st != AdmitStatus::Admitted && spill_store_ && kv_pool_->Counts().spilling_pages > 0) {
-      spill_store_->Flush();
-      DrainSpillCompletions();
+    if (st != AdmitStatus::Admitted && spill_store_ &&
+        WaitForAdmissionSpills(*kv_pool_, *spill_store_, plan, [this] { DrainSpillCompletions(); })) {
       EnsurePagesOrExpand(plan.new_pages_needed, plan.cold_matched_pages);
       st = try_open();
     }

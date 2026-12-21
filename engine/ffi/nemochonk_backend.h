@@ -560,8 +560,13 @@ class NemoSession final : public ffi::SessionBackend {
         EnsurePagesOrExpand(plan.new_pages_needed, plan.cold_matched_pages);
         plan = kv_pool_->PlanPrefix(pool_tenant, r.ids, img_spans, paged_match);
       }
-      if (spill_store_ && WaitForAdmissionSpills(*kv_pool_, *spill_store_, plan, [this] { DrainSpillCompletions(); }))
+      if (spill_store_ && WaitForAdmissionSpills(*kv_pool_, *spill_store_, plan, [this] { DrainSpillCompletions(); })) {
         plan = plan_open();
+        if (!kv_pool_->CanAdmitPlan(plan) || NeedsLowWaterExpand(plan.new_pages_needed, plan.cold_matched_pages)) {
+          EnsurePagesOrExpand(plan.new_pages_needed, plan.cold_matched_pages);
+          plan = plan_open();
+        }
+      }
       if (!kv_pool_->CanAdmitPlan(plan)) {
         throw ffi::Failure(CRUCIBLE_E_REFUSED, "kv_pool_busy: unified KV pool active pages full");
       }

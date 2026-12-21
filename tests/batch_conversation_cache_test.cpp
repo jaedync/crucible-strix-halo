@@ -1781,5 +1781,39 @@ int main() {
     assert(!cache.CaptureTail(hist, policy, 64, size_t(7)<<30, [&] { return tail(21, 0); }));
     assert(cache.Bytes() <= 256);
   }
+  {
+    // Round 1 H1 + M2 regressions:
+    // A: concurrent smaller MakeRoom succeeds while an oversized staged read pushes Outside() above budget.
+    // B: oversized MakeRoom evicts evictable Session entries when host RAM above reserve is tight.
+    // M2: HasSharedKey returns "present" (non-direct refusal) instead of "protected".
+    BatchConversationCache<Snapshot> cache(400, ledger);
+    const uint64_t reserve = uint64_t(8) << 30;
+    size_t staged = 0;
+    cache.SetOutside([&] { return staged; });
+    assert(cache.MakeRoom(512, reserve + 4096));
+    staged = 512;
+    assert(cache.MakeRoom(128, reserve + 4096));
+    staged = 0;
+
+    // Populate 350 B of evictable Session tail, then request a 512 B oversized read with only 200 B free above reserve.
+    const auto tail = [&](size_t length) {
+      auto s = std::make_shared<Snapshot>(); s->hist.assign(ids.begin(), ids.begin() + length);
+      s->resume.length = length; s->bytes.resize(32);
+      return std::shared_ptr<const Snapshot>(s);
+    };
+    assert(cache.CaptureTail(std::span<const int>(ids.data(), 18), policy, 350, reserve + 4096, [&] { return tail(18); }));
+    assert(cache.Bytes() == 350);
+    assert(cache.MakeRoom(512, reserve + 200));
+    assert(cache.Bytes() == 0);
+
+    // M2: duplicate Session capture on an existing Shared key refuses with "present", not "protected".
+    const CacheFrontier shared_f{16, CacheRetention::Shared, false};
+    const CacheFrontier sess_f{16, CacheRetention::Session, false};
+    assert(cache.Capture(ids, policy, shared_f, 100, reserve + 4096, [&] { return snapshot(16); }));
+    assert(!cache.Capture(ids, policy, sess_f, 100, reserve + 4096, [&] { return snapshot(16); }));
+    assert(std::string_view(cache.LastRefusal()) == "present");
+    assert(!cache.CaptureTail(std::span<const int>(ids.data(), 16), policy, 100, reserve + 4096, [&] { return tail(16); }));
+    assert(std::string_view(cache.LastRefusal()) == "present");
+  }
   assert(ledger->allocated == ledger->released);
 }

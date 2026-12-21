@@ -287,8 +287,13 @@ class QsaUnifiedKvController {
       EnsurePagesOrExpand(plan.new_pages_needed, plan.cold_matched_pages);
       plan = kv_pool_->PlanPrefix(pool_tenant, prompt_tokens, images, matched_tokens);
     }
-    if (spill_store_ && WaitForAdmissionSpills(*kv_pool_, *spill_store_, plan, [this] { DrainSpillCompletions(); }))
+    if (spill_store_ && WaitForAdmissionSpills(*kv_pool_, *spill_store_, plan, [this] { DrainSpillCompletions(); })) {
       plan = plan_open();
+      if (!kv_pool_->CanAdmitPlan(plan) || NeedsLowWaterExpand(plan.new_pages_needed, plan.cold_matched_pages)) {
+        EnsurePagesOrExpand(plan.new_pages_needed, plan.cold_matched_pages);
+        plan = plan_open();
+      }
+    }
     if (!kv_pool_->CanAdmitPlan(plan)) {
       res.busy = true;
       res.error = "kv_pool_busy: unified KV pool active pages full";

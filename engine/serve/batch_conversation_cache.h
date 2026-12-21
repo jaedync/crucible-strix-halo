@@ -308,7 +308,7 @@ class BatchConversationCache {
     Try(hist.size());
     if (policy.spec != 0 || policy.mtp_prefix != 0 || policy.prefill_rows < 1 || hist.empty()) return Refuse("policy");
     if (!bytes || bytes > cache_.Budget()) return Refuse("budget");
-    if (HasSharedKey(hist, policy)) return Refuse("protected");
+    if (HasSharedKey(hist, policy)) return Refuse("present");
     const uint64_t parent = Parent(hist, policy);  // before eviction can remove it
     const uint64_t lineage = LineageFor(hist, policy);  // the miss ledger, also before eviction
     const bool proven = ExtendsProven(hist, policy);  // also before eviction
@@ -348,7 +348,7 @@ class BatchConversationCache {
       return Refuse("policy");
     if (!bytes || bytes > cache_.Budget()) return Refuse("budget");
     if (frontier.retention == CacheRetention::Session && HasSharedKey(ids.first(frontier.position), policy))
-      return Refuse("protected");
+      return Refuse("present");
     // Older Session frontiers that this one extends leave first.
     // A tail is never superseded by a prompt frontier: replay makes it the most valuable entry (G15).
     // A speculative frontier (past the boundary) is a speculative tail: a retry of this prompt, or a next turn that
@@ -476,21 +476,17 @@ class BatchConversationCache {
       refusal_ = "budget";
       return false;
     }
-    // Slot checkpoints and shared prefixes can leave less than one disk state of room.
-    // Lookup consumes a staged snapshot without inserting it. ReadRoom still checks the
-    // staging cap, outstanding allocations and free memory before the reader starts.
+    // Slot checkpoints and shared prefixes can leave less than one disk state of room, and a
+    // concurrent oversized staged read can push cache_.Outside() past room. Lookup consumes staged
+    // snapshots without inserting them into RAM, so bypass the budget cap while still enforcing
+    // HostReserve / keep_free and evicting eligible victims when host RAM is tight.
     size_t room = cache_.Budget();
     if (incoming == CacheRetention::Session) {
       cache_.ForEach([&](const Item& item) {
         if (item.snapshot->retention == CacheRetention::Shared) room -= item.bytes;
       });
     }
-    if (bytes > room) {
-      const uint64_t reserve = std::max(HostReserve(), keep_free);
-      if (available >= reserve && bytes <= available - reserve) return true;
-      refusal_ = "host";
-      return false;
-    }
+    const bool check_budget = bytes <= room && cache_.Outside() <= room - bytes;
     read_ahead_ = std::move(read_ahead);
     read_ahead_evicted_ = std::move(evicted);
     keep_free_ = keep_free;
@@ -499,7 +495,7 @@ class BatchConversationCache {
       BatchConversationCache& cache;
       ~Reset() { cache.read_ahead_ = {}, cache.read_ahead_evicted_ = {}, cache.keep_free_ = 0, cache.reading_ = false; }
     } reset{*this};
-    if (!Admit(bytes, available, incoming)) return false;
+    if (!Admit(bytes, available, incoming, false, false, {}, nullptr, check_budget)) return false;
     if (!read_ahead_kept_) return true;
     refusal_ = "spill";
     return false;
@@ -1239,7 +1235,7 @@ class BatchConversationCache {
   // next turn of a session that has no slot (tests/slot_copy_soak_test.cpp).
   bool Admit(size_t bytes, uint64_t available, CacheRetention incoming,
              bool resident = false, bool speculative = false, const SharedSave& share = {},
-             DeferredEviction* deferred = nullptr) {
+             DeferredEviction* deferred = nullptr, bool check_budget = true) {
     std::lock_guard lock(index_mutex_);
     const uint64_t reserve = std::max<uint64_t>(HostReserve(), keep_free_);
     const size_t host_bytes = share.host_bytes && share.host_bytes < bytes ? share.host_bytes : bytes;
@@ -1258,7 +1254,9 @@ class BatchConversationCache {
     } reset{*kept_, newest_, shared_floor_};
     const auto freed = [&](const Item& item) { return Freed(item, share.kept); };
     // No eviction needed: skip the plan.
-    if (cache_.ReserveHost(bytes, host_bytes, available, reserve, [](const Item&) { return -1; }, freed)) return true;
+    if (cache_.ReserveHost(bytes, host_bytes, available, reserve, [](const Item&) { return -1; }, freed, nullptr,
+                           check_budget))
+      return true;
     const auto plan = Plan();
     // Review M1: the waiting resume points that the floor does not back (they do not extend it) and that the disk does
     // not keep. They outlast the floor (kWaitingAlone). Each other waiting point outlasts it as before.
@@ -1286,7 +1284,7 @@ class BatchConversationCache {
           if (&item == shared_floor_) return int(kSharedFloor);
           if (alone.contains(&item)) return int(kWaitingAlone);
           return tier;
-        }, freed, deferred)) {
+        }, freed, deferred, check_budget)) {
       SpillVictims(available, host_bytes);
       return true;
     }
