@@ -1215,6 +1215,7 @@ void CheckDecodeHotPathDoesNoHostProbes() {
     opts.reserve_bytes = 1ULL << 30;
     opts.state_dir = (root / "state").string();
     opts.state_disk_gib = 1;
+    opts.state_disk_max_temp_c = 73;
     opts.state_disk_write_gib_per_day = 10;
     NemoSession session(model, 1024, true, 64, true, 2, {}, opts);
     std::atomic<int> pressure_probes{0};
@@ -2362,6 +2363,7 @@ static void CheckSpillRestart() {
   NemoPagedOptions opts;
   opts.kv_pool_pages = 16;
   opts.state_disk_gib = 1;
+  opts.state_disk_max_temp_c = 73;
   opts.state_disk_write_gib_per_day = 10;
   OpenRequest r;
   r.max_tokens = 1;
@@ -3377,6 +3379,7 @@ int main(int argc,char** argv) {
       opts.kv_pool_pages = 8;
       opts.state_dir = spill_dir;
       opts.state_disk_gib = 1;
+      opts.state_disk_max_temp_c = 73;
       opts.state_disk_write_gib_per_day = 10;
       NemoSession session(model, 512, true, 128, true, 4, {}, opts);
       // The write-through count below needs an open thermal gate, whatever the real drive reads.

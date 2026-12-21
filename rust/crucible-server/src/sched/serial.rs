@@ -67,7 +67,8 @@ impl Default for SerialOptions {
 pub fn serial_arguments(o: &SerialOptions) -> Vec<String> {
     let mut arguments =
         vec![o.executable.clone(), "serve".into(), o.checkpoint.clone(), "--ctx".into(), o.context.to_string()];
-    if o.conversation_cache_mib != 0 {
+    let checkpoint = std::path::Path::new(&o.checkpoint);
+    if o.conversation_cache_mib != 0 || crate::cli::formats::is_qwen4(checkpoint) || crate::cli::formats::is_flashnext(checkpoint) {
         arguments.extend(["--conversation-cache-mib".to_string(), o.conversation_cache_mib.to_string()]);
     }
     if let Some(prefill) = o.prefill {

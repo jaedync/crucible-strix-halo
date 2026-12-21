@@ -218,6 +218,8 @@ void TestSpillTransitions() {
   cfg.max_pending_bytes = 40;
   cfg.max_pending_aux_bytes = 32;
   cfg.daily_write_cap_bytes = 192;
+  cfg.thermal_gate_enabled = true;
+  cfg.max_nvme_temp_c = 73;
   cfg.max_rate_bytes_per_sec = 256;
   cfg.burst_bytes = 48;
   SpillBudget budget(cfg);

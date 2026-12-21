@@ -640,6 +640,7 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
     kopts.state_dir = settings.state_dir;
     kopts.state_disk_gib = settings.state_disk_gib;
     kopts.state_disk_write_gib_per_day = settings.state_disk_write_gib_per_day;
+    kopts.state_disk_max_temp_c = settings.state_disk_max_temp_c;
     kopts.state_disk_write_delay_ms = settings.state_disk_write_delay_ms;
     kopts.spill_identity = std::move(spill_identity);
     kv_mgr_ = std::make_unique<glm5next::Glm5NextPagedKvManager>(dw.cfg, *storage_, std::move(kopts));

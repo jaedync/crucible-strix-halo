@@ -1404,8 +1404,7 @@ def run_checks(host, s, measure=False, offer_private_runtime=True, nvme_read_che
         verdict = settings_mod.state_dir_verdict(home, s.repo, sd)
         if problem and verdict.code not in CONTENT_CODES:
             add("state-dir", "State folder", "fail", problem,
-                "Use a folder that only you can change, for example ./crucible setup --state-dir ~/.cache/crucible/states "
-                "or a folder of its own on another disk", ("start",))
+                "Use ./crucible setup --state-dir DIR with a private folder on a local SSD.", ("start",))
         elif problem and not (s.work / "server.pid").exists():
             add("state-dir", "State folder", "warn", f"{problem} The server stops at start if "
                 "the folder holds a file that is not a Crucible state file", "Use a new, empty folder: ./crucible setup --state-dir DIR")
@@ -1413,7 +1412,11 @@ def run_checks(host, s, measure=False, offer_private_runtime=True, nvme_read_che
             add("state-dir", "State folder", "pass", str(sd))
         _disk_speed(host, s, add, measure)
     else:
-        why = settings_mod.YARN_STATE_REASON if getattr(s, "state_off_yarn", False) else "--no-state-dir"
+        why = "--no-state-dir" if getattr(s, "no_state_dir", False) else "no state folder"
+        if getattr(s, "state_off_yarn", False):
+            why = settings_mod.YARN_STATE_REASON
+        elif getattr(s, "state_off_ssd", False):
+            why = "no local SSD detected for the default folder"
         add("state-dir", "State folder", "skip", f"the conversation cache stays in memory ({why})")
     _nvme_health_check(host, s, add, _proc_mounts(host))
     _nvme_read_rate_check(host, s, add, measure, nvme_read_check)

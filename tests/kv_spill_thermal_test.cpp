@@ -70,10 +70,19 @@ struct Host {
 
 SpillDecision Spill(double celsius) {
   crucible::SpillTicket ticket;
-  return crucible::SpillBudget().TryEnqueue(8192, 1, 1, celsius, ticket);
+  crucible::SpillBudgetConfig cfg;
+  cfg.thermal_gate_enabled = true;
+  cfg.max_nvme_temp_c = 75;
+  return crucible::SpillBudget(cfg).TryEnqueue(8192, 1, 1, celsius, ticket);
 }
 
 void TestDestination() {
+  crucible::SpillBudget budget;
+  assert(!budget.Config().thermal_gate_enabled && budget.Config().max_nvme_temp_c == 0);
+  assert(budget.Config().daily_write_cap_bytes == (300ULL << 30));
+  crucible::SpillTicket ticket;
+  assert(budget.TryEnqueue(8192, 1, 1, INFINITY, ticket) == SpillDecision::Enqueue);
+  assert(Spill(74.9) == SpillDecision::Enqueue && Spill(75) == SpillDecision::DropThermal);
   Host h;
   h.Block("nvme0n1p2", h.Dev(2));
   Write(h.proc / "self/mountinfo", "1 0 " + h.Dev(2) + " / / rw - ext4 /dev/nvme0n1p2 rw");
@@ -324,6 +333,8 @@ void TestSensorChanges() {
   reader.Configure(h.state, h.sys, h.proc);
   std::mt19937 rng(221);
   crucible::SpillBudgetConfig cfg;
+  cfg.thermal_gate_enabled = true;
+  cfg.max_nvme_temp_c = 73.0;
   cfg.daily_write_cap_bytes = 32;
   cfg.max_rate_bytes_per_sec = 4;
   cfg.burst_bytes = 8;

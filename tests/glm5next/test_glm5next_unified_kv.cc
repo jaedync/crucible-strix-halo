@@ -323,6 +323,7 @@ static void TestPrefixSharingTenantIsolationAndSsdSpill() {
   opts.mtp_enabled = true;
   opts.state_dir = spill_dir.string();
   opts.state_disk_gib = 1;
+  opts.state_disk_max_temp_c = 73;
   opts.state_disk_write_gib_per_day = 10;
   opts.spill_identity = "glm5next-spill-v1|exact=0|mtp=1";
 
@@ -636,7 +637,7 @@ static void TestEnsureCapacityAndServeWireProtocol() {
     ServeConfig scfg;
     scfg.checkpoint = ckpt_dir.string();
     scfg.args = {"--streams", "2", "--ctx", "512", "--state-dir", "/tmp/mock-state",
-                 "--state-disk-gib", "12", "--state-disk-write-gib-per-day", "150",
+                 "--state-disk-gib", "12", "--state-disk-write-gib-per-day", "UNLIMITED", "--state-disk-max-temp-c", "75",
                  "--state-disk-write-delay-ms", "25", "--fit", "on"};
     Glm5NextHostServe serve(
         scfg,
@@ -650,7 +651,7 @@ static void TestEnsureCapacityAndServeWireProtocol() {
 
     CHECK(captured.state_dir == "/tmp/mock-state");
     CHECK(captured.state_disk_gib == 12);
-    CHECK(captured.state_disk_write_gib_per_day == 150);
+    CHECK(captured.state_disk_write_gib_per_day == -1 && captured.state_disk_max_temp_c == 75);
     CHECK(captured.state_disk_write_delay_ms == 25);
     CHECK(captured.fit == true);
     CHECK(!lines.empty() && lines[0].find("\"kv_pool\":true") != std::string::npos);
@@ -1192,6 +1193,7 @@ static void TestDecodeCommitDoesNoThermalSysfsProbes() {
   opts.mtp_enabled = false;
   opts.state_dir = (root / "state").string();
   opts.state_disk_gib = 1;
+  opts.state_disk_max_temp_c = 73;
   opts.state_disk_write_gib_per_day = 10;
   opts.spill_identity = "glm5next-hotpath-v1";
   {
@@ -1485,6 +1487,7 @@ static void TestSpillRestart() {
   opts.max_slots = 4;
   opts.cache_budget_bytes = 32ULL << 20;
   opts.state_disk_gib = 1;
+  opts.state_disk_max_temp_c = 73;
   opts.state_disk_write_gib_per_day = 10;
   opts.spill_identity = "glm-restart";
   for (size_t expected : {0, 128, 192}) {

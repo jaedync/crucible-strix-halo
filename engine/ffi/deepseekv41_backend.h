@@ -644,6 +644,7 @@ inline Dsv41PagedKvOptions PlanDsv41PagedKvOptions(
   o.state_dir = sc.state_dir;
   o.state_disk_gib = sc.state_disk_gib;
   o.state_disk_write_gib_per_day = sc.state_disk_write_gib_per_day;
+  o.state_disk_max_temp_c = sc.state_disk_max_temp_c;
   o.state_disk_write_delay_ms = sc.state_disk_write_delay_ms;
   o.spill_identity = std::move(spill_identity);
   return o;
@@ -654,7 +655,7 @@ inline std::unique_ptr<Dsv41ConversationCache> MakeDsv41HostCache(const SessionC
   const uint64_t reserve = static_cast<uint64_t>(std::max(0, sc.host_reserve_mib)) << 20;
   return std::make_unique<Dsv41ConversationCache>(
       budget, nullptr, static_cast<size_t>(std::max(1, sc.slots)), reserve, sc.cache_probation,
-      60.0 * static_cast<double>(std::max(1, sc.cache_idle_minutes)));
+      60.0 * static_cast<double>(sc.cache_idle_minutes));
 }
 
 struct Dsv41CapturePoint {
@@ -1998,9 +1999,10 @@ class DeepseekV41HostServe final : public ServeBackend {
       else if (a == "--slot-resume") sc.slot_resume = ParseStrictIntArg(need("--slot-resume"), 0, 1, "--slot-resume") == 1;
       else if (a == "--slot-checkpoints") sc.slot_checkpoints = ParseStrictIntArg(need("--slot-checkpoints"), 0, 1, "--slot-checkpoints") == 1;
       else if (a == "--cache-probation") sc.cache_probation = ParseStrictIntArg(need("--cache-probation"), 0, 1, "--cache-probation") == 1;
-      else if (a == "--cache-idle-minutes") sc.cache_idle_minutes = ParseStrictIntArg(need("--cache-idle-minutes"), 1, 10080, "--cache-idle-minutes");
+      else if (a == "--cache-idle-minutes") sc.cache_idle_minutes = ParseStrictIntArg(need("--cache-idle-minutes"), 0, 10080, "--cache-idle-minutes");
       else if (a == "--state-disk-gib") sc.state_disk_gib = ParseStrictIntArg(need("--state-disk-gib"), 1, 65536, "--state-disk-gib");
-      else if (a == "--state-disk-write-gib-per-day") sc.state_disk_write_gib_per_day = ParseStrictIntArg(need("--state-disk-write-gib-per-day"), 0, 65536, "--state-disk-write-gib-per-day");
+      else if (a == "--state-disk-write-gib-per-day") sc.state_disk_write_gib_per_day = ParseServeDiskLimit(ParseDailyWriteGiB, need(a.c_str()));
+      else if (a == "--state-disk-max-temp-c") sc.state_disk_max_temp_c = ParseServeDiskLimit(ParseDiskMaxTemp, need(a.c_str()));
       else if (a == "--state-disk-write-delay-ms") sc.state_disk_write_delay_ms = ParseStrictIntArg(need("--state-disk-write-delay-ms"), 0, 60000, "--state-disk-write-delay-ms");
       else if (a == "--kv-idle-shrink-seconds") sc.kv_idle_shrink_seconds = ParseKvIdleShrinkSeconds(need(a.c_str()));
       else if (a == "--kv-pages-per-segment" || a == "--kv-pool-pages") {

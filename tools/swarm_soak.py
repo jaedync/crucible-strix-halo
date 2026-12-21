@@ -1055,8 +1055,8 @@ def run_canary(cfg: SwarmConfig, model: str, stats: _SwarmStats, manager: _Serve
     return digest
 
 
-def _configured_answer_room(server_args: str, default: int = 1024) -> int:
-    """Parse --thinking-answer-room from server_args (defaults to 1024 when omitted)."""
+def _configured_answer_room(server_args: str, default: int = 0) -> int:
+    """The soak's short requests use the 1024-token floor for explicit auto mode."""
     try:
         tokens = shlex.split(server_args or "")
     except ValueError:
@@ -1070,7 +1070,7 @@ def _configured_answer_room(server_args: str, default: int = 1024) -> int:
             val = tok.split("=", 1)[1]
         if val is not None:
             try:
-                room = max(0, int(val))
+                room = 1024 if val == "auto" else max(0, int(val))
             except ValueError:
                 pass
     return room

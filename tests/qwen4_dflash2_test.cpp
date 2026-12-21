@@ -259,7 +259,7 @@ void TestServeDFlashSettings() {
 
   bool threw_replay = false;
   try {
-    std::vector<std::string_view> bad2{"--dflash", "/tmp/dflash2", "--session-replay", "1"};
+    std::vector<std::string_view> bad2{"--dflash", "/tmp/dflash2", "--session-replay", "1", "--conversation-cache-mib", "0"};
     (void)ParseServeSettings(bad2);
   } catch (const std::runtime_error&) { threw_replay = true; }
   assert(threw_replay);

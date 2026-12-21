@@ -228,6 +228,7 @@ engine/runtime/state_root.h	engine/runtime/state_root.h	runtime	Where the state 
 engine/runtime/state_private_dir.h	engine/runtime/state_private_dir.h	runtime	The private state folders, made one name at a time from the root folder with no link (host copy: tools/crucible_cli/private_dir.py).	New file (state-dir-race, Nov 18): review cache-folder-r4 L-A.
 engine/runtime/state_epoch.h	engine/runtime/state_epoch.h	runtime	State epoch slot that tools/state_epoch.py stamps; input of the state identity.	New file (cache-epoch); tests/state_epoch_test.cpp.
 engine/runtime/state_switches.h	engine/runtime/state_switches.h	runtime	Which CRUCIBLE_* switches are part of a state identity, with a reason each.	New file (cache-epoch); tests/state_epoch_test.cpp.
+engine/runtime/state_disk_limits.h	engine/runtime/state_disk_limits.h	runtime	Default SSD spill and state-dir write-budget and thermal guard limits.	New file (opt-in-defaults); tests/state_disk_test.cpp.
 engine/exl3/kernels/sub2_mul1.h	engine/exl3/kernels/sub2_mul1.h	exl3/kernels	Scheduled mul1 products, integer lane pairs and exact dual dots for wave32 decode.	New file; tests/exl3_sub2_test.cpp
 engine/exl3/kernels/lane_window.h	engine/exl3/kernels/lane_window.h	exl3/kernels	Lane geometry and trellis state extraction of DecodeLane, host-visible for tests/lane_window_test.cpp (K7, K8, K3.5).	New file (packs).
 engine/layers/ple_row_codec.h	engine/layers/ple_row_codec.h	layers	N-gram row codec of PleGatherKernel (8-bit n-gram table), host-visible for tests/ple_row_codec_test.cpp.	New file (packs).

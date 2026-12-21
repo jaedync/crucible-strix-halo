@@ -25,8 +25,9 @@ crucible serve "$CKPT" --ctx 32768
 ```
 
 Without `--ctx`, the server uses 262144 tokens, the highest context without YaRN.
-The batched server then also uses a 9700 MiB conversation cache with `--host-reserve-mib 11264`, as `./crucible start`.
-`--serial` keeps the cache off.
+Qwen4 and Flash-Next share prefixes in the paged KV pool. The separate host cache defaults to 0 MiB.
+With `--serial`, fixed short slots or `CRUCIBLE_LOOP_ADAPTER`, the default is 2048 MiB instead.
+Use `--conversation-cache-mib N` to set the budget explicitly.
 When the layout does not fit the free memory, the memory fit starts a smaller cache, then a lower `--ctx`, and prints why.
 
 These commands assume exclusive use of your own GPU.
@@ -89,7 +90,7 @@ The `X-Crucible-Adapted` response header and the `crucible_adapted` log entry id
 Each entry reports the known context limit per slot in `max_model_len` and `context_length`.
 Looped IDs use the lower of the slot limit and the loop limit.
 The response also includes `crucible_version`. Use `GET /v1/crucible/version` for the version and the git commit.
-By default, interactive CLI runs check GitHub Releases once every 12 hours; pass `--no-update-check`, `--offline`, or `CRUCIBLE_NO_UPDATE_CHECK=1` to disable startup checks.
+Startup checks are off by default. Use `--update-check` or `CRUCIBLE_UPDATE_CHECK=1` to check GitHub Releases at startup.
 Run `build/crucible update --check` or `./crucible update --check` to check GitHub manually (see [Updates](UPDATES.md)).
 
 ### Readiness and load
@@ -307,10 +308,7 @@ The server protects itself against a bad client:
   [docs/QWEN4.md](QWEN4.md#batch-exactness). Logprobs stay the raw model values.
 - `max_tokens` or `max_completion_tokens`: a positive integer. When the request has neither field, the default is `max`:
   all the context room after the prompt. The flag `--default-max-tokens N|max` changes the default (see [Server defaults](#server-defaults)).
-  With thinking on, the server keeps room for the answer (see below). A thinking request with a `max_tokens` below 1280
-  is served with thinking off. This includes a request with no count under `--default-max-tokens 128`.
-  See `--min-thinking-tokens` below. Send a large value, for example 8192, for real
-  thinking.
+  Use `--thinking-answer-room N` to reserve tokens for an answer. The default is 0.
 - `stop`: one string or at most four strings, each with 1 to 4096 UTF-8 bytes.
   Null, an empty list, or an omitted field disables text stops.
 - `stream`: `true` or `false`.
@@ -397,16 +395,16 @@ For models with a thinking end tag, the server separates the output at that tag:
   of turn makes no call, and the guard keeps the token as before. The `<invoke>` form counts. A forced `tool_choice`
   gets the policy check, and `tool_call_from_reasoning` is a count, not `true`.
 
-The server keeps room for the answer, with Halogen's rule (Halogen 0.11 to 0.15):
+By default, thinking can use the full token limit. To reserve tokens for the answer:
 
-- The answer room is `max(1024, 15% of max_tokens)` tokens, after `--clamp-max-tokens`.
-  `--thinking-answer-room N` sets it to N tokens. `0` turns it off.
+- Set `--thinking-answer-room N` to reserve N tokens. The default is `0` (off).
+- Use `--thinking-answer-room auto` for `max(1024, 15% of max_tokens)` after clamping.
 - A thinking budget can close the block earlier: `max_thinking_tokens`, or the aliases `thinking_budget_tokens`,
   `thinking_budget`, and `thinking_token_budget` (two different values give HTTP 400).
   `--max-thinking-tokens N` sets a server default. The request value wins.
 - The block closes after `max(1, max_tokens - room)` generated tokens, or after the budget if it is smaller.
   The server then writes Qwen's budget sentence, `</think>`, and two newlines. These tokens count against `max_tokens`.
-- With the default room and a `max_tokens` of 1025 or less, the block would close after 1 token, and the reasoning would be only Qwen's budget sentence.
+- With `--thinking-answer-room auto` and a `max_tokens` of 1025 or less, the block would close after 1 token, and the reasoning would be only Qwen's budget sentence.
   This happens only with `--min-thinking-tokens 0` or an explicit thinking budget. See the next rule.
 - `--min-thinking-tokens N` (default 256, range 0 to 262144) skips thinking when the room leaves too little.
   The rule applies to a chat request with thinking on and no explicit thinking budget (from the request or `--max-thinking-tokens`).
@@ -417,7 +415,7 @@ The server keeps room for the answer, with Halogen's rule (Halogen 0.11 to 0.15)
   An explicit thinking budget never skips. `--thinking-answer-room 0` never skips. `--min-thinking-tokens 0` turns the rule off.
   The limit of 256 is the point where the forced close sentence (about 25 tokens) is a large part of the thinking.
   Below it, real thinking has no room.
-- With the default room, a `max_tokens` below 1280 skips thinking. This includes a request with no `max_tokens` under `--default-max-tokens 128`.
+- With `--thinking-answer-room auto`, a `max_tokens` below 1280 skips thinking. This includes a request with no `max_tokens` under `--default-max-tokens 128`.
   To keep thinking, send a `max_tokens` of 1280 or more, or a thinking budget.
 - With `--default-max-tokens max` or `--clamp-max-tokens`, the rule uses the final `max_tokens`. A skip counts the prompt again with thinking off.
 - The server skips only when the request fits the context both with thinking on and with thinking off.
@@ -513,7 +511,7 @@ If the client closed it, the server cancels the request and logs a `crucible_can
 The batch worker then stops the request before its next prefill chunk.
 The serial worker (`--serial`) finishes a disconnected request internally before the next request starts.
 This keeps the engine protocol synchronized.
-With `--conversation-cache-mib 0`, each request resets the sequence state and the server keeps no conversation state.
+On the legacy path, `--conversation-cache-mib 0` disables host snapshots. The shared paged pool can still reuse prefixes.
 With a positive value, the server keeps prompt snapshots in host memory. It enables session replay by default
 ([session replay](SESSION_REPLAY.md)). A restart clears the cache.
 
@@ -568,7 +566,7 @@ The server also skips checkpoint and family penalties in this case. It keeps exp
   uses. The rule applies to that request only.
 - A request that sends `max_tokens` keeps the old rules. The server lowers a count that does not fit the context
   (`--clamp-max-tokens`, the default), or rejects it with `--no-clamp-max-tokens`.
-- With thinking on, the answer room and the think close position use the final count. For example, a context room of 30000
+- With `--thinking-answer-room auto`, the answer room and the think close position use the final count. For example, a context room of 30000
   tokens gives an answer room of 4500 tokens.
 - A prompt that fills the context fails as before, with HTTP 400.
 - A response that uses the whole room ends with `finish_reason` `length`. The usage counts show the tokens that

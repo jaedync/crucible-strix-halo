@@ -82,6 +82,12 @@ fn test_options_are_forwarded() {
     let base =
         || BatchOptions { streams: 2, conversation_cache_mib: 64, session_replay: true, ..BatchOptions::default() };
     let x = || Some("/x".to_string());
+    let unlimited = plan(&BatchOptions {
+        state_dir: x(), state_write_gib_per_day: Some(-1), state_disk_max_temp_c: Some(75), cache_idle_minutes: Some(0), ..base()
+    }).expect("unlimited").engine_options;
+    assert!(unlimited.windows(2).any(|w| w == ["--state-disk-write-gib-per-day", "unlimited"]));
+    assert!(!unlimited.iter().any(|arg| arg == "--cache-idle-minutes"));
+    assert!(unlimited.windows(2).any(|w| w == ["--state-disk-max-temp-c", "75"]));
     let bad: Vec<BatchOptions> = vec![
         BatchOptions { state_dir: Some("relative".into()), ..base() },
         BatchOptions { cache_probation: Some(2), ..base() },
@@ -90,10 +96,10 @@ fn test_options_are_forwarded() {
         BatchOptions { state_disk_gib: Some(10), ..base() },
         BatchOptions { state_dir: x(), state_disk_gib: Some(0), ..base() },
         BatchOptions { state_write_gib_per_day: Some(10), ..base() },
-        BatchOptions { state_dir: x(), state_write_gib_per_day: Some(-1), ..base() },
+        BatchOptions { state_dir: x(), state_write_gib_per_day: Some(-2), ..base() },
         BatchOptions { state_write_delay_ms: Some(10), ..base() },
         BatchOptions { state_dir: x(), state_write_delay_ms: Some(60001), ..base() },
-        BatchOptions { cache_idle_minutes: Some(0), ..base() },
+        BatchOptions { cache_idle_minutes: Some(-1), ..base() },
         BatchOptions { cache_idle_minutes: Some(10081), ..base() },
         BatchOptions { cache_idle_minutes: Some(5), conversation_cache_mib: 0, session_replay: false, ..base() },
     ];

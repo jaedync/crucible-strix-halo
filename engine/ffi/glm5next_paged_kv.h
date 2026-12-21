@@ -61,6 +61,7 @@ struct Glm5NextPagedKvOptions {
   std::string state_dir;
   int state_disk_gib = 64;
   int state_disk_write_gib_per_day = 300;
+  int state_disk_max_temp_c = 0;
   int state_disk_write_delay_ms = 0;
   std::string spill_identity;
 };
@@ -151,13 +152,13 @@ class Glm5NextPagedKvManager {
     pcfg.total_pages = init_s * pps;
     pcfg.page_bytes = geom_.page_payload_bytes;
     pcfg.max_active_sequences = opts_.max_slots;
-    pcfg.spill.daily_write_cap_bytes = uint64_t(std::max(0, opts_.state_disk_write_gib_per_day)) << 30;
+    pcfg.spill.daily_write_cap_bytes = DailyWriteBytes(opts_.state_disk_write_gib_per_day);
     pcfg.spill.max_rate_bytes_per_sec = uint64_t(256) << 20;
     pcfg.spill.burst_bytes = uint64_t(512) << 20;
     pcfg.spill.max_pending_pages = 256;
     pcfg.spill.max_pending_bytes = uint64_t(128) << 20;
-    pcfg.spill.thermal_gate_enabled = true;
-    pcfg.spill.max_nvme_temp_c = 73.0;
+    pcfg.spill.thermal_gate_enabled = opts_.state_disk_max_temp_c > 0;
+    pcfg.spill.max_nvme_temp_c = opts_.state_disk_max_temp_c;
 
     kv_pool_ = std::make_unique<KvPagePool>(pcfg);
     admission_ = std::make_unique<FifoAdmissionController>(*kv_pool_);
@@ -174,8 +175,10 @@ class Glm5NextPagedKvManager {
       scfg.runtime_identity = crucible::nemochonk::KvPageSpillStore::ComputeRuntimeIdentity(
           opts_.spill_identity.empty() ? "glm5next-v1" : opts_.spill_identity);
       spill_store_ = std::make_unique<crucible::nemochonk::KvPageSpillStore>(std::move(scfg));
-      thermal_.Configure(spill_store_->PageDirectory());
-      thermal_.StartSampler();
+      if (pcfg.spill.thermal_gate_enabled) {
+        thermal_.Configure(spill_store_->PageDirectory());
+        thermal_.StartSampler();
+      }
       const PoolClock init_clk = NowClock();
       kv_pool_->RestoreDailyWrittenBytes(init_clk.day_id, spill_store_->ReadDailyLedger(init_clk.day_id));
     }
@@ -970,16 +973,14 @@ class Glm5NextPagedKvManager {
     const double hit_rate = (hits + misses) > 0 ? double(hits) / double(hits + misses) : 0.0;
 
     const bool spill_enabled = (spill_store_ != nullptr);
-    // Without --state-dir no sampler runs, so report null rather than a nominal 40 C.
-    const double nvme_temp =
-        spill_enabled ? thermal_.CachedCelsius() : std::numeric_limits<double>::quiet_NaN();
     const auto& sb = kv_pool_->GetSpillBudget();
+    const double nvme_temp = spill_enabled && sb.Config().thermal_gate_enabled
+        ? thermal_.CachedCelsius() : std::numeric_limits<double>::quiet_NaN();
     const char* spill_state = "disabled";
     if (spill_enabled) {
       if (sb.Config().thermal_gate_enabled && (!std::isfinite(nvme_temp) || !(nvme_temp < sb.Config().max_nvme_temp_c))) {
         spill_state = "throttled_thermal";
-      } else if (sb.Config().daily_write_cap_bytes == 0 ||
-                 sb.DayWrittenBytes() + sb.DayReservedBytes() >= sb.Config().daily_write_cap_bytes) {
+      } else if (sb.DailyLimitReached()) {
         spill_state = "throttled_cap";
       } else if (counts.spilling_pages > 0 || sb.PendingBytes() > 0) {
         spill_state = "spilling";
@@ -1067,7 +1068,7 @@ class Glm5NextPagedKvManager {
         << R"(,"spilled_pages_on_disk":)" << (spill_store_ ? spill_store_->SpilledPagesOnDisk() : 0)
         << R"(,"spilled_bytes_on_disk":)" << (spill_store_ ? spill_store_->SpilledBytesOnDisk() : 0)
         << R"(,"written_today_bytes":)" << sb.DayWrittenBytes()
-        << R"(,"daily_budget_bytes":)" << sb.Config().daily_write_cap_bytes
+        << R"(,"daily_budget_bytes":)" << DailyBudgetJson(sb.Config())
         << R"(,"write_rate_mb_s":)" << std::setprecision(2) << (spill_store_ ? spill_store_->WriteRateMbPerSec() : 0.0)
         << R"(,"pending_bytes":)" << sb.PendingBytes()
         << R"(,"pages_spilled_total":)" << stats.spills_completed

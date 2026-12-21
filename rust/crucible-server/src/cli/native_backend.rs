@@ -208,6 +208,8 @@ pub fn build_native_backend_with_mode(
     }
     opts.state_dir = arg_str(call.get("state_dir"));
     opts.state_disk_gib = arg_int(call.get("state_disk_gib"));
+    opts.state_disk_max_temp_c = arg_int(call.get("state_disk_max_temp_c"));
+    opts.paged_qsa = arg_bool(call.get("paged_qsa")).unwrap_or(false);
     opts.cache_probation = arg_int(call.get("cache_probation"));
     opts.state_write_gib_per_day = arg_int(call.get("state_write_gib_per_day"));
     opts.state_write_delay_ms = arg_int(call.get("state_write_delay_ms"));
