@@ -1,5 +1,6 @@
 // Standalone: c++ -std=c++20 -I. tests/nemochonk/test_linear.cc -o test_linear
 #include "../../engine/model/nemochonk/linear.h"
+#include "../../engine/model/nemochonk/kernels/panel_layout.h"
 
 #include <array>
 #include <bit>
@@ -39,6 +40,31 @@ void e4m3() {
     }
     check(pack_e4m3(sign * 65536.f) == s + 126, "FP8 saturation");
     check(std::isnan(unpack_e4m3(s + 127)), "FP8 reserved code");
+  }
+}
+
+template<int Rows>
+void panel_layout() {
+  using namespace kernels::g64;
+  for (int m = 1; m <= 4096; ++m) {
+    const int padded = PanelRows(m);
+    check(padded >= m && padded - m < 128 && padded % 128 == 0 && padded <= 4096, "BF16 panel capacity");
+    for (int cols : {1, 6, 24, 32, 96, 144}) {
+      std::array<bool, 32 * 144> seen{};
+      const int blocks = ((m + Rows - 1) / Rows) * cols;
+      for (int id = 0; id < blocks; ++id) {
+        const auto [cx, ry] = ProductTile<Rows, true>(id, cols, m);
+        check(cx >= 0 && cx < cols && ry >= 0 && ry * Rows < m, "panel outside grid");
+        check(!seen[ry * cols + cx], "duplicate panel");
+        seen[ry * cols + cx] = true;
+        if (((m + Rows - 1) / Rows * Rows) % 512 == 0) {
+          const auto full = ProductTile<Rows, false>(id, cols, m);
+          check(full.cx == cx && full.ry == ry, "aligned swizzle");
+          constexpr int group = 512 / Rows;
+          check(id == (ry / group * cols + cx) * group + ry % group, "512-row strip order");
+        }
+      }
+    }
   }
 }
 
@@ -136,6 +162,8 @@ void validation() {
 
 int main() {
   e4m3();
+  panel_layout<128>();
+  panel_layout<256>();
   dense();
   experts();
   validation();

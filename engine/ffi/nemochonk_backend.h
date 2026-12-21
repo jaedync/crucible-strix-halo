@@ -881,13 +881,7 @@ class NemoSession final : public ffi::SessionBackend {
       const bool split = capture_grid && grid < end;
       const auto first = split ? chunk.first(size_t(grid - s.cursor)) : chunk;
       const int logits = split ? 0 : want_logits;
-      const size_t aligned = (first.size() / 512) * 512;
-      if (model_.PassRows() >= 512 && first.size() > 512 && aligned != first.size()) {
-        run_span(first.first(aligned), s.cursor, 0);
-        run_span(first.subspan(aligned), s.cursor + int(aligned), logits);
-      } else {
-        run_span(first, s.cursor, logits);
-      }
+      run_span(first, s.cursor, logits);
       if (split) {
         // Recurrent state belongs to the exact row. Capture before the partial page changes it.
         const auto start = Clock::now();

@@ -82,8 +82,8 @@ __global__ void __launch_bounds__(256) Panel3072(Matrix a,const Input* x,float* 
 
 // Each 128-row strip reuses the same activations across 144 GDP output
 // tiles. Match the LDS plane order so every wave reads a contiguous strip.
-template<int K,bool Prepare,bool Activate>
-__global__ void PackPanel(const float* x,uint16_t* dst) {
+template<int K,bool Prepare,bool Activate,bool Full=true>
+__global__ void PackPanel(const float* x,uint16_t* dst,unsigned count=0) {
   // Transpose eight-value vectors in LDS. Each wave reads consecutive
   // inputs, and neighboring lanes write complete cache lines together.
   constexpr int rows=Prepare ? 64 : 8, cols=256/rows;
@@ -97,18 +97,32 @@ __global__ void PackPanel(const float* x,uint16_t* dst) {
     for (int i=0;i<8;++i) {
       const unsigned r=t/32+i*8;
       const unsigned src=(r0+r)*K+c0*8+t%32;
-      reinterpret_cast<uint16_t*>(tile[r])[t%32]=linear::InputValue<Activate>(x,src,true);
+      reinterpret_cast<uint16_t*>(tile[r])[t%32]=
+          (Full || r0+r<count) ? linear::InputValue<Activate>(x,src,true) : 0;
     }
-  } else tile[t/cols][t%cols]=linear::Prepared(x+(r0+t/cols)*K+(c0+t%cols)*8);
+  } else {
+    const unsigned row=r0+t/cols;
+    tile[t/cols][t%cols]=(Full || row<count) ? linear::Prepared(x+row*K+(c0+t%cols)*8) : U32x4{};
+  }
   __syncthreads();
   const unsigned row=r0+t%rows, col=c0+t/rows;
   const unsigned offset=(row/128*(K/8)+col)*128+row%128;
   reinterpret_cast<U32x4*>(dst)[offset]=tile[t%rows][t/rows];
 }
 
+template<int K,bool Prepare=false,bool Activate=false>
+inline hipError_t PackInput(const float* x,uint16_t* packed,int rows) {
+  if (rows<=0) return hipErrorInvalidValue;
+  const int blocks=PanelRows(rows)*K/2048;
+  if (rows%128==0) PackPanel<K,Prepare,Activate><<<blocks,256>>>(x,packed);
+  else PackPanel<K,Prepare,Activate,false><<<blocks,256>>>(x,packed,rows);
+  return hipGetLastError();
+}
+
 // Reuse the packed GDP input for decay and beta. The 96 columns fill
 // three 32-column blocks, with one 32-row output tile per wave.
-static __global__ void __launch_bounds__(64) LogitPanel(Matrix a,const uint16_t* x,float* y) {
+template<bool Full>
+static __global__ void __launch_bounds__(64) LogitPanel(Matrix a,const uint16_t* x,float* y,int rows) {
   using namespace linear;
   struct Stage { U32x4 in[4][64], weight[4][32]; };
   __shared__ Stage stages[2];
@@ -140,6 +154,7 @@ static __global__ void __launch_bounds__(64) LogitPanel(Matrix a,const uint16_t*
 #pragma unroll
   for (int i=0;i<16;++i) {
     const int row=first+(t/32)*32+2*i+(lane>>4);
+    if (!Full && row>=rows) continue;
 #pragma unroll
     for (int h=0;h<2;++h)
       y[row*96+col+(lane&15)+h*16]=format::Expand(format::Bfloat(acc[i/8][h][i%8]));
@@ -147,38 +162,53 @@ static __global__ void __launch_bounds__(64) LogitPanel(Matrix a,const uint16_t*
 }
 
 inline hipError_t ProjectLogits(Matrix a,const uint16_t* packed,float* y,int rows) {
-  if (a.n!=96 || a.k!=3072 || a.bits!=8 || a.panel || rows<=0 || rows%128) return hipErrorInvalidValue;
-  LogitPanel<<<dim3(3,rows/64),64>>>(a,packed,y);
+  if (a.n!=96 || a.k!=3072 || a.bits!=8 || a.panel || rows<=0) return hipErrorInvalidValue;
+  const dim3 grid(3,(rows+63)/64);
+  if (rows%64==0) LogitPanel<true><<<grid,64>>>(a,packed,y,rows);
+  else LogitPanel<false><<<grid,64>>>(a,packed,y,rows);
   return hipGetLastError();
 }
 
-template<int K>
-__global__ void __launch_bounds__(256) PackedDense(Matrix a,const uint16_t* x,float* y) {
+template<int K,bool Full>
+__global__ void __launch_bounds__(256) PackedDense(Matrix a,const uint16_t* x,float* y,int rows) {
   __shared__ linear::PanelStage stages[2];
   const int first=blockIdx.y*128;
-  linear::PanelBody<128,0,true,true>(stages,linear::PanelDense<Q8G64Prefill<false>>{{a}},nullptr,
-      x+first*K,y+first*a.n,128,a.n,K,a.n,false);
+  linear::PanelBody<128,0,true,Full>(stages,linear::PanelDense<Q8G64Prefill<false>>{{a}},nullptr,
+      x+first*K,y+first*a.n,min(rows-first,128),a.n,K,a.n,false);
+}
+
+template<bool Round>
+inline hipError_t ProjectGate(Matrix a,const uint16_t* packed,float* y,int rows) {
+  if (rows<=0 || a.k!=3072 || !a.panel || a.bits!=8 || a.n<=0 || a.n%128) return hipErrorInvalidValue;
+  const dim3 grid(a.n/128,PanelRows(rows)/128);
+  if (rows%128==0) Panel3072<Round,true><<<grid,256>>>(a,packed,y,rows);
+  else Panel3072<Round,false><<<grid,256>>>(a,packed,y,rows);
+  return hipGetLastError();
 }
 
 template<bool Prepare=false,bool Activate=false,bool Round=true>
 inline hipError_t ProjectPanel(Matrix a,const float* x,float* y,int rows,uint16_t* packed,uint16_t* tile=nullptr) {
-  if (a.n%128 || rows<=0 || rows%128) return hipErrorInvalidValue;
+  if (a.n<=0 || a.n%128 || rows<=0 || (a.bits!=8 && (a.bits<4 || a.bits>6)))
+    return hipErrorInvalidValue;
   auto launch=[&]<int K>() {
-    PackPanel<K,Prepare,Activate><<<rows*K/2048,256>>>(x,packed);
-    auto status=hipGetLastError();
+    auto status=PackInput<K,Prepare,Activate>(x,packed,rows);
     if (status!=hipSuccess) return status;
-    if (tile && a.bits!=8 && rows%512==0) return ProjectTiles<Round>(a,packed,y,rows,tile);
+    if (tile && a.bits!=8) return ProjectTiles<Round>(a,packed,y,rows,tile);
     if constexpr (!Round) return hipErrorInvalidValue;
-    dim3 grid(a.n/128,rows/128);
-    if (a.bits==4) LowPanel<4><<<grid,256>>>(a,packed,y);
-    else if (a.bits==5) LowPanel<5><<<grid,256>>>(a,packed,y);
-    else if (a.bits==6) LowPanel<6><<<grid,256>>>(a,packed,y);
-    else if constexpr (K==3072) Panel3072<true,true><<<grid,256>>>(a,packed,y,rows);
-    else PackedDense<K><<<grid,256>>>(a,packed,y);
+    if (a.bits==8 && K==3072) return ProjectGate<true>(a,packed,y,rows);
+    const dim3 grid(a.n/128,PanelRows(rows)/128);
+    auto project=[&]<bool Full>() {
+      if (a.bits==4) LowPanel<4,Full><<<grid,256>>>(a,packed,y,rows);
+      else if (a.bits==5) LowPanel<5,Full><<<grid,256>>>(a,packed,y,rows);
+      else if (a.bits==6) LowPanel<6,Full><<<grid,256>>>(a,packed,y,rows);
+      else if constexpr (K!=3072) PackedDense<K,Full><<<grid,256>>>(a,packed,y,rows);
+    };
+    if (rows%128==0) project.template operator()<true>();
+    else project.template operator()<false>();
     return hipGetLastError();
   };
   if ((a.panel || a.bits!=8) && a.k==3072) return launch.template operator()<3072>();
-  if (a.bits!=8 && a.k==1536 && tile && rows%512==0) return launch.template operator()<1536>();
+  if (a.bits!=8 && a.k==1536 && tile) return launch.template operator()<1536>();
   if (!a.panel && a.k==4096) return launch.template operator()<4096>();
   if (!a.panel && a.k==linear::kMaxDenseK) return launch.template operator()<linear::kMaxDenseK>();
   return hipErrorInvalidValue;
@@ -188,16 +218,14 @@ inline hipError_t ProjectPanel(Matrix a,const float* x,float* y,int rows,uint16_
 // Their packed BF16 output replaces the FP32 intermediate and W2 pack.
 inline hipError_t ProjectDensePair(Matrix w1,Matrix w2,const float* x,float* y,int rows,
                                    uint16_t* packed,uint16_t* mid,uint16_t* tile,const uint16_t* activation) {
-  if (rows<=0 || rows%512 || w1.k!=3072 || w2.n!=3072 || w1.bits!=5 || w2.bits!=5 ||
+  if (rows<=0 || w1.k!=3072 || w2.n!=3072 || w1.bits!=5 || w2.bits!=5 ||
       w1.n!=w2.k || (w1.n!=4096 && w1.n!=linear::kMaxDenseK)) return hipErrorInvalidValue;
-  PackPanel<3072,true,false><<<rows*3072/2048,256>>>(x,packed);
-  auto status=hipGetLastError();
+  auto status=PackInput<3072,true>(x,packed,rows);
   if (status!=hipSuccess) return status;
   ExpandTile<5><<<w1.n*w1.k/4096,256>>>({w1},tile,w1.k);
   status=hipGetLastError();
   if (status!=hipSuccess) return status;
-  TileProduct<128,true><<<rows*w1.n/(128*128),128>>>(packed,tile,mid,w1.n,w1.k,activation);
-  status=hipGetLastError();
+  status=MultiplyTiles<128,true>(packed,tile,mid,w1.n,w1.k,rows,activation);
   if (status!=hipSuccess) return status;
   return ProjectTiles<true>(w2,mid,y,rows,tile);
 }

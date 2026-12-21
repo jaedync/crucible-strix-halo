@@ -12,6 +12,67 @@
 using namespace crucible::nemochonk::kernels;
 using fixture::Buffer;
 
+// Poison the entire unused suffix, including the next tile. Check bytes
+// rather than float equality so signed zero and NaN payloads matter.
+template<class T>
+static void CheckOutput(const Buffer<T>& out,const std::vector<T>& ref,size_t count) {
+  const auto got=out.Get();
+  assert(count<=ref.size() && count<got.size());
+  assert(!std::memcmp(got.data(),ref.data(),count*sizeof(T)));
+  const auto* bytes=reinterpret_cast<const uint8_t*>(got.data());
+  for (size_t i=count*sizeof(T);i<got.size()*sizeof(T);++i) assert(bytes[i]==0xa5);
+}
+
+template<class T>
+static void Poison(const Buffer<T>& buffer) {
+  NK_CHECK(hipMemset(buffer.ptr,0xa5,buffer.n*sizeof(T)));
+}
+
+// Project with the row-major prefill reduction, not the small GEMV tree.
+// Three column tiles catch a truncated 512-row swizzle even at one row.
+static void CheckPartialPanels(int bits,int k) {
+  constexpr int n=384, max_rows=2049;
+  std::mt19937 rng(k+bits);
+  std::vector<uint8_t> codes(n*k*bits/8);
+  std::vector<uint16_t> scales(n*k/(bits==8 ? 64 : 32));
+  std::vector<float> input(max_rows*k);
+  for (auto& x:input) x=(int(rng()%257)-128)/128.f;
+  for (auto& v:codes) v=rng();
+  for (auto& v:scales) v=uint16_t((rng()&0x7f)|0x3b00);
+  Buffer<uint8_t> dc(codes);
+  Buffer<uint16_t> ds(scales), tile(n*k);
+  Buffer<float> dx(input), ref(max_rows*n), out((max_rows+256)*n);
+  g64::Matrix a{dc.ptr,ds.ptr,n,k,bits==8 && k==3072,bits};
+  NK_CHECK(g64::Project<true>(a,dx.ptr,ref.ptr,max_rows,true));
+  const auto rounded=ref.Get();
+  NK_CHECK(g64::Project<false>(a,dx.ptr,ref.ptr,max_rows,true));
+  const auto raw=ref.Get();
+  for (int rows:{1,17,63,64,65,127,128,129,255,256,257,383,384,448,511,512,513,1984,2047,2048,2049}) {
+    const int padded=(rows+127)/128*128;
+    Buffer<uint16_t> packed(padded*k+8);
+    Poison(packed);
+    Poison(out);
+    NK_CHECK(g64::ProjectPanel(a,dx.ptr,out.ptr,rows,packed.ptr,tile.ptr));
+    CheckOutput(out,rounded,rows*n);
+    const auto panels=packed.Get();
+    for (int r=rows;r<padded;++r)
+      for (int j=0;j<k;++j) assert(panels[r/128*128*k+(j/8*128+r%128)*8+j%8]==0);
+    for (int j=0;j<8;++j) assert(panels[padded*k+j]==0xa5a5);
+    if (bits!=8 || a.panel) {
+      Poison(out);
+      if (a.panel) NK_CHECK(g64::ProjectGate<false>(a,packed.ptr,out.ptr,rows));
+      else NK_CHECK(g64::ProjectTiles<false>(a,packed.ptr,out.ptr,rows,tile.ptr));
+      CheckOutput(out,raw,rows*n);
+    }
+    if (bits!=8 && k==3072) {
+      Poison(out);
+      NK_CHECK(g64::ProjectPanel(a,dx.ptr,out.ptr,rows,packed.ptr));
+      CheckOutput(out,rounded,rows*n);
+    }
+  }
+  std::printf("PASS partial Q%d K=%d: bitwise projections, zero padding and output canaries\n",bits,k);
+}
+
 // Check the stored scale and every signed code independently of device unpack.
 template<bool Four>
 static void CheckMatrix(int n, int k) {
@@ -232,6 +293,21 @@ static void CheckGdpPanel() {
   NK_CHECK(g64::Project<true>(logits,dx.ptr,expected.ptr,m));
   NK_CHECK(g64::ProjectLogits(logits,packed.ptr,got.ptr,m));
   assert(std::memcmp(expected.Get().data(),got.Get().data(),m*96*sizeof(float))==0);
+  std::vector<uint16_t> bf(m*n);
+  for (int i=0;i<m*n;++i) bf[i]=__builtin_bit_cast(unsigned,ref[i])>>16;
+  for (int rows:{1,63,64,65,128,129,255,256,257,448,511}) {
+    Poison(y);
+    NK_CHECK(g64::ProjectPanel(a,dx.ptr,y.ptr,rows,packed.ptr,tile.ptr));
+    CheckOutput(y,ref,rows*n);
+    for (bool direct:{true,false}) {
+      Poison(compact);
+      NK_CHECK(g64::ProjectGdpTiles(a,packed.ptr,compact.ptr,rows,tile.ptr,direct));
+      CheckOutput(compact,bf,rows*n);
+    }
+    Poison(got);
+    NK_CHECK(g64::ProjectLogits(logits,packed.ptr,got.ptr,rows));
+    CheckOutput(got,expected.Get(),rows*96);
+  }
 }
 
 // Dense W1 and W2 must use the same MX rounding as the row-major path.
@@ -254,6 +330,17 @@ static void CheckPackedInput() {
     const int row=i/K, col=i%K;
     const int offset=row/128*128*K+(col/8*128+row%128)*8+col%8;
     assert(got[offset]==format::Bfloat(want[i]));
+  }
+  for (int rows:{1,17,63,65,127,129,255}) {
+    Poison(packed);
+    NK_CHECK((g64::PackInput<K,true,Activate>(dx.ptr,packed.ptr,rows)));
+    const auto partial=packed.Get();
+    for (int i=0;i<m*K;++i) {
+      const int row=i/K, col=i%K;
+      const int offset=row/128*128*K+(col/8*128+row%128)*8+col%8;
+      const uint16_t expected=row<rows ? got[offset] : row<(rows+127)/128*128 ? 0 : 0xa5a5;
+      assert(partial[offset]==expected);
+    }
   }
   // Batched decode visits each 512-value strip in two wave loads.
   g64::PackPrepared<Activate><<<m*K/256,256>>>(dx.ptr,packed.ptr);
@@ -305,6 +392,17 @@ static void CheckDensePair(int n) {
   assert(mid.Get()==packed.Get());
   const auto expected=ref.Get();
   assert(std::memcmp(out.Get().data(),expected.data(),m*k*sizeof(float))==0);
+  for (int rows:{1,127,129,256,257,448,511}) {
+    Poison(out);
+    Poison(mid);
+    NK_CHECK(g64::ProjectDensePair(w1,w2,dx.ptr,out.ptr,rows,packed.ptr,mid.ptr,tile.ptr,table.ptr));
+    CheckOutput(out,expected,rows*k);
+    const auto activations=mid.Get();
+    for (int r=rows;r<m;++r) {
+      const uint16_t want=r<(rows+127)/128*128 ? 0 : 0xa5a5;
+      for (int j=0;j<n;++j) assert(activations[r/128*128*n+(j/8*128+r%128)*8+j%8]==want);
+    }
+  }
   // The same rows can straddle a prefix append and take the short paths.
   for (int first:{0,128}) {
     const int rows=first ? m-first : 128;
@@ -403,6 +501,11 @@ static void CheckScreen() {
 }
 
 int main() {
+  for (int bits:{4,5,6,8}) CheckPartialPanels(bits,3072);
+  CheckPartialPanels(6,1536);
+  CheckPartialPanels(6,4096);
+  CheckPartialPanels(8,4096);
+  CheckPartialPanels(8,12288);
   CheckScreen();
   CheckGdpPanel();
   CheckPackedInput<3072,false>();

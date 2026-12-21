@@ -528,6 +528,7 @@ engine/model/nemochonk/kernels/huffman_device.h	engine/model/nemochonk/kernels/h
 engine/model/nemochonk/kernels/huffman_wave.h	engine/model/nemochonk/kernels/huffman_wave.h	model/nemochonk/kernels	Wave32 BF16 Huffman bitstream lane layout helpers.	Tests: tests/nemochonk/kernel_huffman_test.cc.
 engine/model/nemochonk/kernels/mxfp8.h	engine/model/nemochonk/kernels/mxfp8.h	model/nemochonk/kernels	Packed MXFP8 trunk weight packer and R=1..4/prefill GEMM.	Tests: tests/nemochonk/kernel_mx8.hip.
 engine/model/nemochonk/kernels/panel.h	engine/model/nemochonk/kernels/panel.h	model/nemochonk/kernels	128-column two-stage WMMA prefill panels for NemoChonk.	Tests: tests/nemochonk/kernel_linear.hip.
+engine/model/nemochonk/kernels/panel_layout.h	engine/model/nemochonk/kernels/panel_layout.h	model/nemochonk/kernels	Padded panel stride helpers for masked unaligned NemoChonk WMMA prefill.	Tests: tests/nemochonk/test_linear.cc.
 engine/model/nemochonk/kernels/prefill.h	engine/model/nemochonk/kernels/prefill.h	model/nemochonk/kernels	Grouped MXFP4 routed expert prefill planning and GEMM.	Tests: tests/nemochonk/kernel_linear.hip.
 engine/model/nemochonk/kernels/tiled.h	engine/model/nemochonk/kernels/tiled.h	model/nemochonk/kernels	Unified tiled decode and prefill projection entry points.	Tests: tests/nemochonk/kernel_linear.hip.
 engine/model/nemochonk/kernels/tree_layout.h	engine/model/nemochonk/kernels/tree_layout.h	model/nemochonk/kernels	Parent and depth mapping for speculative verification.	Tests: tests/nemochonk/test_tree.hip.

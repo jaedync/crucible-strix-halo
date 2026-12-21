@@ -127,6 +127,14 @@ static_assert(gdp_scratch_bytes() == 0 && kBank == 31653888);
 #ifdef __HIPCC__
 // The exact MXFP8 pack saves more than the workspace and snapshot bank.
 static_assert(sizeof(Workspace)<(1024ULL << 20));
+// Padding is local to transposed BF16 scratch. Q/O share the tile
+// allocation with the expanded matrix, not with the live K/V input.
+static_assert(kernels::g64::PanelRows(kChunk)==kChunk);
+static_assert(sizeof(gpu::Scratch::prepared)>=size_t(kChunk)*kDenseWidth*sizeof(uint16_t));
+static_assert(sizeof(Workspace::mid)>=size_t(kChunk)*kDenseWidth*sizeof(uint16_t));
+static_assert(size_t(4096)*(kWidth+kChunk)<=size_t(kernels::kGdpInput)*kWidth);
+static_assert(offsetof(Workspace,mid)%16==0 && offsetof(Workspace,x)%16==0 &&
+              offsetof(Workspace,shortcut)%16==0 && offsetof(Workspace,gpu)%16==0);
 static_assert(kBank + gpu::kSnapshots + sizeof(Workspace) < (1280ULL << 20));
 #else
 static_assert(2*kBank + sizeof(Workspace) + kStage < (256 << 20));
@@ -573,27 +581,6 @@ class Network final : public Model {
     for (int row : local_rows) {
       Require(row >= 0 && size_t(row) < n, "embed override row out of range");
     }
-#ifdef __HIPCC__
-    const size_t aligned = (n / 512) * 512;
-    if (!exact_ && n > 512 && aligned != n && logits <= int(n - aligned)) {
-      std::vector<int> head_rows, tail_rows;
-      std::vector<float> head_embeds, tail_embeds;
-      for (size_t i = 0; i < local_rows.size(); ++i) {
-        const int row = local_rows[i];
-        const float* src = flat_embeds.data() + i * size_t(kWidth);
-        if (size_t(row) < aligned) {
-          head_rows.push_back(row);
-          head_embeds.insert(head_embeds.end(), src, src + kWidth);
-        } else {
-          tail_rows.push_back(row - int(aligned));
-          tail_embeds.insert(tail_embeds.end(), src, src + kWidth);
-        }
-      }
-      PrefillWithOverrides(ids.first(aligned), pos, 0, mtp, head_rows, head_embeds);
-      PrefillWithOverrides(ids.subspan(aligned), pos + int(aligned), logits, mtp, tail_rows, tail_embeds);
-      return;
-    }
-#endif
     override_rows_ = local_rows;
     override_embeds_ = flat_embeds;
     struct Clear {
@@ -612,14 +599,7 @@ class Network final : public Model {
       explicit PrefillScope(bool& f) : flag(f), prev(f) { flag = true; }
       ~PrefillScope() { flag = prev; }
     } scope(prefill_);
-    const size_t n = ids.size();
-    const size_t aligned = (n / 512) * 512;
-    if (!exact_ && n > 512 && aligned != n && logits <= int(n - aligned)) {
-      Model::Prefill(ids.first(aligned),pos,0,mtp);
-      Model::Prefill(ids.subspan(aligned),pos+int(aligned),logits,mtp);
-    } else {
-      Model::Prefill(ids,pos,logits,mtp);
-    }
+    Model::Prefill(ids,pos,logits,mtp);
   }
 #if !NEMOCHONK_REUSE_REPLY
   bool NeedsRebase() const override { return !exact_; }
@@ -711,13 +691,16 @@ class Network final : public Model {
       }
     }
 #endif
+    bool shortcut_panel=false;
     for (size_t i=0;i<kPattern.size();++i) {
       const auto& l = plan_.layers[i];
+      bool input_panel=false;
 #ifdef __HIPCC__
       // The previous writer and both readers use the same three streams.
       // Read the shortcut before this mixer changes the streams.
       if (!FuseDecode(m) || (i && kPattern[i-1]!='E' && kPattern[i-1]!='-'))
-        Wide(a_->x,l.first,l.shortcut,m,i);
+        input_panel=Wide(a_->x,l.first,l.shortcut,m,i);
+      if (l.shortcut.read) shortcut_panel=input_panel;
       if (FuseDecode(m)) {
         const auto* next=l.shortcut.read ? &plan_.layers[i+1].experts : nullptr;
         switch (kPattern[i]) {
@@ -735,10 +718,10 @@ class Network final : public Model {
       if (l.shortcut.read) Wide(a_->shortcut,l.shortcut,m);
 #endif
       switch (kPattern[i]) {
-        case 'M': Recurrent(l.recurrent,m,l.index); break;
+        case 'M': Recurrent(l.recurrent,m,l.index,input_panel); break;
         case '*': Attention(l.attention,m,pos,l.index); break;
         case '-': Dense(l.dense,m); break;
-        case 'E': Mixture(l.experts,m,false,i>1 && kPattern[i-1]=='M'); break;
+        case 'E': Mixture(l.experts,m,false,shortcut_panel); break;
       }
 #ifndef __HIPCC__
       ApplyCpuAblate(i, a_->update, m);
@@ -876,6 +859,8 @@ class Network final : public Model {
   int LogitRows() const { return logit_rows_; }
  private:
 #ifdef __HIPCC__
+  // Smaller spans keep the existing prompt and decode projections.
+  bool UsePanels(int m) const { return !exact_ && m>=128; }
   bool FuseDecode(int m) const { return !exact_ && !prefill_ && m<=gpu::kFusedRows; }
   // Prompt panels change the arithmetic above four Q8 or six low-bit rows.
   bool DecodeProjection(int m) const { return pass_ || verifying_ || FuseDecode(m); }
@@ -1036,7 +1021,7 @@ class Network final : public Model {
       trunk::Project(*w.sidecar,x,y,m,0,nullptr,nullptr,DecodeProjection(m),stream);
     });
     if (!exact_) {
-      if (round && m%512==0 && k==1536 && w.q8.bits!=8) {
+      if (round && UsePanels(m) && k==1536 && w.q8.bits!=8) {
         auto* packed=reinterpret_cast<uint16_t*>(a_->gpu.prepared);
         HIP_OK(kernels::g64::ProjectPanel(w.q8,x,y,m,packed,Tiles()));
       } else if (round) HIP_OK(kernels::g64::Project<true>(w.q8,x,y,m,prefill_,DecodeProjection(m)));
@@ -1068,7 +1053,7 @@ class Network final : public Model {
       trunk::Project(*w.sidecar,prepared,y,m,0,nullptr,nullptr,DecodeProjection(m),stream);
     });
     if (exact_) HIP_OK(kernels::Mx8Project<true>(w.mx,prepared,y,m,w.n,true,nullptr));
-    else if (m%512==0 && w.q8.bits==6 && w.n>=kWidth) {
+    else if (UsePanels(m) && w.q8.bits==6 && w.n>=kWidth) {
       // The Q and O projections fit alongside a second, transposed input.
       // Keep the original input intact for K and V.
       auto* packed=Tiles()+size_t(w.n)*w.q8.k;
@@ -1083,7 +1068,9 @@ class Network final : public Model {
     Ops::Norm(y,x,weight,bias,m,width,!bias);
   }
 #ifdef __HIPCC__
-  void Wide(float* y, WideWeights r, WideWeights shortcut, int m, size_t i) {
+  // Both outputs have the same layout. Return the actual format so the
+  // next expert layer never infers it from an unrelated shared weight.
+  bool Wide(float* y, WideWeights r, WideWeights shortcut, int m, size_t i) {
     kernels::WideWrite write{};
     if (i) {
       const auto& previous = plan_.layers[i-1];
@@ -1097,9 +1084,11 @@ class Network final : public Model {
       float* mid=kPattern[i]=='E' && !Routed() ? a_->expert_mid : nullptr;
       gpu::WideDecode(a_->streams,{r.read,r.norm,y},second,write,wide_[i-1],mx,mid,m);
     } else if (!exact_ && i) {
-      if (m%512==0 && i<kPattern.size() && kPattern[i]=='M' && !plan_.layers[i].recurrent.sidecar.q)
+      if (m%128==0 && i<kPattern.size() && kPattern[i]=='M' && !plan_.layers[i].recurrent.sidecar.q) {
         HIP_OK(kernels::ApplyWide<true>(nullptr,m,a_->packed_streams,{r.read,r.norm,y},second,write,wide_[i-1]));
-      else if (!pass_ && m>gpu::kMaxVerify)
+        return true;
+      }
+      if (!pass_ && m>gpu::kMaxVerify)
         HIP_OK(kernels::ApplyWide(nullptr,m,a_->packed_streams,{r.read,r.norm,y},second,write,wide_[i-1]));
       else HIP_OK(kernels::ApplyWide(nullptr,m,a_->streams,{r.read,r.norm,y},second,write,wide_[i-1]));
     } else {
@@ -1113,6 +1102,7 @@ class Network final : public Model {
         HIP_OK(kernels::LaunchWideResidual(nullptr,m,a_->packed_streams,{r.read,r.norm,y},second,write,true));
       else HIP_OK(kernels::LaunchWideResidual(nullptr,m,a_->streams,{r.read,r.norm,y},second,write,true));
     }
+    return false;
   }
 #else
   void Wide(float* y, WideWeights r, int m) {
@@ -1120,10 +1110,11 @@ class Network final : public Model {
     Ops::Norm(y,y,r.norm,nullptr,m,kWidth);
   }
 #endif
-  void Recurrent(const RecurrentWeights& w, int m, int layer) {
+  void Recurrent(const RecurrentWeights& w, int m, int layer, [[maybe_unused]] bool input_panel) {
 #ifdef __HIPCC__
     kernels::GdpRows io{};
-    const bool compact=!w.sidecar.q && !exact_ && layer && m%512==0 && !pass_ && !verifying_;
+    const bool compact=!w.sidecar.q && UsePanels(m) && layer && !pass_ && !verifying_ &&
+                       !fork_.Branched() && m%kernels::gdp_detail::kScanTile==0;
     if (w.sidecar.q) {
       sidecar_.Run([&](hipStream_t stream) {
         w.sidecar.ProjectInto(a_->x,a_->expert_mid,m,DecodeProjection(m),stream);
@@ -1131,16 +1122,14 @@ class Network final : public Model {
         HIP_OK(kernels::g64::Project<true>(w.logits,a_->x,a_->routing,m,prefill_,DecodeProjection(m)));
       });
       io={a_->expert_mid,a_->routing,a_->heads,kernels::kGdpInput,kernels::kGdpLogits,kernels::kGdpOutput,true};
-    } else if (!exact_ && m%128==0) {
-      auto* packed=reinterpret_cast<uint16_t*>(a_->gpu.prepared);
-      // The first GDP layer reads the embedding without a residual update.
-      if (layer && m%512==0) {
-        packed=reinterpret_cast<uint16_t*>(a_->x);
-        if (compact) {
-          auto* projected=reinterpret_cast<uint16_t*>(a_->expert_mid);
-          HIP_OK(kernels::g64::ProjectGdpTiles(w.input,packed,projected,m,Tiles(),m<=2048));
-        } else HIP_OK(kernels::g64::ProjectTiles<true>(w.input,packed,a_->expert_mid,m,Tiles()));
-      } else HIP_OK(kernels::g64::ProjectPanel(w.input,a_->x,a_->expert_mid,m,packed,Tiles()));
+    } else if (UsePanels(m)) {
+      // A partial scan tile needs the FP32 continuation in LaunchGdpParallel.
+      auto* packed=reinterpret_cast<uint16_t*>(input_panel ? a_->x : a_->gpu.prepared);
+      if (!input_panel) HIP_OK(kernels::g64::PackInput<kWidth>(a_->x,packed,m));
+      if (compact) {
+        auto* projected=reinterpret_cast<uint16_t*>(a_->expert_mid);
+        HIP_OK(kernels::g64::ProjectGdpTiles(w.input,packed,projected,m,Tiles(),m<=2048));
+      } else HIP_OK(kernels::g64::ProjectTiles<true>(w.input,packed,a_->expert_mid,m,Tiles()));
       HIP_OK(kernels::g64::ProjectLogits(w.logits,packed,a_->routing,m));
       io={a_->expert_mid,a_->routing,a_->heads,kernels::kGdpInput,kernels::kGdpLogits,kernels::kGdpOutput,true};
     } else if (exact_) {
@@ -1299,9 +1288,9 @@ class Network final : public Model {
       HIP_OK((kernels::g64::PreparedBatch<5,true>(w.w2.q8,a_->mid,a_->update,m,a_->gpu.prepared)));
       return;
     }
-    if (!w.w1.sidecar && !exact_ && m%128==0) {
+    if (!w.w1.sidecar && !w.w2.sidecar && UsePanels(m)) {
       auto* packed=reinterpret_cast<uint16_t*>(a_->gpu.prepared);
-      if (m%512==0 && w.w1.q8.bits==5 && w.w2.q8.bits==5) {
+      if (w.w1.q8.bits==5 && w.w2.q8.bits==5) {
         auto* mid=reinterpret_cast<uint16_t*>(a_->mid);
         HIP_OK(kernels::g64::ProjectDensePair(w.w1.q8,w.w2.q8,a_->x,a_->update,m,packed,mid,Tiles(),
                                              a_->gpu.dense_activation));
@@ -1322,18 +1311,13 @@ class Network final : public Model {
     Mx(a_->update,a_->mid,w.w2,m);
 #endif
   }
-  void Mixture(const ExpertWeights& w, int m, bool draft, [[maybe_unused]] bool after_gdp=false) {
+  void Mixture(const ExpertWeights& w, int m, bool draft, [[maybe_unused]] bool shortcut_panel=false) {
 #ifdef __HIPCC__
-    if (!exact_ && !draft && m%512==0) {
-      // Both projections reuse the shortcut panel from the GDP reader.
-      // After attention the shortcut still needs a separate transpose.
-      auto* packed=reinterpret_cast<uint16_t*>(a_->gpu.prepared);
-      if (after_gdp && !w.shared.w1.sidecar) {
-        packed=reinterpret_cast<uint16_t*>(a_->shortcut);
-        HIP_OK(kernels::g64::ProjectTiles<false>(w.down.q8,packed,a_->down,m,Tiles()));
-      } else HIP_OK((kernels::g64::ProjectPanel<false,false,false>(w.down.q8,a_->shortcut,a_->down,m,packed,Tiles())));
-      kernels::g64::Panel3072<false,true><<<dim3(kExperts/128,m/128),256>>>(w.gate.q8,packed,a_->routing,m);
-      HIP_OK(hipGetLastError());
+    if (!draft && UsePanels(m)) {
+      auto* packed=reinterpret_cast<uint16_t*>(shortcut_panel ? a_->shortcut : a_->gpu.prepared);
+      if (!shortcut_panel) HIP_OK(kernels::g64::PackInput<kWidth>(a_->shortcut,packed,m));
+      HIP_OK(kernels::g64::ProjectTiles<false>(w.down.q8,packed,a_->down,m,Tiles()));
+      HIP_OK(kernels::g64::ProjectGate<false>(w.gate.q8,packed,a_->routing,m));
     } else
 #endif
     {

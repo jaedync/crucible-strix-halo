@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 #include "mxfp8.h"
+#include "panel_layout.h"
 
 namespace crucible::nemochonk::kernels::g64 {
 struct Matrix {
@@ -149,22 +150,21 @@ __global__ void ExpandTile(LowPrefill<Bits> source, uint16_t* dst, int k) {
 // A wave computes 64 x 64 outputs. Adjacent blocks share weights across
 // 512 rows. Issue the next global reads before WMMA on the current LDS
 // stage. The final, unused prefetch falls outside each buffer descriptor.
-template <int Rows, bool Round, bool Compact=false, class Output>
+template <int Rows, bool Round, bool Compact=false, bool Partial=false, class Output>
 __global__ void __launch_bounds__(Rows)
     TileProduct(const uint16_t* __restrict__ x, const uint16_t* __restrict__ w, Output* __restrict__ y, int n,
-                int k, const uint16_t* activation = nullptr) {
+                int k, const uint16_t* activation = nullptr, int rows = 0) {
   using namespace linear;
   static_assert(Rows == 128 || Rows == 256);
   constexpr int group = 512 / Rows;
   __shared__ U32x4 a[Rows / 128][4][128], b[4][128];
-  const int tile = blockIdx.x / group;
-  const int cx = tile % (n / 128);
-  const int ry = tile / (n / 128) * group + blockIdx.x % group;
+  const auto [cx, ry] = ProductTile<Rows, Partial>(blockIdx.x, n / 128, rows);
   const int t = threadIdx.x, lane = t & 31;
   const int r0 = (t / 64) * 64, c0 = ((t / 32) & 1) * 64 + (lane & 15);
   const auto* in = reinterpret_cast<const uint32_t*>(x + ry * Rows * k);
   const auto x0 = StreamRsrc(in, 128 * k * 2);
-  const auto x1 = StreamRsrc(in + 128 * k / 2, 128 * k * 2);
+  // A missing upper panel must not fetch past the packed allocation.
+  const auto x1 = StreamRsrc(in + 128 * k / 2, Partial && ry * Rows + 128 >= rows ? 0 : 128 * k * 2);
   const auto wt = StreamRsrc(reinterpret_cast<const uint32_t*>(w + cx * 128 * k), 128 * k * 2);
   U32x4 ra[4], rb[group];
   auto read = [&](int j) {
@@ -204,13 +204,15 @@ __global__ void __launch_bounds__(Rows)
 #pragma unroll
     for (int i = 0; i < 32; ++i) {
       const int r = ry * Rows + r0 + 2 * i + (lane >> 4);
+      if (Partial && r >= rows) continue;
 #pragma unroll
       for (int h = 0; h < 4; ++h)
         y[r * n + cx * 128 + c0 + h * 16] = format::Bfloat(acc[i / 8][h][i % 8]);
     }
   } else if constexpr (std::is_same_v<Output, uint16_t>) {
     // Each half-wave holds one MX group across two WMMA fragments.
-    // Write the activated W1 results directly in the W2 panel layout.
+    // W2 needs the whole transposed scratch panel. Zero input rows
+    // remain zero through the bias-free W1 and its squared activation.
     static_assert(Rows == 128 && Round);
 #pragma unroll
     for (int h = 0; h < 4; h += 2) {
@@ -227,6 +229,7 @@ __global__ void __launch_bounds__(Rows)
 #pragma unroll
     for (int i = 0; i < 32; ++i) {
       const int r = ry * Rows + r0 + 2 * i + (lane >> 4);
+      if (Partial && r >= rows) continue;
 #pragma unroll
       for (int h = 0; h < 4; ++h) {
         const float v = acc[i / 8][h][i % 8];
@@ -265,14 +268,13 @@ __device__ __forceinline__ U32x4 GdpUnpack(unsigned word, float scale) {
 // Project a 256 x 128 tile without a global BF16 weight buffer. Each
 // thread loads 32 weights for one of two K slices. Both slices stay in
 // LDS while we stream one input slice at a time through the other 16 KiB.
-template<class Output>
+template<bool Partial=false, class Output>
 static __global__ void __launch_bounds__(256) GdpProduct(Matrix matrix, const uint16_t* __restrict__ x,
-                                                        Output* __restrict__ y) {
+                                                        Output* __restrict__ y, int rows = 0) {
   using namespace linear;
-  constexpr int k = 3072, n = 18432;
+  constexpr int k = 3072, n = 18432, Rows = 256;
   __shared__ U32x4 a[2][4][128], b[2][4][128];
-  const int tile = blockIdx.x / 2;
-  const int cx = tile % (n / 128), ry = tile / (n / 128) * 2 + blockIdx.x % 2;
+  const auto [cx, ry] = ProductTile<Rows, Partial>(blockIdx.x, n / 128, rows);
   const int t = threadIdx.x, lane = t & 15;
   const int r0 = t / 64 * 64, c0 = (t / 32 % 2) * 64 + lane * 4;
   // A lane owns four adjacent output columns. Rotate the low bits to
@@ -280,7 +282,8 @@ static __global__ void __launch_bounds__(256) GdpProduct(Matrix matrix, const ui
   auto bank = [](int col) { return col ^ ((col >> 3) & 3); };
   const auto* in = reinterpret_cast<const uint32_t*>(x + ry * 256 * k);
   const auto x0 = StreamRsrc(in, 128 * k * 2);
-  const auto x1 = StreamRsrc(in + 128 * k / 2, 128 * k * 2);
+  // A missing upper panel must not fetch past the packed allocation.
+  const auto x1 = StreamRsrc(in + 128 * k / 2, Partial && ry * Rows + 128 >= rows ? 0 : 128 * k * 2);
   U32x4 ra[4];
   auto read = [&](int j) {
 #pragma unroll
@@ -336,6 +339,7 @@ static __global__ void __launch_bounds__(256) GdpProduct(Matrix matrix, const ui
 #pragma unroll
   for (int i = 0; i < 32; ++i) {
     const int r = ry * 256 + r0 + 2 * i + half;
+    if (Partial && r >= rows) continue;
     mx8::Four out;
 #pragma unroll
     for (int h = 0; h < 4; ++h) out[h] = GdpRound(acc[i / 8][h][i % 8]);
@@ -349,30 +353,44 @@ static __global__ void __launch_bounds__(256) GdpProduct(Matrix matrix, const ui
   }
 }
 
+// Specialize away bounds checks on the aligned path, including the epilogue.
+template<int Rows, bool Round, bool Compact=false, class Output>
+inline hipError_t MultiplyTiles(const uint16_t* x, const uint16_t* w, Output* y, int n, int k,
+                                int rows, const uint16_t* activation = nullptr) {
+  const int blocks = ((rows + Rows - 1) / Rows) * (n / 128);
+  if (rows % 512 == 0)
+    TileProduct<Rows, Round, Compact><<<blocks, Rows>>>(x, w, y, n, k, activation);
+  else
+    TileProduct<Rows, Round, Compact, true><<<blocks, Rows>>>(x, w, y, n, k, activation, rows);
+  return hipGetLastError();
+}
+
+template<class Output>
+inline hipError_t MultiplyGdp(Matrix a, const uint16_t* x, Output* y, int rows) {
+  const int blocks = ((rows + 255) / 256) * (a.n / 128);
+  if (rows % 512 == 0) GdpProduct<false><<<blocks, 256>>>(a, x, y);
+  else GdpProduct<true><<<blocks, 256>>>(a, x, y, rows);
+  return hipGetLastError();
+}
+
 // GDP uses the rounded projection only. Keep those BF16 bits through the
 // scan, including when the weight expansion spans several prompt panels.
 inline hipError_t ProjectGdpTiles(Matrix a, const uint16_t* packed, uint16_t* y, int rows,
                                   uint16_t* tile, bool direct) {
-  if (a.bits != 4 || a.n != 18432 || a.k != 3072 || rows <= 0 || rows % 512) return hipErrorInvalidValue;
-  const int blocks = rows * a.n / (256 * 128);
-  if (direct) {
-    GdpProduct<<<blocks, 256>>>(a, packed, y);
-  } else {
-    ExpandTile<4><<<a.n * a.k / 4096, 256>>>({a}, tile, a.k);
-    const auto status = hipGetLastError();
-    if (status != hipSuccess) return status;
-    TileProduct<256, true, true><<<blocks, 256>>>(packed, tile, y, a.n, a.k);
-  }
-  return hipGetLastError();
+  if (a.bits != 4 || a.n != 18432 || a.k != 3072 || rows <= 0) return hipErrorInvalidValue;
+  if (direct) return MultiplyGdp(a, packed, y, rows);
+  ExpandTile<4><<<a.n * a.k / 4096, 256>>>({a}, tile, a.k);
+  const auto status = hipGetLastError();
+  if (status != hipSuccess) return status;
+  return MultiplyTiles<256, true, true>(packed, tile, y, a.n, a.k, rows);
 }
 
 template <bool Round>
 inline hipError_t ProjectTiles(Matrix a, const uint16_t* packed, float* y, int rows, uint16_t* tile) {
   // Longer batches amortize the separate expansion across more blocks.
-  if (Round && rows <= 2048 && a.bits == 4 && a.n == 18432 && a.k == 3072) {
-    GdpProduct<<<rows * a.n / (256 * 128), 256>>>(a, packed, y);
-    return hipGetLastError();
-  }
+  if (rows <= 0 || a.n <= 0 || a.n % 128 || a.bits < 4 || a.bits > 6) return hipErrorInvalidValue;
+  if (Round && rows <= 2048 && a.bits == 4 && a.n == 18432 && a.k == 3072)
+    return MultiplyGdp(a, packed, y, rows);
   const int grid = a.n * a.k / 4096;
   if (a.bits == 4)
     ExpandTile<4><<<grid, 256>>>({a}, tile, a.k);
@@ -382,21 +400,18 @@ inline hipError_t ProjectTiles(Matrix a, const uint16_t* packed, float* y, int r
     ExpandTile<6><<<grid, 256>>>({a}, tile, a.k);
   auto status = hipGetLastError();
   if (status != hipSuccess) return status;
-  const int blocks = rows * a.n / (128 * 128);
   // Smaller matrices need more independent blocks to fill all SIMD units.
   if (a.n <= 4096 && a.k <= 3072)
-    TileProduct<128, Round><<<blocks, 128>>>(packed, tile, y, a.n, a.k);
-  else
-    TileProduct<256, Round><<<blocks / 2, 256>>>(packed, tile, y, a.n, a.k);
-  return hipGetLastError();
+    return MultiplyTiles<128, Round>(packed, tile, y, a.n, a.k, rows);
+  return MultiplyTiles<256, Round>(packed, tile, y, a.n, a.k, rows);
 }
 
-template <int Bits>
-__global__ void __launch_bounds__(256) LowPanel(Matrix a, const uint16_t* x, float* y) {
+template <int Bits, bool Full=true>
+__global__ void __launch_bounds__(256) LowPanel(Matrix a, const uint16_t* x, float* y, int rows) {
   __shared__ linear::PanelStage stages[2];
   const int first = blockIdx.y * 128;
-  linear::PanelBody<128, 0, true, true>(stages, linear::PanelDense<LowPrefill<Bits>>{{a}}, nullptr,
-                                        x + first * a.k, y + first * a.n, 128, a.n, a.k, a.n, false);
+  linear::PanelBody<128, 0, true, Full>(stages, linear::PanelDense<LowPrefill<Bits>>{{a}}, nullptr,
+                                        x + first * a.k, y + first * a.n, min(rows-first,128), a.n, a.k, a.n, false);
 }
 
 // Give each row to one lane for a single masked store per column. The
