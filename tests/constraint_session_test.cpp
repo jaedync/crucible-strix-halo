@@ -508,10 +508,14 @@ void Protocol() {
       R"({"ids":[1,2,3],"max_tokens":4,"constraint":{"kind":"json_schema","spec":"{\"type\":\"object\"}","reasoning":1},"constraint_from":2})",
       64);
   assert(r.constraint && r.constraint->kind == "json_schema" && r.constraint->spec == R"({"type":"object"})" &&
-         r.constraint->reasoning && r.constraint_from == 2);
+         r.constraint->reasoning && !r.constraint->require_answer && r.constraint_from == 2);
+  const auto suffix = ParseServeRequest(
+      R"({"ids":[1],"constraint":{"kind":"structural_tag","reasoning":1,"require_answer":1}})", 64);
+  assert(suffix.constraint && suffix.constraint->reasoning && suffix.constraint->require_answer);
   const auto plain = ParseServeRequest(R"({"ids":[1,2,3],"max_tokens":4})", 64);
   assert(!plain.constraint && plain.constraint_from == -1 && !plain.grammar);
-  for (const char* bad : {R"({"ids":[1],"constraint":{"kind":"regex","spec":"a"}})",
+  for (const char* bad : {R"({"ids":[1],"constraint":{"kind":"structural_tag","require_answer":2}})",
+                          R"({"ids":[1],"constraint":{"kind":"regex","spec":"a"}})",
                           R"({"ids":[1],"constraint":{"kind":"json_object","spec":"","extra":1}})",
                           R"({"ids":[1],"constraint_from":0})",
                           R"({"ids":[1,2],"constraint":{"kind":"json_object","spec":""},"constraint_from":3})"}) {

@@ -1,7 +1,5 @@
-//! Shim of server/structured.py for the batch backend. Each item names its structured.py original and has the
-//! signature of crate::structured (m2-struct), so the merge points these at the real port with a one-line change.
-use crate::request::Request;
-use crucible_chat::Value;
+//! The batch backend uses the same constraint wire format as the server.
+pub use crate::structured::engine_constraint;
 
 /// structured.py: ENGINE_CODES (fixed engine refusals of a constrained open and the client's 400 message)
 pub static ENGINE_CODES: &[(&str, &str)] = &[
@@ -64,17 +62,6 @@ pub const BUSY_CODE: &str = "constraint_busy";
 /// message.split(":", 1)[0]
 fn code(message: &str) -> &str {
     message.split(':').next().unwrap_or(message)
-}
-
-/// structured.py: engine_constraint. The constraint object of the engine line with its phase.
-pub fn engine_constraint(request: &Request) -> Option<Value> {
-    let constraint = request.constraint.as_ref()?;
-    let reasoning = i64::from(request.kind == "chat" && request.enable_thinking);
-    let mut d = crucible_chat::Dict::new();
-    d.insert("kind".into(), constraint.get("kind").cloned().unwrap_or(Value::Null));
-    d.insert("spec".into(), constraint.get("spec").cloned().unwrap_or(Value::Null));
-    d.insert("reasoning".into(), Value::Int(reasoning));
-    Some(Value::Dict(d))
 }
 
 /// structured.py: engine_refusal. The client's message for an engine refusal that names a constraint code.

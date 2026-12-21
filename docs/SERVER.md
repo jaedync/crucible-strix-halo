@@ -679,6 +679,43 @@ Send each image as an OpenAI `image_url` part with a base64 `data:` URL:
 - Text-only requests give the same tokens with vision on or off (`--no-vision`).
 - Video parts are not supported.
 
+## Free-form findings with a final verdict
+
+Use the Crucible extension `triggered_suffix` to require one final label.
+For example, send this body to `POST /v1/chat/completions`:
+
+```json
+{
+  "messages": [{"role": "user", "content": "Review the change: remove the null check. Give findings first. End with VERDICT: followed by a space and PASS or FAIL."}],
+  "enable_thinking": true,
+  "max_tokens": 2048,
+  "response_format": {
+    "type": "triggered_suffix",
+    "trigger": "VERDICT: ",
+    "choices": ["PASS", "FAIL"]
+  }
+}
+```
+
+The findings can have any format. The first exact `VERDICT: ` in the answer starts the suffix.
+The space is part of the trigger. A quoted marker also starts the suffix.
+The engine permits only `PASS` or `FAIL` after it.
+Then the engine permits only the end-of-turn token. It cannot add a newline or a second verdict.
+A marker in reasoning before `</think>` does not start the suffix.
+
+For `POST /v1/responses`, put the same format object in `text.format`.
+Read only the answer text, not the reasoning. Wait for `finish_reason: "stop"` on Chat or `status: "completed"` on Responses.
+A token limit can interrupt the findings or the suffix. Treat an incomplete reply as a missing verdict, even if a label appears.
+Match the exact marker and label at the end of the answer.
+The grammar controls the format, not the accuracy of the verdict.
+
+- `trigger` accepts 1 to 64 printable ASCII characters. The first character cannot be a space.
+  A shorter nonempty prefix cannot also be a suffix. For example, `aba` overlaps itself at `a`.
+- `choices` accepts 1 to 16 distinct labels. Each label has 1 to 32 ASCII letters, digits, underscores or hyphens.
+  A label cannot contain the trigger or start with another label.
+- Use only these three fields. The server rejects extra fields, invalid values and nonempty `tools` lists with HTTP 400.
+  This applies even with `tool_choice: "none"`. As with JSON output, stop strings do not cut the answer short.
+
 ## Tool calls
 
 Chat requests accept `tools` with OpenAI function definitions.

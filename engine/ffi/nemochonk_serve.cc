@@ -176,7 +176,11 @@ ConstraintSpec ParseConstraintSpec(st::Scanner& s) {
     s.Expect(':');
     if (k == "kind") spec.kind = s.Str();
     else if (k == "spec") spec.spec = s.Str();
-    else if (k == "reasoning") {
+    else if (k == "require_answer") {
+      const int v = RequestInt(s);
+      if (v != 0 && v != 1) throw std::runtime_error("constraint require_answer must be 0 or 1");
+      spec.require_answer = v == 1;
+    } else if (k == "reasoning") {
       const int v = RequestInt(s);
       if (v != 0 && v != 1) throw std::runtime_error("constraint reasoning must be 0 or 1");
       spec.reasoning = (v == 1);

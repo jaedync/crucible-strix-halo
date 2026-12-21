@@ -575,6 +575,60 @@ fn deepseekv41_live_dlopen_plugin_serve_line_link() {
     let _ = fs::remove_dir_all(&ckpt);
 }
 
+fn open_constrained(link: &PluginServeLineLink, line: &str) {
+    for _ in 0..250 {
+        link.send(line).unwrap();
+        let ev = link.recv(5.0).unwrap();
+        let _end = link.recv(5.0).unwrap();
+        if ev.get("event").and_then(Value::as_str) == Some("opened") {
+            return;
+        }
+        let msg = ev.get("error").and_then(Value::as_str).unwrap_or("");
+        assert!(msg.starts_with("constraint_pending"), "unexpected constraint open error: {msg}");
+        std::thread::sleep(std::time::Duration::from_secs_f64(crucible_server::structured::COMPILE_POLL_SECONDS));
+    }
+    panic!("timed out compiling xgrammar constraint");
+}
+
+// Replay a continuation so the synthetic CPU model reaches the trigger regardless of its prose logits.
+fn check_triggered_suffix(link: &PluginServeLineLink, tokens: &[String]) {
+    let body = pyjson::loads(
+        r#"{"messages":[{"role":"user","content":"Review"}],"enable_thinking":true,
+        "response_format":{"type":"triggered_suffix","trigger":"VERDICT: ","choices":["PASS","FAIL"]}}"#,
+    )
+    .unwrap();
+    let request = validate_request(&body, "chat", &ValidateOptions::new("crucible")).unwrap();
+    let constraint = crucible_server::structured::engine_constraint(&request).unwrap();
+    let mut ids = vec![Value::Int(5), Value::Int(6), Value::Int(3)]; // prompt, reasoning, </think>
+    ids.extend("\n\nChecks.\nVERDICT: ".chars().map(|c| {
+        let text = c.to_string();
+        Value::Int(tokens.iter().position(|s| s == &text).unwrap() as i64)
+    }));
+    let line = pyjson::dumps(&Value::Dict(crucible_server::dict! {
+        "op" => "open", "request_id" => 14,
+        "request" => crucible_server::dict! {
+            "ids" => ids, "constraint_from" => 1, "constraint" => constraint, "max_tokens" => 8,
+            "temperature" => 0.0, "think_end_id" => 3,
+        },
+    }));
+    open_constrained(link, &line);
+    link.send(r#"{"op":"prefill","request_id":14}"#).unwrap();
+    let mut output = Vec::new();
+    loop {
+        let ev = link.recv(5.0).unwrap();
+        match ev.get("event").and_then(Value::as_str) {
+            Some("token") => output.push(int_of(ev.get("id")).unwrap() as usize),
+            Some("batch_end") => link.send(r#"{"op":"step","request_ids":[14]}"#).unwrap(),
+            Some("done") => break,
+            _ => panic!("unexpected verdict event: {ev:?}"),
+        }
+    }
+    assert_eq!(link.recv(5.0).unwrap().get("event").and_then(Value::as_str), Some("batch_end"));
+    assert_eq!(output.pop(), Some(1));
+    let verdict: String = output.iter().map(|&id| tokens[id].as_str()).collect();
+    assert!(matches!(verdict.as_str(), "PASS" | "FAIL"), "{verdict:?}");
+}
+
 #[test]
 fn deepseekv41_live_dlopen_logprobs_xgrammar_and_multitoken_tool_sampling() {
     let so = find_deepseekv41_host_so();
@@ -665,20 +719,7 @@ fn deepseekv41_live_dlopen_logprobs_xgrammar_and_multitoken_tool_sampling() {
 
     // 2. xgrammar json_schema constraint (with real constraint_pending poll).
     let open_xgr = r#"{"op":"open","request_id":11,"request":{"ids":[5,6,7],"max_tokens":16,"temperature":0.0,"constraint":{"kind":"json_schema","spec":"{\"type\":\"object\",\"properties\":{\"ok\":{\"type\":\"boolean\"}},\"required\":[\"ok\"],\"additionalProperties\":false}"}}}"#;
-    let mut opened = false;
-    for _ in 0..250 {
-        link.send(open_xgr).unwrap();
-        let ev = link.recv(5.0).unwrap();
-        let _end = link.recv(5.0).unwrap();
-        if ev.get("event").and_then(Value::as_str) == Some("opened") {
-            opened = true;
-            break;
-        }
-        let msg = ev.get("error").and_then(Value::as_str).unwrap_or("");
-        assert!(msg.starts_with("constraint_pending"), "unexpected constraint open error: {msg}");
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
-    assert!(opened, "timed out compiling xgrammar constraint");
+    open_constrained(&link, open_xgr);
     let mut out_text = String::new();
     let mut done_constraint = None;
     link.send(r#"{"op":"prefill","request_id":11}"#).unwrap();
@@ -744,20 +785,7 @@ fn deepseekv41_live_dlopen_logprobs_xgrammar_and_multitoken_tool_sampling() {
             }),
         }),
     }));
-    let mut dsml_opened = false;
-    for _ in 0..250 {
-        link.send(&open_dsml).unwrap();
-        let ev = link.recv(5.0).unwrap();
-        let _end = link.recv(5.0).unwrap();
-        if ev.get("event").and_then(Value::as_str) == Some("opened") {
-            dsml_opened = true;
-            break;
-        }
-        let msg = ev.get("error").and_then(Value::as_str).unwrap_or("");
-        assert!(msg.starts_with("constraint_pending"), "unexpected DSML constraint error: {msg}");
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
-    assert!(dsml_opened, "timed out compiling DeepSeek-V4.1 DSML structural_tag");
+    open_constrained(&link, &open_dsml);
     let mut dsml_out = String::new();
     link.send(r#"{"op":"prefill","request_id":13}"#).unwrap();
     let mut dsml_done = false;
@@ -788,6 +816,8 @@ fn deepseekv41_live_dlopen_logprobs_xgrammar_and_multitoken_tool_sampling() {
         "expected DSML structural_tag prefix {expected_prefix:?}, got {dsml_out:?}"
     );
     assert!(!dsml_out.contains("<tool_call>"), "DSML decode must not emit Qwen tags: {dsml_out:?}");
+
+    check_triggered_suffix(&link, &id_to_text);
 
     // 3. Multi-token DSML tool_sampling + think_moe_top_k + think_moe_alpha_norm.
     link.send(r#"{"op":"open","request_id":12,"request":{"ids":[5,6,7],"max_tokens":2,"temperature":0.6,"in_thinking":1,"think_end_id":3,"think_moe_top_k":4,"think_moe_alpha_norm":1,"output_sampling":{"temperature":0.5},"tool_sampling":{"temperature":0.15},"tool_start_ids":[4,10,11],"tool_end_ids":[4,12,11]}}"#)

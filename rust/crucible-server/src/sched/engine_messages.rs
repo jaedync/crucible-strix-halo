@@ -8,7 +8,7 @@ pub const PREFIXES: [&str; 3] =
     ["duplicate request field: ", "MTP cache allocation failed: ", "MTP cache initialization failed: "];
 
 /// server/engine_messages.py: KNOWN
-pub const KNOWN: [&str; 368] = [
+pub const KNOWN: [&str; 369] = [
     "--dflash is only supported on Qwen4 GPU builds",
     "--kv-idle-shrink-seconds must be finite and nonnegative",
     "--kv-min-segments must be in [0,256]",
@@ -100,6 +100,7 @@ pub const KNOWN: [&str; 368] = [
     "commit must retain at least one row and cannot exceed the forward row count",
     "constraint kind must be json_schema, json_object or structural_tag",
     "constraint reasoning must be 0 or 1",
+    "constraint require_answer must be 0 or 1",
     "constraint_busy: the grammar compile queue is full (kCompileQueue = 8)",
     "constraint_compile: the compiled grammar does not load",
     "constraint_compile: the grammar compiler stopped on this schema",
@@ -432,7 +433,7 @@ mod tests {
 
     #[test]
     fn test_known_messages_are_sorted() {
-        assert_eq!(KNOWN.len(), 368);
+        assert_eq!(KNOWN.len(), 369);
         assert!(KNOWN.windows(2).all(|w| w[0] < w[1]), "sorted for the binary search");
     }
 

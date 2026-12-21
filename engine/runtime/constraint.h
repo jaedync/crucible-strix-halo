@@ -35,6 +35,8 @@ struct ConstraintSpec {
   std::string kind;
   std::string spec;
   bool reasoning = false;
+  // A mandatory answer cannot end the turn inside reasoning. This affects sampling, not the compiled grammar.
+  bool require_answer = false;
 };
 
 // A fixed-message error: the text never holds schema or output text.
@@ -65,24 +67,30 @@ struct ConstraintCounts {
   int cache_hit = 0;
 };
 
-// The phases of a request: reasoning (no mask) until the think-end token, then the grammar.
+inline bool MaskAllows(std::span<const uint32_t> mask, int token) {
+  return token >= 0 && size_t(token) / 32 < mask.size() && (mask[size_t(token) / 32] >> (token % 32) & 1u);
+}
+// The grammar starts at the think-end token. A mandatory answer also blocks early stops in reasoning.
 // When think_start >= 0 (e.g. Mistral v15 optional [THINK]), a reasoning request starts in kPendingThink:
 // token 0 may either enter reasoning via think_start or enter the grammar directly. Rollback undoes all phases.
 class Constraint {
  public:
   Constraint(std::unique_ptr<GrammarState> grammar, int vocab, int stop_token, bool reasoning,
-             int think_end = kConstraintThinkEnd, int think_start = -1, int think_min_token = 0)
+             int think_end = kConstraintThinkEnd, int think_start = -1, int think_min_token = 0,
+             std::shared_ptr<const std::vector<uint32_t>> reasoning_mask = nullptr)
       : grammar_(std::move(grammar)),
         vocab_(vocab),
         stop_(stop_token),
         think_end_(think_end),
         think_start_(think_start),
         think_min_token_(think_min_token),
+        reasoning_mask_(std::move(reasoning_mask)),
         phase_(!reasoning ? Phase::kArmed : (think_start >= 0 ? Phase::kPendingThink : Phase::kInThink)) {
-    if (!grammar_ || vocab_ <= 0) throw std::invalid_argument("constraint needs a grammar and a vocabulary");
+    if (!grammar_ || vocab_ <= 0 || (reasoning_mask_ && reasoning_mask_->size() != (size_t(vocab_) + 31) / 32))
+      throw std::invalid_argument("constraint needs a grammar and a vocabulary");
   }
   bool Armed() const { return phase_ == Phase::kArmed; }
-  bool Free() const { return phase_ == Phase::kInThink && think_min_token_ <= 0; }
+  bool Free() const { return phase_ == Phase::kInThink && think_min_token_ <= 0 && !reasoning_mask_; }
   int Vocab() const { return vocab_; }
   int StopToken() const { return stop_; }
   bool Terminated() const { return phase_ == Phase::kArmed && grammar_->Terminated(); }
@@ -106,7 +114,7 @@ class Constraint {
     }
     if (phase_ == Phase::kInThink) {
       if (token == think_end_) { phase_ = Phase::kArmed; history_.push_back(kArm); return true; }
-      if (token < think_min_token_) return false;
+      if (!AllowsReasoning(token)) return false;
       history_.push_back(kFree);
       return true;
     }
@@ -117,7 +125,7 @@ class Constraint {
   }
   bool Allows(int token) {
     if (phase_ == Phase::kInThink)
-      return token >= 0 && token < vocab_ && (token == think_end_ || token >= think_min_token_);
+      return token >= 0 && token < vocab_ && AllowsReasoning(token);
     if (!Accept(token)) return false;
     Rollback(1);
     return true;
@@ -155,9 +163,14 @@ class Constraint {
     Rollback(legal);
     return legal;
   }
-  // The legal tokens now, as 32-bit words (all legal in the reasoning phase).
+  // The legal tokens now, as 32-bit words.
   void FillMask(std::vector<uint32_t>& words) {
-    words.assign(size_t(vocab_ + 31) / 32, 0);
+    if (phase_ == Phase::kInThink && reasoning_mask_) {
+      words = *reasoning_mask_;
+      if (think_end_ >= 0 && think_end_ < vocab_) words[size_t(think_end_) / 32] |= 1u << (think_end_ % 32);
+      return;
+    }
+    words.assign((size_t(vocab_) + 31) / 32, 0);
     if (phase_ == Phase::kInThink) {
       if (think_min_token_ <= 0) {
         for (int t = 0; t < vocab_; ++t) words[size_t(t) / 32] |= 1u << (t % 32);
@@ -177,10 +190,14 @@ class Constraint {
   ConstraintCounts counts;
 
  private:
+  bool AllowsReasoning(int token) const {
+    return token == think_end_ || (reasoning_mask_ ? MaskAllows(*reasoning_mask_, token) : token >= think_min_token_);
+  }
   enum class Phase : uint8_t { kPendingThink, kInThink, kArmed };
   static constexpr uint8_t kFree = 0, kArm = 1, kGrammar = 2, kEnterThink = 3, kEnterGrammar = 4;
   std::unique_ptr<GrammarState> grammar_;
   int vocab_, stop_, think_end_, think_start_, think_min_token_;
+  std::shared_ptr<const std::vector<uint32_t>> reasoning_mask_;
   Phase phase_;
   bool dead_end_ = false;
   std::vector<uint8_t> history_;
@@ -189,9 +206,6 @@ class Constraint {
 // Builds the request's constraint (compile, cache). Throws ConstraintError with a fixed message.
 using ConstraintFactory = std::function<std::shared_ptr<Constraint>(const ConstraintSpec&)>;
 
-inline bool MaskAllows(std::span<const uint32_t> mask, int token) {
-  return token >= 0 && size_t(token) / 32 < mask.size() && (mask[size_t(token) / 32] >> (token % 32) & 1u);
-}
 // The masked greedy target: the largest logit among legal IDs, ties to the lower ID (as ArgmaxKernel). -1 if no ID
 // is legal. A -inf logit can win only when every legal logit is -inf. Throws "nonfinite model logits" on any NaN or
 // +Inf legal logit (matching sampling::FromLogits).

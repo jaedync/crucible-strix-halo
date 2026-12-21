@@ -245,6 +245,14 @@ std::vector<uint8_t> SpecialRows(const std::vector<std::string>& tokens, int row
   if (stop >= 0 && stop < rows) special[size_t(stop)] = 0;
   return special;
 }
+// The primary stop is a grammar token. Other stop IDs are special rows. Build the text-only mask once
+// per vocabulary; each request adds its own think-end token when it uses the mask.
+std::vector<uint32_t> ReasoningMask(const std::vector<uint8_t>& special, int stop, int first) {
+  std::vector<uint32_t> mask((special.size() + 31) / 32);
+  for (size_t i = size_t(first); i < special.size(); ++i)
+    if (!special[i] && i != size_t(stop)) mask[i / 32] |= 1u << (i % 32);
+  return mask;
+}
 // The phase prefix of a reasoning request: the template writes up to two newlines after </think>.
 xgrammar::Grammar ReasoningPrefix() { return xgrammar::Grammar::FromEBNF("root ::= [ \\t\\n]{0,4}"); }
 
@@ -726,11 +734,14 @@ struct ConstraintVocab {
   ConstraintVocab(xgrammar::TokenizerInfo info, int rows, int stop, std::vector<uint8_t> special, std::string init,
                   int think_min_token = 0)
       : info(std::move(info)), rows(rows), stop(stop), think_min_token(think_min_token),
-        special(std::make_shared<const std::vector<uint8_t>>(std::move(special))), helper(std::move(init)) {}
+        special(std::make_shared<const std::vector<uint8_t>>(std::move(special))),
+        reasoning_mask(std::make_shared<const std::vector<uint32_t>>(ReasoningMask(*this->special, stop, think_min_token))),
+        helper(std::move(init)) {}
   xgrammar::TokenizerInfo info;
   int rows, stop, think_min_token;
   // Tokens the grammar never takes (empty texts: added tokens and pad rows), except the stop token.
   std::shared_ptr<const std::vector<uint8_t>> special;
+  std::shared_ptr<const std::vector<uint32_t>> reasoning_mask;
   HelperClient helper;
   mutable std::mutex mutex;  // the cache and the last run
   using Key = std::tuple<std::string, std::string, bool>;
@@ -805,7 +816,7 @@ struct ConstraintVocab {
       Refuse(HelperStatus::kMatcher);
     }
     return std::make_shared<Constraint>(std::move(state), rows, stop, spec.reasoning, think_end, think_start,
-                                        think_min_token);
+                                        think_min_token, spec.require_answer ? reasoning_mask : nullptr);
   }
 };
 

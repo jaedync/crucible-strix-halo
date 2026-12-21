@@ -63,6 +63,7 @@ fn run(name: &str, args: &Value) -> Outcome {
                 None => Value::Null,
                 Some(Answer::JsonObject) => Value::List(vec![Value::str("json_object"), Value::Null]),
                 Some(Answer::JsonSchema(schema)) => Value::List(vec![Value::str("json_schema"), schema]),
+                Some(Answer::TriggeredSuffix(format)) => Value::List(vec![Value::str("triggered_suffix"), format]),
             })
         }
         "schema_exact.check_exact" => {

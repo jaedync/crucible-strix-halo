@@ -64,7 +64,7 @@ struct ServeRequest : DecodePolicy, sampling::Phases {
   StateTenant plain_tenant = kLocalTenant;  // the tenant before the mode (Way A crossing count only)
   StateTenant base_tenant = kLocalTenant;   // the tenant before addon and RoPE derivation
 };
-// The constraint object of the request line: {"kind": ..., "spec": "<JSON text>", "reasoning": 0|1}.
+// The constraint object of the request line: {"kind": ..., "spec": "<JSON text>", "reasoning": 0|1, "require_answer": 0|1}.
 inline ConstraintSpec ParseConstraintSpec(st::Scanner& scanner) {
   ConstraintSpec spec;
   std::set<std::string> fields;
@@ -75,7 +75,11 @@ inline ConstraintSpec ParseConstraintSpec(st::Scanner& scanner) {
     scanner.Expect(':');
     if (key == "kind") spec.kind = scanner.Str();
     else if (key == "spec") spec.spec = scanner.Str();
-    else if (key == "reasoning") {
+    else if (key == "require_answer") {
+      const int64_t value = scanner.Int();
+      if (value != 0 && value != 1) throw std::runtime_error("constraint require_answer must be 0 or 1");
+      spec.require_answer = value == 1;
+    } else if (key == "reasoning") {
       const int64_t value = scanner.Int();
       if (value != 0 && value != 1) throw std::runtime_error("constraint reasoning must be 0 or 1");
       spec.reasoning = value == 1;

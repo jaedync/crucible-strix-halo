@@ -26,7 +26,7 @@ pub const FORMAT_FIELD: &str = "text.format";
 pub const RENDER_STRICT: bool = true;
 /// structured.STRICT_DEFAULT: the strict of a json_schema answer with none.
 const STRICT_DEFAULT: bool = true;
-const FORMAT_TYPES: &str = "text, json_schema, or json_object";
+const FORMAT_TYPES: &str = "text, json_object, json_schema, or triggered_suffix";
 const SCHEMA_KEYS: [&str; 4] = ["name", "schema", "description", "strict"];
 /// responses_api.HINTS: hints with no effect on the reply (account, cache and routing hints of the hosted API).
 const HINTS: [&str; 8] = [
@@ -164,6 +164,11 @@ fn text_format(value: Option<&Value>) -> Result<Option<Value>, ApiError> {
     if absent(value) || (kind == Some("text") && only_type) {
         return Ok(None);
     }
+    if kind == Some("triggered_suffix") {
+        // Bound the label list and reject nested values before copying them into the chat body.
+        crate::structured::response_format(value, "chat", FORMAT_FIELD)?;
+        return Ok(value.cloned());
+    }
     if kind == Some("json_object") && only_type {
         return Ok(Some(Value::Dict(dict! {"type" => "json_object"})));
     }
@@ -201,6 +206,7 @@ fn echo_format(body: &Dict) -> Value {
         return Value::Dict(dict! {"type" => "text"});
     };
     match format.get("type").and_then(Value::as_str) {
+        Some("triggered_suffix") => Value::Dict(format.clone()),
         Some("json_object") => Value::Dict(dict! {"type" => "json_object"}),
         Some("json_schema") => {
             let mut echo = Dict::new();
@@ -2125,8 +2131,18 @@ mod tests {
         );
         assert_eq!(
             refused(r#"{"text": {"format": 5}}"#).message,
-            "text.format type must be text, json_schema, or json_object."
+            "text.format type must be text, json_object, json_schema, or triggered_suffix."
         );
+    }
+
+    #[test]
+    fn triggered_suffix_rejects_oversize_input_before_copying_to_chat() {
+        let choices = vec![Value::str("X"); 4096];
+        let format = dict! {"type" => "triggered_suffix", "trigger" => "Result: ", "choices" => choices};
+        let request = Value::Dict(dict! {"input" => "Review", "text" => dict! {"format" => format}});
+        let Err(error) = chat_body(&request) else { panic!("oversize list reached the chat body") };
+        assert_eq!((error.status, error.param.as_deref()), (400, Some(FORMAT_FIELD)));
+        assert!(error.message.contains("choices"));
     }
 
     #[test]

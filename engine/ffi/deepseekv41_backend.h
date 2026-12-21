@@ -319,7 +319,13 @@ inline crucible::ConstraintSpec ParseDsv41ConstraintSpec(st::Scanner& scanner) {
     scanner.Expect(':');
     if (key == "kind") spec.kind = scanner.Str();
     else if (key == "spec") spec.spec = scanner.Str();
-    else if (key == "reasoning") {
+    else if (key == "require_answer") {
+      const int64_t value = scanner.Int();
+      if (value != 0 && value != 1) {
+        throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "constraint require_answer must be 0 or 1");
+      }
+      spec.require_answer = value == 1;
+    } else if (key == "reasoning") {
       const int64_t value = scanner.Int();
       if (value != 0 && value != 1) {
         throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "constraint reasoning must be 0 or 1");

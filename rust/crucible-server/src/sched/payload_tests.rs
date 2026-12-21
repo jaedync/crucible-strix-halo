@@ -196,6 +196,29 @@ fn test_a_continuation_names_its_prompt_length() {
 }
 
 #[test]
+fn triggered_suffix_wire() {
+    let b = serial(32, &[]);
+    b.shared.config_mut().constraint_ready = true;
+    let request = request_kind(
+        r#"{"messages":[{"role":"user","content":"Review"}],"max_tokens":16,"enable_thinking":true,
+            "response_format":{"type":"triggered_suffix","trigger":"VERDICT: ","choices":["PASS","FAIL"]}}"#,
+        "chat",
+    );
+    let payload = served_payload(&b, &[1], &request);
+    let wire = payload.get("constraint").unwrap();
+    assert!(same(wire.get("kind"), r#""structural_tag""#));
+    assert!(same(wire.get("reasoning"), "1") && same(wire.get("require_answer"), "1"));
+    assert_eq!(
+        wire.get("spec").unwrap().as_str().unwrap(),
+        concat!(
+            r#"{"type":"structural_tag","format":{"type":"sequence","elements":["#,
+            r#"{"type":"any_text","excludes":["VERDICT: "]},{"type":"const_string","value":"VERDICT: "},"#,
+            r#"{"type":"or","elements":[{"type":"const_string","value":"PASS"},{"type":"const_string","value":"FAIL"}]}]}}"#,
+        )
+    );
+}
+
+#[test]
 fn test_penalties_and_a_constraint_reach_the_engine_together() {
     // The Rust api does not take response_format yet: the test sets the constraint that structured.py makes for it.
     let b = serial(32, &[]);

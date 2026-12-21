@@ -792,6 +792,7 @@ int main() {
     CHECK(t.lines.size() == 2 && t.lines[0].at("event") == "\"opened\"");
     CHECK(mock.active.at(4).request.constraint.has_value());
     CHECK(mock.active.at(4).request.constraint->kind == "json_schema" && mock.active.at(4).request.constraint->reasoning);
+    CHECK(!mock.active.at(4).request.constraint->require_answer);
     CHECK(mock.active.at(4).request.constraint_from == 2);
     t.Send(R"({"op":"prefill","request_id":4})", "prefill");
     CHECK(t.lines.size() == 3 && t.lines[0].at("event") == "\"token\"");
@@ -799,6 +800,11 @@ int main() {
     const auto cc = Fields(t.lines[1].at("constraint"));
     CHECK(cc.at("tokens") == "1" && cc.at("refusals") == "1" && cc.at("cache_hit") == "1");
     t.Bad(R"({"op":"open","request_id":5,"request":{"ids":[7,8],"max_tokens":4,"constraint_from":1}})", "open", true);
+    t.Bad(R"({"op":"open","request_id":6,"request":{"ids":[7],"constraint":{"kind":"structural_tag","require_answer":2}}})", "open", true);
+    t.Send(R"({"op":"open","request_id":7,"request":{"ids":[7],"max_tokens":1,)"
+           R"("constraint":{"kind":"structural_tag","reasoning":1,"require_answer":1}}})", "open");
+    CHECK(mock.active.at(7).request.constraint->require_answer);
+    t.Send(R"({"op":"prefill","request_id":7})", "prefill");
   }
   // Verify per-request abliteration ready advertisement and open field validation.
   {
