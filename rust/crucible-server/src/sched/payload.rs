@@ -309,6 +309,27 @@ mod tests {
         assert_eq!(super::super::lines::int_of(cont_resumed.fields.get("think_moe_end")), Some(3));
     }
 
+    #[test]
+    fn with_resumed_tokens_clears_pd_refresh_override_only() {
+        let pd_fields = crate::dict! {
+            "pd_ticket" => "a".repeat(64),
+            "cache_control" => "refresh",
+            "max_tokens" => 16i64
+        };
+        let (pd_payload, _) = Payload::prepare(pd_fields, &[1, 2, 3]);
+        let pd_resumed = pd_payload.with_resumed_tokens(&[4, 5], 14, 3, None, &EngineConfig::default());
+        assert!(!pd_resumed.fields.contains_key("pd_ticket"));
+        assert_eq!(pd_resumed.fields.get("cache_control").and_then(Value::as_str), Some("auto"));
+
+        let manual_fields = crate::dict! {
+            "cache_control" => "refresh",
+            "max_tokens" => 16i64
+        };
+        let (manual_payload, _) = Payload::prepare(manual_fields, &[1, 2, 3]);
+        let manual_resumed = manual_payload.with_resumed_tokens(&[4, 5], 14, 3, None, &EngineConfig::default());
+        assert_eq!(manual_resumed.fields.get("cache_control").and_then(Value::as_str), Some("refresh"));
+    }
+
     proptest! {
         #[test]
         fn compact_line_and_length_match_pyjson(ids in prop::collection::vec(any::<i64>(),0..512), spec in ".{0,128}") {

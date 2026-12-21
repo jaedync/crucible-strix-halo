@@ -799,9 +799,17 @@ class BatchSession {
       paged_guard.pool = kv_pool_;
       paged_guard.slot = target_slot;
     };
-    // Admit into the unified KV pool before claiming the single-use PD ticket so a kv_pool_busy
-    // rejection leaves the ticket intact for scheduler retry.
-    open_paged_slot(slot, submitted);
+    const bool pd_recv_ticket = cache_.pd_claim && !cache_.pd_export && !submitted.pd_ticket.empty();
+    if (pd_recv_ticket) {
+      // Check unified KV pool admission before claiming the single-use PD ticket so a kv_pool_busy
+      // rejection leaves the ticket intact without evicting cold cached prefix pages before fallback.
+      if (kv_pool_) {
+        const auto check = kv_pool_->CanAdmitRequest(slot, submitted.ids.size());
+        if (!check.ok) throw RecoverableOpenError(check.error);
+      }
+    } else {
+      open_paged_slot(slot, submitted);
+    }
     std::unique_ptr<ServeRequest> local;
     BatchCacheHooks::PdRestore pd_restore;
     if (cache_.pd_claim) {
@@ -812,16 +820,14 @@ class BatchSession {
         local->cache_control = "auto";
         const int fallback_slot = FreeSlot(*local);
         if (fallback_slot != slot) {
-          paged_guard.Release();
           slot = fallback_slot;
           plan_loop_reclaim(slot);
           if (generations_[slot] == std::numeric_limits<uint64_t>::max())
             throw std::overflow_error("sequence slot generation limit reached; restart the worker");
-          open_paged_slot(slot, *local);
-        } else if (kv_pool_ && submitted.cache_control != "auto") {
-          paged_guard.Release();
-          open_paged_slot(slot, *local);
         }
+        open_paged_slot(slot, *local);
+      } else if (pd_recv_ticket) {
+        open_paged_slot(slot, submitted);
       }
     }
     const ServeRequest& request = local ? *local : submitted;

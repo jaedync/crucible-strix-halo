@@ -1329,7 +1329,8 @@ class PagedPdBridge {
         pd_reserve_(crucible::pd::Reserve::For(engine.ActiveSequence(), budget, pd.role == "recv", pd)),
         rows_(engine.PrefillRows() > 0 ? engine.PrefillRows() : kMaxRows),
         stk_(Zeros<float>(size_t(kMaxRows + 1) * kWide)),
-        carry_(Zeros<float>(kWide)) {
+        carry_(Zeros<float>(kWide)),
+        base_cache_(pd.role == "recv" ? pd_reserve_.bytes / 2 : 0) {
     crucible::SnapshotChunkPool::Instance().SetPinnedLimit(pd_reserve_.pinned);
     if (pd_reserve_.bytes) {
       std::fprintf(stderr, "pd_reserve rows=%zu budget=%zu pinned=%zu cache=0\n",
@@ -1339,6 +1340,7 @@ class PagedPdBridge {
   ~PagedPdBridge() {
     crucible::SnapshotChunkPool::Instance().StopReserve();
     receiver_.reset();
+    base_cache_.Clear();
     if (stk_) HIP_OK_CLEANUP(hipFree(stk_));
     if (carry_) HIP_OK_CLEANUP(hipFree(carry_));
   }
@@ -1351,12 +1353,22 @@ class PagedPdBridge {
   crucible::BatchCacheHooks Hooks() {
     crucible::BatchCacheHooks hooks;
     if (pd_.role == "recv") {
-      // BaseLookup is intentionally empty: Receiver's background thread must never touch KvPagePool or HIP.
-      // Delta reuse still works via Receiver's own immutable host `base_` snapshot.
+      // Receiver's background thread reads only base_cache_ (immutable ConversationSnapshots
+      // recorded on the engine loop after RestorePaged) and never touches KvPagePool or HIP.
       receiver_ = std::make_unique<crucible::pd::Receiver>(
-          crucible::pd::LoadConfig(pd_), engine_.ActiveSequence(), rows_, pd_reserve_.bytes, pd_reserve_.rows);
+          crucible::pd::LoadConfig(pd_), engine_.ActiveSequence(), rows_, pd_reserve_.bytes, pd_reserve_.rows,
+          [this](std::span<const int> ids, const crucible::StateTenant& tenant) {
+            return base_cache_.FindLongestPrefix(ids, tenant, crucible::kStateBlockRows);
+          });
       hooks.pd_reserve = [this](const std::string& ticket, size_t rows, bool mtp) {
-        return receiver_->ReserveTicket(ticket, rows, mtp);
+        if (receiver_->ReserveTicket(ticket, rows, mtp)) return true;
+        while (true) {
+          const size_t deficit = receiver_->ReserveDeficit(rows, mtp);
+          if (deficit == 0) return receiver_->ReserveTicket(ticket, rows, mtp);
+          if (base_cache_.Bytes() < deficit) return false;
+          if (!base_cache_.EvictOldest()) return false;
+          if (receiver_->ReserveTicket(ticket, rows, mtp)) return true;
+        }
       };
       hooks.pd_cancel = [this](const std::string& ticket) { receiver_->Cancel(ticket); };
     } else if (pd_.role == "send") {
@@ -1433,6 +1445,7 @@ class PagedPdBridge {
       ConversationStateIO::RestorePaged(engine_, engine_.ActiveSequence(), kv_pool_, slot, *item->snapshot,
                                         stk_, carry_);
     }
+    base_cache_.Insert(r.tenant, item->snapshot);
     std::fprintf(stderr, "PD restore rows=%zu ms=%.6f\n", r.ids.size(),
                  (crucible::GenerationNow() - start) * 1000);
     return hit;
@@ -1446,6 +1459,7 @@ class PagedPdBridge {
   BatchMtpSlots* mtp_ = nullptr;
   float* stk_ = nullptr;
   float* carry_ = nullptr;
+  crucible::pd::BaseCache base_cache_;
   std::unique_ptr<crucible::pd::Receiver> receiver_;
   std::optional<crucible::pd::Config> sender_;
 };

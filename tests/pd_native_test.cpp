@@ -589,8 +589,10 @@ static void TestPagedKvScatterGatherAndRoundTrip(Engine& e, pd::Config rx, pd::C
     std::vector<int32_t> pages;
     std::vector<std::vector<uint8_t>> storage;
     size_t canonicalized = 0;
+    size_t checkpoint_pos = 0;
     bool prepared = false;
     bool synced = false;
+    std::vector<std::string> hook_order;
     std::vector<int32_t> SlotPages(int) const { return pages; }
     size_t PagePayloadBytes() const noexcept { return payload_bytes; }
     void ExtractPage(int32_t pid, uint8_t* dst) {
@@ -600,7 +602,15 @@ static void TestPagedKvScatterGatherAndRoundTrip(Engine& e, pd::Config rx, pd::C
       std::memcpy(storage.at(size_t(pid)).data(), src, payload_bytes);
     }
     void Synchronize() { synced = true; }
-    void CanonicalizeCompleted(int, size_t n) { canonicalized = n; }
+    void PromotePdRestoredSlot(int) { hook_order.push_back("promote"); }
+    void CanonicalizeCompleted(int, size_t n) {
+      canonicalized = n;
+      hook_order.push_back("canonicalize");
+    }
+    void SaveRecurrentCheckpointAt(int, size_t n) {
+      checkpoint_pos = n;
+      hook_order.push_back("checkpoint");
+    }
     void PrepareSlotForDecode(int) { prepared = true; }
   };
 
@@ -671,12 +681,202 @@ static void TestPagedKvScatterGatherAndRoundTrip(Engine& e, pd::Config rx, pd::C
   assert(resumed.length == n && resumed.mpos == 63 && resumed.have_carry);
   assert(dst_stk == stk && dst_carry == carry);
   assert(pd_dst.g[0] == 42 && pd_dst.hist == ps.hist);
-  assert(dst_pool.synced && dst_pool.prepared && dst_pool.canonicalized == n);
+  assert(dst_pool.synced && dst_pool.prepared && dst_pool.canonicalized == n && dst_pool.checkpoint_pos == n);
+  assert((dst_pool.hook_order == std::vector<std::string>{"promote", "canonicalize", "checkpoint"}));
   assert(dst_pool.storage == src_pool.storage);
   assert(pd_dst.qc.contains(kLayers));
   assert(pd_dst.k[512 * 63 - 1] == 61 && pd_dst.v[512 * 63 - 1] == 62);
   e.sequences_.pop_back();
   e.sequences_.pop_back();
+}
+
+static void TestPagedPdBaseCache(Engine& e, SequenceState& a, SequenceState& b,
+                                 pd::Config rx, pd::Config cfg,
+                                 size_t budget, size_t rows,
+                                 const std::vector<float>& stk, const std::vector<float>& carry,
+                                 const std::vector<float>& logits) {
+  rx.mtp = false;
+  cfg.mtp = false;
+  pd::BaseCache base_cache(budget);
+  auto receiver = ListenForTest<pd::Receiver>(
+      rx, b, 4096, budget * 2, rows,
+      [&base_cache](std::span<const int> ids, const StateTenant& tenant) {
+        return base_cache.FindLongestPrefix(ids, tenant, kStateBlockRows);
+      });
+  cfg.port = rx.port;
+
+  const auto make_snapshot = [&](std::vector<int> ids) {
+    a.hist = std::move(ids);
+    a.retained.Reset();
+    assert(a.retained.Forward(a.hist.size(), 0, a.hist.size()).empty());
+    ConversationResume r;
+    r.length = a.hist.size();
+    r.prompt_only = true;
+    return ConversationStateIO::Save(e, a, r, const_cast<float*>(stk.data()),
+                                     const_cast<float*>(carry.data()));
+  };
+  const auto make_req = [](const std::vector<int>& ids, char ticket_ch, StateTenant tenant) {
+    ServeRequest r;
+    r.ids = ids;
+    r.max_tokens = 16;
+    r.spec = 0;
+    r.sampling.temperature = 0.0f;
+    r.cache_control = "refresh";
+    r.pd_ticket = std::string(64, ticket_ch);
+    r.tenant = tenant;
+    return r;
+  };
+  const auto publish_and_claim = [&](const ServeRequest& r, const ConversationSnapshot& snap,
+                                     size_t* reused_out = nullptr) {
+    assert(receiver->ReserveTicket(r.pd_ticket, r.ids.size(), false));
+    const auto stats = pd::Publish(cfg, r, snap, ConversationStateIO::HeadBytes(a), 4096, 7, logits);
+    if (reused_out) *reused_out = stats.reused_blocks;
+    auto item = receiver->Claim(r);
+    assert(item && item->greedy == 7);
+    return item;
+  };
+
+  std::vector<int> prompt_a(kStateBlockRows + 8);
+  std::iota(prompt_a.begin(), prompt_a.end(), 100);
+  std::vector<int> prompt_b(kStateBlockRows + 8);
+  std::iota(prompt_b.begin(), prompt_b.end(), 5000);
+  std::vector<int> prompt_a2 = prompt_a;
+  prompt_a2.push_back(999);
+
+  auto snap_a = make_snapshot(prompt_a);
+  StateTenant tenant_1{};
+  tenant_1[0] = 1;
+  StateTenant tenant_2{};
+  tenant_2[0] = 2;
+
+  // 1. Receive A on tenant_1 and record in BaseCache (as PagedPdBridge::Restore does).
+  auto item_a = publish_and_claim(make_req(prompt_a, '1', tenant_1), *snap_a);
+  base_cache.Insert(tenant_1, item_a->snapshot);
+  assert(base_cache.Size() == 1);
+  assert(base_cache.Bytes() == pd::BaseCache::EntryCharge(*item_a->snapshot));
+
+  // 2. Receive unrelated B on tenant_1 so Receiver::base_ is overwritten by B.
+  auto snap_b = make_snapshot(prompt_b);
+  auto item_b = publish_and_claim(make_req(prompt_b, '2', tenant_1), *snap_b);
+  base_cache.Insert(tenant_1, item_b->snapshot);
+  assert(base_cache.Size() == 2);
+
+  // 3. Strict tenant isolation: tenant_2 must NOT see tenant_1's cached base.
+  assert(!base_cache.FindLongestPrefix(prompt_a2, tenant_2, kStateBlockRows));
+  // tenant_1 DOES see A's snapshot even though Receiver::base_ is now B.
+  auto hit = base_cache.FindLongestPrefix(prompt_a2, tenant_1, kStateBlockRows);
+  assert(hit && hit->hist == prompt_a);
+
+  // 4. Receive A2 on tenant_1: Receiver uses BaseLookup (A) for delta reuse and verifies SHA-256.
+  auto snap_a2 = make_snapshot(prompt_a2);
+  size_t reused_a2 = 0;
+  auto item_a2 = publish_and_claim(make_req(prompt_a2, '3', tenant_1), *snap_a2, &reused_a2);
+  assert(item_a2->snapshot->hist == prompt_a2 && reused_a2 >= 1);
+
+  // 5. Deficit-checked eviction:
+  //    (a) when Receiver's deficit exceeds BaseCache::Bytes(), 0 evictions occur;
+  //    (b) when deficit is covered by a Receiver-tracked snapshot in BaseCache, eviction frees it and admits.
+  {
+    auto tight_rx = rx;
+    tight_rx.port = 0;
+    const size_t one_charge = pd::BaseCache::EntryCharge(*item_a->snapshot);
+    const size_t big_rows = prompt_a.size() + kStateBlockRows;
+    assert(big_rows <= rows);
+    auto tight = ListenForTest<pd::Receiver>(tight_rx, b, 4096, one_charge * 2, rows);
+    auto tight_cfg = cfg;
+    tight_cfg.port = tight_rx.port;
+
+    const auto req_t1 = make_req(prompt_a, 'a', tenant_1);
+    assert(tight->ReserveTicket(req_t1.pd_ticket, prompt_a.size(), false));
+    pd::Publish(tight_cfg, req_t1, *snap_a, ConversationStateIO::HeadBytes(a), 4096, 7, logits);
+    auto tight_item = tight->Claim(req_t1);
+    assert(tight_item);
+
+    pd::BaseCache small_cache(one_charge * 2);
+    small_cache.Insert(tenant_1, tight_item->snapshot);
+    tight_item.reset();  // BaseCache and tight->base_ are now the only owners of this snapshot.
+    assert(small_cache.Size() == 1);
+
+    auto try_reserve = [&](const std::string& ticket, size_t req_rows) {
+      if (tight->ReserveTicket(ticket, req_rows, false)) return true;
+      while (true) {
+        const size_t deficit = tight->ReserveDeficit(req_rows, false);
+        if (deficit == 0) return tight->ReserveTicket(ticket, req_rows, false);
+        if (small_cache.Bytes() < deficit) return false;
+        if (!small_cache.EvictOldest()) return false;
+        if (tight->ReserveTicket(ticket, req_rows, false)) return true;
+      }
+    };
+
+    // (a) Hold the second half of tight's budget with a promised ticket so avail == 0.
+    //     Requesting big_rows has deficit > one_charge == small_cache.Bytes(), so 0 evictions occur.
+    const std::string blocker_ticket(64, 'b');
+    assert(tight->ReserveTicket(blocker_ticket, prompt_a.size(), false));
+    assert(tight->ReserveDeficit(big_rows, false) > small_cache.Bytes());
+    assert(!try_reserve(std::string(64, 'c'), big_rows));
+    assert(small_cache.Size() == 1);
+
+    // (b) Release the promised ticket: now avail == one_charge, so big_rows has
+    //     0 < deficit <= small_cache.Bytes(). Evicting the Receiver-tracked snapshot admits it.
+    tight->Cancel(blocker_ticket);
+    assert(tight->ReserveDeficit(big_rows, false) > 0);
+    assert(tight->ReserveDeficit(big_rows, false) <= small_cache.Bytes());
+    assert(try_reserve(std::string(64, 'd'), big_rows));
+    assert(small_cache.Size() == 0);
+  }
+
+  // 5b. ASan regression for BaseCache::Insert replacement triggering LRU eviction of another entry.
+  {
+    auto b2 = std::make_shared<ConversationSnapshot>(*item_b->snapshot);
+    b2->bytes = SnapshotBytes(item_b->snapshot->bytes.size() + SnapshotChunkPool::kChunkBytes);
+    const size_t charge_a = pd::BaseCache::EntryCharge(*item_a->snapshot);
+    const size_t charge_b1 = pd::BaseCache::EntryCharge(*item_b->snapshot);
+    const size_t charge_b2 = pd::BaseCache::EntryCharge(*b2);
+    assert(charge_b2 > charge_b1);
+    const size_t cap = charge_a + charge_b1;
+    assert(charge_b2 <= cap && charge_a + charge_b2 > cap);
+
+    pd::BaseCache replace_cache(cap);
+    replace_cache.Insert(tenant_1, item_a->snapshot);
+    replace_cache.Insert(tenant_1, item_b->snapshot);
+    assert(replace_cache.Size() == 2 && replace_cache.Bytes() == charge_a + charge_b1);
+
+    // Replacing B1 with larger B2 must evict LRU entry A without dangling references.
+    replace_cache.Insert(tenant_1, b2);
+    assert(replace_cache.Size() == 1);
+    assert(replace_cache.Bytes() == charge_b2);
+    assert(!replace_cache.FindLongestPrefix(prompt_a, tenant_1, kStateBlockRows));
+    auto found_b2 = replace_cache.FindLongestPrefix(prompt_b, tenant_1, kStateBlockRows);
+    assert(found_b2 == b2);
+  }
+
+  // 6. Concurrent BaseCache reads/writes/evictions under ASan/UBSan.
+  {
+    pd::BaseCache conc_cache(budget);
+    std::atomic<bool> stop{false};
+    std::thread reader([&] {
+      while (!stop.load(std::memory_order_relaxed)) {
+        auto found = conc_cache.FindLongestPrefix(prompt_a2, tenant_1, kStateBlockRows);
+        if (found) assert(found->hist == prompt_a);
+        assert(!conc_cache.FindLongestPrefix(prompt_a2, tenant_2, kStateBlockRows));
+      }
+    });
+    for (int iter = 0; iter < 64; ++iter) {
+      conc_cache.Insert(tenant_1, item_a->snapshot);
+      conc_cache.Insert(tenant_1, item_b->snapshot);
+      conc_cache.EvictOldest();
+    }
+    stop.store(true, std::memory_order_relaxed);
+    reader.join();
+    conc_cache.Clear();
+    assert(conc_cache.Size() == 0 && conc_cache.Bytes() == 0);
+  }
+
+  // 7. LRU eviction releases oldest entry cleanly.
+  assert(base_cache.EvictOldest());
+  assert(base_cache.Size() == 1);
+  base_cache.Clear();
+  assert(base_cache.Size() == 0 && base_cache.Bytes() == 0);
 }
 
 int main() {
@@ -1041,6 +1241,7 @@ int main() {
     }
   }
   TestCacheBaseLookup(e, a, b, rx, cfg, receive.bytes, receive.rows, stk, carry, logits);
+  TestPagedPdBaseCache(e, a, b, rx, cfg, receive.bytes, receive.rows, stk, carry, logits);
   TestPagedKvScatterGatherAndRoundTrip(e, rx, cfg, stk, carry, logits);
 
   // Busy KV pool must not consume a single-use PD ticket before admission.

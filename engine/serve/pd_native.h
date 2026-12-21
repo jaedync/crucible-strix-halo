@@ -447,13 +447,7 @@ class Receiver {
     std::lock_guard lock(mutex_);
     return Used();
   }
-  // Called by the decoder command worker before any producer work.
-  // The configured MTP capacity is an upper bound on the actual warm rows.
-  bool ReserveTicket(const std::string& ticket, size_t rows, bool mtp, Clock::time_point now = Clock::now()) {
-    // The producer may not know of this fence, for example after its own restart.
-    if (streams_ && streams_->poisoned) throw std::invalid_argument("USB4 group fenced");
-    if (!rows || rows > size_t(capacity_) || (mtp && !mtp_) || !ParseTenantHex(ticket))
-      throw std::invalid_argument("PD reservation exceeds receiver limits");
+  size_t TicketCost(size_t rows, bool mtp) const {
     size_t total = head_ + ConversationStateIO::kTailBytes;
     const auto add = [&](int slots, size_t count) {
       for (auto span : QsaSnapshotSpans(kv_, slots, count, pool_)) total += span.bytes;
@@ -462,7 +456,33 @@ class Receiver {
       if (index != kLayers) add(slots, rows);
     }
     if (mtp && rows > 1) add(mtp_slots_, std::min(rows - 1, size_t(mtp_capacity_)));
-    const size_t cost = Ready::Charge(total, rows);
+    return Ready::Charge(total, rows);
+  }
+  // Returns the byte deficit remaining even after dropping Receiver::base_ (if droppable),
+  // 0 if the reservation fits within budget_, or SIZE_MAX if it exceeds receiver limits.
+  size_t ReserveDeficit(size_t rows, bool mtp) {
+    if (!rows || rows > size_t(capacity_) || (mtp && !mtp_)) return std::numeric_limits<size_t>::max();
+    const size_t cost = TicketCost(rows, mtp);
+    std::lock_guard lock(mutex_);
+    if (cost > budget_) return std::numeric_limits<size_t>::max();
+    const size_t held = Used();
+    size_t avail = budget_ > held ? budget_ - held : 0;
+    if (cost <= avail) return 0;
+    if (base_ && base_.use_count() == 1 && base_->snapshot.use_count() == 1) {
+      size_t freed = base_->Charge();
+      if (base_->logits.use_count() != 1) freed -= sizeof(float) * kVocab;
+      avail += freed;
+    }
+    return cost > avail ? cost - avail : 0;
+  }
+  // Called by the decoder command worker before any producer work.
+  // The configured MTP capacity is an upper bound on the actual warm rows.
+  bool ReserveTicket(const std::string& ticket, size_t rows, bool mtp, Clock::time_point now = Clock::now()) {
+    // The producer may not know of this fence, for example after its own restart.
+    if (streams_ && streams_->poisoned) throw std::invalid_argument("USB4 group fenced");
+    if (!rows || rows > size_t(capacity_) || (mtp && !mtp_) || !ParseTenantHex(ticket))
+      throw std::invalid_argument("PD reservation exceeds receiver limits");
+    const size_t cost = TicketCost(rows, mtp);
     std::lock_guard lock(mutex_);
     if (cost > budget_ || seen_.contains(ticket) || promised_.contains(ticket))
       throw std::invalid_argument("PD reservation exceeds receiver limits");
@@ -530,5 +550,134 @@ class Receiver {
     item->expiry = std::min(item->expiry, now + std::chrono::seconds(60));
     return item;
   }
+};
+
+// Thread-safe, tenant-isolated LRU cache of immutable ConversationSnapshots used as a
+// pd::Receiver::BaseLookup source when use_paged_kv is active. Updated on the engine loop
+// after RestorePaged and read on pd::Receiver's background thread without touching KvPagePool or HIP.
+class BaseCache {
+ public:
+  explicit BaseCache(size_t max_bytes = 0) : max_bytes_(max_bytes) {}
+
+  static size_t EntryCharge(const ConversationSnapshot& snapshot) {
+    constexpr size_t kMax = std::numeric_limits<size_t>::max();
+    constexpr size_t kChunk = SnapshotChunkPool::kChunkBytes;
+    constexpr size_t kOverhead = sizeof(float) * kVocab + (64u << 10);
+    const size_t raw = snapshot.bytes.size();
+    const size_t rows = snapshot.hist.size();
+    if (raw > kMax - (kChunk - 1)) return kMax;
+    if (rows > kMax / sizeof(int)) return kMax;
+    const size_t rounded = Reserve::Round(raw);
+    const size_t hist_bytes = rows * sizeof(int);
+    if (rounded > kMax - kOverhead) return kMax;
+    if (rounded + kOverhead > kMax - hist_bytes) return kMax;
+    return Ready::Charge(raw, rows);
+  }
+
+  void Insert(const StateTenant& tenant, std::shared_ptr<const ConversationSnapshot> snapshot) {
+    if (!snapshot || max_bytes_ == 0 || snapshot->hist.size() < kStateBlockRows) return;
+    const size_t bytes = EntryCharge(*snapshot);
+    if (bytes == std::numeric_limits<size_t>::max() || bytes > max_bytes_) return;
+    // Destroy replaced/evicted snapshots outside mutex_ so ~PinnedChunk / hipHostFree never runs under lock.
+    std::vector<std::shared_ptr<const ConversationSnapshot>> garbage;
+    {
+      std::lock_guard lock(mutex_);
+      for (auto it = entries_.begin(); it != entries_.end(); ++it) {
+        if (it->tenant == tenant && (it->snapshot.get() == snapshot.get() || it->snapshot->hist == snapshot->hist)) {
+          total_bytes_ -= it->bytes;
+          garbage.push_back(std::move(it->snapshot));
+          entries_.erase(it);
+          break;
+        }
+      }
+      EvictForLocked(bytes, garbage);
+      entries_.push_back(Entry{tenant, std::move(snapshot), bytes, ++clock_});
+      total_bytes_ += bytes;
+    }
+  }
+
+  std::shared_ptr<const ConversationSnapshot> FindLongestPrefix(
+      std::span<const int> ids, const StateTenant& tenant, size_t min_prefix = kStateBlockRows) {
+    if (ids.size() < min_prefix) return {};
+    std::lock_guard lock(mutex_);
+    size_t best_idx = entries_.size();
+    size_t best_aligned = 0;
+    uint64_t best_tick = 0;
+    for (size_t i = 0; i < entries_.size(); ++i) {
+      const auto& e = entries_[i];
+      if (e.tenant != tenant || !MayReuse(e.snapshot->hist, ids)) continue;
+      const size_t limit = std::min(e.snapshot->hist.size(), ids.size());
+      const size_t common = size_t(
+          std::mismatch(e.snapshot->hist.begin(), e.snapshot->hist.begin() + std::ptrdiff_t(limit), ids.begin()).first -
+          e.snapshot->hist.begin());
+      const size_t aligned = (common / kStateBlockRows) * kStateBlockRows;
+      if (aligned >= min_prefix && (aligned > best_aligned || (aligned == best_aligned && e.tick > best_tick))) {
+        best_idx = i;
+        best_aligned = aligned;
+        best_tick = e.tick;
+      }
+    }
+    if (best_idx == entries_.size()) return {};
+    entries_[best_idx].tick = ++clock_;
+    return entries_[best_idx].snapshot;
+  }
+
+  bool EvictOldest() {
+    std::shared_ptr<const ConversationSnapshot> evicted;
+    {
+      std::lock_guard lock(mutex_);
+      if (entries_.empty()) return false;
+      auto oldest = std::min_element(entries_.begin(), entries_.end(),
+                                     [](const Entry& a, const Entry& b) { return a.tick < b.tick; });
+      total_bytes_ -= oldest->bytes;
+      evicted = std::move(oldest->snapshot);
+      entries_.erase(oldest);
+    }
+    return true;
+  }
+
+  void Clear() {
+    std::vector<Entry> garbage;
+    {
+      std::lock_guard lock(mutex_);
+      garbage.swap(entries_);
+      total_bytes_ = 0;
+    }
+  }
+
+  size_t Size() const {
+    std::lock_guard lock(mutex_);
+    return entries_.size();
+  }
+
+  size_t Bytes() const {
+    std::lock_guard lock(mutex_);
+    return total_bytes_;
+  }
+
+ private:
+  struct Entry {
+    StateTenant tenant;
+    std::shared_ptr<const ConversationSnapshot> snapshot;
+    size_t bytes = 0;
+    uint64_t tick = 0;
+  };
+
+  void EvictForLocked(size_t incoming_bytes,
+                      std::vector<std::shared_ptr<const ConversationSnapshot>>& garbage) {
+    while (total_bytes_ > max_bytes_ - incoming_bytes && !entries_.empty()) {
+      auto oldest = std::min_element(entries_.begin(), entries_.end(),
+                                     [](const Entry& a, const Entry& b) { return a.tick < b.tick; });
+      total_bytes_ -= oldest->bytes;
+      garbage.push_back(std::move(oldest->snapshot));
+      entries_.erase(oldest);
+    }
+  }
+
+  const size_t max_bytes_;
+  mutable std::mutex mutex_;
+  std::vector<Entry> entries_;
+  size_t total_bytes_ = 0;
+  uint64_t clock_ = 0;
 };
 }  // namespace crucible::pd

@@ -370,6 +370,57 @@ class QsaUnifiedKvController {
     return slots_[size_t(slot)].token_count;
   }
 
+  // Non-evicting admission check for PD receive tickets before claiming the single-use ticket.
+  QsaOpenResult CanAdmitRequest(int slot, size_t prompt_tokens) {
+    QsaOpenResult res;
+    if (slot < 0 || size_t(slot) >= slots_.size() || prompt_tokens == 0) {
+      res.error = "invalid slot or empty prompt";
+      return res;
+    }
+    if (slots_[size_t(slot)].active) {
+      res.error = "KV slot already active";
+      return res;
+    }
+    DrainSpillCompletions();
+    const size_t pages_needed = KvPagePool::PagesForTokens(prompt_tokens);
+    if (pages_needed > kv_pool_->MaxTotalPages()) {
+      res.exceeds_pool = true;
+      res.error = "request exceeds unified KV pool capacity";
+      return res;
+    }
+    if (admission_->QueueSize() > 0 || kv_pool_->ActiveSequenceCount() >= kv_pool_->MaxActiveSequences()) {
+      res.busy = true;
+      res.error = "kv_pool_busy: unified KV pool active pages full";
+      return res;
+    }
+    PrefixPlan plan;
+    plan.new_pages_needed = pages_needed;
+    if (!kv_pool_->CanAdmitPlan(plan)) {
+      EnsurePagesOrExpand(plan.new_pages_needed, 0);
+    }
+    if (spill_store_ && WaitForAdmissionSpills(*kv_pool_, *spill_store_, plan, [this] { DrainSpillCompletions(); })) {
+      if (!kv_pool_->CanAdmitPlan(plan)) {
+        EnsurePagesOrExpand(plan.new_pages_needed, 0);
+      }
+    }
+    if (!kv_pool_->CanAdmitPlan(plan)) {
+      res.busy = true;
+      res.error = "kv_pool_busy: unified KV pool active pages full";
+      return res;
+    }
+    res.ok = true;
+    return res;
+  }
+
+  // Promotes a PD-restored slot (which was opened with cache_control="refresh" for the PD ticket)
+  // to "auto" so CanonicalizeCompleted and subsequent decode turns seed cross-turn decoder prefix reuse.
+  void PromotePdRestoredSlot(int slot) {
+    auto& entry = slots_.at(size_t(slot));
+    if (entry.active && entry.cache_control == "refresh") {
+      entry.cache_control = "auto";
+    }
+  }
+
   // Canonicalizes completed 64-token blocks after prefill writes finish into private pages (Phase 2B C3).
   void CanonicalizeCompleted(int slot, size_t written_tokens) {
     auto& entry = slots_.at(size_t(slot));

@@ -574,6 +574,9 @@ struct ConversationStateIO {
         kv_pool.RestorePage(pages[p], page_buf.data());
       }
       kv_pool.Synchronize();
+      if constexpr (requires { kv_pool.PromotePdRestoredSlot(slot); }) {
+        kv_pool.PromotePdRestoredSlot(slot);
+      }
       kv_pool.CanonicalizeCompleted(slot, n);
       kv_pool.PrepareSlotForDecode(slot);
     }
@@ -585,6 +588,11 @@ struct ConversationStateIO {
     }(state);
     state.hist = snapshot.hist;
     state.retained = snapshot.retained;
+    if (!paged_layers.empty() && !snapshot.hist.empty() && (snapshot.hist.size() % 64u) == 0) {
+      if constexpr (requires { kv_pool.SaveRecurrentCheckpointAt(slot, snapshot.hist.size()); }) {
+        kv_pool.SaveRecurrentCheckpointAt(slot, snapshot.hist.size());
+      }
+    }
     e.overlap_logits_.Clear();
     e.head_screen_ws_.active = false;
     e.head_screen_plan_ = nullptr;
