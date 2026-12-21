@@ -3,6 +3,34 @@
 Releases are numbered `v0.<train>.<fix>`. This file lists the newest release first.
 The same text is in the notes of each release on GitHub.
 
+## v0.51.5 (2026-12-21)
+
+### Mistral 5 Nano layer-interleaved prefill (`#276`), long-context DSA speedup (`#274`), multi-slot solo Tree MTP (`#273`), masked unaligned WMMA prefill (`#272`), native-prefill routing (`#265`, `#271`), scheduler fairness (`#269`), FrontPrefill 32-bit guard (`#275`), and runtime `CRUCIBLE_NEMO_REUSE_REPLY` (`#277`)
+
+- Interleaved decode passes at layer boundaries inside 2048-row Mistral 5 Nano prefill (`#276`, closes `#264`):
+  - Verified on AMD Radeon 8060S (`gfx1151`, ROCm 10.2) with `563` zero-spill kernels and `100%` bitwise token parity. Interrupted `4,805`-token prefill with active decoders showed `0.00000000` max top-5 logprob delta.
+  - On 2-rep paired `A/B/B/A`, `Wave8` (8 simultaneous cold 2K prompts) cut median TTFT from `7.354` to `6.217 s` (`-15.46%`) and last TTFT from `13.195` to `11.169 s` (`-15.35%`). Max decode gap dropped from `340.9` to `215.6 ms` (`-36.76%`), p99 gap dropped from `335.9` to `203.0 ms` (`-39.57%`), and aggregate decode rose from `32.97` to `38.12 tok/s` (`+15.61%`).
+  - On `Mixed8K` (2 active decoders plus an 8K cold prefill), 8K TTFT dropped from `6.620` to `5.288 s` (`-20.12%`). Decoder max gap dropped from `334.0` to `153.6 ms` (`-54.02%`), p95 gap dropped from `322.0` to `135.7 ms` (`-57.85%`), and decoder rate rose from `18.68` to `22.82 tok/s` (`+22.18%`).
+  - Solo 2K TTFT moved from `0.992` to `0.972 s` (`-1.98%`). Solo decode stayed flat at `73.93` vs `74.15 tok/s` (`-0.30%`).
+- Streamed windowed DSA selection and parallelized decode radix selection on Mistral 5 Nano (`#274`, closes `#262`):
+  - Verified on Radeon 8060S (`gfx1151`, ROCm 10.2) with `kernel_dsa`, `nemochonk_dsa_gpu` through `1M` capacity, zero register spills, and `100%` bitwise token parity (`MTP-5 == AR`) across `32K` to `495K`.
+  - `+4,096` continuation prefill (3-rep median) dropped at `32K` (`2.1573` to `2.1347 s`, `-1.05%`) and `131K` (`2.9404` to `2.8283 s`, `-3.81%`). At `262K` it dropped from `4.2289` to `3.6470 s` (`-13.76%`), and at `495K` from `7.0905` to `5.1283 s` (`-27.67%`).
+  - Single-user AR decode rose at `32K` (`51.13` to `52.49 tok/s`, `+2.67%`) and `131K` (`44.54` to `50.86 tok/s`, `+14.18%`). At `262K`, AR rose from `38.55` to `48.61 tok/s` (`+26.08%`) and MTP-5 rose from `55.26` to `70.45 tok/s` (`+27.49%`). At `495K`, AR rose from `30.72` to `46.03 tok/s` (`+49.87%`) and MTP-5 rose from `41.22` to `61.22 tok/s` (`+48.50%`).
+- Enabled single-slot decode and two-branch Tree MTP (up to depth 5) when one decoder is active on a multi-slot Mistral 5 Nano server (`#273`, closes `#270`):
+  - Tracked per-slot draft priors across solo decoding, peer prefills, and `1 -> 2 -> 1` transitions with zero register spills and `100%` bitwise token parity.
+  - On paired `A/B/B/A` (`--streams 8`, 1 active user, 2,048 cold prompt), `spec=3, T=0` rose from `73.95` to `83.27 tok/s` (`+12.60%`) and `spec=5, T=0` rose from `73.94` to `83.87 tok/s` (`+13.42%`). Sampled decode rose at `spec=3, T=1` (`69.70` to `73.94 tok/s`, `+6.09%`) and `spec=5, T=1` (`69.62` to `74.01 tok/s`, `+6.30%`).
+- Kept unaligned Mistral 5 Nano cold prefill lengths on masked WMMA panels (`#272`, closes `#263`):
+  - Padded only the transposed activation scratch, masked final stores, and split prompt passes only at state boundaries. Verified `534/534` zero-spill kernels and `304/304` randomized cold and checkpoint-resume runs at `100%` bitwise token parity.
+  - On paired `A/B/B/A` cold prefill, latency dropped `-20.29%` at `511` tokens (`1,313 -> 1,647 tok/s`) and `-19.07%` at `1,984` (`1,997 -> 2,467 tok/s`). Latency also dropped `-19.51%` at `2,047` (`2,023 -> 2,514 tok/s`) and `-2.73%` at `16,329` (`2,463 -> 2,532 tok/s`). Aligned widths stayed flat (`-0.06%` to `+0.16%`).
+- Kept fresh Mistral 5 Nano prompt prefill at native width (`10`) across thinking routes and shared prefix staging, slot keys, and short-prompt batching (`#265`, `#271`):
+  - Negotiated `think_moe_start` on continuations and LIFO resumes while keeping replayed reasoning and decode suffixes isolated.
+- Prevented progressing long prompts from flipping overdue and starving shorter cached follow-ups (`#269`, closes `#267`):
+  - Evaluated starvation with `total_wait >= budget(initial_remaining) || since_progress >= budget(remaining)` and restricted non-prefill aging credit to the active prefill owner.
+- Guarded 32-bit weight and activation raw-buffer extents in `lin_fused::Launch` `FrontPrefill` (`#275`):
+  - Added divide-first extent checks and negative regression tests (`175/175` zero-spill kernels, live `exl3_fronttile_k5_gpu_test` pass).
+- Added opt-in runtime `CRUCIBLE_NEMO_REUSE_REPLY` (`0|1`, default `off`, `kNumerics`) switch for Mistral 5 Nano multi-turn decode state reuse (`#277`, refs `#268`):
+  - Preserves `-DNEMOCHONK_REUSE_REPLY=ON` forced builds, keeps a separate spill identity, and keeps exact mode on its unmodified path under `CRUCIBLE_EXACT=1`. Raised `SWITCH_CEILING` from `68` to `69`.
+
 ## v0.51.4 (2026-12-20)
 
 ### Mistral 5 Nano FrontTile EXL3 trunk (`#258`) and Wave32 Huffman exact trunk (`#254`), five-family kernel speedups (`#243`-`#246`, `#248`-`#251`), KV churn retention (`#253`), opt-in defaults (`#247`), and runtime hardening (`#229`, `#230`, `#234`-`#237`, `#239`-`#242`, `#252`, `#257`)
