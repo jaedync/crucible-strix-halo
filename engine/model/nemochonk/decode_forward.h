@@ -51,7 +51,9 @@ inline void Network::DecodeGdp(const RecurrentWeights& w,int m,int layer,const E
   // A zero-width main range leaves only logits and the optional shortcut in the stock grid.
   static_assert(trunk::kGdpStride==kernels::kGdpInput);
   auto project=[&] { gpu::ProjectInput<4,5>(grid,m); };
-  if (w.sidecar.q) {
+  if (w.sidecar.q && m==1) {
+    w.sidecar.Launch<1>(a_->x,a_->expert_mid,nullptr,gpu::GdpExtras{grid});
+  } else if (w.sidecar.q) {
     sidecar_.Run([&](hipStream_t stream) { w.sidecar.ProjectInto(a_->x,a_->expert_mid,m,true,stream); },project);
   } else project();
   kernels::GdpRows io{a_->expert_mid,a_->beta,a_->heads,kernels::kGdpInput,kernels::kGdpLogits,
@@ -134,7 +136,8 @@ template<int Bits,bool Draft> inline void Network::DecodeMixture(const ExpertWei
     if (next.shortcut.read) second={next.shortcut.read,next.shortcut.norm,a_->shortcut};
     gpu::WideFinish finish{a_->streams,first,second,wide_[layer],&a_->gpu.output_done,nullptr,LayerAblate(layer)};
     if (w.shared.w2.sidecar) {
-      sidecar_.WithProjection(w.shared.w2.sidecar,shared,a_->update,m,[&] {
+      if (m==1) gpu::ProjectTrunkUp(*w.shared.w2.sidecar,shared,a_->update,a_->mixture,{w.up.q8,a_->routed});
+      else sidecar_.WithProjection(w.shared.w2.sidecar,shared,a_->update,m,[&] {
         gpu::ProjectPair<Bits>(nullptr,{},a_->mixture,{w.up.q8,a_->routed},m);
       });
       gpu::FinishWide<true>(a_->update,a_->routed,m,finish);

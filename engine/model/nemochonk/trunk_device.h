@@ -178,11 +178,15 @@ struct GdpMatrix {
 
 // Use whole blocks for each [matrix,split,group,part]. The K4 and K5
 // branches share LDS, but each matrix keeps its original FrontTile stride.
-template<int R>
+template<int R, class Extra>
 __global__ void __launch_bounds__(32 * lin_fused::kWaves<R>) FrontDecodeGdp(
     GdpMatrix q, GdpMatrix k, GdpMatrix v, GdpMatrix gate, const float* input,
-    float* dst, float* partial, unsigned* done) {
+    float* dst, float* partial, unsigned* done, Extra extra) {
   constexpr int waves = lin_fused::kWaves<R>, parts = kFrontCols / waves;
+  if constexpr (!std::is_same_v<Extra, std::nullptr_t>) {
+    constexpr int blocks = kGdpSplits * kGdpStride / (16 * waves);
+    if (blockIdx.x >= unsigned(blocks)) return extra((blockIdx.x - blocks) * waves + threadIdx.x / 32);
+  }
   __shared__ __attribute__((aligned(16))) uint32_t weight[waves * lin_fused::kWords<5>];
   extern __shared__ __attribute__((aligned(16))) uint32_t xs[];
   const auto [start, width, local] = GdpSlice(blockIdx.x / parts);
@@ -199,16 +203,26 @@ __global__ void __launch_bounds__(32 * lin_fused::kWaves<R>) FrontDecodeGdp(
 struct GdpInput {
   const LinJob *q = nullptr, *k = nullptr, *v = nullptr, *gate = nullptr;
 
+  template<int R, class Extra = std::nullptr_t>
+  void Launch(const float* input, float* dst, hipStream_t stream, Extra extra = nullptr) const {
+    constexpr int waves = lin_fused::kWaves<R>;
+    int blocks = kGdpSplits * kGdpStride / (16 * waves);
+    if constexpr (!std::is_same_v<Extra, std::nullptr_t>) {
+      static_assert(R == 1);
+      Require(extra.Waves() % waves == 0, "incomplete GDP auxiliary block");
+      blocks += extra.Waves() / waves;
+    }
+    constexpr size_t lds = R * (kWidth / kGdpSplits) * sizeof(__half);
+    auto matrix = [](const LinJob* j) { return GdpMatrix{j->tiles, j->suh, j->svh}; };
+    FrontDecodeGdp<R><<<blocks, 32 * waves, lds, stream>>>(
+        matrix(q), matrix(k), matrix(v), matrix(gate), input, dst, q->partial, q->done, extra);
+    HIP_OK(hipGetLastError());
+  }
+
   template<int R = 1>
   void Decode(const float* input, float* dst, int rows, hipStream_t stream) const {
-    if (rows == R) {
-      constexpr int waves = lin_fused::kWaves<R>, blocks = kGdpSplits * kGdpStride / (16 * waves);
-      constexpr size_t lds = R * (kWidth / kGdpSplits) * sizeof(__half);
-      auto matrix = [](const LinJob* j) { return GdpMatrix{j->tiles, j->suh, j->svh}; };
-      FrontDecodeGdp<R><<<blocks, 32 * waves, lds, stream>>>(
-          matrix(q), matrix(k), matrix(v), matrix(gate), input, dst, q->partial, q->done);
-      HIP_OK(hipGetLastError());
-    } else if constexpr (R < 8) Decode<R + 1>(input, dst, rows, stream);
+    if (rows == R) return Launch<R>(input, dst, stream);
+    if constexpr (R < 8) Decode<R + 1>(input, dst, rows, stream);
   }
 
   void ProjectInto(const float* input, float* dst, int rows, bool decode = false,

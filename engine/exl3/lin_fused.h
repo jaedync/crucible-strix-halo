@@ -199,20 +199,23 @@ static __global__ void PackInput(LinJob j) {
   for (int i = 0; i < 4; ++i) j.xh[PackedIndex(row, c + i, j.R)] = __float2half(v[i] * kHadNorm);
 }
 
-// Each wave decodes one column tile for two 16-row WMMA fragments. Stage
-// one fragment at a time so the output WHT can cross column boundaries.
-template<int K, class Store>
+// Larger panels reuse each decoded tile across four WMMA fragments. Keep
+// two for short prompts so there are enough workgroups to fill the GPU.
+constexpr int PrefillRows(int rows) { return rows >= 128 ? 64 : 32; }
+
+// Stage one fragment at a time so the output WHT can cross column boundaries.
+template<int K, int Fragments, class Store>
 __global__ void __launch_bounds__(256) FrontPrefill(LinJob j, Store store) {
   __shared__ float stage[16 * kFusedPad];
   static_assert(8 * kGemmWaveWords <= 16 * kFusedPad);
-  const int col = 128 * blockIdx.x, first = 32 * blockIdx.y;
+  const int col = 128 * blockIdx.x, first = (16 * Fragments) * blockIdx.y;
   const Exl3GemmJob gemm{j.tiles, j.xh, nullptr, nullptr, j.I, j.O, j.R, 1, K, j.R, j.S};
   const Exl3GemmItem it{0, 0, first, col / 16};
-  GemmF8 acc[2];
-  PrefillWideBody<K, 2, 1, true, false, false, false, true>(gemm, it, reinterpret_cast<uint32_t*>(stage), acc);
+  GemmF8 acc[Fragments];
+  PrefillWideBody<K, Fragments, 1, true, false, false, false, true>(gemm, it, reinterpret_cast<uint32_t*>(stage), acc);
   const int wave = threadIdx.x / 32, lane = threadIdx.x & 31;
 #pragma unroll
-  for (int r = 0; r < 2; ++r) {
+  for (int r = 0; r < Fragments; ++r) {
     const int base = first + 16 * r;
     if (base >= j.R) break;
     __syncthreads();
@@ -233,7 +236,10 @@ inline void Launch(const LinJob& j, Store store, hipStream_t stream, bool prefil
   if (prefill || j.R > 8) {
     PackInput<<<dim3(j.I / 128, j.R), 32, 0, stream>>>(j);
     HIP_OK(hipGetLastError());
-    FrontPrefill<K><<<dim3(j.O / 128, (j.R + 31) / 32), 256, 0, stream>>>(j, store);
+    const int rows = PrefillRows(j.R);
+    const dim3 grid(j.O / 128, (j.R + rows - 1) / rows);
+    if (rows == 64) FrontPrefill<K, 4><<<grid, 256, 0, stream>>>(j, store);
+    else FrontPrefill<K, 2><<<grid, 256, 0, stream>>>(j, store);
   } else if (j.R == R) {
     // Check the largest vector offset, including the speculative drain.
     // Divide first so even very large I, O and S cannot overflow the check.

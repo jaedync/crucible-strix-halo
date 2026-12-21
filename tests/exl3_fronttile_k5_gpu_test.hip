@@ -98,7 +98,7 @@ static bool CheckBatchInvariance(int inputs, int splits) {
   std::vector<uint32_t> raw(A * B * T), front(raw.size());
   for (auto& word : raw) word = rng();
   exl3_host::RepackTrellisToFront(reinterpret_cast<const uint8_t*>(raw.data()), inputs, outputs, K, splits, front.data());
-  constexpr int max_rows = 17;
+  constexpr int max_rows = 193;
   auto src = Random(max_rows * inputs, 0.5f, 31);
   auto su = Half(Random(inputs, 0.5f, 32)), sv = Half(Random(outputs, 0.5f, 33));
   Buffer<uint32_t> w(front);
@@ -120,6 +120,7 @@ static bool CheckBatchInvariance(int inputs, int splits) {
     for (int i = 0; i < limit * outputs; ++i) if (!std::isfinite(ref[i])) return false;
     j.src = x.p;
     for (int rows = 2; rows <= limit; ++rows) {
+      if (rows > 17 && rows != 127 && rows != 128 && rows != 129 && rows != 192 && rows != 193) continue;
       partial.Nan();
       xh.Nan();
       y.Nan();
@@ -162,7 +163,7 @@ template<int K> static bool Suite() {
   for (int rows : {1,2,3,4,5,6,7,8,9,16,31,64})
     if (!Check<K>(1536, 3, rows) || !Check<K>(3072, 3, rows)) return false;
   if (!CheckBatchInvariance<K>(1536, 3) || !CheckBatchInvariance<K>(3072, 6) ||
-      !CheckBatchInvariance<K>(3072, 3)) return false;
+      !CheckBatchInvariance<K>(3072, 3) || !CheckBatchInvariance<K>(4096, 8)) return false;
   // Two chunks and a partial final pipeline iteration, respectively.
   if (!Check<K>(384, 3, 1) || !Check<K>(1152, 3, 4)) return false;
   if (!CheckBatchInvariance<K>(384, 3) || !CheckBatchInvariance<K>(1152, 3)) return false;
@@ -196,9 +197,13 @@ static bool CheckTrunkFusion() {
   // Use each row's own one-row result as a second reference. This catches
   // a common row-index error in both the fused and the separate launches.
   for (int r = 0; r < max_rows; ++r) {
-    // Queue multiple event batches without a host wait between dispatches.
-    overlap.Run([&](hipStream_t stream) { input.ProjectInto(x.p + r * I, ref.p + r * O, 1, true, stream); });
-    overlap.Run([&](hipStream_t stream) { trunk::ProjectActivated(dense, x.p + r * I, mid.p + r * D, 1, stream); });
+    // Force two complete event batches before the first host read. Single
+    // projections alone bypass the event pool and use the default stream.
+    auto independent = [&] { HIP_OK(hipMemsetAsync(fused.p + r * O, 0xff, O * sizeof(float), nullptr)); };
+    overlap.Run([&](hipStream_t stream) { input.ProjectInto(x.p + r * I, ref.p + r * O, 1, true, stream); },
+                independent);
+    overlap.Run([&](hipStream_t stream) { trunk::ProjectActivated(dense, x.p + r * I, mid.p + r * D, 1, stream); },
+                independent);
   }
   const auto gdp_rows = ref.Get(), dense_rows = mid.Get();
   auto equal = [&](int count, const std::vector<float>& single) {
@@ -242,6 +247,7 @@ static bool CheckTrunkFusion() {
 int main() {
   static_assert(TileDwords(5) == 40 && TileDwords(35) == 28 && !LoadableDecodeK(35));
   if (!Suite<3>() || !Suite<35>() || !Suite<4>() || !Suite<5>()) return 1;
+  static_assert(lin_fused::PrefillRows(127) == 32 && lin_fused::PrefillRows(128) == 64);
   if (!CheckTrunkFusion()) return 1;
   std::puts("PASS: FrontTile mul1 decode, prefill, GDP fusion and dense activation");
 }
