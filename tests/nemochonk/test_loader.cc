@@ -300,12 +300,14 @@ int main(int argc, char** argv) {
   assert(schema.at("layers.71.ffn.ffn.w1.weight").shape[0] == 12288);
   assert(schema.at("mtp_layers.0.attention.indexer.wq_b.qscale_weight").dtype == "F32");
   assert(schema.at("layers.0.attention.wk.weight").shape[0] == 9216);
-  uint64_t total = 0, resident = 0;
+  uint64_t total = 0, resident = 0, raw_resident = 0;
   for (const auto& [key, t] : schema) {
     total += t.Bytes();
     if (t.resident) resident += Aligned(t.Bytes());
+    if (raw.at(key).resident) raw_resident += Aligned(t.Bytes());
   }
   assert(total == 63283851710ULL && resident == 59944695040ULL);
+  assert(raw_resident < kResident && Reservation(1, true, false) >= raw_resident + kTables);
   DraftOverlayFixture(schema);
   const std::string good = R"({"x":{"shape":[2],"dtype":"BF16","data_offsets":[0,4]}})";
   const Layout small{{"x", {"BF16", {2}}}};

@@ -370,3 +370,50 @@ def test_divergence_stops_sibling_streams(monkeypatch):
     with pytest.raises(ValueError, match="token 39"):
         canary.wave(None, [1], 2, 128, spec=3)
     assert stopped.is_set()
+
+
+def test_pre_barrier_failure_aborts_barrier_immediately(monkeypatch):
+    def lane(client, ids, cap, phase, index, gate, **kw):
+        if index == 0:
+            raise ValueError("pre-barrier failure")
+        gate.wait(timeout=60)
+
+    monkeypatch.setattr(canary, "complete", lane)
+    start = time.monotonic()
+    with pytest.raises(ValueError, match="pre-barrier failure"):
+        canary.wave(None, [1], 2, 8, spec=0)
+    assert time.monotonic() - start < 5.0
+
+
+def test_parity_spec_max_concurrency_and_tight_proposal_bound(server, tmp_path):
+    mock, args = server
+    mock.sessions = 8
+    mock.model = canary.MODELS["nemochonk"]
+    args[1] = "nemochonk"
+    args[3] = args[3].replace("qwen4", "nemochonk")
+    path = tmp_path / "nano-shipping-parity.json"
+    assert canary.main(args + ["--parity-only", "--concurrency", "8",
+                               "--parity-spec-max-concurrency", "4", "--output", str(path)]) == 0
+    arms = json.loads(path.read_text())["parity"]["nemochonk"]["arms"]
+    assert {(a["concurrency"], a["spec"]) for a in arms} == {(1, 0), (4, 0), (8, 0), (1, 3), (4, 3)}
+
+    # With spec=3 and --lookup 0 on non-Nano models, max narrow proposals is 3 (not hardcoded 7).
+    trace = [dict(t_start=1, op="verify_step", request_ids=list(range(4)))] * 4
+    trace += [dict(t_start=1, op="verify_step", request_ids=list(range(8)))] * 10
+
+    class Client:
+        model = canary.MODELS["qwen4"]
+
+        def json(self, p):
+            return dict(data=trace)
+
+    # 16 narrow slot-steps * 3 = 48 max narrow proposals; 80 total proposals proves >= 32 full-width proposals.
+    rows = [dict(start=0, draft_n=10, draft_rounds=12) for _ in range(8)]
+    ev = canary.decode_evidence(Client(), rows, 3)
+    assert ev["full_width_proposals_min"] == 32
+
+
+def test_canary_argv_sanitizes_home_paths():
+    fake_home = "/" + "home" + "/alice"
+    redacted = canary.sanitize_argv(["--baseline", f"{fake_home}/baseline.json", "--hardware", "gfx1151"])
+    assert redacted == ["--baseline", "<HOME>/baseline.json", "--hardware", "gfx1151"]

@@ -149,7 +149,9 @@ The driver uses existing loopback servers. It also loads a separate model for ea
 Reserve memory for both models. Use an isolated server with eight streams, prefix caching and `--lookup 0`.
 The version endpoint must report the candidate commit. Set `CRUCIBLE_ROOT` to its checkout.
 
-For Nano parity, start the server with `CRUCIBLE_EXACT=1`. The standard runtime disables drafts at six active streams.
+Start the candidate server in its shipping configuration (`CRUCIBLE_EXACT=0`, default) on `--port`.
+For Nano, shipping parity runs C=1 and C=4 with speculative decoding (`--parity-spec`) and C=8 with pure autoregressive decoding, because the shipping runtime disables batch drafts at six or more active streams.
+To also verify exact C=8 speculative parity on Nano, start a separate `CRUCIBLE_EXACT=1` server and pass `--parity-port nemochonk=PORT`.
 For each family, allow enough packed rows for eight streams and speculative tokens.
 The parity check compares token IDs at temperature zero and seed 42. It reports the first mismatch at a zero-based index.
 It checks the scheduler trace for one-row and packed decode commands.
@@ -180,7 +182,7 @@ python3 tools/pre_release_gpu_gate.py --models nemochonk --port nemochonk=9000 \
 ```
 
 The Nano check needs 12 GiB of free scratch space in the output directory.
-It scores all next-token positions and splits them by visible context length at 2,048 tokens.
+It scores all next-token positions using four-row teacher-forced replay (`kReplayRows = 4`, exercising `FuseDecode(4)` rather than bulk WMMA prefill kernels, which are covered by `nemochonk_cache_gpu` and `release_perf_canary.py`) and splits them by visible context length at 2,048 tokens.
 The limit applies to the mean KL in each split and each corpus for each selected reference.
 Top-5 measures how often the runtime top five include the reference winner.
 The default reference uses official MXFP8. `--dual-oracle` (alias `--vs-bf16`) also measures raw BF16 trunk projections.

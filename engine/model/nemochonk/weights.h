@@ -206,6 +206,8 @@ class Weights {
 #endif
       }
     }
+    // kResident already counts full BF16 weights plus .qscale_weight, so raw_bf16
+    // (which keeps BF16 weights and drops .qscale_weight) is strictly bounded by it.
     const auto need = Reservation(context, exact_, vision_);
     DraftOverlay draft(exact_,schema,draft_overlay,draft_overlay_sha256);
     draft_overlay_sha256_ = draft.Sha256Hex();

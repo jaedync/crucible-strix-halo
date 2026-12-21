@@ -38,6 +38,16 @@ int main() {
   assert(std::abs(drift.kl - (std::log(z/6) - 1./6)) < 1e-12);
   assert(std::abs(drift.run_nll - (std::log(z)-1)) < 1e-12);
   assert(!drift.top1 && drift.top5);
+  // Top-5 miss and ascending-ID boundary tie: rank-5 tie keeps IDs 0..4, excludes ID 5.
+  std::array<float,6> p_hi{0,0,0,0,0,2}, q_tie{1,1,1,1,1,1};
+  auto miss_tie = Compare(p_hi, q_tie, 5);
+  assert(!miss_tie.top1 && !miss_tie.top5);
+  std::array<float,6> p_rank5{0,0,0,0,2,0};
+  auto hit_tie = Compare(p_rank5, q_tie, 4);
+  assert(!hit_tie.top1 && hit_tie.top5);
+  std::array<float,6> q_clear{5,4,3,2,1,0};
+  auto miss_clear = Compare(p_hi, q_clear, 5);
+  assert(!miss_clear.top1 && !miss_clear.top5);
   q[2] = INFINITY;
   try { Compare(p,q,1); assert(false); } catch (const std::runtime_error&) {}
   Fake net;

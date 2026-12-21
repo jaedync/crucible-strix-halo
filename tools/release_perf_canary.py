@@ -20,6 +20,7 @@ in the common steady window (at least two seconds), not SSE packets. Increase
 import argparse
 import json
 import math
+import re
 import subprocess
 import sys
 import threading
@@ -48,6 +49,41 @@ MODELS = {
 LENGTHS = (30720, 122880, 262144, 4096)
 PAGE_TOKENS = 64
 METRICS = ("prefill_tok_s", "ttft_s", "decode_c1_tok_s", "decode_c4_tok_s")
+
+_SANITIZE_PATTERNS = (
+    (re.compile(r"(?<![A-Za-z0-9_])/(?:home|Users)/[A-Za-z0-9._-]+(?=/|(?![A-Za-z0-9._-]))"), "<HOME>"),
+    (re.compile(r"(?<![A-Za-z0-9_])/root(?=/|(?![A-Za-z0-9._-]))"), "<HOME>"),
+    (re.compile(
+        r"(?<![\d.])(?:"
+        r"10\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)"
+        r"|172\.(?:1[6-9]|2\d|3[01])\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)"
+        r"|192\.168\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)"
+        r"|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)"
+        r")(?![\d.])"
+    ), "<PRIVATE_IP>"),
+    (re.compile(r"(?<![0-9a-fA-F:])f[cd][0-9a-fA-F]{2}:[0-9a-fA-F:]*[0-9a-fA-F](?![0-9a-fA-F:/])"), "<PRIVATE_IP>"),
+    (re.compile(r"\b[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.local\b"), "<LOCAL_HOST>"),
+    (re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"), "<EMAIL>"),
+    (re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}"), r"\1<REDACTED>"),
+    (re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{12,}|hf_[A-Za-z0-9]{12,}|sk-[A-Za-z0-9_-]{12,})\b"), "<REDACTED>"),
+    (re.compile(r"(?i)\b((?:api[_-]?key|token|secret|password)\s*[=:]\s*)[^\s\"'&;]+"), r"\1<REDACTED>"),
+)
+
+
+def sanitize_text(text):
+    if not text:
+        return ""
+    out = str(text)
+    root_str = str(ROOT)
+    if root_str in out:
+        out = out.replace(root_str + "/", "").replace(root_str, ".")
+    for pattern, repl in _SANITIZE_PATTERNS:
+        out = pattern.sub(repl, out)
+    return out
+
+
+def sanitize_argv(argv):
+    return [sanitize_text(arg) for arg in argv]
 
 
 def positive(value):
@@ -176,7 +212,8 @@ def complete(client, ids, cap, phase, lane=0, gate=None, *, spec=None, reference
 
 
 def wave(client, ids, count, cap, **options):
-    gate = threading.Barrier(count)
+    released = threading.Event()
+    gate = threading.Barrier(count, action=released.set)
     cancel = threading.Event()
     with ThreadPoolExecutor(count) as workers:
         jobs = [workers.submit(complete, client, ids, cap, f"c{count}", lane, gate, cancel=cancel, **options)
@@ -187,6 +224,8 @@ def wave(client, ids, count, cap, **options):
                 job.result()
         finally:
             cancel.set()
+            if not released.is_set():
+                gate.abort()
         return [job.result() for job in jobs]
 
 
@@ -254,9 +293,10 @@ def decode_evidence(client, rows, spec):
             or len(set().union(*groups)) != count or max(map(len, groups)) != count):
         raise ValueError(f"C={count} spec={spec}: incomplete or unexpected scheduler width")
     full = [e["op"] for e in commands if len(e["request_ids"]) == count]
-    # Pure AR passes can still increment draft_rounds. Subtract the largest
-    # possible proposal count (including lookup) on every narrower command.
-    max_proposals = 7
+    # Pure AR passes can still increment draft_rounds. With --lookup 0, bound
+    # narrow-step proposals by the requested draft depth (5 for Nano's C=1 tree).
+    is_nano = getattr(client, "model", None) == MODELS["nemochonk"]
+    max_proposals = max(spec, 5 if is_nano else spec) if spec else 0
     narrow = sum(len(ids) for ids in groups if len(ids) < count)
     proposals = sum(row["draft_n"] for row in rows)
     rounds = sum(row["draft_rounds"] for row in rows)
@@ -275,6 +315,8 @@ def greedy_parity(client, args):
     reference = None
     for spec in (0, args.parity_spec):
         for count in args.counts:
+            if spec and args.parity_spec_max_concurrency is not None and count > args.parity_spec_max_concurrency:
+                continue
             rows = wave(client, ids, count, args.decode_tokens, spec=spec, reference=reference)
             if reference is None:
                 reference = rows[0]["ids"]
@@ -338,6 +380,8 @@ def parse(argv):
     parser.add_argument("--parity-only", action="store_true")
     parser.add_argument("--expect-commit", help="require this full Git commit or HEAD on the server")
     parser.add_argument("--parity-spec", type=int, choices=range(1, 8), default=3)
+    parser.add_argument("--parity-spec-max-concurrency", type=int, choices=(1, 4, 8), default=None,
+                        help="skip speculative parity arms above this concurrency (e.g. 4 for shipping Nano)")
     parser.add_argument("--decode-tokens", type=int, default=256)
     parser.add_argument("--plugins", nargs="+", type=Path, help="Check all supplied plugin files for spills")
     parser.add_argument("--max-regression-pct", type=float, default=3.0)
@@ -398,7 +442,8 @@ def main(argv=None):
     args = parse(argv)
     try:
         baseline = json.loads(args.baseline.read_text()) if args.baseline else None
-        report = dict(schema=1, hardware=args.hardware, decode_tokens=args.decode_tokens, argv=argv,
+        report = dict(schema=1, hardware=args.hardware, decode_tokens=args.decode_tokens,
+                      argv=sanitize_argv(argv),
                       date=datetime.now(timezone.utc).isoformat(), version=(ROOT / "VERSION").read_text().strip(),
                       commit=subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip())
         if args.expect_commit == "HEAD":

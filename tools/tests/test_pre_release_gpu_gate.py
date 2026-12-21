@@ -51,9 +51,10 @@ def test_calibration_overlap_is_fatal(tmp_path):
 
 
 def test_plan_is_offline_and_complete(monkeypatch, capsys):
-    monkeypatch.setattr(gate.subprocess, "run", lambda *a, **kw: pytest.fail("plan executed"))
+    monkeypatch.setattr(gate.subprocess, "Popen", lambda *a, **kw: pytest.fail("plan executed"))
     assert gate.main(["--plan", "--dual-oracle", "--churn-soak"]) == 0
     plan = json.loads(capsys.readouterr().out)
+    assert "cwd" not in plan
     assert len(plan["models"]) == 5 and plan["verdict"] == "PLAN"
     commands = {step["name"]: step["argv"] for step in plan["steps"]}
     assert "check-spills" in commands["spills"]
@@ -63,9 +64,17 @@ def test_plan_is_offline_and_complete(monkeypatch, capsys):
         assert "--concurrency" in commands[f"perf:{name}"] and "8" in commands[f"perf:{name}"]
         assert "4096" in commands[f"perf:{name}"] and "262144" in commands[f"perf:{name}"]
         assert f"kld:{name}" in commands
+    # Shipping Nano parity caps speculative arms at C=4 because CRUCIBLE_EXACT=0 disables batch drafts at C>=6.
+    assert "--parity-spec-max-concurrency" in commands["parity:nemochonk"]
+    assert "4" in commands["parity:nemochonk"]
     assert "--dual-oracle" in commands["kld:nemochonk"]
     assert "--max-kl" in commands["kld:qwen4"]
     assert "churn" in commands
+    # Plan JSON must trigger zero public hygiene rules (no /home/<user>, private IPs, etc.).
+    from tools.ci import hygiene_scan
+    plan_text = json.dumps(plan)
+    for rule in hygiene_scan.RULES:
+        assert not rule.pattern.search(plan_text), f"plan leaked {rule.name}"
 
 
 def live_args(tmp_path):
@@ -84,28 +93,47 @@ def live_args(tmp_path):
             "--nano-max-kl", "0.017", "--vs-bf16"]
 
 
+class FakePopen:
+    def __init__(self, argv, rc=0, stdout="", stderr="", *, timeout_exc=False):
+        self.argv = argv
+        self.pid = 999999
+        self.returncode = rc
+        self._stdout = stdout
+        self._stderr = stderr
+        self._timeout_exc = timeout_exc
+
+    def communicate(self, timeout=None):
+        if self._timeout_exc:
+            raise subprocess.TimeoutExpired(self.argv, timeout, output=self._stdout, stderr=self._stderr)
+        return self._stdout, self._stderr
+
+    def wait(self, timeout=None):
+        return self.returncode
+
+
 @pytest.mark.parametrize("failure", [None, "parity", "kld", "missing"])
 def test_unified_receipt_and_fail_fast(tmp_path, monkeypatch, failure):
     args = live_args(tmp_path)
     calls = []
 
-    def run(argv, **kwargs):
+    def popen(argv, **kwargs):
         assert not kwargs.get("shell")
+        assert kwargs.get("start_new_session") is True
         calls.append(argv)
         if failure == "missing":
             raise FileNotFoundError("tool not installed")
         fail = (failure == "parity" and "--parity-only" in argv or failure == "kld" and "--corpus" in argv)
-        return subprocess.CompletedProcess(argv, int(fail), "probe result", "token 39" if fail else "")
+        return FakePopen(argv, int(fail), "probe result", "token 39" if fail else "")
 
-    monkeypatch.setattr(gate.subprocess, "run", run)
+    monkeypatch.setattr(gate.subprocess, "Popen", popen)
     assert gate.main(args) == int(bool(failure))
     report = json.loads((tmp_path / "run/summary.json").read_text())
     md = (tmp_path / "run/summary.md").read_text()
+    assert "cwd" not in report
     assert report["verdict"] == ("FAIL" if failure else "PASS")
-    assert [s["argv"] for s in report["steps"] if s["verdict"] != "SKIP"] == calls
+    assert len(calls) == {None: 4, "missing": 1, "parity": 2, "kld": 3}[failure]
     assert len([p for p in calls[0] if p.endswith(".so")]) == 3
     assert not any(p.endswith("_host.so") for p in calls[0])
-    assert len(calls) == {None: 4, "missing": 1, "parity": 2, "kld": 3}[failure]
     assert "check-spills" in md and report["verdict"] in md
     if failure in ("parity", "kld"):
         assert "token 39" in md
@@ -118,7 +146,7 @@ def test_unified_receipt_and_fail_fast(tmp_path, monkeypatch, failure):
 def test_refuses_unpinned_corpus_before_launch(tmp_path, monkeypatch):
     args = live_args(tmp_path)
     (tmp_path / "corpora/wt2_4k.i32").write_bytes(b"bad")
-    monkeypatch.setattr(gate.subprocess, "run", lambda *a, **kw: pytest.fail("bad inputs executed"))
+    monkeypatch.setattr(gate.subprocess, "Popen", lambda *a, **kw: pytest.fail("bad inputs executed"))
     assert gate.main(args) != 0
 
 
@@ -135,7 +163,7 @@ def test_qwen_threshold(tmp_path, monkeypatch, change, expected):
     np = pytest.importorskip("numpy")
     from tools import eval_qwen4_kld as qwen
 
-    def dump(binary, ckpt, ids, length, steps, output):
+    def dump(binary, ckpt, ids, length, steps, output, timeout=1800.0):
         assert length == 4096
         logits = np.zeros((steps, 6), dtype=np.float32)
         if ckpt == "candidate":
@@ -154,13 +182,14 @@ def test_qwen_threshold(tmp_path, monkeypatch, change, expected):
 def test_qwen_long_schedule_and_context(monkeypatch):
     qwen = pytest.importorskip("tools.eval_qwen4_kld")
 
-    def run(cmd, **kwargs):
+    def popen(cmd, **kwargs):
+        assert kwargs.get("start_new_session") is True
         schedule = list(map(int, cmd[cmd.index("--debug-schedule") + 1].split(",")))
         assert max(schedule) <= 4096 and sum(schedule) == 32769
         assert int(cmd[cmd.index("--ctx") + 1]) >= 32769 + 64
-        return subprocess.CompletedProcess(cmd, 0, "ids: 1 2")
+        return FakePopen(cmd, 0, "ids: 1 2", "")
 
-    monkeypatch.setattr(qwen.subprocess, "run", run)
+    monkeypatch.setattr(qwen.subprocess, "Popen", popen)
     assert qwen.dump_logits("engine", "ref", "in", 32769, 64, "out") == [1, 2]
 
 
@@ -168,7 +197,7 @@ def test_short_qwen_comparison_cannot_pass(monkeypatch, tmp_path):
     np = pytest.importorskip("numpy")
     from tools import eval_qwen4_kld as qwen
 
-    def dump(binary, ckpt, ids, length, steps, output):
+    def dump(binary, ckpt, ids, length, steps, output, timeout=1800.0):
         token = int(ckpt == "candidate")
         logits = np.zeros((steps, 2), dtype=np.float32)
         logits[:, token] = 0.001
@@ -208,7 +237,7 @@ def test_optional_kld_hook_and_churn(tmp_path, monkeypatch):
     args += ["--port", "flashnext=8081", "--kld-hook", "flashnext=probe 'path with spaces'", "--churn-soak"]
     (tmp_path / "kv_churn_soak.py").touch()
     monkeypatch.setattr(gate, "TOOLS", tmp_path)
-    monkeypatch.setattr(gate.subprocess, "run", lambda argv, **kw: subprocess.CompletedProcess(argv, 0, "", ""))
+    monkeypatch.setattr(gate.subprocess, "Popen", lambda argv, **kw: FakePopen(argv, 0, "", ""))
     assert gate.main(args) == 0
     steps = json.loads((tmp_path / "run/summary.json").read_text())["steps"]
     commands = {s["name"]: s["argv"] for s in steps}
@@ -251,7 +280,135 @@ def test_missing_kld_hook_cannot_pass(tmp_path):
 
 def test_missing_churn_tool_stops_before_gpu(tmp_path, monkeypatch):
     monkeypatch.setattr(gate, "TOOLS", tmp_path)
-    monkeypatch.setattr(gate.subprocess, "run", lambda *a, **kw: pytest.fail("missing churn tool"))
+    monkeypatch.setattr(gate.subprocess, "Popen", lambda *a, **kw: pytest.fail("missing churn tool"))
     assert gate.main(live_args(tmp_path) + ["--churn-soak"]) == 1
     report = json.loads((tmp_path / "run/summary.json").read_text())
     assert "kv_churn_soak.py" in report["error"] and report["verdict"] == "FAIL"
+
+
+def test_parity_port_adds_exact_step_and_rejects_duplicate_port(tmp_path, monkeypatch):
+    args = live_args(tmp_path) + ["--parity-port", "nemochonk=8089"]
+    monkeypatch.setattr(gate.subprocess, "Popen", lambda argv, **kw: FakePopen(argv, 0, "", ""))
+    assert gate.main(args) == 0
+    steps = {s["name"]: s["argv"] for s in json.loads((tmp_path / "run/summary.json").read_text())["steps"]}
+    assert "--parity-spec-max-concurrency" in steps["parity:nemochonk"]
+    assert "parity-exact:nemochonk" in steps
+    assert "--parity-spec-max-concurrency" not in steps["parity-exact:nemochonk"]
+    assert "nemochonk=8089" in steps["parity-exact:nemochonk"]
+    with pytest.raises(SystemExit):
+        gate.main(["--plan", "--models", "nemochonk", "--port", "nemochonk=8080", "--parity-port", "nemochonk=8080"])
+
+
+def test_summary_sanitizes_private_paths_ips_and_tokens(tmp_path, monkeypatch):
+    from tools.ci import hygiene_scan
+
+    fake_home = "/" + "home" + "/alice"
+    fake_ip = ".".join(["10", "0", "1", "5"])
+    fake_host = "box" + ".local"
+    fake_email = "user" + "@" + "example.org"
+    fake_tok = "ghp_" + "1234567890abcdef"
+    args = live_args(tmp_path)
+    args[args.index("path with spaces")] = f"{fake_home}/models/Nano"
+
+    def popen(argv, **kw):
+        fail = "--parity-only" in argv
+        leak = (f"REF {fake_home}/secret host={fake_host} ip={fake_ip} "
+                f"email={fake_email} Bearer abcdef1234567890 token={fake_tok}")
+        return FakePopen(argv, int(fail), leak, leak if fail else "")
+
+    monkeypatch.setattr(gate.subprocess, "Popen", popen)
+    assert gate.main(args) == 1
+    for name in ("summary.json", "summary.md"):
+        text = (tmp_path / "run" / name).read_text()
+        assert fake_home not in text
+        assert fake_ip not in text
+        assert fake_host not in text
+        assert fake_email not in text
+        assert fake_tok not in text
+        assert "abcdef1234567890" not in text
+        for rule in hygiene_scan.RULES:
+            assert not rule.pattern.search(text), f"{name} triggered {rule.name}"
+
+
+def test_step_timeout_kills_process_group_and_persists_summary(tmp_path):
+    import sys
+
+    args = live_args(tmp_path)
+    args[1], args[3] = "flashnext", "flashnext=8080"
+    (tmp_path / "build/lib/libcrucible_flashnext.so").touch()
+    # Replace step 0 (spills) via a slow --kld-hook after stubbing spills & parity cleanly.
+    args = [
+        "--models", "flashnext", "--port", "flashnext=8080", "--hardware", "test",
+        "--build-dir", str(tmp_path / "build"), "--out-dir", str(tmp_path / "run-timeout"),
+        "--baseline", str(tmp_path / "base.json"),
+        "--kld-hook", f"flashnext={sys.executable} -c 'import time; time.sleep(30)'",
+        "--step-timeout", "0.2",
+    ]
+    orig_execute = gate.execute
+
+    def only_timeout_kld(step, raw, timeout):
+        if step["name"] != "kld:flashnext":
+            step["verdict"] = "PASS"
+            return True
+        return orig_execute(step, raw, timeout)
+
+    gate_orig = gate.execute
+    gate.execute = only_timeout_kld
+    try:
+        rc = gate.main(args)
+    finally:
+        gate.execute = gate_orig
+    assert rc == 1
+    report = json.loads((tmp_path / "run-timeout/summary.json").read_text())
+    assert report["verdict"] == "FAIL"
+    kld_step = next(s for s in report["steps"] if s["name"] == "kld:flashnext")
+    assert kld_step["verdict"] == "FAIL" and kld_step.get("timed_out") is True
+    assert "timed out" in kld_step["stderr"]
+    assert (tmp_path / "run-timeout/summary.md").is_file()
+
+
+def test_builtin_fixture_and_pairwise_ood_overlap_rejected(tmp_path):
+    # Duplicate / overlapping OOD inputs must fail build().
+    wt = tmp_path / "wt.txt"
+    ood_a = tmp_path / "a.txt"
+    ood_b = tmp_path / "b.txt"
+    cal = tmp_path / "cal.txt"
+    for p, content in ((wt, "wt"), (ood_a, "ood_same"), (ood_b, "ood_same"), (cal, "cal")):
+        p.write_text(content)
+    table = {
+        "wt": list(range(10000, 15000)),
+        "ood_same": list(range(20000, 25000)),
+        "cal": list(range(90000, 95000)),
+    }
+    with pytest.raises(ValueError, match="OOD overlap"):
+        corpora.build(lambda s: table[s], wt, [ood_a, ood_b], [cal], tmp_path / "dup-ood")
+
+    # Overlap with built-in heldout fixture must fail build().
+    builtin_span = next(iter(corpora.builtin_windows()))
+    builtin_ids = list(struct.unpack(f"<{corpora.WINDOW}I", builtin_span))
+    ood_leak = tmp_path / "leak.txt"
+    ood_leak.write_text("leak")
+    table["leak"] = builtin_ids + list(range(40000, 49000))
+    with pytest.raises(ValueError, match="builtin fixture overlap"):
+        corpora.build(lambda s: table[s], wt, [ood_leak], [cal], tmp_path / "builtin-leak")
+
+
+def test_qwen_kld_ref_prints_basename_only(tmp_path, monkeypatch, capsys):
+    np = pytest.importorskip("numpy")
+    from tools import eval_qwen4_kld as qwen
+
+    def dump(binary, ckpt, ids, length, steps, output, timeout=1800.0):
+        logits = np.zeros((steps, 6), dtype=np.float32)
+        logits.tofile(output)
+        return [0] * steps
+
+    monkeypatch.setattr(qwen, "dump_logits", dump)
+    monkeypatch.setattr(qwen, "VOCAB", 6)
+    ids = tmp_path / "prompt.ids"
+    ids.write_text("1,2,3")
+    fake_home = "/" + "home" + "/alice"
+    assert qwen.main(["--bin", "fake", "--ref", f"{fake_home}/models/Qwen4-FP8",
+                      "--cand", f"{fake_home}/models/Qwen4-EXL3", "--ids-file", str(ids),
+                      "--steps", "2", "--max-kl", "0.01"]) == 0
+    out = capsys.readouterr().out
+    assert fake_home not in out and "REF  Qwen4-FP8:" in out

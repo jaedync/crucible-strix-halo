@@ -17,13 +17,39 @@ uv run tools/build_nano_kld_corpora.py --tekken CHECKPOINT/tekken.json \
 import argparse
 import hashlib
 import json
+import re
 import struct
 from pathlib import Path
 
+ROOT = Path(__file__).resolve().parents[1]
 TEKKEN_SHA256 = "27aeaa4a09f008272de4fb4636d39e11822ac0fe6b6c7431344a191d8f1bb70c"
 SIZES = {"wt2_4k": 4096, "ood_8k": 8192}
 WINDOW = 32
 VOCAB = 262144
+BUILTIN_FIXTURES = (
+    "tests/nemochonk/test_kld.hip",
+    "tests/nemochonk/kld_heldout.h",
+    "tests/nemochonk/kld_sealed.h",
+    "tests/nemochonk/prompts.h",
+)
+_ARRAY_RE = re.compile(r"=\s*\{([0-9,\s]+)\}")
+
+
+def builtin_windows(repo_root=ROOT):
+    spans = set()
+    root = Path(repo_root)
+    for rel in BUILTIN_FIXTURES:
+        path = root / rel
+        if not path.is_file():
+            continue
+        text = path.read_text(encoding="utf-8", errors="replace")
+        for match in _ARRAY_RE.finditer(text):
+            ids = [int(tok) for tok in match.group(1).split(",") if tok.strip()]
+            if len(ids) < WINDOW or any(not 0 <= t < VOCAB for t in ids):
+                continue
+            raw = struct.pack(f"<{len(ids)}I", *ids)
+            spans.update(windows(raw))
+    return spans
 
 
 def digest(raw):
@@ -40,7 +66,7 @@ def windows(raw):
         yield raw[start:start + WINDOW*4]
 
 
-def build(encode, wt2, ood, calibration, dest):
+def build(encode, wt2, ood, calibration, dest, *, repo_root=ROOT):
     if not calibration or not 1 <= len(ood) <= SIZES["ood_8k"] // WINDOW:
         raise ValueError("Supply calibration data and at least one OOD source")
     sources = []
@@ -60,11 +86,22 @@ def build(encode, wt2, ood, calibration, dest):
 
     wt = read(wt2, "wt2", SIZES["wt2_4k"])
     n, extra = divmod(SIZES["ood_8k"], len(ood))
-    mixed = b"".join(read(path, "ood", n + (i < extra)) for i, path in enumerate(ood))
+    ood_parts = []
+    ood_seen = set()
+    for i, path in enumerate(ood):
+        part = read(path, "ood", n + (i < extra))
+        part_windows = set(windows(part))
+        if not ood_seen.isdisjoint(part_windows):
+            raise ValueError(f"OOD overlap: {path}")
+        ood_seen.update(part_windows)
+        ood_parts.append(part)
+    mixed = b"".join(ood_parts)
     held = set(windows(wt))
     if not held.isdisjoint(windows(mixed)):
         raise ValueError("WikiText-2 and OOD overlap")
     held.update(windows(mixed))
+    if not held.isdisjoint(builtin_windows(repo_root)):
+        raise ValueError("builtin fixture overlap")
     for path in calibration:
         if not held.isdisjoint(windows(read(path, "calibration"))):
             raise ValueError(f"calibration overlap: {path}")
@@ -77,7 +114,7 @@ def build(encode, wt2, ood, calibration, dest):
     (dest / "manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
 
 
-def verify(dest, expected_sha256=None):
+def verify(dest, expected_sha256=None, *, repo_root=ROOT):
     raw = (dest / "manifest.json").read_bytes()
     if expected_sha256 is not None and digest(raw) != expected_sha256:
         raise ValueError("Nano manifest SHA-256 mismatch")
@@ -86,15 +123,22 @@ def verify(dest, expected_sha256=None):
     if (manifest["tekken_sha256"] != TEKKEN_SHA256 or manifest["exclusion_tokens"] != WINDOW
             or roles != {"wt2", "ood", "calibration"}):
         raise ValueError("Invalid tokenizer or calibration manifest")
+    ood_digests = [s["sha256"] for s in manifest["sources"] if s["role"] == "ood"]
+    if len(set(ood_digests)) != len(ood_digests):
+        raise ValueError("Duplicate OOD sources in manifest")
     held = set()
+    fixtures = builtin_windows(repo_root)
     for name, size in SIZES.items():
         data = (dest / f"{name}.i32").read_bytes()
         if len(data) != size*4 or manifest["corpora"][name] != dict(tokens=size, sha256=digest(data)):
             raise ValueError(f"{name}: token count or SHA-256 mismatch")
         validate(data, name)
-        if not held.isdisjoint(windows(data)):
+        spans = set(windows(data))
+        if not held.isdisjoint(spans):
             raise ValueError("WikiText-2 and OOD overlap")
-        held.update(windows(data))
+        if not fixtures.isdisjoint(spans):
+            raise ValueError(f"{name}: builtin fixture overlap")
+        held.update(spans)
     return manifest
 
 

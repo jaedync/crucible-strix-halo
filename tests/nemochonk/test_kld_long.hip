@@ -150,6 +150,20 @@ int main(int argc, char** argv) {
     // This branch has the built-in runtime pack. Do not label it as a sidecar run.
     const char* sidecar=std::getenv("CRUCIBLE_NEMO_TRUNK");
     Require(!sidecar || !*sidecar,"this build evaluates the built-in Nano runtime; unset CRUCIBLE_NEMO_TRUNK");
+    struct OutputGuard {
+      std::string path;
+      FILE* fp = nullptr;
+      bool committed = false;
+      ~OutputGuard() {
+        if (fp) fclose(fp);
+        if (!committed && !path.empty()) std::remove(path.c_str());
+      }
+    } json_out;
+    if (!o.output.empty()) {
+      json_out.fp=fopen(o.output.c_str(),"wx");
+      Require(json_out.fp!=nullptr,"choose a new JSON output path");
+      json_out.path=o.output;
+    }
     Require(crucible::SetRuntimeMemoryDefaults(),"cannot configure HIP memory defaults");
     const int fd=open(o.scratch.c_str(),O_TMPFILE|O_RDWR|O_CLOEXEC,0600);
     Require(fd>=0,"use --scratch-dir with a writable filesystem that supports O_TMPFILE");
@@ -166,11 +180,12 @@ int main(int argc, char** argv) {
     if (o.dual) pass &= Oracle(o,file.get(),true,out);
     out << "],\"pass\":" << pass << "}\n";
     std::cout << out.str();
-    if (!o.output.empty()) {
-      FILE* result=fopen(o.output.c_str(),"wx");
-      Require(result!=nullptr,"choose a new JSON output path");
-      const bool written=fputs(out.str().c_str(),result)>=0;
-      Require(fclose(result)==0 && written,"cannot write JSON receipt");
+    if (json_out.fp) {
+      const bool written=fputs(out.str().c_str(),json_out.fp)>=0;
+      FILE* fp=json_out.fp;
+      json_out.fp=nullptr;
+      Require(fclose(fp)==0 && written,"cannot write JSON receipt");
+      json_out.committed=true;
     }
     return pass ? 0 : 1;
   } catch (const std::exception& e) {
