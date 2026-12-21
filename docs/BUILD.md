@@ -140,3 +140,56 @@ Pass `--prefill-rows` when the changed path includes GEMM prefill.
 Keep the complete `report.json` and its fresh artifacts.
 
 The CPU workflow cannot establish GPU correctness, throughput, or a clean HIP build.
+
+## Pre-release GPU checks
+
+Use `python3 tools/pre_release_gpu_gate.py --plan` to inspect the commands without contacting a server.
+Select one or more families with `--models`. Use a separate run for each family if memory is limited.
+The driver uses existing loopback servers. It also loads a separate model for each local KLD check.
+Reserve memory for both models. Use an isolated server with eight streams, prefix caching and `--lookup 0`.
+The version endpoint must report the candidate commit. Set `CRUCIBLE_ROOT` to its checkout.
+
+For Nano parity, start the server with `CRUCIBLE_EXACT=1`. The standard runtime disables drafts at six active streams.
+For each family, allow enough packed rows for eight streams and speculative tokens.
+The parity check compares token IDs at temperature zero and seed 42. It reports the first mismatch at a zero-based index.
+It checks the scheduler trace for one-row and packed decode commands.
+It rejects speculative runs when narrower commands can explain all proposals.
+
+Record a baseline on the reference release. Use the same model, hardware profile, flags and prompt lengths on the candidate.
+The server context must also fit the generated tokens. Use `--lengths` on both commands to select a shorter matrix.
+
+```sh
+python3 tools/release_perf_canary.py --models nemochonk --port nemochonk=9000 \
+  --hardware "$PROFILE" --concurrency 8 --lengths 4096 30720 122880 262144 \
+  --record-baseline baseline.json
+```
+
+Build the Nano gate and prepare the evaluation data. Use the test split of WikiText-2 and independent code, math and reasoning sources.
+Supply all calibration windows. The builder rejects any shared sequence of 32 tokens.
+Keep the printed manifest digest with the reference results.
+
+```sh
+cmake --build build --target nemochonk_kld_long_gpu crucible_plugin_nemochonk
+uv run tools/build_nano_kld_corpora.py --tekken "$CKPT/tekken.json" \
+  --wt2 wiki.test.raw --ood code.txt math.txt reasoning.txt \
+  --calibration calibration.i32 --out-dir nano-corpora
+python3 tools/pre_release_gpu_gate.py --models nemochonk --port nemochonk=9000 \
+  --hardware "$PROFILE" --baseline baseline.json --out-dir results/candidate \
+  --nano-checkpoint "$CKPT" --nano-manifest-sha256 "$MANIFEST_SHA256" \
+  --nano-max-kl "$KL_LIMIT" --dual-oracle
+```
+
+The Nano check needs 12 GiB of free scratch space in the output directory.
+It scores all next-token positions and splits them by visible context length at 2,048 tokens.
+The limit applies to the mean KL in each split and each corpus for each selected reference.
+Top-5 measures how often the runtime top five include the reference winner.
+The default reference uses official MXFP8. `--dual-oracle` (alias `--vs-bf16`) also measures raw BF16 trunk projections.
+Both references retain the checkpoint's MXFP4 experts. The candidate uses the built-in runtime pack.
+For a smoke test, run `build/bin/nemochonk_kld_long_gpu "$CKPT" --self-test`.
+For custom data, repeat `--corpus NAME:PATH` with little-endian `.i32` or whitespace-separated text IDs.
+
+For Qwen 4, supply `--qwen-bin`, `--qwen-ref`, `--qwen-cand`, `--qwen-ids` and `--qwen-max-kl`.
+Use NumPy and at least 4,096 comma-separated prompt IDs. The gate requires at least 16 comparable positions.
+For other families, supply `--kld-hook 'FAMILY=COMMAND'`. Each command must return a nonzero exit code on failure.
+Use `--churn-soak` in a checkout that contains `tools/kv_churn_soak.py`.
+Keep `summary.json` and `summary.md` with the measurements.

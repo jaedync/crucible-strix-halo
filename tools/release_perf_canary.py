@@ -6,9 +6,13 @@ Example: python3 tools/release_perf_canary.py --models qwen4 --port qwen4=9000
 Repeat with --baseline release.json. Use the same hardware, power policy, pack,
 server flags and context. Use the default model IDs, four or more slots, and
 prefix caching. Reserve space for the output beyond the largest prompt.
+Add --concurrency 8 for an eight-stream wave and --lengths 4096 for short context.
+Use --parity-only to compare every greedy ID with the C=1, spec=0 reference.
+Use an isolated server with prompt lookup off. Concurrent decode intervals must
+overlap. The server must report draft activity for speculative requests.
 
 Each length gets one excluded warmup and matched cold and warm runs. An
-untimed auto request primes the prefix before both decode waves. Prefill
+untimed auto request primes the prefix before the decode waves. Prefill
 uses server submit to first token. TTFT includes HTTP. Decode counts token IDs
 in the common steady window (at least two seconds), not SSE packets. Increase
 --decode-tokens for short windows. A short generation fails the measurement.
@@ -20,7 +24,7 @@ import subprocess
 import sys
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from decimal import Decimal
 from http.client import HTTPException
@@ -41,7 +45,7 @@ MODELS = {
     "glm5next": "glm-5.3-flash",
     "deepseekv41": "deepseek-v4.1-flash",
 }
-LENGTHS = (30720, 122880, 262144)
+LENGTHS = (30720, 122880, 262144, 4096)
 PAGE_TOKENS = 64
 METRICS = ("prefill_tok_s", "ttft_s", "decode_c1_tok_s", "decode_c4_tok_s")
 
@@ -50,9 +54,14 @@ def positive(value):
     return type(value) in (float, int) and math.isfinite(value) and value > 0
 
 
+def metric_keys(reference, current):
+    c8 = "decode_c8_tok_s"
+    return METRICS + ((c8,) if c8 in reference or c8 in current else ())
+
+
 def regressions(reference, current, limit):
     failed = []
-    for key in METRICS:
+    for key in metric_keys(reference, current):
         old, new = reference.get(key), current.get(key)
         if not positive(old) or not positive(new):
             failed.append(key)
@@ -95,24 +104,43 @@ def prompt(encode, body, length, run):
     return salt + body[:n] + task
 
 
-def complete(client, ids, cap, phase, lane=0, gate=None):
-    seed = 42 + lane
+def packets(response, timings, generated, reference, label, cancel):
+    for line in response:
+        if cancel is not None and cancel.is_set():
+            raise ValueError("Peer stream failed")
+        if line.startswith(b"data:"):
+            raw = line[5:].strip()
+            if raw and raw != b"[DONE]":
+                packet = json.loads(raw)
+                if isinstance(packet.get("timings"), dict):
+                    timings.update(packet["timings"])
+                if generated is not None:
+                    compare_ids(packet, generated, reference, label)
+        yield line
+
+
+def compare_ids(packet, generated, reference, label):
+    for choice in packet.get("choices", []):
+        if "token_id" not in choice:
+            continue
+        i, token = len(generated), choice["token_id"]
+        if reference is not None and (i >= len(reference) or token != reference[i]):
+            want = reference[i] if i < len(reference) else "end"
+            raise ValueError(f"{label} token {i}: expected {want}, got {token}")
+        generated.append(token)
+
+
+def complete(client, ids, cap, phase, lane=0, gate=None, *, spec=None, reference=None, cancel=None):
+    seed = 42 if spec is not None else 42 + lane
     body = dict(model=client.model, prompt=ids, temperature=0, seed=seed, max_tokens=cap,
                 cache_control="refresh" if phase == "cold" else "auto", stream=True, return_token_ids=True,
                 stream_options={"include_usage": True})
+    generated = [] if spec is not None else None
+    if spec is not None:
+        body.update(spec=spec, cache_control="bypass")
     payload = json.dumps(body, separators=(",", ":")).encode()
     headers = {"Content-Type": "application/json", "X-Client-Request-Id": f"{phase}-{lane}"}
     timings = {}
-
-    def packets(response):
-        for line in response:
-            if line.startswith(b"data:"):
-                raw = line[5:].strip()
-                if raw and raw != b"[DONE]":
-                    packet = json.loads(raw)
-                    if isinstance(packet, dict) and isinstance(packet.get("timings"), dict):
-                        timings.update(packet["timings"])
-            yield line
 
     with client.connection() as conn:
         if gate:
@@ -122,9 +150,18 @@ def complete(client, ids, cap, phase, lane=0, gate=None):
         response = conn.getresponse()
         if response.status != 200:
             raise ValueError(f"/v1/completions: HTTP {response.status}")
-        row = bench_http.receive(packets(response), start, False, seed)
+        label = f"{client.model} {phase} lane {lane} spec={spec}"
+        stream = packets(response, timings, generated, reference, label, cancel)
+        row = bench_http.receive(stream, start, False, seed)
     if row["prompt_tokens"] != len(ids) or row["completion_tokens"] != cap or row["finish"] != "length":
         raise ValueError("Prompt or output length mismatch. Check context and early stops.")
+    if spec is not None:
+        if spec and not all(type(timings.get(k)) is int and timings[k] > 0 for k in ("draft_n", "draft_rounds")):
+            raise ValueError(f"{phase} lane {lane}: missing draft activity")
+        if not spec and (timings.get("draft_n", 0) or timings.get("draft_rounds", 0)):
+            raise ValueError("Unexpected draft activity with spec=0")
+        return dict(row, ids=generated, draft_n=timings.get("draft_n", 0),
+                    draft_rounds=timings.get("draft_rounds", 0))
     if phase == "cold":
         if (type(row["cached_tokens"]) is not int or row["cached_tokens"] != 0
                 or type(timings.get("prompt_n")) is not int or timings.get("prompt_n") != len(ids)
@@ -138,11 +175,23 @@ def complete(client, ids, cap, phase, lane=0, gate=None):
     return dict(row, prefill_tok_s=timings.get("prompt_per_second"))
 
 
-def decode(client, ids, count, cap):
+def wave(client, ids, count, cap, **options):
     gate = threading.Barrier(count)
+    cancel = threading.Event()
     with ThreadPoolExecutor(count) as workers:
-        jobs = [workers.submit(complete, client, ids, cap, f"c{count}", lane, gate) for lane in range(count)]
-        rows = [job.result() for job in jobs]
+        jobs = [workers.submit(complete, client, ids, cap, f"c{count}", lane, gate, cancel=cancel, **options)
+                for lane in range(count)]
+        # Do not wait for a long generation on lane zero before checking its peers.
+        try:
+            for job in as_completed(jobs):
+                job.result()
+        finally:
+            cancel.set()
+        return [job.result() for job in jobs]
+
+
+def decode(client, ids, count, cap):
+    rows = wave(client, ids, count, cap)
     stats = bench_parity.score(rows)
     return dict(tok_s=stats["steady_tok_s"], seconds=stats["steady_s"],
                 cached_tokens=[r["cached_tokens"] for r in rows])
@@ -157,29 +206,27 @@ def pool_stats(client):
     return {k: data[k] for k in ("pages", "stats", "spill", "segments") if k in data}
 
 
-def sample(client, ids, run, cap):
+def sample(client, ids, run, cap, counts=(1, 4)):
     cold = complete(client, ids, 1, "cold")
     # Qwen saves recurrent checkpoints only under auto, and lookup excludes
     # the final prompt token. End the prime at the preceding page boundary.
     complete(client, ids[:-PAGE_TOKENS], 1, "prime")
-    # Alternate the two decode arms to balance cache and thermal order.
-    order = (4, 1) if run % 2 else (1, 4)
+    # Reverse the decode order to balance cache and thermal effects.
+    order = reversed(counts) if run % 2 else counts
     waves = {f"c{c}": decode(client, ids, c, cap) for c in order}
     metrics = dict(prefill_tok_s=cold["prefill_tok_s"], ttft_s=cold["first_token_s"],
-                   decode_c1_tok_s=waves["c1"]["tok_s"], decode_c4_tok_s=waves["c4"]["tok_s"])
+                   **{f"decode_{key}_tok_s": row["tok_s"] for key, row in waves.items()})
     if not all(map(positive, metrics.values())):
         raise ValueError("Missing or invalid server timings or client rates")
     return dict(metrics=metrics, prompt_hash=bench_http.digest(ids), pool=pool_stats(client), **waves)
 
 
-def measure(client, args):
+def prepare(client, args, length):
     health = client.json("/health")
-    if health.get("status") != "ok" or health.get("sessions", 0) < 4:
-        raise ValueError("Start a ready server with at least four slots")
-    if health.get("context", 0) < max(args.lengths) + args.decode_tokens:
+    if health.get("status") != "ok" or health.get("sessions", 0) < args.concurrency:
+        raise ValueError(f"Start a ready server with at least {args.concurrency} slots")
+    if health.get("context", 0) < length + args.decode_tokens:
         raise ValueError("Increase server context to include the prompt and output")
-    pool_stats(client)
-    build = client.json("/v1/crucible/version")
 
     def encode(text):
         ids = client.json("/tokenize", {"content": text, "model": client.model})["tokens"]
@@ -187,16 +234,70 @@ def measure(client, args):
             raise ValueError("Invalid /tokenize response")
         return ids
 
-    body = corpus(encode, max(args.lengths))
+    build = client.json("/v1/crucible/version")
+    if args.expect_commit:
+        reported = build.get("commit")
+        if not isinstance(reported, str) or len(reported) < 7 or not args.expect_commit.startswith(reported):
+            raise ValueError(f"Server commit {reported} does not match {args.expect_commit}")
+    return encode, corpus(encode, length), build
+
+
+def decode_evidence(client, rows, spec):
+    # Both ends of the loopback connection use CLOCK_MONOTONIC. Client overlap
+    # alone cannot distinguish one packed pass from interleaved solo commands.
+    count = len(rows)
+    since = min(row["start"] for row in rows)
+    trace = client.json(f"/v1/crucible/trace?since={since:.9f}")["data"]
+    commands = [e for e in trace if e["t_start"] >= since and e["op"] in ("step", "verify_step", "spec_step")]
+    groups = [e["request_ids"] for e in commands]
+    if (len(trace) >= 10000 or not groups or any(not ids or len(set(ids)) != len(ids) for ids in groups)
+            or len(set().union(*groups)) != count or max(map(len, groups)) != count):
+        raise ValueError(f"C={count} spec={spec}: incomplete or unexpected scheduler width")
+    full = [e["op"] for e in commands if len(e["request_ids"]) == count]
+    # Pure AR passes can still increment draft_rounds. Subtract the largest
+    # possible proposal count (including lookup) on every narrower command.
+    max_proposals = 7
+    narrow = sum(len(ids) for ids in groups if len(ids) < count)
+    proposals = sum(row["draft_n"] for row in rows)
+    rounds = sum(row["draft_rounds"] for row in rows)
+    verified = full.count("verify_step") + (full.count("spec_step") if count == 1 else 0)
+    minimum = max(0, proposals - max_proposals * narrow)
+    if spec and (not verified or not minimum or rounds > sum(map(len, groups)) or proposals > max_proposals * rounds):
+        raise ValueError(f"C={count} spec={spec}: cannot confirm full-width draft activity")
+    return dict(ar_rows=None if spec else count, full_width_commands=len(full),
+                full_width_proposals_min=minimum)
+
+
+def greedy_parity(client, args):
+    encode, body, build = prepare(client, args, 4096)
+    ids = prompt(encode, body, 4096, 0)
+    arms = []
+    reference = None
+    for spec in (0, args.parity_spec):
+        for count in args.counts:
+            rows = wave(client, ids, count, args.decode_tokens, spec=spec, reference=reference)
+            if reference is None:
+                reference = rows[0]["ids"]
+            if max(r["events"][0] for r in rows) >= min(r["events"][-1] for r in rows):
+                raise ValueError(f"C={count} spec={spec}: no common decode interval")
+            arms.append(dict(concurrency=count, spec=spec, hashes=[r["token_digest"] for r in rows],
+                             draft_n=[r["draft_n"] for r in rows], **decode_evidence(client, rows, spec)))
+    return dict(model=client.model, server=build, prompt_hash=bench_http.digest(ids),
+                token_digest=bench_http.digest(reference), seed=42, temperature=0, arms=arms)
+
+
+def measure(client, args):
+    pool_stats(client)
+    encode, body, build = prepare(client, args, max(args.lengths))
     results = {}
     for length in args.lengths:
         rows = []
         for run in range(args.runs + 1):
             print(f"{client.model} {length} {'warmup' if not run else f'run {run}'}", file=sys.stderr, flush=True)
-            row = sample(client, prompt(encode, body, length, run), run, args.decode_tokens)
+            row = sample(client, prompt(encode, body, length, run), run, args.decode_tokens, args.counts)
             if run:
                 rows.append(row)
-        metrics = {k: median(r["metrics"][k] for r in rows) for k in METRICS}
+        metrics = {k: median(r["metrics"][k] for r in rows) for k in rows[0]["metrics"]}
         results[str(length)] = dict(metrics=metrics, runs=rows, model=client.model, server=build)
     return results
 
@@ -212,7 +313,10 @@ def table(report, baseline, limit):
             if old and (old.get("model") != row["model"] or
                         [r["prompt_hash"] for r in old["runs"]] != [r["prompt_hash"] for r in row["runs"]]):
                 raise ValueError(f"{family} {length}: model, prompts or run count differ")
-            for k in METRICS:
+            for k in metric_keys(ref, now):
+                if k not in now:
+                    print(f"{family} {length} {k} missing measurement FAIL")
+                    continue
                 gate = "FAIL" if k in bad else "PASS" if baseline else "MEASURE"
                 prior = change = "-"
                 if baseline and positive(ref.get(k)):
@@ -230,6 +334,10 @@ def parse(argv):
     parser.add_argument("--hardware", required=True, help="GPU, memory and power profile of the servers")
     parser.add_argument("--lengths", nargs="+", type=int, choices=LENGTHS, default=LENGTHS[:2])
     parser.add_argument("--runs", type=int, default=3)
+    parser.add_argument("--concurrency", type=int, choices=(4, 8), default=4, help="maximum decode concurrency")
+    parser.add_argument("--parity-only", action="store_true")
+    parser.add_argument("--expect-commit", help="require this full Git commit or HEAD on the server")
+    parser.add_argument("--parity-spec", type=int, choices=range(1, 8), default=3)
     parser.add_argument("--decode-tokens", type=int, default=256)
     parser.add_argument("--plugins", nargs="+", type=Path, help="Check all supplied plugin files for spills")
     parser.add_argument("--max-regression-pct", type=float, default=3.0)
@@ -238,6 +346,9 @@ def parse(argv):
     mode.add_argument("--record-baseline", type=Path)
     parser.add_argument("--output", type=Path, help="Save measurements and pool stats, including failed comparisons")
     args = parser.parse_args(argv)
+    args.counts = (1, 4, 8) if args.concurrency == 8 else (1, 4)
+    if args.parity_only and (args.baseline or args.record_baseline):
+        parser.error("Run parity separately from baseline measurements")
     names = ",".join(args.models).split(",")
     args.models = list(MODELS) if names == ["all"] else names
     if (set(args.models) - MODELS.keys() or len(set(args.models)) != len(args.models)
@@ -290,15 +401,24 @@ def main(argv=None):
         report = dict(schema=1, hardware=args.hardware, decode_tokens=args.decode_tokens, argv=argv,
                       date=datetime.now(timezone.utc).isoformat(), version=(ROOT / "VERSION").read_text().strip(),
                       commit=subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip())
+        if args.expect_commit == "HEAD":
+            args.expect_commit = report["commit"]
+        if args.expect_commit is not None and (len(args.expect_commit) != 40 or
+                                               any(c not in "0123456789abcdef" for c in args.expect_commit)):
+            raise ValueError("Use HEAD or a full Git commit")
         if args.baseline:
             validate_baseline(baseline, report, args)
         destination = args.record_baseline or args.output
         if destination and destination.exists():
             raise ValueError("Choose a new output path")
         check_spills(args.plugins)
-        report["results"] = {name: measure(bench_http.Client(args.ports[name], MODELS[name]), args)
-                             for name in args.models}
-        status = table(report, baseline, args.max_regression_pct)
+        run = greedy_parity if args.parity_only else measure
+        report["parity" if args.parity_only else "results"] = {
+            name: run(bench_http.Client(args.ports[name], MODELS[name]), args) for name in args.models}
+        status = 0 if args.parity_only else table(report, baseline, args.max_regression_pct)
+        if args.parity_only:
+            for name, row in report["parity"].items():
+                print(f"{name} greedy parity PASS: {row['token_digest']}")
         if destination and (not status or args.output):
             report["status"] = status
             data = json.dumps(report, indent=2, allow_nan=False)

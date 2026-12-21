@@ -288,6 +288,13 @@ int main(int argc, char** argv) {
   rejects([&] { CheckScales("wk.qscale_weight", reinterpret_cast<uint8_t*>(&invalid), 4); });
   const auto schema = Schema();
   assert(schema.size() == 60861);
+  // BF16 ignores the trunk scale payload, not the MXFP4 expert scales or header checks.
+  const auto raw = Schema(false, true);
+  assert(raw.size() == schema.size());
+  for (const auto& [key, t] : schema) {
+    assert(raw.at(key).resident == (t.resident && !key.ends_with(".qscale_weight")));
+    assert(raw.at(key).Bytes() == t.Bytes());
+  }
   assert(schema.contains("layers.5.experts.511.w1.weight_scale"));
   assert(!schema.contains("layers.6.gate.weight"));
   assert(schema.at("layers.71.ffn.ffn.w1.weight").shape[0] == 12288);

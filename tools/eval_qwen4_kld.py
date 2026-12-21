@@ -19,17 +19,21 @@ from pathlib import Path
 import numpy as np
 
 VOCAB = 248320
+PREFILL_ROWS = 4096
 
 
 def dump_logits(binary: str, ckpt: str, ids_file: str, prompt_len: int, steps: int, out_path: str) -> list[int]:
     env = os.environ.copy()
     env.setdefault("CRUCIBLE_PLE_HOST", "1")
+    # A debug schedule is explicit. The engine does not subdivide oversized passes.
+    schedule = [min(prompt_len - start, PREFILL_ROWS) for start in range(0, prompt_len, PREFILL_ROWS)]
     cmd = [
         binary, "gen", ckpt,
         "--ids-file", ids_file,
         "--n", str(steps),
         "--spec", "0",
-        "--debug-schedule", str(prompt_len),
+        "--ctx", str(prompt_len + steps), "--prefill", str(PREFILL_ROWS),
+        "--debug-schedule", ",".join(map(str, schedule)),
         "--dump-step-logits", out_path,
     ]
     res = subprocess.run(cmd, env=env, capture_output=True, text=True, check=True)
@@ -67,27 +71,45 @@ def compute_kld_metrics(ref_logits: np.ndarray, cand_logits: np.ndarray) -> dict
     }
 
 
-def main() -> int:
+def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--bin", required=True, help="path to crucible-qwen4 binary")
     ap.add_argument("--ref", required=True, help="reference checkpoint directory (FP8/BF16)")
     ap.add_argument("--cand", required=True, nargs="+", help="candidate checkpoint directories")
     ap.add_argument("--ids-file", required=True, help="comma-separated prompt token IDs file")
     ap.add_argument("--steps", type=int, default=64, help="number of sequential positions to score")
-    args = ap.parse_args()
+    ap.add_argument("--max-kl", type=float, help="Fail if any shared-prefix mean KL exceeds this limit")
+    ap.add_argument("--min-prompt", type=int, default=1)
+    ap.add_argument("--min-scored", type=int, help="require this many comparable rows (gate default: up to 16)")
+    args = ap.parse_args(argv)
+    if args.min_scored is None:
+        args.min_scored = min(16, args.steps) if args.max_kl is not None else 1
+    if not 1 <= args.min_scored <= args.steps:
+        ap.error("--min-scored must be in 1..steps")
+    if args.max_kl is not None and (not np.isfinite(args.max_kl) or args.max_kl < 0):
+        ap.error("--max-kl must be finite and nonnegative")
 
     ids = [int(x) for x in Path(args.ids_file).read_text().strip().split(",") if x.strip()]
     prompt_len = len(ids)
+    if args.steps < 1 or args.min_prompt < 1 or prompt_len < args.min_prompt or any(not 0 <= t < VOCAB for t in ids):
+        ap.error("Invalid token IDs, insufficient prompt length or invalid step count")
+    failed = False
 
     with tempfile.TemporaryDirectory(prefix="qwen4_kld_") as td:
         ref_bin = str(Path(td) / "ref.bin")
         ref_ids = dump_logits(args.bin, args.ref, args.ids_file, prompt_len, args.steps, ref_bin)
         ref_arr = np.fromfile(ref_bin, dtype=np.float32).reshape(-1, VOCAB)
         print(f"REF  {args.ref}: {ref_arr.shape[0]} positions")
-        for cand in args.cand:
-            cand_bin = str(Path(td) / (Path(cand).name + ".bin"))
+        if len(ref_ids) != args.steps or len(ref_arr) != args.steps or not np.isfinite(ref_arr).all():
+            print("Invalid reference IDs or logits")
+            return 1
+        for index, cand in enumerate(args.cand):
+            cand_bin = str(Path(td) / f"candidate-{index}.bin")
             cand_ids = dump_logits(args.bin, cand, args.ids_file, prompt_len, args.steps, cand_bin)
             cand_arr = np.fromfile(cand_bin, dtype=np.float32).reshape(-1, VOCAB)
+            if len(cand_ids) != args.steps or len(cand_arr) != args.steps or not np.isfinite(cand_arr).all():
+                print("Invalid candidate IDs or logits")
+                return 1
             # Compare up to the first greedy divergence (exact same prefix context!)
             same = 0
             for a, b in zip(ref_ids, cand_ids):
@@ -97,13 +119,18 @@ def main() -> int:
                     break
             matched_pos = min(ref_arr.shape[0], cand_arr.shape[0], same + 1)
             m = compute_kld_metrics(ref_arr[:matched_pos], cand_arr[:matched_pos])
+            if matched_pos < args.min_scored:
+                print(f"Need at least {args.min_scored} shared-prefix scores")
+                failed = True
+            if args.max_kl is not None and m["mean_kl"] > args.max_kl:
+                failed = True
             print(
                 f"CAND {Path(cand).name}: same_prefix={same}/{len(ref_ids)} "
-                f"scored={m['positions']} mean_kl={m['mean_kl']:.5f} "
+                f"scored={m['positions']} mean_kl={m['mean_kl']:.17g} "
                 f"median_kl={m['median_kl']:.5f} p95_kl={m['p95_kl']:.5f} "
                 f"top1={m['top1_agree'] * 100:.1f}%"
             )
-    return 0
+    return int(failed)
 
 
 if __name__ == "__main__":

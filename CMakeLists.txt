@@ -992,6 +992,18 @@ foreach(op IN ITEMS linear gdp dsa ops parity g64 kld batch_decode routed_groupe
   list(APPEND NEMO_GPU_TESTS "${check}")
 endforeach()
 add_custom_target(nemochonk_gpu_tests DEPENDS ${NEMO_GPU_TESTS})
+# Keep the long gate opt-in, separate from the short GPU suite.
+add_hip_tu(nemochonk_kld_long_check tests/nemochonk/test_kld_long.hip NEMO_KLD_LONG_OBJ)
+set(NEMO_KLD_LONG "${CMAKE_BINARY_DIR}/bin/nemochonk_kld_long_gpu")
+add_custom_command(OUTPUT "${NEMO_KLD_LONG}"
+  COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/bin"
+  COMMAND "${HIPCC}" --offload-arch=${GPU_ARCH} --rocm-path=${ROCM_PATH}
+          "${NEMO_KLD_LONG_OBJ}" ${CRUCIBLE_LINK_RPATH} -o "${NEMO_KLD_LONG}"
+  DEPENDS "${NEMO_KLD_LONG_OBJ}" VERBATIM)
+add_custom_target(nemochonk_kld_long_gpu DEPENDS "${NEMO_KLD_LONG}")
+add_executable(nemochonk_kld_long_test tests/nemochonk/test_kld_long.cc)
+target_compile_options(nemochonk_kld_long_test PRIVATE -UNDEBUG)
+add_test(NAME nemochonk_kld_long_test COMMAND nemochonk_kld_long_test)
 # The scalar HIP operators above are parity controls. Only the fused TU runs in the plugin.
 set(NEMO_OBJECTS "${NEMO_FORWARD}")
 set(NEMO_SO "${CMAKE_BINARY_DIR}/lib/libcrucible_nemochonk.so")

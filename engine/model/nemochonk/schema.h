@@ -138,7 +138,7 @@ inline void Vision(Layout& tensors, bool resident = false) {
 }
 }  // namespace schema
 
-inline Layout Schema(bool vision = false) {
+inline Layout Schema(bool vision = false, bool raw_bf16 = false) {
   Layout tensors;
   schema::Group root{tensors, ""};
   root.Add("tok_embeddings.weight", {kVocab,kWidth});
@@ -172,6 +172,11 @@ inline Layout Schema(bool vision = false) {
     }
   }
   schema::Vision(tensors, vision);
+  // Keep the complete shard schema for validation. Only residency changes.
+  if (raw_bf16) {
+    for (auto& [key, t] : tensors)
+      if (key.ends_with(".qscale_weight")) t.resident = false;
+  }
   return tensors;
 }
 }  // namespace crucible::nemochonk
