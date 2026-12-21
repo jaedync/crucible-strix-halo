@@ -763,6 +763,9 @@ class Network final : public Model {
     if (proposed) {
       if (gdp_mapped_verify_) slot_->gdp_map.Commit(int(tokens.size()),last,fork);
       else gpu::Accept(slot_->live.Data(),slot_->saved.Data(),int(tokens.size()),last,fork);
+      if (!exact_ && slot_->prior.Data()) {
+        Buffer::Copy(slot_->prior.Data(),a_->logits+(tokens.size()-1)*kVocab,kVocab*sizeof(float));
+      }
       verifying_ = false;
       gdp_mapped_verify_ = false;
     }
@@ -940,8 +943,13 @@ class Network final : public Model {
     HIP_OK(kernels::g64::Draft(head,hidden,logits,rows,kVocab));
     // Rollback truncates logit_rows_ to the accepted prefix. Never rank
     // tail tokens with a rejected row or advance the target sampler.
-    Require(logit_rows_>0,"proposal needs a target row");
-    const auto* prior=a_->logits+(compacted_ ? 0 : logit_rows_-1)*kVocab;
+    const float* prior = nullptr;
+    if (slot_->prior.Data()) {
+      prior = reinterpret_cast<const float*>(slot_->prior.Data());
+    } else {
+      Require(logit_rows_>0,"proposal needs a target row");
+      prior = a_->logits+(compacted_ ? 0 : logit_rows_-1)*kVocab;
+    }
     HIP_OK(kernels::g64::DraftScreenBands(ScreenFullMatrix(),hidden,logits,prior,head.n,rows,true));
   }
   void BatchHead(const float*,int);
@@ -1016,7 +1024,8 @@ class Network final : public Model {
     if (!exact_) {
       const auto* scores=TargetScores(h,a_->logits,m);
       gpu::SelectTarget(&a_->gpu,scores,m,selected_.data(),packets_.data(),slot_->race);
-      if (slot_->prior.Data()) Buffer::Copy(slot_->prior.Data(),a_->logits+(m-1)*kVocab,kVocab*sizeof(float));
+      if (!verifying_ && slot_->prior.Data())
+        Buffer::Copy(slot_->prior.Data(),a_->logits+(m-1)*kVocab,kVocab*sizeof(float));
       host_.clear();
       logit_rows_=m;
       return;

@@ -2,6 +2,7 @@
 // Exercise every physical leaf against scalar decode. Synthetic tokens only.
 #include "../../engine/gfx1151/runtime_memory_policy.h"
 #include "../../engine/model/nemochonk/forward.h"
+#include "../../engine/runtime/sampling.h"
 #include <cstdio>
 #include <cstring>
 
@@ -110,6 +111,105 @@ void Exercise(Network& net,int pos,MoeRoute route={}) {
   }
   std::printf("pos=%d k=%d rows=%d commits=%d full-logit and full-state parity\n",pos,route.top_k,rows,commits);
 }
+
+// Issue #270: verify a lone active decoder on a non-zero slot of a 4-slot server
+// matches a 1-slot server bit-for-bit across Tree MTP (depth=5), peer prefill
+// clobbering a_->logits, 2-slot DecodeBatch, and solo AR (depth=0) transitions.
+void ExerciseMultiSlotSingleActive(const char* ckpt) {
+  std::vector<int> p0(62, 1460);
+  p0.front() = 1;
+  std::vector<int> p1(62, 1589);
+  p1.front() = 1;
+  auto pick = [](Network& net, int row, const Race& race, int pos) {
+    if (race.temperature > 0) {
+      const auto* p = net.Candidates(row);
+      Require(p && p->count > 0 && p->count <= Packet::capacity, "missing candidates");
+      std::vector<crucible::sampling::Candidate> cs;
+      cs.reserve(p->count);
+      for (int i = 0; i < p->count; ++i) cs.push_back({p->items[i].id, p->items[i].value});
+      return crucible::sampling::FromCandidates(std::move(cs), {race.temperature, 0, 1, .005, race.seed})
+          .KeyedSample(race.seed, size_t(pos));
+    }
+    const auto g = net.Greedy();
+    Require(row < int(g.size()) && g[row] >= 0, "missing greedy");
+    return g[row];
+  };
+  for (bool sampled : {false, true}) {
+    const Race race = sampled ? Race{1., std::log(.005) - 1e-6, 77, true} : Race{0., 0., 77, true};
+    auto run_steps = [&](Network& net, int target_slot, int peer_slot, int total_tokens) {
+      std::vector<int> emitted;
+      net.Select(target_slot);
+      net.SetRace(race);
+      net.Prefill(p0, 0, 1, true);
+      int pos = int(p0.size());
+      int last = pick(net, 0, race, pos);
+      emitted.push_back(last);
+      int peer_pos = 0, peer_last = 0;
+      auto accept_slot = [&](int offset, std::span<const int> input, TreeFork fork, int& cur_pos, int& cur_last,
+                             std::vector<int>* record) {
+        int row = 0;
+        for (;;) {
+          const int tok = pick(net, offset + row, race, cur_pos + 1);
+          cur_last = tok;
+          ++cur_pos;
+          if (record) record->push_back(tok);
+          if (record && int(record->size()) >= total_tokens) break;
+          const int next = fork.Child(input, row, tok);
+          if (next < 0) break;
+          row = next;
+        }
+        return row + 1;
+      };
+      int round = 0;
+      while (int(emitted.size()) < total_tokens) {
+        ++round;
+        if (peer_slot >= 0 && round == 2) {
+          // Peer prefill overwrites a_->logits; target_slot must keep its own prior intact.
+          net.Select(peer_slot);
+          net.SetRace(race);
+          net.Prefill(p1, 0, 1, true);
+          peer_pos = int(p1.size());
+          peer_last = pick(net, 0, race, peer_pos);
+        }
+        if (peer_slot >= 0 && round == 4) {
+          // Multi-slot 2-decoder pass, then return to solo decode on round 5.
+          DecodeRow batch[2] = {
+              {peer_slot, peer_last, peer_pos, 3, true, {}, {}},
+              {target_slot, last, pos, 3, true, {}, {}},
+          };
+          net.DecodeBatch(batch, [&](int idx, int offset, std::span<const int> input, TreeFork fork) {
+            if (idx == 0) return accept_slot(offset, input, fork, peer_pos, peer_last, nullptr);
+            return accept_slot(offset, input, fork, pos, last, &emitted);
+          });
+          continue;
+        }
+        // Solo step: depth=5 Tree MTP on most rounds, depth=0 AR on round 6.
+        const int depth = (round == 6) ? 0 : std::min(5, total_tokens - int(emitted.size()));
+        DecodeRow solo[1] = {{target_slot, last, pos, depth, true, {}, {}}};
+        net.DecodeBatch(solo, [&](int, int offset, std::span<const int> input, TreeFork fork) {
+          return accept_slot(offset, input, fork, pos, last, &emitted);
+        });
+      }
+      return emitted;
+    };
+    std::vector<int> ref;
+    {
+      Network one(ckpt, 4096);
+      one.Configure(1, false);
+      ref = run_steps(one, 0, -1, 20);
+    }
+    Network four(ckpt, 4096);
+    four.Configure(4, false);
+    // Run Exercise on non-zero slot 2 directly too.
+    if (!sampled) {
+      four.Select(2);
+      Exercise(four, 62);
+    }
+    const auto multi = run_steps(four, 2, 1, 20);
+    Require(multi == ref, sampled ? "multi-slot solo sampled mismatch" : "multi-slot solo greedy mismatch");
+    std::printf("multi-slot single-active parity PASS (sampled=%d, tokens=%zu)\n", int(sampled), multi.size());
+  }
+}
 }  // namespace
 
 int main(int argc,char** argv) {
@@ -117,12 +217,15 @@ int main(int argc,char** argv) {
   try {
     Require(crucible::SetRuntimeMemoryDefaults(),"cannot configure HIP memory defaults");
     Require(!crucible::NumericsExact(),"use default numerics for the sampled tree test");
-    Network net(argv[1],4096);
-    net.Configure(1,false);
-    // Cross a 64-entry index page and the first sparse-selection boundary.
-    for (int pos:{62,2046,2110}) Exercise(net,pos);
-    Exercise(net,62,{12,false});
-    Exercise(net,2046,{32,true});
+    {
+      Network net(argv[1],4096);
+      net.Configure(1,false);
+      // Cross a 64-entry index page and the first sparse-selection boundary.
+      for (int pos:{62,2046,2110}) Exercise(net,pos);
+      Exercise(net,62,{12,false});
+      Exercise(net,2046,{32,true});
+    }
+    ExerciseMultiSlotSingleActive(argv[1]);
   } catch (const std::exception& e) {
     std::fprintf(stderr,"tree: %s\n",e.what());
     return 1;

@@ -916,10 +916,10 @@ impl Batch {
                 Some(entry) if op != "step" && Self::speculative(entry) => {
                     let lookup =
                         if nano_rows { int_of(entry.job.payload.fields.get("lookup")).unwrap_or(0) } else { 0 };
-                    // Only a single Nano slot can verify two lateral leaves (TreeRows(3..=5) = 1 + depth + 2).
-                    // The engine counts them as rows, not extra tokens in the response.
+                    // A single active Nano decoder can verify two lateral leaves (TreeRows(3..=5) = 1 + depth + 2)
+                    // regardless of configured stream count. Multi-decoder passes cap MTP depth at 3.
                     let depth = entry.job.spec();
-                    let proposals = match (nano_rows, self.streams, depth) {
+                    let proposals = match (nano_rows, tokens.len(), depth) {
                         (true, 1, 3..=5) => depth + 2,
                         (true, _, _) => depth.min(3),
                         _ => depth,
