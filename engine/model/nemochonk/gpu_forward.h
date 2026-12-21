@@ -874,8 +874,9 @@ class Cache {
         } else {
           if (draft) HIP_OK((k::launch_dsa_index_scores<6, true>(a->queries + r, pages_, a->scores, batch, nullptr)));
           else HIP_OK((k::launch_dsa_index_scores<6, false>(a->queries + r, pages_, a->scores, batch, nullptr)));
-          void* mwg_scratch = !panel ? static_cast<void*>(a->retained) : (wide ? scratch : nullptr);
-          const size_t mwg_bytes = !panel ? sizeof(a->retained) : (wide ? kScratchBytes : 0);
+          const bool scratch_free = (wide || (first >= end && !packed_keys && scratch != nullptr));
+          void* mwg_scratch = !panel ? static_cast<void*>(a->retained) : (scratch_free ? scratch : nullptr);
+          const size_t mwg_bytes = !panel ? sizeof(a->retained) : (scratch_free ? kScratchBytes : 0);
           HIP_OK(k::launch_dsa_select_fast(a->scores, a->ids, batch, batch.queries, count,
                                            mwg_scratch, mwg_bytes, nullptr));
         }

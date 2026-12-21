@@ -1094,11 +1094,20 @@ inline hipError_t launch_dsa_panel_select(const DsaIndexQuery* query, const DsaI
   if (!batch.valid() || k <= 0 || k > kDsaTopK) return hipErrorInvalidValue;
   if (key_window <= 0 || (key_window & 15)) return hipErrorInvalidValue;
   if (!out_ids) return hipErrorInvalidValue;
-  if (!batch.queries || !batch.context) {
+  if (!batch.queries) {
     *out_ids = nullptr;
     return hipSuccess;
   }
-  if (!query || (!pages && !batch.idx_segs) || !panels || !select_scratch) return hipErrorInvalidValue;
+  if (!select_scratch || (reinterpret_cast<uintptr_t>(select_scratch) & 15u)) return hipErrorInvalidValue;
+  if (!batch.context) {
+    const size_t need_ids = size_t(batch.queries) * size_t(k) * sizeof(int);
+    if (select_scratch_bytes < need_ids) return hipErrorInvalidValue;
+    auto* ids0 = static_cast<int*>(select_scratch);
+    *out_ids = ids0;
+    dsa_detail::select_ids<><<<batch.queries, 256, 0, stream>>>(nullptr, ids0, batch, k);
+    return hipGetLastError();
+  }
+  if (!query || (!pages && !batch.idx_segs) || !panels) return hipErrorInvalidValue;
   const int width = key_window < batch.context ? key_window : batch.context;
   if (!pack_keys && !retained && width < batch.context) return hipErrorInvalidValue;
   const size_t need_bytes = dsa_detail::dsa_stream_select_bytes(batch.queries, k, width);
@@ -1114,36 +1123,56 @@ inline hipError_t launch_dsa_panel_select(const DsaIndexQuery* query, const DsaI
 
   const int max_visible = batch.visible(batch.queries - 1);
   const int scan_end = max_visible < batch.context ? max_visible : batch.context;
+  // When pack_keys is true and keys may be reused by later batches (either in retained or
+  // single-window panels), pack all reusable windows through batch.context, not just scan_end.
+  const int pack_limit =
+      !pack_keys ? scan_end
+                 : (retained ? std::min(batch.context, dsa_detail::kRetainedKeys)
+                             : (width == batch.context ? batch.context : scan_end));
+  const int loop_end = std::max(scan_end, pack_limit);
+
   if (scan_end <= 0) {
     dsa_detail::select_window_merge<<<batch.queries, 256, 0, stream>>>(
         win_scores, width, 0, 0, true, batch, k, kept_keys, kept_ids, meta);
-    return hipGetLastError();
+    auto status = hipGetLastError();
+    if (status != hipSuccess) return status;
   }
 
   const int queries = (batch.queries + 3) / 4;
   auto* packed_queries = panels + (width + 15) / 16;
   constexpr int tiles = dsa_detail::kQueryTiles;
-  for (int start = 0; start < scan_end; start += width) {
-    const int end = std::min(start + width, scan_end);
-    const bool last_window = (end >= scan_end);
-    const int keys = (end - start + 15) / 16;
-    const bool keep = retained && dsa_detail::retain_window(end);
+  bool packed_q = false;
+  for (int start = 0; start < loop_end; start += width) {
+    const int full_end = std::min(start + width, batch.context);
+    const bool keep = retained && dsa_detail::retain_window(full_end);
+    const bool reusable = keep || (!retained && width == batch.context);
+    const bool score_win = (start < scan_end);
+    const int score_end = std::min(start + width, scan_end);
+    const int pack_end = (pack_keys && reusable) ? full_end : score_end;
+    if (!score_win && !(pack_keys && reusable)) break;
+
+    const int pack_keys_tiles = (pack_end - start + 15) / 16;
     auto* packed_keys = keep ? retained + start / 16 : panels;
-    const int count = dsa_detail::pack_window(pack_keys, retained != nullptr, end) ? keys : 0;
-    const int blocks = count + (start ? 0 : queries);
+    const int count = dsa_detail::pack_window(pack_keys, retained != nullptr, full_end) ? pack_keys_tiles : 0;
+    const int q_blocks = (score_win && !packed_q) ? queries : 0;
+    const int blocks = count + q_blocks;
     if (blocks) {
       dsa_detail::PackIndexPanels<<<blocks, 128, 0, stream>>>(
-          query, pages, packed_keys, packed_queries, batch, count, start, end);
+          query, pages, packed_keys, packed_queries, batch, count, start, pack_end);
       const auto status = hipGetLastError();
       if (status != hipSuccess) return status;
+      if (q_blocks) packed_q = true;
     }
-    const dim3 grid((queries + tiles - 1) / tiles, (keys + 7) / 8);
+    if (!score_win) continue;
+    const int score_keys_tiles = (score_end - start + 15) / 16;
+    const dim3 grid((queries + tiles - 1) / tiles, (score_keys_tiles + 7) / 8);
     dsa_detail::PanelIndexScores<true><<<grid, 256, 0, stream>>>(
-        query, packed_keys, packed_queries, win_scores, batch, start, end, width);
+        query, packed_keys, packed_queries, win_scores, batch, start, score_end, width);
     auto status = hipGetLastError();
     if (status != hipSuccess) return status;
+    const bool last_window = (score_end >= scan_end);
     dsa_detail::select_window_merge<<<batch.queries, 256, 0, stream>>>(
-        win_scores, width, start, end, last_window, batch, k, kept_keys, kept_ids, meta);
+        win_scores, width, start, score_end, last_window, batch, k, kept_keys, kept_ids, meta);
     status = hipGetLastError();
     if (status != hipSuccess) return status;
   }

@@ -153,6 +153,8 @@ __global__ void __launch_bounds__(256)
     }
     return;
   }
+  // Ensure every wave's writes to new_keys/new_ids in LDS are visible before Subcase A/B reads them.
+  __syncthreads();
 
   const int dst_buf = (win_start == 0) ? 0 : (src_buf ^ 1);
   const uint32_t* src_keys = src_buf ? keys1 : keys0;
@@ -179,6 +181,9 @@ __global__ void __launch_bounds__(256)
     for (int i = new_count + tid; i < k; i += 256) dst_ids[i] = -1;
     const unsigned min_key = (new_count == k) ? block_min_u32(local_min, tails) : 0u;
     if (last_window && dst_buf == 1) {
+      __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup");
+      __syncthreads();
+      __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup");
       for (int i = tid; i < k; i += 256) ids0[i] = dst_ids[i];
     }
     if (!tid) meta[r] = {min_key, new_count, dst_buf, 0};
@@ -290,6 +295,9 @@ __global__ void __launch_bounds__(256)
   for (int i = int(emitted) + tid; i < k; i += 256) dst_ids[i] = -1;
   const unsigned min_key = (emitted == unsigned(k)) ? block_min_u32(local_min, tails) : 0u;
   if (last_window && dst_buf == 1) {
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup");
+    __syncthreads();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup");
     for (int i = tid; i < k; i += 256) ids0[i] = dst_ids[i];
   }
   if (!tid) meta[r] = {min_key, int(emitted), dst_buf, 0};
@@ -502,7 +510,7 @@ inline hipError_t launch_dsa_select_fast(const float* scores, int* ids, Batch ba
   if (queries <= 0 || k <= 0) return hipSuccess;
   const int splits = dsa_detail::dsa_mwg_splits(queries, batch.context);
   const size_t need_bytes = dsa_detail::dsa_mwg_select_bytes(queries, batch.context, k);
-  if (splits <= 1 || !scratch || scratch_bytes < need_bytes) {
+  if (splits <= 1 || !scratch || (reinterpret_cast<uintptr_t>(scratch) & 15u) || scratch_bytes < need_bytes) {
     dsa_detail::select_ids<Batch><<<queries, 256, 0, stream>>>(scores, ids, batch, k);
     return hipGetLastError();
   }

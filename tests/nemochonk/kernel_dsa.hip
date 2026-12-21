@@ -179,8 +179,9 @@ void select_mwg_edge_test(hipStream_t stream) {
 
 void select_window_merge_stress_test(hipStream_t stream) {
   // Directly exercise every select_window_merge path: fast skip, Subcase A (<= k),
-  // Subcase B LDS (<= 2048), Subcase B fallback (> 2048), ping-pong buf=1 copy, and causal masking.
-  constexpr int k = nk::kDsaTopK, win = 4096, n = 20500, q = 7;
+  // Subcase B LDS (<= 2048), Subcase B fallback (> 2048), ping-pong buf=1 copy, causal masking,
+  // Wave-7-only LDS handoff (H1), and Subcase A last_window dst_buf=1 with new_count < k (H2).
+  constexpr int k = nk::kDsaTopK, win = 4096, n = 20500, q = 9;
   std::vector<float> full_scores(size_t(q) * n);
   std::mt19937 rng(26299);
   for (int p = 0; p < n; ++p) {
@@ -191,40 +192,52 @@ void select_window_merge_stress_test(hipStream_t stream) {
     full_scores[4 * n + p] = (p < 6000) ? float(p) : -float(p);                // ping-pong buf=1 then skip to last window
     full_scores[5 * n + p] = std::numeric_limits<float>::quiet_NaN();          // all NaN
     full_scores[6 * n + p] = (int(rng() % 19) - 9) / 2.0f;                     // quantized ties across windows
+    full_scores[7 * n + p] = (p == 255 || p == 4096 + 255) ? 5.0f : -dsa_ref::inf; // H1: Wave-7-only qualifying entries
+    // H2: < k finite scores with old_count % 256 != 0 landing in Subcase A on last_window with dst_buf == 1.
+    full_scores[8 * n + p] = ((p < 100) || (p >= 16384 && p < 16434)) ? float(p) : -dsa_ref::inf;
   }
-  const nk::DsaBatch batch{q, n, 12300};  // causal mask hits mid-window for queries 0..6
-  Buffer<float> d_full(full_scores);
-  Buffer<int> d_ref(size_t(q) * k);
-  HIP_DSA(nk::launch_dsa_select(d_full.data, d_ref.data, batch, k, stream));
-  const auto ref = d_ref.read(stream);
+  // Queries 0..6 hit mid-window causal mask; queries 7..8 see all windows through last_window.
+  std::vector<int> ref(size_t(q) * k);
+  for (int r = 0; r < q; ++r) {
+    const int vis = r < 7 ? (12300 + r + 1) : n;
+    const auto rvec = dsa_ref::select(full_scores.data() + size_t(r) * n, vis, k);
+    std::copy(rvec.begin(), rvec.end(), ref.begin() + size_t(r) * k);
+  }
+  // Test queries 0..6 with causal mask 12300 and queries 7..8 with full visibility n.
+  for (int group : {0, 1}) {
+    const int g0 = group == 0 ? 0 : 7;
+    const int gq = group == 0 ? 7 : 2;
+    const nk::DsaBatch batch{gq, n, group == 0 ? 12300 : (n - 1)};
+    const size_t scratch_bytes = nk::dsa_detail::dsa_stream_select_bytes(gq, k, win);
+    Buffer<uint8_t> d_scratch(scratch_bytes);
+    HIP_DSA(hipMemsetAsync(d_scratch.data, 0xaa, scratch_bytes, stream));
+    auto* win_scores = reinterpret_cast<float*>(d_scratch.data);
+    auto* kept_keys = reinterpret_cast<uint32_t*>(win_scores + size_t(gq) * win);
+    auto* kept_ids = reinterpret_cast<int*>(kept_keys + 2 * size_t(gq) * k);
+    auto* meta = reinterpret_cast<nk::dsa_detail::StreamSelectMeta*>(kept_ids + 2 * size_t(gq) * k);
 
-  const size_t scratch_bytes = nk::dsa_detail::dsa_stream_select_bytes(q, k, win);
-  Buffer<uint8_t> d_scratch(scratch_bytes);
-  HIP_DSA(hipMemsetAsync(d_scratch.data, 0xaa, scratch_bytes, stream));
-  auto* win_scores = reinterpret_cast<float*>(d_scratch.data);
-  auto* kept_keys = reinterpret_cast<uint32_t*>(win_scores + size_t(q) * win);
-  auto* kept_ids = reinterpret_cast<int*>(kept_keys + 2 * size_t(q) * k);
-  auto* meta = reinterpret_cast<nk::dsa_detail::StreamSelectMeta*>(kept_ids + 2 * size_t(q) * k);
-
-  std::vector<float> h_win(size_t(q) * win);
-  for (int start = 0; start < n; start += win) {
-    const int end = std::min(start + win, n);
-    const bool last = (end >= n);
-    std::fill(h_win.begin(), h_win.end(), -dsa_ref::inf);
-    for (int r = 0; r < q; ++r) {
-      for (int p = start; p < end; ++p) {
-        h_win[size_t(r) * win + (p - start)] = p < batch.visible(r) ? full_scores[size_t(r) * n + p] : -dsa_ref::inf;
+    std::vector<float> h_win(size_t(gq) * win);
+    for (int start = 0; start < n; start += win) {
+      const int end = std::min(start + win, n);
+      const bool last = (end >= n);
+      std::fill(h_win.begin(), h_win.end(), -dsa_ref::inf);
+      for (int r = 0; r < gq; ++r) {
+        for (int p = start; p < end; ++p) {
+          h_win[size_t(r) * win + (p - start)] =
+              p < batch.visible(r) ? full_scores[size_t(g0 + r) * n + p] : -dsa_ref::inf;
+        }
       }
+      HIP_DSA(hipMemcpyAsync(win_scores, h_win.data(), h_win.size() * sizeof(float), hipMemcpyHostToDevice, stream));
+      nk::dsa_detail::select_window_merge<<<gq, 256, 0, stream>>>(
+          win_scores, win, start, end, last, batch, k, kept_keys, kept_ids, meta);
+      HIP_DSA(hipGetLastError());
     }
-    HIP_DSA(hipMemcpyAsync(win_scores, h_win.data(), h_win.size() * sizeof(float), hipMemcpyHostToDevice, stream));
-    nk::dsa_detail::select_window_merge<<<q, 256, 0, stream>>>(
-        win_scores, win, start, end, last, batch, k, kept_keys, kept_ids, meta);
-    HIP_DSA(hipGetLastError());
+    HIP_DSA(hipStreamSynchronize(stream));
+    std::vector<int> got(size_t(gq) * k);
+    HIP_DSA(hipMemcpy(got.data(), kept_ids, got.size() * sizeof(int), hipMemcpyDeviceToHost));
+    check(std::equal(got.begin(), got.end(), ref.begin() + size_t(g0) * k),
+          "select_window_merge stress parity");
   }
-  HIP_DSA(hipStreamSynchronize(stream));
-  std::vector<int> got(size_t(q) * k);
-  HIP_DSA(hipMemcpy(got.data(), kept_ids, got.size() * sizeof(int), hipMemcpyDeviceToHost));
-  check(got == ref, "select_window_merge stress parity");
 }
 
 // Compare every bit with the signed 64-bit index. Include a partial page,
@@ -465,7 +478,9 @@ void panel_window_test(hipStream_t stream) {
                                           sub, panels.data, !r, stream, tc.win, retained.data));
     }
     check(!std::memcmp(scores.read(stream).data(), control.data(), bytes), "retained keys and scales");
-    // Multi-batch streaming selection with retained key reuse must also match ref_ids bit-for-bit.
+    // Multi-batch streaming selection with poisoned retained buffer (regression for C1:
+    // Batch 0 has scan_end < batch.context inside kRetainedKeys; Batch 1 must find packed keys).
+    HIP_DSA(hipMemsetAsync(retained.data, 0x77, retained.bytes(), stream));
     std::vector<int> retained_stream_ids(size_t(tc.q) * nk::kDsaTopK);
     for (int r : {0, 8}) {
       auto sub = batch;
