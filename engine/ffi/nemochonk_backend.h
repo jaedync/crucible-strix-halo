@@ -146,7 +146,7 @@ class NemoSession final : public ffi::SessionBackend {
   };
   struct PromptRoute {
     MoeRoute thinking;
-    size_t safe_prompt_tokens;
+    size_t safe_prompt_tokens, routed_end;
     bool Routed() const { return thinking.top_k != kTop; }
   };
   // draft_steps excludes root-only passes. Keep the complete width distribution
@@ -458,7 +458,7 @@ class NemoSession final : public ffi::SessionBackend {
     DrainSpillCompletions();
     SequenceRequest sr;
     sr.request_id = id;
-    sr.tenant = CacheTenant(r, route);
+    sr.tenant = CacheTenant(r);
     sr.prompt_tokens = r.ids;
     sr.images = ToImageSpanDescs(ToImageInputs(r.images));
     const size_t match_limit = r.cache_control == "auto" ? route.safe_prompt_tokens : 0;
@@ -536,7 +536,7 @@ class NemoSession final : public ffi::SessionBackend {
     // Bound every lookup, including legacy live slots and off-grid GDP. Admission
     // still reserves private space for the entire prompt, including native rows.
     ffi::OpenRequest eff = r;
-    eff.tenant = CacheTenant(r, route);
+    eff.tenant = CacheTenant(r);
     eff.ids.resize(route.safe_prompt_tokens);
     std::vector<ImageSpanDesc> img_spans;
     StateTenant pool_tenant = eff.tenant;
@@ -772,28 +772,22 @@ class NemoSession final : public ffi::SessionBackend {
     Check(r.cache_control == "auto" || r.cache_control == "refresh" || r.cache_control == "bypass", "invalid cache policy");
     if (const auto error = r.phases.Error(kVocab, kMaxRouteK, /*allow_multi_tool=*/true); !error.empty())
       throw ffi::Failure(CRUCIBLE_E_REFUSED, error);
+    Check(r.phases.think_moe_start <= int64_t(r.ids.size()), "think_moe_start exceeds prompt length");
     Check(r.phases.think_moe_end <= int64_t(r.ids.size()), "think_moe_end exceeds prompt length");
     Check(!r.ablate || model_.AblateRequestMode(), "ablate needs an engine started with CRUCIBLE_ABLATE_MODE=request");
     const auto thinking = RouteFor(r.phases, sampling::Phase::Thinking);
-    // A resumed output/tool pass consumes the closing delimiter at native width.
-    // Without a recorded split the entire output prompt is native.
-    if (thinking.top_k == kTop || r.phases.Initial() == sampling::Phase::Thinking)
-      return {thinking, r.ids.size()};
-    return {thinking, size_t(std::max(0, r.phases.think_moe_end))};
+    const size_t n = r.ids.size();
+    if (thinking.top_k == kTop) return {thinking, n, n};
+    const size_t end = size_t(std::max(0, r.phases.think_moe_end));
+    if (r.phases.think_moe_start >= 0) {
+      const size_t start = size_t(r.phases.think_moe_start);
+      return {thinking, start, r.phases.Initial() == sampling::Phase::Thinking ? n : std::max(start, end)};
+    }
+    // Legacy callers supplied only the closing delimiter. Fresh prompts always use native experts.
+    return end ? PromptRoute{thinking, 0, end} : PromptRoute{thinking, n, n};
   }
-  static StateTenant RoutedTenant(const StateTenant& tenant, int top_k, bool alpha_norm) {
-    static constexpr char kTag[] = "crucible-nemochonk-route-v1";
-    static_assert(kMaxRouteK <= 255);
-    const uint8_t route_bytes[] = {uint8_t(top_k), uint8_t(alpha_norm)};
-    Sha256 sha;
-    sha.Update(reinterpret_cast<const uint8_t*>(kTag), sizeof(kTag) - 1);
-    sha.Update(tenant.data(), tenant.size());
-    sha.Update(route_bytes, sizeof(route_bytes));
-    return sha.Digest();
-  }
-  static StateTenant CacheTenant(const ffi::OpenRequest& r, const PromptRoute& route) {
-    const auto tenant = r.ablate ? crucible::AblatedTenant(r.tenant) : r.tenant;
-    return route.Routed() ? RoutedTenant(tenant, route.thinking.top_k, route.thinking.alpha_norm) : tenant;
+  static StateTenant CacheTenant(const ffi::OpenRequest& r) {
+    return r.ablate ? crucible::AblatedTenant(r.tenant) : r.tenant;
   }
   static void InvalidateLive(Slot& s) {
     s.cache.live = false;
@@ -807,8 +801,7 @@ class NemoSession final : public ffi::SessionBackend {
     auto prompt = std::span<const int>(s.request.ids);
     const int end = std::min(s.cursor+chunk_rows,int(prompt.size()));
     const bool final = end==int(prompt.size());
-    // Explicit branch points can split a routed pass. Select the route before
-    // processing any of them, not just the final span of the chunk.
+    // Split at branch points only while the recurrent state belongs to the native prompt.
     auto prefill_to = [&](int stop) {
       if (s.cache.host) {
         int a = s.request.cache_prefix_tokens, b = s.request.shared_prefix_tokens;
@@ -819,19 +812,18 @@ class NemoSession final : public ffi::SessionBackend {
       }
       PrefillTo(s, prompt, stop, final && stop == end);
     };
-    if (s.route.Routed()) {
-      const int stop = std::min(end, int(s.route.safe_prompt_tokens));
-      if (s.cursor < stop || end == stop)
-        model_.WithRoutes({&s.route.thinking, 1}, [&] { prefill_to(stop); });
-      if (stop < end) {
-        InvalidateLive(s);
-        s.cache.host = false;
-        prefill_to(end);
-      }
-    } else {
-      prefill_to(end);
-      if (final && s.cache.live && s.request.max_tokens > 1) model_.SavePrompt();
+    const int safe = std::min(end, int(s.route.safe_prompt_tokens));
+    if (s.cursor < safe || safe == end) prefill_to(safe);  // A full hit still needs Readout.
+    if (end > safe) {
+      // Even native output rows depend on the replayed reasoning state.
+      InvalidateLive(s);
+      s.cache.host = false;
+      const int routed_end = std::min(end, int(s.route.routed_end));
+      if (s.cursor < routed_end)
+        model_.WithRoutes({&s.route.thinking, 1}, [&] { prefill_to(routed_end); });
+      if (s.cursor < end) prefill_to(end);
     }
+    if (final && !s.route.Routed() && s.cache.live && s.request.max_tokens > 1) model_.SavePrompt();
     if (final && s.request.max_tokens) Emit(s,out,0);
     s.progress.prefill_seconds += Seconds(start);
     if (final) Finish(s,out);
@@ -877,7 +869,8 @@ class NemoSession final : public ffi::SessionBackend {
         // after the target and any required draft rows are complete.
         const bool publish = s.request.cache_control == "auto" ||
                              (s.route.Routed() && s.request.cache_control == "refresh");
-        if (paged_ && s.pool_seq_opened && publish && (!draft_ || want_mtp)) {
+        if (paged_ && s.pool_seq_opened && publish && size_t(span_pos) < s.route.safe_prompt_tokens &&
+            (!draft_ || want_mtp)) {
           const size_t done_tokens = std::min(size_t(span_pos) + span.size(), s.route.safe_prompt_tokens);
           const size_t done_blocks = done_tokens / kKvPageTokens;
           if (kv_pool_->CanonicalizeCompletedBlocks(s.pool_seq_id, done_blocks) > 0) {
@@ -1017,6 +1010,7 @@ class NemoSession final : public ffi::SessionBackend {
     // marker inside an actual reasoning span or a resumed thinking prefix.
     if (!s.progress.completion_tokens && s.phase.phase==sampling::Phase::Thinking &&
         (s.options.penalty_prompt < 0 || size_t(s.options.penalty_prompt)==s.request.ids.size()) &&
+        (s.request.phases.think_moe_start < 0 || size_t(s.request.phases.think_moe_start)==s.request.ids.size()) &&
         s.request.phases.think_end_id==kThinkEnd && s.last!=kThinkStart &&
         (s.request.ids.back()==kEndInst || s.request.ids.back()==kEndToolResults))
       s.phase={sampling::Phase::Output,0};

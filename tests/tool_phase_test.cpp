@@ -27,6 +27,7 @@ void TestProtocol() {
       "in_tool_call":1,"tool_sampling":{},"top_k":4,"think_moe_top_k":1,"think_moe_end":1})", 64);
   assert(resumed.Initial() == Phase::ToolCall && resumed.tool_sampling->top_k == 4);
   for (auto field : {R"("tool_sampling":{})", R"("think_moe_top_k":0)", R"("think_moe_top_k":33)",
+                     R"("think_moe_top_k":2,"think_moe_start":1)",
                      R"("think_moe_alpha_norm":1)", R"("think_moe_top_k":2,"think_moe_alpha_norm":2)",
                      R"("think_moe_top_k":4,"in_thinking":1)", R"("think_moe_top_k":2,"think_moe_end":2)",
                      R"("tool_sampling":{},"tool_start_id":2,"tool_end_id":2)", R"("in_tool_call":1)",

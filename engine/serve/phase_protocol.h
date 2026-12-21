@@ -55,7 +55,7 @@ inline SamplingPatch ParseSamplingPatch(st::Scanner& scanner, bool tool) {
 
 class PhaseParser {
  public:
-  bool Read(const std::string& key, st::Scanner& s) {
+  bool Read(const std::string& key, st::Scanner& s, bool allow_moe_start = false) {
     if (key == "output_sampling") output_ = ParseSamplingPatch(s, false);
     else if (key == "tool_sampling") tool_ = ParseSamplingPatch(s, true);
     else if (key == "think_end_id") options_.think_end_id = Nonnegative(key, s);
@@ -69,6 +69,9 @@ class PhaseParser {
     else if (key == "think_moe_top_k") {
       options_.think_moe_top_k = RequestInt(s);
       if (options_.think_moe_top_k < 1) throw std::runtime_error("think_moe_top_k must be positive");
+    } else if (allow_moe_start && key == "think_moe_start") {
+      options_.think_moe_start = s.Int();
+      if (options_.think_moe_start < 0) throw std::runtime_error("think_moe_start must be nonnegative");
     } else if (key == "think_moe_end") options_.think_moe_end = Nonnegative(key, s);
     else if (key == "think_moe_alpha_norm") {
       has_alpha_ = true;

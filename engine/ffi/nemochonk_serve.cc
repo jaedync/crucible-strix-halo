@@ -141,7 +141,7 @@ std::string NemoReady(const EngineInfo& info, const SessionInfo& session) {
          (info.has_vision ? "true," : "false,") +
          (info.ablate_request ? R"("ablate_request":1,)" : "") +
          R"("output_sampling":1,"tool_sampling":1,"tool_sampling_multi":1,"tool_match_len":1,)"
-         R"("constraint":1,"think_moe_top_k_max":)" + std::to_string(nemochonk::kMaxRouteK) + "," + features +
+         R"("constraint":1,"think_moe_start":1,"think_moe_top_k_max":)" + std::to_string(nemochonk::kMaxRouteK) + "," + features +
          R"(,"line_bytes":)" + std::to_string(ServeLineBytes(info.context)) +
          R"(,"model":{"arch":"nemochonk",)" + model + R"(,"hidden":)" + std::to_string(info.hidden) + "}}";
 }
@@ -260,7 +260,7 @@ OpenRequest ParseRequest(std::string_view json, const EngineInfo& info) {
       r.images.reserve(parsed.size());
       for (auto& img : parsed)
         r.images.push_back({img.offset, img.height, img.width, std::move(img.digest), std::move(img.path)});
-    } else if (!phases.Read(k, s)) {
+    } else if (!phases.Read(k, s, /*allow_moe_start=*/true)) {
       throw std::runtime_error("unsupported request field" + (ProtocolName(k) ? ": " + k : std::string{}));
     }
     s.Separator('}');
@@ -289,6 +289,7 @@ OpenRequest ParseRequest(std::string_view json, const EngineInfo& info) {
                                   r.frequency_penalty, r.repetition_penalty, r.penalty_prompt};
   if (const auto error = options.Error(info.vocab); !error.empty()) throw std::runtime_error(error);
   phases.Apply(r.phases, options, info.vocab, nemochonk::kMaxRouteK, /*allow_multi_tool=*/true);
+  if (r.phases.think_moe_start > int64_t(r.ids.size())) throw std::runtime_error("think_moe_start exceeds prompt length");
   if (r.phases.think_moe_end > int64_t(r.ids.size())) throw std::runtime_error("think_moe_end exceeds prompt length");
   if (r.penalty_prompt > int64_t(r.ids.size())) throw std::runtime_error("penalty_prompt exceeds prompt length");
   if (r.top_logprobs < 0 || r.top_logprobs > kMaxTopLogprobs ||

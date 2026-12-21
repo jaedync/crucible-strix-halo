@@ -2,6 +2,7 @@
 // including those that the batch-v1 protocol does not transmit.
 #include "../../engine/ffi/backend.h"
 #include "../../engine/runtime/sha256.h"
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -38,7 +39,7 @@ Result Generate(EngineBackend& engine, SessionBackend& session, const OpenReques
     result.logits.resize(result.tokens.size()*vocab);
     engine.CopyLogits(0,rows,result.logits.data()+first*vocab);
     if (events.back().kind != CRUCIBLE_EVENT_DONE) continue;
-    if (events.back().cached_tokens!=cached || result.tokens.size()!=kSteps)
+    if (events.back().cached_tokens!=cached || result.tokens.size()!=size_t(r.max_tokens))
       throw std::runtime_error("bad completion");
     crucible::Sha256 digest;
     digest.Update(reinterpret_cast<const uint8_t*>(result.logits.data()),result.logits.size()*sizeof(float));
@@ -54,6 +55,46 @@ void Compare(const Result& hot, const Result& cold) {
       throw std::runtime_error("logit mismatch at index "+std::to_string(i));
   }
   if (hot.tokens!=cold.tokens) throw std::runtime_error("token mismatch");
+}
+void RoutedReplay(EngineBackend& engine, SessionBackend& session) {
+  OpenRequest r;
+  // End one token short of the second page so a third token forces a LIFO pause.
+  r.ids = {1,17};
+  for (int i = 2; i < 118; ++i) r.ids.push_back(1000 + (i * 719) % 13000);
+  r.ids.insert(r.ids.end(), {18,3,14603,1460,1032,1050,1063,4,34});
+  r.max_tokens = 1;
+  r.default_stop = false;
+  Generate(engine, session, r, 0);
+  const auto prompt = r.ids.size();
+  r.phases.in_thinking = true;
+  r.phases.think_end_id = 35;
+  r.phases.think_moe_top_k = 14;
+  r.max_tokens = kSteps;
+  const auto full = Generate(engine, session, r, prompt);
+  OpenRequest holder;
+  holder.ids.assign(128, 1);
+  session.Open(2, holder);
+  if (session.Open(1, r).at(0).cached_tokens != prompt) throw std::runtime_error("lost native prefix");
+  std::vector<int> partial;
+  auto events = session.PrefillBatch({1});
+  for (;;) {
+    if (events.at(0).kind != CRUCIBLE_EVENT_TOKEN) throw std::runtime_error("missing reasoning token");
+    partial.push_back(events.front().token);
+    if (events.back().kind == kEventPaused) break;
+    if (partial.size() >= kSteps) throw std::runtime_error("missing LIFO pause");
+    events = session.Step({1});
+  }
+  session.Close(2);
+  if (partial.size() != 3 || std::find(partial.begin(), partial.end(), 35) != partial.end() ||
+      !std::equal(partial.begin(), partial.end(), full.tokens.begin()))
+    throw std::runtime_error("expected an identical open reasoning prefix");
+  r.ids.insert(r.ids.end(), partial.begin(), partial.end());
+  r.phases.think_moe_start = prompt;
+  r.max_tokens = kSteps - int(partial.size());
+  const auto resumed = Generate(engine, session, r, prompt);
+  if (!std::equal(resumed.tokens.begin(), resumed.tokens.end(), full.tokens.begin() + partial.size()))
+    throw std::runtime_error("routed replay token mismatch");
+  std::printf("PASS native prompt hit %zu/%zu, k=14 greedy LIFO replay %d/%d tokens\n", prompt, prompt, kSteps, kSteps);
 }
 void Exercise(EngineBackend& engine, SessionBackend& session, int n) {
   OpenRequest first;
@@ -91,11 +132,20 @@ void Exercise(EngineBackend& engine, SessionBackend& session, int n) {
 }
 }  // namespace
 int main(int argc,char** argv) try {
-  if (argc!=2) return 2;
+  const bool routed = argc == 3 && std::string_view(argv[2]) == "--routed";
+  if (argc != 2 && !routed) return 2;
   auto engine = LoadEngineBackend({argv[1],32768,16,-1});
   SessionConfig cfg;
   cfg.cache_mib = 2048;
+  if (routed) {
+    cfg.slots = 2;
+    cfg.kv_pool_pages = 4;
+  }
   auto session = engine->CreateSession(cfg);
+  if (routed) {
+    RoutedReplay(*engine, *session);
+    return 0;
+  }
   // The 125-token append crosses the first WMMA attention tile.
   for (int n : {83,125,26718}) Exercise(*engine,*session,n);
   return 0;
