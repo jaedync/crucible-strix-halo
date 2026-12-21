@@ -80,7 +80,7 @@ template<class RouteAt> inline RoutedPlan MakeRoutedPlan(int remaining,int capac
 
 struct Workspace {
 #ifdef __HIPCC__
-  // Only one branch uses a slot at a time on the default stream. Readout
+  // Each sidecar pair joins before the next use of an alias. Readout
   // replaces the last shortcut. Teacher forcing keeps that hidden row live
   // until it copies the next anchor, but does not use the target streams.
   union {
@@ -1029,7 +1029,9 @@ class Network final : public Model {
   }
   void Bf(float* y, const float* x, Plain w, int m, int n, int k=kWidth, bool round=true) {
 #ifdef __HIPCC__
-    if (w.sidecar) return trunk::Project(*w.sidecar,x,y,m,0,nullptr,nullptr,DecodeProjection(m));
+    if (w.sidecar) return sidecar_.Run([&](hipStream_t stream) {
+      trunk::Project(*w.sidecar,x,y,m,0,nullptr,nullptr,DecodeProjection(m),stream);
+    });
     if (!exact_) {
       if (round && m%512==0 && k==1536 && w.q8.bits!=8) {
         auto* packed=reinterpret_cast<uint16_t*>(a_->gpu.prepared);
@@ -1059,7 +1061,9 @@ class Network final : public Model {
       Ops::Round(y,m*w.n);
       return;
     }
-    if (w.sidecar) return trunk::Project(*w.sidecar,prepared,y,m,0,nullptr,nullptr,DecodeProjection(m));
+    if (w.sidecar) return sidecar_.Run([&](hipStream_t stream) {
+      trunk::Project(*w.sidecar,prepared,y,m,0,nullptr,nullptr,DecodeProjection(m),stream);
+    });
     if (exact_) HIP_OK(kernels::Mx8Project<true>(w.mx,prepared,y,m,w.n,true,nullptr));
     else if (m%512==0 && w.q8.bits==6 && w.n>=kWidth) {
       // The Q and O projections fit alongside a second, transposed input.
@@ -1118,8 +1122,11 @@ class Network final : public Model {
     kernels::GdpRows io{};
     const bool compact=!w.sidecar.q && !exact_ && layer && m%512==0 && !pass_ && !verifying_;
     if (w.sidecar.q) {
-      w.sidecar.ProjectInto(a_->x,a_->expert_mid,m,DecodeProjection(m));
-      HIP_OK(kernels::g64::Project<true>(w.logits,a_->x,a_->routing,m,prefill_,DecodeProjection(m)));
+      sidecar_.Run([&](hipStream_t stream) {
+        w.sidecar.ProjectInto(a_->x,a_->expert_mid,m,DecodeProjection(m),stream);
+      },[&] {
+        HIP_OK(kernels::g64::Project<true>(w.logits,a_->x,a_->routing,m,prefill_,DecodeProjection(m)));
+      });
       io={a_->expert_mid,a_->routing,a_->heads,kernels::kGdpInput,kernels::kGdpLogits,kernels::kGdpOutput,true};
     } else if (!exact_ && m%128==0) {
       auto* packed=reinterpret_cast<uint16_t*>(a_->gpu.prepared);
@@ -1191,9 +1198,16 @@ class Network final : public Model {
       const bool routed=!draft && Routed();
       gpu::InputGrid grid{a_->gpu.prepared,a_->x,a_->shortcut,{w.q.q8,a_->q},{w.k.q8,a_->k},
                           {w.v.q8,a_->v},{w.ik.q8,a_->ik},{next->gate.q8,a_->routing},{next->down.q8,a_->down}};
-      if (w.q.sidecar) trunk::Project(*w.q.sidecar,a_->gpu.prepared,a_->q,m,4096,a_->k,a_->v,true);
-      if (draft) gpu::ProjectInput<4,4>(grid,m);
-      else gpu::ProjectInput<6,5>(grid,m);
+      auto project=[&] {
+        if (draft) gpu::ProjectInput<4,4>(grid,m);
+        else gpu::ProjectInput<6,5>(grid,m);
+      };
+      if (w.q.sidecar) {
+        // The attention scratch aliases prepared. Join before either attention path.
+        sidecar_.Run([&](hipStream_t stream) {
+          trunk::Project(*w.q.sidecar,a_->gpu.prepared,a_->q,m,4096,a_->k,a_->v,true,stream);
+        },project);
+      } else project();
       const int context=pass_ ? pass_->attention[layer].context : pos+m;
       if (context<=kernels::kDsaTopK) {
         gpu::CacheRows cache{slot_->kv[layer].Row(pos),pass_ ? DevicePass()->attention[layer].rows : nullptr};
@@ -1204,9 +1218,10 @@ class Network final : public Model {
               {nullptr,a_->ik,w.k_norm,w.k_bias,128,false},a_->heads,m,context,
               routed ? gpu::Routing{} : route,Draft ? draft_fork_ : fork_);
           if (routed) return Mx(a_->update,a_->heads,w.out,m);
-          if (w.out.sidecar) trunk::Project(*w.out.sidecar,a_->heads,a_->update,m,0,nullptr,nullptr,true);
-          gpu::ProjectExperts<Draft ? 4 : 6,false>({next->table,a_->indices,a_->down,a_->expert_mid,&a_->gpu},
-                                                   {w.out.q8,a_->update},a_->heads,m);
+          sidecar_.WithProjection(w.out.sidecar,a_->heads,a_->update,m,[&] {
+            gpu::ProjectExperts<Draft ? 4 : 6,false>({next->table,a_->indices,a_->down,a_->expert_mid,&a_->gpu},
+                                                     {w.out.q8,a_->update},a_->heads,m);
+          });
         };
         if (draft) attend.template operator()<true>();
         else attend.template operator()<false>();
@@ -1221,8 +1236,9 @@ class Network final : public Model {
       const auto* prepared = Prepare(a_->x,m*kWidth);
 #ifdef __HIPCC__
       if (w.q.sidecar) {
-        trunk::Project(*w.q.sidecar,prepared,a_->q,m,4096,a_->k,a_->v,DecodeProjection(m));
-        Bf(a_->ik,a_->x,w.ik,m,128);
+        sidecar_.Run([&](hipStream_t stream) {
+          trunk::Project(*w.q.sidecar,prepared,a_->q,m,4096,a_->k,a_->v,DecodeProjection(m),stream);
+        },[&] { Bf(a_->ik,a_->x,w.ik,m,128); });
         Norm(a_->ik,a_->ik,w.k_norm,m,128,w.k_bias);
       } else
 #endif
@@ -1262,10 +1278,11 @@ class Network final : public Model {
     const auto* input=Prepare(a_->heads,m*4096);
 #ifdef __HIPCC__
     if (next) {
-      if (w.out.sidecar) trunk::Project(*w.out.sidecar,input,a_->update,m,0,nullptr,nullptr,true);
       const gpu::ExpertGrid grid{next->table,a_->indices,a_->down,a_->expert_mid,&a_->gpu};
-      if (layer==kDsa) return gpu::ProjectExperts<4,false>(grid,{w.out.q8,a_->update},input,m);
-      return gpu::ProjectExperts<6,false>(grid,{w.out.q8,a_->update},input,m);
+      return sidecar_.WithProjection(w.out.sidecar,input,a_->update,m,[&] {
+        if (layer==kDsa) return gpu::ProjectExperts<4,false>(grid,{w.out.q8,a_->update},input,m);
+        return gpu::ProjectExperts<6,false>(grid,{w.out.q8,a_->update},input,m);
+      });
     }
 #endif
     Mx(a_->update,input,w.out,m);
@@ -1514,6 +1531,7 @@ class Network final : public Model {
   bool compacted_=false;
   bool verifying_ = false, prefill_ = false, gdp_mapped_verify_ = false;
   gpu::VisionGpuWorkspace vision_ws_;
+  trunk::Overlap sidecar_;
 #else
   CpuUnifiedKvSlab kv_slab_;
   Buffer scratch_;

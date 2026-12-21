@@ -20,11 +20,11 @@ inline void Network::FinishDense(const DenseWeights& w,int m,size_t layer) {
   gpu::WideFinish finish{a_->streams,{first.read,first.norm,last ? a_->hidden : a_->x},second,wide_[layer],
                          &a_->gpu.output_done,nullptr,LayerAblate(layer)};
   if (w.w1.sidecar) {
-    // WideDecode already prepared the input. Keep the activated W1 in FP32 layout, also for R > 6.
-    Mx(a_->mid,a_->x,w.w1,m);
-    const int count=m*w.w1.n;
-    kernels::linear::InputKernel<true><<<count/256,256>>>(a_->mid,a_->gpu.prepared,count,true);
-    Mx(a_->update,a_->gpu.prepared,w.w2,m);
+    // Both projections use FP32 rows, including the second decode panel.
+    sidecar_.Run([&](hipStream_t stream) {
+      trunk::ProjectActivated(*w.w1.sidecar,a_->x,a_->gpu.prepared,m,stream);
+      trunk::Project(*w.w2.sidecar,a_->gpu.prepared,a_->update,m,0,nullptr,nullptr,true,stream);
+    });
     gpu::FinishWide<false>(a_->update,nullptr,m,finish);
     HIP_OK(hipGetLastError());
     return;
@@ -49,8 +49,11 @@ inline void Network::DecodeGdp(const RecurrentWeights& w,int m,int layer,const E
     grid.down={next->down.q8,a_->down};
   }
   // A zero-width main range leaves only logits and the optional shortcut in the stock grid.
-  if (w.sidecar.q) w.sidecar.ProjectInto(a_->x,a_->expert_mid,m,true);
-  gpu::ProjectInput<4,5>(grid,m);
+  static_assert(trunk::kGdpStride==kernels::kGdpInput);
+  auto project=[&] { gpu::ProjectInput<4,5>(grid,m); };
+  if (w.sidecar.q) {
+    sidecar_.Run([&](hipStream_t stream) { w.sidecar.ProjectInto(a_->x,a_->expert_mid,m,true,stream); },project);
+  } else project();
   kernels::GdpRows io{a_->expert_mid,a_->beta,a_->heads,kernels::kGdpInput,kernels::kGdpLogits,
                       kernels::kGdpOutput,true};
   const kernels::GdpState live_base{reinterpret_cast<float*>(slot_->live.Data()),nullptr};
@@ -87,9 +90,10 @@ inline void Network::DecodeGdp(const RecurrentWeights& w,int m,int layer,const E
   } else if (fork_.Branched()) launch.template operator()<false,true,true>();
   else if (verifying_) launch.template operator()<false,true>();
   else launch.template operator()<false,false>();
-  if (w.out.sidecar) trunk::Project(*w.out.sidecar,a_->heads,a_->update,m,0,nullptr,nullptr,true);
-  gpu::ProjectExperts<6,false>({next->table,a_->indices,a_->down,a_->expert_mid,&a_->gpu},
-                               {w.out.q8,a_->update},a_->heads,m);
+  sidecar_.WithProjection(w.out.sidecar,a_->heads,a_->update,m,[&] {
+    gpu::ProjectExperts<6,false>({next->table,a_->indices,a_->down,a_->expert_mid,&a_->gpu},
+                                 {w.out.q8,a_->update},a_->heads,m);
+  });
 }
 
 template<int Bits,bool Draft> inline void Network::DecodeMixture(const ExpertWeights& w,int m,size_t layer) {
@@ -99,20 +103,21 @@ template<int Bits,bool Draft> inline void Network::DecodeMixture(const ExpertWei
   auto* shared=a_->k;
   auto* packed=Bits==5 && m>6 && !w.shared.w2.sidecar ? reinterpret_cast<uint16_t*>(a_->mid) : nullptr;
   if (!Draft && Routed()) {
-    // WideDecode already prepared x. Keep shared W1 live in the key buffer
-    // until routed W2 frees expert_mid for the packed shared activation.
+    // Variable-width experts use expert_mid and expert_out, not x or k.
+    // Wait for both streams before the in-place activation.
     static_assert(gpu::kFusedRows<=kernels::routed::kSharedRows);
     if (m==1 || w.shared.w1.sidecar) {
-      Mx(shared,a_->x,w.shared.w1,m);
-      RoutedMixture(w,m);
+      if (!w.shared.w1.sidecar) Mx(shared,a_->x,w.shared.w1,m);
+      sidecar_.WithProjection(w.shared.w1.sidecar,a_->x,shared,m,[&] { RoutedMixture(w,m); });
       const int count=m*kInner;
       kernels::linear::InputKernel<true><<<count/256,256>>>(shared,shared,count,true);
       HIP_OK(hipGetLastError());
     } else RoutedMixture(w,m,{w.shared.w1.q8,a_->x,shared,packed});
   } else {
-    if (w.shared.w1.sidecar) trunk::Project(*w.shared.w1.sidecar,a_->x,shared,m,0,nullptr,nullptr,true);
-    gpu::ProjectExperts<Bits,true>({w.table,a_->indices,a_->expert_mid,a_->gpu.expert_out,&a_->gpu},
-                                  {w.shared.w1.q8,shared},a_->x,m);
+    sidecar_.WithProjection(w.shared.w1.sidecar,a_->x,shared,m,[&] {
+      gpu::ProjectExperts<Bits,true>({w.table,a_->indices,a_->expert_mid,a_->gpu.expert_out,&a_->gpu},
+                                    {w.shared.w1.q8,shared},a_->x,m);
+    });
     gpu::MixAndNormalize(a_->mixture,a_->gpu.expert_out,a_->weights,w.norm,m,shared,packed);
   }
   if constexpr (Draft) {
@@ -129,8 +134,9 @@ template<int Bits,bool Draft> inline void Network::DecodeMixture(const ExpertWei
     if (next.shortcut.read) second={next.shortcut.read,next.shortcut.norm,a_->shortcut};
     gpu::WideFinish finish{a_->streams,first,second,wide_[layer],&a_->gpu.output_done,nullptr,LayerAblate(layer)};
     if (w.shared.w2.sidecar) {
-      trunk::Project(*w.shared.w2.sidecar,shared,a_->update,m,0,nullptr,nullptr,true);
-      gpu::ProjectPair<Bits>(nullptr,{},a_->mixture,{w.up.q8,a_->routed},m);
+      sidecar_.WithProjection(w.shared.w2.sidecar,shared,a_->update,m,[&] {
+        gpu::ProjectPair<Bits>(nullptr,{},a_->mixture,{w.up.q8,a_->routed},m);
+      });
       gpu::FinishWide<true>(a_->update,a_->routed,m,finish);
       HIP_OK(hipGetLastError());
       return;

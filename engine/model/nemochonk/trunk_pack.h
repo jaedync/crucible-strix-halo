@@ -11,6 +11,25 @@ struct Matrix {
   std::vector<std::string> sources;  // Row order, without .weight
 };
 
+inline constexpr int kGdpSplits = 3;
+inline constexpr int kGdpKey = kWidth, kGdpValue = kGdpKey + 9216, kGdpGate = kGdpValue + 4608;
+inline constexpr int kGdpStride = kGdpGate + 1536;
+
+// Each matrix occupies a contiguous range of [split, group] indices. Keep
+// the original local index because each weight stream has its own stride.
+struct GdpRange { int start, width, local; };
+#ifdef __HIPCC__
+__host__ __device__
+#endif
+inline constexpr GdpRange GdpSlice(int idx) {
+  constexpr int key = kGdpKey / 128 * kGdpSplits, value = kGdpValue / 128 * kGdpSplits;
+  constexpr int gate = kGdpGate / 128 * kGdpSplits;
+  if (idx < key) return {0, kGdpKey, idx};
+  if (idx < value) return {kGdpKey, kGdpValue - kGdpKey, idx - key};
+  if (idx < gate) return {kGdpValue, kGdpGate - kGdpValue, idx - value};
+  return {kGdpGate, kGdpStride - kGdpGate, idx - gate};
+}
+
 // Version 1 full-k54: 144 logical projections. The 32 GDP inputs split into four records each.
 inline std::vector<Matrix> Schedule() {
   std::vector<Matrix> result;
@@ -23,7 +42,7 @@ inline std::vector<Matrix> Schedule() {
       if (kind == 'M') {
         // Each input has independent scales and a separate output transform.
         for (auto [name, width] : {std::pair{"wq", 3072}, {"wk", 9216}, {"wv", 4608}, {"wo_gate", 1536}})
-          result.push_back({base + name, kWidth, width, 3, 4, {base + name}});
+          result.push_back({base + name, kWidth, width, kGdpSplits, 4, {base + name}});
         result.push_back({base + "wo", 1536, kWidth, 3, 6, {base + "wo"}});
       } else {
         result.push_back({base + "qkv", kWidth, 4608, 6, 6, stack});

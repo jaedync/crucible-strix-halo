@@ -76,6 +76,16 @@ __device__ __forceinline__ void Contract(const uint32_t* tile, const __half2* xs
   }
 }
 
+template<class Store>
+__device__ __forceinline__ void StoreLane(Store store, int row, int col, const float (&v)[4]) {
+  if constexpr (requires { store.Store4(row, col, v); }) {
+    store.Store4(row, col, v);
+  } else {
+#pragma unroll
+    for (int c = 0; c < 4; ++c) store(row, col + c, v[c]);
+  }
+}
+
 template<int R, class Store>
 __device__ __forceinline__ void Finish(const LinJob& j, Store store, int split, int group, int b,
                                        int wave, int lane, float (&acc)[R][2], uint32_t* last) {
@@ -117,21 +127,20 @@ __device__ __forceinline__ void Finish(const LinJob& j, Store store, int split, 
     // Keep the five output WHT signs out of the weight loop's live registers.
     asm volatile("" : "+v"(lane));
     LinOutLaneAt(sum, j.svh + col, v, lane);
-#pragma unroll
-    for (int c = 0; c < 4; ++c) store(row, col + c, v[c]);
+    StoreLane(store, row, col, v);
   }
 }
 
 template<int K, int R, class Store>
-__global__ void __launch_bounds__(32 * kWaves<R>) FrontDecode(LinJob j, Store store) {
+__device__ __forceinline__ void DecodeBlock(const LinJob& j, Store store, int idx,
+                                            uint32_t* weight, uint32_t* xs) {
   constexpr int waves = kWaves<R>, parts = kFrontCols / waves, depth = kDepth<R>;
   constexpr uint32_t bytes = kWords<K> * sizeof(uint32_t);
   constexpr int staged = std::max(kWords<K>, kVectorWords);
-  __shared__ __attribute__((aligned(16))) uint32_t weight[waves][staged];
-  extern __shared__ __attribute__((aligned(16))) uint32_t xs[];
   const int lane = threadIdx.x & 31, wave = __builtin_amdgcn_readfirstlane(threadIdx.x >> 5);
   // Flatten FrontTile's [split, group, column] order, with part varying fastest.
-  const int groups = j.O / 128, idx = blockIdx.x / parts;
+  const int groups = j.O / 128;
+  auto* tile = weight + wave * staged;
   const int split = idx / groups, group = idx % groups;
   const int column = (blockIdx.x % parts) * waves + wave;
   const int steps = j.I / j.S / (16 * kFrontTiles);
@@ -144,20 +153,41 @@ __global__ void __launch_bounds__(32 * kWaves<R>) FrontDecode(LinJob j, Store st
 #pragma unroll
   for (int d = 0; d < depth; ++d) ring[d].Load(rs, d * stride, lane);
   float acc[R][2] = {};
+  const auto* x = reinterpret_cast<const __half2*>(xs);
+  const int main_steps = steps - steps % depth;
 #pragma unroll 1
-  for (int q = 0; q < steps; q += depth) {
+  for (int q = 0; q < main_steps; q += depth) {
 #pragma unroll
     for (int d = 0; d < depth; ++d) {
-      // Each input WHT contributes two chunks. A short final pair needs
-      // zero-filled weight prefetches but must never read past xs.
-      if (d == 2 && q + d >= steps) break;
-      ring[d].Stage(weight[wave], lane);
+      ring[d].Stage(tile, lane);
       ring[d].Load(rs, (q + d + depth) * stride, lane);
-      Contract<K>(weight[wave], reinterpret_cast<const __half2*>(xs) + (q + d) * kFrontTiles * R * 8,
-                  lane, acc);
+      Contract<K>(tile, x + (q + d) * kFrontTiles * R * 8, lane, acc);
+    }
+  }
+  // A WHT always contributes two chunks. Keep the short pair off the
+  // back edge so LLVM can leave all younger loads pending at each stage.
+  if constexpr (depth == 4) {
+    if (main_steps != steps) {
+      // Recompute the tail's lane window instead of keeping its addresses
+      // live across the entire four-stage pipeline.
+      int tail_lane = lane;
+      asm volatile("" : "+v"(tail_lane));
+#pragma unroll
+      for (int d = 0; d < 2; ++d) {
+        ring[d].Stage(tile, tail_lane);
+        Contract<K>(tile, x + (main_steps + d) * kFrontTiles * R * 8, tail_lane, acc);
+      }
     }
   }
   Finish<R>(j, store, split, group, group * kFrontCols + column, wave, lane, acc, xs);
+}
+
+template<int K, int R, class Store>
+__global__ void __launch_bounds__(32 * kWaves<R>) FrontDecode(LinJob j, Store store) {
+  constexpr int parts = kFrontCols / kWaves<R>;
+  __shared__ __attribute__((aligned(16))) uint32_t weight[kWaves<R> * std::max(kWords<K>, kVectorWords)];
+  extern __shared__ __attribute__((aligned(16))) uint32_t xs[];
+  DecodeBlock<K, R>(j, store, blockIdx.x / parts, weight, xs);
 }
 
 // Packed [I/16,R,16] input, without device job lists or allocations during capture.
@@ -193,8 +223,7 @@ __global__ void __launch_bounds__(256) FrontPrefill(LinJob j, Store store) {
     for (int i = wave; i < 16 && base + i < j.R; i += 8) {
       float v[4];
       LinOutLane<true>(stage + i * kFusedPad + 4 * lane, j.svh + col + 4 * lane, v);
-#pragma unroll
-      for (int c = 0; c < 4; ++c) store(base + i, col + 4 * lane + c, v[c]);
+      StoreLane(store, base + i, col + 4 * lane, v);
     }
   }
 }

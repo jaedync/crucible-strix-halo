@@ -1,16 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 #include "trunk_pack.h"
-#include "kernels/formats.h"
+#include "kernels/decode.h"
 #include "../../exl3/lin_fused.h"
+#include <array>
+#include <list>
 
 namespace crucible::nemochonk::trunk {
-// The default stream serializes projections. Decode partials and packed WMMA
-// inputs have disjoint lifetimes. Counters must stay zero between calls.
+// Decode partials and packed WMMA inputs have disjoint lifetimes. Counters
+// stay separate and return to zero after the last block of each group.
 inline constexpr int kPanelRows = 512;
-inline constexpr size_t kCounters = Aligned(sizeof(unsigned) * (kDenseWidth / 128));
+inline constexpr size_t kCounters = Aligned(sizeof(unsigned) * (kGdpStride / 128));
 inline constexpr size_t kWorkspace = kPanelRows * kDenseWidth * sizeof(__half);
 inline constexpr size_t kScratch = kCounters + kWorkspace;
+static_assert(kGdpStride >= kDenseWidth && 8 * kGdpSplits * kGdpStride * sizeof(float) <= kWorkspace);
 
 inline uint64_t Reservation(uint64_t stock, const Pack& pack) {
   Require(stock >= pack.Displaced(), "invalid trunk reservation");
@@ -31,7 +34,8 @@ struct Store {
 };
 
 inline void Project(LinJob j, const float* input, float* out, int rows, int stride = 0,
-                    float* key = nullptr, float* value = nullptr, bool decode = false) {
+                    float* key = nullptr, float* value = nullptr, bool decode = false,
+                    hipStream_t stream = nullptr) {
   if (!stride) stride = j.O;
   const int max_panel = decode ? 8 : kPanelRows;
   for (int first = 0; first < rows; first += j.R) {
@@ -40,19 +44,166 @@ inline void Project(LinJob j, const float* input, float* out, int rows, int stri
     Store store{out + size_t(first) * size_t(stride),
                 key ? key + size_t(first) * 256 : nullptr,
                 value ? value + size_t(first) * 256 : nullptr, stride};
-    lin_fused::Apply(j, store, nullptr, !decode);
+    lin_fused::Apply(j, store, stream, !decode);
   }
+}
+
+// The side stream owns the sidecar workspace. The two event edges also
+// order reuse of the default stream's aliased activation buffers.
+class Overlap {
+  struct Events {
+    hipEvent_t ready = nullptr, done = nullptr;
+    ~Events() {
+      if (ready) HIP_OK_CLEANUP(hipEventDestroy(ready));
+      if (done) HIP_OK_CLEANUP(hipEventDestroy(done));
+    }
+  };
+  // HIP forbids recording an event again while it is pending. One query
+  // of the final done event covers both edges of the entire FIFO batch.
+  static constexpr size_t kBatch = 16;
+  std::list<std::array<Events, kBatch>> batches_;
+  size_t next_ = kBatch;
+  hipStream_t stream_ = nullptr;
+
+  bool Reusable() const {
+    if (batches_.empty()) return false;
+    const auto status = hipEventQuery(batches_.front().back().done);
+    if (status == hipErrorNotReady) {
+      // Do not attribute the expected query result to the next launch.
+      const auto last = hipGetLastError();
+      if (last != hipErrorNotReady) HIP_OK(last);
+      return false;
+    }
+    HIP_OK(status);
+    return true;
+  }
+
+  Events& Acquire() {
+    if (next_ == kBatch) {
+      if (Reusable()) batches_.splice(batches_.end(), batches_, batches_.begin());
+      else batches_.emplace_back();
+      next_ = 0;
+    }
+    auto& e = batches_.back()[next_];
+    if (!e.ready) HIP_OK(hipEventCreateWithFlags(&e.ready, hipEventDisableTiming));
+    if (!e.done) HIP_OK(hipEventCreateWithFlags(&e.done, hipEventDisableTiming));
+    ++next_;
+    return e;
+  }
+ public:
+  Overlap() = default;
+  Overlap(const Overlap&) = delete;
+  Overlap& operator=(const Overlap&) = delete;
+  ~Overlap() {
+    if (stream_) HIP_OK_CLEANUP(hipStreamDestroy(stream_));
+  }
+
+  template<class Side, class Main>
+  void Run(Side side, Main main) {
+    if (!stream_) HIP_OK(hipStreamCreateWithFlags(&stream_, hipStreamNonBlocking));
+    auto& e = Acquire();
+    try {
+      HIP_OK(hipEventRecord(e.ready, nullptr));
+      HIP_OK(hipStreamWaitEvent(stream_, e.ready, 0));
+      side(stream_);
+      HIP_OK(hipEventRecord(e.done, stream_));
+      main();
+      HIP_OK(hipStreamWaitEvent(nullptr, e.done, 0));
+    } catch (...) {
+      // A failed launch must not leave a writer racing the next request.
+      HIP_OK_CLEANUP(hipStreamSynchronize(stream_));
+      HIP_OK_CLEANUP(hipStreamSynchronize(nullptr));
+      throw;
+    }
+  }
+  template<class Side> void Run(Side side) { Run(side, [] {}); }
+
+  template<class Main>
+  void WithProjection(const LinJob* job, const float* input, float* out, int rows, Main main) {
+    if (!job) return main();
+    Run([&](hipStream_t stream) { Project(*job, input, out, rows, 0, nullptr, nullptr, true, stream); }, main);
+  }
+};
+
+struct StoreActivated {
+  float* out;
+  __device__ void Store4(int row, int col, const float (&v)[4]) const {
+    // Four consecutive outputs per lane form one MX group in eight lanes.
+    uint16_t raw[4];
+    int peak = 0;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      raw[i] = kernels::linear::InputBits<true>(kernels::format::Bfloat(v[i]), false);
+      peak = max(peak, raw[i] & 0x7fff);
+    }
+#pragma unroll
+    for (int d = 4; d; d /= 2) peak = max(peak, __shfl_xor(peak, d, 8));
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+      out[row * kDenseWidth + col + i] = kernels::format::Expand(kernels::linear::PrepareAtPeak(raw[i], peak));
+  }
+};
+
+inline void ProjectActivated(LinJob j, const float* input, float* out, int rows, hipStream_t stream) {
+  Require(j.K == 5 && j.I == kWidth && j.O == kDenseWidth && j.S == 3, "invalid dense sidecar");
+  for (int first = 0; first < rows; first += 8) {
+    j.src = input + size_t(first) * kWidth;
+    j.R = std::min(8, rows - first);
+    lin_fused::Launch<5>(j, StoreActivated{out + size_t(first) * kDenseWidth}, stream);
+  }
+}
+
+struct GdpMatrix {
+  const uint32_t* tiles;
+  const __half *suh, *svh;
+};
+
+// Use whole blocks for each [matrix,split,group,part]. The K4 and K5
+// branches share LDS, but each matrix keeps its original FrontTile stride.
+template<int R>
+__global__ void __launch_bounds__(32 * lin_fused::kWaves<R>) FrontDecodeGdp(
+    GdpMatrix q, GdpMatrix k, GdpMatrix v, GdpMatrix gate, const float* input,
+    float* dst, float* partial, unsigned* done) {
+  constexpr int waves = lin_fused::kWaves<R>, parts = kFrontCols / waves;
+  __shared__ __attribute__((aligned(16))) uint32_t weight[waves * lin_fused::kWords<5>];
+  extern __shared__ __attribute__((aligned(16))) uint32_t xs[];
+  const auto [start, width, local] = GdpSlice(blockIdx.x / parts);
+  const bool key = start == kGdpKey;
+  const auto w = start == 0 ? q : key ? k : start == kGdpValue ? v : gate;
+  const LinJob j{w.tiles, w.suh, w.svh, input, nullptr, partial + start * kGdpSplits * R,
+                 nullptr, nullptr, done + start / 128, 0, kWidth, width, key ? 4 : 5,
+                 kGdpSplits, R, kWidth, kGdpStride, kEpiStore};
+  Store store{dst + start, nullptr, nullptr, kGdpStride};
+  if (key) lin_fused::DecodeBlock<4, R>(j, store, local, weight, xs);
+  else lin_fused::DecodeBlock<5, R>(j, store, local, weight, xs);
 }
 
 struct GdpInput {
   const LinJob *q = nullptr, *k = nullptr, *v = nullptr, *gate = nullptr;
-  void ProjectInto(const float* input, float* dst, int rows, bool decode = false) const {
-    constexpr int key = kWidth, value = key + 9216, output_gate = value + 4608;
-    constexpr int stride = output_gate + 1536;
-    Project(*q, input, dst, rows, stride, nullptr, nullptr, decode);
-    Project(*k, input, dst + key, rows, stride, nullptr, nullptr, decode);
-    Project(*v, input, dst + value, rows, stride, nullptr, nullptr, decode);
-    Project(*gate, input, dst + output_gate, rows, stride, nullptr, nullptr, decode);
+
+  template<int R = 1>
+  void Decode(const float* input, float* dst, int rows, hipStream_t stream) const {
+    if (rows == R) {
+      constexpr int waves = lin_fused::kWaves<R>, blocks = kGdpSplits * kGdpStride / (16 * waves);
+      constexpr size_t lds = R * (kWidth / kGdpSplits) * sizeof(__half);
+      auto matrix = [](const LinJob* j) { return GdpMatrix{j->tiles, j->suh, j->svh}; };
+      FrontDecodeGdp<R><<<blocks, 32 * waves, lds, stream>>>(
+          matrix(q), matrix(k), matrix(v), matrix(gate), input, dst, q->partial, q->done);
+      HIP_OK(hipGetLastError());
+    } else if constexpr (R < 8) Decode<R + 1>(input, dst, rows, stream);
+  }
+
+  void ProjectInto(const float* input, float* dst, int rows, bool decode = false,
+                   hipStream_t stream = nullptr) const {
+    if (decode) {
+      for (int first = 0; first < rows; first += 8)
+        Decode(input + size_t(first) * kWidth, dst + size_t(first) * kGdpStride, std::min(8, rows - first), stream);
+      return;
+    }
+    Project(*q, input, dst, rows, kGdpStride, nullptr, nullptr, false, stream);
+    Project(*k, input, dst + kGdpKey, rows, kGdpStride, nullptr, nullptr, false, stream);
+    Project(*v, input, dst + kGdpValue, rows, kGdpStride, nullptr, nullptr, false, stream);
+    Project(*gate, input, dst + kGdpGate, rows, kGdpStride, nullptr, nullptr, false, stream);
   }
 };
 

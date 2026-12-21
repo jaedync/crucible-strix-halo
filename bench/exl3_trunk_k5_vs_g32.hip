@@ -93,6 +93,17 @@ Times Compare(Shape s, int rows, Buffer<uint4>& flush, bool probe) {
     const auto gate = job(3, 1536, 5, 16896, 3072*5 + 9216*4 + 4608*5);
     const trunk::GdpInput input{&main, &key, &v, &gate};
     front = Measure(flush, [&] { input.ProjectInto(x.p, y.p, rows, true); });
+    // Keep a same-build control so the dispatch change is separate from
+    // changes to the weight loop. Only the fused time enters the sum.
+    const double separate = Measure(flush, [&] {
+      int col = 0;
+      for (auto* j : {&main, &key, &v, &gate}) {
+        trunk::Project(*j, x.p, y.p + col, rows, out, nullptr, nullptr, true);
+        col += j->O;
+      }
+    });
+    std::printf("K5455 dispatch: four launches %.1f us, one launch %.1f us (%+.2f%%)\n",
+                separate, front, 100 * (front / separate - 1));
   } else if (dsa) {
     front = Measure(flush, [&] {
       trunk::Project(main, x.p, y.p, rows, 4096, y.p + rows*4096, y.p + rows*4352, true);

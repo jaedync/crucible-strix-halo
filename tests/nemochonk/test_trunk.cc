@@ -93,11 +93,41 @@ static void CheckPayload() {
   }
 }
 
+// Traverse the four independent matrices in checkpoint order. Each split
+// must reach the same counter and a distinct 128-column partial per row.
+static void CheckGdpGrid(const trunk::Pack& pack) {
+  constexpr int groups = 18432 / 128, splits = 3;
+  for (int rows = 1; rows <= 8; ++rows) {
+    int next = 0, start = 0, parts = rows <= 4 ? 2 : 1;
+    std::vector<int> counts(groups), visits(splits * rows * groups);
+    for (int i = 0; i < 4; ++i) {
+      const auto& m = pack.matrices.at(i);
+      assert(m.in == 3072 && m.splits == splits && pack.Width(m) == (i == 1 ? 4 : 5));
+      for (int local = 0; local < splits * (m.out / 128); ++local) {
+        const auto [first, width, index] = trunk::GdpSlice(next++);
+        assert(first == start && width == m.out && index == local);
+        const int group = index % (width / 128);
+        const int split = index / (width / 128);
+        counts.at(first / 128 + group) += parts;
+        for (int r = 0; r < rows; ++r) {
+          const int offset = first * splits * rows + (split * rows + r) * width;
+          ++visits.at(offset / 128 + group);
+        }
+      }
+      start += m.out;
+    }
+    assert(start == trunk::kGdpStride && next == splits * groups);
+    for (int n : counts) assert(n == splits * parts);
+    for (int n : visits) assert(n == 1);
+  }
+}
+
 int main() {
   CheckPayload();
   static_assert(TileDwords(5)==40 && TileDwords(35)==28);
   for (int k : kFusedMul1K) for (int s : {3,6,8,12}) for (int span : {512,1024}) CheckRepack(k,s,span);
   const trunk::Pack pack;
+  CheckGdpGrid(pack);
   auto schema = Schema();
   assert(pack.matrices.size()==240 && pack.tensors.size()==960);
   assert(pack.Resident()==1879973888 && pack.Displaced()==2007760896);
