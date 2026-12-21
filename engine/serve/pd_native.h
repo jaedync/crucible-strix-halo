@@ -582,17 +582,12 @@ class BaseCache {
     std::vector<std::shared_ptr<const ConversationSnapshot>> garbage;
     {
       std::lock_guard lock(mutex_);
-      for (auto& e : entries_) {
-        if (e.tenant == tenant && (e.snapshot.get() == snapshot.get() || e.snapshot->hist == snapshot->hist)) {
-          total_bytes_ -= e.bytes;
-          garbage.push_back(std::move(e.snapshot));
-          e.snapshot = std::move(snapshot);
-          e.bytes = 0;
-          e.tick = ++clock_;
-          EvictForLocked(bytes, garbage);
-          e.bytes = bytes;
-          total_bytes_ += bytes;
-          return;
+      for (auto it = entries_.begin(); it != entries_.end(); ++it) {
+        if (it->tenant == tenant && (it->snapshot.get() == snapshot.get() || it->snapshot->hist == snapshot->hist)) {
+          total_bytes_ -= it->bytes;
+          garbage.push_back(std::move(it->snapshot));
+          entries_.erase(it);
+          break;
         }
       }
       EvictForLocked(bytes, garbage);

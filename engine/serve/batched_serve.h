@@ -1364,7 +1364,8 @@ class PagedPdBridge {
         if (receiver_->ReserveTicket(ticket, rows, mtp)) return true;
         while (true) {
           const size_t deficit = receiver_->ReserveDeficit(rows, mtp);
-          if (deficit == 0 || base_cache_.Bytes() < deficit) return false;
+          if (deficit == 0) return receiver_->ReserveTicket(ticket, rows, mtp);
+          if (base_cache_.Bytes() < deficit) return false;
           if (!base_cache_.EvictOldest()) return false;
           if (receiver_->ReserveTicket(ticket, rows, mtp)) return true;
         }

@@ -589,8 +589,10 @@ static void TestPagedKvScatterGatherAndRoundTrip(Engine& e, pd::Config rx, pd::C
     std::vector<int32_t> pages;
     std::vector<std::vector<uint8_t>> storage;
     size_t canonicalized = 0;
+    size_t checkpoint_pos = 0;
     bool prepared = false;
     bool synced = false;
+    std::vector<std::string> hook_order;
     std::vector<int32_t> SlotPages(int) const { return pages; }
     size_t PagePayloadBytes() const noexcept { return payload_bytes; }
     void ExtractPage(int32_t pid, uint8_t* dst) {
@@ -600,7 +602,15 @@ static void TestPagedKvScatterGatherAndRoundTrip(Engine& e, pd::Config rx, pd::C
       std::memcpy(storage.at(size_t(pid)).data(), src, payload_bytes);
     }
     void Synchronize() { synced = true; }
-    void CanonicalizeCompleted(int, size_t n) { canonicalized = n; }
+    void PromotePdRestoredSlot(int) { hook_order.push_back("promote"); }
+    void CanonicalizeCompleted(int, size_t n) {
+      canonicalized = n;
+      hook_order.push_back("canonicalize");
+    }
+    void SaveRecurrentCheckpointAt(int, size_t n) {
+      checkpoint_pos = n;
+      hook_order.push_back("checkpoint");
+    }
     void PrepareSlotForDecode(int) { prepared = true; }
   };
 
@@ -671,7 +681,8 @@ static void TestPagedKvScatterGatherAndRoundTrip(Engine& e, pd::Config rx, pd::C
   assert(resumed.length == n && resumed.mpos == 63 && resumed.have_carry);
   assert(dst_stk == stk && dst_carry == carry);
   assert(pd_dst.g[0] == 42 && pd_dst.hist == ps.hist);
-  assert(dst_pool.synced && dst_pool.prepared && dst_pool.canonicalized == n);
+  assert(dst_pool.synced && dst_pool.prepared && dst_pool.canonicalized == n && dst_pool.checkpoint_pos == n);
+  assert((dst_pool.hook_order == std::vector<std::string>{"promote", "canonicalize", "checkpoint"}));
   assert(dst_pool.storage == src_pool.storage);
   assert(pd_dst.qc.contains(kLayers));
   assert(pd_dst.k[512 * 63 - 1] == 61 && pd_dst.v[512 * 63 - 1] == 62);
@@ -762,41 +773,81 @@ static void TestPagedPdBaseCache(Engine& e, SequenceState& a, SequenceState& b,
   auto item_a2 = publish_and_claim(make_req(prompt_a2, '3', tenant_1), *snap_a2, &reused_a2);
   assert(item_a2->snapshot->hist == prompt_a2 && reused_a2 >= 1);
 
-  // 5. Deficit-checked eviction: when Receiver's deficit exceeds BaseCache::Bytes(),
-  //    do NOT evict any BaseCache entry.
+  // 5. Deficit-checked eviction:
+  //    (a) when Receiver's deficit exceeds BaseCache::Bytes(), 0 evictions occur;
+  //    (b) when deficit is covered by a Receiver-tracked snapshot in BaseCache, eviction frees it and admits.
   {
     auto tight_rx = rx;
     tight_rx.port = 0;
     const size_t one_charge = pd::BaseCache::EntryCharge(*item_a->snapshot);
-    auto tight = ListenForTest<pd::Receiver>(tight_rx, b, 4096, one_charge, rows);
+    const size_t big_rows = prompt_a.size() + kStateBlockRows;
+    assert(big_rows <= rows);
+    auto tight = ListenForTest<pd::Receiver>(tight_rx, b, 4096, one_charge * 2, rows);
+    auto tight_cfg = cfg;
+    tight_cfg.port = tight_rx.port;
+
+    const auto req_t1 = make_req(prompt_a, 'a', tenant_1);
+    assert(tight->ReserveTicket(req_t1.pd_ticket, prompt_a.size(), false));
+    pd::Publish(tight_cfg, req_t1, *snap_a, ConversationStateIO::HeadBytes(a), 4096, 7, logits);
+    auto tight_item = tight->Claim(req_t1);
+    assert(tight_item);
+
     pd::BaseCache small_cache(one_charge * 2);
-    small_cache.Insert(tenant_1, item_a->snapshot);
+    small_cache.Insert(tenant_1, tight_item->snapshot);
+    tight_item.reset();  // BaseCache and tight->base_ are now the only owners of this snapshot.
     assert(small_cache.Size() == 1);
-    // Reserve the entire budget with a promised ticket so a second ticket has deficit == one_charge,
-    // and test an unmeetable deficit (rows > capacity -> SIZE_MAX) leaves small_cache untouched.
-    assert(tight->ReserveTicket(std::string(64, 'a'), prompt_a.size(), false));
-    assert(tight->ReserveDeficit(rows + 1, false) == std::numeric_limits<size_t>::max());
-    const size_t before_size = small_cache.Size();
+
     auto try_reserve = [&](const std::string& ticket, size_t req_rows) {
       if (tight->ReserveTicket(ticket, req_rows, false)) return true;
       while (true) {
         const size_t deficit = tight->ReserveDeficit(req_rows, false);
-        if (deficit == 0 || small_cache.Bytes() < deficit) return false;
+        if (deficit == 0) return tight->ReserveTicket(ticket, req_rows, false);
+        if (small_cache.Bytes() < deficit) return false;
         if (!small_cache.EvictOldest()) return false;
         if (tight->ReserveTicket(ticket, req_rows, false)) return true;
       }
     };
-    // Evicting small_cache cannot free the promised ticket, so if we shrink small_cache below deficit
-    // (or deficit > small_cache.Bytes()), 0 evictions occur.
-    pd::BaseCache tiny_cache(one_charge);
-    tiny_cache.Insert(tenant_1, item_a->snapshot);
-    const size_t deficit = tight->ReserveDeficit(prompt_a.size(), false);
-    assert(deficit > 0);
-    // When deficit > bytes (e.g. requesting more rows than cached), 0 evictions happen:
-    assert(tight->ReserveDeficit(rows + 1, false) > tiny_cache.Bytes());
-    assert(tiny_cache.Size() == 1);
-    (void)before_size;
-    (void)try_reserve;
+
+    // (a) Hold the second half of tight's budget with a promised ticket so avail == 0.
+    //     Requesting big_rows has deficit > one_charge == small_cache.Bytes(), so 0 evictions occur.
+    const std::string blocker_ticket(64, 'b');
+    assert(tight->ReserveTicket(blocker_ticket, prompt_a.size(), false));
+    assert(tight->ReserveDeficit(big_rows, false) > small_cache.Bytes());
+    assert(!try_reserve(std::string(64, 'c'), big_rows));
+    assert(small_cache.Size() == 1);
+
+    // (b) Release the promised ticket: now avail == one_charge, so big_rows has
+    //     0 < deficit <= small_cache.Bytes(). Evicting the Receiver-tracked snapshot admits it.
+    tight->Cancel(blocker_ticket);
+    assert(tight->ReserveDeficit(big_rows, false) > 0);
+    assert(tight->ReserveDeficit(big_rows, false) <= small_cache.Bytes());
+    assert(try_reserve(std::string(64, 'd'), big_rows));
+    assert(small_cache.Size() == 0);
+  }
+
+  // 5b. ASan regression for BaseCache::Insert replacement triggering LRU eviction of another entry.
+  {
+    auto b2 = std::make_shared<ConversationSnapshot>(*item_b->snapshot);
+    b2->bytes = SnapshotBytes(item_b->snapshot->bytes.size() + SnapshotChunkPool::kChunkBytes);
+    const size_t charge_a = pd::BaseCache::EntryCharge(*item_a->snapshot);
+    const size_t charge_b1 = pd::BaseCache::EntryCharge(*item_b->snapshot);
+    const size_t charge_b2 = pd::BaseCache::EntryCharge(*b2);
+    assert(charge_b2 > charge_b1);
+    const size_t cap = charge_a + charge_b1;
+    assert(charge_b2 <= cap && charge_a + charge_b2 > cap);
+
+    pd::BaseCache replace_cache(cap);
+    replace_cache.Insert(tenant_1, item_a->snapshot);
+    replace_cache.Insert(tenant_1, item_b->snapshot);
+    assert(replace_cache.Size() == 2 && replace_cache.Bytes() == charge_a + charge_b1);
+
+    // Replacing B1 with larger B2 must evict LRU entry A without dangling references.
+    replace_cache.Insert(tenant_1, b2);
+    assert(replace_cache.Size() == 1);
+    assert(replace_cache.Bytes() == charge_b2);
+    assert(!replace_cache.FindLongestPrefix(prompt_a, tenant_1, kStateBlockRows));
+    auto found_b2 = replace_cache.FindLongestPrefix(prompt_b, tenant_1, kStateBlockRows);
+    assert(found_b2 == b2);
   }
 
   // 6. Concurrent BaseCache reads/writes/evictions under ASan/UBSan.
