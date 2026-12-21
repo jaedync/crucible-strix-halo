@@ -1030,6 +1030,7 @@ add_custom_target(crucible_plugin_nemochonk DEPENDS "${NEMO_SO}")
 # Exercise private APIs without adding exports to the shared object.
 foreach(unit IN ITEMS rollback cache lookup unified_kv)
   add_library(nemochonk_${unit}_driver OBJECT EXCLUDE_FROM_ALL tests/nemochonk/test_${unit}.cc)
+  target_compile_options(nemochonk_${unit}_driver PRIVATE -O3)
   set(NEMO_CHECK "${CMAKE_BINARY_DIR}/bin/nemochonk_${unit}_gpu")
   add_custom_command(OUTPUT "${NEMO_CHECK}"
     COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/bin"

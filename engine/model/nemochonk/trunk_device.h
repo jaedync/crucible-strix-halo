@@ -58,16 +58,24 @@ class Overlap {
       if (done) HIP_OK_CLEANUP(hipEventDestroy(done));
     }
   };
-  // HIP forbids recording an event again while it is pending. One query
-  // of the final done event covers both edges of the entire FIFO batch.
+  // HIP forbids recording an event again while it is pending. Recording one
+  // join event on the default stream after the final wait of a FIFO batch
+  // covers both streams for every pair in that batch.
   static constexpr size_t kBatch = 16;
-  std::list<std::array<Events, kBatch>> batches_;
+  struct Batch {
+    std::array<Events, kBatch> items;
+    hipEvent_t joined = nullptr;
+    ~Batch() {
+      if (joined) HIP_OK_CLEANUP(hipEventDestroy(joined));
+    }
+  };
+  std::list<Batch> batches_;
   size_t next_ = kBatch;
   hipStream_t stream_ = nullptr;
 
   bool Reusable() const {
-    if (batches_.empty()) return false;
-    const auto status = hipEventQuery(batches_.front().back().done);
+    if (batches_.empty() || !batches_.front().joined) return false;
+    const auto status = hipEventQuery(batches_.front().joined);
     if (status == hipErrorNotReady) {
       // Do not attribute the expected query result to the next launch.
       const auto last = hipGetLastError();
@@ -84,7 +92,7 @@ class Overlap {
       else batches_.emplace_back();
       next_ = 0;
     }
-    auto& e = batches_.back()[next_];
+    auto& e = batches_.back().items[next_];
     if (!e.ready) HIP_OK(hipEventCreateWithFlags(&e.ready, hipEventDisableTiming));
     if (!e.done) HIP_OK(hipEventCreateWithFlags(&e.done, hipEventDisableTiming));
     ++next_;
@@ -95,7 +103,11 @@ class Overlap {
   Overlap(const Overlap&) = delete;
   Overlap& operator=(const Overlap&) = delete;
   ~Overlap() {
-    if (stream_) HIP_OK_CLEANUP(hipStreamDestroy(stream_));
+    if (stream_) {
+      HIP_OK_CLEANUP(hipStreamSynchronize(stream_));
+      HIP_OK_CLEANUP(hipStreamSynchronize(nullptr));
+      HIP_OK_CLEANUP(hipStreamDestroy(stream_));
+    }
   }
 
   template<class Side, class Main>
@@ -109,14 +121,20 @@ class Overlap {
       HIP_OK(hipEventRecord(e.done, stream_));
       main();
       HIP_OK(hipStreamWaitEvent(nullptr, e.done, 0));
+      if (next_ == kBatch) {
+        auto& joined = batches_.back().joined;
+        if (!joined) HIP_OK(hipEventCreateWithFlags(&joined, hipEventDisableTiming));
+        HIP_OK(hipEventRecord(joined, nullptr));
+      }
     } catch (...) {
       // A failed launch must not leave a writer racing the next request.
       HIP_OK_CLEANUP(hipStreamSynchronize(stream_));
       HIP_OK_CLEANUP(hipStreamSynchronize(nullptr));
+      next_ = 0;
       throw;
     }
   }
-  template<class Side> void Run(Side side) { Run(side, [] {}); }
+  template<class Side> void Run(Side side) { side(nullptr); }
 
   template<class Main>
   void WithProjection(const LinJob* job, const float* input, float* out, int rows, Main main) {

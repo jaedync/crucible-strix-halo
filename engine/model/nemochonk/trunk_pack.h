@@ -2,6 +2,8 @@
 #pragma once
 #include "loader.h"
 #include "../../exl3/host_exl3.h"
+#include <array>
+#include <future>
 #include <sstream>
 
 namespace crucible::nemochonk::trunk {
@@ -83,7 +85,10 @@ inline std::string ShardDigest(const std::string& path) {
 inline void VerifyBase(const std::string& root) {
   ValidateParams(ReadText(root+"/params.json"));
   Require(ShardDigest(root+"/consolidated.safetensors.index.json")==kIndexHash,"trunk base index mismatch");
-  for (int i=0;i<4;++i) Require(ShardDigest(root+"/"+Shard(i))==kShardHash[i],"trunk base shard mismatch");
+  std::array<std::future<std::string>, 4> jobs;
+  for (int i=0;i<4;++i)
+    jobs[i]=std::async(std::launch::async,[path=root+"/"+Shard(i)] { return ShardDigest(path); });
+  for (int i=0;i<4;++i) Require(jobs[i].get()==kShardHash[i],"trunk base shard mismatch");
 }
 
 inline void CheckOption(const char* dir, bool exact) {
