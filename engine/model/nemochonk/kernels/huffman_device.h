@@ -57,15 +57,17 @@ __device__ __forceinline__ uint32_t Exclusive(uint32_t lengths, unsigned lane) {
 
 // Use the original dense lane order for K=768 and K=1536. Each stream
 // encodes 768 consecutive elements. K=4 is a separate four-tap control.
-template<unsigned K>
+template<unsigned K, unsigned Batch>
 __device__ __forceinline__ void ShortRows(__amdgpu_buffer_rsrc_t data, crucible::U32x4 start,
     const uint32_t* lut, unsigned escape_bits, Window (&streams)[4],
-    const float* x, float* out, unsigned lane) {
+    const float* x, float* out, unsigned stride, unsigned lane) {
   const bool raw=start[0]==start[1];
-  float acc=0;
+  float acc[Batch]{};
+  // Fully unrolled K=1536 at R=4 spills the live input vectors.
+  constexpr int unroll = Batch==1 || K==768 ? 3 : 1;
 #pragma unroll
   for (unsigned g=0;g<4;++g) {
-#pragma unroll
+#pragma clang loop unroll_count(unroll)
     for (unsigned t=0;t<3;++t) {
       const unsigned col=((g*3+t)*32+lane)*8;
       crucible::U32x4 v;
@@ -74,17 +76,23 @@ __device__ __forceinline__ void ShortRows(__amdgpu_buffer_rsrc_t data, crucible:
 #pragma unroll
       for (unsigned i=0;i<4;++i) {
         const auto pair=raw ? v[i] : streams[g].Next(lut,escape_bits,v[(g%2)*2+i/2],i%2);
-        acc=Dot2(acc,pair,x+(col+2*i)%K);
+#pragma unroll
+        for (unsigned r=0;r<Batch;++r) acc[r]=Dot2(acc[r],pair,x+r*K+(col+2*i)%K);
         if constexpr (K==4) {
-          if (i&1) { out[(col+2*i)/4]=acc; acc=0; }
+          if (i&1) { out[(col+2*i)/4]=acc[0]; acc[0]=0; }
         }
       }
     }
     if constexpr (K!=4) {
       if (((g+1)*768)%K==0) {
-        acc=crucible::nemochonk::kernels::linear::Sum(acc);
-        if (!lane) out[g*768/K]=acc;
-        acc=0;
+        // DenseKernel uses one chain across all K/256 slices, then
+        // shfl_down at 16,8,4,2,1. Never split the two halves of K=1536.
+#pragma unroll
+        for (unsigned r=0;r<Batch;++r) {
+          const float sum=linear::Sum(acc[r]);
+          if (!lane) out[r*stride+g*768/K]=sum;
+          acc[r]=0;
+        }
       }
     }
   }
@@ -115,7 +123,13 @@ __global__ __launch_bounds__(kNemoThreads) void HuffmanGemv(const uint32_t* word
   __builtin_amdgcn_s_barrier();
   __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
   if (row >= rows) return;
-  static_assert(K==kCols || ((K==4 || K==768 || K==1536) && Batch==1));
+  static_assert(K==kCols || K==768 || K==1536 || (K==4 && Batch==1));
+  constexpr unsigned per_group=kCols/K;
+  const unsigned stride=rows*per_group;
+  if constexpr (Batch==4) {
+    x+=blockIdx.y*Batch*K;
+    out+=blockIdx.y*Batch*stride;
+  }
   if (start[0] == start[1]) {
     if constexpr (expand) {
       for (unsigned col=lane*8;col<kCols;col+=kLanes*8) {
@@ -130,7 +144,7 @@ __global__ __launch_bounds__(kNemoThreads) void HuffmanGemv(const uint32_t* word
       }
     } else {
       Window unused[4]{};
-      ShortRows<K>(data,start,lut,escape_bits,unused,x,out+row*(kCols/K),lane);
+      ShortRows<K,Batch>(data,start,lut,escape_bits,unused,x,out+row*per_group,stride,lane);
     }
     return;
   }
@@ -146,7 +160,7 @@ __global__ __launch_bounds__(kNemoThreads) void HuffmanGemv(const uint32_t* word
   }
 
   if constexpr (K!=kCols) {
-    ShortRows<K>(data,start,lut,escape_bits,streams,x,out+row*(kCols/K),lane);
+    ShortRows<K,Batch>(data,start,lut,escape_bits,streams,x,out+row*per_group,stride,lane);
     return;
   }
   float a[Batch][kStreams]{};
@@ -185,7 +199,7 @@ __global__ __launch_bounds__(kNemoThreads) void HuffmanGemv(const uint32_t* word
   }
 }
 
-// For 3072-column projections. Copy the three arrays from Pack once.
+// Each index row describes 3072 values, or 1, 2 or 4 logical rows.
 // All pointers are device addresses. Row starts count words, not bytes.
 struct View {
   const uint32_t* words;
@@ -196,32 +210,64 @@ struct View {
   unsigned escape_bits;
 };
 
-// Expand only the output rows needed by the next WMMA launch. Row
-// offsets are absolute, so the word payload stays at its original base.
+// Expand whole 3072-value groups. Offsets are absolute, so the word
+// payload stays at its original base, even for a subrange.
 inline hipError_t ExpandRows(View view,unsigned first,unsigned count,uint16_t* dst,hipStream_t stream) {
-  if (!count || first>=view.rows || count>view.rows-first) return hipErrorInvalidValue;
+  if (!count || first>=view.rows || count>view.rows-first || view.rows>kMaxRows ||
+      !view.words || !view.index || !view.table || !dst) return hipErrorInvalidValue;
   const unsigned blocks=(count+kWaves-1)/kWaves;
   HuffmanGemv<kCols,1,uint16_t><<<blocks,kNemoThreads,0,stream>>>(view.words,view.word_count*4,view.index+first,
       reinterpret_cast<const crucible::U32x4*>(view.table),view.escape_bits,nullptr,dst,count);
   return hipGetLastError();
 }
 
-template<unsigned R>
+template<unsigned R, unsigned K>
 inline void Launch(View view,const float* x,float* y,hipStream_t stream) {
   const unsigned blocks=(view.rows+kWaves-1)/kWaves;
-  HuffmanGemv<kCols,R><<<blocks,kNemoThreads,0,stream>>>(view.words,view.word_count*4,view.index,
+  constexpr unsigned groups=R==8 ? 2 : 1;
+  HuffmanGemv<K,R/groups><<<dim3(blocks,groups),kNemoThreads,0,stream>>>(view.words,view.word_count*4,view.index,
       reinterpret_cast<const crucible::U32x4*>(view.table),view.escape_bits,x,y,view.rows);
 }
 
-// FP32 x[R,3072] and y[R,view.rows]. Every decoded pair feeds all R vectors.
+// FP32 x[R,K] and y[R,view.rows*3072/K]. Like DenseDecode, use two
+// groups of four for R=8 to limit live accumulators per lane.
+template<unsigned K=kCols>
 inline hipError_t Project(View view,const float* x,float* y,int rows,hipStream_t stream) {
+  if (!view.rows || view.rows>kMaxRows || !view.words || !view.index || !view.table || !x || !y)
+    return hipErrorInvalidValue;
+  if (rows>4 && rows<8) {
+    Launch<4,K>(view,x,y,stream);
+    const auto status=hipGetLastError();
+    if (status!=hipSuccess) return status;
+    rows-=4;
+    x+=4*K;
+    y+=4*view.rows*(kCols/K);
+  }
   switch (rows) {
-    case 1: Launch<1>(view,x,y,stream); break;
-    case 2: Launch<2>(view,x,y,stream); break;
-    case 3: Launch<3>(view,x,y,stream); break;
-    case 4: Launch<4>(view,x,y,stream); break;
+    case 1: Launch<1,K>(view,x,y,stream); break;
+    case 2: Launch<2,K>(view,x,y,stream); break;
+    case 3: Launch<3,K>(view,x,y,stream); break;
+    case 4: Launch<4,K>(view,x,y,stream); break;
+    case 8: Launch<8,K>(view,x,y,stream); break;
     default: return hipErrorInvalidValue;
   }
   return hipGetLastError();
+}
+
+// Expansion restores the original row-major matrix. Exact prefill must use
+// DenseDecode, not the WMMA panel, even when the batch is tile-aligned.
+inline hipError_t ProjectExact(View view,const float* x,float* y,int rows,int n,int k,
+                               uint16_t* scratch,size_t capacity,hipStream_t stream) {
+  if (!x || !y || !linear::DenseShape(rows,n,k,n) || (k!=kCols && k!=1536 && k!=768) ||
+      size_t(n)*k!=size_t(view.rows)*kCols) return hipErrorInvalidValue;
+  if (rows<=8) {
+    if (k==768) return Project<768>(view,x,y,rows,stream);
+    if (k==1536) return Project<1536>(view,x,y,rows,stream);
+    return Project(view,x,y,rows,stream);
+  }
+  if (!scratch || capacity<size_t(n)*k) return hipErrorInvalidValue;
+  const auto status=ExpandRows(view,0,view.rows,scratch,stream);
+  if (status!=hipSuccess) return status;
+  return DenseDecode(scratch,x,y,rows,n,k,n,stream);
 }
 }  // namespace crucible::nemochonk::kernels::huffman

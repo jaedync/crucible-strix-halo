@@ -1,5 +1,6 @@
 #include "../../engine/model/nemochonk/weights.h"
 #include "../../engine/model/nemochonk/kernels/expert_scales.h"
+#include "../../engine/model/nemochonk/kernels/huffman.h"
 #include <cassert>
 #include <functional>
 #include <iostream>
@@ -255,6 +256,38 @@ void DraftOverlayFixture(const Layout& schema) {
   }
 }
 
+// Charge every Huffman group as native, including the read pad, row
+// headers and table. MXFP8 savings must cover even this worst case.
+static void ExactPlan(const Layout& schema) {
+  namespace h = crucible::nemochonk::kernels::huffman;
+  uint64_t resident = kResident + kGdp*(3072+9216+4608)*4*sizeof(uint16_t);  // stacked filters
+  uint64_t target = 0, draft = 0;
+  int matrices = 0;
+  for (const auto& [name,t] : schema) {
+    if (!t.resident) continue;
+    if (t.dtype!="BF16" || t.shape.size()!=2 || !name.ends_with(".weight")) continue;
+    const auto key = name.substr(0,name.size()-7);
+    const auto scale = schema.find(key+".qscale_weight");
+    if (scale!=schema.end()) {
+      resident -= Aligned(t.Bytes()) + Aligned(scale->second.Bytes());
+      resident += Aligned(t.Bytes()/2*33/32);
+      continue;
+    }
+    const bool project = LosslessProjection(key,t.shape[1]);
+    assert(project == (key!="tok_embeddings" && !key.ends_with("_conv1d")));
+    if (!project) continue;
+    const auto groups = t.Bytes()/(2*h::kCols);
+    assert(groups && groups<=h::kMaxRows && groups*2*h::kCols==t.Bytes());
+    assert(key=="output" || groups<=9216);
+    resident += Aligned(t.Bytes()+16)-Aligned(t.Bytes()) + Aligned(groups*sizeof(h::Row)) + sizeof(h::Packed::table);
+    ++matrices;
+    if (key.starts_with("mtp_layers.")) draft += t.Bytes();
+    if (key.starts_with("layers.") && (t.shape[1]!=kWidth || t.shape[0]<1536)) target += t.Bytes();
+  }
+  assert(matrices==330 && target==679673856 && draft==13393920);
+  assert(resident<=kResident);
+}
+
 int main(int argc, char** argv) {
   StreamFixture();
   ScalePacking<false>();
@@ -287,6 +320,7 @@ int main(int argc, char** argv) {
   float invalid = .7f;
   rejects([&] { CheckScales("wk.qscale_weight", reinterpret_cast<uint8_t*>(&invalid), 4); });
   const auto schema = Schema();
+  ExactPlan(schema);
   assert(schema.size() == 60861);
   // BF16 ignores the trunk scale payload, not the MXFP4 expert scales or header checks.
   const auto raw = Schema(false, true);
