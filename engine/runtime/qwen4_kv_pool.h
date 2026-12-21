@@ -247,6 +247,10 @@ class QsaUnifiedKvController {
       res.error = "invalid slot or empty prompt";
       return res;
     }
+    if (slots_[size_t(slot)].active) {
+      res.error = "KV slot already active";
+      return res;
+    }
     DrainSpillCompletions();
 
     StateTenant pool_tenant = effective_tenant;
@@ -266,24 +270,25 @@ class QsaUnifiedKvController {
       return res;
     }
 
-    const auto counts_pre = kv_pool_->Counts();
-    if (cache_control == "auto" && spill_store_ &&
-        (counts_pre.free_pages > 0 || counts_pre.cold_cached_pages > 0 || kv_pool_->CanExpandSegment())) {
-      ReloadSpilledPrefixPages(pool_tenant, prompt_tokens, images, max_safe_match_tokens);
-    }
-
     size_t matched_tokens = 0;
     uint64_t best_ckpt_id = 0;
-    if (cache_control == "auto") {
-      matched_tokens = FindPrefixCheckpointMatch(pool_tenant, prompt_tokens, images, max_safe_match_tokens, best_ckpt_id);
-    }
-
-    PrefixPlan plan = kv_pool_->PlanPrefix(pool_tenant, prompt_tokens, images, matched_tokens);
+    const auto plan_open = [&] {
+      if (cache_control == "auto") {
+        const auto counts = kv_pool_->Counts();
+        if (spill_store_ && (counts.free_pages || counts.cold_cached_pages || kv_pool_->CanExpandSegment()))
+          ReloadSpilledPrefixPages(pool_tenant, prompt_tokens, images, max_safe_match_tokens);
+        matched_tokens = FindPrefixCheckpointMatch(pool_tenant, prompt_tokens, images, max_safe_match_tokens, best_ckpt_id);
+      }
+      return kv_pool_->PlanPrefix(pool_tenant, prompt_tokens, images, matched_tokens);
+    };
+    PrefixPlan plan = plan_open();
     NotePoolBytes();
     if (!kv_pool_->CanAdmitPlan(plan) || NeedsLowWaterExpand(plan.new_pages_needed, plan.cold_matched_pages)) {
       EnsurePagesOrExpand(plan.new_pages_needed, plan.cold_matched_pages);
       plan = kv_pool_->PlanPrefix(pool_tenant, prompt_tokens, images, matched_tokens);
     }
+    if (spill_store_ && WaitForAdmissionSpills(*kv_pool_, *spill_store_, plan, [this] { DrainSpillCompletions(); }))
+      plan = plan_open();
     if (!kv_pool_->CanAdmitPlan(plan)) {
       res.busy = true;
       res.error = "kv_pool_busy: unified KV pool active pages full";
@@ -460,9 +465,9 @@ class QsaUnifiedKvController {
     }
 
     const int overflow_rows = QsaOverflowRowsToPromote(prev_tokens, committed_tokens.size());
-    const bool can_canon = (entry.cache_control == "auto");
+    // Overflow rows must reach a private page before deduplication can replace it with a shared page.
     const auto try_append = [&]() {
-      const auto res = kv_pool_->AppendTokens(entry.pool_seq_id, committed_tokens, NowClock(), can_canon);
+      const auto res = kv_pool_->AppendTokens(entry.pool_seq_id, committed_tokens, NowClock(), /*canonicalize_completed=*/false);
       ReclaimEvictedCheckpoints();
       return res;
     };
@@ -491,7 +496,9 @@ class QsaUnifiedKvController {
     entry.token_count += committed_tokens.size();
     entry.written_tokens = entry.token_count;
     entry.generated_tokens += committed_tokens.size();
-    slab_.BindSlotPages(slot, pages_after, /*attach_overflow=*/true);
+    if (entry.cache_control == "auto" && prev_tokens / kKvPageTokens != entry.token_count / kKvPageTokens)
+      kv_pool_->CanonicalizeCompletedBlocks(entry.pool_seq_id, entry.token_count / kKvPageTokens);
+    slab_.BindSlotPages(slot, PageSpan(entry.pool_seq_id), /*attach_overflow=*/true);
     TouchHighUsageIfNeeded();
     return out;
   }

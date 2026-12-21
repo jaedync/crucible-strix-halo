@@ -308,13 +308,14 @@ class BatchConversationCache {
     Try(hist.size());
     if (policy.spec != 0 || policy.mtp_prefix != 0 || policy.prefill_rows < 1 || hist.empty()) return Refuse("policy");
     if (!bytes || bytes > cache_.Budget()) return Refuse("budget");
+    if (HasSharedKey(hist, policy)) return Refuse("protected");
     const uint64_t parent = Parent(hist, policy);  // before eviction can remove it
     const uint64_t lineage = LineageFor(hist, policy);  // the miss ledger, also before eviction
     const bool proven = ExtendsProven(hist, policy);  // also before eviction
     auto replaced = trusted ? Supersede(hist, policy, [](const Entry& entry) {
       return entry.retention == CacheRetention::Session;
     }) : Supersession{};
-    if (!Admit(bytes, available, resident, !trusted, share, &replaced.fallback))
+    if (!Admit(bytes, available, CacheRetention::Session, resident, !trusted, share, &replaced.fallback))
       return Unmark(replaced.marked, refusal_);
     try {
       auto lease = std::make_shared<MemoryLease>(ledger_, bytes);
@@ -346,8 +347,9 @@ class BatchConversationCache {
         !frontier.position || frontier.position > ids.size() || frontier.position % size_t(policy.prefill_rows))
       return Refuse("policy");
     if (!bytes || bytes > cache_.Budget()) return Refuse("budget");
+    if (frontier.retention == CacheRetention::Session && HasSharedKey(ids.first(frontier.position), policy))
+      return Refuse("protected");
     // Older Session frontiers that this one extends leave first.
-    // Shared frontiers stay in plain LRU: other sessions can still restore them.
     // A tail is never superseded by a prompt frontier: replay makes it the most valuable entry (G15).
     // A speculative frontier (past the boundary) is a speculative tail: a retry of this prompt, or a next turn that
     // drops the reasoning, cannot use it. It marks nothing until a hit confirms it.
@@ -358,7 +360,7 @@ class BatchConversationCache {
     // Admit counts older superseded points first and defers the deepest when host memory allows.
     const bool proven = proven_before || ExtendsProven(ids.first(frontier.position), policy);
     const uint64_t lineage = LineageFor(ids.first(frontier.position), policy);  // the miss ledger, before eviction
-    if (!Admit(bytes, available, false, frontier.speculative, share, &replaced.fallback))
+    if (!Admit(bytes, available, frontier.retention, false, frontier.speculative, share, &replaced.fallback))
       return Unmark(replaced.marked, refusal_);
     try {
       auto lease = std::make_shared<MemoryLease>(ledger_, bytes);
@@ -450,7 +452,7 @@ class BatchConversationCache {
   }
   size_t Bytes() const { return cache_.Bytes(); }
   size_t Budget() const { return cache_.Budget(); }
-  // An earlier change: a disk read for a waiting turn uses host memory inside this budget. `outside` gives the bytes of
+  // Staged disk reads count against subsequent saves, including temporary restores. `outside` gives the bytes of
   // the reads (StateDisk::StagedBytes); every save then makes room for them. MakeRoom evicts for a new read of `bytes`
   // as for the save of a client prompt's state (Admit: victims go to the spill hook); false with LastRefusal
   // "protected" or "host" when it cannot. A live resume point (kKept) leaves only when `read_ahead(key)` allows it (the
@@ -469,9 +471,24 @@ class BatchConversationCache {
   // `keep_free`: the host memory that the eviction keeps free when it is more than the host reserve (the read's last
   // guard, kStageKeepFree), so the entries that leave are the ones that the guard needs.
   bool MakeRoom(size_t bytes, uint64_t available, ReadAhead read_ahead = {}, ReadAheadEvicted evicted = {},
-                uint64_t keep_free = 0) {
-    if (!bytes || bytes > cache_.Budget()) {
+                uint64_t keep_free = 0, CacheRetention incoming = CacheRetention::Session) {
+    if (!bytes) {
       refusal_ = "budget";
+      return false;
+    }
+    // Slot checkpoints and shared prefixes can leave less than one disk state of room.
+    // Lookup consumes a staged snapshot without inserting it. ReadRoom still checks the
+    // staging cap, outstanding allocations and free memory before the reader starts.
+    size_t room = cache_.Budget();
+    if (incoming == CacheRetention::Session) {
+      cache_.ForEach([&](const Item& item) {
+        if (item.snapshot->retention == CacheRetention::Shared) room -= item.bytes;
+      });
+    }
+    if (bytes > room) {
+      const uint64_t reserve = std::max(HostReserve(), keep_free);
+      if (available >= reserve && bytes <= available - reserve) return true;
+      refusal_ = "host";
       return false;
     }
     read_ahead_ = std::move(read_ahead);
@@ -482,7 +499,7 @@ class BatchConversationCache {
       BatchConversationCache& cache;
       ~Reset() { cache.read_ahead_ = {}, cache.read_ahead_evicted_ = {}, cache.keep_free_ = 0, cache.reading_ = false; }
     } reset{*this};
-    if (!Admit(bytes, available)) return false;
+    if (!Admit(bytes, available, incoming)) return false;
     if (!read_ahead_kept_) return true;
     refusal_ = "spill";
     return false;
@@ -935,6 +952,15 @@ class BatchConversationCache {
     return proven;
   }
   bool Refuse(const char* reason) { last_.refused = reason; refusal_ = reason; return false; }
+  // Insert replaces exact keys even when no eviction is necessary. A session must not
+  // turn a shared prompt into a private frontier or a generated tail at the same key.
+  bool HasSharedKey(std::span<const int> key, const ConversationPolicy& policy) const {
+    bool found = false;
+    cache_.ForEachState(policy, [&](const Item& item) {
+      if (item.snapshot->retention == CacheRetention::Shared && std::ranges::equal(item.ids, key)) found = true;
+    });
+    return found;
+  }
   // Identify the deepest point to keep while its successor is captured.
   template<class Accept>
   Supersession Supersede(std::span<const int> ids, const ConversationPolicy& policy, Accept accept) {
@@ -1211,8 +1237,9 @@ class BatchConversationCache {
   // room for is refused as "protected". A copy of a slot's state takes only superseded entries ("resident"). A
   // speculative tail never takes a waiting session's resume point: with more sessions than slots, that state is the
   // next turn of a session that has no slot (tests/slot_copy_soak_test.cpp).
-  bool Admit(size_t bytes, uint64_t available, bool resident = false, bool speculative = false,
-             const SharedSave& share = {}, DeferredEviction* deferred = nullptr) {
+  bool Admit(size_t bytes, uint64_t available, CacheRetention incoming,
+             bool resident = false, bool speculative = false, const SharedSave& share = {},
+             DeferredEviction* deferred = nullptr) {
     std::lock_guard lock(index_mutex_);
     const uint64_t reserve = std::max<uint64_t>(HostReserve(), keep_free_);
     const size_t host_bytes = share.host_bytes && share.host_bytes < bytes ? share.host_bytes : bytes;
@@ -1244,6 +1271,9 @@ class BatchConversationCache {
     if (cache_.ReserveHost(bytes, host_bytes, available, reserve, [&](const Item& item) {
           const int tier = plan.at(&item);
           if (Held(item) || PdLeased(item)) return int(kKept);
+          // A first turn can save its shared prefix before any other branch exists.
+          if (incoming == CacheRetention::Session && item.snapshot->retention == CacheRetention::Shared)
+            return int(kKept);
           // A speculative save never takes a client prompt's state that waits for its session's next turn, nor the
           // Shared floor (load-miss: the tail of short-1 turn 1 took the system prefix, then left itself).
           if ((resident && tier > kSuperseded) ||

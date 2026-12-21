@@ -545,20 +545,23 @@ class NemoSession final : public ffi::SessionBackend {
       if (admission_->QueueSize() > 0 || kv_pool_->ActiveSequenceCount() >= kv_pool_->MaxActiveSequences()) {
         throw ffi::Failure(CRUCIBLE_E_REFUSED, "kv_pool_busy: unified KV pool active pages full");
       }
-      const auto counts_pre = kv_pool_->Counts();
-      if (eff.cache_control == "auto" && spill_store_ &&
-          (counts_pre.free_pages > 0 || counts_pre.cold_cached_pages > 0 || kv_pool_->CanExpandSegment())) {
-        ReloadSpilledPrefixPages(pool_tenant, eff.ids, img_spans, imgs);
-      }
-      if (eff.cache_control == "auto") {
-        paged_match = FindPagedMatch(pool_tenant, eff.ids, imgs, img_spans, best_off, best_full_cid);
-      }
-      PrefixPlan plan = kv_pool_->PlanPrefix(pool_tenant, r.ids, img_spans, paged_match);
+      const auto plan_open = [&] {
+        if (eff.cache_control == "auto") {
+          const auto counts = kv_pool_->Counts();
+          if (spill_store_ && (counts.free_pages || counts.cold_cached_pages || kv_pool_->CanExpandSegment()))
+            ReloadSpilledPrefixPages(pool_tenant, eff.ids, img_spans, imgs);
+          paged_match = FindPagedMatch(pool_tenant, eff.ids, imgs, img_spans, best_off, best_full_cid);
+        }
+        return kv_pool_->PlanPrefix(pool_tenant, r.ids, img_spans, paged_match);
+      };
+      PrefixPlan plan = plan_open();
       NotePoolBytes();
       if (!kv_pool_->CanAdmitPlan(plan) || NeedsLowWaterExpand(plan.new_pages_needed, plan.cold_matched_pages)) {
         EnsurePagesOrExpand(plan.new_pages_needed, plan.cold_matched_pages);
         plan = kv_pool_->PlanPrefix(pool_tenant, r.ids, img_spans, paged_match);
       }
+      if (spill_store_ && WaitForAdmissionSpills(*kv_pool_, *spill_store_, plan, [this] { DrainSpillCompletions(); }))
+        plan = plan_open();
       if (!kv_pool_->CanAdmitPlan(plan)) {
         throw ffi::Failure(CRUCIBLE_E_REFUSED, "kv_pool_busy: unified KV pool active pages full");
       }

@@ -741,7 +741,7 @@ class BatchPrefixCache {
     const auto key = Key(r, r.ids);
     return disk_->Peek(Query(r, key));
   }
-  // An earlier change: a read state is host memory inside the cache budget. Before a new read the host cache evicts for it
+  // A read larger than its usable entry budget uses temporary staging only. For smaller reads the host cache evicts
   // as for a client prompt's save; a live resume point leaves when the read queue lets it go
   // (BatchReadQueue::MayTakeFor: not the reader's own prefix; a point of a session in a slot only if the disk can hold
   // it, StateDisk::MinTokens). Victims go to disk, and a victim that the disk refuses stays. Then the read room (StageRoom) keeps MemAvailable at
@@ -783,7 +783,9 @@ class BatchPrefixCache {
       // The eviction plans with the bytes that the disk writer will free (so a poll during the wait evicts no more)
       // and keeps kStageKeepFree; the guard then uses only memory that is free now (ReadRoom).
       auto& disk = disk_->Disk();
-      if (!cache_.MakeRoom(meta.payload, HostAvailable() + disk.QueuedBytes(), behind, taken, crucible::kStageKeepFree)) {
+      const auto retention = meta.shared ? crucible::CacheRetention::Shared : crucible::CacheRetention::Session;
+      if (!cache_.MakeRoom(meta.payload, HostAvailable() + disk.QueuedBytes(), behind, taken, crucible::kStageKeepFree,
+                           retention)) {
         const std::string_view refused = cache_.LastRefusal();
         if (refused == "spill") return crucible::StageAdmit{0, SpillRefusal(disk_->LastSpill())};
         return crucible::StageAdmit{0, refused == "host" ? "room" : cache_.LastRefusal()};
@@ -1171,9 +1173,15 @@ class BatchPrefixCache {
         if (!base.snapshot || base.rows <= cursor) bases_.Hold(slot, snapshot);
         return snapshot;
       };
-      const bool saved = cache_.Capture(Key(r, r.ids), Policy(r.tenant), frontier, bytes, HostAvailable(), save,
-                                        r.ids, Share(sequence, state, bytes, base));
-      if (!saved) cache_.NoteRefused(std::span<const int>(r.ids.data(), frontier.position), Policy(r.tenant));
+      const auto key = Key(r, r.ids);
+      const auto share = Share(sequence, state, bytes, base);
+      const bool saved = cache_.Capture(key, Policy(r.tenant), frontier, bytes, HostAvailable(), save, r.ids, share);
+      if (!saved) {
+        const auto prefix = std::span<const int>(key).first(cursor);
+        cache_.NoteRefused(prefix, Policy(r.tenant));
+        if (frontier.retention == crucible::CacheRetention::Session && !frontier.speculative)
+          Direct(slot, prefix, Policy(r.tenant), cursor, false, bytes, share, save);
+      }
       // Eviction trace for the retention policy check.
       std::fprintf(stderr, "cache_capture tokens=%zu class=%s saved=%d evicted=%zu superseded_evicted=%zu cache_bytes=%zu\n",
                    cursor, frontier.retention == crucible::CacheRetention::Shared ? "shared" : "session", int(saved),

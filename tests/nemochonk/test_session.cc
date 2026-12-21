@@ -2454,6 +2454,40 @@ static void CheckDecodeGridCapture() {
 }
 
 // With no spare pages under pressure, a later open must consider expansion before skipping disk.
+// A busy open blocks retries until a different request finishes. A spill can free
+// the last page while that request is still decoding.
+static void CheckOpenDuringSpill() {
+  namespace fs = std::filesystem;
+  const auto dir = fs::temp_directory_path() / ("nemo-open-spill-" + std::to_string(::getpid()));
+  {
+    HotPathPagedMock model;
+    NemoPagedOptions opts;
+    opts.kv_pool_pages = 2;
+    opts.state_dir = dir.string();
+    opts.state_disk_write_delay_ms = 250;
+    NemoSession session(model, 1024, false, 0, false, 2, {}, opts);
+    session.SetNvmeTempOverrideForTest(45.0);
+    OpenRequest request;
+    request.max_tokens = 4;
+    request.default_stop = false;
+    for (int id : {1, 2}) {
+      request.ids.assign(64, 20 + id);
+      session.Open(id, request);
+      session.PrefillBatch({uint64_t(id)});
+    }
+    session.Close(2);
+    const auto& pool = *session.PagePool();
+    assert(pool.Counts().spilling_pages == 1 && pool.ActiveSequenceCount() == 1);
+    request.ids.assign(64, 23);
+    assert(session.Open(3, request).front().kind == CRUCIBLE_EVENT_OPENED);
+    assert(pool.ActiveSequenceCount() == 2 && !pool.Counts().spilling_pages);
+    session.Close(3);
+    session.Close(1);
+    pool.CheckInvariants();
+  }
+  fs::remove_all(dir);
+}
+
 static void CheckFullPoolReload() {
   namespace fs = std::filesystem;
   const auto dir = fs::temp_directory_path() / ("nemo-expand-reload-" + std::to_string(::getpid()));
@@ -2500,6 +2534,7 @@ int main() {
   CheckRandomRouteTurns();
   CheckRandomPagedRouteTurns();
   CheckRoutedFifo();
+  CheckOpenDuringSpill();
   CheckFullPoolReload();
   CheckGridAtChunkEnd(0);
   CheckGridAtChunkEnd(200);

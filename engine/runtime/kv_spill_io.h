@@ -770,6 +770,13 @@ class KvPageSpillStore {
     return out;
   }
 
+  // Admission can resume as soon as enough page writes finish, before the queue empties.
+  bool WaitForCompletion(std::chrono::steady_clock::time_point deadline) {
+    std::unique_lock<std::mutex> lock(mu_);
+    done_cv_.wait_until(lock, deadline, [this] { return !completed_.empty() || (queue_.empty() && !writing_); });
+    return !completed_.empty();
+  }
+
   // Waits until all queued async writes finish (used on clean shutdown and deterministic tests).
   void Flush() {
     std::unique_lock<std::mutex> lock(mu_);

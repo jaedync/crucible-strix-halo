@@ -264,6 +264,10 @@ class Glm5NextPagedKvManager {
                                        const std::vector<crucible::glm5next::Glm5NextImageInput>& imgs,
                                        uint32_t max_new_tokens, std::string_view cache_control, bool allow_hit) {
     Glm5NextPagedOpenResult out;
+    if (slot_idx < 0 || size_t(slot_idx) >= slot_seq_map_.size() || slot_seq_map_[size_t(slot_idx)] || !seq_id) {
+      out.error = "invalid or occupied KV slot or invalid sequence ID";
+      return out;
+    }
     DrainSpillCompletions();
     const bool bypass = (cache_control == "bypass");
     const bool refresh = (cache_control == "refresh");
@@ -364,7 +368,7 @@ class Glm5NextPagedKvManager {
       }
     } rollback_guard{this, slot_idx, seq_id, &committed};
 
-    if (size_t(slot_idx) < slot_seq_map_.size()) slot_seq_map_[size_t(slot_idx)] = seq_id;
+    slot_seq_map_[size_t(slot_idx)] = seq_id;
     storage_.BindSlotPages(slot_idx, PageSpan(seq_id));
     if (matched > 0) {
       if (best_off != off_grid_ckpts_.end()) {
@@ -681,7 +685,8 @@ class Glm5NextPagedKvManager {
     }
 
     auto try_append = [&]() {
-      const auto gr = kv_pool_->AppendTokens(seq_id, committed, NowClock(), can_canonicalize);
+      // Copy overflow rows before a completed page can alias another sequence's page.
+      const auto gr = kv_pool_->AppendTokens(seq_id, committed, NowClock(), /*canonicalize_completed=*/false);
       ReclaimEvictedKdaCheckpoints();
       return gr;
     };
@@ -734,6 +739,8 @@ class Glm5NextPagedKvManager {
         storage_.CopyOverflowToPage(slot_idx, next.page_ids[prev_pages], overflow_rows, opts_.mtp_enabled);
       }
     }
+    if (can_canonicalize && prev.token_count / int(kKvPageTokens) != next.token_count / int(kKvPageTokens))
+      kv_pool_->CanonicalizeCompletedBlocks(seq_id, size_t(next.token_count) / kKvPageTokens);
     storage_.BindSlotPages(slot_idx, PageSpan(seq_id));
     return CommitOutcome::Ok;
   }
@@ -746,12 +753,7 @@ class Glm5NextPagedKvManager {
     }
     seq_admit_order_.erase(seq_id);
     seq_written_tokens_.erase(seq_id);
-    if (slot_idx >= 0) {
-      if (size_t(slot_idx) < slot_seq_map_.size() && slot_seq_map_[size_t(slot_idx)] == seq_id) {
-        slot_seq_map_[size_t(slot_idx)] = 0;
-      }
-      storage_.BindSlotPages(slot_idx, {});
-    }
+    UnbindSlot(slot_idx, seq_id);
   }
 
   void ReleaseSequence(int slot_idx, uint64_t seq_id, bool keep_in_cache) {
@@ -768,12 +770,7 @@ class Glm5NextPagedKvManager {
     }
     seq_admit_order_.erase(seq_id);
     seq_written_tokens_.erase(seq_id);
-    if (slot_idx >= 0) {
-      if (size_t(slot_idx) < slot_seq_map_.size() && slot_seq_map_[size_t(slot_idx)] == seq_id) {
-        slot_seq_map_[size_t(slot_idx)] = 0;
-      }
-      storage_.BindSlotPages(slot_idx, {});
-    }
+    UnbindSlot(slot_idx, seq_id);
     MaybeContractSegments();
   }
 
@@ -1102,6 +1099,13 @@ class Glm5NextPagedKvManager {
 
   static bool PrefixMatches(std::span<const int> prefix, std::span<const int> ids) {
     return prefix.size() <= ids.size() && std::equal(prefix.begin(), prefix.end(), ids.begin());
+  }
+
+  void UnbindSlot(int slot_idx, uint64_t seq_id) {
+    // A late close of a paused sequence must not unbind the next owner of this slot.
+    if (slot_idx < 0 || size_t(slot_idx) >= slot_seq_map_.size() || slot_seq_map_[size_t(slot_idx)] != seq_id) return;
+    slot_seq_map_[size_t(slot_idx)] = 0;
+    storage_.BindSlotPages(slot_idx, {});
   }
 
   int FindSlotForSeq(uint64_t seq_id) const noexcept {

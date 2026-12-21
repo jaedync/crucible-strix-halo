@@ -361,6 +361,10 @@ class Dsv41PagedKvManager {
                                     std::span<const dsv::Dsv41ImageInput> imgs, bool need_mtp,
                                     std::string_view cache_control, bool allow_hit) {
     Dsv41PagedOpenResult out;
+    if (slot_idx < 0 || size_t(slot_idx) >= slot_seq_map_.size() || slot_seq_map_[size_t(slot_idx)] || !seq_id) {
+      out.error = "invalid or occupied KV slot or invalid sequence ID";
+      return out;
+    }
     RefreshCachedClock();
     DrainSpillCompletions();
     const bool bypass = (cache_control == "bypass");
@@ -454,7 +458,7 @@ class Dsv41PagedKvManager {
       }
     } rollback_guard{this, slot_idx, seq_id, &committed};
 
-    if (slot_idx >= 0 && size_t(slot_idx) < slot_seq_map_.size()) slot_seq_map_[size_t(slot_idx)] = seq_id;
+    slot_seq_map_[size_t(slot_idx)] = seq_id;
     storage_.BindSlotPages(slot_idx, PageSpan(seq_id));
     bool mtp_valid = false;
     if (matched > 0) {
@@ -1127,10 +1131,9 @@ class Dsv41PagedKvManager {
   }
 
   void UnbindSlot(int slot_idx, uint64_t seq_id) {
-    if (slot_idx < 0) return;
-    if (size_t(slot_idx) < slot_seq_map_.size() && slot_seq_map_[size_t(slot_idx)] == seq_id) {
-      slot_seq_map_[size_t(slot_idx)] = 0;
-    }
+    // A late close of a paused sequence must not unbind the next owner of this slot.
+    if (slot_idx < 0 || size_t(slot_idx) >= slot_seq_map_.size() || slot_seq_map_[size_t(slot_idx)] != seq_id) return;
+    slot_seq_map_[size_t(slot_idx)] = 0;
     storage_.BindSlotPages(slot_idx, {});
   }
 

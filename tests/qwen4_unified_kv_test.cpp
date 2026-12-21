@@ -312,6 +312,31 @@ void TestDynamicExpandShrinkRelocationAndOomRollback() {
   std::printf("PASS TestDynamicExpandShrinkRelocationAndOomRollback\n");
 }
 
+void TestSlotReuseAndSharedOverflow() {
+  MockQsaKvSlab slab(64, 256, 2);
+  QsaKvPoolOptions opts;
+  opts.max_slots = 2;
+  opts.pages_per_segment = 8;
+  opts.min_segments = opts.max_segments = 1;
+  opts.page_payload_bytes = opts.page_budget_bytes = 64;
+  opts.recurrent_checkpoint_bytes = 256;
+  QsaUnifiedKvController ctrl(slab, opts);
+  const auto a = MakeTokens(1, 64), b = MakeTokens(100, 64);
+  for (int slot : {0, 1}) {
+    CHECK(ctrl.OpenRequest(slot + 1, slot, 1, kLocalTenant, a, {}, "auto").ok);
+    ctrl.CanonicalizeCompleted(slot, 64);
+    slab.StampOverflow(slot, slot ? 99 : 77);
+    CHECK(ctrl.CommitDecodeTokens(slot, b).outcome == QsaCommitOutcome::Ok);
+  }
+  const int32_t shared = ctrl.SlotPages(0)[1];
+  CHECK(ctrl.SlotPages(1)[1] == shared && slab.ReadPage(shared)[0] == 77);
+  ctrl.ReleaseSlot(1, 128, false);
+  CHECK(!ctrl.OpenRequest(3, 0, 2, kLocalTenant, b, {}, "auto").ok);
+  ctrl.ReleaseSlot(0, 128, false);
+  CHECK(ctrl.Pool().ActiveSequenceCount() == 0);
+  ctrl.Pool().CheckInvariants();
+}
+
 // 3. Content-addressed 64-token prefix sharing, GDN checkpoint restore, and tenant/ablation/image isolation.
 void TestPrefixSharingAndTenantIsolation() {
   constexpr size_t kPageBytes = 64 * 128;
@@ -1008,6 +1033,18 @@ void TestH1H2CommitDrainsSpillingPagesAndIdleShrinkSpillsGdp() {
     CHECK(cr.outcome == QsaCommitOutcome::Ok);
     CHECK(ctrl.Pool().Counts().spilling_pages == 0);
     ctrl.ReleaseSlot(0, 65, /*keep_in_cache=*/false);
+
+    // A new prompt also needs to reclaim a page that is still in the writer.
+    CHECK(ctrl.OpenRequest(3, 0, 3, kLocalTenant, MakeTokens(400, 64), {}, "auto").ok);
+    ctrl.ReleaseSlot(0, 64, true);
+    CHECK(ctrl.SpillColdPages(1) == 1);
+    CHECK(ctrl.OpenRequest(4, 0, 4, kLocalTenant, MakeTokens(500, 64), {}, "auto").ok);
+    CHECK(ctrl.Pool().Counts().spilling_pages == 1);
+    CHECK(ctrl.OpenRequest(5, 1, 5, kLocalTenant, MakeTokens(600, 64), {}, "auto").ok);
+    CHECK(ctrl.Pool().ActiveSequenceCount() == 2 && !ctrl.Pool().Counts().spilling_pages);
+    ctrl.ReleaseSlot(1, 0, false);
+    ctrl.ReleaseSlot(0, 0, false);
+    ctrl.Pool().CheckInvariants();
   }
 
   // H2: ExecuteShrinkTailSegment(allow_spill_cold=true) spills BOTH KV pages AND GDN checkpoints!
@@ -2149,6 +2186,7 @@ int main() {
   TestRetryMissingCheckpointAtShutdown();
   TestQwen4ExactByteMath();
   TestDynamicExpandShrinkRelocationAndOomRollback();
+  TestSlotReuseAndSharedOverflow();
   TestPrefixSharingAndTenantIsolation();
   TestThermalSafeSsdSpillAndReload();
   TestLifoPauseSingleSessionCeilingAndOverflowPromotion();

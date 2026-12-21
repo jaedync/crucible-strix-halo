@@ -852,6 +852,23 @@ static void TestIdleShrinkHighUsageThreshold() {
   CHECK(mgr.Pool().Counts().Conserved());
 }
 
+static void TestStaleReleaseKeepsNewBinding() {
+  const auto tiny = MakeTinyConfig();
+  FakePagedStorage storage(tiny, false, 8, 1, 1, 3);
+  auto opts = Opts(8, 1, 1, 1);
+  opts.max_slots = 2;
+  Dsv41PagedKvManager mgr(tiny, storage, opts);
+  CHECK(!mgr.OpenSequence(2, 3, 3, kLocalTenant, "", Seq(64, 31), kNoImages, false, "auto", true).admitted);
+  CHECK(mgr.OpenSequence(0, 1, 1, kLocalTenant, "", Seq(64, 11), kNoImages, false, "auto", true).admitted);
+  CHECK(!mgr.OpenSequence(0, 4, 4, kLocalTenant, "", Seq(64, 41), kNoImages, false, "auto", true).admitted);
+  mgr.PauseSequence(0, 1, false);
+  CHECK(mgr.OpenSequence(0, 2, 2, kLocalTenant, "", Seq(64, 23), kNoImages, false, "auto", true).admitted);
+  mgr.ReleaseSequence(0, 1, false);
+  CHECK(storage.bound_pages[0] == Pages(mgr, 2));
+  mgr.ReleaseSequence(0, 2, false);
+  mgr.Pool().CheckInvariants();
+}
+
 // Review M2: the forward pass writes decode rows before CommitDecodeTokens runs. A commit that completes a page
 // whose tokens equal a cached shared page must not copy those rows into the shared page (dedup before copy).
 static void TestCommitNeverWritesIntoSharedPage() {
@@ -2511,6 +2528,7 @@ int main() {
   TestPartialTailsAfterSpill();
   TestShutdownWriteThrough();
   TestSpillUpgradesDSparkWindow();
+  TestStaleReleaseKeepsNewBinding();
   TestExactFlashByteMath();
   TestTinyGeometryAndValidation();
   TestDynamicExpandOomRollbackAndShrinkRelocation();
