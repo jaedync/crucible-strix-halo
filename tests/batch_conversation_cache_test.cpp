@@ -880,8 +880,9 @@ static void SlotFrontiers() {
 // An earlier change moved the digest on purpose: the newest state of a recent conversation now leaves last
 // (kNewest). With that rank off, this trace gives the digest of train 23, ede7ee6b...69ce5, so the tenant key still
 // changes no decision.
-// Issue 165 changes the trace again: session saves keep shared entries, including on probation.
-static const std::string kLocalTrace23 = "865915323fad9ae2da31bf2a44a10ef14c96f0e1c32cbc91c772ad667896aa69";
+// Issue 165 changes the trace again: speculative saves and same-prefix session saves keep Shared entries as kKept,
+// while trusted unrelated session saves rank Shared entries behind evictable Session entries (kWaiting) so multi-session pressure can still spill them.
+static const std::string kLocalTrace23 = "2396b8a52c711e75f01d1489902732bfa20281978edcb860f609984492919e5a";
 static void LocalTenantUnchanged() {
   BatchConversationCache<Snapshot> cache(64 * 7, {}, 3, kDefaultHostReserve, true);
   cache.SetSlotFrontiers(true);
@@ -1304,25 +1305,40 @@ static void SharedPrefixProperty() {
       });
       return serials;
     };
+    const auto own_shared = [&](const std::vector<int>& key) {
+      std::set<uint64_t> serials;
+      cache.ForEachEntry([&](auto ids, const auto&, const auto& entry, bool) {
+        if (entry->retention == CacheRetention::Shared && ids.size() <= key.size() &&
+            std::equal(ids.begin(), ids.end(), key.begin()))
+          serials.insert(entry->serial);
+      });
+      return serials;
+    };
     const auto save = [&](const std::vector<int>& prompt, size_t prefix, size_t restored, const std::vector<int>& tail,
                           bool trusted) {
       for (const auto& f : BatchCacheFrontiers(prompt.size(), prompt.size() - 1, 8, prefix)) {
         if (f.position <= restored) continue;
-        const auto before = shared();
+        const auto own_before = own_shared(prompt);
+        const auto all_before = shared();
         const uint32_t s = ++serial;
         if (cache.Capture(prompt, policy, f, 64 + f.position * per_token, uint64_t(64) << 30,
                           [&] { return make(prompt, f.position, true, s); }))
           last[std::vector<int>(prompt.begin(), prompt.begin() + f.position)] = s;
-        if (f.retention == CacheRetention::Session) assert(before == shared());
+        if (f.retention == CacheRetention::Session) {
+          assert(own_before == own_shared(prompt));
+          if (f.speculative) assert(all_before == shared());
+        }
         assert(cache.Bytes() <= cache.Budget());
       }
-      const auto before = shared();
+      const auto own_before = own_shared(tail);
+      const auto all_before = shared();
       const uint32_t s = ++serial;
       if (cache.CaptureTail(tail, policy, 64 + tail.size() * per_token, uint64_t(64) << 30,
                             [&] { return make(tail, tail.size(), false, s); }, trusted, false, false, {}, {},
                             prompt.size()))
         last[tail] = s;
-      assert(before == shared() && cache.Bytes() <= cache.Budget());
+      assert(own_before == own_shared(tail) && cache.Bytes() <= cache.Budget());
+      if (!trusted) assert(all_before == shared());
     };
     std::vector<int> sys0(p1), sys1(p2);
     for (size_t i = 0; i < p1; ++i) sys0[i] = 10000000 + int(i);
@@ -1869,7 +1885,7 @@ int main() {
 
     // Unrelated Session save can evict another session's Shared frontier when no Session victim exists,
     // while a session never evicts its own Shared frontier (served_cache_soak_test regression).
-    BatchConversationCache<Snapshot> cross(100, ledger, 2, 0, false);
+    BatchConversationCache<Snapshot> cross(100, ledger, 1, 0, true);
     const auto other = Tokens(9000, 40);
     assert(cross.Capture(ids, policy, {16, CacheRetention::Shared}, 100, reserve + 4096, [&] { return snapshot(16); }));
     assert(!cross.Capture(ids, policy, {24, CacheRetention::Session}, 100, reserve + 4096, [&] { return snapshot(24); }));

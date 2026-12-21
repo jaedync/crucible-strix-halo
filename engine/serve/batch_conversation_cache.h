@@ -1276,9 +1276,10 @@ class BatchConversationCache {
           const int tier = plan.at(&item);
           if (Held(item) || PdLeased(item)) return int(kKept);
           // A Session save never evicts a Shared prefix that its own key extends (first-turn shared
-          // frontier before any peer branch exists), and a Session disk read keeps Shared prefixes intact.
+          // frontier before any peer branch exists), speculative saves never evict Shared prefixes,
+          // and a Session disk read keeps Shared prefixes intact.
           if (incoming == CacheRetention::Session && item.snapshot->retention == CacheRetention::Shared &&
-              (reading_ ||
+              (reading_ || speculative ||
                (incoming_policy && item.policy == *incoming_policy && item.ids.size() <= incoming_key.size() &&
                 std::equal(item.ids.begin(), item.ids.end(), incoming_key.begin()))))
             return int(kKept);
