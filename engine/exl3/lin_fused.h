@@ -5,35 +5,108 @@
 #include <stdexcept>
 
 namespace crucible::lin_fused {
-// Keep the short one-row grid at four waves. More rows share the input
-// transform across all eight column tiles and reuse each decoded pair.
-template<int R> inline constexpr int kWaves = R == 1 ? 4 : 8;
+// Four waves double the number of blocks on short projections. For large
+// batches, share one activation transform across all eight column tiles.
+template<int R> inline constexpr int kWaves = R <= 4 ? 4 : 8;
+template<int R> inline constexpr int kDepth = R <= 4 ? 4 : 2;
+template<int K> inline constexpr int kWords = kFrontTiles * TileDwords(K);
+constexpr int kVectorWords = 32 * sizeof(U32x4) / sizeof(uint32_t);
 
-template<int K, int R, class Store>
-__global__ void __launch_bounds__(32 * kWaves<R>) FrontDecode(LinJob j, Store store) {
-  constexpr int waves = kWaves<R>, parts = 8 / waves;
-  constexpr int pf = R == 1 ? 8 : R <= 4 ? 4 : 2;
-  extern __shared__ uint32_t xs[];
-  const int item = blockIdx.x / j.S, group = item / parts;
-  const GemvItem split{0, int(blockIdx.x % j.S), waves * item, waves};
-  LinGemvBody<K, R, 0, true, true, kCbMul1, waves, pf>(j, split, xs, true);
+// One wave owns four contiguous tiles. K3 and K3.5 use exactly 24 and 28
+// lanes. K5 adds one full wave of dwords after the 512-byte vector load.
+template<int K> struct Chunk {
+  static_assert(K == 3 || K == 35 || K == 4 || K == 5);
+  U32x4 lo;
+  uint32_t hi;
 
-  // The body ends with a block barrier. Reuse the activation buffer for
-  // election. Only the last block reads partials, in ascending split order.
+  __device__ __forceinline__ void Load(__amdgpu_buffer_rsrc_t rs, uint32_t offset, int lane) {
+    // Keep the step in an SGPR until use, but include it in the bounds-checked
+    // vector offset. Unused lanes read zero into padding, not the next column.
+    asm volatile("" : "+s"(offset));
+    const uint32_t vo = lane < kWords<K> / 4 ? offset + lane * 16 : UINT32_MAX - 15;
+    lo = LoadB128<kCacheSlcDlc>(rs, vo, 0);
+    if constexpr (K == 5)
+      hi = __builtin_amdgcn_raw_buffer_load_b32(rs, offset + 4 * (kVectorWords + lane), 0, kCacheSlcDlc);
+    __builtin_amdgcn_sched_barrier(0);
+  }
+
+  __device__ __forceinline__ void Stage(uint32_t* tile, int lane) const {
+    // Only this wave reads or overwrites the window, including ring wraparound.
+    __builtin_amdgcn_fence(__ATOMIC_ACQ_REL, "wavefront");
+    reinterpret_cast<U32x4*>(tile)[lane] = lo;
+    if constexpr (K == 5) tile[kVectorWords + lane] = hi;
+    __builtin_amdgcn_fence(__ATOMIC_ACQ_REL, "wavefront");
+  }
+};
+
+template<int R>
+__device__ __forceinline__ void Transform(const LinJob& j, int split, int blocks, int wave, int lane,
+                                           __half* xs) {
+  // Interleave the R rows of each 16-column fragment for ds_read2.
+  for (int i = wave; i < R * blocks; i += kWaves<R>) {
+    const int row = i / blocks, blk = i % blocks;
+    const int c = (split * blocks + blk) * 128 + 4 * lane;
+    float v[4];
+    LinInLane<false, true>(j.src + size_t(row) * j.lds + c, j.suh + c, v);
+    const int offset = ((blk * 8 + lane / 4) * R + row) * 16 + (lane % 4) * 4;
+#pragma unroll
+    for (int h = 0; h < 4; ++h) xs[offset + h] = __float2half(v[h] * kHadNorm);
+  }
+}
+
+template<int K, int R>
+__device__ __forceinline__ void Contract(const uint32_t* tile, const __half2* xs, int lane,
+                                         float (&acc)[R][2]) {
+  constexpr int T = TileDwords(K);
+  const LaneWindow<K> win(lane);
+#pragma unroll
+  for (int f = 0; f < kFrontTiles; ++f) {
+    const auto* t = tile + f * T;
+    __half2 p[4];
+    DecodeLane<K, kMulMode, kCbMul1>(t[win.d0], t[(win.d0 + 1) % T], t[(win.d0 + 2) % T], win.shift, p);
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+      const auto* x = xs + (f * R + r) * 8 + (lane & 3);
+      DualDot2(p, x[0], x[4], acc[r][0], acc[r][1]);
+      // Finish these dots before the scheduling barrier. Otherwise LLVM
+      // can keep four tiles of decoded pairs and activations live together.
+      asm volatile("" : "+v"(acc[r][0]), "+v"(acc[r][1]));
+    }
+    __builtin_amdgcn_sched_barrier(0);
+  }
+}
+
+template<int R, class Store>
+__device__ __forceinline__ void Finish(const LinJob& j, Store store, int split, int group, int b,
+                                       int wave, int lane, float (&acc)[R][2], uint32_t* last) {
+  constexpr int parts = kFrontCols / kWaves<R>;
+#pragma unroll
+  for (int r = 0; r < R; ++r) {
+    float* out = j.partial + (size_t(split) * R + r) * j.O + 16 * b + lane / 4;
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+      float v = acc[r][h];
+      v += __shfl_xor(v, 1);
+      v += __shfl_xor(v, 2);
+      if (!(lane & 3)) out[8 * h] = v;
+    }
+  }
+  // Release every producer's stores before election. The barrier also ends
+  // all reads of the activation buffer before wave zero reuses its first word.
   __threadfence();
   __syncthreads();
   if (threadIdx.x == 0) {
     unsigned* counter = j.done + group;
-    xs[0] = __hip_atomic_fetch_add(counter, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) ==
+    *last = __hip_atomic_fetch_add(counter, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) ==
             unsigned(parts * j.S - 1);
-    if (xs[0]) __hip_atomic_store(counter, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    if (*last) __hip_atomic_store(counter, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
   }
   __syncthreads();
-  const int row = threadIdx.x / 32;
-  if (xs[0] && row < R) {
-    // Invalidate L0/L1 on consumer waves 1..R-1 before reading cross-workgroup partials.
-    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
-    const int col = 128 * group + 4 * (threadIdx.x & 31);
+  if (!*last || wave >= R) return;
+  // Invalidate L0/L1 on every consumer wave before reading other blocks' partials.
+  __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+  const int col = 128 * group + 4 * lane;
+  for (int row = wave; row < R; row += kWaves<R>) {
     float sum[4] = {};
     for (int s = 0; s < j.S; ++s) {
       const float* p = j.partial + (size_t(s) * R + row) * size_t(j.O) + col;
@@ -42,12 +115,49 @@ __global__ void __launch_bounds__(32 * kWaves<R>) FrontDecode(LinJob j, Store st
     }
     float v[4];
     // Keep the five output WHT signs out of the weight loop's live registers.
-    int lane = threadIdx.x & 31;
     asm volatile("" : "+v"(lane));
     LinOutLaneAt(sum, j.svh + col, v, lane);
 #pragma unroll
     for (int c = 0; c < 4; ++c) store(row, col + c, v[c]);
   }
+}
+
+template<int K, int R, class Store>
+__global__ void __launch_bounds__(32 * kWaves<R>) FrontDecode(LinJob j, Store store) {
+  constexpr int waves = kWaves<R>, parts = kFrontCols / waves, depth = kDepth<R>;
+  constexpr uint32_t bytes = kWords<K> * sizeof(uint32_t);
+  constexpr int staged = std::max(kWords<K>, kVectorWords);
+  __shared__ __attribute__((aligned(16))) uint32_t weight[waves][staged];
+  extern __shared__ __attribute__((aligned(16))) uint32_t xs[];
+  const int lane = threadIdx.x & 31, wave = __builtin_amdgcn_readfirstlane(threadIdx.x >> 5);
+  // Flatten FrontTile's [split, group, column] order, with part varying fastest.
+  const int groups = j.O / 128, idx = blockIdx.x / parts;
+  const int split = idx / groups, group = idx % groups;
+  const int column = (blockIdx.x % parts) * waves + wave;
+  const int steps = j.I / j.S / (16 * kFrontTiles);
+  const uint32_t stride = j.S * groups * kFrontCols * bytes;
+  const auto* base = j.tiles + (size_t(idx) * kFrontCols + column) * kWords<K>;
+  const auto rs = StreamRsrc(base, (steps - 1) * stride + bytes);
+  Transform<R>(j, split, steps / 2, wave, lane, reinterpret_cast<__half*>(xs));
+  __syncthreads();
+  Chunk<K> ring[depth];
+#pragma unroll
+  for (int d = 0; d < depth; ++d) ring[d].Load(rs, d * stride, lane);
+  float acc[R][2] = {};
+#pragma unroll 1
+  for (int q = 0; q < steps; q += depth) {
+#pragma unroll
+    for (int d = 0; d < depth; ++d) {
+      // Each input WHT contributes two chunks. A short final pair needs
+      // zero-filled weight prefetches but must never read past xs.
+      if (d == 2 && q + d >= steps) break;
+      ring[d].Stage(weight[wave], lane);
+      ring[d].Load(rs, (q + d + depth) * stride, lane);
+      Contract<K>(weight[wave], reinterpret_cast<const __half2*>(xs) + (q + d) * kFrontTiles * R * 8,
+                  lane, acc);
+    }
+  }
+  Finish<R>(j, store, split, group, group * kFrontCols + column, wave, lane, acc, xs);
 }
 
 // Packed [I/16,R,16] input, without device job lists or allocations during capture.
@@ -96,6 +206,12 @@ inline void Launch(const LinJob& j, Store store, hipStream_t stream, bool prefil
     HIP_OK(hipGetLastError());
     FrontPrefill<K><<<dim3(j.O / 128, (j.R + 31) / 32), 256, 0, stream>>>(j, store);
   } else if (j.R == R) {
+    // Check the largest vector offset, including the speculative drain.
+    // Divide first so even very large I, O and S cannot overflow the check.
+    constexpr size_t bytes = kWords<K> * sizeof(uint32_t);
+    const int steps = j.I / j.S / (16 * kFrontTiles);
+    if (size_t(j.S) * (j.O / 128) > (UINT32_MAX - bytes) / ((steps - 1 + kDepth<R>) * kFrontCols * bytes))
+      throw std::invalid_argument("fused mul1 weight offset exceeds 32 bits");
     const size_t lds = R * (j.I / j.S) * sizeof(__half);
     const int blocks = j.S * (j.O / (16 * kWaves<R>));
     FrontDecode<K, R><<<blocks, 32 * kWaves<R>, lds, stream>>>(j, store);

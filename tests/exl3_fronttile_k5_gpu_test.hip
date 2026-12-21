@@ -81,7 +81,8 @@ static bool Check(int inputs, int splits, int rows) {
     if (!rep) {
       auto err = Compare(result, oracle);
       std::printf("K=%s R=%d I=%d S=%d rel_l2=%.4g\n", KName(K).c_str(), rows, inputs, splits, err.rel_l2);
-      if (!(err.rel_l2 < 2.5e-6)) return false;
+      // A one-ULP WHT difference can round opposite ways at an FP16 midpoint.
+      if (!(err.rel_l2 < 1.5e-5)) return false;
       first = result;
     } else if (std::memcmp(result.data(), first.data(), result.size() * sizeof(float))) return false;
     for (auto count : done.Get()) if (count) return false;
@@ -97,37 +98,42 @@ static bool CheckBatchInvariance(int inputs, int splits) {
   std::vector<uint32_t> raw(A * B * T), front(raw.size());
   for (auto& word : raw) word = rng();
   exl3_host::RepackTrellisToFront(reinterpret_cast<const uint8_t*>(raw.data()), inputs, outputs, K, splits, front.data());
-  auto src8 = Random(8 * inputs, 0.5f, 31);
+  constexpr int max_rows = 17;
+  auto src = Random(max_rows * inputs, 0.5f, 31);
   auto su = Half(Random(inputs, 0.5f, 32)), sv = Half(Random(outputs, 0.5f, 33));
   Buffer<uint32_t> w(front);
-  Buffer<__half> du(su), dv(sv), xh(8 * inputs);
-  Buffer<float> x(src8), partial(8 * splits * outputs), y(8 * outputs);
+  Buffer<__half> du(su), dv(sv), xh(max_rows * inputs);
+  Buffer<float> x(src), partial(8 * splits * outputs), y(max_rows * outputs);
   Buffer<unsigned> done(outputs / 128);
-  std::vector<float> row0_ref;
-  for (int rows = 1; rows <= 8; ++rows) {
-    partial.Nan();
-    y.Nan();
+  // Decode and WMMA have separate reference values. Compare every row with
+  // its own one-row launch, including rows assigned to a wave a second time.
+  for (bool prefill : {false, true}) {
+    const int limit = prefill ? max_rows : 8;
     LinJob j{w.p, du.p, dv.p, x.p, xh.p, partial.p, nullptr, nullptr, done.p, 0,
-             inputs, outputs, K, splits, rows, inputs, outputs, kEpiStore};
-    lin_fused::Apply(j, Store{y.p, outputs});
-    auto got = y.Get();
-    if (rows == 1) row0_ref.assign(got.begin(), got.begin() + outputs);
-    else if (std::memcmp(got.data(), row0_ref.data(), outputs * sizeof(float)) != 0) return false;
-  }
-  // Prefill path must stay bitwise row-invariant across 1..17 rows (prefix cache & FinishTail parity).
-  auto src17 = Random(17 * inputs, 0.5f, 41);
-  Buffer<float> x17(src17), y17(17 * outputs);
-  Buffer<__half> xh17(17 * inputs);
-  std::vector<float> prefill_ref;
-  for (int rows : {1, 3, 8, 9, 17}) {
-    xh17.Nan();
-    y17.Nan();
-    LinJob pj{w.p, du.p, dv.p, x17.p, xh17.p, nullptr, nullptr, nullptr, nullptr, 0,
-              inputs, outputs, K, splits, rows, inputs, outputs, kEpiStore};
-    lin_fused::Apply(pj, Store{y17.p, outputs}, nullptr, true);
-    auto got = y17.Get();
-    if (rows == 1) prefill_ref.assign(got.begin(), got.begin() + outputs);
-    else if (std::memcmp(got.data(), prefill_ref.data(), outputs * sizeof(float)) != 0) return false;
+             inputs, outputs, K, splits, 1, inputs, outputs, kEpiStore};
+    y.Nan();
+    for (int r = 0; r < limit; ++r) {
+      j.src = x.p + r * inputs;
+      lin_fused::Apply(j, Store{y.p + r * outputs, outputs}, nullptr, prefill);
+    }
+    auto ref = y.Get();
+    for (int i = 0; i < limit * outputs; ++i) if (!std::isfinite(ref[i])) return false;
+    j.src = x.p;
+    for (int rows = 2; rows <= limit; ++rows) {
+      partial.Nan();
+      xh.Nan();
+      y.Nan();
+      j.R = rows;
+      lin_fused::Apply(j, Store{y.p, outputs}, nullptr, prefill);
+      auto got = y.Get();
+      for (int r = 0; r < rows; ++r) {
+        if (std::memcmp(got.data() + r * outputs, ref.data() + r * outputs, outputs * sizeof(float))) {
+          std::printf("batch mismatch K=%d R=%d I=%d S=%d row=%d prefill=%d\n", K, rows, inputs, splits, r, prefill);
+          return false;
+        }
+      }
+      for (auto count : done.Get()) if (count) return false;
+    }
   }
   // Reject out-of-range R (> 65535) and missing scratch/input pointers.
   LinJob bad{w.p, du.p, dv.p, x.p, xh.p, partial.p, nullptr, nullptr, done.p, 0,
@@ -137,7 +143,11 @@ static bool CheckBatchInvariance(int inputs, int splits) {
     return false;
   };
   if (!throws(bad)) return false;
-  bad.R = 1; bad.partial = nullptr;
+  bad.R = 1;
+  LinJob large = bad;
+  large.O = 1 << 24;
+  if (!throws(large)) return false;
+  bad.partial = nullptr;
   if (!throws(bad)) return false;
   bad.partial = partial.p; bad.done = nullptr;
   if (!throws(bad)) return false;
@@ -151,7 +161,10 @@ static bool CheckBatchInvariance(int inputs, int splits) {
 template<int K> static bool Suite() {
   for (int rows : {1,2,3,4,5,6,7,8,9,16,31,64})
     if (!Check<K>(1536, 3, rows) || !Check<K>(3072, 3, rows)) return false;
-  if (!CheckBatchInvariance<K>(1536, 3) || !CheckBatchInvariance<K>(3072, 6)) return false;
+  if (!CheckBatchInvariance<K>(1536, 3) || !CheckBatchInvariance<K>(3072, 6) ||
+      !CheckBatchInvariance<K>(3072, 3)) return false;
+  // Two chunks and a partial final pipeline iteration, respectively.
+  if (!Check<K>(384, 3, 1) || !Check<K>(1152, 3, 4)) return false;
   return Check<K>(3072, 6, 4) && Check<K>(4096, 8, 6) && Check<K>(12288, 12, 8);
 }
 
