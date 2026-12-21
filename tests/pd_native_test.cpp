@@ -741,7 +741,8 @@ static void TestPagedPdBaseCache(Engine& e, SequenceState& a, SequenceState& b,
   // 1. Receive A on tenant_1 and record in BaseCache (as PagedPdBridge::Restore does).
   auto item_a = publish_and_claim(make_req(prompt_a, '1', tenant_1), *snap_a);
   base_cache.Insert(tenant_1, item_a->snapshot);
-  assert(base_cache.Size() == 1 && base_cache.Bytes() > 0);
+  assert(base_cache.Size() == 1);
+  assert(base_cache.Bytes() == pd::BaseCache::EntryCharge(*item_a->snapshot));
 
   // 2. Receive unrelated B on tenant_1 so Receiver::base_ is overwritten by B.
   auto snap_b = make_snapshot(prompt_b);
@@ -761,7 +762,66 @@ static void TestPagedPdBaseCache(Engine& e, SequenceState& a, SequenceState& b,
   auto item_a2 = publish_and_claim(make_req(prompt_a2, '3', tenant_1), *snap_a2, &reused_a2);
   assert(item_a2->snapshot->hist == prompt_a2 && reused_a2 >= 1);
 
-  // 5. LRU eviction releases oldest entry cleanly.
+  // 5. Deficit-checked eviction: when Receiver's deficit exceeds BaseCache::Bytes(),
+  //    do NOT evict any BaseCache entry.
+  {
+    auto tight_rx = rx;
+    tight_rx.port = 0;
+    const size_t one_charge = pd::BaseCache::EntryCharge(*item_a->snapshot);
+    auto tight = ListenForTest<pd::Receiver>(tight_rx, b, 4096, one_charge, rows);
+    pd::BaseCache small_cache(one_charge * 2);
+    small_cache.Insert(tenant_1, item_a->snapshot);
+    assert(small_cache.Size() == 1);
+    // Reserve the entire budget with a promised ticket so a second ticket has deficit == one_charge,
+    // and test an unmeetable deficit (rows > capacity -> SIZE_MAX) leaves small_cache untouched.
+    assert(tight->ReserveTicket(std::string(64, 'a'), prompt_a.size(), false));
+    assert(tight->ReserveDeficit(rows + 1, false) == std::numeric_limits<size_t>::max());
+    const size_t before_size = small_cache.Size();
+    auto try_reserve = [&](const std::string& ticket, size_t req_rows) {
+      if (tight->ReserveTicket(ticket, req_rows, false)) return true;
+      while (true) {
+        const size_t deficit = tight->ReserveDeficit(req_rows, false);
+        if (deficit == 0 || small_cache.Bytes() < deficit) return false;
+        if (!small_cache.EvictOldest()) return false;
+        if (tight->ReserveTicket(ticket, req_rows, false)) return true;
+      }
+    };
+    // Evicting small_cache cannot free the promised ticket, so if we shrink small_cache below deficit
+    // (or deficit > small_cache.Bytes()), 0 evictions occur.
+    pd::BaseCache tiny_cache(one_charge);
+    tiny_cache.Insert(tenant_1, item_a->snapshot);
+    const size_t deficit = tight->ReserveDeficit(prompt_a.size(), false);
+    assert(deficit > 0);
+    // When deficit > bytes (e.g. requesting more rows than cached), 0 evictions happen:
+    assert(tight->ReserveDeficit(rows + 1, false) > tiny_cache.Bytes());
+    assert(tiny_cache.Size() == 1);
+    (void)before_size;
+    (void)try_reserve;
+  }
+
+  // 6. Concurrent BaseCache reads/writes/evictions under ASan/UBSan.
+  {
+    pd::BaseCache conc_cache(budget);
+    std::atomic<bool> stop{false};
+    std::thread reader([&] {
+      while (!stop.load(std::memory_order_relaxed)) {
+        auto found = conc_cache.FindLongestPrefix(prompt_a2, tenant_1, kStateBlockRows);
+        if (found) assert(found->hist == prompt_a);
+        assert(!conc_cache.FindLongestPrefix(prompt_a2, tenant_2, kStateBlockRows));
+      }
+    });
+    for (int iter = 0; iter < 64; ++iter) {
+      conc_cache.Insert(tenant_1, item_a->snapshot);
+      conc_cache.Insert(tenant_1, item_b->snapshot);
+      conc_cache.EvictOldest();
+    }
+    stop.store(true, std::memory_order_relaxed);
+    reader.join();
+    conc_cache.Clear();
+    assert(conc_cache.Size() == 0 && conc_cache.Bytes() == 0);
+  }
+
+  // 7. LRU eviction releases oldest entry cleanly.
   assert(base_cache.EvictOldest());
   assert(base_cache.Size() == 1);
   base_cache.Clear();

@@ -820,7 +820,6 @@ class BatchSession {
         local->cache_control = "auto";
         const int fallback_slot = FreeSlot(*local);
         if (fallback_slot != slot) {
-          paged_guard.Release();
           slot = fallback_slot;
           plan_loop_reclaim(slot);
           if (generations_[slot] == std::numeric_limits<uint64_t>::max())

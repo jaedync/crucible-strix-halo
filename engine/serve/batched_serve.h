@@ -1362,10 +1362,12 @@ class PagedPdBridge {
           });
       hooks.pd_reserve = [this](const std::string& ticket, size_t rows, bool mtp) {
         if (receiver_->ReserveTicket(ticket, rows, mtp)) return true;
-        while (base_cache_.EvictOldest()) {
+        while (true) {
+          const size_t deficit = receiver_->ReserveDeficit(rows, mtp);
+          if (deficit == 0 || base_cache_.Bytes() < deficit) return false;
+          if (!base_cache_.EvictOldest()) return false;
           if (receiver_->ReserveTicket(ticket, rows, mtp)) return true;
         }
-        return false;
       };
       hooks.pd_cancel = [this](const std::string& ticket) { receiver_->Cancel(ticket); };
     } else if (pd_.role == "send") {

@@ -2477,21 +2477,40 @@ static void TestPdAdmissionAndPromotePrefixReuse() {
   CHECK(admit.ok);
   CHECK(ctrl.Pool().Counts().cold_cached_pages == 2);
 
+  // CanAdmitRequest rejection paths: invalid slot, empty prompt, exceeds pool, active slot, busy.
+  CHECK(!ctrl.CanAdmitRequest(-1, 64).ok);
+  CHECK(!ctrl.CanAdmitRequest(4, 64).ok);
+  CHECK(!ctrl.CanAdmitRequest(0, 0).ok);
+  const auto too_big = ctrl.CanAdmitRequest(0, 512);  // 8 pages > 4 max pages
+  CHECK(!too_big.ok && too_big.exceeds_pool);
+
   // Subsequent "auto" open (e.g. missing-snapshot fallback) still matches all 128 cached tokens.
   const auto fallback = ctrl.OpenRequest(2, 0, 2, kLocalTenant, MakeTokens(100, 129), {}, "auto", 128);
   CHECK(fallback.ok && fallback.matched_tokens == 128);
+  CHECK(!ctrl.CanAdmitRequest(0, 64).ok);  // slot 0 is currently active
+  const auto busy = ctrl.CanAdmitRequest(1, 192);  // needs 3 pages, only 1 free while slot 0 holds 3 active
+  CHECK(!busy.ok && busy.busy);
   ctrl.ReleaseSlot(0, 128, /*keep_in_cache=*/true);
 
-  // 2. PromotePdRestoredSlot allows PD-restored "refresh" slots to seed cross-turn prefix reuse,
-  //    while non-promoted "refresh" slots continue to skip canonicalization.
+  // 2. Non-promoted "refresh" slot must NOT seed cross-turn prefix reuse.
+  const auto unpromoted_prompt = MakeTokens(300, 128);
+  CHECK(ctrl.OpenRequest(3, 0, 3, kLocalTenant, unpromoted_prompt, {}, "refresh").ok);
+  ctrl.CanonicalizeCompleted(0, 128);
+  ctrl.SaveRecurrentCheckpointAt(0, 128);
+  ctrl.ReleaseSlot(0, 128, /*keep_in_cache=*/true);
+  const auto miss_turn = ctrl.OpenRequest(4, 0, 4, kLocalTenant, MakeTokens(300, 129), {}, "auto", 128);
+  CHECK(miss_turn.ok && miss_turn.matched_tokens == 0);
+  ctrl.ReleaseSlot(0, 128, /*keep_in_cache=*/false);
+
+  // 3. PromotePdRestoredSlot allows PD-restored "refresh" slots to seed cross-turn prefix reuse.
   const auto pd_prompt = MakeTokens(500, 128);
-  CHECK(ctrl.OpenRequest(3, 0, 3, kLocalTenant, pd_prompt, {}, "refresh").ok);
+  CHECK(ctrl.OpenRequest(5, 0, 5, kLocalTenant, pd_prompt, {}, "refresh").ok);
   ctrl.PromotePdRestoredSlot(0);
   ctrl.CanonicalizeCompleted(0, 128);
   ctrl.SaveRecurrentCheckpointAt(0, 128);
   ctrl.ReleaseSlot(0, 128, /*keep_in_cache=*/true);
 
-  const auto next_turn = ctrl.OpenRequest(4, 0, 4, kLocalTenant, MakeTokens(500, 129), {}, "auto", 128);
+  const auto next_turn = ctrl.OpenRequest(6, 0, 6, kLocalTenant, MakeTokens(500, 129), {}, "auto", 128);
   CHECK(next_turn.ok && next_turn.matched_tokens == 128);
   ctrl.ReleaseSlot(0, 128, /*keep_in_cache=*/false);
 }
