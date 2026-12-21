@@ -200,7 +200,7 @@ static void PrefillExperts(ExpertTable table,ExpertTable packed,bool down) {
   const int k=down ? 4096 : 768;
   std::vector<int> routes;
   int expert=1;
-  for (int count:{1,16,17,32,33,48,49,64,65,79,80,81,95,96,97,127,128,129,253,509})
+  for (int count:{1,16,17,32,33,48,49,64,65,79,80,81,95,96,97,111,112,113,127,128,129,253,509})
     routes.insert(routes.end(),count,expert++);
   routes.insert(routes.end(),135,-1);
   std::shuffle(routes.begin(),routes.end(),rng);

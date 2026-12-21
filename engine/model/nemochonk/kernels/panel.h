@@ -203,6 +203,57 @@ __host__ __device__ inline int PanelSpan(const Tile* tiles,int i,int bound) {
   if (r<slots) reinterpret_cast<U32x4*>(dst)[col*slots+r]=Prepared(x+(perm[r]/kTop)*768+col*8);
 }
 
+typedef unsigned short Pair16 __attribute__((ext_vector_type(2)));
+__device__ __forceinline__ uint32_t PairMax(uint32_t a,uint32_t b) {
+  return __builtin_bit_cast(uint32_t,__builtin_elementwise_max(__builtin_bit_cast(Pair16,a),__builtin_bit_cast(Pair16,b)));
+}
+
+// Find the peak of 32 columns for the eight rows of a half-wave. Every lane
+// starts with its own peaks, two rows in each word. The lanes first halve
+// the rows that they reduce, then exchange the results. This takes eight
+// shuffles. A separate reduction of each row takes 32.
+__device__ __forceinline__ void RowPeaks(uint32_t (&p)[4],int lane) {
+  const bool high=lane&8, odd=lane&4;
+  uint32_t a=high ? p[2] : p[0], b=high ? p[3] : p[1];
+  a=PairMax(a,__shfl_xor(high ? p[0] : p[2],8,16));
+  b=PairMax(b,__shfl_xor(high ? p[1] : p[3],8,16));
+  uint32_t v=PairMax(odd ? b : a,__shfl_xor(odd ? a : b,4,16));
+  v=PairMax(v,__shfl_xor(v,2,16));
+  v=PairMax(v,__shfl_xor(v,1,16));
+  const uint32_t peer=__shfl_xor(v,4,16);
+  a=odd ? peer : v;
+  b=odd ? v : peer;
+  const uint32_t c=__shfl_xor(a,8,16), d=__shfl_xor(b,8,16);
+  p[0]=high ? c : a;
+  p[1]=high ? d : b;
+  p[2]=high ? a : c;
+  p[3]=high ? b : d;
+}
+
+// Store one 16-row group with the rounding of StoreActivated.
+__device__ __forceinline__ void StoreGroup(uint16_t* y,const Float8 (&acc)[2],int first,int span,int lane,
+                                           const uint16_t* activation) {
+  uint16_t a[8],b[8];
+  uint32_t peaks[4];
+#pragma unroll
+  for (int i=0;i<8;++i) {
+    a[i]=activation[format::Bfloat(acc[0][i])];
+    b[i]=activation[format::Bfloat(acc[1][i])];
+  }
+#pragma unroll
+  for (int i=0;i<4;++i)
+    peaks[i]=PairMax(a[2*i]|uint32_t(a[2*i+1])<<16,b[2*i]|uint32_t(b[2*i+1])<<16);
+  RowPeaks(peaks,lane);
+#pragma unroll
+  for (int i=0;i<8;++i) {
+    if (first+2*i>=span) break;
+    const int peak=(peaks[i/2]>>(i%2*16))&0xffff;
+    const int biased=max(0,(peak>>7)-8+((peak&127)>96));
+    y[i*128]=RoundActivated(a[i],biased);
+    y[i*128+16]=RoundActivated(b[i],biased);
+  }
+}
+
 // One LDS stage fits four workgroups. Prefetch the next 32-element strip
 // into registers while the other waves consume the current stage.
 template<int M,bool Packed>
@@ -253,12 +304,10 @@ __device__ __forceinline__ void FirstBody(PanelStage& stage,PanelExpert w,const 
     }
   }
 #pragma unroll
-  for (int i=0;i<groups*8;++i) {
-    const int r=2*i+(t/16%2);
-    if (r>=span) continue;
-    const int c=first+c0;
-    const int off=(c/64*w.slots+w.base+r)*64+c%64;
-    StoreActivated(y+off,acc[i/8][0][i%8],acc[i/8][1][i%8],w.activation);
+  for (int m=0;m<groups;++m) {
+    const int r=16*m+t/16%2, c=first+c0;
+    if (r>=span) break;
+    StoreGroup(y+(c/64*w.slots+w.base+r)*64+c%64,acc[m],r,span,t&15,w.activation);
   }
 }
 
@@ -272,8 +321,11 @@ static __global__ void __launch_bounds__(128) PackedW1(
   PanelExpert w{table[tile.expert],table[tile.expert+kExperts],activation,slots,tile.first};
   if (span<=16) FirstBody<16,Packed>(stage,w,x,y,span);
   else if (span<=32) FirstBody<32,Packed>(stage,w,x,y,span);
+  else if (span<=48) FirstBody<48,Packed>(stage,w,x,y,span);
   else if (span<=64) FirstBody<64,Packed>(stage,w,x,y,span);
+  else if (span<=80) FirstBody<80,Packed>(stage,w,x,y,span);
   else if (span<=96) FirstBody<96,Packed>(stage,w,x,y,span);
+  else if (span<=112) FirstBody<112,Packed>(stage,w,x,y,span);
   else FirstBody<128,Packed>(stage,w,x,y,span);
 }
 
