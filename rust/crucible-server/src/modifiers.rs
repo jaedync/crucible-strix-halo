@@ -25,7 +25,7 @@ impl Modifiers {
     }
 
     pub fn names(self) -> impl Iterator<Item = &'static str> {
-        [(self.canon, "canon"), (self.passes > 0, "loop"), (self.ablate, "ablit")]
+        [(self.canon, "prime"), (self.passes > 0, "loop"), (self.ablate, "ablit")]
             .into_iter()
             .filter_map(|(on, name)| on.then_some(name))
     }
@@ -69,12 +69,16 @@ enum SuffixError {
     BadOrder,
 }
 
+fn strip_modifier_prefix<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    s.strip_prefix(prefix).filter(|rest| rest.is_empty() || rest.starts_with('-'))
+}
+
 fn starts_with_modifier(s: &str) -> bool {
-    ["-canon", "-loop", "-ablit"].iter().any(|k| s.starts_with(k))
+    ["-prime", "-canon", "-loop", "-ablit"].iter().any(|k| strip_modifier_prefix(s, k).is_some())
 }
 
 fn is_modifier_token(token: &str) -> bool {
-    matches!(token, "canon" | "loop" | "ablit" | "looped" | "abliterated")
+    matches!(token, "prime" | "canon" | "loop" | "ablit" | "looped" | "abliterated")
 }
 
 fn classify_loop_tail(tail: &str) -> Result<i64, SuffixError> {
@@ -82,7 +86,7 @@ fn classify_loop_tail(tail: &str) -> Result<i64, SuffixError> {
         return Ok(n);
     }
     if let Some(after_t) = tail.strip_prefix("-t") {
-        // Distinguish "-loop-t2-canon" (bad suffix order) from "-loop-t5" or "-loop-t-1" (bad pass count).
+        // Distinguish "-loop-t2-prime" / "-loop-t2-canon" (bad suffix order) from "-loop-t5" or "-loop-t-1" (bad pass count).
         if after_t.split('-').skip(1).any(is_modifier_token) {
             return Err(SuffixError::BadOrder);
         }
@@ -92,7 +96,7 @@ fn classify_loop_tail(tail: &str) -> Result<i64, SuffixError> {
 }
 
 fn parse_suffix(s: &str) -> Result<Modifiers, SuffixError> {
-    // Long IDs predate canon. Their combined form puts ablation first.
+    // Long IDs predate prime. Their combined form puts ablation first.
     let legacy = s.strip_prefix(ablation::ABLATED_SUFFIX);
     if let Some(count) = legacy.unwrap_or(s).strip_prefix(looped::LOOPED_SUFFIX) {
         return Ok(Modifiers { canon: false, passes: classify_loop_tail(count)?, ablate: legacy.is_some() });
@@ -100,15 +104,16 @@ fn parse_suffix(s: &str) -> Result<Modifiers, SuffixError> {
     if legacy == Some("") {
         return Ok(Modifiers { ablate: true, ..Modifiers::default() });
     }
-    let canon = s.strip_prefix("-canon");
-    let rest = canon.unwrap_or(s);
-    let ablate = rest.strip_suffix("-ablit");
+    // Accept -canon as a silent compatibility alias for -prime.
+    let prime = strip_modifier_prefix(s, "-prime").or_else(|| strip_modifier_prefix(s, "-canon"));
+    let rest = prime.unwrap_or(s);
+    let ablate = rest.strip_suffix("-ablit").filter(|head| head.is_empty() || head.starts_with('-'));
     let middle = ablate.unwrap_or(rest);
     if middle.is_empty() {
-        return Ok(Modifiers { canon: canon.is_some(), passes: 0, ablate: ablate.is_some() });
+        return Ok(Modifiers { canon: prime.is_some(), passes: 0, ablate: ablate.is_some() });
     }
-    if let Some(count) = middle.strip_prefix("-loop") {
-        return Ok(Modifiers { canon: canon.is_some(), passes: classify_loop_tail(count)?, ablate: ablate.is_some() });
+    if let Some(count) = strip_modifier_prefix(middle, "-loop") {
+        return Ok(Modifiers { canon: prime.is_some(), passes: classify_loop_tail(count)?, ablate: ablate.is_some() });
     }
     if starts_with_modifier(s) {
         return Err(SuffixError::BadOrder);
@@ -167,7 +172,7 @@ pub(crate) fn resolve<'a>(body: &'a Dict, o: &'a ValidateOptions) -> Result<(&'a
             "model",
         )),
         Some(SuffixError::BadOrder) => {
-            Err(ApiError::param("Use model suffixes in this order: -canon, -loop, -ablit.", "model"))
+            Err(ApiError::param("Use model suffixes in this order: -prime, -loop, -ablit.", "model"))
         }
         None | Some(SuffixError::NotModifier) => Err(unknown()),
     }
@@ -181,7 +186,7 @@ mod tests {
     proptest! {
         #[test]
         fn advertised_modes_round_trip_opaque_roots(root in "[水a-z-]{1,12}", mask in 0u8..8) {
-            let alias = format!("{root}-canon");
+            let alias = format!("{root}-prime");
             let options = opts_with_aliases("primary0", &[&root, &alias]);
             let modes: Vec<_> = Modifiers::advertised(mask & 4 != 0, mask & 2 != 0, mask & 1 != 0).collect();
             prop_assert_eq!(modes.len(), 1 << mask.count_ones());
@@ -235,6 +240,7 @@ mod tests {
             "crucible-loop-t",
             "crucible-loop-tabc",
             "crucible-loop-t-1",
+            "crucible-prime-loop-t9-ablit",
             "crucible-canon-loop-t9-ablit",
             "crucible-looped-t0",
             "crucible-looped-t9",
@@ -258,18 +264,25 @@ mod tests {
         for bad in [
             "crucible-ablit-loop",
             "crucible-loop-ablit-t2",
+            "crucible-loop-t2-prime",
             "crucible-loop-t2-canon",
+            "crucible-prime-looped",
             "crucible-canon-looped",
+            "crucible-prime-canon",
+            "crucible-canon-prime",
+            "crucible-prime-prime",
             "my-alias-ablit-loop",
+            "my-alias-prime-ablit-loop",
             "my-alias-canon-ablit-loop",
+            "my-alias-loop-prime",
             "my-alias-loop-canon",
         ] {
             let err = resolve(&req(bad), &o).unwrap_err();
             assert_eq!(err.status, 400, "{bad}: {err:?}");
             assert!(err.message.contains("in this order"), "{bad}: got {:?}", err.message);
         }
-        // Unrelated unknown model names still return HTTP 404.
-        for unknown in ["other-model", "crucible-v2", "my-alias-v2"] {
+        // Unrelated unknown model names still return HTTP 404, including non-delimited prefixes.
+        for unknown in ["other-model", "crucible-v2", "my-alias-v2", "crucible-primer", "crucible-prime2", "crucible-canonical"] {
             let err = resolve(&req(unknown), &o).unwrap_err();
             assert_eq!(err.status, 404, "{unknown}: {err:?}");
         }
@@ -297,10 +310,31 @@ mod tests {
 
     #[test]
     fn a_modifier_in_the_longest_alias_is_opaque() {
-        let options = opts_with_aliases("primary", &["m", "m-canon"]);
-        let body = req("m-canon-loop");
-        let (_, mode) = resolve(&body, &options).unwrap();
-        assert!(!mode.canon);
-        assert_eq!(mode.passes, DEFAULT_LOOP_PASSES);
+        for suffix in ["-prime", "-canon"] {
+            let alias = format!("m{suffix}");
+            let options = opts_with_aliases("primary", &["m", &alias]);
+            let body = req(&format!("{alias}-loop"));
+            let (_, mode) = resolve(&body, &options).unwrap();
+            assert!(!mode.canon, "{suffix}");
+            assert_eq!(mode.passes, DEFAULT_LOOP_PASSES, "{suffix}");
+        }
+    }
+
+    #[test]
+    fn canon_suffix_stays_a_compat_alias_for_prime() {
+        let options = ValidateOptions::new("crucible");
+        for (suffix, passes, ablate) in [
+            ("-prime", 0, false),
+            ("-canon", 0, false),
+            ("-canon-ablit", 0, true),
+            ("-canon-loop", DEFAULT_LOOP_PASSES, false),
+            ("-canon-loop-t3-ablit", 3, true),
+        ] {
+            let body = req(&format!("crucible{suffix}"));
+            let (_, mode) = resolve(&body, &options).unwrap();
+            assert!(mode.canon, "{suffix}");
+            assert_eq!(mode.passes, passes, "{suffix}");
+            assert_eq!(mode.ablate, ablate, "{suffix}");
+        }
     }
 }

@@ -646,6 +646,7 @@ fn explicit_model_id_rejects_unaliased_crucible_with_404() {
     assert_eq!(ids, vec!["my-custom-id"]);
     let caps = models.get("data").unwrap().as_list().unwrap()[0].get("capabilities").unwrap();
     assert!(matches!(caps.get("vision"), Some(Value::Bool(true))));
+    assert!(matches!(caps.get("prime"), Some(Value::Bool(false))));
     assert!(matches!(caps.get("canon"), Some(Value::Bool(false))));
     assert!(matches!(caps.get("think_moe_top_k"), Some(Value::Bool(false))));
 

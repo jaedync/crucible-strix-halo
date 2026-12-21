@@ -165,8 +165,8 @@ def profile(args, manifest):
         or url.fragment
     ):
         raise ValueError("Use a full HTTP(S) chat completions URL without credentials or query")
-    if "-canon" in args.model:
-        raise ValueError("Use the base model ID. Canon overrides the experiment.")
+    if "-prime" in args.model or "-canon" in args.model:
+        raise ValueError("Use the base model ID. Prime overrides the experiment.")
     sampling = {
         k: v
         for k, v in vars(args).items()

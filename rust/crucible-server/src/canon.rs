@@ -1,4 +1,4 @@
-//! Only a verified recipe for the engine's reported architecture can enable a canon ID.
+//! Only a verified recipe for the engine's reported architecture can enable a prime ID.
 #[cfg(test)]
 mod tests;
 
@@ -64,6 +64,18 @@ const VERIFIED: &[FamilyRecipe] = &[
         tools_overrides: Dict::new(),
         routing: Some((12, true)),
     }),
+    // Enabled on Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview, N=200 stratified dev+heldout):
+    // Setting think_moe_top_k=14 with think_moe_alpha_norm=false (keeping native k=10 prefill and
+    // caller sampling intact) scored 171/200 (85.5%) vs 167/200 (83.5%) stock (+2.0 pp directional,
+    // exact McNemar p=0.388; Math 40/40 vs 38/40, Code 42/48 vs 40/48, GPQA 32/48 vs 30/48,
+    // Tools 39/40 vs 39/40, IFEval 18/24 vs 20/24).
+    ("nemochonk", || Recipe {
+        base: Dict::new(),
+        output: None,
+        tool: None,
+        tools_overrides: Dict::new(),
+        routing: Some((14, false)),
+    }),
     #[cfg(test)]
     ("synthetic_matrix", || Recipe {
         base: crate::dict! {"temperature" => 0.4, "repetition_penalty" => 1.0},
@@ -127,8 +139,8 @@ impl Recipe {
         let default = Request::new("chat", "", 1, 0).base_sampling();
         // A tools-only override would silently serve stock requests without tools.
         for fields in patches.into_iter().flatten() {
-            let patch = crate::dict! {"canon" => fields.clone()};
-            if fields.values().any(Value::is_null) || validate_phase_sampling(&patch, "canon", &default, vocab).is_err()
+            let patch = crate::dict! {"prime" => fields.clone()};
+            if fields.values().any(Value::is_null) || validate_phase_sampling(&patch, "prime", &default, vocab).is_err()
             {
                 return false;
             }
@@ -152,24 +164,24 @@ impl Recipe {
     pub fn apply(&self, out: &mut Dict, has_tools: bool, rules: &mut Vec<String>) -> Result<(), ApiError> {
         let overrides = has_tools.then_some(&self.tools_overrides);
         out.extend(self.base.clone());
-        rules.extend(self.base.keys().map(|k| format!("canon:{k}")));
+        rules.extend(self.base.keys().map(|k| format!("prime:{k}")));
         if let Some(fields) = overrides {
             out.extend(fields.clone());
-            rules.extend(fields.keys().map(|k| format!("canon:tools:{k}")));
+            rules.extend(fields.keys().map(|k| format!("prime:tools:{k}")));
         }
         let forced = |k: &str| self.base.contains_key(k) || overrides.is_some_and(|d| d.contains_key(k));
         for (name, patch) in [("output_sampling", &self.output), ("tool_sampling", &self.tool)] {
             if apply_phase(out, name, patch.as_ref(), overrides, forced)? {
-                rules.push(format!("canon:{name}"));
+                rules.push(format!("prime:{name}"));
             }
         }
         if let Some((k, alpha)) = self.routing {
             out.insert("think_moe_top_k".into(), Value::Int(k));
             out.insert("think_moe_alpha_norm".into(), Value::Bool(alpha));
-            rules.extend(["canon:think_moe_top_k".into(), "canon:think_moe_alpha_norm".into()]);
+            rules.extend(["prime:think_moe_top_k".into(), "prime:think_moe_alpha_norm".into()]);
         }
         if forced("repetition_penalty") && out.shift_remove("repeat_penalty").is_some() {
-            rules.push("canon:repeat_penalty".into());
+            rules.push("prime:repeat_penalty".into());
         }
         if let Some(Value::Dict(extra)) = out.get_mut("extra_body") {
             if extra.contains_key("output_sampling") || extra.contains_key("tool_sampling") {
@@ -180,7 +192,7 @@ impl Recipe {
                 !forced(k) && !self.forces(k) && !(k == "repeat_penalty" && forced("repetition_penalty"))
             });
             if before != extra.len() {
-                rules.push("canon:extra_body".into());
+                rules.push("prime:extra_body".into());
             }
         }
         Ok(())
