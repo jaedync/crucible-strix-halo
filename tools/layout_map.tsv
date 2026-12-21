@@ -271,6 +271,7 @@ engine/gfx1151/fp16_clamp.h	engine/gfx1151/fp16_clamp.h	gfx1151	IEEE-754 float32
 engine/model/flashnext/ple_stage.h	engine/model/flashnext/ple_stage.h	model/flashnext	Rows of the pinned PLE host stage: a whole prefill launch for every row kind.	New file (prefill-resid); tests/ple_stage_rows_test.cpp.
 engine/runtime/fork_point.h	engine/runtime/fork_point.h	runtime	Fork point pick at a release: the longest slot point below the tail that goes to disk.	New file; tests/fork_point_test.cpp.
 engine/exl3/kernels/codebook.h	engine/exl3/kernels/codebook.h	exl3/kernels	EXL3 codebook tags kCbMul1, kCbMul24 and kCbMul24Int8, the mul24 tile order TilePos and the .mul1 marker check Exl3CodebookOfMarker.	New file.
+engine/layers/qsa_kv_pair.h	engine/layers/qsa_kv_pair.h	layers	Paired QSA cache addresses for decode and prefill.	Host and device.
 engine/layers/qsa_top_plan.h	engine/layers/qsa_top_plan.h	layers	Tiled QsaTop chunk plan and merge candidate count for contexts above 262K (host and device).	New file; tests/qsa_top_long_test.cpp.
 engine/runtime/addon_pipeline.h	engine/runtime/addon_pipeline.h	runtime	First-class runtime addon pipeline interface: canonical AddonSet, SHA-256 tenant isolation, typed hooks, and micro-bucketing (host only).	Architecture 3 Phase 2 foundation; tests/addon_pipeline_test.cpp.
 engine/runtime/addon_pipeline.cc	engine/runtime/addon_pipeline.cc	runtime	First-class runtime addon pipeline implementation compiled as a pure CXX20 host TU (zero HIP dependency).	Architecture 3 Phase 2 foundation; tests/addon_pipeline_test.cpp.
