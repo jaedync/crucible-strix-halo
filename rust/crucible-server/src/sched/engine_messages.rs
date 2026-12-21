@@ -8,7 +8,7 @@ pub const PREFIXES: [&str; 3] =
     ["duplicate request field: ", "MTP cache allocation failed: ", "MTP cache initialization failed: "];
 
 /// server/engine_messages.py: KNOWN
-pub const KNOWN: [&str; 364] = [
+pub const KNOWN: [&str; 368] = [
     "--dflash is only supported on Qwen4 GPU builds",
     "--kv-idle-shrink-seconds must be finite and nonnegative",
     "--kv-min-segments must be in [0,256]",
@@ -325,6 +325,10 @@ pub const KNOWN: [&str; 364] = [
     "think_moe_end exceeds prompt",
     "think_moe_end must be nonnegative",
     "think_moe_end requires a routed continuation",
+    "think_moe_start exceeds prompt length",
+    "think_moe_start exceeds think_moe_end",
+    "think_moe_start must be nonnegative",
+    "think_moe_start requires think_moe_top_k",
     "think_moe_top_k exceeds the model routing limit",
     "think_moe_top_k exceeds the scratch plan",
     "think_moe_top_k must be positive",
@@ -428,7 +432,7 @@ mod tests {
 
     #[test]
     fn test_known_messages_are_sorted() {
-        assert_eq!(KNOWN.len(), 364);
+        assert_eq!(KNOWN.len(), 368);
         assert!(KNOWN.windows(2).all(|w| w[0] < w[1]), "sorted for the binary search");
     }
 

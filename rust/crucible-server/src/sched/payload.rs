@@ -1,6 +1,6 @@
 //! Keep the prompt in compact form between submission and the engine. A Value per ID
 //! costs much more than the integer, especially when a stage poll copies a long request.
-use super::backend::{dumps_line, SubmitOptions};
+use super::backend::{dumps_line, EngineConfig, SubmitOptions};
 use super::lines::{advance_seq_match, int_of};
 use crucible_chat::{Dict, Value};
 use std::fmt::Write;
@@ -95,7 +95,7 @@ impl Payload {
         remaining_max_tokens: i64,
         original_prompt_len: i64,
         optional_think_start: Option<i64>,
-        tool_match_ready: bool,
+        config: &EngineConfig,
     ) -> Self {
         let mut fields = self.fields.clone();
         fields.insert("max_tokens".into(), Value::Int(remaining_max_tokens));
@@ -114,6 +114,10 @@ impl Payload {
         if !fields.contains_key("penalty_prompt") {
             fields.insert("penalty_prompt".into(), Value::Int(original_prompt_len));
         }
+        if config.think_moe_start_ready && fields.contains_key("think_moe_top_k") {
+            // A continuation can itself pause. Its prompt already includes generated rows.
+            fields.entry("think_moe_start".into()).or_insert(Value::Int(original_prompt_len));
+        }
         if int_of(fields.get("in_thinking")) == Some(1) {
             let boundary = int_of(fields.get("think_end_id"))
                 .and_then(|end| thinking_boundary(generated, optional_think_start, end));
@@ -122,10 +126,10 @@ impl Payload {
                 if fields.contains_key("think_moe_top_k") {
                     fields.insert("think_moe_end".into(), Value::Int(original_prompt_len + idx as i64));
                 }
-                resume_tool_phase(&mut fields, output, tool_match_ready);
+                resume_tool_phase(&mut fields, output, config.tool_match_ready);
             }
         } else {
-            resume_tool_phase(&mut fields, generated, tool_match_ready);
+            resume_tool_phase(&mut fields, generated, config.tool_match_ready);
         }
         let mut combined: Vec<i64> = match &self.prompt {
             Some(prompt) => prompt.ids().to_vec(),
@@ -198,12 +202,23 @@ mod tests {
             "tool_sampling" => crate::dict! {"temperature" => 0.0}, "tool_start_id" => 9i64, "tool_end_id" => 2i64
         };
         let (payload, _) = Payload::prepare(fields, &[1, 3, 4]);
-        let direct = payload.with_resumed_tokens(&[9, 1234], 8, 3, Some(34), false);
+        let nano = EngineConfig { think_moe_start_ready: true, ..Default::default() };
+        let direct = payload.with_resumed_tokens(&[9, 1234], 8, 3, Some(34), &nano);
+        assert_eq!(int_of(direct.get("think_moe_start")), Some(3));
         assert_eq!(int_of(direct.get("think_moe_end")), Some(3));
         assert_eq!(int_of(direct.get("in_tool_call")), Some(1));
-        let thinking = payload.with_resumed_tokens(&[34, 9], 8, 3, Some(34), false);
+        let thinking = payload.with_resumed_tokens(&[34, 9], 8, 3, Some(34), &nano);
         assert_eq!(int_of(thinking.get("in_thinking")), Some(1));
         assert!(!thinking.contains_key("in_tool_call"));
+        assert_eq!(int_of(thinking.get("think_moe_start")), Some(3));
+        assert!(!thinking.contains_key("think_moe_end"));
+        let closed = thinking.with_resumed_tokens(&[11, 35, 9], 5, 5, None, &nano);
+        assert_eq!(int_of(closed.get("think_moe_start")), Some(3));
+        assert_eq!(int_of(closed.get("think_moe_end")), Some(6));
+        assert_eq!(int_of(closed.get("in_thinking")), Some(0));
+        let again = closed.with_resumed_tokens(&[17], 4, 8, None, &nano);
+        assert_eq!(int_of(again.get("think_moe_start")), Some(3));
+        assert_eq!(int_of(again.get("think_moe_end")), Some(6));
     }
 
     #[test]
@@ -216,10 +231,12 @@ mod tests {
         };
         let (payload, _) = Payload::prepare(fields, &[1, 34]);
         let tokens = [9, 9, 8, 35, 9, 9, 9, 8, 7, 2];
-        let legacy = payload.with_resumed_tokens(&tokens[..7], 13, 2, None, false);
+        let legacy = payload.with_resumed_tokens(&tokens[..7], 13, 2, None, &EngineConfig::default());
         assert!(!legacy.contains_key("tool_match_len"));
+        assert!(!legacy.contains_key("think_moe_start"));
+        let multi = EngineConfig { tool_match_ready: true, ..Default::default() };
         for (n, active, matched) in [(3, 0, 0), (4, 0, 0), (7, 0, 2), (8, 1, 0), (9, 1, 1), (10, 0, 0)] {
-            let resumed = payload.with_resumed_tokens(&tokens[..n], 20 - n as i64, 2, None, true);
+            let resumed = payload.with_resumed_tokens(&tokens[..n], 20 - n as i64, 2, None, &multi);
             let get = |key: &str| super::super::lines::int_of(resumed.fields.get(key)).unwrap_or(0);
             assert_eq!(get("in_thinking"), i64::from(n < 4));
             assert_eq!(get("think_moe_end"), if n < 4 { 0 } else { 5 });
@@ -239,7 +256,7 @@ mod tests {
                 "tool_start_id" => 9i64, "tool_end_id" => 2i64
             };
             let (payload, _) = Payload::prepare(fields, &[1]);
-            let resumed = payload.with_resumed_tokens(&tokens, 10, 1, None, false);
+            let resumed = payload.with_resumed_tokens(&tokens, 10, 1, None, &EngineConfig::default());
             let expected = tokens.iter().fold(initial, |active, &id| id == 9 || (active && id != 2));
             prop_assert_eq!(super::super::lines::int_of(resumed.fields.get("in_tool_call")) == Some(1), expected);
         }
@@ -257,12 +274,12 @@ mod tests {
         let (payload, _) = Payload::prepare(fields, &[1, 34]);
 
         // Still inside thinking: phase and think_moe_end remain unchanged.
-        let still_thinking = payload.with_resumed_tokens(&[9, 10], 18, 2, None, false);
+        let still_thinking = payload.with_resumed_tokens(&[9, 10], 18, 2, None, &EngineConfig::default());
         assert_eq!(super::super::lines::int_of(still_thinking.fields.get("in_thinking")), Some(1));
         assert!(!still_thinking.fields.contains_key("think_moe_end"));
 
         // Crossed think_end_id at generated[1] (global index 2 + 1 = 3): switch to output and set think_moe_end.
-        let crossed = payload.with_resumed_tokens(&[9, 35, 100, 101], 16, 2, None, false);
+        let crossed = payload.with_resumed_tokens(&[9, 35, 100, 101], 16, 2, None, &EngineConfig::default());
         assert_eq!(super::super::lines::int_of(crossed.fields.get("in_thinking")), Some(0));
         assert_eq!(super::super::lines::int_of(crossed.fields.get("think_moe_end")), Some(3));
         assert_eq!(crossed.prompt.as_ref().unwrap().ids(), &[1, 34, 9, 35, 100, 101]);
@@ -274,7 +291,7 @@ mod tests {
             "think_end_id" => 35i64
         };
         let (plain_payload, _) = Payload::prepare(plain_fields, &[1, 34]);
-        let plain_crossed = plain_payload.with_resumed_tokens(&[35, 100], 18, 2, None, false);
+        let plain_crossed = plain_payload.with_resumed_tokens(&[35, 100], 18, 2, None, &EngineConfig::default());
         assert_eq!(super::super::lines::int_of(plain_crossed.fields.get("in_thinking")), Some(0));
         assert!(!plain_crossed.fields.contains_key("think_moe_end"));
 
@@ -287,7 +304,7 @@ mod tests {
             "think_moe_end" => 3i64
         };
         let (cont_payload, _) = Payload::prepare(cont_fields, &[1, 34, 9, 35, 100]);
-        let cont_resumed = cont_payload.with_resumed_tokens(&[101, 35, 102], 17, 5, None, false);
+        let cont_resumed = cont_payload.with_resumed_tokens(&[101, 35, 102], 17, 5, None, &EngineConfig::default());
         assert_eq!(super::super::lines::int_of(cont_resumed.fields.get("in_thinking")), Some(0));
         assert_eq!(super::super::lines::int_of(cont_resumed.fields.get("think_moe_end")), Some(3));
     }

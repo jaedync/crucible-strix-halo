@@ -27,6 +27,8 @@ fn setup() -> (Scripted, Arc<SchedJob>) {
     let mut s = scripted();
     Arc::get_mut(&mut s.batch.shared).unwrap().pd = Some(Box::new(Router::default()));
     s.batch.shared.config_mut().tool_match_ready = true;
+    s.batch.shared.config_mut().model.arch = "nemochonk".into();
+    s.batch.shared.config_mut().think_moe_start_ready = true;
     s.batch.free_contexts = vec![128; 3];
     s.batch.slot_lru.configure_slots(&[128; 3], 0.0);
     let fields = d(r#"{"max_tokens":20,"spec":3,"in_thinking":1,"think_end_id":35,"think_moe_top_k":12,
@@ -56,6 +58,7 @@ fn check_reopen(s: &Scripted, generated: &[i64]) {
     assert_eq!(number("max_tokens"), 20 - generated.len() as i64);
     assert!(req.get("pd_ticket").is_none() && req.get("pd_full_logits").is_none());
     assert_eq!(number("think_moe_top_k"), 12);
+    assert_eq!(number("think_moe_start"), PROMPT.len() as i64);
     assert!(same(req.get("output_sampling"), r#"{"temperature":0.6}"#));
     assert!(same(req.get("tool_sampling"), r#"{"temperature":0.0}"#));
     let close = generated.iter().position(|&t| t == 35);

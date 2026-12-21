@@ -44,11 +44,18 @@ By default, the router divides each score by the sum of the selected scores and 
 With `think_moe_alpha_norm: true`, the denominator uses the top 10 scores instead.
 The native width of 10 uses the original kernels with either setting.
 
-A non-native width bypasses prefix reuse for the request. MTP and lookup can propose tokens during thinking.
+Nano prefills the original prompt at the native width of 10, even when thinking starts immediately.
+Stock and routed requests share native prompt prefixes in RAM and on SSD within the same tenant and ablation mode.
+A non-native width applies only to generated reasoning tokens. Nano keeps all generated rows private for these requests.
+
+MTP and lookup can propose tokens during thinking.
 The draft uses its native experts. The target verifies all proposed rows with the route and sampler of the first row.
 When an emitted delimiter changes either setting, the verifier stops before it accepts the delimiter as an input.
 The next pass consumes `[/THINK]` at width 10 with the output sampler.
-For a continuation, `think_moe_end` gives the zero-based position of the closing token in the prompt.
+On replay, `think_moe_start` gives the original prompt length. The engine advertises this field in `ready`.
+The routed interval starts there and stops before `think_moe_end`, the zero-based position of the closing token.
+An open reasoning interval extends to the end of the supplied IDs. Equal boundaries mean that the model skipped thinking.
+A legacy request with only a positive `think_moe_end` replays from position zero.
 
 Use `--lookup 7` for exact suffix proposals on copy and edit requests.
 At six or more active requests, default mode skips MTP and keeps the draft cache current.

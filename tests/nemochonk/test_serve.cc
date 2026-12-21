@@ -270,6 +270,7 @@ void Startup() {
   CHECK(ready.at("ping") == "true" && ready.at("prefill_interleave") == "false" && ready.at("has_vision") == "false");
   CHECK(ready.at("constraint") == "1");
   CHECK(ready.at("think_moe_top_k_max") == "32");
+  CHECK(ready.at("think_moe_start") == "1");
   CHECK(!ready.contains("ablate_request"));
   CHECK(ready.at("output_sampling") == "1" && ready.at("tool_sampling") == "1");
   CHECK(ready.at("tool_sampling_multi") == "1" && ready.at("tool_match_len") == "1");
@@ -617,6 +618,7 @@ void RoutedThinking() {
   t.Send(R"({"op":"close","request_id":1})", "close");
   t.Send(R"({"op":"open","request_id":2,"request":{"ids":[1,34,9,35],"think_moe_end":3,"think_moe_top_k":8}})", "open");
   CHECK(mock.active.at(2).request.phases.think_moe_end == 3);
+  CHECK(mock.active.at(2).request.phases.think_moe_start == -1);
   t.Send(R"({"op":"close","request_id":2})", "close");
   t.Send(R"({"op":"open","request_id":3,"request":{"ids":[1,34,35,9],"in_tool_call":1,)"
          R"("tool_sampling":{"temperature":0},"tool_start_id":9,"tool_end_id":2,)"
@@ -630,6 +632,10 @@ void RoutedThinking() {
   const auto& multi = mock.active.at(4).request.phases;
   CHECK(multi.Step(multi.InitialState(),8).phase == crucible::sampling::Phase::ToolCall);
   t.Send(R"({"op":"close","request_id":4})", "close");
+  t.Send(R"({"op":"open","request_id":5,"request":{"ids":[1,4,9],"think_moe_start":2,)"
+         R"("think_moe_end":2,"think_moe_top_k":14}})", "open");
+  CHECK(mock.active.at(5).request.phases.think_moe_start == 2);
+  t.Send(R"({"op":"close","request_id":5})", "close");
 }
 
 void Rejections() {
@@ -642,6 +648,10 @@ void Rejections() {
        R"("ids":[1],"repetition_penalty":0)", R"("ids":[1],"penalty_prompt":2)", R"("ids":[1],"lookup":8)",
        R"("ids":[1],"draft_q":2)", R"("ids":[1],"tenant":"not-hex")", R"("ids":[1],"cache_control":"invalid")",
        R"("ids":[1],"cache_prefix_tokens":2)", R"("ids":[1],"shared_prefix_tokens":-1)", R"("ids":[1],"slot_context":65)",
+       R"("ids":[1],"think_moe_start":0)", R"("ids":[1],"think_moe_top_k":14,"think_moe_start":-1)",
+       R"("ids":[1],"think_moe_top_k":14,"think_moe_start":1.5)", R"("ids":[1],"think_moe_top_k":14,"think_moe_start":2)",
+       R"("ids":[1,2],"think_moe_top_k":14,"think_moe_start":2,"think_moe_end":1)",
+       R"("ids":[1,2],"think_moe_top_k":14,"think_moe_start":1,"think_moe_end":0)",
        R"("ids":[1],"think_moe_top_k":0)", R"("ids":[1],"think_moe_top_k":33)",
        R"("ids":[1],"think_moe_alpha_norm":false)", R"("ids":[1],"think_moe_alpha_norm":1)",
        R"("ids":[1],"think_moe_top_k":8,"think_moe_end":2)", R"("ids":[1],"think_moe_top_k":8,"in_thinking":1)",

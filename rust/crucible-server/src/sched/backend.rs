@@ -341,6 +341,7 @@ pub struct EngineConfig {
     pub tool_sampling_ready: bool,
     pub tool_sampling_multi_ready: bool,
     pub tool_match_ready: bool,
+    pub think_moe_start_ready: bool,
     pub think_moe_top_k_max: i64,
     pub model: ModelInfo,
     pub model_reported: bool,
@@ -375,6 +376,7 @@ impl Default for EngineConfig {
             tool_sampling_ready: false,
             tool_sampling_multi_ready: false,
             tool_match_ready: false,
+            think_moe_start_ready: false,
             think_moe_top_k_max: 0,
             model: legacy_model(),
             model_reported: false,
@@ -472,6 +474,9 @@ pub fn validate_ready_base(config: &mut EngineConfig, ready: &Value) -> SchedRes
     if let Some(model) = ready.get("model") {
         config.model = ready_model(model, &config.stop_ids)?;
     }
+    config.think_moe_start_ready = config.model_reported
+        && config.model.arch == "nemochonk"
+        && matches!(ready.get("think_moe_start"), Some(Value::Int(1)));
     Ok(())
 }
 
@@ -1142,6 +1147,9 @@ fn phase_fields(
                 "think_moe_top_k",
             ));
         }
+        if let Some(prompt) = request.phase_prompt.filter(|_| config.think_moe_start_ready) {
+            policy.insert("think_moe_start".into(), Value::Int(prompt));
+        }
         policy.insert("think_moe_top_k".into(), Value::Int(k));
         policy.insert("think_moe_alpha_norm".into(), Value::Int(i64::from(request.think_moe_alpha_norm)));
     }
@@ -1573,10 +1581,11 @@ mod tests {
             let mut config = EngineConfig { context: 64, ..Default::default() };
             let event = ready(&format!(
                 r#"{{"event":"ready","context":64,"model":{model},
-                "output_sampling":1,"tool_sampling":1,"tool_sampling_multi":1,"tool_match_len":1,"think_moe_top_k_max":{max}}}"#
+                "output_sampling":1,"tool_sampling":1,"tool_sampling_multi":1,"tool_match_len":1,"think_moe_start":1,"think_moe_top_k_max":{max}}}"#
             ));
             validate_ready_base(&mut config, &event).unwrap();
             assert!(config.output_sampling_ready && config.tool_sampling_ready && config.tool_match_ready);
+            assert_eq!(config.think_moe_start_ready, arch == "nemochonk");
             let limits = config.sampling_limits();
             assert_eq!(limits.arch.as_deref(), Some(arch));
             assert_eq!(limits.think_moe_top_k_max > 0, supported, "{arch}");

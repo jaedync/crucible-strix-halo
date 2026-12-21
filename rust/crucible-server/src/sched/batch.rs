@@ -1835,7 +1835,7 @@ impl Batch {
             remaining,
             pj.original_prompt_len,
             int_of(pj.job.turn_get("optional_think_start").as_ref()),
-            self.shared.config().tool_match_ready,
+            &self.shared.config(),
         );
         self.open_resumed(pj, slot_context, resumed_payload)
     }

@@ -1807,7 +1807,7 @@ void CheckThinkingRoutes() {
   const auto close=session.VerifyStep({1});
   assert(close.size()==1 && close.front().token==35);
   // Four tentative rows, then one replayed root. Replay must also use the thinking route.
-  assert(model.proposed==3 && model.widths==std::vector<int>(7,12));
+  assert(model.proposed==3 && model.widths==std::vector<int>({10,10,12,12,12,12,12}));
   session.VerifyStep({1});
   assert(model.proposed==6 && model.rollbacks==2);
   assert(std::all_of(model.widths.begin()+7,model.widths.end(),[](int k){return k==kTop;}));
@@ -1817,13 +1817,16 @@ void CheckThinkingRoutes() {
   r.phases.think_moe_end=6;
   Refused([&] { session.Open(1,r); });
   r.phases.think_moe_end=3;
+  r.phases.think_moe_start=4;
+  Refused([&] { session.Open(1,r); });
+  r.phases.think_moe_start=2;
   model.widths.clear();
   assert(session.Open(1,r).front().cached_tokens==2);
   session.PrefillBatch({1});
   assert(model.widths==std::vector<int>({12,10,10}));
   session.Close(1);
   r.phases={};
-  assert(!session.Open(1,r).front().cached_tokens);
+  assert(session.Open(1,r).front().cached_tokens==2);
   session.Close(1);
 }
 
@@ -1910,7 +1913,7 @@ static auto PhaseRun(int slots,int spec,int lookup) {
     for (size_t j=0;j<t.routes.size();++j) {
       const int n=int(j)-PhaseTrace::prompt+1;
       const bool thinking=n<=2, tool=n==5 || n==6;
-      const MoeRoute expected=thinking ? MoeRoute{widths[i],i==3} : MoeRoute{};
+      const MoeRoute expected=n>0 && thinking ? MoeRoute{widths[i],i==3} : MoeRoute{};
       assert(t.routes[j]==expected);
       const auto& race=t.races[j];
       assert(race.screen==(!tool || i<2));
@@ -1932,9 +1935,9 @@ void CheckOptionalThinking() {
     void SetRace(Race r) override { race=r; }
     void Target(std::span<const int> ids,int pos,int rows) override {
       Fake::Target(ids,pos,rows);
-      if (!pos) {
-        assert(RouteAt(0).top_k==12);
-        greedy[0]=first;
+      if (!pos || (resumed && pos==3)) {
+        assert(RouteAt(0).top_k==(pos ? 12 : kTop));
+        if (rows) greedy[0]=first;
       } else {
         const bool thinking=resumed || first==kThinkStart;
         assert(RouteAt(0).top_k==(thinking ? 12 : kTop));
@@ -1951,8 +1954,10 @@ void CheckOptionalThinking() {
     r.phases.tool_sampling=crucible::sampling::Options{.7,0,1,.005,42};
     r.phases.tool_start_id=kToolCalls; r.phases.tool_end_id=kEos;
     model.first=first;
-    for (int boundary:{-1,2,3}) {
-      model.resumed=boundary==3;
+    // A replay may end on either optional opening marker without starting a new turn.
+    for (auto [boundary,start] : {std::pair{-1,-1}, {2,-1}, {3,-1}, {-1,3}, {3,3}}) {
+      model.resumed=boundary==3 || start==3;
+      r.phases.think_moe_start=start;
       if (model.resumed) r.ids={1,3,4,kThinkStart,123,last};
       else r.ids={1,last};
       r.penalty_prompt=boundary;
@@ -2027,12 +2032,14 @@ static int CheckRouteTurn(NemoSession& session, RoutedModel& model, const OpenRe
   assert(reply.size() == size_t(r.max_tokens) && model.logits.size() == reply.size());
   const int k = r.phases.think_moe_top_k;
   const MoeRoute thinking{k, k != kTop && r.phases.think_moe_alpha_norm};
-  const int split = r.phases.in_thinking ? int(r.ids.size()) : std::max(0, r.phases.think_moe_end);
-  if (k != kTop) assert(cached <= split);
+  const auto& p = r.phases;
+  const int start = p.think_moe_start >= 0 ? int(p.think_moe_start) : p.think_moe_end > 0 ? 0 : int(r.ids.size());
+  const int split = p.in_thinking ? int(r.ids.size()) : p.think_moe_end;
+  if (k != kTop) assert(cached <= start);
   if (r.cache_control != "auto") assert(cached == 0);
   uint32_t state = 0;
   for (int i = 0; i < int(r.ids.size()); ++i)
-    state = RoutedModel::Advance(state, r.ids[i], i < split ? thinking : MoeRoute{}, r.ablate);
+    state = RoutedModel::Advance(state, r.ids[i], start <= i && i < split ? thinking : MoeRoute{}, r.ablate);
   bool active = r.phases.in_thinking;
   for (int i = 0; i < r.max_tokens; ++i) {
     const auto head = RoutedModel::Head(state, int(r.ids.size()) + i == model.close_at);
@@ -2068,9 +2075,10 @@ static void CheckRouteIsolation(bool paged) {
   ablated.ablate = true;
   other.tenant[0] = 1;
   const std::array cases{RoutedPrompt(128, kTop), base, RoutedPrompt(128, 16), alpha, ablated, other};
-  for (int hit : {0, 128}) {
-    for (const auto& r : cases) assert(CheckRouteTurn(session, model, r) == hit);
-  }
+  // Width and normalization affect decode, but ablation and tenancy still isolate prompts.
+  for (size_t i = 0; i < cases.size(); ++i)
+    assert(CheckRouteTurn(session, model, cases[i]) == (i >= 1 && i <= 3 ? 128 : 0));
+  for (const auto& r : cases) assert(CheckRouteTurn(session, model, r) == 128);
   if (paged) {
     const auto admitted = session.SubmitFifo(100, ablated);
     assert(admitted.status == crucible::AdmitStatus::Admitted && admitted.matched_prefix_tokens == 128);
@@ -2078,14 +2086,17 @@ static void CheckRouteIsolation(bool paged) {
   }
   auto output = base;
   output.phases.in_thinking = false;
-  assert(CheckRouteTurn(session, model, output) == 0);
+  assert(CheckRouteTurn(session, model, output) == 128);
   assert(CheckRouteTurn(session, model, base) == 128);
   auto split = output;
   split.phases.think_moe_end = 77;
   split.cache_prefix_tokens = 31;
   split.shared_prefix_tokens = 109;
   assert(CheckRouteTurn(session, model, split) == 0);
-  assert(CheckRouteTurn(session, model, split) == 77);
+  assert(CheckRouteTurn(session, model, split) == 0);  // Legacy replay starts at zero.
+  split.phases.think_moe_start = 71;
+  assert(CheckRouteTurn(session, model, split) == 0);
+  assert(CheckRouteTurn(session, model, split) == 71);
   assert(CheckRouteTurn(session, model, base) == 128);
   auto branch = RoutedPrompt(160);
   branch.ids[31]++;
@@ -2108,6 +2119,12 @@ static void CheckRoutedFifo() {
   auto r = RoutedPrompt(128);
   assert(CheckRouteTurn(session, model, r) == 0);
   auto invalid = r;
+  for (int64_t start : {-2LL, 129LL, 1LL << 32}) {
+    invalid.phases.think_moe_start = start;
+    Refused([&] { session.Open(1, invalid); });
+    Refused([&] { session.SubmitFifo(100, invalid); });
+  }
+  invalid.phases.think_moe_start = -1;
   invalid.phases.think_moe_top_k += 256;
   Refused([&] { session.SubmitFifo(100, invalid); });
   auto submit = [&](int match) {
@@ -2118,9 +2135,12 @@ static void CheckRoutedFifo() {
     assert(session.PagePool()->Counts().cold_cached_pages == 2);
   };
   r.phases.in_thinking = false;
-  submit(0);
+  submit(128);
   r.phases.think_moe_end = 77;
+  submit(0);
+  r.phases.think_moe_start = 70;
   submit(64);
+  r.phases.think_moe_start = 128;
   r.phases.think_moe_end = 128;
   submit(128);
   r.cache_control = "refresh";
@@ -2134,6 +2154,7 @@ static void CheckRoutedFifo() {
   auto warm = RoutedPrompt(128);
   assert(session.SubmitFifo(101, r).status == crucible::AdmitStatus::Admitted);
   warm.phases.in_thinking = false;
+  warm.phases.think_moe_start = 70;
   warm.phases.think_moe_end = 77;
   assert(session.SubmitFifo(102, warm).status == crucible::AdmitStatus::Queued);
   assert(session.SubmitFifo(102, warm).status == crucible::AdmitStatus::RejectedDuplicate);
@@ -2180,15 +2201,60 @@ static void CheckRouteTail(bool paged, bool rebase) {
   if (paged) fs::remove_all(opts.state_dir);
 }
 
-static void CheckRoutedPause() {
+static void CheckReplayParity(bool paged) {
   RoutedModel model;
-  model.close_at = 67;
+  model.paged = paged;
+  model.close_at = 69;
+  NemoSession session(model, 1024, false, 192, true);
+  auto r = RoutedPrompt(65, 14);
+  r.phases.think_moe_alpha_norm = true;
+  r.max_tokens = 80;
+  const auto tokens = RunTurn(session, 1, r);
+  const auto logits = model.logits;
+  assert(tokens[4] == kThinkEnd);
+  for (int pause : {3, 5, 72}) {
+    auto replay = r;
+    replay.ids.insert(replay.ids.end(), tokens.begin(), tokens.begin() + pause);
+    replay.max_tokens -= pause;
+    replay.phases.think_moe_start = 65;
+    if (pause > 4) {
+      replay.phases.in_thinking = false;
+      replay.phases.think_moe_end = 69;
+    }
+    // A refresh crosses both boundaries in one chunk, including a private branch and a full page.
+    replay.shared_prefix_tokens = int(replay.ids.size()) - 1;
+    for (bool refresh : {true, false}) {
+      replay.cache_control = refresh ? "refresh" : "auto";
+      model.logits.clear();
+      int cached = -1;
+      const auto tail = RunTurn(session, 1, replay, &cached);
+      assert(cached == (refresh ? 0 : 65));
+      assert(std::ranges::equal(tail, std::span(tokens).subspan(pause)));
+      assert(std::ranges::equal(model.logits, std::span(logits).subspan(pause)));
+      if (paged) assert(session.PagePool()->Counts().cold_cached_pages == 1);
+    }
+    replay.phases = {};
+    assert(session.Open(2, replay).front().cached_tokens == 65);
+    session.Close(2);
+  }
+}
+
+static void CheckRoutedPause(int close_at) {
+  RoutedModel model;
+  model.close_at = close_at;
   NemoPagedOptions opts;
   opts.kv_pool_pages = 5;
   NemoSession session(model, 1024, false, 192, true, 2, {}, opts);
-  session.Open(2, RoutedPrompt(128, 16));
-  auto r = RoutedPrompt(65);
+  auto r = RoutedPrompt(65, 14);
   r.max_tokens = 200;
+  r.cache_control = "bypass";
+  const auto expected = RunTurn(session, 1, r);
+  const auto logits = model.logits;
+  model.logits.clear();
+
+  // Reserve two pages so the newer request pauses on its fourth page.
+  session.Open(2, RoutedPrompt(128, 16));
+  r.cache_control = "auto";
   session.Open(1, r);
   auto events = session.PrefillBatch({1});
   for (;;) {
@@ -2197,17 +2263,53 @@ static void CheckRoutedPause() {
     if (events.back().kind == kEventPaused) break;
     events = session.Step({1});
   }
-  assert(r.ids[67] == kThinkEnd && r.ids.size() > 192);
+  assert(r.ids.size() > 192);
   session.Close(2);
   assert(session.PagePool()->Counts().cold_cached_pages == 1);
-  r.max_tokens = 2;
-  r.phases.in_thinking = false;
-  r.phases.think_moe_end = 67;
-  assert(CheckRouteTurn(session, model, r) == 65);
-  assert(session.PagePool()->Counts().cold_cached_pages == 1);
-  r.phases.in_thinking = true;
-  r.phases.think_moe_end = -1;
-  assert(CheckRouteTurn(session, model, r) == 67);
+  r.max_tokens -= int(r.ids.size()) - 65;
+  r.phases.think_moe_start = 65;
+  if (close_at < int(r.ids.size())) {
+    assert(r.ids[close_at] == kThinkEnd);
+    r.phases.in_thinking = false;
+    r.phases.think_moe_end = close_at;
+  }
+  int cached = -1;
+  auto tail = RunTurn(session, 1, r, &cached);
+  assert(cached == 65 && session.PagePool()->Counts().cold_cached_pages == 1);
+  r.ids.insert(r.ids.end(), tail.begin(), tail.end());
+  assert(std::ranges::equal(std::span(r.ids).subspan(65), expected));
+  assert(model.logits == logits);
+}
+
+static void CheckReplayChunks() {
+  struct Trace : RoutedModel {
+    int PassRows() const override { return 64; }
+    std::vector<int> widths;
+    void Target(std::span<const int> ids, int pos, int rows) override {
+      widths.insert(widths.end(), ids.size(), RouteAt(0).top_k);
+      RoutedModel::Target(ids, pos, rows);
+    }
+  } model;
+  model.paged = false;
+  NemoSession session(model, 1024, false, 1, true);
+  for (int start : {0, 63, 64, 65}) {
+    for (int end : {start, 127, 128, 129, 160}) {
+      auto replay = RoutedPrompt(160, 14);
+      replay.cache_control = "refresh";
+      replay.phases.in_thinking = false;
+      replay.phases.think_moe_start = start;
+      replay.phases.think_moe_end = end;
+      model.widths.clear();
+      model.logits.clear();
+      session.Open(1, replay);
+      assert(session.PrefillBatch({1}).empty());
+      assert(session.PrefillBatch({1}).empty());
+      assert(model.logits.empty());
+      assert(session.PrefillBatch({1}).front().kind == CRUCIBLE_EVENT_TOKEN);
+      assert(model.logits.size() == 1 && model.widths.size() == replay.ids.size());
+      for (int i = 0; i < 160; ++i) assert(model.widths[i] == (start <= i && i < end ? 14 : kTop));
+    }
+  }
 }
 
 static void CheckRandomRouteTurns() {
@@ -2232,6 +2334,8 @@ static void CheckRandomRouteTurns() {
     }
     p.in_thinking = rng() % 3 != 0;
     p.think_moe_end = p.in_thinking || rng() % 4 == 0 ? -1 : int(rng() % (r.ids.size() + 1));
+    const auto limit = p.think_moe_end < 0 ? r.ids.size() : size_t(p.think_moe_end);
+    p.think_moe_start = rng() % 3 ? int(rng() % (limit + 1)) : -1;
     r.cache_prefix_tokens = 31;
     r.shared_prefix_tokens = rng() % (r.ids.size() + 1);
     r.cache_control = rng() % 5 ? "auto" : rng() % 2 ? "bypass" : "refresh";
@@ -2252,9 +2356,9 @@ static void CheckRandomPagedRouteTurns() {
   std::mt19937 rng(0x512);
   RoutedModel model;
   NemoPagedOptions opts;
-  opts.kv_pool_pages = 160;  // 16 transcripts x 8 routes, plus private suffixes. No page evictions.
+  opts.kv_pool_pages = 160;  // Keep all 16 transcripts and four tenant/ablation pairs resident.
   NemoSession session(model, 1024, true, 256, false, 1, {}, opts);
-  std::array<bool, 8> stored{};
+  std::array<bool, 4> stored{};
   int hits = 0;
   for (int turn = 0; turn < 2048; ++turn) {
     if (turn % 128 == 0) stored.fill(false);
@@ -2266,16 +2370,17 @@ static void CheckRandomPagedRouteTurns() {
     r.phases.think_moe_alpha_norm = policy & 1;
     if (policy && rng() % 2) {
       r.phases.in_thinking = false;
-      r.phases.think_moe_end = rng() % 4 ? 64 : 0;
+      r.phases.think_moe_start = rng() % 4 ? 64 : 0;
+      r.phases.think_moe_end = 64;
       r.ids.resize(65 + rng() % 128, 314);
     }
     r.max_tokens = 1 + rng() % 6;
     model.close_at = int(r.ids.size()) + int(rng() % 4);
     if (rng() % 8 == 0) r.cache_control = (policy && rng() % 2) ? "refresh" : "bypass";
-    const bool reusable = r.phases.think_moe_end != 0 && r.cache_control != "bypass";
-    const bool expect = reusable && stored[policy] && r.cache_control == "auto";
+    const bool reusable = r.phases.think_moe_start != 0 && r.cache_control != "bypass";
+    const bool expect = reusable && stored[policy / 2] && r.cache_control == "auto";
     assert(CheckRouteTurn(session, model, r) == (expect ? 64 : 0));
-    if (reusable) stored[policy] = true;
+    if (reusable) stored[policy / 2] = true;
     hits += expect;
     session.PagePool()->CheckInvariants();
   }
@@ -2303,17 +2408,17 @@ static void CheckRoutedRestart() {
     auto alpha = r, ablated = r;
     alpha.phases.think_moe_alpha_norm = true;
     ablated.ablate = true;
-    for (const auto& other : {RoutedPrompt(192, kTop), RoutedPrompt(192, 16), alpha, ablated}) {
-      assert(session.Open(2, other).front().cached_tokens == 0);
-      session.Close(2);
-    }
+    assert(session.Open(2, ablated).front().cached_tokens == 0);
+    session.Close(2);
     auto split = r;
     split.phases.in_thinking = false;
     split.phases.think_moe_end = 77;
     assert(session.Open(2, split).front().cached_tokens == 0);
     assert(session.SpillStore()->PagesReloadedTotal() == 0);
     session.Close(2);
-    disk = CheckRouteTurn(session, model, r);
+    disk = CheckRouteTurn(session, model, RoutedPrompt(192, kTop));
+    for (const auto& other : {RoutedPrompt(192, 16), alpha, r})
+      assert(CheckRouteTurn(session, model, other) == 192);
     std::fprintf(stderr, "k=12 cached tokens: cold=%d RAM=%d restart=%d\n", cold, warm, disk);
     assert(cold == 0 && warm == 192 && disk == 192);
     assert(session.SpillStore()->PagesReloadedTotal() == 3);
@@ -2342,7 +2447,7 @@ void CheckRoutedPages() {
   assert(session.PagePool()->Counts().cold_cached_pages==1);
   r.ids.push_back(first);
   r.phases={};
-  assert(!session.Open(2,r).front().cached_tokens);
+  assert(session.Open(2,r).front().cached_tokens==127);
   session.PrefillBatch({2});
   session.Close(2);
   r.phases.think_moe_top_k=10;
@@ -2352,7 +2457,7 @@ void CheckRoutedPages() {
   r.phases.think_moe_top_k=16;
   r.phases.in_thinking=true;
   r.phases.think_end_id=35;
-  assert(!session.Open(4,r).front().cached_tokens);
+  assert(session.Open(4,r).front().cached_tokens==128);
   session.Close(4);
 }
 
@@ -2583,12 +2688,24 @@ int main(int argc,char** argv) {
     CheckLookupDispatch();
     return 0;
   }
+  for (bool paged : {false, true}) {
+    RoutedModel model;
+    model.paged = paged;
+    NemoSession session(model, 1024, false, 128, true);
+    const auto stock = RoutedPrompt(64, kTop);
+    assert(CheckRouteTurn(session, model, stock) == 0);
+    assert(CheckRouteTurn(session, model, RoutedPrompt(128, 14)) == 64);
+    assert(CheckRouteTurn(session, model, RoutedPrompt(128, kTop)) == 128);
+  }
   CheckRoutedRestart();
   for (bool paged : {false, true}) {
     CheckRouteIsolation(paged);
+    CheckReplayParity(paged);
     for (bool rebase : {false, true}) CheckRouteTail(paged, rebase);
   }
-  CheckRoutedPause();
+  CheckRoutedPause(67);
+  CheckRoutedPause(210);
+  CheckReplayChunks();
   CheckRandomRouteTurns();
   CheckRandomPagedRouteTurns();
   CheckRoutedFifo();

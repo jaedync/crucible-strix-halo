@@ -203,6 +203,8 @@ fn nano_thinking_route_replays_only_the_committed_prefix() {
         ..Default::default()
     };
     config.model.arch = "nemochonk".into();
+    let legacy = Shared::new(config.clone(), Arc::new(SystemClock), Arc::new(CaptureSink::default()));
+    config.think_moe_start_ready = true;
     let engine = Shared::new(config, Arc::new(SystemClock), Arc::new(CaptureSink::default()));
     let opts = SubmitOptions::new();
     let ids = [1, 34, 6, 35, 34];
@@ -211,9 +213,13 @@ fn nano_thinking_route_replays_only_the_committed_prefix() {
     assert!(matches!(initial.payload["think_end_id"], Value::Int(35)));
     assert!(matches!(initial.payload["think_moe_top_k"], Value::Int(14)));
     assert!(matches!(initial.payload["think_moe_alpha_norm"], Value::Int(1)));
+    assert!(!initial.payload.contains_key("think_moe_start"));
     let follow = continuation_request(&request, 4, &ids, Some(false));
+    let old = build_job(&legacy, &[1, 34, 6, 35, 34, 7, 35, 8], &follow, &opts).unwrap();
+    assert!(!old.payload.contains_key("think_moe_start"));
     let replay = build_job(&engine, &[1, 34, 6, 35, 34, 7, 35, 8], &follow, &opts).unwrap();
     assert!(matches!(replay.payload["in_thinking"], Value::Int(0)));
+    assert!(matches!(replay.payload.get("think_moe_start"), Some(Value::Int(5))));
     assert!(matches!(replay.payload["think_moe_end"], Value::Int(6)));
     let phased = chat(r#", "max_tokens":8, "think_moe_top_k":12, "output_sampling":{"temperature":0.6}, "tool_sampling":{"temperature":0}"#).unwrap();
     let initial = build_job(&engine, &[1, 3, 4], &phased, &opts).unwrap();
@@ -227,9 +233,12 @@ fn nano_thinking_route_replays_only_the_committed_prefix() {
         engine.stamp(&job, pyjson::loads(r#"{"event":"token","id":9}"#).unwrap());
         assert!(matches!(job.turn_get("think_open"), Some(Value::Bool(true))));
         assert!(matches!(job.payload.get("penalty_prompt"), Some(Value::Int(3))));
+        assert_eq!(job.payload.contains_key("think_moe_start"), req.think_moe_top_k.is_some());
+        assert!(!job.payload.contains_key("think_moe_end"));
     }
     let direct = continuation_request(&phased, 4, &[1, 3, 4], Some(false));
     let skipped = build_job(&engine, &[1, 3, 4, 9, 1234], &direct, &opts).unwrap();
+    assert!(matches!(skipped.payload["think_moe_start"], Value::Int(3)));
     assert!(matches!(skipped.payload["think_moe_end"], Value::Int(3)));
     assert!(matches!(skipped.payload["in_tool_call"], Value::Int(1)));
     let follow = continuation_request(&phased, 4, &ids, Some(false));
