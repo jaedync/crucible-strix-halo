@@ -2315,8 +2315,9 @@ mod tests {
             assert_eq!(spy.max_temp, Some(75));
             assert_eq!(spy.stderr.matches("SSD daily write protection is disabled").count(), usize::from(expected == -1));
         }
-        for (flag, value) in [("--state-disk-write-gib-per-day", "-1"), ("--state-disk-write-gib-per-day", "Unlimited!"),
-            ("--state-disk-write-gib-per-day", "65537"), ("--state-disk-max-temp-c", "-1")] {
+        for (flag, value) in [("--state-disk-write-gib-per-day", "-1"), ("--state-disk-write-gib-per-day", "-0"),
+            ("--state-disk-write-gib-per-day", "Unlimited!"), ("--state-disk-write-gib-per-day", "65537"),
+            ("--state-disk-max-temp-c", "-1"), ("--state-disk-max-temp-c", "-0")] {
             let mut spy = SpyStartup::new(["crucible", "/ckpt", "--state-dir", "/cache/states", flag, value].map(String::from).to_vec());
             assert_eq!(main(&mut spy), Flow::Exit(2), "{}", spy.stderr);
             assert!(spy.stderr.contains(flag), "{}", spy.stderr);

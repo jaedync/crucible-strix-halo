@@ -256,11 +256,13 @@ inline std::optional<int> ReadNvmeTempFromSysfs(const std::filesystem::path& sys
     return std::nullopt;
   }
 }
-// Resolve backing NVMe controller(s) for `dir` via /sys/dev/block/<maj>:<min> and read max hwmon temperature.
-// When the backing block device resolves cleanly and has no NVMe controller (e.g. SATA/USB), returns nullopt
-// rather than false-positiving on an unrelated hot NVMe drive.
-inline std::optional<int> ReadNvmeTempCelsius(const std::filesystem::path& dir,
-                                              const std::filesystem::path& sysfs_root = "/sys") noexcept {
+// Resolve backing NVMe controller(s) for `dir` via /sys/dev/block/<maj>:<min>.
+// Sets `confirmed_non_nvme = true` when the backing block device resolves cleanly and has no NVMe
+// controller (e.g. SATA/USB), so callers avoid false-positiving on an unrelated hot NVMe drive.
+inline std::optional<int> ReadNvmeTempCelsiusImpl(const std::filesystem::path& dir,
+                                                  const std::filesystem::path& sysfs_root,
+                                                  bool& confirmed_non_nvme) noexcept {
+  confirmed_non_nvme = false;
   try {
     std::vector<std::string> controllers;
     bool resolved_block_dev = false;
@@ -298,11 +300,28 @@ inline std::optional<int> ReadNvmeTempCelsius(const std::filesystem::path& dir,
         }
       }
     }
-    if (resolved_block_dev && controllers.empty()) return std::nullopt;
+    if (resolved_block_dev && controllers.empty()) {
+      confirmed_non_nvme = true;
+      return std::nullopt;
+    }
     return ReadNvmeTempFromSysfs(sysfs_root, controllers);
   } catch (...) {
     return std::nullopt;
   }
+}
+inline std::optional<int> ReadNvmeTempCelsius(const std::filesystem::path& dir,
+                                              const std::filesystem::path& sysfs_root = "/sys") noexcept {
+  bool confirmed_non_nvme = false;
+  return ReadNvmeTempCelsiusImpl(dir, sysfs_root, confirmed_non_nvme);
+}
+// Gate variant: confirmed non-NVMe storage returns 0 C (never trips a positive threshold);
+// NVMe or unresolved storage with an unreadable sensor returns nullopt so the opt-in gate fails closed.
+inline std::optional<int> ReadNvmeTempCelsiusForGate(const std::filesystem::path& dir,
+                                                     const std::filesystem::path& sysfs_root = "/sys") noexcept {
+  bool confirmed_non_nvme = false;
+  const auto temp = ReadNvmeTempCelsiusImpl(dir, sysfs_root, confirmed_non_nvme);
+  if (confirmed_non_nvme) return 0;
+  return temp;
 }
 // The local calendar day, as YYYY-MM-DD.
 inline std::string StateToday() {
@@ -418,7 +437,7 @@ class StateDisk {
     if (!options_.log) options_.log = [](const std::string& line) { std::fprintf(stderr, "%s\n", line.c_str()); };
     if (!options_.free_space) options_.free_space = [this] { return FreeSpace(); };
     if (!options_.today) options_.today = StateToday;
-    if (!options_.nvme_temp_celsius) options_.nvme_temp_celsius = [this] { return ReadNvmeTempCelsius(dir_); };
+    if (!options_.nvme_temp_celsius) options_.nvme_temp_celsius = [this] { return ReadNvmeTempCelsiusForGate(dir_); };
     options_.io_threads = std::clamp(options_.io_threads, 1, 16);
     options_.max_states = std::max<size_t>(options_.max_states, 1);
     if (!IdentityDirectory(options_.directory) || options_.identity.empty())
@@ -1715,6 +1734,7 @@ class StateDisk {
     return std::count(derived.begin(), derived.end(), true) == std::ptrdiff_t(job.derive.blocks);
   }
   // Writer thread only: cached read-only NVMe temperature check before starting a spill.
+  // Fails closed when the user opted into thermal_pause_celsius > 0 and the sensor cannot be read.
   bool ThermalPaused(int& hot_temp_c) {
     if (options_.thermal_pause_celsius <= 0 || !options_.nvme_temp_celsius) return false;
     const double now = Now();
@@ -1722,11 +1742,12 @@ class StateDisk {
       thermal_cached_c_ = options_.nvme_temp_celsius();
       thermal_checked_at_ = now;
     }
-    if (thermal_cached_c_ && *thermal_cached_c_ >= options_.thermal_pause_celsius) {
-      hot_temp_c = *thermal_cached_c_;
+    if (!thermal_cached_c_ || *thermal_cached_c_ >= options_.thermal_pause_celsius) {
+      hot_temp_c = thermal_cached_c_.value_or(-1);
       if (now - thermal_logged_at_ >= options_.thermal_log_seconds) {
         thermal_logged_at_ = now;
-        Log("state_disk thermal_pause temp_c=" + std::to_string(hot_temp_c) +
+        Log("state_disk thermal_pause temp_c=" +
+            (thermal_cached_c_ ? std::to_string(hot_temp_c) : std::string("unavailable")) +
             " threshold_c=" + std::to_string(options_.thermal_pause_celsius) + " action=skip_spill");
       }
       return true;
@@ -1741,7 +1762,8 @@ class StateDisk {
         std::lock_guard lock(mutex_);
         ++stats_.refused_thermal;
       }
-      return "result=refused reason=thermal temp_c=" + std::to_string(hot_temp_c);
+      return "result=refused reason=thermal temp_c=" +
+             (hot_temp_c >= 0 ? std::to_string(hot_temp_c) : std::string("unavailable"));
     }
     const double start = Now();
     const Snapshot& snapshot = *job.snapshot;

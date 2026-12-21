@@ -295,12 +295,32 @@ fn state_dir_has_no_foreign_files(path: &Path, my_uid: u32) -> Result<(), String
 }
 
 // A local filesystem and its actual block device must both be identifiable.
-fn local_ssd(sys: &Path, dev: libc::dev_t, fs_type: i64) -> bool {
-    if !matches!(fs_type, 0xef53 | 0x5846_5342 | 0xf2f5_2010 | 0x9123_683e) {
-        return false; // ext, XFS, F2FS or Btrfs only
+fn resolve_mountinfo_btrfs_source(proc: &Path, dev_id: &str) -> Option<String> {
+    let text = std::fs::read_to_string(proc.join("self/mountinfo")).ok()?;
+    for line in text.lines() {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.len() < 10 || fields[2] != dev_id {
+            continue;
+        }
+        let sep = fields.iter().position(|&f| f == "-")?;
+        let fs_type = *fields.get(sep + 1)?;
+        let source = *fields.get(sep + 2)?;
+        if fs_type == "btrfs" && source.starts_with("/dev/") {
+            return Some(source.to_string());
+        }
     }
-    let id = format!("{}:{}", libc::major(dev), libc::minor(dev));
-    let Ok(mut disk) = sys.join("dev/block").join(id).canonicalize() else { return false };
+    None
+}
+
+fn is_local_pci_nvme_controller(sys: &Path, ctrl_path: &Path) -> bool {
+    let Ok(ctrl) = ctrl_path.canonicalize() else { return false };
+    let Ok(rel) = ctrl.strip_prefix(sys.join("devices")) else { return false };
+    let Some(first) = rel.iter().next() else { return false };
+    first.as_bytes().starts_with(b"pci")
+        && ctrl.parent().and_then(Path::file_name) == Some("nvme".as_ref())
+}
+
+fn local_ssd_block(sys: &Path, mut disk: PathBuf) -> bool {
     if disk.join("partition").exists() {
         disk.pop();
     }
@@ -308,15 +328,83 @@ fn local_ssd(sys: &Path, dev: libc::dev_t, fs_type: i64) -> bool {
     let Some(first) = relative.iter().next() else { return false };
     let Some(name) = disk.file_name().and_then(|n| n.to_str()) else { return false };
     // Device-mapper, virtio and network volumes can report zero without a local SSD.
-    let nvme = name.starts_with("nvme") && disk.ancestors().nth(2).and_then(Path::file_name) == Some("nvme".as_ref());
-    let sata = name.starts_with("sd") && relative.iter().any(|p| {
-        p.to_str().and_then(|s| s.strip_prefix("ata")).is_some_and(|n| n.parse::<u32>().is_ok())
-    });
+    let nvme_direct = first.as_bytes().starts_with(b"pci")
+        && name.starts_with("nvme")
+        && disk.ancestors().nth(2).and_then(Path::file_name) == Some("nvme".as_ref());
+    let nvme_multipath = first == "virtual"
+        && name.starts_with("nvme")
+        && disk.parent().and_then(Path::file_name).and_then(|n| n.to_str()).is_some_and(|s| s.starts_with("nvme-subsys"))
+        && disk.ancestors().nth(2).and_then(Path::file_name) == Some("nvme-subsystem".as_ref())
+        && disk.parent().is_some_and(|subsys| {
+            let Ok(entries) = std::fs::read_dir(subsys) else { return false };
+            let mut found = false;
+            for entry in entries.flatten() {
+                let fname = entry.file_name();
+                let Some(s) = fname.to_str() else { continue };
+                if let Some(rest) = s.strip_prefix("nvme") {
+                    if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
+                        if !is_local_pci_nvme_controller(sys, &entry.path()) {
+                            return false;
+                        }
+                        found = true;
+                    }
+                }
+            }
+            found
+        });
+    let sata = first.as_bytes().starts_with(b"pci")
+        && name.starts_with("sd")
+        && relative.iter().any(|p| {
+            p.to_str().and_then(|s| s.strip_prefix("ata")).is_some_and(|n| n.parse::<u32>().is_ok())
+        });
     let block = sys.join("block").join(name);
-    if !first.as_bytes().starts_with(b"pci") || !(nvme || sata) || !block.canonicalize().is_ok_and(|p| p == disk) {
+    if !(nvme_direct || nvme_multipath || sata) || !block.canonicalize().is_ok_and(|p| p == disk) {
         return false;
     }
     std::fs::read_to_string(block.join("queue/rotational")).is_ok_and(|v| v.trim() == "0")
+}
+
+fn local_ssd(sys: &Path, proc: &Path, dev: libc::dev_t, fs_type: i64) -> bool {
+    if !matches!(fs_type, 0xef53 | 0x5846_5342 | 0xf2f5_2010 | 0x9123_683e) {
+        return false; // ext, XFS, F2FS or Btrfs only
+    }
+    let id = format!("{}:{}", libc::major(dev), libc::minor(dev));
+    let disk = match sys.join("dev/block").join(&id).canonicalize() {
+        Ok(d) => d,
+        Err(_) if fs_type == 0x9123_683e => {
+            // Btrfs subvolumes report an anonymous st_dev (0:N); resolve the backing /dev block node from mountinfo.
+            let Some(source) = resolve_mountinfo_btrfs_source(proc, &id) else { return false };
+            let src_path = Path::new(&source);
+            let name = if src_path.parent() == Some(Path::new("/dev")) {
+                src_path.file_name().map(std::ffi::OsStr::to_os_string)
+            } else {
+                src_path.canonicalize().ok().and_then(|p| p.file_name().map(std::ffi::OsStr::to_os_string))
+            };
+            let Some(name) = name else { return false };
+            let Ok(d) = sys.join("class/block").join(&name).canonicalize() else { return false };
+            // If sys/fs/btrfs exposes multiple member devices for this volume, require every member to be a local SSD.
+            if let Ok(entries) = std::fs::read_dir(sys.join("fs/btrfs")) {
+                for entry in entries.flatten() {
+                    let devices = entry.path().join("devices");
+                    if devices.join(&name).exists() {
+                        let Ok(members) = std::fs::read_dir(&devices) else { return false };
+                        let mut count = 0usize;
+                        for member in members.flatten() {
+                            let Ok(m) = member.path().canonicalize() else { return false };
+                            if !local_ssd_block(sys, m) {
+                                return false;
+                            }
+                            count += 1;
+                        }
+                        return count > 0;
+                    }
+                }
+            }
+            d
+        }
+        Err(_) => return false,
+    };
+    local_ssd_block(sys, disk)
 }
 
 fn suggest_state_dir(family: &str, rope: Option<&str>) -> bool {
@@ -409,7 +497,7 @@ pub fn probe_live_state_dir(path: &Path) -> Result<StateDirProbe, String> {
         return Err(format!("filesystem on {} is {fs_name}", probe.display()));
     }
     let dev = std::fs::metadata(probe).map_err(|e| e.to_string())?.dev();
-    if !local_ssd(Path::new("/sys"), dev, sfs.f_type) {
+    if !local_ssd(Path::new("/sys"), Path::new("/proc"), dev, sfs.f_type) {
         return Err("cannot confirm a local SSD".into());
     }
     let free_bytes = hf_hub::available_disk_bytes(probe)?;
@@ -677,16 +765,20 @@ fn apply_ple_margin(
     host: &HostMemory,
     flags: &PreFlightFlags,
     explicit_margin: Option<i64>,
+    paged_qsa: bool,
     rec: &mut uma_fit::UmaDefaults,
     need: &mut uma_fit::UmaBudget,
 ) -> Option<String> {
     use crate::sched::slot_lru::{
         guard_prompt_cache_ram_margin, PromptCacheRamMarginRequest, DEFAULT_PROMPT_CACHE_RAM_MARGIN_GIB,
     };
+    let requested_cache_mib = flags.explicit_cache_mib.unwrap_or(rec.conversation_cache_mib);
+    if !paged_qsa && requested_cache_mib <= 0 {
+        return None;
+    }
     let available_for_cache_and_reserve_mib = uma_fit::effective_budget_bytes(host)
         .map(|budget| budget.saturating_sub(need.device()) / (1u64 << 20));
     let margin_gib = explicit_margin.unwrap_or(DEFAULT_PROMPT_CACHE_RAM_MARGIN_GIB);
-    let requested_cache_mib = flags.explicit_cache_mib.unwrap_or(rec.conversation_cache_mib);
     let dec = guard_prompt_cache_ram_margin(PromptCacheRamMarginRequest {
         available_for_cache_and_reserve_mib,
         requested_cache_mib,
@@ -707,14 +799,19 @@ fn apply_ple_margin(
     }
     let cache = flags.explicit_cache_mib.unwrap_or(rec.conversation_cache_mib);
     let reserve = dec.effective_host_reserve_mib;
-    if !flags.has_host_reserve || dec.raised_reserve {
+    let apply_reserve = paged_qsa || cache > 0;
+    if apply_reserve && (!flags.has_host_reserve || dec.raised_reserve) {
         rec.host_reserve_mib = reserve;
         need.reserve = need.reserve.max((reserve as u64) << 20);
     }
-    if !dec.raised_reserve && cache == requested_cache_mib {
+    if !(apply_reserve && dec.raised_reserve) && cache == requested_cache_mib {
         return None;
     }
-    Some(format!("crucible: PLE page-cache RAM margin ({margin_gib} GiB): --conversation-cache-mib {cache} --host-reserve-mib {reserve}"))
+    if apply_reserve {
+        Some(format!("crucible: PLE page-cache RAM margin ({margin_gib} GiB): --conversation-cache-mib {cache} --host-reserve-mib {reserve}"))
+    } else {
+        Some(format!("crucible: PLE page-cache RAM margin ({margin_gib} GiB): --conversation-cache-mib {cache}"))
+    }
 }
 
 /// Resolve `--dsv41-expert-store` the way `run.rs` resolves `m.expanduser` + `m.fs`: expand a
@@ -1045,7 +1142,7 @@ fn prepare_for_backend(
                     vision: try_vision,
                 }.budget(&ckpt, &fp, storage, moe);
                 if ple_host_active && fp.ple_bytes > 0 {
-                    ple_margin_note = apply_ple_margin(host, &flags, explicit_margin, &mut rec, &mut need);
+                    ple_margin_note = apply_ple_margin(host, &flags, explicit_margin, paged_qsa, &mut rec, &mut need);
                 }
                 need
             });
@@ -2405,6 +2502,76 @@ mod tests {
             prepare_serve_with(&argv_bad, None, &host_96, &HfOptions::default(), &MtpFetchOptions::default()).is_err()
         );
 
+        // Explicit --conversation-cache-mib 0 on a non-paged PLE model must not raise reserve or emit PLE margin note.
+        let argv_no_cache: Vec<String> = [
+            "crucible",
+            "--no-auto-mtp",
+            "--conversation-cache-mib",
+            "0",
+            dir.to_str().unwrap(),
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let prep_no_cache =
+            prepare_serve_with(&argv_no_cache, None, &host_96, &HfOptions::default(), &MtpFetchOptions::default())
+                .unwrap();
+        assert!(
+            !prep_no_cache.notes.iter().any(|n| n.contains("PLE page-cache RAM margin")),
+            "cache=0 non-paged PLE must not emit PLE margin note: {:?}",
+            prep_no_cache.notes
+        );
+        assert!(
+            !prep_no_cache.argv.iter().any(|a| a == "--host-reserve-mib"),
+            "cache=0 non-paged PLE must not inject --host-reserve-mib: {:?}",
+            prep_no_cache.argv
+        );
+
+        // Tight RAM that clamps default cache down to 0 on non-paged PLE must not raise reserve or refuse a fitting layout.
+        let host_tight = HostMemory {
+            mem_total_kb: Some(88 * 1024 * 1024),
+            mem_available_kb: Some(86 * 1024 * 1024),
+            hard_cap_kb: None,
+            kfd_gfx: vec!["gfx1151".into()],
+            class: MemoryClass::Mid96G,
+        };
+        let prep_tight =
+            prepare_serve_with(&argv_def, None, &host_tight, &HfOptions::default(), &MtpFetchOptions::default())
+                .unwrap();
+        let tight_cache_pos = prep_tight.argv.iter().position(|a| a == "--conversation-cache-mib").unwrap();
+        assert_eq!(prep_tight.argv[tight_cache_pos + 1], "0");
+        assert!(
+            !prep_tight.argv.iter().any(|a| a == "--host-reserve-mib"),
+            "clamped cache=0 non-paged PLE must not inject --host-reserve-mib: {:?}",
+            prep_tight.argv
+        );
+        for note in &prep_tight.notes {
+            if note.contains("PLE page-cache RAM margin") {
+                assert!(
+                    !note.contains("--host-reserve-mib"),
+                    "clamped cache=0 note must omit --host-reserve-mib: {note}"
+                );
+            }
+        }
+
+        // Explicit positive --conversation-cache-mib on non-paged PLE still raises host reserve and emits note.
+        let argv_pos_cache: Vec<String> = [
+            "crucible",
+            "--no-auto-mtp",
+            "--conversation-cache-mib",
+            "1024",
+            dir.to_str().unwrap(),
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let prep_pos =
+            prepare_serve_with(&argv_pos_cache, None, &host_96, &HfOptions::default(), &MtpFetchOptions::default())
+                .unwrap();
+        let pos_res = prep_pos.argv.iter().position(|a| a == "--host-reserve-mib").unwrap();
+        assert_eq!(prep_pos.argv[pos_res + 1], "14336");
+        assert!(prep_pos.notes.iter().any(|n| n.contains("PLE page-cache RAM margin") && n.contains("--host-reserve-mib 14336")));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2510,17 +2677,23 @@ mod tests {
 
     #[test]
     fn opt_in_setup_requires_a_local_solid_state_device() {
-        let sys = std::env::temp_dir().join(format!("crucible-ssd-sys-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("crucible-ssd-sys-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let sys = root.join("sys");
+        let proc = root.join("proc");
+        std::fs::create_dir_all(proc.join("self")).unwrap();
         let disk = sys.join("devices/pci0000:00/0000:01:00.0/nvme/nvme0/nvme0n1");
         std::fs::create_dir_all(sys.join("block")).unwrap();
+        std::fs::create_dir_all(sys.join("class/block")).unwrap();
         std::os::unix::fs::symlink(&disk, sys.join("block/nvme0n1")).unwrap();
         std::fs::create_dir_all(disk.join("nvme0n1p1")).unwrap();
+        std::os::unix::fs::symlink(disk.join("nvme0n1p1"), sys.join("class/block/nvme0n1p1")).unwrap();
         std::fs::create_dir_all(disk.join("queue")).unwrap();
         std::fs::create_dir_all(sys.join("dev/block")).unwrap();
         std::os::unix::fs::symlink(disk.join("nvme0n1p1"), sys.join("dev/block/259:1")).unwrap();
         std::fs::write(disk.join("nvme0n1p1/partition"), "1").unwrap();
         let dev = libc::makedev(259, 1);
-        let check = |fs| local_ssd(&sys, dev, fs);
+        let check = |fs| local_ssd(&sys, &proc, dev, fs);
         assert!(!check(0xef53));
         for (value, expected) in [("0\n", true), ("1", false), ("?", false), ("0", true)] {
             std::fs::write(disk.join("queue/rotational"), value).unwrap();
@@ -2529,7 +2702,43 @@ mod tests {
                 assert!(!check(fs));
             }
         }
-        assert!(!local_ssd(&sys, libc::makedev(8, 0), 0xef53));
+        // Btrfs subvolume with anonymous st_dev (0:25) resolves backing /dev/nvme0n1p1 through mountinfo.
+        std::fs::write(
+            proc.join("self/mountinfo"),
+            "26 1 0:25 /@ / rw,relatime shared:1 - btrfs /dev/nvme0n1p1 rw,ssd\n",
+        )
+        .unwrap();
+        std::fs::write(disk.join("queue/rotational"), "0\n").unwrap();
+        assert!(local_ssd(&sys, &proc, libc::makedev(0, 25), 0x9123_683e));
+        std::fs::write(disk.join("queue/rotational"), "1\n").unwrap();
+        assert!(!local_ssd(&sys, &proc, libc::makedev(0, 25), 0x9123_683e));
+        std::fs::write(disk.join("queue/rotational"), "0\n").unwrap();
+
+        // Native Linux NVMe multipath (nvme_core.multipath=Y) backed by local PCIe controller passes;
+        // nvme-fabrics controller under nvme-subsystem is rejected.
+        let mp_ctrl = sys.join("devices/pci0000:00/0000:02:00.0/nvme/nvme2");
+        let mp_subsys = sys.join("devices/virtual/nvme-subsystem/nvme-subsys2");
+        let mp_ns = mp_subsys.join("nvme2n1");
+        std::fs::create_dir_all(&mp_ctrl).unwrap();
+        std::fs::create_dir_all(mp_ns.join("queue")).unwrap();
+        std::fs::write(mp_ns.join("queue/rotational"), "0\n").unwrap();
+        std::os::unix::fs::symlink(&mp_ctrl, mp_subsys.join("nvme2")).unwrap();
+        std::os::unix::fs::symlink(&mp_ns, sys.join("dev/block/259:20")).unwrap();
+        std::os::unix::fs::symlink(&mp_ns, sys.join("block/nvme2n1")).unwrap();
+        assert!(local_ssd(&sys, &proc, libc::makedev(259, 20), 0xef53));
+
+        let fab_ctrl = sys.join("devices/virtual/nvme-fabrics/ctl/nvme3");
+        let fab_subsys = sys.join("devices/virtual/nvme-subsystem/nvme-subsys3");
+        let fab_ns = fab_subsys.join("nvme3n1");
+        std::fs::create_dir_all(&fab_ctrl).unwrap();
+        std::fs::create_dir_all(fab_ns.join("queue")).unwrap();
+        std::fs::write(fab_ns.join("queue/rotational"), "0\n").unwrap();
+        std::os::unix::fs::symlink(&fab_ctrl, fab_subsys.join("nvme3")).unwrap();
+        std::os::unix::fs::symlink(&fab_ns, sys.join("dev/block/259:30")).unwrap();
+        std::os::unix::fs::symlink(&fab_ns, sys.join("block/nvme3n1")).unwrap();
+        assert!(!local_ssd(&sys, &proc, libc::makedev(259, 30), 0xef53));
+
+        assert!(!local_ssd(&sys, &proc, libc::makedev(8, 0), 0xef53));
         for (id, path, expected) in [
             (0, "pci0000:00/ata1/host1/block/sda", true),
             (1, "pci0000:00/virtio0/block/vda", false),
@@ -2541,9 +2750,9 @@ mod tests {
             std::fs::write(device.join("queue/rotational"), "0").unwrap();
             std::os::unix::fs::symlink(&device, sys.join("dev/block").join(format!("8:{id}"))).unwrap();
             std::os::unix::fs::symlink(&device, sys.join("block").join(device.file_name().unwrap())).unwrap();
-            assert_eq!(local_ssd(&sys, libc::makedev(8, id), 0xef53), expected, "{path}");
+            assert_eq!(local_ssd(&sys, &proc, libc::makedev(8, id), 0xef53), expected, "{path}");
         }
-        std::fs::remove_dir_all(sys).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

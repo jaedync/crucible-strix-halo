@@ -202,7 +202,11 @@ pub fn plan(o: &BatchOptions) -> SchedResult<Plan> {
     if let Some(p) = o.prefill {
         add(&["--prefill", &p.to_string()]);
     }
-    if o.conversation_cache_mib != 0 || o.short_streams != 0 || std::env::var_os("CRUCIBLE_LOOP_ADAPTER").is_some() {
+    let has_loop_adapter = match &o.environ {
+        Some(env) => env.contains_key("CRUCIBLE_LOOP_ADAPTER"),
+        None => std::env::var_os("CRUCIBLE_LOOP_ADAPTER").is_some(),
+    };
+    if o.conversation_cache_mib != 0 || o.short_streams != 0 || has_loop_adapter {
         add(&["--conversation-cache-mib", &o.conversation_cache_mib.to_string()]);
     }
     if o.short_streams != 0 {

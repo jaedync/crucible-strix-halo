@@ -129,10 +129,20 @@ fn daily_write_limit(text: &str) -> Result<Arg, Conv> {
     if text.eq_ignore_ascii_case("unlimited") {
         return Ok(Arg::Int(UNLIMITED_WRITE_GIB));
     }
+    if text.trim().starts_with('-') {
+        return Err(Conv::Message("expected 0..65536 or unlimited".into()));
+    }
     match to_int(text) {
         Ok(n @ Arg::Int(0..=65536)) => Ok(n),
         _ => Err(Conv::Message("expected 0..65536 or unlimited".into())),
     }
+}
+
+fn non_negative_int(text: &str) -> Result<Arg, Conv> {
+    if text.trim().starts_with('-') {
+        return Err(Conv::Message("expected a non-negative integer".into()));
+    }
+    to_int(text)
 }
 
 fn actions() -> Vec<Action> {
@@ -647,7 +657,7 @@ fn actions() -> Vec<Action> {
             option_strings: vec!["--state-disk-max-temp-c".into()],
             dest: "state_disk_max_temp_c".into(),
             kind: Kind::Store,
-            convert: Some(to_int),
+            convert: Some(non_negative_int),
             choices: None,
             default: Arg::None,
             default_is_str: false,

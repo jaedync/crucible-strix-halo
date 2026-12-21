@@ -27,14 +27,62 @@ def _disk_free(path):
 
 
 def _local_mount(proc, device):
-    """Match the kernel device number, not a mount name or a prefix of the proposed path."""
+    """Match the kernel device number, not a mount name or a prefix of the proposed path.
+    Returns (fs_type, source) when the mount is a supported local filesystem backed by /dev/, else None."""
     with (proc / "self/mountinfo").open(errors="surrogateescape") as mounts:
         for line in mounts:
             fields = line.split()
             if len(fields) >= 10 and fields[2] == device:
-                return (fields[-4] == "-" and fields[-3] in ("ext4", "xfs", "btrfs", "f2fs")
-                        and fields[-2].startswith("/dev/"))
-    return False
+                try:
+                    sep = fields.index("-")
+                except ValueError:
+                    continue
+                if sep + 2 < len(fields):
+                    fs_type, source = fields[sep + 1], fields[sep + 2]
+                    if fs_type in ("ext4", "xfs", "btrfs", "f2fs") and source.startswith("/dev/"):
+                        return (fs_type, source)
+    return None
+
+
+def _is_local_pci_nvme_controller(sysfs, ctrl_path):
+    try:
+        ctrl = ctrl_path.resolve(strict=True)
+        parts = ctrl.relative_to(sysfs / "devices").parts
+        return bool(parts) and parts[0].startswith("pci") and ctrl.parent.name == "nvme"
+    except (OSError, ValueError, RuntimeError):
+        return False
+
+
+def _is_local_ssd_block(sysfs, drive):
+    if (drive / "partition").is_file():
+        drive = drive.parent  # partitions share the queue of the whole disk
+    # Virtual and network devices can also report rotational=0. Require a physical PCIe NVMe or SATA path.
+    parts = drive.relative_to(sysfs / "devices").parts
+    if not parts:
+        return False
+    nvme_direct = (
+        parts[0].startswith("pci")
+        and bool(re.fullmatch(r"nvme\d+n\d+", drive.name))
+        and drive.parent.parent.name == "nvme"
+    )
+    nvme_multipath = False
+    if (
+        parts[0] == "virtual"
+        and bool(re.fullmatch(r"nvme\d+n\d+", drive.name))
+        and drive.parent.name.startswith("nvme-subsys")
+        and drive.parent.parent.name == "nvme-subsystem"
+    ):
+        ctrls = [p for p in drive.parent.iterdir() if re.fullmatch(r"nvme\d+", p.name)]
+        nvme_multipath = bool(ctrls) and all(_is_local_pci_nvme_controller(sysfs, c) for c in ctrls)
+    sata = (
+        parts[0].startswith("pci")
+        and bool(re.fullmatch(r"sd[a-z]+", drive.name))
+        and any(re.fullmatch(r"ata\d+", p) for p in parts)
+    )
+    block = sysfs / "block" / drive.name
+    if not (nvme_direct or nvme_multipath or sata) or not block.samefile(drive):
+        return False
+    return (block / "queue/rotational").read_bytes().strip() == b"0"
 
 
 def _fs_usage(path):
@@ -180,21 +228,30 @@ class Host:
                         return False
                     folder = folder.parent
             device = f"{os.major(st.st_dev)}:{os.minor(st.st_dev)}"
-            if not stat.S_ISDIR(st.st_mode) or not _local_mount(self.proc, device):
+            mount = _local_mount(self.proc, device) if stat.S_ISDIR(st.st_mode) else None
+            if not mount:
                 return False
-            drive = (self.sysfs / "dev/block" / device).resolve(strict=True)
-            if (drive / "partition").is_file():
-                drive = drive.parent  # partitions share the queue of the whole disk
-            # Virtual and network devices can also report rotational=0. Require a physical PCIe NVMe or SATA path.
-            parts = drive.relative_to(self.sysfs / "devices").parts
-            if not parts or not parts[0].startswith("pci"):
+            fs_type, source = mount
+            dev_block = self.sysfs / "dev/block" / device
+            if dev_block.exists():
+                drive = dev_block.resolve(strict=True)
+            elif fs_type == "btrfs":
+                # Btrfs subvolumes use an anonymous st_dev (0:N); resolve the backing /dev node via mountinfo.
+                src_path = Path(source)
+                dev_name = src_path.name if src_path.parent == Path("/dev") else src_path.resolve(strict=True).name
+                drive = (self.sysfs / "class/block" / dev_name).resolve(strict=True)
+                btrfs_root = self.sysfs / "fs/btrfs"
+                if btrfs_root.is_dir():
+                    for vol in btrfs_root.iterdir():
+                        devices_dir = vol / "devices"
+                        if (devices_dir / dev_name).exists():
+                            members = list(devices_dir.iterdir())
+                            return bool(members) and all(
+                                _is_local_ssd_block(self.sysfs, m.resolve(strict=True)) for m in members
+                            )
+            else:
                 return False
-            nvme = re.fullmatch(r"nvme\d+n\d+", drive.name) and drive.parent.parent.name == "nvme"
-            sata = re.fullmatch(r"sd[a-z]+", drive.name) and any(re.fullmatch(r"ata\d+", p) for p in parts)
-            block = self.sysfs / "block" / drive.name
-            if not (nvme or sata) or not block.samefile(drive):
-                return False
-            return (block / "queue/rotational").read_bytes().strip() == b"0"
+            return _is_local_ssd_block(self.sysfs, drive)
         except (OSError, ValueError, RuntimeError):  # unavailable mount or sysfs data, including broken links
             return False
 

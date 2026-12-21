@@ -906,6 +906,32 @@ class SetupStorageTest(Base):
         state_disk(self.host, "pci0000:00/ata1/host1/block/sda", "", device=(8, 0), fs="xfs")
         self.assertEqual(self.settings(self.host).state_dir, self.folder)
 
+    def test_btrfs_anonymous_device_and_nvme_multipath_ssd_are_eligible(self):
+        # Btrfs subvolumes use anonymous st_dev (0:25) with backing /dev/nvme0n1p2 in mountinfo.
+        state_disk(self.host, fs="btrfs", device=(0, 25))
+        (self.host.sysfs / "dev/block/0:25").unlink()
+        cls = self.host.sysfs / "class/block"
+        cls.mkdir(parents=True, exist_ok=True)
+        part = self.host.sysfs / "devices/pci0000:00/0000:01:00.0/nvme/nvme0/nvme0n1/nvme0n1p2"
+        (cls / "nvme0n1p2").symlink_to(part)
+        self.assertEqual(self.settings(self.host).state_dir, self.folder)
+        (self.host.sysfs / "block/nvme0n1/queue/rotational").write_text("1\n")
+        self.assertIsNone(self.settings(self.host).state_dir)
+
+        # Native Linux NVMe multipath (devices/virtual/nvme-subsystem/nvme-subsys0/nvme0n1) backed by PCIe controller.
+        state_disk(self.host, "virtual/nvme-subsystem/nvme-subsys0/nvme0n1", "", device=(259, 5))
+        ctrl = self.host.sysfs / "devices/pci0000:00/0000:02:00.0/nvme/nvme0"
+        ctrl.mkdir(parents=True, exist_ok=True)
+        (self.host.sysfs / "devices/virtual/nvme-subsystem/nvme-subsys0/nvme0").symlink_to(ctrl)
+        self.assertEqual(self.settings(self.host).state_dir, self.folder)
+
+        # NVMe multipath backed by nvme-fabrics must be rejected.
+        state_disk(self.host, "virtual/nvme-subsystem/nvme-subsys1/nvme1n1", "", device=(259, 6))
+        fab = self.host.sysfs / "devices/virtual/nvme-fabrics/ctl/nvme1"
+        fab.mkdir(parents=True, exist_ok=True)
+        (self.host.sysfs / "devices/virtual/nvme-subsystem/nvme-subsys1/nvme1").symlink_to(fab)
+        self.assertIsNone(self.settings(self.host).state_dir)
+
     def test_network_memory_virtual_and_unknown_filesystems_are_not_eligible(self):
         for fs in ("nfs", "nfs4", "cifs", "smb3", "tmpfs", "overlay", "fuse.sshfs", "unknown"):
             with self.subTest(fs=fs):

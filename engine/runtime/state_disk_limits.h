@@ -13,7 +13,7 @@ inline constexpr int kUnlimitedWriteGiB = -1;
 inline constexpr uint64_t kUnlimitedWriteBytes = UINT64_MAX;
 
 inline int ParseDiskLimit(std::string_view value) {
-  if (value.empty()) return -1;
+  if (value.empty() || value.front() < '0' || value.front() > '9') return -1;
   int n = 0;
   const auto end = value.data() + value.size();
   const auto result = std::from_chars(value.data(), end, n);
