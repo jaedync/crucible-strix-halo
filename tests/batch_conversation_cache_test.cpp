@@ -106,8 +106,8 @@ static void SupersededFirst() {
     assert(c.Capture(x, 8, CacheRetention::Shared) && c.Capture(x, 16, CacheRetention::Session));
     assert(c.Capture(fork, 24, CacheRetention::Session));  // marks x's 16
     assert(c.Hit(x) == 16);
-    assert(c.Capture(y, 16, CacheRetention::Session));     // plain LRU now: the shared 8 leaves
-    assert(c.cache.SupersededEvictions() == 0 && c.Hit(x) == 16 && c.Hit(fork) == 24);
+    assert(c.Capture(y, 16, CacheRetention::Session));  // the older session point leaves, not the shared prefix
+    assert(c.cache.SupersededEvictions() == 0 && c.Hit(x) == 8 && c.Hit(fork) == 24);
   }
   {
     // Fork, then memory runs low before the original branch returns: it falls back to the shared frontier.
@@ -880,7 +880,9 @@ static void SlotFrontiers() {
 // An earlier change moved the digest on purpose: the newest state of a recent conversation now leaves last
 // (kNewest). With that rank off, this trace gives the digest of train 23, ede7ee6b...69ce5, so the tenant key still
 // changes no decision.
-static const std::string kLocalTrace23 = "a9ac1f406282eee975ff2d0ab5208e728ea3b05f76cdddc601ddabab9e6894f6";
+// Issue 165 changes the trace again: speculative saves and same-prefix session saves keep Shared entries as kKept,
+// while trusted unrelated session saves rank Shared entries behind evictable Session entries (kWaiting) so multi-session pressure can still spill them.
+static const std::string kLocalTrace23 = "2396b8a52c711e75f01d1489902732bfa20281978edcb860f609984492919e5a";
 static void LocalTenantUnchanged() {
   BatchConversationCache<Snapshot> cache(64 * 7, {}, 3, kDefaultHostReserve, true);
   cache.SetSlotFrontiers(true);
@@ -1195,8 +1197,7 @@ static void SharedPrefixFloor() {
   // The prefix stays, so a's next turn re-prefills only its own turn past the prefix.
   assert(c.Hit(a) == 8 && c.HitTail(d) == 21 && c.HitTail(e) == 21 && !c.HitTail(b));
   // The bound: one prefix only, the one that the most branches extend (P8: x, y and w; Q16: x and y; Q16 itself is
-  // not a branch, x extends it). Q16 leaves in plain LRU, before the waiting resume points x and y. A Shared entry
-  // that fewer than two branches extend keeps plain LRU too (SupersededFirst: x's 16 and the fork are one branch).
+  // not a branch, x extends it). For a competing shared save Q16 leaves before the waiting points x and y.
   const auto x = Tokens(1000, 40), z = Tokens(5000, 40);
   auto y = Tokens(2000, 40), w = Tokens(3000, 40);
   std::copy(x.begin(), x.begin() + 16, y.begin());
@@ -1205,9 +1206,9 @@ static void SharedPrefixFloor() {
   assert(g.Capture(x, 8, CacheRetention::Shared) && g.Capture(x, 16, CacheRetention::Shared));
   assert(g.Hit(Fork(x, 12, 800)) == 8 && g.Hit(Fork(x, 18, 800)) == 16);  // both prefixes leave probation
   assert(g.Tail(x, 21, true) && g.Tail(y, 21, true) && g.Tail(w, 21, true));  // w is kept, x and y wait
-  assert(g.Tail(z, 21, true));  // full: one entry leaves
+  assert(g.Capture(z, 8, CacheRetention::Shared));  // full: one entry leaves
   assert(g.Hit(Fork(x, 20, 700)) == 8 && g.HitTail(x) == 21 && g.HitTail(y) == 21 && g.HitTail(w) == 21 &&
-         g.HitTail(z) == 21);
+         g.Hit(z) == 8);
 }
 
 // load-miss review M1 (scenario W): the floor outlasts a waiting resume point only when that point extends the floor
@@ -1297,22 +1298,47 @@ static void SharedPrefixProperty() {
       assert(last.contains(h) && last.at(h) == s);
       return h.size();
     };
+    const auto shared = [&] {
+      std::set<uint64_t> serials;
+      cache.ForEachEntry([&](auto, const auto&, const auto& entry, bool) {
+        if (entry->retention == CacheRetention::Shared) serials.insert(entry->serial);
+      });
+      return serials;
+    };
+    const auto own_shared = [&](const std::vector<int>& key) {
+      std::set<uint64_t> serials;
+      cache.ForEachEntry([&](auto ids, const auto&, const auto& entry, bool) {
+        if (entry->retention == CacheRetention::Shared && ids.size() <= key.size() &&
+            std::equal(ids.begin(), ids.end(), key.begin()))
+          serials.insert(entry->serial);
+      });
+      return serials;
+    };
     const auto save = [&](const std::vector<int>& prompt, size_t prefix, size_t restored, const std::vector<int>& tail,
                           bool trusted) {
       for (const auto& f : BatchCacheFrontiers(prompt.size(), prompt.size() - 1, 8, prefix)) {
         if (f.position <= restored) continue;
+        const auto own_before = own_shared(prompt);
+        const auto all_before = shared();
         const uint32_t s = ++serial;
         if (cache.Capture(prompt, policy, f, 64 + f.position * per_token, uint64_t(64) << 30,
                           [&] { return make(prompt, f.position, true, s); }))
           last[std::vector<int>(prompt.begin(), prompt.begin() + f.position)] = s;
+        if (f.retention == CacheRetention::Session) {
+          assert(own_before == own_shared(prompt));
+          if (f.speculative) assert(all_before == shared());
+        }
         assert(cache.Bytes() <= cache.Budget());
       }
+      const auto own_before = own_shared(tail);
+      const auto all_before = shared();
       const uint32_t s = ++serial;
       if (cache.CaptureTail(tail, policy, 64 + tail.size() * per_token, uint64_t(64) << 30,
                             [&] { return make(tail, tail.size(), false, s); }, trusted, false, false, {}, {},
                             prompt.size()))
         last[tail] = s;
-      assert(cache.Bytes() <= cache.Budget());
+      assert(own_before == own_shared(tail) && cache.Bytes() <= cache.Budget());
+      if (!trusted) assert(all_before == shared());
     };
     std::vector<int> sys0(p1), sys1(p2);
     for (size_t i = 0; i < p1; ++i) sys0[i] = 10000000 + int(i);
@@ -1353,8 +1379,7 @@ static void SharedPrefixProperty() {
   }
 }
 
-// Review L3: a Shared prefix that only one branch extends is no floor. It keeps its plain class, so a speculative save
-// may take it (with two branches, SharedPrefixFloor: the save is refused).
+// A single branch is enough to protect a prefix against a session, but not against another shared prefix.
 static void SharedFloorNeedsTwoBranches() {
   const auto base = Tokens(1, 8);
   auto a = Tokens(100, 40);
@@ -1364,8 +1389,9 @@ static void SharedFloorNeedsTwoBranches() {
   assert(c.Capture(a, 8, CacheRetention::Shared));
   assert(c.Hit(Fork(a, 12, 900)) == 8);  // the prefix leaves probation
   assert(c.Tail(a, 21, true) && c.Tail(q, 21, true));  // one branch extends the prefix (a); q does not
-  assert(c.Tail(z, 21));  // full: the speculative save takes the prefix
-  assert(c.Hit(Fork(a, 12, 901)) == 0 && c.HitTail(a) == 21 && c.HitTail(q) == 21 && c.HitTail(z) == 21);
+  assert(!c.Tail(z, 21) && c.Hit(Fork(a, 12, 901)) == 8);
+  assert(c.Capture(z, 8, CacheRetention::Shared));
+  assert(c.Hit(Fork(a, 12, 901)) == 0 && c.HitTail(a) == 21 && c.HitTail(q) == 21 && c.Hit(z) == 8);
 }
 
 // Review L3: ties. Two prefixes that the same number of branches extend: the longer one is the floor (a nested prefix
@@ -1380,7 +1406,7 @@ static void SharedFloorTies() {
     assert(c.Capture(x, 8, CacheRetention::Shared) && c.Capture(x, 16, CacheRetention::Shared));
     assert(c.Hit(Fork(x, 18, 800)) == 16 && c.Hit(Fork(x, 12, 800)) == 8);  // both leave probation; P8 is newer
     assert(c.Tail(x, 21, true) && c.Tail(y, 21, true));  // both live (kept)
-    assert(c.Tail(Tokens(5000, 40), 21, true));  // full: one prefix leaves
+    assert(c.Capture(Tokens(5000, 40), 8, CacheRetention::Shared));  // full: one prefix leaves
     assert(c.Hit(Fork(x, 18, 700)) == 16 && c.Hit(Fork(x, 12, 700)) == 0);
   }
   for (const bool p_newer : {true, false}) {  // the same length: the most recently used prefix is the floor
@@ -1395,7 +1421,7 @@ static void SharedFloorTies() {
     assert(c.Hit(Fork(p, 12, 800)) == 8 && c.Hit(Fork(q, 12, 800)) == 8);
     assert(c.Tail(p1, 21, true) && c.Tail(p2, 21, true) && c.Tail(q1, 21, true) && c.Tail(q2, 21, true));
     assert(c.Hit(Fork(p_newer ? p : q, 12, 801)) == 8);  // this prefix is now the most recently used
-    assert(c.Tail(Tokens(5000, 40), 21, true));  // full: one prefix leaves
+    assert(c.Capture(Tokens(5000, 40), 8, CacheRetention::Shared));  // full: one prefix leaves
     assert(c.Hit(Fork(p, 12, 700)) == (p_newer ? 8u : 0u) && c.Hit(Fork(q, 12, 700)) == (p_newer ? 0u : 8u));
   }
 }
@@ -1554,7 +1580,55 @@ static void AdvanceFrontierAtHostReserve() {
   assert(c.cache.Evictions() == 1 && c.cache.SupersededEvictions() == 1 && spills == 0);
 }
 
+// Issue 165: the slot checkpoints and cut buffer leave less RAM budget than a spilled tail.
+static void TightRestoreBudget() {
+  constexpr size_t mib = 1u << 20, payload = 512 * mib;
+  BatchConversationCache<Snapshot> cache((1024 - 530 - 87) * mib);
+  constexpr uint64_t floor = uint64_t(10) << 30;
+  assert(cache.MakeRoom(payload, floor + payload, {}, {}, floor));
+  assert(cache.Bytes() == 0 && !cache.Reading());
+  assert(!cache.MakeRoom(payload, floor + payload - 1, {}, {}, floor));
+  assert(std::string_view(cache.LastRefusal()) == "host");
+  assert(!cache.MakeRoom(0, UINT64_MAX));
+  const auto ids = Tokens(1, 29471);
+  ConversationPolicy policy;
+  policy.prefill_rows = 4096;
+  assert(!cache.CaptureTail(ids, policy, payload, UINT64_MAX, [] { return std::shared_ptr<Snapshot>{}; }));
+  assert(std::string_view(cache.LastRefusal()) == "budget");
+}
+
+static void SameTurnSharedFrontier() {
+  const auto ids = Tokens(1, 28673), peer = Fork(ids, 24576, 50000);
+  const auto points = BatchCacheFrontiers(ids.size(), 28672, 4096, 24576);
+  assert(points.size() == 2 && points[0].position == 24576 && points[1].position == 28672);
+  for (const bool probation : {true, false}) {
+    Cache c(2, 1, probation);
+    c.policy.prefill_rows = 4096;
+    assert(c.Capture(ids, points[0].position, points[0].retention));
+    assert(!c.Capture(ids, points[1].position, points[1].retention));
+    assert(std::string_view(c.cache.LastRefusal()) == "protected");
+    assert(!c.Tail(ids, 28673, true) && !c.Tail(ids, 28673));
+    assert(c.Hit(peer) == 24576 && c.cache.Evictions() == 0);
+    // Staging the longer spilled state for its owner must not remove the peer's prefix either.
+    assert(c.cache.MakeRoom(64, kDefaultHostReserve + 64));
+    assert(c.Hit(peer) == 24576 && c.cache.Evictions() == 0);
+  }
+  // An eligible Session victim leaves before an older Shared entry.
+  Cache c(1, 2, true);
+  assert(c.Capture(ids, 8, CacheRetention::Shared));
+  assert(c.Capture(ids, 16, CacheRetention::Session));
+  assert(c.Capture(Tokens(100, 40), 16, CacheRetention::Session));
+  assert(c.Hit(ids) == 8 && c.cache.Evictions() == 1);
+  // Even with spare room, an exact-key replacement must not downgrade a shared prompt.
+  Cache roomy(1, 3, true);
+  assert(roomy.Capture(ids, 8, CacheRetention::Shared));
+  assert(!roomy.Tail(ids, 8, true) && !roomy.Capture(ids, 8, CacheRetention::Session));
+  assert(roomy.Hit(ids) == 8);
+}
+
 int main() {
+  TightRestoreBudget();
+  SameTurnSharedFrontier();
   AdvanceFrontierAtHostReserve();
   FailedCaptureKeepsFallback();
   ReplacementKeepsSpillRoom();
@@ -1729,6 +1803,99 @@ int main() {
     assert(!cache.CaptureTail(hist, spec, 64, size_t(9)<<30, [&] { return tail(21, 0); }));
     assert(!cache.CaptureTail(hist, policy, 64, size_t(7)<<30, [&] { return tail(21, 0); }));
     assert(cache.Bytes() <= 256);
+  }
+  {
+    // Round 1 H1 + M2 regressions:
+    // A: concurrent smaller MakeRoom succeeds while an oversized staged read pushes Outside() above budget.
+    // B: oversized MakeRoom evicts evictable Session entries when host RAM above reserve is tight.
+    // M2: HasSharedKey returns "present" (non-direct refusal) instead of "protected".
+    BatchConversationCache<Snapshot> cache(400, ledger);
+    const uint64_t reserve = uint64_t(8) << 30;
+    size_t staged = 0;
+    cache.SetOutside([&] { return staged; });
+    assert(cache.MakeRoom(512, reserve + 4096));
+    staged = 512;
+    assert(cache.MakeRoom(128, reserve + 4096));
+    staged = 0;
+
+    // Populate 350 B of evictable Session tail, then request a 512 B oversized read with only 200 B free above reserve.
+    const auto tail = [&](size_t length) {
+      auto s = std::make_shared<Snapshot>(); s->hist.assign(ids.begin(), ids.begin() + length);
+      s->resume.length = length; s->bytes.resize(32);
+      return std::shared_ptr<const Snapshot>(s);
+    };
+    assert(cache.CaptureTail(std::span<const int>(ids.data(), 18), policy, 350, reserve + 4096, [&] { return tail(18); }));
+    assert(cache.Bytes() == 350);
+    assert(cache.MakeRoom(512, reserve + 200));
+    assert(cache.Bytes() == 0);
+
+    // M2: duplicate Session capture on an existing Shared key refuses with "present", not "protected".
+    const CacheFrontier shared_f{16, CacheRetention::Shared, false};
+    const CacheFrontier sess_f{16, CacheRetention::Session, false};
+    assert(cache.Capture(ids, policy, shared_f, 100, reserve + 4096, [&] { return snapshot(16); }));
+    assert(!cache.Capture(ids, policy, sess_f, 100, reserve + 4096, [&] { return snapshot(16); }));
+    assert(std::string_view(cache.LastRefusal()) == "present");
+    assert(!cache.CaptureTail(std::span<const int>(ids.data(), 16), policy, 100, reserve + 4096, [&] { return tail(16); }));
+    assert(std::string_view(cache.LastRefusal()) == "present");
+  }
+  {
+    // Round 2 H1 + L1 regressions:
+    // 1. Concurrent normal reads whose sum exceeds budget must still enforce budget (monotonicity):
+    //    MakeRoom(64) and MakeRoom(65) both refuse "protected" when protected A=64 and staged=64 under budget=128.
+    // 2. Writer-queue bytes in Outside() must not disable budget checks for normal reads.
+    // 3. Oversized MakeRoom beside a Shared frontier preserves the Shared entry and evicts Session victims only when
+    //    host RAM above reserve is tight.
+    BatchConversationCache<Snapshot> cache(128, ledger, 2, 0, false);
+    const uint64_t memory = uint64_t(64) << 30;
+    size_t staged = 0, queued = 0;
+    cache.SetOutside([&] { return staged; });
+    cache.SetQueued([&] { return queued; });
+    assert(cache.Capture(ids, policy, {16, CacheRetention::Session}, 64, memory, [&] { return snapshot(16); }));
+    staged = 64;
+    assert(!cache.MakeRoom(64, memory, [](std::span<const int>) { return false; }));
+    assert(std::string_view(cache.LastRefusal()) == "protected");
+    assert(!cache.MakeRoom(65, memory, [](std::span<const int>) { return false; }));
+    assert(std::string_view(cache.LastRefusal()) == "protected");
+    // Writer queue exceeding budget must not bypass budget enforcement for a normal read.
+    staged = 0;
+    queued = 256;
+    assert(!cache.MakeRoom(64, memory, [](std::span<const int>) { return false; }));
+    assert(std::string_view(cache.LastRefusal()) == "protected");
+    queued = 0;
+    // Also verify UINT64_MAX available does not wrap unsigned addition in refusal classification.
+    assert(!cache.MakeRoom(96, UINT64_MAX, [](std::span<const int>) { return false; }));
+    assert(std::string_view(cache.LastRefusal()) == "protected");
+
+    // Shared frontier (100 B) + evictable Session tail (200 B) under budget=400 B (room=300 B).
+    BatchConversationCache<Snapshot> mixed(400, ledger);
+    const uint64_t reserve = uint64_t(8) << 30;
+    const auto tail = [&](size_t length) {
+      auto s = std::make_shared<Snapshot>(); s->hist.assign(ids.begin(), ids.begin() + length);
+      s->resume.length = length; s->bytes.resize(32);
+      return std::shared_ptr<const Snapshot>(s);
+    };
+    assert(mixed.Capture(ids, policy, {16, CacheRetention::Shared}, 100, reserve + 4096, [&] { return snapshot(16); }));
+    assert(mixed.CaptureTail(std::span<const int>(ids.data(), 18), policy, 200, reserve + 4096, [&] { return tail(18); }));
+    // Oversized read (350 B > room 300 B) with ample host RAM keeps both entries.
+    assert(mixed.MakeRoom(350, reserve + 4096));
+    assert(mixed.Bytes() == 300);
+    // Oversized read (350 B > room 300 B) with tight host RAM (reserve + 200 B) evicts Session tail, keeps Shared.
+    assert(mixed.MakeRoom(350, reserve + 200));
+    assert(mixed.Bytes() == 100 && mixed.Find(ids, policy, 39, 40, 8));
+
+    // Unrelated Session save can evict another session's Shared frontier when no Session victim exists,
+    // while a session never evicts its own Shared frontier (served_cache_soak_test regression).
+    BatchConversationCache<Snapshot> cross(100, ledger, 1, 0, true);
+    const auto other = Tokens(9000, 40);
+    assert(cross.Capture(ids, policy, {16, CacheRetention::Shared}, 100, reserve + 4096, [&] { return snapshot(16); }));
+    assert(!cross.Capture(ids, policy, {24, CacheRetention::Session}, 100, reserve + 4096, [&] { return snapshot(24); }));
+    assert(std::string_view(cross.LastRefusal()) == "protected");
+    assert(cross.Capture(other, policy, {16, CacheRetention::Session}, 100, reserve + 4096, [&] {
+      auto s = std::make_shared<Snapshot>(); s->hist.assign(other.begin(), other.begin() + 16);
+      s->resume.length = 16; s->resume.prompt_only = true; s->resume.prompt_boundary = 39; s->bytes.resize(32);
+      return std::shared_ptr<const Snapshot>(s);
+    }));
+    assert(!cross.Find(ids, policy, 39, 40, 8) && cross.Find(other, policy, 39, 40, 8));
   }
   assert(ledger->allocated == ledger->released);
 }

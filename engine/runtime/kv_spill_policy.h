@@ -91,6 +91,29 @@ struct KvSpillWriter {
   }
 };
 
+// A busy open can defer the FIFO head until another session finishes. If spills alone
+// can supply the missing pages, drain those completions instead of waiting for unrelated
+// writes or preempting an active decoder. The controller must recheck the prefix after I/O.
+template<class Drain>
+bool WaitForAdmissionSpills(KvPagePool& pool, nemochonk::KvPageSpillStore& store,
+                            const PrefixPlan& plan, Drain drain) {
+  if (pool.CanAdmitPlan(plan) || !pool.Counts().spilling_pages) return false;
+  // Bound the whole admission, not each write. A stalled SSD must not stop active decoders.
+  constexpr auto kAdmissionWait = std::chrono::seconds(1);
+  const auto deadline = std::chrono::steady_clock::now() + kAdmissionWait;
+  bool drained = false;
+  while (!pool.CanAdmitPlan(plan)) {
+    const auto counts = pool.Counts();
+    const uint64_t available = uint64_t(pool.AllocatableFreePages()) + counts.cold_cached_pages;
+    const uint64_t required = uint64_t(plan.new_pages_needed) + plan.cold_matched_pages;
+    if (!counts.spilling_pages || available + counts.spilling_pages < required ||
+        !store.WaitForCompletion(deadline)) break;
+    drain();
+    drained = true;
+  }
+  return drained;
+}
+
 // A slow disk must not turn a clean stop into an unbounded sweep. Finish accepted jobs, but
 // stop adding work at the first closed gate, after 1,024 pages, or after two seconds.
 template<class Enqueue, class Drain>

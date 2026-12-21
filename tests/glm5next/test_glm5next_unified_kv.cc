@@ -388,6 +388,37 @@ static void TestPrefixSharingTenantIsolationAndSsdSpill() {
   fs::remove_all(spill_dir);
 }
 
+static void TestSlotReuseAndSharedOverflow() {
+  const auto tiny = MakeTinyConfig();
+  FakePagedStorage storage(tiny, 8, 1, 1, 3);
+  Glm5NextPagedKvOptions opts;
+  opts.pages_per_segment = 8;
+  opts.min_segments = opts.initial_segments = opts.max_segments = 1;
+  opts.max_slots = 2;
+  Glm5NextPagedKvManager mgr(tiny, storage, opts);
+  const std::vector<int> a(64, 11), b(64, 23);
+  CHECK(!mgr.OpenSequence(2, 4, 4, kLocalTenant, a, {}, 64, "auto", true).admitted);
+  for (int slot : {0, 1}) {
+    const uint64_t seq = slot + 1;
+    CHECK(mgr.OpenSequence(slot, seq, seq, kLocalTenant, a, {}, 64, "auto", true).admitted);
+    mgr.MarkWrittenTokens(seq, 64);
+    mgr.CanonicalizeCompletedBlocks(slot, seq, 1);
+    storage.overflow_pages[slot][0] = slot ? 99 : 77;
+    CHECK(mgr.CommitDecodeTokens(slot, seq, b, true, false, [](uint64_t) {}) ==
+          Glm5NextPagedKvManager::CommitOutcome::Ok);
+  }
+  const int32_t shared = mgr.PageSpan(1)[1];
+  CHECK(mgr.PageSpan(2)[1] == shared && storage.PageBuf(shared)[0] == 77);
+  mgr.PauseSequence(1, 2, false);
+  CHECK(!mgr.OpenSequence(0, 4, 4, kLocalTenant, b, {}, 64, "auto", true).admitted);
+  CHECK(mgr.OpenSequence(1, 3, 3, kLocalTenant, b, {}, 64, "auto", true).admitted);
+  mgr.ReleaseSequence(1, 2, false);
+  CHECK(std::ranges::equal(storage.bound_pages[1], mgr.PageSpan(3)));
+  mgr.ReleaseSequence(1, 3, false);
+  mgr.ReleaseSequence(0, 1, false);
+  mgr.Pool().CheckInvariants();
+}
+
 static void TestLifoPauseSingleSessionCeilingAndStatusJson() {
   const auto tiny = MakeTinyConfig();
   // Tiny 4-page fixed pool: 2 active sequences of 2 pages each -> growing oldest LIFO-pauses newest!
@@ -1661,6 +1692,7 @@ int main() {
   TestPairedKvRows();
   TestCheckpointBackpressure();
   TestSpillRestart();
+  TestSlotReuseAndSharedOverflow();
   TestExactFlashByteMath();
   TestDynamicExpandOomRollbackAndShrinkRelocation();
   TestPrefixSharingTenantIsolationAndSsdSpill();

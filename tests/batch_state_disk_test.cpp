@@ -786,6 +786,34 @@ void HoldSendsReleasedTailToDisk() {
   tier.Consume(ready);
 }
 
+// A 29,471-token tail on disk exceeds the remaining entry budget. Stage it once,
+// restore its original bytes and release the staging charge without a host insertion.
+void TightDiskResume() {
+  auto options = Options();
+  options.root = Home() / "states-tight-resume";
+  Tier tier(options, false);
+  Cache cache(4096);
+  cache.SetOutside([&] { return tier.Disk().StagedBytes(); });
+  const auto ids = Tokens(1, 29480);
+  const auto key = std::span(ids).first(29471);
+  const auto saved = Make(key, true, 0);
+  const size_t bytes = saved->bytes.size();
+  assert(!cache.CaptureTail(key, Policy(), bytes, UINT64_MAX, [&] { return saved; }));
+  assert(tier.SpillDirect(key, Policy(), false, cache.LastRefusal(), bytes, bytes, UINT64_MAX,
+                          [&] { return saved; }) == "queued");
+  assert(tier.Drain(kDrainS));
+  const auto status = tier.StageWith(Query(ids), 0, [&](const StateMeta& meta) {
+    assert(meta.payload == bytes && cache.MakeRoom(bytes, kStageKeepFree + bytes, {}, {}, kStageKeepFree));
+    return StageAdmit{StageRoom(0, kStageKeepFree + bytes, cache.HostReserve())};
+  });
+  assert(status.state != StageState::None && StageWait(tier, Query(ids), 0).state == StageState::Ready);
+  const auto ready = tier.Take(Query(ids), 0);
+  assert(ready.snapshot && ready.snapshot->bytes == saved->bytes && ready.snapshot->hist == saved->hist);
+  assert(!Capture(cache, ids, 16) && cache.Bytes() == 0);
+  tier.Consume(ready);
+  assert(tier.Disk().StagedBytes() == 0 && Capture(cache, ids, 16));
+}
+
 // Fix 3: an open on a slot sends the slot's old session (2) to disk in two direct
 // spills: its grid frontier (16 tokens; 49,152 in G) and then its turn-1 tail (30 tokens, off the 8-row grid; 50,341
 // in G). The writer writes session 1's tail, and session 1's frontier waits, so the frontier takes the last queue
@@ -1106,6 +1134,7 @@ int main() {
   HoldKeepsPromptEntries();
   FloorOrderReadsDiskTier();
   HoldSendsReleasedTailToDisk();
+  TightDiskResume();
   TailTakesPrefixQueuePlace();
   PrefixStaysWithoutRoom();
   YarnStatesStayOffDisk();
