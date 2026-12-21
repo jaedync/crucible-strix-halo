@@ -238,12 +238,12 @@ With multiple slots, it retains up to 512 such tokens. The next turn processes t
 Exact mode reuses the decode state directly.
 Run `build/bin/nemochonk_cache_gpu CHECKPOINT` in each mode to compare all logits with cold requests.
 
-For experiments, configure CMake with `-DNEMOCHONK_REUSE_REPLY=ON` and build `crucible_plugin_nemochonk`.
+For experiments, set `CRUCIBLE_NEMO_REUSE_REPLY=1` at startup (or configure CMake with `-DNEMOCHONK_REUSE_REPLY=ON` to force reuse on at build time).
 The packed GPU backend then keeps the full committed decode state on resume, including replies longer than
-512 tokens. The last emitted token still needs a forward pass. Follow-up logits can differ from cold prefill
-and the difference can accumulate across turns, including when shared KV pages match prefill pages with the
-same token IDs. This build uses a separate spill identity for packed state.
-The option defaults to OFF and leaves exact numerics unchanged. Build `nemochonk_unified_kv_gpu` and run
+512 tokens, and skips allocating per-slot prompt rebase banks. The last emitted token still needs a forward pass.
+Follow-up logits can differ from cold prefill and the difference can accumulate across turns, including when shared KV
+pages match prefill pages with the same token IDs. This mode uses a separate spill identity (`|reply=decode`) for packed state.
+The switch defaults to off (`0`) and `CRUCIBLE_EXACT=1` always disables it. Build `nemochonk_unified_kv_gpu` and run
 `build/bin/nemochonk_unified_kv_gpu CHECKPOINT --reply-reuse` to check full and partial reply checkpoints.
 
 ## Tekken and chat
