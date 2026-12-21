@@ -3,6 +3,27 @@
 Releases are numbered `v0.<train>.<fix>`. This file lists the newest release first.
 The same text is in the notes of each release on GitHub.
 
+## v0.51.4 (2026-12-20)
+
+### Mistral 5 Nano FrontTile EXL3 trunk (`#258`) and Wave32 Huffman exact trunk (`#254`), five-family kernel speedups (`#243`-`#246`, `#248`-`#251`), KV churn retention (`#253`), opt-in defaults (`#247`), and runtime hardening (`#229`, `#230`, `#234`-`#237`, `#239`-`#242`, `#252`, `#257`)
+
+- Added opt-in calibrated EXL3 `full-k54` trunk support (`CRUCIBLE_NEMO_TRUNK`) and fused `FrontTile` decode and prefill kernels for Mistral 5 Nano (`#258`):
+  - Added coalesced `LoadB128`, wave-private LDS, two-stage weight prefetch, single-launch `GDP input` (`K5455`), fused dense `W1` MXFP8 activation (`StoreActivated`), two horizontal `R=1` projection pairs (`GDP input + logits/shortcut` and `shared.w2 + routed.up`), side-stream overlap, 4-fragment `FrontPrefill` (`-41.4%` to `-58.6%` isolated trunk prefill time at `R=96..512`), and fail-closed provenance checks with 4-thread parallel SHA-256 verification and spill-identity isolation (`534/534` zero-spill kernels, `-318 MB` resident weights).
+  - On Radeon 8060S (`gfx1151`, ROCm 10.2), paired `A/B/B/A` `full-k54` decode reached `53.149` vs `52.432 tok/s` stock (`+1.37%`, `5/5` paired wins) at `spec=0`, `84.744` vs `81.699 tok/s` (`+3.73%`, `5/5` paired wins, `109/163` vs `107/169` drafts) at `spec=3`, and `285.550` vs `274.588 tok/s` (`+3.99%`) at `R=8`, with bit-exact rollback and multi-slot batch parity.
+  - On pinned disjoint `12,288`-token dual-oracle evaluation (`wt2_4k` WikiText-2 test plus `ood_8k` HumanEval/MBPP, MATH-500, and GSM8K, zero 32-token overlap with fixtures or calibration), `full-k54` reduced combined KLD from `0.017536` to `0.012758 nats` (`-27.25%`) against exact MXFP8 and from `0.018785` to `0.014065 nats` (`-25.13%`) against raw BF16, including `-25.16%` past the `2,048`-token DSA boundary (`0.014533` vs `0.019419 nats`).
+- Compressed the remaining exact BF16 Mistral 5 Nano trunk projections with Wave32 Huffman coding (`#254`):
+  - Saved `208.23 MB` (`-30.04%`, `693.07` to `484.84 MB`; `204.18 MB` target bytes) of exact resident trunk weights at `0` ULP across `25.17M` logits with identical SHA-256 and faster end-to-end exact rollback wall time (`30.185 s` vs `30.414 s`).
+- Landed zero-spill kernel speedups across all five MoE families (`#243`-`#246`, `#248`-`#251`) and tightened GLM-5.3 rollback bounds (`#257`):
+  - **Qwen 4 and Flash-Next (`#249`, `#250`, `#251`):** Merged `>196K` QSA block selections (`-31.9%` to `-32.3%` at `205K-254K`) and fixed the Flash-Next `HalfQ` spill, added quad-packed `DFlashPacked<4>` and `DFlashCommitPacked` for `C=8` Qwen 4 alongside contiguous one-segment FP16 KV views for Qwen 4 paged prefill, and shared QSA page lookups across K/V blocks.
+  - **GLM-5.3 (`#248`, `#257`):** Kept sparse prefill batched through `256K` keys (`2.07x-2.18x` faster at `65K-262K`) and restricted all six kpool rollback paths and Rust fit sizing to mutable blocks (`[floor(P/K) .. floor(min(P+D, max_ctx-1)/K)]`) so rollback never rewrites finalized shared KV pages.
+  - **DeepSeek-V4.1 (`#246`):** Reused paged key addresses and skipped masked tiles (`+10.60%` at `65K`).
+  - **Mistral 5 Nano (`#243`, `#244`, `#245`):** Grouped variable-width routed experts while keeping `FuseDecode` active through `16` rows, shared KV rows and packed index windows across long batches (`+3.76%` at `128K`), and skipped unused lookup indexing.
+- Retained shared prefixes and restored spilled sessions reliably under multi-slot KV churn (`#253`, closes `#165`):
+  - Scoped shared-frontier protection on session saves and `MakeRoom` reads while letting unrelated shared prefixes spill cleanly under pressure, staged oversized disk restores within host reserve, and preserved slot ownership across delayed releases.
+- Made startup update checks, NVMe thermal gating, cache idle expiry, and thinking answer room opt-in while keeping the `300 GiB/day` SSD write cap active by default (`#247`), and added the dual-oracle long-KLD and `C=8` pre-release GPU gate (`#252`).
+- Hardened server, scheduler, vision, CLI, chat framing, and C++ disk/PD/sampling paths with `150+` new property-test suites and targeted fixes (`#228`-`#231`, `#234`-`#237`, `#239`-`#242`):
+  - Treated unrequested Mistral 5 Nano tool tokens as content and forbade them under `tool_choice: none` (`#235`, closes `#233`), restored tenant-isolated RAM and SSD prefix caching for `think_moe_top_k` (`#234`), hardened UMA cgroup/DRM limits and `--dflash` phase symmetry (`#236`), and hardened API streaming, surrogate JSON, scheduler pause/resume, vision grids, RPC framing, and C++ disk spill admission.
+
 ## v0.51.3 (2026-12-20)
 
 ### Paged QSA prefill parity (`#222`), backing-device NVMe thermal scoping (`#225`), DeepSeek-V4.1 cache speedups (`#217`), and hardening & tooling (`#215`, `#218`, `#219`, `#220`, `#224`)
