@@ -17,12 +17,12 @@ constexpr bool WideDecodeK(int k) {
   for (const int wide : kWideDecodeK) if (k == wide) return true;
   return false;
 }
-// Every width that a dense or expert matrix may have on this engine.
+// FrontTile mul1 has separate dispatch. Keep generic dense plans integer-only.
+inline constexpr std::array kFusedMul1K{3, 35, 4, 5};
 constexpr bool LoadableDecodeK(int k) { return SupportedDecodeK(k) || WideDecodeK(k); }
 // Half-integer widths (exllamav3 1.6) by their code 10 KA + 5 (lane_window.h): 25 = K2.5 (routed
 // experts of the 2.18, 2.68 h6_ng8 and Qwen4 v2 16GB packs), 35 = K3.5 (3.18, 3.68, Flash-Next sc).
-// Only the MoE kernels (MoeFusedKernelWide, kPrefillMoeK7Half, kPrefillMoeK8Half, kPrefillMoeK6Low)
-// hold them, so only routed experts may have them.
+// Generic plans accept these widths only for routed experts.
 inline constexpr std::array kHalfDecodeK{25, 35};
 constexpr bool HalfDecodeK(int k) {
   for (const int half : kHalfDecodeK) if (k == half) return true;

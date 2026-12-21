@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdlib>
+#include <string>
 #include <numeric>
 #include <ostream>
 #include <span>
@@ -10,6 +12,29 @@
 #include <vector>
 
 namespace nano_kld {
+// The loader validates the digest against the file it uploads. Never label a
+// run with an environment path or a second read of the index.
+inline std::string TrunkField(const std::string& digest) {
+  if (digest.empty()) return R"("trunk":"stock")";
+  return "\"trunk_digest\":\""+digest+"\"";
+}
+
+// Exact weights and a runtime sidecar are mutually exclusive. Keep the
+// environment change local to the oracle passes in this single-threaded tool.
+template<class F> void WithStockTrunk(F oracle) {
+  constexpr auto name="CRUCIBLE_NEMO_TRUNK";
+  const char* value=std::getenv(name);
+  if (!value) return oracle();
+  const std::string saved(value);
+  if (unsetenv(name)) throw std::runtime_error("cannot disable runtime trunk");
+  auto restore=[&] {
+    if (setenv(name,saved.c_str(),1)) throw std::runtime_error("cannot restore runtime trunk");
+  };
+  try { oracle(); }
+  catch (...) { restore(); throw; }
+  restore();
+}
+
 struct Row {
   double kl, ref_nll, run_nll;
   bool top1, top5;

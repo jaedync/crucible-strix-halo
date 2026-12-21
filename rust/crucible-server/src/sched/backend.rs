@@ -58,7 +58,7 @@ pub const RUNTIME_MEMORY_DEFAULTS_ENV: [(&str, &str); 3] = [
 pub const OUTPUT_TIMED_OUT: &str = "The output consumer timed out. Retry the request.";
 
 /// server/backend.py: ENGINE_KEEP_SWITCHES (RA-15: the only CRUCIBLE_* engine switches that serve passes on)
-pub const ENGINE_KEEP_SWITCHES: [&str; 52] = [
+pub const ENGINE_KEEP_SWITCHES: [&str; 53] = [
     "CRUCIBLE_ABLATE",
     "CRUCIBLE_ABLATE_MODE",
     "CRUCIBLE_COMPACT_STATE",
@@ -81,6 +81,7 @@ pub const ENGINE_KEEP_SWITCHES: [&str; 52] = [
     "CRUCIBLE_MOE_B128",
     "CRUCIBLE_MOE_TOP_K",
     "CRUCIBLE_MTP_SIDECAR",
+    "CRUCIBLE_NEMO_TRUNK",
     "CRUCIBLE_PACKED_ROWS",
     "CRUCIBLE_PERSISTENT_DECODE",
     "CRUCIBLE_PERSISTENT_GDN",
@@ -1641,6 +1642,7 @@ mod tests {
     fn engine_environment_keeps_the_allow_list() {
         let environ: Environ = [
             ("CRUCIBLE_FUSE", "1"),
+            ("CRUCIBLE_NEMO_TRUNK", "trunk"),
             ("CRUCIBLE_DUMP", "x"),
             ("CRUCIBLE_ALLOWED_HOSTS", "h"),
             ("CRUCIBLE_NO_UPDATE_CHECK", "1"),
@@ -1652,7 +1654,11 @@ mod tests {
         .collect();
         let (kept, removed) = engine_environment(&environ, None);
         assert_eq!(removed, vec!["CRUCIBLE_DUMP".to_string()]);
-        assert_eq!(kept.keys().cloned().collect::<Vec<_>>(), vec!["CRUCIBLE_FUSE".to_string(), "PATH".into()]);
+        assert_eq!(kept.get("CRUCIBLE_NEMO_TRUNK").map(String::as_str), Some("trunk"));
+        assert_eq!(
+            kept.keys().cloned().collect::<Vec<_>>(),
+            vec!["CRUCIBLE_FUSE".to_string(), "CRUCIBLE_NEMO_TRUNK".into(), "PATH".into()]
+        );
     }
 
     #[test]

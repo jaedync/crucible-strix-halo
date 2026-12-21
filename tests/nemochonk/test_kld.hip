@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Opt-in full-vocabulary comparison. Only one checkpoint lives on the GPU at a time.
 // Use --original for tuning. Run both gates together only on a frozen candidate.
+#define MODULAR_SKIP_SHARED_GLOBALS 1
 #include "kld_heldout.h"
 #include "../../engine/gfx1151/runtime_memory_policy.h"
 #include "../../engine/model/nemochonk/forward.h"
@@ -135,7 +136,16 @@ int main(int argc, char** argv) {
     Example ood[]={{"heldout/code",heldout::code,72},{"heldout/prose",heldout::prose,72},
                    {"heldout/json",heldout::json,72},{"heldout/math",heldout::math,72}};
     Score reference, held_out;
+    // The reference must always use the original checkpoint. The production
+    // loader rejects an explicit sidecar combined with exact inference.
+    const char* dir=std::getenv("CRUCIBLE_NEMO_TRUNK");
+    const std::string sidecar=dir ? dir : "";
+    const bool use_sidecar=dir!=nullptr;
     for (bool exact:{true,false}) {
+      if (use_sidecar) {
+        const int rc=exact ? unsetenv("CRUCIBLE_NEMO_TRUNK") : setenv("CRUCIBLE_NEMO_TRUNK",sidecar.c_str(),1);
+        Require(rc==0,"cannot configure trunk comparison");
+      }
       Require(setenv("CRUCIBLE_EXACT",exact ? "1" : "0",1)==0 && crucible::NumericsExact()==exact,"mode error");
       Network net(argv[1],kNemoContext);
       std::printf("loaded exact=%d workspace=%zu\n",exact,sizeof(Workspace));

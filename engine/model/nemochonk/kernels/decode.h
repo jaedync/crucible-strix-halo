@@ -42,6 +42,12 @@ __device__ __forceinline__ float Sum(float v) {
   return v;
 }
 
+__device__ __forceinline__ uint16_t PrepareAtPeak(uint16_t raw,int peak) {
+  // 448 = 1.75 * 2^8, so the power-of-two boundary is significand 96.
+  const int biased = max(0,(peak>>7)-8+((peak & 127)>96));
+  return peak ? format::Prepare(raw,format::Scale(biased)) : raw;
+}
+
 template<bool Activate>
 __device__ __forceinline__ uint16_t InputBits(uint16_t raw,bool mx) {
   if constexpr (Activate) {
@@ -53,9 +59,7 @@ __device__ __forceinline__ uint16_t InputBits(uint16_t raw,bool mx) {
     int peak = raw & 0x7fff;
 #pragma unroll
     for (int d=16;d;d/=2) peak = max(peak,__shfl_xor(peak,d,32));
-    // 448 = 1.75 * 2^8, so the power-of-two boundary is significand 96.
-    const int biased = max(0,(peak>>7)-8+((peak & 127)>96));
-    if (peak) raw = format::Prepare(raw,format::Scale(biased));
+    raw = PrepareAtPeak(raw,peak);
   }
   return raw;
 }

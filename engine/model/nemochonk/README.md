@@ -20,6 +20,14 @@ Each phase can use the screen for greedy or unpenalized min-p draws.
 Penalties, sampled grammar constraints, top-k or top-p filtering, logprob requests, wide margins and batches above eight rows use the full projection.
 Both modes keep the routed experts in MXFP4.
 
+For the optional EXL3 trunk, set the `NEMO_TRUNK` environment variable (with the `CRUCIBLE_` prefix) to a directory with
+`trunk.safetensors` and `trunk.safetensors.index.json`.
+Use the version 1 `nemochonk.exl3.mul1` pack with policy `full-k54`, beam 64 and sigma_reg 0.30.
+The HIP loader checks the base shards and sidecar digest before it makes the weights available.
+The pack has 144 logical projections and 240 matrices because each GDP input has four parts.
+GDP keys use K4. The other matrices use K5. The draft and routed experts keep their original formats.
+The sidecar requires non-exact inference. Unset the variable to use the default weights.
+
 Exact mode uses the original MXFP8 and BF16 projections.
 The GPU processes up to 4,096 prompt tokens per pass in default mode and 256 in exact mode.
 The CPU reference uses 256. With multiple slots, the default GPU mode yields after 512 prompt tokens.

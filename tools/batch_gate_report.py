@@ -40,7 +40,7 @@ RUNTIME_KNOBS = (
     "CRUCIBLE_HC_WMMA", "CRUCIBLE_HC_MIX_HI", "CRUCIBLE_PLE_BF16", "CRUCIBLE_PLE_FETCH", "CRUCIBLE_PLE_HOST",
 
     "CRUCIBLE_PF_PRUNE", "CRUCIBLE_PLE_TRACE",
-    "CRUCIBLE_MTP_SIDECAR",
+    "CRUCIBLE_MTP_SIDECAR", "CRUCIBLE_NEMO_TRUNK",
     "CRUCIBLE_EXACT", "CRUCIBLE_EXACT_RESUME", "CRUCIBLE_TWIN", "CRUCIBLE_UMA_OVERLAP",
     "CRUCIBLE_PACKED_ROWS",
     "CRUCIBLE_ROPE_MODE",
@@ -63,6 +63,8 @@ def ple_bf16_public(value):
 def runtime_environment(env):
     # The sidecar path names the user's home; mtp_sidecar_record publishes its sha256 and size instead.
     out = {name: env.get(name) for name in RUNTIME_KNOBS}
+    if out.get("CRUCIBLE_NEMO_TRUNK"):
+        out["CRUCIBLE_NEMO_TRUNK"] = "set"
     if out.get("CRUCIBLE_MTP_SIDECAR"):
         out["CRUCIBLE_MTP_SIDECAR"] = "set (see mtp_sidecar)"
     if out.get("CRUCIBLE_PLE_BF16"):

@@ -531,3 +531,6 @@ engine/model/nemochonk/kernels/panel.h	engine/model/nemochonk/kernels/panel.h	mo
 engine/model/nemochonk/kernels/prefill.h	engine/model/nemochonk/kernels/prefill.h	model/nemochonk/kernels	Grouped MXFP4 routed expert prefill planning and GEMM.	Tests: tests/nemochonk/kernel_linear.hip.
 engine/model/nemochonk/kernels/tiled.h	engine/model/nemochonk/kernels/tiled.h	model/nemochonk/kernels	Unified tiled decode and prefill projection entry points.	Tests: tests/nemochonk/kernel_linear.hip.
 engine/model/nemochonk/kernels/tree_layout.h	engine/model/nemochonk/kernels/tree_layout.h	model/nemochonk/kernels	Parent and depth mapping for speculative verification.	Tests: tests/nemochonk/test_tree.hip.
+engine/exl3/lin_fused.h	engine/exl3/lin_fused.h	exl3	Fused FrontTile mul1 decode and WMMA prefill.	Tests: tests/exl3_fronttile_k5_gpu_test.hip.
+engine/model/nemochonk/trunk_pack.h	engine/model/nemochonk/trunk_pack.h	model/nemochonk	Canonical Nano full-k54 sidecar layout and validation.	Tests: tests/nemochonk/test_trunk.cc.
+engine/model/nemochonk/trunk_device.h	engine/model/nemochonk/trunk_device.h	model/nemochonk	Nano projection plan, device storage and output mapping.	Tests: tests/nemochonk/test_kld.hip.

@@ -10,6 +10,7 @@
 #include <stdexcept>
 #include <vector>
 
+#include "front_order.h"
 #include "kernels/codebook.h"
 #if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC diagnostic push
@@ -163,6 +164,21 @@ inline void RepackTrellisToCrucible(const uint8_t* src_bytes, int in_dim, int ou
     for (int b = 0; b < b_blocks; ++b) {
       const size_t dst_tile = static_cast<size_t>(b) * static_cast<size_t>(a_blocks) + static_cast<size_t>(a);
       std::memcpy(dst_tiles + dst_tile * t_dwords, src_row + static_cast<size_t>(b) * t_bytes, t_bytes);
+    }
+  }
+}
+
+// Copy directly from safetensors. An intermediate engine-order matrix doubles the staging memory.
+inline void RepackTrellisToFront(const uint8_t* src, int inputs, int outputs, int k, int splits, uint32_t* dst) {
+  const int A = inputs / 16, B = outputs / 16;
+  if (!src || !dst || inputs <= 0 || outputs <= 0 || inputs % 128 || outputs % 128 ||
+      !FrontFitsShape(A, B, splits) || (A / splits) % 8 || !IsSupportedHostExl3K(k))
+    throw std::invalid_argument("invalid EXL3 FrontTile geometry");
+  const size_t words = TileDwords(k);
+  for (int a = 0; a < A; ++a) {
+    for (int b = 0; b < B; ++b) {
+      const size_t offset = (size_t(a) * B + b) * words * sizeof(uint32_t);
+      std::memcpy(dst + FrontTile(b, a, A, B, splits) * words, src + offset, words * sizeof(uint32_t));
     }
   }
 }

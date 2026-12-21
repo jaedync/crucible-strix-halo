@@ -219,6 +219,42 @@ inline void ProjectPair(const float* x,Projection shared,const float* mixture,Pr
   });
 }
 
+// At one row, each remaining GDP or shortcut column occupies one wave.
+// Keep those blocks in the same grid as the independent K5455 projections.
+struct GdpExtras {
+  InputGrid p;
+  int Waves() const { return p.index.w.n + p.gate.w.n + p.down.w.n; }
+  __device__ void operator()(unsigned wave) const {
+    if (Q8Range<1,false,true>(wave,p.index,p.raw)) return;
+    if (Q8Range<1,true,false>(wave,p.gate,p.shortcut)) return;
+    LowRange<1,5,false,true>(wave,p.down,p.shortcut);
+  }
+};
+
+// The routed up-projection and shared W2 have independent destinations.
+// Preserve the block indices used for the shared matrix's partials.
+__global__ void __launch_bounds__(32 * lin_fused::kWaves<1>) TrunkUp(LinJob j,float* out,const float* mixture,Projection up) {
+  constexpr int waves=lin_fused::kWaves<1>;
+  const unsigned blocks=j.S*j.O/(16*waves);
+  if (blockIdx.x>=blocks) {
+    unsigned wave=(blockIdx.x-blocks)*waves+threadIdx.x/32;
+    Q8Range<1,false,true>(wave,up,mixture);
+    return;
+  }
+  __shared__ __attribute__((aligned(16))) uint32_t weight[waves*lin_fused::kWords<5>];
+  extern __shared__ __attribute__((aligned(16))) uint32_t xs[];
+  lin_fused::DecodeBlock<5,1>(j,trunk::Store{out,nullptr,nullptr,j.O},blockIdx.x/(kFrontCols/waves),weight,xs);
+}
+
+inline void ProjectTrunkUp(LinJob j,const float* x,float* out,const float* mixture,Projection up) {
+  constexpr int waves=lin_fused::kWaves<1>;
+  Require(j.K==5 && j.I==kInner && j.O==kWidth && j.S==8 && j.R==1,"invalid shared W2 sidecar");
+  j.src=x;
+  const int blocks=j.S*j.O/(16*waves)+up.w.n/waves;
+  TrunkUp<<<blocks,32*waves,j.I/j.S*sizeof(__half)>>>(j,out,mixture,up);
+  HIP_OK(hipGetLastError());
+}
+
 // One block owns every output of one MX group. W1 retains its per-wave
 // reduction, then one wave per row applies the shared activation in LDS.
 template<int Rows>
@@ -299,6 +335,20 @@ __global__ void __launch_bounds__(256) WideGdp(WideFinish finish,k::WideWrite w)
     });
 }
 
+// Both projection formats apply the ablation after the projection, before the residual write.
+template<bool Routed>
+inline void FinishWide(float* update,float* extra,int rows,WideFinish finish) {
+  const k::WideWrite w{update,extra,nullptr,nullptr,finish.ablate};
+  const bool abl = finish.ablate.rank > 0;
+  if (finish.second.output) {
+    if (abl) WideGdp<Routed,true,true><<<rows,256>>>(finish,w);
+    else WideGdp<Routed,true,false><<<rows,256>>>(finish,w);
+  } else {
+    if (abl) WideGdp<Routed,false,true><<<rows,256>>>(finish,w);
+    else WideGdp<Routed,false,false><<<rows,256>>>(finish,w);
+  }
+}
+
 template<bool Routed=true>
 inline void ProjectWide(const float* x,Projection shared,const float* mixture,Projection up,int rows,WideFinish finish) {
   DecodeWidth(rows,[&]<int R>() {
@@ -315,15 +365,7 @@ inline void ProjectWide(const float* x,Projection shared,const float* mixture,Pr
     }
     HIP_OK(hipGetLastError());
     if constexpr (!packed) finish.packed=nullptr;
-    const k::WideWrite w{shared.y,up.y,nullptr,nullptr,finish.ablate};
-    const bool abl = finish.ablate.rank > 0;
-    if (finish.second.output) {
-      if (abl) WideGdp<Routed,true,true><<<rows,256>>>(finish,w);
-      else WideGdp<Routed,true,false><<<rows,256>>>(finish,w);
-    } else {
-      if (abl) WideGdp<Routed,false,true><<<rows,256>>>(finish,w);
-      else WideGdp<Routed,false,false><<<rows,256>>>(finish,w);
-    }
+    FinishWide<Routed>(shared.y,up.y,rows,finish);
   });
 }
 }  // namespace crucible::nemochonk::gpu

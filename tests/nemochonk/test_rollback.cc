@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -162,8 +163,90 @@ void Mixed(crucible_engine_t* engine, crucible_session_t* session, int vocab, in
     if (!batch.runs[i].done || batch.runs[i].tokens.size()!=17+i) throw std::runtime_error("incomplete batch");
   std::printf("PASS slots=%d vs one slot: mixed token and full-logit parity, cancellation and reuse\n",slots);
 }
-template<class F> void WithSession(const char* root,int slots,F test) {
-  crucible_load_cfg_t cfg{sizeof(cfg),root,1048576/slots,16,-1,0};
+// Time real session calls without the rollback probe's full-logit copies.
+// Exclude load and the first token. Compare equal-length runs even across EOS.
+void TimeDecode(crucible_session_t* session, int spec) {
+  constexpr int tokens=192;
+  std::vector<int> reference;
+  for (int trial=0; trial<4; ++trial) {
+    const uint64_t id=1+4*spec+trial;
+    Run run;
+    run.tokens.reserve(tokens+1);
+    crucible_open_req_t r{};
+    r.struct_size=sizeof(r);
+    r.ids=prompt;
+    r.n_ids=std::size(prompt);
+    r.max_tokens=tokens+1;
+    r.stop_mode=CRUCIBLE_STOP_LIST;
+    r.spec=spec;
+    r.top_p=r.repetition_penalty=1;
+    Check(crucible_session_open(session,id,&r,Record,&run));
+    for (size_t i=0; run.tokens.empty() && !run.error && i<=r.n_ids; ++i)
+      Check(crucible_session_prefill(session,id,nullptr,0,0,Record,&run));
+    if (run.error || run.tokens.size()!=1) throw std::runtime_error("missing first token");
+    const auto start=std::chrono::steady_clock::now();
+    // Keep the original end-to-end interval. Also isolate the last step:
+    // it can replay the generated tail to make the KV prefix reusable.
+    auto last=start;
+    size_t steady=0;
+    for (int i=0; !run.done && !run.error && i<=tokens; ++i) {
+      last=std::chrono::steady_clock::now();
+      steady=run.tokens.size()-1;
+      if (spec) Check(crucible_session_spec_step(session,id,Record,&run));
+      else Check(crucible_session_step(session,&id,1,Record,&run));
+    }
+    const double sec=std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count();
+    if (run.error || !run.done || run.tokens.size()!=tokens+1 || (spec && !run.proposed))
+      throw std::runtime_error("incomplete decode benchmark");
+    if (!trial) { reference=run.tokens; continue; }
+    if (reference!=run.tokens) throw std::runtime_error("unstable greedy replay");
+    const double decode=std::chrono::duration<double>(last-start).count();
+    std::printf("spec=%d trial=%d tokens=%d seconds=%.6f tok/s=%.3f accepted=%lld proposed=%lld "
+                "steady_tokens=%zu steady_tps=%.3f last_ms=%.3f\n",
+                spec,trial,tokens,sec,tokens/sec,(long long)run.accepted,(long long)run.proposed,
+                steady,steady/decode,1000*(sec-decode));
+  }
+}
+
+// Measure the fixed eight-row AR grid. Mixed() checks logit parity, but its
+// variable row counts and host copies cannot measure batch throughput.
+void TimeBatch(crucible_session_t* session) {
+  constexpr int steps=96;
+  constexpr std::array<uint64_t,8> ids{1,2,3,4,5,6,7,8};
+  std::vector<int> reference;
+  for (int trial=0;trial<4;++trial) {
+    Batch batch;
+    for (auto id:ids) {
+      auto& run=batch.runs[id-1];
+      run.tokens.reserve(steps+1);
+      crucible_open_req_t r{};
+      r.struct_size=sizeof(r);
+      r.ids=prompt;
+      r.n_ids=std::size(prompt);
+      // One more token keeps all eight FinishTail replays outside the interval.
+      r.max_tokens=steps+2;
+      r.stop_mode=CRUCIBLE_STOP_LIST;
+      r.top_p=r.repetition_penalty=1;
+      Check(crucible_session_open(session,id,&r,Batch::Event,&batch));
+      Check(crucible_session_prefill(session,id,nullptr,0,0,Batch::Event,&batch));
+      if (run.error || run.tokens.size()!=1) throw std::runtime_error("missing batch first token");
+    }
+    const auto start=std::chrono::steady_clock::now();
+    for (int i=0;i<steps;++i)
+      Check(crucible_session_step(session,ids.data(),ids.size(),Batch::Event,&batch));
+    const double sec=std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count();
+    if (!trial) reference=batch.runs.front().tokens;
+    for (const auto& run:batch.runs)
+      if (run.done || run.error || run.tokens.size()!=steps+1 || run.tokens!=reference)
+        throw std::runtime_error("premature completion or unstable batch replay");
+    for (auto id:ids) Check(crucible_session_close(session,id));
+    constexpr int tokens=steps*int(ids.size());
+    if (trial) std::printf("slots=8 spec=0 trial=%d tokens=%d seconds=%.6f tok/s=%.3f\n",trial,tokens,sec,tokens/sec);
+  }
+}
+
+template<class F> void WithSession(const char* root,int slots,F test, int context=1048576) {
+  crucible_load_cfg_t cfg{sizeof(cfg),root,context/slots,16,-1,0};
   crucible_engine_t* engine = nullptr;
   Check(crucible_engine_load(&cfg,&engine));
   std::unique_ptr<crucible_engine_t,decltype(&crucible_engine_free)> owned(engine,crucible_engine_free);
@@ -183,8 +266,20 @@ template<class F> void WithSession(const char* root,int slots,F test) {
 
 int main(int argc, char** argv) {
   const bool batch=argc==3 && !std::strcmp(argv[2],"--batch");
-  if (argc!=2 && !batch) return 2;
+  const bool timing=argc==3 && !std::strcmp(argv[2],"--timing");
+  const bool rate=argc==3 && !std::strcmp(argv[2],"--timing-batch");
+  if (argc!=2 && !batch && !timing && !rate) return 2;
   try {
+    if (rate) {
+      WithSession(argv[1],8,[](auto*,auto* session,int) { TimeBatch(session); },8*2048);
+      return 0;
+    }
+    if (timing) {
+      WithSession(argv[1],1,[](auto*,auto* session,int) {
+        for (int spec : {0,3}) TimeDecode(session,spec);
+      },2048);
+      return 0;
+    }
     Reference scalar;
     WithSession(argv[1],1,[&](auto* engine,auto* session,int vocab) {
       if (batch) {
