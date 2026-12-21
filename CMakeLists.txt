@@ -1012,6 +1012,22 @@ add_custom_target(nemochonk_huffman_gpu DEPENDS "${CMAKE_BINARY_DIR}/bin/nemocho
 add_executable(nemochonk_huffman_test tests/nemochonk/kernel_huffman_test.cc)
 target_compile_options(nemochonk_huffman_test PRIVATE -O2)
 add_test(NAME nemochonk_huffman_test COMMAND nemochonk_huffman_test)
+
+# Offline EXL3 full-k54 trunk calibration tools (opt-in targets; engine has no rocBLAS dependency).
+add_executable(nemochonk_trunk_pack EXCLUDE_FROM_ALL tools/nemochonk_trunk_pack.cc)
+target_compile_options(nemochonk_trunk_pack PRIVATE -O2)
+set_target_properties(nemochonk_trunk_pack PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+foreach(tool IN ITEMS capture encode)
+  set(name "nemochonk_trunk_${tool}")
+  add_hip_tu(${name}_obj tools/${name}.hip trunk_obj)
+  set(bin "${CMAKE_BINARY_DIR}/bin/${name}")
+  add_custom_command(OUTPUT "${bin}"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/bin"
+    COMMAND "${HIPCC}" --offload-arch=${GPU_ARCH} --rocm-path=${ROCM_PATH}
+            "${trunk_obj}" ${CRUCIBLE_LINK_RPATH} -L${ROCM_PATH}/lib -lrocsolver -lrocblas -pthread -o "${bin}"
+    DEPENDS "${trunk_obj}" VERBATIM)
+  add_custom_target(${name} DEPENDS "${bin}")
+endforeach()
 # The scalar HIP operators above are parity controls. Only the fused TU runs in the plugin.
 set(NEMO_OBJECTS "${NEMO_FORWARD}")
 set(NEMO_SO "${CMAKE_BINARY_DIR}/lib/libcrucible_nemochonk.so")
