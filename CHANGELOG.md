@@ -3,6 +3,22 @@
 Releases are numbered `v0.<train>.<fix>`. This file lists the newest release first.
 The same text is in the notes of each release on GitHub.
 
+## v0.51.6 (2026-12-21)
+
+### Default-on Mistral 5 Nano direct reply reuse (`#282`), Qwen 4 `C=5..8` DFlash2 scaling and paged shared-prefix reuse (`#281`), and local Mistral 5 Nano `full-k54` EXL3 trunk tools (`#280`)
+
+- Enabled direct committed decode state reuse (`CRUCIBLE_NEMO_REUSE_REPLY=1`) by default on Mistral 5 Nano packed GPU builds (`#282`, closes `#268`):
+  - Eliminates Turn 1 `FinishTail` rebase stalls and the 512-token multi-slot reply truncation cap. On `--streams 8` live Radeon 8060S smoke, default mode reused `767/768` reply tokens (`2,124` cached on a `1,357`-token Turn 1 prompt); `CRUCIBLE_NEMO_REUSE_REPLY=0` rolls back cleanly to `512` (`1,869` cached); invalid values fail closed before weight load (`CRUCIBLE_E_CONFIG`, exit status 2).
+  - Skips allocating per-slot 32 MiB prompt rebase banks (`256 MiB` saved at `--streams 8`, `512 MiB` at `--streams 16`), canonicalizes decoded pages live, and enables periodic 512-token `.gdp` spill checkpoints under `--state-dir` with isolated `|reply=decode` spill identity.
+  - Verified on a 12-turn, `36,545`-token Radeon 8060S evaluation (`18,432` sampled `T=0.7` MTP-3 tokens, `80` probed positions at Turns 1, 3, 6, 9, and 12): mean top-20+tail KL vs `CRUCIBLE_EXACT=1` measured `0.044034` (`JS 0.007121`, `69/80 = 86.25%` Top-1) against `0.042658` (`JS 0.007147`, `66/80 = 82.50%` Top-1) for cold prefill, with flat `COLD || REUSE` divergence (`0.0268 -> 0.0240`) and zero compounding drift.
+  - `CRUCIBLE_EXACT=1` ignores `CRUCIBLE_NEMO_REUSE_REPLY` and reuses exact decode state directly. Removed the superseded compile-time `NEMOCHONK_REUSE_REPLY` CMake option. Verified `574/574` zero-spill kernels on ROCm 10.2 `gfx1151`.
+- Scaled Qwen 4 automatic packed verify spans at `C=5..8` and enabled 64-token paged shared-prefix reuse (`#281`, closes `#256`):
+  - Scaled automatic `PackedPassRowCap` on `QWEN4_MODEL_TARGET` to `min(32, decoders * 4)` (`16/20/24/28/32` for `C=4..8`, `32` for `C=9..16`) with `BatchSession::PackedCap`, `WarmPlans`, and Rust scheduler `pass_row_cap_for_arch` telemetry.
+  - Enabled 64-token paged shared-prefix admission (`256`-token floor) for paged-KV Qwen 4 and Flash-Next even when `--conversation-cache-mib 0`, added `PagedPrefillCut` (`>= 1024` pre-tail, `>= 256` shared, `> 8`-row bulk tail guard with 1-page step-back, image-span straddle guard, disabled under `CRUCIBLE_EXACT=1`), and excluded active prefix producers from `prefill_batch`.
+  - Verified on paired `A/B/B/A` Radeon 8060S runs (`v0.51.5` vs `#281`, `1,658` Qwen 4 and `1,384` Flash-Next zero-spill kernels): Short Code `C=6` rose `+24.6%` (`248.5 -> 309.6 tok/s` mean, `346.6 tok/s` final), Short Code `C=8` rose `+23.6%`, Short Prose `T=1.0` `C=8` stayed flat (`-0.2%`), Cold 30K Shared-Prefix `C=8` wave wall dropped `-47.0%` (`37.95 s -> 20.13 s`, `1.89x`) with sum decode `+67.3%` (`163.3 -> 273.1 tok/s`), and Warm 30K follow-up cached `29,888/29,931` (`99.86%`) in `0.093 s` (`4.2x` faster TTFT). `CRUCIBLE_EXACT=1` stayed bitwise identical on `C=8`, `260`-token `C=1 == C=2`, and 30K `auto == bypass`.
+- Added opt-in local `full-k54` EXL3 trunk encoder tools and prebuilt sidecar download docs for Mistral 5 Nano (`#280`, closes `#261`):
+  - Adds opt-in CMake targets `nemochonk_trunk_capture`, `nemochonk_trunk_encode`, and `nemochonk_trunk_pack` plus `tools/nemochonk_trunk_windows.py` and download instructions for the prebuilt `1.88 GB` `full-k54` sidecar (`CRUCIBLE_NEMO_TRUNK`).
+
 ## v0.51.5 (2026-12-21)
 
 ### Mistral 5 Nano layer-interleaved prefill (`#276`), long-context DSA speedup (`#274`), multi-slot solo Tree MTP (`#273`), masked unaligned WMMA prefill (`#272`), native-prefill routing (`#265`, `#271`), scheduler fairness (`#269`), FrontPrefill 32-bit guard (`#275`), and runtime `CRUCIBLE_NEMO_REUSE_REPLY` (`#277`)
