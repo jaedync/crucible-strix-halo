@@ -2345,6 +2345,110 @@ static void TestRestoreFailureRollsBack() {
   fs::remove_all(dir);
 }
 
+static void TestPagedPrefillCutAndNearEndReuse() {
+  // Pure boundary checks on PagedPrefillCut:
+  // 1. Exact page multiples never split.
+  CHECK(PagedPrefillCut(0, 4096, 4096, 0) == 4096);
+  CHECK(PagedPrefillCut(0, 16384, 32768, 0) == 16384);
+  // 2. Non-page-aligned long prompt splits before the final partial page (>= 1024 new tokens)
+  //    while always leaving > kMaxRows (8) trailing rows on bulk prefill kernels.
+  CHECK(PagedPrefillCut(16384, 13547, 29931, 0) == 13504);
+  CHECK(PagedPrefillCut(29888, 43, 29931, 0) == 43);
+  // When prompt_len % 64 is in 1..8 (e.g. 29956 % 64 == 4), step back 1 page so tail is 68 > 8 rows.
+  CHECK(PagedPrefillCut(16384, 13572, 29956, 0) == 13504);
+  CHECK(PagedPrefillCut(29888, 68, 29956, 0) == 68);
+  // 3. Short prompts <= 1024 tokens never split on tail_cut (preserving PrefillBatch & C=1==C=2+ parity).
+  CHECK(PagedPrefillCut(0, 100, 100, 0) == 100);
+  CHECK(PagedPrefillCut(0, 700, 700, 0) == 700);
+  CHECK(PagedPrefillCut(0, 1024, 1024, 0) == 1024);
+  CHECK(PagedPrefillCut(0, 1050, 1050, 0) == 1024);
+  CHECK(PagedPrefillCut(29888, 112, 30000, 0) == 112);
+  // 4. Shared prefix cut requires >= 256 tokens (L3) and > kMaxRows (8) trailing tokens (H2).
+  CHECK(PagedPrefillCut(0, 300, 300, 64) == 300);
+  CHECK(PagedPrefillCut(0, 300, 300, 192) == 300);
+  CHECK(PagedPrefillCut(16384, 13547, 29931, 29440) == 13056);
+  // Shared cut within 1..8 tokens of prompt_len steps back 1 page to match Rust plan_prefix (M1).
+  CHECK(PagedPrefillCut(0, 324, 324, 320) == 256);  // 320 steps back to 256 (68 trailing > 8)
+  CHECK(PagedPrefillCut(0, 260, 260, 256) == 260);  // 256 steps back to 192 (< 256 floor) -> no cut
+  CHECK(PagedPrefillCut(0, 329, 329, 320) == 320);  // 9 trailing > 8 -> cuts at 320
+  CHECK(PagedPrefillCut(0, 64, 64, 64) == 64);
+  // 5. Never cuts inside an image span (Tokens = (height/32) * (width/32)).
+  ImageInput img;
+  img.offset = 250;
+  img.height = 128;  // 4 vision units
+  img.width = 160;   // 5 vision units -> 20 tokens, End() = 270 (straddles 256)
+  CHECK(img.End() == 270);
+  CHECK(PagedPrefillCut(0, 300, 300, 256, std::span<const ImageInput>(&img, 1)) == 300);
+
+  // End-to-end BatchSession + QsaUnifiedKvController check:
+  // Request 1 prefills a 1,100-token non-page-aligned prompt in a 4096-row bulk window.
+  // Pre-tail split must checkpoint at 1,088 (leaving 12 > 8 rows), so Request 2 hits 1,088!
+  QsaKvPoolOptions opts;
+  opts.max_slots = 4;
+  opts.pages_per_segment = 64;
+  opts.min_segments = 2;
+  opts.max_segments = 4;
+  opts.page_payload_bytes = opts.page_budget_bytes = 64;
+  opts.recurrent_checkpoint_bytes = 32;
+  MockQsaKvSlab slab(64, 32, 4);
+  QsaUnifiedKvController ctrl(slab, opts);
+
+  MockEngine engine;
+  engine.context = 4096;
+  engine.prefill_rows = 4096;
+  BatchSession<MockEngine> session(engine, 4);
+  session.SetUnifiedKvPool(&ctrl);
+
+  ServeRequest req1;
+  req1.ids = MakeTokens(10, 1100);
+  req1.max_tokens = 2;
+  req1.spec = 0;
+  req1.cache_control = "auto";
+  auto ev1 = session.Open(1, req1, true);
+  CHECK(ev1.size() == 1 && ev1[0].cached_tokens == 0);
+  // Chunk 1 cuts at 1088 (1100 - 1088 = 12 > 8, saves recurrent checkpoint), chunk 2 finishes 1088..1100.
+  auto p1a = session.Prefill(1);
+  CHECK(p1a.empty() && session.PrefillCursor() == size_t(1088));
+  auto p1b = session.Prefill(1);
+  CHECK(!p1b.empty() && session.PrefillCursor() == size_t(1100));
+  session.Close(1);
+
+  // Request 2 with the same 1,100-token prompt restores 1,088 tokens (98.9%) from the pre-tail checkpoint.
+  ServeRequest req2 = req1;
+  auto ev2 = session.Open(2, req2, true);
+  CHECK(ev2.size() == 1 && ev2[0].cached_tokens == 1088);
+  session.Close(2);
+
+  // Request 3 has shared_prefix_tokens = 320 and 80 trailing tokens (400 total <= 1024).
+  // Even if handed to PrefillBatch alongside an unrelated 400-token request, PrefillBatch must
+  // route Request 3 to fallback single-slot Prefill so it cuts at 320 and sibling Request 4 hits 320 (H1).
+  ServeRequest req3;
+  req3.ids = MakeTokens(5000, 400);
+  req3.max_tokens = 2;
+  req3.spec = 0;
+  req3.cache_control = "auto";
+  req3.shared_prefix_tokens = 320;
+  ServeRequest req_other;
+  req_other.ids = MakeTokens(9000, 400);
+  req_other.max_tokens = 2;
+  req_other.spec = 0;
+  req_other.cache_control = "auto";
+  auto ev3 = session.Open(3, req3, true);
+  auto ev_other = session.Open(5, req_other, true);
+  CHECK(ev3.size() == 1 && ev_other.size() == 1);
+  const int batch_before = engine.prefill_batch_calls;
+  auto pb = session.PrefillBatch({3, 5});
+  CHECK(pb.size() == 2 && engine.prefill_batch_calls == batch_before);  // req3 excluded from PrefillBatch
+  // Sibling Request 4 immediately hits the 320-token shared checkpoint persisted by req3!
+  ServeRequest req4 = req3;
+  req4.ids.back() = 9999;
+  auto ev4 = session.Open(4, req4, true);
+  CHECK(ev4.size() == 1 && ev4[0].cached_tokens == 320);
+  session.Close(4);
+  session.Close(5);
+  session.Close(3);
+}
+
 int main() {
   TestRestoreFailureRollsBack();
   TestPartialDiskSnapshot();
@@ -2380,6 +2484,7 @@ int main() {
   TestIdleTimerResetsAboveShrinkCap();
   TestSsdReloadExpandsBeforeEvicting();
   TestBackoffSuppressesLowWaterProbesWithZeroColdPages();
+  TestPagedPrefillCutAndNearEndReuse();
   std::printf("ALL qwen4_unified_kv_test PASSED\n");
   return 0;
 }

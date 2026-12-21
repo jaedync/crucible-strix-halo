@@ -72,7 +72,7 @@ inline constexpr SwitchInfo kSwitches[] = {
   {"CRUCIBLE_MTP_SIDECAR", K::kExactSpeed, "unset", "model", 0, 20, SR, "tuned MTP draft head file (read only; drafts only)"},
   {"CRUCIBLE_NEMO_REUSE_REPLY", K::kNumerics, "off", "model", 268, 0, SR, "1: reuse committed Nano decode state directly across turns (skips FinishTail rebase and 512-token multi-slot cap; separate spill identity; CRUCIBLE_EXACT=1 disables it)"},
   {"CRUCIBLE_NEMO_TRUNK", K::kProfile, "unset", "model", 0, 0, SR, "Nano full-k54 EXL3 trunk directory (read only; non-exact inference)"},
-  {"CRUCIBLE_PACKED_ROWS", K::kExactSpeed, "auto", "serve", 0, 20, SR, "packed verify rows: unset 16 from 4 decoders, else 8; 8..16 fixed"},
+  {"CRUCIBLE_PACKED_ROWS", K::kExactSpeed, "auto", "serve", 0, 20, SR, "packed verify rows: unset auto (up to 32 from 4 decoders), else 8; 8..32 fixed"},
   {"CRUCIBLE_PERSISTENT_DECODE", K::kExactSpeed, "0", "layers", 0, 20, SR, "1: fuse Qwen4 int8 HC dots+mix (R=1..16) into a 36/40-WG resident persistent kernel (layers/persistent_decode.h); bitwise equal to unfused HcQ8Dots+HcQ8Mix; 0 (default) unfused"},
   {"CRUCIBLE_PERSISTENT_GDN", K::kNumerics, "off", "layers", 0, 0, SR, "1: persistent GDN kernel"},
   {"CRUCIBLE_PERSISTENT_GDN_PREFETCH", K::kBuild, "1", "layers", 0, 0, N, "compile-time macro"},

@@ -2109,10 +2109,10 @@ int main() {
   {
     assert(crucible::kArDecoders == 8 && crucible::kBatchedMtpDecoders == 9);
     for (int c = 1; c <= 3; ++c) assert(crucible::PackedPassRowCap(16, 4, c) == 8);
-    for (int c = 4; c <= 7; ++c) assert(crucible::PackedPassRowCap(16, 4, c) == 16);
 #ifdef QWEN4_MODEL_TARGET
-    assert(crucible::PackedPassRowCap(16, 4, 8) == 16);
+    for (int c = 4; c <= 8; ++c) assert(crucible::PackedPassRowCap(16, 4, c) == c * 4);
 #else
+    for (int c = 4; c <= 7; ++c) assert(crucible::PackedPassRowCap(16, 4, c) == 16);
     assert(crucible::PackedPassRowCap(16, 4, 8) == crucible::kPackedRows);
 #endif
     assert(crucible::PackedPassRowCap(8, 4, 8) == 8);
@@ -2124,6 +2124,15 @@ int main() {
 #else
     for (int c = 9; c <= 16; ++c) assert(crucible::PackedPassRowCap(16, 4, c) == c);
 #endif
+    // Engine ceiling clamp (both Qwen4 and Flash-Next): if an engine reports MaxPassRows() == 16,
+    // automatic mode never exceeds 16 (and MaxPassRows() is queried once).
+    {
+      MockEngine e16; e16.prefill_rows = 4; e16.max_pass_rows = 16;
+      crucible::BatchSession<MockEngine> s16(e16, 8);
+      s16.SetPassRows(crucible::kDefaultPackedRows, crucible::kWideDecoders);
+      assert(e16.max_pass_rows_calls == 1);
+      assert(s16.PackedCap(4) == 16 && s16.PackedCap(6) == 16 && s16.PackedCap(8) == 16);
+    }
     for (int c = 1; c <= 16; ++c) {
       assert(crucible::PackedPassRowCap(16, 0, c) == 16);
       assert(crucible::PackedPassRowCap(32, 0, c) == 32);

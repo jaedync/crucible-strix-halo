@@ -393,6 +393,32 @@ impl ReadyCheck {
     }
 }
 
+/// Select the shared-prefix admission grid and minimum shared prefix cut for a batched engine.
+/// Paged-KV Qwen4/Flash-Next and GLM-5.3 keep recurrent checkpoints in host RAM even when auto-fit
+/// sets `--conversation-cache-mib 0`, so `kv_pool_op` enables shared-prefix admission independently.
+/// NemoChonk requires `conversation_cache_mib > 0` because its host checkpoint path disables when 0.
+/// Under `CRUCIBLE_EXACT=1` (`exact_mode`), Qwen4/Flash-Next skip off-grid cuts so GDN stays exact.
+pub(super) fn prefix_admission_plan(
+    arch: &str,
+    conversation_cache_mib: i64,
+    kv_pool_op: bool,
+    streams: i64,
+    prefill_rows: Option<i64>,
+    exact_mode: bool,
+) -> (Option<usize>, usize) {
+    if streams <= 1 || (conversation_cache_mib <= 0 && !kv_pool_op) {
+        return (None, 0);
+    }
+    match arch {
+        "glm5_next" => (prefill_rows.filter(|&grid| grid > 0).map(|grid| grid as usize), 0),
+        "nemochonk" if conversation_cache_mib > 0 => (Some(1), 256), // Requires host cache budget > 0.
+        // Paged Qwen4 / Flash-Next save 64-token recurrent checkpoints; keep a 256-token floor so
+        // short prompts sharing a small chat header still batch in PrefillBatch.
+        "qwen4_moe" | "qwen4_exp" | "qwen4_dense" if kv_pool_op && !exact_mode => (Some(64), 256),
+        _ => (None, 0),
+    }
+}
+
 /// The close() of the backend, shared with the worker thread (also the serial backend's).
 pub(super) struct Closer {
     pub(super) shared: Arc<Shared>,
@@ -561,13 +587,18 @@ impl BatchedEngineBackend {
         batch.free_contexts = check.free_contexts.clone();
         batch.slot_lru.configure_slots(&check.free_contexts, shared.clock.monotonic());
         batch.prefill_rows = check.prefill_rows;
-        if options.conversation_cache_mib > 0 && check.streams > 1 {
-            batch.prefix_grid = match shared.config().model.arch.as_str() {
-                "glm5_next" => check.prefill_rows.filter(|&grid| grid > 0).map(|grid| grid as usize),
-                "nemochonk" => Some(1), // The plugin captures a system prefix even inside a pass.
-                _ => None,
-            };
-        }
+        batch.kv_pool_op = shared.config().kv_pool_op;
+        let exact_mode = environ.get("CRUCIBLE_EXACT").is_some_and(|v| v == "1");
+        let (prefix_grid, prefix_min_cut) = prefix_admission_plan(
+            shared.config().model.arch.as_str(),
+            options.conversation_cache_mib,
+            batch.kv_pool_op,
+            check.streams,
+            check.prefill_rows,
+            exact_mode,
+        );
+        batch.prefix_grid = prefix_grid;
+        batch.prefix_min_cut = prefix_min_cut;
         batch.prefill_batch_op = check.prefill_batch;
         batch.prefill_batch_rows = check.prefill_batch_rows;
         batch.streams = check.streams;
@@ -584,7 +615,6 @@ impl BatchedEngineBackend {
         batch.spec_span = spec_span_rows(environ.get("CRUCIBLE_SPEC_SPAN").map(String::as_str).unwrap_or(""));
         batch.state_disk = check.state_disk;
         batch.stage_job = check.stage_job;
-        batch.kv_pool_op = shared.config().kv_pool_op;
         if batch.kv_pool_op {
             // L1: Prime initial snapshot synchronously before server health goes 200 so early
             // GET /v1/crucible/kv-pool polls never race with a prefill and return supported: false.

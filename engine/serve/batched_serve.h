@@ -2941,8 +2941,8 @@ class BatchedServeLoop {
   // is refused as constraint_pending, and the server opens it again.
   session.SetConstraintFactory(crucible::ServeConstraintFactory(crucible::StartConstraintService(
       [path = checkpoint + "/tokenizer.json"] { return crucible::LoadConstraintVocab(path, crucible::kVocab, 248046); })));
-  // CRUCIBLE_PACKED_ROWS: rows of one packed verify pass (default: 16 rows from 4 decoders where the engine runs
-  // them, else 8; a value 8 to 16 is a fixed cap).
+  // CRUCIBLE_PACKED_ROWS: rows of one packed verify pass (default: automatic up to 32 from 4 decoders where
+  // the engine runs them, else 8; a value 8 to 32 is a fixed cap).
   crucible::PackedRowsSetting pass_rows;
   try {
     pass_rows = crucible::PackedRowsOption(crucible::SwitchText("CRUCIBLE_PACKED_ROWS"));
@@ -2954,8 +2954,7 @@ class BatchedServeLoop {
   std::fputs(crucible::PackedRowsNotice(pass_rows).c_str(), stderr);
   if (cache && dflash.empty()) cache->SetMtp(&spec);
   if (paged_pd_ && dflash.empty()) paged_pd_->SetMtp(&spec);
-  engine.WarmPlans(std::max(session.PassRows(),
-                            crucible::PackedPassRowCap(session.PassRows(), session.WideFrom(), streams)));
+  engine.WarmPlans(std::max(session.PassRows(), session.PackedCap(streams)));
   HIP_OK(hipDeviceSynchronize());
   // `memory ready` comes before the slots and checkpoints; this is the headroom that the cache really has.
   Engine::ReportMemory("serve");

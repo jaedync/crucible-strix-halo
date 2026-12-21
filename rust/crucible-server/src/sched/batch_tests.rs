@@ -416,6 +416,100 @@ fn prepared_glm_open_sends_the_inferred_mark_without_expanding_ids() {
 }
 
 #[test]
+fn qwen4_paged_prefix_admission_shares_long_prefixes_and_skips_short_headers() {
+    use super::backend::build_job;
+    let mut s = scripted();
+    s.batch.shared.config_mut().model.arch = "qwen4_moe".into();
+    s.batch.kv_pool_op = true;
+    s.batch.prefix_grid = Some(64);
+    s.batch.prefix_min_cut = 256;
+
+    // Short 128-token shared chat header (< 256 floor): never serializes short concurrent turns.
+    let mut short_a = vec![5; 128];
+    short_a.extend(100..140);
+    let mut short_b = vec![5; 128];
+    short_b.extend(200..240);
+    let job_sa = build_job(&s.batch.shared, &short_a, &request(1), &SubmitOptions::new()).unwrap();
+    let job_sb = build_job(&s.batch.shared, &short_b, &request(1), &SubmitOptions::new()).unwrap();
+    s.batch.waiting.push_back(job_sb.clone());
+    s.batch.free_contexts.push(65536);
+    s.link.respond(|_| {
+        vec![v(r#"{"event":"opened","request_id":1,"slot_generation":2,"slot_context":65536}"#), batch_end("open")]
+    });
+    s.batch.open(&job_sa, 65536).unwrap();
+    assert_eq!(s.batch.active[&1].prefix_cut, 0);
+    assert!(!s.batch.wait_for_prefix(&job_sb));
+    s.batch.waiting.clear();
+    s.batch.active.clear();
+    s.batch.free_contexts.push(65536);
+
+    // Long 300-token shared prefix (>= 256 floor): upgrades producer shared_prefix_tokens to 256 and holds consumer.
+    let mut long_a = vec![9; 300];
+    long_a.extend(100..150);
+    let mut long_b = vec![9; 300];
+    long_b.extend(200..250);
+    let producer = build_job(&s.batch.shared, &long_a, &request(1), &SubmitOptions::new()).unwrap();
+    let consumer = build_job(&s.batch.shared, &long_b, &request(1), &SubmitOptions::new()).unwrap();
+    s.batch.waiting.push_back(consumer.clone());
+    s.link.respond(|_| {
+        vec![v(r#"{"event":"opened","request_id":2,"slot_generation":3,"slot_context":65536}"#), batch_end("open")]
+    });
+    s.batch.open(&producer, 65536).unwrap();
+    {
+        let sent = lock(&s.link.sent);
+        let open = v(sent.last().unwrap());
+        let req_dict = open.as_dict().unwrap()["request"].as_dict().unwrap();
+        assert_eq!(int_of(req_dict.get("shared_prefix_tokens")), Some(256));
+    }
+    assert_eq!(s.batch.active[&2].prefix_cut, 256);
+    // H1: Producer with prefix_cut != 0 must not be packed into prefill_batch alongside unrelated prompts.
+    s.batch.prefill_batch_op = true;
+    s.batch.prefill_rows = Some(4096);
+    let unrelated = build_job(&s.batch.shared, &vec![42; 350], &request(1), &SubmitOptions::new()).unwrap();
+    s.batch.free_contexts.push(65536);
+    s.link.respond(|_| {
+        vec![v(r#"{"event":"opened","request_id":3,"slot_generation":4,"slot_context":65536}"#), batch_end("open")]
+    });
+    s.batch.open(&unrelated, 65536).unwrap();
+    let pending = s.batch.pending_prefills();
+    assert!(s.batch.prefill_batch_candidates(2, &pending).unwrap().is_empty());
+    assert!(s.batch.wait_for_prefix(&consumer));
+    s.batch.active.get_mut(&2).unwrap().prefilled = 256;
+    assert!(!s.batch.wait_for_prefix(&consumer));
+
+    // H2: Paged Qwen4 never proposes a cut leaving <= 8 trailing tokens (e.g., 324 -> max cut 256, not 320).
+    let mut near_a = vec![7; 320];
+    near_a.extend(1..5);
+    let mut near_b = vec![7; 320];
+    near_b.extend(10..14);
+    let job_na = build_job(&s.batch.shared, &near_a, &request(1), &SubmitOptions::new()).unwrap();
+    let job_nb = build_job(&s.batch.shared, &near_b, &request(1), &SubmitOptions::new()).unwrap();
+    s.batch.waiting.clear();
+    s.batch.waiting.push_back(job_nb);
+    assert_eq!(s.batch.plan_prefix(&job_na), (256, Some(256)));
+}
+
+#[test]
+fn pass_row_cap_for_arch_mirrors_qwen4_and_flashnext_engine_caps() {
+    use super::batch::pass_row_cap_for_arch;
+    for arch in ["qwen4_moe", "qwen4_dense"] {
+        for c in 1..=3 {
+            assert_eq!(pass_row_cap_for_arch(arch, "", c, 8), 8);
+        }
+        for c in 4..=8 {
+            assert_eq!(pass_row_cap_for_arch(arch, "", c, 8), c * 4);
+        }
+        for c in 9..=16 {
+            assert_eq!(pass_row_cap_for_arch(arch, "", c, 16), 32);
+        }
+        assert_eq!(pass_row_cap_for_arch(arch, "16", 8, 8), 16);
+    }
+    assert_eq!(pass_row_cap_for_arch("qwen4_exp", "", 6, 8), 16);
+    assert_eq!(pass_row_cap_for_arch("qwen4_exp", "", 8, 8), 32);
+    assert_eq!(pass_row_cap_for_arch("qwen4_exp", "", 12, 16), 12);
+}
+
+#[test]
 fn prepared_open_and_stage_preserve_the_full_request_and_field_order() {
     use super::backend::{build_job, dumps_line, LINE_WRAPPER_BYTES};
     let mut s = scripted();
@@ -896,7 +990,12 @@ fn nano_lookup_respects_the_packed_target_capacity() {
 fn nano_counts_verified_rows_including_rejected_drafts() {
     // A legacy Nano plugin omits pass_rows. Other architectures still use their own row caps.
     let report = r#", "pass_rows": 26"#;
-    for (arch, field, expected) in [("nemochonk", report, 26), ("nemochonk", "", 8), ("qwen4_exp", report, 8)] {
+    for (arch, field, expected) in [
+        ("nemochonk", report, 26),
+        ("nemochonk", "", 8),
+        ("qwen4_exp", report, 32),
+        ("qwen4_moe", report, 32),
+    ] {
         let mut s = scripted();
         s.batch.shared.config_mut().model.arch = arch.into();
         for id in 1..=8 {
