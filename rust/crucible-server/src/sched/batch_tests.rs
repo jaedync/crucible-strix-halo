@@ -2716,5 +2716,494 @@ fn test_prefix_cache_logging_lifo_pause_resume_emits_once_with_original_id_and_p
     );
 }
 
+#[test]
+fn test_issue_267_cached_followup_not_starved_by_progressing_long_prompt() {
+    let mut s = scripted();
+    s.clock.set(0.0);
+    s.batch.prefill_rows = Some(4096);
+    s.batch.prefill_rate = 1280.0;
+    s.batch.prefill_interleave = 0;
+    s.batch.free_contexts = vec![262_144, 262_144, 262_144];
+    s.batch.streams = 3;
+
+    let clock = s.clock.clone();
+    let prefill_order = Arc::new(Mutex::new(Vec::<u64>::new()));
+    let order_cb = prefill_order.clone();
+    let dec_steps = Arc::new(Mutex::new(0usize));
+    let dec_cb = dec_steps.clone();
+    s.link.respond(move |cmd| {
+        let op = cmd.get("op").and_then(Value::as_str).unwrap_or("");
+        let id = int_of(cmd.get("request_id")).unwrap_or(0) as u64;
+        match op {
+            "open" => {
+                let cached = if id == 3 { 154_217 } else { 0 };
+                vec![
+                    v(&format!(
+                        r#"{{"event":"opened","request_id":{id},"slot_generation":{id},"slot_context":262144,"cached_tokens":{cached}}}"#
+                    )),
+                    batch_end("open"),
+                ]
+            }
+            "prefill" => {
+                order_cb.lock().expect("order").push(id);
+                if id == 1 {
+                    clock.advance(3.2);
+                    vec![batch_end("prefill")]
+                } else {
+                    clock.advance(0.39);
+                    vec![token(id, id, 42), batch_end("prefill")]
+                }
+            }
+            "step" | "verify_step" | "spec_step" => {
+                *dec_cb.lock().expect("dec_steps") += 1;
+                clock.advance(0.10);
+                vec![token(2, 2, 7), batch_end(op)]
+            }
+            _ => vec![batch_end(op)],
+        }
+    });
+
+    // Request 1: 120,648 cold tokens. Request 2: live active decoder that interleaves throughout.
+    let long_job = job(&format!(r#"{{"ids": {}, "max_tokens": 16}}"#, range_ids(120_648)));
+    assert!(s.batch.open(&long_job, 262_144).expect("open 1"));
+    let dec_job = job(r#"{"ids": [1, 2], "max_tokens": 1000}"#);
+    assert!(s.batch.open(&dec_job, 262_144).expect("open 2"));
+    s.batch.active.get_mut(&2).expect("dec").ready = true;
+    s.batch.active.get_mut(&2).expect("dec").prefilled = 2;
+    s.batch.active.get_mut(&2).expect("dec").last_step = Some(s.clock.monotonic_now());
+
+    // Advance Request 1 through 21 chunks (86,016 tokens, past the 2/3 crossover where unpatched main
+    // flips overdue at 69.3 s >= 55.1125 s) while draining Request 2 so it stays alive.
+    while s.batch.active[&1].prefilled < 86_016 {
+        assert!(s.batch.schedule().expect("schedule long"));
+        dec_job.events.drain();
+    }
+    assert!(!dec_job.is_cancelled(), "decoder must remain live during interleaved prefill");
+    assert!(*dec_steps.lock().expect("dec_steps") >= 20, "decoder must actually interleave steps");
+
+    // Now Request 3 arrives with 154,217 of 154,350 tokens cached (only 133 new tokens).
+    let short_followup = job(&format!(r#"{{"ids": {}, "max_tokens": 16}}"#, range_ids(154_350)));
+    assert!(s.batch.open(&short_followup, 262_144).expect("open 3"));
+    prefill_order.lock().expect("clear").clear();
+
+    // Schedule until the next prefill executes: it MUST pick Request 3 (133 rows), not Request 1 (34,632 rows).
+    while prefill_order.lock().expect("order").is_empty() {
+        assert!(s.batch.schedule().expect("schedule followup"));
+        dec_job.events.drain();
+    }
+    assert!(!dec_job.is_cancelled(), "decoder must still be live");
+    assert_eq!(
+        *prefill_order.lock().expect("order"),
+        vec![3],
+        "cached 133-token follow-up must run ahead of a progressing 120K prompt"
+    );
+}
+
+#[test]
+fn test_issue_267_prior_wait_plus_uninterrupted_progress_does_not_flip_overdue() {
+    // Regression test for H1: Request 2 (120,648 tokens) waits 32 s behind Request 1 (40,960 tokens),
+    // then makes uninterrupted progress for 25 chunks down to 18,248 tokens. Running its own chunk 25
+    // must NOT flip Request 2 overdue and starve a newly arriving 133-token cached follow-up.
+    let mut s = scripted();
+    s.clock.set(0.0);
+    s.batch.prefill_rows = Some(4096);
+    s.batch.prefill_rate = 1280.0;
+    s.batch.prefill_interleave = 0;
+    s.batch.free_contexts = vec![262_144; 3];
+    s.batch.streams = 3;
+
+    let clock = s.clock.clone();
+    let prefill_order = Arc::new(Mutex::new(Vec::<u64>::new()));
+    let order_cb = prefill_order.clone();
+    let req1_done = Arc::new(Mutex::new(0i64));
+    let req1_cb = req1_done.clone();
+    s.link.respond(move |cmd| {
+        let op = cmd.get("op").and_then(Value::as_str).unwrap_or("");
+        let id = int_of(cmd.get("request_id")).unwrap_or(0) as u64;
+        match op {
+            "open" => {
+                let cached = if id == 3 { 154_217 } else { 0 };
+                vec![
+                    v(&format!(
+                        r#"{{"event":"opened","request_id":{id},"slot_generation":{id},"slot_context":262144,"cached_tokens":{cached}}}"#
+                    )),
+                    batch_end("open"),
+                ]
+            }
+            "prefill" => {
+                order_cb.lock().expect("order").push(id);
+                if id == 1 {
+                    clock.advance(3.2);
+                    let mut done = req1_cb.lock().expect("done");
+                    *done += 4096;
+                    if *done >= 40_960 {
+                        vec![
+                            token(1, 1, 99),
+                            v(r#"{"event":"done","request_id":1,"slot_generation":1,"prompt_tokens":40960,"completion_tokens":1,"finish_reason":"length"}"#),
+                            batch_end("prefill"),
+                        ]
+                    } else {
+                        vec![batch_end("prefill")]
+                    }
+                } else if id == 2 {
+                    clock.advance(3.2);
+                    vec![batch_end("prefill")]
+                } else {
+                    clock.advance(0.39);
+                    vec![token(id, id, 42), batch_end("prefill")]
+                }
+            }
+            _ => vec![batch_end(op)],
+        }
+    });
+
+    let med = job(&format!(r#"{{"ids": {}, "max_tokens": 1}}"#, range_ids(40_960)));
+    let long = job(&format!(r#"{{"ids": {}, "max_tokens": 16}}"#, range_ids(120_648)));
+    assert!(s.batch.open(&med, 262_144).expect("open 1"));
+    assert!(s.batch.open(&long, 262_144).expect("open 2"));
+
+    // Request 1 drains first (32 s), leaving Request 2 with 32 s prior wait; then Request 2 runs 25 chunks.
+    while s.batch.active[&2].prefilled < 25 * 4096 {
+        assert!(s.batch.schedule().expect("schedule"));
+    }
+    assert!(!s.batch.active.contains_key(&1));
+
+    // Request 3 (133 new tokens) arrives at t = 112 s when Request 2 has 18,248 rows left.
+    let short_followup = job(&format!(r#"{{"ids": {}, "max_tokens": 16}}"#, range_ids(154_350)));
+    assert!(s.batch.open(&short_followup, 262_144).expect("open 3"));
+    prefill_order.lock().expect("clear").clear();
+    assert!(s.batch.schedule().expect("schedule followup"));
+    assert_eq!(
+        *prefill_order.lock().expect("order"),
+        vec![3],
+        "prior non-starving wait plus own progress must not flip long prompt overdue"
+    );
+}
+
+#[test]
+fn test_issue_267_starved_long_prompt_still_ages_ahead_of_short_flood_with_open_restore() {
+    // Regression test for H2: synchronous KV restore time inside other requests' `open` must NOT credit
+    // waiting prefills and amplify starvation past the aging budget.
+    let mut s = scripted();
+    s.clock.set(0.0);
+    s.batch.prefill_rows = Some(4096);
+    s.batch.prefill_rate = 1000.0;
+    s.batch.prefill_interleave = 0;
+    s.batch.free_contexts = vec![32_768; 4];
+    s.batch.streams = 4;
+
+    let clock = s.clock.clone();
+    let prefill_order = Arc::new(Mutex::new(Vec::<u64>::new()));
+    let order_cb = prefill_order.clone();
+    s.link.respond(move |cmd| {
+        let op = cmd.get("op").and_then(Value::as_str).unwrap_or("");
+        let id = int_of(cmd.get("request_id")).unwrap_or(0) as u64;
+        match op {
+            "open" => {
+                let cached = if id > 1 { 123 } else { 0 };
+                if id > 1 {
+                    // Simulate a 1.5 s synchronous KV restore for each arriving cached follow-up.
+                    clock.advance(1.5);
+                }
+                vec![
+                    v(&format!(
+                        r#"{{"event":"opened","request_id":{id},"slot_generation":{id},"slot_context":32768,"cached_tokens":{cached}}}"#
+                    )),
+                    batch_end("open"),
+                ]
+            }
+            "prefill" => {
+                order_cb.lock().expect("order").push(id);
+                if id == 1 {
+                    clock.advance(4.0);
+                    vec![batch_end("prefill")]
+                } else {
+                    clock.advance(0.15);
+                    vec![
+                        token(id, id, 42),
+                        v(&format!(
+                            r#"{{"event":"done","request_id":{id},"slot_generation":{id},"prompt_tokens":256,"completion_tokens":1,"finish_reason":"length"}}"#
+                        )),
+                        batch_end("prefill"),
+                    ]
+                }
+            }
+            _ => vec![batch_end(op)],
+        }
+    });
+
+    // Request 1 (16,384 tokens) needs aging_floor + 2 * 16.384 = 33.768 s before aging ahead.
+    let long_job = job(&format!(r#"{{"ids": {}, "max_tokens": 16}}"#, range_ids(16_384)));
+    assert!(s.batch.open(&long_job, 32_768).expect("open long"));
+
+    // 21 cached follow-ups * (1.5 s open + 0.15 s prefill) = 34.65 s > 33.768 s.
+    let mut ran_long_at = None;
+    for k in 1..=25 {
+        let short_job = job(&format!(r#"{{"ids": {}, "max_tokens": 1}}"#, range_ids(256)));
+        assert!(s.batch.open(&short_job, 32_768).expect("open short"));
+        prefill_order.lock().expect("clear").clear();
+        assert!(s.batch.schedule().expect("schedule"));
+        if *prefill_order.lock().expect("order") == vec![1] {
+            ran_long_at = Some(k);
+            break;
+        }
+    }
+    assert_eq!(s.batch.active[&1].prefill_credit_s, 4.0, "only Request 1's own prefill should credit it");
+    assert!(
+        ran_long_at.is_some_and(|k| k <= 22),
+        "Request 1 must age ahead within ~34 s (<= 22 follow-ups), not starve via open restore credit: got {ran_long_at:?}"
+    );
+}
+
+#[test]
+fn test_issue_267_starved_long_prompt_ages_under_live_decode_and_short_flood() {
+    // Regression test for Round 2 H1: live decode steps interleaved with continuous short follow-ups
+    // must NOT credit a stalled long prompt and multiply its starvation wait beyond 1x aging budget.
+    let mut s = scripted();
+    s.clock.set(0.0);
+    s.batch.prefill_rows = Some(4096);
+    s.batch.prefill_rate = 1000.0;
+    s.batch.prefill_interleave = 0;
+    s.batch.free_contexts = vec![32_768; 4];
+    s.batch.streams = 4;
+
+    let clock = s.clock.clone();
+    let prefill_order = Arc::new(Mutex::new(Vec::<u64>::new()));
+    let order_cb = prefill_order.clone();
+    s.link.respond(move |cmd| {
+        let op = cmd.get("op").and_then(Value::as_str).unwrap_or("");
+        let id = int_of(cmd.get("request_id")).unwrap_or(0) as u64;
+        match op {
+            "open" => vec![
+                v(&format!(
+                    r#"{{"event":"opened","request_id":{id},"slot_generation":{id},"slot_context":32768,"cached_tokens":0}}"#
+                )),
+                batch_end("open"),
+            ],
+            "prefill" => {
+                order_cb.lock().expect("order").push(id);
+                if id == 1 {
+                    clock.advance(4.0);
+                    vec![batch_end("prefill")]
+                } else {
+                    clock.advance(0.05);
+                    vec![
+                        token(id, id, 42),
+                        v(&format!(
+                            r#"{{"event":"done","request_id":{id},"slot_generation":{id},"prompt_tokens":50,"completion_tokens":1,"finish_reason":"length"}}"#
+                        )),
+                        batch_end("prefill"),
+                    ]
+                }
+            }
+            "step" | "verify_step" | "spec_step" => {
+                clock.advance(0.22);
+                vec![token(2, 2, 7), batch_end(op)]
+            }
+            _ => vec![batch_end(op)],
+        }
+    });
+
+    // Request 1: 16,384 cold tokens (budget = 1.0 + 2.0 * 16.384 = 33.768 s).
+    let long_job = job(&format!(r#"{{"ids": {}, "max_tokens": 16}}"#, range_ids(16_384)));
+    assert!(s.batch.open(&long_job, 32_768).expect("open long"));
+    let dec_job = job(r#"{"ids": [1, 2], "max_tokens": 2000}"#);
+    assert!(s.batch.open(&dec_job, 32_768).expect("open dec"));
+    s.batch.active.get_mut(&2).expect("dec").ready = true;
+    s.batch.active.get_mut(&2).expect("dec").prefilled = 2;
+    s.batch.active.get_mut(&2).expect("dec").last_step = Some(s.clock.monotonic_now());
+    s.batch.last_step = s.clock.monotonic_now();
+
+    let mut short_opened = 0usize;
+    let mut ran_long_at_s = None;
+    for _ in 0..500 {
+        if s.batch.active.len() == 2 {
+            let short_job = job(&format!(r#"{{"ids": {}, "max_tokens": 1}}"#, range_ids(50)));
+            assert!(s.batch.open(&short_job, 32_768).expect("open short"));
+            short_opened += 1;
+        }
+        prefill_order.lock().expect("clear").clear();
+        let before = s.clock.monotonic_now();
+        assert!(s.batch.schedule().expect("schedule"));
+        dec_job.events.drain();
+        if *prefill_order.lock().expect("order") == vec![1] {
+            ran_long_at_s = Some(before);
+            break;
+        }
+    }
+    assert!(!dec_job.is_cancelled(), "decoder must remain live");
+    assert!(
+        ran_long_at_s.is_some_and(|t| t <= 35.0),
+        "stalled 16K prompt must age ahead near its 33.77 s budget under live decode, got {ran_long_at_s:?} after {short_opened} follow-ups"
+    );
+    assert_eq!(
+        s.batch.active[&1].prefill_credit_s, 4.0,
+        "only Request 1's own prefill chunk should credit it while stalled behind short follow-ups"
+    );
+}
+
+#[test]
+fn test_issue_267_tail_starvation_ages_under_live_decode_and_short_flood() {
+    // Regression test for Round 2 H1 (tail predicate): after Request 1 progresses down to 4,096 rows
+    // (tail budget = 9.192 s), a sudden flood of short follow-ups + live decode steps must NOT credit
+    // Request 1's credit_since_prefill_s and starve its tail past 1x tail budget.
+    let mut s = scripted();
+    s.clock.set(0.0);
+    s.batch.prefill_rows = Some(4096);
+    s.batch.prefill_rate = 1000.0;
+    s.batch.prefill_interleave = 0;
+    s.batch.free_contexts = vec![32_768; 4];
+    s.batch.streams = 4;
+
+    let clock = s.clock.clone();
+    let prefill_order = Arc::new(Mutex::new(Vec::<u64>::new()));
+    let order_cb = prefill_order.clone();
+    s.link.respond(move |cmd| {
+        let op = cmd.get("op").and_then(Value::as_str).unwrap_or("");
+        let id = int_of(cmd.get("request_id")).unwrap_or(0) as u64;
+        match op {
+            "open" => vec![
+                v(&format!(
+                    r#"{{"event":"opened","request_id":{id},"slot_generation":{id},"slot_context":32768,"cached_tokens":0}}"#
+                )),
+                batch_end("open"),
+            ],
+            "prefill" => {
+                order_cb.lock().expect("order").push(id);
+                if id == 1 {
+                    clock.advance(4.0);
+                    vec![batch_end("prefill")]
+                } else {
+                    clock.advance(0.05);
+                    vec![
+                        token(id, id, 42),
+                        v(&format!(
+                            r#"{{"event":"done","request_id":{id},"slot_generation":{id},"prompt_tokens":50,"completion_tokens":1,"finish_reason":"length"}}"#
+                        )),
+                        batch_end("prefill"),
+                    ]
+                }
+            }
+            "step" | "verify_step" | "spec_step" => {
+                clock.advance(0.22);
+                vec![token(2, 2, 7), batch_end(op)]
+            }
+            _ => vec![batch_end(op)],
+        }
+    });
+
+    let long_job = job(&format!(r#"{{"ids": {}, "max_tokens": 16}}"#, range_ids(16_384)));
+    assert!(s.batch.open(&long_job, 32_768).expect("open long"));
+    let dec_job = job(r#"{"ids": [1, 2], "max_tokens": 2000}"#);
+    assert!(s.batch.open(&dec_job, 32_768).expect("open dec"));
+    s.batch.active.get_mut(&2).expect("dec").ready = true;
+    s.batch.active.get_mut(&2).expect("dec").prefilled = 2;
+    s.batch.active.get_mut(&2).expect("dec").last_step = Some(s.clock.monotonic_now());
+    s.batch.last_step = s.clock.monotonic_now();
+
+    // Progress Request 1 through 3 chunks (12,288 / 16,384), leaving 4,096 rows (tail budget = 9.192 s).
+    while s.batch.active[&1].prefilled < 12_288 {
+        assert!(s.batch.schedule().expect("progress long"));
+        dec_job.events.drain();
+    }
+    let tail_start = s.clock.monotonic_now();
+
+    let mut tail_wait = None;
+    for _ in 0..300 {
+        if s.batch.active.len() == 2 {
+            let short_job = job(&format!(r#"{{"ids": {}, "max_tokens": 1}}"#, range_ids(50)));
+            assert!(s.batch.open(&short_job, 32_768).expect("open short"));
+        }
+        prefill_order.lock().expect("clear").clear();
+        let before = s.clock.monotonic_now();
+        assert!(s.batch.schedule().expect("schedule tail"));
+        dec_job.events.drain();
+        if *prefill_order.lock().expect("order") == vec![1] {
+            tail_wait = Some(before - tail_start);
+            break;
+        }
+    }
+    assert!(!dec_job.is_cancelled(), "decoder must remain live");
+    assert!(
+        tail_wait.is_some_and(|w| w <= 10.0),
+        "4,096-row tail must age ahead within its ~9.19 s tail budget under live decode, got {tail_wait:?}"
+    );
+}
+
+#[test]
+fn test_issue_267_rejected_open_does_not_credit_peers_or_clear_owner() {
+    // Regression test for Round 3 M1 + Round 2 L1: a rejected `open` (e.g. kv_pool_busy) must neither
+    // credit waiting peers nor wipe last_prefill_id from the actively progressing prefill owner.
+    let mut s = scripted();
+    s.clock.set(0.0);
+    s.batch.prefill_rows = Some(4096);
+    s.batch.prefill_rate = 1000.0;
+    s.batch.prefill_interleave = 0;
+    s.batch.free_contexts = vec![32_768; 4];
+    s.batch.streams = 4;
+
+    let clock = s.clock.clone();
+    s.link.respond(move |cmd| {
+        let op = cmd.get("op").and_then(Value::as_str).unwrap_or("");
+        let id = int_of(cmd.get("request_id")).unwrap_or(0) as u64;
+        match op {
+            "open" if id == 4 => {
+                clock.advance(0.5);
+                vec![
+                    v(r#"{"event":"error","error":"kv_pool_busy:no_free_pages","recoverable":true}"#),
+                    batch_end("open"),
+                ]
+            }
+            "open" => vec![
+                v(&format!(
+                    r#"{{"event":"opened","request_id":{id},"slot_generation":{id},"slot_context":32768,"cached_tokens":0}}"#
+                )),
+                batch_end("open"),
+            ],
+            "prefill" => {
+                clock.advance(4.0);
+                vec![batch_end("prefill")]
+            }
+            "step" | "verify_step" | "spec_step" => {
+                clock.advance(0.22);
+                vec![token(3, 3, 7), batch_end(op)]
+            }
+            _ => vec![batch_end(op)],
+        }
+    });
+
+    // Request 1 (12K) is shorter than Request 2 (20K), so Request 1 becomes the active prefill owner.
+    let prog = job(&format!(r#"{{"ids": {}, "max_tokens": 16}}"#, range_ids(12_288)));
+    let peer = job(&format!(r#"{{"ids": {}, "max_tokens": 16}}"#, range_ids(20_480)));
+    let dec = job(r#"{"ids": [1, 2], "max_tokens": 100}"#);
+    assert!(s.batch.open(&prog, 32_768).expect("open 1"));
+    assert!(s.batch.open(&peer, 32_768).expect("open 2"));
+    assert!(s.batch.open(&dec, 32_768).expect("open 3"));
+    s.batch.active.get_mut(&3).expect("dec").ready = true;
+    s.batch.active.get_mut(&3).expect("dec").prefilled = 2;
+    s.batch.active.get_mut(&3).expect("dec").last_step = Some(s.clock.monotonic_now());
+    s.batch.last_step = s.clock.monotonic_now();
+
+    // Run one chunk of Request 1 so Request 1 is the active prefill owner.
+    assert!(s.batch.schedule().expect("chunk 1"));
+    assert_eq!(s.batch.active[&1].prefilled, 4096);
+    assert_eq!(s.batch.active[&1].prefill_credit_s, 4.0);
+    assert_eq!(s.batch.active[&2].prefill_credit_s, 0.0);
+
+    // Rejected open (Request 4, 0.5 s) must credit NEITHER Request 1 nor Request 2.
+    let busy = job(&format!(r#"{{"ids": {}, "max_tokens": 16}}"#, range_ids(128)));
+    assert!(!s.batch.open(&busy, 32_768).expect("open 4 busy"));
+    assert_eq!(s.batch.active[&1].prefill_credit_s, 4.0);
+    assert_eq!(s.batch.active[&2].prefill_credit_s, 0.0);
+
+    // Next schedule runs the interleaved decode step (0.22 s): Request 1 MUST still receive decode credit
+    // (owner preserved across rejected open) while stalled peer Request 2 receives 0.0 s.
+    assert!(s.batch.schedule().expect("decode step"));
+    dec.events.drain();
+    assert!((s.batch.active[&1].prefill_credit_s - 4.22).abs() < 1e-9);
+    assert!((s.batch.active[&1].credit_since_prefill_s - 0.22).abs() < 1e-9);
+    assert_eq!(s.batch.active[&2].prefill_credit_s, 0.0);
+}
+
 #[allow(dead_code)] // a type check of the test seam
 fn _uses(_: LiveRequest, _: SubmitOptions) {}

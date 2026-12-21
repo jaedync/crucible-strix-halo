@@ -61,14 +61,31 @@ pub fn interleave_passes(every: i64, layers: i64) -> usize {
 pub struct PendingPrefill {
     pub request_id: u64,
     pub remaining: i64,
+    /// Initial uncached prefill work (tokens + encoder rows) at admission; never shrinks on own progress.
+    pub initial_remaining: i64,
     pub admitted_at: f64,
+    /// Seconds of own prefill/open progress or owner-scoped non-prefill work since admission.
+    pub credit_s: f64,
+    /// Monotonic time of the most recent own prefill chunk, or None before first prefill progress.
+    pub last_progress_at: Option<f64>,
+    /// Seconds of owner-scoped non-prefill engine work since last_progress_at.
+    pub progress_credit_s: f64,
     /// A think-cap continuation: its client already has the turn's first token.
     pub continuation: bool,
 }
 
 impl PendingPrefill {
     pub fn new(request_id: u64, remaining: i64, admitted_at: f64) -> PendingPrefill {
-        PendingPrefill { request_id, remaining, admitted_at, continuation: false }
+        PendingPrefill {
+            request_id,
+            remaining,
+            initial_remaining: remaining,
+            admitted_at,
+            credit_s: 0.0,
+            last_progress_at: None,
+            progress_credit_s: 0.0,
+            continuation: false,
+        }
     }
 }
 
@@ -172,8 +189,25 @@ fn next_prefill(now: f64, pending: &[PendingPrefill], rate: f64, aging: f64, agi
     if let Some(first) = min_by(pending.iter().filter(|item| item.continuation), fifo) {
         return first.request_id;
     }
-    let deadline = |item: &PendingPrefill| item.admitted_at + aging_floor + aging * item.remaining as f64 / rate;
-    if let Some(first) = min_by(pending.iter().filter(|item| now >= deadline(item)), fifo) {
+    let budget = |rows: i64| -> f64 {
+        let r = rows.max(0) as f64;
+        if rate.is_finite() && rate > 0.0 {
+            aging_floor + aging * r / rate
+        } else {
+            f64::INFINITY
+        }
+    };
+    let is_overdue = |item: &PendingPrefill| -> bool {
+        let rem = item.remaining.max(0);
+        let init = item.initial_remaining.max(rem);
+        let total_wait = now - item.admitted_at - item.credit_s.max(0.0);
+        let since_progress = match item.last_progress_at {
+            Some(t) => now - t - item.progress_credit_s.max(0.0),
+            None => total_wait,
+        };
+        total_wait >= budget(init) || since_progress >= budget(rem)
+    };
+    if let Some(first) = min_by(pending.iter().filter(|item| is_overdue(item)), fifo) {
         return first.request_id;
     }
     // pending is not empty here (choose checks it).
@@ -292,5 +326,83 @@ mod tests {
         assert_eq!(choose_with(10.0, &[1, 2], &short_pending, 9.6, 1000.0, established), Some(Action::Step(vec![1, 2])));
         let long_pending = [pp(5, 4096, 9.0)];
         assert_eq!(choose_with(10.0, &[1, 2], &long_pending, 9.6, 1000.0, fresh), Some(Action::Step(vec![1, 2])));
+    }
+
+    #[test]
+    fn test_credited_progress_prevents_self_inflicted_overdue() {
+        // Long prompt admitted at 0.0 waited 32 s behind an earlier medium prompt, then ran 80 s of its own
+        // chunks down to 18,248 remaining rows (H1 counterexample). It must not flip overdue on own progress.
+        let long = PendingPrefill {
+            initial_remaining: 120_648,
+            credit_s: 80.0,
+            last_progress_at: Some(112.0),
+            progress_credit_s: 0.0,
+            ..pp(83, 18_248, 0.0)
+        };
+        let short = pp(84, 133, 112.0);
+        assert_eq!(choose(112.0, &[], &[long, short], 0.0, 1280.0), Some(Action::Prefill(84)));
+    }
+
+    #[test]
+    fn test_tail_starvation_still_triggers_after_progress() {
+        // Long prompt progressed down to 2,000 rows at t = 100.0, then sat stalled behind short prompts for 4.2 s
+        // (> aging_floor 1.0 + 2 * 2000 / 1280 = 4.125 s). It must age ahead to finish its tail.
+        let long = PendingPrefill {
+            initial_remaining: 120_648,
+            credit_s: 100.0,
+            last_progress_at: Some(100.0),
+            progress_credit_s: 0.0,
+            ..pp(83, 2_000, 0.0)
+        };
+        let short = pp(84, 133, 104.2);
+        assert_eq!(choose(104.2, &[], &[long, short], 0.0, 1280.0), Some(Action::Prefill(83)));
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn prop_progressing_long_never_preempts_short_and_starved_long_eventually_runs(
+            initial_long in 8_192i64..=200_000,
+            short_rows in 1i64..=1_024,
+            rate in 500.0f64..=4_000.0,
+            chunk_rows in 512i64..=4_096,
+            prior_wait_frac in 0.0f64..=0.85,
+            slowdown in 0.5f64..=3.0,
+            steps in 1usize..=40,
+            decode_per_chunk in 0.0f64..=2.0,
+        ) {
+            // 1. Even after non-starving prior wait W (up to 85% of initial aging budget), a long prompt making
+            //    uninterrupted progress (even slower than global rate + with decode steps) never flips overdue
+            //    purely from running its own chunks to block a shorter follow-up.
+            let init_budget = AGING_FLOOR_SECONDS + AGING_FACTOR * initial_long as f64 / rate;
+            let prior_wait = prior_wait_frac * init_budget;
+            let mut now = prior_wait;
+            let mut long = pp(1, initial_long, 0.0);
+            for _ in 0..steps {
+                if long.remaining <= short_rows + 1 {
+                    break;
+                }
+                let run = chunk_rows.min(long.remaining - short_rows - 1);
+                let dt = (run as f64 / rate) * slowdown;
+                now += dt;
+                long.remaining -= run;
+                long.credit_s += dt;
+                long.last_progress_at = Some(now);
+                long.progress_credit_s = 0.0;
+                now += decode_per_chunk;
+                long.credit_s += decode_per_chunk;
+                long.progress_credit_s += decode_per_chunk;
+                let short = pp(2, short_rows, now);
+                proptest::prop_assert_eq!(choose(now, &[], &[long, short], 0.0, rate), Some(Action::Prefill(2)));
+            }
+
+            // 2. A long prompt blocked by other prefills (zero credit) becomes overdue once wait reaches deadline.
+            let starved = pp(1, initial_long, 0.0);
+            let due = AGING_FLOOR_SECONDS + AGING_FACTOR * initial_long as f64 / rate;
+            let arrival = pp(2, short_rows, due);
+            proptest::prop_assert_eq!(
+                choose(due + 1e-6, &[], &[starved, arrival], 0.0, rate),
+                Some(Action::Prefill(1))
+            );
+        }
     }
 }

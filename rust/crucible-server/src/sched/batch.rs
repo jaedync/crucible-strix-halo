@@ -127,6 +127,14 @@ pub struct LiveRequest {
     resumed_cached: i64,
     pub paused_since: Option<f64>,
     pub admitted_at: f64,
+    /// Initial uncached prefill rows (tokens + encoder rows) captured on opened.
+    pub initial_prefill_rows: Option<i64>,
+    /// Seconds of own prefill/open progress or owner-scoped non-prefill commands since admission.
+    pub prefill_credit_s: f64,
+    /// Monotonic time of this entry's most recent own prefill chunk.
+    pub last_prefill_at: Option<f64>,
+    /// Seconds of owner-scoped non-prefill commands since last_prefill_at.
+    pub credit_since_prefill_s: f64,
     pub prefilled: i64,
     pub(super) prefix_cut: usize,
     pub slot_context: i64,
@@ -165,6 +173,10 @@ impl LiveRequest {
             resumed_cached: 0,
             paused_since: None,
             admitted_at: 0.0,
+            initial_prefill_rows: None,
+            prefill_credit_s: 0.0,
+            last_prefill_at: None,
+            credit_since_prefill_s: 0.0,
             prefilled: 0,
             prefix_cut: 0,
             slot_context: 0,
@@ -290,6 +302,7 @@ pub struct Batch {
     pub prefill_cursor: Option<i64>,
     pub prefill_copied: i64,
     pub last_step: f64,
+    last_prefill_id: Option<u64>,
     nano_burst: Option<(f64, u8)>,
     pub pack_enter: usize,
     pub packed: bool,
@@ -371,6 +384,7 @@ impl Batch {
             prefill_cursor: None,
             prefill_copied: 0,
             last_step: f64::NEG_INFINITY,
+            last_prefill_id: None,
             nano_burst: None,
             pack_enter: PACK_ENTER,
             packed: false,
@@ -1031,6 +1045,12 @@ impl Batch {
                             entry.vision_slices = slices;
                         }
                     }
+                    let enc = if entry.vision_slices > 0 {
+                        encoder_rows(entry.vision_slices, self.encoder_slice_seconds, self.prefill_rate)
+                    } else {
+                        0
+                    };
+                    entry.initial_prefill_rows = Some((entry.effective_prompt_len() - entry.prefilled).max(0) + enc);
                 }
                 "token" => {
                     entry.ready = true;
@@ -1055,6 +1075,9 @@ impl Batch {
                     // and move this lease into `self.paused` for transparent FIFO resume with zero lost tokens.
                     let entry =
                         self.active.shift_remove(&id).ok_or_else(|| key_error("batch_backend.py: active.pop"))?;
+                    if self.last_prefill_id == Some(id) {
+                        self.last_prefill_id = None;
+                    }
                     self.slot_lru.release_if_busy(id, SlotFinishReason::Cancelled, mono);
                     self.free_contexts.push(entry.slot_context);
                     self.kv_pool_blocked = true;
@@ -1197,6 +1220,72 @@ impl Batch {
         self.run_command(payload, rows, None)
     }
 
+    fn credit_pending_prefills(&mut self, op: &str, selected: &[u64], elapsed: f64, now: f64, rejected: bool) {
+        let credit = if elapsed.is_finite() && elapsed > 0.0 { elapsed } else { 0.0 };
+        match op {
+            "prefill" | "prefill_batch" => {
+                if !rejected {
+                    for &id in selected {
+                        if let Some(entry) = self.active.get_mut(&id) {
+                            if !entry.ready && !entry.job.is_cancelled() {
+                                entry.prefill_credit_s += credit;
+                                entry.last_prefill_at = Some(now);
+                                entry.credit_since_prefill_s = 0.0;
+                            }
+                        }
+                    }
+                }
+                self.last_prefill_id = if op == "prefill" && !rejected && selected.len() == 1 {
+                    let id = selected[0];
+                    self.active.get(&id).is_some_and(|e| !e.ready && !e.job.is_cancelled()).then_some(id)
+                } else {
+                    None
+                };
+            }
+            "open" => {
+                // Opens (accepted KV restores or rejected validations) never credit waiting peers.
+                // Only an accepted peer open clears last_prefill_id so rejected polls do not strip
+                // decode credit from an actively progressing prompt.
+                if !rejected {
+                    for &id in selected {
+                        if let Some(entry) = self.active.get_mut(&id) {
+                            if !entry.ready && !entry.job.is_cancelled() {
+                                entry.prefill_credit_s += credit;
+                                if entry.last_prefill_at.is_some() {
+                                    entry.credit_since_prefill_s += credit;
+                                }
+                            }
+                        }
+                    }
+                    if self.last_prefill_id.is_some_and(|owner| !selected.contains(&owner)) {
+                        self.last_prefill_id = None;
+                    }
+                }
+            }
+            _ => {
+                // Non-prefill ops (decode steps, close) credit only the actively progressing prefill
+                // owner so slow decode steps never push a progressing prompt overdue and never amplify
+                // starvation for prompts stalled behind short follow-ups.
+                if let Some(owner) = self.last_prefill_id {
+                    if op == "close" && selected.contains(&owner) {
+                        self.last_prefill_id = None;
+                    } else if let Some(entry) = self.active.get_mut(&owner) {
+                        if !entry.ready && !entry.job.is_cancelled() {
+                            entry.prefill_credit_s += credit;
+                            if entry.last_prefill_at.is_some() {
+                                entry.credit_since_prefill_s += credit;
+                            }
+                        } else {
+                            self.last_prefill_id = None;
+                        }
+                    } else {
+                        self.last_prefill_id = None;
+                    }
+                }
+            }
+        }
+    }
+
     fn run_command(
         &mut self,
         payload: Dict,
@@ -1204,7 +1293,20 @@ impl Batch {
         open: Option<&super::payload::Prompt>,
     ) -> SchedResult<(f64, f64)> {
         if let Some(stub) = self.command_stub.as_mut() {
-            return Ok(stub(&payload, rows));
+            let op = payload.get("op").and_then(Value::as_str).unwrap_or_default().to_string();
+            let selected: Vec<u64> = if op == "step" || op == "verify_step" || op == "prefill_batch" {
+                payload
+                    .get("request_ids")
+                    .and_then(Value::as_list)
+                    .map(|l| l.iter().filter_map(|v| as_id(Some(v))).collect())
+                    .unwrap_or_default()
+            } else {
+                as_id(payload.get("request_id")).into_iter().collect()
+            };
+            let (start, end) = stub(&payload, rows);
+            let now = self.mono();
+            self.credit_pending_prefills(&op, &selected, (end - start).max(0.0), now, false);
+            return Ok((start, end));
         }
         let payload = Value::Dict(payload);
         let op = payload.get("op").and_then(Value::as_str).unwrap_or_default();
@@ -1452,6 +1554,9 @@ impl Batch {
                 return Err(SchedError::Protocol(fatal));
             }
             self.trace(start, end, op, sorted(selected.iter().copied()), rows, engine_s);
+            let mono_now = self.mono();
+            let cmd_elapsed = (mono_now - in_flight_now).max(0.0);
+            self.credit_pending_prefills(op, &selected, cmd_elapsed, mono_now, true);
             let id = request_id.ok_or_else(|| key_error("batch_backend.py: payload request_id"))?;
             let error = rejection.get("error").and_then(Value::as_str);
             if op == "open" && constraint::pending(error) {
@@ -1542,6 +1647,8 @@ impl Batch {
             }
         }
         self.publish(events, &finished, &dead)?;
+        let mono_now = self.mono();
+        self.credit_pending_prefills(op, &selected, (mono_now - in_flight_now).max(0.0), mono_now, false);
         self.decode_lines(&stepped, &finished, &dead);
         Ok((start, end))
     }
@@ -1549,6 +1656,9 @@ impl Batch {
     /// server/batch_backend.py: _release
     pub fn release(&mut self, id: u64) -> SchedResult<()> {
         let entry = self.active.shift_remove(&id).ok_or_else(|| key_error("batch_backend.py: _release"))?;
+        if self.last_prefill_id == Some(id) {
+            self.last_prefill_id = None;
+        }
         self.slot_lru.release_if_busy(id, SlotFinishReason::Stop, self.mono());
         self.forget_job(&entry.job);
         self.free_contexts.push(entry.slot_context);
@@ -2287,6 +2397,9 @@ impl Batch {
                     // reservation. Only the worker can reopen the job or touch a slot.
                     self.command(crate::dict! {"op" => "close", "request_id" => id_value(id)}, None)?;
                     self.active.shift_remove(&id);
+                    if self.last_prefill_id == Some(id) {
+                        self.last_prefill_id = None;
+                    }
                     self.slot_lru.release_if_busy(id, SlotFinishReason::Cancelled, self.mono());
                     self.free_contexts.push(slot_context);
                     self.waiting.push_front(job.clone());
@@ -2469,13 +2582,17 @@ impl Batch {
         self.active
             .iter()
             .filter(|(_, entry)| !entry.ready && !entry.job.is_cancelled())
-            .map(|(id, entry)| PendingPrefill {
-                continuation: entry.job.after.is_some() || entry.already_emitted > 0,
-                ..PendingPrefill::new(
-                    *id,
-                    entry.effective_prompt_len() - entry.prefilled + self.encoder_rows_of(entry),
-                    entry.admitted_at,
-                )
+            .map(|(id, entry)| {
+                let rem = entry.effective_prompt_len() - entry.prefilled + self.encoder_rows_of(entry);
+                let init = entry.initial_prefill_rows.map_or(rem, |v| v.max(rem));
+                PendingPrefill {
+                    initial_remaining: init,
+                    credit_s: entry.prefill_credit_s,
+                    last_progress_at: entry.last_prefill_at,
+                    progress_credit_s: entry.credit_since_prefill_s,
+                    continuation: entry.job.after.is_some() || entry.already_emitted > 0,
+                    ..PendingPrefill::new(*id, rem, entry.admitted_at)
+                }
             })
             .collect()
     }
@@ -2939,6 +3056,7 @@ impl Batch {
     pub fn finish(&mut self) {
         let mut admission = lock(&self.shared.admission);
         self.active.clear();
+        self.last_prefill_id = None;
         self.waiting.clear();
         self.paused.clear();
         self.resuming_job = None;
