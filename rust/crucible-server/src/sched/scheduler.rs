@@ -62,13 +62,16 @@ pub struct PendingPrefill {
     pub request_id: u64,
     pub remaining: i64,
     pub admitted_at: f64,
+    /// Seconds of own prefill progress or non-prefill engine work (decode, open, close) since admission.
+    /// Excluded from starvation aging so a progressing prompt never moves its own deadline backward.
+    pub credit_s: f64,
     /// A think-cap continuation: its client already has the turn's first token.
     pub continuation: bool,
 }
 
 impl PendingPrefill {
     pub fn new(request_id: u64, remaining: i64, admitted_at: f64) -> PendingPrefill {
-        PendingPrefill { request_id, remaining, admitted_at, continuation: false }
+        PendingPrefill { request_id, remaining, admitted_at, credit_s: 0.0, continuation: false }
     }
 }
 
@@ -172,7 +175,9 @@ fn next_prefill(now: f64, pending: &[PendingPrefill], rate: f64, aging: f64, agi
     if let Some(first) = min_by(pending.iter().filter(|item| item.continuation), fifo) {
         return first.request_id;
     }
-    let deadline = |item: &PendingPrefill| item.admitted_at + aging_floor + aging * item.remaining as f64 / rate;
+    let deadline = |item: &PendingPrefill| {
+        item.admitted_at + item.credit_s.max(0.0) + aging_floor + aging * item.remaining as f64 / rate
+    };
     if let Some(first) = min_by(pending.iter().filter(|item| now >= deadline(item)), fifo) {
         return first.request_id;
     }
@@ -292,5 +297,52 @@ mod tests {
         assert_eq!(choose_with(10.0, &[1, 2], &short_pending, 9.6, 1000.0, established), Some(Action::Step(vec![1, 2])));
         let long_pending = [pp(5, 4096, 9.0)];
         assert_eq!(choose_with(10.0, &[1, 2], &long_pending, 9.6, 1000.0, fresh), Some(Action::Step(vec![1, 2])));
+    }
+
+    #[test]
+    fn test_credited_progress_prevents_self_inflicted_overdue() {
+        // Long prompt admitted at 0.0 ran 90 s of its own prefill + decode steps; 45,896 rows remain.
+        let long = PendingPrefill { credit_s: 90.0, ..pp(83, 45_896, 0.0) };
+        let short = pp(84, 133, 90.0);
+        assert_eq!(choose(90.0, &[], &[long, short], 0.0, 1280.0), Some(Action::Prefill(84)));
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn prop_progressing_long_never_preempts_short_and_starved_long_eventually_runs(
+            initial_long in 8_192i64..=200_000,
+            short_rows in 1i64..=1_024,
+            rate in 500.0f64..=4_000.0,
+            chunk_rows in 512i64..=4_096,
+            slowdown in 0.5f64..=3.0,
+            steps in 1usize..=40,
+            decode_per_chunk in 0.0f64..=2.0,
+        ) {
+            // 1. A long prompt making uninterrupted progress (even slower than global rate + with decode steps)
+            //    never falsely ages overdue to block a shorter follow-up.
+            let mut now = 0.0;
+            let mut long = pp(1, initial_long, 0.0);
+            for _ in 0..steps {
+                if long.remaining <= short_rows + 1 {
+                    break;
+                }
+                let run = chunk_rows.min(long.remaining - short_rows - 1);
+                let dt = (run as f64 / rate) * slowdown;
+                now += dt + decode_per_chunk;
+                long.remaining -= run;
+                long.credit_s += dt + decode_per_chunk;
+                let short = pp(2, short_rows, now);
+                proptest::prop_assert_eq!(choose(now, &[], &[long, short], 0.0, rate), Some(Action::Prefill(2)));
+            }
+
+            // 2. A long prompt blocked by other prefills (zero credit) becomes overdue once wait reaches deadline.
+            let starved = pp(1, initial_long, 0.0);
+            let due = AGING_FLOOR_SECONDS + AGING_FACTOR * initial_long as f64 / rate;
+            let arrival = pp(2, short_rows, due);
+            proptest::prop_assert_eq!(
+                choose(due + 1e-6, &[], &[starved, arrival], 0.0, rate),
+                Some(Action::Prefill(1))
+            );
+        }
     }
 }

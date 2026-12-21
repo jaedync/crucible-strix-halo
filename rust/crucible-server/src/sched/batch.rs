@@ -127,6 +127,8 @@ pub struct LiveRequest {
     resumed_cached: i64,
     pub paused_since: Option<f64>,
     pub admitted_at: f64,
+    /// Seconds of own prefill progress or non-prefill commands since admission (excluded from starvation aging).
+    pub prefill_credit_s: f64,
     pub prefilled: i64,
     pub(super) prefix_cut: usize,
     pub slot_context: i64,
@@ -165,6 +167,7 @@ impl LiveRequest {
             resumed_cached: 0,
             paused_since: None,
             admitted_at: 0.0,
+            prefill_credit_s: 0.0,
             prefilled: 0,
             prefix_cut: 0,
             slot_context: 0,
@@ -1197,6 +1200,21 @@ impl Batch {
         self.run_command(payload, rows, None)
     }
 
+    fn credit_pending_prefills(&mut self, op: &str, selected: &[u64], elapsed: f64) {
+        if !(elapsed.is_finite() && elapsed > 0.0) {
+            return;
+        }
+        let is_prefill = op == "prefill" || op == "prefill_batch";
+        for (id, entry) in self.active.iter_mut() {
+            if entry.ready || entry.job.is_cancelled() {
+                continue;
+            }
+            if !is_prefill || selected.contains(id) {
+                entry.prefill_credit_s += elapsed;
+            }
+        }
+    }
+
     fn run_command(
         &mut self,
         payload: Dict,
@@ -1204,7 +1222,19 @@ impl Batch {
         open: Option<&super::payload::Prompt>,
     ) -> SchedResult<(f64, f64)> {
         if let Some(stub) = self.command_stub.as_mut() {
-            return Ok(stub(&payload, rows));
+            let op = payload.get("op").and_then(Value::as_str).unwrap_or_default().to_string();
+            let selected: Vec<u64> = if op == "step" || op == "verify_step" || op == "prefill_batch" {
+                payload
+                    .get("request_ids")
+                    .and_then(Value::as_list)
+                    .map(|l| l.iter().filter_map(|v| as_id(Some(v))).collect())
+                    .unwrap_or_default()
+            } else {
+                as_id(payload.get("request_id")).into_iter().collect()
+            };
+            let (start, end) = stub(&payload, rows);
+            self.credit_pending_prefills(&op, &selected, (end - start).max(0.0));
+            return Ok((start, end));
         }
         let payload = Value::Dict(payload);
         let op = payload.get("op").and_then(Value::as_str).unwrap_or_default();
@@ -1452,6 +1482,8 @@ impl Batch {
                 return Err(SchedError::Protocol(fatal));
             }
             self.trace(start, end, op, sorted(selected.iter().copied()), rows, engine_s);
+            let cmd_elapsed = (self.mono() - in_flight_now).max(0.0);
+            self.credit_pending_prefills(op, &selected, cmd_elapsed);
             let id = request_id.ok_or_else(|| key_error("batch_backend.py: payload request_id"))?;
             let error = rejection.get("error").and_then(Value::as_str);
             if op == "open" && constraint::pending(error) {
@@ -1542,6 +1574,7 @@ impl Batch {
             }
         }
         self.publish(events, &finished, &dead)?;
+        self.credit_pending_prefills(op, &selected, (self.mono() - in_flight_now).max(0.0));
         self.decode_lines(&stepped, &finished, &dead);
         Ok((start, end))
     }
@@ -2470,6 +2503,7 @@ impl Batch {
             .iter()
             .filter(|(_, entry)| !entry.ready && !entry.job.is_cancelled())
             .map(|(id, entry)| PendingPrefill {
+                credit_s: entry.prefill_credit_s,
                 continuation: entry.job.after.is_some() || entry.already_emitted > 0,
                 ..PendingPrefill::new(
                     *id,
