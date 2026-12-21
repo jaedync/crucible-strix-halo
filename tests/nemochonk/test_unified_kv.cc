@@ -6,6 +6,7 @@
 // 4. Single-stream decode throughput (T=1 spec=3 and T=0 spec=5).
 #include "../../engine/ffi/backend.h"
 #include "../../engine/ffi/nemochonk_backend.h"
+#include "../../engine/layers/numerics.h"
 #include "../../engine/runtime/sha256.h"
 
 #include <algorithm>
@@ -709,6 +710,9 @@ int main(int argc, char** argv) try {
   BenchSingleStream(argv[1]);
   if (argc == 3) TestAblationMixedBatchAndTenantIsolation(argv[1], argv[2]);
   TestPhase2CDynamicSegmentsLifoAndCeiling(argv[1]);
+  if (crucible::NumericsExact() || crucible::NemoReuseReplyFromEnv()) {
+    TestReplyReuse(argv[1]);
+  }
   std::printf("[6/6] PASS nemochonk_unified_kv_gpu all suites\n");
   return 0;
 } catch (const std::exception& e) {

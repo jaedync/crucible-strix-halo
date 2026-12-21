@@ -55,6 +55,10 @@ inline void ValidateNumericsSwitches() {
       if (!v || !*v || std::string(v) == "0" || std::string(v) == "1") continue;
       throw std::invalid_argument("CRUCIBLE_GDN_STATE_BF16 needs 0 or 1");
     }
+    if (std::string_view(info.name) == "CRUCIBLE_NEMO_REUSE_REPLY") {
+      if (!v || !*v || std::string(v) == "0" || std::string(v) == "1") continue;
+      throw std::invalid_argument("CRUCIBLE_NEMO_REUSE_REPLY needs 0 or 1");
+    }
     if (std::string_view(info.name) == "CRUCIBLE_HEAD_SCREEN") {
       (void)ResolveHeadScreenMode(v, false);
       continue;
@@ -127,5 +131,12 @@ inline bool HeadScreenFromEnv(bool* forced = nullptr) {
   const char* raw = NumericsEnv("CRUCIBLE_HEAD_SCREEN");
   if (forced) *forced = raw && std::string_view(raw) == "1";
   return ResolveHeadScreenMode(raw, NumericsExact());
+}
+// Runtime CRUCIBLE_NEMO_REUSE_REPLY resolution: unset/""/1 reuses committed Nano decode state directly
+// across turns (skips FinishTail rebase and 512-token multi-slot cap), 0 rolls back to FinishTail rebase,
+// and CRUCIBLE_EXACT=1 disables the numerics switch while exact mode continues reusing exact state directly.
+inline bool NemoReuseReplyFromEnv() {
+  ValidateNumericsSwitches();
+  return NumericsDefaultOn("CRUCIBLE_NEMO_REUSE_REPLY");
 }
 }  // namespace crucible

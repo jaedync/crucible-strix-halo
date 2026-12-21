@@ -231,20 +231,21 @@ The last emitted ID still needs a forward pass. A complete prompt hit needs only
 Each host snapshot contains the GDP bank, the final hidden row, target KV, draft KV, index keys and token IDs.
 The draft has one fewer row than the target because each row uses the next input.
 
-The default GPU path uses different reductions for prompt and decode rows.
-One slot can save the prompt bank in unused workspace. Multiple slots need separate prompt banks when resume is on.
-At completion or cancellation, the GPU recomputes the committed tail with prompt reductions.
-With multiple slots, it retains up to 512 such tokens. The next turn processes the rest as ordinary prefill.
-Exact mode reuses the decode state directly.
-Run `build/bin/nemochonk_cache_gpu CHECKPOINT` in each mode to compare all logits with cold requests.
+By default (`CRUCIBLE_NEMO_REUSE_REPLY=1`), the packed GPU backend reuses committed decode state directly across turns,
+including replies longer than 512 tokens with multiple slots configured. It skips `FinishTail` rebase at release,
+skips allocating per-slot 32 MiB prompt rebase banks, canonicalizes completed decode pages live, and enables periodic
+512-token `.gdp` checkpoints when `--state-dir` is active. The last emitted token still needs a forward pass.
+Because fast decode and prefill use different reductions, follow-up logits can differ slightly from cold prefill
+(a 12-turn, 36,545-token check measured flat divergence with no compounding drift vs `CRUCIBLE_EXACT=1`).
+This mode uses a separate spill identity (`|reply=decode`) for packed state.
 
-For experiments, set `CRUCIBLE_NEMO_REUSE_REPLY=1` at startup (or configure CMake with `-DNEMOCHONK_REUSE_REPLY=ON` to force reuse on at build time).
-The packed GPU backend then keeps the full committed decode state on resume, including replies longer than
-512 tokens, and skips allocating per-slot prompt rebase banks. The last emitted token still needs a forward pass.
-Follow-up logits can differ from cold prefill and the difference can accumulate across turns, including when shared KV
-pages match prefill pages with the same token IDs. This mode uses a separate spill identity (`|reply=decode`) for packed state.
-The switch defaults to off (`0`) and `CRUCIBLE_EXACT=1` always disables it. Build `nemochonk_unified_kv_gpu` and run
-`build/bin/nemochonk_unified_kv_gpu CHECKPOINT --reply-reuse` to check full and partial reply checkpoints.
+Set `CRUCIBLE_NEMO_REUSE_REPLY=0` at startup to roll back to `FinishTail` prompt-reduction rebase: one slot saves
+the prompt bank in unused workspace, multiple slots allocate separate 32 MiB prompt banks and retain up to 512
+rebased reply tokens at release, and the next turn processes any longer tail as ordinary prefill.
+Exact mode (`CRUCIBLE_EXACT=1`) ignores `CRUCIBLE_NEMO_REUSE_REPLY` and reuses exact decode state directly with
+bitwise parity to cold prefill.
+Run `build/bin/nemochonk_cache_gpu CHECKPOINT` to verify cache continuity and exact-mode parity, and run
+`build/bin/nemochonk_unified_kv_gpu CHECKPOINT --reply-reuse` to check full and partial reply checkpoints past 512 rows.
 
 ## Tekken and chat
 
@@ -297,7 +298,7 @@ For N slots, add these allowances to the base:
 - `(N - 1) × (6440 × C bytes + 272 MiB)` for the other caches, live banks, verification states and prior logits.
 - 64 MiB for shared buffers.
 - `N × (64 × C bytes + 1 MiB)` for suffix indexes.
-- 32 MiB per slot if N exceeds one and resume needs a prompt bank for tail recomputation.
+- 32 MiB per slot only when N exceeds one, resume is on, and `CRUCIBLE_NEMO_REUSE_REPLY=0` needs prompt banks for tail recomputation (omitted by default and under `CRUCIBLE_EXACT=1`).
 
 At 1,048,576 positions in one slot, the base reservation before shared buffers, suffix index, host cache, and reserve is:
 

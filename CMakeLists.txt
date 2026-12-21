@@ -968,9 +968,7 @@ target_link_options(crucible_plugin_nemochonk_host PRIVATE "-Wl,--version-script
 set_target_properties(crucible_plugin_nemochonk_host PROPERTIES OUTPUT_NAME crucible_nemochonk_host
   LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib" LINK_DEPENDS "${NEMO_MAP}")
 
-option(NEMOCHONK_REUSE_REPLY "Reuse committed Nano decode state with non-bitwise prompt numerics" OFF)
-add_hip_tu(nemochonk_backend engine/ffi/nemochonk_backend.cc NEMO_FORWARD -x hip
-           -DNEMOCHONK_REUSE_REPLY=$<BOOL:${NEMOCHONK_REUSE_REPLY}>)
+add_hip_tu(nemochonk_backend engine/ffi/nemochonk_backend.cc NEMO_FORWARD -x hip)
 set(NEMO_OBJECTS "")
 set(NEMO_GPU_TESTS "")
 foreach(op IN ITEMS linear gdp dsa ops parity g64 kld batch_decode routed_grouped_moe tree vision huffman)
