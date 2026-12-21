@@ -284,43 +284,46 @@ pub fn classify_mem_kb(mem_total_kb: Option<u64>) -> MemoryClass {
 /// `GPUReclaim` and the memory that no other `/proc/meminfo` line accounts for (`MemTotal` less `MemFree`, the page cache,
 /// slab, anonymous pages and the other kernel lines). That rest holds the pool and the memory of running GPU programs.
 /// No credit without a `GPUReclaim` line, with a pool of 0, or when a line that the rest needs is missing or malformed.
-/// A malformed `GPUReclaim` line is an error.
-pub fn gpu_reclaim_credit_kb(text: &str) -> Result<u64, String> {
-    const REST: [&str; 12] = [
+/// A malformed or duplicate `GPUReclaim` line gives no credit: dropping an optional credit cannot over-report memory.
+/// A malformed or duplicate `MemTotal` or rest line gives no credit either. The C++ copy is `GpuReclaimCreditFromMeminfo`.
+pub fn gpu_reclaim_credit_kb(text: &str) -> u64 {
+    // Lines that the bound subtracts. Zswap, SecPageTables, Unaccepted, Balloon and HardwareCorrupted are optional
+    // lines of newer kernels and VMs, so a drifting GPUReclaim cannot count compressed swap or balloon memory.
+    const REST: [&str; 17] = [
         "MemFree:", "Buffers:", "Cached:", "SwapCached:", "Slab:", "AnonPages:", "KernelStack:", "PageTables:", "Percpu:",
-        "VmallocUsed:", "Hugetlb:", "GPUActive:",
+        "VmallocUsed:", "Hugetlb:", "GPUActive:", "Zswap:", "SecPageTables:", "Unaccepted:", "Balloon:", "HardwareCorrupted:",
     ];
-    let (mut total, mut reclaim) = (None, None);
-    let (mut accounted, mut rest_ok, mut has_free, mut has_cached) = (0u64, true, false, false);
+    // Digits only: no sign, no space. A value must fit in bytes.
+    let kb_of = |line: &str| -> Option<u64> {
+        let mut columns = line.split_ascii_whitespace().skip(1);
+        let digits = columns.next()?;
+        let well_formed = digits.bytes().all(|c| c.is_ascii_digit()) && columns.next() == Some("kB") && columns.next().is_none();
+        well_formed.then(|| digits.parse::<u64>().ok()).flatten().filter(|v| v.checked_mul(1024).is_some())
+    };
+    let (mut total, mut reclaim, mut seen) = (None, None, std::collections::HashSet::new());
+    let (mut accounted, mut rest_ok) = (0u64, true);
     for line in text.lines() {
-        let mut columns = line.split_ascii_whitespace();
-        let name = columns.next();
-        let kb = columns.next().and_then(|s| s.parse::<u64>().ok()).filter(|v| v.checked_mul(1024).is_some());
-        let well_formed = kb.is_some() && columns.next() == Some("kB") && columns.next().is_none();
-        match name {
-            Some(n) if REST.contains(&n) => match kb {
-                Some(v) if well_formed => {
-                    accounted = accounted.saturating_add(v);
-                    has_free |= n == "MemFree:";
-                    has_cached |= n == "Cached:";
-                }
-                _ => rest_ok = false,
-            },
-            Some("MemTotal:") if well_formed => total = kb,
-            Some("MemTotal:") => rest_ok = false,
-            Some("GPUReclaim:") => {
-                if !well_formed || reclaim.is_some() {
-                    return Err("invalid GPUReclaim count in /proc/meminfo".into());
-                }
-                reclaim = kb;
-            }
-            _ => {}
+        let name = line.split_ascii_whitespace().next().unwrap_or("");
+        let counted = REST.contains(&name);
+        if !counted && name != "MemTotal:" && name != "GPUReclaim:" {
+            continue;
+        }
+        // A key twice, or a bad value, leaves the parsers with two readings: no credit.
+        if !seen.insert(name) {
+            rest_ok = false;
+        }
+        match (name, kb_of(line)) {
+            ("GPUReclaim:", value) => reclaim = value,
+            ("MemTotal:", value) => total = value,
+            (_, Some(v)) => accounted = accounted.saturating_add(v),
+            _ => rest_ok = false,
         }
     }
-    Ok(match total {
+    let (has_free, has_cached) = (seen.contains("MemFree:"), seen.contains("Cached:"));
+    match total {
         Some(t) if rest_ok && has_free && has_cached && t > accounted => reclaim.unwrap_or(0).min(t - accounted),
         _ => 0,
-    })
+    }
 }
 
 /// Parse total and pinnable memory in KiB. Free CMA pages cannot back GTT or pinned allocations. The amdgpu page pool of
@@ -330,6 +333,7 @@ pub fn parse_meminfo(text: &str) -> (Option<u64>, Option<u64>) {
     let mut total = None;
     let mut avail = None;
     let mut cma = 0;
+    let mut bad = false;
     for line in text.lines() {
         let mut parts = line.split_whitespace();
         match (parts.next(), parts.next().and_then(|s| s.parse::<u64>().ok())) {
@@ -337,6 +341,7 @@ pub fn parse_meminfo(text: &str) -> (Option<u64>, Option<u64>) {
             (Some(key @ ("MemAvailable:" | "CmaFree:")), value) => {
                 let valid = value.filter(|&kb| kb <= u64::MAX / 1024)
                     .filter(|_| parts.next() == Some("kB") && parts.next().is_none());
+                bad |= valid.is_none();
                 if key == "CmaFree:" {
                     cma = valid.unwrap_or(u64::MAX);
                 } else {
@@ -346,7 +351,8 @@ pub fn parse_meminfo(text: &str) -> (Option<u64>, Option<u64>) {
             _ => {}
         }
     }
-    let credit = gpu_reclaim_credit_kb(text).unwrap_or(0);
+    // A malformed MemAvailable or CmaFree line fails closed to 0, and a failed parse gets no credit.
+    let credit = if bad { 0 } else { gpu_reclaim_credit_kb(text) };
     let avail = avail.map(|kb| {
         let free = kb.saturating_sub(cma);
         // Without a credit the value stays as before. With one, the sum never exceeds MemTotal.
@@ -2731,8 +2737,40 @@ mod tests {
         let no_field = "MemTotal: 129451432 kB\nMemFree: 1 kB\nCached: 1 kB\nMemAvailable: 5 kB\n";
         assert_eq!(parse_meminfo(no_field).1, Some(5));
         let bad = POOL_MEMINFO.replace("GPUReclaim: 121825232 kB", "GPUReclaim: x kB");
-        assert!(gpu_reclaim_credit_kb(&bad).is_err());
+        assert_eq!(gpu_reclaim_credit_kb(&bad), 0);
         assert_eq!(parse_meminfo(&bad).1, Some(61_840_260));
+    }
+
+    #[test]
+    fn gpu_page_pool_credit_fails_closed_on_hostile_meminfo() {
+        let base = "MemTotal: 100663296 kB\nMemFree: 10485760 kB\nMemAvailable: 41943040 kB\nCached: 2097152 kB\n";
+        let none = (Some(100_663_296), Some(41_943_040));
+        let credited = (Some(100_663_296), Some(41_943_040 + 41_943_040));
+        assert_eq!(parse_meminfo(&format!("{base}GPUReclaim: 41943040 kB\n")), credited);
+        // Malformed or negative counters, a key that only starts like GPUReclaim, and duplicates: no credit.
+        for pool in ["GPUReclaim: -0 kB\n", "GPUReclaim: -18446744073600000000 kB\n", "GPUReclaim: +5 kB\n", "GPUReclaim: x kB\n",
+                     "GPUReclaim:extra 41943040 kB\n", "GPUReclaim: 41943040 kB\nGPUReclaim: 41943040 kB\n"] {
+            assert_eq!(parse_meminfo(&format!("{base}{pool}")), none, "{pool}");
+        }
+        for rest in ["Slab: 1 kB\nSlab: 1 kB\n", "MemTotal: 100663296 kB\n", "Slab: x kB\n", "Zswap: 9 KiB\n"] {
+            assert_eq!(gpu_reclaim_credit_kb(&format!("{base}{rest}GPUReclaim: 41943040 kB\n")), 0, "{rest}");
+        }
+        // Zswap and balloon memory come off the bound. Sums of huge lines saturate and do not wrap to 0.
+        assert_eq!(gpu_reclaim_credit_kb(&format!("{base}Zswap: 8388608 kB\nBalloon: 8388608 kB\nGPUReclaim: 99999999 kB\n")),
+                   (100_663_296 - 10_485_760 - 2_097_152 - 16_777_216) as u64);
+        let wrap = "MemTotal: 100663296 kB\nMemFree: 0 kB\nMemAvailable: 41943040 kB\nCached: 9007199254740992 kB\n\
+                    VmallocUsed: 9007199254740992 kB\nGPUReclaim: 41943040 kB\n";
+        assert_eq!(parse_meminfo(wrap), none);
+        // A malformed CmaFree or MemAvailable fails closed to 0 and gets no credit.
+        for bad in ["CmaFree: -1 kB\n", "CmaFree: x kB\n"] {
+            assert_eq!(parse_meminfo(&format!("{base}{bad}GPUReclaim: 41943040 kB\n")).1, Some(0), "{bad}");
+        }
+        let bad_avail = base.replace("MemAvailable: 41943040 kB", "MemAvailable: x kB");
+        assert_eq!(parse_meminfo(&format!("{bad_avail}GPUReclaim: 41943040 kB\n")).1, Some(0));
+        // MemAvailable above MemTotal with CmaFree: the sum is cut to MemTotal, or stays at the base if that is higher.
+        let above = "MemTotal: 100663296 kB\nMemFree: 1 kB\nCached: 1 kB\nMemAvailable: 104857600 kB\nCmaFree: 2097152 kB\n\
+                     GPUReclaim: 41943040 kB\n";
+        assert_eq!(parse_meminfo(above).1, Some(98 << 20));
     }
 
     #[test]

@@ -333,9 +333,28 @@ void CheckStartHostMemoryGpuReclaim() {
   assert(StartHostMemoryFromMeminfo("MemTotal: 134217728 kB\nMemAvailable: 41943040 kB\nGPUReclaim: 31457280 kB\n") ==
          41943040ull * 1024);
   assert(StartHostMemoryFromMeminfo(base + "Slab: x kB\nGPUReclaim: 31457280 kB\n") == 41943040ull * 1024);
-  assert(!StartHostMemoryFromMeminfo(base + "GPUReclaim: x kB\n"));
-  assert(!StartHostMemoryFromMeminfo(base + "GPUReclaim: 9 KiB\n"));
-  assert(!StartHostMemoryFromMeminfo(base + "GPUReclaim: 18446744073709551615 kB\n"));
+  // A malformed or duplicate GPUReclaim line gives no credit (the same as in Rust), and no number is lost.
+  const uint64_t none = 41943040ull * 1024;
+  for (const char* bad : {"x kB", "9 KiB", "9 kB x", "-0 kB", "-18446744073600000000 kB", "+9 kB", "18446744073709551615 kB", ""})
+    assert(StartHostMemoryFromMeminfo(base + "GPUReclaim: " + bad + "\n") == none);
+  assert(StartHostMemoryFromMeminfo(base + "GPUReclaim: 31457280 kB\nGPUReclaim: 31457280 kB\n") == none);
+  assert(StartHostMemoryFromMeminfo(base + "GPUReclaim:extra 31457280 kB\n") == none);   // prefix spoofing
+  assert(StartHostMemoryFromMeminfo(base + "GPUReclaim:pages 0\n") == none);
+  // A rest line twice, MemTotal twice, a bad rest line: no credit.
+  for (const char* dup : {"Slab: 1 kB\nSlab: 1 kB\n", "MemTotal: 131156752 kB\n", "Slab: x kB\n", "Zswap: 9 KiB\n"})
+    assert(StartHostMemoryFromMeminfo(base + dup + "GPUReclaim: 31457280 kB\n") == none);
+  // The sum of rest lines saturates and does not wrap to 0 (it would credit all of MemTotal).
+  const std::string wrap = "MemTotal: 131156752 kB\nMemFree: 0 kB\nMemAvailable: 41943040 kB\nCached: 9007199254740992 kB\n"
+                           "VmallocUsed: 9007199254740992 kB\nGPUReclaim: 31457280 kB\n";
+  assert(StartHostMemoryFromMeminfo(wrap) == none);
+  assert(GpuReclaimCreditFromMeminfo(wrap) == 0);
+  // Zswap and balloon memory come off the rest.
+  assert(StartHostMemoryFromMeminfo(base + "Zswap: 8388608 kB\nBalloon: 8388608 kB\nGPUReclaim: 99999999 kB\n") ==
+         std::min<uint64_t>(none + (131156752ull - 11017780 - 1948760 - 16777216) * 1024, 131156752ull * 1024));
+  // MemAvailable above MemTotal with CmaFree: the sum is cut to MemTotal, or stays at the base if that is larger.
+  const std::string above = "MemTotal: 100663296 kB\nMemFree: 1 kB\nCached: 1 kB\nMemAvailable: 104857600 kB\n"
+                            "CmaFree: 2097152 kB\nGPUReclaim: 41943040 kB\n";
+  assert(StartHostMemoryFromMeminfo(above) == 98ull * 1024 * 1024 * 1024);
   // The start fit: the default layout needs more than MemAvailable alone shows, and fits with the pool credited.
   const Pack full;
   const uint64_t cache = 9700 * MiB;

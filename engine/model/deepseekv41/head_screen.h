@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "../../gfx1151/prefill_wmma.h"
+#include "../../runtime/meminfo.h"
 #include "gpu_kernels.h"
 
 namespace crucible::deepseekv41 {
@@ -374,12 +375,17 @@ __global__ void __launch_bounds__(256) RescoreKernel(const uint32_t* __restrict_
                                     /*stagger=*/1, /*round_bf16=*/0, kV, 0, logits + r * kV, wt, xs);
 }
 
-// The model cannot include runtime/batch_admission.h. Apply its host guard here too:
-// non-movable GTT allocations cannot use free CMA pages. Unknown availability disables the screen.
+// The model does not include runtime/batch_admission.h; it reads the same host guard here. Non-movable GTT allocations
+// cannot use free CMA pages. Unknown availability disables the screen. This is a start-time read, so it credits the
+// amdgpu page pool of freed GPU buffers (GPUReclaim) as StartHostMemoryFromMeminfo does.
 inline size_t HostFreeBytes() {
   std::ifstream file("/proc/meminfo");
+  std::ostringstream all;
+  all << file.rdbuf();
+  const std::string text = all.str();
+  std::istringstream lines(text);
   size_t available = 0, cma = 0;
-  for (std::string line; std::getline(file, line);) {
+  for (std::string line; std::getline(lines, line);) {
     if (!line.starts_with("MemAvailable:") && !line.starts_with("CmaFree:")) continue;
     std::istringstream input(line);
     std::string key, unit, extra;
@@ -387,7 +393,11 @@ inline size_t HostFreeBytes() {
     if (!(input >> key >> kib >> unit) || unit != "kB" || input >> extra || kib > SIZE_MAX / 1024) return 0;
     (key == "MemAvailable:" ? available : cma) = kib * 1024;
   }
-  return available > cma ? available - cma : 0;
+  const size_t base = available > cma ? available - cma : 0;
+  uint64_t total = 0;
+  const uint64_t credit = crucible::GpuReclaimCreditFromMeminfo(text, &total);
+  if (credit == 0) return base;
+  return size_t(std::min<uint64_t>(crucible::SaturatedSum(base, credit), std::max<uint64_t>(total, base)));
 }
 
 }  // namespace head_screen

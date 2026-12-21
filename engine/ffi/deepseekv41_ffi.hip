@@ -190,7 +190,7 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
       cache_.reset();
       const auto geom = crucible::deepseekv41::ComputeDsv41PagedKvGeometry(cfg_, dspark_enabled_, kPagedTier);
       pool_opts = PlanDsv41PagedKvOptions(sc, geom, sc.slots, dspark_enabled_, kPagedTier,
-                                          AvailableHostMemory().value_or(0), std::move(spill_identity),
+                                          AvailableHostMemoryForStart().value_or(0), std::move(spill_identity),
                                           crucible::nemochonk::HostPressureReader::ProbeDrm(), expert_cache_bytes);
       slab_ = std::make_unique<crucible::deepseekv41::Dsv41UnifiedKvSlab>();
       slab_->Init(geom, pool_opts->pages_per_segment, sc.slots);

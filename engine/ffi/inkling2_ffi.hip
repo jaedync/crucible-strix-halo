@@ -804,7 +804,7 @@ class Inkling2GpuSession final : public SessionBackend {
     const size_t need = crucible::HeadScreenTotalBytes(head.in_dim, head.out_dim);
     size_t free = 0, total = 0;
     HIP_OK(hipMemGetInfo(&free, &total));
-    if (!crucible::HeadScreenFitsMemory(free, crucible::AvailableHostMemory().value_or(free), need)) return;
+    if (!crucible::HeadScreenFitsMemory(free, crucible::AvailableHostMemoryForStart().value_or(free), need)) return;
     try {
       ws_.screen = std::make_unique<crucible::inkling2::Inkling2HeadScreen>(head);
       std::fprintf(stderr, "inkling2 head screen: K=%d, Q2 g64, %zu bytes\n", head.k, need);

@@ -195,9 +195,34 @@ fn admission_credits_gpu_reclaim_pool_at_start() {
     assert_eq!(host_from_meminfo(&format!("{base}GPUReclaim: 0 kB\n")).unwrap().mem_available_kb, before.mem_available_kb);
     let bare = "MemTotal: 100663296 kB\nMemAvailable: 41943040 kB\nGPUReclaim: 41943040 kB\n";
     assert_eq!(host_from_meminfo(bare).unwrap().mem_available_kb, Some(40 << 20));
-    for bad in ["x kB", "9 KiB", "9 kB x", "18446744073709551615 kB"] {
-        assert!(host_from_meminfo(&format!("{base}GPUReclaim: {bad}\n")).is_err());
+    // A malformed or duplicate GPUReclaim line gives no credit, in every parser. Dropping an optional credit cannot
+    // over-report memory.
+    for bad in ["x kB", "9 KiB", "9 kB x", "-0 kB", "-18446744073600000000 kB", "+9 kB", "18446744073709551615 kB"] {
+        assert_eq!(host_from_meminfo(&format!("{base}GPUReclaim: {bad}\n")).unwrap().mem_available_kb, before.mem_available_kb, "{bad}");
     }
+    let twice = format!("{base}GPUReclaim: 41943040 kB\nGPUReclaim: 41943040 kB\n");
+    assert_eq!(host_from_meminfo(&twice).unwrap().mem_available_kb, before.mem_available_kb);
+    let spoof = format!("{base}GPUReclaim:extra 41943040 kB\n");
+    assert_eq!(host_from_meminfo(&spoof).unwrap().mem_available_kb, before.mem_available_kb);
+    // A line of the rest twice, MemTotal twice, or a rest line that is bad: no credit.
+    for dup in ["Slab: 1 kB\nSlab: 1 kB\n", "Slab: x kB\n", "Zswap: 18446744073709551615 kB\n"] {
+        let text = format!("{base}{dup}GPUReclaim: 41943040 kB\n");
+        assert_eq!(host_from_meminfo(&text).unwrap().mem_available_kb, before.mem_available_kb, "{dup}");
+    }
+    // The reader itself refuses a MemTotal line twice.
+    assert!(host_from_meminfo(&format!("{base}MemTotal: 100663296 kB\nGPUReclaim: 41943040 kB\n")).is_err());
+    // Zswap or balloon memory lowers the credit, and a sum of huge lines does not wrap to 0.
+    let zswap = format!("{base}Zswap: 31457280 kB\nBalloon: 31457280 kB\nGPUReclaim: 83886080 kB\n");
+    assert_eq!(host_from_meminfo(&zswap).unwrap().mem_available_kb, Some((40 + 24) << 20));
+    let wrap = "MemTotal: 100663296 kB\nMemFree: 0 kB\nMemAvailable: 41943040 kB\nCached: 9007199254740992 kB\n\
+                VmallocUsed: 9007199254740992 kB\nGPUReclaim: 41943040 kB\n";
+    assert_eq!(host_from_meminfo(wrap).unwrap().mem_available_kb, Some(40 << 20));
+    // MemAvailable above MemTotal with CmaFree: the sum is cut to MemTotal, or stays at the base (98 GiB) if that is larger.
+    let above = "MemTotal: 100663296 kB\nMemFree: 1 kB\nCached: 1 kB\nMemAvailable: 104857600 kB\nCmaFree: 2097152 kB\n\
+                 GPUReclaim: 41943040 kB\n";
+    assert_eq!(host_from_meminfo(above).unwrap().mem_available_kb, Some(98 << 20));
+    let at = above.replace("MemAvailable: 104857600 kB", "MemAvailable: 83886080 kB");
+    assert_eq!(host_from_meminfo(&at).unwrap().mem_available_kb, Some(96 << 20));
 }
 
 fn chat(extra: &str) -> Result<crucible_server::request::Request, String> {

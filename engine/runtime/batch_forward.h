@@ -220,7 +220,7 @@
   }
   // The admission inputs of a setting, measured now: free host and device memory, and the state of each slot.
   AdmissionMemory ServeAdmission(int count, uint64_t unused_cache_budget, int short_count, int short_ctx) {
-    const auto host_available = AvailableHostMemory();
+    const auto host_available = AvailableHostMemoryForStart();
     if (!host_available) throw std::runtime_error("cannot read available host memory; batch admission is disabled");
     size_t device_free, device_total;
     HIP_OK(hipMemGetInfo(&device_free, &device_total));
