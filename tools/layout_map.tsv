@@ -139,7 +139,8 @@ engine/prefill_prune.h	engine/runtime/prefill_prune.h	runtime	Partial last-layer
 engine/prompt.h	engine/runtime/prompt.h	runtime	Prompt row schedule.	
 engine/qsa_capture.h	engine/layers/qsa_capture.h	layers	Opt-in QSA input capture.	
 engine/qsa_capture_policy.h	engine/layers/qsa_capture_policy.h	layers	Full or index-only QSA capture rule.	
-engine/qsa_union_lds.h	engine/layers/kernels/qsa_union_lds.h	layers/kernels	The QSA union flash LDS budget and its fit rule, shared by the union kernel and PrefillPreCutValid (review, Oct 27).	
+engine/qsa_union_lds.h	engine/layers/kernels/qsa_union_lds.h	layers/kernels	QSA union bitmap budget and staging layouts.	tests/qsa_union_stage_test.cpp.
+engine/layers/kernels/qsa_union_merge.h	engine/layers/kernels/qsa_union_merge.h	layers/kernels	Fixed-size merge of QSA selections beyond the bitmap budget.	tests/qsa_union_merge_test.cpp.
 engine/qsa_long.h	engine/layers/qsa_long.h	layers	Long-context QSA decode.	
 engine/retained_prefix.h	engine/runtime/retained_prefix.h	runtime	Recurrent-state prefix contract.	
 engine/ring_rows.h	engine/exl3/ring_rows.h	exl3	R > 1 dense EXL3 ring.	

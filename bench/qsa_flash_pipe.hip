@@ -74,8 +74,8 @@ void Run(const std::string& capture, int local_blocks) {
   QsaPrefill f{a, context.p, qhi.p, nullptr};
   Buffer<int> ulist(QsaUnionListInts(R)), ucount((R + kUnionRows - 1) / kUnionRows);
   QsaUnion u{ulist.p, ucount.p};
-  const int tiles = (R + kUnionRows - 1) / kUnionRows, blocks = (pos0 + R - 1) / 4 + 1;
-  QsaUnionBuildKernel<<<tiles, 256, blocks>>>(a, u);
+  const int tiles = (R + kUnionRows - 1) / kUnionRows;
+  LaunchQsaUnionBuild<kUnionRows>(a, u);
   CheckLaunch();
   const auto list = ulist.Get();
   const dim3 grid(tiles, 2);

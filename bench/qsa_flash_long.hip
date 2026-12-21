@@ -71,7 +71,7 @@ void Run(const std::string& capture, int local_blocks) {
   std::vector<int> hsel, hnsel;
   if (capture.rfind("synthetic:", 0) == 0) {
     pos0 = std::stoi(capture.substr(10)); R = 2048;
-    if (pos0 < 0 || pos0 > 262144 - R) std::exit(2);
+    if (pos0 < 0 || pos0 > 1048576 - R) std::exit(2);
     Synthetic(pos0, R, hsel, hnsel);
   } else {
     std::ifstream meta(capture + ".meta");
@@ -95,8 +95,8 @@ void Run(const std::string& capture, int local_blocks) {
   QsaPrefill f{a, context.p, qhi.p, nullptr};
   Buffer<int> ulist(QsaUnionListInts(R)), ucount((R + kUnionRows - 1) / kUnionRows);
   QsaUnion u{ulist.p, ucount.p};
-  const int tiles = (R + kUnionRows - 1) / kUnionRows, blocks = (pos0 + R - 1) / 4 + 1;
-  auto build = [&] { QsaUnionBuildKernel<<<tiles, 256, blocks>>>(a, u); };
+  const int tiles = (R + kUnionRows - 1) / kUnionRows;
+  auto build = [&] { LaunchQsaUnionBuild<kUnionRows>(a, u); };
   build(); CheckLaunch();
   const auto list = ulist.Get(), counts = ucount.Get();
   const Work w = Count(list, counts, R);

@@ -360,6 +360,9 @@ class Engine {
         << "|abl_req=" << (abl_request_ ? 1 : 0)
         << "|abl_sha=" << abl_sha << "|lora_sha=" << lm_head_lora_.sha256
         << "|vision=" << (vision ? 1 : 0);
+    // A long union uses 32-key steps, not the old per-row reduction. Never
+    // restore its recurrent state or K/V across that arithmetic change.
+    if (pf_qsa_union_.list && !NumericsExact()) oss << "|qsa_union=long";
     return oss.str();
   }
 
@@ -1551,6 +1554,7 @@ class Engine {
   // x4-tail: rows that the prompt's last partial chunk may add to a launch; 0 without
   // "+T" in CRUCIBLE_PF_LAUNCH_ROWS.
   int PrefillJoinRows() const { return pf_join_rows_; }
+  void SetExactResume(bool on) { pf_exact_resume_ = on; }
   // x4-tail: the next Prefill call sets the retained ledger of the plan without joins and copies the slot's state at
   // the cut (section 5). Only an engine with join rows takes a spec, and only one per call.
   void SetPrefillJoin(crucible::PrefillJoinSpec spec) {
@@ -4322,6 +4326,7 @@ class Engine {
   // CRUCIBLE_PF_EXACT_SPLIT: keep the low halves of the HC dots and QSA
   // operands and fp32 pd (the bitwise pre-numerics path).
   bool pf_split_ = false;
+  bool pf_exact_resume_ = false;
   prefill::QsaUnion pf_qsa_union_{};
   float* pf_qsa_select_ = nullptr;
   float* pf_prompt_stacks_ = nullptr;

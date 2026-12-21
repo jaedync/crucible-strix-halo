@@ -227,6 +227,7 @@ struct PageTableView {
   const int32_t* page_ids = nullptr;
   int32_t num_pages = 0;
   int32_t token_count = 0;
+  uint64_t mapping_generation = 0;  // Zero denotes an unbound table.
 
   KV_POOL_HD constexpr int32_t LogicalPage(int32_t pos) const noexcept { return pos >> kKvPageShift; }
   KV_POOL_HD constexpr int32_t SlotInPage(int32_t pos) const noexcept { return pos & static_cast<int32_t>(kKvPageMask); }
@@ -831,6 +832,7 @@ class KvPagePool {
       }
     }
 
+    seq.mapping_generation = ++mapping_nonce_;
     sequences_.emplace(seq_id, std::move(seq));
     if (out_result) {
       out_result->status = AdmitStatus::Admitted;
@@ -854,6 +856,7 @@ class KvPagePool {
     if (it->second.block_hashes.size() < it->second.tokens.size() / kKvPageTokens) return false;
     ActiveSequence copy = it->second;
     copy.request_id = dst_seq_id;
+    copy.mapping_generation = ++mapping_nonce_;
     copy.admit_order = admit_order;
     for (int32_t page_id : copy.page_ids) {
       PageDesc& desc = pages_[static_cast<size_t>(page_id)];
@@ -944,6 +947,7 @@ class KvPagePool {
                   old_tail.partial_tokens.begin() + static_cast<std::ptrdiff_t>(seq.partial_tokens),
                   dst.partial_tokens.begin());
         seq.page_ids.back() = cow_page;
+        seq.mapping_generation = ++mapping_nonce_;
         ReleaseActivePage(old_tail_id, /*keep_in_cache=*/true);
         ++stats_.cow_copies;
         ++res.cow_copies;
@@ -986,6 +990,7 @@ class KvPagePool {
       }
       desc.partial_len = static_cast<uint32_t>(take);
       seq.page_ids.push_back(page_id);
+      seq.mapping_generation = ++mapping_nonce_;
       ++res.allocated_pages;
       tok_idx += take;
 
@@ -1240,6 +1245,7 @@ class KvPagePool {
         it->second.page_ids.data(),
         static_cast<int32_t>(it->second.page_ids.size()),
         static_cast<int32_t>(it->second.tokens.size()),
+        it->second.mapping_generation,
     };
   }
 
@@ -1646,7 +1652,10 @@ class KvPagePool {
     StateTenant tenant = kLocalTenant;
     std::vector<int32_t> tokens;
     std::vector<ImageSpanDesc> images;
+    // Change the generation with every physical ID edit, including same-length
+    // replacements. Token writes within a private page keep the binding valid.
     std::vector<int32_t> page_ids;
+    uint64_t mapping_generation = 0;
     std::vector<BlockDigest> block_hashes;
     uint32_t partial_tokens = 0;
   };
@@ -1824,6 +1833,7 @@ class KvPagePool {
       for (int32_t& pid : seq.page_ids) {
         if (pid == src_pid) {
           pid = dst_pid;
+          seq.mapping_generation = ++mapping_nonce_;
           remapped_set.insert(seq_id);
         }
       }
@@ -1912,6 +1922,7 @@ class KvPagePool {
           std::equal(existing.tokens.begin(), existing.tokens.end(), block_tokens.begin())) {
         PinTreeNodeActive(it->second, /*promote=*/true);
         seq.page_ids[block_idx] = existing.page_id;
+        seq.mapping_generation = ++mapping_nonce_;
         seq.block_hashes.push_back(block_hash);
         ReleaseActivePage(local_page, /*keep_in_cache=*/false);
         ++stats_.deduplicated_pages;
@@ -2077,6 +2088,7 @@ class KvPagePool {
   uint64_t gdp_checkpoint_bytes_ = 0;
   std::vector<GdpCheckpointMeta> evicted_gdp_checkpoints_;
 
+  uint64_t mapping_nonce_ = 0;
   std::unordered_map<uint64_t, ActiveSequence> sequences_;
 };
 

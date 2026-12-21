@@ -1483,6 +1483,7 @@ void TestDynamicSegmentRandomizedFuzzer() {
   std::vector<uint64_t> active_ids;
   uint64_t next_id = 1;
   uint64_t expands = 0, shrinks = 0, relocs = 0;
+  std::unordered_map<uint64_t, std::vector<int32_t>> bindings;
 
   for (int step = 0; step < 20000; ++step) {
     PoolClock clk{static_cast<double>(step) * 0.05, 20261218 + static_cast<uint64_t>(step / 5000),
@@ -1579,6 +1580,16 @@ void TestDynamicSegmentRandomizedFuzzer() {
           }
         }
       }
+    }
+    // A cached generation must never name a different table, even after
+    // shrinking a segment, relocating a shared page or preempting a peer.
+    for (uint64_t id : active_ids) {
+      const auto view = pool.GetPageTableView(id);
+      if (!pool.HasSequence(id)) { CHECK(view.mapping_generation == 0); continue; }
+      CHECK(view.mapping_generation != 0);
+      const std::vector<int32_t> ids(view.page_ids, view.page_ids + view.num_pages);
+      const auto [it, inserted] = bindings.try_emplace(view.mapping_generation, ids);
+      CHECK(inserted || it->second == ids);
     }
     if (step % 50 == 0) ctrl.CheckInvariants();
   }
