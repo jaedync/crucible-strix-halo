@@ -208,8 +208,10 @@ The server stops adding steps after 32 extra steps or 750 ms, whichever comes fi
 It checks output capacity and cancellation between steps. Multiple active decoders keep the normal schedule.
 In `crucible_prefill`, the `chunk_rows` field counts prompt rows for that command. It excludes rows copied from cache.
 
-In default mode, an unaligned prefill chunk above 512 tokens splits into `(m / 512) * 512` aligned rows and an `m % 512` tail.
-The tiled 512-row kernels run on the aligned bulk, and visual embedding overrides slice cleanly across the boundary.
+In default mode, projection tiles do not split a prompt pass. Vision overrides keep their positions in that pass.
+At 128 rows or more, the packed projections use 128-row BF16 panels. Only the last scratch panel can contain zero padding.
+The products mask output stores. Attention, routing, GDP and cache checkpoints use only prompt rows.
+A partial page can still require a separate pass after a checkpoint at the last complete 64-token page.
 
 ## Structured output and logprobs
 
@@ -286,7 +288,8 @@ For one stream with capacity C, reserve these bytes:
 
 Each live GDP bank uses 31,653,888 bytes. Eight rollback positions use 212.625 MiB per slot, including the shared history rows.
 The single-slot GPU path uses up to 4,096 rows per prompt pass. The exact path uses 256.
-For full 512-row tiles, the residual kernel can write both normalized inputs in the BF16 panel layout.
+For complete 128-row panels, the residual kernel can write the GDP input and the expert shortcut directly in BF16 panel layout.
+The GDP and expert projections use the layout that the residual kernel produced.
 Each GDP head keeps its state in registers. The waves filter, update and gate successive tiles in the same launch.
 
 For N slots, add these allowances to the base:

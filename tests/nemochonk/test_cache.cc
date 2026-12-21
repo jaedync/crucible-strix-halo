@@ -98,8 +98,9 @@ void RoutedReplay(EngineBackend& engine, SessionBackend& session) {
 }
 void Exercise(EngineBackend& engine, SessionBackend& session, int n) {
   OpenRequest first;
-  first.ids = {1,17};
-  for (int i=2;i<n-8;++i) first.ids.push_back(1000+(i*719)%13000);
+  // Isolate each cold start from earlier 64-row checkpoints.
+  first.ids = {1,17,1000+n};
+  for (int i=3;i<n-8;++i) first.ids.push_back(1000+(i*719)%13000);
   first.ids.insert(first.ids.end(),{18,3,14603,1460,1032,1050,1063,4});
   first.max_tokens = kSteps;
   first.default_stop = false;
@@ -147,7 +148,9 @@ int main(int argc,char** argv) try {
     return 0;
   }
   // The 125-token append crosses the first WMMA attention tile.
-  for (int n : {83,125,26718}) Exercise(*engine,*session,n);
+  // At 2053 the branch resumes at 2046. Its bypass reference crosses
+  // the DSA top-k boundary in one 2049-row pass.
+  for (int n : {83,125,2053,26718}) Exercise(*engine,*session,n);
   return 0;
 } catch (const std::exception& e) {
   std::fprintf(stderr,"Nano cache: %s\n",e.what());

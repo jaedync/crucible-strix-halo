@@ -2823,7 +2823,7 @@ int main(int argc,char** argv) {
   assert(!FitsSession(need, 2048, need+(10240ULL<<20), need-1, 8192));
   assert(!FitsSession(need, 2048, need+(10240ULL<<20)-1, need, 8192));
 
-  // Verify 512-row prefill alignment split preserves cache frontiers and final logit emission.
+  // Split only at cache frontiers, not at projection tile boundaries.
   {
     struct RecordingFake : Fake {
       struct Call { int pos, size, logits; };
@@ -2842,31 +2842,66 @@ int main(int argc,char** argv) {
     s.Open(1, r);
     auto ev = s.Prefill(1, {}, 16, {});
     assert(ev.size() == 2 && ev[0].kind == CRUCIBLE_EVENT_TOKEN && ev[1].kind == CRUCIBLE_EVENT_DONE);
-    assert(rec.calls.size() == 2);
-    assert(rec.calls[0].pos == 0 && rec.calls[0].size == 2560 && rec.calls[0].logits == 0);
-    assert(rec.calls[1].pos == 2560 && rec.calls[1].size == 343 && rec.calls[1].logits == 1);
+    assert(rec.calls.size() == 1);
+    assert(rec.calls[0].pos == 0 && rec.calls[0].size == 2903 && rec.calls[0].logits == 1);
 
-    // Cache prefix frontier at 1500 splits each sub-span into 512-aligned bulk + tail.
+    // Only the cache prefix needs an intermediate state.
     rec.calls.clear();
     r.cache_control = "refresh";
     r.cache_prefix_tokens = 1500;
     s.Open(2, r);
     ev = s.Prefill(2, {}, 16, {});
     assert(ev.size() == 2 && ev[1].kind == CRUCIBLE_EVENT_DONE);
-    assert(rec.calls.size() == 4);
-    assert(rec.calls[0].pos == 0 && rec.calls[0].size == 1024 && rec.calls[0].logits == 0);
-    assert(rec.calls[1].pos == 1024 && rec.calls[1].size == 476 && rec.calls[1].logits == 0);
-    assert(rec.calls[2].pos == 1500 && rec.calls[2].size == 1024 && rec.calls[2].logits == 0);
-    assert(rec.calls[3].pos == 2524 && rec.calls[3].size == 379 && rec.calls[3].logits == 1);
+    assert(rec.calls.size() == 2);
+    assert(rec.calls[0].pos == 0 && rec.calls[0].size == 1500 && rec.calls[0].logits == 0);
+    assert(rec.calls[1].pos == 1500 && rec.calls[1].size == 1403 && rec.calls[1].logits == 1);
 
-    // Already 512-aligned prompt runs in a single call.
-    rec.calls.clear();
-    r.ids.assign(2048, 9);
+    r.cache_control = "bypass";
     r.cache_prefix_tokens = 0;
-    s.Open(3, r);
-    ev = s.Prefill(3, {}, 16, {});
-    assert(ev.size() == 2 && rec.calls.size() == 1);
-    assert(rec.calls[0].pos == 0 && rec.calls[0].size == 2048 && rec.calls[0].logits == 1);
+    for (int n : {1,17,63,64,65,127,128,129,255,256,448,511,512,513,1984,2047,2048,2049,4095,4096}) {
+      rec.calls.clear();
+      r.ids.assign(n, 9);
+      s.Open(n+2, r);
+      ev = s.Prefill(n+2, {}, 16, {});
+      assert(ev.size() == 2 && rec.calls.size() == 1);
+      assert(rec.calls[0].pos == 0 && rec.calls[0].size == n && rec.calls[0].logits == 1);
+    }
+  }
+
+  // A checkpoint belongs to the last complete page, even when its
+  // projection was a partial tile. The remaining rows need a second pass.
+  for (int n : {511, 512, 513, 1984, 2047, 2048, 2049}) {
+    struct PagedTrace : HotPathPagedMock {
+      std::vector<int> lengths, checkpoints;
+      int PassRows() const override { return 4096; }
+      void Prefill(std::span<const int> ids, int pos, int rows, bool mtp) override {
+        assert(pos == banks[selected].end);
+        lengths.push_back(int(ids.size()));
+        Packed::Prefill(ids, pos, rows, mtp);
+      }
+      void ExtractGdpCheckpoint(int slot, uint8_t* dst) override {
+        checkpoints.push_back(banks[slot].end);
+        HotPathPagedMock::ExtractGdpCheckpoint(slot, dst);
+      }
+    } model;
+    NemoPagedOptions opts;
+    opts.kv_pool_pages = 64;
+    NemoSession s(model, 4096, true, 128, false, 1, {}, opts);
+    OpenRequest r;
+    r.ids.assign(n, 9);
+    r.max_tokens = 1;
+    r.default_stop = false;
+    s.Open(1, r);
+    const auto events = s.Prefill(1, {}, 16, {});
+    assert(events.size() == 2 && events.back().prompt_tokens == size_t(n));
+    std::vector<int> spans{n - n % 64}, checkpoints{n - n % 64};
+    if (n % 64) {
+      spans.push_back(n % 64);
+      checkpoints.push_back(n);
+    }
+    assert(model.lengths == spans && model.checkpoints == checkpoints);
+    assert(s.Open(2, r).front().cached_tokens == size_t(n));
+    s.Close(2);
   }
 
   // Verify Tekken v15 xgrammar structured output: optional [THINK]/[/THINK], token-ID tool calls,
@@ -3376,8 +3411,7 @@ int main(int argc,char** argv) {
       std::remove(pm.c_str());
     }
 
-    // Regression: unaligned >512-row prefill split slices and shifts vision overrides across
-    // the 512-row boundary for both an image spanning 512 and an image inside the tail.
+    // Keep the original vision offsets on both sides of a tile boundary.
     {
       struct SplitVisionFake : Fake {
         struct Call {
@@ -3452,18 +3486,10 @@ int main(int argc,char** argv) {
       auto pf_ev = svs.Prefill(1, {}, 16, {});
       assert(pf_ev.size() == 2 && pf_ev[0].kind == CRUCIBLE_EVENT_TOKEN && pf_ev[1].kind == CRUCIBLE_EVENT_DONE);
       assert(svf.encoded_calls == 2);
-      assert(svf.calls.size() == 2);
-      // Sub-call 0: aligned head [0, 512) has Image 1 row 0 ([508, 509, 510] -> embeds 0, 1, 2).
-      assert(svf.calls[0].pos == 0 && svf.calls[0].size == 512 && svf.calls[0].logits == 0);
-      assert((svf.calls[0].rows == std::vector<int>{508, 509, 510}));
-      assert((svf.calls[0].first_vals == std::vector<float>{1100.f, 1101.f, 1102.f}));
-      // Sub-call 1: unaligned tail [512, 600) has Image 1 row 1 shifted to [0, 1, 2] (embeds 3, 4, 5)
-      // plus Image 2 shifted to [8, 9] (embeds 0, 1).
-      assert(svf.calls[1].pos == 512 && svf.calls[1].size == 88 && svf.calls[1].logits == 1);
-      assert((svf.calls[1].rows == std::vector<int>{0, 1, 2, 8, 9}));
-      assert((svf.calls[1].first_vals == std::vector<float>{1103.f, 1104.f, 1105.f, 2200.f, 2201.f}));
-
-      // Also verify an image wholly inside the tail when head [0, 512) has no overrides.
+      assert(svf.calls.size() == 1);
+      assert(svf.calls[0].pos == 0 && svf.calls[0].size == 600 && svf.calls[0].logits == 1);
+      assert((svf.calls[0].rows == std::vector<int>{508, 509, 510, 512, 513, 514, 520, 521}));
+      assert((svf.calls[0].first_vals == std::vector<float>{1100.f, 1101.f, 1102.f, 1103.f, 1104.f, 1105.f, 2200.f, 2201.f}));
       svf.calls.clear();
       OpenRequest rtail;
       rtail.ids.assign(600, 7);
@@ -3474,10 +3500,9 @@ int main(int argc,char** argv) {
       rtail.images = {{520, 28, 56, ds2, ps2}};
       svs.Open(2, rtail);
       auto pf_tail = svs.Prefill(2, {}, 16, {});
-      assert(pf_tail.size() == 2 && svf.calls.size() == 2);
-      assert(svf.calls[0].pos == 0 && svf.calls[0].size == 512 && svf.calls[0].rows.empty());
-      assert(svf.calls[1].pos == 512 && svf.calls[1].size == 88 && (svf.calls[1].rows == std::vector<int>{8, 9}));
-      assert((svf.calls[1].first_vals == std::vector<float>{2200.f, 2201.f}));
+      assert(pf_tail.size() == 2 && svf.calls.size() == 1);
+      assert(svf.calls[0].pos == 0 && svf.calls[0].size == 600 && (svf.calls[0].rows == std::vector<int>{520, 521}));
+      assert((svf.calls[0].first_vals == std::vector<float>{2200.f, 2201.f}));
 
       std::remove(ps1.c_str());
       std::remove(ps2.c_str());

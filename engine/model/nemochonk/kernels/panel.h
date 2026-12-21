@@ -115,7 +115,7 @@ __device__ __forceinline__ void PanelBody(PanelStage* stages,Weight weight, cons
   const int r0=(t/128)*64, c0=((t/32)&3)*32+(lane&15);
   const int col=Full ? first+t/2 : min(first+(routed ? t : t/2),n-1);
   constexpr bool packed=std::is_same_v<Input,uint16_t>;
-  static_assert(!packed || Full || K==768);
+  static_assert(!packed || !routed || Full || K==768);
   const Input* src[loads];
 #pragma unroll
   for (int i=0;i<loads;++i) {
