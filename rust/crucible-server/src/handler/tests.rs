@@ -173,6 +173,9 @@ impl Job for Events {
 }
 
 impl Backend for Script {
+    fn constraint_ready(&self) -> bool {
+        self.family == "structured"
+    }
     fn ablate_request(&self) -> bool {
         self.mask & 1 != 0
     }
@@ -219,7 +222,8 @@ impl Backend for Script {
         self.record.0.lock().unwrap().submissions.push((ids.to_vec(), pyjson::dumps(&record)));
         let mut events = VecDeque::from(vec![Value::Null; self.empty_polls]);
         events.extend((0..self.pieces.len()).map(|i| Value::Dict(dict! {"event" => "token", "id" => i})));
-        events.push_back(Value::Dict(dict! {"event" => "done", "finish_reason" => "stop",
+        let capped = self.constraint_ready() && self.pieces.len() as i64 == request.max_tokens;
+        events.push_back(Value::Dict(dict! {"event" => "done", "finish_reason" => if capped { "length" } else { "stop" },
         "prompt_tokens" => ids.len(), "completion_tokens" => self.pieces.len()}));
         Ok(Arc::new(Events(Mutex::new(events))))
     }
@@ -299,6 +303,92 @@ fn check_heartbeats(trace: &Trace, expected: usize) {
         last = time;
     }
     assert_eq!(count, expected);
+}
+
+#[test]
+fn triggered_suffix_http_contract() {
+    let format = r#"{"type":"triggered_suffix","trigger":"VERDICT: ","choices":["PASS","FAIL"]}"#;
+    for (route, field) in [(CHAT, "response_format"), (RESPONSES_PATH, "text.format")] {
+        let request = |spec: &str, stream: bool| {
+            if route == CHAT {
+                json(&format!(
+                    r#"{{"messages":[{{"role":"user","content":"Review"}}],"enable_thinking":true,"stop":"VERD","response_format":{spec},"stream":{stream}}}"#
+                ))
+            } else {
+                json(&format!(
+                    r#"{{"input":"Review","reasoning":{{"effort":"high"}},"text":{{"format":{spec}}},"stream":{stream}}}"#
+                ))
+            }
+        };
+        for stream in [false, true] {
+            let bad = format.replace("PASS", "");
+            let trace = run(route, &request(&bad, stream), true, &[], "structured", 0);
+            assert_eq!(trace.status, [400]);
+            assert!(trace.submissions.is_empty());
+            let reply = json(&trace.writes.concat());
+            let error = reply.get("error").unwrap();
+            assert_eq!(error.get("param").and_then(Value::as_str), Some(field));
+            assert!(error.get("message").unwrap().as_str().unwrap().contains("choices"));
+            let pieces = ["VERDICT: FAIL", "</think>", "\n\nChecks OK.\nVERD", "ICT: PASS"];
+            let trace = run(route, &request(format, stream), false, &pieces, "structured", 0);
+            assert_eq!(trace.status, [200], "{:?}", trace.writes);
+            assert_eq!(trace.submissions.len(), 1);
+            let record = json(&trace.submissions[0].1);
+            let constraint = record.get("request").unwrap().get("constraint").unwrap();
+            assert_eq!(constraint.get("kind").and_then(Value::as_str), Some("structural_tag"));
+            if route == RESPONSES_PATH {
+                let reply = if stream {
+                    trace.events().last().unwrap().get("response").unwrap().clone()
+                } else {
+                    json(&trace.writes.concat())
+                };
+                let echo = reply.get("text").unwrap().get("format").unwrap();
+                assert_eq!(pyjson::dumps_compact(echo).unwrap(), format);
+                let output = reply.get("output").unwrap().as_list().unwrap();
+                let item = output.iter().find(|v| v.get("type").and_then(Value::as_str) == Some("message")).unwrap();
+                let text = &item.get("content").unwrap().as_list().unwrap()[0];
+                assert_eq!(text.get("text").and_then(Value::as_str), Some("Checks OK.\nVERDICT: PASS"));
+            } else if stream {
+                let events = trace.events();
+                let content: String = events
+                    .iter()
+                    .filter_map(|ev| ev.get("choices")?.as_list()?.first()?.get("delta")?.get("content")?.as_str())
+                    .collect();
+                assert_eq!(content, "Checks OK.\nVERDICT: PASS");
+            } else {
+                let reply = json(&trace.writes.concat());
+                let choice = &reply.get("choices").unwrap().as_list().unwrap()[0];
+                let message = choice.get("message").unwrap();
+                assert_eq!(message.get("content").and_then(Value::as_str), Some("Checks OK.\nVERDICT: PASS"));
+                assert_eq!(message.get("reasoning_content").and_then(Value::as_str), Some("VERDICT: FAIL"));
+            }
+        }
+    }
+}
+
+#[test]
+fn triggered_suffix_marks_a_token_limit_as_incomplete() {
+    let format = json(r#"{"type":"triggered_suffix","trigger":"VERDICT: ","choices":["PASS","FAIL"]}"#);
+    let chat = Value::Dict(dict! {
+        "messages" => json(r#"[{"role":"user","content":"Review"}]"#), "max_tokens" => 2,
+        "response_format" => format.clone(), "enable_thinking" => false,
+    });
+    let responses = Value::Dict(dict! {
+        "input" => "Review", "max_output_tokens" => 2, "text" => dict! {"format" => format},
+    });
+    // Even a complete label is not final until the engine has emitted the end-of-turn token.
+    for pieces in [["Notes", "\nVERDICT: P"], ["Notes", "\nVERDICT: PASS"]] {
+        let send = |path, body| {
+            let trace = run(path, body, false, &pieces, "structured", 0);
+            assert_eq!(trace.status, [200], "{:?}", trace.writes);
+            json(&trace.writes.concat())
+        };
+        let reply = send(CHAT, &chat);
+        let choice = &reply.get("choices").unwrap().as_list().unwrap()[0];
+        assert_eq!(choice.get("finish_reason").and_then(Value::as_str), Some("length"));
+        let reply = send(RESPONSES_PATH, &responses);
+        assert_eq!(reply.get("status").and_then(Value::as_str), Some("incomplete"));
+    }
 }
 
 #[test]

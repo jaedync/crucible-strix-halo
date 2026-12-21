@@ -11,6 +11,7 @@ pub mod hy4;
 pub mod nemochonk;
 pub mod pattern_grammar;
 pub mod schema_exact;
+mod triggered_suffix;
 
 #[cfg(test)]
 mod properties;
@@ -79,11 +80,12 @@ pub(crate) fn limit_only(field: &str) -> impl Fn(ToolError) -> ApiError + '_ {
     }
 }
 
-/// An answer format: json_object, or json_schema with its schema.
+/// A JSON answer or a terminal choice after free text.
 #[derive(Clone, Debug)]
 pub enum Answer {
     JsonObject,
     JsonSchema(Value),
+    TriggeredSuffix(Value),
 }
 
 /// structured.response_format: the constraint of a response_format field: None for text. field: the place that the
@@ -94,9 +96,14 @@ pub fn response_format(value: Option<&Value>, kind: &str, field: &str) -> Result
         Some(v) => v,
     };
     let format_type = value.get("type").and_then(Value::as_str);
-    let Some(d) = value.as_dict().filter(|_| matches!(format_type, Some("text" | "json_object" | "json_schema")))
+    let Some(d) = value
+        .as_dict()
+        .filter(|_| matches!(format_type, Some("text" | "json_object" | "json_schema" | "triggered_suffix")))
     else {
-        return Err(ApiError::param(format!("{field} type must be text, json_object, or json_schema."), field));
+        return Err(ApiError::param(
+            format!("{field} type must be text, json_object, json_schema, or triggered_suffix."),
+            field,
+        ));
     };
     if kind != "chat" {
         return Err(ApiError::param(format!("{field} is supported by chat completions only."), field));
@@ -115,6 +122,7 @@ pub fn response_format(value: Option<&Value>, kind: &str, field: &str) -> Result
             }
             Ok(Some(Answer::JsonObject))
         }
+        Some("triggered_suffix") => Ok(Some(Answer::TriggeredSuffix(triggered_suffix::format(d, field)?))),
         _ => match d.get("json_schema") {
             Some(Value::Dict(spec)) if d.len() == 2 => Ok(Some(Answer::JsonSchema(answer_schema(spec, field)?))),
             _ => Err(ApiError::param(format!("{field} json_schema needs a json_schema object."), field)),
@@ -453,6 +461,7 @@ fn answer_format(answer: &Answer) -> Value {
     let schema = match answer {
         Answer::JsonObject => &object,
         Answer::JsonSchema(schema) => schema,
+        Answer::TriggeredSuffix(format) => return format.clone(),
     };
     Value::Dict(dict! {
         "type" => "json_schema", "json_schema" => grammar_schema(schema), "max_whitespace_cnt" => MAX_WHITESPACE,
@@ -472,6 +481,10 @@ pub fn constraint(
     form: Option<&str>,
 ) -> Result<Option<Value>, ApiError> {
     let answer = response_format(body.get("response_format"), kind, field)?;
+    let require_answer = matches!(answer, Some(Answer::TriggeredSuffix(_)));
+    if require_answer && !tools.is_empty() {
+        return Err(ApiError::param(format!("{field} triggered_suffix cannot be used with tools."), field));
+    }
     let need_calls = kind == "chat"
         && !tools.is_empty()
         && choice.as_str() != Some("none")
@@ -533,6 +546,7 @@ pub fn constraint(
             let spec = compact(&format_grammar::response_grammar_schema(schema))?;
             return Ok(Some(Value::Dict(dict! {"kind" => "json_schema", "spec" => spec})));
         }
+        (None, Some(suffix @ Answer::TriggeredSuffix(_))) => answer_format(suffix),
         (Some(Built::Block(mut format)), answer) => {
             if let Some(answer) =
                 answer.as_ref().filter(|_| format.get("type").and_then(Value::as_str) == Some("triggered_tags"))
@@ -580,7 +594,11 @@ pub fn constraint(
         (Some(Built::Qwen(Calls::Format(format))), _) => format,
     };
     let spec = compact(&Value::Dict(dict! {"type" => "structural_tag", "format" => format}))?;
-    Ok(Some(Value::Dict(dict! {"kind" => "structural_tag", "spec" => spec})))
+    let mut constraint = dict! {"kind" => "structural_tag", "spec" => spec};
+    if require_answer {
+        constraint.insert("require_answer".into(), Value::Int(1));
+    }
+    Ok(Some(Value::Dict(constraint)))
 }
 
 /// structured.engine_constraint: the constraint object of the engine line, with the phase: a chat request with
@@ -588,11 +606,15 @@ pub fn constraint(
 pub fn engine_constraint(request: &Request) -> Option<Value> {
     let constraint = request.constraint.as_ref()?;
     let reasoning = i64::from(request.kind == "chat" && request.enable_thinking);
-    Some(Value::Dict(dict! {
+    let mut wire = dict! {
         "kind" => constraint.get("kind").cloned().unwrap_or(Value::Null),
         "spec" => constraint.get("spec").cloned().unwrap_or(Value::Null),
         "reasoning" => reasoning,
-    }))
+    };
+    if let Some(required) = constraint.get("require_answer") {
+        wire.insert("require_answer".into(), required.clone());
+    }
+    Some(Value::Dict(wire))
 }
 
 /// Fixed engine refusals of a constrained open and the client's 400 message.
@@ -609,7 +631,11 @@ pub const ENGINE_CODES: [(&str, &str); 9] = [
 ];
 
 /// The compile helper's refusals (engine/runtime/constraint_helper.h HelperMessage).
-pub const ENGINE_TEXTS: [(&str, &str); 6] = [
+pub const ENGINE_TEXTS: [(&str, &str); 7] = [
+    (
+        "unknown constraint field; check the serve protocol documentation",
+        "This engine does not support the requested output constraint. Update the engine to match the server.",
+    ),
     (
         "constraint_limit: the grammar compile exceeds kHelperDeadlineMs = 5000",
         "The response format or strict tool schema exceeds the grammar compile time limit (5 s).",
@@ -826,7 +852,7 @@ mod tests {
         let error = response_format(Some(&v(r#"{"type": "xml"}"#)), "chat", "text.format").unwrap_err();
         assert_eq!(
             (error.message.as_str(), error.param.as_deref()),
-            ("text.format type must be text, json_object, or json_schema.", Some("text.format"))
+            ("text.format type must be text, json_object, json_schema, or triggered_suffix.", Some("text.format"))
         );
     }
 

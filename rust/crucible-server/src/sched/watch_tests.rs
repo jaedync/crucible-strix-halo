@@ -105,11 +105,12 @@ fn test_a_cancelled_pending_open_is_dropped() {
 }
 
 #[test]
-fn test_a_compile_refused_by_a_limit_is_a_400_that_names_the_limit() {
+fn test_a_refused_constraint_is_a_400_that_names_the_cause() {
     for (text, words) in [
         ("constraint_limit: the grammar compile exceeds kHelperDeadlineMs = 5000", "5 s"),
         ("constraint_limit: the grammar compile exceeds kHelperMemoryBytes = 2 GiB", "2 GiB"),
         ("constraint_compile: the grammar compiler stopped on this schema", "compiler stopped"),
+        ("unknown constraint field; check the serve protocol documentation", "Update the engine"),
     ] {
         let b = batch(2, &[("FAKE_REJECT_TOKEN", "777"), ("FAKE_REJECT_TEXT", text), ("FAKE_DELAY", ".002")]);
         let peer = b.submit_job(&[1], &request(40), &none()).expect("submit");

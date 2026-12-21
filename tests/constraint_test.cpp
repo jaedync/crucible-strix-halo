@@ -12,6 +12,7 @@
 #include <random>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unistd.h>
 #include <vector>
@@ -168,9 +169,122 @@ void StructuralTag(ConstraintVocab& vocab) {
   std::puts("PASS: a structural tag keeps its exact newlines and allows </think><tool_call> without newline");
 }
 
+// Match the exact structural tag that the server sends for the public example.
+constexpr char kVerdict[] =
+    R"({"type":"structural_tag","format":{"type":"sequence","elements":[)"
+    R"({"type":"any_text","excludes":["VERDICT: "]},{"type":"const_string","value":"VERDICT: "},)"
+    R"({"type":"or","elements":[{"type":"const_string","value":"PASS"},{"type":"const_string","value":"FAIL"}]}]}})";
+
+// Compare arbitrary draft cuts and rollbacks against the first literal occurrence, independent of the matcher.
+void VerdictDrafts(ConstraintVocab& vocab) {
+  std::mt19937 rng(283);
+  constexpr std::string_view trigger = "VERDICT: ";
+  for (int trial = 0; trial < 256; ++trial) {
+    auto c = MakeConstraint(vocab, {"structural_tag", kVerdict, false});
+    std::string text = "VVERDICT:\n";
+    text += trigger.substr(0, rng() % trigger.size());
+    text += trigger;
+    text += rng() % 2 ? "PASS" : "FAIL";
+    auto ids = Ids(text);
+    ids.push_back(kStop);
+    for (size_t i = 0; i < ids.size();) {
+      const auto prefix = text.substr(0, i);
+      const auto marker = prefix.find(trigger);
+      const auto mask = Mask(*c);
+      for (int t : {Id('P'), Id('F'), Id('X'), Id('S'), Id(' '), kStop}) {
+        bool legal = t != kStop;
+        if (marker != std::string::npos) {
+          const auto suffix = prefix.substr(marker + trigger.size());
+          const auto next = suffix + char(t + 32);
+          legal = t == kStop ? suffix == "PASS" || suffix == "FAIL" :
+              std::string_view("PASS").starts_with(next) || std::string_view("FAIL").starts_with(next);
+        }
+        assert(c->Allows(t) == legal && MaskAllows(mask, t) == legal);
+      }
+      const size_t width = std::min<size_t>(1 + rng() % 8, ids.size() - i);
+      auto span = std::span(ids).subspan(i, width);
+      assert(c->WalkDrafts(span) == int(width) && Mask(*c) == mask);
+      for (int id : span) assert(c->Accept(id));
+      const int back = int(rng() % width);
+      c->Rollback(back);
+      i += width - back;
+    }
+    assert(c->Terminated());
+  }
+  std::puts("PASS: 256 verdict draft and rollback schedules agree with the first-marker rule");
+}
+
+void TriggeredSuffix() {
+  auto tokens = CharTokens();
+  constexpr int partial = 100, pass = 101, conflict = 102, wrong = 103, other_stop = 104;
+  tokens.insert(tokens.end(), {"notes\nVERD", "ICT: PASS", "ICT: PASS\nVERDICT: FAIL", "ICT: NONE", ""});
+  auto vocab = MakeConstraintVocab(tokens, kStop);
+  auto c = MakeConstraint(*vocab, {"structural_tag", kVerdict, false});
+  assert(!c->Allows(kStop) && c->Accept(partial));
+  const auto before = Mask(*c);
+  assert(MaskAllows(before, pass) && !MaskAllows(before, conflict) && !MaskAllows(before, wrong));
+  assert(!c->Accept(conflict) && !c->Accept(wrong));
+  assert(c->WalkDrafts(std::vector<int>{pass, kStop, Id('V')}) == 2 && Mask(*c) == before);
+  for (const int id : Ids("ICT: ")) assert(c->Accept(id));
+  const auto suffix = Mask(*c);
+  for (int t = 0; t < c->Vocab(); ++t) {
+    const bool legal = t == Id('P') || t == Id('F');
+    assert(MaskAllows(suffix, t) == legal && c->Allows(t) == legal);
+  }
+  assert(c->WalkDrafts(Ids("PASS|FAIL")) == 4 && Mask(*c) == suffix);
+  for (const int id : Ids("FAIL")) assert(c->Accept(id));
+  const auto done = Mask(*c);
+  for (int t = 0; t < c->Vocab(); ++t) assert(MaskAllows(done, t) == (t == kStop));
+  assert(c->Accept(kStop) && c->Terminated());
+  c->Rollback(10);
+  assert(Mask(*c) == before && c->Accept(pass) && c->Accept(kStop));
+
+  const ConstraintSpec required{"structural_tag", kVerdict, true, true};
+  auto thinking = MakeConstraint(*vocab, required, kThink);
+  assert(thinking->counts.cache_hit && !thinking->Armed());
+  for (auto [end, start] : {std::pair{kStop, -1}, std::pair{kThink, kStop}}) {
+    bool rejected = false;
+    try { MakeConstraint(*vocab, required, end, start); }
+    catch (const ConstraintError& error) { rejected = std::string_view(error.what()).starts_with("constraint_stop:"); }
+    assert(rejected);
+  }
+  assert(!thinking->ExcludeOtherStops(std::vector<int>{kStop, kThink}));
+  for (const int id : Ids("VERDICT: MAYBE")) assert(thinking->Accept(id));
+  const auto free = Mask(*thinking);
+  for (int id : {kStop, other_stop}) {
+    assert(!MaskAllows(free, id) && !thinking->Allows(id) && !thinking->Accept(id));
+  }
+  const std::vector<int> span{kThink, kNewline, kNewline, partial, pass, kStop};
+  assert(thinking->WalkDrafts(span) == int(span.size()) && Mask(*thinking) == free);
+  for (int id : span) assert(thinking->Accept(id));
+  assert(thinking->Terminated());
+  auto ordinary = MakeConstraint(*vocab, {"structural_tag", kVerdict, true}, kThink);
+  assert(!ordinary->counts.cache_hit && ordinary->Allows(kStop));
+  // The highest unmasked target is an early stop. Both samplers must choose the close token instead.
+  for (double temperature : {0.0, 1.0}) {
+    auto verify = MakeConstraint(*vocab, required, kThink);
+    const std::vector<int> input{Id('x'), kThink, partial, pass, kStop, Id('V')};
+    const std::vector<int> greedy(input.size(), kStop);
+    const size_t rows = tokens.size();
+    std::vector<float> logits(rows * input.size(), -100.0f);
+    for (size_t r = 0; r + 1 < input.size(); ++r) {
+      logits[r * rows + input[r + 1]] = 10;
+      logits[r * rows + kStop] = 20;
+    }
+    sampling::Options options;
+    options.temperature = temperature;
+    options.top_k = 1;
+    const auto verified = AcceptRows(verify.get(), input, greedy, options, 0, logits, rows,
+        [](int) -> std::vector<float> { throw std::logic_error("unexpected logit copy"); });
+    assert((verified == std::vector<int>{kThink, partial, pass, kStop}) && verify->Terminated());
+  }
+  std::puts("PASS: a triggered suffix requires one terminal choice, including across reasoning and draft rollback");
+}
+
 void Errors(ConstraintVocab& vocab) {
   for (const auto& spec : std::vector<ConstraintSpec>{{"json_schema", "{not json", false}, {"regex", "a", false},
                                                       {"structural_tag", R"({"type":"structural_tag"})", false},
+                                                      {"structural_tag", R"({"type":"structural_tag","format":{"type":"any_text","excludes":[42]}})", false},
                                                       {"json_schema", R"({"type":"string","minLength":5,"maxLength":2})", false}}) {
     bool thrown = false;
     try { MakeConstraint(vocab, spec); } catch (const ConstraintError& error) {
@@ -755,7 +869,18 @@ void Real() {
   c = MakeConstraint(*vocab, {"json_schema", schema, false});
   c->FillMask(mask);
   assert(mask.size() == 248320 / 32 && MaskAllows(mask, 4754) && !MaskAllows(mask, 248046));
-  std::puts("PASS: real tokenizer: recorded stream, stop token, added tokens and pad rows");
+  // Qwen merges the final space of the marker with the entire label in both cases.
+  auto verdict = MakeConstraint(*vocab, {"structural_tag", kVerdict, true, true});
+  assert(!verdict->Free() && !verdict->Allows(248044) && !verdict->Allows(248046));
+  for (int id : {248069, 271, 9592, 793, 13, 198, 3635, 35, 14376, 25}) assert(verdict->Accept(id));
+  const auto boundary = Mask(*verdict);
+  assert(MaskAllows(boundary, 32009) && MaskAllows(boundary, 49125) && !MaskAllows(boundary, 248046));
+  for (int id : {32009, 49125}) {
+    assert(verdict->Accept(id) && !verdict->Allows(198) && verdict->Accept(248046));
+    verdict->Rollback(2);
+    assert(Mask(*verdict) == boundary);
+  }
+  std::puts("PASS: real tokenizer: recorded stream, verdict boundary, stop token, added tokens and pad rows");
 }
 std::string Hy4Tokenizer() {
   if (const char* path = std::getenv("CRUCIBLE_HY4_TOKENIZER_JSON")) return path;
@@ -899,6 +1024,8 @@ int main() {
   Thinking(*vocab);
   JsonObject(*vocab);
   StructuralTag(*vocab);
+  TriggeredSuffix();
+  VerdictDrafts(*vocab);
   Errors(*vocab);
   Cache(*vocab);
   Argmax();

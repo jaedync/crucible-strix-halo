@@ -185,8 +185,8 @@ The server applies `presence_penalty` and `frequency_penalty` (from `-2` to `2`)
 (from `0.01` to `2`, alias `repeat_penalty`). Two different values for the aliases return HTTP 400. A value outside the range returns HTTP 400.
 `docs/SERVER.md` gives the formula. With `response_format`, the penalties change the logits first and the grammar
 mask applies after them, so a penalty never lets a token through that the grammar refuses.
-`response_format` takes `text`, `json_object` and `json_schema` (chat completions only). `/v1/responses` and
-`/v1/messages` use their own fields for it (see "Structured output on the adapters").
+Chat Completions accepts `text`, `json_object`, `json_schema` and `triggered_suffix` in `response_format`.
+See "Structured output on the adapters" for the fields on `/v1/responses` and `/v1/messages`.
 Chat Completions and Responses accept `client_metadata` in both modes. This optional object can hold up to 16 strings.
 Each key can have up to 64 UTF-8 bytes. Each value can have up to 4096 UTF-8 bytes.
 The server does not put these entries in the prompt, reply or log.
@@ -300,8 +300,8 @@ and the engine request are equal. The server keeps no state: send the whole conv
   holds a `strict` flag that the server set (`rust/crucible-server/src/responses_strict.rs`).
 - `reasoning.effort` uses the `reasoning_effort` levels of Chat Completions (`none` turns thinking off).
   `reasoning.summary` is accepted and has no effect: the reply gives the reasoning text itself.
-- `text.format` type `text`, `json_schema` or `json_object`. A JSON format gets the grammar of the chat field
-  `response_format` (see "Structured output on the adapters"). `include` accepts `reasoning.encrypted_content` only,
+- `text.format` type `text`, `json_schema`, `json_object` or `triggered_suffix`. The server applies the same grammar
+  as for the chat field `response_format` (see "Structured output on the adapters"). `include` accepts `reasoning.encrypted_content` only,
   and the reply has no encrypted content.
 - `text.verbosity`: `medium` or absent only. `low` and `high` return HTTP 400, because they ask for a shorter or a
   longer answer, and the server cannot make that change. The official OpenAI SDK leaves out `text` by default, and
@@ -376,9 +376,16 @@ the engine constraint and the prompt are equal (`rust/crucible-server`).
 |---|---|---|
 | Responses `text.format` | absent, `null` or `{"type":"text"}` | absent (no grammar) |
 | Responses `text.format` | `{"type":"json_object"}` | `{"type":"json_object"}` |
+| Responses `text.format` | `{"type":"triggered_suffix","trigger":"VERDICT: ","choices":["PASS","FAIL"]}` | Same object |
 | Responses `text.format` | `{"type":"json_schema", "name", "schema", "description", "strict"}` | `{"type":"json_schema", "json_schema": {"name", "schema", "description", "strict"}}` |
 | Anthropic `output_config.format` | absent or `null` | absent (no grammar) |
 | Anthropic `output_config.format` | `{"type":"json_schema", "schema"}` | `{"type":"json_schema", "json_schema": {"schema"}}` |
+
+The Crucible extension `triggered_suffix` permits free text before the first exact marker.
+The answer ends with one of the specified labels. Omit tools. Check the completion status before you use the verdict.
+See [Free-form findings with a final verdict](SERVER.md#free-form-findings-with-a-final-verdict) for the request and limits.
+
+For JSON formats:
 
 - The server enforces the schema at every value of `strict`: `true`, `false`, `null` or absent. The OpenAI default is
   `false`. The constant `STRICT_DEFAULT` in `rust/crucible-server/src/structured.rs` holds the value that a missing `strict` takes

@@ -3301,7 +3301,8 @@ class BatchSession {
       throw RecoverableOpenError(error.what());
     }
     if (!grammar) throw RecoverableOpenError("constraint_unsupported: this engine has no structured output");
-    if (std::find(request.stop_ids.begin(), request.stop_ids.end(), grammar->StopToken()) == request.stop_ids.end())
+    if (std::find(request.stop_ids.begin(), request.stop_ids.end(), grammar->StopToken()) == request.stop_ids.end() ||
+        !grammar->ExcludeOtherStops(request.stop_ids))
       throw RecoverableOpenError("constraint_stop: a constrained request must stop on the grammar's stop token");
     const int from = request.constraint_from < 0 ? int(request.ids.size()) : request.constraint_from;
     if (size_t(from) > request.ids.size()) throw RecoverableOpenError("constraint_from: the output start is past the prompt");

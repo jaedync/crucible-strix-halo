@@ -9,7 +9,7 @@ pub const PREFIXES: [&str; 3] =
     ["duplicate request field: ", "MTP cache allocation failed: ", "MTP cache initialization failed: "];
 
 /// KNOWN: the engine's fixed serve messages (sorted; generated from server/engine_messages.py v0.42.11).
-pub const KNOWN: [&str; 344] = [
+pub const KNOWN: [&str; 345] = [
     "--dflash is only supported on Qwen4 GPU builds",
     "--kv-idle-shrink-seconds must be finite and nonnegative",
     "--kv-min-segments must be in [0,256]",
@@ -101,6 +101,7 @@ pub const KNOWN: [&str; 344] = [
     "commit must retain at least one row and cannot exceed the forward row count",
     "constraint kind must be json_schema, json_object or structural_tag",
     "constraint reasoning must be 0 or 1",
+    "constraint require_answer must be 0 or 1",
     "constraint_busy: the grammar compile queue is full (kCompileQueue = 8)",
     "constraint_compile: the compiled grammar does not load",
     "constraint_compile: the grammar compiler stopped on this schema",

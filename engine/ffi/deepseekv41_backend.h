@@ -319,7 +319,13 @@ inline crucible::ConstraintSpec ParseDsv41ConstraintSpec(st::Scanner& scanner) {
     scanner.Expect(':');
     if (key == "kind") spec.kind = scanner.Str();
     else if (key == "spec") spec.spec = scanner.Str();
-    else if (key == "reasoning") {
+    else if (key == "require_answer") {
+      const int64_t value = scanner.Int();
+      if (value != 0 && value != 1) {
+        throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "constraint require_answer must be 0 or 1");
+      }
+      spec.require_answer = value == 1;
+    } else if (key == "reasoning") {
       const int64_t value = scanner.Int();
       if (value != 0 && value != 1) {
         throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "constraint reasoning must be 0 or 1");
@@ -358,7 +364,8 @@ inline std::shared_ptr<crucible::Constraint> OpenDsv41Constraint(
   const int stop_tok = grammar->StopToken();
   const bool has_stop = (req.default_stop && IsDsv41Eos(cfg, stop_tok)) ||
                         (std::find(req.stop_ids.begin(), req.stop_ids.end(), stop_tok) != req.stop_ids.end());
-  if (!has_stop) {
+  if (!has_stop || !grammar->ExcludeOtherStops(req.stop_ids) ||
+      (req.default_stop && !grammar->ExcludeOtherStops(cfg.eos_token_ids))) {
     throw Failure(CRUCIBLE_E_INVALID_ARGUMENT,
                   "constraint_stop: a constrained request must stop on the grammar's stop token");
   }
