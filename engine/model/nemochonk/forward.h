@@ -14,6 +14,13 @@
 #endif
 
 namespace crucible::nemochonk {
+#ifdef NEMOCHONK_TRUNK_CAPTURE
+// Only the offline calibration TU observes exact pre-projection buffers.
+namespace capture {
+void Input(const float*, int, int);
+bool Complete();
+}
+#endif
 #ifdef __HIPCC__
 using Ops = GpuOps;
 #else
@@ -702,6 +709,9 @@ class Network final : public Model {
 #endif
     bool shortcut_panel=false;
     for (size_t i=0;i<kPattern.size();++i) {
+#ifdef NEMOCHONK_TRUNK_CAPTURE
+      if (capture::Complete()) return;  // Two-sublayer pilot. No readout or commit.
+#endif
       const auto& l = plan_.layers[i];
       bool input_panel=false;
 #ifdef __HIPCC__
@@ -1211,6 +1221,9 @@ class Network final : public Model {
       HIP_OK(kernels::g64::ProjectLogits(w.logits,packed,a_->routing,m));
       io={a_->expert_mid,a_->routing,a_->heads,kernels::kGdpInput,kernels::kGdpLogits,kernels::kGdpOutput,true};
     } else if (exact_) {
+#ifdef NEMOCHONK_TRUNK_CAPTURE
+      capture::Input(a_->x,m,kWidth);
+#endif
       gpu::ProjectLossless(&a_->gpu,w.q,a_->x,a_->q,m,kWidth);
       gpu::ProjectLossless(&a_->gpu,w.k,a_->x,a_->k,m,9216);
       gpu::ProjectLossless(&a_->gpu,w.v,a_->x,a_->v,m,4608);
@@ -1251,6 +1264,9 @@ class Network final : public Model {
       Gdp(a_->heads+i*1536,a_->q+i*3072,a_->k+i*9216,a_->v+i*4608,a_->gate+i*1536,
           a_->decay+i*24,a_->beta+i*72,w.qc,w.kc,w.vc,w.log,w.bias,w.norm,
           slot_->live.Data()+layer*gdp_state_bytes(),nullptr);
+#endif
+#ifdef NEMOCHONK_TRUNK_CAPTURE
+    capture::Input(a_->heads,m,1536);
 #endif
     Bf(a_->update,a_->heads,w.out,m,kWidth,1536);
   }
@@ -1304,6 +1320,9 @@ class Network final : public Model {
 #endif
     {
       const auto* prepared = Prepare(a_->x,m*kWidth);
+#ifdef NEMOCHONK_TRUNK_CAPTURE
+      capture::Input(prepared,m,kWidth);
+#endif
 #ifdef __HIPCC__
       if (w.q.sidecar) {
         sidecar_.Run([&](hipStream_t stream) {
@@ -1355,6 +1374,9 @@ class Network final : public Model {
       });
     }
 #endif
+#ifdef NEMOCHONK_TRUNK_CAPTURE
+    capture::Input(input,m,4096);
+#endif
     Mx(a_->update,input,w.out,m);
   }
   void Dense(const DenseWeights& w, int m) {
@@ -1379,10 +1401,17 @@ class Network final : public Model {
       return;
     }
 #endif
-    Mx(a_->mid,Prepare(a_->x,m*kWidth),w.w1,m);
+    const auto* prepared=Prepare(a_->x,m*kWidth);
+#ifdef NEMOCHONK_TRUNK_CAPTURE
+    capture::Input(prepared,m,kWidth);
+#endif
+    Mx(a_->mid,prepared,w.w1,m);
     const int count=m*w.w1.n;
 #ifdef __HIPCC__
     kernels::linear::InputKernel<true><<<count/256,256>>>(a_->mid,a_->gpu.prepared,count,!w_.RawBf16());
+#ifdef NEMOCHONK_TRUNK_CAPTURE
+    capture::Input(a_->gpu.prepared,m,w.w1.n);
+#endif
     Mx(a_->update,a_->gpu.prepared,w.w2,m);
 #else
     Ops::Activate(a_->mid,count);

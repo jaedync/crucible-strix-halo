@@ -28,6 +28,24 @@ The pack has 144 logical projections and 240 matrices because each GDP input has
 GDP keys use K4. The other matrices use K5. The draft and routed experts keep their original formats.
 The sidecar requires non-exact inference. Unset the variable to use the default weights.
 
+Download the prebuilt `full-k54` sidecar (`1.88 GB`) from Hugging Face:
+
+```sh
+hf download jaedynch/NemoChonk-Nano-95B-A7B-EXL3-full-k54 \
+  --local-dir ./NemoChonk-Nano-95B-A7B-EXL3-full-k54
+(cd NemoChonk-Nano-95B-A7B-EXL3-full-k54 && sha256sum -c SHA256SUMS)
+```
+
+Or build the `full-k54` sidecar locally from `mistralai/NemoChonk-Nano-95B-A7B-Preview` on a ROCm host (`rocblas` and `rocsolver` required):
+
+```sh
+cmake --build build --target nemochonk_trunk_capture nemochonk_trunk_encode nemochonk_trunk_pack
+uv run tools/nemochonk_trunk_windows.py /path/to/NemoChonk-Nano-95B-A7B-Preview/tekken.json ./cal
+build/bin/nemochonk_trunk_capture /path/to/NemoChonk-Nano-95B-A7B-Preview ./cal/windows.i32 ./capture
+build/bin/nemochonk_trunk_encode /path/to/NemoChonk-Nano-95B-A7B-Preview ./capture ./raw --no-control
+build/bin/nemochonk_trunk_pack ./raw ./full-k54
+```
+
 Exact mode uses the original MXFP8 and BF16 projections.
 The GPU processes up to 4,096 prompt tokens per pass in default mode and 256 in exact mode.
 The CPU reference uses 256. With multiple slots, the default GPU mode yields after 512 prompt tokens.
