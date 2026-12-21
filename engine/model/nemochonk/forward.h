@@ -305,9 +305,10 @@ struct SlotState {
 class Network final : public Model {
  public:
   Network(const std::string& root, int capacity, bool vision = false,
-          const std::string& draft_overlay = {}, const std::string& draft_overlay_sha256 = {})
+          const std::string& draft_overlay = {}, const std::string& draft_overlay_sha256 = {},
+          bool raw_bf16 = false)
       : checkpoint_root_(root),
-        w_(root,capacity,exact_,vision,draft_overlay,draft_overlay_sha256),
+        w_(root,capacity,exact_,vision,draft_overlay,draft_overlay_sha256,raw_bf16),
         plan_(w_), work_(sizeof(Workspace)),
         a_(reinterpret_cast<Workspace*>(work_.Data())), cap_(capacity) {
     slots_[0]=std::make_unique<SlotState>();
@@ -1042,7 +1043,7 @@ class Network final : public Model {
   }
   const float* Prepare(const float* x, int count) {
 #ifdef __HIPCC__
-    HIP_OK(kernels::PrepareInput(x,a_->gpu.prepared,count,true,nullptr));
+    HIP_OK(kernels::PrepareInput(x,a_->gpu.prepared,count,!w_.RawBf16(),nullptr));
     return a_->gpu.prepared;
 #else
     return x;
@@ -1050,6 +1051,11 @@ class Network final : public Model {
   }
   void Mx(float* y, const float* prepared, Scaled w, int m) {
 #ifdef __HIPCC__
+    if (w.raw) {
+      gpu::Dense(w.raw,prepared,y,m,w.n,w.k,true);
+      Ops::Round(y,m*w.n);
+      return;
+    }
     if (exact_) HIP_OK(kernels::Mx8Project<true>(w.mx,prepared,y,m,w.n,true,nullptr));
     else if (m%512==0 && w.q8.bits==6 && w.n>=kWidth) {
       // The Q and O projections fit alongside a second, transposed input.
@@ -1269,7 +1275,7 @@ class Network final : public Model {
     Mx(a_->mid,Prepare(a_->x,m*kWidth),w.w1,m);
     const int count=m*w.w1.n;
 #ifdef __HIPCC__
-    kernels::linear::InputKernel<true><<<count/256,256>>>(a_->mid,a_->gpu.prepared,count,true);
+    kernels::linear::InputKernel<true><<<count/256,256>>>(a_->mid,a_->gpu.prepared,count,!w_.RawBf16());
     Mx(a_->update,a_->gpu.prepared,w.w2,m);
 #else
     Ops::Activate(a_->mid,count);

@@ -30,7 +30,7 @@ CPU_TESTS += build/bench/static_layout build/bench/test_migration_wait
 # never ran them, and nemochonk_session_test failed on main unnoticed after #169. CMake keeps the other NemoChonk host
 # tests: serve and plugin need extra sources or the host plugin, and ops, linear, gdp and dsa have a .hip file of the
 # same name, which the build/%: %.hip rule would pick.
-NEMO_CPU_TESTS := $(addprefix build/tests/nemochonk/test_,session loader ablation routed_grouped_moe)
+NEMO_CPU_TESTS := $(addprefix build/tests/nemochonk/test_,session loader ablation routed_grouped_moe kld_long)
 MODEL_CPU_TESTS := $(NEMO_CPU_TESTS) build/tests/glm5next/test_glm5next_unified_kv
 CPU_BINARIES += $(MODEL_CPU_TESTS)
 CPU_TESTS += $(MODEL_CPU_TESTS)
@@ -261,6 +261,10 @@ build/%: %.hip Makefile
 	$(HIPCC_CHECKED) $(HIPCC) $(CPPFLAGS) $(HIPFLAGS) -std=c++20 --offload-arch=$(GPU_ARCH) --rocm-path=$(ROCM_PATH) -I$(ROCM_PATH)/include -MMD -MP -MF $@.d $< $(LDFLAGS) $(LDLIBS) -o $@
 
 build/tests/qwen4_dflash2_test.o: CPPFLAGS += -DCRUCIBLE_REPO_ROOT='"$(abspath .)"'
+# test_kld_long has both a .cc CPU test and a .hip GPU binary; override the %.hip rule for the CPU test.
+build/tests/nemochonk/test_kld_long: build/tests/nemochonk/test_kld_long.o
+	@mkdir -p $(@D)
+	$(CXX) $(SANITIZERS) $< $(LDFLAGS) $(LDLIBS) -o $@
 
 .SECONDARY: $(addsuffix .o,$(CPU_BINARIES))
 build/%.o: %.cpp Makefile
@@ -341,7 +345,7 @@ test-cpu: cpu-tests build/crucible
 	build/tests/draft_vocab_test tests/data/draft/blocks65536.txt
 	CXX="$(CXX)" $(PYTHON) -m pytest -q -p no:cacheprovider -n $(TEST_JOBS) tests
 	bash rust/test_sanitized.sh
-	$(PYTHON) -m pytest -q -p no:cacheprovider tools/tests/test_isa_diff.py
+	$(PYTHON) -m pytest -q -p no:cacheprovider tools/tests/test_isa_diff.py tools/tests/test_pre_release_gpu_gate.py tools/tests/test_release_perf_canary.py
 	# Own run: the ngram16 tools import their sibling modules (common, codec) by plain name.
 	$(PYTHON) -m pytest -q -p no:cacheprovider tools/ngram16
 	$(PYTHON) -m unittest discover -s bench/suite -p 'test_*.py'

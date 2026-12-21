@@ -183,10 +183,11 @@ class Weights {
  public:
   explicit Weights(const std::string& root, int context, bool exact=true, bool vision=false,
                    const std::string& draft_overlay={},
-                   const std::string& draft_overlay_sha256={})
-      : exact_(exact), vision_(vision) {
+                   const std::string& draft_overlay_sha256={}, bool raw_bf16=false)
+      : exact_(exact), vision_(vision), raw_bf16_(raw_bf16) {
+    Require(!raw_bf16 || exact, "raw BF16 projections require exact mode");
     ValidateParams(ReadText(root + "/params.json"));
-    auto schema = Schema(vision_);
+    auto schema = Schema(vision_,raw_bf16_);
     auto index = ParseIndex(ReadText(root + "/consolidated.safetensors.index.json"),schema);
     // Reject incomplete downloads before reserving tens of GiB. Stream checks the reopened files too.
 #ifdef __HIPCC__
@@ -205,6 +206,8 @@ class Weights {
 #endif
       }
     }
+    // kResident already counts full BF16 weights plus .qscale_weight, so raw_bf16
+    // (which keeps BF16 weights and drops .qscale_weight) is strictly bounded by it.
     const auto need = Reservation(context, exact_, vision_);
     DraftOverlay draft(exact_,schema,draft_overlay,draft_overlay_sha256);
     draft_overlay_sha256_ = draft.Sha256Hex();
@@ -264,6 +267,7 @@ class Weights {
     return reinterpret_cast<const uint8_t* const*>(tables_.Data()) + group*4*kExperts;
   }
   bool HasVision() const noexcept { return vision_; }
+  bool RawBf16() const noexcept { return raw_bf16_; }
   const std::string& DraftOverlaySha256() const noexcept { return draft_overlay_sha256_; }
 #ifdef __HIPCC__
   kernels::Mx8Matrix Mx8(const std::string& key) const { return scaled_.at(key).view; }
@@ -275,6 +279,7 @@ class Weights {
  private:
   const bool exact_;
   const bool vision_;
+  const bool raw_bf16_;
   std::string draft_overlay_sha256_;
 #ifdef __HIPCC__
   using Offsets = std::unordered_map<std::string,uint64_t>;
@@ -386,6 +391,8 @@ class Weights {
       const auto scale = key+".qscale_weight";
       const int n = t.shape[0], k = t.shape[1];
       if (schema.contains(scale)) {
+        // The BF16 oracle streams the original matrix into the regular arena.
+        if (raw_bf16_) continue;
         std::vector<uint16_t> raw(size_t(n)*k);
         std::vector<float> qs(raw.size()/32);
         read(name,raw.data());
@@ -485,7 +492,7 @@ using BfWeight = const uint16_t*;
 #ifdef __HIPCC__
 using WideLogits = const float*;
 using Quantized = kernels::g64::Matrix;
-struct Scaled { kernels::Mx8Matrix mx; Quantized q8; int n; };
+struct Scaled { kernels::Mx8Matrix mx; Quantized q8; int n; BfWeight raw=nullptr; int k=0; };
 struct Plain { BfWeight bf; Quantized q8; };
 using Lossless = kernels::huffman::View;
 #else
@@ -623,10 +630,11 @@ struct WeightPlan {
   }
   Scaled Mx(const std::string& key, int n, int k=kWidth) const {
 #ifdef __HIPCC__
+    if (w_.RawBf16()) return {{},{},n,w_.Bf(key+".weight"),k};
     if (w_.Exact()) return {w_.Mx8(key),{},n};
     return {{},w_.Q8(key),n};
 #else
-    return {w_.Bf(key+".weight"),w_.Float(key+".qscale_weight"),n,k};
+    return {w_.Bf(key+".weight"),w_.RawBf16() ? nullptr : w_.Float(key+".qscale_weight"),n,k};
 #endif
   }
   Plain Projection(const std::string& key) const {

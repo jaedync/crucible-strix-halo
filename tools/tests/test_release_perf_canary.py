@@ -2,6 +2,7 @@
 import json
 import socket
 import threading
+import time
 from ipaddress import IPv4Address
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -44,19 +45,25 @@ def test_exact_salted_prompts():
 @pytest.fixture
 def server(monkeypatch):
     # Rendezvous after each client's first ID, not a fixed delay in the mock.
-    barrier = threading.Barrier(4, timeout=5)
+    # Queue the whole wave before any handler waits for its peers.
+    class WaveServer(ThreadingHTTPServer):
+        request_queue_size = 32
+
+    barriers = {n: threading.Barrier(n, timeout=60) for n in (4, 8)}
     observe = canary.bench_http._observe
     monkeypatch.setattr(canary.bench_parity, "MIN_WINDOW_S", 0)
 
     def synced(choice, now, ids, events, tools):
         observe(choice, now, ids, events, tools)
-        if len(ids) == 1 and choice.get("text") == "parallel":
-            barrier.wait()
+        if len(ids) == 1 and choice.get("text", "").startswith("parallel"):
+            barriers[int(choice["text"][-1])].wait()
 
     monkeypatch.setattr(canary.bench_http, "_observe", synced)
 
     class Mock(BaseHTTPRequestHandler):
         calls = []
+        sessions = 4
+        parity_calls = []
         cold_rates = iter([777, 120, 900, 125])
         fault = None
         primed = False
@@ -71,8 +78,17 @@ def server(monkeypatch):
             self.wfile.write(json.dumps(obj).encode())
 
         def do_GET(self):
+            if self.path.startswith("/v1/crucible/trace?since="):
+                count, spec, *_ = self.parity_calls[-1]
+                width = 1 if self.fault == "serial" else count
+                step = dict(t_start=time.monotonic(), op="verify_step" if spec else "step",
+                            request_ids=list(range(width)))
+                steps = [step] * 2
+                if self.fault == "edge-draft" and spec and count > 1:
+                    steps.extend(dict(step, request_ids=[i]) for i in range(count) for _ in range(2))
+                return self.reply({"data": steps})
             data = {
-                "/health": dict(status="ok", sessions=4, context=300000),
+                "/health": dict(status="ok", sessions=self.sessions, context=300000),
                 "/v1/crucible/version": dict(version="1.2.3", commit="a" * 40),
                 "/v1/crucible/kv-pool": dict(schema_version=1, supported=self.fault != "flat", model=self.model,
                                              pages={"page_tokens": 64}, stats={"prefix_hits": 4}),
@@ -108,24 +124,26 @@ def server(monkeypatch):
             def emit(**packet):
                 self.wfile.write(b"data: " + json.dumps(packet).encode() + b"\n\n")
 
-            parallel = self.headers["X-Client-Request-Id"].startswith("c4-")
+            rid = self.headers["X-Client-Request-Id"]
+            count = int(rid[1]) if rid.startswith(("c4-", "c8-")) else 1
+            if "spec" in req:
+                self.parity_calls.append((count, req["spec"], req["seed"], req["temperature"], req["prompt"]))
             for i in range(n):
-                if parallel and i == 0:
-                    token_text = "parallel"
-                elif self.fault == "timings-token":
-                    token_text = "timings"
-                else:
-                    token_text = "parallel" if parallel else ""
-                emit(choices=[dict(token_id=i, text=token_text, finish_reason=None)],
+                token_text = f"parallel{count}" if count > 1 else ""
+                if self.fault == "timings-token":
+                    token_text = "timings" if count == 1 else token_text
+                wrong = self.fault == "diverge" and i == 39 and rid == "c4-3" and req.get("spec") == 0
+                emit(choices=[dict(token_id=999 if wrong else i, text=token_text, finish_reason=None)],
                      **({"timings": None} if self.fault == "timings-token" else {}))
             emit(choices=[dict(finish_reason="length", text="")])
-            emit(choices=[], timings=dict(prompt_per_second=rate, prompt_n=p - cached, cache_n=cached),
+            draft = {"draft_n": 5, "draft_rounds": 2} if req.get("spec") and self.fault != "no-spec" else {}
+            emit(choices=[], timings=dict(prompt_per_second=rate, prompt_n=p - cached, cache_n=cached, **draft),
                  usage=dict(prompt_tokens=p + int(self.fault == "length"), completion_tokens=n,
                             prompt_tokens_details=dict(cached_tokens=cached)))
             if self.fault != "truncated":
                 self.wfile.write(b"data: [DONE]\n\n")
 
-    with ThreadingHTTPServer((str(IPv4Address(socket.INADDR_LOOPBACK)), 0), Mock) as httpd:
+    with WaveServer((str(IPv4Address(socket.INADDR_LOOPBACK)), 0), Mock) as httpd:
         thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.01})
         thread.start()
         try:
@@ -142,7 +160,7 @@ def test_sse_cli_round_trip(server, tmp_path, capsys):
     assert canary.main(args + ["--record-baseline", str(path)]) == 0
     report = json.loads(path.read_text())
     assert report["hardware"] == "test GPU" and report["date"] and report["commit"] and report["version"]
-    assert report["argv"] == args + ["--record-baseline", str(path)]
+    assert report["argv"] == canary.sanitize_argv(args + ["--record-baseline", str(path)])
     row = report["results"]["qwen4"]["30720"]
     assert row["metrics"]["prefill_tok_s"] == 125
     assert all(row["metrics"][k] > 0 for k in canary.METRICS)
@@ -261,3 +279,151 @@ def test_spill_gate_checks_every_plugin(tmp_path):
         canary.check_spills([a, b])
     assert canary.main(["--models", "qwen4", "--port", "qwen4=9999", "--hardware", "test GPU",
                         "--plugins", str(a), str(b)]) == 2
+
+
+def test_short_c8_and_legacy_baseline(server, tmp_path):
+    mock, args = server
+    args[args.index("30720")] = "4096"
+    args += ["--concurrency", "8", "--runs", "1"]
+    path = tmp_path / "c8.json"
+    assert canary.main(args) == 2 and not mock.calls
+    mock.sessions = 8
+    assert canary.main(args + ["--record-baseline", str(path)]) == 0
+    report = json.loads(path.read_text())
+    row = report["results"]["qwen4"]["4096"]
+    assert len(row["runs"][0]["c8"]["cached_tokens"]) == 8
+    assert row["metrics"]["decode_c8_tok_s"] > 0
+    ref = dict.fromkeys(canary.METRICS, 100)
+    assert canary.regressions(ref, ref, 3) == []
+    assert canary.regressions(ref, dict(ref, decode_c8_tok_s=90), 3) == ["decode_c8_tok_s"]
+    row["metrics"].pop("decode_c8_tok_s")
+    path.write_text(json.dumps(report))
+    assert canary.main(args + ["--baseline", str(path)]) != 0
+
+
+@pytest.mark.parametrize("family", canary.MODELS)
+def test_parity_matrix(server, tmp_path, family):
+    mock, args = server
+    mock.sessions = 8
+    mock.model = canary.MODELS[family]
+    args[1] = family
+    args[3] = args[3].replace("qwen4", family)
+    path = tmp_path / "parity.json"
+    assert canary.main(args + ["--parity-only", "--concurrency", "8", "--output", str(path)]) == 0
+    calls = mock.parity_calls
+    assert len(calls) == 26
+    assert all(seed == 42 and temp == 0 and prompt == calls[0][-1] for _, _, seed, temp, prompt in calls)
+    assert {(c, spec) for c, spec, *_ in calls} == {(c, s) for c in [1, 4, 8] for s in [0, 3]}
+    row = json.loads(path.read_text())["parity"][family]
+    assert row["token_digest"] == canary.bench_http.digest(list(range(8)))
+    assert len(row["arms"]) == 6
+    assert [arm["ar_rows"] for arm in row["arms"] if arm["spec"] == 0] == [1, 4, 8]
+
+
+@pytest.mark.parametrize("fault,diagnostic", [("diverge", "token 39"), ("no-spec", "draft"),
+                                        ("serial", "width"), ("edge-draft", "full-width")])
+def test_parity_fails_closed(server, capsys, fault, diagnostic):
+    mock, args = server
+    mock.fault = fault
+    args[args.index("8")] = "64"
+    assert canary.main(args + ["--parity-only"]) != 0
+    assert diagnostic in capsys.readouterr().err
+    if fault == "diverge":
+        assert all(spec == 0 for _, spec, *_ in mock.parity_calls)
+
+
+@pytest.mark.parametrize("op", ["step", "verify_step"])
+def test_drafts_only_on_narrow_commands_do_not_prove_c8(op):
+    # Qwen counts pure AR commands as rounds even when no proposal ran.
+    def entry(ids, cmd="verify_step"):
+        return dict(t_start=1, op=cmd, request_ids=list(ids))
+
+    trace = [entry(range(4))] * 2 + [entry(range(8), op)] * 125 + [entry(range(4, 8))] * 2
+
+    class Client:
+        def json(self, path):
+            return dict(data=trace)
+
+    rows = [dict(start=0, draft_n=2, draft_rounds=127) for _ in range(8)]
+    with pytest.raises(ValueError, match="full-width"):
+        canary.decode_evidence(Client(), rows, 3)
+
+
+@pytest.mark.parametrize("mode", [[], ["--parity-only"]])
+def test_wrong_server_commit_fails_before_measurement(server, mode):
+    mock, args = server
+    assert canary.main(args + mode + ["--expect-commit", "b" * 40]) == 2
+    assert not mock.calls
+
+
+def test_divergence_stops_sibling_streams(monkeypatch):
+    stopped = threading.Event()
+
+    def lane(client, ids, cap, phase, index, gate, **kw):
+        gate.wait(timeout=5)
+        if index == 1:
+            raise ValueError("token 39")
+        if kw.get("cancel") and kw["cancel"].wait(timeout=5):
+            stopped.set()
+
+    monkeypatch.setattr(canary, "complete", lane)
+    with pytest.raises(ValueError, match="token 39"):
+        canary.wave(None, [1], 2, 128, spec=3)
+    assert stopped.is_set()
+
+
+def test_pre_barrier_failure_aborts_barrier_immediately(monkeypatch):
+    def lane(client, ids, cap, phase, index, gate, **kw):
+        if index == 0:
+            raise ValueError("pre-barrier failure")
+        gate.wait(timeout=60)
+
+    monkeypatch.setattr(canary, "complete", lane)
+    start = time.monotonic()
+    with pytest.raises(ValueError, match="pre-barrier failure"):
+        canary.wave(None, [1], 2, 8, spec=0)
+    assert time.monotonic() - start < 5.0
+
+
+def test_parity_spec_max_concurrency_and_tight_proposal_bound(server, tmp_path):
+    mock, args = server
+    mock.sessions = 8
+    mock.model = canary.MODELS["nemochonk"]
+    args[1] = "nemochonk"
+    args[3] = args[3].replace("qwen4", "nemochonk")
+    path = tmp_path / "nano-shipping-parity.json"
+    assert canary.main(args + ["--parity-only", "--concurrency", "8",
+                               "--parity-spec-max-concurrency", "4", "--output", str(path)]) == 0
+    arms = json.loads(path.read_text())["parity"]["nemochonk"]["arms"]
+    assert {(a["concurrency"], a["spec"]) for a in arms} == {(1, 0), (4, 0), (8, 0), (1, 3), (4, 3)}
+
+    # With spec=3 and --lookup 0 on non-Nano models, max narrow proposals is 3 (not hardcoded 7).
+    trace = [dict(t_start=1, op="verify_step", request_ids=list(range(4)))] * 4
+    trace += [dict(t_start=1, op="verify_step", request_ids=list(range(8)))] * 10
+
+    class Client:
+        model = canary.MODELS["qwen4"]
+
+        def json(self, p):
+            return dict(data=trace)
+
+    # 16 narrow slot-steps * 3 = 48 max narrow proposals; 80 total proposals proves >= 32 full-width proposals.
+    rows = [dict(start=0, draft_n=10, draft_rounds=12) for _ in range(8)]
+    ev = canary.decode_evidence(Client(), rows, 3)
+    assert ev["full_width_proposals_min"] == 32
+
+    # Nano C=1 tree emits up to TreeRows(min(spec, 5)) - 1 = 6 at spec=4 and 7 at spec=5.
+    class NanoClient:
+        model = canary.MODELS["nemochonk"]
+
+        def json(self, p):
+            return dict(data=[dict(t_start=1, op="spec_step", request_ids=[0])] * 4)
+
+    assert canary.decode_evidence(NanoClient(), [dict(start=0, draft_n=24, draft_rounds=4)], 4)["full_width_proposals_min"] == 24
+    assert canary.decode_evidence(NanoClient(), [dict(start=0, draft_n=28, draft_rounds=4)], 5)["full_width_proposals_min"] == 28
+
+
+def test_canary_argv_sanitizes_home_paths():
+    fake_home = "/" + "home" + "/alice"
+    redacted = canary.sanitize_argv(["--baseline", f"{fake_home}/baseline.json", "--hardware", "gfx1151"])
+    assert redacted == ["--baseline", "<HOME>/baseline.json", "--hardware", "gfx1151"]

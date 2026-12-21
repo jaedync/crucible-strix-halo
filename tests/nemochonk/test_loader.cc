@@ -288,17 +288,26 @@ int main(int argc, char** argv) {
   rejects([&] { CheckScales("wk.qscale_weight", reinterpret_cast<uint8_t*>(&invalid), 4); });
   const auto schema = Schema();
   assert(schema.size() == 60861);
+  // BF16 ignores the trunk scale payload, not the MXFP4 expert scales or header checks.
+  const auto raw = Schema(false, true);
+  assert(raw.size() == schema.size());
+  for (const auto& [key, t] : schema) {
+    assert(raw.at(key).resident == (t.resident && !key.ends_with(".qscale_weight")));
+    assert(raw.at(key).Bytes() == t.Bytes());
+  }
   assert(schema.contains("layers.5.experts.511.w1.weight_scale"));
   assert(!schema.contains("layers.6.gate.weight"));
   assert(schema.at("layers.71.ffn.ffn.w1.weight").shape[0] == 12288);
   assert(schema.at("mtp_layers.0.attention.indexer.wq_b.qscale_weight").dtype == "F32");
   assert(schema.at("layers.0.attention.wk.weight").shape[0] == 9216);
-  uint64_t total = 0, resident = 0;
+  uint64_t total = 0, resident = 0, raw_resident = 0;
   for (const auto& [key, t] : schema) {
     total += t.Bytes();
     if (t.resident) resident += Aligned(t.Bytes());
+    if (raw.at(key).resident) raw_resident += Aligned(t.Bytes());
   }
   assert(total == 63283851710ULL && resident == 59944695040ULL);
+  assert(raw_resident < kResident && Reservation(1, true, false) >= raw_resident + kTables);
   DraftOverlayFixture(schema);
   const std::string good = R"({"x":{"shape":[2],"dtype":"BF16","data_offsets":[0,4]}})";
   const Layout small{{"x", {"BF16", {2}}}};
