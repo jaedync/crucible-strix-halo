@@ -38,9 +38,6 @@ curl -fsSL https://raw.githubusercontent.com/jaedync/crucible-strix-halo/main/in
 ./crucible update
 ```
 
-By default, `serve` keeps conversation state in memory and skips the GitHub release check.
-Use [`--state-dir DIR`](docs/CONVERSATION_CACHE.md#ssd-wear) for disk storage or [`--update-check`](docs/UPDATES.md) for release notices.
-
 [Setup](docs/QUICKSTART.md) · [Build](docs/BUILD.md) · [Service](docs/QUICKSTART.md#run-as-a-service) · [Docker](docs/DOCKER.md) · [Clients](docs/OPENAI_CLIENTS.md) · [Updates](docs/UPDATES.md)
 
 ## What you need
