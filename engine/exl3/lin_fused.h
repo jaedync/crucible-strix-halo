@@ -8,7 +8,9 @@ namespace crucible::lin_fused {
 // Four waves double the number of blocks on short projections. For large
 // batches, share one activation transform across all eight column tiles.
 template<int R> inline constexpr int kWaves = R <= 4 ? 4 : 8;
-template<int R> inline constexpr int kDepth = R <= 4 ? 4 : 2;
+// Prefetch one 128-input transform at a time. The two chunks keep the
+// weight ring small enough for the mixed one-row grids on gfx1151.
+constexpr int kPrefetchChunks = 128 / (16 * kFrontTiles);
 template<int K> inline constexpr int kWords = kFrontTiles * TileDwords(K);
 constexpr int kVectorWords = 32 * sizeof(U32x4) / sizeof(uint32_t);
 
@@ -134,7 +136,7 @@ __device__ __forceinline__ void Finish(const LinJob& j, Store store, int split, 
 template<int K, int R, class Store>
 __device__ __forceinline__ void DecodeBlock(const LinJob& j, Store store, int idx,
                                             uint32_t* weight, uint32_t* xs) {
-  constexpr int waves = kWaves<R>, parts = kFrontCols / waves, depth = kDepth<R>;
+  constexpr int waves = kWaves<R>, parts = kFrontCols / waves, depth = kPrefetchChunks;
   constexpr uint32_t bytes = kWords<K> * sizeof(uint32_t);
   constexpr int staged = std::max(kWords<K>, kVectorWords);
   const int lane = threadIdx.x & 31, wave = __builtin_amdgcn_readfirstlane(threadIdx.x >> 5);
@@ -154,29 +156,14 @@ __device__ __forceinline__ void DecodeBlock(const LinJob& j, Store store, int id
   for (int d = 0; d < depth; ++d) ring[d].Load(rs, d * stride, lane);
   float acc[R][2] = {};
   const auto* x = reinterpret_cast<const __half2*>(xs);
-  const int main_steps = steps - steps % depth;
+  // Apply validates whole transforms, so every iteration has two chunks.
 #pragma unroll 1
-  for (int q = 0; q < main_steps; q += depth) {
+  for (int q = 0; q < steps; q += depth) {
 #pragma unroll
     for (int d = 0; d < depth; ++d) {
       ring[d].Stage(tile, lane);
       ring[d].Load(rs, (q + d + depth) * stride, lane);
       Contract<K>(tile, x + (q + d) * kFrontTiles * R * 8, lane, acc);
-    }
-  }
-  // A WHT always contributes two chunks. Keep the short pair off the
-  // back edge so LLVM can leave all younger loads pending at each stage.
-  if constexpr (depth == 4) {
-    if (main_steps != steps) {
-      // Recompute the tail's lane window instead of keeping its addresses
-      // live across the entire four-stage pipeline.
-      int tail_lane = lane;
-      asm volatile("" : "+v"(tail_lane));
-#pragma unroll
-      for (int d = 0; d < 2; ++d) {
-        ring[d].Stage(tile, tail_lane);
-        Contract<K>(tile, x + (main_steps + d) * kFrontTiles * R * 8, tail_lane, acc);
-      }
     }
   }
   Finish<R>(j, store, split, group, group * kFrontCols + column, wave, lane, acc, xs);
@@ -245,7 +232,7 @@ inline void Launch(const LinJob& j, Store store, hipStream_t stream, bool prefil
     // Divide first so even very large I, O and S cannot overflow the check.
     constexpr size_t bytes = kWords<K> * sizeof(uint32_t);
     const int steps = j.I / j.S / (16 * kFrontTiles);
-    if (size_t(j.S) * (j.O / 128) > (UINT32_MAX - bytes) / ((steps - 1 + kDepth<R>) * kFrontCols * bytes))
+    if (size_t(j.S) * (j.O / 128) > (UINT32_MAX - bytes) / ((steps - 1 + kPrefetchChunks) * kFrontCols * bytes))
       throw std::invalid_argument("fused mul1 weight offset exceeds 32 bits");
     const size_t lds = R * (j.I / j.S) * sizeof(__half);
     const int blocks = j.S * (j.O / (16 * kWaves<R>));

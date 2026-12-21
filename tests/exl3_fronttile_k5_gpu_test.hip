@@ -146,7 +146,10 @@ static bool CheckBatchInvariance(int inputs, int splits) {
   if (!throws(bad)) return false;
   bad.R = 1;
   LinJob large = bad;
-  large.O = 1 << 24;
+  // Even the smallest case (384 inputs at K3) must exceed the 32-bit
+  // offset range without relying on speculative reads beyond the matrix.
+  large.O = 1 << 25;
+  if (size_t(inputs / 16) * (large.O / 16) * T * sizeof(uint32_t) <= UINT32_MAX) return false;
   if (!throws(large)) return false;
   bad.partial = nullptr;
   if (!throws(bad)) return false;
@@ -164,7 +167,7 @@ template<int K> static bool Suite() {
     if (!Check<K>(1536, 3, rows) || !Check<K>(3072, 3, rows)) return false;
   if (!CheckBatchInvariance<K>(1536, 3) || !CheckBatchInvariance<K>(3072, 6) ||
       !CheckBatchInvariance<K>(3072, 3) || !CheckBatchInvariance<K>(4096, 8)) return false;
-  // Two chunks and a partial final pipeline iteration, respectively.
+  // Exercise one and three complete transforms per split.
   if (!Check<K>(384, 3, 1) || !Check<K>(1152, 3, 4)) return false;
   if (!CheckBatchInvariance<K>(384, 3) || !CheckBatchInvariance<K>(1152, 3)) return false;
   return Check<K>(3072, 6, 4) && Check<K>(4096, 8, 6) && Check<K>(12288, 12, 8);
