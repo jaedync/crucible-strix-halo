@@ -131,6 +131,8 @@ class NemoSession final : public ffi::SessionBackend {
   using Event = ffi::Event;
   struct OffGridCheckpoint {
     StateTenant tenant{};
+    // Set when the recurrent state includes routed rows. The pages follow this chain, not the native one.
+    std::optional<TailTenant> tail;
     std::vector<int> ids;
     std::vector<CachedImageMeta> images;
     std::vector<uint8_t> gdp_bytes;
@@ -149,6 +151,12 @@ class NemoSession final : public ffi::SessionBackend {
     size_t safe_prompt_tokens, routed_end;
     bool Routed() const { return thinking.top_k != kTop; }
   };
+  struct PagedMatch {
+    size_t tokens = 0;
+    std::list<OffGridCheckpoint>::iterator off_grid;
+    uint64_t full_cid = 0;
+    std::optional<TailTenant> tail;  // the matched state includes routed rows
+  };
   // draft_steps excludes root-only passes. Keep the complete width distribution
   // separate so the diagnostic denominator includes every target pass.
   struct SpecStats {
@@ -162,6 +170,9 @@ class NemoSession final : public ffi::SessionBackend {
     uint64_t pool_seq_id = 0;
     uint64_t admit_order = 0;
     StateTenant pool_tenant{};
+    // Where this request publishes routed rows. Unset: the request keeps them private.
+    std::optional<TailTenant> tail;
+    bool routed_prefix = false;  // The restored state already includes routed rows.
     std::vector<ImageSpanDesc> pool_images;
     bool pool_seq_opened = false;
     Clock::time_point opened_at{};
@@ -542,14 +553,14 @@ class NemoSession final : public ffi::SessionBackend {
     eff.ids.resize(route.safe_prompt_tokens);
     std::vector<ImageSpanDesc> img_spans;
     StateTenant pool_tenant = eff.tenant;
-    size_t paged_match = 0;
-    auto best_off = off_grid_ckpts_.end();
-    uint64_t best_full_cid = 0;
+    PagedMatch match{.off_grid = off_grid_ckpts_.end()};
+    const auto reply_tenant = ReplyTenant(eff, route);
+    std::optional<TailTenant> tail;
     if (paged_) {
       DrainSpillCompletions();
       img_spans = ToImageSpanDescs(imgs);
       if (eff.cache_control == "bypass") pool_tenant = EphemeralBypassTenant(generation_ + 1);
-      PromoteBranchPoints(pool_tenant, eff, imgs);
+      PromoteBranchPoints(pool_tenant, reply_tenant, eff, imgs);
       // M3: check hard capacity and FIFO queue gate BEFORE touching SSD spill tier.
       if (KvPagePool::PagesForTokens(r.ids.size()) > kv_pool_->MaxTotalPages()) {
         throw ffi::Failure(CRUCIBLE_E_REFUSED, "request exceeds unified KV pool capacity");
@@ -557,20 +568,21 @@ class NemoSession final : public ffi::SessionBackend {
       if (admission_->QueueSize() > 0 || kv_pool_->ActiveSequenceCount() >= kv_pool_->MaxActiveSequences()) {
         throw ffi::Failure(CRUCIBLE_E_REFUSED, "kv_pool_busy: unified KV pool active pages full");
       }
+      const auto plan_pages = [&] {
+        return kv_pool_->PlanPrefix(pool_tenant, r.ids, img_spans, match.tokens, tail ? &*tail : nullptr);
+      };
       const auto plan_open = [&] {
-        if (eff.cache_control == "auto") {
-          const auto counts = kv_pool_->Counts();
-          if (spill_store_ && (counts.free_pages || counts.cold_cached_pages || kv_pool_->CanExpandSegment()))
-            ReloadSpilledPrefixPages(pool_tenant, eff.ids, img_spans, imgs);
-          paged_match = FindPagedMatch(pool_tenant, eff.ids, imgs, img_spans, best_off, best_full_cid);
-        }
-        return kv_pool_->PlanPrefix(pool_tenant, r.ids, img_spans, paged_match);
+        if (eff.cache_control == "auto") match = LongestPagedMatch(pool_tenant, reply_tenant, eff.ids, imgs, img_spans);
+        tail = match.tail;
+        // Every page that lies fully inside the native prompt stays shareable with native requests.
+        if (!tail && reply_tenant) tail = TailTenant{*reply_tenant, route.safe_prompt_tokens / kKvPageTokens};
+        return plan_pages();
       };
       PrefixPlan plan = plan_open();
       NotePoolBytes();
       if (!kv_pool_->CanAdmitPlan(plan) || NeedsLowWaterExpand(plan.new_pages_needed, plan.cold_matched_pages)) {
         EnsurePagesOrExpand(plan.new_pages_needed, plan.cold_matched_pages);
-        plan = kv_pool_->PlanPrefix(pool_tenant, r.ids, img_spans, paged_match);
+        plan = plan_pages();
       }
       if (spill_store_ && WaitForAdmissionSpills(*kv_pool_, *spill_store_, plan, [this] { DrainSpillCompletions(); })) {
         plan = plan_open();
@@ -586,7 +598,7 @@ class NemoSession final : public ffi::SessionBackend {
     auto& s = Choose(id,eff,imgs);
     std::vector<StagedImage> staged(imgs.size());
     if (!imgs.empty()) {
-      const size_t planned = paged_ ? paged_match : cache_.PlannedMatch(s.cache, eff, imgs);
+      const size_t planned = paged_ ? match.tokens : cache_.PlannedMatch(s.cache, eff, imgs);
       const auto need = ImagesToEncode(imgs, planned);
       size_t kept_bytes = 0;
       try {
@@ -608,7 +620,7 @@ class NemoSession final : public ffi::SessionBackend {
     if (paged_) {
       const bool ok = kv_pool_->OpenSequence(
           next_gen, pool_tenant, r.ids, img_spans, NowClock(), next_admit_order, nullptr,
-          paged_match, /*canonicalize_unmatched=*/false);
+          match.tokens, /*canonicalize_unmatched=*/false, tail ? &*tail : nullptr);
       ReclaimEvictedGdpCheckpoints();
       if (!ok) {
         throw ffi::Failure(CRUCIBLE_E_REFUSED, "kv_pool_busy: unified KV pool active pages full");
@@ -628,6 +640,8 @@ class NemoSession final : public ffi::SessionBackend {
     s.staged_images = std::move(staged);
     s.encoded_images.assign(s.images.size(), {});
     s.pool_tenant = pool_tenant;
+    s.tail = tail;
+    s.routed_prefix = match.tail.has_value();
     s.pool_images = std::move(img_spans);
     s.pool_seq_opened = paged_;
     s.admit_order = next_admit_order;
@@ -655,7 +669,7 @@ class NemoSession final : public ffi::SessionBackend {
       model_.Select(s.index);
       model_.SetAblate(s.request.ablate);
       model_.SetRace(RaceFor(s));
-      s.cursor = paged_ ? RestoreOpenedPagedSequence(s, paged_match, best_off, best_full_cid)
+      s.cursor = paged_ ? RestoreOpenedPagedSequence(s, match)
                         : cache_.Open(s.cache,eff,s.images);
       s.progress.cached_tokens = s.cursor;
       if (s.cursor) s.progress.restore_seconds = Seconds(start);
@@ -817,6 +831,27 @@ class NemoSession final : public ffi::SessionBackend {
   static StateTenant CacheTenant(const ffi::OpenRequest& r) {
     return r.ablate ? crucible::AblatedTenant(r.tenant) : r.tenant;
   }
+  // The tenant of every page and state that depends on a row of this route. It covers the ablation
+  // and the owner of the request too, because it derives from the native tenant.
+  static StateTenant RoutedTenant(const StateTenant& tenant, MoeRoute route) {
+    static constexpr char kTag[] = "crucible-nemochonk-route-v1";
+    Sha256 sha;
+    sha.Update(reinterpret_cast<const uint8_t*>(kTag), sizeof(kTag) - 1);
+    sha.Update(tenant.data(), tenant.size());
+    HashLittleEndian32(sha, uint32_t(route.top_k));
+    HashLittleEndian32(sha, uint32_t(route.alpha_norm));
+    return sha.Digest();
+  }
+  // Without a native prompt (a legacy replay names no start), the routed rows are not a reply.
+  std::optional<StateTenant> ReplyTenant(const ffi::OpenRequest& r, const PromptRoute& route) const {
+    if (!paged_ || !resume_ || !route.Routed() || !route.safe_prompt_tokens || r.cache_control == "bypass" ||
+        !model_.ReusesRoutedReply()) return std::nullopt;
+    return RoutedTenant(r.tenant, route.thinking);
+  }
+  // The chain that owns the recurrent state of slot s after n tokens.
+  static std::optional<TailTenant> StateTail(const Slot& s, size_t n) {
+    return s.routed_prefix || n > s.route.safe_prompt_tokens ? s.tail : std::nullopt;
+  }
   static void InvalidateLive(Slot& s) {
     s.cache.live = false;
     s.cache.ids.clear();
@@ -844,7 +879,7 @@ class NemoSession final : public ffi::SessionBackend {
     if (s.cursor < safe || safe == end) prefill_to(safe);  // A full hit still needs Readout.
     if (end > safe) {
       // Even native output rows depend on the replayed reasoning state.
-      InvalidateLive(s);
+      if (!s.tail) InvalidateLive(s);
       s.cache.host = false;
       const int routed_end = std::min(end, int(s.route.routed_end));
       if (s.cursor < routed_end)
@@ -1018,6 +1053,8 @@ class NemoSession final : public ffi::SessionBackend {
     s.staged_images.clear();
     s.encoded_images.clear();
     s.pool_images.clear();
+    s.tail.reset();
+    s.routed_prefix = false;
     s.pool_seq_opened = false;
     s.pool_seq_id = 0;
     s.admit_order = 0;
@@ -1167,6 +1204,12 @@ class NemoSession final : public ffi::SessionBackend {
     return row + 1;
   }
   static constexpr int kDecodeCheckpointRows = 512;
+  // A resumed routed request replays its reply from the prompt. Publishing during that replay could
+  // swap its pages for those of the interrupted run, so it waits for the release.
+  bool CheckpointsReply(const Slot& s) const {
+    return spill_store_ && s.cache.live && !model_.NeedsRebase() && s.request.cache_control == "auto" &&
+           (!s.route.Routed() || (s.tail && s.route.safe_prompt_tokens == s.request.ids.size()));
+  }
 
   Events Decode(const std::vector<uint64_t>& ids, bool verify) {
     auto batch = Resolve(ids,true);
@@ -1181,10 +1224,11 @@ class NemoSession final : public ffi::SessionBackend {
         auto& s = *batch[i];
         // Even a thinking-only decode can later switch widths. A legacy live
         // slot cannot roll its recurrent state back by truncating its token IDs.
-        if (s.route.Routed() && s.cache.live) InvalidateLive(s);
+        // A paged routed reply publishes under its own tenant instead.
+        if (s.route.Routed() && !s.tail && s.cache.live) InvalidateLive(s);
         int remaining = s.request.max_tokens-int(s.progress.completion_tokens);
         // A speculative commit must not jump over a spill checkpoint.
-        if (spill_store_ && s.cache.live && !model_.NeedsRebase() && s.request.cache_control == "auto") {
+        if (CheckpointsReply(s)) {
           remaining = std::min(remaining, kDecodeCheckpointRows - s.cursor % kDecodeCheckpointRows);
         }
         const auto route=RouteFor(s.request.phases,s.phase.phase);
@@ -1579,17 +1623,17 @@ class NemoSession final : public ffi::SessionBackend {
     return size_t(rem_tokens) * size_t(kNemoTargetDsaLayers * (kNemoTargetDsaKvRowBytes + kNemoIndexKeyBytes)) +
            size_t(std::max(0, draft_cnt)) * size_t(kNemoMtpDraftKvRowBytes + kNemoIndexKeyBytes);
   }
-  void ReloadSpilledPrefixPages(const StateTenant& tenant, std::span<const int> tokens,
+  void ReloadSpilledPrefixPages(const StateTenant& tenant, const TailTenant* tail, std::span<const int> tokens,
                                 std::span<const ImageSpanDesc> imgs, const std::vector<ImageInput>& inputs) {
     if (!spill_store_ || !kv_pool_ || tokens.size() < kKvPageTokens) return;
-    const PrefixPlan plan = kv_pool_->PlanPrefix(tenant, tokens, imgs);
+    const PrefixPlan plan = kv_pool_->PlanPrefix(tenant, tokens, imgs, tokens.size(), tail);
     const auto keys = PlanSpilledPrefix(*spill_store_, plan, tenant, tokens, imgs, [&](const PageKey& key, size_t blocks) {
       for (const auto& c : off_grid_ckpts_) {
-        if (c.ids.size() / kKvPageTokens == blocks && c.last_full_key == key && PrefixMatches(c.ids, tokens) &&
-            CachedImagesMatch(c.images, inputs, c.ids.size())) return true;
+        if (c.ids.size() / kKvPageTokens == blocks && c.last_full_key == key && OnChain(c, tenant, tail) &&
+            PrefixMatches(c.ids, tokens) && CachedImagesMatch(c.images, inputs, c.ids.size())) return true;
       }
       return false;
-    });
+    }, tail);
     if (keys.empty()) return;
     uint32_t parent_node = plan.matched_nodes.empty() ? kInvalidTreeNode : plan.matched_nodes.back();
     std::vector<uint8_t> page_buf(kNemoPagePayloadBytes);
@@ -1609,7 +1653,7 @@ class NemoSession final : public ffi::SessionBackend {
         ReclaimEvictedGdpCheckpoints();
         model_.RestoreKvPage(pid, page_buf.data());
       };
-      if (!kv_pool_->RestoreColdPageAfter(parent_node, key, blk, clk, restore)) break;
+      if (!kv_pool_->RestoreColdPageAfter(parent_node, key, blk, clk, restore, nullptr, nullptr, &tenant)) break;
     }
   }
   void StoreGdpPayload(uint64_t cid, std::vector<uint8_t> payload) {
@@ -1634,71 +1678,103 @@ class NemoSession final : public ffi::SessionBackend {
       throw;
     }
   }
-  size_t FindPagedMatch(const StateTenant& tenant, std::span<const int> ids,
-                        const std::vector<ImageInput>& imgs, const std::vector<ImageSpanDesc>& img_spans,
-                        std::list<OffGridCheckpoint>::iterator& best_off, uint64_t& best_full_cid) {
-    best_off = off_grid_ckpts_.end();
-    best_full_cid = 0;
-    if (!kv_pool_) return 0;
-    const PrefixPlan plan = kv_pool_->PlanPrefix(tenant, ids, img_spans);
+  static bool OnChain(const OffGridCheckpoint& c, const StateTenant& tenant, const TailTenant* tail) {
+    return c.tenant == tenant && (tail ? c.tail == *tail : !c.tail);
+  }
+  // Compare the native chain with every chain that a reply of this route left for the same tokens. A tie
+  // goes to the native chain. A native request passes no reply tenant, so it never sees a routed page or state.
+  PagedMatch LongestPagedMatch(const StateTenant& tenant, const std::optional<StateTenant>& reply_tenant,
+                               std::span<const int> ids, const std::vector<ImageInput>& imgs,
+                               const std::vector<ImageSpanDesc>& img_spans) {
+    const auto counts = kv_pool_->Counts();
+    const bool reload = spill_store_ &&
+        (counts.free_pages || counts.cold_cached_pages || kv_pool_->CanExpandSegment());
+    if (reload) ReloadSpilledPrefixPages(tenant, nullptr, ids, img_spans, imgs);
+    std::vector<size_t> starts;
+    if (reply_tenant) {
+      starts = kv_pool_->FindTailStarts(tenant, *reply_tenant, ids, img_spans, [&](const PageKey& key) {
+        return spill_store_ && spill_store_->HasPage(key);
+      });
+      // A reply that ended inside the last prompt page left a state but no page of its own.
+      for (const auto& c : off_grid_ckpts_) {
+        if (c.tenant == tenant && c.tail && c.tail->tenant == *reply_tenant && PrefixMatches(c.ids, ids))
+          starts.push_back(c.tail->first_block);
+      }
+      std::sort(starts.begin(), starts.end());
+      starts.erase(std::unique(starts.begin(), starts.end()), starts.end());
+      // Reloads can evict cold pages. Finish all of them before any chain is measured.
+      for (const size_t start : starts) {
+        const TailTenant tail{*reply_tenant, start};
+        if (reload) ReloadSpilledPrefixPages(tenant, &tail, ids, img_spans, imgs);
+      }
+    }
+    PagedMatch best{.off_grid = off_grid_ckpts_.end()};
+    ExtendPagedMatch(best, tenant, nullptr, ids, imgs, img_spans);
+    for (const size_t start : starts) {
+      const TailTenant tail{*reply_tenant, start};
+      ExtendPagedMatch(best, tenant, &tail, ids, imgs, img_spans);
+    }
+    return best;
+  }
+  void ExtendPagedMatch(PagedMatch& best, const StateTenant& tenant, const TailTenant* tail, std::span<const int> ids,
+                        const std::vector<ImageInput>& imgs, const std::vector<ImageSpanDesc>& img_spans) {
+    const PrefixPlan plan = kv_pool_->PlanPrefix(tenant, ids, img_spans, ids.size(), tail);
     const size_t avail_full = plan.matched_nodes.size();
-    size_t match = 0;
+    const auto chain = tail ? std::optional(*tail) : std::nullopt;
     for (auto it = off_grid_ckpts_.begin(); it != off_grid_ckpts_.end(); ++it) {
       const size_t n = it->ids.size();
-      if (n <= match || (n / kKvPageTokens) > avail_full || it->tenant != tenant) continue;
+      if (n <= best.tokens || (n / kKvPageTokens) > avail_full || !OnChain(*it, tenant, tail)) continue;
       if (!PrefixMatches(it->ids, ids) || !CachedImagesMatch(it->images, imgs, n)) continue;
       const size_t clamped = size_t(ClampCachedTokens(int(n), imgs));
       if (clamped != n) continue;
-      match = n;
-      best_off = it;
+      best = {n, it, 0, chain};
     }
     // Host state has its own LRU. A page can still be resident after its checkpoint left RAM.
-    for (size_t b = avail_full; b-- > 0;) {
+    for (size_t b = avail_full; b-- > (tail ? tail->first_block : 0);) {
       const size_t n = (b + 1) * kKvPageTokens;
-      if (n <= match) break;
+      if (n <= best.tokens) break;
+      uint64_t cid = 0;
       if (size_t(ClampCachedTokens(int(n), imgs)) != n) continue;
       const auto meta = kv_pool_->GetNodeGdpCheckpoint(plan.matched_nodes[b]);
       if (meta && gdp_store_.contains(meta->checkpoint_id)) {
-        best_full_cid = meta->checkpoint_id;
+        cid = meta->checkpoint_id;
       } else {
         if (!spill_store_) continue;
         const auto image = ComputeBlockImageDigest(img_spans, b * kKvPageTokens, kKvPageTokens);
-        const PageKey key{tenant, plan.matched_hashes[b], image};
+        const PageKey key{BlockTenant(tenant, tail, b), plan.matched_hashes[b], image};
         std::vector<uint8_t> bytes;
         if (!spill_store_->TryReloadGdpCheckpoint(key, bytes, kNemoGdpCheckpointBytes)) continue;
-        const auto id = ++next_gdp_ckpt_id_;
-        if (!kv_pool_->AttachGdpCheckpointByKey(key, uint32_t(n), id, kNemoGdpCheckpointBytes)) continue;
-        StoreGdpPayload(id, std::move(bytes));
-        best_full_cid = id;
+        cid = ++next_gdp_ckpt_id_;
+        if (!kv_pool_->AttachGdpCheckpointByKey(key, uint32_t(n), cid, kNemoGdpCheckpointBytes)) continue;
+        StoreGdpPayload(cid, std::move(bytes));
       }
-      best_off = off_grid_ckpts_.end();
-      return n;
+      best = {n, off_grid_ckpts_.end(), cid, chain};
+      return;
     }
-    return match;
   }
-  int RestoreOpenedPagedSequence(Slot& s, size_t match, std::list<OffGridCheckpoint>::iterator best_off,
-                                 uint64_t best_full_cid) {
+  int RestoreOpenedPagedSequence(Slot& s, const PagedMatch& found) {
     const auto& r = s.request;
-    // Routed pages use prompt checkpoints only, never FinishTail or a decode
+    const size_t match = found.tokens;
+    // Without a tail, routed pages use prompt checkpoints only, never FinishTail or a decode
     // checkpoint. With resume alone, capture the prompt before decode mutates GDP.
     s.cache.host = (cache_budget_bytes_ > 0 || (resume_ && s.route.Routed())) && r.cache_control != "bypass";
-    s.cache.live = resume_ && !s.route.Routed() && r.cache_control != "bypass";
-    s.cache.tenant = r.tenant;
+    s.cache.live = resume_ && (!s.route.Routed() || s.tail) && r.cache_control != "bypass";
+    s.cache.tenant = s.tail ? s.tail->tenant : r.tenant;
     s.cache.ids.clear();
     s.cache.images.clear();
 
     model_.BindSlotPages(s.index, PageSpan(s.pool_seq_id));
     if (match > 0) {
-      if (best_off != off_grid_ckpts_.end()) {
-        model_.RestoreGdpCheckpoint(s.index, best_off->gdp_bytes.data());
+      if (found.off_grid != off_grid_ckpts_.end()) {
+        model_.RestoreGdpCheckpoint(s.index, found.off_grid->gdp_bytes.data());
         const int page_idx = int(match / kKvPageTokens);
         const int rem = int(match % kKvPageTokens);
         if (rem > 0) {
-          model_.TransferPartialTail(s.index, page_idx, rem, best_off->tail_bytes.data(), /*restore=*/true, draft_);
+          model_.TransferPartialTail(s.index, page_idx, rem, found.off_grid->tail_bytes.data(), /*restore=*/true, draft_);
         }
-        off_grid_ckpts_.splice(off_grid_ckpts_.begin(), off_grid_ckpts_, best_off);
-      } else if (best_full_cid != 0) {
-        model_.RestoreGdpCheckpoint(s.index, gdp_store_.at(best_full_cid).data());
+        off_grid_ckpts_.splice(off_grid_ckpts_.begin(), off_grid_ckpts_, found.off_grid);
+      } else if (found.full_cid != 0) {
+        model_.RestoreGdpCheckpoint(s.index, gdp_store_.at(found.full_cid).data());
       }
       if (s.cache.live) {
         s.cache.ids.assign(r.ids.begin(), r.ids.begin() + static_cast<std::ptrdiff_t>(match));
@@ -1717,6 +1793,7 @@ class NemoSession final : public ffi::SessionBackend {
     target_events.push_back(std::move(ev));
 
     // Preserve any completed full prefix pages in ColdCached (and optionally spill if surplus room) and release GPU slot.
+    // A routed reply stays unpublished: the resumed request replays it from the prompt.
     if (victim.pool_seq_opened) {
       if (!victim.route.Routed() && !model_.NeedsRebase() && victim.request.cache_control == "auto" &&
           (!draft_ || victim.request.spec > 0 || victim.cache.live)) {
@@ -1732,6 +1809,8 @@ class NemoSession final : public ffi::SessionBackend {
     victim.staged_images.clear();
     victim.encoded_images.clear();
     victim.pool_images.clear();
+    victim.tail.reset();
+    victim.routed_prefix = false;
     victim.pool_seq_opened = false;
     victim.pool_seq_id = 0;
     victim.admit_order = 0;
@@ -1832,8 +1911,11 @@ class NemoSession final : public ffi::SessionBackend {
       }
     }
     model_.BindSlotPages(s.index, PageSpan(s.pool_seq_id));
-    if (spill_store_ && can_canonicalize && s.cache.live && s.cursor % kDecodeCheckpointRows == 0 &&
-        s.cache.ids.size() == size_t(s.cursor)) {
+    if (CheckpointsReply(s) && s.cursor % kDecodeCheckpointRows == 0 && s.cache.ids.size() == size_t(s.cursor)) {
+      if (!can_canonicalize) {
+        kv_pool_->CanonicalizeCompletedBlocks(s.pool_seq_id, s.cache.ids.size() / kKvPageTokens);
+        model_.BindSlotPages(s.index, PageSpan(s.pool_seq_id));
+      }
       CapturePagedCheckpoint(s, s.cache.ids, s.images, false, true);
     }
     return CommitOutcome::Ok;
@@ -1851,11 +1933,13 @@ class NemoSession final : public ffi::SessionBackend {
   // each with a 30 MiB GDP state, and every one is a prefix of the next turn. Live traffic grew by
   // about 60 MiB per turn. When a checkpoint at ids is stored, keep only the longest strict prefix
   // on the same lineage (it serves a regenerate of the last turn) and drop the older ones.
-  void SupersedeOffGridLineage(const StateTenant& tenant, std::span<const int> ids,
-                               const std::vector<CachedImageMeta>& meta) {
+  // A routed reply never drops the native prompt that it grew from: other routes resume there.
+  void SupersedeOffGridLineage(const StateTenant& tenant, const std::optional<TailTenant>& tail,
+                               std::span<const int> ids, const std::vector<CachedImageMeta>& meta) {
     auto on_lineage = [&](const OffGridCheckpoint& c) {
-      return !c.branch_point && c.tenant == tenant && c.ids.size() < ids.size() && PrefixMatches(c.ids, ids) &&
-             CachedImageMetaEqualPrefix(c.images, meta, c.ids.size());
+      const bool same_route = tail ? c.tail && c.tail->tenant == tail->tenant : !c.tail;
+      return !c.branch_point && c.tenant == tenant && same_route && c.ids.size() < ids.size() &&
+             PrefixMatches(c.ids, ids) && CachedImageMetaEqualPrefix(c.images, meta, c.ids.size());
     };
     auto keep = off_grid_ckpts_.end();
     for (auto it = off_grid_ckpts_.begin(); it != off_grid_ckpts_.end(); ++it) {
@@ -1872,13 +1956,15 @@ class NemoSession final : public ffi::SessionBackend {
   }
   // A request can name a boundary as shared after an earlier request captured it there without
   // the flag. The restore then skips that boundary, so no capture would set it: mark it here.
-  void PromoteBranchPoints(const StateTenant& tenant, const ffi::OpenRequest& r, const std::vector<ImageInput>& imgs) {
+  void PromoteBranchPoints(const StateTenant& tenant, const std::optional<StateTenant>& reply_tenant,
+                           const ffi::OpenRequest& r, const std::vector<ImageInput>& imgs) {
     for (const int prefix : {r.cache_prefix_tokens, r.shared_prefix_tokens}) {
       if (prefix <= 0 || size_t(prefix) > r.ids.size()) continue;
       const auto ids = std::span<const int>(r.ids).first(size_t(prefix));
       const auto meta = ExtractCachedImageMeta(imgs, ids.size());
       for (OffGridCheckpoint& c : off_grid_ckpts_) {
-        if (c.tenant == tenant && c.ids.size() == ids.size() && PrefixMatches(c.ids, ids) &&
+        const bool visible = !c.tail || (reply_tenant && c.tail->tenant == *reply_tenant);
+        if (visible && c.tenant == tenant && c.ids.size() == ids.size() && PrefixMatches(c.ids, ids) &&
             CachedImageMetaEqualPrefix(c.images, meta, ids.size())) {
           c.branch_point = true;
         }
@@ -1915,7 +2001,9 @@ class NemoSession final : public ffi::SessionBackend {
   }
   void CapturePagedCheckpoint(Slot& s, std::span<const int> ids, const std::vector<ImageInput>& imgs, bool refresh,
                               bool branch_point = false) {
-    if (!s.pool_seq_opened || ids.empty() || (s.route.Routed() && ids.size() > s.route.safe_prompt_tokens)) return;
+    if (!s.pool_seq_opened || ids.empty()) return;
+    if (s.route.Routed() && !s.tail && ids.size() > s.route.safe_prompt_tokens) return;
+    const auto tail = StateTail(s, ids.size());
     if (ClampCachedTokens(int(ids.size()), imgs) != int(ids.size())) return;
     auto meta = ExtractCachedImageMeta(imgs, ids.size());
     const size_t n = ids.size();
@@ -1924,6 +2012,8 @@ class NemoSession final : public ffi::SessionBackend {
     if (rem == 0) {
       // Full 64-token boundary: attach O(1) GDP checkpoint directly to the prefix-tree node (zero KV copy!).
       const size_t block_idx = n / kKvPageTokens - 1;
+      // A state with routed rows must never attach to a native page.
+      if (tail && block_idx < tail->first_block) return;
       const auto existing = kv_pool_->GetGdpCheckpoint(s.pool_seq_id, block_idx);
       if (existing.has_value() && !refresh && gdp_store_.contains(existing->checkpoint_id)) return;
       std::vector<uint8_t> gdp(kNemoGdpCheckpointBytes);
@@ -1933,7 +2023,7 @@ class NemoSession final : public ffi::SessionBackend {
         if (existing.has_value()) EraseGdpPayload(existing->checkpoint_id);
         StoreGdpPayload(cid, std::move(gdp));
       }
-      if (!branch_point) SupersedeOffGridLineage(s.pool_tenant, ids, meta);
+      if (!branch_point) SupersedeOffGridLineage(s.pool_tenant, tail, ids, meta);
       return;
     }
     // Off-grid boundary: share all full 64-token pages zero-copy; save ONLY O(1) GDP + <= 63 tail rows!
@@ -1943,7 +2033,7 @@ class NemoSession final : public ffi::SessionBackend {
     const size_t eff_budget = std::max<size_t>(cache_budget_bytes_, resume_ ? (2 * charge) : 0);
     if (charge > eff_budget) return;
     for (auto it = off_grid_ckpts_.begin(); it != off_grid_ckpts_.end(); ++it) {
-      if (it->tenant == s.pool_tenant && it->ids.size() == n && PrefixMatches(it->ids, ids) &&
+      if (it->tenant == s.pool_tenant && it->tail == tail && it->ids.size() == n && PrefixMatches(it->ids, ids) &&
           CachedImageMetaEqualPrefix(it->images, meta, n)) {
         off_grid_ckpts_.splice(off_grid_ckpts_.begin(), off_grid_ckpts_, it);
         it->branch_point = it->branch_point || branch_point;
@@ -1958,10 +2048,11 @@ class NemoSession final : public ffi::SessionBackend {
         return;
       }
     }
-    if (!branch_point) SupersedeOffGridLineage(s.pool_tenant, ids, meta);
+    if (!branch_point) SupersedeOffGridLineage(s.pool_tenant, tail, ids, meta);
     EvictHostCheckpointsFor(charge, eff_budget, /*prefer_evict_off_grid=*/false);
     OffGridCheckpoint ckpt;
     ckpt.tenant = s.pool_tenant;
+    ckpt.tail = tail;
     if (n >= kKvPageTokens) ckpt.last_full_key = kv_pool_->SequenceBlockKey(s.pool_seq_id, n / kKvPageTokens - 1);
     ckpt.branch_point = branch_point;
     ckpt.ids.assign(ids.begin(), ids.end());
@@ -1985,7 +2076,14 @@ class NemoSession final : public ffi::SessionBackend {
   void FinishPagedRelease(Slot& s, size_t prompt) {
     if (s.pool_seq_opened) {
       const bool keep_in_cache = (s.request.cache_control != "bypass");
-      if (!s.route.Routed() && s.cache.live && !s.cache.ids.empty()) {
+      if (s.tail) {
+        // Prompt capture already stored a native state. Only routed rows are new here.
+        if (s.cache.live && s.cache.ids.size() > s.route.safe_prompt_tokens) {
+          kv_pool_->CanonicalizeCompletedBlocks(s.pool_seq_id, s.cache.ids.size() / kKvPageTokens);
+          model_.BindSlotPages(s.index, PageSpan(s.pool_seq_id));
+          CapturePagedCheckpoint(s, s.cache.ids, s.images, /*refresh=*/true);
+        }
+      } else if (!s.route.Routed() && s.cache.live && !s.cache.ids.empty()) {
         if (s.cache.ids.size() > prompt && AllTailPagesPrivate(s.pool_seq_id, prompt)) {
           // Fast decode and prefill round differently. Only the replayed state can back a grid hit.
           const size_t end = s.cache.ids.size();

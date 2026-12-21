@@ -10,8 +10,10 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <random>
 #include <thread>
+#include <tuple>
 #include <unistd.h>
 using namespace crucible::ffi;
 using namespace crucible::nemochonk;
@@ -2940,11 +2942,452 @@ static void CheckFullPoolReload() {
   fs::remove_all(dir);
 }
 
+// Record how every row was produced. A recurrent state and a KV row both name a node of this trie,
+// so a test can prove which route wrote each token that a request reads, on pages and in state.
+struct ProvenanceModel : RoutedModel {
+  struct Row { int parent, token; uint32_t mode, hash; };
+  std::vector<Row> rows{{-1, -1, 0, 0}};
+  std::map<std::tuple<int, int, uint32_t>, int> interned;
+  std::vector<std::array<int, 64>> kv;
+  std::array<std::vector<int32_t>, kMaxSlots> bound;
+  std::array<std::map<int, int>, kMaxSlots> overflow;
+  std::array<uint32_t, kMaxSlots> own{};  // the only route besides native that this slot may read
+  std::array<bool, kMaxSlots> slot_ablate{};
+  bool reuse = true, close_by_hash = false;
+
+  bool ReusesRoutedReply() const override { return reuse && !rebase; }
+  void SetAblate(bool value) override { slot_ablate[selected] = value; }
+  static uint32_t Mode(MoeRoute route, bool ablate) { return route.top_k + 64u * route.alpha_norm + 128u * ablate; }
+  static uint32_t Mode(const OpenRequest& r) {
+    const int k = r.phases.think_moe_top_k ? r.phases.think_moe_top_k : kTop;
+    return Mode({k, k != kTop && r.phases.think_moe_alpha_norm}, r.ablate);
+  }
+  int Intern(int parent, int token, uint32_t mode) {
+    const auto [it, fresh] = interned.try_emplace({parent, token, mode}, int(rows.size()));
+    if (fresh) rows.push_back({parent, token, mode, (rows[parent].hash ^ (mode * 1000003u + token)) * 16777619u});
+    return it->second;
+  }
+  void CheckMode(uint32_t mode) const { assert(mode == Mode({}, slot_ablate[selected]) || mode == own[selected]); }
+  // Leave ids empty to check only the route of every token that built this state.
+  void CheckState(std::span<const int> ids) const {
+    int node = int(banks[selected].state);
+    for (int i = banks[selected].end; i-- > 0; node = rows[node].parent) {
+      CheckMode(rows[node].mode);
+      if (!ids.empty()) assert(rows[node].token == ids[i]);
+    }
+    assert(node == 0);
+  }
+  void CheckKv() const {
+    int node = int(banks[selected].state);
+    for (int i = banks[selected].end; i-- > 0; node = rows[node].parent) {
+      const auto& pages = bound[selected];
+      assert(size_t(i / 64) < pages.size());
+      const int row = kv[pages[i / 64]][i % 64];
+      assert(row > 0 && rows[row].token == rows[node].token);
+      CheckMode(rows[row].mode);
+    }
+  }
+  // Call after Open. A miss leaves the state of the last request in the slot until prefill resets it.
+  void CheckOpened(const OpenRequest& r, int cached) {
+    own[selected] = Mode(r);
+    if (!cached) return;
+    assert(banks[selected].end == cached);
+    CheckState(std::span(r.ids).first(cached));
+    CheckKv();
+  }
+  uint32_t ConfigureKvPool(uint32_t pages, int n, bool live) override {
+    kv.resize(pages);
+    return RoutedModel::ConfigureKvPool(pages, n, live);
+  }
+  void BindSlotPages(int slot, std::span<const int32_t> pages) override { bound[slot].assign(pages.begin(), pages.end()); }
+  void CopyPageRows(int32_t dst, int, int32_t src, int, int count, bool) override {
+    std::copy_n(kv[src].begin(), count, kv[dst].begin());
+  }
+  void CopyOverflowToPage(int slot, int32_t dst, int count, bool) override {
+    assert(overflow[slot].size() == size_t(count));
+    for (const auto& [row, node] : overflow[slot]) kv[dst][row] = node;
+    overflow[slot].clear();
+  }
+  void ExtractKvPage(int32_t page, uint8_t* dst) override {
+    std::memset(dst, 0, crucible::kNemoPagePayloadBytes);
+    std::memcpy(dst, kv[page].data(), sizeof(kv[page]));
+  }
+  void RestoreKvPage(int32_t page, const uint8_t* src) override { std::memcpy(kv[page].data(), src, sizeof(kv[page])); }
+  void TransferPartialTail(int slot, int page, int count, uint8_t* host, bool restore, bool) override {
+    int* data = kv[bound[slot].at(page)].data();
+    if (restore) std::memcpy(data, host, count * sizeof(int));
+    else std::memcpy(host, data, count * sizeof(int));
+  }
+  void Readout() override {
+    auto& b = banks[selected];
+    const uint32_t hash = rows[b.state].hash;
+    const auto& scores = logits.emplace_back(Head(hash, b.end == close_at || (close_by_hash && hash % 11 == 0)));
+    b.greedy[0] = int(std::max_element(scores.begin(), scores.end()) - scores.begin());
+  }
+  void Target(std::span<const int> ids, int pos, int count) override {
+    auto& b = banks[selected];
+    assert(b.end == pos && count <= 1);
+    CheckState({});
+    CheckKv();
+    for (int token : ids) {
+      const int node = Intern(int(b.state), token, Mode(RouteAt(0), slot_ablate[selected]));
+      CheckMode(rows[node].mode);
+      const size_t page = b.end / 64;
+      if (page < bound[selected].size()) kv[bound[selected][page]][b.end % 64] = node;
+      else overflow[selected][b.end % 64] = node;
+      b.state = node;
+      ++b.end;
+    }
+    if (count) Readout();
+  }
+  void FinishTail(std::span<const int>, int, bool) override { assert(!rebase); }  // no-op, as on the GPU
+};
+
+static std::vector<int> ProvenTurn(NemoSession& session, ProvenanceModel& model, const OpenRequest& r, int* cached) {
+  *cached = session.Open(1, r).front().cached_tokens;
+  model.CheckOpened(r, *cached);
+  std::vector<int> reply;
+  for (auto events = session.PrefillBatch({1});; events = session.Step({1})) {
+    for (const auto& e : events) if (e.kind == CRUCIBLE_EVENT_TOKEN) reply.push_back(e.token);
+    if (!events.empty() && events.back().kind == CRUCIBLE_EVENT_DONE) break;
+  }
+  auto ids = r.ids;
+  ids.insert(ids.end(), reply.begin(), reply.end() - 1);
+  model.CheckState(ids);
+  session.PagePool()->CheckInvariants();
+  return reply;
+}
+
+static void AppendTurn(OpenRequest& r, const std::vector<int>& reply, int user, int first) {
+  r.ids.insert(r.ids.end(), reply.begin(), reply.end());
+  for (int i = 0; i < user; ++i) r.ids.push_back(first + i);
+}
+
+// Reuse the whole reply over several turns, whether the first prompt was cold or a native hit.
+static void CheckRoutedReplyTurns(int prompt, int reply_len, int warm, bool ablate, bool alpha, bool draft) {
+  ProvenanceModel model;
+  NemoPagedOptions opts;
+  opts.kv_pool_pages = 96;
+  NemoSession session(model, 2048, draft, 512, true, 2, {}, opts);
+  auto r = RoutedPrompt(prompt, 14);
+  r.ablate = ablate;
+  r.phases.think_moe_alpha_norm = alpha;
+  r.max_tokens = reply_len;
+  model.close_at = prompt + reply_len / 2;
+  int cached = -1;
+  if (warm) {
+    auto stock = r;
+    stock.phases = {};
+    stock.max_tokens = 1;
+    stock.ids.resize(warm);
+    ProvenTurn(session, model, stock, &cached);
+    assert(cached == 0);
+  }
+  auto reply = ProvenTurn(session, model, r, &cached);
+  assert(cached == warm);
+  for (int turn = 0; turn < 4; ++turn) {
+    const auto before = r;
+    const int committed = int(r.ids.size() + reply.size()) - 1;
+    AppendTurn(r, reply, 3 + 29 * turn, 1000 * (turn + 1));
+    // Only the matching route may see the reply. Everyone else stops at the shared native prompt.
+    auto probe = [&](auto change, int expect) {
+      auto other = r;
+      change(other);
+      other.max_tokens = 1;
+      other.cache_control = "auto";
+      const int got = session.Open(7, other).front().cached_tokens;
+      model.CheckOpened(other, got);
+      assert(got == expect);
+      session.Close(7);
+    };
+    probe([](auto& o) { o.phases = {}; }, prompt);
+    probe([](auto& o) { o.phases.think_moe_top_k = 12; }, prompt);
+    probe([](auto& o) { o.phases.think_moe_alpha_norm = !o.phases.think_moe_alpha_norm; }, prompt);
+    probe([](auto& o) { o.ablate = !o.ablate; }, 0);
+    probe([](auto& o) { o.tenant[0] = 9; }, 0);
+    probe([&](auto& o) { o.ids = before.ids; }, int(before.ids.size()));  // regenerate the last turn
+    model.close_at = int(r.ids.size()) + 5;
+    reply = ProvenTurn(session, model, r, &cached);
+    assert(cached == committed);
+  }
+  assert(session.OffGridCheckpointCountForTest() <= 5);  // Superseded turns do not accumulate.
+}
+
+static void CheckRoutedReplyGates() {
+  enum Gate { Reuse, Rebase, Exact, NoResume, Bypass, Refresh, LegacyReplay };
+  for (Gate gate : {Reuse, Rebase, Exact, NoResume, Bypass, Refresh, LegacyReplay}) {
+    struct Quiet : ProvenanceModel {
+      void SavePrompt() override {}
+      void FinishTail(std::span<const int>, int, bool) override { assert(false && "routed tail replay"); }
+    } model;
+    model.rebase = gate == Rebase;
+    model.reuse = gate != Exact;
+    NemoSession session(model, 2048, false, 256, gate != NoResume);
+    auto r = RoutedPrompt(100, 14);
+    r.max_tokens = 90;
+    if (gate == Bypass) r.cache_control = "bypass";
+    if (gate == Refresh) r.cache_control = "refresh";
+    if (gate == LegacyReplay) {
+      r.phases.in_thinking = false;
+      r.phases.think_moe_end = 80;  // No start: the caller asked for routed rows from token zero.
+    }
+    int cached = -1;
+    const auto reply = ProvenTurn(session, model, r, &cached);
+    assert(cached == 0);
+    AppendTurn(r, reply, 5, 1000);
+    r.cache_control = "auto";
+    r.phases.in_thinking = true;
+    r.phases.think_moe_end = -1;
+    ProvenTurn(session, model, r, &cached);
+    const int expect = gate == Reuse || gate == Refresh ? 189 : gate == Bypass || gate == LegacyReplay ? 0 : 100;
+    assert(cached == expect);
+  }
+}
+
+// A pause in a turn that started from a routed reply must resume from that prompt and replay the same tokens.
+static void CheckRoutedReplyPause(int close_after) {
+  std::vector<int> expected;
+  for (bool pause : {false, true}) {
+    ProvenanceModel model;
+    NemoPagedOptions opts;
+    opts.kv_pool_pages = pause ? 8 : 64;
+    NemoSession session(model, 1024, false, 320, true, 2, {}, opts);
+    auto r = RoutedPrompt(65, 14);
+    r.max_tokens = 100;
+    int cached = -1;
+    AppendTurn(r, ProvenTurn(session, model, r, &cached), 20, 1000);
+    const int prompt = int(r.ids.size());
+    model.close_at = prompt + close_after;
+    r.max_tokens = 200;
+    std::vector<int> all;
+    if (pause) {
+      auto holder = RoutedPrompt(192, 16);
+      holder.ids[0] = 9;
+      session.Open(2, holder);
+      assert(session.Open(1, r).front().cached_tokens == 164);
+      model.CheckOpened(r, 164);
+      for (auto events = session.PrefillBatch({1});; events = session.Step({1})) {
+        all.push_back(events.front().token);
+        if (events.back().kind == kEventPaused) break;
+        assert(events.back().kind == CRUCIBLE_EVENT_TOKEN);
+      }
+      session.Close(2);
+      r.ids.insert(r.ids.end(), all.begin(), all.end());
+      r.max_tokens -= int(all.size());
+      r.phases.think_moe_start = prompt;
+      if (model.close_at < int(r.ids.size())) {
+        r.phases.in_thinking = false;
+        r.phases.think_moe_end = model.close_at;
+      }
+    }
+    const auto tail = ProvenTurn(session, model, r, &cached);
+    assert(cached == (pause ? prompt : 164));
+    all.insert(all.end(), tail.begin(), tail.end());
+    if (!pause) expected = all;
+    assert(all == expected);
+    // The replayed reply backs the next turn too.
+    r.ids.insert(r.ids.end(), tail.begin(), tail.end());
+    r.ids.push_back(2000);
+    r.phases = RoutedPrompt(1, 14).phases;
+    r.max_tokens = 1;
+    ProvenTurn(session, model, r, &cached);
+    assert(cached == prompt + 199);
+  }
+}
+
+static void CheckRoutedReplySpill() {
+  namespace fs = std::filesystem;
+  const auto dir = fs::temp_directory_path() / ("nemo-routed-reply-" + std::to_string(::getpid()));
+  NemoPagedOptions opts;
+  opts.kv_pool_pages = 48;
+  opts.state_dir = dir.string();
+  ProvenanceModel model;  // The trie outlives the first session, like the weights of a restarted server.
+  auto r = RoutedPrompt(100, 14);
+  r.max_tokens = 700;
+  int cached = -1;
+  auto stock = [&] {
+    auto native = r;
+    native.phases = {};
+    return native;
+  };
+  // Look up only. A prefill would publish these tokens under the native route.
+  auto probe = [&](NemoSession& session, const OpenRequest& request, int expect) {
+    const int got = session.Open(7, request).front().cached_tokens;
+    model.CheckOpened(request, got);
+    assert(got == expect);
+    session.Close(7);
+  };
+  {
+    NemoSession session(model, 2048, true, 320, true, 1, {}, opts);
+    session.SetNvmeTempOverrideForTest(40);
+    AppendTurn(r, ProvenTurn(session, model, r, &cached), 9, 1000);
+    while (session.PagePool()->Counts().cold_cached_pages) {
+      session.SpillColdPages(8);
+      session.FlushSpills();
+    }
+    session.TickMaintenance();
+    // The state of the reply stays in RAM. Its pages come back from both tenants on disk.
+    r.max_tokens = 1;
+    ProvenTurn(session, model, r, &cached);
+    assert(cached == 799 && session.SpillStore()->PagesReloadedTotal() == 12);
+    probe(session, stock(), 100);
+    while (session.PagePool()->Counts().cold_cached_pages) {
+      session.SpillColdPages(8);
+      session.FlushSpills();
+    }
+  }
+  model.slots = 0;
+  NemoSession restart(model, 2048, true, 320, true, 1, {}, opts);
+  restart.SetNvmeTempOverrideForTest(40);
+  auto other = r;
+  other.phases.think_moe_top_k = 12;
+  probe(restart, other, 64);  // The off-grid prompt state was only in RAM.
+  probe(restart, stock(), 64);
+  ProvenTurn(restart, model, r, &cached);
+  assert(cached == 512);  // The periodic reply checkpoint, as on the native route.
+  restart.PagePool()->CheckInvariants();
+  fs::remove_all(dir);
+}
+
+// Mix routes, ablation, tenants, chunked decode, LIFO pauses, evictions and cache policies in random order.
+// ProvenanceModel fails on the first token that any request reads from a route other than its own.
+static void CheckRandomRoutedReplies(uint32_t seed, bool spill, int events) {
+  namespace fs = std::filesystem;
+  std::mt19937 rng(seed);
+  const auto dir = fs::temp_directory_path() / ("nemo-routed-fuzz-" + std::to_string(::getpid()));
+  int reused = 0, pauses = 0, turns = 0, refused = 0;
+  {
+    ProvenanceModel model;
+    model.close_by_hash = true;
+    NemoPagedOptions opts;
+    opts.kv_pool_pages = 15;
+    if (spill) opts.state_dir = dir.string();
+    NemoSession session(model, 1024, true, 384, true, 3, {}, opts);
+    session.SetNvmeTempOverrideForTest(40);
+    struct Chat {
+      OpenRequest r;
+      size_t prompt = 0;     // where the current reply starts
+      size_t committed = 0;  // tokens of a finished routed reply that a follow-up may reuse
+      size_t native = 0;     // the longest native prompt that this chat could share
+      int slot = -1;
+      bool open = false, started = false, paused = false;
+    };
+    std::array<Chat, 7> chats;
+    auto reset = [&](Chat& c) {
+      constexpr std::array widths{kTop, 14, 14, 12};
+      c = {};
+      c.r = RoutedPrompt(60 + rng() % 80, widths[rng() % widths.size()]);
+      c.r.ids[40] += rng() % 2;
+      c.r.phases.think_moe_alpha_norm = c.r.phases.think_moe_top_k == 14 && rng() % 4 == 0;
+      c.r.ablate = rng() % 4 == 0;
+      c.r.tenant[0] = rng() % 5 == 0;
+    };
+    auto consume = [&](const Events& out) {
+      for (const auto& e : out) {
+        auto& c = chats.at(e.request_id - 1);
+        if (e.kind == CRUCIBLE_EVENT_TOKEN) {
+          c.r.ids.push_back(e.token);
+          --c.r.max_tokens;
+          c.started = true;
+          if (c.r.phases.in_thinking && e.token == kThinkEnd) {
+            c.r.phases.in_thinking = false;
+            if (c.r.phases.think_moe_top_k != kTop) c.r.phases.think_moe_end = int(c.r.ids.size()) - 1;
+          }
+        } else {
+          c.open = c.started = false;
+          c.paused = e.kind == kEventPaused;
+          pauses += c.paused;
+          if (!c.paused) c.committed = c.r.ids.size() - 1;
+        }
+      }
+    };
+    for (auto& c : chats) reset(c);
+    for (int event = 0; event < events; ++event) {
+      const size_t index = rng() % chats.size();
+      auto& c = chats[index];
+      const uint64_t id = index + 1;
+      const int action = rng() % 16;
+      if (action == 0) {
+        session.SpillColdPages(1 + rng() % 12);
+      } else if (action == 1) {
+        session.TickMaintenance();
+        if (spill && rng() % 2) session.SpillStore()->Flush();
+      } else if (action == 2 && c.open) {
+        session.Close(id);
+        reset(c);
+      } else if (!c.open) {
+        if (!c.paused) {
+          if (c.r.ids.size() > 420) reset(c);
+          const int user = 1 + rng() % 30;
+          for (int i = 0; i < user; ++i) c.r.ids.push_back(3000 + rng() % 3);
+          const bool alpha = c.r.phases.think_moe_alpha_norm;
+          c.r.phases = RoutedPrompt(1, c.r.phases.think_moe_top_k).phases;
+          c.r.phases.think_moe_alpha_norm = alpha;
+          c.prompt = c.r.ids.size();
+          if (rng() % 2) c.r.phases.think_moe_start = c.prompt;
+          c.r.max_tokens = 1 + rng() % 130;
+          c.r.cache_control = rng() % 8 ? "auto" : rng() % 2 ? "refresh" : "bypass";
+          c.r.shared_prefix_tokens = rng() % 3 ? 0 : 50;
+        } else {
+          c.r.phases.think_moe_start = c.r.phases.think_moe_top_k == kTop ? -1 : int(c.prompt);
+        }
+        try {
+          const int cached = session.Open(id, c.r).front().cached_tokens;
+          model.CheckOpened(c.r, cached);
+          c.open = true;
+          ++turns;
+          if (c.r.phases.think_moe_top_k != kTop) {
+            assert(size_t(cached) <= c.prompt);
+            reused += c.committed && size_t(cached) == c.committed;
+          }
+          c.paused = false;
+        } catch (const Failure& e) {
+          ++refused;  // No free slot or no free page. Another chat must finish first.
+        }
+      } else if (!c.started) {
+        consume(session.PrefillBatch({id}));
+      } else {
+        std::vector<uint64_t> batch;
+        for (size_t i = 0; i < chats.size(); ++i) if (chats[i].open && chats[i].started) batch.push_back(i + 1);
+        for (int step = rng() % 40; step >= 0 && !batch.empty(); --step) {
+          consume(session.Step(batch));
+          std::erase_if(batch, [&](uint64_t i) { return !chats[i - 1].open; });
+        }
+      }
+      session.PagePool()->CheckInvariants();
+      assert(session.GdpLruSizeForTest() == session.GdpCheckpointCountForTest());
+      assert(session.HostCheckpointBytesForTest() <= size_t(384) << 20);
+    }
+    for (size_t i = 0; i < chats.size(); ++i) if (chats[i].open) session.Close(i + 1);
+    assert(session.PagePool()->Counts().active_unique_pages == 0);
+  }
+  std::fprintf(stderr, "routed reply fuzz: spill=%d turns=%d reply hits=%d pauses=%d refused=%d\n",
+               spill, turns, reused, pauses, refused);
+  assert(reused > turns / 20 && pauses > 5);
+  if (spill) fs::remove_all(dir);
+}
+
+static void CheckRoutedReplies() {
+  for (int prompt : {40, 65, 128, 150})
+    for (int warm : {0, 30, 64, 70})
+      if (warm <= prompt) CheckRoutedReplyTurns(prompt, 90, warm, false, false, true);
+  CheckRoutedReplyTurns(65, 10, 0, false, false, false);  // The reply ends in the page of the prompt.
+  CheckRoutedReplyTurns(100, 92, 64, false, true, false);
+  CheckRoutedReplyTurns(100, 93, 0, true, false, true);   // The committed reply ends on a page boundary.
+  CheckRoutedReplyGates();
+  CheckRoutedReplyPause(7);
+  CheckRoutedReplyPause(500);
+  CheckRoutedReplySpill();
+  for (uint32_t seed : {1u, 2u, 3u}) CheckRandomRoutedReplies(seed, false, 4000);
+  CheckRandomRoutedReplies(4, true, 1200);
+}
+
 int main(int argc,char** argv) {
   if (argc==2 && std::string_view(argv[1])=="--lookup-stats") {
     CheckLookupDispatch();
     return 0;
   }
+  CheckRoutedReplies();
   for (bool paged : {false, true}) {
     RoutedModel model;
     model.paged = paged;

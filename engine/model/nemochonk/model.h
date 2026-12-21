@@ -165,6 +165,9 @@ class Model {
   }
   // Backends with different decode arithmetic rebase only the new tail before reuse.
   virtual bool NeedsRebase() const { return false; }
+  // True when committed decode state of a routed reply may back the next turn of the same route.
+  // A cold prompt always runs native experts, so this reuse is a numerics choice, not a parity one.
+  virtual bool ReusesRoutedReply() const { return false; }
   virtual void SavePrompt() {}
   virtual void FinishTail(std::span<const int>, int, bool) {}
   virtual void Save() = 0;

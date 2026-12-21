@@ -244,6 +244,36 @@ the prompt bank in unused workspace, multiple slots allocate separate 32 MiB pro
 rebased reply tokens at release, and the next turn processes any longer tail as ordinary prefill.
 Exact mode (`CRUCIBLE_EXACT=1`) ignores `CRUCIBLE_NEMO_REUSE_REPLY` and reuses exact decode state directly with
 bitwise parity to cold prefill.
+### Routed replies (`-prime`, `think_moe_top_k` other than 10)
+
+A routed request computes its prompt with 10 experts and its thinking with more, so its reply state is not native state.
+In paged mode the backend keeps both kinds in one page chain, split at one block:
+
+| Blocks | Tenant | Readers |
+| --- | --- | --- |
+| Before `first_block = floor(native prompt rows / 64)` | Native | Every request |
+| From `first_block` | Hash of native tenant, `top_k` and `alpha_norm` | Requests with the same route |
+
+The routed blocks chain from the native parent page, so the prompt pages are shared and not copied. The tenant is part of
+the page key and of each off-grid GDP checkpoint. A native lookup never names a routed tenant, in memory or in `--state-dir`.
+
+1. **First routed turn, cold or after a native hit.** The prompt pages and the prompt checkpoint stay native.
+   The reply pages and the reply checkpoint get the routed tenant when the request ends.
+2. **Next turn on the same route.** The lookup compares the native chain with each routed chain that leaves it.
+   The longest match wins, and a tie goes to the native chain. After a routed match, all later rows of the sequence,
+   the new user text included, stay in the routed tenant with the same `first_block`.
+3. **Next turn on another route or with 10 experts.** The lookup stops at the native prompt.
+4. **LIFO pause.** The pause keeps only native prompt state. The resume replays the reply with its route
+   and then publishes it when the request ends.
+5. **Periodic checkpoints.** With `--state-dir`, a routed reply also gets the 512-token checkpoints.
+
+A cold prompt reads old replies with 10 experts, and a routed hit keeps the state that the reply was generated with.
+So the two next turns differ in numerics by design. `CRUCIBLE_EXACT=1`, `CRUCIBLE_NEMO_REUSE_REPLY=0` and the non-paged
+legacy cache reuse only the native prompt of a routed request, and they read the old reply again.
+Run `build/bin/nemochonk_unified_kv_gpu CHECKPOINT --routed-reply` to measure a routed hit against a second read at 35K tokens.
+
+### Checks
+
 Run `build/bin/nemochonk_cache_gpu CHECKPOINT` to verify cache continuity and exact-mode parity, and run
 `build/bin/nemochonk_unified_kv_gpu CHECKPOINT --reply-reuse` to check full and partial reply checkpoints past 512 rows.
 
