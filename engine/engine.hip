@@ -3072,7 +3072,7 @@ class Engine {
     const size_t need = crucible::HeadScreenTotalBytes(m_.head.I, m_.head.O);
     size_t dev_free = 0, dev_total = 0;
     HIP_OK(hipMemGetInfo(&dev_free, &dev_total));
-    const auto host_avail = crucible::AvailableHostMemory();
+    const auto host_avail = crucible::AvailableHostMemoryForStart();
     const size_t host_free = host_avail.value_or(dev_free);
     if (!crucible::HeadScreenFitsMemory(dev_free, host_free, need)) {
       std::fprintf(stderr, "head screen: auto-disabled (need %.1f MB + headroom, avail %.1f MB)\n",

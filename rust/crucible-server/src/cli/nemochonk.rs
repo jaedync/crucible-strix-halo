@@ -282,6 +282,8 @@ impl Admission<'_> {
 
 /// Mirror HostMemoryFromMeminfo in engine/runtime/batch_admission.h. Linux includes free CMA
 /// pages in MemAvailable, but pinned host and GPU allocations cannot use these pages.
+/// This is the start-time reader: it adds the credit of the GPU page pool (`uma_fit::gpu_reclaim_credit_kb`), never above
+/// MemTotal. A bad GPUReclaim line gives no credit.
 pub fn host_from_meminfo(text: &str) -> Result<HostMemory, String> {
     let (mut total, mut available, mut cma) = (None, None, None);
     for line in text.lines() {
@@ -298,7 +300,10 @@ pub fn host_from_meminfo(text: &str) -> Result<HostMemory, String> {
         }
         *field = kb;
     }
-    let free = available.ok_or("NemoChonk: missing MemAvailable")?.saturating_sub(cma.unwrap_or(0));
+    let credit = super::uma_fit::gpu_reclaim_credit_kb(text);
+    let base = available.ok_or("NemoChonk: missing MemAvailable")?.saturating_sub(cma.unwrap_or(0));
+    // The sum never exceeds MemTotal, and a credit never lowers a base that is above it.
+    let free = if credit == 0 { base } else { base.saturating_add(credit).min(total.unwrap_or(u64::MAX).max(base)) };
     Ok(HostMemory {
         mem_total_kb: total,
         mem_available_kb: Some(free),

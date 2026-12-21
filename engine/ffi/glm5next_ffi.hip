@@ -603,7 +603,7 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
     const uint64_t reserve_bytes = uint64_t(std::max(1024, settings.host_reserve_mib)) << 20;
     const uint64_t fixed_est = uint64_t(slots) * geom.fixed_slot_bytes +
                                uint64_t(slots) * geom.page_payload_bytes + geom.page_payload_bytes;
-    const uint64_t avail_now = AvailableHostMemory().value_or(0);
+    const uint64_t avail_now = AvailableHostMemoryForStart().value_or(0);
     const uint64_t headroom = (avail_now > reserve_bytes + fixed_est) ? (avail_now - reserve_bytes - fixed_est) : 0u;
     const uint32_t fit_segs = static_cast<uint32_t>(
         std::min<uint64_t>(crucible::glm5next::kGlm5NextKvMaxSegments, headroom / seg_bytes));
@@ -2381,7 +2381,7 @@ class Glm5NextGpuEngine final : public EngineBackend {
         if ((mtp_enabled_ || screen) && !NumericsExact()) {
           using Mode = crucible::glm5next::Glm5NextHeadMode;
           if (screen) device_weights_->head_mode = forced ? Mode::kOn : Mode::kAuto;
-          crucible::glm5next::RunGlm5NextInitDraftHeadQ2Tu(*device_weights_, AvailableHostMemory().value_or(0), nullptr);
+          crucible::glm5next::RunGlm5NextInitDraftHeadQ2Tu(*device_weights_, AvailableHostMemoryForStart().value_or(0), nullptr);
           if (!device_weights_->draft_head_q2_vocab) device_weights_->head_mode = Mode::kOff;
         }
       } catch (const Failure&) {

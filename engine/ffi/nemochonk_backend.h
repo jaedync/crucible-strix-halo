@@ -2120,7 +2120,7 @@ template<class Network> class NemoEngine final : public ffi::EngineBackend {
     const auto need = AdditionalReservation(context_,cfg.slots,cfg.slot_resume && network_.NeedsRebase(),0);
     size_t available=0, total=0;
     HIP_OK(hipMemGetInfo(&available,&total));
-    const uint64_t host_avail = AvailableHostMemory().value_or(0);
+    const uint64_t host_avail = AvailableHostMemoryForStart().value_or(0);
     if (!FitsSession(need,cfg.cache_mib,host_avail,available,reserve_mib_))
       throw ffi::Failure(CRUCIBLE_E_REFUSED,"NemoChonk needs more free memory for these slots and cache");
     if (paged_opts.kv_pool_pages == 0 && paged_opts.kv_pages_per_segment == 0) {
@@ -2174,7 +2174,7 @@ template<class Network> class NemoEngine final : public ffi::EngineBackend {
   static int AdmitContext(int context, [[maybe_unused]] int reserve_mib, [[maybe_unused]] bool vision) {
 #ifdef __HIPCC__
     // Check the process claim first. A duplicate load must report BUSY even if memory is low.
-    if (!FitsNano(Reservation(context, NumericsExact(), vision),AvailableHostMemory().value_or(0),reserve_mib))
+    if (!FitsNano(Reservation(context, NumericsExact(), vision),AvailableHostMemoryForStart().value_or(0),reserve_mib))
       throw ffi::Failure(CRUCIBLE_E_REFUSED,"NemoChonk needs more free host memory for this context");
 #endif
     return context;

@@ -12,6 +12,7 @@
 #include <limits>
 #include <string>
 #include <tuple>
+#include <unistd.h>
 
 using namespace crucible;
 
@@ -309,6 +310,128 @@ void CheckHostMemoryCma() {
   assert(free_bytes && Fit(full, *free_bytes, cache, 4, 262144).step != FitStep::kRequested);
   const auto no_cma = HostMemoryFromMeminfo(Meminfo(exact / 1024 + 1, 0));
   assert(no_cma && Fit(full, *no_cma, cache, 4, 262144).step == FitStep::kRequested);  // the test machine: as before
+}
+
+// Kernels 7.x list the amdgpu TTM page pool of freed GPU buffers as GPUReclaim. A start fit credits it (bounded by the memory
+// that no other meminfo line accounts for, and by MemTotal); the run-time guards read HostMemoryFromMeminfo, which does not.
+void CheckStartHostMemoryGpuReclaim() {
+  // Meminfo(): MemTotal 131156752 kB, MemFree 11017780 kB, Cached 1948760 kB; the rest is 118,190,212 kB (112.7 GiB).
+  const std::string base = Meminfo(41943040, std::nullopt);  // MemAvailable 40 GiB
+  const std::string pool = base + "GPUActive: 1024 kB\nGPUReclaim: 31457280 kB\n";
+  assert(HostMemoryFromMeminfo(pool) == 41943040ull * 1024);  // the run-time guards do not credit the pool
+  assert(StartHostMemoryFromMeminfo(base) == 41943040ull * 1024);
+  assert(StartHostMemoryFromMeminfo(pool) == (41943040ull + 31457280) * 1024);
+  assert(StartHostMemoryFromMeminfo(base + "GPUReclaim: 0 kB\n") == 41943040ull * 1024);  // a running GPU program
+  assert(StartHostMemoryFromMeminfo(Meminfo(41943040, 9437184) + "GPUReclaim: 31457280 kB\n") ==
+         (41943040ull - 9437184 + 31457280) * 1024);  // CMA still comes off
+  assert(StartHostMemoryFromMeminfo(base + "GPUReclaim: 104857600 kB\n") == 131156752ull * 1024);  // never above MemTotal
+  // A counter above MemTotal (seen: 296,884,436 kB on a 123 GiB host) is cut to the memory that no line accounts for.
+  const std::string seen =
+      "MemTotal: 129451432 kB\nMemFree: 60215928 kB\nMemAvailable: 61401508 kB\nBuffers: 0 kB\nCached: 7615768 kB\n"
+      "AnonPages: 99784 kB\nGPUActive: 0 kB\nGPUReclaim: 296884436 kB\n";
+  assert(StartHostMemoryFromMeminfo(seen) == (61401508ull + 129451432 - 60215928 - 7615768 - 99784) * 1024);
+  // No credit when a line that the rest needs is missing or bad; a bad GPUReclaim line gives no number.
+  assert(StartHostMemoryFromMeminfo("MemTotal: 134217728 kB\nMemAvailable: 41943040 kB\nGPUReclaim: 31457280 kB\n") ==
+         41943040ull * 1024);
+  assert(StartHostMemoryFromMeminfo(base + "Slab: x kB\nGPUReclaim: 31457280 kB\n") == 41943040ull * 1024);
+  // A malformed or duplicate GPUReclaim line gives no credit (the same as in Rust), and no number is lost.
+  const uint64_t none = 41943040ull * 1024;
+  for (const char* bad : {"x kB", "9 KiB", "9 kB x", "-0 kB", "-18446744073600000000 kB", "+9 kB", "18446744073709551615 kB", ""})
+    assert(StartHostMemoryFromMeminfo(base + "GPUReclaim: " + bad + "\n") == none);
+  assert(StartHostMemoryFromMeminfo(base + "GPUReclaim: 31457280 kB\nGPUReclaim: 31457280 kB\n") == none);
+  assert(StartHostMemoryFromMeminfo(base + "GPUReclaim:extra 31457280 kB\n") == none);   // prefix spoofing
+  assert(StartHostMemoryFromMeminfo(base + "GPUReclaim:pages 0\n") == none);
+  // Without MemAvailable there is no base, so the pool credit has nothing to add to (the DeepSeek head screen reads the same).
+  assert(!MemAvailableLessCmaFromMeminfo("MemTotal: 134217728 kB\nGPUReclaim: 31457280 kB\n"));
+  assert(!StartHostMemoryFromMeminfo("MemTotal: 134217728 kB\nMemFree: 1 kB\nCached: 1 kB\nGPUReclaim: 31457280 kB\n"));
+  assert(!MemAvailableLessCmaFromMeminfo("MemAvailable:extra 5 kB\n"));  // exact key
+  assert(!MemAvailableLessCmaFromMeminfo("MemAvailable: -0 kB\n"));      // digits only
+  assert(MemAvailableLessCmaFromMeminfo("MemAvailable: 4 kB\nCmaFree: 1 kB\n") == 3 * 1024);
+  // A rest line twice, MemTotal twice, a bad rest line: no credit.
+  for (const char* dup : {"Slab: 1 kB\nSlab: 1 kB\n", "MemTotal: 131156752 kB\n", "Slab: x kB\n", "Zswap: 9 KiB\n"})
+    assert(StartHostMemoryFromMeminfo(base + dup + "GPUReclaim: 31457280 kB\n") == none);
+  // The sum of rest lines saturates and does not wrap to 0 (it would credit all of MemTotal).
+  const std::string wrap = "MemTotal: 131156752 kB\nMemFree: 0 kB\nMemAvailable: 41943040 kB\nCached: 9007199254740992 kB\n"
+                           "VmallocUsed: 9007199254740992 kB\nGPUReclaim: 31457280 kB\n";
+  assert(StartHostMemoryFromMeminfo(wrap) == none);
+  assert(GpuReclaimCreditFromMeminfo(wrap) == 0);
+  // Zswap and balloon memory come off the rest.
+  assert(StartHostMemoryFromMeminfo(base + "Zswap: 8388608 kB\nBalloon: 8388608 kB\nGPUReclaim: 99999999 kB\n") ==
+         std::min<uint64_t>(none + (131156752ull - 11017780 - 1948760 - 16777216) * 1024, 131156752ull * 1024));
+  // MemAvailable above MemTotal with CmaFree: the sum is cut to MemTotal, or stays at the base if that is larger.
+  const std::string above = "MemTotal: 100663296 kB\nMemFree: 1 kB\nCached: 1 kB\nMemAvailable: 104857600 kB\n"
+                            "CmaFree: 2097152 kB\nGPUReclaim: 41943040 kB\n";
+  assert(StartHostMemoryFromMeminfo(above) == 98ull * 1024 * 1024 * 1024);
+  // The start fit: the default layout needs more than MemAvailable alone shows, and fits with the pool credited.
+  const Pack full;
+  const uint64_t cache = 9700 * MiB;
+  const uint64_t exact = kAdmissionReserve + full.Charge(4, 262144).new_states_bytes + cache;
+  const auto without = StartHostMemoryFromMeminfo(Meminfo(exact / 1024 / 2, std::nullopt));
+  const auto with = StartHostMemoryFromMeminfo(Meminfo(exact / 1024 / 2, std::nullopt) + "GPUReclaim: " +
+                                               std::to_string(exact / 1024 / 2 + 1024) + " kB\n");
+  assert(without && Fit(full, *without, cache, 4, 262144).step != FitStep::kRequested);
+  assert(with && Fit(full, *with, cache, 4, 262144).step == FitStep::kRequested);
+
+  // DRM cap (parity with Rust uma_fit::cap_host / gpu_room): drifted GPUReclaim cannot exceed free GTT+VRAM.
+  namespace fs = std::filesystem;
+  const fs::path drm = fs::temp_directory_path() / ("crucible-drm-cap-test-" + std::to_string(getpid()));
+  fs::remove_all(drm);
+  auto write_file = [](const fs::path& p, const std::string& content) {
+    fs::create_directories(p.parent_path());
+    std::ofstream out(p);
+    out << content;
+  };
+  assert(!ProbeDrmRoomBytes(drm).has_value());  // missing root -> uncapped
+  // Drifted kernel 7.x GPUReclaim on a 123 GiB host where loaded weights hold 88 GiB of a 96 GiB GTT + 512 MiB VRAM.
+  const uint64_t gtt_total = 96ull << 30;
+  const uint64_t gtt_used = 88ull << 30;
+  const uint64_t vram_total = 512ull << 20;
+  write_file(drm / "card0/device/mem_info_gtt_total", std::to_string(gtt_total) + "\n");
+  write_file(drm / "card0/device/mem_info_gtt_used", std::to_string(gtt_used) + "\n");
+  write_file(drm / "card0/device/mem_info_vram_total", std::to_string(vram_total) + "\n");
+  write_file(drm / "card0/device/mem_info_vram_used", "0\n");
+  // Connectors must be ignored even if they had larger numbers.
+  write_file(drm / "card0-DP-1/device/mem_info_gtt_total", std::to_string(512ull << 30) + "\n");
+  write_file(drm / "card0-DP-1/device/mem_info_gtt_used", "0\n");
+  const auto room = ProbeDrmRoomBytes(drm);
+  assert(room && *room == (8ull << 30) + vram_total);
+  const std::string drifted =
+      "MemTotal: 129451432 kB\nMemFree: 1048576 kB\nMemAvailable: 1048576 kB\nCached: 0 kB\n"
+      "GPUActive: 0 kB\nGPUReclaim: 126877696 kB\n";
+  const uint64_t expected_drifted = (1048576ull + 126877696ull) * 1024;
+  assert(StartHostMemoryFromMeminfo(drifted) == expected_drifted);
+  assert(StartHostMemoryFromMeminfoCapped(drifted, room) == *room);
+  assert(StartHostMemoryFromMeminfoCapped(drifted, std::nullopt) == expected_drifted);
+  // Missing vram_used must NOT count vram_total as free.
+  fs::remove(drm / "card0/device/mem_info_vram_used");
+  assert(ProbeDrmRoomBytes(drm) == (8ull << 30));
+  // Missing gtt_used fails GTT closed to 0 free, while readable VRAM counters still contribute VRAM headroom.
+  write_file(drm / "card0/device/mem_info_vram_used", std::to_string(128ull << 20) + "\n");
+  fs::remove(drm / "card0/device/mem_info_gtt_used");
+  assert(ProbeDrmRoomBytes(drm) == vram_total - (128ull << 20));
+  fs::remove(drm / "card0/device/mem_info_vram_used");
+  assert(ProbeDrmRoomBytes(drm) == 0u);
+  // Zero gtt_total and malformed counter text are ignored.
+  write_file(drm / "card2/device/mem_info_gtt_total", "0\n");
+  write_file(drm / "card3/device/mem_info_gtt_total", "unknown\n");
+  write_file(drm / "card4/device/mem_info_gtt_total", "1 2\n");
+  // Multi-digit card10 with larger GTT beats smaller card0.
+  write_file(drm / "card0/device/mem_info_gtt_used", "0\n");
+  write_file(drm / "card10/device/mem_info_gtt_total", std::to_string(112ull << 30) + "\n");
+  write_file(drm / "card10/device/mem_info_gtt_used", std::to_string(100ull << 30) + "\n");
+  assert(ProbeDrmRoomBytes(drm) == (12ull << 30));
+  // 64-bit carry/borrow overflow safety: used > total clamps to 0, and gtt_total + vram_total > UINT64_MAX never wraps.
+  write_file(drm / "card10/device/mem_info_gtt_used", std::to_string(120ull << 30) + "\n");
+  assert(ProbeDrmRoomBytes(drm) == 0u);
+  write_file(drm / "card10/device/mem_info_gtt_total", std::to_string(UINT64_MAX) + "\n");
+  write_file(drm / "card10/device/mem_info_gtt_used", "0\n");
+  write_file(drm / "card10/device/mem_info_vram_total", "100\n");
+  write_file(drm / "card10/device/mem_info_vram_used", "50\n");
+  assert(ProbeDrmRoomBytes(drm) == UINT64_MAX);
+  write_file(drm / "card10/device/mem_info_gtt_used", "100\n");
+  write_file(drm / "card10/device/mem_info_vram_used", "10\n");
+  assert(ProbeDrmRoomBytes(drm) == UINT64_MAX - 10);
+  fs::remove_all(drm);
 }
 
 void CheckFitStreams() {
@@ -636,7 +759,7 @@ int main() {
   for (void (*check)() : {CheckFormat, CheckPredicate, CheckReserveChangesTheCheck, CheckReserveFlag, CheckReserveParts,
                           CheckMtpStepFollowsReserve, CheckMtpRefusalText,
                           CheckFitRequested, CheckFitCache, CheckFitStreams, CheckFitContext, CheckFitRefused,
-                          CheckFitOrder, CheckFitMargin, CheckFitRefusalNote, CheckHostMemoryCma}) {
+                          CheckFitOrder, CheckFitMargin, CheckFitRefusalNote, CheckHostMemoryCma, CheckStartHostMemoryGpuReclaim}) {
     assert(AdmissionReserveBytes() == kAdmissionReserve);
     check();
     assert(AdmissionReserveBytes() == kAdmissionReserve);

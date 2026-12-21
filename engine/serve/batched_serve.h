@@ -2853,7 +2853,7 @@ class BatchedServeLoop {
     const uint64_t page_bytes =
         crucible::QsaPagedPagePayloadBytes(kQsaTrunkLayers, engine.QsaKvLayout(), engine.QsaPoolBf16());
     const uint64_t seg_bytes = uint64_t(crucible::kQsaPagesPerSegment) * page_bytes;
-    const uint64_t host_avail = crucible::AvailableHostMemory().value_or(0);
+    const uint64_t host_avail = crucible::AvailableHostMemoryForStart().value_or(0);
     const uint64_t pd_reserve_bytes =
         !pd.role.empty()
             ? uint64_t(crucible::pd::Reserve::For(engine.ActiveSequence(), cache_budget, pd.role == "recv", pd).bytes)
