@@ -478,7 +478,7 @@ impl<'s> Handler<'s> {
         let capabilities = dict! {
             "phase_sampling" => service.backend.output_sampling_ready(),
             "think_moe_top_k" => service.sampling_limits.think_moe_top_k_max > 0,
-            "ablate" => ablate, "loop" => looping, "canon" => canon, "vision" => service.opt.vision.is_some(),
+            "ablate" => ablate, "loop" => looping, "prime" => canon, "canon" => canon, "vision" => service.opt.vision.is_some(),
         };
         let mut data = Vec::new();
         for mode in crate::modifiers::Modifiers::advertised(canon, looping, ablate) {

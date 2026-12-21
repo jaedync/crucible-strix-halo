@@ -60,7 +60,7 @@ pub const CATALOG: &[CatalogEntry] = &[
         ram_tier: "96 to 128 GB",
         disk_gb: 31,
         license: "Apache-2.0",
-        modifiers: &["-canon", "MTP-7", "vision"],
+        modifiers: &["-prime", "MTP-7", "vision"],
         default_pick: true,
     },
     CatalogEntry {
@@ -74,7 +74,7 @@ pub const CATALOG: &[CatalogEntry] = &[
         ram_tier: "96 to 128 GB",
         disk_gb: 39,
         license: "Apache-2.0",
-        modifiers: &["-canon", "MTP-7", "vision"],
+        modifiers: &["-prime", "MTP-7", "vision"],
         default_pick: false,
     },
     CatalogEntry {
@@ -88,7 +88,7 @@ pub const CATALOG: &[CatalogEntry] = &[
         ram_tier: "96 to 128 GB",
         disk_gb: 46,
         license: "Apache-2.0",
-        modifiers: &["-canon", "MTP-7", "vision"],
+        modifiers: &["-prime", "MTP-7", "vision"],
         default_pick: false,
     },
     CatalogEntry {
@@ -102,7 +102,7 @@ pub const CATALOG: &[CatalogEntry] = &[
         ram_tier: "128 GB",
         disk_gb: 110,
         license: "Qwen Community License 1.0",
-        modifiers: &["MTP-7", "vision"],
+        modifiers: &["-prime", "MTP-7", "vision"],
         default_pick: true,
     },
     CatalogEntry {
@@ -116,7 +116,7 @@ pub const CATALOG: &[CatalogEntry] = &[
         ram_tier: "96 to 128 GB",
         disk_gb: 90,
         license: "Qwen Community License 1.0",
-        modifiers: &["MTP-7", "vision"],
+        modifiers: &["-prime", "MTP-7", "vision"],
         default_pick: false,
     },
     CatalogEntry {
@@ -130,7 +130,7 @@ pub const CATALOG: &[CatalogEntry] = &[
         ram_tier: "128 GB",
         disk_gb: 125,
         license: "Qwen Community License 1.0",
-        modifiers: &["MTP-7", "vision"],
+        modifiers: &["-prime", "MTP-7", "vision"],
         default_pick: false,
     },
     CatalogEntry {
@@ -144,7 +144,7 @@ pub const CATALOG: &[CatalogEntry] = &[
         ram_tier: "96 to 128 GB",
         disk_gb: 64,
         license: "Mistral 5 Ecosystem Open-Weight License",
-        modifiers: &["MTP-3", "vision"],
+        modifiers: &["-prime", "MTP-3", "vision"],
         default_pick: true,
     },
     CatalogEntry {
@@ -507,8 +507,8 @@ fn has_vision_assets(dir: &Path, family: &str) -> bool {
 /// Inspect built-in and sidecar modifiers available for a local checkpoint.
 pub fn detect_modifiers(dir: &Path, family: &str) -> Vec<String> {
     let mut mods = Vec::new();
-    if family == "qwen4" && formats::is_qwen4_moe(dir) {
-        mods.push("-canon".into());
+    if (family == "qwen4" && formats::is_qwen4_moe(dir)) || family == "flashnext" || family == "nemochonk" {
+        mods.push("-prime".into());
     }
     if has_mtp_assets(dir, family) {
         mods.push("MTP".into());
@@ -947,7 +947,7 @@ mod tests {
         fs::create_dir_all(&cache).unwrap();
         fs::create_dir_all(&local).unwrap();
 
-        // 1. Complete Qwen4 in HF cache with symlinked blobs, MTP, PLE-host, and -canon
+        // 1. Complete Qwen4 in HF cache with symlinked blobs, MTP, PLE-host, and -prime
         let sha1 = "1".repeat(40);
         let q_model = cache.join("models--ProCreations--Qwen4-35B-A3B-EXL3-4.5bpw");
         let q_blobs = q_model.join("blobs");
@@ -998,14 +998,20 @@ mod tests {
         assert_eq!(q.source, "ProCreations/Qwen4-35B-A3B-EXL3-4.5bpw");
         assert_eq!(q.status, "ok");
         assert!(q.size_bytes >= 4096 + 2048 + 512);
-        assert!(q.modifiers.contains(&"-canon".to_string()));
+        assert!(q.modifiers.contains(&"-prime".to_string()));
         assert!(q.modifiers.contains(&"MTP".to_string()));
         assert!(q.modifiers.contains(&"PLE-host".to_string()));
 
         let f = items.iter().find(|c| c.family == "flashnext").unwrap();
         assert_eq!(f.source, "turboderp/Qwen3.8-Flash-Next-exl3@4.05bpw_h6_ng6");
         assert_eq!(f.status, "incomplete");
+        assert!(f.modifiers.contains(&"-prime".to_string()));
         assert!(f.detail.is_some());
+
+        let nemo_dir = local.join("nemo-local");
+        fs::create_dir_all(&nemo_dir).unwrap();
+        fs::write(nemo_dir.join("config.json"), r#"{"model_type":"nemochonk"}"#).unwrap();
+        assert!(detect_modifiers(&nemo_dir, "nemochonk").contains(&"-prime".to_string()));
 
         let i = items.iter().find(|c| c.family == "inkling2").unwrap();
         assert_eq!(i.status, "ok");

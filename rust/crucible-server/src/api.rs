@@ -758,7 +758,7 @@ pub(crate) fn validate_with_recipe(
     check_client_metadata(body)?;
     let (requested_name, mode) = crate::modifiers::resolve(body, o)?;
     let recipe = if mode.canon {
-        Some(available.ok_or_else(|| ApiError::param("This model has no verified canon recipe.", "model"))?)
+        Some(available.ok_or_else(|| ApiError::param("This model has no verified prime recipe.", "model"))?)
     } else {
         None
     };

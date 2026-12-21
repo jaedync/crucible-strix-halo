@@ -81,13 +81,15 @@ fn explicit_one_pass_agrees_with_the_one_pass_alias() {
 #[test]
 fn suffixes_apply_after_the_complete_served_id() {
     let mut o = loop_opts(4, 4);
-    o.model = "family-canon-loop-ablit".into();
-    let base = validate(r#"{"model":"family-canon-loop-ablit","prompt":"hi"}"#, "completion", &o).unwrap();
+    o.model = "family-prime-loop-ablit".into();
+    let base = validate(r#"{"model":"family-prime-loop-ablit","prompt":"hi"}"#, "completion", &o).unwrap();
     assert_eq!((base.ablate, base.loop_passes), (false, 0));
-    let both = validate(r#"{"model":"family-canon-loop-ablit-loop-ablit","prompt":"hi"}"#, "completion", &o).unwrap();
+    let both = validate(r#"{"model":"family-prime-loop-ablit-loop-ablit","prompt":"hi"}"#, "completion", &o).unwrap();
     assert_eq!((both.ablate, both.loop_passes), (true, 2));
-    let unavailable = validate(r#"{"model":"family-canon-loop-ablit-canon","prompt":"hi"}"#, "completion", &o);
+    let unavailable = validate(r#"{"model":"family-prime-loop-ablit-prime","prompt":"hi"}"#, "completion", &o);
     assert_eq!(api_err(unavailable).status, 400);
+    let unavailable_legacy = validate(r#"{"model":"family-prime-loop-ablit-canon","prompt":"hi"}"#, "completion", &o);
+    assert_eq!(api_err(unavailable_legacy).status, 400);
 }
 
 #[test]

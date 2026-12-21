@@ -554,3 +554,7 @@ def test_review_regressions_latex_fences_null_type_and_alpha_norm(tmp_path):
     )
     with pytest.raises(ValueError, match="routing flags"):
         cli.profile(args, "manifest-sha")
+    for suffix in ("-prime", "-canon"):
+        bad = types.SimpleNamespace(**{**vars(args), "model": f"test-model{suffix}", "split": "dev", "confirm": None})
+        with pytest.raises(ValueError, match="Prime overrides"):
+            cli.profile(bad, "manifest-sha")

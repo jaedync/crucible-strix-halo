@@ -3,7 +3,7 @@ use super::*;
 
 const ROUTES: [&str; 4] = [CHAT, "/v1/completions", RESPONSES_PATH, MESSAGES_PATH];
 const SUFFIXES: [&str; 8] =
-    ["", "-ablit", "-loop", "-loop-ablit", "-canon", "-canon-ablit", "-canon-loop", "-canon-loop-ablit"];
+    ["", "-ablit", "-loop", "-loop-ablit", "-prime", "-prime-ablit", "-prime-loop", "-prime-loop-ablit"];
 
 fn call(mask: u8, path: &str, suffix: &str, extra: &str) -> Trace {
     let fields = match path {
@@ -36,7 +36,7 @@ fn advertised_ids_and_capabilities_match_the_loaded_modes() {
             let active: Vec<Value> = suffix.split('-').skip(1).map(Value::str).collect();
             let caps = Value::Dict(dict! {
                 "phase_sampling" => true, "think_moe_top_k" => true, "vision" => false,
-                "canon" => mask & 4 != 0, "loop" => mask & 2 != 0, "ablate" => mask & 1 != 0,
+                "prime" => mask & 4 != 0, "canon" => mask & 4 != 0, "loop" => mask & 2 != 0, "ablate" => mask & 1 != 0,
                 "active_modifiers" => active,
             });
             assert!(crucible_chat::value::py_eq(entry.get("capabilities").expect("capabilities"), &caps), "{entry:?}");
@@ -70,17 +70,28 @@ fn every_route_checks_every_capability_mask_and_suffix_set() {
 fn invalid_orders_repeats_and_explicit_conflicts_never_submit() {
     for path in ROUTES {
         for suffix in [
+            "-loop-prime",
+            "-ablit-prime",
             "-loop-canon",
             "-ablit-canon",
             "-ablit-loop",
+            "-prime-ablit-loop",
+            "-loop-prime-ablit",
+            "-loop-ablit-prime",
+            "-ablit-prime-loop",
+            "-ablit-loop-prime",
             "-canon-ablit-loop",
             "-loop-canon-ablit",
             "-loop-ablit-canon",
             "-ablit-canon-loop",
             "-ablit-loop-canon",
+            "-prime-prime",
+            "-prime-canon",
+            "-canon-prime",
             "-canon-canon",
             "-loop-loop",
             "-ablit-ablit",
+            "-prime-looped",
             "-canon-looped",
             "-loop-t0",
             "-loop-t5",
@@ -94,7 +105,7 @@ fn invalid_orders_repeats_and_explicit_conflicts_never_submit() {
             }
         }
         for key in ["crucible_ablate", "crucible_loop"] {
-            let trace = call(7, path, "-canon-loop-ablit", &format!(r#", "{key}":false"#));
+            let trace = call(7, path, "-prime-loop-ablit", &format!(r#", "{key}":false"#));
             assert_eq!(trace.status, [400]);
             assert!(trace.writes.concat().contains(key));
             assert!(trace.submissions.is_empty());
@@ -111,13 +122,23 @@ fn legacy_and_explicit_counts_route_but_stay_out_of_discovery() {
             ("-abliterated-looped", true, 2),
             ("-loop-t2", false, 2),
             ("-looped-t3", false, 3),
+            ("-prime-loop-t4-ablit", true, 4),
+            ("-canon", false, 0),
+            ("-canon-ablit", true, 0),
+            ("-canon-loop", false, 2),
             ("-canon-loop-t4-ablit", true, 4),
             ("-loop-t1", false, 0),
             ("-abliterated-looped-t2", true, 2),
         ] {
-            let req = submitted(&call(7, path, suffix, ""));
+            let trace = call(7, path, suffix, "");
+            let req = submitted(&trace);
             assert!(matches!(req.get("ablate"), Some(Value::Bool(a)) if *a == ablate));
             assert!(matches!(req.get("loop_passes"), Some(Value::Int(n)) if *n == count));
+            if suffix.starts_with("-canon") || suffix.starts_with("-prime") {
+                assert!(matches!(req.get("temperature"), Some(Value::Float(v)) if *v == 0.4), "{suffix}");
+                assert!(matches!(req.get("think_moe_top_k"), Some(Value::Int(5))), "{suffix}");
+                assert!(trace.adapted[0].contains("prime:think_moe_top_k"), "{suffix}: {:?}", trace.adapted);
+            }
             assert_eq!(call(0, path, suffix, "").status, [400]);
         }
         let req = submitted(&call(7, path, "-loop-ablit", r#", "crucible_loop_passes":3"#));
@@ -129,43 +150,43 @@ fn legacy_and_explicit_counts_route_but_stay_out_of_discovery() {
 }
 
 #[test]
-fn canon_tool_patch_requires_a_nonempty_list_and_valid_delimiters() {
+fn prime_tool_patch_requires_a_nonempty_list_and_valid_delimiters() {
     let trace = call(
         7,
         CHAT,
-        "-canon",
+        "-prime",
         r#", "tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object","properties":{}}}}]"#,
     );
     let req = submitted(&trace);
-    assert!(trace.adapted[0].contains("canon:tools:temperature"));
+    assert!(trace.adapted[0].contains("prime:tools:temperature"));
     for phase in [&req, req.get("output_sampling").unwrap(), req.get("tool_sampling").unwrap()] {
         assert!(matches!(phase.get("temperature"), Some(Value::Float(t)) if *t == 0.3));
     }
-    let empty = call(7, CHAT, "-canon", r#", "tools":[]"#);
+    let empty = call(7, CHAT, "-prime", r#", "tools":[]"#);
     assert!(matches!(submitted(&empty).get("temperature"), Some(Value::Float(t)) if *t == 0.4));
-    assert!(!empty.adapted[0].contains("canon:tools:"));
-    let body = json(r#"{"model":"crucible-canon","messages":[{"role":"user","content":"hi"}]}"#);
+    assert!(!empty.adapted[0].contains("prime:tools:"));
+    let body = json(r#"{"model":"crucible-prime","messages":[{"role":"user","content":"hi"}]}"#);
     let trace = exchange(CHAT, &body, false, &[], "phase_missing", 0, 7);
     assert_eq!(trace.status, [400]);
     assert!(trace.submissions.is_empty());
 }
 
 #[test]
-fn canon_rejects_invalid_phase_shapes_instead_of_hiding_them() {
+fn prime_rejects_invalid_phase_shapes_instead_of_hiding_them() {
     for extra in [
         r#", "output_sampling":[]"#,
         r#", "tool_sampling":{"unknown":true}"#,
         r#", "extra_body":{"tool_sampling":{}}"#,
         r#", "extra_body":{"output_sampling":{}}"#,
     ] {
-        let trace = call(7, CHAT, "-canon", extra);
+        let trace = call(7, CHAT, "-prime", extra);
         assert_eq!(trace.status, [400]);
         assert!(trace.submissions.is_empty());
     }
 }
 
 #[test]
-fn canon_overrides_after_dialect_conversion_and_audits_json_and_sse() {
+fn prime_overrides_after_dialect_conversion_and_audits_json_and_sse() {
     for path in ROUTES {
         for stream in [false, true] {
             let extra = format!(
@@ -174,7 +195,7 @@ fn canon_overrides_after_dialect_conversion_and_audits_json_and_sse() {
                 "output_sampling":{{"temperature":1.7,"top_k":42}}, "tool_sampling":{{"temperature":1.8}},
                 "think_moe_top_k":3, "think_moe_alpha_norm":false"#
             );
-            let trace = call(7, path, "-canon-loop-ablit", &extra);
+            let trace = call(7, path, "-prime-loop-ablit", &extra);
             let req = submitted(&trace);
             for (phase, expected) in [("output_sampling", 0.2), ("tool_sampling", 0.1)] {
                 let patch = req.get(phase).unwrap();
@@ -189,11 +210,11 @@ fn canon_overrides_after_dialect_conversion_and_audits_json_and_sse() {
             for name in [
                 "set:crucible_ablate",
                 "set:crucible_loop_passes=2",
-                "canon:temperature",
-                "canon:output_sampling",
-                "canon:tool_sampling",
-                "canon:think_moe_top_k",
-                "canon:extra_body",
+                "prime:temperature",
+                "prime:output_sampling",
+                "prime:tool_sampling",
+                "prime:think_moe_top_k",
+                "prime:extra_body",
             ] {
                 assert!(header.split(", ").any(|s| s == name), "{header}");
             }

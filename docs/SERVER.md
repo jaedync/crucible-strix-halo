@@ -57,7 +57,7 @@ By default, the first ID is the detected model name. If detection fails, the ser
 Examples include `qwen4-35b-a3b`, `qwen4-27b`, `qwen3.8-flash-next`, `glm-5.3-flash`, `inkling2-mini`, `deepseek-v4.1-flash` and `hy4-flash`.
 Use `--model-id NAME` to set the base ID. Otherwise, the server also accepts `crucible` for compatibility.
 
-Add suffixes to the base ID in this order: `<id>[-canon][-loop][-ablit]`.
+Add suffixes to the base ID in this order: `<id>[-prime][-loop][-ablit]`.
 Chat Completions, text completions, Responses and Messages use the same IDs.
 For example, a server with both adapters lists `<id>`, `<id>-ablit`, `<id>-loop` and `<id>-loop-ablit`.
 The last ID selects both adapters in one request.
@@ -70,11 +70,11 @@ Each entry has a `capabilities` object. Its booleans describe the loaded engine.
 | `think_moe_top_k` | The engine accepts an expert count (`1..=32`) for reasoning. This includes Mistral 5 Nano. Dense models use fixed routing. |
 | `ablate` | The engine accepts ablation per request (`CRUCIBLE_ABLATE=<file> CRUCIBLE_ABLATE_MODE=request`). |
 | `loop` | The engine accepts loop passes per request (`CRUCIBLE_LOOP_ADAPTER=...,mode=request`). |
-| `canon` | The server has a verified recipe for this family and the engine supports it. In v0.46.0, `qwen4_moe` (`Qwen4-35B-A3B`) and `qwen4_exp` (`Qwen3.8-Flash-Next`) carry verified `-canon` recipes (`k=12`, `alpha_norm`; `qwen4_moe` also locks phase sampling). |
+| `prime` | The server has a prime recipe for this family and the engine supports it. `qwen4_moe` (`Qwen4-35B-A3B`) and `qwen4_exp` (`Qwen3.8-Flash-Next`) carry verified `-prime` recipes (`k=12`, `alpha_norm`; `qwen4_moe` also locks phase sampling). `nemochonk` (Mistral 5 Nano) sets `think_moe_top_k=14` and `think_moe_alpha_norm=false` with native `k=10` prefill (`171/200` vs `167/200` stock on the 200-task stratified evaluation). It keeps caller sampling settings unchanged. The `canon` capability field mirrors `prime` for compatibility. |
 | `vision` | The server loaded image support. |
 | `active_modifiers` | The ordered suffixes, for example `[]` or `["loop", "ablit"]`. |
 
-The server lists each supported combination once. It still accepts `-abliterated` and `-looped`, including the old forms of `--model-name`.
+The server lists each supported combination once. It still accepts `-canon` (as a compatibility alias for `-prime`), `-abliterated`, and `-looped`, including the old forms of `--model-name`.
 The combined legacy suffix is `-abliterated-looped`. The default loop count is two.
 For an explicit count, use `-loop-tN` before `-ablit` or `-looped-tN` in a legacy ID. One pass disables looping but keeps other modifiers.
 The engine limits the pass count and the number of extra pass banks.
@@ -82,7 +82,7 @@ You can also set `crucible_ablate`, `crucible_loop` or `crucible_loop_passes` in
 A pass count in the body takes precedence over the ID. With only `"crucible_loop": true`, the server uses two passes, even for `-loop-t4`.
 The server returns HTTP 400 for an unavailable mode, an invalid order such as `-ablit-loop`, or a conflicting `false` switch.
 
-A canon recipe takes precedence over caller settings after API conversion.
+A prime recipe takes precedence over caller settings after API conversion.
 It can set base sampling, replace output and tool settings, and select a verified reasoning route.
 Tool overrides apply only to nonempty tool lists. The server keeps unrelated settings.
 The `X-Crucible-Adapted` response header and the `crucible_adapted` log entry identify the rules by name.

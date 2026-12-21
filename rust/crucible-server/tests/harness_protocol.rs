@@ -108,7 +108,7 @@ fn model_discovery_accepts_a_limit_query() {
     assert_py_eq(
         caps,
         &j(r#"{"phase_sampling":false,"think_moe_top_k":false,"ablate":false,
-        "loop":false,"canon":false,"vision":false,"active_modifiers":[]}"#),
+        "loop":false,"prime":false,"canon":false,"vision":false,"active_modifiers":[]}"#),
     );
     for key in ["created", "object", "owned_by", "crucible_version"] {
         assert!(first.get(key).is_some(), "{key}");
