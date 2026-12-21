@@ -500,7 +500,36 @@ static void CheckScreen() {
   std::puts("PASS bounded target: ties, both formats, exceptional scales and activations");
 }
 
+// Q, K and V leave one product in three buffers. The values must equal
+// one contiguous output, also for a partial last block of rows.
+static void CheckAttentionSplit() {
+  constexpr int n=4608,k=3072,m=512;
+  std::mt19937 rng(54);
+  std::vector<uint16_t> weights(size_t(n)*k),input(size_t(m)*k);
+  for (auto* v:{&weights,&input}) for (auto& x:*v) x=format::Bfloat((int(rng()%8193)-4096)/4097.f);
+  Buffer<uint16_t> tile(weights),packed(input);
+  Buffer<float> y(size_t(m)*n),q(size_t(m)*4096+4096),key(m*256+256),value(m*256+256);
+  for (int rows:{128,129,255,256,257,300,512}) {
+    NK_CHECK(g64::MultiplyPanel<true>(packed.ptr,tile.ptr,y.ptr,n,k,rows));
+    const auto all=y.Get();
+    std::vector<float> want[3];
+    for (int r=0;r<rows;++r) {
+      const auto* row=all.data()+size_t(r)*n;
+      want[0].insert(want[0].end(),row,row+4096);
+      want[1].insert(want[1].end(),row+4096,row+4352);
+      want[2].insert(want[2].end(),row+4352,row+n);
+    }
+    for (auto* b:{&q,&key,&value}) Poison(*b);
+    NK_CHECK(g64::MultiplyAttention(packed.ptr,tile.ptr,q.ptr,key.ptr,value.ptr,rows));
+    CheckOutput(q,want[0],want[0].size());
+    CheckOutput(key,want[1],want[1].size());
+    CheckOutput(value,want[2],want[2].size());
+  }
+  std::puts("PASS attention split");
+}
+
 int main() {
+  CheckAttentionSplit();
   for (int bits:{4,5,6,8}) CheckPartialPanels(bits,3072);
   CheckPartialPanels(6,1536);
   CheckPartialPanels(6,4096);
