@@ -172,7 +172,7 @@ fn rollback(c: &Glm5NextConfig) -> u128 {
     const DRAFTS: u128 = 15;
     let pool = c.index_kpool as u128;
     let d = c.index_head_dim as u128;
-    let index = 2 * align(pool * d * 4) + (2 + DRAFTS / pool) * align(d * 2);
+    let index = 2 * align(pool * d * 4) + (1 + DRAFTS.div_ceil(pool)) * align(d * 2);
     let mla = c.num_mla_layers as u128 * index;
     let extra = if c.index_share_for_mtp_iteration && c.num_mla_layers > 0 { 0 } else { index };
     // Glm5NextRollbackLayout saves two KDA snapshots and replays the remaining steps from QKV, vectors and beta.
@@ -362,6 +362,10 @@ mod tests {
             assert_eq!(slot(&cfg, ctx), breakdown);
         }
         assert_eq!(rollback(&cfg), 257_330_176);
+        // With one token per block, the anchor and 15 drafts require exactly 16 rows.
+        let mut single = cfg.clone();
+        single.index_kpool = 1;
+        assert_eq!(rollback(&single), 257_285_120);
         // The plugin allocates at least 16 logit rows, even for one slot and a short prefill.
         for prefill in [16, 128, 2048] {
             let run = GlmRun { prefill, exact: false, mtp: false, vision: false, head_screen: true };

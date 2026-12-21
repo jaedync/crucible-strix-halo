@@ -1032,6 +1032,131 @@ void TestTextAndMtpEndToEndChain(std::mt19937& rng) {
   CheckParity("Text+mHC+MTP Layer-45 output", MaxAbsDiff(cpu_mtp, d_mtp.ToHost()), 1e-5f);
 }
 
+// The graph path takes the position from the device. The batch path takes it from the capture.
+// Use different layers so a short range must still leave the next layer at its fixed offset.
+void TestVerifyKpoolRollback(Glm5NextConfig cfg) {
+  cfg.layer_types = {LayerKind::kMlaDsa, LayerKind::kMlaDsa};
+  constexpr int ctx = 32, drafts = 15, rows = drafts + 1;
+  const int dim = cfg.geom.index_head_dim, pool = cfg.geom.index_kpool;
+  // The two slots have different first blocks and different row counts in the same launch.
+  const std::vector<int> starts{4, 11};
+  Glm5NextDeviceState states[] = {{cfg, ctx}, {cfg, ctx}};
+  Glm5NextKdaRollbackBuffer buffers[] = {Glm5NextKdaRollbackBuffer(cfg, drafts), Glm5NextKdaRollbackBuffer(cfg, drafts)};
+  DevBuf<int> d_pos(starts);
+  DevBuf<float> keys(std::vector<float>(2 * rows * dim, 0.25f)), gates(std::vector<float>(2 * rows * dim, 0.0f));
+  const size_t tail = Align256(buffers[0].tail_bytes), row = Align256(buffers[0].pool_row_bytes);
+  const size_t bytes = (ctx / pool) * buffers[0].pool_row_bytes;
+  std::vector<uint16_t> initial(bytes / sizeof(uint16_t));
+  std::iota(initial.begin(), initial.end(), 0x1100);
+  Glm5NextDsaSnapBatchArgs args{};
+  for (int b = 0; b < 2; ++b) {
+    auto& st = states[b];
+    auto& rb = buffers[b];
+    st.pos = starts[b];
+    st.mtp_warmed_pos = st.pos - 1;
+    rb.CaptureMtpOnly(st);
+    for (auto& m : st.mla) {
+      HIP_CHECK(hipMemcpy(m.idx_tail_k, keys.ptr, rb.tail_bytes, hipMemcpyDeviceToDevice));
+      HIP_CHECK(hipMemset(m.idx_tail_gate, 0, rb.tail_bytes));
+      HIP_CHECK(hipMemcpy(m.idx_kpool_bf16, initial.data(), bytes, hipMemcpyHostToDevice));
+    }
+    auto& m = st.mla[0];
+    hipLaunchKernelGGL(Glm5NextDsaCompressAndSnapAtPosBf16Kernel, dim3(1), dim3(128), 0, nullptr,
+                       d_pos.ptr + b, rows, pool, dim, ctx, keys.ptr, gates.ptr, nullptr, m.idx_tail_k,
+                       m.idx_tail_gate, m.idx_kpool_bf16, rb.VerifyMlaBasePtr(0), rb.verify_mla_step_stride,
+                       tail, row, drafts);
+    args.off[b] = b * rows;
+    args.tail_k[b] = st.mla[1].idx_tail_k;
+    args.tail_gate[b] = st.mla[1].idx_tail_gate;
+    args.kpool_bf16[b] = st.mla[1].idx_kpool_bf16;
+    args.snap_mla_base[b] = rb.VerifyMlaBasePtr(1);
+    args.tc[b] = rows;
+    args.pos0[b] = st.pos;
+    args.blocks[b] = rb.saved_mla_blocks;
+    args.max_drafts_cap[b] = drafts;
+  }
+  hipLaunchKernelGGL(Glm5NextDsaCompressAndSnapBatchBf16Kernel, dim3(2), dim3(128), 0, nullptr,
+                     args, 2, pool, dim, keys.ptr, gates.ptr, nullptr, buffers[0].verify_mla_step_stride, tail, row);
+  HIP_CHECK(hipDeviceSynchronize());
+
+  for (int b = 0; b < 2; ++b) {
+    auto& st = states[b];
+    auto& rb = buffers[b];
+    const int pos = starts[b];
+    // Poison both sides too: restore must not write a finalized row or a row past the horizon.
+    for (int step : {0, drafts - 1}) {
+      for (auto& layer : st.mla) HIP_CHECK(hipMemset(layer.idx_kpool_bf16, 0x55, bytes));
+      if (step == 0) rb.RestoreVerifyStep(step, st, nullptr);
+      else Glm5NextRestoreVerifyStepGpu(rb, step, st, nullptr);
+      std::vector<uint16_t> expected(initial.size(), 0x5555), got(initial.size());
+      const int begin = (pos / pool) * dim, end = ((pos + drafts) / pool + 1) * dim;
+      std::copy(initial.begin() + begin, initial.begin() + end, expected.begin() + begin);
+      // A uniform key compresses to BF16 0.25. Later blocks retain their distinct original values.
+      std::fill(expected.begin() + begin, expected.begin() + ((pos + step) / pool + 1) * dim, 0x3e80);
+      for (auto& layer : st.mla) {
+        HIP_CHECK(hipMemcpy(got.data(), layer.idx_kpool_bf16, bytes, hipMemcpyDeviceToHost));
+        CheckParity("C1 verify rollback at full draft depth", got == expected && st.pos == pos + step + 1 ? 0 : 1, 0);
+      }
+    }
+  }
+}
+
+void TestPagedKpoolRollback(const Glm5NextConfig& cfg) {
+  constexpr int drafts = 15, ctx = 128;
+  const int dim = cfg.geom.index_head_dim, pool = cfg.geom.index_kpool;
+  Glm5NextUnifiedKvSlab slab(cfg, 2, 1, 2);
+  CheckParity("Rollback segment allocation", slab.TryAllocateSegment(0) ? 0 : 1, 0);
+  Glm5NextDeviceState st(cfg, ctx, &slab, 0), peer(cfg, ctx, &slab, 1);
+  const int32_t pages[] = {0, 1};
+  st.BindPages(pages);
+  peer.BindPages({pages, 1});
+  const auto* mla = slab.host_tables.mla_kpool[0][0];
+  const auto* mtp = slab.host_tables.mtp_kpool[0][0];
+  CheckParity("Peer aliases both prefix pools",
+              peer.ResolveMlaKpoolBlockPtr(1, 0) == mla && peer.ResolveMtpKpoolBlockPtr(0, 0) == mtp + dim ? 0 : 1, 0);
+  Glm5NextKdaRollbackBuffer rb(cfg, drafts);
+  // This test captures only MLA during verify. Supply the step-zero KDA state separately.
+  HIP_CHECK(hipMemset(rb.base + rb.verify_snap_offset, 0, rb.per_kda_bytes));
+  const size_t elems = (ctx / pool) * dim;
+  auto check = [&](const char* name, const uint16_t* data, int pos, int shift, bool restored) {
+    std::vector<uint16_t> expected(elems, 0x5555), got(elems);
+    if (restored) {
+      for (int t = 0; t <= drafts; ++t) {
+        const int block = (pos + t) / pool + shift;
+        std::fill_n(expected.begin() + block * dim, dim, 0x1111);
+      }
+    }
+    HIP_CHECK(hipMemcpy(got.data(), data, elems * sizeof(uint16_t), hipMemcpyDeviceToHost));
+    CheckParity(name, got == expected ? 0 : 1, 0);
+  };
+  for (int pos : {64, 65, 68}) {
+    st.pos = pos;
+    st.mtp_warmed_pos = pos - 1;
+    HIP_CHECK(hipMemset(slab.segment_bases[0], 0x11, slab.segment_alloc_bytes));
+    rb.Capture(st);
+    rb.CaptureVerifyMlaStep(0, 1, st);
+    // Simulate a peer changing the prefix between capture and restore. Only page 1 is writable.
+    HIP_CHECK(hipMemset(slab.segment_bases[0], 0x55, slab.segment_alloc_bytes));
+    rb.Restore(st);
+    check("Paged full rollback MLA", mla, pos, 0, true);
+    check("Paged full rollback shifted MTP", mtp, pos - 1, 1, true);
+    HIP_CHECK(hipMemset(slab.segment_bases[0], 0x55, slab.segment_alloc_bytes));
+    st.mtp_warmed_pos += drafts;
+    rb.RestoreVerifyStep(0, st, nullptr);
+    rb.RestoreMtpIdxAndPrevHidden(st, nullptr);
+    CheckParity("Paged rebuild watermark", st.mtp_warmed_pos == pos - 1 && st.pos == pos + 1 ? 0 : 1, 0);
+    check("Paged verify rollback MLA", mla, pos, 0, true);
+    check("Paged accepted MTP rebuild", mtp, pos - 1, 1, true);
+    st.pos = pos;
+    HIP_CHECK(hipMemset(slab.segment_bases[0], 0x11, slab.segment_alloc_bytes));
+    rb.CaptureMtpOnly(st);
+    HIP_CHECK(hipMemset(slab.segment_bases[0], 0x55, slab.segment_alloc_bytes));
+    rb.RestoreMtpOnly(st);
+    check("Paged draft rollback leaves MLA untouched", mla, pos, 0, false);
+    check("Paged draft rollback shifted MTP", mtp, pos - 1, 1, true);
+  }
+}
+
 void TestSprint4BWmmaPrefillParity(std::mt19937& rng) {
   auto f32_to_bf16 = [](float f) -> uint16_t {
     uint32_t u = 0;
@@ -1822,38 +1947,6 @@ void TestSprint4BWmmaPrefillParity(std::mt19937& rng) {
       CheckParity("mHC F16 Single-Pass Prefill dot vs Ref", MaxAbsDiff(d_p1.ToHost(), d_p2.ToHost()), 1.0e-5f);
       CheckParity("mHC F16 Single-Pass Prefill inv_rms vs Ref", MaxAbsDiff(d_r1.ToHost(), d_r2.ToHost()), 1.0e-6f);
 
-      // Phase 6 Review C1 regression: Glm5NextDsaCompressAndSnapAtPosBf16Kernel at pos0 = 4, kpool = 4 must save
-      // saved_tail_block = (pos0 - 1) / kpool = 0 (NOT pos0 / kpool = 1) to match Capture/RestoreVerifyStep!
-      {
-        const int kp = 4, idim = 16, max_b = 4;
-        std::vector<int> h_pos = {4, 5};
-        std::vector<float> h_k(2 * idim, 0.25f), h_g(2 * idim, 0.1f), h_ape(kp * idim, 0.0f);
-        std::vector<float> h_tk(kp * idim, 0.0f), h_tg(kp * idim, 0.0f);
-        std::vector<uint16_t> h_pool(max_b * idim, 0);
-        // Pre-populate finalized block 0 with sentinel 0x3F80 (1.0f in BF16) and block 1 with 0x4000 (2.0f).
-        for (int d = 0; d < idim; ++d) {
-          h_pool[0 * idim + d] = 0x3F80u;
-          h_pool[1 * idim + d] = 0x4000u;
-        }
-        const size_t a_tail = 256u;
-        const size_t a_pool = 256u;
-        const int n_sb = 2;
-        const size_t snap_stride = 2u * a_tail + static_cast<size_t>(n_sb) * a_pool;
-        DevBuf<int> d_pos(h_pos);
-        DevBuf<float> d_k(h_k), d_g(h_g), d_ape(h_ape), d_tk(h_tk), d_tg(h_tg);
-        DevBuf<uint16_t> d_pool(h_pool);
-        DevBuf<uint8_t> d_snap(snap_stride);
-        hipLaunchKernelGGL(Glm5NextDsaCompressAndSnapAtPosBf16Kernel, dim3(1), dim3(128), 0, nullptr,
-                           d_pos.ptr, 2, kp, idim, max_b, d_k.ptr, d_g.ptr, d_ape.ptr, d_tk.ptr, d_tg.ptr,
-                           d_pool.ptr, d_snap.ptr, snap_stride, a_tail, a_pool, n_sb, 3);
-        HIP_CHECK(hipDeviceSynchronize());
-        const auto snap_h = d_snap.ToHost();
-        uint16_t saved_b0 = 0;
-        std::memcpy(&saved_b0, snap_h.data() + 2u * a_tail, sizeof(uint16_t));
-        CheckParity("C1 DsaCompressAndSnapAtPos saved_tail_block=0",
-                    saved_b0 == 0x3F80u ? 0.0f : 1.0f, 0.0f);
-      }
-
       // Phase 8 parity tests:
       // 1. HalfGemmOutKernel<1> + Glm5NextExl3InPackedKernel (T=512 & non-mult-of-128 tail T=530, K=6) vs R=1.
       for (int Th : {512, 530}) {
@@ -2138,11 +2231,10 @@ void TestSprint4BWmmaPrefillParity(std::mt19937& rng) {
 
         // MTP state & metadata must be restored cleanly to pre-capture values.
         const bool meta_ok = (st_rb.pos == 5 && st_rb.mtp_warmed_pos == 4);
-        bool mtp_pool_ok = true;
-        // Saved MTP blocks cover [saved_mtp_block .. saved_mtp_block + n_saved_blocks - 1] = [0 .. 1].
-        for (int i = 0; i < 2 * g.index_head_dim; ++i) {
-          if (got_mtp_p[i] != mtp_p0[i]) mtp_pool_ok = false;
-        }
+        // Positions 4..7 can only write block 1. Block 0 is final and blocks 2..3 are out of range.
+        auto expected_pool = mtp_p1;
+        std::copy_n(mtp_p0.begin() + g.index_head_dim, g.index_head_dim, expected_pool.begin() + g.index_head_dim);
+        const bool mtp_pool_ok = got_mtp_p == expected_pool;
         const float mtp_err = std::max({MaxAbsDiff(mtp_tk0, got_mtp_tk),
                                         MaxAbsDiff(mtp_tg0, got_mtp_tg),
                                         MaxAbsDiff(hid0, got_hid),
@@ -2156,6 +2248,8 @@ void TestSprint4BWmmaPrefillParity(std::mt19937& rng) {
                                           MaxAbsDiff(mla_tg1, got_mla_tg),
                                           trunk_bits_ok ? 0.0f : 1.0f});
         CheckParity("M1 CaptureMtpOnly/RestoreMtpOnly leaves trunk KDA/MLA untouched", trunk_err, 0.0f);
+        TestVerifyKpoolRollback(c_rb);
+        TestPagedKpoolRollback(c_rb);
       }
     }
   }
