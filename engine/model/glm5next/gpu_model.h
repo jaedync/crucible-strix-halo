@@ -1578,14 +1578,11 @@ inline void RunMlaDsaSublayerGpu(const Glm5NextGeometry& g, const Glm5NextDevice
         const size_t snap_stride = verify_snap ? verify_snap->verify_mla_step_stride : 0u;
         const size_t a_tail = verify_snap ? Align256(verify_snap->tail_bytes) : 0u;
         const size_t a_pool = verify_snap ? Align256(verify_snap->pool_row_bytes) : 0u;
-        const int n_sb = verify_snap ? verify_snap->n_saved_blocks : 0;
         const int m_dc = verify_snap ? verify_snap->max_drafts_cap : 0;
-        const int slot_max_blocks = (slot_max_ctx > 0) ? std::max(1, (slot_max_ctx + kpool - 1) / kpool)
-                                                       : static_cast<int>(ws.dsa_score_stride);
         hipLaunchKernelGGL(Glm5NextDsaCompressAndSnapAtPosBf16Kernel, dim3(1), dim3(128), 0, stream,
-                           ws.d_positions, T, kpool, idx_d, slot_max_blocks, ws.dsa_k_tmp,
+                           ws.d_positions, T, kpool, idx_d, slot_max_ctx, ws.dsa_k_tmp,
                            ws.dsa_gate_tmp, mla.idx_compress_ape, slot.idx_tail_k, slot.idx_tail_gate,
-                           slot.idx_kpool_bf16, snap_base, snap_stride, a_tail, a_pool, n_sb, m_dc,
+                           slot.idx_kpool_bf16, snap_base, snap_stride, a_tail, a_pool, m_dc,
                            slot.idx_kpool_bf16_segs, slot.page_ids, slot.pos_shift);
       } else if (T > 1 && kpool <= kDsaMaxKpool) {
         Glm5NextDsaSnapBatchArgs sargs{};
@@ -1598,19 +1595,14 @@ inline void RunMlaDsaSublayerGpu(const Glm5NextGeometry& g, const Glm5NextDevice
         sargs.off[0] = 0;
         sargs.tc[0] = T;
         sargs.pos0[0] = pos0;
-        sargs.max_blocks[0] = verify_snap ? verify_snap->saved_max_blocks
-                                          : ((slot_max_ctx > 0) ? std::max(1, (slot_max_ctx + kpool - 1) / kpool)
-                                                                : static_cast<int>(ws.dsa_score_stride));
-        sargs.saved_tail_block[0] = verify_snap ? verify_snap->saved_tail_block : ((pos0 > 0) ? ((pos0 - 1) / kpool) : 0);
+        if (verify_snap) sargs.blocks[0] = verify_snap->saved_mla_blocks;
         sargs.max_drafts_cap[0] = verify_snap ? verify_snap->max_drafts_cap : 0;
         sargs.blk_shift[0] = slot.pos_shift;
         const size_t snap_stride = verify_snap ? verify_snap->verify_mla_step_stride : 0u;
         const size_t a_tail = verify_snap ? Align256(verify_snap->tail_bytes) : 0u;
         const size_t a_pool = verify_snap ? Align256(verify_snap->pool_row_bytes) : 0u;
-        const int n_sb = verify_snap ? verify_snap->n_saved_blocks : 0;
         hipLaunchKernelGGL(Glm5NextDsaCompressAndSnapBatchBf16Kernel, dim3(1), dim3(128), 0, stream, sargs, 1, kpool,
-                           idx_d, ws.dsa_k_tmp, ws.dsa_gate_tmp, mla.idx_compress_ape, snap_stride, a_tail, a_pool,
-                           n_sb);
+                           idx_d, ws.dsa_k_tmp, ws.dsa_gate_tmp, mla.idx_compress_ape, snap_stride, a_tail, a_pool);
       } else {
         for (int t = 0; t < T; ++t) {
           const int qpos_t = pos0 + t;
@@ -3535,7 +3527,6 @@ inline void Glm5NextForwardBatchedVerifyCoreGpu(
         // Update per-slot FP8 latent KV + fused batched DSA kpool compress & verify snapshot (1 launch vs ~80 memcpys!).
         Glm5NextDsaSnapBatchArgs sargs{};
         size_t snap_step_stride = 0u, aligned_tail_b = 0u, aligned_pool_b = 0u;
-        int n_saved_blks = 0;
         bool can_batch_snap = (B <= Glm5NextDsaSnapBatchArgs::kMaxSnapSlots && kpool <= kDsaMaxKpool);
         if (can_batch_snap && !verify_snaps.empty()) {
           bool have_snap_layout = false;
@@ -3548,10 +3539,8 @@ inline void Glm5NextForwardBatchedVerifyCoreGpu(
               snap_step_stride = vs->verify_mla_step_stride;
               aligned_tail_b = at;
               aligned_pool_b = ap;
-              n_saved_blks = vs->n_saved_blocks;
               have_snap_layout = true;
-            } else if (vs->verify_mla_step_stride != snap_step_stride || at != aligned_tail_b || ap != aligned_pool_b ||
-                       vs->n_saved_blocks != n_saved_blks) {
+            } else if (vs->verify_mla_step_stride != snap_step_stride || at != aligned_tail_b || ap != aligned_pool_b) {
               can_batch_snap = false;
               break;
             }
@@ -3582,15 +3571,13 @@ inline void Glm5NextForwardBatchedVerifyCoreGpu(
             sargs.off[b] = off_b;
             sargs.tc[b] = tc;
             sargs.pos0[b] = pos0_b;
-            sargs.max_blocks[b] = vs ? vs->saved_max_blocks : std::max(1, (st.max_ctx + kpool - 1) / kpool);
-            sargs.saved_tail_block[b] = vs ? vs->saved_tail_block : ((pos0_b > 0) ? ((pos0_b - 1) / kpool) : 0);
             sargs.max_drafts_cap[b] = vs ? vs->max_drafts_cap : 0;
             sargs.blk_shift[b] = st_mla.pos_shift;
             if (vs) {
               snap_step_stride = vs->verify_mla_step_stride;
               aligned_tail_b = Align256(vs->tail_bytes);
               aligned_pool_b = Align256(vs->pool_row_bytes);
-              n_saved_blks = vs->n_saved_blocks;
+              sargs.blocks[b] = vs->saved_mla_blocks;
             }
           } else {
             for (int t = 0; t < tc; ++t) {
@@ -3618,7 +3605,7 @@ inline void Glm5NextForwardBatchedVerifyCoreGpu(
         if (can_batch_snap) {
           hipLaunchKernelGGL(Glm5NextDsaCompressAndSnapBatchBf16Kernel, dim3(static_cast<unsigned>(B)), dim3(128), 0,
                              stream, sargs, B, kpool, idx_d, ws.dsa_k_tmp, ws.dsa_gate_tmp, mla.idx_compress_ape,
-                             snap_step_stride, aligned_tail_b, aligned_pool_b, n_saved_blks);
+                             snap_step_stride, aligned_tail_b, aligned_pool_b);
         }
 
         // Run 8-warp shared-W_uk/W_uv fast MLA decode in groups of up to 16 rows (17.1 KiB LDS -> 2+ WGs/CU, bit-exact!).
@@ -4345,18 +4332,10 @@ inline void Glm5NextRestoreVerifyStepGpu(const Glm5NextKdaRollbackBuffer& rb, in
   }
   size_t moff = rb.verify_mla_offset + static_cast<size_t>(step_idx) * rb.verify_mla_step_stride;
   for (size_t l : rb.mla_layers) {
-    auto& m = st.mla[l];
-    fits &= push_op(m.idx_tail_k, moff, rb.tail_bytes);
-    moff += Align256(rb.tail_bytes);
-    fits &= push_op(m.idx_tail_gate, moff, rb.tail_bytes);
-    moff += Align256(rb.tail_bytes);
-    for (int bi = 0; bi < rb.n_saved_blocks; ++bi) {
-      const int blk = std::min(rb.saved_tail_block + bi, rb.saved_max_blocks - 1);
-      if (blk >= rb.saved_pos / rb.kpool) {
-        fits &= push_op(st.ResolveMlaKpoolBlockPtr(l, blk), moff, rb.pool_row_bytes);
-      }
-      moff += Align256(rb.pool_row_bytes);
-    }
+    rb.VisitMlaRegions(st, l, moff, [&](void* dst, size_t offset, size_t bytes) {
+      fits &= push_op(dst, offset, bytes);
+    });
+    moff += rb.per_mla_bytes;
   }
 
   if (step_idx == 0 && (!fits || !rb.base)) {
@@ -4371,22 +4350,7 @@ inline void Glm5NextRestoreVerifyStepGpu(const Glm5NextKdaRollbackBuffer& rb, in
     hipLaunchKernelGGL(Glm5NextRestoreVerifyKernel, dim3(160), dim3(256), 0, stream, rb.base, args, trunk_h_at_step,
                        st.last_hidden, static_cast<uint32_t>(trunk_h_at_step ? rb.hidden_bytes : 0u));
   } else {
-    size_t foff = rb.verify_mla_offset + static_cast<size_t>(step_idx) * rb.verify_mla_step_stride;
-    for (size_t l : rb.mla_layers) {
-      auto& m = st.mla[l];
-      HIP_OK(hipMemcpyAsync(m.idx_tail_k, rb.base + foff, rb.tail_bytes, hipMemcpyDeviceToDevice, stream));
-      foff += Align256(rb.tail_bytes);
-      HIP_OK(hipMemcpyAsync(m.idx_tail_gate, rb.base + foff, rb.tail_bytes, hipMemcpyDeviceToDevice, stream));
-      foff += Align256(rb.tail_bytes);
-      for (int bi = 0; bi < rb.n_saved_blocks; ++bi) {
-        const int blk = std::min(rb.saved_tail_block + bi, rb.saved_max_blocks - 1);
-        if (blk >= rb.saved_pos / rb.kpool) {
-          HIP_OK(hipMemcpyAsync(st.ResolveMlaKpoolBlockPtr(l, blk), rb.base + foff, rb.pool_row_bytes,
-                                hipMemcpyDeviceToDevice, stream));
-        }
-        foff += Align256(rb.pool_row_bytes);
-      }
-    }
+    rb.RestoreVerifyMla(step_idx, st, stream);
     if (trunk_h_at_step && rb.hidden_bytes > 0u) {
       HIP_OK(hipMemcpyAsync(st.last_hidden, trunk_h_at_step, rb.hidden_bytes, hipMemcpyDeviceToDevice, stream));
     }

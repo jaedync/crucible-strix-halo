@@ -195,6 +195,41 @@ static void TestGroupedMoeBounds() {
   CHECK(Glm5NextMoeTileBounds(2, 2 * 65 + span - 1).high == 2);
 }
 
+// Count distinct blocks directly from the anchor and draft token positions.
+static int CheckRollbackRange(const Glm5NextRollbackLayout& layout, int pos, int room) {
+  const auto range = DsaRollbackRange(pos, pos + room, layout.kpool, layout.max_drafts_cap);
+  int blocks = 0;
+  int last = -1;
+  for (int t = 0; t <= layout.max_drafts_cap && t < room; ++t) {
+    const int block = (pos + t) / layout.kpool;
+    if (block == last) continue;
+    CHECK(range.first + blocks == block);
+    ++blocks;
+    last = block;
+  }
+  CHECK(range.count == blocks);
+  CHECK(blocks <= layout.n_saved_blocks);
+  return blocks;
+}
+
+static void TestRollbackCapacity(Glm5NextConfig cfg) {
+  // Include every width accepted by the geometry, even beyond the fused kernel limit.
+  for (int pool = 1; pool <= 64; ++pool) {
+    cfg.geom.index_kpool = pool;
+    cfg.geom.index_topk = 32 * pool;
+    for (int drafts = 1; drafts <= Glm5NextRollbackLayout::kMaxDraftTokens; ++drafts) {
+      const Glm5NextRollbackLayout layout(cfg, drafts);
+      int worst = 0;
+      for (int pos = 0; pos <= 2 * 64 + pool; ++pos) {
+        for (int room = 0; room <= drafts + 2; ++room) {
+          worst = std::max(worst, CheckRollbackRange(layout, pos, room));
+        }
+      }
+      CHECK(layout.n_saved_blocks == worst);
+    }
+  }
+}
+
 int main() {
   TestGroupedMoeBounds();
   // 1. Static preset validity.
@@ -210,6 +245,7 @@ int main() {
 
   // 2. Parse verbatim GLM-5.3-Flash EXL3 sc_2.60bpw config.json.
   const Glm5NextConfig cfg = ParseGlm5NextConfigJson(MakeRealGlm53FlashConfigJson());
+  TestRollbackCapacity(cfg);
   CHECK(cfg.model_type == "glm5_next");
   CHECK(cfg.text_model_type == "glm5_next_text");
   CHECK(cfg.vision_model_type == "glm5_next_vision");
@@ -576,6 +612,9 @@ int main() {
       CHECK(rb_layout.verify_kda_replay_offset >= rb_layout.verify_snap_offset);
       CHECK(rb_layout.verify_mla_offset >= rb_layout.verify_kda_replay_offset);
       CHECK(rb_layout.total_bytes == 257330176u);  // The Rust fit check uses the same replay layout.
+      auto single = cfg;
+      single.geom.index_kpool = 1;
+      CHECK(Glm5NextRollbackLayout(single).total_bytes == 257285120u);
     }
     // A score row and the following IDs share the idle KDA allocation during prefill.
     for (size_t blocks : {0u, 1023u, 1024u, 1025u, 2048u, 3072u, 65536u, 1u << 20}) {

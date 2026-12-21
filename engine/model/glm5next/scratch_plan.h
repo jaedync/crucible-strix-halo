@@ -183,6 +183,20 @@ struct DsaRadixCut {
   }
 };
 
+struct DsaRollbackBlocks {
+  int first;
+  int count;
+};
+
+// pos is the next write, not the last token. Earlier blocks can belong to a shared page.
+// Include the anchor and all drafts, but never clamp extra copies onto the last block.
+GLM5_DSA_HD constexpr DsaRollbackBlocks DsaRollbackRange(int pos, int max_ctx, int kpool, int max_drafts) {
+  const int first = pos / kpool;
+  if (pos >= max_ctx) return {first, 0};
+  const int last = max_drafts < max_ctx - pos ? pos + max_drafts : max_ctx - 1;
+  return {first, last / kpool - first + 1};
+}
+
 #undef GLM5_DSA_HD
 
 inline constexpr int kGlm5NextMaxMoeTasksPerBucket = 36864;
@@ -237,7 +251,8 @@ struct Glm5NextRollbackLayout {
     kda_num_heads = g.kda_num_heads;
     kda_head_dim = g.kda_head_dim;
     kpool = std::max(1, g.index_kpool);
-    n_saved_blocks = 2 + (max_drafts_cap / kpool);
+    // Worst alignment: the anchor occupies the last lane and all drafts start in the next block.
+    n_saved_blocks = 1 + static_cast<int>(CeilDiv(max_drafts_cap, kpool));
     idx_dim = g.index_head_dim;
     const size_t kw = static_cast<size_t>(g.KdaProjWidth());
     conv_bytes = CheckedMul3(static_cast<size_t>(std::max(0, g.kda_short_conv_kernel - 1)),

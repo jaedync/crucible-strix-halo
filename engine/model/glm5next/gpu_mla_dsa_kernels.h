@@ -1180,17 +1180,18 @@ __global__ void __launch_bounds__(128) Glm5NextDsaCompressOneBlockBf16Kernel(
 // Replaces up to 198 D2D memcpys + launches per T=4 verify AND makes MLA decode/verify 100% hipGraph-capturable!
 // Grid: 1 block, Block: 128 threads. SCRATCH=0.
 __global__ void __launch_bounds__(128) Glm5NextDsaCompressAndSnapAtPosBf16Kernel(
-    const int* __restrict__ d_pos, int T, int kpool, int dim, int max_blocks,
+    const int* __restrict__ d_pos, int T, int kpool, int dim, int max_ctx,
     const float* __restrict__ dsa_k_txd, const float* __restrict__ dsa_gate_txd,
     const float* __restrict__ ape_pxd, float* __restrict__ tail_k_pxd, float* __restrict__ tail_gate_pxd,
     uint16_t* __restrict__ kpool_bf16_bxd, uint8_t* __restrict__ snap_mla_base, size_t snap_step_stride,
-    size_t aligned_tail_bytes, size_t aligned_pool_row_bytes, int n_saved_blocks, int max_drafts_cap,
+    size_t aligned_tail_bytes, size_t aligned_pool_row_bytes, int max_drafts_cap,
     uint16_t* const* __restrict__ kpool_segs = nullptr, const int32_t* __restrict__ page_ids = nullptr,
     int blk_shift = 0) {
   if (T <= 0 || dim <= 0 || kpool <= 0 || kpool > kDsaMaxKpool) return;
   const int tid = static_cast<int>(threadIdx.x);
   const int pos0 = d_pos[0];
-  const int saved_tail_block = (pos0 > 0) ? ((pos0 - 1) / kpool) : 0;
+  // Graph replay can change d_pos without recapturing the kernel arguments.
+  const auto blocks = DsaRollbackRange(pos0, max_ctx, kpool, max_drafts_cap);
 
   for (int t = 0; t < T; ++t) {
     const int qpos = pos0 + t;
@@ -1244,8 +1245,8 @@ __global__ void __launch_bounds__(128) Glm5NextDsaCompressAndSnapAtPosBf16Kernel
           dst_tg[idx] = tail_gate_pxd[idx];
         }
         uint8_t* dst_p = dst + 2u * aligned_tail_bytes;
-        for (int bi = 0; bi < n_saved_blocks; ++bi) {
-          const int sb = (saved_tail_block + bi < max_blocks) ? (saved_tail_block + bi) : (max_blocks - 1);
+        for (int bi = 0; bi < blocks.count; ++bi) {
+          const int sb = blocks.first + bi;
           uint16_t* row_dst = reinterpret_cast<uint16_t*>(dst_p + static_cast<size_t>(bi) * aligned_pool_row_bytes);
           row_dst[d] = Glm5NextResolveKpool(kpool_bf16_bxd, kpool_segs, page_ids, sb, kpool, dim, blk_shift)[d];
         }
@@ -1269,8 +1270,7 @@ struct Glm5NextDsaSnapBatchArgs {
   int off[kMaxSnapSlots];
   int tc[kMaxSnapSlots];
   int pos0[kMaxSnapSlots];
-  int max_blocks[kMaxSnapSlots];
-  int saved_tail_block[kMaxSnapSlots];
+  DsaRollbackBlocks blocks[kMaxSnapSlots];
   int max_drafts_cap[kMaxSnapSlots];
   int blk_shift[kMaxSnapSlots];
 };
@@ -1279,15 +1279,14 @@ __global__ void __launch_bounds__(128) Glm5NextDsaCompressAndSnapBatchBf16Kernel
     Glm5NextDsaSnapBatchArgs args, int B, int kpool, int dim,
     const float* __restrict__ dsa_k_txd, const float* __restrict__ dsa_gate_txd,
     const float* __restrict__ ape_pxd, size_t snap_step_stride,
-    size_t aligned_tail_bytes, size_t aligned_pool_row_bytes, int n_saved_blocks) {
+    size_t aligned_tail_bytes, size_t aligned_pool_row_bytes) {
   const int b = static_cast<int>(blockIdx.x);
   if (b >= B || dim <= 0 || kpool <= 0 || kpool > kDsaMaxKpool) return;
   const int tid = static_cast<int>(threadIdx.x);
   const int tc = args.tc[b];
   const int off_b = args.off[b];
   const int pos0 = args.pos0[b];
-  const int max_blocks = args.max_blocks[b];
-  const int saved_tail_block = args.saved_tail_block[b];
+  const auto blocks = args.blocks[b];
   const int max_drafts_cap = args.max_drafts_cap[b];
   const int blk_shift = args.blk_shift[b];
   float* tail_k_pxd = args.tail_k[b];
@@ -1349,8 +1348,8 @@ __global__ void __launch_bounds__(128) Glm5NextDsaCompressAndSnapBatchBf16Kernel
           dst_tg[idx] = tail_gate_pxd[idx];
         }
         uint8_t* dst_p = dst + 2u * aligned_tail_bytes;
-        for (int bi = 0; bi < n_saved_blocks; ++bi) {
-          const int sb = (saved_tail_block + bi < max_blocks) ? (saved_tail_block + bi) : (max_blocks - 1);
+        for (int bi = 0; bi < blocks.count; ++bi) {
+          const int sb = blocks.first + bi;
           uint16_t* row_dst = reinterpret_cast<uint16_t*>(dst_p + static_cast<size_t>(bi) * aligned_pool_row_bytes);
           row_dst[d] = Glm5NextResolveKpool(kpool_bf16_bxd, kpool_segs, page_ids, sb, kpool, dim, blk_shift)[d];
         }
