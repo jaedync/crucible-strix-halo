@@ -476,17 +476,20 @@ class BatchConversationCache {
       refusal_ = "budget";
       return false;
     }
-    // Slot checkpoints and shared prefixes can leave less than one disk state of room, and a
-    // concurrent oversized staged read can push cache_.Outside() past room. Lookup consumes staged
-    // snapshots without inserting them into RAM, so bypass the budget cap while still enforcing
-    // HostReserve / keep_free and evicting eligible victims when host RAM is tight.
-    size_t room = cache_.Budget();
+    // Slot checkpoints and shared prefixes can leave less than one disk state of room, and an
+    // already-admitted oversized staged read can hold staged > room. Lookup consumes staged
+    // snapshots without inserting them into RAM, so bypass the budget cap only when this read
+    // or an already-staged oversized read exceeds room (never for two normal reads summing past
+    // room, and never due to writer-queue bytes), while still enforcing HostReserve / keep_free.
+    size_t shared_bytes = 0;
     if (incoming == CacheRetention::Session) {
       cache_.ForEach([&](const Item& item) {
-        if (item.snapshot->retention == CacheRetention::Shared) room -= item.bytes;
+        if (item.snapshot->retention == CacheRetention::Shared) shared_bytes += item.bytes;
       });
     }
-    const bool check_budget = bytes <= room && cache_.Outside() <= room - bytes;
+    const size_t room = cache_.Budget() > shared_bytes ? cache_.Budget() - shared_bytes : 0;
+    const size_t staged = staged_ ? staged_() : 0;
+    const bool check_budget = bytes <= room && staged <= room;
     read_ahead_ = std::move(read_ahead);
     read_ahead_evicted_ = std::move(evicted);
     keep_free_ = keep_free;
@@ -506,10 +509,10 @@ class BatchConversationCache {
   // that its own restore may use (every entry whose key starts the prompt key `prompt`) never leave for those saves.
   // Test 217: the handover copy of another session's point evicted the cold session's 49,152-token entry. Empty: off.
   void Hold(std::span<const int> prompt) { held_.assign(prompt.begin(), prompt.end()); }
-  // The word of the latest refusal, whatever the caller: "policy", "budget" or "memory" from a save's checks before
-  // Admit, "host", "protected" or "resident" from Admit, "spill" from MakeRoom. Each site writes both `refusal_` and
-  // `last_.refused`, so the latest event wins (L10, review 2: a refused save shadowed a later read's word, and the
-  // stage path then named the wrong reason).
+  // The word of the latest refusal, whatever the caller: "policy", "budget", "memory" or "present" from a save's
+  // checks before Admit, "host", "protected" or "resident" from Admit, "spill" from MakeRoom. Each site writes both
+  // `refusal_` and `last_.refused`, so the latest event wins (L10, review 2: a refused save shadowed a later read's
+  // word, and the stage path then named the wrong reason).
   const char* LastRefusal() const { return refusal_; }
   // A save of this state was refused after eviction (`LastRefusal` names why: host, protected or resident): a later
   // turn of the same conversation that finds nothing then names "not_saved" as its miss cause. A
@@ -1293,7 +1296,9 @@ class BatchConversationCache {
       return false;
     }
     // An empty cache would hold it: only live resume points stand in the way.
-    refusal_ = available + cache_.Bytes() >= reserve + host_bytes ? "protected" : "host";
+    const uint64_t need = host_bytes > UINT64_MAX - reserve ? UINT64_MAX : reserve + host_bytes;
+    const uint64_t have = cache_.Bytes() > UINT64_MAX - available ? UINT64_MAX : available + cache_.Bytes();
+    refusal_ = have >= need ? "protected" : "host";
     return false;
   }
   // The host memory that an eviction frees: the entry less its chunks that another snapshot also uses or that the

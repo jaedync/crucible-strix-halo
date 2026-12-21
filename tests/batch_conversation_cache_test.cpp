@@ -1815,5 +1815,50 @@ int main() {
     assert(!cache.CaptureTail(std::span<const int>(ids.data(), 16), policy, 100, reserve + 4096, [&] { return tail(16); }));
     assert(std::string_view(cache.LastRefusal()) == "present");
   }
+  {
+    // Round 2 H1 + L1 regressions:
+    // 1. Concurrent normal reads whose sum exceeds budget must still enforce budget (monotonicity):
+    //    MakeRoom(64) and MakeRoom(65) both refuse "protected" when protected A=64 and staged=64 under budget=128.
+    // 2. Writer-queue bytes in Outside() must not disable budget checks for normal reads.
+    // 3. Oversized MakeRoom beside a Shared frontier preserves the Shared entry and evicts Session victims only when
+    //    host RAM above reserve is tight.
+    BatchConversationCache<Snapshot> cache(128, ledger, 2, 0, false);
+    const uint64_t memory = uint64_t(64) << 30;
+    size_t staged = 0, queued = 0;
+    cache.SetOutside([&] { return staged; });
+    cache.SetQueued([&] { return queued; });
+    assert(cache.Capture(ids, policy, {16, CacheRetention::Session}, 64, memory, [&] { return snapshot(16); }));
+    staged = 64;
+    assert(!cache.MakeRoom(64, memory, [](std::span<const int>) { return false; }));
+    assert(std::string_view(cache.LastRefusal()) == "protected");
+    assert(!cache.MakeRoom(65, memory, [](std::span<const int>) { return false; }));
+    assert(std::string_view(cache.LastRefusal()) == "protected");
+    // Writer queue exceeding budget must not bypass budget enforcement for a normal read.
+    staged = 0;
+    queued = 256;
+    assert(!cache.MakeRoom(64, memory, [](std::span<const int>) { return false; }));
+    assert(std::string_view(cache.LastRefusal()) == "protected");
+    queued = 0;
+    // Also verify UINT64_MAX available does not wrap unsigned addition in refusal classification.
+    assert(!cache.MakeRoom(96, UINT64_MAX, [](std::span<const int>) { return false; }));
+    assert(std::string_view(cache.LastRefusal()) == "protected");
+
+    // Shared frontier (100 B) + evictable Session tail (200 B) under budget=400 B (room=300 B).
+    BatchConversationCache<Snapshot> mixed(400, ledger);
+    const uint64_t reserve = uint64_t(8) << 30;
+    const auto tail = [&](size_t length) {
+      auto s = std::make_shared<Snapshot>(); s->hist.assign(ids.begin(), ids.begin() + length);
+      s->resume.length = length; s->bytes.resize(32);
+      return std::shared_ptr<const Snapshot>(s);
+    };
+    assert(mixed.Capture(ids, policy, {16, CacheRetention::Shared}, 100, reserve + 4096, [&] { return snapshot(16); }));
+    assert(mixed.CaptureTail(std::span<const int>(ids.data(), 18), policy, 200, reserve + 4096, [&] { return tail(18); }));
+    // Oversized read (350 B > room 300 B) with ample host RAM keeps both entries.
+    assert(mixed.MakeRoom(350, reserve + 4096));
+    assert(mixed.Bytes() == 300);
+    // Oversized read (350 B > room 300 B) with tight host RAM (reserve + 200 B) evicts Session tail, keeps Shared.
+    assert(mixed.MakeRoom(350, reserve + 200));
+    assert(mixed.Bytes() == 100 && mixed.Find(ids, policy, 39, 40, 8));
+  }
   assert(ledger->allocated == ledger->released);
 }
