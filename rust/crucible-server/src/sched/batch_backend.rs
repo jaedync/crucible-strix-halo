@@ -78,6 +78,13 @@ pub struct BatchOptions {
     pub timings: Option<BatchTimings>,
 }
 
+pub(super) fn interleave_event_capacity(base: usize, every: i64, layers: i64) -> usize {
+    if every <= 0 {
+        return base;
+    }
+    base.max(32 + PASS_EVENTS * interleave_passes(every, layers))
+}
+
 impl Default for BatchOptions {
     fn default() -> Self {
         BatchOptions {
@@ -569,6 +576,10 @@ impl BatchedEngineBackend {
         batch.pack_enter = plan.pack_enter;
         batch.prefill_interleave = if check.prefill_interleave { options.prefill_interleave } else { 0 };
         batch.interleave_min_rows = options.interleave_min_rows;
+        if batch.prefill_interleave != 0 {
+            let mut cfg = shared.config_mut();
+            cfg.event_capacity = interleave_event_capacity(cfg.event_capacity, batch.prefill_interleave, cfg.model.layers);
+        }
         batch.packed_rows = environ.get("CRUCIBLE_PACKED_ROWS").cloned().unwrap_or_default();
         batch.spec_span = spec_span_rows(environ.get("CRUCIBLE_SPEC_SPAN").map(String::as_str).unwrap_or(""));
         batch.state_disk = check.state_disk;

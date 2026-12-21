@@ -670,12 +670,15 @@ class NemoServe final : public ServeBackend {
     else if (cmd.op == "verify_step") return Publish(cmd.ids, session_->VerifyStep(cmd.ids), true);
     else {
       const auto& pre_slot = Active(cmd.id, true);
-      const size_t chunk_rows = layout_.PrefillChunkRows(!cmd.ids.empty() || HasActiveDecoder(cmd.id));
+      const bool contended = !cmd.ids.empty() || HasActiveDecoder(cmd.id);
+      const size_t chunk_rows = layout_.PrefillChunkRows(contended, !cmd.ids.empty());
       const bool partial = pre_slot.prompt - pre_slot.cursor > chunk_rows;
       PartCallback part;
+      std::vector<uint64_t> live_decoders = cmd.ids;
       if (!cmd.ids.empty()) part = [&](const Events& events) {
-        const auto verified = Publish(cmd.ids, events, true);
+        const auto verified = Publish(live_decoders, events, true);
         sink_(R"({"event":"batch_part","op":"verify_step","pass_rows":)" + std::to_string(verified) + "}");
+        std::erase_if(live_decoders, [&](uint64_t did) { return !slots_.contains(did); });
       };
       const auto events = session_->Prefill(cmd.id, cmd.ids, cmd.every, part);
       CheckSession();

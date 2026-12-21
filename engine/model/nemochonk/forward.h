@@ -512,6 +512,9 @@ class Network final : public Model {
   bool AblateRequestMode() const override { return ablation_active_ && ablate_request_mode_; }
   void SetAblate(bool on) override { slot_->ablate = on; }
   int PassRows() const override { return exact_ ? kExactChunk : kChunk; }
+#ifdef __HIPCC__
+  bool SupportsLayerInterleave() const override { return !exact_; }
+#endif
   void Reset() override {
     if (!kv_slab_.Allocated()) Configure(1, false);
     slot_->live.Zero(kBank);
@@ -727,7 +730,12 @@ class Network final : public Model {
         case '-': Dense(l.dense,m); break;
         case 'E': Mixture(l.experts,m,false,shortcut_panel); break;
       }
-#ifndef __HIPCC__
+#ifdef __HIPCC__
+      if (!exact_ && !pass_ && !verifying_ && !fork_.Branched() && m > gpu::kMaxVerify &&
+          Pause().run && NemoInterleaveAfterLayer(int(i), Pause().every)) {
+        RunLayerPause(m, kPattern[i] == 'E');
+      }
+#else
       ApplyCpuAblate(i, a_->update, m);
       Ops::Write(a_->streams,a_->update,l.write,l.retention,m,kWidth);
 #endif
@@ -997,6 +1005,57 @@ class Network final : public Model {
     constexpr size_t offset = sizeof(a_->expert_mid)-kBank-(kWidth*sizeof(float));
     static_assert(offset >= gpu::kBatchRows*kMaxRouteK*kInner*sizeof(float));
     return reinterpret_cast<uint8_t*>(a_->expert_mid)+offset;
+  }
+  // Stash live prefill state in the untouched middle of a_->expert_mid while decoders step.
+  // Offset 64 MiB clears both DecodeBatch (<=16 MiB) and a 512-row FinishTail (<=40 MiB).
+  void RunLayerPause(int m, bool save_routed) {
+    constexpr size_t kStashOffset = size_t(64) << 20;
+    constexpr size_t kPromptTail = kBank + kWidth * sizeof(float);
+    constexpr size_t kMaxSaved =
+        size_t(kChunk) * (3 * size_t(kWidth) * sizeof(uint16_t) + 2 * size_t(kWidth) * sizeof(float));
+    static_assert(kStashOffset >= size_t(gpu::kBatchRows) * kMaxRouteK * kInner * sizeof(float));
+    static_assert(kStashOffset >= size_t(kMaxSlots) * kVocab * sizeof(float));
+    static_assert(kStashOffset >= size_t(512) * kTop * kInner / 2 * sizeof(float));
+    static_assert(kStashOffset >= size_t(512) * kernels::kGdpInput * sizeof(float));
+    static_assert(kStashOffset >= size_t(512) * kDenseWidth * sizeof(float));
+    static_assert(kStashOffset + kMaxSaved + kPromptTail <= sizeof(a_->expert_mid));
+
+    const size_t streams_bytes = size_t(m) * 3 * kWidth * sizeof(uint16_t);
+    const size_t update_bytes = size_t(m) * kWidth * sizeof(float);
+    const size_t routed_bytes = save_routed ? update_bytes : 0;
+    uint8_t* stash = reinterpret_cast<uint8_t*>(a_->expert_mid) + kStashOffset;
+    Buffer::Copy(stash, a_->packed_streams, streams_bytes);
+    Buffer::Copy(stash + streams_bytes, a_->update, update_bytes);
+    if (save_routed) Buffer::Copy(stash + streams_bytes + update_bytes, a_->routed, routed_bytes);
+
+    struct PauseGuard {
+      Network& net;
+      SlotState* slot;
+      bool prefill;
+      std::span<const MoeRoute> routes;
+      LayerPause pause;
+      std::span<const int> ov_rows;
+      std::span<const float> ov_embeds;
+      ~PauseGuard() {
+        net.slot_ = slot;
+        net.prefill_ = prefill;
+        net.SetActiveRoutes(routes);
+        net.RestorePause(std::move(pause));
+        net.override_rows_ = ov_rows;
+        net.override_embeds_ = ov_embeds;
+      }
+    } guard{*this, slot_, prefill_, ActiveRoutes(), Pause(), override_rows_, override_embeds_};
+
+    prefill_ = false;
+    SetActiveRoutes({});
+    ClearPause();
+    override_rows_ = {};
+    override_embeds_ = {};
+    guard.pause.run();
+
+    Buffer::Copy(a_->packed_streams, stash, streams_bytes);
+    Buffer::Copy(a_->update, stash + streams_bytes, update_bytes);
+    if (save_routed) Buffer::Copy(a_->routed, stash + streams_bytes + update_bytes, routed_bytes);
   }
 #endif
   static void CheckLaunch() {

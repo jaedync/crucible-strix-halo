@@ -39,6 +39,28 @@ struct DecodeRow {
   std::span<const int> lookup{};
   MoeRoute route{};
 };
+struct LayerPause {
+  int every = 0;
+  std::function<void()> run;
+};
+constexpr bool NemoLayerMatch(int layer, int every) {
+  constexpr int layers = int(kPattern.size());
+  return every > 0 && layer >= 1 && layer + 1 < layers && (layer + 1 + every / 2) % every == 0;
+}
+// Defer scheduled pauses immediately before an 'E' layer by one layer so a_->shortcut is dead.
+constexpr bool NemoInterleaveAfterLayer(int layer, int every) {
+  constexpr int layers = int(kPattern.size());
+  if (every <= 0 || layer < 1 || layer + 1 >= layers) return false;
+  if (kPattern[size_t(layer) + 1] == 'E') return false;
+  if (NemoLayerMatch(layer, every)) return true;
+  return kPattern[size_t(layer)] == 'E' && NemoLayerMatch(layer - 1, every);
+}
+constexpr int NemoInterleavePasses(int every) {
+  int passes = 0;
+  for (int layer = 0; layer < int(kPattern.size()); ++layer)
+    passes += NemoInterleaveAfterLayer(layer, every);
+  return passes;
+}
 // Return one past the last physical target row on the committed path.
 // This equals the committed length for linear windows. Only the callback
 // can sample: it owns the per-request penalties and stop rules.
@@ -111,6 +133,16 @@ class Model {
     }
   }
   virtual int PassRows() const { return kChunk; }
+  virtual bool SupportsLayerInterleave() const { return false; }
+  template<class F> void WithLayerPause(LayerPause pause, F run) {
+    struct Restore {
+      LayerPause& current;
+      LayerPause saved;
+      ~Restore() { current = std::move(saved); }
+    } restore{pause_, std::move(pause_)};
+    pause_ = std::move(pause);
+    run();
+  }
   virtual void Reset() = 0;
   virtual void SetRace(Race) {}
   virtual const Packet* Candidates(int) const { return nullptr; }
@@ -170,7 +202,14 @@ class Model {
   virtual void RestoreKvPage(int32_t /*page_id*/, const uint8_t* /*src_host*/) {}
   virtual void TransferPartialTail(int /*slot*/, int /*page_idx*/, int /*rem_tokens*/, uint8_t* /*host*/,
                                    bool /*restore*/, bool /*mtp*/) {}
+ protected:
+  const LayerPause& Pause() const { return pause_; }
+  void ClearPause() { pause_ = {}; }
+  void RestorePause(LayerPause pause) { pause_ = std::move(pause); }
+  std::span<const MoeRoute> ActiveRoutes() const { return routes_; }
+  void SetActiveRoutes(std::span<const MoeRoute> routes) { routes_ = routes; }
  private:
   std::span<const MoeRoute> routes_{};
+  LayerPause pause_{};
 };
 }  // namespace crucible::nemochonk

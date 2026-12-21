@@ -708,6 +708,7 @@ fn nano_interleave_reserves_one_pass_per_chunk() {
     let mut s = scripted();
     s.batch.shared.config_mut().model.arch = "nemochonk".into();
     s.batch.model_layers = 72;
+    s.batch.prefill_rows = Some(512);
     s.batch.interleave_min_rows = 0;
     let decoder = job_with(d(r#"{"ids":[1],"max_tokens":16}"#), super::scheduler::PASS_EVENTS);
     let mut ready = live(decoder.clone());
@@ -719,6 +720,84 @@ fn nano_interleave_reserves_one_pass_per_chunk() {
     }
     assert!(decoder.events.put_nowait(token(2, 2, 3)).is_ok());
     assert!(s.batch.interleave_decoders(1, 256).unwrap().is_empty());
+}
+
+#[test]
+fn nano_layer_interleave_reserves_multi_pass_at_2048() {
+    let mut s = scripted();
+    s.batch.shared.config_mut().model.arch = "nemochonk".into();
+    s.batch.model_layers = 72;
+    s.batch.prefill_rows = Some(2048);
+    s.batch.prefill_interleave = 8;
+    s.batch.interleave_min_rows = 256;
+    let need = super::scheduler::PASS_EVENTS * super::scheduler::interleave_passes(8, 72);
+    assert_eq!(super::scheduler::interleave_passes(8, 72), 9);
+    let decoder = job_with(d(r#"{"ids":[1],"max_tokens":64}"#), need);
+    let mut ready = live(decoder.clone());
+    ready.ready = true;
+    s.batch.active.insert(2, ready);
+    assert_eq!(s.batch.interleave_decoders(1, 2048).unwrap(), vec![2]);
+    // One fewer free event than all 9 passes must hold back the decoder cleanly.
+    assert!(decoder.events.put_nowait(token(2, 2, 3)).is_ok());
+    assert!(s.batch.interleave_decoders(1, 2048).unwrap().is_empty());
+}
+
+#[test]
+fn nano_layer_interleave_multi_part_prunes_finished_decoder_and_switches_to_solo_tree() {
+    let mut s = scripted();
+    s.batch.shared.config_mut().model.arch = "nemochonk".into();
+    s.batch.streams = 8;
+    s.batch.model_layers = 72;
+    s.batch.prefill_rows = Some(2048);
+    s.batch.prefill_interleave = 8;
+    s.batch.interleave_min_rows = 256;
+    let cap = 32 + super::scheduler::PASS_EVENTS * super::scheduler::interleave_passes(8, 72);
+    let j1 = job_with(d(r#"{"ids":[1],"max_tokens":2,"spec":5}"#), cap);
+    let j2 = job_with(d(r#"{"ids":[1],"max_tokens":64,"spec":5}"#), cap);
+    let pf = job_with(d(&format!(r#"{{"ids":{},"max_tokens":8}}"#, range_ids(4096))), cap);
+    for (id, j, ready, count) in [(1, j1.clone(), true, 1), (2, j2.clone(), true, 1), (3, pf.clone(), false, 0)] {
+        let mut e = live(j);
+        e.generation = id;
+        e.ready = ready;
+        e.count = count;
+        e.prefilled = if ready { 1 } else { 0 };
+        s.batch.active.insert(id, e);
+    }
+    s.link.push([
+        // Pass 1: both decoders step (2-decoder verify cap = 4 + 4 = 8 rows); decoder 1 finishes.
+        token(1, 1, 10),
+        v(r#"{"event":"done","request_id":1,"slot_generation":1,"finish_reason":"length","prompt_tokens":1,"completion_tokens":2}"#),
+        token(2, 2, 20),
+        v(r#"{"event":"batch_part","op":"verify_step","pass_rows":8}"#),
+        // Pass 2 & 3: solo decoder 2 steps with single-slot depth-5 tree (8 rows!).
+        token(2, 2, 21),
+        v(r#"{"event":"batch_part","op":"verify_step","pass_rows":8}"#),
+        token(2, 2, 22),
+        v(r#"{"event":"batch_part","op":"verify_step","pass_rows":8}"#),
+        v(r#"{"event":"batch_end","op":"prefill","cursor":2048}"#),
+    ]);
+    s.batch.prefill(3).unwrap();
+    assert!(!s.batch.active.contains_key(&1));
+    assert_eq!(s.batch.active[&2].count, 4);
+    assert_eq!(s.batch.active[&3].prefilled, 2048);
+}
+
+#[test]
+fn nano_event_capacity_grows_for_72_layer_interleave() {
+    use super::batch_backend::interleave_event_capacity;
+    assert_eq!(interleave_event_capacity(86, 0, 72), 86);
+    // Default every=8 on 72-layer Nano: 9 passes * PASS_EVENTS (9) + 32 = 113 (> 48-layer default 86).
+    let at8 = interleave_event_capacity(86, 8, 72);
+    assert_eq!(at8, 32 + super::scheduler::PASS_EVENTS * 9);
+    assert!(at8 > 86);
+    // Extreme every=1 on 72-layer Nano: 70 passes * PASS_EVENTS + 32.
+    let at1 = interleave_event_capacity(86, 1, 72);
+    assert_eq!(at1, 32 + super::scheduler::PASS_EVENTS * super::scheduler::interleave_passes(1, 72));
+    for every in 1..=47 {
+        let cap = interleave_event_capacity(86, every, 72);
+        let need = super::scheduler::PASS_EVENTS * super::scheduler::interleave_passes(every, 72);
+        assert!(cap >= need + 32, "every={every} cap={cap} need={need}");
+    }
 }
 
 #[test]
@@ -2594,7 +2673,7 @@ fn test_phase2c_audit_regressions_c1_h2_m1_m4_l2() {
         s.batch.shared.config_mut().model.arch = "nemochonk".into();
         s.batch.prefill_rows = Some(4096);
         let j1 = job_with(d(&format!(r#"{{"ids": {}, "max_tokens": 10}}"#, range_ids(512))), 11);
-        let j2 = job_with(d(r#"{"ids": [1, 2, 3, 4], "max_tokens": 10}"#), 12);
+        let j2 = job_with(d(r#"{"ids": [1, 2, 3, 4], "max_tokens": 10}"#), 128);
         let j3 = job_with(d(r#"{"ids": [5, 6, 7, 8], "max_tokens": 10}"#), 13);
         let mut e1 = live(j1);
         e1.generation = 1;

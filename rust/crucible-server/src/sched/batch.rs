@@ -2702,8 +2702,11 @@ impl Batch {
         if self.prefill_interleave == 0 || rows <= SMALL_ROW_CHUNK || rows < self.interleave_min_rows {
             return Ok(vec![]);
         }
-        // Nano runs one verify pass before a whole chunk, not one pass per layer interval.
-        let need = if self.shared.config().model.arch == "nemochonk" {
+        // Multi-pass layer-boundary interleave needs queue room for every pass of this chunk.
+        // Only the legacy 512-row exact/fallback Nano grid runs a single pre-chunk verify pass.
+        let nano_single_pass = self.shared.config().model.arch == "nemochonk"
+            && self.prefill_rows.is_some_and(|r| r <= NANO_CONTENDED_ROWS);
+        let need = if nano_single_pass {
             PASS_EVENTS
         } else {
             PASS_EVENTS * interleave_passes(self.prefill_interleave, self.model_layers)
@@ -2836,14 +2839,14 @@ impl Batch {
         Ok(())
     }
 
-    // Nano cannot yield inside a native prefill pass. Prefer a few ordinary steps to widening the
-    // contended chunk: every step rechecks cancellation, pauses, output room and new arrivals.
+    // Let a short solo Nano decoder finish in a bounded burst so waiting long prompts can resume
+    // uncontended 4096-row chunks, while rechecking cancellation, pauses, output room and new arrivals.
     fn nano_tail(&self, ready: &[u64], pending: &[PendingPrefill]) -> bool {
         let [id] = ready else { return false };
         if pending.is_empty()
             || self.prefill_interleave == 0
-            || self.prefill_rows != Some(NANO_CONTENDED_ROWS)
-            || self.interleave_min_rows > NANO_CONTENDED_ROWS
+            || !matches!(self.prefill_rows, Some(NANO_CONTENDED_ROWS | 2048))
+            || self.interleave_min_rows > self.prefill_rows.unwrap_or(0)
             || self.shared.config().model.arch != "nemochonk"
             // A decoder with a full output queue still keeps the engine on the contended grid.
             || self.active.iter().any(|(peer, entry)| peer != id && entry.ready)

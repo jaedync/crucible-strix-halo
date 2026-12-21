@@ -471,7 +471,8 @@ class NemoSession final : public ffi::SessionBackend {
   }
   ffi::SessionInfo Info() const override {
     const int rows = model_.PassRows();
-    return {int(slots_.size()),capacity_,slots_.size()==1 ? rows : std::min(rows,512),rows};
+    const int contended_cap = model_.SupportsLayerInterleave() ? 2048 : 512;
+    return {int(slots_.size()),capacity_,slots_.size()==1 ? rows : std::min(rows,contended_cap),rows};
   }
   bool Poisoned() const override { return poisoned_; }
   void Settle() override {
@@ -676,11 +677,37 @@ class NemoSession final : public ffi::SessionBackend {
     Check(!s.progress.completion_tokens, "invalid prefill");
     // Choose chunk size before part() so a decoder finishing inside VerifyStep
     // cannot desynchronize NemoSession and NemoServe on this chunk.
-    const int chunk_rows = Info().PrefillChunkRows(!decoders.empty() || HasActiveDecoder(id));
-    // The native prefill pass is indivisible. Run one complete verification
-    // before each bounded chunk, never between target and commit.
+    const bool contended = !decoders.empty() || HasActiveDecoder(id);
+    const int chunk_rows = Info().PrefillChunkRows(contended, !decoders.empty());
     if (!decoders.empty()) {
       Check(every>0 && part, "interleaved prefill needs a callback and interval");
+      const int end = std::min(s.cursor + chunk_rows, int(s.request.ids.size()));
+      const int span_rows = end - s.cursor;
+      // Worst-case single VerifyStep needs up to 2 pages per decoder (shared tail CoW + boundary cross).
+      const uint64_t min_pages = uint64_t(decoders.size()) * 2 + 2;
+      const bool pool_room = !paged_ ||
+          uint64_t(kv_pool_->AllocatableFreePages()) + uint64_t(kv_pool_->Counts().cold_cached_pages) >= min_pages;
+      if (model_.SupportsLayerInterleave() && span_rows >= 256 && pool_room) {
+        // Validate decoder IDs up front before modifying prefill state.
+        (void)Resolve(decoders, true);
+        const int passes = NemoInterleavePasses(every);
+        LayerPauseState state{decoders, every, chunk_rows, passes, passes, part, s.index, 0.0};
+        struct ClearPauseState {
+          LayerPauseState*& active;
+          uint64_t& pinned;
+          uint64_t& pinned_seq;
+          ~ClearPauseState() { active = nullptr; pinned = 0; pinned_seq = 0; }
+        } clear{layer_pause_, pinned_prefill_id_, pinned_prefill_pool_seq_id_};
+        layer_pause_ = &state;
+        pinned_prefill_id_ = id;
+        pinned_prefill_pool_seq_id_ = s.pool_seq_opened ? s.pool_seq_id : 0;
+        return Guard([&] {
+          Events out;
+          PrefillOne(s, out, chunk_rows);
+          return out;
+        });
+      }
+      // Fallback for exact/CPU models, short tails (<256 rows), full cache hits, or near-full KV pool.
       part(VerifyStep(decoders));
       // Interleaved decode may have LIFO-paused this prefilling slot (newest sequence) during VerifyStep (C1).
       if (s.id != id) return {};
@@ -823,10 +850,45 @@ class NemoSession final : public ffi::SessionBackend {
         model_.WithRoutes({&s.route.thinking, 1}, [&] { prefill_to(routed_end); });
       if (s.cursor < end) prefill_to(end);
     }
+    // M1: if sub-span splits kept every non-final sub-span <256 rows, yield once before returning.
+    if ((!final || !s.request.max_tokens) && layer_pause_ &&
+        layer_pause_->passes_left == layer_pause_->initial_passes) {
+      RunInterleaveDecode();
+    }
     if (final && !s.route.Routed() && s.cache.live && s.request.max_tokens > 1) model_.SavePrompt();
     if (final && s.request.max_tokens) Emit(s,out,0);
-    s.progress.prefill_seconds += Seconds(start);
+    const double pause_s = layer_pause_ ? layer_pause_->decode_seconds : 0.0;
+    s.progress.prefill_seconds += std::max(0.0, Seconds(start) - pause_s);
     if (final) Finish(s,out);
+  }
+  void RunInterleaveDecode() {
+    auto* st = layer_pause_;
+    if (!st || st->passes_left <= 0 || st->live_decoders.empty()) return;
+    if (paged_ &&
+        uint64_t(kv_pool_->AllocatableFreePages()) + uint64_t(kv_pool_->Counts().cold_cached_pages) <
+            uint64_t(st->live_decoders.size()) * 2 + 2) {
+      return;
+    }
+    struct Suspend {
+      LayerPauseState*& ptr;
+      LayerPauseState* saved;
+      nemochonk::Model& model;
+      int slot_index;
+      ~Suspend() {
+        ptr = saved;
+        model.Select(slot_index);
+      }
+    } suspend{layer_pause_, st, model_, st->prefill_slot_index};
+    layer_pause_ = nullptr;
+    const auto t0 = Clock::now();
+    Events ev;
+    model_.WithRoutes({}, [&] { ev = VerifyStep(st->live_decoders); });
+    st->decode_seconds += Seconds(t0);
+    --st->passes_left;
+    st->part(ev);
+    std::erase_if(st->live_decoders, [&](uint64_t did) {
+      return !std::any_of(slots_.begin(), slots_.end(), [&](const Slot& sl) { return sl.id == did; });
+    });
   }
   void PrefillTo(Slot& s, std::span<const int> prompt, int end, bool final) {
     // A resumed chunk can end between the last full page and the upcoming capture frontier.
@@ -852,18 +914,34 @@ class NemoSession final : public ffi::SessionBackend {
         }
       }
       auto run_span = [&](std::span<const int> span, int span_pos, int span_logits) {
-        if (!s.images.empty()) {
-          std::vector<int> local_rows;
-          std::vector<float> flat_embeds;
-          CollectChunkOverrides(s.encoded_images, span_pos, int(span.size()), local_rows, flat_embeds);
-          if (!local_rows.empty()) {
-            model_.PrefillWithOverrides(span, span_pos, span_logits, want_mtp, local_rows, flat_embeds);
+        auto exec_prefill = [&] {
+          if (!s.images.empty()) {
+            std::vector<int> local_rows;
+            std::vector<float> flat_embeds;
+            CollectChunkOverrides(s.encoded_images, span_pos, int(span.size()), local_rows, flat_embeds);
+            if (!local_rows.empty()) {
+              model_.PrefillWithOverrides(span, span_pos, span_logits, want_mtp, local_rows, flat_embeds);
+            } else {
+              model_.Prefill(span, span_pos, span_logits, want_mtp);
+            }
           } else {
+            // A later request can enable MTP on a prefix produced with spec=0.
             model_.Prefill(span, span_pos, span_logits, want_mtp);
           }
+        };
+        if (layer_pause_ && layer_pause_->passes_left > 0 && !layer_pause_->live_decoders.empty() &&
+            int(span.size()) >= 256) {
+          const int scaled = int((int64_t(layer_pause_->every) * layer_pause_->chunk_rows +
+                                  int64_t(span.size()) - 1) / int64_t(span.size()));
+          const int sub_every = std::min(int(kPattern.size()) - 1, std::max(layer_pause_->every, scaled));
+          model_.WithLayerPause({sub_every, [&] { RunInterleaveDecode(); }}, exec_prefill);
         } else {
-          // A later request can enable MTP on a prefix produced with spec=0.
-          model_.Prefill(span, span_pos, span_logits, want_mtp);
+          // M1: if boundary splits kept every sub-span <256 rows, run one verify pass before
+          // the final logit-producing sub-span so Emit() reads fresh prefill logits.
+          if (span_logits > 0 && layer_pause_ && layer_pause_->passes_left == layer_pause_->initial_passes) {
+            RunInterleaveDecode();
+          }
+          exec_prefill();
         }
         // A routed refresh has no release-time replay. Publish its prompt only
         // after the target and any required draft rows are complete.
@@ -925,8 +1003,9 @@ class NemoSession final : public ffi::SessionBackend {
       InvalidateLive(s);
     }
     const size_t prompt=s.request.ids.size();
-    if (slots_.size()>1 && model_.NeedsRebase() && s.cache.ids.size()>prompt+Info().pass_rows)
-      s.cache.ids.resize(prompt+Info().pass_rows);
+    const size_t rebase_cap = size_t(std::min(Info().pass_rows, 512));
+    if (slots_.size()>1 && model_.NeedsRebase() && s.cache.ids.size()>prompt+rebase_cap)
+      s.cache.ids.resize(prompt+rebase_cap);
     if (paged_) {
       FinishPagedRelease(s, prompt);
     } else {
@@ -1695,8 +1774,9 @@ class NemoSession final : public ffi::SessionBackend {
     if (gr.status != GrowStatus::Ok && allow_preempt) {
       pressure_ceiling_ = true;
       // Multi-session ceiling: preempt newest active sequence (LIFO) until this older sequence fits or self-pauses.
+      // Exclude any in-progress pinned prefilling sequence so decoders preempt newer decoders or self-pause cleanly.
       while (gr.status != GrowStatus::Ok && kv_pool_->ActiveSequenceCount() > 1) {
-        const auto newest_seq = kv_pool_->NewestActiveSequence(0);
+        const auto newest_seq = kv_pool_->NewestActiveSequence(pinned_prefill_pool_seq_id_);
         if (!newest_seq.has_value()) break;
         if (*newest_seq == s.pool_seq_id) {
           // Find our index in batch to attach the pause event directly after our token(s).
@@ -1719,7 +1799,7 @@ class NemoSession final : public ffi::SessionBackend {
             break;
           }
         }
-        if (!victim) break;
+        if (!victim || (pinned_prefill_id_ && victim->id == pinned_prefill_id_)) break;
         Events* vdst = &extra_events;
         for (size_t k = 0; k < batch_len; ++k) {
           if (batch[k] == victim) {
@@ -1968,6 +2048,19 @@ class NemoSession final : public ffi::SessionBackend {
   size_t off_grid_used_bytes_ = 0;
   uint64_t pruned_at_evictions_ = 0;
   bool prune_recheck_ = false;  // a candidate waited for a pending spill write
+  struct LayerPauseState {
+    std::vector<uint64_t> live_decoders;
+    int every = 0;
+    int chunk_rows = 0;
+    int initial_passes = 0;
+    int passes_left = 0;
+    ffi::PartCallback part;
+    int prefill_slot_index = 0;
+    double decode_seconds = 0.0;
+  };
+  LayerPauseState* layer_pause_ = nullptr;
+  uint64_t pinned_prefill_id_ = 0;
+  uint64_t pinned_prefill_pool_seq_id_ = 0;
   std::vector<Slot> slots_;
 };
 class NemoClaim {
