@@ -221,6 +221,13 @@ __global__ void __launch_bounds__(256) FrontPrefill(LinJob j, Store store) {
 template<int K, int R = 1, class Store>
 inline void Launch(const LinJob& j, Store store, hipStream_t stream, bool prefill = false) {
   if (prefill || j.R > 8) {
+    // Check both 32-bit raw-buffer extents used by PrefillWideBody<..., FRONT=true>.
+    // Divide first so very large I, O or R cannot overflow the check.
+    constexpr size_t tile_bytes = size_t(TileDwords(K)) * sizeof(uint32_t);
+    if (size_t(j.O / 16) > UINT32_MAX / tile_bytes / size_t(j.I / 16))
+      throw std::invalid_argument("fused mul1 weight offset exceeds 32 bits");
+    if (size_t(j.R) > UINT32_MAX / (size_t(j.I) * sizeof(__half)))
+      throw std::invalid_argument("fused mul1 activation extent exceeds 32 bits");
     PackInput<<<dim3(j.I / 128, j.R), 32, 0, stream>>>(j);
     HIP_OK(hipGetLastError());
     const int rows = PrefillRows(j.R);

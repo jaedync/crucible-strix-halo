@@ -151,6 +151,18 @@ static bool CheckBatchInvariance(int inputs, int splits) {
   large.O = 1 << 25;
   if (size_t(inputs / 16) * (large.O / 16) * T * sizeof(uint32_t) <= UINT32_MAX) return false;
   if (!throws(large)) return false;
+  if (!throws(large, true)) return false;
+  LinJob large_prefill_r = large;
+  large_prefill_r.R = 9;
+  if (!throws(large_prefill_r)) return false;
+  // Also reject prefill activation buffers exceeding 32-bit raw-buffer extent.
+  LinJob huge_act = bad;
+  huge_act.I = 40960;
+  huge_act.lds = huge_act.I;
+  huge_act.S = 40;
+  huge_act.R = 65535;
+  if (size_t(huge_act.R) * size_t(huge_act.I) * sizeof(__half) <= UINT32_MAX) return false;
+  if (!throws(huge_act, true)) return false;
   bad.partial = nullptr;
   if (!throws(bad)) return false;
   bad.partial = partial.p; bad.done = nullptr;
