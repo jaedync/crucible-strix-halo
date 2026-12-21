@@ -746,7 +746,17 @@ fn nano_lookup_can_verify_more_rows_than_the_mtp_depth() {
 
 #[test]
 fn nano_counts_only_single_slot_tree_siblings() {
-    for (streams, spec, limit) in [(1, 2, 3), (1, 3, 6), (1, 4, 7), (1, 5, 8), (4, 5, 4), (8, 4, 4)] {
+    // Issue #270: a single active Nano decoder uses tree siblings regardless of configured stream count.
+    for (streams, spec, limit) in [
+        (1, 2, 3),
+        (1, 3, 6),
+        (1, 4, 7),
+        (1, 5, 8),
+        (4, 3, 6),
+        (4, 5, 8),
+        (8, 4, 7),
+        (8, 5, 8),
+    ] {
         for rows in [limit, limit + 1] {
             let mut s = scripted();
             s.batch.shared.config_mut().model.arch = "nemochonk".into();
@@ -760,7 +770,27 @@ fn nano_counts_only_single_slot_tree_siblings() {
                 v(&format!(r#"{{"event":"batch_end","op":"spec_step","pass_rows":{rows}}}"#)),
             ]);
             let result = s.batch.command(d(r#"{"op":"spec_step","request_id":1}"#), None);
-            assert_eq!(result.is_ok(), rows == limit, "streams={streams} spec={spec} rows={rows}");
+            assert_eq!(result.is_ok(), rows == limit, "single streams={streams} spec={spec} rows={rows}");
+        }
+    }
+    // Multi-decoder passes cap MTP depth at 3 per decoder (no tree siblings: 4 rows per slot).
+    for (streams, spec, limit) in [(4, 5, 8), (8, 4, 8)] {
+        for rows in [limit, limit + 1] {
+            let mut s = scripted();
+            s.batch.shared.config_mut().model.arch = "nemochonk".into();
+            s.batch.streams = streams;
+            for id in 1..=2 {
+                let mut entry = live(job(&format!(r#"{{"ids":[1],"max_tokens":16,"spec":{spec}}}"#)));
+                entry.generation = id;
+                s.batch.active.insert(id, entry);
+            }
+            s.link.push([
+                token(1, 1, 3),
+                token(2, 2, 4),
+                v(&format!(r#"{{"event":"batch_end","op":"verify_step","pass_rows":{rows}}}"#)),
+            ]);
+            let result = s.batch.command(d(r#"{"op":"verify_step","request_ids":[1,2]}"#), None);
+            assert_eq!(result.is_ok(), rows == limit, "multi streams={streams} spec={spec} rows={rows}");
         }
     }
 }
@@ -806,7 +836,8 @@ fn nano_counts_verified_rows_including_rejected_drafts() {
 
 #[test]
 fn nano_interleaved_rows_must_cover_the_tokens_and_fit_the_request() {
-    for rows in ["1", "3", "5", "true", "null", "3.0"] {
+    // With spec=3 and one active interleaved decoder, TreeRows(3) = 6 rows fit; 1 (< emitted 2) and 7 (> 6) fail.
+    for rows in ["1", "3", "6", "7", "true", "null", "3.0"] {
         let mut s = scripted();
         s.batch.shared.config_mut().model.arch = "nemochonk".into();
         s.batch.active.insert(1, live(job(r#"{"ids":[1],"max_tokens":4}"#)));
@@ -821,9 +852,9 @@ fn nano_interleaved_rows_must_cover_the_tokens_and_fit_the_request() {
             batch_end("prefill"),
         ]);
         let result = s.batch.command(d(r#"{"op":"prefill","request_id":1,"request_ids":[2],"every":1}"#), None);
-        if rows == "3" {
+        if rows == "3" || rows == "6" {
             result.unwrap();
-            assert_eq!(int_of(decoder.turn_get("pass_rows").as_ref()), Some(3));
+            assert_eq!(int_of(decoder.turn_get("pass_rows").as_ref()), Some(rows.parse::<i64>().unwrap()));
         } else {
             assert!(err_is_runtime(result), "{rows}");
             assert!(decoder.events.is_empty());

@@ -99,6 +99,7 @@ inline void Network::ProposeBatch(std::span<const DecodeRow> rows,gpu::Windows& 
       const auto& w=windows[i];
       if (w.stopped || step>=r.depth) continue;
       auto& s=*slots_[r.slot];
+      if (!exact_ && s.prior.Data()) Require(s.prior_valid,"proposal needs a target row");
       active[p.count]=int(i);
       p.source[p.count]=step ? w.feedback : s.Anchor();
       p.prior[p.count]=reinterpret_cast<float*>(s.prior.Data());
@@ -173,6 +174,7 @@ inline void Network::CommitBatch(std::span<const DecodeRow> rows,const gpu::Wind
       // A one-slot lookup miss returns to scalar drafting on the next pass.
       float* prior=slots_[1] ? reinterpret_cast<float*>(s.prior.Data()) : a_->logits;
       Buffer::Copy(prior,Scores()+last*kVocab,kVocab*sizeof(float));
+      if (slots_[1]) s.prior_valid=true;
     }
     // The ABI may copy only emitted rows, never a rejected suffix.
     for (int j=w.first;j<=last;++j) published_[logit_rows_++]=j;
@@ -183,7 +185,7 @@ inline void Network::CommitBatch(std::span<const DecodeRow> rows,const gpu::Wind
 
 inline void Network::VerifyTree(int pos,TreeWindow window,MoeRoute route,const AcceptRows& accept) {
   const auto fork=window.fork;
-  Require(!exact_ && !slots_[1] && pos>0 && window.Valid() && pos<=cap_-window.count,
+  Require(!exact_ && pos>0 && window.Valid() && pos<=cap_-window.count,
           "invalid tree window");
   for (int token:window.Input()) Require(token>=0 && token<kVocab,"invalid tree input");
   Save();
@@ -224,11 +226,12 @@ inline void Network::VerifyTree(int pos,TreeWindow window,MoeRoute route,const A
 }
 
 inline void Network::DecodeBatch(std::span<const DecodeRow> rows,const AcceptRows& accept) {
-  if (!exact_ && metadata_.Data() && !slots_[1] && rows.size()==1 && rows[0].depth>=3 &&
+  if (!exact_ && metadata_.Data() && rows.size()==1 && rows[0].depth>=3 &&
       rows[0].mtp && rows[0].lookup.empty()) {
     const auto& r=rows.front();
-    Require(!r.slot && r.depth<=kTreeDepth && r.pos>0 && r.pos<cap_-r.depth,"invalid tree span");
-    Select(0);
+    Require(r.slot>=0 && r.slot<kMaxSlots && slots_[r.slot] && r.depth<=kTreeDepth &&
+            r.pos>0 && r.pos<cap_-r.depth,"invalid tree span");
+    Select(r.slot);
     Race gather=slot_->race;
     if (!gather.temperature) { gather.temperature=1; gather.margin=-6; }
     bool paired_step1=false;
@@ -264,7 +267,7 @@ inline void Network::DecodeBatch(std::span<const DecodeRow> rows,const AcceptRow
                                 std::min(cap_-r.pos,TreeRows(r.depth)),allow_pair);
     return VerifyTree(r.pos,window,r.route,accept);
   }
-  if (!metadata_.Data() || (!slots_[1] && rows.size()==1 && rows[0].lookup.empty()))
+  if (!metadata_.Data() || (rows.size()==1 && rows[0].lookup.empty()))
     return Model::DecodeBatch(rows,accept);
   Require(!rows.empty() && rows.size()<=kMaxSlots,"invalid slot batch");
   gpu::Windows windows{};

@@ -4500,4 +4500,41 @@ int main(int argc,char** argv) {
     assert(session.GdpLruSizeForTest() == session.GdpCheckpointCountForTest());
     std::puts("NemoChonk shared host checkpoint budget test passed");
   }
+  // 3) Issue #270: multi-slot server keeps depth=5 when one decoder is active (even on non-zero slot),
+  //    caps at depth=3 while two decoders share a batch, and restores depth=5 when solo again.
+  {
+    struct DepthSpy : Packed {
+      std::vector<std::vector<std::pair<int, int>>> calls;
+      void DecodeBatch(std::span<const DecodeRow> rows, const AcceptRows& accept) override {
+        std::vector<std::pair<int, int>> seen;
+        for (const auto& r : rows) seen.emplace_back(r.slot, r.depth);
+        calls.push_back(std::move(seen));
+        Packed::DecodeBatch(rows, accept);
+      }
+    };
+    DepthSpy spy;
+    NemoSession session(spy, 256, true, 0, false, 8);
+    OpenRequest r;
+    r.ids = {1, 2, 3, 4};
+    r.max_tokens = 32;
+    r.spec = 5;
+    r.default_stop = false;
+    session.Open(1, r);
+    session.PrefillBatch({1});
+    session.SpecStep(1);
+    assert(spy.calls.size() == 1 && spy.calls.back().size() == 1 && spy.calls.back()[0].second == 5);
+    // Open a second request (slot 1): while both decode together, depth caps at 3.
+    OpenRequest r2 = r;
+    r2.ids = {1, 5, 6, 7};
+    session.Open(2, r2);
+    session.PrefillBatch({2});
+    session.VerifyStep({1, 2});
+    assert(spy.calls.back().size() == 2 && spy.calls.back()[0].second == 3 && spy.calls.back()[1].second == 3);
+    // Close slot 0; solo decode on non-zero slot 1 restores full depth=5.
+    session.Close(1);
+    session.SpecStep(2);
+    assert(spy.calls.back().size() == 1 && spy.calls.back()[0].first == 1 && spy.calls.back()[0].second == 5);
+    session.Close(2);
+    std::puts("NemoChonk multi-slot single-active depth-5 test passed");
+  }
 }
