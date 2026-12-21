@@ -44,6 +44,10 @@ def _terminate_group(proc: subprocess.Popen) -> None:
         pass
 
 
+def _handle_sigterm(signum, frame):
+    raise SystemExit(128 + signum)
+
+
 def dump_logits(
     binary: str,
     ckpt: str,
@@ -79,6 +83,9 @@ def dump_logits(
         stdout, stderr = proc.communicate(timeout=timeout)
     except BaseException:
         _terminate_group(proc)
+        for pipe in (proc.stdout, proc.stderr):
+            if pipe is not None:
+                pipe.close()
         raise
     if proc.returncode != 0:
         raise subprocess.CalledProcessError(proc.returncode, cmd, output=stdout, stderr=stderr)
@@ -143,41 +150,45 @@ def main(argv=None) -> int:
         ap.error("Invalid token IDs, insufficient prompt length or invalid step count")
     failed = False
 
-    with tempfile.TemporaryDirectory(prefix="qwen4_kld_") as td:
-        ref_bin = str(Path(td) / "ref.bin")
-        ref_ids = dump_logits(args.bin, args.ref, args.ids_file, prompt_len, args.steps, ref_bin, timeout=args.timeout)
-        ref_arr = np.fromfile(ref_bin, dtype=np.float32).reshape(-1, VOCAB)
-        print(f"REF  {Path(args.ref).name}: {ref_arr.shape[0]} positions")
-        if len(ref_ids) != args.steps or len(ref_arr) != args.steps or not np.isfinite(ref_arr).all():
-            print("Invalid reference IDs or logits")
-            return 1
-        for index, cand in enumerate(args.cand):
-            cand_bin = str(Path(td) / f"candidate-{index}.bin")
-            cand_ids = dump_logits(args.bin, cand, args.ids_file, prompt_len, args.steps, cand_bin, timeout=args.timeout)
-            cand_arr = np.fromfile(cand_bin, dtype=np.float32).reshape(-1, VOCAB)
-            if len(cand_ids) != args.steps or len(cand_arr) != args.steps or not np.isfinite(cand_arr).all():
-                print("Invalid candidate IDs or logits")
+    prev_sigterm = signal.signal(signal.SIGTERM, _handle_sigterm)
+    try:
+        with tempfile.TemporaryDirectory(prefix="qwen4_kld_") as td:
+            ref_bin = str(Path(td) / "ref.bin")
+            ref_ids = dump_logits(args.bin, args.ref, args.ids_file, prompt_len, args.steps, ref_bin, timeout=args.timeout)
+            ref_arr = np.fromfile(ref_bin, dtype=np.float32).reshape(-1, VOCAB)
+            print(f"REF  {Path(args.ref).name}: {ref_arr.shape[0]} positions")
+            if len(ref_ids) != args.steps or len(ref_arr) != args.steps or not np.isfinite(ref_arr).all():
+                print("Invalid reference IDs or logits")
                 return 1
-            # Compare up to the first greedy divergence (exact same prefix context!)
-            same = 0
-            for a, b in zip(ref_ids, cand_ids):
-                if a == b:
-                    same += 1
-                else:
-                    break
-            matched_pos = min(ref_arr.shape[0], cand_arr.shape[0], same + 1)
-            m = compute_kld_metrics(ref_arr[:matched_pos], cand_arr[:matched_pos])
-            if matched_pos < args.min_scored:
-                print(f"Need at least {args.min_scored} shared-prefix scores")
-                failed = True
-            if args.max_kl is not None and m["mean_kl"] > args.max_kl:
-                failed = True
-            print(
-                f"CAND {Path(cand).name}: same_prefix={same}/{len(ref_ids)} "
-                f"scored={m['positions']} mean_kl={m['mean_kl']:.17g} "
-                f"median_kl={m['median_kl']:.5f} p95_kl={m['p95_kl']:.5f} "
-                f"top1={m['top1_agree'] * 100:.1f}%"
-            )
+            for index, cand in enumerate(args.cand):
+                cand_bin = str(Path(td) / f"candidate-{index}.bin")
+                cand_ids = dump_logits(args.bin, cand, args.ids_file, prompt_len, args.steps, cand_bin, timeout=args.timeout)
+                cand_arr = np.fromfile(cand_bin, dtype=np.float32).reshape(-1, VOCAB)
+                if len(cand_ids) != args.steps or len(cand_arr) != args.steps or not np.isfinite(cand_arr).all():
+                    print("Invalid candidate IDs or logits")
+                    return 1
+                # Compare up to the first greedy divergence (exact same prefix context!)
+                same = 0
+                for a, b in zip(ref_ids, cand_ids):
+                    if a == b:
+                        same += 1
+                    else:
+                        break
+                matched_pos = min(ref_arr.shape[0], cand_arr.shape[0], same + 1)
+                m = compute_kld_metrics(ref_arr[:matched_pos], cand_arr[:matched_pos])
+                if matched_pos < args.min_scored:
+                    print(f"Need at least {args.min_scored} shared-prefix scores")
+                    failed = True
+                if args.max_kl is not None and m["mean_kl"] > args.max_kl:
+                    failed = True
+                print(
+                    f"CAND {Path(cand).name}: same_prefix={same}/{len(ref_ids)} "
+                    f"scored={m['positions']} mean_kl={m['mean_kl']:.17g} "
+                    f"median_kl={m['median_kl']:.5f} p95_kl={m['p95_kl']:.5f} "
+                    f"top1={m['top1_agree'] * 100:.1f}%"
+                )
+    finally:
+        signal.signal(signal.SIGTERM, prev_sigterm)
     return int(failed)
 
 

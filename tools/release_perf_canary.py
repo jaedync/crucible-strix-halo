@@ -62,7 +62,8 @@ _SANITIZE_PATTERNS = (
         r")(?![\d.])"
     ), "<PRIVATE_IP>"),
     (re.compile(r"(?<![0-9a-fA-F:])f[cd][0-9a-fA-F]{2}:[0-9a-fA-F:]*[0-9a-fA-F](?![0-9a-fA-F:/])"), "<PRIVATE_IP>"),
-    (re.compile(r"\b[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.local\b"), "<LOCAL_HOST>"),
+    (re.compile(r"(?i)\b[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.local\b"), "<LOCAL_HOST>"),
+    (re.compile(r"(?i)\b[a-z0-9][a-z0-9.-]*\.ts\.net\b"), "<TAILNET_HOST>"),
     (re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"), "<EMAIL>"),
     (re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}"), r"\1<REDACTED>"),
     (re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{12,}|hf_[A-Za-z0-9]{12,}|sk-[A-Za-z0-9_-]{12,})\b"), "<REDACTED>"),
@@ -294,9 +295,10 @@ def decode_evidence(client, rows, spec):
         raise ValueError(f"C={count} spec={spec}: incomplete or unexpected scheduler width")
     full = [e["op"] for e in commands if len(e["request_ids"]) == count]
     # Pure AR passes can still increment draft_rounds. With --lookup 0, bound
-    # narrow-step proposals by the requested draft depth (5 for Nano's C=1 tree).
+    # narrow-step proposals by the requested draft depth (TreeRows(min(spec, 5)) - 1 on Nano C=1).
     is_nano = getattr(client, "model", None) == MODELS["nemochonk"]
-    max_proposals = max(spec, 5 if is_nano else spec) if spec else 0
+    nano_max = min(7, min(spec, 5) + 2) if spec >= 3 else spec
+    max_proposals = (nano_max if is_nano else spec) if spec else 0
     narrow = sum(len(ids) for ids in groups if len(ids) < count)
     proposals = sum(row["draft_n"] for row in rows)
     rounds = sum(row["draft_rounds"] for row in rows)

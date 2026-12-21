@@ -305,6 +305,8 @@ def test_summary_sanitizes_private_paths_ips_and_tokens(tmp_path, monkeypatch):
     fake_home = "/" + "home" + "/alice"
     fake_ip = ".".join(["10", "0", "1", "5"])
     fake_host = "box" + ".local"
+    fake_upper_host = "BOX" + ".LOCAL"
+    fake_ts = "node.tail1234" + ".ts.net"
     fake_email = "user" + "@" + "example.org"
     fake_tok = "ghp_" + "1234567890abcdef"
     args = live_args(tmp_path)
@@ -312,7 +314,7 @@ def test_summary_sanitizes_private_paths_ips_and_tokens(tmp_path, monkeypatch):
 
     def popen(argv, **kw):
         fail = "--parity-only" in argv
-        leak = (f"REF {fake_home}/secret host={fake_host} ip={fake_ip} "
+        leak = (f"REF {fake_home}/secret host={fake_host} upper={fake_upper_host} ts={fake_ts} ip={fake_ip} "
                 f"email={fake_email} Bearer abcdef1234567890 token={fake_tok}")
         return FakePopen(argv, int(fail), leak, leak if fail else "")
 
@@ -323,6 +325,8 @@ def test_summary_sanitizes_private_paths_ips_and_tokens(tmp_path, monkeypatch):
         assert fake_home not in text
         assert fake_ip not in text
         assert fake_host not in text
+        assert fake_upper_host not in text
+        assert fake_ts not in text
         assert fake_email not in text
         assert fake_tok not in text
         assert "abcdef1234567890" not in text
@@ -391,6 +395,67 @@ def test_builtin_fixture_and_pairwise_ood_overlap_rejected(tmp_path):
     table["leak"] = builtin_ids + list(range(40000, 49000))
     with pytest.raises(ValueError, match="builtin fixture overlap"):
         corpora.build(lambda s: table[s], wt, [ood_leak], [cal], tmp_path / "builtin-leak")
+
+    # verify() must also reject pairwise OOD overlap across distinct source digests and builtin fixture overlap.
+    dest = make_corpora(tmp_path, "verify-ood")
+    mpath = dest / "manifest.json"
+    manifest = json.loads(mpath.read_text())
+    ood_raw = bytearray((dest / "ood_8k.i32").read_bytes())
+    # Copy first 32 tokens from OOD slice 0 into OOD slice 1 (3 slices: 2731, 2731, 2730).
+    ood_raw[2731 * 4:2731 * 4 + corpora.WINDOW * 4] = ood_raw[0:corpora.WINDOW * 4]
+    (dest / "ood_8k.i32").write_bytes(ood_raw)
+    manifest["corpora"]["ood_8k"]["sha256"] = corpora.digest(bytes(ood_raw))
+    mpath.write_text(json.dumps(manifest))
+    with pytest.raises(ValueError, match="OOD overlap"):
+        corpora.verify(dest)
+
+    dest2 = make_corpora(tmp_path, "verify-builtin")
+    mpath2 = dest2 / "manifest.json"
+    manifest2 = json.loads(mpath2.read_text())
+    wt_raw = bytearray((dest2 / "wt2_4k.i32").read_bytes())
+    wt_raw[0:corpora.WINDOW * 4] = builtin_span
+    (dest2 / "wt2_4k.i32").write_bytes(wt_raw)
+    manifest2["corpora"]["wt2_4k"]["sha256"] = corpora.digest(bytes(wt_raw))
+    mpath2.write_text(json.dumps(manifest2))
+    with pytest.raises(ValueError, match="builtin fixture overlap"):
+        corpora.verify(dest2)
+
+
+def test_eval_qwen4_kld_sigterm_kills_session_grandchild(tmp_path):
+    import os
+    import sys
+    import time
+
+    pytest.importorskip("numpy")
+    pid_file = tmp_path / "grandchild.pid"
+    fake_bin = tmp_path / "fake_qwen.py"
+    fake_bin.write_text(
+        f"#!{sys.executable}\n"
+        f"import os, time\n"
+        f"open({str(pid_file)!r}, 'w').write(str(os.getpid()))\n"
+        f"time.sleep(30)\n"
+    )
+    fake_bin.chmod(0o755)
+    ids = tmp_path / "prompt.ids"
+    ids.write_text("1,2,3")
+    step = dict(name="kld:qwen4", argv=["eval_qwen4_kld"], verdict="SKIP")
+    raw = [sys.executable, str(gate.TOOLS / "eval_qwen4_kld.py"),
+           "--bin", str(fake_bin), "--ref", "ref", "--cand", "cand",
+           "--ids-file", str(ids), "--steps", "2", "--timeout", "30"]
+    assert gate.execute(step, raw, timeout=1.0) is False
+    assert step.get("timed_out") is True
+    assert pid_file.is_file()
+    gpid = int(pid_file.read_text().strip())
+    # Wait briefly for SIGTERM cleanup of grandchild process group.
+    dead = False
+    for _ in range(30):
+        try:
+            os.kill(gpid, 0)
+        except ProcessLookupError:
+            dead = True
+            break
+        time.sleep(0.05)
+    assert dead, f"orphaned grandchild pid {gpid} survived gate timeout"
 
 
 def test_qwen_kld_ref_prints_basename_only(tmp_path, monkeypatch, capsys):

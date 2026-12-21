@@ -124,8 +124,8 @@ def verify(dest, expected_sha256=None, *, repo_root=ROOT):
             or roles != {"wt2", "ood", "calibration"}):
         raise ValueError("Invalid tokenizer or calibration manifest")
     ood_digests = [s["sha256"] for s in manifest["sources"] if s["role"] == "ood"]
-    if len(set(ood_digests)) != len(ood_digests):
-        raise ValueError("Duplicate OOD sources in manifest")
+    if not 1 <= len(ood_digests) <= SIZES["ood_8k"] // WINDOW or len(set(ood_digests)) != len(ood_digests):
+        raise ValueError("Invalid or duplicate OOD sources in manifest")
     held = set()
     fixtures = builtin_windows(repo_root)
     for name, size in SIZES.items():
@@ -133,6 +133,17 @@ def verify(dest, expected_sha256=None, *, repo_root=ROOT):
         if len(data) != size*4 or manifest["corpora"][name] != dict(tokens=size, sha256=digest(data)):
             raise ValueError(f"{name}: token count or SHA-256 mismatch")
         validate(data, name)
+        if name == "ood_8k" and len(ood_digests) > 1:
+            n, extra = divmod(SIZES["ood_8k"], len(ood_digests))
+            pos = 0
+            ood_seen = set()
+            for i in range(len(ood_digests)):
+                part_len = (n + (i < extra)) * 4
+                part_spans = set(windows(data[pos:pos + part_len]))
+                if not ood_seen.isdisjoint(part_spans):
+                    raise ValueError("OOD overlap in ood_8k")
+                ood_seen.update(part_spans)
+                pos += part_len
         spans = set(windows(data))
         if not held.isdisjoint(spans):
             raise ValueError("WikiText-2 and OOD overlap")

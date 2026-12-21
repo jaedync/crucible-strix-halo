@@ -160,7 +160,7 @@ def test_sse_cli_round_trip(server, tmp_path, capsys):
     assert canary.main(args + ["--record-baseline", str(path)]) == 0
     report = json.loads(path.read_text())
     assert report["hardware"] == "test GPU" and report["date"] and report["commit"] and report["version"]
-    assert report["argv"] == args + ["--record-baseline", str(path)]
+    assert report["argv"] == canary.sanitize_argv(args + ["--record-baseline", str(path)])
     row = report["results"]["qwen4"]["30720"]
     assert row["metrics"]["prefill_tok_s"] == 125
     assert all(row["metrics"][k] > 0 for k in canary.METRICS)
@@ -411,6 +411,16 @@ def test_parity_spec_max_concurrency_and_tight_proposal_bound(server, tmp_path):
     rows = [dict(start=0, draft_n=10, draft_rounds=12) for _ in range(8)]
     ev = canary.decode_evidence(Client(), rows, 3)
     assert ev["full_width_proposals_min"] == 32
+
+    # Nano C=1 tree emits up to TreeRows(min(spec, 5)) - 1 = 6 at spec=4 and 7 at spec=5.
+    class NanoClient:
+        model = canary.MODELS["nemochonk"]
+
+        def json(self, p):
+            return dict(data=[dict(t_start=1, op="spec_step", request_ids=[0])] * 4)
+
+    assert canary.decode_evidence(NanoClient(), [dict(start=0, draft_n=24, draft_rounds=4)], 4)["full_width_proposals_min"] == 24
+    assert canary.decode_evidence(NanoClient(), [dict(start=0, draft_n=28, draft_rounds=4)], 5)["full_width_proposals_min"] == 28
 
 
 def test_canary_argv_sanitizes_home_paths():

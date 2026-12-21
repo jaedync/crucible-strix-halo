@@ -240,6 +240,9 @@ def execute(step, raw_argv, timeout):
                     stderr=sanitize_text(stderr), verdict="FAIL" if proc.returncode else "PASS")
     except subprocess.TimeoutExpired as exc:
         _terminate_group(proc)
+        for pipe in (proc.stdout, proc.stderr):
+            if pipe is not None:
+                pipe.close()
         out = exc.stdout.decode("utf-8", "replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
         err = exc.stderr.decode("utf-8", "replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
         suffix = f"\nstep timed out after {timeout:g}s"
@@ -248,6 +251,9 @@ def execute(step, raw_argv, timeout):
         return False
     except KeyboardInterrupt:
         _terminate_group(proc)
+        for pipe in (proc.stdout, proc.stderr):
+            if pipe is not None:
+                pipe.close()
         step.update(verdict="FAIL", stderr="interrupted by user")
         raise
     return step["verdict"] == "PASS"
