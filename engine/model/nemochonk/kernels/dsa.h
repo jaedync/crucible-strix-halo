@@ -906,24 +906,6 @@ static __global__ void __launch_bounds__(256)
   }
 }
 
-struct alignas(32) Decoded {
-  B16 key[16];
-  uint16_t value[256];
-};
-static __global__ void DecodeKV(const DsaKvRow* rows, Decoded* decoded, int count,
-                                const int32_t* page_ids = nullptr, void* const* kv_segs = nullptr) {
-  int row = blockIdx.x * 4 + threadIdx.x / 64, j = threadIdx.x % 64;
-  if (row >= count) return;
-  const DsaKvRow& src = page_ids ? *resolve_seg_row_const(rows, kv_segs, page_ids[row >> 6], row & 63)
-                                 : rows[size_t(row)];
-  auto key = unpack4(reinterpret_cast<const unsigned*>(src.k)[j], src.scale[j / 32]);
-  auto value = unpack4(reinterpret_cast<const unsigned*>(src.v)[j], src.scale[2 + j / 32]);
-#pragma unroll
-  for (int i = 0; i < 4; ++i) {
-    reinterpret_cast<short*>(decoded[row].key)[4 * j + i] = format::Bfloat(key[i]);
-    decoded[row].value[4 * j + i] = format::Bfloat(value[i]);
-  }
-}
 // Only LDS needs ordering. Keep the read-only K/V data in the vector cache.
 __device__ __forceinline__ void panel_barrier() {
   __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
@@ -936,113 +918,8 @@ __device__ __forceinline__ float panel_peer(float x) {
   return __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x), 0x160 | Mask, 15, 15, true));
 }
 
-// A wave evaluates all sixteen query heads against sixteen selected keys.
-// Share the probabilities across the 256 value channels in the block.
-static __global__ void __launch_bounds__(256)
-    GatherAttention(const float* __restrict__ query, const Decoded* __restrict__ cache,
-                    const int* __restrict__ ids, DsaBatch batch, int k, Partial* __restrict__ partials) {
-  constexpr int Splits = 2;
-  __shared__ B16 qs[16][16];
-  // Pad by four to spread consecutive keys across banks and keep head groups aligned.
-  __shared__ float score[128][20];
-  __shared__ unsigned value_offset[128];
-  __shared__ float rescale[16];
-  const int t = threadIdx.x, w = t / 32, l = t & 31, r = blockIdx.y, split = blockIdx.x;
-  const int visible = batch.visible(r), span = min(k, visible);
-  const auto resource = __builtin_amdgcn_make_buffer_rsrc(
-      const_cast<Decoded*>(cache), short(0), unsigned(visible * sizeof(Decoded)), 0x31004000);
-  // The query projection already rounded to BF16.
-  B16 q;
-#pragma unroll
-  for (int j = 0; j < 16; ++j) q[j] = __float_as_uint(query[r * 4096 + t * 16 + j]) >> 16;
-  qs[t % 16][t / 16] = q;
-  float maximum = -inf, denominator = 0;
-  // One lane accumulates four adjacent value channels for four heads.
-  // Each weight now serves four FMAs in the original key order.
-  const int head = (t / 64) * 4, channel = (t % 64) * 4;
-  float sums[4][4] = {};
-  for (int base = split * 128; base < span; base += 128 * Splits) {
-    panel_barrier();
-    const int i = w * 16 + (l & 15);
-    int id = base + i < span ? ids[r * k + base + i] : -1;
-    const bool valid = unsigned(id) < unsigned(visible);
-    if (l < 16) value_offset[i] = (valid ? id : 0) * sizeof(Decoded) + offsetof(Decoded, value);
-    F8 acc = {};
-#pragma unroll 4
-    for (int j = 0; j < 16; ++j) {
-      auto a = qs[j][l & 15];
-      auto b = cache[valid ? id : 0].key[j];
-      acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, acc);
-    }
-#pragma unroll
-    for (int h = 0; h < 8; ++h) score[i][2 * h + l / 16] = valid ? acc[h] * 0.0625f : -inf;
-    panel_barrier();
-    // A half wave normalizes one head over the current 128 keys.
-    float peak = maximum;
-    float s[8];
-#pragma unroll
-    for (int j = 0; j < 8; ++j) {
-      s[j] = score[(t & 15) + 16 * j][t / 16];
-      peak = fmaxf(peak, s[j]);
-    }
-    peak = fmaxf(peak, panel_peer<8>(peak));
-    peak = fmaxf(peak, panel_peer<4>(peak));
-    peak = fmaxf(peak, panel_peer<2>(peak));
-    peak = fmaxf(peak, panel_peer<1>(peak));
-    float local = 0;
-    const float origin = peak == -inf ? 0 : peak;
-#pragma unroll
-    for (int j = 0; j < 8; ++j) {
-      const float p = expf(s[j] - origin);
-      local += p;
-      score[(t & 15) + 16 * j][t / 16] = p;
-    }
-    local += panel_peer<8>(local);
-    local += panel_peer<4>(local);
-    local += panel_peer<2>(local);
-    local += panel_peer<1>(local);
-    const float scale = expf(maximum - origin);
-    denominator = fmaf(denominator, scale, local);
-    maximum = peak;
-    if (!(t % 16)) rescale[t / 16] = scale;
-    panel_barrier();
-#pragma unroll
-    for (int h = 0; h < 4; ++h) {
-#pragma unroll
-      for (int c = 0; c < 4; ++c) sums[h][c] *= rescale[head + h];
-    }
-#pragma unroll 8
-    for (int j = 0; j < min(span - base, 128); ++j) {
-      using V4 = uint16_t __attribute__((ext_vector_type(4)));
-      const auto bits = __builtin_amdgcn_raw_buffer_load_b64(resource, value_offset[j] + channel * 2, 0, 0);
-      const auto values = __builtin_bit_cast(V4, bits);
-#pragma unroll
-      for (int c = 0; c < 4; ++c) {
-        const float v = format::Expand(values[c]);
-#pragma unroll
-        for (int h = 0; h < 4; ++h) sums[h][c] = fmaf(v, score[j][head + h], sums[h][c]);
-      }
-    }
-  }
-#pragma unroll
-  for (int h = 0; h < 4; ++h) {
-    auto& partial = partials[(r * 16 + head + h) * Splits + split];
-#pragma unroll
-    for (int c = 0; c < 4; ++c) {
-      partial.numerator[channel + c] = sums[h][c];
-      partial.residual[channel + c] = 0;
-    }
-  }
-  if (!(t % 16)) {
-    auto& partial = partials[(r * 16 + t / 16) * Splits + split];
-    partial.denominator = denominator;
-    partial.denom_error = 0;
-    partial.maximum = maximum;
-  }
-}
-
 // On-the-fly FP8 -> FP16 WMMA attention directly over flat or paged DsaKvRow caches.
-// Eliminates the 32K DecodeKV prefix limit and replaces scalar P@V with FP16 WMMA.
+// Eliminates the 32K decoded-prefix limit and replaces scalar P@V with FP16 WMMA.
 static __global__ void __launch_bounds__(256)
     GatherAttentionFp8(const float* __restrict__ query, const DsaKvRow* __restrict__ cache,
                        const int* __restrict__ ids, DsaBatch batch, int k, Partial* __restrict__ partials) {
@@ -1346,17 +1223,6 @@ inline hipError_t launch_dsa_panel_scores(const DsaIndexQuery* query, const DsaI
 }
 
 // The selected IDs must form a compact causal list with padding at the end.
-inline hipError_t launch_dsa_panel(const float* q, const dsa_detail::Decoded* rows, const int* ids,
-                                   float* out, DsaBatch batch, int count, dsa_detail::Partial* scratch,
-                                   hipStream_t stream) {
-  dsa_detail::GatherAttention<<<dim3(2, batch.queries), 256, 0, stream>>>(q, rows, ids, batch, count,
-                                                                          scratch);
-  auto status = hipGetLastError();
-  if (status != hipSuccess) return status;
-  dsa_detail::merge<><<<batch.queries * 16, 256, 0, stream>>>(scratch, out, nullptr, 2);
-  return hipGetLastError();
-}
-
 // All launchers enqueue on 'stream'. Arrays are contiguous, non-overlapping device
 // buffers. Supply finite inputs, with no overflow in scales, dot products or sums.
 // For both packers, require |x| < 0x1.fp127f for each FP8 source value (Q, K or V).

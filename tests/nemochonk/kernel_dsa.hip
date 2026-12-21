@@ -1014,19 +1014,16 @@ void check_attention(nk::DsaBatch batch, int k, std::initializer_list<int> split
   }
   if (n>=2048) {
     using namespace nk::dsa_detail;
-    Buffer<Decoded> decoded(n);
     Buffer<Partial> partials(count*16*2);
-    DecodeKV<<<(n+3)/4,256,0,stream>>>(kv.data,decoded.data,n);
-    HIP_DSA(hipGetLastError());
-    HIP_DSA(nk::launch_dsa_panel(dq.data,decoded.data,di.data,out.data,batch,k,partials.data,stream));
+    HIP_DSA(nk::launch_dsa_gather_fp8(dq.data,kv.data,di.data,out.data,batch,k,partials.data,stream));
     const auto panel=out.read(stream);
-    compare("WMMA attention vs FP64",panel,fp64,1e-5f);
+    compare("WMMA FP8 attention vs FP64",panel,fp64,2e-3f);
     for (int i=0;i<count;++i) {
-      HIP_DSA(nk::launch_dsa_panel(dq.data+i*4096,decoded.data,di.data+i*k,out.data+i*4096,
-                                   {1,n,batch.first+i},k,partials.data,stream));
+      HIP_DSA(nk::launch_dsa_gather_fp8(dq.data+i*4096,kv.data,di.data+i*k,out.data+i*4096,
+                                        {1,n,batch.first+i},k,partials.data,stream));
     }
     const auto split = out.read(stream);
-    check(!std::memcmp(split.data(), panel.data(), out.bytes()), "WMMA split prompt bit parity");
+    check(!std::memcmp(split.data(), panel.data(), out.bytes()), "WMMA FP8 split prompt bit parity");
   }
   compare("serial FP32 vs FP64 diagnostic", serial, fp64, 1e-5f, true);
   compare("compensated FP32 vs FP64", expected, fp64);
