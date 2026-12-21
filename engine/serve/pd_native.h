@@ -531,4 +531,107 @@ class Receiver {
     return item;
   }
 };
+
+// Thread-safe, tenant-isolated LRU cache of immutable ConversationSnapshots used as a
+// pd::Receiver::BaseLookup source when use_paged_kv is active. Updated on the engine loop
+// after RestorePaged and read on pd::Receiver's background thread without touching KvPagePool or HIP.
+class BaseCache {
+ public:
+  explicit BaseCache(size_t max_bytes = 0) : max_bytes_(max_bytes) {}
+
+  void Insert(const StateTenant& tenant, std::shared_ptr<const ConversationSnapshot> snapshot) {
+    if (!snapshot || max_bytes_ == 0 || snapshot->hist.size() < kStateBlockRows) return;
+    const size_t bytes = snapshot->bytes.size() + snapshot->hist.size() * sizeof(int);
+    if (bytes > max_bytes_) return;
+    std::lock_guard lock(mutex_);
+    for (auto& e : entries_) {
+      if (e.tenant == tenant && (e.snapshot.get() == snapshot.get() || e.snapshot->hist == snapshot->hist)) {
+        total_bytes_ = total_bytes_ - e.bytes + bytes;
+        e.snapshot = std::move(snapshot);
+        e.bytes = bytes;
+        e.tick = ++clock_;
+        EvictToLimitLocked();
+        return;
+      }
+    }
+    entries_.push_back(Entry{tenant, std::move(snapshot), bytes, ++clock_});
+    total_bytes_ += bytes;
+    EvictToLimitLocked();
+  }
+
+  std::shared_ptr<const ConversationSnapshot> FindLongestPrefix(
+      std::span<const int> ids, const StateTenant& tenant, size_t min_prefix = kStateBlockRows) {
+    if (ids.size() < min_prefix) return {};
+    std::lock_guard lock(mutex_);
+    size_t best_idx = entries_.size();
+    size_t best_aligned = 0;
+    uint64_t best_tick = 0;
+    for (size_t i = 0; i < entries_.size(); ++i) {
+      const auto& e = entries_[i];
+      if (e.tenant != tenant || !MayReuse(e.snapshot->hist, ids)) continue;
+      const size_t limit = std::min(e.snapshot->hist.size(), ids.size());
+      const size_t common = size_t(
+          std::mismatch(e.snapshot->hist.begin(), e.snapshot->hist.begin() + std::ptrdiff_t(limit), ids.begin()).first -
+          e.snapshot->hist.begin());
+      const size_t aligned = (common / kStateBlockRows) * kStateBlockRows;
+      if (aligned >= min_prefix && (aligned > best_aligned || (aligned == best_aligned && e.tick > best_tick))) {
+        best_idx = i;
+        best_aligned = aligned;
+        best_tick = e.tick;
+      }
+    }
+    if (best_idx == entries_.size()) return {};
+    entries_[best_idx].tick = ++clock_;
+    return entries_[best_idx].snapshot;
+  }
+
+  bool EvictOldest() {
+    std::lock_guard lock(mutex_);
+    if (entries_.empty()) return false;
+    auto oldest = std::min_element(entries_.begin(), entries_.end(),
+                                   [](const Entry& a, const Entry& b) { return a.tick < b.tick; });
+    total_bytes_ -= oldest->bytes;
+    entries_.erase(oldest);
+    return true;
+  }
+
+  void Clear() {
+    std::lock_guard lock(mutex_);
+    entries_.clear();
+    total_bytes_ = 0;
+  }
+
+  size_t Size() const {
+    std::lock_guard lock(mutex_);
+    return entries_.size();
+  }
+
+  size_t Bytes() const {
+    std::lock_guard lock(mutex_);
+    return total_bytes_;
+  }
+
+ private:
+  struct Entry {
+    StateTenant tenant;
+    std::shared_ptr<const ConversationSnapshot> snapshot;
+    size_t bytes = 0;
+    uint64_t tick = 0;
+  };
+
+  void EvictToLimitLocked() {
+    while (total_bytes_ > max_bytes_ && !entries_.empty()) {
+      auto oldest = std::min_element(entries_.begin(), entries_.end(),
+                                     [](const Entry& a, const Entry& b) { return a.tick < b.tick; });
+      total_bytes_ -= oldest->bytes;
+      entries_.erase(oldest);
+    }
+  }
+
+  const size_t max_bytes_;
+  mutable std::mutex mutex_;
+  std::vector<Entry> entries_;
+  size_t total_bytes_ = 0;
+  uint64_t clock_ = 0;
+};
 }  // namespace crucible::pd

@@ -679,6 +679,95 @@ static void TestPagedKvScatterGatherAndRoundTrip(Engine& e, pd::Config rx, pd::C
   e.sequences_.pop_back();
 }
 
+static void TestPagedPdBaseCache(Engine& e, SequenceState& a, SequenceState& b,
+                                 pd::Config rx, pd::Config cfg,
+                                 size_t budget, size_t rows,
+                                 const std::vector<float>& stk, const std::vector<float>& carry,
+                                 const std::vector<float>& logits) {
+  rx.mtp = false;
+  cfg.mtp = false;
+  pd::BaseCache base_cache(budget);
+  auto receiver = ListenForTest<pd::Receiver>(
+      rx, b, 4096, budget * 2, rows,
+      [&base_cache](std::span<const int> ids, const StateTenant& tenant) {
+        return base_cache.FindLongestPrefix(ids, tenant, kStateBlockRows);
+      });
+  cfg.port = rx.port;
+
+  const auto make_snapshot = [&](std::vector<int> ids) {
+    a.hist = std::move(ids);
+    a.retained.Reset();
+    assert(a.retained.Forward(a.hist.size(), 0, a.hist.size()).empty());
+    ConversationResume r;
+    r.length = a.hist.size();
+    r.prompt_only = true;
+    return ConversationStateIO::Save(e, a, r, const_cast<float*>(stk.data()),
+                                     const_cast<float*>(carry.data()));
+  };
+  const auto make_req = [](const std::vector<int>& ids, char ticket_ch, StateTenant tenant) {
+    ServeRequest r;
+    r.ids = ids;
+    r.max_tokens = 16;
+    r.spec = 0;
+    r.sampling.temperature = 0.0f;
+    r.cache_control = "refresh";
+    r.pd_ticket = std::string(64, ticket_ch);
+    r.tenant = tenant;
+    return r;
+  };
+  const auto publish_and_claim = [&](const ServeRequest& r, const ConversationSnapshot& snap,
+                                     size_t* reused_out = nullptr) {
+    assert(receiver->ReserveTicket(r.pd_ticket, r.ids.size(), false));
+    const auto stats = pd::Publish(cfg, r, snap, ConversationStateIO::HeadBytes(a), 4096, 7, logits);
+    if (reused_out) *reused_out = stats.reused_blocks;
+    auto item = receiver->Claim(r);
+    assert(item && item->greedy == 7);
+    return item;
+  };
+
+  std::vector<int> prompt_a(kStateBlockRows + 8);
+  std::iota(prompt_a.begin(), prompt_a.end(), 100);
+  std::vector<int> prompt_b(kStateBlockRows + 8);
+  std::iota(prompt_b.begin(), prompt_b.end(), 5000);
+  std::vector<int> prompt_a2 = prompt_a;
+  prompt_a2.push_back(999);
+
+  auto snap_a = make_snapshot(prompt_a);
+  StateTenant tenant_1{};
+  tenant_1[0] = 1;
+  StateTenant tenant_2{};
+  tenant_2[0] = 2;
+
+  // 1. Receive A on tenant_1 and record in BaseCache (as PagedPdBridge::Restore does).
+  auto item_a = publish_and_claim(make_req(prompt_a, '1', tenant_1), *snap_a);
+  base_cache.Insert(tenant_1, item_a->snapshot);
+  assert(base_cache.Size() == 1 && base_cache.Bytes() > 0);
+
+  // 2. Receive unrelated B on tenant_1 so Receiver::base_ is overwritten by B.
+  auto snap_b = make_snapshot(prompt_b);
+  auto item_b = publish_and_claim(make_req(prompt_b, '2', tenant_1), *snap_b);
+  base_cache.Insert(tenant_1, item_b->snapshot);
+  assert(base_cache.Size() == 2);
+
+  // 3. Strict tenant isolation: tenant_2 must NOT see tenant_1's cached base.
+  assert(!base_cache.FindLongestPrefix(prompt_a2, tenant_2, kStateBlockRows));
+  // tenant_1 DOES see A's snapshot even though Receiver::base_ is now B.
+  auto hit = base_cache.FindLongestPrefix(prompt_a2, tenant_1, kStateBlockRows);
+  assert(hit && hit->hist == prompt_a);
+
+  // 4. Receive A2 on tenant_1: Receiver uses BaseLookup (A) for delta reuse and verifies SHA-256.
+  auto snap_a2 = make_snapshot(prompt_a2);
+  size_t reused_a2 = 0;
+  auto item_a2 = publish_and_claim(make_req(prompt_a2, '3', tenant_1), *snap_a2, &reused_a2);
+  assert(item_a2->snapshot->hist == prompt_a2 && reused_a2 >= 1);
+
+  // 5. LRU eviction releases oldest entry cleanly.
+  assert(base_cache.EvictOldest());
+  assert(base_cache.Size() == 1);
+  base_cache.Clear();
+  assert(base_cache.Size() == 0 && base_cache.Bytes() == 0);
+}
+
 int main() {
   TestCacheBaseBudget();
   TestKeyFileMustBePrivate();
@@ -1041,6 +1130,7 @@ int main() {
     }
   }
   TestCacheBaseLookup(e, a, b, rx, cfg, receive.bytes, receive.rows, stk, carry, logits);
+  TestPagedPdBaseCache(e, a, b, rx, cfg, receive.bytes, receive.rows, stk, carry, logits);
   TestPagedKvScatterGatherAndRoundTrip(e, rx, cfg, stk, carry, logits);
 
   // Busy KV pool must not consume a single-use PD ticket before admission.

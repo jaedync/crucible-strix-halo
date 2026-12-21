@@ -574,6 +574,9 @@ struct ConversationStateIO {
         kv_pool.RestorePage(pages[p], page_buf.data());
       }
       kv_pool.Synchronize();
+      if constexpr (requires { kv_pool.PromotePdRestoredSlot(slot); }) {
+        kv_pool.PromotePdRestoredSlot(slot);
+      }
       kv_pool.CanonicalizeCompleted(slot, n);
       kv_pool.PrepareSlotForDecode(slot);
     }

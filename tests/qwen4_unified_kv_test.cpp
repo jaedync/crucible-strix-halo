@@ -2449,6 +2449,53 @@ static void TestPagedPrefillCutAndNearEndReuse() {
   session.Close(3);
 }
 
+static void TestPdAdmissionAndPromotePrefixReuse() {
+  // 1. CanAdmitRequest checks capacity without evicting cold cached prefix pages.
+  constexpr size_t kPageBytes = 64 * 128;
+  constexpr size_t kGdnBytes = 256;
+  MockQsaKvSlab slab(kPageBytes, kGdnBytes, 4);
+  QsaKvPoolOptions opts;
+  opts.max_slots = 4;
+  opts.pages_per_segment = 4;
+  opts.min_segments = 1;
+  opts.max_segments = 1;
+  opts.page_payload_bytes = kPageBytes;
+  opts.page_budget_bytes = kPageBytes;
+  opts.recurrent_checkpoint_bytes = kGdnBytes;
+  opts.cache_budget_bytes = 64 * kGdnBytes;
+  QsaUnifiedKvController ctrl(slab, opts);
+
+  const auto prompt = MakeTokens(100, 128);  // 2 pages
+  CHECK(ctrl.OpenRequest(1, 0, 1, kLocalTenant, prompt, {}, "auto").ok);
+  ctrl.CanonicalizeCompleted(0, 128);
+  ctrl.SaveRecurrentCheckpointAt(0, 128);
+  ctrl.ReleaseSlot(0, 128, /*keep_in_cache=*/true);
+  CHECK(ctrl.Pool().Counts().cold_cached_pages == 2);
+
+  // CanAdmitRequest for a 4-page prompt succeeds (2 free + 2 cold) WITHOUT evicting cold pages.
+  const auto admit = ctrl.CanAdmitRequest(0, 256);
+  CHECK(admit.ok);
+  CHECK(ctrl.Pool().Counts().cold_cached_pages == 2);
+
+  // Subsequent "auto" open (e.g. missing-snapshot fallback) still matches all 128 cached tokens.
+  const auto fallback = ctrl.OpenRequest(2, 0, 2, kLocalTenant, MakeTokens(100, 129), {}, "auto", 128);
+  CHECK(fallback.ok && fallback.matched_tokens == 128);
+  ctrl.ReleaseSlot(0, 128, /*keep_in_cache=*/true);
+
+  // 2. PromotePdRestoredSlot allows PD-restored "refresh" slots to seed cross-turn prefix reuse,
+  //    while non-promoted "refresh" slots continue to skip canonicalization.
+  const auto pd_prompt = MakeTokens(500, 128);
+  CHECK(ctrl.OpenRequest(3, 0, 3, kLocalTenant, pd_prompt, {}, "refresh").ok);
+  ctrl.PromotePdRestoredSlot(0);
+  ctrl.CanonicalizeCompleted(0, 128);
+  ctrl.SaveRecurrentCheckpointAt(0, 128);
+  ctrl.ReleaseSlot(0, 128, /*keep_in_cache=*/true);
+
+  const auto next_turn = ctrl.OpenRequest(4, 0, 4, kLocalTenant, MakeTokens(500, 129), {}, "auto", 128);
+  CHECK(next_turn.ok && next_turn.matched_tokens == 128);
+  ctrl.ReleaseSlot(0, 128, /*keep_in_cache=*/false);
+}
+
 int main() {
   TestRestoreFailureRollsBack();
   TestPartialDiskSnapshot();
@@ -2485,6 +2532,7 @@ int main() {
   TestSsdReloadExpandsBeforeEvicting();
   TestBackoffSuppressesLowWaterProbesWithZeroColdPages();
   TestPagedPrefillCutAndNearEndReuse();
+  TestPdAdmissionAndPromotePrefixReuse();
   std::printf("ALL qwen4_unified_kv_test PASSED\n");
   return 0;
 }
