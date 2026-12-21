@@ -7,6 +7,11 @@
 
 namespace crucible {
 
+// JSON null distinguishes unlimited from read-only without overflowing signed clients.
+inline std::string DailyBudgetJson(const SpillBudgetConfig& config) {
+  return config.daily_write_cap_bytes == kUnlimitedWriteBytes ? "null" : std::to_string(config.daily_write_cap_bytes);
+}
+
 inline void AppendSpillDrops(std::ostream& out, const SpillBudgetStats& stats) {
   const uint64_t total = stats.drop_thermal + stats.drop_write_cap + stats.drop_queue_full + stats.drop_rate_limited;
   out << R"(,"pages_dropped_total":)" << total

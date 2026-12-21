@@ -1,5 +1,7 @@
 #pragma once
 #include "nemochonk_cache.h"
+#include "../switches.h"
+#include <cstdio>
 #include "../model/nemochonk/model.h"
 #include "../model/nemochonk/schema.h"
 #include "../runtime/ablate_request.h"
@@ -53,6 +55,7 @@ struct NemoPagedOptions {
   std::string state_dir;
   int state_disk_gib = 64;
   int state_disk_write_gib_per_day = 300;
+  int state_disk_max_temp_c = 0;
   int state_disk_write_delay_ms = 0;
 };
 
@@ -146,6 +149,12 @@ class NemoSession final : public ffi::SessionBackend {
     size_t safe_prompt_tokens;
     bool Routed() const { return thinking.top_k != kTop; }
   };
+  // draft_steps excludes root-only passes. Keep the complete width distribution
+  // separate so the diagnostic denominator includes every target pass.
+  struct SpecStats {
+    int probes=0, hits=0, proposed=0, accepted=0;
+    std::array<int,kLookupRows> widths{};
+  };
   struct Slot {
     PromptRoute route{};
     int index = 0, cursor = 0, last = 0;
@@ -164,6 +173,7 @@ class NemoSession final : public ffi::SessionBackend {
     sampling::PenaltyHistory history;
     PrefixCache::Resident cache;
     std::optional<LookupIndex> lookup;
+    SpecStats stats;
     std::shared_ptr<Constraint> grammar;
     bool dead_end = false;
     std::vector<ImageInput> images;
@@ -204,13 +214,13 @@ class NemoSession final : public ffi::SessionBackend {
       }
       pcfg.page_bytes = kNemoPagePayloadBytes;
       pcfg.max_active_sequences = uint32_t(slots);
-      pcfg.spill.daily_write_cap_bytes = uint64_t(std::max(0, paged_opts.state_disk_write_gib_per_day)) << 30;
+      pcfg.spill.daily_write_cap_bytes = DailyWriteBytes(paged_opts.state_disk_write_gib_per_day);
       pcfg.spill.max_rate_bytes_per_sec = uint64_t(256) << 20;
       pcfg.spill.burst_bytes = uint64_t(512) << 20;
       pcfg.spill.max_pending_pages = 256;
       pcfg.spill.max_pending_bytes = uint64_t(128) << 20;
-      pcfg.spill.thermal_gate_enabled = true;
-      pcfg.spill.max_nvme_temp_c = 73.0;
+      pcfg.spill.thermal_gate_enabled = paged_opts.state_disk_max_temp_c > 0;
+      pcfg.spill.max_nvme_temp_c = paged_opts.state_disk_max_temp_c;
       kv_pool_ = std::make_unique<KvPagePool>(pcfg);
       admission_ = std::make_unique<NemoPromptFifo>(*kv_pool_);
       NotePoolBytes();
@@ -224,8 +234,10 @@ class NemoSession final : public ffi::SessionBackend {
         scfg.page_payload_bytes = kNemoPagePayloadBytes;
         scfg.runtime_identity = KvPageSpillStore::ComputeRuntimeIdentity(model_.SpillIdentityKey(draft_));
         spill_store_ = std::make_unique<KvPageSpillStore>(std::move(scfg));
-        thermal_.Configure(spill_store_->PageDirectory());
-        thermal_.StartSampler();
+        if (pcfg.spill.thermal_gate_enabled) {
+          thermal_.Configure(spill_store_->PageDirectory());
+          thermal_.StartSampler();
+        }
         const PoolClock init_clk = NowClock();
         kv_pool_->RestoreDailyWrittenBytes(init_clk.day_id, spill_store_->ReadDailyLedger(init_clk.day_id));
       }
@@ -289,16 +301,14 @@ class NemoSession final : public ffi::SessionBackend {
     const double hit_rate = (hits + misses) > 0 ? double(hits) / double(hits + misses) : 0.0;
 
     const bool spill_enabled = (spill_store_ != nullptr);
-    // Without --state-dir no sampler runs, so report null rather than a nominal 40 C.
-    const double nvme_temp =
-        spill_enabled ? thermal_.CachedCelsius() : std::numeric_limits<double>::quiet_NaN();
     const auto& sb = kv_pool_->GetSpillBudget();
+    const double nvme_temp = spill_enabled && sb.Config().thermal_gate_enabled
+        ? thermal_.CachedCelsius() : std::numeric_limits<double>::quiet_NaN();
     const char* spill_state = "disabled";
     if (spill_enabled) {
       if (sb.Config().thermal_gate_enabled && (!std::isfinite(nvme_temp) || !(nvme_temp < sb.Config().max_nvme_temp_c))) {
         spill_state = "throttled_thermal";
-      } else if (sb.Config().daily_write_cap_bytes == 0 ||
-                 sb.DayWrittenBytes() + sb.DayReservedBytes() >= sb.Config().daily_write_cap_bytes) {
+      } else if (sb.DailyLimitReached()) {
         spill_state = "throttled_cap";
       } else if (counts.spilling_pages > 0 || sb.PendingBytes() > 0) {
         spill_state = "spilling";
@@ -386,7 +396,7 @@ class NemoSession final : public ffi::SessionBackend {
         << R"(,"spilled_pages_on_disk":)" << (spill_store_ ? spill_store_->SpilledPagesOnDisk() : 0)
         << R"(,"spilled_bytes_on_disk":)" << (spill_store_ ? spill_store_->SpilledBytesOnDisk() : 0)
         << R"(,"written_today_bytes":)" << sb.DayWrittenBytes()
-        << R"(,"daily_budget_bytes":)" << sb.Config().daily_write_cap_bytes
+        << R"(,"daily_budget_bytes":)" << DailyBudgetJson(sb.Config())
         << R"(,"write_rate_mb_s":)" << std::setprecision(2) << (spill_store_ ? spill_store_->WriteRateMbPerSec() : 0.0)
         << R"(,"pending_bytes":)" << sb.PendingBytes()
         << R"(,"pages_spilled_total":)" << stats.spills_completed
@@ -625,10 +635,12 @@ class NemoSession final : public ffi::SessionBackend {
     s.progress.slot_context = cap;
     s.progress.prompt_tokens = r.ids.size();
     s.progress.has_draft = r.spec > 0 || r.lookup > 0;
+    s.stats = {};
     s.lookup.reset();
-    if (r.lookup) {
+    // Prefill emits the first token. A copy needs room for a draft and a correction.
+    if (r.lookup && r.max_tokens>=3 && r.ids.size()+size_t(r.max_tokens)>size_t(r.lookup_min)+2) {
       // A copied span may start anywhere in the prompt, even after a prefix hit.
-      s.lookup.emplace(r.lookup_min,r.ids.size()+size_t(r.max_tokens));
+      s.lookup.emplace(r.lookup_min,r.ids.size()+size_t(r.max_tokens),LookupIndex::Mode::PrimaryOnly);
       s.lookup->Append(r.ids);
     }
     generation_ = next_gen;
@@ -1019,6 +1031,19 @@ class NemoSession final : public ffi::SessionBackend {
     if (s.request.top_logprobs) event.logprobs = TopLogprobs(model_.Logits(row),s.request.top_logprobs);
     out.push_back(std::move(event));
   }
+  static void PrintSpecStats(const Slot& s) {
+    const auto& p=s.progress;
+    const auto& stats=s.stats;
+    std::ostringstream line;
+    line.imbue(std::locale::classic());
+    line << "spec_stats id=" << s.id << " lookup=" << s.request.lookup << " spec=" << s.request.spec
+         << " generated=" << p.completion_tokens << " proposed=" << p.draft_proposed
+         << " accepted=" << p.draft_accepted << " steps=" << p.draft_steps
+         << " lookup_probes=" << stats.probes << " lookup_steps=" << stats.hits
+         << " lookup_proposed=" << stats.proposed << " lookup_accepted=" << stats.accepted << " rows=";
+    for (size_t i=0;i<stats.widths.size();++i) line << (i ? "," : "") << stats.widths[i];
+    std::fprintf(stderr,"%s\n",line.str().c_str());
+  }
   void Finish(Slot& s, Events& out) {
     if (s.dead_end) {
       Release(s);
@@ -1027,6 +1052,7 @@ class NemoSession final : public ffi::SessionBackend {
     if (!s.progress.stopped && !s.progress.pool_limit &&
         s.progress.completion_tokens<uint64_t(s.request.max_tokens)) return;
     if (s.grammar) s.progress.constraint_counts = s.grammar->counts;
+    if (spec_stats_ && s.progress.has_draft) PrintSpecStats(s);
     Release(s);
     s.progress.cache_bytes = paged_ ? PagedCacheBytes() : cache_.Bytes();
     s.progress.kind = CRUCIBLE_EVENT_DONE;
@@ -1099,12 +1125,26 @@ class NemoSession final : public ffi::SessionBackend {
           model_.SetRace(RaceFor(s));
         }
         const int depth = verify ? std::min({s.request.spec,remaining-1,slots_.size()==1 ? kTreeDepth : 3}) : 0;
-        if (verify && s.lookup) matches[i]=s.lookup->Draft(std::min({limit,s.request.lookup,remaining-1}));
+        if (verify && s.lookup && remaining>1) {
+          matches[i]=s.lookup->Draft(std::min({limit,s.request.lookup,remaining-1}));
+          if (spec_stats_) ++s.stats.probes;
+        }
         rows[i] = {s.index,s.last,s.cursor,matches[i].empty() ? depth : 0,
                    draft_ && (s.request.spec || s.cache.live),matches[i],route};
       }
       model_.DecodeBatch(std::span(rows).first(ids.size()),[&](int i, int offset, std::span<const int> input, TreeFork fork) {
-        return Accept(*batch[i],events[i],offset,input,fork, paged_ ? &committed[i] : nullptr);
+        auto& s=*batch[i];
+        const auto before=s.progress.draft_accepted;
+        const int kept=Accept(s,events[i],offset,input,fork,paged_ ? &committed[i] : nullptr);
+        if (spec_stats_) {
+          ++s.stats.widths.at(input.size()-1);
+          if (!matches[i].empty()) {
+            ++s.stats.hits;
+            s.stats.proposed+=int(matches[i].size());
+            s.stats.accepted+=int(s.progress.draft_accepted-before);
+          }
+        }
+        return kept;
       });
       const double seconds = Seconds(start);
       std::array<bool, kMaxSlots> done_or_paused{};
@@ -1909,6 +1949,7 @@ class NemoSession final : public ffi::SessionBackend {
     model_.BindSlotPages(s.index, {});
   }
   Model& model_;
+  const bool spec_stats_ = SwitchText("CRUCIBLE_SPEC_STATS") != nullptr;
   PrefixCache cache_;
   int capacity_;
   bool draft_, poisoned_ = false, paged_ = false;
@@ -1992,6 +2033,7 @@ template<class Network> class NemoEngine final : public ffi::EngineBackend {
     paged_opts.state_dir = cfg.state_dir;
     paged_opts.state_disk_gib = cfg.state_disk_gib;
     paged_opts.state_disk_write_gib_per_day = cfg.state_disk_write_gib_per_day;
+    paged_opts.state_disk_max_temp_c = cfg.state_disk_max_temp_c;
     paged_opts.state_disk_write_delay_ms = cfg.state_disk_write_delay_ms;
 #ifdef __HIPCC__
     const auto need = AdditionalReservation(context_,cfg.slots,cfg.slot_resume && network_.NeedsRebase(),0);

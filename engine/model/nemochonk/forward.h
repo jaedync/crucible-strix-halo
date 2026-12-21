@@ -10,6 +10,7 @@
 #include "gpu_forward.h"
 #include "vision_gpu.h"
 #include "kernels/head_screen.h"
+#include "kernels/routed_grouped_decode.h"
 #endif
 
 namespace crucible::nemochonk {
@@ -22,6 +23,60 @@ inline constexpr auto Experts = cpu_experts;
 inline constexpr auto Gdp = cpu_gdp;
 inline constexpr auto Dsa = cpu_dsa;
 #endif
+
+#ifdef __HIPCC__
+#define NEMO_ROUTE_HD __host__ __device__
+#else
+#define NEMO_ROUTE_HD
+#endif
+
+// Pass the plan as kernel arguments. This also covers exact prompt chunks
+// without a synchronous upload or a separate device allocation.
+struct RoutedPlan {
+  using Router=vector_ops::Router;
+  static constexpr int kRanks=kMaxRouteK;
+  static_assert(kExactChunk*kMaxRouteK<=UINT16_MAX && kMaxRouteK<=UINT8_MAX);
+  uint16_t offset[kExactChunk+1];
+  uint8_t denom[kExactChunk];
+  int rows;
+
+  int Slots() const { return offset[rows]; }
+  NEMO_ROUTE_HD int Width(int i) const { return offset[i+1]-offset[i]; }
+  NEMO_ROUTE_HD int Select(int i) const { return Width(i)>denom[i] ? Width(i) : denom[i]; }
+  NEMO_ROUTE_HD Router Row(Router batch,int i) const {
+    return {batch.ids+offset[i],batch.weights+offset[i],batch.logits+i*kExperts,batch.bias};
+  }
+  NEMO_ROUTE_HD void Finish(Router op,const int* ranked,int* slot_row,int i) const {
+    const int k=Width(i);
+    for (int s=offset[i];s<offset[i+1];++s) slot_row[s]=i;
+    // Native peers use Finish's original denominator, even in a mixed batch.
+    if (k==kTop) {
+      for (int j=0;j<kTop;++j) op.ids[j]=ranked[j];
+      op.Finish();
+    } else op.FinishRanks(ranked,k,denom[i]);
+  }
+  NEMO_ROUTE_HD void Mix(float* dst,const float* x,const float* weights,int i,int col,int width) const {
+    vector_ops::Mix{dst+i*width,x+offset[i]*width,weights+offset[i],width}.Apply(col,Width(i));
+  }
+};
+#undef NEMO_ROUTE_HD
+
+// Only split between complete rows. The denominator can use more ranks
+// than the output width, but those ranks never need a projection slot.
+template<class RouteAt> inline RoutedPlan MakeRoutedPlan(int remaining,int capacity,RouteAt route_at) {
+  RoutedPlan plan{};
+  while (plan.rows<remaining && plan.rows<kExactChunk) {
+    const int i=plan.rows;
+    const auto route=route_at(i);
+    if (route.top_k<1 || route.top_k>kMaxRouteK) throw std::invalid_argument("invalid NemoChonk route width");
+    if (plan.offset[i]+route.top_k>capacity) break;
+    plan.offset[i+1]=plan.offset[i]+route.top_k;
+    plan.denom[i]=route.alpha_norm ? kTop : route.top_k;
+    ++plan.rows;
+  }
+  if (!plan.rows) throw std::invalid_argument("NemoChonk route exceeds scratch capacity");
+  return plan;
+}
 
 struct Workspace {
 #ifdef __HIPCC__
@@ -250,9 +305,10 @@ struct SlotState {
 class Network final : public Model {
  public:
   Network(const std::string& root, int capacity, bool vision = false,
-          const std::string& draft_overlay = {}, const std::string& draft_overlay_sha256 = {})
+          const std::string& draft_overlay = {}, const std::string& draft_overlay_sha256 = {},
+          bool raw_bf16 = false)
       : checkpoint_root_(root),
-        w_(root,capacity,exact_,vision,draft_overlay,draft_overlay_sha256),
+        w_(root,capacity,exact_,vision,draft_overlay,draft_overlay_sha256,raw_bf16),
         plan_(w_), work_(sizeof(Workspace)),
         a_(reinterpret_cast<Workspace*>(work_.Data())), cap_(capacity) {
     slots_[0]=std::make_unique<SlotState>();
@@ -815,13 +871,12 @@ class Network final : public Model {
   int LogitRows() const { return logit_rows_; }
  private:
 #ifdef __HIPCC__
-  bool FuseDecode(int m) const { return !exact_ && !prefill_ && m<=gpu::kFusedRows && !Routed(); }
-  // A routed tree bypasses fused MoE, but it still needs decode reductions.
+  bool FuseDecode(int m) const { return !exact_ && !prefill_ && m<=gpu::kFusedRows; }
   // Prompt panels change the arithmetic above four Q8 or six low-bit rows.
   bool DecodeProjection(int m) const { return pass_ || verifying_ || FuseDecode(m); }
   // Keep the existing workspace. FP32 W1 fits half as many routes as the
   // BF16 panels. Split only expert work, never attention or recurrent state.
-  void RoutedMixture(const ExpertWeights& w,int m) {
+  void RoutedMixture(const ExpertWeights& w,int m,kernels::routed::Shared shared={}) {
     const bool panel=!exact_ && prefill_;
     constexpr int slots=sizeof(Workspace::expert_mid)/sizeof(float)/kInner;
     static_assert(kTreeMaxRows<=gpu::kBatchRows && gpu::kBatchRows*kMaxRouteK<=slots);
@@ -830,6 +885,18 @@ class Network final : public Model {
     static_assert(sizeof(gpu::Scratch::expert_out)>=2*slots*kLatent*sizeof(float));
     const int capacity=panel ? 2*slots : slots;
     for (int first=0;first<m;) {
+      if (!panel && m>1) {
+        namespace rg=kernels::routed;
+        static_assert(kLatent==rg::kLatent && kInner==rg::kInner && kExperts==rg::kExperts);
+        const auto plan=MakeRoutedPlan(m-first,capacity,[&](int r){return RouteAt(first+r);});
+        // FP32 decode leaves the second half of indices free for the input row map.
+        rg::Scratch scratch{a_->gpu.tiles,a_->gpu.perm,a_->gpu.ordinal,a_->indices+slots};
+        HIP_OK(rg::Grouped(plan,w.table,{a_->indices,a_->weights,a_->routing+first*kExperts,w.bias},
+                           a_->down+first*kLatent,a_->expert_mid,a_->gpu.expert_out,
+                           a_->mixture+first*kLatent,scratch,exact_,shared));
+        first+=plan.rows;
+        continue;
+      }
       const auto route=RouteAt(first);
       const int k=route.top_k;
       const int rows=RouteRows(first,m-first,capacity);
@@ -976,7 +1043,7 @@ class Network final : public Model {
   }
   const float* Prepare(const float* x, int count) {
 #ifdef __HIPCC__
-    HIP_OK(kernels::PrepareInput(x,a_->gpu.prepared,count,true,nullptr));
+    HIP_OK(kernels::PrepareInput(x,a_->gpu.prepared,count,!w_.RawBf16(),nullptr));
     return a_->gpu.prepared;
 #else
     return x;
@@ -984,6 +1051,11 @@ class Network final : public Model {
   }
   void Mx(float* y, const float* prepared, Scaled w, int m) {
 #ifdef __HIPCC__
+    if (w.raw) {
+      gpu::Dense(w.raw,prepared,y,m,w.n,w.k,true);
+      Ops::Round(y,m*w.n);
+      return;
+    }
     if (exact_) HIP_OK(kernels::Mx8Project<true>(w.mx,prepared,y,m,w.n,true,nullptr));
     else if (m%512==0 && w.q8.bits==6 && w.n>=kWidth) {
       // The Q and O projections fit alongside a second, transposed input.
@@ -1011,7 +1083,7 @@ class Network final : public Model {
     if (FuseDecode(m) && i && i<kPattern.size() && kPattern[i]!='M') {
       // Only the DSA index projection still needs the raw wide read.
       float* mx=kPattern[i]=='*' ? a_->gpu.prepared : y;
-      float* mid=kPattern[i]=='E' ? a_->expert_mid : nullptr;
+      float* mid=kPattern[i]=='E' && !Routed() ? a_->expert_mid : nullptr;
       gpu::WideDecode(a_->streams,{r.read,r.norm,y},second,write,wide_[i-1],mx,mid,m);
     } else if (!exact_ && i) {
       if (m%512==0 && i<kPattern.size() && kPattern[i]=='M')
@@ -1108,6 +1180,7 @@ class Network final : public Model {
 #ifdef __HIPCC__
     if (next) {
       const bool draft=layer==kDsa;
+      const bool routed=!draft && Routed();
       gpu::InputGrid grid{a_->gpu.prepared,a_->x,a_->shortcut,{w.q.q8,a_->q},{w.k.q8,a_->k},
                           {w.v.q8,a_->v},{w.ik.q8,a_->ik},{next->gate.q8,a_->routing},{next->down.q8,a_->down}};
       if (draft) gpu::ProjectInput<4,4>(grid,m);
@@ -1116,9 +1189,12 @@ class Network final : public Model {
       if (context<=kernels::kDsaTopK) {
         gpu::CacheRows cache{slot_->kv[layer].Row(pos),pass_ ? DevicePass()->attention[layer].rows : nullptr};
         auto attend=[&]<bool Draft>() {
+          // A null route keeps KV packing and attention fused without ranking ten experts.
+          const gpu::Routing route{{a_->indices,a_->weights,a_->routing,next->bias},a_->down};
           gpu::DecodeAttention<Draft>(&a_->gpu.attention,cache,a_->q,a_->k,a_->v,
               {nullptr,a_->ik,w.k_norm,w.k_bias,128,false},a_->heads,m,context,
-              {{a_->indices,a_->weights,a_->routing,next->bias},a_->down},Draft ? draft_fork_ : fork_);
+              routed ? gpu::Routing{} : route,Draft ? draft_fork_ : fork_);
+          if (routed) return Mx(a_->update,a_->heads,w.out,m);
           gpu::ProjectExperts<Draft ? 4 : 6,false>({next->table,a_->indices,a_->down,a_->expert_mid,&a_->gpu},
                                                    {w.out.q8,a_->update},a_->heads,m);
         };
@@ -1127,7 +1203,8 @@ class Network final : public Model {
         return;
       }
       Norm(a_->ik,a_->ik,w.k_norm,m,128,w.k_bias);
-      gpu::RouteAndPrepare(a_->indices,a_->weights,a_->routing,next->bias,a_->down,m);
+      if (routed) next=nullptr;  // Only project attention output below. DecodeMixture owns W1.
+      else gpu::RouteAndPrepare(a_->indices,a_->weights,a_->routing,next->bias,a_->down,m);
     } else
 #endif
     {
@@ -1198,7 +1275,7 @@ class Network final : public Model {
     Mx(a_->mid,Prepare(a_->x,m*kWidth),w.w1,m);
     const int count=m*w.w1.n;
 #ifdef __HIPCC__
-    kernels::linear::InputKernel<true><<<count/256,256>>>(a_->mid,a_->gpu.prepared,count,true);
+    kernels::linear::InputKernel<true><<<count/256,256>>>(a_->mid,a_->gpu.prepared,count,!w_.RawBf16());
     Mx(a_->update,a_->gpu.prepared,w.w2,m);
 #else
     Ops::Activate(a_->mid,count);

@@ -2,6 +2,7 @@
 // Every decision runs in O(1) and never blocks active requests when the spill tier saturates.
 #pragma once
 
+#include "state_disk_limits.h"
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -44,8 +45,8 @@ struct SpillBudgetConfig {
   // A full page queue must still leave room for recurrent state.
   uint64_t max_pending_aux_bytes = uint64_t(256) << 20;
   // Optional NVMe temperature gate: spill proceeds only while temp_c < max_nvme_temp_c.
-  bool thermal_gate_enabled = true;
-  double max_nvme_temp_c = 73.0;
+  bool thermal_gate_enabled = false;
+  double max_nvme_temp_c = 0;
 };
 
 struct SpillTicket {
@@ -141,6 +142,9 @@ class SpillBudget {
   }
   uint32_t PendingPages() const noexcept { return pending_pages_; }
   uint64_t PendingBytes() const noexcept { return SaturatingAdd(pending_page_bytes_, pending_aux_bytes_); }
+  bool DailyLimitReached() const noexcept {
+    return ExceedsDailyLimit(day_written_bytes_, day_reserved_bytes_, 1, config_.daily_write_cap_bytes);
+  }
   uint64_t DayWrittenBytes() const noexcept { return day_written_bytes_; }
   uint64_t DayReservedBytes() const noexcept { return day_reserved_bytes_; }
   uint64_t CurrentDayId() const noexcept { return current_day_id_; }
@@ -178,7 +182,7 @@ class SpillBudget {
     if (config_.thermal_gate_enabled && (!std::isfinite(nvme_temp_c) || !(nvme_temp_c < config_.max_nvme_temp_c))) {
       return Drop(SpillDecision::DropThermal, stats_.drop_thermal);
     }
-    if (WillExceedCap(day_written_bytes_, day_reserved_bytes_, bytes, config_.daily_write_cap_bytes)) {
+    if (ExceedsDailyLimit(day_written_bytes_, day_reserved_bytes_, bytes, config_.daily_write_cap_bytes)) {
       return Drop(SpillDecision::DropWriteCap, stats_.drop_write_cap);
     }
     const bool checkpoint = kind == Kind::Checkpoint;
@@ -215,11 +219,6 @@ class SpillBudget {
 
   static uint64_t SaturatingAdd(uint64_t a, uint64_t b) noexcept {
     return a > std::numeric_limits<uint64_t>::max() - b ? std::numeric_limits<uint64_t>::max() : a + b;
-  }
-
-  static bool WillExceedCap(uint64_t written, uint64_t reserved, uint64_t add, uint64_t cap) noexcept {
-    if (written > cap || reserved > cap - written) return true;
-    return add > cap - written - reserved;
   }
 
   void AdvanceClock(double now_s) noexcept {

@@ -22,6 +22,7 @@
 #include <optional>
 #include <span>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -61,6 +62,7 @@ struct QsaKvPoolOptions {
   std::string state_dir;
   int state_disk_gib = 64;
   int state_disk_write_gib_per_day = 300;
+  int state_disk_max_temp_c = 0;
   int state_disk_write_delay_ms = 0;
   std::string runtime_identity_key;
 };
@@ -114,6 +116,7 @@ class QsaUnifiedKvController {
     uint64_t request_id = 0;
     uint64_t slot_generation = 0;
     uint64_t pool_seq_id = 0;
+    uint64_t bound_generation = 0;
     uint64_t admit_order = 0;
     StateTenant pool_tenant{};
     std::string cache_control = "auto";
@@ -151,15 +154,15 @@ class QsaUnifiedKvController {
     pcfg.total_pages = min_s * pps;
     pcfg.page_bytes = opts_.page_payload_bytes;
     pcfg.max_active_sequences = static_cast<uint32_t>(opts_.max_slots);
-    pcfg.spill.daily_write_cap_bytes = uint64_t(std::max(0, opts_.state_disk_write_gib_per_day)) << 30;
+    pcfg.spill.daily_write_cap_bytes = DailyWriteBytes(opts_.state_disk_write_gib_per_day);
     pcfg.spill.max_rate_bytes_per_sec = uint64_t(512) << 20;
     pcfg.spill.burst_bytes = uint64_t(1024) << 20;
     pcfg.spill.max_pending_pages = 128;
     pcfg.spill.max_pending_bytes = uint64_t(512) << 20;
     // Preserve capacity for multiple 145 MiB Flash-Next checkpoints during segment retirement.
     pcfg.spill.max_pending_aux_bytes = uint64_t(512) << 20;
-    pcfg.spill.thermal_gate_enabled = true;
-    pcfg.spill.max_nvme_temp_c = 73.0;
+    pcfg.spill.thermal_gate_enabled = opts_.state_disk_max_temp_c > 0;
+    pcfg.spill.max_nvme_temp_c = opts_.state_disk_max_temp_c;
 
     kv_pool_ = std::make_unique<KvPagePool>(pcfg);
     admission_ = std::make_unique<FifoAdmissionController>(*kv_pool_);
@@ -176,8 +179,10 @@ class QsaUnifiedKvController {
       scfg.page_payload_bytes = static_cast<size_t>(opts_.page_payload_bytes);
       scfg.runtime_identity = nemochonk::KvPageSpillStore::ComputeRuntimeIdentity(opts_.runtime_identity_key);
       spill_store_ = std::make_unique<nemochonk::KvPageSpillStore>(std::move(scfg));
-      thermal_.Configure(spill_store_->PageDirectory());
-      thermal_.StartSampler();
+      if (pcfg.spill.thermal_gate_enabled) {
+        thermal_.Configure(spill_store_->PageDirectory());
+        thermal_.StartSampler();
+      }
       const PoolClock init_clk = NowClock();
       kv_pool_->RestoreDailyWrittenBytes(init_clk.day_id, spill_store_->ReadDailyLedger(init_clk.day_id));
     }
@@ -327,13 +332,13 @@ class QsaUnifiedKvController {
     entry.matched_ckpt_id = best_ckpt_id;
 
     try {
-      slab_.BindSlotPages(slot, PageSpan(next_seq_id), /*attach_overflow=*/true);
+      PrepareSlotForDecode(slot);
       if (matched_tokens > 0 && best_ckpt_id != 0) {
         slab_.RestoreRecurrentCheckpoint(slot, ckpt_store_.at(best_ckpt_id).data.data());
       }
     } catch (...) {
       // The caller takes ownership only after OpenRequest returns. Keep the verified
-      // prefix, but drop this lease and its uninitialized private pages.
+      // prefix, but drop this lease and its uninitialized private pages and binding.
       entry = SlotEntry{};
       kv_pool_->ReleaseSequence(next_seq_id, /*keep_in_cache=*/true);
       ReclaimEvictedCheckpoints();
@@ -374,7 +379,7 @@ class QsaUnifiedKvController {
     const size_t done_blocks = entry.written_tokens / kKvPageTokens;
     if (done_blocks == 0) return;
     if (kv_pool_->CanonicalizeCompletedBlocks(entry.pool_seq_id, done_blocks) > 0) {
-      slab_.BindSlotPages(slot, PageSpan(entry.pool_seq_id), /*attach_overflow=*/true);
+      PrepareSlotForDecode(slot);
     }
   }
 
@@ -395,11 +400,11 @@ class QsaUnifiedKvController {
     }
   }
 
-  // Rebinds a slot's device page table with its dedicated overflow page attached before decode/verify.
+  // All active bindings include the slot's fixed overflow page. Release and
+  // preemption detach it and reset the generation, even on slot reuse.
   void PrepareSlotForDecode(int slot) {
-    const auto& entry = slots_.at(size_t(slot));
-    if (!entry.active) return;
-    slab_.BindSlotPages(slot, PageSpan(entry.pool_seq_id), /*attach_overflow=*/true);
+    auto& entry = slots_.at(size_t(slot));
+    if (entry.active) BindIfChanged(slot, entry, kv_pool_->GetPageTableView(entry.pool_seq_id));
   }
 
   // Commits newly accepted decode/verify tokens on `slot`. Promotes rows from the dedicated overflow
@@ -493,9 +498,9 @@ class QsaUnifiedKvController {
       slab_.CopyPageRows(gr.cow_copy->dst_page_id, 0, gr.cow_copy->src_page_id, 0,
                          static_cast<int>(gr.cow_copy->partial_len));
     }
-    const auto pages_after = PageSpan(entry.pool_seq_id);
-    if (overflow_rows > 0 && !pages_after.empty()) {
-      slab_.CopyFromOverflow(pages_after.back(), slot, overflow_rows);
+    const auto pages_after = kv_pool_->GetPageTableView(entry.pool_seq_id);
+    if (overflow_rows > 0 && pages_after.num_pages > 0) {
+      slab_.CopyFromOverflow(pages_after.page_ids[pages_after.num_pages - 1], slot, overflow_rows);
     }
 
     entry.token_count += committed_tokens.size();
@@ -503,7 +508,7 @@ class QsaUnifiedKvController {
     entry.generated_tokens += committed_tokens.size();
     if (entry.cache_control == "auto" && prev_tokens / kKvPageTokens != entry.token_count / kKvPageTokens)
       kv_pool_->CanonicalizeCompletedBlocks(entry.pool_seq_id, entry.token_count / kKvPageTokens);
-    slab_.BindSlotPages(slot, PageSpan(entry.pool_seq_id), /*attach_overflow=*/true);
+    BindIfChanged(slot, entry, kv_pool_->GetPageTableView(entry.pool_seq_id));
     TouchHighUsageIfNeeded();
     return out;
   }
@@ -525,15 +530,15 @@ class QsaUnifiedKvController {
     }
     kv_pool_->ReleaseSequence(entry.pool_seq_id, keep_in_cache && entry.cache_control != "bypass");
     ReclaimEvictedCheckpoints();
-    slab_.BindSlotPages(slot, {}, /*attach_overflow=*/false);
     entry = SlotEntry{};
+    slab_.BindSlotPages(slot, {}, /*attach_overflow=*/false);
     pressure_ceiling_ = false;
     EnqueueProvenWriteThroughs();
     MaybeContractSegments();
   }
 
   // Enqueues eager async write-through for newly promoted (shared-prefix) ColdCached pages.
-  // Pages remain ColdCached in RAM; SpillBudget (73.0 C thermal gate + daily wear cap) is enforced.
+  // Pages remain ColdCached in RAM; SpillBudget (optional thermal gate and daily wear cap) is enforced.
   size_t EnqueueProvenWriteThroughs(size_t max_pages = 64) {
     if (!spill_store_) return 0;
     DrainSpillCompletions();
@@ -598,16 +603,14 @@ class QsaUnifiedKvController {
     const double hit_rate = (hits + misses) > 0 ? double(hits) / double(hits + misses) : 0.0;
 
     const bool spill_enabled = (spill_store_ != nullptr);
-    // Without --state-dir no sampler runs, so report null rather than a nominal 40 C.
-    const double nvme_temp =
-        spill_enabled ? thermal_.CachedCelsius() : std::numeric_limits<double>::quiet_NaN();
     const auto& sb = kv_pool_->GetSpillBudget();
+    const double nvme_temp = spill_enabled && sb.Config().thermal_gate_enabled
+        ? thermal_.CachedCelsius() : std::numeric_limits<double>::quiet_NaN();
     const char* spill_state = "disabled";
     if (spill_enabled) {
       if (sb.Config().thermal_gate_enabled && (!std::isfinite(nvme_temp) || !(nvme_temp < sb.Config().max_nvme_temp_c))) {
         spill_state = "throttled_thermal";
-      } else if (sb.Config().daily_write_cap_bytes == 0 ||
-                 sb.DayWrittenBytes() + sb.DayReservedBytes() >= sb.Config().daily_write_cap_bytes) {
+      } else if (sb.DailyLimitReached()) {
         spill_state = "throttled_cap";
       } else if (counts.spilling_pages > 0 || sb.PendingBytes() > 0) {
         spill_state = "spilling";
@@ -698,7 +701,7 @@ class QsaUnifiedKvController {
         << R"(,"spilled_pages_on_disk":)" << (spill_store_ ? spill_store_->SpilledPagesOnDisk() : 0)
         << R"(,"spilled_bytes_on_disk":)" << (spill_store_ ? spill_store_->SpilledBytesOnDisk() : 0)
         << R"(,"written_today_bytes":)" << sb.DayWrittenBytes()
-        << R"(,"daily_budget_bytes":)" << sb.Config().daily_write_cap_bytes
+        << R"(,"daily_budget_bytes":)" << DailyBudgetJson(sb.Config())
         << R"(,"write_rate_mb_s":)" << std::setprecision(2) << (spill_store_ ? spill_store_->WriteRateMbPerSec() : 0.0)
         << R"(,"pending_bytes":)" << sb.PendingBytes()
         << R"(,"pages_spilled_total":)" << stats.spills_completed
@@ -742,9 +745,13 @@ class QsaUnifiedKvController {
     return PoolClock{now_s, day_id, thermal_.CachedCelsius()};
   }
 
-  std::span<const int32_t> PageSpan(uint64_t seq_id) const {
-    const auto v = kv_pool_->GetPageTableView(seq_id);
-    return {v.page_ids, size_t(std::max(0, v.num_pages))};
+  void BindIfChanged(int slot, SlotEntry& entry, PageTableView view) {
+    if (view.mapping_generation == 0) throw std::logic_error("active QSA slot has no page table");
+    if (entry.bound_generation == view.mapping_generation) return;
+    // A failed upload can leave a partial table. Retry even if the caller rolls back.
+    entry.bound_generation = 0;
+    slab_.BindSlotPages(slot, {view.page_ids, size_t(view.num_pages)}, /*attach_overflow=*/true);
+    entry.bound_generation = view.mapping_generation;
   }
 
   QsaPausedSlot PauseSlotLifoInternal(int victim_slot) {
@@ -756,8 +763,8 @@ class QsaUnifiedKvController {
     kv_pool_->ReleaseSequence(victim.pool_seq_id, /*keep_in_cache=*/victim.cache_control != "bypass");
     kv_pool_->RecordPreemption();
     ReclaimEvictedCheckpoints();
-    slab_.BindSlotPages(victim_slot, {}, /*attach_overflow=*/false);
     victim = SlotEntry{};
+    slab_.BindSlotPages(victim_slot, {}, /*attach_overflow=*/false);
     return info;
   }
 
@@ -978,7 +985,7 @@ class QsaUnifiedKvController {
       for (uint64_t seq_id : sr.remapped_seq_ids) {
         for (size_t i = 0; i < slots_.size(); ++i) {
           if (slots_[i].active && slots_[i].pool_seq_id == seq_id) {
-            slab_.BindSlotPages(static_cast<int>(i), PageSpan(seq_id), /*attach_overflow=*/true);
+            PrepareSlotForDecode(static_cast<int>(i));
             break;
           }
         }

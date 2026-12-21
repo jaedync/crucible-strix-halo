@@ -830,7 +830,7 @@ int TestPrefillParity(int R, int pos0, bool with_suh, int kvl, uint32_t seed) {
   // 3. QsaUnionStageKernel (4-row staged, context and fused gate).
   check_ctx("UnionStage4-Ctx", [&](QsaPrefill p) { p.q_lo = nullptr; p.allow_union8 = false; LaunchQsaUnionFlash(p, qu); });
   check_xh("UnionStage4-Gate", [&](QsaPrefill p) { p.q_lo = nullptr; p.allow_union8 = false; LaunchQsaUnionFlashGate(p, qu); });
-  // 4. QsaUnionStage8Kernel (8-row staged, context and fused gate — Qwen4 default <=196K).
+  // 4. QsaUnionStage8Kernel (8-row staged, context and fused gate — Qwen4 flat fast path).
   check_ctx("UnionStage8-Ctx", [&](QsaPrefill p) { p.q_lo = nullptr; p.allow_union8 = true; LaunchQsaUnionFlash(p, qu); });
   check_xh("UnionStage8-Gate", [&](QsaPrefill p) { p.q_lo = nullptr; p.allow_union8 = true; LaunchQsaUnionFlashGate(p, qu); });
 

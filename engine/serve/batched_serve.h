@@ -65,7 +65,7 @@ class BatchPrefixCache {
                    bool slot_resume = true, bool checkpoints = false,
                    uint64_t host_reserve = crucible::kDefaultHostReserve,
                    std::optional<crucible::StateDiskOptions> disk = std::nullopt, bool probation = true,
-                   int idle_minutes = 30, const crucible::pd::Options& pd = {})
+                   int idle_minutes = 0, const crucible::pd::Options& pd = {})
       : engine_(engine), session_replay_(session_replay), slot_resume_(slot_resume),
         checkpoint_bytes_(session_replay && checkpoints ? CheckpointBytes(engine, streams, budget) : 0),
         cut_bytes_(CutBytes(engine, budget - checkpoint_bytes_)),
@@ -1545,6 +1545,12 @@ class BatchSpecDecoder : public BatchMtpSlots {
       return Accept(states_.at(id), first, greedy, false, true, rows);
     };
     hooks.settle = [this] {
+#ifdef QWEN4_MODEL_TARGET
+      if (!draft_commits_.empty()) {
+        engine_.DFlashCommitPacked(draft_commits_);
+        draft_commits_.clear();
+      }
+#endif
       // Flushes overwrite the residual rows, so they wait until every request has read its rows of the pass.
       for (const uint64_t id : settle_) Flush(states_.at(id));
       settle_.clear();
@@ -2021,29 +2027,40 @@ class BatchSpecDecoder : public BatchMtpSlots {
   template <class Members, class F>
   decltype(auto) TimedShared(Members& members, F&& call) { return TimedShared(members, 0, members.size(), call); }
 #ifdef QWEN4_MODEL_TARGET
-  // With four decoders and a 16-row budget, each target span has room for at most
-  // three proposals. Reuse one weight read for two such requests, including their heads.
-  void PairDFlash(const std::vector<uint64_t>& ids, const std::vector<int>& last,
+  // A two-row prefix suffices when the target has room for just one proposal.
+  void PackDFlash(const std::vector<uint64_t>& ids, const std::vector<int>& last,
                   const std::vector<size_t>& remaining, const std::vector<int>& cap) {
-    size_t pending = ids.size();
+    std::array<size_t, kMaxStreams> index{};
+    std::array<int, kMaxStreams> budgets{};
+    size_t count = 0;
     for (size_t i = 0; i < ids.size(); ++i) {
       State& s = states_.at(ids[i]);
       if (!s.dflash || !s.spec || remaining[i] < 2 || cap[i] < 1 || cap[i] >= qwen4::kDFlashHalf) continue;
-      // The server enables lookup by default. Only an actual copy displaces a draft.
       if (s.lookup && Lookup(s, std::min(cap[i], crucible::DraftRoom(remaining[i]))).size() > 1) continue;
-      if (pending == ids.size()) {
-        pending = i;
-        continue;
+      index[count] = i;
+      budgets[count++] = cap[i];
+    }
+    auto run = [&]<int N>(size_t start) {
+      std::array<int, N> slots, tokens;
+      for (int j = 0; j < N; ++j) {
+        const size_t i = index[start + j];
+        slots[j] = states_.at(ids[i]).slot;
+        tokens[j] = last[i];
       }
-      State& other = states_.at(ids[pending]);
-      const auto start = std::chrono::steady_clock::now();
-      const auto blocks = engine_.DFlashPair(other.slot, last[pending], s.slot, last[i]);
-      const double share = HeadMs(start) / 2;
-      other.tally.Pass(share);
-      s.tally.Pass(share);
-      other.paired = blocks[0];
-      s.paired = blocks[1];
-      pending = ids.size();
+      const auto begin = std::chrono::steady_clock::now();
+      const auto blocks = engine_.DFlashPacked<N>(slots, tokens);
+      const double share = HeadMs(begin) / N;
+      for (int j = 0; j < N; ++j) {
+        State& s = states_.at(ids[index[start + j]]);
+        s.tally.Pass(share);
+        s.paired = blocks[j];
+      }
+    };
+    for (size_t i = 0; i + 1 < count;) {
+      const int n = qwen4::DFlashGroupSize(std::span(budgets).subspan(i, count - i));
+      if (n == 4) run.template operator()<4>(i);
+      else run.template operator()<2>(i);
+      i += n;
     }
   }
   void ProposeDFlash(State& s, Proposal& p, int last, size_t remaining, int cap) {
@@ -2134,7 +2151,7 @@ class BatchSpecDecoder : public BatchMtpSlots {
                                                const std::vector<size_t>& remaining,
                                                const std::vector<uint64_t>& position, const std::vector<int>& cap) {
     struct Chain {
-      State* s; size_t index; int rc = 0, depth = 0, copy_depth = 0, offset = 0;
+      State* s; size_t index; int rc = 0, depth = 0, copy_depth = 0;
       std::vector<int> drafts; float margin = 0, q = 1; crucible::DraftValue value;
       bool open = true;
       sampling::Phase draft_phase{};
@@ -2162,7 +2179,7 @@ class BatchSpecDecoder : public BatchMtpSlots {
       return out;
     }
 #ifdef QWEN4_MODEL_TARGET
-    if (engine_.HasDFlash2()) PairDFlash(ids, last, remaining, cap);
+    if (engine_.HasDFlash2()) PackDFlash(ids, last, remaining, cap);
 #endif
     const bool group_draws = ids.size() >= size_t(crucible::kWideDecoders);
     std::vector<Chain> chains;
@@ -2250,7 +2267,6 @@ class BatchSpecDecoder : public BatchMtpSlots {
       int rows = 0;
       for (; end < chains.size() && spans.size() < size_t(kMaxStreams) && rows + chains[end].rc <= mtp_row_cap; ++end) {
         State& s = *chains[end].s;
-        chains[end].offset = rows;
         rows += chains[end].rc;
         spans.push_back({s.slot, stk_[s.slot], s.ctoks, s.mpos, true});
       }
@@ -2262,7 +2278,8 @@ class BatchSpecDecoder : public BatchMtpSlots {
         c.margin = choices[k - begin].margin;
         c.draft_phase = c.s->phases.Next(c.draft_phase, c.drafts.back());
         c.s->mpos += c.rc;
-        CopyRows(engine_, stk_[c.s->slot], kMaxRows, c.offset + c.rc - 1, 1);
+        // All spans score, so MtpSpans leaves one stack per chain in span order.
+        if (c.depth > 1) CopyRows(engine_, stk_[c.s->slot], kMaxRows, int(k - begin), 1);
       }
       begin = end;
     }
@@ -2328,7 +2345,6 @@ class BatchSpecDecoder : public BatchMtpSlots {
         for (size_t j = 0; j < chunk_level.size(); ++j) {
           Chain& c = *chunk_level[j];
           State& s = *c.s;
-          CopyRows(engine_, stk_[s.slot], kMaxRows, int(j), 1);
           const int next = choices[j].token;
           const float margin = choices[j].margin;
           bool keep;
@@ -2363,6 +2379,7 @@ class BatchSpecDecoder : public BatchMtpSlots {
             c.draft_phase = s.phases.Next(c.draft_phase, next);
           } else c.open = false;
           if (keep && crucible::IsStopToken(s.stops, next)) c.open = false;
+          if (c.open) CopyRows(engine_, stk_[s.slot], kMaxRows, int(j), 1);
         }
       }
     }
@@ -2588,7 +2605,8 @@ class BatchSpecDecoder : public BatchMtpSlots {
     if (depth > 0) engine_.Truncate(p.base + accepted + 1);
 #ifdef QWEN4_MODEL_TARGET
     // Forward already commits a solo one-row step. Packed taps start at this span's first row.
-    if (s.dflash && (packed || depth > 0)) engine_.DFlashCommit(int(p.base), accepted + 1, first);
+    if (s.dflash && packed) draft_commits_.push_back({s.slot, int(p.base), first, accepted + 1});
+    else if (s.dflash && depth > 0) engine_.DFlashCommit(int(p.base), accepted + 1, first);
 #endif
     s.replay = accepted;
     s.proposed += depth;
@@ -2648,12 +2666,15 @@ class BatchSpecDecoder : public BatchMtpSlots {
   std::array<std::optional<Closed>, kMaxStreams> closed_{};
   std::map<uint64_t, State> states_;
   std::vector<uint64_t> settle_;
+#ifdef QWEN4_MODEL_TARGET
+  std::vector<qwen4::DFlashCommitSpan> draft_commits_;
+#endif
 };
 
 // The disk tier's stop rule (kStateFlushSeconds, KeepRunningOnTerm): engine/serve/state_stop.h.
 // The disk tier's options: the directory names the state epoch, the checkpoint and every state-changing setting.
 inline crucible::StateDiskOptions BatchStateDiskOptions(const std::string& checkpoint, const std::string& dir, int gib,
-                                                        int prefill_rows, bool vision, int write_gib_per_day,
+                                                        int prefill_rows, bool vision, int write_gib_per_day, int max_temp_c,
                                                         int mtp_rows, int write_delay_ms = 0, bool ladder = false,
                                                         const std::string& lora_sha256 = {}) {
   // The state epoch (state_epoch.h): stamped into the binary by the build. An unstamped binary uses its own sha256.
@@ -2674,7 +2695,8 @@ inline crucible::StateDiskOptions BatchStateDiskOptions(const std::string& check
   options.identity = identity.sha;
   options.directory = identity.directory;
   options.budget = uint64_t(gib) << 30;
-  options.write_per_day = uint64_t(write_gib_per_day) << 30;
+  options.write_per_day = crucible::DailyWriteBytes(write_gib_per_day);
+  options.thermal_pause_celsius = max_temp_c;
   options.write_delay_ms = unsigned(std::max(write_delay_ms, 0));
   options.ladder = ladder;
   return options;
@@ -2728,7 +2750,7 @@ class BatchedServeLoop {
                         settings.short_streams,settings.short_ctx,settings.session_replay,settings.slot_resume,
                         settings.slot_checkpoints,settings.vision,settings.host_reserve_mib,settings.state_dir,
                         settings.state_disk_gib,settings.cache_probation,settings.state_write_gib_per_day,
-                        settings.cache_idle_minutes,settings.mtp_window,draft_blocks,settings.state_write_delay_ms,
+                        settings.state_disk_max_temp_c,settings.cache_idle_minutes,settings.mtp_window,draft_blocks,settings.state_write_delay_ms,
                         settings.state_disk_ladder,settings.state_disk_fork,settings.fit,cli,
                         settings.dflash, settings.pd, settings.kv_min_segments, settings.kv_idle_shrink_seconds,
                         lora_host ? &*lora_host : nullptr))
@@ -2769,7 +2791,7 @@ class BatchedServeLoop {
   int Setup(const std::string& checkpoint, int context, int streams, int prefill_rows, int cache_mib,
             int short_streams, int short_ctx, bool session_replay, bool slot_resume, bool slot_checkpoints,
             bool vision, int host_reserve_mib, const std::string& state_dir, int state_disk_gib,
-            bool cache_probation, int state_write_gib_per_day, int cache_idle_minutes, int mtp_window,
+            bool cache_probation, int state_write_gib_per_day, int state_disk_max_temp_c, int cache_idle_minutes, int mtp_window,
             const std::vector<int>& draft_blocks, int state_write_delay_ms, bool state_disk_ladder,
             bool state_disk_fork, bool fit, bool cli, const std::string& dflash, const crucible::pd::Options& pd,
             uint32_t kv_min_segments, double kv_idle_shrink_seconds,
@@ -2858,6 +2880,7 @@ class BatchedServeLoop {
     pool_opts.state_dir = state_dir;
     pool_opts.state_disk_gib = state_disk_gib;
     pool_opts.state_disk_write_gib_per_day = state_write_gib_per_day;
+    pool_opts.state_disk_max_temp_c = state_disk_max_temp_c;
     pool_opts.state_disk_write_delay_ms = state_write_delay_ms;
     pool_opts.runtime_identity_key = engine.PagedSpillIdentityKey(checkpoint, vision);
     engine.ConfigurePagedKvPool(std::move(pool_opts));
@@ -2874,7 +2897,7 @@ class BatchedServeLoop {
     std::optional<crucible::StateDiskOptions> disk;
     if (!state_dir.empty())
       disk = BatchStateDiskOptions(checkpoint, state_dir, state_disk_gib, engine.PrefillRows(), vision,
-                                   state_write_gib_per_day, mtp_rows, state_write_delay_ms, state_disk_ladder,
+                                   state_write_gib_per_day, state_disk_max_temp_c, mtp_rows, state_write_delay_ms, state_disk_ladder,
                                    engine.LmHeadLoraSha256());
     cache_ = std::make_unique<BatchPrefixCache>(engine, cache_budget, session_replay, streams, slot_resume,
                                                 slot_checkpoints, uint64_t(host_reserve_mib) << 20, std::move(disk),

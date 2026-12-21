@@ -24,8 +24,9 @@ pub const WATCHDOG_STALL_DEFAULT: i64 = 50;
 pub const EXIT_ENGINE_STOPPED: i32 = 3;
 /// CTX_DEFAULT: the native RoPE context of Flash-Next; the default never turns YaRN on.
 pub const CTX_DEFAULT: i64 = 262144;
-/// CONVERSATION_CACHE_MIB_DEFAULT: the batched server only.
-pub const CONVERSATION_CACHE_MIB_DEFAULT: i64 = 9700;
+/// Match kLegacyCacheMib for serial, short-slot and loop-adapter QSA runs.
+pub const CONVERSATION_CACHE_MIB_DEFAULT: i64 = 2048;
+pub(super) const OTHER_BATCH_CACHE_MIB: i64 = 9700;
 /// HOST_RESERVE_MIB_DEFAULT: sent with the default cache only.
 pub const HOST_RESERVE_MIB_DEFAULT: i64 = 11264;
 /// HY4_CTX_DEFAULT: the one-slot Hy4-flash engine has no memory fit and no conversation cache.
@@ -615,17 +616,24 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
     if !serial && args.get("streams").is_none() {
         args.set("streams", Arg::Int(1)); // #84: the batched stack is the default.
     }
-    // Public issue #21: a start with no flags gets the context and cache of ./crucible start.
+    // Keep the native context unless auto-fit or the caller selected another size.
     if args.get("ctx").is_none() {
         args.set("ctx", Arg::Int(if hy4 { HY4_CTX_DEFAULT } else { CTX_DEFAULT }));
     }
+    let qsa = matches!(family.model, ModelFamily::Qwen4Moe | ModelFamily::Qwen4Dense | ModelFamily::FlashNext);
+    let static_backend = serial || m.s.env_os("CRUCIBLE_LOOP_ADAPTER").is_some();
+    let paged_qsa = qsa && !static_backend && args.int("short_streams").unwrap_or(0) == 0;
     if args.get("conversation_cache_mib").is_none() {
-        args.set("conversation_cache_mib", Arg::Int(0));
-        if !hy4 && !serial {
-            args.set("conversation_cache_mib", Arg::Int(CONVERSATION_CACHE_MIB_DEFAULT));
-            if args.get("host_reserve_mib").is_none() && args.get("memory_reserve_gib").is_none() {
-                args.set("host_reserve_mib", Arg::Int(HOST_RESERVE_MIB_DEFAULT));
-            }
+        let cache = if qsa {
+            super::uma_fit::qsa_cache_mib(paged_qsa, args.str("pd_config").is_some())
+        } else if hy4 || serial {
+            0
+        } else {
+            OTHER_BATCH_CACHE_MIB
+        };
+        args.set("conversation_cache_mib", Arg::Int(cache));
+        if !hy4 && !serial && args.get("host_reserve_mib").is_none() && args.get("memory_reserve_gib").is_none() {
+            args.set("host_reserve_mib", Arg::Int(HOST_RESERVE_MIB_DEFAULT));
         }
     }
     // These options exist only in the batched stack: None means "not given", so that --serial can refuse them.
@@ -799,9 +807,7 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
         )));
     }
     let short_streams = args.int("short_streams").unwrap_or(0);
-    let static_backend = serial || m.s.env_os("CRUCIBLE_LOOP_ADAPTER").is_some();
     if kv_idle_seconds.is_some() || kv_min_segments != 0 {
-        let qsa = matches!(family.model, ModelFamily::Qwen4Moe | ModelFamily::Qwen4Dense | ModelFamily::FlashNext);
         let fixed_slots = static_backend || short_streams != 0;
         if serial || matches!(family.model, ModelFamily::Hy4 | ModelFamily::Inkling) || (qsa && fixed_slots) {
             return Err(m.error("--kv-idle-shrink-seconds and --kv-min-segments require a paged KV pool"));
@@ -820,7 +826,7 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
     }
     let memory_reserve_mib = memory_reserve_gib.map(|g| g * 1024);
     let mut host_reserve = args.int("host_reserve_mib");
-    let pool_uses_host_reserve = matches!(family.model, ModelFamily::NemoChonk | ModelFamily::DeepseekV41);
+    let pool_uses_host_reserve = paged_qsa || matches!(family.model, ModelFamily::NemoChonk | ModelFamily::DeepseekV41);
     if host_reserve.is_some_and(|h| (conversation_cache_mib == 0 && !pool_uses_host_reserve) || !(1024..=MAX_CONVERSATION_CACHE_MIB).contains(&h)) {
         return Err(m.error(&format!(
             "--host-reserve-mib needs --conversation-cache-mib and a value in [1024,{MAX_CONVERSATION_CACHE_MIB}]"
@@ -843,7 +849,7 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
     }
     let mut conversation_cache_mib = conversation_cache_mib;
     if let Some(margin_gib) = prompt_cache_ram_margin_gib {
-        if margin_gib > 0 && conversation_cache_mib > 0 {
+        if margin_gib > 0 && (conversation_cache_mib > 0 || paged_qsa) {
             let ple_streaming = m.s.env("CRUCIBLE_PLE_HOST").as_deref() == Some("1")
                 || (!matches!(family.model, ModelFamily::Qwen4Dense | ModelFamily::DeepseekV41)
                     && super::uma_fit::has_ple_sidecar(&checkpoint_path));
@@ -864,7 +870,7 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
             }
         }
     }
-    let explicit_host_reserve = args.int("host_reserve_mib");
+    let explicit_host_reserve = host_reserve;
     let explicit_admission_reserve = args.int("admission_reserve_mib");
     let admission = explicit_admission_reserve.or(memory_reserve_mib);
     if admission.is_some_and(|a| !(1024..=1048576).contains(&a)) {
@@ -878,11 +884,12 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
         (None, None, Some(mem)) => Some(mem),
         (None, None, None) => None,
     };
-    if args.int("session_replay").is_some_and(|v| v != 0) && conversation_cache_mib == 0 {
+    let has_cache = conversation_cache_mib != 0 || paged_qsa;
+    if args.int("session_replay").is_some_and(|v| v != 0) && !has_cache {
         return Err(m.error("--session-replay needs --conversation-cache-mib"));
     }
     // User decision (Oct 4): replay is the default whenever a conversation cache exists.
-    let session_replay = args.int("session_replay").unwrap_or(if conversation_cache_mib != 0 { 1 } else { 0 });
+    let session_replay = args.int("session_replay").unwrap_or(i64::from(has_cache));
     let extend_tool_tails =
         extend_tool_tails(args.int("extend_tool_tails"), session_replay, family.model == ModelFamily::Glm)
             .map_err(|msg| m.error(msg))?;
@@ -903,18 +910,22 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
         state_dir = Some(absolute);
     }
     let cache_idle = args.int("cache_idle_minutes");
-    if cache_idle.is_some_and(|c| serial || conversation_cache_mib == 0 || !(1..=10080).contains(&c)) {
+    if cache_idle.is_some_and(|c| serial || (!has_cache && c != 0) || !(0..=10080).contains(&c)) {
         return Err(
-            m.error("--cache-idle-minutes needs --conversation-cache-mib, a value in [1,10080], and not --serial")
+            m.error("--cache-idle-minutes needs --conversation-cache-mib, a value in [0,10080], and not --serial")
         );
     }
     let probation = args.int("cache_probation");
-    if probation.is_some() && (serial || conversation_cache_mib == 0) {
+    if probation.is_some() && (serial || !has_cache) {
         return Err(m.error("--cache-probation needs --conversation-cache-mib and not --serial"));
     }
     let per_day = args.int("state_disk_write_gib_per_day");
-    if per_day.is_some_and(|d| state_dir.is_none() || !(0..=65536).contains(&d)) {
-        return Err(m.error("--state-disk-write-gib-per-day needs --state-dir and a value in [0,65536]"));
+    if per_day.is_some() && state_dir.is_none() {
+        return Err(m.error("--state-disk-write-gib-per-day needs --state-dir"));
+    }
+    let max_temp = args.int("state_disk_max_temp_c");
+    if max_temp.is_some_and(|c| state_dir.is_none() || !(0..=i64::from(i32::MAX)).contains(&c)) {
+        return Err(m.error("--state-disk-max-temp-c needs --state-dir and a non-negative 32-bit integer"));
     }
     let delay = args.int("state_disk_write_delay_ms");
     if delay.is_some_and(|d| state_dir.is_none() || !(0..=60000).contains(&d)) {
@@ -1245,8 +1256,11 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
         let mode = m.s.capture_mode(capture.as_ref().expect("made")).map_err(Flow::Raise)?;
         m.say(&format!("draft capture: {mode} mode{}", if draft_stats { ", per-token draft stats on" } else { "" }));
     }
-    // Do not recommend enabling a cache on plugins that do not implement it.
-    if !hy4 && family.model != ModelFamily::NemoChonk {
+    if per_day == Some(options::UNLIMITED_WRITE_GIB) {
+        m.say("Warning: SSD daily write protection is disabled. Writes to --state-dir have no daily limit.");
+    }
+    // The paged pool can reuse prefixes without host snapshots.
+    if !hy4 && !paged_qsa && family.model != ModelFamily::NemoChonk {
         if let Some(notice) = conversation_cache_notice(conversation_cache_mib) {
             m.say(&notice);
         }
@@ -1292,6 +1306,8 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
         disk_gib,
         probation,
         per_day,
+        max_temp,
+        paged_qsa,
         delay,
         cache_idle,
         mtp_window,
@@ -1324,7 +1340,9 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
         port,
         api_key_file,
         open_in_container,
-        no_update_check: args.flag("no_update_check"),
+        no_update_check: super::update_check::startup_disabled(
+            args.flag("update_check"), args.flag("no_update_check"), m.s.env("CRUCIBLE_UPDATE_CHECK").as_deref(),
+        ),
     };
     let mut held = Held { backend: None, server: None, watchdog: None, exit_code: 0 };
     let result = serve(m, &plan, &defaults, vision, capture.clone(), api_gate, &notifier, &mut held);
@@ -1413,6 +1431,8 @@ struct Plan {
     disk_gib: Option<i64>,
     probation: Option<i64>,
     per_day: Option<i64>,
+    max_temp: Option<i64>,
+    paged_qsa: bool,
     delay: Option<i64>,
     cache_idle: Option<i64>,
     mtp_window: i64,
@@ -1515,6 +1535,8 @@ fn serve<S: Startup>(
             .kw("state_disk_gib", A::opt_int(p.disk_gib))
             .kw("cache_probation", A::opt_int(p.probation))
             .kw("state_write_gib_per_day", A::opt_int(p.per_day))
+            .kw("state_disk_max_temp_c", A::opt_int(p.max_temp))
+            .kw("paged_qsa", A::bool(p.paged_qsa))
             .kw("state_write_delay_ms", A::opt_int(p.delay))
             .kw("cache_idle_minutes", A::opt_int(p.cache_idle))
             .kw("engine_options", A::strs(&p.engine_options))
@@ -1696,7 +1718,7 @@ mod tests {
     fn the_notice_does_not_call_zero_the_default() {
         let line = conversation_cache_notice(0).unwrap();
         assert!(!line.contains("the default)"));
-        assert!(line.contains("--conversation-cache-mib 9700 --host-reserve-mib 11264"));
+        assert!(line.contains("--conversation-cache-mib 2048 --host-reserve-mib 11264"));
         assert_eq!(conversation_cache_notice(32), None);
         assert_eq!(CTX_DEFAULT, ROPE_NATIVE_POSITIONS);
     }
@@ -2109,6 +2131,11 @@ mod tests {
         argv: Vec<String>,
         stderr: String,
         engine_options: Vec<String>,
+        updates_disabled: Option<bool>,
+        answer_room: Option<i64>,
+        cache_mib: Option<i64>,
+        max_temp: Option<i64>,
+        write_budget: Option<i64>,
         backend_log_prefix_cache: Option<bool>,
         vision_family: Option<String>,
         vision_max_pixels: Option<i64>,
@@ -2125,6 +2152,11 @@ mod tests {
                 argv,
                 stderr: String::new(),
                 engine_options: Vec::new(),
+                updates_disabled: None,
+                answer_room: None,
+                cache_mib: None,
+                max_temp: None,
+                write_budget: None,
                 backend_log_prefix_cache: None,
                 vision_family: None,
                 vision_max_pixels: None,
@@ -2184,6 +2216,10 @@ mod tests {
         fn tokenizer(&mut self, _call: Call<Self::Obj>) -> R<Self::Obj> { Ok("tok") }
         fn serial_backend(&mut self, call: Call<Self::Obj>) -> R<Self::Obj> { self.batched_backend(call) }
         fn batched_backend(&mut self, call: Call<Self::Obj>) -> R<Self::Obj> {
+            let int = |v: Option<&A<Self::Obj>>| match v { Some(A::V(Value::Int(n))) => Some(*n), _ => None };
+            self.cache_mib = int(call.get("conversation_cache_mib").or_else(|| call.args.get(3)));
+            self.max_temp = int(call.get("state_disk_max_temp_c"));
+            self.write_budget = int(call.get("state_write_gib_per_day"));
             if let Some(A::V(Value::Bool(v))) = call.get("log_prefix_cache") {
                 self.backend_log_prefix_cache = Some(*v);
             }
@@ -2209,6 +2245,9 @@ mod tests {
         fn server_defaults(&mut self, _defaults: &PyDefaults) -> R<Self::Obj> { Ok("defaults") }
         fn key_gate(&mut self, _digest: [u8; 32]) -> R<Self::Obj> { Ok("gate") }
         fn service(&mut self, call: Call<Self::Obj>) -> R<Self::Obj> {
+            if let Some(A::V(Value::Int(v))) = call.get("thinking_answer_room") {
+                self.answer_room = Some(*v);
+            }
             self.service_has_vision = Some(matches!(call.get("vision"), Some(A::Obj("vision"))));
             if let Some(A::V(Value::Int(b))) = call.get("max_body_mib") {
                 self.service_max_body_mib = Some(*b);
@@ -2220,13 +2259,79 @@ mod tests {
         fn backend_fit(&mut self, _backend: &Self::Obj) -> R<Option<memory_fit::MemoryFit>> { Ok(None) }
         fn memory_holders_now(&mut self, _backend: &Self::Obj) -> R<Option<Vec<memory_fit::Holder>>> { Ok(None) }
         fn session_facts(&mut self, _backend: &Self::Obj) -> R<(Option<i64>, Option<i64>)> { Ok((None, None)) }
-        fn update_check(&mut self, _version: &str, _label: &str, _disabled: bool) -> R<()> { Ok(()) }
+        fn update_check(&mut self, _version: &str, _label: &str, disabled: bool) -> R<()> {
+            self.updates_disabled = Some(disabled);
+            Ok(())
+        }
         fn watch_target(&mut self, _backend: &Self::Obj, _server: &Self::Obj) -> Arc<dyn super::super::sd_notify::WatchTarget> {
             Arc::new(SpyWatch)
         }
         fn serve_forever(&mut self, _server: &Self::Obj) -> R<()> { Ok(()) }
         fn server_close(&mut self, _server: &Self::Obj) -> R<()> { Ok(()) }
         fn close(&mut self, _obj: &Self::Obj) -> R<()> { Ok(()) }
+    }
+
+    fn startup_options(extra: &[&str], env: &[(&str, &str)]) -> SpyStartup {
+        let dir = Scratch::new(&format!("startup-options-{:?}", std::thread::current().id()));
+        std::fs::write(dir.0.join("config.json"), r#"{"model_type":"qwen4_moe","hidden_size":2048}"#).unwrap();
+        let mut argv = vec!["crucible".into(), dir.0.to_string_lossy().into_owned()];
+        argv.extend(extra.iter().map(|s| s.to_string()));
+        let mut spy = SpyStartup::new(argv);
+        for &(k, v) in env {
+            spy = spy.with_env(k, v);
+        }
+        assert_eq!(main(&mut spy), Flow::Return(0), "{}", spy.stderr);
+        spy
+    }
+
+    #[test]
+    fn opt_in_update_check() {
+        for (flags, env, disabled) in [
+            (vec![], vec![], true),
+            (vec!["--update-check"], vec![], false),
+            (vec![], vec![("CRUCIBLE_UPDATE_CHECK", "1")], false),
+            (vec![], vec![("CRUCIBLE_UPDATE_CHECK", "0")], true),
+            (vec!["--no-update-check"], vec![("CRUCIBLE_UPDATE_CHECK", "1")], true),
+        ] {
+            assert_eq!(startup_options(&flags, &env).updates_disabled, Some(disabled));
+        }
+    }
+
+    #[test]
+    fn opt_in_answer_room() {
+        assert_eq!(startup_options(&[], &[]).answer_room, Some(0));
+        assert_eq!(startup_options(&["--thinking-answer-room", "128"], &[]).answer_room, Some(128));
+        assert_eq!(startup_options(&["--thinking-answer-room", "auto"], &[]).answer_room, None);
+    }
+
+    #[test]
+    fn opt_in_disk_limits_and_warning() {
+        let disk = ["--state-dir", "/cache/states", "--state-disk-max-temp-c", "75", "--cache-idle-minutes", "0"];
+        for (value, expected) in [("0", 0), ("300", 300), ("65536", 65536), ("uNLimiTed", -1)] {
+            let mut flags = disk.to_vec();
+            flags.extend(["--state-disk-write-gib-per-day", value]);
+            let spy = startup_options(&flags, &[]);
+            assert_eq!(spy.write_budget, Some(expected));
+            assert_eq!(spy.max_temp, Some(75));
+            assert_eq!(spy.stderr.matches("SSD daily write protection is disabled").count(), usize::from(expected == -1));
+        }
+        for (flag, value) in [("--state-disk-write-gib-per-day", "-1"), ("--state-disk-write-gib-per-day", "-0"),
+            ("--state-disk-write-gib-per-day", "Unlimited!"), ("--state-disk-write-gib-per-day", "65537"),
+            ("--state-disk-max-temp-c", "-1"), ("--state-disk-max-temp-c", "-0")] {
+            let mut spy = SpyStartup::new(["crucible", "/ckpt", "--state-dir", "/cache/states", flag, value].map(String::from).to_vec());
+            assert_eq!(main(&mut spy), Flow::Exit(2), "{}", spy.stderr);
+            assert!(spy.stderr.contains(flag), "{}", spy.stderr);
+        }
+    }
+
+    #[test]
+    fn opt_in_qsa_cache_layout() {
+        assert_eq!(startup_options(&[], &[]).cache_mib, Some(0));
+        assert_eq!(startup_options(&["--serial"], &[]).cache_mib, Some(2048));
+        assert_eq!(startup_options(&[], &[("CRUCIBLE_LOOP_ADAPTER", "1")]).cache_mib, Some(2048));
+        let short = ["--streams", "2", "--short-streams", "1", "--short-ctx", "32768"];
+        assert_eq!(startup_options(&short, &[]).cache_mib, Some(2048));
+        assert_eq!(startup_options(&["--conversation-cache-mib", "9700"], &[]).cache_mib, Some(9700));
     }
 
     #[test]
@@ -2614,7 +2719,7 @@ mod tests {
             "--no-update-check".into(),
         ]);
         assert_eq!(main(&mut s3), Flow::Return(0));
-        assert!(!s3.engine_options.iter().any(|x| x == "--host-reserve-mib"), "{:?}", s3.engine_options);
+        assert!(s3.engine_options.windows(2).any(|w| w == ["--host-reserve-mib", "12288"]), "{:?}", s3.engine_options);
         assert!(s3.engine_options.windows(2).any(|w| w == ["--admission-reserve-mib", "12288"]), "{:?}", s3.engine_options);
 
         // Out-of-range and --serial are rejected cleanly.
@@ -2637,6 +2742,17 @@ mod tests {
         std::fs::File::create(dir.0.join("ngram_embedding.safetensors")).unwrap().set_len(10 << 30).unwrap();
         std::fs::write(dir.0.join("vision_k6.safetensors"), [0; 4096]).unwrap();
         dir
+    }
+
+    #[test]
+    fn opt_in_unknown_family_keeps_a_valid_preflight_layout() {
+        use super::super::uma_fit::{HostMemory, MemoryClass};
+        let dir = qsa_checkpoint("fallback", "qwen3_next", 20);
+        let host = HostMemory {
+            mem_total_kb: Some(94 << 20), mem_available_kb: None, hard_cap_kb: None,
+            kfd_gfx: vec![], class: MemoryClass::Mid96G,
+        };
+        replay_qsa(&dir.0, &host, &["--no-vision"]).unwrap();
     }
 
     fn replay_qsa(dir: &Path, host: &super::super::uma_fit::HostMemory, extra: &[&str]) -> Result<(), String> {
@@ -2916,7 +3032,7 @@ mod tests {
 
         // --serial mode also degrades auto-vision on tight UMA.
         let text_need_serial = uma_fit::QsaLayout {
-            streams: 1, ctx: 262_144, static_backend: true, reserve_mib: 6144, ..Default::default()
+            streams: 1, ctx: 262_144, static_backend: true, reserve_mib: 6144, cache_mib: 2048, ..Default::default()
         }.budget(&q4.0, &fp_txt, st_txt, moe_txt).total();
         let tight_serial = host_kb(text_need_serial + (64 << 20), MemoryClass::Small);
         let mut spy_ser = SpyStartup::new(vec![

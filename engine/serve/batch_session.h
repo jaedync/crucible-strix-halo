@@ -609,7 +609,10 @@ class BatchSession {
   // prefill's. A prompt of any length keeps a Pre point at its last multiple of 4 rows at least 9 rows below its end
   // (PreEndPoint), and BestPoint refuses an End or Pre point that does not fit, unless the new prompt repeats it
   // whole. Costs at most 20 rows of prefill, one small launch per prompt and no device memory.
-  void SetExactResume(bool on) { exact_resume_ = on; }
+  void SetExactResume(bool on) {
+    exact_resume_ = on;
+    if constexpr (requires { engine_.SetExactResume(on); }) engine_.SetExactResume(on);
+  }
   // Part B: which slot point may go to disk beside a released tail (fork_point.h). Tests use
   // smaller values for their short prompts.
   void SetForkRule(ForkRule rule) { fork_rule_ = rule; }
@@ -1232,7 +1235,7 @@ class BatchSession {
       const size_t launch_end = state.cursor + size_t(planned);
       const auto cuttable = [&](size_t at) {
         return at > state.cursor && at < launch_end && at % size_t(step) && !(join_plan && join_plan->cut) &&
-               PrefillPreCutValid(state.cursor, planned, int(at - state.cursor));
+               PrefillPreCutValid(state.cursor, planned, int(at - state.cursor), NumericsExact());
       };
       size_t cut = 0;
       if (cuttable(header) && std::max(margin, pre) < launch_end) {
@@ -2703,7 +2706,7 @@ class BatchSession {
   // the point is a valid cut of a launch from the frontier to `launch_end` (PrefillPreCutValid).
   static bool SplitAtCapture(size_t capture, size_t launch_end, size_t point) {
     return capture && point >= capture + kSplitGainRows && point < launch_end &&
-           PrefillPreCutValid(capture, int(launch_end - capture), int(point - capture));
+           PrefillPreCutValid(capture, int(launch_end - capture), int(point - capture), NumericsExact());
   }
   JoinedLaunch JoinLaunch(const Request& state, int step, bool capture_cut = true) const {
     const ServeRequest& request = state.options;

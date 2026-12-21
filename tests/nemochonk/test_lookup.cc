@@ -2,6 +2,7 @@
 // Link the same backend as the plugin. Lookup is a batch-v1 option, so the
 // public session C ABI cannot request it and copy full logits in one test.
 #include "../../engine/ffi/backend.h"
+#include "../../engine/runtime/draft_policy.h"
 #include "../../engine/runtime/sha256.h"
 #include <algorithm>
 #include <array>
@@ -33,6 +34,37 @@ constexpr int prompt[]={
 void Check(bool ok,const char* message) {
   if (!ok) throw std::runtime_error(message);
 }
+#ifdef NEMO_LOOKUP_HOST_TEST
+// Replay edits against the linear reference, including a gap older than the default ring.
+void CheckHostLookup() {
+  using crucible::LookupIndex;
+  for (int minimum : {1,4,5,8,32}) {
+    std::vector<int> history(std::begin(prompt),std::end(prompt));
+    history.resize(33000,0);
+    LookupIndex index(minimum,history.size()+std::size(prompt),LookupIndex::Mode::PrimaryOnly);
+    index.Append(history);
+    const auto single=LookupIndex::ExpectedMemoryBytes(minimum,index.WindowCapacity(),LookupIndex::Mode::PrimaryOnly);
+    Check(index.MemoryBytes()==single && single==LookupIndex::ExpectedMemoryBytes(4,index.WindowCapacity()),
+          "fixed lookup allocated a short-anchor table");
+    int hits=0,misses=0;
+    for (int token:prompt) {
+      if (token==1834) token=42;
+      history.push_back(token);
+      index.Append({&token,1});
+      const auto proposal=index.Draft(7);
+      Check(proposal==crucible::LookupDraft(history,7,minimum),"edit differs from linear lookup");
+      if (proposal.empty()) ++misses; else ++hits;
+    }
+    Check(hits && misses,"edit must cover both hits and misses");
+  }
+}
+}  // namespace
+
+int main() {
+  CheckHostLookup();
+  std::puts("PASS: Nano host lookup edit replay");
+}
+#else
 struct Transcript {
   std::vector<int> ids;
   std::vector<std::array<uint8_t,32>> hashes;
@@ -89,6 +121,7 @@ std::vector<Transcript> Generate(EngineBackend& engine,SessionBackend& session,i
       r.phases.in_thinking=true;
       r.phases.think_end_id=35;
       r.phases.think_moe_top_k=widths[policy];
+      r.phases.think_moe_alpha_norm=policy==2;
     }
     r.min_p=r.temperature ? 0.005 : 0;
     session.Open(id,r);
@@ -117,8 +150,9 @@ int main(int argc,char** argv) {
       auto session=engine->CreateSession(config);
       if (width==1) {
         for (int t=0;t<3;++t) routed[t]=Generate(*engine,*session,1,t,0,0,Routing::Mixed).front();
-      } else if (width==4) {
+      } else {
         for (auto mode:{Routing::Widest,Routing::Mixed}) {
+          if (width>4 && mode==Routing::Widest) continue;  // Four eight-row windows fill the batch.
           const auto runs=Generate(*engine,*session,width,0,mode==Routing::Mixed ? 3 : 0,7,mode);
           for (int i=0;i<width;++i) {
             const auto& run=runs[i];
@@ -126,7 +160,7 @@ int main(int argc,char** argv) {
             Check(run.ids==reference.ids && run.hashes==reference.hashes,"routed lookup differs from serial AR");
             if (mode==Routing::Widest) Check(run.peak==7 && run.accepted>0,"missing full-width routed lookup");
           }
-          std::printf("PASS slots=4 routed=%s lookup=7 full_rows=%d\n",
+          std::printf("PASS slots=%d routed=%s lookup=7 full_rows=%d\n",width,
                       mode==Routing::Widest ? "k32" : "mixed",width*kLength);
         }
       }
@@ -154,3 +188,4 @@ int main(int argc,char** argv) {
     return 1;
   }
 }
+#endif

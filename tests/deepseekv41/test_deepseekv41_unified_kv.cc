@@ -9,6 +9,7 @@
 #include "../../engine/runtime/ablate_request.h"
 
 #include "../spill_test_helpers.h"
+#include "paged_key_reads.h"
 
 #include <algorithm>
 #include <cassert>
@@ -384,6 +385,7 @@ static void TestPrefixSharingCheckpointsTenantIsolationAndSsdSpill() {
     auto opts = Opts(4, 2, 2, 2);
     opts.state_dir = spill_dir.string();
     opts.state_disk_gib = 1;
+    opts.state_disk_max_temp_c = 73;
     opts.state_disk_write_gib_per_day = 10;
     opts.spill_identity = "deepseekv41-spill-v1|exact=0";
     Dsv41PagedKvManager mgr(tiny, storage, opts);
@@ -640,6 +642,7 @@ static void TestDecodeHotPathAndOverflowPromotion() {
   auto opts = Opts(8, 1, 1, 1);
   opts.state_dir = spill_dir.string();
   opts.state_disk_gib = 1;
+  opts.state_disk_max_temp_c = 73;
   Dsv41PagedKvManager mgr(tiny, storage, opts);
   mgr.SetNvmeTempOverrideForTest(45.0);
   const auto p = Seq(60, 3);
@@ -1008,6 +1011,7 @@ static void TestH2_ReleaseSequenceFreshThermalAndStaleSampler() {
       auto opts = Opts(4, 1, 1, 1);
       opts.state_dir = spill_dir.string();
       opts.state_disk_gib = 1;
+      opts.state_disk_max_temp_c = 73;
       opts.state_disk_write_gib_per_day = 10;
       Dsv41PagedKvManager mgr(tiny, storage, opts);
       mgr.SetNvmeTempOverrideForTest(55.0);
@@ -1046,6 +1050,7 @@ static void TestH2_ReleaseSequenceFreshThermalAndStaleSampler() {
       auto opts = Opts(4, 1, 1, 1);
       opts.state_dir = spill_dir.string();
       opts.state_disk_gib = 1;
+      opts.state_disk_max_temp_c = 73;
       opts.state_disk_write_gib_per_day = 10;
       Dsv41PagedKvManager mgr(tiny, storage, opts);
       mgr.SetNvmeTempOverrideForTest(55.0);
@@ -1512,6 +1517,7 @@ static void TestL3_ShrinkTailPreservesProtectedFlag() {
     opts.idle_shrink_seconds = 3600.0;
     opts.state_dir = spill_dir.string();
     opts.state_disk_gib = 1;
+    opts.state_disk_max_temp_c = 73;
     opts.state_disk_write_gib_per_day = 10;
     Dsv41PagedKvManager mgr(tiny, storage, opts);
     mgr.SetNvmeTempOverrideForTest(45.0);
@@ -2389,6 +2395,7 @@ static void TestShutdownWriteThrough() {
   auto opts = Opts(4, 2, 2, 2);
   opts.state_dir = dir.string();
   opts.state_disk_gib = 1;
+  opts.state_disk_max_temp_c = 73;
   opts.state_disk_write_gib_per_day = 10;
   opts.spill_identity = "deepseekv41-stop";
   auto ids = Seq(128, 5);
@@ -2526,6 +2533,7 @@ static void TestPartialTailsAfterSpill() {
 int main() {
   TestPartialDiskSnapshot();
   TestPartialTailsAfterSpill();
+  test_util::TestPagedKeyReads();
   TestShutdownWriteThrough();
   TestSpillUpgradesDSparkWindow();
   TestStaleReleaseKeepsNewBinding();

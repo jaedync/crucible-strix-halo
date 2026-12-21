@@ -24,6 +24,7 @@ int main() {
   for (int trial = 0; trial < 4000; ++trial) {
     const int alphabet = 2 + int(rng() % 6), min_match = 1 + int(rng() % 9);
     LookupIndex index(min_match);
+    LookupIndex fixed(min_match, 512, LookupIndex::Mode::PrimaryOnly);
     std::vector<int> history;
     const int steps = int(rng() % 120);
     for (int step = 0; step < steps; ++step) {
@@ -32,9 +33,12 @@ int main() {
       for (auto& token : tokens) token = int(rng() % alphabet);
       history.insert(history.end(), tokens.begin(), tokens.end());
       index.Append(tokens);
+      fixed.Append(tokens);
       const int depth = int(rng() % 9);
       assert(index.Size() == history.size());
       assert(index.Draft(depth) == LookupDraft(history, depth, min_match));
+      const auto start = history.size() - fixed.LiveSize();
+      assert(fixed.Draft(depth) == LookupDraft({history.begin() + start, history.end()}, depth, min_match));
     }
   }
   // Long runs of one token stress the 32-token match cap.

@@ -29,8 +29,8 @@ static std::vector<int> Fork(const std::vector<int>& base, size_t keep, int firs
 struct Cache {
   BatchConversationCache<Snapshot> cache;
   ConversationPolicy policy;
-  explicit Cache(size_t live = 8, size_t entries = 3, bool probation = false)
-      : cache(64 * entries, {}, live, kDefaultHostReserve, probation) { policy.prefill_rows = 8; }
+  explicit Cache(size_t live = 8, size_t entries = 3, bool probation = false, double idle = BatchConversationCache<Snapshot>::kDefaultIdleSeconds)
+      : cache(64 * entries, {}, live, kDefaultHostReserve, probation, idle) { policy.prefill_rows = 8; }
   bool Capture(const std::vector<int>& ids, size_t position, CacheRetention retention,
                uint64_t available = uint64_t(9) << 30) {
     return cache.Capture(ids, policy, {position, retention}, 64, available, [&] {
@@ -690,12 +690,19 @@ static void Probation() {
 
 // with probation, an abandoned proven session stayed protected for ever while two new
 // sessions on probation evicted each other (0 hits of 400). A proven state that no request used for longer than
-// the idle time (default 30 minutes, wall clock) is idle, so it can leave (to disk with the tier on).
+// the configured idle time (30 minutes here) is idle, so it can leave (to disk with the tier on).
 static void StaleSession() {
   const auto x = Tokens(1, 40), a = Tokens(1000, 40), b = Tokens(2000, 40);
   const auto S = CacheRetention::Session;
   double now = 0;
-  Cache c(1, 2, true);
+  Cache untimed(1, 2, true);
+  untimed.cache.SetClock([&] { return now; });
+  assert(untimed.Capture(x, 16, S) && untimed.Hit(x) == 16);
+  now += 86400;
+  assert(untimed.Capture(a, 16, S) && untimed.Capture(b, 16, S));
+  assert(untimed.Hit(x) == 16);
+  now = 0;
+  Cache c(1, 2, true, 1800);
   c.cache.SetClock([&] { return now; });
   assert(c.Capture(x, 16, S) && c.Hit(x) == 16);
   int early = 0, hits = 0;
@@ -714,7 +721,7 @@ static void StaleSession() {
   assert(c.Hit(x) == 0);
   // A session that a request uses within the idle time stays.
   now = 0;
-  Cache d(1, 2, true);
+  Cache d(1, 2, true, 1800);
   d.cache.SetClock([&] { return now; });
   assert(d.Capture(x, 16, S) && d.Hit(x) == 16);
   for (int round = 0; round < 100; ++round) {
@@ -1140,10 +1147,10 @@ static void NewestStateKept() {
     // The rule protects a recent conversation only: an old one-time state is not protected, so a session's tail that
     // a request saved after it leaves the old state's room.
     double now = 1000;
-    Cache c(1, size_t(fillers) + 2, true);
+    Cache c(1, size_t(fillers) + 2, true, 1800);
     c.cache.SetClock([&] { return now; });
     assert(c.Capture(y, 16, S));  // a one-time prompt, then nothing for longer than the idle time
-    now += BatchConversationCache<Snapshot>::kDefaultIdleSeconds + 1;
+    now += 1801;
     assert(c.Tail(x, 21));
     others(c);
     assert(c.Capture(w, 16, S));

@@ -21,6 +21,7 @@
 #include <cstring>
 #include <filesystem>
 #include <map>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -85,6 +86,11 @@ class MockQsaKvSlab final : public QsaKvSlabBackend {
       slot_bound_pages_.at(size_t(slot)).push_back(OverflowPageId(slot));
     }
     ++bind_calls;
+    bind_bytes += slot_bound_pages_.at(size_t(slot)).size() * sizeof(int32_t);
+    if (fail_next_bind_) {
+      fail_next_bind_ = false;
+      throw std::runtime_error("injected page upload failure");
+    }
   }
 
   void CopyPageRows(int32_t dst_pool_pid, int dst_slot, int32_t src_pool_pid, int src_slot, int count) override {
@@ -170,6 +176,8 @@ class MockQsaKvSlab final : public QsaKvSlabBackend {
 
   bool fail_next_alloc_ = false;
   bool fail_second_restore = false, fail_checkpoint_restore = false;
+  bool fail_next_bind_ = false;
+  size_t bind_bytes = 0;
   bool refuse_next_save_gdn_ = false;
   bool synced_since_last_copy_ = true;
   int alloc_calls = 0, free_calls = 0, bind_calls = 0, copy_calls = 0, overflow_promote_calls = 0;
@@ -198,6 +206,115 @@ class MockQsaKvSlab final : public QsaKvSlabBackend {
   std::vector<std::vector<uint8_t>> slot_gdn_;
   std::vector<std::vector<int32_t>> slot_bound_pages_;
 };
+
+void CheckBinding(const QsaUnifiedKvController& ctrl, const MockQsaKvSlab& slab, int slot) {
+  auto expected = ctrl.SlotPages(slot);
+  if (ctrl.SlotActive(slot)) expected.push_back(int32_t((kQsaOverflowSegId << kQsaSegShift) | uint32_t(slot)));
+  CHECK(slab.BoundPages(slot) == expected);
+}
+
+void TestUnchangedLongPageBindings() {
+  MockQsaKvSlab slab(64, 0, 4);
+  QsaKvPoolOptions opts;
+  opts.max_slots = 4;
+  opts.min_segments = opts.max_segments = 32;
+  opts.pages_per_segment = 256;
+  opts.page_payload_bytes = opts.page_budget_bytes = 64;
+  QsaUnifiedKvController ctrl(slab, opts);
+  const auto prompt = MakeTokens(0, 120 * 1024 - 1);
+  for (int s = 0; s < 4; ++s)
+    CHECK(ctrl.OpenRequest(s + 1, s, 1, kLocalTenant, prompt, {}, "bypass").ok);
+  CHECK(slab.bind_bytes == 4 * (1920 + 1) * sizeof(int32_t));
+  const size_t initial = slab.bind_bytes;
+  for (int s = 0; s < 4; ++s) {
+    ctrl.PrepareSlotForDecode(s);
+    CHECK(ctrl.CommitDecodeTokens(s, MakeTokens(1, 1)).outcome == QsaCommitOutcome::Ok);
+    CheckBinding(ctrl, slab, s);
+  }
+  CHECK(slab.bind_calls == 4 && slab.bind_bytes == initial);
+  std::printf("PASS 4 x 120 Ki tokens: %zu prepare + commit bytes\n", slab.bind_bytes - initial);
+}
+
+void TestPageBindingChanges() {
+  MockQsaKvSlab slab(64, 0, 5);
+  QsaKvPoolOptions opts;
+  opts.max_slots = 5;  // Four slots plus one temporary fork to force copy-on-write.
+  opts.min_segments = opts.max_segments = 1;
+  opts.pages_per_segment = 256;
+  opts.page_payload_bytes = opts.page_budget_bytes = 64;
+  QsaUnifiedKvController ctrl(slab, opts);
+  auto open = [&](int slot, int length) {
+    CHECK(ctrl.OpenRequest(1, slot, 1, kLocalTenant, MakeTokens(0, length), {}, "auto").ok);
+    return ctrl.Pool().NewestActiveSequence().value();
+  };
+  open(0, 64);
+  ctrl.CanonicalizeCompleted(0, 64);
+  open(1, 63);
+  const auto before = ctrl.SlotPages(1);
+  const int initial = slab.bind_calls;
+  ctrl.PrepareSlotForDecode(1);
+  CHECK(slab.bind_calls == initial);
+  CHECK(ctrl.CommitDecodeTokens(1, MakeTokens(63, 1)).outcome == QsaCommitOutcome::Ok);
+  CHECK(ctrl.SlotPages(1) != before && ctrl.SlotPages(1) == ctrl.SlotPages(0));
+  CheckBinding(ctrl, slab, 1);
+  CHECK(slab.bind_calls == initial + 1);
+
+  // Simulate a failed upload after growth. The next prepare must retry, even at the same length.
+  slab.fail_next_bind_ = true;
+  try {
+    ctrl.CommitDecodeTokens(1, MakeTokens(64, 1));
+    CHECK(false);
+  } catch (const std::runtime_error&) {
+    CHECK(!slab.fail_next_bind_);
+  }
+  ctrl.PrepareSlotForDecode(1);
+  CHECK(slab.bind_calls == initial + 3);
+  CheckBinding(ctrl, slab, 1);
+  for (int s : {0, 1}) ctrl.ReleaseSlot(s, 0, false);
+
+  std::mt19937 rng(0x4a531);
+  uint64_t ids[4]{};
+  int unchanged = 0, changes = 0, forks = 0, remaps = 0;
+  for (int i = 0; i < 20000; ++i) {
+    const int s = rng() % 4, op = rng() % 10;
+    int binds = slab.bind_calls;
+    auto pages = ctrl.SlotPages(s);
+    const int n = int(ctrl.SlotTokenCount(s));
+    if (!ctrl.SlotActive(s)) {
+      ids[s] = open(s, 1 + rng() % 192);
+    } else if (op == 0 || n >= 512) {
+      ctrl.ReleaseSlot(s, 0, false);  // Roll back and reuse even the same request and generation.
+    } else if (op <= 2) {
+      ctrl.PrepareSlotForDecode(s);
+    } else if (op == 3) {
+      ctrl.CanonicalizeCompleted(s, n);
+    } else {
+      const bool fork = op == 4 && n % 64 != 0;
+      if (fork) {
+        ctrl.CanonicalizeCompleted(s, n);
+        binds = slab.bind_calls;
+        pages = ctrl.SlotPages(s);
+        CHECK(ctrl.Pool().ForkSequence(ids[s], UINT64_MAX, 0));
+      }
+      const auto tokens = MakeTokens(n, 1 + rng() % 13);
+      CHECK(ctrl.CommitDecodeTokens(s, tokens).outcome == QsaCommitOutcome::Ok);
+      if (fork) {
+        CHECK(ctrl.Pool().ReleaseSequence(UINT64_MAX, false));
+        ++forks;
+      }
+    }
+    const auto next = ctrl.SlotPages(s);
+    const bool changed = next != pages;
+    CHECK(slab.bind_calls == binds + int(changed));
+    if (changed && next.size() == pages.size()) ++remaps;
+    if (changed) ++changes;
+    else ++unchanged;
+    for (int slot = 0; slot < 4; ++slot) CheckBinding(ctrl, slab, slot);
+  }
+  CHECK(forks > 100 && remaps > 100 && unchanged > 5000 && changes > 1000);
+  std::printf("PASS page bindings: %d unchanged, %d changed (%d same-size), %d forks\n",
+              unchanged, changes, remaps, forks);
+}
 
 // 1. Exact Qwen4 byte math (FP16 default MUST remain 2,048 B/pos!).
 void TestQwen4ExactByteMath() {
@@ -287,6 +404,11 @@ void TestDynamicExpandShrinkRelocationAndOomRollback() {
   CHECK(slab.sync_calls >= 1);
   const auto p2_pages_after = ctrl.SlotPages(1);
   CHECK(p2_pages_after.size() == p2_pages_before.size());
+  CHECK(p2_pages_after != p2_pages_before && ctrl.Pool().Stats().page_relocations > 0);
+  CheckBinding(ctrl, slab, 1);
+  const int binds = slab.bind_calls;
+  ctrl.PrepareSlotForDecode(1);
+  CHECK(slab.bind_calls == binds);
   CHECK(slab.ReadPage(p2_pages_after.back()) == p2_last_bytes);
 
   // Release req 2 and test non-fatal OOM rollback on segment expand:
@@ -395,7 +517,7 @@ void TestPrefixSharingAndTenantIsolation() {
   std::printf("PASS TestPrefixSharingAndTenantIsolation\n");
 }
 
-// 4. Thermal-safe async SSD spill & SHA-256 reload (--state-dir) + 73.0 C fail-closed guard.
+// 4. Thermal-safe async SSD spill & SHA-256 reload (--state-dir) + 75.0 C fail-closed guard.
 void TestThermalSafeSsdSpillAndReload() {
   namespace fs = std::filesystem;
   const fs::path tmp_dir = fs::temp_directory_path() / ("qwen4_kv_spill_test_" + std::to_string(::getpid()));
@@ -418,11 +540,14 @@ void TestThermalSafeSsdSpillAndReload() {
   opts.cache_budget_bytes = 16 * kGdnBytes;
   opts.state_dir = tmp_dir.string();
   opts.state_disk_gib = 1;
-  opts.state_disk_write_gib_per_day = 10;
+  opts.state_disk_write_gib_per_day = -1;
+  opts.state_disk_max_temp_c = 75;
   opts.runtime_identity_key = "qwen4_moe|fp16|bf16|exact=0|ablate=off|v1";
 
   {
     QsaUnifiedKvController ctrl(slab, opts);
+    CHECK(ctrl.KvPoolStatusJson().find(R"("daily_budget_bytes":null)") != std::string::npos);
+    CHECK(ctrl.KvPoolStatusJson().find(R"("nvme_throttle_c":75.0)") != std::string::npos);
     auto& thermal = ctrl.ThermalReaderForTest();
     fs::create_directories(tmp_dir / "proc/self");
     std::ofstream(tmp_dir / "proc/self/mountinfo") << "1 0 0:42 / / rw - nfs4 server:/state rw\n";
@@ -464,8 +589,8 @@ void TestThermalSafeSsdSpillAndReload() {
     CHECK(slab.ReadGdn(0) == saved_gdn);
     ctrl.ReleaseSlot(0, 128, /*keep_in_cache=*/true);
 
-    // Thermal gate at >= 73.0 C MUST fail closed (O(1) DropThermal, zero disk writes)!
-    ctrl.SetNvmeTempOverrideForTest(73.0);
+    // Thermal gate at >= 75.0 C MUST fail closed (O(1) DropThermal, zero disk writes)!
+    ctrl.SetNvmeTempOverrideForTest(75.0);
     const std::string hot_json = ctrl.KvPoolStatusJson();
     CHECK(hot_json.find("\"state\":\"throttled_thermal\"") != std::string::npos);
     const uint64_t spills_before = ctrl.Pool().Stats().spills_completed;
@@ -474,6 +599,26 @@ void TestThermalSafeSsdSpillAndReload() {
     CHECK(ctrl.Pool().Stats().spills_completed == spills_before);
     CHECK(ctrl.Pool().GetSpillBudget().Stats().drop_thermal == 2);
     spill_test::CheckDropCounters(ctrl.KvPoolStatusJson(), ctrl.Pool().GetSpillBudget().Stats());
+  }
+  // A read-only restart must reuse the same pages, without a sampler or any new writes.
+  opts.state_disk_write_gib_per_day = 0;
+  opts.state_disk_max_temp_c = 0;
+  {
+    QsaUnifiedKvController ctrl(slab, opts);
+    CHECK(!ctrl.ThermalReaderForTest().SamplerRunningForTest());
+    const auto status = ctrl.KvPoolStatusJson();
+    CHECK(status.find(R"("daily_budget_bytes":0)") != std::string::npos);
+    CHECK(status.find(R"("state":"throttled_cap")") != std::string::npos);
+    CHECK(status.find(R"("nvme_temp_c":null)") != std::string::npos);
+    auto prompt = MakeTokens(300, 128);
+    prompt.push_back(9999);
+    auto resumed = ctrl.OpenRequest(3, 0, 3, kLocalTenant, prompt, {}, "auto");
+    CHECK(resumed.ok && resumed.matched_tokens == 128);
+    ctrl.ReleaseSlot(0, 128, true);
+    ctrl.SpillColdPages(4);
+    ctrl.FlushSpills();
+    CHECK(ctrl.Pool().Stats().spills_completed == 0);
+    CHECK(ctrl.Pool().GetSpillBudget().Stats().drop_write_cap > 0);
   }
   fs::remove_all(tmp_dir);
   std::printf("PASS TestThermalSafeSsdSpillAndReload\n");
@@ -555,7 +700,8 @@ void TestKvPoolStatusJsonSchemaAndSanitization() {
   CHECK(json.find("\"page_bytes\":1351680") != std::string::npos);
   CHECK(json.find("\"pages_shared\":0") != std::string::npos);
   CHECK(json.find("\"psi_some_avg10\":0.42") != std::string::npos);
-  CHECK(json.find("\"nvme_throttle_c\":73.0") != std::string::npos);
+  CHECK(json.find("\"nvme_throttle_c\":0.0") != std::string::npos);
+  CHECK(json.find(R"("daily_budget_bytes":322122547200)") != std::string::npos);
   CHECK(json.find("\"state\":\"disabled\"") != std::string::npos);
   CHECK(json.find("/secret/path") == std::string::npos);
   std::printf("PASS TestKvPoolStatusJsonSchemaAndSanitization\n");
@@ -1166,6 +1312,23 @@ void TestH3OpenThrowRollsBackKvPoolSlot() {
   CHECK(!ctrl.SlotActive(0));
   CHECK(ctrl.Pool().Counts().active_unique_pages == 0);
   CHECK(ctrl.Pool().Counts().free_pages == 4);
+  CheckBinding(ctrl, slab, 0);
+  // The session guard is armed only after OpenRequest returns. An upload
+  // failure inside OpenRequest must also leave the slot reusable.
+  slab.fail_next_bind_ = true;
+  try {
+    (void)ctrl.OpenRequest(1, 0, 1, kLocalTenant, req.ids, {}, "auto");
+    CHECK(false);
+  } catch (const std::runtime_error&) {
+    CHECK(!slab.fail_next_bind_);
+  }
+  CHECK(!ctrl.SlotActive(0) && ctrl.Pool().Counts().free_pages == 4);
+  CheckBinding(ctrl, slab, 0);
+  const int binds = slab.bind_calls;
+  CHECK(ctrl.OpenRequest(1, 0, 1, kLocalTenant, req.ids, {}, "auto").ok);
+  CHECK(slab.bind_calls == binds + 1);
+  CheckBinding(ctrl, slab, 0);
+  ctrl.ReleaseSlot(0, 0, false);
   std::printf("PASS TestH3OpenThrowRollsBackKvPoolSlot\n");
 }
 
@@ -1371,6 +1534,7 @@ void TestEagerWriteThroughSharedPrefixAndThermalGate() {
   opts.recurrent_checkpoint_bytes = kGdnBytes;
   opts.state_dir = tmp_dir.string();
   opts.state_disk_gib = 1;
+  opts.state_disk_max_temp_c = 73;
   opts.state_disk_write_gib_per_day = 10;
   opts.runtime_identity_key = "qwen4-test-wt";
 
@@ -1539,6 +1703,7 @@ void TestDecodeCommandsDoNoHostProbes() {
   opts.cache_budget_bytes = 16 * kGdnBytes;
   opts.state_dir = (root / "state").string();
   opts.state_disk_gib = 1;
+  opts.state_disk_max_temp_c = 73;
   opts.state_disk_write_gib_per_day = 10;
   opts.runtime_identity_key = "qwen4-test-hotpath";
   {
@@ -1856,6 +2021,7 @@ static void TestRetryMissingCheckpointAtShutdown() {
   opts.recurrent_checkpoint_bytes = 256;
   opts.state_dir = dir.string();
   opts.state_disk_gib = 1;
+  opts.state_disk_max_temp_c = 73;
   opts.state_disk_write_gib_per_day = 10;
   opts.runtime_identity_key = "qwen4-stop";
   auto ids = MakeTokens(500, 128);
@@ -2067,6 +2233,7 @@ static void TestControllerTransitions() {
   opts.recurrent_checkpoint_bytes = 32;
   opts.cache_budget_bytes = 128;
   opts.state_dir = dir.string();
+  opts.state_disk_max_temp_c = 73;
   opts.state_disk_gib = opts.state_disk_write_gib_per_day = 1;
   opts.runtime_identity_key = "qwen-trace";
   std::mt19937 rng(0x51a17);
@@ -2183,6 +2350,8 @@ int main() {
   TestPartialDiskSnapshot();
   TestRepeatedCheckpointCharge();
   TestControllerTransitions();
+  TestUnchangedLongPageBindings();
+  TestPageBindingChanges();
   TestRetryMissingCheckpointAtShutdown();
   TestQwen4ExactByteMath();
   TestDynamicExpandShrinkRelocationAndOomRollback();

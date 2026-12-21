@@ -2,6 +2,8 @@
 #pragma once
 #include "serve_settings.h"
 #include "pd_options.h"
+#include "../runtime/state_disk_limits.h"
+#include "../switches.h"
 #include "../model/flashnext/geometry.h"
 #include <algorithm>
 #include <cmath>
@@ -25,7 +27,7 @@ struct BatchedServeSettings {
   // A cache state that no later request used leaves first and is never a protected resume point (speed only).
   bool cache_probation=true;
   // A session state that no request used for this many minutes may leave the host cache (to disk with a state dir).
-  int cache_idle_minutes=30;
+  int cache_idle_minutes=0;
   uint32_t kv_min_segments=0;
   double kv_idle_shrink_seconds=45.0;
   // The disk tier (state_disk.h): a directory inside $HOME for spilled states, empty for off, and its size limit.
@@ -34,6 +36,7 @@ struct BatchedServeSettings {
   bool state_disk_gib_set=false;
   // SSD wear guard: GiB that the tier may write in one local day (0: it only reads).
   int state_write_gib_per_day=300;
+  int state_disk_max_temp_c=0;
   bool state_write_set=false;
   int state_write_delay_ms=0;  // the same-second GPU test only (an earlier change): each state write waits this long
   bool state_write_delay_set=false;
@@ -124,8 +127,8 @@ inline BatchedServeSettings ParseBatchedServeSettings(std::span<const std::strin
     }
     else if (key=="--cache-idle-minutes") {
       result.cache_idle_minutes=ServeNumber<int>(value);
-      if (result.cache_idle_minutes<1 || result.cache_idle_minutes>10080)
-        throw std::invalid_argument("cache-idle-minutes must be in [1,10080]");
+      if (result.cache_idle_minutes<0 || result.cache_idle_minutes>10080)
+        throw std::invalid_argument("cache-idle-minutes must be in [0,10080]");
     }
     else if (key=="--state-dir") {
       if (value.empty() || value.front()!='/' || value.size()>4096 ||
@@ -139,10 +142,11 @@ inline BatchedServeSettings ParseBatchedServeSettings(std::span<const std::strin
       if (result.state_disk_gib<1 || result.state_disk_gib>65536) throw std::invalid_argument("state-disk-gib must be in [1,65536]");
     }
     else if (key=="--state-disk-write-gib-per-day") {
-      result.state_write_gib_per_day=ServeNumber<int>(value);
+      result.state_write_gib_per_day=ParseDailyWriteGiB(value);
       result.state_write_set=true;
-      if (result.state_write_gib_per_day<0 || result.state_write_gib_per_day>65536)
-        throw std::invalid_argument("state-disk-write-gib-per-day must be in [0,65536]");
+    }
+    else if (key=="--state-disk-max-temp-c") {
+      result.state_disk_max_temp_c=ParseDiskMaxTemp(value);
     }
     else if (key=="--state-disk-write-delay-ms") {
       result.state_write_delay_ms=ServeNumber<int>(value);
@@ -207,13 +211,17 @@ inline BatchedServeSettings ParseBatchedServeSettings(std::span<const std::strin
     throw std::invalid_argument("CRUCIBLE_ROPE_MODE=yarn:F or auto:F keeps states out of the disk tier: remove --state-dir");
   if (result.prefill_rows<kServePrefillAuto || result.prefill_rows>kServeMaxPrefillRows)
     throw std::invalid_argument("batch prefill rows exceed the supported range");
+  const bool paged = result.short_streams == 0 && !SwitchText("CRUCIBLE_LOOP_ADAPTER");
+  if (!paged && !seen.contains("--conversation-cache-mib")) result.cache_mib=kLegacyCacheMib;
   if (result.cache_mib<0 || result.cache_mib>kServeMaxCacheMib)
     throw std::invalid_argument("batch cache budget must fit 0..131072 MiB");
   CheckHostReserve(result.host_reserve_mib);
-  if (result.session_replay && !result.cache_mib)
+  if (result.session_replay && !result.cache_mib && !paged)
     throw std::invalid_argument("session replay needs --conversation-cache-mib");
   if (!result.state_dir.empty() && !result.session_replay)
     throw std::invalid_argument("state-dir needs --session-replay 1 and a conversation cache");
+  if (seen.contains("--state-disk-max-temp-c") && result.state_dir.empty())
+    throw std::invalid_argument("state-disk-max-temp-c needs --state-dir");
   if ((result.state_disk_gib_set || result.state_write_set || result.state_write_delay_set) && result.state_dir.empty())
     throw std::invalid_argument("state-disk-gib, state-disk-write-gib-per-day and state-disk-write-delay-ms need --state-dir");
   if (result.state_disk_ladder_set && result.state_dir.empty())

@@ -98,9 +98,9 @@ Settings ParseArgs(const ServeConfig& config) {
       if (session.state_disk_gib < 1 || session.state_disk_gib > 65536)
         throw std::runtime_error("--state-disk-gib must be in [1,65536]");
     } else if (flag == "--state-disk-write-gib-per-day") {
-      session.state_disk_write_gib_per_day = ServeNumber<int>(value);
-      if (session.state_disk_write_gib_per_day < 0 || session.state_disk_write_gib_per_day > 65536)
-        throw std::runtime_error("--state-disk-write-gib-per-day must be in [0,65536]");
+      session.state_disk_write_gib_per_day = ParseServeDiskLimit(ParseDailyWriteGiB, value);
+    } else if (flag == "--state-disk-max-temp-c") {
+      session.state_disk_max_temp_c = ParseServeDiskLimit(ParseDiskMaxTemp, value);
     } else if (flag == "--state-disk-write-delay-ms") {
       session.state_disk_write_delay_ms = ServeNumber<int>(value);
       if (session.state_disk_write_delay_ms < 0 || session.state_disk_write_delay_ms > 60000)

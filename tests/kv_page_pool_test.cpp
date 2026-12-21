@@ -333,6 +333,15 @@ void TestProbationBeforeProtectedLruEviction() {
 
 // 5. SSD spill saturation tests: 0 MB/s, 50 MB/s burst, daily wear cap, queue-full, and thermal >= 73 C.
 void TestSpillBudgetAndPoolSaturation() {
+  for (uint64_t cap : std::array<uint64_t, 3>{0, 300ULL << 30, UINT64_MAX}) {
+    SpillBudgetConfig cfg;
+    cfg.daily_write_cap_bytes = cap;
+    SpillBudget budget(cfg);
+    budget.RestoreDailyWrittenBytes(1, UINT64_MAX);
+    SpillTicket ticket;
+    const auto decision = budget.TryEnqueue(8192, 1, 1, 80.0, ticket);
+    CHECK(decision == (cap == UINT64_MAX ? SpillDecision::Enqueue : SpillDecision::DropWriteCap));
+  }
   constexpr uint64_t kMiB = 1ULL << 20;
 
   // 5a. 0 MB/s cap -> immediate DropRateLimited in O(1).
@@ -1195,6 +1204,8 @@ void TestDeferredCanonicalizationAndAuxiliarySpillBudget() {
   cfg.total_pages = 16;
   cfg.max_active_sequences = 4;
   cfg.spill.daily_write_cap_bytes = 64ULL << 20;  // 64 MiB cap
+  cfg.spill.thermal_gate_enabled = true;
+  cfg.spill.max_nvme_temp_c = 73;
   cfg.spill.max_rate_bytes_per_sec = 256ULL << 20;
   cfg.spill.burst_bytes = 256ULL << 20;
   cfg.spill.max_pending_bytes = 64ULL << 20;
@@ -1319,6 +1330,7 @@ void TestDynamicSegmentExpandShrinkAndRelocation() {
   cfg.spill.burst_bytes = 100ULL << 20;
   cfg.spill.daily_write_cap_bytes = 100ULL << 20;
   cfg.spill.thermal_gate_enabled = true;
+  cfg.spill.max_nvme_temp_c = 73;
   KvPagePool pool(cfg);
   PoolClock clk{1.0, 20261218, 45.0};
 
@@ -1464,12 +1476,14 @@ void TestDynamicSegmentRandomizedFuzzer() {
   cfg.spill.burst_bytes = 4 * kNemoPageBudgetBytes;
   cfg.spill.daily_write_cap_bytes = 50ULL << 20;
   cfg.spill.thermal_gate_enabled = true;
+  cfg.spill.max_nvme_temp_c = 73;
 
   KvPagePool pool(cfg);
   FifoAdmissionController ctrl(pool);
   std::vector<uint64_t> active_ids;
   uint64_t next_id = 1;
   uint64_t expands = 0, shrinks = 0, relocs = 0;
+  std::unordered_map<uint64_t, std::vector<int32_t>> bindings;
 
   for (int step = 0; step < 20000; ++step) {
     PoolClock clk{static_cast<double>(step) * 0.05, 20261218 + static_cast<uint64_t>(step / 5000),
@@ -1566,6 +1580,16 @@ void TestDynamicSegmentRandomizedFuzzer() {
           }
         }
       }
+    }
+    // A cached generation must never name a different table, even after
+    // shrinking a segment, relocating a shared page or preempting a peer.
+    for (uint64_t id : active_ids) {
+      const auto view = pool.GetPageTableView(id);
+      if (!pool.HasSequence(id)) { CHECK(view.mapping_generation == 0); continue; }
+      CHECK(view.mapping_generation != 0);
+      const std::vector<int32_t> ids(view.page_ids, view.page_ids + view.num_pages);
+      const auto [it, inserted] = bindings.try_emplace(view.mapping_generation, ids);
+      CHECK(inserted || it->second == ids);
     }
     if (step % 50 == 0) ctrl.CheckInvariants();
   }

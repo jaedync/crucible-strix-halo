@@ -123,12 +123,16 @@ Each accepted batch flushes to disk before shutdown completes.
 
 `SpillBudget` in [kv_spill_budget.h](../engine/runtime/kv_spill_budget.h) evaluates each background cold-leaf spill in O(1) through four guards in order:
 
-1. **NVMe thermal gate**: when enabled, requires a finite temperature strictly below `73.0 C`. Higher or non-finite values return `SpillDecision::DropThermal`.
+1. **NVMe thermal gate**: `--state-disk-max-temp-c N` requires a finite temperature below N °C. The default is 0 (off). Higher or non-finite values return `SpillDecision::DropThermal`.
 2. **Daily write wear cap**: enforces `daily_write_cap_bytes` (`--state-disk-write-gib-per-day`, default `300 GiB`) across completed and reserved in-flight writes. Excess writes return `SpillDecision::DropWriteCap`. `0` makes the tier read only: every spill and write-through is refused, as in the legacy `StateDisk` tier. Calendar `day_id` advances only forward so backward clock jumps cannot reset daily counters.
 3. **Queue limits**: eviction and write-through share `max_pending_pages` and `max_pending_bytes`. Checkpoints have a separate 256 MiB allowance (512 MiB for Qwen4 and Flash-Next). Both queues use the same temperature, wear and rate limits.
 4. **Instantaneous MB/s token bucket**: refills at `max_rate_bytes_per_sec` up to `burst_bytes`. When tokens are below `page_bytes`, returns `SpillDecision::DropRateLimited`.
 
-At startup, the pool resolves the storage behind `--state-dir`.
+`--state-disk-write-gib-per-day unlimited` removes only the daily limit. The server continues to record completed writes.
+`GET /v1/crucible/kv-pool` reports `spill.daily_budget_bytes` as `null` for unlimited writes, `0` for read-only access or the limit in bytes.
+
+With a positive temperature limit, the pool resolves the storage behind `--state-dir` at startup.
+With the gate off, `nvme_throttle_c` is `0` and `nvme_temp_c` is `null`.
 
 - For local NVMe storage, the pool uses the highest Sensor 2 temperature across the backing controllers (or the highest available temperature sensor on a backing controller without Sensor 2). A missing or unreadable required sensor stops spills.
 - For confirmed non-NVMe storage, including NFS and tmpfs, the pool skips polling. The status reports a nominal `40.0 C`.
@@ -199,7 +203,7 @@ All Mistral 5 Nano DSA and MTP kernels in [kernels/dsa.h](../engine/model/nemoch
 ### Turn-boundary GDP checkpoints, async SSD spill, and dynamic UMA sizing
 
 - `NemoSession` attaches O(1) GDP recurrent state checkpoints (`31,666,176` bytes) directly to full 64-token prefix-tree nodes (`AttachGdpCheckpoint`). Off-grid prefix boundaries share all full 64-token ancestor pages with zero copies and store only the O(1) GDP bank plus at most 63 partial tail rows.
-- When `--state-dir` is active, [kv_spill_io.h](../engine/runtime/kv_spill_io.h) opens the directory with `OpenPrivateDirectory` (`0700`, `O_NOFOLLOW | O_CLOEXEC`) and writes evicted cold leaves asynchronously via atomic temp-file renames with SHA-256 verification. `NvmeThermalReader` polls `/sys/class/hwmon` NVMe Sensor 2 temperature and fails closed (`DropThermal`) at `>= 73.0 C`. Saturated spills drop in O(1) to `Free`.
+- When `--state-dir` is active, [kv_spill_io.h](../engine/runtime/kv_spill_io.h) opens the directory with `OpenPrivateDirectory` (`0700`, `O_NOFOLLOW | O_CLOEXEC`) and writes evicted cold leaves asynchronously via atomic temp-file renames with SHA-256 verification. When enabled, `NvmeThermalReader` polls `/sys/class/hwmon` NVMe Sensor 2 temperature and fails closed (`DropThermal`) at the configured limit. Saturated spills drop in O(1) to `Free`.
 - `NemoSession` wires `FifoAdmissionController` so requests exceeding active page capacity queue in strict FIFO order (`kv_pool_busy:` head-of-line requeue in [batch.rs](../rust/crucible-server/src/sched/batch.rs)) and wake as active sequences release pages.
 - [nemochonk.rs](../rust/crucible-server/src/cli/nemochonk.rs) sizes the unified UMA pool from free host memory after weights, optional vision tower, workspace, host reserve, and O(1) per-slot GDP banks. A 128 GB unified memory host unlocks `60+ GiB` (`10M+` token-positions) shared dynamically across 1 to 16 concurrent streams at 1M context.
 
@@ -327,8 +331,8 @@ On Mistral 5 Nano, the route returns sanitized numeric metrics and opaque reques
   "spill": {
     "enabled": true,
     "state": "idle",
-    "nvme_temp_c": 48.9,
-    "nvme_throttle_c": 73.0,
+    "nvme_temp_c": null,
+    "nvme_throttle_c": 0.0,
     "spilled_pages_on_disk": 0,
     "spilled_bytes_on_disk": 0,
     "written_today_bytes": 0,
@@ -412,7 +416,7 @@ Dedicated segment table slot `256` (`kQsaOverflowSegId`) holds private per-slot 
 - **O(1) GDN and PLE recurrent checkpoints**: each slot keeps its fixed-size GDN (`gstate`, `ghist`, `gpend`) and `ple_ring` slab plus its bounded MTP QSA cache (`--mtp-window`). Canonical FP32 recurrent checkpoints attach to 64-token prefix-tree nodes (`SaveRecurrentCheckpointAt`) so concurrent streams and returning turns share all ancestor QSA KV pages with zero copies.
 - **Tenant, addon, and multimodal isolation**: prefix keys include `StateTenant` (covering abliteration, runtime addons, and RoPE mode) and multimodal image span digests, and match boundaries never split inside an image span.
 - **Interleaved prefill LIFO safety**: if an interleaved decode pass pauses the prefilling slot itself via LIFO preemption, `PrefillBetween::abort` stops the remaining trunk layers immediately before touching freed pages.
-- **Thermal-safe async SSD spill (`--state-dir`)**: `QsaUnifiedKvController` reuses `KvPageSpillStore` and `SpillBudget` with SHA-256 identity scoping, persistent write-ledger, `73.0 C` fail-closed NVMe Sensor 2 guard, and batched graceful shutdown flushing.
+- **Thermal-safe async SSD spill (`--state-dir`)**: `QsaUnifiedKvController` reuses `KvPageSpillStore` and `SpillBudget` with SHA-256 identity scoping, persistent write-ledger, optional fail-closed NVMe Sensor 2 guard, and batched graceful shutdown flushing.
 
 ## Phase 3C unified dynamic paged KV pool for GLM-5.3-Flash
 
@@ -492,7 +496,7 @@ Each compression ratio is a power of two that divides 64, so a compressed group 
 
 - **Default-on dynamic pool**: DeepSeek-V4.1 GPU sessions enable the unified dynamic paged KV pool by default (`pages_per_segment = 4096`, `min_segments = 2` clamped to `max_segments`, `max_segments` auto-fit from host UMA and DRM GTT headroom). Optional serve flags `--kv-pages-per-segment N`, `--kv-pool-pages N`, `--kv-min-segments N`, and `--kv-max-segments N` override the defaults with zero new `CRUCIBLE_*` switches.
 - **Telemetry**: the ready event carries `"kv_pool":true`, and `kv_pool_status` serves `GET /v1/crucible/kv-pool` (`schema_version: 1`, `model: "deepseek-v4.1-flash"`, `psi_some_avg10: null` when PSI is absent).
-- **Async SSD spill**: `--state-dir` enables thermally gated (`< 73.0 C`), wear-capped async SSD spill and reload scoped by checkpoint, layer count, DSpark layout, and SHA-256 content digest of the Engram token map.
+- **Async SSD spill**: `--state-dir` enables wear-capped, optionally temperature-limited async SSD spill and reload scoped by checkpoint, layer count, DSpark layout, and SHA-256 content digest of the Engram token map.
 - **LIFO preemption and ceilings**: before every `Step`, `VerifyStep`, and `SpecStep`, `PrepareDecodeSlots` reserves capacity via `EnsureCapacityForStep`, speculative verification clamps drafts via `ClampSpeculativeDraftsToCapacity`, and surviving commits run in ascending admit order with live LIFO preemption (`"event":"paused"`, `"reason":"kv_pool_lifo"`). A sole active sequence hitting the hard ceiling ends cleanly with `finish_reason: "length"` and `pool_limit: true` (never combined with `finish_reason: "stop"`).
 - **Prefix sharing and routed thinking**: completed prompt pages canonicalize into the shared radix tree; decode blocks under routed thinking (`think_moe_top_k > 0`) stay private so dynamically switched expert widths never enter shared prefixes. A DSpark request reuses a checkpoint without a valid MTP window when its suffix is at least one sliding window (`Dsv41SnapshotEligible`).
 - **Rust UMA sizing**: [memory_fit.rs](../rust/crucible-server/src/cli/memory_fit.rs) mirrors `kv_pool_layout.h` byte-for-byte (`56,960 B` page, `233,308,160 B` default segment, `3,235,840 B` fixed slot + rollback), and [uma_fit.rs](../rust/crucible-server/src/cli/uma_fit.rs) unlocks up to `8` concurrent streams on 128 GB UMA hosts (`4` on 96 GB, `2` on smaller hosts) with automatic step-down.

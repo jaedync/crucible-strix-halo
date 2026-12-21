@@ -90,6 +90,10 @@ target_compile_definitions(qwen4_prefill_fast_test PRIVATE QWEN4_MODEL_TARGET=1)
 target_compile_options(qwen4_prefill_fast_test PRIVATE -O2 -UNDEBUG)
 add_test(NAME qwen4_prefill_fast_test COMMAND qwen4_prefill_fast_test)
 
+add_executable(qsa_union_merge_test tests/qsa_union_merge_test.cpp)
+target_compile_options(qsa_union_merge_test PRIVATE -O2 -UNDEBUG)
+add_test(NAME qsa_union_merge_test COMMAND qsa_union_merge_test)
+
 add_executable(qsa_union_stage_test tests/qsa_union_stage_test.cpp)
 target_link_libraries(qsa_union_stage_test PRIVATE crucible_host Threads::Threads)
 target_compile_definitions(qsa_union_stage_test PRIVATE
@@ -969,12 +973,12 @@ add_hip_tu(nemochonk_backend engine/ffi/nemochonk_backend.cc NEMO_FORWARD -x hip
            -DNEMOCHONK_REUSE_REPLY=$<BOOL:${NEMOCHONK_REUSE_REPLY}>)
 set(NEMO_OBJECTS "")
 set(NEMO_GPU_TESTS "")
-foreach(op IN ITEMS linear gdp dsa ops parity g64 kld batch_decode tree vision)
+foreach(op IN ITEMS linear gdp dsa ops parity g64 kld batch_decode routed_grouped_moe tree vision)
   set(obj "")
   if(op STREQUAL "parity")
     set(obj ${NEMO_OBJECTS})
     add_hip_tu(nemochonk_parity_check tests/nemochonk/parity.cc test_obj -x hip)
-  elseif(op STREQUAL "g64" OR op STREQUAL "batch_decode")
+  elseif(op STREQUAL "g64" OR op STREQUAL "batch_decode" OR op STREQUAL "routed_grouped_moe")
     add_hip_tu(nemochonk_${op}_check tests/nemochonk/kernel_${op}.hip test_obj)
   else()
     add_hip_tu(nemochonk_${op}_check tests/nemochonk/test_${op}.hip test_obj)
@@ -992,6 +996,18 @@ foreach(op IN ITEMS linear gdp dsa ops parity g64 kld batch_decode tree vision)
   list(APPEND NEMO_GPU_TESTS "${check}")
 endforeach()
 add_custom_target(nemochonk_gpu_tests DEPENDS ${NEMO_GPU_TESTS})
+# Keep the long gate opt-in, separate from the short GPU suite.
+add_hip_tu(nemochonk_kld_long_check tests/nemochonk/test_kld_long.hip NEMO_KLD_LONG_OBJ)
+set(NEMO_KLD_LONG "${CMAKE_BINARY_DIR}/bin/nemochonk_kld_long_gpu")
+add_custom_command(OUTPUT "${NEMO_KLD_LONG}"
+  COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/bin"
+  COMMAND "${HIPCC}" --offload-arch=${GPU_ARCH} --rocm-path=${ROCM_PATH}
+          "${NEMO_KLD_LONG_OBJ}" ${CRUCIBLE_LINK_RPATH} -o "${NEMO_KLD_LONG}"
+  DEPENDS "${NEMO_KLD_LONG_OBJ}" VERBATIM)
+add_custom_target(nemochonk_kld_long_gpu DEPENDS "${NEMO_KLD_LONG}")
+add_executable(nemochonk_kld_long_test tests/nemochonk/test_kld_long.cc)
+target_compile_options(nemochonk_kld_long_test PRIVATE -UNDEBUG)
+add_test(NAME nemochonk_kld_long_test COMMAND nemochonk_kld_long_test)
 # The scalar HIP operators above are parity controls. Only the fused TU runs in the plugin.
 set(NEMO_OBJECTS "${NEMO_FORWARD}")
 set(NEMO_SO "${CMAKE_BINARY_DIR}/lib/libcrucible_nemochonk.so")
@@ -1026,7 +1042,7 @@ foreach(unit IN ITEMS rollback cache lookup unified_kv)
   add_custom_target(nemochonk_${unit}_gpu DEPENDS "${NEMO_CHECK}")
 endforeach()
 
-foreach(unit IN ITEMS loader ops session plugin linear gdp dsa serve ablation)
+foreach(unit IN ITEMS loader ops session plugin linear gdp dsa serve ablation routed_grouped_moe)
   set(check nemochonk_${unit}_test)
   add_executable(${check} tests/nemochonk/test_${unit}.cc)
   target_compile_options(${check} PRIVATE -UNDEBUG)
@@ -1042,6 +1058,14 @@ foreach(unit IN ITEMS loader ops session plugin linear gdp dsa serve ablation)
     add_test(NAME ${check} COMMAND ${check})
   endif()
 endforeach()
+
+add_executable(nemochonk_lookup_test tests/nemochonk/test_lookup.cc)
+target_compile_definitions(nemochonk_lookup_test PRIVATE NEMO_LOOKUP_HOST_TEST)
+add_test(NAME nemochonk_lookup_test COMMAND nemochonk_lookup_test)
+
+add_test(NAME nemochonk_lookup_stats_test COMMAND nemochonk_session_test --lookup-stats)
+set_tests_properties(nemochonk_lookup_stats_test PROPERTIES ENVIRONMENT "CRUCIBLE_SPEC_STATS=1"
+  PASS_REGULAR_EXPRESSION "lookup_probes=1 lookup_steps=1 lookup_proposed=5 lookup_accepted=5")
 
 add_executable(nemochonk_parity_test tests/nemochonk/parity.cc)
 target_compile_options(nemochonk_parity_test PRIVATE -O1)

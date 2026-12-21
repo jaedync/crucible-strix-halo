@@ -44,6 +44,7 @@ pub struct BatchOptions {
     pub output_timeout: f64,
     pub prefill: Option<i64>,
     pub conversation_cache_mib: i64,
+    pub paged_qsa: bool,
     pub short_streams: i64,
     pub short_ctx: i64,
     pub packed_op: String,
@@ -54,6 +55,7 @@ pub struct BatchOptions {
     pub interleave_min_rows: i64,
     pub state_dir: Option<String>,
     pub state_disk_gib: Option<i64>,
+    pub state_disk_max_temp_c: Option<i64>,
     pub cache_probation: Option<i64>,
     pub state_write_gib_per_day: Option<i64>,
     pub cache_idle_minutes: Option<i64>,
@@ -86,6 +88,7 @@ impl Default for BatchOptions {
             output_timeout: 30.0,
             prefill: None,
             conversation_cache_mib: 0,
+            paged_qsa: false,
             short_streams: 0,
             short_ctx: 0,
             packed_op: "verify_step".into(),
@@ -96,6 +99,7 @@ impl Default for BatchOptions {
             interleave_min_rows: INTERLEAVE_MIN_ROWS,
             state_dir: None,
             state_disk_gib: None,
+            state_disk_max_temp_c: None,
             cache_probation: None,
             state_write_gib_per_day: None,
             cache_idle_minutes: None,
@@ -148,7 +152,8 @@ pub fn plan(o: &BatchOptions) -> SchedResult<Plan> {
     if !short_ok {
         return bad("Use 1..streams-1 short streams with a short context below the full context.");
     }
-    if o.session_replay && o.conversation_cache_mib == 0 {
+    let has_cache = o.conversation_cache_mib != 0 || o.paged_qsa;
+    if o.session_replay && !has_cache {
         return bad("Session replay needs a conversation cache.");
     }
     if let Some(dir) = &o.state_dir {
@@ -163,8 +168,12 @@ pub fn plan(o: &BatchOptions) -> SchedResult<Plan> {
     if o.state_disk_gib.is_some_and(|g| !(1..=65536).contains(&g) || o.state_dir.is_none()) {
         return bad("The state disk size is 1..65536 GiB and needs a state directory.");
     }
-    if o.state_write_gib_per_day.is_some_and(|g| !(0..=65536).contains(&g) || o.state_dir.is_none()) {
-        return bad("The daily state write budget is 0..65536 GiB and needs a state directory.");
+    if o.state_disk_max_temp_c.is_some_and(|t| !(0..=i64::from(i32::MAX)).contains(&t) || o.state_dir.is_none()) {
+        return bad("The temperature limit needs a state directory and a non-negative 32-bit integer.");
+    }
+    use crate::cli::options::UNLIMITED_WRITE_GIB;
+    if o.state_write_gib_per_day.is_some_and(|g| !(UNLIMITED_WRITE_GIB..=65536).contains(&g) || o.state_dir.is_none()) {
+        return bad("The daily state write budget is 0..65536 GiB or unlimited and needs a state directory.");
     }
     if o.state_write_delay_ms.is_some_and(|d| !(0..=60000).contains(&d) || o.state_dir.is_none()) {
         return bad("The state write delay is 0..60000 ms and needs a state directory.");
@@ -193,7 +202,11 @@ pub fn plan(o: &BatchOptions) -> SchedResult<Plan> {
     if let Some(p) = o.prefill {
         add(&["--prefill", &p.to_string()]);
     }
-    if o.conversation_cache_mib != 0 {
+    let has_loop_adapter = match &o.environ {
+        Some(env) => env.contains_key("CRUCIBLE_LOOP_ADAPTER"),
+        None => std::env::var_os("CRUCIBLE_LOOP_ADAPTER").is_some(),
+    };
+    if o.conversation_cache_mib != 0 || o.short_streams != 0 || has_loop_adapter {
         add(&["--conversation-cache-mib", &o.conversation_cache_mib.to_string()]);
     }
     if o.short_streams != 0 {
@@ -215,16 +228,18 @@ pub fn plan(o: &BatchOptions) -> SchedResult<Plan> {
         add(&["--slot-checkpoints", &v.to_string()]);
     }
     if let Some(v) = o.cache_probation {
-        if !binary(Some(v)) || o.conversation_cache_mib == 0 {
+        if !binary(Some(v)) || !has_cache {
             return bad("Cache probation is 0 or 1 and needs a conversation cache.");
         }
         add(&["--cache-probation", &v.to_string()]);
     }
     if let Some(v) = o.cache_idle_minutes {
-        if !(1..=10080).contains(&v) || o.conversation_cache_mib == 0 {
-            return bad("The cache idle time is 1..10080 minutes and needs a conversation cache.");
+        if !(0..=10080).contains(&v) || (!has_cache && v != 0) {
+            return bad("The cache idle time is 0..10080 minutes and needs a conversation cache.");
         }
-        add(&["--cache-idle-minutes", &v.to_string()]);
+        if v != 0 {
+            add(&["--cache-idle-minutes", &v.to_string()]);
+        }
     }
     if !(0..=crate::api::MAX_MTP_WINDOW).contains(&o.mtp_window) {
         return Err(SchedError::value(format!("The MTP window is 0..{}.", crate::api::MAX_MTP_WINDOW)));
@@ -240,7 +255,11 @@ pub fn plan(o: &BatchOptions) -> SchedResult<Plan> {
         add(&["--state-disk-gib", &g.to_string()]);
     }
     if let Some(g) = o.state_write_gib_per_day {
-        add(&["--state-disk-write-gib-per-day", &g.to_string()]);
+        let value = if g == UNLIMITED_WRITE_GIB { "unlimited".into() } else { g.to_string() };
+        add(&["--state-disk-write-gib-per-day", &value]);
+    }
+    if let Some(t) = o.state_disk_max_temp_c {
+        add(&["--state-disk-max-temp-c", &t.to_string()]);
     }
     if let Some(d) = o.state_write_delay_ms.filter(|d| *d != 0) {
         add(&["--state-disk-write-delay-ms", &d.to_string()]);

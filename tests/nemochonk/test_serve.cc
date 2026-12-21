@@ -299,10 +299,10 @@ void Startup() {
              "open", true);
   Test cached({"--streams", "1", "--conversation-cache-mib", "256", "--session-replay", "1", "--slot-resume", "1",
                "--state-dir", "/tmp/crucible-nemo-state-test", "--state-disk-gib", "32",
-               "--state-disk-write-gib-per-day", "150", "--state-disk-write-delay-ms", "5"});
+               "--state-disk-write-gib-per-day", "unlimited", "--state-disk-max-temp-c", "75", "--state-disk-write-delay-ms", "5"});
   CHECK(mock.config.cache_mib == 256 && mock.config.slot_resume);
   CHECK(mock.config.state_dir == "/tmp/crucible-nemo-state-test" && mock.config.state_disk_gib == 32);
-  CHECK(mock.config.state_disk_write_gib_per_day == 150 && mock.config.state_disk_write_delay_ms == 5);
+  CHECK(mock.config.state_disk_write_gib_per_day == -1 && mock.config.state_disk_max_temp_c == 75 && mock.config.state_disk_write_delay_ms == 5);
   CHECK(mock.load.host_reserve_mib == mock.config.host_reserve_mib);
 }
 
@@ -329,6 +329,8 @@ void StartupErrors() {
            {"--streams", "1", "--vision", "2"}, {"--streams", "1", "--conversation-cache-mib", "-1"},
            {"--streams", "1", "--host-reserve-mib", "1000"}, {"--streams", "1", "--state-dir", ""},
            {"--streams", "1", "--state-disk-gib", "0"}, {"--streams", "1", "--state-disk-write-gib-per-day", "-1"},
+           {"--streams", "1", "--state-disk-max-temp-c", "-1"},
+           {"--streams", "1", "--state-disk-write-gib-per-day", "unlimited!"},
            {"--streams", "1", "--fit", "yes"}, {"--streams", "1", "--streams", "1"}, {"--streams", "1", "--bad"}}) {
     fail(args, CRUCIBLE_E_INVALID_ARGUMENT, 2);
   }

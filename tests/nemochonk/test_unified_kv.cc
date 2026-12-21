@@ -228,6 +228,7 @@ void TestSpillReloadThermalDropAndFifo(const char* ckpt) {
     sc.state_dir = spill_dir;
     sc.state_disk_gib = 1;
     sc.state_disk_write_gib_per_day = 10;
+    sc.state_disk_max_temp_c = 73;
     auto session = engine->CreateSession(sc);
     auto* ns = dynamic_cast<NemoSession*>(session.get());
     REQUIRE(ns && ns->PagePool() && ns->SpillStore(), "expected paged session with spill store");

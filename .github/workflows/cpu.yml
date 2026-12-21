@@ -574,7 +574,7 @@ jobs:
           .venv-ref/bin/python -m pip install 'safetensors>=0.4,<1'
       - name: Run tools, bench, and reference tests
         run: |
-          .venv-ref/bin/python -m pytest -q -p no:cacheprovider tools/tests/test_isa_diff.py
+          .venv-ref/bin/python -m pytest -q -p no:cacheprovider tools/tests/test_isa_diff.py tools/tests/test_pre_release_gpu_gate.py tools/tests/test_release_perf_canary.py
           .venv-ref/bin/python -m pytest -q -p no:cacheprovider tools/ngram16
           .venv-ref/bin/python -m unittest discover -s bench/suite -p 'test_*.py'
           .venv-ref/bin/python -m pytest -q ref/test_exl3_ref.py ref/test_prefill.py ref/test_vision_ref.py

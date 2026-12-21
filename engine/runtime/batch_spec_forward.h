@@ -104,7 +104,7 @@
   // One MTP pass over several requests' rows (grouped drafting). Each span is Mtp(stacks, tokens, R, mpos, score)
   // on its own stream: the shared projections run over all rows, attention per span on its stream's MTP cache.
   // Each scored span's last row gets its own HC read (as Mtp) and one draft-head pass scores all of them.
-  // Leaves each scored span's last row (and all rows when not compacting catch-up MoE) in H() at Offset(i).
+  // When all spans score, H()[i] holds span i's final stack. Otherwise H() retains the original rows.
   // Returns one choice per span ({-1, 0} when not scored).
   struct MtpSpan { int stream; const float* stacks; std::vector<int> tokens; int mpos; bool score; };
   // The greedy chain's prior for a draft not yet computed (CRUCIBLE_DRAFT_CHAIN stop=NN; default kDraftNextPrior).
@@ -116,7 +116,7 @@
       throw std::invalid_argument("an MTP pass holds one to sixteen spans");
     int rows=0;
     for (const auto& span:spans) {
-      if (span.stream<0 || size_t(span.stream)>=sequences_.size() || span.tokens.empty())
+      if (span.stream<0 || size_t(span.stream)>=sequences_.size() || span.tokens.empty() || !span.stacks)
         throw std::invalid_argument("invalid MTP span");
       if (!ContextRowsFit(span.mpos,int(span.tokens.size()),sequences_[span.stream]->mtp_capacity,kMaxRows) ||
           !ValidTokenIds(std::span(span.tokens),kVocab)) throw std::invalid_argument("MTP span outside its context");
@@ -131,12 +131,12 @@
     struct Restore { SequenceState*& current; SequenceState* saved; ~Restore() { current=saved; } } restore{sequence_,sequence_};
     struct Clear { std::vector<ActiveVerifySpan>& spans; ~Clear() { spans.clear(); } } clear{verify_spans_};
     std::vector<int> tokens;
+    MtpStackRows stacks{};
     int offset=0;
     for (const auto& span:spans) {
       EnsureMtpCache(*sequences_[span.stream],span.mpos);
       const int count=int(span.tokens.size());
-      HIP_OK(hipMemcpyAsync(mtp_stacks_+size_t(offset)*kWide,span.stacks,sizeof(float)*count*kWide,
-                            hipMemcpyDeviceToDevice,0));
+      stacks.Bind(offset, span.stacks, count);
       tokens.insert(tokens.end(),span.tokens.begin(),span.tokens.end());
       verify_spans_.push_back({span.stream,offset,span.mpos,count,0,count});
       offset+=count;
@@ -156,7 +156,7 @@
     host_tokens_.CopyTo(tok_,tokens.data(),rows);
     profile_scope_="mtp_spans:";
     Mark("start");
-    MtpPrepKernel<<<rows,1024>>>(m_.embed,tok_,mtp_stacks_,m_.mtp.ne1,m_.mtp.nh1,mE_,mN_);
+    MtpPrepKernel<<<rows,1024>>>(m_.embed,tok_,stacks,m_.mtp.ne1,m_.mtp.nh1,mE_,mN_);
 #ifdef QWEN4_MODEL_TARGET
     if (m_.mtp.fe.IsBf16())
       qwen4::LaunchBf16LinearView(m_.mtp.fe.bf16,m_.mtp.fe.huff,kHidden,kHidden,mE_,kHidden,mep_,kHidden,nullptr,rows,false,false);
@@ -172,12 +172,10 @@
     Mark("mtp_in");
     if (compact_last_moe) {
       BlockAttention(kLayers,m_.mtp.L,P.L[kLayers],rows,0,0,rows);
-      for (int k=0;k<n;++k) {
-        const auto& span=verify_spans_[size_t(scored[k])];
-        HIP_OK(hipMemcpyAsync(mtp_stacks_+size_t(k)*kWide,H_+size_t(span.row+span.rows-1)*kWide,
-                              sizeof(float)*kWide,hipMemcpyDeviceToDevice,0));
-      }
-      HIP_OK(hipMemcpyAsync(H_,mtp_stacks_,sizeof(float)*n*kWide,hipMemcpyDeviceToDevice,0));
+      CompactMtpLastRows(verify_spans_, [&](int dst, int src) {
+        HIP_OK(hipMemcpyAsync(H_ + size_t(dst) * kWide, H_ + size_t(src) * kWide,
+                              sizeof(float) * kWide, hipMemcpyDeviceToDevice, 0));
+      });
       BlockMoe(kLayers,m_.mtp.L,P_moe.L[kLayers],n);
     } else {
       Block(kLayers,m_.mtp.L,P.L[kLayers],rows,0,0,rows);
@@ -218,15 +216,6 @@
         HcMixKernel<1><<<kHidden/16,256>>>(hc.up,hc.w1,dots_,hc.M,ss_,last,x_+size_t(k)*kHidden,nullptr);
       }
     }
-    // Restore each scored span's last row to H()[span.row + span.rows - 1] so callers read H() at Offset(i).
-    if (compact_last_moe) {
-      HIP_OK(hipMemcpyAsync(mtp_stacks_,H_,sizeof(float)*n*kWide,hipMemcpyDeviceToDevice,0));
-      for (int k=0;k<n;++k) {
-        const auto& span=verify_spans_[size_t(scored[k])];
-        HIP_OK(hipMemcpyAsync(H_+size_t(span.row+span.rows-1)*kWide,mtp_stacks_+size_t(k)*kWide,
-                              sizeof(float)*kWide,hipMemcpyDeviceToDevice,0));
-      }
-    }
     Mark("hc_mix");
     head_screen_ws_.active = false;
     head_screen_plan_ = nullptr;
@@ -258,7 +247,6 @@
     for (int k=0;k<n;++k) out[size_t(scored[k])]=choices[size_t(k)];
     return out;
   }
-  // Row offset of MTP span i in H() after MtpSpans (the spans' rows are packed in order).
  private:
   // The block draft head for n rows (n = 1 is draft_group_). Rebuilt with the head (RebuildDraftHead clears them).
   const Group& DraftGroup(int n) {

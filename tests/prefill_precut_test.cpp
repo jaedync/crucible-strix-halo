@@ -9,7 +9,7 @@
 // at most 3, so skip = 0. The sweep also covers a launch that ends before the cut's chunk (a capture or MTP stop),
 // every keep value, both predict values, and 4- and 2,048-aligned launch starts.
 #include "../engine/runtime/prefill_prune.h"
-#include "../engine/layers/kernels/qsa_union_lds.h"
+#include "qsa_union_reference.h"
 #include "../engine/model/flashnext/prefill_launch.h"
 #include <algorithm>
 #include <cassert>
@@ -51,15 +51,12 @@ int PieceSkip(int first, int offset, int rows) { return std::clamp(first - offse
 
 struct Launch { size_t length, cursor, end; int keep; bool predict; };
 size_t cuts = 0, skips = 0, failures = 0;
-size_t cap_changed = 0;  // cuts at or below 132,050 that the union rule changed (must stay 0)
 
 void Check(const Launch& l) {
   const size_t point = PreEndPoint(l.length, l.cursor);
   if (point == 0 || point >= l.end) return;  // no cut in this launch
   const int rows = int(l.end - l.cursor), cut = int(point - l.cursor);
-  // Review Oct 27 round 3: the union LDS rule must not change a cut at or below the night's longest prompt.
-  if (l.end <= 132050 && crucible::PrefillPreCutValid(l.cursor, rows, cut) != PreCutValid(l.cursor, rows, cut))
-    ++cap_changed;
+  assert(crucible::PrefillPreCutValid(l.cursor, rows, cut) == PreCutValid(l.cursor, rows, cut));
   if (!PreCutValid(l.cursor, rows, cut)) return;  // not a cut: no skip
   ++cuts;
   const int first = crucible::PruneFirstRow(rows, l.predict, l.keep, kAlign);
@@ -76,34 +73,38 @@ void Check(const Launch& l) {
   }
 }
 
-// The union LDS budget (review, Oct 27 round 3): a part that ends past the budget runs the per-row flash, but a piece
-// of it that ends below the budget would run the union flash, which is another arithmetic. PrefillPreCutValid rejects
-// that cut; the whole part and piece 2 end together, so they always agree.
+// The mask and merge builders must emit the same order. Crossing the old LDS
+// limit no longer changes the flash arithmetic, even at the last fitting block.
 void CapCase() {
-  // 196,000 + 80 fits the union; the whole 128-row part ends at 196,128 and does not.
-  assert(crucible::prefill::QsaUnionFits(196000, 80) && !crucible::prefill::QsaUnionFits(196000, 128));
-  assert(!crucible::PrefillPreCutValid(196000, 128, 80));
-  // Both pieces and the part past the budget: the per-row flash for all, so the cut stays.
-  assert(!crucible::prefill::QsaUnionFits(196052, 80) && !crucible::prefill::QsaUnionFits(196052, 128));
-  assert(crucible::PrefillPreCutValid(196052, 128, 80));
-  // Both below the budget: the union flash for all, so the cut stays.
-  assert(crucible::prefill::QsaUnionFits(195900, 80) && crucible::prefill::QsaUnionFits(195900, 128));
-  assert(crucible::PrefillPreCutValid(195900, 128, 80));
-  // Across the budget, 4 rows at a time: the rule rejects a cut exactly when its first piece fits and the part does not.
-  size_t rejects = 0, checks = 0;
-  for (int start = 195900; start <= 196300; start += kTile) {
-    for (int cut = 16; cut <= 512; cut += kTile) {
-      if (cut >= 1024 || start % kTile) continue;
-      const bool piece_fits = crucible::prefill::QsaUnionFits(start, cut);
-      const bool part_fits = crucible::prefill::QsaUnionFits(start, 1024);
-      const bool cut_valid = crucible::PrefillPreCutValid(size_t(start), 1024, cut);
-      ++checks;
-      if (piece_fits && !part_fits) ++rejects;
-      if (piece_fits && !part_fits) assert(!cut_valid);
-      else if (!piece_fits && !part_fits) assert(cut_valid);
-    }
+  using namespace crucible::prefill;
+  // A cut at row 196036 splits an eight-row tile. Row 4 elevates block
+  // 1 above block 0 in the uncut tile but not in its first four rows.
+  int counts[8] = {2, 0, 0, 0, 1};
+  std::vector<int> ids(8 * crucible::kQsaTopSelBlocks);
+  ids[1] = ids[4 * crucible::kQsaTopSelBlocks] = 1;
+  const auto whole = qsa_test::ReferenceUnion<8>(196032, 8, counts, ids.data());
+  const auto piece = qsa_test::ReferenceUnion<8>(196032, 4, counts, ids.data());
+  const auto first_selected = [](const auto& list) {
+    for (int e : list) if ((e & 0xffffff) < 2) return e & 0xffffff;
+    return -1;
+  };
+  assert(first_selected(whole) == 1 && first_selected(piece) == 0);
+  assert(crucible::PrefillPreCutValid(194560, 1540, 1476));
+  assert(!crucible::PrefillPreCutValid(194560, 1540, 1476, true));
+  for (int end : {196096, 196097, 262144, 524288, 1048576}) {
+    assert(QsaUnionModeFor(end, false, false, true) == QsaUnionMode::FourRows);
+    assert(QsaUnionModeFor(end, false, false, false) == QsaUnionMode::AllowEight);
+    assert(QsaUnionModeFor(end, false, true, false) == QsaUnionMode::FourRows);
+    assert(QsaUnionModeFor(end, true, false, true) ==
+           (end <= 196096 ? QsaUnionMode::FourRows : QsaUnionMode::PerRow));
   }
-  assert(checks > 1000 && rejects > 100);
+  for (int start = 195900; start <= 196300; start += kTile) {
+    for (int cut = 16; cut <= 512; cut += kTile)
+      assert(crucible::PrefillPreCutValid(start, 1024, cut));
+  }
+  assert(crucible::PrefillPreCutValid(196000, 128, 80));
+  // A selector change still forbids a cut.
+  assert(!crucible::PrefillPreCutValid(262048, 128, 80));
 }
 
 std::vector<int> Keeps(int rows) {
@@ -157,7 +158,8 @@ int main() {
   // Long prompts: the night's 8,192+128 launch, the P1c and P2c shapes, and the block-step crossings of
   // PrefillPreCutValid. A 2,048 multiple and a 4-grid start, and start positions near each block step.
   cuts = skips = failures = 0;
-  for (const size_t length : {size_t{8900}, size_t{34816}, size_t{132050}, size_t{262144}}) {
+  for (const size_t length : {size_t{8900}, size_t{34816}, size_t{132050}, size_t{196096}, size_t{196097},
+                              size_t{262144}, size_t{524288}, size_t{1048576}}) {
     std::vector<size_t> long_starts{0, 4, 2048, 4096, 34816, 129936};
     for (const size_t blocks : kBlockSteps) long_starts.push_back(std::min(length - 16, blocks * 4 - 4));
     SweepLength(length, long_starts);
@@ -165,10 +167,8 @@ int main() {
   const size_t long_cuts = cuts;
   if (failures) std::fprintf(stderr, "long sweep: %zu failures\n", failures);
   assert(failures == 0 && long_cuts > 100);
-  // The union LDS rule changes no cut at or below 132,050 (the night's longest prompt).
-  assert(cap_changed == 0);
   std::printf("trunk lever-2 Pre cut: %zu cuts and %zu skips in the 4,096-row sweep, %zu and %zu on long prompts; "
-              "every skip is a multiple of 16 or cache-only; union LDS rule: 0 changes at or below 132,050\n",
+              "every skip is a multiple of 16 or cache-only\n",
               small_cuts, small_skips, long_cuts, skips);
   return 0;
 }

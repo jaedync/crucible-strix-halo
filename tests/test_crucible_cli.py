@@ -9,7 +9,7 @@ import time
 import unittest
 from pathlib import Path
 
-from crucible_cli_fakes import (FakePrompt, FakeRunner, FakeHttp, NoPrompt, ROOT, make_repo, wire)  # noqa: E402
+from crucible_cli_fakes import (FakePrompt, FakeRunner, FakeHttp, NoPrompt, ROOT, make_repo, state_disk, wire)  # noqa: E402
 
 from crucible_cli import cli, doctor, files, launch, measured, packs  # noqa: E402
 from crucible_cli import settings as settings_mod  # noqa: E402
@@ -870,6 +870,164 @@ class PackTest(unittest.TestCase):
             repo=Path("/r"), pack="4.05", models_dir=Path("/m"), state_dir=Path("/h/s")), "py")
         self.assertEqual(env, dict(measured.ENV))   # the pinned words are in tests/test_service_config.py
         self.assertEqual(argv[:2], ["/r/build/crucible", "serve"])
+
+
+class SetupStorageTest(Base):
+    def setUp(self):
+        super().setUp()
+        self.host = wire(self.t)
+        self.folder = self.host.home / ".cache/crucible/states"
+
+    def test_new_folder_uses_the_nearest_existing_parent_and_the_partition_queue(self):
+        self.folder.parent.mkdir(parents=True)
+        stat = self.host.path_stat
+        probes = []
+
+        def path_stat(path):
+            probes.append(path)
+            return stat(path)
+
+        self.host.path_stat = path_stat
+        self.assertEqual(self.settings(self.host).state_dir, self.folder)
+        self.assertEqual(probes, [self.folder, self.folder.parent])
+        self.assertFalse(self.folder.exists())
+
+    def test_existing_state_mount_overrides_the_home_disk(self):
+        self.folder.mkdir(parents=True)
+        stat = self.host.path_stat
+        state_disk(self.host, "pci0000:00/ata1/host1/block/sda", "", device=(8, 0), rotational="1")
+        with (self.host.proc / "self/mountinfo").open("a") as f:
+            f.write("26 1 259:2 / / rw - ext4 /dev/nvme0n1p2 rw\n")
+        hdd = self.host.path_stat
+        self.host.path_stat = lambda path: hdd(path) if path == self.folder else stat(path)
+        self.assertIsNone(self.settings(self.host).state_dir)
+
+    def test_local_unpartitioned_sata_ssd_is_eligible(self):
+        state_disk(self.host, "pci0000:00/ata1/host1/block/sda", "", device=(8, 0), fs="xfs")
+        self.assertEqual(self.settings(self.host).state_dir, self.folder)
+
+    def test_btrfs_anonymous_device_and_nvme_multipath_ssd_are_eligible(self):
+        # Btrfs subvolumes use anonymous st_dev (0:25) with backing /dev/nvme0n1p2 in mountinfo.
+        state_disk(self.host, fs="btrfs", device=(0, 25))
+        (self.host.sysfs / "dev/block/0:25").unlink()
+        cls = self.host.sysfs / "class/block"
+        cls.mkdir(parents=True, exist_ok=True)
+        part = self.host.sysfs / "devices/pci0000:00/0000:01:00.0/nvme/nvme0/nvme0n1/nvme0n1p2"
+        (cls / "nvme0n1p2").symlink_to(part)
+        self.assertEqual(self.settings(self.host).state_dir, self.folder)
+        (self.host.sysfs / "block/nvme0n1/queue/rotational").write_text("1\n")
+        self.assertIsNone(self.settings(self.host).state_dir)
+
+        # Native Linux NVMe multipath (devices/virtual/nvme-subsystem/nvme-subsys0/nvme0n1) backed by PCIe controller.
+        state_disk(self.host, "virtual/nvme-subsystem/nvme-subsys0/nvme0n1", "", device=(259, 5))
+        ctrl = self.host.sysfs / "devices/pci0000:00/0000:02:00.0/nvme/nvme0"
+        ctrl.mkdir(parents=True, exist_ok=True)
+        (self.host.sysfs / "devices/virtual/nvme-subsystem/nvme-subsys0/nvme0").symlink_to(ctrl)
+        self.assertEqual(self.settings(self.host).state_dir, self.folder)
+
+        # NVMe multipath backed by nvme-fabrics must be rejected.
+        state_disk(self.host, "virtual/nvme-subsystem/nvme-subsys1/nvme1n1", "", device=(259, 6))
+        fab = self.host.sysfs / "devices/virtual/nvme-fabrics/ctl/nvme1"
+        fab.mkdir(parents=True, exist_ok=True)
+        (self.host.sysfs / "devices/virtual/nvme-subsystem/nvme-subsys1/nvme1").symlink_to(fab)
+        self.assertIsNone(self.settings(self.host).state_dir)
+
+    def test_network_memory_virtual_and_unknown_filesystems_are_not_eligible(self):
+        for fs in ("nfs", "nfs4", "cifs", "smb3", "tmpfs", "overlay", "fuse.sshfs", "unknown"):
+            with self.subTest(fs=fs):
+                state_disk(self.host, fs=fs)
+                self.assertIsNone(self.settings(self.host).state_dir)
+
+    def test_a_nonrotating_virtual_or_unknown_block_device_is_not_an_ssd(self):
+        for disk in ("virtual/block/loop0", "virtual/block/dm-0", "virtual/block/nbd0", "virtual/block/zram0",
+                     "virtual/nvme-fabrics/ctl/nvme0/nvme0n1", "pci0000:00/virtio0/block/vda", "pci0000:00/unknown"):
+            with self.subTest(disk=disk):
+                state_disk(self.host, disk, "")
+                self.assertIsNone(self.settings(self.host).state_dir)
+
+    def test_an_unknown_disk_never_gets_the_default(self):
+        queue = self.host.sysfs / "block/nvme0n1/queue/rotational"
+        for value in ("1", "", "00", "unknown"):
+            with self.subTest(value=value):
+                queue.write_text(value)
+                self.assertIsNone(self.settings(self.host).state_dir)
+        for path in (queue, self.host.sysfs / "dev/block/259:2", self.host.proc / "self/mountinfo"):
+            with self.subTest(missing=path):
+                state_disk(self.host)
+                path.unlink()
+                self.assertIsNone(self.settings(self.host).state_dir)
+        state_disk(self.host)
+        self.host.platform = "darwin"
+        self.assertIsNone(self.settings(self.host).state_dir)
+
+    def test_a_stat_error_does_not_fall_back_to_the_parent_disk(self):
+        stat = self.host.path_stat
+
+        def denied(path):
+            if path == self.folder:
+                raise PermissionError
+            return stat(path)
+
+        self.host.path_stat = denied
+        self.assertIsNone(self.settings(self.host).state_dir)
+
+    def test_setup_describes_the_default_and_the_reason_for_memory_only(self):
+        import contextlib
+        import io
+        help_text = io.StringIO()
+        with contextlib.redirect_stdout(help_text), self.assertRaises(SystemExit):
+            cli.parser().parse_args(["setup", "--help"])
+        self.assertIn("local SSD", " ".join(help_text.getvalue().split()))
+        state_disk(self.host, rotational="1")
+        code, host, out = self.setup(["--yes", "--dry-run"], host=self.host)
+        self.assertEqual(code, 0, out)
+        self.assertIn("no local SSD detected for the default folder", out)
+        self.assertNotIn("state writes:", out)
+
+    def test_an_invalid_explicit_folder_does_not_recommend_an_unchecked_default(self):
+        state_disk(self.host, rotational="1")
+        code, _, out = self.setup(["--yes", "--state-dir", "/usr/crucible-states"], host=self.host)
+        self.assertEqual(code, 2, out)
+        self.assertNotIn("~/.cache/crucible/states", out)
+        self.assertIn("--no-state-dir", out)
+
+    def test_setup_yes_keeps_states_in_memory_without_measuring_an_hdd(self):
+        state_disk(self.host, rotational="1")
+        self.host.disk_measure = lambda *_: self.fail("setup measured an HDD")
+        code, host, out = self.setup(["--yes"], host=self.host)
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("--state-dir", host.runner.spawned[0]["argv"])
+        self.assertNotIn("state writes:", out)
+        self.assertFalse(self.folder.exists())
+        self.assertIsNone(settings_mod.load_saved(self.repo)["state_dir"])
+        # A later run on an SSD keeps the saved choice. It must not report a new, failed disk check.
+        code, _, out = self.setup(["--yes", "--dry-run"])
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("no local SSD detected", out)
+        self.assertNotIn("state writes:", out)
+
+    def test_interactive_setup_offers_none_but_keeps_an_explicit_folder(self):
+        state_disk(self.host, fs="tmpfs")
+        defaults = []
+
+        def prompt(question, default):
+            if question.startswith("Folder for the conversation cache"):
+                defaults.append(default)
+                return str(self.folder)
+            return default
+
+        self.host.prompt = prompt
+        self.host.is_tty = True
+        code, host, out = self.setup([], host=self.host)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(defaults, ["none"])
+        self.assertIn(str(self.folder), host.runner.spawned[0]["argv"])
+        self.assertEqual(self.settings(self.host).state_dir, self.folder)
+
+    def test_explicit_state_flags_win_without_device_information(self):
+        (self.host.proc / "self/mountinfo").unlink()
+        self.assertEqual(self.settings(self.host, state_dir=self.folder).state_dir, self.folder)
+        self.assertIsNone(self.settings(self.host, no_state_dir=True).state_dir)
 
 
 class YarnStateDirTest(Base):

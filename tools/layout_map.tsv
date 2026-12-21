@@ -139,7 +139,8 @@ engine/prefill_prune.h	engine/runtime/prefill_prune.h	runtime	Partial last-layer
 engine/prompt.h	engine/runtime/prompt.h	runtime	Prompt row schedule.	
 engine/qsa_capture.h	engine/layers/qsa_capture.h	layers	Opt-in QSA input capture.	
 engine/qsa_capture_policy.h	engine/layers/qsa_capture_policy.h	layers	Full or index-only QSA capture rule.	
-engine/qsa_union_lds.h	engine/layers/kernels/qsa_union_lds.h	layers/kernels	The QSA union flash LDS budget and its fit rule, shared by the union kernel and PrefillPreCutValid (review, Oct 27).	
+engine/qsa_union_lds.h	engine/layers/kernels/qsa_union_lds.h	layers/kernels	QSA union bitmap budget and staging layouts.	tests/qsa_union_stage_test.cpp.
+engine/layers/kernels/qsa_union_merge.h	engine/layers/kernels/qsa_union_merge.h	layers/kernels	Fixed-size merge of QSA selections beyond the bitmap budget.	tests/qsa_union_merge_test.cpp.
 engine/qsa_long.h	engine/layers/qsa_long.h	layers	Long-context QSA decode.	
 engine/retained_prefix.h	engine/runtime/retained_prefix.h	runtime	Recurrent-state prefix contract.	
 engine/ring_rows.h	engine/exl3/ring_rows.h	exl3	R > 1 dense EXL3 ring.	
@@ -228,6 +229,7 @@ engine/runtime/state_root.h	engine/runtime/state_root.h	runtime	Where the state 
 engine/runtime/state_private_dir.h	engine/runtime/state_private_dir.h	runtime	The private state folders, made one name at a time from the root folder with no link (host copy: tools/crucible_cli/private_dir.py).	New file (state-dir-race, Nov 18): review cache-folder-r4 L-A.
 engine/runtime/state_epoch.h	engine/runtime/state_epoch.h	runtime	State epoch slot that tools/state_epoch.py stamps; input of the state identity.	New file (cache-epoch); tests/state_epoch_test.cpp.
 engine/runtime/state_switches.h	engine/runtime/state_switches.h	runtime	Which CRUCIBLE_* switches are part of a state identity, with a reason each.	New file (cache-epoch); tests/state_epoch_test.cpp.
+engine/runtime/state_disk_limits.h	engine/runtime/state_disk_limits.h	runtime	Default SSD spill and state-dir write-budget and thermal guard limits.	New file (opt-in-defaults); tests/state_disk_test.cpp.
 engine/exl3/kernels/sub2_mul1.h	engine/exl3/kernels/sub2_mul1.h	exl3/kernels	Scheduled mul1 products, integer lane pairs and exact dual dots for wave32 decode.	New file; tests/exl3_sub2_test.cpp
 engine/exl3/kernels/lane_window.h	engine/exl3/kernels/lane_window.h	exl3/kernels	Lane geometry and trellis state extraction of DecodeLane, host-visible for tests/lane_window_test.cpp (K7, K8, K3.5).	New file (packs).
 engine/layers/ple_row_codec.h	engine/layers/ple_row_codec.h	layers	N-gram row codec of PleGatherKernel (8-bit n-gram table), host-visible for tests/ple_row_codec_test.cpp.	New file (packs).
@@ -270,6 +272,7 @@ engine/gfx1151/fp16_clamp.h	engine/gfx1151/fp16_clamp.h	gfx1151	IEEE-754 float32
 engine/model/flashnext/ple_stage.h	engine/model/flashnext/ple_stage.h	model/flashnext	Rows of the pinned PLE host stage: a whole prefill launch for every row kind.	New file (prefill-resid); tests/ple_stage_rows_test.cpp.
 engine/runtime/fork_point.h	engine/runtime/fork_point.h	runtime	Fork point pick at a release: the longest slot point below the tail that goes to disk.	New file; tests/fork_point_test.cpp.
 engine/exl3/kernels/codebook.h	engine/exl3/kernels/codebook.h	exl3/kernels	EXL3 codebook tags kCbMul1, kCbMul24 and kCbMul24Int8, the mul24 tile order TilePos and the .mul1 marker check Exl3CodebookOfMarker.	New file.
+engine/layers/qsa_kv_pair.h	engine/layers/qsa_kv_pair.h	layers	Paired QSA cache addresses for decode and prefill.	Host and device.
 engine/layers/qsa_top_plan.h	engine/layers/qsa_top_plan.h	layers	Tiled QsaTop chunk plan and merge candidate count for contexts above 262K (host and device).	New file; tests/qsa_top_long_test.cpp.
 engine/runtime/addon_pipeline.h	engine/runtime/addon_pipeline.h	runtime	First-class runtime addon pipeline interface: canonical AddonSet, SHA-256 tenant isolation, typed hooks, and micro-bucketing (host only).	Architecture 3 Phase 2 foundation; tests/addon_pipeline_test.cpp.
 engine/runtime/addon_pipeline.cc	engine/runtime/addon_pipeline.cc	runtime	First-class runtime addon pipeline implementation compiled as a pure CXX20 host TU (zero HIP dependency).	Architecture 3 Phase 2 foundation; tests/addon_pipeline_test.cpp.
@@ -497,6 +500,7 @@ engine/model/nemochonk/fused_decode.h	engine/model/nemochonk/fused_decode.h	mode
 engine/model/nemochonk/kernels/expert_scales.h	engine/model/nemochonk/kernels/expert_scales.h	model/nemochonk/kernels	Lossless UE8M0 code packing and escape handling.	Tests: tests/nemochonk/test_loader.cc.
 engine/model/nemochonk/kernels/head_screen.h	engine/model/nemochonk/kernels/head_screen.h	model/nemochonk/kernels	Certified candidate bounds and exact rescoring.	Tests: tests/nemochonk/kernel_g64.hip.
 engine/model/nemochonk/kernels/batch_decode.h	engine/model/nemochonk/kernels/batch_decode.h	model/nemochonk/kernels	Grouped expert decode for up to 32 rows.	Tests: tests/nemochonk/kernel_batch_decode.hip.
+engine/model/nemochonk/kernels/routed_grouped_decode.h	engine/model/nemochonk/kernels/routed_grouped_decode.h	model/nemochonk/kernels	Grouped expert decode with per-row route widths and normalization.	Tests: tests/nemochonk/test_routed_grouped_moe.cc and tests/nemochonk/kernel_routed_grouped_moe.hip.
 engine/model/nemochonk/fused_mixture.h	engine/model/nemochonk/fused_mixture.h	model/nemochonk	Fused expert routing, input preparation and mixture RMS normalization.	Tests: tests/nemochonk/test_ops.hip.
 engine/model/nemochonk/gpu_forward.h	engine/model/nemochonk/gpu_forward.h	model/nemochonk	GPU workspace, Huffman/MXFP8/MXFP4 dispatch, argmax, and DSA cache adapter.	Tests: tests/nemochonk/.
 engine/model/nemochonk/linear.h	engine/model/nemochonk/linear.h	model/nemochonk	CPU projection reference and HIP interface.	Tests: tests/nemochonk/.

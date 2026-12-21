@@ -2188,22 +2188,41 @@ void ThermalGuard() {
       fs::create_directories(sata_node);
       fs::create_directories(fake_sysfs / "dev/block");
       fs::create_symlink(sata_node, fake_sysfs / "dev/block" / dev_key);
-      // nvme0 is 74 C above, but fake_sysfs resolves to SATA sda1 -> must return nullopt.
+      // nvme0 is 74 C above, but fake_sysfs resolves to SATA sda1 -> must return nullopt (and gate returns 0 C).
       assert(!ReadNvmeTempCelsius(fake_sysfs, fake_sysfs).has_value());
+      assert(ReadNvmeTempCelsiusForGate(fake_sysfs, fake_sysfs) == std::optional<int>{0});
     }
+  }
+  // NVMe backing device with missing hwmon fails closed (returns nullopt from gate).
+  {
+    const fs::path nvme_sysfs = Root() / "fake-sysfs-nvme-missing";
+    fs::remove_all(nvme_sysfs);
+    struct stat st{};
+    if (::stat(fake_sysfs.c_str(), &st) == 0 && major(st.st_dev) != 0) {
+      const std::string dev_key = std::to_string(major(st.st_dev)) + ":" + std::to_string(minor(st.st_dev));
+      const fs::path nvme_node = nvme_sysfs / "devices/pci0/nvme/nvme0/nvme0n1/nvme0n1p1";
+      fs::create_directories(nvme_node);
+      fs::create_directories(nvme_sysfs / "dev/block");
+      fs::create_symlink(nvme_node, nvme_sysfs / "dev/block" / dev_key);
+      assert(!ReadNvmeTempCelsiusForGate(fake_sysfs, nvme_sysfs).has_value());
+    }
+    fs::remove_all(nvme_sysfs);
   }
   fs::remove_all(fake_sysfs);
 
-  // Runtime guard: >= 73 C skips background spills, keeps reads working, caches polls, resumes < 73 C.
+  // Runtime guard: >= 73 C skips background spills, unreadable sensor fails closed, reads stay unaffected, resumes < 73 C.
   Logs logs;
   std::atomic<int> temp_c = 45;
+  std::atomic<bool> sensor_present = true;
   std::atomic<int> polls = 0;
   auto opts = Options("z", logs, "thermal-guard");
+  assert(opts.thermal_pause_celsius == 0);
   opts.thermal_pause_celsius = 73;
   opts.thermal_poll_seconds = 0.05;
   opts.thermal_log_seconds = 60.0;
   opts.nvme_temp_celsius = [&] {
     ++polls;
+    if (!sensor_present.load()) return std::optional<int>{};
     return std::optional<int>{temp_c.load()};
   };
   Disk disk(opts);
@@ -2262,6 +2281,36 @@ void ThermalGuard() {
   assert(disk.Drain(10.0));
   assert(disk.Entries() == 2);
   assert(disk.Stats().written == 2 && disk.Stats().refused_thermal == 2);
+
+  // Unreadable/missing sensor fails closed when thermal guard is enabled, then resumes when sensor returns.
+  std::this_thread::sleep_for(std::chrono::milliseconds(70));
+  sensor_present = false;
+  const std::vector<int> k4 = {10, 20, 30, 40, 50, 60, 70, 80};
+  const auto s4 = Make(k4, 16384, 4);
+  assert(disk.Spill(k4, policy, false, false, false, s4, *s4).empty());
+  assert(disk.Drain(10.0));
+  assert(disk.Entries() == 2);
+  assert(disk.Stats().written == 2 && disk.Stats().refused_thermal == 3);
+
+  std::this_thread::sleep_for(std::chrono::milliseconds(70));
+  sensor_present = true;
+  temp_c = 50;
+  assert(disk.Spill(k4, policy, false, false, false, s4, *s4).empty());
+  assert(disk.Drain(10.0));
+  assert(disk.Entries() == 3);
+  assert(disk.Stats().written == 3 && disk.Stats().refused_thermal == 3);
+
+  // Reject negative zero in C++ disk limit parsers (L1 parity).
+  for (const char* bad : {"-0", "-1", "+1", "", "unlimited!"}) {
+    bool threw = false;
+    try { (void)ParseDailyWriteGiB(bad); } catch (const std::invalid_argument&) { threw = true; }
+    assert(threw);
+  }
+  for (const char* bad : {"-0", "-1", "+1", ""}) {
+    bool threw = false;
+    try { (void)ParseDiskMaxTemp(bad); } catch (const std::invalid_argument&) { threw = true; }
+    assert(threw);
+  }
 }
 
 int main(int argc, char** argv) {

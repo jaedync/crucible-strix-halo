@@ -360,6 +360,9 @@ class Engine {
         << "|abl_req=" << (abl_request_ ? 1 : 0)
         << "|abl_sha=" << abl_sha << "|lora_sha=" << lm_head_lora_.sha256
         << "|vision=" << (vision ? 1 : 0);
+    // A long union uses 32-key steps, not the old per-row reduction. Never
+    // restore its recurrent state or K/V across that arithmetic change.
+    if (pf_qsa_union_.list && !NumericsExact()) oss << "|qsa_union=long";
     return oss.str();
   }
 
@@ -640,6 +643,13 @@ class Engine {
     if (prof_) Mark("dflash_commit");
     if (standalone) Collect();
   }
+  void DFlashCommitPacked(std::span<const qwen4::DFlashCommitSpan> spans) {
+    const bool standalone = prof_ && marks_.empty();
+    if (standalone) Mark("start");
+    dflash2_->CommitPacked(spans);
+    if (prof_) Mark("dflash_commit");
+    if (standalone) Collect();
+  }
   // On the EXL3 block head the entire diffusion pass, vocabulary projection, rescoring and
   // transition walk need one launch and one readback. Verification remains target-only.
   qwen4::DFlashSelection ReplayDFlash(int slot, qwen4::DFlashStep step, int block_size = qwen4::kDFlashBlock) {
@@ -652,29 +662,36 @@ class Engine {
           dflash2_->ForwardBlock(m_.embed, nullptr, true, slot, params, x_, capture, {}, B);
           LinInKernel<<<(hg.nin + 7) / 8, 256, 0, capture>>>(hg.d_jobs, hg.d_in, hg.nin);
           draft_q_->Score(hg.jobs[0].xh, rows, logits_, draft_blocks_, nullptr, capture);
-          dflash2_->LaunchSelector(x_, logits_, width, width, draft_blocks_, params, capture, -1, rows);
+          dflash2_->LaunchSelector(x_, logits_, width, width, draft_blocks_, params, capture, {}, rows);
         });
     return dflash2_->ReadSelection(stream, rows);
   }
-  std::array<qwen4::DFlashSelection, 2> DFlashPair(int slot, int token, int other, int other_token) {
-    SelectStream(slot);
-    const int other_pos = int(sequences_.at(other)->hist.size());
-    const qwen4::DFlashPartner peer{other, dflash2_->Step(other, other_pos, other_token)};
-    return qwen4::DFlashUnpackPair(DFlashDraft(token, int(Length()), false, peer, qwen4::kDFlashBlock));
+  template <int N>
+  std::array<qwen4::DFlashSelection, N> DFlashPacked(const std::array<int, N>& slots,
+                                                     const std::array<int, N>& tokens) {
+    static_assert(N == 2 || N == 4);
+    SelectStream(slots[0]);
+    std::array<qwen4::DFlashPartner, N - 1> peers;
+    for (int i = 1; i < N; ++i) {
+      const int pos = int(sequences_.at(slots[i])->hist.size());
+      peers[i - 1] = {slots[i], dflash2_->Step(slots[i], pos, tokens[i])};
+    }
+    return qwen4::DFlashUnpack<N>(DFlashDraft(tokens[0], int(Length()), false, peers));
   }
-  qwen4::DFlashSelection DFlashDraft(int anchor_tok, int cur_pos, bool full_head, qwen4::DFlashPartner peer = {},
+  qwen4::DFlashSelection DFlashDraft(int anchor_tok, int cur_pos, bool full_head,
+                                     std::span<const qwen4::DFlashPartner> peers = {},
                                      int block_size = qwen4::kDFlashBlock) {
     const int slot = ActiveStream();
-    const int B = peer.slot >= 0 ? qwen4::kDFlashBlock
+    const int B = !peers.empty() ? qwen4::kDFlashBlock
                                  : std::clamp(block_size, qwen4::kDFlashBlock, qwen4::kDFlashMaxBlock);
     const int proposals = B - 1;
     const auto step = dflash2_->Step(slot, cur_pos, anchor_tok);
     head_screen_ws_.active = false;
-    if (peer.slot < 0 && !prof_ && !full_head && draft_blocks_ && draft_q_ && !m_.head.IsBf16())
+    if (peers.empty() && !prof_ && !full_head && draft_blocks_ && draft_q_ && !m_.head.IsBf16())
       return ReplayDFlash(slot, step, B);
     profile_scope_ = "dflash2:";
     Mark("start");
-    dflash2_->ForwardBlock(m_.embed, nullptr, true, slot, step, x_, nullptr, peer, B);
+    dflash2_->ForwardBlock(m_.embed, nullptr, true, slot, step, x_, nullptr, peers, B);
     Mark("dflash_body");
     const bool block_head = draft_blocks_ && !full_head;
     const bool bf16_q_head = m_.head.IsBf16() && block_head && bf16_draft_q_;
@@ -711,8 +728,7 @@ class Engine {
                                       proposals, 0);
     }
     Mark("dflash_head");
-    dflash2_->LaunchSelector(x_, logits_, stride, V, b_ids, step, nullptr, peer.slot < 0 ? -1 : peer.step.anchor,
-                             proposals);
+    dflash2_->LaunchSelector(x_, logits_, stride, V, b_ids, step, nullptr, peers, proposals);
     auto out = dflash2_->ReadSelection(nullptr, proposals);
     Mark("dflash_select");
     Collect();
@@ -1538,6 +1554,7 @@ class Engine {
   // x4-tail: rows that the prompt's last partial chunk may add to a launch; 0 without
   // "+T" in CRUCIBLE_PF_LAUNCH_ROWS.
   int PrefillJoinRows() const { return pf_join_rows_; }
+  void SetExactResume(bool on) { pf_exact_resume_ = on; }
   // x4-tail: the next Prefill call sets the retained ledger of the plan without joins and copies the slot's state at
   // the cut (section 5). Only an engine with join rows takes a spec, and only one per call.
   void SetPrefillJoin(crucible::PrefillJoinSpec spec) {
@@ -4309,6 +4326,7 @@ class Engine {
   // CRUCIBLE_PF_EXACT_SPLIT: keep the low halves of the HC dots and QSA
   // operands and fp32 pd (the bitwise pre-numerics path).
   bool pf_split_ = false;
+  bool pf_exact_resume_ = false;
   prefill::QsaUnion pf_qsa_union_{};
   float* pf_qsa_select_ = nullptr;
   float* pf_prompt_stacks_ = nullptr;

@@ -668,7 +668,7 @@ class BatchConversationCache {
   static constexpr uint64_t kIdleRounds = 16;
   // A resume point that no request used for this long (wall clock) is idle too (a review: with probation, the
   // session clock stops while only one-time requests run, so an abandoned session could stay protected for ever).
-  static constexpr double kDefaultIdleSeconds = 1800;
+  static constexpr double kDefaultIdleSeconds = 0;
   BatchCacheStatus Status() const { return {cache_.Entries(), cache_.Bytes(), cache_.Evictions(), attempts_, last_, {}, {}}; }
   // Test only: how many entries the current plan protects (L1: 0 outside Admit) and how many the last plan did
   // Both change neither an entry nor an order.
@@ -1102,7 +1102,7 @@ class BatchConversationCache {
     std::map<const Item*, bool> live;
     std::set<const Item*> idle, stale;
     for (size_t i = 0; i < heads.size(); ++i) {
-      if (now - heads[i]->active_at > idle_seconds_) stale.insert(heads[i]);
+      if (idle_seconds_ > 0 && now - heads[i]->active_at > idle_seconds_) stale.insert(heads[i]);
       if (clock_ - heads[i]->active > kIdleRounds * live_ || stale.contains(heads[i])) idle.insert(heads[i]);
       live[heads[i]] = i < protect && !idle.contains(heads[i]);
     }
@@ -1146,7 +1146,7 @@ class BatchConversationCache {
         // A session with a resume point has the cache's own clocks; a state on probation has none yet, so the idle
         // time (wall clock) bounds its protection.
         const Item* head = owner.at(item) ? owner.at(item) : headset.contains(item) ? item : nullptr;
-        if (head ? idle.contains(head) || stale.contains(head) : now - item->active_at > idle_seconds_) continue;
+        if (head ? idle.contains(head) || stale.contains(head) : idle_seconds_ > 0 && now - item->active_at > idle_seconds_) continue;
         const bool deepest = std::none_of(items.begin(), items.end(), [&](const Item* other) {
           return other->ids.size() > item->ids.size() && Extends(*other, *item);
         });

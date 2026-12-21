@@ -171,12 +171,69 @@ void panel_index_test(hipStream_t stream, int n, int rows, bool bench) {
   }
 }
 
+// The control uses flat physical IDs, so it has the same split arithmetic
+// without page lookups. Include a draft crossing at the last slot of a page.
+template <bool Draft>
+void paged_mqa_test(hipStream_t stream) {
+  using Row = std::conditional_t<Draft, nk::DsaDraftRow, nk::DsaKvRow>;
+  constexpr int pages = 4097, k = nk::kDsaTopK;
+  std::mt19937 rng(913);
+  std::vector<int32_t> map(pages);
+  std::iota(map.begin(), map.end(), 0);
+  std::shuffle(map.begin(), map.end(), rng);
+  std::vector<Row> rows(pages * 64);
+  for (auto& row : rows) {
+    if constexpr (Draft) {
+      row.kv[0][0] = nk::format::Bfloat(float(rng() % 16));
+      row.kv[1][255] = nk::format::Bfloat(float(rng() % 128));
+    } else {
+      row.k[0] = rng() % 64;
+      row.v[255] = rng() % 127;
+      row.scale[0] = row.scale[3] = 1.f;
+    }
+  }
+  Buffer<Row> kv(rows);
+  std::vector<void*> segments(nk::kDsaSegmentTableSlots);
+  for (int p = 0; p < pages; p += 1024) segments[p >> 10] = kv.data + 64 * p;
+  Buffer<void*> segs(segments);
+  Buffer<int32_t> pt(map);
+  Buffer<float> q(std::vector<float>(4096, 1.f)), out(4096);
+  Buffer<uint8_t> workspace(nk::dsa_workspace_bytes(1, 64));
+  for (int n : {32767, 32768, 32769, 65551, 122880, 262144}) {
+    std::vector<int> logical(k), physical(k);
+    for (int i = 0; i < k; ++i) {
+      const int id = i == 0 ? 63 : i == 1 ? 64 : i == k - 1 ? n - 1 : int(rng() % n);
+      logical[i] = id;
+      const int sp = id + int(Draft);
+      physical[i] = map[sp >> 6] * 64 + (sp & 63);
+    }
+    Buffer<int> ids(logical), flat(physical);
+    const auto run = [&]<bool Prefill>(nk::DsaBatch batch, const Row* cache, const int* list, int splits) {
+      HIP_DSA((nk::launch_dsa_mqa<Prefill>(q.data, cache, list, out.data, nullptr, batch, k, splits,
+                                            workspace.data, workspace.bytes(), stream)));
+      return out.read(stream);
+    };
+    for (int splits : {1, 2, 7, 64}) {
+      const nk::DsaBatch control{1, pages * 64, pages * 64 - 1};
+      const nk::DsaBatch paged{1, n, n - 1, pt.data, segs.data};
+      const auto ref = run.template operator()<false>(control, kv.data, flat.data, splits);
+      const auto got = run.template operator()<false>(paged, nullptr, ids.data, splits);
+      check(!std::memcmp(ref.data(), got.data(), out.bytes()), "segmented MQA bit parity");
+      if constexpr (!Draft) {
+        const auto a = run.template operator()<true>(control, kv.data, flat.data, splits);
+        const auto b = run.template operator()<true>(paged, nullptr, ids.data, splits);
+        check(!std::memcmp(a.data(), b.data(), out.bytes()), "segmented prefill MQA bit parity");
+      }
+    }
+  }
+}
+
 // Verify windowed panel scoring for context > kPanelLimit against the scalar
 // fallback bit-for-bit across flat, permuted-page, and multi-segment layouts.
 void panel_window_test(hipStream_t stream) {
-  constexpr int n = 65551;  // > kPanelLimit (32768) and crosses kDsaSegShift (65536) boundary.
+  constexpr int n = 262144;  // Both retained windows and a streamed tail.
   constexpr int rows = 37;  // Non-multiple of 4 and 8.
-  constexpr int pages_total = (n + 63) / 64;  // 1025 pages -> 2 segments.
+  constexpr int pages_total = (n + 63) / 64;
   std::vector<nk::DsaIndexPage> pages(pages_total + 16);  // +16 pages for overflow segment 256.
   std::vector<nk::DsaIndexQuery> query(rows);
   std::mt19937 rng(789);
@@ -215,8 +272,7 @@ void panel_window_test(hipStream_t stream) {
   Buffer<nk::DsaIndexQuery> dq(query);
   Buffer<nk::DsaIndexPage> dp(pages);
   std::vector<nk::DsaIndexPage*> h_segs(nk::kDsaSegmentTableSlots, nullptr);
-  h_segs[0] = dp.data;
-  h_segs[1] = dp.data + 1024;
+  for (int i = 0; i < pages_total; i += 1024) h_segs[i >> 10] = dp.data + i;
   h_segs[256] = dp.data + pages_total;
   Buffer<nk::DsaIndexPage*> d_segs(h_segs);
 
@@ -232,6 +288,7 @@ void panel_window_test(hipStream_t stream) {
 
   const size_t win_panels = nk::dsa_panel_scratch_panels(n, rows, nk::dsa_detail::kPanelWindow);
   Buffer<nk::dsa_detail::IndexPanel> panels(win_panels);
+  Buffer<nk::dsa_detail::IndexPanel> retained(nk::dsa_detail::kRetainedKeys / 16);
   Buffer<float> scores(size_t(n) * rows);
   Buffer<int> ids_ref(size_t(rows) * nk::kDsaTopK), ids_got(size_t(rows) * nk::kDsaTopK);
 
@@ -251,6 +308,8 @@ void panel_window_test(hipStream_t stream) {
   // mode 0 = contiguous flat, 1 = permuted flat page_ids, 2 = multi-segment idx_segs + overflow.
   for (const auto& tc : {Case{34817, 19, 32000, nk::dsa_detail::kPanelWindow, 0},
                          Case{34817, 19, 32000, 128, 1},
+                         Case{65551, rows, 65551 - rows, nk::dsa_detail::kPanelWindow, 2},
+                         Case{122880, 19, 122861, nk::dsa_detail::kPanelWindow, 2},
                          Case{n, rows, n - rows, nk::dsa_detail::kPanelWindow, 2},
                          Case{n, 1, -1, nk::dsa_detail::kPanelWindow, 2}}) {
     const nk::DsaBatch batch{tc.q, tc.ctx, tc.first,
@@ -272,6 +331,17 @@ void panel_window_test(hipStream_t stream) {
     check(!std::memcmp(actual.data(), control.data(), bytes), "windowed WMMA index bit parity");
     check(std::equal(ref_ids.begin(), ref_ids.begin() + size_t(tc.q) * nk::kDsaTopK, got_ids.begin()),
           "windowed WMMA top-k ID parity");
+    if (tc.q <= 8) continue;
+    HIP_DSA(hipMemsetAsync(scores.data, 0xaa, bytes, stream));
+    for (int r : {0, 8}) {
+      auto sub = batch;
+      sub.first += r;
+      sub.queries = r ? tc.q - r : 8;
+      HIP_DSA(hipMemsetAsync(panels.data, 0x55, panels.bytes(), stream));
+      HIP_DSA(nk::launch_dsa_panel_scores(dq.data + r, pg_arg, scores.data + r * tc.ctx,
+                                          sub, panels.data, !r, stream, tc.win, retained.data));
+    }
+    check(!std::memcmp(scores.read(stream).data(), control.data(), bytes), "retained keys and scales");
   }
 }
 
@@ -622,12 +692,14 @@ int main(int argc, char** argv) {
   HIP_DSA(nk::launch_dsa_index_scores(nullptr, nullptr, nullptr, {0, 0, -1}, stream));
   check(nk::launch_dsa_select(nullptr, nullptr, {1, 2, 0}, 2049, stream) == hipErrorInvalidValue,
         "oversize top-k");
-  for (int n : {0, 1, 2048, 2057, 65541}) select_test(n, 2048, stream);
+  for (int n : {0, 1, 2048, 2057, 32767, 32768, 32769, 65541, 65551, 122880, 262144}) select_test(n, 2048, stream);
   select_test(479, 1, stream);
   index_test(stream);
   panel_index_test(stream, 2115, 19, false);
   panel_index_test(stream, 16384, 256, bench);
   panel_window_test(stream);
+  paged_mqa_test<false>(stream);
+  paged_mqa_test<true>(stream);
   for (int stride : {16, 1}) {
     index_cutoff_test(stream, stride, 1, 0x1p-13f);
     index_cutoff_test(stream, stride, 448, 0x1p-9f);  // Largest and smallest nonzero E4M3FN values.

@@ -18,6 +18,7 @@
 
 #include "../runtime/constraint.h"
 #include "../runtime/tenant.h"
+#include "../runtime/state_disk_limits.h"
 #include "../runtime/sampling.h"
 #include "../serve/logprobs.h"
 #include "crucible_c_api.h"
@@ -71,7 +72,7 @@ struct SessionConfig {
   bool fit = false;
   int host_reserve_mib = 8192;
   bool cache_probation = true;
-  int cache_idle_minutes = 30;
+  int cache_idle_minutes = 0;
   bool slot_resume = true;
   bool slot_checkpoints = false;
   std::vector<int> slot_contexts;  // Empty for sessions with caller-selected per-request capacities.
@@ -84,7 +85,8 @@ struct SessionConfig {
   bool kv_pool_enabled = true;
   std::string state_dir;           // Optional async SSD spill directory (--state-dir).
   int state_disk_gib = 64;         // Max SSD spill disk usage in GiB.
-  int state_disk_write_gib_per_day = 300;  // Daily SSD wear cap in GiB/day.
+  int state_disk_write_gib_per_day = 300;  // 0 reads only, -1 removes the daily cap.
+  int state_disk_max_temp_c = 0;
   int state_disk_write_delay_ms = 0;       // Optional per-page SSD write delay in ms.
 };
 
@@ -211,6 +213,15 @@ class ServeEnded : public Failure {
  private:
   int exit_status_;
 };
+
+// Plugin callers expect ServeEnded for invalid CLI arguments, not a C++ logic error.
+inline int ParseServeDiskLimit(int (*parse)(std::string_view), std::string_view value) {
+  try {
+    return parse(value);
+  } catch (const std::invalid_argument& e) {
+    throw ServeEnded(CRUCIBLE_E_INVALID_ARGUMENT, 2, e.what());
+  }
+}
 
 inline double ParseKvIdleShrinkSeconds(std::string_view value) {
   double seconds = 0;

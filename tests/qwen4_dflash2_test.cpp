@@ -259,7 +259,7 @@ void TestServeDFlashSettings() {
 
   bool threw_replay = false;
   try {
-    std::vector<std::string_view> bad2{"--dflash", "/tmp/dflash2", "--session-replay", "1"};
+    std::vector<std::string_view> bad2{"--dflash", "/tmp/dflash2", "--session-replay", "1", "--conversation-cache-mib", "0"};
     (void)ParseServeSettings(bad2);
   } catch (const std::runtime_error&) { threw_replay = true; }
   assert(threw_replay);
@@ -313,19 +313,73 @@ static void TestDraftGraphEviction() {
   }
 }
 
+void TestCommitRuns() {
+  std::mt19937 rng(9601);
+  for (int trial = 0; trial < 4096; ++trial) {
+    std::vector<DFlashCommitSpan> spans;
+    for (int row = 0, slot = 0; row < 32 && slot < 16; ++slot) {
+      const int n = std::min(32 - row, 1 + int(rng() % 8));
+      spans.push_back({slot, 2000 + slot, row, 1 + int(rng() % n)});
+      row += n;
+    }
+    size_t next = 0;
+    ForDFlashCommitRuns(spans, [&](auto run, int n) {
+      assert(n >= 1 && n <= 8);
+      int row = run.front().first;
+      for (const auto& span : run) {
+        assert(&span == &spans.at(next++));
+        assert(span.first == row);
+        row += span.count;
+      }
+      assert(row == run.front().first + n);
+    });
+    assert(next == spans.size());
+  }
+  std::vector<DFlashCommitSpan> full;
+  for (int i = 0; i < 8; ++i) full.push_back({i, 3182, 2 * i, 2});
+  int calls = 0;
+  ForDFlashCommitRuns(full, [&](auto run, int rows) { ++calls; assert(run.size() == 4 && rows == 8); });
+  assert(calls == 2);
+}
+
 int main() {
+  TestCommitRuns();
   TestDraftGraphEviction();
   TestDraftWindows();
   // A pair shares the row-parallel projections. The unused anchor row must not escape
   // into either chain, even if the first request stops at a missing candidate.
   DFlashSelection packed{{8, -1, -1, 999, 3, 4, 5}, {8, 7, 6, 5, 4, 3, 2}};
-  const auto pair = DFlashUnpackPair(packed);
+  const auto pair = DFlashUnpack<2>(packed);
   assert(pair[0].tokens[0] == 8 && pair[0].tokens[1] == -1);
   assert(pair[1].tokens[0] == 3 && pair[1].tokens[2] == 5);
   assert(pair[1].margins[0] == 4 && pair[1].margins[2] == 2);
   for (const auto& chain : pair) assert(chain.tokens[kDFlashHalf - 1] == -1);
-  assert(DFlashHasPrevious(4, false) && !DFlashHasPrevious(4, true));
-  assert(!DFlashHasPrevious(0, true) && DFlashHasPrevious(5, true));
+  assert(DFlashHasPrevious(4, 16) && !DFlashHasPrevious(4, 4));
+  assert(!DFlashHasPrevious(0, 4) && DFlashHasPrevious(5, 4));
+  const auto four = DFlashUnpack<4>(packed);
+  for (int i = 0; i < 4; ++i) {
+    assert(four[i].tokens[0] == packed.tokens[2 * i]);
+    assert(four[i].margins[0] == packed.margins[2 * i]);
+    assert(four[i].tokens[1] == -1);
+  }
+  for (int width : {2, 4, 16}) {
+    for (int row = 0; row < (width == 16 ? 16 : 8); ++row)
+      assert(DFlashHasPrevious(row, width) == (row % width != 0));
+  }
+  for (int mask = 0; mask < 256; ++mask) {
+    std::vector<int> caps;
+    for (int i = 0; i < 8; ++i) caps.push_back(mask & (1 << i) ? 1 : 3);
+    int blocks = 0;
+    for (size_t i = 0; i < caps.size(); ++blocks) {
+      const int n = DFlashGroupSize(std::span(caps).subspan(i));
+      assert(n == 2 || n == 4);
+      assert(i + n <= caps.size());
+      for (int j = 0; j < n; ++j) assert(caps[i + j] < kDFlashBlock / n);
+      i += n;
+    }
+    if (mask == 255) assert(blocks == 2);
+    if (!mask) assert(blocks == 4);
+  }
   // 1. Target layer tap mapping
   assert(DFlashAuxSlot(19) == 0);
   assert(DFlashAuxSlot(23) == 1);

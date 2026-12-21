@@ -214,7 +214,7 @@ inline constexpr size_t kQsaSelectBlockSteps[] = {512, 8192, 32768, 65536};
 // A cut inside a part runs the part's QSA and GDN calls as two pieces; that keeps the bits of the whole part when
 // both pieces start on the 4-row QSA tile grid, have more than 8 rows, pick the top-k kernels of the whole part, and
 // run the same QSA flash kernel.
-inline bool PrefillPreCutValid(size_t start, int rows, int cut) {
+inline bool PrefillPreCutValid(size_t start, int rows, int cut, bool exact = false) {
   if (cut < 16 || cut >= rows || cut % kQsaUnionTileRows || start % kQsaUnionTileRows) return false;
   const int part = cut / kPrefillLaunchCoreRows * kPrefillLaunchCoreRows;
   if (cut == part) return true;
@@ -222,13 +222,8 @@ inline bool PrefillPreCutValid(size_t start, int rows, int cut) {
   if (cut - part <= kPrefillJoinSmallRows || end - cut <= kPrefillJoinSmallRows) return false;
   for (const size_t blocks : kQsaSelectBlockSteps)
     if ((start + size_t(cut)) / 4 <= blocks && (start + size_t(end)) / 4 > blocks) return false;
-  // The flash kernel is the union one while the part fits the union LDS budget, else the per-row one, which is
-  // another arithmetic. The choice depends on the part's end only, so the first piece can land below the budget while
-  // the whole part lands above it: then the piece would run the union flash and the cold run the per-row flash. Piece 2
-  // ends at the part end, so it always agrees with the cold run.
-  if (prefill::QsaUnionFits(int(start) + part, cut - part) && !prefill::QsaUnionFits(int(start) + part, end - part))
-    return false;
-  return true;
+  // Only exact numerics changes the reduction when the bitmap stops fitting.
+  return !exact || prefill::QsaUnionUseBitmap(int(start) + cut) == prefill::QsaUnionUseBitmap(int(start) + end);
 }
 
 // the GDN and QSA calls of a launch: its core parts from the launch start, and the part that holds
@@ -255,11 +250,11 @@ inline std::vector<PrefillPiece> PrefillPieces(int rows, int cut) {
 // with copies; no cut, no copies.
 // Each copy names a distinct span of `spans` (the sequence's state spans) with its size, and has a target.
 inline bool PrefillJoinValid(const PrefillJoinSpec& spec, int rows, int grid,
-                             const std::vector<std::pair<const void*, size_t>>& spans) {
+                             const std::vector<std::pair<const void*, size_t>>& spans, bool exact = false) {
   if (grid <= 0 || rows <= 0 || spec.ledger < 0 || spec.ledger >= rows || spec.ledger % grid) return false;
   if (!spec.cut) return spec.copies.empty();
   if (spec.cut < 16 || spec.cut >= rows || spec.copies.empty()) return false;
-  if (spec.pre ? !PrefillPreCutValid(spec.start, rows, spec.cut) : spec.cut % kPrefillLaunchCoreRows != 0) return false;
+  if (spec.pre ? !PrefillPreCutValid(spec.start, rows, spec.cut, exact) : spec.cut % kPrefillLaunchCoreRows != 0) return false;
   for (size_t i = 0; i < spec.copies.size(); ++i) {
     const auto& copy = spec.copies[i];
     if (!copy.target || !copy.source) return false;
