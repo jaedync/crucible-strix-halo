@@ -2,6 +2,7 @@
 // Link the same backend as the plugin. Lookup is a batch-v1 option, so the
 // public session C ABI cannot request it and copy full logits in one test.
 #include "../../engine/ffi/backend.h"
+#include "../../engine/runtime/draft_policy.h"
 #include "../../engine/runtime/sha256.h"
 #include <algorithm>
 #include <array>
@@ -33,6 +34,37 @@ constexpr int prompt[]={
 void Check(bool ok,const char* message) {
   if (!ok) throw std::runtime_error(message);
 }
+#ifdef NEMO_LOOKUP_HOST_TEST
+// Replay edits against the linear reference, including a gap older than the default ring.
+void CheckHostLookup() {
+  using crucible::LookupIndex;
+  for (int minimum : {1,4,5,8,32}) {
+    std::vector<int> history(std::begin(prompt),std::end(prompt));
+    history.resize(33000,0);
+    LookupIndex index(minimum,history.size()+std::size(prompt),LookupIndex::Mode::PrimaryOnly);
+    index.Append(history);
+    const auto single=LookupIndex::ExpectedMemoryBytes(minimum,index.WindowCapacity(),LookupIndex::Mode::PrimaryOnly);
+    Check(index.MemoryBytes()==single && single==LookupIndex::ExpectedMemoryBytes(4,index.WindowCapacity()),
+          "fixed lookup allocated a short-anchor table");
+    int hits=0,misses=0;
+    for (int token:prompt) {
+      if (token==1834) token=42;
+      history.push_back(token);
+      index.Append({&token,1});
+      const auto proposal=index.Draft(7);
+      Check(proposal==crucible::LookupDraft(history,7,minimum),"edit differs from linear lookup");
+      if (proposal.empty()) ++misses; else ++hits;
+    }
+    Check(hits && misses,"edit must cover both hits and misses");
+  }
+}
+}  // namespace
+
+int main() {
+  CheckHostLookup();
+  std::puts("PASS: Nano host lookup edit replay");
+}
+#else
 struct Transcript {
   std::vector<int> ids;
   std::vector<std::array<uint8_t,32>> hashes;
@@ -156,3 +188,4 @@ int main(int argc,char** argv) {
     return 1;
   }
 }
+#endif

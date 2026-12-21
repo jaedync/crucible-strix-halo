@@ -1043,6 +1043,14 @@ foreach(unit IN ITEMS loader ops session plugin linear gdp dsa serve ablation ro
   endif()
 endforeach()
 
+add_executable(nemochonk_lookup_test tests/nemochonk/test_lookup.cc)
+target_compile_definitions(nemochonk_lookup_test PRIVATE NEMO_LOOKUP_HOST_TEST)
+add_test(NAME nemochonk_lookup_test COMMAND nemochonk_lookup_test)
+
+add_test(NAME nemochonk_lookup_stats_test COMMAND nemochonk_session_test --lookup-stats)
+set_tests_properties(nemochonk_lookup_stats_test PROPERTIES ENVIRONMENT "CRUCIBLE_SPEC_STATS=1"
+  PASS_REGULAR_EXPRESSION "lookup_probes=1 lookup_steps=1 lookup_proposed=5 lookup_accepted=5")
+
 add_executable(nemochonk_parity_test tests/nemochonk/parity.cc)
 target_compile_options(nemochonk_parity_test PRIVATE -O1)
 add_test(NAME nemochonk_parity_test COMMAND "${Python3_EXECUTABLE}"
