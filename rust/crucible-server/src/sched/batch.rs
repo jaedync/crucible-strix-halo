@@ -302,6 +302,7 @@ pub struct Batch {
     pub prefill_cursor: Option<i64>,
     pub prefill_copied: i64,
     pub last_step: f64,
+    last_prefill_id: Option<u64>,
     nano_burst: Option<(f64, u8)>,
     pub pack_enter: usize,
     pub packed: bool,
@@ -383,6 +384,7 @@ impl Batch {
             prefill_cursor: None,
             prefill_copied: 0,
             last_step: f64::NEG_INFINITY,
+            last_prefill_id: None,
             nano_burst: None,
             pack_enter: PACK_ENTER,
             packed: false,
@@ -1073,6 +1075,9 @@ impl Batch {
                     // and move this lease into `self.paused` for transparent FIFO resume with zero lost tokens.
                     let entry =
                         self.active.shift_remove(&id).ok_or_else(|| key_error("batch_backend.py: active.pop"))?;
+                    if self.last_prefill_id == Some(id) {
+                        self.last_prefill_id = None;
+                    }
                     self.slot_lru.release_if_busy(id, SlotFinishReason::Cancelled, mono);
                     self.free_contexts.push(entry.slot_context);
                     self.kv_pool_blocked = true;
@@ -1216,22 +1221,64 @@ impl Batch {
     }
 
     fn credit_pending_prefills(&mut self, op: &str, selected: &[u64], elapsed: f64, now: f64, rejected: bool) {
-        let is_prefill = op == "prefill" || op == "prefill_batch";
-        // Successful opens run synchronous KV/state restore for another request, so they do not credit waiting peers.
-        let exclusive = is_prefill || (op == "open" && !rejected);
         let credit = if elapsed.is_finite() && elapsed > 0.0 { elapsed } else { 0.0 };
-        for (id, entry) in self.active.iter_mut() {
-            if entry.ready || entry.job.is_cancelled() {
-                continue;
+        match op {
+            "prefill" | "prefill_batch" => {
+                if !rejected {
+                    for &id in selected {
+                        if let Some(entry) = self.active.get_mut(&id) {
+                            if !entry.ready && !entry.job.is_cancelled() {
+                                entry.prefill_credit_s += credit;
+                                entry.last_prefill_at = Some(now);
+                                entry.credit_since_prefill_s = 0.0;
+                            }
+                        }
+                    }
+                }
+                self.last_prefill_id = if op == "prefill" && !rejected && selected.len() == 1 {
+                    let id = selected[0];
+                    self.active.get(&id).is_some_and(|e| !e.ready && !e.job.is_cancelled()).then_some(id)
+                } else {
+                    None
+                };
             }
-            if is_prefill && selected.contains(id) {
-                entry.prefill_credit_s += credit;
-                entry.last_prefill_at = Some(now);
-                entry.credit_since_prefill_s = 0.0;
-            } else if !exclusive || selected.contains(id) {
-                entry.prefill_credit_s += credit;
-                if entry.last_prefill_at.is_some() {
-                    entry.credit_since_prefill_s += credit;
+            "open" => {
+                // Opens (accepted KV restores or rejected validations) never credit waiting peers.
+                if !rejected {
+                    for &id in selected {
+                        if let Some(entry) = self.active.get_mut(&id) {
+                            if !entry.ready && !entry.job.is_cancelled() {
+                                entry.prefill_credit_s += credit;
+                                if entry.last_prefill_at.is_some() {
+                                    entry.credit_since_prefill_s += credit;
+                                }
+                            }
+                        }
+                    }
+                }
+                if self.last_prefill_id.is_some_and(|owner| !selected.contains(&owner)) {
+                    self.last_prefill_id = None;
+                }
+            }
+            _ => {
+                // Non-prefill ops (decode steps, close) credit only the actively progressing prefill
+                // owner so slow decode steps never push a progressing prompt overdue and never amplify
+                // starvation for prompts stalled behind short follow-ups.
+                if let Some(owner) = self.last_prefill_id {
+                    if op == "close" && selected.contains(&owner) {
+                        self.last_prefill_id = None;
+                    } else if let Some(entry) = self.active.get_mut(&owner) {
+                        if !entry.ready && !entry.job.is_cancelled() {
+                            entry.prefill_credit_s += credit;
+                            if entry.last_prefill_at.is_some() {
+                                entry.credit_since_prefill_s += credit;
+                            }
+                        } else {
+                            self.last_prefill_id = None;
+                        }
+                    } else {
+                        self.last_prefill_id = None;
+                    }
                 }
             }
         }
@@ -1607,6 +1654,9 @@ impl Batch {
     /// server/batch_backend.py: _release
     pub fn release(&mut self, id: u64) -> SchedResult<()> {
         let entry = self.active.shift_remove(&id).ok_or_else(|| key_error("batch_backend.py: _release"))?;
+        if self.last_prefill_id == Some(id) {
+            self.last_prefill_id = None;
+        }
         self.slot_lru.release_if_busy(id, SlotFinishReason::Stop, self.mono());
         self.forget_job(&entry.job);
         self.free_contexts.push(entry.slot_context);
@@ -2345,6 +2395,9 @@ impl Batch {
                     // reservation. Only the worker can reopen the job or touch a slot.
                     self.command(crate::dict! {"op" => "close", "request_id" => id_value(id)}, None)?;
                     self.active.shift_remove(&id);
+                    if self.last_prefill_id == Some(id) {
+                        self.last_prefill_id = None;
+                    }
                     self.slot_lru.release_if_busy(id, SlotFinishReason::Cancelled, self.mono());
                     self.free_contexts.push(slot_context);
                     self.waiting.push_front(job.clone());
