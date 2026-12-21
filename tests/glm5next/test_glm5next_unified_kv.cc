@@ -17,6 +17,7 @@
 #include <fstream>
 #include <map>
 #include <memory>
+#include <random>
 #include <string>
 #include <unistd.h>
 #include <vector>
@@ -1570,8 +1571,91 @@ static void TestFullPoolReload() {
   fs::remove_all(dir);
 }
 
+static void TestPageTableSync() {
+  constexpr int capacity = 4098, pages_per_segment = 512;
+  const int32_t overflow = Glm5NextOverflowGpuPageId(3);
+  std::vector<int32_t> host(capacity, overflow), device = host, pages;
+  const auto* fixed = device.data();
+  Glm5NextPageSync sync;
+  auto bind = [&](bool force_full = false) {
+    std::vector<int32_t> expected(capacity, overflow);
+    for (size_t i = 0; i < std::min(pages.size(), expected.size()); ++i)
+      expected[i] = EncodeGlm5NextGpuPageId(pages[i], pages_per_segment);
+    size_t begin = 0, end = capacity;
+    if (!force_full) {
+      while (begin < end && device[begin] == expected[begin]) ++begin;
+      while (end > begin && device[end - 1] == expected[end - 1]) --end;
+    }
+    int copies = 0;
+    sync.Bind(host, pages, pages_per_segment, overflow, [&](size_t offset, size_t count) {
+      ++copies;
+      CHECK(offset == begin && count == end - begin);
+      std::copy_n(host.data() + offset, count, device.data() + offset);
+    });
+    CHECK(copies == int(begin != end));
+    CHECK(device == expected && host == expected && fixed == device.data());
+  };
+  bind();
+  pages = {0, 511, 512, 2049};
+  bind();
+  bind();
+  pages[1] = 3073;  // Same-length tail sharing can change a single physical page.
+  bind();
+  pages.push_back(9);
+  bind();
+  pages.resize(2);
+  bind();
+  pages.clear();
+  bind();
+  bind();
+  pages = {1, 2, 3};
+  try {
+    sync.Bind(host, pages, pages_per_segment, overflow, [](size_t, size_t) { throw std::runtime_error("copy"); });
+    CHECK(false);
+  } catch (const std::runtime_error&) {
+    bind(true);
+  }
+  std::mt19937 gen(579);
+  for (int i = 0; i < 500; ++i) {
+    switch (gen() % 5) {
+      case 0: pages.resize(gen() % (capacity + 8), 0); break;
+      case 1: pages.push_back(gen() % 8192); break;
+      case 2: if (!pages.empty()) pages[gen() % pages.size()] = gen() % 8192; break;
+      case 3: std::reverse(pages.begin(), pages.end()); break;
+    }
+    bind();
+  }
+}
+
+static void TestPairedKvRows() {
+  constexpr int rank = 8, pages_per_segment = 512, segment_rows = 64 * pages_per_segment;
+  std::vector<uint8_t> fp8(9 * segment_rows * rank);
+  std::vector<float> scales(9 * segment_rows);
+  uint8_t* codes[9];
+  float* factors[9];
+  for (int s = 0; s < 9; ++s) {
+    codes[s] = fp8.data() + s * segment_rows * rank;
+    factors[s] = scales.data() + s * segment_rows;
+  }
+  std::vector<int32_t> ids(4097);
+  auto page = [](int i) { return (i * 1759 + 511) % 4608; };
+  for (int i = 0; i < 4097; ++i) ids[i] = EncodeGlm5NextGpuPageId(page(i), pages_per_segment);
+  for (int shift : {0, 1}) {
+    for (int t = 0; t < 262144; ++t) {
+      const int shifted = t + shift;
+      const int row = page(shifted / 64) * 64 + shifted % 64;
+      const auto paged = Glm5NextResolveKvRow(fp8.data(), scales.data(), codes, factors, ids.data(), shift, t, rank);
+      CHECK(paged.fp8 == fp8.data() + rank * row && paged.scale == scales.data() + row);
+      const auto flat = Glm5NextResolveKvRow(fp8.data(), scales.data(), nullptr, nullptr, nullptr, shift, t, rank);
+      CHECK(flat.fp8 == fp8.data() + rank * t && flat.scale == scales.data() + t);
+    }
+  }
+}
+
 int main() {
   TestFullPoolReload();
+  TestPageTableSync();
+  TestPairedKvRows();
   TestCheckpointBackpressure();
   TestSpillRestart();
   TestExactFlashByteMath();

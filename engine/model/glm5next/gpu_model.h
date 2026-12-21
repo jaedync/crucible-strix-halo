@@ -1206,24 +1206,14 @@ inline SparsePrefillBuffers SparseBuffers(const Glm5NextGeometry& g, Glm5NextDev
                                          int rows, int keys, bool fast_flash) {
   // The persistent pool and the Rust fit estimate use the unpadded context capacity.
   // Only change the pitch of temporary scores, never the logical number of keys.
-  const size_t pitch = DsaScorePitch(CeilDiv(size_t(keys), size_t(g.index_kpool)));
-  const size_t stride64 = std::min(pitch, ws.dsa_score_stride);
-  const SparsePrefillBuffers standard{kGlm5NextDsaScoreBatch, stride64, ws.dsa_sel_stride,
-                                      ws.dsa_block_scores, ws.dsa_sel_indices_batch, ws.dsa_n_sel_batch, nullptr};
-  constexpr size_t batch = 512;
-  if (!fast_flash || rows < int(batch) || keys <= g.index_topk || keys > kDsaPrefillMaxKeys ||
-      g.index_kpool != 4 || g.index_topk != 2048 || !g.index_kpool_always_select_tail) return standard;
-
-  // KDA and MLA layers use the same stream and never run concurrently on this workspace.
-  // Reuse the two idle QKV buffers rather than increasing the per-session allocation.
-  const size_t capacity = size_t(ws.max_r) * 3 * g.KdaProjWidth();
-  const size_t stride = pitch;
-  const int sel_stride = DsaSelectionStride(g.index_topk, g.index_kpool);
-  const size_t id_count = batch * size_t(sel_stride);
-  if (size_t(keys) * g.kv_lora_rank > 2 * capacity || batch * stride + id_count + batch > capacity) return standard;
-  int* ids = reinterpret_cast<int*>(ws.kda_qkv_conv + batch * stride);
-  return {int(batch), stride, sel_stride, ws.kda_qkv_conv, ids, ids + id_count,
-          reinterpret_cast<uint16_t*>(ws.kda_qkv)};
+  const auto plan = PlanDsaPrefill(g, ws.max_r, rows, keys, fast_flash);
+  if (plan.batch == kGlm5NextDsaScoreBatch) {
+    return {plan.batch, std::min(plan.stride, ws.dsa_score_stride), ws.dsa_sel_stride,
+            ws.dsa_block_scores, ws.dsa_sel_indices_batch, ws.dsa_n_sel_batch, nullptr};
+  }
+  int* ids = reinterpret_cast<int*>(ws.kda_qkv_conv + plan.batch * plan.stride);
+  return {plan.batch, plan.stride, ws.dsa_sel_stride, ws.kda_qkv_conv, ids, ids + plan.batch * ws.dsa_sel_stride,
+          plan.expand ? reinterpret_cast<uint16_t*>(ws.kda_qkv) : nullptr};
 }
 
 // Project index weights, keys and compression gates. A zero width skips a dead query or a shared key/gate pair.
@@ -1454,17 +1444,9 @@ inline void RunMlaDsaSublayerGpu(const Glm5NextGeometry& g, const Glm5NextDevice
                                  sparse.scores, nullptr, active_kpool_segs, active_kpool_pages,
                                  active_kpool_blk_shift);
             }
-            const dim3 grid(static_cast<unsigned>(qb));
-            if (sparse.expanded) {
-              hipLaunchKernelGGL(Glm5NextDsaSelectPools4Kernel, grid, dim3(256), 0, stream,
-                                 sparse.scores, sparse.stride, qb, bpos0, g.index_topk, sparse.sel_stride,
-                                 sparse.ids, sparse.counts);
-            } else {
-              hipLaunchKernelGGL(Glm5NextDsaTopKSelectBatchKernel, grid, dim3(256), 0, stream,
-                                 sparse.scores, sparse.stride, qb, bpos0, kpool, g.index_topk,
-                                 g.index_kpool_always_select_tail ? 1 : 0, sparse.sel_stride, sparse.ids,
-                                 sparse.counts);
-            }
+            LaunchGlm5NextDsaPrefillSelect(sparse.scores, sparse.stride, qb, bpos0, kpool, g.index_topk,
+                                          g.index_kpool_always_select_tail, sparse.sel_stride, sparse.ids,
+                                          sparse.counts, stream);
             launch_64h_flash(qb, q0, bpos0, sparse.ids, sparse.counts, sparse.sel_stride);
           }
         }

@@ -3,6 +3,7 @@
 #pragma once
 
 #include "kv_pool_layout.h"
+#include "scratch_plan.h"
 
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
@@ -18,50 +19,6 @@ inline constexpr int kDsaMaxKpool = 16;
 inline constexpr int kDsaMaxSelectedBlocks = 512;  // 512 * kpool=4 => index_topk up to 2048
 
 // Zero-udiv dynamic paged segment row resolvers (64-token pages, 1024-entry bitshift segment stride).
-__device__ __forceinline__ const uint8_t* Glm5NextResolveKvFp8(
-    const uint8_t* flat, uint8_t* const* segs, const int32_t* page_ids, int pos_shift, int tok, int rank) {
-  if (!page_ids) return flat + static_cast<size_t>(tok) * static_cast<size_t>(rank);
-  const uint32_t sp = static_cast<uint32_t>(tok + pos_shift);
-  const uint32_t pid = static_cast<uint32_t>(page_ids[sp >> kGlm5NextKvPageShift]);
-  const uint32_t seg = pid >> kGlm5NextKvSegShift;
-  const uint32_t loc = pid & kGlm5NextKvSegMask;
-  const size_t row = (static_cast<size_t>(loc) << kGlm5NextKvPageShift) | static_cast<size_t>(sp & kGlm5NextKvPageMask);
-  return segs[seg] + row * static_cast<size_t>(rank);
-}
-
-__device__ __forceinline__ uint8_t* Glm5NextResolveKvFp8Mut(
-    uint8_t* flat, uint8_t* const* segs, const int32_t* page_ids, int pos_shift, int tok, int rank) {
-  if (!page_ids) return flat + static_cast<size_t>(tok) * static_cast<size_t>(rank);
-  const uint32_t sp = static_cast<uint32_t>(tok + pos_shift);
-  const uint32_t pid = static_cast<uint32_t>(page_ids[sp >> kGlm5NextKvPageShift]);
-  const uint32_t seg = pid >> kGlm5NextKvSegShift;
-  const uint32_t loc = pid & kGlm5NextKvSegMask;
-  const size_t row = (static_cast<size_t>(loc) << kGlm5NextKvPageShift) | static_cast<size_t>(sp & kGlm5NextKvPageMask);
-  return segs[seg] + row * static_cast<size_t>(rank);
-}
-
-__device__ __forceinline__ const float* Glm5NextResolveKvScale(
-    const float* flat, float* const* segs, const int32_t* page_ids, int pos_shift, int tok) {
-  if (!page_ids) return flat + tok;
-  const uint32_t sp = static_cast<uint32_t>(tok + pos_shift);
-  const uint32_t pid = static_cast<uint32_t>(page_ids[sp >> kGlm5NextKvPageShift]);
-  const uint32_t seg = pid >> kGlm5NextKvSegShift;
-  const uint32_t loc = pid & kGlm5NextKvSegMask;
-  const size_t row = (static_cast<size_t>(loc) << kGlm5NextKvPageShift) | static_cast<size_t>(sp & kGlm5NextKvPageMask);
-  return segs[seg] + row;
-}
-
-__device__ __forceinline__ float* Glm5NextResolveKvScaleMut(
-    float* flat, float* const* segs, const int32_t* page_ids, int pos_shift, int tok) {
-  if (!page_ids) return flat + tok;
-  const uint32_t sp = static_cast<uint32_t>(tok + pos_shift);
-  const uint32_t pid = static_cast<uint32_t>(page_ids[sp >> kGlm5NextKvPageShift]);
-  const uint32_t seg = pid >> kGlm5NextKvSegShift;
-  const uint32_t loc = pid & kGlm5NextKvSegMask;
-  const size_t row = (static_cast<size_t>(loc) << kGlm5NextKvPageShift) | static_cast<size_t>(sp & kGlm5NextKvPageMask);
-  return segs[seg] + row;
-}
-
 __device__ __forceinline__ const uint16_t* Glm5NextResolveKpool(
     const uint16_t* flat, uint16_t* const* segs, const int32_t* page_ids, int blk, int kpool, int dim,
     int blk_shift = 0) {
@@ -181,6 +138,7 @@ __global__ void __launch_bounds__(256) Glm5NextFp8LatentQuantKernel(
   if (lane == 0) s_max[warp] = amax;
   __syncthreads();
   const int tok = page_ids ? (pos0 + t) : t;
+  const auto kv_row = Glm5NextResolveKvRow(out_codes_txr, out_scales_t, fp8_segs, sc_segs, page_ids, pos_shift, tok, rank);
   if (tid == 0) {
     float m = 0.0f;
     for (int w = 0; w < 8; ++w) {
@@ -188,11 +146,11 @@ __global__ void __launch_bounds__(256) Glm5NextFp8LatentQuantKernel(
     }
     const float sc = fmaxf(m / 448.0f, 1e-12f);
     s_max[0] = sc;
-    *Glm5NextResolveKvScaleMut(out_scales_t, sc_segs, page_ids, pos_shift, tok) = sc;
+    *kv_row.scale = sc;
   }
   __syncthreads();
   const float inv = 1.0f / s_max[0];
-  uint8_t* dst = Glm5NextResolveKvFp8Mut(out_codes_txr, fp8_segs, page_ids, pos_shift, tok, rank);
+  uint8_t* dst = kv_row.fp8;
   for (int i = tid; i < rank; i += 256) {
     dst[i] = DevF32ToE4m3Fn(row[i] * inv);
   }
@@ -222,6 +180,7 @@ __global__ void __launch_bounds__(256) Glm5NextFp8LatentQuantAtPosKernel(
   amax = MlaWarpReduceMaxF(amax);
   if (lane == 0) s_max[warp] = amax;
   __syncthreads();
+  const auto kv_row = Glm5NextResolveKvRow(base_codes, base_scales, fp8_segs, sc_segs, page_ids, pos_shift, pos, rank);
   if (tid == 0) {
     float m = 0.0f;
     for (int w = 0; w < 8; ++w) {
@@ -229,11 +188,11 @@ __global__ void __launch_bounds__(256) Glm5NextFp8LatentQuantAtPosKernel(
     }
     const float sc = fmaxf(m / 448.0f, 1e-12f);
     s_max[0] = sc;
-    *Glm5NextResolveKvScaleMut(base_scales, sc_segs, page_ids, pos_shift, pos) = sc;
+    *kv_row.scale = sc;
   }
   __syncthreads();
   const float inv = 1.0f / s_max[0];
-  uint8_t* dst = Glm5NextResolveKvFp8Mut(base_codes, fp8_segs, page_ids, pos_shift, pos, rank);
+  uint8_t* dst = kv_row.fp8;
   for (int i = tid; i < rank; i += 256) {
     dst[i] = DevF32ToE4m3Fn(row[i] * inv);
   }
@@ -325,9 +284,11 @@ __global__ void __launch_bounds__(256) Glm5NextMlaAbsorbedDecodeKernel(
   for (int s = 0; s < n_sel; ++s) {
     const int tok = selected_indices[s];
     const size_t base = static_cast<size_t>(tok) * static_cast<size_t>(kv_lora_rank);
-    const float sc = c_kv_f32 ? 1.0f : *Glm5NextResolveKvScale(c_kv_scales, sc_segs, page_ids, pos_shift, tok);
-    const uint8_t* row_fp8 =
-        c_kv_f32 ? nullptr : Glm5NextResolveKvFp8(c_kv_fp8, fp8_segs, page_ids, pos_shift, tok, kv_lora_rank);
+    const auto kv_row = c_kv_f32 ? Glm5NextKvRow<const uint8_t, const float>{}
+                                 : Glm5NextResolveKvRow(c_kv_fp8, c_kv_scales, fp8_segs, sc_segs,
+                                                       page_ids, pos_shift, tok, kv_lora_rank);
+    const float sc = c_kv_f32 ? 1.0f : *kv_row.scale;
+    const uint8_t* row_fp8 = kv_row.fp8;
     float cv0 = 0.0f, cv1 = 0.0f;
     float dot = 0.0f;
     if (has0) {
@@ -497,9 +458,9 @@ __global__ void __launch_bounds__(256) Glm5NextMlaAbsorbedDecodeFastKernel(
 
     for (int s = warp; s < n_sel; s += 8) {
       const int tok = sel ? sel[s] : s;
-      const float sc = *Glm5NextResolveKvScale(kv_sc, kv_sc_segs, page_ids, pos_shift, tok);
-      const uint4 packed =
-          reinterpret_cast<const uint4*>(Glm5NextResolveKvFp8(kv_fp8, kv_fp8_segs, page_ids, pos_shift, tok, R))[lane];
+      const auto kv_row = Glm5NextResolveKvRow(kv_fp8, kv_sc, kv_fp8_segs, kv_sc_segs, page_ids, pos_shift, tok, R);
+      const float sc = *kv_row.scale;
+      const uint4 packed = reinterpret_cast<const uint4*>(kv_row.fp8)[lane];
       const uint32_t w0 = packed.x, w1 = packed.y, w2 = packed.z, w3 = packed.w;
       float cv[16];
       cv[0] = s_fp8_lut[w0 & 0xFFu] * sc;
@@ -701,9 +662,9 @@ __global__ void __launch_bounds__(256) Glm5NextMlaAbsorbedDecodeFastBatchKernel(
 
     for (int s = warp; s < n_sel; s += 8) {
       const int tok = sel ? sel[s] : s;
-      const float sc = *Glm5NextResolveKvScale(kv_sc, kv_sc_segs, page_ids, pos_shift, tok);
-      const uint4 packed =
-          reinterpret_cast<const uint4*>(Glm5NextResolveKvFp8(kv_fp8, kv_fp8_segs, page_ids, pos_shift, tok, R))[lane];
+      const auto kv_row = Glm5NextResolveKvRow(kv_fp8, kv_sc, kv_fp8_segs, kv_sc_segs, page_ids, pos_shift, tok, R);
+      const float sc = *kv_row.scale;
+      const uint4 packed = reinterpret_cast<const uint4*>(kv_row.fp8)[lane];
       const uint32_t w0 = packed.x, w1 = packed.y, w2 = packed.z, w3 = packed.w;
       float cv[16];
       cv[0] = s_fp8_lut[w0 & 0xFFu] * sc;
@@ -870,9 +831,11 @@ __global__ void __launch_bounds__(256) Glm5NextMlaAbsorbedDecodeF16Kernel(
   for (int s = 0; s < n_sel; ++s) {
     const int tok = selected_indices[s];
     const size_t base = static_cast<size_t>(tok) * static_cast<size_t>(kv_lora_rank);
-    const float sc = c_kv_f32 ? 1.0f : *Glm5NextResolveKvScale(c_kv_scales, sc_segs, page_ids, pos_shift, tok);
-    const uint8_t* row_fp8 =
-        c_kv_f32 ? nullptr : Glm5NextResolveKvFp8(c_kv_fp8, fp8_segs, page_ids, pos_shift, tok, kv_lora_rank);
+    const auto kv_row = c_kv_f32 ? Glm5NextKvRow<const uint8_t, const float>{}
+                                 : Glm5NextResolveKvRow(c_kv_fp8, c_kv_scales, fp8_segs, sc_segs,
+                                                       page_ids, pos_shift, tok, kv_lora_rank);
+    const float sc = c_kv_f32 ? 1.0f : *kv_row.scale;
+    const uint8_t* row_fp8 = kv_row.fp8;
     float cv0 = 0.0f, cv1 = 0.0f;
     float dot = 0.0f;
     if (has0) {
@@ -1505,14 +1468,6 @@ __global__ void __launch_bounds__(256) Glm5NextDsaScoreBlocksBf16Kernel(
   }
 }
 
-// Order-preserving IEEE-754 float -> uint32_t radix key (handles -0.0 == +0.0 and maps NaN lowest).
-__device__ __forceinline__ uint32_t DsaFloatToOrderKey(float f) {
-  if (isnan(f)) return 0u;
-  uint32_t u = __float_as_uint(f);
-  if ((u & 0x7FFFFFFFu) == 0u) u = 0u;  // canonicalize -0.0f to +0.0f
-  return (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
-}
-
 // Persistent device scratch for O(N) multi-CU 4-pass radix DSA top-K selection: 3,088 B (4 KiB reserved).
 // Callers must zero-initialize scratch->hist[256] once before the first call; Glm5NextDsaRadixStepKernel
 // clears hist[256] after every pass so subsequent calls need no host memset.
@@ -1872,8 +1827,10 @@ __global__ void __launch_bounds__(256) Glm5NextMlaPrefillCausalLatentKernel(
 
   float ol0 = 0.0f, ol1 = 0.0f;
   for (int tok = 0; tok < seq_len; ++tok) {
-    const float sc = *Glm5NextResolveKvScale(c_kv_scales, sc_segs, page_ids, pos_shift, tok);
-    const uint8_t* row_fp8 = Glm5NextResolveKvFp8(c_kv_fp8, fp8_segs, page_ids, pos_shift, tok, kv_lora_rank);
+    const auto kv_row = Glm5NextResolveKvRow(c_kv_fp8, c_kv_scales, fp8_segs, sc_segs,
+                                            page_ids, pos_shift, tok, kv_lora_rank);
+    const float sc = *kv_row.scale;
+    const uint8_t* row_fp8 = kv_row.fp8;
     float cv0 = 0.0f, cv1 = 0.0f;
     float dot = 0.0f;
     if (has0) {
@@ -1951,8 +1908,10 @@ __global__ void __launch_bounds__(256) Glm5NextMlaSparseLatentOneKernel(
   float ol0 = 0.0f, ol1 = 0.0f;
   for (int s = 0; s < n_sel; ++s) {
     const int tok = selected_indices[s];
-    const float sc = *Glm5NextResolveKvScale(c_kv_scales, sc_segs, page_ids, pos_shift, tok);
-    const uint8_t* row_fp8 = Glm5NextResolveKvFp8(c_kv_fp8, fp8_segs, page_ids, pos_shift, tok, kv_lora_rank);
+    const auto kv_row = Glm5NextResolveKvRow(c_kv_fp8, c_kv_scales, fp8_segs, sc_segs,
+                                            page_ids, pos_shift, tok, kv_lora_rank);
+    const float sc = *kv_row.scale;
+    const uint8_t* row_fp8 = kv_row.fp8;
     float cv0 = 0.0f, cv1 = 0.0f;
     float dot = 0.0f;
     if (has0) {
@@ -2325,9 +2284,10 @@ __global__ void __launch_bounds__(256) Glm5NextMlaFlashCausalWmmaKernel(
       uint4* dst4 = reinterpret_cast<uint4*>(&s_kv[c * kStride + r]);
       if (c < nk) {
         const int tok = k0 + c;
-        const float sc = *Glm5NextResolveKvScale(c_kv_scales, sc_segs, page_ids, pos_shift, tok);
-        const uint2 raw = *reinterpret_cast<const uint2*>(
-            Glm5NextResolveKvFp8(c_kv_fp8, fp8_segs, page_ids, pos_shift, tok, R) + static_cast<size_t>(r));
+        const auto kv_row = Glm5NextResolveKvRow(c_kv_fp8, c_kv_scales, fp8_segs, sc_segs,
+                                                page_ids, pos_shift, tok, R);
+        const float sc = *kv_row.scale;
+        const uint2 raw = *reinterpret_cast<const uint2*>(kv_row.fp8 + r);
         const uint32_t lo = raw.x, hi = raw.y;
         const uint32_t p0 = static_cast<uint32_t>(DsaF32ToBf16(DevE4m3FnToF32(lo & 0xFFu) * sc)) |
                             (static_cast<uint32_t>(DsaF32ToBf16(DevE4m3FnToF32((lo >> 8) & 0xFFu) * sc)) << 16);
@@ -2827,9 +2787,10 @@ __global__ void __launch_bounds__(256) Glm5NextMlaFlashSparseWmmaKernel(
       uint4* dst4 = reinterpret_cast<uint4*>(&s_kv[c * kStride + r]);
       if (c < nk) {
         const int tok = s_tok[c];
-        const float sc = *Glm5NextResolveKvScale(c_kv_scales, sc_segs, page_ids, pos_shift, tok);
-        const uint2 raw = *reinterpret_cast<const uint2*>(
-            Glm5NextResolveKvFp8(c_kv_fp8, fp8_segs, page_ids, pos_shift, tok, R) + static_cast<size_t>(r));
+        const auto kv_row = Glm5NextResolveKvRow(c_kv_fp8, c_kv_scales, fp8_segs, sc_segs,
+                                                page_ids, pos_shift, tok, R);
+        const float sc = *kv_row.scale;
+        const uint2 raw = *reinterpret_cast<const uint2*>(kv_row.fp8 + r);
         const uint32_t lo = raw.x, hi = raw.y;
         const uint32_t p0 = static_cast<uint32_t>(DsaF32ToBf16(DevE4m3FnToF32(lo & 0xFFu) * sc)) |
                             (static_cast<uint32_t>(DsaF32ToBf16(DevE4m3FnToF32((lo >> 8) & 0xFFu) * sc)) << 16);
@@ -3154,15 +3115,16 @@ __global__ void __launch_bounds__(256) Glm5NextMlaUnabsorbVWmmaF16Kernel(
 #endif
 }
 
-inline constexpr int kDsaPrefillMaxKeys = 32768;
-
-// The radix histogram and wave prefix sums follow QsaTopRegKernel. GLM uses
-// signed scores, always keeps the last pool and emits token IDs, not pool IDs.
-__global__ void __launch_bounds__(256) Glm5NextDsaSelectPools4Kernel(
+// Each wave owns a contiguous register tile in pool-ID order. Like QsaTopRegKernel,
+// the largest launch shares 16 histograms across 32 waves. No score reload or sort.
+template <int Threads = 256, int PT = 32>
+__global__ void __launch_bounds__(Threads) Glm5NextDsaSelectPools4Kernel(
     const float* __restrict__ scores, size_t stride, int qb, int pos0, int topk, int sel_stride,
     int* __restrict__ ids, int* __restrict__ lengths) {
-  constexpr int Threads = 256, Waves = Threads / 32, PT = kDsaPrefillMaxKeys / (Threads * 4);
-  __shared__ unsigned hist[Waves][256], prefix_gt[Waves], prefix_eq[Waves], threshold, remaining;
+  constexpr int Waves = Threads / 32, Hist = Waves < 16 ? Waves : 16;
+  static_assert(Threads >= 256 && Threads % 32 == 0 && Waves <= 32);
+  __shared__ unsigned hist[Hist][256], prefix_gt[Waves], prefix_eq[Waves];
+  __shared__ DsaRadixCut cutoff;
   const int r = blockIdx.x, j = threadIdx.x, wave = j / 32, lane = j & 31;
   if (r >= qb) return;
   const int tokens = pos0 + r + 1;
@@ -3178,51 +3140,49 @@ __global__ void __launch_bounds__(256) Glm5NextDsaSelectPools4Kernel(
   if (j < tail) selected[4 * wanted + j] = 4 * nb + j;
   if (j == 0) lengths[r] = static_cast<int>(4 * wanted) + tail;
   if (!wanted) return;
-  // The launch bounds the number of full pools to Threads * PT. Each wave
-  // owns a contiguous range so that the emit needs no sort.
-  const int per = (nb + Threads - 1) / Threads;
-  const int span = per * 32, begin = wave * span, end = min(begin + span, nb);
-  const int cnt = end > begin + lane ? (end - begin - lane + 31) / 32 : 0;
+  const DsaWaveTile tile(nb, Threads, wave);
+  const int begin = tile.begin, end = tile.end, cnt = tile.Count(lane);
   const float* sc = scores + size_t(r) * stride;
   unsigned u[PT];
 #pragma unroll
   for (int i = 0; i < PT; ++i) u[i] = i < cnt ? DsaFloatToOrderKey(sc[begin + lane + 32 * i]) : 0u;
-  if (j == 0) { threshold = 0; remaining = wanted; }
+  if (j == 0) cutoff = {0, wanted};
   unsigned mask = 0;
   for (int shift = 24; shift >= 0; shift -= 8) {
-    for (int i = j; i < Waves * 256; i += Threads) hist[i / 256][i % 256] = 0;
+    for (int i = j; i < Hist * 256; i += Threads) hist[i / 256][i % 256] = 0;
     __syncthreads();
-    const unsigned thr = threshold;
+    DsaRadixCut next = cutoff;
     unsigned last = 0, count = 0;
 #pragma unroll
     for (int i = 0; i < PT; ++i) {
-      if (i >= cnt || (u[i] & mask) != thr) continue;
+      if (i >= cnt || (u[i] & mask) != next.key) continue;
       const unsigned bin = (u[i] >> shift) & 255;
-      if (count && bin != last) { atomicAdd(&hist[wave][last], count); count = 0; }
+      if (count && bin != last) { atomicAdd(&hist[wave % Hist][last], count); count = 0; }
       last = bin; ++count;
     }
-    if (count) atomicAdd(&hist[wave][last], count);
+    if (count) atomicAdd(&hist[wave % Hist][last], count);
     __syncthreads();
+    // Eight waves scan all 256 descending bins. Every wave must reach both barriers.
     unsigned count_bin = 0, inclusive = 0;
-    const unsigned target = remaining;
-    for (int w = 0; w < Waves; ++w) count_bin += hist[w][255 - j];
-    inclusive = count_bin;
+    if (j < 256) {
+      for (int w = 0; w < Hist; ++w) count_bin += hist[w][255 - j];
+      inclusive = count_bin;
 #pragma unroll
-    for (int step = 1; step < 32; step *= 2) {
-      const unsigned v = __shfl_up(inclusive, step);
-      if (lane >= step) inclusive += v;
+      for (int step = 1; step < 32; step *= 2) {
+        const unsigned v = __shfl_up(inclusive, step);
+        if (lane >= step) inclusive += v;
+      }
+      if (lane == 31) prefix_gt[wave] = inclusive;
     }
-    if (lane == 31) prefix_gt[wave] = inclusive;
     __syncthreads();
-    for (int w = 0; w < wave; ++w) inclusive += prefix_gt[w];
-    if (inclusive - count_bin < target && inclusive >= target) {
-      threshold |= unsigned(255 - j) << shift;
-      remaining = target - (inclusive - count_bin);
+    if (j < 256) {
+      for (int w = 0; w < wave; ++w) inclusive += prefix_gt[w];
+      if (next.Advance(255 - j, shift, inclusive, count_bin)) cutoff = next;
     }
     __syncthreads();
     mask |= 255u << shift;
   }
-  const unsigned thr = threshold;
+  const unsigned thr = cutoff.key;
   unsigned gt = 0, eq = 0;
 #pragma unroll
   for (int i = 0; i < PT; ++i) if (i < cnt) { gt += u[i] > thr; eq += u[i] == thr; }
@@ -3241,7 +3201,7 @@ __global__ void __launch_bounds__(256) Glm5NextDsaSelectPools4Kernel(
   }
   __syncthreads();
   // Use only the first need equal keys, including ties across waves.
-  const unsigned need = wanted - prefix_gt[Waves - 1];
+  const unsigned need = cutoff.remaining;
   unsigned tie = prefix_eq[wave] - eq;
   unsigned out = prefix_gt[wave] - gt + min(tie, need);
   const unsigned lower = (1u << lane) - 1;
@@ -3261,6 +3221,26 @@ __global__ void __launch_bounds__(256) Glm5NextDsaSelectPools4Kernel(
   }
 }
 
+inline void LaunchGlm5NextDsaPrefillSelect(const float* scores, size_t stride, int qb, int pos0, int kpool,
+                                         int topk, bool tail, int sel_stride, int* ids, int* counts,
+                                         hipStream_t stream) {
+  const auto shape = DsaPoolShape(pos0 + qb);
+  const dim3 grid(static_cast<unsigned>(qb));
+  if (kpool != 4 || topk != 2048 || !tail || !shape.threads) {
+    hipLaunchKernelGGL(Glm5NextDsaTopKSelectBatchKernel, grid, dim3(256), 0, stream, scores, stride, qb,
+                       pos0, kpool, topk, int(tail), sel_stride, ids, counts);
+    return;
+  }
+  auto launch = [&]<int Threads, int Items>() {
+    hipLaunchKernelGGL((Glm5NextDsaSelectPools4Kernel<Threads, Items>), grid, dim3(Threads), 0, stream,
+                       scores, stride, qb, pos0, topk, sel_stride, ids, counts);
+  };
+  if (shape.threads == 256) launch.template operator()<256, 32>();
+  else if (shape.threads == 512) launch.template operator()<512, 32>();
+  else if (shape.items == 32) launch.template operator()<1024, 32>();
+  else launch.template operator()<1024, 64>();
+}
+
 __global__ void __launch_bounds__(256) Glm5NextMlaExpandKvKernel(
     const uint8_t* kv, const float* scale, int n, uint16_t* expanded,
     uint8_t* const* __restrict__ fp8_segs = nullptr, float* const* __restrict__ sc_segs = nullptr,
@@ -3268,9 +3248,9 @@ __global__ void __launch_bounds__(256) Glm5NextMlaExpandKvKernel(
   const int t = blockIdx.x;
   if (t >= n) return;
   const int col = 2 * static_cast<int>(threadIdx.x);
-  const float s = *Glm5NextResolveKvScale(scale, sc_segs, page_ids, pos_shift, t);
-  const uchar2 v =
-      *reinterpret_cast<const uchar2*>(Glm5NextResolveKvFp8(kv, fp8_segs, page_ids, pos_shift, t, 512) + col);
+  const auto kv_row = Glm5NextResolveKvRow(kv, scale, fp8_segs, sc_segs, page_ids, pos_shift, t, 512);
+  const float s = *kv_row.scale;
+  const uchar2 v = *reinterpret_cast<const uchar2*>(kv_row.fp8 + col);
   *reinterpret_cast<ushort2*>(expanded + static_cast<size_t>(t) * 512u + static_cast<size_t>(col)) =
       make_ushort2(DsaF32ToBf16(DevE4m3FnToF32(v.x) * s), DsaF32ToBf16(DevE4m3FnToF32(v.y) * s));
 }
@@ -3404,9 +3384,10 @@ __device__ __forceinline__ void Glm5NextMlaFlash64HeadWmmaBody(
         uint4* dst4 = reinterpret_cast<uint4*>(&s_shared.qk.kv[c * kStride + r]);
         if (c < nk) {
           const int tok = sel_q ? sel_q[k0 + c] : (k0 + c);
-          const float sc = *Glm5NextResolveKvScale(c_kv_scales, sc_segs, page_ids, pos_shift, tok);
-          const uint2 raw = *reinterpret_cast<const uint2*>(
-              Glm5NextResolveKvFp8(c_kv_fp8, fp8_segs, page_ids, pos_shift, tok, R) + static_cast<size_t>(r));
+          const auto kv_row = Glm5NextResolveKvRow(c_kv_fp8, c_kv_scales, fp8_segs, sc_segs,
+                                                  page_ids, pos_shift, tok, R);
+          const float sc = *kv_row.scale;
+          const uint2 raw = *reinterpret_cast<const uint2*>(kv_row.fp8 + r);
           const uint32_t lo = raw.x, hi = raw.y;
           const uint32_t p0 = static_cast<uint32_t>(DsaF32ToBf16(s_fp8_lut[lo & 0xFFu] * sc)) |
                               (static_cast<uint32_t>(DsaF32ToBf16(s_fp8_lut[(lo >> 8) & 0xFFu] * sc)) << 16);
@@ -3791,9 +3772,10 @@ __global__ void __launch_bounds__(512) Glm5NextMlaFlash64HeadSplitKWmmaKernel(
       uint4* dst4 = reinterpret_cast<uint4*>(&s_shared.qk.kv[c * kStride + r]);
       if (c < nk) {
         const int tok = sel_q ? sel_q[k0 + c] : (k0 + c);
-        const float sc = *Glm5NextResolveKvScale(c_kv_scales, sc_segs, page_ids, pos_shift, tok);
-        const uint2 raw = *reinterpret_cast<const uint2*>(
-            Glm5NextResolveKvFp8(c_kv_fp8, fp8_segs, page_ids, pos_shift, tok, R) + static_cast<size_t>(r));
+        const auto kv_row = Glm5NextResolveKvRow(c_kv_fp8, c_kv_scales, fp8_segs, sc_segs,
+                                                page_ids, pos_shift, tok, R);
+        const float sc = *kv_row.scale;
+        const uint2 raw = *reinterpret_cast<const uint2*>(kv_row.fp8 + r);
         const uint32_t lo = raw.x, hi = raw.y;
         const uint32_t p0 = static_cast<uint32_t>(DsaF32ToBf16(s_fp8_lut[lo & 0xFFu] * sc)) |
                             (static_cast<uint32_t>(DsaF32ToBf16(s_fp8_lut[(lo >> 8) & 0xFFu] * sc)) << 16);
@@ -4245,9 +4227,10 @@ __global__ void __launch_bounds__(1024) Glm5NextMlaFlash64HeadWmmaF16FastBq2Kern
       uint4* dst4 = reinterpret_cast<uint4*>(&s_shared.qk.kv[c * kStride + r]);
       if (c < nk_load) {
         const int tok = k0 + c;
-        const float sc = *Glm5NextResolveKvScale(c_kv_scales, sc_segs, page_ids, pos_shift, tok);
-        const uint2 raw = *reinterpret_cast<const uint2*>(
-            Glm5NextResolveKvFp8(c_kv_fp8, fp8_segs, page_ids, pos_shift, tok, R) + static_cast<size_t>(r));
+        const auto kv_row = Glm5NextResolveKvRow(c_kv_fp8, c_kv_scales, fp8_segs, sc_segs,
+                                                page_ids, pos_shift, tok, R);
+        const float sc = *kv_row.scale;
+        const uint2 raw = *reinterpret_cast<const uint2*>(kv_row.fp8 + r);
         const uint32_t lo = raw.x, hi = raw.y;
         const uint32_t p0 = static_cast<uint32_t>(DsaF32ToBf16(s_fp8_lut[lo & 0xFFu] * sc)) |
                             (static_cast<uint32_t>(DsaF32ToBf16(s_fp8_lut[(lo >> 8) & 0xFFu] * sc)) << 16);

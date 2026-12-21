@@ -106,6 +106,85 @@ inline constexpr size_t DsaScorePitch(size_t blocks) {
   constexpr size_t limit = (4u << 20) / sizeof(float);
   return blocks && blocks < limit && blocks % page == 0 ? blocks + 256 / sizeof(float) : blocks;
 }
+
+#if defined(__HIPCC__) || defined(__HIP__)
+#define GLM5_DSA_HD __host__ __device__
+#else
+#define GLM5_DSA_HD
+#endif
+
+struct DsaPrefillPlan {
+  size_t stride;
+  int batch;
+  bool expand;
+};
+
+inline DsaPrefillPlan PlanDsaPrefill(const Glm5NextGeometry& g, int max_rows, int rows, int keys, bool fast_flash) {
+  const size_t pitch = DsaScorePitch(CeilDiv(size_t(keys), size_t(g.index_kpool)));
+  constexpr int standard = kGlm5NextDsaScoreBatch;
+  if (rows <= standard || keys <= g.index_topk || g.index_kpool != 4 || g.index_topk != 2048 ||
+      !g.index_kpool_always_select_tail) return {pitch, standard, false};
+
+  // MLA and KDA run serially. Scores, aligned IDs and counts share the idle convolution
+  // buffer. Expanding all FP8 rows into the other buffer is optional, even for a full batch.
+  constexpr int large = 512;
+  const size_t capacity = size_t(max_rows) * 3 * g.KdaProjWidth();
+  const size_t per_query = pitch + DsaSelectionStride(g.index_topk, g.index_kpool) + 1;
+  int batch = large;
+  while (batch > standard && (batch > rows || batch * per_query > capacity)) batch /= 2;
+  const bool expand = fast_flash && batch == large && size_t(keys) * g.kv_lora_rank <= 2 * capacity;
+  return {pitch, batch, expand};
+}
+
+// The original 256-thread launch is also used by the short-context IU4 tests.
+inline constexpr int kDsaPrefillMaxKeys = 32768;
+struct DsaPoolLaunch {
+  int threads, items;
+};
+
+constexpr DsaPoolLaunch DsaPoolShape(int tokens) {
+  const int pools = tokens / 4;  // A partial pool never participates in the radix passes.
+  if (pools <= 256 * 32) return {256, 32};
+  if (pools <= 512 * 32) return {512, 32};
+  if (pools <= 1024 * 32) return {1024, 32};
+  if (pools <= 1024 * 64) return {1024, 64};
+  return {0, 0};
+}
+
+struct DsaWaveTile {
+  int begin, end;
+  GLM5_DSA_HD constexpr DsaWaveTile(int pools, int threads, int wave) {
+    const int span = ((pools + threads - 1) / threads) * 32;
+    begin = wave * span;
+    end = begin + span < pools ? begin + span : pools;
+  }
+  GLM5_DSA_HD constexpr int Count(int lane) const {
+    return end > begin + lane ? (end - begin - lane + 31) / 32 : 0;
+  }
+};
+
+GLM5_DSA_HD constexpr uint32_t DsaFloatToOrderKey(float f) {
+  const auto bits = __builtin_bit_cast(uint32_t, f);
+  const auto magnitude = bits & 0x7fffffffu;
+  if (magnitude > 0x7f800000u) return 0;  // NaNs rank below negative infinity.
+  if (!magnitude) return 0x80000000u;     // Both zero signs tie.
+  return (bits & 0x80000000u) ? ~bits : (bits ^ 0x80000000u);
+}
+
+struct DsaRadixCut {
+  unsigned key, remaining;
+
+  // Only the bin containing the requested rank advances the shared cutoff.
+  GLM5_DSA_HD constexpr bool Advance(unsigned bin, int shift, unsigned inclusive, unsigned count) {
+    if (inclusive < remaining || inclusive - count >= remaining) return false;
+    key |= bin << shift;
+    remaining -= inclusive - count;
+    return true;
+  }
+};
+
+#undef GLM5_DSA_HD
+
 inline constexpr int kGlm5NextMaxMoeTasksPerBucket = 36864;
 inline constexpr int kGlm5NextMoeTaskBuckets = 6;  // [0:guh_lo, 1:guh_hi, 2:gui, 3:dnh_lo, 4:dnh_hi, 5:dni]
 inline constexpr int kGlm5NextMaxMoeTasks = kGlm5NextMoeTaskBuckets * kGlm5NextMaxMoeTasksPerBucket;

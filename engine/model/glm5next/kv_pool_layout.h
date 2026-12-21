@@ -6,10 +6,13 @@
 #include "config.h"
 #include "geometry.h"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <span>
 #include <stdexcept>
+#include <vector>
 
 namespace crucible::glm5next {
 
@@ -49,6 +52,31 @@ inline constexpr uint64_t kGlm5NextFlashDefaultSegmentPayloadBytes =
 static_assert(kGlm5NextFlashBytesPerTok == 6896);
 static_assert(kGlm5NextFlashPagePayloadBytes == 441344);
 static_assert(kGlm5NextFlashDefaultSegmentPayloadBytes == 225968128ULL);
+
+// A shifted MTP token can cross a page or segment boundary. Both payloads must use
+// the same physical row. Flat callers already offset their pointers when necessary.
+template <class Code, class Scale>
+struct Glm5NextKvRow {
+  Code* fp8;
+  Scale* scale;
+};
+
+template <class Code, class Scale>
+#if defined(__HIPCC__) || defined(__HIP__)
+__host__ __device__ __forceinline__
+#else
+inline
+#endif
+Glm5NextKvRow<Code, Scale> Glm5NextResolveKvRow(
+    Code* fp8, Scale* scales, uint8_t* const* fp8_segs, float* const* sc_segs,
+    const int32_t* page_ids, int pos_shift, int tok, int rank) {
+  if (!page_ids) return {fp8 + size_t(tok) * rank, scales + tok};
+  const uint32_t pos = uint32_t(tok + pos_shift);
+  const uint32_t pid = uint32_t(page_ids[pos >> kGlm5NextKvPageShift]);
+  const uint32_t seg = pid >> kGlm5NextKvSegShift;
+  const size_t row = ((pid & kGlm5NextKvSegMask) << kGlm5NextKvPageShift) | (pos & kGlm5NextKvPageMask);
+  return {fp8_segs[seg] + row * rank, sc_segs[seg] + row};
+}
 
 // Device-visible fixed pointer table for chunked dynamic GPU segments (slot 256 is dedicated overflow).
 // Stored at a fixed GPU address and updated in place on expand/shrink so hipGraph captures never invalidate.
@@ -252,6 +280,38 @@ inline constexpr int32_t EncodeGlm5NextGpuPageId(int32_t pool_pid, uint32_t page
 inline constexpr int32_t Glm5NextOverflowGpuPageId(int slot_index) noexcept {
   return int32_t((kGlm5NextKvOverflowSeg << kGlm5NextKvSegShift) | uint32_t(slot_index));
 }
+
+// The initial device table contains only this slot's overflow ID. Compare dense
+// IDs before encoding so an unchanged commit needs neither division nor an upload.
+struct Glm5NextPageSync {
+  std::vector<int32_t> synced;
+  bool valid = true;
+
+  template <class Upload>
+  void Bind(std::span<int32_t> host, std::span<const int32_t> pages, uint32_t pages_per_segment,
+            int32_t overflow, Upload upload) {
+    pages = pages.first(std::min(host.size(), pages.size()));
+    size_t first = 0, end = host.size();
+    if (valid) {
+      const size_t common = std::min(synced.size(), pages.size());
+      while (first < common && synced[first] == pages[first]) ++first;
+      end = std::max(synced.size(), pages.size());
+      if (first == end) return;
+      // A CoW or compaction remap can replace an interior page without changing the length.
+      if (synced.size() == pages.size()) {
+        while (end > first && synced[end - 1] == pages[end - 1]) --end;
+      }
+    }
+    for (size_t i = first; i < end; ++i) {
+      host[i] = i < pages.size() ? EncodeGlm5NextGpuPageId(pages[i], pages_per_segment) : overflow;
+    }
+    // Retry the full table if the upload fails, even when the next request restores old IDs.
+    valid = false;
+    synced.assign(pages.begin(), pages.end());
+    upload(first, end - first);
+    valid = true;
+  }
+};
 
 // Returns true iff `v` is a power of two in [1, kGlm5NextKvMaxPagesPerSeg].
 inline constexpr bool IsValidGlm5NextPagesPerSegment(uint32_t v) noexcept {

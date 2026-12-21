@@ -353,6 +353,7 @@ struct Glm5NextDeviceState {
   int32_t* d_page_ids = nullptr;
   int page_ids_cap = 0;
   std::vector<int32_t> host_page_ids;
+  Glm5NextPageSync page_sync;
 
   std::vector<Glm5NextKdaSlotState> kda;
   std::vector<Glm5NextMlaSlotState> mla;
@@ -584,6 +585,7 @@ struct Glm5NextDeviceState {
         d_page_ids(o.d_page_ids),
         page_ids_cap(o.page_ids_cap),
         host_page_ids(std::move(o.host_page_ids)),
+        page_sync(std::move(o.page_sync)),
         kda(std::move(o.kda)),
         mla(std::move(o.mla)),
         mtp_mla(std::move(o.mtp_mla)),
@@ -601,21 +603,19 @@ struct Glm5NextDeviceState {
 
   void BindPages(std::span<const int32_t> pool_pages, hipStream_t stream = nullptr) {
     if (!IsPaged()) return;
-    const int32_t ovf_pid = Glm5NextOverflowGpuPageId(kv_slot_index);
-    const size_t n_bind = std::min(pool_pages.size(), host_page_ids.size());
-    for (size_t i = 0; i < n_bind; ++i) {
-      host_page_ids[i] = EncodeGlm5NextGpuPageId(pool_pages[i], static_cast<uint32_t>(kv_slab->pages_per_segment));
-    }
-    for (size_t i = n_bind; i < host_page_ids.size(); ++i) {
-      host_page_ids[i] = ovf_pid;
-    }
-    if (stream == nullptr) {
-      HIP_OK(hipMemcpy(d_page_ids, host_page_ids.data(), host_page_ids.size() * sizeof(int32_t),
-                       hipMemcpyHostToDevice));
-    } else {
-      HIP_OK(hipMemcpyAsync(d_page_ids, host_page_ids.data(), host_page_ids.size() * sizeof(int32_t),
-                            hipMemcpyHostToDevice, stream));
-    }
+    page_sync.Bind(host_page_ids, pool_pages, kv_slab->pages_per_segment, Glm5NextOverflowGpuPageId(kv_slot_index),
+                   [&](size_t first, size_t count) {
+      auto* dst = d_page_ids + first;
+      const auto* src = host_page_ids.data() + first;
+      const size_t bytes = count * sizeof(int32_t);
+      if (!stream) {
+        HIP_OK(hipMemcpy(dst, src, bytes, hipMemcpyHostToDevice));
+      } else {
+        HIP_OK(hipMemcpyAsync(dst, src, bytes, hipMemcpyHostToDevice, stream));
+        // A later bind can reuse the host range or skip the copy on a different stream.
+        HIP_OK(hipStreamSynchronize(stream));
+      }
+    });
   }
 
   uint16_t* ResolveMlaKpoolBlockPtr(size_t layer_idx, int blk) const noexcept {
@@ -702,12 +702,7 @@ struct Glm5NextDeviceState {
   void Reset(hipStream_t stream = nullptr) {
     if (IsPaged()) {
       if (base && fixed_checkpoint_bytes > 0) HIP_OK(hipMemsetAsync(base, 0, fixed_checkpoint_bytes, stream));
-      const int32_t ovf_pid = Glm5NextOverflowGpuPageId(kv_slot_index);
-      std::fill(host_page_ids.begin(), host_page_ids.end(), ovf_pid);
-      if (d_page_ids && !host_page_ids.empty()) {
-        HIP_OK(hipMemcpyAsync(d_page_ids, host_page_ids.data(), host_page_ids.size() * sizeof(int32_t),
-                              hipMemcpyHostToDevice, stream));
-      }
+      BindPages({}, stream);
     } else if (base && total_bytes > 0) {
       HIP_OK(hipMemsetAsync(base, 0, total_bytes, stream));
     }
