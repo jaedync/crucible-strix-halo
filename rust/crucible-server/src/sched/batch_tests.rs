@@ -2786,7 +2786,7 @@ fn test_issue_267_cached_followup_not_starved_by_progressing_long_prompt() {
     assert!(s.batch.open(&short_followup, 262_144).expect("open 3"));
     prefill_order.lock().expect("clear").clear();
 
-    // Schedule until the next prefill executes: it MUST pick Request 3 (133 rows), not Request 1 (46,920 rows).
+    // Schedule until the next prefill executes: it MUST pick Request 3 (133 rows), not Request 1 (34,632 rows).
     while prefill_order.lock().expect("order").is_empty() {
         assert!(s.batch.schedule().expect("schedule followup"));
         dec_job.events.drain();
@@ -3128,6 +3128,81 @@ fn test_issue_267_tail_starvation_ages_under_live_decode_and_short_flood() {
         tail_wait.is_some_and(|w| w <= 10.0),
         "4,096-row tail must age ahead within its ~9.19 s tail budget under live decode, got {tail_wait:?}"
     );
+}
+
+#[test]
+fn test_issue_267_rejected_open_does_not_credit_peers_or_clear_owner() {
+    // Regression test for Round 3 M1 + Round 2 L1: a rejected `open` (e.g. kv_pool_busy) must neither
+    // credit waiting peers nor wipe last_prefill_id from the actively progressing prefill owner.
+    let mut s = scripted();
+    s.clock.set(0.0);
+    s.batch.prefill_rows = Some(4096);
+    s.batch.prefill_rate = 1000.0;
+    s.batch.prefill_interleave = 0;
+    s.batch.free_contexts = vec![32_768; 4];
+    s.batch.streams = 4;
+
+    let clock = s.clock.clone();
+    s.link.respond(move |cmd| {
+        let op = cmd.get("op").and_then(Value::as_str).unwrap_or("");
+        let id = int_of(cmd.get("request_id")).unwrap_or(0) as u64;
+        match op {
+            "open" if id == 4 => {
+                clock.advance(0.5);
+                vec![
+                    v(r#"{"event":"error","error":"kv_pool_busy:no_free_pages","recoverable":true}"#),
+                    batch_end("open"),
+                ]
+            }
+            "open" => vec![
+                v(&format!(
+                    r#"{{"event":"opened","request_id":{id},"slot_generation":{id},"slot_context":32768,"cached_tokens":0}}"#
+                )),
+                batch_end("open"),
+            ],
+            "prefill" => {
+                clock.advance(4.0);
+                vec![batch_end("prefill")]
+            }
+            "step" | "verify_step" | "spec_step" => {
+                clock.advance(0.22);
+                vec![token(3, 3, 7), batch_end(op)]
+            }
+            _ => vec![batch_end(op)],
+        }
+    });
+
+    // Request 1 (12K) is shorter than Request 2 (20K), so Request 1 becomes the active prefill owner.
+    let prog = job(&format!(r#"{{"ids": {}, "max_tokens": 16}}"#, range_ids(12_288)));
+    let peer = job(&format!(r#"{{"ids": {}, "max_tokens": 16}}"#, range_ids(20_480)));
+    let dec = job(r#"{"ids": [1, 2], "max_tokens": 100}"#);
+    assert!(s.batch.open(&prog, 32_768).expect("open 1"));
+    assert!(s.batch.open(&peer, 32_768).expect("open 2"));
+    assert!(s.batch.open(&dec, 32_768).expect("open 3"));
+    s.batch.active.get_mut(&3).expect("dec").ready = true;
+    s.batch.active.get_mut(&3).expect("dec").prefilled = 2;
+    s.batch.active.get_mut(&3).expect("dec").last_step = Some(s.clock.monotonic_now());
+    s.batch.last_step = s.clock.monotonic_now();
+
+    // Run one chunk of Request 1 so Request 1 is the active prefill owner.
+    assert!(s.batch.schedule().expect("chunk 1"));
+    assert_eq!(s.batch.active[&1].prefilled, 4096);
+    assert_eq!(s.batch.active[&1].prefill_credit_s, 4.0);
+    assert_eq!(s.batch.active[&2].prefill_credit_s, 0.0);
+
+    // Rejected open (Request 4, 0.5 s) must credit NEITHER Request 1 nor Request 2.
+    let busy = job(&format!(r#"{{"ids": {}, "max_tokens": 16}}"#, range_ids(128)));
+    assert!(!s.batch.open(&busy, 32_768).expect("open 4 busy"));
+    assert_eq!(s.batch.active[&1].prefill_credit_s, 4.0);
+    assert_eq!(s.batch.active[&2].prefill_credit_s, 0.0);
+
+    // Next schedule runs the interleaved decode step (0.22 s): Request 1 MUST still receive decode credit
+    // (owner preserved across rejected open) while stalled peer Request 2 receives 0.0 s.
+    assert!(s.batch.schedule().expect("decode step"));
+    dec.events.drain();
+    assert!((s.batch.active[&1].prefill_credit_s - 4.22).abs() < 1e-9);
+    assert!((s.batch.active[&1].credit_since_prefill_s - 0.22).abs() < 1e-9);
+    assert_eq!(s.batch.active[&2].prefill_credit_s, 0.0);
 }
 
 #[allow(dead_code)] // a type check of the test seam

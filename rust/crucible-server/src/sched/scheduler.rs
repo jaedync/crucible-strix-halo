@@ -64,11 +64,11 @@ pub struct PendingPrefill {
     /// Initial uncached prefill work (tokens + encoder rows) at admission; never shrinks on own progress.
     pub initial_remaining: i64,
     pub admitted_at: f64,
-    /// Seconds of own prefill progress or non-exclusive engine work (decode, close, rejected open) since admission.
+    /// Seconds of own prefill/open progress or owner-scoped non-prefill work since admission.
     pub credit_s: f64,
     /// Monotonic time of the most recent own prefill chunk, or None before first prefill progress.
     pub last_progress_at: Option<f64>,
-    /// Seconds of non-exclusive engine work since last_progress_at.
+    /// Seconds of owner-scoped non-prefill engine work since last_progress_at.
     pub progress_credit_s: f64,
     /// A think-cap continuation: its client already has the turn's first token.
     pub continuation: bool,

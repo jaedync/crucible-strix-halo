@@ -129,11 +129,11 @@ pub struct LiveRequest {
     pub admitted_at: f64,
     /// Initial uncached prefill rows (tokens + encoder rows) captured on opened.
     pub initial_prefill_rows: Option<i64>,
-    /// Seconds of own prefill progress or non-exclusive commands since admission (excluded from starvation aging).
+    /// Seconds of own prefill/open progress or owner-scoped non-prefill commands since admission.
     pub prefill_credit_s: f64,
     /// Monotonic time of this entry's most recent own prefill chunk.
     pub last_prefill_at: Option<f64>,
-    /// Seconds of non-exclusive engine commands since last_prefill_at.
+    /// Seconds of owner-scoped non-prefill commands since last_prefill_at.
     pub credit_since_prefill_s: f64,
     pub prefilled: i64,
     pub(super) prefix_cut: usize,
@@ -1244,6 +1244,8 @@ impl Batch {
             }
             "open" => {
                 // Opens (accepted KV restores or rejected validations) never credit waiting peers.
+                // Only an accepted peer open clears last_prefill_id so rejected polls do not strip
+                // decode credit from an actively progressing prompt.
                 if !rejected {
                     for &id in selected {
                         if let Some(entry) = self.active.get_mut(&id) {
@@ -1255,9 +1257,9 @@ impl Batch {
                             }
                         }
                     }
-                }
-                if self.last_prefill_id.is_some_and(|owner| !selected.contains(&owner)) {
-                    self.last_prefill_id = None;
+                    if self.last_prefill_id.is_some_and(|owner| !selected.contains(&owner)) {
+                        self.last_prefill_id = None;
+                    }
                 }
             }
             _ => {
@@ -3054,6 +3056,7 @@ impl Batch {
     pub fn finish(&mut self) {
         let mut admission = lock(&self.shared.admission);
         self.active.clear();
+        self.last_prefill_id = None;
         self.waiting.clear();
         self.paused.clear();
         self.resuming_job = None;
