@@ -1866,6 +1866,20 @@ int main() {
     // Oversized read (350 B > room 300 B) with tight host RAM (reserve + 200 B) evicts Session tail, keeps Shared.
     assert(mixed.MakeRoom(350, reserve + 200));
     assert(mixed.Bytes() == 100 && mixed.Find(ids, policy, 39, 40, 8));
+
+    // Unrelated Session save can evict another session's Shared frontier when no Session victim exists,
+    // while a session never evicts its own Shared frontier (served_cache_soak_test regression).
+    BatchConversationCache<Snapshot> cross(100, ledger, 2, 0, false);
+    const auto other = Tokens(9000, 40);
+    assert(cross.Capture(ids, policy, {16, CacheRetention::Shared}, 100, reserve + 4096, [&] { return snapshot(16); }));
+    assert(!cross.Capture(ids, policy, {24, CacheRetention::Session}, 100, reserve + 4096, [&] { return snapshot(24); }));
+    assert(std::string_view(cross.LastRefusal()) == "protected");
+    assert(cross.Capture(other, policy, {16, CacheRetention::Session}, 100, reserve + 4096, [&] {
+      auto s = std::make_shared<Snapshot>(); s->hist.assign(other.begin(), other.begin() + 16);
+      s->resume.length = 16; s->resume.prompt_only = true; s->resume.prompt_boundary = 39; s->bytes.resize(32);
+      return std::shared_ptr<const Snapshot>(s);
+    }));
+    assert(!cross.Find(ids, policy, 39, 40, 8) && cross.Find(other, policy, 39, 40, 8));
   }
   assert(ledger->allocated == ledger->released);
 }

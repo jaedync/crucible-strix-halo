@@ -315,7 +315,8 @@ class BatchConversationCache {
     auto replaced = trusted ? Supersede(hist, policy, [](const Entry& entry) {
       return entry.retention == CacheRetention::Session;
     }) : Supersession{};
-    if (!Admit(bytes, available, CacheRetention::Session, resident, !trusted, share, &replaced.fallback))
+    if (!Admit(bytes, available, CacheRetention::Session, resident, !trusted, share, &replaced.fallback, true, hist,
+               &policy))
       return Unmark(replaced.marked, refusal_);
     try {
       auto lease = std::make_shared<MemoryLease>(ledger_, bytes);
@@ -360,7 +361,8 @@ class BatchConversationCache {
     // Admit counts older superseded points first and defers the deepest when host memory allows.
     const bool proven = proven_before || ExtendsProven(ids.first(frontier.position), policy);
     const uint64_t lineage = LineageFor(ids.first(frontier.position), policy);  // the miss ledger, before eviction
-    if (!Admit(bytes, available, frontier.retention, false, frontier.speculative, share, &replaced.fallback))
+    if (!Admit(bytes, available, frontier.retention, false, frontier.speculative, share, &replaced.fallback, true,
+               ids.first(frontier.position), &policy))
       return Unmark(replaced.marked, refusal_);
     try {
       auto lease = std::make_shared<MemoryLease>(ledger_, bytes);
@@ -1238,7 +1240,8 @@ class BatchConversationCache {
   // next turn of a session that has no slot (tests/slot_copy_soak_test.cpp).
   bool Admit(size_t bytes, uint64_t available, CacheRetention incoming,
              bool resident = false, bool speculative = false, const SharedSave& share = {},
-             DeferredEviction* deferred = nullptr, bool check_budget = true) {
+             DeferredEviction* deferred = nullptr, bool check_budget = true,
+             std::span<const int> incoming_key = {}, const ConversationPolicy* incoming_policy = nullptr) {
     std::lock_guard lock(index_mutex_);
     const uint64_t reserve = std::max<uint64_t>(HostReserve(), keep_free_);
     const size_t host_bytes = share.host_bytes && share.host_bytes < bytes ? share.host_bytes : bytes;
@@ -1272,8 +1275,12 @@ class BatchConversationCache {
     if (cache_.ReserveHost(bytes, host_bytes, available, reserve, [&](const Item& item) {
           const int tier = plan.at(&item);
           if (Held(item) || PdLeased(item)) return int(kKept);
-          // A first turn can save its shared prefix before any other branch exists.
-          if (incoming == CacheRetention::Session && item.snapshot->retention == CacheRetention::Shared)
+          // A Session save never evicts a Shared prefix that its own key extends (first-turn shared
+          // frontier before any peer branch exists), and a Session disk read keeps Shared prefixes intact.
+          if (incoming == CacheRetention::Session && item.snapshot->retention == CacheRetention::Shared &&
+              (reading_ ||
+               (incoming_policy && item.policy == *incoming_policy && item.ids.size() <= incoming_key.size() &&
+                std::equal(item.ids.begin(), item.ids.end(), incoming_key.begin()))))
             return int(kKept);
           // A speculative save never takes a client prompt's state that waits for its session's next turn, nor the
           // Shared floor (load-miss: the tail of short-1 turn 1 took the system prefix, then left itself).
@@ -1286,6 +1293,11 @@ class BatchConversationCache {
           if (newest_.contains(&item)) return int(kNewest);
           if (&item == shared_floor_) return int(kSharedFloor);
           if (alone.contains(&item)) return int(kWaitingAlone);
+          // For a Session save, keep unrelated Shared prefixes behind evictable Session entries (including kNewest),
+          // while still allowing eviction to disk under multi-session pressure.
+          if (incoming == CacheRetention::Session && item.snapshot->retention == CacheRetention::Shared &&
+              tier >= kTrial && tier < kWaiting)
+            return int(kWaiting);
           return tier;
         }, freed, deferred, check_budget)) {
       SpillVictims(available, host_bytes);
