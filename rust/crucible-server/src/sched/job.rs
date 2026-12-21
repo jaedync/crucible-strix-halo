@@ -30,6 +30,8 @@ pub struct SchedJob {
     pub bounded_at: Option<i64>,
     pub markers: [i64; 3],
     pub tool_seqs: Option<(Vec<i64>, Vec<i64>)>,
+    /// True when the loaded engine runs fresh prompt prefill with native experts (`think_moe_start` ready).
+    pub native_think_prefill: bool,
     pub tool_match: Mutex<usize>,
     session_key: AtomicU64,
     /// Nonzero only for a warm estimate that can be corrected once at open.
@@ -50,6 +52,7 @@ pub struct JobParts {
     pub bounded_at: Option<i64>,
     pub markers: [i64; 3],
     pub tool_seqs: Option<(Vec<i64>, Vec<i64>)>,
+    pub native_think_prefill: bool,
 }
 
 impl JobParts {
@@ -64,6 +67,7 @@ impl JobParts {
             bounded_at: None,
             markers: lines::MARKERS,
             tool_seqs: None,
+            native_think_prefill: false,
         }
     }
 }
@@ -87,6 +91,7 @@ impl SchedJob {
             bounded_at: parts.bounded_at,
             markers: parts.markers,
             tool_seqs: parts.tool_seqs,
+            native_think_prefill: parts.native_think_prefill,
             tool_match: Mutex::new(tool_match),
             session_key: AtomicU64::new(0),
             pd_threshold: AtomicUsize::new(0),
@@ -174,15 +179,19 @@ impl SchedJob {
     }
 
     /// Routing that alters the prompt KV prefix. Sampling alone does not.
-    /// When `think_moe_start >= prompt_len` (with no routed range past it), prompt prefill
-    /// uses native experts and shares KV prefixes, slot affinity, and prefill batches with stock turns.
+    /// Matches `NemoSession::PromptRouteFor`: when `think_moe_start >= prompt_len` (without a
+    /// malformed end before it) or when the engine uses native prompt prefill on fresh turns
+    /// (`native_think_prefill && start < 0 && end <= 0`), prompt prefill runs with native experts
+    /// and shares KV prefixes, slot affinity, and prefill batches with stock turns.
     pub(super) fn thinking_routes(&self) -> Option<[i64; 6]> {
         let field = |key: &str| lines::int_of(self.payload.fields.get(key));
         let k = field("think_moe_top_k")?;
         let start = field("think_moe_start").unwrap_or(-1);
         let end = field("think_moe_end").unwrap_or(-1);
         let prompt_len = self.ids_len();
-        if prompt_len > 0 && start >= prompt_len && end <= start {
+        let native_start = start >= prompt_len && (end < 0 || end == start);
+        let native_fresh = self.native_think_prefill && start < 0 && end <= 0;
+        if prompt_len > 0 && (native_start || native_fresh) {
             return None;
         }
         Some([

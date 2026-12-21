@@ -1,7 +1,7 @@
 //! Unit tests of the batch worker on a scripted engine (the object.__new__(BatchedEngineBackend) tests of
 //! server/tests/test_batch_backend.py, test_batch_scheduler.py, test_sched_l2.py, test_spec_span_server.py and
 //! test_ready_model.py). Each test names the Python test that it mirrors.
-use super::backend::{batch_submit_for_test, EngineConfig, Shared, SubmitOptions};
+use super::backend::{batch_submit_for_test, build_job, EngineConfig, Shared, SubmitOptions};
 use super::batch::{Batch, LiveRequest, StageReply, SPEC_SPAN_MAX, STAGE_MIN_TOKENS};
 use super::batch_backend::{plan, BatchOptions, ReadyCheck};
 use super::error::SchedError;
@@ -1638,6 +1638,86 @@ fn stock_addons_and_sampling_only_keep_cold_prefill_batching() {
     s.batch.active.insert(4, live(job_with(wide_routed, 79)));
     let pending = s.batch.pending_prefills();
     assert_eq!(s.batch.prefill_batch_candidates(1, &pending).unwrap(), vec![1, 2, 3]);
+}
+
+#[test]
+fn build_job_native_prefill_shares_prefix_slot_and_batching_across_fresh_nano_routes() {
+    let ids: Vec<i64> = (1..=65).collect();
+    let mut nano_cfg = EngineConfig { context: 4096, ..Default::default() };
+    nano_cfg.model.arch = "nemochonk".into();
+    nano_cfg.model_reported = true;
+    nano_cfg.think_moe_start_ready = true;
+    nano_cfg.think_moe_top_k_max = 32;
+    nano_cfg.markers = [35, 9, 2];
+    let nano_shared = Shared::new(
+        nano_cfg.clone(),
+        Arc::new(super::clock::FakeClock::default()),
+        Arc::new(super::lines::CaptureSink::default()),
+    );
+
+    let mut legacy_cfg = nano_cfg;
+    legacy_cfg.model.arch = "qwen4_exp".into();
+    legacy_cfg.think_moe_start_ready = false;
+    let legacy_shared = Shared::new(
+        legacy_cfg,
+        Arc::new(super::clock::FakeClock::default()),
+        Arc::new(super::lines::CaptureSink::default()),
+    );
+
+    let make_req = |k: Option<i64>, thinking: bool, phase_prompt: Option<i64>| {
+        let mut r = crate::request::Request::new("chat", "nano", 100, 0);
+        r.enable_thinking = thinking;
+        r.in_thinking = Some(thinking);
+        r.think_moe_top_k = k;
+        r.phase_prompt = phase_prompt;
+        r
+    };
+
+    let stock = build_job(&nano_shared, &ids, &make_req(None, true, None), &SubmitOptions::default()).unwrap();
+    let fresh_k14 = build_job(&nano_shared, &ids, &make_req(Some(14), true, None), &SubmitOptions::default()).unwrap();
+    let fresh_k12 = build_job(&nano_shared, &ids, &make_req(Some(12), true, None), &SubmitOptions::default()).unwrap();
+    let fresh_no_think =
+        build_job(&nano_shared, &ids, &make_req(Some(14), false, None), &SubmitOptions::default()).unwrap();
+    // Fresh Nano requests keep the PR #265 wire contract (no think_moe_start on initial turns).
+    assert!(!fresh_k14.payload.fields.contains_key("think_moe_start"));
+
+    // Continuation Nano request has think_moe_start < ids.len() and alters prompt prefix past prompt_len.
+    let mut cont_ids = ids.clone();
+    cont_ids.extend_from_slice(&[100, 101, 102]);
+    let cont_k14 =
+        build_job(&nano_shared, &cont_ids, &make_req(Some(14), true, Some(65)), &SubmitOptions::default()).unwrap();
+    assert_eq!(int_of(cont_k14.payload.fields.get("think_moe_start")), Some(65));
+
+    // Non-Nano engine (think_moe_start_ready = false) widens prompt prefill and stays isolated.
+    let legacy_k14 =
+        build_job(&legacy_shared, &ids, &make_req(Some(14), true, None), &SubmitOptions::default()).unwrap();
+
+    // 1. Prefix admission coalescing (common_rows).
+    assert_eq!(super::prefix_admission::common_rows(&stock, &fresh_k14, 64, 1), 64);
+    assert_eq!(super::prefix_admission::common_rows(&fresh_k14, &fresh_k12, 64, 1), 64);
+    assert_eq!(super::prefix_admission::common_rows(&stock, &fresh_no_think, 64, 1), 64);
+    assert_eq!(super::prefix_admission::common_rows(&stock, &cont_k14, 64, 1), 0);
+    assert_eq!(super::prefix_admission::common_rows(&stock, &legacy_k14, 64, 1), 0);
+
+    // 2. Slot affinity session key.
+    assert_eq!(Batch::job_session_key(&stock), Batch::job_session_key(&fresh_k14));
+    assert_eq!(Batch::job_session_key(&fresh_k14), Batch::job_session_key(&fresh_k12));
+    assert_eq!(Batch::job_session_key(&stock), Batch::job_session_key(&fresh_no_think));
+    assert_ne!(Batch::job_session_key(&stock), Batch::job_session_key(&cont_k14));
+    assert_ne!(Batch::job_session_key(&stock), Batch::job_session_key(&legacy_k14));
+
+    // 3. Cold short-prompt prefill batching.
+    let mut s = backend_with(&[]);
+    s.batch.prefill_batch_op = true;
+    s.batch.prefill_rows = Some(4096);
+    s.batch.active.insert(1, live(stock));
+    s.batch.active.insert(2, live(fresh_k14));
+    s.batch.active.insert(3, live(fresh_k12));
+    s.batch.active.insert(4, live(fresh_no_think));
+    s.batch.active.insert(5, live(cont_k14));
+    s.batch.active.insert(6, live(legacy_k14));
+    let pending = s.batch.pending_prefills();
+    assert_eq!(s.batch.prefill_batch_candidates(1, &pending).unwrap(), vec![1, 2, 3, 4]);
 }
 
 #[test]

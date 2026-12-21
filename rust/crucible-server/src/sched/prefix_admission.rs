@@ -49,7 +49,7 @@ fn text(job: &SchedJob) -> Option<Ids<'_>> {
     }
 }
 
-fn common_rows(a: &SchedJob, b: &SchedJob, limit: usize, grid: usize) -> usize {
+pub(super) fn common_rows(a: &SchedJob, b: &SchedJob, limit: usize, grid: usize) -> usize {
     // Each Batch has one loaded model, numerics mode, grid and cache. Compare the per-turn state here.
     if a.spec() != b.spec()
         || a.thinking_routes() != b.thinking_routes()
@@ -210,6 +210,11 @@ mod tests {
         assert_ne!(Batch::job_session_key(&stock), Batch::job_session_key(&resumed_s3));
         assert_ne!(Batch::job_session_key(&resumed_s3), Batch::job_session_key(&resumed_s2));
         assert_eq!(common_rows(&resumed_s3, &make(14, Some(3), None), 4, 2), 4);
+
+        // Malformed synthetic payload with 0 <= think_moe_end < think_moe_start == prompt_len stays isolated (L1).
+        let malformed = make(14, Some(5), Some(2));
+        assert_eq!(common_rows(&stock, &malformed, 4, 2), 0);
+        assert_ne!(Batch::job_session_key(&stock), Batch::job_session_key(&malformed));
     }
 
     proptest! {

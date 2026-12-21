@@ -1414,6 +1414,7 @@ pub fn build_job(
             bounded_at: if bounded { options.think_cap } else { None },
             markers,
             tool_seqs,
+            native_think_prefill: config.think_moe_start_ready,
         },
         payload.prompt,
     );
