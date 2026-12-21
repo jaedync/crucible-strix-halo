@@ -60,12 +60,18 @@ The packed path preserves the projected arithmetic of the MXFP8 control. MXFP8 r
 
 Include `engine/model/nemochonk/kernels/huffman_device.h` for the 3072-column head and unscaled BF16 matrices.
 Use `huffman::Pack` once on the row-major host data. Upload the words, row descriptors and table into separate device allocations.
-Construct `huffman::View{words, index, table, word_count, n, escape_bits}` from those addresses and the host metadata.
-Use `huffman::Project(view, x, y, R, stream)` with R from 1 to 4. The contiguous output has shape [R,n].
-Keep the four-chain order in `DenseDecode` as the control. Native fallback rows preserve the same order.
+Set `groups = n*K/3072` for a row-major matrix with n outputs and K columns.
+Construct `huffman::View{words, index, table, word_count, groups, escape_bits}` from those addresses and the host metadata.
+Use `huffman::Project<K>(view, x, y, R, stream)` for R from 1 to 8. The contiguous output has shape [R,n].
+For K=3072, each lane uses four FMA chains and an ascending XOR reduction.
+For K=768 or 1536, each lane uses one chain and a descending reduction.
+Native fallback groups use the same order as compressed groups.
+
+For exact trunk projections, use `huffman::ProjectExact`. Pass the scratch capacity in BF16 elements.
+For R above 8, this function restores all groups and calls `DenseDecode` with the original dimensions.
 
 For prefill, `huffman::ExpandRows(view, first, count, scratch, stream)` writes `count*3072` BF16 values, starting at scratch[0].
-Use the same stream for the next dense projection. Set the output address to `y+first` and the stride to n.
+Use the same stream for the next dense projection. Set the output address to `y+first*(3072/K)` and the stride to n.
 Reuse the workspace for the next matrix or range. The largest GDP projection needs 54 MiB to restore all rows at once.
 Use `DenseDecode` for exact arithmetic. A short output window can also use `huffman::Project` directly.
 
@@ -118,6 +124,7 @@ done
 ./huffman_bench "$MODEL/consolidated-00004-of-00004.safetensors" 12849768 262144
 ./huffman_bench "$MODEL/consolidated-00001-of-00004.safetensors" 288793874 12288
 ./trunk_bench --self-test
+./trunk_bench --exact
 ./trunk_bench "$MODEL" --prefill
 for shard in 1 2 3; do
   ./trunk_bench "$MODEL" "$shard" > "trunk-$shard.log"
@@ -127,6 +134,12 @@ done
 The native linear test uses one complete expert and 256 dense rows. It also tests the routing permutations with synthetic IDs.
 The performance probe loads all 512 layer-12 experts in numeric order and uses synthetic, balanced top-10 routes.
 Only use the benchmark offsets with the pinned checkpoint. The Huffman probe compares the stored BF16 values without MXFP8 preparation.
+
+The `--exact` probe compares eight synthetic shapes at R=1, 4 and 8.
+It checks each FP32 output against `DenseDecode` and flushes 64 MiB before each timed launch.
+Use the CMake target `nemochonk_huffman_gpu` for full GPU parity checks, including prefill and native fallback.
+Use `nemochonk_huffman_test --full` to check every output with the CPU reduction models.
+Run `nemochonk_huffman_test --encode` to time CPU encoding for all 201 added target and draft matrices.
 
 Run `python3 bench/nemochonk_kernels/trunk_stats.py "$OUT"/trunk-*.log` from the repository root.
 The summary requires all 420 unscaled BF16 matrices and zero-ULP output checks. It rejects incomplete ABBA data.

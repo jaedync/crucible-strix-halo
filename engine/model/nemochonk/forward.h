@@ -1035,7 +1035,7 @@ class Network final : public Model {
       else HIP_OK(kernels::g64::Project<false>(w.q8,x,y,m,prefill_,DecodeProjection(m)));
       return;
     }
-    gpu::Dense(w.bf,x,y,m,n,k,true);
+    gpu::ProjectLossless(&a_->gpu,w.lossless,x,y,m,n,k);
 #else
     Linear(y,x,w,nullptr,m,n,k);
 #endif
@@ -1126,12 +1126,12 @@ class Network final : public Model {
       HIP_OK(kernels::g64::ProjectLogits(w.logits,packed,a_->routing,m));
       io={a_->expert_mid,a_->routing,a_->heads,kernels::kGdpInput,kernels::kGdpLogits,kernels::kGdpOutput,true};
     } else if (exact_) {
-      gpu::ProjectLossless(&a_->gpu,w.q,a_->x,a_->q,m,true);
-      gpu::ProjectLossless(&a_->gpu,w.k,a_->x,a_->k,m,true);
-      gpu::ProjectLossless(&a_->gpu,w.v,a_->x,a_->v,m,true);
-      gpu::ProjectLossless(&a_->gpu,w.gate,a_->x,a_->gate,m,true);
-      gpu::Dense(w.decay,a_->x,a_->decay,m,24,kWidth,true);
-      gpu::Dense(w.beta,a_->x,a_->beta,m,72,kWidth,true);
+      gpu::ProjectLossless(&a_->gpu,w.q,a_->x,a_->q,m,kWidth);
+      gpu::ProjectLossless(&a_->gpu,w.k,a_->x,a_->k,m,9216);
+      gpu::ProjectLossless(&a_->gpu,w.v,a_->x,a_->v,m,4608);
+      gpu::ProjectLossless(&a_->gpu,w.gate,a_->x,a_->gate,m,1536);
+      gpu::ProjectLossless(&a_->gpu,w.decay,a_->x,a_->decay,m,24);
+      gpu::ProjectLossless(&a_->gpu,w.beta,a_->x,a_->beta,m,72);
       io={a_->q,a_->decay,a_->heads,kWidth,24,1536,true,a_->k,a_->v,a_->gate,a_->beta};
     } else {
       // GDP and MoE run on separate layers. Reuse the two expert buffers

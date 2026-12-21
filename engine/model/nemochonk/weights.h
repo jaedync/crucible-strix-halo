@@ -129,6 +129,12 @@ inline void CheckScales(const std::string& name, const uint8_t* src, size_t byte
   }
 }
 
+// Only unscaled, non-vision matrices reach this check. Embeddings need
+// random access, and the four-tap filters feed the recurrent kernel.
+inline bool LosslessProjection(std::string_view key, int width) {
+  return key!="tok_embeddings" && (width==kWidth || width==1536 || width==kLatent);
+}
+
 #ifdef __HIPCC__
 // Build these before allocating the expert arenas. The largest transient pair
 // (the BF16 head and its host encoding) never overlaps the full resident model.
@@ -401,7 +407,7 @@ class Weights {
         Buffer::Upload(scales.Data(),qs.data(),qs.size()*sizeof(float));
         scaled_[key].Load(reinterpret_cast<uint16_t*>(source.Data()),reinterpret_cast<float*>(scales.Data()),
                           n,k,reinterpret_cast<int*>(error.Data()));
-      } else if (key=="output" || (k==kWidth && (n==9216 || n==4608 || n==kWidth || n==1536))) {
+      } else if (LosslessProjection(key,k)) {
         std::vector<uint16_t> raw(size_t(n)*k);
         read(name,raw.data());
         lossless_[key].Load(raw);
@@ -493,8 +499,8 @@ using BfWeight = const uint16_t*;
 using WideLogits = const float*;
 using Quantized = kernels::g64::Matrix;
 struct Scaled { kernels::Mx8Matrix mx; Quantized q8; int n; BfWeight raw=nullptr; int k=0; };
-struct Plain { BfWeight bf; Quantized q8; };
 using Lossless = kernels::huffman::View;
+struct Plain { Lossless lossless; Quantized q8; };
 #else
 using WideLogits = BfWeight;
 using Plain = BfWeight;
@@ -512,8 +518,7 @@ struct ExpertWeights {
   DenseWeights shared;
 };
 struct RecurrentWeights {
-  Lossless q,k,v,gate;
-  BfWeight decay,beta;
+  Lossless q,k,v,gate,decay,beta;
   Plain out;
 #ifdef __HIPCC__
   kernels::GdpWeights params;
@@ -639,8 +644,8 @@ struct WeightPlan {
   }
   Plain Projection(const std::string& key) const {
 #ifdef __HIPCC__
-    if (!w_.Exact()) return {nullptr,w_.Q8(key)};
-    return {w_.Bf(key+".weight"),{}};
+    if (!w_.Exact()) return {{},w_.Q8(key)};
+    return {View(key),{}};
 #else
     return w_.Bf(key+".weight");
 #endif
@@ -655,11 +660,11 @@ struct WeightPlan {
   }
   RecurrentWeights GdpLayer(const std::string& p, int index) const {
 #ifdef __HIPCC__
-    if (!w_.Exact()) return {{},{},{},{},nullptr,nullptr,Projection(p+"wo"),w_.Gdp(index),
+    if (!w_.Exact()) return {{},{},{},{},{},{},Projection(p+"wo"),w_.Gdp(index),
                               w_.Q8(p+"input"),w_.Q8(p+"logits")};
 #endif
     return {View(p+"wq"),View(p+"wk"),View(p+"wv"),View(p+"wo_gate"),
-            w_.Bf(p+"w_decay.weight"),w_.Bf(p+"w_beta.weight"),Projection(p+"wo"),
+            View(p+"w_decay"),View(p+"w_beta"),Projection(p+"wo"),
 #ifdef __HIPCC__
             w_.Gdp(index),{},{}};
 #else

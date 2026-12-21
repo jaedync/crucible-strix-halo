@@ -43,7 +43,7 @@ struct AttentionScratch {
 };
 
 struct Scratch {
-  // Input preparation, exact GDP expansion, attention and routed W2 run
+  // Input preparation, exact weight expansion, attention and routed W2 run
   // in disjoint phases. Each consumer finishes before the next write.
   union {
     float prepared[kChunk*kDenseWidth];
@@ -316,18 +316,8 @@ inline void Experts(Scratch* a, k::ExpertTable table, const int* ids, float* dow
   HIP_OK(project(table,ids,m,mid,out,true,false,nullptr));
 }
 
-inline void Dense(BfWeight weights, const float* x, float* y, int m, int n, int width, bool exact) {
-  if (exact || m<=kMaxVerify) HIP_OK(k::DenseDecode(weights,x,y,m,n,width,n,nullptr));
-  else HIP_OK(k::DensePanel(weights,x,y,m,n,width,n,nullptr));
-}
-
-inline void ProjectLossless(Scratch* a, Lossless view, const float* x, float* y, int m, bool exact) {
-  if (m<=kMaxVerify) {
-    HIP_OK(k::huffman::Project(view,x,y,m,nullptr));
-    return;
-  }
-  HIP_OK(k::huffman::ExpandRows(view,0,view.rows,a->expanded,nullptr));
-  Dense(a->expanded,x,y,m,view.rows,kWidth,exact);
+inline void ProjectLossless(Scratch* a, Lossless view, const float* x, float* y, int m, int n, int width=kWidth) {
+  HIP_OK(k::huffman::ProjectExact(view,x,y,m,n,width,a->expanded,std::size(a->expanded),nullptr));
 }
 
 __global__ void PackDraft(const float* key, const float* value, k::DsaDraftRow* rows,

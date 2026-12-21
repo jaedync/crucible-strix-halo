@@ -4,6 +4,7 @@
 #include "../../engine/model/nemochonk/kernels/huffman_device.h"
 #include "../../engine/model/nemochonk/kernels/panel.h"
 #include "measure.h"
+#include "../../tests/nemochonk/huffman_fixture.h"
 #include "trunk_data.h"
 #include <bit>
 #include <cstring>
@@ -42,7 +43,7 @@ struct Probe {
 
   Probe(const trunk::Matrix& m,const h::Packed& p) :
     native(m.data),words(p.words),lut(std::vector<uint32_t>(p.table.begin(),p.table.end())),
-    index(p.rows),input(Input(m.k)),plain(m.n*4+32),packed(m.n*4+32),rows(m.n),k(m.k),
+    index(p.rows),input(Input(m.k,8)),plain(m.n*8+32),packed(m.n*8+32),rows(m.n),k(m.k),
     blocks((p.rows.size()+h::kWaves-1)/h::kWaves),escape(p.escape_bits) {}
 
   h::View View() const {
@@ -64,13 +65,8 @@ struct Probe {
       h::FourTap<<<(rows+255)/256,256>>>(native.ptr,input.ptr,plain.ptr,rows);
       return hipGetLastError();
     }
-    if constexpr (Batch==1) {
-      if (k==4) return Huff<4,1>();
-      if (k==768) return Huff<768,1>();
-      if (k==1536) return Huff<1536,1>();
-    }
-    if (k!=3072) return hipErrorInvalidValue;
-    return h::Project(View(),input.ptr,packed.ptr,Batch,nullptr);
+    if constexpr (Batch==1) if (k==4) return Huff<4,1>();
+    return h::ProjectExact(View(),input.ptr,packed.ptr,Batch,rows,k,nullptr,0,nullptr);
   }
 
   void Reset() {
@@ -152,6 +148,20 @@ void Prefill(measure::Timer& timer,const trunk::Matrix& m) {
   timer.Compare("unpack_"+std::to_string(m.n),0,2.*tokens*m.k*m.n,launch);
 }
 
+void Exact(measure::Timer& timer) {
+  for (const auto s : huffman_fixture::shapes) {
+    trunk::Matrix m{std::to_string(s.n)+"x"+std::to_string(s.k),s.n,s.k,
+                    huffman_fixture::Weights(s.n,s.k,false)};
+    const auto packed=h::Pack(m.data);
+    std::printf("matrix %s raw=%zu packed=%zu fallback=%zu flush_mib=64\n",
+                m.name.c_str(),m.data.size()*2,packed.Bytes(),packed.RawRows());
+    Probe p(m,packed);
+    p.Compare<1>(timer,m.name);
+    p.Compare<4>(timer,m.name);
+    p.Compare<8>(timer,m.name);
+  }
+}
+
 void Synthetic(measure::Timer& timer) {
   std::mt19937 rng(0xbaf);
   for (int width:{4,768,1536,3072}) {
@@ -177,7 +187,8 @@ void Synthetic(measure::Timer& timer) {
 
 int main(int argc,char** argv) try {
   measure::Timer timer;
-  if (argc==2 && std::string(argv[1])=="--self-test") Synthetic(timer);
+  if (argc==2 && std::string_view(argv[1])=="--exact") Exact(timer);
+  else if (argc==2 && std::string_view(argv[1])=="--self-test") Synthetic(timer);
   else if (argc==3 && std::string_view(argv[2])=="--prefill") {
     trunk::Each(argv[1],1,[&](const auto& m) {
       if (m.name=="layers.0.attention.wk.weight" || m.name=="layers.0.attention.wv.weight") Prefill(timer,m);
@@ -188,7 +199,7 @@ int main(int argc,char** argv) try {
     int shard=id[0]-'0';
     auto count=trunk::Each(argv[1],shard,[&](const auto& m){Test(timer,m,argc==4);});
     std::printf("complete shard=%d matrices=%d\n",shard,count);
-  } else throw std::runtime_error("usage: trunk_bench --self-test | CHECKPOINT --prefill | CHECKPOINT SHARD_NUMBER [--all-widths]");
+  } else throw std::runtime_error("usage: trunk_bench --exact | --self-test | CHECKPOINT --prefill | CHECKPOINT SHARD_NUMBER [--all-widths]");
   return 0;
 } catch (const std::exception& ex) {
   std::fprintf(stderr,"trunk: %s\n",ex.what());
