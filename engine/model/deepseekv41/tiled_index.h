@@ -18,18 +18,20 @@ __global__ void __launch_bounds__(256) Dsv41TiledIndexKernel(
   const size_t m_stride = static_cast<size_t>(mask_stride > 0 ? mask_stride : cols);
   const size_t s_offset = static_cast<size_t>(row) * s_stride + first;
   const size_t m_offset = static_cast<size_t>(row) * m_stride + first;
-  if (rem <= 0) {
+  if (!Dsv41IndexTileActive(mask ? mask + m_offset : nullptr, rem)) {
     if (threadIdx.x < keys_per_tile && first + threadIdx.x < cols) scores[s_offset + threadIdx.x] = -INFINITY;
     return;
   }
   __shared__ float sums[8][keys_per_tile];
   float kv[keys_per_tile][4];
   float acc[keys_per_tile] = {};
+  const auto* tile = keys.IndexTileBase(first);
 #pragma unroll
   for (int i = 0; i < keys_per_tile; ++i) {
+    const auto* key = i < rem ? keys.IndexTileRow(tile, first, i) : nullptr;
 #pragma unroll
     for (int d = 0; d < 4; ++d) {
-      kv[i][d] = i < rem ? keys.Load<true>(first + i, 128, d * 32 + lane) : 0.0f;
+      kv[i][d] = i < rem ? keys.Load<true>(key, 128, d * 32 + lane) : 0.0f;
     }
   }
 #pragma unroll
@@ -72,11 +74,12 @@ __global__ void __launch_bounds__(256) Dsv41PackIndexKernel(
     const int row = start + n;
     if (!query && row >= cols) break;
     const int dst = query ? row + cols : row;
+    const auto* key = query ? nullptr : k.Row<true>(row, 128);
     float value[4], amax = 0;
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
       const int j = row * 128 + i * 32 + lane;
-      value[i] = query ? q[j] : k.Load<true>(row, 128, i * 32 + lane);
+      value[i] = query ? q[j] : k.Load<true>(key, 128, i * 32 + lane);
       amax = fmaxf(amax, fabsf(value[i]));
     }
     amax = Dsv41WaveMax(amax);

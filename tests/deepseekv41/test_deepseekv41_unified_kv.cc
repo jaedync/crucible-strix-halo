@@ -9,6 +9,7 @@
 #include "../../engine/runtime/ablate_request.h"
 
 #include "../spill_test_helpers.h"
+#include "paged_key_reads.h"
 
 #include <algorithm>
 #include <cassert>
@@ -2509,6 +2510,7 @@ static void TestPartialTailsAfterSpill() {
 int main() {
   TestPartialDiskSnapshot();
   TestPartialTailsAfterSpill();
+  test_util::TestPagedKeyReads();
   TestShutdownWriteThrough();
   TestSpillUpgradesDSparkWindow();
   TestExactFlashByteMath();
