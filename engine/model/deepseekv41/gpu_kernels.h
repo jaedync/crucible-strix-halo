@@ -2968,36 +2968,40 @@ Dsv41MoeExactGemvKernel(const Dsv41DeviceExpert* __restrict__ experts, const int
   }
 }
 
-// On-GPU small-row (rows <= 8, total_slots <= 64) expert grouper: deduplicates repeated experts across verify/draft
-// tokens with ZERO host sync! Each bucket holds up to 8 slots sharing the same expert_id.
-// Grid: 1, Block: 32.
+// Groups the route slots of one decode pass by expert, with no host sync. A bucket holds up to max_rows slots of
+// one expert. The newest bucket of an expert is in `last`, so the work is linear in the slots: a pass of 48 rows
+// has 288 slots and more than 100 experts. Grid: 1, Block: 32.
 __global__ void __launch_bounds__(32)
 Dsv41MoeGroupSmallRowsKernel(const int* __restrict__ ids, int total_slots, Dsv41MoeSmallBucket* __restrict__ buckets,
                              int* __restrict__ d_n_unique, int max_rows = 8) {
-  if (threadIdx.x != 0) return;
-  int n_unique = 0;
-  for (int s = 0; s < total_slots; ++s) {
-    const int e = ids[s];
-    if (e < 0) continue;
-    int found = -1;
-    for (int b = 0; b < n_unique; ++b) {
-      if (buckets[b].expert_id == e && buckets[b].count < min(max_rows, 8)) {
-        found = b;
-        break;
+  __shared__ short route[kDsv41GroupSlots], last[kDsv41GroupExperts];
+  __shared__ Dsv41MoeSmallBucket local[kDsv41GroupSlots];
+  __shared__ int n_unique;
+  const int lane = threadIdx.x, cap = min(max_rows, 8);
+  if (total_slots > kDsv41GroupSlots) return;  // The caller selects this kernel only up to this count.
+  for (int s = lane; s < total_slots; s += 32) route[s] = static_cast<short>(ids[s]);
+  for (int e = lane; e < kDsv41GroupExperts; e += 32) last[e] = -1;
+  __syncthreads();
+  if (lane == 0) {
+    int n = 0;
+    for (int s = 0; s < total_slots; ++s) {
+      const int e = route[s];
+      if (e < 0) continue;
+      const int b = last[e];
+      if (b >= 0 && local[b].count < cap) {
+        local[b].slots[local[b].count++] = s;
+        continue;
       }
+      local[n].expert_id = e;
+      local[n].count = 1;
+      local[n].slots[0] = s;
+      last[e] = static_cast<short>(n++);
     }
-    if (found >= 0) {
-      const int c = buckets[found].count;
-      buckets[found].slots[c] = s;
-      buckets[found].count = c + 1;
-    } else {
-      buckets[n_unique].expert_id = e;
-      buckets[n_unique].count = 1;
-      buckets[n_unique].slots[0] = s;
-      ++n_unique;
-    }
+    n_unique = n;
+    *d_n_unique = n;
   }
-  *d_n_unique = n_unique;
+  __syncthreads();
+  for (int b = lane; b < n_unique; b += 32) buckets[b] = local[b];
 }
 
 #if defined(__HIP_DEVICE_COMPILE__)

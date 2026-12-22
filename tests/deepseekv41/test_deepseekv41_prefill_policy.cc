@@ -184,7 +184,48 @@ static void TestMixedWidths() {
   CHECK(!Dsv41MoeWidths::Detect(experts).Fast());
 }
 
+// A batch of 7 to 63 rows streams each weight tile once for up to 32 rows. CRUCIBLE_EXACT=1 never takes this path.
+static void TestWideDecode() {
+  constexpr auto g = kDeepseekV41Flash;
+  for (int rows = 0; rows <= 80; ++rows) {
+    const bool wide = rows >= 7 && rows <= 63;
+    for (int k : {4, 5, 6}) {
+      CHECK(Dsv41UseWideExl3(false, rows, k, g.hidden_size, g.q_lora_rank) == wide);
+      CHECK(Dsv41UseWideExl3(false, rows, k, g.hidden_size, 129280) == wide);
+      CHECK(!Dsv41UseWideExl3(true, rows, k, g.hidden_size, g.q_lora_rank));
+      CHECK(!Dsv41UseWideExl3(false, rows, k, g.hidden_size + 64, g.q_lora_rank));
+      CHECK(!Dsv41UseWideExl3(false, rows, k, g.hidden_size, g.q_lora_rank + 64));
+    }
+    for (int k : {-1, 0, 1, 15, 2, 25, 3, 35, 7, 8}) CHECK(!Dsv41UseWideExl3(false, rows, k, 5120, 1280));
+    // The Engram projection gains from two rows. The router has too few columns to fill the GPU.
+    CHECK(Dsv41UseWideF16(false, rows, true, 6144, 25600) == (rows >= 2 && rows <= 63));
+    CHECK(!Dsv41UseWideF16(true, rows, true, 6144, 25600));
+    CHECK(!Dsv41UseWideF16(false, rows, false, 6144, 25600));
+    CHECK(!Dsv41UseWideF16(false, rows, true, 5120, 384));
+    CHECK(!Dsv41UseWideF16(false, rows, true, 6144 + 32, 25600));
+    // Vision projections are narrower and take FP32 activations, which an FP16 input copy would round.
+    CHECK(!Dsv41UseWideF16(false, rows, true, 2048, 8192));
+    CHECK(Dsv41UseWideMoe(false, true, rows, 256) == (rows >= 9 && rows <= 63));
+    CHECK(!Dsv41UseWideMoe(true, true, rows, 256) && !Dsv41UseWideMoe(false, false, rows, 256));
+  }
+  // The group kernel holds one table entry for each expert id.
+  CHECK(Dsv41UseWideMoe(false, true, 24, kDsv41GroupExperts));
+  CHECK(!Dsv41UseWideMoe(false, true, 24, kDsv41GroupExperts + 1));
+  // No row count falls between the wide path and the packed prefill path.
+  CHECK(Dsv41UsePackedDense(false, 64, true, 6, false, 5120, 1280));
+  // 63 rows of six experts fit the shared-memory tables of the group kernel.
+  CHECK((kDsv41PackedMinRows - 1) * g.num_experts_per_tok <= kDsv41GroupSlots);
+  CHECK(g.n_routed_experts <= kDsv41GroupExperts);
+}
+
+// The threshold cuts weak drafts. It must keep a certain draft and must cut a coin flip.
+static void TestConfidencePolicy() {
+  CHECK(kDsv41DraftConfidence > 0.5f && kDsv41DraftConfidence < 0.8f);
+}
+
 int main() {
+  TestWideDecode();
+  TestConfidencePolicy();
   TestMixedWidths();
   TestPackedWidths();
   TestExactRowTiles();

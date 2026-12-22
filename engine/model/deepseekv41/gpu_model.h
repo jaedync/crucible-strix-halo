@@ -36,6 +36,7 @@
 #include "tiled_index.h"
 #include "head_screen.h"
 #include "vision_gpu.h"
+#include "wide_decode.h"
 #include "../../layers/numerics.h"
 
 namespace crucible::deepseekv41 {
@@ -210,6 +211,70 @@ inline void RunExactRows(const Dsv41DeviceLinear& lin, const Dsv41DeviceLinear* 
   CheckLaunch("ExactRows");
 }
 
+// K splits of one decode GEMV: fill all 40 CUs / 160 SIMDs (>= 200 WGs) and keep >= 2 chunks per split so the
+// prefetch of the next chunk overlaps the present one.
+inline int DecodeSplits(int in_dim, int out_dim, int rows, size_t part_cap) {
+  const int n_blocks = out_dim >> 7, n_chunks = in_dim >> 7;
+  if (part_cap == 0 || n_blocks >= 160) return 1;
+  const int min_chunks = n_blocks <= 6 ? 1 : 2;
+  for (int cand : {20, 16, 10, 8, 5, 4, 2}) {
+    if (n_chunks % cand == 0 && n_chunks / cand >= min_chunks && n_blocks * cand <= 360 &&
+        static_cast<size_t>(cand) * static_cast<size_t>(rows) * static_cast<size_t>(out_dim) <= part_cap) {
+      return cand;
+    }
+  }
+  return 1;
+}
+
+// One EXL3 projection of 7 to 32 rows (wide_decode.h).
+inline void RunWideExl3(const Dsv41DeviceLinear& lin, const float* src, int rows, bool round_bf16, __half* xh,
+                        float* part, float* dst, hipStream_t stream, size_t part_cap) {
+  const int in_blks = rows * (lin.in_dim >> 7), n_blocks = lin.out_dim >> 7;
+  hipLaunchKernelGGL(Dsv41Exl3InTransformKernel, dim3((in_blks + 7) / 8), dim3(256), 0, stream, src, lin.in_scale,
+                     rows, lin.in_dim, xh);
+  CheckLaunch("WideInTransform");
+  const int S = DecodeSplits(lin.in_dim, lin.out_dim, rows, part_cap);
+  auto launch = [&]<int K, int RM>() {
+    if (S == 1) {
+      hipLaunchKernelGGL((Dsv41WideGemvKernel<K, RM, true>), dim3(n_blocks), dim3(256), 0, stream, lin.tiles,
+                         lin.out_scale, xh, lin.in_dim, lin.out_dim, rows, 1, round_bf16, dst);
+    } else {
+      hipLaunchKernelGGL((Dsv41WideGemvKernel<K, RM, false>), dim3(n_blocks, S), dim3(256), 0, stream, lin.tiles,
+                         lin.out_scale, xh, lin.in_dim, lin.out_dim, rows, S, round_bf16, part);
+    }
+  };
+  auto launch_k = [&]<int K>() {
+    if (rows <= 16) launch.template operator()<K, 1>();
+    else launch.template operator()<K, 2>();
+  };
+  if (lin.exl3_k == 4) launch_k.template operator()<4>();
+  else if (lin.exl3_k == 5) launch_k.template operator()<5>();
+  else launch_k.template operator()<6>();
+  CheckLaunch("WideGemv");
+  if (S == 1) return;
+  hipLaunchKernelGGL(Dsv41Exl3OutTransformKernel, dim3((rows * n_blocks + 7) / 8), dim3(256), 0, stream, part,
+                     lin.out_scale, rows, lin.out_dim, S, round_bf16, dst);
+  CheckLaunch("WideOutTransform");
+}
+
+// One dense F16 projection of up to 32 rows (wide_decode.h).
+inline void RunWideF16(const Dsv41DeviceLinear& lin, const float* src, int rows, bool round_bf16, __half* xh,
+                       float* dst, hipStream_t stream) {
+  const size_t elements = static_cast<size_t>(rows) * static_cast<size_t>(lin.in_dim);
+  hipLaunchKernelGGL(Dsv41WideInputKernel, dim3(static_cast<unsigned>((elements + 1023) / 1024)), dim3(256), 0, stream,
+                     src, elements, xh);
+  CheckLaunch("WideInput");
+  const dim3 grid(lin.out_dim / 128);
+  if (rows <= 16) {
+    hipLaunchKernelGGL(Dsv41WideF16Kernel<1>, grid, dim3(256), 0, stream, xh, lin.weight_f16, rows, lin.in_dim,
+                       lin.out_dim, round_bf16, dst);
+  } else {
+    hipLaunchKernelGGL(Dsv41WideF16Kernel<2>, grid, dim3(256), 0, stream, xh, lin.weight_f16, rows, lin.in_dim,
+                       lin.out_dim, round_bf16, dst);
+  }
+  CheckLaunch("WideF16");
+}
+
 // Dispatches native FP8/F16/FP32 dense linear or EXL3 mul1 K in {1, 15, 2, 25, 3, 35, 4..8} linear projection on GPU.
 // Uses coalesced double-buffered staggered K=4/5/6 GEMV (R=1..6) with K-split and fused WHT128+svh on decode/verify,
 // row-invariant exact order under exact_mode (0-ULP AR == verify), and FP16 WMMA for prefill.
@@ -226,6 +291,23 @@ inline void RunDeviceLinear(const Dsv41DeviceLinear& lin, const float* src, int 
   if (Dsv41UsePackedDense(exact_mode, rows, xh_scratch != nullptr, lin.IsExl3() ? lin.exl3_k : -1, packed_f16,
                           lin.in_dim, lin.out_dim)) {
     RunPackedDense(lin, nullptr, 1, src, rows, round_bf16, xh_scratch, dst, stream);
+    return;
+  }
+  const bool wide = lin.IsExl3() ? Dsv41UseWideExl3(exact_mode, rows, lin.exl3_k, lin.in_dim, lin.out_dim)
+                                 : lin.IsDenseF16() && Dsv41UseWideF16(exact_mode, rows, xh_scratch != nullptr,
+                                                                       lin.in_dim, lin.out_dim);
+  if (wide) {
+    if (rows > kDsv41WideTileRows) {
+      for (int r0 = 0; r0 < rows; r0 += kDsv41WideTileRows) {
+        RunDeviceLinear(lin, src + static_cast<size_t>(r0) * lin.in_dim, std::min(kDsv41WideTileRows, rows - r0),
+                        round_bf16, exact_mode, xh_scratch, part_scratch,
+                        dst + static_cast<size_t>(r0) * lin.out_dim, stream, part_cap);
+      }
+    } else if (lin.IsExl3()) {
+      RunWideExl3(lin, src, rows, round_bf16, xh_scratch, part_scratch, dst, stream, part_cap);
+    } else {
+      RunWideF16(lin, src, rows, round_bf16, xh_scratch, dst, stream);
+    }
     return;
   }
   if (!lin.IsExl3()) {
@@ -295,19 +377,7 @@ inline void RunDeviceLinear(const Dsv41DeviceLinear& lin, const float* src, int 
   }
   if (can_fast) {
     const int n_blocks = lin.out_dim >> 7;
-    const int n_chunks = lin.in_dim >> 7;
-    int S = 1;
-    if (!exact_mode && part_cap > 0 && n_blocks < 160) {
-      // Saturate all 40 CUs / 160 SIMDs (>= 200 WGs) while keeping >= 2 chunks per split for prefetch overlap.
-      const int min_chunks = (n_blocks <= 6) ? 1 : 2;
-      for (int cand : {20, 16, 10, 8, 5, 4, 2}) {
-        if ((n_chunks % cand) == 0 && (n_chunks / cand) >= min_chunks && n_blocks * cand <= 360 &&
-            static_cast<size_t>(cand) * static_cast<size_t>(rows) * static_cast<size_t>(lin.out_dim) <= part_cap) {
-          S = cand;
-          break;
-        }
-      }
-    }
+    const int S = exact_mode ? 1 : DecodeSplits(lin.in_dim, lin.out_dim, rows, part_cap);
     const int stagger = exact_mode ? 0 : 1;
     const int r_bf16 = round_bf16 ? 1 : 0;
     // The measured verify and draft shapes benefit from shared input rows. Keep
@@ -570,6 +640,33 @@ inline bool CanHoistPrefillKeys(const Dsv41DeviceLayerWeights& dl, const Deepsee
   return (rows < strip_cap || safe(strip_cap)) && (!tail || safe(tail));
 }
 
+// The grouped wo_a projection of 7 to 32 rows (wide_decode.h). The input transform is complete.
+inline void RunWideWoA(const Dsv41DeviceLinear* groups, int exl3_k, const __half* xh, int rows, int o_groups,
+                       int grp_in, int o_rank, int S, float* part, float* o_mid, hipStream_t stream) {
+  const int n_blocks = o_rank >> 7;
+  auto launch = [&]<int K, int RM>() {
+    if (S == 1) {
+      hipLaunchKernelGGL((Dsv41WideWoAKernel<K, RM, true>), dim3(n_blocks, o_groups), dim3(256), 0, stream, groups, xh,
+                         rows, o_groups, grp_in, o_rank, 1, o_mid);
+    } else {
+      hipLaunchKernelGGL((Dsv41WideWoAKernel<K, RM, false>), dim3(n_blocks, o_groups, S), dim3(256), 0, stream, groups,
+                         xh, rows, o_groups, grp_in, o_rank, S, part);
+    }
+  };
+  auto launch_k = [&]<int K>() {
+    if (rows <= 16) launch.template operator()<K, 1>();
+    else launch.template operator()<K, 2>();
+  };
+  if (exl3_k == 4) launch_k.template operator()<4>();
+  else if (exl3_k == 5) launch_k.template operator()<5>();
+  else launch_k.template operator()<6>();
+  CheckLaunch("WideWoA");
+  if (S == 1) return;
+  hipLaunchKernelGGL(Dsv41WoABatchedOutTransformKernel, dim3((o_groups * rows * n_blocks + 7) / 8), dim3(256), 0,
+                     stream, groups, part, rows, o_groups, o_rank, S, 1, o_mid);
+  CheckLaunch("WideWoAOut");
+}
+
 inline void RunWoAGroupsGpu(const std::vector<Dsv41DeviceLinear>& wo_a_groups, const Dsv41DeviceLinear* d_wo_a_groups,
                             int wo_a_exl3_k, const DeepseekV41Geometry& g, int rows, bool exact_mode,
                             float* attn_o, float* dead_q_alias, float* part_scratch, size_t part_cap,
@@ -596,7 +693,16 @@ inline void RunWoAGroupsGpu(const std::vector<Dsv41DeviceLinear>& wo_a_groups, c
   if (grouped) {
     const int total_in_blks = o_groups * rows * (grp_in >> 7);
     const int tiles = Dsv41ExactRowTiles(exact_mode, rows, wo_a_exl3_k, grp_in, o_rank);
-    if (Dsv41PackedDenseWidth(wo_a_exl3_k) && (rows <= 6 || tiles)) {
+    const bool wide = Dsv41UseWideExl3(exact_mode, rows, wo_a_exl3_k, grp_in, o_rank);
+    if (wide && rows > kDsv41WideTileRows) {
+      for (int r0 = 0; r0 < rows; r0 += kDsv41WideTileRows) {
+        RunWoAGroupsGpu(wo_a_groups, d_wo_a_groups, wo_a_exl3_k, g, std::min(kDsv41WideTileRows, rows - r0), exact_mode,
+                        attn_o + static_cast<size_t>(r0) * o_groups * grp_in, dead_q_alias, part_scratch, part_cap,
+                        o_mid + static_cast<size_t>(r0) * o_groups * o_rank, stream);
+      }
+      return;
+    }
+    if (wide || (Dsv41PackedDenseWidth(wo_a_exl3_k) && (rows <= 6 || tiles))) {
       hipLaunchKernelGGL(Dsv41WoABatchedInTransformKernel, dim3(static_cast<unsigned>((total_in_blks + 7) / 8)),
                          dim3(256), 0, stream, d_wo_a_groups, attn_o, rows, o_groups, grp_in, xh_packed);
       CheckLaunch("WoABatchedIn");
@@ -619,6 +725,11 @@ inline void RunWoAGroupsGpu(const std::vector<Dsv41DeviceLinear>& wo_a_groups, c
         }
       }
       const int stagger = exact_mode ? 0 : 1;
+      if (wide) {
+        RunWideWoA(d_wo_a_groups, wo_a_exl3_k, xh_packed, rows, o_groups, grp_in, o_rank, S, part_scratch, o_mid,
+                   stream);
+        return;
+      }
       if (S == 1) {
         const dim3 grid(static_cast<unsigned>(n_blocks), static_cast<unsigned>(o_groups));
         if (rows == 1) {
@@ -854,8 +965,11 @@ inline void RunDeviceMoeSublayer(const Dsv41DeviceLinear& gate_proj, const float
   const float* routed_in = sub_in + offset;
   // Grouped BF16 prefill uses up to ws.moe_slot_cap and never touches moe_act or exl3_part_a/b.
   // Non-grouped paths (exact_mode, dense, mixed, or non-grouped EXL3) write FP32 and cap at ws.moe_exact_slot_cap.
+  // The full row count selects the path, so the short last pass of a long prefill stays on the grouped path.
+  const bool wide_moe = all_exl3 && Dsv41UseWideMoe(exact_mode, widths.Fast(), rows, n_experts);
   const bool can_group_all =
-      all_exl3 && !exact_mode && widths.UseGrouped(rows) && n_experts <= kDsv41RouteExperts &&
+      all_exl3 && !exact_mode && !wide_moe && widths.UseGrouped(rows) &&
+      n_experts <= kDsv41RouteExperts &&
       (H % 128 == 0) && (I % 128 == 0) &&
       Dsv41RouteTileCapacity(static_cast<int>(std::min<size_t>(total_slots_sz, static_cast<size_t>(INT_MAX))),
                              n_experts) <= 65535 &&
@@ -914,14 +1028,14 @@ inline void RunDeviceMoeSublayer(const Dsv41DeviceLinear& gate_proj, const float
       expert_store->PrepareLayer(expert_layer, host_ids, stream);
     }
 
-    // Use zero-sync channel-staggered fused GEMV for decode AND speculative verify/draft (rows <= 8);
+    // Use the channel-staggered fused GEMV for decode, verify and draft passes of up to 63 rows.
+    const bool use_staggered = all_exl3 && !exact_mode && widths.Fast() && (pass_batch_rows <= 8 || wide_moe);
     // A packed tile uses one 32-bit raw buffer descriptor for all transformed input rows.
-    const bool use_staggered = all_exl3 && (!exact_mode) && (pass_batch_rows <= 8) && widths.Fast();
     const bool packable = all_exl3 && !exact_mode && n_experts <= kDsv41RouteExperts &&
                           Dsv41RouteTileCapacity(batch_slots, n_experts) <= 65535 &&
                           (H % 128 == 0) && (I % 128 == 0) &&
                           static_cast<size_t>(batch_slots) * std::max(H, I) * sizeof(__half) <= (1ull << 31);
-    const bool grouped = packable && widths.UseGrouped(pass_batch_rows);
+    const bool grouped = packable && !wide_moe && widths.UseGrouped(pass_batch_rows);
     const bool is_mixed = !all_exl3 && !all_dense;
     std::vector<int> h_mixed_ids;
     if (is_mixed) {
@@ -934,12 +1048,16 @@ inline void RunDeviceMoeSublayer(const Dsv41DeviceLinear& gate_proj, const float
     if (prof) prof->StartGpu(stream);
     Dsv41MoeSmallBucket* d_small_buckets = nullptr;
     int* d_small_n_unique = nullptr;
-    const bool use_small_multi = use_staggered && (pass_batch_rows > 1) && (batch_slots <= 64);
+    const bool can_dedup = batch_slots <= kDsv41GroupSlots && n_experts <= kDsv41GroupExperts;
+    const bool use_small_multi = use_staggered && pass_batch_rows > 1 && can_dedup;
     // For Flash, the two down partials are larger than the four up partials.
     const bool split_decode = pass_batch_rows == 1 && !exact_mode && !crucible::NumericsExact() &&
                               ws.exl3_part_a_cap >= 2u * batch_slots * H && ws.exl3_part_b_cap >= 4u * batch_slots * I;
+    // A batch reads each active expert once and transforms the output in the same kernel, with no partial sums.
+    const bool verify_rows = exact_mode ? pass_batch_rows == 6
+                                        : pass_batch_rows >= 2 && (pass_batch_rows <= 8 || wide_moe);
     const bool verify_moe = (mixed_routes == nullptr) && all_exl3 && widths.Fast() && H == 5120 && I == 2304 &&
-                            topk == 6 && ((exact_mode && pass_batch_rows == 6) || split_decode);
+                            topk == 6 && ((verify_rows && can_dedup) || split_decode);
     if (verify_moe) {
       RunVerifyMoe(widths, d_experts, total_slots, topk, H, I, g.swiglu_limit, pass_in, ws, stream);
     } else if (grouped) {
