@@ -350,6 +350,7 @@ pub struct EngineConfig {
     pub model_reported: bool,
     pub ping_op: bool,
     pub kv_pool_op: bool,
+    pub kv_pool_release_op: bool,
 }
 
 impl Default for EngineConfig {
@@ -386,6 +387,7 @@ impl Default for EngineConfig {
             model_reported: false,
             ping_op: false,
             kv_pool_op: false,
+            kv_pool_release_op: false,
         }
     }
 }
@@ -627,6 +629,8 @@ pub struct Shared {
     pub kv_pool_ready: Arc<Event>,
     /// Completed engine-job counters for GET /metrics.
     pub prom: crate::metrics_prom::Counters,
+    /// Waiting POST /v1/crucible/kv-pool/release calls: the target and the reply channel.
+    pub kv_pool_releases: Mutex<Vec<(u32, std::sync::mpsc::SyncSender<Dict>)>>,
 }
 
 impl Shared {
@@ -657,7 +661,16 @@ impl Shared {
             kv_pool_requested: AtomicBool::new(false),
             kv_pool_ready: Arc::new(Event::new()),
             prom: crate::metrics_prom::Counters::default(),
+            kv_pool_releases: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Queue a KV segment release for the worker. A stopped worker drops the sender.
+    pub fn request_kv_pool_release(&self, target_segments: u32) -> std::sync::mpsc::Receiver<Dict> {
+        let (reply, waiter) = std::sync::mpsc::sync_channel(1);
+        lock(&self.kv_pool_releases).push((target_segments, reply));
+        self.work_ready.set();
+        waiter
     }
 
     pub fn push_slot_outcome(&self, session_key: u64, outcome: SlotFinishReason) {

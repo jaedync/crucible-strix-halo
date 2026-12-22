@@ -337,6 +337,7 @@ pub struct Batch {
     pub stage_jobs: i64,
     pub ping_op: bool,
     pub kv_pool_op: bool,
+    pub kv_pool_release_op: bool,
     pub ping_idle_seconds: f64,
     /// metrics.py: DECODE_LINE_SECONDS (a field, so a test can change it as the Python tests patch it)
     pub decode_line_seconds: f64,
@@ -420,6 +421,7 @@ impl Batch {
             stage_jobs: 0,
             ping_op: ping,
             kv_pool_op: false,
+            kv_pool_release_op: false,
             ping_idle_seconds: PING_IDLE_SECONDS,
             decode_line_seconds: lines::DECODE_LINE_SECONDS,
             stage_min_tokens: STAGE_MIN_TOKENS,
@@ -766,6 +768,33 @@ impl Batch {
             self.shared.kv_pool_ready.set();
         }
         Ok(())
+    }
+
+    /// Run the queued segment releases (`kv_pool_release` batch-v1 op) and answer their HTTP handlers.
+    fn release_kv_pool(&mut self) -> SchedResult<()> {
+        if !self.kv_pool_release_op {
+            return Ok(());
+        }
+        let releases = std::mem::take(&mut *lock(&self.shared.kv_pool_releases));
+        if releases.is_empty() {
+            return Ok(());
+        }
+        for (target, reply) in releases {
+            self.send(&Value::Dict(crate::dict! {"op" => "kv_pool_release", "target_segments" => i64::from(target)}))?;
+            let event = self.next()?;
+            let data = match (str_of(&event, "event"), event.get("data")) {
+                (Some("kv_pool_release"), Some(Value::Dict(data))) => data.clone(),
+                _ => return protocol("The engine returned an unexpected kv_pool_release reply."),
+            };
+            let end = self.next()?;
+            if str_of(&end, "event") != Some("batch_end") || str_of(&end, "op") != Some("kv_pool_release") {
+                return protocol("The engine returned an unexpected kv_pool_release reply.");
+            }
+            // The handler may have timed out.
+            let _ = reply.try_send(data);
+        }
+        // The next telemetry poll must show the released segments.
+        self.refresh_kv_pool()
     }
 
     /// server/batch_backend.py: _validate_event
@@ -3086,6 +3115,7 @@ impl Batch {
         if self.kv_pool_op && self.shared.kv_pool_requested.swap(false, std::sync::atomic::Ordering::AcqRel) {
             self.refresh_kv_pool()?;
         }
+        self.release_kv_pool()?;
         let mut progress = self.cancelled()?;
         self.capacity_commands()?;
         // Bound admissions per pass so a refusal stream cannot starve active decoders or shutdown.
@@ -3120,6 +3150,7 @@ impl Batch {
         self.resuming_job = None;
         self.pd_retries.clear();
         self.shared.jobs.drain();
+        lock(&self.shared.kv_pool_releases).clear();
         admission.pending = 0;
         drop(admission);
         self.kept.clear();

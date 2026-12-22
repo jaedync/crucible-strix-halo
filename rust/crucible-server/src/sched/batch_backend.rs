@@ -380,6 +380,7 @@ impl ReadyCheck {
         let has_state_dir = self.requested_state_dir.as_ref().is_some_and(|d| !d.is_empty());
         self.state_disk = has_state_dir && matches!(ready.get("state_disk"), Some(Value::Bool(true)));
         config.kv_pool_op = matches!(ready.get("kv_pool"), Some(Value::Bool(true)));
+        config.kv_pool_release_op = matches!(ready.get("kv_pool_release"), Some(Value::Bool(true)));
         if self.state_disk || (config.kv_pool_op && has_state_dir) {
             config.flush_seconds = STATE_FLUSH_SECONDS;
         }
@@ -395,6 +396,9 @@ impl ReadyCheck {
         Ok(())
     }
 }
+
+/// The longest wait of POST /v1/crucible/kv-pool/release for the end of the running engine command.
+const KV_POOL_RELEASE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Select the shared-prefix admission grid and minimum shared prefix cut for a batched engine.
 /// Paged-KV Qwen4/Flash-Next and GLM-5.3 keep recurrent checkpoints in host RAM even when auto-fit
@@ -591,6 +595,7 @@ impl BatchedEngineBackend {
         batch.slot_lru.configure_slots(&check.free_contexts, shared.clock.monotonic());
         batch.prefill_rows = check.prefill_rows;
         batch.kv_pool_op = shared.config().kv_pool_op;
+        batch.kv_pool_release_op = shared.config().kv_pool_release_op;
         let exact_mode = environ.get("CRUCIBLE_EXACT").is_some_and(|v| v == "1");
         let (prefix_grid, prefix_min_cut) = prefix_admission_plan(
             shared.config().model.arch.as_str(),
@@ -937,6 +942,22 @@ impl Backend for BatchedEngineBackend {
         // Wait briefly for a fresh non-blocking worker tick, never stalling HTTP behind long prefills.
         self.shared.kv_pool_ready.wait(0.15);
         lock(&self.shared.kv_pool_cache).as_ref().map(|(_, snap)| snap.clone())
+    }
+    fn kv_pool_release(&self, target_segments: u32) -> Res<Option<Dict>> {
+        if !self.shared.config().kv_pool_release_op {
+            return Ok(None);
+        }
+        if self.shared.closed.is_set() {
+            return Err(crate::error::ApiError::status("The engine stopped.", 503).into());
+        }
+        // The worker answers after the engine command that runs now, for example a prefill chunk.
+        match self.shared.request_kv_pool_release(target_segments).recv_timeout(KV_POOL_RELEASE_TIMEOUT) {
+            Ok(data) => Ok(Some(data)),
+            Err(_) => {
+                Err(crate::error::ApiError::status("The engine did not release KV segments in time. Try again.", 503)
+                    .into())
+            }
+        }
     }
 }
 

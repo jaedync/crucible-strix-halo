@@ -664,6 +664,11 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
     if (kv_mgr_ && !poisoned_) kv_mgr_->TickMaintenance();
   }
 
+  std::string KvPoolReleaseJson(uint32_t target_segments) override {
+    if (!kv_mgr_ || poisoned_) return {};
+    return kv_mgr_->ReleaseSegmentsJson(target_segments);
+  }
+
   std::string KvPoolStatusJson() override {
     if (!kv_mgr_) return {};
     const double now_s = glm5next::SteadyNowSeconds();

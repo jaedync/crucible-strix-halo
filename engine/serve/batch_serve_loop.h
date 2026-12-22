@@ -133,7 +133,7 @@ inline std::string BatchReadyLine(const BatchReadyFields& f) {
                    f.prefill_rows, f.slot_contexts.c_str(), f.line_bytes, f.model.c_str(),
                    f.state_disk ? ",\"state_disk\":true,\"stage_job\":true" : "", f.ablate_request ? ",\"ablate_request\":1" : "",
                    prefill_batch_fields.c_str(),
-                   f.kv_pool ? ",\"kv_pool\":true" : "",
+                   f.kv_pool ? ",\"kv_pool\":true,\"kv_pool_release\":true" : "",
                    f.loop.c_str(), f.constraint.c_str(), f.output_sampling.c_str(),
                    f.fit.empty() ? "" : (",\"fit\":" + f.fit).c_str());
 }
@@ -252,12 +252,15 @@ class BatchCommandLoop {
         const std::string status_json = session_.KvPoolStatusJson();
         out_.Line("{\"event\":\"kv_pool\",\"data\":" + status_json + "}");
       }
+      else if (op == "kv_pool_release") {
+        out_.Line("{\"event\":\"kv_pool_release\",\"data\":" + session_.KvPoolReleaseJson(command.target_segments) + "}");
+      }
       else session_.Close(command.request_id);
       for (const auto& event : events) out_.Line(BatchEventLine(event));
       // Decode commands run once per token on the GPU submission thread. Maintenance probes /proc and
       // can contract KV segments, so it runs after the other commands and on the idle ping (#168).
       const bool decode_op = op == "step" || op == "spec_step" || op == "verify_step";
-      if (!decode_op && op != "ping" && op != "kv_pool_status") session_.TickMaintenance();
+      if (!decode_op && op != "ping" && op != "kv_pool_status" && op != "kv_pool_release") session_.TickMaintenance();
     } catch (const FatalError&) {
       // Only inside a C ABI call (runtime/fatal.h): the CLI would have exited here with no more lines. The C layer
       // maps it and ends the loop.

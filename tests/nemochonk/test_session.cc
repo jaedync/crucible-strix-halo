@@ -5380,6 +5380,17 @@ int main(int argc,char** argv) {
       assert(session.PagePool()->Counts().spilling_pages == 0 && "M3: must not spill without spill_store_");
       assert(m.sync_before_free > syncs_before && "H3: Synchronize must run before FreeKvSegment even with 0 relocations");
       session.PagePool()->CheckInvariants();
+      // #297: a release takes the pool to its floor at normal headroom.
+      r.ids.assign(640, 56);
+      session.Open(2, r);
+      session.PrefillBatch({2});
+      session.Close(2);
+      const uint32_t segs = session.PagePool()->AllocatedSegments();
+      assert(segs >= 3);
+      const std::string rel = session.KvPoolReleaseJson(0);
+      assert(session.PagePool()->AllocatedSegments() == 1);
+      assert(rel.find("\"released_segments\":" + std::to_string(segs - 1)) != std::string::npos);
+      session.PagePool()->CheckInvariants();
     }
     {
       // H1 (with --state-dir): drained retiring segment finalizes in DrainSpillCompletions / EnsurePagesOrExpand!

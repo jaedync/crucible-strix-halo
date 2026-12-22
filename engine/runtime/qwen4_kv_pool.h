@@ -6,6 +6,7 @@
 #pragma once
 
 #include "kv_page_pool.h"
+#include "kv_pool_release.h"
 #include "kv_spill_policy.h"
 #include "sha256.h"
 
@@ -628,6 +629,12 @@ class QsaUnifiedKvController {
     const auto counts = kv_pool_->Counts();
     return size_t(counts.cold_cached_pages) * size_t(opts_.page_payload_bytes) +
            ckpt_store_.size() * size_t(opts_.recurrent_checkpoint_bytes);
+  }
+
+  // #297: releases tail segments on demand, down to target_segments or the segments that active pages need.
+  std::string ReleaseSegmentsJson(uint32_t target_segments) {
+    return ReleaseKvSegments(*kv_pool_, target_segments, uint64_t(kv_pool_->PagesPerSegment()) * opts_.page_payload_bytes,
+                             [this] { return ExecuteShrinkTailSegment(/*allow_spill_cold=*/false); });
   }
 
   // Exact schema_version: 1 live telemetry snapshot matching GET /v1/crucible/kv-pool contract.

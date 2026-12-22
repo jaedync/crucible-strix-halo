@@ -1,5 +1,6 @@
 // Commands are synchronous. One frontend worker owns all request state changes.
 #pragma once
+#include "../runtime/kv_pool_release.h"
 #include "serve_protocol.h"
 #include <optional>
 
@@ -19,6 +20,7 @@ struct BatchedServeCommand {
   // stage: the turn's place among the server's waiting long turns, and whether it may start a read.
   size_t position = 0;
   bool read = true;
+  uint32_t target_segments = 0;  // kv_pool_release
   uint64_t job = 0;  // the server's tag of the staging turn (log lines only; 0: an older server)
 };
 
@@ -34,6 +36,7 @@ inline BatchedServeCommand ParseBatchCommand(const std::string& line, int contex
     scanner.Expect(':');
     if (key == "op") command.op = scanner.Str();
     else if (key == "rows") command.rows = scanner.Uint();
+    else if (key == "target_segments") command.target_segments = ParseKvReleaseTarget(scanner.Uint());
     else if (key == "mtp") {
       const auto n = scanner.Uint();
       if (n > 1) throw std::runtime_error("invalid PD reservation mtp");
@@ -121,10 +124,14 @@ inline BatchedServeCommand ParseBatchCommand(const std::string& line, int contex
   } else if (command.op == "kv_pool_status") {
     // Unified KV pool live telemetry (ready event: "kv_pool":true): no fields, returns kv_pool event + batch_end.
     if (fields != std::set<std::string>{"op"}) throw std::runtime_error("kv_pool_status takes no fields");
+  } else if (command.op == "kv_pool_release") {
+    // #297 (ready event: "kv_pool_release":true): returns a kv_pool_release event + batch_end.
+    if (fields != std::set<std::string>{"op", "target_segments"})
+      throw std::runtime_error("kv_pool_release takes only target_segments");
   } else if (command.op == "close" || command.op == "prefill" || command.op == "spec_step") {
     if (fields != std::set<std::string>{"op", "request_id"} || !command.request_id)
       throw std::runtime_error("close and prefill require a positive request ID");
-  } else throw std::runtime_error("batch op must be open, prefill, prefill_batch, step, verify_step, spec_step, stage, ping, kv_pool_status, or close");
+  } else throw std::runtime_error("batch op must be open, prefill, prefill_batch, step, verify_step, spec_step, stage, ping, kv_pool_status, kv_pool_release, or close");
   return command;
 }
 }  // namespace crucible

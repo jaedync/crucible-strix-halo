@@ -304,7 +304,19 @@ static void TestDynamicExpandOomRollbackAndShrinkRelocation() {
     CHECK(p[0] == uint8_t(0xA0 + i));
     CHECK(p[storage.geom.page_payload_bytes - 1] == uint8_t(0xA0 + i));
   }
-  mgr.ReleaseSequence(1, 2, /*keep_in_cache=*/false);
+  // #297: a release with cold tail pages at normal headroom stops at the floor and syncs before each free.
+  mgr.MarkWrittenTokens(2, 256);
+  mgr.CanonicalizeCompletedBlocks(1, 2, 4);
+  mgr.ReleaseSequence(1, 2, /*keep_in_cache=*/true);
+  CHECK(mgr.Pool().Counts().cold_cached_pages == 4u);
+  CHECK(mgr.EnsurePagesOrExpand(8, 0));
+  CHECK(mgr.Pool().AllocatedSegments() == 4u);
+  const std::string rel = mgr.ReleaseSegmentsJson(0);
+  CHECK(mgr.Pool().AllocatedSegments() == 1u);
+  CHECK(storage.sync_before_free_ok);
+  CHECK(rel.find(R"("target_segments":1,"allocated_segments":1,"min_segments":1,"released_segments":3,"released_bytes":)" +
+                 std::to_string(3 * storage.geom.SegmentAllocBytes(4))) != std::string::npos);
+  mgr.Pool().CheckInvariants();
 }
 
 static void TestPrefixSharingTenantIsolationAndSsdSpill() {
@@ -581,6 +593,9 @@ static void TestEnsureCapacityAndServeWireProtocol() {
       std::string KvPoolStatusJson() override {
         return R"({"object":"crucible.kv_pool","schema_version":1,"supported":true,"model":"glm-5.3-flash"})";
       }
+      std::string KvPoolReleaseJson(uint32_t target) override {
+        return R"({"target_segments":)" + std::to_string(target) + "}";
+      }
       Events Open(uint64_t id, const OpenRequest& r) override { return OpenWithImages(id, r, {}); }
       void AttachImages(uint64_t, std::vector<Glm5NextImageInput>) override {}
       Events OpenWithImages(uint64_t id, const OpenRequest& r, std::vector<Glm5NextImageInput>) override {
@@ -685,7 +700,7 @@ static void TestEnsureCapacityAndServeWireProtocol() {
     CHECK(captured.state_disk_write_gib_per_day == -1 && captured.state_disk_max_temp_c == 75);
     CHECK(captured.state_disk_write_delay_ms == 25);
     CHECK(captured.fit == true);
-    CHECK(!lines.empty() && lines[0].find("\"kv_pool\":true") != std::string::npos);
+    CHECK(!lines.empty() && lines[0].find("\"kv_pool\":true,\"kv_pool_release\":true") != std::string::npos);
 
     // ping calls TickMaintenance
     lines.clear();
@@ -699,6 +714,12 @@ static void TestEnsureCapacityAndServeWireProtocol() {
     CHECK(lines[0].find("\"event\":\"kv_pool\"") != std::string::npos);
     CHECK(lines[0].find("\"schema_version\":1") != std::string::npos);
     CHECK(lines[0].find("\"supported\":true") != std::string::npos);
+
+    lines.clear();
+    serve.Command(R"({"op":"kv_pool_release","target_segments":2})");
+    CHECK(lines.size() == 2u);
+    CHECK(lines[0] == R"({"event":"kv_pool_release","data":{"target_segments":2}})");
+    CHECK(lines[1].find(R"("event":"batch_end","op":"kv_pool_release")") != std::string::npos);
 
     // Open 2 requests (fills both slots), step emits paused for req 2 -> frees slot 2!
     serve.Command(R"({"op":"open","request_id":1,"request":{"ids":[10,11],"max_tokens":16}})");

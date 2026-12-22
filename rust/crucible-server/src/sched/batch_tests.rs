@@ -2767,6 +2767,44 @@ fn test_single_session_pool_limit_and_kv_pool_status_refresh() {
 }
 
 #[test]
+fn test_kv_pool_release_runs_at_the_next_boundary_and_answers_the_waiter() {
+    let mut s = scripted();
+    s.batch.kv_pool_release_op = true;
+    let first = s.batch.shared.request_kv_pool_release(2);
+    let second = s.batch.shared.request_kv_pool_release(0);
+    s.link.respond(|command| {
+        assert_eq!(command.get("op").and_then(Value::as_str), Some("kv_pool_release"));
+        let target = int_of(command.get("target_segments")).expect("target");
+        vec![
+            v(&format!(r#"{{"event":"kv_pool_release","data":{{"supported":true,"target_segments":{target}}}}}"#)),
+            batch_end("kv_pool_release"),
+        ]
+    });
+    s.batch.work_once().expect("release");
+    assert_eq!(s.link.ops(), vec!["kv_pool_release", "kv_pool_release"]);
+    assert_eq!(int_of(first.try_recv().expect("first reply").get("target_segments")), Some(2));
+    assert_eq!(int_of(second.try_recv().expect("second reply").get("target_segments")), Some(0));
+    // The queue is empty: another pass sends no command.
+    s.batch.work_once().expect("idle");
+    assert_eq!(s.link.ops().len(), 2);
+
+    // A stopped worker disconnects the waiters.
+    let late = s.batch.shared.request_kv_pool_release(2);
+    s.batch.finish();
+    assert_eq!(late.try_recv().unwrap_err(), std::sync::mpsc::TryRecvError::Disconnected);
+}
+
+#[test]
+fn test_kv_pool_release_rejects_a_wrong_engine_reply() {
+    let mut s = scripted();
+    s.batch.kv_pool_release_op = true;
+    let waiter = s.batch.shared.request_kv_pool_release(2);
+    s.link.respond(|_| vec![batch_end("ping")]);
+    assert!(err_is_runtime(s.batch.work_once()));
+    assert!(waiter.try_recv().is_err());
+}
+
+#[test]
 fn test_phase2c_audit_regressions_c1_h2_m1_m4_l2() {
     // 1. C1: Interleaved prefill where VerifyStep(decoders) LIFO-pauses the prefilling request_id
     //    AND/OR a third peer outside `decoders` inside batch_part -> zero Protocol error, clean move to paused!

@@ -7,6 +7,7 @@
 #include "../runtime/ablate_request.h"
 #include "../runtime/constraint_vocab.h"
 #include "../runtime/kv_page_pool.h"
+#include "../runtime/kv_pool_release.h"
 #include "../runtime/kv_spill_policy.h"
 #include "../runtime/sampling_penalty.h"
 #include "../runtime/draft_policy.h"
@@ -338,6 +339,11 @@ class NemoSession final : public ffi::SessionBackend {
     EnqueueProvenWriteThroughs();
     MaybeContractSegments();
     PruneOrphanedOffGridCheckpoints();
+  }
+  std::string KvPoolReleaseJson(uint32_t target_segments) override {
+    if (!paged_ || !kv_pool_ || poisoned_) return {};
+    return ReleaseKvSegments(*kv_pool_, target_segments, uint64_t(kv_pool_->PagesPerSegment()) * kNemoPagePayloadBytes,
+                             [this] { return ExecuteShrinkTailSegment(/*allow_spill_cold=*/false); });
   }
   std::string KvPoolStatusJson() override {
     if (!paged_ || !kv_pool_) return {};

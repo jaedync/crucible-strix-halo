@@ -829,6 +829,28 @@ static void CheckIdleContraction(double seconds, bool cache) {
   pool.CheckInvariants();
 }
 
+// #297: a release evicts cold tail pages at normal headroom and keeps the active page.
+static void TestReleaseSegments() {
+  const auto tiny = MakeTinyConfig();
+  FakePagedStorage storage(tiny, false, 2, 1, 3, 4);
+  Dsv41PagedKvManager mgr(tiny, storage, Opts(2, 1, 1, 3));
+  mgr.SetHostPressureOverrideForTest(crucible::nemochonk::HostPressureSample{64ULL << 30, 0.0, true});
+  CHECK(mgr.OpenSequence(0, 1, 1, kLocalTenant, "", Seq(256, 11), kNoImages, false, "auto", false).admitted);
+  mgr.MarkWrittenTokens(1, 256);
+  mgr.CanonicalizeCompletedBlocks(0, 1, 4);
+  mgr.ReleaseSequence(0, 1, true);
+  CHECK(mgr.OpenSequence(1, 2, 2, kLocalTenant, "", Seq(1, 91), kNoImages, false, "auto", false).admitted);
+  const auto& pool = mgr.Pool();
+  CHECK(pool.AllocatedSegments() == 3 && pool.Counts().cold_cached_pages == 4);
+  const std::string json = mgr.ReleaseSegmentsJson(0);
+  CHECK(pool.AllocatedSegments() == 1);
+  CHECK(pool.Counts().active_unique_pages == 1);
+  CHECK(json.find(R"("target_segments":1,"allocated_segments":1,"min_segments":1,"released_segments":2)") !=
+        std::string::npos);
+  mgr.ReleaseSequence(1, 2, false);
+  pool.CheckInvariants();
+}
+
 static void TestIdleShrinkHighUsageThreshold() {
   // 3 segments of 4 pages: the shrink cap and the high-usage threshold are both (3 - 1) * 4 / 2 = 4 pages.
   const auto tiny = MakeTinyConfig();
@@ -2551,6 +2573,7 @@ int main() {
   CheckIdleContraction(0.0, false);
   CheckIdleContraction(0.0, true);
   TestIdleShrinkHighUsageThreshold();
+  TestReleaseSegments();
   TestCommitNeverWritesIntoSharedPage();
   TestSessionPoolPlan();
   TestH1_RoutedThinkingDoesNotCanonicalizeDecodeBlocks();

@@ -4,6 +4,7 @@
 #include "../model/nemochonk/schema.h"
 #include "../model/nemochonk/tree.h"
 #include "../model/nemochonk/vision_cache.h"
+#include "../runtime/kv_pool_release.h"
 #include "../runtime/batch_admission.h"
 #include "../serve/phase_protocol.h"
 #include "../serve/serve_line.h"
@@ -137,7 +138,7 @@ std::string NemoReady(const EngineInfo& info, const SessionInfo& session) {
                      R"(,"layers":)" + std::to_string(info.layers);
   return R"({"event":"ready","protocol":"batch-v1","family":"nemochonk",)" + model +
          R"(,"context":)" + context + R"(,"streams":)" + std::to_string(session.slots) + R"(,"slot_contexts":[)" + contexts +
-         R"(],"prefill_rows":)" + rows + R"(,"ping":true,"kv_pool":true,"cache_tail":false,"has_vision":)" +
+         R"(],"prefill_rows":)" + rows + R"(,"ping":true,"kv_pool":true,"kv_pool_release":true,"cache_tail":false,"has_vision":)" +
          (info.has_vision ? "true," : "false,") +
          (info.ablate_request ? R"("ablate_request":1,)" : "") +
          R"("output_sampling":1,"tool_sampling":1,"tool_sampling_multi":1,"tool_match_len":1,)"
@@ -321,6 +322,7 @@ struct CommandLine {
   uint64_t id = 0;
   std::vector<uint64_t> ids;
   int every = 0;
+  uint32_t target_segments = 0;
   std::optional<OpenRequest> request;
 };
 
@@ -342,6 +344,7 @@ void ParseCommand(std::string_view line, const EngineInfo& info, CommandLine& cm
       cmd.op = op;
     } else if (k == "request_id") cmd.id = s.Uint();
     else if (k == "every") cmd.every = RequestInt(s);
+    else if (k == "target_segments") cmd.target_segments = ParseKvReleaseTarget(s.Uint());
     else if (k == "request_ids") {
       s.Expect('[');
       while (!s.Peek(']')) {
@@ -364,6 +367,9 @@ void ParseCommand(std::string_view line, const EngineInfo& info, CommandLine& cm
   s.Finish();
   if (cmd.op == "ping" || cmd.op == "shutdown" || cmd.op == "kv_pool_status") {
     if (fields.size() != 1) throw std::runtime_error(cmd.op + " takes no arguments");
+  } else if (cmd.op == "kv_pool_release") {
+    if (fields != std::set<std::string>{"op", "target_segments"})
+      throw std::runtime_error("kv_pool_release takes only target_segments");
   } else if (cmd.op == "open") {
     if (!cmd.id || fields != std::set<std::string>{"op", "request_id", "request"})
       throw std::runtime_error("open requires a positive request_id and a request");
@@ -478,6 +484,9 @@ class NemoServe final : public ServeBackend {
         } else {
           sink_(R"({"event":"kv_pool","data":{"object":"crucible.kv_pool","schema_version":1,"supported":false}})");
         }
+      } else if (cmd.op == "kv_pool_release") {
+        const std::string reply = session_->KvPoolReleaseJson(cmd.target_segments);
+        sink_(R"({"event":"kv_pool_release","data":)" + (reply.empty() ? std::string(kKvPoolReleaseUnsupportedJson) : reply) + "}");
       } else if (cmd.op == "ping") {
         session_->TickMaintenance();
       } else pass_rows = Run(cmd, cursor);

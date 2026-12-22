@@ -7,6 +7,7 @@
 #include "../model/glm5next/kv_pool_layout.h"
 #include "../model/glm5next/vision_cache.h"
 #include "../runtime/kv_page_pool.h"
+#include "../runtime/kv_pool_release.h"
 #include "../runtime/kv_spill_policy.h"
 #include "../runtime/sha256.h"
 #include "../runtime/tenant.h"
@@ -913,6 +914,12 @@ class Glm5NextPagedKvManager {
       return TryFinalizeRetiringSegment();
     }
     return false;
+  }
+
+  // #297: releases tail segments on demand, down to target_segments or the segments that active pages need.
+  std::string ReleaseSegmentsJson(uint32_t target_segments) {
+    return ReleaseKvSegments(*kv_pool_, target_segments, geom_.SegmentAllocBytes(kv_pool_->PagesPerSegment()),
+                             [this] { return ShrinkTailSegmentNow(/*allow_spill_cold=*/false); });
   }
 
   void MaybeContractSegments() {

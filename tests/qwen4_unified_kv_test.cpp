@@ -734,7 +734,7 @@ void TestBatchSessionAndCommandLoopUnifiedKv() {
   rf.kv_pool = false;
   CHECK(BatchReadyLine(rf).find("\"kv_pool\"") == std::string::npos);
   rf.kv_pool = true;
-  CHECK(BatchReadyLine(rf).find("\"kv_pool\":true") != std::string::npos);
+  CHECK(BatchReadyLine(rf).find("\"kv_pool\":true,\"kv_pool_release\":true") != std::string::npos);
 
   constexpr size_t kPageBytes = 64 * 128;
   constexpr size_t kGdnBytes = 256;
@@ -766,6 +766,16 @@ void TestBatchSessionAndCommandLoopUnifiedKv() {
         std::string::npos);
   CHECK(out.lines[1].find(R"("event":"batch_end","op":"kv_pool_status")") != std::string::npos);
   out.lines.clear();
+
+  // #297: kv_pool_release emits its event + batch_end, and requires exactly op and target_segments.
+  CHECK(loop.Handle(R"({"op":"kv_pool_release","target_segments":0})", false));
+  CHECK(out.lines.size() == 2);
+  CHECK(out.lines[0].find(R"({"event":"kv_pool_release","data":{"object":"crucible.kv_pool.release","schema_version":1,"supported":true)") == 0);
+  CHECK(out.lines[1].find(R"("event":"batch_end","op":"kv_pool_release")") != std::string::npos);
+  out.lines.clear();
+  bool threw = false;
+  try { ParseBatchCommand(R"({"op":"kv_pool_release"})", 512); } catch (const std::runtime_error&) { threw = true; }
+  CHECK(threw);
 
   auto make_open_cmd = [](uint64_t id, const std::vector<int>& ids, int max_tok) {
     std::string s = R"({"op":"open","request_id":)" + std::to_string(id) + R"(,"request":{"ids":[)";
@@ -1950,6 +1960,54 @@ void TestIdleTimerResetsAboveShrinkCap() {
   std::printf("PASS TestIdleTimerResetsAboveShrinkCap\n");
 }
 
+// #297: a release evicts cold tail pages at normal headroom, keeps active pages and stops at the floor.
+void TestReleaseSegments() {
+  constexpr size_t kPageBytes = 64 * 128;
+  MockQsaKvSlab slab(kPageBytes, 256, 2);
+  QsaKvPoolOptions opts;
+  opts.max_slots = 2;
+  opts.pages_per_segment = 4;
+  opts.min_segments = 1;
+  opts.max_segments = 4;
+  opts.page_payload_bytes = kPageBytes;
+  opts.recurrent_checkpoint_bytes = 256;
+  QsaUnifiedKvController ctrl(slab, opts);
+  ctrl.SetHostPressureOverrideForTest(nemochonk::HostPressureSample{64ULL << 30, 0.0, true});
+  const auto& pool = ctrl.Pool();
+  for (int i = 0; i < 3; ++i) {
+    CHECK(ctrl.OpenRequest(1 + i, 0, 1 + i, kLocalTenant, MakeTokens(1000 * (i + 1), 192), {}, "auto").ok);
+    ctrl.CanonicalizeCompleted(0, 192);
+    ctrl.ReleaseSlot(0, 192, /*keep_in_cache=*/true);
+  }
+  CHECK(ctrl.OpenRequest(9, 1, 9, kLocalTenant, MakeTokens(9000, 320), {}, "auto").ok);  // 5 active pages
+  CHECK(pool.AllocatedSegments() == 4);
+  ctrl.TickMaintenance();
+  CHECK(pool.AllocatedSegments() == 4);
+
+  // A target at or above the allocation changes nothing.
+  auto json = ctrl.ReleaseSegmentsJson(4);
+  CHECK(json.find(R"("released_segments":0,"released_bytes":0,"evicted_pages":0)") != std::string::npos);
+  CHECK(pool.Counts().cold_cached_pages == 9);
+
+  json = ctrl.ReleaseSegmentsJson(3);
+  CHECK(pool.AllocatedSegments() == 3);
+  CHECK(json.find(R"("target_segments":3,"allocated_segments":3,"min_segments":1,"released_segments":1,"released_bytes":32768)") !=
+        std::string::npos);
+
+  // Five active pages need two segments, so target 0 stops there and the active pages survive.
+  json = ctrl.ReleaseSegmentsJson(0);
+  CHECK(pool.AllocatedSegments() == 2);
+  CHECK(pool.Counts().active_unique_pages == 5);
+  CHECK(json.find(R"("target_segments":1,"allocated_segments":2)") != std::string::npos);
+  pool.CheckInvariants();
+  ctrl.ReleaseSlot(1, 320, /*keep_in_cache=*/false);
+  ctrl.ReleaseSegmentsJson(0);
+  CHECK(pool.AllocatedSegments() == 1);
+  CHECK(pool.Stats().pressure_shrink_evicted_pages == 0 && pool.Stats().idle_shrink_evicted_pages == 0);
+  pool.CheckInvariants();
+  std::printf("PASS TestReleaseSegments\n");
+}
+
 void TestBackoffSuppressesLowWaterProbesWithZeroColdPages() {
   constexpr size_t kPageBytes = 64 * 128;
   constexpr size_t kGdnBytes = 256;
@@ -2548,6 +2606,7 @@ int main() {
   CheckIdleContraction(0.0, false);
   CheckIdleContraction(0.0, true);
   TestIdleTimerResetsAboveShrinkCap();
+  TestReleaseSegments();
   TestSsdReloadExpandsBeforeEvicting();
   TestBackoffSuppressesLowWaterProbesWithZeroColdPages();
   TestPagedPrefillCutAndNearEndReuse();

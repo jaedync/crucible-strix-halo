@@ -35,6 +35,7 @@
 #include "../model/glm5next/geometry.h"
 #include "../model/glm5next/prefix_snapshot.h"
 #include "../model/glm5next/vision_cache.h"
+#include "../runtime/kv_pool_release.h"
 #include "../runtime/ablate_request.h"
 #include "../runtime/batch_admission.h"
 #include "../runtime/fatal.h"
@@ -1137,6 +1138,7 @@ struct Glm5NextServeCommand {
   uint64_t request_id = 0;
   std::vector<uint64_t> request_ids;
   int every = 0;
+  uint32_t target_segments = 0;
   std::optional<OpenRequest> open_req;
   std::vector<Glm5NextImageInput> open_images;
   std::optional<std::string> open_error;
@@ -1282,6 +1284,8 @@ inline Glm5NextServeCommand ParseGlm5NextBatchCommand(std::string_view line, int
         throw std::runtime_error("prefill interval out of layer range");
       }
       cmd.every = int(ev);
+    } else if (key == "target_segments") {
+      cmd.target_segments = ParseKvReleaseTarget(s.Uint());
     } else if (key == "request") {
       const size_t start = s.pos();
       s.Skip();
@@ -1330,6 +1334,9 @@ inline Glm5NextServeCommand ParseGlm5NextBatchCommand(std::string_view line, int
     if (fields != std::set<std::string>{"op", "request_id"} || cmd.request_id == 0) {
       throw std::runtime_error(cmd.op + " requires a positive request_id");
     }
+  } else if (cmd.op == "kv_pool_release") {
+    if (fields != std::set<std::string>{"op", "target_segments"})
+      throw std::runtime_error("kv_pool_release takes only target_segments");
   } else if (cmd.op == "ping" || cmd.op == "shutdown" || cmd.op == "kv_pool_status") {
     if (fields.size() != 1) throw std::runtime_error(cmd.op + " takes no extra fields");
   } else {
@@ -1559,7 +1566,7 @@ class Glm5NextHostServe final : public ServeBackend {
         R"(,"output_sampling":1,"tool_sampling":1,"think_moe_top_k_max":)" +
         std::to_string(crucible::glm5next::Glm5NextMaxThinkingTopK(cfg_.geom)) +
         (info_.ablate_request ? R"(,"ablate_request":1)" : "") +
-        (ready_kv_pool ? R"(,"kv_pool":true)" : "") +
+        (ready_kv_pool ? R"(,"kv_pool":true,"kv_pool_release":true)" : "") +
         R"(,"ping":true,"cache_tail":false,"prefill_interleave":false,"line_bytes":)" + std::to_string(kGlm5NextServeLineBytes) +
         R"(,"model":{"arch":"glm5_next","vocab":)" + std::to_string(info_.vocab) + R"(,"eos":)" +
         std::to_string(info_.eos) + R"(,"layers":)" + std::to_string(info_.layers) + R"(,"hidden":)" +
@@ -1592,6 +1599,12 @@ class Glm5NextHostServe final : public ServeBackend {
         } else {
           Emit(R"({"event":"kv_pool","data":{"object":"crucible.kv_pool","schema_version":1,"supported":false}})");
         }
+        Emit(FormatGlm5NextBatchEndJson(op, std::nullopt, SteadyNowSeconds() - start_s));
+        return std::nullopt;
+      }
+      if (op == "kv_pool_release") {
+        const std::string reply = session_ ? session_->KvPoolReleaseJson(cmd.target_segments) : std::string{};
+        Emit(R"({"event":"kv_pool_release","data":)" + (reply.empty() ? std::string(kKvPoolReleaseUnsupportedJson) : reply) + "}");
         Emit(FormatGlm5NextBatchEndJson(op, std::nullopt, SteadyNowSeconds() - start_s));
         return std::nullopt;
       }

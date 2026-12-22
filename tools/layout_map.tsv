@@ -62,6 +62,7 @@ engine/runtime/dflash_lookup_greedy.h	engine/runtime/dflash_lookup_greedy.h	runt
 engine/runtime/draft_stop.h	engine/runtime/draft_stop.h	runtime	No draft row after a stop ID or past the token limit.	
 engine/runtime/gen_options.h	engine/runtime/gen_options.h	runtime	Generation options and draft selection rules (moved down from cli).	
 engine/runtime/kv_page_pool.h	engine/runtime/kv_page_pool.h	runtime	Unified dynamic 64-token paged KV pool, refcounted prefix tree, and strict FIFO admission controller.	Tests: tests/kv_page_pool_test.cpp.
+engine/runtime/kv_pool_release.h	engine/runtime/kv_pool_release.h	runtime	On-demand release of paged KV tail segments and its JSON reply.	Tests: tests/qwen4_unified_kv_test.cpp.
 engine/runtime/kv_spill_budget.h	engine/runtime/kv_spill_budget.h	runtime	Daily wear cap, MB/s token bucket, bounded queue, and thermal gate for async KV spill.	Tests: tests/kv_page_pool_test.cpp.
 engine/runtime/qwen4_kv_pool.h	engine/runtime/qwen4_kv_pool.h	runtime	Qwen4 unified dynamic paged KV controller, prefix checkpoints, thermal SSD spill, LIFO pause, and kv-pool JSON.	Tests: tests/qwen4_unified_kv_test.cpp.
 engine/runtime/kv_spill_policy.h	engine/runtime/kv_spill_policy.h	runtime	Shared paged KV write-through, checkpoint, shutdown and reload policy.	Tests: tests/nemochonk/test_session.cc, tests/qwen4_unified_kv_test.cpp.

@@ -761,6 +761,9 @@ impl Backend for BackendRef {
     fn prom_counters(&self) -> crate::metrics_prom::CounterSnapshot {
         self.0.prom_counters()
     }
+    fn kv_pool_release(&self, target_segments: u32) -> crate::error::Res<Option<crucible_chat::Dict>> {
+        self.0.kv_pool_release(target_segments)
+    }
 }
 
 /// The watchdog's reads of a native backend and server.
@@ -1204,6 +1207,9 @@ mod tests {
             fn prom_counters(&self) -> crate::metrics_prom::CounterSnapshot {
                 crate::metrics_prom::CounterSnapshot { requests: 7, prompt_tokens: 11, ..Default::default() }
             }
+            fn kv_pool_release(&self, target: u32) -> crate::error::Res<Option<crucible_chat::Dict>> {
+                Ok(Some(crate::dict! {"target_segments" => i64::from(target)}))
+            }
         }
         impl ServeBackend for OutcomeSpy {
             fn last_event_at(&self) -> f64 {
@@ -1245,5 +1251,7 @@ mod tests {
         let counters = wrapped.prom_counters();
         assert_eq!(counters.requests, 7, "BackendRef must forward prom_counters");
         assert_eq!(counters.prompt_tokens, 11, "BackendRef must forward prom_counters");
+        let released = wrapped.kv_pool_release(3).ok().flatten().expect("BackendRef must forward kv_pool_release");
+        assert!(matches!(released.get("target_segments"), Some(Value::Int(3))));
     }
 }

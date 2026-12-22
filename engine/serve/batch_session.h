@@ -718,6 +718,9 @@ class BatchSession {
     return kv_pool_ ? kv_pool_->KvPoolStatusJson()
                     : std::string(R"({"object":"crucible.kv_pool","schema_version":1,"supported":false})");
   }
+  std::string KvPoolReleaseJson(uint32_t target_segments) {
+    return kv_pool_ ? kv_pool_->ReleaseSegmentsJson(target_segments) : std::string(kKvPoolReleaseUnsupportedJson);
+  }
   bool PdReserve(const std::string& ticket, size_t rows, bool mtp) const {
     if (!cache_.pd_reserve) throw std::runtime_error("PD queue is disabled");
     return cache_.pd_reserve(ticket, rows, mtp);

@@ -22,12 +22,13 @@ pub const COUNT_TOKENS_PATH: &str = "/v1/messages/count_tokens";
 pub const DRAIN_LIMIT_BYTES: u64 = 256 * 1024 * 1024;
 pub const MESSAGES_PATH: &str = "/v1/messages";
 pub const RESPONSES_PATH: &str = "/v1/responses";
-pub const LOGGED_PATHS: [&str; 12] = [
+pub const LOGGED_PATHS: [&str; 13] = [
     "/v1/chat/completions",
     "/v1/completions",
     "/v1/models",
     "/v1/crucible/trace",
     "/v1/crucible/version",
+    KV_POOL_RELEASE_PATH,
     COUNT_TOKENS_PATH,
     "/tokenize",
     "/v1/tokenize",
@@ -36,6 +37,8 @@ pub const LOGGED_PATHS: [&str; 12] = [
     MESSAGES_PATH,
     RESPONSES_PATH,
 ];
+/// Release idle KV segments, so another process can use the memory (#297).
+pub const KV_POOL_RELEASE_PATH: &str = "/v1/crucible/kv-pool/release";
 /// Dashboards poll these at 1 Hz: a successful response writes no access line. Errors still log.
 pub const QUIET_PATHS: [&str; 2] = ["/v1/crucible/kv-pool", "/metrics"];
 pub const REFUSED_HOST: &str = crate::hosts::REFUSED;
@@ -622,6 +625,31 @@ impl<'s> Handler<'s> {
         })
     }
 
+    fn kv_pool_release(&mut self) -> Res<()> {
+        let Value::Dict(body) = self.read_body()? else {
+            return Err(ApiError::new("The request must be a JSON object.").into());
+        };
+        if let Some(name) = body.keys().find(|k| k.as_str() != "target_segments") {
+            return Err(ApiError::new(format!("Unknown field: {name}.")).into());
+        }
+        let target = match body.get("target_segments") {
+            None => 0,
+            Some(Value::Int(n)) if (0..=256).contains(n) => *n as u32,
+            Some(_) => {
+                let text = "target_segments must be an integer from 0 to 256.";
+                return Err(ApiError::param(text, "target_segments").into());
+            }
+        };
+        let released = self.service.backend.kv_pool_release(target)?;
+        let supported = released.is_some();
+        let mut reply = released.unwrap_or_default();
+        reply.insert("object".into(), Value::str("crucible.kv_pool.release"));
+        reply.insert("schema_version".into(), Value::Int(1));
+        reply.insert("supported".into(), Value::Bool(supported));
+        reply.insert("model".into(), Value::str(&self.service.opt.model));
+        self.wire.send_json(200, &Value::Dict(reply), &[])
+    }
+
     fn tokenize(&mut self) -> Res<()> {
         let body = self.read_body()?;
         let Value::Dict(mut d) = body else {
@@ -770,6 +798,7 @@ impl<'s> Handler<'s> {
             COUNT_TOKENS_PATH => return self.count_tokens(),
             "/tokenize" | "/v1/tokenize" => return self.tokenize(),
             "/apply-template" => return self.apply_template(),
+            KV_POOL_RELEASE_PATH => return self.kv_pool_release(),
             _ => {}
         }
         let (kind, body, format_field, render_strict) = if let Some(adapter) = self.adapter.clone() {

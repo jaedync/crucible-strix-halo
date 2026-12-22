@@ -958,3 +958,104 @@ fn metrics_endpoint_returns_prometheus_text_and_enforces_auth() {
     assert!(!LOGGED_PATHS.contains(&"/metrics"));
     assert!(QUIET_PATHS.contains(&"/metrics"));
 }
+
+#[test]
+fn kv_pool_release_requires_auth_local_host_and_a_valid_json_body() {
+    struct ReleaseBackend(Arc<std::sync::Mutex<Vec<u32>>>);
+    impl Backend for ReleaseBackend {
+        fn submit(&self, _: &[i64], _: &Request, _: &Dict) -> Res<JobRef> {
+            unreachable!()
+        }
+        fn kv_pool_release(&self, target_segments: u32) -> Res<Option<Dict>> {
+            self.0.lock().unwrap().push(target_segments);
+            match target_segments {
+                255 => Ok(None),
+                n => Ok(Some(dict! {"target_segments" => i64::from(n), "released_segments" => 28i64})),
+            }
+        }
+    }
+    struct Gate;
+    impl crate::service::KeyGate for Gate {
+        fn check(&self, headers: &Headers) -> Result<(), ApiError> {
+            match headers.get("authorization") {
+                Some("Bearer secret") => Ok(()),
+                _ => Err(ApiError::status("unauthorized", 401)),
+            }
+        }
+    }
+    let post = |host: &str, auth: Option<&str>, keyed: bool, content_type: &str, body: &str| -> (Trace, Vec<u32>) {
+        let record = Arc::new(Recorder::default());
+        let calls = Arc::new(std::sync::Mutex::new(vec![]));
+        {
+            let script =
+                Arc::new(Script { record: record.clone(), pieces: vec![], family: "qwen4", empty_polls: 0, mask: 0 });
+            let opt = ServiceOptions {
+                model: "m".into(),
+                allowed_hosts: Some(vec![("127.0.0.1".into(), None)]),
+                ..ServiceOptions::default()
+            };
+            let gate = keyed.then(|| Arc::new(Gate) as Arc<dyn crate::service::KeyGate>);
+            let service =
+                Service::new(Arc::new(ReleaseBackend(calls.clone())), script, opt, gate, None, record.clone());
+            let mut h = vec![
+                ("Host".into(), host.into()),
+                ("Content-Type".into(), content_type.into()),
+                ("Content-Length".into(), body.len().to_string()),
+            ];
+            if let Some(a) = auth {
+                h.push(("Authorization".into(), a.into()));
+            }
+            let incoming = Incoming {
+                command: "POST".into(),
+                path: "/v1/crucible/kv-pool/release".into(),
+                headers: Some(Headers::new(h)),
+            };
+            let wire = Wire {
+                conn: Box::new(MemoryConn { record: record.clone(), body: body.as_bytes().to_vec() }),
+                response_started: false,
+                close_connection: false,
+                last_write: 0.0,
+                jobs: vec![],
+                client_request_id: None,
+                log: record.clone(),
+                canary: false,
+            };
+            Handler::new(&service, wire, incoming).dispatch_raising().unwrap();
+        }
+        let calls = calls.lock().unwrap().clone();
+        (Arc::into_inner(record).unwrap().0.into_inner().unwrap(), calls)
+    };
+    const JSON: &str = "application/json";
+    const LOCAL: &str = "127.0.0.1:8080";
+
+    let (run, calls) = post(LOCAL, Some("Bearer secret"), true, JSON, r#"{"target_segments":2}"#);
+    assert_eq!((run.status.as_slice(), calls.as_slice()), ([200].as_slice(), [2].as_slice()));
+    let reply = json(&run.writes[0]);
+    assert_eq!(reply.get("object").and_then(Value::as_str), Some("crucible.kv_pool.release"));
+    assert!(matches!(reply.get("supported"), Some(Value::Bool(true))));
+    assert!(matches!(reply.get("released_segments"), Some(Value::Int(28))));
+
+    // The default target is the floor of the pool.
+    assert_eq!(post(LOCAL, None, false, JSON, "{}").1, [0]);
+
+    let (run, _) = post(LOCAL, None, false, JSON, r#"{"target_segments":255}"#);
+    assert_eq!(run.status, [200]);
+    assert!(matches!(json(&run.writes[0]).get("supported"), Some(Value::Bool(false))));
+
+    for (host, auth, keyed, content_type, body, status) in [
+        (LOCAL, None, true, JSON, "{}", 401),
+        ("evil.example.com", None, false, JSON, "{}", 403),
+        // A web page can send these two without a CORS preflight.
+        (LOCAL, None, false, "text/plain", "{}", 415),
+        (LOCAL, None, false, JSON, "", 400),
+        (LOCAL, None, false, JSON, "[]", 400),
+        (LOCAL, None, false, JSON, r#"{"target_segments":257}"#, 400),
+        (LOCAL, None, false, JSON, r#"{"target_segments":-1}"#, 400),
+        (LOCAL, None, false, JSON, r#"{"target_segments":true}"#, 400),
+        (LOCAL, None, false, JSON, r#"{"target":2}"#, 400),
+    ] {
+        let (run, calls) = post(host, auth, keyed, content_type, body);
+        assert_eq!(run.status, [status], "{host} {content_type} {body}");
+        assert!(calls.is_empty());
+    }
+}
