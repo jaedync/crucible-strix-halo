@@ -18,6 +18,11 @@ struct Dsv41MoeWidths {
   static constexpr bool FastWidth(int k) {
     return k == 1 || k == 15 || k == 2 || k == 25 || k == 3 || k == 35 || k == 4;
   }
+  // A packet spans eight 16-element tiles. One workgroup writes 128 adjacent columns.
+  static constexpr bool CoalescedExact(int k, int slots, int in_dim, int out_dim) {
+    return FastWidth(k) && slots > 0 && slots <= 65535 && in_dim > 0 && out_dim > 0 &&
+           in_dim % 128 == 0 && out_dim % 128 == 0;
+  }
   bool Mixed() const { return (up_mask | down_mask) != 0; }
   bool Grouped() const { return gate_up > 0 && down > 0; }
   bool UseGrouped(int rows) const {

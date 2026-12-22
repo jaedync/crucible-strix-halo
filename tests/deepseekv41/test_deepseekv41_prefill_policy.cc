@@ -28,6 +28,31 @@ struct Projection {
   int out_dim;
 };
 
+static void TestCoalescedExactMoe() {
+  for (int k : {1, 15, 2, 25, 3, 35, 4, 5, 6, 7, 8}) {
+    for (int slots : {0, 1, 6, 36, 1536, 65535, 65536}) {
+      const bool use = Dsv41MoeWidths::FastWidth(k) && slots > 0 && slots <= 65535;
+      CHECK(Dsv41MoeWidths::CoalescedExact(k, slots, 5120, 2304) == use);
+      CHECK(!Dsv41MoeWidths::CoalescedExact(k, slots, 5119, 2304));
+      CHECK(!Dsv41MoeWidths::CoalescedExact(k, slots, 5120, 2303));
+    }
+  }
+}
+
+static void TestExactRowTiles() {
+  for (int k : {5, 6}) {
+    for (int rows : {0, 1, 5, 6, 7, 11, 12, 13, 128, 256, 4096, 6 * 65535, 6 * 65535 + 1}) {
+      const int tiles = Dsv41ExactRowTiles(true, rows, k, 5120, 2304);
+      CHECK(tiles == (rows > 6 && rows <= 6 * 65535 ? (rows + 5) / 6 : 0));
+      CHECK(Dsv41ExactRowTiles(false, rows, k, 5120, 2304) == 0);
+    }
+    CHECK(Dsv41ExactRowTiles(true, 256, k, 4096, 1024) == 43);
+    CHECK(Dsv41ExactRowTiles(true, 256, k, 4095, 1024) == 0);
+    CHECK(Dsv41ExactRowTiles(true, 256, k, 4096, 1023) == 0);
+  }
+  for (int k : {0, 1, 15, 2, 25, 3, 35, 4, 7, 8}) CHECK(Dsv41ExactRowTiles(true, 256, k, 4096, 1024) == 0);
+}
+
 static void TestPackedWidths() {
   CHECK(Dsv41PackedDenseWidth(5));
   CHECK(Dsv41PackedDenseWidth(6));
@@ -162,6 +187,8 @@ static void TestMixedWidths() {
 int main() {
   TestMixedWidths();
   TestPackedWidths();
+  TestExactRowTiles();
+  TestCoalescedExactMoe();
   TestFlashProjections();
   TestShapeLimits();
   TestPolicyProperty();
