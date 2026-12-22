@@ -106,8 +106,9 @@ struct Workspace {
     float q[kChunk*4096];
     float concat[kChunk*2*kWidth];
   };
-  float k[kExactChunk*9216], v[kExactChunk*4608];
-  static_assert(kExactChunk*4608>=kChunk*256 && kExactChunk<=kChunk/2);
+  // Exact GDP and panel attention reuse K/V at different row widths.
+  float k[std::max(kExactChunk*9216,kChunk*256)], v[std::max(kExactChunk*4608,kChunk*256)];
+  static_assert(kExactChunk<=kChunk/2);
   float gate[kExactChunk*1536], decay[kExactChunk*24], beta[kExactChunk*72];
   float iq[kChunk*512], ik[kChunk*128], iw[kChunk*4];
   float routing[kChunk*kExperts], down[kChunk*kLatent], mixture[kChunk*kLatent];
@@ -133,7 +134,7 @@ inline constexpr size_t kBank = kGdp * gdp_state_bytes();
 static_assert(gdp_scratch_bytes() == 0 && kBank == 31653888);
 #ifdef __HIPCC__
 // The exact MXFP8 pack saves more than the workspace and snapshot bank.
-static_assert(sizeof(Workspace)<(1024ULL << 20));
+static_assert(sizeof(Workspace)<kWorkspaceBudget);
 // Padding is local to transposed BF16 scratch. Q/O share the tile
 // allocation with the expanded matrix, not with the live K/V input.
 static_assert(kernels::g64::PanelRows(kChunk)==kChunk);
@@ -143,7 +144,7 @@ static_assert(sizeof(Workspace::mid)>=size_t(kChunk)*kDenseWidth*sizeof(uint16_t
 static_assert(size_t(4096)*(kWidth+kChunk)<=size_t(kernels::kGdpInput)*kWidth);
 static_assert(offsetof(Workspace,mid)%16==0 && offsetof(Workspace,x)%16==0 &&
               offsetof(Workspace,shortcut)%16==0 && offsetof(Workspace,gpu)%16==0);
-static_assert(kBank + gpu::kSnapshots + sizeof(Workspace) < (1280ULL << 20));
+static_assert(kBank + gpu::kSnapshots + sizeof(Workspace) < kWorkspaceBudget+(256ULL<<20));
 #else
 static_assert(2*kBank + sizeof(Workspace) + kStage < (256 << 20));
 #endif

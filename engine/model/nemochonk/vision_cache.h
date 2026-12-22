@@ -52,7 +52,7 @@ inline constexpr size_t kVisionStagedRgbBudget = size_t(64) << 20;
 // Aligned sum of all schema::Vision BF16 tensors (exact payload = 3,339,231,232 bytes).
 inline constexpr uint64_t kVisionResident = 3339231232ULL;
 // Dedicated GPU vision scratch workspace (holds x, buf_h, aliased q/k/v or merge/adapter, out, rgb_u8).
-inline constexpr uint64_t kVisionWorkspaceBytes = 528ULL << 20;
+inline constexpr uint64_t kVisionWorkspaceBytes = (528ULL << 20) + (kPromptRows-4096ULL)*(kWidth+1)*4;
 
 inline constexpr float kVisionMean[3] = {0.48145466f, 0.4578275f, 0.40821073f};
 inline constexpr float kVisionStd[3] = {0.26862954f, 0.26130258f, 0.27577711f};
