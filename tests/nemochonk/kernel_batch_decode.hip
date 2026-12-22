@@ -3,6 +3,8 @@
 #include "kernel_fixture.h"
 #include "../../engine/model/nemochonk/kernels/g64.h"
 #include "../../engine/model/nemochonk/kernels/batch_decode.h"
+#include "../../engine/model/nemochonk/kernels/sparse_decode.h"
+#include "w2_fixture.h"
 
 #include <algorithm>
 #include <cassert>
@@ -218,7 +220,7 @@ static void PrefillExperts(ExpertTable table,ExpertTable packed,bool down) {
     const dim3 grid(12,bound);
     linear::TiledKernel<4096,true,true><<<dim3(12,ref_tiles.n),128>>>(table,ref_tiles.ptr,perm.ptr,x.ptr,ref.ptr,false,slots);
     NK_CHECK(hipGetLastError());
-    linear::PackedW2<true><<<grid,128>>>(packed,tiles.ptr,perm.ptr,x.ptr,out.ptr,slots);
+    linear::PackedW2<<<grid,128>>>(packed,tiles.ptr,perm.ptr,x.ptr,out.ptr,slots);
     NK_CHECK(hipGetLastError());
     Check(out,ref.Get(),ref.n);
   } else {
@@ -254,7 +256,7 @@ static void Experts(bool down) {
     // Cross both boundaries of the two W1 scale words with distinct escapes.
     for (int i=0;i<48;++i) exponents[24+i]=i/12%3 ? 119+i%4 : 109+i%12;
   }
-  const auto codes=down ? expert_scales::Pack<true>(exponents) : expert_scales::Pack<false>(exponents);
+  const auto codes=down ? expert_scales::Pack<true>(w2::OrderScales(exponents)) : expert_scales::Pack<false>(exponents);
   Buffer<uint32_t> encoded(codes);
   Buffer<uint8_t> w(raw), s(exponents), zero(std::vector<uint8_t>(raw.size()));
   std::vector<const uint8_t*> planes(4*512);
@@ -264,7 +266,12 @@ static void Experts(bool down) {
     planes[base+512+id]=s.ptr;
   }
   Buffer<const uint8_t*> table(planes);
-  for (int id=0;id<512;++id) planes[base+512+id]=reinterpret_cast<const uint8_t*>(encoded.ptr);
+  // Packed W2 has columns in place of rows. Both tables hold equal weights.
+  Buffer<uint8_t> columns(down ? w2_test::ColumnMajor(w2_test::RowMajor(raw,[](size_t i){return linear::W2Offset(i);})) : raw);
+  for (int id=0;id<512;++id) {
+    if (planes[base+id]==w.ptr) planes[base+id]=columns.ptr;
+    planes[base+512+id]=reinterpret_cast<const uint8_t*>(encoded.ptr);
+  }
   Buffer<const uint8_t*> packed(planes);
   PrefillExperts(table.ptr,packed.ptr,down);
   Buffer<float> x(Input(320*k)), y(321*n), one(320*n);
@@ -295,13 +302,15 @@ static void Experts(bool down) {
       NK_CHECK(ExpertDecode<true>(table.ptr,ids.ptr+10*r,1,x.ptr+r*k*(down ? 10 : 1),one.ptr+10*r*n,down,!down,nullptr));
     const auto ref=one.Get();
     if (rows<=4) {
-      NK_CHECK((ExpertDecode<true,2,true>(packed.ptr,ids.ptr,rows,x.ptr,y.ptr,down,!down,nullptr)));
+      if (down) NK_CHECK(sparse::Decode(packed.ptr,ids.ptr,slots,x.ptr,y.ptr,nullptr));
+      else NK_CHECK((ExpertDecode<true,2,true>(packed.ptr,ids.ptr,rows,x.ptr,y.ptr,false,true,nullptr)));
       Check(y,ref,slots*n);
       NK_CHECK(hipMemset(y.ptr,0xff,y.n*sizeof(float)));
     }
     for (bool compact:{false,true}) {
       auto project=compact ? ExpertDecodeGrouped<true,2,true> : ExpertDecodeGrouped<true>;
-      NK_CHECK(project(compact ? packed.ptr : table.ptr,tiles.ptr,perm.ptr,slots,x.ptr,y.ptr,down,!down,nullptr));
+      if (compact && down) NK_CHECK(sparse::DecodeGrouped(packed.ptr,tiles.ptr,perm.ptr,slots,x.ptr,y.ptr,nullptr));
+      else NK_CHECK(project(compact ? packed.ptr : table.ptr,tiles.ptr,perm.ptr,slots,x.ptr,y.ptr,down,!down,nullptr));
       Check(y,ref,slots*n);
       NK_CHECK(hipMemset(y.ptr,0xff,y.n*sizeof(float)));
     }

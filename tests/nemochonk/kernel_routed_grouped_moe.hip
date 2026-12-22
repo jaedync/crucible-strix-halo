@@ -2,6 +2,7 @@
 #include "../../engine/model/nemochonk/forward.h"
 #include "kernel_fixture.h"
 #include "routed_moe_cases.h"
+#include "w2_fixture.h"
 #include <cstring>
 #include <random>
 
@@ -24,10 +25,12 @@ std::vector<uint8_t> Scales() {
 }
 
 struct Expert {
-  Device<uint8_t> w1{Codes()},w2{Codes()};
+  std::vector<uint8_t> codes2=Codes();
+  Device<uint8_t> w1{Codes()},w2{codes2};
+  Device<uint8_t> columns{w2_test::ColumnMajor(w2_test::RowMajor(codes2,[](size_t i){return kernels::linear::W2Offset(i);}))};
   std::vector<uint8_t> s1=Scales(),s2=Scales();
   Device<uint8_t> raw1{s1},raw2{s2};
-  Device<uint32_t> packed1{kernels::expert_scales::Pack<false>(s1)},packed2{kernels::expert_scales::Pack<true>(s2)};
+  Device<uint32_t> packed1{kernels::expert_scales::Pack<false>(s1)},packed2{kernels::expert_scales::Pack<true>(kernels::w2::OrderScales(s2))};
 };
 
 struct Result {
@@ -115,7 +118,7 @@ int main() {
       auto& w=experts[e%7];
       planes[e]=w.w1.ptr;
       planes[kExperts+e]=exact ? w.raw1.ptr : reinterpret_cast<const uint8_t*>(w.packed1.ptr);
-      planes[2*kExperts+e]=w.w2.ptr;
+      planes[2*kExperts+e]=exact ? w.w2.ptr : w.columns.ptr;
       planes[3*kExperts+e]=exact ? w.raw2.ptr : reinterpret_cast<const uint8_t*>(w.packed2.ptr);
     }
     Device<const uint8_t*> table(planes);

@@ -140,7 +140,7 @@ __global__ void __launch_bounds__(512) ScanRoute(int rows,k::GdpWeights w,k::Gdp
 }
 
 // Reserve the leading Y rows for the expert kernel. Its physical X
-// coordinate must not change: W2 uses it to rotate the input channels.
+// coordinate must not change: it selects the output rows of the expert.
 // W1 shares the grid with the preceding attention/GDP output projection;
 // W2 with shared W1. Neither projection aliases the expert buffers.
 struct ExpertGrid {
@@ -154,11 +154,9 @@ struct ExpertGrid {
 // Both projections reuse one route permutation. Keep the four-route
 // register budget even for popular experts. Only the tail of the queue
 // can contain groups that need a second set of weight loads.
-template<bool Down>
 __device__ __forceinline__ void ExpertGroups(ExpertGrid e,int slots,int groups) {
-  constexpr int K=Down ? kInner : kLatent, N=Down ? kLatent : kInner;
   auto run=[&](k::Tile tile) {
-    k::linear::DecodeGroup<K,N,Down,4,2,true>(e.table,tile,e.scratch->perm,e.x,e.y,!Down);
+    k::linear::DecodeGroup<kLatent,kInner,false,4,2,true>(e.table,tile,e.scratch->perm,e.x,e.y,true);
   };
   for (int i=blockIdx.y;i<slots;i+=groups) {
     const auto tile=e.scratch->tiles[i];
@@ -175,14 +173,13 @@ __device__ __forceinline__ void ExpertGroups(ExpertGrid e,int slots,int groups) 
   }
 }
 
-template<int Rows,int Bits,bool Down>
+template<int Rows,int Bits>
 __global__ void __launch_bounds__(k::linear::kNemoThreads) ExpertProjection(ExpertGrid e,Projection p,const float* x,
                                                                           int rows,int groups) {
   if (blockIdx.y<unsigned(groups)) {
     const int slots=(Rows>6 ? rows : Rows)*kTop;
     using namespace k::linear;
-    if constexpr (Rows>1) ExpertGroups<Down>(e,slots,groups);
-    else if constexpr (Down) ExpertBody<kCold,4096,768,true,false,true,2,true>(e.table,e.ids,e.x,e.y,false,slots);
+    if constexpr (Rows>1) ExpertGroups(e,slots,groups);
     else ExpertBody<kCold,768,4096,false,false,false,2,true>(e.table,e.ids,e.x,e.y,true,slots);
     return;
   }
@@ -190,16 +187,37 @@ __global__ void __launch_bounds__(k::linear::kNemoThreads) ExpertProjection(Expe
   LowRange<Rows,Bits,true,true>(wave,p,x,rows);
 }
 
+// W2 skips the zeros of the activation. Its blocks each own 256 output rows.
+template<int Rows,int Bits>
+__global__ void __launch_bounds__(k::sparse::kSparseThreads) SparseProjection(ExpertGrid e,Projection p,const float* x,
+                                                                       int rows,int groups) {
+  using namespace k::sparse;
+  if (blockIdx.y<unsigned(groups)) {
+    __shared__ __attribute__((aligned(16))) float folds[kFolds<(Rows>1 ? kRoutes : 1),kSparseWaves>];
+    if constexpr (Rows>1)
+      Queue<kSparseWaves,kSparseDepth,kSparseCache>(e.table,e.scratch->tiles,e.scratch->perm,(Rows>6 ? rows : Rows)*kTop,groups,e.x,e.y,folds);
+    else {
+      const int slot=blockIdx.y;
+      Routes<1,kSparseWaves,kSparseDepth,kSparseCache>(e.table,e.ids[slot],&slot,1,e.x,e.y,folds);
+    }
+    return;
+  }
+  unsigned wave=((blockIdx.y-groups)*gridDim.x+blockIdx.x)*kSparseWaves+threadIdx.x/32;
+  LowRange<Rows,Bits,true,true>(wave,p,x,rows);
+}
+
 template<int Bits,bool Down>
 inline void ProjectExperts(ExpertGrid e,Projection p,const float* x,int rows) {
   DecodeWidth(rows,[&]<int R>() {
-    constexpr int waves=k::linear::kWaves, blocks=(Down ? kLatent : kInner)/(waves*2);
+    constexpr int waves=Down ? k::sparse::kSparseWaves : k::linear::kWaves;
+    constexpr int blocks=Down ? k::w2::kLines : kInner/(waves*2);
     const int extra=p.w.n/(waves*k::g64::kLowCols<Bits,R>);
     if constexpr (R>1 && !Down)
       HIP_OK(k::GroupRoutes<true>(e.ids,rows*kTop,e.scratch->tiles,e.scratch->perm,e.scratch->ordinal,nullptr));
     const int groups=R==1 ? kTop : R<=4 ? R*kTop : (rows*kTop+3)/4;
     const dim3 grid(blocks,groups+(extra+blocks-1)/blocks);
-    ExpertProjection<R,Bits,Down><<<grid,k::linear::kNemoThreads>>>(e,p,x,rows,groups);
+    if constexpr (Down) SparseProjection<R,Bits><<<grid,k::sparse::kSparseThreads>>>(e,p,x,rows,groups);
+    else ExpertProjection<R,Bits><<<grid,k::linear::kNemoThreads>>>(e,p,x,rows,groups);
   });
 }
 

@@ -2,6 +2,7 @@
 #pragma once
 #include "batch_decode.h"
 #include "g64.h"
+#include "sparse_decode.h"
 
 namespace crucible::nemochonk::kernels::routed {
 using linear::kExperts;
@@ -111,31 +112,20 @@ __device__ __forceinline__ void W1(ExpertTable table,int id,const int* slots,con
 // decode limit. Iterate over its live prefix in a single grid per projection.
 template<bool Down,bool Packed,int Max>
 __global__ void __launch_bounds__(linear::kNemoThreads) Project(
-    ExpertTable table,Scratch scratch,int bound,const float* x,float* y,int groups,Shared shared,int rows) {
+    ExpertTable table,Scratch scratch,int bound,const float* x,float* y,int groups) {
+  static_assert(!(Down && Packed));
   constexpr int cols=Packed ? 2 : 1;
-  if constexpr (Down && Packed) {
-    if (blockIdx.y>=groups) {
-      const unsigned wave=((blockIdx.y-groups)*gridDim.x+blockIdx.x)*linear::kWaves+threadIdx.x/32;
-      const unsigned col=wave*cols;
-      if (col>=unsigned(shared.w.n)) return;
-      static_assert(g64::kLowCols<5,Max> == cols);
-      g64::LowDot<5,Max,false,true>(shared.w,shared.x,shared.mid,col,rows,shared.w.n,true);
-      return;
-    }
-  }
   for (int i=blockIdx.y;i<bound;i+=groups) {
     const Tile tile=scratch.tiles[i];
     if (!tile.count) return;
     if constexpr (Down) {
-      // Retain the W2 channel rotation and cap striped two-column windows at eight.
-      constexpr int window=Packed && Max>8 ? 8 : Max;
-      if (window==4 || tile.count<=4) {
+      if (Max==4 || tile.count<=4) {
         for (int j=0;j<tile.count;j+=4) {
           const int n=min(4,tile.count-j);
           linear::DecodeGroup<kInner,kLatent,true,4,cols,Packed>(
               table,{tile.expert,tile.first+j,n,n},scratch.perm,x,y,false);
         }
-      } else linear::DecodeGroup<kInner,kLatent,true,window,cols,Packed>(table,tile,scratch.perm,x,y,false);
+      } else linear::DecodeGroup<kInner,kLatent,true,Max,cols,Packed>(table,tile,scratch.perm,x,y,false);
     } else {
       for (int start=0;start<tile.count;start+=Max) {
         const int n=min(Max,tile.count-start);
@@ -154,19 +144,45 @@ __global__ void __launch_bounds__(linear::kNemoThreads) Project(
   }
 }
 
+// The sparse W2 of the packed layout. Shared W1 uses the rest of the grid.
+template<int Max>
+__global__ void __launch_bounds__(sparse::kSparseThreads) SparseProject(
+    ExpertTable table,Scratch scratch,int bound,const float* x,float* y,int groups,Shared shared,int rows) {
+  if (int(blockIdx.y)>=groups) {
+    constexpr int cols=g64::kLowCols<5,Max>;
+    const unsigned wave=((blockIdx.y-groups)*gridDim.x+blockIdx.x)*sparse::kSparseWaves+threadIdx.x/32;
+    const unsigned col=wave*cols;
+    if (col<unsigned(shared.w.n))
+      g64::LowDot<5,Max,false,true>(shared.w,shared.x,shared.mid,col,rows,shared.w.n,true);
+    return;
+  }
+  __shared__ __attribute__((aligned(16))) float folds[sparse::kFolds<sparse::kRoutes,sparse::kSparseWaves>];
+  for (int i=blockIdx.y;i<bound;i+=groups) {
+    const Tile tile=scratch.tiles[i];
+    if (!tile.count) return;
+    for (int j=0;j<tile.count;j+=sparse::kRoutes)
+      sparse::Routes<sparse::kRoutes,sparse::kSparseWaves,sparse::kSparseDepth,sparse::kSparseCache>(
+          table,tile.expert,scratch.perm+tile.first+j,min(sparse::kRoutes,tile.count-j),x,y,folds);
+  }
+}
+
 template<bool Down,bool Packed>
 inline hipError_t Launch(ExpertTable table,Scratch scratch,int slots,int rows,const float* x,float* y,Shared shared) {
-  constexpr int threads=linear::kNemoThreads;
   constexpr int blocks=(Down ? kLatent : kInner)/(linear::kWaves*(Packed ? 2 : 1));
   const int bound=TileBound<128>(slots);
   const int groups=std::min(bound,(slots+3)/4);
-  const int extra=Down && Packed && shared.mid ? (shared.w.n+kLatent-1)/kLatent : 0;
-  const dim3 grid(blocks,groups+extra);
   // Each ranked list contains an expert at most once. Keep the short
   // verification grids free of the eight-route register allocation.
-  if (rows<=4) Project<Down,Packed,4><<<grid,threads>>>(table,scratch,bound,x,y,groups,shared,rows);
-  else if (rows<=8) Project<Down,Packed,8><<<grid,threads>>>(table,scratch,bound,x,y,groups,shared,rows);
-  else Project<Down,Packed,kSharedRows><<<grid,threads>>>(table,scratch,bound,x,y,groups,shared,rows);
+  auto run=[&]<int Max>() {
+    if constexpr (Down && Packed) {
+      constexpr int tile=w2::kLines*sparse::kSparseWaves*g64::kLowCols<5,Max>;
+      const int extra=shared.mid ? (shared.w.n+tile-1)/tile : 0;
+      SparseProject<Max><<<dim3(w2::kLines,groups+extra),sparse::kSparseThreads>>>(table,scratch,bound,x,y,groups,shared,rows);
+    } else Project<Down,Packed,Max><<<dim3(blocks,groups),linear::kNemoThreads>>>(table,scratch,bound,x,y,groups);
+  };
+  if (rows<=4) run.template operator()<4>();
+  else if (rows<=8) run.template operator()<8>();
+  else run.template operator()<kSharedRows>();
   return hipGetLastError();
 }
 
