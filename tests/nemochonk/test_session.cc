@@ -3692,8 +3692,16 @@ int main(int argc,char** argv) {
   CheckLookup();
   for (int width=1;width<=kMaxSlots;++width) {
     assert(UseBatchDraft(width,true)==(width<=8));
-    assert(UseBatchDraft(width,false)==(width<6));
+    assert(UseBatchDraft(width,false)==(width<=8));
+    assert(BatchDraftDepth(width,true)==(width<=8 ? 3 : 0));
+    const int depth = BatchDraftDepth(width,false);
+    if (width<6) assert(depth==3);
+    else if (width<=7) assert(depth==2);
+    else if (width==8) assert(depth==1);
+    else assert(depth==0);
+    if (depth>0) assert(width*(1+depth)<=kPackedRows);
   }
+  assert(BatchDraftDepth(0,false)==0);
   assert(!ExtendDraft(0,1.99f) && ExtendDraft(0,2.f));
   assert(!ExtendDraft(1,2.99f) && ExtendDraft(1,3.f));
   assert(!ExtendDraft(1,NAN));

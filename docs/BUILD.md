@@ -150,7 +150,7 @@ Reserve memory for both models. Use an isolated server with eight streams, prefi
 The version endpoint must report the candidate commit. Set `CRUCIBLE_ROOT` to its checkout.
 
 Start the candidate server in its shipping configuration (`CRUCIBLE_EXACT=0`, default) on `--port`.
-For Nano, shipping parity runs C=1 and C=4 with speculative decoding (`--parity-spec`) and C=8 with pure autoregressive decoding, because the shipping runtime disables batch drafts at six or more active streams.
+For Nano, shipping parity runs C=1 and C=4 with speculative decoding (`--parity-spec`) and C=8 with the default MTP-1 degrade. After a GPU A/B/B/A on the candidate, raise `--parity-spec-max-concurrency` to 8.
 To also verify exact C=8 speculative parity on Nano, start a separate `CRUCIBLE_EXACT=1` server and pass `--parity-port nemochonk=PORT`.
 For each family, allow enough packed rows for eight streams and speculative tokens.
 The parity check compares token IDs at temperature zero and seed 42. It reports the first mismatch at a zero-based index.

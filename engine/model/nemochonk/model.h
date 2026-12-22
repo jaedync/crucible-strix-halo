@@ -14,10 +14,23 @@ inline bool ExtendDraft(int step, float minimum_lead) {
   return minimum_lead >= (step==0 ? 2.f : 3.f);
 }
 
-// At large widths the routed weight traffic from rejected tokens costs
-// more than a serial step. Use the active batch, not the configured slots.
+// Packed target rows of one verify pass. Each decoder uses 1 + depth rows.
+inline constexpr int kPackedRows=32;
+
+// Multi-slot MTP depth for the active batch. Exact mode keeps depth 3 through
+// C=8 (8 * 4 = 32). Default mode keeps depth 3 through C=5, then degrades to
+// MTP-2 at C=6..7 and MTP-1 at C=8 so the pass stays inside the 32-row cap
+// (C=6: 18 rows, C=7: 21, C=8: 16). Use the active batch, not the configured slots.
+inline int BatchDraftDepth(int active, bool exact) {
+  if (active<=0 || active>8) return 0;
+  if (exact || active<6) return 3;
+  if (active<=7) return 2;
+  return 1;
+}
+
+// True when the pass proposes batched MTP drafts.
 inline bool UseBatchDraft(int active, bool exact) {
-  return (exact && active<=8) || active<6;
+  return BatchDraftDepth(active, exact)>0;
 }
 
 // With several streams, a rejected row also costs routed expert reads.
@@ -31,7 +44,6 @@ inline DraftAction PlanDraft(int step, float lead) {
 
 inline constexpr int kLookupRows=8;
 static_assert(TreeRows(kTreeDepth)<=kLookupRows);
-inline constexpr int kPackedRows=32;
 
 struct DecodeRow {
   int slot, token, pos, depth;

@@ -140,8 +140,9 @@ When the target selects a leaf, its state replaces the rejected sibling at the s
 The commit takes the latest convolution input from that leaf and the other two from its parent.
 
 With multiple slots, the minimum leads are 2, 3 and 4. A lead below 3 ends the window.
-With six or more active requests, the default path skips MTP. It updates draft keys from committed target states.
-Speculation resumes when the batch shrinks. Exact mode and sessions with multiple slots limit MTP to three steps.
+With multiple slots, default mode keeps MTP-3 through five active requests, then MTP-2 at six or seven
+and MTP-1 at eight. Each of those passes stays inside the 32-row packed cap. Exact mode keeps MTP-3
+through eight active requests. A later, narrower batch can resume a deeper window.
 
 The first 16,384 IDs use a Q4 draft head. Each remaining band of 32 IDs contributes one candidate.
 The draft ranks each band with the previous committed row. It can use coarse scores for this ranking only.

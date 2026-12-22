@@ -64,7 +64,7 @@ def test_plan_is_offline_and_complete(monkeypatch, capsys):
         assert "--concurrency" in commands[f"perf:{name}"] and "8" in commands[f"perf:{name}"]
         assert "4096" in commands[f"perf:{name}"] and "262144" in commands[f"perf:{name}"]
         assert f"kld:{name}" in commands
-    # Shipping Nano parity caps speculative arms at C=4 because CRUCIBLE_EXACT=0 disables batch drafts at C>=6.
+    # Shipping Nano parity still caps speculative arms at C=4 until a GPU A/B/B/A confirms C=6..8 MTP degrade.
     assert "--parity-spec-max-concurrency" in commands["parity:nemochonk"]
     assert "4" in commands["parity:nemochonk"]
     assert "--dual-oracle" in commands["kld:nemochonk"]
