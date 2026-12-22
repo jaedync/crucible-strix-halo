@@ -17,6 +17,9 @@ NUMBERED = re.compile(r".+-\d+-of-\d+\.safetensors")
 # Weight files that come next to a model and are no model: check_weights in hf_hub.rs.
 SIDECAR = re.compile(r"(vision_k6|mtp|mtp4|mtp_fc_hidden_bf16|adapter_model|ngram_embedding(-.+)?|engram-.+)\.safetensors")
 ENGRAM_TABLE = "ngram_embedding.safetensors"
+EXTERNAL_ENGRAM = "external_engram.json"
+EXTERNAL_ENGRAM_SHARD = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*\.safetensors")
+MAX_EXTERNAL_ENGRAM_BYTES = 64 * 1024
 
 
 def hub_dir(env, home):
@@ -69,17 +72,45 @@ def indexed(folder):
     return weight_map, [n for n in sorted(names) if not has(folder / n)]
 
 
+def _external_engram_problems(folder, wanted):
+    path = folder / EXTERNAL_ENGRAM
+    try:
+        info = os.stat(path)
+    except OSError:
+        return [f"{EXTERNAL_ENGRAM} (unreadable)"]
+    if not stat.S_ISREG(info.st_mode) or info.st_size <= 0 or info.st_size > MAX_EXTERNAL_ENGRAM_BYTES:
+        return [f"{EXTERNAL_ENGRAM} (invalid size or type)"]
+    weight_map = (_json(path) or {}).get("weight_map")
+    if not isinstance(weight_map, dict) or not weight_map:
+        return [f"{EXTERNAL_ENGRAM} (unreadable)"]
+    if set(weight_map) != set(wanted):
+        missing = [k for k in wanted if k not in weight_map]
+        return [f"{k} in {EXTERNAL_ENGRAM}" for k in missing] or [f"{EXTERNAL_ENGRAM} (unexpected entries)"]
+    names = set()
+    for val in weight_map.values():
+        if not isinstance(val, str) or ".." in val or not EXTERNAL_ENGRAM_SHARD.fullmatch(val):
+            return [f"{EXTERNAL_ENGRAM} (a shard name is not valid)"]
+        names.add(val)
+    return [n for n in sorted(names) if not (has(folder / n) or has(folder / "external_engram" / n))]
+
+
 def _engram_problems(folder, config, weight_map):
-    """DeepSeek-V4.1 keeps the Engram table in the shards (then the index names it) or in its own file."""
+    """DeepSeek-V4.1 keeps the Engram table in the shards (then the index names it), external_engram.json, or its own file."""
     if config.get("model_type") not in ("deepseek_v41", "deepseek_v41_text"):
         return []
     text = config.get("text_config") or config
-    layers = text.get("engram_layer_ids") if isinstance(text, dict) else None
-    if layers == []:
+    if isinstance(text, dict) and "engram_layer_ids" in text:
+        layers = text.get("engram_layer_ids")
+    else:
+        num_layers = text.get("num_hidden_layers", 43) if isinstance(text, dict) else 43
+        layers = (1, 14) if num_layers == 43 else ()
+    if not layers:
         return []
+    wanted = [f"layers.{n}.engram.{part}" for n in layers for part in ("embed.weight", "embed.scale")]
     if any(k.endswith((".engram.embed.weight", ".engram.embed.scale", ".engram.wkv.scale")) for k in weight_map):
-        wanted = [f"layers.{n}.engram.{part}" for n in layers or () for part in ("embed.weight", "embed.scale")]
         return [f"{key} in {INDEX}" for key in wanted if key not in weight_map]
+    if os.path.lexists(folder / EXTERNAL_ENGRAM):
+        return _external_engram_problems(folder, wanted)
     return [] if has(folder / ENGRAM_TABLE) else [ENGRAM_TABLE]
 
 

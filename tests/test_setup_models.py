@@ -146,6 +146,33 @@ class SnapshotVerifyTest(Case):
         index["weight_map"]["layers.1.engram.embed.scale"] = shard
         (snap / "model.safetensors.index.json").write_text(json.dumps(index))
         self.assertEqual(self.state(snap), "ok")
+        # External Engram manifest (external_engram.json with shards under external_engram/ or root).
+        (snap / "config.json").write_text('{"model_type": "deepseek_v41"}')
+        (snap / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {"embed.weight": shard}}))
+        ext = {
+            "source": "DeepSeek-V4.1-Flash-1214",
+            "weight_map": {
+                "layers.1.engram.embed.weight": "model-00047-of-00048.safetensors",
+                "layers.1.engram.embed.scale": "model-00047-of-00048.safetensors",
+                "layers.14.engram.embed.weight": "model-00048-of-00048.safetensors",
+                "layers.14.engram.embed.scale": "model-00048-of-00048.safetensors",
+            },
+        }
+        (snap / "external_engram.json").write_text(json.dumps(ext))
+        ext_dir = snap / "external_engram"
+        ext_dir.mkdir()
+        (ext_dir / "model-00047-of-00048.safetensors").write_text("x")
+        (snap / "ngram_embedding.safetensors").write_text("stale")
+        self.assertEqual(self.state(snap, "model-00048-of-00048.safetensors"), "incomplete")
+        (snap / "ngram_embedding.safetensors").unlink()
+        (ext_dir / "model-00048-of-00048.safetensors").write_text("x")
+        self.assertEqual(self.state(snap), "ok")
+        (ext_dir / "model-00047-of-00048.safetensors").rename(snap / "model-00047-of-00048.safetensors")
+        (ext_dir / "model-00048-of-00048.safetensors").rename(snap / "model-00048-of-00048.safetensors")
+        self.assertEqual(self.state(snap), "ok")
+        bad_ext = dict(ext, weight_map=dict(ext["weight_map"], **{"layers.1.engram.embed.weight": "../x.safetensors"}))
+        (snap / "external_engram.json").write_text(json.dumps(bad_ext))
+        self.assertEqual(self.state(snap, "external_engram.json"), "incomplete")
 
     def test_setup_downloads_the_rest_of_a_partial_snapshot(self):
         add_engine(self.repo, *FAMILIES)
