@@ -464,14 +464,16 @@ fn nemochonk_stream_and_message_check_parallel_calls_before_release() {
     for stream in [false, true] {
         request.stream = stream;
         for (tail, finish, count) in [
-            (vec![], "length", Some(0)),
-            (vec![9, 1003], "length", Some(0)),
-            (vec![9, 1003, 32, 1004, 2], "stop", Some(2)),
-            (vec![9, 1003, 32, 1005, 2], "stop", None),
-            (vec![], "stop", Some(1)),
+            // A group that the reply cannot use goes out as content (HTTP 200), never as a call.
+            (vec![], "length", Err("incomplete_call")),
+            (vec![9, 1003], "length", Err("incomplete_call")),
+            (vec![9, 1003, 32, 1004, 2], "stop", Ok(2)),
+            (vec![9, 1003, 32, 1005, 2], "stop", Err("schema_mismatch")),
+            (vec![], "stop", Ok(1)),
         ] {
             let (mut w, raw) = wire();
             let mut response = CompletionResponse::new(&s, &request, &[1], None).unwrap();
+            let held: String = [9, 1003, 32, 1004].iter().chain(&tail).map(|id| Pieces.decode(&[*id]).unwrap()).collect();
             for token in [34, 1001, 35, 1002, 1006, 9, 1003, 32, 1004].into_iter().chain(tail) {
                 response.token(&mut w, &s, token, Value::Null).unwrap();
             }
@@ -480,17 +482,22 @@ fn nemochonk_stream_and_message_check_parallel_calls_before_release() {
             if stream {
                 assert!(before.contains(" plan ") && before.contains("answer"));
             }
-            let result = response.finish(&mut w, &s, &crucible_server::dict! {"finish_reason" => finish});
+            response.finish(&mut w, &s, &crucible_server::dict! {"finish_reason" => finish}).unwrap();
             let text = String::from_utf8(raw.lock().unwrap().clone()).unwrap();
-            let Some(count) = count else {
-                assert_eq!(api(result.unwrap_err()).status, 502);
-                assert!(!text.contains("ping"));
-                continue;
-            };
-            result.unwrap();
             let m = response.message.unwrap();
-            assert_eq!(m.get("content").and_then(Value::as_str), Some("answer[TOOL_CALLS]"));
             assert_eq!(m.get("reasoning_content").and_then(Value::as_str), Some(" plan "));
+            let content = m.get("content").and_then(Value::as_str).unwrap();
+            let count = match count {
+                Ok(count) => count,
+                Err(code) => {
+                    assert_eq!(content, format!("answer[TOOL_CALLS]{held}"));
+                    assert!(m.get("tool_calls").is_none() && !text.contains("tool_calls"), "{text}");
+                    // The stream has no usage frame unless the client asks for one.
+                    assert_eq!(text.contains(&format!(r#""tool_call_invalid": "{code}""#)), !stream, "{text}");
+                    continue;
+                }
+            };
+            assert_eq!(content, "answer[TOOL_CALLS]");
             assert_eq!(m.get("tool_calls").and_then(Value::as_list).map_or(0, <[_]>::len), count);
             assert_eq!(text.matches("ping").count(), count);
             assert!(!text.contains("[THINK]") && !text.contains("[ARGS]"));
@@ -662,13 +669,13 @@ fn inkling_checks_native_tool_blocks_before_returning_calls() {
     let body = r#"{"messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function",
         "function":{"name":"ping","strict":true,"parameters":{"type":"object","properties":{"n":{"type":"integer"}}}}}]}"#;
     let initial = validate(body, "chat", &opts("crucible")).unwrap();
-    for (name, args, choice, parallel, count, valid) in [
-        ("ping", "{}", "auto", true, 1, true),
-        ("ping", "{}", "none", true, 1, false),
-        ("unknown", "{}", "auto", true, 1, false),
-        ("ping", r#"{"n":false}"#, "auto", true, 1, false),
-        ("ping", "{}", "auto", false, 2, false),
-        ("ping", "{}", "required", true, 0, false),
+    for (name, args, choice, parallel, count, invalid) in [
+        ("ping", "{}", "auto", true, 1, None),
+        ("ping", "{}", "none", true, 1, Some("tool_choice")),
+        ("unknown", "{}", "auto", true, 1, Some("unknown_function")),
+        ("ping", r#"{"n":false}"#, "auto", true, 1, Some("schema_mismatch")),
+        ("ping", "{}", "auto", false, 2, Some("parallel_calls")),
+        ("ping", "{}", "required", true, 0, Some("tool_choice")),
     ] {
         let mut tokenizer = FakeTokenizer::new(vec![]);
         tokenizer.flags = vec!["inkling2"];
@@ -678,21 +685,24 @@ fn inkling_checks_native_tool_blocks_before_returning_calls() {
         let (s, _) = service(FakeBackend::new(Value::Null), tokenizer, named("crucible"));
         let mut request = initial.clone();
         request.stream = true;
+        request.include_usage = true;
         request.parallel_tool_calls = parallel;
         request.tool_choice = Value::str(choice);
         let (mut w, raw) = wire();
         let mut response = CompletionResponse::new(&s, &request, &[1], None).unwrap();
         response.token(&mut w, &s, 2, Value::Null).unwrap();
-        let result = response.finish(&mut w, &s, &d(r#"{"finish_reason":"stop"}"#));
-        if valid {
-            result.unwrap();
-            let message = response.message.unwrap();
-            assert_eq!(message.get("tool_calls").unwrap().as_list().unwrap().len(), 1);
-        } else {
-            assert_eq!(api(result.unwrap_err()).status, 502);
-        }
+        response.finish(&mut w, &s, &d(r#"{"finish_reason":"stop"}"#)).unwrap();
+        let message = response.message.unwrap();
         let text = String::from_utf8(raw.lock().unwrap().clone()).unwrap();
-        assert_eq!(text.contains("tool_calls"), valid, "{text}");
+        // The reply shows the payload of a refused group as content. It never offers the call.
+        assert_eq!(text.contains("tool_calls"), invalid.is_none(), "{text}");
+        if let Some(code) = invalid {
+            let payload = vec![format!(r#"{{"name":"{name}","args":{args}}}"#); count].join("\n");
+            assert_eq!(message.get("content").and_then(Value::as_str), Some(payload.as_str()));
+            assert!(text.contains(&format!(r#""tool_call_invalid": "{code}""#)), "{text}");
+        } else {
+            assert_eq!(message.get("tool_calls").unwrap().as_list().unwrap().len(), 1);
+        }
     }
 }
 

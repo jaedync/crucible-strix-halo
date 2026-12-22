@@ -9,6 +9,7 @@ use std::collections::VecDeque;
 use std::sync::Mutex;
 
 mod models;
+mod native_calls;
 mod pd;
 
 const CHAT: &str = "/v1/chat/completions";
@@ -246,15 +247,20 @@ fn exchange(
     empty_polls: usize,
     mask: u8,
 ) -> Trace {
+    let pieces = pieces.iter().map(|s| s.to_string()).collect();
+    serve(path, body, lenient, |record| Script { record, pieces, family, empty_polls, mask })
+}
+
+/// One request against an engine that is also the tokenizer.
+fn serve<E: Tokenizer + Backend + 'static>(
+    path: &str,
+    body: &Value,
+    lenient: bool,
+    make: impl FnOnce(Arc<Recorder>) -> E,
+) -> Trace {
     let record = Arc::new(Recorder::default());
     {
-        let engine = Arc::new(Script {
-            record: record.clone(),
-            pieces: pieces.iter().map(|s| s.to_string()).collect(),
-            family,
-            empty_polls,
-            mask,
-        });
+        let engine = Arc::new(make(record.clone()));
         let opt = ServiceOptions { lenient_fields: lenient, ..Default::default() };
         let service = Service::new(engine.clone(), engine, opt, None, None, record.clone());
         let raw = pyjson::dumps(body).into_bytes();

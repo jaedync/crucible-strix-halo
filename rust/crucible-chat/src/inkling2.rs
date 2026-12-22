@@ -248,6 +248,9 @@ pub struct Inkling2Delta {
     pub tool_calls: Vec<Value>,
 }
 
+/// The description in `malformed` of a call that the output end cut.
+pub const UNTERMINATED_CALL: &str = "unterminated <|content_invoke_tool_json|> block";
+
 /// Final accumulated result returned by [`Inkling2StreamParser::finish`].
 #[derive(Clone, Debug)]
 pub struct Inkling2Finished {
@@ -261,6 +264,8 @@ pub struct Inkling2Finished {
     pub tail_tool_calls: Vec<Value>,
     /// Explicit descriptions of any malformed or unterminated `<|content_invoke_tool_json|>` blocks.
     pub malformed: Vec<String>,
+    /// The payloads of all tool blocks as the model wrote them, one per line. A reply that cannot use the calls shows them.
+    pub tool_text: String,
     pub finish_reason: String,
 }
 
@@ -285,6 +290,7 @@ pub struct Inkling2StreamParser {
     content: String,
     tool_calls: Vec<Value>,
     malformed: Vec<String>,
+    tool_text: String,
 }
 
 impl Default for Inkling2StreamParser {
@@ -305,6 +311,7 @@ impl Inkling2StreamParser {
             content: String::new(),
             tool_calls: Vec::new(),
             malformed: Vec::new(),
+            tool_text: String::new(),
         }
     }
 
@@ -356,12 +363,13 @@ impl Inkling2StreamParser {
                         tail_content.push_str(&remaining);
                     }
                     ParserState::ToolJson => {
-                        self.malformed.push("unterminated <|content_invoke_tool_json|> block".into());
+                        self.keep_tool_text(&remaining);
+                        self.malformed.push(UNTERMINATED_CALL.into());
                     }
                     ParserState::Stopped => {}
                 }
             } else if self.state == ParserState::ToolJson {
-                self.malformed.push("unterminated <|content_invoke_tool_json|> block".into());
+                self.malformed.push(UNTERMINATED_CALL.into());
             }
             self.state = ParserState::Stopped;
 
@@ -385,8 +393,16 @@ impl Inkling2StreamParser {
             tail_content,
             tail_tool_calls: Vec::new(),
             malformed: self.malformed.clone(),
+            tool_text: self.tool_text.clone(),
             finish_reason: self.finish_reason.clone().expect("resolved above"),
         }
+    }
+
+    fn keep_tool_text(&mut self, payload: &str) {
+        if !self.tool_text.is_empty() {
+            self.tool_text.push('\n');
+        }
+        self.tool_text.push_str(payload);
     }
 
     fn pump(&mut self, delta: &mut Inkling2Delta) {
@@ -514,6 +530,7 @@ impl Inkling2StreamParser {
         let payload = self.buf[..pos].to_string();
         self.buf.drain(..pos + tag.len());
         self.tool_scan_from = 0;
+        self.keep_tool_text(&payload);
         match parse_tool_call_payload(&payload) {
             Ok((name, arguments)) => self.record_tool_call(delta, name, arguments),
             Err(reason) => self.malformed.push(reason),

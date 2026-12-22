@@ -1,9 +1,8 @@
 //! Inkling marks the channel of each message. It has no single Qwen think-end token.
-use super::CompletionResponse;
+use super::{CompletionResponse, NativeCalls};
 use crate::error::Res;
 use crate::wire::Wire;
-use crucible_chat::inkling2::{Inkling2Finished, Inkling2StreamParser};
-use crucible_chat::Value;
+use crucible_chat::inkling2::{Inkling2StreamParser, UNTERMINATED_CALL};
 
 impl CompletionResponse {
     pub(super) fn inkling_token(&mut self, wire: &mut Wire, token: i64, raw: &str) -> Res<()> {
@@ -12,6 +11,7 @@ impl CompletionResponse {
         let mut id = Some(token);
         if !delta.reasoning_content.is_empty() {
             self.think.enabled = true;
+            self.think.reasoning.push_str(&delta.reasoning_content);
             self.reasoning_tokens += 1;
             self.reasoning(wire, &delta.reasoning_content, id.take())?;
         }
@@ -20,31 +20,26 @@ impl CompletionResponse {
         // Check all calls together at finish, before any tool delta can reach a client.
         self.content(wire, &text, id)
     }
-
-    pub(super) fn inkling_message(
-        &mut self,
-        finished: Inkling2Finished,
-        text: &str,
-        reason: &str,
-    ) -> Res<(Value, Vec<Value>, String)> {
-        self.think.reasoning = finished.reasoning_content;
-        self.think.enabled |= !self.think.reasoning.is_empty();
-        let eos_seen = self.inkling.as_deref().is_some_and(Inkling2StreamParser::stopped);
-        let calls = finished.malformed.is_empty().then_some(finished.tool_calls);
-        self.native_calls_message("Inkling", calls, eos_seen, text, reason)
-    }
 }
 
 pub(super) fn finish(
     parser: &mut Inkling2StreamParser,
     rest: &str,
     reason: &str,
-) -> (String, String, Option<Inkling2Finished>) {
+) -> (String, String, NativeCalls) {
     let delta = parser.feed(rest);
     let end = parser.finish(reason);
     let reasoning = delta.reasoning_content + &end.tail_reasoning_content;
     let answer = delta.content + &end.tail_content;
-    (reasoning, answer, Some(end))
+    let calls = match end.malformed.first() {
+        None => Ok(end.tool_calls),
+        Some(fault) if fault == UNTERMINATED_CALL => Err("incomplete_call"),
+        Some(_) => Err("invalid_json"),
+    };
+    let eos_seen = parser.stopped();
+    // Text can follow a call here, so a group that the token limit cuts is not the end of the content. It stays out.
+    let held = if reason == "length" && !eos_seen { String::new() } else { end.tool_text };
+    (reasoning, answer, NativeCalls { calls, held, eos_seen })
 }
 
 #[cfg(test)]
@@ -71,7 +66,7 @@ mod tests {
             let (r, a, finished) = finish(&mut parser, &text[at..], "length");
             prop_assert_eq!(delta.reasoning_content + &r, thought);
             prop_assert_eq!(delta.content + &a, answer);
-            prop_assert_eq!(finished.unwrap().finish_reason, if end { "stop" } else { "length" });
+            prop_assert_eq!(finished.eos_seen, end);
         }
     }
 }
