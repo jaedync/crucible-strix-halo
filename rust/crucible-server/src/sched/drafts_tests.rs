@@ -231,13 +231,24 @@ fn test_packed_turns_write_lines_for_speculative_requests_only() {
         jobs.iter().filter(|j| j.turn_get("speculative").is_some_and(|s| s.truthy())).map(|j| id_of(j)).collect();
     let decode = parsed(&lines, "crucible_decode");
     assert_eq!(speculative.len(), 2);
-    assert!(decode.iter().all(|l| speculative.iter().any(|id| equal(l.get("request_id").unwrap_or(&Value::Null), id))));
+    let draft_lines: Vec<&Value> = decode.iter().filter(|l| l.get("draft_proposed").is_some()).collect();
+    assert!(draft_lines
+        .iter()
+        .all(|l| speculative.iter().any(|id| equal(l.get("request_id").unwrap_or(&Value::Null), id))));
     for id in &speculative {
-        let mine: Vec<&Value> = decode.iter().filter(|l| l.get("request_id").is_some_and(|r| equal(r, id))).collect();
+        let mine: Vec<&Value> =
+            draft_lines.iter().copied().filter(|l| l.get("request_id").is_some_and(|r| equal(r, id))).collect();
         assert!(mine.len() >= 2);
         non_decreasing(&mine);
         let turn = turns.iter().find(|t| t.get("request_id").is_some_and(|r| equal(r, id))).expect("turn line");
         assert!(equal(mine[mine.len() - 1], &decode_values(turn)));
+    }
+    let plain: Vec<Value> =
+        jobs.iter().filter(|j| !j.turn_get("speculative").is_some_and(|s| s.truthy())).map(|j| id_of(j)).collect();
+    for id in &plain {
+        let mine: Vec<&Value> = decode.iter().filter(|l| l.get("request_id").is_some_and(|r| equal(r, id))).collect();
+        assert!(!mine.is_empty(), "plain decode writes progress lines");
+        assert!(mine.iter().all(|l| l.get("tok_s").is_some() && l.get("draft_proposed").is_none()));
     }
 }
 
@@ -259,7 +270,11 @@ fn test_plain_turn_writes_no_decode_line() {
     b.with_state(|s| s.decode_line_seconds = 0.0);
     collect(&b.submit_job(&[1, 2, 3], &req(10, 0), &none()).expect("submit"));
     let lines = b.sink.lines();
-    assert!(parsed(&lines, "crucible_decode").is_empty() && parsed(&lines, "crucible_turn").len() == 1);
+    let decode = parsed(&lines, "crucible_decode");
+    assert_eq!(parsed(&lines, "crucible_turn").len(), 1);
+    assert!(!decode.is_empty(), "plain decode writes progress lines");
+    assert!(decode.iter().all(|l| l.get("tok_s").is_some() && l.get("draft_proposed").is_none()));
+    assert!(decode.iter().all(|l| i(l, "completion_tokens") > 0));
 }
 
 #[test]
@@ -270,7 +285,10 @@ fn test_old_engine_writes_no_decode_line() {
     let lines = b.sink.lines();
     let turns = parsed(&lines, "crucible_turn");
     assert_eq!(turns.len(), 1);
-    assert!(turns[0].get("draft_proposed").is_none() && parsed(&lines, "crucible_decode").is_empty());
+    assert!(turns[0].get("draft_proposed").is_none());
+    let decode = parsed(&lines, "crucible_decode");
+    assert!(!decode.is_empty(), "an engine without live draft counters still writes decode progress");
+    assert!(decode.iter().all(|l| l.get("tok_s").is_some() && l.get("draft_proposed").is_none()));
 }
 
 #[test]

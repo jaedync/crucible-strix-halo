@@ -6,11 +6,12 @@
 use crate::dict;
 use crate::error::ApiError;
 pub use crate::metrics_batch::{
-    add_chunk, code_frames, engine_error_line, engine_exit_line, prefix_cache_line, prefill_line, restore_seconds_of,
+    add_chunk, code_frames, engine_error_line, engine_exit_line, prefill_line, prefix_cache_line, restore_seconds_of,
     worker_error_line, Frame, Trace, TraceEntry, WorkerError, CHUNK_LIMIT, TRACE_LIMIT,
 };
 pub use crate::metrics_draft::{
-    decode_line, draft_fields, draft_position_fields, emit_turn, note_token, DECODE_LINE_SECONDS,
+    decode_line, draft_fields, draft_position_fields, emit_turn, final_progress_decode_line, has_live_drafts,
+    note_token, progress_decode_line, DECODE_LINE_SECONDS,
 };
 pub use crate::metrics_load::{
     advance_seq_match, count_pass, count_token, count_token_seqs, file_id, load_fields, MARKERS, STAGE_STATES,
@@ -213,6 +214,12 @@ pub fn request_line(
 /// final_decode_line(turn_text, owner)
 pub fn final_decode_line(turn_text: &str, owner: &Dict) -> Option<String> {
     crate::metrics_draft::final_decode_line(turn_text, owner)
+}
+
+/// Last crucible_decode line: draft counters when the turn has them, otherwise decode progress.
+pub fn final_decode_or_progress(turn_text: &str, owner: &Dict, active_decoders: i64) -> Option<String> {
+    crate::metrics_draft::final_decode_line(turn_text, owner)
+        .or_else(|| crate::metrics_draft::final_progress_decode_line(turn_text, owner, active_decoders))
 }
 
 #[cfg(test)]

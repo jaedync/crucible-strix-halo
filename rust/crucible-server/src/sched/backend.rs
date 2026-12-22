@@ -889,7 +889,8 @@ impl Shared {
                     let draft = lines::draft_fields(&[(Some(&turn), Some(&event))]);
                     let load = lines::load_fields(&[&turn]);
                     let text = lines::turn_line(summary.as_ref(), &event, draft.as_ref(), Some(&load));
-                    if let Some(decode) = lines::final_decode_line(&text, &turn) {
+                    let active = self.active_count.load(Ordering::Relaxed) as i64;
+                    if let Some(decode) = lines::final_decode_or_progress(&text, &turn, active) {
                         job.turn_set("decode_final", Value::Bool(true));
                         self.emit(&decode);
                     }

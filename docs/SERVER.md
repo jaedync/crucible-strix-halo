@@ -451,13 +451,15 @@ Two stderr lines show a turn while it runs. They hold counts only, never token I
   rows prefilled), `total` (prompt rows), `elapsed_s` (from the job's first device command). The continuation job
   of a closed think turn also writes `turn_request_id` (the first job's `request_id`), so a reader can pair it with
   the turn.
-- `crucible_decode`: the draft counters of a speculative turn during decode.
-  Fields: `request_id`, `completion_tokens`, `spec_rounds`, `draft_proposed`, `draft_accepted`, `elapsed_s` (from
-  the first token). All counts are cumulative for the turn.
-  The batch worker writes at most one line a second for each turn, and one more line when the turn ends.
-  The last line has the values of the turn's `crucible_turn` line (`elapsed_s` is its `decode_s`).
-  A turn without speculation writes no `crucible_decode` line. A turn without the engine's step counters
-  (an older engine) writes no `crucible_decode` line. No line comes after the final line.
+- `crucible_decode`: live decode progress. The batch worker writes at most one line a second for each turn,
+  and one more line when the turn ends. No line comes after the final line.
+  A speculative turn whose engine attaches step counters to token events writes draft counters.
+  Fields: `request_id`, `completion_tokens`, `spec_rounds`, `draft_proposed`, `draft_accepted`, `elapsed_s`
+  (from the first token). All counts are cumulative for the turn. The last line has the values of the turn's
+  `crucible_turn` line (`elapsed_s` is its `decode_s`).
+  Every other decoding turn writes progress. Fields: `request_id`, `completion_tokens`, `elapsed_s`, `tok_s`,
+  `active_decoders`. This includes plain decode (`spec` 0) and engines that omit live step counters, such as
+  NemoChonk.
   The two jobs of a closed think turn write their lines with the first job's `request_id`, which is also the
   `request_id` of the `crucible_turn` line. Their counts are cumulative over both jobs, and `completion_tokens` is
   the count that the client sees.
