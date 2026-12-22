@@ -599,6 +599,79 @@ fn repeated_examples_with_a_fault_take_linear_time() {
     }
 }
 
+/// Ordinary-token DSML examples stay linear in length across all scan paths (R2-H1, bare open tags, far closes, and
+/// respelled tails), and a non-turn-ending respelled example before a later exact block is never executed as a call.
+#[test]
+fn spelled_dsml_examples_take_linear_time() {
+    const CONTROL: u32 = 7;
+    let run_spelled = |pieces: &[&str], stream: bool| {
+        let mut out = ToolOutput::new(Flavor::DeepseekV41, request(), stream, false).unwrap();
+        let mut think = ThinkSplitter::new(false, "</think>", Some(8));
+        for piece in pieces {
+            let (_, ans) = out.deepseek_token(&mut think, piece, Some(1), CONTROL, false);
+            out.feed(&ans).unwrap();
+        }
+        let (msg, _, reason) = out.finish("stop").unwrap();
+        let content = msg.get("content").and_then(Value::as_str).unwrap_or("").to_string();
+        let calls = msg.get("tool_calls").and_then(Value::as_list).map_or(0, <[Value]>::len);
+        (content, calls, reason, out.invalid)
+    };
+
+    let q6 = "<｜DSML｜tool_calls><｜DSML｜invoke name=\"read\"><｜DSML｜parameter name=\"path\" string=\"true\">a</｜DSML｜parameter ></｜DSML｜invoke></｜DSML｜tool_calls>x\n";
+    let bare = "<｜DSML｜tool_calls>x\n";
+    let far_tail = format!("</｜DSML｜parameter>{}foo", "</｜DSML｜invoke><｜DSML｜invoke name=\"read\">".repeat(2_000));
+    let bad_respell = "<｜DSML｜tool_calls><｜DSML｜invoke name=\"read\"><｜DSML｜parameter name=\"path\" string=\"true\">a</｜DSML｜invoke>BAD</｜DSML｜tool_calls>\n";
+
+    for (label, unit, count, tail, check_stream) in [
+        ("q6_spaced_param_close", q6, 4_000usize, "", true),
+        ("bare_block_open", bare, 4_000, "", false),
+        ("far_exact_param_and_tail", q6, 2_000, far_tail.as_str(), false),
+        ("far_respell_value_end_bad", bad_respell, 2_000, "</｜DSML｜parameter>BAD", false),
+    ] {
+        let whole = format!("{}{tail}", unit.repeat(count));
+        let start = std::time::Instant::now();
+        let (content, calls, reason, invalid) = run_spelled(&[&whole], false);
+        assert_eq!((calls, reason.as_str(), invalid.as_deref()), (0, "stop", None), "{label}");
+        assert_eq!(content, whole, "{label}");
+        let out = ToolOutput::new(Flavor::DeepseekV41, request(), false, false).unwrap();
+        assert_eq!(out.deepseek_block_in_reasoning(&whole).unwrap(), None, "{label} reasoning");
+        if check_stream {
+            let mut pieces: Vec<&str> = std::iter::repeat_n(unit, count).collect();
+            if !tail.is_empty() {
+                pieces.push(tail);
+            }
+            let (sc, scalls, sreason, sinv) = run_spelled(&pieces, true);
+            assert_eq!((scalls, sreason.as_str(), sinv.as_deref()), (0, "stop", None), "{label} streamed");
+            assert_eq!(sc, whole, "{label} streamed");
+        }
+        assert!(start.elapsed().as_secs() < 3, "{label} took {:?}", start.elapsed());
+    }
+
+    // Many spaced examples followed by a real turn-ending spelled call still emit that call cleanly.
+    let ping = "<｜DSML｜tool_calls><｜DSML｜invoke name=\"ping\"></｜DSML｜invoke></｜DSML｜tool_calls>";
+    let with_call = format!("{}{ping}", q6.repeat(200));
+    let (_, calls, reason, invalid) = run_spelled(&[&with_call], false);
+    assert_eq!((calls, reason.as_str(), invalid.as_deref()), (1, "tool_calls", None));
+}
+
+#[test]
+fn spelled_dsml_example_before_exact_block_is_not_executed() {
+    const CONTROL: u32 = 7;
+    let example = "<｜DSML｜tool_calls><｜DSML｜invoke name=\"read\"><｜DSML｜parameter name=\"path\" string=\"true\">a</｜DSML｜parameter ></｜DSML｜invoke></｜DSML｜tool_calls> is an example.\n";
+    let exact = "<｜DSML｜tool_calls><｜DSML｜invoke name=\"read\"><｜DSML｜parameter name=\"path\" string=\"true\">b</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜tool_calls>";
+    let text = format!("{example}{exact}");
+    let mut out = ToolOutput::new(Flavor::DeepseekV41, request(), false, false).unwrap();
+    let mut think = ThinkSplitter::new(false, "</think>", Some(8));
+    let (_, ans) = out.deepseek_token(&mut think, &text, Some(1), CONTROL, false);
+    out.feed(&ans).unwrap();
+    let (msg, _, _) = out.finish("stop").unwrap();
+    let calls = msg.get("tool_calls").and_then(Value::as_list).unwrap_or(&[]);
+    for c in calls {
+        let args = c.get("function").unwrap().get("arguments").unwrap().as_str().unwrap();
+        assert!(!args.contains("\"a\""), "non-turn-ending example must not execute: {calls:?}");
+    }
+}
+
 fn fragments(flavor: Flavor) -> Vec<String> {
     let mut parts: Vec<String> =
         ["Hello ", "\n", " ", "雪", "<", "```", "\n```\n", "\n    ", "text.", "`", ">"].map(String::from).to_vec();

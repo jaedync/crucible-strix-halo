@@ -153,12 +153,16 @@ impl ToolOutput {
     /// lines: the code blocks of the text before. from: the text before it holds only newlines. A block in the value of a
     /// parameter is never a call, also if the block around that value is no call.
     fn spelled_in(&self, mut lines: Lines, text: &str, mut from: usize, end: End) -> ToolResult<Spelled> {
+        if end == End::Cut {
+            return Ok(Spelled::None);
+        }
+        let mut scan = dsml::SpelledScan::default();
         let mut read = 0;
         while let Some(at) = text[from..].find('<').map(|i| from + i) {
             from = at + 1;
             let value = match respell::param_at(text, at) {
                 dsml::Probe::Ok(head) => {
-                    let close = respell::value_end(text, head, Markers::default());
+                    let close = scan.value_end(text, head);
                     Some(close.filter(|(_, sure)| *sure || end != End::Unknown).map(|(close, _)| close))
                 }
                 dsml::Probe::More => Some(None),
@@ -192,21 +196,20 @@ impl ToolOutput {
             };
             let block = &text[at..];
             let extent = match dsml::block_tag_at(text, at, false) {
-                dsml::Probe::Ok(_) => dsml::block_extent(block, Markers::default().respelled(), true),
+                dsml::Probe::Ok(_) => scan.exact_extent_at(text, at),
                 _ => Extent::Text(opener.end - at),
             };
-            let respelled = respell(block, Markers::default());
             let stop = match extent {
                 Extent::Closed(stop) => Some(stop),
-                Extent::Text(stop) | Extent::Crossed(stop) => match &respelled {
-                    Some(block) => block.stop,
+                Extent::Text(stop) | Extent::Crossed(stop) => match scan.respell_stop_at(text, at) {
+                    Some(stop) => stop,
                     None => {
                         from = at + stop;
                         continue;
                     }
                 },
                 // Later text can still close a value of the first reading.
-                Extent::Open if end == End::Turn => respelled.as_ref().and_then(|block| block.stop),
+                Extent::Open if end == End::Turn => scan.respell_stop_at(text, at).flatten(),
                 Extent::Open => None,
             };
             if let Some(stop) = stop.filter(|&stop| !blank(&block[stop..])) {
@@ -219,12 +222,16 @@ impl ToolOutput {
                 return Ok(if end == End::Unknown { hold } else { Spelled::None });
             }
             let (mut soft, mut b) = (Vec::new(), WorkBudget::new());
-            let (block, soft_out, markers) = (pystr::strip(block), Some(&mut soft), Markers::default().respelled());
+            let (stripped, soft_out, markers) = (pystr::strip(block), Some(&mut soft), Markers::default().respelled());
             let mut calls =
-                dsml::parse_marked_block(block, &self.definitions, &mut b, soft_out, markers, Ends::Turn, true);
-            if let (Err(_), Some(block)) = (&calls, respelled.filter(|block| !block.cut)) {
-                soft.clear();
-                calls = self.respelled_calls(&block, &mut soft, End::Turn, true);
+                dsml::parse_marked_block(stripped, &self.definitions, &mut b, soft_out, markers, Ends::Turn, true);
+            if calls.is_err() {
+                if let Some(respelled) =
+                    respell(block, Markers::default()).filter(|r| !r.cut && r.stop.is_none_or(|s| blank(&block[s..])))
+                {
+                    soft.clear();
+                    calls = self.respelled_calls(&respelled, &mut soft, End::Turn, true);
+                }
             }
             return Ok(match calls {
                 Ok(calls) if soft.is_empty() => Spelled::Calls(at, calls),

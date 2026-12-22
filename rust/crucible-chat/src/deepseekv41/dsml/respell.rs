@@ -290,3 +290,49 @@ pub(crate) fn respell(text: &str, markers: Markers<'_>) -> Option<Block> {
         at = text.len() - pystr::lstrip(&text[at..]).len();
     }
 }
+
+/// Find the end offset (relative to `text`) of the respelled block at `text[at..]` without copying parameter values.
+/// Returns `None` if `text[at..]` is not a respelled block, `Some(None)` if open or cut, or `Some(Some(end))`.
+pub(crate) fn stop_at(
+    text: &str,
+    at: usize,
+    next_close: &mut impl FnMut(usize) -> Option<(Span, bool)>,
+    tail: &mut std::collections::HashMap<usize, Option<Option<usize>>>,
+) -> Option<Option<usize>> {
+    let mut pos = text.len() - text[at..].trim_start_matches('\n').len();
+    match tag_at(text, pos) {
+        Probe::Ok((Tag::Calls, end)) => pos = text.len() - pystr::lstrip(&text[end..]).len(),
+        Probe::No if pos == text.len() => return Some(None),
+        Probe::More => return Some(None),
+        _ => return None,
+    }
+    let mut visited = Vec::new();
+    let result = loop {
+        if let Some(&cached) = tail.get(&pos) {
+            break cached;
+        }
+        let rest = &text[pos..];
+        let (tag, end) = match tag_at(text, pos) {
+            Probe::Ok(found) => found,
+            Probe::No if rest.is_empty() => break Some(None),
+            Probe::No => break None,
+            Probe::More => break Some(None),
+        };
+        match tag {
+            Tag::Calls | Tag::ParamEnd => break None,
+            Tag::Invoke(_) | Tag::InvokeEnd => pos = text.len() - pystr::lstrip(&text[end..]).len(),
+            Tag::CallsEnd => break Some(Some(end)),
+            Tag::Param(_) => {
+                let Some((close, _)) = next_close(end) else {
+                    break Some(None);
+                };
+                pos = text.len() - pystr::lstrip(&text[close.end..]).len();
+                visited.push(pos);
+            }
+        }
+    };
+    for p in visited {
+        tail.insert(p, result);
+    }
+    result
+}
