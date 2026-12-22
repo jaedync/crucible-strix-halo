@@ -931,7 +931,7 @@ impl<'s> Handler<'s> {
             if cap.is_some() && !self.out().think.thinking && !job.think_cap().is_null() {
                 job.clear_think_cap();
             }
-            if self.out().stop_filter.stopped {
+            if self.out().stopped() {
                 return self.end_stopped(cap.as_ref(), prompt_ids);
             }
             if let Some(c) = &cap {
@@ -1058,7 +1058,7 @@ impl<'s> Handler<'s> {
         output.end_of_turn_at = Some(output.ids.len());
         let kept = output.end_of_turn_kept[w];
         let count = output.ids.len() as i64;
-        let stopped = output.stop_filter.stopped;
+        let stopped = output.stopped();
         let thinking_now = output.think.thinking;
         let where_name = if w == KEPT_REASONING { "reasoning" } else { "tool_call" };
         let request_id = self.wire.request_id();

@@ -64,13 +64,94 @@ impl Tokenizer for Nano {
 
 impl Backend for Nano {
     fn submit(&self, ids: &[i64], _: &Request, _: &Dict) -> Res<JobRef> {
-        let tokens = self.ids();
-        let n = tokens.len();
-        let mut events: VecDeque<Value> =
-            tokens.into_iter().map(|id| Value::Dict(dict! {"event" => "token", "id" => id})).collect();
-        events.push_back(Value::Dict(dict! {"event" => "done", "finish_reason" => self.reason,
-        "prompt_tokens" => ids.len(), "completion_tokens" => n}));
-        Ok(Arc::new(Events(Mutex::new(events))))
+        Ok(events(self.ids(), ids.len(), self.reason))
+    }
+}
+
+/// Nano pieces are control IDs. Inkling reads its controls from the text.
+struct Inkling {
+    pieces: Vec<String>,
+    reason: &'static str,
+}
+
+fn events(tokens: impl IntoIterator<Item = i64>, prompt: usize, reason: &str) -> JobRef {
+    let mut events: VecDeque<Value> =
+        tokens.into_iter().map(|id| Value::Dict(dict! {"event" => "token", "id" => id})).collect();
+    let n = events.len();
+    events.push_back(Value::Dict(dict! {"event" => "done", "finish_reason" => reason,
+    "prompt_tokens" => prompt, "completion_tokens" => n}));
+    Arc::new(Events(Mutex::new(events)))
+}
+
+impl Tokenizer for Inkling {
+    fn has(&self, _: &str) -> bool {
+        false
+    }
+    fn flag(&self, name: &str) -> bool {
+        name == "inkling2"
+    }
+    fn encode(&self, _: &Request) -> Res<Vec<i64>> {
+        Ok(vec![1])
+    }
+    fn encode_images(&self, _: &Request) -> Res<(Vec<i64>, Vec<i64>)> {
+        unreachable!()
+    }
+    fn render_chat(&self, _: &Request) -> Res<String> {
+        unreachable!()
+    }
+    fn stream(&self) -> Res<StreamState> {
+        Ok(Value::Null.into())
+    }
+    fn step(&self, _: &StreamState, token: i64) -> Res<String> {
+        Ok(self.pieces[token as usize].clone())
+    }
+    fn decode(&self, ids: &[i64]) -> Res<String> {
+        Ok(ids.iter().map(|&id| self.pieces[id as usize].as_str()).collect())
+    }
+}
+
+impl Backend for Inkling {
+    fn submit(&self, ids: &[i64], _: &Request, _: &Dict) -> Res<JobRef> {
+        Ok(events(0..self.pieces.len() as i64, ids.len(), self.reason))
+    }
+}
+
+/// Nano with a call grammar.
+struct Strict(Nano);
+
+impl Tokenizer for Strict {
+    fn has(&self, name: &str) -> bool {
+        self.0.has(name)
+    }
+    fn flag(&self, name: &str) -> bool {
+        self.0.flag(name)
+    }
+    fn encode(&self, request: &Request) -> Res<Vec<i64>> {
+        self.0.encode(request)
+    }
+    fn encode_images(&self, _: &Request) -> Res<(Vec<i64>, Vec<i64>)> {
+        unreachable!()
+    }
+    fn render_chat(&self, _: &Request) -> Res<String> {
+        unreachable!()
+    }
+    fn stream(&self) -> Res<StreamState> {
+        self.0.stream()
+    }
+    fn step(&self, state: &StreamState, token: i64) -> Res<String> {
+        self.0.step(state, token)
+    }
+    fn decode(&self, ids: &[i64]) -> Res<String> {
+        self.0.decode(ids)
+    }
+}
+
+impl Backend for Strict {
+    fn constraint_ready(&self) -> bool {
+        true
+    }
+    fn submit(&self, ids: &[i64], request: &Request, options: &Dict) -> Res<JobRef> {
+        self.0.submit(ids, request, options)
     }
 }
 
@@ -306,6 +387,17 @@ fn responses_and_messages_deliver_the_fallback_as_text() {
             assert_eq!(trace.status, [200], "{path}: {:?}", trace.writes);
             assert!(trace.logs.iter().any(|l| l.contains(r#""error": "tool_call_fallback""#)), "{:?}", trace.logs);
             let events = trace.events();
+            let usage = if !stream {
+                json(&trace.writes.concat()).get("usage").unwrap().clone()
+            } else if path == MESSAGES_PATH {
+                let start = events[0].get("message").unwrap().get("usage").unwrap();
+                assert!(start.get("tool_call_fallback").is_none());
+                events.iter().find(|e| string(e, "type") == "message_delta").unwrap().get("usage").unwrap().clone()
+            } else {
+                events.last().unwrap().get("response").unwrap().get("usage").unwrap().clone()
+            };
+            assert!(matches!(usage.get("tool_call_fallback"), Some(Value::Bool(true))), "{usage:?}");
+            assert_eq!(string(&usage, "tool_call_invalid"), "incomplete_call");
             let (joined, end) = if stream {
                 let joined = events
                     .iter()
@@ -359,4 +451,183 @@ fn a_bad_inkling_call_returns_its_payload_with_http_200() {
     let trace = run(CHAT, &chat_body(&format!(",{TOOLS}"), true), false, &cut, "inkling2", 0);
     let reply = Reply::read(&trace, true);
     assert_eq!((reply.content.as_str(), reply.invalid.as_deref()), (r#"{"name":"pi"#, Some("incomplete_call")));
+}
+
+/// One Inkling reply in both stream modes, as one token per block and as one token.
+fn inkling(extra: &str, blocks: &[&str], end: bool, reason: &'static str) -> Reply {
+    let mut text: Vec<String> = blocks
+        .iter()
+        .map(|b| match b.strip_prefix("tool:") {
+            Some(payload) => format!("<|message_model|><|content_invoke_tool_json|>{payload}<|end_message|>"),
+            None => format!("<|message_model|><|content_text|>{b}<|end_message|>"),
+        })
+        .collect();
+    if end {
+        text.push("<|content_model_end_sampling|>".into());
+    }
+    let whole = text.concat();
+    let split: Vec<&str> = text.iter().map(String::as_str).collect();
+    let mut replies = vec![];
+    for pieces in [split, vec![whole.as_str()]] {
+        for stream in [false, true] {
+            let trace = serve(CHAT, &chat_body(&format!(",{TOOLS}{extra}"), stream), false, |_| Inkling {
+                pieces: pieces.iter().map(|p| p.to_string()).collect(),
+                reason,
+            });
+            replies.push(Reply::read(&trace, stream));
+        }
+    }
+    let first = replies.remove(0);
+    for reply in replies {
+        assert_eq!(reply, first, "{blocks:?}");
+    }
+    first
+}
+
+#[test]
+fn a_failed_inkling_group_keeps_the_order_of_its_text() {
+    let stop = r#","stop":["MARK"]"#;
+    for (extra, blocks, content) in [
+        (AUTO, ["Before ", "tool:bad", " After"], "Before bad After"),
+        (stop, ["Before ", "tool:bad MARK payload", " After"], "Before bad "),
+        (stop, ["Before ", "tool:bad", " After MARK tail"], "Before bad After "),
+    ] {
+        let reply = inkling(extra, &blocks, true, "stop");
+        assert_eq!(reply.content, content);
+        assert_eq!((reply.reason.as_str(), reply.invalid.as_deref()), ("stop", Some("invalid_json")));
+        assert!(reply.calls.is_empty());
+    }
+    let good = r#"tool:{"name":"ping","args":{}}"#;
+    // A valid group keeps its prose without the payload. A token limit keeps the prose and withholds the group.
+    let reply = inkling(AUTO, &["Before ", good, " After"], true, "stop");
+    assert_eq!((reply.content.as_str(), reply.calls), ("Before  After", calls(&[("ping", "{}")])));
+    let reply = inkling(AUTO, &["Before ", good, " After"], false, "length");
+    assert_eq!((reply.content.as_str(), reply.reason.as_str(), reply.invalid), ("Before  After", "length", None));
+    assert!(reply.calls.is_empty());
+    let reply = inkling(stop, &["Before ", good, " After MARK tail"], true, "stop");
+    assert_eq!((reply.content.as_str(), reply.reason.as_str(), reply.calls.len()), ("Before  After ", "stop", 0));
+}
+
+proptest! {
+    /// The first call holds all later text. The result of the group and the stop string then select one ordered text.
+    #[test]
+    fn inkling_text_keeps_its_order_for_each_group_result(
+        blocks in prop::collection::vec(prop::sample::select(vec!["a水", "MA", "RK b", " c🐬", "tool:bad", "tool:x MARK y",
+            r#"tool:{"name":"ping","args":{}}"#]), 1..7),
+        stop in any::<bool>(),
+        cut in any::<bool>(),
+    ) {
+        let payload = |b: &&str| b.strip_prefix("tool:").map(str::to_owned);
+        // A stop string in the prose of one run after a call ends the reply before the token limit.
+        let mut blocks = blocks;
+        let mut run: Option<String> = None;
+        let early = blocks.iter().position(|b| {
+            if payload(b).is_some() {
+                run = Some(String::new());
+            } else if let Some(run) = &mut run {
+                run.push_str(b);
+            }
+            stop && run.as_ref().is_some_and(|run| run.contains("MARK"))
+        });
+        let limit = cut;
+        if let Some(i) = early {
+            blocks.truncate(i + 1);
+        }
+        let cut = cut && early.is_none();
+        let failed = blocks.iter().filter_map(payload).any(|p| !p.starts_with('{'));
+        let valid = blocks.iter().filter_map(payload).count();
+        let mut text = String::new();
+        let mut after_payload = false;
+        for block in &blocks {
+            match payload(block) {
+                None => {
+                    text.push_str(block);
+                    after_payload = false;
+                }
+                Some(p) if failed && !cut => {
+                    text.push_str(if after_payload { "\n" } else { "" });
+                    text.push_str(&p);
+                    after_payload = true;
+                }
+                Some(_) => {}
+            }
+        }
+        let at = if stop { text.find("MARK") } else { None };
+        let extra = if stop { r#","stop":["MARK"]"# } else { AUTO };
+        let reply = inkling(extra, &blocks, !limit, if limit { "length" } else { "stop" });
+        prop_assert_eq!(&reply.content, &text[..at.unwrap_or(text.len())]);
+        let sent = if failed || cut || at.is_some() { 0 } else { valid };
+        prop_assert_eq!(reply.calls.len(), sent);
+        let reason = if sent > 0 { "tool_calls" } else if cut && at.is_none() { "length" } else { "stop" };
+        prop_assert_eq!(reply.reason, reason);
+    }
+}
+
+#[test]
+fn a_stop_string_does_not_join_the_prose_around_an_inkling_call() {
+    let reply = inkling(r#","stop":["MARK"]"#, &["tool:bad", "MA", "tool:x", "RK b", " tail"], true, "stop");
+    assert_eq!((reply.content.as_str(), reply.reason.as_str()), ("badMAxRK b tail", "stop"));
+}
+
+#[test]
+fn a_stop_in_later_inkling_prose_ends_the_generation() {
+    let blocks = [
+        r#"<|message_model|><|content_invoke_tool_json|>bad<|end_message|>"#,
+        "<|message_model|><|content_text|> After MARK",
+        " tail",
+        " more",
+    ];
+    let trace = serve(CHAT, &chat_body(&format!(r#",{TOOLS},"stop":["MARK"]"#), false), false, |_| Inkling {
+        pieces: blocks.iter().map(|p| p.to_string()).collect(),
+        reason: "stop",
+    });
+    let body = json(&trace.writes.concat());
+    assert!(matches!(body.get("usage").unwrap().get("completion_tokens"), Some(Value::Int(2))), "{body:?}");
+    assert_eq!(Reply::read(&trace, false).content, "bad After ");
+}
+
+#[test]
+fn a_closed_rehearsal_stays_in_the_reasoning_when_calls_are_disabled() {
+    let none = format!(r#",{TOOLS},"tool_choice":"none""#);
+    let closed = ["[THINK]", "plan", "[TOOL_CALLS]", "draft", "[ARGS]", "{", "[/THINK]", "AnswerEND", ""];
+    let open = ["[THINK]", "plan", "[TOOL_CALLS]", "draft", "[ARGS]", "{", ""];
+    for extra in ["", none.as_str()] {
+        let extra = format!(r#"{extra},"stop":["END"]"#);
+        for stream in [false, true] {
+            let reply = |pieces: &[&str], reason| {
+                let trace = serve(CHAT, &chat_body(&extra, stream), false, |_| Nano {
+                    pieces: pieces.iter().map(|s| s.to_string()).collect(),
+                    reason,
+                });
+                Reply::read(&trace, stream)
+            };
+            let r = reply(&closed, "stop");
+            assert_eq!((r.reasoning.as_str(), r.content.as_str(), r.reasoning_tokens), ("plandraft{", "Answer", 3));
+            assert_eq!((r.invalid, r.calls.len()), (None, 0));
+            // Without the close, the text is the answer, also at the token limit.
+            for (pieces, reason) in [(&open[..], "stop"), (&open[..6], "length")] {
+                let r = reply(pieces, reason);
+                assert_eq!((r.reasoning.as_str(), r.content.as_str(), r.reasoning_tokens), ("plan", "draft{", 1));
+                assert_eq!((r.reason.as_str(), r.invalid), (reason, None));
+            }
+        }
+    }
+}
+
+#[test]
+fn only_an_ended_strict_call_is_a_grammar_violation() {
+    let tool = r#","tools":[{"type":"function","function":{"name":"run","strict":true,"parameters":{"type":"object",
+        "properties":{"x":{"type":"integer"}},"required":["x"],"additionalProperties":false}}}]"#;
+    let cut = ["[TOOL_CALLS]", "run", "[ARGS]", r#"{"x":"#];
+    for (pieces, reason, violation) in [(cut.to_vec(), "length", false), ([&cut[..], &[""]].concat(), "stop", true)] {
+        for stream in [false, true] {
+            let trace = serve(CHAT, &chat_body(tool, stream), false, |_| {
+                Strict(Nano { pieces: pieces.iter().map(|s| s.to_string()).collect(), reason })
+            });
+            let reply = Reply::read(&trace, stream);
+            assert_eq!((reply.reason.as_str(), reply.invalid.as_deref()), (reason, Some("incomplete_call")));
+            let line = trace.logs.iter().find(|l| l.starts_with("crucible_error ")).unwrap();
+            assert_eq!(line.contains("constraint_violation"), violation, "{line}");
+        }
+    }
 }

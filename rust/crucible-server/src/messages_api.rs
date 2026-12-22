@@ -173,7 +173,9 @@ pub fn usage(chat_usage: &Value) -> Value {
         _ => 0,
     };
     let output = as_int(chat_usage.get("completion_tokens")).unwrap_or(0);
-    usage_counts(prompt, cached, output)
+    let mut counts = usage_counts(prompt, cached, output);
+    crate::response::copy_fallback(chat_usage, &mut counts);
+    counts
 }
 
 fn usage_counts(prompt: i64, cached: i64, output: i64) -> Value {

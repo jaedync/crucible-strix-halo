@@ -29,6 +29,16 @@ pub fn tool_fail(error: ToolError) -> Fail {
     }
 }
 
+/// Keep the tool-call fallback fields of the chat usage in the usage of another API.
+pub(crate) fn copy_fallback(chat_usage: &Value, usage: &mut Value) {
+    let Value::Dict(usage) = usage else { return };
+    for key in ["tool_call_fallback", "tool_call_invalid"] {
+        if let Some(value) = chat_usage.get(key) {
+            usage.insert(key.into(), value.clone());
+        }
+    }
+}
+
 /// response.scoring_field
 pub fn scoring_field(request: &Request, token: i64, scores: &Value) -> Res<Value> {
     let bad = || Fail::Api(ApiError::status("The engine returned an invalid logprobs list.", 500));
@@ -79,6 +89,10 @@ pub struct CompletionResponse {
     nemochonk: Option<Box<crucible_chat::nemochonk::Parser>>,
     /// The reason code of a native call group that went out as content.
     native_invalid: Option<&'static str>,
+    /// Inkling prose after its first call, and the stop strings in it.
+    held_prose: String,
+    held_stop: StopSequences,
+    held_run: usize,
     pub reasoning_tokens: i64,
     pub closed: Option<ThinkCap>,
     pub end_of_turn_kept: [i64; 2],
@@ -100,6 +114,8 @@ struct NativeCalls {
     calls: Result<Vec<Value>, &'static str>,
     /// The model's text of the group. It becomes content when the reply cannot use the calls.
     held: String,
+    /// The held text that is content when the group does not fail.
+    plain: String,
     eos_seen: bool,
 }
 
@@ -140,6 +156,15 @@ pub(crate) fn opens_thinking(request: &Request, glm5next: bool) -> bool {
         && should_split_thinking(request.kind == "chat", request.enable_thinking, glm5next)
 }
 
+/// A grammar decides the end of its output, so stop strings do not apply to it.
+fn stop_strings(request: &Request) -> Vec<String> {
+    if request.constraint.is_some() {
+        vec![]
+    } else {
+        request.stop.clone()
+    }
+}
+
 fn tool_request(request: &Request) -> ToolRequest {
     ToolRequest {
         tools: request.tools.clone(),
@@ -164,7 +189,7 @@ impl CompletionResponse {
         base.insert("model".into(), Value::Str(service.opt.model.clone()));
         base.insert("seed".into(), crate::pyval::IntoValue::into_value(request.seed));
         let stream = service.tokenizer.stream()?;
-        let stop = if request.constraint.is_some() { vec![] } else { request.stop.clone() };
+        let stop = stop_strings(request);
         let stream_calls = request.stream && service.opt.stream_tool_calls;
         let glm5next = service.tokenizer.flag("glm5next");
         let deepseekv41 = service.tokenizer.flag("deepseekv41");
@@ -216,6 +241,9 @@ impl CompletionResponse {
             inkling,
             nemochonk,
             native_invalid: None,
+            held_prose: String::new(),
+            held_stop: StopSequences::new(&stop),
+            held_run: 0,
             reasoning_tokens: 0,
             closed: None,
             end_of_turn_kept: [0, 0],
@@ -494,7 +522,13 @@ impl CompletionResponse {
         }
     }
 
-    /// The calls and deltas of a native group, or the group's text for the content, as ToolOutput::finish does.
+    /// A stop string is in the text that went out, or in held text that will go out.
+    pub(crate) fn stopped(&self) -> bool {
+        self.stop_filter.stopped || self.held_stop.stopped
+    }
+
+    /// The calls and deltas of a native group, and the held text for the content. A failed group is text, as in
+    /// ToolOutput::finish.
     /// Native JSON calls are atomic. Never emit a partial group, even when its first call is valid.
     fn check_native(&mut self, native: NativeCalls, upstream: &str) -> Res<(Vec<Value>, Vec<Value>, String)> {
         if self.stop_filter.stopped {
@@ -502,7 +536,7 @@ impl CompletionResponse {
         }
         let checked = if upstream == "length" && !native.eos_seen {
             if native.held.is_empty() {
-                return Ok(Default::default());
+                return Ok((vec![], vec![], native.plain));
             }
             Err("incomplete_call")
         } else {
@@ -518,7 +552,7 @@ impl CompletionResponse {
             }
         };
         match checked {
-            Ok((calls, deltas)) => Ok((calls, deltas, String::new())),
+            Ok((calls, deltas)) => Ok((calls, deltas, native.plain)),
             Err(code) => {
                 self.native_invalid = Some(code);
                 Ok((vec![], vec![], native.held))
@@ -540,9 +574,14 @@ impl CompletionResponse {
             let (reasoning, answer) = (delta.reasoning.into_owned(), delta.content.into_owned());
             let eos_seen = parser.stopped();
             let calls = parser.finish();
-            (reasoning, answer, Some(NativeCalls { calls, held: parser.take_held(), eos_seen }))
+            let held = parser.take_held();
+            // Without calls, the held text is an answer that started inside the reasoning.
+            let (held, plain) =
+                if calls.as_ref().is_ok_and(Vec::is_empty) { (String::new(), held) } else { (held, String::new()) };
+            (reasoning, answer, Some(NativeCalls { calls, held, plain, eos_seen }))
         } else if let Some(parser) = &mut self.inkling {
-            let (reasoning, answer, native) = inkling::finish(parser, &rest, upstream);
+            let (reasoning, answer, mut native) = inkling::finish(parser, &rest, upstream);
+            native.plain = std::mem::take(&mut self.held_prose) + &native.plain;
             self.think.reasoning.push_str(&reasoning);
             self.think.enabled |= !self.think.reasoning.is_empty();
             (reasoning, answer, Some(native))
@@ -556,11 +595,16 @@ impl CompletionResponse {
         };
         let mut tail = self.stop_filter.feed(&answer);
         let eos_seen = native.as_ref().is_some_and(|n| n.eos_seen);
+        let native_cut = upstream == "length" && native.is_some() && !eos_seen;
         let native = match native {
             Some(native) => {
-                let (calls, deltas, text) = self.check_native(native, upstream)?;
+                let (mut calls, mut deltas, text) = self.check_native(native, upstream)?;
                 // A stop string applies to this text too. The tag parsers get their text after the filter.
                 tail.push_str(&self.stop_filter.feed(&text));
+                if self.stop_filter.stopped {
+                    calls.clear();
+                    deltas.clear();
+                }
                 Some((calls, deltas))
             }
             None => None,
@@ -666,7 +710,10 @@ impl CompletionResponse {
             let invalid = self.native_invalid.or(tools.and_then(|t| t.invalid.as_deref()));
             usage.insert("tool_call_fallback".into(), Value::Bool(true));
             usage.insert("tool_call_invalid".into(), invalid.map(Value::str).unwrap_or(Value::Null));
-            let violation = crate::structured::violation(&self.request) && !tools.is_some_and(|t| t.free_text);
+            // The token limit cuts a legal prefix. That is not a fault of the grammar.
+            let violation = crate::structured::violation(&self.request)
+                && !native_cut
+                && !tools.is_some_and(|t| t.free_text);
             service.emit(&crate::metrics::fallback_line(
                 &request_id,
                 n,

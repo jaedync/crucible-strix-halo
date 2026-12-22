@@ -756,13 +756,15 @@ fn usage(chat_usage: &Value) -> Value {
     let cached = get(&details("prompt_tokens_details"), "cached_tokens");
     let reasoning = get(&details("completion_tokens_details"), "reasoning_tokens");
     let total = add(&prompt, &completion);
-    Value::Dict(dict! {
+    let mut counts = Value::Dict(dict! {
         "input_tokens" => prompt,
         "input_tokens_details" => dict! {"cached_tokens" => cached},
         "output_tokens" => completion,
         "output_tokens_details" => dict! {"reasoning_tokens" => reasoning},
         "total_tokens" => total,
-    })
+    });
+    crate::response::copy_fallback(chat_usage, &mut counts);
+    counts
 }
 
 /// responses_api.new_id

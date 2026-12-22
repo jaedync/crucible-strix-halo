@@ -764,7 +764,10 @@ A group that fails comes back as content with the same usage fields, also for a 
 The reason codes of the native parsers are `incomplete_call`, `invalid_json`, `invalid_name`, `non_object_args`,
 `too_many_calls` and `invalid_control`. The tool policy adds codes such as `unknown_function`, `tool_choice`,
 `parallel_calls` and `schema_mismatch` (strict tools).
-The Mistral content keeps the marker spellings, for example `[TOOL_CALLS]run[ARGS]{"x":`. A `stop` string also cuts this text.
+The Mistral content keeps the marker spellings, for example `[TOOL_CALLS]run[ARGS]{"x":`. A `stop` string also cuts this text,
+except in a request with a grammar, where the server does not apply `stop` strings.
+The usage of `/v1/responses` and `/v1/messages` has the same two fields.
+Inkling can write prose after a call. This prose goes out when the output ends, in its order with the text of a failed group.
 A Mistral call without arguments gets `{}`. The parser also reads the older form, one JSON array of calls after `[TOOL_CALLS]`.
 A call that starts in the reasoning is a real call only if `[/THINK]` does not follow it. If `[/THINK]` follows, the text
 stays in the reasoning. Other control tokens outside a call are dropped.

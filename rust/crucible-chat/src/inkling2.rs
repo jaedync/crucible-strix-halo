@@ -264,8 +264,9 @@ pub struct Inkling2Finished {
     pub tail_tool_calls: Vec<Value>,
     /// Explicit descriptions of any malformed or unterminated `<|content_invoke_tool_json|>` blocks.
     pub malformed: Vec<String>,
-    /// The payloads of all tool blocks as the model wrote them, one per line. A reply that cannot use the calls shows them.
-    pub tool_text: String,
+    /// All text from the first tool block, in order: the payloads as the model wrote them and the prose between and
+    /// after them. A reply that cannot use the calls shows it.
+    pub group_text: String,
     pub finish_reason: String,
 }
 
@@ -290,7 +291,13 @@ pub struct Inkling2StreamParser {
     content: String,
     tool_calls: Vec<Value>,
     malformed: Vec<String>,
-    tool_text: String,
+    /// The length of content when the first tool block started.
+    group_at: Option<usize>,
+    group_text: String,
+    /// The length of content at the end of the latest payload.
+    run_at: usize,
+    /// group_text ends with a payload. A newline then separates the next payload.
+    after_payload: bool,
 }
 
 impl Default for Inkling2StreamParser {
@@ -311,7 +318,10 @@ impl Inkling2StreamParser {
             content: String::new(),
             tool_calls: Vec::new(),
             malformed: Vec::new(),
-            tool_text: String::new(),
+            group_at: None,
+            group_text: String::new(),
+            run_at: 0,
+            after_payload: false,
         }
     }
 
@@ -359,11 +369,11 @@ impl Inkling2StreamParser {
                     // Between messages, pump retains only a possible header, never ordinary body text.
                     ParserState::Between if truncated => {}
                     ParserState::Between | ParserState::Content => {
-                        self.content.push_str(&remaining);
+                        self.keep_content(&remaining);
                         tail_content.push_str(&remaining);
                     }
                     ParserState::ToolJson => {
-                        self.keep_tool_text(&remaining);
+                        self.keep_payload(&remaining);
                         self.malformed.push(UNTERMINATED_CALL.into());
                     }
                     ParserState::Stopped => {}
@@ -393,16 +403,37 @@ impl Inkling2StreamParser {
             tail_content,
             tail_tool_calls: Vec::new(),
             malformed: self.malformed.clone(),
-            tool_text: self.tool_text.clone(),
+            group_text: self.group_text.clone(),
             finish_reason: self.finish_reason.clone().expect("resolved above"),
         }
     }
 
-    fn keep_tool_text(&mut self, payload: &str) {
-        if !self.tool_text.is_empty() {
-            self.tool_text.push('\n');
+    /// Split the latest content at the first tool block. Prose after it can only go out when the group's result is known.
+    pub fn split_at_group<'a>(&self, latest: &'a str) -> (&'a str, &'a str) {
+        let start = self.content.len() - latest.len();
+        latest.split_at(self.group_at.map_or(latest.len(), |at| at.saturating_sub(start).min(latest.len())))
+    }
+
+    /// Where the content after the latest tool block starts, and that content.
+    pub fn latest_run(&self) -> (usize, &str) {
+        (self.run_at, &self.content[self.run_at..])
+    }
+
+    fn keep_payload(&mut self, payload: &str) {
+        self.run_at = self.content.len();
+        if self.after_payload {
+            self.group_text.push('\n');
         }
-        self.tool_text.push_str(payload);
+        self.group_text.push_str(payload);
+        self.after_payload = true;
+    }
+
+    fn keep_content(&mut self, piece: &str) {
+        self.content.push_str(piece);
+        if self.group_at.is_some() {
+            self.group_text.push_str(piece);
+            self.after_payload = false;
+        }
     }
 
     fn pump(&mut self, delta: &mut Inkling2Delta) {
@@ -530,7 +561,7 @@ impl Inkling2StreamParser {
         let payload = self.buf[..pos].to_string();
         self.buf.drain(..pos + tag.len());
         self.tool_scan_from = 0;
-        self.keep_tool_text(&payload);
+        self.keep_payload(&payload);
         match parse_tool_call_payload(&payload) {
             Ok((name, arguments)) => self.record_tool_call(delta, name, arguments),
             Err(reason) => self.malformed.push(reason),
@@ -546,6 +577,7 @@ impl Inkling2StreamParser {
     fn enter_state(&mut self, next_state: ParserState) {
         if next_state == ParserState::ToolJson {
             self.tool_scan_from = 0;
+            self.group_at.get_or_insert(self.content.len());
         }
         self.state = next_state;
     }
@@ -565,10 +597,9 @@ impl Inkling2StreamParser {
     }
 
     fn emit_content(&mut self, delta: &mut Inkling2Delta, len: usize) {
-        let piece = &self.buf[..len];
-        self.content.push_str(piece);
-        delta.content.push_str(piece);
-        self.buf.drain(..len);
+        let piece: String = self.buf.drain(..len).collect();
+        self.keep_content(&piece);
+        delta.content.push_str(&piece);
     }
 
     fn record_tool_call(&mut self, delta: &mut Inkling2Delta, name: String, arguments: String) {

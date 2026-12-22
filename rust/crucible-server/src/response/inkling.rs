@@ -1,6 +1,7 @@
 //! Inkling marks the channel of each message. It has no single Qwen think-end token.
-use super::{CompletionResponse, NativeCalls};
+use super::{stop_strings, CompletionResponse, NativeCalls};
 use crate::error::Res;
+use crate::stop::StopSequences;
 use crate::wire::Wire;
 use crucible_chat::inkling2::{Inkling2StreamParser, UNTERMINATED_CALL};
 
@@ -15,7 +16,18 @@ impl CompletionResponse {
             self.reasoning_tokens += 1;
             self.reasoning(wire, &delta.reasoning_content, id.take())?;
         }
-        let text = self.stop_filter.feed(&delta.content);
+        let parser = self.inkling.as_ref().expect("Inkling response");
+        let (prose, later) = parser.split_at_group(&delta.content);
+        // A stop string inside one run of this prose cuts the reply for each group result, so the generation can end
+        // now. Text of a failed group separates the runs.
+        let (at, run) = parser.latest_run();
+        if at != self.held_run {
+            self.held_run = at;
+            self.held_stop = StopSequences::new(&stop_strings(&self.request));
+        }
+        self.held_stop.feed(&run[run.len().saturating_sub(later.len())..]);
+        self.held_prose.push_str(later);
+        let text = self.stop_filter.feed(prose);
         self.text.push_str(&text);
         // Check all calls together at finish, before any tool delta can reach a client.
         self.content(wire, &text, id)
@@ -31,6 +43,7 @@ pub(super) fn finish(
     let end = parser.finish(reason);
     let reasoning = delta.reasoning_content + &end.tail_reasoning_content;
     let answer = delta.content + &end.tail_content;
+    let (answer, later) = parser.split_at_group(&answer);
     let calls = match end.malformed.first() {
         None => Ok(end.tool_calls),
         Some(fault) if fault == UNTERMINATED_CALL => Err("incomplete_call"),
@@ -38,8 +51,8 @@ pub(super) fn finish(
     };
     let eos_seen = parser.stopped();
     // Text can follow a call here, so a group that the token limit cuts is not the end of the content. It stays out.
-    let held = if reason == "length" && !eos_seen { String::new() } else { end.tool_text };
-    (reasoning, answer, NativeCalls { calls, held, eos_seen })
+    let held = if reason == "length" && !eos_seen { String::new() } else { end.group_text };
+    (reasoning, answer.to_string(), NativeCalls { calls, held, plain: later.to_string(), eos_seen })
 }
 
 #[cfg(test)]

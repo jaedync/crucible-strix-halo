@@ -117,7 +117,8 @@ fn array_calls(raw: &str) -> Result<Vec<Value>, &'static str> {
 
 impl Parser {
     /// When `parse_tools` is false (no tools offered or `tool_choice: "none"`), spontaneous
-    /// `[TOOL_CALLS]` and `[ARGS]` control tokens fall back to plain text instead of failing.
+    /// `[TOOL_CALLS]` and `[ARGS]` control tokens fall back to plain text instead of failing. Text after a
+    /// `[TOOL_CALLS]` in the reasoning waits for `[/THINK]`: then it is reasoning, else it is the answer.
     pub fn with_tools(parse_tools: bool) -> Self {
         Self {
             state: State::Answer,
@@ -169,6 +170,9 @@ impl Parser {
     }
 
     fn start_call(&mut self) {
+        if !self.parse_tools {
+            return;
+        }
         self.held.push_str("[TOOL_CALLS]");
         self.body = self.held.len();
         self.args = None;
@@ -189,12 +193,11 @@ impl Parser {
             (_, EOS) => self.state = State::Done,
             (_, THINK) => self.state = State::Reasoning,
             (_, END_THINK) => self.state = State::Answer,
-            (_, TOOL_CALLS) if self.parse_tools => {
+            (_, TOOL_CALLS) if self.parse_tools || self.state == State::Reasoning => {
                 self.in_thought = self.state == State::Reasoning;
                 self.state = State::Call;
                 self.start_call();
             }
-            (_, TOOL_CALLS) => self.state = State::Answer,
             // Any other control has no meaning in prose. Its spelling is not model text, and no call failed.
             _ => {}
         }
@@ -203,6 +206,13 @@ impl Parser {
 
     fn call_control(&mut self, id: u32, spelling: &str, delta: &mut Delta) {
         match id {
+            // Without calls, an open thought that ends or starts again leaves its held text as the answer.
+            EOS | THINK if !self.parse_tools => {
+                self.state = if id == EOS { State::Done } else { State::Reasoning };
+                self.held_tokens = 0;
+                delta.content = self.take_held().into();
+            }
+            _ if !self.parse_tools && id != END_THINK => {}
             EOS => {
                 self.end_call();
                 self.state = State::Done;
@@ -245,7 +255,10 @@ impl Parser {
     /// The complete call group, or the fixed reason code of its first fault. Some engines consume EOS rather than
     /// forwarding it to the client.
     pub fn finish(&mut self) -> Result<Vec<Value>, &'static str> {
-        if !self.stopped() {
+        if !self.parse_tools {
+            // The text of an open thought stays in take_held.
+            self.state = State::Done;
+        } else if !self.stopped() {
             self.feed(EOS, "");
         }
         match self.error {
@@ -254,7 +267,7 @@ impl Parser {
         }
     }
 
-    /// The text of the call group, for a reply that cannot use its calls.
+    /// The text of the call group, for a reply that cannot use its calls. Without calls: the held end of the answer.
     pub fn take_held(&mut self) -> String {
         std::mem::take(&mut self.held)
     }
