@@ -369,6 +369,7 @@ SessionRunOut RunVisionSessionRequest(crucible::ffi::deepseekv41::DeepseekV41Hos
                                       const crucible::ffi::OpenRequest& req,
                                       const std::vector<Dsv41ImageInput>& images, bool use_verify = false) {
   SessionRunOut out;
+  sess.SetDraftConfidenceForTest(0.0f);  // Keep every draft, so that verify runs at full width.
   const uint64_t before_enc = sess.VisionImagesEncoded();
   auto open_evs = sess.OpenWithImages(req_id, req, images);
   for (const auto& ev : open_evs) {

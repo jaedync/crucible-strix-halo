@@ -541,6 +541,7 @@ struct SessionDriver {
 
   SessionDriver(crucible::ffi::SessionBackend& sb, int vocab, SessionLogs& l)
       : s(sb), dsv(dynamic_cast<crucible::ffi::deepseekv41::DeepseekV41Session&>(sb)), logs(l), V(vocab) {
+    dsv.SetDraftConfidenceForTest(0.0f);  // The synthetic confidence head is untrained: verify every draft.
     dsv.SetLogitsTapForTest([this](uint64_t id, std::span<const float> row) {
       auto& v = logs[id].logits;
       v.insert(v.end(), row.begin(), row.end());

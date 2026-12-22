@@ -9,6 +9,7 @@
 #include <stdexcept>
 
 #include "config.h"
+#include "prefill_policy.h"
 
 namespace crucible::deepseekv41 {
 
@@ -196,10 +197,10 @@ struct alignas(16) Dsv41MoeSmallBucket {
   int slots[8];
 };
 
-// The same allocation holds prefill tasks or at most 64 deduplicated decode slots.
+// The same allocation holds prefill tasks or the deduplicated slots of one decode pass.
 inline size_t Dsv41BucketCapacity(size_t slots) {
   static_assert(sizeof(Dsv41MoeSmallBucket) == 4 * sizeof(Dsv41MoeWmmaBucket));
-  return std::max(slots, 4 * std::min<size_t>(slots, 64));
+  return std::max(slots, 4 * std::min<size_t>(slots, kDsv41GroupSlots));
 }
 
 // Byte span of one 256-byte-aligned buffer inside Dsv41DeviceWorkspace::arena.

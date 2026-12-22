@@ -69,6 +69,7 @@ struct RunResult {
 };
 
 static RunResult RunRequest(DeepseekV41Session& sess, uint64_t req_id, const OpenRequest& req, bool use_verify) {
+  sess.SetDraftConfidenceForTest(0.0f);  // The synthetic confidence head is untrained: verify every draft.
   RunResult out;
   auto open_evs = sess.Open(req_id, req);
   for (const auto& ev : open_evs) {

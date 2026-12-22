@@ -184,7 +184,48 @@ static void TestMixedWidths() {
   CHECK(!Dsv41MoeWidths::Detect(experts).Fast());
 }
 
+// A batch of 7 to 63 rows streams each weight tile once for up to 32 rows. CRUCIBLE_EXACT=1 never takes this path.
+static void TestWideDecode() {
+  constexpr auto g = kDeepseekV41Flash;
+  for (int rows = 0; rows <= 80; ++rows) {
+    const bool wide = rows >= 7 && rows <= 63;
+    for (int k : {4, 5, 6}) {
+      CHECK(Dsv41UseWideExl3(false, rows, k, g.hidden_size, g.q_lora_rank) == wide);
+      CHECK(Dsv41UseWideExl3(false, rows, k, g.hidden_size, 129280) == wide);
+      CHECK(!Dsv41UseWideExl3(true, rows, k, g.hidden_size, g.q_lora_rank));
+      CHECK(!Dsv41UseWideExl3(false, rows, k, g.hidden_size + 64, g.q_lora_rank));
+      CHECK(!Dsv41UseWideExl3(false, rows, k, g.hidden_size, g.q_lora_rank + 64));
+    }
+    for (int k : {-1, 0, 1, 15, 2, 25, 3, 35, 7, 8}) CHECK(!Dsv41UseWideExl3(false, rows, k, 5120, 1280));
+    // The Engram projection gains from two rows. The router has too few columns to fill the GPU.
+    CHECK(Dsv41UseWideF16(false, rows, true, true, 6144, 25600) == (rows >= 2 && rows <= 63));
+    CHECK(!Dsv41UseWideF16(true, rows, true, true, 6144, 25600));
+    CHECK(!Dsv41UseWideF16(false, rows, false, true, 6144, 25600));
+    CHECK(!Dsv41UseWideF16(false, rows, true, true, 5120, 384));
+    CHECK(!Dsv41UseWideF16(false, rows, true, true, 6144 + 32, 25600));
+    // The vision aligner takes FP32 activations, which an FP16 input copy would round.
+    CHECK(!Dsv41UseWideF16(false, rows, true, false, 9216, 5120));
+    // Every strip stays on the wide path, so a row has the same reduction order in every batch.
+    if (wide) {
+      const int strip = Dsv41WideStripRows(rows);
+      CHECK(strip <= kDsv41WideTileRows && strip * 2 >= rows);
+      for (int r0 = 0; r0 < rows; r0 += strip) CHECK(std::min(strip, rows - r0) >= kDsv41WideMinRows);
+    }
+    CHECK(Dsv41UseWideMoe(false, true, rows, 256) == (rows >= 9 && rows <= 63));
+    CHECK(!Dsv41UseWideMoe(true, true, rows, 256) && !Dsv41UseWideMoe(false, false, rows, 256));
+  }
+  // The group kernel holds one table entry for each expert id.
+  CHECK(Dsv41UseWideMoe(false, true, 24, kDsv41GroupExperts));
+  CHECK(!Dsv41UseWideMoe(false, true, 24, kDsv41GroupExperts + 1));
+  // No row count falls between the wide path and the packed prefill path.
+  CHECK(Dsv41UsePackedDense(false, 64, true, 6, false, 5120, 1280));
+  // 63 rows of six experts fit the shared-memory tables of the group kernel.
+  CHECK((kDsv41PackedMinRows - 1) * g.num_experts_per_tok <= kDsv41GroupSlots);
+  CHECK(g.n_routed_experts <= kDsv41GroupExperts);
+}
+
 int main() {
+  TestWideDecode();
   TestMixedWidths();
   TestPackedWidths();
   TestExactRowTiles();
