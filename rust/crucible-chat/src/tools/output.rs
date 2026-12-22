@@ -2,8 +2,8 @@
 //! content fallback, and the Qwen4 subclass (qwen4_format.Qwen4ToolOutput). One struct serves both: [Flavor]
 //! selects the overridden methods. The Hy4 subclass (hy4_format.Hy4ToolOutput) has its methods in tools/hy4.rs.
 use super::frame::{
-    self, block_end, call_end, match_at, strict_value_close, Definitions, Scan, END, FUNCTION,
-    INVOKE_END, INVOKE_START, OPEN_TAG, PARAMETER, PARAMETER_CLOSE, PARAMETER_TAG, START,
+    self, block_end, call_end, match_at, strict_value_close, Definitions, Scan, END, FUNCTION, INVOKE_END,
+    INVOKE_START, OPEN_TAG, PARAMETER, PARAMETER_CLOSE, PARAMETER_TAG, START,
 };
 use super::schema::{json_value, matches, nested_past_limit, resolve, types, whole_numbers, TypeSet, WorkBudget};
 use super::stream::ToolCallStream;
@@ -311,6 +311,7 @@ impl ToolOutput {
     pub fn new(flavor: Flavor, request: ToolRequest, stream: bool, whole: bool) -> ToolResult<ToolOutput> {
         let definitions = Rc::new(request.definitions()?);
         let request = Rc::new(request);
+        let lenient = !request.constraint;
         let stream = stream.then(|| ToolCallStream::new(flavor, request.clone(), definitions.clone(), whole));
         Ok(ToolOutput {
             flavor,
@@ -318,7 +319,7 @@ impl ToolOutput {
             whole,
             definitions,
             pending: String::new(),
-            dsml_prose: crate::deepseekv41::dsml::DsmlProse::default(),
+            dsml_prose: crate::deepseekv41::dsml::DsmlProse::new(lenient),
             content: String::new(),
             calls_text: None,
             fallback: false,
@@ -363,11 +364,11 @@ impl ToolOutput {
 
     /// True inside a call block that the model has not closed yet (the structure of parse_calls).
     pub fn open_call(&self) -> ToolResult<bool> {
-        if self.flavor == Flavor::Hy4 {
-            return self.hy4_open_call();
-        }
         if self.is_lenient() {
             return self.lenient_open_call();
+        }
+        if self.flavor == Flavor::Hy4 {
+            return self.hy4_open_call();
         }
         if self.flavor == Flavor::DeepseekV41 {
             return Ok(self
@@ -477,11 +478,11 @@ impl ToolOutput {
 
     /// One piece of model text: the content delta that is ready to send.
     pub fn feed(&mut self, text: &str) -> ToolResult<String> {
-        if self.flavor == Flavor::Hy4 {
-            return self.hy4_feed(text);
-        }
         if self.is_lenient() {
             return self.lenient_feed(text);
+        }
+        if self.flavor == Flavor::Hy4 {
+            return self.hy4_feed(text);
         }
         if self.flavor == Flavor::DeepseekV41 {
             return self.deepseekv41_feed(text);
@@ -795,12 +796,9 @@ impl ToolOutput {
             if remaining.starts_with(START) {
                 self.free_text = false;
                 let end = if self.flavor == Flavor::Glm5Next {
-                    let Scan::At(rel) = crate::glm5next::tool_call_end(
-                        &remaining[START.len()..],
-                        &self.definitions,
-                        &mut b,
-                        true,
-                    )? else {
+                    let Scan::At(rel) =
+                        crate::glm5next::tool_call_end(&remaining[START.len()..], &self.definitions, &mut b, true)?
+                    else {
                         return Err(malformed("the tool-call end tag is missing.", "incomplete_call"));
                     };
                     START.len() + rel

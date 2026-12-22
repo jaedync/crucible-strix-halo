@@ -5,7 +5,7 @@ A native C++/HIP and Rust inference engine for AMD Strix Halo (`gfx1151`), servi
 | Model | Pack (bold = measured and default) | 16K prefill | 1 stream (T=0 / Normal T)<br>real-world use (tok/s) | Copy (T=0)\*<br>benchmaxxed to compare (tok/s) | Multi-stream (T=0 / Normal T)<br>aggregate tok/s |
 |---|---|---:|---:|---:|---:|
 | **[NemoChonk Nano (Mistral 5 Nano)](docs/NEMOCHONK_DESIGN.md)**<br>MTP-5/3 · `v0.50.0` | **`4.41 bpw`** (`MXFP4` + `Q4/Q5/Q6`) (vision)<br>96 to 128 GB · 1M ctx | **2,515** | **78.2 / 76.5** | **155.9**<br>`--lookup 7` | **194.3 / 187.2**<br>8 streams |
-| **[Qwen 4 35B](docs/QWEN4.md)**<br>MTP-7 · `v0.50.0` | EXL3 **`4.08 HQ`**, `4.5`, `5.05 bpw`<br>96 to 128 GB · 1M ctx | **4,052** | **125.2 / 116.7** | **310.8**<br>`--lookup 7` | **501.5 / 458.9**<br>16 streams |
+| **[Qwen 4 35B](docs/QWEN4.md)**<br>MTP-7 · `v0.50.0` | EXL3 **`4.08 HQ`**, `4.5`, `5.05 bpw`<br>64 to 128 GB · 1M ctx | **4,052** | **125.2 / 116.7** | **310.8**<br>`--lookup 7` | **501.5 / 458.9**<br>16 streams |
 | **[Qwen 3.8 Flash Next](docs/QUICKSTART.md)**<br>MTP-7 · `v0.50.0` | EXL3 `3.05`, **`4.05`**, `4.18 bpw`<br>96 to 128 GB · 524K ctx | **2,193** | **81.3 / 77.4** | **164.8**<br>`--lookup 7` | **176.1 / 164.9**<br>8 streams |
 | **[GLM 5.3 Flash](docs/GLM5.md)**<br>MTP-3 · `v0.50.0` | EXL3 **`91 GB` (`2.32 bpw`)** (vision)<br>128 GB · 1M ctx | **687** | **28.7 / 26.7** | **75.9**<br>`--lookup 7` | **48.0 / 43.9**<br>4 streams |
 | **[DeepSeek V4.1 Flash](docs/DEEPSEEK_V41_DESIGN.md)**<br>DSpark 5 · `v0.50.0` | EXL3 `1.68`, **`1.60`**, `1.55 bpw` (vision)<br>128 GB + 189 GiB NVMe · 1M ctx | **1,105** | **31.6 / 25.4** | **57.6**<br>`--lookup 7` | **42.2 / 34.3**<br>8 streams |
@@ -14,39 +14,39 @@ A native C++/HIP and Rust inference engine for AMD Strix Halo (`gfx1151`), servi
 
 ## Install and serve
 
-**Build from source (recommended)** on system ROCm 10.2 (~20 minutes for `./crucible setup`, or ~9 minutes for all plugins / ~2 to 3 for one):
-
-<!-- results:start clone -->
-```sh
-git clone --branch v0.51.6 https://github.com/jaedync/crucible-strix-halo.git
-cd crucible-strix-halo
-./crucible setup
-```
-<!-- results:end clone -->
-
-**Prebuilt release** into `~/crucible` (SHA-256 verified, private ROCm 10.2 runtime):
+**Prebuilt release (recommended)** into `~/crucible` (SHA-256 verified). It downloads no model and lists the models that fit your machine:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/jaedync/crucible-strix-halo/main/install.sh | bash
 ```
 
-**Run and update** (use `./crucible` with private ROCm or `build/crucible` with system ROCm):
+**Choose, serve and update** in the install folder. The first `serve` downloads the model:
 
 ```sh
 ./crucible models
-./crucible serve nemochonk
+./crucible serve nemochonk   # 64 GB machine: ./crucible serve qwen4
 ./crucible update
 ```
+
+**Build from source** on system ROCm 10.2 (~9 minutes for all plugins):
+
+<!-- results:start clone -->
+```sh
+git clone --branch v0.52.0 https://github.com/jaedync/crucible-strix-halo.git
+cd crucible-strix-halo
+./crucible setup
+```
+<!-- results:end clone -->
 
 [Setup](docs/QUICKSTART.md) · [Build](docs/BUILD.md) · [Service](docs/QUICKSTART.md#run-as-a-service) · [Docker](docs/DOCKER.md) · [Clients](docs/OPENAI_CLIENTS.md) · [Updates](docs/UPDATES.md)
 
 ## What you need
 
-- **Hardware:** AMD Ryzen AI Max+ 395 (Radeon 8060S, `gfx1151`). Use 96 or 128 GB as shown above.
+- **Hardware:** AMD Ryzen AI Max+ 395 (Radeon 8060S, `gfx1151`). Use 64 to 128 GB as shown above.
 - **OS:** Linux x86_64 (`GLIBC >= 2.36`).
-- **ROCm:** Source builds use system ROCm 10.2; releases include private ROCm 10.2 (`./crucible setup`).
+- **ROCm:** Builds use system ROCm 10.2. Releases can install it (`./crucible setup --private-runtime yes`).
 - **GPU memory:** Two kernel parameters expose unified memory to the GPU ([setup steps](docs/QUICKSTART.md#step-2-let-the-gpu-use-the-memory)).
-- **Disk:** 31 to 125 GB per model or 305 GiB for DeepSeek on NVMe. Reserve up to 200 GiB for KV cache.
+- **Disk:** 16 to 125 GB per model or 305 GiB for DeepSeek on NVMe. Reserve up to 200 GiB for KV cache.
 
 ## Greedy vs sampled
 
@@ -77,7 +77,7 @@ Charts follow the 1 to 5 table order above.
 
 [Chart data](docs/results.json) · [Benchmarks](docs/BENCHMARKS.md) · [Long context](docs/LONG_CONTEXT.md) · [History](docs/HISTORY.md) · [Rivals](docs/RIVALS.md)
 
-Flash-Next EXL3 packs ([`turboderp/Qwen3.8-Flash-Next-exl3`](https://huggingface.co/turboderp/Qwen3.8-Flash-Next-exl3)): `3.05bpw_h5_ng5`, `4.05bpw_h6_ng6`, `4.18bpw_h6_ng8`.
+`./crucible models` lists the repository, disk size and memory class of each model.
 
 ## Features
 
@@ -91,7 +91,7 @@ Flash-Next EXL3 packs ([`turboderp/Qwen3.8-Flash-Next-exl3`](https://huggingface
 
 - [NemoChonk](docs/NEMOCHONK_DESIGN.md), [Qwen 4](docs/QWEN4.md), [GLM 5.3](docs/GLM5.md), [Why Crucible](docs/WHY_CRUCIBLE.md), [Architecture](docs/ARCHITECTURE.md), [Server](docs/SERVER.md), and [all documents](docs/README.md).
 - [Changelog](CHANGELOG.md): changes and known limits for each release.
-- [Security](SECURITY.md) and [remote access](docs/REMOTE_ACCESS.md). The server listens on `127.0.0.1` without TLS or a key; public binds require a key.
+- [Security](SECURITY.md) and [remote access](docs/REMOTE_ACCESS.md). The server listens on `127.0.0.1` without TLS or a key; public binds require a key (`./crucible api-key`).
 - [Updates](docs/UPDATES.md): update with `./crucible update` (`--check` reads GitHub only; automatic rollback on failure).
 
 This is research software for one GPU architecture.

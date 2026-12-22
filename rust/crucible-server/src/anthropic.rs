@@ -59,6 +59,11 @@ fn fail_at<T>(message: impl Into<String>, param: &str) -> R<T> {
     Err(ApiError::param(message, param))
 }
 
+/// d.get(key), and null is absent: the Python SDK writes null for each optional field that has no value.
+fn given<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
+    value.get(key).filter(|v| !v.is_null())
+}
+
 /// value == text for a str value (Python == of a JSON value and a str).
 fn str_is(value: Option<&Value>, text: &str) -> bool {
     matches!(value, Some(Value::Str(s)) if s == text)
@@ -140,18 +145,18 @@ fn blocks(content: &Value) -> R<Vec<Value>> {
 /// tool_result(block)
 fn tool_result(block: &Value) -> R<Value> {
     block_fields(block, &["tool_use_id", "content", "is_error", "toolset_name"])?;
-    if block.get("toolset_name").is_some_and(|v| !v.is_null()) {
+    if given(block, "toolset_name").is_some() {
         return fail("Toolsets are not supported.");
     }
     let id = match block.get("tool_use_id") {
         Some(Value::Str(s)) if !s.is_empty() => s.clone(),
         _ => return fail("A tool_result block needs a tool_use_id."),
     };
-    let is_error = block.get("is_error");
+    let is_error = given(block, "is_error");
     if is_error.is_some_and(|v| !matches!(v, Value::Bool(_))) {
         return fail("tool_result is_error must be true or false.");
     }
-    let content = block.get("content").cloned().unwrap_or_else(|| Value::str(""));
+    let content = given(block, "content").cloned().unwrap_or_else(|| Value::str(""));
     let mut parts = vec![];
     for item in blocks(&content)? {
         if kind_is(&item, "text") {
@@ -214,9 +219,8 @@ fn assistant_message(content: &Value) -> R<Value> {
             block_fields(&block, &["data"])?; // encrypted text that this model cannot read
         } else if kind_is(&block, "tool_use") {
             block_fields(&block, &["id", "name", "input", "caller", "toolset_name"])?;
-            if block.get("toolset_name").is_some_and(|v| !v.is_null())
-                || block
-                    .get("caller")
+            if given(&block, "toolset_name").is_some()
+                || given(&block, "caller")
                     .is_some_and(|v| !matches!(v, Value::Dict(d) if d.len() == 1 && kind_is(v, "direct")))
             {
                 return fail("Only direct tool calls are supported.");
@@ -306,7 +310,7 @@ fn chat_tools(value: &Value) -> R<Vec<Value>> {
                         "strict",
                         "eager_input_streaming",
                     ],
-                ) && t.get("type").is_none_or(|kind| str_is(Some(kind), "custom")) =>
+                ) && given(tool, "type").is_none_or(|kind| str_is(Some(kind), "custom")) =>
             {
                 t
             }
@@ -323,7 +327,7 @@ fn chat_tools(value: &Value) -> R<Vec<Value>> {
         // The template renders each tool as JSON, so the keys keep the usual OpenAI order: name, description,
         // parameters.
         let mut function = dict! {"name" => tool.get("name").cloned().unwrap_or(Value::Null)};
-        if let Some(description) = tool.get("description") {
+        if let Some(description) = tool.get("description").filter(|v| !v.is_null()) {
             function.insert("description".into(), description.clone());
         }
         let parameters = tool
@@ -351,14 +355,14 @@ fn chat_choice(value: &Value, body: &mut Dict) -> R<Value> {
         Value::Dict(v) if keys_within(v, &["type", "name", "disable_parallel_tool_use"]) => v,
         _ => return fail_at("tool_choice must be an object with a type.", "tool_choice"),
     };
-    if let Some(disable) = choice.get("disable_parallel_tool_use") {
+    if let Some(disable) = given(value, "disable_parallel_tool_use") {
         let Value::Bool(disable) = disable else {
             return fail_at("disable_parallel_tool_use must be true or false.", "tool_choice");
         };
         body.insert("parallel_tool_calls".into(), Value::Bool(!disable));
     }
     let kind = choice.get("type");
-    let named = choice.contains_key("name");
+    let named = given(value, "name").is_some();
     for word in ["auto", "none"] {
         if str_is(kind, word) && !named {
             return Ok(Value::str(word));

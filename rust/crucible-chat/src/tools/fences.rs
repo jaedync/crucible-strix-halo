@@ -35,6 +35,8 @@ struct Line {
     lead: bool,
     /// The lead holds a list marker.
     item: bool,
+    /// The lead holds a quote marker.
+    quote: bool,
     mark: char,
     run: usize,
     /// Text that is not a space or a tab follows the run.
@@ -73,6 +75,18 @@ impl Lines {
             let line = reading.line;
             reading.fence.is_none() && line.at == At::Lead && !line.lead && line.column <= 3 && !line.cr
         })
+    }
+
+    /// The text here is, or can be, in a code block or a quote. A fence that ends on this line is closed.
+    pub(crate) fn example(&self) -> bool {
+        let [strict, loose] = self.0;
+        let fenced = |reading: Reading| {
+            let line = reading.line;
+            let ends = |open: Fence| line.at == At::Run && line.mark == open.mark && line.run >= open.run;
+            reading.fence.is_some_and(|open| !ends(open))
+        };
+        let indented = strict.line.at == At::Lead && strict.line.column > 3;
+        fenced(strict) || fenced(loose) || indented || loose.line.quote
     }
 }
 
@@ -130,7 +144,10 @@ impl Line {
                 At::Run
             }
             (At::Lead, _) if space => At::Lead,
-            (At::Lead, '>') if !strict => At::Lead,
+            (At::Lead, '>') if !strict => {
+                self.quote = true;
+                At::Lead
+            }
             (At::Lead, '-' | '*' | '+') if !strict => At::Marker,
             (At::Lead | At::Digits, '0'..='9') if !strict => At::Digits,
             (At::Digits, '.' | ')') => At::Marker,

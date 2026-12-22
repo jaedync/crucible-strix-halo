@@ -14,6 +14,8 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
+pub(crate) mod respell;
+
 const MARK: &str = "<\u{ff5c}DSML\u{ff5c}";
 const MARK_CLOSE: &str = "</\u{ff5c}DSML\u{ff5c}";
 const BLOCK_NAMES: [&str; 3] = ["calls", "tool_calls", "function_calls"];
@@ -1023,9 +1025,15 @@ pub(crate) struct DsmlProse {
     controls: Option<Vec<usize>>,
     received: usize,
     consumed: usize,
+    /// The opening tag of a block can hold more white space.
+    spaced: bool,
 }
 
 impl DsmlProse {
+    pub(crate) fn new(spaced: bool) -> Self {
+        Self { spaced, ..Self::default() }
+    }
+
     pub(crate) fn markers(&self) -> Markers<'_> {
         Markers { controls: self.controls.as_deref(), base: self.consumed, respelled: false }
     }
@@ -1097,7 +1105,11 @@ impl DsmlProse {
                 begin = at + THINK_END.len();
                 continue;
             }
-            let block = if offered { block_tag_at(text, at, false) } else { Probe::No };
+            let block = match offered {
+                true if self.spaced => respell::opener_at(text, at),
+                true => block_tag_at(text, at, false),
+                false => Probe::No,
+            };
             if let Probe::Ok(span) = block {
                 if self.markers().at(at + 1) {
                     end = at;
@@ -1802,9 +1814,11 @@ fn block_boundary(raw: &str, markers: Markers<'_>) -> Option<usize> {
     None
 }
 
-/// A damaged parameter end tag that runs into the tag of the next parameter.
+/// A damaged parameter end tag that runs into the tag of the next parameter, in each spelling that respell.rs reads.
 static DAMAGED_CLOSE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"</｜DSML｜[\sa-z]*<?｜?[A-Z]*｜?\s?[a-z]*\s+name="([^"]*)""#).expect("a valid pattern")
+    let string = r#"(?:string\s*=\s*["']?(?:true|false)["']?\s+)?"#;
+    let tag = r"</｜DSML｜[\sa-z]*<?｜?[A-Z]*｜?\s*[a-z]*";
+    Regex::new(&format!(r#"{tag}\s+{string}name\s*=\s*["']([^"']*)["']"#)).expect("a valid pattern")
 });
 
 /// True if a value took its end tag from a later parameter: it holds an invoke tag and its first parameter tag, a line
@@ -1815,26 +1829,20 @@ fn value_holds_parameter(raw: &str, markers: Markers<'_>, properties: &Value, gi
         let at = tag.get(0).expect("the match").start();
         markers.at(at + 2) && properties.get(&tag[1]).is_some()
     });
-    damaged || raw.match_indices(MARK).any(|(at, _)| match probe_structural_at(raw, at, markers) {
-        Probe::Ok(BlockEvent::InvokeOpen(head)) => {
-            let next = raw.len() - pystr::lstrip(&raw[head.span.end..]).len();
-            next < raw.len() && matches!(probe_structural_at(raw, next, markers), Probe::Ok(BlockEvent::ParamOpen(_)))
+    let spaced = |(at, _): (usize, &str)| markers.at(at + 2) && respell::runs_into_tag(raw, at);
+    let opens = |(at, _): (usize, &str)| match respell::tag_at(raw, at) {
+        _ if !markers.at(at + 1) => false,
+        Probe::Ok((respell::Tag::Invoke(_), end)) => {
+            let next = raw.len() - pystr::lstrip(&raw[end..]).len();
+            next < raw.len() && markers.at(next + 1) && matches!(respell::param_at(raw, next), Probe::Ok(_))
         }
-        Probe::Ok(BlockEvent::ParamOpen(head)) => {
+        Probe::Ok((respell::Tag::Param(head), _)) => {
             let line = raw[..at].trim_end_matches([' ', '\t']);
             (line.is_empty() || line.ends_with('\n') || !given(&head.name)) && properties.get(&head.name).is_some()
         }
         _ => false,
-    })
-}
-
-/// The index after the last block close tag of `text`.
-pub(crate) fn last_block_close(text: &str) -> Option<usize> {
-    let mut last = None;
-    while let Some(close) = block_tag(text, last.unwrap_or(0), text.len(), true) {
-        last = Some(close.end);
-    }
-    last
+    };
+    damaged || raw.match_indices(MARK_CLOSE).any(spaced) || raw.match_indices(MARK).any(opens)
 }
 
 /// How far a DSML calls block goes.
@@ -1857,12 +1865,21 @@ pub(crate) fn block_extent(calls_text: &str, markers: Markers<'_>, tags_only: bo
     };
     let mut pos = open.end;
     loop {
-        let (event, at) = next_structural_event_resume(calls_text, pos, markers);
-        let text = pystr::lstrip(&calls_text[pos..at]);
-        if tags_only && !text.is_empty() {
-            return Extent::Text(at - text.len());
-        }
-        let Some((event, _)) = event else { return Extent::Open };
+        let event = if tags_only {
+            let rest_start = calls_text.len() - pystr::lstrip(&calls_text[pos..]).len();
+            if rest_start == calls_text.len() {
+                return Extent::Open;
+            }
+            match probe_structural_at(calls_text, rest_start, markers) {
+                Probe::Ok(ev) => ev,
+                Probe::More => return Extent::Open,
+                Probe::No => return Extent::Text(rest_start),
+            }
+        } else {
+            let (event, _) = next_structural_event_resume(calls_text, pos, markers);
+            let Some((event, _)) = event else { return Extent::Open };
+            event
+        };
         match event {
             BlockEvent::BlockClose(s) => return Extent::Closed(s.end),
             BlockEvent::InvokeOpen(h) => pos = h.span.end,
@@ -1877,6 +1894,142 @@ pub(crate) fn block_extent(calls_text: &str, markers: Markers<'_>, tags_only: bo
                 pos = close.end;
             }
         }
+    }
+}
+
+fn next_boundary(text: &str, mut pos: usize) -> Option<(usize, usize, usize)> {
+    while let Some(close) = block_tag(text, pos, text.len(), true) {
+        let rest = pystr::lstrip(&text[close.end..]);
+        let open_start = text.len() - rest.len();
+        if let Some(after_mark) = mark_at(rest, 0, false) {
+            if let Some(open_rel_end) = spaced_word(rest, after_mark, &BLOCK_OPEN_TAILS) {
+                return Some((close.start, close.end, open_start + open_rel_end));
+            }
+        }
+        pos = close.end;
+    }
+    None
+}
+
+fn next_respell_value_end(
+    spans: &mut Vec<(Span, bool)>,
+    scanned_at: &mut usize,
+    text: &str,
+    from: usize,
+) -> Option<(Span, bool)> {
+    while spans.last().is_none_or(|(s, _)| s.start < from) && *scanned_at < text.len() {
+        match respell::value_end(text, *scanned_at, Markers::default()) {
+            Some(hit) => {
+                spans.push(hit);
+                *scanned_at = hit.0.end;
+            }
+            None => *scanned_at = text.len(),
+        }
+    }
+    let idx = spans.partition_point(|(s, _)| s.start < from);
+    spans.get(idx).copied()
+}
+
+/// Lazy monotonic index for scanning spelled DSML blocks across one buffer without rescanning tails.
+#[derive(Default)]
+pub(crate) struct SpelledScan {
+    exact_params: Vec<Span>,
+    exact_params_at: usize,
+    boundaries: Vec<(usize, usize, usize)>,
+    boundaries_at: usize,
+    exact_tail: HashMap<usize, Extent>,
+    respell_params: Vec<(Span, bool)>,
+    respell_params_at: usize,
+    respell_tail: HashMap<usize, Option<Option<usize>>>,
+}
+
+impl SpelledScan {
+    pub(crate) fn value_end(&mut self, text: &str, from: usize) -> Option<(Span, bool)> {
+        next_respell_value_end(&mut self.respell_params, &mut self.respell_params_at, text, from)
+    }
+
+    fn exact_param_close(&mut self, text: &str, from: usize) -> Option<Span> {
+        while self.exact_params.last().is_none_or(|s| s.start < from) && self.exact_params_at < text.len() {
+            match marked_param_close(text, self.exact_params_at, Markers::default()) {
+                Some(hit) => {
+                    self.exact_params.push(hit);
+                    self.exact_params_at = hit.end;
+                }
+                None => self.exact_params_at = text.len(),
+            }
+        }
+        let idx = self.exact_params.partition_point(|s| s.start < from);
+        self.exact_params.get(idx).copied()
+    }
+
+    fn boundary(&mut self, text: &str, from: usize, raw_end: usize) -> Option<usize> {
+        while self.boundaries.last().is_none_or(|&(cs, _, _)| cs < from) && self.boundaries_at < text.len() {
+            match next_boundary(text, self.boundaries_at) {
+                Some(hit) => {
+                    self.boundaries.push(hit);
+                    self.boundaries_at = hit.2;
+                }
+                None => self.boundaries_at = text.len(),
+            }
+        }
+        let idx = self.boundaries.partition_point(|&(cs, _, _)| cs < from);
+        self.boundaries.get(idx).copied().filter(|&(_, _, oe)| oe <= raw_end).map(|(_, ce, _)| ce)
+    }
+
+    /// Cached equivalent of `block_extent(&text[at..], Markers::default().respelled(), true)` at a block open tag.
+    pub(crate) fn exact_extent_at(&mut self, text: &str, at: usize) -> Extent {
+        let Probe::Ok(open) = block_tag_at(text, at, false) else {
+            return Extent::Open;
+        };
+        let markers = Markers::default().respelled();
+        let mut pos = open.end;
+        let mut visited = Vec::new();
+        let abs = loop {
+            if let Some(&cached) = self.exact_tail.get(&pos) {
+                break cached;
+            }
+            let rest_start = text.len() - pystr::lstrip(&text[pos..]).len();
+            if rest_start == text.len() {
+                break Extent::Open;
+            }
+            let event = match probe_structural_at(text, rest_start, markers) {
+                Probe::Ok(ev) => ev,
+                Probe::More => break Extent::Open,
+                Probe::No => break Extent::Text(rest_start),
+            };
+            match event {
+                BlockEvent::BlockClose(s) => break Extent::Closed(s.end),
+                BlockEvent::InvokeOpen(h) => pos = h.span.end,
+                BlockEvent::InvokeClose(s) => pos = s.end,
+                BlockEvent::ParamOpen(h) => {
+                    let close = self.exact_param_close(text, h.end);
+                    let raw_end = close.map_or(text.len(), |c| c.start);
+                    if let Some(end) = self.boundary(text, h.end, raw_end) {
+                        break Extent::Crossed(end);
+                    }
+                    let Some(close) = close else { break Extent::Open };
+                    pos = close.end;
+                    visited.push(pos);
+                }
+            }
+        };
+        for p in visited {
+            self.exact_tail.insert(p, abs);
+        }
+        match abs {
+            Extent::Open => Extent::Open,
+            Extent::Closed(end) => Extent::Closed(end - at),
+            Extent::Crossed(end) => Extent::Crossed(end - at),
+            Extent::Text(end) => Extent::Text(end - at),
+        }
+    }
+
+    /// Cached stop offset (relative to `at`) of `respell(&text[at..], Markers::default())`.
+    pub(crate) fn respell_stop_at(&mut self, text: &str, at: usize) -> Option<Option<usize>> {
+        let (spans, scanned_at, tail) =
+            (&mut self.respell_params, &mut self.respell_params_at, &mut self.respell_tail);
+        let mut next_close = |from: usize| next_respell_value_end(spans, scanned_at, text, from);
+        respell::stop_at(text, at, &mut next_close, tail).map(|stop| stop.map(|end| end - at))
     }
 }
 

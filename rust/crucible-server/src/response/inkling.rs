@@ -34,9 +34,10 @@ impl CompletionResponse {
             if at != self.held_run {
                 self.held_run = at;
                 self.held_stop = StopSequences::new(&stop_strings(&self.request));
+                self.held_prose.push(String::new());
             }
             self.held_stop.feed(&run[run.len().saturating_sub(later.len())..]);
-            self.held_prose.push_str(later);
+            self.held_prose.last_mut().expect("one run or more").push_str(later);
             reasoning.push_str(&delta.reasoning_content);
             text.push_str(&self.stop_filter.feed(prose));
             if next.is_empty() {
@@ -61,9 +62,8 @@ pub(super) fn finish(parser: &mut Inkling2StreamParser, reason: &str) -> (String
         Some(_) => Err("invalid_json"),
     };
     let eos_seen = parser.stopped();
-    // Text can follow a call here, so a group that the token limit cuts is not the end of the content. It stays out.
-    let held = if reason == "length" && !eos_seen { String::new() } else { end.group_text };
-    (end.tail_reasoning_content, answer.to_string(), NativeCalls { calls, held, plain: later.to_string(), eos_seen })
+    let native = NativeCalls { calls, held: end.group_text, plain: vec![later.to_string()], eos_seen };
+    (end.tail_reasoning_content, answer.to_string(), native)
 }
 
 #[cfg(test)]

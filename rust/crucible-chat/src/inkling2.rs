@@ -10,8 +10,9 @@
 //! - Chunk-split invariant streaming parser matching `tokenizer_config.json`'s `response_template`.
 use crate::pyjson::{self, Duplicates, LoadOptions};
 use crate::pystr;
+use crate::tools::call_object::call_object;
 use crate::tools::output::tool_calls_delta;
-use crate::tools::{held_suffix, new_call_id};
+use crate::tools::{held_suffix, new_call_id, CallForms};
 use crate::value::{Dict, Value};
 use crate::{Error, Result};
 
@@ -206,11 +207,10 @@ fn canonicalize_tool_call(tc: &Value) -> Result<Value> {
     let Some(Value::Dict(fn_map)) = tc_map.get("function") else {
         return Ok(tc.clone());
     };
-    let Some(raw_args) = fn_map.get("arguments") else {
-        return Ok(tc.clone());
-    };
+    // A client can leave out the arguments of a function that takes none.
+    let raw_args = fn_map.get("arguments").unwrap_or(&Value::Null);
     let parsed_args = match raw_args {
-        Value::Null => return Ok(tc.clone()),
+        Value::Null => Value::Dict(Dict::new()),
         Value::Dict(_) => {
             check_finite_json(raw_args).map_err(Error::Value)?;
             return Ok(tc.clone());
@@ -298,6 +298,7 @@ pub struct Inkling2StreamParser {
     run_at: usize,
     /// group_text ends with a payload. A newline then separates the next payload.
     after_payload: bool,
+    forms: CallForms,
 }
 
 impl Default for Inkling2StreamParser {
@@ -322,7 +323,12 @@ impl Inkling2StreamParser {
             group_text: String::new(),
             run_at: 0,
             after_payload: false,
+            forms: CallForms::default(),
         }
+    }
+
+    pub fn with_forms(self, forms: CallForms) -> Self {
+        Inkling2StreamParser { forms, ..self }
     }
 
     pub fn stopped(&self) -> bool {
@@ -562,7 +568,7 @@ impl Inkling2StreamParser {
         self.buf.drain(..pos + tag.len());
         self.tool_scan_from = 0;
         self.keep_payload(&payload);
-        match parse_tool_call_payload(&payload) {
+        match parse_tool_call_payload(&payload, &self.forms) {
             Ok((name, arguments)) => self.record_tool_call(delta, name, arguments),
             Err(reason) => self.malformed.push(reason),
         }
@@ -668,23 +674,48 @@ fn check_finite_json(value: &Value) -> std::result::Result<(), String> {
     }
 }
 
-fn parse_tool_call_payload(payload: &str) -> std::result::Result<(String, String), String> {
+/// The argument field of the template, and the names that models take from other APIs.
+const ARGUMENT_FIELDS: [&str; 3] = ["args", "arguments", "parameters"];
+
+/// Whether the payload has the form of the template. Another field can hold an argument in the wrong place, which must
+/// not get lost, so it makes the payload another form.
+fn template_form(obj: &Dict) -> bool {
+    obj.iter().all(|(key, value)| match key.as_str() {
+        "name" | "args" | "id" => true,
+        "type" => value.is_null() || value.as_str() == Some("function"),
+        _ => value.is_null(),
+    })
+}
+
+fn parse_tool_call_payload(payload: &str, forms: &CallForms) -> std::result::Result<(String, String), String> {
     let parsed =
         pyjson::loads_with(payload, strict_json_options()).map_err(|e| format!("invalid tool call JSON: {e}"))?;
     check_finite_json(&parsed)?;
     let Some(obj) = parsed.as_dict() else {
         return Err(format!("tool call JSON must be an object, got {}", parsed.type_name()));
     };
-    let name = match obj.get("name") {
-        Some(Value::Str(s)) if !s.is_empty() => s.clone(),
-        _ => return Err("tool call JSON missing non-empty string field 'name'".into()),
-    };
-    let args_json = match obj.get("args") {
-        None | Some(Value::Null) => "{}".to_string(),
-        Some(Value::Dict(d)) => {
-            pyjson::dumps_compact(&Value::Dict(d.clone())).map_err(|e| format!("tool call args dump failed: {e}"))?
+    let (name, args) = match call_object(&parsed, &ARGUMENT_FIELDS) {
+        Some((name, args)) if forms.any_for(name) => (name, args),
+        _ if template_form(obj) => {
+            (obj.get("name").and_then(Value::as_str).unwrap_or(""), obj.get("args").unwrap_or(&Value::Null))
         }
-        Some(other) => return Err(format!("tool call JSON field 'args' must be an object, got {}", other.type_name())),
+        _ => return Err("tool call JSON has unknown argument fields".into()),
     };
-    Ok((name, args_json))
+    if name.is_empty() {
+        return Err("tool call JSON missing non-empty string field 'name'".into());
+    }
+    let text = args.as_str().filter(|_| forms.any_for(name)).map(pystr::strip);
+    let args = match (args, text) {
+        (Value::Null, _) | (_, Some("")) => Value::Dict(Dict::new()),
+        (_, Some(text)) => {
+            pyjson::loads_with(text, strict_json_options()).map_err(|e| format!("invalid tool call JSON: {e}"))?
+        }
+        (args, None) => args.clone(),
+    };
+    check_finite_json(&args)?;
+    if args.as_dict().is_none() {
+        return Err(format!("tool call JSON field 'args' must be an object, got {}", args.type_name()));
+    }
+    let args = pyjson::dumps_compact(&args).map_err(|e| format!("tool call args dump failed: {e}"))?;
+    Ok((name.to_string(), args))
 }

@@ -55,6 +55,6 @@ def memory_advice(host):
     names = '; '.join(f'PID {p.pid} {p.name}: {p.rss / 1e9:.1f} GB host, {p.gtt / 1e9:.1f} GB GPU' for p in holders)
     return ('Programs that hold the most memory: ' + (names or 'no readable process memory values') + '. '
             'Only processes owned by your user are listed. Host and GPU sizes can overlap. '
-            'Crucible does not stop other programs. Choose the smaller 3.05 pack, a smaller KV cache (--ctx), '
+            'Crucible does not stop other programs. Choose a smaller model (for Flash-Next, the 3.05 pack), a smaller KV cache (--ctx), '
             'a smaller conversation cache (--conversation-cache-mib), or fewer sessions (--streams). '
             'The engine checks the requested layout before it serves requests.')

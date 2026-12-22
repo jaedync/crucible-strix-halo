@@ -3,6 +3,8 @@ use super::*;
 use crucible_chat::nemochonk::{ARGS, END_THINK, EOS, SPECIALS, THINK, TOOL_CALLS};
 use proptest::prelude::*;
 
+mod forms;
+
 const CONTROLS: [(u32, &str); 7] = [
     (EOS, ""),
     (4, "[/INST]"),
@@ -562,13 +564,14 @@ proptest! {
                     text.push_str(&p);
                     after_payload = true;
                 }
-                Some(_) => {}
+                // A call that is no text separates the runs, so a stop string does not match across it.
+                Some(_) => text.push('\0'),
             }
         }
         let at = if stop { text.find("MARK") } else { None };
         let extra = if stop { r#","stop":["MARK"]"# } else { AUTO };
         let reply = inkling(extra, &input, !limit, if limit { "length" } else { "stop" });
-        prop_assert_eq!(&reply.content, &text[..at.unwrap_or(text.len())]);
+        prop_assert_eq!(&reply.content, &text[..at.unwrap_or(text.len())].replace('\0', ""));
         let sent = if failed || cut || at.is_some() { 0 } else { valid };
         prop_assert_eq!(reply.calls.len(), sent);
         let reason = if sent > 0 { "tool_calls" } else if cut && at.is_none() { "length" } else { "stop" };
@@ -594,9 +597,48 @@ fn an_inkling_call_after_a_stop_string_does_not_change_the_reply() {
 }
 
 #[test]
+fn a_stop_string_in_a_cut_closing_tag_ends_the_reply_before_the_token_limit() {
+    let head = "<|message_model|><|content_invoke_tool_json|>bad<|end_message|><|message_model|><|content_text|>pre";
+    let tag = "<|end_message|>";
+    let extra = format!(r#",{TOOLS},"max_tokens":4096,"stop":["<|"]"#);
+    for n in 0..=tag.len() {
+        let whole = format!("{head}{}", &tag[..n]);
+        // The parser holds a partial tag. At the token limit it is text, so a stop string in it counts.
+        let (content, reason, invalid) = match n {
+            0 => ("pre", "length", None),
+            1 => ("pre<", "length", None),
+            n if n == tag.len() => ("pre", "length", None),
+            _ => ("badpre", "stop", Some("invalid_json")),
+        };
+        for pieces in [vec![whole.clone()], whole.chars().map(String::from).collect()] {
+            for stream in [false, true] {
+                let make = |_| Inkling { pieces: pieces.clone(), reason: "length" };
+                let reply = Reply::read(&serve(CHAT, &chat_body(&extra, stream), false, make), stream);
+                assert_eq!((reply.content.as_str(), reply.reason.as_str()), (content, reason), "{n}");
+                assert_eq!((reply.invalid.as_deref(), reply.calls.len()), (invalid, 0), "{n}");
+            }
+        }
+    }
+}
+
+#[test]
 fn a_stop_string_does_not_join_the_prose_around_an_inkling_call() {
     let reply = inkling(r#","stop":["MARK"]"#, &["tool:bad", "MA", "tool:x", "RK b", " tail"], true, "stop");
     assert_eq!((reply.content.as_str(), reply.reason.as_str()), ("badMAxRK b tail", "stop"));
+    let good = r#"tool:{"name":"ping","args":{}}"#;
+    for (blocks, content, count) in [
+        (vec!["MA", good, "RK"], "MARK", 1),
+        (vec![good, "MA", good, "RK"], "MARK", 2),
+        (vec!["MA", good, good, "RK"], "MARK", 2),
+    ] {
+        let reply = inkling(r#","stop":["MARK"]"#, &blocks, true, "stop");
+        assert_eq!((reply.content.as_str(), reply.reason.as_str()), (content, "tool_calls"), "{blocks:?}");
+        assert_eq!((reply.calls.len(), reply.invalid), (count, None), "{blocks:?}");
+    }
+    for call in ["tool:bad", good] {
+        let reply = inkling(r#","stop":["MARK"]"#, &["MA", call, "RK"], false, "length");
+        assert_eq!((reply.content.as_str(), reply.reason.as_str(), reply.calls.len()), ("MARK", "length", 0), "{call}");
+    }
 }
 
 #[test]

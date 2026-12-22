@@ -7,7 +7,7 @@ import unittest
 from unittest import mock
 from pathlib import Path
 
-from crucible_cli_fakes import FakePrompt, FakeRunner, ROOT, make_repo, wire  # noqa: E402
+from crucible_cli_fakes import FakePrompt, FakeRunner, ROOT, flash_build, flash_next, make_repo, wire  # noqa: E402
 
 from crucible_cli import cli, doctor, launch, options  # noqa: E402
 from crucible_cli.commands import command_text  # noqa: E402
@@ -63,7 +63,7 @@ class Base(unittest.TestCase):
 
     def setup(self, argv, host=None, **machine):
         host = host or wire(self.t, runner=NgramRunner(), **machine)
-        code = cli.main(["setup", *argv], host=host, repo=self.repo)
+        code = cli.main(["setup", *flash_next(argv, self.repo, host)], host=host, repo=self.repo)
         return code, host, "\n".join(host.lines)
 
     def config(self):
@@ -131,7 +131,7 @@ class Ngram16Test(Base):
         prompt = KeyedPrompt({})
         host = wire(self.t, runner=NgramRunner(), prompt=prompt)
         host.is_tty = True
-        code, host, out = self.setup(["--service", "no"], host=host)
+        code, host, out = self.setup(["--pack", "4.05", "--service", "no"], host=host)
         self.assertEqual(code, 0, out)
         self.assertTrue(any("16-bit n-gram table" in q for q in prompt.asked), prompt.asked)
         self.assertEqual(host.runner.ngram_calls, [])
@@ -142,7 +142,7 @@ class Ngram16Test(Base):
         prompt = KeyedPrompt({"16-bit n-gram table": "y"})
         host = wire(self.t, runner=NgramRunner(), prompt=prompt)
         host.is_tty = True
-        code, host, out = self.setup(["--service", "no"], host=host)
+        code, host, out = self.setup(["--pack", "4.05", "--service", "no"], host=host)
         self.assertEqual(code, 0, out)
         self.assertEqual(len(host.runner.ngram_calls), 1)
 
@@ -156,7 +156,7 @@ class Ngram16Test(Base):
         self.assertEqual(self.setup(["--yes", "--ngram16", "yes"])[0], 0)
         (self.repo / "models/ngram16/ngram_embedding_bf16.safetensors").unlink()
         host = wire(self.t, runner=NgramRunner())
-        s = settings_mod.build(self.repo, host)
+        s = flash_build(self.repo, host)
         fails = {f.id for f in doctor.start_failures(host, s)}
         self.assertIn("ngram16", fails)
 
@@ -307,7 +307,7 @@ class AbliteratedTest(Base):
         prompt = KeyedPrompt({})
         host = wire(self.t, runner=AblRunner(), prompt=prompt)
         host.is_tty = True
-        code, host, out = self.setup(["--service", "no", "--ngram16", "no"], host=host)
+        code, host, out = self.setup(["--pack", "4.05", "--service", "no", "--ngram16", "no"], host=host)
         self.assertEqual(code, 0, out)
         self.assertTrue(any("abliterated mode" in q.lower() for q in prompt.asked), prompt.asked)
         self.assertEqual(host.runner.abl_calls, [])
@@ -325,7 +325,7 @@ class AbliteratedTest(Base):
         for f in Path(self.t / "home/.local/share/crucible/ablation").rglob("*.safetensors"):
             f.unlink()
         host = wire(self.t, runner=AblRunner())
-        s = settings_mod.build(self.repo, host)
+        s = flash_build(self.repo, host)
         self.assertIn("abliterated", {f.id for f in doctor.start_failures(host, s)})
 
 
@@ -355,7 +355,7 @@ class StateWriteLimitTest(Base):
         for bad in ("-1", "65537", "x"):
             with self.subTest(bad=bad):
                 with self.assertRaises(SystemExit):
-                    cli.main(["setup", "--yes", "--state-write-gib-day", bad], host=wire(self.t), repo=self.repo)
+                    cli.main(["setup", *flash_next(["--yes", "--state-write-gib-day", bad], self.repo, wire(self.t))], host=wire(self.t), repo=self.repo)
 
     def test_no_line_and_no_flag_without_a_state_folder(self):
         code, host, out = self.setup(["--yes", "--no-state-dir", "--state-write-gib-day", "50"])
@@ -405,7 +405,7 @@ class DiskMeasureTest(Base):
         return host
 
     def doctor(self, host, *argv):
-        code = cli.main(["doctor", "--state-dir", str(self.t / "home/states"), *argv], host=host, repo=self.repo)
+        code = cli.main(["doctor", "--pack", "4.05", "--state-dir", str(self.t / "home/states"), *argv], host=host, repo=self.repo)
         return code, "\n".join(host.lines)
 
     def test_a_fast_ssd_passes_and_names_the_restore_time(self):
@@ -442,7 +442,7 @@ class DiskMeasureTest(Base):
         self.assertEqual(len(calls), 1)
         (self.repo / ".crucible/disk-measure.json").unlink()
         host = self.host_with(3000, 5000, calls)
-        s = settings_mod.build(self.repo, host)
+        s = flash_build(self.repo, host)
         doctor.for_start(host, s, quiet=True)
         self.assertEqual(len(calls), 1)
 
@@ -457,7 +457,7 @@ class DiskMeasureTest(Base):
         code, out = self.doctor(self.host_with(3000, 5000, calls, free=1_000_000_000))
         self.assertIn("SKIP  disk-speed", out)
         host = self.host_with(3000, 5000, calls)
-        cli.main(["doctor", "--no-state-dir"], host=host, repo=self.repo)
+        cli.main(["doctor", "--pack", "4.05", "--no-state-dir"], host=host, repo=self.repo)
         self.assertEqual(len(calls), 1)
 
     def test_the_measure_file_is_never_left_in_the_state_folder(self):

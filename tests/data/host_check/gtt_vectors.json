@@ -119,12 +119,12 @@
     {
       "name": "64 GB machine, limit below its class",
       "input": {"gtt_total_bytes": [60129542144], "memtotal_kb": 64047888, "pack": null, "container": false, "params_on_cmdline": false},
-      "output": {"status": "fail", "code": "gtt-low", "reason": "the limit is 60.1 GB. The GPU of Strix Halo uses the system memory, and Linux lets it use only part of it by default. On a small machine, set the limit to 61440 MiB.", "params": "amdgpu.gttsize=61440 ttm.pages_limit=15728640"}
+      "output": {"status": "fail", "code": "gtt-low", "reason": "the limit is 60.1 GB. The GPU of Strix Halo uses the system memory, and Linux lets it use only part of it by default. On a 64 GB machine, set the limit to 61440 MiB.", "params": "amdgpu.gttsize=61440 ttm.pages_limit=15728640"}
     },
     {
       "name": "container, 64 GB machine, the 3.05 pack: no pack fits",
       "input": {"gtt_total_bytes": [64424509440], "memtotal_kb": 64047888, "pack": "3.05", "container": true, "params_on_cmdline": null},
-      "output": {"status": "fail", "code": "pack", "reason": "Crucible needs a 96 GB or 128 GB machine. This machine has 61 GiB. The 3.05 pack with one session of 32,768 tokens holds about 63 GB of GPU memory, and the engine keeps 9 GiB free for the system at start. If the BIOS gives the GPU a large dedicated memory (UMA frame buffer), set it to the smallest value (512 MB): the GPU uses the system memory through the GTT.", "params": "amdgpu.gttsize=61440 ttm.pages_limit=15728640"}
+      "output": {"status": "fail", "code": "pack", "reason": "the 3.05 pack does not fit a 64 GB machine. Use a model for 64 GB: qwen4, inkling2.", "params": "amdgpu.gttsize=61440 ttm.pages_limit=15728640"}
     }
   ]
 }

@@ -30,7 +30,8 @@ These tests use recorded token scripts, not model quality or GPU performance tes
   count and `--ctx`), and HTTP 503 after it stops.
 
 The server needs no key on loopback or a private LAN address. An unkeyed LAN start prints a warning.
-Use `./crucible setup --api-key` to require a key, or `--no-api-key` to stop using it on a private address.
+Use `./crucible api-key` to make the key file and `./crucible setup --api-key` to require the key.
+Use `./crucible setup --no-api-key` to stop using it on a private address.
 With `--api-key-file` it needs the key on every route but `/health`:
 set the key as the API key of the client (see `docs/SERVER.md`, API key).
 Keep it on loopback or behind a reverse proxy (see `docs/REMOTE_ACCESS.md`). Do not expose it to an untrusted network.
@@ -76,7 +77,7 @@ The server does not execute functions.
 
 Without a call grammar, the server streams each call whole when the call closes. One delta holds the ID, name
 and full arguments. A malformed call comes as `delta.content`, and the stream has no partial call.
-With a call grammar (a `strict: true` tool, or `tool_choice` `required` or a named function), and for Hy4, the server
+With a call grammar (a `strict: true` tool, or `tool_choice` `required` or a named function), the server
 streams each call while the model writes it.
 The call ID and name come first. An argument with a plain string schema streams as text.
 Other arguments come when they pass the supported schema checks. The closing `}` comes after the whole call passes.
@@ -266,7 +267,10 @@ Send one of the two, or the same text in both: the prompt is the same as for `re
 An empty string or `null` in either field counts as absent, as proxies send `null` for unset fields.
 Two different non-empty texts return HTTP 400, because the server cannot know which text the client means.
 A value that is not a string, `null`, or empty also returns HTTP 400.
-A message field outside this list returns HTTP 400 with the message index, the role, and the field names, for example:
+Any other message field that is `null`, `annotations: []` and `tool_calls: []` count as absent, because the OpenAI SDK
+writes each field of its message type into a history. The same applies to a `null` field next to the `name` and
+`arguments` of a history call, and to a `null` `name` of a tool message.
+A message field outside this list that has a value returns HTTP 400 with the message index, the role, and the field names, for example:
 `messages[2] (assistant) has unsupported fields: foo. This role accepts: content, reasoning, reasoning_content, role, tool_calls.`
 
 The server can drop thinking from a chat request that asks for it, so do not assume that `reasoning_content` is
@@ -290,7 +294,8 @@ and the engine request are equal. The server keeps no state: send the whole conv
   joins the assistant turn before it, unless a reasoning item comes between them. An assistant `message` after a
   `function_call` joins the turn of that call in the same way. The `output` keeps the order in which the model wrote
   text and calls. A `function_call_output` item is
-  a tool result. A reasoning item directly before a `function_call_output` returns HTTP 400.
+  a tool result. `null` in `type`, `arguments` and `output` means a message, no arguments and an empty result.
+  A reasoning item directly before a `function_call_output` returns HTTP 400.
 - `instructions` and the `system` and `developer` messages before the first other item become one system message,
   joined with a blank line. A `system` or `developer` message after it returns HTTP 400.
 - `max_output_tokens`, `temperature` and `top_p`. A field that the request leaves out gets the server default.
@@ -434,6 +439,8 @@ prompt bytes and the engine request are equal. The message, tool and thinking ma
   strict tool runs with no grammar, as on Chat Completions. The prompt never holds the `strict` flag.
   The server sets `caller.type` to `direct`. Set `eager_input_streaming: false` on a tool to receive its input in one delta.
   Otherwise, the server uses the `--stream-tool-calls` setting.
+  `null` in `caller`, `is_error`, the `content` of a `tool_result`, the `type` and `description` of a tool and
+  `disable_parallel_tool_use` counts as absent, as the Python SDK writes it.
 - `output_config.format` with `type: "json_schema"` and a `schema`: the answer is one `text` block that holds the
   JSON. It gets the grammar of the chat field `response_format` (see "Structured output on the adapters").
   `output_config.effort` sets the thinking level. The deprecated top-level `output_format` returns HTTP 400.

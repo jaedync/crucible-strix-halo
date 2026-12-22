@@ -56,8 +56,8 @@ pub const CATALOG: &[CatalogEntry] = &[
         repo: "heni86/Qwen4-35B-A3B-exl3-4.0bpw-hq",
         revision: "main",
         bpw: "4.08 HQ",
-        min_ram_gb: 96,
-        ram_tier: "96 to 128 GB",
+        min_ram_gb: 64,
+        ram_tier: "64 to 128 GB",
         disk_gb: 31,
         license: "Apache-2.0",
         modifiers: &["-prime", "MTP-7", "vision"],
@@ -70,8 +70,8 @@ pub const CATALOG: &[CatalogEntry] = &[
         repo: "ProCreations/Qwen4-35B-A3B-EXL3-4.5bpw",
         revision: "main",
         bpw: "4.5",
-        min_ram_gb: 96,
-        ram_tier: "96 to 128 GB",
+        min_ram_gb: 64,
+        ram_tier: "64 to 128 GB",
         disk_gb: 39,
         license: "Apache-2.0",
         modifiers: &["-prime", "MTP-7", "vision"],
@@ -84,8 +84,8 @@ pub const CATALOG: &[CatalogEntry] = &[
         repo: "ProCreations/Qwen4-35B-A3B-EXL3-5.05bpw",
         revision: "main",
         bpw: "5.05",
-        min_ram_gb: 96,
-        ram_tier: "96 to 128 GB",
+        min_ram_gb: 64,
+        ram_tier: "64 to 128 GB",
         disk_gb: 46,
         license: "Apache-2.0",
         modifiers: &["-prime", "MTP-7", "vision"],
@@ -154,8 +154,8 @@ pub const CATALOG: &[CatalogEntry] = &[
         repo: "r0b0tlab/Inkling-2-Mini-EXL3-4.09bpw-SAGE-REXL3",
         revision: "main",
         bpw: "4.09 SAGE",
-        min_ram_gb: 96,
-        ram_tier: "96 to 128 GB",
+        min_ram_gb: 64,
+        ram_tier: "64 to 128 GB",
         disk_gb: 16,
         license: "Apache-2.0",
         modifiers: &["DFlash2"],
@@ -168,8 +168,8 @@ pub const CATALOG: &[CatalogEntry] = &[
         repo: "turboderp/Inkling-2-Mini-exl3",
         revision: "sc_5.10bpw",
         bpw: "5.10",
-        min_ram_gb: 96,
-        ram_tier: "96 to 128 GB",
+        min_ram_gb: 64,
+        ram_tier: "64 to 128 GB",
         disk_gb: 20,
         license: "Apache-2.0",
         modifiers: &["DFlash2"],
@@ -255,14 +255,9 @@ impl FitStatus {
 pub fn fits_host(entry: &CatalogEntry, host: &HostMemory) -> FitStatus {
     match host.class {
         MemoryClass::Full128G => FitStatus::Yes,
-        MemoryClass::Mid96G => {
-            if entry.min_ram_gb <= 96 {
-                FitStatus::Yes
-            } else {
-                FitStatus::No
-            }
-        }
-        MemoryClass::Small => FitStatus::No,
+        MemoryClass::Mid96G if entry.min_ram_gb <= 96 => FitStatus::Yes,
+        MemoryClass::Low64G if entry.min_ram_gb <= 64 => FitStatus::Yes,
+        MemoryClass::Mid96G | MemoryClass::Low64G | MemoryClass::Small => FitStatus::No,
         MemoryClass::Unknown => FitStatus::Unknown,
     }
 }
@@ -307,21 +302,25 @@ pub fn resolve_pull_spec(raw: &str) -> Option<(RepoSpec, Option<&'static Catalog
     })
 }
 
-/// Return the default recommended catalog entries suitable for guided setup on `host`.
+/// The setup list of a 64 GB machine, best choice first (synced with `tools/crucible_cli/packs.py::PICKS`).
+pub const PICKS_64: &[&str] = &["qwen4", "inkling2", "qwen4-4.5", "qwen4-5.05", "inkling2-5.10"];
+/// The setup list of a 96 GB machine.
+pub const PICKS_96: &[&str] =
+    &["nemochonk", "qwen4", "inkling2", "qwen4-4.5", "qwen4-5.05", "inkling2-5.10", "flash-next-96g"];
+/// The setup list of a 128 GB machine.
+pub const PICKS_128: &[&str] = &[
+    "nemochonk", "qwen4", "glm5", "deepseek", "flash-next", "inkling2", "qwen4-4.5", "qwen4-5.05", "inkling2-5.10",
+    "flash-next-96g", "flash-next-4.18", "glm5-91g", "deepseek-1017",
+];
+
+/// Return the catalog entries that guided setup offers on `host`, best choice first.
 pub fn setup_picks(host: &HostMemory) -> Vec<&'static CatalogEntry> {
-    let mut picks = Vec::new();
-    for entry in CATALOG {
-        let is_pick = match host.class {
-            MemoryClass::Mid96G | MemoryClass::Small => {
-                (entry.default_pick && entry.min_ram_gb <= 96) || entry.alias == "flash-next-96g"
-            }
-            _ => entry.default_pick,
-        };
-        if is_pick {
-            picks.push(entry);
-        }
-    }
-    picks
+    let aliases = match host.class {
+        MemoryClass::Low64G | MemoryClass::Small => PICKS_64,
+        MemoryClass::Mid96G => PICKS_96,
+        MemoryClass::Full128G | MemoryClass::Unknown => PICKS_128,
+    };
+    aliases.iter().filter_map(|alias| find_alias(alias)).collect()
 }
 
 /// Inspect whether `entry` has a complete snapshot in `cache_dir`.
@@ -859,7 +858,7 @@ mod tests {
             let spec = entry.repo_spec();
             assert!(!spec.org.is_empty() && !spec.repo.is_empty() && !spec.revision.is_empty());
             assert_eq!(hf_hub::parse_repo_spec(&entry.repo_display()), Some(spec));
-            assert!(entry.disk_gb > 0 && entry.min_ram_gb >= 96);
+            assert!(entry.disk_gb > 0 && [64, 96, 128].contains(&entry.min_ram_gb));
         }
         for fam in ["qwen4", "flashnext", "inkling2", "glm5next", "deepseekv41", "nemochonk"] {
             assert!(families.contains(fam), "missing family {fam}");
@@ -1060,6 +1059,21 @@ mod tests {
             class: MemoryClass::Small,
         };
         assert!(setup_picks(&small).iter().all(|e| e.min_ram_gb <= 96));
+        assert!(CATALOG.iter().all(|e| fits_host(e, &small) == FitStatus::No));
+
+        // Each class offers only models that fit, in the approved order.
+        for (gib, class, picks) in [
+            (61, MemoryClass::Low64G, PICKS_64),
+            (93, MemoryClass::Mid96G, PICKS_96),
+            (125, MemoryClass::Full128G, PICKS_128),
+        ] {
+            let host = HostMemory { mem_total_kb: Some(gib << 20), class, ..small.clone() };
+            assert_eq!(super::super::uma_fit::classify_mem_kb(host.mem_total_kb), class);
+            let got: Vec<&str> = setup_picks(&host).iter().map(|e| e.alias).collect();
+            assert_eq!(got, picks);
+            let fitting = CATALOG.iter().filter(|e| fits_host(e, &host) == FitStatus::Yes).count();
+            assert_eq!(fitting, picks.len(), "{class:?}");
+        }
 
         let _ = fs::remove_dir_all(&root);
     }

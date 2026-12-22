@@ -134,8 +134,13 @@ def gtt_verdict(gtt_total_bytes, memtotal_kb, pack=None, container=False, params
         return Verdict("warn" if container else "fail", "no-gtt", NO_GTT_CONTAINER if container else NO_GTT,
                        fit.gtt_params)
     if pack is not None and pack not in fit.packs:
-        reason = (f"the {pack} pack needs a 128 GB machine. On a {fit.name} machine, use the 3.05 pack."
-                  if fit.supported else machine.refusal(memtotal_kb))
+        if fit.packs:
+            reason = f"the {pack} pack needs a 128 GB machine. On a {fit.name} machine, use the 3.05 pack."
+        elif fit.supported:
+            reason = (f"the {pack} pack does not fit a {fit.name} machine. Use a model for {fit.name}: "
+                      f"{', '.join(packs.PICKS[fit.name][:2])}.")
+        else:
+            reason = machine.refusal(memtotal_kb)
         return Verdict("fail", "pack", reason, fit.gtt_params)
     best = max(values)
     if best >= fit.gtt_min_bytes:
