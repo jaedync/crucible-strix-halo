@@ -289,10 +289,14 @@ def install(host, s, no_start=False, start_timeout=None):
     if not manager_ok(host):
         say(NO_MANAGER)
         return 3
+    try:  # before the stop: a bad key file must not take down a server that runs
+        steps.Setup(host, s).step_config([])  # serve.sh passes its arguments on ("$@"), so the unit can add --systemd
+    except steps.StepFailed as problem:
+        say(f"The service was not installed: {problem}")
+        return 2
     if (s.work / "server.pid").exists():
         say("A server that ./crucible start made runs without the service. The service takes its place.")
         steps.stop_pidfile(host, s)
-    steps.Setup(host, s).step_config([])  # serve.sh passes its arguments on ("$@"), so the unit can add --systemd
     box = Sandbox([unit_dir(host)])
     box.write_text(unit_path(host), text, mode=0o644)
     say(f"Wrote {unit_path(host)}")

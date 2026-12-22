@@ -391,6 +391,53 @@ class NoModelByDefaultTest(InstallTestCase):
         self.assertEqual(r.returncode, 4, self.out(r))
         self.assertIn("/crucible pull qwen4", self.out(r))
 
+    def test_the_yarn_refusal_is_for_flash_next_only(self):
+        script = self.script_with_model()
+        long = ("--ctx", "524288", "--state-dir", "x")
+        r = self.w.install("--dry-run", "--model", "qwen4", *long, script=script)
+        self.assertEqual(r.returncode, 0, self.out(r))
+        self.assertIn("setup --ctx 524288 --state-dir x --model qwen4", r.stdout)
+        r = self.w.install("--dry-run", "--setup", *long, script=script)
+        self.assertEqual(r.returncode, 0, "setup asks for the model, and it checks the context: " + self.out(r))
+        for args in (("--model", "flash-next", *long), ("--pack", "3.05", *long), ("--setup", "--layout", "long", "--state-dir", "x")):
+            with self.subTest(args=args):
+                r = self.w.install("--dry-run", *args, script=script)
+                self.assertEqual(r.returncode, 2, self.out(r))
+                self.assertIn("because the engine then uses YaRN", self.out(r))
+
+    def test_flash_next_options_stop_for_another_model_before_any_download(self):
+        script = self.script_with_model()
+        for model in ("qwen4", "nemochonk", "none"):
+            for flag in (("--layout", "long"), ("--layout=default",), ("--ngram16", "yes"), ("--abliterated=yes",)):
+                with self.subTest(model=model, flag=flag):
+                    r = self.w.install("--model", model, *flag, script=script)
+                    self.assertEqual(r.returncode, 2, self.out(r))
+                    self.assertIn("for the Flash-Next models only", self.out(r))
+                    self.assertEqual(self.w.calls("curl"), [])
+        for args in (("--model", "qwen4", "--ngram16", "no"), ("--model", "flash-next", "--layout", "long")):
+            r = self.w.install("--dry-run", *args, script=script)
+            self.assertEqual(r.returncode, 0, self.out(r))
+
+    def test_model_none_saves_the_settings_only(self):
+        script = self.script_with_model()
+        for args, want in ((("--model", "none", "--private-runtime", "yes"), "setup --private-runtime yes --model none"),
+                           (("--model=None", "--yes"), "setup --yes --model none")):
+            with self.subTest(args=args):
+                r = self.w.install(*args, script=script)
+                self.assertEqual(r.returncode, 0, self.out(r))
+                self.assertEqual(self.runs(), [want])
+                self.assertNotIn("disk for the model", r.stdout)
+                shutil.rmtree(self.w.dir)
+        r = self.w.install("--model", "none", "--pack", "4.05", script=script)
+        self.assertEqual(r.returncode, 2, self.out(r))
+        r = self.w.install("--model", "none", "--yes")
+        self.assertEqual(r.returncode, 0, "a release with no setup --model: the install with no model is the same: " + self.out(r))
+        self.assertEqual(self.runs(), ["doctor --no-disk-check --no-state-dir", "models"])
+        shutil.rmtree(self.w.dir)
+        r = self.w.install("--model", "none", "--private-runtime", "yes")
+        self.assertEqual(r.returncode, 2, self.out(r))
+        self.assertIn("has no --model none. Use --model none without --private-runtime.", self.out(r))
+
     def test_bad_model_words_stop_before_any_download(self):
         for args, words in ((("--model", "nope"), "nope"), (("--model",), "--model needs"), (("--model", "qwen4", "--pack", "4.05"), "--pack 4.05"),
                             (("--state-dir", "/x/y"), "--setup"), (("--api-key", "--yes"), "--setup"),
@@ -1247,6 +1294,16 @@ class InCloneTest(InstallTestCase):
         self.assertTrue((c / "handover.args").exists())
         self.assertIn("a build of this source", self.out(r))
         self.assertIn("make engine crucible", self.out(r))
+
+    def test_a_worktree_of_a_clone_is_a_clone(self):
+        c = self.clone(later=True)
+        tree = self.w.home / "src/tree"
+        run([REAL_GIT, "-C", str(c), "worktree", "add", "-q", "--detach", str(tree)])
+        shutil.copy(INSTALL, tree / "install.sh")
+        self.assertTrue((tree / ".git").is_file())
+        r = self.run_in(tree, "--dry-run")
+        self.assertEqual(r.returncode, 0, self.out(r))
+        self.assertIn(f"source:         this clone ({tree})", self.out(r))
 
     def test_the_dry_run_in_a_clone_names_the_clone(self):
         c = self.clone()

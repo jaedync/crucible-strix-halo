@@ -268,6 +268,10 @@ def _choose_model(args, host, repo):
         return  # the option names Flash-Next: settings.build takes the pack of this machine
     if not args.yes:
         args.model = _ask_model(host, saved)
+    elif saved is None and args.api_key and not args.smoke and args.service != "yes":
+        args.model = packs.NONE
+        host.out("No model is saved and no --model was given, so setup saves the settings and the API key only. "
+                 "To choose a model, add --model ALIAS.")
     elif saved is None:
         fit = machine.of_host(host)
         args.model = packs.default_model(fit)
@@ -616,7 +620,7 @@ def main(argv=None, host=None, repo=None):
         host.out("Run ./crucible without sudo. The server runs as your user.")
         return 2
     if args.cmd == "api-key":
-        return api_key_cmd.run(host, args.path, args.force)
+        return api_key_cmd.run(host, repo, args.path, args.force)
     if args.cmd == "models":
         return models_cmd(host, as_json=args.json)
     if args.cmd == "doctor":

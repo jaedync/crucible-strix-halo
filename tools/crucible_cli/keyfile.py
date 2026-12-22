@@ -21,7 +21,12 @@ def default_path(host):
     """$XDG_CONFIG_HOME/crucible/api-key. A relative XDG value is not valid (XDG spec) and is ignored."""
     xdg = host.env.get("XDG_CONFIG_HOME")
     base = Path(xdg) if xdg and os.path.isabs(xdg) else Path(host.home) / ".config"
-    return base / "crucible" / "api-key"
+    return absolute(base / "crucible" / "api-key")
+
+
+def absolute(path):
+    """PATH from "/" with no "." or ".." name. make_or_check refuses links, so the text rule names the same file."""
+    return Path("/" + os.path.abspath(path).lstrip("/"))
 
 
 def client_words(s):
@@ -59,37 +64,8 @@ def is_private_bind(text):
     return is_loopback(text) or any(ip.version == net.version and ip in net for net in PRIVATE_NETWORKS)
 
 
-def ensure_key(host, path):
-    """Make the key file when it does not exist. Return True when made, False when a file or link is there already.
-
-    An existing file is never changed, also when the server would refuse it: doctor says what is wrong. The folder is
-    made with mode 0700 when it is missing. The file is made with O_EXCL and O_NOFOLLOW and mode 0600 from the start (never wider, whatever the umask).
-    """
-    path = Path(path)
-    folder = path.parent
-    try:
-        made = not folder.exists()
-        folder.mkdir(parents=True, exist_ok=True)
-        if made:
-            os.chmod(folder, 0o700)  # mkdir's mode argument is cut by the umask; the chmod is not
-    except OSError:
-        pass  # the open below fails with a clear error
-    try:
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
-    except FileExistsError:
-        return False
-    except OSError as error:
-        if error.errno == errno.ELOOP:
-            return False
-        raise
-    with os.fdopen(fd, "w") as handle:
-        os.fchmod(fd, 0o600)  # the create mode is cut by the umask and is never wider than 0600; this sets 0600 exactly
-        handle.write("crucible-" + secrets.token_urlsafe(32) + "\n")
-    return True
-
-
 _FOLDER = os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC
-FORCE_HINT = "Make a new key with: ./crucible api-key --force"
+FORCE_HINT = "Make a new one with: ./crucible api-key --force (add --path PATH for another file)"
 
 
 class KeyFileError(Exception):
@@ -179,8 +155,10 @@ def _write_key(at, name, replace):
 def make_or_check(path, force=False, private_folder=False):
     """./crucible api-key: "made", "kept" or "rotated". PATH is absolute. Raises KeyFileError.
 
-    The same rules as rust/crucible-server/src/cli/api_key_file.rs (tests/test_api_key_command.py runs both)."""
+    ./crucible setup --api-key uses it too. The same rules as rust/crucible-server/src/cli/api_key_file.rs (tests/test_api_key_command.py runs both)."""
     path = Path(path)
+    if not path.name:
+        raise KeyFileError(f"{path} is not the path of a file.")
     at = _open_folder(path.parent)
     try:
         if private_folder:
@@ -198,21 +176,22 @@ def make_or_check(path, force=False, private_folder=False):
                 raise KeyFileError(f"The API key file {path} belongs to another user.")
         if (info is None or force) and _write_key(at, path.name, force):
             return "made" if info is None else "rotated"
+        problem = _read(path, at)[1]
     except OSError as error:
         raise KeyFileError(f"Cannot write the API key file {path}: {error.strerror}.") from None
     finally:
         os.close(at)
-    problem = check_key_file(path)
     if problem is None:
         return "kept"
-    raise KeyFileError(problem if "chmod 600" in problem else f"{problem} {FORCE_HINT}")
+    raise KeyFileError(f"{problem} {FORCE_HINT}" if KEY_RULE in problem else problem)
 
 
-def _read(path):
-    """(text, problem). Same order of checks as the server: open without following links, then check the open file."""
+def _read(path, at=None):
+    """(text, problem). Same order of checks as the server: open without following links, then check the open file.
+    With AT, the open folder of PATH, a change of a parent folder cannot lead to another file."""
     shown = str(path)
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+        fd = os.open(path if at is None else Path(path).name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=at)
     except OSError as error:
         if error.errno == errno.ELOOP:
             return None, f"The API key file {shown} is a symbolic link. Use the file itself."

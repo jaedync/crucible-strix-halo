@@ -13,7 +13,8 @@ The server has no TLS code. Without TLS, a person on the network can read your p
 
 This makes the file `~/.config/crucible/api-key` (mode 0600, in a folder with mode 0700) and prints its path. The key is in that
 file only. The command prints no key, downloads nothing and does not start or stop a server. If the file exists, the command checks it
-and does not change it. `--path PATH` names another file.
+and does not change it. `--path PATH` names another file. The path must have no symbolic link (a link that only root can
+change, such as `/home`, is accepted). `./crucible setup --api-key` has the same rule.
 
 Then give the file to the server. For a server that you start by hand:
 
@@ -27,7 +28,8 @@ For `./crucible start` and the service, turn the key on in the saved settings:
 ./crucible setup --yes --api-key
 ```
 
-Setup keeps the saved model. If the server is running, run `./crucible stop` first, so that it restarts with the key.
+Setup keeps the saved model and downloads nothing new. On a new install with no saved model, this command saves the settings and the
+key only. Add `--model ALIAS` to choose a model too. If the server is running, run `./crucible stop` first, so that it restarts with the key.
 The key is not in `config.json`, in `serve.sh` or in any argument.
 
 The path must be absolute. The server stops with exit code 78 if the file is a link, is not yours, can be read by other

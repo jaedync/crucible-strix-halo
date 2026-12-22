@@ -124,6 +124,7 @@ Options:
   --dir DIR         install folder (default $HOME/crucible)
   --tag vX.Y.Z      install this release (alias: --version); overrides CRUCIBLE_TAG
   --model ALIAS     download this model and set it up (for example qwen4 or nemochonk; ./crucible models lists them)
+                    none saves the settings and downloads no model
   --setup           choose a model from a list: after the install, run ./crucible setup
   --source-build    verify the archive but skip binary installation; ./crucible setup builds it from source with the ROCm 10.2+ compiler
   --dry-run         show the plan and run the read-only machine checks; change nothing (exit 6: this machine cannot run Crucible)
@@ -563,18 +564,23 @@ check_setup_args() {
     fi
     i=$((i + 1))
   done
-  check_state_dir_yarn
 }
 
 # check_state_dir_yarn: setup refuses --state-dir with a context above PLAIN_CTX (YaRN keeps the states in memory), so
-# stop here with the same text, before the disk check and any download.
+# stop here with the same text, before the disk check and any download. Only the Flash-Next models use YaRN. With no
+# model name, a setup without --model runs Flash-Next, and a setup with --model asks for the model and checks the context.
 check_state_dir_yarn() {
-  local ctx yarn=0
+  local ctx yarn=0 flash
   [ -n "$(setup_arg --state-dir)" ] || return 0
   setup_flag --no-state-dir && return 0
   case " $YARN_LAYOUTS " in *" $(setup_arg --layout) "*) yarn=1 ;; esac
   ctx=$(setup_arg --ctx)
-  if [ -n "$ctx" ] && num_gt "$ctx" "$PLAIN_CTX"; then
+  if [ -n "$MODEL" ]; then
+    [ "$(model_field "$MODEL" 4)" != - ] && flash=1 || flash=0
+  else
+    setup_has_model && flash=0 || flash=1
+  fi
+  if [ "$flash" = 1 ] && [ -n "$ctx" ] && num_gt "$ctx" "$PLAIN_CTX"; then
     yarn=1
   fi
   [ "$yarn" = 0 ] || die 2 "$STATE_DIR_YARN_REFUSAL Nothing was downloaded."
@@ -617,22 +623,37 @@ setup_has_model() {
   fi
 }
 
+# check_flash_options NAME: setup refuses the Flash-Next options for the model NAME, so stop here before any download.
+check_flash_options() {
+  local flag=""
+  [ -z "$(setup_arg --layout)" ] || flag=--layout
+  [ "$(setup_arg --ngram16)" != yes ] || flag="--ngram16 yes"
+  [ "$(setup_arg --abliterated)" != yes ] || flag="--abliterated yes"
+  [ -z "$flag" ] || die 2 "$flag is for the Flash-Next models only ($(awk '$4 != "-" && NF { printf "%s%s", s, $1; s = ", " }' <<<"$MODEL_TABLE")), not for $1. Nothing was downloaded."
+}
+
 # plan_model: sets NEXT (ready: no model file; setup: run ./crucible setup; pull: ./crucible pull, for a release whose setup
 # has no --model) and MODEL (the alias, or empty), and puts the model words in PASS. Stops (exit 2) on a wrong combination.
 plan_model() {
-  local pack a other=""
+  local pack a other="" none=0
   NEXT=ready
   MODEL=""
   pack=$(setup_arg --pack)
   [ -n "$pack" ] && MODEL=$(awk -v p="$pack" '$4 == p { print $1; exit }' <<<"$MODEL_TABLE")
   if [ -n "$MODEL_ARG" ]; then
     a=$(printf '%s' "$MODEL_ARG" | tr '[:upper:]' '[:lower:]')
-    [ -n "$(model_field "$a" 1)" ] || die 2 "'$MODEL_ARG' is not a model name. Use one of: $(awk 'NF { printf "%s%s", s, $1; s = ", " }' <<<"$MODEL_TABLE"). Nothing was downloaded."
+    [ "$a" = none ] || [ -n "$(model_field "$a" 1)" ] || die 2 "'$MODEL_ARG' is not a model name. Use one of: $(awk 'NF { printf "%s, ", $1 }' <<<"$MODEL_TABLE")none. Nothing was downloaded."
     if [ -n "$pack" ] && [ "$MODEL" != "$a" ]; then
       die 2 "--pack $pack is the model $MODEL, not $a. Use --model only. Nothing was downloaded."
     fi
-    MODEL=$a
+    if [ "$a" = none ]; then
+      none=1
+    else
+      MODEL=$a
+    fi
+    [ "$(model_field "$a" 4)" != - ] && [ "$none" = 0 ] || check_flash_options "$a"
   fi
+  check_state_dir_yarn
   for a in "${PASS[@]}"; do
     case "$a" in
       --yes) ;;
@@ -645,7 +666,14 @@ plan_model() {
   if [ -n "$pack" ] || [ "$RUN_SETUP" = 1 ]; then
     NEXT=setup
   fi
-  if [ -n "$MODEL_ARG" ]; then
+  if [ "$none" = 1 ]; then
+    if setup_has_model; then
+      NEXT=setup
+      PASS+=("--model" none)
+    elif [ "$NEXT" = setup ] || [ -n "$other" ]; then
+      die 2 "The setup of release $TAG has no --model none. Use --model none without ${other:---setup}. Nothing was downloaded."
+    fi
+  elif [ -n "$MODEL_ARG" ]; then
     NEXT=setup
     pack=${pack:-$(model_field "$MODEL" 4)}
     if setup_has_model; then
@@ -911,7 +939,7 @@ dir_state() {
     echo fresh
     return
   fi
-  if [ -d "$DIR/.git" ] && [ -f "$DIR/crucible" ] && [ -f "$DIR/VERSION" ]; then
+  if [ -e "$DIR/.git" ] && [ -f "$DIR/crucible" ] && [ -f "$DIR/VERSION" ]; then
     local head tagc
     head=$(git -C "$DIR" rev-parse HEAD 2>/dev/null) || head=""
     tagc=$(git -C "$DIR" rev-parse "refs/tags/$TAG^{commit}" 2>/dev/null) || tagc=""

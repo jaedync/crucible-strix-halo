@@ -80,7 +80,7 @@ Add options after `bash -s --`:
 curl -fsSL https://raw.githubusercontent.com/jaedync/crucible-strix-halo/main/install.sh | bash -s -- --model qwen4
 ```
 
-- `--model ALIAS` installs Crucible, downloads that model and sets it up.
+- `--model ALIAS` installs Crucible, downloads that model and sets it up. `--model none` downloads no model.
 - `--setup` starts `./crucible setup` after the install, and setup asks for the model.
 - `--pack 3.05`, `--pack 4.05` or `--pack 4.18` does the same for a Flash-Next model.
 - `--dir FOLDER` sets the install folder. The folder must be new or empty. The installer refuses a folder that holds other files.

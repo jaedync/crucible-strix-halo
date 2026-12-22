@@ -36,6 +36,12 @@ def make_snapshot(hub, alias, partial=False):
         ref = root / "refs" / entry.revision
         ref.parent.mkdir(parents=True, exist_ok=True)
         ref.write_text(commit)
+    if entry.family == "nemochonk":
+        shards = [f"consolidated-{i:05d}-of-00004.safetensors" for i in range(1, 5)]
+        for name in ("params.json", "tekken.json", *shards[:1 if partial else 4]):
+            (snap / name).write_text("{}")
+        (snap / "consolidated.safetensors.index.json").write_text(json.dumps({"weight_map": {n: n for n in shards}}))
+        return snap
     for name in ("config.json", "tokenizer.json"):
         (snap / name).write_text("{}")
     if entry.family == "flashnext":

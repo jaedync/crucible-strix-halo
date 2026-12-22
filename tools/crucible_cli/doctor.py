@@ -275,6 +275,11 @@ def engine_ready(s, rel=None):
     return s.server.is_file() and s.plugin.is_file()
 
 
+def missing_engine(s):
+    """The file that a server of a family other than Flash-Next misses: the server first, because it loads the plugin."""
+    return f"the engine plugin {s.plugin}" if s.server.is_file() else f"the server binary {s.server}"
+
+
 def plugin_fix(s):
     return (f"The server loads the {s.family} engine from {s.plugin}. Choose one path:\n"
             "  1. Release files (recommended): install a release with install.sh. It holds the plugins of all families.\n"
@@ -1589,8 +1594,12 @@ def _key_file_check(s, add):
             f"Make the key: ./crucible api-key{path}",
             ("start",))
     else:
-        fix = f"chmod 600 {s.api_key_file}" if "chmod 600" in problem else \
-            f"Make a new key: ./crucible api-key{path} --force"
+        if "chmod 600" in problem:
+            fix = f"chmod 600 {s.api_key_file}"
+        elif os.path.islink(s.api_key_file):  # --force refuses a link
+            fix = f"Remove the link, then make the key: rm {shlex.quote(str(s.api_key_file))} && ./crucible api-key{path}"
+        else:
+            fix = f"Make a new key: ./crucible api-key{path} --force"
         add("key-file", title, "fail", problem.split(" Run:")[0], fix, ("start",))
 
 
@@ -1653,7 +1662,7 @@ def start_failures(host, s):
         fails.append(CheckResult("model", "Model", "fail", "no model is selected", NO_MODEL_FIX, ("start",)))
         return fails
     if not any(r.id == "engine" and r.status == "pass" for r in checks):
-        missing = f"the engine file {s.engine} is missing" if s.flashnext else f"the engine plugin {s.plugin} is missing"
+        missing = (f"the engine file {s.engine}" if s.flashnext else missing_engine(s)) + " is missing"
         fails.append(CheckResult("engine", "Engine is built", "fail", missing,
                                  engine_missing_fix(s) if s.flashnext else plugin_fix(s), ("start",)))
     state, detail = s.model_state()

@@ -78,9 +78,9 @@ class LoopbackTest(unittest.TestCase):
                 keyfile.is_loopback(text)
 
 
-class EnsureKeyTest(Base):
+class MakeKeyTest(Base):
     def test_item_8_it_makes_the_folder_0700_and_the_file_0600_with_a_good_key(self):
-        self.assertTrue(keyfile.ensure_key(self.host, self.path))
+        self.assertEqual(keyfile.make_or_check(self.path), "made")
         self.assertEqual(stat.S_IMODE(self.path.stat().st_mode), 0o600)
         self.assertEqual(stat.S_IMODE(self.path.parent.stat().st_mode), 0o700)
         text = self.path.read_text()
@@ -89,32 +89,34 @@ class EnsureKeyTest(Base):
 
     def test_item_8_it_never_overwrites(self):
         self.write_key()
-        self.assertFalse(keyfile.ensure_key(self.host, self.path))
+        self.assertEqual(keyfile.make_or_check(self.path), "kept")
         self.assertEqual(self.path.read_text(), CANARY + "\n")
 
     def test_it_never_overwrites_a_file_that_the_server_would_refuse(self):
         self.write_key("short\n", mode=0o644)
-        self.assertFalse(keyfile.ensure_key(self.host, self.path))
+        with self.assertRaises(keyfile.KeyFileError):
+            keyfile.make_or_check(self.path)
         self.assertEqual(self.path.read_text(), "short\n")
 
     def test_a_symlink_is_not_followed_and_not_replaced(self):
         target = self.t / "elsewhere"
         self.path.parent.mkdir(parents=True)
         self.path.symlink_to(target)
-        self.assertFalse(keyfile.ensure_key(self.host, self.path))
+        with self.assertRaises(keyfile.KeyFileError):
+            keyfile.make_or_check(self.path)
         self.assertFalse(target.exists())
         self.assertTrue(self.path.is_symlink())
 
     def test_item_8_two_keys_differ_and_come_from_secrets(self):
         other = self.t / "k2"
-        keyfile.ensure_key(self.host, self.path)
-        keyfile.ensure_key(self.host, other)
+        keyfile.make_or_check(self.path)
+        keyfile.make_or_check(other)
         self.assertNotEqual(self.path.read_text(), other.read_text())
 
     def test_item_6_it_does_not_print(self):
         out = io.StringIO()
         with patch.object(sys, "stdout", out), patch.object(sys, "stderr", out):
-            keyfile.ensure_key(self.host, self.path)
+            keyfile.make_or_check(self.path)
         self.assertEqual(out.getvalue(), "")
         self.assertEqual(self.host.lines, [])
 
@@ -123,7 +125,7 @@ class EnsureKeyTest(Base):
             old = os.umask(mask)
             try:
                 path = self.t / f"u{mask}/crucible/api-key"
-                keyfile.ensure_key(self.host, path)
+                keyfile.make_or_check(path)
             finally:
                 os.umask(old)
             self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600, oct(mask))
@@ -131,7 +133,7 @@ class EnsureKeyTest(Base):
 
     def test_item_8_the_key_comes_from_secrets(self):
         with patch.object(keyfile.secrets, "token_urlsafe", return_value="T" * 43) as made:
-            keyfile.ensure_key(self.host, self.path)
+            keyfile.make_or_check(self.path)
         made.assert_called_once_with(32)
         self.assertEqual(self.path.read_text(), "crucible-" + "T" * 43 + "\n")
 
@@ -144,7 +146,7 @@ class EnsureKeyTest(Base):
             return real(path, flags, mode, **kw)
 
         with patch.object(os, "open", spy):
-            keyfile.ensure_key(self.host, self.path)
+            keyfile.make_or_check(self.path)
         flags, mode = modes[-1]
         self.assertEqual(mode, 0o600)
         for flag in (os.O_CREAT, os.O_EXCL, os.O_NOFOLLOW):
@@ -237,7 +239,7 @@ class SettingsTest(Base):
         data = s.to_json()
         self.assertEqual(data["api_key_file"], str(keyfile.default_path(self.host)))
         self.assertIn("api_key_file", settings_mod.SAVED)
-        keyfile.ensure_key(self.host, s.api_key_file)
+        keyfile.make_or_check(s.api_key_file)
         self.assertNotRegex(json.dumps(data), KEY_TEXT.pattern)
 
     def test_a_saved_path_is_used_again_and_a_saved_bind_keeps_the_key(self):
@@ -273,7 +275,7 @@ class ServerCommandTest(Base):
 
     def test_item_6_the_key_text_is_in_no_argument_variable_or_script(self):
         s, (env, argv) = self.command(bind="0.0.0.0")
-        keyfile.ensure_key(self.host, s.api_key_file)
+        keyfile.make_or_check(s.api_key_file)
         key = s.api_key_file.read_text().strip()
         script = launch.serve_script(s, "/venv/bin/python")
         for text in (" ".join(argv), json.dumps(env), script, json.dumps(s.to_json())):
@@ -509,7 +511,7 @@ class ClientWordsTest(Base):
 
     def test_with_a_key_the_words_name_the_file_and_never_the_key(self):
         s = flash_build(self.repo, self.host, bind="0.0.0.0")
-        keyfile.ensure_key(self.host, s.api_key_file)
+        keyfile.make_or_check(s.api_key_file)
         words = keyfile.client_words(s)
         self.assertIn(str(s.api_key_file), words)
         self.assertNotRegex(words, KEY_TEXT.pattern)
@@ -584,7 +586,7 @@ class NoKeyInFilesTest(Base):
     def test_item_6_config_and_serve_script_hold_the_path_and_never_the_key(self):
         from crucible_cli import steps
         s = flash_build(self.repo, self.host, bind="0.0.0.0")
-        keyfile.ensure_key(self.host, s.api_key_file)
+        keyfile.make_or_check(s.api_key_file)
         key = s.api_key_file.read_text().strip()
         (self.repo / ".crucible").mkdir(exist_ok=True)
         (self.repo / ".crucible/config.json").write_text(json.dumps(s.to_json()))

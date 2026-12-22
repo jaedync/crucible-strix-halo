@@ -438,7 +438,7 @@ class Setup:
                 raise StepFailed(f"make failed to build build/crucible (log: {s.work / 'build.log'}). Last lines: "
                                  + res.out[-400:])
         if not s.plugin.is_file():
-            raise StepFailed(f"the engine plugin {s.plugin} is missing.\n" + doctor.plugin_fix(s))
+            raise StepFailed(f"{doctor.missing_engine(s)} is missing.\n" + doctor.plugin_fix(s))
         results[:] = [r for r in results if r.id != "engine"] + doctor.engine_results(s)
         self._block(results)
         return f"release engine {rel['tag']} (verified)" if rel else f"{s.server} and {s.plugin}"
@@ -492,8 +492,11 @@ class Setup:
         if s.state_dir is not None:
             self.box.write_text(settings_mod.state_marker_path(s.repo), settings_mod.state_marker_text(s.state_dir))
         if s.api_key_file is not None:
-            self.box.check(s.api_key_file)
-            if keyfile.ensure_key(self.host, s.api_key_file):
+            try:
+                made = keyfile.make_or_check(s.api_key_file, private_folder=s.api_key_file == keyfile.default_path(self.host))
+            except keyfile.KeyFileError as problem:
+                raise StepFailed(str(problem)) from None
+            if made == "made":
                 self.say(f"  Made the API key file {s.api_key_file}. The key is in that file only.")
             # step_check ran before the key existed: ask the key-file check again, so that a key made now does not block the start.
             results[:] = [r for r in results if r.id != "key-file"] + doctor.key_file_results(s)
@@ -569,7 +572,7 @@ class Setup:
             if not doctor.engine_ready(s):
                 if s.flashnext:
                     raise StepFailed(f"the engine binary {s.engine} is missing.\n" + doctor.engine_missing_fix(s))
-                raise StepFailed(f"the engine plugin {s.plugin} is missing.\n" + doctor.plugin_fix(s))
+                raise StepFailed(f"{doctor.missing_engine(s)} is missing.\n" + doctor.plugin_fix(s))
             causes = logcause.last_stop(s.work / "server.log")
             if causes:
                 self.say(f"  The last server stopped. From {s.work / 'server.log'}:")

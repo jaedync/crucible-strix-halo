@@ -9,7 +9,7 @@ from unittest import mock
 
 from crucible_cli_fakes import ROOT, FakePrompt, FakeRunner, NoPrompt, add_engine, hub_of, make_repo, make_snapshot, wire
 
-from crucible_cli import cli, doctor, launch, machine, measured, packs, service  # noqa: E402
+from crucible_cli import cli, doctor, launch, machine, measured, packs, service, snapshots  # noqa: E402
 from crucible_cli import settings as settings_mod  # noqa: E402
 
 GIB_KB = 1024 * 1024
@@ -49,6 +49,198 @@ class Case(unittest.TestCase):
 
     def build(self, host=None, **kw):
         return settings_mod.build(self.repo, host or self.host(), **kw)
+
+
+class SnapshotVerifyTest(Case):
+    """The file rules of check_snapshot in rust/crucible-server/src/cli/hf_hub.rs."""
+
+    def state(self, folder, words=""):
+        state, detail = snapshots.verify(folder)
+        self.assertIn(words, detail)
+        return state
+
+    def test_each_file_of_a_nemochonk_snapshot_is_needed(self):
+        snap = make_snapshot(self.t, "nemochonk")
+        self.assertEqual(self.state(snap), "ok")
+        for path in sorted(snap.iterdir()):
+            text = path.read_text()
+            for damage in (path.unlink, lambda: path.write_text("")):
+                with self.subTest(name=path.name):
+                    damage()
+                    self.assertEqual(self.state(snap, path.name), "incomplete")
+                    path.write_text(text)
+        self.assertEqual(self.state(snap), "ok")
+
+    def test_the_first_files_of_a_nemochonk_download_are_not_a_model(self):
+        for names in (("params.json",), ("params.json", "consolidated-00001-of-00004.safetensors"),
+                      ("consolidated-00001-of-00004.safetensors",), ("tekken.json",)):
+            folder = self.t / "-".join(names)
+            folder.mkdir()
+            for name in names:
+                (folder / name).write_text("{}")
+            self.assertEqual(self.state(folder), "incomplete", names)
+
+    def test_numbered_shards_need_the_index(self):
+        snap = make_snapshot(self.t, "qwen4")
+        (snap / "model.safetensors.index.json").unlink()
+        self.assertEqual(self.state(snap, "model.safetensors.index.json"), "incomplete")
+
+    def test_one_file_with_no_index_is_a_model_and_a_sidecar_is_not(self):
+        folder = self.t / "one"
+        folder.mkdir()
+        for name in ("config.json", "tokenizer.json"):
+            (folder / name).write_text("{}")
+        for name in ("mtp.safetensors", "vision_k6.safetensors", "ngram_embedding.safetensors", "engram-1.safetensors"):
+            (folder / name).write_text("x")
+        self.assertEqual(self.state(folder, "*.safetensors"), "incomplete")
+        (folder / "model.safetensors").write_text("")
+        self.assertEqual(self.state(folder, "*.safetensors"), "incomplete")
+        (folder / "model.safetensors").write_text("x")
+        self.assertEqual(self.state(folder), "ok")
+
+    def test_an_empty_file_or_a_bad_index_is_incomplete(self):
+        for alias in ("qwen4", "flash-next"):
+            verify = packs.verify if alias == "flash-next" else snapshots.verify
+            snap = make_snapshot(self.t / alias, alias)
+            self.assertEqual(verify(snap)[0], "ok")
+            index = snap / "model.safetensors.index.json"
+            good = index.read_text()
+            for text in ("", "{", "[]", "{}", '{"weight_map": {}}', '{"weight_map": []}', '{"weight_map": {"a": 1}}',
+                         '{"weight_map": {"a": "../x.safetensors"}}', '{"weight_map": {"a": "/x.safetensors"}}'):
+                with self.subTest(alias=alias, text=text):
+                    index.write_text(text)
+                    self.assertEqual(verify(snap)[0], "incomplete")
+            index.write_text(good)
+            (snap / "model-00001-of-00001.safetensors").write_text("")
+            self.assertEqual(verify(snap)[0], "incomplete")
+
+    def test_the_tokenizer_is_needed(self):
+        snap = make_snapshot(self.t, "qwen4")
+        (snap / "tokenizer.json").unlink()
+        self.assertEqual(self.state(snap, "tokenizer.json"), "incomplete")
+        for name in ("vocab.tiktoken", "tokenizer-compat/tokenizer.json"):
+            path = snap / name
+            path.parent.mkdir(exist_ok=True)
+            path.write_text("x")
+            self.assertEqual(self.state(snap, "tokenizer.json"), "incomplete", "only Qwen4 reads this file")
+            (snap / "config.json").write_text('{"model_type": "qwen4"}')
+            self.assertEqual(self.state(snap), "ok")
+            (snap / "config.json").write_text("{}")
+            path.unlink()
+
+    def test_deepseek_needs_its_engram_table(self):
+        snap = make_snapshot(self.t, "deepseek")
+        for text in ('{"model_type": "deepseek_v41"}', '{"model_type": "deepseek_v41", "text_config": {"engram_layer_ids": [1]}}'):
+            (snap / "config.json").write_text(text)
+            self.assertEqual(self.state(snap, "ngram_embedding.safetensors"), "incomplete")
+        (snap / "ngram_embedding.safetensors").write_text("x")
+        self.assertEqual(self.state(snap), "ok")
+        (snap / "ngram_embedding.safetensors").unlink()
+        (snap / "config.json").write_text('{"model_type": "deepseek_v41", "engram_layer_ids": []}')
+        self.assertEqual(self.state(snap), "ok")
+        (snap / "config.json").write_text('{"model_type": "deepseek_v41", "engram_layer_ids": [1]}')
+        shard = "model-00001-of-00001.safetensors"
+        index = {"weight_map": {"layers.1.engram.embed.weight": shard}}
+        (snap / "model.safetensors.index.json").write_text(json.dumps(index))
+        self.assertEqual(self.state(snap, "layers.1.engram.embed.scale"), "incomplete")
+        index["weight_map"]["layers.1.engram.embed.scale"] = shard
+        (snap / "model.safetensors.index.json").write_text(json.dumps(index))
+        self.assertEqual(self.state(snap), "ok")
+
+    def test_setup_downloads_the_rest_of_a_partial_snapshot(self):
+        add_engine(self.repo, *FAMILIES)
+        host = self.host()
+        make_snapshot(hub_of({"HOME": str(self.t / "home")}), "nemochonk", partial=True)
+        self.assertEqual(self.main(host, "setup", "--yes", "--model", "nemochonk"), 0, "\n".join(host.lines))
+        self.assertEqual([p[0] for p in host.runner.pulls], ["nemochonk"])
+
+
+class SetupKeyTest(Case):
+    """setup --api-key makes the key file with the rules of ./crucible api-key."""
+
+    def setUp(self):
+        super().setUp()
+        self.key = self.t / "home/.config/crucible/api-key"
+
+    def none(self, *args):
+        host = self.host()
+        return self.main(host, "setup", "--yes", "--model", "none", "--api-key", *args), "\n".join(host.lines)
+
+    def test_a_link_in_the_folder_path_is_refused(self):
+        (self.t / "evil").mkdir(mode=0o755)
+        self.key.parent.parent.mkdir(parents=True)
+        self.key.parent.symlink_to(self.t / "evil")
+        code, out = self.none()
+        self.assertEqual(code, 1, out)
+        self.assertIn("symbolic link", out)
+        self.assertEqual(list((self.t / "evil").iterdir()), [])
+        self.assertFalse((self.repo / ".crucible/config.json").exists())
+
+    def test_the_default_folder_gets_mode_0700(self):
+        self.key.parent.mkdir(parents=True)
+        self.key.parent.chmod(0o755)
+        code, out = self.none()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.key.parent.stat().st_mode & 0o7777, 0o700)
+
+    def test_a_bad_key_file_fails_the_setup_and_stays(self):
+        self.key.parent.mkdir(parents=True)
+        for text, mode, words in (("short\n", 0o600, "valid key"), ("a" * 40 + "\n", 0o644, "chmod 600"), (None, 0, "symbolic link")):
+            with self.subTest(words=words):
+                self.key.unlink(missing_ok=True)
+                if text is None:
+                    self.key.symlink_to(self.t / "nothing")
+                else:
+                    self.key.write_text(text)
+                    self.key.chmod(mode)
+                code, out = self.none()
+                self.assertEqual(code, 1, out)
+                self.assertIn(words, out)
+                self.assertFalse((self.repo / ".crucible/config.json").exists())
+                self.assertEqual(self.key.is_symlink() or self.key.read_text() == text, True)
+
+    def test_service_install_names_a_bad_key_file_with_no_traceback(self):
+        add_engine(self.repo, *FAMILIES)
+        self.assertEqual(self.main(self.host(), "setup", "--yes", "--model", "qwen4", "--api-key"), 0)
+        self.key.chmod(0o644)
+        host = self.host()
+        with mock.patch.object(service, "manager_ok", return_value=True):
+            self.assertEqual(service.install(host, self.build(host)), 2)
+        self.assertEqual([c for c in host.runner.calls if "enable" in c], [])
+        self.assertIn("chmod 600", "\n".join(host.lines))
+
+    def test_api_key_on_a_fresh_install_downloads_no_model(self):
+        add_engine(self.repo, *FAMILIES)
+        for name, kb in HOSTS.items():
+            host = self.host(kb)
+            self.assertEqual(self.main(host, "setup", "--yes", "--api-key"), 0, "\n".join(host.lines))
+            self.assertEqual((host.runner.pulls, host.runner.spawned, self.config()["model"]), ([], [], "none"), name)
+            self.assertIn("--model ALIAS", "\n".join(host.lines))
+            (self.repo / ".crucible/config.json").unlink()
+        host = self.host()
+        self.assertEqual(self.main(host, "setup", "--yes", "--api-key", "--model", "qwen4"), 0, "\n".join(host.lines))
+        self.assertEqual([p[0] for p in host.runner.pulls], ["qwen4"])
+
+    def test_the_doctor_fix_for_a_link_works(self):
+        self.key.parent.mkdir(parents=True)
+        self.key.symlink_to(self.t / "nothing")
+        host = self.host()
+        check = {r.id: r for r in doctor.run_checks(host, self.build(host, model="qwen4", api_key=True))}["key-file"]
+        self.assertEqual(check.status, "fail")
+        self.assertIn(f"rm {self.key}", check.fix)
+        self.assertNotIn("--force", check.fix)
+
+    def test_a_missing_server_file_is_named(self):
+        add_engine(self.repo, *FAMILIES)
+        host = self.host()
+        s = self.build(host, model="qwen4")
+        s.server.unlink()
+        detail = {f.id: f.detail for f in doctor.start_failures(host, s)}["engine"]
+        self.assertIn(f"{s.server} is missing", detail)
+        self.assertNotIn(".so", detail)
+        s.server.write_text("x")
+        s.plugin.unlink()
+        self.assertIn(f"{s.plugin} is missing", {f.id: f.detail for f in doctor.start_failures(host, s)}["engine"])
 
 
 class CatalogTierTest(Case):

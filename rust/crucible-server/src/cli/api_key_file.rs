@@ -2,7 +2,7 @@
 //!
 //! tools/crucible_cli/api_key_cmd.py is the same command for a checkout with no binary: the same rules and the same
 //! text (tests/test_api_key_command.py runs both). The key text never goes to stdout, stderr or an error.
-use super::api_key::{read_key, strerror};
+use super::api_key::{read_key_at, strerror};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use ring::rand::{SecureRandom, SystemRandom};
@@ -21,7 +21,6 @@ A valid file stays as it is. The command prints the path and never the key.\n\
 options:\n  \
 --path PATH  the key file (default: $XDG_CONFIG_HOME/crucible/api-key or ~/.config/crucible/api-key)\n  \
 --force      replace the key in an existing file with a new one";
-const FORCE_HINT: &str = "Make a new key with: ./crucible api-key --force";
 const DIR_FLAGS: libc::c_int = libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC;
 
 /// What the command did with the file.
@@ -32,11 +31,11 @@ pub enum Outcome {
     Rotated,
 }
 
-/// The default key file. A relative XDG_CONFIG_HOME is not valid (XDG spec) and is ignored.
+/// The default key file, with no "." or ".." name. A relative XDG_CONFIG_HOME is not valid (XDG spec) and is ignored.
 pub fn default_path(xdg: Option<&OsStr>, home: Option<&OsStr>) -> Option<PathBuf> {
     let absolute = |v: Option<&OsStr>| v.map(PathBuf::from).filter(|p| p.is_absolute());
     let base = absolute(xdg).or_else(|| absolute(home).map(|h| h.join(".config")))?;
-    Some(base.join("crucible/api-key"))
+    Some(plain(&base.join("crucible/api-key")))
 }
 
 fn errno() -> i32 {
@@ -73,7 +72,7 @@ fn is_system_link(dir: &OwnedFd, link: &libc::stat) -> bool {
     link.st_uid == 0 && stat_at(dir, &dot).is_ok_and(|d| d.st_uid == 0 && d.st_mode & 0o022 == 0)
 }
 
-/// Open FOLDER one name at a time from "/", and make each missing name with mode 0700. A link is refused, so no other
+/// Open FOLDER (absolute, with no ".." name) one name at a time from "/", and make each missing name with mode 0700. A link is refused, so no other
 /// folder can take the place of a parent between the check and the write.
 fn open_folder(folder: &Path) -> Result<OwnedFd, String> {
     let root = c"/";
@@ -86,7 +85,11 @@ fn open_folder(folder: &Path) -> Result<OwnedFd, String> {
     let mut at = unsafe { OwnedFd::from_raw_fd(fd) };
     let mut shown = PathBuf::from("/");
     for part in folder.components() {
-        let Component::Normal(name) = part else { continue };
+        let name = match part {
+            Component::Normal(name) => name,
+            Component::RootDir | Component::CurDir => continue,
+            _ => return Err(format!("The folder {} has a \"..\" name. Use a path without it.", folder.display())),
+        };
         shown.push(name);
         let name = c_name(name)?;
         let nofollow = DIR_FLAGS | libc::O_NOFOLLOW;
@@ -127,7 +130,7 @@ fn tighten_folder(dir: &OwnedFd, folder: &Path, uid: u32) -> Result<(), String> 
         return Err(format!("The folder {} belongs to another user.", folder.display()));
     }
     // SAFETY: dir is open and dot is a valid C string.
-    if info.st_mode & 0o777 != 0o700 && unsafe { libc::fchmodat(dir.as_raw_fd(), dot.as_ptr(), 0o700, 0) } != 0 {
+    if info.st_mode & 0o7777 != 0o700 && unsafe { libc::fchmodat(dir.as_raw_fd(), dot.as_ptr(), 0o700, 0) } != 0 {
         return Err(format!("Cannot set mode 0700 on {}: {}.", folder.display(), strerror(errno())));
     }
     Ok(())
@@ -209,13 +212,8 @@ pub fn ensure(path: &Path, force: bool, private_folder: bool, uid: u32) -> Resul
     if (there.is_none() || force) && write_key(&dir, &name, path, force)? {
         return Ok(if there.is_some() { Outcome::Rotated } else { Outcome::Made });
     }
-    read_key(path, uid).map(|_| Outcome::Kept).map_err(|problem| {
-        if problem.contains("api-key --force") || problem.contains("chmod 600") {
-            problem
-        } else {
-            format!("{problem} {FORCE_HINT}")
-        }
-    })
+    // KEY_RULE in the message names --force. The other problems have their own fix.
+    read_key_at(dir.as_raw_fd(), file, path, uid).map(|_| Outcome::Kept)
 }
 
 fn shell_word(text: &str) -> String {
@@ -243,15 +241,10 @@ fn report(path: &Path, outcome: Outcome, is_default: bool) -> String {
     out
 }
 
-/// PATH as an absolute path with no "." or ".." name. open_folder refuses links, so the text rule is safe.
-fn absolute(path: &Path) -> Result<PathBuf, String> {
-    let cwd = if path.is_absolute() {
-        PathBuf::new()
-    } else {
-        std::env::current_dir().map_err(|e| format!("Cannot read the current folder: {e}."))?
-    };
+/// The absolute PATH with no "." or ".." name. open_folder refuses links, so the text rule names the same file.
+fn plain(path: &Path) -> PathBuf {
     let mut out = PathBuf::from("/");
-    for part in cwd.join(path).components() {
+    for part in path.components() {
         match part {
             Component::Normal(name) => out.push(name),
             Component::ParentDir => {
@@ -260,7 +253,16 @@ fn absolute(path: &Path) -> Result<PathBuf, String> {
             _ => {}
         }
     }
-    Ok(out)
+    out
+}
+
+fn absolute(path: &Path) -> Result<PathBuf, String> {
+    let cwd = if path.is_absolute() {
+        PathBuf::new()
+    } else {
+        std::env::current_dir().map_err(|e| format!("Cannot read the current folder: {e}."))?
+    };
+    Ok(plain(&cwd.join(path)))
 }
 
 /// Entrypoint for `crucible api-key [--path PATH] [--force]`.
@@ -317,6 +319,7 @@ pub fn run_api_key(args: &[String]) -> i32 {
 
 #[cfg(test)]
 mod tests {
+    use super::super::api_key::read_key;
     use super::*;
     use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
 
@@ -342,6 +345,11 @@ mod tests {
         assert_eq!(default_path(None, home).unwrap(), Path::new("/h/u/.config/crucible/api-key"));
         assert_eq!(default_path(Some(OsStr::new("rel")), home).unwrap(), Path::new("/h/u/.config/crucible/api-key"));
         assert_eq!(default_path(Some(OsStr::new("/x")), home).unwrap(), Path::new("/x/crucible/api-key"));
+        assert_eq!(default_path(Some(OsStr::new("/x/b/..")), home).unwrap(), Path::new("/x/crucible/api-key"));
+        assert_eq!(
+            default_path(None, Some(OsStr::new("/h/./b/.."))).unwrap(),
+            Path::new("/h/.config/crucible/api-key")
+        );
         assert_eq!(default_path(None, None), None);
     }
 
@@ -397,6 +405,30 @@ mod tests {
         }
         assert_eq!(std::fs::read(&target).unwrap(), b"mine\n");
         assert!(!d.join("real/new-key").exists() && !d.join("real/sub/new-key").exists());
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn a_dot_dot_name_is_an_error_and_makes_nothing() {
+        let d = folder("dotdot");
+        std::fs::create_dir(d.join("b")).unwrap();
+        let e = ensure(&d.join("b/../c/api-key"), false, false, uid()).unwrap_err();
+        assert!(e.contains("\"..\""), "{e}");
+        assert_eq!(std::fs::read_dir(d.join("b")).unwrap().count(), 0);
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn the_check_reads_the_folder_that_the_walk_opened() {
+        let d = folder("swap");
+        let path = d.join("keys/api-key");
+        assert_eq!(ensure(&path, false, false, uid()), Ok(Outcome::Made));
+        let dir = open_folder(path.parent().unwrap()).unwrap();
+        std::fs::rename(d.join("keys"), d.join("moved")).unwrap();
+        std::fs::create_dir(d.join("keys")).unwrap();
+        std::fs::write(&path, "short\n").unwrap();
+        assert!(read_key(&path, uid()).is_err());
+        assert!(read_key_at(dir.as_raw_fd(), OsStr::new("api-key"), &path, uid()).is_ok());
         std::fs::remove_dir_all(d).unwrap();
     }
 

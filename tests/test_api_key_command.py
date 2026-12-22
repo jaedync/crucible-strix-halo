@@ -10,6 +10,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from crucible_cli_fakes import ROOT, make_repo, wire
 
@@ -32,7 +33,12 @@ def rust_binary():
 
 
 class Contract:
-    """The same cases for each program. run(args, env, cwd) gives (exit code, all output)."""
+    """The same cases for each program. run_it(*args, env) gives (exit code, all output) and sets self.stdout. A None in env
+    removes the variable."""
+
+    def environment(self, env):
+        values = {"HOME": str(self.home), "PATH": os.environ["PATH"], **(env or {})}
+        return {k: v for k, v in values.items() if v is not None}
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -148,6 +154,54 @@ class Contract:
         self.assertEqual(self.run_it("--path", str(self.t / "shared/k"))[0], 0)
         self.assertEqual(self.mode(self.t / "shared"), 0o755)
 
+    def test_a_dot_dot_in_the_config_folder_or_the_home_names_the_real_folder(self):
+        for name, var, below in (("x", "XDG_CONFIG_HOME", "crucible/api-key"), ("h", "HOME", ".config/crucible/api-key")):
+            (self.t / name / "b").mkdir(parents=True)
+            env = {var: str(self.t / name / "b/..")}
+            want = self.t / name / below
+            for words in ("Made the API key file", "did not change"):
+                with self.subTest(var=var, words=words):
+                    code, out = self.run_it(env=env)
+                    self.assertEqual(code, 0, out)
+                    self.assertIn(words, out)
+                    self.assertIn(f" {want} ", out)
+                    self.assertNotIn("..", out)
+                    self.good(want, out)
+            self.assertEqual(list((self.t / name / "b").iterdir()), [])
+
+    def test_without_a_home_folder_the_default_is_an_error(self):
+        for home in (None, "", "relhome"):
+            with self.subTest(home=home):
+                code, out = self.run_it(env={"HOME": home})
+                self.assertEqual((code, out.strip()), (1, "crucible api-key: HOME is not set. Use --path PATH."))
+                code, out = self.run_it("--path", str(self.t / f"k{home}"), env={"HOME": home})
+                self.assertEqual(code, 0, out)
+        self.assertFalse((self.t / "relhome").exists())
+
+    def test_the_root_folder_is_not_a_file(self):
+        for path in ("/.", "/..", "/a/.."):
+            with self.subTest(path=path):
+                code, out = self.run_it("--path", path)
+                self.assertEqual((code, out.strip()), (1, "crucible api-key: / is not the path of a file."))
+
+    def test_errors_go_to_stderr(self):
+        bad = self.t / "bad"
+        bad.write_text("short\n")
+        bad.chmod(0o600)
+        for args in (("--path", str(bad)), ("--path", ""), ("--path", str(self.t))):
+            with self.subTest(args=args):
+                code, out = self.run_it(*args)
+                self.assertNotEqual(code, 0)
+                self.assertIn("crucible api-key: ", out)
+                self.assertEqual(self.stdout, "")
+
+    def test_the_default_folder_loses_the_setgid_bit(self):
+        self.default.parent.mkdir(parents=True)
+        for mode in (0o2700, 0o2755, 0o1700):
+            self.default.parent.chmod(mode)
+            self.assertEqual(self.run_it()[0], 0)
+            self.assertEqual(self.mode(self.default.parent), 0o700, oct(mode))
+
     def test_bad_options_exit_2(self):
         for args in (("--path",), ("--path", ""), ("--path", f"{self.t}/"), ("--nope",), ("extra",)):
             with self.subTest(args=args):
@@ -159,7 +213,9 @@ class PythonCommandTest(Contract, unittest.TestCase):
     def run_it(self, *args, env=None):
         import contextlib
         import io
-        host = wire(self.t, env=env)
+        host = wire(self.t)
+        host.env = self.environment(env)
+        host.home = Path(host.env["HOME"]) if host.env.get("HOME") else self.home
         err, cwd = io.StringIO(), os.getcwd()
         os.chdir(self.t)
         try:
@@ -170,7 +226,8 @@ class PythonCommandTest(Contract, unittest.TestCase):
         finally:
             os.chdir(cwd)
         self.assertEqual((host.runner.calls, host.http.gets), ([], []), "api-key starts no program and no request")
-        return code, "\n".join(host.lines) + err.getvalue()
+        self.stdout = "\n".join(host.lines)
+        return code, self.stdout + err.getvalue()
 
     def test_it_makes_nothing_in_the_checkout(self):
         repo = make_repo(self.t)
@@ -184,13 +241,47 @@ class PythonCommandTest(Contract, unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         self.good(self.default, done.stdout + done.stderr)
 
+    def test_a_valid_key_is_read_through_the_open_folder(self):
+        """The folder changes its name between the walk and the check: the check reads the folder that the walk opened."""
+        folder = self.t / "keys"
+        self.assertEqual(self.run_it("--path", str(folder / "k"))[0], 0)
+        walk = keyfile._open_folder
+
+        def swap(path):
+            at = walk(path)
+            folder.rename(self.t / "moved")
+            folder.mkdir()
+            (folder / "k").write_text("short\n")
+            return at
+
+        with mock.patch.object(keyfile, "_open_folder", swap):
+            self.assertEqual(keyfile.make_or_check(folder / "k"), "kept")
+
 
 @unittest.skipUnless(rust_binary(), "no crucible binary is built here")
 class RustCommandTest(Contract, unittest.TestCase):
     def run_it(self, *args, env=None):
         done = subprocess.run([str(rust_binary()), "api-key", *args], capture_output=True, text=True, timeout=60, cwd=self.t,
-                              env={"HOME": str(self.home), "PATH": os.environ["PATH"], **(env or {})})
+                              env=self.environment(env))
+        self.stdout = done.stdout
         return done.returncode, done.stdout + done.stderr
+
+    def test_both_programs_print_the_same_errors(self):
+        (self.t / "short").write_text("short\n")
+        (self.t / "long").write_text("a" * 2000)
+        (self.t / "open").write_text("a" * 40)
+        (self.t / "link").symlink_to(self.t / "short")
+        (self.t / "folder").mkdir()
+        for name in ("short", "long"):
+            (self.t / name).chmod(0o600)
+        (self.t / "open").chmod(0o644)
+        for name in ("short", "long", "open", "link", "folder", "short/k", "link/k"):
+            with self.subTest(name=name):
+                both = []
+                for runner in (PythonCommandTest.run_it, type(self).run_it):
+                    code, out = runner(self, "--path", str(self.t / name))
+                    both.append((code, re.sub(r"\S*/crucible api-key", "./crucible api-key", out).strip()))
+                self.assertEqual(both[0], both[1])
 
     def test_both_programs_print_the_same_text(self):
         for args in ((), (), ("--force",)):
