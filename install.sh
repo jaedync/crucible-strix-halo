@@ -30,7 +30,7 @@
 #   it does not protect against a person who can push to main.
 # An empty pin gives a WARN line; a pin that is present and does not match stops the install (exit 4).
 PIN_TAG="v0.52.0"
-PIN_SUMS_SHA256=""
+PIN_SUMS_SHA256="143cf154e74356337f45ee30337c6d187afeb97a95be705f3452088a266a48f5"
 REPO_URL_DEFAULT="https://github.com/jaedync/crucible-strix-halo.git"
 RELEASE_BASE_DEFAULT="https://github.com/jaedync/crucible-strix-halo/releases/download"
 GPU_ARCH_NAME="gfx1151"
