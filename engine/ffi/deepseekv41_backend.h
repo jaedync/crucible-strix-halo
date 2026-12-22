@@ -2341,10 +2341,7 @@ class DeepseekV41HostServe final : public ServeBackend {
         }
         const std::string reply = session_ ? session_->KvPoolReleaseJson(target_segments) : std::string{};
         Emit(R"({"event":"kv_pool_release","data":)" + (reply.empty() ? std::string(kKvPoolReleaseUnsupportedJson) : reply) + "}");
-        emit_end(op);
-        return std::nullopt;
-      }
-      if (op == "set_engram_token_map") {
+      } else if (op == "set_engram_token_map") {
         if (!has_token_map_ids) {
           throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "deepseekv41 serve: set_engram_token_map requires ids");
         }

@@ -641,8 +641,9 @@ impl<'s> Handler<'s> {
             }
         };
         let released = self.service.backend.kv_pool_release(target)?;
-        let supported = released.is_some();
         let mut reply = released.unwrap_or_default();
+        // An engine without a pool answers too.
+        let supported = matches!(reply.get("supported"), Some(Value::Bool(true)));
         reply.insert("object".into(), Value::str("crucible.kv_pool.release"));
         reply.insert("schema_version".into(), Value::Int(1));
         reply.insert("supported".into(), Value::Bool(supported));

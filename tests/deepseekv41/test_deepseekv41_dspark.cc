@@ -794,6 +794,55 @@ static void RunLogprobsAndConstraintCase(const std::string& ckpt_dir) {
   }
 }
 
+// #297: the kv_pool_release op of the serve loop.
+static void RunKvPoolReleaseOpCase(const std::string& ckpt_dir) {
+  using namespace crucible::ffi;
+  struct Session final : SessionBackend {
+    bool poisoned = false;
+    SessionInfo Info() const override { return {1, 64, 32}; }
+    bool Poisoned() const override { return poisoned; }
+    Events Open(uint64_t, const OpenRequest&) override { return {}; }
+    Events Prefill(uint64_t, const std::vector<uint64_t>&, int, const PartCallback&) override { return {}; }
+    Events Step(const std::vector<uint64_t>&) override { return {}; }
+    Events VerifyStep(const std::vector<uint64_t>&) override { return {}; }
+    Events SpecStep(uint64_t) override { return {}; }
+    void Settle() override {}
+    void Close(uint64_t) override {}
+    std::string KvPoolReleaseJson(uint32_t target) override {
+      if (target == 256) poisoned = true;
+      return poisoned ? std::string{} : R"({"target_segments":)" + std::to_string(target) + "}";
+    }
+  };
+  struct Engine final : EngineBackend {
+    EngineInfo Info() const override { return {256, 64, 32, 1, 2, 64}; }
+    std::unique_ptr<SessionBackend> CreateSession(const SessionConfig&) override { return std::make_unique<Session>(); }
+    void CopyLogits(int, int, float*) override {}
+    int LogitRows() const override { return 0; }
+  };
+  ServeConfig sv;
+  sv.checkpoint = ckpt_dir;
+  sv.args = {"--ctx", "64", "--streams", "1", "--prefill", "32"};
+  std::vector<std::string> lines;
+  deepseekv41::DeepseekV41HostServe serve(
+      sv, [&](std::string_view line) { lines.emplace_back(line); },
+      [](const LoadConfig&, bool) { return std::make_unique<Engine>(); });
+  lines.clear();
+  CHECK(!serve.Command(R"({"op":"kv_pool_release","target_segments":2})"));
+  CHECK(lines.size() == 2 && lines[0] == R"({"event":"kv_pool_release","data":{"target_segments":2}})");
+  CHECK(lines[1].find(R"("event":"batch_end","op":"kv_pool_release")") != std::string::npos);
+  for (const char* bad : {R"({"op":"kv_pool_release"})", R"({"op":"kv_pool_release","target_segments":257})",
+                          R"({"op":"kv_pool_release","target_segments":2,"request_id":1})"}) {
+    lines.clear();
+    CHECK(!serve.Command(bad));
+    CHECK(lines.size() == 2 && lines[0].find(R"("event":"error")") != std::string::npos);
+  }
+  // A release on a poisoned session ends the loop.
+  lines.clear();
+  CHECK(serve.Command(R"({"op":"kv_pool_release","target_segments":256})") == 1);
+  CHECK(lines.size() == 2 && lines[0].find(R"("supported":false)") != std::string::npos);
+  CHECK(serve.Finish() == 1);
+}
+
 int main() {
   const fs::path base = fs::temp_directory_path() / ("crucible_dsv41_dspark_" + std::to_string(::getpid()));
   fs::remove_all(base);
@@ -810,6 +859,7 @@ int main() {
     RunThinkMoeRouteCase((base / "dense").string());
     RunMultiTokenToolCase((base / "dense").string());
     RunLogprobsAndConstraintCase((base / "dense").string());
+    RunKvPoolReleaseOpCase((base / "dense").string());
   }
 
   // Test 2: EXL3 mul1 checkpoint (K=1.5/2/4/5/6 + wo_a.slice.{0,1}) with DSpark + Engram.

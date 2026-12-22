@@ -126,7 +126,7 @@ Settings ParseArgs(const ServeConfig& config) {
   return settings;
 }
 
-std::string NemoReady(const EngineInfo& info, const SessionInfo& session) {
+std::string NemoReady(const EngineInfo& info, const SessionInfo& session, bool paged) {
   const auto context = std::to_string(info.context);
   auto contexts = context;
   for (int i = 1; i < session.slots; ++i) contexts += "," + context;
@@ -138,7 +138,8 @@ std::string NemoReady(const EngineInfo& info, const SessionInfo& session) {
                      R"(,"layers":)" + std::to_string(info.layers);
   return R"({"event":"ready","protocol":"batch-v1","family":"nemochonk",)" + model +
          R"(,"context":)" + context + R"(,"streams":)" + std::to_string(session.slots) + R"(,"slot_contexts":[)" + contexts +
-         R"(],"prefill_rows":)" + rows + R"(,"ping":true,"kv_pool":true,"kv_pool_release":true,"cache_tail":false,"has_vision":)" +
+         R"(],"prefill_rows":)" + rows + R"(,"ping":true,"kv_pool":true,)" + (paged ? R"("kv_pool_release":true,)" : "") +
+         R"("cache_tail":false,"has_vision":)" +
          (info.has_vision ? "true," : "false,") +
          (info.ablate_request ? R"("ablate_request":1,)" : "") +
          R"("output_sampling":1,"tool_sampling":1,"tool_sampling_multi":1,"tool_match_len":1,)"
@@ -459,7 +460,7 @@ class NemoServe final : public ServeBackend {
         full_rows < si.pass_rows || full_rows > nemochonk::kPromptRows || full_rows % kGrid != 0)
       throw Failure(CRUCIBLE_E_ENGINE, "invalid NemoChonk slot layout");
     layout_ = si;
-    sink_(NemoReady(info_, si));
+    sink_(NemoReady(info_, si, !session_->KvPoolStatusJson().empty()));
   }
 
   std::optional<int> Command(std::string_view line) override {

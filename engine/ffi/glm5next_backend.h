@@ -1605,8 +1605,6 @@ class Glm5NextHostServe final : public ServeBackend {
       if (op == "kv_pool_release") {
         const std::string reply = session_ ? session_->KvPoolReleaseJson(cmd.target_segments) : std::string{};
         Emit(R"({"event":"kv_pool_release","data":)" + (reply.empty() ? std::string(kKvPoolReleaseUnsupportedJson) : reply) + "}");
-        Emit(FormatGlm5NextBatchEndJson(op, std::nullopt, SteadyNowSeconds() - start_s));
-        return std::nullopt;
       }
       if (op == "shutdown") {
         finished_ = true;

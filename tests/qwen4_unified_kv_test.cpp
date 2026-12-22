@@ -2008,6 +2008,83 @@ void TestReleaseSegments() {
   std::printf("PASS TestReleaseSegments\n");
 }
 
+// #297: a tail segment that already waits for disk writes counts as the one released segment.
+void TestReleaseFinalizesPendingSpillOnce() {
+  namespace fs = std::filesystem;
+  constexpr size_t kPageBytes = 64 * 128;
+  const fs::path dir = fs::temp_directory_path() / ("qwen4_kv_release_" + std::to_string(::getpid()));
+  fs::remove_all(dir);
+  fs::create_directories(dir);
+  ::chmod(dir.c_str(), 0700);
+  {
+    MockQsaKvSlab slab(kPageBytes, 256, 2);
+    QsaKvPoolOptions opts;
+    opts.max_slots = 2;
+    opts.pages_per_segment = 2;
+    opts.min_segments = 1;
+    opts.max_segments = 3;
+    opts.page_payload_bytes = kPageBytes;
+    opts.page_budget_bytes = kPageBytes;
+    opts.recurrent_checkpoint_bytes = 256;
+    opts.state_dir = dir.string();
+    opts.state_disk_gib = 1;
+    opts.state_disk_write_gib_per_day = 10;
+    opts.runtime_identity_key = "qwen4_release_test";
+    QsaUnifiedKvController ctrl(slab, opts);
+    ctrl.SetNvmeTempOverrideForTest(45.0);
+    ctrl.SetHostPressureOverrideForTest(nemochonk::HostPressureSample{64ULL << 30, 0.0, true});
+    CHECK(ctrl.OpenRequest(1, 0, 1, kLocalTenant, MakeTokens(1, 384), {}, "auto").ok);
+    ctrl.CanonicalizeCompleted(0, 384);
+    ctrl.ReleaseSlot(0, 384, /*keep_in_cache=*/true);
+    CHECK(ctrl.Pool().AllocatedSegments() == 3);
+    ctrl.ShrinkTailSegmentNow(/*allow_spill_cold=*/true);
+    CHECK(ctrl.Pool().HasRetiringSegment());
+    ctrl.SpillStore()->Flush();  // The writes are complete, but the controller did not collect them.
+    const auto json = ctrl.ReleaseSegmentsJson(2);
+    CHECK(ctrl.Pool().AllocatedSegments() == 2);
+    CHECK(json.find(R"("allocated_segments":2,"min_segments":1,"released_segments":1)") != std::string::npos);
+    ctrl.Pool().CheckInvariants();
+  }
+  fs::remove_all(dir);
+  std::printf("PASS TestReleaseFinalizesPendingSpillOnce\n");
+}
+
+// #297: a device failure during the relocation leaves the page tables uncertain.
+void TestReleaseFailurePoisonsSession() {
+  struct PooledMockEngine : MockEngine {
+    void RestorePagedPrefixState(int, std::span<const int>) {}
+  };
+  constexpr size_t kPageBytes = 64 * 128;
+  MockQsaKvSlab slab(kPageBytes, 256, 2);
+  QsaKvPoolOptions opts;
+  opts.max_slots = 2;
+  opts.pages_per_segment = 2;
+  opts.min_segments = 1;
+  opts.max_segments = 2;
+  opts.page_payload_bytes = kPageBytes;
+  opts.recurrent_checkpoint_bytes = 256;
+  QsaUnifiedKvController ctrl(slab, opts);
+  ctrl.SetHostPressureOverrideForTest(nemochonk::HostPressureSample{64ULL << 30, 0.0, true});
+  PooledMockEngine engine;
+  engine.context = 512;
+  engine.prefill_rows = 64;
+  BatchSession<PooledMockEngine> session(engine, 2);
+  session.SetUnifiedKvPool(&ctrl);
+  CHECK(ctrl.OpenRequest(1, 0, 1, kLocalTenant, MakeTokens(1, 128), {}, "auto").ok);
+  CHECK(ctrl.OpenRequest(2, 1, 2, kLocalTenant, MakeTokens(500, 128), {}, "auto").ok);
+  ctrl.ReleaseSlot(0, 128, /*keep_in_cache=*/false);
+  CHECK(ctrl.Pool().AllocatedSegments() == 2);
+  slab.fail_next_bind_ = true;
+  bool threw = false;
+  try {
+    (void)session.KvPoolReleaseJson(0);
+  } catch (const std::runtime_error&) {
+    threw = true;
+  }
+  CHECK(threw && session.Poisoned());
+  std::printf("PASS TestReleaseFailurePoisonsSession\n");
+}
+
 void TestBackoffSuppressesLowWaterProbesWithZeroColdPages() {
   constexpr size_t kPageBytes = 64 * 128;
   constexpr size_t kGdnBytes = 256;
@@ -2607,6 +2684,8 @@ int main() {
   CheckIdleContraction(0.0, true);
   TestIdleTimerResetsAboveShrinkCap();
   TestReleaseSegments();
+  TestReleaseFinalizesPendingSpillOnce();
+  TestReleaseFailurePoisonsSession();
   TestSsdReloadExpandsBeforeEvicting();
   TestBackoffSuppressesLowWaterProbesWithZeroColdPages();
   TestPagedPrefillCutAndNearEndReuse();

@@ -884,7 +884,10 @@ class Glm5NextPagedKvManager {
   }
 
   bool ShrinkTailSegmentNow(bool allow_spill_cold, ShrinkReason reason = ShrinkReason::Manual) {
+    // The drain can free a segment that waited for disk writes. That is the one segment of this call.
+    const uint32_t before = kv_pool_->AllocatedSegments();
     DrainSpillCompletions();
+    if (kv_pool_->AllocatedSegments() < before) return true;
     if (kv_pool_->HasRetiringSegment()) return TryFinalizeRetiringSegment();
     if (!kv_pool_->CanShrinkTailSegment()) return false;
     const PoolClock clk = NowClock();

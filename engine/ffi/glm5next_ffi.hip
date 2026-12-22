@@ -666,7 +666,12 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
 
   std::string KvPoolReleaseJson(uint32_t target_segments) override {
     if (!kv_mgr_ || poisoned_) return {};
-    return kv_mgr_->ReleaseSegmentsJson(target_segments);
+    try {
+      return kv_mgr_->ReleaseSegmentsJson(target_segments);
+    } catch (...) {
+      poisoned_ = true;
+      throw;
+    }
   }
 
   std::string KvPoolStatusJson() override {

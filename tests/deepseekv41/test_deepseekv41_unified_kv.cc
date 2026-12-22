@@ -851,6 +851,55 @@ static void TestReleaseSegments() {
   pool.CheckInvariants();
 }
 
+// #297: a tail segment that already waits for disk writes counts as the one released segment.
+static void TestReleaseFinalizesPendingSpillOnce() {
+  const auto tiny = MakeTinyConfig();
+  const fs::path dir = fs::current_path() / ("dsv41-release-" + std::to_string(::getpid()));
+  fs::remove_all(dir);
+  {
+    FakePagedStorage storage(tiny, false, 2, 1, 3, 4);
+    auto opts = Opts(2, 1, 1, 3);
+    opts.state_dir = dir.string();
+    opts.state_disk_gib = 1;
+    opts.state_disk_write_gib_per_day = 10;
+    Dsv41PagedKvManager mgr(tiny, storage, opts);
+    mgr.SetNvmeTempOverrideForTest(45.0);
+    mgr.SetHostPressureOverrideForTest(crucible::nemochonk::HostPressureSample{64ULL << 30, 0.0, true});
+    CHECK(mgr.OpenSequence(0, 1, 1, kLocalTenant, "", Seq(384, 11), kNoImages, false, "auto", false).admitted);
+    mgr.MarkWrittenTokens(1, 384);
+    mgr.CanonicalizeCompletedBlocks(0, 1, 6);
+    mgr.ReleaseSequence(0, 1, true);
+    CHECK(mgr.Pool().AllocatedSegments() == 3);
+    (void)mgr.ShrinkTailSegmentNow(/*allow_spill_cold=*/true);
+    CHECK(mgr.Pool().HasRetiringSegment());
+    mgr.SpillStore()->Flush();  // The writes are complete, but the controller did not collect them.
+    const std::string json = mgr.ReleaseSegmentsJson(2);
+    CHECK(mgr.Pool().AllocatedSegments() == 2);
+    CHECK(json.find(R"("released_segments":1)") != std::string::npos);
+    mgr.Pool().CheckInvariants();
+  }
+  fs::remove_all(dir);
+}
+
+// #297: a release drops the off-grid checkpoints of the pages that it evicts.
+static void TestReleasePrunesOffGridCheckpoints() {
+  const auto tiny = MakeTinyConfig();
+  FakePagedStorage storage(tiny, false, 2, 1, 3, 4);
+  Dsv41PagedKvManager mgr(tiny, storage, Opts(2, 1, 1, 3));
+  mgr.SetHostPressureOverrideForTest(crucible::nemochonk::HostPressureSample{64ULL << 30, 0.0, true});
+  const auto prompt = Seq(330, 11);
+  const auto r = mgr.OpenSequence(0, 1, 1, kLocalTenant, "", prompt, kNoImages, false, "auto", true);
+  CHECK(r.admitted);
+  mgr.MarkWrittenTokens(1, 330);
+  mgr.CanonicalizeCompletedBlocks(0, 1, 5);
+  CHECK(mgr.CaptureCheckpoint(0, 1, r.effective_tenant, prompt, kNoImages, Coherent(330), false));
+  mgr.ReleaseSequence(0, 1, true);
+  CHECK(mgr.OffGridCheckpointCountForTest() == 1u);
+  (void)mgr.ReleaseSegmentsJson(0);
+  CHECK(mgr.Pool().AllocatedSegments() == 1);
+  CHECK(mgr.OffGridCheckpointCountForTest() == 0u);
+}
+
 static void TestIdleShrinkHighUsageThreshold() {
   // 3 segments of 4 pages: the shrink cap and the high-usage threshold are both (3 - 1) * 4 / 2 = 4 pages.
   const auto tiny = MakeTinyConfig();
@@ -2574,6 +2623,8 @@ int main() {
   CheckIdleContraction(0.0, true);
   TestIdleShrinkHighUsageThreshold();
   TestReleaseSegments();
+  TestReleaseFinalizesPendingSpillOnce();
+  TestReleasePrunesOffGridCheckpoints();
   TestCommitNeverWritesIntoSharedPage();
   TestSessionPoolPlan();
   TestH1_RoutedThinkingDoesNotCanonicalizeDecodeBlocks();

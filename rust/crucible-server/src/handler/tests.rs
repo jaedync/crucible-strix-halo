@@ -970,7 +970,10 @@ fn kv_pool_release_requires_auth_local_host_and_a_valid_json_body() {
             self.0.lock().unwrap().push(target_segments);
             match target_segments {
                 255 => Ok(None),
-                n => Ok(Some(dict! {"target_segments" => i64::from(n), "released_segments" => 28i64})),
+                254 => Ok(Some(dict! {"supported" => false})),
+                n => Ok(Some(
+                    dict! {"supported" => true, "target_segments" => i64::from(n), "released_segments" => 28i64},
+                )),
             }
         }
     }
@@ -1038,9 +1041,12 @@ fn kv_pool_release_requires_auth_local_host_and_a_valid_json_body() {
     // The default target is the floor of the pool.
     assert_eq!(post(LOCAL, None, false, JSON, "{}").1, [0]);
 
-    let (run, _) = post(LOCAL, None, false, JSON, r#"{"target_segments":255}"#);
-    assert_eq!(run.status, [200]);
-    assert!(matches!(json(&run.writes[0]).get("supported"), Some(Value::Bool(false))));
+    // A backend without the operation, and an engine that reports no pool.
+    for body in [r#"{"target_segments":255}"#, r#"{"target_segments":254}"#] {
+        let (run, _) = post(LOCAL, None, false, JSON, body);
+        assert_eq!(run.status, [200]);
+        assert!(matches!(json(&run.writes[0]).get("supported"), Some(Value::Bool(false))), "{body}");
+    }
 
     for (host, auth, keyed, content_type, body, status) in [
         (LOCAL, None, true, JSON, "{}", 401),

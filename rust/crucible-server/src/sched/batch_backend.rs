@@ -947,17 +947,8 @@ impl Backend for BatchedEngineBackend {
         if !self.shared.config().kv_pool_release_op {
             return Ok(None);
         }
-        if self.shared.closed.is_set() {
-            return Err(crate::error::ApiError::status("The engine stopped.", 503).into());
-        }
         // The worker answers after the engine command that runs now, for example a prefill chunk.
-        match self.shared.request_kv_pool_release(target_segments).recv_timeout(KV_POOL_RELEASE_TIMEOUT) {
-            Ok(data) => Ok(Some(data)),
-            Err(_) => {
-                Err(crate::error::ApiError::status("The engine did not release KV segments in time. Try again.", 503)
-                    .into())
-            }
-        }
+        Ok(Some(self.shared.release_kv_pool(target_segments, KV_POOL_RELEASE_TIMEOUT)?))
     }
 }
 

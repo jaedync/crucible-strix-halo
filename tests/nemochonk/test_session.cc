@@ -3649,6 +3649,15 @@ static void CheckRoutedReplies() {
   CheckRandomRoutedReplies(4, true, 1200);
 }
 
+// Prefills a request completely and closes it, so that its pages are cold.
+static void PrefillAndClose(NemoSession& session, uint64_t id, const OpenRequest& r) {
+  session.Open(id, r);
+  for (bool ready = false; !ready;) {
+    for (const auto& e : session.PrefillBatch({id})) ready = ready || e.kind == CRUCIBLE_EVENT_TOKEN;
+  }
+  session.Close(id);
+}
+
 int main(int argc,char** argv) {
   if (argc==2 && std::string_view(argv[1])=="--lookup-stats") {
     CheckLookupDispatch();
@@ -5393,6 +5402,37 @@ int main(int argc,char** argv) {
       session.PagePool()->CheckInvariants();
     }
     {
+      // #297: the release drops the off-grid checkpoints of the pages that it evicts.
+      DynamicMock m;
+      NemoPagedOptions opts;
+      opts.kv_pages_per_segment = 4;
+      opts.kv_min_segments = 1;
+      opts.kv_max_segments = 4;
+      opts.reserve_bytes = 1ULL << 30;
+      NemoSession session(m, 1024, true, 4096, true, 2, {}, opts);
+      session.SetHostPressureOverrideForTest(crucible::nemochonk::HostPressureSample{64ULL << 30, 0.0, true});
+      OpenRequest r;
+      r.ids.assign(650, 57);
+      r.max_tokens = 2;
+      r.default_stop = false;
+      PrefillAndClose(session, 1, r);
+      assert(session.OffGridCheckpointCountForTest() > 0);
+      session.KvPoolReleaseJson(0);
+      assert(session.OffGridCheckpointCountForTest() == 0);
+      // A device failure during a release leaves the session state uncertain.
+      PrefillAndClose(session, 2, r);
+      assert(session.PagePool()->AllocatedSegments() > 1);
+      m.on_free = [](uint32_t) { throw std::runtime_error("injected free failure"); };
+      bool threw = false;
+      try {
+        session.KvPoolReleaseJson(0);
+      } catch (const std::runtime_error&) {
+        threw = true;
+      }
+      assert(threw && session.Poisoned());
+      m.on_free = {};
+    }
+    {
       // H1 (with --state-dir): drained retiring segment finalizes in DrainSpillCompletions / EnsurePagesOrExpand!
       const std::string spill_dir = "/tmp/crucible-test-h1-retire-" + std::to_string(::getpid());
       std::filesystem::remove_all(spill_dir);
@@ -5424,6 +5464,17 @@ int main(int argc,char** argv) {
         assert(!session.PagePool()->HasRetiringSegment() && "H1: drained retiring segment must finalize in DrainSpillCompletions");
         assert(session.PagePool()->AllocatedSegments() == segs_peak - 1);
         assert(session.PagePool()->CanExpandSegment());
+        session.PagePool()->CheckInvariants();
+        // #297: a tail segment that already waits for disk writes counts as the one released segment.
+        r.ids.assign(640, 67);
+        PrefillAndClose(session, 2, r);
+        const uint32_t segs = session.PagePool()->AllocatedSegments();
+        assert(segs >= 3);
+        session.ShrinkTailSegmentNow(/*allow_spill_cold=*/true);
+        assert(session.PagePool()->HasRetiringSegment());
+        session.SpillStore()->Flush();  // The writes are complete, but the session did not collect them.
+        session.KvPoolReleaseJson(segs - 1);
+        assert(session.PagePool()->AllocatedSegments() == segs - 1);
         session.PagePool()->CheckInvariants();
       }
       std::filesystem::remove_all(spill_dir);

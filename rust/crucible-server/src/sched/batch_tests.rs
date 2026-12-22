@@ -1,7 +1,7 @@
 //! Unit tests of the batch worker on a scripted engine (the object.__new__(BatchedEngineBackend) tests of
 //! server/tests/test_batch_backend.py, test_batch_scheduler.py, test_sched_l2.py, test_spec_span_server.py and
 //! test_ready_model.py). Each test names the Python test that it mirrors.
-use super::backend::{batch_submit_for_test, build_job, EngineConfig, Shared, SubmitOptions};
+use super::backend::{batch_submit_for_test, build_job, EngineConfig, Shared, SubmitOptions, MAX_KV_POOL_RELEASES};
 use super::batch::{Batch, LiveRequest, StageReply, SPEC_SPAN_MAX, STAGE_MIN_TOKENS};
 use super::batch_backend::{plan, BatchOptions, ReadyCheck};
 use super::error::SchedError;
@@ -2770,8 +2770,8 @@ fn test_single_session_pool_limit_and_kv_pool_status_refresh() {
 fn test_kv_pool_release_runs_at_the_next_boundary_and_answers_the_waiter() {
     let mut s = scripted();
     s.batch.kv_pool_release_op = true;
-    let first = s.batch.shared.request_kv_pool_release(2);
-    let second = s.batch.shared.request_kv_pool_release(0);
+    let first = s.batch.shared.request_kv_pool_release(2).expect("queued");
+    let second = s.batch.shared.request_kv_pool_release(0).expect("queued");
     s.link.respond(|command| {
         assert_eq!(command.get("op").and_then(Value::as_str), Some("kv_pool_release"));
         let target = int_of(command.get("target_segments")).expect("target");
@@ -2782,26 +2782,155 @@ fn test_kv_pool_release_runs_at_the_next_boundary_and_answers_the_waiter() {
     });
     s.batch.work_once().expect("release");
     assert_eq!(s.link.ops(), vec!["kv_pool_release", "kv_pool_release"]);
-    assert_eq!(int_of(first.try_recv().expect("first reply").get("target_segments")), Some(2));
-    assert_eq!(int_of(second.try_recv().expect("second reply").get("target_segments")), Some(0));
+    assert_eq!(int_of(first.reply.try_recv().expect("first reply").get("target_segments")), Some(2));
+    assert_eq!(int_of(second.reply.try_recv().expect("second reply").get("target_segments")), Some(0));
     // The queue is empty: another pass sends no command.
     s.batch.work_once().expect("idle");
     assert_eq!(s.link.ops().len(), 2);
 
     // A stopped worker disconnects the waiters.
-    let late = s.batch.shared.request_kv_pool_release(2);
+    let late = s.batch.shared.request_kv_pool_release(2).expect("queued");
     s.batch.finish();
-    assert_eq!(late.try_recv().unwrap_err(), std::sync::mpsc::TryRecvError::Disconnected);
+    assert_eq!(late.reply.try_recv().unwrap_err(), std::sync::mpsc::TryRecvError::Disconnected);
+}
+
+fn answer_kv_pool(s: &Scripted) {
+    s.link.respond(|command| {
+        let op = command.get("op").and_then(Value::as_str).expect("op").to_string();
+        let mut reply = match op.as_str() {
+            "kv_pool_release" => {
+                let target = int_of(command.get("target_segments")).expect("target");
+                vec![v(&format!(
+                    r#"{{"event":"kv_pool_release","data":{{"supported":true,"target_segments":{target}}}}}"#
+                ))]
+            }
+            "kv_pool_status" => vec![v(r#"{"event":"kv_pool","data":{"supported":true}}"#)],
+            _ => vec![],
+        };
+        reply.push(batch_end(&op));
+        reply
+    });
+}
+
+#[test]
+fn test_kv_pool_release_skips_a_caller_that_gave_up() {
+    let mut s = scripted();
+    s.batch.kv_pool_release_op = true;
+    let shared = s.batch.shared.clone();
+    let err = shared.release_kv_pool(0, std::time::Duration::ZERO).unwrap_err();
+    assert_eq!((err.status, err.to_string().contains("in time")), (503, true));
+    let live = shared.request_kv_pool_release(8).expect("queued");
+    answer_kv_pool(&s);
+    s.batch.work_once().expect("release");
+    assert_eq!(s.link.ops(), ["kv_pool_release"]);
+    assert_eq!(int_of(live.reply.try_recv().expect("reply").get("target_segments")), Some(8));
+}
+
+#[test]
+fn test_kv_pool_release_bounds_the_waiting_calls() {
+    let s = scripted();
+    let shared = s.batch.shared.clone();
+    // Calls that gave up do not use the limit.
+    for _ in 0..100 {
+        shared.release_kv_pool(0, std::time::Duration::ZERO).unwrap_err();
+    }
+    let live: Vec<_> = (0..MAX_KV_POOL_RELEASES).map(|_| shared.request_kv_pool_release(1).expect("queued")).collect();
+    assert_eq!(lock(&shared.kv_pool_releases).len(), live.len());
+    assert_eq!(shared.request_kv_pool_release(1).err().expect("full").status, 503);
+}
+
+#[test]
+fn test_kv_pool_release_counts_the_waiting_calls_while_the_worker_runs() {
+    let mut s = scripted();
+    s.batch.kv_pool_release_op = true;
+    let shared = s.batch.shared.clone();
+    let _live: Vec<_> = (0..MAX_KV_POOL_RELEASES).map(|_| shared.request_kv_pool_release(1).expect("queued")).collect();
+    let late = Arc::new(Mutex::new(vec![]));
+    let (calls, queue) = (late.clone(), shared.clone());
+    s.link.respond(move |_| {
+        let mut calls = lock(&calls);
+        if calls.is_empty() {
+            // The first release runs, so one place is free.
+            calls.extend((0..MAX_KV_POOL_RELEASES).map(|_| queue.request_kv_pool_release(1)));
+        }
+        vec![v(r#"{"event":"kv_pool_release","data":{"supported":true}}"#), batch_end("kv_pool_release")]
+    });
+    s.batch.work_once().expect("release");
+    assert_eq!(lock(&late).iter().filter(|call| call.is_ok()).count(), 1);
+    // A pass runs only the calls that waited at its start.
+    assert_eq!(s.link.ops().len(), MAX_KV_POOL_RELEASES);
+    assert_eq!(lock(&shared.kv_pool_releases).len(), 1);
+}
+
+#[test]
+fn test_kv_pool_release_ends_at_once_when_the_engine_stops() {
+    let s = scripted();
+    let shared = s.batch.shared.clone();
+    let waiting = shared.request_kv_pool_release(2).expect("queued");
+    shared.close_jobs();
+    assert_eq!(waiting.reply.try_recv().unwrap_err(), std::sync::mpsc::TryRecvError::Disconnected);
+    // A call that passed the handler's check before the close.
+    let err = shared.release_kv_pool(2, std::time::Duration::from_secs(1)).unwrap_err();
+    assert_eq!((err.status, err.to_string().as_str()), (503, "The engine stopped."));
+    assert!(lock(&shared.kv_pool_releases).is_empty());
+
+    // The engine stops while the call waits.
+    let s = scripted();
+    let shared = s.batch.shared.clone();
+    let caller = {
+        let shared = shared.clone();
+        std::thread::spawn(move || shared.release_kv_pool(2, std::time::Duration::from_secs(20)))
+    };
+    while lock(&shared.kv_pool_releases).is_empty() {
+        std::thread::yield_now();
+    }
+    shared.close_jobs();
+    assert_eq!(caller.join().expect("caller").unwrap_err().to_string(), "The engine stopped.");
+}
+
+#[test]
+fn test_kv_pool_release_runs_after_the_cancellations_and_refreshes_once() {
+    let mut s = scripted();
+    s.batch.kv_pool_op = true;
+    s.batch.kv_pool_release_op = true;
+    let gone = job(r#"{"ids": [1, 2, 3], "max_tokens": 4}"#);
+    let mut entry = live(gone.clone());
+    entry.generation = 1;
+    s.batch.active.insert(1, entry);
+    gone.cancel_job();
+    s.batch.shared.kv_pool_requested.store(true, std::sync::atomic::Ordering::Release);
+    let _waiter = s.batch.shared.request_kv_pool_release(2).expect("queued");
+    answer_kv_pool(&s);
+    s.batch.work_once().expect("tick");
+    assert_eq!(s.link.ops(), ["close", "kv_pool_release", "kv_pool_status"]);
+}
+
+#[test]
+fn test_kv_pool_release_shows_in_the_silence_detail() {
+    let mut s = scripted();
+    s.batch.kv_pool_release_op = true;
+    let _waiter = s.batch.shared.request_kv_pool_release(2).expect("queued");
+    let shared = s.batch.shared.clone();
+    let seen = Arc::new(Mutex::new(None));
+    let seen_c = seen.clone();
+    s.link.respond(move |_| {
+        *seen_c.lock().unwrap() = shared.silence_detail(0.0);
+        vec![v(r#"{"event":"kv_pool_release","data":{"supported":true}}"#), batch_end("kv_pool_release")]
+    });
+    s.batch.work_once().expect("release");
+    let detail = seen.lock().unwrap().clone().expect("in flight");
+    assert!(detail.starts_with("op=kv_pool_release "), "{detail}");
+    assert!(s.batch.shared.silence_detail(0.0).is_none());
 }
 
 #[test]
 fn test_kv_pool_release_rejects_a_wrong_engine_reply() {
     let mut s = scripted();
     s.batch.kv_pool_release_op = true;
-    let waiter = s.batch.shared.request_kv_pool_release(2);
+    let waiter = s.batch.shared.request_kv_pool_release(2).expect("queued");
     s.link.respond(|_| vec![batch_end("ping")]);
     assert!(err_is_runtime(s.batch.work_once()));
-    assert!(waiter.try_recv().is_err());
+    assert!(waiter.reply.try_recv().is_err());
 }
 
 #[test]

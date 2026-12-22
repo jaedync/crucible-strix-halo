@@ -342,8 +342,16 @@ class NemoSession final : public ffi::SessionBackend {
   }
   std::string KvPoolReleaseJson(uint32_t target_segments) override {
     if (!paged_ || !kv_pool_ || poisoned_) return {};
-    return ReleaseKvSegments(*kv_pool_, target_segments, uint64_t(kv_pool_->PagesPerSegment()) * kNemoPagePayloadBytes,
-                             [this] { return ExecuteShrinkTailSegment(/*allow_spill_cold=*/false); });
+    try {
+      auto json = ReleaseKvSegments(*kv_pool_, target_segments,
+                                    uint64_t(kv_pool_->PagesPerSegment()) * kNemoPagePayloadBytes,
+                                    [this] { return ExecuteShrinkTailSegment(/*allow_spill_cold=*/false); });
+      PruneOrphanedOffGridCheckpoints();
+      return json;
+    } catch (...) {
+      poisoned_ = true;
+      throw;
+    }
   }
   std::string KvPoolStatusJson() override {
     if (!paged_ || !kv_pool_) return {};
@@ -1551,7 +1559,10 @@ class NemoSession final : public ffi::SessionBackend {
   }
   bool ExecuteShrinkTailSegment(bool allow_spill_cold, ShrinkReason reason = ShrinkReason::Manual) {
     if (!kv_pool_) return false;
+    // The drain can free a segment that waited for disk writes. That is the one segment of this call.
+    const uint32_t before = kv_pool_->AllocatedSegments();
     DrainSpillCompletions();
+    if (kv_pool_->AllocatedSegments() < before) return true;
     if (kv_pool_->HasRetiringSegment()) {
       return TryFinalizeRetiringSegment();
     }

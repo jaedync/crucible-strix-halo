@@ -914,7 +914,10 @@ class Dsv41PagedKvManager {
   }
 
   bool ShrinkTailSegmentNow(bool allow_spill_cold, ShrinkReason reason = ShrinkReason::Manual) {
+    // The drain can free a segment that waited for disk writes. That is the one segment of this call.
+    const uint32_t before = kv_pool_->AllocatedSegments();
     DrainSpillCompletions();
+    if (kv_pool_->AllocatedSegments() < before) return true;
     if (kv_pool_->HasRetiringSegment()) return TryFinalizeRetiringSegment();
     if (!kv_pool_->CanShrinkTailSegment()) return false;
     const PoolClock clk = NowClock();
@@ -946,8 +949,10 @@ class Dsv41PagedKvManager {
 
   // #297: releases tail segments on demand, down to target_segments or the segments that active pages need.
   std::string ReleaseSegmentsJson(uint32_t target_segments) {
-    return ReleaseKvSegments(*kv_pool_, target_segments, geom_.SegmentAllocBytes(kv_pool_->PagesPerSegment()),
-                             [this] { return ShrinkTailSegmentNow(/*allow_spill_cold=*/false); });
+    auto json = ReleaseKvSegments(*kv_pool_, target_segments, geom_.SegmentAllocBytes(kv_pool_->PagesPerSegment()),
+                                  [this] { return ShrinkTailSegmentNow(/*allow_spill_cold=*/false); });
+    PruneOrphanedOffGridCheckpoints();
+    return json;
   }
 
   void MaybeContractSegments() {
