@@ -29,7 +29,8 @@ inline int Walk(const Window& window, Draw draw, Emit emit) {
 
 // Lossless verify for one slot (standard speculative sampling with a sparse q over K distinct candidates).
 // Accept the draft token when u * q(x) < p(x). On reject, sample from max(p - q, 0) / Z.
-inline bool DFlashAcceptDraft(float p_draft_token, float q_draft_token, float u) {
+template<class Uniform>
+inline bool DFlashAcceptDraft(float p_draft_token, float q_draft_token, Uniform u) {
   return u * q_draft_token < p_draft_token;
 }
 
@@ -55,9 +56,12 @@ inline int RejectSample(std::span<const float> p, std::span<const int> ids,
                         double replacement, std::vector<double>& residual) {
   if (ids.size() != q.size() || size_t(choice) >= q.size() || !(q[choice] > 0))
     throw std::invalid_argument("invalid sparse draft choice");
-  for (int id : ids)
-    if (size_t(id) >= p.size()) throw std::out_of_range("draft candidate outside vocabulary");
-  if (accept * q[choice] < p[ids[choice]]) return ids[choice];
+  for (size_t i = 0; i < ids.size(); ++i) {
+    if (size_t(ids[i]) >= p.size()) throw std::out_of_range("draft candidate outside vocabulary");
+    if (std::find(ids.begin(), ids.begin() + i, ids[i]) != ids.begin() + i)
+      throw std::invalid_argument("duplicate sparse draft candidate");
+  }
+  if (DFlashAcceptDraft(p[ids[choice]], q[choice], accept)) return ids[choice];
   const double z = DFlashResidual(p.data(), int(p.size()), ids.data(), q.data(), int(q.size()), &residual);
   double point = replacement * z;
   int last = -1;

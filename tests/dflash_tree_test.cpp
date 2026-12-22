@@ -99,6 +99,11 @@ void CheckPlanner() {
   Tree bad;
   bad.Add(1, 42);
   assert(!bad.Valid());
+  try {
+    (void)Layout(bad);
+    assert(false);
+  } catch (const std::invalid_argument&) {
+  }
 }
 
 void CheckSampling() {
@@ -107,6 +112,15 @@ void CheckSampling() {
   constexpr int V = 5, trials = 100000;
   const int ids[] = {0, 2, 4};
   double max_tv = 0, max_chi = 0;
+  // Repeated IDs do not define a valid sparse proposal with per-index q.
+  const float mass[] = {.5f, .5f};
+  const int repeated[] = {1, 1};
+  std::vector<double> scratch;
+  try {
+    (void)RejectSample(mass, repeated, mass, 0, .5, .5, scratch);
+    assert(false);
+  } catch (const std::invalid_argument&) {
+  }
   for (int run = 0; run < 16; ++run) {
     float p[V + 1][V], q[V + 1][3];
     auto fill = [](auto& a) {

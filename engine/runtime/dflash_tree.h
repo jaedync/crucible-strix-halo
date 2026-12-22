@@ -184,11 +184,18 @@ struct TreePaths {
 };
 
 inline TreePaths Layout(const Tree& tree) {
+  if (tree.count < 1 || tree.count > kTreeRows || tree.fork.Parent(0) != -1)
+    throw std::invalid_argument("invalid verification tree root or size");
   TreePaths out;
-  for (int r = 0; r < tree.count; ++r) {
-    out.depth[r] = int8_t(tree.fork.Path(r, out.key[r]));
+  out.mask[0] = 1;
+  for (int r = 1; r < tree.count; ++r) {
     const int p = tree.fork.Parent(r);
-    out.mask[r] = (uint32_t{1} << r) | (p < 0 ? 0 : out.mask[p]);
+    if (p < 0 || p >= r) throw std::invalid_argument("verification parent must precede child");
+    const int depth = out.depth[p] + 1;
+    out.depth[r] = int8_t(depth);
+    std::copy_n(out.key[p], depth, out.key[r]);
+    out.key[r][depth] = int8_t(r);
+    out.mask[r] = (uint32_t{1} << r) | out.mask[p];
   }
   return out;
 }
@@ -203,7 +210,7 @@ inline Tree Plan(int anchor, std::span<const int> spine, std::span<const int> ca
   for (int id : spine) tree.Append(id);
   for (int c = 0; c < k && tree.count < kTreeRows; ++c) {
     for (int j = 0; j < int(spine.size()) && tree.count < kTreeRows; ++j) {
-      const int id = candidates[j * k + c];
+      const int id = candidates[size_t(j) * k + c];
       if (id >= 0 && tree.Child(j, id) < 0) tree.Split(j, id);
     }
   }

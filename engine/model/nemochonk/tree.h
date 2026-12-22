@@ -61,6 +61,9 @@ inline DraftPair RankDraft(const Packet& p, Race race, int position, int step) {
 }
 
 struct TreeWindow : dflash::TreeWindow<kTreeMaxRows, kTreeDepth> {
+  TreeWindow() = default;
+  TreeWindow(std::array<int, kTreeMaxRows> ids, int size, TreeFork layout)
+      : dflash::TreeWindow<kTreeMaxRows, kTreeDepth>{ids, size, layout} {}
   std::span<const int> Input() const { return Inputs(); }
 };
 

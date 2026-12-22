@@ -5,6 +5,7 @@
 
 #include "../../exl3/exl3.h"
 #include "../../gfx1151/common.h"
+#include "../../runtime/dflash_tree.h"
 #include "gpu_arena.h"
 #include "gpu_attention_wave.h"
 #include "gpu_message_gate.h"
@@ -21,6 +22,17 @@ inline constexpr int kMaxAttnResBlocks = 5;  // MaxBlockStates(4) + 1 current hi
 inline constexpr int kMaxMoeExperts = 128;
 inline constexpr int kMaxHeadDim = 128;
 inline constexpr int kMaxSconvK = 8;
+
+// Separate instantiations keep tree lookups out of serial and graph launches.
+struct SerialRows {
+  __device__ int Depth(int t) const { return t; }
+  __device__ int History(int t, int lag) const { return t - lag; }
+};
+struct BranchRows {
+  const dflash::TreePaths* paths;
+  __device__ int Depth(int t) const { return paths->depth[t]; }
+  __device__ int History(int t, int lag) const { return paths->History(t, lag); }
+};
 
 __device__ __forceinline__ float DevRoundBf16(float f) {
   const uint32_t u = __float_as_uint(f);
@@ -438,7 +450,7 @@ inline void LaunchInklingAttnPrep(const InklingAttnPrepParams& p, hipStream_t st
 // For R > 1, caller launches InklingUpdateConvRingKernel right after (race-free).
 // For SWA multi-token batches (write_linear_chunk == true), writes post-conv K/V to
 // workspace chunk buffers [n_tokens, kv_dim] instead of overwriting the KV ring in place.
-template <class Kv = float>
+template <class Kv = float, class Rows = SerialRows>
 __global__ void __launch_bounds__(256) InklingKvConvClipKernel(
     const float* __restrict__ k_lin, const float* __restrict__ v_lin,
     const float* __restrict__ k_in, const float* __restrict__ v_in,
@@ -449,7 +461,7 @@ __global__ void __launch_bounds__(256) InklingKvConvClipKernel(
     int n_tokens, int pos_arg, const int* __restrict__ pos_dev, int kv_heads, int head_dim, int hidden, int sconv_k,
     int kv_cap, bool is_full, bool write_linear_chunk, float qk_l2_clip, float eps, bool bf16_act,
     float* __restrict__ stage_conv_k = nullptr, float* __restrict__ stage_conv_v = nullptr,
-    int chunk_pitch = 0) {
+    int chunk_pitch = 0, Rows rows = {}) {
   const int pos0 = DevicePosition(pos_arg, pos_dev);
   const int h = blockIdx.x;
   const int t = blockIdx.y;
@@ -492,12 +504,13 @@ __global__ void __launch_bounds__(256) InklingKvConvClipKernel(
       float acc_k = xk0 * (k_sconv_w[size_t(c)] + s_dyn_k[0]);
       float acc_v = xv0 * (v_sconv_w[size_t(c)] + s_dyn_v[0]);
       for (int lag = 1; lag < sconv_k; ++lag) {
-        const float xkl = (t >= lag)
-                              ? k_lin[size_t(t - lag) * size_t(kv_dim) + size_t(c)]
-                              : conv_k_ring[size_t(hist_len - (lag - t)) * size_t(kv_dim) + size_t(c)];
-        const float xvl = (t >= lag)
-                              ? v_lin[size_t(t - lag) * size_t(kv_dim) + size_t(c)]
-                              : conv_v_ring[size_t(hist_len - (lag - t)) * size_t(kv_dim) + size_t(c)];
+        const int src = rows.History(t, lag);
+        const float xkl = (src >= 0)
+                              ? k_lin[size_t(src) * size_t(kv_dim) + size_t(c)]
+                              : conv_k_ring[size_t(hist_len + src) * size_t(kv_dim) + size_t(c)];
+        const float xvl = (src >= 0)
+                              ? v_lin[size_t(src) * size_t(kv_dim) + size_t(c)]
+                              : conv_v_ring[size_t(hist_len + src) * size_t(kv_dim) + size_t(c)];
         acc_k += xkl * (k_sconv_w[size_t(lag) * size_t(kv_dim) + size_t(c)] + s_dyn_k[lag]);
         acc_v += xvl * (v_sconv_w[size_t(lag) * size_t(kv_dim) + size_t(c)] + s_dyn_v[lag]);
       }
@@ -510,12 +523,13 @@ __global__ void __launch_bounds__(256) InklingKvConvClipKernel(
       float acc_k = xk0 * wk[sconv_k - 1];
       float acc_v = xv0 * wv[sconv_k - 1];
       for (int lag = 1; lag < sconv_k; ++lag) {
-        const float xkl = (t >= lag)
-                              ? k_lin[size_t(t - lag) * size_t(kv_dim) + size_t(c)]
-                              : conv_k_ring[size_t(hist_len - (lag - t)) * size_t(kv_dim) + size_t(c)];
-        const float xvl = (t >= lag)
-                              ? v_lin[size_t(t - lag) * size_t(kv_dim) + size_t(c)]
-                              : conv_v_ring[size_t(hist_len - (lag - t)) * size_t(kv_dim) + size_t(c)];
+        const int src = rows.History(t, lag);
+        const float xkl = (src >= 0)
+                              ? k_lin[size_t(src) * size_t(kv_dim) + size_t(c)]
+                              : conv_k_ring[size_t(hist_len + src) * size_t(kv_dim) + size_t(c)];
+        const float xvl = (src >= 0)
+                              ? v_lin[size_t(src) * size_t(kv_dim) + size_t(c)]
+                              : conv_v_ring[size_t(hist_len + src) * size_t(kv_dim) + size_t(c)];
         acc_k += xkl * wk[sconv_k - 1 - lag];
         acc_v += xvl * wv[sconv_k - 1 - lag];
       }
@@ -597,20 +611,21 @@ __global__ void __launch_bounds__(256) InklingUpdateConvRingKernel(
 // Kernel 4: InklingQRelClipKernel (Q ScaledL2Clip+LogScale, Rel+rel_proj, sink_proj)
 // ---------------------------------------------------------------------------
 // Grid: (q_heads, R), Block: 256. With rel_out, writes the clipped rel [R, q_heads, d_rel] instead of bias_table.
+template<class Rows = SerialRows>
 __global__ void __launch_bounds__(256) InklingQRelClipKernel(
     float* __restrict__ q_lin, const float* __restrict__ rel_lin, const float* __restrict__ q_in,
     const float* __restrict__ q_clip_s, const float* __restrict__ rel_clip_s,
     const float* __restrict__ rel_proj, const float* __restrict__ sink_proj,
     int n_tokens, int pos_arg, const int* __restrict__ pos_dev, int q_heads, int head_dim, int d_rel, int rel_ext,
     int hidden, bool is_full, float qk_l2_clip, float rel_l2_clip, float n_floor, float alpha, bool bf16_act,
-    float* __restrict__ bias_table, float* __restrict__ sinks, float* __restrict__ rel_out = nullptr) {
+    float* __restrict__ bias_table, float* __restrict__ sinks, float* __restrict__ rel_out = nullptr, Rows rows = {}) {
   const int pos0 = DevicePosition(pos_arg, pos_dev);
   const int h = blockIdx.x;
   const int t = blockIdx.y;
   if (h >= q_heads || t >= n_tokens) return;
   const int tid = threadIdx.x;
 
-  const int pos = pos0 + t;
+  const int pos = pos0 + rows.Depth(t);
   const float tau = is_full ? (1.0f + alpha * logf(fmaxf(1.0f, float(pos + 1) / n_floor))) : 1.0f;
 
   __shared__ float s_red[8];
@@ -664,7 +679,7 @@ __global__ void __launch_bounds__(256) InklingQRelClipKernel(
 // Grid: (q_heads, R), Block: 256 (8 waves x 32 lanes). Supports head_dim <= 128.
 // When k_chunk/v_chunk are non-null (SWA multi-token batch), reads pk >= pos0 from the staged
 // chunk buffer and pk < pos0 from the ring cache to avoid write races and future-token leakage.
-template <bool Mini, class Kv = float>
+template <bool Mini, class Kv = float, class Rows = SerialRows>
 __global__ void __launch_bounds__(256) InklingAttnGatedKernel(
     const float* __restrict__ q, const Kv* __restrict__ kv_k, const Kv* __restrict__ kv_v,
     const std::type_identity_t<Kv>* __restrict__ k_chunk, const std::type_identity_t<Kv>* __restrict__ v_chunk,
@@ -672,7 +687,7 @@ __global__ void __launch_bounds__(256) InklingAttnGatedKernel(
     const float* __restrict__ gate_lin,
     int n_tokens, int pos_arg, const int* __restrict__ pos_dev, int q_heads, int kv_heads, int head_dim, int rel_ext,
     int sliding_window, int kv_cap, bool is_full, bool bf16_act,
-    float* __restrict__ attn_gated_out) {
+    float* __restrict__ attn_gated_out, Rows rows = {}) {
   const int pos0 = DevicePosition(pos_arg, pos_dev);
   const int h = blockIdx.x;
   const int t = blockIdx.y;
@@ -684,7 +699,7 @@ __global__ void __launch_bounds__(256) InklingAttnGatedKernel(
   const int gqa = q_heads / kv_heads;
   const int kvh = h / gqa;
   const int kv_dim = kv_heads * head_dim;
-  const int pos = pos0 + t;
+  const int pos = pos0 + rows.Depth(t);
   const int k_start = is_full ? 0 : (pos - sliding_window + 1 > 0 ? pos - sliding_window + 1 : 0);
   const int n_keys = pos - k_start + 1;
   const float inv_sqrt_hd = rsqrtf(float(head_dim));
@@ -704,7 +719,15 @@ __global__ void __launch_bounds__(256) InklingAttnGatedKernel(
     const size_t stride = 8 * size_t(kv_dim);
     AttentionWave a{};
     for (int pk = k_start + wave; pk <= pos;) {
-      const auto run = AttentionSpan(pk, pos0, pos + 1, kv_cap, is_full, k_chunk != nullptr);
+      // Stop the contiguous prefix at the tree boundary, including full KV.
+      constexpr bool tree = std::is_same_v<Rows, BranchRows>;
+      auto run = AttentionSpan(pk, pos0, pos + 1, kv_cap, is_full, tree || k_chunk != nullptr);
+      if constexpr (tree) {
+        if (pk >= pos0) {
+          const int r = rows.paths->key[t][pk - pos0];
+          run = {is_full ? pos0 + r : r, 1, !is_full};
+        }
+      }
       const size_t offset = size_t(run.offset) * kv_dim + size_t(kvh) * 128;
       const Kv* k = (run.staged ? k_chunk : kv_k) + offset;
       const Kv* v = (run.staged ? v_chunk : kv_v) + offset;
@@ -733,7 +756,10 @@ __global__ void __launch_bounds__(256) InklingAttnGatedKernel(
     for (int j = wave; j < n_keys; j += 8) {
       const int pk = k_start + j;
       const bool from_chunk = (k_chunk != nullptr) && (pk >= pos0);
-      const size_t k_idx = from_chunk ? size_t(pk - pos0) : size_t(is_full ? pk : (pk % kv_cap));
+      size_t k_idx = from_chunk ? size_t(pk - pos0) : size_t(is_full ? pk : (pk % kv_cap));
+      if constexpr (std::is_same_v<Rows, BranchRows>) {
+        if (pk >= pos0) k_idx = (is_full ? pos0 : 0) + rows.paths->key[t][pk - pos0];
+      }
       const Kv* kh = (from_chunk ? k_chunk : kv_k) + k_idx * size_t(kv_dim) + size_t(kvh * head_dim);
       const Kv* vh = (from_chunk ? v_chunk : kv_v) + k_idx * size_t(kv_dim) + size_t(kvh * head_dim);
 
