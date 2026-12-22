@@ -3,47 +3,58 @@ use super::{stop_strings, CompletionResponse, NativeCalls};
 use crate::error::Res;
 use crate::stop::StopSequences;
 use crate::wire::Wire;
-use crucible_chat::inkling2::{Inkling2StreamParser, UNTERMINATED_CALL};
+use crucible_chat::inkling2::{Inkling2StreamParser, END_MESSAGE, UNTERMINATED_CALL};
 
 impl CompletionResponse {
     pub(super) fn inkling_token(&mut self, wire: &mut Wire, token: i64, raw: &str) -> Res<()> {
-        let parser = self.inkling.as_mut().expect("Inkling response");
-        let delta = parser.feed_token(u32::try_from(token).ok(), raw);
+        let (reasoning, text) = self.inkling_feed(u32::try_from(token).ok(), raw);
         let mut id = Some(token);
-        if !delta.reasoning_content.is_empty() {
-            self.think.enabled = true;
-            self.think.reasoning.push_str(&delta.reasoning_content);
+        if !reasoning.is_empty() {
             self.reasoning_tokens += 1;
-            self.reasoning(wire, &delta.reasoning_content, id.take())?;
+            self.reasoning(wire, &reasoning, id.take())?;
         }
-        let parser = self.inkling.as_ref().expect("Inkling response");
-        let (prose, later) = parser.split_at_group(&delta.content);
-        // A stop string inside one run of this prose cuts the reply for each group result, so the generation can end
-        // now. Text of a failed group separates the runs.
-        let (at, run) = parser.latest_run();
-        if at != self.held_run {
-            self.held_run = at;
-            self.held_stop = StopSequences::new(&stop_strings(&self.request));
-        }
-        self.held_stop.feed(&run[run.len().saturating_sub(later.len())..]);
-        self.held_prose.push_str(later);
-        let text = self.stop_filter.feed(prose);
-        self.text.push_str(&text);
         // Check all calls together at finish, before any tool delta can reach a client.
         self.content(wire, &text, id)
     }
+
+    /// The new reasoning and the new content that can go out now. One decoded piece can hold many blocks. Read them one
+    /// at a time: a block after a stop string must not change the reply.
+    pub(super) fn inkling_feed(&mut self, id: Option<u32>, raw: &str) -> (String, String) {
+        let (mut reasoning, mut text) = (String::new(), String::new());
+        let mut rest = raw;
+        while !self.stopped() {
+            let end = rest.find(END_MESSAGE).map_or(rest.len(), |at| at + END_MESSAGE.len());
+            let (block, next) = rest.split_at(end);
+            let parser = self.inkling.as_mut().expect("Inkling response");
+            let delta = parser.feed_token(id.filter(|_| next.is_empty()), block);
+            let (prose, later) = parser.split_at_group(&delta.content);
+            // A stop string inside one run of the held prose cuts the reply for each group result, so the generation
+            // can end now. Text of a failed group separates the runs.
+            let (at, run) = parser.latest_run();
+            if at != self.held_run {
+                self.held_run = at;
+                self.held_stop = StopSequences::new(&stop_strings(&self.request));
+            }
+            self.held_stop.feed(&run[run.len().saturating_sub(later.len())..]);
+            self.held_prose.push_str(later);
+            reasoning.push_str(&delta.reasoning_content);
+            text.push_str(&self.stop_filter.feed(prose));
+            if next.is_empty() {
+                break;
+            }
+            rest = next;
+        }
+        self.think.enabled |= !reasoning.is_empty();
+        self.think.reasoning.push_str(&reasoning);
+        self.text.push_str(&text);
+        (reasoning, text)
+    }
 }
 
-pub(super) fn finish(
-    parser: &mut Inkling2StreamParser,
-    rest: &str,
-    reason: &str,
-) -> (String, String, NativeCalls) {
-    let delta = parser.feed(rest);
+/// The end of the output: the last reasoning and content that the parser held, and the call group.
+pub(super) fn finish(parser: &mut Inkling2StreamParser, reason: &str) -> (String, String, NativeCalls) {
     let end = parser.finish(reason);
-    let reasoning = delta.reasoning_content + &end.tail_reasoning_content;
-    let answer = delta.content + &end.tail_content;
-    let (answer, later) = parser.split_at_group(&answer);
+    let (answer, later) = parser.split_at_group(&end.tail_content);
     let calls = match end.malformed.first() {
         None => Ok(end.tool_calls),
         Some(fault) if fault == UNTERMINATED_CALL => Err("incomplete_call"),
@@ -52,13 +63,13 @@ pub(super) fn finish(
     let eos_seen = parser.stopped();
     // Text can follow a call here, so a group that the token limit cuts is not the end of the content. It stays out.
     let held = if reason == "length" && !eos_seen { String::new() } else { end.group_text };
-    (reasoning, answer.to_string(), NativeCalls { calls, held, plain: later.to_string(), eos_seen })
+    (end.tail_reasoning_content, answer.to_string(), NativeCalls { calls, held, plain: later.to_string(), eos_seen })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crucible_chat::inkling2::{CONTENT_TEXT, CONTENT_THINKING, END_MESSAGE, EOS_TOKEN, MESSAGE_MODEL};
+    use crucible_chat::inkling2::{CONTENT_TEXT, CONTENT_THINKING, EOS_TOKEN, MESSAGE_MODEL};
     use proptest::prelude::*;
 
     proptest! {
@@ -76,9 +87,10 @@ mod tests {
             let at = text.floor_char_boundary(cut % (text.len() + 1));
             let mut parser = Inkling2StreamParser::default();
             let delta = parser.feed(&text[..at]);
-            let (r, a, finished) = finish(&mut parser, &text[at..], "length");
-            prop_assert_eq!(delta.reasoning_content + &r, thought);
-            prop_assert_eq!(delta.content + &a, answer);
+            let rest = parser.feed(&text[at..]);
+            let (r, a, finished) = finish(&mut parser, "length");
+            prop_assert_eq!(delta.reasoning_content + &rest.reasoning_content + &r, thought);
+            prop_assert_eq!(delta.content + &rest.content + &a, answer);
             prop_assert_eq!(finished.eos_seen, end);
         }
     }

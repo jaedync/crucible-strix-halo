@@ -566,7 +566,7 @@ impl CompletionResponse {
             return Err(ApiError::status("The incremental tokenizer output is inconsistent.", 500).into());
         }
         let rest = decoded[self.raw_text.len()..].to_string();
-        let upstream = event.get("finish_reason").and_then(Value::as_str).unwrap_or("");
+        let mut upstream = event.get("finish_reason").and_then(Value::as_str).unwrap_or("");
         let (reasoning_tail, answer, native) = if let Some(parser) = &mut self.nemochonk {
             let delta = parser.text(&rest);
             self.think.enabled |= !delta.reasoning.is_empty();
@@ -579,12 +579,18 @@ impl CompletionResponse {
             let (held, plain) =
                 if calls.as_ref().is_ok_and(Vec::is_empty) { (String::new(), held) } else { (held, String::new()) };
             (reasoning, answer, Some(NativeCalls { calls, held, plain, eos_seen }))
-        } else if let Some(parser) = &mut self.inkling {
-            let (reasoning, answer, mut native) = inkling::finish(parser, &rest, upstream);
+        } else if self.inkling.is_some() {
+            let (reasoning, _) = self.inkling_feed(None, &rest);
+            if self.stopped() {
+                // The stop string came before the token limit.
+                upstream = "stop";
+            }
+            let parser = self.inkling.as_mut().expect("Inkling response");
+            let (tail, answer, mut native) = inkling::finish(parser, upstream);
             native.plain = std::mem::take(&mut self.held_prose) + &native.plain;
-            self.think.reasoning.push_str(&reasoning);
+            self.think.reasoning.push_str(&tail);
             self.think.enabled |= !self.think.reasoning.is_empty();
-            (reasoning, answer, Some(native))
+            (reasoning + &tail, answer, Some(native))
         } else if let (Some(dsml), Some(tools)) = (self.deepseek_dsml_id, self.tools.as_mut()) {
             let (reasoning, answer) = tools.deepseek_token(&mut self.think, &rest, None, dsml, true);
             (reasoning, answer, None)

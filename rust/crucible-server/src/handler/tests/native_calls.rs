@@ -380,9 +380,10 @@ fn responses_and_messages_deliver_the_fallback_as_text() {
             r#""messages":[{"role":"user","content":"Go"}],"max_tokens":64,"tools":[{"name":"run","input_schema":{"type":"object"}}]"#,
         ),
     ] {
-        for stream in [false, true] {
+        for (stream, cut) in [(false, false), (true, false), (false, true), (true, true)] {
             let body = json(&format!(r#"{{{body},"stream":{stream}}}"#));
-            let make = |_| Nano { pieces: bad.iter().map(|s| s.to_string()).collect(), reason: "stop" };
+            let (pieces, reason) = if cut { (&bad[..5], "length") } else { (&bad[..], "stop") };
+            let make = |_| Nano { pieces: pieces.iter().map(|s| s.to_string()).collect(), reason };
             let trace = serve(path, &body, false, make);
             assert_eq!(trace.status, [200], "{path}: {:?}", trace.writes);
             assert!(trace.logs.iter().any(|l| l.contains(r#""error": "tool_call_fallback""#)), "{:?}", trace.logs);
@@ -418,7 +419,16 @@ fn responses_and_messages_deliver_the_fallback_as_text() {
                 (string(&blocks[0], "text").into(), string(&reply, end).into())
             };
             assert_eq!(joined, text, "{path} {stream}");
-            assert!(matches!(end.as_str(), "response.completed" | "message_stop" | "completed" | "end_turn"), "{end}");
+            let expected = match (path == MESSAGES_PATH, stream, cut) {
+                (true, true, _) => "message_stop",
+                (true, false, false) => "end_turn",
+                (true, false, true) => "max_tokens",
+                (false, true, false) => "response.completed",
+                (false, true, true) => "response.incomplete",
+                (false, false, false) => "completed",
+                (false, false, true) => "incomplete",
+            };
+            assert_eq!(end, expected);
         }
     }
 }
@@ -453,7 +463,7 @@ fn a_bad_inkling_call_returns_its_payload_with_http_200() {
     assert_eq!((reply.content.as_str(), reply.invalid.as_deref()), (r#"{"name":"pi"#, Some("incomplete_call")));
 }
 
-/// One Inkling reply in both stream modes, as one token per block and as one token.
+/// One Inkling reply in both stream modes, as one token per block, as one token and as one token per character.
 fn inkling(extra: &str, blocks: &[&str], end: bool, reason: &'static str) -> Reply {
     let mut text: Vec<String> = blocks
         .iter()
@@ -468,9 +478,11 @@ fn inkling(extra: &str, blocks: &[&str], end: bool, reason: &'static str) -> Rep
     let whole = text.concat();
     let split: Vec<&str> = text.iter().map(String::as_str).collect();
     let mut replies = vec![];
-    for pieces in [split, vec![whole.as_str()]] {
+    let chars: Vec<&str> = whole.split("").filter(|c| !c.is_empty()).collect();
+    for pieces in [split, vec![whole.as_str()], chars] {
         for stream in [false, true] {
-            let trace = serve(CHAT, &chat_body(&format!(",{TOOLS}{extra}"), stream), false, |_| Inkling {
+            let extra = format!(r#",{TOOLS},"max_tokens":4096{extra}"#);
+            let trace = serve(CHAT, &chat_body(&extra, stream), false, |_| Inkling {
                 pieces: pieces.iter().map(|p| p.to_string()).collect(),
                 reason,
             });
@@ -512,13 +524,14 @@ proptest! {
     /// The first call holds all later text. The result of the group and the stop string then select one ordered text.
     #[test]
     fn inkling_text_keeps_its_order_for_each_group_result(
-        blocks in prop::collection::vec(prop::sample::select(vec!["a水", "MA", "RK b", " c🐬", "tool:bad", "tool:x MARK y",
+        blocks in prop::collection::vec(prop::sample::select(vec!["a水", "MA", "RK b", "preMARK", " c🐬", "tool:bad", "tool:x MARK y",
             r#"tool:{"name":"ping","args":{}}"#]), 1..7),
         stop in any::<bool>(),
         cut in any::<bool>(),
     ) {
         let payload = |b: &&str| b.strip_prefix("tool:").map(str::to_owned);
         // A stop string in the prose of one run after a call ends the reply before the token limit.
+        let input = blocks.clone();
         let mut blocks = blocks;
         let mut run: Option<String> = None;
         let early = blocks.iter().position(|b| {
@@ -554,12 +567,29 @@ proptest! {
         }
         let at = if stop { text.find("MARK") } else { None };
         let extra = if stop { r#","stop":["MARK"]"# } else { AUTO };
-        let reply = inkling(extra, &blocks, !limit, if limit { "length" } else { "stop" });
+        let reply = inkling(extra, &input, !limit, if limit { "length" } else { "stop" });
         prop_assert_eq!(&reply.content, &text[..at.unwrap_or(text.len())]);
         let sent = if failed || cut || at.is_some() { 0 } else { valid };
         prop_assert_eq!(reply.calls.len(), sent);
         let reason = if sent > 0 { "tool_calls" } else if cut && at.is_none() { "length" } else { "stop" };
         prop_assert_eq!(reply.reason, reason);
+        let before = blocks.iter().position(|b| payload(b).is_some()).unwrap_or(blocks.len());
+        let live_stop = stop && blocks[..before].concat().contains("MARK");
+        prop_assert_eq!(reply.invalid.as_deref(), (failed && !cut && !live_stop).then_some("invalid_json"));
+    }
+}
+
+#[test]
+fn an_inkling_call_after_a_stop_string_does_not_change_the_reply() {
+    let stop = r#","stop":["MARK"]"#;
+    let good = r#"tool:{"name":"ping","args":{}}"#;
+    for (blocks, end, reason, content, invalid) in [
+        ([good, "preMARK", "tool:bad"], true, "stop", "pre", None),
+        (["tool:bad", "preMARK", good], false, "length", "badpre", Some("invalid_json")),
+    ] {
+        let reply = inkling(stop, &blocks, end, reason);
+        assert_eq!((reply.content.as_str(), reply.reason.as_str()), (content, "stop"));
+        assert_eq!((reply.invalid.as_deref(), reply.calls.len()), (invalid, 0));
     }
 }
 
