@@ -7,6 +7,7 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from crucible_cli_fakes import FakeRunner, make_repo, wire
 from crucible_cli import cli, doctor, files, settings as settings_mod
@@ -217,10 +218,21 @@ class DoctorNvmeTest(unittest.TestCase):
         before_entries = set(empty_dir.iterdir())
         before_stat = sample.stat()
 
-        res = doctor.measure_nvme_read_rate([empty_dir], sample_bytes=32 * 1024, min_file_bytes=4096, chunk_bytes=16 * 1024)
+        # Advance a deterministic monotonic clock so busy CI runners never round 32 KiB / elapsed to 0 MB/s.
+        now = 100.0
+
+        def fake_monotonic():
+            nonlocal now
+            now += 0.001
+            return now
+
+        with mock.patch.object(doctor.time, "monotonic", side_effect=fake_monotonic):
+            res = doctor.measure_nvme_read_rate(
+                [empty_dir], sample_bytes=32 * 1024, min_file_bytes=4096, chunk_bytes=16 * 1024
+            )
         self.assertIsNotNone(res)
         self.assertEqual(res["bytes"], 32 * 1024)
-        self.assertGreater(res["read_mbps"], 0)
+        self.assertEqual(res["read_mbps"], 33)
         self.assertEqual(res["path"], sample.name)
         self.assertEqual(set(empty_dir.iterdir()), before_entries)
         self.assertEqual(sample.stat().st_mtime_ns, before_stat.st_mtime_ns)
