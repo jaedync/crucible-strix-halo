@@ -2,7 +2,7 @@
 #pragma once
 #include "trunk_pack.h"
 #include "kernels/decode.h"
-#include "kernels/trunk_panel.h"
+#include "trunk_panel.h"
 #include "../../exl3/lin_fused.h"
 #include <array>
 #include <list>

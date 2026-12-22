@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
-#include "g64.h"
-#include "../../../exl3/lin_fused.h"
+#include "kernels/g64.h"
+#include "../../exl3/lin_fused.h"
 
 namespace crucible::nemochonk::kernels::g64 {
 // Keep both Hadamards on the activations. Folding them into the weights
