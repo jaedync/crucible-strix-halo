@@ -1316,7 +1316,13 @@ class NemoSession final : public ffi::SessionBackend {
           model_.Select(s.index);
           model_.SetRace(RaceFor(s));
         }
-        const int depth = verify ? std::min({s.request.spec,remaining-1,ids.size()==1 ? kTreeDepth : 3}) : 0;
+#ifdef __HIPCC__
+        const bool exact_batch = NumericsExact();
+#else
+        const bool exact_batch = true;  // The CPU model keeps the exact MTP path.
+#endif
+        const int slot_depth = ids.size()==1 ? kTreeDepth : BatchDraftDepth(int(ids.size()), exact_batch);
+        const int depth = verify ? std::min({s.request.spec,remaining-1,slot_depth}) : 0;
         if (verify && s.lookup && remaining>1) {
           matches[i]=s.lookup->Draft(std::min({limit,s.request.lookup,remaining-1}));
           if (spec_stats_) ++s.stats.probes;
