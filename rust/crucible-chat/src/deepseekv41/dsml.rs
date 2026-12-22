@@ -1893,13 +1893,17 @@ pub(crate) fn starts_marker(rest: &str) -> bool {
 /// The value of a respelled parameter tag, and if it is text. The schema decides the type: a declared string is text,
 /// unless the value is JSON of another declared type. A JSON string after a colon gives its content.
 fn untyped_value(raw: &str, tag: ParamTag, schema: &Value, root: &Value, b: &mut WorkBudget) -> ToolResult<(String, bool)> {
-    let value = pyjson::loads_report(raw, dsml_json_options()).ok().map(|(value, _)| value);
-    if let (ParamTag::Colon, Some(Value::Str(text))) = (tag, &value) {
+    let value = pyjson::loads_report(raw, dsml_json_options()).ok();
+    if let (ParamTag::Colon, Some((Value::Str(text), tainted))) = (tag, &value) {
+        // The text of a broken escape is a replacement character, which the model did not write.
+        if *tainted {
+            return Err(malformed("a parameter has a broken Unicode escape.", "parameter_json"));
+        }
         return Ok((text.clone(), true));
     }
     let declared = crate::tools::schema::types(schema, root, 0, b)?;
     let raw = if tag == ParamTag::Colon { raw.trim_start_matches([' ', '\t']) } else { raw };
-    let other = value.is_some_and(|value| !matches!(value, Value::Str(_)) && fits_types(&value, declared));
+    let other = value.is_some_and(|(value, _)| !matches!(value, Value::Str(_)) && fits_types(&value, declared));
     Ok((raw.to_string(), declared.has("string") && !other))
 }
 

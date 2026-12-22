@@ -292,6 +292,65 @@ fn a_line_end_before_the_end_of_an_xml_tag_keeps_the_call() {
     }
 }
 
+/// An advertised name with spaces is that name. Only a name that is not advertised loses the white space around it.
+#[test]
+fn an_exact_name_comes_before_a_trimmed_name() {
+    let tools = |names: &[&str]| {
+        let properties: Vec<String> = names.iter().map(|name| format!(r#""{name}":{{"type":"string"}}"#)).collect();
+        let text = format!(
+            r#"[{{"type":"function","function":{{"name":"read","parameters":{{"type":"object","additionalProperties":false,"properties":{{{}}}}}}}}}]"#,
+            properties.join(",")
+        );
+        ToolRequest { tools: pyjson::loads(&text).unwrap().as_list().unwrap().to_vec(), ..request() }
+    };
+    for flavor in [Flavor::Checkpoint, Flavor::Qwen4] {
+        for (names, tag, key) in [
+            (vec!["path", " path "], " path ", " path "),
+            (vec!["path", " path "], "path", "path"),
+            (vec!["path", " path "], "path\n", "path"),
+            (vec!["path"], " path ", "path"),
+        ] {
+            let text = format!("<tool_call>\n<function=read>\n<parameter={tag}>\nfile\n</parameter>\n</function>\n</tool_call>");
+            let want = [("read".to_string(), format!(r#"{{"{key}":"file"}}"#))];
+            let got = run_labelled(flavor, &tools(&names), &text, "stop");
+            assert_eq!((got.calls.as_slice(), got.unchecked.len()), (want.as_slice(), 0), "{flavor:?} {tag:?}");
+            let strict = run_with(flavor, &strictly(&tools(&names)), true, &[&text], "stop");
+            assert_eq!(strict.calls.len(), usize::from(tag == key), "{flavor:?} {tag:?}");
+        }
+        for name in [" read ", "read ", "\tread", "read\n"] {
+            let text = call(flavor, "a").replace("read", name);
+            assert_eq!(run(flavor, &text, "stop").calls, [read("a")], "{flavor:?} {name:?}");
+            assert_eq!(run_with(flavor, &strict_request(), true, &[&text], "stop").calls, [], "{flavor:?} {name:?}");
+        }
+    }
+}
+
+/// A lone surrogate has no text. The server must not put a replacement character in an argument.
+#[test]
+fn a_broken_unicode_escape_never_changes_an_argument() {
+    let dsml = |value: &str| {
+        format!("<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"read\">\n<｜DSML｜ parameter name=\"path\": {value}</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>")
+    };
+    let inner = |value: &str| format!(r#"<tool_call>{{"name":"read","arguments":"{{\"path\":\"{value}\"}}"}}</tool_call>"#);
+    let object = |value: &str| format!(r#"<tool_call>{{"name":"read","arguments":{{"path":"{value}"}}}}</tool_call>"#);
+    for bad in [r"\ud800.txt", r"a\udc00", r"\ud800\ud800"] {
+        let mut texts = vec![(Flavor::DeepseekV41, dsml(&format!("\"{bad}\"")))];
+        texts.extend(XML.iter().flat_map(|&flavor| [(flavor, inner(bad)), (flavor, object(bad))]));
+        for (flavor, text) in texts {
+            let got = run(flavor, &text, "stop");
+            assert_eq!((got.calls, got.content.as_str()), (vec![], text.as_str()), "{flavor:?}");
+            assert_eq!(got.invalid.as_deref(), Some("parameter_json"), "{flavor:?} {text}");
+        }
+        assert_eq!(spelled_calls(&dsml(&format!("\"{bad}\""))), 0);
+    }
+    for (good, want) in [(r"\ud83d\ude80.txt", "🚀.txt"), ("\u{fffd}.txt", "\u{fffd}.txt")] {
+        assert_eq!(run(Flavor::DeepseekV41, &dsml(&format!("\"{good}\"")), "stop").calls, [read(want)]);
+        for flavor in XML {
+            assert_eq!(run(flavor, &inner(good), "stop").calls, [read(want)], "{flavor:?}");
+        }
+    }
+}
+
 /// DeepSeek V4.1 in Open WebUI: a colon, or nothing, in place of the string attribute.
 #[test]
 fn a_dsml_parameter_without_the_string_attribute_keeps_the_call() {

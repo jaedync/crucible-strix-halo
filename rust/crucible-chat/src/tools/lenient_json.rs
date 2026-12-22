@@ -117,7 +117,10 @@ impl ToolOutput {
         let (arguments, tainted) = match arguments {
             Value::Null => (Value::Dict(Dict::new()), false),
             Value::Str(text) if blank(text) => (Value::Dict(Dict::new()), false),
-            Value::Str(text) => pyjson::loads_report(text, strict_json()).map_err(|_| not_an_object())?,
+            Value::Str(text) => {
+                let (value, inner) = pyjson::loads_report(text, strict_json()).map_err(|_| not_an_object())?;
+                (value, tainted || inner)
+            }
             other => (other.clone(), tainted),
         };
         json_value(&arguments, tainted, 0)?;

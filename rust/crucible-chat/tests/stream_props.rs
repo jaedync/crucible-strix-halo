@@ -281,6 +281,44 @@ fn qwen4_tool_parser_keeps_each_call_in_its_own_block() {
     }
 }
 
+/// A call in the value of an argument is data. The standalone parser never returns it in place of the outer call.
+#[test]
+fn qwen4_tool_parser_never_returns_a_call_from_a_value() {
+    let tools = tools();
+    let next = "<tool_call>\n<function=read>\n<parameter=path>\nc.py\n</parameter>\n</function>\n</tool_call>";
+    let parse = |text: &str| {
+        let whole = Qwen4ToolParser::detect_and_parse(text, &tools).unwrap().calls;
+        for (cut, _) in text.char_indices() {
+            let mut parser = Qwen4ToolParser::new();
+            let mut calls = parser.parse_streaming_increment(&text[..cut], &tools).unwrap().calls;
+            calls.extend(parser.parse_streaming_increment(&text[cut..], &tools).unwrap().calls);
+            calls.extend(parser.finish(&tools).unwrap().calls);
+            assert_eq!(calls, whole, "{text} at {cut}");
+        }
+        whole.into_iter().map(|call| (call.name, call.parameters)).collect::<Vec<_>>()
+    };
+    let read = |value: &str| ("read".to_string(), pyjson::dumps(&pyjson::loads(&format!(r#"{{"path":{}}}"#, pyjson::dumps(&Value::str(value)))).unwrap()));
+    for value in [
+        "Write <tool_call><function=ping> as text",
+        "Write <tool_call>\n<function=ping> as text",
+        "Write <tool_call><function=ping></function></tool_call> as text",
+        r#"'{"example":"<tool_call><function=ping>"}'"#,
+    ] {
+        for (open, close) in [("\n", "\n"), ("", "")] {
+            let call = format!("<tool_call>\n<function=read>\n<parameter=path>{open}{value}{close}</parameter>\n</function>\n</tool_call>");
+            assert_eq!(parse(&call), [read(value)], "{value}");
+            assert_eq!(parse(&format!("{call}\n{next}")), [read(value), read("c.py")], "{value}");
+        }
+    }
+    // A cut value runs into the next call. The boundary is not sure, so neither call comes out.
+    for cut in ["", "\n</function>\n</tool_call>"] {
+        let cut = format!("<tool_call>\n<function=read>\n<parameter=path>\nold.py{cut}\n");
+        assert_eq!(parse(&format!("{cut}{next}")), []);
+        assert_eq!(parse(&format!("{cut}{next}\n{next}")), [read("c.py")]);
+        assert_eq!(parse(&format!("{cut}<tool_call>\n<function=ping>\n</function>\n</tool_call>")), []);
+    }
+}
+
 proptest! {
     #![proptest_config(ProptestConfig { cases: 768, ..ProptestConfig::default() })]
 

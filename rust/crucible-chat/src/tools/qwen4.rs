@@ -251,8 +251,14 @@ pub fn parse_qwen4_function(
 
 static TOOLCALL_HEAD: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"<tool_call>(?:\r?\n)?<function=[^<>\r\n]*>").expect("pattern"));
-static TOOLCALL_TAIL: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"</function>(?:\r?\n)?</tool_call>").expect("pattern"));
+/// The tags that can come next in a call: a parameter, the end tags, or the next call.
+static TOOLCALL_TAG: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"<parameter=|</function>(?:\r?\n)?</tool_call>|<tool_call>(?:\r?\n)?<function=[^<>\r\n]*>")
+        .expect("pattern")
+});
+/// A value that holds this ran into the next call.
+static CALL_IN_VALUE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"<function=[^<>\r\n]*>\s*<parameter=").expect("pattern"));
 static TOOLCALL_FULL: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"(?s)\A<tool_call>(?:\r?\n<function=(?P<name>[^<>\r\n]*?)>(?:\r?\n(?P<body>.*?))?\r?\n</function>\r?\n</tool_call>|(?:\r?\n)?<function=(?P<name2>[^<>\r\n]*?)>(?:\r?\n)?(?P<body2>.*?)</function>(?:\r?\n)?</tool_call>)\z",
@@ -323,36 +329,61 @@ fn decode_detector_call(name: &str, body: &str, tools: &[Value]) -> ToolResult<O
     Ok(Some((name.to_string(), parse_parameters(&body, schemas, root)?)))
 }
 
-/// The end of the call whose body starts at text[read..]: its first end tags outside a parameter value.
-/// framed: a value that starts with a line end also ends with one, so an end tag inside its lines is data.
-fn detector_call_end(text: &str, mut read: usize, framed: bool) -> Option<usize> {
-    loop {
-        let tail = TOOLCALL_TAIL.find_at(text, read)?;
-        let Some(open) = text[read..tail.start()].find(PARAMETER_OPEN) else { return Some(tail.end()) };
-        read += open;
-        let Some((value, _)) = match_at(&PARAMETER, text, read) else {
-            read += PARAMETER_OPEN.len();
-            continue;
-        };
-        let lines = framed && text[value..].starts_with(['\r', '\n']);
-        read = value + text[value..].find(if lines { "\n</parameter>" } else { PARAMETER_CLOSE })?;
-    }
+/// What follows the function tag of a call.
+enum CallEnd {
+    /// The index after its end tags. joined: a cut value ran into the next call, so its text is of two calls.
+    At { end: usize, joined: bool },
+    /// The next call starts here, and this one has no end tags.
+    Next(usize),
+    Open,
 }
 
-/// A call ends before the next call starts, so a match never joins two calls. finished: no more text comes.
+/// The end of the call whose body starts at text[read..]. Tags in a parameter value are data. A value that starts with
+/// a line end also ends with one, so an end tag inside its lines is data. finished: no more text comes.
+fn detector_call_end(text: &str, mut read: usize, finished: bool) -> CallEnd {
+    let mut joined = false;
+    while let Some(tag) = TOOLCALL_TAG.find_at(text, read) {
+        if tag.as_str().starts_with(TOOL_CALL_OPEN) {
+            return CallEnd::Next(tag.start());
+        }
+        if tag.as_str() != PARAMETER_OPEN {
+            return CallEnd::At { end: tag.end(), joined };
+        }
+        let Some((value, _)) = match_at(&PARAMETER, text, tag.start()) else {
+            read = tag.end();
+            continue;
+        };
+        let close = |tag: &str| text[value..].find(tag).map(|at| value + at);
+        let runs_on = |end: usize| CALL_IN_VALUE.is_match(&text[value..end]);
+        let lines = value == text.len() || text[value..].starts_with(['\r', '\n']);
+        read = match close("\n</parameter>").filter(|_| lines) {
+            Some(end) if !runs_on(end) => end,
+            None if lines && !finished => return CallEnd::Open,
+            _ => {
+                let Some(end) = close(PARAMETER_CLOSE) else { return CallEnd::Open };
+                joined |= runs_on(end);
+                end
+            }
+        };
+    }
+    CallEnd::Open
+}
+
 fn detector_calls(text: &str, tools: &[Value], finished: bool) -> ToolResult<Vec<(String, Dict)>> {
     let (mut calls, mut from) = (Vec::new(), 0);
     while let Some(head) = TOOLCALL_HEAD.find_at(text, from) {
-        let next = TOOLCALL_HEAD.find_at(text, head.end()).map(|next| next.start());
-        let own = &text[..next.unwrap_or(text.len())];
-        let end = detector_call_end(own, head.end(), true)
-            .or_else(|| detector_call_end(own, head.end(), false).filter(|_| finished || next.is_some()));
-        if let Some(caps) = end.and_then(|end| TOOLCALL_FULL.captures(&text[head.start()..end])) {
-            let (name, body) = capture_pair(&caps, "name", "body");
-            calls.extend(decode_detector_call(name, body, tools)?);
-        }
-        let Some(resume) = end.or(next) else { break };
-        from = resume;
+        from = match detector_call_end(text, head.end(), finished) {
+            CallEnd::Open => break,
+            CallEnd::Next(next) => next,
+            CallEnd::At { end, joined: true } => end,
+            CallEnd::At { end, joined: false } => {
+                if let Some(caps) = TOOLCALL_FULL.captures(&text[head.start()..end]) {
+                    let (name, body) = capture_pair(&caps, "name", "body");
+                    calls.extend(decode_detector_call(name, body, tools)?);
+                }
+                end
+            }
+        };
     }
     Ok(calls)
 }

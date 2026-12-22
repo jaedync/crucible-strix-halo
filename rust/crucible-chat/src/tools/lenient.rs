@@ -464,6 +464,13 @@ impl ToolOutput {
         starts.filter(|&at| self.starts_call(&body[at..], end)).find(|&at| glm_complete(&body[..at]))
     }
 
+    /// The advertised parameters of a function.
+    fn properties(&self, name: &str, b: &mut WorkBudget) -> ToolResult<&Value> {
+        let Some(definition) = self.definitions.get(name) else { return Ok(&EMPTY_DICT) };
+        let root = dict_get(definition, "parameters", &EMPTY_DICT)?;
+        Ok(resolve(root, root, 0, b)?.get("properties").unwrap_or(&EMPTY_DICT))
+    }
+
     /// A value without its end tag runs into the next call or parameter and takes the end tag there. The joined value
     /// holds the tags between them. Such a call is malformed. Single tags in a value are data, and so is a JSON value.
     fn unjoined(&self, call: Value) -> ToolResult<Value> {
@@ -473,14 +480,7 @@ impl ToolOutput {
         if !arguments.contains("<parameter") && !arguments.contains("<arg_") {
             return Ok(call);
         }
-        let mut b = WorkBudget::new();
-        let properties = match self.definitions.get(name) {
-            Some(definition) => {
-                let root = dict_get(definition, "parameters", &EMPTY_DICT)?;
-                resolve(root, root, 0, &mut b)?.get("properties").unwrap_or(&EMPTY_DICT)
-            }
-            None => &EMPTY_DICT,
-        };
+        let properties = self.properties(name, &mut WorkBudget::new())?;
         let values = pyjson::loads(arguments).map_err(|e| ToolError::Value(e.to_string()))?;
         let joined = |value: &str| {
             if self.flavor == Flavor::Glm5Next && ARGUMENT_HEAD.is_match(value) {
@@ -490,8 +490,9 @@ impl ToolOutput {
                 let inline = head.name("inline");
                 let mut groups = head.iter().skip(1).flatten().filter(|group| Some(*group) != inline);
                 groups.next().is_none_or(|key| {
-                    let key = pystr::strip(key.as_str());
-                    properties.get(key).is_some() && (inline.is_none() || values.get(key).is_none())
+                    let names = [key.as_str(), pystr::strip(key.as_str())];
+                    let key = names.into_iter().find(|key| properties.get(key).is_some());
+                    key.is_some_and(|key| inline.is_none() || values.get(key).is_none())
                 })
             })
         };
@@ -554,10 +555,12 @@ impl ToolOutput {
             let open = named_tag_grows(&text[at..], FUNCTION_OPEN);
             return Ok(if open { Body::Open } else { Body::Off("function_tag") });
         };
-        if name.contains(['\r', '\n']) {
-            respelled.push(Respelled { at, end: index, tag: format!("{FUNCTION_OPEN}{}>", pystr::strip(name)) });
+        let trimmed = pystr::strip(name);
+        if trimmed != name {
+            respelled.push(Respelled { at, end: index, tag: format!("{FUNCTION_OPEN}{trimmed}>") });
         }
-        let strict = strict_parameters(pystr::strip(name), &self.definitions, &mut b)?;
+        let strict = strict_parameters(trimmed, &self.definitions, &mut b)?;
+        let properties = self.properties(trimmed, &mut b)?;
         loop {
             index = space_end(text, index);
             let rest = &text[index..];
@@ -574,7 +577,9 @@ impl ToolOutput {
                 let open = [END, START].iter().any(|tag| tag.starts_with(rest)) || named_tag_grows(rest, PARAMETER_OPEN);
                 return Ok(if open { Body::Open } else { Body::Off("parameter_tag") });
             };
-            let key = pystr::strip(raw_key);
+            // A property can have spaces around its name.
+            let exact = !raw_key.contains(['\r', '\n']) && properties.get(raw_key).is_some();
+            let key = if exact { raw_key } else { pystr::strip(raw_key) };
             if key != raw_key {
                 respelled.push(Respelled { at: index, end: value, tag: format!("{PARAMETER_OPEN}{key}>") });
             }

@@ -760,10 +760,11 @@ Without a grammar, the server also reads these call forms, which other models an
   it. A `<tool_call>` with other text after it is a mention. A call that `max_tokens` or a `stop` string cuts before
   that point, or that ends inside a parameter, stays an `incomplete_call`.
 - White space or line ends around the name in `<function=NAME>` and `<parameter=NAME>`, for example a line end before
-  the `>`. The name itself must be on one line.
+  the `>`. The name itself must be on one line. An advertised name that has these spaces stays as it is.
 - A DSML parameter tag without its `string` attribute (`<｜DSML｜ parameter name="limit">5`), or with a colon in place
   of the attribute and the `>` (`<｜DSML｜ parameter name="limit": 5`). The schema then gives the type of the value: a
-  declared string is text, and other values are JSON if they parse. A JSON string after a colon gives its content.
+  declared string is text, and other values are JSON if they parse. A JSON string after a colon gives its content. If that
+  string has a broken Unicode escape (such as `"\ud800"`), the call is malformed.
 - A DeepSeek DSML block that the model spells with ordinary tokens. It is a call only when it starts a line outside a
   Markdown code block, ends the turn, and holds valid calls with the exact names of advertised functions that are not
   strict. The same rule applies at the end of reasoning that has no `</think>`. DSML text in prose, in closed
