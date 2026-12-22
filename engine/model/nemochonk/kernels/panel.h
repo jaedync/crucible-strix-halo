@@ -311,12 +311,13 @@ __device__ __forceinline__ void FirstBody(PanelStage& stage,PanelExpert w,const 
   }
 }
 
+// Tiles of at most `skip` routes belong to the short prompt kernel.
 template<bool Packed=false>
 static __global__ void __launch_bounds__(128) PackedW1(
-    ExpertTable table,const Tile* tiles,const uint16_t* x,uint16_t* y,const uint16_t* activation,int slots) {
+    ExpertTable table,const Tile* tiles,const uint16_t* x,uint16_t* y,const uint16_t* activation,int slots,int skip) {
   const Tile tile=tiles[blockIdx.y];
   const int span=tile.span;
-  if (!span || tile.expert==kExperts) return;
+  if (span<=skip || tile.expert==kExperts) return;
   __shared__ PanelStage stage;
   PanelExpert w{table[tile.expert],table[tile.expert+kExperts],activation,slots,tile.first};
   if (span<=16) FirstBody<16,Packed>(stage,w,x,y,span);

@@ -197,12 +197,15 @@ static void CompactPlans() {
 }
 
 // Compare both production panels with the original kernels on incomplete
-// strips, merged panels, padding IDs and consecutive full panels.
-static void PrefillExperts(ExpertTable table,ExpertTable packed,bool down) {
+// strips, merged panels, padding IDs and consecutive full panels. A short
+// prompt has at most 16 routes for each expert and never uses the W1 panel.
+static void PrefillExperts(ExpertTable table,ExpertTable packed,bool down,bool few=false) {
   const int k=down ? 4096 : 768;
   std::vector<int> routes;
   int expert=1;
-  for (int count:{1,16,17,32,33,48,49,64,65,79,80,81,95,96,97,111,112,113,127,128,129,253,509})
+  const std::vector<int> small{1,2,3,7,8,9,15,16},
+      many{1,16,17,32,33,48,49,64,65,79,80,81,95,96,97,111,112,113,127,128,129,253,509};
+  for (int count:few ? small : many)
     routes.insert(routes.end(),count,expert++);
   routes.insert(routes.end(),135,-1);
   std::shuffle(routes.begin(),routes.end(),rng);
@@ -220,7 +223,7 @@ static void PrefillExperts(ExpertTable table,ExpertTable packed,bool down) {
     const dim3 grid(12,bound);
     linear::TiledKernel<4096,true,true><<<dim3(12,ref_tiles.n),128>>>(table,ref_tiles.ptr,perm.ptr,x.ptr,ref.ptr,false,slots);
     NK_CHECK(hipGetLastError());
-    linear::PackedW2<<<grid,128>>>(packed,tiles.ptr,perm.ptr,x.ptr,out.ptr,slots);
+    linear::PackedW2<<<grid,128>>>(packed,tiles.ptr,perm.ptr,x.ptr,out.ptr,slots,0);
     NK_CHECK(hipGetLastError());
     Check(out,ref.Get(),ref.n);
   } else {
@@ -232,9 +235,15 @@ static void PrefillExperts(ExpertTable table,ExpertTable packed,bool down) {
     const dim3 grid(32,bound);
     linear::ExpertPanelKernel<768><<<dim3(32,ref_tiles.n),128>>>(table,ref_tiles.ptr,perm.ptr,x.ptr,ref.ptr,true,activation.ptr,slots);
     NK_CHECK(hipGetLastError());
-    linear::PackedW1<true><<<grid,128>>>(packed,tiles.ptr,x.ptr,out.ptr,activation.ptr,slots);
+    linear::PackedW1<true><<<grid,128>>>(packed,tiles.ptr,x.ptr,out.ptr,activation.ptr,slots,0);
     NK_CHECK(hipGetLastError());
     assert(ref.Get()==out.Get());
+    // A long pass launches the wide kernel only.
+    for (int rows:{few ? 16 : 512,linear::kShortPass,linear::kShortPass+1}) {
+      NK_CHECK(hipMemset(out.ptr,0xff,out.n*sizeof(uint16_t)));
+      NK_CHECK(brief::First(packed,tiles.ptr,x.ptr,out.ptr,activation.ptr,slots,rows));
+      assert(ref.Get()==out.Get());
+    }
   }
 }
 
@@ -274,6 +283,7 @@ static void Experts(bool down) {
   }
   Buffer<const uint8_t*> packed(planes);
   PrefillExperts(table.ptr,packed.ptr,down);
+  if (!down) PrefillExperts(table.ptr,packed.ptr,down,true);
   Buffer<float> x(Input(320*k)), y(321*n), one(320*n);
   Buffer<int> perm(320), ordinal(320);
   Buffer<Tile> tiles(TileBound(320));

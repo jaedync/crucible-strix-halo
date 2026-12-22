@@ -334,6 +334,18 @@ For complete 128-row panels, the residual kernel can write the GDP input and the
 The GDP and expert projections use the layout that the residual kernel produced.
 Each GDP head keeps its state in registers. The waves filter, update and gate successive tiles in the same launch.
 
+A short prompt pass has few rows for each weight, so its speed depends on the weight reads in flight. These kernels keep several reads in flight:
+
+| Kernel | Used for |
+|---|---|
+| `brief::FirstW1` | Expert W1 with at most 16 routes |
+| `sparse::PromptW2` | Expert W2 with at most 8 routes. It skips each pair of inputs that is zero in every route |
+| `brief::Dense` | Dense products with at most 64 rows |
+| `trunk::FrontPrefillGdp` | The four GDP projections of a trunk sidecar, in one launch for each 512 rows |
+
+A pass of more than 1,024 rows uses only the wide expert kernels.
+Each kernel applies the operations of the wide kernel in the same order, so the logits have the same bits for every split of a prompt.
+
 For N slots, add these allowances to the base:
 
 - `(N - 1) × (6440 × C bytes + 272 MiB)` for the other caches, live banks, verification states and prior logits.

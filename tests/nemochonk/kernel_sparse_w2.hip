@@ -5,6 +5,7 @@
 #include "w2_fixture.h"
 #include "../../engine/model/nemochonk/kernels/batch_decode.h"
 #include "../../engine/model/nemochonk/kernels/sparse_decode.h"
+#include "../../engine/model/nemochonk/kernels/sparse_prompt.h"
 #include "../../engine/model/nemochonk/kernels/tiled.h"
 
 #include <cmath>
@@ -60,7 +61,7 @@ struct Weights {
   // Mostly palette values. Some words escape, some hold the full tag.
   static std::vector<uint8_t> Exponents() {
     std::vector<uint8_t> v(w2::kScaleCodes);
-    for (auto& e:v) e=rng()%997 ? 119+rng()%4 : 100+rng()%26;
+    for (auto& e:v) e=rng()%997 ? 119+rng()%4 : rng()%9 ? 100+rng()%26 : rng()%3;
     for (int b=0;b<128;++b) for (int r=0;r<16;++r) v[w2::Row(r)*128+b]=122;
     return v;
   }
@@ -112,12 +113,14 @@ void Decode(const Weights& w,int rows,Pattern pattern) {
 }
 
 // The prompt panel reads the same columns. Compare each tile width with the
-// 16-row reference on the striped layout.
-void Prefill(const Weights& w,Pattern pattern) {
+// 16-row reference on the striped layout. A pass of eight rows launches the
+// sparse kernel only. It must also clear a wide tile of padding routes.
+void Prefill(const Weights& w,Pattern pattern,bool brief) {
+  const std::vector<int> few{1,2,3,4,5,7,8},many{1,2,3,4,5,7,8,9,16,17,32,48,49,64,96,97,128,131};
   std::vector<int> ids;
   int expert=0;
-  for (int count:{1,16,17,32,48,49,64,96,97,128,131}) ids.insert(ids.end(),count,expert++);
-  ids.push_back(-1);
+  for (int count:brief ? few : many) ids.insert(ids.end(),count,expert++);
+  ids.insert(ids.end(),brief ? 20 : 1,-1);
   std::shuffle(ids.begin(),ids.end(),rng);
   const int slots=ids.size(),bound=TileBound<128>(slots),reference=TileBound(slots);
   std::vector<float> rows(size_t(slots)*kIn);
@@ -138,9 +141,16 @@ void Prefill(const Weights& w,Pattern pattern) {
     strips[(size_t(k/64)*slots+r)*64+k%64]=format::Bfloat(prepared[size_t(order[r])*kIn+k]);
   Buffer<uint16_t> packed(strips);
   NK_CHECK(hipMemset(y.ptr,0xff,y.n*sizeof(float)));
-  linear::PackedW2<<<dim3(kOut/64,bound),128>>>(w.sparse.ptr,tiles.ptr,perm.ptr,packed.ptr,y.ptr,slots);
+  linear::PackedW2<<<dim3(kOut/64,bound),128>>>(w.sparse.ptr,tiles.ptr,perm.ptr,packed.ptr,y.ptr,slots,0);
   NK_CHECK(hipGetLastError());
   Same(std::string("prefill ")+names[pattern],y,ref,ref.n);
+  // Small tiles take the sparse kernel and the others keep the dense panel. A
+  // long pass launches the dense panel only.
+  for (int rows:{brief ? 8 : 128,linear::kShortPass,linear::kShortPass+1}) {
+    NK_CHECK(hipMemset(y.ptr,0xff,y.n*sizeof(float)));
+    NK_CHECK(sparse::Prompt(w.sparse.ptr,tiles.ptr,perm.ptr,packed.ptr,y.ptr,slots,rows));
+    Same("prompt rows="+std::to_string(rows)+" "+names[pattern],y,ref,ref.n);
+  }
 }
 }  // namespace
 
@@ -148,7 +158,7 @@ int main() {
   const Weights w;
   for (int p=0;p<kPatterns;++p) {
     for (int rows:{1,2,3,4,5,8,16,128}) Decode(w,rows,Pattern(p));
-    Prefill(w,Pattern(p));
+    for (bool brief:{false,true}) Prefill(w,Pattern(p),brief);
   }
   std::puts("PASS sparse W2 matches the dense decode and the prefill tile bitwise");
 }
