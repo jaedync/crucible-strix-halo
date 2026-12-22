@@ -151,29 +151,27 @@ fn memory_fit_exact_inkling2_1m_kv_and_conv_math() {
     let fixed_conv: u64 = 48 * (2 * 1024 + 2 * 2304) * 4 * 4;
     assert_eq!(fixed_conv, 5_111_808);
 
-    // H6: Live GPU allocator (gpu_state.h) uses FP32 KV (4 B/elem = 320 MiB SWA + 64 GiB full at 1M).
-    let fixed_swa_fp32: u64 = 320 * MIB;
-    assert_eq!(memory_fit::INKLING2_GPU_KV_ELEM_BYTES, 4);
-    assert_eq!(memory_fit::inkling2_stream_bytes(&cfg_no_mtp, 32_768, false), fixed_swa_fp32 + 2 * GIB + fixed_conv);
-    assert_eq!(
-        memory_fit::inkling2_stream_bytes(&cfg_no_mtp, 1_048_576, false),
-        fixed_swa_fp32 + 64 * GIB + fixed_conv
-    );
-    let mtp_1m_fp32 = 16 * MIB + 8 * GIB;
+    // The GPU allocator (gpu_state.h) stores target KV as BF16 (2 B/elem = 160 MiB SWA + 32 GiB full at 1M).
+    // MTP KV (gpu_mtp_state.h) stays FP32 (4 B/elem = 16 MiB + 8 GiB at 1M).
+    let fixed_swa: u64 = 160 * MIB;
+    assert_eq!(memory_fit::INKLING2_GPU_KV_ELEM_BYTES, 2);
+    assert_eq!(memory_fit::INKLING2_GPU_MTP_KV_ELEM_BYTES, 4);
+    assert_eq!(memory_fit::inkling2_stream_bytes(&cfg_no_mtp, 32_768, false), fixed_swa + GIB + fixed_conv);
+    assert_eq!(memory_fit::inkling2_stream_bytes(&cfg_no_mtp, 65_536, false), fixed_swa + 2 * GIB + fixed_conv);
+    assert_eq!(memory_fit::inkling2_stream_bytes(&cfg_no_mtp, 1_048_576, false), fixed_swa + 32 * GIB + fixed_conv);
     assert_eq!(
         memory_fit::inkling2_stream_bytes(&cfg_mtp, 1_048_576, true),
-        fixed_swa_fp32 + 64 * GIB + fixed_conv + mtp_1m_fp32
+        fixed_swa + 32 * GIB + fixed_conv + 16 * MIB + 8 * GIB
     );
 
-    // BF16 KV formula (2 B/elem = 160 MiB SWA + 32 GiB full + 8 MiB/4 GiB MTP at 1M) matches state.h.
-    let fixed_swa_bf16: u64 = 160 * MIB;
+    // Uniform widths: FP32 doubles the target KV, and BF16 for both matches state.h.
     assert_eq!(
-        memory_fit::inkling2_stream_bytes_with_kv_bytes(&cfg_no_mtp, 1_048_576, false, 2),
-        fixed_swa_bf16 + 32 * GIB + fixed_conv
+        memory_fit::inkling2_stream_bytes_with_kv_bytes(&cfg_no_mtp, 1_048_576, false, 4, 4),
+        320 * MIB + 64 * GIB + fixed_conv
     );
     assert_eq!(
-        memory_fit::inkling2_stream_bytes_with_kv_bytes(&cfg_mtp, 1_048_576, true, 2),
-        fixed_swa_bf16 + 32 * GIB + fixed_conv + 8 * MIB + 4 * GIB
+        memory_fit::inkling2_stream_bytes_with_kv_bytes(&cfg_mtp, 1_048_576, true, 2, 2),
+        fixed_swa + 32 * GIB + fixed_conv + 8 * MIB + 4 * GIB
     );
 }
 
@@ -259,16 +257,16 @@ fn uma_fit_and_zero_config_enforce_96g_and_128g_inkling2_budgets() {
     assert_eq!(d128.ctx, 262_144);
     assert_eq!(d128.conversation_cache_mib, 9700);
 
-    // H6: With FP32 GPU KV (~18.33 GiB/stream at 256K + MTP), 96 GiB UMA selects 3 x 256K (not 4 x 256K OOM!).
+    // With BF16 target KV (~10.17 GiB/stream at 256K + MTP), 96 GiB UMA selects 4 x 256K.
     let d96 = uma_fit::recommend_defaults(&host_96, &fp, false).unwrap();
-    assert_eq!(d96.streams, 3);
+    assert_eq!(d96.streams, 4);
     assert_eq!(d96.ctx, 262_144);
     assert_eq!(d96.conversation_cache_mib, 4096);
 
-    // Tighter 96 GB host (e.g., 50 GiB available) steps down cleanly instead of OOMing.
+    // Tighter 96 GB host (e.g., 37 GiB available) steps down cleanly instead of OOMing.
     let host_96_busy = HostMemory {
         mem_total_kb: Some(93 * KIB_PER_GIB),
-        mem_available_kb: Some(50 * KIB_PER_GIB),
+        mem_available_kb: Some(37 * KIB_PER_GIB),
         hard_cap_kb: None,
         kfd_gfx: vec!["gfx1151".into()],
         class: MemoryClass::Mid96G,
@@ -283,13 +281,14 @@ fn uma_fit_and_zero_config_enforce_96g_and_128g_inkling2_budgets() {
     let hf = HfOptions { offline: true, ..HfOptions::default() };
     let mtp = MtpFetchOptions { offline: true, ..MtpFetchOptions::default() };
 
-    // 1 x 1M native FP32 KV (~72.33 GiB) + 14 GiB weights + 8 GiB reserve + 9.7 GiB cache = 104 GiB: fits 128 GB UMA.
+    // 1 x 1M BF16 KV with FP32 MTP KV (~40.2 GiB) + 14 GiB weights + reserve and cache: fits 128 GB and 96 GB UMA.
     let argv_1m: Vec<String> =
         ["crucible-server", &ckpt_s, "--streams", "1", "--ctx", "1048576"].iter().map(|s| s.to_string()).collect();
     let ok_128 = zero_config::prepare_serve_with(&argv_1m, None, &host_128, &hf, &mtp).unwrap();
     assert!(!ok_128.set_ple_host);
-    // On 96 GB UMA (92 GiB effective budget), 1 x 1M FP32 KV + 14 GiB weights + 12 GiB reserve exceeds budget.
-    let err_96_1m = zero_config::prepare_serve_with(&argv_1m, None, &host_96, &hf, &mtp).unwrap_err();
+    assert!(zero_config::prepare_serve_with(&argv_1m, None, &host_96, &hf, &mtp).is_ok());
+    // A busy 96 GB host (41 GiB effective budget) cannot hold 1 x 1M.
+    let err_96_1m = zero_config::prepare_serve_with(&argv_1m, None, &host_96_busy, &hf, &mtp).unwrap_err();
     assert!(err_96_1m.contains("UMA memory fit refused"), "unexpected error: {err_96_1m}");
 
     // H6 regression: explicit oversized --conversation-cache-mib WITHOUT --streams/--ctx must be refused!
@@ -300,14 +299,14 @@ fn uma_fit_and_zero_config_enforce_96g_and_128g_inkling2_budgets() {
 
     // M3 regression: explicit --host-reserve-mib is enforced, and --short-streams/--short-ctx are priced accurately.
     let argv_big_reserve: Vec<String> =
-        ["crucible-server", &ckpt_s, "--streams", "3", "--ctx", "262144", "--host-reserve-mib", "40000"]
+        ["crucible-server", &ckpt_s, "--streams", "3", "--ctx", "262144", "--host-reserve-mib", "50000"]
             .iter()
             .map(|s| s.to_string())
             .collect();
     let err_res = zero_config::prepare_serve_with(&argv_big_reserve, None, &host_96, &hf, &mtp).unwrap_err();
     assert!(err_res.contains("UMA memory fit refused"), "expected reserve refusal, got: {err_res}");
 
-    // 4 streams = 2 full (256K) + 2 short (32K) fits on 96 GB UMA (whereas 4 full x 256K is refused).
+    // 4 streams = 2 full (256K) + 2 short (32K) fits on 96 GB UMA.
     let argv_split: Vec<String> = [
         "crucible-server",
         &ckpt_s,
@@ -360,7 +359,7 @@ fn uma_fit_and_zero_config_enforce_96g_and_128g_inkling2_budgets() {
     .map(|s| s.to_string())
     .collect();
     // The default Mini target workspace adds 1.02 GiB. Keep the split-context check on the same boundary.
-    let with_workspace = HostMemory { mem_available_kb: Some(51 * KIB_PER_GIB), ..host_96_busy.clone() };
+    let with_workspace = HostMemory { mem_available_kb: Some(38 * KIB_PER_GIB), ..host_96_busy.clone() };
     let r2m1_fit = zero_config::prepare_serve_with(&argv_r2m1_fits, None, &with_workspace, &hf, &mtp);
     assert!(
         r2m1_fit.is_ok(),

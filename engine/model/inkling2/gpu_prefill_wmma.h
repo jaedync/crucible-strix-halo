@@ -29,9 +29,10 @@ __device__ __forceinline__ float WaveMax32(float v) {
 // 1. BQ=16 x BK=32 Wave32 FP16 WMMA Prefill Attention (head_dim == 128, !NumericsExact)
 // ---------------------------------------------------------------------------
 // Grid: (q_heads, ceil(n_tokens / 16)), Block: 128 (4 waves). LDS: 27,840 B (2 WGs/CU).
+template <class Kv = float>
 __global__ void __launch_bounds__(128) InklingAttnPrefillWmmaKernel(
-    const float* __restrict__ q, const float* __restrict__ kv_k, const float* __restrict__ kv_v,
-    const float* __restrict__ k_chunk, const float* __restrict__ v_chunk,
+    const float* __restrict__ q, const Kv* __restrict__ kv_k, const Kv* __restrict__ kv_v,
+    const std::type_identity_t<Kv>* __restrict__ k_chunk, const std::type_identity_t<Kv>* __restrict__ v_chunk,
     const float* __restrict__ bias_table, const float* __restrict__ sinks,
     const float* __restrict__ gate_lin,
     int n_tokens, int pos0, int q_heads, int kv_heads, int rel_ext,
@@ -108,8 +109,8 @@ __global__ void __launch_bounds__(128) InklingAttnPrefillWmmaKernel(
           const bool from_chunk = (k_chunk != nullptr) && (pk >= pos0);
           const size_t k_idx = from_chunk ? size_t(pk - pos0) : size_t(is_full ? pk : (pk % kv_cap));
           const size_t base_off = k_idx * (from_chunk && chunk_pitch ? chunk_pitch : kv_dim) + size_t(kvh) * HD + lane * 4;
-          const float4 kv = *reinterpret_cast<const float4*>((from_chunk ? k_chunk : kv_k) + base_off);
-          const float4 vv = *reinterpret_cast<const float4*>((from_chunk ? v_chunk : kv_v) + base_off);
+          const float4 kv = LoadKv4((from_chunk ? k_chunk : kv_k) + base_off);
+          const float4 vv = LoadKv4((from_chunk ? v_chunk : kv_v) + base_off);
           kh4 = {(_Float16)kv.x, (_Float16)kv.y, (_Float16)kv.z, (_Float16)kv.w};
           vh4 = {(_Float16)vv.x, (_Float16)vv.y, (_Float16)vv.z, (_Float16)vv.w};
         }
@@ -230,9 +231,10 @@ __global__ void __launch_bounds__(128) InklingAttnPrefillWmmaKernel(
 
 // Multi-slot batched verification WMMA attention (BQ=16 x BK=32, 1 WG per (q_head, slot), kv_rows <= 16).
 // Reads each slot's KV cache ONCE across all kv_rows (8x fewer KV reads and 8x fewer WGs than per-row GatedVerifySlots).
+template <class Kv = float>
 __global__ void __launch_bounds__(128) InklingAttnVerifySlotsWmmaKernel(
-    const float* __restrict__ q, SlotBatchPtrs8 kv_ks, SlotBatchPtrs8 kv_vs,
-    SlotBatchPtrs8 stage_ks, SlotBatchPtrs8 stage_vs,
+    const float* __restrict__ q, SlotPointers<Kv> kv_ks, SlotPointers<Kv> kv_vs,
+    SlotPointers<Kv> stage_ks, SlotPointers<Kv> stage_vs,
     const float* __restrict__ bias_table, const float* __restrict__ sinks,
     const float* __restrict__ gate_lin,
     SlotBatchMeta8 meta, int n_slots, int kv_rows,
@@ -254,10 +256,10 @@ __global__ void __launch_bounds__(128) InklingAttnVerifySlotsWmmaKernel(
   const int n_q = kv_rows;
   const int pos0 = meta.pos[b];
   const int kv_cap = meta.kv_cap[b];
-  const float* kv_k = kv_ks.ptr[b];
-  const float* kv_v = kv_vs.ptr[b];
-  const float* k_chunk = is_full ? nullptr : stage_ks.ptr[b];
-  const float* v_chunk = is_full ? nullptr : stage_vs.ptr[b];
+  const Kv* kv_k = kv_ks.ptr[b];
+  const Kv* kv_v = kv_vs.ptr[b];
+  const Kv* k_chunk = is_full ? nullptr : stage_ks.ptr[b];
+  const Kv* v_chunk = is_full ? nullptr : stage_vs.ptr[b];
   const float inv_sqrt_hd = rsqrtf(float(HD));
 
   __shared__ __align__(16) _Float16 s_q[BQ][HD];
@@ -314,8 +316,8 @@ __global__ void __launch_bounds__(128) InklingAttnVerifySlotsWmmaKernel(
           const bool from_chunk = (k_chunk != nullptr) && (pk >= pos0);
           const size_t k_idx = from_chunk ? size_t(pk - pos0) : size_t(is_full ? pk : (pk % kv_cap));
           const size_t base_off = k_idx * kv_dim + size_t(kvh) * HD + lane * 4;
-          const float4 kv = *reinterpret_cast<const float4*>((from_chunk ? k_chunk : kv_k) + base_off);
-          const float4 vv = *reinterpret_cast<const float4*>((from_chunk ? v_chunk : kv_v) + base_off);
+          const float4 kv = LoadKv4((from_chunk ? k_chunk : kv_k) + base_off);
+          const float4 vv = LoadKv4((from_chunk ? v_chunk : kv_v) + base_off);
           kh4 = {(_Float16)kv.x, (_Float16)kv.y, (_Float16)kv.z, (_Float16)kv.w};
           vh4 = {(_Float16)vv.x, (_Float16)vv.y, (_Float16)vv.z, (_Float16)vv.w};
         }

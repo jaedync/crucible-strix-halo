@@ -17,7 +17,7 @@ cc="$ROCM_PATH/bin/hipcc"
 flags=(-O3 -std=c++20 --offload-arch=gfx1151 --rocm-path="$ROCM_PATH"
        -DMODULAR_BUILD=1 -DMODULAR_SKIP_SHARED_GLOBALS=1)
 "$cc" "${flags[@]}" -I. -c engine/exl3/head_screen_tu.hip -o "$OUT/head.o"
-for name in gpu_parity mtp_gpu exl3_gpu dflash_gpu; do
+for name in kv_format_gpu gpu_parity mtp_gpu exl3_gpu dflash_gpu; do
   "$cc" "${flags[@]}" -I. "tests/inkling2/test_inkling2_$name.hip" -x none "$OUT/head.o" -o "$OUT/$name"
 done
 src=tests/inkling2/bench_inkling2.hip
@@ -35,6 +35,7 @@ Use an exclusive GPU interval. Set `SCLK` to the GPU's `pp_dpm_sclk` file for cl
 
 ```bash
 export CRUCIBLE_EXACT=1
+"$OUT/kv_format_gpu"
 "$OUT/gpu_parity"
 "$OUT/mtp_gpu"
 "$OUT/exl3_gpu"

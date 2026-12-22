@@ -292,7 +292,12 @@ BenchArm Rollback() {
     constexpr int width = mini.kv_heads * mini.head_dim;
     for (const auto& slot : st->kv) {
       if (!slot.is_sliding) continue;
-      for (const auto* base : {slot.k, slot.v}) {
+#ifdef INKLING_BASELINE
+      const float* rows_of[] = {reinterpret_cast<const float*>(slot.k), reinterpret_cast<const float*>(slot.v)};
+#else
+      const float* rows_of[] = {slot.K<float>(), slot.V<float>()};
+#endif
+      for (const float* base : rows_of) {
         for (int i = 0; i < rows; ++i) {
           const auto row = Download(base + ((st->pos + i) % slot.capacity) * width, width);
           result.insert(result.end(), row.begin(), row.end());

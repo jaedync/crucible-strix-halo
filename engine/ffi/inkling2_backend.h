@@ -361,10 +361,13 @@ struct Inkling2Request {
   int64_t draft_accepted = 0;
   int64_t draft_steps = 0;
 
-  Inkling2Request(uint64_t req_id, uint64_t gen, OpenRequest r, const crucible::inkling2::Inkling2Geometry& g, int ctx)
+  template <class... StateArgs>
+  Inkling2Request(uint64_t req_id, uint64_t gen, OpenRequest r, const crucible::inkling2::Inkling2Geometry& g, int ctx,
+                  StateArgs... state_args)
       : id(req_id), slot_generation(gen), req(std::move(r)), sampling_opts(SamplingOptionsFromRequest(req)),
         phase(req.phases.Initial()),
-        penalties(sampling::RequestPenalties(req.ids, sampling_opts, req.phases, g.unpadded_vocab)), state(g, ctx) {
+        penalties(sampling::RequestPenalties(req.ids, sampling_opts, req.phases, g.unpadded_vocab)),
+        state(g, ctx, state_args...) {
     state.route = RouteFor(phase);
   }
 

@@ -15,6 +15,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 namespace crucible::inkling2 {
@@ -313,13 +314,31 @@ inline Inkling2ArenaPlan PlanInkling2Exl3Arenas(const Inkling2Geometry& g, int a
   return plan;
 }
 
+// Storage of the target K and V rows. With activation rounding every KV writer stores a BF16 value, so the low half
+// of each FP32 word is zero. kBf16 keeps only the high half, and a 16-bit shift restores the exact FP32 word.
+// Runs without activation rounding need kF32. The short-convolution rings are always FP32.
+enum class KvFormat : uint8_t { kF32, kBf16 };
+
+inline constexpr size_t KvElemBytes(KvFormat f) { return f == KvFormat::kBf16 ? sizeof(uint16_t) : sizeof(float); }
+
+template <class Kv>
+  requires(std::is_same_v<Kv, float> || std::is_same_v<Kv, uint16_t>)
+inline constexpr KvFormat kKvFormatOf = std::is_same_v<Kv, uint16_t> ? KvFormat::kBf16 : KvFormat::kF32;
+
+// Calls fn.operator()<Kv>() with the element type of the format.
+template <class Fn>
+inline decltype(auto) WithKvElement(KvFormat f, Fn&& fn) {
+  return f == KvFormat::kBf16 ? fn.template operator()<uint16_t>() : fn.template operator()<float>();
+}
+
 // Pure-host checked byte sizing for GPU device state and activation workspace (testable on CPU).
 struct Inkling2StateBytesPlan {
   size_t kv_pool_bytes = 0;
   size_t conv_pool_bytes = 0;
 };
 
-inline Inkling2StateBytesPlan PlanInkling2StateBytes(const Inkling2Geometry& g, int max_context) {
+inline Inkling2StateBytesPlan PlanInkling2StateBytes(const Inkling2Geometry& g, int max_context,
+                                                     KvFormat format = KvFormat::kF32) {
   if (!g.IsValid() || max_context <= 0) {
     throw std::invalid_argument("inkling2: invalid GPU state geometry or max_ctx");
   }
@@ -337,7 +356,7 @@ inline Inkling2StateBytesPlan PlanInkling2StateBytes(const Inkling2Geometry& g, 
     conv_elems = CheckedAddBytes(conv_elems, CheckedMulBytes(2, conv_kv));
     conv_elems = CheckedAddBytes(conv_elems, CheckedMulBytes(2, conv_d));
   }
-  return {CheckedMulBytes(kv_elems, sizeof(float)), CheckedMulBytes(conv_elems, sizeof(float))};
+  return {CheckedMulBytes(kv_elems, KvElemBytes(format)), CheckedMulBytes(conv_elems, sizeof(float))};
 }
 
 // Keep half inputs within the multi-row LDS budget. The 9216-wide draft
@@ -371,11 +390,13 @@ inline constexpr int AttentionSplits(const Inkling2Geometry& g, int capacity, in
   return int(std::min(size_t(kMaxSplits), floats / per_split));
 }
 // During attention the gate/up buffer is idle. Each half can hold one pitched SWA plane.
-inline constexpr size_t SwaChunkPitch(size_t width, size_t rows, size_t plane_capacity) {
+// Widths and capacities count elements. The pad is 256 bytes for both KV formats.
+inline constexpr size_t SwaChunkPitch(size_t width, size_t rows, size_t plane_capacity,
+                                      size_t elem_bytes = sizeof(float)) {
   constexpr size_t page = 4096 / sizeof(float);
   constexpr size_t limit = (4u << 20) / sizeof(float);
   if (!rows || !width || width >= limit || width % page) return width;
-  const size_t padded = width + 256 / sizeof(float);
+  const size_t padded = width + 256 / elem_bytes;
   return padded <= plane_capacity / rows ? padded : width;
 }
 
@@ -390,10 +411,11 @@ inline constexpr int Exl3ChunkRows(int input, int remaining, int capacity) {
 
 // Each lane owns one channel. Ascending convolution writes consume older
 // history before overwriting it. A long prefix can wrap a short KV ring.
+template <class T>
 #if defined(__HIPCC__)
 __host__ __device__
 #endif
-inline void CommitVerifyChannel(float* live, const float* staged, size_t first_channel, int width,
+inline void CommitVerifyChannel(T* live, const T* staged, size_t first_channel, int width,
                                 int capacity, int stride, int pos, int keep, bool sliding, int c) {
   if (c >= width || !capacity) return;
   live += first_channel * capacity + c;

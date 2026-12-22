@@ -27,6 +27,7 @@ struct ForwardGraphKey {
   int kv_splits = 0;
   Inkling2Route route;  // The router and expert launches capture the active count and normalization.
   bool bf16_act = false;
+  int kv_elem_bytes = 4;      // Selects the KV kernels and fixes the row offsets inside the KV arena.
   bool numerics_exact = false;
   uintptr_t weights = 0;      // Inkling2DeviceWeights identity (bound at construction).
   uintptr_t kv_base = 0;      // Inkling2DeviceState::kv_arena.base

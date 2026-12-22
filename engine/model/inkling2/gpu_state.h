@@ -39,6 +39,28 @@ struct DeviceKvSlot {
   float* v = nullptr;  // [capacity, kv_dim]
 };
 
+// K and V rows of one target attention visit. The typed accessors refuse an element type that differs from the
+// allocation, so no reader can take FP32 rows for BF16 rows.
+struct TargetKvSlot {
+  bool is_sliding = false;
+  int capacity = 0;
+  KvFormat format = KvFormat::kF32;
+  uint8_t* k = nullptr;  // [capacity, kv_dim]
+  uint8_t* v = nullptr;  // [capacity, kv_dim]
+
+  template <class Kv>
+  Kv* K() const { return Typed<Kv>(k); }
+  template <class Kv>
+  Kv* V() const { return Typed<Kv>(v); }
+
+ private:
+  template <class Kv>
+  Kv* Typed(uint8_t* p) const {
+    if (format != kKvFormatOf<Kv>) throw std::logic_error("inkling2: KV element type differs from the state format");
+    return reinterpret_cast<Kv*>(p);
+  }
+};
+
 struct DeviceConvSlot {
   int hist_len = 0;       // sconv_kernel - 1
   float* k = nullptr;     // [hist_len, kv_dim]
@@ -52,17 +74,19 @@ struct Inkling2DeviceState {
   Inkling2Route route;
   int max_ctx = 0;
   int pos = 0;
+  KvFormat kv_format;
 
   DeviceArena kv_arena;
   DeviceArena conv_arena;
   size_t kv_pool_bytes = 0;
   size_t conv_pool_bytes = 0;
 
-  std::vector<DeviceKvSlot> kv;
+  std::vector<TargetKvSlot> kv;
   std::vector<DeviceConvSlot> conv;
 
-  Inkling2DeviceState(const Inkling2Geometry& g, int max_context) : geom(g), max_ctx(max_context), pos(0) {
-    const Inkling2StateBytesPlan plan = PlanInkling2StateBytes(g, max_context);
+  Inkling2DeviceState(const Inkling2Geometry& g, int max_context, KvFormat format = KvFormat::kF32)
+      : geom(g), max_ctx(max_context), pos(0), kv_format(format) {
+    const Inkling2StateBytesPlan plan = PlanInkling2StateBytes(g, max_context, format);
     kv_pool_bytes = plan.kv_pool_bytes;
     conv_pool_bytes = plan.conv_pool_bytes;
 
@@ -89,6 +113,7 @@ struct Inkling2DeviceState {
       const size_t slot_kv = CheckedMulBytes(size_t(cap), kv_dim);
       kv[slot].is_sliding = !s.is_full;
       kv[slot].capacity = cap;
+      kv[slot].format = format;
       kv_k_off[slot] = kv_elems;
       kv_elems = CheckedAddBytes(kv_elems, slot_kv);
       kv_v_off[slot] = kv_elems;
@@ -109,12 +134,13 @@ struct Inkling2DeviceState {
 
     kv_arena = DeviceArena(kv_pool_bytes);
     conv_arena = DeviceArena(conv_pool_bytes);
-    float* kv_base = reinterpret_cast<float*>(kv_arena.base);
+    uint8_t* kv_base = kv_arena.base;
+    const size_t kv_bytes = KvElemBytes(format);
     float* conv_base = reinterpret_cast<float*>(conv_arena.base);
 
     for (int s = 0; s < apps; ++s) {
-      kv[size_t(s)].k = kv_base ? (kv_base + kv_k_off[size_t(s)]) : nullptr;
-      kv[size_t(s)].v = kv_base ? (kv_base + kv_v_off[size_t(s)]) : nullptr;
+      kv[size_t(s)].k = kv_base ? (kv_base + kv_k_off[size_t(s)] * kv_bytes) : nullptr;
+      kv[size_t(s)].v = kv_base ? (kv_base + kv_v_off[size_t(s)] * kv_bytes) : nullptr;
       conv[size_t(s)].k = conv_base ? (conv_base + ck_off[size_t(s)]) : nullptr;
       conv[size_t(s)].v = conv_base ? (conv_base + cv_off[size_t(s)]) : nullptr;
       conv[size_t(s)].attn = conv_base ? (conv_base + ca_off[size_t(s)]) : nullptr;
@@ -138,29 +164,53 @@ struct Inkling2DeviceState {
 struct Inkling2VerifyStaging {
   Inkling2Geometry geom;
   int max_rows;
+  KvFormat kv_format;
   DeviceArena conv, swa;
   const Inkling2DeviceState* source = nullptr;
   int pos = 0, rows = 0;
 
-  Inkling2VerifyStaging(const Inkling2Geometry& g, int limit) : geom(g), max_rows(limit) {
+  Inkling2VerifyStaging(const Inkling2Geometry& g, int limit, KvFormat format = KvFormat::kF32)
+      : geom(g), max_rows(limit), kv_format(format) {
     if (!g.IsValid() || limit < 2) throw std::invalid_argument("inkling2: invalid verification dimensions");
     const auto kv = CheckedDimProd(g.kv_heads, g.head_dim);
     const auto pair_bytes = CheckedMul3(2, limit, sizeof(float));
     if (g.sconv_kernel > 1) {
       conv = DeviceArena(CheckedMul3(g.LogicalApps(), CheckedAddBytes(kv, g.hidden), pair_bytes));
     }
-    swa = DeviceArena(CheckedMul3(g.TotalSlidingApps(), kv, pair_bytes));
+    swa = DeviceArena(CheckedMul3(g.TotalSlidingApps(), kv, CheckedMul3(2, limit, KvElemBytes(format))));
   }
 
   // The state allocator packs matrices without gaps. Replace the history
   // length with max_rows while preserving its physical (not logical) order.
-  float* Rows(const Inkling2DeviceState& st, float* matrix, bool sliding) const {
-    const auto* base = reinterpret_cast<const float*>(sliding ? st.kv_arena.base : st.conv_arena.base);
-    const int capacity = sliding ? std::min(st.max_ctx, geom.sliding_window) : geom.sconv_kernel - 1;
-    const size_t first_channel = size_t(matrix - base) / capacity;
-    return reinterpret_cast<float*>(sliding ? swa.base : conv.base) + first_channel * max_rows;
+  float* ConvRows(const Inkling2DeviceState& st, const float* matrix) const {
+    return StagedRows(conv, st.conv_arena, matrix, geom.sconv_kernel - 1);
+  }
+  template <class Kv>
+  Kv* KvRows(const Inkling2DeviceState& st, const Kv* matrix) const {
+    if (kv_format != kKvFormatOf<Kv> || st.kv_format != kv_format) {
+      throw std::logic_error("inkling2: verification staging and state use different KV formats");
+    }
+    return StagedRows(swa, st.kv_arena, matrix, std::min(st.max_ctx, geom.sliding_window));
+  }
+
+ private:
+  template <class T>
+  T* StagedRows(const DeviceArena& staged, const DeviceArena& live, const T* matrix, int capacity) const {
+    const size_t first_channel = size_t(matrix - reinterpret_cast<const T*>(live.base)) / capacity;
+    return reinterpret_cast<T*>(staged.base) + first_channel * max_rows;
   }
 };
+
+// BF16 rows hold only values that activation rounding produced. Reject a launch that would store or read others.
+inline void RequireKvFormat(const Inkling2DeviceState& st, bool bf16_act_rounding,
+                            const Inkling2VerifyStaging* verify = nullptr) {
+  if (st.kv_format == KvFormat::kBf16 && !bf16_act_rounding) {
+    throw std::invalid_argument("inkling2: BF16 KV storage needs BF16 activation rounding");
+  }
+  if (verify && verify->kv_format != st.kv_format) {
+    throw std::invalid_argument("inkling2: verification staging and state use different KV formats");
+  }
+}
 
 struct InklingAttnPrepParams {
   const float* h_in;

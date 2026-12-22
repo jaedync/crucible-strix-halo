@@ -31,7 +31,8 @@ impl MoeFit {
         }
         const WEIGHTS: u64 = 989_966_848;
         const FEATURE_BYTES: u64 = 4 * 2304 * 4;
-        const VERIFY: u64 = (48 * (1024 + 2304) + 40 * 1024) * 2 * 17 * 4;
+        // FP32 convolution rows and BF16 sliding K and V rows (Inkling2VerifyStaging).
+        const VERIFY: u64 = (48 * (1024 + 2304) * 4 + 40 * 1024 * 2) * 2 * 17;
         let batch = slots.clamp(1, 8) as u64;
         // The session also keeps a solo verification buffer. Each open slot owns its
         // draft ring and 256 pending tap rows, including slots outside the current batch.
@@ -129,7 +130,7 @@ mod tests {
     fn eight_drafts_include_verification_and_pending_taps() {
         let run = MoeFit { dflash: true, prefill: Some(4096), ..Default::default() };
         // Inkling2GpuSession allocates one extra staging buffer for solo verification.
-        let staging = 9 * 27_295_744;
+        let staging = 9 * 24_510_464;
         let taps = (4096 + 8 * 256) * 9216 * 4;
         let draft = 989_966_848 + 8 * (40 << 20) + 63_913_472;
         assert_eq!(run.inkling_draft_bytes(8, false), draft + staging + taps);

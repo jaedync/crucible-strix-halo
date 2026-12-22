@@ -390,6 +390,7 @@ __global__ void __launch_bounds__(256) InklingCopyStrided2DKernel(
 struct Inkling2DeviceRollbackBuffer {
   Inkling2Geometry geom;
   int max_rows;
+  KvFormat kv_format;
   const Inkling2DeviceState* source = nullptr;
   int captured_pos0 = 0;
   int captured_rows = 0;
@@ -401,11 +402,11 @@ struct Inkling2DeviceRollbackBuffer {
   uint8_t* conv_backup = nullptr;
   uint8_t* swa_backup = nullptr;
 
-  Inkling2DeviceRollbackBuffer(const Inkling2Geometry& g, int max_verify_rows)
-      : geom(g), max_rows(max_verify_rows) {
+  Inkling2DeviceRollbackBuffer(const Inkling2Geometry& g, int max_verify_rows, KvFormat format = KvFormat::kF32)
+      : geom(g), max_rows(max_verify_rows), kv_format(format) {
     if (!g.IsValid() || max_rows <= 0) throw std::invalid_argument("inkling2 gpu rollback: invalid dimensions");
     conv_bytes = PlanInkling2StateBytes(g, std::min(g.max_context, g.sliding_window)).conv_pool_bytes;
-    row_bytes = CheckedMul3(g.kv_heads, g.head_dim, sizeof(float));
+    row_bytes = CheckedMul3(g.kv_heads, g.head_dim, KvElemBytes(format));
     matrices = CheckedMulBytes(g.TotalSlidingApps(), 2);
     backup_pitch = CheckedMulBytes(std::min(max_rows, g.sliding_window), row_bytes);
     const auto bytes = CheckedMulBytes(matrices, backup_pitch);
@@ -415,7 +416,8 @@ struct Inkling2DeviceRollbackBuffer {
   }
 
   void Capture(const Inkling2DeviceState& st, int rows, hipStream_t stream = nullptr) {
-    if (st.geom != geom || rows <= 0 || rows > max_rows || st.conv_pool_bytes != conv_bytes) {
+    if (st.geom != geom || rows <= 0 || rows > max_rows || st.conv_pool_bytes != conv_bytes ||
+        st.kv_format != kv_format) {
       throw std::invalid_argument("inkling2 gpu rollback: incompatible state or row count");
     }
     if (st.pos < 0 || st.pos > st.max_ctx || rows > st.max_ctx - st.pos) {
@@ -429,7 +431,8 @@ struct Inkling2DeviceRollbackBuffer {
   }
 
   void RestorePreVerify(Inkling2DeviceState& st, hipStream_t stream = nullptr) {
-    if (source != &st || st.pos != captured_pos0 + captured_rows || st.geom != geom) {
+    if (source != &st || st.pos != captured_pos0 + captured_rows || st.geom != geom ||
+        st.kv_format != kv_format) {
       throw std::logic_error("inkling2 gpu rollback: missing, stale or mismatched capture");
     }
     source = nullptr;
