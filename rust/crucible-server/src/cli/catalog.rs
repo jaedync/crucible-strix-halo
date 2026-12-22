@@ -516,6 +516,7 @@ pub fn detect_modifiers(dir: &Path, family: &str) -> Vec<String> {
         mods.push("--vision".into());
     }
     if dir.join("ngram_embedding.safetensors").is_file()
+        || (family == "deepseekv41" && dir.join("external_engram.json").is_file())
         || fs::read_dir(dir).ok().is_some_and(|rd| {
             rd.flatten().any(|e| {
                 e.file_name()
@@ -1026,6 +1027,14 @@ mod tests {
         assert!(ds_text_mods.contains(&"NVMe Engram".to_string()), "{ds_text_mods:?}");
         assert!(!ds_text_mods.contains(&"PLE-host".to_string()), "{ds_text_mods:?}");
         assert!(!ds_text_mods.contains(&"--vision".to_string()), "{ds_text_mods:?}");
+
+        let ds_ext = local.join("ds-ext");
+        fs::create_dir_all(&ds_ext).unwrap();
+        fs::write(ds_ext.join("config.json"), r#"{"model_type":"deepseek_v41"}"#).unwrap();
+        fs::write(ds_ext.join("external_engram.json"), r#"{"weight_map":{}}"#).unwrap();
+        let ds_ext_mods = detect_modifiers(&ds_ext, "deepseekv41");
+        assert!(ds_ext_mods.contains(&"NVMe Engram".to_string()), "{ds_ext_mods:?}");
+        assert!(!ds_ext_mods.contains(&"PLE-host".to_string()), "{ds_ext_mods:?}");
 
         let ds_vis = local.join("ds-vis");
         fs::create_dir_all(&ds_vis).unwrap();

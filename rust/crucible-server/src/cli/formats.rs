@@ -1683,9 +1683,13 @@ pub fn deepseekv41_config(checkpoint: &Path) -> Result<DeepseekV41Config, String
 
     let default_engram = if num_layers == DEEPSEEKV41_NUM_LAYERS { vec![1, 14] } else { vec![] };
     let engram_layer_ids = parse_dsv41_int_list(text_cfg, "engram_layer_ids", default_engram)?;
+    let mut seen_engram = std::collections::HashSet::with_capacity(engram_layer_ids.len());
     for &lid in &engram_layer_ids {
         if lid < 0 || lid >= num_layers {
             return Err(format!("deepseek_v41 engram_layer_id out of range: {lid}"));
+        }
+        if !seen_engram.insert(lid) {
+            return Err(format!("deepseek_v41 duplicate engram_layer_id: {lid}"));
         }
     }
     let engram_max_ngram_size =
