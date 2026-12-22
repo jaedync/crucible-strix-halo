@@ -307,12 +307,11 @@ class NoModelByDefaultTest(InstallTestCase):
         log = self.w.dir / "handover.log"
         return log.read_text().splitlines() if log.exists() else []
 
-    def script_with_model(self):
-        """install.sh as it is when the pinned release has setup --model."""
+    def script_without_model(self):
+        """install.sh as it is when the pinned release has no setup --model (pre-v0.52.0)."""
         text = INSTALL.read_text()
-        path = self.w.t / "install-model.sh"
-        aliases = ",".join(m.alias for m in self.packs().CATALOG)
-        path.write_text(text.replace("--pack choice:3.05,4.05,4.18\n", f"--model choice:{aliases},none\n--pack choice:3.05,4.05,4.18\n", 1))
+        path = self.w.t / "install-no-model.sh"
+        path.write_text(re.sub(r'^--model [^\n]*\n', "", text, count=1, flags=re.M))
         return path
 
     @staticmethod
@@ -360,94 +359,105 @@ class NoModelByDefaultTest(InstallTestCase):
         self.assertIn("/crucible api-key", self.w.install().stdout)
 
     def test_setup_runs_only_when_an_option_asks_for_it(self):
+        old = self.script_without_model()
         for args, want in ((("--setup",), "setup"), (("--setup", "--yes", "--no-state-dir"), "setup --yes --no-state-dir"),
-                           (("--pack", "3.05"), "setup --pack 3.05"), (("--pack=4.18", "--yes"), "setup --pack=4.18 --yes"),
-                           (("--model", "flash-next", "--yes"), "setup --yes --pack 4.05"),
+                           (("--pack", "3.05"), "setup --pack 3.05"), (("--pack=4.18", "--yes"), "setup --pack=4.18 --yes")):
+            with self.subTest(args=args):
+                r = self.w.install(*args)
+                self.assertEqual(r.returncode, 0, self.out(r))
+                self.assertEqual(self.runs(), [want])
+                shutil.rmtree(self.w.dir)
+        for args, want in ((("--model", "flash-next", "--yes"), "setup --yes --pack 4.05"),
                            (("--model", "flash-next", "--pack", "4.05"), "setup --pack 4.05"),
                            (("--model=Flash-Next-96g",), "setup --pack 3.05")):
+            with self.subTest(legacy=args):
+                r = self.w.install(*args, script=old)
+                self.assertEqual(r.returncode, 0, self.out(r))
+                self.assertEqual(self.runs(), [want])
+                shutil.rmtree(self.w.dir)
+
+    def test_a_release_with_setup_model_gets_the_alias(self):
+        for args, want in ((("--model", "qwen4", "--yes", "--port", "9000"), "setup --yes --port 9000 --model qwen4"),
+                           (("--model", "flash-next"), "setup --model flash-next"),
+                           (("--model", "flash-next", "--pack", "4.05"), "setup --pack 4.05"),
+                           (("--model=Flash-Next-96g",), "setup --model flash-next-96g")):
             with self.subTest(args=args):
                 r = self.w.install(*args)
                 self.assertEqual(r.returncode, 0, self.out(r))
                 self.assertEqual(self.runs(), [want])
                 shutil.rmtree(self.w.dir)
 
-    def test_a_release_with_setup_model_gets_the_alias(self):
-        script = self.script_with_model()
-        for args, want in ((("--model", "qwen4", "--yes", "--port", "9000"), "setup --yes --port 9000 --model qwen4"),
-                           (("--model", "flash-next"), "setup --model flash-next")):
-            with self.subTest(args=args):
-                r = self.w.install(*args, script=script)
-                self.assertEqual(r.returncode, 0, self.out(r))
-                self.assertEqual(self.runs(), [want])
-                shutil.rmtree(self.w.dir)
-
     def test_a_release_without_setup_model_downloads_with_pull(self):
-        r = self.w.install("--model", "qwen4", "--yes")
+        old = self.script_without_model()
+        r = self.w.install("--model", "qwen4", "--yes", script=old)
         self.assertEqual(r.returncode, 0, self.out(r))
         self.assertEqual(self.runs(), ["pull qwen4"])
         self.assertIn("/crucible serve qwen4", r.stdout)
         shutil.rmtree(self.w.dir)
-        r = self.w.install("--model", "qwen4", FAKE_PULL_RC="1")
+        r = self.w.install("--model", "qwen4", FAKE_PULL_RC="1", script=old)
         self.assertEqual(r.returncode, 4, self.out(r))
         self.assertIn("/crucible pull qwen4", self.out(r))
 
     def test_the_yarn_refusal_is_for_flash_next_only(self):
-        script = self.script_with_model()
         long = ("--ctx", "524288", "--state-dir", "x")
-        r = self.w.install("--dry-run", "--model", "qwen4", *long, script=script)
+        r = self.w.install("--dry-run", "--model", "qwen4", *long)
         self.assertEqual(r.returncode, 0, self.out(r))
         self.assertIn("setup --ctx 524288 --state-dir x --model qwen4", r.stdout)
-        r = self.w.install("--dry-run", "--setup", *long, script=script)
+        r = self.w.install("--dry-run", "--setup", *long)
         self.assertEqual(r.returncode, 0, "setup asks for the model, and it checks the context: " + self.out(r))
         for args in (("--model", "flash-next", *long), ("--pack", "3.05", *long), ("--setup", "--layout", "long", "--state-dir", "x")):
             with self.subTest(args=args):
-                r = self.w.install("--dry-run", *args, script=script)
+                r = self.w.install("--dry-run", *args)
                 self.assertEqual(r.returncode, 2, self.out(r))
                 self.assertIn("because the engine then uses YaRN", self.out(r))
 
     def test_flash_next_options_stop_for_another_model_before_any_download(self):
-        script = self.script_with_model()
         for model in ("qwen4", "nemochonk", "none"):
             for flag in (("--layout", "long"), ("--layout=default",), ("--ngram16", "yes"), ("--abliterated=yes",)):
                 with self.subTest(model=model, flag=flag):
-                    r = self.w.install("--model", model, *flag, script=script)
+                    r = self.w.install("--model", model, *flag)
                     self.assertEqual(r.returncode, 2, self.out(r))
                     self.assertIn("for the Flash-Next models only", self.out(r))
                     self.assertEqual(self.w.calls("curl"), [])
         for args in (("--model", "qwen4", "--ngram16", "no"), ("--model", "flash-next", "--layout", "long")):
-            r = self.w.install("--dry-run", *args, script=script)
+            r = self.w.install("--dry-run", *args)
             self.assertEqual(r.returncode, 0, self.out(r))
 
     def test_model_none_saves_the_settings_only(self):
-        script = self.script_with_model()
+        old = self.script_without_model()
         for args, want in ((("--model", "none", "--private-runtime", "yes"), "setup --private-runtime yes --model none"),
                            (("--model=None", "--yes"), "setup --yes --model none")):
             with self.subTest(args=args):
-                r = self.w.install(*args, script=script)
+                r = self.w.install(*args)
                 self.assertEqual(r.returncode, 0, self.out(r))
                 self.assertEqual(self.runs(), [want])
                 self.assertNotIn("disk for the model", r.stdout)
                 shutil.rmtree(self.w.dir)
-        r = self.w.install("--model", "none", "--pack", "4.05", script=script)
+        r = self.w.install("--model", "none", "--pack", "4.05")
         self.assertEqual(r.returncode, 2, self.out(r))
-        r = self.w.install("--model", "none", "--yes")
+        r = self.w.install("--model", "none", "--yes", script=old)
         self.assertEqual(r.returncode, 0, "a release with no setup --model: the install with no model is the same: " + self.out(r))
         self.assertEqual(self.runs(), ["doctor --no-disk-check --no-state-dir", "models"])
         shutil.rmtree(self.w.dir)
-        r = self.w.install("--model", "none", "--private-runtime", "yes")
+        r = self.w.install("--model", "none", "--private-runtime", "yes", script=old)
         self.assertEqual(r.returncode, 2, self.out(r))
         self.assertIn("has no --model none. Use --model none without --private-runtime.", self.out(r))
 
     def test_bad_model_words_stop_before_any_download(self):
+        old = self.script_without_model()
         for args, words in ((("--model", "nope"), "nope"), (("--model",), "--model needs"), (("--model", "qwen4", "--pack", "4.05"), "--pack 4.05"),
-                            (("--state-dir", "/x/y"), "--setup"), (("--api-key", "--yes"), "--setup"),
-                            (("--model", "qwen4", "--port", "9000"), "--port")):
+                            (("--state-dir", "/x/y"), "--setup"), (("--api-key", "--yes"), "--setup")):
             with self.subTest(args=args):
                 r = self.w.install(*args)
                 self.assertEqual(r.returncode, 2, self.out(r))
                 self.assertIn(words, self.out(r))
                 self.assertFalse(self.w.dir.exists())
                 self.assertEqual(self.w.calls("curl"), [])
+        r = self.w.install("--model", "qwen4", "--port", "9000", script=old)
+        self.assertEqual(r.returncode, 2, self.out(r))
+        self.assertIn("--port", self.out(r))
+        self.assertFalse(self.w.dir.exists())
+        self.assertEqual(self.w.calls("curl"), [])
 
     def test_the_model_table_is_the_catalog(self):
         block = re.search(r'^MODEL_TABLE="\n(.*?)\n"$', INSTALL.read_text(), re.S | re.M).group(1)
@@ -1144,7 +1154,7 @@ class MachineCheckTest(InstallTestCase):
         for args in (("--layout", "long"), ("--layout=two-long",), ("--ctx", "524288"), ("--ctx=262145",)):
             for mode in ((), ("--dry-run",)):
                 with self.subTest(args=args, mode=mode):
-                    r = self.w.install(*mode, "--yes", "--state-dir", "x", *args)
+                    r = self.w.install(*mode, "--model", "flash-next", "--yes", "--state-dir", "x", *args)
                     self.assertEqual(r.returncode, 2, self.out(r))
                     self.assertIn(settings_mod.STATE_DIR_YARN_REFUSAL + " Nothing was downloaded.", self.out(r))
                     self.assertNotIn("disk for the conversation cache", self.out(r))
@@ -1163,7 +1173,7 @@ class MachineCheckTest(InstallTestCase):
         for ctx in ("9223372036854775808", "99999999999999999999", "0000000000000000000000000000262145"):
             for mode in ((), ("--dry-run",)):
                 with self.subTest(ctx=ctx, mode=mode):
-                    r = self.w.install(*mode, "--yes", "--state-dir", "x", "--ctx", ctx)
+                    r = self.w.install(*mode, "--model", "flash-next", "--yes", "--state-dir", "x", "--ctx", ctx)
                     self.assertEqual(r.returncode, 2, self.out(r))
                     self.assertIn(settings_mod.STATE_DIR_YARN_REFUSAL + " Nothing was downloaded.", self.out(r))
                     self.assertNotIn("integer expected", self.out(r))
