@@ -3,6 +3,34 @@
 Releases are numbered `v0.<train>.<fix>`. This file lists the newest release first.
 The same text is in the notes of each release on GitHub.
 
+## v0.52.0 (2026-12-22)
+
+### Multi-model `install.sh`, `./crucible setup`, and `crucible api-key` (`#305`), `-prime` routing and multi-turn reply reuse (`#289`, `#295`), `triggered_suffix` verdict grammar (`#290`), all-family tool-call hardening (`#293`, `#296`, `#306`), Mistral 5 Nano prefill speedups (`#286`, `#291`, `#292`), DeepSeek V4.1 exact prefill and decode (`#300`), and PD/memory fixes (`#238`, `#288`, `#294`)
+
+- Redesigned `install.sh` and `./crucible setup` for multi-model Strix Halo hosts and added standalone `crucible api-key` (`#305`):
+  - Default `install.sh` installs the runtime and binary, checks host readiness, and lists models that fit without downloading a model. Model downloads run only with `--model`, `--setup`, or `--pack`.
+  - Lowered the minimum host memory floor to `56 GiB` (64 GB Strix Halo hosts), added RAM-class guidance for 64 GB, 96 GB, and 128 GB machines, put `nemochonk` first on 96/128 GB and `qwen4` first on 64 GB, switched downloads to native `crucible pull` (`.venv` only for `--ngram16` or `--abliterated`), and scoped Flash-Next flags, environment variables, and YaRN checks strictly to Flash-Next.
+  - Added `crucible api-key` (Rust and `./crucible` parity) to create, verify, or rotate `$XDG_CONFIG_HOME/crucible/api-key` (or `--path PATH`) with `0600` file permissions, `0700` default directory permissions, `O_NOFOLLOW` + `openat` traversal, and zero secret echo.
+- Renamed the advertised `-canon` model suffix to `-prime`, enabled `nemochonk-prime`, and added multi-turn routed reply reuse (`#289`, `#295`):
+  - Advertises `-prime` on `qwen4` (`k=12`, `alpha_norm=true`, locked phase sampling), `flashnext` (`k=12`, `alpha_norm=true`), and `nemochonk` (`k=14`, `alpha_norm=false`, native `k=10` prefill), while silently routing legacy `-canon*` aliases.
+  - Reuses routed `-prime` reply KV across turns with `pause_id` resume disambiguation, history-ranked disk reads, and generated `[THINK]` restart lookup. At `35,000` prompt and `1,000` reply tokens, mean TTFT dropped from `716.0 ms` (native `k=10` reread on another route) to `106.5 ms` (`6.7x` faster) in paired binary runs (`48/48` KLD top-1 exact matches; max turn mean KL `0.0006311`).
+- Added the `triggered_suffix` verdict grammar constraint (`#290`, issue `#283`):
+  - Constrains a short verdict suffix only after a trigger sequence appears, verified across `28,010,832` real-token checks with zero false locks.
+- Hardened tool-call parsing, stop-string boundaries, and Open WebUI/client wire compatibility across all seven model families (`#293`, `#296`, `#306`):
+  - Returns malformed native Mistral 5 Nano and Inkling 2 tool calls as HTTP `200` `tool_call_fallback` with streaming and non-streaming parity across Chat, Responses, and Messages (`#293`).
+  - Recovers common unconstrained tag drift across `Checkpoint`, `Qwen 4`, `GLM 5.3`, `Hy4`, `DeepSeek V4.1`, `NemoChonk`, and `Inkling 2` while keeping fenced examples, line-start prose examples, and non-turn-ending spelled DSML blocks as plain text with zero partial call deltas (`#296`, `#306`).
+  - Replaced quadratic scans in marked and spelled DSML, Hy4, and Checkpoint/Qwen 4 parsers with linear-time `SpelledScan` and `MAX_CALLS` example caps, stopped native JSON stop-string filtering from deleting valid Mistral/Inkling calls across call boundaries, and normalized explicit `null` optional client fields across Chat, Responses, and Messages. Verified live across real checkpoints (`0` failures) and `2,030` Rust tests (`PROPTEST_CASES=1024`).
+- Accelerated Mistral 5 Nano prefill on Radeon 8060S (`#286`, `#291`, `#292`):
+  - Added FP16 WMMA DSA index scoring and FP8 gather attention with zero register spills (`#286`: `128K` prefill `+25.2%`, `256K` prefill `+37.8%`).
+  - Improved stock prefill with `PackedW1` row-peak shuffle reduction and stacked QKV prompt product plus a `--prefill` KLD suite (`#291`: `+1.31%` at `16K`, `+1.28%` at `32K`, `+1.21%` at `128K`, `578/578` zero-spill kernels).
+  - Added exact dense WMMA panels for `full-k54` prefill (`#292`: vs `#286`, `16K` `+22.82%` to `2,522.6 tok/s`, `35K` `+22.21%` to `2,405.6 tok/s`, `35K + 2,125` TTFT `-12.86%` to `1,094.3 ms`; vs `#291`, `128K` `+20.6%` to `2,242 tok/s`; `28/28` `full-k54` cache digests and `18/18` KLD exact match; `589/589` zero-spill kernels).
+- Accelerated DeepSeek V4.1 `1214` exact prefill and decode (`#300`):
+  - Reuses weights and sparse keys in `CRUCIBLE_EXACT=1` mode (`256`-token exact prefill `23.81 -> 64.17 tok/s`, `2.70x`; exact DSpark decode `22.88 -> 26.53 tok/s`, `+16.02%`; `16K` exact TTFT `858.53 -> 370.04 s`; `99,287,040` full-model FP32 logits bit-exact; `254/254` zero-spill kernels; default mode machine code unchanged).
+- Fixed memory accounting and Prefill/Decode (`PD`) transfer reliability (`#238`, `#288`, `#294`):
+  - Credited the `GPUReclaim` page pool during startup memory fits, bounded by unaccounted memory (`#238`, closes `#232`).
+  - Added paged KV `BaseLookup` caching and `#180` PD follow-up cleanups (`#288`, closes `#185`).
+  - Fixed a `Receiver::Loop` base refcount race by releasing loop-local snapshot refs before the wire ACK (`#294`, verified across `5/5` ASan/UBSan runs).
+
 ## v0.51.6 (2026-12-21)
 
 ### Default-on Mistral 5 Nano direct reply reuse (`#282`), Qwen 4 `C=5..8` DFlash2 scaling and paged shared-prefix reuse (`#281`), and local Mistral 5 Nano `full-k54` EXL3 trunk tools (`#280`)
