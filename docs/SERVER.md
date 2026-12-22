@@ -770,9 +770,10 @@ Without a grammar, the server also reads these call forms, which other models an
   strict. The same rule applies at the end of reasoning that has no `</think>`. DSML text in prose, in closed
   reasoning or in the value of a DSML parameter stays text.
 
-- For Qwen 4: a call in the Anthropic form (see below). It is a call only when it starts a line outside a Markdown code
-  block, ends the turn (`</function_calls>` can follow it), and holds valid calls with the exact names of advertised
-  functions that are not strict. If a call in the form of the template comes before it, it stays text.
+- For Qwen 4: up to 128 calls in the Anthropic form (see below) that end the turn. `</function_calls>` can follow them.
+  Each must start a line outside a Markdown code block, and must be a valid call with the exact name of an advertised
+  function that is not strict. If one is not, all of them stay text. They also stay text after another `<invoke` that is
+  text, or after a call in the form of the template.
 
 A parameter value without its end tag must not take the end tag of the next call. A value that contains the start of
 another call up to its first parameter (for example `<function=read><parameter=path>`), a line that starts with the tag

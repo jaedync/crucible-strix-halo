@@ -29,42 +29,39 @@ impl ToolOutput {
         self.flavor == Flavor::Qwen4
             && self.is_lenient()
             && !self.lenient.exact
+            && !self.lenient.quoted
             && self.lenient.calls.is_empty()
-            && self.lenient.quoted < MAX_CALLS
             && !self.refuses_calls()
     }
 
-    /// The blocks at text[at..] are calls only if they start a line outside a Markdown code block, end the turn, and
-    /// hold valid calls of advertised functions that are not strict. If not, all of them are text.
+    /// The blocks at text[at..] are calls only if each starts a line outside a Markdown code block, they end the turn,
+    /// and they are valid calls of advertised functions that are not strict. If not, the first tag is text, and the
+    /// caller ends the form for the turn: a later block can be in a value or an example that this tag opened.
     /// lines: the code blocks of the text before.
-    pub(super) fn invokes_at_end(&self, lines: Lines, text: &str, at: usize, end: End) -> ToolResult<Step> {
-        if !lines.free() {
-            return Ok(Step::Prose(INVOKE_START.len()));
-        }
-        let (mut calls, mut index) = (Some(Vec::new()), at);
-        let (mut stop, mut blocks) = (at, 0);
+    pub(super) fn invokes_at_end(&self, mut lines: Lines, text: &str, at: usize, end: End) -> ToolResult<Step> {
+        const TEXT: Step = Step::Prose(INVOKE_START.len());
+        let (mut calls, mut index, mut stop) = (Vec::new(), at, at);
         while text[index..].starts_with(INVOKE_START) {
-            match block_end(text, index, &self.definitions, &mut WorkBudget::new(), end != End::Unknown)? {
-                Scan::At(close) => stop = close + INVOKE_END.len(),
+            if !lines.free() || calls.len() == MAX_CALLS {
+                return Ok(TEXT);
+            }
+            stop = match block_end(text, index, &self.definitions, &mut WorkBudget::new(), end != End::Unknown)? {
+                Scan::At(close) => close + INVOKE_END.len(),
                 Scan::Open => return Ok(Step::Wait),
-                // The tag is text, and it takes the blocks before it along.
-                Scan::Off | Scan::Broken => return Ok(Step::Prose(index + INVOKE_START.len() - at)),
-            }
-            blocks += 1;
-            if blocks > MAX_CALLS {
-                return Ok(Step::Broken("too_many_calls"));
-            }
-            let call = self.advertised_invoke(&text[index..stop])?;
-            calls = calls.zip(call).map(|(mut calls, call)| {
-                calls.push(call);
-                calls
-            });
+                Scan::Off | Scan::Broken => return Ok(TEXT),
+            };
+            let Some(call) = self.advertised_invoke(&text[index..stop])? else { return Ok(TEXT) };
+            calls.push(call);
             index = space_end(text, stop);
+            // The end tag is text in its line, so the next block needs a new line.
+            lines = Lines::default();
+            lines.push(INVOKE_END);
+            lines.push(&text[stop..index]);
         }
-        Ok(match (ends_turn(&text[stop..], end), calls) {
-            (None, _) => Step::Wait,
-            (Some(true), Some(calls)) => Step::Calls { calls, soft: Vec::new(), end: stop },
-            _ => Step::Prose(stop - at),
+        Ok(match ends_turn(&text[stop..], end) {
+            None => Step::Wait,
+            Some(true) => Step::Calls { calls, soft: Vec::new(), end: stop },
+            Some(false) => TEXT,
         })
     }
 

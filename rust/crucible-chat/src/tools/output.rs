@@ -303,7 +303,8 @@ const RECHECK: usize = 256;
 
 /// tool_output.first_start: the index of the first call start tag in text[start..].
 pub fn first_start(text: &str, start: usize) -> Option<usize> {
-    [START, INVOKE_START].iter().filter_map(|tag| text[start..].find(tag).map(|i| start + i)).min()
+    let is_start = |i: &usize| text[*i..].starts_with(START) || text[*i..].starts_with(INVOKE_START);
+    text[start..].match_indices('<').map(|(i, _)| start + i).find(is_start)
 }
 
 impl ToolOutput {

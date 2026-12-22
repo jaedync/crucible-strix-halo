@@ -60,8 +60,8 @@ pub(super) struct Lenient {
     gap: Option<Gap>,
     /// The code blocks of the content (DeepSeek and Qwen 4 only).
     lines: Lines,
-    /// The <invoke> tags of Qwen 4 that are text. Each can cost a search to the end of the text, so their number has a limit.
-    quoted: usize,
+    /// An <invoke> tag of Qwen 4 is text, so all later ones are text too.
+    quoted: bool,
     /// The reason code of the malformed call that ended the calls.
     broken: Option<&'static str>,
     /// pending starts with a call (or a spelled DSML block) that is still open.
@@ -395,7 +395,7 @@ impl ToolOutput {
                 let mut lines = self.lenient.lines;
                 lines.push(&text[at..marker]);
                 let step = self.invokes_at_end(lines, &text, marker, end)?;
-                self.lenient.quoted += usize::from(matches!(step, Step::Prose(_)));
+                self.lenient.quoted = matches!(step, Step::Prose(_));
                 step
             } else {
                 self.read(&text, marker, end)?

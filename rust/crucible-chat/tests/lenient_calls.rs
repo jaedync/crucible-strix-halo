@@ -696,15 +696,31 @@ fn other_invoke_text_of_qwen4_stays_text() {
         invoke("read", "oops"),
         "<invoke name=\"read\">\n<parameter name=\"path\">a</parameter>".into(),
         "<invoke name=\"read\"> starts a call.".into(),
+        // Each block of a group must start a line outside indented code.
+        format!("{one}\n\n    {one}"),
+        format!("{one}\n\t{one}"),
+        format!("{one} {one}"),
+        format!("{one}{one}"),
+        // A block in an open value is part of that value.
+        format!("<invoke name=\"other\"><parameter name=\"doc\">Example:\n{one}"),
+        format!("<invoke name=\"read\"><parameter name=\"path\">Example:\n{}", invoke("ping", "")),
+        // The first tag that is no call ends the form for the turn.
+        format!("Use <invoke name=\"read\"> here.\n{one}"),
+        format!("{one}\nis the form.\n{one}"),
     ] {
         let got = run(Flavor::Qwen4, &text, "stop");
         assert_eq!((got.calls, got.content.as_str(), got.invalid), (vec![], text.as_str(), None), "{text}");
     }
     assert_eq!(run(Flavor::Qwen4, &one, "length").calls, [], "a cut turn");
+    // More blocks than a turn can have are text too, and a call of the template after them stands.
     let ping = format!("{}\n", invoke("ping", ""));
     assert_eq!(run(Flavor::Qwen4, &ping.repeat(128), "stop").calls.len(), 128);
-    let got = run(Flavor::Qwen4, &ping.repeat(200), "stop");
-    assert_eq!((got.calls, got.invalid.as_deref()), (vec![], Some("too_many_calls")));
+    for count in [129, 200, 300] {
+        let got = run(Flavor::Qwen4, &ping.repeat(count), "stop");
+        assert_eq!((got.calls.len(), got.invalid), (0, None), "{count}");
+        let got = run(Flavor::Qwen4, &format!("{}{}", ping.repeat(count), call(Flavor::Qwen4, "b")), "stop");
+        assert_eq!((got.calls, got.invalid), (vec![read("b")], None), "{count}");
+    }
     // A call in the form of the template decides the turn.
     let own = call(Flavor::Qwen4, "b");
     assert_eq!(run(Flavor::Qwen4, &format!("{own}\n{one}"), "stop").calls, [read("b")]);
@@ -954,6 +970,16 @@ fn repeated_markers_take_linear_time() {
     }
 }
 
+/// The search for the next start tag must not scan the rest of the text for each kind of tag again.
+#[test]
+fn repeated_mentions_in_one_piece_take_linear_time() {
+    for flavor in [Flavor::Checkpoint, Flavor::Qwen4] {
+        let start = std::time::Instant::now();
+        assert_eq!(run_with(flavor, &request(), true, &[&"<tool_call>x ".repeat(60_000)], "stop").calls, []);
+        assert!(start.elapsed().as_secs() < 6, "{flavor:?} took {:?}", start.elapsed());
+    }
+}
+
 /// DeepSeek holds newlines until the text after them is known. It must not scan them again for each token.
 #[test]
 fn held_newlines_take_linear_time() {
@@ -1082,6 +1108,35 @@ proptest! {
             for stream in [false, true] {
                 let got = tokens(&pieces, stream, upstream);
                 prop_assert_eq!(seen.get_or_insert_with(|| got.clone()), &got, "{:?}", pieces);
+            }
+        }
+    }
+
+    /// The <invoke> rule of Qwen 4, written a second time as a pattern: from the first tag to the end of the turn there
+    /// are only complete blocks, and each starts a line with at most three spaces before it.
+    #[test]
+    fn qwen4_invoke_calls_match_the_rule(
+        picks in prop::collection::vec(0usize..14, 0..8), cuts in prop::collection::vec(any::<usize>(), 0..12),
+    ) {
+        let (a, p, other) = (invoke("read", PATH_A), invoke("ping", ""), invoke("other", ""));
+        let pool = [
+            &a, &a, &p, &p, "\n", "\n", "\n", "  ", "    ", "\t", "x", "\n</function_calls>", &other,
+            "<invoke name=\"read\"><parameter name=\"path\">",
+        ];
+        let text: String = picks.iter().map(|&pick| pool[pick]).collect();
+        let block = format!("(?:{}|{})", regex::escape(&a), regex::escape(&p));
+        let rule = format!(r"\A{block}(?:\s*\n {{0,3}}{block})*\s*(?:</function_calls>\s*)?\z");
+        let (before, run) = text.split_at(text.find("<invoke").unwrap_or(text.len()));
+        let lead = before.rsplit('\n').next().unwrap();
+        let is_run = lead.len() <= 3 && lead.trim_matches(' ').is_empty() && regex::Regex::new(&rule).unwrap().is_match(run);
+        let want = if is_run { run.matches("<invoke").count() } else { 0 };
+        for pieces in [vec![text.as_str()], cut(&text, &cuts), text.split_inclusive(|_| true).collect()] {
+            for stream in [false, true] {
+                let got = run_with(Flavor::Qwen4, &request(), stream, &pieces, "stop");
+                prop_assert_eq!((got.calls.len(), got.invalid), (want, None), "{:?}", &text);
+                if want == 0 {
+                    prop_assert_eq!(&got.content, &text);
+                }
             }
         }
     }
