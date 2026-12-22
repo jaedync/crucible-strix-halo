@@ -98,8 +98,8 @@ class Buffer {
 
 inline uint64_t Reservation(int context, bool exact = true, bool vision = false) {
   Require(context > 0 && context <= kNemoContext, "context outside 1..1048576");
-  // Covers sizeof(Workspace) + kBank + gpu::kSnapshots (< 1280 MiB per forward.h:73).
-  const uint64_t base = (exact ? kResident : kPackedResident) + kTables + (1280ULL<<20) + 262144 + 6440ULL*context;
+  // Covers sizeof(Workspace) + kBank + gpu::kSnapshots, checked in forward.h.
+  const uint64_t base = (exact ? kResident : kPackedResident) + kTables + kWorkspaceBudget + (256ULL<<20) + 262144 + 6440ULL*context;
   const auto stock = vision ? base + kVisionResident + kVisionWorkspaceBytes : base;
 #ifdef __HIPCC__
   const auto* dir = SwitchText("CRUCIBLE_NEMO_TRUNK");

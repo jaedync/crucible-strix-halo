@@ -403,6 +403,11 @@ target_link_libraries(crucible_constraint PUBLIC crucible_xgr_core Threads::Thre
 # ---------------------------------------------------------------------------
 separate_arguments(HIP_EXTRA_FLAGS UNIX_COMMAND "${CRUCIBLE_HIP_FLAGS}")
 set(CRUCIBLE_MODEL_DEFS "")
+option(NEMOCHONK_WIDE_PREFILL "Enable 8192-row NemoChonk prompt passes (about 1 GiB extra GPU memory)" OFF)
+if(NEMOCHONK_WIDE_PREFILL)
+  add_compile_definitions(NEMOCHONK_WIDE_PREFILL=1)
+  list(APPEND CRUCIBLE_MODEL_DEFS -DNEMOCHONK_WIDE_PREFILL=1)
+endif()
 if(QWEN4_MODEL_TARGET)
   list(APPEND CRUCIBLE_MODEL_DEFS -DQWEN4_MODEL_TARGET=1)
 endif()

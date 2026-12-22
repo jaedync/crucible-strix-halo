@@ -11,7 +11,11 @@ struct Tile { int expert, first, count, span; };
 template<int Rows=16>
 inline int TileBound(int slots) {
   static_assert(Rows==16 || Rows==128);
+#ifdef NEMOCHONK_WIDE_PREFILL
+  if (slots<1 || slots>81920) return 0;
+#else
   if (slots<1 || slots>40960) return 0;
+#endif
   // The extra bucket holds padding, including IDs that changed during replay.
   return (slots + (Rows-1)*(slots<513 ? slots : 513))/Rows;
 }

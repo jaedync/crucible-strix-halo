@@ -22,7 +22,12 @@ struct MoeRoute {
 };
 inline constexpr int kMaxSlots = 16;
 inline constexpr int kGdp = 32, kDsa = 8, kMoe = 28, kExactChunk = 256;
+#ifdef NEMOCHONK_WIDE_PREFILL
+inline constexpr int kPromptRows = 8192;
+#else
 inline constexpr int kPromptRows = 4096;
+#endif
+inline constexpr auto kWorkspaceBudget = (1024ULL << 20) + (kPromptRows-4096)*256ULL*1024;
 #ifdef __HIPCC__
 static constexpr int kChunk = kPromptRows;
 #else
