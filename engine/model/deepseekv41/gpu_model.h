@@ -198,6 +198,18 @@ inline void RunBlockFp8(const Dsv41DeviceLinear& lin, const Dsv41DeviceLinear* g
   CheckLaunch("BlockFp8");
 }
 
+inline void RunExactRows(const Dsv41DeviceLinear& lin, const Dsv41DeviceLinear* groups, int group_count,
+                         const __half* xh, int rows, int tiles, bool round_bf16, float* dst, hipStream_t stream) {
+  const dim3 grid(lin.out_dim / 128, tiles, group_count);
+  auto launch = [&]<int K>() {
+    hipLaunchKernelGGL(Dsv41ExactRowsKernel<K>, grid, dim3(256), 0, stream, lin, groups, xh, rows,
+                       round_bf16 ? 1 : 0, dst);
+  };
+  if (lin.exl3_k == 5) launch.template operator()<5>();
+  else launch.template operator()<6>();
+  CheckLaunch("ExactRows");
+}
+
 // Dispatches native FP8/F16/FP32 dense linear or EXL3 mul1 K in {1, 15, 2, 25, 3, 35, 4..8} linear projection on GPU.
 // Uses coalesced double-buffered staggered K=4/5/6 GEMV (R=1..6) with K-split and fused WHT128+svh on decode/verify,
 // row-invariant exact order under exact_mode (0-ULP AR == verify), and FP16 WMMA for prefill.
@@ -277,6 +289,10 @@ inline void RunDeviceLinear(const Dsv41DeviceLinear& lin, const float* src, int 
   hipLaunchKernelGGL(Dsv41Exl3InTransformKernel, dim3(static_cast<unsigned>((in_blks + 7) / 8)), dim3(256), 0, stream,
                      src, lin.in_scale, rows, lin.in_dim, xh_scratch);
   CheckLaunch("Exl3InTransform");
+  if (const int tiles = Dsv41ExactRowTiles(exact_mode, rows, lin.exl3_k, lin.in_dim, lin.out_dim)) {
+    RunExactRows(lin, nullptr, 1, xh_scratch, rows, tiles, round_bf16, dst, stream);
+    return;
+  }
   if (can_fast) {
     const int n_blocks = lin.out_dim >> 7;
     const int n_chunks = lin.in_dim >> 7;
@@ -396,10 +412,33 @@ inline void RunDeviceLinear(const Dsv41DeviceLinear& lin, const float* src, int 
   CheckLaunch("Exl3OutTransform");
 }
 
+template <class F, class... Args>
+inline void DispatchFastMoe(int k, F&& launch, Args... args) {
+  switch (k) {
+    case 1: return launch.template operator()<1>(args...);
+    case 15: return launch.template operator()<15>(args...);
+    case 2: return launch.template operator()<2>(args...);
+    case 25: return launch.template operator()<25>(args...);
+    case 3: return launch.template operator()<3>(args...);
+    case 35: return launch.template operator()<35>(args...);
+    case 4: return launch.template operator()<4>(args...);
+    default: throw std::invalid_argument("deepseek_v41 gpu: unsupported fused MoE width");
+  }
+}
+
 inline void LaunchMoeExactForK(int k, const Dsv41DeviceExpert* d_experts, const int* d_ids, int total_slots,
                                const __half* xh_a, const __half* xh_b, int in_dim, int out_dim, int is_down,
                                float* part_a, float* part_b, hipStream_t stream) {
   if (total_slots <= 0 || out_dim <= 0) return;
+  if (Dsv41MoeWidths::CoalescedExact(k, total_slots, in_dim, out_dim)) {
+    const dim3 packets(out_dim / 128, is_down ? 1 : 2, total_slots);
+    DispatchFastMoe(k, [&]<int K>() {
+      hipLaunchKernelGGL((Dsv41MoeFastGemvR1Kernel<K, true>), packets, dim3(256), 0, stream, d_experts,
+                         d_ids, total_slots, xh_a, xh_b, in_dim, out_dim, 1, is_down, part_a, part_b);
+    });
+    CheckLaunch("MoeExactPackets");
+    return;
+  }
   const size_t total_y = static_cast<size_t>(total_slots) * (is_down ? 1u : 2u);
   const dim3 grid(static_cast<unsigned>((out_dim + 127) / 128), ClampGridDimY(total_y));
   switch (k) {
@@ -417,20 +456,6 @@ inline void LaunchMoeExactForK(int k, const Dsv41DeviceExpert* d_experts, const 
     default: throw std::invalid_argument("deepseek_v41 gpu: unsupported MoE EXL3 K");
   }
   CheckLaunch("MoeExactGemv");
-}
-
-template <class F, class... Args>
-inline void DispatchFastMoe(int k, F&& launch, Args... args) {
-  switch (k) {
-    case 1: return launch.template operator()<1>(args...);
-    case 15: return launch.template operator()<15>(args...);
-    case 2: return launch.template operator()<2>(args...);
-    case 25: return launch.template operator()<25>(args...);
-    case 3: return launch.template operator()<3>(args...);
-    case 35: return launch.template operator()<35>(args...);
-    case 4: return launch.template operator()<4>(args...);
-    default: throw std::invalid_argument("deepseek_v41 gpu: unsupported fused MoE width");
-  }
 }
 
 // The GEMVs already partition their writes by the slot's actual projection width.
@@ -570,10 +595,15 @@ inline void RunWoAGroupsGpu(const std::vector<Dsv41DeviceLinear>& wo_a_groups, c
   }
   if (grouped) {
     const int total_in_blks = o_groups * rows * (grp_in >> 7);
-    if ((wo_a_exl3_k == 5 || wo_a_exl3_k == 6) && rows <= 6) {
+    const int tiles = Dsv41ExactRowTiles(exact_mode, rows, wo_a_exl3_k, grp_in, o_rank);
+    if (Dsv41PackedDenseWidth(wo_a_exl3_k) && (rows <= 6 || tiles)) {
       hipLaunchKernelGGL(Dsv41WoABatchedInTransformKernel, dim3(static_cast<unsigned>((total_in_blks + 7) / 8)),
                          dim3(256), 0, stream, d_wo_a_groups, attn_o, rows, o_groups, grp_in, xh_packed);
       CheckLaunch("WoABatchedIn");
+      if (tiles) {
+        RunExactRows(wo_a_groups.front(), d_wo_a_groups, o_groups, xh_packed, rows, tiles, true, o_mid, stream);
+        return;
+      }
       const int n_blocks = o_rank >> 7;
       const int n_chunks = grp_in >> 7;
       int S = 1;

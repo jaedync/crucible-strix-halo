@@ -520,6 +520,12 @@ static void TestSplitDecode(int k, hipStream_t stream) {
       poison();
       const auto result = exact(striped);
       CHECK(std::memcmp(native.data(), result.data(), native.size() * sizeof(float)) == 0);
+      for (const auto* table : {experts, striped}) {
+        poison();
+        gpu_detail::LaunchMoeExactForK(K, table, ids, slots, xa, xb, width, cols, down, pa, pb, stream);
+        const auto coalesced = parts(1);
+        CHECK(std::memcmp(native.data(), coalesced.data(), native.size() * sizeof(float)) == 0);
+      }
       const dim3 grid(cols / 128, (down ? 1 : 2) * splits, slots);
       auto r1 = [&](const Dsv41DeviceExpert* weights) {
         hipLaunchKernelGGL(Dsv41MoeFastGemvR1Kernel<K>, grid, dim3(256), 0, stream, weights, ids, slots,
@@ -753,7 +759,38 @@ static void CheckBasis(const Dsv41DeviceLinear& lin, const std::vector<uint32_t>
   }
 }
 
+// Run the reference separately so its barriers cannot hide a race between consecutive scores.
+constexpr int kAttentionKeys = 641;
+__global__ void CheckAttentionSums(const float* inputs, unsigned* errors) {
+  __shared__ float scratch[8];
+  __shared__ float reference[kAttentionKeys];
+  for (int i = 0; i < kAttentionKeys; ++i) {
+    const float ref = Dsv41BlockSum256(inputs[i * 256 + threadIdx.x], scratch);
+    if (threadIdx.x == 0) reference[i] = ref;
+  }
+  __syncthreads();
+  for (int i = 0; i < kAttentionKeys; ++i) {
+    const float sum = Dsv41AttentionSum256(inputs[i * 256 + threadIdx.x], scratch);
+    if (__float_as_uint(sum) != __float_as_uint(reference[i])) atomicAdd(errors, 1u);
+  }
+}
+
+static void TestAttentionSums(hipStream_t stream) {
+  std::mt19937 rng(1214);
+  std::vector<float> inputs(kAttentionKeys * 256);
+  for (float& v : inputs) v = std::ldexp(std::uniform_real_distribution<float>(-1, 1)(rng), int(rng() % 40) - 20);
+  Dsv41DeviceArena arena(2u << 20);
+  auto* data = arena.UploadVector(inputs);
+  auto* errors = arena.UploadVector(std::vector<unsigned>{0});
+  hipLaunchKernelGGL(CheckAttentionSums, dim3(1), dim3(256), 0, stream, data, errors);
+  gpu_detail::CheckLaunch("CheckAttentionSums");
+  unsigned count = 0;
+  HIP_OK(hipMemcpyWithStream(&count, errors, sizeof(count), hipMemcpyDeviceToHost, stream));
+  CHECK(count == 0);
+}
+
 static void TestOperatorKernels(hipStream_t stream) {
+  TestAttentionSums(stream);
   TestByteIndexer(stream);
   TestRouterPrefill(stream);
   TestHcPrefill(stream);

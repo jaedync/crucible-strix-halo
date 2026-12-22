@@ -10,6 +10,14 @@ namespace crucible::deepseekv41 {
 // ten dense projection types at K=6 (wq_a, wkv, wo_a, wo_b, shared w1/w3/w2, compressor wkv/wgate, indexer wq_b).
 constexpr bool Dsv41PackedDenseWidth(int exl3_k) { return exl3_k == 5 || exl3_k == 6; }
 
+// The verify GEMV can share weights across six rows without splitting or rotating the input sum.
+constexpr int kDsv41ExactRows = 6;
+constexpr int Dsv41ExactRowTiles(bool exact, int rows, int k, int in_dim, int out_dim) {
+  if (!exact || rows <= kDsv41ExactRows || rows > 65535 * kDsv41ExactRows || !Dsv41PackedDenseWidth(k) ||
+      in_dim <= 0 || out_dim <= 0 || in_dim % 128 || out_dim % 128) return 0;
+  return (rows + kDsv41ExactRows - 1) / kDsv41ExactRows;
+}
+
 // Below 64 rows the 128-row tile wastes more than half of each WMMA row block.
 constexpr int kDsv41PackedMinRows = 64;
 // The packed activation buffer is addressed with 32-bit byte offsets.
