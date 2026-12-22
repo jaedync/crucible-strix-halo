@@ -473,18 +473,19 @@ impl ToolOutput {
 
     /// A value without its end tag runs into the next call or parameter and takes the end tag there. The joined value
     /// holds the tags between them. Such a call is malformed. Single tags in a value are data, and so is a JSON value.
-    fn unjoined(&self, call: Value) -> ToolResult<Value> {
+    /// glm: the call has the GLM form, where only the GLM argument tags divide values. The tags of the XML form are data.
+    fn unjoined(&self, call: Value, glm: bool) -> ToolResult<Value> {
         let function = call.get("function").and_then(Value::as_dict).expect("a call has a function");
         let text = |key: &str| function.get(key).and_then(Value::as_str).unwrap_or_default();
         let (name, arguments) = (text("name"), text("arguments"));
-        if !arguments.contains("<parameter") && !arguments.contains("<arg_") {
+        if !arguments.contains(if glm { "<arg_" } else { "<parameter" }) {
             return Ok(call);
         }
         let properties = self.properties(name, &mut WorkBudget::new())?;
         let values = pyjson::loads(arguments).map_err(|e| ToolError::Value(e.to_string()))?;
         let joined = |value: &str| {
-            if self.flavor == Flavor::Glm5Next && ARGUMENT_HEAD.is_match(value) {
-                return true;
+            if glm {
+                return ARGUMENT_HEAD.is_match(value);
             }
             PARAMETER_HEAD.captures_iter(value).any(|head| {
                 let inline = head.name("inline");
@@ -540,7 +541,7 @@ impl ToolOutput {
                 let mut soft = Vec::new();
                 let call =
                     parse_function(&text[at..close], &self.definitions, &mut b, Some(&mut soft), &INVOKE, self.whole);
-                self.calls_step(call.and_then(|call| Ok(vec![self.unjoined(call)?])), soft, close, Form::Exact)?
+                self.calls_step(call.and_then(|call| Ok(vec![self.unjoined(call, false)?])), soft, close, Form::Exact)?
             }
             Scan::Off => Step::Prose(INVOKE_START.len()),
             Scan::Open => Step::Wait,
@@ -676,7 +677,7 @@ impl ToolOutput {
                     Flavor::Qwen4 => parse_qwen4_function(&block, &self.definitions, &mut b, soft, self.whole),
                     _ => parse_function(&block, &self.definitions, &mut b, soft, &CHECKPOINT, self.whole),
                 };
-                self.unjoined(call?)
+                self.unjoined(call?, false)
             })
             .collect();
         self.calls_step(calls, soft, stop, form)
@@ -692,7 +693,7 @@ impl ToolOutput {
         let mut parse = |block: &str, stop: usize, form: Form| {
             let mut soft = Vec::new();
             let call = glm5next::parse_glm5next_function(block, &self.definitions, &mut b, Some(&mut soft), self.whole);
-            self.calls_step(call.and_then(|call| Ok(vec![self.unjoined(call)?])), soft, stop, form)
+            self.calls_step(call.and_then(|call| Ok(vec![self.unjoined(call, true)?])), soft, stop, form)
         };
         let scan = glm5next::tool_call_end(body, &self.definitions, &mut WorkBudget::new(), end != End::Unknown)?;
         let step = match scan {

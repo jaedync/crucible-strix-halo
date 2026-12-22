@@ -628,6 +628,27 @@ fn single_tags_in_a_value_stay_data() {
     }
 }
 
+/// The tags of the XML form have no meaning in a GLM value (GLM-5.3 Flash wrote such a value on the GPU host).
+#[test]
+fn a_quoted_xml_call_in_a_glm_value_is_data() {
+    let flavor = Flavor::Glm5Next;
+    for quoted in [
+        call(Flavor::Checkpoint, "x.txt"),
+        "<function=read><parameter=path>".into(),
+        "<parameter=path>a</parameter>".into(),
+        "a </parameter<parameter=offset>5".into(),
+        "<invoke name=\"read\">\n<parameter name=\"path\">x</parameter>\n</invoke>".into(),
+        "a <parameter=offset> b".into(),
+    ] {
+        let value = format!("Example:\n{quoted}\nend");
+        let got = run(flavor, &call(flavor, &value), "stop");
+        assert_eq!((got.calls, got.content.as_str(), got.invalid), (vec![read(&value)], "", None), "{value}");
+        // The value still cannot take the end tag of the next call.
+        let text = format!("{}\n{}", cut_value(flavor, &value), call(flavor, "new.py"));
+        assert_eq!(run(flavor, &text, "stop").calls, [], "{text}");
+    }
+}
+
 /// The start tag after a call that lacks its end tag can be a mention. Only a call after it ends the first call.
 #[test]
 fn a_tag_mention_does_not_release_an_unfinished_call() {

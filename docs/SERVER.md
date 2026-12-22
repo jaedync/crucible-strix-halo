@@ -774,7 +774,7 @@ A parameter value without its end tag must not take the end tag of the next call
 another call up to its first parameter (for example `<function=read><parameter=path>`), a line that starts with the tag
 of an advertised parameter, a damaged end tag before such a tag, or the tag of an advertised parameter that the call
 does not give, makes the call an `incomplete_call`. Other single tags in a value are data, and so are all tags in a JSON
-value. A tool with `strict: true` needs the template spelling of all tags.
+value. In a GLM value, only the GLM argument tags count, so a quoted `<function=...>` call is data. A tool with `strict: true` needs the template spelling of all tags.
 
 The first malformed call ends the calls. The valid calls before it stand. Its text and all later text are `content`, and
 the usage has `tool_call_fallback: true`.
