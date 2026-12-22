@@ -10,8 +10,8 @@ pub use crate::metrics_batch::{
     worker_error_line, Frame, Trace, TraceEntry, WorkerError, CHUNK_LIMIT, TRACE_LIMIT,
 };
 pub use crate::metrics_draft::{
-    decode_line, draft_fields, draft_position_fields, emit_turn, final_progress_decode_line, has_live_drafts,
-    note_token, progress_decode_line, DECODE_LINE_SECONDS,
+    decode_line, decode_line_due, draft_fields, draft_position_fields, emit_turn, final_progress_decode_line,
+    has_live_drafts, note_token, progress_decode_line, DECODE_LINE_SECONDS,
 };
 pub use crate::metrics_load::{
     advance_seq_match, count_pass, count_token, count_token_seqs, file_id, load_fields, MARKERS, STAGE_STATES,

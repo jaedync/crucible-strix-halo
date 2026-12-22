@@ -1122,7 +1122,8 @@ impl<'s> Handler<'s> {
             let closed = self.out().closed.clone().or(cap.cloned());
             metrics::request_line(&first, &counts, closed.as_ref(), Some(&cont), Some(event))
         };
-        let decode = metrics::final_decode_or_progress(&line, &first, 0);
+        let active = service.backend.health_load().active as i64;
+        let decode = metrics::final_decode_or_progress(&line, &first, active);
         if let Some(decode) = decode {
             // emit_turn: owner["decode_final"] = True on the first job's turn (a new_turn stand-in is not kept).
             if let Some(job) = self.wire.jobs.first().filter(|_| own_turn) {

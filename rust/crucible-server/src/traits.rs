@@ -154,7 +154,7 @@ pub trait Backend: Send + Sync {
     fn pending_tokens(&self) -> i64 {
         0
     }
-    /// Process-wide counters of completed turns.
+    /// Process-wide counters of completed engine jobs.
     fn prom_counters(&self) -> crate::metrics_prom::CounterSnapshot {
         crate::metrics_prom::CounterSnapshot::default()
     }

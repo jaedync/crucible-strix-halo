@@ -755,6 +755,12 @@ impl Backend for BackendRef {
     fn kv_pool_snapshot(&self) -> Option<crucible_chat::Dict> {
         self.0.kv_pool_snapshot()
     }
+    fn pending_tokens(&self) -> i64 {
+        self.0.pending_tokens()
+    }
+    fn prom_counters(&self) -> crate::metrics_prom::CounterSnapshot {
+        self.0.prom_counters()
+    }
 }
 
 /// The watchdog's reads of a native backend and server.
@@ -1192,6 +1198,12 @@ mod tests {
             fn kv_pool_snapshot(&self) -> Option<crucible_chat::Dict> {
                 Some(crate::dict! {"object" => "crucible.kv_pool", "supported" => true})
             }
+            fn pending_tokens(&self) -> i64 {
+                42
+            }
+            fn prom_counters(&self) -> crate::metrics_prom::CounterSnapshot {
+                crate::metrics_prom::CounterSnapshot { requests: 7, prompt_tokens: 11, ..Default::default() }
+            }
         }
         impl ServeBackend for OutcomeSpy {
             fn last_event_at(&self) -> f64 {
@@ -1229,5 +1241,9 @@ mod tests {
         );
         let snap = wrapped.kv_pool_snapshot().expect("BackendRef must forward kv_pool_snapshot");
         assert_eq!(snap.get("object").and_then(Value::as_str), Some("crucible.kv_pool"));
+        assert_eq!(wrapped.pending_tokens(), 42, "BackendRef must forward pending_tokens");
+        let counters = wrapped.prom_counters();
+        assert_eq!(counters.requests, 7, "BackendRef must forward prom_counters");
+        assert_eq!(counters.prompt_tokens, 11, "BackendRef must forward prom_counters");
     }
 }

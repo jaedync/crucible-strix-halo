@@ -25,6 +25,7 @@ fn json(s: &str) -> Value {
 struct Trace {
     status: Vec<u16>,
     adapted: Vec<String>,
+    content_type: Vec<String>,
     writes: Vec<String>,
     times: Vec<f64>,
     logs: Vec<String>,
@@ -67,6 +68,9 @@ impl Conn for MemoryConn {
     fn send_header(&mut self, name: &str, value: &str) {
         if name == "X-Crucible-Adapted" {
             self.record.0.lock().unwrap().adapted.push(value.to_string());
+        }
+        if name.eq_ignore_ascii_case("Content-Type") {
+            self.record.0.lock().unwrap().content_type.push(value.to_string());
         }
     }
     fn end_headers(&mut self) -> Res<()> {
@@ -891,7 +895,7 @@ fn metrics_endpoint_returns_prometheus_text_and_enforces_auth() {
         }
     }
 
-    let get_metrics = |api_key: Option<&'static str>, auth: Option<&str>| -> Trace {
+    let call_metrics = |command: &str, host: &str, api_key: Option<&'static str>, auth: Option<&str>| -> Trace {
         let record = Arc::new(Recorder::default());
         {
             let script =
@@ -904,11 +908,12 @@ fn metrics_endpoint_returns_prometheus_text_and_enforces_auth() {
             let gate: Option<Arc<dyn crate::service::KeyGate>> =
                 api_key.map(|k| Arc::new(StaticKeyGate(k)) as Arc<dyn crate::service::KeyGate>);
             let service = Service::new(Arc::new(LoadBackend), script, opt, gate, None, record.clone());
-            let mut h = vec![("Host".into(), "127.0.0.1:8080".into())];
+            let mut h = vec![("Host".into(), host.into())];
             if let Some(a) = auth {
                 h.push(("Authorization".into(), a.into()));
             }
-            let incoming = Incoming { command: "GET".into(), path: "/metrics".into(), headers: Some(Headers::new(h)) };
+            let incoming =
+                Incoming { command: command.into(), path: "/metrics".into(), headers: Some(Headers::new(h)) };
             let wire = Wire {
                 conn: Box::new(MemoryConn { record: record.clone(), body: vec![] }),
                 response_started: false,
@@ -924,8 +929,9 @@ fn metrics_endpoint_returns_prometheus_text_and_enforces_auth() {
         Arc::into_inner(record).unwrap().0.into_inner().unwrap()
     };
 
-    let ok = get_metrics(None, None);
+    let ok = call_metrics("GET", "127.0.0.1:8080", None, None);
     assert_eq!(ok.status, [200]);
+    assert_eq!(ok.content_type, ["text/plain; version=0.0.4; charset=utf-8"]);
     let body = ok.writes.concat();
     assert!(body.contains("crucible_active_requests 3\n"), "{body}");
     assert!(body.contains("crucible_queued_requests 1\n"), "{body}");
@@ -935,8 +941,12 @@ fn metrics_endpoint_returns_prometheus_text_and_enforces_auth() {
     assert!(body.contains("crucible_requests_total 2\n"), "{body}");
     assert!(body.contains("crucible_completion_tokens_total 11\n"), "{body}");
     assert!(body.contains("crucible_draft_proposed_total 5\n"), "{body}");
-    let unauth = get_metrics(Some("Bearer secret"), None);
+    let unauth = call_metrics("GET", "127.0.0.1:8080", Some("Bearer secret"), None);
     assert_eq!(unauth.status, [401]);
+    let bad_host = call_metrics("GET", "evil.example.com:8080", None, None);
+    assert_eq!(bad_host.status, [403]);
+    let post = call_metrics("POST", "127.0.0.1:8080", None, None);
+    assert_eq!(post.status, [404]);
     assert!(!LOGGED_PATHS.contains(&"/metrics"));
     assert!(QUIET_PATHS.contains(&"/metrics"));
 }

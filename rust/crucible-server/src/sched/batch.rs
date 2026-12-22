@@ -984,7 +984,7 @@ impl Batch {
     /// writes a progress line (tokens, elapsed time, tok/s, active decoders).
     fn decode_lines(&self, stepped: &[(u64, Arc<SchedJob>)], finished: &IndexSet<u64>, dead: &IndexSet<u64>) {
         let mut t = None;
-        let active_decoders = self.active.len() as i64;
+        let active_decoders = self.active.values().filter(|e| e.ready && !e.job.is_cancelled()).count() as i64;
         for (id, job) in stepped {
             if finished.contains(id) || dead.contains(id) || job.is_cancelled() {
                 continue;
@@ -992,13 +992,20 @@ impl Batch {
             let owner = job.after.as_ref().unwrap_or(job);
             let now = *t.get_or_insert_with(|| self.now());
             let cap = job.think_cap_value();
-            let speculative = owner.turn_get("speculative").is_some_and(|v| v.truthy());
-            let live_drafts = owner.with_turn(|o| lines::has_live_drafts(o));
+            let speculative = owner.turn_get("speculative").is_some_and(|v| v.truthy())
+                || job.turn_get("speculative").is_some_and(|v| v.truthy());
+            let live_drafts = owner.with_turn(|o| lines::has_live_drafts(o))
+                || (job.after.is_some() && job.with_turn(|c| lines::has_live_drafts(c)));
+            let use_drafts = speculative && live_drafts;
+            let due = owner.with_turn(|o| lines::decode_line_due(o, use_drafts, now, self.decode_line_seconds));
+            if !due {
+                continue;
+            }
             let line = match &job.after {
                 Some(first) => {
                     let cont = lock(&job.turn).clone();
                     first.with_turn(|o| {
-                        if speculative && live_drafts {
+                        if use_drafts {
                             lines::decode_line(o, Some(&cont), cap, now, self.decode_line_seconds)
                         } else {
                             lines::progress_decode_line(
@@ -1013,7 +1020,7 @@ impl Batch {
                     })
                 }
                 None => job.with_turn(|o| {
-                    if speculative && live_drafts {
+                    if use_drafts {
                         lines::decode_line(o, None, cap, now, self.decode_line_seconds)
                     } else {
                         lines::progress_decode_line(o, None, cap, now, self.decode_line_seconds, active_decoders)

@@ -2,9 +2,10 @@
 //! Counts only. No prompt text, token IDs or credentials.
 use crate::traits::{Backend, Load};
 use crucible_chat::{Dict, Value};
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Process-wide counters updated when a turn ends.
+/// Process-wide counters updated when an engine job ends.
 #[derive(Default)]
 pub struct Counters {
     pub requests: AtomicU64,
@@ -20,15 +21,25 @@ pub struct Counters {
 
 impl Counters {
     pub fn note_done(&self, event: &Dict) {
-        self.requests.fetch_add(1, Ordering::Relaxed);
+        saturating_add(&self.requests, 1);
         add_u64(&self.prompt_tokens, event.get("prompt_tokens"));
         add_u64(&self.completion_tokens, event.get("completion_tokens"));
         add_millis(&self.prefill_milliseconds, event.get("prefill_seconds").or(event.get("prefill_s")));
         add_millis(&self.decode_milliseconds, event.get("decode_seconds").or(event.get("decode_s")));
         add_u64(&self.draft_proposed, event.get("draft_proposed"));
         add_u64(&self.draft_accepted, event.get("draft_accepted"));
-        add_u64(&self.lookup_proposed, event.get("draft_lookup_proposed").or(event.get("lookup_proposed")));
-        add_u64(&self.lookup_accepted, event.get("draft_lookup_accepted").or(event.get("lookup_accepted")));
+        add_lookup(
+            &self.lookup_proposed,
+            event,
+            "draft_lookup_pos_proposed",
+            &["draft_lookup_proposed", "lookup_proposed"],
+        );
+        add_lookup(
+            &self.lookup_accepted,
+            event,
+            "draft_lookup_pos_accepted",
+            &["draft_lookup_accepted", "lookup_accepted"],
+        );
     }
 
     pub fn snapshot(&self) -> CounterSnapshot {
@@ -59,9 +70,13 @@ pub struct CounterSnapshot {
     pub lookup_accepted: u64,
 }
 
+fn saturating_add(slot: &AtomicU64, n: u64) {
+    let _ = slot.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| Some(cur.saturating_add(n)));
+}
+
 fn add_u64(slot: &AtomicU64, value: Option<&Value>) {
     if let Some(n) = as_u64(value) {
-        slot.fetch_add(n, Ordering::Relaxed);
+        saturating_add(slot, n);
     }
 }
 
@@ -71,7 +86,30 @@ fn add_millis(slot: &AtomicU64, value: Option<&Value>) {
         Some(Value::Int(i)) if *i >= 0 => *i as f64,
         _ => return,
     };
-    slot.fetch_add((seconds * 1000.0).round() as u64, Ordering::Relaxed);
+    let millis = seconds * 1000.0;
+    if !millis.is_finite() {
+        return;
+    }
+    saturating_add(slot, millis.round() as u64);
+}
+
+fn add_lookup(slot: &AtomicU64, event: &Dict, array_key: &str, scalar_keys: &[&str]) {
+    if let Some(items) = event.get(array_key).and_then(Value::as_list) {
+        let mut sum = 0u64;
+        for item in items {
+            if let Some(n) = as_u64(Some(item)) {
+                sum = sum.saturating_add(n);
+            }
+        }
+        saturating_add(slot, sum);
+        return;
+    }
+    for key in scalar_keys {
+        if event.get(*key).is_some() {
+            add_u64(slot, event.get(*key));
+            return;
+        }
+    }
 }
 
 fn as_u64(value: Option<&Value>) -> Option<u64> {
@@ -88,6 +126,23 @@ fn as_i64(value: Option<&Value>) -> Option<i64> {
         Some(Value::Float(f)) if f.is_finite() => Some(*f as i64),
         _ => None,
     }
+}
+
+fn format_seconds(ms: u64) -> String {
+    format!("{}.{:03}", ms / 1000, ms % 1000)
+}
+
+fn escape_label(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for c in value.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 fn metric(out: &mut String, name: &str, kind: &str, help: &str, value: impl std::fmt::Display) {
@@ -161,64 +216,78 @@ fn write_load(out: &mut String, load: &Load, context: Value) {
 }
 
 fn write_counters(out: &mut String, c: &CounterSnapshot) {
-    metric(out, "crucible_requests_total", "counter", "Completed requests.", c.requests);
-    metric(out, "crucible_prompt_tokens_total", "counter", "Prompt tokens of completed requests.", c.prompt_tokens);
+    metric(out, "crucible_requests_total", "counter", "Completed engine jobs.", c.requests);
+    metric(out, "crucible_prompt_tokens_total", "counter", "Prompt tokens of completed engine jobs.", c.prompt_tokens);
     metric(
         out,
         "crucible_completion_tokens_total",
         "counter",
-        "Generated tokens of completed requests.",
+        "Generated tokens of completed engine jobs.",
         c.completion_tokens,
     );
     metric(
         out,
         "crucible_prefill_seconds_total",
         "counter",
-        "Prefill time of completed requests in seconds.",
-        format!("{:.3}", c.prefill_milliseconds as f64 / 1000.0),
+        "Prefill time of completed engine jobs in seconds.",
+        format_seconds(c.prefill_milliseconds),
     );
     metric(
         out,
         "crucible_decode_seconds_total",
         "counter",
-        "Decode time of completed requests in seconds.",
-        format!("{:.3}", c.decode_milliseconds as f64 / 1000.0),
+        "Decode time of completed engine jobs in seconds.",
+        format_seconds(c.decode_milliseconds),
     );
     metric(
         out,
         "crucible_draft_proposed_total",
         "counter",
-        "Draft tokens proposed by completed requests.",
+        "Draft tokens proposed by completed engine jobs.",
         c.draft_proposed,
     );
     metric(
         out,
         "crucible_draft_accepted_total",
         "counter",
-        "Draft tokens accepted by completed requests.",
+        "Draft tokens accepted by completed engine jobs.",
         c.draft_accepted,
     );
     metric(
         out,
         "crucible_lookup_proposed_total",
         "counter",
-        "Lookup tokens proposed by completed requests.",
+        "Lookup tokens proposed by completed engine jobs.",
         c.lookup_proposed,
     );
     metric(
         out,
         "crucible_lookup_accepted_total",
         "counter",
-        "Lookup tokens accepted by completed requests.",
+        "Lookup tokens accepted by completed engine jobs.",
         c.lookup_accepted,
     );
 }
 
+fn pool_supported(pool: &Dict) -> bool {
+    matches!(pool.get("supported"), Some(Value::Bool(true)))
+}
+
 fn write_pool(out: &mut String, pool: &Dict) {
-    metric(out, "crucible_kv_pool_supported", "gauge", "1 when the backend reports a paged KV pool.", 1);
+    let supported = pool_supported(pool);
+    metric(
+        out,
+        "crucible_kv_pool_supported",
+        "gauge",
+        "1 when the backend reports a paged KV pool.",
+        i32::from(supported),
+    );
+    if !supported {
+        return;
+    }
     if let Some(pages) = pool.get("pages").and_then(Value::as_dict) {
         if let Some(n) = as_i64(pages.get("total_pages")) {
-            metric(out, "crucible_kv_pages_total", "gauge", "KV pool pages.", n);
+            metric(out, "crucible_kv_pool_pages", "gauge", "KV pool pages.", n);
         }
         if let Some(n) = as_i64(pages.get("page_tokens")) {
             metric(out, "crucible_kv_page_tokens", "gauge", "Tokens in one KV page.", n);
@@ -237,11 +306,23 @@ fn write_pool(out: &mut String, pool: &Dict) {
     else {
         return;
     };
-    out.push_str("# HELP crucible_kv_segment_pages KV pages of one pool segment.\n");
-    out.push_str("# TYPE crucible_kv_segment_pages gauge\n");
+    let mut seen = HashSet::new();
+    let mut rows = Vec::new();
     for item in items {
         let Some(seg) = item.as_dict() else { continue };
-        let id = as_i64(seg.get("id")).unwrap_or(0);
+        let Some(id) = as_i64(seg.get("id")) else { continue };
+        if !seen.insert(id) {
+            continue;
+        }
+        rows.push((id, seg));
+    }
+    if rows.is_empty() {
+        return;
+    }
+    out.push_str("# HELP crucible_kv_segment_pages KV pages of one pool segment.\n");
+    out.push_str("# TYPE crucible_kv_segment_pages gauge\n");
+    for (id, seg) in rows {
+        let id_label = escape_label(&id.to_string());
         for (field, state) in [
             ("pages_active", "active"),
             ("pages_shared", "shared"),
@@ -250,7 +331,12 @@ fn write_pool(out: &mut String, pool: &Dict) {
             ("pages_spilling", "spilling"),
         ] {
             if let Some(n) = as_i64(seg.get(field)) {
-                labeled(out, "crucible_kv_segment_pages", &format!("segment=\"{id}\",state=\"{state}\""), n);
+                labeled(
+                    out,
+                    "crucible_kv_segment_pages",
+                    &format!("segment=\"{id_label}\",state=\"{}\"", escape_label(state)),
+                    n,
+                );
             }
         }
     }
@@ -293,6 +379,7 @@ mod tests {
     #[test]
     fn exposition_includes_load_counters_and_pool_pages() {
         let pool = dict! {
+            "supported" => true,
             "pages" => dict! {"page_tokens" => 64i64, "total_pages" => 2048i64},
             "sessions" => dict! {"paused_count" => 1i64, "fifo_queue_depth" => 3i64},
             "segments" => dict! {
@@ -308,6 +395,8 @@ mod tests {
                 draft_proposed: 9,
                 draft_accepted: 6,
                 lookup_proposed: 3,
+                prefill_milliseconds: 1500,
+                decode_milliseconds: 250,
                 ..CounterSnapshot::default()
             },
         });
@@ -318,9 +407,30 @@ mod tests {
         assert!(text.contains("crucible_requests_total 4\n"));
         assert!(text.contains("crucible_draft_proposed_total 9\n"));
         assert!(text.contains("crucible_lookup_proposed_total 3\n"));
-        assert!(text.contains("crucible_kv_pages_total 2048\n"));
+        assert!(text.contains("crucible_prefill_seconds_total 1.500\n"));
+        assert!(text.contains("crucible_decode_seconds_total 0.250\n"));
+        assert!(text.contains("crucible_kv_pool_supported 1\n"));
+        assert!(text.contains("crucible_kv_pool_pages 2048\n"));
+        assert!(!text.contains("crucible_kv_pages_total"));
         assert!(text.contains("crucible_kv_segment_pages{segment=\"0\",state=\"active\"} 10\n"));
         assert!(text.ends_with('\n'));
+    }
+
+    #[test]
+    fn unsupported_pool_emits_zero_and_skips_page_gauges() {
+        let text = render(&Fake {
+            pool: Some(dict! {"supported" => false, "pages" => dict! {"total_pages" => 2048i64}}),
+            counters: CounterSnapshot::default(),
+        });
+        assert!(text.contains("crucible_kv_pool_supported 0\n"));
+        assert!(!text.contains("crucible_kv_pool_pages"));
+        assert!(!text.contains("crucible_kv_segment_pages"));
+        let absent = render(&Fake {
+            pool: Some(dict! {"pages" => dict! {"total_pages" => 8i64}}),
+            counters: CounterSnapshot::default(),
+        });
+        assert!(absent.contains("crucible_kv_pool_supported 0\n"));
+        assert!(!absent.contains("crucible_kv_pool_pages"));
     }
 
     #[test]
@@ -342,5 +452,86 @@ mod tests {
         assert_eq!(snap.decode_milliseconds, 250);
         assert_eq!(snap.draft_proposed, 3);
         assert_eq!(snap.draft_accepted, 2);
+    }
+
+    #[test]
+    fn lookup_counters_sum_real_done_payload_arrays() {
+        let counters = Counters::default();
+        counters.note_done(&dict! {
+            "prompt_tokens" => 8i64,
+            "completion_tokens" => 6i64,
+            "draft_proposed" => 4i64,
+            "draft_accepted" => 2i64,
+            "draft_lookup_rounds" => 2i64,
+            "draft_lookup_pos_proposed" => Value::List(vec![
+                Value::Int(1), Value::Int(2), Value::Int(0), Value::Int(-3), Value::Float(f64::NAN)
+            ]),
+            "draft_lookup_pos_accepted" => Value::List(vec![Value::Int(1), Value::Int(1), Value::Int(0)])
+        });
+        let snap = counters.snapshot();
+        assert_eq!(snap.lookup_proposed, 3);
+        assert_eq!(snap.lookup_accepted, 2);
+        counters.note_done(&dict! {
+            "draft_lookup_proposed" => 5i64,
+            "lookup_accepted" => 4i64
+        });
+        let snap = counters.snapshot();
+        assert_eq!(snap.lookup_proposed, 8);
+        assert_eq!(snap.lookup_accepted, 6);
+    }
+
+    #[test]
+    fn counters_ignore_nan_inf_and_saturate_large_floats() {
+        let counters = Counters::default();
+        counters.note_done(&dict! {
+            "prompt_tokens" => 3i64,
+            "completion_tokens" => Value::Float(f64::NAN),
+            "prefill_seconds" => Value::Float(f64::INFINITY),
+            "decode_seconds" => Value::Float(f64::NEG_INFINITY),
+            "draft_proposed" => Value::Float(f64::NAN)
+        });
+        let snap = counters.snapshot();
+        assert_eq!(snap.prompt_tokens, 3);
+        assert_eq!(snap.completion_tokens, 0);
+        assert_eq!(snap.prefill_milliseconds, 0);
+        assert_eq!(snap.decode_milliseconds, 0);
+        assert_eq!(snap.draft_proposed, 0);
+
+        counters.note_done(&dict! {"prompt_tokens" => Value::Float(1e30)});
+        let after_first = counters.snapshot().prompt_tokens;
+        assert_eq!(after_first, u64::MAX);
+        counters.note_done(&dict! {"prompt_tokens" => 1i64});
+        assert_eq!(counters.snapshot().prompt_tokens, u64::MAX);
+    }
+
+    #[test]
+    fn segment_series_skip_missing_or_duplicate_ids_and_escape_labels() {
+        assert_eq!(escape_label("a\\b\"c\nd"), "a\\\\b\\\"c\\nd");
+        let pool = dict! {
+            "supported" => true,
+            "segments" => dict! {
+                "items" => Value::List(vec![
+                    Value::Dict(dict! {"pages_active" => 1i64}),
+                    Value::Dict(dict! {"id" => 0i64, "pages_active" => 10i64}),
+                    Value::Dict(dict! {"id" => 0i64, "pages_active" => 99i64}),
+                    Value::Dict(dict! {"id" => 1i64, "pages_free" => 4i64}),
+                ])
+            }
+        };
+        let text = render(&Fake { pool: Some(pool), counters: CounterSnapshot::default() });
+        assert!(text.contains("# TYPE crucible_kv_segment_pages gauge\n"));
+        assert!(text.contains("crucible_kv_segment_pages{segment=\"0\",state=\"active\"} 10\n"));
+        assert!(!text.contains("} 99\n"));
+        assert!(text.contains("crucible_kv_segment_pages{segment=\"1\",state=\"free\"} 4\n"));
+        assert_eq!(text.matches("segment=\"0\"").count(), 1);
+
+        let empty = render(&Fake {
+            pool: Some(dict! {
+                "supported" => true,
+                "segments" => dict! { "items" => Value::List(vec![Value::Dict(dict! {"pages_active" => 1i64})]) }
+            }),
+            counters: CounterSnapshot::default(),
+        });
+        assert!(!empty.contains("crucible_kv_segment_pages"));
     }
 }

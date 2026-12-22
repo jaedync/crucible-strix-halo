@@ -625,7 +625,7 @@ pub struct Shared {
     pub kv_pool_cache: Mutex<Option<(f64, Dict)>>,
     pub kv_pool_requested: AtomicBool,
     pub kv_pool_ready: Arc<Event>,
-    /// Completed-turn counters for GET /metrics.
+    /// Completed engine-job counters for GET /metrics.
     pub prom: crate::metrics_prom::Counters,
 }
 

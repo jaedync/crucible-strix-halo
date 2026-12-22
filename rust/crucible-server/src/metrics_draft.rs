@@ -170,6 +170,22 @@ pub fn has_live_drafts(turn: &Dict) -> bool {
     live(turn).ok().flatten().is_some_and(|d| ENGINE_DRAFT_FIELDS.iter().all(|key| is_count(d.get(*key))))
 }
 
+/// True when a live decode line may be written: the turn has a first token, no final line yet, and the
+/// interval since the last matching line (or the first token) is at least `every`.
+pub fn decode_line_due(owner: &Dict, live_drafts: bool, t: f64, every: f64) -> bool {
+    if owner.get("decode_final").is_some_and(Value::truthy) {
+        return false;
+    }
+    let start_value = get(owner, "t_first_token");
+    if start_value.is_null() {
+        return false;
+    }
+    let Ok(start) = as_float(&start_value) else { return false };
+    let key = if live_drafts { "decode_line_t" } else { "decode_progress_t" };
+    let last = owner.get(key).and_then(|v| as_float(v).ok()).unwrap_or(start);
+    t - last >= every
+}
+
 /// Live decode progress for a turn that has no draft-counter line: plain decode, or an engine that does not
 /// attach step counters to token events (NemoChonk). Fields: request_id, completion_tokens, elapsed_s, tok_s,
 /// active_decoders. Counts only, never token IDs or text.
@@ -216,11 +232,14 @@ fn progress_fields(
         return Ok(None);
     }
     let done = completion_count(owner, cont, think_cap)?;
-    if !is_int(Some(&done)) || !done.truthy() {
+    if !is_count(Some(&done)) || !done.truthy() {
         return Ok(None);
     }
     let elapsed = sub(&now, &start)?;
     let elapsed_s = as_float(&elapsed).unwrap_or(0.0);
+    if elapsed_s < 0.0 {
+        return Ok(None);
+    }
     let tokens = as_float(&done).unwrap_or(0.0);
     let tok_s = if elapsed_s > 0.0 { tokens / elapsed_s } else { 0.0 };
     let mut fields = Dict::new();
@@ -248,11 +267,14 @@ pub fn final_progress_decode_line(turn_text: &str, owner: &Dict, active_decoders
     let text = turn_text.strip_prefix("crucible_turn ")?;
     let Ok(Value::Dict(fields)) = pyjson::loads(text) else { return None };
     let done = fields.get("completion_tokens")?;
-    if !is_int(Some(done)) || !done.truthy() {
+    if !is_count(Some(done)) || !done.truthy() {
         return None;
     }
     let elapsed = fields.get("decode_s").cloned().unwrap_or(Value::Float(0.0));
     let elapsed_s = as_float(&elapsed).unwrap_or(0.0);
+    if elapsed_s < 0.0 {
+        return None;
+    }
     let tokens = as_float(done).unwrap_or(0.0);
     let tok_s = if elapsed_s > 0.0 { tokens / elapsed_s } else { 0.0 };
     let mut line = Dict::new();
@@ -471,6 +493,22 @@ mod tests {
         let text = r#"crucible_turn {"request_id": 4, "completion_tokens": 6, "decode_s": 1.5}"#;
         let line = final_progress_decode_line(text, &plain, 1).expect("a line");
         assert!(line.contains("\"tok_s\": 4.0") || line.contains("\"tok_s\":4.0") || line.contains("\"tok_s\": 4"));
+        let negative = r#"crucible_turn {"request_id": 4, "completion_tokens": -2, "decode_s": 1.5}"#;
+        assert!(final_progress_decode_line(negative, &plain, 1).is_none());
+        let neg_elapsed = r#"crucible_turn {"request_id": 4, "completion_tokens": 6, "decode_s": -1.5}"#;
+        assert!(final_progress_decode_line(neg_elapsed, &plain, 1).is_none());
+    }
+
+    #[test]
+    fn progress_line_skips_negative_counts_and_elapsed() {
+        let mut owner = dict! {"request_id" => 3, "t_first_token" => 10.0, "decode_tokens" => -4};
+        assert!(progress_decode_line(&mut owner, None, None, 12.0, 1.0, 2).is_none());
+        let mut owner = dict! {"request_id" => 3, "t_first_token" => 10.0, "decode_tokens" => 8};
+        assert!(progress_decode_line(&mut owner, None, None, 9.0, 1.0, 2).is_none());
+        assert!(decode_line_due(&owner, false, 12.0, 1.0));
+        owner.insert("decode_progress_t".into(), Value::Float(12.0));
+        assert!(!decode_line_due(&owner, false, 12.5, 1.0));
+        assert!(decode_line_due(&owner, false, 13.0, 1.0));
     }
 
     #[test]
