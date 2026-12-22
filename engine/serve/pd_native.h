@@ -346,6 +346,7 @@ class Receiver {
       std::shared_ptr<Ready> next,held;
       std::shared_ptr<const ConversationSnapshot> cached_base;
       std::string ticket;
+      size_t received_rows = 0;
       Promise promise{};
       wire::Snapshot base;
       try {
@@ -392,16 +393,22 @@ class Receiver {
           }
           return Views(*next->snapshot,head_,*next->logits);
         },&base,[&](const wire::Stats& received) {
+          // Transfer has verified the payload and no longer reads base; drop loop-local
+          // references before the commit ACK so immediate Claim + ReserveTicket sees exact ownership.
+          base = {};
+          held.reset();
+          cached_base.reset();
           next->hashes=received.hashes;
           next->expiry = Clock::now() + lifetime;
+          received_rows = next->snapshot->hist.size();
           std::lock_guard lock(mutex_);
           if (!ErasePromise(ticket, promise.generation)) throw std::runtime_error("PD credit cancelled");
           seen_.emplace(ticket,next->expiry);
           staged_.emplace(ticket,next);
-          base_=next;
+          base_=std::move(next);
         });
         std::fprintf(stderr,"pd_received rows=%zu wire_ms=%.3f elapsed_ms=%.3f\n",
-                     next->snapshot->hist.size(),stats.wire_ms,stats.elapsed_ms);
+                     received_rows,stats.wire_ms,stats.elapsed_ms);
       } catch (const std::exception& ex) {
         if (cancelled_) break;
         if (!ticket.empty()) {
