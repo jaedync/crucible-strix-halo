@@ -823,6 +823,29 @@ static void TestPagedPdBaseCache(Engine& e, SequenceState& a, SequenceState& b,
     assert(tight->ReserveDeficit(big_rows, false) <= small_cache.Bytes());
     assert(try_reserve(std::string(64, 'd'), big_rows));
     assert(small_cache.Size() == 0);
+    tight->Cancel(std::string(64, 'd'));
+
+    // (c) Regression for Receiver::Loop retaining loop-local shared_ptrs past the commit ACK:
+    //     an immediate Claim + reset + ReserveTicket(big_rows) right after Publish returns must
+    //     always see base_.use_count() == 1 and admit without racing Loop's post-ACK logging.
+    for (int iter = 0; iter < 16; ++iter) {
+      std::string pub_ticket(64, '0');
+      pub_ticket[62] = static_cast<char>('a' + (iter / 10));
+      pub_ticket[63] = static_cast<char>('0' + (iter % 10));
+      auto req_i = make_req(prompt_a, 'a', tenant_1);
+      req_i.pd_ticket = pub_ticket;
+      assert(tight->ReserveTicket(req_i.pd_ticket, prompt_a.size(), false));
+      pd::Publish(tight_cfg, req_i, *snap_a, ConversationStateIO::HeadBytes(a), 4096, 7, logits);
+      auto claimed_i = tight->Claim(req_i);
+      assert(claimed_i);
+      claimed_i.reset();
+      std::string next_ticket(64, '1');
+      next_ticket[62] = static_cast<char>('a' + (iter / 10));
+      next_ticket[63] = static_cast<char>('0' + (iter % 10));
+      assert(tight->ReserveDeficit(big_rows, false) == 0);
+      assert(tight->ReserveTicket(next_ticket, big_rows, false));
+      tight->Cancel(next_ticket);
+    }
   }
 
   // 5b. ASan regression for BaseCache::Insert replacement triggering LRU eviction of another entry.
