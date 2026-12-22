@@ -393,7 +393,8 @@ For models with a thinking end tag, the server separates the output at that tag:
   Differences from Halogen (`serve_api.py` `call_in_block`), kept by decision: the reply makes all the calls of the
   reasoning, not only the last one. From the first call on, the reasoning must be calls only: call, prose, call, end
   of turn makes no call, and the guard keeps the token as before. The `<invoke>` form counts. A forced `tool_choice`
-  gets the policy check, and `tool_call_from_reasoning` is a count, not `true`.
+  gets the policy check, and `tool_call_from_reasoning` is a count, not `true`. In a request with a call grammar, only
+  complete calls of advertised functions in the checkpoint form count.
 
 By default, thinking can use the full token limit. To reserve tokens for the answer:
 
@@ -749,15 +750,17 @@ Without a grammar, the server also reads these call forms, which other models an
 
 - JSON in the call tags: `<tool_call>{"name":"read","arguments":{"path":"a.py"}}</tool_call>`. `arguments` (or
   `parameters`) can be an object, a string that holds an object, `null`, `""` or absent (`{}`). An array of calls,
-  more than one object in the tags, and extra commas between them are accepted.
+  more than one object in the tags, and extra commas between them are accepted. A tool with `strict: true` needs the
+  checkpoint form. An unknown field next to `function` or `name` makes the call malformed.
 - Prose before, between and after calls. The prose is `content` and the calls stay valid. White space between calls is
   dropped.
 - A call that lacks only its end tags (`</function>`, `</tool_call>`, or the DSML end tags) when the model ends its
-  turn. The call must match its schema, and its tool must not be strict. A call that `max_tokens` or a `stop` string
-  cuts, or that ends inside a parameter, stays an `incomplete_call`.
+  turn or starts the next call. The call must match its schema, and its tool must not be strict. A call that
+  `max_tokens` or a `stop` string cuts, or that ends inside a parameter, stays an `incomplete_call`.
 - A DeepSeek DSML block that the model spells with ordinary tokens. It is a call only when it starts a line outside a
-  Markdown fence, ends the turn, and holds valid calls of advertised functions. The same rule applies at the end of
-  reasoning that has no `</think>`. DSML text in prose or in closed reasoning stays text.
+  Markdown code block, ends the turn, and holds valid calls with the exact names of advertised functions that are not
+  strict. The same rule applies at the end of reasoning that has no `</think>`. DSML text in prose or in closed
+  reasoning stays text.
 
 The first malformed call ends the calls. The valid calls before it stand. Its text and all later text are `content`, and
 the usage has `tool_call_fallback: true`.

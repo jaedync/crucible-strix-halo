@@ -10,7 +10,7 @@ use crate::dict;
 use crate::error::{ApiError, Res};
 use crate::pyval::{dumps_ascii, uuid4_hex, wall_time};
 use crate::request::Request;
-use crate::wire::{Adapter, OutView, Sink, Wire};
+use crate::wire::{Adapter, OutView, Part, Sink, Wire};
 use crucible_chat::value::py_eq;
 use crucible_chat::{Dict, Value};
 use std::collections::{HashMap, HashSet};
@@ -1131,26 +1131,26 @@ impl Sink for ResponsesSink {
     }
 
     /// ResponsesSink.reply
-    fn reply(&mut self, body: &Value, _out: &OutView) -> Value {
+    fn reply(&mut self, body: &Value, out: &OutView) -> Value {
         let choice = or_null(body.get("choices").and_then(Value::as_list).and_then(|c| c.first()));
         let message = or_null(choice.get("message"));
         let mut output = vec![];
         if let Some(text) = text_of(&message, "reasoning_content") {
             output.push(Value::Dict(reasoning_item(Some(text), "completed", None)));
         }
-        if let Some(text) = text_of(&message, "content") {
-            output.push(Value::Dict(message_item(Some(text), "completed", None)));
-        }
-        if let Some(Value::List(calls)) = message.get("tool_calls") {
-            for call in calls {
-                let function = call.get("function");
-                output.push(Value::Dict(self.call_item(
-                    or_null(call.get("id")),
-                    or_null(function.and_then(|f| f.get("name"))),
-                    or_null(function.and_then(|f| f.get("arguments"))),
-                    "completed",
-                )));
-            }
+        for part in out.parts(&message) {
+            output.push(Value::Dict(match part {
+                Part::Text(text) => message_item(Some(text), "completed", None),
+                Part::Call(call) => {
+                    let function = call.get("function");
+                    self.call_item(
+                        or_null(call.get("id")),
+                        or_null(function.and_then(|f| f.get("name"))),
+                        or_null(function.and_then(|f| f.get("arguments"))),
+                        "completed",
+                    )
+                }
+            }));
         }
         let reason = or_null(choice.get("finish_reason"));
         let status = if reason.as_str() == Some("length") { "incomplete" } else { "completed" };
@@ -1298,7 +1298,7 @@ mod tests {
     }
 
     fn view() -> OutView {
-        OutView { prompt_count: 1, matched: None }
+        OutView { prompt_count: 1, ..Default::default() }
     }
 
     fn request(tools: &[Value]) -> Request {

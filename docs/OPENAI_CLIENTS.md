@@ -288,7 +288,8 @@ and the engine request are equal. The server keeps no state: send the whole conv
   end of the input comes first, the reasoning is its own assistant turn with empty text, as a reasoning-only chat
   reply is. So the `output` of an `incomplete` response goes back into `input` unchanged. A `function_call` item
   joins the assistant turn before it, unless a reasoning item comes between them. An assistant `message` after a
-  `function_call` joins the turn of that call in the same way. A `function_call_output` item is
+  `function_call` joins the turn of that call in the same way. The `output` keeps the order in which the model wrote
+  text and calls. A `function_call_output` item is
   a tool result. A reasoning item directly before a `function_call_output` returns HTTP 400.
 - `instructions` and the `system` and `developer` messages before the first other item become one system message,
   joined with a blank line. A `system` or `developer` message after it returns HTTP 400.

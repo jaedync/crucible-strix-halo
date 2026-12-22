@@ -1008,6 +1008,8 @@ impl DsmlProse {
     pub(crate) fn skip(&mut self, count: usize) {
         self.consumed += count;
         self.held_newlines = 0;
+        // Newlines after a block are not at the start of the answer.
+        self.started = true;
     }
 
     pub(crate) fn record(&mut self, text: &str, token: Option<u32>, dsml_id: u32, end_id: Option<u32>) {
@@ -1745,6 +1747,11 @@ fn push_args_delta(out: &mut Vec<Value>, index: usize, piece: &str) {
 /// (allowing only optional whitespace) by a new block open (`<｜DSML｜ calls>`),
 /// indicating a cut parameter whose closing tag is missing.
 fn param_crosses_block_boundary(raw: &str, markers: Markers<'_>) -> bool {
+    block_boundary(raw, markers).is_some()
+}
+
+/// The index after that block close.
+fn block_boundary(raw: &str, markers: Markers<'_>) -> Option<usize> {
     let mut pos = 0;
     while let Some(close) = block_tag(raw, pos, raw.len(), true) {
         let rest = pystr::lstrip(&raw[close.end..]);
@@ -1752,11 +1759,20 @@ fn param_crosses_block_boundary(raw: &str, markers: Markers<'_>) -> bool {
             && markers.at(raw.len() - rest.len() + 1)
             && mark_at(rest, 0, false).and_then(|n| spaced_word(rest, n, &BLOCK_OPEN_TAILS)).is_some()
         {
-            return true;
+            return Some(close.end);
         }
         pos = close.end;
     }
-    false
+    None
+}
+
+/// The index after the last block close tag of `text`.
+pub(crate) fn last_block_close(text: &str) -> Option<usize> {
+    let mut last = None;
+    while let Some(close) = block_tag(text, last.unwrap_or(0), text.len(), true) {
+        last = Some(close.end);
+    }
+    last
 }
 
 /// How far a DSML calls block goes.
@@ -1765,32 +1781,37 @@ pub(crate) enum Extent {
     Open,
     /// The index after the closing block tag.
     Closed(usize),
-    /// A cut parameter runs into the next block.
-    Crossed,
+    /// A cut parameter runs into the next block. The index after the block close in its value.
+    Crossed(usize),
+    /// Text that is no tag stands between the tags, from this index.
+    Text(usize),
 }
 
-/// The extent of the block at the start of `calls_text` (optional newlines, then `<｜DSML｜ calls>`), and whether text
-/// that is no tag stands between its tags.
-pub(crate) fn block_extent(calls_text: &str, markers: Markers<'_>) -> (Extent, bool) {
+/// The extent of the block at the start of `calls_text` (optional newlines, then `<｜DSML｜ calls>`).
+/// tags_only: text between the tags ends the scan.
+pub(crate) fn block_extent(calls_text: &str, markers: Markers<'_>, tags_only: bool) -> Extent {
     let Some(open) = block_tag(calls_text, 0, calls_text.len(), false) else {
-        return (Extent::Open, false);
+        return Extent::Open;
     };
-    let (mut pos, mut junk) = (open.end, false);
+    let mut pos = open.end;
     loop {
         let (event, at) = next_structural_event_resume(calls_text, pos, markers);
-        junk |= !pystr::strip(&calls_text[pos..at]).is_empty();
-        let Some((event, _)) = event else { return (Extent::Open, junk) };
+        let text = pystr::lstrip(&calls_text[pos..at]);
+        if tags_only && !text.is_empty() {
+            return Extent::Text(at - text.len());
+        }
+        let Some((event, _)) = event else { return Extent::Open };
         match event {
-            BlockEvent::BlockClose(s) => return (Extent::Closed(s.end), junk),
+            BlockEvent::BlockClose(s) => return Extent::Closed(s.end),
             BlockEvent::InvokeOpen(h) => pos = h.span.end,
             BlockEvent::InvokeClose(s) => pos = s.end,
             BlockEvent::ParamOpen(h) => {
                 let close = marked_param_close(calls_text, h.end, markers);
                 let raw = &calls_text[h.end..close.map_or(calls_text.len(), |c| c.start)];
-                if param_crosses_block_boundary(raw, markers.after(h.end)) {
-                    return (Extent::Crossed, junk);
+                if let Some(end) = block_boundary(raw, markers.after(h.end)) {
+                    return Extent::Crossed(h.end + end);
                 }
-                let Some(close) = close else { return (Extent::Open, junk) };
+                let Some(close) = close else { return Extent::Open };
                 pos = close.end;
             }
         }
@@ -1799,7 +1820,7 @@ pub(crate) fn block_extent(calls_text: &str, markers: Markers<'_>) -> (Extent, b
 
 /// Check whether `calls_text` is still inside an unclosed DSML calls block.
 pub(crate) fn block_is_open(calls_text: &str, markers: Markers<'_>) -> bool {
-    block_extent(calls_text, markers).0 == Extent::Open
+    block_extent(calls_text, markers, false) == Extent::Open
 }
 
 /// True if `rest` is the start of a DSML marker that the text cuts.
@@ -1869,19 +1890,36 @@ pub fn parse_dsml_block(
     b: &mut WorkBudget,
     soft: Soft<'_>,
 ) -> ToolResult<Vec<Value>> {
-    parse_marked_block(text, definitions, b, soft, Markers::default(), None)
+    parse_marked_block(text, definitions, b, soft, Markers::default(), Ends::All, false)
 }
 
-/// ends: None needs every end tag. Some(turn) accepts a missing invoke end before the next invoke or the block end,
-/// and Some(true) also the missing end tags at the end of the turn. A call without its end tags must fit its schema and
-/// must not be strict.
+/// The end tags that a block can lack. A call without its end tags must fit its schema and must not be strict.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Ends {
+    All,
+    /// An invoke can end at the next invoke or at the block end.
+    Invoke,
+    /// The turn ended: also the last end tags.
+    Turn,
+}
+
+fn push_call(calls: &mut Vec<Value>, call: Value) -> ToolResult<()> {
+    if calls.len() == 128 {
+        return Err(malformed("at most 128 calls are supported.", "too_many_calls"));
+    }
+    calls.push(call);
+    Ok(())
+}
+
+/// literal: ordinary tokens spell the block. Its names must be the exact names of tools that are not strict.
 pub(crate) fn parse_marked_block(
     text: &str,
     definitions: &Definitions,
     b: &mut WorkBudget,
     mut soft: Soft<'_>,
     markers: Markers<'_>,
-    ends: Option<bool>,
+    ends: Ends,
+    literal: bool,
 ) -> ToolResult<Vec<Value>> {
     let faults = soft.as_ref().map_or(0, |s| s.len());
     let mut unended = false;
@@ -1900,6 +1938,7 @@ pub(crate) fn parse_marked_block(
     let mut current_name: Option<String> = None;
     let mut current_args = Dict::new();
     let mut current_strict = false;
+    let mut any_strict = false;
     let mut current_root: &Value = &EMPTY_DICT;
     let mut current_props: &Value = &EMPTY_DICT;
     let mut current_first_soft: usize = 0;
@@ -1926,10 +1965,11 @@ pub(crate) fn parse_marked_block(
             return Err(malformed("unexpected text inside DSML calls block.", "function_tag"));
         }
         let ends_invoke = matches!(event, BlockEvent::BlockClose(_) | BlockEvent::InvokeOpen(_));
-        if ends_invoke && ends.is_some() && !current_strict && pystr::strip(&start_slice[pos..event_pos]).is_empty() {
+        if ends_invoke && ends != Ends::All && !current_strict && pystr::strip(&start_slice[pos..event_pos]).is_empty() {
             if let Some(name) = current_name.take() {
                 let args = std::mem::take(&mut current_args);
-                calls.push(finalize_invoke(name, args, current_root, false, current_first_soft, &mut soft, b)?);
+                let call = finalize_invoke(name, args, current_root, false, current_first_soft, &mut soft, b)?;
+                push_call(&mut calls, call)?;
                 unended = true;
             }
         }
@@ -1953,10 +1993,18 @@ pub(crate) fn parse_marked_block(
                 if raw_name.is_empty() {
                     return Err(malformed("expected a function name.", "function_tag"));
                 }
-                let resolved_name = resolve_definition_name(definitions, raw_name);
+                let resolved_name = if literal {
+                    definitions.get_key_value(raw_name).map(|(name, _)| name.as_str())
+                } else {
+                    resolve_definition_name(definitions, raw_name)
+                };
                 let final_name = resolved_name.unwrap_or(raw_name).to_string();
                 let definition = resolved_name.and_then(|n| definitions.get(n));
                 current_strict = definition.is_some_and(|d| matches!(d.get("strict"), Some(Value::Bool(true))));
+                any_strict |= current_strict;
+                if literal && current_strict {
+                    return Err(malformed("a strict call needs the DSML control tokens.", "function_tag"));
+                }
                 let mut invoke_soft = if current_strict { None } else { soft.as_deref_mut() };
                 if definition.is_none() {
                     if pass_name(&final_name) {
@@ -1995,10 +2043,7 @@ pub(crate) fn parse_marked_block(
                     &mut soft,
                     b,
                 )?;
-                calls.push(call);
-                if calls.len() > 128 {
-                    return Err(malformed("at most 128 calls are supported.", "too_many_calls"));
-                }
+                push_call(&mut calls, call)?;
                 pos = span.end;
             }
             BlockEvent::ParamOpen(head) => {
@@ -2036,11 +2081,12 @@ pub(crate) fn parse_marked_block(
         let tag = start_slice.len() - pystr::lstrip(&start_slice[pos..]).len();
         let only_end_tags = MARK_CLOSE.starts_with(rest)
             || (rest.starts_with(MARK_CLOSE) && matches!(probe_structural_at(start_slice, tag, markers), Probe::More));
-        if ends != Some(true) || !only_end_tags || (current_name.is_some() && current_strict) {
+        if ends != Ends::Turn || !only_end_tags || any_strict {
             return Err(malformed("the DSML tool block is not closed.", "incomplete_call"));
         }
         if let Some(name) = current_name.take() {
-            calls.push(finalize_invoke(name, current_args, current_root, false, current_first_soft, &mut soft, b)?);
+            let call = finalize_invoke(name, current_args, current_root, false, current_first_soft, &mut soft, b)?;
+            push_call(&mut calls, call)?;
         }
         unended = true;
     }

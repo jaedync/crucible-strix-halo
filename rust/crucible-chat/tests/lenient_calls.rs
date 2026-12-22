@@ -1,6 +1,7 @@
 //! Unconstrained tool calls of the tag and DSML families: JSON bodies, prose around calls, and missing end tags.
 //! A call that validates stands. The first malformed call ends the calls, and its text is content.
 use crucible_chat::pyjson;
+use crucible_chat::thinking::ThinkSplitter;
 use crucible_chat::tools::output::{Flavor, ToolOutput, ToolRequest};
 use crucible_chat::value::Value;
 use proptest::prelude::*;
@@ -67,8 +68,10 @@ fn run_with(flavor: Flavor, req: &ToolRequest, stream: bool, pieces: &[&str], up
             streamed.last_mut().unwrap().1.push_str(f.get("arguments").and_then(Value::as_str).unwrap_or(""));
         }
     }
-    if reason == "tool_calls" {
-        assert_eq!(streamed, calls, "{flavor:?} {pieces:?}");
+    // Also on a fallback, the client got exactly the calls of the message.
+    if !req.constraint {
+        assert_eq!(streamed, if stream { calls.clone() } else { streamed.clone() }, "{flavor:?} {pieces:?}");
+        assert!(streamed.is_empty() || streamed == calls, "{flavor:?} {pieces:?}");
     }
     Run { content, calls, reason, invalid: out.invalid.clone(), unchecked: out.unchecked.clone() }
 }
@@ -173,6 +176,56 @@ fn a_constraint_keeps_the_exact_form() {
     assert_eq!(run_with(Flavor::Qwen4, &armed, false, &[json], "stop").invalid.as_deref(), Some("function_tag"));
 }
 
+/// A field outside the function of a wrapper must not get lost.
+#[test]
+fn json_wrappers_keep_all_their_fields() {
+    let inner = r#""function":{"name":"read","arguments":{"path":"old.py"}}"#;
+    for body in [
+        format!(r#"{{"type":"function",{inner},"arguments":{{"path":"new.py"}}}}"#),
+        r#"{"type":"function","function":{"name":"read"},"arguments":{"path":"new.py"}}"#.to_string(),
+        format!(r#"{{{inner},"parameters":{{}}}}"#),
+        format!(r#"{{{inner},"path":"new.py"}}"#),
+        format!(r#"{{"type":"custom",{inner}}}"#),
+        r#"{"type":1,"name":"ping"}"#.to_string(),
+        r#"{"function":{"name":"ping","function":{"name":"read"}}}"#.to_string(),
+    ] {
+        for flavor in XML {
+            let text = format!("<tool_call>{body}</tool_call>");
+            let got = run(flavor, &text, "stop");
+            assert!(got.calls.is_empty() && got.content == text, "{flavor:?} {body} {:?}", got.calls);
+        }
+    }
+    for flavor in XML {
+        let text = format!(r#"<tool_call>{{"id":"c","type":"function",{inner}}}</tool_call>"#);
+        assert_eq!(run(flavor, &text, "stop").calls, [read("old.py")], "{flavor:?}");
+    }
+}
+
+fn strict_request() -> ToolRequest {
+    let text = pyjson::dumps(&Value::List(request().tools)).replace(r#""name": "#, r#""strict": true, "name": "#);
+    ToolRequest { tools: pyjson::loads(&text).unwrap().as_list().unwrap().to_vec(), ..request() }
+}
+
+/// A strict tool takes the form of its model only, with all end tags.
+#[test]
+fn strict_tools_need_the_exact_form() {
+    for flavor in FLAVORS {
+        let full = call(flavor, "a");
+        for stream in [false, true] {
+            assert_eq!(run_with(flavor, &strict_request(), stream, &[&full], "stop").calls, [read("a")], "{flavor:?}");
+            for (cut, _) in full.char_indices().skip(1) {
+                let got = run_with(flavor, &strict_request(), stream, &[&full[..cut]], "stop");
+                assert!(got.calls.is_empty(), "{flavor:?} {:?}", &full[..cut]);
+            }
+            if flavor != Flavor::DeepseekV41 {
+                let json = r#"<tool_call>{"name":"ping"}</tool_call>"#;
+                let got = run_with(flavor, &strict_request(), stream, &[json], "stop");
+                assert_eq!((got.calls.len(), got.invalid.as_deref()), (0, Some("function_tag")), "{flavor:?}");
+            }
+        }
+    }
+}
+
 // ---- Gap 2: prose around calls ----
 
 #[test]
@@ -181,7 +234,8 @@ fn prose_around_and_between_calls_stays_content() {
         let (one, two) = (call(flavor, "a"), call(flavor, "b"));
         for (text, content) in [
             (format!("Look. {one}\nDone."), "Look. \nDone."),
-            (format!("{one}\n\nThen this:\n{two}\n"), if flavor == Flavor::DeepseekV41 { "Then this:" } else { "\n\nThen this:\n" }),
+            (format!("{one}\n\nThen this:\n{two}\n"), if flavor == Flavor::DeepseekV41 { "\n\nThen this:" } else { "\n\nThen this:\n" }),
+            (format!("{one}\nDone."), "\nDone."),
             (format!("{one}\n{two}"), ""),
         ] {
             let got = run(flavor, &text, "stop");
@@ -273,6 +327,38 @@ fn a_missing_end_tag_between_calls_does_not_lose_them() {
     }
 }
 
+/// Text after </function> can still change the call, so only the end of the turn repairs the missing end tag.
+#[test]
+fn text_after_an_unclosed_call_waits_for_the_end_of_the_turn() {
+    for flavor in [Flavor::Checkpoint, Flavor::Qwen4] {
+        let open = "<tool_call><function=read><parameter=path>a.py</parameter></function>";
+        for tail in ["\nmore", "\n<parameter=path>b.py</parameter>", " <"] {
+            let text = format!("{open}{tail}");
+            let got = run(flavor, &text, "length");
+            assert_eq!((got.calls.len(), got.invalid.as_deref()), (0, Some("incomplete_call")), "{flavor:?} {tail}");
+            assert_eq!((got.content, got.reason.as_str()), (text, "length"));
+        }
+        let got = run(flavor, &format!("{open}\nmore"), "stop");
+        assert_eq!((got.calls, got.content.as_str(), got.invalid), (vec![read("a.py")], "\nmore", None));
+        for tail in ["\n<parameter=path>b.py</parameter>", "\nmore</tool_call>", "</function>"] {
+            let got = run(flavor, &format!("{open}{tail}"), "stop");
+            assert!(got.calls.is_empty() && got.invalid.is_some(), "{flavor:?} {tail} {:?}", got.calls);
+        }
+    }
+}
+
+#[test]
+fn a_cut_call_start_reports_the_fallback() {
+    for flavor in XML {
+        for tail in ["<tool_call>", "<tool_call>[", "<tool_call>[ ", "<tool_call>[{", "<tool_call>{"] {
+            let text = format!("{}{tail}", call(flavor, "a"));
+            let got = run(flavor, &text, "length");
+            assert_eq!((got.calls, got.reason.as_str()), (vec![read("a")], "length"), "{flavor:?} {tail}");
+            assert_eq!((got.content.as_str(), got.invalid.as_deref()), (tail, Some("incomplete_call")));
+        }
+    }
+}
+
 #[test]
 fn an_end_of_turn_is_not_kept_in_a_call_that_only_lacks_end_tags() {
     for flavor in FLAVORS {
@@ -285,6 +371,44 @@ fn an_end_of_turn_is_not_kept_in_a_call_that_only_lacks_end_tags() {
         out.feed(&full[cut..end]).unwrap();
         assert!(!out.open_call().unwrap(), "{flavor:?}");
     }
+}
+
+/// DSML in open reasoning is always spelled with ordinary tokens or comes from a cut turn. The rules of a spelled block
+/// apply: its own line outside a code block, exact names, complete calls, no grammar, no strict tool.
+#[test]
+fn a_dsml_block_in_reasoning_needs_the_rules_of_a_spelled_block() {
+    let find = |req: &ToolRequest, text: &str| {
+        let out = ToolOutput::new(Flavor::DeepseekV41, req.clone(), false, false).unwrap();
+        out.deepseek_block_in_reasoning(text).unwrap()
+    };
+    let block = call(Flavor::DeepseekV41, "a");
+    let plan = format!("Plan.\n{block}");
+    assert_eq!(find(&request(), &plan).as_deref(), Some(block.as_str()));
+    assert_eq!(find(&ToolRequest { constraint: true, ..request() }, &plan), None);
+    assert_eq!(find(&strict_request(), &plan), None);
+    let named = pyjson::loads(r#"{"type":"function","function":{"name":"ping"}}"#).unwrap();
+    assert_eq!(find(&ToolRequest { tool_choice: named, ..request() }, &plan), None);
+    let invoke = "<｜DSML｜ invoke name=\"ping\">\n";
+    let many = format!("<｜DSML｜ calls>\n{}</｜DSML｜ calls>", invoke.repeat(129));
+    let in_value = call(Flavor::DeepseekV41, &format!("x\n<｜DSML｜ calls>\n{invoke}"));
+    let open_value = in_value.split("</｜DSML｜ parameter>").next().unwrap();
+    for text in [
+        format!("~~~\n```\n{block}"),
+        format!("````\n```\n{block}"),
+        format!("Write {block}"),
+        block.replace("\"read\"", "\"READ\""),
+        block.replace("\"read\"", "\"x::read\""),
+        many,
+        open_value.to_string(),
+    ] {
+        assert_eq!(find(&request(), &text), None, "{text}");
+    }
+    // The second read of the block, as the reply makes its calls, resolves no name either.
+    let out = ToolOutput::new(Flavor::DeepseekV41, request(), false, false).unwrap();
+    let mut out = out.for_reasoning(false);
+    out.feed(&block.replace("\"read\"", "\"READ\"")).unwrap();
+    out.finish("stop").unwrap();
+    assert_eq!(out.unchecked, ["unknown_function"]);
 }
 
 /// A long open call is not read again for each piece.
@@ -307,6 +431,32 @@ fn long_open_calls_take_linear_time() {
     assert!(start.elapsed().as_secs() < 20, "possible quadratic read: {:?}", start.elapsed());
 }
 
+/// Markers and white space that come in many pieces are not read again from the start of the call.
+#[test]
+fn repeated_markers_take_linear_time() {
+    let ping = r#"<tool_call>{"name":"ping"}</tool_call>"#;
+    let value = |piece: &'static str| (r#"<tool_call>{"name":"read","arguments":{"path":""#, piece, r#""}}</tool_call>"#);
+    let param = |piece: &'static str| {
+        ("<tool_call><function=read><parameter=path>", piece, "</parameter></function></tool_call>")
+    };
+    let block = "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"read\">\n<｜DSML｜ parameter name=\"path\" string=\"true\">";
+    let block_end = "</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>";
+    for (flavor, (head, piece, tail)) in [
+        (Flavor::Checkpoint, value("</tool_call>")),
+        (Flavor::Glm5Next, value("<tool_call>")),
+        (Flavor::Qwen4, param("<tool_call>")),
+        (Flavor::Checkpoint, (ping, "    ", "")),
+        (Flavor::DeepseekV41, ("<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"ping\">", "<｜DSML｜ ", "")),
+        (Flavor::DeepseekV41, (block, "<｜DSML｜ calls>\n", block_end)),
+        (Flavor::DeepseekV41, (block, "</｜DSML｜ calls>\n", block_end)),
+    ] {
+        let start = std::time::Instant::now();
+        let pieces: Vec<&str> = [head].into_iter().chain(std::iter::repeat_n(piece, 30_000)).chain([tail]).collect();
+        run_with(flavor, &request(), true, &pieces, "stop");
+        assert!(start.elapsed().as_secs() < 6, "{flavor:?} {piece:?} took {:?}", start.elapsed());
+    }
+}
+
 // ---- Properties ----
 
 fn fragments(flavor: Flavor) -> Vec<String> {
@@ -320,6 +470,10 @@ fn fragments(flavor: Flavor) -> Vec<String> {
         parts.push("<｜DSML｜ invoke name=\"ping\">".into());
     } else {
         parts.push(call(flavor, "z").replace("</tool_call>", ""));
+        parts.push("<parameter=path>b</parameter>".into());
+        parts.push("</function>".into());
+        parts.push("<tool_call>[".into());
+        parts.push(r#"<tool_call>{"function":{"name":"ping"},"arguments":{}}</tool_call>"#.into());
         parts.push(r#"<tool_call>{"name":"read","arguments":{"path":"</tool_call>雪"}}</tool_call>"#.into());
         parts.push(r#"<tool_call>[{"name":"ping"},{"name":"read","arguments":"{\"path\":\"q\"}"}]</tool_call>"#.into());
         parts.push(r#"<tool_call>{"name":"#.into());
@@ -337,7 +491,75 @@ fn cut<'a>(text: &'a str, cuts: &[usize]) -> Vec<&'a str> {
     at.windows(2).map(|w| &text[w[0]..w[1]]).collect()
 }
 
+/// A DeepSeek token stream after the reasoning. Each piece is a token: (text, it is the DSML control).
+fn tokens(pieces: &[(&str, bool)], stream: bool, upstream: &str) -> (String, usize, Option<String>) {
+    const CONTROL: u32 = 7;
+    let mut out = ToolOutput::new(Flavor::DeepseekV41, request(), stream, false).unwrap();
+    let mut think = ThinkSplitter::new(false, "</think>", Some(8));
+    let (mut shown, mut deltas) = (String::new(), 0);
+    for &(text, control) in pieces {
+        let (_, answer) = out.deepseek_token(&mut think, text, Some(if control { CONTROL } else { 1 }), CONTROL, false);
+        shown.push_str(&out.feed(&answer).unwrap());
+        deltas += out.take_deltas().len();
+    }
+    let (message, rest, _) = out.finish(upstream).unwrap();
+    let content = message.get("content").and_then(Value::as_str).unwrap_or("").to_string();
+    let calls = message.get("tool_calls").and_then(Value::as_list).unwrap_or_default().len();
+    assert!(content.starts_with(&shown) && (!stream || deltas + rest.len() == calls));
+    (content, calls, out.invalid.clone())
+}
+
 proptest! {
+    /// Ordinary tokens spell the blocks, and some markers are real controls.
+    #[test]
+    fn spelled_blocks_give_one_result_for_every_split(
+        picks in prop::collection::vec((any::<usize>(), prop::bool::weighted(0.2)), 0..8),
+        cuts in prop::collection::vec(any::<usize>(), 0..24), length in any::<bool>(),
+    ) {
+        const MARK: &str = "｜DSML｜";
+        let mut pool = fragments(Flavor::DeepseekV41);
+        pool.extend(["```xml\n", "\n```\n", "\n~~~\n", "\n    ", "\n- ```\n", "\n"].map(String::from));
+        pool.push(format!("\n{}", call(Flavor::DeepseekV41, "w").replace("read", "other")));
+        pool.push(format!("\n{}", call(Flavor::DeepseekV41, "x\n<｜DSML｜ calls>\n")));
+        pool.push(format!("\n{}", call(Flavor::DeepseekV41, "a")));
+        let upstream = if length { "length" } else { "stop" };
+        // The parts of a text between its control tokens, which no split can cut.
+        let mut parts: Vec<(String, bool)> = vec![(String::new(), false)];
+        for (pick, real) in picks {
+            for (i, text) in pool[pick % pool.len()].split(MARK).enumerate() {
+                if i > 0 && real {
+                    parts.push((MARK.into(), true));
+                    parts.push((String::new(), false));
+                } else if i > 0 {
+                    parts.last_mut().unwrap().0.push_str(MARK);
+                }
+                parts.last_mut().unwrap().0.push_str(text);
+            }
+        }
+        let split = |by: &dyn Fn(&str) -> Vec<String>| -> Vec<(String, bool)> {
+            let each = |(text, real): &(String, bool)| {
+                let real = *real;
+                let texts = if real { vec![text.clone()] } else { by(text) };
+                texts.into_iter().map(|text| (text, real)).collect::<Vec<_>>()
+            };
+            parts.iter().flat_map(each).collect()
+        };
+        let own = |v: Vec<&str>| v.into_iter().map(String::from).collect::<Vec<_>>();
+        let all = [
+            split(&|t| vec![t.to_string()]),
+            split(&|t| own(cut(t, &cuts))),
+            split(&|t| own(t.split_inclusive(|_| true).collect())),
+        ];
+        let mut seen = None;
+        for pieces in &all {
+            let pieces: Vec<(&str, bool)> = pieces.iter().map(|(t, real)| (t.as_str(), *real)).collect();
+            for stream in [false, true] {
+                let got = tokens(&pieces, stream, upstream);
+                prop_assert_eq!(seen.get_or_insert_with(|| got.clone()), &got, "{:?}", pieces);
+            }
+        }
+    }
+
     #[test]
     fn any_mix_gives_one_result_for_every_split(
         picks in prop::collection::vec(any::<usize>(), 0..9),

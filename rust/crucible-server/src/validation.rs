@@ -75,68 +75,153 @@ struct ClosedPrefix {
     probe: Option<String>,
 }
 
-/// Close the open strings, arrays and objects of a cut JSON object.
-fn close_json_prefix(text: &str) -> Option<ClosedPrefix> {
-    let bytes = text.as_bytes();
-    if bytes.first() != Some(&b'{') {
-        return None;
-    }
-    let mut open: Vec<u8> = vec![];
-    // The end of the last complete item, and the start of the string that the text cuts.
-    let (mut complete, mut string, mut colon, mut index) = (0, None, None, 0);
-    while index < bytes.len() {
-        let c = bytes[index];
-        if string.is_some() {
-            match c {
-                b'\\' => index += 1,
-                b'"' => string = None,
-                _ => {}
-            }
-        } else {
-            match c {
-                b'"' => string = Some(index),
-                b'{' | b'[' => {
-                    open.push(if c == b'{' { b'}' } else { b']' });
-                    (complete, colon) = (index + 1, None);
-                }
-                b'}' | b']' => {
-                    if open.pop() != Some(c) || open.is_empty() {
-                        return None;
-                    }
-                    (complete, colon) = (index + 1, None);
-                }
-                b',' => (complete, colon) = (index, None),
-                b':' => colon = Some(index),
-                _ => {}
-            }
-        }
-        index += 1;
-    }
-    let ends: String = open.iter().rev().map(|&c| char::from(c)).collect();
-    let is_value = colon.is_some() || open.last() == Some(&b']');
-    let last = text[colon.map_or(complete, |i| i + 1)..].trim_start_matches([',', ' ', '\t', '\r', '\n']);
-    if let Some(start) = string {
-        if is_value {
-            let text = format!("{}\"{ends}", &text[..text.len() - cut_escape(&text[start..])]);
-            return Some(ClosedPrefix { text, probe: None });
-        }
-    } else if is_value && !last.is_empty() && !cut_scalar(last) {
-        return Some(ClosedPrefix { text: format!("{text}{ends}"), probe: None });
-    } else if !is_value && !last.is_empty() && !last.starts_with('"') {
-        return None;
-    }
-    let probe = if string.is_none() && !is_value && !last.is_empty() {
-        Some(format!("{text}:null{ends}"))
-    } else {
-        colon.map(|colon| format!("{}:null{ends}", &text[..colon]))
-    };
-    Some(ClosedPrefix { text: format!("{}{ends}", &text[..complete]), probe })
+fn json_space(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t' | b'\r' | b'\n')
 }
 
-/// A literal or a number that no JSON value can end with.
-fn cut_scalar(text: &str) -> bool {
-    ["true", "false", "null"].iter().any(|word| word.len() > text.len() && word.starts_with(text))
-        || (text.starts_with(|c: char| c == '-' || c.is_ascii_digit()) && text.ends_with(['-', '+', '.', 'e', 'E']))
+/// Where a scalar ends, or that the text cuts it. None: no JSON scalar starts like this.
+enum Scalar {
+    Ends(usize),
+    Cut,
+}
+
+fn json_string(bytes: &[u8]) -> Option<Scalar> {
+    let mut index = 1;
+    while let Some(&byte) = bytes.get(index) {
+        match byte {
+            b'"' => return Some(Scalar::Ends(index + 1)),
+            0..0x20 => return None,
+            b'\\' => match bytes.get(index + 1) {
+                None => return Some(Scalar::Cut),
+                Some(b'u') => {
+                    let hex = &bytes[index + 2..bytes.len().min(index + 6)];
+                    if !hex.iter().all(u8::is_ascii_hexdigit) {
+                        return None;
+                    }
+                    if hex.len() < 4 {
+                        return Some(Scalar::Cut);
+                    }
+                    index += 6;
+                }
+                Some(b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't') => index += 2,
+                Some(_) => return None,
+            },
+            _ => index += 1,
+        }
+    }
+    Some(Scalar::Cut)
+}
+
+/// A number at the end of the text counts as complete if it is one.
+fn json_number(bytes: &[u8]) -> Option<Scalar> {
+    let digits = |from: usize| from + bytes[from..].iter().take_while(|b| b.is_ascii_digit()).count();
+    let start = usize::from(bytes[0] == b'-');
+    let mut end = if bytes.get(start) == Some(&b'0') { start + 1 } else { digits(start) };
+    if end == start {
+        return (end == bytes.len()).then_some(Scalar::Cut);
+    }
+    for exponent in [false, true] {
+        let mut from = match bytes.get(end) {
+            Some(b'.') if !exponent => end + 1,
+            Some(b'e' | b'E') if exponent => end + 1,
+            _ => continue,
+        };
+        if exponent && matches!(bytes.get(from), Some(b'+' | b'-')) {
+            from += 1;
+        }
+        end = digits(from);
+        if end == from {
+            return (end == bytes.len()).then_some(Scalar::Cut);
+        }
+    }
+    Some(Scalar::Ends(end))
+}
+
+fn json_scalar(bytes: &[u8]) -> Option<Scalar> {
+    match bytes[0] {
+        b'"' => json_string(bytes),
+        b'-' | b'0'..=b'9' => json_number(bytes),
+        _ => {
+            let word = [&b"true"[..], b"false", b"null"].into_iter().find(|word| word[0] == bytes[0])?;
+            if bytes.starts_with(word) {
+                Some(Scalar::Ends(word.len()))
+            } else {
+                word.starts_with(bytes).then_some(Scalar::Cut)
+            }
+        }
+    }
+}
+
+/// What can come next in the open array or object.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Next {
+    /// An item, or the end of a new container.
+    First,
+    Item,
+    Colon,
+    Value,
+    /// A comma or the end of the container.
+    More,
+}
+
+/// Close the open strings, arrays and objects of a cut JSON object. None: no JSON object starts like this.
+fn close_json_prefix(text: &str) -> Option<ClosedPrefix> {
+    let bytes = text.as_bytes();
+    let mut index = bytes.iter().position(|&b| !json_space(b))?;
+    if bytes[index] != b'{' {
+        return None;
+    }
+    index += 1;
+    let mut open = vec![b'}'];
+    // The end of the last complete item, and of the name that has no value yet.
+    let (mut next, mut complete, mut name) = (Next::First, index, None);
+    let ends = |open: &[u8]| open.iter().rev().map(|&c| char::from(c)).collect::<String>();
+    while let Some(&byte) = bytes.get(index) {
+        let end = *open.last()?;
+        match (byte, next) {
+            _ if json_space(byte) => index += 1,
+            (_, Next::First | Next::More) if byte == end => {
+                open.pop();
+                if open.is_empty() {
+                    return None;
+                }
+                index += 1;
+                (next, complete) = (Next::More, index);
+            }
+            (b',', Next::More) => (next, index) = (Next::Item, index + 1),
+            (b':', Next::Colon) => (next, index) = (Next::Value, index + 1),
+            (_, Next::More | Next::Colon) => return None,
+            (_, Next::First | Next::Item) if end == b'}' => {
+                if byte != b'"' {
+                    return None;
+                }
+                match json_string(&bytes[index..])? {
+                    Scalar::Ends(length) => index += length,
+                    Scalar::Cut => break,
+                }
+                (next, name) = (Next::Colon, Some(index));
+            }
+            (b'{' | b'[', _) => {
+                open.push(if byte == b'{' { b'}' } else { b']' });
+                index += 1;
+                (next, complete, name) = (Next::First, index, None);
+            }
+            _ => match json_scalar(&bytes[index..])? {
+                Scalar::Ends(length) => {
+                    index += length;
+                    (next, complete, name) = (Next::More, index, None);
+                }
+                Scalar::Cut if byte == b'"' => {
+                    let kept = &text[..text.len() - cut_escape(&text[index..])];
+                    return Some(ClosedPrefix { text: format!("{kept}\"{}", ends(&open)), probe: None });
+                }
+                Scalar::Cut => break,
+            },
+        }
+    }
+    let ends = ends(&open);
+    let probe = name.map(|name| format!("{}:null{ends}", &text[..name]));
+    Some(ClosedPrefix { text: format!("{}{ends}", &text[..complete]), probe })
 }
 
 /// The length of the escape that the end of a JSON string cuts. A high surrogate without its pair is cut too.
@@ -333,6 +418,8 @@ mod tests {
             }
             let mut previous = 0;
             for (cut, _) in full.char_indices().skip(1) {
+                let spaced = history_arguments(&Value::Str(format!(" \n{}", &full[..cut])), "messages");
+                prop_assert_eq!(spaced.map(|v| dumps(&v)).ok(), history_arguments(&Value::str(&full[..cut]), "messages").map(|v| dumps(&v)).ok());
                 let closed = history_arguments(&Value::str(&full[..cut]), "messages")
                     .map_err(|e| TestCaseError::fail(format!("{} {:?}", e.message, &full[..cut])))?;
                 // The names keep their order. Only the last one can go again: "0" has a value, and "0." has none.
@@ -397,6 +484,13 @@ mod tests {
                 prop_assert_eq!(dumps(&history_arguments(&prefix, "messages").unwrap()), full.as_str());
             }
             let key = dumps(&Value::str(key));
+            for bad in [format!(r#"{{{key}:"x\uZZ"#), format!("{{{key}:1oops-"), format!(r#"{{{key}:1,{key} "x"#),
+                format!("{{{key}:tru3"), format!("{{{key}:01"), format!("{{{key}:-e"), format!("{{{key}:1,,"),
+                format!("{{{key}:[1 2"), format!("{{{key}:[,"), format!("{{,{key}"), format!("{{{key}:1,}}"),
+                format!("{{{key}:{{1"), format!("{{{key}::1"), format!("{{{key}:.5"), format!("{{{key}:1.e")] {
+                let error = history_arguments(&Value::str(&bad), "messages").map(|v| dumps(&v));
+                prop_assert_eq!(error.map_err(|e| e.status), Err(400), "{}", bad);
+            }
             for bad in [format!("{{{key}:1,{key}:2"), format!("{{{key}:1,{key}:"), format!(r#"{{{key}:"\x"#),
                 format!("{{{key}:NaN"), format!("{{{key}:1]"), format!("{{{key}:1}}}}"), format!("{{{key} 1")] {
                 let error = history_arguments(&Value::str(bad), "messages").unwrap_err();

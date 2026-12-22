@@ -11,7 +11,7 @@ use crate::dict;
 use crate::error::{ApiError, Fail, Res};
 use crate::pyval::{as_int, uuid4_hex};
 use crate::request::Request;
-use crate::wire::{Adapter, OutView, Sink, Wire};
+use crate::wire::{Adapter, OutView, Part, Sink, Wire};
 use crucible_chat::{pyjson, Dict, Value};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -396,17 +396,18 @@ impl Sink for MessagesSink {
             let text = if self.omit_thinking { Value::str("") } else { reasoning.clone() };
             content.push(Value::Dict(dict! {"type" => "thinking", "thinking" => text, "signature" => ""}));
         }
-        if let Some(text) = message.get("content").filter(|v| v.truthy()) {
-            content.push(Value::Dict(dict! {"type" => "text", "text" => text.clone()}));
-        }
-        if let Some(Value::List(calls)) = message.get("tool_calls") {
-            for call in calls {
-                let function = call.get("function").unwrap_or(&null);
-                content.push(Value::Dict(dict! {"type" => "tool_use",
-                "id" => call.get("id").cloned().unwrap_or(Value::Null),
-                "name" => function.get("name").cloned().unwrap_or(Value::Null),
-                "input" => call_input(function.get("arguments").unwrap_or(&null)), "caller" => dict! {"type" => "direct"}}));
-            }
+        for part in out.parts(message) {
+            content.push(Value::Dict(match part {
+                Part::Text(text) => dict! {"type" => "text", "text" => text},
+                Part::Call(call) => {
+                    let function = call.get("function").unwrap_or(&null);
+                    dict! {"type" => "tool_use",
+                    "id" => call.get("id").cloned().unwrap_or(Value::Null),
+                    "name" => function.get("name").cloned().unwrap_or(Value::Null),
+                    "input" => call_input(function.get("arguments").unwrap_or(&null)),
+                    "caller" => dict! {"type" => "direct"}}
+                }
+            }));
         }
         let (reason, matched) = stop_fields(choice.get("finish_reason").unwrap_or(&null), out);
         let chat_usage = body.get("usage").unwrap_or(&null);
@@ -551,7 +552,7 @@ mod tests {
     }
 
     fn view(prompt_count: i64, matched: Option<&str>) -> OutView {
-        OutView { prompt_count, matched: matched.map(str::to_string) }
+        OutView { prompt_count, matched: matched.map(str::to_string), ..Default::default() }
     }
 
     fn chunk(text: &str) -> Dict {

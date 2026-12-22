@@ -570,7 +570,8 @@ impl ToolOutput {
             &mut WorkBudget::new(),
             Some(&mut self.unchecked),
             self.dsml_prose.markers(),
-            None,
+            crate::deepseekv41::dsml::Ends::All,
+            false,
         )
     }
 
@@ -675,6 +676,23 @@ impl ToolOutput {
         self.free_text = self.free_calls > 0;
         self.check_policy(&calls)?;
         Ok(calls)
+    }
+
+    /// A parser that reads the reasoning of a turn again. constraint: the request has a grammar, which the reasoning
+    /// did not follow. Only the exact form of an advertised call then counts.
+    pub fn for_reasoning(mut self, constraint: bool) -> Self {
+        self.lenient.for_reasoning(constraint);
+        self
+    }
+
+    /// The length of the content, also of a part that is held.
+    pub fn content_len(&self) -> usize {
+        self.content.len()
+    }
+
+    /// Where each call stands in the content (byte offsets). Empty for the outputs that keep no order.
+    pub fn call_sites(&self) -> &[usize] {
+        self.lenient.sites()
     }
 
     /// The turn holds calls and nothing else from its first call on.

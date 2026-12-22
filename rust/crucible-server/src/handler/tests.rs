@@ -13,6 +13,8 @@ mod models;
 mod native_calls;
 mod pd;
 
+/// A piece that is the end-of-turn token.
+const EOS: &str = "<|im_end|>";
 const CHAT: &str = "/v1/chat/completions";
 const CHAT_BODY: &str = r#"{"messages":[{"role":"user","content":"Show a small example."}],"seed":3}"#;
 const HINT: &str = r#"{"x-codex-installation-id":"hint-value","session_id":"hint-value",
@@ -109,6 +111,9 @@ struct Script {
 }
 
 impl Tokenizer for Script {
+    fn is_stop(&self, token: i64) -> Res<bool> {
+        Ok(self.pieces[token as usize] == EOS)
+    }
     fn has(&self, name: &str) -> bool {
         self.family.starts_with("phase_") && matches!(name, "think_end_id" | "tool_start_id" | "tool_end_id")
     }

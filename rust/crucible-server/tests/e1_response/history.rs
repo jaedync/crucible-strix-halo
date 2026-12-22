@@ -13,7 +13,7 @@ fn list<'a>(value: &'a Value, key: &str) -> &'a [Value] {
 fn replay(rounds: &[(String, String, String)], responses: bool, bad_result: Option<usize>) -> Value {
     let adapter = if responses { responses_api::adapter() } else { messages_api::adapter() };
     let request = Request::new("chat", "test", 32, 7);
-    let view = OutView { prompt_count: 3, matched: None };
+    let view = OutView { prompt_count: 3, matched: None, ..Default::default() };
     let mut items = vec![Value::Dict(dict! {"role" => "user", "content" => "test"})];
     for (i, (thought, argument, result)) in rounds.iter().enumerate() {
         let id = format!("c{i}");

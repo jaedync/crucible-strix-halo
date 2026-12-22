@@ -2,6 +2,7 @@
 //! One reader serves both stream modes: prose goes out as it comes, and a call goes out whole after it validates.
 //! The first malformed call ends the calls: its text and all text after it are content.
 //! A step without the end of the output decides only what no later text can change, so the splits do not matter.
+use super::super::fences::Lines;
 use super::super::frame::{
     block_end, delimited_end, match_at, space_end, strict_parameters, strict_value_close, Scan, END, FUNCTION,
     FUNCTION_CLOSE, FUNCTION_OPEN, INVOKE_END, INVOKE_START, PARAMETER, PARAMETER_CLOSE, PARAMETER_OPEN, START,
@@ -13,35 +14,93 @@ use super::{
     call_name, call_value, parse_function, pass_name, strict_json, tool_calls_delta, unchecked, Flavor, ToolOutput,
     CHECKPOINT, INVOKE,
 };
-use crate::deepseekv41::dsml::{self, Markers};
+use crate::deepseekv41::dsml;
 use crate::glm5next::{self, JsonScan, ARG_VALUE_END};
 use crate::pyjson;
 use crate::pystr;
 use crate::value::{Dict, Value};
 
+#[path = "lenient_dsml.rs"]
+mod dsml_calls;
+
 const MAX_CALLS: usize = 128;
-/// An open call is read again after each tag and in the text that follows it, but not for each piece of a long value.
+/// A short open call is read again for each piece. A longer one is read again only at an end tag and just after it, and
+/// all its rereads together stay linear in its length. A read that is skipped here happens at the end of the output.
 const REREAD: usize = 256;
+const AFTER_TAG: usize = 16;
+const WORK: usize = 16;
+const FREE_WORK: usize = 1 << 16;
 
 #[derive(Default)]
 pub(super) struct Lenient {
     calls: Vec<Value>,
     /// The number of calls that went out as deltas.
     sent: usize,
+    /// The content length at each call.
+    sites: Vec<usize>,
     /// White space (or one closing fence) after a call: content only if prose follows.
-    gap: Option<String>,
+    gap: Option<Gap>,
+    /// The code blocks of the content (DeepSeek only).
+    lines: Lines,
     /// The reason code of the malformed call that ended the calls.
     broken: Option<&'static str>,
     /// pending starts with a call (or a spelled DSML block) that is still open.
     waiting: bool,
-    spelled: bool,
+    spelled: Option<Hold>,
     tag_at: usize,
+    /// The bytes that the rereads of the open call took.
+    work: usize,
     /// A policy fault can still refuse all calls: the content length at the first call, and the raw text from there.
     held: Option<(usize, String)>,
     prose_after_call: bool,
+    /// Only the exact form of an advertised call counts.
+    exact: bool,
+    /// The text is no token stream, so DSML in it is spelled.
+    literal: bool,
+}
+
+#[derive(Default)]
+struct Gap {
+    text: String,
+    ticks: usize,
+    /// White space follows the ticks.
+    ended: bool,
+}
+
+impl Gap {
+    /// Add text, and tell if the gap still holds nothing but white space and at most one closing fence.
+    fn push(&mut self, text: &str, fence: bool) -> bool {
+        self.text.push_str(text);
+        for c in text.chars() {
+            if pystr::is_space(c) {
+                self.ended |= self.ticks > 0;
+            } else if fence && c == '`' && !self.ended && self.ticks < 3 {
+                self.ticks += 1;
+            } else {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// A spelled DSML block that can still be a call. closed: it has its end tag, so any text after it settles it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Hold {
+    at: usize,
+    closed: bool,
 }
 
 impl Lenient {
+    pub(super) fn for_reasoning(&mut self, constraint: bool) {
+        self.exact = constraint;
+        self.literal = true;
+    }
+
+    pub(super) fn sites(&self) -> &[usize] {
+        &self.sites
+    }
+
     pub(super) fn only_calls(&self) -> bool {
         self.broken.is_none() && !self.prose_after_call
     }
@@ -67,17 +126,28 @@ enum Step {
 /// A function body in the checkpoint form.
 enum Body {
     /// The body ends at end, and the text after it starts at next. closed: it has its </function>.
-    Closed { end: usize, next: usize, closed: bool },
+    Closed {
+        end: usize,
+        next: usize,
+        closed: bool,
+    },
     /// Only end tags can be missing after end.
-    Tail { end: usize },
+    Tail {
+        end: usize,
+    },
     Open,
     Off(&'static str),
 }
 
-enum Spelled {
-    None,
-    Hold(usize),
-    Calls(usize, Vec<Value>),
+/// How a block writes its calls.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Form {
+    /// The form of the model's template.
+    Exact,
+    /// Another form with all its end tags, such as JSON.
+    Other,
+    /// An end tag is missing.
+    Unended,
 }
 
 fn blank(text: &str) -> bool {
@@ -155,14 +225,6 @@ fn glm_complete(body: &str) -> bool {
     body.ends_with(ARG_VALUE_END) || (!body.is_empty() && !body.contains('<'))
 }
 
-/// True if the line at the end of text is blank and no Markdown fence is open there.
-fn at_free_line(before: &str, text: &str) -> bool {
-    let all = format!("{before}{text}");
-    let line = all.rfind('\n').map_or(0, |i| i + 1);
-    let fences = all.lines().filter(|l| l.trim_start().starts_with("```") || l.trim_start().starts_with("~~~")).count();
-    blank(&all[line..]) && fences % 2 == 0
-}
-
 impl ToolOutput {
     pub(super) fn is_lenient(&self) -> bool {
         self.flavor != Flavor::Hy4 && !self.request.constraint
@@ -186,29 +248,55 @@ impl ToolOutput {
         Ok(self.content.get(before..shown).unwrap_or_default().to_string())
     }
 
+    /// The new text (from old on) can settle the open call.
     fn reread(&mut self, old: usize) -> bool {
-        let from = self.pending.floor_char_boundary(old.saturating_sub(16));
-        let new = &self.pending[from..];
-        let tags = [END, START, FUNCTION_CLOSE, PARAMETER_CLOSE, INVOKE_END, ARG_VALUE_END, crate::deepseekv41::DSML];
-        if tags.iter().any(|tag| new.contains(tag)) {
-            self.lenient.tag_at = self.pending.len();
+        let length = self.pending.len();
+        if length < REREAD {
+            return true;
         }
-        self.pending.len() - self.lenient.tag_at < REREAD
+        if self.lenient.spelled.is_some_and(|hold| hold.closed) {
+            return !blank(&self.pending[old..]);
+        }
+        let from = self.pending.floor_char_boundary(old.saturating_sub(64));
+        let tag = self.last_end_tag(from).filter(|&tag| tag > old);
+        self.lenient.tag_at = tag.unwrap_or(self.lenient.tag_at);
+        let near = tag.is_some() || length - self.lenient.tag_at <= AFTER_TAG;
+        if !near || self.lenient.work > WORK * length + FREE_WORK {
+            return false;
+        }
+        self.lenient.work += length;
+        true
+    }
+
+    /// The index after the last tag of pending[from..] that can end a call.
+    fn last_end_tag(&self, from: usize) -> Option<usize> {
+        let text = &self.pending[from..];
+        let tag = if self.flavor == Flavor::DeepseekV41 {
+            dsml::last_block_close(text)
+        } else {
+            [END, START, INVOKE_END].iter().filter_map(|tag| text.rfind(tag).map(|i| i + tag.len())).max()
+        };
+        tag.map(|i| from + i)
+    }
+
+    fn show(&mut self, text: &str) {
+        self.content.push_str(text);
+        if self.flavor == Flavor::DeepseekV41 {
+            self.lenient.lines.push(text);
+        }
     }
 
     fn prose(&mut self, text: &str) {
-        let Some(gap) = &mut self.lenient.gap else { return self.content.push_str(text) };
-        gap.push_str(text);
-        let fence = self.flavor == Flavor::DeepseekV41 && "```".starts_with(pystr::strip(gap));
-        if !blank(gap) && !fence {
+        let Some(gap) = &mut self.lenient.gap else { return self.show(text) };
+        if !gap.push(text, self.flavor == Flavor::DeepseekV41) {
             self.end_gap();
         }
     }
 
     fn end_gap(&mut self) {
         if let Some(gap) = self.lenient.gap.take() {
-            self.lenient.prose_after_call |= !blank(&gap);
-            self.content.push_str(&gap);
+            self.lenient.prose_after_call |= !blank(&gap.text);
+            self.show(&gap.text);
         }
     }
 
@@ -224,11 +312,12 @@ impl ToolOutput {
             self.lenient.held = Some((self.content.len(), String::new()));
         }
         self.note(raw);
-        if self.lenient.gap.as_deref().is_some_and(|gap| !blank(gap)) {
+        if self.lenient.gap.as_ref().is_some_and(|gap| gap.ticks > 0) {
             self.end_gap();
         }
-        self.lenient.gap = Some(String::new());
+        self.lenient.gap = Some(Gap::default());
         self.unchecked.extend(soft);
+        self.lenient.sites.extend(calls.iter().map(|_| self.content.len()));
         self.lenient.calls.extend(calls);
         if self.stream.is_some() && self.lenient.held.is_none() {
             let deltas = self.unsent();
@@ -257,14 +346,15 @@ impl ToolOutput {
 
     fn drain(&mut self, end: End) -> ToolResult<()> {
         let (waited, length) = (std::mem::take(&mut self.lenient.waiting), self.pending.len());
-        self.lenient.spelled = false;
+        self.lenient.spelled = None;
         if self.flavor == Flavor::DeepseekV41 {
             self.drain_dsml(end)?;
         } else {
             self.drain_tags(end)?;
         }
-        if !waited || self.pending.len() != length {
-            self.lenient.tag_at = self.pending.len();
+        if self.lenient.waiting && (!waited || self.pending.len() != length) {
+            self.lenient.work = 0;
+            self.lenient.tag_at = self.last_end_tag(0).unwrap_or(0);
         }
         Ok(())
     }
@@ -311,60 +401,6 @@ impl ToolOutput {
         Ok(())
     }
 
-    fn drain_dsml(&mut self, end: End) -> ToolResult<()> {
-        while !self.pending.is_empty() {
-            if self.lenient.broken.is_some() {
-                let text = std::mem::take(&mut self.pending);
-                self.note(&text);
-                self.prose(&text);
-                return Ok(());
-            }
-            let spelled = self.spelled(end)?;
-            let tail = match &spelled {
-                Spelled::Hold(at) | Spelled::Calls(at, _) => self.pending.split_off(*at),
-                Spelled::None => String::new(),
-            };
-            let raw = self.lenient.held.is_some().then(|| self.pending.clone());
-            let last = end != End::Unknown && matches!(spelled, Spelled::None);
-            let (delta, opened) = self.dsml_prose.answer(&mut self.pending, last);
-            if let Some(raw) = raw {
-                self.note(&raw[..raw.len() - self.pending.len()]);
-            }
-            self.prose(&delta);
-            self.pending.push_str(&tail);
-            match spelled {
-                Spelled::Hold(_) => {
-                    self.lenient.waiting = true;
-                    self.lenient.spelled = true;
-                    return Ok(());
-                }
-                Spelled::Calls(_, calls) => {
-                    let text = std::mem::take(&mut self.pending);
-                    self.accept(calls, Vec::new(), &text);
-                    return Ok(());
-                }
-                Spelled::None if !opened => return Ok(()),
-                Spelled::None => {}
-            }
-            match self.read_dsml(end)? {
-                Step::Calls { calls, .. } if self.lenient.calls.len() + calls.len() > MAX_CALLS => {
-                    self.fail("too_many_calls")
-                }
-                Step::Calls { calls, soft, end } => {
-                    let raw: String = self.pending.drain(..end).collect();
-                    self.dsml_prose.skip(end);
-                    self.accept(calls, soft, &raw);
-                }
-                Step::Broken(code) => self.fail(code),
-                Step::Wait | Step::Prose(_) => {
-                    self.lenient.waiting = true;
-                    return Ok(());
-                }
-            }
-        }
-        Ok(())
-    }
-
     /// The call at text[at..], which starts with a call tag.
     fn read(&self, text: &str, at: usize, end: End) -> ToolResult<Step> {
         if text[at..].starts_with(INVOKE_START) {
@@ -377,8 +413,8 @@ impl ToolOutput {
         if rest.starts_with('{') || array.is_some_and(|items| items.starts_with(['{', ']'])) {
             return self.read_json(text, from, end);
         }
-        if array == Some("") && end == End::Unknown {
-            return Ok(Step::Wait);
+        if array == Some("") {
+            return Ok(cut(end));
         }
         if self.flavor == Flavor::Glm5Next {
             return self.read_glm(text, from, end);
@@ -392,13 +428,14 @@ impl ToolOutput {
         }
     }
 
-    /// The calls of a block. A call without all its end tags stands only if it fits its schema and is not strict.
+    /// The calls of a block. A strict call, and any call under a grammar, needs the exact form. A call without all its
+    /// end tags must fit its schema.
     fn calls_step(
         &self,
         parsed: ToolResult<Vec<Value>>,
         soft: Vec<&'static str>,
         end: usize,
-        exact: bool,
+        form: Form,
     ) -> ToolResult<Step> {
         let calls = match parsed {
             Ok(calls) => calls,
@@ -408,8 +445,14 @@ impl ToolOutput {
             let definition = call_name(call).and_then(|name| self.definitions.get(name));
             definition.is_some_and(|d| matches!(d.get("strict"), Some(Value::Bool(true))))
         };
-        if !exact && (!soft.is_empty() || calls.iter().any(strict)) {
-            return Ok(Step::Broken("incomplete_call"));
+        if self.lenient.exact && soft.contains(&"unknown_function") {
+            return Ok(Step::Broken("unknown_function"));
+        }
+        let exact = self.lenient.exact || calls.iter().any(strict);
+        match form {
+            Form::Other if exact => return Ok(Step::Broken("function_tag")),
+            Form::Unended if exact || !soft.is_empty() => return Ok(Step::Broken("incomplete_call")),
+            _ => {}
         }
         Ok(Step::Calls { calls, soft, end })
     }
@@ -422,7 +465,7 @@ impl ToolOutput {
                 let mut soft = Vec::new();
                 let call =
                     parse_function(&text[at..close], &self.definitions, &mut b, Some(&mut soft), &INVOKE, self.whole);
-                self.calls_step(call.map(|call| vec![call]), soft, close, true)?
+                self.calls_step(call.map(|call| vec![call]), soft, close, Form::Exact)?
             }
             Scan::Off => Step::Prose(INVOKE_START.len()),
             Scan::Open => Step::Wait,
@@ -471,7 +514,7 @@ impl ToolOutput {
     /// One or more function bodies between the call tags.
     fn read_functions(&self, text: &str, from: usize, end: End) -> ToolResult<Step> {
         let mut at = space_end(text, from);
-        let (mut bodies, mut exact) = (Vec::new(), true);
+        let (mut bodies, mut form) = (Vec::new(), Form::Exact);
         let stop = loop {
             let (body_end, next, closed) = match self.function_body(text, at)? {
                 Body::Closed { end, next, closed } => (end, next, closed),
@@ -480,7 +523,11 @@ impl ToolOutput {
                 Body::Off(code) => return Ok(off(text, from, code, end)),
             };
             bodies.push(&text[at..body_end]);
-            exact &= closed;
+            if !closed {
+                form = Form::Unended;
+            } else if bodies.len() > 1 && form == Form::Exact {
+                form = Form::Other;
+            }
             let after = space_end(text, next);
             let rest = &text[after..];
             if rest.starts_with(END) {
@@ -495,10 +542,27 @@ impl ToolOutput {
                 if !tail || end != End::Turn {
                     return Ok(cut(end));
                 }
-                exact = false;
+                form = Form::Unended;
                 break text.len();
             }
-            exact = false;
+            form = Form::Unended;
+            if rest.starts_with(START) {
+                break next;
+            }
+            // Other text can still belong to the call. Only the end of the turn shows that its end tag is missing.
+            let next_call = rest.find(START).unwrap_or(rest.len());
+            if rest[..next_call].contains(END) {
+                return Ok(Step::Broken("unexpected_text"));
+            }
+            if end != End::Turn {
+                return Ok(cut(end));
+            }
+            if [FUNCTION_OPEN, FUNCTION_CLOSE, PARAMETER_OPEN, PARAMETER_CLOSE]
+                .iter()
+                .any(|t| rest[..next_call].contains(t))
+            {
+                return Ok(Step::Broken("parameter_tag"));
+            }
             break next;
         };
         let (mut soft, mut b) = (Vec::new(), WorkBudget::new());
@@ -513,17 +577,17 @@ impl ToolOutput {
                 }
             })
             .collect();
-        self.calls_step(calls, soft, stop, exact)
+        self.calls_step(calls, soft, stop, form)
     }
 
     /// JSON call objects, or arrays of them, between the call tags.
     fn read_json(&self, text: &str, from: usize, end: End) -> ToolResult<Step> {
         let (mut at, mut spans) = (from, Vec::new());
-        let (stop, exact) = loop {
+        let (stop, form) = loop {
             let rest = skip_commas(&text[at..]);
             at = text.len() - rest.len();
             if rest.starts_with(END) {
-                break (at + END.len(), true);
+                break (at + END.len(), Form::Other);
             }
             if rest.starts_with(['{', '[']) {
                 match glm5next::json_end_strict(text, at) {
@@ -535,13 +599,13 @@ impl ToolOutput {
                 continue;
             }
             if rest.starts_with(START) && !spans.is_empty() {
-                break (at, false);
+                break (at, Form::Unended);
             }
             if END.starts_with(rest) {
                 if end != End::Turn || spans.is_empty() {
                     return Ok(cut(end));
                 }
-                break (text.len(), false);
+                break (text.len(), Form::Unended);
             }
             if START.starts_with(rest) {
                 return Ok(cut(end));
@@ -549,7 +613,7 @@ impl ToolOutput {
             return Ok(off(text, from, "unexpected_text", end));
         };
         let (mut soft, mut b) = (Vec::new(), WorkBudget::new());
-        self.calls_step(self.json_calls(&spans, &mut soft, &mut b), soft, stop, exact)
+        self.calls_step(self.json_calls(&spans, &mut soft, &mut b), soft, stop, form)
     }
 
     fn json_calls(&self, spans: &[&str], soft: &mut Vec<&'static str>, b: &mut WorkBudget) -> ToolResult<Vec<Value>> {
@@ -578,14 +642,18 @@ impl ToolOutput {
         b: &mut WorkBudget,
     ) -> ToolResult<Value> {
         let not_a_call = || malformed("expected a JSON object with a name and arguments.", "function_tag");
-        let call = match item.get("function") {
-            Some(function @ Value::Dict(_)) if item.get("name").is_none() => function,
-            _ => item,
-        };
-        let fields = call.as_dict().ok_or_else(not_a_call)?;
         // An unknown field can be an argument in the wrong place. The server does not drop it.
-        let known = ["name", "arguments", "parameters", "id", "type"];
-        if fields.keys().any(|key| !known.contains(&key.as_str())) {
+        let checked = |call: &'_ Dict, known: &[&str]| {
+            let kind = call.get("type").is_none_or(|t| t.is_null() || t.as_str() == Some("function"));
+            kind && call.keys().all(|key| known.contains(&key.as_str()))
+        };
+        let outer = item.as_dict().ok_or_else(not_a_call)?;
+        let fields = match outer.get("function") {
+            Some(Value::Dict(function)) if checked(outer, &["type", "id", "function"]) => function,
+            Some(_) => return Err(not_a_call()),
+            None => outer,
+        };
+        if !checked(fields, &["name", "arguments", "parameters", "id", "type"]) {
             return Err(not_a_call());
         }
         let name = fields.get("name").and_then(Value::as_str).map(pystr::strip).ok_or_else(not_a_call)?;
@@ -625,15 +693,14 @@ impl ToolOutput {
             return Ok(Step::Prose(START.len()));
         }
         let mut b = WorkBudget::new();
-        let mut parse = |block: &str, stop: usize, exact: bool| {
+        let mut parse = |block: &str, stop: usize, form: Form| {
             let mut soft = Vec::new();
-            let call =
-                glm5next::parse_glm5next_function(block, &self.definitions, &mut b, Some(&mut soft), self.whole);
-            self.calls_step(call.map(|call| vec![call]), soft, stop, exact)
+            let call = glm5next::parse_glm5next_function(block, &self.definitions, &mut b, Some(&mut soft), self.whole);
+            self.calls_step(call.map(|call| vec![call]), soft, stop, form)
         };
         let scan = glm5next::tool_call_end(body, &self.definitions, &mut WorkBudget::new(), end != End::Unknown)?;
         let step = match scan {
-            Scan::At(close) => parse(&body[..close], from + close + END.len(), true)?,
+            Scan::At(close) => parse(&body[..close], from + close + END.len(), Form::Exact)?,
             _ => cut(end),
         };
         if !matches!(step, Step::Broken(_)) {
@@ -641,121 +708,20 @@ impl ToolOutput {
         }
         let limit = if let Scan::At(close) = scan { close } else { body.len() };
         if let Some(next) = glm_next_call(&body[..limit]) {
-            return parse(&body[..next], from + next, false);
+            return parse(&body[..next], from + next, Form::Unended);
         }
         if end == End::Turn && !matches!(scan, Scan::At(_)) {
             let whole = &body[..body.len() - held_suffix(body, &[END])];
             if glm_complete(whole) {
-                return parse(whole, text.len(), false);
+                return parse(whole, text.len(), Form::Unended);
             }
         }
         Ok(step)
     }
 
-    /// The DSML block at the start of pending.
-    fn read_dsml(&self, end: End) -> ToolResult<Step> {
-        let (text, markers) = (self.pending.as_str(), self.dsml_prose.markers());
-        let stop = match dsml::block_extent(text, markers).0 {
-            dsml::Extent::Closed(stop) => stop,
-            dsml::Extent::Crossed => return Ok(Step::Broken("incomplete_call")),
-            dsml::Extent::Open if end == End::Turn => text.len(),
-            dsml::Extent::Open => return Ok(cut(end)),
-        };
-        let (mut soft, mut b) = (Vec::new(), WorkBudget::new());
-        let ends = Some(end == End::Turn);
-        let calls = dsml::parse_marked_block(&text[..stop], &self.definitions, &mut b, Some(&mut soft), markers, ends);
-        self.calls_step(calls, soft, stop, true)
-    }
-
-    /// A quantized model can write the DSML markers with ordinary tokens. Such a block is a call only if it starts a
-    /// line outside a Markdown fence, ends the turn, and names advertised functions with valid arguments.
-    fn spelled(&self, end: End) -> ToolResult<Spelled> {
-        let markers = self.dsml_prose.markers();
-        if !self.dsml_prose.has_controls() || !self.lenient.calls.is_empty() || self.refuses_calls() {
-            return Ok(Spelled::None);
-        }
-        let text = self.pending.as_str();
-        // A real block decides the turn: the text before it is prose.
-        let mut from = 0;
-        while let Some(tag) = dsml::block_tag(text, from, text.len(), false) {
-            if markers.at(tag.start + 1) {
-                return Ok(Spelled::None);
-            }
-            from = tag.end;
-        }
-        self.spelled_in(&self.content, text, end)
-    }
-
-    fn refuses_calls(&self) -> bool {
-        self.request.tool_choice.as_str() == Some("none")
-    }
-
-    fn spelled_in(&self, before: &str, text: &str, end: End) -> ToolResult<Spelled> {
-        let mut from = 0;
-        while let Some(at) = text[from..].find('<').map(|i| from + i) {
-            from = at + 1;
-            let open = match dsml::block_tag_at(text, at, false) {
-                dsml::Probe::Ok(_) => true,
-                dsml::Probe::More => end == End::Unknown,
-                dsml::Probe::No => end == End::Unknown && dsml::starts_marker(&text[at..]),
-            };
-            if !open || !at_free_line(before, &text[..at]) {
-                continue;
-            }
-            if !matches!(dsml::block_tag_at(text, at, false), dsml::Probe::Ok(_)) {
-                return Ok(Spelled::Hold(at));
-            }
-            let block = &text[at..];
-            let (extent, junk) = dsml::block_extent(block, Markers::default());
-            let last = match extent {
-                dsml::Extent::Closed(stop) => blank(&block[stop..]),
-                dsml::Extent::Open => !junk,
-                dsml::Extent::Crossed => false,
-            };
-            if !last {
-                continue;
-            }
-            match end {
-                End::Unknown => return Ok(Spelled::Hold(at)),
-                End::Cut => continue,
-                End::Turn => {}
-            }
-            let (mut soft, mut b) = (Vec::new(), WorkBudget::new());
-            let block = pystr::strip(block);
-            let ends = Some(true);
-            match dsml::parse_marked_block(
-                block,
-                &self.definitions,
-                &mut b,
-                Some(&mut soft),
-                Markers::default(),
-                ends,
-            ) {
-                Ok(calls) if soft.is_empty() => return Ok(Spelled::Calls(at, calls)),
-                Ok(_) => {}
-                Err(error) => {
-                    code_of(error)?;
-                }
-            }
-        }
-        Ok(Spelled::None)
-    }
-
-    /// The spelled DSML block that ends the reasoning of a turn without a thinking end.
-    pub fn deepseek_block_in_reasoning(&self, reasoning: &str) -> ToolResult<Option<String>> {
-        let text = format!("{reasoning}{}", self.pending);
-        if self.refuses_calls() {
-            return Ok(None);
-        }
-        Ok(match self.spelled_in("", &text, End::Turn)? {
-            Spelled::Calls(at, _) => Some(text[at..].to_string()),
-            _ => None,
-        })
-    }
-
     /// True inside a call that lacks more than its end tags.
     pub(super) fn lenient_open_call(&self) -> ToolResult<bool> {
-        if !self.lenient.waiting || self.lenient.spelled {
+        if !self.lenient.waiting || self.lenient.spelled.is_some() {
             return Ok(false);
         }
         let read = |end| match self.flavor {
@@ -768,7 +734,7 @@ impl ToolOutput {
     /// Read the rest of the output and apply the request's tool policy.
     pub(super) fn lenient_calls(&mut self, turn_ended: bool) -> ToolResult<Vec<Value>> {
         self.drain(if turn_ended && !self.stopped { End::Turn } else { End::Cut })?;
-        if self.lenient.gap.as_deref().is_some_and(|gap| !blank(gap) && pystr::strip(gap) != "```") {
+        if self.lenient.gap.as_ref().is_some_and(|gap| matches!(gap.ticks, 1 | 2)) {
             self.end_gap();
         }
         self.lenient.gap = None;
@@ -783,6 +749,7 @@ impl ToolOutput {
                 self.content.push_str(&raw);
             }
             self.lenient.calls.clear();
+            self.lenient.sites.clear();
             return Err(error);
         }
         Ok(self.lenient.calls.clone())

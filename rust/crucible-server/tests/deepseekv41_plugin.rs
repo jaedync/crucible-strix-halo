@@ -1733,7 +1733,7 @@ fn deepseekv41_service_fit_and_completion_response_streaming_and_json() {
 fn dsml_http(tag: &str, parts: &[(&str, bool)], stream: bool, history: &str) -> (String, String) {
     let body = format!(
         r#"{{
-        "model":"deepseek-v4.1-flash", "stream":{stream}, "max_tokens":2048,
+        "model":"deepseek-v4.1-flash", "stream":{stream}, "max_tokens":20000,
         "messages":[{{"role":"user","content":"Go."}}{history}],
         "tools":[{{"type":"function","function":{{"name":"lookup","parameters":{{
             "type":"object","properties":{{"query":{{"type":"string"}}}}
@@ -1776,7 +1776,7 @@ fn dsml_send(tag: &str, parts: &[(&str, bool)], path: &str, body: String) -> (St
         }
     }
     ids.push(1);
-    let backend = Arc::new(ScriptedBackend::new(8192, ids));
+    let backend = Arc::new(ScriptedBackend::new(32768, ids));
     let svc = Service::new(
         backend.clone(),
         tok.clone(),
@@ -1983,6 +1983,66 @@ fn dsml_http_plain_mentions_stay_text() {
         &[(THINK_END, true), (&real_after, false), (PARALLEL_LOOKUP, true)],
         lookup_result("", real_after.trim_end()),
     );
+}
+
+/// Every way to close an invoke counts, before the calls go out.
+#[test]
+fn dsml_http_spelled_blocks_keep_the_call_limit() {
+    let open = format!("<{DSML} invoke name=\"lookup\">\n");
+    let closed = format!("{open}</{DSML} invoke>\n");
+    for (body, calls) in [
+        (closed.repeat(128), 128),
+        (closed.repeat(128) + &open, 0),
+        (open.repeat(129), 0),
+        (closed.repeat(129), 0),
+    ] {
+        let text = format!("{CALLS_OPEN}\n{body}{CALLS_CLOSE}");
+        for stream in [false, true] {
+            let (reply, _) = dsml_http("limit", &[(THINK_END, true), (&text, false)], stream, "");
+            let got = dsml_output(&reply, stream);
+            assert_eq!(got.calls.len(), calls, "stream={stream}");
+            if calls == 0 {
+                assert_eq!((got.content.as_str(), got.reason.as_str()), (text.as_str(), "stop"));
+            }
+        }
+    }
+}
+
+#[test]
+fn dsml_http_spelled_blocks_in_a_fence_stay_text() {
+    for head in [
+        "~~~\n```\n",
+        "````\n```\n",
+        "```\n~~~\n",
+        "```xml\n```xml\n",
+        "```\n    ```\n",
+        "    ```\n```\n",
+        "- ```\n",
+        "1. ~~~\n",
+        "> ```\n",
+        "    ",
+        "\t",
+    ] {
+        let text = format!("Example:\n{head}{PARALLEL_LOOKUP}");
+        let want = DsmlOutput { content: text.clone(), reason: "stop".into(), ..Default::default() };
+        dsml_pair("fence", &[(THINK_END, true), (&text, false)], want);
+    }
+    for head in ["```\nx\n```\n", "~~~\n```\n~~~~  \n", "Use ```x``` here.\n", "```\nx\n   ```\n\n  "] {
+        let text = format!("{head}{PARALLEL_LOOKUP}");
+        let content = text.strip_suffix(PARALLEL_LOOKUP).unwrap().trim_end_matches('\n');
+        dsml_pair("closed-fence", &[(THINK_END, true), (&text, false)], lookup_result("", content));
+    }
+}
+
+/// Ordinary tokens select a tool by its exact name only.
+#[test]
+fn dsml_http_spelled_blocks_need_the_exact_name() {
+    for name in ["LOOKUP", "other::lookup", "other::Lookup"] {
+        let text = PARALLEL_LOOKUP.replace("\"lookup\"", &format!("\"{name}\""));
+        let want = DsmlOutput { content: text.clone(), reason: "stop".into(), ..Default::default() };
+        dsml_pair("name", &[(THINK_END, true), (&text, false)], want);
+        dsml_pair("name-real", &[(THINK_END, true), (&text, true)], lookup_result("", ""));
+    }
 }
 
 #[test]

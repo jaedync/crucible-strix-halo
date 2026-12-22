@@ -106,6 +106,110 @@ fn each_api_reports_the_fallback_of_every_tag_family() {
     }
 }
 
+/// Reasoning is read again after the turn. The forms that the grammar of the answer refuses must stay refused there.
+#[test]
+fn reasoning_calls_keep_the_form_of_the_grammar() {
+    let strict = TOOL.replace(r#""name":"read","#, r#""name":"read","strict":true,"#);
+    let json_call = r#"<tool_call>{"name":"read","arguments":{"path":"a.py"}}</tool_call>"#;
+    let unknown = "<tool_call>\n<function=other>\n</function>\n</tool_call>";
+    let good = GOOD.concat();
+    let unclosed = GOOD[..4].concat();
+    for stream in [false, true] {
+        for (tool, extra) in [(strict.as_str(), ""), (TOOL, r#","tool_choice":"required""#)] {
+            for (text, calls) in [(json_call, 0), (unknown, 0), (unclosed.as_str(), 0), (good.as_str(), 1)] {
+                let body = json(&format!(
+                    r#"{{"messages":[{{"role":"user","content":"Read"}}],"enable_thinking":true,"max_tokens":1000,"stream":{stream},"tools":[{tool}]{extra}}}"#
+                ));
+                let trace = run(CHAT, &body, true, &[text, EOS], "structured", 0);
+                assert_eq!(trace.status, [200], "{:?}", trace.writes);
+                assert!(!json(&trace.submissions[0].1).get("request").unwrap().get("constraint").unwrap().is_null());
+                let text_out = trace.writes.concat();
+                assert_eq!(text_out.matches(r#""type": "function""#).count(), calls, "{text} {text_out}");
+            }
+        }
+    }
+}
+
+/// The items of a reply in their order: text, or the arguments of a call; with the status in the Responses API.
+fn items(path: &str, stream: bool, pieces: &[&str], limit: usize) -> Vec<(String, String)> {
+    let body = if path == MESSAGES {
+        format!(
+            r#"{{"model":"crucible","max_tokens":{limit},"thinking":{{"type":"adaptive"}},"messages":[{{"role":"user","content":"Read"}}],"stream":{stream},"tools":[{{"name":"read","input_schema":{{"type":"object"}}}}]}}"#
+        )
+    } else {
+        format!(
+            r#"{{"input":"Read","reasoning":{{"effort":"high"}},"max_output_tokens":{limit},"stream":{stream},"tools":[{{"type":"function","name":"read","strict":false,"parameters":{{"type":"object"}}}}]}}"#
+        )
+    };
+    let trace = run(path, &json(&body), true, pieces, "structured", 0);
+    assert_eq!(trace.status, [200], "{:?}", trace.writes);
+    let text = |v: &Value, key: &str| v.get(key).and_then(Value::as_str).unwrap_or("").to_string();
+    if path != MESSAGES {
+        let reply = if stream {
+            trace.events().last().unwrap().get("response").unwrap().clone()
+        } else {
+            json(&trace.writes.concat())
+        };
+        let output = reply.get("output").unwrap().as_list().unwrap().to_vec();
+        return output
+            .iter()
+            .map(|item| match item.get("content").and_then(Value::as_list) {
+                Some(parts) => (text(&parts[0], "text"), text(item, "status")),
+                None => (text(item, "arguments"), text(item, "status")),
+            })
+            .collect();
+    }
+    let mut out: Vec<(String, String)> = vec![];
+    if !stream {
+        let reply = json(&trace.writes.concat());
+        for block in reply.get("content").unwrap().as_list().unwrap() {
+            let input = block.get("input").map(crate::pyval::dumps_reply).transpose().unwrap();
+            out.push((input.unwrap_or_else(|| text(block, "text")).replace(": ", ":"), String::new()));
+        }
+        return out;
+    }
+    for event in trace.events() {
+        match event.get("type").and_then(Value::as_str).unwrap() {
+            "content_block_start" => out.push(Default::default()),
+            "content_block_delta" => {
+                let delta = event.get("delta").unwrap();
+                out.last_mut().unwrap().0.push_str(&(text(delta, "text") + &text(delta, "partial_json")));
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+#[test]
+fn text_and_calls_keep_their_order_in_each_api() {
+    let (good, a) = (GOOD.concat(), r#"{"path":"a.py"}"#);
+    let cut = "<tool_call>\n<function=read>";
+    for (parts, limited, want) in [
+        (vec!["</think>", "Go.", &good, "\nmore"], false, vec!["Go.", a, "\nmore"]),
+        (vec!["</think>", &good, "one", &good, "two"], false, vec![a, "one", a, "two"]),
+        (vec!["</think>", &good, cut], true, vec![a, cut]),
+    ] {
+        let one = parts[1..].concat();
+        for path in [RESPONSES_PATH, MESSAGES] {
+            for stream in [false, true] {
+                for pieces in [parts.clone(), vec!["</think>", &one]] {
+                    let limit = if limited { pieces.len() } else { 1000 };
+                    let got = items(path, stream, &pieces, limit);
+                    let texts: Vec<_> = got.iter().map(|(text, _)| text.as_str()).collect();
+                    assert_eq!(texts, want, "{path} stream={stream} {pieces:?}");
+                    if path == RESPONSES_PATH {
+                        let last = got.len() - 1;
+                        for (i, (_, status)) in got.iter().enumerate() {
+                            assert_eq!(status, if limited && i == last { "incomplete" } else { "completed" }, "{got:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn responses_accepts_its_own_stream_with_text_after_a_call() {
     let mut body = json(&format!(
