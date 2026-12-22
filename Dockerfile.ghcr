@@ -1,7 +1,7 @@
 # Lightweight runtime-only container image of Crucible for gfx1151, built from a verified release archive.
 # The image holds no model. Mount a supported checkpoint as a volume (docs/DOCKER.md).
 ARG RUNTIME_IMAGE=docker.io/library/ubuntu:24.04
-ARG CRUCIBLE_VERSION=v0.52.0
+ARG CRUCIBLE_VERSION=v0.53.0
 ARG CRUCIBLE_COMMIT=""
 ARG AMD_ROCM_GPG_URL=https://stable.repo.amd.com/rocm/gpg/packages.gpg
 # SHA-256 of AMD's official ROCm APT signing key (RSA-4096 fingerprint D0F004A0025A1145C7807FCD0701EAC4D5E02107, expires 2029-01-25).
