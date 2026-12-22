@@ -33,6 +33,14 @@ inline bool UseBatchDraft(int active, bool exact) {
   return BatchDraftDepth(active, exact)>0;
 }
 
+// Depth ProposeBatch may emit for one row. Direct DecodeBatch callers can
+// still pass depth 3; the active-batch cap degrades C=6..8 in default mode.
+inline int BatchProposeDepth(int requested, int active, bool exact) {
+  const int cap=BatchDraftDepth(active, exact);
+  if (requested<=0 || cap<=0) return 0;
+  return requested<cap ? requested : cap;
+}
+
 // With several streams, a rejected row also costs routed expert reads.
 // Require a larger lead on deeper steps, which depend on all prior draws.
 enum class DraftAction { Discard, Last, Continue };

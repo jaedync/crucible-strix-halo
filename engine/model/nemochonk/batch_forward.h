@@ -91,16 +91,19 @@ inline void Network::DraftRows(const gpu::Pass& p,int m) {
 }
 
 inline void Network::ProposeBatch(std::span<const DecodeRow> rows,gpu::Windows& windows) {
+  // Direct DecodeBatch callers may still request depth 3. Cap each step to
+  // BatchDraftDepth so C=6..8 default mode stays degraded, including rollback --batch.
+  const int active=int(rows.size());
   for (int step=0;step<3;++step) {
     gpu::Pass p{};
-    int active[kMaxSlots];
+    int active_rows[kMaxSlots];
     for (size_t i=0;i<rows.size();++i) {
       const auto& r=rows[i];
       const auto& w=windows[i];
-      if (w.stopped || step>=r.depth) continue;
+      if (w.stopped || step>=BatchProposeDepth(r.depth,active,exact_)) continue;
       auto& s=*slots_[r.slot];
       if (!exact_ && s.prior.Data()) Require(s.prior_valid,"proposal needs a target row");
-      active[p.count]=int(i);
+      active_rows[p.count]=int(i);
       p.source[p.count]=step ? w.feedback : s.Anchor();
       p.prior[p.count]=reinterpret_cast<float*>(s.prior.Data());
       p.attention[kDsa].Add(s.kv[kDsa],r.pos+step-1);
@@ -115,7 +118,7 @@ inline void Network::ProposeBatch(std::span<const DecodeRow> rows,gpu::Windows& 
     std::array<float,kMaxSlots*gpu::kCandidates> scores;
     if (!exact_) Buffer::Fetch(scores.data(),a_->gpu.maxima,p.count*gpu::kCandidates*sizeof(float));
     for (int i=0;i<p.count;++i) {
-      auto& w=windows[active[i]];
+      auto& w=windows[active_rows[i]];
       const auto action=exact_ ? DraftAction::Continue : PlanDraft(step,ScoreLead(scores.data()+i*gpu::kCandidates));
       w.stopped=action!=DraftAction::Continue;
       if (action==DraftAction::Discard) continue;
