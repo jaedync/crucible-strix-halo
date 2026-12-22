@@ -9,7 +9,10 @@ use crate::tools::output::{call_value, pass_name, tool_calls_delta, unchecked, S
 use crate::tools::schema::{json_value, matches, nested_past_limit, resolve, TypeSet, WorkBudget};
 use crate::tools::{dict_get, malformed, new_call_id, ToolError, ToolResult, EMPTY_DICT};
 use crate::value::{Dict, Value};
+use regex::Regex;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::sync::LazyLock;
 
 const MARK: &str = "<\u{ff5c}DSML\u{ff5c}";
 const MARK_CLOSE: &str = "</\u{ff5c}DSML\u{ff5c}";
@@ -69,6 +72,18 @@ pub struct ParamHead {
     pub end: usize,
     pub name: String,
     pub is_string: bool,
+    pub tag: ParamTag,
+}
+
+/// How a parameter tag gives the type of its value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ParamTag {
+    /// The form of the template: `string="true"` or `string="false"`.
+    Typed,
+    /// No string attribute.
+    Untyped,
+    /// A colon in place of the attribute and the ">", as in JSON.
+    Colon,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -263,7 +278,8 @@ pub(crate) fn invoke_end_at(t: &str, p: usize) -> Probe<Span> {
 }
 
 /// Probe `<｜DSML｜\s?parameter\s+name="([^"]*)"\s+string="(true|false)"\s*>` at exact byte offset `p`.
-pub(crate) fn param_head_at(t: &str, p: usize) -> Probe<ParamHead> {
+/// respelled: the tag can also lack the string attribute, or have a colon in place of it and the ">".
+pub(crate) fn param_head_at(t: &str, p: usize, respelled: bool) -> Probe<ParamHead> {
     let Some(n) = mark_at(t, p, false) else { return Probe::No };
     let e = spaced_step(t, n, &["parameter"]);
     if e.got != Got::Ok {
@@ -279,6 +295,14 @@ pub(crate) fn param_head_at(t: &str, p: usize) -> Probe<ParamHead> {
         Probe::No => return Probe::No,
     };
     let v = spaced_then(t, close + 1, "string=\"");
+    if respelled && v.got == Got::No {
+        for (end, tag) in [(b'>', ParamTag::Untyped), (b':', ParamTag::Colon)] {
+            let step = spaced_char(t, close + 1, false, end);
+            if step.got == Got::Ok {
+                return Probe::Ok(ParamHead { start: p, end: step.at, name: name.to_string(), is_string: false, tag });
+            }
+        }
+    }
     if v.got != Got::Ok {
         return if v.got == Got::More { Probe::More } else { Probe::No };
     }
@@ -297,7 +321,8 @@ pub(crate) fn param_head_at(t: &str, p: usize) -> Probe<ParamHead> {
     if gt.got != Got::Ok {
         return if gt.got == Got::More { Probe::More } else { Probe::No };
     }
-    Probe::Ok(ParamHead { start: p, end: gt.at, name: name.to_string(), is_string: yes.got == Got::Ok })
+    let is_string = yes.got == Got::Ok;
+    Probe::Ok(ParamHead { start: p, end: gt.at, name: name.to_string(), is_string, tag: ParamTag::Typed })
 }
 
 /// A token stream gives the absolute byte offsets of the DSML and thinking-end controls.
@@ -306,11 +331,17 @@ pub(crate) fn param_head_at(t: &str, p: usize) -> Probe<ParamHead> {
 pub(crate) struct Markers<'a> {
     controls: Option<&'a [usize]>,
     base: usize,
+    /// Parameter tags can be respelled (param_head_at).
+    respelled: bool,
 }
 
 impl Markers<'_> {
-    fn at(self, index: usize) -> bool {
+    pub(crate) fn at(self, index: usize) -> bool {
         self.controls.is_none_or(|controls| controls.binary_search(&(self.base + index)).is_ok())
+    }
+
+    pub(crate) fn respelled(self) -> Self {
+        Self { respelled: true, ..self }
     }
 
     fn after(self, count: usize) -> Self {
@@ -896,7 +927,7 @@ fn probe_structural_at(text: &str, p: usize, markers: Markers<'_>) -> Probe<Bloc
             Probe::More => return Probe::More,
             Probe::No => {}
         }
-        match param_head_at(text, p) {
+        match param_head_at(text, p, markers.respelled) {
             Probe::Ok(head) => return Probe::Ok(BlockEvent::ParamOpen(head)),
             Probe::More => return Probe::More,
             Probe::No => return Probe::No,
@@ -996,7 +1027,25 @@ pub(crate) struct DsmlProse {
 
 impl DsmlProse {
     pub(crate) fn markers(&self) -> Markers<'_> {
-        Markers { controls: self.controls.as_deref(), base: self.consumed }
+        Markers { controls: self.controls.as_deref(), base: self.consumed, respelled: false }
+    }
+
+    /// True for a token stream: ordinary tokens that spell a marker are then not controls.
+    pub(crate) fn has_controls(&self) -> bool {
+        self.controls.is_some()
+    }
+
+    /// The number of newlines at the start of the pending text that a scan already read.
+    pub(crate) fn held_newlines(&self) -> usize {
+        self.held_newlines
+    }
+
+    /// The caller took count bytes (a block of calls) off the front of the pending text.
+    pub(crate) fn skip(&mut self, count: usize) {
+        self.consumed += count;
+        self.held_newlines = 0;
+        // Newlines after a block are not at the start of the answer.
+        self.started = true;
     }
 
     pub(crate) fn record(&mut self, text: &str, token: Option<u32>, dsml_id: u32, end_id: Option<u32>) {
@@ -1734,6 +1783,11 @@ fn push_args_delta(out: &mut Vec<Value>, index: usize, piece: &str) {
 /// (allowing only optional whitespace) by a new block open (`<｜DSML｜ calls>`),
 /// indicating a cut parameter whose closing tag is missing.
 fn param_crosses_block_boundary(raw: &str, markers: Markers<'_>) -> bool {
+    block_boundary(raw, markers).is_some()
+}
+
+/// The index after that block close.
+fn block_boundary(raw: &str, markers: Markers<'_>) -> Option<usize> {
     let mut pos = 0;
     while let Some(close) = block_tag(raw, pos, raw.len(), true) {
         let rest = pystr::lstrip(&raw[close.end..]);
@@ -1741,37 +1795,116 @@ fn param_crosses_block_boundary(raw: &str, markers: Markers<'_>) -> bool {
             && markers.at(raw.len() - rest.len() + 1)
             && mark_at(rest, 0, false).and_then(|n| spaced_word(rest, n, &BLOCK_OPEN_TAILS)).is_some()
         {
-            return true;
+            return Some(close.end);
         }
         pos = close.end;
     }
-    false
+    None
 }
 
-/// Check whether `calls_text` (starting at optional `\n\n` + `<｜DSML｜ calls>`) is still inside
-/// an unclosed DSML calls block.
-pub(crate) fn block_is_open(calls_text: &str, markers: Markers<'_>) -> bool {
+/// A damaged parameter end tag that runs into the tag of the next parameter.
+static DAMAGED_CLOSE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"</｜DSML｜[\sa-z]*<?｜?[A-Z]*｜?\s?[a-z]*\s+name="([^"]*)""#).expect("a valid pattern")
+});
+
+/// True if a value took its end tag from a later parameter: it holds an invoke tag and its first parameter tag, a line
+/// that starts with the tag of an advertised parameter, a damaged end tag before such a tag, or such a tag in a line for
+/// a parameter that is not given yet. Other tags in a value are data.
+fn value_holds_parameter(raw: &str, markers: Markers<'_>, properties: &Value, given: impl Fn(&str) -> bool) -> bool {
+    let damaged = DAMAGED_CLOSE.captures_iter(raw).any(|tag| {
+        let at = tag.get(0).expect("the match").start();
+        markers.at(at + 2) && properties.get(&tag[1]).is_some()
+    });
+    damaged || raw.match_indices(MARK).any(|(at, _)| match probe_structural_at(raw, at, markers) {
+        Probe::Ok(BlockEvent::InvokeOpen(head)) => {
+            let next = raw.len() - pystr::lstrip(&raw[head.span.end..]).len();
+            next < raw.len() && matches!(probe_structural_at(raw, next, markers), Probe::Ok(BlockEvent::ParamOpen(_)))
+        }
+        Probe::Ok(BlockEvent::ParamOpen(head)) => {
+            let line = raw[..at].trim_end_matches([' ', '\t']);
+            (line.is_empty() || line.ends_with('\n') || !given(&head.name)) && properties.get(&head.name).is_some()
+        }
+        _ => false,
+    })
+}
+
+/// The index after the last block close tag of `text`.
+pub(crate) fn last_block_close(text: &str) -> Option<usize> {
+    let mut last = None;
+    while let Some(close) = block_tag(text, last.unwrap_or(0), text.len(), true) {
+        last = Some(close.end);
+    }
+    last
+}
+
+/// How far a DSML calls block goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Extent {
+    Open,
+    /// The index after the closing block tag.
+    Closed(usize),
+    /// A cut parameter runs into the next block. The index after the block close in its value.
+    Crossed(usize),
+    /// Text that is no tag stands between the tags, from this index.
+    Text(usize),
+}
+
+/// The extent of the block at the start of `calls_text` (optional newlines, then `<｜DSML｜ calls>`).
+/// tags_only: text between the tags ends the scan.
+pub(crate) fn block_extent(calls_text: &str, markers: Markers<'_>, tags_only: bool) -> Extent {
     let Some(open) = block_tag(calls_text, 0, calls_text.len(), false) else {
-        return true;
+        return Extent::Open;
     };
     let mut pos = open.end;
-    while let Some((event, _)) = next_structural_event(calls_text, pos, markers) {
+    loop {
+        let (event, at) = next_structural_event_resume(calls_text, pos, markers);
+        let text = pystr::lstrip(&calls_text[pos..at]);
+        if tags_only && !text.is_empty() {
+            return Extent::Text(at - text.len());
+        }
+        let Some((event, _)) = event else { return Extent::Open };
         match event {
-            BlockEvent::BlockClose(_) => return false,
+            BlockEvent::BlockClose(s) => return Extent::Closed(s.end),
             BlockEvent::InvokeOpen(h) => pos = h.span.end,
             BlockEvent::InvokeClose(s) => pos = s.end,
-            BlockEvent::ParamOpen(h) => match marked_param_close(calls_text, h.end, markers) {
-                Some(c) => {
-                    if param_crosses_block_boundary(&calls_text[h.end..c.start], markers.after(h.end)) {
-                        return false;
-                    }
-                    pos = c.end;
+            BlockEvent::ParamOpen(h) => {
+                let close = marked_param_close(calls_text, h.end, markers);
+                let raw = &calls_text[h.end..close.map_or(calls_text.len(), |c| c.start)];
+                if let Some(end) = block_boundary(raw, markers.after(h.end)) {
+                    return Extent::Crossed(h.end + end);
                 }
-                None => return !param_crosses_block_boundary(&calls_text[h.end..], markers.after(h.end)),
-            },
+                let Some(close) = close else { return Extent::Open };
+                pos = close.end;
+            }
         }
     }
-    true
+}
+
+/// Check whether `calls_text` is still inside an unclosed DSML calls block.
+pub(crate) fn block_is_open(calls_text: &str, markers: Markers<'_>) -> bool {
+    block_extent(calls_text, markers, false) == Extent::Open
+}
+
+/// True if `rest` is the start of a DSML marker that the text cuts.
+pub(crate) fn starts_marker(rest: &str) -> bool {
+    MARK.starts_with(rest)
+}
+
+/// The value of a respelled parameter tag, and if it is text. The schema decides the type: a declared string is text,
+/// unless the value is JSON of another declared type. A JSON string after a colon gives its content.
+fn untyped_value(raw: &str, tag: ParamTag, schema: &Value, root: &Value, b: &mut WorkBudget) -> ToolResult<(String, bool)> {
+    let value = pyjson::loads_report(raw, dsml_json_options()).ok();
+    if let (ParamTag::Colon, Some((Value::Str(text), tainted))) = (tag, &value) {
+        // The text of a broken escape is a replacement character, which the model did not write.
+        if *tainted {
+            return Err(malformed("a parameter has a broken Unicode escape.", "parameter_json"));
+        }
+        return Ok((text.clone(), true));
+    }
+    let declared = crate::tools::schema::types(schema, root, 0, b)?;
+    let raw = if tag == ParamTag::Colon { raw.trim_start_matches([' ', '\t']) } else { raw };
+    let other = value.is_some_and(|(value, _)| !matches!(value, Value::Str(_)) && fits_types(&value, declared));
+    Ok((raw.to_string(), declared.has("string") && !other))
 }
 
 /// Shared parameter coercion + schema validation used by both `parse_dsml_block` and `ToolCallStream`.
@@ -1836,16 +1969,39 @@ pub fn parse_dsml_block(
     b: &mut WorkBudget,
     soft: Soft<'_>,
 ) -> ToolResult<Vec<Value>> {
-    parse_marked_block(text, definitions, b, soft, Markers::default())
+    parse_marked_block(text, definitions, b, soft, Markers::default(), Ends::All, false)
 }
 
+/// The end tags that a block can lack. A call without its end tags must fit its schema and must not be strict.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Ends {
+    All,
+    /// An invoke can end at the next invoke or at the block end.
+    Invoke,
+    /// The turn ended: also the last end tags.
+    Turn,
+}
+
+fn push_call(calls: &mut Vec<Value>, call: Value) -> ToolResult<()> {
+    if calls.len() == 128 {
+        return Err(malformed("at most 128 calls are supported.", "too_many_calls"));
+    }
+    calls.push(call);
+    Ok(())
+}
+
+/// literal: ordinary tokens spell the block. Its names must be the exact names of tools that are not strict.
 pub(crate) fn parse_marked_block(
     text: &str,
     definitions: &Definitions,
     b: &mut WorkBudget,
     mut soft: Soft<'_>,
     markers: Markers<'_>,
+    ends: Ends,
+    literal: bool,
 ) -> ToolResult<Vec<Value>> {
+    let faults = soft.as_ref().map_or(0, |s| s.len());
+    let mut unended = false;
     let start_slice = text.trim_start_matches('\n');
     let markers = markers.after(text.len() - start_slice.len());
     let Some(open) = block_tag(start_slice, 0, start_slice.len(), false) else {
@@ -1861,6 +2017,7 @@ pub(crate) fn parse_marked_block(
     let mut current_name: Option<String> = None;
     let mut current_args = Dict::new();
     let mut current_strict = false;
+    let mut any_strict = false;
     let mut current_root: &Value = &EMPTY_DICT;
     let mut current_props: &Value = &EMPTY_DICT;
     let mut current_first_soft: usize = 0;
@@ -1886,6 +2043,15 @@ pub(crate) fn parse_marked_block(
         if current_name.is_none() && !pystr::strip(&start_slice[pos..event_pos]).is_empty() {
             return Err(malformed("unexpected text inside DSML calls block.", "function_tag"));
         }
+        let ends_invoke = matches!(event, BlockEvent::BlockClose(_) | BlockEvent::InvokeOpen(_));
+        if ends_invoke && ends != Ends::All && !current_strict && pystr::strip(&start_slice[pos..event_pos]).is_empty() {
+            if let Some(name) = current_name.take() {
+                let args = std::mem::take(&mut current_args);
+                let call = finalize_invoke(name, args, current_root, false, current_first_soft, &mut soft, b)?;
+                push_call(&mut calls, call)?;
+                unended = true;
+            }
+        }
         match event {
             BlockEvent::BlockClose(span) => {
                 if current_name.is_some() {
@@ -1906,10 +2072,18 @@ pub(crate) fn parse_marked_block(
                 if raw_name.is_empty() {
                     return Err(malformed("expected a function name.", "function_tag"));
                 }
-                let resolved_name = resolve_definition_name(definitions, raw_name);
+                let resolved_name = if literal {
+                    definitions.get_key_value(raw_name).map(|(name, _)| name.as_str())
+                } else {
+                    resolve_definition_name(definitions, raw_name)
+                };
                 let final_name = resolved_name.unwrap_or(raw_name).to_string();
                 let definition = resolved_name.and_then(|n| definitions.get(n));
                 current_strict = definition.is_some_and(|d| matches!(d.get("strict"), Some(Value::Bool(true))));
+                any_strict |= current_strict;
+                if literal && current_strict {
+                    return Err(malformed("a strict call needs the DSML control tokens.", "function_tag"));
+                }
                 let mut invoke_soft = if current_strict { None } else { soft.as_deref_mut() };
                 if definition.is_none() {
                     if pass_name(&final_name) {
@@ -1948,10 +2122,7 @@ pub(crate) fn parse_marked_block(
                     &mut soft,
                     b,
                 )?;
-                calls.push(call);
-                if calls.len() > 128 {
-                    return Err(malformed("at most 128 calls are supported.", "too_many_calls"));
-                }
+                push_call(&mut calls, call)?;
                 pos = span.end;
             }
             BlockEvent::ParamOpen(head) => {
@@ -1972,12 +2143,32 @@ pub(crate) fn parse_marked_block(
                 }
                 let prop = dict_get(current_props, &head.name, &EMPTY_DICT)?;
                 let raw = &start_slice[head.end..close.start];
-                if param_crosses_block_boundary(raw, markers.after(head.end)) {
+                let inside = markers.after(head.end);
+                if param_crosses_block_boundary(raw, inside)
+                    || (ends != Ends::All
+                        && value_holds_parameter(raw, inside, current_props, |name| {
+                            name == head.name || current_args.contains_key(name)
+                        }))
+                {
                     return Err(malformed("a parameter end tag is missing.", "incomplete_call"));
                 }
                 let invoke_soft = if current_strict { None } else { soft.as_deref_mut() };
+                let (raw, is_string) = match head.tag {
+                    ParamTag::Typed => (Cow::Borrowed(raw), head.is_string),
+                    _ if current_strict => {
+                        return Err(malformed("a strict call needs the string attribute.", "parameter_tag"));
+                    }
+                    // Text before a string attribute damages the tag. The attribute is not part of the value.
+                    _ if pystr::lstrip(raw).starts_with("string=") => {
+                        return Err(malformed("a parameter tag is damaged.", "parameter_tag"));
+                    }
+                    tag => {
+                        let (text, is_string) = untyped_value(raw, tag, prop, current_root, b)?;
+                        (Cow::Owned(text), is_string)
+                    }
+                };
                 let value =
-                    coerce_and_validate_param(raw, head.is_string, prop, current_root, current_strict, b, invoke_soft)?;
+                    coerce_and_validate_param(&raw, is_string, prop, current_root, current_strict, b, invoke_soft)?;
                 current_args.insert(head.name, value);
                 pos = close.end;
             }
@@ -1985,7 +2176,21 @@ pub(crate) fn parse_marked_block(
     }
 
     if !closed_block {
-        return Err(malformed("the DSML tool block is not closed.", "incomplete_call"));
+        let rest = pystr::strip(&start_slice[pos..]);
+        let tag = start_slice.len() - pystr::lstrip(&start_slice[pos..]).len();
+        let only_end_tags = MARK_CLOSE.starts_with(rest)
+            || (rest.starts_with(MARK_CLOSE) && matches!(probe_structural_at(start_slice, tag, markers), Probe::More));
+        if ends != Ends::Turn || !only_end_tags || any_strict {
+            return Err(malformed("the DSML tool block is not closed.", "incomplete_call"));
+        }
+        if let Some(name) = current_name.take() {
+            let call = finalize_invoke(name, current_args, current_root, false, current_first_soft, &mut soft, b)?;
+            push_call(&mut calls, call)?;
+        }
+        unended = true;
+    }
+    if unended && soft.as_ref().is_some_and(|s| s.len() > faults) {
+        return Err(malformed("a call without its end tags does not fit its schema.", "incomplete_call"));
     }
     if calls.is_empty() {
         return Err(malformed("the DSML tool block holds no call.", "function_tag"));

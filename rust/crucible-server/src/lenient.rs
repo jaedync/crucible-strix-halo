@@ -8,7 +8,7 @@ use crucible_chat::{Dict, Value};
 pub const ENV: &str = "CRUCIBLE_LENIENT_FIELDS";
 pub const DEFAULT: bool = true;
 
-pub const IGNORED: [&str; 7] = [
+pub const IGNORED: [&str; 8] = [
     "user",
     "safety_identifier",
     "metadata",
@@ -16,6 +16,7 @@ pub const IGNORED: [&str; 7] = [
     "prompt_cache_key",
     "prompt_cache_retention",
     "cache_prompt",
+    "keep_alive",
 ];
 pub const REFUSED: [&str; 18] = [
     "functions",
@@ -54,7 +55,7 @@ pub fn neutral_value(field: &str) -> Option<Value> {
         "typical_p" | "tfs_z" | "best_of" => Value::Int(1),
         "mirostat" | "dynatemp_range" | "xtc_probability" | "dry_multiplier" | "n_probs" => Value::Int(0),
         "top_n_sigma" => Value::Int(-1),
-        "logit_bias" => Value::Dict(Dict::new()),
+        "logit_bias" | "options" => Value::Dict(Dict::new()),
         "ignore_eos" | "echo" | "store" => Value::Bool(false),
         "suffix" => Value::str(""),
         "modalities" => Value::List(vec![Value::str("text")]),

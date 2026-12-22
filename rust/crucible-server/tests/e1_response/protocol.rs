@@ -83,7 +83,7 @@ impl Turn {
         let mut sink = adapter.sink(&Request::new("chat", "test", 128, 7), body);
         let (mut w, buf) = wire();
         let matched = (self.matched && self.reason == "stop").then(|| "水".into());
-        let view = OutView { prompt_count: self.prompt, matched };
+        let view = OutView { prompt_count: self.prompt, matched, ..Default::default() };
         for chunk in &self.chunks {
             sink.chunk(&mut w, chunk, &view).unwrap();
         }
@@ -249,7 +249,7 @@ fn check_late_arguments(adapter: &dyn Adapter, buffered: bool) {
     })]});
     let mut sink = adapter.sink(&Request::new("chat", "test", 128, 7), &body);
     let (mut w, buf) = wire();
-    let view = OutView { prompt_count: 1, matched: None };
+    let view = OutView { prompt_count: 1, matched: None, ..Default::default() };
     let mut turn = Turn::new(1, 0, false, false);
     turn.call(0, "a", 1, false);
     turn.call(1, "b", 1, false);

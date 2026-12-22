@@ -264,6 +264,7 @@ impl CompletionResponse {
         OutView {
             prompt_count: self.prompt_count,
             matched: if self.stop_filter.stopped { self.stop_filter.matched.clone() } else { None },
+            call_sites: vec![],
         }
     }
 
@@ -287,6 +288,7 @@ impl CompletionResponse {
             let view = OutView {
                 prompt_count: self.prompt_count,
                 matched: if self.stop_filter.stopped { self.stop_filter.matched.clone() } else { None },
+                call_sites: self.tools.as_ref().map_or(vec![], |tools| tools.call_sites().to_vec()),
             };
             sink.reply(&body, &view)
         } else {
@@ -412,6 +414,32 @@ impl CompletionResponse {
         Ok(())
     }
 
+    /// Text of the content (it starts at the byte offset base) and call deltas, in the order in which the model wrote
+    /// them. The deltas of an output that keeps no order follow the text.
+    fn content_and_calls(
+        &mut self,
+        wire: &mut Wire,
+        text: &str,
+        base: usize,
+        deltas: Vec<Value>,
+        mut token: Option<i64>,
+    ) -> Res<()> {
+        let mut from = 0;
+        for delta in deltas {
+            let call = delta.get("tool_calls").and_then(Value::as_list).and_then(|calls| calls.first());
+            let index = match call.and_then(|call| call.get("index")) {
+                Some(Value::Int(index)) => usize::try_from(*index).ok(),
+                _ => None,
+            };
+            let site = index.and_then(|i| self.tools.as_ref()?.call_sites().get(i).copied());
+            let at = site.map_or(text.len(), |site| site.saturating_sub(base).clamp(from, text.len()));
+            self.content(wire, &text[from..at], token.take())?;
+            self.chunk(wire, delta, None, None, None, false)?;
+            from = at;
+        }
+        self.content(wire, &text[from..], token)
+    }
+
     pub fn reasoning(&mut self, wire: &mut Wire, text: &str, token: Option<i64>) -> Res<()> {
         if self.request.stream && (!text.is_empty() || (token.is_some() && self.request.return_token_ids)) {
             self.text_chunk(wire, text, token, true)?;
@@ -467,35 +495,36 @@ impl CompletionResponse {
         }
         let delta = self.stop_filter.feed_owned(answer);
         self.text.push_str(&delta);
-        let shown = match self.tools.as_mut() {
-            Some(tools) => tools.feed(&delta).map_err(tool_fail)?,
-            None => delta,
-        };
-        self.content(wire, &shown, token)?;
-        if let Some(tools) = self.tools.as_mut() {
-            let deltas = tools.take_deltas();
-            for d in deltas {
-                self.chunk(wire, d, None, None, None, false)?;
-            }
-        }
-        Ok(())
+        let Some(tools) = self.tools.as_mut() else { return self.content(wire, &delta, token) };
+        let base = tools.content_len();
+        let shown = tools.feed(&delta).map_err(tool_fail)?;
+        let deltas = tools.take_deltas();
+        self.content_and_calls(wire, &shown, base, deltas, token)
     }
 
-    /// The reasoning parser: a new tool parser of the same class on the reasoning text, with no grammar.
+    /// The reasoning parser: a new tool parser of the same class on the reasoning text. The grammar did not apply to
+    /// this text, so the parser takes only calls that the grammar could have made.
     fn reasoning_parser(&self, text: &str) -> Res<ToolOutput> {
         let mut request = tool_request(&self.request);
         request.constraint = false;
-        let mut parser = ToolOutput::new(self.flavor, request, false, self.whole).map_err(tool_fail)?;
+        let parser = ToolOutput::new(self.flavor, request, false, self.whole).map_err(tool_fail)?;
+        let mut parser = parser.for_reasoning(self.request.constraint.is_some());
         parser.feed(text).map_err(tool_fail)?;
         Ok(parser)
     }
 
     /// CompletionResponse.calls_from_reasoning
     pub fn calls_from_reasoning(&mut self) -> Res<bool> {
-        // Re-reading decoded text would promote ordinary token spellings to real DSML controls.
-        if self.inkling.is_some() || self.nemochonk.is_some() || self.deepseek_dsml_id.is_some() || self.tools.is_none()
-        {
+        let Some(tools) = self.tools.as_ref().filter(|_| self.inkling.is_none() && self.nemochonk.is_none()) else {
             return Ok(false);
+        };
+        if self.deepseek_dsml_id.is_some() {
+            // Ordinary tokens can spell DSML in closed reasoning. Only a valid block that ends an open one is a call.
+            if self.think.thinking {
+                self.reasoning_calls =
+                    tools.deepseek_block_in_reasoning(&self.think.reasoning).map_err(tool_fail)?;
+            }
+            return Ok(self.reasoning_calls.is_some());
         }
         let text = if self.think.thinking {
             format!("{}{}", self.think.reasoning, self.think.pending())
@@ -504,7 +533,12 @@ impl CompletionResponse {
         } else {
             return Ok(false);
         };
-        let calls = match self.reasoning_parser(&text).and_then(|mut p| p.checked_calls().map_err(tool_fail)) {
+        let parsed = self.reasoning_parser(&text).and_then(|mut p| {
+            let calls = p.checked_calls().map_err(tool_fail)?;
+            // Text after a call means that the model quotes the call.
+            Ok(if p.only_calls_at_the_end() { calls } else { vec![] })
+        });
+        let calls = match parsed {
             Ok(calls) => calls,
             Err(Fail::Api(e)) if e.status == 502 => return Ok(false),
             Err(e) => return Err(e),
@@ -646,6 +680,7 @@ impl CompletionResponse {
             }
         } else if let Some(tools) = self.tools.as_mut() {
             tools.feed(&tail).map_err(tool_fail)?;
+            tools.stopped = self.stop_filter.stopped;
             let (m, d, r) = tools.finish(&reason).map_err(tool_fail)?;
             message = m;
             deltas = d;
@@ -791,10 +826,7 @@ impl CompletionResponse {
     ) -> Res<()> {
         let content = message.get("content").and_then(Value::as_str).unwrap_or("").to_string();
         let rest = py_slice_from(&content, self.displayed).to_string();
-        self.content(wire, &rest, None)?;
-        for d in deltas {
-            self.chunk(wire, d, None, None, None, false)?;
-        }
+        self.content_and_calls(wire, &rest, content.len() - rest.len(), deltas, None)?;
         let last = if self.request.include_usage { None } else { timing.clone() };
         let empty = if self.request.kind == "chat" { Value::Dict(Dict::new()) } else { Value::str("") };
         self.chunk(wire, empty, Some(reason), None, last.as_ref(), true)?;

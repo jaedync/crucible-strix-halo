@@ -1731,6 +1731,19 @@ fn deepseekv41_service_fit_and_completion_response_streaming_and_json() {
 
 // A true flag permits control IDs. A false flag uses plain ByteLevel tokens, even for identical text.
 fn dsml_http(tag: &str, parts: &[(&str, bool)], stream: bool, history: &str) -> (String, String) {
+    let body = format!(
+        r#"{{
+        "model":"deepseek-v4.1-flash", "stream":{stream}, "max_tokens":20000,
+        "messages":[{{"role":"user","content":"Go."}}{history}],
+        "tools":[{{"type":"function","function":{{"name":"lookup","parameters":{{
+            "type":"object","properties":{{"query":{{"type":"string"}}}}
+        }}}}}}]
+    }}"#
+    );
+    dsml_send(tag, parts, "/v1/chat/completions", body)
+}
+
+fn dsml_send(tag: &str, parts: &[(&str, bool)], path: &str, body: String) -> (String, String) {
     static TOKENIZER: std::sync::OnceLock<Arc<NativeTokenizer>> = std::sync::OnceLock::new();
     let file = std::env::var_os("CRUCIBLE_TEST_V41_TOKENIZER");
     let tok = TOKENIZER.get_or_init(|| {
@@ -1763,7 +1776,7 @@ fn dsml_http(tag: &str, parts: &[(&str, bool)], stream: bool, history: &str) -> 
         }
     }
     ids.push(1);
-    let backend = Arc::new(ScriptedBackend::new(8192, ids));
+    let backend = Arc::new(ScriptedBackend::new(32768, ids));
     let svc = Service::new(
         backend.clone(),
         tok.clone(),
@@ -1777,19 +1790,10 @@ fn dsml_http(tag: &str, parts: &[(&str, bool)], stream: bool, history: &str) -> 
         None,
         Arc::new(StubLog),
     );
-    let body = format!(
-        r#"{{
-        "model":"deepseek-v4.1-flash", "stream":{stream}, "max_tokens":2048,
-        "messages":[{{"role":"user","content":"Go."}}{history}],
-        "tools":[{{"type":"function","function":{{"name":"lookup","parameters":{{
-            "type":"object","properties":{{"query":{{"type":"string"}}}}
-        }}}}}}]
-    }}"#
-    )
-    .into_bytes();
+    let body = body.into_bytes();
     let req = Incoming {
         command: "POST".into(),
-        path: "/v1/chat/completions".into(),
+        path: path.into(),
         headers: Some(Headers::new(vec![
             ("Content-Type".into(), "application/json".into()),
             ("Content-Length".into(), body.len().to_string()),
@@ -1929,6 +1933,204 @@ fn dsml_http_plain_parameter_close_is_data() {
     let mut want = lookup_result("", "");
     want.calls[0].1 = format!(r#"{{"query":"{literal}"}}"#);
     dsml_pair("plain-param", &[(THINK_END, true), (head, true), (&literal, false), (tail, true)], want);
+}
+
+/// A quantized model can spell the markers with ordinary tokens. A block that ends the turn is then a call.
+#[test]
+fn dsml_http_plain_block_at_the_end_of_the_turn_is_recovered() {
+    let unclosed = PARALLEL_LOOKUP.strip_suffix(CALLS_CLOSE).unwrap().trim_end();
+    let no_invoke_end = unclosed.strip_suffix(&format!("</{DSML} invoke>")).unwrap();
+    for block in [PARALLEL_LOOKUP, unclosed, no_invoke_end] {
+        dsml_pair("spelled", &[(THINK_END, true), (block, false)], lookup_result("", ""));
+        let text = format!("Look:\n\n{block}");
+        dsml_pair("spelled-prose", &[(THINK_END, true), (&text, false)], lookup_result("", "Look:"));
+        dsml_pair("real-cut", &[(THINK_END, true), (block, true)], lookup_result("", ""));
+    }
+}
+
+#[test]
+fn dsml_http_plain_block_ends_the_reasoning_without_a_think_end() {
+    let text = format!("Plan.\n{PARALLEL_LOOKUP}");
+    dsml_pair("spelled-think", &[(&text, false)], lookup_result(&text, ""));
+}
+
+#[test]
+fn dsml_http_plain_mentions_stay_text() {
+    let unknown = PARALLEL_LOOKUP.replace("\"lookup\"", "\"other\"");
+    for text in [
+        format!("Write {PARALLEL_LOOKUP}"),
+        format!("{PARALLEL_LOOKUP}\nThis is the form."),
+        format!("{CALLS_OPEN}\nopens a block."),
+        format!("~~~\n{PARALLEL_LOOKUP}"),
+        unknown,
+    ] {
+        dsml_pair(
+            "mention",
+            &[(THINK_END, true), (&text, false)],
+            DsmlOutput { content: text.clone(), reason: "stop".into(), ..Default::default() },
+        );
+        // Inside closed reasoning, the block is never a call.
+        let thought = format!("{PARALLEL_LOOKUP}\n{text}");
+        dsml_pair(
+            "mention-think",
+            &[(&thought, false), (THINK_END, true), ("ok", false)],
+            DsmlOutput { reasoning: thought.clone(), content: "ok".into(), reason: "stop".into(), ..Default::default() },
+        );
+    }
+    let real_after = format!("{PARALLEL_LOOKUP}\nNow:\n");
+    dsml_pair(
+        "mention-real",
+        &[(THINK_END, true), (&real_after, false), (PARALLEL_LOOKUP, true)],
+        lookup_result("", real_after.trim_end()),
+    );
+}
+
+/// Every way to close an invoke counts, before the calls go out.
+#[test]
+fn dsml_http_spelled_blocks_keep_the_call_limit() {
+    let open = format!("<{DSML} invoke name=\"lookup\">\n");
+    let closed = format!("{open}</{DSML} invoke>\n");
+    for (body, calls) in [
+        (closed.repeat(128), 128),
+        (closed.repeat(128) + &open, 0),
+        (open.repeat(129), 0),
+        (closed.repeat(129), 0),
+    ] {
+        let text = format!("{CALLS_OPEN}\n{body}{CALLS_CLOSE}");
+        for stream in [false, true] {
+            let (reply, _) = dsml_http("limit", &[(THINK_END, true), (&text, false)], stream, "");
+            let got = dsml_output(&reply, stream);
+            assert_eq!(got.calls.len(), calls, "stream={stream}");
+            if calls == 0 {
+                assert_eq!((got.content.as_str(), got.reason.as_str()), (text.as_str(), "stop"));
+            }
+        }
+    }
+}
+
+#[test]
+fn dsml_http_spelled_blocks_in_a_fence_stay_text() {
+    for head in [
+        "~~~\n```\n",
+        "````\n```\n",
+        "```\n~~~\n",
+        "```xml\n```xml\n",
+        "```\n    ```\n",
+        "    ```\n```\n",
+        "- ```\n",
+        "1. ~~~\n",
+        "> ```\n",
+        "    ",
+        "\t",
+    ] {
+        let text = format!("Example:\n{head}{PARALLEL_LOOKUP}");
+        let want = DsmlOutput { content: text.clone(), reason: "stop".into(), ..Default::default() };
+        dsml_pair("fence", &[(THINK_END, true), (&text, false)], want);
+    }
+    for head in ["```\nx\n```\n", "~~~\n```\n~~~~  \n", "Use ```x``` here.\n", "```\nx\n   ```\n\n  "] {
+        let text = format!("{head}{PARALLEL_LOOKUP}");
+        let content = text.strip_suffix(PARALLEL_LOOKUP).unwrap().trim_end_matches('\n');
+        dsml_pair("closed-fence", &[(THINK_END, true), (&text, false)], lookup_result("", content));
+    }
+}
+
+/// Ordinary tokens select a tool by its exact name only.
+#[test]
+fn dsml_http_spelled_blocks_need_the_exact_name() {
+    for name in ["LOOKUP", "other::lookup", "other::Lookup"] {
+        let text = PARALLEL_LOOKUP.replace("\"lookup\"", &format!("\"{name}\""));
+        let want = DsmlOutput { content: text.clone(), reason: "stop".into(), ..Default::default() };
+        dsml_pair("name", &[(THINK_END, true), (&text, false)], want);
+        dsml_pair("name-real", &[(THINK_END, true), (&text, true)], lookup_result("", ""));
+    }
+}
+
+#[test]
+fn dsml_http_each_api_reports_the_fallback() {
+    let schema = r#"{"type":"object","properties":{"query":{"type":"string"}}}"#;
+    let broken = PARALLEL_LOOKUP.replacen("</｜DSML｜ parameter>", "</｜DSML｜ parameter>oops", 1);
+    for stream in [false, true] {
+        for (path, body) in [
+            (
+                "/v1/responses",
+                format!(
+                    r#"{{"model":"deepseek-v4.1-flash","input":"Go.","stream":{stream},"max_output_tokens":2048,
+                    "tools":[{{"type":"function","name":"lookup","strict":false,"parameters":{schema}}}]}}"#
+                ),
+            ),
+            (
+                "/v1/messages",
+                format!(
+                    r#"{{"model":"deepseek-v4.1-flash","max_tokens":2048,"messages":[{{"role":"user","content":"Go."}}],
+                    "stream":{stream},"tools":[{{"name":"lookup","input_schema":{schema}}}]}}"#
+                ),
+            ),
+        ] {
+            let (reply, _) = dsml_send("api-fallback", &[(THINK_END, true), (&broken, true)], path, body);
+            assert!(reply.contains(r#""tool_call_fallback": true"#), "{path} stream={stream} {reply}");
+            assert!(reply.contains(r#""tool_call_invalid": ""#), "{path} stream={stream} {reply}");
+            assert!(!reply.contains(r#""type": "function_call""#) && !reply.contains(r#""type": "tool_use""#), "{reply}");
+        }
+    }
+}
+
+/// Open WebUI with DeepSeek V4.1: a colon, or nothing, in place of the string attribute of a parameter tag.
+#[test]
+fn dsml_http_each_api_reads_a_parameter_without_the_string_attribute() {
+    let schema = r#"{"type":"object","properties":{"__labels__":{"type":"object"},"query":{"type":"string"}}}"#;
+    let arguments = r#"{"__labels__":{"running":"Checking"},"query":"a \"b\""}"#;
+    for tag in ["\": ", "\">"] {
+        let text = format!(
+            "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"lookup\">\n<｜DSML｜ parameter name=\"__labels__{tag}{{\"running\": \"Checking\"}}</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"query\" string=\"true\">a \"b\"</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>"
+        );
+        // The markers are controls, or ordinary tokens spell them.
+        for real in [true, false] {
+            for stream in [false, true] {
+                let head = format!(r#""model":"deepseek-v4.1-flash","stream":{stream}"#);
+                let message = r#""messages":[{"role":"user","content":"Go."}]"#;
+                let send = |path: &str, body: String| {
+                    dsml_send("respelled", &[(THINK_END, true), (&text, real)], path, body).0
+                };
+                let function = format!(r#"{{"name":"lookup","parameters":{schema}}}"#);
+                let chat = send(
+                    "/v1/chat/completions",
+                    format!(r#"{{{head},"max_tokens":2048,{message},"tools":[{{"type":"function","function":{function}}}]}}"#),
+                );
+                let want = DsmlOutput {
+                    calls: vec![("lookup".into(), arguments.into())],
+                    reason: "tool_calls".into(),
+                    ..Default::default()
+                };
+                assert_eq!(dsml_output(&chat, stream), want, "{tag} real={real} stream={stream}");
+                let responses = send(
+                    "/v1/responses",
+                    format!(
+                        r#"{{{head},"input":"Go.","max_output_tokens":2048,"tools":[{{"type":"function","name":"lookup","strict":false,"parameters":{schema}}}]}}"#
+                    ),
+                );
+                let quoted = pyjson::dumps(&Value::str(arguments));
+                assert!(responses.contains(&format!(r#""arguments": {quoted}"#)), "{responses}");
+                let messages = send(
+                    "/v1/messages",
+                    format!(r#"{{{head},"max_tokens":2048,{message},"tools":[{{"name":"lookup","input_schema":{schema}}}]}}"#),
+                );
+                let input = if stream { quoted } else { pyjson::dumps(&pyjson::loads(arguments).unwrap()) };
+                assert!(messages.contains(&input), "{messages}");
+                for reply in [responses, messages] {
+                    assert!(!reply.contains("tool_call_fallback"), "{reply}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn dsml_http_prose_after_the_block_stays_content() {
+    dsml_pair(
+        "after",
+        &[(THINK_END, true), ("Go.\n", false), (PARALLEL_LOOKUP, true), ("\nDone.", false)],
+        lookup_result("", "Go.\nDone."),
+    );
 }
 
 #[test]

@@ -47,29 +47,201 @@ pub fn json_arguments(value: &Value, field: &str) -> Result<Value, ApiError> {
     Ok(parsed)
 }
 
-/// json_values.history_arguments: the arguments of an assistant tool call in the history. A streamed call that the
-/// server later judged invalid reaches the client as a prefix of its JSON object: "", or a cut after a value or
-/// inside a string value. This closes exactly these prefixes; anything else still needs valid JSON.
+/// json_values.history_arguments: the arguments of an assistant tool call in the history. A client keeps the prefix of
+/// a call that a token limit cut, and sends null or "" for a call without arguments. This closes a cut JSON object at
+/// any depth and drops its last member if that has no value yet. All other text needs valid JSON.
 pub fn history_arguments(value: &Value, field: &str) -> Result<Value, ApiError> {
-    if let Value::Str(text) = value {
-        if !text.is_empty() && !text.starts_with('{') {
-            return json_arguments(value, field);
-        }
-        if text.is_empty() {
-            return Ok(Value::Dict(Dict::new()));
-        }
-    }
+    let text = match value {
+        Value::Null => return Ok(Value::Dict(Dict::new())),
+        Value::Str(text) if crate::api::py_strip(text).is_empty() => return Ok(Value::Dict(Dict::new())),
+        Value::Str(text) => text,
+        _ => return json_arguments(value, field),
+    };
     let error = match json_arguments(value, field) {
         Ok(parsed) => return Ok(parsed),
         Err(error) => error,
     };
-    let Value::Str(text) = value else { return Err(error) };
-    for suffix in ["}", "\"}"] {
-        if let Ok(parsed) = json_arguments(&Value::Str(format!("{text}{suffix}")), field) {
-            return Ok(parsed);
+    let Some(closed) = close_json_prefix(text) else { return Err(error) };
+    // A name that the object already has is a duplicate field, also when its value is cut.
+    if closed.probe.is_some_and(|probe| json_arguments(&Value::Str(probe), field).is_err()) {
+        return Err(error);
+    }
+    json_arguments(&Value::Str(closed.text), field).map_err(|_| error)
+}
+
+struct ClosedPrefix {
+    text: String,
+    /// The text with null for the value that the closed text leaves out.
+    probe: Option<String>,
+}
+
+fn json_space(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t' | b'\r' | b'\n')
+}
+
+/// Where a scalar ends, or that the text cuts it. None: no JSON scalar starts like this.
+enum Scalar {
+    Ends(usize),
+    Cut,
+}
+
+fn json_string(bytes: &[u8]) -> Option<Scalar> {
+    let mut index = 1;
+    while let Some(&byte) = bytes.get(index) {
+        match byte {
+            b'"' => return Some(Scalar::Ends(index + 1)),
+            0..0x20 => return None,
+            b'\\' => match bytes.get(index + 1) {
+                None => return Some(Scalar::Cut),
+                Some(b'u') => {
+                    let hex = &bytes[index + 2..bytes.len().min(index + 6)];
+                    if !hex.iter().all(u8::is_ascii_hexdigit) {
+                        return None;
+                    }
+                    if hex.len() < 4 {
+                        return Some(Scalar::Cut);
+                    }
+                    index += 6;
+                }
+                Some(b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't') => index += 2,
+                Some(_) => return None,
+            },
+            _ => index += 1,
         }
     }
-    Err(error)
+    Some(Scalar::Cut)
+}
+
+/// A number at the end of the text counts as complete if it is one.
+fn json_number(bytes: &[u8]) -> Option<Scalar> {
+    let digits = |from: usize| from + bytes[from..].iter().take_while(|b| b.is_ascii_digit()).count();
+    let start = usize::from(bytes[0] == b'-');
+    let mut end = if bytes.get(start) == Some(&b'0') { start + 1 } else { digits(start) };
+    if end == start {
+        return (end == bytes.len()).then_some(Scalar::Cut);
+    }
+    for exponent in [false, true] {
+        let mut from = match bytes.get(end) {
+            Some(b'.') if !exponent => end + 1,
+            Some(b'e' | b'E') if exponent => end + 1,
+            _ => continue,
+        };
+        if exponent && matches!(bytes.get(from), Some(b'+' | b'-')) {
+            from += 1;
+        }
+        end = digits(from);
+        if end == from {
+            return (end == bytes.len()).then_some(Scalar::Cut);
+        }
+    }
+    Some(Scalar::Ends(end))
+}
+
+fn json_scalar(bytes: &[u8]) -> Option<Scalar> {
+    match bytes[0] {
+        b'"' => json_string(bytes),
+        b'-' | b'0'..=b'9' => json_number(bytes),
+        _ => {
+            let word = [&b"true"[..], b"false", b"null"].into_iter().find(|word| word[0] == bytes[0])?;
+            if bytes.starts_with(word) {
+                Some(Scalar::Ends(word.len()))
+            } else {
+                word.starts_with(bytes).then_some(Scalar::Cut)
+            }
+        }
+    }
+}
+
+/// What can come next in the open array or object.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Next {
+    /// An item, or the end of a new container.
+    First,
+    Item,
+    Colon,
+    Value,
+    /// A comma or the end of the container.
+    More,
+}
+
+/// Close the open strings, arrays and objects of a cut JSON object. None: no JSON object starts like this.
+fn close_json_prefix(text: &str) -> Option<ClosedPrefix> {
+    let bytes = text.as_bytes();
+    let mut index = bytes.iter().position(|&b| !json_space(b))?;
+    if bytes[index] != b'{' {
+        return None;
+    }
+    index += 1;
+    let mut open = vec![b'}'];
+    // The end of the last complete item, and of the name that has no value yet.
+    let (mut next, mut complete, mut name) = (Next::First, index, None);
+    let ends = |open: &[u8]| open.iter().rev().map(|&c| char::from(c)).collect::<String>();
+    while let Some(&byte) = bytes.get(index) {
+        let end = *open.last()?;
+        match (byte, next) {
+            _ if json_space(byte) => index += 1,
+            (_, Next::First | Next::More) if byte == end => {
+                open.pop();
+                if open.is_empty() {
+                    return None;
+                }
+                index += 1;
+                (next, complete) = (Next::More, index);
+            }
+            (b',', Next::More) => (next, index) = (Next::Item, index + 1),
+            (b':', Next::Colon) => (next, index) = (Next::Value, index + 1),
+            (_, Next::More | Next::Colon) => return None,
+            (_, Next::First | Next::Item) if end == b'}' => {
+                if byte != b'"' {
+                    return None;
+                }
+                match json_string(&bytes[index..])? {
+                    Scalar::Ends(length) => index += length,
+                    Scalar::Cut => break,
+                }
+                (next, name) = (Next::Colon, Some(index));
+            }
+            (b'{' | b'[', _) => {
+                open.push(if byte == b'{' { b'}' } else { b']' });
+                index += 1;
+                (next, complete, name) = (Next::First, index, None);
+            }
+            _ => match json_scalar(&bytes[index..])? {
+                Scalar::Ends(length) => {
+                    index += length;
+                    (next, complete, name) = (Next::More, index, None);
+                }
+                Scalar::Cut if byte == b'"' => {
+                    let kept = &text[..text.len() - cut_escape(&text[index..])];
+                    return Some(ClosedPrefix { text: format!("{kept}\"{}", ends(&open)), probe: None });
+                }
+                Scalar::Cut => break,
+            },
+        }
+    }
+    let ends = ends(&open);
+    let probe = name.map(|name| format!("{}:null{ends}", &text[..name]));
+    Some(ClosedPrefix { text: format!("{}{ends}", &text[..complete]), probe })
+}
+
+/// The length of the escape that the end of a JSON string cuts. A high surrogate without its pair is cut too.
+fn cut_escape(string: &str) -> usize {
+    let bytes = string.as_bytes();
+    let (mut index, mut high) = (0, None);
+    while index < bytes.len() {
+        if bytes[index] != b'\\' {
+            (index, high) = (index + 1, None);
+            continue;
+        }
+        let length = if bytes.get(index + 1) == Some(&b'u') { 6 } else { 2 };
+        if index + length > bytes.len() {
+            return bytes.len() - high.unwrap_or(index);
+        }
+        let unit = string.get(index + 2..index + length).and_then(|hex| u16::from_str_radix(hex, 16).ok());
+        high = (length == 6 && unit.is_some_and(|u| (0xd800..0xdc00).contains(&u)) && high.is_none()).then_some(index);
+        index += length;
+    }
+    high.map_or(0, |at| bytes.len() - at)
 }
 
 const TOOL_SCHEMA_INVALID: &str = "The tool schema is invalid or exceeds its size, depth, reference, or work limit.";
@@ -108,14 +280,14 @@ pub fn validate_tools(value: &Value) -> Result<Vec<Value>, ApiError> {
             return Err(ApiError::param("Tool function names must be unique.", "tools"));
         }
         names.push(name);
-        if function.get("description").is_some_and(|d| !matches!(d, Value::Str(_))) {
+        if function.get("description").is_some_and(|d| !matches!(d, Value::Str(_) | Value::Null)) {
             return Err(ApiError::param("A tool description must be text.", "tools"));
         }
         if function.get("strict").is_some_and(|d| !matches!(d, Value::Bool(_) | Value::Null)) {
             return Err(ApiError::param("A tool strict flag must be true or false.", "tools"));
         }
         let default_params;
-        let parameters = match function.get("parameters") {
+        let parameters = match function.get("parameters").filter(|p| !p.is_null()) {
             Some(p) => p,
             None => {
                 default_params = default_parameters();
@@ -179,8 +351,8 @@ fn checked_tool(function: &Dict, parameters: &Value, budget: &mut WorkBudget) ->
     let mut f = Dict::with_capacity(function.len() + 1);
     let mut had_params = false;
     for (k, v) in function {
-        // A null strict flag has the same prompt and grammar as an omitted flag.
-        if k == "strict" && v.is_null() {
+        // A null strict flag has the same prompt and grammar as an omitted flag. The same applies to a description.
+        if (k == "strict" || k == "description") && v.is_null() {
             continue;
         }
         if k == "parameters" {
@@ -225,6 +397,38 @@ mod tests {
                 prop_assert_eq!(&dumps(&json_arguments(&input, "tools").unwrap()), &encoded);
                 prop_assert_eq!(&dumps(&history_arguments(&input, "messages").unwrap()), &encoded);
             }
+        }
+
+        #[test]
+        fn history_closes_every_prefix_of_an_object(
+            keys in prop::collection::btree_set("[a-z雪\"\\\\]{0,4}", 1..4), text in "[a-z雪🚀\"\\\\\n]{0,8}",
+            n in prop_oneof![any::<f64>().prop_filter("finite", |n| n.is_finite()), (-20i32..20).prop_map(f64::from)],
+            ascii in any::<bool>(), compact in any::<bool>(),
+        ) {
+            let leaf = |i: usize| match i % 4 {
+                0 => Value::str(&text),
+                1 => Value::Float(n),
+                2 => Value::List(vec![Value::Bool(true), Value::Null, Value::Dict(dict! {"k" => text.as_str(), "z" => false})]),
+                _ => Value::Dict(dict! {"deep" => vec![Value::str(&text), Value::List(vec![])]}),
+            };
+            let object = Value::Dict(keys.iter().enumerate().map(|(i, key)| (key.clone(), leaf(i + text.len()))).collect());
+            let mut full = if compact { pyjson::dumps_compact(&object).unwrap() } else { dumps(&object) };
+            if ascii {
+                full = pyjson::dumps_with(&object, &pyjson::DumpOptions::python(true)).unwrap();
+            }
+            let mut previous = 0;
+            for (cut, _) in full.char_indices().skip(1) {
+                let spaced = history_arguments(&Value::Str(format!(" \n{}", &full[..cut])), "messages");
+                prop_assert_eq!(spaced.map(|v| dumps(&v)).ok(), history_arguments(&Value::str(&full[..cut]), "messages").map(|v| dumps(&v)).ok());
+                let closed = history_arguments(&Value::str(&full[..cut]), "messages")
+                    .map_err(|e| TestCaseError::fail(format!("{} {:?}", e.message, &full[..cut])))?;
+                // The names keep their order. Only the last one can go again: "0" has a value, and "0." has none.
+                let names: Vec<_> = closed.as_dict().unwrap().keys().cloned().collect();
+                prop_assert!(object.as_dict().unwrap().keys().zip(&names).all(|(a, b)| a == b));
+                prop_assert!(names.len() + 1 >= previous);
+                previous = previous.max(names.len());
+            }
+            prop_assert_eq!(dumps(&history_arguments(&Value::str(&full), "messages").unwrap()), dumps(&object));
         }
 
         #[test]
@@ -280,7 +484,15 @@ mod tests {
                 prop_assert_eq!(dumps(&history_arguments(&prefix, "messages").unwrap()), full.as_str());
             }
             let key = dumps(&Value::str(key));
-            for bad in [format!("{{{key}:1,{key}:2"), format!(r#"{{{key}:"\"#), format!("{{{key}:NaN")] {
+            for bad in [format!(r#"{{{key}:"x\uZZ"#), format!("{{{key}:1oops-"), format!(r#"{{{key}:1,{key} "x"#),
+                format!("{{{key}:tru3"), format!("{{{key}:01"), format!("{{{key}:-e"), format!("{{{key}:1,,"),
+                format!("{{{key}:[1 2"), format!("{{{key}:[,"), format!("{{,{key}"), format!("{{{key}:1,}}"),
+                format!("{{{key}:{{1"), format!("{{{key}::1"), format!("{{{key}:.5"), format!("{{{key}:1.e")] {
+                let error = history_arguments(&Value::str(&bad), "messages").map(|v| dumps(&v));
+                prop_assert_eq!(error.map_err(|e| e.status), Err(400), "{}", bad);
+            }
+            for bad in [format!("{{{key}:1,{key}:2"), format!("{{{key}:1,{key}:"), format!(r#"{{{key}:"\x"#),
+                format!("{{{key}:NaN"), format!("{{{key}:1]"), format!("{{{key}:1}}}}"), format!("{{{key} 1")] {
                 let error = history_arguments(&Value::str(bad), "messages").unwrap_err();
                 prop_assert_eq!((error.status, error.param.as_deref()), (400, Some("messages")));
             }
@@ -536,7 +748,9 @@ mod tests {
             "Tool arguments must contain valid JSON without duplicate fields."
         );
         assert_eq!(bad(&Value::str("[1]")), "Tool arguments must be a JSON object.");
-        assert_eq!(bad(&Value::str(r#"{"a":"#)), "Tool arguments must contain valid JSON without duplicate fields.");
+        assert_eq!(ok(r#"{"a":"#), "{}");
+        assert_eq!(dumps(&history_arguments(&Value::Null, "messages").unwrap()), "{}");
+        assert_eq!(bad(&Value::str(r#"{"a":1,"a":"#)), "Tool arguments must contain valid JSON without duplicate fields.");
         assert_eq!(bad(&Value::Int(1)), "Tool arguments must be a JSON object.");
         assert_eq!(bad(&Value::str(r#"{"a":"\ud800"}"#)), "Text must contain valid Unicode.");
         let deep = format!(r#"{{"a":{}{}}}"#, "[".repeat(1000), "]".repeat(1000));

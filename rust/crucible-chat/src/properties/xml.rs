@@ -210,13 +210,14 @@ fn glm_strict_nullable_untyped_and_typed_parameters_close_open_call() {
         ("flag", "{unclosed"),
     ] {
         let input = format!("<tool_call>f<arg_key>{key}</arg_key><arg_value>{bad}</arg_value></tool_call>");
-        for streaming in [false, true] {
-            let mut out =
-                crate::tools::output::ToolOutput::new(Flavor::Glm5Next, req.clone(), streaming, false).unwrap();
+        for (streaming, constraint) in [(false, false), (false, true), (true, false), (true, true)] {
+            let req = crate::tools::output::ToolRequest { constraint, ..req.clone() };
+            let mut out = crate::tools::output::ToolOutput::new(Flavor::Glm5Next, req, streaming, false).unwrap();
             let _ = out.feed(&input).unwrap();
             assert!(!out.open_call().unwrap(), "streaming={streaming} {key} {bad:?} must not stall open_call()");
             let (_, _, reason) = out.finish("stop").unwrap();
-            assert_eq!(reason, if streaming { "length" } else { "stop" });
+            // Only a stream with a grammar sends the name before the call ends.
+            assert_eq!(reason, if streaming && constraint { "length" } else { "stop" });
             assert!(out.invalid.is_some(), "streaming={streaming} {key} {bad:?} must fail strict validation");
         }
     }
@@ -383,10 +384,12 @@ fn qwen_call(arg: &str) -> String {
 
 proptest! {
     #[test]
-    fn strict_json_and_parallel_calls(s in text(), cuts in cuts(), truncated in any::<bool>()) {
+    fn strict_json_and_parallel_calls(
+        s in text(), cuts in cuts(), truncated in any::<bool>(), constraint in any::<bool>(),
+    ) {
         let arg = json!({"k":[s,"</tool_call><tool_call>","</parameter>","</arg_value></tool_call>"]});
         let raw = arg.to_string();
-        let req = output::request(true);
+        let req = crate::tools::output::ToolRequest { constraint, ..output::request(true) };
         for (flavor, first, empty) in [
             (Flavor::Glm5Next, glm_call(&raw), "<tool_call>f</tool_call>"),
             (Flavor::Qwen4, qwen_call(&raw), "<tool_call>\n<function=f>\n</function>\n</tool_call>"),
@@ -398,9 +401,14 @@ proptest! {
             let batch = output::batch(flavor, &req, &input);
             let whole = output::parse(flavor, &req, &[&input]);
             prop_assert_eq!((&batch.content, &batch.calls), (&whole.content, &whole.calls));
-            if truncated {
+            if truncated && constraint {
                 prop_assert_eq!(&whole.content, &input);
                 prop_assert!(whole.invalid.is_some() && whole.calls.is_empty());
+            } else if truncated {
+                // A strict call needs all its end tags. The complete call before it stands.
+                prop_assert_eq!(whole.invalid.as_deref(), Some("incomplete_call"));
+                prop_assert_eq!(&whole.content, &format!("雪{}", &empty[..empty.len() - 1]));
+                prop_assert_eq!(&whole.calls, &vec![("f".into(), json!({"x":arg}))]);
             } else {
                 prop_assert_eq!(whole.content.as_str(), "雪");
                 prop_assert_eq!(whole.reason.as_str(), "tool_calls");

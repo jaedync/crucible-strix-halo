@@ -2,6 +2,7 @@
 //! frame (tool_frame.py, tool_invoke.py), the output parser and its stream (tool_output.py, tool_stream.py) and the
 //! Qwen4 variants and detector (qwen4_format.py), and the Hy4-flash output side (hy4_format.py, hy4_frame.py,
 //! hy4_stream.py).
+pub(crate) mod fences;
 pub mod frame;
 pub mod hy4;
 pub mod hy4_frame;

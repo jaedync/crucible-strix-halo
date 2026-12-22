@@ -393,7 +393,8 @@ For models with a thinking end tag, the server separates the output at that tag:
   Differences from Halogen (`serve_api.py` `call_in_block`), kept by decision: the reply makes all the calls of the
   reasoning, not only the last one. From the first call on, the reasoning must be calls only: call, prose, call, end
   of turn makes no call, and the guard keeps the token as before. The `<invoke>` form counts. A forced `tool_choice`
-  gets the policy check, and `tool_call_from_reasoning` is a count, not `true`.
+  gets the policy check, and `tool_call_from_reasoning` is a count, not `true`. In a request with a call grammar, only
+  complete calls of advertised functions in the checkpoint form or the `<invoke>` form count.
 
 By default, thinking can use the full token limit. To reserve tokens for the answer:
 
@@ -729,20 +730,63 @@ These fields are not available on `/v1/completions`.
 The server uses the checkpoint template and its typed XML format.
 It returns OpenAI `tool_calls` with JSON argument strings and generated call IDs.
 Its finish reason is `tool_calls` when the response contains calls.
-Streaming sends each call in indexed `delta.tool_calls` entries while the model writes it.
-The id, type and name go out when the function tag closes and the name passes `tool_choice` and `parallel_tool_calls`.
-A parameter whose schema is only `"type": "string"` streams as JSON-escaped argument text.
-Other parameters go out when they close and pass validation.
-The closing `}` goes out when the whole call passes validation.
-For a valid call, the joined argument text is byte-equal to the non-streamed `arguments`.
-Use `--stream-tool-calls off` to send each call whole when the output ends.
-The server also reads a call in the Anthropic form (`<invoke name="read">`, then `<parameter name="path">a.py</parameter>`
+The way that a call streams depends on the call grammar. On an engine with structured output, these arm the grammar:
+a tool with `strict: true`, `tool_choice` `required` or a named function, and `response_format` with tools.
+
+- Without a grammar (Checkpoint, Qwen 4, GLM-5.3 Flash and DeepSeek-V4.1 formats), each call goes out whole. One
+  `delta.tool_calls` entry holds the id, name and full arguments. It goes out when the call closes and passes its checks,
+  so a client never gets a part of a call. While the model writes a long argument, the stream sends keepalives.
+  With `parallel_tool_calls: false`, the calls go out when the output ends, because a later call can still break that
+  policy.
+- With a grammar, and for Hy4, the call streams in indexed entries while the model writes it. The id, type and name go
+  out when the function tag closes and the name passes `tool_choice` and `parallel_tool_calls`. A parameter whose
+  schema is only `"type": "string"` streams as JSON-escaped argument text. Other parameters go out when they close and
+  pass validation. The closing `}` goes out when the whole call passes validation.
+
+The joined argument text of a valid call is byte-equal to the non-streamed `arguments`.
+Use `--stream-tool-calls off` to send all calls when the output ends.
+
+Without a grammar, the server also reads these call forms, which other models and quantized checkpoints write:
+
+- JSON in the call tags: `<tool_call>{"name":"read","arguments":{"path":"a.py"}}</tool_call>`. `arguments` (or
+  `parameters`) can be an object, a string that holds an object, `null`, `""` or absent (`{}`). An array of calls,
+  more than one object in the tags, and extra commas between them are accepted. A tool with `strict: true` needs the
+  checkpoint form. An unknown field next to `function` or `name` makes the call malformed.
+- Prose before, between and after calls. The prose is `content` and the calls stay valid. White space between calls is
+  dropped.
+- A call that lacks only its end tags (`</function>`, `</tool_call>`, or the DSML end tags) when the model ends its
+  turn. The call must match its schema, and its tool must not be strict. A call that lacks only `</tool_call>` also
+  ends where the next call starts: at `<tool_call>` with a function tag, a JSON object or a GLM name and argument after
+  it. A `<tool_call>` with other text after it is a mention. A call that `max_tokens` or a `stop` string cuts before
+  that point, or that ends inside a parameter, stays an `incomplete_call`.
+- White space or line ends around the name in `<function=NAME>` and `<parameter=NAME>`, for example a line end before
+  the `>`. The name itself must be on one line. An advertised name that has these spaces stays as it is.
+- A DSML parameter tag without its `string` attribute (`<｜DSML｜ parameter name="limit">5`), or with a colon in place
+  of the attribute and the `>` (`<｜DSML｜ parameter name="limit": 5`). The schema then gives the type of the value: a
+  declared string is text, and other values are JSON if they parse. A JSON string after a colon gives its content. If that
+  string has a broken Unicode escape (such as `"\ud800"`), the call is malformed.
+- A DeepSeek DSML block that the model spells with ordinary tokens. It is a call only when it starts a line outside a
+  Markdown code block, ends the turn, and holds valid calls with the exact names of advertised functions that are not
+  strict. The same rule applies at the end of reasoning that has no `</think>`. DSML text in prose, in closed
+  reasoning or in the value of a DSML parameter stays text.
+
+A parameter value without its end tag must not take the end tag of the next call. A value that contains the start of
+another call up to its first parameter (for example `<function=read><parameter=path>`), a line that starts with the tag
+of an advertised parameter, a damaged end tag before such a tag, or the tag of an advertised parameter that the call
+does not give, makes the call an `incomplete_call`. Other single tags in a value are data, and so are all tags in a JSON
+value. In a GLM value, only the GLM argument tags count, so a quoted `<function=...>` call is data. A tool with
+`strict: true` needs the template spelling of all tags.
+
+The first malformed call ends the calls. The valid calls before it stand. Its text and all later text are `content`, and
+the usage has `tool_call_fallback: true`.
+For Checkpoint models, the server also reads a call in the Anthropic form (`<invoke name="read">`, then `<parameter name="path">a.py</parameter>`
 tags, then `</invoke>`), as some agent clients and models write it (contributed by dineshr93).
-It gets the same checks as a checkpoint call and goes out whole when the output ends, in both stream modes.
+It gets the same checks as a checkpoint call and goes out whole.
 Prose that names the tag (the start tag and then text that is not a parameter tag) stays content.
+For Qwen 4, `<invoke>` text is content.
 With no grammar armed, prose that names `<tool_call>` also stays content: a `<tool_call>` whose next text that is not
 white space cannot start `<function=` opens no call, and the search for the call goes on after it.
-A start tag at the end of the output, a cut `<function=` tag and the JSON form (`{` next) stay a malformed call.
+A start tag at the end of the output, a cut `<function=` tag and broken JSON (after `{`) are a malformed call.
 A block that leaves the form after its first parameter tag is a malformed call (`parameter_tag`).
 `<invoke>` text inside a `<tool_call>` argument stays argument text. In auto mode the strict call grammar takes the
 text before the first `<tool_call>` as free text. So a fault in that text (or a policy fault that counts a call from it)
@@ -756,7 +800,10 @@ stderr then has one `crucible_tool_pass` line with the call count and the reason
 Model output that is not a well-formed call comes back as content, with `tool_call_fallback: true` and a fixed reason
 code in `usage.tool_call_invalid` (for example `incomplete_call`, `parameter_tag`, `unexpected_text`,
 `duplicate_parameter`, `tool_choice`, `parallel_calls`).
-If deltas of a call already went out, the stream ends with `finish_reason` `length`, not `stop`.
+Without a grammar, the finish reason is then `tool_calls` if valid calls came before it, else `stop`. It is `length` if
+`max_tokens` cut the malformed call.
+With a grammar, and for Hy4, deltas of the malformed call can already be out. The stream then ends with `finish_reason`
+`length`, not `stop`.
 Clients such as Pi then do not run the partial call. Pi sends the model an error result and asks it to issue the call again.
 
 Mistral 5 Nano (NemoChonk) and Inkling write native JSON calls. The server checks the complete group and sends it whole.
@@ -792,6 +839,11 @@ Before the guard keeps a token in the reasoning, it checks for complete calls th
 The client must execute each function and send one tool result for each call ID.
 Include the assistant message and its `tool_calls` before these results.
 Use `{"role":"tool","tool_call_id":"call_...","content":"42"}` for a result.
+A tool message with `null`, absent or `[]` content is an empty result. A list can hold `text`, `input_text` and
+`output_text` parts.
+The `arguments` of a call in the history can be an object, `null`, `""` or JSON text. The server closes JSON text that a
+token limit cut, at any depth, and drops the last member if it has no value yet. For example, `{"path":"a","n":`
+becomes `{"path":"a"}`. Duplicate keys, `NaN` and other broken JSON return HTTP 400.
 Send all pending results before the next normal turn.
 The server never executes a function.
 

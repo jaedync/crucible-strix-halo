@@ -108,8 +108,13 @@ struct Run {
 }
 
 fn run_output(flavor: Flavor, stream: bool, pieces: &[String]) -> Run {
+    run_armed(flavor, stream, false, pieces)
+}
+
+/// constraint: a call grammar is armed, so the calls stream as the model writes them.
+fn run_armed(flavor: Flavor, stream: bool, constraint: bool, pieces: &[String]) -> Run {
     let request =
-        ToolRequest { tools: tools(), tool_choice: Value::str("auto"), parallel_tool_calls: true, constraint: false };
+        ToolRequest { tools: tools(), tool_choice: Value::str("auto"), parallel_tool_calls: true, constraint };
     let mut out = ToolOutput::new(flavor, request, stream, false).unwrap();
     let mut content = String::new();
     let mut deltas = Vec::new();
@@ -172,9 +177,11 @@ fn check_call_boundaries(flavor: Flavor) {
     assert_eq!(expected[1], "{}");
     for (split, _) in text.char_indices() {
         let pieces = [text[..split].to_string(), text[split..].to_string()];
-        let run = run_output(flavor, true, &pieces);
-        assert_eq!(run.message, complete.message, "{flavor:?} at {split}");
-        assert_eq!(run.arguments, expected, "{flavor:?} at {split}");
+        for armed in [false, true] {
+            let run = run_armed(flavor, true, armed, &pieces);
+            assert_eq!(run.message, complete.message, "{flavor:?} at {split}");
+            assert_eq!(run.arguments, expected, "{flavor:?} at {split}");
+        }
     }
 }
 
@@ -203,9 +210,11 @@ fn deepseekv41_calls_allow_a_literal_end_tag_in_a_string() {
     assert_eq!(expected[1], "{}");
     for (split, _) in text.char_indices() {
         let pieces = [text[..split].to_string(), text[split..].to_string()];
-        let run = run_output(Flavor::DeepseekV41, true, &pieces);
-        assert_eq!(run.message, complete.message, "DeepseekV41 at {split}");
-        assert_eq!(run.arguments, expected, "DeepseekV41 at {split}");
+        for armed in [false, true] {
+            let run = run_armed(Flavor::DeepseekV41, true, armed, &pieces);
+            assert_eq!(run.message, complete.message, "DeepseekV41 at {split}");
+            assert_eq!(run.arguments, expected, "DeepseekV41 at {split}");
+        }
     }
 }
 
@@ -232,12 +241,81 @@ fn a_cut_parameter_cannot_consume_the_next_call() {
             _ => "<tool_call><function=read><parameter=path>cut</tool_call>",
         };
         let pieces = [truncated.to_string(), two_calls(flavor, "later")];
-        for stream in [false, true] {
-            let run = run_output(flavor, stream, &pieces);
+        for (stream, armed) in [(false, false), (false, true), (true, false), (true, true)] {
+            let run = run_armed(flavor, stream, armed, &pieces);
             assert!(run.invalid.is_some());
             assert!(final_arguments(&run.message).is_empty());
             assert_ne!(run.reason, "tool_calls");
         }
+    }
+}
+
+/// A match of the standalone parser ends at the first end tags of its own call.
+#[test]
+fn qwen4_tool_parser_keeps_each_call_in_its_own_block() {
+    let tools = tools();
+    let next = "<tool_call>\n<function=read>\n<parameter=path>\nc.py\n</parameter>\n</function>\n</tool_call>";
+    for (first, want) in [
+        ("<tool_call>\n<function=read>\n</function>\n</tool_call>", vec!["{}", r#"{"path": "c.py"}"#]),
+        (
+            "<tool_call>\n<function=read>\n<parameter=path>\na\n</parameter></function></tool_call>",
+            vec![r#"{"path": "a"}"#, r#"{"path": "c.py"}"#],
+        ),
+        // A value on its own lines keeps an end tag inside a line. A value that lacks the line end still ends its call.
+        (
+            "<tool_call>\n<function=read>\n<parameter=path>\n'</parameter></function></tool_call>'\n</parameter>\n</function>\n</tool_call>",
+            vec![r#"{"path": "'</parameter></function></tool_call>'"}"#, r#"{"path": "c.py"}"#],
+        ),
+        ("<tool_call><function=read><parameter=path>\na</parameter></function></tool_call>", vec![r#"{"path": "\na"}"#, r#"{"path": "c.py"}"#]),
+        ("<tool_call>\n<function=read>\n", vec![r#"{"path": "c.py"}"#]),
+    ] {
+        let text = format!("{first}\n{next}");
+        let whole = Qwen4ToolParser::detect_and_parse(&text, &tools).unwrap();
+        assert_eq!(whole.calls.iter().map(|c| c.parameters.as_str()).collect::<Vec<_>>(), want, "{first}");
+        for (cut, _) in text.char_indices() {
+            let mut parser = Qwen4ToolParser::new();
+            let mut calls = parser.parse_streaming_increment(&text[..cut], &tools).unwrap().calls;
+            calls.extend(parser.parse_streaming_increment(&text[cut..], &tools).unwrap().calls);
+            assert_eq!(calls, whole.calls, "{first} at {cut}");
+        }
+    }
+}
+
+/// A call in the value of an argument is data. The standalone parser never returns it in place of the outer call.
+#[test]
+fn qwen4_tool_parser_never_returns_a_call_from_a_value() {
+    let tools = tools();
+    let next = "<tool_call>\n<function=read>\n<parameter=path>\nc.py\n</parameter>\n</function>\n</tool_call>";
+    let parse = |text: &str| {
+        let whole = Qwen4ToolParser::detect_and_parse(text, &tools).unwrap().calls;
+        for (cut, _) in text.char_indices() {
+            let mut parser = Qwen4ToolParser::new();
+            let mut calls = parser.parse_streaming_increment(&text[..cut], &tools).unwrap().calls;
+            calls.extend(parser.parse_streaming_increment(&text[cut..], &tools).unwrap().calls);
+            calls.extend(parser.finish(&tools).unwrap().calls);
+            assert_eq!(calls, whole, "{text} at {cut}");
+        }
+        whole.into_iter().map(|call| (call.name, call.parameters)).collect::<Vec<_>>()
+    };
+    let read = |value: &str| ("read".to_string(), pyjson::dumps(&pyjson::loads(&format!(r#"{{"path":{}}}"#, pyjson::dumps(&Value::str(value)))).unwrap()));
+    for value in [
+        "Write <tool_call><function=ping> as text",
+        "Write <tool_call>\n<function=ping> as text",
+        "Write <tool_call><function=ping></function></tool_call> as text",
+        r#"'{"example":"<tool_call><function=ping>"}'"#,
+    ] {
+        for (open, close) in [("\n", "\n"), ("", "")] {
+            let call = format!("<tool_call>\n<function=read>\n<parameter=path>{open}{value}{close}</parameter>\n</function>\n</tool_call>");
+            assert_eq!(parse(&call), [read(value)], "{value}");
+            assert_eq!(parse(&format!("{call}\n{next}")), [read(value), read("c.py")], "{value}");
+        }
+    }
+    // A cut value runs into the next call. The boundary is not sure, so neither call comes out.
+    for cut in ["", "\n</function>\n</tool_call>"] {
+        let cut = format!("<tool_call>\n<function=read>\n<parameter=path>\nold.py{cut}\n");
+        assert_eq!(parse(&format!("{cut}{next}")), []);
+        assert_eq!(parse(&format!("{cut}{next}\n{next}")), [read("c.py")]);
+        assert_eq!(parse(&format!("{cut}<tool_call>\n<function=ping>\n</function>\n</tool_call>")), []);
     }
 }
 
@@ -248,9 +326,9 @@ proptest! {
     fn tool_output_ignores_the_split(text in model_text(), cuts in prop::collection::vec(0.0f64..1.0, 0..12)) {
         let pieces = split(&text, &cuts);
         for flavor in [Flavor::Checkpoint, Flavor::Qwen4, Flavor::Glm5Next, Flavor::DeepseekV41] {
-            for stream in [false, true] {
-                let one = run_output(flavor, stream, std::slice::from_ref(&text));
-                let many = run_output(flavor, stream, &pieces);
+            for (stream, armed) in [(false, false), (false, true), (true, false), (true, true)] {
+                let one = run_armed(flavor, stream, armed, std::slice::from_ref(&text));
+                let many = run_armed(flavor, stream, armed, &pieces);
                 prop_assert_eq!(&one.message, &many.message, "{:?} stream {} pieces {:?}", flavor, stream, pieces);
                 prop_assert_eq!(&one.reason, &many.reason);
                 prop_assert_eq!(&one.invalid, &many.invalid);

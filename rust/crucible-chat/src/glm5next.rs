@@ -66,7 +66,7 @@ const THINK_DELIMS: [&str; 4] = [THINK_END, ENDOFTEXT_TOKEN, USER_TOKEN, OBSERVA
 const CONTENT_DELIMS: [&str; 5] = [TOOL_CALL_START, THINK_START, ENDOFTEXT_TOKEN, USER_TOKEN, OBSERVATION_TOKEN];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum JsonScan {
+pub(crate) enum JsonScan {
     At(usize),
     /// Reached end of input inside a JSON string with no pending escape sequence.
     OpenInString,
@@ -100,7 +100,7 @@ fn lstrip_pos(text: &str, pos: usize) -> usize {
 /// Strict RFC 8259 structural scan for an object, array, or string starting at `text[pos]`.
 /// Rejecting invalid escapes, control bytes inside strings, mismatched delimiters, and non-JSON
 /// bytes outside strings prevents unclosed raw values from scanning linearly across later arguments.
-fn json_end_strict(text: &str, pos: usize) -> JsonScan {
+pub(crate) fn json_end_strict(text: &str, pos: usize) -> JsonScan {
     let bytes = text.as_bytes();
     let mut stack: Vec<u8> = Vec::new();
     let mut string = false;
