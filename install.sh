@@ -651,7 +651,9 @@ plan_model() {
     else
       MODEL=$a
     fi
-    [ "$(model_field "$a" 4)" != - ] && [ "$none" = 0 ] || check_flash_options "$a"
+    if [ "$none" = 1 ] || [ "$(model_field "$a" 4)" = - ]; then
+      check_flash_options "$a"
+    fi
   fi
   check_state_dir_yarn
   for a in "${PASS[@]}"; do
