@@ -892,6 +892,121 @@ static void AssertSameBits(const std::vector<float>& a, const std::vector<float>
   throw std::runtime_error("graph replay parity");
 }
 
+// The packed state must hold the high halves of the FP32 state, whose low halves are zero.
+static void AssertPackedState(const Inkling2DeviceState& full, const Inkling2DeviceState& packed) {
+  assert(full.kv_format == KvFormat::kF32 && packed.kv_format == KvFormat::kBf16);
+  assert(full.pos == packed.pos && full.kv_pool_bytes == 2 * packed.kv_pool_bytes);
+  const auto a = DeviceBytes(full.kv_arena.base, full.kv_pool_bytes);
+  const auto b = DeviceBytes(packed.kv_arena.base, packed.kv_pool_bytes);
+  for (size_t i = 0; i < b.size(); i += 2) {
+    assert(a[2 * i] == 0 && a[2 * i + 1] == 0);
+    assert(a[2 * i + 2] == b[i] && a[2 * i + 3] == b[i + 1]);
+  }
+  assert(full.conv_pool_bytes == packed.conv_pool_bytes);
+  assert(DeviceBytes(full.conv_arena.base, full.conv_pool_bytes) ==
+         DeviceBytes(packed.conv_arena.base, packed.conv_pool_bytes));
+}
+
+// Packed BF16 rows against FP32 rows in one model: chunks, AR, verification with partial commits, slot batches and
+// rollback. The state comparison after each step finds a stale ring row that the logits do not reach yet.
+static void TestPackedKvParity() {
+  const auto g = kInkling2Tiny;
+  const auto dw = UploadInkling2DenseWeights(MakeSyntheticWeights(g, 551));
+  hipStream_t stream = nullptr;
+  HIP_OK(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking));
+  std::mt19937 rng(20261222u);
+  auto random_tokens = [&](int n) {
+    std::vector<int> t(static_cast<size_t>(n));
+    for (int& x : t) x = 3 + int(rng() % unsigned(g.vocab - 3));
+    return t;
+  };
+  Inkling2DeviceWorkspace ws(g, 24);
+  Inkling2ForwardGraphs graphs(dw);  // One cache for both formats: the key must keep them apart.
+  Inkling2VerifyStaging stage_f(g, 8), stage_p(g, 8, KvFormat::kBf16);
+  Inkling2DeviceState full(g, 96), packed(g, 96, KvFormat::kBf16);
+
+  // Fail closed before a launch: unrounded values, a staging buffer of the other format, a typed read of the other one.
+  AssertThrows<std::invalid_argument>([&] { (void)ForwardTokensGpu(dw, {1}, packed, ws, false); });
+  AssertThrows<std::invalid_argument>([&] {
+    (void)ForwardTokensGpu(dw, {1, 2}, packed, ws, true, nullptr, nullptr, ForwardLogitsMode::kAllRows, 0, nullptr,
+                           &stage_f);
+  });
+  AssertThrows<std::invalid_argument>([&] {
+    (void)graphs.Forward(dw, {1, 2}, packed, ws, true, stream, ForwardLogitsMode::kAllRows, nullptr, &stage_f);
+  });
+  AssertThrows<std::logic_error>([&] { (void)packed.kv[0].K<float>(); });
+  AssertThrows<std::logic_error>([&] { (void)full.kv[0].K<uint16_t>(); });
+  assert(packed.pos == 0);
+
+  int step = 0;
+  for (int n : {17, 1, 1, 5, 1, 9, 1, 1}) {
+    const auto toks = random_tokens(n);
+    AssertSameBits(graphs.Forward(dw, toks, full, ws, true, stream), graphs.Forward(dw, toks, packed, ws, true, stream),
+                   "packed chunk", step++);
+    HIP_OK(hipStreamSynchronize(stream));
+    AssertPackedState(full, packed);
+  }
+  for (int n : {2, 8, 3, 8, 5, 4}) {
+    const auto toks = random_tokens(n);
+    const int keep = 1 + int(rng() % unsigned(n));
+    const auto a = graphs.Forward(dw, toks, full, ws, true, stream, ForwardLogitsMode::kAllRows, nullptr, &stage_f);
+    const auto b = graphs.Forward(dw, toks, packed, ws, true, stream, ForwardLogitsMode::kAllRows, nullptr, &stage_p);
+    AssertSameBits(a, b, "packed verify", step++);
+    CommitVerifyPrefix(full, stage_f, keep, stream);
+    CommitVerifyPrefix(packed, stage_p, keep, stream);
+    HIP_OK(hipStreamSynchronize(stream));
+    AssertPackedState(full, packed);
+  }
+  {
+    Inkling2DeviceRollbackBuffer log(g, 8, KvFormat::kBf16);
+    log.Capture(packed, 8);
+    const auto toks = random_tokens(8);
+    const auto first = ForwardTokensGpu(dw, toks, packed, ws, true);
+    log.RestorePreVerify(packed);  // Full layers keep the 8 rows after pos, so compare the states after the replay.
+    AssertSameBits(first, ForwardTokensGpu(dw, toks, full, ws, true), "packed rollback", step++);
+    AssertSameBits(first, ForwardTokensGpu(dw, toks, packed, ws, true), "packed rollback replay", step++);
+    AssertPackedState(full, packed);
+  }
+
+  std::vector<std::unique_ptr<Inkling2DeviceState>> own;
+  std::vector<Inkling2DeviceState*> fs, ps;
+  std::vector<std::unique_ptr<Inkling2VerifyStaging>> stages;
+  std::vector<Inkling2VerifyStaging*> sf, sp;
+  for (int s = 0; s < 4; ++s) {
+    for (KvFormat f : {KvFormat::kF32, KvFormat::kBf16}) {
+      own.push_back(std::make_unique<Inkling2DeviceState>(g, 64 + s, f));
+      stages.push_back(std::make_unique<Inkling2VerifyStaging>(g, 4, f));
+      (f == KvFormat::kF32 ? fs : ps).push_back(own.back().get());
+      (f == KvFormat::kF32 ? sf : sp).push_back(stages.back().get());
+    }
+    const auto prompt = random_tokens(1 + 5 * s);
+    AssertSameBits(ForwardTokensGpu(dw, prompt, *fs.back(), ws, true), ForwardTokensGpu(dw, prompt, *ps.back(), ws, true),
+                   "packed slot prompt", s);
+  }
+  AssertThrows<std::invalid_argument>([&] { (void)ForwardSlotBatchGpu(dw, {1, 2}, {fs[0], ps[1]}, ws, true); });
+  for (int i = 0; i < 10; ++i) {
+    const auto toks = random_tokens(4);
+    AssertSameBits(graphs.ForwardSlots(dw, toks, fs, ws, true, stream, ForwardLogitsMode::kAllRows),
+                   graphs.ForwardSlots(dw, toks, ps, ws, true, stream, ForwardLogitsMode::kAllRows),
+                   "packed slots", i);
+  }
+  for (int i = 0; i < 6; ++i) {
+    const auto toks = random_tokens(16);
+    std::vector<uint8_t> logits[2];
+    for (int arm = 0; arm < 2; ++arm) {
+      ForwardVerifySlotBatchOnDevice(dw, toks, arm ? ps : fs, arm ? sp : sf, 4, ws, true, stream, {}, {});
+      HIP_OK(hipStreamSynchronize(stream));
+      logits[arm] = DeviceBytes(ws.logits, size_t(16) * g.unpadded_vocab * sizeof(float));
+      for (int s = 0; s < 4; ++s) CommitVerifyPrefix(arm ? *ps[s] : *fs[s], arm ? *sp[s] : *sf[s], 1 + (i + s) % 4, stream);
+    }
+    assert(logits[0] == logits[1]);
+    HIP_OK(hipStreamSynchronize(stream));
+    for (int s = 0; s < 4; ++s) AssertPackedState(*fs[s], *ps[s]);
+  }
+  HIP_OK(hipStreamDestroy(stream));
+  std::puts("PASS: packed BF16 KV matches FP32 KV bit for bit (chunk, AR, verify, rollback, slots, slot verify)");
+}
+
 // Replays captured target forwards for 1..8 token shapes (AR, multi-token
 // chunks, verification with partial commits) at advancing positions and
 // across SWA ring wraps. Each step must match the eager forward bit for bit,
@@ -1424,6 +1539,7 @@ static void TestInkling2Rank2AblationParity() {
 }
 
 int main() {
+  TestPackedKvParity();
   TestInkling2Rank2AblationParity();
   TestSlotBatchDecodeParity();
   TestAttentionPipeline();

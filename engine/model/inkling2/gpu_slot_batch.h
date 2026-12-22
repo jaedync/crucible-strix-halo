@@ -107,6 +107,9 @@ inline int ValidateSlotBatch(const Inkling2DeviceWeights& dw, const std::vector<
     }
     if (!(st->geom == g)) throw std::invalid_argument("inkling2: slot state geometry mismatch");
     if (st->route != slots.front()->route) throw std::invalid_argument("inkling2: mixed routes in slot batch");
+    if (st->kv_format != slots.front()->kv_format) {
+      throw std::invalid_argument("inkling2: mixed KV formats in slot batch");
+    }
     if (st->pos < 0 || st->pos >= st->max_ctx) throw std::out_of_range("inkling2: slot state is full");
     if (st->kv.size() != size_t(g.LogicalApps()) || st->conv.size() != size_t(g.LogicalApps())) {
       throw std::invalid_argument("inkling2: slot state has wrong cache slot count");
@@ -128,6 +131,7 @@ inline void EnqueueSlotBatch(const Inkling2DeviceWeights& dw, const std::vector<
   if (n < 1 || n > kMaxSlotBatch) {
     throw std::invalid_argument("inkling2: EnqueueSlotBatch expects 1..kMaxSlotBatch slots");
   }
+  for (const Inkling2DeviceState* st : slots) RequireKvFormat(*st, bf16_act_rounding);
   const auto g = dw.geom.WithRoute(slots.front()->route);
   if (capture.geom && (!capture.rows || capture.capacity < n || !ValidateDFlashAgainstTarget(*capture.geom, g))) {
     throw std::invalid_argument("inkling2: invalid DFlashTapBuffer for EnqueueSlotBatch");
@@ -240,79 +244,85 @@ inline void EnqueueSlotBatch(const Inkling2DeviceWeights& dw, const std::vector<
     // (bit-exact to B = 1 decode; per-slot fallback only when split-flash is active).
     static_assert(kInkling2MaxDecodeSlots <= kMaxSlotBatch);
     const int rel_ext = lw.is_full ? g.rel_extent : g.sliding_window;
-    SlotBatchPtrs8 conv_k_ptrs{}, conv_v_ptrs{}, kv_k_ptrs{}, kv_v_ptrs{}, conv_attn_ptrs{}, conv_mlp_ptrs{};
+    SlotBatchPtrs8 conv_k_ptrs{}, conv_v_ptrs{}, conv_attn_ptrs{}, conv_mlp_ptrs{};
     SlotBatchMeta8 slot_meta{};
     bool any_split = false;
     for (int b = 0; b < n; ++b) {
       Inkling2DeviceState& st = *slots[size_t(b)];
-      const DeviceKvSlot& kv_slot = st.kv[size_t(cache)];
+      const TargetKvSlot& kv_slot = st.kv[size_t(cache)];
       const DeviceConvSlot& conv_slot = st.conv[size_t(cache)];
       conv_k_ptrs.ptr[b] = conv_slot.k;
       conv_v_ptrs.ptr[b] = conv_slot.v;
-      kv_k_ptrs.ptr[b] = kv_slot.k;
-      kv_v_ptrs.ptr[b] = kv_slot.v;
       conv_attn_ptrs.ptr[b] = conv_slot.attn;
       conv_mlp_ptrs.ptr[b] = conv_slot.mlp;
       slot_meta.pos[b] = st.pos;
       slot_meta.kv_cap[b] = kv_slot.capacity;
       if (lw.is_full && !crucible::NumericsExact() && SplitCount(ws, 1, st.pos) > 0) any_split = true;
     }
-    InklingKvConvClipSlotsKernel<<<dim3(g.kv_heads, n), 256, 0, stream>>>(
-        ws.k_lin, ws.v_lin, ws.k_in, ws.v_in,
-        lw.k_sconv_w, lw.k_sconv_dyn, lw.v_sconv_w, lw.v_sconv_dyn,
-        conv_k_ptrs, conv_v_ptrs, kv_k_ptrs, kv_v_ptrs,
-        slot_meta, positions, n, g.kv_heads, g.head_dim, d, g.sconv_kernel,
-        lw.is_full, g.qk_l2_clip, g.rms_norm_eps, bf16_act_rounding);
-    if (!any_split) {
-      InklingQRelClipSlotsKernel<<<dim3(g.q_heads, n), 256, 0, stream>>>(
-          ws.q_lin, ws.rel_lin, ws.q_in,
-          lw.q_clip_s, lw.rel_clip_s, lw.rel_proj, lw.sink_proj,
-          slot_meta, positions, n, g.q_heads, g.head_dim, g.d_rel, rel_ext, d,
-          lw.is_full, g.qk_l2_clip, g.rel_l2_clip, g.log_scale_n_floor, g.log_scale_alpha, bf16_act_rounding,
-          ws.bias_table, ws.sinks);
-      if (g.head_dim == 128) {
-        InklingAttnGatedSlotsKernel<true><<<dim3(g.q_heads, n), 256, 0, stream>>>(
-            ws.q_lin, kv_k_ptrs, kv_v_ptrs, ws.bias_table, ws.sinks, ws.gate_lin,
-            slot_meta, positions, n, g.q_heads, g.kv_heads, g.head_dim, rel_ext,
-            g.sliding_window, lw.is_full, bf16_act_rounding, ws.attn_gated);
-      } else {
-        InklingAttnGatedSlotsKernel<false><<<dim3(g.q_heads, n), 256, 0, stream>>>(
-            ws.q_lin, kv_k_ptrs, kv_v_ptrs, ws.bias_table, ws.sinks, ws.gate_lin,
-            slot_meta, positions, n, g.q_heads, g.kv_heads, g.head_dim, rel_ext,
-            g.sliding_window, lw.is_full, bf16_act_rounding, ws.attn_gated);
-      }
-    } else {
+    auto attention = [&]<class Kv>() {
+      SlotPointers<Kv> kv_k_ptrs{}, kv_v_ptrs{};
       for (int b = 0; b < n; ++b) {
-        Inkling2DeviceState& st = *slots[size_t(b)];
-        const DeviceKvSlot& kv_slot = st.kv[size_t(cache)];
-        const size_t rb = size_t(b);
-        const int* device_pos = positions ? positions + rb : nullptr;
-        float* bias = ws.bias_table + rb * size_t(g.q_heads) * size_t(rel_ext);
-        float* sinks = ws.sinks + rb * size_t(g.q_heads);
-        const int splits = lw.is_full && !crucible::NumericsExact() ? SplitCount(ws, 1, st.pos) : 0;
-        float* split_rel = splits ? ws.bias_table : nullptr;
-        InklingQRelClipKernel<<<dim3(g.q_heads, 1), 256, 0, stream>>>(
-            ws.q_lin + rb * q_dim, ws.rel_lin + rb * r_dim, ws.q_in + rb * d,
-            lw.q_clip_s, lw.rel_clip_s, lw.rel_proj, lw.sink_proj,
-            1, st.pos, device_pos, g.q_heads, g.head_dim, g.d_rel, rel_ext, d,
-            lw.is_full, g.qk_l2_clip, g.rel_l2_clip, g.log_scale_n_floor, g.log_scale_alpha, bf16_act_rounding,
-            bias, sinks, split_rel);
-        if (splits) {
-          LaunchSplitFlash(ws.q_lin + rb * q_dim, kv_slot.k, kv_slot.v, split_rel, lw.rel_proj, sinks,
-                           ws.gate_lin + rb * q_dim, 1, st.pos, device_pos, g.q_heads, g.kv_heads, rel_ext,
-                           kv_slot.capacity, splits, bf16_act_rounding, ws.expert_gu, ws.attn_gated + rb * q_dim, stream);
-          continue;
-        }
-        auto attend = [&]<bool Mini>() {
-          InklingAttnGatedKernel<Mini><<<dim3(g.q_heads, 1), 256, 0, stream>>>(
-              ws.q_lin + rb * q_dim, kv_slot.k, kv_slot.v, nullptr, nullptr, bias, sinks, ws.gate_lin + rb * q_dim,
-              1, st.pos, device_pos, g.q_heads, g.kv_heads, g.head_dim, rel_ext,
-              g.sliding_window, kv_slot.capacity, lw.is_full, bf16_act_rounding, ws.attn_gated + rb * q_dim);
-        };
-        if (g.head_dim == 128) attend.template operator()<true>();
-        else attend.template operator()<false>();
+        kv_k_ptrs.ptr[b] = slots[size_t(b)]->kv[size_t(cache)].template K<Kv>();
+        kv_v_ptrs.ptr[b] = slots[size_t(b)]->kv[size_t(cache)].template V<Kv>();
       }
-    }
+      InklingKvConvClipSlotsKernel<Kv><<<dim3(g.kv_heads, n), 256, 0, stream>>>(
+          ws.k_lin, ws.v_lin, ws.k_in, ws.v_in,
+          lw.k_sconv_w, lw.k_sconv_dyn, lw.v_sconv_w, lw.v_sconv_dyn,
+          conv_k_ptrs, conv_v_ptrs, kv_k_ptrs, kv_v_ptrs,
+          slot_meta, positions, n, g.kv_heads, g.head_dim, d, g.sconv_kernel,
+          lw.is_full, g.qk_l2_clip, g.rms_norm_eps, bf16_act_rounding);
+      if (!any_split) {
+        InklingQRelClipSlotsKernel<<<dim3(g.q_heads, n), 256, 0, stream>>>(
+            ws.q_lin, ws.rel_lin, ws.q_in,
+            lw.q_clip_s, lw.rel_clip_s, lw.rel_proj, lw.sink_proj,
+            slot_meta, positions, n, g.q_heads, g.head_dim, g.d_rel, rel_ext, d,
+            lw.is_full, g.qk_l2_clip, g.rel_l2_clip, g.log_scale_n_floor, g.log_scale_alpha, bf16_act_rounding,
+            ws.bias_table, ws.sinks);
+        if (g.head_dim == 128) {
+          InklingAttnGatedSlotsKernel<true, Kv><<<dim3(g.q_heads, n), 256, 0, stream>>>(
+              ws.q_lin, kv_k_ptrs, kv_v_ptrs, ws.bias_table, ws.sinks, ws.gate_lin,
+              slot_meta, positions, n, g.q_heads, g.kv_heads, g.head_dim, rel_ext,
+              g.sliding_window, lw.is_full, bf16_act_rounding, ws.attn_gated);
+        } else {
+          InklingAttnGatedSlotsKernel<false, Kv><<<dim3(g.q_heads, n), 256, 0, stream>>>(
+              ws.q_lin, kv_k_ptrs, kv_v_ptrs, ws.bias_table, ws.sinks, ws.gate_lin,
+              slot_meta, positions, n, g.q_heads, g.kv_heads, g.head_dim, rel_ext,
+              g.sliding_window, lw.is_full, bf16_act_rounding, ws.attn_gated);
+        }
+      } else {
+        for (int b = 0; b < n; ++b) {
+          Inkling2DeviceState& st = *slots[size_t(b)];
+          const TargetKvSlot& kv_slot = st.kv[size_t(cache)];
+          const size_t rb = size_t(b);
+          const int* device_pos = positions ? positions + rb : nullptr;
+          float* bias = ws.bias_table + rb * size_t(g.q_heads) * size_t(rel_ext);
+          float* sinks = ws.sinks + rb * size_t(g.q_heads);
+          const int splits = lw.is_full && !crucible::NumericsExact() ? SplitCount(ws, 1, st.pos) : 0;
+          float* split_rel = splits ? ws.bias_table : nullptr;
+          InklingQRelClipKernel<<<dim3(g.q_heads, 1), 256, 0, stream>>>(
+              ws.q_lin + rb * q_dim, ws.rel_lin + rb * r_dim, ws.q_in + rb * d,
+              lw.q_clip_s, lw.rel_clip_s, lw.rel_proj, lw.sink_proj,
+              1, st.pos, device_pos, g.q_heads, g.head_dim, g.d_rel, rel_ext, d,
+              lw.is_full, g.qk_l2_clip, g.rel_l2_clip, g.log_scale_n_floor, g.log_scale_alpha, bf16_act_rounding,
+              bias, sinks, split_rel);
+          if (splits) {
+            LaunchSplitFlash(ws.q_lin + rb * q_dim, kv_k_ptrs.ptr[b], kv_v_ptrs.ptr[b], split_rel, lw.rel_proj, sinks,
+                             ws.gate_lin + rb * q_dim, 1, st.pos, device_pos, g.q_heads, g.kv_heads, rel_ext,
+                             kv_slot.capacity, splits, bf16_act_rounding, ws.expert_gu, ws.attn_gated + rb * q_dim, stream);
+            continue;
+          }
+          auto attend = [&]<bool Mini>() {
+            InklingAttnGatedKernel<Mini, Kv><<<dim3(g.q_heads, 1), 256, 0, stream>>>(
+                ws.q_lin + rb * q_dim, kv_k_ptrs.ptr[b], kv_v_ptrs.ptr[b], nullptr, nullptr, bias, sinks, ws.gate_lin + rb * q_dim,
+                1, st.pos, device_pos, g.q_heads, g.kv_heads, g.head_dim, rel_ext,
+                g.sliding_window, kv_slot.capacity, lw.is_full, bf16_act_rounding, ws.attn_gated + rb * q_dim);
+          };
+          if (g.head_dim == 128) attend.template operator()<true>();
+          else attend.template operator()<false>();
+        }
+      }
+    };
+    WithKvElement(slots.front()->kv_format, attention);
     HIP_OK(hipGetLastError());
 
     // o_proj (shared rows) + multi-slot post-attention short conv.
@@ -599,6 +609,9 @@ inline void ValidateVerifySlotBatch(
     }
     if (!(st->geom == g) || !(stg->geom == g)) throw std::invalid_argument("inkling2: verify slot geometry mismatch");
     if (st->route != slots.front()->route) throw std::invalid_argument("inkling2: mixed routes in verify batch");
+    if (st->kv_format != slots.front()->kv_format || stg->kv_format != st->kv_format) {
+      throw std::invalid_argument("inkling2: mixed KV formats in verify batch");
+    }
     if (st->pos < 0 || kv_rows > st->max_ctx - st->pos) {
       throw std::out_of_range("inkling2: verify slot batch exceeds slot max_ctx");
     }
@@ -622,6 +635,7 @@ inline void ForwardVerifySlotBatchOnDevice(
     Inkling2DeviceWorkspace& ws, bool bf16_act_rounding, hipStream_t stream,
     DFlashTapBuffer capture = {}, crucible::FamilyAblationPass abl = {}) {
   ValidateVerifySlotBatch(dw, tokens, slots, stagings, kv_rows, ws, capture);
+  RequireKvFormat(*slots.front(), bf16_act_rounding);
   const auto g = dw.geom.WithRoute(slots.front()->route);
   const int n_slots = int(slots.size());
   const int n = n_slots * kv_rows;
@@ -743,71 +757,74 @@ inline void ForwardVerifySlotBatchOnDevice(
 
     // Per-slot causal KV conv + staging + Q/Rel clip + attention across B * kv_rows.
     const int rel_ext = lw.is_full ? g.rel_extent : g.sliding_window;
-    SlotBatchPtrs8 conv_k_ptrs{}, conv_v_ptrs{}, kv_k_ptrs{}, kv_v_ptrs{};
-    SlotBatchPtrs8 kv_k_dsts{}, kv_v_dsts{}, stage_swa_k{}, stage_swa_v{};
+    SlotBatchPtrs8 conv_k_ptrs{}, conv_v_ptrs{};
     SlotBatchPtrs8 stage_conv_k{}, stage_conv_v{}, conv_attn_ptrs{}, stage_conv_attn{};
     SlotBatchPtrs8 conv_mlp_ptrs{}, stage_conv_mlp{};
     SlotBatchMeta8 slot_meta{};
     for (int b = 0; b < n_slots; ++b) {
       const Inkling2DeviceState& st = *slots[size_t(b)];
       const Inkling2VerifyStaging& stg = *stagings[size_t(b)];
-      const DeviceKvSlot& kv_slot = st.kv[size_t(cache)];
+      const TargetKvSlot& kv_slot = st.kv[size_t(cache)];
       const DeviceConvSlot& conv_slot = st.conv[size_t(cache)];
       conv_k_ptrs.ptr[b] = conv_slot.k;
       conv_v_ptrs.ptr[b] = conv_slot.v;
-      kv_k_ptrs.ptr[b] = kv_slot.k;
-      kv_v_ptrs.ptr[b] = kv_slot.v;
-      if (lw.is_full) {
-        kv_k_dsts.ptr[b] = kv_slot.k;
-        kv_v_dsts.ptr[b] = kv_slot.v;
-      } else {
-        stage_swa_k.ptr[b] = stg.Rows(st, kv_slot.k, true);
-        stage_swa_v.ptr[b] = stg.Rows(st, kv_slot.v, true);
-        kv_k_dsts.ptr[b] = stage_swa_k.ptr[b];
-        kv_v_dsts.ptr[b] = stage_swa_v.ptr[b];
-      }
       if (hist_len > 0) {
-        stage_conv_k.ptr[b] = stg.Rows(st, conv_slot.k, false);
-        stage_conv_v.ptr[b] = stg.Rows(st, conv_slot.v, false);
-        stage_conv_attn.ptr[b] = stg.Rows(st, conv_slot.attn, false);
-        stage_conv_mlp.ptr[b] = stg.Rows(st, conv_slot.mlp, false);
+        stage_conv_k.ptr[b] = stg.ConvRows(st, conv_slot.k);
+        stage_conv_v.ptr[b] = stg.ConvRows(st, conv_slot.v);
+        stage_conv_attn.ptr[b] = stg.ConvRows(st, conv_slot.attn);
+        stage_conv_mlp.ptr[b] = stg.ConvRows(st, conv_slot.mlp);
       }
       conv_attn_ptrs.ptr[b] = conv_slot.attn;
       conv_mlp_ptrs.ptr[b] = conv_slot.mlp;
       slot_meta.pos[b] = st.pos;
       slot_meta.kv_cap[b] = kv_slot.capacity;
     }
-    InklingKvConvClipVerifySlotsKernel<<<dim3(g.kv_heads, n), 256, 0, stream>>>(
-        ws.k_lin, ws.v_lin, ws.k_in, ws.v_in,
-        lw.k_sconv_w, lw.k_sconv_dyn, lw.v_sconv_w, lw.v_sconv_dyn,
-        conv_k_ptrs, conv_v_ptrs, kv_k_dsts, kv_v_dsts, stage_conv_k, stage_conv_v,
-        slot_meta, n_slots, kv_rows, g.kv_heads, g.head_dim, d, g.sconv_kernel,
-        lw.is_full, g.qk_l2_clip, g.rms_norm_eps, bf16_act_rounding);
-    InklingQRelClipVerifySlotsKernel<<<dim3(g.q_heads, n), 256, 0, stream>>>(
-        ws.q_lin, ws.rel_lin, ws.q_in,
-        lw.q_clip_s, lw.rel_clip_s, lw.rel_proj, lw.sink_proj,
-        slot_meta, n_slots, kv_rows, g.q_heads, g.head_dim, g.d_rel, rel_ext, d,
-        lw.is_full, g.qk_l2_clip, g.rel_l2_clip, g.log_scale_n_floor, g.log_scale_alpha, bf16_act_rounding,
-        ws.bias_table, ws.sinks);
-    if (!exact && g.head_dim == 128 && kv_rows <= 16) {
-      InklingAttnVerifySlotsWmmaKernel<<<dim3(g.q_heads, n_slots), 128, 0, stream>>>(
-          ws.q_lin, kv_k_ptrs, kv_v_ptrs, stage_swa_k, stage_swa_v,
-          ws.bias_table, ws.sinks, ws.gate_lin, slot_meta, n_slots, kv_rows,
-          g.q_heads, g.kv_heads, rel_ext, g.sliding_window,
-          lw.is_full, bf16_act_rounding, ws.attn_gated);
-    } else if (g.head_dim == 128) {
-      InklingAttnGatedVerifySlotsKernel<true><<<dim3(g.q_heads, n_slots * kv_rows), 256, 0, stream>>>(
-          ws.q_lin, kv_k_ptrs, kv_v_ptrs, stage_swa_k, stage_swa_v,
-          ws.bias_table, ws.sinks, ws.gate_lin, slot_meta, n_slots, kv_rows,
-          g.q_heads, g.kv_heads, g.head_dim, rel_ext, g.sliding_window,
-          lw.is_full, bf16_act_rounding, ws.attn_gated);
-    } else {
-      InklingAttnGatedVerifySlotsKernel<false><<<dim3(g.q_heads, n_slots * kv_rows), 256, 0, stream>>>(
-          ws.q_lin, kv_k_ptrs, kv_v_ptrs, stage_swa_k, stage_swa_v,
-          ws.bias_table, ws.sinks, ws.gate_lin, slot_meta, n_slots, kv_rows,
-          g.q_heads, g.kv_heads, g.head_dim, rel_ext, g.sliding_window,
-          lw.is_full, bf16_act_rounding, ws.attn_gated);
-    }
+    auto attention = [&]<class Kv>() {
+      SlotPointers<Kv> kv_k_ptrs{}, kv_v_ptrs{}, kv_k_dsts{}, kv_v_dsts{}, stage_swa_k{}, stage_swa_v{};
+      for (int b = 0; b < n_slots; ++b) {
+        const Inkling2DeviceState& st = *slots[size_t(b)];
+        kv_k_ptrs.ptr[b] = st.kv[size_t(cache)].template K<Kv>();
+        kv_v_ptrs.ptr[b] = st.kv[size_t(cache)].template V<Kv>();
+        if (!lw.is_full) {
+          stage_swa_k.ptr[b] = stagings[size_t(b)]->KvRows(st, kv_k_ptrs.ptr[b]);
+          stage_swa_v.ptr[b] = stagings[size_t(b)]->KvRows(st, kv_v_ptrs.ptr[b]);
+        }
+        kv_k_dsts.ptr[b] = lw.is_full ? kv_k_ptrs.ptr[b] : stage_swa_k.ptr[b];
+        kv_v_dsts.ptr[b] = lw.is_full ? kv_v_ptrs.ptr[b] : stage_swa_v.ptr[b];
+      }
+      InklingKvConvClipVerifySlotsKernel<Kv><<<dim3(g.kv_heads, n), 256, 0, stream>>>(
+          ws.k_lin, ws.v_lin, ws.k_in, ws.v_in,
+          lw.k_sconv_w, lw.k_sconv_dyn, lw.v_sconv_w, lw.v_sconv_dyn,
+          conv_k_ptrs, conv_v_ptrs, kv_k_dsts, kv_v_dsts, stage_conv_k, stage_conv_v,
+          slot_meta, n_slots, kv_rows, g.kv_heads, g.head_dim, d, g.sconv_kernel,
+          lw.is_full, g.qk_l2_clip, g.rms_norm_eps, bf16_act_rounding);
+      InklingQRelClipVerifySlotsKernel<<<dim3(g.q_heads, n), 256, 0, stream>>>(
+          ws.q_lin, ws.rel_lin, ws.q_in,
+          lw.q_clip_s, lw.rel_clip_s, lw.rel_proj, lw.sink_proj,
+          slot_meta, n_slots, kv_rows, g.q_heads, g.head_dim, g.d_rel, rel_ext, d,
+          lw.is_full, g.qk_l2_clip, g.rel_l2_clip, g.log_scale_n_floor, g.log_scale_alpha, bf16_act_rounding,
+          ws.bias_table, ws.sinks);
+      if (!exact && g.head_dim == 128 && kv_rows <= 16) {
+        InklingAttnVerifySlotsWmmaKernel<Kv><<<dim3(g.q_heads, n_slots), 128, 0, stream>>>(
+            ws.q_lin, kv_k_ptrs, kv_v_ptrs, stage_swa_k, stage_swa_v,
+            ws.bias_table, ws.sinks, ws.gate_lin, slot_meta, n_slots, kv_rows,
+            g.q_heads, g.kv_heads, rel_ext, g.sliding_window,
+            lw.is_full, bf16_act_rounding, ws.attn_gated);
+      } else if (g.head_dim == 128) {
+        InklingAttnGatedVerifySlotsKernel<true, Kv><<<dim3(g.q_heads, n_slots * kv_rows), 256, 0, stream>>>(
+            ws.q_lin, kv_k_ptrs, kv_v_ptrs, stage_swa_k, stage_swa_v,
+            ws.bias_table, ws.sinks, ws.gate_lin, slot_meta, n_slots, kv_rows,
+            g.q_heads, g.kv_heads, g.head_dim, rel_ext, g.sliding_window,
+            lw.is_full, bf16_act_rounding, ws.attn_gated);
+      } else {
+        InklingAttnGatedVerifySlotsKernel<false, Kv><<<dim3(g.q_heads, n_slots * kv_rows), 256, 0, stream>>>(
+            ws.q_lin, kv_k_ptrs, kv_v_ptrs, stage_swa_k, stage_swa_v,
+            ws.bias_table, ws.sinks, ws.gate_lin, slot_meta, n_slots, kv_rows,
+            g.q_heads, g.kv_heads, g.head_dim, rel_ext, g.sliding_window,
+            lw.is_full, bf16_act_rounding, ws.attn_gated);
+      }
+    };
+    WithKvElement(slots.front()->kv_format, attention);
     HIP_OK(hipGetLastError());
 
     // o_proj (N rows): Wmma32 launches 36 WGs for wo (18 blocks x 2 y-tiles) across 40 CUs for N <= 64.

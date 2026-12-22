@@ -2464,7 +2464,7 @@ mod tests {
         let cfg = formats::inkling2_config(dir).unwrap();
         assert!(cfg.has_mtp);
         let moe = MoeFit::resolve(None, Some(4096), true);
-        let draft = 1_861_578_752;
+        let draft = 1_836_511_232;
         assert_eq!(moe.inkling_draft_bytes(8, false), draft);
         for ctx in [4096, 262_144] {
             let slots = 8 * memory_fit::inkling2_stream_bytes(&cfg, ctx, false);
@@ -2505,7 +2505,7 @@ mod tests {
         let cfg = formats::Inkling2Config::mini(false);
         let target = memory_fit::inkling2_stream_bytes(&cfg, ctx, false);
         // 81 BF16 tensors, two rings and pending buffers, three verify buffers, taps and workspace.
-        let draft = 1_206_917_632;
+        let draft = 1_198_561_792;
         let need = 15 * BYTES_PER_GIB + moe.inkling_workspace(2, false) + 2 * target + draft;
         let check = |kb| {
             let host = HostMemory { mem_total_kb: Some(kb), mem_available_kb: None, hard_cap_kb: None, kfd_gfx: vec![], class: MemoryClass::Small };

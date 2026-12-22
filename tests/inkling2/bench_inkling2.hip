@@ -292,7 +292,8 @@ BenchArm Rollback() {
     constexpr int width = mini.kv_heads * mini.head_dim;
     for (const auto& slot : st->kv) {
       if (!slot.is_sliding) continue;
-      for (const auto* base : {slot.k, slot.v}) {
+      for (const auto* rows_base : {slot.k, slot.v}) {
+        const auto* base = reinterpret_cast<const float*>(rows_base);  // Both arms use FP32 storage here.
         for (int i = 0; i < rows; ++i) {
           const auto row = Download(base + ((st->pos + i) % slot.capacity) * width, width);
           result.insert(result.end(), row.begin(), row.end());

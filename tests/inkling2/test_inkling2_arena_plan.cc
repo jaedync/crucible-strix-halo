@@ -212,6 +212,20 @@ static void TestPhaseRouteCapacity() {
   }
 }
 
+static void TestKvFormatBytes() {
+  static_assert(KvElemBytes(KvFormat::kF32) == 4 && KvElemBytes(KvFormat::kBf16) == 2);
+  static_assert(kKvFormatOf<float> == KvFormat::kF32 && kKvFormatOf<uint16_t> == KvFormat::kBf16);
+  assert(WithKvElement(KvFormat::kF32, []<class Kv>() { return sizeof(Kv); }) == 4);
+  assert(WithKvElement(KvFormat::kBf16, []<class Kv>() { return sizeof(Kv); }) == 2);
+  // Mini has 8 full and 40 sliding applications with 1,024 K and 1,024 V channels.
+  for (const auto& [ctx, bf16] : {std::pair{65536, size_t(2315255808)}, std::pair{1024, size_t(201326592)}}) {
+    const auto full = PlanInkling2StateBytes(kInkling2Mini, ctx);
+    const auto packed = PlanInkling2StateBytes(kInkling2Mini, ctx, KvFormat::kBf16);
+    assert(packed.kv_pool_bytes == bf16 && full.kv_pool_bytes == 2 * bf16);
+    assert(packed.conv_pool_bytes == full.conv_pool_bytes);  // The convolution rings stay FP32.
+  }
+}
+
 static void TestExl3ChunkRows() {
   assert(Exl3ChunkRows(2304, 8, 8) == 8);
   assert(Exl3ChunkRows(9216, 8, 8) == 2);
@@ -232,16 +246,17 @@ static void TestExl3ChunkRows() {
 
 // Compare the device commit primitive with one-row state updates. Reuse the
 // same rings across batches to cover prior history and repeated wraps.
+template <class Kv>
 static void TestVerifyPrefix() {
   constexpr int width = 7, stride = 17;
   for (bool sliding : {false, true}) {
     for (int capacity : {1, 2, 3, 6, 17, 32}) {
-      std::vector<float> live(3 * capacity * width, -1), expected = live, staged(3 * stride * width, -99);
+      std::vector<Kv> live(3 * capacity * width, Kv(-1)), expected = live, staged(3 * stride * width, Kv(-99));
       int pos = 0;
       for (int rows = 2; rows <= stride; ++rows) {
         for (int keep = 1; keep <= rows; ++keep) {
           for (int t = 0; t < rows; ++t) {
-            for (int c = 0; c < width; ++c) staged[(stride + t) * width + c] = float((pos + t) * width + c);
+            for (int c = 0; c < width; ++c) staged[(stride + t) * width + c] = Kv((pos + t) * width + c);
           }
           for (int t = 0; t < keep; ++t) {
             if (!sliding) {
@@ -250,7 +265,7 @@ static void TestVerifyPrefix() {
               }
             }
             const int row = sliding ? (pos + t) % capacity : capacity - 1;
-            for (int c = 0; c < width; ++c) expected[(capacity + row) * width + c] = float((pos + t) * width + c);
+            for (int c = 0; c < width; ++c) expected[(capacity + row) * width + c] = Kv((pos + t) * width + c);
           }
           for (int c = 0; c < width; ++c) {
             CommitVerifyChannel(live.data(), staged.data(), width, width, capacity, stride, pos, keep, sliding, c);
@@ -403,6 +418,8 @@ int main() {
   // Two padded planes must fit in the idle gate/up allocation, including a partial batch.
   static_assert(SwaChunkPitch(1024, 65, 65 * 1088) == 1088);
   static_assert(SwaChunkPitch(1024, 65, 65 * 1088 - 1) == 1024);
+  static_assert(SwaChunkPitch(1024, 65, 65 * 1152, 2) == 1152);
+  static_assert(SwaChunkPitch(1024, 65, 65 * 1152 - 1, 2) == 1024);
   static_assert(SwaChunkPitch(1025, 65, 65 * 1089) == 1025);
   static_assert(SwaChunkPitch(1 << 20, 1, 1 << 21) == 1 << 20);
   TestAttentionSpans();
@@ -411,7 +428,9 @@ int main() {
   TestSplitVerifyShape();
   TestGateScratchAlignment();
   TestPrepStorage();
-  TestVerifyPrefix();
+  TestVerifyPrefix<float>();
+  TestVerifyPrefix<uint16_t>();
+  TestKvFormatBytes();
   TestExl3ChunkRows();
   TestPhaseRouteCapacity();
   TestMiniExl3Plan();

@@ -6,14 +6,24 @@
 
 namespace crucible::inkling2 {
 
+// Loads KV elements as the FP32 words that the attention arithmetic uses. A BF16 element is the high half of its word.
+__device__ __forceinline__ float LoadKv(const float* p) { return *p; }
+__device__ __forceinline__ float LoadKv(const uint16_t* p) { return __uint_as_float(uint32_t(*p) << 16); }
+__device__ __forceinline__ float4 LoadKv4(const float* p) { return *reinterpret_cast<const float4*>(p); }
+__device__ __forceinline__ float4 LoadKv4(const uint16_t* p) {
+  const uint2 u = *reinterpret_cast<const uint2*>(p);
+  return make_float4(__uint_as_float(u.x << 16), __uint_as_float(u.x & 0xffff0000u),
+                     __uint_as_float(u.y << 16), __uint_as_float(u.y & 0xffff0000u));
+}
+
 struct AttentionWave {
   float peak = -INFINITY;
   float sum = 0;
   float4 output{};
 };
 
-template <int Keys>
-__device__ __forceinline__ void AttendKeys(AttentionWave& a, const float4& q, const float* k, const float* v,
+template <int Keys, class Kv>
+__device__ __forceinline__ void AttendKeys(AttentionWave& a, const float4& q, const Kv* k, const Kv* v,
                                           size_t stride, const float* bias, int distance, int extent, float scale) {
   const int lane = threadIdx.x & 31;
   // Issue independent reads before the dependent softmax updates. K keeps its original
@@ -22,9 +32,9 @@ __device__ __forceinline__ void AttendKeys(AttentionWave& a, const float4& q, co
   float scores[Keys];
 #pragma unroll
   for (int i = 0; i < Keys; ++i) {
-    const float* x = k + i * stride + lane;
-    keys[i] = make_float4(x[0], x[32], x[64], x[96]);
-    values[i] = reinterpret_cast<const float4*>(v + i * stride)[lane];
+    const Kv* x = k + i * stride + lane;
+    keys[i] = make_float4(LoadKv(x), LoadKv(x + 32), LoadKv(x + 64), LoadKv(x + 96));
+    values[i] = LoadKv4(v + i * stride + 4 * lane);
   }
 #pragma unroll
   for (int i = 0; i < Keys; ++i) {

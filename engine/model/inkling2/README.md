@@ -15,7 +15,7 @@ Geometry, pack validation, quantized embedding codec, state sizing, CPU referenc
 - `gpu_arena.h`: 3-arena HIP device allocator and weight uploader (`Inkling2DeviceWeights`).
 - `gpu_checkpoint.h`: upload of mixed NVFP4 and MXFP8 layers, EXL3 projections and DSpark weights. The GPU keeps BF16 output heads in BF16.
 - `gpu_packed_experts.h`: Wave32 expert kernels. These use the device router indices and keep the FP32 reduction order.
-- `gpu_state.h`: HIP device KV cache, `48 x 4` short-convolution rings, and token workspace (`Inkling2DeviceState`, `Inkling2DeviceWorkspace`).
+- `gpu_state.h`: HIP device KV cache (BF16 rows in the engine, see [KV storage](#kv-storage)), `48 x 4` short-convolution rings, and token workspace (`Inkling2DeviceState`, `Inkling2DeviceWorkspace`).
 - `gpu_kernels.h`: fused `gfx1151` wave32 HIP kernels for QuantEmbedding, AttnRes, MessageGate, ShortConv, QRelClip, and GQA attention.
 - `gpu_moe_kernels.h`: fused `gfx1151` wave32 HIP kernels for post-attention ShortConv, MoE router/softcapped SwiGLU, final head/logit softcap, dense fallback, and `mul1` EXL3 `K = 2..8` reuse (`engine/exl3/exl3.h`).
 - `gpu_forward.h`: full looped GPU forward pass (`ForwardTokensGpu`) for prefill, chunked decode, and cached single-token decode.
@@ -71,6 +71,16 @@ Requests with draft state use the single-request path.
 In fast mode, long full-attention layers can split the KV cache across workgroups.
 Each query has a private final tile. Future values cannot change the rounding of earlier results.
 The graph key includes the split count for each request. Exact mode retains the original attention path.
+
+## KV storage
+
+The engine rounds K and V to BF16 before it stores them. The target cache keeps only the high 16 bits of each value (`KvFormat::kBf16`).
+A 64K slot uses 2.32 GB of target KV. The short-convolution rings and the DSpark KV stay FP32.
+`KvFormat::kF32` is the default of the state constructor. A forward without activation rounding requires it.
+The state, the verification rows, the rollback buffer and the graph key all carry the format. A mix of formats throws before a launch.
+
+The split attention kernel gives the same bits for both formats. Its products with the zero low parts stay in the reduction as `+0.0` operands.
+This keeps the operation sequence of the FP32 path. Do not remove these products: `test_inkling2_kv_format_gpu.hip` finds the change.
 
 ## Exact decode
 

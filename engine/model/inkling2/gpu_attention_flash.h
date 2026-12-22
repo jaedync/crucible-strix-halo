@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <type_traits>
 
 namespace crucible::inkling2 {
 
@@ -113,6 +114,9 @@ inline constexpr int kFlashScores = 1;
 inline constexpr int kFlashFull = 2;
 inline constexpr int kFlashScoresF16Pv = 3;
 // Q, K and V were already rounded. Only the softmax probability has a low part.
+// In split decode the products with the zero low parts stay in the reduction as constant +0.0 operands. This keeps the
+// operation sequence of kFlashFull, so equal bits need no assumption about a WMMA with a zero operand. One visible
+// effect: an infinite key gives inf * +0.0 = NaN in both sequences.
 inline constexpr int kFlashRounded = 4;
 
 template <int G, int Prec, bool Bf16>
@@ -140,10 +144,11 @@ inline int SplitCount(const Inkling2DeviceWorkspace& ws, int n, int pos0) {
 }
 // Grid: (kv_heads, ceil(n_tokens / 16)). Block: 32 * G (wave w owns query head kvh * G + w).
 // rel: [n_tokens, q_heads, DR] clipped and tau-scaled rel vectors. rel_proj: [DR, rel_ext].
-template <int G, int DR, int Prec, bool Bf16, bool Split = false>
+// Kv = uint16_t reads packed BF16 rows. Their bits are the high parts, and the low parts are +0.0.
+template <int G, int DR, int Prec, bool Bf16, bool Split = false, class Kv = float>
 __global__ void __launch_bounds__(32 * G) InklingAttnFlashKernel(
-    const float* __restrict__ q, const float* __restrict__ kv_k, const float* __restrict__ kv_v,
-    const float* __restrict__ k_chunk, const float* __restrict__ v_chunk,
+    const float* __restrict__ q, const Kv* __restrict__ kv_k, const Kv* __restrict__ kv_v,
+    const std::type_identity_t<Kv>* __restrict__ k_chunk, const std::type_identity_t<Kv>* __restrict__ v_chunk,
     const float* __restrict__ rel, const float* __restrict__ rel_proj,
     const float* __restrict__ sinks, const float* __restrict__ gate_lin,
     int n_tokens, int pos_arg, int q_heads, int rel_ext, int sliding_window, int kv_cap, bool is_full,
@@ -155,6 +160,9 @@ __global__ void __launch_bounds__(32 * G) InklingAttnFlashKernel(
   constexpr bool kProbLo = kValueLo || Prec == kFlashRounded;
   constexpr bool kQHiSmem = Split || !kScoreLo;
   constexpr bool kPvBf16 = Prec == kFlashScoresF16Pv ? false : Bf16;
+  constexpr bool kZeroLo = Split && Prec == kFlashRounded;
+  constexpr bool kPacked = std::is_same_v<Kv, uint16_t>;
+  static_assert(!kPacked || (Bf16 && Prec == kFlashRounded), "packed rows hold rounded BF16 values");
   static_assert(DR == 16, "FlashSmem::rel holds 16 rel channels");
   const int kvh = blockIdx.x;
   // Late query tiles see the most keys. Start them first so the short tiles fill the tail.
@@ -251,24 +259,31 @@ __global__ void __launch_bounds__(32 * G) InklingAttnFlashKernel(
       const int kk = i >> 5, c4 = i & 31;
       const int pk = k0 + kk;
       float4 kv = make_float4(0, 0, 0, 0), vv = make_float4(0, 0, 0, 0);
+      uint2 packed = make_uint2(0, 0);
       if (pk <= range.k_max) {
         bool from_chunk = false;
         // Split decode reads only the full cache. Keep ring and staged addresses out of VGPRs.
         const int64_t row = Split ? int64_t(pk) : FlashKvRow(pk, pos0, kv_cap, is_full, staged, &from_chunk);
         const int64_t off = row * (from_chunk && chunk_pitch ? chunk_pitch : kv_dim) + int64_t(kvh) * HD + c4 * 4;
-        kv = *reinterpret_cast<const float4*>((from_chunk ? k_chunk : kv_k) + off);
-        if constexpr (!FlashSmem<G, Prec, Bf16>::kOverlapKv) {
-          vv = *reinterpret_cast<const float4*>((from_chunk ? v_chunk : kv_v) + off);
+        if constexpr (kPacked) {
+          packed = *reinterpret_cast<const uint2*>((from_chunk ? k_chunk : kv_k) + off);
+        } else {
+          kv = *reinterpret_cast<const float4*>((from_chunk ? k_chunk : kv_k) + off);
+          if constexpr (!FlashSmem<G, Prec, Bf16>::kOverlapKv) {
+            vv = *reinterpret_cast<const float4*>((from_chunk ? v_chunk : kv_v) + off);
+          }
         }
       }
       uint16_t kh[4], kl[4];
-      FlashSplit<Bf16>(kv.x, kh[0], kl[0]);
-      FlashSplit<Bf16>(kv.y, kh[1], kl[1]);
-      FlashSplit<Bf16>(kv.z, kh[2], kl[2]);
-      FlashSplit<Bf16>(kv.w, kh[3], kl[3]);
       const int sc = (c4 >> 1) ^ (kk & 7);
-      *reinterpret_cast<uint2*>(&sm.k[kk][sc * 8 + (c4 & 1) * 4]) =
-          make_uint2(FlashPack(kh[0], kh[1]), FlashPack(kh[2], kh[3]));
+      if constexpr (!kPacked) {
+        FlashSplit<Bf16>(kv.x, kh[0], kl[0]);
+        FlashSplit<Bf16>(kv.y, kh[1], kl[1]);
+        FlashSplit<Bf16>(kv.z, kh[2], kl[2]);
+        FlashSplit<Bf16>(kv.w, kh[3], kl[3]);
+        packed = make_uint2(FlashPack(kh[0], kh[1]), FlashPack(kh[2], kh[3]));
+      }
+      *reinterpret_cast<uint2*>(&sm.k[kk][sc * 8 + (c4 & 1) * 4]) = packed;
       if constexpr (kScoreLo) {
         *reinterpret_cast<uint2*>(&sm.k_lo[kk][sc * 8 + (c4 & 1) * 4]) =
             make_uint2(FlashPack(kl[0], kl[1]), FlashPack(kl[2], kl[3]));
@@ -305,15 +320,18 @@ __global__ void __launch_bounds__(32 * G) InklingAttnFlashKernel(
       for (int c = 0; c < HD / 16; ++c) {
         if constexpr (!kQHiSmem) __builtin_amdgcn_sched_barrier(0);
         const FlashU8 kf = FlashLoadSwz(sm.k[kr], c, kr & 7);
-        static_assert(!Split || kScoreLo);
+        static_assert(!Split || kScoreLo || kZeroLo);
         const int qr = Split ? (r & 7) : r;
         FlashU8 qh;
-        if constexpr (Split) qh = FlashLoad16(&sm.q_lo[w][8 + qr][c * 16]);
-        else if constexpr (!kScoreLo) qh = FlashLoad16(&sm.q_lo[w][r][c * 16]);
+        if constexpr (Split && kScoreLo) qh = FlashLoad16(&sm.q_lo[w][8 + qr][c * 16]);
+        else if constexpr (!kScoreLo) qh = FlashLoad16(&sm.q_lo[w][qr][c * 16]);
         else qh = qf[c];
         if constexpr (kScoreLo) {
           s_acc[mt] = FlashMma<Bf16>(kf, FlashLoad16(&sm.q_lo[w][qr][c * 16]), s_acc[mt]);
           s_acc[mt] = FlashMma<Bf16>(FlashLoadSwz(sm.k_lo[kr], c, kr & 7), qh, s_acc[mt]);
+        } else if constexpr (kZeroLo) {
+          s_acc[mt] = FlashMma<Bf16>(kf, FlashU8{}, s_acc[mt]);
+          s_acc[mt] = FlashMma<Bf16>(FlashU8{}, qh, s_acc[mt]);
         }
         s_acc[mt] = FlashMma<Bf16>(kf, qh, s_acc[mt]);
       }
@@ -397,17 +415,26 @@ __global__ void __launch_bounds__(32 * G) InklingAttnFlashKernel(
         const int kk = i >> 5, c4 = i & 31;
         const int pk = k0 + kk;
         float4 vv = make_float4(0, 0, 0, 0);
+        uint2 packed = make_uint2(0, 0);
         if (pk <= range.k_max) {
           bool from_chunk = false;
           const int64_t row = Split ? int64_t(pk) : FlashKvRow(pk, pos0, kv_cap, is_full, staged, &from_chunk);
           const int64_t off = row * (from_chunk && chunk_pitch ? chunk_pitch : kv_dim) + int64_t(kvh) * HD + c4 * 4;
-          vv = *reinterpret_cast<const float4*>((from_chunk ? v_chunk : kv_v) + off);
+          if constexpr (kPacked) packed = *reinterpret_cast<const uint2*>((from_chunk ? v_chunk : kv_v) + off);
+          else vv = *reinterpret_cast<const float4*>((from_chunk ? v_chunk : kv_v) + off);
         }
         uint16_t vh[4], vl[4];
-        FlashSplit<kPvBf16>(vv.x, vh[0], vl[0]);
-        FlashSplit<kPvBf16>(vv.y, vh[1], vl[1]);
-        FlashSplit<kPvBf16>(vv.z, vh[2], vl[2]);
-        FlashSplit<kPvBf16>(vv.w, vh[3], vl[3]);
+        if constexpr (kPacked) {
+          vh[0] = uint16_t(packed.x);
+          vh[1] = uint16_t(packed.x >> 16);
+          vh[2] = uint16_t(packed.y);
+          vh[3] = uint16_t(packed.y >> 16);
+        } else {
+          FlashSplit<kPvBf16>(vv.x, vh[0], vl[0]);
+          FlashSplit<kPvBf16>(vv.y, vh[1], vl[1]);
+          FlashSplit<kPvBf16>(vv.z, vh[2], vl[2]);
+          FlashSplit<kPvBf16>(vv.w, vh[3], vl[3]);
+        }
 #pragma unroll
         for (int e = 0; e < 4; ++e) sm.VtRow(c4 * 4 + e)[kk] = vh[e];
       }
@@ -429,6 +456,8 @@ __global__ void __launch_bounds__(32 * G) InklingAttnFlashKernel(
         if constexpr (kProbLo) tile = FlashMma<kPvBf16>(vf, pl[mt], tile);
         if constexpr (kValueLo) {
           tile = FlashMma<kPvBf16>(FlashLoad16(&sm.vt_lo[d][mt * 16]), pf[mt], tile);
+        } else if constexpr (kZeroLo) {
+          tile = FlashMma<kPvBf16>(FlashU8{}, pf[mt], tile);
         }
         tile = FlashMma<kPvBf16>(vf, pf[mt], tile);
       }
@@ -478,14 +507,15 @@ inline bool FlashAttentionEligible(int head_dim, int q_heads, int kv_heads, int 
   return head_dim == kFlashHd && kv_heads > 0 && q_heads == 3 * kv_heads && d_rel == 16 && n_tokens >= kFlashBq;
 }
 
-template <int Prec = kFlashFull, bool Bf16 = true>
+template <int Prec = kFlashFull, bool Bf16 = true, class Kv = float>
 inline void LaunchInklingAttnFlashT(
-    const float* q, const float* kv_k, const float* kv_v, const float* k_chunk, const float* v_chunk,
+    const float* q, const Kv* kv_k, const Kv* kv_v, const std::type_identity_t<Kv>* k_chunk,
+    const std::type_identity_t<Kv>* v_chunk,
     const float* rel, const float* rel_proj, const float* sinks, const float* gate_lin,
     int n_tokens, int pos0, int q_heads, int kv_heads, int rel_ext, int sliding_window, int kv_cap,
     bool is_full, bool bf16_act, float* out, hipStream_t stream, int chunk_pitch = 0) {
   const dim3 grid(kv_heads, (n_tokens + kFlashBq - 1) / kFlashBq);
-  InklingAttnFlashKernel<3, 16, Prec, Bf16><<<grid, 96, 0, stream>>>(
+  InklingAttnFlashKernel<3, 16, Prec, Bf16, false, Kv><<<grid, 96, 0, stream>>>(
       q, kv_k, kv_v, k_chunk, v_chunk, rel, rel_proj, sinks, gate_lin, n_tokens, pos0, q_heads, rel_ext,
       sliding_window, kv_cap, is_full, bf16_act, out, nullptr, chunk_pitch);
 }
@@ -516,14 +546,18 @@ __global__ void __launch_bounds__(128) InklingAttnSplitKvCombineKernel(
   attn_gated_out[oidx] = DevMaybeBf16((out / sum) * DevSigmoid(gate_lin[oidx]), bf16_act);
 }
 
-inline void LaunchSplitFlash(const float* q, const float* k, const float* v, const float* rel,
+// FP32 rows keep every residual term. Packed rows need rounded queries, whose low parts are zero too.
+template <class Kv>
+inline void LaunchSplitFlash(const float* q, const Kv* k, const Kv* v, const float* rel,
                              const float* proj, const float* sinks, const float* gate, int n, int pos,
                              const int* pos_dev, int heads, int kv_heads, int ext, int capacity, int splits,
                              bool bf16_act, float* parts, float* out, hipStream_t stream) {
   if (n < 1 || n > 8 || splits < 2 || splits > kMaxSplits || !parts) {
     throw std::invalid_argument("inkling2: invalid split attention shape or workspace");
   }
-  InklingAttnFlashKernel<3, 16, kFlashFull, true, true><<<dim3(kv_heads, 1, splits + n - 1), 96, 0, stream>>>(
+  constexpr bool packed = std::is_same_v<Kv, uint16_t>;
+  if (packed && !bf16_act) throw std::invalid_argument("inkling2: packed split attention needs rounded queries");
+  InklingAttnFlashKernel<3, 16, packed ? kFlashRounded : kFlashFull, true, true, Kv><<<dim3(kv_heads, 1, splits + n - 1), 96, 0, stream>>>(
       q, k, v, nullptr, nullptr, rel, proj, nullptr, nullptr, n, pos, heads, ext, 0, capacity, true,
       false, parts, pos_dev);
   HIP_OK(hipGetLastError());

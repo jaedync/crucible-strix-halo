@@ -67,7 +67,8 @@ inline void ProjectInkling2Head(const Inkling2DeviceWeights& dw, const float* in
 
 // Match the physical order of Inkling2DeviceState: K, V, attention and
 // MLP histories per visit, then a separate pool with the sliding K/V pairs.
-__global__ void InklingCommitVerifyKernel(float* conv, const float* next_conv, float* swa, const float* next_swa,
+template <class Kv>
+__global__ void InklingCommitVerifyKernel(float* conv, const float* next_conv, Kv* swa, const Kv* next_swa,
                                           int apps, int kv, int d, int hist, int cap, int stride, int pos, int keep) {
   const int c = blockIdx.x * 256 + threadIdx.x;
   const int matrix = blockIdx.y;
@@ -83,18 +84,20 @@ __global__ void InklingCommitVerifyKernel(float* conv, const float* next_conv, f
 }
 
 inline void CommitVerifyPrefix(Inkling2DeviceState& st, Inkling2VerifyStaging& stage, int keep, hipStream_t stream) {
-  if (stage.source != &st || stage.pos != st.pos || keep < 1 || keep > stage.rows) {
+  if (stage.source != &st || stage.pos != st.pos || keep < 1 || keep > stage.rows || stage.kv_format != st.kv_format) {
     throw std::logic_error("inkling2: invalid or stale verification prefix");
   }
   stage.source = nullptr;
   const auto& g = st.geom;
   const int kv = g.kv_heads * g.head_dim;
   const dim3 grid((std::max(kv, g.hidden) + 255) / 256, 4 * g.LogicalApps() + 2 * g.TotalSlidingApps());
-  InklingCommitVerifyKernel<<<grid, 256, 0, stream>>>(
-      reinterpret_cast<float*>(st.conv_arena.base), reinterpret_cast<float*>(stage.conv.base),
-      reinterpret_cast<float*>(st.kv_arena.base), reinterpret_cast<float*>(stage.swa.base),
-      g.LogicalApps(), kv, g.hidden, g.sconv_kernel - 1, std::min(g.sliding_window, st.max_ctx),
-      stage.max_rows, st.pos, keep);
+  WithKvElement(st.kv_format, [&]<class Kv>() {
+    InklingCommitVerifyKernel<Kv><<<grid, 256, 0, stream>>>(
+        reinterpret_cast<float*>(st.conv_arena.base), reinterpret_cast<float*>(stage.conv.base),
+        reinterpret_cast<Kv*>(st.kv_arena.base), reinterpret_cast<Kv*>(stage.swa.base),
+        g.LogicalApps(), kv, g.hidden, g.sconv_kernel - 1, std::min(g.sliding_window, st.max_ctx),
+        stage.max_rows, st.pos, keep);
+  });
   HIP_OK(hipGetLastError());
   st.pos += keep;
 }
@@ -112,6 +115,10 @@ inline void ValidateForwardTokensGpu(
     throw std::invalid_argument("inkling2: geometry exceeds GPU kernel static LDS limits");
   }
   if (!(st.geom == g) || !(ws.geom == g)) throw std::invalid_argument("inkling2: GPU state/workspace mismatch");
+  // The graph key holds the staging address, not its format. Check it here, before a replay can write to it.
+  if (verify && verify->kv_format != st.kv_format) {
+    throw std::invalid_argument("inkling2: verification staging and state use different KV formats");
+  }
   if (dw.layers.size() != size_t(g.layers)) throw std::invalid_argument("inkling2: device layers count mismatch");
   if (!dw.embed_norm || !dw.final_norm || !dw.output_query) {
     throw std::invalid_argument("inkling2: missing global device weights");
@@ -193,6 +200,7 @@ inline void EnqueueForwardBody(
     const std::function<void(int, const std::vector<float>&)>& on_app, hipStream_t stream,
     ForwardLogitsMode logits_mode, uint64_t on_app_mask, Inkling2MtpDeviceWorkspace* tap_ws,
     Inkling2VerifyStaging* verify, DFlashTapBuffer capture = {}, crucible::FamilyAblationPass abl = {}) {
+  RequireKvFormat(st, bf16_act_rounding, verify);
   const auto g = dw.geom.WithRoute(st.route);
   const size_t final_smem = CheckedMulBytes(size_t(g.hidden), sizeof(float));
   const int d = g.hidden;
@@ -227,7 +235,7 @@ inline void EnqueueForwardBody(
   // With history length equal to batch length this kernel stores every
   // convolution input, including the rows a rejection would otherwise lose.
   auto update_conv = [&](const float* input, float* ring, int channels) {
-    float* dest = verify ? verify->Rows(st, ring, false) : ring;
+    float* dest = verify ? verify->ConvRows(st, ring) : ring;
     InklingUpdateConvRingKernel<<<(channels + 255) / 256, 256, 0, stream>>>(
         input, dest, n_tokens, channels, verify ? n_tokens : hist_len);
   };
@@ -332,84 +340,89 @@ inline void EnqueueForwardBody(
     }
 
     // 4. K/V ShortConv + K L2Clip + V UnweightedRMSNorm + KV write (staged for multi-token SWA).
-    const DeviceKvSlot& kv_slot = st.kv[size_t(slot)];
+    const TargetKvSlot& kv_slot = st.kv[size_t(slot)];
     const DeviceConvSlot& conv_slot = st.conv[size_t(slot)];
-    const bool stage_swa = !lw.is_full && n_tokens > 1;
-    float* chunk_k = stage_swa && verify ? verify->Rows(st, kv_slot.k, true) : ws.k_chunk;
-    float* chunk_v = stage_swa && verify ? verify->Rows(st, kv_slot.v, true) : ws.v_chunk;
-    // The SWA commit precedes MoE on this stream. Verification uses dense rollback rows.
     const bool exact = crucible::NumericsExact();
-    const bool tiled = !exact && g.head_dim == 128 && n_tokens >= 16;
-    const int pitch = stage_swa && !verify && tiled
-                          ? int(SwaChunkPitch(kv_dim, n_tokens, ws.expert_slots * g.moe_inter)) : kv_dim;
-    if (pitch != kv_dim) {
-      chunk_k = ws.expert_gu;
-      chunk_v = chunk_k + size_t(n_tokens) * pitch;
-    }
-    InklingKvConvClipKernel<<<dim3(g.kv_heads, n_tokens), 256, 0, stream>>>(
-        ws.k_lin, ws.v_lin, ws.k_in, ws.v_in,
-        lw.k_sconv_w, lw.k_sconv_dyn, lw.v_sconv_w, lw.v_sconv_dyn,
-        conv_slot.k, conv_slot.v,
-        stage_swa ? chunk_k : kv_slot.k, stage_swa ? chunk_v : kv_slot.v,
-        n_tokens, pos0, pos_dev, g.kv_heads, g.head_dim, d, g.sconv_kernel,
-        kv_slot.capacity, lw.is_full, stage_swa, g.qk_l2_clip, g.rms_norm_eps, bf16_act_rounding,
-        (verify && hist_len > 0) ? verify->Rows(st, conv_slot.k, false) : nullptr,
-        (verify && hist_len > 0) ? verify->Rows(st, conv_slot.v, false) : nullptr, pitch);
-    if (!verify && n_tokens > 1 && hist_len > 0) {
-      update_conv(ws.k_lin, conv_slot.k, kv_dim);
-      update_conv(ws.v_lin, conv_slot.v, kv_dim);
-    }
-    HIP_OK(hipGetLastError());
+    auto attention = [&]<class Kv>() {
+      Kv* const kv_k = kv_slot.K<Kv>();
+      Kv* const kv_v = kv_slot.V<Kv>();
+      const bool stage_swa = !lw.is_full && n_tokens > 1;
+      Kv* chunk_k = stage_swa && verify ? verify->KvRows(st, kv_k) : reinterpret_cast<Kv*>(ws.k_chunk);
+      Kv* chunk_v = stage_swa && verify ? verify->KvRows(st, kv_v) : reinterpret_cast<Kv*>(ws.v_chunk);
+      // The SWA commit precedes MoE on this stream. Verification uses dense rollback rows.
+      const bool tiled = !exact && g.head_dim == 128 && n_tokens >= 16;
+      const int pitch = stage_swa && !verify && tiled
+                            ? int(SwaChunkPitch(kv_dim, n_tokens, ws.expert_slots * g.moe_inter, sizeof(Kv))) : kv_dim;
+      if (pitch != kv_dim) {
+        chunk_k = reinterpret_cast<Kv*>(ws.expert_gu);
+        chunk_v = chunk_k + size_t(n_tokens) * pitch;
+      }
+      InklingKvConvClipKernel<Kv><<<dim3(g.kv_heads, n_tokens), 256, 0, stream>>>(
+          ws.k_lin, ws.v_lin, ws.k_in, ws.v_in,
+          lw.k_sconv_w, lw.k_sconv_dyn, lw.v_sconv_w, lw.v_sconv_dyn,
+          conv_slot.k, conv_slot.v,
+          stage_swa ? chunk_k : kv_k, stage_swa ? chunk_v : kv_v,
+          n_tokens, pos0, pos_dev, g.kv_heads, g.head_dim, d, g.sconv_kernel,
+          kv_slot.capacity, lw.is_full, stage_swa, g.qk_l2_clip, g.rms_norm_eps, bf16_act_rounding,
+          (verify && hist_len > 0) ? verify->ConvRows(st, conv_slot.k) : nullptr,
+          (verify && hist_len > 0) ? verify->ConvRows(st, conv_slot.v) : nullptr, pitch);
+      if (!verify && n_tokens > 1 && hist_len > 0) {
+        update_conv(ws.k_lin, conv_slot.k, kv_dim);
+        update_conv(ws.v_lin, conv_slot.v, kv_dim);
+      }
+      HIP_OK(hipGetLastError());
 
-    // 5. Q + Rel clip + log-scale + rel_proj + sink_proj.
-    const int rel_ext = lw.is_full ? g.rel_extent : g.sliding_window;
-    const int splits = !exact && lw.is_full ? SplitCount(ws, n_tokens, pos0) : 0;
-    // Zero-materialization GQA-shared flash attention skips the [R, q_heads, rel_ext]
-    // bias table and shares each KV tile across all 3 query heads. Require >=64 tokens
-    // on SWA / within-rel chunks so the 8-KV-head grid saturates all 40 CUs.
-    const bool flash = !exact && bf16_act_rounding && lw.exl3_experts &&
-                       ((lw.is_full && pos0 >= rel_ext) || n_tokens >= 64) &&
-                       rel_ext >= g.d_rel &&
-                       FlashAttentionEligible(g.head_dim, g.q_heads, g.kv_heads, g.d_rel, n_tokens);
-    InklingQRelClipKernel<<<dim3(g.q_heads, n_tokens), 256, 0, stream>>>(
-        ws.q_lin, ws.rel_lin, ws.q_in, lw.q_clip_s, lw.rel_clip_s, lw.rel_proj, lw.sink_proj,
-        n_tokens, pos0, pos_dev, g.q_heads, g.head_dim, g.d_rel, rel_ext, d,
-        lw.is_full, g.qk_l2_clip, g.rel_l2_clip, g.log_scale_n_floor, g.log_scale_alpha, bf16_act_rounding,
-        ws.bias_table, ws.sinks, (flash || splits) ? ws.bias_table : nullptr);
+      // 5. Q + Rel clip + log-scale + rel_proj + sink_proj.
+      const int rel_ext = lw.is_full ? g.rel_extent : g.sliding_window;
+      const int splits = !exact && lw.is_full ? SplitCount(ws, n_tokens, pos0) : 0;
+      // Zero-materialization GQA-shared flash attention skips the [R, q_heads, rel_ext]
+      // bias table and shares each KV tile across all 3 query heads. Require >=64 tokens
+      // on SWA / within-rel chunks so the 8-KV-head grid saturates all 40 CUs.
+      const bool flash = !exact && bf16_act_rounding && lw.exl3_experts &&
+                         ((lw.is_full && pos0 >= rel_ext) || n_tokens >= 64) &&
+                         rel_ext >= g.d_rel &&
+                         FlashAttentionEligible(g.head_dim, g.q_heads, g.kv_heads, g.d_rel, n_tokens);
+      InklingQRelClipKernel<<<dim3(g.q_heads, n_tokens), 256, 0, stream>>>(
+          ws.q_lin, ws.rel_lin, ws.q_in, lw.q_clip_s, lw.rel_clip_s, lw.rel_proj, lw.sink_proj,
+          n_tokens, pos0, pos_dev, g.q_heads, g.head_dim, g.d_rel, rel_ext, d,
+          lw.is_full, g.qk_l2_clip, g.rel_l2_clip, g.log_scale_n_floor, g.log_scale_alpha, bf16_act_rounding,
+          ws.bias_table, ws.sinks, (flash || splits) ? ws.bias_table : nullptr);
 
-    // 6. GQA SWA/FullAttn + rel bias + per-token sink + gated o_proj input.
-    auto attend = [&]<bool Mini>() {
-      InklingAttnGatedKernel<Mini><<<dim3(g.q_heads, n_tokens), 256, 0, stream>>>(
-          ws.q_lin, kv_slot.k, kv_slot.v,
-          stage_swa ? chunk_k : nullptr, stage_swa ? chunk_v : nullptr,
-          ws.bias_table, ws.sinks, ws.gate_lin,
-          n_tokens, pos0, pos_dev, g.q_heads, g.kv_heads, g.head_dim, rel_ext,
-          g.sliding_window, kv_slot.capacity, lw.is_full, bf16_act_rounding, ws.attn_gated);
+      // 6. GQA SWA/FullAttn + rel bias + per-token sink + gated o_proj input.
+      auto attend = [&]<bool Mini>() {
+        InklingAttnGatedKernel<Mini, Kv><<<dim3(g.q_heads, n_tokens), 256, 0, stream>>>(
+            ws.q_lin, kv_k, kv_v,
+            stage_swa ? chunk_k : nullptr, stage_swa ? chunk_v : nullptr,
+            ws.bias_table, ws.sinks, ws.gate_lin,
+            n_tokens, pos0, pos_dev, g.q_heads, g.kv_heads, g.head_dim, rel_ext,
+            g.sliding_window, kv_slot.capacity, lw.is_full, bf16_act_rounding, ws.attn_gated);
+      };
+      if (splits) {
+        LaunchSplitFlash(ws.q_lin, kv_k, kv_v, ws.bias_table, lw.rel_proj, ws.sinks, ws.gate_lin,
+                         n_tokens, pos0, pos_dev, g.q_heads, g.kv_heads, rel_ext, kv_slot.capacity, splits,
+                         bf16_act_rounding, ws.expert_gu, ws.attn_gated, stream);
+      } else if (flash) {
+        LaunchInklingAttnFlashT<kFlashRounded>(
+            ws.q_lin, kv_k, kv_v, stage_swa ? chunk_k : nullptr, stage_swa ? chunk_v : nullptr,
+            ws.bias_table, lw.rel_proj, ws.sinks, ws.gate_lin, n_tokens, pos0, g.q_heads, g.kv_heads, rel_ext,
+            g.sliding_window, kv_slot.capacity, lw.is_full, bf16_act_rounding, ws.attn_gated, stream, pitch);
+      } else if (tiled) {
+        InklingAttnPrefillWmmaKernel<Kv><<<dim3(g.q_heads, (n_tokens + 15) / 16), 128, 0, stream>>>(
+            ws.q_lin, kv_k, kv_v,
+            stage_swa ? chunk_k : nullptr, stage_swa ? chunk_v : nullptr,
+            ws.bias_table, ws.sinks, ws.gate_lin,
+            n_tokens, pos0, g.q_heads, g.kv_heads, rel_ext,
+            g.sliding_window, kv_slot.capacity, lw.is_full, bf16_act_rounding, ws.attn_gated, pitch);
+      } else if (g.head_dim == 128) attend.template operator()<true>();
+      else attend.template operator()<false>();
+      if (stage_swa && !verify) {
+        const int keep = std::min(n_tokens, kv_slot.capacity);
+        const int start_t = n_tokens - keep;
+        InklingCommitSwaChunkKernel<Kv><<<dim3((kv_dim + 255) / 256, keep), 256, 0, stream>>>(
+            chunk_k, chunk_v, kv_k, kv_v, pos0, pos_dev, start_t, keep, kv_dim, kv_slot.capacity, pitch);
+      }
     };
-    if (splits) {
-      LaunchSplitFlash(ws.q_lin, kv_slot.k, kv_slot.v, ws.bias_table, lw.rel_proj, ws.sinks, ws.gate_lin,
-                       n_tokens, pos0, pos_dev, g.q_heads, g.kv_heads, rel_ext, kv_slot.capacity, splits,
-                       bf16_act_rounding, ws.expert_gu, ws.attn_gated, stream);
-    } else if (flash) {
-      LaunchInklingAttnFlashT<kFlashRounded>(
-          ws.q_lin, kv_slot.k, kv_slot.v, stage_swa ? chunk_k : nullptr, stage_swa ? chunk_v : nullptr,
-          ws.bias_table, lw.rel_proj, ws.sinks, ws.gate_lin, n_tokens, pos0, g.q_heads, g.kv_heads, rel_ext,
-          g.sliding_window, kv_slot.capacity, lw.is_full, bf16_act_rounding, ws.attn_gated, stream, pitch);
-    } else if (tiled) {
-      InklingAttnPrefillWmmaKernel<<<dim3(g.q_heads, (n_tokens + 15) / 16), 128, 0, stream>>>(
-          ws.q_lin, kv_slot.k, kv_slot.v,
-          stage_swa ? chunk_k : nullptr, stage_swa ? chunk_v : nullptr,
-          ws.bias_table, ws.sinks, ws.gate_lin,
-          n_tokens, pos0, g.q_heads, g.kv_heads, rel_ext,
-          g.sliding_window, kv_slot.capacity, lw.is_full, bf16_act_rounding, ws.attn_gated, pitch);
-    } else if (g.head_dim == 128) attend.template operator()<true>();
-    else attend.template operator()<false>();
-    if (stage_swa && !verify) {
-      const int keep = std::min(n_tokens, kv_slot.capacity);
-      const int start_t = n_tokens - keep;
-      InklingCommitSwaChunkKernel<<<dim3((kv_dim + 255) / 256, keep), 256, 0, stream>>>(
-          chunk_k, chunk_v, kv_slot.k, kv_slot.v, pos0, pos_dev, start_t, keep, kv_dim, kv_slot.capacity, pitch);
-    }
+    WithKvElement(st.kv_format, attention);
     HIP_OK(hipGetLastError());
 
     // 7. o_proj + post-attn ShortConv + boundary residual update.
@@ -449,7 +462,7 @@ inline void EnqueueForwardBody(
     InklingPostAttnConvResidualKernel<<<dim3(d_blocks, n_tokens), 256, 0, stream>>>(
         ws.o_lin, lw.post_attn_conv, conv_slot.attn, ws.h_cur,
         n_tokens, d, g.sconv_kernel, step.is_boundary, ws.residual,
-        (verify && hist_len > 0) ? verify->Rows(st, conv_slot.attn, false) : nullptr);
+        (verify && hist_len > 0) ? verify->ConvRows(st, conv_slot.attn) : nullptr);
     if (!verify && n_tokens > 1 && hist_len > 0) {
       update_conv(ws.o_lin, conv_slot.attn, d);
     }
@@ -582,7 +595,7 @@ inline void EnqueueForwardBody(
       InklingPostMlpConvResidualKernel<<<dim3(d_blocks, n_tokens), 256, 0, stream>>>(
           ws.o_lin, lw.post_mlp_conv, conv_slot.mlp, ws.residual,
           n_tokens, d, g.sconv_kernel, bf16_act_rounding, ws.h_next, tap, num_taps,
-          (verify && hist_len > 0) ? verify->Rows(st, conv_slot.mlp, false) : nullptr);
+          (verify && hist_len > 0) ? verify->ConvRows(st, conv_slot.mlp) : nullptr);
       if (!verify && n_tokens > 1 && hist_len > 0) {
         update_conv(ws.o_lin, conv_slot.mlp, d);
       }

@@ -91,9 +91,11 @@ pub fn sessions_line(sessions: Option<i64>, context: Option<i64>, fit: Option<&M
     Some(text + ".")
 }
 
-/// Current GPU KV cache element width in `engine/model/inkling2/gpu_state.h` (`float* k, v` = FP32 = 4 bytes).
-/// Keep aligned with `arena_plan.h::PlanInkling2StateBytes` until Phase 3B converts GPU KV storage to BF16 (`2`).
-pub const INKLING2_GPU_KV_ELEM_BYTES: u64 = 4;
+/// Element width of the target KV cache on the GPU: BF16. The engine rounds K and V to BF16 before it stores them.
+/// Keep aligned with `arena_plan.h::PlanInkling2StateBytes(g, ctx, KvFormat::kBf16)`.
+pub const INKLING2_GPU_KV_ELEM_BYTES: u64 = 2;
+/// Element width of the DSpark MTP KV cache on the GPU: FP32 (`gpu_mtp_state.h`).
+pub const INKLING2_GPU_MTP_KV_ELEM_BYTES: u64 = 4;
 
 /// Parameterized per-stream KV cache + FP32 short-conv (+ optional DSpark MTP KV) byte footprint for Inkling 2 Mini,
 /// supporting native contexts up to 1,048,576 tokens. Mirrors `engine/model/inkling2/state.h::TotalStreamBytes` and
@@ -103,8 +105,9 @@ pub fn inkling2_stream_bytes_with_kv_bytes(
     ctx: i64,
     include_mtp: bool,
     kv_elem_bytes: u64,
+    mtp_kv_elem_bytes: u64,
 ) -> u64 {
-    if ctx <= 0 || kv_elem_bytes == 0 {
+    if ctx <= 0 || kv_elem_bytes == 0 || mtp_kv_elem_bytes == 0 {
         return 0;
     }
     const CONV_ELEM_BYTES: u64 = 4; // FP32 short-conv ring state
@@ -122,7 +125,7 @@ pub fn inkling2_stream_bytes_with_kv_bytes(
     let mut total = swa_bytes.saturating_add(full_bytes).saturating_add(conv_bytes);
     if include_mtp && cfg.has_mtp {
         let mtp_kv_dim = (cfg.mtp_kv_heads.max(0) as u64).saturating_mul(cfg.mtp_head_dim.max(0) as u64);
-        let mtp_tok = 2u64.saturating_mul(mtp_kv_dim).saturating_mul(kv_elem_bytes);
+        let mtp_tok = 2u64.saturating_mul(mtp_kv_dim).saturating_mul(mtp_kv_elem_bytes);
         let mtp_swa = (cfg.mtp_sliding_layers.max(0) as u64)
             .saturating_mul(ctx_u.min(cfg.mtp_sliding_window.max(0) as u64))
             .saturating_mul(mtp_tok);
@@ -133,9 +136,15 @@ pub fn inkling2_stream_bytes_with_kv_bytes(
 }
 
 /// Exact per-stream KV cache + FP32 short-conv (+ optional DSpark MTP KV) byte footprint matching the live GPU
-/// allocator (`INKLING2_GPU_KV_ELEM_BYTES`).
+/// allocator (`INKLING2_GPU_KV_ELEM_BYTES` and `INKLING2_GPU_MTP_KV_ELEM_BYTES`).
 pub fn inkling2_stream_bytes(cfg: &super::formats::Inkling2Config, ctx: i64, include_mtp: bool) -> u64 {
-    inkling2_stream_bytes_with_kv_bytes(cfg, ctx, include_mtp, INKLING2_GPU_KV_ELEM_BYTES)
+    inkling2_stream_bytes_with_kv_bytes(
+        cfg,
+        ctx,
+        include_mtp,
+        INKLING2_GPU_KV_ELEM_BYTES,
+        INKLING2_GPU_MTP_KV_ELEM_BYTES,
+    )
 }
 
 /// Check whether an Inkling 2 serving layout with optional split full/short slots fits within `budget_bytes`.
@@ -1075,11 +1084,11 @@ mod tests {
         ) {
             let cfg = crate::cli::formats::Inkling2Config::mini(true);
             let short = split % streams;
-            // Inkling2 state.h and mtp_geometry.h: 48 short-conv rings, FP32 K and V.
+            // gpu_state.h and gpu_mtp_state.h: 48 short-conv rings, BF16 target K and V, FP32 MTP K and V.
             let slot = |rows: u64| {
                 let swa = rows.min(1024);
                 let mtp = if draft { 2 * swa + rows } else { 0 };
-                48 * 6656 * 4 * 4 + (40 * swa + 8 * rows + mtp) * 8192
+                48 * 6656 * 4 * 4 + (40 * swa + 8 * rows) * 4096 + mtp * 8192
             };
             let need = (14 << 30) + ((reserve + cache as u64) << 20)
                 + (streams - short) as u64 * slot(ctx as u64) + short as u64 * slot(ctx as u64 / 2);

@@ -95,6 +95,9 @@ struct ForwardStream {
   ~ForwardStream() { HIP_OK_CLEANUP(hipStreamDestroy(handle)); }
 };
 
+// Every target forward in this backend passes bf16_act_rounding = true, so its KV rows fit in BF16 without loss.
+constexpr auto kTargetKvFormat = crucible::inkling2::KvFormat::kBf16;
+
 struct Inkling2GpuRequest : inkling2::Inkling2Request<crucible::inkling2::Inkling2DeviceState> {
   std::optional<crucible::inkling2::Inkling2MtpDeviceState> mtp_state;
   std::optional<crucible::inkling2::Inkling2DFlashDeviceState> dflash_state;
@@ -114,7 +117,7 @@ struct Inkling2GpuRequest : inkling2::Inkling2Request<crucible::inkling2::Inklin
   Inkling2GpuRequest(uint64_t req_id, uint64_t gen, OpenRequest r, const crucible::inkling2::Inkling2Geometry& g,
                      int ctx, const crucible::inkling2::Inkling2MtpDeviceWeights* mtp_dw,
                      const crucible::inkling2::Inkling2DFlashDeviceWeights* dflash)
-      : Inkling2Request(req_id, gen, std::move(r), g, ctx) {
+      : Inkling2Request(req_id, gen, std::move(r), g, ctx, kTargetKvFormat) {
     if (dflash && req.spec > 0 && ctx <= dflash->geom.max_context) {
       dflash_state.emplace(dflash->geom);
     } else if (mtp_dw && req.spec > 0 && ctx <= mtp_dw->geom.max_context) {
@@ -209,12 +212,12 @@ class Inkling2GpuSession final : public SessionBackend {
       verify_stagings_.reserve(size_t(max_draft_batch));
       for (int i = 0; i < max_draft_batch; ++i) {
         verify_stagings_.push_back(std::make_unique<crucible::inkling2::Inkling2VerifyStaging>(
-            dw_.geom, crucible::inkling2::kInkling2MaxSpecDrafts + 1));
+            dw_.geom, crucible::inkling2::kInkling2MaxSpecDrafts + 1, kTargetKvFormat));
       }
     }
     if (dflash_ || mtp_dw_) {
       staging_ = std::make_unique<crucible::inkling2::Inkling2VerifyStaging>(
-          dw_.geom, crucible::inkling2::kInkling2MaxSpecDrafts + 1);
+          dw_.geom, crucible::inkling2::kInkling2MaxSpecDrafts + 1, kTargetKvFormat);
     }
     InitScreen();
   }
