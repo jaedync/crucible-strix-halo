@@ -452,6 +452,20 @@ fn idle_prefill_keeps_only_open_streams_alive() {
 }
 
 #[test]
+fn stream_sends_the_role_chunk_before_the_first_token() {
+    let mut body = json(CHAT_BODY).as_dict().unwrap().clone();
+    body.insert("stream".into(), Value::Bool(true));
+    let trace = run(CHAT, &Value::Dict(body), true, &["Hi"], "qwen4", 2);
+    assert_eq!(trace.status, [200]);
+    let events = trace.events();
+    let first = events.first().expect("a stream event");
+    let delta = first.get("choices").unwrap().as_list().unwrap()[0].get("delta").unwrap();
+    assert_eq!(delta.get("role").and_then(Value::as_str), Some("assistant"));
+    assert_eq!(delta.get("content").and_then(Value::as_str), Some(""));
+}
+
+
+#[test]
 fn busy_buffered_glm_tool_call_keeps_chat_and_responses_alive() {
     let chat = json(
         r#"{"messages":[{"role":"user","content":"Write"}],"max_tokens":8192,"stream":true,

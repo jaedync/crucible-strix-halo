@@ -856,10 +856,9 @@ impl<'s> Handler<'s> {
         output.adapted = adapted;
         self.output = Some(output);
         if request.constraint.is_none() {
-            let mut output = self.output.take().unwrap();
-            let r = output.headers(&mut self.wire);
-            self.output = Some(output);
-            r?;
+            // Send the stream headers and the empty assistant role chunk before prefill ends.
+            // Clients then see that generation started while the first token is still in flight.
+            self.with_output(|o, w, _| o.start(w))?;
         }
         *started = request.stream && self.output.as_ref().unwrap().headers_sent;
         self.wire.last_write = monotonic();

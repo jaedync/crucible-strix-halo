@@ -100,6 +100,7 @@ pub struct CompletionResponse {
     pub reasoning_calls: Option<String>,
     pub token_time: Value,
     pub headers_sent: bool,
+    started: bool,
     pub(crate) adapted: Option<String>,
     pub message: Option<Value>,
     pub sink: Option<Box<dyn Sink>>,
@@ -251,6 +252,7 @@ impl CompletionResponse {
             reasoning_calls: None,
             token_time: Value::Null,
             headers_sent: false,
+            started: false,
             adapted: None,
             message: None,
             sink,
@@ -318,6 +320,10 @@ impl CompletionResponse {
             return Ok(());
         }
         self.headers(wire)?;
+        if self.started {
+            return Ok(());
+        }
+        self.started = true;
         if self.request.kind == "chat" {
             self.chunk(wire, Value::Dict(dict! {"role" => "assistant", "content" => ""}), None, None, None, false)?;
         }
