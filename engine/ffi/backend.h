@@ -122,6 +122,7 @@ struct OpenRequest {
   int lookup = 0, lookup_min = 8;  // Optional batch-v1 prompt lookup.
   bool ablate = false;
   sampling::Phases phases;
+  uint64_t pause_id = 0;  // slot_generation of the paused event that this request resumes; 0: not given
   int top_logprobs = 0;
   std::optional<ConstraintSpec> constraint;
   int constraint_from = -1;

@@ -267,6 +267,8 @@ A native lookup never names another tenant, in memory or in `--state-dir`.
 3. **Next turn on another route or with 10 experts.** The lookup stops at the native prompt.
 4. **LIFO pause.** The pause keeps the history of the prompt. The resume matches only states of that history,
    and reads each missing row with the experts that it had before. The reply is published when the request ends.
+   Two pauses can have equal tokens and different histories, so the server sends the `slot_generation` of the paused
+   event back as `pause_id`. A client that does not send it gets the newest pause with these tokens.
 5. **Periodic checkpoints.** With `--state-dir`, a routed reply also gets the 512-token checkpoints.
 6. **Restart.** The histories are in memory only. After a restart the lookup tries the usual history,
    in which each span from `[THINK]` to `[/THINK]` is routed. Other histories read the reply again.

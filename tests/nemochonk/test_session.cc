@@ -3321,6 +3321,52 @@ static void CheckRoutedReplyPause(int close_after, PausedPeer peer = PausedPeer:
   }
 }
 
+// Two requests share a prompt and their first token, but one read a routed reply and the other read it again on the
+// native route. Each resume must follow its own history, also when the other request was cancelled.
+static void CheckPausesWithEqualTokens(bool cancel_first, bool swap) {
+  ProvenanceModel model;
+  model.text_by_position = true;
+  NemoPagedOptions opts;
+  opts.kv_pool_pages = 11;
+  NemoSession session(model, 1024, false, 512, true, 3, {}, opts);
+  auto prompt = RoutedPrompt(65, 14);
+  prompt.max_tokens = 100;
+  int cached = -1;
+  AppendTurn(prompt, ProvenTurn(session, model, prompt, &cached), 20, 1000);
+  auto admit = [&](uint64_t id, const OpenRequest& r) {
+    model.CheckOpened(r, session.Open(id, r).front().cached_tokens);
+    Events out;
+    while ((out = session.PrefillBatch({id})).empty()) {}
+    return std::pair{out[0].token, int(model.banks[model.selected].state)};
+  };
+  auto holder = RoutedPrompt(320, kTop);
+  holder.ids[0] = 77;
+  holder.max_tokens = 300;
+  admit(10, holder);
+  std::array<OpenRequest, 2> r{prompt, prompt};
+  std::array<int, 2> states{};
+  for (int i = 0; i < 2; ++i) {
+    r[i].cache_control = i ? "refresh" : "auto";  // The refresh reads the whole prompt again.
+    const auto [token, state] = admit(20 + i, r[i]);
+    r[i].ids.push_back(token);
+    r[i].phases.think_moe_start = int(prompt.ids.size());
+    r[i].max_tokens = 2;
+    states[i] = state;
+  }
+  assert(states[0] != states[1] && r[0].ids == r[1].ids);
+  for (int paused = 0; paused < 2;)
+    for (const auto& e : session.Step({10}))
+      if (e.kind == kEventPaused) r[e.request_id - 20].pause_id = e.slot_generation, ++paused;
+  session.Close(10);
+  for (int i : swap ? std::array{1, 0} : std::array{0, 1}) {
+    if (cancel_first && i == int(swap)) continue;
+    r[i].cache_control = "auto";
+    const auto [token, state] = admit(30 + i, r[i]);
+    assert(model.rows[state].parent == states[i]);
+    session.Close(30 + i);
+  }
+}
+
 static void CheckRoutedReplySpill() {
   namespace fs = std::filesystem;
   const auto dir = fs::temp_directory_path() / ("nemo-routed-reply-" + std::to_string(::getpid()));
@@ -3424,6 +3470,7 @@ static void CheckRandomRoutedReplies(uint32_t seed, bool spill, int events) {
         } else {
           c.open = c.started = false;
           c.paused = e.kind == kEventPaused;
+          c.r.pause_id = c.paused ? e.slot_generation : 0;
           pauses += c.paused;
           if (!c.paused) c.committed = c.r.ids.size() - 1;
         }
@@ -3515,6 +3562,7 @@ static void CheckRoutedReplies() {
   for (int close_after : {7, 500})
     for (auto peer : {PausedPeer::None, PausedPeer::Evict, PausedPeer::NativePrompt})
       CheckRoutedReplyPause(close_after, peer);
+  for (bool cancel : {false, true}) for (bool swap : {false, true}) CheckPausesWithEqualTokens(cancel, swap);
   CheckRoutedReplySpill();
   for (uint32_t seed : {1u, 2u, 3u}) CheckRandomRoutedReplies(seed, false, 4000);
   CheckRandomRoutedReplies(4, true, 1200);

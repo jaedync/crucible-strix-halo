@@ -173,6 +173,7 @@ class NemoSession final : public ffi::SessionBackend {
   };
   // A resumed request replays its tokens. Its state must come from the same history as before the pause.
   struct PausedRoutes {
+    uint64_t id = 0;  // slot_generation of the paused event
     std::vector<int> ids;
     size_t start = 0;  // where the paused reply began
     RouteHistory routes;
@@ -906,12 +907,14 @@ class NemoSession final : public ffi::SessionBackend {
   void NoteRoute(Slot& s, int row, bool routed) {
     if (s.reply_tenant && s.routes.Note(row, routed)) kv_pool_->SetSequenceChain(s.pool_seq_id, s.routes.Chain());
   }
-  // The server resubmits a paused request under a new ID, with the prompt, the tokens so far and think_moe_start.
+  // The server resubmits a paused request under a new request ID, with the prompt, the tokens so far and
+  // think_moe_start. Two pauses can have equal tokens and different histories, so pause_id decides. A client
+  // that does not send it gets the newest pause with these tokens.
   std::list<PausedRoutes>::iterator FindPausedRoutes(const ffi::OpenRequest& r, const StateTenant& reply_tenant,
                                                      const PromptRoute& route) {
     if (route.safe_prompt_tokens == r.ids.size()) return paused_routes_.end();
     return std::find_if(paused_routes_.begin(), paused_routes_.end(), [&](const PausedRoutes& p) {
-      return p.routes.route == reply_tenant && p.start == route.safe_prompt_tokens && p.ids.size() <= r.ids.size() &&
+      return (!r.pause_id || p.id == r.pause_id) && p.routes.route == reply_tenant && p.start == route.safe_prompt_tokens && p.ids.size() <= r.ids.size() &&
              PrefixMatches(p.ids, r.ids);
     });
   }
@@ -1990,7 +1993,7 @@ class NemoSession final : public ffi::SessionBackend {
     const size_t start = victim.route.safe_prompt_tokens;
     const bool prefilled = size_t(victim.cursor) >= victim.request.ids.size();
     if (victim.reply_tenant && (prefilled || victim.replay)) {
-      paused_routes_.push_front({prefilled ? victim.cache.ids : victim.request.ids, start,
+      paused_routes_.push_front({victim.progress.slot_generation, prefilled ? victim.cache.ids : victim.request.ids, start,
                                  victim.replay ? *victim.replay : victim.routes.Prefix(start)});
       if (paused_routes_.size() > kMaxPausedRoutes) paused_routes_.pop_back();
     }

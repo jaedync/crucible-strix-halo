@@ -343,6 +343,8 @@ pub struct EngineConfig {
     pub tool_sampling_multi_ready: bool,
     pub tool_match_ready: bool,
     pub think_moe_start_ready: bool,
+    /// The engine tells apart paused requests with equal tokens by the `slot_generation` of the pause.
+    pub pause_id_ready: bool,
     pub think_moe_top_k_max: i64,
     pub model: ModelInfo,
     pub model_reported: bool,
@@ -378,6 +380,7 @@ impl Default for EngineConfig {
             tool_sampling_multi_ready: false,
             tool_match_ready: false,
             think_moe_start_ready: false,
+            pause_id_ready: false,
             think_moe_top_k_max: 0,
             model: legacy_model(),
             model_reported: false,
@@ -478,6 +481,7 @@ pub fn validate_ready_base(config: &mut EngineConfig, ready: &Value) -> SchedRes
     config.think_moe_start_ready = config.model_reported
         && config.model.arch == "nemochonk"
         && matches!(ready.get("think_moe_start"), Some(Value::Int(1)));
+    config.pause_id_ready = config.think_moe_start_ready && matches!(ready.get("pause_id"), Some(Value::Int(1)));
     Ok(())
 }
 

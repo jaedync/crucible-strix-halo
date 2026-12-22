@@ -2610,6 +2610,7 @@ fn test_lifo_pause_resume_zero_lost_or_duplicated_tokens_and_cancel_while_paused
     assert!(!s.batch.active.contains_key(&2));
     assert_eq!(s.batch.paused.len(), 1);
     assert_eq!(s.batch.paused[0].generated_tokens, vec![60]);
+    assert_eq!(s.batch.paused[0].paused_generation, 2);
     assert_eq!(s.batch.free_contexts, vec![128]);
     // j2 received token 60 and NO terminal error/done (SSE connection stays open with keepalives!).
     let j2_ev0 = j2.events.get_nowait().expect("j2 token 60 delivered");
@@ -2700,6 +2701,7 @@ fn test_lifo_pause_resume_zero_lost_or_duplicated_tokens_and_cancel_while_paused
         paused_count: 1,
         paused_epoch: 10,
         original_request_id: 9,
+        paused_generation: 9,
     });
     j3.cancel_job();
     assert!(s.batch.sweep_cancelled());
@@ -2744,6 +2746,7 @@ fn test_single_session_pool_limit_and_kv_pool_status_refresh() {
         paused_count: 1,
         paused_epoch: 0,
         original_request_id: 7,
+        paused_generation: 7,
     });
     s.batch.waiting.push_back(job(r#"{"ids": [8, 9], "max_tokens": 4}"#));
     s.link.respond(|_| {
@@ -2860,6 +2863,7 @@ fn test_phase2c_audit_regressions_c1_h2_m1_m4_l2() {
             paused_count: 1,
             paused_epoch: 1,
             original_request_id: 4,
+            paused_generation: 4,
         });
         s.link.respond(|_| {
             vec![
@@ -3511,3 +3515,43 @@ fn test_issue_267_rejected_open_does_not_credit_peers_or_clear_owner() {
 
 #[allow(dead_code)] // a type check of the test seam
 fn _uses(_: LiveRequest, _: SubmitOptions) {}
+
+/// Two paused requests can have equal tokens and different state histories. The resume names its own pause.
+#[test]
+fn routed_resume_names_its_pause() {
+    for (ready, routed, expected) in [(true, true, Some(41)), (false, true, None), (true, false, None)] {
+        let mut s = scripted();
+        {
+            let mut config = s.batch.shared.config_mut();
+            config.think_moe_start_ready = true;
+            config.pause_id_ready = ready;
+        }
+        s.batch.free_contexts = vec![256];
+        s.batch.completion_epoch = 5;
+        let route = if routed { r#", "think_moe_top_k": 14"# } else { "" };
+        s.batch.paused.push_back(crate::sched::batch::PausedJob {
+            job: job(&format!(r#"{{"ids": [10, 11, 12], "max_tokens": 8{route}}}"#)),
+            original_prompt_len: 3,
+            original_max_tokens: 8,
+            generated_tokens: vec![80, 81],
+            paused_at: 0.0,
+            paused_count: 1,
+            paused_epoch: 1,
+            original_request_id: 4,
+            paused_generation: 41,
+        });
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(None::<Value>));
+        let sent = seen.clone();
+        s.link.respond(move |cmd| {
+            *sent.lock().unwrap() = Some(cmd.clone());
+            let rid = int_of(cmd.get("request_id")).unwrap();
+            vec![
+                v(&format!(r#"{{"event":"opened","request_id":{rid},"slot_generation":42,"slot_context":256,"cached_tokens":3}}"#)),
+                batch_end("open"),
+            ]
+        });
+        assert!(s.batch.admit().expect("the paused job resumes"));
+        let open = seen.lock().unwrap().clone().expect("open sent");
+        assert_eq!(int_of(open.get("request").and_then(|r| r.get("pause_id"))), expected);
+    }
+}
