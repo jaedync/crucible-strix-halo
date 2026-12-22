@@ -138,6 +138,7 @@ static_assert(sizeof(Workspace)<(1024ULL << 20));
 // allocation with the expanded matrix, not with the live K/V input.
 static_assert(kernels::g64::PanelRows(kChunk)==kChunk);
 static_assert(sizeof(gpu::Scratch::prepared)>=size_t(kChunk)*kDenseWidth*sizeof(uint16_t));
+static_assert(sizeof(gpu::Scratch::prepared)>=4*size_t(kChunk)*kWidth*sizeof(uint16_t));
 static_assert(sizeof(Workspace::mid)>=size_t(kChunk)*kDenseWidth*sizeof(uint16_t));
 static_assert(size_t(4096)*(kWidth+kChunk)<=size_t(kernels::kGdpInput)*kWidth);
 static_assert(offsetof(Workspace,mid)%16==0 && offsetof(Workspace,x)%16==0 &&
@@ -888,6 +889,9 @@ class Network final : public Model {
   // Smaller spans keep the existing prompt and decode projections.
   bool UsePanels(int m) const { return !exact_ && m>=128; }
   bool FuseDecode(int m) const { return !exact_ && !prefill_ && m<=gpu::kFusedRows; }
+  // A shorter pass cannot amortize expanding the weights. Both paths
+  // use the same ordered FP16 WMMA chain and output transform.
+  bool TrunkPanels(int m) const { return !exact_ && m>=768; }
   // Prompt panels change the arithmetic above four Q8 or six low-bit rows.
   bool DecodeProjection(int m) const { return pass_ || verifying_ || FuseDecode(m); }
   // Keep the existing workspace. FP32 W1 fits half as many routes as the
@@ -1103,6 +1107,10 @@ class Network final : public Model {
   }
   void Bf(float* y, const float* x, Plain w, int m, int n, int k=kWidth, bool round=true) {
 #ifdef __HIPCC__
+    if (w.sidecar && TrunkPanels(m)) {
+      HIP_OK(kernels::g64::ProjectTrunk(*w.sidecar,x,y,m,reinterpret_cast<uint16_t*>(a_->gpu.prepared),Tiles(),n));
+      return;
+    }
     if (w.sidecar) return sidecar_.Run([&](hipStream_t stream) {
       trunk::Project(*w.sidecar,x,y,m,0,nullptr,nullptr,DecodeProjection(m),stream);
     });
@@ -1170,7 +1178,8 @@ class Network final : public Model {
       float* mid=kPattern[i]=='E' && !Routed() ? a_->expert_mid : nullptr;
       gpu::WideDecode(a_->streams,{r.read,r.norm,y},second,write,wide_[i-1],mx,mid,m);
     } else if (!exact_ && i) {
-      if (m%128==0 && i<kPattern.size() && kPattern[i]=='M' && !plan_.layers[i].recurrent.sidecar.q) {
+      if (m%128==0 && i<kPattern.size() && kPattern[i]=='M' &&
+          (!plan_.layers[i].recurrent.sidecar.q || TrunkPanels(m))) {
         HIP_OK(kernels::ApplyWide<true>(nullptr,m,a_->packed_streams,{r.read,r.norm,y},second,write,wide_[i-1]));
         return true;
       }
@@ -1199,9 +1208,20 @@ class Network final : public Model {
   void Recurrent(const RecurrentWeights& w, int m, int layer, [[maybe_unused]] bool input_panel) {
 #ifdef __HIPCC__
     kernels::GdpRows io{};
-    const bool compact=!w.sidecar.q && UsePanels(m) && layer && !pass_ && !verifying_ &&
+    const bool compact=(w.sidecar.q ? TrunkPanels(m) : UsePanels(m)) && layer && !pass_ && !verifying_ &&
                        !fork_.Branched() && m%kernels::gdp_detail::kScanTile==0;
-    if (w.sidecar.q) {
+    if (w.sidecar.q && TrunkPanels(m)) {
+      auto* packed=reinterpret_cast<uint16_t*>(a_->gpu.prepared);
+      if (input_panel) {
+        const auto* input=reinterpret_cast<const uint16_t*>(a_->x);
+        w.sidecar.Panels(input,a_->expert_mid,m,compact,packed,Tiles());
+        HIP_OK(kernels::g64::ProjectLogits(w.logits,input,a_->routing,m));
+      } else {
+        w.sidecar.Panels(a_->x,a_->expert_mid,m,compact,packed,Tiles());
+        HIP_OK(kernels::g64::Project<true>(w.logits,a_->x,a_->routing,m,prefill_,DecodeProjection(m)));
+      }
+      io={a_->expert_mid,a_->routing,a_->heads,kernels::kGdpInput,kernels::kGdpLogits,kernels::kGdpOutput,true};
+    } else if (w.sidecar.q) {
       sidecar_.Run([&](hipStream_t stream) {
         w.sidecar.ProjectInto(a_->x,a_->expert_mid,m,DecodeProjection(m),stream);
       },[&] {
@@ -1333,6 +1353,11 @@ class Network final : public Model {
         HIP_OK(g::MultiplyAttention(packed,tile,a_->q,a_->k,a_->v,m));
         Bf(a_->ik,a_->x,w.ik,m,128);
         Norm(a_->ik,a_->ik,w.k_norm,m,128,w.k_bias);
+      } else if (w.q.sidecar && TrunkPanels(m)) {
+        auto* packed=Tiles()+size_t(4608)*kWidth;
+        HIP_OK(kernels::g64::ProjectTrunk(*w.q.sidecar,prepared,a_->q,m,packed,Tiles(),4096,a_->k,a_->v));
+        Bf(a_->ik,a_->x,w.ik,m,128);
+        Norm(a_->ik,a_->ik,w.k_norm,m,128,w.k_bias);
       } else if (w.q.sidecar) {
         sidecar_.Run([&](hipStream_t stream) {
           trunk::Project(*w.q.sidecar,prepared,a_->q,m,4096,a_->k,a_->v,DecodeProjection(m),stream);
@@ -1372,6 +1397,11 @@ class Network final : public Model {
       HIP_OK((kernels::g64::PreparedBatch<6,false>(w.out.q8,a_->heads,a_->update,m,a_->gpu.prepared)));
       return;
     }
+    if (w.out.sidecar && TrunkPanels(m)) {
+      auto* packed=reinterpret_cast<uint16_t*>(a_->gpu.prepared);
+      HIP_OK(kernels::g64::ProjectTrunk<true>(*w.out.sidecar,a_->heads,a_->update,m,packed,Tiles(),kWidth));
+      return;
+    }
 #endif
     const auto* input=Prepare(a_->heads,m*4096);
 #ifdef __HIPCC__
@@ -1395,6 +1425,16 @@ class Network final : public Model {
       if (m==8 && w.w1.n==kInner) Mx(a_->mid,Prepare(a_->x,m*kWidth),w.w1,m);
       else HIP_OK((kernels::g64::PreparedBatch<5,false>(w.w1.q8,a_->x,a_->mid,m,a_->gpu.prepared)));
       HIP_OK((kernels::g64::PreparedBatch<5,true>(w.w2.q8,a_->mid,a_->update,m,a_->gpu.prepared)));
+      return;
+    }
+    if (w.w1.sidecar && w.w2.sidecar && TrunkPanels(m)) {
+      // Keep the BF16 W1 boundary but fold MX preparation and the dense
+      // activation into the input transforms. Neither pass needs an FP32 copy.
+      auto* packed=reinterpret_cast<uint16_t*>(a_->gpu.prepared);
+      auto* mid=reinterpret_cast<uint16_t*>(a_->mid);
+      HIP_OK(kernels::g64::ProjectTrunk<true>(*w.w1.sidecar,a_->x,mid,m,packed,Tiles(),w.w1.n));
+      HIP_OK(kernels::g64::ProjectTrunk<true>(*w.w2.sidecar,mid,a_->update,m,packed,Tiles(),kWidth,
+                                                 nullptr,nullptr,a_->gpu.dense_activation));
       return;
     }
     if (!w.w1.sidecar && !w.w2.sidecar && UsePanels(m)) {

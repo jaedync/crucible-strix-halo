@@ -2,6 +2,7 @@
 #include "kernel_fixture.h"
 #include "../../engine/model/nemochonk/kernels/g64.h"
 #include "../../engine/model/nemochonk/kernels/head_screen.h"
+#include "../../engine/model/nemochonk/trunk_device.h"
 
 #include <algorithm>
 #include <cassert>
@@ -500,6 +501,142 @@ static void CheckScreen() {
   std::puts("PASS bounded target: ties, both formats, exceptional scales and activations");
 }
 
+struct StoreRows {
+  float* y;
+  int stride;
+  __device__ void operator()(int r,int c,float x) const { y[size_t(r)*stride+c]=x; }
+};
+
+// Compare the two packed MX boundaries with the separate production
+// preparation kernels. Use one partial and one full block of rows.
+static void CheckTrunkPreparation(crucible::LinJob j,const float* x,const std::vector<float>& input,
+                                  uint16_t* work,uint16_t* panel) {
+  constexpr int rows=259;
+  const int count=rows*j.I;
+  std::vector<uint16_t> bf(count);
+  for (int i=0;i<count;++i) bf[i]=format::Bfloat(input[i]);
+  Buffer<uint16_t> compact(bf),table(linear::kActivationCount),dense(table.n);
+  NK_CHECK(linear::InitActivationTable(table.ptr,dense.ptr));
+  Buffer<float> prepared(count),ref(size_t(rows)*j.O),out(ref.n+j.O);
+  Buffer<uint16_t> mid(ref.n+j.O);
+  j.src=prepared.ptr;
+  j.R=rows;
+  for (bool activate:{false,true}) {
+    if (activate) linear::InputKernel<true><<<count/256,256>>>(x,prepared.ptr,count,true);
+    else linear::InputKernel<false><<<count/256,256>>>(x,prepared.ptr,count,true);
+    NK_CHECK(hipGetLastError());
+    crucible::lin_fused::Launch<5>(j,StoreRows{ref.ptr,j.O},nullptr,true);
+    auto want=ref.Get();
+    if (activate) {
+      Poison(out);
+      NK_CHECK(g64::ProjectTrunk<true>(j,compact.ptr,out.ptr,rows,work,panel,j.O,nullptr,nullptr,dense.ptr));
+      for (auto& value:want) value=format::Expand(format::Bfloat(value));
+      CheckOutput(out,want,want.size());
+    } else {
+      Poison(mid);
+      NK_CHECK(g64::ProjectTrunk<true>(j,x,mid.ptr,rows,work,panel,j.O));
+      std::vector<uint16_t> bits;
+      for (float value:want) bits.push_back(format::Bfloat(value));
+      CheckOutput(mid,bits,bits.size());
+    }
+  }
+}
+
+// Short cached tails use FrontPrefill. Every long panel must have the same
+// BF16 result, including the last row of an incomplete workgroup.
+template<int K>
+static void CheckTrunkPanel(int in,int out,int splits) {
+  constexpr int batch=513;
+  std::mt19937 rng(in+out+K);
+  std::vector<uint32_t> codes(size_t(in/16)*(out/16)*crucible::TileDwords(K));
+  for (auto& v:codes) v=rng();
+  std::vector<uint16_t> gains[2]{std::vector<uint16_t>(in),std::vector<uint16_t>(out)};
+  for (auto& g:gains) for (auto& v:g) v=uint16_t((rng()&0x83ff)|(14+rng()%2)<<10);
+  std::vector<float> input(size_t(batch)*in);
+  for (auto& v:input) v=format::Expand(format::Bfloat((int(rng()%8193)-4096)/4097.f));
+  // Cover saturation of the dense clamp as well as its small-signal range.
+  for (size_t i=0;i<input.size();i+=17) input[i]=i%2 ? 40.f : -40.f;
+  Buffer<uint32_t> tiles(codes);
+  Buffer<uint16_t> suh(gains[0]),svh(gains[1]),panel(size_t(in)*out+128);
+  Buffer<uint16_t> work(size_t(g64::PanelRows(batch))*in);
+  Buffer<float> x(input),ref(size_t(batch)*out),y(ref.n+out);
+  crucible::LinJob j{tiles.ptr,reinterpret_cast<const __half*>(suh.ptr),reinterpret_cast<const __half*>(svh.ptr),
+                     x.ptr,reinterpret_cast<__half*>(work.ptr),nullptr,nullptr,nullptr,
+                     nullptr,0,in,out,K,splits,batch,in,out,crucible::kEpiStore};
+  crucible::lin_fused::Launch<K>(j,StoreRows{ref.ptr,out},nullptr,true);
+  auto want=ref.Get();
+  for (auto& v:want) v=format::Expand(format::Bfloat(v));
+  Poison(panel);
+  for (int rows:{5,83,103,128,257,512,513}) {
+    Poison(y);
+    NK_CHECK(g64::ProjectTrunk(j,x.ptr,y.ptr,rows,work.ptr,panel.ptr,out));
+    CheckOutput(y,want,size_t(rows)*out);
+  }
+  if (out==4608) {
+    Buffer<float> q(batch*4096+128),k(batch*256+128),v(k.n);
+    Poison(q); Poison(k); Poison(v);
+    NK_CHECK(g64::ProjectTrunk(j,x.ptr,q.ptr,batch,work.ptr,panel.ptr,4096,k.ptr,v.ptr));
+    std::vector<float> parts[3];
+    for (int r=0;r<batch;++r) {
+      const auto* row=want.data()+r*out;
+      parts[0].insert(parts[0].end(),row,row+4096);
+      parts[1].insert(parts[1].end(),row+4096,row+4352);
+      parts[2].insert(parts[2].end(),row+4352,row+out);
+    }
+    CheckOutput(q,parts[0],parts[0].size());
+    CheckOutput(k,parts[1],parts[1].size());
+    CheckOutput(v,parts[2],parts[2].size());
+  }
+  if (in==4096 && K==5) CheckTrunkPreparation(j,x.ptr,input,work.ptr,panel.ptr);
+  const auto got=panel.Get();
+  for (size_t i=size_t(in)*out;i<got.size();++i) assert(got[i]==0xa5a5);
+  j.K=6;
+  assert(g64::ProjectTrunk(j,x.ptr,y.ptr,batch,work.ptr,panel.ptr,out)==hipErrorInvalidValue);
+  std::printf("PASS exact trunk panel K=%d in=%d out=%d\n",K,in,out);
+}
+
+// GDP has four input scales and two output formats. Compare its shared
+// transform with four separate products, including a masked last panel.
+static void CheckTrunkGdp() {
+  namespace trunk=crucible::nemochonk::trunk;
+  constexpr int k=3072,n=trunk::kGdpStride,batch=259;
+  constexpr int widths[]={3072,9216,4608,1536};
+  std::mt19937 rng(168);
+  std::vector<float> input(batch*k);
+  std::vector<uint16_t> scales(4*k+n);
+  std::vector<uint32_t> codes(size_t(k/16)*(n/16)*crucible::TileDwords(5));
+  for (auto& x:input) x=format::Expand(format::Bfloat((int(rng()%8193)-4096)/4097.f));
+  for (auto& s:scales) s=uint16_t((rng()&0x83ff)|(14+rng()%2)<<10);
+  for (auto& word:codes) word=rng();
+  Buffer<float> x(input),ref(batch*n),out(ref.n+128);
+  Buffer<uint32_t> tiles(codes);
+  Buffer<uint16_t> gains(scales),panel(size_t(k)*9216),work(4*g64::PanelRows(batch)*k),mid(ref.n+128);
+  auto* gain=reinterpret_cast<const __half*>(gains.ptr);
+  crucible::LinJob jobs[4]{};
+  int col=0;
+  for (int i=0;i<4;++i) {
+    const auto offset=size_t(col/16)*(k/16)*crucible::TileDwords(5);
+    jobs[i]={tiles.ptr+offset,gain+i*k,gain+4*k+col,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,
+             0,k,widths[i],i==1 ? 4 : 5,3,batch,k,n,crucible::kEpiStore};
+    NK_CHECK(g64::ProjectTrunk(jobs[i],x.ptr,ref.ptr+col,batch,work.ptr,panel.ptr,n));
+    col+=widths[i];
+  }
+  const auto want=ref.Get();
+  trunk::GdpInput g{jobs,jobs+1,jobs+2,jobs+3};
+  Poison(out);
+  g.Panels(x.ptr,out.ptr,batch,false,work.ptr,panel.ptr);
+  CheckOutput(out,want,want.size());
+  constexpr int full=256;
+  Buffer<uint16_t> packed(full*k);
+  NK_CHECK(g64::PackInput<k>(x.ptr,packed.ptr,full));
+  Poison(mid);
+  g.Panels(packed.ptr,reinterpret_cast<float*>(mid.ptr),full,true,work.ptr,panel.ptr);
+  std::vector<uint16_t> bits(full*n);
+  for (size_t i=0;i<bits.size();++i) bits[i]=format::Bfloat(want[i]);
+  CheckOutput(mid,bits,bits.size());
+  std::puts("PASS shared GDP transforms and compact output");
+}
+
 // Q, K and V leave one product in three buffers. The values must equal
 // one contiguous output, also for a partial last block of rows.
 static void CheckAttentionSplit() {
@@ -529,6 +666,12 @@ static void CheckAttentionSplit() {
 }
 
 int main() {
+  CheckTrunkGdp();
+  CheckTrunkPanel<5>(1536,3072,3);
+  CheckTrunkPanel<5>(3072,4608,6);
+  CheckTrunkPanel<4>(3072,9216,3);
+  CheckTrunkPanel<5>(4096,3072,8);
+  CheckTrunkPanel<5>(12288,3072,12);
   CheckAttentionSplit();
   for (int bits:{4,5,6,8}) CheckPartialPanels(bits,3072);
   CheckPartialPanels(6,1536);
