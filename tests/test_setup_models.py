@@ -173,6 +173,21 @@ class SnapshotVerifyTest(Case):
         bad_ext = dict(ext, weight_map=dict(ext["weight_map"], **{"layers.1.engram.embed.weight": "../x.safetensors"}))
         (snap / "external_engram.json").write_text(json.dumps(bad_ext))
         self.assertEqual(self.state(snap, "external_engram.json"), "incomplete")
+        # Parity with formats.rs: num_hidden_layers=40 and null engram_layer_ids default to [1, 14]; invalid/duplicate lists fail closed.
+        (snap / "external_engram.json").unlink()
+        for cfg_text, expected_word in (
+            ('{"model_type": "deepseek_v41", "num_hidden_layers": 40}', "ngram_embedding.safetensors"),
+            ('{"model_type": "deepseek_v41", "engram_layer_ids": null}', "ngram_embedding.safetensors"),
+            ('{"model_type": "deepseek_v41", "text_config": {}}', "ngram_embedding.safetensors"),
+            ('{"model_type": "deepseek_v41", "engram_layer_ids": 1}', "engram_layer_ids"),
+            ('{"model_type": "deepseek_v41", "engram_layer_ids": [1, 1]}', "engram_layer_ids"),
+            ('{"model_type": "deepseek_v41", "num_hidden_layers": 40, "engram_layer_ids": [40]}', "engram_layer_ids"),
+        ):
+            with self.subTest(cfg=cfg_text):
+                (snap / "config.json").write_text(cfg_text)
+                self.assertEqual(self.state(snap, expected_word), "incomplete")
+        (snap / "config.json").write_text('{"model_type": "deepseek_v41", "num_hidden_layers": 43}')
+        self.assertEqual(self.state(snap), "ok")
 
     def test_setup_downloads_the_rest_of_a_partial_snapshot(self):
         add_engine(self.repo, *FAMILIES)

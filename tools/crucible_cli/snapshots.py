@@ -20,6 +20,7 @@ ENGRAM_TABLE = "ngram_embedding.safetensors"
 EXTERNAL_ENGRAM = "external_engram.json"
 EXTERNAL_ENGRAM_SHARD = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*\.safetensors")
 MAX_EXTERNAL_ENGRAM_BYTES = 64 * 1024
+DEEPSEEK_NUM_LAYERS = 40
 
 
 def hub_dir(env, home):
@@ -98,12 +99,29 @@ def _engram_problems(folder, config, weight_map):
     """DeepSeek-V4.1 keeps the Engram table in the shards (then the index names it), external_engram.json, or its own file."""
     if config.get("model_type") not in ("deepseek_v41", "deepseek_v41_text"):
         return []
-    text = config.get("text_config") or config
-    if isinstance(text, dict) and "engram_layer_ids" in text:
-        layers = text.get("engram_layer_ids")
+    raw_text = config.get("text_config")
+    if raw_text is None:
+        text = config
+    elif isinstance(raw_text, dict):
+        text = raw_text
     else:
-        num_layers = text.get("num_hidden_layers", 43) if isinstance(text, dict) else 43
-        layers = (1, 14) if num_layers == 43 else ()
+        return ["config.json (invalid text_config)"]
+    raw_num_layers = text.get("num_hidden_layers")
+    if raw_num_layers is None:
+        num_layers = DEEPSEEK_NUM_LAYERS
+    elif type(raw_num_layers) is int and raw_num_layers > 0:
+        num_layers = raw_num_layers
+    else:
+        return ["config.json (invalid num_hidden_layers)"]
+    raw_layers = text.get("engram_layer_ids")
+    if raw_layers is None:
+        layers = (1, 14) if num_layers == DEEPSEEK_NUM_LAYERS else ()
+    elif isinstance(raw_layers, list):
+        if any(type(n) is not int or n < 0 or n >= num_layers for n in raw_layers) or len(set(raw_layers)) != len(raw_layers):
+            return ["config.json (invalid engram_layer_ids)"]
+        layers = raw_layers
+    else:
+        return ["config.json (invalid engram_layer_ids)"]
     if not layers:
         return []
     wanted = [f"layers.{n}.engram.{part}" for n in layers for part in ("embed.weight", "embed.scale")]

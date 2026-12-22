@@ -496,34 +496,43 @@ fn valid_external_engram_shard(file: &str) -> bool {
 
 fn check_external_engram_manifest(dir: &Path, engram_layer_ids: &[i64]) -> Result<(), String> {
     let manifest = dir.join("external_engram.json");
-    let meta = fs::metadata(&manifest).map_err(|_| "unreadable external_engram.json")?;
-    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_EXTERNAL_ENGRAM_MANIFEST_BYTES {
+    let file = File::open(&manifest).map_err(|_| "unreadable external_engram.json")?;
+    let meta = file.metadata().map_err(|_| "unreadable external_engram.json")?;
+    if !meta.is_file() {
         return Err("invalid external_engram.json size or type".into());
     }
-    let text = fs::read_to_string(&manifest).map_err(|_| "unreadable external_engram.json")?;
-    let doc = pyjson::loads(&text).map_err(|_| "invalid external_engram.json")?;
+    let mut raw = Vec::new();
+    file.take(MAX_EXTERNAL_ENGRAM_MANIFEST_BYTES + 1)
+        .read_to_end(&mut raw)
+        .map_err(|_| "unreadable external_engram.json")?;
+    if raw.is_empty() || raw.len() as u64 > MAX_EXTERNAL_ENGRAM_MANIFEST_BYTES {
+        return Err("invalid external_engram.json size or type".into());
+    }
+    let text = std::str::from_utf8(&raw).map_err(|_| "invalid external_engram.json")?;
+    let doc = pyjson::loads(text).map_err(|_| "invalid external_engram.json")?;
     let map = doc
         .get("weight_map")
         .and_then(Value::as_dict)
         .filter(|m| !m.is_empty())
         .ok_or("missing or empty weight_map in external_engram.json")?;
-    let expected = engram_layer_ids.len().saturating_mul(2);
-    if map.len() != expected {
+    let mut expected_keys = HashSet::with_capacity(engram_layer_ids.len().saturating_mul(2));
+    for &lid in engram_layer_ids {
+        expected_keys.insert(format!("layers.{lid}.engram.embed.weight"));
+        expected_keys.insert(format!("layers.{lid}.engram.embed.scale"));
+    }
+    if map.len() != expected_keys.len() {
         return Err("incomplete or unexpected entries in external_engram.json".into());
     }
     let mut shards = HashSet::new();
-    for &lid in engram_layer_ids {
-        for suffix in ["embed.weight", "embed.scale"] {
-            let key = format!("layers.{lid}.engram.{suffix}");
-            let file = map
-                .get(&key)
-                .and_then(Value::as_str)
-                .ok_or_else(|| format!("missing external Engram tensor {key:?} in external_engram.json"))?;
-            if !valid_external_engram_shard(file) {
-                return Err(format!("invalid external Engram shard {file:?} in external_engram.json"));
-            }
-            shards.insert(file);
+    for key in &expected_keys {
+        let file = map
+            .get(key)
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("missing external Engram tensor {key:?} in external_engram.json"))?;
+        if !valid_external_engram_shard(file) {
+            return Err(format!("invalid external Engram shard {file:?} in external_engram.json"));
         }
+        shards.insert(file);
     }
     let ext_dir = dir.join("external_engram");
     for file in shards {
@@ -1617,6 +1626,14 @@ mod tests {
             fs::write(snap_ext.join("external_engram.json"), bad).unwrap();
             assert!(!snapshot_complete(&snap_ext), "expected invalid manifest to fail: {bad}");
         }
+        // Oversized external_engram.json (> 64 KiB) fails closed.
+        fs::write(snap_ext.join("external_engram.json"), vec![b' '; 65 * 1024]).unwrap();
+        assert!(!snapshot_complete(&snap_ext));
+        // Duplicate engram_layer_ids in config.json fail closed (matching C++ config.h).
+        fs::write(snap_ext.join("external_engram.json"), ext_manifest).unwrap();
+        fs::write(snap_ext.join("config.json"), r#"{"model_type":"deepseek_v41","engram_layer_ids":[1,1]}"#).unwrap();
+        let err = check_snapshot(&snap_ext).unwrap_err();
+        assert!(err.contains("duplicate engram_layer_id"), "unexpected err={err}");
 
         // 4. DeepSeek-V4.1 checkpoint with explicit empty engram_layer_ids does not require Engram files.
         let snap_no_engram = dir.join("no-engram");
