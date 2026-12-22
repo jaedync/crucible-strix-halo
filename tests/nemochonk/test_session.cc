@@ -3692,8 +3692,33 @@ int main(int argc,char** argv) {
   CheckLookup();
   for (int width=1;width<=kMaxSlots;++width) {
     assert(UseBatchDraft(width,true)==(width<=8));
-    assert(UseBatchDraft(width,false)==(width<6));
+    assert(UseBatchDraft(width,false)==(width<=8));
+    assert(BatchDraftDepth(width,true)==(width<=8 ? 3 : 0));
+    const int depth = BatchDraftDepth(width,false);
+    if (width<6) assert(depth==3);
+    else if (width<=7) assert(depth==2);
+    else if (width==8) assert(depth==1);
+    else assert(depth==0);
+    if (depth>0) assert(width*(1+depth)<=kPackedRows);
   }
+  assert(BatchDraftDepth(0,false)==0);
+  // Direct DecodeBatch callers may still request depth 3. ProposeBatch caps
+  // each row to BatchDraftDepth so C=6..8 default mode stays degraded.
+  for (int width=1;width<=kMaxSlots;++width) {
+    for (int requested=0;requested<=3;++requested) {
+      const int exact_steps=BatchProposeDepth(requested,width,true);
+      const int default_steps=BatchProposeDepth(requested,width,false);
+      if (width<=8) assert(exact_steps==requested);
+      else assert(exact_steps==0);
+      if (width<6) assert(default_steps==requested);
+      else if (width<=7) assert(default_steps==(requested<2 ? requested : 2));
+      else if (width==8) assert(default_steps==(requested<1 ? requested : 1));
+      else assert(default_steps==0);
+      if (default_steps>0) assert(width*(1+default_steps)<=kPackedRows);
+    }
+  }
+  assert(BatchProposeDepth(3,0,false)==0);
+  assert(BatchProposeDepth(-1,4,false)==0);
   assert(!ExtendDraft(0,1.99f) && ExtendDraft(0,2.f));
   assert(!ExtendDraft(1,2.99f) && ExtendDraft(1,3.f));
   assert(!ExtendDraft(1,NAN));
