@@ -210,6 +210,39 @@ fn text_and_calls_keep_their_order_in_each_api() {
     }
 }
 
+/// Qwen 4 on the GPU host: a call in the <invoke> form ends the turn, after a damaged wrapper tag.
+#[test]
+fn a_qwen4_invoke_block_is_a_call_in_each_api() {
+    let call = ["<invoke name=\"re", "ad\">\n<parameter name=\"path\">a.py</parameter>\n</inv", "oke>", "\n</function_calls>"];
+    let before = ["</think>", "I read it.\n\n", "function_calls>\n"];
+    let ends_turn: Vec<&str> = before.iter().chain(&call).copied().collect();
+    let example: Vec<&str> = ends_turn.iter().copied().chain(["\nis the form."]).collect();
+    for (pieces, count) in [(&ends_turn, 1), (&example, 0)] {
+        for stream in [false, true] {
+            let got = chat(stream, pieces, "");
+            let want: Vec<String> = vec![r#"{"path":"a.py"}"#.to_string(); count];
+            let reason = if count == 1 { "tool_calls" } else { "stop" };
+            assert_eq!((got.calls, got.reason.as_str(), got.fallback), (want, reason, false), "{pieces:?}");
+            assert!(got.content.starts_with("I read it.\n\nfunction_calls>\n"), "{}", got.content);
+            assert_eq!(got.content.contains("<invoke"), count == 0, "{}", got.content);
+            let messages = json(&format!(
+                r#"{{"model":"crucible","max_tokens":1000,"thinking":{{"type":"adaptive"}},"messages":[{{"role":"user","content":"Read"}}],"stream":{stream},"tools":[{{"name":"read","input_schema":{{"type":"object","properties":{{"path":{{"type":"string"}}}}}}}}]}}"#
+            ));
+            let responses = json(&format!(
+                r#"{{"input":"Read","reasoning":{{"effort":"high"}},"stream":{stream},"tools":[{{"type":"function","name":"read","strict":false,"parameters":{{"type":"object","properties":{{"path":{{"type":"string"}}}}}}}}]}}"#
+            ));
+            for (path, body, mark) in [
+                (MESSAGES, messages, r#""type": "tool_use""#),
+                (RESPONSES_PATH, responses, r#""type": "function_call""#),
+            ] {
+                let trace = run(path, &body, true, pieces, "qwen4", 0);
+                assert_eq!(trace.status, [200], "{:?}", trace.writes);
+                assert_eq!(trace.writes.concat().contains(mark), count == 1, "{path} stream={stream}");
+            }
+        }
+    }
+}
+
 /// Flash-Next in Open WebUI: a line end before the ">" of a parameter tag. Each API gives the whole call in both modes.
 #[test]
 fn a_respelled_tag_is_a_call_in_each_api() {

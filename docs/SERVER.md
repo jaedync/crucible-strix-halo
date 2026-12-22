@@ -770,15 +770,20 @@ Without a grammar, the server also reads these call forms, which other models an
   strict. The same rule applies at the end of reasoning that has no `</think>`. DSML text in prose, in closed
   reasoning or in the value of a DSML parameter stays text.
 
+- For Qwen 4: a call in the Anthropic form (see below). It is a call only when it starts a line outside a Markdown code
+  block, ends the turn (`</function_calls>` can follow it), and holds valid calls with the exact names of advertised
+  functions that are not strict. If a call in the form of the template comes before it, it stays text.
+
 A parameter value without its end tag must not take the end tag of the next call. A value that contains the start of
 another call up to its first parameter (for example `<function=read><parameter=path>`), a line that starts with the tag
 of an advertised parameter, a damaged end tag before such a tag, or the tag of an advertised parameter that the call
 does not give, makes the call an `incomplete_call`. Other single tags in a value are data, and so are all tags in a JSON
-value. In a GLM value, only the GLM argument tags count, so a quoted `<function=...>` call is data. A tool with `strict: true` needs the template spelling of all tags.
+value. In a GLM value, only the GLM argument tags count, so a quoted `<function=...>` call is data. A tool with
+`strict: true` needs the template spelling of all tags.
 
 The first malformed call ends the calls. The valid calls before it stand. Its text and all later text are `content`, and
 the usage has `tool_call_fallback: true`.
-The server also reads a call in the Anthropic form (`<invoke name="read">`, then `<parameter name="path">a.py</parameter>`
+For Checkpoint models, the server also reads a call in the Anthropic form (`<invoke name="read">`, then `<parameter name="path">a.py</parameter>`
 tags, then `</invoke>`), as some agent clients and models write it (contributed by dineshr93).
 It gets the same checks as a checkpoint call and goes out whole.
 Prose that names the tag (the start tag and then text that is not a parameter tag) stays content.

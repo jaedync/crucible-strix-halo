@@ -649,6 +649,85 @@ fn a_quoted_xml_call_in_a_glm_value_is_data() {
     }
 }
 
+fn invoke(name: &str, parameters: &str) -> String {
+    format!("<invoke name=\"{name}\">\n{parameters}</invoke>")
+}
+
+const PATH_A: &str = "<parameter name=\"path\">a</parameter>\n";
+
+/// Qwen 4 can write the <invoke> form in place of its own (it did so on the GPU host, with a damaged wrapper tag).
+#[test]
+fn qwen4_reads_invoke_calls_that_end_the_turn() {
+    let one = invoke("read", PATH_A);
+    let two = format!("{one}\n{}", invoke("ping", ""));
+    for (before, calls, after) in [
+        ("", &one, ""),
+        ("I read it.\n\nfunction_calls>\n", &one, "\n</function_calls>"),
+        ("<function_calls>\n", &two, "\n</function_calls>\n"),
+        ("```xml\nx\n```\n", &two, "\n"),
+    ] {
+        let got = run(Flavor::Qwen4, &format!("{before}{calls}{after}"), "stop");
+        let want = if calls == &one { vec![read("a")] } else { vec![read("a"), ping()] };
+        assert_eq!((got.calls, got.reason.as_str(), got.invalid), (want, "tool_calls", None), "{before}{calls}");
+        let after = if after.trim().is_empty() { "" } else { after };
+        assert_eq!(got.content.trim_end(), format!("{before}{after}").trim_end());
+    }
+}
+
+/// An example, a mention or a faulty block is text, and it does not mark the turn as a failed call.
+#[test]
+fn other_invoke_text_of_qwen4_stays_text() {
+    let one = invoke("read", PATH_A);
+    let nested = PATH_A.replace('a', &format!("\n{one}\n"));
+    for text in [
+        format!("```xml\n{one}\n```"),
+        format!("```xml\n{one}"),
+        format!("Use {one}"),
+        format!("    {one}"),
+        format!("{one}\nThis is the form."),
+        format!("{one}\n</function_calls> is the end."),
+        format!("{one}{}", invoke("other", "")),
+        format!("{}\n{one}", invoke("other", "")),
+        format!("{one}\n<invoke name=\"read\">\n<parameter name=\"path\">b"),
+        invoke("other", PATH_A),
+        invoke("other", &nested),
+        invoke("read", ""),
+        invoke("read", "<parameter name=\"path\">a</parameter><parameter name=\"offset\">x</parameter>"),
+        invoke("read", "oops"),
+        "<invoke name=\"read\">\n<parameter name=\"path\">a</parameter>".into(),
+        "<invoke name=\"read\"> starts a call.".into(),
+    ] {
+        let got = run(Flavor::Qwen4, &text, "stop");
+        assert_eq!((got.calls, got.content.as_str(), got.invalid), (vec![], text.as_str(), None), "{text}");
+    }
+    assert_eq!(run(Flavor::Qwen4, &one, "length").calls, [], "a cut turn");
+    let ping = format!("{}\n", invoke("ping", ""));
+    assert_eq!(run(Flavor::Qwen4, &ping.repeat(128), "stop").calls.len(), 128);
+    let got = run(Flavor::Qwen4, &ping.repeat(200), "stop");
+    assert_eq!((got.calls, got.invalid.as_deref()), (vec![], Some("too_many_calls")));
+    // A call in the form of the template decides the turn.
+    let own = call(Flavor::Qwen4, "b");
+    assert_eq!(run(Flavor::Qwen4, &format!("{own}\n{one}"), "stop").calls, [read("b")]);
+    assert_eq!(run(Flavor::Qwen4, &format!("{one}\n{own}"), "stop").calls, [read("b")]);
+}
+
+#[test]
+fn qwen4_invoke_calls_need_a_request_that_permits_them() {
+    let text = invoke("read", PATH_A);
+    let calls = |change: &dyn Fn(&mut ToolRequest)| {
+        let mut req = request();
+        change(&mut req);
+        [false, true].map(|stream| run_with(Flavor::Qwen4, &req, stream, &[&text], "stop").calls.len())
+    };
+    assert_eq!(calls(&|_| {}), [1, 1]);
+    assert_eq!(calls(&|req| req.constraint = true), [0, 0]);
+    assert_eq!(calls(&|req| req.tool_choice = Value::str("none")), [0, 0]);
+    let strict = r#"[{"type":"function","function":{"name":"read","strict":true,"parameters":{"type":"object",
+        "properties":{"path":{"type":"string"}},"required":["path"],"additionalProperties":false}}}]"#;
+    let strict = pyjson::loads(strict).unwrap().as_list().unwrap().to_vec();
+    assert_eq!(calls(&|req| req.tools = strict.clone()), [0, 0]);
+}
+
 /// The start tag after a call that lacks its end tag can be a mention. Only a call after it ends the first call.
 #[test]
 fn a_tag_mention_does_not_release_an_unfinished_call() {
@@ -861,6 +940,9 @@ fn repeated_markers_take_linear_time() {
         (Flavor::Glm5Next, value("<tool_call>")),
         (Flavor::Qwen4, param("<tool_call>")),
         (Flavor::Checkpoint, (ping, "    ", "")),
+        (Flavor::Qwen4, ("", "<invoke name=\"read\">\n<parameter name=\"path\">\n", "")),
+        (Flavor::Qwen4, ("", "<invoke name=\"ping\">\n</invoke>\n", "")),
+        (Flavor::Qwen4, ("<invoke name=\"ping\">\n</invoke>", "\n", "x")),
         (Flavor::DeepseekV41, ("<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"ping\">", "<｜DSML｜ ", "")),
         (Flavor::DeepseekV41, (block, "<｜DSML｜ calls>\n", block_end)),
         (Flavor::DeepseekV41, (block, "</｜DSML｜ calls>\n", block_end)),
@@ -915,6 +997,13 @@ fn fragments(flavor: Flavor) -> Vec<String> {
         parts.push(r#"<tool_call>{"name":"#.into());
         parts.push("<tool_call>".into());
         parts.push("</tool_call>".into());
+        parts.push(format!("\n{}", invoke("read", PATH_A)));
+        parts.push(format!("\n{}\n</function_calls>", invoke("ping", "")));
+        parts.push("\n<invoke name=\"read\">".into());
+        // On its own line: in a line, one tag of a given parameter is data in the value before it.
+        parts.push(format!("\n{PATH_A}"));
+        parts.push("</invoke>".into());
+        parts.push("\n```\n".into());
     }
     parts
 }

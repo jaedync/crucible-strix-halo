@@ -36,6 +36,8 @@ static JSON_HEAD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"\A\s*(?:\[\s*
 
 #[path = "lenient_dsml.rs"]
 mod dsml_calls;
+#[path = "lenient_invoke.rs"]
+mod invoke_calls;
 #[path = "lenient_json.rs"]
 mod json_calls;
 
@@ -56,8 +58,10 @@ pub(super) struct Lenient {
     sites: Vec<usize>,
     /// White space (or one closing fence) after a call: content only if prose follows.
     gap: Option<Gap>,
-    /// The code blocks of the content (DeepSeek only).
+    /// The code blocks of the content (DeepSeek and Qwen 4 only).
     lines: Lines,
+    /// The <invoke> tags of Qwen 4 that are text. Each can cost a search to the end of the text, so their number has a limit.
+    quoted: usize,
     /// The reason code of the malformed call that ended the calls.
     broken: Option<&'static str>,
     /// pending starts with a call (or a spelled DSML block) that is still open.
@@ -293,7 +297,7 @@ impl ToolOutput {
 
     fn show(&mut self, text: &str) {
         self.content.push_str(text);
-        if self.flavor == Flavor::DeepseekV41 {
+        if matches!(self.flavor, Flavor::DeepseekV41 | Flavor::Qwen4) {
             self.lenient.lines.push(text);
         }
     }
@@ -387,7 +391,15 @@ impl ToolOutput {
                 at = ready;
                 break;
             };
-            let step = self.read(&text, marker, end)?;
+            let step = if self.flavor == Flavor::Qwen4 && text[marker..].starts_with(INVOKE_START) {
+                let mut lines = self.lenient.lines;
+                lines.push(&text[at..marker]);
+                let step = self.invokes_at_end(lines, &text, marker, end)?;
+                self.lenient.quoted += usize::from(matches!(step, Step::Prose(_)));
+                step
+            } else {
+                self.read(&text, marker, end)?
+            };
             let prose = if let Step::Prose(n) = step { marker + n } else { marker };
             self.note(&text[at..prose]);
             self.prose(&text[at..prose]);
@@ -416,6 +428,9 @@ impl ToolOutput {
     /// The call at text[at..], which starts with a call tag.
     fn read(&self, text: &str, at: usize, end: End) -> ToolResult<Step> {
         if text[at..].starts_with(INVOKE_START) {
+            if self.flavor == Flavor::Qwen4 {
+                return self.invokes_at_end(self.lenient.lines, text, at, end);
+            }
             return self.read_invoke(text, at, end);
         }
         let from = at + START.len();
