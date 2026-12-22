@@ -72,6 +72,7 @@ impl ToolOutput {
     /// The DSML block at the start of pending.
     pub(super) fn read_dsml(&self, end: End) -> ToolResult<Step> {
         let (text, markers) = (self.pending.as_str(), self.dsml_prose.markers());
+        let markers = if self.lenient.exact { markers } else { markers.respelled() };
         let stop = match dsml::block_extent(text, markers, false) {
             Extent::Closed(stop) => stop,
             Extent::Crossed(_) => return Ok(Step::Broken("incomplete_call")),
@@ -95,30 +96,45 @@ impl ToolOutput {
         }
         let text = self.pending.as_str();
         // A real block decides the turn: the text before it is prose.
-        let mut from = 0;
+        let start = self.dsml_prose.held_newlines();
+        let mut from = start;
         while let Some(tag) = dsml::block_tag(text, from, text.len(), false) {
             if markers.at(tag.start + 1) {
                 return Ok(Spelled::None);
             }
             from = tag.end;
         }
-        self.spelled_in(self.lenient.lines.clone(), text, end)
+        self.spelled_in(self.lenient.lines, text, start, end)
     }
 
     fn refuses_calls(&self) -> bool {
         self.request.tool_choice.as_str() == Some("none")
     }
 
-    /// lines: the code blocks of the text before. The scan goes on after a block that is no call, so a block in the
-    /// value of its parameters is never a call.
-    fn spelled_in(&self, mut lines: Lines, text: &str, end: End) -> ToolResult<Spelled> {
-        let (mut from, mut read) = (0, 0);
+    /// lines: the code blocks of the text before. from: the text before it holds only newlines. A block in the value of a
+    /// parameter is never a call, also if the block around that value is no call.
+    fn spelled_in(&self, mut lines: Lines, text: &str, mut from: usize, end: End) -> ToolResult<Spelled> {
+        let mut read = 0;
         while let Some(at) = text[from..].find('<').map(|i| from + i) {
             from = at + 1;
+            let value = match dsml::param_head_at(text, at, true) {
+                dsml::Probe::Ok(head) => Some(dsml::param_close(text, head.end)),
+                dsml::Probe::More => Some(None),
+                dsml::Probe::No => dsml::starts_marker(&text[at..]).then_some(None),
+            };
+            match value {
+                Some(Some(close)) => {
+                    from = close.end;
+                    continue;
+                }
+                Some(None) if end == End::Unknown => return Ok(Spelled::Hold(Hold { at, closed: false })),
+                Some(None) => return Ok(Spelled::None),
+                None => {}
+            }
             let open = match dsml::block_tag_at(text, at, false) {
                 dsml::Probe::Ok(_) => true,
                 dsml::Probe::More => end == End::Unknown,
-                dsml::Probe::No => end == End::Unknown && dsml::starts_marker(&text[at..]),
+                dsml::Probe::No => false,
             };
             if !open {
                 continue;
@@ -132,7 +148,7 @@ impl ToolOutput {
                 return Ok(Spelled::Hold(Hold { at, closed: false }));
             }
             let block = &text[at..];
-            let closed = match dsml::block_extent(block, Markers::default(), true) {
+            let closed = match dsml::block_extent(block, Markers::default().respelled(), true) {
                 Extent::Closed(stop) if !blank(&block[stop..]) => {
                     from = at + stop;
                     continue;
@@ -148,7 +164,7 @@ impl ToolOutput {
                 return Ok(if end == End::Unknown { hold } else { Spelled::None });
             }
             let (mut soft, mut b) = (Vec::new(), WorkBudget::new());
-            let (block, soft_out, markers) = (pystr::strip(block), Some(&mut soft), Markers::default());
+            let (block, soft_out, markers) = (pystr::strip(block), Some(&mut soft), Markers::default().respelled());
             let calls = dsml::parse_marked_block(block, &self.definitions, &mut b, soft_out, markers, Ends::Turn, true);
             return Ok(match calls {
                 Ok(calls) if soft.is_empty() => Spelled::Calls(at, calls),
@@ -168,7 +184,7 @@ impl ToolOutput {
             return Ok(None);
         }
         let text = format!("{reasoning}{}", self.pending);
-        Ok(match self.spelled_in(Lines::default(), &text, End::Turn)? {
+        Ok(match self.spelled_in(Lines::default(), &text, 0, End::Turn)? {
             Spelled::Calls(at, calls) if self.check_policy(&calls).is_ok() => Some(text[at..].to_string()),
             _ => None,
         })

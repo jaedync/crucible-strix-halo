@@ -394,7 +394,7 @@ For models with a thinking end tag, the server separates the output at that tag:
   reasoning, not only the last one. From the first call on, the reasoning must be calls only: call, prose, call, end
   of turn makes no call, and the guard keeps the token as before. The `<invoke>` form counts. A forced `tool_choice`
   gets the policy check, and `tool_call_from_reasoning` is a count, not `true`. In a request with a call grammar, only
-  complete calls of advertised functions in the checkpoint form count.
+  complete calls of advertised functions in the checkpoint form or the `<invoke>` form count.
 
 By default, thinking can use the full token limit. To reserve tokens for the answer:
 
@@ -755,12 +755,25 @@ Without a grammar, the server also reads these call forms, which other models an
 - Prose before, between and after calls. The prose is `content` and the calls stay valid. White space between calls is
   dropped.
 - A call that lacks only its end tags (`</function>`, `</tool_call>`, or the DSML end tags) when the model ends its
-  turn or starts the next call. The call must match its schema, and its tool must not be strict. A call that
-  `max_tokens` or a `stop` string cuts, or that ends inside a parameter, stays an `incomplete_call`.
+  turn. The call must match its schema, and its tool must not be strict. A call that lacks only `</tool_call>` also
+  ends where the next call starts: at `<tool_call>` with a function tag, a JSON object or a GLM name and argument after
+  it. A `<tool_call>` with other text after it is a mention. A call that `max_tokens` or a `stop` string cuts before
+  that point, or that ends inside a parameter, stays an `incomplete_call`.
+- White space or line ends around the name in `<function=NAME>` and `<parameter=NAME>`, for example a line end before
+  the `>`. The name itself must be on one line.
+- A DSML parameter tag without its `string` attribute (`<｜DSML｜ parameter name="limit">5`), or with a colon in place
+  of the attribute and the `>` (`<｜DSML｜ parameter name="limit": 5`). The schema then gives the type of the value: a
+  declared string is text, and other values are JSON if they parse. A JSON string after a colon gives its content.
 - A DeepSeek DSML block that the model spells with ordinary tokens. It is a call only when it starts a line outside a
   Markdown code block, ends the turn, and holds valid calls with the exact names of advertised functions that are not
-  strict. The same rule applies at the end of reasoning that has no `</think>`. DSML text in prose or in closed
-  reasoning stays text.
+  strict. The same rule applies at the end of reasoning that has no `</think>`. DSML text in prose, in closed
+  reasoning or in the value of a DSML parameter stays text.
+
+A parameter value without its end tag must not take the end tag of the next call. A value that contains the start of
+another call up to its first parameter (for example `<function=read><parameter=path>`), a line that starts with the tag
+of an advertised parameter, a damaged end tag before such a tag, or the tag of an advertised parameter that the call
+does not give, makes the call an `incomplete_call`. Other single tags in a value are data, and so are all tags in a JSON
+value. A tool with `strict: true` needs the template spelling of all tags.
 
 The first malformed call ends the calls. The valid calls before it stand. Its text and all later text are `content`, and
 the usage has `tool_call_fallback: true`.

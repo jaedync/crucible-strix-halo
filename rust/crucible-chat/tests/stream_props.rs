@@ -250,6 +250,37 @@ fn a_cut_parameter_cannot_consume_the_next_call() {
     }
 }
 
+/// A match of the standalone parser ends at the first end tags of its own call.
+#[test]
+fn qwen4_tool_parser_keeps_each_call_in_its_own_block() {
+    let tools = tools();
+    let next = "<tool_call>\n<function=read>\n<parameter=path>\nc.py\n</parameter>\n</function>\n</tool_call>";
+    for (first, want) in [
+        ("<tool_call>\n<function=read>\n</function>\n</tool_call>", vec!["{}", r#"{"path": "c.py"}"#]),
+        (
+            "<tool_call>\n<function=read>\n<parameter=path>\na\n</parameter></function></tool_call>",
+            vec![r#"{"path": "a"}"#, r#"{"path": "c.py"}"#],
+        ),
+        // A value on its own lines keeps an end tag inside a line. A value that lacks the line end still ends its call.
+        (
+            "<tool_call>\n<function=read>\n<parameter=path>\n'</parameter></function></tool_call>'\n</parameter>\n</function>\n</tool_call>",
+            vec![r#"{"path": "'</parameter></function></tool_call>'"}"#, r#"{"path": "c.py"}"#],
+        ),
+        ("<tool_call><function=read><parameter=path>\na</parameter></function></tool_call>", vec![r#"{"path": "\na"}"#, r#"{"path": "c.py"}"#]),
+        ("<tool_call>\n<function=read>\n", vec![r#"{"path": "c.py"}"#]),
+    ] {
+        let text = format!("{first}\n{next}");
+        let whole = Qwen4ToolParser::detect_and_parse(&text, &tools).unwrap();
+        assert_eq!(whole.calls.iter().map(|c| c.parameters.as_str()).collect::<Vec<_>>(), want, "{first}");
+        for (cut, _) in text.char_indices() {
+            let mut parser = Qwen4ToolParser::new();
+            let mut calls = parser.parse_streaming_increment(&text[..cut], &tools).unwrap().calls;
+            calls.extend(parser.parse_streaming_increment(&text[cut..], &tools).unwrap().calls);
+            assert_eq!(calls, whole.calls, "{first} at {cut}");
+        }
+    }
+}
+
 proptest! {
     #![proptest_config(ProptestConfig { cases: 768, ..ProptestConfig::default() })]
 

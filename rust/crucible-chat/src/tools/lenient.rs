@@ -4,24 +4,40 @@
 //! A step without the end of the output decides only what no later text can change, so the splits do not matter.
 use super::super::fences::Lines;
 use super::super::frame::{
-    block_end, delimited_end, match_at, space_end, strict_parameters, strict_value_close, Scan, END, FUNCTION,
-    FUNCTION_CLOSE, FUNCTION_OPEN, INVOKE_END, INVOKE_START, PARAMETER, PARAMETER_CLOSE, PARAMETER_OPEN, START,
+    block_end, delimited_end, space_end, strict_parameters, strict_value_close, Scan, END, FUNCTION_CLOSE,
+    FUNCTION_OPEN, INVOKE_END, INVOKE_START, PARAMETER_CLOSE, PARAMETER_OPEN, START,
 };
 use super::super::qwen4::parse_qwen4_function;
-use super::super::schema::{json_value, matches, whole_numbers, WorkBudget};
-use super::super::{dict_get, held_suffix, malformed, new_call_id, ToolError, ToolResult, EMPTY_DICT};
+use super::super::schema::{resolve, WorkBudget};
+use super::super::{dict_get, held_suffix, malformed, ToolError, ToolResult, EMPTY_DICT};
 use super::{
-    call_name, call_value, parse_function, pass_name, strict_json, tool_calls_delta, unchecked, Flavor, ToolOutput,
-    CHECKPOINT, INVOKE,
+    call_name, parse_function, tool_calls_delta, Flavor, ToolOutput, CHECKPOINT, INVOKE,
 };
 use crate::deepseekv41::dsml;
-use crate::glm5next::{self, JsonScan, ARG_VALUE_END};
+use crate::glm5next::{self, ARG_KEY_START, ARG_VALUE_END};
 use crate::pyjson;
 use crate::pystr;
 use crate::value::{Dict, Value};
+use regex::Regex;
+use std::sync::LazyLock;
+
+/// What a value holds when it runs into the next parameter: a function tag and its first parameter tag, a parameter tag
+/// that starts a line, a damaged end tag that runs into a parameter tag, such as "</parameter<parameter=path>", or
+/// (inline) a parameter tag in a line. The last can be a mention, unless the call lacks that parameter.
+static PARAMETER_HEAD: LazyLock<Regex> = LazyLock::new(|| {
+    let key = r#"(?:=([^<>]+)|\s+name="([^"<>\r\n]+)"\s*)>"#;
+    let function = r#"<function=[^<>]+>|<invoke\s+name="[^"<>\r\n]+"\s*>"#;
+    Regex::new(&format!(r"(?:{function})\s*<parameter[=\s]|(?:(?:\A|\n)[ \t]*|<)<parameter{key}|</[a-z]*\s*<?[a-z]*{key}|(?P<inline><parameter){key}")).expect("a valid pattern")
+});
+/// The end of a GLM argument key and the start of its value.
+static ARGUMENT_HEAD: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"</arg_key>\s*<arg_value>").expect("a valid pattern"));
+static JSON_HEAD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"\A\s*(?:\[\s*)?\{\s*""#).expect("a valid pattern"));
 
 #[path = "lenient_dsml.rs"]
 mod dsml_calls;
+#[path = "lenient_json.rs"]
+mod json_calls;
 
 const MAX_CALLS: usize = 128;
 /// A short open call is read again for each piece. A longer one is read again only at an end tag and just after it, and
@@ -150,6 +166,29 @@ enum Form {
     Unended,
 }
 
+/// A tag with white space or line ends around its name. tag: the same tag as the template writes it.
+struct Respelled {
+    at: usize,
+    end: usize,
+    tag: String,
+}
+
+/// The tag at text[at..], such as "<parameter=": the index after its ">" and its raw name. Models can write a line end
+/// before the ">". A name is on one line and holds no other tag.
+fn named_tag<'t>(text: &'t str, at: usize, open: &str) -> Option<(usize, &'t str)> {
+    let rest = text[at..].strip_prefix(open)?;
+    let close = rest.find(['<', '>']).filter(|&i| rest[i..].starts_with('>'))?;
+    let name = pystr::strip(&rest[..close]);
+    (!name.is_empty() && !name.contains(['\r', '\n'])).then_some((at + open.len() + close + 1, &rest[..close]))
+}
+
+/// text is the start of such a tag, up to any place before its ">".
+fn named_tag_grows(text: &str, open: &str) -> bool {
+    let name = text.strip_prefix(open);
+    open.starts_with(text)
+        || name.is_some_and(|name| !name.contains(['<', '>']) && !pystr::strip(name).contains(['\r', '\n']))
+}
+
 fn blank(text: &str) -> bool {
     pystr::strip(text).is_empty()
 }
@@ -168,28 +207,6 @@ fn cut(end: End) -> Step {
         Step::Wait
     } else {
         Step::Broken("incomplete_call")
-    }
-}
-
-/// Skip the separators between JSON calls. Models can write extra or trailing commas.
-fn skip_commas(text: &str) -> &str {
-    text.trim_start_matches([',', ' ', '\t', '\r', '\n'])
-}
-
-/// The items of a complete JSON array of calls, or the one object.
-fn json_items(span: &str) -> ToolResult<Vec<&str>> {
-    let Some(mut rest) = span.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else { return Ok(vec![span]) };
-    let mut items = Vec::new();
-    loop {
-        rest = skip_commas(rest);
-        if rest.is_empty() {
-            return Ok(items);
-        }
-        match glm5next::json_end_strict(rest, 0) {
-            JsonScan::At(close) if rest.starts_with('{') => items.push(&rest[..close]),
-            _ => return Err(malformed("the call is not valid JSON.", "invalid_json")),
-        }
-        rest = &rest[items[items.len() - 1].len()..];
     }
 }
 
@@ -213,11 +230,6 @@ fn plain_close(text: &str, from: usize) -> Scan {
         }
     }
     close.map_or(Scan::Open, Scan::At)
-}
-
-/// Where a GLM call ends that has no end tag: at the next call.
-fn glm_next_call(body: &str) -> Option<usize> {
-    body.match_indices(START).map(|(at, _)| at).find(|&at| glm_complete(&body[..at]))
 }
 
 fn glm_complete(body: &str) -> bool {
@@ -428,6 +440,68 @@ impl ToolOutput {
         }
     }
 
+    /// True if text, which starts with the call start tag, starts a call. Prose can name the tag.
+    fn starts_call(&self, text: &str, end: End) -> bool {
+        let body = pystr::lstrip(&text[START.len()..]);
+        if JSON_HEAD.is_match(body) {
+            return true;
+        }
+        if self.flavor != Flavor::Glm5Next {
+            return named_tag(body, 0, FUNCTION_OPEN).is_some();
+        }
+        let name = body.split('<').next().unwrap_or("");
+        let (rest, name) = (&body[name.len()..], pystr::strip(name));
+        // A name with no tag after it can be a word of prose, or a longer name.
+        let known =
+            self.definitions.contains_key(name) && (rest.starts_with(START) || (rest.is_empty() && end == End::Turn));
+        let tag = rest.starts_with(ARG_KEY_START) || rest.starts_with(END);
+        !name.is_empty() && !name.contains(char::is_whitespace) && (tag || known)
+    }
+
+    /// Where a GLM call ends that has no end tag: at the next call.
+    fn glm_next_call(&self, body: &str, limit: usize, end: End) -> Option<usize> {
+        let starts = body[..limit].match_indices(START).map(|(at, _)| at);
+        starts.filter(|&at| self.starts_call(&body[at..], end)).find(|&at| glm_complete(&body[..at]))
+    }
+
+    /// A value without its end tag runs into the next call or parameter and takes the end tag there. The joined value
+    /// holds the tags between them. Such a call is malformed. Single tags in a value are data, and so is a JSON value.
+    fn unjoined(&self, call: Value) -> ToolResult<Value> {
+        let function = call.get("function").and_then(Value::as_dict).expect("a call has a function");
+        let text = |key: &str| function.get(key).and_then(Value::as_str).unwrap_or_default();
+        let (name, arguments) = (text("name"), text("arguments"));
+        if !arguments.contains("<parameter") && !arguments.contains("<arg_") {
+            return Ok(call);
+        }
+        let mut b = WorkBudget::new();
+        let properties = match self.definitions.get(name) {
+            Some(definition) => {
+                let root = dict_get(definition, "parameters", &EMPTY_DICT)?;
+                resolve(root, root, 0, &mut b)?.get("properties").unwrap_or(&EMPTY_DICT)
+            }
+            None => &EMPTY_DICT,
+        };
+        let values = pyjson::loads(arguments).map_err(|e| ToolError::Value(e.to_string()))?;
+        let joined = |value: &str| {
+            if self.flavor == Flavor::Glm5Next && ARGUMENT_HEAD.is_match(value) {
+                return true;
+            }
+            PARAMETER_HEAD.captures_iter(value).any(|head| {
+                let inline = head.name("inline");
+                let mut groups = head.iter().skip(1).flatten().filter(|group| Some(*group) != inline);
+                groups.next().is_none_or(|key| {
+                    let key = pystr::strip(key.as_str());
+                    properties.get(key).is_some() && (inline.is_none() || values.get(key).is_none())
+                })
+            })
+        };
+        let mut fields = values.as_dict().into_iter().flatten();
+        if fields.any(|(key, value)| key.contains(ARG_KEY_START) || value.as_str().is_some_and(joined)) {
+            return Err(malformed("a parameter end tag is missing.", "incomplete_call"));
+        }
+        Ok(call)
+    }
+
     /// The calls of a block. A strict call, and any call under a grammar, needs the exact form. A call without all its
     /// end tags must fit its schema.
     fn calls_step(
@@ -465,7 +539,7 @@ impl ToolOutput {
                 let mut soft = Vec::new();
                 let call =
                     parse_function(&text[at..close], &self.definitions, &mut b, Some(&mut soft), &INVOKE, self.whole);
-                self.calls_step(call.map(|call| vec![call]), soft, close, Form::Exact)?
+                self.calls_step(call.and_then(|call| Ok(vec![self.unjoined(call)?])), soft, close, Form::Exact)?
             }
             Scan::Off => Step::Prose(INVOKE_START.len()),
             Scan::Open => Step::Wait,
@@ -473,12 +547,16 @@ impl ToolOutput {
         })
     }
 
-    fn function_body(&self, text: &str, at: usize) -> ToolResult<Body> {
+    /// respelled: the tags of the body that are not in the form of the template.
+    fn function_body(&self, text: &str, at: usize, respelled: &mut Vec<Respelled>) -> ToolResult<Body> {
         let mut b = WorkBudget::new();
-        let Some((mut index, name)) = match_at(&FUNCTION, text, at) else {
-            let open = !text[at + FUNCTION_OPEN.len()..].contains(['<', '>', '\r', '\n']);
+        let Some((mut index, name)) = named_tag(text, at, FUNCTION_OPEN) else {
+            let open = named_tag_grows(&text[at..], FUNCTION_OPEN);
             return Ok(if open { Body::Open } else { Body::Off("function_tag") });
         };
+        if name.contains(['\r', '\n']) {
+            respelled.push(Respelled { at, end: index, tag: format!("{FUNCTION_OPEN}{}>", pystr::strip(name)) });
+        }
         let strict = strict_parameters(pystr::strip(name), &self.definitions, &mut b)?;
         loop {
             index = space_end(text, index);
@@ -492,12 +570,14 @@ impl ToolOutput {
             if FUNCTION_CLOSE.starts_with(rest) {
                 return Ok(Body::Tail { end: index });
             }
-            let Some((value, key)) = match_at(&PARAMETER, text, index) else {
-                let name = rest.strip_prefix(PARAMETER_OPEN);
-                let open = [PARAMETER_OPEN, END, START].iter().any(|tag| tag.starts_with(rest))
-                    || name.is_some_and(|name| !name.contains(['<', '>', '\r', '\n']));
+            let Some((value, raw_key)) = named_tag(text, index, PARAMETER_OPEN) else {
+                let open = [END, START].iter().any(|tag| tag.starts_with(rest)) || named_tag_grows(rest, PARAMETER_OPEN);
                 return Ok(if open { Body::Open } else { Body::Off("parameter_tag") });
             };
+            let key = pystr::strip(raw_key);
+            if key != raw_key {
+                respelled.push(Respelled { at: index, end: value, tag: format!("{PARAMETER_OPEN}{key}>") });
+            }
             let property = strict.and_then(|(properties, root)| Some((properties.get(key)?, root)));
             let close = match property {
                 Some((property, root)) => strict_value_close(text, value, property, root, &mut b)?,
@@ -516,16 +596,25 @@ impl ToolOutput {
         let mut at = space_end(text, from);
         let (mut bodies, mut form) = (Vec::new(), Form::Exact);
         let stop = loop {
-            let (body_end, next, closed) = match self.function_body(text, at)? {
+            let mut respelled = Vec::new();
+            let (body_end, next, closed) = match self.function_body(text, at, &mut respelled)? {
                 Body::Closed { end, next, closed } => (end, next, closed),
                 Body::Tail { end: at_end } if end == End::Turn => (at_end, text.len(), false),
                 Body::Tail { .. } | Body::Open => return Ok(cut(end)),
                 Body::Off(code) => return Ok(off(text, from, code, end)),
             };
-            bodies.push(&text[at..body_end]);
+            let other = !respelled.is_empty() || !bodies.is_empty();
+            let (mut body, mut from) = (String::new(), at);
+            for tag in respelled {
+                body.push_str(&text[from..tag.at]);
+                body.push_str(&tag.tag);
+                from = tag.end;
+            }
+            body.push_str(&text[from..body_end]);
+            bodies.push(body);
             if !closed {
                 form = Form::Unended;
-            } else if bodies.len() > 1 && form == Form::Exact {
+            } else if other && form == Form::Exact {
                 form = Form::Other;
             }
             let after = space_end(text, next);
@@ -546,11 +635,18 @@ impl ToolOutput {
                 break text.len();
             }
             form = Form::Unended;
-            if rest.starts_with(START) {
+            let next_call = rest.match_indices(START).map(|(i, _)| i).find(|&i| self.starts_call(&rest[i..], end));
+            if closed && next_call == Some(0) {
                 break next;
             }
             // Other text can still belong to the call. Only the end of the turn shows that its end tag is missing.
-            let next_call = rest.find(START).unwrap_or(rest.len());
+            if !closed {
+                if end == End::Turn && next_call == Some(0) {
+                    break next;
+                }
+                return Ok(cut(end));
+            }
+            let next_call = next_call.unwrap_or(rest.len());
             if rest[..next_call].contains(END) {
                 return Ok(Step::Broken("unexpected_text"));
             }
@@ -571,119 +667,14 @@ impl ToolOutput {
             .map(|body| {
                 let block = format!("{body}{FUNCTION_CLOSE}");
                 let soft = Some(&mut soft);
-                match self.flavor {
+                let call = match self.flavor {
                     Flavor::Qwen4 => parse_qwen4_function(&block, &self.definitions, &mut b, soft, self.whole),
                     _ => parse_function(&block, &self.definitions, &mut b, soft, &CHECKPOINT, self.whole),
-                }
+                };
+                self.unjoined(call?)
             })
             .collect();
         self.calls_step(calls, soft, stop, form)
-    }
-
-    /// JSON call objects, or arrays of them, between the call tags.
-    fn read_json(&self, text: &str, from: usize, end: End) -> ToolResult<Step> {
-        let (mut at, mut spans) = (from, Vec::new());
-        let (stop, form) = loop {
-            let rest = skip_commas(&text[at..]);
-            at = text.len() - rest.len();
-            if rest.starts_with(END) {
-                break (at + END.len(), Form::Other);
-            }
-            if rest.starts_with(['{', '[']) {
-                match glm5next::json_end_strict(text, at) {
-                    JsonScan::At(close) => spans.push(&text[at..close]),
-                    JsonScan::Invalid => return Ok(off(text, from, "invalid_json", end)),
-                    JsonScan::OpenInString | JsonScan::OpenOutside => return Ok(cut(end)),
-                }
-                at += spans.last().expect("pushed above").len();
-                continue;
-            }
-            if rest.starts_with(START) && !spans.is_empty() {
-                break (at, Form::Unended);
-            }
-            if END.starts_with(rest) {
-                if end != End::Turn || spans.is_empty() {
-                    return Ok(cut(end));
-                }
-                break (text.len(), Form::Unended);
-            }
-            if START.starts_with(rest) {
-                return Ok(cut(end));
-            }
-            return Ok(off(text, from, "unexpected_text", end));
-        };
-        let (mut soft, mut b) = (Vec::new(), WorkBudget::new());
-        self.calls_step(self.json_calls(&spans, &mut soft, &mut b), soft, stop, form)
-    }
-
-    fn json_calls(&self, spans: &[&str], soft: &mut Vec<&'static str>, b: &mut WorkBudget) -> ToolResult<Vec<Value>> {
-        let mut calls = Vec::new();
-        for span in spans {
-            for item in json_items(span)? {
-                if calls.len() == MAX_CALLS {
-                    return Err(malformed("at most 128 calls are supported.", "too_many_calls"));
-                }
-                let (value, tainted) = pyjson::loads_report(item, strict_json())
-                    .map_err(|_| malformed("the call is not valid JSON.", "invalid_json"))?;
-                calls.push(self.json_call(&value, tainted, soft, b)?);
-            }
-        }
-        if calls.is_empty() {
-            return Err(malformed("the tool block holds no call.", "function_tag"));
-        }
-        Ok(calls)
-    }
-
-    fn json_call(
-        &self,
-        item: &Value,
-        tainted: bool,
-        soft: &mut Vec<&'static str>,
-        b: &mut WorkBudget,
-    ) -> ToolResult<Value> {
-        let not_a_call = || malformed("expected a JSON object with a name and arguments.", "function_tag");
-        // An unknown field can be an argument in the wrong place. The server does not drop it.
-        let checked = |call: &'_ Dict, known: &[&str]| {
-            let kind = call.get("type").is_none_or(|t| t.is_null() || t.as_str() == Some("function"));
-            kind && call.keys().all(|key| known.contains(&key.as_str()))
-        };
-        let outer = item.as_dict().ok_or_else(not_a_call)?;
-        let fields = match outer.get("function") {
-            Some(Value::Dict(function)) if checked(outer, &["type", "id", "function"]) => function,
-            Some(_) => return Err(not_a_call()),
-            None => outer,
-        };
-        if !checked(fields, &["name", "arguments", "parameters", "id", "type"]) {
-            return Err(not_a_call());
-        }
-        let name = fields.get("name").and_then(Value::as_str).map(pystr::strip).ok_or_else(not_a_call)?;
-        let arguments = match (fields.get("arguments"), fields.get("parameters")) {
-            (Some(_), Some(_)) => return Err(not_a_call()),
-            (given, other) => given.or(other).unwrap_or(&Value::Null),
-        };
-        let not_an_object = || malformed("function arguments must be a JSON object.", "non_object_args");
-        let (arguments, tainted) = match arguments {
-            Value::Null => (Value::Dict(Dict::new()), false),
-            Value::Str(text) if blank(text) => (Value::Dict(Dict::new()), false),
-            Value::Str(text) => pyjson::loads_report(text, strict_json()).map_err(|_| not_an_object())?,
-            other => (other.clone(), tainted),
-        };
-        json_value(&arguments, tainted, 0)?;
-        let arguments = if self.whole { whole_numbers(&arguments) } else { arguments };
-        let Value::Dict(fields) = &arguments else { return Err(not_an_object()) };
-        let definition = self.definitions.get(name);
-        let strict = definition.is_some_and(|d| matches!(d.get("strict"), Some(Value::Bool(true))));
-        let mut pass = (!strict && (definition.is_some() || pass_name(name))).then_some(soft);
-        match definition {
-            None => unchecked(&mut pass, "unknown_function", "the function is not advertised.")?,
-            Some(definition) => {
-                let schema = dict_get(definition, "parameters", &EMPTY_DICT)?;
-                if !matches(&arguments, schema, schema, b)? {
-                    unchecked(&mut pass, "schema_mismatch", "arguments do not match the advertised object schema.")?;
-                }
-            }
-        }
-        call_value(new_call_id(), name, fields)
     }
 
     fn read_glm(&self, text: &str, from: usize, end: End) -> ToolResult<Step> {
@@ -696,7 +687,7 @@ impl ToolOutput {
         let mut parse = |block: &str, stop: usize, form: Form| {
             let mut soft = Vec::new();
             let call = glm5next::parse_glm5next_function(block, &self.definitions, &mut b, Some(&mut soft), self.whole);
-            self.calls_step(call.map(|call| vec![call]), soft, stop, form)
+            self.calls_step(call.and_then(|call| Ok(vec![self.unjoined(call)?])), soft, stop, form)
         };
         let scan = glm5next::tool_call_end(body, &self.definitions, &mut WorkBudget::new(), end != End::Unknown)?;
         let step = match scan {
@@ -707,7 +698,7 @@ impl ToolOutput {
             return Ok(step);
         }
         let limit = if let Scan::At(close) = scan { close } else { body.len() };
-        if let Some(next) = glm_next_call(&body[..limit]) {
+        if let Some(next) = self.glm_next_call(body, limit, end) {
             return parse(&body[..next], from + next, Form::Unended);
         }
         if end == End::Turn && !matches!(scan, Scan::At(_)) {

@@ -1,7 +1,7 @@
 //! The Qwen4 tool-call parsers of server/qwen4_format.py: schema-aware parameter typing (_schema_type,
 //! decode_parameter_value), the final parser of Qwen4ToolOutput (parse_qwen4_function), the standalone detector
 //! (Qwen4ToolParser) and parse_assistant_response_ids.
-use super::frame::{match_at, Definitions, FUNCTION};
+use super::frame::{match_at, Definitions, FUNCTION, PARAMETER, PARAMETER_CLOSE, PARAMETER_OPEN};
 use super::output::{checked_value, parse_parameters_loop, strict_json, unchecked, Soft, CHECKPOINT};
 use super::schema::{nested_past_limit, resolve, types, WorkBudget};
 use super::{malformed, ToolError, ToolResult};
@@ -249,12 +249,10 @@ pub fn parse_qwen4_function(
     parse_parameters_loop(body, function_end, name, &CHECKPOINT, definitions, b, soft, whole, qwen4_argument_value)
 }
 
-static TOOLCALL_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"(?s)<tool_call>(?:\r?\n<function=(?P<name>[^<>\r\n]*?)>(?:\r?\n(?P<body>.*?))?\r?\n</function>\r?\n</tool_call>|(?:\r?\n)?<function=(?P<name2>[^<>\r\n]*?)>(?:\r?\n)?(?P<body2>.*?)</function>(?:\r?\n)?</tool_call>)",
-    )
-    .expect("pattern")
-});
+static TOOLCALL_HEAD: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"<tool_call>(?:\r?\n)?<function=[^<>\r\n]*>").expect("pattern"));
+static TOOLCALL_TAIL: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"</function>(?:\r?\n)?</tool_call>").expect("pattern"));
 static TOOLCALL_FULL: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"(?s)\A<tool_call>(?:\r?\n<function=(?P<name>[^<>\r\n]*?)>(?:\r?\n(?P<body>.*?))?\r?\n</function>\r?\n</tool_call>|(?:\r?\n)?<function=(?P<name2>[^<>\r\n]*?)>(?:\r?\n)?(?P<body2>.*?)</function>(?:\r?\n)?</tool_call>)\z",
@@ -325,13 +323,36 @@ fn decode_detector_call(name: &str, body: &str, tools: &[Value]) -> ToolResult<O
     Ok(Some((name.to_string(), parse_parameters(&body, schemas, root)?)))
 }
 
-fn detector_calls(text: &str, tools: &[Value]) -> ToolResult<Vec<(String, Dict)>> {
-    let mut calls = Vec::new();
-    for caps in TOOLCALL_RE.captures_iter(text) {
-        let (name, body) = capture_pair(&caps, "name", "body");
-        if let Some(call) = decode_detector_call(name, body, tools)? {
-            calls.push(call);
+/// The end of the call whose body starts at text[read..]: its first end tags outside a parameter value.
+/// framed: a value that starts with a line end also ends with one, so an end tag inside its lines is data.
+fn detector_call_end(text: &str, mut read: usize, framed: bool) -> Option<usize> {
+    loop {
+        let tail = TOOLCALL_TAIL.find_at(text, read)?;
+        let Some(open) = text[read..tail.start()].find(PARAMETER_OPEN) else { return Some(tail.end()) };
+        read += open;
+        let Some((value, _)) = match_at(&PARAMETER, text, read) else {
+            read += PARAMETER_OPEN.len();
+            continue;
+        };
+        let lines = framed && text[value..].starts_with(['\r', '\n']);
+        read = value + text[value..].find(if lines { "\n</parameter>" } else { PARAMETER_CLOSE })?;
+    }
+}
+
+/// A call ends before the next call starts, so a match never joins two calls. finished: no more text comes.
+fn detector_calls(text: &str, tools: &[Value], finished: bool) -> ToolResult<Vec<(String, Dict)>> {
+    let (mut calls, mut from) = (Vec::new(), 0);
+    while let Some(head) = TOOLCALL_HEAD.find_at(text, from) {
+        let next = TOOLCALL_HEAD.find_at(text, head.end()).map(|next| next.start());
+        let own = &text[..next.unwrap_or(text.len())];
+        let end = detector_call_end(own, head.end(), true)
+            .or_else(|| detector_call_end(own, head.end(), false).filter(|_| finished || next.is_some()));
+        if let Some(caps) = end.and_then(|end| TOOLCALL_FULL.captures(&text[head.start()..end])) {
+            let (name, body) = capture_pair(&caps, "name", "body");
+            calls.extend(decode_detector_call(name, body, tools)?);
         }
+        let Some(resume) = end.or(next) else { break };
+        from = resume;
     }
     Ok(calls)
 }
@@ -463,7 +484,7 @@ impl Qwen4ToolParser {
         let Some(open) = text.find(TOOL_CALL_OPEN) else {
             return Ok(StreamingParseResult { normal_text: text.to_string(), calls: Vec::new() });
         };
-        let calls = detector_calls(&text[open..], tools)?
+        let calls = detector_calls(&text[open..], tools, true)?
             .into_iter()
             .enumerate()
             .map(|(index, (name, arguments))| ToolCallItem {
@@ -487,12 +508,16 @@ impl Qwen4ToolParser {
 
     pub fn parse_streaming_increment(&mut self, new_text: &str, tools: &[Value]) -> ToolResult<StreamingParseResult> {
         self.buffer.push_str(new_text);
+        self.read(tools, false)
+    }
+
+    fn read(&mut self, tools: &[Value], finished: bool) -> ToolResult<StreamingParseResult> {
         let Some(open) = self.buffer.find(TOOL_CALL_OPEN) else {
             return Ok(StreamingParseResult { normal_text: self.emit_normal(None), calls: Vec::new() });
         };
         let normal_text = self.emit_normal(Some(open));
         let mut calls = Vec::new();
-        let parsed = detector_calls(&self.buffer[open..], tools)?;
+        let parsed = detector_calls(&self.buffer[open..], tools, finished)?;
         let skip = usize::try_from(self.current_tool_id + 1).expect("at least -1");
         for (name, arguments) in parsed.into_iter().skip(skip) {
             self.current_tool_id += 1;
@@ -506,7 +531,7 @@ impl Qwen4ToolParser {
     }
 
     pub fn finish(&mut self, tools: &[Value]) -> ToolResult<StreamingParseResult> {
-        let mut result = self.parse_streaming_increment("", tools)?;
+        let mut result = self.read(tools, true)?;
         if !self.buffer.contains(TOOL_CALL_OPEN) {
             result.normal_text.push_str(&self.buffer[self.normal_pos..]);
             self.normal_pos = self.buffer.len();

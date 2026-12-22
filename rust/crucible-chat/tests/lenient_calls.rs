@@ -226,6 +226,178 @@ fn strict_tools_need_the_exact_form() {
     }
 }
 
+// ---- Tag spellings that models write in Open WebUI ----
+
+/// The tools of the two reports: an object of labels that can be absent, and a list of edits.
+fn labelled_request() -> ToolRequest {
+    let labels = r#""__labels__":{"type":"object","properties":{"running":{"type":"string"},"completed":{"type":"string"}}}"#;
+    let tools = pyjson::loads(&format!(
+        r#"[
+      {{"type":"function","function":{{"name":"replace_file_content","parameters":{{"type":"object","properties":{{{labels},
+        "path":{{"type":"string"}},"replacements":{{"type":"array","items":{{"type":"object"}}}}}},"required":["path","replacements"]}}}}}},
+      {{"type":"function","function":{{"name":"run_command","parameters":{{"type":"object","properties":{{{labels},
+        "command":{{"type":"string"}},"limit":{{"type":["integer","null"]}},"note":{{}}}},"required":["command"]}}}}}}]"#
+    ))
+    .unwrap();
+    ToolRequest { tools: tools.as_list().unwrap().to_vec(), ..request() }
+}
+
+/// One result for both modes and all splits.
+fn run_labelled(flavor: Flavor, request: &ToolRequest, text: &str, upstream: &str) -> Run {
+    let whole = run_with(flavor, request, false, &[text], upstream);
+    let chars: Vec<&str> = text.split_inclusive(|_| true).collect();
+    for (stream, pieces) in [(true, vec![text]), (true, chars.clone()), (false, chars)] {
+        let got = run_with(flavor, request, stream, &pieces, upstream);
+        assert_eq!((&got.content, &got.calls, &got.invalid), (&whole.content, &whole.calls, &whole.invalid), "{text}");
+    }
+    whole
+}
+
+fn strictly(request: &ToolRequest) -> ToolRequest {
+    let text = pyjson::dumps(&Value::List(request.tools.clone())).replace(r#""name": "#, r#""strict": true, "name": "#);
+    ToolRequest { tools: pyjson::loads(&text).unwrap().as_list().unwrap().to_vec(), ..request.clone() }
+}
+
+/// Qwen 3.8 Flash-Next in Open WebUI: a line end before the ">" of a parameter tag.
+#[test]
+fn a_line_end_before_the_end_of_an_xml_tag_keeps_the_call() {
+    let text = "<tool_call>\n<function=replace_file_content>\n<parameter=__labels__\n>\n\n</parameter>\n<parameter=path>\n/work/build.py\n</parameter>\n<parameter=replacements>\n[{\"target\": \"a\", \"replacement\": \"b\"}]\n</parameter>\n</function>\n</tool_call>";
+    let arguments = r#"{"__labels__":"","path":"/work/build.py","replacements":[{"target":"a","replacement":"b"}]}"#;
+    let request = labelled_request();
+    for flavor in [Flavor::Checkpoint, Flavor::Qwen4] {
+        let got = run_labelled(flavor, &request, text, "stop");
+        assert_eq!(got.calls, [("replace_file_content".to_string(), arguments.to_string())], "{flavor:?}");
+        assert_eq!((got.reason.as_str(), got.invalid.as_deref(), got.content.as_str()), ("tool_calls", None, ""));
+        // The empty text is no object. It goes to the client as it is, with a note in the log.
+        assert_eq!(got.unchecked, ["parameter_json"]);
+        for spelling in ["<parameter=__labels__ \r\n >", "<parameter= __labels__\n\n>", "<parameter=\n__labels__>"] {
+            let got = run_labelled(flavor, &request, &text.replace("<parameter=__labels__\n>", spelling), "stop");
+            assert_eq!(got.calls.len(), 1, "{spelling:?}");
+            assert_eq!(got.calls[0].1, arguments, "{spelling:?}");
+        }
+        let function = text.replace("<function=replace_file_content>", "<function=replace_file_content\n>");
+        assert_eq!(run_labelled(flavor, &request, &function, "stop").calls.len(), 1);
+        for bad in ["<parameter=\n>", "<parameter=a\nb>", "<parameter=a<b\n>", "<parameter=__labels__\n"] {
+            let got = run_labelled(flavor, &request, &text.replace("<parameter=__labels__\n>", bad), "stop");
+            assert!(got.calls.is_empty() && got.invalid.is_some(), "{bad:?} {:?}", got.calls);
+        }
+        // Strict tools and grammars keep the template form.
+        for request in [strictly(&request), ToolRequest { constraint: true, ..request.clone() }] {
+            for stream in [false, true] {
+                assert_eq!(run_with(flavor, &request, stream, &[text], "stop").calls, [], "{flavor:?}");
+            }
+        }
+        let head = &text[..text.find("__labels__\n").unwrap() + "__labels__\n".len()];
+        assert_eq!(run_labelled(flavor, &request, head, "length").invalid.as_deref(), Some("incomplete_call"));
+    }
+}
+
+/// DeepSeek V4.1 in Open WebUI: a colon, or nothing, in place of the string attribute.
+#[test]
+fn a_dsml_parameter_without_the_string_attribute_keeps_the_call() {
+    let call = |parameter: &str| {
+        format!(
+            "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"run_command\">\n{parameter}</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"command\" string=\"true\">python3 - <<'PY'\nprint(\"ready\")\nPY</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>"
+        )
+    };
+    let command = r#""command":"python3 - <<'PY'\nprint(\"ready\")\nPY""#;
+    let request = labelled_request();
+    let labels = r#"{"running": "Checking tools", "completed": "Checked tools"}"#;
+    let compact = r#"{"running":"Checking tools","completed":"Checked tools"}"#;
+    for (key, value, want) in [
+        ("__labels__", labels, compact),
+        ("limit", "5", "5"),
+        ("limit", "null", "null"),
+        ("note", "[1, 2]", "[1,2]"),
+        ("note", "plain text", r#""plain text""#),
+        ("other", "true", "true"),
+    ] {
+        for tag in ["\": ", "\":", "\" :\t", "\">", "\" >"] {
+            let text = call(&format!("<｜DSML｜ parameter name=\"{key}{tag}{value}"));
+            let got = run_labelled(Flavor::DeepseekV41, &request, &text, "stop");
+            let arguments = format!(r#"{{"{key}":{want},{command}}}"#);
+            assert_eq!(got.calls, [("run_command".to_string(), arguments)], "{text}");
+            assert_eq!((got.reason.as_str(), got.invalid, got.content.as_str()), ("tool_calls", None, ""), "{text}");
+            assert_eq!(got.unchecked, <[&str; 0]>::default(), "{text}");
+        }
+    }
+    // A declared string keeps its text. After a colon, a JSON string is JSON.
+    for (tag, value, want) in [
+        ("\">", "123", "123"),
+        ("\">", r#"{"a": 1}"#, r#"{"a": 1}"#),
+        ("\">", r#""ls""#, r#""ls""#),
+        ("\": ", "123", "123"),
+        ("\": ", "ls \"a\"", "ls \"a\""),
+        ("\": ", r#""ls \"a\"""#, "ls \"a\""),
+    ] {
+        let text = format!(
+            "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"run_command\">\n<｜DSML｜ parameter name=\"command{tag}{value}</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>"
+        );
+        let got = run_labelled(Flavor::DeepseekV41, &request, &text, "stop");
+        let arguments = format!(r#"{{"command":{}}}"#, pyjson::dumps(&Value::str(want)));
+        assert_eq!(got.calls, [("run_command".to_string(), arguments)], "{text}");
+    }
+    let text = call(&format!("<｜DSML｜ parameter name=\"__labels__\": {labels}"));
+    for request in [strictly(&request), ToolRequest { constraint: true, ..request.clone() }] {
+        for stream in [false, true] {
+            assert_eq!(run_with(Flavor::DeepseekV41, &request, stream, &[&text], "stop").calls, []);
+        }
+    }
+    for bad in ["\"= ", "\" string: ", "\" x>", "\";"] {
+        let got = run_labelled(Flavor::DeepseekV41, &request, &text.replace("\": ", bad), "stop");
+        assert!(got.calls.is_empty() && got.invalid.is_some(), "{bad:?}");
+    }
+}
+
+/// Each deletion and each insertion of a tag character at each place of a call: the reader gives the values of the call
+/// or no call. A value never holds a part of another parameter when one tag is damaged. (An edit that damages the end
+/// tag and the next tag leaves plain text between the values, so it has no sure sign of a second parameter.)
+#[test]
+fn a_damaged_tag_never_joins_two_parameters() {
+    let xml = "<tool_call>\n<function=read>\n<parameter=path>\n@@\n</parameter>\n<parameter=offset>\n5\n</parameter>\n</function>\n</tool_call>";
+    let compact = xml.replace('\n', "");
+    let invoke = "<invoke name=\"read\">\n<parameter name=\"path\">@@</parameter>\n<parameter name=\"offset\">5</parameter>\n</invoke>";
+    let glm = "<tool_call>read\n<arg_key>path</arg_key>\n<arg_value>@@</arg_value>\n<arg_key>offset</arg_key>\n<arg_value>5</arg_value>\n</tool_call>";
+    let dsml = "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"read\">\n<｜DSML｜ parameter name=\"path\" string=\"true\">@@</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"offset\" string=\"false\">5</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>";
+    for (flavor, text) in [
+        (Flavor::Checkpoint, xml), (Flavor::Checkpoint, &compact), (Flavor::Checkpoint, invoke), (Flavor::Qwen4, xml),
+        (Flavor::Glm5Next, glm), (Flavor::DeepseekV41, dsml),
+    ] {
+        let chars: Vec<char> = text.chars().collect();
+        let mut whole = 0;
+        for at in 0..=chars.len() {
+            let mut edits: Vec<String> = Vec::new();
+            for new in [" ", "\n", "\"", ">", "<", ":", "=", "/"] {
+                let mut edited = chars.clone();
+                edited.splice(at..at, new.chars());
+                edits.push(edited.into_iter().collect());
+            }
+            for count in 1..=24.min(chars.len() - at) {
+                let mut edited = chars.clone();
+                edited.drain(at..at + count);
+                edits.push(edited.into_iter().collect());
+            }
+            let next = ["<parameter=offset>", "<parameter name=\"offset\">", "<arg_key>offset</arg_key>", "<｜DSML｜ parameter name=\"offset\" string=\"false\">"];
+            let closes = ["</parameter>", "</arg_value>", "</｜DSML｜ parameter>"];
+            let one = |text: &str| {
+                let after = text.split("@@").nth(1).unwrap_or("").trim_start();
+                next.iter().any(|t| text.contains(t)) || closes.iter().any(|t| after.starts_with(t))
+            };
+            for edited in edits.iter().filter(|edited| edited.contains("@@") && one(edited)) {
+                let got = run_with(flavor, &request(), true, &[edited], "stop");
+                for (_, arguments) in &got.calls {
+                    let value = pyjson::loads(arguments).unwrap();
+                    let path = value.as_dict().unwrap().values().find_map(|v| v.as_str().filter(|v| v.contains("@@")));
+                    let path = path.unwrap_or_else(|| panic!("{arguments}"));
+                    assert!(!["offset", "string=", "arg_", "DSML"].iter().any(|t| path.contains(t)), "{flavor:?} {edited} {path:?}");
+                    whole += usize::from(path == "@@");
+                }
+            }
+        }
+        assert!(whole > 50, "{flavor:?} {whole}");
+    }
+}
+
 // ---- Gap 2: prose around calls ----
 
 #[test]
@@ -327,6 +499,113 @@ fn a_missing_end_tag_between_calls_does_not_lose_them() {
     }
 }
 
+/// The text of a call up to its parameter value, which the output cut.
+fn cut_value(flavor: Flavor, value: &str) -> String {
+    let full = call(flavor, value);
+    full[..full.find(value).unwrap() + value.len()].to_string()
+}
+
+/// A value without its end tag must not take the end tag of the next call or parameter.
+#[test]
+fn a_cut_value_cannot_end_in_the_next_call() {
+    for flavor in FLAVORS {
+        let mut joins = vec![call(flavor, "new.py"), format!("{}\n{}", call(flavor, "x"), call(flavor, "new.py"))];
+        match flavor {
+            Flavor::Glm5Next => joins.extend([
+                "<tool_call>ping</tool_call><tool_call>read<arg_key>path</arg_key><arg_value>b</arg_value></tool_call>".into(),
+                "<arg_key>offset</arg_key>\n<arg_value>5</arg_value></tool_call>".into(),
+            ]),
+            Flavor::DeepseekV41 => joins.extend([
+                "<｜DSML｜ invoke name=\"read\"><｜DSML｜ parameter name=\"path\" string=\"true\">b</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>".into(),
+                "  <｜DSML｜ parameter name=\"offset\" string=\"false\">5</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>".into(),
+            ]),
+            _ => joins.extend([
+                "<function=read><parameter=path>b</parameter></function></tool_call>".into(),
+                "  <parameter=offset>5</parameter></function></tool_call>".into(),
+            ]),
+        }
+        for join in joins {
+            let text = format!("{}\n{join}", cut_value(flavor, "old.py"));
+            for upstream in ["stop", "length"] {
+                let got = run(flavor, &text, upstream);
+                assert_eq!((got.calls, got.content.as_str()), (vec![], text.as_str()), "{flavor:?}");
+                assert!(
+                    matches!(got.invalid.as_deref(), Some("incomplete_call" | "parameter_tag")),
+                    "{flavor:?} {text}"
+                );
+            }
+        }
+    }
+    let invoke = "<invoke name=\"read\">\n<parameter name=\"path\">";
+    let text = format!("{invoke}old.py\n{invoke}new.py</parameter>\n</invoke>");
+    let got = run(Flavor::Checkpoint, &text, "stop");
+    assert_eq!((got.calls, got.invalid.as_deref()), (vec![], Some("incomplete_call")));
+    assert_eq!(got.content, text);
+    let key = "<tool_call>read<arg_key>pa\n<tool_call>ping<arg_key>path</arg_key><arg_value>b</arg_value></tool_call>";
+    assert_eq!(run(Flavor::Glm5Next, key, "stop").calls, []);
+}
+
+/// Tags that do not start a call are data, and so are all tags in a JSON value.
+#[test]
+fn single_tags_in_a_value_stay_data() {
+    for flavor in FLAVORS {
+        let tags = match flavor {
+            Flavor::Glm5Next => ["Use <tool_call>read here", "an <arg_key>path</arg_key> pair", "a\n<arg_value>"],
+            Flavor::DeepseekV41 => [
+                "a <｜DSML｜ calls>",
+                "a <｜DSML｜ invoke name=\"read\"> b",
+                "a <｜DSML｜ parameter name=\"path\" string=\"true\">b",
+            ],
+            _ => ["Use <tool_call><function=read> here", "a <parameter=path> b", "find(\"</parameter\") </param>\n<parameter=other>\nb"],
+        };
+        for value in tags {
+            assert_eq!(run(flavor, &call(flavor, value), "stop").calls, [read(value)], "{flavor:?} {value}");
+        }
+    }
+    let json = r#"{"doc": "<tool_call><function=read><parameter=path>"}"#;
+    for flavor in [Flavor::Checkpoint, Flavor::Qwen4] {
+        let text = format!("<tool_call><function=ping><parameter=x>{json}</parameter></function></tool_call>");
+        assert_eq!(run(flavor, &text, "stop").calls.len(), 1, "{flavor:?}");
+    }
+}
+
+/// The start tag after a call that lacks its end tag can be a mention. Only a call after it ends the first call.
+#[test]
+fn a_tag_mention_does_not_release_an_unfinished_call() {
+    for flavor in XML {
+        let heads: &[&str] = match flavor {
+            Flavor::Glm5Next => &["<tool_call>ping", r#"<tool_call>{"name":"ping"}"#],
+            _ => &[
+                "<tool_call><function=ping>",
+                "<tool_call><function=ping></function>",
+                r#"<tool_call>{"name":"ping"}"#,
+            ],
+        };
+        for head in heads {
+            for tail in [
+                "<tool_call>",
+                "<tool_call> is the tag",
+                "\n<tool_call>\nand <tool_call>",
+                "<tool_call>{",
+                "<tool_call>pi",
+            ] {
+                let text = format!("{head}{tail}");
+                let got = run(flavor, &text, "length");
+                assert_eq!((got.calls, got.content.as_str()), (vec![], text.as_str()), "{flavor:?} {text}");
+                assert_eq!((got.reason.as_str(), got.invalid.as_deref()), ("length", Some("incomplete_call")));
+            }
+            // The next call has started. A function without its end tag still waits for the end of the turn.
+            let text = format!("{head}{}", cut_value(flavor, "b"));
+            let want = if head.ends_with("=ping>") { vec![] } else { vec![ping()] };
+            assert_eq!(run(flavor, &text, "length").calls, want, "{flavor:?} {text}");
+            let text = format!("{head}{}", call(flavor, "b"));
+            assert_eq!(run(flavor, &text, "stop").calls, [ping(), read("b")], "{flavor:?} {text}");
+        }
+        let text = format!("{}<tool_call> is the tag", heads[0]);
+        assert_eq!(run(flavor, &text, "stop").calls, [], "{flavor:?}");
+    }
+}
+
 /// Text after </function> can still change the call, so only the end of the turn repairs the missing end tag.
 #[test]
 fn text_after_an_unclosed_call_waits_for_the_end_of_the_turn() {
@@ -384,6 +663,8 @@ fn a_dsml_block_in_reasoning_needs_the_rules_of_a_spelled_block() {
     let block = call(Flavor::DeepseekV41, "a");
     let plan = format!("Plan.\n{block}");
     assert_eq!(find(&request(), &plan).as_deref(), Some(block.as_str()));
+    let colon = plan.replace(" string=\"true\">", ": ");
+    assert_eq!(find(&request(), &colon).as_deref(), colon.strip_prefix("Plan.\n"));
     assert_eq!(find(&ToolRequest { constraint: true, ..request() }, &plan), None);
     assert_eq!(find(&strict_request(), &plan), None);
     let named = pyjson::loads(r#"{"type":"function","function":{"name":"ping"}}"#).unwrap();
@@ -409,6 +690,60 @@ fn a_dsml_block_in_reasoning_needs_the_rules_of_a_spelled_block() {
     out.feed(&block.replace("\"read\"", "\"READ\"")).unwrap();
     out.finish("stop").unwrap();
     assert_eq!(out.unchecked, ["unknown_function"]);
+}
+
+/// The calls of a text that ordinary tokens spell, in the answer and in open reasoning, whole and in small pieces.
+fn spelled_calls(text: &str) -> usize {
+    let out = ToolOutput::new(Flavor::DeepseekV41, request(), false, false).unwrap();
+    let reasoning = usize::from(out.deepseek_block_in_reasoning(text).unwrap().is_some());
+    for pieces in [vec![(text, false)], text.split_inclusive(|_| true).map(|t| (t, false)).collect()] {
+        for stream in [false, true] {
+            let (content, calls, _) = tokens(&pieces, stream, "stop");
+            assert_eq!(calls, reasoning, "{text}");
+            assert!(calls > 0 || content.trim_start() == text.trim_start(), "{content:?} / {text:?}");
+        }
+    }
+    reasoning
+}
+
+const PING: &str = "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"ping\">\n</｜DSML｜ invoke>\n</｜DSML｜ calls>";
+const VALUE: &str = "<｜DSML｜ parameter name=\"path\" string=\"true\">";
+
+/// A block in a parameter value is data, also when the block around that value is no call.
+#[test]
+fn a_spelled_block_in_an_open_value_is_no_call() {
+    let open = format!("<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"read\">\n{VALUE}old.py\n");
+    for before in ["", "Example: ", "    ", "- ", "```\n", "Text.\n\n    "] {
+        assert_eq!(spelled_calls(&format!("{before}{open}{PING}")), 0, "{before:?}");
+    }
+    for before in [format!("The tag {VALUE}\n"), format!("<｜DSML｜ calls> has\n{VALUE}a\n")] {
+        assert_eq!(spelled_calls(&format!("{before}{PING}")), 0, "{before:?}");
+        assert_eq!(spelled_calls(&format!("{before}</｜DSML｜ parameter>\n{PING}")), 1, "{before:?}");
+    }
+    assert_eq!(spelled_calls(&format!("The tag <｜DSML｜ calls> opens a block.\n{PING}")), 1);
+}
+
+/// CommonMark: only a run of the same character, at least as long, with nothing but spaces and tabs after it, closes.
+#[test]
+fn a_code_block_stays_open_until_its_own_fence() {
+    let run = |n: usize| "~".repeat(n);
+    for (before, calls) in [
+        ("~~~\n~~~\u{a0}\n".to_string(), 0),
+        ("~~~\n~~~\u{2003}\n".into(), 0),
+        ("~~~\n~~~\u{b}\n".into(), 0),
+        (format!("{}\n{}\n", run(257), run(256)), 0),
+        (format!("{}\n{}\n", run(5_000), run(4_999)), 0),
+        (format!("{}\n{}\n", run(5_000), run(5_000)), 1),
+        (format!("~~~\n{}~~~\n", " ".repeat(300)), 0),
+        (format!("~~~\n~~~{}x\n", " ".repeat(300)), 0),
+        (format!("~~~\n~~~{}\n", " ".repeat(300)), 1),
+        ("~~~\r\ncode\r\n~~~\r\n".into(), 1),
+        ("~~~\ncode\n~~~ \t\n".into(), 1),
+        ("text\r~~~\n".into(), 0),
+        ("~~~\ncode\r~~~\r".into(), 0),
+    ] {
+        assert_eq!(spelled_calls(&format!("{before}{PING}")), calls, "{:?}", &before[..before.len().min(40)]);
+    }
 }
 
 /// A long open call is not read again for each piece.
@@ -457,6 +792,19 @@ fn repeated_markers_take_linear_time() {
     }
 }
 
+/// DeepSeek holds newlines until the text after them is known. It must not scan them again for each token.
+#[test]
+fn held_newlines_take_linear_time() {
+    let start = std::time::Instant::now();
+    for lead in ["", "a"] {
+        let newlines = "\n".repeat(16);
+        let pieces: Vec<(&str, bool)> =
+            [(lead, false)].into_iter().chain((0..60_000).map(|_| (newlines.as_str(), false))).collect();
+        tokens(&pieces, true, "stop");
+    }
+    assert!(start.elapsed().as_secs() < 6, "took {:?}", start.elapsed());
+}
+
 // ---- Properties ----
 
 fn fragments(flavor: Flavor) -> Vec<String> {
@@ -465,11 +813,19 @@ fn fragments(flavor: Flavor) -> Vec<String> {
     if flavor == Flavor::DeepseekV41 {
         let full = call(flavor, "z");
         parts.push(full[..full.len() - "</｜DSML｜ calls>".len()].into());
+        parts.push(cut_value(flavor, "w"));
+        parts.push(call(flavor, "v").replace(" string=\"true\">", ": "));
+        parts.push(call(flavor, "u").replace(" string=\"true\"", ""));
         parts.push("<｜DSML｜ calls>".into());
         parts.push("</｜DSML｜ calls>".into());
         parts.push("<｜DSML｜ invoke name=\"ping\">".into());
     } else {
         parts.push(call(flavor, "z").replace("</tool_call>", ""));
+        parts.push(cut_value(flavor, "w"));
+        parts.push(call(flavor, "v").replace("path>", "path\n>").replace("read>", "read\n>"));
+        parts.push("<tool_call><function=ping>".into());
+        parts.push("<tool_call>ping".into());
+        parts.push(r#"<tool_call>{"name":"ping"}"#.into());
         parts.push("<parameter=path>b</parameter>".into());
         parts.push("</function>".into());
         parts.push("<tool_call>[".into());
@@ -518,7 +874,8 @@ proptest! {
     ) {
         const MARK: &str = "｜DSML｜";
         let mut pool = fragments(Flavor::DeepseekV41);
-        pool.extend(["```xml\n", "\n```\n", "\n~~~\n", "\n    ", "\n- ```\n", "\n"].map(String::from));
+        pool.extend(["```xml\n", "\n```\n", "\n~~~\n", "\n    ", "\n- ```\n", "\n", "\r", "\n~~~\u{a0}\n", VALUE].map(String::from));
+        pool.push("</｜DSML｜ parameter>".into());
         pool.push(format!("\n{}", call(Flavor::DeepseekV41, "w").replace("read", "other")));
         pool.push(format!("\n{}", call(Flavor::DeepseekV41, "x\n<｜DSML｜ calls>\n")));
         pool.push(format!("\n{}", call(Flavor::DeepseekV41, "a")));
@@ -572,6 +929,10 @@ proptest! {
             let upstream = if length { "length" } else { "stop" };
             let whole = run_with(flavor, &request(), false, &[&text], upstream);
             prop_assert!(!whole.content.contains("call_"));
+            // No value of the pool holds these tags, so a value with one comes from two calls.
+            for (_, arguments) in &whole.calls {
+                prop_assert!(!["\\n<parameter", "read><parameter", "</arg_key>", "parameter name"].iter().any(|t| arguments.contains(t)), "{arguments}");
+            }
             for pieces in [cut(&text, &cuts), text.split_inclusive(|_| true).collect()] {
                 prop_assert_eq!(&run_with(flavor, &request(), false, &pieces, upstream), &whole, "{:?}", flavor);
                 let live = run_with(flavor, &request(), true, &pieces, upstream);

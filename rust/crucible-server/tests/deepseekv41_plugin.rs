@@ -2074,6 +2074,56 @@ fn dsml_http_each_api_reports_the_fallback() {
     }
 }
 
+/// Open WebUI with DeepSeek V4.1: a colon, or nothing, in place of the string attribute of a parameter tag.
+#[test]
+fn dsml_http_each_api_reads_a_parameter_without_the_string_attribute() {
+    let schema = r#"{"type":"object","properties":{"__labels__":{"type":"object"},"query":{"type":"string"}}}"#;
+    let arguments = r#"{"__labels__":{"running":"Checking"},"query":"a \"b\""}"#;
+    for tag in ["\": ", "\">"] {
+        let text = format!(
+            "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"lookup\">\n<｜DSML｜ parameter name=\"__labels__{tag}{{\"running\": \"Checking\"}}</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"query\" string=\"true\">a \"b\"</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>"
+        );
+        // The markers are controls, or ordinary tokens spell them.
+        for real in [true, false] {
+            for stream in [false, true] {
+                let head = format!(r#""model":"deepseek-v4.1-flash","stream":{stream}"#);
+                let message = r#""messages":[{"role":"user","content":"Go."}]"#;
+                let send = |path: &str, body: String| {
+                    dsml_send("respelled", &[(THINK_END, true), (&text, real)], path, body).0
+                };
+                let function = format!(r#"{{"name":"lookup","parameters":{schema}}}"#);
+                let chat = send(
+                    "/v1/chat/completions",
+                    format!(r#"{{{head},"max_tokens":2048,{message},"tools":[{{"type":"function","function":{function}}}]}}"#),
+                );
+                let want = DsmlOutput {
+                    calls: vec![("lookup".into(), arguments.into())],
+                    reason: "tool_calls".into(),
+                    ..Default::default()
+                };
+                assert_eq!(dsml_output(&chat, stream), want, "{tag} real={real} stream={stream}");
+                let responses = send(
+                    "/v1/responses",
+                    format!(
+                        r#"{{{head},"input":"Go.","max_output_tokens":2048,"tools":[{{"type":"function","name":"lookup","strict":false,"parameters":{schema}}}]}}"#
+                    ),
+                );
+                let quoted = pyjson::dumps(&Value::str(arguments));
+                assert!(responses.contains(&format!(r#""arguments": {quoted}"#)), "{responses}");
+                let messages = send(
+                    "/v1/messages",
+                    format!(r#"{{{head},"max_tokens":2048,{message},"tools":[{{"name":"lookup","input_schema":{schema}}}]}}"#),
+                );
+                let input = if stream { quoted } else { pyjson::dumps(&pyjson::loads(arguments).unwrap()) };
+                assert!(messages.contains(&input), "{messages}");
+                for reply in [responses, messages] {
+                    assert!(!reply.contains("tool_call_fallback"), "{reply}");
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn dsml_http_prose_after_the_block_stays_content() {
     dsml_pair(

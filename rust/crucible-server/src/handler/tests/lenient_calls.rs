@@ -210,6 +210,21 @@ fn text_and_calls_keep_their_order_in_each_api() {
     }
 }
 
+/// Flash-Next in Open WebUI: a line end before the ">" of a parameter tag. Each API gives the whole call in both modes.
+#[test]
+fn a_respelled_tag_is_a_call_in_each_api() {
+    let parts = ["</think>", "<tool_call>\n<function=read>\n<parameter=__labels__", "\n", ">\n\n</parameter>\n<parameter=path>", "\na.py\n</parameter>\n</function>\n</tool_call>"];
+    let arguments = r#"{"__labels__":"","path":"a.py"}"#;
+    for stream in [false, true] {
+        assert_eq!(chat(stream, &parts, ""), turn("", &[arguments], "tool_calls", false));
+        for path in [RESPONSES_PATH, MESSAGES] {
+            let got = items(path, stream, &parts, 1000);
+            let texts: Vec<_> = got.iter().map(|(text, _)| text.replace(' ', "")).collect();
+            assert_eq!(texts, [arguments], "{path} {stream}");
+        }
+    }
+}
+
 #[test]
 fn responses_accepts_its_own_stream_with_text_after_a_call() {
     let mut body = json(&format!(
