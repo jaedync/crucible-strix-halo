@@ -11,6 +11,7 @@ fn usage_text(prog: &str) -> String {
            pull MODEL [options]         download a model by alias or ORG/REPO[@REV] into the local cache\n\
            setup [options]              check host/GPU/plugins, install ROCm runtime, and pick a model\n\
            update [options]             check GitHub for updates or update this bundle installation\n\
+           api-key [options]            make, check or rotate the API key file (never prints the key)\n\
            fetch-mtp TARGET_DIR         fetch or extract Qwen4 mtp_fc_hidden_bf16.safetensors\n\
            version                      print the Crucible version\n\
            help                         show this help text"
@@ -46,6 +47,9 @@ fn main() {
         }
         Some("update") => {
             std::process::exit(crucible_server::cli::self_update::run_update(&args[2..]));
+        }
+        Some("api-key") => {
+            std::process::exit(crucible_server::cli::api_key_file::run_api_key(&args[2..]));
         }
         Some("fetch-mtp") => {
             std::process::exit(crucible_server::cli::zero_config::run_fetch_mtp(&args[2..]));

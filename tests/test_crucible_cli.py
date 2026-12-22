@@ -9,7 +9,7 @@ import time
 import unittest
 from pathlib import Path
 
-from crucible_cli_fakes import (FakePrompt, FakeRunner, FakeHttp, NoPrompt, ROOT, make_repo, state_disk, wire)  # noqa: E402
+from crucible_cli_fakes import (FakePrompt, FakeRunner, FakeHttp, NoPrompt, ROOT, flash_build, flash_next, make_repo, state_disk, wire)  # noqa: E402
 
 from crucible_cli import cli, doctor, files, launch, measured, packs  # noqa: E402
 from crucible_cli import settings as settings_mod  # noqa: E402
@@ -25,7 +25,7 @@ class Base(unittest.TestCase):
         self.repo = make_repo(self.t)
 
     def settings(self, host, **kw):
-        return settings_mod.build(self.repo, host, **kw)
+        return flash_build(self.repo, host, **kw)
 
     def fresh_repo(self, name):
         (self.t / name).mkdir(parents=True, exist_ok=True)
@@ -38,7 +38,7 @@ class Base(unittest.TestCase):
 
     def setup(self, argv, host=None, **machine):
         host = host or wire(self.t, **machine)
-        code = cli.main(["setup", *argv], host=host, repo=self.repo)
+        code = cli.main(["setup", *flash_next(argv, self.repo, host)], host=host, repo=self.repo)
         return code, host, "\n".join(host.lines)
 
 
@@ -111,7 +111,7 @@ class DoctorTest(Base):
         r = self.checks(mem_total_kb=32_000_000)["memory"]
         self.assertEqual(r.status, "fail")
         self.assertEqual(r.blocks, ("start",))
-        self.assertIn("3.05 pack", r.fix)
+        self.assertIn("64 GB, 96 GB or 128 GB machine", r.fix)
 
     def test_missing_build_tools_fail_one_by_one(self):
         res = self.checks(tools=("git",))
@@ -228,8 +228,10 @@ class SetupTest(Base):
         code, host, out = self.setup(["--yes", "--state-dir", str(self.t / "home/states")])
         self.assertEqual(code, 0, out)
         names = [Path(c[0]).name for c in host.runner.calls]
-        for expect in ("python", "hf", "make"):
-            self.assertIn(expect, names)
+        self.assertIn("make", names)
+        self.assertEqual([p[0] for p in host.runner.pulls], ["flash-next"])
+        self.assertNotIn("hf", names)
+        self.assertFalse((self.repo / ".venv").exists(), "the download and the start need no Python packages")
         self.assertEqual(len(host.runner.spawned), 1)
         self.assertEqual(len(host.http.posts), 1)
         self.assertIn("http://127.0.0.1:8790/v1", out)
@@ -263,7 +265,7 @@ class SetupTest(Base):
         self.assertEqual(host.runner.spawned, [])
 
     def test_interactive_run_asks_and_takes_the_defaults(self):
-        host = wire(self.t, prompt=FakePrompt())
+        host = wire(self.t, prompt=FakePrompt(["flash-next"]))
         host.is_tty = True
         code, host, out = self.setup([], host=host)
         self.assertEqual(code, 0, out)
@@ -274,13 +276,14 @@ class SetupTest(Base):
         host.is_tty = True
         code, host, out = self.setup([], host=host)
         self.assertEqual(code, 0, out)
-        self.assertIn("3.05bpw_h5_ng5", " ".join(host.runner.spawned[0]["argv"]))
+        self.assertEqual(host.runner.pulls[0][0], "flash-next-96g")
 
     def test_default_pack_is_4_05_with_the_daily_layout(self):
         code, host, out = self.setup(["--yes"])
         spawn = host.runner.spawned[0]
         argv = spawn["argv"]
-        self.assertIn("4.05bpw_h6_ng6", " ".join(argv))
+        self.assertEqual(host.runner.pulls[0][0], "flash-next")
+        self.assertIn("models--turboderp--Qwen3.8-Flash-Next-exl3/snapshots/", argv[2])
         self.assertEqual(spawn["env"]["CRUCIBLE_PLE_HOST"], "1")
         self.assertEqual(spawn["env"]["CRUCIBLE_PF_LAUNCH_ROWS"], "16384+128")   # README words: tests/test_service_config.py
         self.assertEqual(argv[argv.index("--streams") + 1], "4")
@@ -300,21 +303,17 @@ class SetupTest(Base):
         spawn = host.runner.spawned[0]
         self.assertEqual(spawn["env"]["CRUCIBLE_PF_LAUNCH_ROWS"], "16384+128")
         self.assertEqual(spawn["env"]["CRUCIBLE_PLE_HOST"], "1")
-        hf = [c for c in host.runner.calls if Path(c[0]).name == "hf"][0]
-        self.assertEqual(hf[hf.index("--revision") + 1], "3.05bpw_h5_ng5")
-        self.assertEqual(hf[2], "turboderp/Qwen3.8-Flash-Next-exl3")
+        self.assertEqual(host.runner.pulls[0][0], "flash-next-96g")
+        self.assertIn("3.05bpw_h5_ng5", out)
 
     def test_pack_4_18_downloads_its_own_revision_with_the_daily_launch(self):
         # The 4.18 pack is a supported pack, with the same checks as 4.05 and 3.05.
         code, host, out = self.setup(["--yes", "--pack", "4.18"])
         self.assertEqual(code, 0, out)
         self.assertIn("about 122 GB", out)
-        hf = [c for c in host.runner.calls if Path(c[0]).name == "hf"][0]
-        self.assertEqual(hf[hf.index("--revision") + 1], "4.18bpw_h6_ng8")
-        self.assertEqual(hf[2], "turboderp/Qwen3.8-Flash-Next-exl3")
-        self.assertEqual(Path(hf[hf.index("--local-dir") + 1]).name, "Qwen3.8-Flash-Next-exl3-4.18bpw_h6_ng8")
+        self.assertEqual(host.runner.pulls[0][0], "flash-next-4.18")
+        self.assertIn("4.18bpw_h6_ng8", out)
         spawn = host.runner.spawned[0]
-        self.assertIn("Qwen3.8-Flash-Next-exl3-4.18bpw_h6_ng8", " ".join(spawn["argv"]))
         self.assertEqual(spawn["env"]["CRUCIBLE_PF_LAUNCH_ROWS"], "16384+128")
         self.assertEqual(spawn["env"]["CRUCIBLE_PLE_HOST"], "1")
         self.assertIn("--vision", spawn["argv"])   # the 4.18 pack keeps the EXL3 tower in shard 9 (q_proj.trellis), as 3.05 does
@@ -324,12 +323,12 @@ class SetupTest(Base):
         host.is_tty = True
         code, host, out = self.setup([], host=host)
         self.assertEqual(code, 0, out)
-        self.assertIn("4.18bpw_h6_ng8", " ".join(host.runner.spawned[0]["argv"]))
-        self.assertTrue(any("4.18" in q and "122 GB" in q for q in host.prompt.asked), host.prompt.asked)
+        self.assertEqual(host.runner.pulls[0][0], "flash-next-4.18")
+        self.assertTrue(any("122 GB" in q for q in host.prompt.asked), host.prompt.asked)
 
     def test_pack_option_rejects_other_values(self):
         with self.assertRaises(SystemExit) as cm:
-            cli.main(["setup", "--yes", "--pack", "6.05"], host=wire(self.t), repo=self.repo)
+            cli.main(["setup", *flash_next(["--yes", "--pack", "6.05"], self.repo, wire(self.t))], host=wire(self.t), repo=self.repo)
         self.assertEqual(cm.exception.code, 2)
 
     def test_state_dir_in_a_system_folder_is_refused(self):
@@ -377,8 +376,8 @@ class SetupTest(Base):
         self.assertIn("build/crucible serve", serve)
         self.assertTrue(os.access(self.repo / ".crucible/serve.sh", os.X_OK))
 
-    def test_venv_installs_the_requirements_and_the_download_client(self):
-        code, host, out = self.setup(["--yes"])
+    def test_the_optional_modes_get_a_venv_with_the_requirements_and_the_download_client(self):
+        code, host, out = self.setup(["--yes", "--ngram16", "yes"])
         pips = [c for c in host.runner.calls if c[1:3] == ["-m", "pip"]]
         self.assertIn(str(self.repo / "requirements-cpu.txt"), sum(pips, []))
         self.assertIn("huggingface_hub", sum(pips, []))
@@ -415,13 +414,14 @@ class SetupTest(Base):
         self.assertEqual(code, 1)
         self.assertIn("download", out)
         state = json.loads((self.repo / ".crucible/setup-state.json").read_text())
-        self.assertEqual(state["steps"]["venv"]["status"], "done")
+        self.assertEqual(state["steps"]["build"]["status"], "done")
         self.assertNotEqual(state["steps"]["download"]["status"], "done")
         host.runner.calls.clear()
+        host.runner.pulls.clear()
         code, host, out = self.setup(["--yes"], host=host)
         self.assertEqual(code, 0, out)
-        self.assertFalse([c for c in host.runner.calls if c[1:3] == ["-m", "venv"]])
-        self.assertTrue([c for c in host.runner.calls if Path(c[0]).name == "hf"])
+        self.assertFalse([c for c in host.runner.calls if Path(c[0]).name == "make"])
+        self.assertTrue(host.runner.pulls)
         self.assertIn("Resuming", out)
 
     def test_second_run_with_everything_done_only_checks_and_starts(self):
@@ -430,7 +430,7 @@ class SetupTest(Base):
         host.runner.calls.clear()
         code, host, out = self.setup(["--yes"], host=host)
         self.assertEqual(code, 0, out)
-        self.assertFalse([c for c in host.runner.calls if Path(c[0]).name == "hf"])
+        self.assertFalse(host.runner.pulls)
         self.assertFalse([c for c in host.runner.calls if c[1:3] == ["-m", "venv"]])
 
     def test_small_gtt_stops_before_the_download_and_still_builds(self):
@@ -438,7 +438,7 @@ class SetupTest(Base):
         code, host, out = self.setup(["--yes"], gtt=60_000_000_000)
         self.assertEqual(code, 1)
         self.assertIn(GTT_LINE, out)
-        self.assertFalse([c for c in host.runner.calls if Path(c[0]).name == "hf"], out)
+        self.assertFalse(host.runner.pulls, out)
         self.assertTrue([c for c in host.runner.calls if Path(c[0]).name == "make"])
         self.assertEqual(host.runner.spawned, [])
         self.assertIn("never restarts", out)
@@ -447,13 +447,13 @@ class SetupTest(Base):
     def test_download_anyway_downloads_on_a_machine_that_fails_a_check(self):
         code, host, out = self.setup(["--yes", "--download-anyway"], gtt=60_000_000_000)
         self.assertEqual(code, 1)
-        self.assertTrue([c for c in host.runner.calls if Path(c[0]).name == "hf"], out)
+        self.assertTrue(host.runner.pulls, out)
         self.assertEqual(host.runner.spawned, [])
 
     def test_missing_rocm_blocks_the_build_and_the_download(self):
         code, host, out = self.setup(["--yes"], rocm=False, hipcc=False)
         self.assertEqual(code, 1)
-        self.assertFalse([c for c in host.runner.calls if Path(c[0]).name == "hf"])
+        self.assertFalse(host.runner.pulls)
         self.assertFalse([c for c in host.runner.calls if Path(c[0]).name == "make"])
         self.assertIn("10.2+", out)
 
@@ -472,7 +472,7 @@ class SetupTest(Base):
                 finally:
                     self.repo = repo
                 self.assertEqual(code, 1, out)
-                self.assertFalse([c for c in h.runner.calls if Path(c[0]).name == "hf"], out)
+                self.assertFalse(h.runner.pulls, out)
                 self.assertIn(check, out)
 
     def test_a_busy_gpu_or_port_does_not_stop_the_download(self):
@@ -482,10 +482,11 @@ class SetupTest(Base):
                 repo = self.repo
                 self.repo = self.fresh_repo(next(iter(machine)))
                 try:
-                    code, h, out = self.setup(["--yes"], **machine)
+                    # its own Hugging Face cache: the first case downloads the pack
+                    code, h, out = self.setup(["--yes"], env={"HF_HUB_CACHE": str(self.t / next(iter(machine)) / "hub")}, **machine)
                 finally:
                     self.repo = repo
-                self.assertTrue([c for c in h.runner.calls if Path(c[0]).name == "hf"], out)
+                self.assertTrue(h.runner.pulls, out)
                 self.assertEqual(h.runner.spawned, [], out)
 
     def test_interactive_run_asks_before_the_download_when_a_check_fails(self):
@@ -497,11 +498,11 @@ class SetupTest(Base):
                 host = wire(self.t, prompt=prompt, gtt=60_000_000_000)
                 host.is_tty = True
                 try:
-                    code, h, out = self.setup(["--service", "no"], host=host)
+                    code, h, out = self.setup(["--pack", "4.05", "--service", "no"], host=host)
                 finally:
                     self.repo = repo
                 self.assertTrue(any("anyway" in q for q in prompt.asked), prompt.asked)
-                self.assertEqual(bool([c for c in h.runner.calls if Path(c[0]).name == "hf"]), downloads, out)
+                self.assertEqual(bool(h.runner.pulls), downloads, out)
 
     def test_dry_run_says_that_setup_stops_before_the_download(self):
         code, host, out = self.setup(["--yes", "--dry-run"], gtt=60_000_000_000)
@@ -520,7 +521,7 @@ class SetupTest(Base):
     def test_small_disk_blocks_the_download(self):
         code, host, out = self.setup(["--yes"], free=20_000_000_000)
         self.assertEqual(code, 1)
-        self.assertFalse([c for c in host.runner.calls if Path(c[0]).name == "hf"])
+        self.assertFalse(host.runner.pulls)
 
     def test_busy_gpu_stops_before_the_start(self):
         code, host, out = self.setup(["--yes"], gtt_used=90_000_000_000)
@@ -533,9 +534,9 @@ class SetupTest(Base):
         code, host, out = self.setup(["--yes", "--dry-run"])
         self.assertEqual(code, 0)
         self.assertEqual(host.runner.spawned, [])
-        self.assertEqual([c for c in host.runner.calls if Path(c[0]).name in ("hf", "make")], [])
+        self.assertEqual([c for c in host.runner.calls if Path(c[0]).name in ("crucible", "make")], [])
         self.assertFalse((self.repo / ".venv").exists())
-        for step in ("venv", "download", "build", "start", "test"):
+        for step in ("build", "download", "config", "start", "test"):
             self.assertIn(step, out)
 
     def test_smoke_stops_the_server_after_the_test_request(self):
@@ -555,7 +556,7 @@ class SetupTest(Base):
     def test_timeline_records_each_step(self):
         self.setup(["--yes"])
         state = json.loads((self.repo / ".crucible/setup-state.json").read_text())
-        for step in ("check", "venv", "download", "build", "config", "start", "test"):
+        for step in ("check", "build", "download", "config", "start", "test"):
             self.assertIn("seconds", state["steps"][step], step)
 
     def test_start_does_not_start_a_second_server(self):
@@ -617,13 +618,14 @@ class SafetyTest(Base):
         before = {p for p in self.t.rglob("*")}
         machine = self.t / "machine"
         sd = self.t / "home/states"
+        hub = self.t / "home/.cache/huggingface/hub"  # crucible pull writes here
         self.setup(["--yes", "--state-dir", str(sd)], host=host)
         new = {p for p in self.t.rglob("*")} - before
         for p in new:
             if machine in p.parents:
                 continue
-            ok = any(root == p or root in p.parents for root in (self.repo, sd))
-            self.assertTrue(ok, f"wrote outside the repo and the state folder: {p}")
+            ok = any(root == p or root in p.parents for root in (self.repo, sd)) or hub == p or hub in p.parents or p in hub.parents
+            self.assertTrue(ok, f"wrote outside the repo, the state folder and the Hugging Face cache: {p}")
 
     def test_source_never_calls_sudo_or_names_a_boot_file_for_writing(self):
         src = ROOT / "tools/crucible_cli"
@@ -851,7 +853,7 @@ class RealServerFlagsTest(Base):
 
 
 class PackTest(unittest.TestCase):
-    def test_pack_table_matches_the_public_readme(self):
+    def test_pack_table_matches_the_quick_start(self):
         self.assertEqual(packs.PACKS["4.05"].revision, "4.05bpw_h6_ng6")
         self.assertEqual(packs.PACKS["3.05"].revision, "3.05bpw_h5_ng5")
         self.assertEqual(packs.PACKS["4.18"].revision, "4.18bpw_h6_ng8")
@@ -860,7 +862,7 @@ class PackTest(unittest.TestCase):
         self.assertEqual(packs.PACKS["4.18"].download_gb, 122)
         self.assertGreater(packs.PACKS["4.18"].disk_gb, packs.PACKS["4.18"].download_gb)
         self.assertEqual(packs.DEFAULT, "4.05")
-        text = (ROOT / "README.md").read_text()
+        text = (ROOT / "docs/QUICKSTART.md").read_text()
         for p in packs.PACKS.values():
             self.assertIn(p.revision, text)
         self.assertIn(packs.REPO, text)
@@ -1018,7 +1020,7 @@ class SetupStorageTest(Base):
 
         self.host.prompt = prompt
         self.host.is_tty = True
-        code, host, out = self.setup([], host=self.host)
+        code, host, out = self.setup(["--pack", "4.05"], host=self.host)
         self.assertEqual(code, 0, out)
         self.assertEqual(defaults, ["none"])
         self.assertIn(str(self.folder), host.runner.spawned[0]["argv"])
@@ -1224,7 +1226,7 @@ class StepBuildUnifiedBinaryTest(Base):
                 return res
 
         host = wire(self.t, runner=EngineOnlyRunner())
-        code = cli.main(["setup", "--yes", "--no-disk-check"], host=host, repo=self.repo)
+        code = cli.main(["setup", *flash_next(["--yes", "--no-disk-check"], self.repo, host)], host=host, repo=self.repo)
         out = "\n".join(host.lines)
         self.assertEqual(code, 1, out)
         self.assertIn("build/crucible", out)

@@ -21,7 +21,12 @@ def default_path(host):
     """$XDG_CONFIG_HOME/crucible/api-key. A relative XDG value is not valid (XDG spec) and is ignored."""
     xdg = host.env.get("XDG_CONFIG_HOME")
     base = Path(xdg) if xdg and os.path.isabs(xdg) else Path(host.home) / ".config"
-    return base / "crucible" / "api-key"
+    return absolute(base / "crucible" / "api-key")
+
+
+def absolute(path):
+    """PATH from "/" with no "." or ".." name. make_or_check refuses links, so the text rule names the same file."""
+    return Path("/" + os.path.abspath(path).lstrip("/"))
 
 
 def client_words(s):
@@ -59,40 +64,134 @@ def is_private_bind(text):
     return is_loopback(text) or any(ip.version == net.version and ip in net for net in PRIVATE_NETWORKS)
 
 
-def ensure_key(host, path):
-    """Make the key file when it does not exist. Return True when made, False when a file or link is there already.
+_FOLDER = os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC
+FORCE_HINT = "Make a new one with: ./crucible api-key --force (add --path PATH for another file)"
 
-    An existing file is never changed, also when the server would refuse it: doctor says what is wrong. The folder is
-    made with mode 0700 when it is missing. The file is made with O_EXCL and O_NOFOLLOW and mode 0600 from the start (never wider, whatever the umask).
-    """
-    path = Path(path)
-    folder = path.parent
+
+class KeyFileError(Exception):
+    """One sentence for the user. Never the content of the file."""
+
+
+def _system_link(at, info):
+    """A link that only root can change, such as /home -> /var/home of an OSTree system."""
+    folder = os.stat(".", dir_fd=at)
+    return info.st_uid == 0 and folder.st_uid == 0 and not folder.st_mode & 0o022
+
+
+def _step(at, name, shown):
+    """The descriptor of the folder NAME in the open folder AT. Made with mode 0700 when missing. A link is refused."""
     try:
-        made = not folder.exists()
-        folder.mkdir(parents=True, exist_ok=True)
-        if made:
-            os.chmod(folder, 0o700)  # mkdir's mode argument is cut by the umask; the chmod is not
-    except OSError:
-        pass  # the open below fails with a clear error
-    try:
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
-    except FileExistsError:
-        return False
+        try:
+            return os.open(name, _FOLDER | os.O_NOFOLLOW, dir_fd=at)
+        except FileNotFoundError:
+            try:
+                os.mkdir(name, 0o700, dir_fd=at)
+            except FileExistsError:
+                pass  # another program made it: the open below checks it
+            return os.open(name, _FOLDER | os.O_NOFOLLOW, dir_fd=at)
     except OSError as error:
-        if error.errno == errno.ELOOP:
-            return False
-        raise
-    with os.fdopen(fd, "w") as handle:
-        os.fchmod(fd, 0o600)  # the create mode is cut by the umask and is never wider than 0600; this sets 0600 exactly
-        handle.write("crucible-" + secrets.token_urlsafe(32) + "\n")
-    return True
+        try:
+            info = os.stat(name, dir_fd=at, follow_symlinks=False)
+        except OSError:
+            info = None
+        if info is None or not stat.S_ISLNK(info.st_mode):
+            raise KeyFileError(f"Cannot open the folder {shown}: {error.strerror}.") from None
+        if not _system_link(at, info):
+            raise KeyFileError(f"The folder {shown} is a symbolic link. Use a path with no links.") from None
+    try:
+        return os.open(name, _FOLDER, dir_fd=at)
+    except OSError as error:
+        raise KeyFileError(f"Cannot open the folder {shown}: {error.strerror}.") from None
 
 
-def _read(path):
-    """(text, problem). Same order of checks as the server: open without following links, then check the open file."""
+def _open_folder(folder):
+    """Open FOLDER one name at a time from "/", so no link can take the place of a parent between check and write."""
+    at, shown = os.open("/", _FOLDER), Path("/")
+    for name in Path(folder).parts[1:]:
+        shown = shown / name
+        try:
+            after = _step(at, name, shown)
+        finally:
+            os.close(at)
+        at = after
+    return at
+
+
+def _tighten(at, folder):
+    """The "crucible" folder of the default path is ours: it gets mode 0700. A folder that the user names keeps its mode."""
+    info = os.stat(".", dir_fd=at)
+    if info.st_uid != os.geteuid():
+        raise KeyFileError(f"The folder {folder} belongs to another user.")
+    if stat.S_IMODE(info.st_mode) != 0o700:
+        os.chmod(".", 0o700, dir_fd=at)
+
+
+def _write_key(at, name, replace):
+    """Write a complete new file next to NAME, then give it the name in one step: a reader sees the old file or the new
+    one, never a part. Without REPLACE an existing name wins: False."""
+    tmp = f".api-key.{secrets.token_hex(8)}.tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=at)
+    moved = False
+    try:
+        with os.fdopen(fd, "w") as handle:
+            os.fchmod(fd, 0o600)  # the umask cuts the create mode, so set 0600 exactly
+            handle.write("crucible-" + secrets.token_urlsafe(32) + "\n")
+            handle.flush()
+            os.fsync(fd)
+        if replace:
+            os.rename(tmp, name, src_dir_fd=at, dst_dir_fd=at)
+            moved = True
+        else:
+            try:
+                os.link(tmp, name, src_dir_fd=at, dst_dir_fd=at, follow_symlinks=False)
+            except FileExistsError:
+                return False
+        return True
+    finally:
+        if not moved:
+            os.unlink(tmp, dir_fd=at)
+
+
+def make_or_check(path, force=False, private_folder=False):
+    """./crucible api-key: "made", "kept" or "rotated". PATH is absolute. Raises KeyFileError.
+
+    ./crucible setup --api-key uses it too. The same rules as rust/crucible-server/src/cli/api_key_file.rs (tests/test_api_key_command.py runs both)."""
+    path = Path(path)
+    if not path.name:
+        raise KeyFileError(f"{path} is not the path of a file.")
+    at = _open_folder(path.parent)
+    try:
+        if private_folder:
+            _tighten(at, path.parent)
+        try:
+            info = os.stat(path.name, dir_fd=at, follow_symlinks=False)
+        except FileNotFoundError:
+            info = None
+        if info is not None:
+            if stat.S_ISLNK(info.st_mode):
+                raise KeyFileError(f"The API key file {path} is a symbolic link. Use the file itself.")
+            if not stat.S_ISREG(info.st_mode):
+                raise KeyFileError(f"The API key file {path} is not a regular file.")
+            if force and info.st_uid != os.geteuid():
+                raise KeyFileError(f"The API key file {path} belongs to another user.")
+        if (info is None or force) and _write_key(at, path.name, force):
+            return "made" if info is None else "rotated"
+        problem = _read(path, at)[1]
+    except OSError as error:
+        raise KeyFileError(f"Cannot write the API key file {path}: {error.strerror}.") from None
+    finally:
+        os.close(at)
+    if problem is None:
+        return "kept"
+    raise KeyFileError(f"{problem} {FORCE_HINT}" if KEY_RULE in problem else problem)
+
+
+def _read(path, at=None):
+    """(text, problem). Same order of checks as the server: open without following links, then check the open file.
+    With AT, the open folder of PATH, a change of a parent folder cannot lead to another file."""
     shown = str(path)
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+        fd = os.open(path if at is None else Path(path).name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=at)
     except OSError as error:
         if error.errno == errno.ELOOP:
             return None, f"The API key file {shown} is a symbolic link. Use the file itself."

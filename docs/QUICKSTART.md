@@ -1,91 +1,111 @@
 # Quick start: from a new machine to a running server
 
-This guide sets up Crucible the way we run it every day:
+This guide has two parts:
 
-- the **4.05 bpw pack** (the higher-quality pack),
-- the n-gram table read from the SSD (`CRUCIBLE_PLE_HOST=1`),
-- the optional SSD conversation cache (`--state-dir`) for reuse across restarts,
-- 4 sessions of 262,144 tokens, image input, and an OpenAI-compatible server on `127.0.0.1:8790`.
+- **[One command](#one-command)** installs Crucible. You then choose a model that fits the memory of your machine.
+- **Steps 1 to 7** do the same work by hand for one model, Qwen3.8-Flash-Next at 4.05 bpw. They use the settings that we run every day.
 
-The 3.05 bpw pack (faster, lower quality), the 4.18 bpw pack (the quality of 4.05, slower) and the 16-bit
-n-gram table are options at the end.
+## Choose a model
+
+| Memory of the machine | First choices | More models |
+|---|---|---|
+| 64 GB (56 GiB or more) | `qwen4` | `inkling2`, `qwen4-4.5`, `qwen4-5.05`, `inkling2-5.10` |
+| 96 GB (88 GiB or more) | `nemochonk`, `qwen4` | the 64 GB list and `flash-next-96g` |
+| 128 GB (120 GiB or more) | `nemochonk`, `qwen4` | every model: also `glm5`, `glm5-91g`, `deepseek`, `deepseek-1017`, `flash-next`, `flash-next-4.18` |
+
+`./crucible models` prints the disk size and the repository of each model, and shows which models fit your machine.
+The class comes from the memory that Linux reports. Keep the UMA frame buffer in the firmware setup at 512 MB:
+a larger value takes that memory away from the class.
+The published speeds come from a 128 GB machine. The 64 GB class comes from the size of the model files and the memory plan of the server.
 
 | | |
 |---|---|
-| Machine | Ryzen AI Max+ 395 with Radeon 8060S (gfx1151) and 128 GB of memory. A 96 GB machine (88 GiB to 120 GiB) runs the 3.05 pack with 2 sessions of 262,144 tokens. Other machines are not supported. |
-| Download | About 107 GB (the 4.05 pack). The 3.05 pack is about 85 GB, the 4.18 pack about 122 GB. |
-| Disk | About 110 GB for the pack (90 GB for 3.05, 125 GB for 4.18), plus up to 200 GiB (215 GB) for the conversation cache. Use an SSD. |
-| Time | One command: the pack download, plus about 1 to 2 minutes (it downloads the server and six plugins). Steps 3 to 6 by hand: the download, plus a source build with ROCm 10.2+. |
+| Machine | Ryzen AI Max+ 395 with Radeon 8060S (gfx1151) and 64, 96 or 128 GB of memory. |
+| Download | The install is the server and its plugins only. A model is 16 to 125 GB. DeepSeek is about 330 GB. |
+| Disk | The size of the model, plus the conversation cache if you turn it on (up to 200 GiB). Use an SSD. |
+| ROCm | 10.2 or newer from your system, or the private runtime that setup downloads (134 MB). |
 
 ## One command
-
-Use ROCm 10.2+ for both the release engine and source builds. If the machine has no ROCm or runs an older system ROCm (such as 7.x), use the isolated private ROCm 10.2 runtime that setup offers below (`./crucible setup --private-runtime yes`):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/jaedync/crucible-strix-halo/main/install.sh | bash
 ```
 
-The script downloads the release, checks its sha256 and starts `./crucible setup`. Setup asks a few questions.
-Press Enter to take a default. It downloads the model (about 107 GB) and starts the server. The default install
-folder is the folder `crucible` in your home folder, and the default port is 8790.
-
-The installer checks the SHA-256 hash of the archive against `SHA256SUMS`.
-It checks the size and hash of each file against `manifest.json`.
-It installs the server at `build/crucible` and the plugins in `build/lib/`.
-The prebuilt files need no compiler. For an existing installation, see [Updates](UPDATES.md).
-
-Use `--source-build` to build from source. The installer still downloads the archive to check the tag commit.
-
-What the one command checks for steps 1 and 2:
-
-- The installer checks the tools (`git`, `curl`, `python3`, `sha256sum`) and the libraries of the engine.
-  It does not install ROCm. It does not change the kernel command line (only setup can, after you type yes: see step 2).
-- Setup then prints `[check] done: N of N checks without a failure`. The checks cover the Linux system, the ROCm version (10.2+ passes with no message; older or unknown versions print a warning and offer `./crucible setup --private-runtime yes`), `rocminfo` with `gfx1151`, access to `/dev/kfd` and a
-  render node (the result of the `groups` check of step 1), 120 GiB or more of memory, and the GPU memory limit
-  (`mem_info_gtt_total` is 130 GB or more, the check of step 2). They also cover free GPU memory, disk space, the state
-  folder and the port.
-- A check that fails prints what to fix. Setup then does not start the server. It still downloads the pack first,
-  so do steps 1 and 2 before the one command.
-- The checks do not look at the `pacman` package, the group names, the kernel parameter text or `amd_iommu`. They test
-  the result. If every check passes, you do not need to run the check commands of steps 1 and 2 again.
-- The checks cannot do the work of steps 1 and 2 by themselves: install ROCm (or let setup download the private runtime),
-  and put the two parameters on the kernel command line (then restart). Setup can offer both. See the two sections below.
-
-Setup also sends one test request ("Say hello.") when the server is ready. This is the same as step 7. It shows in the
-server log as one request before yours. With the service, setup stops this first server and lets the service start the
-server again, so the model loads twice. The log of each step is in `.crucible/`. The file `.crucible/setup-state.json`
-holds the time of each step. The installer log has no times.
-
-The pack goes to the folder `models/` in the install folder (change it with `--models-dir`), in the folder
-`Qwen3.8-Flash-Next-exl3-4.05bpw_h6_ng6`. Setup downloads it with the `hf download` command of step 5. If that folder
-holds the whole pack already (every file of the index), setup does not download it again.
-
-Setup asks one more question: "Install Crucible as a service?" The default is yes.
-A service starts at boot and restarts after a fault.
-
-To answer all questions in advance, add flags after `bash -s --`:
+The script puts the release in `~/crucible`. It checks the machine, runs `./crucible doctor` (read only) and lists the models
+that fit. It downloads no model file. Then choose a model:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/jaedync/crucible-strix-halo/main/install.sh | bash -s -- --yes --service yes --port 8790
+cd ~/crucible
+./crucible models             # the models, their disk sizes and their fit on this machine
+./crucible serve nemochonk    # download the model one time, then serve it on 127.0.0.1:8790
 ```
 
-- `--yes` takes the defaults and asks nothing.
-- `--yes` alone does not install the service. Setup prints a hint line instead.
-- `--service yes` or `--service no` answers the service question.
+On a 64 GB machine, use `./crucible serve qwen4`.
+
+If the machine has no ROCm 10.2 or newer, run `./crucible setup --private-runtime yes` first
+(see [No ROCm on the machine](#no-rocm-on-the-machine)).
+
+### Setup: save the settings and install a service
+
+`./crucible serve` runs in your terminal and saves nothing. `./crucible setup` does more. It asks for the model, the port and the
+network access, checks the machine, downloads the model, saves the settings in `.crucible/`, starts the server and sends one test request.
+It can also install the service that starts at boot.
+
+```sh
+./crucible setup                                       # asks each question; press Enter to take a default
+./crucible setup --yes --model qwen4 --service yes     # asks nothing
+./crucible setup --yes --model none                    # saves the settings and downloads no model
+```
+
+- `--model ALIAS` names the model. With `--yes` and no saved model, setup takes the first choice of the table above.
+- `--pack 3.05`, `--pack 4.05` and `--pack 4.18` still work. They name `flash-next-96g`, `flash-next` and `flash-next-4.18`.
+- `--service yes` or `--service no` answers the service question. `--yes` alone does not install the service.
 - `--port N` sets the server port. Use it when port 8790 is busy.
+- `--models-dir FOLDER` names the folder for the model files. The default is the Hugging Face cache
+  (`HF_HUB_CACHE`, or `~/.cache/huggingface/hub`). `./crucible pull`, `serve` and `setup` share that cache, so a model is downloaded one time.
+  A Flash-Next pack that is complete in `models/` of the install folder is used from there.
+- `--state-dir DIR` keeps conversations on an SSD. `--no-state-dir` keeps them in memory.
+- `--layout`, `--ngram16` and `--abliterated` are options of the Flash-Next models only. The two last ones make a Python
+  environment (`.venv`). Every other setup needs only the Python of your system.
+
+If a check of the hardware fails, setup stops before the download and prints the fix. Add `--download-anyway` to download first.
+The log of each step is in `.crucible/`, and `.crucible/setup-state.json` holds the time of each step.
+With the service, setup stops its test server and lets the service start the server again, so the model loads twice.
+
+### Install and set up in one line
+
+Add options after `bash -s --`:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/jaedync/crucible-strix-halo/main/install.sh | bash -s -- --model qwen4
+```
+
+- `--model ALIAS` installs Crucible, downloads that model and sets it up. `--model none` downloads no model.
+- `--setup` starts `./crucible setup` after the install, and setup asks for the model.
+- `--pack 3.05`, `--pack 4.05` or `--pack 4.18` does the same for a Flash-Next model.
 - `--dir FOLDER` sets the install folder. The folder must be new or empty. The installer refuses a folder that holds other files.
-- `--models-dir FOLDER` names the folder of the model pack. If the pack is there, setup does not download it.
-- `./crucible setup` suggests the default state folder only when Linux identifies a local SSD.
-  Use `--state-dir DIR` to choose a folder or `--no-state-dir` to keep states in memory.
+- `--dry-run` shows the plan and the machine checks, and changes nothing.
+- Every other option goes to `./crucible setup`, so it needs `--setup`, `--model` or `--pack`.
+
+### What the installer checks
+
+- It checks the SHA-256 hash of the archive against `SHA256SUMS`, and the size and hash of each file against `manifest.json`.
+  It installs the server at `build/crucible` and the plugins in `build/lib/`. The prebuilt files need no compiler.
+  Use `--source-build` to build from source. For an existing installation, see [Updates](UPDATES.md).
+- It checks the tools (`git`, `curl`, `python3`, `sha256sum`) and the libraries of the engine. It asks once before it runs `sudo` for a
+  missing package, and it shows the exact command first.
+- `./crucible doctor` checks the Linux system, the ROCm version, access to `/dev/kfd` and a render node, the system memory, the GPU memory
+  limit (step 2), the free GPU memory, the disk space and the port. A check that fails prints what to fix.
+- Two repairs need you: ROCm (step 1, or the private runtime) and the two kernel parameters (step 2, then a restart).
 
 Setup uses `sudo` in one case only: the kernel parameters of step 2, after you type `yes`. It shows the exact commands first, makes a
-backup of the file, and never restarts the machine. Any other answer changes nothing. `--yes` never applies this change. The installer asks
-once before it runs `sudo` for a missing package, and it shows the exact command first. Setup never installs a system package.
+backup of the file, and never restarts the machine. Any other answer changes nothing. `--yes` never applies this change.
+Setup never installs a system package.
 
 ### No ROCm on the machine
 
-The best way is to install the current ROCm from your system (step 1). If the machine has no HIP runtime at all, setup offers
-the other way. It asks once (the default is yes):
+Install the current ROCm from your system (step 1), or let `./crucible setup` download a private copy. If the machine has no
+supported HIP runtime, setup asks once (the default is yes):
 
 ```text
 No HIP runtime (ROCm) was found on this machine. Setup can download a private copy of the ROCm 10.2 runtime for Crucible:
@@ -97,29 +117,30 @@ No HIP runtime (ROCm) was found on this machine. Setup can download a private co
 - It needs no root and changes no system package. The server then starts with `LD_LIBRARY_PATH` set to that folder. A ROCm that you
   install later on the system is used instead.
 - `./crucible uninstall` removes it with the install folder (the plan names it).
-- Script use: `./crucible setup --yes --private-runtime yes`. With `--yes` and no `--private-runtime`, setup downloads nothing and prints
+- To get the runtime only, run `./crucible setup --yes --model none --private-runtime yes`. `./crucible serve` then uses it. With `--yes` and no `--private-runtime`, setup downloads nothing and prints
   the two ways. `--private-runtime no` skips the question.
 - It is for the release engine (the one command). A source build (`make`) needs the compiler of a system ROCm.
 
-After the install, the server is ready. Go to step 7 to send a test request (use your port). The steps below are the
-same install in single steps, for a person or an agent that does not use the script.
+When a server runs, go to step 7 to send a test request (use your port).
 
-## Fast path: discover, pull, and serve
-
-Use the unified `build/crucible` binary from `~/crucible` (or your source checkout) to browse models, pull weights, check local caches, and start serving. With the private ROCm runtime in `.crucible/rocm-runtime`, run `./crucible` for `pull`, `list`, and `serve`. The wrapper prepends `.crucible/rocm-runtime/lib` to `LD_LIBRARY_PATH` before it runs `build/crucible`. If `install.sh` started a Flash-Next server on port `8790`, stop it or pass `--port` before serving another model:
+## Models: list, pull and serve
 
 ```sh
-build/crucible models            # curated models, disk sizes, and host RAM fit (--json for scripts)
-build/crucible pull qwen4        # download with live progress, ETA, and 16 GiB SSD reserve guard
-build/crucible list              # cached checkpoints, sizes, and detected modifiers (--dir DIR, --json)
-build/crucible serve qwen4       # serve by short alias, local path, or owner/repo[@rev]
-build/crucible setup             # guided host check (GTT, NVMe temp, ROCm, TMPDIR) and model picker
+./crucible models            # the models, disk sizes, and their fit on this machine (--json for scripts)
+./crucible pull qwen4        # download with progress, ETA, and a 16 GiB SSD reserve
+./crucible list              # the models on the disk (--dir DIR, --json)
+./crucible serve qwen4       # serve by alias, local path, or owner/repo[@rev]
 ```
 
-- **Curated aliases:** `qwen4`, `qwen4-4.5`, `qwen4-5.05`, `flash-next`, `flash-next-96g`, `flash-next-4.18`, `nemochonk`, `inkling2`, `inkling2-5.10`, `glm5`, `glm5-91g`, `deepseek`, and `deepseek-1017`. `./crucible models` prints the same catalog from a source checkout.
-- **Download controls:** `build/crucible pull` shows a single-line TTY progress bar (about 4 Hz) with file size, MB/s, ETA, and total percent. Piped or non-TTY output prints clean newline summaries with zero control codes. Pass `--limit-rate <MB/s>` to cap bandwidth. Before any download starts, Crucible checks remaining bytes plus a 16 GiB SSD safety reserve (`--force-space` overrides the reserve).
-- **Guided setup:** `build/crucible setup` checks GPU GTT capacity, NVMe temperature, ROCm runtime, and `TMPDIR`. It filters the model picker to host RAM, prints safe defaults, and offers immediate launch. Pass `--check`, `--dry-run`, `--offline`, or `--model <alias>` for non-interactive runs.
-- **Disk storage:** `serve` keeps state in memory unless you specify `--state-dir DIR`. The daily write limit is 300 GiB.
+`./crucible` runs the binary `build/crucible` for `pull`, `list` and `serve`. It adds the private ROCm runtime
+(`.crucible/rocm-runtime`) to `LD_LIBRARY_PATH` when that runtime is installed. With a system ROCm, you can also call
+`build/crucible` directly. Its `build/crucible setup` command checks the host and starts a model without saved settings.
+
+- **Aliases:** `qwen4`, `qwen4-4.5`, `qwen4-5.05`, `flash-next`, `flash-next-96g`, `flash-next-4.18`, `nemochonk`, `inkling2`, `inkling2-5.10`, `glm5`, `glm5-91g`, `deepseek`, and `deepseek-1017`.
+- **Downloads:** `pull` continues a stopped download. `--limit-rate 60M` limits the speed. Before a download starts, Crucible checks
+  the free disk space plus a 16 GiB reserve (`--force-space` skips the reserve).
+- **One port:** stop a server that uses port `8790`, or give `--port`, before you serve a second model.
+- **Conversations on the disk:** `serve` keeps them in memory unless you give `--state-dir DIR`. The daily write limit is 300 GiB.
   Use `--state-disk-max-temp-c 75` to pause writes at 75 °C. The default is 0 (off).
   See [SSD wear](CONVERSATION_CACHE.md#ssd-wear) for read-only and unlimited writes.
 
@@ -132,11 +153,22 @@ build/crucible setup             # guided host check (GTT, NVMe temp, ROCm, TMPD
 - Do not run any command of step 2, and do not answer `yes` to the kernel question of setup for the user. It changes the kernel
   command line, and an error there can stop the machine from starting. Show the user the parameters and the instructions,
   then wait for a confirmation that the machine has restarted. Never restart the machine yourself.
-- The "One command" section does the work of steps 3 to 6 in one run. Steps 1 and 2 still come first: do them by
-  hand, because the command does not install a system ROCm, and the kernel change needs the typed yes of the user. The setup checks of the
-  command test the result of steps 1 and 2 (see "What the one command checks"). If you use the command, you can skip
-  steps 3 to 6 and go to step 7. Setup sends its own test request.
+- For a prebuilt install, use the "One command" section in place of steps 3 to 6, then go to step 7. The one command downloads no
+  model: ask the user which model to use, and name it with `--model`. Steps 1 and 2 still come first, because the command does not
+  install a system ROCm, and the kernel change needs the typed yes of the user. `./crucible doctor` tests the result of steps 1 and 2.
 - Step 6 runs the server until you stop it. Start it in the background as the step shows, and read its log.
+
+## Steps by hand: Qwen3.8-Flash-Next at 4.05 bpw
+
+Steps 1 and 2 apply to every model. Steps 3 to 6 build the server from source and start the 4.05 bpw pack with these settings:
+
+- the n-gram table read from the SSD (`CRUCIBLE_PLE_HOST=1`),
+- the optional SSD conversation cache (`--state-dir`) for reuse across restarts,
+- 4 sessions of 262,144 tokens, image input, and an OpenAI-compatible server on `127.0.0.1:8790`.
+
+They need a 128 GB machine, 110 GB of free disk for the pack and up to 200 GiB (215 GB) for the conversation cache. A 96 GB machine
+runs the 3.05 bpw pack with 2 sessions of 262,144 tokens. The 3.05 bpw pack (faster, lower quality), the 4.18 bpw pack (the quality of
+4.05, slower) and the 16-bit n-gram table are options at the end.
 
 ## Step 1: ROCm, the HIP compiler and GPU access
 
@@ -346,6 +378,7 @@ curl -sS http://127.0.0.1:8790/health    # expect: {"status": "ok"}
 The service is a systemd user unit. It runs the server as your user. It starts at boot and restarts after a fault.
 Use it instead of the manual start of step 6. If a server from step 6 runs, stop it first: two servers cannot use one port.
 Run the commands in the folder of the install (the folder `crucible` in your home folder after the one command, or the folder of step 3).
+The service runs the model that `./crucible setup` saved. To change it, run `./crucible setup --model ALIAS`.
 
 Install it:
 
@@ -353,7 +386,7 @@ Install it:
 ./crucible service install
 ```
 
-The one command (with `--service yes`) does this for you. It also turns on linger (see "Start at boot").
+`./crucible setup --service yes` does this for you. It also turns on linger (see "Start at boot").
 
 `./crucible service install` needs the configuration that `./crucible setup` writes. If you did the steps by hand and never ran `./crucible setup`, the command prints "No configuration yet. Run ./crucible setup first." Run `./crucible setup`, then run the install again.
 
@@ -382,8 +415,8 @@ When the service is installed, `./crucible start` and `./crucible stop` use the 
 
 ### Start at boot
 
-A user service runs only while you are logged in, unless "linger" is on. `./crucible service install` (and the one
-command with `--service yes`) turns linger on if it is off. If linger is on already, it does nothing. Check it with
+A user service runs only while you are logged in, unless "linger" is on. `./crucible service install` (and
+`./crucible setup --service yes`) turns linger on if it is off. If linger is on already, it does nothing. Check it with
 `./crucible service status` (the line "Linger (start at boot)").
 
 If the system refuses it, the tool prints a line for you. You can also run this once yourself:
@@ -403,18 +436,24 @@ To remove the service and the install folder, run this in the install folder:
 ./crucible uninstall --yes
 ```
 
-The model packs stay on the disk. This holds for every pack folder in the models folder (4.05 and 3.05), also
-when the models folder is inside the install folder. Add `--remove-models` to delete them too (about 107 GB for the
-4.05 pack).
+The model files stay on the disk. This holds for the Hugging Face cache and for the Flash-Next packs in the models folder, also
+when the models folder is inside the install folder. Add `--remove-models` to delete the packs in the models folder too. The command
+prints the path of a model that stays in the Hugging Face cache.
 
 ### Other machines and the API key
 
 On `127.0.0.1` the server needs no key. To reach it from other machines, see [Remote access](REMOTE_ACCESS.md).
-A server on another address needs an API key file. Setup makes it.
+A public address needs an API key file. Make it with `./crucible api-key`, then give it to the server:
+
+```sh
+./crucible api-key                                                          # makes ~/.config/crucible/api-key and prints the path only
+./crucible serve qwen4 --api-key-file ~/.config/crucible/api-key            # a server that you start by hand
+./crucible setup --api-key                                                  # the saved settings and the service
+```
 
 ## Step 7: send a test request
 
-With the one command, setup has sent one test request already (the reply "Hello!" is in its output). Send yours as
+`./crucible setup` has sent one test request already (the reply "Hello!" is in its output). Send yours as
 well to see the full reply.
 
 ```sh
@@ -435,11 +474,11 @@ The default prefill launch rows (`CRUCIBLE_PF_LAUNCH_ROWS=16384+128`) fit 4 sess
 
 ## Option: a long context (YaRN)
 
-Setup offers three configurations by name. Each needs about the same GPU memory as the default.
+For a Flash-Next model, setup offers three configurations by name. Each needs about the same GPU memory as the default.
 
 | Name | Command | Sessions |
 |---|---|---|
-| default | `./crucible setup` | 4 of 262,144 tokens |
+| default | `./crucible setup --model flash-next` | 4 of 262,144 tokens |
 | long | `./crucible setup --layout long` | 1 of 524,288 tokens and 2 of 262,144 tokens |
 | two long | `./crucible setup --layout two-long` | 2 of 524,288 tokens |
 

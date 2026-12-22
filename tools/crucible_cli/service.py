@@ -266,6 +266,10 @@ def install(host, s, no_start=False, start_timeout=None):
     if not (s.work / "config.json").exists():
         say("No configuration yet. Run ./crucible setup first.")
         return 2
+    if s.entry is None:
+        from .doctor import NO_MODEL_FIX
+        say("The service needs a model. " + NO_MODEL_FIX)
+        return 2
     if installed(host, KILN_UNIT):
         say(KILN_REFUSAL)
         return 2
@@ -277,7 +281,7 @@ def install(host, s, no_start=False, start_timeout=None):
     timeout = int(start_timeout) if start_timeout else start_timeout_for(state.get("load_seconds"))
     serve = s.work / "serve.sh"
     try:
-        text = render_unit(repo=s.repo, venv_py=s.venv_python, exec_start=serve, bind=s.bind, port=s.port,
+        text = render_unit(repo=s.repo, venv_py=s.launch_python, exec_start=serve, bind=s.bind, port=s.port,
                            start_timeout=timeout, version=version_of(s))
     except UnitPathError as exc:
         say(str(exc))
@@ -285,10 +289,14 @@ def install(host, s, no_start=False, start_timeout=None):
     if not manager_ok(host):
         say(NO_MANAGER)
         return 3
+    try:  # before the stop: a bad key file must not take down a server that runs
+        steps.Setup(host, s).step_config([])  # serve.sh passes its arguments on ("$@"), so the unit can add --systemd
+    except steps.StepFailed as problem:
+        say(f"The service was not installed: {problem}")
+        return 2
     if (s.work / "server.pid").exists():
         say("A server that ./crucible start made runs without the service. The service takes its place.")
         steps.stop_pidfile(host, s)
-    steps.Setup(host, s).step_config([])  # serve.sh passes its arguments on ("$@"), so the unit can add --systemd
     box = Sandbox([unit_dir(host)])
     box.write_text(unit_path(host), text, mode=0o644)
     say(f"Wrote {unit_path(host)}")

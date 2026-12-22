@@ -7,12 +7,13 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from crucible_cli_fakes import make_repo, wire
+from crucible_cli_fakes import flash_build, make_repo, wire
 from crucible_cli import doctor, kernelparams, launch, machine, measured, settings as settings_mod
 
 MEM_128 = 131_156_752
 MEM_96 = 97_602_320
 MEM_64 = 64_047_888
+MEM_40 = 40 * 1024 * 1024
 GTT_96 = "amdgpu.gttsize=94208 ttm.pages_limit=24117248"   # 92 GiB: MemTotal 93 GiB less 1 GiB, as 124 of 125 on the test machine
 
 # The server command of a 128 GB machine before machine.py: the measured flags (README table) and the same order.
@@ -31,11 +32,11 @@ class Base(unittest.TestCase):
 
     def settings(self, mem, **kw):
         host = wire(self.t, mem_total_kb=mem)
-        return host, settings_mod.build(self.repo, host, **kw)
+        return host, flash_build(self.repo, host, **kw)
 
     def checks(self, mem, gtt=133_000_000_000, **kw):
         host = wire(self.t, mem_total_kb=mem, gtt=gtt)
-        return {r.id: r for r in doctor.run_checks(host, settings_mod.build(self.repo, host, **kw))}
+        return {r.id: r for r in doctor.run_checks(host, flash_build(self.repo, host, **kw))}
 
 
 class FitTest(Base):
@@ -67,14 +68,18 @@ class FitTest(Base):
     def test_the_class_edges(self):
         self.assertEqual(machine.fit(machine.FULL_MIN_KB - 1).name, machine.fit(machine.MID_MIN_KB).name)
         self.assertTrue(machine.fit(machine.MID_MIN_KB).supported)
-        self.assertFalse(machine.fit(machine.MID_MIN_KB - 1).supported)
+        self.assertEqual(machine.fit(machine.MID_MIN_KB - 1).name, machine.fit(machine.LOW_MIN_KB).name)
+        self.assertFalse(machine.fit(machine.LOW_MIN_KB - 1).supported)
 
-    def test_a_64_gb_machine_is_not_supported_and_says_why(self):
+    def test_a_64_gb_machine_is_supported_and_no_flash_next_pack_fits_it(self):
         f = machine.fit(MEM_64)
-        self.assertFalse(f.supported)
-        self.assertEqual(f.packs, ())
-        for word in ("96 GB", "3.05 pack", "9 GiB", "61 GiB"):
-            self.assertIn(word, machine.refusal(MEM_64))
+        self.assertEqual((f.name, f.supported, f.packs), ("64 GB", True, ()))
+
+    def test_a_machine_below_56_gib_is_not_supported_and_says_why(self):
+        f = machine.fit(MEM_40)
+        self.assertEqual((f.name, f.supported, f.packs), ("small", False, ()))
+        for word in ("64 GB, 96 GB or 128 GB", "40 GiB", "512 MB"):
+            self.assertIn(word, machine.refusal(MEM_40))
 
     def test_the_gtt_values_follow_the_memory(self):
         self.assertEqual(machine.gtt_params(MEM_96), GTT_96)
@@ -162,7 +167,7 @@ class DoctorTest(Base):
             (host.proc / "meminfo").write_text(meminfo)
         if vram is not None:
             (Path(host.sysfs) / "class/drm/card0/device/mem_info_vram_total").write_text(f"{vram}\n")
-        return {r.id: r for r in doctor.run_checks(host, settings_mod.build(self.repo, host))}
+        return {r.id: r for r in doctor.run_checks(host, flash_build(self.repo, host))}
 
     def test_no_memtotal_gives_the_unknown_fail_not_a_crash(self):
         # machine.fit(None) is the 128 GB class, so the 96 GB branch formatted None.
@@ -193,8 +198,11 @@ class DoctorTest(Base):
         self.assertNotIn("UMA frame buffer", full.detail)
 
 
+QUESTION = "Model: type a number, an alias or none"
+
+
 class SetupTextTest(Base):
-    """The setup question, the pack loop and the --layout help on a 96 GB and a 64 GB machine."""
+    """The model question, its loop and the --layout help on a 96 GB and a 64 GB machine."""
 
     def ask_pack(self, mem, answers):
         from crucible_cli import cli
@@ -207,38 +215,24 @@ class SetupTextTest(Base):
 
         def ask(question, default):
             seen.append(question)
-            if question.startswith(("Pack", "Type")):
+            if question.startswith("Model:"):
                 return next(it)
             return default
         host.prompt = ask
+        cli._choose_model(args, host, self.repo)
         cli._ask_settings(args, host, self.repo)
-        return args.pack, [q for q in seen if q.startswith(("Pack", "Type"))]
+        return args.model, [q for q in seen if q.startswith("Model:")]
 
-    def test_the_96_gb_pack_loop_does_not_take_4_05(self):
-        pack, asked = self.ask_pack(MEM_96, ["4.05", "3.05"])
-        self.assertEqual(pack, "3.05")
-        self.assertEqual(len(asked), 2)
-        self.assertNotIn("4.05 or 3.05", asked[1])
+    def test_the_96_gb_model_loop_does_not_take_4_05(self):
+        self.assertEqual(self.ask_pack(MEM_96, ["4.05", "4.18", "3.05"]), ("flash-next-96g", 3 * [QUESTION]))
 
-    def test_the_128_gb_pack_question_does_not_change(self):
-        # The question of the setup before the memory classes, with the 4.18 pack.
-        pack, asked = self.ask_pack(MEM_128, ["4.05"])
-        self.assertEqual((pack, asked), ("4.05", ["Pack: 4.05 (best quality, 107 GB), 4.18 (the same quality, slower, "
-                                                  "122 GB) or 3.05 (smaller, 85 GB)"]))
+    def test_the_128_gb_machine_takes_each_pack_number(self):
+        for pack, alias in (("4.05", "flash-next"), ("4.18", "flash-next-4.18"), ("3.05", "flash-next-96g")):
+            self.assertIn(pack, machine.fit(MEM_128).packs)
+            self.assertEqual(self.ask_pack(MEM_128, [pack]), (alias, [QUESTION]))
 
-    def test_the_128_gb_class_takes_the_4_18_pack_and_the_96_gb_class_does_not(self):
-        self.assertIn("4.18", machine.fit(MEM_128).packs)
-        pack, asked = self.ask_pack(MEM_128, ["4.18"])
-        self.assertEqual((pack, len(asked)), ("4.18", 1))
-        self.assertNotIn("4.18", machine.fit(MEM_96).packs)
-        pack, asked = self.ask_pack(MEM_96, ["4.18", "3.05"])
-        self.assertEqual((pack, len(asked)), ("3.05", 2))
-
-    def test_the_64_gb_question_does_not_say_that_3_05_fits(self):
-        pack, asked = self.ask_pack(MEM_64, ["3.05"])
-        self.assertNotIn("no room for the 4.05 pack", asked[0])
-        self.assertIn("doctor", asked[0])
-        self.assertIn("96 GB", asked[0])
+    def test_the_64_gb_machine_takes_no_pack(self):
+        self.assertEqual(self.ask_pack(MEM_64, ["3.05", "qwen4"]), ("qwen4", 2 * [QUESTION]))
 
     def test_the_layout_help_names_the_machine_class(self):
         from crucible_cli import cli

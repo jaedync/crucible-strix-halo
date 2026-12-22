@@ -73,7 +73,7 @@ pub fn fit_line(fit: &MemoryFit, holders: Option<&[Holder]>) -> String {
     format!(
         "Memory fit: {} {verb} {} free (with the start-time reserve), but only {} is free. Crucible starts {}. Programs \
          that hold the most memory: {names}. Crucible does not stop other programs. For the requested layout, free \
-         memory and start again, or use the smaller 3.05 pack. Use --fit off to refuse a layout that does not fit.",
+         memory and start again, or use a smaller model (for Flash-Next, the 3.05 pack). Use --fit off to refuse a layout that does not fit.",
         layout(fit.requested_streams, fit.requested_context, fit.requested_cache_mib),
         gib(fit.need_bytes),
         gib(fit.free_bytes),
@@ -1182,7 +1182,7 @@ mod tests {
         assert!(line.contains("Crucible starts 3 sessions of 262,144 tokens with a 2,048 MiB conversation cache"));
         assert!(line.contains("PID 4120 ollama: 0.4 GB host, 31.2 GB GPU; PID 2210 firefox: 6.1 GB host, 0.0 GB GPU"));
         assert!(line.contains("Crucible does not stop other programs"));
-        assert!(line.contains("3.05 pack") && line.contains("--fit off"));
+        assert!(line.contains("a smaller model (for Flash-Next, the 3.05 pack)") && line.contains("--fit off"));
         let one = fit_line(&fit("context", [1, 262144, 0, 1, 131072, 0, 8 * GIB, 16 * GIB]), Some(&[]));
         assert!(
             one.contains("1 session of 262,144 tokens needs")

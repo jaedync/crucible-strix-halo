@@ -14,7 +14,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
 
-from crucible_cli_fakes import FakeHttp, make_repo, wire  # noqa: E402
+from crucible_cli_fakes import FakeHttp, flash_build, flash_next, make_repo, wire  # noqa: E402
 
 from crucible_cli import cli, doctor, keyfile, launch  # noqa: E402
 from crucible_cli import settings as settings_mod  # noqa: E402
@@ -78,9 +78,9 @@ class LoopbackTest(unittest.TestCase):
                 keyfile.is_loopback(text)
 
 
-class EnsureKeyTest(Base):
+class MakeKeyTest(Base):
     def test_item_8_it_makes_the_folder_0700_and_the_file_0600_with_a_good_key(self):
-        self.assertTrue(keyfile.ensure_key(self.host, self.path))
+        self.assertEqual(keyfile.make_or_check(self.path), "made")
         self.assertEqual(stat.S_IMODE(self.path.stat().st_mode), 0o600)
         self.assertEqual(stat.S_IMODE(self.path.parent.stat().st_mode), 0o700)
         text = self.path.read_text()
@@ -89,32 +89,34 @@ class EnsureKeyTest(Base):
 
     def test_item_8_it_never_overwrites(self):
         self.write_key()
-        self.assertFalse(keyfile.ensure_key(self.host, self.path))
+        self.assertEqual(keyfile.make_or_check(self.path), "kept")
         self.assertEqual(self.path.read_text(), CANARY + "\n")
 
     def test_it_never_overwrites_a_file_that_the_server_would_refuse(self):
         self.write_key("short\n", mode=0o644)
-        self.assertFalse(keyfile.ensure_key(self.host, self.path))
+        with self.assertRaises(keyfile.KeyFileError):
+            keyfile.make_or_check(self.path)
         self.assertEqual(self.path.read_text(), "short\n")
 
     def test_a_symlink_is_not_followed_and_not_replaced(self):
         target = self.t / "elsewhere"
         self.path.parent.mkdir(parents=True)
         self.path.symlink_to(target)
-        self.assertFalse(keyfile.ensure_key(self.host, self.path))
+        with self.assertRaises(keyfile.KeyFileError):
+            keyfile.make_or_check(self.path)
         self.assertFalse(target.exists())
         self.assertTrue(self.path.is_symlink())
 
     def test_item_8_two_keys_differ_and_come_from_secrets(self):
         other = self.t / "k2"
-        keyfile.ensure_key(self.host, self.path)
-        keyfile.ensure_key(self.host, other)
+        keyfile.make_or_check(self.path)
+        keyfile.make_or_check(other)
         self.assertNotEqual(self.path.read_text(), other.read_text())
 
     def test_item_6_it_does_not_print(self):
         out = io.StringIO()
         with patch.object(sys, "stdout", out), patch.object(sys, "stderr", out):
-            keyfile.ensure_key(self.host, self.path)
+            keyfile.make_or_check(self.path)
         self.assertEqual(out.getvalue(), "")
         self.assertEqual(self.host.lines, [])
 
@@ -123,7 +125,7 @@ class EnsureKeyTest(Base):
             old = os.umask(mask)
             try:
                 path = self.t / f"u{mask}/crucible/api-key"
-                keyfile.ensure_key(self.host, path)
+                keyfile.make_or_check(path)
             finally:
                 os.umask(old)
             self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600, oct(mask))
@@ -131,7 +133,7 @@ class EnsureKeyTest(Base):
 
     def test_item_8_the_key_comes_from_secrets(self):
         with patch.object(keyfile.secrets, "token_urlsafe", return_value="T" * 43) as made:
-            keyfile.ensure_key(self.host, self.path)
+            keyfile.make_or_check(self.path)
         made.assert_called_once_with(32)
         self.assertEqual(self.path.read_text(), "crucible-" + "T" * 43 + "\n")
 
@@ -144,7 +146,7 @@ class EnsureKeyTest(Base):
             return real(path, flags, mode, **kw)
 
         with patch.object(os, "open", spy):
-            keyfile.ensure_key(self.host, self.path)
+            keyfile.make_or_check(self.path)
         flags, mode = modes[-1]
         self.assertEqual(mode, 0o600)
         for flag in (os.O_CREAT, os.O_EXCL, os.O_NOFOLLOW):
@@ -213,7 +215,7 @@ class CheckKeyFileTest(Base):
 
 class SettingsTest(Base):
     def build(self, **kw):
-        return settings_mod.build(self.repo, self.host, **kw)
+        return flash_build(self.repo, self.host, **kw)
 
     def test_the_default_is_loopback_and_no_key(self):
         s = self.build()
@@ -237,7 +239,7 @@ class SettingsTest(Base):
         data = s.to_json()
         self.assertEqual(data["api_key_file"], str(keyfile.default_path(self.host)))
         self.assertIn("api_key_file", settings_mod.SAVED)
-        keyfile.ensure_key(self.host, s.api_key_file)
+        keyfile.make_or_check(s.api_key_file)
         self.assertNotRegex(json.dumps(data), KEY_TEXT.pattern)
 
     def test_a_saved_path_is_used_again_and_a_saved_bind_keeps_the_key(self):
@@ -259,7 +261,7 @@ class SettingsTest(Base):
 
 class ServerCommandTest(Base):
     def command(self, **kw):
-        s = settings_mod.build(self.repo, self.host, **kw)
+        s = flash_build(self.repo, self.host, **kw)
         return s, launch.server_command(s, "/venv/bin/python")
 
     def test_a_key_adds_the_flag_with_the_path_only(self):
@@ -273,7 +275,7 @@ class ServerCommandTest(Base):
 
     def test_item_6_the_key_text_is_in_no_argument_variable_or_script(self):
         s, (env, argv) = self.command(bind="0.0.0.0")
-        keyfile.ensure_key(self.host, s.api_key_file)
+        keyfile.make_or_check(s.api_key_file)
         key = s.api_key_file.read_text().strip()
         script = launch.serve_script(s, "/venv/bin/python")
         for text in (" ".join(argv), json.dumps(env), script, json.dumps(s.to_json())):
@@ -292,7 +294,7 @@ class ServerCommandTest(Base):
 
 class BindFlagTest(Base):
     def run_setup(self, *argv):
-        code = cli.main(["setup", "--dry-run", "--yes", *argv], host=self.host, repo=self.repo)
+        code = cli.main(["setup", *flash_next(["--dry-run", "--yes", *argv], self.repo, self.host)], host=self.host, repo=self.repo)
         return code, "\n".join(self.host.lines)
 
     def test_bind_is_a_flag_of_setup_and_doctor(self):
@@ -441,12 +443,12 @@ class HttpKeyTest(Base):
 
 class DoctorKeyTest(Base):
     def check(self, **kw):
-        s = settings_mod.build(self.repo, self.host, **kw)
+        s = flash_build(self.repo, self.host, **kw)
         results = {r.id: r for r in doctor.run_checks(self.host, s)}
         return results["key-file"], results
 
     def test_it_is_the_last_check_and_has_the_id_key_file(self):
-        s = settings_mod.build(self.repo, self.host)
+        s = flash_build(self.repo, self.host)
         self.assertEqual(doctor.run_checks(self.host, s)[-1].id, "key-file")
 
     def test_loopback_with_no_key_is_a_skip(self):
@@ -471,7 +473,7 @@ class DoctorKeyTest(Base):
         result, _ = self.check(bind="0.0.0.0")
         self.assertEqual(result.status, "fail")
         self.assertIn("start", result.blocks)
-        self.assertIn("./crucible setup --bind 0.0.0.0", result.fix)
+        self.assertIn(f"./crucible api-key --path {self.path}", result.fix)
 
     def test_a_file_that_others_can_read_fails_with_the_chmod_text(self):
         self.write_key(mode=0o644)
@@ -489,7 +491,7 @@ class DoctorKeyTest(Base):
 
     def test_item_6_doctor_output_text_and_json_never_hold_the_key(self):
         self.write_key()
-        s = settings_mod.build(self.repo, self.host, bind="0.0.0.0")
+        s = flash_build(self.repo, self.host, bind="0.0.0.0")
         for as_json in (False, True):
             self.host.lines.clear()
             doctor.main(self.host, s, as_json=as_json)
@@ -497,19 +499,19 @@ class DoctorKeyTest(Base):
 
     def test_the_other_checks_are_the_same_with_the_key(self):
         _, with_key = self.check(bind="0.0.0.0")
-        s = settings_mod.build(self.repo, self.host)
+        s = flash_build(self.repo, self.host)
         base = {r.id for r in doctor.run_checks(self.host, s)}
         self.assertEqual(set(with_key), base)
 
 
 class ClientWordsTest(Base):
     def test_without_a_key_the_words_say_any_key(self):
-        s = settings_mod.build(self.repo, self.host)
+        s = flash_build(self.repo, self.host)
         self.assertEqual(keyfile.client_words(s), 'Use the model name "crucible" and any API key.')
 
     def test_with_a_key_the_words_name_the_file_and_never_the_key(self):
-        s = settings_mod.build(self.repo, self.host, bind="0.0.0.0")
-        keyfile.ensure_key(self.host, s.api_key_file)
+        s = flash_build(self.repo, self.host, bind="0.0.0.0")
+        keyfile.make_or_check(s.api_key_file)
         words = keyfile.client_words(s)
         self.assertIn(str(s.api_key_file), words)
         self.assertNotRegex(words, KEY_TEXT.pattern)
@@ -520,7 +522,7 @@ class SetupFlowTest(Base):
     """./crucible setup with fakes: the key file is made, used for the test request and kept out of every output."""
 
     def setup_run(self, *argv):
-        code = cli.main(["setup", "--yes", *argv], host=self.host, repo=self.repo)
+        code = cli.main(["setup", *flash_next(["--yes", *argv], self.repo, self.host)], host=self.host, repo=self.repo)
         return code, "\n".join(self.host.lines)
 
     def test_a_non_loopback_bind_makes_the_key_and_uses_it(self):
@@ -566,7 +568,7 @@ class SetupFlowTest(Base):
 
     def test_the_sandbox_allows_only_the_key_folder_outside_the_repo(self):
         from crucible_cli import steps
-        s = settings_mod.build(self.repo, self.host, bind="0.0.0.0")
+        s = flash_build(self.repo, self.host, bind="0.0.0.0")
         run = steps.Setup(self.host, s)
         run.box.check(s.api_key_file)
         from crucible_cli.files import OutsideRoots
@@ -583,8 +585,8 @@ class SetupFlowTest(Base):
 class NoKeyInFilesTest(Base):
     def test_item_6_config_and_serve_script_hold_the_path_and_never_the_key(self):
         from crucible_cli import steps
-        s = settings_mod.build(self.repo, self.host, bind="0.0.0.0")
-        keyfile.ensure_key(self.host, s.api_key_file)
+        s = flash_build(self.repo, self.host, bind="0.0.0.0")
+        keyfile.make_or_check(s.api_key_file)
         key = s.api_key_file.read_text().strip()
         (self.repo / ".crucible").mkdir(exist_ok=True)
         (self.repo / ".crucible/config.json").write_text(json.dumps(s.to_json()))

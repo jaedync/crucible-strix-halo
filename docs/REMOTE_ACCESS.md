@@ -8,24 +8,33 @@ The server has no TLS code. Without TLS, a person on the network can read your p
 ### Step 1: make an API key
 
 ```sh
+./crucible api-key
+```
+
+This makes the file `~/.config/crucible/api-key` (mode 0600, in a folder with mode 0700) and prints its path. The key is in that
+file only. The command prints no key, downloads nothing and does not start or stop a server. If the file exists, the command checks it
+and does not change it. `--path PATH` names another file. The path must have no symbolic link (a link that only root can
+change, such as `/home`, is accepted). `./crucible setup --api-key` has the same rule.
+
+Then give the file to the server. For a server that you start by hand:
+
+```sh
+./crucible serve qwen4 --api-key-file ~/.config/crucible/api-key
+```
+
+For `./crucible start` and the service, turn the key on in the saved settings:
+
+```sh
 ./crucible setup --yes --api-key
 ```
 
-This makes the file `~/.config/crucible/api-key` (mode 0600, in a folder with mode 0700) and starts the server with it.
-If the server is running, run `./crucible stop` first, so that it restarts with the key.
-The key is in that file only. It is not in `config.json`, in `serve.sh` or in any argument.
-
-Without `./crucible`, make a file by hand and start the server with `--api-key-file`:
-
-```sh
-mkdir -p -m 700 ~/.config/crucible
-( umask 077; python3 -c 'import secrets; print("crucible-" + secrets.token_urlsafe(32))' > ~/.config/crucible/api-key )
-build/crucible serve "$CKPT" --engine build/engine/crucible --api-key-file ~/.config/crucible/api-key
-```
+Setup keeps the saved model and downloads nothing new. On a new install with no saved model, this command saves the settings and the
+key only. Add `--model ALIAS` to choose a model too. If the server is running, run `./crucible stop` first, so that it restarts with the key.
+The key is not in `config.json`, in `serve.sh` or in any argument.
 
 The path must be absolute. The server stops with exit code 78 if the file is a link, is not yours, can be read by other
 users, or does not hold one key of 32 to 256 characters. Run `chmod 600` on the file to fix the mode. The server reads
-the file once at start. To change the key, replace the file and restart the server.
+the file once at start. To change the key, run `./crucible api-key --force` and restart the server.
 
 Every request needs the key, except `GET /health`. A client sends the key in one of two ways:
 
@@ -110,11 +119,11 @@ curl -sS https://ai.example.org/v1/models -H "Authorization: Bearer KEY" # expec
 `./crucible setup --bind 192.168.1.2 --no-api-key` starts without a key on that private address.
 Use an address assigned to this machine. Each unkeyed LAN start prints one warning.
 Any device that can reach the server can send prompts and fill its sessions. The strict Host check stays on.
-Use `./crucible setup --api-key` to turn the key on later. `--no-api-key` turns it off without deleting the file.
-Add `--yes` for scripts. The installer also accepts these flags.
+Use `./crucible api-key` and then `./crucible setup --api-key` to turn the key on later. `--no-api-key` turns it off without deleting the file.
+Add `--yes` for scripts. The installer also accepts these flags after `--setup`, `--model` or `--pack`.
 
 A key is required for a public address, except in the Docker image.
-`./crucible setup --bind 0.0.0.0 --api-key` makes the file and starts the server on all interfaces.
+`./crucible setup --bind 0.0.0.0 --api-key` makes the file if it is missing and starts the server on all interfaces.
 The wildcards `0.0.0.0` and `::` count as public because they can expose public interfaces.
 Without a key, a public or wildcard bind exits with code 2 before the model loads.
 Private means loopback, RFC1918, IPv4 or IPv6 link-local, or IPv6 ULA (`fc00::/7`).

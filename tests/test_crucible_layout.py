@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from crucible_cli_fakes import make_repo, wire  # noqa: E402
+from crucible_cli_fakes import flash_build, make_repo, wire  # noqa: E402
 
 from crucible_cli import cli, launch, measured  # noqa: E402
 from crucible_cli import settings as settings_mod  # noqa: E402
@@ -23,7 +23,7 @@ class LayoutTest(unittest.TestCase):
         self.host = wire(self.t)
 
     def build(self, **kw):
-        return settings_mod.build(self.repo, self.host, **kw)
+        return flash_build(self.repo, self.host, **kw)
 
     def flags(self, s):
         return launch.server_command(s, "/venv/bin/python")[1]

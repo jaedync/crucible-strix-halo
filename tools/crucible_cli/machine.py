@@ -4,8 +4,10 @@
   path does not change: the same pack, server command and kernel parameters as before this module.
 - 88 GiB to 120 GiB (a 96 GB machine, about 93 GiB MemTotal): the 3.05 pack, 2 sessions of 262,144 tokens, a 4,096 MiB
   conversation cache, and kernel parameters for the size of this machine.
-- Below 88 GiB (a 64 GB machine): not supported. The 3.05 pack with one session of 32,768 tokens holds about 63 GB of GPU
-  memory, and the engine start keeps 9 GiB free (engine/runtime/batch_admission.h kAdmissionReserve).
+- 56 GiB to 88 GiB (a 64 GB machine, about 62 GiB MemTotal): the models with min_ram_gb 64 in packs.CATALOG. No
+  Flash-Next pack: the 3.05 pack with one session of 32,768 tokens holds about 63 GB of GPU memory, and the engine start
+  keeps 9 GiB free (engine/runtime/batch_admission.h kAdmissionReserve).
+- Below 56 GiB: not supported.
 
 The numbers come from the 3.05 starts on the 128 GB test machine. The engine still checks the
 real free memory at start and fits the layout, so a machine that has less than the class
@@ -20,19 +22,17 @@ KIB_PER_GIB = 1024 * 1024
 GIB = 1 << 30
 FULL_MIN_KB = 120 * KIB_PER_GIB    # the 128 GB class (doctor.MEM_MIN_KB)
 MID_MIN_KB = 88 * KIB_PER_GIB      # the 96 GB class
+LOW_MIN_KB = 56 * KIB_PER_GIB      # the 64 GB class (uma_fit.rs LOW_MIN_KB)
 # The GTT limit may be this much below the value that the kernel parameters set (130 GB of 124 GiB on the 128 GB class).
 GTT_SLACK_GIB = 3
-# GPU memory of the 3.05 pack at start with one session of 32,768 tokens, from the 128 GB test machine (lowmem.md).
-FLOOR_305_GB = 63
-START_RESERVE_GIB = 9
 
 
 @dataclass(frozen=True)
 class Fit:
-    name: str          # "128 GB", "96 GB" or "small"
+    name: str          # "128 GB", "96 GB", "64 GB" or "small"
     supported: bool
-    pack: str          # the default pack
-    packs: tuple       # the packs that fit
+    pack: str          # the default Flash-Next pack
+    packs: tuple       # the Flash-Next packs that fit
     streams: int       # the default layout
     ctx: int
     cache_mib: str     # --conversation-cache-mib
@@ -57,10 +57,10 @@ def gtt_params(memtotal_kb):
     return f"amdgpu.gttsize={gib * 1024} ttm.pages_limit={gib * (GIB // 4096)}"
 
 
-def _sized(name, supported, memtotal_kb, streams, ctx, cache_mib, layouts):
+def _sized(name, supported, memtotal_kb, streams, ctx, cache_mib, min_kb, layouts, fitting=()):
     gib = gtt_gib(memtotal_kb)
-    return Fit(name, supported, "3.05", ("3.05",) if supported else (), streams, ctx, cache_mib, gtt_params(memtotal_kb),
-               (gib - GTT_SLACK_GIB) * GIB, MID_MIN_KB, layouts)
+    return Fit(name, supported, "3.05", fitting, streams, ctx, cache_mib, gtt_params(memtotal_kb),
+               (gib - GTT_SLACK_GIB) * GIB, min_kb, layouts)
 
 
 def fit(memtotal_kb):
@@ -68,9 +68,11 @@ def fit(memtotal_kb):
     if memtotal_kb is None or memtotal_kb >= FULL_MIN_KB:
         return FULL
     if memtotal_kb >= MID_MIN_KB:
-        return _sized("96 GB", True, memtotal_kb, 2, 262144, "4096",
-                      {"default": (2, 262144, 0, 0), "long": (1, 524288, 0, 0)})
-    return _sized("small", False, memtotal_kb, 1, 32768, "2048", {"default": (1, 32768, 0, 0)})
+        return _sized("96 GB", True, memtotal_kb, 2, 262144, "4096", MID_MIN_KB,
+                      {"default": (2, 262144, 0, 0), "long": (1, 524288, 0, 0)}, fitting=("3.05",))
+    low = memtotal_kb >= LOW_MIN_KB
+    return _sized("64 GB" if low else "small", low, memtotal_kb, 1, 32768, "2048", LOW_MIN_KB if low else 0,
+                  {"default": (1, 32768, 0, 0)})
 
 
 def memtotal_kb(host):
@@ -90,13 +92,14 @@ def of_host(host):
     return fit(memtotal_kb(host))
 
 
+UMA_FIX = ("If the BIOS gives the GPU a large dedicated memory (UMA frame buffer), set it to the smallest value (512 MB): "
+           "the GPU uses the system memory through the GTT.")
+
+
 def refusal(memtotal_kb):
-    """Why a machine below the 96 GB class cannot run Crucible."""
+    """Why a machine below the 64 GB class cannot run Crucible."""
     got = "an unknown amount of memory" if memtotal_kb is None else f"{memtotal_kb / KIB_PER_GIB:.0f} GiB"
-    return (f"Crucible needs a 96 GB or 128 GB machine. This machine has {got}. The 3.05 pack with one session of "
-            f"32,768 tokens holds about {FLOOR_305_GB} GB of GPU memory, and the engine keeps {START_RESERVE_GIB} GiB "
-            "free for the system at start. If the BIOS gives the GPU a large dedicated memory (UMA frame buffer), set it "
-            "to the smallest value (512 MB): the GPU uses the system memory through the GTT.")
+    return f"Crucible needs a 64 GB, 96 GB or 128 GB machine. This machine has {got}. " + UMA_FIX
 
 
 # The 96 GB pass line: the class picks the layout on paper; the engine's start-time fit has

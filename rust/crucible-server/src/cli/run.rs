@@ -1640,7 +1640,7 @@ fn serve<S: Startup>(
         };
         m.say(&format!(
             "WARNING: no API key on {address}:{}. Every device that can reach this server can send prompts and fill its \
-             sessions. Add a key with: ./crucible setup --api-key",
+             sessions. Make a key with ./crucible api-key, then add --api-key-file PATH.",
             p.port
         ));
     } else if !api_key::is_loopback(host) {

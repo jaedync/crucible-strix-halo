@@ -20,7 +20,7 @@ import unittest
 import zipfile
 from pathlib import Path
 
-from crucible_cli_fakes import FakeHttp, FakePrompt, FakeRunner, ModesNo, ROOT, make_repo, wire
+from crucible_cli_fakes import FakeHttp, FakePrompt, FakeRunner, ModesNo, ROOT, add_engine, flash_build, flash_next, make_repo, wire
 
 import make_runtime_pin  # noqa: E402
 from crucible_cli import cli, doctor, hostcheck, kernelparams, rocm, runtime  # noqa: E402
@@ -112,7 +112,7 @@ class OnboardingBase(unittest.TestCase):
             _set_distro(host, distro, ostree=ostree)
         if max_map_count is not None:
             _set_max_map_count(host, max_map_count)
-        return {r.id: r for r in doctor.run_checks(host, settings_mod.build(self.repo, host))}, host
+        return {r.id: r for r in doctor.run_checks(host, flash_build(self.repo, host))}, host
 
 
 class DistroDetectionTest(OnboardingBase):
@@ -162,11 +162,11 @@ class PrivateRocmSteeringTest(OnboardingBase):
 
     def test_installed_private_runtime_wins_over_unsupported_system_rocm(self):
         host = wire(self.t, http=FakeRangeHttp(), version="7.2.4")
-        s = settings_mod.build(self.repo, host)
+        s = flash_build(self.repo, host)
         runtime.install(host, s, self.pin)
         rt = rocm.detect(host, s.work)
         self.assertEqual((rt.source, rt.version, rt.state), ("private", "10.2", "current"))
-        s2 = settings_mod.build(self.repo, host)
+        s2 = flash_build(self.repo, host)
         self.assertEqual(s2.runtime_lib, s.work / "rocm-runtime/lib")
         res = {r.id: r for r in doctor.run_checks(host, s2)}
         self.assertEqual(res["rocm-version"].status, "pass")
@@ -178,6 +178,7 @@ class PrivateRocmSteeringTest(OnboardingBase):
         self.addCleanup(setattr, doctor, "release_engine", old_rel)
         host = wire(self.t, http=FakeRangeHttp(), prompt=ModesNo(), version="6.4.0", hipcc=False)
         host.is_tty = True
+        add_engine(self.repo)
         code = cli.main(
             [
                 "setup",
@@ -212,9 +213,9 @@ class FiveHostBlockersAcrossDistrosTest(OnboardingBase):
                     self.assertIn("/usr/lib/group", r.fix)
                 # setup stops before download
                 repo = self.fresh_repo(f"repo-grp-{distro}")
-                code = cli.main(["setup", "--yes"], host=host, repo=repo)
+                code = cli.main(["setup", *flash_next(["--yes"], repo, host)], host=host, repo=repo)
                 self.assertEqual(code, 1)
-                self.assertFalse([c for c in host.runner.calls if Path(c[0]).name == "hf"])
+                self.assertFalse(host.runner.pulls)
 
     def test_blocker2_low_vm_max_map_count_fails_and_blocks_download_across_distros(self):
         for distro in ("arch", "ubuntu", "debian", "fedora", "bazzite"):
@@ -228,9 +229,9 @@ class FiveHostBlockersAcrossDistrosTest(OnboardingBase):
                 self.assertIn("sudo sysctl --system", r.fix)
                 self.assertIn("1048576", r.fix)
                 repo = self.fresh_repo(f"repo-mmap-{distro}")
-                code = cli.main(["setup", "--yes"], host=host, repo=repo)
+                code = cli.main(["setup", *flash_next(["--yes"], repo, host)], host=host, repo=repo)
                 self.assertEqual(code, 1)
-                self.assertFalse([c for c in host.runner.calls if Path(c[0]).name == "hf"])
+                self.assertFalse(host.runner.pulls)
         # High enough passes
         res_ok, _ = self.checks(distro="arch", max_map_count=1048576)
         self.assertEqual(res_ok["max-map-count"].status, "pass")
@@ -255,7 +256,7 @@ class FiveHostBlockersAcrossDistrosTest(OnboardingBase):
                 (host.proc / "meminfo").write_text(
                     "MemTotal: 127098440 kB\nMemAvailable: 100000000 kB\nCmaTotal: 0 kB\nCmaFree: 13771364 kB\n"
                 )
-                res_cma = {x.id: x for x in doctor.run_checks(host, settings_mod.build(self.repo, host))}
+                res_cma = {x.id: x for x in doctor.run_checks(host, flash_build(self.repo, host))}
                 cma = res_cma["memory-cma"]
                 self.assertEqual(cma.status, "warn")
                 self.assertIn("kho=off", cma.fix)
@@ -272,7 +273,7 @@ class FiveHostBlockersAcrossDistrosTest(OnboardingBase):
             gtt=60_000_000_000,
             cmdline="root=/dev/nvme0n1p2 amdgpu.gttsize=126976 amdttm.pages_limit=32505856",
         )
-        res = {r.id: r for r in doctor.run_checks(host, settings_mod.build(self.repo, host))}
+        res = {r.id: r for r in doctor.run_checks(host, flash_build(self.repo, host))}
         self.assertIn("on the command line already", res["gtt"].detail)
 
         # Immutable Bazzite must NOT attempt direct /etc/default/grub editing
@@ -299,9 +300,9 @@ class FiveHostBlockersAcrossDistrosTest(OnboardingBase):
                 self.assertIn("3.12", r.fix)
                 self.assertIn("uv", r.fix)
                 repo = self.fresh_repo(f"repo-py-{distro}")
-                code = cli.main(["setup", "--yes"], host=host, repo=repo)
+                code = cli.main(["setup", *flash_next(["--yes"], repo, host)], host=host, repo=repo)
                 self.assertEqual(code, 1)
-                self.assertFalse([c for c in host.runner.calls if Path(c[0]).name == "hf"])
+                self.assertFalse(host.runner.pulls)
 
     def test_blocker5_missing_engine_binary_gives_clear_guidance_and_never_raises_file_not_found(self):
         # Before setup: skip with clear guidance
@@ -314,7 +315,7 @@ class FiveHostBlockersAcrossDistrosTest(OnboardingBase):
         (self.repo / ".crucible/config.json").write_text(json.dumps({"pack": "4.05"}))
         host = wire(self.t)
         _set_distro(host, "fedora")
-        res2 = {r.id: r for r in doctor.run_checks(host, settings_mod.build(self.repo, host))}
+        res2 = {r.id: r for r in doctor.run_checks(host, flash_build(self.repo, host))}
         self.assertEqual(res2["engine"].status, "fail")
         self.assertIn("start", res2["engine"].blocks)
         self.assertIn("install.sh", res2["engine"].fix)

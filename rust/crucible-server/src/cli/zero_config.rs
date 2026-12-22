@@ -1469,7 +1469,7 @@ pub fn check_kernel_gtt(proc_root: &Path, sysfs_root: &Path, host: &HostMemory) 
         (MemoryClass::Full128G, _) => {
             (130_000_000_000u64, "amdgpu.gttsize=126976 ttm.pages_limit=32505856".to_string())
         }
-        (MemoryClass::Mid96G, Some(kb)) => {
+        (MemoryClass::Mid96G | MemoryClass::Low64G, Some(kb)) => {
             let gib = (kb / (1024 * 1024)).saturating_sub(1);
             let min_b = gib.saturating_sub(3).saturating_mul(1u64 << 30);
             (min_b, format!("amdgpu.gttsize={} ttm.pages_limit={}", gib * 1024, gib * 262_144))
@@ -1580,19 +1580,20 @@ pub fn run_guided_model_step<R: BufRead, W: Write>(
         if opts.host.class == MemoryClass::Small {
             let _ = writeln!(
                 writer,
-                "Warning: this host has less than 88 GiB RAM; catalog models require 96 to 128 GB Strix Halo memory."
+                "Warning: this host has less than 56 GiB RAM; catalog models need a 64 GB, 96 GB or 128 GB Strix Halo machine."
             );
         }
         for (idx, entry) in picks.iter().enumerate() {
             let cached = if catalog::entry_cached(entry, opts.cache_dir) { " [cached]" } else { "" };
             let _ = writeln!(
                 writer,
-                "  {}. {:<15} {:<18} ({}, ~{} GB disk){cached}",
+                "  {}. {:<15} {:<30} ({}, ~{} GB disk, {}){cached}",
                 idx + 1,
                 entry.alias,
                 entry.display_name,
                 entry.ram_tier,
-                entry.disk_gb
+                entry.disk_gb,
+                entry.license
             );
         }
         let _ = write!(writer, "Select [1-{}] or 's' to skip (default 1): ", picks.len());
@@ -1604,7 +1605,7 @@ pub fn run_guided_model_step<R: BufRead, W: Write>(
             None
         } else {
             let ans = line.trim().to_ascii_lowercase();
-            if ans == "s" || ans == "skip" {
+            if matches!(ans.as_str(), "s" | "skip" | "none") {
                 None
             } else if ans.is_empty() {
                 picks.first().copied()
@@ -2781,7 +2782,7 @@ mod tests {
         assert!(gtt_msg.contains("amdgpu.gttsize=126976 ttm.pages_limit=32505856"), "{gtt_msg}");
         assert_eq!(read_nvme_max_temp_c(&sys_dir), Some(52));
 
-        // Guided picker: pressing Enter chooses pick #1 (qwen4) and invokes pull_fn.
+        // Guided picker: pressing Enter chooses pick #1 (nemochonk on 128 GB) and invokes pull_fn.
         let mut out = Vec::new();
         let mut pulled = None;
         let chosen = run_guided_model_step(
@@ -2800,11 +2801,11 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(chosen.as_ref().map(|(a, _)| a.as_str()), Some("qwen4"));
+        assert_eq!(chosen.as_ref().map(|(a, _)| a.as_str()), Some("nemochonk"));
         assert_eq!(chosen.as_ref().map(|(_, p)| p.as_path()), Some(cache_dir.join("fake-snap").as_path()));
-        assert_eq!(pulled.as_deref(), Some("heni86/Qwen4-35B-A3B-exl3-4.0bpw-hq"));
+        assert_eq!(pulled.as_deref(), Some("mistralai/NemoChonk-Nano-95B-A7B-Preview"));
         let txt = String::from_utf8(out).unwrap();
-        assert!(txt.contains("crucible serve qwen4") && txt.contains("SSD KV cache: off by default"), "{txt}");
+        assert!(txt.contains("crucible serve nemochonk") && txt.contains("SSD KV cache: off by default"), "{txt}");
 
         // EOF on stdin (Ctrl-D) skips cleanly without downloading pick #1 (M4 regression).
         let mut out_eof = Vec::new();

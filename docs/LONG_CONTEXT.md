@@ -10,7 +10,7 @@ positions, also in a long configuration. Setup offers three configurations by na
 
 | Name | Setup | Server flags | Sessions | Session state (engine formula) |
 |---|---|---|---|---|
-| default | `./crucible setup` | `--streams 4 --ctx 262144` | 4 of 262,144 | 28.28 GB |
+| default | `./crucible setup --model flash-next` | `--streams 4 --ctx 262144` | 4 of 262,144 | 28.28 GB |
 | long | `./crucible setup --layout long` | `--streams 3 --ctx 524288 --short-streams 2 --short-ctx 262144` | 1 of 524,288 and 2 of 262,144 | 28.05 GB |
 | two long | `./crucible setup --layout two-long` | `--streams 2 --ctx 524288` | 2 of 524,288 | 27.83 GB |
 

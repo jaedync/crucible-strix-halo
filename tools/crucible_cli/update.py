@@ -969,9 +969,9 @@ class Update:
                 return "The new release could not write its service unit (service install failed): " + res.out[-200:].strip()
             refreshed_serve = True
         serve_path = self.real / ".crucible/serve.sh"
-        if not refreshed_serve and not serve_path.is_symlink() and serve_path.is_file() and (self.real / ".crucible/config.json").is_file():
+        if not refreshed_serve and self.s.entry is not None and not serve_path.is_symlink() and serve_path.is_file() and (self.real / ".crucible/config.json").is_file():
             # Keep serve.sh aligned with plugin vs standalone layout in non-service and Kiln modes.
-            self.box.write_text(serve_path, launch.serve_script(self.s, self.s.venv_python, is_plugin_bundle=release_mode), executable=True)
+            self.box.write_text(serve_path, launch.serve_script(self.s, self.s.launch_python, is_plugin_bundle=release_mode), executable=True)
         crash_point("refreshed")
         if mode == "service-active":
             if service.start(host, self.s, restart=True) != 0:
@@ -1211,6 +1211,8 @@ def _uninstall(host, real, home, args, ask, box):
     key = s.api_key_file
     if key is not None and Path(key).exists():
         say(f"  Keep:    {key} (the API key)")
+    if s.entry is not None and s.model_path and Path(s.model_path).is_dir():
+        say(f"  Keep:    the model files in the Hugging Face cache {s.model_folder} (other programs can use them): {s.model_path}")
     say("  Keep:    the install log of the installer")
     if not args.yes:
         answer = ask("Remove these now?", "n")

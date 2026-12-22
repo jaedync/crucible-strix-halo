@@ -1169,11 +1169,13 @@ def build_config(args):
     models = args.models_dir or (Path(saved["models_dir"]) if saved.get("models_dir") else repo / "models")
     work = Path(args.work)
     ckpt = work / "fixture-ckpt" if args.fake else Path(models) / packs.PACKS[pack].folder
+    if not args.fake and not ckpt.is_dir() and args.models_dir is None and saved.get("pack") == pack and saved.get("model_path"):
+        ckpt = Path(saved["model_path"])  # setup downloads with crucible pull into the Hugging Face cache
     engine = work / "fake-engine.sh" if args.fake else repo / "build/engine/crucible"
     cfg = Config(repo=repo, python=python, ckpt=ckpt, engine=engine, state_dir=args.state_dir, work=work,
                  report=args.report or work / "report.json", port=args.port, pack=pack,
-                 models_dir=ckpt.parent if args.fake else models, streams=2 if args.fake else int(saved.get("streams", 4)),
-                 ctx=131072 if args.fake else int(saved.get("ctx", 262144)))
+                 models_dir=ckpt.parent if args.fake else models, streams=2 if args.fake else int(saved.get("streams") or 4),
+                 ctx=131072 if args.fake else int(saved.get("ctx") or 262144))
     if args.fake:
         scaled(cfg)
     if args.only:

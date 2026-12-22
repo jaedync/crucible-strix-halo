@@ -30,7 +30,8 @@ These tests use recorded token scripts, not model quality or GPU performance tes
   count and `--ctx`), and HTTP 503 after it stops.
 
 The server needs no key on loopback or a private LAN address. An unkeyed LAN start prints a warning.
-Use `./crucible setup --api-key` to require a key, or `--no-api-key` to stop using it on a private address.
+Use `./crucible api-key` to make the key file and `./crucible setup --api-key` to require the key.
+Use `./crucible setup --no-api-key` to stop using it on a private address.
 With `--api-key-file` it needs the key on every route but `/health`:
 set the key as the API key of the client (see `docs/SERVER.md`, API key).
 Keep it on loopback or behind a reverse proxy (see `docs/REMOTE_ACCESS.md`). Do not expose it to an untrusted network.

@@ -198,7 +198,7 @@ class DoctorNvmeTest(unittest.TestCase):
         host = wire(self.t)
         os.chmod(host.home, 0o700)
         host.nvme_read_measure = lambda dirs: {"read_mbps": 320, "bytes": 128 * 1024 * 1024, "path": "shard.safetensors", "direct": True}
-        code = cli.main(["doctor", "--json", "--no-disk-check", "--nvme-read-check"], host=host, repo=self.repo)
+        code = cli.main(["doctor", "--json", "--no-disk-check", "--nvme-read-check", "--model", "flash-next"], host=host, repo=self.repo)
         self.assertEqual(code, 0)
         data = json.loads("\n".join(host.lines))
         by_id = {c["id"]: c for c in data["checks"]}

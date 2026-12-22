@@ -15,7 +15,7 @@ pub const EXIT_BAD_KEY_FILE: i32 = 78;
 pub const AUTH_TEXT: &str = "A valid API key is required. Send it as Authorization: Bearer <key> or x-api-key: <key>.";
 pub const DUPLICATE_TEXT: &str = "Send each of the Authorization and x-api-key headers at most once.";
 pub const KEY_RULE: &str = "It must hold one key of 32 to 256 characters (A-Z a-z 0-9 . _ ~ + / = -) and a new line. \
-Make a new one with: ./crucible setup --api-key";
+Make a new one with: ./crucible api-key --force (add --path PATH for another file)";
 /// CONTAINER_SWITCH
 pub const CONTAINER_SWITCH: &str = "CRUCIBLE_CONTAINER_OPEN_BIND";
 /// CONTAINER_MARKERS (the tests patch the Python tuple; the RPC startup reads it there)
@@ -37,12 +37,24 @@ fn key_ok(text: &str) -> bool {
 
 /// read_key: the key text of a key file, or the KeyFileError text.
 pub fn read_key(path: &std::path::Path, uid: u32) -> Result<String, String> {
-    let shown = path.to_string_lossy().to_string();
-    let c = CString::new(path.as_os_str().as_bytes())
+    read_key_at(libc::AT_FDCWD, path.as_os_str(), path, uid)
+}
+
+/// read_key of the file NAME in the open folder DIR. SHOWN is its path in the messages. With an open folder, a change of
+/// a parent folder cannot lead to another file.
+pub fn read_key_at(
+    dir: std::os::fd::RawFd,
+    name: &std::ffi::OsStr,
+    shown: &std::path::Path,
+    uid: u32,
+) -> Result<String, String> {
+    let shown = shown.to_string_lossy().to_string();
+    let c = CString::new(name.as_bytes())
         .map_err(|_| format!("Cannot open the API key file {shown}: embedded null byte."))?;
     // O_NOFOLLOW: a link is refused. O_NONBLOCK: a FIFO does not block the open. The checks use the open descriptor.
+    let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
     // SAFETY: a valid C string; the descriptor is closed below on every path.
-    let fd = unsafe { libc::open(c.as_ptr(), libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC) };
+    let fd = unsafe { libc::openat(dir, c.as_ptr(), flags) };
     if fd < 0 {
         let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
         if errno == libc::ELOOP {
@@ -177,8 +189,7 @@ pub fn bind_error(host: Ip, has_key: bool, open_bind: bool) -> Option<String> {
         return None;
     }
     Some(format!(
-        "Address {host} is not a private address. Set a key with --api-key-file (./crucible setup --bind {host} --api-key \
-         makes the file), or listen on a private address such as 192.168.1.2 or 127.0.0.1."
+        "Address {host} is not a private address. Set a key with --api-key-file (./crucible api-key makes the file), or listen on a private address such as 192.168.1.2 or 127.0.0.1."
     ))
 }
 

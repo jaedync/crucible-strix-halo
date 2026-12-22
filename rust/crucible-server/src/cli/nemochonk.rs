@@ -328,7 +328,7 @@ pub fn default_streams_for_class(class: MemoryClass) -> i64 {
     match class {
         MemoryClass::Full128G => 8,
         MemoryClass::Mid96G => 4,
-        MemoryClass::Small | MemoryClass::Unknown => 2,
+        MemoryClass::Low64G | MemoryClass::Small | MemoryClass::Unknown => 2,
     }
 }
 

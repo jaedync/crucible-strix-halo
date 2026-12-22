@@ -25,8 +25,8 @@ class CommandTextTest(unittest.TestCase):
         env = {**os.environ, "CRUCIBLE_DIR": folder, "HOME": tempfile.gettempdir()}
         r = subprocess.run(["bash", str(ROOT / "install.sh"), "--help"], env=env, capture_output=True, text=True, timeout=30)
         self.assertEqual(r.returncode, 0, r.stderr)
-        line = next(ln for ln in r.stdout.splitlines() if "install Crucible and run" in ln)
-        hint = line.split("install Crucible and run ", 1)[1]
+        line = next(ln for ln in r.stdout.splitlines() if "after the install, run" in ln)
+        hint = line.split("after the install, run ", 1)[1]
         return shell_words(hint)
 
     def test_a_path_with_ampersand_space_quote_and_dollar_stays_one_word(self):
