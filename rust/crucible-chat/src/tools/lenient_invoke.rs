@@ -2,7 +2,7 @@
 //! so its conditions are those of a spelled DSML block: see invokes_at_end.
 use super::super::super::fences::Lines;
 use super::super::super::frame::{
-    block_end, growing, match_at, Scan, INVOKE_END, INVOKE_START, OPEN_TAG, PARAMETER_TAG,
+    block_end, growing, match_at, re, Scan, INVOKE_END, INVOKE_START, OPEN_TAG, PARAMETER_TAG, START,
 };
 use super::super::super::schema::WorkBudget;
 use super::super::super::ToolResult;
@@ -30,13 +30,14 @@ fn ends_turn(tail: &str, end: End) -> Option<bool> {
 /// A tag that opens or closes a value in a value. open: an <invoke> tag. value: a parameter tag of either form.
 static VALUE_TAG: LazyLock<Regex> = LazyLock::new(|| {
     let name = r#"\s+name="[^"<>\r\n]+"\s*"#;
-    Regex::new(&format!(r"(?P<open><invoke{name}>)|(?P<value><parameter(?:{name}|=[^<>]+)>)|</parameter>"))
-        .expect("a valid pattern")
+    re(&format!(r"(?P<open><invoke{name}>)|(?P<value><parameter(?:{name}|=[^<>]+)>)|</parameter>"))
 });
+static BLOCK_TAG: LazyLock<Regex> = LazyLock::new(|| re(r"<invoke\s|</invoke>"));
 
 /// The end of the <invoke> text at text[at..] that is no call: None while a value in it is open. A value can hold
-/// blocks and parameters, so their tags count in pairs. A tag with other text after it is a mention. Text that leaves
-/// the form ends the outer block after its last value.
+/// blocks and parameters, so their tags count in pairs. A tag with other text after it is a mention, and so is a
+/// parameter tag that has no pair when the end tags of its block come. Text that leaves the form ends the outer block
+/// after its last value.
 fn example_end(text: &str, at: usize) -> Option<usize> {
     enum In {
         Block,
@@ -56,6 +57,11 @@ fn example_end(text: &str, at: usize) -> Option<usize> {
                 inside.push(In::Value);
             } else {
                 inside.pop();
+                if text[space_end(text, index)..].starts_with(INVOKE_END) {
+                    while matches!(inside.last(), Some(In::Value)) {
+                        inside.pop();
+                    }
+                }
             }
             continue;
         }
@@ -74,6 +80,31 @@ fn example_end(text: &str, at: usize) -> Option<usize> {
         }
     }
     Some(index)
+}
+
+/// A call of the template after an <invoke> that is text. It can be in a value that ended early, for example at a
+/// parameter end tag that the value quotes. An </invoke> after the call that closes no block after the call shows that,
+/// so the call waits for the end of the turn.
+pub(super) fn quoted_call(step: Step, text: &str, at: usize, end: End) -> Step {
+    let mut index = match step {
+        Step::Calls { end, .. } => end,
+        Step::Broken(_) => at + START.len(),
+        Step::Wait | Step::Prose(_) => return step,
+    };
+    if end == End::Unknown {
+        return Step::Wait;
+    }
+    // A later block that stays open can hold no pair, so then any end tag counts.
+    let mut open = false;
+    while let Some(tag) = BLOCK_TAG.find_at(text, index) {
+        if tag.as_str() == INVOKE_END {
+            return Step::Prose(tag.end() - at);
+        }
+        let stop = if open { None } else { example_end(text, tag.start()) };
+        open = stop.is_none();
+        index = stop.unwrap_or(tag.end());
+    }
+    step
 }
 
 impl ToolOutput {

@@ -30,7 +30,8 @@ pub enum Scan {
 
 pub type Definitions = IndexMap<String, Value>;
 
-fn re(pattern: &str) -> Regex {
+/// A pattern whose \s is the white space of Python. Every reader of tags needs it, or two readers can disagree.
+pub(super) fn re(pattern: &str) -> Regex {
     Regex::new(&pattern.replace(r"\s", PY_SPACE)).expect("a valid pattern")
 }
 

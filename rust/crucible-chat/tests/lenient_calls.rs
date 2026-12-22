@@ -784,6 +784,60 @@ fn the_values_of_refused_invoke_blocks_stay_text() {
     }
 }
 
+/// White space that only Python knows (U+001C to U+001F) separates the parts of a tag, also in a value.
+#[test]
+fn every_tag_reader_takes_the_same_white_space() {
+    let ping_json = r#"<tool_call>{"name":"ping"}</tool_call>"#;
+    for space in [" ", "\n", "\u{a0}", "\u{1c}", "\u{1d}", "\u{1e}", "\u{1f}"] {
+        let pair = format!("<parameter{space}name=\"path\">a</parameter>");
+        assert_eq!(run(Flavor::Qwen4, &invoke("read", &pair), "stop").calls, [read("a")], "{space:?}");
+        let block = format!("<invoke{space}name=\"read\">{pair}</invoke>");
+        for inner in [&pair, &block] {
+            let text = invoke("other", &format!("<parameter name=\"path\">{inner}\n{ping_json}</parameter>"));
+            let got = run(Flavor::Qwen4, &text, "stop");
+            assert_eq!((got.calls, got.content, got.invalid), (vec![], text, None), "{space:?}");
+        }
+        // A value without its end tag must not take the end tag of the next parameter.
+        let joined = invoke("read", &format!("<parameter name=\"path\">a\n{pair}"));
+        assert_eq!(run(Flavor::Checkpoint, &joined, "stop").calls, [], "{space:?}");
+        let joined = format!("<tool_call>read<arg_key>path</arg_key><arg_value>a<arg_key>offset</arg_key>{space}<arg_value>1</arg_value></tool_call>");
+        assert_eq!(run(Flavor::Glm5Next, &joined, "stop").calls, [], "{space:?}");
+    }
+}
+
+/// A value can mention single tags. The end tags of its block still end it, and only a call after the block stands.
+#[test]
+fn single_tags_in_an_invoke_value_do_not_move_its_end() {
+    let ping_json = r#"<tool_call>{"name":"ping"}</tool_call>"#;
+    let own = call(Flavor::Qwen4, "b");
+    for tag in [
+        "<parameter=path>",
+        "<parameter name=\"path\">",
+        "<parameter>",
+        "</parameter>",
+        "<parameter=path> and <parameter=offset>",
+        "<invoke name=\"read\">",
+        "</invoke>",
+        "a</parameter></invoke>",
+        "<tool_call>",
+    ] {
+        for value in [
+            format!("Use {tag} here"),
+            format!("Use {tag} here {ping_json}"),
+            format!("{ping_json} Use {tag} here"),
+            format!("Use {tag} here <tool_call>{{bad}}</tool_call> or {own}"),
+        ] {
+            let text = invoke("other", &format!("<parameter name=\"path\">{value}</parameter>\n"));
+            for upstream in ["stop", "length"] {
+                let got = run(Flavor::Qwen4, &text, upstream);
+                assert_eq!((got.calls, got.content.as_str(), got.invalid), (vec![], text.as_str(), None), "{text}");
+                let got = run(Flavor::Qwen4, &format!("{text}\n{own}"), upstream);
+                assert_eq!((got.calls, got.content.trim_end(), got.invalid), (vec![read("b")], text.as_str(), None), "{text}");
+            }
+        }
+    }
+}
+
 #[test]
 fn qwen4_invoke_calls_need_a_request_that_permits_them() {
     let text = invoke("read", PATH_A);
@@ -1019,6 +1073,8 @@ fn repeated_markers_take_linear_time() {
         (Flavor::Qwen4, ("", "<invoke name=\"read\">\n<parameter name=\"path\">\n", "</parameter></invoke>")),
         (Flavor::Qwen4, ("", "<invoke name=\"read\">\n<parameter name=\"path\">a</parameter></invoke>x", "")),
         (Flavor::Qwen4, ("x <invoke name=\"a\"><parameter name=\"b\">", "</invoke> ", "")),
+        (Flavor::Qwen4, ("<invoke> <tool_call>{\"name\":\"ping\"}</tool_call>", "</tool_call> ", "")),
+        (Flavor::Qwen4, ("<invoke> <tool_call>{\"name\":\"ping\"}</tool_call>", "<invoke name=\"a\"><parameter name=\"b\">", "")),
         (Flavor::DeepseekV41, ("<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"ping\">", "<｜DSML｜ ", "")),
         (Flavor::DeepseekV41, (block, "<｜DSML｜ calls>\n", block_end)),
         (Flavor::DeepseekV41, (block, "</｜DSML｜ calls>\n", block_end)),
@@ -1044,6 +1100,8 @@ fn repeated_mentions_in_one_piece_take_linear_time() {
                 "<invoke name=\"a\"><parameter name=\"b\"></parameter></invoke> x ",
                 "<invoke name=\"a\"><parameter name=\"b\"><invoke name=\"c\"></parameter> x ",
                 "<invoke name=\"ping\"></invoke>\n",
+                "<invoke> <tool_call>{bad}</tool_call></invoke>",
+                "<invoke> <tool_call><function=ping></function></tool_call></invoke>",
             ] {
                 assert_eq!(run_with(flavor, &request(), true, &[&block.repeat(30_000)], "stop").calls, [], "{block}");
             }
@@ -1136,6 +1194,7 @@ fn tokens(pieces: &[(&str, bool)], stream: bool, upstream: &str) -> (String, usi
 fn example() -> impl Strategy<Value = String> {
     let leaf = prop::sample::select(vec![
         "text", "\n", "雪", r#"<tool_call>{"name":"ping"}</tool_call>"#, "<tool_call>{bad}</tool_call>", "<tool_call>",
+        "<parameter=path>", "Use <parameter name=\"path\"> here", "<parameter\u{1c}name=\"path\">a</parameter>",
         "<tool_call>\n<function=ping>\n</function>\n</tool_call>", "Use <invoke name=\"read\"> here", "\n```\n", "\n~~~\n",
     ])
     .prop_map(String::from);
@@ -1173,6 +1232,23 @@ proptest! {
             let got = run_with(Flavor::Qwen4, &request(), true, &pieces, if length { "length" } else { "stop" });
             prop_assert_eq!((got.calls, got.invalid), (vec![read("b"); want], None), "{}", &text);
             prop_assert_eq!(&got.content, &content);
+        }
+    }
+
+    /// No text in a value can move a call of that value out of it, also with single tags of each kind.
+    #[test]
+    fn no_call_leaves_the_value_of_an_invoke_example(
+        values in prop::collection::vec(prop_oneof![
+            example(),
+            prop::sample::select(vec!["</parameter>", "</invoke>", " x ", "</parameter></invoke>", "</tool_call>"]).prop_map(String::from),
+        ], 0..6),
+        name in prop::sample::select(vec!["read", "other"]), cuts in prop::collection::vec(any::<usize>(), 0..16),
+    ) {
+        let text = format!("Example: {}", invoke(name, &format!("<parameter name=\"path\">{}</parameter>\n", values.concat())));
+        for pieces in [vec![text.as_str()], cut(&text, &cuts)] {
+            let got = run_with(Flavor::Qwen4, &request(), true, &pieces, "stop");
+            prop_assert_eq!((got.calls, got.invalid), (vec![], None), "{}", &text);
+            prop_assert_eq!(&got.content, &text);
         }
     }
 

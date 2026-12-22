@@ -4,7 +4,7 @@
 //! A step without the end of the output decides only what no later text can change, so the splits do not matter.
 use super::super::fences::Lines;
 use super::super::frame::{
-    block_end, delimited_end, space_end, strict_parameters, strict_value_close, Scan, END, FUNCTION_CLOSE,
+    block_end, delimited_end, re, space_end, strict_parameters, strict_value_close, Scan, END, FUNCTION_CLOSE,
     FUNCTION_OPEN, INVOKE_END, INVOKE_START, PARAMETER_CLOSE, PARAMETER_OPEN, START,
 };
 use super::super::qwen4::parse_qwen4_function;
@@ -27,17 +27,17 @@ use std::sync::LazyLock;
 static PARAMETER_HEAD: LazyLock<Regex> = LazyLock::new(|| {
     let key = r#"(?:=([^<>]+)|\s+name="([^"<>\r\n]+)"\s*)>"#;
     let function = r#"<function=[^<>]+>|<invoke\s+name="[^"<>\r\n]+"\s*>"#;
-    Regex::new(&format!(r"(?:{function})\s*<parameter[=\s]|(?:(?:\A|\n)[ \t]*|<)<parameter{key}|</[a-z]*\s*<?[a-z]*{key}|(?P<inline><parameter){key}")).expect("a valid pattern")
+    re(&format!(r"(?:{function})\s*<parameter[=\s]|(?:(?:\A|\n)[ \t]*|<)<parameter{key}|</[a-z]*\s*<?[a-z]*{key}|(?P<inline><parameter){key}"))
 });
 /// The end of a GLM argument key and the start of its value.
-static ARGUMENT_HEAD: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"</arg_key>\s*<arg_value>").expect("a valid pattern"));
+static ARGUMENT_HEAD: LazyLock<Regex> = LazyLock::new(|| re(r"</arg_key>\s*<arg_value>"));
 static JSON_HEAD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"\A\s*(?:\[\s*)?\{\s*""#).expect("a valid pattern"));
 
 #[path = "lenient_dsml.rs"]
 mod dsml_calls;
 #[path = "lenient_invoke.rs"]
 mod invoke_calls;
+use invoke_calls::quoted_call;
 #[path = "lenient_json.rs"]
 mod json_calls;
 
@@ -398,7 +398,8 @@ impl ToolOutput {
                 self.lenient.quoted |= matches!(step, Step::Prose(_));
                 step
             } else {
-                self.read(&text, marker, end)?
+                let step = self.read(&text, marker, end)?;
+                if self.lenient.quoted { quoted_call(step, &text, marker, end) } else { step }
             };
             let prose = if let Step::Prose(n) = step { marker + n } else { marker };
             self.note(&text[at..prose]);

@@ -775,7 +775,8 @@ Without a grammar, the server also reads these call forms, which other models an
   function that is not strict. If one is not, all of them stay text. They also stay text after another `<invoke` that is
   text, or after a call in the form of the template. A code block that a value opens and does not close also holds the
   next `<invoke>`. When an `<invoke>` block is text, so is each call form in its values, and also in a value without its
-  end tag. A call in the form of the template after the block stands.
+  end tag. Such a value can mention single tags. A call in the form of the template after the block stands, and goes out
+  at the end of the turn. It is text if a later `</invoke>` closes a block that opened before the call.
 
 A parameter value without its end tag must not take the end tag of the next call. A value that contains the start of
 another call up to its first parameter (for example `<function=read><parameter=path>`), a line that starts with the tag
