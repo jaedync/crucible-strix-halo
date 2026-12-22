@@ -266,6 +266,10 @@ def install(host, s, no_start=False, start_timeout=None):
     if not (s.work / "config.json").exists():
         say("No configuration yet. Run ./crucible setup first.")
         return 2
+    if s.entry is None:
+        from .doctor import NO_MODEL_FIX
+        say("The service needs a model. " + NO_MODEL_FIX)
+        return 2
     if installed(host, KILN_UNIT):
         say(KILN_REFUSAL)
         return 2
@@ -277,7 +281,7 @@ def install(host, s, no_start=False, start_timeout=None):
     timeout = int(start_timeout) if start_timeout else start_timeout_for(state.get("load_seconds"))
     serve = s.work / "serve.sh"
     try:
-        text = render_unit(repo=s.repo, venv_py=s.venv_python, exec_start=serve, bind=s.bind, port=s.port,
+        text = render_unit(repo=s.repo, venv_py=s.launch_python, exec_start=serve, bind=s.bind, port=s.port,
                            start_timeout=timeout, version=version_of(s))
     except UnitPathError as exc:
         say(str(exc))

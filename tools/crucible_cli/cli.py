@@ -5,7 +5,7 @@ import os
 import sys
 from pathlib import Path
 
-from . import doctor, keyfile, logcause, machine, measured, options, packs, rocm, runtime, service, settings as settings_mod, steps, update
+from . import api_key_cmd, doctor, keyfile, logcause, machine, measured, options, packs, rocm, runtime, service, settings as settings_mod, steps, update
 from .host import Host
 from .commands import output_text
 from .settings import UNSET
@@ -20,11 +20,12 @@ _FORWARDED_HELP = {
 
 DESCRIPTION = """Run Crucible on a Strix Halo machine.
 
-  ./crucible setup    check the machine, download the pack, build, start the server, test it
+  ./crucible setup    choose a model that fits this machine, download it, start the server, test it
   ./crucible models   list supported models, disk sizes and RAM fit for this machine
   ./crucible pull     download a model by alias or ORG/REPO[@REV] into the local cache
   ./crucible list     list cached and local Crucible checkpoints
   ./crucible serve    serve a model by alias, HF repo, or path (sets private ROCm LD_LIBRARY_PATH)
+  ./crucible api-key  make the API key file for a server that other machines use (no model, no build)
   ./crucible doctor   check the machine and print the fix for each problem
   ./crucible start    start the server again after a stop or a restart
   ./crucible stop     stop the server that this tool started
@@ -76,11 +77,17 @@ def _tag(text):
 
 
 def _common(p):
-    p.add_argument("--pack", choices=sorted(packs.PACKS), default=None, help="model pack in bits per weight (default 4.05; 3.05 on a 96 GB machine)")
-    p.add_argument("--models-dir", type=Path, default=None, help="folder for the pack (default: models/ in this folder)")
+    p.add_argument("--model", type=str.lower, choices=(*packs.CATALOG_BY_ALIAS, packs.NONE), default=None, metavar="ALIAS",
+                   help="the model: " + ", ".join(packs.CATALOG_BY_ALIAS) + ", or none (settings only, no download). "
+                        "./crucible models shows which ones fit this machine")
+    p.add_argument("--pack", choices=sorted(packs.PACKS), default=None,
+                   help="the Flash-Next model by its bits per weight: "
+                        + ", ".join(f"{k} is --model {v}" for k, v in sorted(packs.PACK_ALIASES.items())))
+    p.add_argument("--models-dir", type=Path, default=None,
+                   help="folder for the model files (default: the Hugging Face cache, HF_HUB_CACHE or ~/.cache/huggingface/hub)")
     p.add_argument("--state-dir", type=Path, default=None,
                    help="save the conversation cache in a private folder "
-                        "(default: ~/.cache/crucible/states if setup detects a local SSD, otherwise memory only)")
+                        "(default for Flash-Next: ~/.cache/crucible/states if setup detects a local SSD; otherwise memory only)")
     p.add_argument("--no-state-dir", action="store_true", help="keep the conversation cache in memory only")
     p.add_argument("--state-disk-gib", type=int, default=None, help="largest size of the cache on the disk (default 200)")
     p.add_argument("--state-write-gib-day", type=_gib_day, default=None, metavar="N",
@@ -100,10 +107,10 @@ def _common(p):
     p.add_argument("--allowed-host", action="append", type=_host_name, default=None, metavar="NAME",
                    help="a Host name that the server accepts besides localhost, 127.0.0.1, [::1] and the bind address "
                         "(for a reverse proxy; repeat the flag for more). The names replace the saved list")
-    p.add_argument("--streams", type=int, choices=range(1, 17), default=None, help="sessions at the same time (default 4; 2 on a 96 GB machine)")
-    p.add_argument("--ctx", type=int, default=None, help="tokens per session (default 262144)")
+    p.add_argument("--streams", type=int, choices=range(1, 17), default=None, help="sessions at the same time (default for Flash-Next: 4, or 2 on a 96 GB machine; other models: the server fits them)")
+    p.add_argument("--ctx", type=int, default=None, help="tokens per session (default for Flash-Next: 262144; other models: the server fits it)")
     p.add_argument("--layout", choices=tuple(measured.LAYOUTS), default=None,
-                   help="named sessions. On a 128 GB machine: default (4 x 262,144), long (1 x 524,288 and 2 x 262,144), "
+                   help="named sessions of Flash-Next. On a 128 GB machine: default (4 x 262,144), long (1 x 524,288 and 2 x 262,144), "
                         "two-long (2 x 524,288). On a 96 GB machine: default (2 x 262,144), long (1 x 524,288); "
                         "two-long does not fit. "
                         "Above 262,144 tokens the engine uses YaRN and the conversation cache stays in memory")
@@ -113,7 +120,7 @@ def parser(repo=None):
     repo = repo or Path(__file__).resolve().parents[2]
     ap = argparse.ArgumentParser(prog="crucible", description=output_text(repo, DESCRIPTION), formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
-    st = sub.add_parser("setup", help="check, download, build, start, test")
+    st = sub.add_parser("setup", help="choose a model, download it, start it, test it")
     _common(st)
     st.add_argument("--yes", "-y", action="store_true", help="no questions: use the flags and the defaults (for scripts and agents)")
     st.add_argument("--dry-run", action="store_true", help="print the plan and the checks, change nothing")
@@ -131,7 +138,7 @@ def parser(repo=None):
                          "the responsibility note). The stock model stays the default of every request. The question of "
                          "setup (Enter means no); with --yes and no --abliterated: the saved choice, else no")
     st.add_argument("--download-anyway", action="store_true",
-                    help="download the pack also when a machine check failed (for example before the restart for the "
+                    help="download the model also when a machine check failed (for example before the restart for the "
                          "kernel parameters). Without it, setup stops before the download, or asks")
     st.add_argument("--jobs", type=int, default=None, help="compile jobs (default 1; more need more memory)")
     st.add_argument("--start-timeout", type=int, default=3600, help="seconds to wait for the server (default 3600)")
@@ -159,13 +166,14 @@ def parser(repo=None):
     up.add_argument("--rollback", action="store_true", help="not a flag: a failed start rolls back by itself (see --tag)")
     un = sub.add_parser("uninstall", help="remove the service and the install folder")
     un.add_argument("--yes", "-y", action="store_true", help="no question (for scripts and agents)")
-    un.add_argument("--remove-models", action="store_true", help="also remove the model pack and the conversation cache")
+    un.add_argument("--remove-models", action="store_true", help="also remove the packs in models/ and the conversation cache")
     sa = sub.add_parser("start", help="start the server")
     sa.add_argument("--start-timeout", type=int, default=3600)
     sub.add_parser("stop", help="stop the server")
     sub.add_parser("status", help="the server, the state folder and its writes today against the daily limit")
     mo = sub.add_parser("models", help="list supported models and RAM fit")
     mo.add_argument("--json", action="store_true", help="print the result as JSON")
+    api_key_cmd.add_parser(sub)
     for name in FORWARDED_COMMANDS:
         fw = sub.add_parser(name, add_help=False, help=_FORWARDED_HELP[name])
         fw.add_argument("args", nargs=argparse.REMAINDER)
@@ -202,7 +210,7 @@ def _yes_no(value):
 
 def _build_settings(args, host, repo, **extra):
     return settings_mod.build(
-        repo, host, pack=getattr(args, "pack", None), models_dir=getattr(args, "models_dir", None),
+        repo, host, model=getattr(args, "model", None), pack=getattr(args, "pack", None), models_dir=getattr(args, "models_dir", None),
         state_dir=getattr(args, "state_dir", None) or UNSET, no_state_dir=getattr(args, "no_state_dir", False),
         state_disk_gib=getattr(args, "state_disk_gib", None), port=getattr(args, "port", None),
         state_write_gib_day=getattr(args, "state_write_gib_day", None),
@@ -213,37 +221,81 @@ def _build_settings(args, host, repo, **extra):
         jobs=getattr(args, "jobs", None), **extra)
 
 
-def _ask_pack(ask, fit):
-    """The pack question for the memory class FIT (a 96 GB machine is not offered 4.05; a smaller machine is
-    not told that 3.05 fits)."""
-    if fit is machine.FULL:
-        question = "Pack: 4.05 (best quality, 107 GB), 4.18 (the same quality, slower, 122 GB) or 3.05 (smaller, 85 GB)"
-        again = "Type 4.05, 4.18 or 3.05"
-    elif fit.supported:
-        question = f"Pack: 3.05 (85 GB; the 4.05 pack does not fit this {fit.name} machine)"
-        again = "Type 3.05 (the 4.05 pack needs a 128 GB machine)"
-    else:
-        question = ("Pack: 3.05 (85 GB). Crucible needs a 96 GB or 128 GB machine, and this machine has less: "
-                    "./crucible doctor gives the numbers")
-        again = "Type 3.05 or 4.05"
-    allowed = fit.packs or tuple(packs.PACKS)
-    pack = ask(question, fit.pack)
-    while pack not in allowed:
-        pack = ask(again, fit.pack)
-    return pack
+def _picker_text(fit):
+    """The numbered list of the models that fit the memory class FIT."""
+    lines = [f"Models for this {fit.name} machine:"]
+    for number, alias in enumerate(packs.PICKS[fit.name], 1):
+        m = packs.CATALOG_BY_ALIAS[alias]
+        lines.append(f"  {number:>2}) {alias:<16} {m.display_name + ' ' + m.bpw:<48} {f'{m.disk_gb} GB':>6}  "
+                     f"RAM {m.ram_tier}  {m.license}")
+    return "\n".join(lines + ["  none: write the settings only and download nothing"])
 
 
-def _ask_settings(args, host, repo):
-    """Interactive questions for what the flags did not set."""
+def _read_choice(text, picks):
+    """The alias of a picker answer (a number of the list, an alias, a pack number or none), or None."""
+    word = text.strip()
+    if word.isdecimal() and 1 <= int(word) <= len(picks):
+        return picks[int(word) - 1]
+    return packs.choice(word)
+
+
+def _ask_model(host, saved):
+    """The model question. Only a model that fits the memory class is taken."""
+    fit = machine.of_host(host)
+    if not fit.supported:
+        host.out(machine.refusal(machine.memtotal_kb(host)))
+        return packs.NONE
+    picks = packs.PICKS[fit.name]
+    host.out(_picker_text(fit))
+    default = saved if saved in (*picks, packs.NONE) else picks[0]
+    while True:
+        answer = host.prompt("Model: type a number, an alias or none", default)
+        alias = _read_choice(answer, picks)
+        if alias in picks or alias == packs.NONE:
+            return alias
+        if alias is None:
+            host.out(f"{answer.strip()!r} is not in the list.")
+        else:
+            host.out(f"{alias} needs a {packs.CATALOG_BY_ALIAS[alias].min_ram_gb} GB machine. This is a {fit.name} machine.")
+
+
+def _choose_model(args, host, repo):
+    """The model of a setup run: --model, --pack or a Flash-Next option, else the question, else the saved model, else the first pick."""
+    if args.model is not None or args.pack is not None:
+        return
+    saved = settings_mod.saved_model(repo)
+    if saved is None and (args.layout or args.ngram16 == "yes" or args.abliterated == "yes"):
+        return  # the option names Flash-Next: settings.build takes the pack of this machine
+    if not args.yes:
+        args.model = _ask_model(host, saved)
+    elif saved is None:
+        fit = machine.of_host(host)
+        args.model = packs.default_model(fit)
+        host.out(f"No --model was given, so setup takes {args.model}, the first model of the list for this machine. "
+                 f"License: {packs.CATALOG_BY_ALIAS[args.model].license}. Another one: --model ALIAS. None: --model none.")
+
+
+def _ask_modes(args, host, repo):
+    """The two optional Flash-Next modes. Asked until the config of a Flash-Next model holds an answer."""
     ask = host.prompt
-    pack = args.pack
-    if pack is None:
-        pack = _ask_pack(ask, machine.of_host(host))
-        args.pack = pack
-    probe = _settings(args, host, repo)
-    if args.models_dir is None:
-        args.models_dir = Path(ask(f"Folder for the pack ({probe.spec.download_gb} GB)", str(probe.models_dir))).expanduser()
-    if args.state_dir is None and not args.no_state_dir and not probe.state_off_yarn:
+    saved = settings_mod.load_saved(repo)
+    entry = packs.CATALOG_BY_ALIAS.get(settings_mod.saved_model(repo, saved) or "")
+    answered = saved if entry is not None and entry.family == packs.FLASHNEXT else {}
+    if args.ngram16 is None and "ngram16" not in answered:
+        host.out(options.NGRAM16_TEXT)
+        args.ngram16 = "yes" if ask(options.NGRAM16_QUESTION, "n").strip().lower() in ("y", "yes") else "no"
+    if args.abliterated is None and "abliterated" not in answered:
+        host.out(options.ABL_TEXT)
+        args.abliterated = "yes" if ask(options.ABL_QUESTION, "n").strip().lower() in ("y", "yes") else "no"
+
+
+def _ask_folders(args, host, probe):
+    """The folder of the model, and for Flash-Next the folder of the conversation cache."""
+    ask = host.prompt
+    if args.models_dir is None and probe.entry is not None and probe.model_state()[0] != "ok":
+        folder = Path(ask(f"Folder for the model files ({probe.spec.download_gb} GB)", str(probe.model_folder))).expanduser()
+        args.models_dir = None if folder == probe.model_folder else folder
+    if probe.flashnext and args.state_dir is None and not args.no_state_dir and not probe.state_off_yarn:
         # A YaRN context keeps the states in memory (issue 17): no question; the plan line says why.
         # No folder (a saved --no-state-dir): the default is "none", the word of the question (issue 17 review L2).
         default = "none" if probe.state_dir is None else str(probe.state_dir)
@@ -252,6 +304,13 @@ def _ask_settings(args, host, repo):
             args.no_state_dir = True
         else:
             args.state_dir = Path(answer).expanduser()
+
+
+def _ask_settings(args, host, repo):
+    """Interactive questions for what the flags did not set."""
+    ask = host.prompt
+    probe = _settings(args, host, repo)
+    _ask_folders(args, host, probe)
     if args.port is None:
         args.port = int(ask("Server port", str(probe.port)))
     if args.bind is None:
@@ -276,12 +335,8 @@ def _ask_settings(args, host, repo):
         while answer not in ("yes", "y", "no", "n"):
             answer = ask("Use an API key?", "no").strip().lower()
         args.api_key = answer in ("yes", "y")
-    if args.ngram16 is None and "ngram16" not in settings_mod.load_saved(repo):
-        host.out(options.NGRAM16_TEXT)
-        args.ngram16 = "yes" if ask(options.NGRAM16_QUESTION, "n").strip().lower() in ("y", "yes") else "no"
-    if args.abliterated is None and "abliterated" not in settings_mod.load_saved(repo):
-        host.out(options.ABL_TEXT)
-        args.abliterated = "yes" if ask(options.ABL_QUESTION, "n").strip().lower() in ("y", "yes") else "no"
+    if probe.flashnext:
+        _ask_modes(args, host, repo)
 
 
 def _validate(s, host):
@@ -298,6 +353,19 @@ def _validate(s, host):
                      "./crucible uninstall --remove-models, so it must be a new or empty folder. "
                      "Use --state-dir DIR on a local SSD, or use --no-state-dir.")
             return False
+    return True
+
+
+def _none_ok(args, host, s):
+    """--model none starts nothing, so it does not go with an option or a service that needs a model."""
+    if s.entry is not None:
+        return True
+    if args.smoke or args.service == "yes":
+        host.out(f"{'--smoke' if args.smoke else '--service yes'} needs a model. Use --model ALIAS.")
+        return False
+    if service.installed(host):
+        host.out("The service runs the model of the last setup. Remove the service first: ./crucible service uninstall")
+        return False
     return True
 
 
@@ -362,7 +430,7 @@ def runtime_answer(args, host, s, repo):
         if args.private_runtime == "yes":
             host.out(f"A supported HIP runtime is installed ({rt.source}, {rt.version or 'unknown version'}), so the private runtime is not needed.")
         return ""
-    if not doctor.release_engine(repo) and not s.engine.exists():
+    if not doctor.engine_ready(s):
         if args.private_runtime == "yes":
             host.out("The private runtime is for a prebuilt or release engine. A source build needs the compiler of a system ROCm, or install a release binary with install.sh.")
         return ""
@@ -402,14 +470,7 @@ def models_cmd(host, as_json=False):
     fit = machine.fit(mem_kb)
     rows = []
     for m in packs.CATALOG:
-        if mem_kb is None:
-            fits = "unknown"
-        elif fit is machine.FULL:
-            fits = "yes"
-        elif fit.supported:
-            fits = "yes" if m.min_ram_gb <= 96 else "no"
-        else:
-            fits = "no"
+        fits = "unknown" if mem_kb is None else "yes" if packs.fits(m, fit) else "no"
         rows.append({
             "alias": m.alias,
             "family": m.family,
@@ -554,6 +615,8 @@ def main(argv=None, host=None, repo=None):
     if host.uid == 0 and not read_only:
         host.out("Run ./crucible without sudo. The server runs as your user.")
         return 2
+    if args.cmd == "api-key":
+        return api_key_cmd.run(host, args.path, args.force)
     if args.cmd == "models":
         return models_cmd(host, as_json=args.json)
     if args.cmd == "doctor":
@@ -577,6 +640,9 @@ def main(argv=None, host=None, repo=None):
             host.out("No configuration yet. Run ./crucible setup first.")
             return 1
         s = settings_mod.build(repo, host)
+        if s.entry is None:
+            host.out("No model is selected. " + doctor.NO_MODEL_FIX)
+            return 1
         if service.installed(host):
             return 1 if service.start(host, s) else _ready(host, s)
         run = steps.Setup(host, s, start_timeout=args.start_timeout)
@@ -599,7 +665,7 @@ def main(argv=None, host=None, repo=None):
     ask = host.prompt if host.is_tty else host.tty_prompt  # a pipe on stdin (curl | bash): ask on the terminal device
     if not args.yes and ask is None:
         host.out("Setup asks questions, and no terminal is attached. Run it in a terminal, "
-                 "or add --yes to use the flags and the defaults (for example: ./crucible setup --yes --pack 4.05).")
+                 "or add --yes to use the flags and the defaults (for example: ./crucible setup --yes --model qwen4).")
         return 2
     if args.smoke and args.service == "yes":
         host.out("--smoke stops the server after the test, so it cannot go with --service yes.")
@@ -607,15 +673,17 @@ def main(argv=None, host=None, repo=None):
     if ask is not None:
         host.prompt = ask
     if not args.yes:
-        host.out("Crucible setup. It checks this machine, downloads the model, builds the engine and starts the server.")
+        host.out("Crucible setup. It checks this machine, downloads the model that you choose and starts the server.")
         host.out("It uses sudo only when you type yes to a kernel-parameter change, and never restarts the machine. Press Enter to take a default.")
+    _choose_model(args, host, repo)
+    if not args.yes:
         _ask_settings(args, host, repo)
     s = _settings(args, host, repo)
-    if not _validate(s, host):
+    if not _validate(s, host) or not _none_ok(args, host, s):
         return 2
     runtime_choice = runtime_answer(args, host, s, repo)
     ask_fn = host.prompt if host.is_tty else host.tty_prompt
-    wants = "no" if args.smoke else service_answer(args, host, print_hint=False)
+    wants = "no" if args.smoke or s.entry is None else service_answer(args, host, print_hint=False)
     if wants == "yes" and not args.dry_run and not service.manager_ok(host):
         host.out(service.NO_MANAGER)
         return 3
@@ -624,6 +692,7 @@ def main(argv=None, host=None, repo=None):
                       kernel_ask=None if (args.yes or ask_fn is None) else ask_fn,
                       download_anyway=args.download_anyway, measure_disk=not args.no_disk_check)
     if args.dry_run:
+        host.out(run.headline())
         run.plan()
         if s.state_dir is not None:
             host.out(settings_mod.write_limit_line(s))
@@ -632,12 +701,15 @@ def main(argv=None, host=None, repo=None):
         results = doctor.run_checks(host, s)
         host.out(doctor.format_text(results))
         bad = steps.download_stoppers(results)
-        if bad and not args.download_anyway:
+        if bad and s.entry is not None and not args.download_anyway:
             host.out(f"Setup stops before the download of about {s.spec.download_gb} GB, because these checks failed: "
                      f"{', '.join(r.id for r in bad)}. Fix them first, or add --download-anyway.")
         return 0
     if not args.yes:
-        answer = host.prompt(f"Download {s.spec.download_gb} GB and build now? (y/n)", "y")
+        host.out(run.headline())
+        ready = s.entry is None or s.model_state()[0] == "ok"
+        answer = host.prompt("Apply these settings now? (y/n)" if ready else
+                             f"Download {s.spec.download_gb} GB and start the server now? (y/n)", "y")
         if answer.strip().lower() not in ("y", "yes"):
             host.out("Stopped. Nothing was changed.")
             return 0

@@ -26,6 +26,8 @@ const BYTES_PER_GIB: u64 = 1 << 30;
 pub const FULL_MIN_KB: u64 = 120 * KIB_PER_GIB;
 /// 96 GB Strix Halo class threshold (matches `tools/crucible_cli/machine.py::MID_MIN_KB`).
 pub const MID_MIN_KB: u64 = 88 * KIB_PER_GIB;
+/// 64 GB Strix Halo class threshold (matches `tools/crucible_cli/machine.py::LOW_MIN_KB`).
+pub const LOW_MIN_KB: u64 = 56 * KIB_PER_GIB;
 /// Default Qwen4 host PLE headroom when `ngram_embedding.safetensors` is present and size cannot be read.
 const QWEN4_PLE_FALLBACK_BYTES: u64 = 10_737_418_240; // ~10.0 GiB
 /// Match MtpSlotRows in engine/runtime/draft_warmup.h, including the bounded YaRN cap.
@@ -215,6 +217,7 @@ pub fn flashnext_slot_256k_bytes(compact: bool) -> u64 {
 pub enum MemoryClass {
     Full128G,
     Mid96G,
+    Low64G,
     Small,
     Unknown,
 }
@@ -224,7 +227,8 @@ impl MemoryClass {
         match self {
             MemoryClass::Full128G => "128 GB",
             MemoryClass::Mid96G => "96 GB",
-            MemoryClass::Small => "small (<88 GiB)",
+            MemoryClass::Low64G => "64 GB",
+            MemoryClass::Small => "small (<56 GiB)",
             MemoryClass::Unknown => "unknown",
         }
     }
@@ -274,6 +278,7 @@ pub fn classify_mem_kb(mem_total_kb: Option<u64>) -> MemoryClass {
         None => MemoryClass::Unknown,
         Some(kb) if kb >= FULL_MIN_KB => MemoryClass::Full128G,
         Some(kb) if kb >= MID_MIN_KB => MemoryClass::Mid96G,
+        Some(kb) if kb >= LOW_MIN_KB => MemoryClass::Low64G,
         Some(_) => MemoryClass::Small,
     }
 }
@@ -1311,7 +1316,7 @@ pub fn reserve_mib_for_class(class: MemoryClass) -> i64 {
     match class {
         MemoryClass::Full128G | MemoryClass::Unknown => HOST_RESERVE_MIB_DEFAULT,
         MemoryClass::Mid96G => 8192,
-        MemoryClass::Small => 6144,
+        MemoryClass::Low64G | MemoryClass::Small => 6144,
     }
 }
 
@@ -1771,7 +1776,7 @@ fn recommend_inkling2_defaults(
             (2, 131_072.min(cfg.max_position_embeddings), CACHE_TIGHT_MIB),
             (1, 65_536.min(cfg.max_position_embeddings), CACHE_TIGHT_MIB),
         ],
-        MemoryClass::Small => &[
+        MemoryClass::Low64G | MemoryClass::Small => &[
             (1, 65_536.min(cfg.max_position_embeddings), CACHE_TIGHT_MIB),
             (1, 32_768.min(cfg.max_position_embeddings), CACHE_TIGHT_MIB),
         ],
@@ -1841,7 +1846,7 @@ fn recommend_glm5next_defaults(
             (1, cap(131_072), 0),
             (1, cap(65_536), 0),
         ],
-        MemoryClass::Small => &[
+        MemoryClass::Low64G | MemoryClass::Small => &[
             (2, cap(65_536), 0),
             (1, cap(65_536), 0),
             (1, cap(32_768), 0),
@@ -1891,7 +1896,7 @@ fn recommend_deepseekv41_defaults(
     let cfg = ckpt.deepseekv41_config.clone().unwrap_or_else(|| formats::DeepseekV41Config::flash_41(include_vision));
     let reserve_mib = reserve_override_mib.unwrap_or(match host.class {
         MemoryClass::Full128G | MemoryClass::Unknown => DEEPSEEKV41_RESERVE_MIB_128G,
-        MemoryClass::Mid96G | MemoryClass::Small => 6144,
+        MemoryClass::Mid96G | MemoryClass::Low64G | MemoryClass::Small => 6144,
     });
     let reserve_bytes = (reserve_mib as u64).saturating_mul(BYTES_PER_MIB);
     let cap = |c: i64| c.min(cfg.max_position_embeddings);
@@ -1919,7 +1924,7 @@ fn recommend_deepseekv41_defaults(
             (1, cap(65_536), 0),
             (1, cap(16_384), 0),
         ],
-        MemoryClass::Small => &[(2, cap(65_536), 0), (1, cap(65_536), 0), (1, cap(16_384), 0)],
+        MemoryClass::Low64G | MemoryClass::Small => &[(2, cap(65_536), 0), (1, cap(65_536), 0), (1, cap(16_384), 0)],
     };
     for &(streams, ctx, cache_mib) in candidates {
         if ckpt.weights_bytes == 0
@@ -2160,7 +2165,7 @@ pub(super) fn recommend_with_run(
                 })
             }
         }
-        MemoryClass::Small => Some(UmaDefaults {
+        MemoryClass::Low64G | MemoryClass::Small => Some(UmaDefaults {
             class: host.class,
             streams: 1,
             ctx: 32768,
@@ -2796,7 +2801,10 @@ mod tests {
         assert_eq!(parse_meminfo(txt), (Some(131_156_768), Some(120_000_000)));
         assert_eq!(classify_mem_kb(Some(131_156_768)), MemoryClass::Full128G);
         assert_eq!(classify_mem_kb(Some(96 * KIB_PER_GIB)), MemoryClass::Mid96G);
-        assert_eq!(classify_mem_kb(Some(64 * KIB_PER_GIB)), MemoryClass::Small);
+        assert_eq!(classify_mem_kb(Some(64_047_888)), MemoryClass::Low64G);
+        assert_eq!(classify_mem_kb(Some(LOW_MIN_KB)), MemoryClass::Low64G);
+        assert_eq!(classify_mem_kb(Some(LOW_MIN_KB - 1)), MemoryClass::Small);
+        assert_eq!(MemoryClass::Low64G.label(), "64 GB");
         assert_eq!(classify_mem_kb(None), MemoryClass::Unknown);
     }
 

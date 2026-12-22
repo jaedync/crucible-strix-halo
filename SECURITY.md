@@ -9,7 +9,7 @@ Private addresses need no key: loopback (`127.0.0.0/8`, `::1`), RFC1918, link-lo
 A private address outside loopback prints one warning at each start without a key. Every device that can reach it can use its sessions.
 The wildcard addresses `0.0.0.0` and `::` need a key. They can also listen on public interfaces.
 IPv4-mapped IPv6, reserved and documentation addresses also need a key.
-Give the key as a file with `--api-key-file PATH`.
+Make the key file with `./crucible api-key`. Give it to the server with `--api-key-file PATH`.
 Without that file, a public bind exits with code 2 before it loads the model.
 Setup asks about network access and the listen address. On a private LAN address, its key question defaults to no.
 Use `./crucible setup --api-key` to turn the key on. Use `./crucible setup --no-api-key` to turn it off on a private address.

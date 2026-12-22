@@ -32,7 +32,12 @@ LOGGED = ("sudo", "curl", "git", "gzip", "tar", "python3", "pacman", "apt-get", 
 STUB_CRUCIBLE = """#!/bin/sh
 # Test stand-in for ./crucible: records how it was called.
 printf '%s\\n' "$*" > "$PWD/handover.args"
+printf '%s\\n' "$*" >> "$PWD/handover.log"
 cat > "$PWD/handover.stdin" 2>/dev/null
+case "$1" in
+  doctor) exit "${FAKE_DOCTOR_RC:-0}" ;;
+  pull) exit "${FAKE_PULL_RC:-0}" ;;
+esac
 exit "${FAKE_SETUP_RC:-0}"
 """
 
@@ -212,7 +217,7 @@ class GoodDownloadTest(InstallTestCase):
         for option in ("--tag", "--version", "--tag=", "--version="):
             args = [option + TAG] if option.endswith("=") else [option, TAG]
             with self.subTest(option=option):
-                r = self.w.install("--yes", *args, CRUCIBLE_TAG="v8.8.8")
+                r = self.w.install("--setup", "--yes", *args, CRUCIBLE_TAG="v8.8.8")
                 self.assertEqual(r.returncode, 0, self.out(r))
                 self.assertEqual((self.w.dir / "handover.args").read_text().strip(), "setup --yes")
                 self.assertEqual(json.loads((self.w.dir / "build/engine/release.json").read_text())["tag"], TAG)
@@ -237,7 +242,7 @@ class GoodDownloadTest(InstallTestCase):
         self.assertEqual((self.w.dir / "handover.args").read_text().strip(), f"update --tag {TAG}")
 
     def test_good_release_installs_and_hands_over(self):
-        r = self.w.install("--yes")
+        r = self.w.install("--setup", "--yes")
         self.assertEqual(r.returncode, 0, self.out(r))
         d = self.w.dir
         engine = d / "build/crucible"
@@ -254,7 +259,7 @@ class GoodDownloadTest(InstallTestCase):
         self.assertFalse((self.w.home / "engine.ran").exists(), "the installer must never run the engine")
 
     def test_steps_are_numbered_and_the_log_path_is_shown(self):
-        r = self.w.install("--yes")
+        r = self.w.install("--setup", "--yes")
         text = self.out(r)
         for n in range(1, 8):
             self.assertIn(f"[{n}/7]", text)
@@ -265,12 +270,12 @@ class GoodDownloadTest(InstallTestCase):
         self.assertNotIn("./crucible", text)
 
     def test_pipe_install_gives_setup_the_terminal(self):
-        r = self.w.install("--yes", via_pipe=True, answers="from-the-terminal\n")
+        r = self.w.install("--setup", "--yes", via_pipe=True, answers="from-the-terminal\n")
         self.assertEqual(r.returncode, 0, self.out(r))
         self.assertEqual((self.w.dir / "handover.stdin").read_text(), "from-the-terminal\n")
 
     def test_setup_failure_code_is_returned(self):
-        r = self.w.install("--yes", FAKE_SETUP_RC="7")
+        r = self.w.install("--setup", "--yes", FAKE_SETUP_RC="7")
         self.assertEqual(r.returncode, 7, self.out(r))
 
     def test_own_flags_are_not_passed_to_setup(self):
@@ -293,6 +298,143 @@ class GoodDownloadTest(InstallTestCase):
         r = self.w.install("--yes")
         self.assertEqual(r.returncode, 0, self.out(r))
         self.assertEqual(sha256(self.w.dir / "build/crucible"), self.w.engine_sha)
+
+
+class NoModelByDefaultTest(InstallTestCase):
+    """The default install: the program files, a read-only check, the model list and the next commands. No model file."""
+
+    def runs(self):
+        log = self.w.dir / "handover.log"
+        return log.read_text().splitlines() if log.exists() else []
+
+    def script_with_model(self):
+        """install.sh as it is when the pinned release has setup --model."""
+        text = INSTALL.read_text()
+        path = self.w.t / "install-model.sh"
+        aliases = ",".join(m.alias for m in self.packs().CATALOG)
+        path.write_text(text.replace("--pack choice:3.05,4.05,4.18\n", f"--model choice:{aliases},none\n--pack choice:3.05,4.05,4.18\n", 1))
+        return path
+
+    @staticmethod
+    def packs():
+        sys.path.insert(0, str(ROOT / "tools"))
+        from crucible_cli import packs
+        return packs
+
+    def test_the_default_install_checks_lists_and_stops(self):
+        for args in ((), ("--yes",)):
+            with self.subTest(args=args):
+                r = self.w.install(*args)
+                self.assertEqual(r.returncode, 0, self.out(r))
+                self.assertEqual(self.runs(), ["doctor --no-disk-check --no-state-dir", "models"])
+                shutil.rmtree(self.w.dir)
+        for text in ("[7/7]", "serve nemochonk", "serve qwen4", "/crucible setup"):
+            self.assertIn(text, r.stdout)
+        self.assertIn("No model was downloaded", r.stdout)
+
+    def test_a_machine_without_rocm_gets_the_private_runtime_command_first(self):
+        out = self.w.install(ROCM_PATH=str(self.w.t / "no-rocm")).stdout
+        self.assertLess(out.index("setup --private-runtime yes   run this first"), out.index("crucible serve nemochonk"))
+        shutil.rmtree(self.w.dir)
+        rocm = self.w.t / "rocm-10.2"
+        (rocm / ".info").mkdir(parents=True)
+        (rocm / ".info/version").write_text("10.2.0\n")
+        self.assertNotIn("run this first", self.w.install(ROCM_PATH=str(rocm)).stdout)
+
+    def test_a_failed_doctor_does_not_fail_the_install(self):
+        r = self.w.install(FAKE_DOCTOR_RC="1")
+        self.assertEqual(r.returncode, 0, self.out(r))
+        self.assertIn("FAIL line", r.stdout)
+        self.assertEqual(self.runs()[-1], "models")
+
+    def test_the_api_key_command_is_named_when_the_release_has_it(self):
+        self.assertNotIn("api-key", self.w.install().stdout)
+        shutil.rmtree(self.w.dir)
+        module = self.w.src / "tools/crucible_cli/api_key_cmd.py"
+        module.parent.mkdir(parents=True, exist_ok=True)
+        module.write_text("")
+        for words in (("add", "-A"), ("commit", "-q", "-m", "api-key"), ("tag", "-f", TAG)):
+            run([REAL_GIT, "-C", str(self.w.src), *words], env={**os.environ, "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_SYSTEM": "/dev/null"})
+        self.w.commit = run([REAL_GIT, "-C", str(self.w.src), "rev-parse", "HEAD"]).stdout.strip()
+        self.w.make_release()
+        self.assertIn("/crucible api-key", self.w.install().stdout)
+
+    def test_setup_runs_only_when_an_option_asks_for_it(self):
+        for args, want in ((("--setup",), "setup"), (("--setup", "--yes", "--no-state-dir"), "setup --yes --no-state-dir"),
+                           (("--pack", "3.05"), "setup --pack 3.05"), (("--pack=4.18", "--yes"), "setup --pack=4.18 --yes"),
+                           (("--model", "flash-next", "--yes"), "setup --yes --pack 4.05"),
+                           (("--model", "flash-next", "--pack", "4.05"), "setup --pack 4.05"),
+                           (("--model=Flash-Next-96g",), "setup --pack 3.05")):
+            with self.subTest(args=args):
+                r = self.w.install(*args)
+                self.assertEqual(r.returncode, 0, self.out(r))
+                self.assertEqual(self.runs(), [want])
+                shutil.rmtree(self.w.dir)
+
+    def test_a_release_with_setup_model_gets_the_alias(self):
+        script = self.script_with_model()
+        for args, want in ((("--model", "qwen4", "--yes", "--port", "9000"), "setup --yes --port 9000 --model qwen4"),
+                           (("--model", "flash-next"), "setup --model flash-next")):
+            with self.subTest(args=args):
+                r = self.w.install(*args, script=script)
+                self.assertEqual(r.returncode, 0, self.out(r))
+                self.assertEqual(self.runs(), [want])
+                shutil.rmtree(self.w.dir)
+
+    def test_a_release_without_setup_model_downloads_with_pull(self):
+        r = self.w.install("--model", "qwen4", "--yes")
+        self.assertEqual(r.returncode, 0, self.out(r))
+        self.assertEqual(self.runs(), ["pull qwen4"])
+        self.assertIn("/crucible serve qwen4", r.stdout)
+        shutil.rmtree(self.w.dir)
+        r = self.w.install("--model", "qwen4", FAKE_PULL_RC="1")
+        self.assertEqual(r.returncode, 4, self.out(r))
+        self.assertIn("/crucible pull qwen4", self.out(r))
+
+    def test_bad_model_words_stop_before_any_download(self):
+        for args, words in ((("--model", "nope"), "nope"), (("--model",), "--model needs"), (("--model", "qwen4", "--pack", "4.05"), "--pack 4.05"),
+                            (("--state-dir", "/x/y"), "--setup"), (("--api-key", "--yes"), "--setup"),
+                            (("--model", "qwen4", "--port", "9000"), "--port")):
+            with self.subTest(args=args):
+                r = self.w.install(*args)
+                self.assertEqual(r.returncode, 2, self.out(r))
+                self.assertIn(words, self.out(r))
+                self.assertFalse(self.w.dir.exists())
+                self.assertEqual(self.w.calls("curl"), [])
+
+    def test_the_model_table_is_the_catalog(self):
+        block = re.search(r'^MODEL_TABLE="\n(.*?)\n"$', INSTALL.read_text(), re.S | re.M).group(1)
+        packs = self.packs()
+        want = [f"{m.alias} {m.min_ram_gb} {m.disk_gb} {m.bpw if m.family == packs.FLASHNEXT else '-'}" for m in packs.CATALOG]
+        self.assertEqual(block.splitlines(), want)
+
+    def test_the_dry_run_names_what_comes_next(self):
+        r = self.w.install("--dry-run")
+        self.assertEqual(r.returncode, 0, self.out(r))
+        self.assertIn("no model is downloaded", r.stdout)
+        self.assertNotIn("disk for", r.stdout)
+        self.assertFalse(self.w.dir.exists())
+        r = self.w.install("--dry-run", "--pack", "4.05")
+        self.assertIn("/crucible setup --pack 4.05", r.stdout)
+        self.assertIn("disk for the model", r.stdout)
+
+    def test_each_memory_class_can_install(self):
+        for gib, name in ((61, "64 GB"), (93, "96 GB"), (125, "128 GB")):
+            self.w.make_machine(mem_kb=gib * 1048576, gtt=min(gib - 1, 124) * 1073741824)
+            r = self.w.install("--dry-run")
+            self.assertEqual(r.returncode, 0, self.out(r))
+            self.assertRegex(r.stdout, rf"PASS  memory: {gib} GiB")
+            self.assertEqual("serve nemochonk" in r.stdout, gib > 88, r.stdout)
+        self.w.make_machine(mem_kb=61 * 1048576, gtt=60 * 1073741824)
+        for args in (("--model", "nemochonk"), ("--pack", "3.05")):
+            r = self.w.install("--dry-run", *args)
+            self.assertEqual(r.returncode, 6, self.out(r))
+            self.assertIn("needs a 96 GB machine", r.stdout)
+        self.assertEqual(self.w.install("--dry-run", "--model", "qwen4").returncode, 0)
+        self.w.make_machine(mem_kb=40 * 1048576, gtt=39 * 1073741824)
+        r = self.w.install()
+        self.assertEqual(r.returncode, 6, self.out(r))
+        self.assertIn("64 GB, 96 GB or 128 GB machine", r.stdout)
 
 
 class SumsPinTest(InstallTestCase):
@@ -779,7 +921,7 @@ class FallbackTest(InstallTestCase):
 
     def test_old_glibc_falls_back_to_the_source_build(self):
         self.w.make_release(glibc_min="99.0")
-        r = self.w.install("--yes")
+        r = self.w.install("--setup", "--yes")
         self.assertEqual(r.returncode, 0, self.out(r))
         self.assertIn("build the engine from source", self.out(r))
         self.assertFalse((self.w.dir / "build/engine/release.json").exists())
@@ -822,7 +964,7 @@ class MachineCheckTest(InstallTestCase):
         r = self.w.install("--dry-run")
         self.assertEqual(r.returncode, 0, self.out(r))
         self.assertIn("This machine can run Crucible", self.out(r))
-        for word in ("gfx1151", "memory", "disk"):
+        for word in ("gfx1151", "memory", "GPU memory limit"):
             self.assertIn(word, self.out(r))
         self.no_download(r)
 
@@ -844,17 +986,18 @@ class MachineCheckTest(InstallTestCase):
 
     def test_a_96_gb_machine_can_run_the_3_05_pack(self):
         self.w.make_machine(mem_kb=97_602_320, gtt=94208 * 2 ** 20)
-        r = self.w.install("--dry-run")
+        r = self.w.install("--dry-run", "--pack", "3.05")
         self.assertEqual(r.returncode, 0, self.out(r))
-        self.assertIn("a 96 GB machine: the 3.05 pack with 2 sessions", self.out(r))
+        self.assertIn("93 GiB (a 96 GB machine)", self.out(r))
         self.assertIn("This machine can run Crucible", self.out(r))
         self.no_download(r)
 
-    def test_the_96_gb_line_names_the_start_time_fit(self):
-        # Review L2: the line does not promise 2 sessions at the bottom of the class.
+    def test_the_96_gb_line_promises_no_layout(self):
+        # Review L2: at the bottom of the class the engine can start fewer sessions. ./crucible doctor gives the layout.
         self.w.make_machine(mem_kb=92_400_000, gtt=94208 * 2 ** 20)
         r = self.w.install("--dry-run")
-        self.assertIn("a smaller conversation cache or fewer sessions", self.out(r))
+        self.assertIn("88 GiB (a 96 GB machine)", self.out(r))
+        self.assertNotIn("sessions", self.out(r))
         self.assertNotIn("UMA frame buffer", self.out(r))
 
     def test_the_96_gb_line_gives_the_uma_advice_when_the_vram_is_large(self):
@@ -888,7 +1031,7 @@ class MachineCheckTest(InstallTestCase):
         self.w.make_machine(mem_kb=97_602_320, gtt=94208 * 2 ** 20)
         r = self.w.install("--dry-run", "--pack", "4.18", script=self.tree_setup_script())
         self.assertEqual(r.returncode, 6, self.out(r))
-        self.assertIn("the 4.18 pack needs a 128 GB machine", self.out(r))
+        self.assertIn("flash-next-4.18 needs a 128 GB machine", self.out(r))
         self.assertIn("--pack 3.05", self.out(r))
 
     def test_a_96_gb_machine_names_its_own_gtt_value(self):
@@ -898,11 +1041,12 @@ class MachineCheckTest(InstallTestCase):
         self.assertIn("94208 MiB on this 96 GB machine", self.out(r))
         self.assertIn("kernel parameters", self.out(r))
 
-    def test_a_64_gb_machine_cannot_run(self):
-        self.w.make_machine(mem_kb=64_047_888, gtt=60 * 2 ** 30)
+    def test_a_64_gb_machine_can_run_and_names_its_own_gtt_value(self):
+        self.w.make_machine(mem_kb=64_047_888, gtt=30 * 2 ** 30)
         r = self.w.install("--dry-run")
-        self.assertEqual(r.returncode, 6, self.out(r))
-        self.assertIn("96 GB or 128 GB machine", self.out(r))
+        self.assertEqual(r.returncode, 0, self.out(r))
+        self.assertIn("61 GiB (a 64 GB machine)", self.out(r))
+        self.assertIn("61440 MiB on this 64 GB machine", self.out(r))
         self.no_download(r)
 
     def test_a_fixable_problem_is_a_fix_line_not_a_stop(self):
@@ -922,7 +1066,7 @@ class MachineCheckTest(InstallTestCase):
         # 115 GB free: enough for 4.05 (110 GB), not for 4.18 (125 GB).
         self.w.df_avail.write_text(str(115_000_000_000 // 1024))
         r = self.w.install("--dry-run", "--pack", "4.18", script=self.tree_setup_script())
-        self.assertIn("the 4.18 pack needs about 125 GB", self.out(r))
+        self.assertIn("flash-next-4.18 needs about 125 GB", self.out(r))
 
     def test_the_real_install_stops_before_any_download_when_the_machine_cannot_run(self):
         self.w.make_machine(mem_kb=40_000_000)
@@ -961,7 +1105,7 @@ class MachineCheckTest(InstallTestCase):
         for args in (("--ctx", "262144"), ("--ctx", "000000000000000000000262144"), ("--layout", "default"),
                      ("--layout", "long", "--no-state-dir")):
             with self.subTest(args=args):
-                r = self.w.install("--dry-run", "--yes", "--state-dir", "x", *args)
+                r = self.w.install("--dry-run", "--setup", "--yes", "--state-dir", "x", *args)
                 self.assertEqual(r.returncode, 0, self.out(r))
 
     def test_a_context_too_large_for_the_shell_gets_the_refusal_and_no_shell_error(self):
@@ -989,7 +1133,7 @@ class MachineCheckTest(InstallTestCase):
                 self.assertIn(text + " Nothing was downloaded.", self.out(r))
                 self.assertNotIn("integer expected", self.out(r))
                 self.no_download(r)
-        r = self.w.install("--dry-run", "--yes", "--streams", "0008")
+        r = self.w.install("--dry-run", "--setup", "--yes", "--streams", "0008")
         self.assertEqual(r.returncode, 0, self.out(r))
 
     def test_a_state_disk_limit_with_leading_zeros_or_too_large_for_the_shell_gets_a_clean_line(self):
@@ -998,7 +1142,7 @@ class MachineCheckTest(InstallTestCase):
                           ("99999999999999999999", "WARN  disk for the conversation cache: 2048 GiB free, "
                                                    "limit 99999999999999999999 GiB. Lower the limit")):
             with self.subTest(gib=gib):
-                r = self.w.install("--dry-run", "--yes", "--state-disk-gib", gib)
+                r = self.w.install("--dry-run", "--pack", "4.05", "--yes", "--state-disk-gib", gib)
                 self.assertEqual(r.returncode, 0, self.out(r))
                 self.assertIn(line, self.out(r))
                 self.assertNotIn("install.sh: line", self.out(r))
@@ -1015,15 +1159,13 @@ class MachineCheckTest(InstallTestCase):
 
     def test_the_sizes_are_the_ones_of_setup(self):
         sys.path.insert(0, str(ROOT / "tools"))
-        from crucible_cli import doctor, packs
+        from crucible_cli import doctor
         text = INSTALL.read_text()
-        self.assertIn(f"PACK_DISK_GB_405={packs.PACKS['4.05'].disk_gb}\n", text)
-        self.assertIn(f"PACK_DISK_GB_305={packs.PACKS['3.05'].disk_gb}\n", text)
-        self.assertIn(f"PACK_DISK_GB_418={packs.PACKS['4.18'].disk_gb}\n", text)
         self.assertIn(f"MEM_MIN_KB={doctor.MEM_MIN_KB}\n", text)
         self.assertIn(f"GTT_MIN_BYTES={doctor.GTT_MIN_BYTES}\n", text)
         from crucible_cli import machine
         self.assertIn(f"MEM_MID_KB={machine.MID_MIN_KB}\n", text)
+        self.assertIn(f"MEM_LOW_KB={machine.LOW_MIN_KB}\n", text)
 
     def test_the_option_table_is_the_setup_parser_of_the_pinned_release(self):
         # install.sh installs PIN_TAG, so it checks the options of that setup, not the parser of this tree (an option
@@ -1045,7 +1187,7 @@ class MachineCheckTest(InstallTestCase):
         old.write_text(setup_options.BLOCK_RE.sub(lambda m: f'SETUP_OPTIONS="\n{older}"\n', INSTALL.read_text(), count=1))
         pinned = setup_options.install_table(old.read_text())
         options = setup_options.table()
-        newer = [name for name in options if name not in pinned]
+        newer = [name for name in options if name not in pinned and name != "--model"]  # install.sh reads --model itself
         self.assertGreaterEqual(len(newer), 2, "the v0.37.3 table must lack options of this setup")
         for name in newer[:2]:
             kind = options[name]
@@ -1078,7 +1220,7 @@ class InCloneTest(InstallTestCase):
 
     def test_a_clone_at_the_tag_is_used_in_place(self):
         c = self.clone()
-        r = self.run_in(c, "--yes")
+        r = self.run_in(c, "--setup", "--yes")
         self.assertEqual(r.returncode, 0, self.out(r))
         self.assertEqual([x for x in self.w.calls("git") if " clone" in x], [])
         self.assertFalse((self.w.home / "crucible").exists())
@@ -1103,7 +1245,8 @@ class InCloneTest(InstallTestCase):
         self.assertEqual([x for x in self.w.calls("git") if " clone" in x], [])
         self.assertFalse((c / "build/crucible").exists())
         self.assertTrue((c / "handover.args").exists())
-        self.assertIn("from this source", self.out(r))
+        self.assertIn("a build of this source", self.out(r))
+        self.assertIn("make engine crucible", self.out(r))
 
     def test_the_dry_run_in_a_clone_names_the_clone(self):
         c = self.clone()

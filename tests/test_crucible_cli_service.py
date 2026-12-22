@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from crucible_cli_fakes import FakeHttp, FakePrompt, FakeRunner, ROOT, make_repo, shown, wire  # noqa: E402
+from crucible_cli_fakes import FakeHttp, FakePrompt, FakeRunner, ROOT, add_engine, flash_build, flash_next, make_repo, shown, wire  # noqa: E402
 
 from crucible_cli import cli, doctor, files, host as hostmod, launch, service  # noqa: E402
 from crucible_cli import settings as settings_mod  # noqa: E402
@@ -90,13 +90,15 @@ class Base(unittest.TestCase):
 
     def run_cli(self, argv, host=None, **machine):
         host = host or self.host(**machine)
+        if argv[0] == "setup":
+            argv = ["setup", *flash_next(argv[1:], self.repo, host)]
         code = cli.main(argv, host=host, repo=self.repo)
         return code, host, "\n".join(host.lines)
 
     def configure(self):
         """Run a plain setup so that .crucible/config.json and serve.sh exist."""
         host = self.host(runner=FakeRunner())
-        self.assertEqual(cli.main(["setup", "--yes"], host=host, repo=self.repo), 0, "\n".join(host.lines))
+        self.assertEqual(cli.main(["setup", *flash_next(["--yes"], self.repo, host)], host=host, repo=self.repo), 0, "\n".join(host.lines))
 
     def unit_file(self):
         return self.t / "home/.config/systemd/user" / UNIT
@@ -108,8 +110,10 @@ class Base(unittest.TestCase):
         return host
 
     def ready_repo(self):
-        """Everything that a start needs: venv, engine, pack."""
-        s = settings_mod.build(self.repo, self.host())
+        """Everything that a start needs: the config, venv, engine, pack."""
+        s = flash_build(self.repo, self.host())
+        s.work.mkdir(exist_ok=True)
+        (s.work / "config.json").write_text(json.dumps({"pack": s.pack}))
         s.venv_python.parent.mkdir(parents=True, exist_ok=True)
         s.venv_python.write_text("#!/bin/sh\n")
         s.engine.parent.mkdir(parents=True, exist_ok=True)
@@ -201,8 +205,14 @@ class InstallTest(Base):
         self.assertIn(f'ExecStart="{self.repo}/.crucible/serve.sh" --systemd', text)
         self.assertEqual(stat.S_IMODE(self.unit_file().stat().st_mode), 0o644)
 
-    def test_the_unit_names_the_venv_python_and_the_launcher(self):
+    def test_the_unit_names_the_python_and_the_launcher(self):
         host = self.install_unit()
+        text = self.unit_file().read_text()
+        self.assertIn(f'ExecStartPre="{host.python_exe}" -I "{self.repo}/crucible" doctor --for start --quiet', text)
+        python = self.repo / ".venv/bin/python"  # a .venv of an earlier setup
+        python.parent.mkdir(parents=True)
+        python.write_text("")
+        self.assertEqual(self.run_cli(["service", "install"], host=host)[0], 0)
         text = self.unit_file().read_text()
         self.assertIn(f'ExecStartPre="{self.repo}/.venv/bin/python" -I "{self.repo}/crucible" doctor --for start --quiet', text)
 
@@ -243,7 +253,7 @@ class InstallTest(Base):
         bad.mkdir()
         (bad / "requirements-cpu.txt").write_text("numpy\n")
         host = self.host(runner=FakeRunner())
-        self.assertEqual(cli.main(["setup", "--yes"], host=host, repo=bad), 0)
+        self.assertEqual(cli.main(["setup", *flash_next(["--yes"], bad, host)], host=host, repo=bad), 0)
         host = self.host(runner=FakeSystemd())
         code = cli.main(["service", "install"], host=host, repo=bad)
         self.assertEqual(code, 2)
@@ -608,7 +618,7 @@ class StartCheckTest(Base):
         self.assertEqual(data["failed"][0]["id"], "pack")
         self.assertIn(str(s.ckpt), data["failed"][0]["detail"])
 
-    def test_a_missing_engine_or_venv_exits_78(self):
+    def test_a_missing_engine_exits_78_and_a_missing_venv_does_not_stop_the_start(self):
         s = self.ready_repo()
         s.engine.unlink()
         code, host, out = self.doctor(["--quiet"])
@@ -618,8 +628,7 @@ class StartCheckTest(Base):
         s.venv_python.unlink()
         s.engine.write_text("x")
         code, host, out = self.doctor(["--quiet"])
-        self.assertEqual(code, 78)
-        self.assertIn("venv", out)
+        self.assertEqual(code, 0, out)
 
     def test_a_wrong_gpu_exits_78_at_once_without_a_wait(self):
         self.ready_repo()
@@ -696,7 +705,7 @@ class StartCheckTest(Base):
 class SetupQuestionTest(Base):
     def setup_cli(self, argv, host=None, **machine):
         host = host or self.host(runner=FakeSystemd(), **machine)
-        code = cli.main(["setup", *argv], host=host, repo=self.repo)
+        code = cli.main(["setup", *flash_next(argv, self.repo, host)], host=host, repo=self.repo)
         return code, host, "\n".join(host.lines)
 
     def test_setup_starts_no_second_server_while_kiln_runs_the_engine(self):
@@ -760,7 +769,7 @@ class SetupQuestionTest(Base):
     def test_the_question_default_is_yes(self):
         host = self.host(runner=FakeSystemd(), prompt=FakePrompt())
         host.is_tty = True
-        code, host, out = self.setup_cli([], host=host)
+        code, host, out = self.setup_cli(["--pack", "4.05"], host=host)
         self.assertEqual(code, 0, out)
         asked = [q for q in host.prompt.asked if "service" in q.lower()]
         self.assertEqual(len(asked), 1)
@@ -771,7 +780,7 @@ class SetupQuestionTest(Base):
         host = self.host(runner=FakeSystemd())
         host.is_tty = True
         host.prompt = lambda q, d="": ("n" if "service" in q.lower() else d)
-        code, host, out = self.setup_cli([], host=host)
+        code, host, out = self.setup_cli(["--pack", "4.05"], host=host)
         self.assertEqual(code, 0, out)
         self.assertFalse(self.unit_file().exists())
         self.assertEqual(host.runner.verbs(), ["is-system-running"])  # the probe only
@@ -785,7 +794,7 @@ class SetupQuestionTest(Base):
     def test_the_question_is_not_asked_without_a_user_manager(self):
         host = self.host(runner=FakeSystemd(manager=""), prompt=FakePrompt())
         host.is_tty = True
-        code, host, out = self.setup_cli([], host=host)
+        code, host, out = self.setup_cli(["--pack", "4.05"], host=host)
         self.assertEqual(code, 0, out)
         self.assertFalse([q for q in host.prompt.asked if "service" in q.lower()])
         self.assertIn(f"{self.repo}/crucible start", out)
@@ -794,7 +803,7 @@ class SetupQuestionTest(Base):
         host = self.host(runner=FakeSystemd())
         host.is_tty = False
         host.tty_prompt = FakePrompt()
-        code, host, out = self.setup_cli([], host=host)
+        code, host, out = self.setup_cli(["--pack", "4.05"], host=host)
         self.assertEqual(code, 0, out)
         self.assertTrue([q for q in host.tty_prompt.asked if "service" in q.lower()])
         self.assertTrue(self.unit_file().exists())
@@ -832,7 +841,7 @@ class ReleaseEngineTest(Base):
         doctor.release_engine = lambda repo: release
         self.addCleanup(setattr, doctor, "release_engine", old)
         host = self.host(runner=FakeRunner(), **machine)
-        s = settings_mod.build(self.repo, host)
+        s = flash_build(self.repo, host)
         return {r.id: r for r in doctor.run_checks(host, s)}, host, s
 
     def test_without_a_release_engine_nothing_changes(self):
@@ -890,7 +899,8 @@ class ReleaseEngineTest(Base):
         doctor.release_engine = lambda repo: REL
         self.addCleanup(setattr, doctor, "release_engine", old)
         host = self.host(runner=FakeRunner(), hipcc=False, tools=("git",))
-        code = cli.main(["setup", "--yes"], host=host, repo=self.repo)
+        add_engine(self.repo)
+        code = cli.main(["setup", *flash_next(["--yes"], self.repo, host)], host=host, repo=self.repo)
         out = "\n".join(host.lines)
         self.assertEqual(code, 0, out)
         self.assertFalse([c for c in host.runner.calls if Path(c[0]).name == "make"])
@@ -1028,7 +1038,7 @@ class SetupRestartPendingTest(Base):
         runner = FakeSystemd()
         runner.props.update(props)
         host = self.host(runner=runner, busy_ports=(8790,), gtt_used=90_000_000_000)
-        return {r.id: r for r in doctor.run_checks(host, settings_mod.build(self.repo, host))}
+        return {r.id: r for r in doctor.run_checks(host, flash_build(self.repo, host))}
 
     def test_the_doctor_accepts_a_service_that_loads_the_model(self):
         checks = self.doctor_checks(ActiveState="activating", SubState="start")
@@ -1092,7 +1102,7 @@ class DoctorServiceTest(Base):
         runner = FakeSystemd()
         runner.props.update(ActiveState="active" if active else "inactive")
         host = self.host(runner=runner, busy_ports=(8790,), gtt_used=90_000_000_000, **machine)
-        s = settings_mod.build(self.repo, host)
+        s = flash_build(self.repo, host)
         return {r.id: r for r in doctor.run_checks(host, s)}
 
     def test_a_running_service_owns_the_port_and_the_gpu_memory(self):
@@ -1114,7 +1124,7 @@ class StopNoteTest(Base):
 
     def configure_no_state(self):
         host = self.host(runner=FakeRunner())
-        code = cli.main(["setup", "--yes", "--no-state-dir"], host=host, repo=self.repo)
+        code = cli.main(["setup", *flash_next(["--yes", "--no-state-dir"], self.repo, host)], host=host, repo=self.repo)
         self.assertEqual(code, 0, "\n".join(host.lines))
 
     def test_the_service_stop_says_nothing_is_saved_without_a_state_folder(self):

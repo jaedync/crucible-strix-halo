@@ -10,7 +10,7 @@ import unittest
 import zipfile
 from pathlib import Path
 
-from crucible_cli_fakes import FakeHttp, FakePrompt, FakeRunner, ModesNo, make_repo, wire
+from crucible_cli_fakes import FakeHttp, FakePrompt, FakeRunner, ModesNo, add_engine, flash_next, make_repo, wire
 
 import make_runtime_pin  # noqa: E402  (tools/ is on the path through crucible_cli_fakes)
 from crucible_cli import cli, doctor, launch, rocm, runtime  # noqa: E402
@@ -375,6 +375,7 @@ class SetupBase(Base):
         self.old = doctor.release_engine
         doctor.release_engine = lambda repo: REL
         self.addCleanup(setattr, doctor, "release_engine", self.old)
+        add_engine(self.repo, "flashnext")  # the server binary of the release: it does the model download
 
     def run_setup(self, argv, interactive=False, answers=(), **machine):
         machine.setdefault("rocm", False)
@@ -386,7 +387,7 @@ class SetupBase(Base):
         base = ["--state-dir", str(self.t / "home/states"), "--bind", "127.0.0.1"]
         if interactive:
             base += ["--pack", "4.05", "--models-dir", str(self.repo / "models"), "--port", "8790", "--service", "no"]
-        code = cli.main(["setup", *base, *argv], host=host, repo=self.repo)
+        code = cli.main(flash_next(["setup", *base, *argv], self.repo, host), host=host, repo=self.repo)
         return code, host, "\n".join(host.lines)
 
     def downloaded(self, host):
@@ -458,8 +459,8 @@ class SetupOfferTest(SetupBase):
 
     def test_a_failed_download_prints_the_error_and_the_usual_fix(self):
         host = wire(self.t, http=FakeDownload(status=503), rocm=False, hipcc=False, rocminfo=False, kfd_gfx=110501)
-        code = cli.main(["setup", "--yes", "--private-runtime", "yes", "--state-dir", str(self.t / "home/states")],
-                        host=host, repo=self.repo)
+        code = cli.main(flash_next(["setup", "--yes", "--private-runtime", "yes", "--state-dir", str(self.t / "home/states")],
+                                   self.repo, host), host=host, repo=self.repo)
         out = "\n".join(host.lines)
         self.assertEqual(code, 1, out)
         self.assertIn("503", out)

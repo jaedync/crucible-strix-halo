@@ -7,6 +7,7 @@ import math
 import mmap
 import os
 import re
+import shlex
 import stat
 import time
 from dataclasses import dataclass
@@ -266,9 +267,39 @@ def engine_missing_fix(s):
     )
 
 
+def engine_ready(s, rel=None):
+    """True when the server can load an engine for the model: the plugin of the family, or the Flash-Next engine binary."""
+    rel = release_engine(s.repo) if rel is None else rel
+    if s.entry is None or s.flashnext:
+        return bool(rel) or s.engine.exists()
+    return s.server.is_file() and s.plugin.is_file()
+
+
+def plugin_fix(s):
+    return (f"The server loads the {s.family} engine from {s.plugin}. Choose one path:\n"
+            "  1. Release files (recommended): install a release with install.sh. It holds the plugins of all families.\n"
+            "  2. Source build in the release container: make crucible && "
+            "bash tools/build_release_plugins.sh --out build/lib --crucible-bin build/crucible")
+
+
+def _plugin_results(s, rel):
+    title = "Engine is built"
+    if engine_ready(s, rel):
+        return [CheckResult("engine", title, "pass", f"release engine {rel['tag']}" if rel else str(s.plugin))]
+    missing = s.plugin if s.server.is_file() else s.server
+    if (s.work / "config.json").exists():
+        return [CheckResult("engine", title, "fail", f"{missing} is missing", plugin_fix(s), ("start",))]
+    return [CheckResult("engine", title, "skip", f"{missing} is not there yet", plugin_fix(s))]
+
+
 def engine_results(s, rel=None):
     """Accept a verified plugin release or a standalone source build."""
     rel = release_engine(s.repo) if rel is None else rel
+    if s.entry is None and not rel and not s.engine.exists():
+        return [CheckResult("engine", "Engine is built", "skip", f"no engine file at {s.engine}: install a release with "
+                            "install.sh, or choose a model and let setup build it")]
+    if s.entry is not None and not s.flashnext:
+        return _plugin_results(s, rel)
     if rel or s.engine.exists():
         return [CheckResult("engine", "Engine is built", "pass", f"release engine {rel['tag']}" if rel else str(s.engine))]
     if (s.work / "config.json").exists() and not rel:
@@ -317,6 +348,8 @@ def _meminfo(host, key):
 
 def _layout_text(s):
     """"2 sessions of 262,144 tokens" (and the short sessions of a layout)."""
+    if s.streams is None or s.ctx is None:
+        return "sessions and a context that the server fits to the free memory"
     long_count = s.streams - getattr(s, "short_streams", 0)
     text = f"{long_count} session{'s' if long_count != 1 else ''} of {s.ctx:,} tokens"
     if getattr(s, "short_streams", 0):
@@ -494,7 +527,8 @@ def _strix_halo_host_traps(host, s, add, total_mem_kb, fit, distro, gtt):
     if mounts is None:
         add("ple-zfs", "PLE weight files filesystem", "skip", "/proc/mounts is not available on this host")
     else:
-        ple_paths = [Path(s.ckpt) / "ngram_embedding.safetensors", Path(s.models_dir)]
+        folder = s.ckpt or s.model_folder
+        ple_paths = [folder / "ngram_embedding.safetensors", s.model_folder]
         if getattr(s, "ngram16", False):
             ple_paths.append(Path(s.ngram16_file))
         zfs_hit = None
@@ -508,7 +542,7 @@ def _strix_halo_host_traps(host, s, add, total_mem_kb, fit, distro, gtt):
                 break
         if zfs_hit is not None:
             path_hit, (mp, _, src) = zfs_hit
-            has_ple = (Path(s.ckpt) / "ngram_embedding.safetensors").exists() or getattr(s, "ngram16", False)
+            has_ple = (folder / "ngram_embedding.safetensors").exists() or getattr(s, "ngram16", False)
             what = "streamed PLE weights" if has_ple else "model weights"
             add("ple-zfs", "PLE weight files filesystem", "warn",
                 f"{path_hit} resolves to ZFS mount {mp} ({src}); ZFS double-caches {what} with ARC",
@@ -852,7 +886,7 @@ def _nvme_health_check(host, s, add, mounts):
     if mounts is None:
         add("nvme-health", title, "skip", "/proc/mounts is not available on this host")
         return
-    paths = [s.ckpt, s.models_dir]
+    paths = [s.ckpt or s.model_folder, s.model_folder]
     if s.state_dir is not None:
         paths.append(s.state_dir)
     controllers = _nvme_controllers_for_paths(host, mounts, paths)
@@ -1093,7 +1127,7 @@ def _nvme_read_rate_check(host, s, add, measure, nvme_read_check):
     if host.nvme_read_measure is None:
         add("nvme-read-rate", title, "skip", "read-rate probe is not available on this host")
         return
-    dirs = [s.ckpt, s.models_dir]
+    dirs = [s.ckpt or s.model_folder, s.model_folder]
     if s.state_dir is not None:
         dirs.append(s.state_dir)
     res = host.nvme_read_measure(dirs)
@@ -1181,6 +1215,88 @@ def _temp_env_check(host, add):
         add("temp-env", title, "pass", ", ".join(valid))
     else:
         add("temp-env", title, "pass", "not set (uses system /tmp)")
+
+
+def _memory_check(host, s, add, total, fit):
+    """The memory class of this machine, and the model against it."""
+    flashnext = s.flashnext
+    if total is None:
+        # machine.fit(None) is the 128 GB class, so this test comes first (review M1). Stage 1 keeps the fail level
+        # (stage 2, the start-time fit, decides it later); the fix adds the advice of memfit.
+        need = "The 4.05 pack with 4 long sessions needs a 128 GB machine. " if flashnext else \
+            "Crucible reads MemTotal in /proc/meminfo to know which models fit. "
+        add("memory", "System memory 120 GiB or more" if flashnext else "System memory 56 GiB or more", "fail",
+            "this machine has unknown", need + memory_advice(host), ("start",))
+        return
+    gib = f"{total / 1024 / 1024:.0f} GiB"
+    if s.entry is None:
+        title = "System memory 56 GiB or more"
+        if fit.supported:
+            add("memory", title, "pass", f"{gib}, a {fit.name} machine. ./crucible models lists the models that fit")
+        else:
+            add("memory", title, "fail", f"this machine has {gib}", machine.refusal(total), ("start",))
+        return
+    low = {64: machine.LOW_MIN_KB, 96: machine.MID_MIN_KB, 128: MEM_MIN_KB}[s.entry.min_ram_gb]
+    if flashnext:
+        low = MEM_MIN_KB if total >= MEM_MIN_KB else machine.MID_MIN_KB   # the titles of the pack setup
+    title = f"System memory {low // machine.KIB_PER_GIB} GiB or more"
+    if packs.fits(s.entry, fit):
+        if not flashnext:
+            add("memory", title, "pass", f"{gib}, a {fit.name} machine: {s.model} with {_layout_text(s)}."
+                + machine.uma_advice(_vram_total(host) if fit is not machine.FULL else None))
+        elif fit is machine.FULL:
+            add("memory", title, "pass", gib)
+        else:
+            add("memory", title, "pass", f"{gib}, a {fit.name} machine: the {s.pack} pack with {_layout_text(s)}. "
+                + machine.START_FIT_NOTE + machine.uma_advice(_vram_total(host)))
+        return
+    if not fit.supported:
+        fix = machine.refusal(total)
+    elif flashnext and fit.packs:
+        fix = (f"The {s.pack} pack needs a {s.entry.min_ram_gb} GB machine. On a {fit.name} machine, use the 3.05 pack: "
+               "./crucible setup --pack 3.05")
+    else:
+        fix = (f"{s.model} needs a {s.entry.min_ram_gb} GB machine. On a {fit.name} machine, use another model: "
+               f"./crucible setup --model {packs.default_model(fit)} (./crucible models lists the models that fit). "
+               + machine.UMA_FIX)
+    add("memory", title, "fail", f"this machine has {gib}", fix, ("start",))
+
+
+def _same_disk(host, a, b):
+    """True when the folders A and B (or their nearest parents that exist) are on one filesystem."""
+    def device(path):
+        path = Path(os.path.abspath(path))
+        for folder in (path, *path.parents):
+            try:
+                return host.path_stat(folder).st_dev
+            except OSError:
+                continue
+        return None
+    return device(a) == device(b)
+
+
+def _disk_model_check(host, s, add, state):
+    title = "Disk space for the pack" if s.flashnext else "Disk space for the model"
+    if state == "ok":
+        add("disk-models", title, "pass", "the pack is on the disk already" if s.flashnext else "the model is on the disk already")
+        return
+    free = host.disk_free(s.model_folder)
+    detail = f"{_gb(free)} free; {s.model_name} needs about {s.spec.disk_gb} GB"
+    if free >= s.spec.disk_gb * GB:
+        add("disk-models", title, "pass", detail)
+    else:
+        add("disk-models", title, "fail", detail,
+            f"Free about {s.spec.disk_gb} GB, or choose another folder: ./crucible setup --models-dir DIR", ("download",))
+
+
+def _model_check(s, add, state, detail):
+    title = f"Pack {s.pack} is complete" if s.flashnext else f"Model {s.model} is complete"
+    if state == "ok":
+        add("pack", title, "pass", str(s.ckpt))
+    elif state == "missing":
+        add("pack", title, "skip", "not downloaded yet: ./crucible setup downloads it")
+    else:
+        add("pack", title, "fail", detail, "Run ./crucible setup again: a stopped download continues.")
 
 
 def run_checks(host, s, measure=False, offer_private_runtime=True, nvme_read_check=False):
@@ -1286,24 +1402,7 @@ def run_checks(host, s, measure=False, offer_private_runtime=True, nvme_read_che
     # Memory
     total = _meminfo(host, "MemTotal")
     fit = machine.fit(total)
-    if total is None:
-        # machine.fit(None) is the 128 GB class, so this test comes first (review M1). Stage 1 keeps the fail level
-        # (stage 2, the start-time fit, decides it later); the fix adds the advice of memfit.
-        add("memory", "System memory 120 GiB or more", "fail", "this machine has unknown",
-            "The 4.05 pack with 4 long sessions needs a 128 GB machine. " + memory_advice(host), ("start",))
-    elif total >= MEM_MIN_KB:
-        add("memory", "System memory 120 GiB or more", "pass", f"{total / 1024 / 1024:.0f} GiB")
-    elif fit.supported and s.pack in fit.packs:
-        add("memory", "System memory 88 GiB or more", "pass",
-            f"{total / 1024 / 1024:.0f} GiB, a {fit.name} machine: the {s.pack} pack with {_layout_text(s)}. "
-            + machine.START_FIT_NOTE + machine.uma_advice(_vram_total(host)))
-    elif fit.supported:
-        add("memory", "System memory 88 GiB or more", "fail", f"this machine has {total / 1024 / 1024:.0f} GiB",
-            f"The {s.pack} pack needs a 128 GB machine. On a {fit.name} machine, use the 3.05 pack: "
-            "./crucible setup --pack 3.05", ("start",))
-    else:
-        add("memory", "System memory 88 GiB or more", "fail", f"this machine has {total / 1024 / 1024:.0f} GiB",
-            machine.refusal(total), ("start",))
+    _memory_check(host, s, add, total, fit)
     available = _meminfo(host, "MemAvailable")
     # Free CMA pages are in MemAvailable, but GPU memory (GTT) cannot use them; the engine's guards subtract them too
     # (engine/runtime/batch_admission.h HostMemoryFromMeminfo, issue 18).
@@ -1364,21 +1463,14 @@ def run_checks(host, s, measure=False, offer_private_runtime=True, nvme_read_che
     _strix_halo_host_traps(host, s, add, total, fit, distro, gtt)
 
     # Disk
-    state, detail = packs.verify(s.ckpt)
-    need = s.spec.disk_gb * GB
-    free = host.disk_free(s.models_dir)
-    if state == "ok":
-        add("disk-models", "Disk space for the pack", "pass", "the pack is on the disk already")
-    elif free >= need:
-        add("disk-models", "Disk space for the pack", "pass", f"{_gb(free)} free; the {s.pack} pack needs about {s.spec.disk_gb} GB")
-    else:
-        add("disk-models", "Disk space for the pack", "fail", f"{_gb(free)} free; the {s.pack} pack needs about {s.spec.disk_gb} GB",
-            f"Free about {s.spec.disk_gb} GB, or choose another folder: ./crucible setup --models-dir DIR", ("download",))
+    state, detail = s.model_state() if s.entry else ("ok", "")
+    if s.entry:
+        _disk_model_check(host, s, add, state)
     if getattr(s, "ngram16", False) and not settings_mod.ngram16_ready(s):
         need_ng = options.NGRAM16_PEAK_GB * GB
-        same = Path(os.path.abspath(s.models_dir)) in Path(os.path.abspath(s.ngram16_dir)).parents
+        same = _same_disk(host, s.model_folder, s.ngram16_dir)
         if same and state != "ok":
-            need_ng += need   # the pack is not on the disk yet and goes to the same folder
+            need_ng += s.spec.disk_gb * GB   # the pack is not on the disk yet and goes to the same disk
         free_ng = host.disk_free(s.ngram16_dir)
         what = f"the 16-bit n-gram table needs about {options.NGRAM16_PEAK_GB} GB at the peak" + \
             (f", and the pack {s.spec.disk_gb} GB" if same and state != "ok" else "")
@@ -1410,7 +1502,7 @@ def run_checks(host, s, measure=False, offer_private_runtime=True, nvme_read_che
                 "the folder holds a file that is not a Crucible state file", "Use a new, empty folder: ./crucible setup --state-dir DIR")
         else:
             add("state-dir", "State folder", "pass", str(sd))
-        _disk_speed(host, s, add, measure)
+        _disk_speed(host, s, add, measure and s.flashnext)
     else:
         why = "--no-state-dir" if getattr(s, "no_state_dir", False) else "no state folder"
         if getattr(s, "state_off_yarn", False):
@@ -1434,14 +1526,11 @@ def run_checks(host, s, measure=False, offer_private_runtime=True, nvme_read_che
     if s.venv_python.exists():
         add("venv", "Python environment", "pass", str(s.venv))
     else:
-        add("venv", "Python environment", "skip", "not made yet: ./crucible setup makes it")
+        add("venv", "Python environment", "skip", "not made yet: ./crucible setup makes it" if s.needs_venv else
+            "not needed: only --ngram16 and --abliterated use it")
     out.extend(engine_results(s, rel=rel))
-    if state == "ok":
-        add("pack", f"Pack {s.pack} is complete", "pass", str(s.ckpt))
-    elif state == "missing":
-        add("pack", f"Pack {s.pack} is complete", "skip", "not downloaded yet: ./crucible setup downloads it")
-    else:
-        add("pack", f"Pack {s.pack} is complete", "fail", detail, "Run ./crucible setup again: a stopped download continues.")
+    if s.entry:
+        _model_check(s, add, state, detail)
     _key_file_check(s, add)
     out.extend(ngram16_results(s))
     out.extend(ablation_results(s))
@@ -1490,17 +1579,18 @@ def _key_file_check(s, add):
         add("key-file", title, "skip", "no key: private addresses only (./crucible setup --api-key adds one)")
         return
     problem = keyfile.check_key_file(s.api_key_file)
+    path = f" --path {shlex.quote(str(s.api_key_file))}"
     if problem is None:
         add("key-file", title, "pass", str(s.api_key_file))
     elif not os.path.lexists(s.api_key_file) and not (s.work / "config.json").exists():
         add("key-file", title, "skip", f"{s.api_key_file} is not made yet: ./crucible setup makes it")
     elif not os.path.lexists(s.api_key_file):
         add("key-file", title, "fail", f"{s.api_key_file} does not exist",
-            f"Make the key: ./crucible setup --bind {s.bind} --api-key",
+            f"Make the key: ./crucible api-key{path}",
             ("start",))
     else:
         fix = f"chmod 600 {s.api_key_file}" if "chmod 600" in problem else \
-            f"Remove the file and make a new key: rm {s.api_key_file} && ./crucible setup --bind {s.bind} --api-key"
+            f"Make a new key: ./crucible api-key{path} --force"
         add("key-file", title, "fail", problem.split(" Run:")[0], fix, ("start",))
 
 
@@ -1550,6 +1640,7 @@ TRANSIENT = frozenset({"gpu-free", "port", "gpu-kfd"})
 START_WAIT_SECONDS = 120.0
 START_WAIT_INTERVAL = 5.0
 CHECK_FILE = "last-start-check.json"
+NO_MODEL_FIX = "Choose a model: ./crucible setup --model ALIAS (./crucible models lists them), or run ./crucible serve ALIAS."
 
 
 def start_failures(host, s):
@@ -1558,15 +1649,19 @@ def start_failures(host, s):
     results = [r for r in checks if r.id not in ("venv", "engine", "pack")]
     fails = [r for r in results if r.status == "fail" and "start" in r.blocks and "build" not in r.blocks]
     fix = "Run ./crucible setup again: it repairs what is missing."
-    if not s.venv_python.exists():
-        fails.append(CheckResult("venv", "Python environment", "fail", f"the Python environment {s.venv} is missing", fix, ("start",)))
+    if s.entry is None:
+        fails.append(CheckResult("model", "Model", "fail", "no model is selected", NO_MODEL_FIX, ("start",)))
+        return fails
     if not any(r.id == "engine" and r.status == "pass" for r in checks):
-        fails.append(CheckResult("engine", "Engine is built", "fail", f"the engine file {s.engine} is missing",
-                                 engine_missing_fix(s), ("start",)))
-    state, detail = packs.verify(s.ckpt)
+        missing = f"the engine file {s.engine} is missing" if s.flashnext else f"the engine plugin {s.plugin} is missing"
+        fails.append(CheckResult("engine", "Engine is built", "fail", missing,
+                                 engine_missing_fix(s) if s.flashnext else plugin_fix(s), ("start",)))
+    state, detail = s.model_state()
     if state != "ok":
         what = "is missing" if state == "missing" else "is incomplete (" + detail + ")"
-        fails.append(CheckResult("pack", f"Pack {s.pack}", "fail", f"the pack folder {s.ckpt} {what}", fix, ("start",)))
+        name, folder = (f"Pack {s.pack}", f"the pack folder {s.ckpt}") if s.flashnext else \
+            (f"Model {s.model}", f"the model folder {s.ckpt or s.model_folder}")
+        fails.append(CheckResult("pack", name, "fail", f"{folder} {what}", fix, ("start",)))
     return fails
 
 

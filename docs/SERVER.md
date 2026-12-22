@@ -186,16 +186,18 @@ export CRUCIBLE_ALLOWED_HOSTS='127.0.0.1,localhost,[::1],myserver'
 ### API key
 
 Setup asks about other machines and the listen address. Its private LAN key question defaults to no.
-Use `./crucible setup --api-key` to turn the key on later.
+Use `./crucible api-key` to make the key file. It downloads nothing and does not start or stop a server.
+Then use `./crucible setup --api-key` to turn the key on for `./crucible start` and the service, or give the file to `serve` with `--api-key-file`.
 Use `./crucible setup --no-api-key` to turn it off on a private address. This keeps the file on disk.
-Add `--yes` for scripts. The installer forwards these flags too.
+Add `--yes` for scripts. The installer forwards these flags after `--setup`, `--model` or `--pack`.
 
-- `--api-key-file PATH` names a file that holds the key. `PATH` must be absolute. `./crucible setup --bind ADDRESS --api-key`
-  makes the file `~/.config/crucible/api-key`. The key is never in an argument, a variable, `config.json` or a log.
+- `--api-key-file PATH` names a file that holds the key. `PATH` must be absolute. `./crucible api-key` makes the file
+  `~/.config/crucible/api-key` (`$XDG_CONFIG_HOME/crucible/api-key` when that variable is set), and `--path PATH` names another file.
+  It prints the path and never the key. An existing valid file stays as it is. The key is never in an argument, a variable, `config.json` or a log.
 - The file must be a regular file (not a link) of the user that runs the server, with mode 0600 or stricter, at most
   1024 bytes, and one key of 32 to 256 characters from `A-Z a-z 0-9 . _ ~ + / = -`. Otherwise the server exits with code 78
   and names the file and the rule, never the content. The server reads the file once at start and keeps only a sha256 digest.
-  To change the key, replace the file and restart.
+  To change the key, run `./crucible api-key --force` and restart the server.
 - With a key, every route needs it except `GET /health`: send `Authorization: Bearer KEY` or `x-api-key: KEY`.
   If a request has both headers, both must be right. A repeated header gives 400. A missing or wrong key gives 401
   with the same text, the header `WWW-Authenticate: Bearer` and an error body that OpenAI and Anthropic clients both read

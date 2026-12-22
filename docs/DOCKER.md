@@ -146,7 +146,7 @@ docker run --rm --name crucible \
 Without Docker, run the server from the install folder with `build/crucible serve`.
 Pass the model folder and the server options to that command (add `--engine build/engine/crucible` only for a standalone source build).
 Set `CRUCIBLE_PLE_HOST=1` first to keep the n-gram table on the host.
-Or use the launcher: `./crucible setup --bind 0.0.0.0`.
+Or use the launcher: `./crucible api-key`, then `./crucible setup --bind 0.0.0.0 --api-key`.
 
 ### The key rule in the image
 

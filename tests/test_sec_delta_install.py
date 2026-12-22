@@ -139,9 +139,15 @@ class VenvPackageTest(unittest.TestCase):
         (w.shims / "sudo").write_text(sudo.replace("exit 0\n", f'case "$*" in *python3-venv*) : > "{flag}" ;; esac\nexit 0\n'))
         return w
 
+    def test_the_install_without_a_setup_needs_no_venv(self):
+        w = self.world()
+        r = w.install("--yes")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(w.calls("sudo"), [])
+
     def test_a_python3_that_cannot_make_a_venv_is_asked_once_on_debian(self):
         w = self.world()
-        r = w.install("--yes", answers="y\n")
+        r = w.install("--setup", "--yes", answers="y\n")
         out = r.stdout + r.stderr
         self.assertEqual(r.returncode, 0, out)
         self.assertEqual(out.count("(y/N)"), 1, out)
@@ -149,7 +155,7 @@ class VenvPackageTest(unittest.TestCase):
 
     def test_a_python3_that_can_make_a_venv_changes_nothing(self):
         w = self.world(venv_works=True)
-        r = w.install("--yes")
+        r = w.install("--setup", "--yes")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(w.calls("sudo"), [])
 
@@ -157,7 +163,7 @@ class VenvPackageTest(unittest.TestCase):
         w = self.world()
         w.make_release(needs=["libnuma.so.1"])
         w.ld_hide.write_text("libnuma.so.1")
-        r = w.install("--yes", answers="y\n", SHIM_INSTALL="libnuma.so.1")
+        r = w.install("--setup", "--yes", answers="y\n", SHIM_INSTALL="libnuma.so.1")
         out = r.stdout + r.stderr
         self.assertEqual(r.returncode, 0, out)
         self.assertEqual(out.count("(y/N)"), 1, out)

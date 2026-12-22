@@ -4,6 +4,7 @@
 //! trait (startup.rs): native.rs for the product (`crucible-server serve ...`), rpc_startup.rs for the parity tests
 //! (each collaborator is the patched Python name in the test process).
 pub mod api_key;
+pub mod api_key_file;
 pub mod argparse;
 pub mod catalog;
 pub mod defaults;

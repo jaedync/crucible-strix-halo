@@ -15,7 +15,7 @@ pub const EXIT_BAD_KEY_FILE: i32 = 78;
 pub const AUTH_TEXT: &str = "A valid API key is required. Send it as Authorization: Bearer <key> or x-api-key: <key>.";
 pub const DUPLICATE_TEXT: &str = "Send each of the Authorization and x-api-key headers at most once.";
 pub const KEY_RULE: &str = "It must hold one key of 32 to 256 characters (A-Z a-z 0-9 . _ ~ + / = -) and a new line. \
-Make a new one with: ./crucible setup --api-key";
+Make a new one with: ./crucible api-key --force (add --path PATH for another file)";
 /// CONTAINER_SWITCH
 pub const CONTAINER_SWITCH: &str = "CRUCIBLE_CONTAINER_OPEN_BIND";
 /// CONTAINER_MARKERS (the tests patch the Python tuple; the RPC startup reads it there)
@@ -177,8 +177,7 @@ pub fn bind_error(host: Ip, has_key: bool, open_bind: bool) -> Option<String> {
         return None;
     }
     Some(format!(
-        "Address {host} is not a private address. Set a key with --api-key-file (./crucible setup --bind {host} --api-key \
-         makes the file), or listen on a private address such as 192.168.1.2 or 127.0.0.1."
+        "Address {host} is not a private address. Set a key with --api-key-file (./crucible api-key makes the file), or listen on a private address such as 192.168.1.2 or 127.0.0.1."
     ))
 }
 

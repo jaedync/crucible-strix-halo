@@ -2,7 +2,9 @@
 # Crucible installer.
 #
 #   curl -fsSL https://raw.githubusercontent.com/jaedync/crucible-strix-halo/main/install.sh | bash
-#   curl -fsSL https://raw.githubusercontent.com/jaedync/crucible-strix-halo/main/install.sh | bash -s -- --yes --pack 4.05
+#   curl -fsSL https://raw.githubusercontent.com/jaedync/crucible-strix-halo/main/install.sh | bash -s -- --yes --model qwen4
+#
+# The default run installs the program files only. It downloads model files only with --model, --pack or --setup.
 #
 # What it does, in order:
 #   1. checks this system and the tools it needs (git, curl, python3, sha256sum)
@@ -12,7 +14,8 @@
 #   5. checks that the libraries of the engine exist on this machine. A missing package is shown as an exact command,
 #      and the installer asks once before it runs sudo
 #   6. clones the source at the pinned tag (a normal git checkout, so updates work)
-#   7. puts the server in build/ and the plugins in build/lib/ and hands over to ./crucible setup
+#   7. puts the server in build/ and the plugins in build/lib/, runs the read-only ./crucible doctor and shows the models
+#      that fit this machine. With --setup, --pack or --model it hands over to ./crucible setup instead
 # It never touches the boot loader, the kernel command line or any file outside the install folder, the install log and
 # the folders of a package install that you approve. The whole script is one { ... } group: bash reads it to the
 # closing brace before it runs a line, so a download that stops half way runs nothing.
@@ -71,14 +74,29 @@ SETUP_OPTIONS="
 --allow-rocm10 flag
 "
 # The disk size of each pack in GB (tools/crucible_cli/packs.py) and the smallest memory in KiB (tools/crucible_cli/doctor.py).
-PACK_DISK_GB_405=110
-PACK_DISK_GB_305=90
-PACK_DISK_GB_418=125
+# The models: alias, smallest machine in GB, disk space in GB, Flash-Next pack or "-". tests/test_install_sh.py keeps this
+# list equal to CATALOG in tools/crucible_cli/packs.py, so a wrong name or a machine that is too small stops the run early.
+MODEL_TABLE="
+qwen4 64 31 -
+qwen4-4.5 64 39 -
+qwen4-5.05 64 46 -
+flash-next 128 110 4.05
+flash-next-96g 96 90 3.05
+flash-next-4.18 128 125 4.18
+nemochonk 96 64 -
+inkling2 64 16 -
+inkling2-5.10 64 20 -
+glm5 128 109 -
+glm5-91g 128 98 -
+deepseek 128 328 -
+deepseek-1017 128 333 -
+"
 MEM_MIN_KB=125829120
 GTT_MIN_BYTES=130000000000
-# The 96 GB class (tools/crucible_cli/machine.py): from 88 GiB, the 3.05 pack with 2 sessions; the GTT limit within 3 GiB
+# The 96 GB class from 88 GiB and the 64 GB class from 56 GiB (tools/crucible_cli/machine.py): the GTT limit within 3 GiB
 # of MemTotal less 1 GiB.
 MEM_MID_KB=92274688
+MEM_LOW_KB=58720256
 # Above PLAIN_CTX the engine uses YaRN and setup refuses --state-dir (tools/crucible_cli/measured.py PLAIN_CTX and LAYOUTS,
 # tools/crucible_cli/settings.py STATE_DIR_YARN_REFUSAL; tests/test_install_sh.py pins them equal).
 PLAIN_CTX=262144
@@ -95,7 +113,8 @@ usage_text() {
 Crucible installer
 
 Usage:
-  install.sh [install] [options] [setup options]   install Crucible and run ./crucible setup
+  install.sh [install] [options]                   install Crucible, check this machine and list the models that fit it
+  install.sh [install] --model ALIAS [options]     the same, then download that model and set it up
   install.sh status                                show what is installed
   install.sh update [options]                      update to the newest release
   install.sh uninstall [--yes] [--remove-models]   remove Crucible (asks once)
@@ -104,16 +123,20 @@ Usage:
 Options:
   --dir DIR         install folder (default $HOME/crucible)
   --tag vX.Y.Z      install this release (alias: --version); overrides CRUCIBLE_TAG
+  --model ALIAS     download this model and set it up (for example qwen4 or nemochonk; ./crucible models lists them)
+  --setup           choose a model from a list: after the install, run ./crucible setup
   --source-build    verify the archive but skip binary installation; ./crucible setup builds it from source with the ROCm 10.2+ compiler
   --dry-run         show the plan and run the read-only machine checks; change nothing (exit 6: this machine cannot run Crucible)
   --yes, -y         no questions in ./crucible setup (the sudo question is never answered for you)
   --remove-models   with uninstall: also remove the model pack and the state folder
   -h, --help        show this text
-Every other option goes to ./crucible setup (for example --pack 4.05 or --state-dir DIR). The installer checks these options
-before any download: use the full names (./crucible setup --help lists them).
+Without --model, --setup or --pack, the installer downloads no model file.
+Every other option goes to ./crucible setup, so it needs --setup, --model or --pack (for example --pack 4.05 --state-dir DIR;
+--pack 3.05, 4.05 and 4.18 are the Flash-Next models). The installer checks these options before any download: use the full
+names (./crucible setup --help lists them).
 
 Steps: check the system, download SHA256SUMS and the release archive, check every sha256, check the libraries,
-get the source at the pinned tag, put the engine in place and run setup. Nothing runs before the sha256 check passes.
+get the source at the pinned tag, put the engine in place, and run ./crucible doctor (or setup). Nothing runs before the sha256 check passes.
 The installer asks once before it runs sudo, and shows the exact command first. It never changes the boot settings.
 The log is $XDG_STATE_HOME/crucible/install.log (default ~/.local/state/crucible/install.log).
 Exit codes: 0 done, 2 bad use or bad folder, 3 a package is needed (run the shown command, then run this again),
@@ -211,6 +234,8 @@ parse_args() {
   SOURCE_BUILD=0
   YES=0
   REMOVE_MODELS=0
+  RUN_SETUP=0
+  MODEL_ARG=""
   PASS=()
   local seen_cmd=0
   while [ $# -gt 0 ]; do
@@ -238,6 +263,16 @@ parse_args() {
         TAG_ARG=${1#*=}
         [ -n "$TAG_ARG" ] || die 2 "The release name must not be empty."
         ;;
+      --model)
+        case "${2:-}" in "" | -*) die 2 "--model needs a model name, such as qwen4. Nothing was downloaded." ;; esac
+        MODEL_ARG=$2
+        shift
+        ;;
+      --model=*)
+        MODEL_ARG=${1#*=}
+        [ -n "$MODEL_ARG" ] || die 2 "--model needs a model name, such as qwen4. Nothing was downloaded."
+        ;;
+      --setup) RUN_SETUP=1 ;;
       --dry-run) DRY_RUN=1 ;;
       --source-build) SOURCE_BUILD=1 ;;
       --remove-models) REMOVE_MODELS=1 ;;
@@ -566,6 +601,78 @@ setup_flag() {
   return 1
 }
 
+# ---- the model of this run ----------------------------------------------------------------------------------------
+
+# model_field ALIAS N: field N of the line of ALIAS in MODEL_TABLE (empty when it is not there).
+model_field() {
+  awk -v a="$1" -v n="$2" '$1 == a { print $n; exit }' <<<"$MODEL_TABLE"
+}
+
+# setup_has_model: 0 when the setup that this run installs has --model. A clone at another commit has its own setup.
+setup_has_model() {
+  if [ "$own_source" = 1 ]; then
+    grep -q '"--model"' "$DIR/tools/crucible_cli/cli.py" 2>/dev/null
+  else
+    [ -n "$(setup_opt_kind --model)" ]
+  fi
+}
+
+# plan_model: sets NEXT (ready: no model file; setup: run ./crucible setup; pull: ./crucible pull, for a release whose setup
+# has no --model) and MODEL (the alias, or empty), and puts the model words in PASS. Stops (exit 2) on a wrong combination.
+plan_model() {
+  local pack a other=""
+  NEXT=ready
+  MODEL=""
+  pack=$(setup_arg --pack)
+  [ -n "$pack" ] && MODEL=$(awk -v p="$pack" '$4 == p { print $1; exit }' <<<"$MODEL_TABLE")
+  if [ -n "$MODEL_ARG" ]; then
+    a=$(printf '%s' "$MODEL_ARG" | tr '[:upper:]' '[:lower:]')
+    [ -n "$(model_field "$a" 1)" ] || die 2 "'$MODEL_ARG' is not a model name. Use one of: $(awk 'NF { printf "%s%s", s, $1; s = ", " }' <<<"$MODEL_TABLE"). Nothing was downloaded."
+    if [ -n "$pack" ] && [ "$MODEL" != "$a" ]; then
+      die 2 "--pack $pack is the model $MODEL, not $a. Use --model only. Nothing was downloaded."
+    fi
+    MODEL=$a
+  fi
+  for a in "${PASS[@]}"; do
+    case "$a" in
+      --yes) ;;
+      *)
+        other=${a%%=*}
+        break
+        ;;
+    esac
+  done
+  if [ -n "$pack" ] || [ "$RUN_SETUP" = 1 ]; then
+    NEXT=setup
+  fi
+  if [ -n "$MODEL_ARG" ]; then
+    NEXT=setup
+    pack=${pack:-$(model_field "$MODEL" 4)}
+    if setup_has_model; then
+      [ -n "$(setup_arg --pack)" ] || PASS+=("--model" "$MODEL")
+    elif [ "$pack" != - ]; then
+      [ -n "$(setup_arg --pack)" ] || PASS+=("--pack" "$pack")
+    else
+      NEXT=pull
+      [ "$RUN_SETUP" = 0 ] || die 2 "The setup of release $TAG has no --model. Use --model $MODEL without --setup. Nothing was downloaded."
+      [ -z "$other" ] || die 2 "$other is an option of ./crucible setup, and the setup of release $TAG does not run $MODEL. Use --model $MODEL without it. Nothing was downloaded."
+    fi
+  elif [ "$NEXT" = ready ] && [ -n "$other" ]; then
+    die 2 "$other is an option of ./crucible setup. Add --setup, or name a model with --model. Nothing was downloaded."
+  fi
+}
+
+# hub_dir: the Hugging Face cache, where ./crucible pull and ./crucible serve put model files.
+hub_dir() {
+  if [ -n "${HF_HUB_CACHE:-}" ]; then
+    printf '%s' "$HF_HUB_CACHE"
+  elif [ -n "${HF_HOME:-}" ]; then
+    printf '%s' "$HF_HOME/hub"
+  else
+    printf '%s' "$HOME/.cache/huggingface/hub"
+  fi
+}
+
 # ---- the read-only machine checks ---------------------------------------------------------------------------------
 
 # free_kib PATH: free KiB on the file system of PATH (the nearest folder that exists).
@@ -595,6 +702,15 @@ check_line() {
   say "  $(printf '%-4s' "$1")  $2"
 }
 
+# model_hint: what to use when the model needs a larger machine.
+model_hint() {
+  if [ "$MEM_CLASS" = 96 ] && [ -n "$(setup_arg --pack)" ]; then
+    printf ' Use --pack 3.05.'
+  else
+    printf ' Use another model, for example --model qwen4.'
+  fi
+}
+
 # machine_check: the read-only checks (no download, no root, no change). Sets CANNOT (the reasons that this machine cannot
 # run Crucible) and FIXES (the problems that have a fix). The kernel line, the runtime and a full disk have a fix.
 # The UMA frame buffer advice of the 96 GB memory line (machine.uma_advice in tools/crucible_cli/machine.py): only when
@@ -613,7 +729,7 @@ uma_advice() {
 machine_check() {
   CANNOT=()
   FIXES=()
-  local names mem gtt f best=0 pack need models free state gib
+  local names mem gtt f best=0 need models free state gib
   say "Machine checks (read only):"
   names=$(gpu_names)
   case " $names " in
@@ -628,24 +744,28 @@ machine_check() {
       ;;
   esac
   mem=$(awk '$1 == "MemTotal:" { print $2; exit }' "$PROC_DIR/meminfo" 2>/dev/null)
-  local mid=0 gtt_min=$GTT_MIN_BYTES
-  pack=$(setup_arg --pack)
-  if [ -n "$mem" ] && [ "$mem" -ge "$MEM_MIN_KB" ]; then
-    check_line PASS "memory: $((mem / 1048576)) GiB"
-  elif [ -n "$mem" ] && [ "$mem" -ge "$MEM_MID_KB" ]; then
-    mid=1
-    gtt_min=$(( (mem / 1048576 - 4) * 1073741824 ))
-    if [ "$pack" = 4.05 ] || [ "$pack" = 4.18 ]; then
-      check_line FAIL "memory: $((mem / 1048576)) GiB; the $pack pack needs a 128 GB machine. Use --pack 3.05"
-      CANNOT+=("the $pack pack does not fit $((mem / 1048576)) GiB")
+  local gtt_min=$GTT_MIN_BYTES need_gb line
+  MEM_CLASS=0
+  if [ -n "$mem" ] && [ "$mem" -ge "$MEM_LOW_KB" ]; then
+    MEM_CLASS=64
+    [ "$mem" -ge "$MEM_MID_KB" ] && MEM_CLASS=96
+    [ "$mem" -ge "$MEM_MIN_KB" ] && MEM_CLASS=128
+    [ "$MEM_CLASS" = 128 ] || gtt_min=$(((mem / 1048576 - 4) * 1073741824))
+    need_gb=$(model_field "$MODEL" 2)
+    line="memory: $((mem / 1048576)) GiB (a $MEM_CLASS GB machine)"
+    if [ "${need_gb:-0}" -gt "$MEM_CLASS" ]; then
+      check_line FAIL "$line; $MODEL needs a $need_gb GB machine.$(model_hint)$(uma_advice)"
+      CANNOT+=("$MODEL does not fit $((mem / 1048576)) GiB")
+    elif [ "$MEM_CLASS" = 128 ]; then
+      check_line PASS "$line"
     else
-      check_line PASS "memory: $((mem / 1048576)) GiB (a 96 GB machine: the 3.05 pack with 2 sessions of 262,144 tokens; if the free memory at start is less than this class expects, the engine starts a smaller conversation cache or fewer sessions, and as the last step a shorter --ctx).$(uma_advice)"
+      check_line PASS "$line.$(uma_advice)"
     fi
   else
     local memtext=unknown
     [ -n "$mem" ] && memtext="$((mem / 1048576)) GiB"
-    check_line FAIL "memory: $memtext; Crucible needs a 96 GB or 128 GB machine (88 GiB or more)"
-    CANNOT+=("the memory is $memtext, not 88 GiB or more")
+    check_line FAIL "memory: $memtext; Crucible needs a 64 GB, 96 GB or 128 GB machine (56 GiB or more)"
+    CANNOT+=("the memory is $memtext, not 56 GiB or more")
   fi
   for f in "$SYS_DIR"/class/drm/card*/device/mem_info_gtt_total; do
     [ -r "$f" ] || continue
@@ -656,7 +776,7 @@ machine_check() {
     check_line PASS "GPU memory limit: $((best / 1000000000)) GB"
   elif [ "$best" -gt 0 ]; then
     local gtt_need="about 133 GB"
-    [ "$mid" = 1 ] && gtt_need="$(( (mem / 1048576 - 1) * 1024 )) MiB on this 96 GB machine"
+    [ "$MEM_CLASS" = 128 ] || [ "$MEM_CLASS" = 0 ] || gtt_need="$(((mem / 1048576 - 1) * 1024)) MiB on this $MEM_CLASS GB machine"
     check_line FAIL "GPU memory limit: $((best / 1000000000)) GB; it needs $gtt_need. Fix: two kernel parameters (./crucible setup shows the exact change, and applies it only after you type yes)"
     FIXES+=("the kernel parameters")
   else
@@ -668,26 +788,29 @@ machine_check() {
     check_line FAIL "HIP runtime: none under $ROCM_DIR. Fix: install the current ROCm (10.2 tested), or let ./crucible setup download a private runtime (--private-runtime yes)"
     FIXES+=("the HIP runtime")
   fi
-  if [ -z "$pack" ]; then
-    pack=4.05
-    [ "$mid" = 1 ] && pack=3.05
+  if [ -n "$MODEL" ]; then
+    need=$(model_field "$MODEL" 3)
+    models=$(setup_arg --models-dir)
+    if [ -z "$models" ]; then
+      models=$(hub_dir)
+      # The setup of a release without --model puts a Flash-Next pack in the install folder.
+      if [ "$NEXT" = setup ] && ! setup_has_model; then models=$DIR/models; fi
+    fi
+    case "$models" in \~/*) models=$HOME/${models#\~/} ;; esac
+    free=$(free_kib "$models")
+    if [ -z "$free" ]; then
+      check_line WARN "disk for the model: the free space of $models is not known"
+    elif [ "$((free * 1024 / 1000000000))" -ge "$need" ]; then
+      check_line PASS "disk for the model: $((free * 1024 / 1000000000)) GB free for $MODEL (about $need GB)"
+    else
+      check_line FAIL "disk for the model: $((free * 1024 / 1000000000)) GB free in $models; $MODEL needs about $need GB. Fix: free the space, or choose another folder (--pack with --models-dir DIR, or HF_HUB_CACHE=DIR)"
+      FIXES+=("the disk space for the model")
+    fi
   fi
-  need=$PACK_DISK_GB_405
-  [ "$pack" = 3.05 ] && need=$PACK_DISK_GB_305
-  [ "$pack" = 4.18 ] && need=$PACK_DISK_GB_418
-  models=$(setup_arg --models-dir)
-  [ -n "$models" ] || models=$DIR/models
-  case "$models" in \~/*) models=$HOME/${models#\~/} ;; esac
-  free=$(free_kib "$models")
-  if [ -z "$free" ]; then
-    check_line WARN "disk for the pack: the free space of $models is not known"
-  elif [ "$((free * 1024 / 1000000000))" -ge "$need" ]; then
-    check_line PASS "disk for the pack: $((free * 1024 / 1000000000)) GB free for the $pack pack (about $need GB)"
-  else
-    check_line FAIL "disk for the pack: $((free * 1024 / 1000000000)) GB free in $models; the $pack pack needs about $need GB. Fix: free the space, or use --models-dir DIR"
-    FIXES+=("the disk space for the pack")
-  fi
-  if setup_flag --no-state-dir; then
+  # Only a Flash-Next model has a state folder by default.
+  if [ "$NEXT" != setup ] || { [ -z "$(setup_arg --state-dir)" ] && [ "$(model_field "${MODEL:-none}" 4 | tr -d -)" = "" ]; }; then
+    :
+  elif setup_flag --no-state-dir; then
     check_line SKIP "disk for the conversation cache: in memory only (--no-state-dir)"
   else
     state=$(setup_arg --state-dir)
@@ -1216,6 +1339,7 @@ check_target() {
 # version. ROCm 10.2 or later is current; any older or unknown version is named with the ROCm 10.2+ requirement and private-runtime hint.
 # The version comes from $ROCM_DIR/.info/version, else from the file name of libamdhip64 (7.17.26434 is 10.2, 7.16.26385 is 10.1, 7.2.53211 is 7.2.4).
 hip_runtime_note() {
+  HIP_CURRENT=0
   local ver="" f name major minor rest
   if [ -r "$ROCM_DIR/.info/version" ]; then
     ver=$(head -n 1 "$ROCM_DIR/.info/version" 2>/dev/null | tr -d '[:space:]')
@@ -1250,6 +1374,7 @@ hip_runtime_note() {
     '' | *[!0-9]*) minor=0 ;;
   esac
   if [ "$major" -gt 10 ] || { [ "$major" -eq 10 ] && [ "$minor" -ge 2 ]; }; then
+    HIP_CURRENT=1
     say "  HIP runtime: ROCm $ver (current)."
   else
     say "  HIP runtime: ROCm $ver. Requires ROCm 10.2+ (run ./crucible setup --private-runtime yes or upgrade to ROCm 10.2+)."
@@ -1397,7 +1522,64 @@ hand_over() {
   exec "${cmd[@]}" setup "${PASS[@]}"
 }
 
-# ---- commands --------------------------------------------------------------------------------------------------------
+# pull_model: the download of a model that the setup of this release does not know. ./crucible pull needs no setup.
+pull_model() {
+  step 7 "Download $MODEL with ./crucible pull"
+  "${CRU[@]}" pull "$MODEL" </dev/null || die 4 "The download of $MODEL stopped. To continue it, run: ./crucible pull $MODEL"
+  say ""
+  say "Crucible $TAG is installed in $DIR. Start the server with:"
+  say "  ./crucible serve $MODEL"
+}
+
+# next_commands: the end of an install without a model.
+next_commands() {
+  say ""
+  say "Crucible is installed in $DIR. No model was downloaded. Next, run one of these commands:"
+  if [ -f build/crucible ]; then
+    [ -n "${HIP_CURRENT:-}" ] || hip_runtime_note >/dev/null
+    if [ "$HIP_CURRENT" = 0 ]; then
+      say "  ./crucible setup --private-runtime yes   run this first: it downloads a private ROCm 10.2 runtime, then lets you choose a model"
+    fi
+    [ "$MEM_CLASS" -ge 96 ] && say "  ./crucible serve nemochonk   download NemoChonk Nano ($(model_field nemochonk 3) GB) one time, then serve it"
+    say "  ./crucible serve qwen4       download Qwen4-35B ($(model_field qwen4 3) GB) one time, then serve it"
+  else
+    say "  make engine crucible         build the server from this source (./crucible setup does it too)"
+  fi
+  say "  ./crucible setup             choose a model from a list, save the settings, and install the service if you want it"
+  [ -f tools/crucible_cli/api_key_cmd.py ] && say "  ./crucible api-key           make the API key file for a server that other machines use"
+  say "  ./crucible models            show this list of models again"
+  say "Install log: ${LOG:-none}"
+}
+
+# finish: the last step. The install stays good when the doctor finds a problem: it prints the fix, and nothing started yet.
+finish() {
+  [ "$NEXT" != setup ] || hand_over
+  local py
+  cd "$DIR" || die 4 "Cannot enter $DIR."
+  py=$(pick_python)
+  CRU=(./crucible)
+  [ -n "$py" ] && CRU=("$py" ./crucible)
+  if [ "$NEXT" = pull ]; then
+    pull_model
+    exit 0
+  fi
+  step 7 "Check this machine with ./crucible doctor (read only)"
+  "${CRU[@]}" doctor --no-disk-check --no-state-dir </dev/null ||
+    say "The doctor found a problem. Apply the fix of each FAIL line before you start a model."
+  say ""
+  say "Models and their fit on this machine:"
+  "${CRU[@]}" models </dev/null || warn "./crucible models failed. Run it again to see the list."
+  next_commands
+  exit 0
+}
+
+# needs_venv: 0 when the setup of this run makes a Python environment. A setup with --model makes one only for the two
+# optional Flash-Next modes.
+needs_venv() {
+  [ "$NEXT" = setup ] || return 1
+  setup_has_model || return 0
+  [ "$(setup_arg --ngram16)" = yes ] || [ "$(setup_arg --abliterated)" = yes ]
+}
 
 cmd_install() {
   check_platform
@@ -1414,6 +1596,10 @@ cmd_install() {
     other) [ "$own_source" = 1 ] || die 2 "$DIR is a Crucible checkout at another release than $TAG. To move it to the newest release, run: $DIR/install.sh update" ;;
   esac
   check_setup_args
+  plan_model
+  if [ "$NEXT" = pull ] && { [ "$own_source" = 1 ] || [ "$SOURCE_BUILD" = 1 ]; }; then
+    die 2 "--model $MODEL needs the release files. Run this again without --source-build. Nothing was downloaded."
+  fi
   if [ "$DRY_RUN" = 1 ]; then
     say "Plan (nothing is changed):"
     say "  release:        $TAG"
@@ -1426,10 +1612,17 @@ cmd_install() {
       say "  source:         $REPO_URL at tag $TAG"
     fi
     say "  engine:         $([ "$SOURCE_BUILD" = 1 ] || [ "$own_source" = 1 ] && echo 'built from source by ./crucible setup' || echo 'release engine, checked by sha256')"
-    say "  then:           ./crucible setup ${PASS[*]:-}"
+    case "$NEXT" in
+      setup) say "  then:           ./crucible setup ${PASS[*]:-}" ;;
+      pull) say "  then:           ./crucible pull $MODEL ($(model_field "$MODEL" 3) GB)" ;;
+      *) say "  then:           ./crucible doctor and ./crucible models; no model is downloaded" ;;
+    esac
     say ""
     machine_check
     [ ${#CANNOT[@]} -eq 0 ] || return 6
+    if [ "$NEXT" = ready ]; then
+      say "After the install, start a model with: $([ "$MEM_CLASS" -ge 96 ] && printf '%s' './crucible serve nemochonk or ')./crucible serve qwen4"
+    fi
     return 0
   fi
   start_log
@@ -1437,23 +1630,23 @@ cmd_install() {
   step 1 "Check this system"
   machine_check
   [ ${#CANNOT[@]} -eq 0 ] || die 6 "Nothing was downloaded or changed."
-  check_tools venv
+  check_tools "$(needs_venv && echo venv)"
   python_note
   say "  Linux x86-64, install folder $DIR"
   if [ "$own_source" = 1 ]; then
     for n in 2 3 4 5 6; do step "$n" "Skipped: this clone is at $ref, not at release $TAG"; done
-    say "  Setup builds the engine from this source (no download of an engine). Nothing is cloned."
+    say "  The engine comes from a build of this source (no download of an engine). Nothing is cloned."
     settle_packages
-    hand_over
+    finish
   fi
   if [ "$state" = same ] && [ "$SOURCE_BUILD" = 0 ] && engine_record_ok; then
-    say "Crucible $TAG is already installed in $DIR (engine checked). Going on with setup."
+    say "Crucible $TAG is already installed in $DIR (engine checked)."
     settle_packages
-    hand_over
+    finish
   fi
   if [ "$SOURCE_BUILD" = 1 ]; then
     get_pin
-    step 5 "Skipped (--source-build): setup builds the engine from source"
+    step 5 "Skipped (--source-build): ./crucible setup builds the engine from source"
     USE_ENGINE=0
   else
     get_engine
@@ -1472,7 +1665,7 @@ cmd_install() {
   elif [ "$SOURCE_BUILD" = 0 ]; then
     say "  Setup will build the engine from source with the ROCm 10.2+ compiler, because the release engine cannot run here."
   fi
-  hand_over
+  finish
 }
 
 # engine: the release engine for the tag that is checked out in DIR (used by tools/release_make.sh)
@@ -1514,7 +1707,7 @@ cmd_status() {
     setup=$(python3 -I -c 'import json,sys
 d = json.load(open(sys.argv[1])).get("steps", {})
 n = sum(1 for v in d.values() if v.get("status") == "done")
-print("%d of 7 steps done" % n + "".join("; %s: %s" % (k, v.get("status")) for k, v in d.items() if v.get("status") != "done"))' "$DIR/.crucible/setup-state.json" 2>/dev/null) || setup=""
+print("%d of %d steps done" % (n, len(d)) + "".join("; %s: %s" % (k, v.get("status")) for k, v in d.items() if v.get("status") != "done"))' "$DIR/.crucible/setup-state.json" 2>/dev/null) || setup=""
     [ -n "$setup" ] && say "  Setup:    $setup"
   else
     say "  Setup:    not run yet (run: $DIR/crucible setup)"
