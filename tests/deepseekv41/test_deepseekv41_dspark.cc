@@ -297,7 +297,9 @@ static void RunConfidenceLimitCase(const std::string& ckpt_dir) {
   req.default_stop = false;
   req.spec = 5;
   auto run = [&](float limit, bool batch, int64_t& proposed) {
-    crucible::ffi::deepseekv41::DeepseekV41HostSession session(cfg, model, dspark, 64, {}, 8);
+    crucible::ffi::SessionConfig sc;
+    sc.slots = batch ? 2 : 1;
+    crucible::ffi::deepseekv41::DeepseekV41HostSession session(cfg, model, dspark, 64, sc, 8);
     session.SetDraftConfidenceForTest(limit);
     session.Open(1, req);
     // One request takes the single-request path, so the batch case needs a second one.

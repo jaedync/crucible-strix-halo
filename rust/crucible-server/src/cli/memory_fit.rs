@@ -457,6 +457,7 @@ pub fn deepseekv41_live_workspace_bytes(
 ) -> u64 {
     const IDX_SCORE_BUDGET_BYTES: u64 = 32u64 << 20;
     const MOE_BUCKET_BYTES: u64 = 12; // struct Dsv41MoeWmmaBucket { int expert_id, start, count; }
+    const MOE_GROUP_SLOTS: u64 = 384; // kDsv41GroupSlots in prefill_policy.h
     const ATTN_STRIP_MAX_ROWS: u64 = 2048;
     const DSPARK_TAP_CAP_ROWS: u64 = 256;
     const EXACT_MOE_CAP_ROWS: u64 = 256;
@@ -633,7 +634,7 @@ pub fn deepseekv41_live_workspace_bytes(
         exact_slots.saturating_mul(i_dim).saturating_mul(4),
         moe_exp_out_bytes,
         moe_slots.saturating_mul(4),
-        moe_slots.max(4 * moe_slots.min(64)).saturating_mul(MOE_BUCKET_BYTES),
+        moe_slots.max(4 * moe_slots.min(MOE_GROUP_SLOTS)).saturating_mul(MOE_BUCKET_BYTES),
         t.saturating_mul(si).saturating_mul(4),
         t.saturating_mul(si).saturating_mul(4),
         t.saturating_mul(si).saturating_mul(4),

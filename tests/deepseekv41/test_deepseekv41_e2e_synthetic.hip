@@ -113,6 +113,7 @@ int main(int argc, char** argv) {
   }
   opt.include_dspark = true;
   opt.include_engram = true;
+  opt.keep_all_drafts = true;
   test_util::BuildSyntheticCheckpoint(base, opt);
   // Write a matching 256-token ByteLevel tokenizer.json so live GPU xgrammar constraint E2E runs cleanly.
   {
@@ -331,7 +332,8 @@ int main(int argc, char** argv) {
                 l.find("\"spec_steps\":") != std::string::npos &&
                 l.find("\"prefill_seconds\":") != std::string::npos &&
                 l.find("\"decode_seconds\":") != std::string::npos) {
-              has_draft = true;
+              int proposed = 0;
+              has_draft = ExtractIntField(l, "draft_proposed", proposed) && proposed > 0;
             }
           } else if (l.find("\"event\":\"error\"") != std::string::npos) {
             std::fprintf(stderr, "FAIL unexpected error event: %s\n", l.c_str());

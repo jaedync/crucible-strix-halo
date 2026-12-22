@@ -2978,8 +2978,14 @@ Dsv41MoeGroupSmallRowsKernel(const int* __restrict__ ids, int total_slots, Dsv41
   __shared__ Dsv41MoeSmallBucket local[kDsv41GroupSlots];
   __shared__ int n_unique;
   const int lane = threadIdx.x, cap = min(max_rows, 8);
-  if (total_slots > kDsv41GroupSlots) return;  // The caller selects this kernel only up to this count.
-  for (int s = lane; s < total_slots; s += 32) route[s] = static_cast<short>(ids[s]);
+  if (total_slots > kDsv41GroupSlots) {  // The caller selects this kernel only up to this count.
+    if (lane == 0) *d_n_unique = 0;
+    return;
+  }
+  for (int s = lane; s < total_slots; s += 32) {
+    const int e = ids[s];
+    route[s] = static_cast<short>(e >= 0 && e < kDsv41GroupExperts ? e : -1);
+  }
   for (int e = lane; e < kDsv41GroupExperts; e += 32) last[e] = -1;
   __syncthreads();
   if (lane == 0) {
