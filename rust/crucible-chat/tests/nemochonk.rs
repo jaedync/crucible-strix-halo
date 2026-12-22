@@ -90,8 +90,8 @@ fn the_stream_distinguishes_control_ids_from_literal_text_and_validates_every_ca
         (2, ""),
     ] {
         let delta = parser.feed(id, token);
-        thought.push_str(delta.reasoning);
-        answer.push_str(delta.content);
+        thought.push_str(&delta.reasoning);
+        answer.push_str(&delta.content);
     }
     assert_eq!(thought, " x ");
     assert_eq!(answer, "[TOOL_CALLS]");
@@ -103,7 +103,7 @@ fn the_stream_distinguishes_control_ids_from_literal_text_and_validates_every_ca
     }
     assert_eq!(calls[0].get("function").unwrap().get("name").unwrap().as_str(), Some("run"));
     assert_eq!(calls[1].get("function").unwrap().get("arguments").unwrap().as_str(), Some(r#"{"s":"[ARGS]"}"#));
-    for raw in ["", "{", "[]", "{\"x\":1,\"x\":2}", "{}x", "{\"x\":1e999}"] {
+    for raw in ["{", "[]", "{\"x\":1,\"x\":2}", "{}x", "{\"x\":1e999}"] {
         let mut p = Parser::default();
         p.feed(9, "[TOOL_CALLS]");
         p.feed(1000, "run");
@@ -133,8 +133,8 @@ fn parser_without_tools_treats_tool_controls_as_content_fallback() {
         (2, ""),
     ] {
         let delta = parser.feed(id, raw);
-        thought.push_str(delta.reasoning);
-        answer.push_str(delta.content);
+        thought.push_str(&delta.reasoning);
+        answer.push_str(&delta.content);
     }
     assert_eq!(thought, "plan");
     assert_eq!(answer, "hi \u{FFFD}bash{\"cmd\":\"ls\"}incomplete");
@@ -154,12 +154,122 @@ fn parser_without_tools_treats_tool_controls_as_content_fallback() {
         (2, ""),
     ] {
         let delta = mid_think.feed(id, raw);
-        r.push_str(delta.reasoning);
-        c.push_str(delta.content);
+        r.push_str(&delta.reasoning);
+        c.push_str(&delta.content);
     }
     assert_eq!(r, "thinking still\u{FFFD}");
     assert_eq!(c, r#"{"action":"read"}"#);
     assert!(mid_think.finish().unwrap().is_empty());
+}
+
+/// Feed (id, text) pairs: the reasoning, the content, and the calls as "name args" or the reason code.
+fn parse(tokens: &[(u32, &str)]) -> (String, String, Result<Vec<String>, &'static str>) {
+    let mut parser = Parser::default();
+    let (mut thought, mut answer) = (String::new(), String::new());
+    for (id, raw) in tokens {
+        let delta = parser.feed(*id, raw);
+        thought.push_str(&delta.reasoning);
+        answer.push_str(&delta.content);
+    }
+    let calls = parser.finish().map(|calls| {
+        let text = |f: &Value, key: &str| f.get(key).and_then(Value::as_str).unwrap().to_string();
+        calls
+            .iter()
+            .map(|c| c.get("function").unwrap())
+            .map(|f| format!("{} {}", text(f, "name"), text(f, "arguments")))
+            .collect()
+    });
+    (thought, answer, calls)
+}
+
+const CALL: (u32, &str) = (9, "[TOOL_CALLS]");
+const ARGS: (u32, &str) = (32, "[ARGS]");
+const OPEN: (u32, &str) = (34, "[THINK]");
+const CLOSE: (u32, &str) = (35, "[/THINK]");
+const END: (u32, &str) = (2, "");
+
+#[test]
+fn a_call_without_arguments_gets_an_empty_object() {
+    let one = [(1000, "ping")];
+    for tail in [&[][..], &[ARGS], &[ARGS, (1001, " \n")], &[(1001, " ")]] {
+        let tokens = [&[CALL], &one[..], tail, &[END]].concat();
+        assert_eq!(parse(&tokens).2.unwrap(), ["ping {}"], "{tail:?}");
+    }
+    let chain = [CALL, (1000, "ping"), CALL, (1001, "pong"), ARGS, (1002, r#"{"x":1}"#), END];
+    assert_eq!(parse(&chain).2.unwrap(), ["ping {}", r#"pong {"x":1}"#]);
+    assert_eq!(parse(&[CALL, END]).2.unwrap_err(), "incomplete_call");
+    assert_eq!(parse(&[CALL, ARGS, (1000, "{}"), END]).2.unwrap_err(), "invalid_name");
+}
+
+#[test]
+fn a_tool_marker_in_the_reasoning_is_a_call_only_if_the_reasoning_never_closes() {
+    let real = [OPEN, (1000, "a"), CALL, (1001, "run"), ARGS, (1002, "{}"), END];
+    assert_eq!(parse(&real), ("a".into(), String::new(), Ok(vec!["run {}".into()])));
+    // A valid rehearsal, a cut one, and prose after the marker.
+    for body in
+        [&[(1001, "run"), ARGS, (1002, "{}")][..], &[(1001, "run"), ARGS, (1002, "{")], &[(1001, "is a marker")]]
+    {
+        let held: String = body.iter().map(|(_, s)| *s).collect();
+        let tokens = [&[OPEN, (1000, "a"), ARGS, CALL], body, &[CLOSE, (1003, "b"), END]].concat();
+        assert_eq!(parse(&tokens), (format!("a[TOOL_CALLS]{held}"), "b".into(), Ok(vec![])));
+        let tokens = [&[OPEN, CALL], body, &[CLOSE, CALL, (1003, "go"), END]].concat();
+        assert_eq!(parse(&tokens).2.unwrap(), ["go {}"]);
+    }
+    // [/THINK] is a fault inside a call that started in the answer.
+    assert_eq!(parse(&[CALL, (1000, "run"), CLOSE, END]).2.unwrap_err(), "invalid_control");
+}
+
+#[test]
+fn stray_controls_keep_the_channel_and_the_cut_scalar() {
+    for id in [1, 3, 4, 5, 8, 10, 32, 36, 500, 999] {
+        let raw = "\u{FFFD}<x>";
+        let raw = if id >= 500 { raw } else { "\u{FFFD}" };
+        let tokens = [OPEN, (1000, "a"), (id, raw), (1001, "b"), CLOSE, (1002, "c"), (id, raw), (1003, "d"), END];
+        assert_eq!(parse(&tokens), ("a\u{FFFD}b".into(), "c\u{FFFD}d".into(), Ok(vec![])), "{id}");
+    }
+}
+
+#[test]
+fn the_array_form_gives_calls_and_fixed_reason_codes() {
+    for (raw, expected) in [
+        (r#"[{"name":"foo","arguments":{"a":1}}]"#, Ok(vec![r#"foo {"a":1}"#.to_string()])),
+        (r#" [{"name":"a","arguments":{}},{"id":"123456789","name":"b"}]"#, Ok(vec!["a {}".into(), "b {}".into()])),
+        ("[]", Err("incomplete_call")),
+        (r#"[{"name":"foo","arguments":{"a":1}"#, Err("incomplete_call")),
+        (r#"[{"name":"foo"}] x"#, Err("invalid_json")),
+        (r#"[{"name":"foo","args":{}}]"#, Err("invalid_json")),
+        (r#"[1]"#, Err("invalid_json")),
+        (r#"[{"name":"a b"}]"#, Err("invalid_name")),
+        (r#"[{"name":"foo","arguments":[1]}]"#, Err("non_object_args")),
+    ] {
+        assert_eq!(parse(&[CALL, (1000, raw), END]).2, expected, "{raw}");
+    }
+    let many = format!("[{}]", vec![r#"{"name":"f"}"#; 129].join(","));
+    assert_eq!(parse(&[CALL, (1000, &many), END]).2, Err("too_many_calls"));
+}
+
+#[test]
+fn a_failed_group_keeps_its_reason_and_its_text() {
+    for (raw, code) in [
+        ("{", "incomplete_call"),
+        ("[]", "non_object_args"),
+        ("{\"x\":1,\"x\":2}", "invalid_json"),
+        ("{}x", "invalid_json"),
+        ("{\"x\":1e999}", "invalid_json"),
+    ] {
+        let mut p = Parser::default();
+        for (id, text) in [CALL, (1000, "ok"), CALL, (1001, "run"), ARGS, (1002, raw), (2, "\u{FFFD}")] {
+            assert!(p.feed(id, text).content.is_empty());
+        }
+        let cut = if raw == "{" { "invalid_json" } else { code };
+        assert_eq!(p.finish().unwrap_err(), if raw == "[]" { "invalid_json" } else { cut });
+        assert_eq!(p.take_held(), format!("[TOOL_CALLS]ok[TOOL_CALLS]run[ARGS]{raw}\u{FFFD}"));
+        let mut p = Parser::default();
+        for (id, text) in [CALL, (1001, "run"), ARGS, (1002, raw)] {
+            p.feed(id, text);
+        }
+        assert_eq!(p.finish().unwrap_err(), code, "{raw}");
+    }
 }
 
 #[test]
@@ -192,12 +302,7 @@ fn checked_json_calls_maps_work_budget_exhaustion_to_malformed_parameter_json() 
             "type":"object","properties":{"xs":{"type":"array","items":{"anyOf":[{"type":"integer"},{"type":"string"}]}}},
             "required":["xs"]}}}]"#,
     );
-    let req = ToolRequest {
-        tools,
-        tool_choice: Value::str("auto"),
-        parallel_tool_calls: true,
-        constraint: false,
-    };
+    let req = ToolRequest { tools, tool_choice: Value::str("auto"), parallel_tool_calls: true, constraint: false };
     let mut out = ToolOutput::new(Flavor::Checkpoint, req, true, false).unwrap();
     let call = list(&format!(
         r#"[{{"id":"111111111","type":"function","function":{{"name":"bulk","arguments":{}}}}}]"#,

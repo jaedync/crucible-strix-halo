@@ -75,11 +75,11 @@ proptest! {
             let mut content = String::new();
             p.feed(nano::THINK, "[THINK]");
             for piece in &partitions(&thought, &cuts)[mode] {
-                reason.push_str(p.feed(nano::SPECIALS, piece).reasoning);
+                reason.push_str(&p.feed(nano::SPECIALS, piece).reasoning);
             }
             p.feed(nano::END_THINK, "[/THINK]");
             for piece in &partitions(&answer, &cuts)[mode] {
-                content.push_str(p.text(piece).content);
+                content.push_str(&p.text(piece).content);
             }
             prop_assert_eq!(&reason, &thought);
             prop_assert_eq!(&content, &answer);
@@ -107,7 +107,8 @@ proptest! {
     fn invalid_last_call_rejects_group(s in text(), cuts in cuts(), end in 0..256usize, truncate in any::<bool>()) {
         let mut raw = arguments(0, &s).to_string();
         if truncate {
-            let cut = raw.char_indices().nth(end % raw.chars().count()).unwrap().0;
+            // Keep one character: a call with no argument text is valid.
+            let cut = raw.char_indices().nth(1 + end % (raw.chars().count() - 1)).unwrap().0;
             raw.truncate(cut);
         } else {
             raw.push(']');
@@ -122,7 +123,145 @@ proptest! {
             for piece in pieces {
                 p.text(piece);
             }
-            prop_assert!(matches!(p.finish(), Err(crate::Error::Value(_))));
+            let code = p.finish().unwrap_err();
+            prop_assert!(matches!(code, "incomplete_call" | "invalid_json"), "{code}");
+        }
+    }
+}
+
+/// Tekken controls, with one that has no known spelling.
+const CONTROLS: [u32; 12] =
+    [1, nano::EOS, 3, 4, 7, 8, nano::TOOL_CALLS, 10, nano::ARGS, nano::THINK, nano::END_THINK, 500];
+
+fn protocol() -> impl Strategy<Value = Vec<(u32, String)>> {
+    let calls = prop::sample::select(vec![nano::TOOL_CALLS, nano::ARGS, nano::THINK, nano::END_THINK]);
+    let control = prop_oneof![3 => calls, 1 => prop::sample::select(CONTROLS.to_vec())];
+    // The decoder writes a replacement character before a control that cuts a scalar.
+    let control = (control, any::<bool>()).prop_map(|(id, cut)| {
+        let spelling = nano::control(id).unwrap_or("<SPECIAL_500>");
+        (id, format!("{}{spelling}", if cut { "\u{FFFD}" } else { "" }))
+    });
+    let words = [
+        "run",
+        "ping",
+        " ",
+        "{",
+        "}",
+        "{}",
+        "\"x\"",
+        ":",
+        "1",
+        "[",
+        "]",
+        ",",
+        "水",
+        "🐬",
+        "",
+        "{\"x\":1}",
+        "[{\"name\":\"run\",\"arguments\":{}}]",
+        "e\u{301}",
+    ];
+    let word = prop::sample::select(words.to_vec()).prop_map(|s| (nano::SPECIALS, s.to_string()));
+    prop::collection::vec(prop_oneof![2 => control, 3 => word], 0..24)
+}
+
+#[derive(Debug, PartialEq)]
+struct Run {
+    reasoning: String,
+    content: String,
+    /// All text in the order of the output, and then the text that the parser held.
+    all: String,
+    reasoning_tokens: i64,
+    result: Result<Vec<(String, serde_json::Value)>, &'static str>,
+}
+
+fn run(tokens: &[(u32, String)], tools: bool, split: bool) -> Run {
+    let mut p = nano::Parser::with_tools(tools);
+    let (mut reasoning, mut content, mut all, mut reasoning_tokens) = (String::new(), String::new(), String::new(), 0);
+    for (id, raw) in tokens {
+        // An ordinary token can also arrive as an empty step and then its text.
+        let steps: Vec<&str> =
+            if split && *id >= nano::SPECIALS && !raw.is_empty() { vec!["", raw] } else { vec![raw] };
+        for (i, step) in steps.into_iter().enumerate() {
+            let delta = if i == 0 { p.feed(*id, step) } else { p.text(step) };
+            reasoning.push_str(&delta.reasoning);
+            content.push_str(&delta.content);
+            all.push_str(&delta.reasoning);
+            all.push_str(&delta.content);
+            reasoning_tokens += delta.reasoning_tokens;
+        }
+    }
+    let result = p.finish();
+    assert!(p.stopped());
+    if let Err(code) = result {
+        assert_eq!(p.finish().unwrap_err(), code);
+    }
+    all.push_str(&p.take_held());
+    Run { reasoning, content, all, reasoning_tokens, result: result.map(|calls| functions(&calls)) }
+}
+
+proptest! {
+    #[test]
+    fn any_control_order_keeps_every_text_byte(tokens in protocol()) {
+        let end = tokens.iter().position(|(id, _)| *id == nano::EOS).map_or(tokens.len(), |i| i + 1);
+        let ordinary = tokens[..end].iter().filter(|(id, _)| *id >= nano::SPECIALS).count() as i64;
+        let strip = |s: &str| {
+            let known = CONTROLS.iter().filter_map(|id| nano::control(*id)).chain(["<SPECIAL_500>"]);
+            known.fold(s.to_string(), |s, spelling| s.replace(spelling, ""))
+        };
+        let sent = strip(&tokens[..end].iter().map(|(_, raw)| raw.as_str()).collect::<String>());
+        for tools in [false, true] {
+            let out = run(&tokens, tools, false);
+            prop_assert_eq!(&out, &run(&tokens, tools, true));
+            prop_assert_eq!(strip(&out.all), sent.as_str());
+            prop_assert!(out.reasoning_tokens <= ordinary);
+            match &out.result {
+                Ok(calls) => prop_assert!(tools || calls.is_empty()),
+                Err(code) => prop_assert!(tools && ["incomplete_call", "invalid_json", "invalid_name", "non_object_args",
+                    "invalid_control"].contains(code), "{code}"),
+            }
+            if !tools {
+                // A stray control never reaches the client as text.
+                prop_assert_eq!(out.all.as_str(), sent.as_str());
+            }
+            if !tokens.iter().any(|(id, _)| *id == nano::TOOL_CALLS) {
+                prop_assert_eq!(out.result, Ok(vec![]));
+            }
+        }
+    }
+
+    #[test]
+    fn a_rehearsed_group_never_becomes_a_call(tokens in protocol(), real in any::<bool>()) {
+        let mut group = vec![(nano::THINK, "[THINK]".to_string()), (nano::TOOL_CALLS, "[TOOL_CALLS]".into())];
+        group.extend(tokens.into_iter().filter(|(id, _)| !matches!(*id, nano::EOS | nano::END_THINK)));
+        group.push((nano::END_THINK, "[/THINK]".into()));
+        let mut expected = vec![];
+        if real {
+            group.extend([(nano::TOOL_CALLS, "[TOOL_CALLS]".into()), (nano::SPECIALS, "ping".into())]);
+            expected.push(("ping".to_string(), json!({})));
+        } else {
+            group.push((nano::SPECIALS, "Done.".into()));
+        }
+        group.push((nano::EOS, String::new()));
+        let out = run(&group, true, false);
+        prop_assert_eq!(out.result, Ok(expected));
+        prop_assert_eq!(out.content, if real { "" } else { "Done." });
+        let ordinary = group.iter().filter(|(id, _)| *id >= nano::SPECIALS).count() as i64;
+        prop_assert_eq!(out.reasoning_tokens, ordinary - 1);
+    }
+
+    #[test]
+    fn array_calls_match_the_marked_form(s in text(), n in 1..4usize, cuts in cuts()) {
+        let expected: Vec<_> = (0..n).map(|i| (format!("f{i}"), arguments(i, &s))).collect();
+        let list: Vec<_> = expected.iter().map(|(name, args)| json!({"name": name, "arguments": args})).collect();
+        let raw = format!("\n {}", serde_json::Value::from(list));
+        for pieces in partitions(&raw, &cuts) {
+            let mut p = nano::Parser::default();
+            p.feed(nano::TOOL_CALLS, "[TOOL_CALLS]");
+            for piece in pieces {
+                p.text(piece);
+            }
+            prop_assert_eq!(functions(&p.finish().unwrap()), expected.clone());
         }
     }
 }

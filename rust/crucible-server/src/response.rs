@@ -29,6 +29,16 @@ pub fn tool_fail(error: ToolError) -> Fail {
     }
 }
 
+/// Keep the tool-call fallback fields of the chat usage in the usage of another API.
+pub(crate) fn copy_fallback(chat_usage: &Value, usage: &mut Value) {
+    let Value::Dict(usage) = usage else { return };
+    for key in ["tool_call_fallback", "tool_call_invalid"] {
+        if let Some(value) = chat_usage.get(key) {
+            usage.insert(key.into(), value.clone());
+        }
+    }
+}
+
 /// response.scoring_field
 pub fn scoring_field(request: &Request, token: i64, scores: &Value) -> Res<Value> {
     let bad = || Fail::Api(ApiError::status("The engine returned an invalid logprobs list.", 500));
@@ -77,6 +87,12 @@ pub struct CompletionResponse {
     deepseek_dsml_id: Option<u32>,
     inkling: Option<Box<crucible_chat::inkling2::Inkling2StreamParser>>,
     nemochonk: Option<Box<crucible_chat::nemochonk::Parser>>,
+    /// The reason code of a native call group that went out as content.
+    native_invalid: Option<&'static str>,
+    /// Inkling prose after its first call, and the stop strings in it.
+    held_prose: String,
+    held_stop: StopSequences,
+    held_run: usize,
     pub reasoning_tokens: i64,
     pub closed: Option<ThinkCap>,
     pub end_of_turn_kept: [i64; 2],
@@ -90,6 +106,17 @@ pub struct CompletionResponse {
     pub flavor: Flavor,
     pub stream_tool_calls: bool,
     pub whole: bool,
+}
+
+/// What a native JSON parser found at the end of the output.
+struct NativeCalls {
+    /// The complete group, or the fixed reason code of its first fault.
+    calls: Result<Vec<Value>, &'static str>,
+    /// The model's text of the group. It becomes content when the reply cannot use the calls.
+    held: String,
+    /// The held text that is content when the group does not fail.
+    plain: String,
+    eos_seen: bool,
 }
 
 const ADAPTED_HEADER: &str = "X-Crucible-Adapted";
@@ -129,6 +156,15 @@ pub(crate) fn opens_thinking(request: &Request, glm5next: bool) -> bool {
         && should_split_thinking(request.kind == "chat", request.enable_thinking, glm5next)
 }
 
+/// A grammar decides the end of its output, so stop strings do not apply to it.
+fn stop_strings(request: &Request) -> Vec<String> {
+    if request.constraint.is_some() {
+        vec![]
+    } else {
+        request.stop.clone()
+    }
+}
+
 fn tool_request(request: &Request) -> ToolRequest {
     ToolRequest {
         tools: request.tools.clone(),
@@ -153,7 +189,7 @@ impl CompletionResponse {
         base.insert("model".into(), Value::Str(service.opt.model.clone()));
         base.insert("seed".into(), crate::pyval::IntoValue::into_value(request.seed));
         let stream = service.tokenizer.stream()?;
-        let stop = if request.constraint.is_some() { vec![] } else { request.stop.clone() };
+        let stop = stop_strings(request);
         let stream_calls = request.stream && service.opt.stream_tool_calls;
         let glm5next = service.tokenizer.flag("glm5next");
         let deepseekv41 = service.tokenizer.flag("deepseekv41");
@@ -204,6 +240,10 @@ impl CompletionResponse {
             deepseek_dsml_id,
             inkling,
             nemochonk,
+            native_invalid: None,
+            held_prose: String::new(),
+            held_stop: StopSequences::new(&stop),
+            held_run: 0,
             reasoning_tokens: 0,
             closed: None,
             end_of_turn_kept: [0, 0],
@@ -394,16 +434,15 @@ impl CompletionResponse {
         self.raw_text.push_str(&raw_delta);
         if let Some(parser) = &mut self.nemochonk {
             let id = u32::try_from(token).map_err(|_| ApiError::status("Invalid token ID.", 502))?;
-            // A multibyte code point can span several ordinary IDs, even when step returns no text.
-            let reasoning_token = id >= crucible_chat::nemochonk::SPECIALS && parser.in_reasoning();
             let delta = parser.feed(id, &raw_delta);
-            if reasoning_token || !delta.reasoning.is_empty() {
+            // A multibyte code point can span several ordinary IDs, even when step returns no text.
+            if delta.reasoning_tokens > 0 || !delta.reasoning.is_empty() {
                 self.think.enabled = true;
-                self.think.reasoning.push_str(delta.reasoning);
-                self.reasoning_tokens += i64::from(reasoning_token);
-                return self.reasoning(wire, delta.reasoning, Some(token));
+                self.think.reasoning.push_str(&delta.reasoning);
+                self.reasoning_tokens += delta.reasoning_tokens;
+                return self.reasoning(wire, &delta.reasoning, Some(token));
             }
-            let text = self.stop_filter.feed(delta.content);
+            let text = self.stop_filter.feed(&delta.content);
             self.text.push_str(&text);
             return self.content(wire, &text, Some(token));
         }
@@ -483,36 +522,42 @@ impl CompletionResponse {
         }
     }
 
+    /// A stop string is in the text that went out, or in held text that will go out.
+    pub(crate) fn stopped(&self) -> bool {
+        self.stop_filter.stopped || self.held_stop.stopped
+    }
+
+    /// The calls and deltas of a native group, and the held text for the content. A failed group is text, as in
+    /// ToolOutput::finish.
     /// Native JSON calls are atomic. Never emit a partial group, even when its first call is valid.
-    fn native_calls_message(
-        &mut self,
-        family: &str,
-        calls: Option<Vec<Value>>,
-        eos_seen: bool,
-        text: &str,
-        reason: &str,
-    ) -> Res<(Value, Vec<Value>, String)> {
-        let mut message = dict! {"role" => "assistant", "content" => text};
-        if self.stop_filter.stopped || (reason == "length" && !eos_seen) {
-            return Ok((Value::Dict(message), vec![], reason.into()));
+    fn check_native(&mut self, native: NativeCalls, upstream: &str) -> Res<(Vec<Value>, Vec<Value>, String)> {
+        if self.stop_filter.stopped {
+            return Ok(Default::default());
         }
-        let calls = calls
-            .ok_or_else(|| ApiError::status(format!("{family} returned an incomplete or invalid tool call."), 502))?;
-        let (calls, deltas) = match self.tools.as_mut() {
-            Some(tools) => tools.checked_json_calls(calls).map_err(tool_fail)?,
-            None if calls.is_empty() => (calls, vec![]),
-            None => return Err(ApiError::status(format!("{family} returned an unrequested tool call."), 502).into()),
+        let checked = if upstream == "length" && !native.eos_seen {
+            if native.held.is_empty() {
+                return Ok((vec![], vec![], native.plain));
+            }
+            Err("incomplete_call")
+        } else {
+            match (native.calls, self.tools.as_mut()) {
+                (Err(code), _) => Err(code),
+                (Ok(calls), Some(tools)) => match tools.checked_json_calls(calls) {
+                    Ok(checked) => Ok(checked),
+                    Err(ToolError::Malformed { code, .. }) => Err(code),
+                    Err(error) => return Err(tool_fail(error)),
+                },
+                (Ok(calls), None) if calls.is_empty() => Ok((calls, vec![])),
+                (Ok(_), None) => Err("unknown_function"),
+            }
         };
-        if calls.is_empty() {
-            // An explicit end marker on the last allowed token is not a truncation.
-            let reason = if eos_seen && reason == "length" { "stop" } else { reason };
-            return Ok((Value::Dict(message), deltas, reason.into()));
+        match checked {
+            Ok((calls, deltas)) => Ok((calls, deltas, native.plain)),
+            Err(code) => {
+                self.native_invalid = Some(code);
+                Ok((vec![], vec![], native.held))
+            }
         }
-        if text.is_empty() {
-            message.insert("content".into(), Value::Null);
-        }
-        message.insert("tool_calls".into(), Value::List(calls));
-        Ok((Value::Dict(message), deltas, "tool_calls".into()))
     }
 
     pub fn finish(&mut self, wire: &mut Wire, service: &Service, event: &Dict) -> Res<()> {
@@ -521,14 +566,31 @@ impl CompletionResponse {
             return Err(ApiError::status("The incremental tokenizer output is inconsistent.", 500).into());
         }
         let rest = decoded[self.raw_text.len()..].to_string();
-        let upstream = event.get("finish_reason").and_then(Value::as_str).unwrap_or("");
+        let mut upstream = event.get("finish_reason").and_then(Value::as_str).unwrap_or("");
         let (reasoning_tail, answer, native) = if let Some(parser) = &mut self.nemochonk {
             let delta = parser.text(&rest);
             self.think.enabled |= !delta.reasoning.is_empty();
-            self.think.reasoning.push_str(delta.reasoning);
-            (delta.reasoning.into(), delta.content.into(), None)
-        } else if let Some(parser) = &mut self.inkling {
-            inkling::finish(parser, &rest, upstream)
+            self.think.reasoning.push_str(&delta.reasoning);
+            let (reasoning, answer) = (delta.reasoning.into_owned(), delta.content.into_owned());
+            let eos_seen = parser.stopped();
+            let calls = parser.finish();
+            let held = parser.take_held();
+            // Without calls, the held text is an answer that started inside the reasoning.
+            let (held, plain) =
+                if calls.as_ref().is_ok_and(Vec::is_empty) { (String::new(), held) } else { (held, String::new()) };
+            (reasoning, answer, Some(NativeCalls { calls, held, plain, eos_seen }))
+        } else if self.inkling.is_some() {
+            let (reasoning, _) = self.inkling_feed(None, &rest);
+            if self.stopped() {
+                // The stop string came before the token limit.
+                upstream = "stop";
+            }
+            let parser = self.inkling.as_mut().expect("Inkling response");
+            let (tail, answer, mut native) = inkling::finish(parser, upstream);
+            native.plain = std::mem::take(&mut self.held_prose) + &native.plain;
+            self.think.reasoning.push_str(&tail);
+            self.think.enabled |= !self.think.reasoning.is_empty();
+            (reasoning + &tail, answer, Some(native))
         } else if let (Some(dsml), Some(tools)) = (self.deepseek_dsml_id, self.tools.as_mut()) {
             let (reasoning, answer) = tools.deepseek_token(&mut self.think, &rest, None, dsml, true);
             (reasoning, answer, None)
@@ -537,17 +599,41 @@ impl CompletionResponse {
             let (held, _) = self.think.flush();
             (reasoning + &held, answer, None)
         };
-        let tail = format!("{}{}", self.stop_filter.feed(&answer), self.stop_filter.flush());
+        let mut tail = self.stop_filter.feed(&answer);
+        let eos_seen = native.as_ref().is_some_and(|n| n.eos_seen);
+        let native_cut = upstream == "length" && native.is_some() && !eos_seen;
+        let native = match native {
+            Some(native) => {
+                let (mut calls, mut deltas, text) = self.check_native(native, upstream)?;
+                // A stop string applies to this text too. The tag parsers get their text after the filter.
+                tail.push_str(&self.stop_filter.feed(&text));
+                if self.stop_filter.stopped {
+                    calls.clear();
+                    deltas.clear();
+                }
+                Some((calls, deltas))
+            }
+            None => None,
+        };
+        tail.push_str(&self.stop_filter.flush());
         let full_text = format!("{}{}", self.text, tail);
         let mut reason = if self.stop_filter.stopped { "stop" } else { upstream }.to_string();
         let mut deltas = vec![];
         let mut message;
-        if let Some(parser) = &mut self.nemochonk {
-            let eos_seen = parser.stopped();
-            let calls = parser.finish().ok();
-            (message, deltas, reason) = self.native_calls_message("NemoChonk", calls, eos_seen, &full_text, &reason)?;
-        } else if let Some(end) = native {
-            (message, deltas, reason) = self.inkling_message(end, &full_text, &reason)?;
+        if let Some((calls, native_deltas)) = native {
+            let mut body = dict! {"role" => "assistant", "content" => full_text.as_str()};
+            if !calls.is_empty() {
+                if full_text.is_empty() {
+                    body.insert("content".into(), Value::Null);
+                }
+                body.insert("tool_calls".into(), Value::List(calls));
+                reason = "tool_calls".into();
+            } else if eos_seen && reason == "length" {
+                // An explicit end marker on the last allowed token is not a truncation.
+                reason = "stop".into();
+            }
+            message = Value::Dict(body);
+            deltas = native_deltas;
         } else if let Some(text) = self.reasoning_calls.clone() {
             let mut parser = self.reasoning_parser(&text)?;
             let (m, d, r) = parser.finish(&reason).map_err(tool_fail)?;
@@ -624,17 +710,21 @@ impl CompletionResponse {
             usage.insert("crucible_metrics".into(), event.get("crucible_metrics").cloned().unwrap_or(Value::Null));
         }
         let request_id = wire.request_id();
-        let fallback = self.tools.as_ref().is_some_and(|t| t.fallback);
+        let tools = self.tools.as_ref();
+        let fallback = self.native_invalid.is_some() || tools.is_some_and(|t| t.fallback);
         if fallback {
-            let tools = self.tools.as_ref().unwrap();
+            let invalid = self.native_invalid.or(tools.and_then(|t| t.invalid.as_deref()));
             usage.insert("tool_call_fallback".into(), Value::Bool(true));
-            usage.insert("tool_call_invalid".into(), tools.invalid.clone().map(Value::Str).unwrap_or(Value::Null));
-            let violation = crate::structured::violation(&self.request) && !tools.free_text;
+            usage.insert("tool_call_invalid".into(), invalid.map(Value::str).unwrap_or(Value::Null));
+            // The token limit cuts a legal prefix. That is not a fault of the grammar.
+            let violation = crate::structured::violation(&self.request)
+                && !native_cut
+                && !tools.is_some_and(|t| t.free_text);
             service.emit(&crate::metrics::fallback_line(
                 &request_id,
                 n,
                 self.request.stream,
-                tools.invalid.as_deref(),
+                invalid,
                 wire.client_request_id.as_deref(),
                 violation,
             ));

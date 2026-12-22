@@ -759,6 +759,21 @@ code in `usage.tool_call_invalid` (for example `incomplete_call`, `parameter_tag
 If deltas of a call already went out, the stream ends with `finish_reason` `length`, not `stop`.
 Clients such as Pi then do not run the partial call. Pi sends the model an error result and asks it to issue the call again.
 
+Mistral 5 Nano (NemoChonk) and Inkling write native JSON calls. The server checks the complete group and sends it whole.
+A group that fails comes back as content with the same usage fields, also for a function that is not in `tools`.
+The reason codes of the native parsers are `incomplete_call`, `invalid_json`, `invalid_name`, `non_object_args`,
+`too_many_calls` and `invalid_control`. The tool policy adds codes such as `unknown_function`, `tool_choice`,
+`parallel_calls` and `schema_mismatch` (strict tools).
+The Mistral content keeps the marker spellings, for example `[TOOL_CALLS]run[ARGS]{"x":`. A `stop` string also cuts this text,
+except in a request with a grammar, where the server does not apply `stop` strings.
+The usage of `/v1/responses` and `/v1/messages` has the same two fields.
+Inkling can write prose after a call. This prose goes out when the output ends, in its order with the text of a failed group.
+A Mistral call without arguments gets `{}`. The parser also reads the older form, one JSON array of calls after `[TOOL_CALLS]`.
+A call that starts in the reasoning is a real call only if `[/THINK]` does not follow it. If `[/THINK]` follows, the text
+stays in the reasoning. Other control tokens outside a call are dropped.
+If `max_tokens` cuts a call group, Mistral returns its text with `incomplete_call` and `finish_reason` `length`.
+Inkling returns only the text outside the calls in that case.
+
 The end-of-turn guard (`--end-of-turn-guard on`, the default) handles a model that writes an end-of-turn token
 (`<|im_end|>` or `<|endoftext|>`) inside its reasoning or inside an open tool call, for example when it quotes a chat
 template. The server keeps that token as plain text and the model goes on. This happens at most 16 times in the
