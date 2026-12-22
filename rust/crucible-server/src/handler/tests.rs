@@ -30,6 +30,7 @@ fn json(s: &str) -> Value {
 struct Trace {
     status: Vec<u16>,
     adapted: Vec<String>,
+    content_type: Vec<String>,
     writes: Vec<String>,
     times: Vec<f64>,
     logs: Vec<String>,
@@ -72,6 +73,9 @@ impl Conn for MemoryConn {
     fn send_header(&mut self, name: &str, value: &str) {
         if name == "X-Crucible-Adapted" {
             self.record.0.lock().unwrap().adapted.push(value.to_string());
+        }
+        if name.eq_ignore_ascii_case("Content-Type") {
+            self.record.0.lock().unwrap().content_type.push(value.to_string());
         }
     }
     fn end_headers(&mut self) -> Res<()> {
@@ -861,4 +865,96 @@ fn kv_pool_endpoint_enforces_auth_local_host_and_returns_pooled_and_non_pooled_s
     assert_eq!(bad_host.status, [403]);
     // The 1 Hz dashboard poll must not flood the access log.
     assert!(!LOGGED_PATHS.contains(&"/v1/crucible/kv-pool"));
+}
+
+#[test]
+fn metrics_endpoint_returns_prometheus_text_and_enforces_auth() {
+    struct LoadBackend;
+    impl Backend for LoadBackend {
+        fn submit(&self, _: &[i64], _: &Request, _: &Dict) -> Res<JobRef> {
+            unreachable!()
+        }
+        fn health_load(&self) -> crate::traits::Load {
+            crate::traits::Load { active: 3, queued: 1, sessions: Some(8) }
+        }
+        fn context(&self) -> Value {
+            Value::Int(2048)
+        }
+        fn pending_tokens(&self) -> i64 {
+            64
+        }
+        fn prom_counters(&self) -> crate::metrics_prom::CounterSnapshot {
+            crate::metrics_prom::CounterSnapshot {
+                requests: 2,
+                completion_tokens: 11,
+                draft_proposed: 5,
+                ..Default::default()
+            }
+        }
+    }
+    struct StaticKeyGate(&'static str);
+    impl crate::service::KeyGate for StaticKeyGate {
+        fn check(&self, headers: &Headers) -> Result<(), ApiError> {
+            if headers.get("authorization").map(str::trim) == Some(self.0) {
+                Ok(())
+            } else {
+                Err(ApiError::status("unauthorized", 401))
+            }
+        }
+    }
+
+    let call_metrics = |command: &str, host: &str, api_key: Option<&'static str>, auth: Option<&str>| -> Trace {
+        let record = Arc::new(Recorder::default());
+        {
+            let script =
+                Arc::new(Script { record: record.clone(), pieces: vec![], family: "qwen4", empty_polls: 0, mask: 0 });
+            let opt = ServiceOptions {
+                model: "nemochonk-nano-95b-a7b-preview".into(),
+                allowed_hosts: Some(vec![("127.0.0.1".into(), None)]),
+                ..ServiceOptions::default()
+            };
+            let gate: Option<Arc<dyn crate::service::KeyGate>> =
+                api_key.map(|k| Arc::new(StaticKeyGate(k)) as Arc<dyn crate::service::KeyGate>);
+            let service = Service::new(Arc::new(LoadBackend), script, opt, gate, None, record.clone());
+            let mut h = vec![("Host".into(), host.into())];
+            if let Some(a) = auth {
+                h.push(("Authorization".into(), a.into()));
+            }
+            let incoming =
+                Incoming { command: command.into(), path: "/metrics".into(), headers: Some(Headers::new(h)) };
+            let wire = Wire {
+                conn: Box::new(MemoryConn { record: record.clone(), body: vec![] }),
+                response_started: false,
+                close_connection: false,
+                last_write: 0.0,
+                jobs: vec![],
+                client_request_id: None,
+                log: record.clone(),
+                canary: false,
+            };
+            Handler::new(&service, wire, incoming).dispatch_raising().unwrap();
+        }
+        Arc::into_inner(record).unwrap().0.into_inner().unwrap()
+    };
+
+    let ok = call_metrics("GET", "127.0.0.1:8080", None, None);
+    assert_eq!(ok.status, [200]);
+    assert_eq!(ok.content_type, ["text/plain; version=0.0.4; charset=utf-8"]);
+    let body = ok.writes.concat();
+    assert!(body.contains("crucible_active_requests 3\n"), "{body}");
+    assert!(body.contains("crucible_queued_requests 1\n"), "{body}");
+    assert!(body.contains("crucible_sessions 8\n"), "{body}");
+    assert!(body.contains("crucible_context_tokens 2048\n"), "{body}");
+    assert!(body.contains("crucible_admission_pending_tokens 64\n"), "{body}");
+    assert!(body.contains("crucible_requests_total 2\n"), "{body}");
+    assert!(body.contains("crucible_completion_tokens_total 11\n"), "{body}");
+    assert!(body.contains("crucible_draft_proposed_total 5\n"), "{body}");
+    let unauth = call_metrics("GET", "127.0.0.1:8080", Some("Bearer secret"), None);
+    assert_eq!(unauth.status, [401]);
+    let bad_host = call_metrics("GET", "evil.example.com:8080", None, None);
+    assert_eq!(bad_host.status, [403]);
+    let post = call_metrics("POST", "127.0.0.1:8080", None, None);
+    assert_eq!(post.status, [404]);
+    assert!(!LOGGED_PATHS.contains(&"/metrics"));
+    assert!(QUIET_PATHS.contains(&"/metrics"));
 }

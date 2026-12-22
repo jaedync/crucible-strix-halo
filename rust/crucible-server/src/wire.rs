@@ -62,6 +62,18 @@ impl Wire {
         Ok(())
     }
 
+    /// Prometheus text exposition.
+    pub fn send_text(&mut self, status: u16, body: &str, content_type: &str) -> Res<()> {
+        self.send_response(status);
+        self.send_header("Content-Type", content_type);
+        self.send_header("Content-Length", &body.len().to_string());
+        self.send_header("Connection", "close");
+        self.end_headers()?;
+        self.write(body.as_bytes())?;
+        self.close_connection = true;
+        Ok(())
+    }
+
     /// Handler.sse: one data event (a dict, or the text "[DONE]").
     pub fn sse(&mut self, body: &Value) -> Res<()> {
         let encoded = match body {

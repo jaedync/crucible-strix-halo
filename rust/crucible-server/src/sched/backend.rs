@@ -625,6 +625,8 @@ pub struct Shared {
     pub kv_pool_cache: Mutex<Option<(f64, Dict)>>,
     pub kv_pool_requested: AtomicBool,
     pub kv_pool_ready: Arc<Event>,
+    /// Completed engine-job counters for GET /metrics.
+    pub prom: crate::metrics_prom::Counters,
 }
 
 impl Shared {
@@ -654,6 +656,7 @@ impl Shared {
             kv_pool_cache: Mutex::new(None),
             kv_pool_requested: AtomicBool::new(false),
             kv_pool_ready: Arc::new(Event::new()),
+            prom: crate::metrics_prom::Counters::default(),
         }
     }
 
@@ -889,7 +892,8 @@ impl Shared {
                     let draft = lines::draft_fields(&[(Some(&turn), Some(&event))]);
                     let load = lines::load_fields(&[&turn]);
                     let text = lines::turn_line(summary.as_ref(), &event, draft.as_ref(), Some(&load));
-                    if let Some(decode) = lines::final_decode_line(&text, &turn) {
+                    let active = self.active_count.load(Ordering::Relaxed) as i64;
+                    if let Some(decode) = lines::final_decode_or_progress(&text, &turn, active) {
                         job.turn_set("decode_final", Value::Bool(true));
                         self.emit(&decode);
                     }
@@ -901,6 +905,7 @@ impl Shared {
                 if enabled {
                     event.insert("crucible_metrics".into(), summary.map(Value::Dict).unwrap_or(Value::Null));
                 }
+                self.prom.note_done(&event);
             }
             _ => {}
         }
