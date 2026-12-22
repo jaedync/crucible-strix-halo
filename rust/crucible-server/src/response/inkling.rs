@@ -61,9 +61,8 @@ pub(super) fn finish(parser: &mut Inkling2StreamParser, reason: &str) -> (String
         Some(_) => Err("invalid_json"),
     };
     let eos_seen = parser.stopped();
-    // Text can follow a call here, so a group that the token limit cuts is not the end of the content. It stays out.
-    let held = if reason == "length" && !eos_seen { String::new() } else { end.group_text };
-    (end.tail_reasoning_content, answer.to_string(), NativeCalls { calls, held, plain: later.to_string(), eos_seen })
+    let native = NativeCalls { calls, held: end.group_text, plain: later.to_string(), eos_seen };
+    (end.tail_reasoning_content, answer.to_string(), native)
 }
 
 #[cfg(test)]

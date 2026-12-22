@@ -122,6 +122,9 @@ fn available(tools: &[Value]) -> Result<String> {
 fn emit_call(out: &mut Vec<Segment>, call: &Value) -> Result<()> {
     let f = call.get("function").ok_or_else(|| Error::Value("Missing function in tool call.".into()))?;
     let args = match f.get("arguments") {
+        // A client can leave out the arguments of a function that takes none.
+        None | Some(Value::Null) => Some(Value::Dict(Default::default())),
+        Some(Value::Str(s)) if s.trim().is_empty() => Some(Value::Dict(Default::default())),
         Some(Value::Str(s)) => pyjson::loads_with(s, crate::tools::output::strict_json()).ok(),
         other => other.cloned(),
     }

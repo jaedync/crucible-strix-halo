@@ -1,38 +1,45 @@
-//! Calls of a request without a call grammar (Flash-Next, Qwen4, GLM-5.3 and DeepSeek-V4.1).
+//! Calls of a request without a call grammar (Flash-Next, Qwen4, GLM-5.3, Hy4 and DeepSeek-V4.1).
 //! One reader serves both stream modes: prose goes out as it comes, and a call goes out whole after it validates.
 //! The first malformed call ends the calls: its text and all text after it are content.
+//! A call that does not have the template's tags gets a second reading (lenient_drift.rs).
 //! A step without the end of the output decides only what no later text can change, so the splits do not matter.
 use super::super::fences::Lines;
 use super::super::frame::{
     block_end, delimited_end, re, space_end, strict_parameters, strict_value_close, Scan, END, FUNCTION_CLOSE,
     FUNCTION_OPEN, INVOKE_END, INVOKE_START, PARAMETER_CLOSE, PARAMETER_OPEN, START,
 };
+use super::super::hy4::CALLS_END;
 use super::super::qwen4::parse_qwen4_function;
 use super::super::schema::{resolve, WorkBudget};
 use super::super::{dict_get, held_suffix, malformed, ToolError, ToolResult, EMPTY_DICT};
-use super::{
-    call_name, parse_function, tool_calls_delta, Flavor, ToolOutput, CHECKPOINT, INVOKE,
-};
+use super::{call_name, parse_function, tool_calls_delta, Flavor, ToolOutput, CHECKPOINT, INVOKE};
 use crate::deepseekv41::dsml;
 use crate::glm5next::{self, ARG_KEY_START, ARG_VALUE_END};
 use crate::pyjson;
 use crate::pystr;
 use crate::value::{Dict, Value};
+use drift::Spaced;
 use regex::Regex;
+use std::cell::Cell;
 use std::sync::LazyLock;
 
 /// What a value holds when it runs into the next parameter: a function tag and its first parameter tag, a parameter tag
-/// that starts a line, a damaged end tag that runs into a parameter tag, such as "</parameter<parameter=path>", or
-/// (inline) a parameter tag in a line. The last can be a mention, unless the call lacks that parameter.
+/// that starts a line, a damaged end tag that runs into a parameter tag, such as "</parameter<parameter=path>" or
+/// "</parameter ><parameter=path>", or (inline) a parameter tag in a line. The last can be a mention, unless the call lacks that parameter.
 static PARAMETER_HEAD: LazyLock<Regex> = LazyLock::new(|| {
     let key = r#"(?:=([^<>]+)|\s+name="([^"<>\r\n]+)"\s*)>"#;
     let function = r#"<function=[^<>]+>|<invoke\s+name="[^"<>\r\n]+"\s*>"#;
-    re(&format!(r"(?:{function})\s*<parameter[=\s]|(?:(?:\A|\n)[ \t]*|<)<parameter{key}|</[a-z]*\s*<?[a-z]*{key}|(?P<inline><parameter){key}"))
+    re(&format!(
+        r"(?:{function}|</parameter\s+>)\s*<parameter[=\s]|(?:(?:\A|\n)[ \t]*|<)<parameter{key}|</[a-z]*\s*<?[a-z]*{key}|(?P<inline><parameter){key}"
+    ))
 });
-/// The end of a GLM argument key and the start of its value.
-static ARGUMENT_HEAD: LazyLock<Regex> = LazyLock::new(|| re(r"</arg_key>\s*<arg_value>"));
+/// The end of an argument key and the start of its value, in the GLM and the Hy4 tags.
+static ARGUMENT_HEAD: LazyLock<Regex> = LazyLock::new(|| re(r"</arg_key\s*>\s*<arg_value>"));
+static HY4_ARGUMENT_HEAD: LazyLock<Regex> = LazyLock::new(|| re(r"</arg_key:opensource\s*>\s*<arg_value:opensource>"));
 static JSON_HEAD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"\A\s*(?:\[\s*)?\{\s*""#).expect("a valid pattern"));
 
+#[path = "lenient_drift.rs"]
+mod drift;
 #[path = "lenient_dsml.rs"]
 mod dsml_calls;
 #[path = "lenient_json.rs"]
@@ -55,7 +62,7 @@ pub(super) struct Lenient {
     sites: Vec<usize>,
     /// White space (or one closing fence) after a call: content only if prose follows.
     gap: Option<Gap>,
-    /// The code blocks of the content (DeepSeek only).
+    /// The code blocks of the text before the open call.
     lines: Lines,
     /// The reason code of the malformed call that ended the calls.
     broken: Option<&'static str>,
@@ -72,6 +79,10 @@ pub(super) struct Lenient {
     exact: bool,
     /// The text is no token stream, so DSML in it is spelled.
     literal: bool,
+    /// The number of bytes that lenient_feed got.
+    fed: usize,
+    /// The last end tag of a text: (fed, the length of the text, the index of the tag).
+    last_end: Cell<(usize, usize, Option<usize>)>,
 }
 
 #[derive(Default)]
@@ -192,15 +203,6 @@ fn blank(text: &str) -> bool {
     pystr::strip(text).is_empty()
 }
 
-/// A malformed call keeps its place until its end tag: a cut call is incomplete_call, whatever its form.
-fn off(text: &str, from: usize, code: &'static str, end: End) -> Step {
-    if delimited_end(&text[from..], PARAMETER_OPEN, PARAMETER_CLOSE).is_some() {
-        Step::Broken(code)
-    } else {
-        cut(end)
-    }
-}
-
 fn cut(end: End) -> Step {
     if end == End::Unknown {
         Step::Wait
@@ -238,7 +240,7 @@ fn glm_complete(body: &str) -> bool {
 
 impl ToolOutput {
     pub(super) fn is_lenient(&self) -> bool {
-        self.flavor != Flavor::Hy4 && !self.request.constraint
+        !self.request.constraint
     }
 
     /// A policy fault of a later call refuses all calls, so none can go out before the end.
@@ -251,6 +253,7 @@ impl ToolOutput {
     pub(super) fn lenient_feed(&mut self, text: &str) -> ToolResult<String> {
         let (before, old) = (self.content.len(), self.pending.len());
         self.pending.push_str(text);
+        self.lenient.fed += text.len();
         if self.lenient.waiting && !self.reread(old) {
             return Ok(String::new());
         }
@@ -282,12 +285,36 @@ impl ToolOutput {
     /// The index after the last tag of pending[from..] that can end a call.
     fn last_end_tag(&self, from: usize) -> Option<usize> {
         let text = &self.pending[from..];
-        let tag = if self.flavor == Flavor::DeepseekV41 {
-            dsml::last_block_close(text)
-        } else {
-            [END, START, INVOKE_END].iter().filter_map(|tag| text.rfind(tag).map(|i| i + tag.len())).max()
+        let last = |tag: &&str| match drift::spaced(text, text.rfind(drift::stem(tag))?, tag) {
+            Spaced::At(end) => Some(end),
+            _ => None,
+        };
+        let tag = match self.flavor {
+            Flavor::DeepseekV41 => dsml::respell::last_block_close(text),
+            Flavor::Hy4 => last(&CALLS_END),
+            _ => [END, START, INVOKE_END].iter().filter_map(last).max(),
         };
         tag.map(|i| from + i)
+    }
+
+    /// An end tag in the template's form stands at or after from. Many calls without one must not each search the rest of
+    /// the text for it.
+    fn has_end(&self, text: &str, from: usize) -> bool {
+        let (fed, length, mut last) = self.lenient.last_end.get();
+        if (fed, length) != (self.lenient.fed, text.len()) {
+            last = text.rfind(END);
+            self.lenient.last_end.set((self.lenient.fed, text.len(), last));
+        }
+        last.is_some_and(|last| last >= from)
+    }
+
+    /// A malformed call keeps its place until its end tag: a cut call is incomplete_call, whatever its form.
+    fn off(&self, text: &str, from: usize, code: &'static str, end: End) -> Step {
+        if self.has_end(text, from) && delimited_end(&text[from..], PARAMETER_OPEN, PARAMETER_CLOSE).is_some() {
+            Step::Broken(code)
+        } else {
+            cut(end)
+        }
     }
 
     fn show(&mut self, text: &str) {
@@ -298,6 +325,9 @@ impl ToolOutput {
     }
 
     fn prose(&mut self, text: &str) {
+        if self.flavor != Flavor::DeepseekV41 {
+            self.lenient.lines.push(text);
+        }
         let Some(gap) = &mut self.lenient.gap else { return self.show(text) };
         if !gap.push(text, self.flavor == Flavor::DeepseekV41) {
             self.end_gap();
@@ -327,6 +357,8 @@ impl ToolOutput {
             self.end_gap();
         }
         self.lenient.gap = Some(Gap::default());
+        // The call is text of its line: spaces after it are no indentation.
+        self.lenient.lines.push("x");
         self.unchecked.extend(soft);
         self.lenient.sites.extend(calls.iter().map(|_| self.content.len()));
         self.lenient.calls.extend(calls);
@@ -386,17 +418,19 @@ impl ToolOutput {
                 at = ready;
                 break;
             };
-            let step = self.read(&text, marker, end)?;
-            let prose = if let Step::Prose(n) = step { marker + n } else { marker };
-            self.note(&text[at..prose]);
-            self.prose(&text[at..prose]);
-            at = prose;
-            match step {
+            self.note(&text[at..marker]);
+            self.prose(&text[at..marker]);
+            at = marker;
+            match self.read(&text, marker, end)? {
                 Step::Wait => {
                     self.lenient.waiting = true;
                     break;
                 }
-                Step::Prose(_) => {}
+                Step::Prose(n) => {
+                    at = marker + n;
+                    self.note(&text[marker..at]);
+                    self.prose(&text[marker..at]);
+                }
                 Step::Calls { calls, .. } if self.lenient.calls.len() + calls.len() > MAX_CALLS => {
                     self.fail("too_many_calls")
                 }
@@ -412,17 +446,28 @@ impl ToolOutput {
         Ok(())
     }
 
-    /// The call at text[at..], which starts with a call tag.
+    /// The call at text[at..], which starts with a call tag. The template's tags come first, so a call that has them reads
+    /// the same whatever the second reading takes.
     fn read(&self, text: &str, at: usize, end: End) -> ToolResult<Step> {
+        match self.read_exact(text, at, end)? {
+            Step::Broken(code) => self.read_drift(text, at, end, code),
+            step => Ok(step),
+        }
+    }
+
+    fn read_exact(&self, text: &str, at: usize, end: End) -> ToolResult<Step> {
         if text[at..].starts_with(INVOKE_START) {
             return self.read_invoke(text, at, end);
+        }
+        if self.flavor == Flavor::Hy4 {
+            return self.read_hy4(text, at, end);
         }
         let from = at + START.len();
         let body = space_end(text, from);
         let rest = &text[body..];
         let array = rest.strip_prefix('[').map(pystr::lstrip);
         if rest.starts_with('{') || array.is_some_and(|items| items.starts_with(['{', ']'])) {
-            return self.read_json(text, from, end);
+            return self.read_json(text, from, end, false);
         }
         if array == Some("") {
             return Ok(cut(end));
@@ -459,6 +504,8 @@ impl ToolOutput {
 
     /// Where a GLM call ends that has no end tag: at the next call.
     fn glm_next_call(&self, body: &str, limit: usize, end: End) -> Option<usize> {
+        // After an end tag with white space in it, only the second reading can end the call.
+        let limit = drift::spaced_end(&body[..limit]).unwrap_or(limit);
         let starts = body[..limit].match_indices(START).map(|(at, _)| at);
         starts.filter(|&at| self.starts_call(&body[at..], end)).find(|&at| glm_complete(&body[..at]))
     }
@@ -472,7 +519,8 @@ impl ToolOutput {
 
     /// A value without its end tag runs into the next call or parameter and takes the end tag there. The joined value
     /// holds the tags between them. Such a call is malformed. Single tags in a value are data, and so is a JSON value.
-    /// glm: the call has the GLM form, where only the GLM argument tags divide values. The tags of the XML form are data.
+    /// glm: the call has the GLM or the Hy4 form, where only the argument tags divide values. The tags of the XML form are
+    /// data.
     fn unjoined(&self, call: Value, glm: bool) -> ToolResult<Value> {
         let function = call.get("function").and_then(Value::as_dict).expect("a call has a function");
         let text = |key: &str| function.get(key).and_then(Value::as_str).unwrap_or_default();
@@ -484,20 +532,20 @@ impl ToolOutput {
         let values = pyjson::loads(arguments).map_err(|e| ToolError::Value(e.to_string()))?;
         let joined = |value: &str| {
             if glm {
-                return ARGUMENT_HEAD.is_match(value);
+                let head = if self.flavor == Flavor::Hy4 { &HY4_ARGUMENT_HEAD } else { &ARGUMENT_HEAD };
+                return head.is_match(value);
             }
             PARAMETER_HEAD.captures_iter(value).any(|head| {
                 let inline = head.name("inline");
                 let mut groups = head.iter().skip(1).flatten().filter(|group| Some(*group) != inline);
                 groups.next().is_none_or(|key| {
-                    let names = [key.as_str(), pystr::strip(key.as_str())];
-                    let key = names.into_iter().find(|key| properties.get(key).is_some());
-                    key.is_some_and(|key| inline.is_none() || values.get(key).is_none())
+                    let key = drift::known_name(key.as_str(), |key| properties.get(key).is_some());
+                    properties.get(key).is_some() && (inline.is_none() || values.get(key).is_none())
                 })
             })
         };
         let mut fields = values.as_dict().into_iter().flatten();
-        if fields.any(|(key, value)| key.contains(ARG_KEY_START) || value.as_str().is_some_and(joined)) {
+        if fields.any(|(key, value)| key.contains("<arg_key") || value.as_str().is_some_and(joined)) {
             return Err(malformed("a parameter end tag is missing.", "incomplete_call"));
         }
         Ok(call)
@@ -574,12 +622,21 @@ impl ToolOutput {
                 return Ok(Body::Tail { end: index });
             }
             let Some((value, raw_key)) = named_tag(text, index, PARAMETER_OPEN) else {
-                let open = [END, START].iter().any(|tag| tag.starts_with(rest)) || named_tag_grows(rest, PARAMETER_OPEN);
+                let open =
+                    [END, START].iter().any(|tag| tag.starts_with(rest)) || named_tag_grows(rest, PARAMETER_OPEN);
                 return Ok(if open { Body::Open } else { Body::Off("parameter_tag") });
             };
             // A property can have spaces around its name.
             let exact = !raw_key.contains(['\r', '\n']) && properties.get(raw_key).is_some();
             let key = if exact { raw_key } else { pystr::strip(raw_key) };
+            // Quotes around a name are a fault of the tag. Only the second reading repairs it.
+            if !exact
+                && self.definitions.contains_key(trimmed)
+                && drift::unquoted(key).is_some()
+                && properties.get(key).is_none()
+            {
+                return Ok(Body::Off("parameter_tag"));
+            }
             if key != raw_key {
                 respelled.push(Respelled { at: index, end: value, tag: format!("{PARAMETER_OPEN}{key}>") });
             }
@@ -606,7 +663,7 @@ impl ToolOutput {
                 Body::Closed { end, next, closed } => (end, next, closed),
                 Body::Tail { end: at_end } if end == End::Turn => (at_end, text.len(), false),
                 Body::Tail { .. } | Body::Open => return Ok(cut(end)),
-                Body::Off(code) => return Ok(off(text, from, code, end)),
+                Body::Off(code) => return Ok(self.off(text, from, code, end)),
             };
             let other = !respelled.is_empty() || !bodies.is_empty();
             let (mut body, mut from) = (String::new(), at);
@@ -644,6 +701,9 @@ impl ToolOutput {
             if closed && next_call == Some(0) {
                 break next;
             }
+            if matches!(drift::spaced(text, after, END), Spaced::At(_)) {
+                return Ok(Step::Broken("unexpected_text"));
+            }
             // Other text can still belong to the call. Only the end of the turn shows that its end tag is missing.
             if !closed {
                 if end == End::Turn && next_call == Some(0) {
@@ -666,6 +726,11 @@ impl ToolOutput {
             }
             break next;
         };
+        self.function_calls(&bodies, stop, form)
+    }
+
+    /// bodies: functions in the checkpoint form, without their </function>.
+    fn function_calls(&self, bodies: &[String], stop: usize, form: Form) -> ToolResult<Step> {
         let (mut soft, mut b) = (Vec::new(), WorkBudget::new());
         let calls = bodies
             .iter()
@@ -692,9 +757,14 @@ impl ToolOutput {
         let mut parse = |block: &str, stop: usize, form: Form| {
             let mut soft = Vec::new();
             let call = glm5next::parse_glm5next_function(block, &self.definitions, &mut b, Some(&mut soft), self.whole);
-            self.calls_step(call.and_then(|call| Ok(vec![self.unjoined(call, true)?])), soft, stop, form)
+            let call = call.and_then(|call| self.exact_keys(block, self.unjoined(call, true)?));
+            self.calls_step(call.map(|call| vec![call]), soft, stop, form)
         };
-        let scan = glm5next::tool_call_end(body, &self.definitions, &mut WorkBudget::new(), end != End::Unknown)?;
+        let scan = if self.has_end(text, from) {
+            glm5next::tool_call_end(body, &self.definitions, &mut WorkBudget::new(), end != End::Unknown)?
+        } else {
+            Scan::Open
+        };
         let step = match scan {
             Scan::At(close) => parse(&body[..close], from + close + END.len(), Form::Exact)?,
             _ => cut(end),

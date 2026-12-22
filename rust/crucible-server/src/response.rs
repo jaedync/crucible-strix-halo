@@ -11,7 +11,7 @@ use crate::wire::{OutView, Sink, Wire};
 use crucible_chat::thinking::{ThinkCap, ThinkSplitter, END as THINK_END};
 use crucible_chat::tools::hy4::THINK_END as HY4_THINK_END;
 use crucible_chat::tools::output::{Flavor, ToolOutput, ToolRequest};
-use crucible_chat::tools::ToolError;
+use crucible_chat::tools::{CallForms, ToolError};
 use crucible_chat::{Dict, Value};
 
 /// A tool parser failure as the Python original raises it.
@@ -174,6 +174,16 @@ fn tool_request(request: &Request) -> ToolRequest {
     }
 }
 
+/// A call grammar keeps the form of the template, and so does a strict tool without one.
+fn call_forms(request: &Request) -> CallForms {
+    if request.constraint.is_some() {
+        return CallForms::Template;
+    }
+    let strict = |tool: &&Value| matches!(tool.get("function").and_then(|f| f.get("strict")), Some(Value::Bool(true)));
+    let name = |tool: &Value| tool.get("function")?.get("name")?.as_str().map(str::to_owned);
+    CallForms::Any { strict: request.tools.iter().filter(strict).filter_map(name).collect() }
+}
+
 impl CompletionResponse {
     pub fn new(
         service: &Service,
@@ -211,10 +221,12 @@ impl CompletionResponse {
             Value::Int(i) if i >= 0 => Some(i as u32),
             _ => None,
         };
-        let inkling = (chat && service.tokenizer.flag("inkling2")).then(Box::default);
+        let inkling = (chat && service.tokenizer.flag("inkling2"))
+            .then(|| Box::new(crucible_chat::inkling2::Inkling2StreamParser::new().with_forms(call_forms(request))));
         let parse_nemochonk_tools = tools.is_some() && request.tool_choice.as_str() != Some("none");
         let nemochonk = (chat && service.tokenizer.flag("nemochonk"))
-            .then(|| Box::new(crucible_chat::nemochonk::Parser::with_tools(parse_nemochonk_tools)));
+            .then(|| crucible_chat::nemochonk::Parser::with_tools(parse_nemochonk_tools))
+            .map(|parser| Box::new(parser.with_forms(call_forms(request))));
         let mut think = ThinkSplitter::new(opens_thinking(request, glm5next), think_end, end_id);
         if inkling.is_some() || nemochonk.is_some() {
             // The model generates its own opening marker. Do not start in the Qwen reasoning channel.
@@ -610,8 +622,15 @@ impl CompletionResponse {
             let calls = parser.finish();
             let held = parser.take_held();
             // Without calls, the held text is an answer that started inside the reasoning.
-            let (held, plain) =
-                if calls.as_ref().is_ok_and(Vec::is_empty) { (String::new(), held) } else { (held, String::new()) };
+            let no_calls = calls.as_ref().is_ok_and(Vec::is_empty);
+            let (held, plain) = if no_calls { (String::new(), held) } else { (held, parser.take_prose()) };
+            // The parser gives the prose after a call at the end. A stop string in it came before the token limit.
+            if calls.is_ok() && !no_calls {
+                self.held_stop.feed(&plain);
+                if self.held_stop.stopped {
+                    upstream = "stop";
+                }
+            }
             (reasoning, answer, Some(NativeCalls { calls, held, plain, eos_seen }))
         } else if self.inkling.is_some() {
             let (reasoning, _) = self.inkling_feed(None, &rest);
@@ -621,6 +640,15 @@ impl CompletionResponse {
             }
             let parser = self.inkling.as_mut().expect("Inkling response");
             let (tail, answer, mut native) = inkling::finish(parser, upstream);
+            // At the output end, the parser releases a partial tag as text. A stop string can be in it.
+            self.held_stop.feed(&native.plain);
+            if self.stopped() {
+                upstream = "stop";
+            } else if upstream == "length" && !native.eos_seen {
+                // Text can follow a call, so a group that the token limit cuts is not the end of the content. It stays
+                // out.
+                native.held.clear();
+            }
             native.plain = std::mem::take(&mut self.held_prose) + &native.plain;
             self.think.reasoning.push_str(&tail);
             self.think.enabled |= !self.think.reasoning.is_empty();

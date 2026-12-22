@@ -57,10 +57,10 @@ fn history_calls(value: &Value) -> Result<Vec<Value>, ApiError> {
 
 fn checked_history_calls(value: &Value) -> Result<Vec<Value>, ApiError> {
     let Value::List(calls) = value else {
-        return Err(ApiError::param("Assistant tool_calls must be a nonempty list of at most 128 calls.", "messages"));
+        return Err(ApiError::param("Assistant tool_calls must be a list of at most 128 calls.", "messages"));
     };
-    if calls.is_empty() || calls.len() > 128 {
-        return Err(ApiError::param("Assistant tool_calls must be a nonempty list of at most 128 calls.", "messages"));
+    if calls.len() > 128 {
+        return Err(ApiError::param("Assistant tool_calls must be a list of at most 128 calls.", "messages"));
     }
     let mut result = vec![];
     for call in calls {
@@ -84,8 +84,8 @@ fn checked_history_calls(value: &Value) -> Result<Vec<Value>, ApiError> {
             ));
         }
         let function = call.get("function").unwrap();
-        let fok =
-            matches!(function, Value::Dict(f) if f.len() == 2 && f.contains_key("name") && f.contains_key("arguments"));
+        let fok = matches!(function, Value::Dict(f) if f.contains_key("name") && f.contains_key("arguments")
+            && f.iter().all(|(key, value)| matches!(key.as_str(), "name" | "arguments") || value.is_null()));
         if !fok {
             return Err(ApiError::param("Each tool call function needs name and arguments.", "messages"));
         }
@@ -176,7 +176,12 @@ pub fn normalize_message(
         allowed.push("tool_call_id");
         allowed.push("name");
     }
-    let mut extra: Vec<&String> = item.keys().filter(|k| !allowed.contains(&k.as_str())).collect();
+    // Client libraries write each field of their message type: null, or an empty list of annotations.
+    let empty = |key: &str, value: &Value| {
+        value.is_null() || (key == "annotations" && value.as_list().is_some_and(|list| list.is_empty()))
+    };
+    let mut extra: Vec<&String> =
+        item.iter().filter(|(k, v)| !allowed.contains(&k.as_str()) && !empty(k, v)).map(|(k, _)| k).collect();
     extra.sort_by(|a, b| crucible_chat::surrogates::py_cmp(a, b)); // Python's str order (a lone surrogate)
     if !extra.is_empty() {
         let mut names: Vec<String> = extra.iter().take(8).map(|n| n.chars().take(64).collect()).collect();
@@ -258,8 +263,8 @@ pub fn normalize_message(
             }
             _ => return Err(ApiError::param(format!("{place} (tool) needs a tool_call_id."), "messages")),
         }
-        if item.contains_key("name") {
-            result.insert("name".into(), Value::Str(function_name(item.get("name"), "messages")?));
+        if let Some(name) = item.get("name").filter(|name| !name.is_null()) {
+            result.insert("name".into(), Value::Str(function_name(Some(name), "messages")?));
         }
     }
     Ok(Value::Dict(result))

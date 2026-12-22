@@ -3,6 +3,8 @@ use super::*;
 use crucible_chat::nemochonk::{ARGS, END_THINK, EOS, SPECIALS, THINK, TOOL_CALLS};
 use proptest::prelude::*;
 
+mod forms;
+
 const CONTROLS: [(u32, &str); 7] = [
     (EOS, ""),
     (4, "[/INST]"),
@@ -590,6 +592,31 @@ fn an_inkling_call_after_a_stop_string_does_not_change_the_reply() {
         let reply = inkling(stop, &blocks, end, reason);
         assert_eq!((reply.content.as_str(), reply.reason.as_str()), (content, "stop"));
         assert_eq!((reply.invalid.as_deref(), reply.calls.len()), (invalid, 0));
+    }
+}
+
+#[test]
+fn a_stop_string_in_a_cut_closing_tag_ends_the_reply_before_the_token_limit() {
+    let head = "<|message_model|><|content_invoke_tool_json|>bad<|end_message|><|message_model|><|content_text|>pre";
+    let tag = "<|end_message|>";
+    let extra = format!(r#",{TOOLS},"max_tokens":4096,"stop":["<|"]"#);
+    for n in 0..=tag.len() {
+        let whole = format!("{head}{}", &tag[..n]);
+        // The parser holds a partial tag. At the token limit it is text, so a stop string in it counts.
+        let (content, reason, invalid) = match n {
+            0 => ("pre", "length", None),
+            1 => ("pre<", "length", None),
+            n if n == tag.len() => ("pre", "length", None),
+            _ => ("badpre", "stop", Some("invalid_json")),
+        };
+        for pieces in [vec![whole.clone()], whole.chars().map(String::from).collect()] {
+            for stream in [false, true] {
+                let make = |_| Inkling { pieces: pieces.clone(), reason: "length" };
+                let reply = Reply::read(&serve(CHAT, &chat_body(&extra, stream), false, make), stream);
+                assert_eq!((reply.content.as_str(), reply.reason.as_str()), (content, reason), "{n}");
+                assert_eq!((reply.invalid.as_deref(), reply.calls.len()), (invalid, 0), "{n}");
+            }
+        }
     }
 }
 

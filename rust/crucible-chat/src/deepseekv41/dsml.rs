@@ -14,6 +14,8 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
+pub(crate) mod respell;
+
 const MARK: &str = "<\u{ff5c}DSML\u{ff5c}";
 const MARK_CLOSE: &str = "</\u{ff5c}DSML\u{ff5c}";
 const BLOCK_NAMES: [&str; 3] = ["calls", "tool_calls", "function_calls"];
@@ -1023,9 +1025,15 @@ pub(crate) struct DsmlProse {
     controls: Option<Vec<usize>>,
     received: usize,
     consumed: usize,
+    /// The opening tag of a block can hold more white space.
+    spaced: bool,
 }
 
 impl DsmlProse {
+    pub(crate) fn new(spaced: bool) -> Self {
+        Self { spaced, ..Self::default() }
+    }
+
     pub(crate) fn markers(&self) -> Markers<'_> {
         Markers { controls: self.controls.as_deref(), base: self.consumed, respelled: false }
     }
@@ -1097,7 +1105,11 @@ impl DsmlProse {
                 begin = at + THINK_END.len();
                 continue;
             }
-            let block = if offered { block_tag_at(text, at, false) } else { Probe::No };
+            let block = match offered {
+                true if self.spaced => respell::opener_at(text, at),
+                true => block_tag_at(text, at, false),
+                false => Probe::No,
+            };
             if let Probe::Ok(span) = block {
                 if self.markers().at(at + 1) {
                     end = at;
@@ -1804,7 +1816,7 @@ fn block_boundary(raw: &str, markers: Markers<'_>) -> Option<usize> {
 
 /// A damaged parameter end tag that runs into the tag of the next parameter.
 static DAMAGED_CLOSE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"</｜DSML｜[\sa-z]*<?｜?[A-Z]*｜?\s?[a-z]*\s+name="([^"]*)""#).expect("a valid pattern")
+    Regex::new(r#"</｜DSML｜[\sa-z]*<?｜?[A-Z]*｜?\s?[a-z]*\s+name=["']([^"']*)["']"#).expect("a valid pattern")
 });
 
 /// True if a value took its end tag from a later parameter: it holds an invoke tag and its first parameter tag, a line
@@ -1815,26 +1827,20 @@ fn value_holds_parameter(raw: &str, markers: Markers<'_>, properties: &Value, gi
         let at = tag.get(0).expect("the match").start();
         markers.at(at + 2) && properties.get(&tag[1]).is_some()
     });
-    damaged || raw.match_indices(MARK).any(|(at, _)| match probe_structural_at(raw, at, markers) {
-        Probe::Ok(BlockEvent::InvokeOpen(head)) => {
-            let next = raw.len() - pystr::lstrip(&raw[head.span.end..]).len();
-            next < raw.len() && matches!(probe_structural_at(raw, next, markers), Probe::Ok(BlockEvent::ParamOpen(_)))
+    let spaced = |(at, _): (usize, &str)| markers.at(at + 2) && respell::runs_into_tag(raw, at);
+    let opens = |(at, _): (usize, &str)| match respell::tag_at(raw, at) {
+        _ if !markers.at(at + 1) => false,
+        Probe::Ok((respell::Tag::Invoke(_), end)) => {
+            let next = raw.len() - pystr::lstrip(&raw[end..]).len();
+            next < raw.len() && markers.at(next + 1) && matches!(respell::param_at(raw, next), Probe::Ok(_))
         }
-        Probe::Ok(BlockEvent::ParamOpen(head)) => {
+        Probe::Ok((respell::Tag::Param(head), _)) => {
             let line = raw[..at].trim_end_matches([' ', '\t']);
             (line.is_empty() || line.ends_with('\n') || !given(&head.name)) && properties.get(&head.name).is_some()
         }
         _ => false,
-    })
-}
-
-/// The index after the last block close tag of `text`.
-pub(crate) fn last_block_close(text: &str) -> Option<usize> {
-    let mut last = None;
-    while let Some(close) = block_tag(text, last.unwrap_or(0), text.len(), true) {
-        last = Some(close.end);
-    }
-    last
+    };
+    damaged || raw.match_indices(MARK_CLOSE).any(spaced) || raw.match_indices(MARK).any(opens)
 }
 
 /// How far a DSML calls block goes.
