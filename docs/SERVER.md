@@ -770,14 +770,6 @@ Without a grammar, the server also reads these call forms, which other models an
   strict. The same rule applies at the end of reasoning that has no `</think>`. DSML text in prose, in closed
   reasoning or in the value of a DSML parameter stays text.
 
-- For Qwen 4: up to 128 calls in the Anthropic form (see below) that end the turn. `</function_calls>` can follow them.
-  Each must start a line outside a Markdown code block, and must be a valid call with the exact name of an advertised
-  function that is not strict. If one is not, all of them stay text. They also stay text after another `<invoke` that is
-  text, or after a call in the form of the template. A code block that a value opens and does not close also holds the
-  next `<invoke>`. When an `<invoke>` block is text, so is each call form in its values, and also in a value without its
-  end tag. Such a value can mention single tags. A call in the form of the template after the block stands, and goes out
-  at the end of the turn. It is text if a later `</invoke>` closes a block that opened before the call.
-
 A parameter value without its end tag must not take the end tag of the next call. A value that contains the start of
 another call up to its first parameter (for example `<function=read><parameter=path>`), a line that starts with the tag
 of an advertised parameter, a damaged end tag before such a tag, or the tag of an advertised parameter that the call
@@ -791,6 +783,7 @@ For Checkpoint models, the server also reads a call in the Anthropic form (`<inv
 tags, then `</invoke>`), as some agent clients and models write it (contributed by dineshr93).
 It gets the same checks as a checkpoint call and goes out whole.
 Prose that names the tag (the start tag and then text that is not a parameter tag) stays content.
+For Qwen 4, `<invoke>` text is content.
 With no grammar armed, prose that names `<tool_call>` also stays content: a `<tool_call>` whose next text that is not
 white space cannot start `<function=` opens no call, and the search for the call goes on after it.
 A start tag at the end of the output, a cut `<function=` tag and broken JSON (after `{`) are a malformed call.

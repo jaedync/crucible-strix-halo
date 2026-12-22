@@ -107,7 +107,7 @@ impl ToolOutput {
         self.spelled_in(self.lenient.lines, text, start, end)
     }
 
-    pub(super) fn refuses_calls(&self) -> bool {
+    fn refuses_calls(&self) -> bool {
         self.request.tool_choice.as_str() == Some("none")
     }
 

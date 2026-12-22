@@ -655,204 +655,38 @@ fn invoke(name: &str, parameters: &str) -> String {
 
 const PATH_A: &str = "<parameter name=\"path\">a</parameter>\n";
 
-/// Qwen 4 can write the <invoke> form in place of its own (it did so on the GPU host, with a damaged wrapper tag).
+/// Qwen 4 can write or quote the <invoke> form, and the two look the same. So the form is text, and calls in the form
+/// of the template count.
 #[test]
-fn qwen4_reads_invoke_calls_that_end_the_turn() {
-    let one = invoke("read", PATH_A);
-    let two = format!("{one}\n{}", invoke("ping", ""));
-    for (before, calls, after) in [
-        ("", &one, ""),
-        ("I read it.\n\nfunction_calls>\n", &one, "\n</function_calls>"),
-        ("<function_calls>\n", &two, "\n</function_calls>\n"),
-        ("```xml\nx\n```\n", &two, "\n"),
-    ] {
-        let got = run(Flavor::Qwen4, &format!("{before}{calls}{after}"), "stop");
-        let want = if calls == &one { vec![read("a")] } else { vec![read("a"), ping()] };
-        assert_eq!((got.calls, got.reason.as_str(), got.invalid), (want, "tool_calls", None), "{before}{calls}");
-        let after = if after.trim().is_empty() { "" } else { after };
-        assert_eq!(got.content.trim_end(), format!("{before}{after}").trim_end());
-    }
-}
-
-/// An example, a mention or a faulty block is text, and it does not mark the turn as a failed call.
-#[test]
-fn other_invoke_text_of_qwen4_stays_text() {
-    let one = invoke("read", PATH_A);
-    let nested = PATH_A.replace('a', &format!("\n{one}\n"));
+fn invoke_text_of_qwen4_is_content() {
+    let (one, own) = (invoke("read", PATH_A), call(Flavor::Qwen4, "b"));
+    let holds_end = call(Flavor::Qwen4, "literal </invoke> text");
     for text in [
-        format!("```xml\n{one}\n```"),
-        format!("```xml\n{one}"),
-        format!("Use {one}"),
-        format!("    {one}"),
-        format!("{one}\nThis is the form."),
-        format!("{one}\n</function_calls> is the end."),
-        format!("{one}{}", invoke("other", "")),
-        format!("{}\n{one}", invoke("other", "")),
-        format!("{one}\n<invoke name=\"read\">\n<parameter name=\"path\">b"),
-        invoke("other", PATH_A),
-        invoke("other", &nested),
-        invoke("read", ""),
-        invoke("read", "<parameter name=\"path\">a</parameter><parameter name=\"offset\">x</parameter>"),
-        invoke("read", "oops"),
-        "<invoke name=\"read\">\n<parameter name=\"path\">a</parameter>".into(),
-        "<invoke name=\"read\"> starts a call.".into(),
-        // Each block of a group must start a line outside indented code.
-        format!("{one}\n\n    {one}"),
-        format!("{one}\n\t{one}"),
-        format!("{one} {one}"),
-        format!("{one}{one}"),
-        // A block in an open value is part of that value.
-        format!("<invoke name=\"other\"><parameter name=\"doc\">Example:\n{one}"),
-        format!("<invoke name=\"read\"><parameter name=\"path\">Example:\n{}", invoke("ping", "")),
-        // The first tag that is no call ends the form for the turn.
-        format!("Use <invoke name=\"read\"> here.\n{one}"),
-        format!("{one}\nis the form.\n{one}"),
-        // A code block that a value opens holds the next block.
-        format!("{}\n{one}", invoke("read", "<parameter name=\"path\">Example:\n~~~xml\n</parameter>\n")),
-        format!("{}\n{one}", invoke("read", "<parameter name=\"path\">\n```\n</parameter>\n")),
+        one.clone(),
+        format!("function_calls>\n{one}\n</function_calls>"),
+        format!("{one}\n{}", invoke("ping", "")),
+        "Use <invoke name=\"read\"> here.".into(),
+        "<invoke name=\"read\">\n<parameter name=\"path\">".into(),
     ] {
         let got = run(Flavor::Qwen4, &text, "stop");
-        assert_eq!((got.calls, got.content.as_str(), got.invalid), (vec![], text.as_str(), None), "{text}");
-    }
-    assert_eq!(run(Flavor::Qwen4, &one, "length").calls, [], "a cut turn");
-    // More blocks than a turn can have are text too, and a call of the template after them stands.
-    let ping = format!("{}\n", invoke("ping", ""));
-    assert_eq!(run(Flavor::Qwen4, &ping.repeat(128), "stop").calls.len(), 128);
-    for count in [129, 200, 300] {
-        let got = run(Flavor::Qwen4, &ping.repeat(count), "stop");
-        assert_eq!((got.calls.len(), got.invalid), (0, None), "{count}");
-        let got = run(Flavor::Qwen4, &format!("{}{}", ping.repeat(count), call(Flavor::Qwen4, "b")), "stop");
-        assert_eq!((got.calls, got.invalid), (vec![read("b")], None), "{count}");
-    }
-    // A call in the form of the template decides the turn.
-    let own = call(Flavor::Qwen4, "b");
-    assert_eq!(run(Flavor::Qwen4, &format!("{own}\n{one}"), "stop").calls, [read("b")]);
-    assert_eq!(run(Flavor::Qwen4, &format!("{one}\n{own}"), "stop").calls, [read("b")]);
-}
-
-/// A complete block that is text is one unit: no call form in it counts. A call of the template after it stands.
-#[test]
-fn the_values_of_refused_invoke_blocks_stay_text() {
-    let ping_json = r#"<tool_call>{"name":"ping"}</tool_call>"#;
-    let own = call(Flavor::Qwen4, "b");
-    let doc = |name: &str, value: &str| invoke(name, &format!("<parameter name=\"path\">{value}</parameter>\n"));
-    let nested = doc("other", &format!("\n{}\n{ping_json}\n", invoke("read", PATH_A)));
-    for example in [
-        doc("other", ping_json),
-        doc("other", &own),
-        doc("other", "<tool_call>{bad}</tool_call>"),
-        doc("other", "a </invoke> <tool_call>{\"name\":\"ping\"}</tool_call>"),
-        nested.clone(),
-        format!("{}\n{}", invoke("read", PATH_A), doc("other", ping_json)),
-        format!("Use {}\n{}", doc("read", ping_json), doc("read", "<tool_call>{bad}</tool_call>")),
-        format!("{}\nis the form.", doc("read", ping_json)),
-        format!("```xml\n{}\n```", doc("read", ping_json)),
-    ] {
-        for upstream in ["stop", "length"] {
-            let got = run(Flavor::Qwen4, &example, upstream);
-            assert_eq!((got.calls, got.content.as_str(), got.invalid), (vec![], example.as_str(), None), "{example}");
-            let got = run(Flavor::Qwen4, &format!("{example}\n{own}"), upstream);
-            assert_eq!((got.calls, got.invalid), (vec![read("b")], None), "{example}");
-            assert_eq!(got.content.trim_end(), example);
-        }
-        let got = run(Flavor::Qwen4, &format!("{own}\n{example}\n{own}"), "stop");
-        assert_eq!((got.calls, got.invalid), (vec![read("b"), read("b")], None), "{example}");
-    }
-    assert_eq!(run(Flavor::Qwen4, &doc("read", ping_json), "length").calls, [], "a cut turn");
-    assert_eq!(run(Flavor::Qwen4, &doc("read", ping_json), "stop").calls, [read(ping_json)]);
-    // A closed code block in a value does not hold the next block.
-    let closed = format!("{}\n{}", doc("read", "\n~~~\nx\n~~~\n"), invoke("ping", ""));
-    assert_eq!(run(Flavor::Qwen4, &closed, "stop").calls.len(), 2);
-    // A tag without a value is a mention, and so is a block that leaves the form. A call of the template after it stands.
-    let left = format!("<invoke name=\"read\">\n<parameter name=\"path\">{ping_json}</parameter>");
-    for mention in ["Use <invoke name=\"read\"> here.", "<invoke name=\"read\">", "Use <invoke> here.", &left] {
-        assert_eq!(run(Flavor::Qwen4, &format!("{mention}\n{own}"), "stop").calls, [read("b")], "{mention}");
-    }
-    // A value holds its text also when it has no end tag, or when it quotes parameters and blocks.
-    let open = "<invoke name=\"other\">\n<parameter name=\"path\">Example:\n";
-    for example in [
-        format!("{open}{ping_json}"),
-        format!("{open}{own}\n{own}"),
-        format!("{open}{}\n{ping_json}", invoke("read", PATH_A)),
-        doc("other", &format!("{own}\n{own}")),
-        doc("other", &format!("{PATH_A}and {ping_json}")),
-    ] {
-        for upstream in ["stop", "length"] {
-            let got = run(Flavor::Qwen4, &example, upstream);
-            assert_eq!((got.calls, got.content.as_str(), got.invalid), (vec![], example.as_str(), None), "{example}");
-        }
+        assert_eq!((got.calls, got.content.as_str(), got.reason.as_str(), got.invalid), (vec![], text.as_str(), "stop", None));
+        let got = run(Flavor::Qwen4, &format!("{text}\n{own}\n{holds_end}"), "stop");
+        assert_eq!((got.calls, got.content.trim_end()), (vec![read("b"), read("literal </invoke> text")], text.as_str()));
     }
 }
 
-/// White space that only Python knows (U+001C to U+001F) separates the parts of a tag, also in a value.
+/// White space that only Python knows (U+001C to U+001F) separates the parts of a tag, also in a value. A value without
+/// its end tag must not take the end tag of the next parameter.
 #[test]
 fn every_tag_reader_takes_the_same_white_space() {
-    let ping_json = r#"<tool_call>{"name":"ping"}</tool_call>"#;
     for space in [" ", "\n", "\u{a0}", "\u{1c}", "\u{1d}", "\u{1e}", "\u{1f}"] {
         let pair = format!("<parameter{space}name=\"path\">a</parameter>");
-        assert_eq!(run(Flavor::Qwen4, &invoke("read", &pair), "stop").calls, [read("a")], "{space:?}");
-        let block = format!("<invoke{space}name=\"read\">{pair}</invoke>");
-        for inner in [&pair, &block] {
-            let text = invoke("other", &format!("<parameter name=\"path\">{inner}\n{ping_json}</parameter>"));
-            let got = run(Flavor::Qwen4, &text, "stop");
-            assert_eq!((got.calls, got.content, got.invalid), (vec![], text, None), "{space:?}");
-        }
-        // A value without its end tag must not take the end tag of the next parameter.
+        assert_eq!(run(Flavor::Checkpoint, &invoke("read", &pair), "stop").calls, [read("a")], "{space:?}");
         let joined = invoke("read", &format!("<parameter name=\"path\">a\n{pair}"));
         assert_eq!(run(Flavor::Checkpoint, &joined, "stop").calls, [], "{space:?}");
         let joined = format!("<tool_call>read<arg_key>path</arg_key><arg_value>a<arg_key>offset</arg_key>{space}<arg_value>1</arg_value></tool_call>");
         assert_eq!(run(Flavor::Glm5Next, &joined, "stop").calls, [], "{space:?}");
     }
-}
-
-/// A value can mention single tags. The end tags of its block still end it, and only a call after the block stands.
-#[test]
-fn single_tags_in_an_invoke_value_do_not_move_its_end() {
-    let ping_json = r#"<tool_call>{"name":"ping"}</tool_call>"#;
-    let own = call(Flavor::Qwen4, "b");
-    for tag in [
-        "<parameter=path>",
-        "<parameter name=\"path\">",
-        "<parameter>",
-        "</parameter>",
-        "<parameter=path> and <parameter=offset>",
-        "<invoke name=\"read\">",
-        "</invoke>",
-        "a</parameter></invoke>",
-        "<tool_call>",
-    ] {
-        for value in [
-            format!("Use {tag} here"),
-            format!("Use {tag} here {ping_json}"),
-            format!("{ping_json} Use {tag} here"),
-            format!("Use {tag} here <tool_call>{{bad}}</tool_call> or {own}"),
-        ] {
-            let text = invoke("other", &format!("<parameter name=\"path\">{value}</parameter>\n"));
-            for upstream in ["stop", "length"] {
-                let got = run(Flavor::Qwen4, &text, upstream);
-                assert_eq!((got.calls, got.content.as_str(), got.invalid), (vec![], text.as_str(), None), "{text}");
-                let got = run(Flavor::Qwen4, &format!("{text}\n{own}"), upstream);
-                assert_eq!((got.calls, got.content.trim_end(), got.invalid), (vec![read("b")], text.as_str(), None), "{text}");
-            }
-        }
-    }
-}
-
-#[test]
-fn qwen4_invoke_calls_need_a_request_that_permits_them() {
-    let text = invoke("read", PATH_A);
-    let calls = |change: &dyn Fn(&mut ToolRequest)| {
-        let mut req = request();
-        change(&mut req);
-        [false, true].map(|stream| run_with(Flavor::Qwen4, &req, stream, &[&text], "stop").calls.len())
-    };
-    assert_eq!(calls(&|_| {}), [1, 1]);
-    assert_eq!(calls(&|req| req.constraint = true), [0, 0]);
-    assert_eq!(calls(&|req| req.tool_choice = Value::str("none")), [0, 0]);
-    let strict = r#"[{"type":"function","function":{"name":"read","strict":true,"parameters":{"type":"object",
-        "properties":{"path":{"type":"string"}},"required":["path"],"additionalProperties":false}}}]"#;
-    let strict = pyjson::loads(strict).unwrap().as_list().unwrap().to_vec();
-    assert_eq!(calls(&|req| req.tools = strict.clone()), [0, 0]);
 }
 
 /// The start tag after a call that lacks its end tag can be a mention. Only a call after it ends the first call.
@@ -1067,14 +901,6 @@ fn repeated_markers_take_linear_time() {
         (Flavor::Glm5Next, value("<tool_call>")),
         (Flavor::Qwen4, param("<tool_call>")),
         (Flavor::Checkpoint, (ping, "    ", "")),
-        (Flavor::Qwen4, ("", "<invoke name=\"read\">\n<parameter name=\"path\">\n", "")),
-        (Flavor::Qwen4, ("", "<invoke name=\"ping\">\n</invoke>\n", "")),
-        (Flavor::Qwen4, ("<invoke name=\"ping\">\n</invoke>", "\n", "x")),
-        (Flavor::Qwen4, ("", "<invoke name=\"read\">\n<parameter name=\"path\">\n", "</parameter></invoke>")),
-        (Flavor::Qwen4, ("", "<invoke name=\"read\">\n<parameter name=\"path\">a</parameter></invoke>x", "")),
-        (Flavor::Qwen4, ("x <invoke name=\"a\"><parameter name=\"b\">", "</invoke> ", "")),
-        (Flavor::Qwen4, ("<invoke> <tool_call>{\"name\":\"ping\"}</tool_call>", "</tool_call> ", "")),
-        (Flavor::Qwen4, ("<invoke> <tool_call>{\"name\":\"ping\"}</tool_call>", "<invoke name=\"a\"><parameter name=\"b\">", "")),
         (Flavor::DeepseekV41, ("<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"ping\">", "<｜DSML｜ ", "")),
         (Flavor::DeepseekV41, (block, "<｜DSML｜ calls>\n", block_end)),
         (Flavor::DeepseekV41, (block, "</｜DSML｜ calls>\n", block_end)),
@@ -1092,20 +918,6 @@ fn repeated_mentions_in_one_piece_take_linear_time() {
     for flavor in [Flavor::Checkpoint, Flavor::Qwen4] {
         let start = std::time::Instant::now();
         assert_eq!(run_with(flavor, &request(), true, &[&"<tool_call>x ".repeat(60_000)], "stop").calls, []);
-        if flavor == Flavor::Qwen4 {
-            for block in [
-                "<invoke name=\"a\"> x ",
-                "<invoke name=\"a\"><parameter name=\"b\">",
-                "<invoke name=\"a\"><parameter name=\"b\"></parameter> x ",
-                "<invoke name=\"a\"><parameter name=\"b\"></parameter></invoke> x ",
-                "<invoke name=\"a\"><parameter name=\"b\"><invoke name=\"c\"></parameter> x ",
-                "<invoke name=\"ping\"></invoke>\n",
-                "<invoke> <tool_call>{bad}</tool_call></invoke>",
-                "<invoke> <tool_call><function=ping></function></tool_call></invoke>",
-            ] {
-                assert_eq!(run_with(flavor, &request(), true, &[&block.repeat(30_000)], "stop").calls, [], "{block}");
-            }
-        }
         assert!(start.elapsed().as_secs() < 6, "{flavor:?} took {:?}", start.elapsed());
     }
 }
@@ -1154,12 +966,10 @@ fn fragments(flavor: Flavor) -> Vec<String> {
         parts.push("<tool_call>".into());
         parts.push("</tool_call>".into());
         parts.push(format!("\n{}", invoke("read", PATH_A)));
-        parts.push(format!("\n{}\n</function_calls>", invoke("ping", "")));
         parts.push("\n<invoke name=\"read\">".into());
         // On its own line: in a line, one tag of a given parameter is data in the value before it.
         parts.push(format!("\n{PATH_A}"));
         parts.push("</invoke>".into());
-        parts.push("\n```\n".into());
     }
     parts
 }
@@ -1190,68 +1000,7 @@ fn tokens(pieces: &[(&str, bool)], stream: bool, upstream: &str) -> (String, usi
     (content, calls, out.invalid.clone())
 }
 
-/// The value of an <invoke> example: text, call forms (also malformed ones), or more examples.
-fn example() -> impl Strategy<Value = String> {
-    let leaf = prop::sample::select(vec![
-        "text", "\n", "雪", r#"<tool_call>{"name":"ping"}</tool_call>"#, "<tool_call>{bad}</tool_call>", "<tool_call>",
-        "<parameter=path>", "Use <parameter name=\"path\"> here", "<parameter\u{1c}name=\"path\">a</parameter>",
-        "<tool_call>\n<function=ping>\n</function>\n</tool_call>", "Use <invoke name=\"read\"> here", "\n```\n", "\n~~~\n",
-    ])
-    .prop_map(String::from);
-    leaf.prop_recursive(3, 12, 3, |inner| {
-        let names = prop::sample::select(vec!["read", "ping", "other"]);
-        (names, prop::collection::vec(inner, 0..3))
-            .prop_map(|(name, values)| invoke(name, &format!("<parameter name=\"path\">{}</parameter>\n", values.concat())))
-    })
-}
-
 proptest! {
-    /// The parts are examples of the function "other", which is not available, and calls of the template. Only the calls
-    /// of the template count, and all other text stays.
-    #[test]
-    fn invoke_examples_hide_no_call_and_give_none(
-        parts in prop::collection::vec(prop::option::weighted(0.6, example()), 1..5),
-        cuts in prop::collection::vec(any::<usize>(), 0..16), length in any::<bool>(),
-    ) {
-        let (mut text, mut content, mut want) = (String::new(), String::new(), 0);
-        for (i, part) in parts.iter().enumerate() {
-            let shown = match part {
-                Some(value) => format!("\n{}\n", invoke("other", &format!("<parameter name=\"path\">{value}</parameter>\n"))),
-                None => format!("word{i}"),
-            };
-            text.push_str(&shown);
-            content.push_str(&shown);
-            if part.is_none() {
-                text.push_str(&call(Flavor::Qwen4, "b"));
-                want += 1;
-            }
-        }
-        text.push_str("end");
-        content.push_str("end");
-        for pieces in [vec![text.as_str()], cut(&text, &cuts), text.split_inclusive(|_| true).collect()] {
-            let got = run_with(Flavor::Qwen4, &request(), true, &pieces, if length { "length" } else { "stop" });
-            prop_assert_eq!((got.calls, got.invalid), (vec![read("b"); want], None), "{}", &text);
-            prop_assert_eq!(&got.content, &content);
-        }
-    }
-
-    /// No text in a value can move a call of that value out of it, also with single tags of each kind.
-    #[test]
-    fn no_call_leaves_the_value_of_an_invoke_example(
-        values in prop::collection::vec(prop_oneof![
-            example(),
-            prop::sample::select(vec!["</parameter>", "</invoke>", " x ", "</parameter></invoke>", "</tool_call>"]).prop_map(String::from),
-        ], 0..6),
-        name in prop::sample::select(vec!["read", "other"]), cuts in prop::collection::vec(any::<usize>(), 0..16),
-    ) {
-        let text = format!("Example: {}", invoke(name, &format!("<parameter name=\"path\">{}</parameter>\n", values.concat())));
-        for pieces in [vec![text.as_str()], cut(&text, &cuts)] {
-            let got = run_with(Flavor::Qwen4, &request(), true, &pieces, "stop");
-            prop_assert_eq!((got.calls, got.invalid), (vec![], None), "{}", &text);
-            prop_assert_eq!(&got.content, &text);
-        }
-    }
-
     /// Ordinary tokens spell the blocks, and some markers are real controls.
     #[test]
     fn spelled_blocks_give_one_result_for_every_split(
@@ -1299,35 +1048,6 @@ proptest! {
             for stream in [false, true] {
                 let got = tokens(&pieces, stream, upstream);
                 prop_assert_eq!(seen.get_or_insert_with(|| got.clone()), &got, "{:?}", pieces);
-            }
-        }
-    }
-
-    /// The <invoke> rule of Qwen 4, written a second time as a pattern: from the first tag to the end of the turn there
-    /// are only complete blocks, and each starts a line with at most three spaces before it.
-    #[test]
-    fn qwen4_invoke_calls_match_the_rule(
-        picks in prop::collection::vec(0usize..14, 0..8), cuts in prop::collection::vec(any::<usize>(), 0..12),
-    ) {
-        let (a, p, other) = (invoke("read", PATH_A), invoke("ping", ""), invoke("other", ""));
-        let pool = [
-            &a, &a, &p, &p, "\n", "\n", "\n", "  ", "    ", "\t", "x", "\n</function_calls>", &other,
-            "<invoke name=\"read\"><parameter name=\"path\">",
-        ];
-        let text: String = picks.iter().map(|&pick| pool[pick]).collect();
-        let block = format!("(?:{}|{})", regex::escape(&a), regex::escape(&p));
-        let rule = format!(r"\A{block}(?:\s*\n {{0,3}}{block})*\s*(?:</function_calls>\s*)?\z");
-        let (before, run) = text.split_at(text.find("<invoke").unwrap_or(text.len()));
-        let lead = before.rsplit('\n').next().unwrap();
-        let is_run = lead.len() <= 3 && lead.trim_matches(' ').is_empty() && regex::Regex::new(&rule).unwrap().is_match(run);
-        let want = if is_run { run.matches("<invoke").count() } else { 0 };
-        for pieces in [vec![text.as_str()], cut(&text, &cuts), text.split_inclusive(|_| true).collect()] {
-            for stream in [false, true] {
-                let got = run_with(Flavor::Qwen4, &request(), stream, &pieces, "stop");
-                prop_assert_eq!((got.calls.len(), got.invalid), (want, None), "{:?}", &text);
-                if want == 0 {
-                    prop_assert_eq!(&got.content, &text);
-                }
             }
         }
     }
