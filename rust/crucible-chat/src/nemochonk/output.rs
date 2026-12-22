@@ -34,8 +34,8 @@ pub struct Parser {
     error: Option<&'static str>,
     calls: Vec<Value>,
     forms: CallForms,
-    /// The prose after the calls of the group. It is content when the group does not fail.
-    prose: String,
+    /// The prose after each call of the group. It is content when the group does not fail.
+    prose: Vec<String>,
 }
 
 impl Default for Parser {
@@ -151,7 +151,7 @@ impl Parser {
             error: None,
             calls: Vec::new(),
             forms: CallForms::default(),
-            prose: String::new(),
+            prose: Vec::new(),
         }
     }
 
@@ -220,7 +220,7 @@ impl Parser {
         let calls = self.parse_call().or_else(|code| {
             let (calls, prose) = self.parse_other_form().ok_or(code)?;
             let prose = prose.to_string();
-            self.prose.push_str(&prose);
+            self.prose.push(prose);
             Ok(calls)
         });
         match calls {
@@ -329,8 +329,8 @@ impl Parser {
         }
     }
 
-    /// The prose after the calls of a group that did not fail.
-    pub fn take_prose(&mut self) -> String {
+    /// The prose after each call of a group that did not fail. Calls separate these texts.
+    pub fn take_prose(&mut self) -> Vec<String> {
         std::mem::take(&mut self.prose)
     }
 

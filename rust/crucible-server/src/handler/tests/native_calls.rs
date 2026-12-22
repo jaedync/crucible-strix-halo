@@ -564,13 +564,14 @@ proptest! {
                     text.push_str(&p);
                     after_payload = true;
                 }
-                Some(_) => {}
+                // A call that is no text separates the runs, so a stop string does not match across it.
+                Some(_) => text.push('\0'),
             }
         }
         let at = if stop { text.find("MARK") } else { None };
         let extra = if stop { r#","stop":["MARK"]"# } else { AUTO };
         let reply = inkling(extra, &input, !limit, if limit { "length" } else { "stop" });
-        prop_assert_eq!(&reply.content, &text[..at.unwrap_or(text.len())]);
+        prop_assert_eq!(&reply.content, &text[..at.unwrap_or(text.len())].replace('\0', ""));
         let sent = if failed || cut || at.is_some() { 0 } else { valid };
         prop_assert_eq!(reply.calls.len(), sent);
         let reason = if sent > 0 { "tool_calls" } else if cut && at.is_none() { "length" } else { "stop" };
@@ -624,6 +625,20 @@ fn a_stop_string_in_a_cut_closing_tag_ends_the_reply_before_the_token_limit() {
 fn a_stop_string_does_not_join_the_prose_around_an_inkling_call() {
     let reply = inkling(r#","stop":["MARK"]"#, &["tool:bad", "MA", "tool:x", "RK b", " tail"], true, "stop");
     assert_eq!((reply.content.as_str(), reply.reason.as_str()), ("badMAxRK b tail", "stop"));
+    let good = r#"tool:{"name":"ping","args":{}}"#;
+    for (blocks, content, count) in [
+        (vec!["MA", good, "RK"], "MARK", 1),
+        (vec![good, "MA", good, "RK"], "MARK", 2),
+        (vec!["MA", good, good, "RK"], "MARK", 2),
+    ] {
+        let reply = inkling(r#","stop":["MARK"]"#, &blocks, true, "stop");
+        assert_eq!((reply.content.as_str(), reply.reason.as_str()), (content, "tool_calls"), "{blocks:?}");
+        assert_eq!((reply.calls.len(), reply.invalid), (count, None), "{blocks:?}");
+    }
+    for call in ["tool:bad", good] {
+        let reply = inkling(r#","stop":["MARK"]"#, &["MA", call, "RK"], false, "length");
+        assert_eq!((reply.content.as_str(), reply.reason.as_str(), reply.calls.len()), ("MARK", "length", 0), "{call}");
+    }
 }
 
 #[test]

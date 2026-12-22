@@ -75,6 +75,8 @@ pub(super) struct Lenient {
     /// A policy fault can still refuse all calls: the content length at the first call, and the raw text from there.
     held: Option<(usize, String)>,
     prose_after_call: bool,
+    /// The number of examples with damaged tags (lenient_drift.rs).
+    examples: usize,
     /// Only the exact form of an advertised call counts.
     exact: bool,
     /// The text is no token stream, so DSML in it is spelled.
@@ -145,7 +147,14 @@ enum End {
 enum Step {
     Wait,
     Prose(usize),
-    Calls { calls: Vec<Value>, soft: Vec<&'static str>, end: usize },
+    /// A call with damaged tags that is text. Each one costs two readings of the text after it, so their number has the
+    /// limit MAX_CALLS too.
+    Example(usize),
+    Calls {
+        calls: Vec<Value>,
+        soft: Vec<&'static str>,
+        end: usize,
+    },
     Broken(&'static str),
 }
 
@@ -220,15 +229,13 @@ fn code_of(error: ToolError) -> ToolResult<&'static str> {
     }
 }
 
-/// The value close of a parameter. A cut value must not take its close from the next call.
+/// The value close of a parameter. A cut value must not take its close from the next call. The search for that call stays
+/// in the value, so a call with many parameters takes linear time.
 fn plain_close(text: &str, from: usize) -> Scan {
     let close = text[from..].find(PARAMETER_CLOSE).map(|i| from + i);
-    let end = text[from..].find(END).map(|i| from + i);
-    if let Some(end) = end.filter(|&end| close.is_none_or(|close| end < close)) {
-        let next = text[end..].find(START).map(|i| end + i);
-        if next.is_some_and(|next| close.is_none_or(|close| next < close)) {
-            return Scan::Broken;
-        }
+    let value = &text[from..close.unwrap_or(text.len())];
+    if value.find(END).is_some_and(|end| value[end..].contains(START)) {
+        return Scan::Broken;
     }
     close.map_or(Scan::Open, Scan::At)
 }
@@ -427,6 +434,13 @@ impl ToolOutput {
                     break;
                 }
                 Step::Prose(n) => {
+                    at = marker + n;
+                    self.note(&text[marker..at]);
+                    self.prose(&text[marker..at]);
+                }
+                Step::Example(_) if self.lenient.examples == MAX_CALLS => self.fail("too_many_calls"),
+                Step::Example(n) => {
+                    self.lenient.examples += 1;
                     at = marker + n;
                     self.note(&text[marker..at]);
                     self.prose(&text[marker..at]);

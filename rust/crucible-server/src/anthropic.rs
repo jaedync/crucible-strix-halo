@@ -362,7 +362,7 @@ fn chat_choice(value: &Value, body: &mut Dict) -> R<Value> {
         body.insert("parallel_tool_calls".into(), Value::Bool(!disable));
     }
     let kind = choice.get("type");
-    let named = choice.contains_key("name");
+    let named = given(value, "name").is_some();
     for word in ["auto", "none"] {
         if str_is(kind, word) && !named {
             return Ok(Value::str(word));

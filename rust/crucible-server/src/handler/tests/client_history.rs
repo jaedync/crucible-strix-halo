@@ -69,10 +69,13 @@ fn null_messages_fields_are_absent() {
             (r#""input":{}"#, r#""input":{},"caller":null,"cache_control":null"#),
             (r#""content":""}"#, r#""content":null,"is_error":null,"cache_control":null}"#),
             (r#"{"name":"read","input_schema""#, r#"{"type":null,"description":null,"name":"read","input_schema""#),
-            (r#"{"type":"auto"}"#, r#"{"type":"auto","disable_parallel_tool_use":null}"#),
+            (r#"{"type":"auto"}"#, r#"{"type":"auto","name":null,"disable_parallel_tool_use":null}"#),
         ],
     );
     assert!(prompt("/v1/messages", &plain.replace(r#""input":{}"#, r#""input":[]"#)).is_err());
+    for choice in [r#"{"type":"auto","name":"read"}"#, r#"{"type":"tool","name":null}"#] {
+        assert!(prompt("/v1/messages", &plain.replace(r#"{"type":"auto"}"#, choice)).is_err(), "{choice}");
+    }
 }
 
 #[test]

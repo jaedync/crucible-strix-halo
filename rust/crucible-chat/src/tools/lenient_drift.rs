@@ -16,6 +16,7 @@ use super::super::super::schema::WorkBudget;
 use super::super::super::{malformed, ToolResult};
 use super::super::{Flavor, ToolOutput};
 use super::{cut, named_tag, named_tag_grows, re, End, Form, Scan, Step};
+use crate::deepseekv41::dsml::respell::last_block_close;
 use crate::glm5next::{self, ARG_KEY_START, ARG_VALUE_START};
 use crate::pyjson;
 use crate::pystr;
@@ -75,12 +76,23 @@ pub(super) fn known_name(raw: &str, known: impl Fn(&str) -> bool) -> &str {
 }
 
 /// The end tag of a value: (its index, the index after it). A tag with white space in it counts only where the text
-/// after it goes on with the tags of the call. Else it is data.
+/// after it goes on with the tags of the call. Else it is data. A second end tag directly after it can be a copy, so the
+/// value ends at the first, and the caller refuses the second.
 fn value_end(text: &str, from: usize, tag: &str, follows: impl Fn(usize) -> bool) -> Option<(usize, usize)> {
-    text[from..].match_indices(stem(tag)).map(|(i, _)| from + i).find_map(|at| {
-        let Spaced::At(next) = spaced(text, at, tag) else { return None };
-        (next - at == tag.len() || follows(space_end(text, next))).then_some((at, next))
-    })
+    for (i, _) in text[from..].match_indices(stem(tag)) {
+        let at = from + i;
+        let Spaced::At(next) = spaced(text, at, tag) else { continue };
+        let after = space_end(text, next);
+        if next - at == tag.len() || follows(after) {
+            return Some((at, next));
+        }
+        match spaced(text, after, tag) {
+            Spaced::At(_) => return Some((at, next)),
+            Spaced::Grows => return None,
+            Spaced::No => {}
+        }
+    }
+    None
 }
 
 /// One text is the start of the other.
@@ -139,17 +151,19 @@ impl ToolOutput {
         if self.lenient.exact || text[at..].starts_with(INVOKE_START) {
             return Ok(Step::Broken(code));
         }
+        let mut template = false;
         let step = match self.flavor {
             Flavor::DeepseekV41 => self.drift_dsml(text, end)?,
-            Flavor::Hy4 => self.drift_hy4(text, at, end)?,
+            Flavor::Hy4 => self.drift_hy4(text, at, end, &mut template)?,
             _ => self.drift_tags(text, at + START.len(), end)?,
         };
         Ok(match step {
             Step::Wait => Step::Wait,
+            Step::Calls { .. } if template => step,
             Step::Calls { calls, soft, end: stop } if !soft.contains(&"unknown_function") => {
                 match self.is_example(text, stop, end) {
                     None => Step::Wait,
-                    Some(true) => Step::Prose(stop - at),
+                    Some(true) => Step::Example(stop - at),
                     Some(false) => Step::Calls { calls, soft, end: stop },
                 }
             }
@@ -157,8 +171,8 @@ impl ToolOutput {
         })
     }
 
-    /// The call that ends at text[..stop] is an example: it is in a code block or a quote, or it is a part of a line of prose.
-    /// None: the text after it decides.
+    /// The call that ends at text[..stop] is an example: it is in a code block or a quote, or its line has other text after
+    /// it. More calls can come between, so that a line of calls has one result. None: the text after it decides.
     fn is_example(&self, text: &str, stop: usize, end: End) -> Option<bool> {
         let mut lines = self.lenient.lines;
         if self.flavor == Flavor::DeepseekV41 {
@@ -169,9 +183,6 @@ impl ToolOutput {
         if lines.example() {
             return Some(true);
         }
-        if lines.starts_line() {
-            return Some(false);
-        }
         let rest = &text[stop..];
         let line = rest.split(['\r', '\n']).next().unwrap_or("");
         let after = pystr::lstrip(line);
@@ -181,10 +192,26 @@ impl ToolOutput {
             Flavor::Hy4 => CALLS,
             _ => START,
         };
-        if open && marker.starts_with(after) {
+        if open && overlaps(after, marker) {
             return None;
         }
-        Some(!after.is_empty() && !after.starts_with(marker))
+        let last = if after.starts_with(marker) { self.last_call_end(line) } else { Some(0) };
+        let text = last.map_or("", |last| &line[last..]);
+        // A call that starts on this line and ends on a later one is no text of the line.
+        Some(!pystr::strip(text.split(marker).next().unwrap_or("")).is_empty())
+    }
+
+    /// The index after the last end tag of a call in line.
+    fn last_call_end(&self, line: &str) -> Option<usize> {
+        let tag = match self.flavor {
+            Flavor::DeepseekV41 => return last_block_close(line),
+            Flavor::Hy4 => CALLS_END,
+            _ => END,
+        };
+        line.rmatch_indices(stem(tag)).find_map(|(at, _)| match spaced(line, at, tag) {
+            Spaced::At(next) => Some(next),
+            _ => None,
+        })
     }
 
     /// Refuse a call with an argument key that only the second reading can repair.
@@ -405,11 +432,17 @@ impl ToolOutput {
         self.calls_step(checked, soft, at + stop, Form::Exact)
     }
 
-    fn drift_hy4(&self, text: &str, at: usize, end: End) -> ToolResult<Step> {
+    /// template: set for a block in the template's form. The first reading refuses such a block when a value holds an end
+    /// tag of a call. It is no damaged block, so the rules for damaged calls do not apply.
+    fn drift_hy4(&self, text: &str, at: usize, end: End, template: &mut bool) -> ToolResult<Step> {
         let (mut index, mut bodies, mut form) = (space_end(text, at + CALLS.len()), Vec::new(), Form::Other);
+        let mut exact = true;
         let stop = loop {
             match spaced(text, index, CALLS_END) {
-                Spaced::At(stop) if !bodies.is_empty() => break stop,
+                Spaced::At(stop) if !bodies.is_empty() => {
+                    *template = exact && text[index..stop] == *CALLS_END;
+                    break stop;
+                }
                 Spaced::Grows if !bodies.is_empty() && end == End::Turn => {
                     form = Form::Unended;
                     break text.len();
@@ -426,19 +459,24 @@ impl ToolOutput {
                 Err(Miss::Open) => return Ok(cut(end)),
                 Err(Miss::Off) => return Ok(Step::Broken("parameter_tag")),
             };
-            bodies.push(body);
+            let from = index;
             index = match ends {
-                Ends::Tag(next) => next,
+                Ends::Tag(next) => {
+                    exact &= text[from..next] == format!("{CALL}{body}{CALL_END}");
+                    next
+                }
                 Ends::Next(next) => {
                     form = Form::Unended;
                     next
                 }
                 Ends::Text if end == End::Turn => {
                     form = Form::Unended;
-                    break text.len();
+                    text.len()
                 }
                 Ends::Text => return Ok(cut(end)),
             };
+            bodies.push(body);
+            exact &= form == Form::Other;
             index = space_end(text, index);
         };
         let (mut soft, mut b) = (Vec::new(), WorkBudget::new());

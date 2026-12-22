@@ -10,6 +10,9 @@ use proptest::prelude::*;
 
 const FLAVORS: [Flavor; 5] = [Flavor::Checkpoint, Flavor::Qwen4, Flavor::Glm5Next, Flavor::Hy4, Flavor::DeepseekV41];
 
+/// The examples with a fault that one output can have.
+const MAX_EXAMPLES: usize = 128;
+
 const READ: &str = r#"{"path":{"type":"string"},"offset":{"type":"integer"}}"#;
 
 fn request_with(properties: &str, strict: bool) -> ToolRequest {
@@ -225,6 +228,8 @@ fn an_example_with_a_fault_is_text() {
                 ("Write `", "` to read."),
                 ("Write \"", "\"."),
                 ("Write ", " to read."),
+                ("", " is how you read."),
+                ("  ", " is how you read.\n"),
                 ("> ", "\n"),
             ] {
                 let example = format!("{before}{text}{after}");
@@ -233,6 +238,29 @@ fn an_example_with_a_fault_is_text() {
                 // The example does not end the calls.
                 let got = run(flavor, &format!("{example}\nNow:\n{}", call(flavor)), "stop");
                 assert_eq!(got.calls, both(), "{flavor:?} {example}");
+            }
+        }
+    }
+}
+
+/// One line of calls has one result: text after the last call makes each damaged call before it an example.
+#[test]
+fn text_after_the_last_call_of_a_line_decides_for_all_its_calls() {
+    for flavor in FLAVORS {
+        let text = match flavor {
+            Flavor::Glm5Next => "<tool_call>read<arg_key>path</arg_key ><arg_value>a</arg_value></tool_call>".into(),
+            Flavor::Hy4 => hy4_block(&hy4_read("a")).replace(CALL_END, "</tool_call:opensource >"),
+            Flavor::DeepseekV41 => "<｜DSML｜tool_calls><｜DSML｜invoke name='read'><｜DSML｜parameter name=\"path\" string=\"true\">a</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜tool_calls>".into(),
+            _ => "<tool_call><function=\"read\"><parameter=path>a</parameter></function></tool_call>".to_string(),
+        };
+        for before in ["", "Write "] {
+            for (after, count) in [("", 2), ("\nDone.", 2), (" to read.", 0), (" to read.\n", 0)] {
+                let line = format!("{before}{text} {text}{after}");
+                let got = run(flavor, &line, "stop");
+                assert_eq!((got.calls.len(), got.invalid.as_deref()), (count, None), "{flavor:?} {line}");
+                if count == 0 {
+                    assert_eq!(got.content, line, "{flavor:?}");
+                }
             }
         }
     }
@@ -314,6 +342,25 @@ fn a_damaged_end_tag_never_joins_two_parameters() {
     }
 }
 
+/// A damaged DSML end tag without the "<" of the next tag, with each spelling of the attributes that the reader takes.
+#[test]
+fn a_dsml_end_tag_that_lost_its_bracket_never_joins_two_parameters() {
+    for space in ["", " ", "  "] {
+        for attributes in [
+            "name=\"offset\" string=\"false\"",
+            "name = 'offset' string=false",
+            "name= 'offset'  string = 'false'",
+            "string=false name='offset'",
+            "string = \"false\" name = \"offset\"",
+        ] {
+            let text = format!("<｜DSML｜tool_calls><｜DSML｜invoke name=\"read\"><｜DSML｜parameter name=\"path\" string=\"true\">a</｜DSML｜param｜DSML｜{space}parameter {attributes}>3</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜tool_calls>");
+            let got = run(Flavor::DeepseekV41, &text, "stop");
+            assert_eq!((got.calls.len(), got.content.as_str()), (0, text.as_str()));
+            assert_eq!(got.invalid.as_deref(), Some("incomplete_call"), "{text}");
+        }
+    }
+}
+
 /// White space in an end tag is data when more of the value follows it.
 #[test]
 fn a_spaced_end_tag_in_a_value_is_data() {
@@ -337,7 +384,31 @@ fn a_spaced_end_tag_in_a_value_is_data() {
     }
 }
 
+/// Two end tags after a value: the first can be data or a second copy. The call has no safe reading, so it is text.
+#[test]
+fn a_repeated_end_tag_never_becomes_a_part_of_the_value() {
+    for flavor in FLAVORS {
+        let (end, call_end) = match flavor {
+            Flavor::Glm5Next => ("</arg_value>", "</tool_call>"),
+            Flavor::Hy4 => (ARG_VALUE_END, CALL_END),
+            Flavor::DeepseekV41 => ("</｜DSML｜parameter>", "</｜DSML｜invoke>"),
+            _ => ("</parameter>", "</function>"),
+        };
+        let spaced = |tag: &str, space: &str| format!("{}{space}>", &tag[..tag.len() - 1]);
+        for (first, gap, second) in [(" ", "", " "), ("\n", "\n", " "), (" ", " ", ""), ("", "", " ")] {
+            let tags = format!("{}{gap}{}", spaced(end, first), spaced(end, second));
+            let text = call(flavor).replace(end, &tags).replace(call_end, &spaced(call_end, " "));
+            let got = run(flavor, &text, "stop");
+            assert_eq!((got.calls.len(), got.content.as_str()), (0, text.as_str()), "{flavor:?} {text}");
+        }
+    }
+}
+
 // ---- Hy4: the reader of the other tag families ----
+
+fn hy4_block(calls: &str) -> String {
+    format!("{CALLS}{calls}{CALLS_END}")
+}
 
 fn hy4_read(path: &str) -> String {
     format!("{CALL}read{ARG_KEY}path{ARG_KEY_END}{ARG_VALUE}{path}{ARG_VALUE_END}{CALL_END}")
@@ -358,6 +429,24 @@ fn hy4_prose_around_and_between_blocks_stays_content() {
     // A mention of the tag is prose.
     let got = run(Flavor::Hy4, &format!("The tag {CALLS} opens a block. {}", block("a")), "stop");
     assert_eq!((got.calls.len(), got.invalid), (1, None));
+}
+
+/// A call in the form of the template is a call in each place and for each name, also with end tags in its value.
+#[test]
+fn a_hy4_template_call_with_end_tags_in_a_value_stays_exact() {
+    for value in [format!("a{CALL_END}b"), format!("a{CALL_END}{CALLS_END}b"), CALL_END.to_string()] {
+        let want = format!("{{\"path\":{}}}", pyjson::dumps(&Value::str(value.as_str())));
+        let block = hy4_block(&hy4_read(&value));
+        for (before, after) in [("", ""), ("Look. ", " Done."), ("```\n", "\n```")] {
+            let got = run(Flavor::Hy4, &format!("{before}{block}{after}"), "stop");
+            assert_eq!((got.calls, got.invalid.as_deref()), (vec![read(&want)], None), "{before}{block}");
+        }
+        let got = run(Flavor::Hy4, &block.replace("read", "other"), "stop");
+        assert_eq!(got.calls, [("other".to_string(), want)], "{block}");
+        // The value of a call must not take the end tag of the next call.
+        let joined = hy4_block(&format!("{}{}", hy4_read(&value).replace(ARG_VALUE_END, ""), hy4_read("b")));
+        assert_eq!(run(Flavor::Hy4, &joined, "stop").calls, [], "{joined}");
+    }
 }
 
 /// A client must not get a part of a call, and a turn that the model ended has no reason "length".
@@ -460,6 +549,7 @@ fn repeated_damaged_tags_take_linear_time() {
         (Flavor::Qwen4, "", "<tool_call><function=\"read\"><parameter='path'>"),
         (Flavor::Qwen4, "", "<tool_call><function=\"ping\"></function ></tool_call >x\n"),
         (Flavor::Glm5Next, "<tool_call>read<arg_key>path</arg_key><arg_value>", "</arg_value >x"),
+        (Flavor::Checkpoint, "<tool_call><function=ping>", "<parameter=a>x</parameter>"),
         (Flavor::Glm5Next, "", "<tool_call>ping</tool_call >x\n"),
         (Flavor::Hy4, "<tool_calls:opensource><tool_call:opensource>read<arg_key:opensource>path</arg_key:opensource><arg_value:opensource>", "</arg_value:opensource >x"),
         (Flavor::Hy4, "", "<tool_calls:opensource>x"),
@@ -472,6 +562,40 @@ fn repeated_damaged_tags_take_linear_time() {
         run_with(flavor, &request(), true, &pieces, "stop");
         run_with(flavor, &request(), true, &[&pieces.concat()], "stop");
         assert!(start.elapsed().as_secs() < 12, "{flavor:?} {piece:?} took {:?}", start.elapsed());
+    }
+}
+
+/// Examples do not end the calls, so each one gets both readings. An output has a limit of examples, as it has of calls.
+#[test]
+fn repeated_examples_with_a_fault_take_linear_time() {
+    let hy4 = format!("{CALLS}{CALL}ping</tool_call:opensource >{CALLS_END}\n");
+    for (flavor, piece, end) in [
+        (Flavor::Hy4, hy4.as_str(), ""),
+        (Flavor::Checkpoint, "<tool_call><function=read><parameter=path>a</parameter ></function></tool_call>\n", ""),
+        (Flavor::Qwen4, "<tool_call><function=read><parameter=\"path\">a</parameter></function></tool_call >\n", "</tool_call>"),
+        // Each exact reading goes through all later examples.
+        (Flavor::Checkpoint, "<tool_call><function=ping><parameter=a>a</parameter ></function></tool_call ></parameter><parameter=b>\n", "</tool_call>"),
+        (Flavor::Glm5Next, "<tool_call>read<arg_key>path</arg_key ><arg_value>a</arg_value></tool_call >\n", "</tool_call>"),
+        (Flavor::DeepseekV41, "<｜DSML｜tool_calls><｜DSML｜invoke name='read'><｜DSML｜parameter name='path'>a</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜tool_calls >\n", ""),
+    ] {
+        for (head, lead) in [("```xml\n", ""), ("Text:\n\n", "    ")] {
+            let piece = format!("{lead}{piece}");
+            // Up to the limit, the examples are plain text and a later call counts.
+            let few = format!("{head}{}{end}", piece.repeat(MAX_EXAMPLES));
+            let got = run_with(flavor, &request(), false, &[&few], "stop");
+            assert_eq!((got.calls.len(), got.invalid.as_deref()), (0, None), "{flavor:?} {piece}");
+            assert_eq!(got.content, few);
+            let start = std::time::Instant::now();
+            let pieces: Vec<&str> = [head].into_iter().chain(std::iter::repeat_n(piece.as_str(), 6_000)).chain([end]).collect();
+            let whole = pieces.concat();
+            for pieces in [pieces, vec![&whole]] {
+                let got = run_with(flavor, &request(), true, &pieces, "stop");
+                assert_eq!((got.calls.len(), got.reason.as_str()), (0, "stop"), "{flavor:?} {piece}");
+                assert_eq!(got.invalid.as_deref(), Some("too_many_calls"), "{flavor:?} {piece}");
+                assert_eq!(got.content, whole);
+            }
+            assert!(start.elapsed().as_secs() < 12, "{flavor:?} {piece:?} took {:?}", start.elapsed());
+        }
     }
 }
 
@@ -524,9 +648,10 @@ proptest! {
             let upstream = if length { "length" } else { "stop" };
             let whole = run_with(flavor, &request(), false, &[&text], upstream);
             prop_assert!(length || whole.reason != "length");
-            // No value of the pool holds a tag, so a value with one comes from two parameters.
+            // No value of the pool holds a start tag, so a value with one comes from two parameters. A damaged end tag
+            // with text after it is data.
             for (_, arguments) in &whole.calls {
-                prop_assert!(!["parameter", "arg_", "tool_call"].iter().any(|tag| arguments.contains(tag)), "{:?} {arguments} {text:?}", flavor);
+                prop_assert!(!["<parameter", "<arg_", "<tool_call", "<function", "<｜DSML｜"].iter().any(|tag| arguments.contains(tag)), "{:?} {arguments} {text:?}", flavor);
             }
             for pieces in [cut(&text, &cuts), text.split_inclusive(|_| true).collect()] {
                 for stream in [false, true] {

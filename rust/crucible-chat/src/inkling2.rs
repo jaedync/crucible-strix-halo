@@ -677,12 +677,14 @@ fn check_finite_json(value: &Value) -> std::result::Result<(), String> {
 /// The argument field of the template, and the names that models take from other APIs.
 const ARGUMENT_FIELDS: [&str; 3] = ["args", "arguments", "parameters"];
 
-/// Whether the payload has the form of the template. A field that can hold the arguments in the wrong place must not get
-/// lost, so it makes the payload another form.
+/// Whether the payload has the form of the template. Another field can hold an argument in the wrong place, which must
+/// not get lost, so it makes the payload another form.
 fn template_form(obj: &Dict) -> bool {
-    let given = |key: &str| obj.get(key).is_some_and(|value| !value.is_null());
-    let known = |key: &String| matches!(key.as_str(), "name" | "args" | "id" | "type") || !given(key);
-    !given("arguments") && !given("parameters") && (given("args") || obj.keys().all(known))
+    obj.iter().all(|(key, value)| match key.as_str() {
+        "name" | "args" | "id" => true,
+        "type" => value.is_null() || value.as_str() == Some("function"),
+        _ => value.is_null(),
+    })
 }
 
 fn parse_tool_call_payload(payload: &str, forms: &CallForms) -> std::result::Result<(String, String), String> {

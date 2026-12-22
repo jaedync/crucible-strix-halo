@@ -89,8 +89,8 @@ pub struct CompletionResponse {
     nemochonk: Option<Box<crucible_chat::nemochonk::Parser>>,
     /// The reason code of a native call group that went out as content.
     native_invalid: Option<&'static str>,
-    /// Inkling prose after its first call, and the stop strings in it.
-    held_prose: String,
+    /// The runs of the Inkling prose after its first call (NativeCalls::plain), and the stop strings in the latest run.
+    held_prose: Vec<String>,
     held_stop: StopSequences,
     held_run: usize,
     pub reasoning_tokens: i64,
@@ -114,8 +114,9 @@ struct NativeCalls {
     calls: Result<Vec<Value>, &'static str>,
     /// The model's text of the group. It becomes content when the reply cannot use the calls.
     held: String,
-    /// The held text that is content when the group does not fail.
-    plain: String,
+    /// The held text that is content when the group does not fail, in runs with a call between them. The first run
+    /// continues the answer. A stop string is in one run: the client does not see the text of two runs as one.
+    plain: Vec<String>,
     eos_seen: bool,
 }
 
@@ -253,7 +254,7 @@ impl CompletionResponse {
             inkling,
             nemochonk,
             native_invalid: None,
-            held_prose: String::new(),
+            held_prose: vec![String::new()],
             held_stop: StopSequences::new(&stop),
             held_run: 0,
             reasoning_tokens: 0,
@@ -576,7 +577,7 @@ impl CompletionResponse {
     /// The calls and deltas of a native group, and the held text for the content. A failed group is text, as in
     /// ToolOutput::finish.
     /// Native JSON calls are atomic. Never emit a partial group, even when its first call is valid.
-    fn check_native(&mut self, native: NativeCalls, upstream: &str) -> Res<(Vec<Value>, Vec<Value>, String)> {
+    fn check_native(&mut self, native: NativeCalls, upstream: &str) -> Res<(Vec<Value>, Vec<Value>, Vec<String>)> {
         if self.stop_filter.stopped {
             return Ok(Default::default());
         }
@@ -601,7 +602,7 @@ impl CompletionResponse {
             Ok((calls, deltas)) => Ok((calls, deltas, native.plain)),
             Err(code) => {
                 self.native_invalid = Some(code);
-                Ok((vec![], vec![], native.held))
+                Ok((vec![], vec![], vec![native.held]))
             }
         }
     }
@@ -623,10 +624,17 @@ impl CompletionResponse {
             let held = parser.take_held();
             // Without calls, the held text is an answer that started inside the reasoning.
             let no_calls = calls.as_ref().is_ok_and(Vec::is_empty);
-            let (held, plain) = if no_calls { (String::new(), held) } else { (held, parser.take_prose()) };
+            let (held, plain) = if no_calls {
+                (String::new(), vec![held])
+            } else {
+                (held, std::iter::once(String::new()).chain(parser.take_prose()).collect())
+            };
             // The parser gives the prose after a call at the end. A stop string in it came before the token limit.
             if calls.is_ok() && !no_calls {
-                self.held_stop.feed(&plain);
+                for run in &plain {
+                    self.held_stop.feed(run);
+                    self.held_stop.flush();
+                }
                 if self.held_stop.stopped {
                     upstream = "stop";
                 }
@@ -641,7 +649,8 @@ impl CompletionResponse {
             let parser = self.inkling.as_mut().expect("Inkling response");
             let (tail, answer, mut native) = inkling::finish(parser, upstream);
             // At the output end, the parser releases a partial tag as text. A stop string can be in it.
-            self.held_stop.feed(&native.plain);
+            let last = native.plain.concat();
+            self.held_stop.feed(&last);
             if self.stopped() {
                 upstream = "stop";
             } else if upstream == "length" && !native.eos_seen {
@@ -649,7 +658,8 @@ impl CompletionResponse {
                 // out.
                 native.held.clear();
             }
-            native.plain = std::mem::take(&mut self.held_prose) + &native.plain;
+            native.plain = std::mem::take(&mut self.held_prose);
+            native.plain.last_mut().expect("one run or more").push_str(&last);
             self.think.reasoning.push_str(&tail);
             self.think.enabled |= !self.think.reasoning.is_empty();
             (reasoning + &tail, answer, Some(native))
@@ -666,9 +676,14 @@ impl CompletionResponse {
         let native_cut = upstream == "length" && native.is_some() && !eos_seen;
         let native = match native {
             Some(native) => {
-                let (mut calls, mut deltas, text) = self.check_native(native, upstream)?;
+                let (mut calls, mut deltas, runs) = self.check_native(native, upstream)?;
                 // A stop string applies to this text too. The tag parsers get their text after the filter.
-                tail.push_str(&self.stop_filter.feed(&text));
+                for (index, run) in runs.iter().enumerate() {
+                    if index > 0 {
+                        tail.push_str(&self.stop_filter.flush());
+                    }
+                    tail.push_str(&self.stop_filter.feed(run));
+                }
                 if self.stop_filter.stopped {
                     calls.clear();
                     deltas.clear();

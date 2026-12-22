@@ -51,7 +51,8 @@ impl ToolOutput {
                 Spelled::None if !opened => return Ok(()),
                 Spelled::None => {}
             }
-            match self.read_dsml(end)? {
+            let step = self.read_dsml(end)?;
+            match step {
                 Step::Calls { calls, .. } if self.lenient.calls.len() + calls.len() > MAX_CALLS => {
                     self.fail("too_many_calls")
                 }
@@ -60,7 +61,9 @@ impl ToolOutput {
                     self.dsml_prose.skip(end);
                     self.accept(calls, soft, &raw);
                 }
-                Step::Prose(end) => {
+                Step::Example(_) if self.lenient.examples == MAX_CALLS => self.fail("too_many_calls"),
+                Step::Prose(end) | Step::Example(end) => {
+                    self.lenient.examples += usize::from(matches!(step, Step::Example(_)));
                     let raw: String = self.pending.drain(..end).collect();
                     self.dsml_prose.skip(end);
                     self.note(&raw);

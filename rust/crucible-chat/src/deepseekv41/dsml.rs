@@ -1814,9 +1814,11 @@ fn block_boundary(raw: &str, markers: Markers<'_>) -> Option<usize> {
     None
 }
 
-/// A damaged parameter end tag that runs into the tag of the next parameter.
+/// A damaged parameter end tag that runs into the tag of the next parameter, in each spelling that respell.rs reads.
 static DAMAGED_CLOSE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"</｜DSML｜[\sa-z]*<?｜?[A-Z]*｜?\s?[a-z]*\s+name=["']([^"']*)["']"#).expect("a valid pattern")
+    let string = r#"(?:string\s*=\s*["']?(?:true|false)["']?\s+)?"#;
+    let tag = r"</｜DSML｜[\sa-z]*<?｜?[A-Z]*｜?\s*[a-z]*";
+    Regex::new(&format!(r#"{tag}\s+{string}name\s*=\s*["']([^"']*)["']"#)).expect("a valid pattern")
 });
 
 /// True if a value took its end tag from a later parameter: it holds an invoke tag and its first parameter tag, a line

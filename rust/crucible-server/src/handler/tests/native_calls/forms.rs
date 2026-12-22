@@ -74,6 +74,19 @@ fn an_inkling_call_never_loses_its_arguments() {
         assert_eq!((reply.content, reply.reason.as_str(), reply.calls.len()), (payload, "stop", 0));
         assert_eq!(reply.invalid.as_deref(), Some("invalid_json"), "{fields}");
     }
+    // The template's field does not hide a field next to it.
+    for payload in [
+        r#"{"name":"read","args":{},"path":"a"}"#,
+        r#"{"name":"read","args":{"path":"a"},"offset":3}"#,
+        r#"{"name":"read","type":"bogus","args":{"path":"a"}}"#,
+        r#"{"name":"put","args":{"path":"a"},"offset":3}"#,
+    ] {
+        let reply = ink(payload);
+        assert_eq!((reply.content.as_str(), reply.calls.len()), (payload, 0));
+        assert_eq!(reply.invalid.as_deref(), Some("invalid_json"));
+    }
+    let reply = ink(r#"{"name":"read","type":"function","id":"x","args":{"path":"a"},"note":null}"#);
+    assert_eq!(reply.calls, calls(&[("read", PATH)]));
     // A strict tool takes the template's form only.
     let reply = ink(&format!(r#"{{"name":"put","arguments":{PATH}}}"#));
     assert_eq!((reply.calls.len(), reply.invalid.as_deref()), (0, Some("invalid_json")));
@@ -141,6 +154,22 @@ fn a_stop_string_in_the_prose_after_a_nano_call_ends_the_reply() {
             assert_eq!((reply.content.as_str(), reply.reason.as_str(), reply.invalid), ("\nDone ", "stop", None));
         }
     }
+}
+
+/// A call separates the text around it, so no stop string matches across it.
+#[test]
+fn a_stop_string_does_not_join_the_prose_around_a_nano_call() {
+    let call = ["[TOOL_CALLS]", "read", "[ARGS]", PATH];
+    let pieces = [&["MA"], &call[..], &["\nRK", ""]].concat();
+    let reply = nemo(r#","stop":["MA\nRK"]"#, &pieces, "stop");
+    assert_eq!((reply.content.as_str(), reply.reason.as_str(), reply.invalid), ("MA\nRK", "tool_calls", None));
+    assert_eq!(reply.calls, calls(&[("read", PATH)]));
+    let pieces = [&call[..], &["\nNext."], &call, &["\nDone.", ""]].concat();
+    let reply = nemo(r#","stop":["\nNext.\nDone."]"#, &pieces, "stop");
+    assert_eq!((reply.content.as_str(), reply.reason.as_str(), reply.calls.len()), ("\nNext.\nDone.", "tool_calls", 2));
+    // A stop string in one run still ends the reply.
+    let reply = nemo(r#","stop":["Next"]"#, &pieces, "stop");
+    assert_eq!((reply.content.as_str(), reply.reason.as_str(), reply.calls.len()), ("\n", "stop", 0));
 }
 
 #[test]

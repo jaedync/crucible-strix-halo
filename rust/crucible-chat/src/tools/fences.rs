@@ -88,11 +88,6 @@ impl Lines {
         let indented = strict.line.at == At::Lead && strict.line.column > 3;
         fenced(strict) || fenced(loose) || indented || loose.line.quote
     }
-
-    /// Only white space stands before this place in its line.
-    pub(crate) fn starts_line(&self) -> bool {
-        self.0[0].line.at == At::Lead
-    }
 }
 
 impl Reading {

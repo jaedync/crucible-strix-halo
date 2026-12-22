@@ -169,7 +169,7 @@ pub(crate) fn last_block_close(text: &str) -> Option<usize> {
 }
 
 /// The end tag of a value, and false if the text after it can still show that the tag is data. A tag with a fault
-/// counts only where the tags of the block go on after it.
+/// counts only where the tags of the block go on after it. A second end tag can be a copy: respell then has no block.
 pub(crate) fn value_end(text: &str, from: usize, markers: Markers<'_>) -> Option<(Span, bool)> {
     let real = |(i, _): &(usize, &str)| markers.at(from + i + 2);
     text[from..].match_indices(MARK_CLOSE).filter(real).find_map(|(i, _)| {
@@ -180,7 +180,7 @@ pub(crate) fn value_end(text: &str, from: usize, markers: Markers<'_>) -> Option
         let Probe::Ok((Tag::ParamEnd, end)) = tag_at(text, start) else { return None };
         let next = text.len() - pystr::lstrip(&text[end..]).len();
         let sure = match tag_at(text, next) {
-            Probe::Ok((Tag::ParamEnd | Tag::Calls, _)) | Probe::No => next == text.len(),
+            Probe::Ok((Tag::Calls, _)) | Probe::No => next == text.len(),
             Probe::Ok((tag, _))
                 if !markers.at(next + if matches!(tag, Tag::Invoke(_) | Tag::Param(_)) { 1 } else { 2 }) =>
             {

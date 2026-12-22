@@ -777,8 +777,10 @@ Without a grammar, the server also reads these call forms, which other models an
   reasoning or in the value of a DSML parameter stays text.
 
 A call with damaged tags (the end tags, names and attributes above) is text when it is an example: in a Markdown code
-block or a `>` quote, or in a line that has other text after it. A call in the exact form of the template is a call in
-those places too, because models put it directly after a code block.
+block or a `>` quote, or in a line that has other text after it. Text after the last call of a line counts for all calls
+of that line. A call in the exact form of the template is a call in those places too, because models put it directly
+after a code block. One output can have 128 of these examples. The next one ends the calls (`too_many_calls`), so the
+reader takes linear time.
 
 A parameter value without its end tag must not take the end tag of the next call. A value that contains the start of
 another call up to its first parameter (for example `<function=read><parameter=path>`), a line that starts with the tag
@@ -822,7 +824,8 @@ The reason codes of the native parsers are `incomplete_call`, `invalid_json`, `i
 `too_many_calls` and `invalid_control`. The tool policy adds codes such as `unknown_function`, `tool_choice`,
 `parallel_calls` and `schema_mismatch` (strict tools).
 The Mistral content keeps the marker spellings, for example `[TOOL_CALLS]run[ARGS]{"x":`. A `stop` string also cuts this text,
-except in a request with a grammar, where the server does not apply `stop` strings.
+except in a request with a grammar, where the server does not apply `stop` strings. A valid Mistral or Inkling call separates
+the text before it from the text after it, so a `stop` string does not match across the call.
 The usage of `/v1/responses` and `/v1/messages` has the same two fields.
 Inkling can write prose after a call. This prose goes out when the output ends, in its order with the text of a failed group.
 Without a grammar, Mistral prose that starts on a new line after the JSON of a call is `content` too. Text on the same
