@@ -473,14 +473,22 @@ mod tests {
     }
 
     #[test]
-    fn a_loose_value_ends_at_the_first_end_tag() {
+    fn a_loose_value_ends_at_its_own_end_tag() {
         let path = format!("a{CALLS}b");
         let text = format!("{CALLS}{}{CALLS_END}", call("read", &[("path", &path)]));
         let (_, (message, _, _), _) = run_output(&[&text], "auto");
         assert_eq!(arguments(&calls(&message)[0]), format!("{{\"path\":\"{path}\"}}"));
-        let cut = format!("{CALLS}{}{CALLS_END}", call("read", &[("path", &format!("a{CALL_END}b"))]));
-        let (_, (message, _, _), out) = run_output(&[&cut], "auto");
-        assert_eq!((content(&message), out.invalid.as_deref()), (Some(cut.as_str()), Some("incomplete_call")));
+        // The call end tag in it is data, as in the other tag families. Two joined calls are malformed.
+        let path = format!("a{CALL_END}b");
+        let text = format!("{CALLS}{}{CALLS_END}", call("read", &[("path", &path)]));
+        let (_, (message, _, _), _) = run_output(&[&text], "auto");
+        assert_eq!(arguments(&calls(&message)[0]), format!("{{\"path\":\"{path}\"}}"));
+        let joined = format!(
+            "{CALLS}{CALL}read{ARG_KEY}path{ARG_KEY_END}{ARG_VALUE}a{CALL_END}{}{CALLS_END}",
+            call("read", &[("path", "b")])
+        );
+        let (_, (message, _, _), out) = run_output(&[&joined], "auto");
+        assert_eq!((content(&message), out.invalid.as_deref()), (Some(joined.as_str()), Some("incomplete_call")));
     }
 
     #[test]

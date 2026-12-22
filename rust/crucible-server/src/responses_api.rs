@@ -373,7 +373,7 @@ impl History {
             return Err(fail(format!("{place} must be an object."), "input"));
         };
         let kind = match item.get("type") {
-            None => Some("message"),
+            None | Some(Value::Null) => Some("message"),
             Some(v) => v.as_str(),
         };
         match kind {
@@ -421,9 +421,11 @@ impl History {
             }
             Some("function_call") => {
                 let field = |key: &str| item.get(key).and_then(Value::as_str);
-                let (Some(call_id), Some(name), Some(arguments)) =
-                    (field("call_id"), field("name"), field("arguments"))
-                else {
+                let arguments = match item.get("arguments") {
+                    Some(Value::Null) => Some(""), // a call without arguments
+                    _ => field("arguments"),
+                };
+                let (Some(call_id), Some(name), Some(arguments)) = (field("call_id"), field("name"), arguments) else {
                     return Err(fail(format!("{place}: a function_call needs call_id, name, and arguments."), "input"));
                 };
                 let name = if absent(item.get("namespace")) {
@@ -457,8 +459,9 @@ impl History {
                         "input",
                     ));
                 }
-                let output =
-                    text_parts(item.get("output"), &format!("{place}.output"), &["input_text", "input_image"])?;
+                let empty = Value::str("");
+                let output = item.get("output").map(|v| if v.is_null() { &empty } else { v });
+                let output = text_parts(output, &format!("{place}.output"), &["input_text", "input_image"])?;
                 self.messages.push(dict! {"role" => "tool", "tool_call_id" => call_id, "content" => output});
             }
             _ => {

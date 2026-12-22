@@ -1,12 +1,13 @@
 //! The JSON part of the reader in lenient.rs: call objects, and arrays of them, between the call tags.
+use super::super::super::call_object::call_object;
 use super::super::super::frame::{END, START};
 use super::super::super::schema::{json_value, matches, whole_numbers, WorkBudget};
 use super::super::super::{dict_get, malformed, new_call_id, ToolResult, EMPTY_DICT};
 use super::super::{call_value, pass_name, strict_json, unchecked, ToolOutput};
-use super::{blank, cut, off, End, Form, Step, MAX_CALLS};
+use super::drift::{spaced, Spaced};
+use super::{blank, cut, End, Form, Step, MAX_CALLS};
 use crate::glm5next::{self, JsonScan};
 use crate::pyjson;
-use crate::pystr;
 use crate::value::{Dict, Value};
 
 /// Skip the separators between JSON calls. Models can write extra or trailing commas.
@@ -32,8 +33,8 @@ fn json_items(span: &str) -> ToolResult<Vec<&str>> {
 }
 
 impl ToolOutput {
-    /// JSON call objects, or arrays of them, between the call tags.
-    pub(super) fn read_json(&self, text: &str, from: usize, end: End) -> ToolResult<Step> {
+    /// JSON call objects, or arrays of them, between the call tags. drift: the end tag can hold white space.
+    pub(super) fn read_json(&self, text: &str, from: usize, end: End, drift: bool) -> ToolResult<Step> {
         let (mut at, mut spans) = (from, Vec::new());
         let (stop, form) = loop {
             let rest = skip_commas(&text[at..]);
@@ -41,10 +42,15 @@ impl ToolOutput {
             if rest.starts_with(END) {
                 break (at + END.len(), Form::Other);
             }
+            match spaced(text, at, END) {
+                Spaced::At(stop) if drift => break (stop, Form::Other),
+                Spaced::Grows if drift && !END.starts_with(rest) => return Ok(cut(end)),
+                _ => {}
+            }
             if rest.starts_with(['{', '[']) {
                 match glm5next::json_end_strict(text, at) {
                     JsonScan::At(close) => spans.push(&text[at..close]),
-                    JsonScan::Invalid => return Ok(off(text, from, "invalid_json", end)),
+                    JsonScan::Invalid => return Ok(self.off(text, from, "invalid_json", end)),
                     JsonScan::OpenInString | JsonScan::OpenOutside => return Ok(cut(end)),
                 }
                 at += spans.last().expect("pushed above").len();
@@ -62,7 +68,7 @@ impl ToolOutput {
             if START.starts_with(rest) {
                 return Ok(cut(end));
             }
-            return Ok(off(text, from, "unexpected_text", end));
+            return Ok(self.off(text, from, "unexpected_text", end));
         };
         let (mut soft, mut b) = (Vec::new(), WorkBudget::new());
         self.calls_step(self.json_calls(&spans, &mut soft, &mut b), soft, stop, form)
@@ -94,25 +100,7 @@ impl ToolOutput {
         b: &mut WorkBudget,
     ) -> ToolResult<Value> {
         let not_a_call = || malformed("expected a JSON object with a name and arguments.", "function_tag");
-        // An unknown field can be an argument in the wrong place. The server does not drop it.
-        let checked = |call: &'_ Dict, known: &[&str]| {
-            let kind = call.get("type").is_none_or(|t| t.is_null() || t.as_str() == Some("function"));
-            kind && call.keys().all(|key| known.contains(&key.as_str()))
-        };
-        let outer = item.as_dict().ok_or_else(not_a_call)?;
-        let fields = match outer.get("function") {
-            Some(Value::Dict(function)) if checked(outer, &["type", "id", "function"]) => function,
-            Some(_) => return Err(not_a_call()),
-            None => outer,
-        };
-        if !checked(fields, &["name", "arguments", "parameters", "id", "type"]) {
-            return Err(not_a_call());
-        }
-        let name = fields.get("name").and_then(Value::as_str).map(pystr::strip).ok_or_else(not_a_call)?;
-        let arguments = match (fields.get("arguments"), fields.get("parameters")) {
-            (Some(_), Some(_)) => return Err(not_a_call()),
-            (given, other) => given.or(other).unwrap_or(&Value::Null),
-        };
+        let (name, arguments) = call_object(item, &["arguments", "parameters"]).ok_or_else(not_a_call)?;
         let not_an_object = || malformed("function arguments must be a JSON object.", "non_object_args");
         let (arguments, tainted) = match arguments {
             Value::Null => (Value::Dict(Dict::new()), false),

@@ -735,12 +735,12 @@ Its finish reason is `tool_calls` when the response contains calls.
 The way that a call streams depends on the call grammar. On an engine with structured output, these arm the grammar:
 a tool with `strict: true`, `tool_choice` `required` or a named function, and `response_format` with tools.
 
-- Without a grammar (Checkpoint, Qwen 4, GLM-5.3 Flash and DeepSeek-V4.1 formats), each call goes out whole. One
+- Without a grammar (Checkpoint, Qwen 4, GLM-5.3 Flash, DeepSeek-V4.1 and Hy4 formats), each call goes out whole. One
   `delta.tool_calls` entry holds the id, name and full arguments. It goes out when the call closes and passes its checks,
   so a client never gets a part of a call. While the model writes a long argument, the stream sends keepalives.
   With `parallel_tool_calls: false`, the calls go out when the output ends, because a later call can still break that
   policy.
-- With a grammar, and for Hy4, the call streams in indexed entries while the model writes it. The id, type and name go
+- With a grammar, the call streams in indexed entries while the model writes it. The id, type and name go
   out when the function tag closes and the name passes `tool_choice` and `parallel_tool_calls`. A parameter whose
   schema is only `"type": "string"` streams as JSON-escaped argument text. Other parameters go out when they close and
   pass validation. The closing `}` goes out when the whole call passes validation.
@@ -756,13 +756,19 @@ Without a grammar, the server also reads these call forms, which other models an
   checkpoint form. An unknown field next to `function` or `name` makes the call malformed.
 - Prose before, between and after calls. The prose is `content` and the calls stay valid. White space between calls is
   dropped.
-- A call that lacks only its end tags (`</function>`, `</tool_call>`, or the DSML end tags) when the model ends its
+- A call that lacks only its end tags (`</function>`, `</tool_call>`, or the DSML or Hy4 end tags) when the model ends its
   turn. The call must match its schema, and its tool must not be strict. A call that lacks only `</tool_call>` also
   ends where the next call starts: at `<tool_call>` with a function tag, a JSON object or a GLM name and argument after
   it. A `<tool_call>` with other text after it is a mention. A call that `max_tokens` or a `stop` string cuts before
   that point, or that ends inside a parameter, stays an `incomplete_call`.
 - White space or line ends around the name in `<function=NAME>` and `<parameter=NAME>`, for example a line end before
   the `>`. The name itself must be on one line. An advertised name that has these spaces stays as it is.
+- White space in an end tag before its `>`, for example `</parameter >`, `</arg_value >` or `</｜DSML｜invoke >`. Such a
+  tag ends a value only if the tags of the call go on after it. Else it is part of the value.
+- Function and parameter names in single or double quotes: `<function="read">`, `<parameter='path'>`.
+- White space around a GLM or Hy4 argument name, and between the name and the value of a Hy4 argument. A name that the
+  tool advertises with these spaces stays as it is. Two arguments with the same name make the call malformed.
+- DSML attributes in single quotes or without quotes: `name='path'`, `string=true`.
 - A DSML parameter tag without its `string` attribute (`<｜DSML｜ parameter name="limit">5`), or with a colon in place
   of the attribute and the `>` (`<｜DSML｜ parameter name="limit": 5`). The schema then gives the type of the value: a
   declared string is text, and other values are JSON if they parse. A JSON string after a colon gives its content. If that
@@ -771,6 +777,12 @@ Without a grammar, the server also reads these call forms, which other models an
   Markdown code block, ends the turn, and holds valid calls with the exact names of advertised functions that are not
   strict. The same rule applies at the end of reasoning that has no `</think>`. DSML text in prose, in closed
   reasoning or in the value of a DSML parameter stays text.
+
+A call with damaged tags (the end tags, names and attributes above) is text when it is an example: in a Markdown code
+block or a `>` quote, or in a line that has other text after it. Text after the last call of a line counts for all calls
+of that line. A call in the exact form of the template is a call in those places too, because models put it directly
+after a code block. One output can have 128 of these examples. The next one ends the calls (`too_many_calls`), so the
+reader takes linear time.
 
 A parameter value without its end tag must not take the end tag of the next call. A value that contains the start of
 another call up to its first parameter (for example `<function=read><parameter=path>`), a line that starts with the tag
@@ -804,7 +816,7 @@ code in `usage.tool_call_invalid` (for example `incomplete_call`, `parameter_tag
 `duplicate_parameter`, `tool_choice`, `parallel_calls`).
 Without a grammar, the finish reason is then `tool_calls` if valid calls came before it, else `stop`. It is `length` if
 `max_tokens` cut the malformed call.
-With a grammar, and for Hy4, deltas of the malformed call can already be out. The stream then ends with `finish_reason`
+With a grammar, deltas of the malformed call can already be out. The stream then ends with `finish_reason`
 `length`, not `stop`.
 Clients such as Pi then do not run the partial call. Pi sends the model an error result and asks it to issue the call again.
 
@@ -814,9 +826,16 @@ The reason codes of the native parsers are `incomplete_call`, `invalid_json`, `i
 `too_many_calls` and `invalid_control`. The tool policy adds codes such as `unknown_function`, `tool_choice`,
 `parallel_calls` and `schema_mismatch` (strict tools).
 The Mistral content keeps the marker spellings, for example `[TOOL_CALLS]run[ARGS]{"x":`. A `stop` string also cuts this text,
-except in a request with a grammar, where the server does not apply `stop` strings.
+except in a request with a grammar, where the server does not apply `stop` strings. A valid Mistral or Inkling call separates
+the text before it from the text after it, so a `stop` string does not match across the call.
 The usage of `/v1/responses` and `/v1/messages` has the same two fields.
 Inkling can write prose after a call. This prose goes out when the output ends, in its order with the text of a failed group.
+Without a grammar, Mistral prose that starts on a new line after the JSON of a call is `content` too. Text on the same
+line, and JSON punctuation at the start of that line, make the group malformed.
+Without a grammar, both parsers also read a call object with `arguments` or `parameters` (for Inkling also `args`), alone or
+in `{"type":"function","function":{...}}`. The value can be an object, a string that holds an object, `null` or `""`.
+Two argument fields, or an unknown field in place of the arguments, make the call `invalid_json`, so no argument gets
+lost. A tool with `strict: true` needs the template form.
 A Mistral call without arguments gets `{}`. The parser also reads the older form, one JSON array of calls after `[TOOL_CALLS]`.
 A call that starts in the reasoning is a real call only if `[/THINK]` does not follow it. If `[/THINK]` follows, the text
 stays in the reasoning. Other control tokens outside a call are dropped.

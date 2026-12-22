@@ -540,9 +540,8 @@ fn canonicalize_tool_call(tc: &Value) -> Result<Value> {
     let Some(Value::Dict(fn_map)) = tc_map.get("function") else {
         return Ok(tc.clone());
     };
-    let Some(raw_args) = fn_map.get("arguments") else {
-        return Ok(tc.clone());
-    };
+    // A client can leave out the arguments of a function that takes none.
+    let raw_args = fn_map.get("arguments").unwrap_or(&Value::Null);
     let parsed_args = match raw_args {
         Value::Null => Value::Dict(Dict::new()),
         Value::Dict(_) => {

@@ -1,8 +1,9 @@
 //! The v15 generation grammar starts in the answer channel. Only control IDs change channels.
 //! Hold calls until the complete group can be checked against the request's tool policy and schemas.
 use super::{control, ARGS, END_THINK, EOS, SPECIALS, THINK, TOOL_CALLS};
+use crate::glm5next::{json_end_strict, JsonScan};
 use crate::pyjson::{self, LoadOptions};
-use crate::tools::{new_call_id, output, schema};
+use crate::tools::{call_object::call_object, new_call_id, output, schema, CallForms};
 use crate::{Dict, Value};
 use std::borrow::Cow;
 
@@ -32,6 +33,9 @@ pub struct Parser {
     in_thought: bool,
     error: Option<&'static str>,
     calls: Vec<Value>,
+    forms: CallForms,
+    /// The prose after each call of the group. It is content when the group does not fail.
+    prose: Vec<String>,
 }
 
 impl Default for Parser {
@@ -115,6 +119,22 @@ fn array_calls(raw: &str) -> Result<Vec<Value>, &'static str> {
         .collect()
 }
 
+/// The arguments of a call object: an object, its JSON text, or nothing for a function that takes none.
+fn object_arguments(value: &Value) -> Option<Dict> {
+    match value {
+        Value::Null => Some(Dict::new()),
+        Value::Str(text) if text.trim().is_empty() => Some(Dict::new()),
+        Value::Str(text) => strict_json(text).ok()?.as_dict().cloned(),
+        other => other.as_dict().cloned(),
+    }
+}
+
+/// Prose after a call starts on a new line. Text on the same line, and JSON punctuation, can belong to the call.
+fn is_prose(tail: &str) -> bool {
+    let line_ends = tail.trim_start_matches([' ', '\t', '\r']).starts_with('\n');
+    line_ends && !tail.trim_start().starts_with(['{', '}', '[', ']', ',', ':', '"'])
+}
+
 impl Parser {
     /// When `parse_tools` is false (no tools offered or `tool_choice: "none"`), spontaneous
     /// `[TOOL_CALLS]` and `[ARGS]` control tokens fall back to plain text instead of failing. Text after a
@@ -130,7 +150,13 @@ impl Parser {
             in_thought: false,
             error: None,
             calls: Vec::new(),
+            forms: CallForms::default(),
+            prose: Vec::new(),
         }
+    }
+
+    pub fn with_forms(self, forms: CallForms) -> Self {
+        Self { forms, ..self }
     }
 
     pub fn stopped(&self) -> bool {
@@ -157,12 +183,47 @@ impl Parser {
         Ok(vec![call(name, strict_json(args)?.as_dict().ok_or("non_object_args")?)?])
     }
 
+    /// The call in a form that parse_call refuses: a call object with other field names or without the array, or prose
+    /// on a new line after the JSON. Also gives that prose.
+    fn parse_other_form(&self) -> Option<(Vec<Value>, &str)> {
+        let body = &self.held[self.body..];
+        let (name, json) = match self.args {
+            Some((end, start)) => (Some(&self.held[self.body..end]), &self.held[start..]),
+            None if body.trim_start().starts_with(['[', '{']) => (None, body),
+            None => body.split_at_checked(body.find('{')?).map(|(name, json)| (Some(name), json))?,
+        };
+        let json = json.trim_start();
+        let JsonScan::At(end) = json_end_strict(json, 0) else { return None };
+        let (json, tail) = json.split_at(end);
+        let tail = if tail.trim().is_empty() { "" } else { Some(tail).filter(|tail| is_prose(tail))? };
+        let value = strict_json(json).ok()?;
+        let checked = |name: &str, args: &Dict| self.forms.any_for(name).then(|| call(name, args).ok())?;
+        if let Some(name) = name {
+            return Some((vec![checked(name.trim(), value.as_dict()?)?], tail));
+        }
+        let items = value.as_list().unwrap_or(std::slice::from_ref(&value));
+        let calls: Option<Vec<_>> = items
+            .iter()
+            .map(|item| {
+                let (name, arguments) = call_object(item, &["arguments", "parameters"])?;
+                checked(name, &object_arguments(arguments)?)
+            })
+            .collect();
+        calls.filter(|calls| !calls.is_empty()).map(|calls| (calls, tail))
+    }
+
     /// Check the call that ends here. One bad call rejects the group; the first cause stays.
     fn end_call(&mut self) {
         if self.error.is_some() {
             return;
         }
-        match self.parse_call() {
+        let calls = self.parse_call().or_else(|code| {
+            let (calls, prose) = self.parse_other_form().ok_or(code)?;
+            let prose = prose.to_string();
+            self.prose.push(prose);
+            Ok(calls)
+        });
+        match calls {
             Ok(calls) if self.calls.len() + calls.len() > MAX_CALLS => self.error = Some("too_many_calls"),
             Ok(calls) => self.calls.extend(calls),
             Err(code) => self.error = Some(code),
@@ -231,6 +292,7 @@ impl Parser {
                 self.state = State::Answer;
                 self.error = None;
                 self.calls.clear();
+                self.prose.clear();
                 delta.reasoning = std::mem::take(&mut self.held).into();
                 delta.reasoning_tokens = std::mem::take(&mut self.held_tokens);
             }
@@ -265,6 +327,11 @@ impl Parser {
             Some(code) => Err(code),
             None => Ok(std::mem::take(&mut self.calls)),
         }
+    }
+
+    /// The prose after each call of a group that did not fail. Calls separate these texts.
+    pub fn take_prose(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.prose)
     }
 
     /// The text of the call group, for a reply that cannot use its calls. Without calls: the held end of the answer.

@@ -49,10 +49,10 @@ proptest! {
     }
 
     #[test]
-    fn truncated_blocks_stay_content(s in text(), cuts in cuts(), index in 0..1024usize, strict in any::<bool>()) {
+    fn truncated_blocks_give_whole_calls_or_content(s in text(), cuts in cuts(), index in 0..1024usize, strict in any::<bool>()) {
         let req = output::request(strict);
         let defs = req.definitions().unwrap();
-        let (body, _) = block(&s, strict, true);
+        let (body, args) = block(&s, strict, true);
         let at = body.char_indices().nth(index % body.chars().count()).unwrap().0;
         let prefix = &body[..at];
         if prefix.starts_with(CALLS) {
@@ -64,8 +64,16 @@ proptest! {
         prop_assert!(calls.is_empty());
         prop_assert_eq!(&content, &input);
         let whole = output::parse(Flavor::Hy4, &req, &[&input]);
-        prop_assert_eq!(&whole.content, &content);
-        prop_assert!(whole.calls.is_empty());
+        if whole.calls.is_empty() {
+            prop_assert_eq!(&whole.content, &content);
+        } else {
+            // The turn ended and the block lacks only end tags.
+            prop_assert!(!strict);
+            prop_assert_eq!(whole.content.as_str(), "雪");
+            for (key, value) in whole.calls.iter().flat_map(|(_, given)| given.as_object().unwrap()) {
+                prop_assert_eq!(value, &args[key]);
+            }
+        }
         for pieces in partitions(&input, &cuts).into_iter().skip(1) {
             prop_assert_eq!(&output::parse(Flavor::Hy4, &req, &pieces), &whole);
         }
