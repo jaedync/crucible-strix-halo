@@ -221,18 +221,22 @@ inline BlockDigest ComputePrefixBlockHash(const StateTenant& tenant, const Block
   return sha.Digest();
 }
 
-// A sequence can leave its base tenant at one block and never return. Blocks from first_block on use
-// `tenant`. Their hashes still chain from the base pages, so both tenants share those pages, and a
-// lookup under the base tenant cannot name a tail page.
-struct TailTenant {
-  StateTenant tenant{};
+// A sequence can leave its base tenant at a block, and change tenant again later. Blocks from first_block on
+// use `tenant`, up to the next span. Hashes still chain from the base pages, so all tenants share those pages,
+// and a lookup under the base tenant cannot name a later page. Spans are in block order.
+struct TenantSpan {
   size_t first_block = 0;
+  StateTenant tenant{};
 
-  bool operator==(const TailTenant&) const = default;
+  bool operator==(const TenantSpan&) const = default;
 };
+using TenantChain = std::vector<TenantSpan>;
 
-inline const StateTenant& BlockTenant(const StateTenant& base, const TailTenant* tail, size_t block) noexcept {
-  return tail && block >= tail->first_block ? tail->tenant : base;
+inline const StateTenant& BlockTenant(const StateTenant& base, std::span<const TenantSpan> chain, size_t block) noexcept {
+  for (size_t i = chain.size(); i-- > 0;) {
+    if (block >= chain[i].first_block) return chain[i].tenant;
+  }
+  return base;
 }
 
 // Device-compatible read-only view mapping logical token position `pos` to `(page_ids[pos >> 6], pos & 63)`.
@@ -369,7 +373,7 @@ struct SequenceRequest {
   std::vector<int32_t> prompt_tokens;
   std::vector<ImageSpanDesc> images;
   uint32_t max_new_tokens = 0;
-  std::optional<TailTenant> tail;
+  TenantChain chain;
 };
 
 struct PrefixPlan {
@@ -726,7 +730,7 @@ class KvPagePool {
   PrefixPlan PlanPrefix(const StateTenant& tenant, std::span<const int32_t> tokens,
                         std::span<const ImageSpanDesc> images = {},
                         size_t max_match_tokens = std::numeric_limits<size_t>::max(),
-                        const TailTenant* tail = nullptr) const {
+                        std::span<const TenantSpan> chain = {}) const {
     PrefixPlan plan;
     const size_t total_pages = PagesForTokens(tokens.size());
     plan.total_pages_needed = static_cast<uint32_t>(total_pages);
@@ -738,7 +742,7 @@ class KvPagePool {
       const size_t start = b * kKvPageTokens;
       const auto block_tokens = tokens.subspan(start, kKvPageTokens);
       const BlockDigest img_digest = ComputeBlockImageDigest(images, start, kKvPageTokens);
-      const StateTenant& owner = BlockTenant(tenant, tail, b);
+      const StateTenant& owner = BlockTenant(tenant, chain, b);
       const BlockDigest block_hash = ComputePrefixBlockHash(owner, parent_hash, block_tokens, img_digest);
       const PageKey key{owner, block_hash, img_digest};
       const auto it = hash_index_.find(key);
@@ -761,25 +765,6 @@ class KvPagePool {
     return plan;
   }
 
-  // Lists every block where a tail of `tail_tenant` leaves the base chain of these tokens. A page
-  // counts when it is resident or when `stored(key)` finds it in a lower tier.
-  template<class Stored>
-  std::vector<size_t> FindTailStarts(const StateTenant& tenant, const StateTenant& tail_tenant,
-                                     std::span<const int32_t> tokens, std::span<const ImageSpanDesc> images,
-                                     Stored stored) const {
-    std::vector<size_t> starts;
-    BlockDigest parent{};
-    for (size_t b = 0; b < tokens.size() / kKvPageTokens; ++b) {
-      const auto block = tokens.subspan(b * kKvPageTokens, kKvPageTokens);
-      const BlockDigest image = ComputeBlockImageDigest(images, b * kKvPageTokens, kKvPageTokens);
-      const auto present = [&](const PageKey& key) { return HasPrefixKey(key) || stored(key); };
-      if (present({tail_tenant, ComputePrefixBlockHash(tail_tenant, parent, block, image), image})) starts.push_back(b);
-      parent = ComputePrefixBlockHash(tenant, parent, block, image);
-      if (!present({tenant, parent, image})) break;
-    }
-    return starts;
-  }
-
   // Returns true if the planned request can open without preempting any active sequence.
   bool CanAdmitPlan(const PrefixPlan& plan) const noexcept {
     if (config_.max_active_sequences > 0 && sequences_.size() >= config_.max_active_sequences) {
@@ -798,20 +783,20 @@ class KvPagePool {
                     std::span<const ImageSpanDesc> images, PoolClock clock, uint64_t admit_order,
                     AdmitResult* out_result = nullptr,
                     size_t max_prefix_match_tokens = std::numeric_limits<size_t>::max(),
-                    bool canonicalize_unmatched = true, const TailTenant* tail = nullptr) {
+                    bool canonicalize_unmatched = true, std::span<const TenantSpan> chain = {}) {
     if (seq_id == 0 || tokens.empty() ||
         tokens.size() > static_cast<size_t>(std::numeric_limits<int32_t>::max()) ||
         sequences_.contains(seq_id)) {
       return false;
     }
-    const PrefixPlan plan = PlanPrefix(tenant, tokens, images, max_prefix_match_tokens, tail);
+    const PrefixPlan plan = PlanPrefix(tenant, tokens, images, max_prefix_match_tokens, chain);
     if (!CanAdmitPlan(plan)) return false;
 
     ActiveSequence seq;
     seq.request_id = seq_id;
     seq.admit_order = admit_order;
     seq.tenant = tenant;
-    if (tail) seq.tail = *tail;
+    seq.chain.assign(chain.begin(), chain.end());
     seq.tokens.assign(tokens.begin(), tokens.end());
     seq.images.assign(images.begin(), images.end());
     seq.page_ids.reserve(plan.total_pages_needed);
@@ -1050,6 +1035,16 @@ class KvPagePool {
     return res;
   }
 
+  // Changes the tenants of blocks that are still private. The caller learns the later ones as it writes rows.
+  void SetSequenceChain(uint64_t seq_id, TenantChain chain) {
+    ActiveSequence& seq = sequences_.at(seq_id);
+    for (size_t b = 0; b < seq.block_hashes.size(); ++b) {
+      if (BlockTenant(seq.tenant, seq.chain, b) != BlockTenant(seq.tenant, chain, b))
+        throw std::logic_error("a published block cannot change its tenant");
+    }
+    seq.chain = std::move(chain);
+  }
+
   // Canonicalizes any full 64-token pages that were kept private (e.g. during prefill before
   // kernels finish writing, or during decode before FinishTail rebases GEMV rows to WMMA rounding).
   // Returns the number of local private pages that deduplicated against existing prefix-tree nodes.
@@ -1181,7 +1176,7 @@ class KvPagePool {
 
   // Start at the last node matched by PlanPrefix (or kInvalidTreeNode for an empty prefix).
   // Advance only on success, including when another reload already inserted the page.
-  // The first page of a tail needs `base`, the tenant of its parent.
+  // The first page of a tenant span needs `base`, the tenant of its parent.
   bool ReloadColdPageAfter(uint32_t& parent, const PageKey& key, std::span<const int32_t> block,
                            PoolClock clock, int32_t& out_page_id, bool* already_present = nullptr) {
     return RestoreColdPageAfter(parent, key, block, clock, [](int32_t) {}, &out_page_id, already_present);
@@ -1259,7 +1254,7 @@ class KvPagePool {
     req.tenant = it->second.tenant;
     req.prompt_tokens = it->second.tokens;
     req.images = it->second.images;
-    req.tail = it->second.tail;
+    req.chain = it->second.chain;
     req.max_new_tokens = max_new_tokens;
     return req;
   }
@@ -1491,7 +1486,7 @@ class KvPagePool {
           if (!node.alive || node.page_id != pid || node.parent != expected_parent) {
             throw std::logic_error("prefix-tree parent linkage mismatch");
           }
-          if (node.key.tenant != BlockTenant(seq.tenant, seq.Tail(), i)) {
+          if (node.key.tenant != BlockTenant(seq.tenant, seq.chain, i)) {
             throw std::logic_error("tenant isolation violated in active sequence");
           }
           const auto tok_span = std::span<const int32_t>(seq.tokens).subspan(i * kKvPageTokens, kKvPageTokens);
@@ -1691,8 +1686,7 @@ class KvPagePool {
     uint64_t request_id = 0;
     uint64_t admit_order = 0;
     StateTenant tenant = kLocalTenant;
-    std::optional<TailTenant> tail;
-    const TailTenant* Tail() const noexcept { return tail ? &*tail : nullptr; }
+    TenantChain chain;
     std::vector<int32_t> tokens;
     std::vector<ImageSpanDesc> images;
     // Change the generation with every physical ID edit, including same-length
@@ -1954,7 +1948,7 @@ class KvPagePool {
     const uint32_t parent_node =
         block_idx == 0 ? kInvalidTreeNode : pages_[static_cast<size_t>(seq.page_ids[block_idx - 1])].tree_node;
     const BlockDigest img_digest = ComputeBlockImageDigest(seq.images, start, kKvPageTokens);
-    const StateTenant& owner = BlockTenant(seq.tenant, seq.Tail(), block_idx);
+    const StateTenant& owner = BlockTenant(seq.tenant, seq.chain, block_idx);
     const BlockDigest block_hash = ComputePrefixBlockHash(owner, parent_hash, block_tokens, img_digest);
     const PageKey key{owner, block_hash, img_digest};
 
@@ -2343,9 +2337,8 @@ class FifoAdmissionController {
     if (head.preempted && pool_.ActiveSequenceCount() > 0 && completion_epoch_ == head.preempt_epoch) {
       return false;
     }
-    const TailTenant* tail = head.request.tail ? &*head.request.tail : nullptr;
     const PrefixPlan plan = pool_.PlanPrefix(head.request.tenant, head.request.prompt_tokens, head.request.images,
-                                             std::numeric_limits<size_t>::max(), tail);
+                                             std::numeric_limits<size_t>::max(), head.request.chain);
     if (!pool_.CanAdmitPlan(plan)) return false;
 
     const uint64_t id = head.request.request_id;
@@ -2353,7 +2346,7 @@ class FifoAdmissionController {
     const uint32_t max_new = head.request.max_new_tokens;
     const bool ok = pool_.OpenSequence(id, head.request.tenant, head.request.prompt_tokens, head.request.images, clock,
                                        order, out_result, std::numeric_limits<size_t>::max(),
-                                       /*canonicalize_unmatched=*/true, tail);
+                                       /*canonicalize_unmatched=*/true, head.request.chain);
     if (!ok) return false;
 
     queued_ids_.erase(id);

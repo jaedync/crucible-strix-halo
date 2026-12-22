@@ -247,25 +247,31 @@ bitwise parity to cold prefill.
 ### Routed replies (`-prime`, `think_moe_top_k` other than 10)
 
 A routed request computes its prompt with 10 experts and its thinking with more, so its reply state is not native state.
-In paged mode the backend keeps both kinds in one page chain, split at one block:
+In paged mode the backend records the rows where a sequence changed between native and routed experts.
+The tenant of each 64-token block is a hash of the native tenant, `top_k`, `alpha_norm` and every change before the end
+of that block. A block with no earlier change keeps the native tenant. Each off-grid GDP checkpoint stores the changes
+before its last row. So a page or state matches only when all its earlier rows used the same experts.
 
-| Blocks | Tenant | Readers |
-| --- | --- | --- |
-| Before `first_block = floor(native prompt rows / 64)` | Native | Every request |
-| From `first_block` | Hash of native tenant, `top_k` and `alpha_norm` | Requests with the same route |
+Equal tokens alone are not sufficient. For example, one prompt can hold tokens that another request generated,
+or a follow-up can read part of an evicted reply again with 10 experts. These cases get different keys.
 
-The routed blocks chain from the native parent page, so the prompt pages are shared and not copied. The tenant is part of
-the page key and of each off-grid GDP checkpoint. A native lookup never names a routed tenant, in memory or in `--state-dir`.
+The later blocks chain from the native parent page, so the prompt pages are shared and not copied.
+A native lookup never names another tenant, in memory or in `--state-dir`.
 
 1. **First routed turn, cold or after a native hit.** The prompt pages and the prompt checkpoint stay native.
-   The reply pages and the reply checkpoint get the routed tenant when the request ends.
-2. **Next turn on the same route.** The lookup compares the native chain with each routed chain that leaves it.
-   The longest match wins, and a tie goes to the native chain. After a routed match, all later rows of the sequence,
-   the new user text included, stay in the routed tenant with the same `first_block`.
+   The reply pages and the reply checkpoint are published when the request ends.
+2. **Next turn on the same route.** The lookup compares the native chain with each known history for these tokens.
+   The longest match wins, and a tie goes to the native chain. New prompt rows use 10 experts. Their KV and GDP depend on
+   the routed rows before them, so they stay in the tenant of that history.
 3. **Next turn on another route or with 10 experts.** The lookup stops at the native prompt.
-4. **LIFO pause.** The pause keeps only native prompt state. The resume replays the reply with its route
-   and then publishes it when the request ends.
+4. **LIFO pause.** The pause keeps the history of the prompt. The resume matches only states of that history,
+   and reads each missing row with the experts that it had before. The reply is published when the request ends.
 5. **Periodic checkpoints.** With `--state-dir`, a routed reply also gets the 512-token checkpoints.
+6. **Restart.** The histories are in memory only. After a restart the lookup tries the usual history,
+   in which each span from `[THINK]` to `[/THINK]` is routed. Other histories read the reply again.
+
+The session keeps the last 1,024 histories and 32 pauses. If the entry of a pause is gone, for example after a restart,
+the resume uses the longest match, and its next tokens can differ from an uninterrupted run.
 
 A cold prompt reads old replies with 10 experts, and a routed hit keeps the state that the reply was generated with.
 So the two next turns differ in numerics by design. `CRUCIBLE_EXACT=1`, `CRUCIBLE_NEMO_REUSE_REPLY=0` and the non-paged
