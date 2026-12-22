@@ -337,6 +337,7 @@ pub struct Batch {
     pub stage_jobs: i64,
     pub ping_op: bool,
     pub kv_pool_op: bool,
+    pub kv_pool_release_op: bool,
     pub ping_idle_seconds: f64,
     /// metrics.py: DECODE_LINE_SECONDS (a field, so a test can change it as the Python tests patch it)
     pub decode_line_seconds: f64,
@@ -420,6 +421,7 @@ impl Batch {
             stage_jobs: 0,
             ping_op: ping,
             kv_pool_op: false,
+            kv_pool_release_op: false,
             ping_idle_seconds: PING_IDLE_SECONDS,
             decode_line_seconds: lines::DECODE_LINE_SECONDS,
             stage_min_tokens: STAGE_MIN_TOKENS,
@@ -766,6 +768,66 @@ impl Batch {
             self.shared.kv_pool_ready.set();
         }
         Ok(())
+    }
+
+    /// Record the command that the engine runs now for the silence log, until the guard drops.
+    fn note_in_flight(&self, op: &str, started_at: f64, in_cmd: impl Fn(u64) -> bool) -> InFlightGuard {
+        let active = self
+            .active
+            .iter()
+            .map(|(&engine_id, entry)| {
+                let cid = lock(&entry.job.turn)
+                    .get("client_request_id")
+                    .and_then(|v| lines::client_request_id(Some(v)))
+                    .map(str::to_string);
+                ActiveSlotDiag {
+                    engine_id,
+                    client_request_id: cid,
+                    phase: if entry.ready { "decode" } else { "prefill" },
+                    prompt_tokens: entry.job.ids_len(),
+                    prefilled: entry.prefilled,
+                    generated: entry.count,
+                    slot_context: entry.slot_context,
+                    in_cmd: in_cmd(engine_id),
+                }
+            })
+            .collect();
+        lock(&self.shared.watch).in_flight = Some(InFlightSnapshot { op: op.to_string(), started_at, active });
+        InFlightGuard(Arc::clone(&self.shared))
+    }
+
+    /// Run the queued segment releases (`kv_pool_release` batch-v1 op) and answer their HTTP handlers. True when one ran.
+    fn release_kv_pool(&mut self) -> SchedResult<bool> {
+        if !self.kv_pool_release_op {
+            return Ok(false);
+        }
+        // Take one release at a time, so that the queue limit counts the ones that still wait.
+        let waiting = lock(&self.shared.kv_pool_releases).len();
+        let mut released = false;
+        for _ in 0..waiting {
+            let Some(release) = lock(&self.shared.kv_pool_releases).pop_front() else {
+                break;
+            };
+            if release.is_cancelled() {
+                continue;
+            }
+            let _in_flight_guard = self.note_in_flight("kv_pool_release", self.mono(), |_| false);
+            let target = i64::from(release.target_segments);
+            self.send(&Value::Dict(crate::dict! {"op" => "kv_pool_release", "target_segments" => target}))?;
+            let event = self.next()?;
+            let data = match (str_of(&event, "event"), event.get("data")) {
+                (Some("kv_pool_release"), Some(Value::Dict(data))) => data.clone(),
+                _ => return protocol("The engine returned an unexpected kv_pool_release reply."),
+            };
+            let end = self.next()?;
+            if str_of(&end, "event") != Some("batch_end") || str_of(&end, "op") != Some("kv_pool_release") {
+                return protocol("The engine returned an unexpected kv_pool_release reply.");
+            }
+            released = true;
+            // The handler may have timed out.
+            let _ = release.reply.try_send(data);
+        }
+        Ok(released)
     }
 
     /// server/batch_backend.py: _validate_event
@@ -1374,32 +1436,7 @@ impl Batch {
         let mut decoders: Vec<u64> = if op == "prefill" { list("request_ids") } else { vec![] };
         let start = self.now();
         let in_flight_now = self.mono();
-        let active_diag: Vec<ActiveSlotDiag> = self
-            .active
-            .iter()
-            .map(|(&engine_id, entry)| {
-                let cid = lock(&entry.job.turn)
-                    .get("client_request_id")
-                    .and_then(|v| lines::client_request_id(Some(v)))
-                    .map(str::to_string);
-                ActiveSlotDiag {
-                    engine_id,
-                    client_request_id: cid,
-                    phase: if entry.ready { "decode" } else { "prefill" },
-                    prompt_tokens: entry.job.ids_len(),
-                    prefilled: entry.prefilled,
-                    generated: entry.count,
-                    slot_context: entry.slot_context,
-                    in_cmd: selected.contains(&engine_id) || decoders.contains(&engine_id),
-                }
-            })
-            .collect();
-        lock(&self.shared.watch).in_flight = Some(InFlightSnapshot {
-            op: op.to_string(),
-            started_at: in_flight_now,
-            active: active_diag,
-        });
-        let _in_flight_guard = InFlightGuard(Arc::clone(&self.shared));
+        let _in_flight_guard = self.note_in_flight(op, in_flight_now, |id| selected.contains(&id) || decoders.contains(&id));
         if let Some(prompt) = open {
             let id = request_id.expect("open has a request ID");
             self.link.send_owned(format!(r#"{{"op":"open","request_id":{id},"request":{}}}"#, prompt.line()))?;
@@ -3083,10 +3120,15 @@ impl Batch {
     /// One pass of the _work loop: cancellations, admissions, one scheduled command. True when it made progress.
     pub fn work_once(&mut self) -> SchedResult<bool> {
         self.apply_pending_slot_outcomes();
-        if self.kv_pool_op && self.shared.kv_pool_requested.swap(false, std::sync::atomic::Ordering::AcqRel) {
+        // A cancelled request gives back its active pages before a release and before the telemetry.
+        let mut progress = self.cancelled()?;
+        let released = self.release_kv_pool()?;
+        let requested =
+            self.kv_pool_op && self.shared.kv_pool_requested.swap(false, std::sync::atomic::Ordering::AcqRel);
+        // The next telemetry poll must show the released segments.
+        if released || requested {
             self.refresh_kv_pool()?;
         }
-        let mut progress = self.cancelled()?;
         self.capacity_commands()?;
         // Bound admissions per pass so a refusal stream cannot starve active decoders or shutdown.
         for _ in 0..WAITING_LIMIT {
@@ -3120,6 +3162,7 @@ impl Batch {
         self.resuming_job = None;
         self.pd_retries.clear();
         self.shared.jobs.drain();
+        lock(&self.shared.kv_pool_releases).clear();
         admission.pending = 0;
         drop(admission);
         self.kept.clear();

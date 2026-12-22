@@ -9,7 +9,7 @@ pub const PREFIXES: [&str; 3] =
     ["duplicate request field: ", "MTP cache allocation failed: ", "MTP cache initialization failed: "];
 
 /// KNOWN: the engine's fixed serve messages (sorted; generated from server/engine_messages.py v0.42.11).
-pub const KNOWN: [&str; 345] = [
+pub const KNOWN: [&str; 347] = [
     "--dflash is only supported on Qwen4 GPU builds",
     "--kv-idle-shrink-seconds must be finite and nonnegative",
     "--kv-min-segments must be in [0,256]",
@@ -74,7 +74,7 @@ pub const KNOWN: [&str; 345] = [
     "batch list has too many streams",
     "batch list is empty",
     "batch needs one token per stream and a supported row count",
-    "batch op must be open, prefill, prefill_batch, step, verify_step, spec_step, stage, ping, kv_pool_status, or close",
+    "batch op must be open, prefill, prefill_batch, step, verify_step, spec_step, stage, ping, kv_pool_status, kv_pool_release, or close",
     "batch options need values",
     "batch prefill rows exceed the supported range",
     "batch slots must be in [1,16]",
@@ -197,6 +197,7 @@ pub const KNOWN: [&str; 345] = [
     "invalid sampling logit rows",
     "invalid tool delimiter prefix length",
     "invalid verification limits",
+    "kv_pool_release takes only target_segments",
     "kv_pool_status takes no fields",
     "lookup history does not match the emitted tokens",
     "lookup minimum must be positive",
@@ -308,6 +309,7 @@ pub const KNOWN: [&str; 345] = [
     "std::bad_alloc",
     "step, verify_step, and prefill_batch require unique positive request IDs",
     "stop IDs must be in [0,248320)",
+    "target_segments must be in [0,256]",
     "temperature must be finite and nonnegative",
     "tenant must be 64 hex characters",
     "the EXL3 output projection of the layer has no input scale (suh)",

@@ -19,6 +19,7 @@
 #include "../runtime/phase_routing.h"
 #include "../runtime/fatal.h"
 #include "../runtime/loop_pass_pool.h"
+#include "../runtime/kv_pool_release.h"
 #include "../runtime/qwen4_kv_pool.h"
 #include <algorithm>
 #include <array>
@@ -717,6 +718,10 @@ class BatchSession {
   std::string KvPoolStatusJson() {
     return kv_pool_ ? kv_pool_->KvPoolStatusJson()
                     : std::string(R"({"object":"crucible.kv_pool","schema_version":1,"supported":false})");
+  }
+  std::string KvPoolReleaseJson(uint32_t target_segments) {
+    if (!kv_pool_) return kKvPoolReleaseUnsupportedJson;
+    return DeviceUpdate([&] { return kv_pool_->ReleaseSegmentsJson(target_segments); });
   }
   bool PdReserve(const std::string& ticket, size_t rows, bool mtp) const {
     if (!cache_.pd_reserve) throw std::runtime_error("PD queue is disabled");

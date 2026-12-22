@@ -304,7 +304,58 @@ static void TestDynamicExpandOomRollbackAndShrinkRelocation() {
     CHECK(p[0] == uint8_t(0xA0 + i));
     CHECK(p[storage.geom.page_payload_bytes - 1] == uint8_t(0xA0 + i));
   }
-  mgr.ReleaseSequence(1, 2, /*keep_in_cache=*/false);
+  // #297: a release with cold tail pages at normal headroom stops at the floor and syncs before each free.
+  mgr.MarkWrittenTokens(2, 256);
+  mgr.CanonicalizeCompletedBlocks(1, 2, 4);
+  mgr.ReleaseSequence(1, 2, /*keep_in_cache=*/true);
+  CHECK(mgr.Pool().Counts().cold_cached_pages == 4u);
+  CHECK(mgr.EnsurePagesOrExpand(8, 0));
+  CHECK(mgr.Pool().AllocatedSegments() == 4u);
+  const std::string rel = mgr.ReleaseSegmentsJson(0);
+  CHECK(mgr.Pool().AllocatedSegments() == 1u);
+  CHECK(storage.sync_before_free_ok);
+  CHECK(rel.find(R"("target_segments":1,"allocated_segments":1,"min_segments":1,"released_segments":3,"released_bytes":)" +
+                 std::to_string(3 * storage.geom.SegmentAllocBytes(4))) != std::string::npos);
+  mgr.Pool().CheckInvariants();
+}
+
+// #297: a tail segment that already waits for disk writes counts as the one released segment.
+static void TestReleaseFinalizesPendingSpillOnce() {
+  const auto tiny = MakeTinyConfig();
+  const fs::path dir = fs::temp_directory_path() / ("glm5next-release-" + std::to_string(::getpid()));
+  fs::remove_all(dir);
+  {
+    FakePagedStorage storage(tiny, /*pps=*/2, /*init_segs=*/1, /*max_segs=*/3, /*slots=*/4);
+    Glm5NextPagedKvOptions opts;
+    opts.pages_per_segment = 2;
+    opts.min_segments = 1;
+    opts.initial_segments = 1;
+    opts.max_segments = 3;
+    opts.max_slots = 4;
+    opts.reserve_bytes = 1ULL << 20;
+    opts.mtp_enabled = false;
+    opts.state_dir = dir.string();
+    opts.state_disk_gib = 1;
+    opts.state_disk_write_gib_per_day = 100;
+    Glm5NextPagedKvManager mgr(tiny, storage, opts);
+    mgr.SetNvmeTempOverrideForTest(40.0);
+    mgr.SetHostPressureOverrideForTest(crucible::nemochonk::HostPressureSample{64ULL << 30, 0.1, true});
+    std::vector<int> prompt(384);
+    for (int i = 0; i < 384; ++i) prompt[size_t(i)] = (i % 97) + 4;
+    CHECK(mgr.OpenSequence(0, 1, 1, kLocalTenant, prompt, {}, 16, "auto", false).admitted);
+    mgr.MarkWrittenTokens(1, 384);
+    mgr.CanonicalizeCompletedBlocks(0, 1, 6);
+    mgr.ReleaseSequence(0, 1, /*keep_in_cache=*/true);
+    CHECK(mgr.Pool().AllocatedSegments() == 3u);
+    (void)mgr.ShrinkTailSegmentNow(/*allow_spill_cold=*/true);
+    CHECK(mgr.Pool().HasRetiringSegment());
+    mgr.SpillStore()->Flush();  // The writes are complete, but the controller did not collect them.
+    const std::string json = mgr.ReleaseSegmentsJson(2);
+    CHECK(mgr.Pool().AllocatedSegments() == 2u);
+    CHECK(json.find(R"("released_segments":1)") != std::string::npos);
+    mgr.Pool().CheckInvariants();
+  }
+  fs::remove_all(dir);
 }
 
 static void TestPrefixSharingTenantIsolationAndSsdSpill() {
@@ -573,13 +624,18 @@ static void TestEnsureCapacityAndServeWireProtocol() {
 
     struct MockSession final : Glm5NextSessionBase {
       int tick_count = 0;
+      bool poisoned = false;
       SessionConfig captured;
       MockSession(int slots, const SessionConfig& sc) : Glm5NextSessionBase(slots, sc), captured(sc) {}
       SessionInfo Info() const override { return SessionInfo{captured.slots, 512, 64}; }
-      bool Poisoned() const override { return false; }
+      bool Poisoned() const override { return poisoned; }
       void TickMaintenance() override { ++tick_count; }
       std::string KvPoolStatusJson() override {
         return R"({"object":"crucible.kv_pool","schema_version":1,"supported":true,"model":"glm-5.3-flash"})";
+      }
+      std::string KvPoolReleaseJson(uint32_t target) override {
+        if (target == 256) poisoned = true;
+        return poisoned ? std::string{} : R"({"target_segments":)" + std::to_string(target) + "}";
       }
       Events Open(uint64_t id, const OpenRequest& r) override { return OpenWithImages(id, r, {}); }
       void AttachImages(uint64_t, std::vector<Glm5NextImageInput>) override {}
@@ -685,7 +741,7 @@ static void TestEnsureCapacityAndServeWireProtocol() {
     CHECK(captured.state_disk_write_gib_per_day == -1 && captured.state_disk_max_temp_c == 75);
     CHECK(captured.state_disk_write_delay_ms == 25);
     CHECK(captured.fit == true);
-    CHECK(!lines.empty() && lines[0].find("\"kv_pool\":true") != std::string::npos);
+    CHECK(!lines.empty() && lines[0].find("\"kv_pool\":true,\"kv_pool_release\":true") != std::string::npos);
 
     // ping calls TickMaintenance
     lines.clear();
@@ -699,6 +755,12 @@ static void TestEnsureCapacityAndServeWireProtocol() {
     CHECK(lines[0].find("\"event\":\"kv_pool\"") != std::string::npos);
     CHECK(lines[0].find("\"schema_version\":1") != std::string::npos);
     CHECK(lines[0].find("\"supported\":true") != std::string::npos);
+
+    lines.clear();
+    serve.Command(R"({"op":"kv_pool_release","target_segments":2})");
+    CHECK(lines.size() == 2u);
+    CHECK(lines[0] == R"({"event":"kv_pool_release","data":{"target_segments":2}})");
+    CHECK(lines[1].find(R"("event":"batch_end","op":"kv_pool_release")") != std::string::npos);
 
     // Open 2 requests (fills both slots), step emits paused for req 2 -> frees slot 2!
     serve.Command(R"({"op":"open","request_id":1,"request":{"ids":[10,11],"max_tokens":16}})");
@@ -732,7 +794,11 @@ static void TestEnsureCapacityAndServeWireProtocol() {
     }
     CHECK(token_idx >= 0 && done_idx > token_idx);
     serve.Command(R"({"op":"close","request_id":3})");
-    serve.Command(R"({"op":"shutdown"})");
+    // #297: a release on a poisoned session ends the loop.
+    lines.clear();
+    CHECK(serve.Command(R"({"op":"kv_pool_release","target_segments":256})") == 1);
+    CHECK(lines.size() == 2u && lines[0].find(R"("supported":false)") != std::string::npos);
+    CHECK(serve.Finish() == 1);
     fs::remove_all(ckpt_dir);
   }
 }
@@ -1695,6 +1761,7 @@ int main() {
   TestSlotReuseAndSharedOverflow();
   TestExactFlashByteMath();
   TestDynamicExpandOomRollbackAndShrinkRelocation();
+  TestReleaseFinalizesPendingSpillOnce();
   TestPrefixSharingTenantIsolationAndSsdSpill();
   TestLifoPauseSingleSessionCeilingAndStatusJson();
   TestEnsureCapacityAndServeWireProtocol();

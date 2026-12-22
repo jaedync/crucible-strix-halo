@@ -6,6 +6,7 @@
 #pragma once
 
 #include "kv_page_pool.h"
+#include "kv_pool_release.h"
 #include "kv_spill_policy.h"
 #include "sha256.h"
 
@@ -630,6 +631,12 @@ class QsaUnifiedKvController {
            ckpt_store_.size() * size_t(opts_.recurrent_checkpoint_bytes);
   }
 
+  // #297: releases tail segments on demand, down to target_segments or the segments that active pages need.
+  std::string ReleaseSegmentsJson(uint32_t target_segments) {
+    return ReleaseKvSegments(*kv_pool_, target_segments, uint64_t(kv_pool_->PagesPerSegment()) * opts_.page_payload_bytes,
+                             [this] { return ExecuteShrinkTailSegment(/*allow_spill_cold=*/false); });
+  }
+
   // Exact schema_version: 1 live telemetry snapshot matching GET /v1/crucible/kv-pool contract.
   // Contains ONLY numeric metrics and opaque request IDs (zero prompt text, paths, or tenant hashes).
   std::string KvPoolStatusJson() {
@@ -1013,7 +1020,10 @@ class QsaUnifiedKvController {
   }
 
   bool ExecuteShrinkTailSegment(bool allow_spill_cold, ShrinkReason reason = ShrinkReason::Manual) {
+    // The drain can free a segment that waited for disk writes. That is the one segment of this call.
+    const uint32_t before = kv_pool_->AllocatedSegments();
     DrainSpillCompletions();
+    if (kv_pool_->AllocatedSegments() < before) return true;
     if (kv_pool_->HasRetiringSegment()) {
       return TryFinalizeRetiringSegment();
     }

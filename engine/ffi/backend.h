@@ -180,6 +180,8 @@ class SessionBackend {
   virtual void Close(uint64_t id) = 0;
   // Optional live KV pool telemetry JSON object (empty on non-pooled backends). Non-blocking, zero GPU sync.
   virtual std::string KvPoolStatusJson() { return {}; }
+  // Releases idle KV segments down to target_segments (runtime/kv_pool_release.h; empty on non-pooled backends).
+  virtual std::string KvPoolReleaseJson(uint32_t /*target_segments*/) { return {}; }
   // Optional periodic maintenance hook (idle segment contraction, async spill completion drain).
   virtual void TickMaintenance() {}
 };

@@ -230,6 +230,9 @@ Phase 2C replaces the monolithic startup KV slab with chunked dynamic GPU segmen
   The counters in `stats` count all cold pages that contraction evicts, including descendants in other segments.
   The pool logs eviction counts and the reason to stderr at most once every 30 seconds.
 
+- **On-demand release**: `POST /v1/crucible/kv-pool/release` contracts the pool at once, also at normal pressure.
+  See [On-demand release](#on-demand-release-post-v1cruciblekv-poolrelease).
+
 ### Live mid-generation LIFO pause and resume
 
 When multiple active sequences reach the hard pool ceiling and no segment expansion or cold eviction is possible, `NemoSession` pauses the newest active sequence (LIFO) instead of failing it:
@@ -364,6 +367,39 @@ On Mistral 5 Nano, the route returns sanitized numeric metrics and opaque reques
 ```
 
 In each `segments.items[]` entry, `pages_active` is the total count of active pages in that segment and `pages_shared` is the count of active pages with `active_ref > 1` (`unique = pages_active - pages_shared`).
+
+### On-demand release (`POST /v1/crucible/kv-pool/release`)
+
+Cold cached prefixes stay in memory while host pressure is normal. On a host with more than one model, the start check
+of another model cannot see that this memory is reclaimable. An orchestrator can send this request before it starts
+the other model:
+
+```sh
+curl -sS http://127.0.0.1:8000/v1/crucible/kv-pool/release \
+  -H 'Content-Type: application/json' -d '{"target_segments": 2}'
+```
+
+- `target_segments` is optional, `0` to `256`. The default, `0`, selects the segment floor (`--kv-min-segments`).
+  A lower value than the floor has the same effect as the floor.
+- The pool retires segments from the end, as a memory pressure contraction does. It evicts the cold pages in them
+  without a disk write and moves active pages first. It stops when active pages need the remaining segments.
+- With `--state-dir`, the release also stops at a segment that still has disk writes in progress. The status is 200,
+  but `allocated_segments` is higher than `target_segments`. Send the request again after a short wait.
+- The `stats` counters for idle and pressure contraction do not count these evictions. `evicted_pages` in the reply
+  and `cold_evictions` in `stats` count them.
+- The request uses the same `Host` and API key checks as `GET /v1/crucible/kv-pool`. It needs a JSON body, `{}` or more.
+- The release runs after the engine command that is in progress. After 30 seconds the server returns status 503
+  and cancels the release, unless the engine already runs it. The server also returns status 503 when eight other
+  releases wait, or when the engine stops.
+- The pool can grow again when a request needs more pages.
+
+```json
+{"object": "crucible.kv_pool.release", "schema_version": 1, "supported": true, "target_segments": 2,
+ "allocated_segments": 2, "min_segments": 2, "released_segments": 19, "released_bytes": 6574571520,
+ "evicted_pages": 4642, "model": "qwen4-35b-a3b"}
+```
+
+Backends without a unified pool return `"supported": false` and release nothing.
 
 ## Phase 3A dynamic unified KV pool for Qwen4 and Flash-Next
 

@@ -14,9 +14,10 @@ use crate::request::{Request, MAX_THINK_MOE_TOP_K};
 use crucible_chat::pyjson::{self, DumpOptions};
 use crucible_chat::{Dict, Value};
 use indexmap::IndexMap;
+use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 
 /// server/backend.py: QUEUED_SECONDS
 pub const QUEUED_SECONDS: f64 = 0.01;
@@ -350,6 +351,7 @@ pub struct EngineConfig {
     pub model_reported: bool,
     pub ping_op: bool,
     pub kv_pool_op: bool,
+    pub kv_pool_release_op: bool,
 }
 
 impl Default for EngineConfig {
@@ -386,6 +388,7 @@ impl Default for EngineConfig {
             model_reported: false,
             ping_op: false,
             kv_pool_op: false,
+            kv_pool_release_op: false,
         }
     }
 }
@@ -593,6 +596,35 @@ impl PixelStore for NoPixels {
     }
 }
 
+const ENGINE_STOPPED: &str = "The engine stopped.";
+/// The most release calls that can wait at the same time.
+pub const MAX_KV_POOL_RELEASES: usize = 8;
+
+/// A queued KV segment release.
+pub struct KvPoolRelease {
+    pub target_segments: u32,
+    pub reply: mpsc::SyncSender<Dict>,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl KvPoolRelease {
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+}
+
+/// The caller's side of a KvPoolRelease. Its drop cancels a release that did not start.
+pub struct KvPoolReleaseWaiter {
+    pub reply: mpsc::Receiver<Dict>,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl Drop for KvPoolReleaseWaiter {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+}
+
 /// The state that the HTTP threads, the worker, the reader and the watchdog share (the EngineBackend attributes
 /// that more than one thread reads).
 pub struct Shared {
@@ -627,6 +659,8 @@ pub struct Shared {
     pub kv_pool_ready: Arc<Event>,
     /// Completed engine-job counters for GET /metrics.
     pub prom: crate::metrics_prom::Counters,
+    /// Waiting POST /v1/crucible/kv-pool/release calls, at most MAX_KV_POOL_RELEASES live ones.
+    pub kv_pool_releases: Mutex<VecDeque<KvPoolRelease>>,
 }
 
 impl Shared {
@@ -657,7 +691,39 @@ impl Shared {
             kv_pool_requested: AtomicBool::new(false),
             kv_pool_ready: Arc::new(Event::new()),
             prom: crate::metrics_prom::Counters::default(),
+            kv_pool_releases: Mutex::new(VecDeque::new()),
         }
+    }
+
+    /// Queue a KV segment release for the worker. A stopped worker drops the sender.
+    pub fn request_kv_pool_release(&self, target_segments: u32) -> Result<KvPoolReleaseWaiter, ApiError> {
+        let mut releases = lock(&self.kv_pool_releases);
+        // close_jobs sets `closed` before it takes this lock, so no call can enter the queue after its clear.
+        if self.closed.is_set() {
+            return Err(ApiError::status(ENGINE_STOPPED, 503));
+        }
+        releases.retain(|release| !release.is_cancelled());
+        if releases.len() >= MAX_KV_POOL_RELEASES {
+            return Err(ApiError::status("Too many KV segment releases are waiting. Try again.", 503));
+        }
+        let (reply, waiter) = mpsc::sync_channel(1);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        releases.push_back(KvPoolRelease { target_segments, reply, cancelled: cancelled.clone() });
+        drop(releases);
+        self.work_ready.set();
+        Ok(KvPoolReleaseWaiter { reply: waiter, cancelled })
+    }
+
+    /// Queue a KV segment release and wait for its reply. A caller that gives up cancels a release that did not start.
+    pub fn release_kv_pool(&self, target_segments: u32, timeout: std::time::Duration) -> Result<Dict, ApiError> {
+        let waiter = self.request_kv_pool_release(target_segments)?;
+        waiter.reply.recv_timeout(timeout).map_err(|error| {
+            let text = match error {
+                mpsc::RecvTimeoutError::Timeout => "The engine did not release KV segments in time. Try again.",
+                mpsc::RecvTimeoutError::Disconnected => ENGINE_STOPPED,
+            };
+            ApiError::status(text, 503)
+        })
     }
 
     pub fn push_slot_outcome(&self, session_key: u64, outcome: SlotFinishReason) {
@@ -807,6 +873,7 @@ impl Shared {
     pub fn close_jobs(&self) {
         let mut owned = lock(&self.owned);
         self.closed.set();
+        lock(&self.kv_pool_releases).clear();
         self.work_ready.set();
         let text = self.fatal().unwrap_or_else(|| "The engine was stopped. Retry the request.".into());
         for job in owned.values() {

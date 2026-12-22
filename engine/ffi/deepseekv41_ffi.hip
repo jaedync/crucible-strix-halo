@@ -1435,6 +1435,17 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
     }
   }
 
+  std::string KvPoolReleaseJson(uint32_t target_segments) override {
+    std::lock_guard<std::mutex> model_lk(*model_mu_);
+    if (!kv_mgr_ || poisoned_) return {};
+    try {
+      return kv_mgr_->ReleaseSegmentsJson(target_segments);
+    } catch (...) {
+      poisoned_ = true;
+      throw;
+    }
+  }
+
   std::string KvPoolStatusJson() override {
     std::lock_guard<std::mutex> model_lk(*model_mu_);
     if (!kv_mgr_ || poisoned_) return {};

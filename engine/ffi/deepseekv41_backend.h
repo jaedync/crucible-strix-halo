@@ -35,6 +35,7 @@
 #include "../model/deepseekv41/geometry.h"
 #include "../model/deepseekv41/prefix_snapshot.h"
 #include "../model/deepseekv41/vision_ref.h"
+#include "../runtime/kv_pool_release.h"
 #include "../runtime/batch_admission.h"
 #include "../runtime/constraint.h"
 #include "../runtime/constraint_vocab.h"
@@ -2127,7 +2128,7 @@ class DeepseekV41HostServe final : public ServeBackend {
          R"(,"slot_contexts":)" + slot_ctxs + R"(,"slot_bytes":)" + std::to_string(slot_bytes) +
          R"(,"output_sampling":1,"tool_sampling":1,"tool_sampling_multi":1,"constraint":1,"think_moe_top_k_max":)" +
          std::to_string(cfg_.geom.MaxRouteK()) + R"(,"has_vision":)" + (ready_vision ? "true" : "false") +
-         (ready_kv_pool ? R"(,"kv_pool":true)" : "") +
+         (ready_kv_pool ? R"(,"kv_pool":true,"kv_pool_release":true)" : "") +
          R"(,"ping":true,"engram_token_map":true,"cache_tail":false,"prefill_interleave":false,"line_bytes":)" +
          std::to_string(kDsv41ServeLineBytes) + R"(,"model":{"arch":"deepseek_v41","vocab":)" +
          std::to_string(ei.vocab) + R"(,"eos":)" + std::to_string(ei.eos) + R"(,"layers":)" +
@@ -2142,6 +2143,7 @@ class DeepseekV41HostServe final : public ServeBackend {
     std::vector<uint64_t> req_ids;
     std::vector<int> token_map_ids;
     bool has_token_map_ids = false;
+    uint32_t target_segments = 0;
     OpenRequest open_req;
     open_req.max_tokens = 32;
     std::vector<crucible::deepseekv41::Dsv41ImageInput> open_images;
@@ -2189,6 +2191,7 @@ class DeepseekV41HostServe final : public ServeBackend {
         s.Expect(':');
         if (k == "op") op = s.Str();
         else if (k == "request_id") req_id = s.Uint();
+        else if (k == "target_segments") target_segments = ParseKvReleaseTarget(s.Uint());
         else if (k == "request_ids") {
           s.Expect('[');
           while (!s.Peek(']')) {
@@ -2332,7 +2335,13 @@ class DeepseekV41HostServe final : public ServeBackend {
         emit_end(op);
         return std::nullopt;
       }
-      if (op == "set_engram_token_map") {
+      if (op == "kv_pool_release") {
+        if (cmd_fields != std::set<std::string>{"op", "target_segments"}) {
+          throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "deepseekv41 serve: kv_pool_release takes only target_segments");
+        }
+        const std::string reply = session_ ? session_->KvPoolReleaseJson(target_segments) : std::string{};
+        Emit(R"({"event":"kv_pool_release","data":)" + (reply.empty() ? std::string(kKvPoolReleaseUnsupportedJson) : reply) + "}");
+      } else if (op == "set_engram_token_map") {
         if (!has_token_map_ids) {
           throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "deepseekv41 serve: set_engram_token_map requires ids");
         }

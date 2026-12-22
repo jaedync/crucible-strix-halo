@@ -158,6 +158,10 @@ pub trait Backend: Send + Sync {
     fn prom_counters(&self) -> crate::metrics_prom::CounterSnapshot {
         crate::metrics_prom::CounterSnapshot::default()
     }
+    /// Release idle KV segments down to target_segments and wait for the result (None on non-pooled backends).
+    fn kv_pool_release(&self, _target_segments: u32) -> Res<Option<Dict>> {
+        Ok(None)
+    }
 }
 
 pub const LEGACY_VOCAB: i64 = 248320;

@@ -55,7 +55,7 @@ struct Mock {
   bool fail_after_open = false, prefill_error = false, poison_step = false, poison_reply = false;
   bool fatal_step = false, stale_token = false, bad_count = false;
   bool fail_settle = false, incomplete_context = false, ignore_stop = false, wrong_reason = false;
-  bool poisoned = false;
+  bool poisoned = false, paged = true;
   int loads = 0, opens = 0, closes = 0, settles = 0, prefills = 0, steps = 0;
   uint64_t generation = 0, stale_id = 0;
   int batches = 0, draft_depth = 3, extra_leaves = 0, pass_rows_override = 0, full_pass_rows = 0, multi_part = 0;
@@ -135,6 +135,7 @@ class Session final : public SessionBackend {
     CHECK(!Poisoned() && mock.active.erase(id) == 1);
     ++mock.closes;
   }
+  std::string KvPoolStatusJson() override { return mock.paged ? R"({"supported":true})" : ""; }
   void Settle() override {
     CHECK(!Poisoned());
     ++mock.settles;
@@ -233,9 +234,11 @@ struct Test {
   std::string first;
   std::vector<Object> lines;
   std::unique_ptr<ServeBackend> serve;
-  explicit Test(std::vector<std::string> args = {"--ctx", "64", "--streams", "1"}, bool ablate_req = false) {
+  explicit Test(std::vector<std::string> args = {"--ctx", "64", "--streams", "1"}, bool ablate_req = false,
+                bool paged = true) {
     mock = {};
     mock.ablate_request = ablate_req;
+    mock.paged = paged;
     serve = StartServeBackend({"model", std::move(args)}, [&](auto line) {
       if (lines.empty()) first = line;
       lines.push_back(Fields(line));
@@ -811,14 +814,23 @@ int main() {
   {
     Test t({"--ctx", "64", "--streams", "2"}, /*ablate_req=*/true);
     CHECK(t.lines[0].at("ablate_request") == "1");
-    CHECK(t.lines[0].at("kv_pool") == "true");
+    CHECK(t.lines[0].at("kv_pool") == "true" && t.lines[0].at("kv_pool_release") == "true");
     t.Send(R"({"op":"kv_pool_status"})", "kv_pool_status");
     CHECK(t.lines.size() == 2 && t.lines[0].at("event") == "\"kv_pool\"");
+    t.Send(R"({"op":"kv_pool_release","target_segments":2})", "kv_pool_release");
+    CHECK(t.lines.size() == 2 && t.lines[0].at("event") == "\"kv_pool_release\"");
     t.Send(R"({"op":"open","request_id":1,"request":{"ids":[7,8],"max_tokens":1,"ablate":0}})", "open");
     CHECK(t.lines[0].at("event") == "\"opened\"" && !mock.active.at(1).request.ablate);
     t.Send(R"({"op":"open","request_id":2,"request":{"ids":[7,8],"max_tokens":1,"ablate":1}})", "open");
     CHECK(t.lines[0].at("event") == "\"opened\"" && mock.active.at(2).request.ablate);
     t.Bad(R"({"op":"open","request_id":3,"request":{"ids":[7,8],"max_tokens":1,"ablate":2}})", "open", true);
+  }
+  // #297: a session without the page pool does not offer the release.
+  {
+    Test t({"--ctx", "64", "--streams", "2"}, /*ablate_req=*/false, /*paged=*/false);
+    CHECK(!t.lines[0].contains("kv_pool_release"));
+    t.Send(R"({"op":"kv_pool_release","target_segments":2})", "kv_pool_release");
+    CHECK(Fields(t.lines[0].at("data")).at("supported") == "false");
   }
   // C1 regression: interleaved prefill where VerifyStep(decoders) LIFO-pauses the prefilling slot inside part().
   {
