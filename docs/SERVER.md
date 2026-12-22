@@ -106,6 +106,11 @@ A ready server returns HTTP 200 with `status: "ok"`, `sampling_defaults` and the
 The load counts are snapshots. They exclude HTTP connections that still send or prepare a prompt.
 If the engine stops, the server returns HTTP 503. Memory fitting (`--fit`) can reduce the requested slot count and `--ctx`.
 
+Use `GET /metrics` for Prometheus text exposition of the same load, plus completed-request counters
+(prompt and completion tokens, prefill and decode seconds, draft and lookup proposed/accepted) and, when
+the backend has a paged KV pool, page and segment gauges. The Host rule applies. With an API key, the
+route needs the key. A successful scrape writes no access line.
+
 The start-time check keeps a reserve free: 9,216 MiB by default (8 GiB for the OS, 512 MiB for the engine plans and
 512 MiB for the server). `--memory-reserve-gib N` (1 to 128 GiB, batched server only) sets both the admission reserve
 and the conversation cache host reserve in one option. `--admission-reserve-mib N` (1,024 to 1,048,576, batched server

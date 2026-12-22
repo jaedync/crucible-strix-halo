@@ -25,6 +25,7 @@ pub mod metrics_batch;
 pub mod metrics_draft;
 pub mod metrics_engine;
 pub mod metrics_load;
+pub mod metrics_prom;
 pub mod metrics_py;
 pub mod metrics_turn;
 mod modifiers;

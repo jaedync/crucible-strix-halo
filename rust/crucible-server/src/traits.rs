@@ -150,6 +150,14 @@ pub trait Backend: Send + Sync {
     fn kv_pool_snapshot(&self) -> Option<Dict> {
         None
     }
+    /// Tokens reserved by requests that wait for admission.
+    fn pending_tokens(&self) -> i64 {
+        0
+    }
+    /// Process-wide counters of completed turns.
+    fn prom_counters(&self) -> crate::metrics_prom::CounterSnapshot {
+        crate::metrics_prom::CounterSnapshot::default()
+    }
 }
 
 pub const LEGACY_VOCAB: i64 = 248320;

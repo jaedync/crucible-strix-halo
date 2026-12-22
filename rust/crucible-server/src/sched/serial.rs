@@ -68,7 +68,10 @@ pub fn serial_arguments(o: &SerialOptions) -> Vec<String> {
     let mut arguments =
         vec![o.executable.clone(), "serve".into(), o.checkpoint.clone(), "--ctx".into(), o.context.to_string()];
     let checkpoint = std::path::Path::new(&o.checkpoint);
-    if o.conversation_cache_mib != 0 || crate::cli::formats::is_qwen4(checkpoint) || crate::cli::formats::is_flashnext(checkpoint) {
+    if o.conversation_cache_mib != 0
+        || crate::cli::formats::is_qwen4(checkpoint)
+        || crate::cli::formats::is_flashnext(checkpoint)
+    {
         arguments.extend(["--conversation-cache-mib".to_string(), o.conversation_cache_mib.to_string()]);
     }
     if let Some(prefill) = o.prefill {
@@ -256,9 +259,8 @@ fn serial_run(shared: &Shared, link: &dyn EngineLink, job: &Arc<SchedJob>) -> Sc
             event = error_event(ENGINE_REJECTED);
         }
         if kind.as_deref() == Some("done") && shared.config().log_prefix_cache {
-            let prompt_tokens = lines::int_of(event.get("prompt_tokens"))
-                .filter(|&p| p >= 0)
-                .unwrap_or_else(|| job.ids_len());
+            let prompt_tokens =
+                lines::int_of(event.get("prompt_tokens")).filter(|&p| p >= 0).unwrap_or_else(|| job.ids_len());
             let cached_tokens = lines::int_of(event.get("cached_tokens"))
                 .filter(|&c| c >= 0)
                 .map(|c| c.clamp(0, prompt_tokens))
@@ -312,6 +314,12 @@ impl Backend for EngineBackend {
     }
     fn fatal(&self) -> Value {
         self.shared.fatal().map(Value::Str).unwrap_or(Value::Null)
+    }
+    fn pending_tokens(&self) -> i64 {
+        self.shared.pending_tokens()
+    }
+    fn prom_counters(&self) -> crate::metrics_prom::CounterSnapshot {
+        self.shared.prom.snapshot()
     }
     fn trace_since(&self, since: f64) -> Res<Value> {
         Ok(Value::List(self.shared.trace.since(since).iter().map(|e| Value::Dict(e.to_dict())).collect()))

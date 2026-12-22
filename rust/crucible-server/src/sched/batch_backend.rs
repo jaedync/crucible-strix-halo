@@ -349,7 +349,10 @@ impl ReadyCheck {
                 2..=MAX_STREAMS => rows.is_some_and(|r| (PREFILL..=2048).contains(&r) && r % PREFILL == 0),
                 _ => false,
             };
-            if !nano || !config.model_reported || !valid_rows || self.short_streams != 0
+            if !nano
+                || !config.model_reported
+                || !valid_rows
+                || self.short_streams != 0
                 || (model.vocab, model.eos, model.layers, model.hidden) != (262144, 2, 72, 3072)
             {
                 return Err(SchedError::protocol("The engine did not report a valid NemoChonk Nano layout."));
@@ -609,7 +612,8 @@ impl BatchedEngineBackend {
         batch.interleave_min_rows = options.interleave_min_rows;
         if batch.prefill_interleave != 0 {
             let mut cfg = shared.config_mut();
-            cfg.event_capacity = interleave_event_capacity(cfg.event_capacity, batch.prefill_interleave, cfg.model.layers);
+            cfg.event_capacity =
+                interleave_event_capacity(cfg.event_capacity, batch.prefill_interleave, cfg.model.layers);
         }
         batch.packed_rows = environ.get("CRUCIBLE_PACKED_ROWS").cloned().unwrap_or_default();
         batch.spec_span = spec_span_rows(environ.get("CRUCIBLE_SPEC_SPAN").map(String::as_str).unwrap_or(""));
@@ -907,6 +911,12 @@ impl Backend for BatchedEngineBackend {
     fn record_finish_outcome(&self, session_key: u64, finish_reason: &str) {
         let outcome = super::slot_lru::SlotFinishReason::from_finish_reason(Some(finish_reason), false);
         self.shared.push_slot_outcome(session_key, outcome);
+    }
+    fn pending_tokens(&self) -> i64 {
+        self.shared.pending_tokens()
+    }
+    fn prom_counters(&self) -> crate::metrics_prom::CounterSnapshot {
+        self.shared.prom.snapshot()
     }
     fn kv_pool_snapshot(&self) -> Option<Dict> {
         if !self.shared.config().kv_pool_op || self.shared.closed.is_set() {
