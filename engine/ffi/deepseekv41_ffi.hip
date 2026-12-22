@@ -792,7 +792,7 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
           Slot& sl = *slot_ptrs[b];
           props.push_back(crucible::deepseekv41::RunDsv41ProposeDsparkTu(*model_, sl.last_token, sl.dev_state,
                                                                          k_max_per_slot[b],
-                                                                         crucible::deepseekv41::kDsv41DraftConfidence,
+                                                                         draft_confidence_,
                                                                          exact_mode, stream_->handle,
                                                                          ScreenHint(sl, exact_mode)));
         } else {
@@ -808,7 +808,7 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
             batch_hint = CombineHeadScreenHint(batch_hint, ScreenHint(*slot_ptrs[b], exact_mode));
           }
           props = crucible::deepseekv41::RunDsv41ProposeDsparkBatchTu(
-              *model_, seeds, states, max_drafts, crucible::deepseekv41::kDsv41DraftConfidence, exact_mode,
+              *model_, seeds, states, max_drafts, draft_confidence_, exact_mode,
               stream_->handle, batch_hint);
         }
         std::vector<int> no_buckets;
@@ -1240,7 +1240,7 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
     crucible::deepseekv41::DsparkProposal prop;
     try {
       prop = crucible::deepseekv41::RunDsv41ProposeDsparkTu(*model_, sl.last_token, sl.dev_state, k_max,
-                                                            crucible::deepseekv41::kDsv41DraftConfidence, exact_mode,
+                                                            draft_confidence_, exact_mode,
                                                             stream_->handle,
                                                             ScreenHint(sl, exact_mode));
     } catch (...) {

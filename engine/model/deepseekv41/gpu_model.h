@@ -280,7 +280,7 @@ inline void RunWideF16(const Dsv41DeviceLinear& lin, const float* src, int rows,
 // row-invariant exact order under exact_mode (0-ULP AR == verify), and FP16 WMMA for prefill.
 inline void RunDeviceLinear(const Dsv41DeviceLinear& lin, const float* src, int rows, bool round_bf16, bool exact_mode,
                             __half* xh_scratch, float* part_scratch, float* dst, hipStream_t stream,
-                            size_t part_cap = 0) {
+                            size_t part_cap = 0, bool fp16_input = false) {
   if (rows <= 0) return;
   if (lin.IsBlockFp8()) {
     RunBlockFp8(lin, nullptr, 1, src, rows, round_bf16, exact_mode, dst, stream);
@@ -295,13 +295,13 @@ inline void RunDeviceLinear(const Dsv41DeviceLinear& lin, const float* src, int 
   }
   const bool wide = lin.IsExl3() ? Dsv41UseWideExl3(exact_mode, rows, lin.exl3_k, lin.in_dim, lin.out_dim)
                                  : lin.IsDenseF16() && Dsv41UseWideF16(exact_mode, rows, xh_scratch != nullptr,
-                                                                       lin.in_dim, lin.out_dim);
+                                                                       fp16_input, lin.in_dim, lin.out_dim);
   if (wide) {
-    if (rows > kDsv41WideTileRows) {
-      for (int r0 = 0; r0 < rows; r0 += kDsv41WideTileRows) {
-        RunDeviceLinear(lin, src + static_cast<size_t>(r0) * lin.in_dim, std::min(kDsv41WideTileRows, rows - r0),
+    if (const int strip = Dsv41WideStripRows(rows); strip < rows) {
+      for (int r0 = 0; r0 < rows; r0 += strip) {
+        RunDeviceLinear(lin, src + static_cast<size_t>(r0) * lin.in_dim, std::min(strip, rows - r0),
                         round_bf16, exact_mode, xh_scratch, part_scratch,
-                        dst + static_cast<size_t>(r0) * lin.out_dim, stream, part_cap);
+                        dst + static_cast<size_t>(r0) * lin.out_dim, stream, part_cap, fp16_input);
       }
     } else if (lin.IsExl3()) {
       RunWideExl3(lin, src, rows, round_bf16, xh_scratch, part_scratch, dst, stream, part_cap);
@@ -694,9 +694,9 @@ inline void RunWoAGroupsGpu(const std::vector<Dsv41DeviceLinear>& wo_a_groups, c
     const int total_in_blks = o_groups * rows * (grp_in >> 7);
     const int tiles = Dsv41ExactRowTiles(exact_mode, rows, wo_a_exl3_k, grp_in, o_rank);
     const bool wide = Dsv41UseWideExl3(exact_mode, rows, wo_a_exl3_k, grp_in, o_rank);
-    if (wide && rows > kDsv41WideTileRows) {
-      for (int r0 = 0; r0 < rows; r0 += kDsv41WideTileRows) {
-        RunWoAGroupsGpu(wo_a_groups, d_wo_a_groups, wo_a_exl3_k, g, std::min(kDsv41WideTileRows, rows - r0), exact_mode,
+    if (const int strip = Dsv41WideStripRows(rows); wide && strip < rows) {
+      for (int r0 = 0; r0 < rows; r0 += strip) {
+        RunWoAGroupsGpu(wo_a_groups, d_wo_a_groups, wo_a_exl3_k, g, std::min(strip, rows - r0), exact_mode,
                         attn_o + static_cast<size_t>(r0) * o_groups * grp_in, dead_q_alias, part_scratch, part_cap,
                         o_mid + static_cast<size_t>(r0) * o_groups * o_rank, stream);
       }
@@ -889,9 +889,10 @@ struct Dsv41PhaseProfiler {
   }
 };
 
+// split: the K-split order of one-row decode. It has no expert buckets, so the slots are one row.
 inline void RunVerifyMoe(Dsv41MoeWidths widths, const Dsv41DeviceExpert* experts, int slots, int topk,
-                        int H, int I, float limit, const float* src, Dsv41DeviceWorkspace& ws, hipStream_t stream) {
-  const bool split = slots == topk;
+                        int H, int I, float limit, const float* src, Dsv41DeviceWorkspace& ws, hipStream_t stream,
+                        bool split) {
   auto* routes = reinterpret_cast<Dsv41MoeSmallBucket*>(ws.moe_wmma_buckets);
   if (!split) {
     hipLaunchKernelGGL(Dsv41MoeGroupSmallRowsKernel, dim3(1), dim3(32), 0, stream, ws.moe_topk_ids, slots,
@@ -1059,7 +1060,9 @@ inline void RunDeviceMoeSublayer(const Dsv41DeviceLinear& gate_proj, const float
     const bool verify_moe = (mixed_routes == nullptr) && all_exl3 && widths.Fast() && H == 5120 && I == 2304 &&
                             topk == 6 && ((verify_rows && can_dedup) || split_decode);
     if (verify_moe) {
-      RunVerifyMoe(widths, d_experts, total_slots, topk, H, I, g.swiglu_limit, pass_in, ws, stream);
+      // The compact last route of a batch keeps the order of its full batch.
+      RunVerifyMoe(widths, d_experts, total_slots, topk, H, I, g.swiglu_limit, pass_in, ws, stream,
+                   exact_mode ? total_slots == topk : split_decode);
     } else if (grouped) {
       RunGroupedMoe(widths, d_experts, n_experts, total_slots, topk, H, I, g.swiglu_limit, pass_in, ws, stream);
     } else if (all_exl3) {
@@ -2052,7 +2055,8 @@ class DeepseekV41GpuModel {
           HIP_OK(hipMemcpyWithStream(ws_.engram_emb, host_emb, bytes, hipMemcpyHostToDevice, stream));
         }
         gpu_detail::RunDeviceLinear(dl.engram.wkv, ws_.engram_emb, total_rows, /*round_bf16=*/true, exact_mode,
-                                    ws_.exl3_xh_engram, ws_.exl3_part_a, ws_.engram_kv, stream, ws_.exl3_part_a_cap);
+                                    ws_.exl3_xh_engram, ws_.exl3_part_a, ws_.engram_kv, stream, ws_.exl3_part_a_cap,
+                                    /*fp16_input=*/true);
         hipLaunchKernelGGL(Dsv41EngramGatePackedKernel, dim3(static_cast<unsigned>(total_rows * HC)), dim3(256), 0,
                            stream, h_cur, ws_.engram_kv, dl.engram.q_weight, dl.engram.k_weight, nullptr, total_rows,
                            HC, H, g.rms_norm_eps, /*round_bf16=*/1);
@@ -2829,7 +2833,8 @@ class DeepseekV41GpuModel {
           gpu_detail::CheckLaunch("EngramVerify");
         } else {
           gpu_detail::RunDeviceLinear(dl.engram.wkv, ws_.engram_emb, seqlen, /*round_bf16=*/true, exact_mode,
-                                      ws_.exl3_xh_engram, ws_.exl3_part_a, ws_.engram_kv, stream, ws_.exl3_part_a_cap);
+                                      ws_.exl3_xh_engram, ws_.exl3_part_a, ws_.engram_kv, stream, ws_.exl3_part_a_cap,
+                                      /*fp16_input=*/true);
           hipLaunchKernelGGL(Dsv41EngramGatePackedKernel, dim3(static_cast<unsigned>(seqlen * HC)), dim3(256), 0, stream,
                              h_cur, ws_.engram_kv, dl.engram.q_weight, dl.engram.k_weight, d_eng_ptr, seqlen, HC, H,
                              g.rms_norm_eps, /*round_bf16=*/1);

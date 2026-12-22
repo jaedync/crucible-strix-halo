@@ -792,12 +792,15 @@ class DeepseekV41Session : public SessionBackend {
   // Test hook: receives every logits row that the session samples a committed token from, in order.
   using LogitsTap = std::function<void(uint64_t request_id, std::span<const float> logits)>;
   void SetLogitsTapForTest(LogitsTap tap) { logits_tap_ = std::move(tap); }
+  // Test hook: synthetic models have an untrained confidence head, so their tests choose the limit.
+  void SetDraftConfidenceForTest(float limit) { draft_confidence_ = limit; }
 
  protected:
   void TapLogits(uint64_t request_id, std::span<const float> logits) const {
     if (logits_tap_) logits_tap_(request_id, logits);
   }
   LogitsTap logits_tap_;
+  float draft_confidence_ = crucible::deepseekv41::kDsv41DraftConfidence;
 
   // Verify commits each target token through the first mismatch. Drafts and discarded rows never change the phase.
   template <class Slot>
@@ -1366,8 +1369,7 @@ class DeepseekV41HostSession final : public DeepseekV41Session {
         states[i] = &slot_ptrs[b]->dspark_state;
         max_drafts[i] = k_max_per_slot[b];
       }
-      const auto props = dspark_->ProposeBlockBatch(seeds, states, max_drafts,
-                                                    crucible::deepseekv41::kDsv41DraftConfidence, exact_mode);
+      const auto props = dspark_->ProposeBlockBatch(seeds, states, max_drafts, draft_confidence_, exact_mode);
       std::vector<int> no_buckets;
       for (size_t i = 0; i < group.size(); ++i) {
         const size_t b = group[i];
@@ -1557,8 +1559,7 @@ class DeepseekV41HostSession final : public DeepseekV41Session {
     const int req_cap = std::min(sl.req.spec, blk_cap);
     const int k_max = std::min(req_cap, rem - 1);
     const auto prop =
-        dspark_->ProposeBlock(sl.last_token, sl.dspark_state, k_max, crucible::deepseekv41::kDsv41DraftConfidence,
-                              exact_mode);
+        dspark_->ProposeBlock(sl.last_token, sl.dspark_state, k_max, draft_confidence_, exact_mode);
     int k_draft = std::min(k_max, prop.confidence_keep_len);
     std::vector<int> drafts(prop.draft_tokens.begin(), prop.draft_tokens.begin() + k_draft);
     std::vector<int> no_buckets;

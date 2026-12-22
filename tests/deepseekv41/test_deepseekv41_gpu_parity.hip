@@ -632,7 +632,8 @@ static void TestVerifyExperts(const Dsv41DeviceLinear& lin, const Dsv41DeviceLin
     auto* input = a.UploadVector(src);
     auto* repeated = a.UploadVector(expanded);
     HIP_OK(hipMemsetAsync(ws.moe_exp_out, 0xff, bytes, stream));
-    gpu_detail::RunVerifyMoe({lin.exl3_k, lin.exl3_k}, experts, slots, ranks, width, width, 2.0f, input, ws, stream);
+    gpu_detail::RunVerifyMoe({lin.exl3_k, lin.exl3_k}, experts, slots, ranks, width, width, 2.0f, input, ws, stream,
+                             /*split=*/slots == ranks);
     gpu_detail::RunDeviceLinear(lin, repeated, slots, true, true, ws.exl3_xh_a, parts, gate, stream);
     hipLaunchKernelGGL(Dsv41SwigluClampedKernel, dim3(1, slots), dim3(256), 0, stream, gate, gate,
                        ws.moe_topk_w, slots, width, 2.0f, 1, act);
@@ -1882,8 +1883,9 @@ static std::vector<float> RoutedOutput(const Dsv41DeviceExpert* device, const st
     if (!native) continue;
     // Use a separate projection at each stage, with the same dot instruction and reduction order.
     const auto& ex = *native;
+    const bool gemv = exact || rows <= 8 || Dsv41UseWideMoe(exact, widths.Fast(), rows, 1);
     auto apply = [&](const Dsv41DeviceLinear& lin, const float* src, float* dst) {
-      gpu_detail::RunDeviceLinear(lin, src, rows, true, exact || rows <= 8, ws.exl3_xh_a, ws.exl3_part_a, dst, stream);
+      gpu_detail::RunDeviceLinear(lin, src, rows, true, gemv, ws.exl3_xh_a, ws.exl3_part_a, dst, stream);
     };
     apply(ex.w1, x, a);
     apply(ex.w3, x, b);
@@ -1935,7 +1937,7 @@ static std::vector<float> HostRoutes(const HostExpert& h, const std::vector<floa
   const auto w1 = decode(h.w1), w3 = decode(h.w3), w2 = decode(h.w2);
   std::vector<float> out;
   for (int rows : {1, 2, 3, 4, 5, 6, 9, 65}) {
-    const bool wmma = !exact && rows > 8;
+    const bool wmma = !exact && rows > 8 && !Dsv41UseWideMoe(exact, true, rows, 1);
     auto apply = [&](const HostLinear& m, const std::vector<float>& weights, const float* src, float* dst) {
       if (serial) return m.ApplyRow(src, dst, true);
       test_util::Gfx11Projection(weights, m.in_scale_f16.data(), m.out_scale_f16.data(), src, dst, 128, wmma);
@@ -2059,7 +2061,8 @@ static void TestFullModelParity(const fs::path& ckpt_dir, const char* label, boo
       };
       const auto full = run(0);
       // The compact route must not write a second row of expert slots.
-      const size_t bytes = dl.all_experts_exl3 && rows > 8 ? sizeof(uint16_t) : sizeof(float);
+      const bool wide = Dsv41UseWideMoe(false, dl.moe_widths.Fast(), rows, g.n_routed_experts);
+      const size_t bytes = dl.all_experts_exl3 && rows > 8 && !wide ? sizeof(uint16_t) : sizeof(float);
       auto* guard = reinterpret_cast<uint8_t*>(ws.moe_exp_out) + g.num_experts_per_tok * g.hidden_size * bytes;
       HIP_OK(hipMemsetAsync(guard, 0xff, sizeof(uint32_t), stream));
       const auto last = run(rows - 1);

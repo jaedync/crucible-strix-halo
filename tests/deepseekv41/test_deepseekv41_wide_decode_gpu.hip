@@ -54,9 +54,12 @@ std::vector<T> Download(const T* src, size_t n, hipStream_t stream) {
 }
 
 // Embedding-like inputs: three-bit fractions times a power of two, so the FP16 input copy is exact.
-std::vector<float> Inputs(int rows, int width, std::mt19937& rng) {
+std::vector<float> Inputs(int rows, int width, std::mt19937& rng, int exponent = 0) {
   std::vector<float> x(static_cast<size_t>(rows) * width);
-  for (auto& v : x) v = std::ldexp(static_cast<float>(static_cast<int>(rng() % 31) - 15), -4 - static_cast<int>(rng() % 3));
+  for (auto& v : x) {
+    const int fraction = static_cast<int>(rng() % 31) - 15;
+    v = std::ldexp(static_cast<float>(fraction), exponent - 4 - static_cast<int>(rng() % 3));
+  }
   return x;
 }
 
@@ -96,8 +99,8 @@ double WorstRowError(const std::vector<float>& ref, const std::vector<float>& go
 // Runs project(src, rows, dst) at many row counts against the one-row result and a shifted batch.
 template <class Project>
 void CheckRows(const char* name, int in, int out, std::mt19937& rng, Dsv41DeviceArena& a, hipStream_t stream,
-               std::initializer_list<int> counts, Project&& project) {
-  const float* x = a.UploadVector(Inputs(kMaxRows, in, rng));
+               std::initializer_list<int> counts, Project&& project, int exponent = 0) {
+  const float* x = a.UploadVector(Inputs(kMaxRows, in, rng, exponent));
   float* y = a.UploadVector(std::vector<float>(static_cast<size_t>(kMaxRows + 1) * out));
   for (int r = 0; r < kMaxRows; ++r) project(x + static_cast<size_t>(r) * in, 1, y + static_cast<size_t>(r) * out);
   const auto ref = Download(y, static_cast<size_t>(kMaxRows) * out, stream);
@@ -112,8 +115,7 @@ void CheckRows(const char* name, int in, int out, std::mt19937& rng, Dsv41Device
     CHECK(err < 3e-5);
     CHECK(std::all_of(got.begin() + static_cast<ptrdiff_t>(rows) * out, got.end(), [](float v) { return v == kGuard; }));
     if (wide.empty()) wide = got;  // The first count is the largest.
-    const int shared = rows % kDsv41WideTileRows == 0 || rows % kDsv41WideTileRows > 6 ? rows : rows / 32 * 32;
-    CHECK(std::memcmp(got.data(), wide.data(), static_cast<size_t>(shared) * out * sizeof(float)) == 0);
+    CHECK(std::memcmp(got.data(), wide.data(), static_cast<size_t>(rows) * out * sizeof(float)) == 0);
   }
   // Rows 5 to 15 of the batch become rows 0 to 10: the bits must not depend on the position.
   project(x + static_cast<size_t>(5) * in, 11, y);
@@ -132,7 +134,7 @@ void TestWideExl3(hipStream_t stream) {
       const size_t cap = 20u * 32u * 5120u;
       float* part = a.UploadVector(std::vector<float>(std::max(cap, static_cast<size_t>(32) * s.out)));
       for (size_t part_cap : {std::max(cap, static_cast<size_t>(32) * s.out), size_t{0}}) {
-        CheckRows("exl3", s.in, s.out, rng, a, stream, {63, 48, 33, 32, 31, 24, 17, 16, 15, 8, 7},
+        CheckRows("exl3", s.in, s.out, rng, a, stream, {63, 48, 38, 35, 33, 32, 31, 24, 17, 16, 15, 8, 7},
                   [&](const float* x, int rows, float* y) {
                     gpu_detail::RunDeviceLinear(lin, x, rows, false, false, xh, part, y, stream, part_cap);
                   });
@@ -167,13 +169,13 @@ void TestWideWoA(hipStream_t stream) {
         const auto one = run(r, 1);
         ref.insert(ref.end(), one.begin(), one.end());
       }
-      const auto wide = run(0, 32);
+      const auto wide = run(0, kMaxRows);
       const double err = WorstRowError(ref, wide, 32, out);
       if (!(err < 1e-3)) std::fprintf(stderr, "  wo_a K=%d error %.3e\n", k, err);
       CHECK(err < 1e-3);
-      for (int rows : {7, 16, 17, 24, 48, 63}) {
+      for (int rows : {7, 16, 17, 24, 32, 33, 35, 48}) {
         const auto got = run(0, rows);
-        CHECK(std::memcmp(got.data(), wide.data(), static_cast<size_t>(std::min(rows, 32)) * out * sizeof(float)) == 0);
+        CHECK(std::memcmp(got.data(), wide.data(), static_cast<size_t>(rows) * out * sizeof(float)) == 0);
       }
       const auto moved = run(5, 11);
       CHECK(std::memcmp(moved.data(), wide.data() + static_cast<size_t>(5) * out, moved.size() * sizeof(float)) == 0);
@@ -194,10 +196,13 @@ void TestWideF16(hipStream_t stream) {
   lin.exl3_k = -1;  // Dense F16.
   lin.weight_f16 = a.UploadVector(w);
   __half* xh = a.UploadVector(std::vector<__half>(static_cast<size_t>(kMaxRows) * in));
-  CheckRows("f16", in, out, rng, a, stream, {63, 48, 34, 32, 24, 17, 16, 8, 7, 6, 2},
-            [&](const float* x, int rows, float* y) {
-              gpu_detail::RunDeviceLinear(lin, x, rows, false, false, xh, nullptr, y, stream);
-            });
+  // The second pass has inputs from 2^-19 to 2^-13. Most of them are subnormal in FP16.
+  for (int exponent : {0, -13}) {
+    CheckRows("f16", in, out, rng, a, stream, {63, 48, 34, 33, 32, 24, 17, 16, 8, 7, 6, 2},
+              [&](const float* x, int rows, float* y) {
+                gpu_detail::RunDeviceLinear(lin, x, rows, false, false, xh, nullptr, y, stream, 0, /*fp16_input=*/true);
+              }, exponent);
+  }
 }
 
 struct HostBucket {
@@ -243,7 +248,7 @@ void TestGrouping(hipStream_t stream) {
   }
 }
 
-// 32 rows of six experts: the shared-read kernel must equal the per-slot kernel bit for bit.
+// 64 rows of six experts: the shared-read kernel must equal the per-slot kernel bit for bit.
 void TestWideExperts(hipStream_t stream) {
   constexpr int slots = kDsv41GroupSlots, in = 1536, out = 768, experts = 24;
   std::mt19937 rng(1226);
@@ -281,6 +286,60 @@ void TestWideExperts(hipStream_t stream) {
   for (int k : {1, 15, 2, 25, 3}) gpu_detail::DispatchFastMoe(k, run);
 }
 
+// The routed layer at the Flash shape, which selects the production expert kernels. The router reads one input
+// column for each expert, so its logits are exact in every batch.
+void TestFlashRoutes(hipStream_t stream) {
+  constexpr int experts = 16, max_rows = 63;
+  DeepseekV41Config cfg;
+  cfg.geom = kDeepseekV41Flash;
+  const auto& g = cfg.geom;
+  const int H = g.hidden_size, I = g.moe_intermediate_size;
+  std::mt19937 rng(1227);
+  Dsv41DeviceWorkspace ws;
+  ws.Init(cfg, 64, 128);
+  for (int k : {1, 15, 2, 25, 3}) {  // 15 and 25 are K=1.5 and K=2.5.
+    Dsv41DeviceArena a(512u << 20);
+    std::vector<Dsv41DeviceExpert> host;
+    for (int e = 0; e < experts; ++e) {
+      host.push_back({RandomExl3(a, H, I, k, rng), RandomExl3(a, I, H, k, rng), RandomExl3(a, H, I, k, rng)});
+    }
+    const auto* device = a.UploadVector(host);
+    std::vector<float> router(static_cast<size_t>(experts) * H);
+    for (int e = 0; e < experts; ++e) router[static_cast<size_t>(e) * H + e] = 1.0f;
+    Dsv41DeviceLinear gate;
+    gate.in_dim = H;
+    gate.out_dim = experts;
+    gate.weight_f32 = a.UploadVector(router);
+    const float* bias = a.UploadVector(std::vector<float>(experts));
+    const float* x = a.UploadVector(Inputs(max_rows, H, rng));
+    const auto widths = Dsv41MoeWidths::Detect(host);
+    auto run = [&](int first, int rows, int skip) {
+      gpu_detail::RunDeviceMoeSublayer(gate, bias, nullptr, device, host, true, false, widths, {}, experts,
+                                       g.num_experts_per_tok, false, g, 0, x + static_cast<size_t>(first) * H, nullptr,
+                                       rows, false, ws, ws.sub_out, stream, nullptr, skip);
+      return Download(ws.sub_out, static_cast<size_t>(rows - skip) * H, stream);
+    };
+    std::vector<float> ref;
+    for (int r = 0; r < max_rows; ++r) {
+      const auto one = run(r, 1, 0);
+      ref.insert(ref.end(), one.begin(), one.end());
+    }
+    const auto wide = run(0, max_rows, 0);
+    const double err = WorstRowError(ref, wide, max_rows, H);
+    // Each stage rounds to BF16, so allow a few BF16 steps against the one-row kernels.
+    if (!(err < 1e-2)) std::fprintf(stderr, "  routes K=%d error %.3e\n", k, err);
+    CHECK(err < 1e-2);
+    CHECK(std::any_of(wide.begin(), wide.end(), [](float v) { return v != 0.0f; }));
+    for (int rows : {2, 6, 8, 9, 20, 32, 48, max_rows}) {
+      const auto got = run(0, rows, 0);
+      CHECK(std::memcmp(got.data(), wide.data(), got.size() * sizeof(float)) == 0);
+      // The compact last route of a short append must keep the bits of its full batch.
+      const auto last = run(0, rows, rows - 1);
+      CHECK(std::memcmp(last.data(), wide.data() + static_cast<size_t>(rows - 1) * H, last.size() * sizeof(float)) == 0);
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -288,6 +347,7 @@ int main() {
   HIP_OK(hipStreamCreate(&stream));
   TestGrouping(stream);
   TestWideExperts(stream);
+  TestFlashRoutes(stream);
   TestWideF16(stream);
   TestWideWoA(stream);
   TestWideExl3(stream);

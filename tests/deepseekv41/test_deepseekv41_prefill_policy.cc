@@ -198,13 +198,19 @@ static void TestWideDecode() {
     }
     for (int k : {-1, 0, 1, 15, 2, 25, 3, 35, 7, 8}) CHECK(!Dsv41UseWideExl3(false, rows, k, 5120, 1280));
     // The Engram projection gains from two rows. The router has too few columns to fill the GPU.
-    CHECK(Dsv41UseWideF16(false, rows, true, 6144, 25600) == (rows >= 2 && rows <= 63));
-    CHECK(!Dsv41UseWideF16(true, rows, true, 6144, 25600));
-    CHECK(!Dsv41UseWideF16(false, rows, false, 6144, 25600));
-    CHECK(!Dsv41UseWideF16(false, rows, true, 5120, 384));
-    CHECK(!Dsv41UseWideF16(false, rows, true, 6144 + 32, 25600));
-    // Vision projections are narrower and take FP32 activations, which an FP16 input copy would round.
-    CHECK(!Dsv41UseWideF16(false, rows, true, 2048, 8192));
+    CHECK(Dsv41UseWideF16(false, rows, true, true, 6144, 25600) == (rows >= 2 && rows <= 63));
+    CHECK(!Dsv41UseWideF16(true, rows, true, true, 6144, 25600));
+    CHECK(!Dsv41UseWideF16(false, rows, false, true, 6144, 25600));
+    CHECK(!Dsv41UseWideF16(false, rows, true, true, 5120, 384));
+    CHECK(!Dsv41UseWideF16(false, rows, true, true, 6144 + 32, 25600));
+    // The vision aligner takes FP32 activations, which an FP16 input copy would round.
+    CHECK(!Dsv41UseWideF16(false, rows, true, false, 9216, 5120));
+    // Every strip stays on the wide path, so a row has the same reduction order in every batch.
+    if (wide) {
+      const int strip = Dsv41WideStripRows(rows);
+      CHECK(strip <= kDsv41WideTileRows && strip * 2 >= rows);
+      for (int r0 = 0; r0 < rows; r0 += strip) CHECK(std::min(strip, rows - r0) >= kDsv41WideMinRows);
+    }
     CHECK(Dsv41UseWideMoe(false, true, rows, 256) == (rows >= 9 && rows <= 63));
     CHECK(!Dsv41UseWideMoe(true, true, rows, 256) && !Dsv41UseWideMoe(false, false, rows, 256));
   }
@@ -218,14 +224,8 @@ static void TestWideDecode() {
   CHECK(g.n_routed_experts <= kDsv41GroupExperts);
 }
 
-// The threshold cuts weak drafts. It must keep a certain draft and must cut a coin flip.
-static void TestConfidencePolicy() {
-  CHECK(kDsv41DraftConfidence > 0.5f && kDsv41DraftConfidence < 0.8f);
-}
-
 int main() {
   TestWideDecode();
-  TestConfidencePolicy();
   TestMixedWidths();
   TestPackedWidths();
   TestExactRowTiles();

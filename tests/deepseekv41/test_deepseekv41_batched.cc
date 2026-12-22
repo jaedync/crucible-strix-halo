@@ -32,6 +32,12 @@ static int g_failures = 0;
     }                                                                      \
   } while (0)
 
+// The synthetic confidence head is untrained. Limit 0 verifies every draft, so these tests exercise the verify pass.
+static std::unique_ptr<crucible::ffi::SessionBackend> KeepAllDrafts(std::unique_ptr<crucible::ffi::SessionBackend> s) {
+  dynamic_cast<crucible::ffi::deepseekv41::DeepseekV41Session&>(*s).SetDraftConfidenceForTest(0.0f);
+  return s;
+}
+
 static bool BitEqualF32(const std::vector<float>& a, const std::vector<float>& b) {
   return a.size() == b.size() &&
          (a.empty() || std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0);
@@ -311,7 +317,7 @@ static void TestMixedBatchAndSessionParity(const std::string& ckpt_dir, const De
   crucible::ffi::SessionConfig sc;
   sc.slots = 4;
   sc.slot_contexts = {64, 128, 96, 160};
-  auto bat_sess = engine->CreateSession(sc);
+  auto bat_sess = KeepAllDrafts(engine->CreateSession(sc));
 
   std::vector<crucible::ffi::OpenRequest> reqs(4);
   reqs[0].ids = MakePrompt(7, V, 2001u);
@@ -355,7 +361,7 @@ static void TestMixedBatchAndSessionParity(const std::string& ckpt_dir, const De
     crucible::ffi::SessionConfig solo_sc;
     solo_sc.slots = 1;
     solo_sc.slot_contexts = {reqs[static_cast<size_t>(b)].slot_context};
-    auto solo = engine->CreateSession(solo_sc);
+    auto solo = KeepAllDrafts(engine->CreateSession(solo_sc));
     (void)solo->Open(1, reqs[static_cast<size_t>(b)]);
     bool done = false;
     auto collect = [&](const crucible::ffi::Events& evs) {
@@ -420,7 +426,7 @@ static void TestRandomizedPropertyFuzz(const std::string& ckpt_dir, int vocab, u
     sc.slots = 4;
     sc.slot_contexts = {64, 96, 128, 160};
     sc.cache_mib = 4;
-    auto bat_sess = engine->CreateSession(sc);
+    auto bat_sess = KeepAllDrafts(engine->CreateSession(sc));
 
     struct ActiveOracle {
       uint64_t id = 0;
@@ -491,7 +497,7 @@ static void TestRandomizedPropertyFuzz(const std::string& ckpt_dir, int vocab, u
         crucible::ffi::SessionConfig solo_sc;
         solo_sc.slots = 1;
         solo_sc.slot_contexts = {160};
-        auto solo = engine->CreateSession(solo_sc);
+        auto solo = KeepAllDrafts(engine->CreateSession(solo_sc));
 
         ActiveOracle o;
         o.id = id;
@@ -657,7 +663,7 @@ static void TestValidationErrors(const std::string& ckpt_dir, const DeepseekV41C
   auto engine = std::make_unique<crucible::ffi::deepseekv41::DeepseekV41HostEngine>(lc);
   crucible::ffi::SessionConfig sc;
   sc.slots = 2;
-  auto sess = engine->CreateSession(sc);
+  auto sess = KeepAllDrafts(engine->CreateSession(sc));
   crucible::ffi::OpenRequest req;
   req.ids = {3, 4, 5, 6};
   req.max_tokens = 4;

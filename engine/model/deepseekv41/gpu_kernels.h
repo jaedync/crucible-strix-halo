@@ -3143,7 +3143,7 @@ Dsv41MoeFastGemvR1Kernel(const Dsv41DeviceExpert* __restrict__ experts, const in
 #endif
 }
 
-// On-GPU expert-deduplicated multi-row (rows = 2..8) K-split coalesced MoE GEMV (K=1..3, ZERO host sync!).
+// On-GPU expert-deduplicated multi-row (rows = 2..63) K-split coalesced MoE GEMV (K=1..3, ZERO host sync!).
 // Loads each unique active expert's weight tiles ONCE from DRAM and reuses decoded P[0..3] across all 1..8 slots in bucket.
 // Grid: (out_dim/128, n_mat * S, max_buckets), Block: 256. SCRATCH=0.
 template <int K>

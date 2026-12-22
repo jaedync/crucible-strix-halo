@@ -135,7 +135,8 @@ struct Dsv41GraphCache {
     return oldest->graph;
   }
 
-  // Eight equal-length slots need two target parities each and one draft.
+  // A slot needs one target graph for each pair of row count and parity in use, and one draft graph.
+  // Variable draft lengths can give one slot up to 12 target graphs; the oldest entry is replaced.
   // Bound live executables independently of session count and context length.
   std::array<Entry, 16> target_;
   std::array<Entry, 8> draft_;
