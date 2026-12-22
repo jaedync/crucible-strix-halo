@@ -15,6 +15,7 @@
 #pragma once
 
 #include "dflash_pack.h"
+#include "../../runtime/dflash_accept.h"
 
 #include <algorithm>
 #include <cmath>
@@ -388,24 +389,7 @@ inline void DFlashSampleWalk(const Inkling2DFlashGeometry& g, const float* score
   }
 }
 
-// Lossless verify for one slot (standard speculative sampling with a sparse q over K distinct candidates).
-// Accept the draft token when u * q(x) < p(x). On reject, sample from max(p - q, 0) / Z.
-inline bool DFlashAcceptDraft(float p_draft_token, float q_draft_token, float u) {
-  return u * q_draft_token < p_draft_token;
-}
-
-// Residual distribution over the vocab, unnormalized: max(p[v] - q(v), 0). Returns Z (its sum).
-inline double DFlashResidual(const float* p, int vocab, const int* cand_ids, const float* q_row, int K,
-                             std::vector<double>* out) {
-  out->assign(size_t(vocab), 0.0);
-  for (int v = 0; v < vocab; ++v) (*out)[size_t(v)] = p[v];
-  for (int c = 0; c < K; ++c) (*out)[size_t(cand_ids[c])] -= q_row[c];
-  double z = 0.0;
-  for (auto& x : *out) {
-    x = std::max(x, 0.0);
-    z += x;
-  }
-  return z;
-}
+using dflash::DFlashAcceptDraft;
+using dflash::DFlashResidual;
 
 }  // namespace crucible::inkling2
