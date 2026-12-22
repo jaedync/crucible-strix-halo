@@ -2,8 +2,8 @@
 //! content fallback, and the Qwen4 subclass (qwen4_format.Qwen4ToolOutput). One struct serves both: [Flavor]
 //! selects the overridden methods. The Hy4 subclass (hy4_format.Hy4ToolOutput) has its methods in tools/hy4.rs.
 use super::frame::{
-    self, block_end, call_end, match_at, space_end, strict_value_close, Definitions, Scan, END, FUNCTION,
-    FUNCTION_OPEN, INVOKE_END, INVOKE_START, OPEN_TAG, PARAMETER, PARAMETER_CLOSE, PARAMETER_TAG, START,
+    self, block_end, call_end, match_at, strict_value_close, Definitions, Scan, END, FUNCTION,
+    INVOKE_END, INVOKE_START, OPEN_TAG, PARAMETER, PARAMETER_CLOSE, PARAMETER_TAG, START,
 };
 use super::schema::{json_value, matches, nested_past_limit, resolve, types, whole_numbers, TypeSet, WorkBudget};
 use super::stream::ToolCallStream;
@@ -14,6 +14,9 @@ use crate::value::{Dict, Value};
 use regex::Regex;
 use std::rc::Rc;
 use std::sync::LazyLock;
+
+#[path = "lenient.rs"]
+mod lenient;
 
 /// A tool-call output of a model family.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -289,6 +292,9 @@ pub struct ToolOutput {
     checked: usize,
     pub free_text: bool,
     pub free_calls: usize,
+    /// A stop string cut the output: a call without its end tags is not complete.
+    pub stopped: bool,
+    lenient: lenient::Lenient,
 }
 
 /// RECHECK: prose that starts with "<invoke" is checked again while it is at most this long, then each time it
@@ -322,6 +328,8 @@ impl ToolOutput {
             checked: 0,
             free_text: false,
             free_calls: 0,
+            stopped: false,
+            lenient: lenient::Lenient::default(),
         })
     }
 
@@ -356,6 +364,9 @@ impl ToolOutput {
     pub fn open_call(&self) -> ToolResult<bool> {
         if self.flavor == Flavor::Hy4 {
             return self.hy4_open_call();
+        }
+        if self.is_lenient() {
+            return self.lenient_open_call();
         }
         if self.flavor == Flavor::DeepseekV41 {
             return Ok(self
@@ -429,44 +440,20 @@ impl ToolOutput {
         Ok(())
     }
 
-    /// tool_output.ToolOutput.prose_start: text starts with a "<tool_call>" that cannot open a call.
-    pub fn prose_start(&self, text: &str) -> bool {
-        if matches!(self.flavor, Flavor::Glm5Next | Flavor::DeepseekV41)
-            || self.request.constraint
-            || !text.starts_with(START)
-        {
-            return false;
-        }
-        let pos = space_end(text, START.len());
-        let rest = &text[pos..];
-        if rest.is_empty() || rest.starts_with('{') || rest.starts_with(FUNCTION_OPEN) {
-            return false;
-        }
-        !(rest.len() < FUNCTION_OPEN.len() && FUNCTION_OPEN.starts_with(rest))
-    }
-
     /// release: prose at the start of calls_text that opens no call goes back to the content.
     fn release(&mut self, fin: bool) -> ToolResult<String> {
         let mut released = String::new();
         while let Some(text) = self.calls_text.clone() {
-            if self.prose_start(&text) {
-                if self.stream.is_some() {
-                    // The stream read only the start tag and white space (feed releases before advance): no delta.
-                    self.stream = Some(self.new_stream());
-                }
-            } else if matches!(self.flavor, Flavor::Qwen4 | Flavor::Glm5Next | Flavor::DeepseekV41)
-                || !text.starts_with(INVOKE_START)
-            {
+            if self.flavor != Flavor::Checkpoint || !text.starts_with(INVOKE_START) {
                 break;
-            } else {
-                let chars = text.chars().count();
-                if !fin && RECHECK < chars && chars < 2 * self.checked {
-                    break;
-                }
-                self.checked = chars;
-                if block_end(&text, 0, &self.definitions, &mut WorkBudget::new(), fin)? != Scan::Off {
-                    break;
-                }
+            }
+            let chars = text.chars().count();
+            if !fin && RECHECK < chars && chars < 2 * self.checked {
+                break;
+            }
+            self.checked = chars;
+            if block_end(&text, 0, &self.definitions, &mut WorkBudget::new(), fin)? != Scan::Off {
+                break;
             }
             let marker = match self.first_call(&text, 1) {
                 Some(marker) => {
@@ -491,6 +478,9 @@ impl ToolOutput {
     pub fn feed(&mut self, text: &str) -> ToolResult<String> {
         if self.flavor == Flavor::Hy4 {
             return self.hy4_feed(text);
+        }
+        if self.is_lenient() {
+            return self.lenient_feed(text);
         }
         if self.flavor == Flavor::DeepseekV41 {
             return self.deepseekv41_feed(text);
@@ -580,12 +570,16 @@ impl ToolOutput {
             &mut WorkBudget::new(),
             Some(&mut self.unchecked),
             self.dsml_prose.markers(),
+            None,
         )
     }
 
     /// The message, its tool-call deltas and the finish reason. Output that does not parse as valid calls under the
     /// request's tool policy is the answer text. Err: an error that the original does not catch.
     pub fn finish(&mut self, reason: &str) -> ToolResult<(Value, Vec<Value>, String)> {
+        if self.is_lenient() {
+            return self.lenient_finish(reason);
+        }
         let text = format!("{}{}{}", self.content, self.calls_text.as_deref().unwrap_or(""), self.pending);
         let result = self.checked_calls().and_then(|calls| self.streamed(calls));
         let (calls, deltas) = match result {
@@ -602,6 +596,12 @@ impl ToolOutput {
             }
             Err(other) => return Err(other),
         };
+        let has_calls = !calls.is_empty();
+        Ok((self.message(calls), deltas, if has_calls { "tool_calls".into() } else { reason.into() }))
+    }
+
+    /// The assistant message of the content and the calls.
+    fn message(&self, calls: Vec<Value>) -> Value {
         let mut message = Dict::new();
         message.insert("role".into(), Value::str("assistant"));
         let content = if !self.content.is_empty() {
@@ -612,11 +612,10 @@ impl ToolOutput {
             Value::Null
         };
         message.insert("content".into(), content);
-        let has_calls = !calls.is_empty();
-        if has_calls {
+        if !calls.is_empty() {
             message.insert("tool_calls".into(), Value::List(calls));
         }
-        Ok((Value::Dict(message), deltas, if has_calls { "tool_calls".into() } else { reason.into() }))
+        Value::Dict(message)
     }
 
     /// The calls with their streamed ids, and the deltas that complete them.
@@ -661,6 +660,9 @@ impl ToolOutput {
 
     /// ToolOutput.checked_calls: the calls under the request's tool policy, or the failure.
     pub fn checked_calls(&mut self) -> ToolResult<Vec<Value>> {
+        if self.is_lenient() {
+            return self.lenient_calls(false);
+        }
         let calls = match self.parse_calls() {
             Ok(calls) => calls,
             Err(error @ (ToolError::Malformed { .. } | ToolError::Escape(_))) => return Err(error),
@@ -673,6 +675,11 @@ impl ToolOutput {
         self.free_text = self.free_calls > 0;
         self.check_policy(&calls)?;
         Ok(calls)
+    }
+
+    /// The turn holds calls and nothing else from its first call on.
+    pub fn only_calls_at_the_end(&self) -> bool {
+        self.lenient.only_calls()
     }
 
     /// A native JSON block already has a name and arguments. Apply the same request policy

@@ -309,7 +309,7 @@ pub(crate) struct Markers<'a> {
 }
 
 impl Markers<'_> {
-    fn at(self, index: usize) -> bool {
+    pub(crate) fn at(self, index: usize) -> bool {
         self.controls.is_none_or(|controls| controls.binary_search(&(self.base + index)).is_ok())
     }
 
@@ -997,6 +997,17 @@ pub(crate) struct DsmlProse {
 impl DsmlProse {
     pub(crate) fn markers(&self) -> Markers<'_> {
         Markers { controls: self.controls.as_deref(), base: self.consumed }
+    }
+
+    /// True for a token stream: ordinary tokens that spell a marker are then not controls.
+    pub(crate) fn has_controls(&self) -> bool {
+        self.controls.is_some()
+    }
+
+    /// The caller took count bytes (a block of calls) off the front of the pending text.
+    pub(crate) fn skip(&mut self, count: usize) {
+        self.consumed += count;
+        self.held_newlines = 0;
     }
 
     pub(crate) fn record(&mut self, text: &str, token: Option<u32>, dsml_id: u32, end_id: Option<u32>) {
@@ -1748,30 +1759,52 @@ fn param_crosses_block_boundary(raw: &str, markers: Markers<'_>) -> bool {
     false
 }
 
-/// Check whether `calls_text` (starting at optional `\n\n` + `<｜DSML｜ calls>`) is still inside
-/// an unclosed DSML calls block.
-pub(crate) fn block_is_open(calls_text: &str, markers: Markers<'_>) -> bool {
+/// How far a DSML calls block goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Extent {
+    Open,
+    /// The index after the closing block tag.
+    Closed(usize),
+    /// A cut parameter runs into the next block.
+    Crossed,
+}
+
+/// The extent of the block at the start of `calls_text` (optional newlines, then `<｜DSML｜ calls>`), and whether text
+/// that is no tag stands between its tags.
+pub(crate) fn block_extent(calls_text: &str, markers: Markers<'_>) -> (Extent, bool) {
     let Some(open) = block_tag(calls_text, 0, calls_text.len(), false) else {
-        return true;
+        return (Extent::Open, false);
     };
-    let mut pos = open.end;
-    while let Some((event, _)) = next_structural_event(calls_text, pos, markers) {
+    let (mut pos, mut junk) = (open.end, false);
+    loop {
+        let (event, at) = next_structural_event_resume(calls_text, pos, markers);
+        junk |= !pystr::strip(&calls_text[pos..at]).is_empty();
+        let Some((event, _)) = event else { return (Extent::Open, junk) };
         match event {
-            BlockEvent::BlockClose(_) => return false,
+            BlockEvent::BlockClose(s) => return (Extent::Closed(s.end), junk),
             BlockEvent::InvokeOpen(h) => pos = h.span.end,
             BlockEvent::InvokeClose(s) => pos = s.end,
-            BlockEvent::ParamOpen(h) => match marked_param_close(calls_text, h.end, markers) {
-                Some(c) => {
-                    if param_crosses_block_boundary(&calls_text[h.end..c.start], markers.after(h.end)) {
-                        return false;
-                    }
-                    pos = c.end;
+            BlockEvent::ParamOpen(h) => {
+                let close = marked_param_close(calls_text, h.end, markers);
+                let raw = &calls_text[h.end..close.map_or(calls_text.len(), |c| c.start)];
+                if param_crosses_block_boundary(raw, markers.after(h.end)) {
+                    return (Extent::Crossed, junk);
                 }
-                None => return !param_crosses_block_boundary(&calls_text[h.end..], markers.after(h.end)),
-            },
+                let Some(close) = close else { return (Extent::Open, junk) };
+                pos = close.end;
+            }
         }
     }
-    true
+}
+
+/// Check whether `calls_text` is still inside an unclosed DSML calls block.
+pub(crate) fn block_is_open(calls_text: &str, markers: Markers<'_>) -> bool {
+    block_extent(calls_text, markers).0 == Extent::Open
+}
+
+/// True if `rest` is the start of a DSML marker that the text cuts.
+pub(crate) fn starts_marker(rest: &str) -> bool {
+    MARK.starts_with(rest)
 }
 
 /// Shared parameter coercion + schema validation used by both `parse_dsml_block` and `ToolCallStream`.
@@ -1836,16 +1869,22 @@ pub fn parse_dsml_block(
     b: &mut WorkBudget,
     soft: Soft<'_>,
 ) -> ToolResult<Vec<Value>> {
-    parse_marked_block(text, definitions, b, soft, Markers::default())
+    parse_marked_block(text, definitions, b, soft, Markers::default(), None)
 }
 
+/// ends: None needs every end tag. Some(turn) accepts a missing invoke end before the next invoke or the block end,
+/// and Some(true) also the missing end tags at the end of the turn. A call without its end tags must fit its schema and
+/// must not be strict.
 pub(crate) fn parse_marked_block(
     text: &str,
     definitions: &Definitions,
     b: &mut WorkBudget,
     mut soft: Soft<'_>,
     markers: Markers<'_>,
+    ends: Option<bool>,
 ) -> ToolResult<Vec<Value>> {
+    let faults = soft.as_ref().map_or(0, |s| s.len());
+    let mut unended = false;
     let start_slice = text.trim_start_matches('\n');
     let markers = markers.after(text.len() - start_slice.len());
     let Some(open) = block_tag(start_slice, 0, start_slice.len(), false) else {
@@ -1885,6 +1924,14 @@ pub(crate) fn parse_marked_block(
     while let Some((event, event_pos)) = next_structural_event(start_slice, pos, markers) {
         if current_name.is_none() && !pystr::strip(&start_slice[pos..event_pos]).is_empty() {
             return Err(malformed("unexpected text inside DSML calls block.", "function_tag"));
+        }
+        let ends_invoke = matches!(event, BlockEvent::BlockClose(_) | BlockEvent::InvokeOpen(_));
+        if ends_invoke && ends.is_some() && !current_strict && pystr::strip(&start_slice[pos..event_pos]).is_empty() {
+            if let Some(name) = current_name.take() {
+                let args = std::mem::take(&mut current_args);
+                calls.push(finalize_invoke(name, args, current_root, false, current_first_soft, &mut soft, b)?);
+                unended = true;
+            }
         }
         match event {
             BlockEvent::BlockClose(span) => {
@@ -1985,7 +2032,20 @@ pub(crate) fn parse_marked_block(
     }
 
     if !closed_block {
-        return Err(malformed("the DSML tool block is not closed.", "incomplete_call"));
+        let rest = pystr::strip(&start_slice[pos..]);
+        let tag = start_slice.len() - pystr::lstrip(&start_slice[pos..]).len();
+        let only_end_tags = MARK_CLOSE.starts_with(rest)
+            || (rest.starts_with(MARK_CLOSE) && matches!(probe_structural_at(start_slice, tag, markers), Probe::More));
+        if ends != Some(true) || !only_end_tags || (current_name.is_some() && current_strict) {
+            return Err(malformed("the DSML tool block is not closed.", "incomplete_call"));
+        }
+        if let Some(name) = current_name.take() {
+            calls.push(finalize_invoke(name, current_args, current_root, false, current_first_soft, &mut soft, b)?);
+        }
+        unended = true;
+    }
+    if unended && soft.as_ref().is_some_and(|s| s.len() > faults) {
+        return Err(malformed("a call without its end tags does not fit its schema.", "incomplete_call"));
     }
     if calls.is_empty() {
         return Err(malformed("the DSML tool block holds no call.", "function_tag"));

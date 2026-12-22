@@ -257,9 +257,20 @@ proptest! {
 
 #[test]
 fn parallel_recipe_fence_does_not_hide_trailing_text_or_override_policy() {
+    // Without a grammar, text after the block is content and the calls stand.
+    for suffix in ["```more", "``"] {
+        let mut output = ToolOutput::new(Flavor::DeepseekV41, request(), true, false).unwrap();
+        output.feed(&format!("before\n\n\n{BLOCK}{suffix}")).unwrap();
+        let mut deltas = output.take_deltas();
+        let (msg, rest, reason) = output.finish("stop").unwrap();
+        deltas.extend(rest);
+        assert_eq!((reason.as_str(), output.invalid), ("tool_calls", None));
+        assert_eq!(msg.get("content").and_then(Value::as_str), Some(format!("before{suffix}").as_str()));
+        check_calls(msg.get("tool_calls").unwrap().as_list().unwrap(), &deltas);
+    }
     for (suffix, parallel) in [("```more", true), ("``", true), ("```", false)] {
         let raw = format!("before\n\n\n{BLOCK}{suffix}");
-        let req = ToolRequest { parallel_tool_calls: parallel, ..request() };
+        let req = ToolRequest { parallel_tool_calls: parallel, constraint: true, ..request() };
         let mut output = ToolOutput::new(Flavor::DeepseekV41, req, true, false).unwrap();
         output.feed(&raw).unwrap();
         let (msg, _, reason) = output.finish("stop").unwrap();

@@ -108,8 +108,13 @@ struct Run {
 }
 
 fn run_output(flavor: Flavor, stream: bool, pieces: &[String]) -> Run {
+    run_armed(flavor, stream, false, pieces)
+}
+
+/// constraint: a call grammar is armed, so the calls stream as the model writes them.
+fn run_armed(flavor: Flavor, stream: bool, constraint: bool, pieces: &[String]) -> Run {
     let request =
-        ToolRequest { tools: tools(), tool_choice: Value::str("auto"), parallel_tool_calls: true, constraint: false };
+        ToolRequest { tools: tools(), tool_choice: Value::str("auto"), parallel_tool_calls: true, constraint };
     let mut out = ToolOutput::new(flavor, request, stream, false).unwrap();
     let mut content = String::new();
     let mut deltas = Vec::new();
@@ -172,9 +177,11 @@ fn check_call_boundaries(flavor: Flavor) {
     assert_eq!(expected[1], "{}");
     for (split, _) in text.char_indices() {
         let pieces = [text[..split].to_string(), text[split..].to_string()];
-        let run = run_output(flavor, true, &pieces);
-        assert_eq!(run.message, complete.message, "{flavor:?} at {split}");
-        assert_eq!(run.arguments, expected, "{flavor:?} at {split}");
+        for armed in [false, true] {
+            let run = run_armed(flavor, true, armed, &pieces);
+            assert_eq!(run.message, complete.message, "{flavor:?} at {split}");
+            assert_eq!(run.arguments, expected, "{flavor:?} at {split}");
+        }
     }
 }
 
@@ -203,9 +210,11 @@ fn deepseekv41_calls_allow_a_literal_end_tag_in_a_string() {
     assert_eq!(expected[1], "{}");
     for (split, _) in text.char_indices() {
         let pieces = [text[..split].to_string(), text[split..].to_string()];
-        let run = run_output(Flavor::DeepseekV41, true, &pieces);
-        assert_eq!(run.message, complete.message, "DeepseekV41 at {split}");
-        assert_eq!(run.arguments, expected, "DeepseekV41 at {split}");
+        for armed in [false, true] {
+            let run = run_armed(Flavor::DeepseekV41, true, armed, &pieces);
+            assert_eq!(run.message, complete.message, "DeepseekV41 at {split}");
+            assert_eq!(run.arguments, expected, "DeepseekV41 at {split}");
+        }
     }
 }
 
@@ -232,8 +241,8 @@ fn a_cut_parameter_cannot_consume_the_next_call() {
             _ => "<tool_call><function=read><parameter=path>cut</tool_call>",
         };
         let pieces = [truncated.to_string(), two_calls(flavor, "later")];
-        for stream in [false, true] {
-            let run = run_output(flavor, stream, &pieces);
+        for (stream, armed) in [(false, false), (false, true), (true, false), (true, true)] {
+            let run = run_armed(flavor, stream, armed, &pieces);
             assert!(run.invalid.is_some());
             assert!(final_arguments(&run.message).is_empty());
             assert_ne!(run.reason, "tool_calls");
@@ -248,9 +257,9 @@ proptest! {
     fn tool_output_ignores_the_split(text in model_text(), cuts in prop::collection::vec(0.0f64..1.0, 0..12)) {
         let pieces = split(&text, &cuts);
         for flavor in [Flavor::Checkpoint, Flavor::Qwen4, Flavor::Glm5Next, Flavor::DeepseekV41] {
-            for stream in [false, true] {
-                let one = run_output(flavor, stream, std::slice::from_ref(&text));
-                let many = run_output(flavor, stream, &pieces);
+            for (stream, armed) in [(false, false), (false, true), (true, false), (true, true)] {
+                let one = run_armed(flavor, stream, armed, std::slice::from_ref(&text));
+                let many = run_armed(flavor, stream, armed, &pieces);
                 prop_assert_eq!(&one.message, &many.message, "{:?} stream {} pieces {:?}", flavor, stream, pieces);
                 prop_assert_eq!(&one.reason, &many.reason);
                 prop_assert_eq!(&one.invalid, &many.invalid);

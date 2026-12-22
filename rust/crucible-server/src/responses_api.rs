@@ -398,9 +398,19 @@ impl History {
                     self.messages.push(dict! {"role" => "user", "content" => content});
                 } else if role == Some("assistant") {
                     let content = text_parts(item.get("content"), &format!("{place}.content"), &["output_text"])?;
-                    let mut message = dict! {"role" => "assistant", "content" => joined(&content)};
-                    self.take_reasoning(&mut message);
-                    self.messages.push(message);
+                    // Text after a call belongs to the turn of the call: the tool result follows that turn.
+                    let calls = self.reasoning.is_empty()
+                        && self.messages.last().is_some_and(|m| m.contains_key("tool_calls"));
+                    if calls {
+                        let last = self.messages.len() - 1;
+                        let before = self.messages[last].get("content").and_then(Value::as_str).unwrap_or("");
+                        let text = format!("{before}{}", joined(&content));
+                        self.messages[last].insert("content".into(), Value::Str(text));
+                    } else {
+                        let mut message = dict! {"role" => "assistant", "content" => joined(&content)};
+                        self.take_reasoning(&mut message);
+                        self.messages.push(message);
+                    }
                 } else {
                     return Err(fail(format!("{place}: role must be user, assistant, system, or developer."), "input"));
                 }
@@ -938,8 +948,12 @@ impl ResponsesSink {
 
     /// ResponsesSink.open_item: the index of the new state.
     fn open_item(&mut self, wire: &mut Wire, kind: Kind, item: Dict) -> Res<usize> {
-        // Text after a streamed call is the parser's fallback for a malformed or cut call.
-        let fallback = kind == Kind::Message && self.open.is_some_and(|i| self.states[i].kind == Kind::FunctionCall);
+        // Text after a call with partial arguments is the parser's fallback for a malformed or cut call.
+        let fallback = kind == Kind::Message
+            && self.open.is_some_and(|i| {
+                let state = &self.states[i];
+                state.kind == Kind::FunctionCall && crucible_chat::pyjson::loads(&state.text).is_err()
+            });
         self.close_item(wire, fallback)?;
         let index = self.items.len();
         let item_id = or_null(item.get("id"));

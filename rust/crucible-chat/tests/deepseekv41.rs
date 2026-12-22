@@ -888,16 +888,19 @@ fn regression_h1_linear_streaming_on_large_param_and_malformed_tail() {
     assert!(fin_bad.tool_calls.is_empty());
     assert_eq!(fin_bad.content, malformed_tail);
 
-    let mut out_bad = ToolOutput::new(Flavor::DeepseekV41, req, true, false).unwrap();
-    let bad_chars: Vec<char> = malformed_tail.chars().collect();
-    for chunk in bad_chars.chunks(4) {
-        let piece: String = chunk.iter().collect();
-        let _ = out_bad.feed(&piece).unwrap();
+    for constraint in [false, true] {
+        let req = ToolRequest { constraint, ..req.clone() };
+        let mut out_bad = ToolOutput::new(Flavor::DeepseekV41, req, true, false).unwrap();
+        let bad_chars: Vec<char> = malformed_tail.chars().collect();
+        for chunk in bad_chars.chunks(4) {
+            let piece: String = chunk.iter().collect();
+            let _ = out_bad.feed(&piece).unwrap();
+        }
+        assert_eq!(out_bad.stream.as_ref().unwrap().stopped, constraint);
+        let (bad_msg, _, bad_reason) = out_bad.finish("stop").unwrap();
+        assert_eq!(bad_reason, "stop");
+        assert_eq!(bad_msg.get("content").and_then(Value::as_str), Some(malformed_tail.as_str()));
     }
-    assert!(out_bad.stream.as_ref().unwrap().stopped);
-    let (bad_msg, _, bad_reason) = out_bad.finish("stop").unwrap();
-    assert_eq!(bad_reason, "stop");
-    assert_eq!(bad_msg.get("content").and_then(Value::as_str), Some(malformed_tail.as_str()));
     assert!(start.elapsed().as_secs() < 5, "streaming took {:?} (possible quadratic blowup)", start.elapsed());
 }
 
@@ -941,15 +944,19 @@ fn regression_h4_and_l1_unclosed_quote_and_empty_param_name() {
         <{DSML} parameter name=\"broken>oops</{DSML} parameter>\n\
         </{DSML} invoke>\n{CALLS_CLOSE}"
     );
-    let mut out = ToolOutput::new(Flavor::DeepseekV41, req.clone(), true, false).unwrap();
-    out.feed(&broken).unwrap();
-    assert!(!out.open_call().unwrap(), "open_call must see </｜DSML｜ calls> past broken quote");
-    let (msg, _, reason) = out.finish("stop").unwrap();
-    // In stream=true mode, the open-call delta for edit_file already streamed before the malformed param.
-    assert_eq!(reason, "length");
-    assert!(out.fallback);
-    assert!(out.invalid.is_some());
-    assert_eq!(msg.get("content").and_then(Value::as_str), Some(broken.as_str()));
+    for constraint in [false, true] {
+        let req = ToolRequest { constraint, ..req.clone() };
+        let mut out = ToolOutput::new(Flavor::DeepseekV41, req, true, false).unwrap();
+        out.feed(&broken).unwrap();
+        assert!(!out.open_call().unwrap(), "open_call must see </｜DSML｜ calls> past broken quote");
+        // Only a stream with a grammar sends the name of edit_file before the malformed parameter.
+        assert_eq!(out.take_deltas().len(), usize::from(constraint));
+        let (msg, _, reason) = out.finish("stop").unwrap();
+        assert_eq!(reason, if constraint { "length" } else { "stop" });
+        assert!(out.fallback);
+        assert!(out.invalid.is_some());
+        assert_eq!(msg.get("content").and_then(Value::as_str), Some(broken.as_str()));
+    }
 
     // Overlong unclosed quote (> 256 bytes) also fails fast and never stalls block_is_open
     let long_broken = format!(
@@ -970,7 +977,7 @@ fn regression_h4_and_l1_unclosed_quote_and_empty_param_name() {
         let mut out_e = ToolOutput::new(Flavor::DeepseekV41, req.clone(), stream, false).unwrap();
         out_e.feed(&empty_param).unwrap();
         let (m, _, r) = out_e.finish("stop").unwrap();
-        assert_eq!(r, if stream { "length" } else { "stop" });
+        assert_eq!(r, "stop");
         assert!(out_e.fallback);
         assert!(out_e.invalid.is_some());
         assert_eq!(m.get("content").and_then(Value::as_str), Some(empty_param.as_str()));
@@ -1189,19 +1196,22 @@ fn regression_m2_lone_surrogate_tainted_strict_dups_and_strict_root_schema() {
         <{DSML} invoke name=\"ping\"></{DSML} invoke>\n\
         {CALLS_CLOSE}"
     );
-    let mut out_m = ToolOutput::new(Flavor::DeepseekV41, req_strict, true, false).unwrap();
-    let mut streamed = Vec::new();
-    for ch in missing_req.chars() {
-        let _ = out_m.feed(&ch.to_string()).unwrap();
-        streamed.extend(out_m.take_deltas());
+    for constraint in [false, true] {
+        let req = ToolRequest { constraint, ..req_strict.clone() };
+        let mut out_m = ToolOutput::new(Flavor::DeepseekV41, req, true, false).unwrap();
+        let mut streamed = Vec::new();
+        for ch in missing_req.chars() {
+            let _ = out_m.feed(&ch.to_string()).unwrap();
+            streamed.extend(out_m.take_deltas());
+        }
+        // With a grammar, only the open header for `strict_op` goes out (never `{}`, never `ping`). Without one, nothing.
+        let joined = join_stream_deltas(&streamed);
+        let header = vec![("strict_op".to_string(), "".to_string())];
+        assert_eq!(joined, if constraint { header } else { vec![] });
+        let (_, _, reason_m) = out_m.finish("stop").unwrap();
+        assert_eq!(out_m.invalid.as_deref(), Some("schema_mismatch"));
+        assert_eq!(reason_m, if constraint { "length" } else { "stop" });
     }
-    assert!(out_m.stream.as_ref().unwrap().stopped);
-    // Stream must have emitted only the open header for `strict_op` (never `{}`, never `ping`)!
-    let joined = join_stream_deltas(&streamed);
-    assert_eq!(joined, vec![("strict_op".to_string(), "".to_string())]);
-    let (_, _, reason_m) = out_m.finish("stop").unwrap();
-    assert_eq!(out_m.invalid.as_deref(), Some("schema_mismatch"));
-    assert_eq!(reason_m, "length");
 }
 
 #[test]
@@ -1398,16 +1408,19 @@ fn regression_r2_h4_bounded_intra_tag_whitespace_linear() {
     assert!(fin.tool_calls.is_empty());
     assert_eq!(fin.content, evil);
 
-    let mut out = ToolOutput::new(Flavor::DeepseekV41, req, true, false).unwrap();
-    let chars: Vec<char> = evil.chars().collect();
-    for chunk in chars.chunks(4) {
-        let piece: String = chunk.iter().collect();
-        let _ = out.feed(&piece).unwrap();
+    for constraint in [false, true] {
+        let req = ToolRequest { constraint, ..req.clone() };
+        let mut out = ToolOutput::new(Flavor::DeepseekV41, req, true, false).unwrap();
+        let chars: Vec<char> = evil.chars().collect();
+        for chunk in chars.chunks(4) {
+            let piece: String = chunk.iter().collect();
+            let _ = out.feed(&piece).unwrap();
+        }
+        assert_eq!(out.stream.as_ref().unwrap().stopped, constraint);
+        let (msg, _, reason) = out.finish("stop").unwrap();
+        assert_eq!(reason, "stop");
+        assert_eq!(msg.get("content").and_then(Value::as_str), Some(evil.as_str()));
     }
-    assert!(out.stream.as_ref().unwrap().stopped);
-    let (msg, _, reason) = out.finish("stop").unwrap();
-    assert_eq!(reason, "stop");
-    assert_eq!(msg.get("content").and_then(Value::as_str), Some(evil.as_str()));
     assert!(start.elapsed().as_secs() < 5, "bounded whitespace scan took {:?}", start.elapsed());
 }
 

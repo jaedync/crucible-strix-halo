@@ -71,8 +71,10 @@ fn run(flavor: Flavor, req: &ToolRequest, pieces: &[&str], streaming: bool) -> O
     let content = message.get("content").unwrap().as_str().unwrap_or_default().to_owned();
     assert!(content.starts_with(&emitted));
     if !calls.is_empty() {
-        assert!(!open_at_end, "completed {flavor:?} calls must not leave open_call() true");
-        assert_eq!(emitted, content);
+        // Without a grammar, valid calls stand before a malformed or cut call.
+        let ended = stream.invalid.is_some() && !req.constraint;
+        assert!(!open_at_end || ended, "completed {flavor:?} calls must not leave open_call() true");
+        assert!(emitted == content || ended);
         check_deltas(calls, &deltas);
     } else if !deltas.is_empty() {
         assert_eq!(reason, "length");

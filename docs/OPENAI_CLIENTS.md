@@ -74,12 +74,16 @@ A response can contain multiple calls when `parallel_tool_calls` is true.
 Execute each function in the client, then send its result with the matching `tool_call_id`.
 The server does not execute functions.
 
-The server streams each call while the model writes it (`--stream-tool-calls on`, the default).
+Without a call grammar, the server streams each call whole when the call closes. One delta holds the ID, name
+and full arguments. A malformed call comes as `delta.content`, and the stream has no partial call.
+With a call grammar (a `strict: true` tool, or `tool_choice` `required` or a named function), and for Hy4, the server
+streams each call while the model writes it.
 The call ID and name come first. An argument with a plain string schema streams as text.
 Other arguments come when they pass the supported schema checks. The closing `}` comes after the whole call passes.
-If a streamed call then fails a check, the stream ends with finish reason `length`.
+If such a call then fails a check, the stream ends with finish reason `length`.
 The client then does not run the partial call. Pi sends an error result and the model writes the call again.
-With `--stream-tool-calls off`, each call comes complete at the end of the output.
+With `--stream-tool-calls off`, all calls come complete at the end of the output.
+A reply can hold text and calls together, also text after a call. See docs/SERVER.md, "Tool calls", for the call forms.
 Inkling always checks the full group before it sends calls.
 If the token limit cuts the group before the end of sampling, the server returns `length` without calls.
 
@@ -221,9 +225,10 @@ it ignores only the fields below, which cannot change the tokens.
   - `metadata`: the tags of a stored completion. Crucible stores no completion.
   - `service_tier`: the latency and price tier of a hosted API.
   - `prompt_cache_key`, `prompt_cache_retention`, and `cache_prompt`: cache hints. Crucible finds a cached prefix by itself.
+  - `keep_alive`: the time that Ollama keeps a model loaded. Crucible keeps its model loaded.
 - Accepted only at the neutral value or `null`, because Crucible cannot apply another value:
   `typical_p` 1, `tfs_z` 1, `mirostat` 0, `dynatemp_range` 0, `xtc_probability` 0,
-  `dry_multiplier` 0, `top_n_sigma` -1, `n_probs` 0, `best_of` 1, `logit_bias` `{}`, `ignore_eos` false, `echo`
+  `dry_multiplier` 0, `top_n_sigma` -1, `n_probs` 0, `best_of` 1, `logit_bias` `{}`, `options` `{}`, `ignore_eos` false, `echo`
   false, `store` false, `suffix` `""`, `modalities` `["text"]`. Another value returns HTTP 400 with the field name.
   The server never changes sampling silently.
 - Accepted as a number or `null`, because each one is a setting of a sampler above that is off:
@@ -254,6 +259,8 @@ A different name, such as `thinking_mode`, returns HTTP 400.
 
 A history message takes `role`, `content`, and `reasoning_content`.
 An assistant message also takes `tool_calls`. A tool message also takes `tool_call_id` and `name`.
+A history call can have the `index` of its stream delta, as Open WebUI keeps it.
+In `tools`, `parameters`, `description` and `strict` can be `null` or absent. The `parameters` can be `{}`.
 `reasoning` is an alias of `reasoning_content`, because LiteLLM, Hermes, and other engines name the field `reasoning`.
 Send one of the two, or the same text in both: the prompt is the same as for `reasoning_content` alone.
 An empty string or `null` in either field counts as absent, as proxies send `null` for unset fields.
@@ -280,7 +287,8 @@ and the engine request are equal. The server keeps no state: send the whole conv
   it (`summary` and `encrypted_content` do not reach the prompt). When a `user`, `system` or `developer` item or the
   end of the input comes first, the reasoning is its own assistant turn with empty text, as a reasoning-only chat
   reply is. So the `output` of an `incomplete` response goes back into `input` unchanged. A `function_call` item
-  joins the assistant turn before it, unless a reasoning item comes between them. A `function_call_output` item is
+  joins the assistant turn before it, unless a reasoning item comes between them. An assistant `message` after a
+  `function_call` joins the turn of that call in the same way. A `function_call_output` item is
   a tool result. A reasoning item directly before a `function_call_output` returns HTTP 400.
 - `instructions` and the `system` and `developer` messages before the first other item become one system message,
   joined with a blank line. A `system` or `developer` message after it returns HTTP 400.

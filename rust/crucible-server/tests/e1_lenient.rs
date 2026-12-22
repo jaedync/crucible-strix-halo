@@ -1326,6 +1326,7 @@ fn lenient_the_allow_list_is_the_three_tables() {
         lenient::IGNORED.iter().copied().collect::<std::collections::BTreeSet<_>>(),
         [
             "cache_prompt",
+            "keep_alive",
             "metadata",
             "prompt_cache_key",
             "prompt_cache_retention",

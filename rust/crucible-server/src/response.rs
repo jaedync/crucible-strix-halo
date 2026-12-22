@@ -492,10 +492,16 @@ impl CompletionResponse {
 
     /// CompletionResponse.calls_from_reasoning
     pub fn calls_from_reasoning(&mut self) -> Res<bool> {
-        // Re-reading decoded text would promote ordinary token spellings to real DSML controls.
-        if self.inkling.is_some() || self.nemochonk.is_some() || self.deepseek_dsml_id.is_some() || self.tools.is_none()
-        {
+        let Some(tools) = self.tools.as_ref().filter(|_| self.inkling.is_none() && self.nemochonk.is_none()) else {
             return Ok(false);
+        };
+        if self.deepseek_dsml_id.is_some() {
+            // Ordinary tokens can spell DSML in closed reasoning. Only a valid block that ends an open one is a call.
+            if self.think.thinking {
+                self.reasoning_calls =
+                    tools.deepseek_block_in_reasoning(&self.think.reasoning).map_err(tool_fail)?;
+            }
+            return Ok(self.reasoning_calls.is_some());
         }
         let text = if self.think.thinking {
             format!("{}{}", self.think.reasoning, self.think.pending())
@@ -504,7 +510,12 @@ impl CompletionResponse {
         } else {
             return Ok(false);
         };
-        let calls = match self.reasoning_parser(&text).and_then(|mut p| p.checked_calls().map_err(tool_fail)) {
+        let parsed = self.reasoning_parser(&text).and_then(|mut p| {
+            let calls = p.checked_calls().map_err(tool_fail)?;
+            // Text after a call means that the model quotes the call.
+            Ok(if p.only_calls_at_the_end() { calls } else { vec![] })
+        });
+        let calls = match parsed {
             Ok(calls) => calls,
             Err(Fail::Api(e)) if e.status == 502 => return Ok(false),
             Err(e) => return Err(e),
@@ -646,6 +657,7 @@ impl CompletionResponse {
             }
         } else if let Some(tools) = self.tools.as_mut() {
             tools.feed(&tail).map_err(tool_fail)?;
+            tools.stopped = self.stop_filter.stopped;
             let (m, d, r) = tools.finish(&reason).map_err(tool_fail)?;
             message = m;
             deltas = d;

@@ -1731,6 +1731,19 @@ fn deepseekv41_service_fit_and_completion_response_streaming_and_json() {
 
 // A true flag permits control IDs. A false flag uses plain ByteLevel tokens, even for identical text.
 fn dsml_http(tag: &str, parts: &[(&str, bool)], stream: bool, history: &str) -> (String, String) {
+    let body = format!(
+        r#"{{
+        "model":"deepseek-v4.1-flash", "stream":{stream}, "max_tokens":2048,
+        "messages":[{{"role":"user","content":"Go."}}{history}],
+        "tools":[{{"type":"function","function":{{"name":"lookup","parameters":{{
+            "type":"object","properties":{{"query":{{"type":"string"}}}}
+        }}}}}}]
+    }}"#
+    );
+    dsml_send(tag, parts, "/v1/chat/completions", body)
+}
+
+fn dsml_send(tag: &str, parts: &[(&str, bool)], path: &str, body: String) -> (String, String) {
     static TOKENIZER: std::sync::OnceLock<Arc<NativeTokenizer>> = std::sync::OnceLock::new();
     let file = std::env::var_os("CRUCIBLE_TEST_V41_TOKENIZER");
     let tok = TOKENIZER.get_or_init(|| {
@@ -1777,19 +1790,10 @@ fn dsml_http(tag: &str, parts: &[(&str, bool)], stream: bool, history: &str) -> 
         None,
         Arc::new(StubLog),
     );
-    let body = format!(
-        r#"{{
-        "model":"deepseek-v4.1-flash", "stream":{stream}, "max_tokens":2048,
-        "messages":[{{"role":"user","content":"Go."}}{history}],
-        "tools":[{{"type":"function","function":{{"name":"lookup","parameters":{{
-            "type":"object","properties":{{"query":{{"type":"string"}}}}
-        }}}}}}]
-    }}"#
-    )
-    .into_bytes();
+    let body = body.into_bytes();
     let req = Incoming {
         command: "POST".into(),
-        path: "/v1/chat/completions".into(),
+        path: path.into(),
         headers: Some(Headers::new(vec![
             ("Content-Type".into(), "application/json".into()),
             ("Content-Length".into(), body.len().to_string()),
@@ -1929,6 +1933,94 @@ fn dsml_http_plain_parameter_close_is_data() {
     let mut want = lookup_result("", "");
     want.calls[0].1 = format!(r#"{{"query":"{literal}"}}"#);
     dsml_pair("plain-param", &[(THINK_END, true), (head, true), (&literal, false), (tail, true)], want);
+}
+
+/// A quantized model can spell the markers with ordinary tokens. A block that ends the turn is then a call.
+#[test]
+fn dsml_http_plain_block_at_the_end_of_the_turn_is_recovered() {
+    let unclosed = PARALLEL_LOOKUP.strip_suffix(CALLS_CLOSE).unwrap().trim_end();
+    let no_invoke_end = unclosed.strip_suffix(&format!("</{DSML} invoke>")).unwrap();
+    for block in [PARALLEL_LOOKUP, unclosed, no_invoke_end] {
+        dsml_pair("spelled", &[(THINK_END, true), (block, false)], lookup_result("", ""));
+        let text = format!("Look:\n\n{block}");
+        dsml_pair("spelled-prose", &[(THINK_END, true), (&text, false)], lookup_result("", "Look:"));
+        dsml_pair("real-cut", &[(THINK_END, true), (block, true)], lookup_result("", ""));
+    }
+}
+
+#[test]
+fn dsml_http_plain_block_ends_the_reasoning_without_a_think_end() {
+    let text = format!("Plan.\n{PARALLEL_LOOKUP}");
+    dsml_pair("spelled-think", &[(&text, false)], lookup_result(&text, ""));
+}
+
+#[test]
+fn dsml_http_plain_mentions_stay_text() {
+    let unknown = PARALLEL_LOOKUP.replace("\"lookup\"", "\"other\"");
+    for text in [
+        format!("Write {PARALLEL_LOOKUP}"),
+        format!("{PARALLEL_LOOKUP}\nThis is the form."),
+        format!("{CALLS_OPEN}\nopens a block."),
+        format!("~~~\n{PARALLEL_LOOKUP}"),
+        unknown,
+    ] {
+        dsml_pair(
+            "mention",
+            &[(THINK_END, true), (&text, false)],
+            DsmlOutput { content: text.clone(), reason: "stop".into(), ..Default::default() },
+        );
+        // Inside closed reasoning, the block is never a call.
+        let thought = format!("{PARALLEL_LOOKUP}\n{text}");
+        dsml_pair(
+            "mention-think",
+            &[(&thought, false), (THINK_END, true), ("ok", false)],
+            DsmlOutput { reasoning: thought.clone(), content: "ok".into(), reason: "stop".into(), ..Default::default() },
+        );
+    }
+    let real_after = format!("{PARALLEL_LOOKUP}\nNow:\n");
+    dsml_pair(
+        "mention-real",
+        &[(THINK_END, true), (&real_after, false), (PARALLEL_LOOKUP, true)],
+        lookup_result("", real_after.trim_end()),
+    );
+}
+
+#[test]
+fn dsml_http_each_api_reports_the_fallback() {
+    let schema = r#"{"type":"object","properties":{"query":{"type":"string"}}}"#;
+    let broken = PARALLEL_LOOKUP.replacen("</｜DSML｜ parameter>", "</｜DSML｜ parameter>oops", 1);
+    for stream in [false, true] {
+        for (path, body) in [
+            (
+                "/v1/responses",
+                format!(
+                    r#"{{"model":"deepseek-v4.1-flash","input":"Go.","stream":{stream},"max_output_tokens":2048,
+                    "tools":[{{"type":"function","name":"lookup","strict":false,"parameters":{schema}}}]}}"#
+                ),
+            ),
+            (
+                "/v1/messages",
+                format!(
+                    r#"{{"model":"deepseek-v4.1-flash","max_tokens":2048,"messages":[{{"role":"user","content":"Go."}}],
+                    "stream":{stream},"tools":[{{"name":"lookup","input_schema":{schema}}}]}}"#
+                ),
+            ),
+        ] {
+            let (reply, _) = dsml_send("api-fallback", &[(THINK_END, true), (&broken, true)], path, body);
+            assert!(reply.contains(r#""tool_call_fallback": true"#), "{path} stream={stream} {reply}");
+            assert!(reply.contains(r#""tool_call_invalid": ""#), "{path} stream={stream} {reply}");
+            assert!(!reply.contains(r#""type": "function_call""#) && !reply.contains(r#""type": "tool_use""#), "{reply}");
+        }
+    }
+}
+
+#[test]
+fn dsml_http_prose_after_the_block_stays_content() {
+    dsml_pair(
+        "after",
+        &[(THINK_END, true), ("Go.\n", false), (PARALLEL_LOOKUP, true), ("\nDone.", false)],
+        lookup_result("", "Go.\nDone."),
+    );
 }
 
 #[test]

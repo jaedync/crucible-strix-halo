@@ -974,7 +974,7 @@ fn actions() -> Vec<Action> {
             default: Arg::Str("on".into()),
             default_is_str: true,
             metavar: None,
-            help: Some("Stream tool-call ids, names and string arguments as they are written (default on).".into()),
+            help: Some("Stream each tool call when it closes, or as it is written with a strict grammar (default on).".into()),
             required: false,
         },
         Action {

@@ -66,7 +66,9 @@ fn checked_history_calls(value: &Value) -> Result<Vec<Value>, ApiError> {
     for call in calls {
         let ok = match call {
             Value::Dict(d) => {
-                d.len() == 3
+                // Open WebUI keeps the index of the stream delta in its history.
+                let index = usize::from(matches!(d.get("index"), Some(Value::Int(_) | Value::Null)));
+                d.len() == 3 + index
                     && d.contains_key("id")
                     && d.contains_key("type")
                     && d.contains_key("function")
@@ -133,6 +135,24 @@ fn message_content(
         }
     }
     Ok(Value::List(out))
+}
+
+/// A tool result can hold the text parts of the Responses API, as Open WebUI keeps its results in that form.
+fn tool_text_parts(content: Option<&Value>) -> Option<Value> {
+    let parts = content?.as_list()?;
+    let kind = |part: &Value| matches!(part.get("type").and_then(Value::as_str), Some("input_text" | "output_text"));
+    if !parts.iter().any(kind) {
+        return None;
+    }
+    let text = |part: &Value| match part {
+        Value::Dict(fields) if kind(part) => {
+            let mut fields = fields.clone();
+            fields.insert("type".into(), Value::str("text"));
+            Value::Dict(fields)
+        }
+        _ => part.clone(),
+    };
+    Some(Value::List(parts.iter().map(text).collect()))
 }
 
 /// tool_requests.normalize_message
@@ -210,14 +230,20 @@ pub fn normalize_message(
     }
     let reasoning = texts.first().cloned().unwrap_or_default();
     let calls = match item.get("tool_calls") {
+        None | Some(Value::Null) => None,
         Some(v) => Some(history_calls(v)?),
-        None => None,
     };
     let has_calls = calls.as_ref().is_some_and(|c| !c.is_empty());
-    let content = if role == "assistant" && has_calls && item.get("content").is_none_or(Value::is_null) {
+    let empty = match item.get("content") {
+        None | Some(Value::Null) => (role == "assistant" && has_calls) || role == "tool",
+        Some(Value::List(parts)) => role == "tool" && parts.is_empty(),
+        _ => false,
+    };
+    let content = if empty {
         Value::str("")
     } else {
-        message_content(item.get("content"), role, vision, images)?
+        let parts = if role == "tool" { tool_text_parts(item.get("content")) } else { None };
+        message_content(parts.as_ref().or(item.get("content")), role, vision, images)?
     };
     let mut result = dict! {"role" => role, "content" => crate::validation::json_value(&content, "messages")?,
     "reasoning_content" => crate::validation::json_value(&Value::Str(reasoning), "messages")?};
