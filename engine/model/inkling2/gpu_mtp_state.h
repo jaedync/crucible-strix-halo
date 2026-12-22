@@ -431,7 +431,8 @@ struct Inkling2DeviceRollbackBuffer {
   }
 
   void RestorePreVerify(Inkling2DeviceState& st, hipStream_t stream = nullptr) {
-    if (source != &st || st.pos != captured_pos0 + captured_rows || st.geom != geom) {
+    if (source != &st || st.pos != captured_pos0 + captured_rows || st.geom != geom ||
+        st.kv_format != kv_format) {
       throw std::logic_error("inkling2 gpu rollback: missing, stale or mismatched capture");
     }
     source = nullptr;

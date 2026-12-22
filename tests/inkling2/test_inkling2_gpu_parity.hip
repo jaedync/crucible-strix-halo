@@ -937,6 +937,21 @@ static void TestPackedKvParity() {
   AssertThrows<std::logic_error>([&] { (void)packed.kv[0].K<float>(); });
   AssertThrows<std::logic_error>([&] { (void)full.kv[0].K<uint16_t>(); });
   assert(packed.pos == 0);
+  {
+    // A refused format must not start a device copy or a stream capture.
+    Inkling2DeviceState second(g, 96, KvFormat::kBf16);
+    HIP_OK(hipMemset(ws.tokens, 0x5a, 4 * sizeof(int)));
+    const auto before = DeviceBytes(ws.tokens, 4 * sizeof(int));
+    AssertThrows<std::invalid_argument>([&] { (void)ForwardTokensGpu(dw, {1, 2}, packed, ws, false, nullptr, stream); });
+    AssertThrows<std::invalid_argument>([&] { (void)graphs.Forward(dw, {1, 2}, packed, ws, false, stream); });
+    AssertThrows<std::invalid_argument>([&] { (void)ForwardSlotBatchGpu(dw, {1, 2}, {&packed, &second}, ws, false, stream); });
+    AssertThrows<std::invalid_argument>([&] {
+      (void)graphs.ForwardSlots(dw, {1, 2}, {&packed, &second}, ws, false, stream, ForwardLogitsMode::kAllRows);
+    });
+    HIP_OK(hipStreamSynchronize(stream));
+    if (DeviceBytes(ws.tokens, 4 * sizeof(int)) != before) throw std::runtime_error("a refused KV format changed ws.tokens");
+    assert(graphs.Size() == 0 && packed.pos == 0 && second.pos == 0);
+  }
 
   int step = 0;
   for (int n : {17, 1, 1, 5, 1, 9, 1, 1}) {
@@ -1423,7 +1438,7 @@ static void TestSlotBatchDecodeParity() {
   Inkling2DeviceWorkspace one_logit(g, 2, 1);
   for (const auto mode : {ForwardLogitsMode::kLastRowOnly, ForwardLogitsMode::kScreenGreedy,
                           ForwardLogitsMode::kScreenSampled}) {
-    AssertThrows<std::invalid_argument>([&] { (void)ValidateSlotBatch(dw, {1, 2}, {&a, &b}, one_logit, mode); });
+    AssertThrows<std::invalid_argument>([&] { (void)ValidateSlotBatch(dw, {1, 2}, {&a, &b}, one_logit, false, mode); });
   }
   unchanged();
   {

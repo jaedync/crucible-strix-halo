@@ -105,7 +105,7 @@ inline void CommitVerifyPrefix(Inkling2DeviceState& st, Inkling2VerifyStaging& s
 // Fail-closed host checks shared by the eager and the graph entry points.
 inline void ValidateForwardTokensGpu(
     const Inkling2DeviceWeights& dw, const std::vector<int>& tokens,
-    const Inkling2DeviceState& st, const Inkling2DeviceWorkspace& ws,
+    const Inkling2DeviceState& st, const Inkling2DeviceWorkspace& ws, bool bf16_act_rounding,
     ForwardLogitsMode logits_mode, const Inkling2MtpDeviceWorkspace* tap_ws,
     const Inkling2VerifyStaging* verify, DFlashTapBuffer capture = {}) {
   const auto& g = dw.geom;
@@ -115,10 +115,8 @@ inline void ValidateForwardTokensGpu(
     throw std::invalid_argument("inkling2: geometry exceeds GPU kernel static LDS limits");
   }
   if (!(st.geom == g) || !(ws.geom == g)) throw std::invalid_argument("inkling2: GPU state/workspace mismatch");
-  // The graph key holds the staging address, not its format. Check it here, before a replay can write to it.
-  if (verify && verify->kv_format != st.kv_format) {
-    throw std::invalid_argument("inkling2: verification staging and state use different KV formats");
-  }
+  // Check the formats before a device copy, a capture or a replay. The graph key does not hold the staging format.
+  RequireKvFormat(st, bf16_act_rounding, verify);
   if (dw.layers.size() != size_t(g.layers)) throw std::invalid_argument("inkling2: device layers count mismatch");
   if (!dw.embed_norm || !dw.final_norm || !dw.output_query) {
     throw std::invalid_argument("inkling2: missing global device weights");
@@ -200,7 +198,6 @@ inline void EnqueueForwardBody(
     const std::function<void(int, const std::vector<float>&)>& on_app, hipStream_t stream,
     ForwardLogitsMode logits_mode, uint64_t on_app_mask, Inkling2MtpDeviceWorkspace* tap_ws,
     Inkling2VerifyStaging* verify, DFlashTapBuffer capture = {}, crucible::FamilyAblationPass abl = {}) {
-  RequireKvFormat(st, bf16_act_rounding, verify);
   const auto g = dw.geom.WithRoute(st.route);
   const size_t final_smem = CheckedMulBytes(size_t(g.hidden), sizeof(float));
   const int d = g.hidden;
@@ -682,7 +679,7 @@ inline std::vector<float> ForwardTokensGpu(
     ForwardLogitsMode logits_mode = ForwardLogitsMode::kAllRows,
     uint64_t on_app_mask = ~0ULL, Inkling2MtpDeviceWorkspace* tap_ws = nullptr,
     Inkling2VerifyStaging* verify = nullptr, DFlashTapBuffer capture = {}, crucible::FamilyAblationPass abl = {}) {
-  ValidateForwardTokensGpu(dw, tokens, st, ws, logits_mode, tap_ws, verify, capture);
+  ValidateForwardTokensGpu(dw, tokens, st, ws, bf16_act_rounding, logits_mode, tap_ws, verify, capture);
   const int n_tokens = int(tokens.size());
   if (n_tokens == 0) return {};
   const int pos0 = st.pos;

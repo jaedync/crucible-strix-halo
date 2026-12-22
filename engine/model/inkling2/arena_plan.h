@@ -322,6 +322,7 @@ enum class KvFormat : uint8_t { kF32, kBf16 };
 inline constexpr size_t KvElemBytes(KvFormat f) { return f == KvFormat::kBf16 ? sizeof(uint16_t) : sizeof(float); }
 
 template <class Kv>
+  requires(std::is_same_v<Kv, float> || std::is_same_v<Kv, uint16_t>)
 inline constexpr KvFormat kKvFormatOf = std::is_same_v<Kv, uint16_t> ? KvFormat::kBf16 : KvFormat::kF32;
 
 // Calls fn.operator()<Kv>() with the element type of the format.

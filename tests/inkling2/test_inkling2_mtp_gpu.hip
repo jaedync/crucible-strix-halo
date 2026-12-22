@@ -124,6 +124,9 @@ static void CheckRollback(KvFormat format) {
       state.pos += rows;
       other.pos = state.pos;
       AssertThrows<std::logic_error>([&] { journal.RestorePreVerify(other); });
+      state.kv_format = other_format;
+      AssertThrows<std::logic_error>([&] { journal.RestorePreVerify(state); });
+      state.kv_format = format;
       journal.RestorePreVerify(state);
       assert(state.pos == start);
       HIP_OK(hipMemcpy(restored.data(), state.kv_arena.base, restored.size(), hipMemcpyDeviceToHost));

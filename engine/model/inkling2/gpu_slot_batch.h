@@ -80,7 +80,7 @@ inline void ValidateSlotBatchWeights(const Inkling2DeviceWeights& dw, const Inkl
 // changes no slot. Returns B.
 inline int ValidateSlotBatch(const Inkling2DeviceWeights& dw, const std::vector<int>& tokens,
                              const std::vector<Inkling2DeviceState*>& slots, const Inkling2DeviceWorkspace& ws,
-                             ForwardLogitsMode logits_mode, DFlashTapBuffer capture = {}) {
+                             bool bf16_act_rounding, ForwardLogitsMode logits_mode, DFlashTapBuffer capture = {}) {
   ValidateSlotBatchWeights(dw, ws);
   const auto& g = dw.geom;
   const int b = int(tokens.size());
@@ -110,6 +110,7 @@ inline int ValidateSlotBatch(const Inkling2DeviceWeights& dw, const std::vector<
     if (st->kv_format != slots.front()->kv_format) {
       throw std::invalid_argument("inkling2: mixed KV formats in slot batch");
     }
+    RequireKvFormat(*st, bf16_act_rounding);
     if (st->pos < 0 || st->pos >= st->max_ctx) throw std::out_of_range("inkling2: slot state is full");
     if (st->kv.size() != size_t(g.LogicalApps()) || st->conv.size() != size_t(g.LogicalApps())) {
       throw std::invalid_argument("inkling2: slot state has wrong cache slot count");
@@ -131,7 +132,6 @@ inline void EnqueueSlotBatch(const Inkling2DeviceWeights& dw, const std::vector<
   if (n < 1 || n > kMaxSlotBatch) {
     throw std::invalid_argument("inkling2: EnqueueSlotBatch expects 1..kMaxSlotBatch slots");
   }
-  for (const Inkling2DeviceState* st : slots) RequireKvFormat(*st, bf16_act_rounding);
   const auto g = dw.geom.WithRoute(slots.front()->route);
   if (capture.geom && (!capture.rows || capture.capacity < n || !ValidateDFlashAgainstTarget(*capture.geom, g))) {
     throw std::invalid_argument("inkling2: invalid DFlashTapBuffer for EnqueueSlotBatch");
@@ -489,7 +489,7 @@ inline std::vector<float> ForwardSlotBatchGpu(
     bool bf16_act_rounding = false, hipStream_t stream = nullptr,
     ForwardLogitsMode logits_mode = ForwardLogitsMode::kAllRows, DFlashTapBuffer capture = {},
     crucible::FamilyAblationPass abl = {}) {
-  const int n_slots = ValidateSlotBatch(dw, tokens, slots, ws, logits_mode, capture);
+  const int n_slots = ValidateSlotBatch(dw, tokens, slots, ws, bf16_act_rounding, logits_mode, capture);
   if (n_slots == 1) {
     // A one-slot batch is a plain decode step.
     return ForwardTokensGpu(dw, tokens, *slots[0], ws, bf16_act_rounding, nullptr, stream, logits_mode, 0, nullptr,
@@ -510,7 +510,7 @@ inline std::vector<float> Inkling2ForwardGraphs::ForwardSlots(
     crucible::FamilyAblationPass abl) {
   if (&dw != dw_ || !stream) throw std::invalid_argument("inkling2: invalid slot graph owner or stream");
   static_assert(kInkling2MaxDecodeSlots <= kMaxGraphForwardTokens);
-  const int n = ValidateSlotBatch(dw, tokens, slots, ws, mode, capture);
+  const int n = ValidateSlotBatch(dw, tokens, slots, ws, bf16, mode, capture);
   if (n == 1) return Forward(dw, tokens, *slots.front(), ws, bf16, stream, mode, nullptr, nullptr, capture, abl);
   auto key = MakeKey(n, mode, bf16, *slots.front(), ws, nullptr, nullptr, capture, abl);
   std::array<int, kInkling2MaxDecodeSlots> positions{};
@@ -544,7 +544,7 @@ inline void Inkling2ForwardGraphs::ForwardSlotsOnDevice(
     crucible::FamilyAblationPass abl) {
   if (&dw != dw_ || !stream) throw std::invalid_argument("inkling2: invalid slot graph owner or stream");
   static_assert(kInkling2MaxDecodeSlots <= kMaxGraphForwardTokens);
-  const int n = ValidateSlotBatch(dw, tokens, slots, ws, mode, capture);
+  const int n = ValidateSlotBatch(dw, tokens, slots, ws, bf16, mode, capture);
   if (n == 1) {
     ForwardOnDevice(dw, tokens, *slots.front(), ws, bf16, stream, mode, nullptr, nullptr, capture, abl);
     return;
