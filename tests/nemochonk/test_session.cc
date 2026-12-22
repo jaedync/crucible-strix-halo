@@ -3210,6 +3210,53 @@ static void CheckTwoStartsInOnePage(int second_start) {
   }
 }
 
+// Two replays of the same tokens route different spans of one page. The next turn must read one of them whole.
+static void CheckTwoReplaysInOnePage(std::pair<int, int> first, std::pair<int, int> second) {
+  ProvenanceModel model;
+  NemoSession session(model, 1024, false, 512, true, 2);
+  auto r = RoutedPrompt(195, 14);
+  int cached = -1;
+  for (auto [start, end] : {first, second}) {
+    r.phases.in_thinking = false;
+    r.phases.think_moe_start = start;
+    r.phases.think_moe_end = end;
+    ProvenTurn(session, model, r, &cached);
+  }
+  r.phases = RoutedPrompt(1, 14).phases;
+  ProvenTurn(session, model, r, &cached);
+  assert(cached == 195);
+}
+
+// A longer native hit in memory must not lose its pages to a shorter routed reply on disk.
+static void CheckHotNativeBeatsSpilledReply(int pages) {
+  namespace fs = std::filesystem;
+  const auto dir = fs::temp_directory_path() / ("nemo-routed-tier-" + std::to_string(::getpid()));
+  {
+    ProvenanceModel model;
+    NemoPagedOptions opts;
+    opts.kv_pool_pages = pages;
+    opts.state_dir = dir.string();
+    NemoSession session(model, 1024, false, 384, true, 1, {}, opts);
+    session.SetNvmeTempOverrideForTest(40);
+    auto r = RoutedPrompt(64, 14);
+    r.max_tokens = 193;
+    int cached = -1;
+    AppendTurn(r, ProvenTurn(session, model, r, &cached), 63, 1500);
+    session.SpillColdPages(8);
+    session.FlushSpills();
+    r.max_tokens = 1;
+    auto stock = r;
+    stock.phases = {};
+    ProvenTurn(session, model, stock, &cached);
+    const auto reads = session.SpillStore()->PagesReloadedTotal();
+    assert(session.Open(1, r).front().cached_tokens == 320);
+    model.CheckOpened(r, 320);
+    session.Close(1);
+    assert(session.SpillStore()->PagesReloadedTotal() == reads);
+  }
+  fs::remove_all(dir);
+}
+
 // A pause in a turn that started from a routed reply must resume with that history and replay the same tokens,
 // also when other requests evicted the reply or stored a native state for the whole prompt.
 enum class PausedPeer { None, Evict, NativePrompt };
@@ -3462,6 +3509,9 @@ static void CheckRoutedReplies() {
   CheckRouteBoundaryInOnePage(2);
   CheckRouteBoundaryInOnePage(5);
   for (int start : {66, 100, 127, 128, 190}) CheckTwoStartsInOnePage(start);
+  CheckTwoReplaysInOnePage({65, 90}, {65, 178});
+  CheckTwoReplaysInOnePage({65, 170}, {75, 170});
+  for (int pages : {6, 10}) CheckHotNativeBeatsSpilledReply(pages);
   for (int close_after : {7, 500})
     for (auto peer : {PausedPeer::None, PausedPeer::Evict, PausedPeer::NativePrompt})
       CheckRoutedReplyPause(close_after, peer);

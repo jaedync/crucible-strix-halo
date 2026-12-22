@@ -1702,18 +1702,52 @@ class NemoSession final : public ffi::SessionBackend {
     return size_t(rem_tokens) * size_t(kNemoTargetDsaLayers * (kNemoTargetDsaKvRowBytes + kNemoIndexKeyBytes)) +
            size_t(std::max(0, draft_cnt)) * size_t(kNemoMtpDraftKvRowBytes + kNemoIndexKeyBytes);
   }
-  void ReloadSpilledPrefixPages(const StateTenant& tenant, const RouteHistory& routes, std::span<const int> tokens,
-                                std::span<const ImageSpanDesc> imgs, const std::vector<ImageInput>& inputs) {
-    if (!spill_store_ || !kv_pool_ || tokens.size() < kKvPageTokens) return;
-    const TenantChain chain = routes.Chain();
-    const PrefixPlan plan = kv_pool_->PlanPrefix(tenant, tokens, imgs, tokens.size(), chain);
-    const auto keys = PlanSpilledPrefix(*spill_store_, plan, tenant, tokens, imgs, [&](const PageKey& key, size_t blocks) {
+  std::vector<PageKey> SpilledPrefixKeys(const PrefixPlan& plan, const StateTenant& tenant, const RouteHistory& routes,
+                                         const TenantChain& chain, std::span<const int> tokens,
+                                         std::span<const ImageSpanDesc> imgs, const std::vector<ImageInput>& inputs) {
+    return PlanSpilledPrefix(*spill_store_, plan, tenant, tokens, imgs, [&](const PageKey& key, size_t blocks) {
       for (const auto& c : off_grid_ckpts_) {
         if (c.ids.size() / kKvPageTokens == blocks && c.last_full_key == key && OnChain(c, tenant, routes) &&
             PrefixMatches(c.ids, tokens) && CachedImagesMatch(c.images, inputs, c.ids.size())) return true;
       }
       return false;
     }, chain);
+  }
+  // The longest hit that this history could give, and the pages to read from disk for it. Changes nothing.
+  struct ReachableHit { size_t tokens = 0, disk_pages = 0; };
+  ReachableHit FindReachableHit(const StateTenant& tenant, const RouteHistory& routes, std::span<const int> ids,
+                                const std::vector<ImageSpanDesc>& img_spans, const std::vector<ImageInput>& imgs) {
+    const TenantChain chain = routes.Chain();
+    const PrefixPlan plan = kv_pool_->PlanPrefix(tenant, ids, img_spans, ids.size(), chain);
+    const auto keys = SpilledPrefixKeys(plan, tenant, routes, chain, ids, img_spans, imgs);
+    const size_t resident = plan.matched_nodes.size(), full = resident + keys.size();
+    ReachableHit hit{0, keys.size()};
+    for (const auto& c : off_grid_ckpts_) {
+      const size_t n = c.ids.size();
+      if (n > hit.tokens && n / kKvPageTokens <= full && OnChain(c, tenant, routes) && PrefixMatches(c.ids, ids) &&
+          CachedImagesMatch(c.images, imgs, n) && size_t(ClampCachedTokens(int(n), imgs)) == n) hit.tokens = n;
+    }
+    for (size_t b = full; b-- > 0;) {
+      const size_t n = (b + 1) * kKvPageTokens;
+      if (n <= hit.tokens) break;
+      if (size_t(ClampCachedTokens(int(n), imgs)) != n) continue;
+      if (b < resident) {
+        const auto meta = kv_pool_->GetNodeGdpCheckpoint(plan.matched_nodes[b]);
+        const auto image = ComputeBlockImageDigest(img_spans, b * kKvPageTokens, kKvPageTokens);
+        if (!(meta && gdp_store_.contains(meta->checkpoint_id)) &&
+            !spill_store_->HasGdpCheckpoint({BlockTenant(tenant, chain, b), plan.matched_hashes[b], image})) continue;
+      } else if (!spill_store_->HasGdpCheckpoint(keys[b - resident])) continue;
+      hit.tokens = n;
+      break;
+    }
+    return hit;
+  }
+  void ReloadSpilledPrefixPages(const StateTenant& tenant, const RouteHistory& routes, std::span<const int> tokens,
+                                std::span<const ImageSpanDesc> imgs, const std::vector<ImageInput>& inputs) {
+    if (!spill_store_ || !kv_pool_ || tokens.size() < kKvPageTokens) return;
+    const TenantChain chain = routes.Chain();
+    const PrefixPlan plan = kv_pool_->PlanPrefix(tenant, tokens, imgs, tokens.size(), chain);
+    const auto keys = SpilledPrefixKeys(plan, tenant, routes, chain, tokens, imgs, inputs);
     if (keys.empty()) return;
     uint32_t parent_node = plan.matched_nodes.empty() ? kInvalidTreeNode : plan.matched_nodes.back();
     std::vector<uint8_t> page_buf(kNemoPagePayloadBytes);
@@ -1763,7 +1797,7 @@ class NemoSession final : public ffi::SessionBackend {
     return c.tenant == tenant && c.routes == routes.Prefix(c.ids.size());
   }
   // Compare the native chain with every history that a reply of this route left for the same tokens. A tie goes
-  // to the native chain. A native request passes no reply tenant, so it never sees a routed page or state.
+  // to the chain that needs fewer disk reads, then to the native chain. A native request passes no reply tenant, so it never sees a routed page or state.
   // A resumed request accepts only states of its own history.
   PagedMatch LongestPagedMatch(const StateTenant& tenant, const std::optional<StateTenant>& reply_tenant,
                                const RouteHistory* replay, const ffi::OpenRequest& r,
@@ -1775,9 +1809,19 @@ class NemoSession final : public ffi::SessionBackend {
       if (reply_tenant) AppendReplyHistories(histories, tenant, *reply_tenant, r, img_spans);
     }
     const auto counts = kv_pool_->Counts();
-    // Reloads can evict cold pages. Finish all of them before any chain is measured.
+    // A reload can evict the cold pages of a better hit. Choose one history first, and load only its pages.
     if (spill_store_ && (counts.free_pages || counts.cold_cached_pages || kv_pool_->CanExpandSegment())) {
-      for (const auto& h : histories) ReloadSpilledPrefixPages(tenant, h, r.ids, img_spans, imgs);
+      const RouteHistory* chosen = &histories.front();
+      if (histories.size() > 1) {
+        ReachableHit best;
+        for (const auto& h : histories) {
+          const auto hit = FindReachableHit(tenant, h, r.ids, img_spans, imgs);
+          if (hit.tokens < best.tokens || (hit.tokens == best.tokens && hit.disk_pages >= best.disk_pages)) continue;
+          best = hit;
+          chosen = &h;
+        }
+      }
+      ReloadSpilledPrefixPages(tenant, *chosen, r.ids, img_spans, imgs);
     }
     PagedMatch best{.off_grid = off_grid_ckpts_.end()};
     for (const auto& h : histories) ExtendPagedMatch(best, tenant, h, r.ids, imgs, img_spans);

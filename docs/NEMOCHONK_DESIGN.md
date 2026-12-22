@@ -261,7 +261,8 @@ A native lookup never names another tenant, in memory or in `--state-dir`.
 1. **First routed turn, cold or after a native hit.** The prompt pages and the prompt checkpoint stay native.
    The reply pages and the reply checkpoint are published when the request ends.
 2. **Next turn on the same route.** The lookup compares the native chain with each known history for these tokens.
-   The longest match wins, and a tie goes to the native chain. New prompt rows use 10 experts. Their KV and GDP depend on
+   The longest match wins. A tie goes to the chain that needs fewer disk reads, then to the native chain.
+   Only the pages of the selected history are read from disk. New prompt rows use 10 experts. Their KV and GDP depend on
    the routed rows before them, so they stay in the tenant of that history.
 3. **Next turn on another route or with 10 experts.** The lookup stops at the native prompt.
 4. **LIFO pause.** The pause keeps the history of the prompt. The resume matches only states of that history,

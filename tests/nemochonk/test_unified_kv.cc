@@ -255,6 +255,7 @@ void ScoreReplyProbes(const char* ckpt, const char* path, int first) {
   sc.cache_mib = 2048;
   auto session = engine->CreateSession(sc);
   std::ifstream in(path, std::ios::binary);
+  REQUIRE(in.is_open(), "cannot open the probe file");
   const size_t vocab = size_t(engine->Info().vocab);
   // One line for each probe, so a run that a GPU lease cuts short can continue at the next probe.
   const auto score = [&](const char* history, int index, const ReplyProbe& p, const OpenRequest& r) {
@@ -284,6 +285,8 @@ void ScoreReplyProbes(const char* ckpt, const char* path, int first) {
     r.phases.think_moe_end = p.end;
     score("routed", index, p, r);
   }
+  REQUIRE(in.eof() && in.gcount() == 0, "short probe file");
+  REQUIRE(first >= 0 && first < index, "no probe to score");
   std::printf("PASS scored probes %d to %d\n", first, index - 1);
 }
 
