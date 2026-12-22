@@ -1716,13 +1716,16 @@ class NemoSession final : public ffi::SessionBackend {
       return false;
     }, chain);
   }
-  // The longest hit that this history could give, and the pages to read from disk for it. Changes nothing.
-  struct ReachableHit { size_t tokens = 0, disk_pages = 0; };
+  // The longest hit that this history could give, and the pages and states to read from disk for it.
+  // Changes nothing.
+  struct ReachableHit { size_t tokens = 0, disk_reads = 0; };
   ReachableHit FindReachableHit(const StateTenant& tenant, const RouteHistory& routes, std::span<const int> ids,
-                                const std::vector<ImageSpanDesc>& img_spans, const std::vector<ImageInput>& imgs) {
+                                const std::vector<ImageSpanDesc>& img_spans, const std::vector<ImageInput>& imgs,
+                                bool reload) {
     const TenantChain chain = routes.Chain();
     const PrefixPlan plan = kv_pool_->PlanPrefix(tenant, ids, img_spans, ids.size(), chain);
-    const auto keys = SpilledPrefixKeys(plan, tenant, routes, chain, ids, img_spans, imgs);
+    const auto keys = reload ? SpilledPrefixKeys(plan, tenant, routes, chain, ids, img_spans, imgs)
+                             : std::vector<PageKey>{};
     const size_t resident = plan.matched_nodes.size(), full = resident + keys.size();
     ReachableHit hit{0, keys.size()};
     for (const auto& c : off_grid_ckpts_) {
@@ -1737,9 +1740,12 @@ class NemoSession final : public ffi::SessionBackend {
       if (b < resident) {
         const auto meta = kv_pool_->GetNodeGdpCheckpoint(plan.matched_nodes[b]);
         const auto image = ComputeBlockImageDigest(img_spans, b * kKvPageTokens, kKvPageTokens);
-        if (!(meta && gdp_store_.contains(meta->checkpoint_id)) &&
-            !spill_store_->HasGdpCheckpoint({BlockTenant(tenant, chain, b), plan.matched_hashes[b], image})) continue;
-      } else if (!spill_store_->HasGdpCheckpoint(keys[b - resident])) continue;
+        if (!meta || !gdp_store_.contains(meta->checkpoint_id)) {
+          if (!spill_store_->HasGdpCheckpoint({BlockTenant(tenant, chain, b), plan.matched_hashes[b], image})) continue;
+          ++hit.disk_reads;
+        }
+      } else if (spill_store_->HasGdpCheckpoint(keys[b - resident])) ++hit.disk_reads;
+      else continue;
       hit.tokens = n;
       break;
     }
@@ -1811,23 +1817,27 @@ class NemoSession final : public ffi::SessionBackend {
       histories.push_back({});
       if (reply_tenant) AppendReplyHistories(histories, tenant, *reply_tenant, r, img_spans);
     }
-    const auto counts = kv_pool_->Counts();
-    // A reload can evict the cold pages of a better hit. Choose one history first, and load only its pages.
-    if (spill_store_ && (counts.free_pages || counts.cold_cached_pages || kv_pool_->CanExpandSegment())) {
-      const RouteHistory* chosen = &histories.front();
+    PagedMatch best{.off_grid = off_grid_ckpts_.end()};
+    const RouteHistory* chosen = nullptr;
+    ReachableHit target;
+    if (spill_store_) {
+      // Reading a page or a state can evict a better hit. Choose one history first, and read only what it needs.
+      const auto counts = kv_pool_->Counts();
+      const bool reload = counts.free_pages || counts.cold_cached_pages || kv_pool_->CanExpandSegment();
+      chosen = &histories.front();
       if (histories.size() > 1) {
-        ReachableHit best;
         for (const auto& h : histories) {
-          const auto hit = FindReachableHit(tenant, h, r.ids, img_spans, imgs);
-          if (hit.tokens < best.tokens || (hit.tokens == best.tokens && hit.disk_pages >= best.disk_pages)) continue;
-          best = hit;
+          const auto hit = FindReachableHit(tenant, h, r.ids, img_spans, imgs, reload);
+          if (hit.tokens < target.tokens || (hit.tokens == target.tokens && hit.disk_reads >= target.disk_reads)) continue;
+          target = hit;
           chosen = &h;
         }
       }
-      ReloadSpilledPrefixPages(tenant, *chosen, r.ids, img_spans, imgs);
+      if (reload) ReloadSpilledPrefixPages(tenant, *chosen, r.ids, img_spans, imgs);
+      ExtendPagedMatch(best, tenant, *chosen, r.ids, imgs, img_spans);
+      if (best.tokens >= target.tokens) return best;  // Otherwise a disk read failed.
     }
-    PagedMatch best{.off_grid = off_grid_ckpts_.end()};
-    for (const auto& h : histories) ExtendPagedMatch(best, tenant, h, r.ids, imgs, img_spans);
+    for (const auto& h : histories) if (&h != chosen) ExtendPagedMatch(best, tenant, h, r.ids, imgs, img_spans);
     return best;
   }
   // List the histories that can match r.ids, without those that another one covers for these tokens.
@@ -1840,14 +1850,17 @@ class NemoSession final : public ffi::SessionBackend {
       if (c.tenant == tenant && c.routes.Routed() && c.routes.route == reply_tenant && PrefixMatches(c.ids, r.ids))
         known.push_back(c.routes);
     }
-    // After a restart the pages are on disk but the histories are gone. Try the usual one: every reasoning
-    // span in these tokens was generated on this route.
-    RouteHistory usual{reply_tenant, {}};
-    for (size_t i = 0; i < r.ids.size(); ++i) {
-      if (r.ids[i] == kThinkStart) usual.Note(int(i) + 1, true);
-      else if (r.ids[i] == r.phases.think_end_id && usual.RoutedAt(int(i))) usual.Note(int(i), false);
+    // After a restart the pages are on disk but the histories are gone. Try the usual ones: every reasoning span in
+    // these tokens was generated on this route. Its first routed row is [THINK] itself when the model generated it,
+    // as after the server's template, or the next row when [THINK] ended the prompt.
+    for (const int offset : {0, 1}) {
+      RouteHistory usual{reply_tenant, {}};
+      for (size_t i = 0; i < r.ids.size(); ++i) {
+        if (r.ids[i] == kThinkStart) usual.Note(int(i) + offset, true);
+        else if (r.ids[i] == r.phases.think_end_id && usual.RoutedAt(int(i))) usual.Note(int(i), false);
+      }
+      if (usual.Routed()) known.push_back(std::move(usual));
     }
-    if (usual.Routed()) known.push_back(std::move(usual));
     if (known.empty()) return;
     std::sort(known.begin(), known.end(), [](const auto& a, const auto& b) { return a.changes < b.changes; });
     known.erase(std::unique(known.begin(), known.end()), known.end());

@@ -182,6 +182,7 @@ void BenchRoutedReply(const char* ckpt) {
 
 // Compare a reused and a cold follow-up with exact arithmetic over several turns. Fast numerics write the
 // transcripts and the two logit rows of each probe. A CRUCIBLE_EXACT=1 process reads them and scores both.
+constexpr int kReplyChats = 4, kReplyTurns = 3, kReplyProbes = kReplyChats * kReplyTurns * kReplyChats;
 struct ReplyProbe {
   int turn = 0, start = 0, end = 0;  // [start, end) is the reasoning of the first reply
   std::vector<int> ids;
@@ -195,7 +196,7 @@ void WriteReplyProbes(const char* ckpt, const char* path) {
   sc.cache_mib = 2048;
   auto session = engine->CreateSession(sc);
   std::ofstream out(path, std::ios::binary);
-  const std::array<std::vector<int>, 4> texts{
+  const std::array<std::vector<int>, kReplyChats> texts{
       std::vector<int>(std::begin(heldout::code), std::end(heldout::code)),
       std::vector<int>(std::begin(heldout::prose), std::end(heldout::prose)),
       std::vector<int>(std::begin(heldout::json), std::end(heldout::json)),
@@ -205,7 +206,7 @@ void WriteReplyProbes(const char* ckpt, const char* path) {
     auto ids = texts[chat];
     ids.push_back(kThinkStart);
     int start = 0, end = 0;
-    for (int turn = 0; turn < 4; ++turn) {
+    for (int turn = 0; turn <= kReplyTurns; ++turn) {
       auto r = PrimeRequest(ids);
       r.max_tokens = 700;
       r.default_stop = true;
@@ -220,7 +221,7 @@ void WriteReplyProbes(const char* ckpt, const char* path) {
       const size_t committed = ids.size() + reply.size() - 1;
       ids.insert(ids.end(), reply.begin(), reply.end());
       if (ids.back() != kEos) ids.push_back(kEos);
-      if (turn == 3) break;
+      if (turn == kReplyTurns) break;
       for (const auto& text : texts) {
         ReplyProbe p{turn + 1, start, end, ids, {}, {}};
         p.ids.insert(p.ids.end(), text.begin() + kUserStart, text.end());
@@ -285,7 +286,7 @@ void ScoreReplyProbes(const char* ckpt, const char* path, int first) {
     r.phases.think_moe_end = p.end;
     score("routed", index, p, r);
   }
-  REQUIRE(in.eof() && in.gcount() == 0, "short probe file");
+  REQUIRE(in.eof() && in.gcount() == 0 && index == kReplyProbes, "short probe file");
   REQUIRE(first >= 0 && first < index, "no probe to score");
   std::printf("PASS scored probes %d to %d\n", first, index - 1);
 }

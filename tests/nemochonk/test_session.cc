@@ -2957,6 +2957,7 @@ struct ProvenanceModel : RoutedModel {
   // Generate the same text for every history, as a real model often does. Only then can two histories compete
   // for one page.
   bool text_by_position = false;
+  int think_at = -1;  // the row where the model generates [THINK] itself, as the chat template expects
 
   bool ReusesRoutedReply() const override { return reuse && !rebase; }
   void SetAblate(bool value) override { slot_ablate[selected] = value; }
@@ -3037,7 +3038,8 @@ struct ProvenanceModel : RoutedModel {
   }
   void Readout() override {
     auto& b = banks[selected];
-    const auto& scores = logits.emplace_back(Scores(int(b.state), b.end));
+    auto& scores = logits.emplace_back(Scores(int(b.state), b.end));
+    if (b.end == think_at) scores[kThinkStart] = 70000;
     b.greedy[0] = int(std::max_element(scores.begin(), scores.end()) - scores.begin());
   }
   void Target(std::span<const int> ids, int pos, int count) override {
@@ -3367,6 +3369,83 @@ static void CheckPausesWithEqualTokens(bool cancel_first, bool swap) {
   }
 }
 
+// A restart loses the histories. The lookup must find a reply whose [THINK] the model generated, as the server's
+// template expects, and one whose [THINK] ended the prompt.
+static void CheckRestartFindsReply(bool generated) {
+  namespace fs = std::filesystem;
+  const auto dir = fs::temp_directory_path() / ("nemo-routed-restart-" + std::to_string(::getpid()));
+  NemoPagedOptions opts;
+  opts.kv_pool_pages = 32;
+  opts.state_dir = dir.string();
+  ProvenanceModel model;
+  model.close_at = 200;
+  auto r = RoutedPrompt(100, 14);
+  r.ids.back() = generated ? kEndInst : kThinkStart;
+  if (generated) model.think_at = 100;
+  r.max_tokens = 450;
+  int cached = -1;
+  {
+    NemoSession session(model, 1024, false, 384, true, 1, {}, opts);
+    session.SetNvmeTempOverrideForTest(40);
+    AppendTurn(r, ProvenTurn(session, model, r, &cached), 5, 3000);
+    assert((r.ids[100] == kThinkStart) == generated && r.ids[200] == kThinkEnd);
+    while (session.PagePool()->Counts().cold_cached_pages) {
+      session.SpillColdPages(8);
+      session.FlushSpills();
+    }
+  }
+  model.slots = 0;
+  r.max_tokens = 1;
+  NemoSession restart(model, 1024, false, 384, true, 1, {}, opts);
+  restart.SetNvmeTempOverrideForTest(40);
+  ProvenTurn(restart, model, r, &cached);
+  assert(cached == 512);
+  fs::remove_all(dir);
+}
+
+// The state of a shorter native hit is on disk and the longer routed state is in memory. Reading the native state
+// could evict the routed one, so the lookup must not touch it.
+static void CheckLosingStateStaysOnDisk(int cache_mib) {
+  namespace fs = std::filesystem;
+  const auto dir = fs::temp_directory_path() / ("nemo-routed-state-" + std::to_string(::getpid()));
+  {
+    ProvenanceModel model;
+    model.text_by_position = true;
+    NemoPagedOptions opts;
+    opts.kv_pool_pages = 32;
+    opts.state_dir = dir.string();
+    NemoSession session(model, 1024, false, cache_mib, true, 1, {}, opts);
+    session.SetNvmeTempOverrideForTest(40);
+    auto r = RoutedPrompt(10, 14);
+    r.max_tokens = 91;
+    auto native = r;
+    native.phases = {};
+    int cached = -1;
+    for (int i = 10; i < 64; ++i) native.ids.push_back(model.Next(0, i));
+    native.max_tokens = 1;
+    ProvenTurn(session, model, native, &cached);
+    session.SpillColdPages(4);
+    session.FlushSpills();
+    native.cache_control = "refresh";  // Bring back the page, not its state.
+    native.ids.resize(128, 55);
+    ProvenTurn(session, model, native, &cached);
+    AppendTurn(r, ProvenTurn(session, model, r, &cached), 2, 770);
+    assert(std::equal(r.ids.begin(), r.ids.begin() + 64, native.ids.begin()));
+    for (int i = 0; i < 2; ++i) {
+      auto other = RoutedPrompt(10, kTop);
+      other.ids[0] = 321 + i;
+      ProvenTurn(session, model, other, &cached);
+    }
+    const size_t states = session.GdpCheckpointCountForTest();
+    r.max_tokens = 1;
+    assert(session.Open(1, r).front().cached_tokens == 100);
+    model.CheckOpened(r, 100);
+    assert(session.GdpCheckpointCountForTest() == states);
+    session.Close(1);
+  }
+  fs::remove_all(dir);
+}
+
 static void CheckRoutedReplySpill() {
   namespace fs = std::filesystem;
   const auto dir = fs::temp_directory_path() / ("nemo-routed-reply-" + std::to_string(::getpid()));
@@ -3563,6 +3642,8 @@ static void CheckRoutedReplies() {
     for (auto peer : {PausedPeer::None, PausedPeer::Evict, PausedPeer::NativePrompt})
       CheckRoutedReplyPause(close_after, peer);
   for (bool cancel : {false, true}) for (bool swap : {false, true}) CheckPausesWithEqualTokens(cancel, swap);
+  for (bool generated : {false, true}) CheckRestartFindsReply(generated);
+  for (int cache_mib : {128, 256}) CheckLosingStateStaysOnDisk(cache_mib);
   CheckRoutedReplySpill();
   for (uint32_t seed : {1u, 2u, 3u}) CheckRandomRoutedReplies(seed, false, 4000);
   CheckRandomRoutedReplies(4, true, 1200);

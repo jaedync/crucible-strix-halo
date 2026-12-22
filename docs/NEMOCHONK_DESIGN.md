@@ -246,7 +246,7 @@ Exact mode (`CRUCIBLE_EXACT=1`) ignores `CRUCIBLE_NEMO_REUSE_REPLY` and reuses e
 bitwise parity to cold prefill.
 ### Routed replies (`-prime`, `think_moe_top_k` other than 10)
 
-A routed request computes its prompt with 10 experts and its thinking with more, so its reply state is not native state.
+A routed request computes its prompt with 10 experts and its thinking with `think_moe_top_k`, so its reply state is not native state.
 In paged mode the backend records the rows where a sequence changed between native and routed experts.
 The tenant of each 64-token block is a hash of the native tenant, `top_k`, `alpha_norm` and every change before the end
 of that block. A block with no earlier change keeps the native tenant. Each off-grid GDP checkpoint stores the changes
@@ -262,16 +262,17 @@ A native lookup never names another tenant, in memory or in `--state-dir`.
    The reply pages and the reply checkpoint are published when the request ends.
 2. **Next turn on the same route.** The lookup compares the native chain with each known history for these tokens.
    The longest match wins. A tie goes to the chain that needs fewer disk reads, then to the native chain.
-   Only the pages of the selected history are read from disk. New prompt rows use 10 experts. Their KV and GDP depend on
+   Only the pages and the state of the selected history are read from disk. New prompt rows use 10 experts. Their KV and GDP depend on
    the routed rows before them, so they stay in the tenant of that history.
 3. **Next turn on another route or with 10 experts.** The lookup stops at the native prompt.
 4. **LIFO pause.** The pause keeps the history of the prompt. The resume matches only states of that history,
    and reads each missing row with the experts that it had before. The reply is published when the request ends.
    Two pauses can have equal tokens and different histories, so the server sends the `slot_generation` of the paused
    event back as `pause_id`. A client that does not send it gets the newest pause with these tokens.
-5. **Periodic checkpoints.** With `--state-dir`, a routed reply also gets the 512-token checkpoints.
-6. **Restart.** The histories are in memory only. After a restart the lookup tries the usual history,
-   in which each span from `[THINK]` to `[/THINK]` is routed. Other histories read the reply again.
+5. **Periodic checkpoints.** With `--state-dir`, a fresh routed request with `cache_control: auto` also gets the
+   512-token checkpoints. A resumed request gets none while it replays or generates.
+6. **Restart.** The histories are in memory only. After a restart the lookup tries the usual histories,
+   in which each span from `[THINK]` to `[/THINK]` is routed. `[THINK]` can be generated or be the end of the prompt. Other histories read the reply again.
 
 The session keeps the last 1,024 histories and 32 pauses. If the entry of a pause is gone, for example after a restart,
 the resume uses the longest match, and its next tokens can differ from an uninterrupted run.
