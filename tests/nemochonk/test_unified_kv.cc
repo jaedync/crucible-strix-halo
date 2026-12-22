@@ -8,6 +8,8 @@
 #include "../../engine/ffi/nemochonk_backend.h"
 #include "../../engine/layers/numerics.h"
 #include "../../engine/runtime/sha256.h"
+#include "kld_heldout.h"
+#include "kld_long.h"
 
 #include <algorithm>
 #include <array>
@@ -16,6 +18,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <stdexcept>
 #include <string>
 #include <unistd.h>
@@ -110,6 +113,182 @@ void TestReplyReuse(const char* ckpt) {
             "wrong prediction from restored reply");
   }
   std::puts("PASS full and partial reply checkpoints");
+}
+
+OpenRequest PrimeRequest(std::vector<int> ids, int top_k = 14) {
+  OpenRequest r;
+  r.ids = std::move(ids);
+  r.max_tokens = 1;
+  r.default_stop = false;
+  r.phases.in_thinking = true;
+  r.phases.think_end_id = kThinkEnd;
+  r.phases.think_moe_top_k = top_k;
+  return r;
+}
+
+// Open to first token, with its logits.
+std::vector<float> FirstToken(EngineBackend& engine, SessionBackend& session, const OpenRequest& r, size_t& cached,
+                              double& ttft) {
+  const auto start = Clock::now();
+  cached = session.Open(1, r).at(0).cached_tokens;
+  while (session.PrefillBatch({1}).empty()) {}
+  ttft = std::chrono::duration<double>(Clock::now() - start).count();
+  std::vector<float> row(size_t(engine.Info().vocab));
+  engine.CopyLogits(0, 1, row.data());
+  return row;
+}
+
+double FirstTokenKl(const std::vector<float>& p, const std::vector<float>& q) {
+  return nano_kld::Compare(p, q, nano_kld::Top(p)[0]).kl;
+}
+
+// A follow-up on another route restores only the native prompt and reads the reply again. The routed path
+// did the same before it could reuse a reply, so one process times both paths on the same tokens.
+void BenchRoutedReply(const char* ckpt) {
+  constexpr size_t kPrompt = 35000, kReply = 1000;
+  auto engine = LoadEngineBackend({ckpt, 40960, 16, -1});
+  SessionConfig sc;
+  sc.slots = 2;
+  sc.cache_mib = 2048;
+  auto session = engine->CreateSession(sc);
+  for (int rep = 0; rep < 3; ++rep) {
+    auto r = PrimeRequest(MakePrompt(int(kPrompt), 31 * rep));
+    r.max_tokens = int(kReply);
+    r.spec = 3;
+    const auto reply = RunSingle(*engine, *session, 1, r, false);
+    r.ids.insert(r.ids.end(), reply.tokens.begin(), reply.tokens.end());
+    const std::vector<int> user{2, 3, 14603, 1460, 1032, 1050, 1063, 1010, 48118, 8645, 36156, 1044, 3513, 1327,
+                                51946, 39634, 1413, 10401, 4, 34};
+    r.ids.insert(r.ids.end(), user.begin(), user.end());
+    r.max_tokens = 1;
+    auto native = r;
+    native.phases = {};
+    const size_t shared = session->Open(2, native).at(0).cached_tokens;
+    session->Close(2);
+    REQUIRE(shared == kPrompt, "a native request must stop at the native prompt");
+    size_t cached = 0;
+    double reuse_s = 0, replay_s = 0;
+    const auto reuse = FirstToken(*engine, *session, r, cached, reuse_s);
+    REQUIRE(cached == kPrompt + kReply - 1, "the routed reply was not reused");
+    r.phases.think_moe_top_k = 13;
+    const auto replay = FirstToken(*engine, *session, r, cached, replay_s);
+    REQUIRE(cached == kPrompt, "another route must stop at the native prompt");
+    std::printf("routed-reply rep=%d prompt=%zu reply=%zu follow=%zu reuse_ttft_ms=%.1f reread_ttft_ms=%.1f kl=%.6f\n",
+                rep, kPrompt, kReply, user.size(), 1e3 * reuse_s, 1e3 * replay_s, FirstTokenKl(replay, reuse));
+    std::fflush(stdout);
+  }
+  std::puts("PASS routed reply reuse and isolation at 35K");
+}
+
+// Compare a reused and a cold follow-up with exact arithmetic over several turns. Fast numerics write the
+// transcripts and the two logit rows of each probe. A CRUCIBLE_EXACT=1 process reads them and scores both.
+constexpr int kReplyChats = 4, kReplyTurns = 3, kReplyProbes = kReplyChats * kReplyTurns * kReplyChats;
+struct ReplyProbe {
+  int turn = 0, start = 0, end = 0;  // [start, end) is the reasoning of the first reply
+  std::vector<int> ids;
+  std::vector<float> reuse, cold;
+};
+
+void WriteReplyProbes(const char* ckpt, const char* path) {
+  auto engine = LoadEngineBackend({ckpt, 16384, 16, -1});
+  SessionConfig sc;
+  sc.slots = 1;
+  sc.cache_mib = 2048;
+  auto session = engine->CreateSession(sc);
+  std::ofstream out(path, std::ios::binary);
+  const std::array<std::vector<int>, kReplyChats> texts{
+      std::vector<int>(std::begin(heldout::code), std::end(heldout::code)),
+      std::vector<int>(std::begin(heldout::prose), std::end(heldout::prose)),
+      std::vector<int>(std::begin(heldout::json), std::end(heldout::json)),
+      std::vector<int>(std::begin(heldout::math), std::end(heldout::math))};
+  constexpr int kUserStart = 13;  // [INST] follows the model settings.
+  for (size_t chat = 0; chat < texts.size(); ++chat) {
+    auto ids = texts[chat];
+    ids.push_back(kThinkStart);
+    int start = 0, end = 0;
+    for (int turn = 0; turn <= kReplyTurns; ++turn) {
+      auto r = PrimeRequest(ids);
+      r.max_tokens = 700;
+      r.default_stop = true;
+      r.temperature = 0.7f;
+      r.seed = 100 * chat + turn;
+      r.spec = 3;
+      const auto reply = RunSingle(*engine, *session, 1, r, false).tokens;
+      if (turn == 0) {
+        start = int(ids.size());
+        end = start + int(std::find(reply.begin(), reply.end(), kThinkEnd) - reply.begin());
+      }
+      const size_t committed = ids.size() + reply.size() - 1;
+      ids.insert(ids.end(), reply.begin(), reply.end());
+      if (ids.back() != kEos) ids.push_back(kEos);
+      if (turn == kReplyTurns) break;
+      for (const auto& text : texts) {
+        ReplyProbe p{turn + 1, start, end, ids, {}, {}};
+        p.ids.insert(p.ids.end(), text.begin() + kUserStart, text.end());
+        p.ids.push_back(kThinkStart);
+        auto probe = PrimeRequest(p.ids);
+        size_t cached = 0;
+        double seconds = 0;
+        p.reuse = FirstToken(*engine, *session, probe, cached, seconds);
+        REQUIRE(cached == committed, "a later turn did not reuse the reply");
+        probe.cache_control = "bypass";
+        p.cold = FirstToken(*engine, *session, probe, cached, seconds);
+        const std::array<int, 4> head{p.turn, p.start, p.end, int(p.ids.size())};
+        out.write(reinterpret_cast<const char*>(head.data()), sizeof(head));
+        out.write(reinterpret_cast<const char*>(p.ids.data()), std::streamsize(p.ids.size() * sizeof(int)));
+        for (const auto* row : {&p.reuse, &p.cold})
+          out.write(reinterpret_cast<const char*>(row->data()), std::streamsize(row->size() * sizeof(float)));
+      }
+      const auto& next = texts[(chat + size_t(turn) + 1) % texts.size()];
+      ids.insert(ids.end(), next.begin() + kUserStart, next.end());
+      ids.push_back(kThinkStart);
+    }
+    std::printf("chat=%zu tokens=%zu first_reasoning=%d\n", chat, ids.size(), end - start);
+    std::fflush(stdout);
+  }
+  REQUIRE(out.good(), "cannot write the probes");
+}
+
+void ScoreReplyProbes(const char* ckpt, const char* path, int first) {
+  auto engine = LoadEngineBackend({ckpt, 16384, 16, -1});
+  SessionConfig sc;
+  sc.slots = 1;
+  sc.cache_mib = 2048;
+  auto session = engine->CreateSession(sc);
+  std::ifstream in(path, std::ios::binary);
+  REQUIRE(in.is_open(), "cannot open the probe file");
+  const size_t vocab = size_t(engine->Info().vocab);
+  // One line for each probe, so a run that a GPU lease cuts short can continue at the next probe.
+  const auto score = [&](const char* history, int index, const ReplyProbe& p, const OpenRequest& r) {
+    size_t cached = 0;
+    double seconds = 0;
+    const auto exact = FirstToken(*engine, *session, r, cached, seconds);
+    const int top = nano_kld::Top(exact)[0];
+    std::printf("probe=%d turn=%d history=%s cold_kl=%.6f cold_top1=%d reuse_kl=%.6f reuse_top1=%d seconds=%.1f\n", index,
+                p.turn, history, nano_kld::Compare(exact, p.cold, top).kl, int(nano_kld::Top(p.cold)[0] == top),
+                nano_kld::Compare(exact, p.reuse, top).kl, int(nano_kld::Top(p.reuse)[0] == top), seconds);
+    std::fflush(stdout);
+  };
+  int index = 0;
+  for (std::array<int, 4> head; in.read(reinterpret_cast<char*>(head.data()), sizeof(head)); ++index) {
+    ReplyProbe p{head[0], head[1], head[2], std::vector<int>(size_t(head[3])), std::vector<float>(vocab),
+                 std::vector<float>(vocab)};
+    in.read(reinterpret_cast<char*>(p.ids.data()), std::streamsize(p.ids.size() * sizeof(int)));
+    for (auto* row : {&p.reuse, &p.cold}) in.read(reinterpret_cast<char*>(row->data()), std::streamsize(vocab * sizeof(float)));
+    REQUIRE(in.good(), "short probe file");
+    if (index < first) continue;
+    // Native history is what a cold request reads. Routed history is what the model wrote.
+    auto r = PrimeRequest(p.ids);
+    score("native", index, p, r);
+    if (p.turn > 1) continue;  // One request can replay one reasoning span.
+    r.phases.in_thinking = false;
+    r.phases.think_moe_start = p.start;
+    r.phases.think_moe_end = p.end;
+    score("routed", index, p, r);
+  }
+  REQUIRE(in.eof() && in.gcount() == 0 && index == kReplyProbes, "short probe file");
+  REQUIRE(first >= 0 && first < index, "no probe to score");
+  std::printf("PASS scored probes %d to %d\n", first, index - 1);
 }
 
 void TestConcurrencyC16AndParity(const char* ckpt) {
@@ -697,9 +876,15 @@ void TestPhase2CDynamicSegmentsLifoAndCeiling(const char* ckpt) {
 }  // namespace
 
 int main(int argc, char** argv) try {
-  if (argc != 2 && argc != 3) {
-    std::fprintf(stderr, "usage: %s <checkpoint_dir> [ablate_safetensors|--reply-reuse]\n", argv[0]);
+  if (argc != 2 && argc != 3 && !((argc == 4 || argc == 5) && std::strcmp(argv[2], "--routed-reply") == 0)) {
+    std::fprintf(stderr, "usage: %s <checkpoint_dir> [ablate_safetensors|--reply-reuse|--routed-reply [probe_file [first_probe]]]\n", argv[0]);
     return 2;
+  }
+  if (argc >= 3 && std::strcmp(argv[2], "--routed-reply") == 0) {
+    if (argc == 3) BenchRoutedReply(argv[1]);
+    else if (crucible::NumericsExact()) ScoreReplyProbes(argv[1], argv[3], argc == 5 ? std::atoi(argv[4]) : 0);
+    else WriteReplyProbes(argv[1], argv[3]);
+    return 0;
   }
   if (argc == 3 && std::strcmp(argv[2], "--reply-reuse") == 0) {
     TestReplyReuse(argv[1]);

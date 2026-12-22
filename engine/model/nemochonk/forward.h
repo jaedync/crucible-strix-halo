@@ -619,6 +619,7 @@ class Network final : public Model {
     Model::Prefill(ids,pos,logits,mtp);
   }
   bool NeedsRebase() const override { return !exact_ && !reuse_reply_; }
+  bool ReusesRoutedReply() const override { return !exact_ && reuse_reply_; }
   void SavePrompt() override {
     if (exact_ || reuse_reply_) return;
     MaterializeLive(*slot_);

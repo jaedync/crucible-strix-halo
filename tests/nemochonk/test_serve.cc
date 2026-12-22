@@ -275,7 +275,7 @@ void Startup() {
   CHECK(ready.at("ping") == "true" && ready.at("prefill_interleave") == "false" && ready.at("has_vision") == "false");
   CHECK(ready.at("constraint") == "1");
   CHECK(ready.at("think_moe_top_k_max") == "32");
-  CHECK(ready.at("think_moe_start") == "1");
+  CHECK(ready.at("think_moe_start") == "1" && ready.at("pause_id") == "1");
   CHECK(!ready.contains("ablate_request"));
   CHECK(ready.at("output_sampling") == "1" && ready.at("tool_sampling") == "1");
   CHECK(ready.at("tool_sampling_multi") == "1" && ready.at("tool_match_len") == "1");
@@ -638,8 +638,9 @@ void RoutedThinking() {
   CHECK(multi.Step(multi.InitialState(),8).phase == crucible::sampling::Phase::ToolCall);
   t.Send(R"({"op":"close","request_id":4})", "close");
   t.Send(R"({"op":"open","request_id":5,"request":{"ids":[1,4,9],"think_moe_start":2,)"
-         R"("think_moe_end":2,"think_moe_top_k":14}})", "open");
+         R"("think_moe_end":2,"think_moe_top_k":14,"pause_id":18446744073709551615}})", "open");
   CHECK(mock.active.at(5).request.phases.think_moe_start == 2);
+  CHECK(mock.active.at(5).request.pause_id == UINT64_MAX);
   t.Send(R"({"op":"close","request_id":5})", "close");
 }
 
@@ -649,7 +650,7 @@ void Rejections() {
        R"("ids":[1],"ids":[2])", R"("ids":[1,2],"max_tokens":64)", R"("ids":[1],"max_tokens":2147483647)",
        R"("ids":[1],"max_tokens":-1)", R"("ids":[1],"spec":6)", R"("ids":[1],"stop_ids":[-1])",
        R"("ids":[1],"default_stop":1)", R"("ids":[1],"temperature":-0.1)", R"("ids":[1],"top_k":262145)",
-       R"("ids":[1],"seed":-1)", R"("ids":[1],"min_p":2)", R"("ids":[1],"frequency_penalty":-2.1)",
+       R"("ids":[1],"seed":-1)", R"("ids":[1],"pause_id":-1)", R"("ids":[1],"min_p":2)", R"("ids":[1],"frequency_penalty":-2.1)",
        R"("ids":[1],"repetition_penalty":0)", R"("ids":[1],"penalty_prompt":2)", R"("ids":[1],"lookup":8)",
        R"("ids":[1],"draft_q":2)", R"("ids":[1],"tenant":"not-hex")", R"("ids":[1],"cache_control":"invalid")",
        R"("ids":[1],"cache_prefix_tokens":2)", R"("ids":[1],"shared_prefix_tokens":-1)", R"("ids":[1],"slot_context":65)",

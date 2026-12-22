@@ -87,6 +87,19 @@ impl Payload {
         }
     }
 
+    /// Name the pause that a resumed payload continues. Only a routed reply has a history to restore.
+    pub(super) fn with_pause_id(self, generation: u64, config: &EngineConfig) -> Self {
+        if !config.pause_id_ready || !self.fields.contains_key("think_moe_top_k") {
+            return self;
+        }
+        let mut fields = self.fields.clone();
+        fields.insert("pause_id".into(), super::batch::id_value(generation));
+        match &self.prompt {
+            Some(prompt) => Self::prepare(fields, prompt.ids()).0,
+            None => Self { fields, prompt: None },
+        }
+    }
+
     /// Build a resumed open payload whose `ids` concatenate the original prompt and already-emitted tokens,
     /// with `max_tokens` reduced to the remaining budget and `constraint_from` / `penalty_prompt` anchored.
     pub(super) fn with_resumed_tokens(

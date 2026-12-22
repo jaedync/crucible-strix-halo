@@ -283,6 +283,65 @@ void TestTenantAndMultimodalIsolation() {
   pool.CheckInvariants();
 }
 
+// A routed reply hangs under the shared native prompt pages, and no other tenant can reach it.
+void TestTenantChainSharesPromptAndIsolatesReply() {
+  KvPagePoolConfig cfg;
+  cfg.total_pages = 32;
+  cfg.spill.daily_write_cap_bytes = 0;
+  KvPagePool pool(cfg);
+  const PoolClock clk{1.0, 1, 45.0};
+  const StateTenant base = kLocalTenant;
+  const auto all = MakeTokens(7, 320);  // 2 native pages, 2 routed pages, 1 page of a later history
+  const TenantChain tail{{2, MakeTenant(0x14)}, {4, MakeTenant(0x15)}}, rival{{2, MakeTenant(0x12)}};
+  const std::span<const int32_t> prompt = std::span(all).first(150);
+
+  CHECK(pool.OpenSequence(1, base, prompt, {}, clk, 1, nullptr, SIZE_MAX, false, std::span(tail).first(1)));
+  pool.CanonicalizeCompletedBlocks(1, 2);
+  CHECK(pool.AppendTokens(1, std::span(all).subspan(150), clk, false).status == GrowStatus::Ok);
+  pool.CheckInvariants();
+  CHECK(pool.CanonicalizeCompletedBlocks(1, 3) == 0);
+  pool.SetSequenceChain(1, tail);  // The writer learns a later change after it published earlier blocks.
+  CHECK(pool.CanonicalizeCompletedBlocks(1) == 0);
+  pool.CheckInvariants();
+  bool rejected = false;
+  try { pool.SetSequenceChain(1, rival); } catch (const std::logic_error&) { rejected = true; }
+  CHECK(rejected);
+  CHECK(pool.SequenceBlockKey(1, 1)->tenant == base && pool.SequenceBlockKey(1, 3)->tenant == tail[0].tenant);
+  CHECK(pool.SequenceBlockKey(1, 4)->tenant == tail[1].tenant);
+
+  auto matched = [&](const StateTenant& tenant, const TenantChain& t) {
+    return pool.PlanPrefix(tenant, all, {}, SIZE_MAX, t).matched_nodes.size();
+  };
+  const TenantChain early{{1, tail[0].tenant}}, late{{3, tail[0].tenant}}, open{tail[0]};
+  CHECK(matched(base, {}) == 2 && matched(base, tail) == 5 && matched(base, open) == 4);
+  CHECK(matched(base, rival) == 2 && matched(base, early) == 1 && matched(base, late) == 2);
+  CHECK(matched(tail[0].tenant, {}) == 0 && matched(MakeTenant(1), tail) == 0);
+
+  // A native sequence with the same tokens keeps its own pages beside the routed ones.
+  CHECK(pool.OpenSequence(2, base, all, {}, clk, 2));
+  pool.CheckInvariants();
+  CHECK(pool.GetPageTableView(1).page_ids[1] == pool.GetPageTableView(2).page_ids[1]);
+  CHECK(pool.GetPageTableView(1).page_ids[2] != pool.GetPageTableView(2).page_ids[2]);
+  CHECK(pool.SnapshotSequenceRequest(1)->chain == tail && pool.SnapshotSequenceRequest(2)->chain.empty());
+
+  // Spill order is leaf first, so a reload crosses the tenant boundary with the native parent in place.
+  pool.ReleaseSequence(2, false);
+  pool.ReleaseSequence(1);
+  const auto keys = pool.PlanPrefix(base, all, {}, SIZE_MAX, tail).matched_hashes;
+  for (int i = 0; i < 3; ++i) CHECK(pool.EvictOneColdLeaf(clk, false).evicted);
+  CHECK(matched(base, tail) == 2);
+  uint32_t parent = pool.PlanPrefix(base, all).matched_nodes.back();
+  const auto block = std::span(all).subspan(128, 64);
+  const PageKey key{tail[0].tenant, keys[2], {}};
+  int32_t page = kInvalidPageId;
+  CHECK(!pool.RestoreColdPageAfter(parent, key, block, clk, [](int32_t) {}, &page));
+  const StateTenant stranger = MakeTenant(1);
+  CHECK(!pool.RestoreColdPageAfter(parent, key, block, clk, [](int32_t) {}, &page, nullptr, &stranger));
+  CHECK(pool.RestoreColdPageAfter(parent, key, block, clk, [](int32_t) {}, &page, nullptr, &base));
+  CHECK(matched(base, tail) == 3 && matched(base, {}) == 2);
+  pool.CheckInvariants();
+}
+
 // 4. Probation-first then LRU protected cold-leaf eviction order.
 void TestProbationBeforeProtectedLruEviction() {
   KvPagePoolConfig cfg;
@@ -1672,6 +1731,7 @@ int main() {
   TestGeometryPageTableAndGdpCheckpoints();
   TestZeroUseAfterEvictAndCowPartialFork();
   TestTenantAndMultimodalIsolation();
+  TestTenantChainSharesPromptAndIsolatesReply();
   TestProbationBeforeProtectedLruEviction();
   TestSpillBudgetAndPoolSaturation();
   TestStrictFifoAndAntiStarvation();
@@ -1685,6 +1745,6 @@ int main() {
   TestColdTailShrinkPolicy();
   TestDynamicSegmentExpandShrinkAndRelocation();
   TestDynamicSegmentRandomizedFuzzer();
-  std::printf("PASS kv_page_pool_test all 18 suites\n");
+  std::printf("PASS kv_page_pool_test all 19 suites\n");
   return 0;
 }

@@ -149,15 +149,17 @@ void FlushSpillsOnClose(Controller& controller) noexcept {
 template<class MatchesTail>
 std::vector<PageKey> PlanSpilledPrefix(nemochonk::KvPageSpillStore& store, const PrefixPlan& plan,
                                        const StateTenant& tenant, std::span<const int> tokens,
-                                       std::span<const ImageSpanDesc> images, MatchesTail matches_tail) {
+                                       std::span<const ImageSpanDesc> images, MatchesTail matches_tail,
+                                       std::span<const TenantSpan> chain = {}) {
   BlockDigest parent = plan.matched_hashes.empty() ? BlockDigest{} : plan.matched_hashes.back();
   std::vector<PageKey> keys;
   size_t usable = 0;
   for (size_t b = plan.matched_nodes.size(); b < tokens.size() / kKvPageTokens; ++b) {
     const size_t start = b * kKvPageTokens;
     const auto image = ComputeBlockImageDigest(images, start, kKvPageTokens);
-    parent = ComputePrefixBlockHash(tenant, parent, tokens.subspan(start, kKvPageTokens), image);
-    const PageKey key{tenant, parent, image};
+    const StateTenant& owner = BlockTenant(tenant, chain, b);
+    parent = ComputePrefixBlockHash(owner, parent, tokens.subspan(start, kKvPageTokens), image);
+    const PageKey key{owner, parent, image};
     if (!store.HasPage(key)) break;
     keys.push_back(key);
     if (store.HasGdpCheckpoint(key) || matches_tail(key, b + 1)) usable = keys.size();

@@ -141,7 +141,7 @@ std::string NemoReady(const EngineInfo& info, const SessionInfo& session) {
          (info.has_vision ? "true," : "false,") +
          (info.ablate_request ? R"("ablate_request":1,)" : "") +
          R"("output_sampling":1,"tool_sampling":1,"tool_sampling_multi":1,"tool_match_len":1,)"
-         R"("constraint":1,"think_moe_start":1,"think_moe_top_k_max":)" + std::to_string(nemochonk::kMaxRouteK) + "," + features +
+         R"("constraint":1,"think_moe_start":1,"pause_id":1,"think_moe_top_k_max":)" + std::to_string(nemochonk::kMaxRouteK) + "," + features +
          R"(,"line_bytes":)" + std::to_string(ServeLineBytes(info.context)) +
          R"(,"model":{"arch":"nemochonk",)" + model + R"(,"hidden":)" + std::to_string(info.hidden) + "}}";
 }
@@ -224,6 +224,7 @@ OpenRequest ParseRequest(std::string_view json, const EngineInfo& info) {
     else if (k == "top_p") r.top_p = s.Real();
     else if (k == "min_p") r.min_p = s.Real();
     else if (k == "seed") r.seed = s.Uint();
+    else if (k == "pause_id") r.pause_id = s.Uint();
     else if (k == "presence_penalty") r.presence_penalty = s.Real();
     else if (k == "frequency_penalty") r.frequency_penalty = s.Real();
     else if (k == "repetition_penalty") r.repetition_penalty = s.Real();

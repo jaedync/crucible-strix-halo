@@ -121,6 +121,8 @@ pub struct PausedJob {
     pub paused_count: u32,
     pub paused_epoch: u64,
     pub original_request_id: u64,
+    /// The lease that paused. The engine keeps its state history under this ID.
+    pub paused_generation: u64,
 }
 
 /// server/batch_backend.py: LiveRequest
@@ -1109,6 +1111,7 @@ impl Batch {
                         paused_count: entry.paused_count.saturating_add(1),
                         paused_epoch: self.completion_epoch,
                         original_request_id: orig_id,
+                        paused_generation: entry.generation,
                     };
                     // M4: Insert ascending by original_request_id to preserve strict arrival-order FIFO resume.
                     let pos = self
@@ -1957,13 +1960,19 @@ impl Batch {
             self.forget_job(&pj.job);
             return Ok(true);
         }
-        let resumed_payload = pj.job.payload.with_resumed_tokens(
-            &pj.generated_tokens,
-            remaining,
-            pj.original_prompt_len,
-            int_of(pj.job.turn_get("optional_think_start").as_ref()),
-            &self.shared.config(),
-        );
+        let config = self.shared.config();
+        let resumed_payload = pj
+            .job
+            .payload
+            .with_resumed_tokens(
+                &pj.generated_tokens,
+                remaining,
+                pj.original_prompt_len,
+                int_of(pj.job.turn_get("optional_think_start").as_ref()),
+                &config,
+            )
+            .with_pause_id(pj.paused_generation, &config);
+        drop(config);
         self.open_resumed(pj, slot_context, resumed_payload)
     }
 
