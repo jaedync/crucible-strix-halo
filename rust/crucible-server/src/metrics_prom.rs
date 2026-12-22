@@ -71,7 +71,13 @@ pub struct CounterSnapshot {
 }
 
 fn saturating_add(slot: &AtomicU64, n: u64) {
-    let _ = slot.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| Some(cur.saturating_add(n)));
+    let mut cur = slot.load(Ordering::Relaxed);
+    loop {
+        match slot.compare_exchange_weak(cur, cur.saturating_add(n), Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return,
+            Err(actual) => cur = actual,
+        }
+    }
 }
 
 fn add_u64(slot: &AtomicU64, value: Option<&Value>) {
