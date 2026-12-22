@@ -151,12 +151,14 @@ __global__ void ExpandTile(LowPrefill<Bits> source, uint16_t* dst, int k) {
 // 512 rows. Issue the next global reads before WMMA on the current LDS
 // stage. The final, unused prefetch falls outside each buffer descriptor.
 // Split writes a stacked attention projection to separate Q, K and V rows.
-template <int Rows, bool Round, bool Compact=false, bool Partial=false, bool Split=false, class Output>
+template <int Rows, bool Round, bool Compact=false, bool Partial=false, bool Split=false,
+          class Output, class Transform=std::nullptr_t>
 __global__ void __launch_bounds__(Rows)
     TileProduct(const uint16_t* __restrict__ x, const uint16_t* __restrict__ w, Output* __restrict__ y, int n,
                 int k, const uint16_t* activation = nullptr, int rows = 0, float* key = nullptr,
-                float* value = nullptr) {
+                float* value = nullptr, Transform transform = nullptr) {
   using namespace linear;
+  constexpr bool trunk = !std::is_same_v<Transform, std::nullptr_t>;
   static_assert(Rows == 128 || Rows == 256);
   constexpr int group = 512 / Rows;
   __shared__ U32x4 a[Rows / 128][4][128], b[4][128];
@@ -197,11 +199,16 @@ __global__ void __launch_bounds__(Rows)
         const auto aa = Join(a[r0 / 128], r0 % 128 + 16 * i + (lane & 15), p);
 #pragma unroll
         for (int h = 0; h < 4; ++h)
-          acc[i][h] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(aa, bb[h], acc[i][h]);
+          if constexpr (trunk)
+            acc[i][h] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(
+                __builtin_bit_cast(Half16, aa), __builtin_bit_cast(Half16, bb[h]), acc[i][h]);
+          else acc[i][h] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(aa, bb[h], acc[i][h]);
       }
     }
   }
-  if constexpr (Compact) {
+  if constexpr (trunk) {
+    transform(acc, reinterpret_cast<float*>(a), y, key, value, ry * Rows + r0, cx * 128, rows);
+  } else if constexpr (Compact) {
     static_assert(Round && std::is_same_v<Output, uint16_t>);
 #pragma unroll
     for (int i = 0; i < 32; ++i) {

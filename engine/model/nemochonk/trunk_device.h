@@ -2,6 +2,7 @@
 #pragma once
 #include "trunk_pack.h"
 #include "kernels/decode.h"
+#include "trunk_panel.h"
 #include "../../exl3/lin_fused.h"
 #include <array>
 #include <list>
@@ -223,6 +224,24 @@ struct GdpInput {
   void Decode(const float* input, float* dst, int rows, hipStream_t stream) const {
     if (rows == R) return Launch<R>(input, dst, stream);
     if constexpr (R < 8) Decode<R + 1>(input, dst, rows, stream);
+  }
+
+  // The four matrices have independent input scales. Keep the common
+  // row stride so the scan can read their outputs without a copy.
+  template<class Input>
+  void Panels(const Input* x, float* dst, int rows, bool compact, uint16_t* packed, uint16_t* tile) const {
+    namespace g = kernels::g64;
+    const g::TrunkScales<4> scales{{q->suh, k->suh, v->suh, gate->suh}};
+    const dim3 grid(kWidth / 128, g::PanelRows(rows) / 16);
+    g::PackTrunk<false><<<grid, 256>>>(x, scales, reinterpret_cast<U32x4*>(packed), kWidth, rows, nullptr);
+    HIP_OK(hipGetLastError());
+    for (auto [job, first] : {std::pair{q, 0}, {k, kGdpKey}, {v, kGdpValue}, {gate, kGdpGate}}) {
+      if (compact) {
+        auto* y = reinterpret_cast<uint16_t*>(dst) + first;
+        HIP_OK(g::MultiplyTrunk(*job, y, rows, packed, tile, kGdpStride));
+      } else HIP_OK(g::MultiplyTrunk(*job, dst + first, rows, packed, tile, kGdpStride));
+      packed += g::PanelRows(rows) * kWidth;
+    }
   }
 
   void ProjectInto(const float* input, float* dst, int rows, bool decode = false,
