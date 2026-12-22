@@ -773,7 +773,9 @@ Without a grammar, the server also reads these call forms, which other models an
 - For Qwen 4: up to 128 calls in the Anthropic form (see below) that end the turn. `</function_calls>` can follow them.
   Each must start a line outside a Markdown code block, and must be a valid call with the exact name of an advertised
   function that is not strict. If one is not, all of them stay text. They also stay text after another `<invoke` that is
-  text, or after a call in the form of the template.
+  text, or after a call in the form of the template. A code block that a value opens and does not close also holds the
+  next `<invoke>`. When an `<invoke>` block is text, so is each call form in its values, and also in a value without its
+  end tag. A call in the form of the template after the block stands.
 
 A parameter value without its end tag must not take the end tag of the next call. A value that contains the start of
 another call up to its first parameter (for example `<function=read><parameter=path>`), a line that starts with the tag

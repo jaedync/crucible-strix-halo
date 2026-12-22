@@ -1,13 +1,17 @@
 //! The <invoke> form in the output of Qwen 4, which has another form in its template. The model can also quote the form,
 //! so its conditions are those of a spelled DSML block: see invokes_at_end.
 use super::super::super::fences::Lines;
-use super::super::super::frame::{block_end, Scan, INVOKE_END, INVOKE_START};
+use super::super::super::frame::{
+    block_end, growing, match_at, Scan, INVOKE_END, INVOKE_START, OPEN_TAG, PARAMETER_TAG,
+};
 use super::super::super::schema::WorkBudget;
 use super::super::super::ToolResult;
 use super::super::{parse_function, Flavor, ToolOutput, INVOKE};
 use super::{blank, code_of, space_end, End, Step, MAX_CALLS};
 use crate::pystr;
 use crate::value::Value;
+use regex::Regex;
+use std::sync::LazyLock;
 
 /// The end tag of the wrapper that the form can have.
 const WRAPPER_END: &str = "</function_calls>";
@@ -23,45 +27,110 @@ fn ends_turn(tail: &str, end: End) -> Option<bool> {
     }
 }
 
+/// A tag that opens or closes a value in a value. open: an <invoke> tag. value: a parameter tag of either form.
+static VALUE_TAG: LazyLock<Regex> = LazyLock::new(|| {
+    let name = r#"\s+name="[^"<>\r\n]+"\s*"#;
+    Regex::new(&format!(r"(?P<open><invoke{name}>)|(?P<value><parameter(?:{name}|=[^<>]+)>)|</parameter>"))
+        .expect("a valid pattern")
+});
+
+/// The end of the <invoke> text at text[at..] that is no call: None while a value in it is open. A value can hold
+/// blocks and parameters, so their tags count in pairs. A tag with other text after it is a mention. Text that leaves
+/// the form ends the outer block after its last value.
+fn example_end(text: &str, at: usize) -> Option<usize> {
+    enum In {
+        Block,
+        Value,
+    }
+    let Some((mut index, _)) = match_at(&OPEN_TAG, text, at) else {
+        return (!growing(&text[at..], "invoke")).then_some(at + INVOKE_START.len());
+    };
+    let mut inside = vec![In::Block];
+    while let Some(place) = inside.last() {
+        if matches!(place, In::Value) {
+            let tag = VALUE_TAG.captures(&text[index..])?;
+            index += tag.get(0).expect("the match").end();
+            if tag.name("open").is_some() {
+                inside.push(In::Block);
+            } else if tag.name("value").is_some() {
+                inside.push(In::Value);
+            } else {
+                inside.pop();
+            }
+            continue;
+        }
+        let next = space_end(text, index);
+        let rest = &text[next..];
+        if let Some((value, _)) = match_at(&PARAMETER_TAG, text, next) {
+            index = value;
+            inside.push(In::Value);
+        } else if rest.starts_with(INVOKE_END) {
+            index = next + INVOKE_END.len();
+            inside.pop();
+        } else if INVOKE_END.starts_with(rest) || growing(rest, "parameter") {
+            return None;
+        } else {
+            inside.pop();
+        }
+    }
+    Some(index)
+}
+
 impl ToolOutput {
-    /// Qwen 4 reads the form only in place of its own calls, and never where a grammar set the form.
-    pub(in super::super) fn reads_invokes_at_end(&self) -> bool {
-        self.flavor == Flavor::Qwen4
-            && self.is_lenient()
-            && !self.lenient.exact
-            && !self.lenient.quoted
-            && self.lenient.calls.is_empty()
-            && !self.refuses_calls()
+    /// Without a grammar, Qwen 4 can write or quote the form.
+    pub(in super::super) fn knows_invokes(&self) -> bool {
+        self.flavor == Flavor::Qwen4 && self.is_lenient() && !self.lenient.exact
+    }
+
+    /// The form can be a call only in place of the calls of the template, and only if no <invoke> before it is text.
+    fn permits_invokes(&self) -> bool {
+        !self.lenient.quoted && self.lenient.calls.is_empty() && !self.refuses_calls()
+    }
+
+    /// The <invoke> text at text[at..]: calls, or an example that stays text with all that its values hold.
+    /// lines: the code blocks of the text before.
+    pub(super) fn invokes_at_end(&self, lines: Lines, text: &str, at: usize, end: End) -> ToolResult<Step> {
+        if self.permits_invokes() {
+            if let Some(step) = self.invoke_calls(lines, text, at, end)? {
+                return Ok(step);
+            }
+        }
+        let stop = match block_end(text, at, &self.definitions, &mut WorkBudget::new(), false)? {
+            Scan::At(close) => example_end(text, at).map(|stop| stop.max(close + INVOKE_END.len())),
+            Scan::Open => None,
+            Scan::Off | Scan::Broken => example_end(text, at),
+        };
+        Ok(match stop {
+            Some(stop) => Step::Prose(stop - at),
+            None if end == End::Unknown => Step::Wait,
+            None => Step::Prose(text.len() - at),
+        })
     }
 
     /// The blocks at text[at..] are calls only if each starts a line outside a Markdown code block, they end the turn,
-    /// and they are valid calls of advertised functions that are not strict. If not, the first tag is text, and the
-    /// caller ends the form for the turn: a later block can be in a value or an example that this tag opened.
-    /// lines: the code blocks of the text before.
-    pub(super) fn invokes_at_end(&self, mut lines: Lines, text: &str, at: usize, end: End) -> ToolResult<Step> {
-        const TEXT: Step = Step::Prose(INVOKE_START.len());
+    /// and they are valid calls of advertised functions that are not strict. None: they are text.
+    fn invoke_calls(&self, mut lines: Lines, text: &str, at: usize, end: End) -> ToolResult<Option<Step>> {
         let (mut calls, mut index, mut stop) = (Vec::new(), at, at);
         while text[index..].starts_with(INVOKE_START) {
             if !lines.free() || calls.len() == MAX_CALLS {
-                return Ok(TEXT);
+                return Ok(None);
             }
             stop = match block_end(text, index, &self.definitions, &mut WorkBudget::new(), end != End::Unknown)? {
                 Scan::At(close) => close + INVOKE_END.len(),
-                Scan::Open => return Ok(Step::Wait),
-                Scan::Off | Scan::Broken => return Ok(TEXT),
+                Scan::Open => return Ok(Some(Step::Wait)),
+                Scan::Off | Scan::Broken => return Ok(None),
             };
-            let Some(call) = self.advertised_invoke(&text[index..stop])? else { return Ok(TEXT) };
+            let Some(call) = self.advertised_invoke(&text[index..stop])? else { return Ok(None) };
             calls.push(call);
-            index = space_end(text, stop);
-            // The end tag is text in its line, so the next block needs a new line.
-            lines = Lines::default();
-            lines.push(INVOKE_END);
-            lines.push(&text[stop..index]);
+            // A value can open a code block that holds the next <invoke>.
+            let next = space_end(text, stop);
+            lines.push(&text[index..next]);
+            index = next;
         }
         Ok(match ends_turn(&text[stop..], end) {
-            None => Step::Wait,
-            Some(true) => Step::Calls { calls, soft: Vec::new(), end: stop },
-            Some(false) => TEXT,
+            None => Some(Step::Wait),
+            Some(true) => Some(Step::Calls { calls, soft: Vec::new(), end: stop }),
+            Some(false) => None,
         })
     }
 

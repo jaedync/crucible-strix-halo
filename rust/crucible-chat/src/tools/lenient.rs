@@ -395,7 +395,7 @@ impl ToolOutput {
                 let mut lines = self.lenient.lines;
                 lines.push(&text[at..marker]);
                 let step = self.invokes_at_end(lines, &text, marker, end)?;
-                self.lenient.quoted = matches!(step, Step::Prose(_));
+                self.lenient.quoted |= matches!(step, Step::Prose(_));
                 step
             } else {
                 self.read(&text, marker, end)?

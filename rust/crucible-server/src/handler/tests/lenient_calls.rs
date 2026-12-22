@@ -132,6 +132,10 @@ fn reasoning_calls_keep_the_form_of_the_grammar() {
 
 /// The items of a reply in their order: text, or the arguments of a call; with the status in the Responses API.
 fn items(path: &str, stream: bool, pieces: &[&str], limit: usize) -> Vec<(String, String)> {
+    items_of("structured", path, stream, pieces, limit)
+}
+
+fn items_of(family: &'static str, path: &str, stream: bool, pieces: &[&str], limit: usize) -> Vec<(String, String)> {
     let body = if path == MESSAGES {
         format!(
             r#"{{"model":"crucible","max_tokens":{limit},"thinking":{{"type":"adaptive"}},"messages":[{{"role":"user","content":"Read"}}],"stream":{stream},"tools":[{{"name":"read","input_schema":{{"type":"object"}}}}]}}"#
@@ -141,7 +145,7 @@ fn items(path: &str, stream: bool, pieces: &[&str], limit: usize) -> Vec<(String
             r#"{{"input":"Read","reasoning":{{"effort":"high"}},"max_output_tokens":{limit},"stream":{stream},"tools":[{{"type":"function","name":"read","strict":false,"parameters":{{"type":"object"}}}}]}}"#
         )
     };
-    let trace = run(path, &json(&body), true, pieces, "structured", 0);
+    let trace = run(path, &json(&body), true, pieces, family, 0);
     assert_eq!(trace.status, [200], "{:?}", trace.writes);
     let text = |v: &Value, key: &str| v.get(key).and_then(Value::as_str).unwrap_or("").to_string();
     if path != MESSAGES {
@@ -238,6 +242,28 @@ fn a_qwen4_invoke_block_is_a_call_in_each_api() {
                 let trace = run(path, &body, true, pieces, "qwen4", 0);
                 assert_eq!(trace.status, [200], "{:?}", trace.writes);
                 assert_eq!(trace.writes.concat().contains(mark), count == 1, "{path} stream={stream}");
+            }
+        }
+    }
+}
+
+/// The values of an <invoke> example hold calls of the template and a code block. Each API keeps all of it as text.
+#[test]
+fn a_qwen4_invoke_example_keeps_the_calls_in_its_values_as_text() {
+    let quoted = r#"<tool_call>{"name":"read","arguments":{"path":"a.py"}}</tool_call>"#;
+    let block = |name: &str, value: &str| format!("<invoke name=\"{name}\">\n<parameter name=\"path\">{value}</parameter>\n</invoke>");
+    for example in [
+        block("other", quoted),
+        block("other", "<tool_call>{bad}</tool_call>"),
+        format!("{}\nis the form.", block("read", quoted)),
+        format!("{}\n{}", block("read", "Example:\n~~~xml\n"), block("read", "a.py")),
+    ] {
+        let pieces: Vec<&str> = ["</think>"].into_iter().chain(example.split_inclusive(['>', '\n'])).collect();
+        for stream in [false, true] {
+            assert_eq!(chat(stream, &pieces, ""), turn(&example, &[], "stop", false), "{example}");
+            for path in [RESPONSES_PATH, MESSAGES] {
+                let got = items_of("qwen4", path, stream, &pieces, 1000);
+                assert_eq!(got.iter().map(|(text, _)| text.as_str()).collect::<Vec<_>>(), [example.as_str()], "{path}");
             }
         }
     }

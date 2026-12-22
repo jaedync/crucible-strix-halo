@@ -346,7 +346,7 @@ impl ToolOutput {
     fn held(&self, text: &str) -> usize {
         match self.flavor {
             Flavor::Checkpoint => held_suffix(text, &[START, INVOKE_START]),
-            Flavor::Qwen4 if self.reads_invokes_at_end() => held_suffix(text, &[START, INVOKE_START]),
+            Flavor::Qwen4 if self.knows_invokes() => held_suffix(text, &[START, INVOKE_START]),
             Flavor::Qwen4 | Flavor::Glm5Next => held_suffix(text, &[START]),
             Flavor::Hy4 => super::hy4::held(text),
             Flavor::DeepseekV41 => crate::deepseekv41::hold_block_open(text),
@@ -356,7 +356,7 @@ impl ToolOutput {
     fn first_call(&self, text: &str, start: usize) -> Option<usize> {
         match self.flavor {
             Flavor::Checkpoint => first_start(text, start),
-            Flavor::Qwen4 if self.reads_invokes_at_end() => first_start(text, start),
+            Flavor::Qwen4 if self.knows_invokes() => first_start(text, start),
             Flavor::Qwen4 | Flavor::Glm5Next => text[start..].find(START).map(|i| start + i),
             Flavor::Hy4 => text[start..].find(super::hy4::CALLS).map(|i| start + i),
             Flavor::DeepseekV41 => crate::deepseekv41::dsml::block_tag(text, start, text.len(), false).map(|s| s.start),
