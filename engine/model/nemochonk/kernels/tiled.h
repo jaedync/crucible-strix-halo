@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 #include "prefill.h"
+#include "w2_layout.h"
 #include <type_traits>
 
 namespace crucible::nemochonk::kernels {
@@ -151,11 +152,74 @@ __device__ __forceinline__ void PackedSync() {
 
 // A 64-element strip has eight planes of eight BF16 values. Rotate the
 // row in each plane so adjacent vector stores do not hit one LDS bank.
+// The weights arrive in blocks of eight rows. Rotate the rows of each block
+// by its number, because one store writes the same row of every block.
 struct W2Stage {
   U32x4 a[8][128], b[8][64];
+  __device__ __forceinline__ static int Slot(int row) { return row^(row>>3&7); }
 };
 
-template<int M,bool Packed>
+// A strip of the column-major W2: 64 stored rows by 64 inputs. Two lanes share
+// one 8x8 block of nibbles. Each lane reads four inputs, then swaps half of the
+// block with its neighbor and keeps four rows of eight inputs.
+// Four neighbor workgroups read the same lines, so these loads use the cache.
+struct W2Block {
+  __amdgpu_buffer_rsrc_t weight;
+  const uint32_t* codes;
+  int line,row;  // The first of the 64 stored rows.
+  uint32_t raw[4],code;
+
+  __device__ __forceinline__ void Read(int j) {
+    const int t=threadIdx.x, group=t/2%8, plane=t/16, half=t&1;
+#pragma unroll
+    for (int i=0;i<4;++i)
+      raw[i]=__builtin_amdgcn_raw_buffer_load_b32(weight,
+          (plane*8+half*4)*w2::kLineBytes+row%w2::kLineRows/2+group*4,w2::Offset(line,j+i),kCacheDefault);
+    code=codes[w2::ScaleWord(row+group*8,(j+plane*8)/32)];
+  }
+
+  template<class Store> __device__ __forceinline__ void Expand(int j,Store store) const {
+    const int t=threadIdx.x, group=t/2%8, plane=t/16, half=t&1;
+    constexpr uint32_t low=0x0f0f0f0fu;
+    const uint32_t a0=(raw[0]&low)|((raw[1]&low)<<4), a1=((raw[0]>>4)&low)|(raw[1]&~low);
+    const uint32_t b0=(raw[2]&low)|((raw[3]&low)<<4), b1=((raw[2]>>4)&low)|(raw[3]&~low);
+    // Each result holds four nibbles of two rows, two rows apart.
+    const uint32_t even[2]={__builtin_amdgcn_perm(b0,a0,0x05010400u),__builtin_amdgcn_perm(b0,a0,0x07030602u)};
+    const uint32_t odd[2]={__builtin_amdgcn_perm(b1,a1,0x05010400u),__builtin_amdgcn_perm(b1,a1,0x07030602u)};
+    // The even lane holds inputs 0 to 3 and the odd lane inputs 4 to 7.
+    const uint32_t front=half ? 0x01000504u : 0x05040100u, back=half ? 0x03020706u : 0x07060302u;
+    auto swap=[&](const uint32_t (&own)[2],uint32_t (&rows)[2]) {
+      const uint32_t mine=half ? own[1] : own[0];
+      const uint32_t peer=__builtin_amdgcn_mov_dpp(int(half ? own[0] : own[1]),0x160|1,15,15,true);
+      rows[0]=__builtin_amdgcn_perm(peer,mine,front);
+      rows[1]=__builtin_amdgcn_perm(peer,mine,back);
+    };
+    uint32_t e[2],o[2];
+    swap(even,e);
+    swap(odd,o);
+    const uint32_t words[4]={e[0],o[0],e[1],o[1]};
+    const unsigned quad=(j+plane*8)/256%2*2+half;
+    auto expand=[&](auto table) {
+#pragma unroll
+      for (int i=0;i<4;++i) {
+        unsigned v[4];
+        table(i).Unpack(words[i],v);
+        store(plane,group*8+half*4+i,__builtin_bit_cast(U32x4,v));
+      }
+    };
+    // Four rows need four tables. The palette holds only normal exponents.
+    const bool escape=code>=expert_scales::kEscape;
+    const uint32_t palette=expert_scales::ExpandQuad(code,quad,expert_scales::kBase);
+    if (!__ballot(escape))
+      expand([&](unsigned i) { return format::BfTable(format::BfTable::Normal{__builtin_amdgcn_perm(palette,palette,i*0x01010101u)}); });
+    else {
+      const uint32_t scale=escape ? codes[(code&65535u)+quad] : palette;
+      expand([&](unsigned i) { return format::BfTable((scale>>(8*i))&255u); });
+    }
+  }
+};
+
+template<int M>
 __device__ __forceinline__ void PackedBody(ExpertTable table,Tile tile,const int* perm,const uint16_t* x,
                                            float* y,int slots,W2Stage& stage) {
   constexpr int aLoads=M/16;
@@ -165,18 +229,13 @@ __device__ __forceinline__ void PackedBody(ExpertTable table,Tile tile,const int
   const int r0=M<=64 ? 0 : t/64*groups*16;
   const int c0=M<=64 ? (t/32)*16+lane%16 : ((t/32)&1)*32+lane%16;
   const int index=2*kExperts+tile.expert;
-  const auto* weight=table[index];
-  const auto* scale=table[index+kExperts];
-  const int base=(first+t/2)*4096+(t&1)*32;
-  const auto* codes=reinterpret_cast<const uint32_t*>(scale);
+  W2Block block{StreamRsrc(reinterpret_cast<const uint32_t*>(table[index]),w2::kBytes),reinterpret_cast<const uint32_t*>(table[index+kExperts]),first/w2::kLineRows,first,{},0};
   Float8 acc[groups][outputs]={};
-  U32x4 raw,input[aLoads];
-  uint32_t code;
+  U32x4 input[aLoads];
   // Prefetch the code word with the weights and inputs. Wait until the
   // next iteration to test its escape tag, after WMMA on the current strip.
   auto read=[&](int j) {
-    __builtin_memcpy(&raw,weight+W2Offset((base+j)/2),sizeof(raw));
-    code=Packed ? codes[(base+j)/512] : scale[(base+j)/32];
+    block.Read(j);
 #pragma unroll
     for (int l=0;l<aLoads;++l) {
       const int r=16*l+t/8;
@@ -188,16 +247,10 @@ __device__ __forceinline__ void PackedBody(ExpertTable table,Tile tile,const int
   read(0);
 #pragma unroll 1
   for (int j=0;j<4096;j+=64) {
-    const format::BfTable lut(Packed ? expert_scales::FromWord<true>(codes,code,(base+j)/32) : code);
     if (j) PackedSync();
 #pragma unroll
     for (int l=0;l<aLoads;++l) stage.a[t%8][(16*l+t/8)^(t%8)]=input[l];
-#pragma unroll
-    for (int p=0;p<4;++p) {
-      unsigned v[4];
-      lut.Unpack(raw[p],v);
-      stage.b[(t&1)*4+p][(t/2)^((t&1)*4)]=__builtin_bit_cast(U32x4,v);
-    }
+    block.Expand(j,[&](int plane,int row,U32x4 v) { stage.b[plane][W2Stage::Slot(row)]=v; });
     if (j+64<4096) read(j+64);
     PackedSync();
 #pragma unroll
@@ -205,7 +258,7 @@ __device__ __forceinline__ void PackedBody(ExpertTable table,Tile tile,const int
       Short16 rhs[outputs];
 #pragma unroll
       for (int h=0;h<outputs;++h) {
-        const int col=(c0+16*h)^(p&4);
+        const int col=W2Stage::Slot(c0+16*h);
         const U32x4 b[2]={stage.b[p][col],stage.b[p+1][col]};
         rhs[h]=__builtin_bit_cast(Short16,b);
       }
@@ -226,11 +279,10 @@ __device__ __forceinline__ void PackedBody(ExpertTable table,Tile tile,const int
     if (row>=tile.span) continue;
     const int out=perm[tile.first+row];
 #pragma unroll
-    for (int h=0;h<outputs;++h) y[out*768+first+c0+16*h]=acc[i/8][h][i%8];
+    for (int h=0;h<outputs;++h) y[out*768+w2::Row(first+c0+16*h)]=acc[i/8][h][i%8];
   }
 }
 
-template<bool Packed=false>
 static __global__ void __launch_bounds__(128) PackedW2(
     ExpertTable table,const Tile* tiles,const int* perm,
     const uint16_t* x,float* y,int slots) {
@@ -241,7 +293,7 @@ static __global__ void __launch_bounds__(128) PackedW2(
     return;
   }
   __shared__ W2Stage stage;
-  auto call=[&]<int M>() {PackedBody<M,Packed>(table,tile,perm,x,y,slots,stage);};
+  auto call=[&]<int M>() {PackedBody<M>(table,tile,perm,x,y,slots,stage);};
   if (tile.span<=16) call.template operator()<16>();
   else if (tile.span<=32) call.template operator()<32>();
   else if (tile.span<=48) call.template operator()<48>();

@@ -4,6 +4,7 @@
 #include "ops.h"
 #include "kernels/dsa.h"
 #include "kernels/batch_decode.h"
+#include "kernels/sparse_decode.h"
 #include "../../layers/numerics.h"
 #include "../../layers/keyed_noise.h"
 
@@ -272,7 +273,7 @@ inline void PanelExperts(Scratch* a,k::ExpertTable table,const int* ids,float* d
   HIP_OK(hipGetLastError());
   k::linear::PackedW1<true><<<dim3(kInner/128,bound),128>>>(table,a->tiles,grouped_x,packed,a->activation,slots);
   HIP_OK(hipGetLastError());
-  k::linear::PackedW2<true><<<dim3(kLatent/64,bound),128>>>(table,a->tiles,a->perm,packed,out,slots);
+  k::linear::PackedW2<<<dim3(kLatent/64,bound),128>>>(table,a->tiles,a->perm,packed,out,slots);
   HIP_OK(hipGetLastError());
 }
 
@@ -291,9 +292,12 @@ inline void DynamicDecode(k::ExpertTable table,const int* ids,float* down,float*
   DynamicW1<Cols,Packed><<<dim3(kInner/tile,slots),l::kNemoThreads>>>(table,ids,down,mid,top_k);
   HIP_OK(hipGetLastError());
   HIP_OK(k::PrepareInput(mid,mid,slots*kInner,true,nullptr));
-  l::ExpertKernel<l::kCold,kInner,kLatent,true,false,true,Cols,Packed>
-      <<<dim3(kLatent/tile,slots),l::kNemoThreads>>>(table,ids,mid,out,false);
-  HIP_OK(hipGetLastError());
+  if constexpr (Packed) HIP_OK(k::sparse::Decode(table,ids,slots,mid,out,nullptr));
+  else {
+    l::ExpertKernel<l::kCold,kInner,kLatent,true,false,true,Cols>
+        <<<dim3(kLatent/tile,slots),l::kNemoThreads>>>(table,ids,mid,out,false);
+    HIP_OK(hipGetLastError());
+  }
 }
 
 inline void Experts(Scratch* a, k::ExpertTable table, const int* ids, float* down, float* mid,
@@ -306,14 +310,24 @@ inline void Experts(Scratch* a, k::ExpertTable table, const int* ids, float* dow
     auto project=exact ? k::ExpertDecodeGrouped<true> : k::ExpertDecodeGrouped<true,2,true>;
     HIP_OK(project(table,a->tiles,a->perm,slots,down,mid,false,true,nullptr));
     HIP_OK(k::PrepareInput(mid,mid,slots*kInner,true,nullptr));
-    HIP_OK(project(table,a->tiles,a->perm,slots,mid,out,true,false,nullptr));
+    if (!exact) HIP_OK(k::sparse::DecodeGrouped(table,a->tiles,a->perm,slots,mid,out,nullptr));
+    else HIP_OK(project(table,a->tiles,a->perm,slots,mid,out,true,false,nullptr));
     return;
   }
   if (grouped) return PanelExperts(a,table,ids,down,mid,out,slots,kTop);
   auto project=exact ? k::ExpertDecode<true> : k::ExpertDecode<true,2,true>;
   HIP_OK(project(table,ids,m,down,mid,false,true,nullptr));
   HIP_OK(k::PrepareInput(mid,mid,slots*kInner,true,nullptr));
-  HIP_OK(project(table,ids,m,mid,out,true,false,nullptr));
+  if (exact) {
+    HIP_OK(project(table,ids,m,mid,out,true,false,nullptr));
+    return;
+  }
+  if (m==1) {
+    HIP_OK(k::sparse::Decode(table,ids,slots,mid,out,nullptr));
+    return;
+  }
+  HIP_OK(k::GroupRoutes<true>(ids,slots,a->tiles,a->perm,a->ordinal,nullptr));
+  HIP_OK(k::sparse::DecodeGrouped(table,a->tiles,a->perm,slots,mid,out,nullptr));
 }
 
 inline void ProjectLossless(Scratch* a, Lossless view, const float* x, float* y, int m, int n, int width=kWidth) {

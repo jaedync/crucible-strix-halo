@@ -55,6 +55,10 @@ int main() {
       }
     }
   }
+  for (uint32_t e=2;e<=253;++e) {
+    const fmt::BfTable table(e), normal(fmt::BfTable::Normal{e*0x01010101u});
+    assert(table.lo0==normal.lo0 && table.lo1==normal.lo1 && table.hi0==normal.hi0 && table.hi1==normal.hi1);
+  }
   assert(std::isnan(fmt::Scale(255)));
   std::array<uint8_t,16> block{};
   for (int e=0;e<=255;++e) for (int b=0;b<256;++b) {

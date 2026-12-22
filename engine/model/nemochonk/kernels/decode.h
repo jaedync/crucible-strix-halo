@@ -88,7 +88,7 @@ static __global__ void PrepareKernel(uint16_t* w, const float* scales, unsigned 
 
 // A W2 row has 16 strips of 128 bytes. Transpose strips within 16 rows,
 // not the BF16 products or the accumulation order. Scales stay row-major.
-__device__ __forceinline__ unsigned W2Offset(unsigned i) {
+__host__ __device__ __forceinline__ unsigned W2Offset(unsigned i) {
   return (i & ~0x7f80u) | ((i & 0x780u)<<4) | ((i & 0x7800u)>>4);
 }
 
@@ -413,17 +413,21 @@ inline hipError_t DenseDecode(const uint16_t* w, const float* x, float* y, int r
 
 // ids[rows,10] selects a W1 or W2 table. W1 reads x[rows,768], W2 reads
 // x[rows,10,4096]. Both outputs keep the routing order y[rows,10,N].
+// Packed W2 has the column-major layout of sparse_decode.h, not this one.
 template<bool StripedW2=false,int Cols=1,bool Packed=false>
 inline hipError_t ExpertDecode(ExpertTable table, const int* ids, int rows, const float* x,
                                float* y, bool down, bool activate, hipStream_t stream) {
   using namespace linear;
-  if (!table || !ids || !x || !y || rows<1 || rows>4096 || (down && activate)) return hipErrorInvalidValue;
+  if (!table || !ids || !x || !y || rows<1 || rows>4096 || (down && (activate || Packed))) return hipErrorInvalidValue;
   const dim3 grid((down ? 768 : 4096)/(kWaves*Cols),rows*linear::kTop);
   // Only the 2048-byte W2 rows benefit from channel rotation.
-  if (rows>=2 && rows<=4) {
-    if (down) ExpertKernel<kCold,4096,768,true,true,StripedW2,Cols,Packed><<<grid,kNemoThreads,0,stream>>>(table,ids,x,y,false);
-    else ExpertKernel<kCold,768,4096,false,true,false,Cols,Packed><<<grid,kNemoThreads,0,stream>>>(table,ids,x,y,activate);
-  } else if (down) ExpertKernel<kCold,4096,768,true,false,StripedW2,Cols,Packed><<<grid,kNemoThreads,0,stream>>>(table,ids,x,y,false);
+  const bool merge=rows>=2 && rows<=4;
+  if (down) {
+    if constexpr (!Packed) {
+      if (merge) ExpertKernel<kCold,4096,768,true,true,StripedW2,Cols><<<grid,kNemoThreads,0,stream>>>(table,ids,x,y,false);
+      else ExpertKernel<kCold,4096,768,true,false,StripedW2,Cols><<<grid,kNemoThreads,0,stream>>>(table,ids,x,y,false);
+    }
+  } else if (merge) ExpertKernel<kCold,768,4096,false,true,false,Cols,Packed><<<grid,kNemoThreads,0,stream>>>(table,ids,x,y,activate);
   else ExpertKernel<kCold,768,4096,false,false,false,Cols,Packed><<<grid,kNemoThreads,0,stream>>>(table,ids,x,y,activate);
   return hipGetLastError();
 }

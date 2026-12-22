@@ -13,6 +13,7 @@
 #include "kernels/gdp.h"
 #include "kernels/huffman_device.h"
 #include "kernels/g64.h"
+#include "kernels/sparse_decode.h"
 #include "trunk_device.h"
 #endif
 
@@ -250,7 +251,7 @@ class Weights {
       if (CompactScales(key)) {
         Require(offset==0,"partial expert scale matrix");
         const std::span<const uint8_t> raw(src,size);
-        const auto words=key.ends_with(".w2.weight_scale") ? kernels::expert_scales::Pack<true>(raw)
+        const auto words=key.ends_with(".w2.weight_scale") ? kernels::expert_scales::Pack<true>(kernels::w2::OrderScales(raw))
                                                           : kernels::expert_scales::Pack<false>(raw);
         StoreScales(key,words);
         return;
@@ -272,9 +273,11 @@ class Weights {
     MakeTables();
 #ifdef __HIPCC__
     draft.Finish();
-    kernels::linear::StripeW2<><<<dim3(kLatent/16,kExperts,kMoe+1),256>>>(
-        reinterpret_cast<uint8_t* const*>(tables_.Data()));
-    HIP_OK(hipGetLastError());
+    if (exact_) {
+      kernels::linear::StripeW2<><<<dim3(kLatent/16,kExperts,kMoe+1),256>>>(
+          reinterpret_cast<uint8_t* const*>(tables_.Data()));
+      HIP_OK(hipGetLastError());
+    } else ReorderW2();
     StackFilters();
 #endif
   }
@@ -450,6 +453,19 @@ class Weights {
       }
     }
   }
+  // Decode skips zero inputs, which needs W2 by columns. Reorder it in place.
+  // The scratch copy holds a few experts and is free again after the load.
+  void ReorderW2() {
+    constexpr int batch=32;
+    static_assert(kExperts%batch==0);
+    Buffer work(size_t(batch)*kernels::w2::kBytes);
+    auto* planes=reinterpret_cast<uint8_t* const*>(tables_.Data());
+    for (int group=0;group<=kMoe;++group)
+      for (int i=0;i<kExperts;i+=batch)
+        HIP_OK(kernels::sparse::Reorder(planes,(group*4+2)*kExperts+i,batch,work.Data(),nullptr));
+    HIP_OK(hipDeviceSynchronize());
+  }
+
   // The number of escape words depends on the matrix. Grow the scale
   // storage in slabs instead of scanning the checkpoint twice or making
   // one device allocation per expert. No matrix crosses a slab boundary.

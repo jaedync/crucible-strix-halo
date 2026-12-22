@@ -58,6 +58,29 @@ struct BfTable {
     hi1=((e+1)>>1)*0x0101u+((e+2)>>1)*0x01010000u;
   }
 
+  // The same tables for an exponent from 2 to 253, given in all four bytes.
+  // The byte average builds both high tables, so a lane can hold one per row.
+  struct Normal { uint32_t e; };
+  NEMO_FORMAT explicit BfTable(Normal n) {
+    const uint32_t odd=(n.e<<7)&0x80808080u;
+    lo0=0x40008000u^(odd&0xffffff00u);
+    lo1=0x4000c080u^odd;
+    hi1=Average(n.e,0x01010101u,0x01010000u);
+    hi0=(hi1&0xffffff00u)-0x01010100u;
+  }
+
+  // Add one to a byte of the sum where the low bit of round is set.
+  NEMO_FORMAT static uint32_t Average(uint32_t a,uint32_t b,uint32_t round) {
+#ifdef __HIP_DEVICE_COMPILE__
+    return __builtin_amdgcn_lerp(a,b,round);
+#else
+    uint32_t result=0;
+    for (int j=0;j<32;j+=8)
+      result|=(((a>>j)&255)+((b>>j)&255)+((round>>j)&1))/2<<j;
+    return result;
+#endif
+  }
+
   NEMO_FORMAT static uint32_t Bytes(uint32_t a,uint32_t b,uint32_t selectors) {
 #ifdef __HIP_DEVICE_COMPILE__
     return __builtin_amdgcn_perm(b,a,selectors);
