@@ -131,6 +131,16 @@ def test_default_configuration_is_the_v1_configuration(tmp_path):
             cli.profile(options(tmp_path, seeds=seeds), "m")
 
 
+def test_confirmation_rejects_an_unknown_dev_setting(tmp_path):
+    dev = dict(cli.profile(options(tmp_path), "m"), later_option=1)
+    report = {"config": dev, "arms": {}, "winner": "k12"}
+    path = tmp_path / "dev.json"
+    path.write_bytes(data.encode(report))
+    (tmp_path / f"screen-{data.digest(report)}.json").write_bytes(data.encode(dev))
+    with pytest.raises(ValueError, match="original dev settings"):
+        cli.profile(options(tmp_path, split="heldout", confirm=path, k=None, alpha_norm=None), "m")
+
+
 def row(passed, tokens=10, outcome=None):
     outcome = outcome or ("passed" if passed else "wrong")
     return dict(passed=passed, completion_tokens=tokens, total_tokens=tokens + 1, wall_s=1, outcome=outcome)

@@ -254,7 +254,8 @@ def profile(args, manifest):
         if not decision.exists() or json.loads(decision.read_bytes()) != report["config"]:
             raise ValueError("Use an unmodified dev report from score with this cache")
         dev = report["config"]
-        if dev["split"] != "dev" or any(dev.get(k) != v for k, v in base.items()):
+        settings = {k: v for k, v in dev.items() if k not in ("split", "arms")}
+        if dev["split"] != "dev" or settings != base:
             raise ValueError("Confirmation must use the original dev settings")
         winner = choose(report["arms"], native)
         if not winner or winner != report["winner"] or set(report["arms"]) != set(dev["arms"]):

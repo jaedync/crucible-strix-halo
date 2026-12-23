@@ -57,12 +57,12 @@ def play(turns):
         instance = instances[name] = classes[name]()
         if hasattr(instance, '_load_scenario'):
             instance._load_scenario(copy.deepcopy(job['config'].get(name, {})), long_context=False)
-    for calls in turns:
+    for calls, offered in zip(turns, job['offered']):
         results = []
         for call in calls:
             owner = next((x for x in instances.values() if call['name'] in job['methods'].get(type(x).__name__, ())), None)
             try:
-                if owner is None:
+                if owner is None or call['name'] not in offered:
                     raise NameError("name '%s' is not defined" % call['name'])
                 value = getattr(owner, call['name'])(*call.get('args', []), **call['kwargs'])
                 if isinstance(value, dict):
@@ -80,7 +80,8 @@ def public(instance):
 
 def judge():
     # The state must match after each turn that has reference calls. The results of the reference calls must
-    # all occur in the model results so far, in any order.
+    # all occur in the model results so far, in any order. One result answers one reference call, so a turn
+    # that asks for the same result again needs it again.
     seen = []
     for expected, (got, mine), (want, ref) in zip(job['gold'], play(job['turns']), play(job['gold'])):
         seen += got
@@ -88,11 +89,10 @@ def judge():
             continue
         if not got or any(public(mine[k]) != public(ref[k]) for k in ref):
             return False
-        rest = list(seen)
         for item in want:
-            if item not in rest:
+            if item not in seen:
                 return False
-            rest.remove(item)
+            seen.remove(item)
     return len(job['turns']) == len(job['gold'])
 
 if job['mode'] == 'judge':
@@ -107,6 +107,15 @@ class SimulatorStopped(RuntimeError):
     """The model calls used up the simulator limits. This is a model outcome, not a harness fault."""
 
 
+def offers(task):
+    """Return the names of the functions that the model can call in each turn."""
+    names, result = {t["function"]["name"] for t in task["tools"]}, []
+    for turn in task["turns"]:
+        names = names | {t["function"]["name"] for t in turn.get("tools", [])}
+        result.append(sorted(names))
+    return result
+
+
 def simulate(task, mode, turns):
     job = {
         "mode": mode,
@@ -115,6 +124,7 @@ def simulate(task, mode, turns):
         "config": task["config"],
         "modules": task["modules"],
         "methods": task["methods"],
+        "offered": offers(task),
     }
     done, output = grade.sandbox(SIMULATOR, json.dumps(job), timeout=30, limits=LIMITS)
     if not done:
@@ -123,9 +133,11 @@ def simulate(task, mode, turns):
 
 
 def decode(call):
-    """Return the call for the simulator, or None when the arguments are not one JSON object."""
+    """Return the call for the simulator, or None when the arguments are not one strict JSON object."""
     try:
-        args = json.loads(call["function"]["arguments"] or "{}", object_pairs_hook=grade.unique)
+        args = json.loads(call["function"]["arguments"], object_pairs_hook=grade.unique)
+        # Python also reads NaN, 1e309 and lone surrogates. A receipt cannot store them.
+        json.dumps(args, allow_nan=False, ensure_ascii=False).encode()
     except (ValueError, RecursionError):
         return None
     if call["type"] != "function" or not isinstance(args, dict):
@@ -205,4 +217,7 @@ def episode(task, send):
 def verify(task, receipt):
     if receipt["finish_reason"] != "stop" or len(receipt["turns"]) != len(task["gold"]):
         return False
-    return simulate(task, "judge", receipt["turns"])
+    try:
+        return simulate(task, "judge", receipt["turns"])
+    except SimulatorStopped:
+        return False

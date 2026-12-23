@@ -8,7 +8,8 @@ from fractions import Fraction
 PRECISION = 80
 TOLERANCE = Decimal("1e-50")
 MAX_TEXT = 2000
-MAX_BITS = 200_000
+# The largest reference value has 44,438 bits. Much larger values make the decimal steps slow.
+MAX_BITS = 100_000
 MAX_DEPTH = 40
 PI = Decimal(
     "3.14159265358979323846264338327950288419716939937510"
@@ -21,6 +22,26 @@ DEGREES = re.compile(r"\^\s*(?:\{\s*\\circ\s*\}|\\circ(?![a-zA-Z]))")
 SEPARATOR = re.compile(r"(?<=[0-9])(?:\\,|\\;|\\:|\\ |~|\{,\}|,\\!|,\\,)(?=[0-9]{3}(?![0-9]))")
 GROUPED = re.compile(r"(?<![0-9.])[0-9]{1,3}(?:,[0-9]{3})+(?![0-9])")
 SIGNS = str.maketrans({"−": "-", "–": "-", "×": "*", "·": "*", "π": r"\pi "})
+BOX = re.compile(r"\\boxed\s*\{")
+BULLET = re.compile(r"\s*[-−+*•]\s+")
+# An operator or a digit beside a box makes the box only a part of the answer.
+BEFORE = re.compile(r"(?:[-−+/^]|\\(?:cdot|times|div|pm|mp)|^[^*]*[0-9)}]\s*\*)\s*$|[0-9]$")
+AFTER = re.compile(
+    r"\.?[0-9]|(?:\s|\\[,;:! ]|~)*"
+    r"(?:\^(?!\s*\{?\s*\\circ)|\\(?:cdot|times|div|pm|mp)(?![a-zA-Z])"
+    r"|[-−+*/]\s*(?:[0-9.({]|\\(?!text)|[a-zA-Z](?![a-zA-Z])))"
+)
+STYLE = re.compile(
+    r"\\(?:text|textbf|textrm|mathrm|mathbf|mathit|mathsf|boldsymbol|bm)\s*\{(.*)\}", re.DOTALL
+)
+UNIT = re.compile(
+    r"\\(?:text|textrm|mathrm)\s*\{([^{}0-9]*[a-zA-Z][^{}0-9]*)\}(?:\s*\^\s*(?:[0-9]|\{[0-9]\}))?$"
+)
+SPACES = re.compile(r"(?:\s|\\q?quad(?![a-zA-Z])|\\[,;:! ]|~|\.)+$")
+# These words change the value or add a second answer.
+NOT_UNITS = re.compile(
+    r"\b(?:or|and|to|not|hundred|thousand|million|billion|trillion|dozen)s?\b", re.IGNORECASE
+)
 
 
 class Unreadable(ValueError):
@@ -33,7 +54,11 @@ def decimal(value):
 
 def combine(a, b, exact, approximate):
     if isinstance(a, Fraction) and isinstance(b, Fraction):
-        return exact(a, b)
+        value = exact(a, b)
+        # Powers have their own limit, but a long product or sum of them can still grow.
+        if max(value.numerator.bit_length(), value.denominator.bit_length()) > MAX_BITS:
+            raise Unreadable("Number too large")
+        return value
     return approximate(decimal(a), decimal(b))
 
 
@@ -56,7 +81,8 @@ def root(value, degree):
             raise Unreadable("Not a real number")
         return -root(-value, degree)
     if isinstance(value, Fraction):
-        parts = [round(Decimal(p) ** (Decimal(1) / n)) for p in (value.numerator, value.denominator)]
+        # The plus sign rounds to PRECISION digits. A power of an unrounded long integer takes seconds.
+        parts = [round((+Decimal(p)) ** (Decimal(1) / n)) for p in (value.numerator, value.denominator)]
         if parts[0] ** n == value.numerator and parts[1] ** n == value.denominator:
             return Fraction(*parts)
     x = decimal(value)
@@ -143,17 +169,17 @@ class Parser:
             elif token in ("/", r"\div"):
                 self.take()
                 value = divide(value, self.signed())
-            elif token[0].isdigit() or token[0] == ".":
-                # "2 3" is a typing error or a mixed number, not a product.
+            elif (token[0].isdigit() or token[0] == ".") and self.tokens[self.index - 1] not in ("!", "}"):
+                # "2 3" is a typing error or a mixed number, not a product. "2^{25} 26!" is a product.
                 raise Unreadable("Adjacent numbers")
             else:
                 value = multiply(value, self.factor())
         return value
 
     def signed(self):
-        if self.peek() == "-":
-            self.take()
-            return multiply(Fraction(-1), self.factor())
+        if self.peek() in ("+", "-"):
+            sign = -1 if self.take() == "-" else 1
+            return multiply(Fraction(sign), self.factor())
         return self.factor()
 
     def factor(self):
@@ -164,9 +190,19 @@ class Parser:
                     raise Unreadable("Unsupported double factorial")
                 value = Fraction(math.factorial(whole(value, 3000)))
                 continue
-            exponent = self.group() if self.peek() == "{" else self.short()
-            value = power(value, exponent)
+            value = power(value, self.exponent())
         return value
+
+    def exponent(self):
+        sign = 1
+        if self.peek() in ("+", "-"):
+            sign = -1 if self.take() == "-" else 1
+        value = self.short()
+        if self.peek() == "^":
+            # A tower is right-associative: 2^3^2 is 2^9.
+            self.take()
+            value = power(value, self.exponent())
+        return multiply(Fraction(sign), value)
 
     def group(self, left="{", right="}"):
         self.take(left)
@@ -214,12 +250,20 @@ class Parser:
         raise Unreadable("Unsupported command")
 
 
+def ungroup(match):
+    """Remove the commas from 4,102,652, but keep them in (1,200), which can be a pair."""
+    before = match.string[: match.start()]
+    inside = before.count("(") > before.count(")") or before.count("[") > before.count("]")
+    return match[0] if inside else match[0].replace(",", "")
+
+
 def evaluate(text):
     """Return a Fraction for a rational value, else a Decimal. Raise Unreadable for anything else."""
     if len(text) > MAX_TEXT:
         raise Unreadable("Expression too long")
-    text = IGNORED.sub(" ", SEPARATOR.sub("", text.translate(SIGNS)))
-    text = DEGREES.sub("", GROUPED.sub(lambda m: m[0].replace(",", ""), text)).strip()
+    text = re.sub(r"√\s*([0-9]+)", r"\\sqrt{\1}", text.translate(SIGNS)).replace("√", r"\sqrt ")
+    text = IGNORED.sub(" ", SEPARATOR.sub("", text))
+    text = DEGREES.sub("", GROUPED.sub(ungroup, text)).strip()
     if text.startswith("$") and text.endswith("$"):
         text = text.strip("$")
     try:
@@ -241,29 +285,46 @@ def equal(a, b):
 
 
 def boxes(text):
-    """Return the content of each box on the last line that has one."""
+    """Return the content of each box on the last line that has one.
+
+    Return nothing if a box is only a part of an expression, as in \\boxed{42} + 1.
+    """
     start = text.rfind(r"\boxed")
     if start < 0:
         return []
     position = text.rfind("\n", 0, start) + 1
+    text = text[position:]
+    position = 0
     found = []
-    while (match := re.compile(r"(?P<sign>[-−]\s*)?\\boxed\s*\{").search(text, position)) is not None:
+    while (match := BOX.search(text, position)) is not None:
+        before = text[position : match.start()]
+        partial = BEFORE.search(before) and (found or not BULLET.fullmatch(before))
         depth, position = 1, match.end()
         while position < len(text) and depth:
             if text[position] in "{}" and text[position - 1] != "\\":
                 depth += 1 if text[position] == "{" else -1
             position += 1
-        if depth or match["sign"]:
+        if depth or partial or AFTER.match(text, position):
             return []
         found.append(text[match.end() : position - 1])
     return found
 
 
+def plain(text):
+    """Remove one style command that encloses the whole text, as in \\mathbf{42}."""
+    match = STYLE.fullmatch(text.strip())
+    return match[1] if match else text
+
+
 def value(box):
-    """Read the number in one box. Accept a restated unknown, a unit and an added approximation."""
-    box = re.split(r"\\approx(?![a-zA-Z])", box)[0]
-    box = re.sub(r"\\(?:text|mathrm)\s*\{[^{}]*\}[\s.]*$", "", box.strip())
-    return evaluate(box.rsplit("=", 1)[-1].strip().rstrip("."))
+    """Read the number in one box. Accept a restated unknown, a unit, a style and an added approximation."""
+    if len(box) > MAX_TEXT:
+        raise Unreadable("Expression too long")
+    box = SPACES.sub("", re.split(r"\\approx(?![a-zA-Z])", box)[0])
+    unit = UNIT.search(box)
+    if unit and not NOT_UNITS.search(unit[1]) and box[: unit.start()].strip():
+        box = SPACES.sub("", box[: unit.start()])
+    return evaluate(plain(plain(box).rsplit("=", 1)[-1]))
 
 
 def correct(text, gold):

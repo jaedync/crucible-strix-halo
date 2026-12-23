@@ -3,6 +3,7 @@
 import json
 import shutil
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -39,6 +40,23 @@ needs_sandbox = pytest.mark.skipif(not shutil.which("bwrap"), reason="Linux bubb
         (r"So \boxed{256} ways are possible.", "256"),
         (r"\boxed{\frac{4+12\sqrt3}{13}} = \boxed{\frac{4(1+3\sqrt3)}{13}}", r"\frac{12\sqrt{3}+4}{13}"),
         (r"\boxed{-1013\ln(2026)}", r"-1013 \ln (2026)"),
+        (r"\boxed{\mathbf{42}}", "42"),
+        (r"\boxed{\text{42}}", "42"),
+        (r"\boxed{x = \mathbf{42}}", "42"),
+        (r"\boxed{42 \quad \text{s}}", "42"),
+        (r"\boxed{42\text{ cm}^2}", "42"),
+        (r"\boxed{84*2^-1}", "42"),
+        (r"\boxed{e^-1}", r"\frac{1}{e}"),
+        (r"\boxed{14 * +3}", "42"),
+        (r"\boxed{2^3^2}", "512"),
+        (r"- \boxed{42}", "42"),
+        (r"* \boxed{42}", "42"),
+        (r"**Answer:** \boxed{42}**", "42"),
+        (r"\boxed{42} - the only value", "42"),
+        (r"\boxed{74}^\circ", "74"),
+        (r"\boxed{26!\,2^{25}}", r"2^{25} \cdot 26!"),
+        (r"\boxed{2^{25}\,26!}", r"2^{25} \cdot 26!"),
+        (r"\boxed{√23−2√3}", r"\sqrt{23}-2 \sqrt{3}"),
         (r"\boxed{\frac{1}{46}\binom{2024}{990}+\frac12}", r"\frac{1}{46}\binom{2024}{990}+\frac{1}{2}"),
     ],
 )
@@ -54,12 +72,26 @@ def test_closed_form_accepts(text, gold):
         (r"\boxed{12", "12"),
         (r"\boxed{4} or \boxed{5}", "5"),
         (r"-\boxed{5}", "5"),
+        (r"x - \boxed{5}", "5"),
+        (r"\boxed{42} + 1", "42"),
+        (r"\boxed{42}\cdot 2", "42"),
+        (r"\boxed{42}^2", "42"),
+        (r"\boxed{42}0", "42"),
+        (r"1 + \boxed{42}", "42"),
+        (r"\frac{1}{2}\cdot\boxed{42}", "42"),
+        (r"2*\boxed{42}", "42"),
+        (r"\boxed{(1,200)}", "1200"),
+        (r"\boxed{4\mathbf{2}}", "8"),
+        (r"\boxed{42\text{ or 43}}", "42"),
+        (r"\boxed{42\text{ million}}", "42"),
         (r"\boxed{5}" + "\n" + r"\boxed{6}", "5"),
         (r"\boxed{0.3333333333}", "1/3"),
         (r"\boxed{3.14159265358979}", r"\pi"),
         (r"\boxed{1.7320508}", r"\sqrt{3}"),
         (r"\boxed{x+1}", "2"),
         (r"\boxed{2 3}", "6"),
+        (r"\boxed{2^10}", "0"),
+        (r"\boxed{\frac123}", r"\frac{3}{2}"),
         (r"\boxed{(1,2)}", "12"),
         (r"\boxed{1/0}", "1"),
         (r"\boxed{\sqrt{-1}}", "1"),
@@ -77,6 +109,27 @@ def test_closed_form_rejects(text, gold):
 def test_large_integers_stay_exact():
     assert closed.correct(rf"\boxed{{{3**2025}}}", "3^{2025}")
     assert not closed.correct(rf"\boxed{{{3**2025 + 1}}}", "3^{2025}")
+
+
+def test_products_of_large_powers_are_rejected():
+    # Each power is within the limit. The product is not, and its conversion to decimal took seconds.
+    with pytest.raises(closed.Unreadable, match="Number too large"):
+        closed.evaluate("*".join(["2^{49999}"] * 20) + r"+\pi")
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        r"\boxed{" + "+".join([r"\sqrt{2^{49999}}"] * 100) + "}",
+        r"\boxed{" + " " * 200_000 + "x}",
+        "x" + " " * 200_000 + r"\boxed{2}",
+    ],
+)
+def test_hard_math_text_is_graded_quickly(text):
+    # Roots of unrounded integers needed more than 60 seconds. Trailing-space patterns can be quadratic.
+    start = time.monotonic()
+    assert not closed.correct(text, "1")
+    assert time.monotonic() - start < 10
 
 
 PALINDROMES = "level radar civic kayak rotor refer madam tenet stats solos"
@@ -164,6 +217,42 @@ def test_rule(name):
     assert rules.follows(good, [[name, args]])
     assert not rules.follows(bad, [[name, args]])
     assert not rules.follows("  \n", [[name, args]])
+
+
+@pytest.mark.parametrize(
+    "name,args,text",
+    [
+        ("format:parentheses", {}, "(((((()"),
+        ("format:parentheses", {}, "([{([x"),
+        ("format:quotes", {}, 'I said "don\'t" and "can\'t"'),
+        ("count:words_japanese", {"N": 5}, "hello world"),
+    ],
+)
+def test_degenerate_answers_do_not_follow_a_rule(name, args, text):
+    assert not rules.follows(text, [[name, args]])
+
+
+@pytest.mark.parametrize(
+    "name,args,text",
+    [
+        ("detectable_format:number_bullet_lists", {"num_bullets": 1}, "x" + "\n" * 200_000 + "x"),
+        ("detectable_content:number_placeholders", {"num_placeholders": 1}, "[" * 200_000),
+        ("detectable_format:title", {}, "<" * 200_000),
+    ],
+)
+def test_long_answers_are_graded_in_linear_time(name, args, text):
+    # The quadratic patterns needed 14 to 95 seconds for these texts. A linear scan needs milliseconds.
+    start = time.monotonic()
+    assert not rules.follows(text, [[name, args]])
+    assert time.monotonic() - start < 5
+
+
+def test_line_scans_keep_the_published_matches():
+    assert rules.CHECKS["detectable_format:number_bullet_lists"]("a\n\n \n  * b\n\n- c\n**d**", 2)
+    assert rules.CHECKS["detectable_content:number_placeholders"]("[[a] b] [c\n] []", 2)
+    assert not rules.CHECKS["detectable_content:number_placeholders"]("[[a] b] [c\n] []", 3)
+    for text, expected in (("<<>>", False), ("<<a>>", True), ("<< >> <<b>>", True), ("<<a\n>>", False)):
+        assert rules.CHECKS["detectable_format:title"](text) is expected
 
 
 def test_all_rules_must_hold():
@@ -268,8 +357,8 @@ def box_task(**changes):
     return dict(task, **changes)
 
 
-def judged(turns, **changes):
-    return agent.verify(box_task(**changes), {"finish_reason": "stop", "turns": turns})
+def judged(calls, **changes):
+    return agent.verify(box_task(**changes), {"finish_reason": "stop", "turns": calls})
 
 
 @needs_sandbox
@@ -292,12 +381,48 @@ def test_judge_compares_state_and_results():
 @needs_sandbox
 def test_simulator_exposes_documented_methods_only():
     [results] = agent.simulate(
-        box_task(), "play", [[call("_load_scenario", scenario={}), call("fail"), call("put"), call("today")]]
+        box_task(turns=[{"content": "Look.", "tools": box_task()["turns"][1]["tools"]}]),
+        "play",
+        [[call("_load_scenario", scenario={}), call("fail"), call("put"), call("today")]],
     )
     assert results[0].startswith("Error during execution: name '_load_scenario'")
     assert results[1] == "Error during execution: broken"
     assert "missing 1 required positional argument" in results[2]
     assert results[3] == "2026-01-01 00:00:00"
+
+
+@needs_sandbox
+def test_a_function_does_not_run_before_the_turn_that_offers_it():
+    put = call("put", name="b")
+    early, late = agent.simulate(box_task(), "play", [[put], [put]])
+    assert early == ["Error during execution: name 'put' is not defined"]
+    assert late == ['{"items": 2}']
+    assert not judged([[put], [call("look")]])
+    # A failed early attempt does no harm when the model repeats it after the offer.
+    assert judged([[put], [put]])
+
+
+@needs_sandbox
+def test_one_result_does_not_answer_two_turns():
+    turns = [{"content": "What day is it?"}, {"content": "And now?"}]
+    gold = [[call("today")], [call("today")]]
+    assert judged(gold, turns=turns, gold=gold)
+    assert not judged([[call("today")], [call("nonexistent")]], turns=turns, gold=gold)
+    # An extra earlier result is still valid, because the model already has it.
+    assert judged([[call("today"), call("today")], [call("look")]], turns=turns, gold=gold)
+    assert not judged([[call("today"), call("today")], []], turns=turns, gold=gold)
+
+
+@needs_sandbox
+def test_a_replay_that_hits_a_limit_fails_the_task_only(monkeypatch):
+    monkeypatch.setattr(agent, "LIMITS", dict(agent.LIMITS, cpu=1))
+    assert not judged([[], [call("put", name="b"), call("spin")]])
+
+
+def test_arguments_must_be_strict_json():
+    assert agent.decode(wire("look", '{"a": [1.5, "é"]}')) == call("look", a=[1.5, "é"])
+    for text in ("", '{"a":NaN}', '{"a":[{"b":-Infinity}]}', '{"a":1e309}', r'{"a":"\ud800"}', "[]", "{"):
+        assert agent.decode(wire("look", text)) is None
 
 
 def replies(*items):

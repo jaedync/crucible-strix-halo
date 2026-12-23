@@ -167,15 +167,20 @@ The panel leaves out AIME and single-turn tool calls, because models solve most 
 
 ### Graders
 
-- **Math:** The last line must contain one `\boxed{}` value. The grader computes integers and fractions exactly and other numbers to 80 digits. A rounded decimal fails.
+- **Math:** The last line must contain one `\boxed{}` value. The grader computes integers and fractions exactly and other numbers to 80 digits. A rounded decimal fails. A box that is only a part of an expression, such as `\boxed{42} + 1`, also fails.
 - **Instructions:** Each rule is a deterministic check. The panel leaves out rules that need a language model, a tagger or a sentence splitter. The grader checks the rules, not the quality of the text.
 - **Code:** Limits are 10 CPU seconds, 20 wall seconds, 1 GiB of address space and 16 MiB of output for each case. The comparison ignores whitespace between values.
 - **Tool episodes:** The model uses simulated file, trading, travel, vehicle, ticket and message systems for three or more turns. The pinned simulators run in the same sandbox as the code tasks.
 
 After each user turn with reference calls, the simulated state must equal the reference state. The results of the reference calls must also occur in the model's results.
+One result counts for one reference call. If a later turn asks for the same result again, the model must get it again.
+A function works only from the turn that offers it. An earlier call returns an error to the model.
+Arguments must be strict JSON. An empty string, `NaN` or an infinite number is a malformed call and ends the episode.
 Extra read-only calls are allowed. In a missing-parameter episode, the model must ask for the value. In a missing-function episode, the function arrives in a later turn.
 The harness sends each tool result and the model's earlier reasoning back to the model. One episode is one run, and its tokens and times are sums over its steps.
 The simulated date is fixed at 2026-01-01.
 
+The tool rules for repeated results and early calls are stricter than the published BFCL checker.
 The instruction checks follow the published verifiers with small differences in pronoun splitting, indentation, letter case and paragraph punctuation.
+They are also stricter for nested brackets, nested quotes and answers that are too short for a Japanese-word rule.
 Do not compare these scores with the official leaderboards.

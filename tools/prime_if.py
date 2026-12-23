@@ -93,22 +93,26 @@ def punctuation(text):
 
 
 def nested_brackets(text):
-    pairs, stack, deepest = {")": "(", "]": "[", "}": "{"}, [], 0
+    """Accept five closed levels. Each stack entry holds an open bracket and the closed levels inside it."""
+    pairs, stack = {")": "(", "]": "[", "}": "{"}, []
     for char in text:
         if char in "([{":
-            stack.append(char)
-            deepest = max(deepest, len(stack))
+            stack.append((char, 0))
         elif char in pairs:
-            if not stack or stack.pop() != pairs[char]:
-                stack, deepest = [], 0
-            elif deepest >= 5:
+            opened, inside = stack.pop() if stack else ("", 0)
+            if opened != pairs[char]:
+                stack = []
+            elif inside + 1 >= 5:
                 return True
+            elif stack:
+                stack[-1] = (stack[-1][0], max(stack[-1][1], inside + 1))
     return False
 
 
 def nested_quotes(text):
     stack, deepest = [], 0
-    for char in text:
+    # An apostrophe inside a word is not a quotation mark.
+    for char in re.sub(r"(?<=\w)'(?=\w)", "", text):
         if stack and char == stack[-1]:
             stack.pop()
             if deepest - len(stack) >= 3:
@@ -129,11 +133,12 @@ def word_per_line(text):
 
 
 def every_nth_japanese(text, N):
-    for word in text.split()[int(N) - 1 :: int(N)]:
+    chosen = text.split()[int(N) - 1 :: int(N)]
+    for word in chosen:
         word = word.strip(PUNCTUATION + " ")
         if word and not word.isdigit() and not JAPANESE.search(word):
             return False
-    return True
+    return bool(chosen)
 
 
 def limited_repeats(text, small_n):
@@ -235,7 +240,13 @@ def nth_paragraph(text, num_paragraphs, nth_paragraph, first_word):
 
 
 def placeholders(text, num_placeholders):
-    return len(re.findall(r"\[.*?\]", text)) >= num_placeholders
+    # The pattern \[.*?\] finds the same spans, but needs quadratic time for a run of open brackets.
+    count = 0
+    for line in text.split("\n"):
+        end = -1
+        while (start := line.find("[", end + 1)) >= 0 and (end := line.find("]", start)) >= 0:
+            count += 1
+    return count >= num_placeholders
 
 
 def postscript(text, postscript_marker):
@@ -245,8 +256,9 @@ def postscript(text, postscript_marker):
 
 
 def bullet_lists(text, num_bullets):
-    stars = re.findall(r"^\s*\*[^\*].*$", text, re.MULTILINE)
-    dashes = re.findall(r"^\s*-.*$", text, re.MULTILINE)
+    # The indentation must not cross lines, or a run of empty lines needs quadratic time.
+    stars = re.findall(r"^[^\S\n]*\*[^\*].*$", text, re.MULTILINE)
+    dashes = re.findall(r"^[^\S\n]*-.*$", text, re.MULTILINE)
     return len(stars) + len(dashes) == num_bullets
 
 
@@ -273,7 +285,11 @@ def json_only(text):
 
 
 def title(text):
-    return any(t.strip("<> \t") for t in re.findall(r"<<[^\n]+>>", text))
+    for line in text.split("\n"):
+        start, end = line.find("<<"), line.rfind(">>")
+        if 0 <= start < end - 2 and line[start : end + 2].strip("<> \t"):
+            return True
+    return False
 
 
 def two_responses(text):
