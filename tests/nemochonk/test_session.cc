@@ -5919,11 +5919,13 @@ int main(int argc,char** argv) {
         session.PagePool()->CheckInvariants();
         // #297: a tail segment that already waits for disk writes counts as the one released segment.
         r.ids.assign(640, 67);
+        session.SpillStore()->SetWorkerPausedForTest(true);
         PrefillAndClose(session, 2, r);
         const uint32_t segs = session.PagePool()->AllocatedSegments();
         assert(segs >= 3);
         session.ShrinkTailSegmentNow(/*allow_spill_cold=*/true);
         assert(session.PagePool()->HasRetiringSegment());
+        session.SpillStore()->SetWorkerPausedForTest(false);
         session.SpillStore()->Flush();  // The writes are complete, but the session did not collect them.
         session.KvPoolReleaseJson(segs - 1);
         assert(session.PagePool()->AllocatedSegments() == segs - 1);

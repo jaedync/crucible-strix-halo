@@ -705,11 +705,10 @@ pub fn execute_update<R: BufRead, W: Write>(
             return EXIT_FAILED;
         }
     };
-    // SAFETY: flock on an open regular file descriptor owned by `lock_file`.
-    if unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+    let Some(lock_guard) = FlockGuard::try_lock_exclusive(lock_file) else {
         say_line(writer, "crucible update: another update is already running. Nothing was changed.");
         return EXIT_FAILED;
-    }
+    };
 
     // Pre-download statvfs space check (fail closed before downloading).
     if let Err(err) = hf_hub::check_download_space(bin_dir, 0, MIN_UPDATE_FREE_BYTES, cfg.free_space_override) {
@@ -735,8 +734,33 @@ pub fn execute_update<R: BufRead, W: Write>(
         &mut say,
     );
     let _ = fs::remove_dir_all(&stage_dir);
-    drop(lock_file);
+    drop(lock_guard);
     res
+}
+
+/// Exclusive advisory `flock` guard that explicitly unlocks (`LOCK_UN`) before closing the fd.
+/// Without explicit `LOCK_UN`, a sibling thread's concurrent `fork()` briefly duplicates the open
+/// file description until `exec()` fires `O_CLOEXEC`, keeping the lock held across `close()`.
+struct FlockGuard(fs::File);
+
+impl FlockGuard {
+    fn try_lock_exclusive(file: fs::File) -> Option<Self> {
+        // SAFETY: flock on an open regular file descriptor owned by `file`.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            Some(Self(file))
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for FlockGuard {
+    fn drop(&mut self) {
+        // SAFETY: unlocks the open file description owned by `self.0` before closing it.
+        unsafe {
+            libc::flock(self.0.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1016,7 +1040,10 @@ mod tests {
     use std::sync::Arc;
 
     fn temp_dir(tag: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("crucible-selfupd-{tag}-{}", std::process::id()));
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let d = std::env::temp_dir().join(format!("crucible-selfupd-{tag}-{}-{n}", std::process::id()));
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
         d
@@ -1392,6 +1419,32 @@ mod tests {
         let dup_unicode = br#"{"schema_version":2,"tag":"v0.45.0","\u0074ag":"v0.45.0"}"#;
         assert!(parse_and_validate_manifest(dup_unicode, "v0.45.0").is_err());
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn flock_guard_unlocks_immediately_even_when_open_file_description_is_duplicated() {
+        let dir = temp_dir("flock");
+        let lock_path = dir.join(".crucible-update.lock");
+        let f1 = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&lock_path).unwrap();
+        let guard = FlockGuard::try_lock_exclusive(f1).expect("initial lock must succeed");
+
+        // A second independent open must fail while the guard is held.
+        let f_busy = OpenOptions::new().read(true).write(true).open(&lock_path).unwrap();
+        assert!(FlockGuard::try_lock_exclusive(f_busy).is_none(), "active lock must reject concurrent updater");
+
+        // Simulate a sibling test thread's fork() duplicating the open file description before exec().
+        let dup_fd = unsafe { libc::dup(guard.0.as_raw_fd()) };
+        assert!(dup_fd >= 0);
+
+        // Dropping FlockGuard must call LOCK_UN so a subsequent open acquires the lock immediately even
+        // before the duplicated fd is closed.
+        drop(guard);
+        let f2 = OpenOptions::new().read(true).write(true).open(&lock_path).unwrap();
+        let guard2 = FlockGuard::try_lock_exclusive(f2);
+        unsafe { libc::close(dup_fd) };
+        assert!(guard2.is_some(), "LOCK_UN on drop must release flock even with a duplicated fd");
+        drop(guard2);
         let _ = fs::remove_dir_all(&dir);
     }
 }

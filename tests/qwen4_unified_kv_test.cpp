@@ -2278,10 +2278,14 @@ void TestReleaseFinalizesPendingSpillOnce() {
     ctrl.SetHostPressureOverrideForTest(nemochonk::HostPressureSample{64ULL << 30, 0.0, true});
     CHECK(ctrl.OpenRequest(1, 0, 1, kLocalTenant, MakeTokens(1, 384), {}, "auto").ok);
     ctrl.CanonicalizeCompleted(0, 384);
+    // Hold async spill writes so ReleaseSlot -> ShrinkTailSegmentNow deterministically leaves
+    // the retiring tail segment waiting on pending disk writes (no race with fast worker completion).
+    ctrl.SpillStore()->SetWorkerPausedForTest(true);
     ctrl.ReleaseSlot(0, 384, /*keep_in_cache=*/true);
     CHECK(ctrl.Pool().AllocatedSegments() == 3);
     ctrl.ShrinkTailSegmentNow(/*allow_spill_cold=*/true);
     CHECK(ctrl.Pool().HasRetiringSegment());
+    ctrl.SpillStore()->SetWorkerPausedForTest(false);
     ctrl.SpillStore()->Flush();  // The writes are complete, but the controller did not collect them.
     const auto json = ctrl.ReleaseSegmentsJson(2);
     CHECK(ctrl.Pool().AllocatedSegments() == 2);

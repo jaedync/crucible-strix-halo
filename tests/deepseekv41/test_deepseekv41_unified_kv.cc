@@ -912,10 +912,14 @@ static void TestReleaseFinalizesPendingSpillOnce() {
     CHECK(mgr.OpenSequence(0, 1, 1, kLocalTenant, "", Seq(384, 11), kNoImages, false, "auto", false).admitted);
     mgr.MarkWrittenTokens(1, 384);
     mgr.CanonicalizeCompletedBlocks(0, 1, 6);
+    // Hold async spill writes so ReleaseSequence -> ShrinkTailSegmentNow deterministically leaves
+    // the retiring tail segment waiting on pending disk writes (no race with fast worker completion).
+    mgr.SpillStore()->SetWorkerPausedForTest(true);
     mgr.ReleaseSequence(0, 1, true);
     CHECK(mgr.Pool().AllocatedSegments() == 3);
     (void)mgr.ShrinkTailSegmentNow(/*allow_spill_cold=*/true);
     CHECK(mgr.Pool().HasRetiringSegment());
+    mgr.SpillStore()->SetWorkerPausedForTest(false);
     mgr.SpillStore()->Flush();  // The writes are complete, but the controller did not collect them.
     const std::string json = mgr.ReleaseSegmentsJson(2);
     CHECK(mgr.Pool().AllocatedSegments() == 2);
