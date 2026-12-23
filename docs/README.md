@@ -31,7 +31,9 @@ These documents are part of the public source tree.
 | [FLASHNEXT_FORWARD.md](FLASHNEXT_FORWARD.md) | The forward pass of Qwen3.8-Flash-Next and its MTP head |
 | [OPENAI_CLIENTS.md](OPENAI_CLIENTS.md) | How to connect an OpenAI-compatible client |
 | [SESSION_REPLAY.md](SESSION_REPLAY.md) | The conversation cache and session replay |
-| [ABLITERATED.md](ABLITERATED.md) | The opt-in abliterated mode for both packs: how to turn it on, the measured costs on 4.05 and the responsibility note |
+| [PRIME.md](PRIME.md) | Built-in `<model>-prime` mode: per-model MoE routing widths, phase sampling, measured results, and modifier composition |
+| [PRIME_EVAL.md](PRIME_EVAL.md) | Two-stage dev and held-out evaluation harness (`tools/prime_eval.py`) for verifying `-prime` recipes |
+| [ABLITERATED.md](ABLITERATED.md) | Opt-in `--ablate` runtime sidecars (`<model>-ablit`): pinned sidecars, setup, measured costs, and responsibility note |
 | [THIRD_PARTY.md](THIRD_PARTY.md) | Third-party software and model weight licenses |
 | [oracle/](oracle/) | The fp64 oracle tables of Gate 1 |
 
