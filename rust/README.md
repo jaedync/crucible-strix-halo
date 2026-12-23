@@ -8,7 +8,7 @@ The Rust side of the unified binary. The crates:
 - `crucible-gen`: greedy generation through the C ABI, linked with the real `libcrucible_engine.a`.
 - `crucible-chat` (M1): the chat templates, tokenizers and output parsers (originally ported from the retired Python server).
   See `crucible-chat/README.md`.
-- `crucible-server` (M2-M3): the unified zero-Python HTTP server and CLI binary (`build/crucible`), loading per-family engine plugins (`libcrucible_qwen4.so`, `libcrucible_flashnext.so`, `libcrucible_glm5next.so`, `libcrucible_inkling2.so`, `libcrucible_deepseekv41.so`, `libcrucible_nemochonk.so`) via `crucible_plugin_v1`.
+- `crucible-server` (M2-M3): the unified zero-Python HTTP server and CLI binary (`build/crucible`), loading per-family engine plugins (`libcrucible_qwen4.so`, `libcrucible_flashnext.so`, `libcrucible_glm5next.so`, `libcrucible_inkling2.so`, `libcrucible_deepseekv41.so`, `libcrucible_nemochonk.so`, `libcrucible_muse_glimmer.so`) via `crucible_plugin_v1`.
 
 ## NemoChonk Nano Preview
 

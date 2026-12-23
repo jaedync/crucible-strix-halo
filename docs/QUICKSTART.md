@@ -32,7 +32,8 @@ Per-model setup and client guides:
 curl -fsSL https://raw.githubusercontent.com/jaedync/crucible-strix-halo/main/install.sh | bash
 ```
 
-The installer verifies SHA-256 digests against `SHA256SUMS` and `manifest.json`, puts the prebuilt server and all seven plugins in `~/crucible`, runs `./crucible doctor`, and downloads no model weights.
+The installer checks SHA-256 digests against `SHA256SUMS` and `manifest.json`, and installs the server and all seven plugins in `~/crucible`.
+It runs `./crucible doctor` and downloads no model weights.
 Choose a model and serve it:
 
 ```sh
@@ -45,7 +46,7 @@ The first `serve` downloads the checkpoint into the Hugging Face cache (`HF_HUB_
 All `./crucible` commands share that cache, so each model downloads once:
 
 ```sh
-./crucible pull qwen4        # download with progress, resume, --limit-rate 60M, and 16 GiB SSD reserve
+./crucible pull qwen4        # download with progress, resume, and 16 GiB SSD reserve (optional: --limit-rate 60M)
 ./crucible list              # list cached models
 ./crucible update            # update to the latest release with automatic rollback
 ```
@@ -56,18 +57,20 @@ To install and run setup in one line, pass flags after `bash -s --`:
 curl -fsSL https://raw.githubusercontent.com/jaedync/crucible-strix-halo/main/install.sh | bash -s -- --model qwen4
 ```
 
-Use `--dir FOLDER` for a custom empty install folder, `--dry-run` to preview checks without changes, or `--source-build` to compile from source (see [Build and test](BUILD.md)).
+Use `--dir FOLDER` for a custom empty install folder, or `--dry-run` to preview checks without changes.
+Pass `--source-build` to skip prebuilt release binaries; full plugin source builds use [Build and test](BUILD.md).
 
 ## Path B: interactive setup and saved settings
 
 `./crucible serve` runs in the foreground and saves no configuration.
-Use `./crucible setup` to pick a model, configure optional sidecars, save settings in `.crucible/`, run a live test request, and optionally install the systemd user service:
+Use `./crucible setup` to pick a model, configure sidecars, save settings in `.crucible/`, and run a test request.
+It can also install the systemd user service:
 
 ```sh
 ./crucible setup
 ```
 
-Example interactive session on a 64 GB machine:
+Abbreviated interactive session on a 64 GB machine (`...` omits the sidecar summary block):
 
 ```text
 Crucible setup (press Enter for defaults).
@@ -86,6 +89,7 @@ Other variants:
   6) inkling2-5.10    20 GB  5.10 bpw  64 to 128 GB, Apache-2.0
  none: save settings only (no download)
 Model: type a number, an alias or none [qwen4]:
+...
 Turn on the abliterated mode (stock stays the default)? (y/N) [n]:
 Folder for the model files (31 GB) [~/.cache/huggingface/hub]:
 Server port [8790]:
@@ -120,6 +124,8 @@ For LAN or remote access, create a mode `0600` key file with `./crucible api-key
 ./crucible setup --api-key --bind 0.0.0.0                            # saves key path for setup and service
 ```
 
+Crucible serves plain HTTP with no TLS. Place it behind a TLS reverse proxy on untrusted networks.
+
 ## Host prerequisites
 
 Run `./crucible doctor` to check the host. Only fix the items that it flags.
@@ -151,16 +157,16 @@ Log out and log in again, then confirm both groups appear.
 ### GPU memory kernel parameters
 
 Linux limits unified GPU memory by default.
-On a 128 GB machine, add these parameters to your kernel command line (for 96 GB or 64 GB, `./crucible doctor` prints the values for your RAM size):
+On a 128 GB host, add these kernel parameters. On 96 GB or 64 GB, `./crucible doctor` prints the values for your RAM:
 
 ```text
 amdgpu.gttsize=126976 ttm.pages_limit=32505856
 ```
 
-- **Automatic with backup:** When `./crucible setup` detects a low GTT limit, it locates your boot file (systemd-boot, GRUB, or UKI), prints the exact diff and commands, backs up the file, and applies the edit with `sudo` only after you type `yes`. It never restarts the machine.
+- **Automatic with backup:** When `./crucible setup` finds a low GTT limit, it locates your boot file (systemd-boot, GRUB, or UKI) and prints the diff. It backs up the file, applies the edit with `sudo` only after you type `yes`, and never restarts.
 - **Manual:** Add the parameters to `/boot/loader/entries/*.conf` (systemd-boot), `GRUB_CMDLINE_LINUX_DEFAULT` in `/etc/default/grub` then `sudo grub-mkconfig -o /boot/grub/grub.cfg`, or `/etc/kernel/cmdline` then rebuild your UKI (`sudo mkinitcpio -P`). Keep existing parameters and restart.
 
-**Check (after restart):** `cat /sys/class/drm/card*/device/mem_info_gtt_total` reports about `133000000000` on a 128 GB host, and `./crucible doctor` reports `PASS gtt`.
+**Check (after restart):** `cat /sys/class/drm/card*/device/mem_info_gtt_total` reports about `133000000000` on a 128 GB host. Run `./crucible doctor` and confirm `PASS gtt`.
 
 ## Verify with one request
 
@@ -169,7 +175,8 @@ curl -sS http://127.0.0.1:8790/v1/chat/completions -H 'Content-Type: application
   -d '{"model":"crucible","messages":[{"role":"user","content":"Reply with one word: ready."}],"max_tokens":64}'
 ```
 
-Point OpenAI-compatible clients at base URL `http://127.0.0.1:8790/v1` with model `crucible` or the advertised model ID (`nemochonk`, `qwen4-prime`, `flash-next-ablit`).
+Point OpenAI-compatible clients at base URL `http://127.0.0.1:8790/v1`.
+Use the advertised model ID from `/v1/models` or an alias (`crucible`, `nemochonk`, `qwen4-prime`, `flash-next-ablit`).
 For a live multi-model gateway and dashboard, see [Kiln](https://github.com/jaedync/crucible-kiln).
 
 ## Run as a service
@@ -194,15 +201,16 @@ The unit runs `./crucible doctor --for start` before launch and starts the model
 ```
 
 Uninstall removes the systemd unit, private ROCm runtime, and install folder.
-Model checkpoints stay on disk unless you add `--remove-models`.
+Checkpoints in the Hugging Face cache (`~/.cache/huggingface/hub`) stay on disk so other tools can reuse them.
+Add `--remove-models` to also delete legacy `models/` packs and setup-managed conversation caches.
 
 ## For an LLM agent
 
 - Run `./crucible doctor` first and act only on checks that fail.
 - Ask the user which model alias to install before downloading weights, then pass `--model ALIAS`.
 - Request user permission before running `sudo` (system ROCm packages or `usermod`).
-- Never edit kernel command lines, answer `yes` to setup's kernel prompt, or restart the host; show the parameters and wait for the user to reboot.
-- When starting `./crucible serve` in the background, log stdout/stderr to a file and verify `GET http://127.0.0.1:8790/health` returns `{"status": "ok"}`.
+- Never edit kernel parameters, confirm setup's kernel prompt, or restart the host. Show the parameters and wait for the user to reboot.
+- When starting `./crucible serve` in the background, log output to a file and verify `GET http://127.0.0.1:8790/health` returns HTTP 200 with `"status":"ok"`.
 
 ## More guides
 
