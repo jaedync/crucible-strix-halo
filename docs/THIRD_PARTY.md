@@ -84,6 +84,7 @@ Do not redistribute checkpoint shards under the engine's license.
 | DeepSeek-V4.1-Flash | `turboderp/DeepSeek-V4.1-Flash-1017-exl3` (`1.68bpw`), `tekosML/DeepSeek-V4.1-Flash-1214-EXL3-1.60bpw`, `vcruz305/DSV4.1-Flash-1214-SAGE-REXL3-1.55bpw`, `Mia-AiLab/DeepSeek-V4.1-Flash-1214-One-DGX-Spark` | **MIT License** |
 | Inkling 2 Mini | `thinkingmachines/Inkling-2-Mini` | **Apache-2.0** |
 | NemoChonk-Nano-95B-A7B-Preview | `mistralai/NemoChonk-Nano-95B-A7B-Preview` | **Mistral 5 Ecosystem Open-Weight License** |
+| Muse-Glimmer-1.5-30B | `Honkware/Muse-Glimmer-1.5-30B-exl3-SC-4.0bpw`, `Honkware/Muse-Glimmer-1.5-30B-assistant-exl3-6.0bpw` (upstream `meta-models/Muse-Glimmer-1.5-30B-assistant`) | **Apache-2.0** |
 
 ### Qwen4-35B-A3B
 

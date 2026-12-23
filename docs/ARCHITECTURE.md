@@ -13,14 +13,15 @@ Commit hashes in the comments and in `docs/BENCHMARKS.md` name that history. The
 ## Overview
 
 Crucible is an inference engine for AMD Strix Halo (gfx1151).
-It runs six bundled model families: Qwen3.8-Flash-Next (EXL3 weight packs, exact speculative and batched decode),
+It runs seven bundled model families: Qwen3.8-Flash-Next (EXL3 weight packs, exact speculative and batched decode),
 Qwen4-35B-A3B (EXL3 and FP8 checkpoints; see [Qwen4 batch exactness](QWEN4.md#batch-exactness)),
 GLM-5.3-Flash ([GLM-5.3-Flash](GLM5.md)), Inkling 2 Mini,
-DeepSeek-V4.1-Flash ([DeepSeek-V4.1-Flash design](DEEPSEEK_V41_DESIGN.md)), and
-NemoChonk-Nano-95B-A7B ([NemoChonk Nano design](NEMOCHONK_DESIGN.md)).
+DeepSeek-V4.1-Flash ([DeepSeek-V4.1-Flash design](DEEPSEEK_V41_DESIGN.md)),
+NemoChonk-Nano-95B-A7B ([NemoChonk Nano design](NEMOCHONK_DESIGN.md)), and
+Muse-Glimmer-1.5-30B ([Muse-Glimmer-1.5-30B](models/muse-glimmer.md)).
 It has two parts:
 
-- The engine plugins: C++20 and HIP shared libraries (`libcrucible_flashnext.so`, `libcrucible_qwen4.so`, `libcrucible_glm5next.so`, `libcrucible_inkling2.so`, `libcrucible_deepseekv41.so`, and `libcrucible_nemochonk.so`) loaded in-process through `crucible_plugin_v1`.
+- The engine plugins: C++20 and HIP shared libraries (`libcrucible_flashnext.so`, `libcrucible_qwen4.so`, `libcrucible_glm5next.so`, `libcrucible_inkling2.so`, `libcrucible_deepseekv41.so`, `libcrucible_nemochonk.so`, and `libcrucible_muse_glimmer.so`) loaded in-process through `crucible_plugin_v1`.
 - The unified binary: a zero-Python Rust binary (`rust/crucible-server`, `crucible serve`) speaking the OpenAI Chat Completions, Responses, and Anthropic Messages APIs on `127.0.0.1`.
 
 The request path, from HTTP to the kernels and back:

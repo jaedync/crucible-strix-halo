@@ -552,15 +552,134 @@ class SetupFlowTest(Case):
                 text = "\n".join(host.lines)
                 self.assertEqual(code, 0, text)
                 self.assertIn(f"Model: {want}" if want != "none" else "No model is selected", text)
-                for alias in packs.PICKS[name]:
+                picker_lines = [x for line in host.lines for x in line.splitlines()]
+                for idx, alias in enumerate(packs.PICKS[name], 1):
                     entry = packs.CATALOG_BY_ALIAS[alias]
-                    line = next(x for x in host.lines for x in x.splitlines() if re.match(rf"\s*\d+\) {re.escape(alias)} ", x))
-                    self.assertIn(f"{entry.disk_gb} GB", line)
-                    self.assertIn(entry.ram_tier, line)
-                    self.assertIn(entry.license, line)
+                    pos = next(i for i, x in enumerate(picker_lines) if re.match(rf"\s*{idx}\) {re.escape(alias)} ", x))
+                    block = picker_lines[pos]
+                    if entry.default_pick and pos + 1 < len(picker_lines):
+                        block += "\n" + picker_lines[pos + 1]
+                    self.assertIn(f"{entry.disk_gb} GB", block)
+                    self.assertIn(entry.ram_tier, block)
+                    self.assertIn(entry.license, block)
                 asked = " ".join(host.prompt.asked)
                 self.assertEqual("conversation cache" in asked, want.startswith("flash-next"))
                 self.assertEqual("n-gram" in asked, want.startswith("flash-next"))
+
+    def test_picker_fits_80_columns_and_groups_recommended_first(self):
+        for name, kb in HOSTS.items():
+            with self.subTest(name=name):
+                fit = machine.fit(kb)
+                text = cli._picker_text(fit)
+                lines = text.splitlines()
+                for line in lines:
+                    self.assertLessEqual(len(line), 80, f"line exceeds 80 cols ({len(line)}): {line!r}")
+                self.assertIn("Recommended:", lines)
+                self.assertIn("Other variants:", lines)
+                rec_idx = lines.index("Recommended:")
+                other_idx = lines.index("Other variants:")
+                self.assertLess(rec_idx, other_idx)
+                for idx, alias in enumerate(packs.PICKS[name], 1):
+                    entry = packs.CATALOG_BY_ALIAS[alias]
+                    pos = next(i for i, x in enumerate(lines) if re.match(rf"\s*{idx}\) {re.escape(alias)} ", x))
+                    if entry.default_pick:
+                        self.assertTrue(rec_idx < pos < other_idx, alias)
+                    else:
+                        self.assertGreater(pos, other_idx, alias)
+
+    def test_interactive_no_other_machines_skips_listen_address(self):
+        add_engine(self.repo, *FAMILIES)
+        prompt = FakePrompt()
+        host = self.host(HOSTS["64 GB"], prompt=prompt)
+        host.is_tty = True
+        code = self.main(host, "setup", "--dry-run", "--model", "qwen4", "--service", "no")
+        self.assertEqual(code, 0, "\n".join(host.lines))
+        self.assertIn("Will other machines use this server?", prompt.asked)
+        self.assertNotIn("Listen address", prompt.asked)
+
+    def test_interactive_yes_other_machines_prompts_listen_address_and_api_key(self):
+        add_engine(self.repo, *FAMILIES)
+
+        class NetPrompt(FakePrompt):
+            def __init__(self):
+                super().__init__()
+                self.bind_answers = ["not-an-ip", "169.254.1.2"]
+
+            def __call__(self, question, default=""):
+                self.asked.append(question)
+                if question == "Will other machines use this server?":
+                    return "yes"
+                if question == "Listen address":
+                    return self.bind_answers.pop(0)
+                if question == "Use an API key?":
+                    return "no"
+                return default
+
+        prompt = NetPrompt()
+        host = self.host(HOSTS["64 GB"], prompt=prompt)
+        host.is_tty = True
+        code = self.main(host, "setup", "--dry-run", "--model", "qwen4", "--service", "no")
+        self.assertEqual(code, 0, "\n".join(host.lines))
+        self.assertEqual(prompt.asked.count("Listen address"), 2)
+        self.assertIn("Use an API key?", prompt.asked)
+        self.assertIn("http://169.254.1.2:8790", "\n".join(host.lines))
+
+    def test_interactive_saved_lan_bind_defaults_to_yes_and_keeps_address(self):
+        add_engine(self.repo, *FAMILIES)
+        self.assertEqual(self.main(self.host(HOSTS["64 GB"]), "setup", "--yes", "--model", "qwen4", "--bind", "169.254.1.2"), 0)
+        prompt = FakePrompt()
+        host = self.host(HOSTS["64 GB"], prompt=prompt)
+        host.is_tty = True
+        code = self.main(host, "setup", "--dry-run", "--model", "qwen4", "--service", "no")
+        self.assertEqual(code, 0, "\n".join(host.lines))
+        self.assertIn("Listen address", prompt.asked)
+        self.assertIn("http://169.254.1.2:8790", "\n".join(host.lines))
+
+    def test_interactive_saved_lan_bind_with_api_key_preserves_auth_on_enter(self):
+        add_engine(self.repo, *FAMILIES)
+        self.assertEqual(
+            self.main(self.host(HOSTS["64 GB"]), "setup", "--yes", "--model", "qwen4", "--bind", "169.254.1.2", "--api-key"),
+            0,
+        )
+        prompt = FakePrompt()
+        host = self.host(HOSTS["64 GB"], prompt=prompt)
+        host.is_tty = True
+        code = self.main(host, "setup", "--model", "qwen4", "--service", "no")
+        self.assertEqual(code, 0, "\n".join(host.lines))
+        self.assertIn("Use an API key?", prompt.asked)
+        self.assertIsNotNone(self.config()["api_key_file"])
+        self.assertIn("--api-key-file", self.serve())
+
+    def test_interactive_saved_ipv6_loopback_preserved_on_enter(self):
+        add_engine(self.repo, *FAMILIES)
+        self.assertEqual(self.main(self.host(HOSTS["64 GB"]), "setup", "--yes", "--model", "qwen4", "--bind", "::1"), 0)
+        prompt = FakePrompt()
+        host = self.host(HOSTS["64 GB"], prompt=prompt)
+        host.is_tty = True
+        code = self.main(host, "setup", "--dry-run", "--model", "qwen4", "--service", "no")
+        self.assertEqual(code, 0, "\n".join(host.lines))
+        self.assertNotIn("Listen address", prompt.asked)
+        self.assertIn("http://[::1]:8790", "\n".join(host.lines))
+
+    def test_interactive_asks_sidecars_before_folders_port_and_network(self):
+        add_engine(self.repo, *FAMILIES)
+        for alias, sidecar_q in (("nemochonk", "Turn on the abliterated mode"),
+                                  ("qwen4", "Turn on the abliterated mode"),
+                                  ("flash-next", "Build the 16-bit n-gram table")):
+            with self.subTest(alias=alias):
+                prompt = FakePrompt()
+                host = self.host(HOSTS["128 GB"], prompt=prompt)
+                host.is_tty = True
+                code = self.main(host, "setup", "--dry-run", "--model", alias, "--service", "no")
+                self.assertEqual(code, 0, "\n".join(host.lines))
+                sidecar_pos = next(i for i, q in enumerate(prompt.asked) if q.startswith(sidecar_q))
+                port_pos = prompt.asked.index("Server port")
+                net_pos = prompt.asked.index("Will other machines use this server?")
+                self.assertLess(sidecar_pos, port_pos, prompt.asked)
+                self.assertLess(sidecar_pos, net_pos, prompt.asked)
+                folder_positions = [i for i, q in enumerate(prompt.asked) if q.startswith("Folder for the model files")]
+                if folder_positions:
+                    self.assertLess(sidecar_pos, folder_positions[0], prompt.asked)
 
     def test_bad_combinations_exit_2(self):
         for args in (("--model", "qwen4", "--pack", "4.05"), ("--model", "qwen4", "--layout", "long"), ("--model", "nope"),
