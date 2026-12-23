@@ -250,6 +250,13 @@ inline double ParseKvColdMaxIdleSeconds(std::string_view value) {
   return ParseKvSeconds(value, "--kv-cold-max-idle-seconds must be finite and nonnegative");
 }
 
+// The age limit works only through idle contraction, so a delay of 0 leaves it without effect.
+inline void CheckKvColdMaxIdle(double idle_shrink_seconds, double cold_max_idle_seconds) {
+  if (cold_max_idle_seconds > 0.0 && idle_shrink_seconds == 0.0)
+    throw ServeEnded(CRUCIBLE_E_INVALID_ARGUMENT, 2,
+                     "--kv-cold-max-idle-seconds needs idle contraction (--kv-idle-shrink-seconds above 0)");
+}
+
 class ServeBackend {
  public:
   virtual ~ServeBackend() = default;

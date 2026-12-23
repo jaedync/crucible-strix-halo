@@ -116,6 +116,7 @@ Settings ParseArgs(const ServeConfig& config) {
     }
   }
   if (!seen.contains("--streams")) throw std::runtime_error("batch-v1 requires --streams");
+  CheckKvColdMaxIdle(session.kv_idle_shrink_seconds, session.kv_cold_max_idle_seconds);
   if (!seen.contains("--ctx")) load.context = kContextLimit;
   if (seen.contains("--no-mtp")) load.mtp_window = 0;
   if (replay && !session.cache_mib) throw std::runtime_error("session replay needs --conversation-cache-mib");

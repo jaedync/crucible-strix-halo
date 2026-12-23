@@ -352,11 +352,16 @@ class NemoSession final : public ffi::SessionBackend {
   }
   void TickMaintenance() override {
     if (!paged_ || !kv_pool_ || poisoned_) return;
-    NotePoolBytes();
-    DrainSpillCompletions();
-    EnqueueProvenWriteThroughs();
-    MaybeContractSegments();
-    PruneOrphanedOffGridCheckpoints();
+    try {
+      NotePoolBytes();
+      DrainSpillCompletions();
+      EnqueueProvenWriteThroughs();
+      MaybeContractSegments();
+      PruneOrphanedOffGridCheckpoints();
+    } catch (...) {
+      poisoned_ = true;
+      throw;
+    }
   }
   std::string KvPoolReleaseJson(uint32_t target_segments) override {
     if (!paged_ || !kv_pool_ || poisoned_) return {};
@@ -372,7 +377,7 @@ class NemoSession final : public ffi::SessionBackend {
     }
   }
   std::string KvPoolStatusJson() override {
-    if (!paged_ || !kv_pool_) return {};
+    if (!paged_ || !kv_pool_ || poisoned_) return {};
     DrainSpillCompletions();
     const auto counts = kv_pool_->Counts();
     const auto& stats = kv_pool_->Stats();

@@ -885,6 +885,35 @@ void TestBatchSessionAndCommandLoopUnifiedKv() {
     CHECK(out.lines.size() == 2);
     CHECK(idle_ctrl.Pool().AllocatedSegments() == (busy ? 2u : 1u));
   }
+
+  // 9) #334: maintenance can move pages, so an exception in it leaves the state uncertain and stops the loop.
+  for (const char* op : {"ping", "kv_pool_status"}) {
+    MockQsaKvSlab slab2(kPageBytes, kGdnBytes, 4);
+    QsaUnifiedKvController fail_ctrl(slab2, opts);
+    fail_ctrl.SetHostPressureOverrideForTest(nemochonk::HostPressureSample{64ULL << 30, 0.0, true});
+    BatchSession<PooledMockEngine> fail_session(engine, 4);
+    fail_session.SetUnifiedKvPool(&fail_ctrl);
+    BatchCommandLoop<PooledMockEngine> fail_loop(engine, fail_session, 512, out);
+    CHECK(fail_ctrl.OpenRequest(90, 3, 90, kLocalTenant, MakeTokens(3000, 384), {}, "auto").ok);
+    fail_ctrl.ReleaseSlot(3, 384, /*keep_in_cache=*/false);
+    CHECK(fail_ctrl.Pool().AllocatedSegments() == 2);
+    int probes = 0;
+    fail_ctrl.SetHostPressureOverrideForTest(std::nullopt);
+    fail_ctrl.SetHostPressureProbeForTest([&]() -> nemochonk::HostPressureSample {
+      ++probes;
+      throw std::runtime_error("injected maintenance failure");
+    });
+    out.lines.clear();
+    CHECK(!fail_loop.Handle(std::string(R"({"op":")") + op + R"("})", false));
+    CHECK(probes == 1 && fail_session.Poisoned());
+    CHECK(out.lines.size() == 2);
+    CHECK(out.lines[0].find("injected maintenance failure") != std::string::npos);
+    CHECK(out.lines[0].find(R"("recoverable":false)") != std::string::npos);
+    // A poisoned session leaves the pool alone and reports no pool.
+    fail_session.TickMaintenance();
+    CHECK(fail_session.KvPoolStatusJson().find(R"("supported":false)") != std::string::npos);
+    CHECK(probes == 1);
+  }
   CHECK(ctrl.Pool().Counts().active_unique_pages == 0);
   std::printf("PASS TestBatchSessionAndCommandLoopUnifiedKv\n");
 }

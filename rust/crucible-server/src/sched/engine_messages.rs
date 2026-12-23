@@ -8,9 +8,10 @@ pub const PREFIXES: [&str; 3] =
     ["duplicate request field: ", "MTP cache allocation failed: ", "MTP cache initialization failed: "];
 
 /// server/engine_messages.py: KNOWN
-pub const KNOWN: [&str; 372] = [
+pub const KNOWN: [&str; 373] = [
     "--dflash is only supported on Qwen4 GPU builds",
     "--kv-cold-max-idle-seconds must be finite and nonnegative",
+    "--kv-cold-max-idle-seconds needs idle contraction (--kv-idle-shrink-seconds above 0)",
     "--kv-idle-shrink-seconds must be finite and nonnegative",
     "--kv-min-segments must be in [0,256]",
     "--pd-native send requires --session-replay 0 or a state directory with slot resume and checkpoints disabled",
@@ -436,7 +437,7 @@ mod tests {
 
     #[test]
     fn test_known_messages_are_sorted() {
-        assert_eq!(KNOWN.len(), 372);
+        assert_eq!(KNOWN.len(), 373);
         assert!(KNOWN.windows(2).all(|w| w[0] < w[1]), "sorted for the binary search");
     }
 

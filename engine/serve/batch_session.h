@@ -713,11 +713,17 @@ class BatchSession {
   void SetUnifiedKvPool(QsaUnifiedKvController* pool) { kv_pool_ = pool; }
   bool UnifiedKvPoolOn() const { return kv_pool_ != nullptr; }
   void TickMaintenance() {
-    if (kv_pool_ && !poisoned_) kv_pool_->TickMaintenance();
+    if (!kv_pool_ || poisoned_) return;
+    try {
+      kv_pool_->TickMaintenance();
+    } catch (...) {
+      poisoned_ = true;
+      throw;
+    }
   }
   std::string KvPoolStatusJson() {
-    return kv_pool_ ? kv_pool_->KvPoolStatusJson()
-                    : std::string(R"({"object":"crucible.kv_pool","schema_version":1,"supported":false})");
+    return kv_pool_ && !poisoned_ ? kv_pool_->KvPoolStatusJson()
+                                  : std::string(R"({"object":"crucible.kv_pool","schema_version":1,"supported":false})");
   }
   std::string KvPoolReleaseJson(uint32_t target_segments) {
     if (!kv_pool_) return kKvPoolReleaseUnsupportedJson;
