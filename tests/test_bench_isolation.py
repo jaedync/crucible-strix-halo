@@ -83,6 +83,8 @@ def scan(root=ROOT):
 # bench program). After an earlier change (s2-guard 6f17774a, train 20): 13 files have `#define main` (the 6 cross-source
 # engine harnesses and the 7 that include another bench program); 18 files read internals (122 reads); 13 schedule
 # literals in 8 bench files.
+# tests/spec_span_parity_gpu_test.hip (2026-12-22) needs Engine: it rolls back and restores the side rows of a verify
+# span and compares logits. It reads 2 internals, the save and the restore of the conversation state.
 # Targets: main 13 after S2, internal 0 and
 # schedule 0; engine only down.
 ALLOWED = {
@@ -130,6 +132,7 @@ ALLOWED = {
     'tests/draft_defaults_test.hip': {'engine': 1},
     'tests/draft_head_api_test.hip': {'engine': 1},
     'tests/prefill_stride_test.hip': {'main': 1},
+    'tests/spec_span_parity_gpu_test.hip': {'engine': 1, 'internal': 2},
 }
 
 

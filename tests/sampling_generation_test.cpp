@@ -223,7 +223,8 @@ static void WideCopies() {
   std::vector<float> stack((kMaxRows + 1) * kWide), carry(kWide);
   const auto copy = [](float* dst, const float* src, size_t n) { std::copy_n(src, n, dst); };
   // The highest target logit after 0 is always token 0. A forced top-1 draw
-  // produces a full span and exercises the KV-only prefix before the next step.
+  // accepts every copy, so the depth goes 7, 11, 12 (span - 1), and the last step takes the three tokens left.
+  // A span past eight rows also exercises the KV-only prefix before the next step.
   const std::vector<int> prompt(32, 0);
   SampledGenerationOptions o;
   o.n = 89;
@@ -232,7 +233,7 @@ static void WideCopies() {
   o.spec = o.lookup = 7;
   auto run = [&] { return GenerateSampled(engine, prompt, o, stack.data(), carry.data(), copy, [](int) {}, metrics); };
   const auto wide = run();
-  assert(wide.forwards == 7 && wide.lookup_accepted == 81);
+  assert(wide.forwards == 8 && wide.lookup_accepted == 80);
   o.spec = 0;
   assert(run().ids == wide.ids);
 }

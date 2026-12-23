@@ -51,12 +51,13 @@ def scheduled_body(source, name):
         if reference.count(binding) != 1:
             raise ValueError('the GDN state binding changed; review the persistent adapter')
         reference = reference.replace(binding, '', 1)
-        # The pending-row stride of the argument type: the persistent caller holds one trunk GdnArgs (kMaxRows; it
-        # never runs with a verify span, CRUCIBLE_SPEC_SPAN).
-        stride = '\n  constexpr int PEND = kGdnPendRows<Args>;  // pending rows per head in a.pend'
-        if reference.count(stride) != 1:
-            raise ValueError('the GDN pending stride changed; review the persistent adapter')
-        reference = reference.replace(stride, '\n  constexpr int PEND = kMaxRows;  // pending rows per head in a.pend', 1)
+        # The persistent caller runs one row with no replay, so its pending rows are in the first part of a.pend.
+        # That part has the stride of kMaxRows rows with and without a verify span (gdn_pend.h).
+        for row in ('i', '(r - a.commit)'):
+            place = f"a.pend + GdnPendAt<Args>(h, {row.strip('()')})"
+            if reference.count(place) != 1:
+                raise ValueError('the GDN pending stride changed; review the persistent adapter')
+            reference = reference.replace(place, f'a.pend + ((size_t)h * kMaxRows + {row}) * kPend', 1)
     result = adapt(reference)
     # Lookahead progress belongs to the per-op kernels; the persistent side
     # requires the lookahead off, so it publishes nothing.

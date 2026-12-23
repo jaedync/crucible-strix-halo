@@ -522,6 +522,8 @@ pub fn decide_auto_state_dir(probe: Result<StateDirProbe, String>) -> Result<(Pa
 
 enum FitCheck {
     Ok,
+    /// The layout also fits with this larger prefill pass.
+    Prefill(i64),
     UmaRefused(String),
     HardError(String),
 }
@@ -553,6 +555,15 @@ fn step_down_glm_defaults(
         }
     }
     false
+}
+
+// A larger pass must not cost a stream, context or cache. The engine keeps 2,048 rows when this returns None.
+// A 4,096-row pass takes about 5.3 s against 2.8 s, and other streams wait for it, so only one stream gets it.
+fn glm_prefill_default(
+    run: memory_fit::GlmRun, streams: i64, ctx: i64, fits: impl Fn(memory_fit::GlmRun) -> bool,
+) -> Option<i64> {
+    let wide = memory_fit::GlmRun { prefill: super::glm5next_fit::WIDE_PREFILL, ..run };
+    (run.prefill == 0 && !run.exact && streams == 1 && ctx >= wide.prefill && fits(wide)).then_some(wide.prefill)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -670,12 +681,13 @@ fn check_family_uma_fit(
             }
             if fp.weights_bytes > 0 {
                 let full_streams = eff_streams - eff_short_streams;
-                let check = |streams: i64, cache| {
+                let layout = |streams: i64, cache, run| {
                     memory_fit::glm5next_layout_fits_uma(
                         budget, fp.weights_bytes, reserve_bytes.saturating_add_signed(kv_delta), cfg,
                         streams - eff_short_streams, eff_ctx, eff_short_streams, eff_short_ctx, cache, run,
                     )
                 };
+                let check = |streams, cache| layout(streams, cache, run);
                 if let Err(need) = check(eff_streams, eff_cache) {
                     if kv_delta > 0 && step_down_glm_defaults(rec, parsed, |n, mib| check(n, mib).is_ok()) {
                         return FitCheck::Ok;
@@ -689,6 +701,9 @@ fn check_family_uma_fit(
                         budget as f64 / (1u64 << 30) as f64,
                         host.class.label()
                     ));
+                }
+                if let Some(rows) = glm_prefill_default(run, eff_streams, eff_ctx, |wide| layout(eff_streams, eff_cache, wide).is_ok()) {
+                    return FitCheck::Prefill(rows);
                 }
             }
         }
@@ -1189,12 +1204,14 @@ fn prepare_for_backend(
                 }
             }
             let degrade_this = can_degrade && try_vision;
-            match check_family_uma_fit(
+            let fit = check_family_uma_fit(
                 host, &fp, qsa, &moe, &mut rec, &flags, &parsed, run, inject_ctx,
                 kv_delta,
-            ) {
-                FitCheck::Ok => {
-                    resolved = Some((fp, rec, idx_try > 0, inject_short, ple_margin_note, paged_qsa));
+            );
+            let prefill = if let FitCheck::Prefill(rows) = fit { Some(rows) } else { None };
+            match fit {
+                FitCheck::Ok | FitCheck::Prefill(_) => {
+                    resolved = Some((fp, rec, idx_try > 0, inject_short, ple_margin_note, paged_qsa, prefill));
                     break;
                 }
                 FitCheck::UmaRefused(msg) => {
@@ -1206,7 +1223,7 @@ fn prepare_for_backend(
                 FitCheck::HardError(msg) => return Err(msg),
             }
         }
-        if let Some((fp, rec, vision_degraded, inject_short, ple_margin_note, paged_qsa)) = resolved {
+        if let Some((fp, rec, vision_degraded, inject_short, ple_margin_note, paged_qsa, prefill)) = resolved {
             if vision_degraded {
                 let insert_pos = usize::from(!out.is_empty());
                 out.insert(insert_pos, "--no-vision".into());
@@ -1255,6 +1272,10 @@ fn prepare_for_backend(
                 injected.push("--host-reserve-mib".into());
                 injected.push(chosen_reserve_mib.to_string());
                 applied.push(format!("--host-reserve-mib {chosen_reserve_mib}"));
+            }
+            if let Some(rows) = prefill.filter(|_| parsed.get("prefill").is_none()) {
+                injected.extend(["--prefill".into(), rows.to_string()]);
+                applied.push(format!("--prefill {rows}"));
             }
             if let Some(note) = ple_margin_note {
                 notes.push(note);
@@ -2369,6 +2390,63 @@ mod tests {
     }
 
     #[test]
+    fn one_glm_stream_prefills_4096_rows_only_when_the_same_layout_still_fits() {
+        let dir = std::env::temp_dir().join(format!("crucible-zc-glm-prefill-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config.json"), r#"{"model_type":"glm5_next"}"#).unwrap();
+        std::fs::write(dir.join("model.safetensors.index.json"), r#"{"metadata":{"total_size":64424509440}}"#).unwrap();
+        let prepare = |available_kb: u64, extra: &[&str]| {
+            let host = HostMemory {
+                mem_total_kb: Some(124 << 20), mem_available_kb: Some(available_kb), hard_cap_kb: None,
+                kfd_gfx: vec![], class: MemoryClass::Full128G,
+            };
+            let mut argv = ["crucible", "--offline", "--no-auto-mtp", dir.to_str().unwrap()].map(String::from).to_vec();
+            argv.extend(extra.iter().map(|s| s.to_string()));
+            prepare_for_backend(&argv, None, &host, &Default::default(), &Default::default(), true)
+        };
+        let count = |prep: &PreparedServe, flag: &str| prep.argv.iter().filter(|a| *a == flag).count();
+        let has = |prep: &PreparedServe, flag: &str, value: &str| prep.argv.windows(2).any(|w| w == [flag, value]);
+
+        let roomy = prepare(120 << 20, &["--streams", "1"]).unwrap();
+        assert!(has(&roomy, "--prefill", "4096"), "{:?}", roomy.argv);
+        assert_eq!(count(&prepare(120 << 20, &["--streams", "2"]).unwrap(), "--prefill"), 0);
+        // An explicit value stays the only one. Zero selects the engine default.
+        for rows in ["0", "2048", "4096"] {
+            let prep = prepare(120 << 20, &["--streams", "1", "--prefill", rows]).unwrap();
+            assert!(has(&prep, "--prefill", rows) && count(&prep, "--prefill") == 1, "{:?}", prep.argv);
+        }
+        assert_eq!(count(&prepare(120 << 20, &["--streams", "1", "--ctx", "2048"]).unwrap(), "--prefill"), 0);
+
+        // Find the least memory that starts this layout. The wide pass needs exactly its workspace on top.
+        let layout = ["--streams", "1", "--ctx", "262144", "--conversation-cache-mib", "2048"];
+        let least = |wide: bool| {
+            let (mut low, mut high) = (0u64, 120 << 20);
+            while low + 1 < high {
+                let mid = (low + high) / 2;
+                let ok = prepare(mid, &layout).is_ok_and(|p| !wide || count(&p, "--prefill") == 1);
+                if ok { high = mid } else { low = mid }
+            }
+            high
+        };
+        let (narrow_kb, wide_kb) = (least(false), least(true));
+        assert_eq!((wide_kb - narrow_kb) * 1024, 4_921_775_872 - 3_184_981_760);
+        for flag in ["--streams", "--ctx", "--conversation-cache-mib"] {
+            assert_eq!(count(&prepare(narrow_kb, &layout).unwrap(), flag), 1);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn exact_glm_keeps_the_engine_prefill() {
+        let run = memory_fit::GlmRun { exact: true, ..Default::default() };
+        assert_eq!(glm_prefill_default(run, 1, 262_144, |_| true), None);
+        let run = memory_fit::GlmRun { exact: false, ..run };
+        assert_eq!(glm_prefill_default(run, 1, 262_144, |_| true), Some(4096));
+        assert_eq!(glm_prefill_default(run, 4, 262_144, |_| true), None);
+        assert_eq!(glm_prefill_default(run, 1, 262_144, |_| false), None);
+    }
+
+    #[test]
     fn opt_in_loop_adapter_prices_cache_before_stream_selection() {
         let dir = std::env::temp_dir().join(format!("crucible-zc-loop-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -2416,8 +2494,8 @@ mod tests {
         // ServeBytes charges 20,741,830,656 bytes with one short slot, or 19,211,008,000 with bounded MTP.
         // Charge 428,371,200 more bytes for phase routes. Spans above eight double the pending GDN rows.
         let expected = match std::env::var("CRUCIBLE_SPEC_SPAN").as_deref() {
-            Ok("9" | "10" | "11" | "12" | "13" | "14" | "15" | "16") => [0, 260, 1720],
-            _ => [0, 290, 1750],
+            Ok("8") => [0, 290, 1750],
+            _ => [0, 260, 1720],
         };
         assert_eq!([cache(false, "0"), cache(true, "0"), cache(true, "4096")], expected);
 

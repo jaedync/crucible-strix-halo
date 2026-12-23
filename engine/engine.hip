@@ -4421,16 +4421,8 @@ class Engine {
   // m_.native_fp8_bf16. Auto enables BF16 ik_pool on EXL3 checkpoints while keeping FP32 on FP8 checkpoints.
   bool qsa_pool_bf16_ = false;
   int qsa_kv_layout_ = kQsaKvLayoutFp16;
-  // CRUCIBLE_SPEC_SPAN (runtime/spec_span.h): rows of one single-session verify span, and the pending GDN rows per head
-  // of every sequence (16 with a span). GdnVerifyKernel keeps the 8-row stride, so the two switches do not combine.
-  const int span_rows_ = [] {
-    const int n = SpecSpanRows();
-    if (n > kMaxRows && GdnVerifyMinRows() > 0) {
-      crucible::SwitchFatal("CRUCIBLE_SPEC_SPAN above 8 needs CRUCIBLE_GDN_VERIFY=0");
-    }
-    return n;
-  }();
-  const int pend_rows_ = SpecPendRows(span_rows_);
+  // CRUCIBLE_SPEC_SPAN (runtime/spec_span.h): rows of one single-session verify span.
+  const int span_rows_ = SpecSpanRows();
   RingMode ring_mode_ = [] {
     const char* v = crucible::SwitchText("CRUCIBLE_DECODE_RING");
     if (v && std::string(v) == "0") return kRingOff;

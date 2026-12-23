@@ -88,6 +88,40 @@ build/crucible serve ~/models/GLM-5.3-Flash-exl3-sc_2.60bpw --port 8790 --vision
 
 ## Measured performance and gates
 
+### After v0.53.0 (prefill of 32 to 511 rows, and `--prefill 4096` with one stream)
+
+As of Dec 22, 2026 (Radeon 8060S `gfx1151`, 128 GB UMA, ROCm 10.2, `performance` profile, `GLM-5.3-Flash-EXL3-91GB`):
+
+- **Kernels:** Expert groups of 1 to 32 rows keep 4 weight tiles in flight for each output column. `K=6` projections of
+  16 to 511 rows load the next activations one step ahead. The WMMA operands and their order stay the same.
+- **Launcher default:** `crucible serve` selects `--prefill 4096` when the server has one stream, the context has 4,096
+  tokens or more, and the same context and cache also fit with the larger workspace (1.62 GiB more peak GTT). An explicit
+  `--prefill` stays as given. With more streams the default stays 2,048: other streams wait for each prefill pass, and a
+  pass of 4,096 rows takes 5.3 s against 2.8 s. `CRUCIBLE_EXACT=1` also keeps 2,048.
+
+Medians of 4 process launches for each arm, in interleaved order, with equal token IDs in all cells:
+
+| Prefill | v0.53.0 | New kernels, `--prefill 2048` | New kernels, `--prefill 4096` |
+| --- | ---: | ---: | ---: |
+| Cold, 16 tokens | 94.8 tok/s | 94.8 tok/s (+0.0%) | 94.7 tok/s (-0.0%) |
+| Cold, 32 tokens | 98.1 tok/s | 107.2 tok/s (+9.3%) | 106.9 tok/s (+9.0%) |
+| Cold, 64 tokens | 155.9 tok/s | 164.6 tok/s (+5.6%) | 164.3 tok/s (+5.4%) |
+| Cold, 128 tokens | 174.6 tok/s | 248.4 tok/s (+42.3%) | 247.9 tok/s (+42.0%) |
+| Cold, 256 tokens | 272.8 tok/s | 412.4 tok/s (+51.2%) | 413.8 tok/s (+51.7%) |
+| Cold, 512 tokens | 467.6 tok/s | 491.6 tok/s (+5.1%) | 491.9 tok/s (+5.2%) |
+| Cold, 1,024 tokens | 616.6 tok/s | 629.8 tok/s (+2.1%) | 629.9 tok/s (+2.2%) |
+| Cold, 4,096 tokens | 709.8 tok/s | 717.0 tok/s (+1.0%) | 771.9 tok/s (+8.8%) |
+| Cold, 16,384 tokens | 695.3 tok/s | 703.0 tok/s (+1.1%) | 759.1 tok/s (+9.2%) |
+| 256 tokens after 4,096 cached | 964 ms | 651 ms (+48.2%) | 652 ms (+47.9%) |
+| 16,384 tokens after 4,096 cached | 24.75 s | 24.11 s (+2.7%) | 22.26 s (+11.2%) |
+
+- **Decode (MTP-3, 1 and 4 streams):** The rates stay within 1% of v0.53.0. Peak GTT stays 97.17 GiB at `--prefill 2048`.
+- **Parity:** `tests/glm5next/prefill_logits_gpu.cc` writes all logits of 15 prompt lengths (16 to 16,384 tokens) and 3 decode
+  steps. The files equal those of v0.53.0 bit for bit, in default and exact mode, with 2,048 and with 4,096 rows.
+- **2,048 against 4,096 rows:** 56 of 60 logit rows are bit-equal. The rows at 16,384 tokens differ with `KL <= 2.9e-7`
+  and the same top token. The KL limit of the default prefill is `1.49e-6`.
+- **Registers:** `266/266` kernels report `SCRATCH=0, VSPILL=0, SSPILL=0`.
+
 ### v0.44.11 (decode WMMA, restore, and stream loader hardening)
 
 As of `v0.44.11` (Dec 12, 2026, ROCm 10.2), GLM-5.3-Flash skips the unused `Glm5NextExl3InDirectKernel` launch before `K=6` WMMA (`gpu_exl3_kernels.h`), propagates `used_q2` explicitly in `RunMtpStepCoreGpu`, guards stream-loader thread spawning and partial OOM cleanup, adds per-chunk `POSIX_FADV_DONTNEED` eviction on dtype-converting ops, and enforces byte-tail and alignment checks in `Glm5NextRestoreVerifyKernel` (`188/188` zero-spill kernels, `7/7` `CRUCIBLE_EXACT=1` parity, ASan+UBSan `test_glm5next_stream_loader` pass; 2-round ABAB decode parity vs `v0.44.10`: `15.86` `C=1` AR, `25.51` `C=1` MTP-3 greedy, `41.28 tok/s` `C=4` MTP-3 sampled at `-0.8 W`).

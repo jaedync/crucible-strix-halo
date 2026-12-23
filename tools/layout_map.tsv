@@ -248,6 +248,7 @@ bench/kernels/moe_flow.h	bench/kernels/moe_flow.h	bench	Bench-only kernel header
 engine/layers/moe_b128.h	engine/layers/moe_b128.h	layers	Exact decode expert bodies with b128 (Q4) and b64 (B64) weight loads (CRUCIBLE_MOE_B128).	New file (moe-b128).
 engine/layers/gdn_verify.h	engine/layers/gdn_verify.h	layers	Exact GDN verify core: row waves compute every row input, state waves run the recurrence with no block barrier per row (CRUCIBLE_GDN_VERIFY).	New file (gdn-verify).
 engine/layers/gdn_verify_switch.h	engine/layers/gdn_verify_switch.h	layers	Resolution of CRUCIBLE_GDN_VERIFY (0 off, 1..8 row threshold) and the row test; host only.	New file (gdn-verify).
+engine/layers/gdn_pend.h	engine/layers/gdn_pend.h	layers	Layout of the pending GDN rows with a verify span: rows 0..7 keep their place, rows 8..15 follow; host only.	New file (adaptive span).
 engine/runtime/spec_span.h	engine/runtime/spec_span.h	runtime	Rows of one single-session verify span (CRUCIBLE_SPEC_SPAN): resolution, pending GDN rows, request depth map, PLE side rows, MTP trim passes.	New file.
 engine/layers/moe_sg.h	engine/layers/moe_sg.h	layers	Exact stream-grid decode expert stage: one launch for gate/up, mid and down, b128 weight loads (CRUCIBLE_MOE_B128=12, the default, and 3).	New file (moe-b128).
 engine/layers/moe_sg_stage.h	engine/layers/moe_sg_stage.h	layers	Unified fused-stage stream-grid decode MoE kernel for R=1..4 (CRUCIBLE_MOE_B128=13): route, unique, on-the-fly WHT, b128 gate/up/mid/down with LookaheadHold, and fused combine.	New file (v0.44.7).

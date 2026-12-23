@@ -159,7 +159,6 @@ __device__ __forceinline__ void PersistentGdn(ComputeContext& ct, int task, GdnA
   using StateT = float;
   static_assert(sizeof(StateT) == sizeof(float) || sizeof(StateT) == sizeof(uint16_t));
   constexpr bool kBf16State = sizeof(StateT) == sizeof(uint16_t);
-  constexpr int PEND = kMaxRows;  // pending rows per head in a.pend
   __shared__ float qs[128], ks[128], red[8], ob[128], part[2][128];
   const int h = task, t = ct.t, j = t & 127, hf = t >> 7, kh = h / kGdnVPerK;
   const int chq = kh * kGdnDim + j, chk = kGdnKeyWidth + kh * kGdnDim + j, chv = 2 * kGdnKeyWidth + h * kGdnDim + j;
@@ -201,7 +200,7 @@ __device__ __forceinline__ void PersistentGdn(ComputeContext& ct, int task, GdnA
   // update they computed there, so rollback costs no state traffic and the
   // committed state is bitwise what serial decoding would hold.
   for (int i = 0; i < a.replay; ++i) {
-    const float* pe = a.pend + ((size_t)h * PEND + i) * kPend;
+    const float* pe = a.pend + ((size_t)h * kMaxRows + i) * kPend;
     if (t < 128) ks[t] = pe[t];
     ComputeBarrier(ct);
     const float decay = pe[256], beta = pe[257], cv = pe[128 + j];
@@ -276,7 +275,7 @@ __device__ __forceinline__ void PersistentGdn(ComputeContext& ct, int task, GdnA
     const float decay = expf(A * softplus);
     const float beta = Sigmoid(pb);
     if (r >= a.commit) {
-      float* pe = a.pend + ((size_t)h * PEND + (r - a.commit)) * kPend;
+      float* pe = a.pend + ((size_t)h * kMaxRows + (r - a.commit)) * kPend;
       if (t < 128) {
         pe[t] = ks[t];
         pe[128 + t] = cv;

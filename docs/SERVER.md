@@ -604,7 +604,7 @@ On Flash-Next, greedy output is the same for every run of a request, and a sampl
 the same tokens each time. Sampled output changes with the `seed` field. On Qwen4 (`v0.42.9` release binary), greedy
 server runs matched 32 of 32 requests at 1, 4, and 8 sessions (`--spec 0` and default speculation) on FP8, `4.08`, and
 `5.05`, and seeded sampled requests with default speculation matched at 4 vs 1 sessions on FP8 and `4.08` (32 of 32);
-for the `CRUCIBLE_SPEC_SPAN=13` EXL3 known limit and full details, see
+for the full details, see
 [docs/QWEN4.md](QWEN4.md#batch-exactness).
 
 ### Sampling and expert counts by phase

@@ -4,6 +4,9 @@ use super::mtp_fetch::read_safetensors_header;
 use crucible_chat::Value;
 use std::path::Path;
 
+/// Prefill rows that the launcher selects when the whole layout still fits. The engine default is 2,048.
+pub(super) const WIDE_PREFILL: i64 = 4096;
+
 #[derive(Clone, Copy, Debug)]
 pub struct GlmRun {
     pub prefill: i64,

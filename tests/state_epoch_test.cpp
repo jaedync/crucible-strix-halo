@@ -61,7 +61,7 @@ void RuleTable() {
   assert(classed == ruled.size());
   // Names outside the registry stay in the identity.
   assert(StateSwitchInIdentity("CRUCIBLE_NOT_A_SWITCH"));
-  // A verify span above 8 rows stores 16 pending GDN rows a head and up to 13 replay rows (runtime/spec_span.h).
+  // A verify span above 8 rows stores 16 pending GDN rows a head and up to 15 replay rows (runtime/spec_span.h).
   assert(StateSwitchInIdentity("CRUCIBLE_SPEC_SPAN"));
   // Spot checks of both sides.
   for (const char* in : {"CRUCIBLE_EXACT_RESUME", "CRUCIBLE_PF_LAUNCH_ROWS", "CRUCIBLE_DRAFT_CHAIN", "CRUCIBLE_DRAFT_HEAD",

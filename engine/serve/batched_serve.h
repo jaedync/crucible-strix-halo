@@ -1542,7 +1542,8 @@ class BatchSpecDecoder : public BatchMtpSlots {
     hooks.want = [this](uint64_t id, int last) {
       const State& s = states_.at(id);
       if ((s.mtp_off && !s.dflash) || s.history.Empty() || s.history.Back() != last) return 0;
-      return int(Lookup(s, std::max(s.spec, s.lookup)).size());
+      // Packed spans hold kMaxRows rows, so a wide solo copy depth does not rank a request before the others.
+      return int(Lookup(s, std::min(kMaxRows - 1, std::max(s.spec, s.lookup))).size());
     };
     hooks.propose = [this](uint64_t id, int last, size_t remaining, uint64_t position, int cap) {
       State& s = states_.at(id);
@@ -1657,6 +1658,7 @@ class BatchSpecDecoder : public BatchMtpSlots {
     std::vector<int> ids, ctoks;
     std::vector<int> stops;      // the request's stop IDs: no draft follows one (draft_stop.h)
     crucible::LookupIndex history;  // prompt and emitted tokens (prompt lookup)
+    crucible::CopySpan copy;     // the rule for `lookup`, the copy depth of the next step (spec_span.h)
     bool value = false;          // draft_value: chain length by expected tokens per ms
     crucible::DraftCalibration greedy_cal = crucible::DraftCalibration::ForTarget(),
                                sampled_cal = crucible::DraftCalibration::ForTarget();
@@ -1683,14 +1685,14 @@ class BatchSpecDecoder : public BatchMtpSlots {
   };
   void Open(uint64_t id, int slot, const crucible::ServeRequest& r, size_t cached) {
     State state;
-    // CRUCIBLE_SPEC_SPAN: a request at spec 7 drafts up to span - 1 tokens in a solo step (spec_span.h).
-    state.slot = slot; state.spec = crucible::SpanDraftDepth(r.spec, engine_.SpanRows()); state.draft_q = float(r.draft_q); state.ids = r.ids; state.stops = r.stop_ids;
+    state.slot = slot; state.spec = r.spec; state.draft_q = float(r.draft_q); state.ids = r.ids; state.stops = r.stop_ids;
     state.sampling = r.sampling;
     state.phases = r;
     state.phase = r.Initial();
     state.penalties = crucible::sampling::RequestPenalties(r.ids, r.sampling, r, kVocab);
-    // The lookup copy depth maps as spec does: the serve default (7, server/backend.py LOOKUP_DEPTH) copies up to span - 1.
-    state.lookup = crucible::SpanDraftDepth(r.lookup, engine_.SpanRows()); state.lookup_min = r.lookup_min;
+    // The serve default (7, server/backend.py LOOKUP_DEPTH) copies up to span - 1 tokens in a solo step.
+    state.copy = crucible::CopySpan(r.lookup, engine_.SpanRows());
+    state.lookup = state.copy.Depth(); state.lookup_min = r.lookup_min;
     state.value = r.draft_value != 0;
     state.tally.detail = r.draft_detail != 0;
     state.grammar = r.grammar;
@@ -1707,6 +1709,7 @@ class BatchSpecDecoder : public BatchMtpSlots {
       // Checkpoints contain only the verified target. A fresh draft suffix cannot read a prior tenant's KV.
       engine_.DFlashStart(slot, int(r.ids.size()));
       state.dflash = true;
+      state.spec = crucible::SpanDraftDepth(r.spec, crucible::NeuralSpanRows(engine_.SpanRows()));
       state.mtp_off = true;
       state.value = false;
       // HTTP API defaults omitted draft_q to kDefaultDraftQ (0.30, MTP default); route default DFlash2
@@ -1961,7 +1964,7 @@ class BatchSpecDecoder : public BatchMtpSlots {
   // A solo step is one proposal, one verify pass of its own rows, and one acceptance (G6a). Packed verification
   // (G6d) runs the same Propose and Accept around one shared pass, so both apply the same policy.
   std::vector<int> Solo(State& s, int last, size_t remaining, uint64_t next) {
-    const auto input = Propose(s, last, remaining, next, s.spec);
+    const auto input = Propose(s, last, remaining, next, s.spec > 0 ? std::max(s.spec, s.lookup) : 0);
     // Keep single-stream verify spans (R = 1..SpanRows()) on the fast Engine::Forward path (A2-F4).
     engine_.SelectStream(s.slot);
     bool overlap = false;
@@ -2087,7 +2090,7 @@ class BatchSpecDecoder : public BatchMtpSlots {
       if (!s.spec) return;
       const bool solo = !paired && cap > qwen4::kDFlashProposals;
       const int block_sz = paired ? qwen4::kDFlashBlock
-                                  : s.dflash_burst.BlockSize(std::min(room + 1, engine_.SpanRows()), solo);
+                                  : s.dflash_burst.BlockSize(std::min(room + 1, crucible::NeuralSpanRows(engine_.SpanRows())), solo);
       s.dflash_block = block_sz;
       const auto block = paired ? *paired : Timed(s, [&] {
         return engine_.DFlashDraft(last, int(p.base), false, {}, block_sz);
@@ -2628,7 +2631,8 @@ class BatchSpecDecoder : public BatchMtpSlots {
     s.tally.Round(std::span<const int>(p.input).subspan(1), accepted, verified.back(), p.lookup);
     if (p.lookup) {
       s.lookup_accepted += accepted;
-      s.history.ObserveCopy(depth, accepted);
+      s.copy.Observe(s.history, depth, accepted);
+      s.lookup = s.copy.Depth();
     }
 #ifdef QWEN4_MODEL_TARGET
     if (s.dflash) {

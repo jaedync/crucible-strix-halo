@@ -492,8 +492,9 @@ GenResult RunGen(Engine& eng, const GenOptions& o, const std::vector<int>& block
     const crucible::DraftCosts draft_costs = crucible::DraftCosts::ForTarget();
     crucible::DraftCalibration draft_cal = crucible::DraftCalibration::ForTarget();
     std::vector<int> draft_buckets;
-    const int copy_span = crucible::CopyDepth(eng, lookup, !o.conversation);
+    crucible::CopySpan copy_rule = crucible::RunCopySpan(eng, lookup, !o.conversation);
     while ((int)gen.size() < n && !res.stopped) {
+      const int copy_span = copy_rule.Depth();
       const int rc = (int)ctoks.size();
       const size_t base = eng.Length();
       const int limit = BoundedDraftDepth(std::max(spec, copy_span), ctx, (int)base, mpos, rc);
@@ -637,7 +638,7 @@ GenResult RunGen(Engine& eng, const GenOptions& o, const std::vector<int>& block
       eng.ObserveDraft(ys.data(), a + 1);
       if (use_lookup) {
         res.lookup_accepted += a;
-        history.ObserveCopy(depth, a);
+        copy_rule.Observe(history, depth, a);
       }
       replay = a;
       if (save_tail) {

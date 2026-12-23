@@ -448,13 +448,13 @@
       if (!NumericsExact() && !ga.ab_delta && ga.R >= 2 && ga.R <= kSpecSpanMax && (ga.replay + ga.R) <= 31) {
         GdnSplitScratch sc = gdn_split_;
         sc.xh_base = ga.xh_out;
-        if (pend_rows_ != kMaxRows)
+        if (WidePend(ga.R, ga.replay))
           LaunchGdnVerifySplit(GdnSpanArgs{ga}, 1, ga.R, ga.replay + ga.R, G.state_cache, sc, 0, gdn_state_bf16_);
         else
           LaunchGdnVerifySplit(ga, 1, ga.R, ga.replay + ga.R, G.state_cache, sc, 0, gdn_state_bf16_);
         return;
       }
 #endif
-      LaunchGdnCore(ga, G.state_cache, 0, pend_rows_, gdn_state_bf16_);
+      LaunchGdnCore(ga, G.state_cache, 0, gdn_state_bf16_);
     }
   }

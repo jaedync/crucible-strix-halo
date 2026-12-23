@@ -283,6 +283,9 @@
         const auto& span=verify_spans_[i];
         args.rows[i]=GdnRow(li,L,G,span.rows,span.pos,span.replay,span.commit,*sequences_[span.stream],span.row);
       }
+      // A span whose last solo pass kept more than kMaxRows rows replays them here (gdn_pend.h).
+      const bool wide_pend=std::any_of(verify_spans_.begin(),verify_spans_.end(),
+                                       [](const auto& span) { return WidePend(span.rows,span.replay); });
       const dim3 grid(kGdnHeads,unsigned(verify_spans_.size()));
       const auto& last=verify_spans_.back();
       int gdn_sc = G.state_cache;
@@ -305,7 +308,7 @@
         if (PreferSplitGdnVerify(grid.y, max_r, max_kr)) {
           GdnSplitScratch sc = gdn_split_;
           sc.xh_base = G.a_out.jobs[0].xh;
-          if (pend_rows_ != kMaxRows)
+          if (wide_pend)
             LaunchGdnVerifySplit(GdnSpanPackedArgs{args}, grid.y, max_r, max_kr, gdn_sc, sc, 0, gdn_state_bf16_);
           else
             LaunchGdnVerifySplit(args, grid.y, max_r, max_kr, gdn_sc, sc, 0, gdn_state_bf16_);
@@ -313,7 +316,7 @@
         }
       }
 #endif
-      if (pend_rows_!=kMaxRows) LaunchGdnSpan(GdnSpanPackedArgs{args},grid,gdn_sc,0,gdn_state_bf16_);
+      if (wide_pend) LaunchGdnSpan(GdnSpanPackedArgs{args},grid,gdn_sc,0,gdn_state_bf16_);
       else if (!loop_ab_delta_active_ && GdnVerifyOn(last.row+last.rows)) LaunchGdnVerify(args,grid.y,gdn_sc,0,gdn_state_bf16_);
       else if (gdn_state_bf16_) {
         if (G.state_cache==6) GdnKernel<4,true,PackedStateArgs<GdnArgs,kMaxStreams>,uint16_t><<<grid,256>>>(args);

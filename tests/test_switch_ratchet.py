@@ -28,7 +28,7 @@ SWITCH_CEILING = 69  # merge rule: Wave 1 Arch 3 Phase 0 retired 3 expired switc
 # CRUCIBLE_LAZY_SHADOW (cache-direct, the soak check of the lazy direct spill, a diagnostic; needs the merge rule's OK) adds one
 # CRUCIBLE_PERSISTENT_GDN_DEPENDENT_LDS (dead build macro) goes
 #
-# CRUCIBLE_GDN_VERIFY (default 0, decide_by 20) adds one
+# CRUCIBLE_GDN_VERIFY (default 1, decide_by 20) adds one
 # CRUCIBLE_PERSISTENT_GDN_LIMIT_LOADS (dead build macro) goes
 # CRUCIBLE_DRAFT_HEAD (default exl3, decide_by 20) adds one,
 # CRUCIBLE_PERSISTENT_GDN_WAVES (build macro) goes
@@ -38,7 +38,7 @@ SWITCH_CEILING = 69  # merge rule: Wave 1 Arch 3 Phase 0 retired 3 expired switc
 # CRUCIBLE_ABLATE_MODE (per-request abliteration: one engine process serves stock and ablated requests,
 # selected per request; the server passes it, so it must be a registered serve switch) adds one;
 # needs the merge rule's OK
-# CRUCIBLE_SPEC_SPAN (default 8, decide_by 20) adds one;
+# CRUCIBLE_SPEC_SPAN (default 16 with an adaptive copy depth, 8 is the rollback, decide_by 20) adds one;
 # it needs the merge rule's OK (span 13 copy path)
 # CRUCIBLE_TWIN (twin prompts, default 0, decide_by 20) adds one;
 # the ceiling went from 63 to 64 (Nov 16). Removal condition: remove (path unconditional under

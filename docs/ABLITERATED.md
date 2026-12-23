@@ -296,7 +296,7 @@ the shared pairs can be larger. The KL numbers below include both errors.
 
 The MTP head and the DFlash2 draft model do not change. The ablated model
 checks every draft token, so the unablated drafter introduces no drift (for
-Qwen4 FP8, batched serving, and `CRUCIBLE_SPEC_SPAN` exactness limits, see
+the exactness of Qwen4 FP8, batched serving and `CRUCIBLE_SPEC_SPAN`, see
 [QWEN4.md](QWEN4.md#batch-exactness)).
 
 ### Turn it on

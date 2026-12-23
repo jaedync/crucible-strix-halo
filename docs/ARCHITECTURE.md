@@ -227,8 +227,8 @@ The draft source is the MTP head of the checkpoint. An n-gram lookup can add dra
 On Flash-Next, the acceptance rate changes the speed and does not change the output. On Qwen4-35B-A3B (`v0.42.9`
 release binary), greedy batched serving matched 32 of 32 requests at 1, 4, and 8 sessions (`--spec 0` and default
 speculation) on FP8, `4.08 bpw`, and `5.05 bpw`, and seeded sampled requests with default speculation matched at 4 vs 1
-sessions on FP8 and `4.08 bpw` (32 of 32). Known limit: `CRUCIBLE_SPEC_SPAN=13` on EXL3 `4.08 bpw` matched span 8 on 1
-of 32 requests (4 sessions still matched 1 session; see [Qwen4 batch exactness](QWEN4.md#batch-exactness)).
+sessions on FP8 and `4.08 bpw` (32 of 32). Verify spans of 9 to 16 rows give the bits of an 8-row span on EXL3
+`4.08 bpw` (see [Qwen4 batch exactness](QWEN4.md#batch-exactness)).
 
 ## Exactness rules
 
@@ -243,8 +243,7 @@ The default build keeps these rules:
   sessions (`--spec 0` and default speculation) on FP8, `4.08 bpw`, and `5.05 bpw`, `gen --batch-list` B = 1..8 layer
   dumps matched single-stream `gen --chunk 8 --prefill 0` bit for bit (39 of 39 streams) on FP8, `5.05 bpw`, and
   `4.08 bpw`, and abliterated `5.05 bpw` (`B = 1..8`, 39 of 39), seeded sampled speculation (FP8 and `4.08 bpw`, 4 vs 1
-  sessions, 32 of 32), and 16K long-context batching (`5.05 bpw`, 4 streams) also matched. Known limit:
-  `CRUCIBLE_SPEC_SPAN=13` on EXL3 `4.08 bpw` matched span 8 on 1 of 32 requests (4 sessions still matched 1 session).
+  sessions, 32 of 32), and 16K long-context batching (`5.05 bpw`, 4 streams) also matched.
   In `v0.42.10`, the greedy batched server checks (`32/32` at 1, 4, and 8 sessions, `--spec 0` and default) stayed exact
   on `FP8`, `4.08 bpw`, and `5.05 bpw`, Turboderp `3.17 bpw` and `2.17 bpw` matched `32/32` at 1 and 4 sessions, and
   `tools/qwen4_batch_gate.py` (`Q4BATCH PASS`) adds a fail-closed Qwen4 batch exactness gate. See [Qwen4 batch exactness](QWEN4.md#batch-exactness).

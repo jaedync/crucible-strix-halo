@@ -7,11 +7,94 @@
 #include <vector>
 
 using namespace crucible;
+
+// Rows 0..7 of every head keep the place that the kernels without a span use, and all 16 rows have places of their own.
+static void CheckPendLayout() {
+  for (const int heads : {32, 48}) {
+    std::vector<bool> used(size_t(heads * kSpecSpanPendRows));
+    for (int h = 0; h < heads; ++h)
+      for (int i = 0; i < kSpecSpanPendRows; ++i) {
+        const size_t at = SpanPendRow(heads, h, i);
+        if (i < kMaxRows) assert(at == size_t(h * kMaxRows + i));
+        else assert(at >= size_t(heads * kMaxRows));
+        assert(at < used.size() && !used[at]);
+        used[at] = true;
+      }
+  }
+  for (int rows = 1; rows <= kSpecSpanMax; ++rows)
+    for (int replay = 0; replay < kSpecSpanMax; ++replay) {
+      // A pass that is not wide writes rows - commit rows and reads `replay` rows, all of the first part.
+      if (!WidePend(rows, replay)) assert(rows <= kMaxRows && replay < kMaxRows);
+      else assert(rows > kMaxRows || replay >= kMaxRows);
+    }
+}
+
+static void CheckCopySpan() {
+  // Only the API maximum widens, and only with a span.
+  for (int depth = 0; depth <= 7; ++depth) {
+    CopySpan off(depth, 8);
+    for (int i = 0; i < 4; ++i) off.Observe(off.Depth(), off.Depth());
+    assert(off.Depth() == depth);
+    CopySpan on(depth, 16);
+    for (int i = 0; i < 4; ++i) on.Observe(on.Depth(), on.Depth());
+    assert(on.Depth() == (depth == 7 ? 15 : depth));
+  }
+  CopySpan c(7, 16);
+  assert(c.Depth() == 7);
+  c.Observe(7, 7);
+  assert(c.Depth() > 7 && c.Depth() <= 15);
+  c.Observe(c.Depth(), c.Depth() - 1);
+  assert(c.Depth() == 7);  // one miss ends the wide passes
+  c.Observe(3, 3);
+  assert(c.Depth() == 7);  // a copy that a cap cut short does not widen the next one
+  // JSON keys repeat about 8 to 13 tokens. A wide copy that keeps no more than a normal one makes the next one wait
+  // for twice as many copied tokens, up to four copies. A full wide copy ends the wait.
+  CopySpan j(7, 16);
+  for (const int copies : {1, 2, 4, 4}) {
+    for (int i = 1; i < copies; ++i) { j.Observe(7, 7); assert(j.Depth() == 7); }
+    j.Observe(7, 7);
+    assert(j.Depth() == 11);
+    j.Observe(11, copies == 2 ? 7 : 2);
+    assert(j.Depth() == 7);
+  }
+  for (int i = 0; i < 4; ++i) j.Observe(7, 7);
+  j.Observe(11, 11);
+  assert(j.Depth() == 15);
+  j.Observe(15, 9);  // better than a normal copy: the next wide copy waits for one copy only
+  j.Observe(7, 7);
+  assert(j.Depth() == 11);
+  // The lookup threshold judges a wide copy by its first rows, as it judges a normal copy.
+  struct { int proposed = 0, accepted = 0; void ObserveCopy(int p, int a) { proposed = p; accepted = a; } } history;
+  j.Observe(history, 11, 5);
+  assert(history.proposed == 7 && history.accepted == 5 && j.Depth() == 7);
+  j.Observe(history, 4, 1);
+  assert(history.proposed == 4 && history.accepted == 1);
+  // Every event order: the depth stays in [7, span - 1], a miss gives 7, and only a full copy raises it.
+  unsigned seed = 1;
+  const auto next = [&](int n) { seed = seed * 1664525u + 1013904223u; return int((seed >> 16) % unsigned(n)); };
+  for (int span = 9; span <= 16; ++span) {
+    CopySpan s(7, span);
+    for (int step = 0; step < 20000; ++step) {
+      const int before = s.Depth(), proposed = 1 + next(before), accepted = next(3) ? proposed : next(proposed + 1);
+      s.Observe(proposed, accepted);
+      assert(s.Depth() >= 7 && s.Depth() <= span - 1);
+      if (accepted < proposed) assert(s.Depth() == 7);
+      else if (proposed < before) assert(s.Depth() == before);
+      else assert(s.Depth() >= before);
+      // From every state, four full copies are enough to widen.
+      CopySpan again = s;
+      for (int i = 0; i < 4; ++i) again.Observe(again.Depth(), again.Depth());
+      assert(again.Depth() > 7);
+    }
+  }
+}
+
 int main() {
   static_assert(kMaxRows == 8 && kSpecSpanMax == 16 && kSpecSpanMax <= kPackedRows);
-  // Unset, empty and "8" keep the trunk path; 9..16 turn the span on; any other text is an error.
-  assert(ResolveSpecSpan(nullptr) == kMaxRows);
-  assert(ResolveSpecSpan("") == kMaxRows);
+  // Unset and empty give the default span; "8" turns the span off; 9..16 select a span; any other text is an error.
+  static_assert(kSpecSpanDefault == 16);
+  assert(ResolveSpecSpan(nullptr) == kSpecSpanDefault);
+  assert(ResolveSpecSpan("") == kSpecSpanDefault);
   assert(ResolveSpecSpan("8") == kMaxRows);
   for (int n = 9; n <= 16; ++n) assert(ResolveSpecSpan(std::to_string(n).c_str()) == n);
   for (const char* bad : {"0", "1", "7", "17", "24", "-9", "+9", " 9", "9 ", "09", "9x", "on", "1.0"})
@@ -19,6 +102,8 @@ int main() {
   // The GDN pending rows of one head: 8 on the trunk path (the default stride), 16 with a span.
   assert(SpecPendRows(8) == 8);
   for (int n = 9; n <= kSpecSpanMax; ++n) assert(SpecPendRows(n) == 16 && SpecPendRows(n) >= n - 1);
+  CheckPendLayout();
+  CheckCopySpan();
   // A request at the API maximum (7) drafts up to span - 1; a smaller spec stays as it is; span 8 changes nothing.
   for (int spec = 0; spec <= 7; ++spec) assert(SpanDraftDepth(spec, 8) == spec);
   assert(SpanDraftDepth(7, 16) == 15 && SpanDraftDepth(7, 13) == 12 && SpanDraftDepth(7, 9) == 8);

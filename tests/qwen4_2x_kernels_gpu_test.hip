@@ -1,6 +1,6 @@
 // Standalone GPU parity, row-invariance, and latency benchmark for Qwen4 v0.44.26 breakthroughs:
 //   1. HcQ8WmmaHiLoLaunch (fused 2-launch hi+lo FP16 WMMA INT8 HC, R = 1..16) vs LaunchHcQ8Rows
-//   2. LaunchGdnVerifySplit (R = 1..13, plus the raw kernel at R = 16) vs GdnKernel / GdnVerifyKernel
+//   2. LaunchGdnVerifySplit (R = 1..16) vs GdnKernel / GdnVerifyKernel
 // Build:
 //   hipcc -DQWEN4_MODEL_TARGET=1 --offload-arch=gfx1151 -O3 -std=c++20 -I. \
 //         tests/qwen4_2x_kernels_gpu_test.hip -o build/qwen4_2x_kernels_gpu_test
@@ -239,8 +239,9 @@ void TestGdnVerifySplit() {
     for (int R : {1, 2, 4, 8, 12, 13, 16}) {
       for (int replay : {0, 2, 7, 8}) {
         if (R < 8 && replay > 7) continue;
-        // Only the raw kernel test can use all 16 slots. At pos0=0 it reads no prior history.
-        const int pos0 = (R > kGdnSplitMaxRows) ? 0 : 11;
+        const int pos0 = 11;
+        // Rows 13..15 write a side buffer, as in the engine. Without it they overwrite the 3 old rows that the pass reads.
+        const size_t side_words = R > 13 ? size_t(3) * kGdnQkvWidth : 0;
         const int commit = (replay > 0 || R <= 2) ? 1 : (R - 1);
         const bool use_span = (R > 8 || replay >= 8);
         const int pend_rows = use_span ? 2 * kMaxRows : kMaxRows;
@@ -292,18 +293,16 @@ void TestGdnVerifySplit() {
 
         GdnArgs a0{d_qkv, d_z, d_x, d_ab, d_conv, d_A, d_dt, d_g, d_hist0, d_st0, d_suh, d_out0, d_pend0, pos0, R, replay, commit};
         GdnArgs a1{d_qkv, d_z, d_x, d_ab, d_conv, d_A, d_dt, d_g, d_hist1, d_st1, d_suh, d_out1, d_pend1, pos0, R, replay, commit};
+        float *d_side0 = side_words ? AllocZero<float>(side_words) : nullptr;
+        float *d_side1 = side_words ? AllocZero<float>(side_words) : nullptr;
+        a0.hist_side = d_side0;
+        a1.hist_side = d_side1;
         sc.xh_base = d_out1;
 
         if (use_span) {
           if (bf16) GdnKernel<4, false, GdnSpanArgs, uint16_t><<<kGdnHeads, 256>>>(GdnSpanArgs{a0});
           else GdnKernel<4, false, GdnSpanArgs, float><<<kGdnHeads, 256>>>(GdnSpanArgs{a0});
-          if (R > kGdnSplitMaxRows) {
-            const dim3 grid(kGdnHeads, 4, 1);
-            if (bf16) GdnVerifySplitKernel<16, 4, false, GdnSpanArgs, uint16_t><<<grid, 256>>>(GdnSpanArgs{a1}, sc);
-            else GdnVerifySplitKernel<16, 4, false, GdnSpanArgs, float><<<grid, 256>>>(GdnSpanArgs{a1}, sc);
-          } else {
-            LaunchGdnVerifySplit(GdnSpanArgs{a1}, 1, R, replay + R, 4, sc, 0, bf16);
-          }
+          LaunchGdnVerifySplit(GdnSpanArgs{a1}, 1, R, replay + R, 4, sc, 0, bf16);
         } else {
           if (bf16) GdnKernel<4, false, GdnArgs, uint16_t><<<kGdnHeads, 256>>>(a0);
           else GdnKernel<4, false, GdnArgs, float><<<kGdnHeads, 256>>>(a0);
@@ -315,7 +314,12 @@ void TestGdnVerifySplit() {
         const auto h0 = CopyBack(d_hist0, hist.size()), h1 = CopyBack(d_hist1, hist.size());
         const auto p0 = CopyBack(d_pend0, pend.size()), p1 = CopyBack(d_pend1, pend.size());
         const auto eo = CompareHalf(o1.data(), o0.data(), o0.size());
-        const auto eh = CompareF32(h1.data(), h0.data(), h0.size());
+        auto eh = CompareF32(h1.data(), h0.data(), h0.size());
+        if (side_words) {
+          const auto s0 = CopyBack(d_side0, side_words), s1 = CopyBack(d_side1, side_words);
+          eh.bit_diffs += CompareF32(s1.data(), s0.data(), side_words).bit_diffs;
+          HIP_OK(hipFree(d_side0)); HIP_OK(hipFree(d_side1));
+        }
         const auto ep = CompareF32(p1.data(), p0.data(), p0.size());
         float st_max = 0.f;
         if (bf16) {

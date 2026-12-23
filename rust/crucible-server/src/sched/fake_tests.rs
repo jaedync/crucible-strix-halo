@@ -296,10 +296,10 @@ fn test_turn_metrics_and_trace() {
 
 #[test]
 fn test_output_room_follows_the_engine_span() {
-    // Room for one span and done: the default and 8 keep trunk's 9, 13 needs 14, 16 needs 17.
+    // Room for one span and done: 8 needs 9, 13 needs 14, and 16 (also the default) needs 17.
     for (span, room) in [
-        (None, 32 - 9),
-        (Some(""), 32 - 9),
+        (None, 32 - 17),
+        (Some(""), 32 - 17),
         (Some("8"), 32 - 9),
         (Some("10"), 32 - 11),
         (Some("13"), 32 - 14),
