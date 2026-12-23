@@ -1,35 +1,21 @@
-# Inputs that reach Crucible tests without a direct Python import edge.
-# Any PR touching one of these paths runs the full CI suite (never narrowed).
+# Global full-run triggers: inputs that cross C++, Rust, and Python boundaries
+# without a direct import edge. Any PR touching one of these paths runs the full CI suite.
+# Domain-narrowable paths (install.sh, docs/, rust/*.rs, tests/*.cpp, Python CLI) are
+# classified by .ci/plan_pr.py after these global triggers pass.
 
-# Build files, version constants, Rust workspace, and C++/HIP sources
+# Build files, version constants, shared C++/HIP engine sources, and vendored code
 /Makefile
 /CMakeLists.txt
 /VERSION
 /engine/**
-/rust/**
 /third_party/**
-/bench/**
-/ref/**
-/tests/*.cpp
-/tests/*.cc
-/tests/*.h
-/tests/*.hip
 
-# Installer, CLI launcher, and subprocess-invoked scripts/tables
-/install.sh
-/crucible
-/tools/crucible_cli/**
-/tools/release_*.py
-/tools/fetch_qwen4_mtp_bf16.py
-/tools/lease_runner.py
-/tools/devsplit*
-/tools/*.sh
-/tools/*.tsv
-
-# Documentation, data tables, and shared test fixtures/fakes read from disk
-/docs/**
-/README.md
+# Cross-language tools invoked by Makefile/C++/Rust and shared test data/fixtures
+/tools/vendor_patch.py
+/tools/state_digest.py
+/tools/build_batch_gates.py
+/tools/release_engine.py
 /tests/data/**
 /tests/fixtures/**
-/tests/*fakes*.py
+/tests/formal/**
 /tests/fake_*.py
