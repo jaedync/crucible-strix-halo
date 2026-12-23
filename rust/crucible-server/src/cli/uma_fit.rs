@@ -1060,6 +1060,7 @@ fn measure_storage(
     let is_hy4 = formats::is_hy4(checkpoint);
     let is_inkling2 = formats::is_inkling2(checkpoint);
     let inkling2_config = if is_inkling2 { formats::inkling2_config(checkpoint).ok() } else { None };
+    let is_muse_glimmer = formats::is_muse_glimmer(checkpoint);
     let is_glm5next = formats::is_glm5next(checkpoint);
     let mut glm5next_config = if is_glm5next { formats::glm5next_config(checkpoint).ok() } else { None };
     let is_deepseekv41 = formats::is_deepseekv41(checkpoint);
@@ -1230,6 +1231,7 @@ fn measure_storage(
             && !counted_vision_k6
             && !is_hy4
             && !is_inkling2
+            && !is_muse_glimmer
             && !is_glm5next
             && !is_deepseekv41
         {
@@ -1245,6 +1247,7 @@ fn measure_storage(
         && !is_qwen4_dense
         && !is_hy4
         && !is_inkling2
+        && !is_muse_glimmer
         && !is_glm5next
         && !is_deepseekv41;
     // Inkling stores the padded projection, not just the 200,058 valid output scores.
@@ -1800,6 +1803,91 @@ fn recommend_inkling2_defaults(
         conversation_cache_mib: 0,
         host_reserve_mib: reserve_mib,
     }
+}
+
+fn recommend_muse_glimmer_defaults_inner(
+    dflash: bool,
+    host: &HostMemory,
+    cfg: &formats::MuseGlimmerConfig,
+    weights_bytes: u64,
+    budget_bytes: u64,
+    reserve_mib: i64,
+) -> UmaDefaults {
+    let candidates: &[(i64, i64, i64)] = match host.class {
+        MemoryClass::Full128G | MemoryClass::Unknown => &[
+            (4, 131_072.min(cfg.max_position_embeddings), super::run::OTHER_BATCH_CACHE_MIB),
+            (4, 65_536.min(cfg.max_position_embeddings), CACHE_96G_MIB),
+            (2, 131_072.min(cfg.max_position_embeddings), CACHE_96G_MIB),
+            (1, 131_072.min(cfg.max_position_embeddings), CACHE_TIGHT_MIB),
+        ],
+        MemoryClass::Mid96G => &[
+            (4, 65_536.min(cfg.max_position_embeddings), CACHE_96G_MIB),
+            (2, 131_072.min(cfg.max_position_embeddings), CACHE_96G_MIB),
+            (1, 65_536.min(cfg.max_position_embeddings), CACHE_TIGHT_MIB),
+        ],
+        MemoryClass::Low64G | MemoryClass::Small => &[
+            (2, 32_768.min(cfg.max_position_embeddings), CACHE_TIGHT_MIB),
+            (1, 65_536.min(cfg.max_position_embeddings), CACHE_TIGHT_MIB),
+            (1, 32_768.min(cfg.max_position_embeddings), CACHE_TIGHT_MIB),
+        ],
+    };
+    let reserve_bytes = (reserve_mib.max(0) as u64).saturating_mul(1u64 << 20);
+    for &(streams, ctx, cache_mib) in candidates {
+        if weights_bytes == 0
+            || super::memory_fit::muse_glimmer_layout_fits_uma(
+                budget_bytes,
+                weights_bytes,
+                reserve_bytes,
+                cfg,
+                streams,
+                ctx,
+                0,
+                0,
+                cache_mib,
+                dflash,
+            )
+            .is_ok()
+        {
+            return UmaDefaults {
+                class: host.class,
+                streams,
+                ctx,
+                short_streams: 0,
+                short_ctx: 0,
+                conversation_cache_mib: cache_mib,
+                host_reserve_mib: reserve_mib,
+            };
+        }
+    }
+    UmaDefaults {
+        class: host.class,
+        streams: 1,
+        ctx: 32_768.min(cfg.max_position_embeddings),
+        short_streams: 0,
+        short_ctx: 0,
+        conversation_cache_mib: 0,
+        host_reserve_mib: reserve_mib,
+    }
+}
+
+/// Recommend UMA defaults for a Muse-Glimmer checkpoint given host memory, parsed config, and weight size.
+pub fn recommend_muse_glimmer_defaults(
+    host: &HostMemory,
+    cfg: &formats::MuseGlimmerConfig,
+    weights_bytes: u64,
+    dflash: bool,
+    reserve_override_mib: Option<i64>,
+) -> UmaDefaults {
+    let Some(budget_bytes) = effective_budget_bytes(host) else {
+        let mut defaults = full_128g_defaults(host.class, 0);
+        defaults.conversation_cache_mib = super::run::OTHER_BATCH_CACHE_MIB;
+        if let Some(r) = reserve_override_mib {
+            defaults.host_reserve_mib = r;
+        }
+        return defaults;
+    };
+    let reserve_mib = reserve_override_mib.unwrap_or_else(|| reserve_mib_for_class(host.class));
+    recommend_muse_glimmer_defaults_inner(dflash, host, cfg, weights_bytes, budget_bytes, reserve_mib)
 }
 
 /// The GLM layout already includes the reserve. Do not borrow another 4 GiB from it.

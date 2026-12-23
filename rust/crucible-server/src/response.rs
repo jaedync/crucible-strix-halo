@@ -1,5 +1,6 @@
 //! server/response.py CompletionResponse: the chat and completion replies (JSON and SSE) from the engine tokens.
 mod inkling;
+mod muse_glimmer;
 use crate::dict;
 use crate::error::{ApiError, Fail, Res};
 use crate::pyval::{ints, py_len, py_slice_from, uuid4_hex, wall_time};
@@ -86,6 +87,7 @@ pub struct CompletionResponse {
     pub think: ThinkSplitter,
     deepseek_dsml_id: Option<u32>,
     inkling: Option<Box<crucible_chat::inkling2::Inkling2StreamParser>>,
+    muse_glimmer: Option<Box<crucible_chat::muse_glimmer::MuseGlimmerStreamParser>>,
     nemochonk: Option<Box<crucible_chat::nemochonk::Parser>>,
     /// The reason code of a native call group that went out as content.
     native_invalid: Option<&'static str>,
@@ -224,12 +226,14 @@ impl CompletionResponse {
         };
         let inkling = (chat && service.tokenizer.flag("inkling2"))
             .then(|| Box::new(crucible_chat::inkling2::Inkling2StreamParser::new().with_forms(call_forms(request))));
+        let muse_glimmer = (chat && service.tokenizer.flag("muse_glimmer"))
+            .then(|| Box::new(crucible_chat::muse_glimmer::MuseGlimmerStreamParser::new()));
         let parse_nemochonk_tools = tools.is_some() && request.tool_choice.as_str() != Some("none");
         let nemochonk = (chat && service.tokenizer.flag("nemochonk"))
             .then(|| crucible_chat::nemochonk::Parser::with_tools(parse_nemochonk_tools))
             .map(|parser| Box::new(parser.with_forms(call_forms(request))));
         let mut think = ThinkSplitter::new(opens_thinking(request, glm5next), think_end, end_id);
-        if inkling.is_some() || nemochonk.is_some() {
+        if inkling.is_some() || muse_glimmer.is_some() || nemochonk.is_some() {
             // The model generates its own opening marker. Do not start in the Qwen reasoning channel.
             think.thinking = false;
         }
@@ -252,6 +256,7 @@ impl CompletionResponse {
             think,
             deepseek_dsml_id,
             inkling,
+            muse_glimmer,
             nemochonk,
             native_invalid: None,
             held_prose: vec![String::new()],
@@ -490,6 +495,9 @@ impl CompletionResponse {
         if self.inkling.is_some() {
             return self.inkling_token(wire, token, &raw_delta);
         }
+        if self.muse_glimmer.is_some() {
+            return self.muse_glimmer_token(wire, token, &raw_delta);
+        }
         let thinking = self.think.thinking;
         let id = u32::try_from(token).ok();
         let (reasoning, answer) = match (self.deepseek_dsml_id, self.tools.as_mut()) {
@@ -528,7 +536,9 @@ impl CompletionResponse {
 
     /// CompletionResponse.calls_from_reasoning
     pub fn calls_from_reasoning(&mut self) -> Res<bool> {
-        let Some(tools) = self.tools.as_ref().filter(|_| self.inkling.is_none() && self.nemochonk.is_none()) else {
+        let Some(tools) =
+            self.tools.as_ref().filter(|_| self.inkling.is_none() && self.muse_glimmer.is_none() && self.nemochonk.is_none())
+        else {
             return Ok(false);
         };
         if self.deepseek_dsml_id.is_some() {
@@ -656,6 +666,25 @@ impl CompletionResponse {
             } else if upstream == "length" && !native.eos_seen {
                 // Text can follow a call, so a group that the token limit cuts is not the end of the content. It stays
                 // out.
+                native.held.clear();
+            }
+            native.plain = std::mem::take(&mut self.held_prose);
+            native.plain.last_mut().expect("one run or more").push_str(&last);
+            self.think.reasoning.push_str(&tail);
+            self.think.enabled |= !self.think.reasoning.is_empty();
+            (reasoning + &tail, answer, Some(native))
+        } else if self.muse_glimmer.is_some() {
+            let (reasoning, _) = self.muse_glimmer_feed(None, &rest);
+            if self.stopped() {
+                upstream = "stop";
+            }
+            let parser = self.muse_glimmer.as_mut().expect("Muse-Glimmer response");
+            let (tail, answer, mut native) = muse_glimmer::finish(parser, upstream);
+            let last = native.plain.concat();
+            self.held_stop.feed(&last);
+            if self.stopped() {
+                upstream = "stop";
+            } else if upstream == "length" && !native.eos_seen {
                 native.held.clear();
             }
             native.plain = std::mem::take(&mut self.held_prose);

@@ -10,7 +10,7 @@ use crate::sched::prefix_marks::{HeadTokenizer, PrefixMarks};
 use crate::traits::{RenderedPrompt, StreamState, Tokenizer};
 use crate::vision::{expand_pads, VisionFamily, DEEPSEEKV41_VISION, GLM5NEXT_VISION, HY4_VISION, NEMOCHONK_VISION, QWEN_VISION};
 use crucible_chat::content::{ContentEncoder, Restore};
-use crucible_chat::{inkling2, nemochonk};
+use crucible_chat::{inkling2, muse_glimmer, nemochonk};
 use crucible_chat::qwen4::{prepare_chat_inputs, template_effort, EncodeOptions, Qwen4ChatEncoder, Segment};
 use crucible_chat::surrogates::has_surrogate;
 use crucible_chat::template::{model_family, ChatTemplate, RenderOptions};
@@ -317,10 +317,13 @@ impl NativeTokenizer {
             tokenizer_json.parse().map_err(|e| Raised::native("ValueError", format!("tokenizer.json: {e}")))?;
         let template = ChatTemplate::load(checkpoint).map_err(|e| Raised::native("ValueError", e.to_string()))?;
         let inkling = family == "inkling2";
+        let muse = family == "muse_glimmer";
         let hy4 = family == "hy4";
         let glm5next = family == "glm5next";
         let stop_ids = if inkling {
             inkling2::STOP_TOKEN_IDS.map(i64::from).to_vec()
+        } else if muse {
+            muse_glimmer::STOP_TOKEN_IDS.map(i64::from).to_vec()
         } else if hy4 {
             HY4_STOP_IDS.to_vec()
         } else if glm5next {
@@ -330,6 +333,8 @@ impl NativeTokenizer {
         };
         let (think_end_tag, tool_tags) = if inkling {
             (inkling2::END_MESSAGE, [inkling2::CONTENT_INVOKE_TOOL_JSON, inkling2::END_MESSAGE])
+        } else if muse {
+            (muse_glimmer::EOM_TOKEN, [muse_glimmer::MESSAGE_TOKEN, muse_glimmer::EOM_TOKEN])
         } else if hy4 {
             (HY4_THINK_END_TAG, ["<tool_calls:opensource>", "</tool_calls:opensource>"])
         } else {
@@ -351,6 +356,8 @@ impl NativeTokenizer {
         };
         let required: &[(&str, u32)] = if inkling {
             &inkling2::SPECIAL_IDS
+        } else if muse {
+            &muse_glimmer::SPECIAL_IDS
         } else if hy4 {
             &HY4_REQUIRED
         } else if glm5next {
@@ -393,6 +400,8 @@ impl NativeTokenizer {
             tool_seqs: [None, None],
             turn_start: if inkling {
                 inkling2::MESSAGE_USER
+            } else if muse {
+                "<|start|>user<|message|>"
             } else if hy4 {
                 HY4_TURN_START
             } else if glm5next {
@@ -740,7 +749,9 @@ impl Tokenizer for NativeTokenizer {
         }
         // Inkling uses separate messages for reasoning and text. Injecting a Qwen
         // </think> continuation would put an ordinary string into its generation.
-        if self.flag("inkling2") && matches!(name, "think_close_ids" | "closed_think_ids" | "end_of_turn_text_ids") {
+        if (self.flag("inkling2") || self.flag("muse_glimmer"))
+            && matches!(name, "think_close_ids" | "closed_think_ids" | "end_of_turn_text_ids")
+        {
             return false;
         }
         matches!(
@@ -770,6 +781,7 @@ impl Tokenizer for NativeTokenizer {
             "deepseekv41" => self.deepseekv41,
             "nemochonk" => matches!(self.kind, Kind::NemoChonk { .. }),
             "inkling2" => matches!(&self.kind, Kind::Hf { template, .. } if template.inkling2),
+            "muse_glimmer" => matches!(&self.kind, Kind::Hf { template, .. } if template.muse_glimmer),
             _ => false,
         }
     }

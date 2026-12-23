@@ -8,6 +8,7 @@ pub mod content;
 pub mod deepseekv41;
 pub mod glm5next;
 pub mod inkling2;
+pub mod muse_glimmer;
 pub mod nemochonk;
 #[cfg(test)]
 mod properties;

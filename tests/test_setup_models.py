@@ -296,7 +296,7 @@ class CatalogTierTest(Case):
 
     def test_the_small_models_have_the_64_gb_tier(self):
         low = [m.alias for m in packs.CATALOG if m.min_ram_gb == 64]
-        self.assertEqual(low, ["qwen4", "qwen4-4.5", "qwen4-5.05", "inkling2", "inkling2-5.10"])
+        self.assertEqual(low, ["qwen4", "qwen4-4.5", "qwen4-5.05", "inkling2", "inkling2-5.10", "muse-glimmer"])
         self.assertEqual({packs.CATALOG_BY_ALIAS[a].ram_tier for a in low}, {"64 to 128 GB"})
 
     def test_the_picks_are_the_rust_picks_and_fit(self):

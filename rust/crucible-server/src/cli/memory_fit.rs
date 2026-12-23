@@ -194,6 +194,59 @@ pub fn inkling2_fits_uma(
     inkling2_layout_fits_uma(budget_bytes, weights_bytes, reserve_bytes, cfg, streams, ctx, 0, 0, cache_mib, include_mtp)
 }
 
+/// Element width of the target KV cache on the GPU for Muse-Glimmer-1.5: BF16.
+pub const MUSE_GLIMMER_GPU_KV_ELEM_BYTES: u64 = 2;
+
+/// Per-stream BF16 KV cache footprint for Meta Muse-Glimmer-1.5-30B (39 SWA-2048 rings + 13 global layers).
+/// Mirrors `engine/model/muse_glimmer/state.h::TargetKvBytes`.
+pub fn muse_glimmer_stream_bytes(cfg: &super::formats::MuseGlimmerConfig, ctx: i64) -> u64 {
+    if ctx <= 0 {
+        return 0;
+    }
+    let ctx_u = ctx as u64;
+    let kv_dim = (cfg.kv_heads.max(0) as u64).saturating_mul(cfg.head_dim.max(0) as u64);
+    let per_tok = 2u64.saturating_mul(kv_dim).saturating_mul(MUSE_GLIMMER_GPU_KV_ELEM_BYTES);
+    let swa_cap = ctx_u.min(cfg.sliding_window.max(0) as u64);
+    let swa = (cfg.total_sliding_layers.max(0) as u64).saturating_mul(swa_cap).saturating_mul(per_tok);
+    let full = (cfg.total_full_layers.max(0) as u64).saturating_mul(ctx_u).saturating_mul(per_tok);
+    swa.saturating_add(full)
+}
+
+/// Check whether a Muse-Glimmer serving layout fits within `budget_bytes`.
+#[allow(clippy::too_many_arguments)]
+pub fn muse_glimmer_layout_fits_uma(
+    budget_bytes: u64,
+    weights_bytes: u64,
+    reserve_bytes: u64,
+    cfg: &super::formats::MuseGlimmerConfig,
+    full_streams: i64,
+    full_ctx: i64,
+    short_streams: i64,
+    short_ctx: i64,
+    cache_mib: i64,
+    dflash: bool,
+) -> Result<u64, u64> {
+    // DFlash2 drafter weights (~2.35 GiB) + ~40 MiB BF16 SWA KV ring per stream + ~256 MiB workspace.
+    let dflash_fixed: u64 = if dflash { 2_700 * (1u64 << 20) } else { 256 * (1u64 << 20) };
+    let dflash_per_stream: u64 = if dflash { 44 * (1u64 << 20) } else { 0 };
+    let full_bytes = (full_streams.max(0) as u64)
+        .saturating_mul(muse_glimmer_stream_bytes(cfg, full_ctx).saturating_add(dflash_per_stream));
+    let short_bytes = (short_streams.max(0) as u64)
+        .saturating_mul(muse_glimmer_stream_bytes(cfg, short_ctx).saturating_add(dflash_per_stream));
+    let cache_bytes = (cache_mib.max(0) as u64).saturating_mul(1u64 << 20);
+    let need = weights_bytes
+        .saturating_add(dflash_fixed)
+        .saturating_add(reserve_bytes)
+        .saturating_add(full_bytes)
+        .saturating_add(short_bytes)
+        .saturating_add(cache_bytes);
+    if need < u64::MAX && need <= budget_bytes {
+        Ok(need)
+    } else {
+        Err(need)
+    }
+}
+
 pub use super::glm5next_fit::GlmRun;
 
 /// Default GLM-5.3-Flash tight-headroom element widths for 128 GB UMA serving (matches `engine/model/glm5next/arena_plan.h`):

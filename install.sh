@@ -87,6 +87,7 @@ flash-next-4.18 128 125 4.18
 nemochonk 96 64 -
 inkling2 64 16 -
 inkling2-5.10 64 20 -
+muse-glimmer 64 18 -
 glm5 128 109 -
 glm5-91g 128 98 -
 deepseek 128 328 -

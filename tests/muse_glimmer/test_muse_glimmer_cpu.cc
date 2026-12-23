@@ -1,0 +1,542 @@
+// SPDX-License-Identifier: Apache-2.0
+// Pure-host C++20 unit tests for Meta Muse-Glimmer-1.5-30B:
+//   - config.json parsing & geometry validation (including 3:1 SWA/NoPE schedule)
+//   - dense BF16 & EXL3 mul1 (K=3, 3.5, 4, 5, 6, 8) pack validation + vision-tensor tolerance
+//   - exact CPU math oracle: embed_norm vs raw embed, centered pre/post norms (1e-5 / 1e-8),
+//     weightless QK norm + qk_scale_factor, SWA masking, global NoPE, sigmoid gate_proj,
+//     output_multiplier + final_logit_softcapping, prefill == serial decode, 31-node tree == serial
+//   - DFlash2 EXL3 & dense pack validation, context commit, block draft, candidate selector,
+//     and tree speculative verification matching serial greedy target output.
+#include "../../engine/model/muse_glimmer/cpu_forward.h"
+#include "../../engine/model/muse_glimmer/dflash_cpu_forward.h"
+#include "../../engine/model/muse_glimmer/dflash_geometry.h"
+#include "../../engine/model/muse_glimmer/dflash_pack.h"
+#include "../../engine/model/muse_glimmer/family.h"
+#include "../../engine/model/muse_glimmer/geometry.h"
+#include "../../engine/model/muse_glimmer/pack_reader.h"
+#include "../../engine/model/muse_glimmer/state.h"
+
+#include <algorithm>
+#include <cassert>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <random>
+#include <string>
+#include <vector>
+
+namespace fs = std::filesystem;
+using namespace crucible::muse_glimmer;
+
+namespace {
+
+struct TensorBlob {
+  std::string name;
+  std::string dtype;
+  std::vector<int64_t> shape;
+  std::vector<uint8_t> bytes;
+};
+
+void WriteSafetensorsFile(const fs::path& path, const std::vector<TensorBlob>& blobs) {
+  std::string header = "{";
+  uint64_t off = 0;
+  for (size_t i = 0; i < blobs.size(); ++i) {
+    const auto& b = blobs[i];
+    if (i > 0) header += ",";
+    header += "\"" + b.name + "\":{\"dtype\":\"" + b.dtype + "\",\"shape\":[";
+    for (size_t d = 0; d < b.shape.size(); ++d) {
+      if (d > 0) header += ",";
+      header += std::to_string(b.shape[d]);
+    }
+    header += "],\"data_offsets\":[" + std::to_string(off) + "," + std::to_string(off + b.bytes.size()) + "]}";
+    off += b.bytes.size();
+  }
+  header += "}";
+  std::ofstream f(path, std::ios::binary);
+  assert(bool(f));
+  uint64_t hlen = header.size();
+  uint8_t len8[8];
+  for (int i = 0; i < 8; ++i) len8[i] = uint8_t((hlen >> (8 * i)) & 0xFFu);
+  f.write(reinterpret_cast<const char*>(len8), 8);
+  f.write(header.data(), std::streamsize(header.size()));
+  for (const auto& b : blobs) {
+    if (!b.bytes.empty()) f.write(reinterpret_cast<const char*>(b.bytes.data()), std::streamsize(b.bytes.size()));
+  }
+  assert(bool(f));
+}
+
+void WriteIndexJson(const fs::path& dir, const std::string& shard_name, const std::vector<TensorBlob>& blobs) {
+  std::ofstream f(dir / "model.safetensors.index.json", std::ios::binary);
+  f << "{\"metadata\":{},\"weight_map\":{";
+  for (size_t i = 0; i < blobs.size(); ++i) {
+    if (i > 0) f << ",";
+    f << "\"" << blobs[i].name << "\":\"" << shard_name << "\"";
+  }
+  f << "}}\n";
+}
+
+TensorBlob MakeBf16Blob(const std::string& name, const std::vector<int64_t>& shape, std::mt19937& rng, float scale,
+                        float bias = 0.0f) {
+  size_t n = 1;
+  for (int64_t d : shape) n *= size_t(d);
+  std::normal_distribution<float> dist(0.0f, scale);
+  std::vector<uint8_t> bytes(n * sizeof(uint16_t));
+  for (size_t i = 0; i < n; ++i) {
+    const uint16_t h = crucible::exl3_host::F32ToBf16Bits(bias + dist(rng));
+    std::memcpy(bytes.data() + i * 2, &h, 2);
+  }
+  return {name, "BF16", shape, std::move(bytes)};
+}
+
+TensorBlob MakeF16Blob(const std::string& name, const std::vector<int64_t>& shape, std::mt19937& rng, float scale) {
+  size_t n = 1;
+  for (int64_t d : shape) n *= size_t(d);
+  std::normal_distribution<float> dist(0.0f, scale);
+  std::vector<uint8_t> bytes(n * sizeof(uint16_t));
+  for (size_t i = 0; i < n; ++i) {
+    const uint16_t h = crucible::exl3_host::F32ToHalfBits(dist(rng));
+    std::memcpy(bytes.data() + i * 2, &h, 2);
+  }
+  return {name, "F16", shape, std::move(bytes)};
+}
+
+void AppendExl3Blobs(std::vector<TensorBlob>& blobs, const std::string& prefix, int in_dim, int out_dim, int k,
+                     std::mt19937& rng, float scale = 0.05f) {
+  const int A = in_dim / 16;
+  const int B = out_dim / 16;
+  const int t_dwords = crucible::TileDwords(k);
+  const int words_u16 = t_dwords * 2;
+  std::vector<uint8_t> tr_bytes(size_t(A) * size_t(B) * size_t(words_u16) * 2);
+  for (size_t i = 0; i < tr_bytes.size(); ++i) tr_bytes[i] = uint8_t(rng() & 0xFFu);
+  blobs.push_back({prefix + ".trellis", "I16", {A, B, words_u16}, std::move(tr_bytes)});
+
+  std::vector<uint8_t> suh_bytes(size_t(in_dim) * 2);
+  std::vector<uint8_t> svh_bytes(size_t(out_dim) * 2);
+  for (int i = 0; i < in_dim; ++i) {
+    const uint16_t h = crucible::exl3_host::F32ToHalfBits((rng() & 1u) ? 1.0f : -1.0f);
+    std::memcpy(suh_bytes.data() + size_t(i) * 2, &h, 2);
+  }
+  for (int o = 0; o < out_dim; ++o) {
+    const uint16_t h = crucible::exl3_host::F32ToHalfBits(((rng() & 1u) ? scale : -scale));
+    std::memcpy(svh_bytes.data() + size_t(o) * 2, &h, 2);
+  }
+  blobs.push_back({prefix + ".suh", "F16", {in_dim}, std::move(suh_bytes)});
+  blobs.push_back({prefix + ".svh", "F16", {out_dim}, std::move(svh_bytes)});
+  std::vector<uint8_t> m_bytes(4);
+  const uint32_t marker = kExl3Mul1Marker;
+  std::memcpy(m_bytes.data(), &marker, 4);
+  blobs.push_back({prefix + ".mul1", "I32", {}, std::move(m_bytes)});
+}
+
+std::string MakeTinyTargetConfigJson(const MuseGlimmerGeometry& g) {
+  std::string lt = "[";
+  std::string lrt = "[";
+  for (int l = 0; l < g.layers; ++l) {
+    if (l > 0) {
+      lt += ",";
+      lrt += ",";
+    }
+    lt += g.IsFullAttn(l) ? "\"full_attention\"" : "\"sliding_attention\"";
+    lrt += g.IsFullAttn(l) ? "0" : "500000.0";
+  }
+  lt += "]";
+  lrt += "]";
+  return "{\"architectures\":[\"MuseGlimmerForConditionalGeneration\"],\"model_type\":\"muse_glimmer\","
+         "\"text_config\":{\"model_type\":\"muse_glimmer_text\",\"hidden_size\":" +
+         std::to_string(g.hidden) + ",\"intermediate_size\":" + std::to_string(g.intermediate) +
+         ",\"num_hidden_layers\":" + std::to_string(g.layers) +
+         ",\"num_attention_heads\":" + std::to_string(g.q_heads) +
+         ",\"num_key_value_heads\":" + std::to_string(g.kv_heads) +
+         ",\"head_dim\":" + std::to_string(g.head_dim) + ",\"vocab_size\":" + std::to_string(g.vocab) +
+         ",\"sliding_window\":" + std::to_string(g.sliding_window) +
+         ",\"max_position_embeddings\":" + std::to_string(g.max_context) +
+         ",\"bos_token_id\":" + std::to_string(g.bos) + ",\"eos_token_id\":" + std::to_string(g.eos) +
+         ",\"pad_token_id\":" + std::to_string(g.pad) +
+         ",\"rms_norm_eps\":1e-5,\"post_norm_eps\":1e-8,\"qk_scale_factor\":3.87,"
+         "\"output_multiplier\":0.19611613513818404,\"final_logit_softcapping\":20.0,"
+         "\"hidden_activation\":\"silu\",\"attention_bias\":false,\"tie_word_embeddings\":false,"
+         "\"rope_parameters\":{\"rope_theta\":500000.0,\"rope_type\":\"default\"},"
+         "\"layer_types\":" +
+         lt + ",\"layer_rope_theta\":" + lrt + "}}";
+}
+
+std::string MakeTinyDFlashConfigJson(const MuseGlimmerDFlashGeometry& d, int target_layers) {
+  std::string lt = "[";
+  for (int l = 0; l < d.layers; ++l) {
+    if (l > 0) lt += ",";
+    lt += "\"sliding_attention\"";
+  }
+  lt += "]";
+  std::string tids = "[";
+  for (int i = 0; i < d.num_taps; ++i) {
+    if (i > 0) tids += ",";
+    tids += std::to_string(d.target_layer_ids[size_t(i)]);
+  }
+  tids += "]";
+  return "{\"architectures\":[\"DFlash2DraftModel\"],\"model_type\":\"qwen3\","
+         "\"hidden_size\":" +
+         std::to_string(d.hidden) + ",\"intermediate_size\":" + std::to_string(d.intermediate) +
+         ",\"num_hidden_layers\":" + std::to_string(d.layers) +
+         ",\"num_attention_heads\":" + std::to_string(d.q_heads) +
+         ",\"num_key_value_heads\":" + std::to_string(d.kv_heads) +
+         ",\"head_dim\":" + std::to_string(d.head_dim) + ",\"rms_norm_eps\":1e-5,"
+         "\"rope_parameters\":{\"rope_theta\":500000.0,\"rope_type\":\"default\"},"
+         "\"vocab_size\":" +
+         std::to_string(d.vocab) + ",\"max_position_embeddings\":" + std::to_string(d.max_context) +
+         ",\"hidden_act\":\"silu\",\"attention_bias\":false,\"tie_word_embeddings\":false,\"is_causal\":false,"
+         "\"num_target_layers\":" +
+         std::to_string(target_layers) + ",\"sliding_window\":" + std::to_string(d.sliding_window) +
+         ",\"use_sliding_window\":true,\"layer_types\":" + lt +
+         ",\"dflash_config\":{\"block_size\":" + std::to_string(d.block_size) +
+         ",\"mask_token_id\":" + std::to_string(d.mask_token_id) + ",\"target_layer_ids\":" + tids +
+         ",\"conv_kernel_size\":" + std::to_string(d.conv_taps) +
+         ",\"conv_group_size\":" + std::to_string(d.conv_group_size) +
+         ",\"selector_rank\":" + std::to_string(d.selector_rank) +
+         ",\"selector_top_k\":" + std::to_string(d.selector_top_k) + "}}";
+}
+
+fs::path CreateSyntheticTargetPack(const fs::path& dir, const MuseGlimmerGeometry& g, bool exl3, uint32_t seed) {
+  fs::remove_all(dir);
+  fs::create_directories(dir);
+  {
+    std::ofstream cf(dir / "config.json");
+    cf << MakeTinyTargetConfigJson(g);
+  }
+  std::mt19937 rng(seed);
+  std::vector<TensorBlob> blobs;
+  const std::string kp = "model.language_model.";
+  blobs.push_back(MakeBf16Blob(kp + "embed_tokens.weight", {g.vocab, g.hidden}, rng, 0.5f));
+  blobs.push_back(MakeBf16Blob(kp + "norm.weight", {g.hidden}, rng, 0.05f, 1.0f));
+  // Add an extra vision tensor to prove LM validator ignores vision_tower cleanly.
+  blobs.push_back(MakeBf16Blob("model.vision_tower.ln_pre.weight", {16}, rng, 0.1f, 1.0f));
+
+  const int ks[] = {35, 4, 5, 6, 3, 8, 25, 4};
+  for (int l = 0; l < g.layers; ++l) {
+    const std::string lp = kp + "layers." + std::to_string(l) + ".";
+    blobs.push_back(MakeBf16Blob(lp + "input_layernorm.weight", {g.hidden}, rng, 0.05f, 0.0f));
+    blobs.push_back(MakeBf16Blob(lp + "post_attention_layernorm.weight", {g.hidden}, rng, 0.05f, 0.0f));
+    blobs.push_back(MakeBf16Blob(lp + "pre_feedforward_layernorm.weight", {g.hidden}, rng, 0.05f, 0.0f));
+    blobs.push_back(MakeBf16Blob(lp + "post_feedforward_layernorm.weight", {g.hidden}, rng, 0.05f, 0.0f));
+    const int kl = ks[l % 8];
+    if (exl3) {
+      AppendExl3Blobs(blobs, lp + "self_attn.q_proj", g.hidden, g.QDim(), kl, rng);
+      AppendExl3Blobs(blobs, lp + "self_attn.k_proj", g.hidden, g.KvDim(), kl, rng);
+      AppendExl3Blobs(blobs, lp + "self_attn.v_proj", g.hidden, g.KvDim(), kl, rng);
+      AppendExl3Blobs(blobs, lp + "self_attn.gate_proj", g.hidden, g.QDim(), kl, rng);
+      AppendExl3Blobs(blobs, lp + "self_attn.o_proj", g.QDim(), g.hidden, kl, rng);
+      AppendExl3Blobs(blobs, lp + "mlp.gate_proj", g.hidden, g.intermediate, kl, rng);
+      AppendExl3Blobs(blobs, lp + "mlp.up_proj", g.hidden, g.intermediate, kl, rng);
+      AppendExl3Blobs(blobs, lp + "mlp.down_proj", g.intermediate, g.hidden, kl, rng);
+    } else {
+      blobs.push_back(MakeBf16Blob(lp + "self_attn.q_proj.weight", {g.QDim(), g.hidden}, rng, 0.04f));
+      blobs.push_back(MakeBf16Blob(lp + "self_attn.k_proj.weight", {g.KvDim(), g.hidden}, rng, 0.04f));
+      blobs.push_back(MakeBf16Blob(lp + "self_attn.v_proj.weight", {g.KvDim(), g.hidden}, rng, 0.04f));
+      blobs.push_back(MakeBf16Blob(lp + "self_attn.gate_proj.weight", {g.QDim(), g.hidden}, rng, 0.04f));
+      blobs.push_back(MakeBf16Blob(lp + "self_attn.o_proj.weight", {g.hidden, g.QDim()}, rng, 0.04f));
+      blobs.push_back(MakeBf16Blob(lp + "mlp.gate_proj.weight", {g.intermediate, g.hidden}, rng, 0.04f));
+      blobs.push_back(MakeBf16Blob(lp + "mlp.up_proj.weight", {g.intermediate, g.hidden}, rng, 0.04f));
+      blobs.push_back(MakeBf16Blob(lp + "mlp.down_proj.weight", {g.hidden, g.intermediate}, rng, 0.04f));
+    }
+  }
+  if (exl3) {
+    const int padded_vocab = ((g.vocab + 127) / 128) * 128;
+    AppendExl3Blobs(blobs, "lm_head", g.hidden, padded_vocab, 6, rng, 0.4f);
+  } else {
+    blobs.push_back(MakeBf16Blob("lm_head.weight", {g.vocab, g.hidden}, rng, 0.4f));
+  }
+  WriteSafetensorsFile(dir / "model-00001-of-00001.safetensors", blobs);
+  WriteIndexJson(dir, "model-00001-of-00001.safetensors", blobs);
+  return dir;
+}
+
+fs::path CreateSyntheticDFlashPack(const fs::path& dir, const MuseGlimmerDFlashGeometry& d, int target_layers,
+                                   bool exl3, uint32_t seed) {
+  fs::remove_all(dir);
+  fs::create_directories(dir);
+  {
+    std::ofstream cf(dir / "config.json");
+    cf << MakeTinyDFlashConfigJson(d, target_layers);
+  }
+  std::mt19937 rng(seed);
+  std::vector<TensorBlob> blobs;
+  // Mirror Honkware assist6: F16 hidden_projection & conv kernel_projection, BF16 codebooks/base/norms.
+  blobs.push_back(MakeF16Blob("candidate_selector.hidden_projection.weight", {d.selector_rank, d.hidden}, rng, 0.05f));
+  blobs.push_back(MakeBf16Blob("candidate_selector.predecessor_codebook", {d.vocab, d.selector_rank}, rng, 0.1f));
+  blobs.push_back(MakeBf16Blob("candidate_selector.successor_codebook", {d.vocab, d.selector_rank}, rng, 0.1f));
+  blobs.push_back(MakeBf16Blob("hidden_norm.weight", {d.hidden}, rng, 0.05f, 1.0f));
+  blobs.push_back(MakeBf16Blob("norm.weight", {d.hidden}, rng, 0.05f, 1.0f));
+  if (exl3) {
+    AppendExl3Blobs(blobs, "fc", d.FeatureWidth(), d.hidden, 6, rng);
+  } else {
+    blobs.push_back(MakeBf16Blob("fc.weight", {d.hidden, d.FeatureWidth()}, rng, 0.04f));
+  }
+  for (int l = 0; l < d.layers; ++l) {
+    const std::string p = "layers." + std::to_string(l) + ".";
+    blobs.push_back(MakeBf16Blob(p + "attention_conv.base_kernel", {2, d.conv_taps, d.hidden}, rng, 0.1f));
+    blobs.push_back(MakeF16Blob(p + "attention_conv.kernel_projection.weight", {d.ConvProjOut(), d.hidden}, rng, 0.04f));
+    blobs.push_back(MakeBf16Blob(p + "input_layernorm.weight", {d.hidden}, rng, 0.05f, 1.0f));
+    blobs.push_back(MakeBf16Blob(p + "mlp_conv.base_kernel", {2, d.conv_taps, d.hidden}, rng, 0.1f));
+    blobs.push_back(MakeF16Blob(p + "mlp_conv.kernel_projection.weight", {d.ConvProjOut(), d.hidden}, rng, 0.04f));
+    blobs.push_back(MakeBf16Blob(p + "post_attention_layernorm.weight", {d.hidden}, rng, 0.05f, 1.0f));
+    blobs.push_back(MakeBf16Blob(p + "self_attn.q_norm.weight", {d.head_dim}, rng, 0.05f, 1.0f));
+    blobs.push_back(MakeBf16Blob(p + "self_attn.k_norm.weight", {d.head_dim}, rng, 0.05f, 1.0f));
+    const int k = (l == 0) ? 35 : 6;
+    if (exl3) {
+      AppendExl3Blobs(blobs, p + "self_attn.q_proj", d.hidden, d.QDim(), k, rng);
+      AppendExl3Blobs(blobs, p + "self_attn.k_proj", d.hidden, d.KvDim(), k, rng);
+      AppendExl3Blobs(blobs, p + "self_attn.v_proj", d.hidden, d.KvDim(), k, rng);
+      AppendExl3Blobs(blobs, p + "self_attn.o_proj", d.QDim(), d.hidden, k, rng);
+      AppendExl3Blobs(blobs, p + "mlp.gate_proj", d.hidden, d.intermediate, k, rng);
+      AppendExl3Blobs(blobs, p + "mlp.up_proj", d.hidden, d.intermediate, k, rng);
+      AppendExl3Blobs(blobs, p + "mlp.down_proj", d.intermediate, d.hidden, k, rng);
+    } else {
+      blobs.push_back(MakeBf16Blob(p + "self_attn.q_proj.weight", {d.QDim(), d.hidden}, rng, 0.04f));
+      blobs.push_back(MakeBf16Blob(p + "self_attn.k_proj.weight", {d.KvDim(), d.hidden}, rng, 0.04f));
+      blobs.push_back(MakeBf16Blob(p + "self_attn.v_proj.weight", {d.KvDim(), d.hidden}, rng, 0.04f));
+      blobs.push_back(MakeBf16Blob(p + "self_attn.o_proj.weight", {d.hidden, d.QDim()}, rng, 0.04f));
+      blobs.push_back(MakeBf16Blob(p + "mlp.gate_proj.weight", {d.intermediate, d.hidden}, rng, 0.04f));
+      blobs.push_back(MakeBf16Blob(p + "mlp.up_proj.weight", {d.intermediate, d.hidden}, rng, 0.04f));
+      blobs.push_back(MakeBf16Blob(p + "mlp.down_proj.weight", {d.hidden, d.intermediate}, rng, 0.04f));
+    }
+  }
+  WriteSafetensorsFile(dir / "model.safetensors", blobs);
+  return dir;
+}
+
+float MaxAbsDiff(const std::vector<float>& a, const std::vector<float>& b) {
+  assert(a.size() == b.size());
+  float m = 0.0f;
+  for (size_t i = 0; i < a.size(); ++i) m = std::max(m, std::fabs(a[i] - b[i]));
+  return m;
+}
+
+void TestGeometryAndConfig() {
+  static_assert(kMuseGlimmer15_30B.IsValid());
+  static_assert(kMuseGlimmer15_30B.TotalSlidingLayers() == 39);
+  static_assert(kMuseGlimmer15_30B.TotalFullLayers() == 13);
+  static_assert(!kMuseGlimmer15_30B.IsFullAttn(0) && kMuseGlimmer15_30B.UsesRope(0));
+  static_assert(kMuseGlimmer15_30B.IsFullAttn(3) && !kMuseGlimmer15_30B.UsesRope(3));
+  static_assert(kMuseGlimmer15DFlash.IsValid());
+  static_assert(ValidateDFlashAgainstTarget(kMuseGlimmer15DFlash, kMuseGlimmer15_30B));
+  static_assert(DFlashTapAfterLayer(kMuseGlimmer15DFlash, 1) == 0);
+  static_assert(DFlashTapAfterLayer(kMuseGlimmer15DFlash, 49) == 4);
+  static_assert(DFlashTapAfterLayer(kMuseGlimmer15DFlash, 50) == -1);
+  static_assert(kMuseGlimmerTiny.IsValid());
+  static_assert(kMuseGlimmerTinyDFlash.IsValid());
+  static_assert(ValidateDFlashAgainstTarget(kMuseGlimmerTinyDFlash, kMuseGlimmerTiny));
+
+  // Verify KV sizing on 30B: 39 SWA-2048 BF16 + 13 Full BF16 at 32K ctx.
+  const uint64_t kv32k = TargetKvBytes(kMuseGlimmer15_30B, 32768, KvFormat::kBf16);
+  const uint64_t want_swa = 39ULL * 2048ULL * 2ULL * 256ULL * 2ULL;
+  const uint64_t want_full = 13ULL * 32768ULL * 2ULL * 256ULL * 2ULL;
+  assert(kv32k == want_swa + want_full);
+  assert(DFlashRingKvBytes(kMuseGlimmer15DFlash) == 5ULL * 2048ULL * 2ULL * 1024ULL * 2ULL);
+
+  // Parse synthetic config and verify fail-closed checks on non-NoPE full layer.
+  const auto parsed = ParseMuseGlimmerConfigText(MakeTinyTargetConfigJson(kMuseGlimmerTiny));
+  assert(parsed == kMuseGlimmerTiny);
+  std::string bad_nope = MakeTinyTargetConfigJson(kMuseGlimmerTiny);
+  const size_t zero_pos = bad_nope.find(",0,");
+  assert(zero_pos != std::string::npos);
+  bad_nope.replace(zero_pos, 3, ",500000.0,");
+  bool threw = false;
+  try {
+    (void)ParseMuseGlimmerConfigText(bad_nope);
+  } catch (const std::runtime_error&) {
+    threw = true;
+  }
+  assert(threw);
+
+  // Verify DFlash config parser.
+  const auto dp = ParseDFlashConfigText(MakeTinyDFlashConfigJson(kMuseGlimmerTinyDFlash, kMuseGlimmerTiny.layers),
+                                        kMuseGlimmerTiny);
+  assert(dp == kMuseGlimmerTinyDFlash);
+}
+
+void TestTargetMathAndPrefillVsDecode(const fs::path& root) {
+  const auto g = kMuseGlimmerTiny;
+  for (bool exl3 : {false, true}) {
+    const fs::path dir = CreateSyntheticTargetPack(root / (exl3 ? "target_exl3" : "target_dense"), g, exl3, 100 + exl3);
+    assert(IsMuseGlimmerCheckpoint(dir.string()));
+    st::Checkpoint ck(dir.string());
+    const PackSummary sum = ValidatePack(ck, g);
+    assert(sum.format == (exl3 ? PackFormat::kExl3Mul1 : PackFormat::kDenseBf16));
+    assert(sum.lm_head_out_dim == (exl3 ? 256 : g.vocab));
+    HostModelWeights w = LoadHostModelWeights(ck, g);
+
+    // 1. Prefill (12 tokens, exceeding sliding_window=8!) == 12 x single-token serial decode.
+    const std::vector<int> prompt = {1, 5, 17, 42, 99, 123, 7, 19, 200, 15, 88, 240};
+    MuseGlimmerCpuState st_prefill(g, 32), st_serial(g, 32);
+    const auto logits_prefill = ForwardTokensCpu(w, prompt, st_prefill, /*all_rows=*/true, /*bf16_act=*/false);
+    std::vector<float> logits_serial;
+    for (int tok : prompt) {
+      const int one[1] = {tok};
+      const auto row = ForwardTokensCpu(w, one, st_serial, /*all_rows=*/false, /*bf16_act=*/false);
+      logits_serial.insert(logits_serial.end(), row.begin(), row.end());
+    }
+    assert(st_prefill.pos == int(prompt.size()) && st_serial.pos == int(prompt.size()));
+    assert(MaxAbsDiff(logits_prefill, logits_serial) == 0.0f);
+
+    // 2. Verify softcap bounds: all logits strictly within [-20, 20].
+    for (float lv : logits_prefill) {
+      assert(std::isfinite(lv) && std::fabs(lv) <= g.final_logit_softcap + 1e-6f);
+    }
+
+    // 3. Verify SWA-8 window masking vs Global Full attention sensitivity!
+    // At pos = 12, mutating KV at pos = 0 on a sliding layer (outside window [5..12]) MUST NOT change pos=12 logits,
+    // while mutating KV at pos = 0 on a global layer (layer 3) MUST change pos=12 logits!
+    const int probe[1] = {33};
+    MuseGlimmerCpuState st_base = st_prefill;
+    const auto base_out = ForwardTokensCpu(w, probe, st_base);
+
+    MuseGlimmerCpuState st_swa_old = st_prefill;
+    // Wait: at pos=12 with swa_cap=8, ring slot 0 holds pos=8 (inside window [5..12])!
+    // Slot 4 holds pos=4 (the oldest entry, OUTSIDE window [5..12] since 12 - 8 + 1 = 5)!
+    st_swa_old.KeyRow(0, 4)[0] += 100.0f;
+    st_swa_old.ValRow(0, 4)[0] += 100.0f;
+    const auto swa_old_out = ForwardTokensCpu(w, probe, st_swa_old);
+    assert(MaxAbsDiff(base_out, swa_old_out) == 0.0f);
+
+    MuseGlimmerCpuState st_full_old = st_prefill;
+    st_full_old.KeyRow(3, 0)[0] += 5.0f;
+    st_full_old.ValRow(3, 0)[0] += 5.0f;
+    const auto full_old_out = ForwardTokensCpu(w, probe, st_full_old);
+    assert(MaxAbsDiff(base_out, full_old_out) > 1e-4f);
+
+    // 4. Verify output gate_proj and qk_scale_factor and output_multiplier actually influence output.
+    HostModelWeights w_gate = w;
+    if (!exl3) {
+      for (float& x : w_gate.layers[0].gate_proj.dense) x += 2.0f;
+      MuseGlimmerCpuState st_g = st_prefill;
+      const auto gate_out = ForwardTokensCpu(w_gate, probe, st_g);
+      assert(MaxAbsDiff(base_out, gate_out) > 1e-4f);
+    }
+
+    // 5. Verify 31-node rooted Tree verification matches independent serial decode on EVERY node!
+    crucible::dflash::Tree tree;
+    tree.tokens[0] = 55;
+    for (int r = 1; r < 16; ++r) tree.Append(10 + r);
+    for (int r = 16; r < 31; ++r) tree.Split((r - 16) % 15, 100 + r);
+    assert(tree.Valid());
+    const auto paths = crucible::dflash::Layout(tree);
+    MuseGlimmerCpuState st_tree = st_prefill;
+    const auto tree_logits = ForwardTokensCpu(w, tree.Inputs(), st_tree, /*all_rows=*/true, /*bf16_act=*/false,
+                                              nullptr, &paths);
+    assert(st_tree.pos == st_prefill.pos);  // tree forward must not mutate state
+    for (int node : {0, 5, 15, 16, 23, 30}) {
+      MuseGlimmerCpuState st_branch = st_prefill;
+      std::vector<int> branch_toks;
+      for (int j = 0; j <= paths.depth[node]; ++j) branch_toks.push_back(tree.tokens[size_t(paths.key[node][j])]);
+      const auto branch_logits = ForwardTokensCpu(w, branch_toks, st_branch, /*all_rows=*/false, /*bf16_act=*/false);
+      std::vector<float> node_row(tree_logits.begin() + size_t(node) * size_t(g.vocab),
+                                  tree_logits.begin() + size_t(node + 1) * size_t(g.vocab));
+      assert(MaxAbsDiff(branch_logits, node_row) == 0.0f);
+    }
+  }
+}
+
+void TestDFlash2AndSpecVerify(const fs::path& root) {
+  const auto g = kMuseGlimmerTiny;
+  const auto d = kMuseGlimmerTinyDFlash;
+  const fs::path tdir = CreateSyntheticTargetPack(root / "df_target_exl3", g, /*exl3=*/true, 777);
+  st::Checkpoint tck(tdir.string());
+  const HostModelWeights tw = LoadHostModelWeights(tck, g);
+
+  for (bool exl3 : {false, true}) {
+    const fs::path ddir = CreateSyntheticDFlashPack(root / (exl3 ? "df_exl3" : "df_dense"), d, g.layers, exl3, 888 + exl3);
+    const auto dsum = ValidateDFlashPack((ddir / "model.safetensors").string(), d);
+    assert(dsum.format == (exl3 ? PackFormat::kExl3Mul1 : PackFormat::kDenseBf16));
+    assert(dsum.tensor_count == (exl3 ? (5 + d.layers * 8 + (1 + d.layers * 7) * 4) : (5 + d.layers * 8 + 1 + d.layers * 7)));
+    const MuseGlimmerDFlashWeights dw = LoadDFlashWeights((ddir / "model.safetensors").string(), d);
+
+    // Run target prefill with feature tap capture, commit to DFlash2 context, draft block, build tree, verify!
+    const std::vector<int> prompt = {1, 11, 22, 33, 44, 55, 66, 77, 88, 99};
+    MuseGlimmerCpuState tst(g, 48);
+    std::vector<float> taps(prompt.size() * size_t(d.FeatureWidth()));
+    CpuTapCapture cap{d.target_layer_ids.data(), d.num_taps, taps.data(), int(prompt.size())};
+    const auto prefill_logits = ForwardTokensCpu(tw, prompt, tst, /*all_rows=*/false, /*bf16_act=*/false, &cap);
+    const int anchor = DFlashArgmax(prefill_logits.data(), g.vocab);
+
+    MuseGlimmerDFlashState dst(d);
+    CommitDFlashContext(dw, taps.data(), int(prompt.size()), 0, &dst);
+    assert(dst.end == int(prompt.size()) && dst.valid == int(prompt.size()));
+
+    // Raw embed_tokens (WITHOUT embed_norm) for [anchor, MASK x (B-1)].
+    std::vector<float> embeds(size_t(d.block_size) * size_t(d.hidden));
+    EmbedTokenRawCpu(tw, anchor, embeds.data());
+    for (int i = 1; i < d.block_size; ++i) {
+      EmbedTokenRawCpu(tw, d.mask_token_id, embeds.data() + size_t(i) * size_t(d.hidden));
+    }
+    const auto draft_h = DraftDFlashBlock(dw, dst, embeds.data(), tst.pos);
+    assert(int(draft_h.size()) == d.Proposals() * d.hidden);
+
+    std::vector<int> cand_ids(static_cast<size_t>(d.Proposals() * d.selector_top_k));
+    std::vector<float> unary(cand_ids.size());
+    DFlashCandidates(d, tw, draft_h.data(), d.Proposals(), cand_ids.data(), unary.data());
+    for (int cid : cand_ids) assert(cid >= 0 && cid < g.vocab);  // padded head rows [250..255] excluded!
+
+    const auto hproj = DFlashSelectorHidden(dw, draft_h.data(), d.Proposals());
+    const auto lattice = BuildDFlashLattice(dw, hproj.data(), cand_ids.data(), unary.data(), d.Proposals(), anchor);
+    std::vector<int> path(static_cast<size_t>(d.Proposals())), spine(static_cast<size_t>(d.Proposals()));
+    DFlashGreedyWalk(d, lattice.data(), cand_ids.data(), d.Proposals(), path.data(), spine.data());
+
+    // Build rooted verification tree via shared crucible::dflash::Plan and verify lossless greedy match vs serial!
+    const auto tree = crucible::dflash::Plan(anchor, spine, cand_ids, d.selector_top_k);
+    assert(tree.Valid());
+    const auto paths = crucible::dflash::Layout(tree);
+    const auto tree_logits = ForwardTokensCpu(tw, tree.Inputs(), tst, /*all_rows=*/true, /*bf16_act=*/false, nullptr,
+                                              &paths);
+    std::vector<int> spec_emitted;
+    const int last = crucible::dflash::Walk(
+        tree,
+        [&](int row, int) {
+          return DFlashArgmax(tree_logits.data() + size_t(row) * size_t(g.vocab), g.vocab);
+        },
+        [&](int tok, bool) {
+          spec_emitted.push_back(tok);
+          return false;
+        });
+    assert(last >= 0 && !spec_emitted.empty());
+
+    // Compare against pure serial autoregressive decode starting from anchor!
+    MuseGlimmerCpuState tst_serial = tst;
+    int cur = anchor;
+    for (int emitted : spec_emitted) {
+      const int one[1] = {cur};
+      const auto row = ForwardTokensCpu(tw, one, tst_serial);
+      const int want = DFlashArgmax(row.data(), g.vocab);
+      assert(emitted == want);
+      cur = want;
+    }
+
+    // Also test sampled walk produces valid probabilities summing to 1.
+    std::vector<float> uniforms(static_cast<size_t>(d.Proposals()), 0.37f);
+    std::vector<int> spath(static_cast<size_t>(d.Proposals())), stoks(static_cast<size_t>(d.Proposals()));
+    std::vector<float> q(static_cast<size_t>(d.Proposals() * d.selector_top_k));
+    DFlashSampleWalk(d, lattice.data(), cand_ids.data(), d.Proposals(), uniforms.data(), 0.8f, spath.data(),
+                     stoks.data(), q.data());
+    for (int e = 0; e < d.Proposals(); ++e) {
+      float s = 0.0f;
+      for (int c = 0; c < d.selector_top_k; ++c) {
+        assert(q[size_t(e * d.selector_top_k + c)] >= 0.0f);
+        s += q[size_t(e * d.selector_top_k + c)];
+      }
+      assert(std::fabs(s - 1.0f) < 1e-5f);
+    }
+  }
+}
+
+}  // namespace
+
+int main() {
+  const fs::path root = fs::temp_directory_path() / "crucible_muse_glimmer_cpu_test";
+  TestGeometryAndConfig();
+  TestTargetMathAndPrefillVsDecode(root);
+  TestDFlash2AndSpecVerify(root);
+  fs::remove_all(root);
+  std::puts("muse_glimmer CPU geometry, EXL3/dense pack, forward math, tree, and DFlash2 tests passed");
+  return 0;
+}

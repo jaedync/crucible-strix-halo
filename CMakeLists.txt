@@ -168,6 +168,13 @@ target_include_directories(inkling2_graph_cache_test PRIVATE "${CMAKE_SOURCE_DIR
 target_compile_options(inkling2_graph_cache_test PRIVATE -O2 -UNDEBUG)
 add_test(NAME inkling2_graph_cache_test COMMAND inkling2_graph_cache_test)
 
+# Meta Muse-Glimmer-1.5-30B pure-host C++20 unit tests (geometry, pack reader, EXL3/dense CPU ref, DFlash2).
+add_executable(muse_glimmer_cpu_test tests/muse_glimmer/test_muse_glimmer_cpu.cc)
+target_include_directories(muse_glimmer_cpu_test PRIVATE "${CMAKE_SOURCE_DIR}")
+target_link_libraries(muse_glimmer_cpu_test PRIVATE crucible_host Threads::Threads)
+target_compile_options(muse_glimmer_cpu_test PRIVATE -O2 -UNDEBUG)
+add_test(NAME muse_glimmer_cpu_test COMMAND muse_glimmer_cpu_test)
+
 # GLM-5.3-Flash (glm5_next) pure-host C++20 unit tests (config/arena planner, CPU text ref, vision ref).
 add_executable(glm5next_config_arena_test tests/glm5next/test_glm5next_config_arena.cc)
 target_include_directories(glm5next_config_arena_test PRIVATE "${CMAKE_SOURCE_DIR}")
@@ -703,6 +710,84 @@ add_custom_command(
   COMMAND_EXPAND_LISTS
 )
 add_custom_target(crucible_plugin_inkling2 DEPENDS "${CRUCIBLE_PLUGIN_INKLING2_SO}")
+
+# ---------------------------------------------------------------------------
+# 6B. Meta Muse-Glimmer-1.5-30B per-family dynamic engine plugin (Issue #266):
+#     - crucible_plugin_muse_glimmer: lib/libcrucible_muse_glimmer.so (HIP gfx1151, independent of engine.hip)
+#     - crucible_plugin_muse_glimmer_host: lib/libcrucible_muse_glimmer_host.so (pure host C++20 for CPU dlopen tests)
+# ---------------------------------------------------------------------------
+add_library(crucible_plugin_v1_muse_glimmer_obj OBJECT engine/ffi/plugin_v1.cc)
+target_compile_options(crucible_plugin_v1_muse_glimmer_obj PRIVATE -O2 -g -fPIC -fvisibility=hidden)
+target_compile_definitions(crucible_plugin_v1_muse_glimmer_obj PRIVATE
+  CRUCIBLE_PLUGIN_FAMILY="muse_glimmer"
+)
+
+add_library(crucible_plugin_muse_glimmer_host SHARED
+  $<TARGET_OBJECTS:crucible_plugin_v1_muse_glimmer_obj>
+  $<TARGET_OBJECTS:crucible_c_api>
+  engine/ffi/muse_glimmer_backend.cc
+)
+target_compile_options(crucible_plugin_muse_glimmer_host PRIVATE -O2 -g -fPIC -fvisibility=hidden)
+target_link_libraries(crucible_plugin_muse_glimmer_host PRIVATE crucible_host Threads::Threads)
+target_link_options(crucible_plugin_muse_glimmer_host PRIVATE
+  "-Wl,--version-script=${CMAKE_SOURCE_DIR}/engine/ffi/plugin_v1.map"
+)
+set_target_properties(crucible_plugin_muse_glimmer_host PROPERTIES
+  LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib"
+  OUTPUT_NAME "crucible_muse_glimmer_host"
+  LINK_DEPENDS "${CMAKE_SOURCE_DIR}/engine/ffi/plugin_v1.map"
+)
+
+add_executable(muse_glimmer_plugin_abi_test tests/muse_glimmer/test_muse_glimmer_plugin_abi.cc)
+target_include_directories(muse_glimmer_plugin_abi_test PRIVATE "${CMAKE_SOURCE_DIR}")
+target_link_libraries(muse_glimmer_plugin_abi_test PRIVATE ${CMAKE_DL_LIBS})
+add_test(NAME muse_glimmer_plugin_abi_test
+         COMMAND muse_glimmer_plugin_abi_test "$<TARGET_FILE:crucible_plugin_muse_glimmer_host>")
+
+add_hip_tu(crucible_muse_glimmer_kernels engine/model/muse_glimmer/muse_glimmer_kernels_tu.hip MUSE_GLIMMER_KERNELS_OBJ)
+add_hip_tu(crucible_muse_glimmer_ffi     engine/ffi/muse_glimmer_ffi.hip              MUSE_GLIMMER_FFI_OBJ)
+
+set(CRUCIBLE_PLUGIN_MUSE_GLIMMER_SO "${CMAKE_BINARY_DIR}/lib/libcrucible_muse_glimmer.so")
+add_custom_command(
+  OUTPUT "${CRUCIBLE_PLUGIN_MUSE_GLIMMER_SO}"
+  COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/lib"
+  COMMAND "${HIPCC}" -shared -fPIC --offload-arch=${GPU_ARCH} --rocm-path=${ROCM_PATH}
+          $<TARGET_OBJECTS:crucible_plugin_v1_muse_glimmer_obj>
+          $<TARGET_OBJECTS:crucible_c_api>
+          "${MUSE_GLIMMER_FFI_OBJ}"
+          "${MUSE_GLIMMER_KERNELS_OBJ}"
+          -Wl,--start-group
+          "$<TARGET_FILE:crucible_host>"
+          -Wl,--end-group
+          "-Wl,--version-script=${CMAKE_SOURCE_DIR}/engine/ffi/plugin_v1.map"
+          ${CRUCIBLE_LINK_RPATH} -pthread
+          -o "${CRUCIBLE_PLUGIN_MUSE_GLIMMER_SO}"
+  DEPENDS crucible_plugin_v1_muse_glimmer_obj crucible_c_api crucible_muse_glimmer_ffi crucible_muse_glimmer_kernels crucible_host
+          "${MUSE_GLIMMER_FFI_OBJ}" "${MUSE_GLIMMER_KERNELS_OBJ}"
+          "${CMAKE_SOURCE_DIR}/engine/ffi/plugin_v1.map"
+          $<TARGET_OBJECTS:crucible_plugin_v1_muse_glimmer_obj> $<TARGET_OBJECTS:crucible_c_api>
+  COMMENT "LINK ${CRUCIBLE_PLUGIN_MUSE_GLIMMER_SO} (crucible_plugin_v1 family=muse_glimmer)"
+  COMMAND_EXPAND_LISTS
+)
+add_custom_target(crucible_plugin_muse_glimmer DEPENDS "${CRUCIBLE_PLUGIN_MUSE_GLIMMER_SO}")
+
+add_hip_tu(test_muse_glimmer_gpu_parity_obj tests/muse_glimmer/test_muse_glimmer_gpu_parity.hip TEST_MUSE_GLIMMER_GPU_PARITY_OBJ)
+set(TEST_MUSE_GLIMMER_GPU_PARITY_BIN "${CMAKE_BINARY_DIR}/bin/test_muse_glimmer_gpu_parity")
+add_custom_command(
+  OUTPUT "${TEST_MUSE_GLIMMER_GPU_PARITY_BIN}"
+  COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/bin"
+  COMMAND "${HIPCC}" --offload-arch=${GPU_ARCH} --rocm-path=${ROCM_PATH}
+          "${TEST_MUSE_GLIMMER_GPU_PARITY_OBJ}"
+          -Wl,--start-group
+          "$<TARGET_FILE:crucible_host>"
+          -Wl,--end-group
+          ${CRUCIBLE_LINK_RPATH} -pthread
+          -o "${TEST_MUSE_GLIMMER_GPU_PARITY_BIN}"
+  DEPENDS test_muse_glimmer_gpu_parity_obj crucible_host "${TEST_MUSE_GLIMMER_GPU_PARITY_OBJ}"
+  COMMENT "LINK ${TEST_MUSE_GLIMMER_GPU_PARITY_BIN}"
+  COMMAND_EXPAND_LISTS
+)
+add_custom_target(test_muse_glimmer_gpu_parity DEPENDS "${TEST_MUSE_GLIMMER_GPU_PARITY_BIN}")
 
 # ---------------------------------------------------------------------------
 # 7. GLM-5.3-Flash (glm5_next) per-family dynamic engine plugin (Phase 1A/1B):

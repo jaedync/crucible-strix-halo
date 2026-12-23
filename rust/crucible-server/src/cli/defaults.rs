@@ -86,6 +86,7 @@ pub(super) enum ModelFamily {
     Qwen4Dense,
     Glm,
     Inkling,
+    MuseGlimmer,
     NemoChonk,
     DeepseekV41,
     Hy4,
@@ -100,6 +101,7 @@ impl ModelFamily {
             Self::Qwen4Moe => Some("qwen4"),
             Self::Glm => Some("glm5"),
             Self::Inkling => Some("inkling2"),
+            Self::MuseGlimmer => Some("muse-glimmer"),
             Self::NemoChonk => Some("nemochonk"),
             Self::DeepseekV41 => Some("deepseek"),
             Self::Qwen4Dense | Self::Hy4 | Self::Unknown => None,
@@ -109,7 +111,13 @@ impl ModelFamily {
     pub(super) fn thinking(self) -> bool {
         matches!(
             self,
-            Self::Qwen4Moe | Self::Qwen4Dense | Self::Glm | Self::Inkling | Self::NemoChonk | Self::DeepseekV41
+            Self::Qwen4Moe
+                | Self::Qwen4Dense
+                | Self::Glm
+                | Self::Inkling
+                | Self::MuseGlimmer
+                | Self::NemoChonk
+                | Self::DeepseekV41
         )
     }
 
@@ -119,6 +127,11 @@ impl ModelFamily {
             Self::Glm => &[("temperature", Num::Float(1.0)), ("top_p", Num::Float(0.95))],
             Self::DeepseekV41 => &[("temperature", Num::Float(1.0)), ("top_p", Num::Float(1.0))],
             Self::Inkling => &[("temperature", Num::Float(1.0))],
+            Self::MuseGlimmer => &[
+                ("temperature", Num::Float(1.0)),
+                ("top_p", Num::Float(0.95)),
+                ("top_k", Num::Int(64)),
+            ],
             Self::NemoChonk => {
                 &[("temperature", Num::Float(1.0)), ("top_p", Num::Float(1.0)), ("min_p", Num::Float(0.005))]
             }
@@ -156,6 +169,11 @@ impl ModelFamily {
             // HY4 has no draft head.
             settings.set("spec", Field::Num(Num::Int(0)));
             settings.set("max_spec", Field::Num(Num::Int(0)));
+        }
+        if self == Self::MuseGlimmer {
+            let (spec, max_spec) = if args.str("dflash").is_some() { (15, 15) } else { (0, 0) };
+            settings.set("spec", Field::Num(Num::Int(spec)));
+            settings.set("max_spec", Field::Num(Num::Int(max_spec)));
         }
         settings.set("max_tokens", count);
         if matches!(self, Self::FlashNext | Self::Qwen4Moe | Self::Qwen4Dense) {
