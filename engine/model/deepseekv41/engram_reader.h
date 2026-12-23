@@ -348,6 +348,14 @@ inline EngramBucketLayout BuildEngramBucketLayout(const DeepseekV41Config& cfg) 
   return layout;
 }
 
+// Test-only switch for synthetic checkpoints, which have no tokenizer.json: an empty token map then becomes
+// `i % engram_compressed_vocab_size`. The server never sets it. On a real checkpoint that map sends every token to a wrong
+// Engram row, and the output stays fluent, so nothing downstream reports the fault.
+inline std::atomic<bool>& EngramIdentityMapForTest() noexcept {
+  static std::atomic<bool> enabled{false};
+  return enabled;
+}
+
 // Per-sequence Engram n-gram hash state across prefill and decode (matches engram.py::NgramHashState).
 class EngramHashState {
  public:
@@ -358,8 +366,7 @@ class EngramHashState {
 
   void Init(const DeepseekV41Config& cfg, std::vector<int> token_map) {
     layout_ = BuildEngramBucketLayout(cfg);
-    if (token_map.empty()) {
-      // Identity compressed map fallback (used by synthetic checkpoints without tokenizer normalization).
+    if (token_map.empty() && EngramIdentityMapForTest().load(std::memory_order_relaxed)) {
       const int v = std::max(cfg.geom.vocab_size, cfg.geom.engram_compressed_vocab_size);
       token_map.resize(static_cast<size_t>(v));
       for (int i = 0; i < v; ++i) token_map[static_cast<size_t>(i)] = i % std::max(1, cfg.geom.engram_compressed_vocab_size);
@@ -369,6 +376,10 @@ class EngramHashState {
     pad_id_ = (pad_raw >= 0 && static_cast<size_t>(pad_raw) < token_map_.size()) ? token_map_[static_cast<size_t>(pad_raw)] : 0;
     cache_.clear();
   }
+
+  // False when the checkpoint has Engram layers but no token map is installed. A session refuses the request then;
+  // sessions exist before the server sends the map, so Init itself accepts the empty map.
+  bool Ready() const noexcept { return layout_.NumLayers() == 0 || !token_map_.empty(); }
 
   void Reset() noexcept { cache_.clear(); }
   void Truncate(size_t new_len) noexcept {
@@ -395,6 +406,9 @@ class EngramHashState {
     const int max_ng = layout_.max_ngram_size;
     std::vector<int64_t> out(static_cast<size_t>(seqlen) * static_cast<size_t>(n_layers) * static_cast<size_t>(n_cols), 0);
     if (seqlen == 0 || n_layers == 0 || n_cols == 0) return out;
+    if (!Ready()) {
+      throw std::runtime_error("deepseek_v41 engram: no compressed token map is installed (set_engram_token_map)");
+    }
 
     const size_t need = static_cast<size_t>(start_pos) + static_cast<size_t>(seqlen);
     if (cache_.size() < need) cache_.resize(need, kDead);

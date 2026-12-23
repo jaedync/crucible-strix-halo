@@ -222,6 +222,8 @@ struct Dsv41DeviceWeights {
 
   // Strictly host NVMe-streamed Engram table (zero GPU VRAM!).
   EngramSsdTable engram_table;
+  // Compressed token map for the states that this model creates. The loader leaves it empty: the map comes from
+  // tokenizer.json through set_engram_token_map, and an empty map refuses requests (EngramHashState::Ready).
   std::vector<int> engram_token_map;
   Dsv41StreamStats stream_stats;
 

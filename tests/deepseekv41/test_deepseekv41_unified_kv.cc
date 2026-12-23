@@ -2798,10 +2798,28 @@ static void TestDiskMtpFlagFollowsTheFile() {
   fs::remove_all(dir);
 }
 
+// DSV41-03: the spill folder key changes with the bytes of tokenizer.json. The old key hashed a map that was always empty.
+static void TestSpillIdentityFollowsTokenizer() {
+  const auto dir = fs::temp_directory_path() / ("dsv41-identity-" + std::to_string(::getpid()));
+  fs::remove_all(dir);
+  fs::create_directories(dir);
+  const auto write = [&](const char* text) { std::ofstream(dir / "tokenizer.json") << text; };
+  const std::string none = Dsv41SpillIdentity(dir.string(), 40, true);
+  write(R"({"model":{"vocab":{"a":0,"b":1}}})");
+  const std::string first = Dsv41SpillIdentity(dir.string(), 40, true);
+  CHECK(first == Dsv41SpillIdentity(dir.string(), 40, true));
+  write(R"({"model":{"vocab":{"a":1,"b":0}}})");
+  const std::string second = Dsv41SpillIdentity(dir.string(), 40, true);
+  CHECK(none != first && first != second && none != second);
+  CHECK(second != Dsv41SpillIdentity(dir.string(), 39, true) && second != Dsv41SpillIdentity(dir.string(), 40, false));
+  fs::remove_all(dir);
+}
+
 int main() {
   TestRefusedDiskCheckpointKeepsResident();
   TestDiskPlanSkipsCheckpointWithoutMtpWindow();
   TestDiskMtpFlagFollowsTheFile();
+  TestSpillIdentityFollowsTokenizer();
   TestPartialDiskSnapshot();
   TestPartialTailsAfterSpill();
   test_util::TestPagedKeyReads();

@@ -4,6 +4,7 @@
 #include "../../engine/ffi/crucible_plugin_v1.h"
 #include "../../engine/model/deepseekv41/cpu_ref.h"
 #include "../../engine/model/deepseekv41/pack_reader.h"
+#include "synthetic_ckpt.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -42,6 +43,7 @@ static void CollectLine(const char* line, size_t len, void* ud) {
 }
 
 int main(int argc, char** argv) {
+  crucible::deepseekv41::EngramIdentityMapForTest() = true;  // synthetic checkpoints have no tokenizer.json
   std::string ckpt_dir;
   std::string out_logits_path;
   std::string plugin_path;
@@ -140,6 +142,10 @@ int main(int argc, char** argv) {
       int32_t rc = -1;
       if (vt.serve_start(&scfg, &CollectLine, &lines, &srv, &rc) != CRUCIBLE_OK) {
         throw std::runtime_error("plugin serve_start failed");
+      }
+      const std::string map_cmd = test_util::IdentityEngramMapCommand(model.Config());
+      if (vt.serve_command(srv, map_cmd.c_str(), map_cmd.size()) != CRUCIBLE_OK) {
+        throw std::runtime_error("plugin set_engram_token_map failed");
       }
       std::ostringstream ids_json;
       ids_json << "[";

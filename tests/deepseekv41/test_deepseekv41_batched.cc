@@ -678,6 +678,7 @@ static void TestValidationErrors(const std::string& ckpt_dir, const DeepseekV41C
 }
 
 int main() {
+  crucible::deepseekv41::EngramIdentityMapForTest() = true;  // synthetic checkpoints have no tokenizer.json
   const fs::path base = fs::temp_directory_path() / ("crucible_dsv41_batched_" + std::to_string(::getpid()));
   fs::remove_all(base);
 
