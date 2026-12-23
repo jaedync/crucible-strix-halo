@@ -29,14 +29,14 @@ the tool refuses to write inside the repository.
 Usage:
   tools/qwen4_heretic_sidecar.py fetch-base OUT.safetensors
   tools/qwen4_heretic_sidecar.py convert DELTA.safetensors BASE.safetensors OUT_DIR --pack {fp8,408,505}
-      [--test-files]
-convert writes the release files (the davetha sidecar and its identity copy). --test-files also writes the
+      [--test-files | --sidecar-only]
+convert writes the release files (the davetha sidecar and its identity copy). --sidecar-only leaves out the identity
+copy, which only tests use. --test-files also writes the
 routed-only file of the KL reference; only a measurement build (kAblationTestPins) loads it.
 """
 import argparse
 import hashlib
 import json
-import os
 import struct
 import sys
 from pathlib import Path
@@ -45,6 +45,9 @@ try:
     import numpy as np
 except ImportError:  # main() prints a message; the math needs numpy
     np = None
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from crucible_cli.files import Sandbox, new_file  # noqa: E402
 
 TOOL = "tools/qwen4_heretic_sidecar.py"
 FORMAT = "crucible.ablate.2"
@@ -307,50 +310,29 @@ def base_names():
 
 
 def fetch_base(out):
-    """Range-read the 11 base shared-expert down projections (23 MB) at the pinned revision.
-
-    The bytes go to a temporary name in the same folder. Only a file with the pinned sha256 gets the final name.
-    """
-    try:
-        from huggingface_hub import HfFileSystem, hf_hub_download  # only this command needs the network
-    except ImportError:
-        raise SidecarError("fetch-base needs the Python package huggingface_hub "
-                           "(pip install huggingface_hub)") from None
+    """Range-read the 11 base shared-expert down projections (23 MB) at the pinned revision, with the download of setup."""
+    from crucible_cli import sidecars
+    from crucible_cli.host import Host
 
     refuse_in_repo(out)
-    index = json.load(open(hf_hub_download(BASE_REPO, "model.safetensors.index.json", revision=BASE_REVISION)))
-    fs, headers, entries = HfFileSystem(), {}, []
-    for name in base_names():
-        path = f"{BASE_REPO}@{BASE_REVISION}/{index['weight_map'][name]}"
-        if path not in headers:
-            (n,) = struct.unpack("<Q", fs.cat_file(path, start=0, end=8))
-            headers[path] = (n, json.loads(fs.cat_file(path, start=8, end=8 + n)))
-        n, header = headers[path]
-        info = header[name]
-        if info["dtype"] != "BF16" or info["shape"] != [HIDDEN, MOE_INTER]:
-            raise SidecarError(f"{name}: expected BF16 [{HIDDEN}, {MOE_INTER}], got {info['dtype']} {info['shape']}")
-        begin, end = info["data_offsets"]
-        raw = fs.cat_file(path, start=8 + n + begin, end=8 + n + end)
-        if len(raw) != end - begin:
-            raise SidecarError(f"{name}: short read")
-        entries.append((name, "BF16", info["shape"], raw))
-    data = safetensors_raw_bytes(entries, {"source": f"{BASE_REPO}@{BASE_REVISION}", "tool": TOOL})
-    out = Path(out)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    partial = out.with_name(out.name + ".partial")
+    out = Path(out).absolute()
     try:
-        partial.write_bytes(data)
-        sha = _sha256(partial.read_bytes())
-        if BASE_SHA256 and sha != BASE_SHA256:
-            raise SidecarError(f"the downloaded base file has sha256 {sha}, which is not the pinned "
-                               f"{BASE_SHA256}; nothing written")
-        os.replace(partial, out)
-    finally:
-        partial.unlink(missing_ok=True)
-    print(f"BASE {out} sha256={sha} bytes={len(data)} tensors={len(entries)}")
+        sidecars.fetch_qwen4_base(Host.real(), Sandbox([out.parent]), out)
+    except (sidecars.SidecarFailed, ValueError) as error:
+        raise SidecarError(str(error)) from None
+    print(f"BASE {out} sha256={BASE_SHA256} bytes={out.stat().st_size} tensors={len(BASE_LAYERS)}")
 
 
-def convert(delta_path, base_path, out_dir, pack, test_files=False):
+def write_pinned(path, data, sha256):
+    """Write DATA to PATH through a new file. Only the bytes with SHA256 on the disk get the final name."""
+    with new_file(path) as out:
+        out.write(data)
+        out.flush()
+        if _sha256(Path(out.name).read_bytes()) != sha256:
+            raise SidecarError(f"{path} was not written with the sha256 {sha256}")
+
+
+def convert(delta_path, base_path, out_dir, pack, test_files=False, sidecar_only=False):
     refuse_in_repo(out_dir)
     delta_bytes = Path(delta_path).read_bytes()
     if _sha256(delta_bytes) != DELTA_SHA256:
@@ -362,8 +344,9 @@ def convert(delta_path, base_path, out_dir, pack, test_files=False):
     _, base = read_safetensors(base_bytes)
     tensors, report = sidecar_tensors(delta, base)
     name, expert_k, head_k = PACKS[pack]
-    variants = [(False, "qwen4-heretic-davetha", tensors, sidecar_metadata(pack)),
-                (True, "qwen4-heretic-identity", identity_tensors(tensors), sidecar_metadata(pack, True))]
+    variants = [(False, "qwen4-heretic-davetha", tensors, sidecar_metadata(pack))]
+    if not sidecar_only:
+        variants.append((True, "qwen4-heretic-identity", identity_tensors(tensors), sidecar_metadata(pack, True)))
     if test_files and (pack, "routed") in OUTPUT_SHA256:
         variants.append(("routed", "qwen4-heretic-routed-only", routed_only(tensors),
                          sidecar_metadata(pack, variant="routed-only")))
@@ -375,8 +358,8 @@ def convert(delta_path, base_path, out_dir, pack, test_files=False):
                                f"{OUTPUT_SHA256[(pack, key)]}; nothing written")
         outputs.append((Path(out_dir) / f"{stem}-{name}.safetensors", data))
     Path(out_dir).mkdir(parents=True, exist_ok=True)
-    for (path, data), (_, _, chosen, _) in zip(outputs, variants):
-        path.write_bytes(data)
+    for (path, data), (key, _, chosen, _) in zip(outputs, variants):
+        write_pinned(path, data, OUTPUT_SHA256[(pack, key)])
         print(f"SIDECAR {path} sha256={_sha256(data)} bytes={len(data)} sites={len(chosen) // 2} "
               f"pack={name} expert_k={expert_k} head_k={head_k}")
     print(json.dumps(report, indent=1, sort_keys=True))
@@ -392,8 +375,10 @@ def main(argv=None):
     c.add_argument("base")
     c.add_argument("out_dir")
     c.add_argument("--pack", choices=sorted(PACKS), required=True)
-    c.add_argument("--test-files", action="store_true",
-                   help="also write the routed-only file of the KL reference (a release engine refuses it)")
+    files = c.add_mutually_exclusive_group()
+    files.add_argument("--test-files", action="store_true",
+                       help="also write the routed-only file of the KL reference (a release engine refuses it)")
+    files.add_argument("--sidecar-only", action="store_true", help="do not write the identity file")
     args = parser.parse_args(argv)
     try:
         if args.cmd == "fetch-base":
@@ -401,7 +386,7 @@ def main(argv=None):
         else:
             if np is None:
                 raise SidecarError("convert needs the Python package numpy (pip install numpy)")
-            convert(args.delta, args.base, args.out_dir, args.pack, args.test_files)
+            convert(args.delta, args.base, args.out_dir, args.pack, args.test_files, args.sidecar_only)
     except (SidecarError, OSError) as error:
         print(f"{TOOL}: {error}", file=sys.stderr)
         return 1

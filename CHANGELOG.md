@@ -3,6 +3,16 @@
 Releases are numbered `v0.<train>.<fix>`. This file lists the newest release first.
 The same text is in the notes of each release on GitHub.
 
+## Unreleased
+
+### Sidecar setup for Mistral 5 Nano and Qwen 4, short model aliases in requests, and model IDs in the ready lines
+
+- `./crucible setup --abliterated yes` now also takes `nemochonk`, `qwen4` and `qwen4-5.05`. It downloads the pinned sidecar at no more than 60 MB/s, checks each file by SHA-256, and passes `--ablate` to the server and the service. The `nemochonk` sidecar needs no Python environment. The mode stays off by default.
+- `./crucible setup --nemo-trunk full-k54` downloads the `1.88 GB` `full-k54` trunk of `nemochonk`. `crucible serve --trunk DIR` replaces `CRUCIBLE_NEMO_TRUNK` on the command line and checks the folder before a model download.
+- Requests can name the short alias of the loaded family with any mode suffix (`nemochonk`, `qwen4-prime`, `flash-next-ablit`). `/v1/models` lists the full IDs, and the alias of another family gets HTTP `404`.
+- The server and setup print `Models: ...` with each advertised model ID next to the address.
+- Setup downloads the new model when a saved `--ngram16` or `--abliterated` file is missing for it. Before, that check stopped the download.
+
 ## v0.54.0 (2026-12-22)
 
 ### Lossless short-prompt and copy-span speedups across Mistral 5 Nano (`#323`), Qwen 4 / Flash Next (`#324`), and GLM 5.3 (`#324`), shared DFlash2 tree verification (`#319`), `gfx1150` prefill spill fix (`#318`), and refreshed docs and model tutorials (`#321`, `#322`, `#325`)

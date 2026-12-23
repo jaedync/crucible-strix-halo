@@ -30,7 +30,7 @@
 #   it does not protect against a person who can push to main.
 # An empty pin gives a WARN line; a pin that is present and does not match stops the install (exit 4).
 PIN_TAG="v0.54.0"
-PIN_SUMS_SHA256=""
+PIN_SUMS_SHA256="2147ed5e0f786086f49bd6b6f819a6bb1ad818e8d38e28ea8e9d28ce29b42245"
 REPO_URL_DEFAULT="https://github.com/jaedync/crucible-strix-halo.git"
 RELEASE_BASE_DEFAULT="https://github.com/jaedync/crucible-strix-halo/releases/download"
 GPU_ARCH_NAME="gfx1151"
@@ -624,12 +624,37 @@ setup_has_model() {
   fi
 }
 
+# setup_has_sidecars: 0 when the setup of this run has the sidecars of nemochonk and qwen4. They came with --nemo-trunk.
+setup_has_sidecars() {
+  if [ "$own_source" = 1 ]; then
+    grep -q '"--nemo-trunk"' "$DIR/tools/crucible_cli/cli.py" 2>/dev/null
+  else
+    [ -n "$(setup_opt_kind --nemo-trunk)" ]
+  fi
+}
+
+# The models that setup --abliterated yes takes, when setup_has_sidecars.
+ABLITERATED_MODELS="nemochonk qwen4 qwen4-5.05 flash-next flash-next-96g"
+
+# check_sidecar_options NAME: stop before any download when the model NAME has no such sidecar.
+check_sidecar_options() {
+  setup_has_sidecars || return 0
+  if [ "$(setup_arg --abliterated)" = yes ]; then
+    case " $ABLITERATED_MODELS " in
+      *" $1 "*) ;;
+      *) die 2 "--abliterated yes is for ${ABLITERATED_MODELS// /, }, not for $1. Nothing was downloaded." ;;
+    esac
+  fi
+  [ "$(setup_arg --nemo-trunk)" != full-k54 ] || [ "$1" = nemochonk ] ||
+    die 2 "--nemo-trunk full-k54 is for nemochonk only, not for $1. Nothing was downloaded."
+}
+
 # check_flash_options NAME: setup refuses the Flash-Next options for the model NAME, so stop here before any download.
 check_flash_options() {
   local flag=""
   [ -z "$(setup_arg --layout)" ] || flag=--layout
   [ "$(setup_arg --ngram16)" != yes ] || flag="--ngram16 yes"
-  [ "$(setup_arg --abliterated)" != yes ] || flag="--abliterated yes"
+  [ "$(setup_arg --abliterated)" != yes ] || setup_has_sidecars || flag="--abliterated yes"
   [ -z "$flag" ] || die 2 "$flag is for the Flash-Next models only ($(awk '$4 != "-" && NF { printf "%s%s", s, $1; s = ", " }' <<<"$MODEL_TABLE")), not for $1. Nothing was downloaded."
 }
 
@@ -656,6 +681,8 @@ plan_model() {
       check_flash_options "$a"
     fi
   fi
+  [ "$none" = 0 ] || check_sidecar_options none
+  [ -z "$MODEL" ] || check_sidecar_options "$MODEL"
   check_state_dir_yarn
   for a in "${PASS[@]}"; do
     case "$a" in
@@ -1604,12 +1631,12 @@ finish() {
   exit 0
 }
 
-# needs_venv: 0 when the setup of this run makes a Python environment. A setup with --model makes one only for the two
-# optional Flash-Next modes.
+# needs_venv: 0 when the setup of this run makes a Python environment. A setup with --model makes one only for --ngram16
+# and for the --abliterated sidecars that need a conversion or the hf command (nemochonk needs neither).
 needs_venv() {
   [ "$NEXT" = setup ] || return 1
   setup_has_model || return 0
-  [ "$(setup_arg --ngram16)" = yes ] || [ "$(setup_arg --abliterated)" = yes ]
+  [ "$(setup_arg --ngram16)" = yes ] || { [ "$(setup_arg --abliterated)" = yes ] && [ "$MODEL" != nemochonk ]; }
 }
 
 cmd_install() {

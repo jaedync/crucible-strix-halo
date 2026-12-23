@@ -65,8 +65,15 @@ It can also install the service that starts at boot.
   (`HF_HUB_CACHE`, or `~/.cache/huggingface/hub`). `./crucible pull`, `serve` and `setup` share that cache, so a model is downloaded one time.
   A Flash-Next pack that is complete in `models/` of the install folder is used from there.
 - `--state-dir DIR` keeps conversations on an SSD. `--no-state-dir` keeps them in memory.
-- `--layout`, `--ngram16` and `--abliterated` are options of the Flash-Next models only. The two last ones make a Python
-  environment (`.venv`). Every other setup needs only the Python of your system.
+- `--abliterated yes` adds the [abliterated mode](ABLITERATED.md) to `nemochonk`, `qwen4`, `qwen4-5.05`, `flash-next` or
+  `flash-next-96g`. It is off by default.
+- `--nemo-trunk full-k54` downloads the [`full-k54` trunk](models/nemochonk.md#4-optional-sidecars) of `nemochonk` (1.88 GB).
+- `--layout` and `--ngram16` are options of the Flash-Next models only.
+- `--ngram16`, and `--abliterated` on a Qwen model, make a Python environment (`.venv`). Every other setup needs only the
+  Python of your system.
+
+At the end, setup prints the base URL and the model IDs of the server (`Models: ...`). A client can also use the short alias
+of the model, for example `nemochonk`, `qwen4-prime` or `flash-next-ablit`.
 
 If a check of the hardware fails, setup stops before the download and prints the fix. Add `--download-anyway` to download first.
 The log of each step is in `.crucible/`, and `.crucible/setup-state.json` holds the time of each step.

@@ -559,6 +559,10 @@ impl Startup for NativeStartup {
         let backend: Arc<dyn Backend> = Arc::new(BackendRef(backend));
         Ok(NativeObj::Service(Arc::new(Service::new(backend, tokenizer, o, api_key, capture, Arc::new(StderrLog)))))
     }
+    fn advertised_models(&mut self, service: &NativeObj) -> R<Vec<String>> {
+        let NativeObj::Service(service) = service else { return Err(Raised::native("TypeError", "not a service")) };
+        Ok(service.advertised_models())
+    }
     fn handler_for(&mut self, service: &NativeObj) -> R<NativeObj> {
         Ok(service.clone())
     }

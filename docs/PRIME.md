@@ -61,7 +61,7 @@ Sending a `-prime` model ID to a family without a verified recipe returns HTTP `
 
 ## Composing modifiers and precedence
 
-- **Suffix order:** Combine runtime modifiers in fixed order: `<id>[-prime][-loop][-ablit]` (for example `nemochonk-nano-95b-a7b-preview-prime-ablit` or `qwen4-35b-a3b-prime-ablit`).
-- **Abliterated mode:** Pass `--ablate <sidecar.safetensors>` alongside `-prime`. One process serves stock, `-prime`, `-ablit`, and `-prime-ablit` with isolated prefix caches ([ABLITERATED.md](ABLITERATED.md)).
+- **Suffix order:** Combine runtime modifiers in fixed order: `<id>[-prime][-loop][-ablit]` (for example `nemochonk-nano-95b-a7b-preview-prime-ablit` or `qwen4-35b-a3b-prime-ablit`). The short alias of the loaded family takes the same suffixes (`nemochonk-prime`, `qwen4-prime-ablit`).
+- **Abliterated mode:** Set it up with `./crucible setup --abliterated yes`, or pass `--ablate <sidecar.safetensors>`. One process serves stock, `-prime`, `-ablit`, and `-prime-ablit` with isolated prefix caches ([ABLITERATED.md](ABLITERATED.md)).
 - **Precedence:** Recipe fields take precedence over caller parameters after API dialect conversion. Fields omitted by a recipe stay under caller control.
 - **Custom evaluation:** Run [tools/prime_eval.py](../tools/prime_eval.py) to test custom `think_moe_top_k` widths and phase sampling before promoting a recipe (guide in [PRIME_EVAL.md](PRIME_EVAL.md)).

@@ -56,7 +56,7 @@ fn startup_and_discovery_show_the_active_profile() {
     let (flow, rec) = start(FLASH, "", &["--top-k", "13"]);
     assert_eq!(flow, Flow::Return(0));
     assert!(rec.stderr.contains("Sampling (thinking off):"), "{}", rec.stderr);
-    let backend = Arc::new(StubBackend { ablate: false, loop_req: false, last_models: Mutex::new(vec![]) });
+    let backend = Arc::new(StubBackend::default());
     let opt = ServiceOptions { defaults: rec.defaults.native(), ..Default::default() };
     let svc = Arc::new(Service::new(backend, Arc::new(StubTokenizer), opt, None, None, Arc::new(NullLog)));
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();

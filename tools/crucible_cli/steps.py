@@ -1,15 +1,16 @@
 """./crucible setup: resumable steps. Each step checks its own result on the disk, so a re-run continues."""
 import json
 import time
+from dataclasses import replace
 from pathlib import Path
 
-from . import doctor, kernelparams, keyfile, launch, logcause, options, private_dir, rocm, runtime as runtime_mod, service, settings as settings_mod
+from . import doctor, kernelparams, keyfile, launch, logcause, options, private_dir, rocm, runtime as runtime_mod, service, settings as settings_mod, sidecars
 from .files import Sandbox
 from .launch import process_env
 
 ORDER = ("check", "build", "download", "config", "start", "test")
 NEEDS = {"download": ("build",), "ngram16": ("venv", "download"), "abliterated": ("venv", "download"),
-         "start": ("build", "download", "ngram16", "abliterated", "config"),
+         "trunk": ("download",), "start": ("build", "download", "ngram16", "abliterated", "trunk", "config"),
          "test": ("start",), "service": ("test",)}
 WHAT = {
     "runtime": "download the private ROCm runtime into .crucible (no root, no system change)",
@@ -18,6 +19,7 @@ WHAT = {
     "download": "download the model with crucible pull (skipped when it is on the disk)",
     "ngram16": "download the source and build the 16-bit n-gram table (--ngram16)",
     "abliterated": "download the pinned sidecar of the abliterated mode (--abliterated)",
+    "trunk": "download the full-k54 trunk of nemochonk (--nemo-trunk)",
     "build": "get the engine (the release engine, or a build with make)",
     "config": "write the configuration in .crucible",
     "start": "start the server",
@@ -33,6 +35,16 @@ HINT = "To run it as a service: ./crucible service install"
 # GPU or port passes when the other program stops, setup makes the key file itself, and the disk check blocks the download already.
 DOWNLOAD_GOES_ON = frozenset({"gpu-free", "port", "key-file", "disk-models", "pack", "engine"})
 ANYWAY_QUESTION = "These checks failed, so the server cannot start yet. Download the pack anyway? (y/N)"
+
+
+# Setup makes these files in the same run, so a missing one is not a failure yet. The step itself reports a failure.
+MADE_BY_SETUP = frozenset({"ngram16", "abliterated", "nemo-trunk"})
+
+
+def run_checks(host, s, **kw):
+    """The doctor checks at the start of a setup run."""
+    return [replace(r, status="skip", detail="setup makes it in this run", fix="", blocks=())
+            if r.status == "fail" and r.id in MADE_BY_SETUP else r for r in doctor.run_checks(host, s, **kw)]
 
 
 def download_stoppers(results):
@@ -60,11 +72,14 @@ class Setup:
             roots.append(s.api_key_file.parent)  # the folder of the key file, and nothing else outside the repo
         if getattr(s, "abliterated", False) and s.ablation_dir is not None:
             roots.append(s.ablation_dir)  # the sidecar of the abliterated mode
+        if getattr(s, "full_trunk", False):
+            roots.append(s.trunk_root)
         self.box = Sandbox(roots)
         self.state_file = s.work / "setup-state.json"
         self.state = self._load()
         self.say = host.out
         self.proc = None
+        self.models = ()  # the model IDs of the server, from the test step
         self.blocked = {}
         self.gated = {}  # the steps that the download gate stopped; a later _block keeps them
 
@@ -92,8 +107,9 @@ class Setup:
     def order(self):
         if self.s.entry is None:
             return ("check", "config")
-        modes = tuple(name for name in ("ngram16", "abliterated") if getattr(self.s, name, False))
-        extra = (("venv",) + modes) if modes else ()
+        wanted = (("venv", self.s.needs_venv), ("ngram16", self.s.ngram16), ("abliterated", self.s.abliterated),
+                  ("trunk", self.s.full_trunk))
+        extra = tuple(name for name, on in wanted if on)
         order = ORDER + (("service",) if self.service == "yes" else ())
         i = order.index("download") + 1
         return order[:i] + extra + order[i:]
@@ -267,6 +283,8 @@ class Setup:
             return
         self.say("Crucible is ready.")
         self.say(f"  Base URL: {s.base_url}/v1")
+        if self.models:
+            self.say("  Models: " + ", ".join(self.models))
         self.say(f'  {keyfile.client_words(s)}')
         if getattr(s, "abliterated", False):
             self.say("  Abliterated mode: " + options.ABL_SELECT)
@@ -284,8 +302,8 @@ class Setup:
 
     # steps ------------------------------------------------------------------------------------------
     def step_check(self, results):
-        results.extend(doctor.run_checks(self.host, self.s, measure=self.measure_disk,
-                                         offer_private_runtime=self.runtime != "no"))
+        results.extend(run_checks(self.host, self.s, measure=self.measure_disk,
+                                  offer_private_runtime=self.runtime != "no"))
         bad = [r for r in results if r.status == "fail"]
         for r in results:
             if r.status in ("fail", "warn"):
@@ -383,28 +401,22 @@ class Setup:
         h, s = self.host, self.s
         if settings_mod.ablation_ready(s):
             note = f"in place: {s.ablation_file}"
+        elif s.model in sidecars.ABLATIONS:
+            if s.needs_venv:
+                self.say(f"  Making {s.ablation_file.name}. This can take a few minutes.")
+            try:
+                sidecars.install_ablation(h, s, self.box, lambda: self._log("abliterated.log"))
+            except sidecars.SidecarFailed as exc:
+                raise StepFailed(f"{exc} To go on without it, use --abliterated no.") from None
+            note = f"checked by sha256: {s.ablation_file}"
         else:
-            src_dir = s.ablation_dir / options.ABL_SOURCE_FOLDER
-            src = src_dir / options.ABL_FILE
-            if not settings_mod.ablation_ready(s, src, "3.05"):
-                self.box.mkdir(src_dir)
-                argv = [str(s.venv / "bin" / "hf"), "download", options.ABL_REPO, options.ABL_FILE,
-                        options.ABL_LICENSE_FILE, "--revision", options.ABL_REVISION, "--local-dir", str(src_dir)]
-                res = h.runner.run(argv, cwd=s.repo, log=self._log("abliterated.log"))
-                if res.rc != 0:
-                    raise StepFailed(f"the download of the sidecar stopped (log: {s.work / 'abliterated.log'}). "
-                                     "Run setup again, or use --abliterated no. " + res.out[-200:])
-                if not settings_mod.ablation_ready(s, src, "3.05"):
-                    if src.exists() and not src.is_symlink():
-                        self.box.remove(src)
-                    raise StepFailed(f"the sidecar from {options.ABL_REPO} does not have the pinned sha256 "
-                                     f"{options.ABL_SHA256['3.05'][:16]}... The file was removed. Use --abliterated no.")
-            lic = src_dir / options.ABL_LICENSE_FILE
-            if not _sha_ok(lic, options.ABL_LICENSE_SHA256):
-                if lic.exists() and not lic.is_symlink():
-                    self.box.remove(lic)
-                raise StepFailed(f"the LICENSE file of {options.ABL_REPO} is missing or does not have the pinned sha256 "
-                                 f"{options.ABL_LICENSE_SHA256[:16]}... (the {options.ABL_LICENSE}). Use --abliterated no.")
+            source = options.flashnext_source()
+            src_dir = s.ablation_dir / source.folder
+            src, lic = src_dir / options.ABL_FILE, src_dir / options.ABL_LICENSE_FILE
+            try:
+                sidecars.fetch(h, self.box, source, src_dir)
+            except sidecars.SidecarFailed as exc:
+                raise StepFailed(f"{exc} To go on without it, use --abliterated no.") from None
             if s.pack == "4.05":
                 out = s.ablation_file.parent
                 self.box.mkdir(out)
@@ -419,6 +431,20 @@ class Setup:
         results[:] = [r for r in results if r.id != "abliterated"] + doctor.ablation_results(s)
         self._block(results)
         return note
+
+    def step_trunk(self, results):
+        """--nemo-trunk full-k54: the pinned trunk files, each checked by sha256."""
+        s = self.s
+        size = f"{sidecars.TRUNK.size / 1e9:.2f} GB"
+        if not sidecars.complete(sidecars.TRUNK, s.trunk_dir, quick=True):
+            self.say(f"  Downloading {size} to {s.trunk_dir}.")
+        try:
+            made = sidecars.fetch(self.host, self.box, sidecars.TRUNK, s.trunk_dir)
+        except sidecars.SidecarFailed as exc:
+            raise StepFailed(f"{exc} To go on without it, use --nemo-trunk stock.") from None
+        results[:] = [r for r in results if r.id != "nemo-trunk"] + doctor.trunk_results(s)
+        self._block(results)
+        return f"checked by sha256: {s.trunk_dir}" if made else f"in place: {s.trunk_dir}"
 
     def _make_words(self):
         """The make program and its environment."""
@@ -628,20 +654,13 @@ class Setup:
         text = " ".join(res["text"].split())[:80]
         note = f"first token after {res['first_token_s']:.2f} s, {res['tokens']} tokens in {res['total_s']:.2f} s"
         self.say(f"  Reply: {text!r}")
+        self.models = launch.advertised_models(h, s)
         if self.smoke:
             pid = self._pid()
             if pid is not None:
                 h.runner.terminate(pid)
                 self.box.remove(s.work / "server.pid")
         return note
-
-
-def _sha_ok(path, want):
-    """True when PATH is a plain file with the sha256 WANT."""
-    try:
-        return not path.is_symlink() and path.is_file() and settings_mod.file_sha256(path) == want
-    except OSError:
-        return False
 
 
 def stop(host, s):

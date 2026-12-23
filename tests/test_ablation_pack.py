@@ -10,6 +10,7 @@ import shutil
 import struct
 import tempfile
 import unittest
+from unittest import mock
 
 SPEC = importlib.util.spec_from_file_location(
     "ablation_pack", pathlib.Path(__file__).resolve().parents[1] / "tools/ablation_pack.py")
@@ -61,6 +62,22 @@ class RepackageTests(unittest.TestCase):
         self.assertEqual(meta["original_sha256"], PACK.HERETIC_SHA256)
         self.assertEqual(meta["tensors"], "values unchanged from the source sidecar")
         self.assertNotIn("lambda", meta)
+
+    def test_the_output_replaces_a_link(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = pathlib.Path(tmp)
+            victim, source, out = tmp / "victim", tmp / "source.safetensors", tmp / "out"
+            victim.write_bytes(b"mine")
+            source.write_bytes(self.source)
+            data, _ = PACK.build_heretic_repackage(self.source, "405")
+            path = out / f"heretic-andrevp-{PACK.PACKS['405'][0]}.safetensors"
+            out.mkdir()
+            path.symlink_to(victim)
+            pin = {"405": hashlib.sha256(data).hexdigest()}
+            with mock.patch.object(PACK, "HERETIC_OUTPUT_SHA256", pin), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(PACK.main(["repackage", str(source), str(out), "--pack", "405"]), 0)
+            self.assertEqual((victim.read_bytes(), path.is_symlink()), (b"mine", False))
+            self.assertEqual((path.read_bytes(), len(list(out.iterdir()))), (data, 1))
 
     def test_refuses_another_source(self):
         other = PACK.safetensors_bytes([(PACK.site_key(17, "abl_mlp", "a"), unit_direction(0.11)),

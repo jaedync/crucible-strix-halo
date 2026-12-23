@@ -39,7 +39,7 @@ Then pass `--dsv41-expert-cache <MiB>` and `--dsv41-expert-store <dir>`.
 
 ## 3. Client model ID and test request
 
-The server advertises `deepseek-v4.1-flash` (with compatibility alias `crucible`).
+The server advertises `deepseek-v4.1-flash` (with the aliases `deepseek` and `crucible`).
 
 Test the running server:
 
