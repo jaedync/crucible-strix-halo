@@ -26,9 +26,17 @@ struct Options {
   // The IDs of the request before this boundary are its prompt; the IDs after it are output of an earlier job of the
   // same request (a server continuation). -1: every ID is prompt.
   int penalty_prompt = -1;
+  // Anti-cycle DRY penalty (sampling_penalty.h). Neutral dry_multiplier == 0 leaves every path unchanged.
+  double dry_multiplier = 0;
+  double dry_base = 1.75;
+  int dry_allowed_length = 8;
+  int dry_range = 1024;
+  double dry_penalty_cap = 12.0;
 
   bool operator==(const Options&) const = default;
-  bool Penalized() const { return presence_penalty != 0 || frequency_penalty != 0 || repetition_penalty != 1; }
+  bool BasePenalized() const { return presence_penalty != 0 || frequency_penalty != 0 || repetition_penalty != 1; }
+  bool DryActive() const { return dry_multiplier != 0; }
+  bool Penalized() const { return BasePenalized() || DryActive(); }
   // The token comes from the host's copy of the logits row, not from the device's greedy ID.
   bool HostDraw() const { return temperature > 0 || Penalized(); }
 
@@ -42,6 +50,13 @@ struct Options {
     // The floor 0.01 (review H1): a smaller value divides a logit past the float range (1e-50 is 0 as a float).
     if (!(repetition_penalty >= 0.01 && repetition_penalty <= 2)) return "repetition_penalty must be in [0.01, 2]";
     if (penalty_prompt < -1) return "penalty_prompt must be -1 or a prompt length";
+    if (!std::isfinite(dry_multiplier) || dry_multiplier < 0 || dry_multiplier > 10)
+      return "dry_multiplier must be in [0, 10]";
+    if (!std::isfinite(dry_base) || dry_base < 1 || dry_base > 4) return "dry_base must be in [1, 4]";
+    if (dry_allowed_length < 1 || dry_allowed_length > 64) return "dry_allowed_length must be in [1, 64]";
+    if (dry_range < 0 || dry_range > 8192) return "dry_range must be in [0, 8192]";
+    if (!std::isfinite(dry_penalty_cap) || dry_penalty_cap < 0 || dry_penalty_cap > 64)
+      return "dry_penalty_cap must be in [0, 64]";
     return {};
   }
 };
@@ -59,7 +74,7 @@ struct PhaseState {
 
 // Requests share immutable settings. A speculative pass copies only the phase, never the committed cursor.
 struct Phases {
-  std::optional<Options> output_sampling, tool_sampling;
+  std::optional<Options> output_sampling, tool_sampling, thinking_sampling;
   int think_end_id = -1, tool_start_id = -1, tool_end_id = -1;
   std::vector<int> tool_start_ids, tool_end_ids;
   bool in_thinking = false, in_tool_call = false;
@@ -126,18 +141,20 @@ struct Phases {
     return m == pat.size() ? PhaseState{Phase::ToolCall, 0} : PhaseState{Phase::Output, m};
   }
   const Options& Active(const Options& base, Phase p) const {
+    if (p == Phase::Thinking && thinking_sampling) return *thinking_sampling;
     if (p == Phase::ToolCall && tool_sampling) return *tool_sampling;
     return p != Phase::Thinking && output_sampling ? *output_sampling : base;
   }
-  bool HasSampling() const { return output_sampling || tool_sampling; }
+  bool HasSampling() const { return thinking_sampling || output_sampling || tool_sampling; }
   bool Penalized(const Options& base) const {
-    return base.Penalized() || (output_sampling && output_sampling->Penalized()) ||
+    return base.Penalized() || (thinking_sampling && thinking_sampling->Penalized()) ||
+           (output_sampling && output_sampling->Penalized()) ||
            (tool_sampling && tool_sampling->Penalized());
   }
   template<class F> void Reachable(const Options& base, Phase p, F visit) const {
-    if (p == Phase::Thinking) visit(base);
+    if (p == Phase::Thinking) visit(thinking_sampling ? *thinking_sampling : base);
     if (output_sampling) visit(*output_sampling);
-    else if (p != Phase::Thinking) visit(base);
+    else if (p != Phase::Thinking || thinking_sampling) visit(base);
     if (tool_sampling) visit(*tool_sampling);
   }
   int RouteK(Phase p, int stock, int native) const {
@@ -156,7 +173,7 @@ struct Phases {
     if (buckets.size() > drafts.size()) buckets.resize(drafts.size());
   }
   std::string Error(int vocab, int max_route_k, bool allow_multi_tool = false, bool router_bias = false) const {
-    for (const auto* opts : {&output_sampling, &tool_sampling}) {
+    for (const auto* opts : {&thinking_sampling, &output_sampling, &tool_sampling}) {
       if (*opts) {
         auto err = (*opts)->Error(vocab);
         if (!err.empty()) return err;

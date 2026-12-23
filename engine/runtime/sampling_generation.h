@@ -240,7 +240,7 @@ class SampledGeneration {
     if constexpr (requires { eng_.TargetShortlistPackets(1, 0, sampling::ShortlistRowSpecs{}); }) {
       if (!o_.target_trace && !save && sampling::CanPenaltyShortlist(o_.sampling)) {
         sampling::ShortlistRowSpecs specs{};
-        sampling::FillShortlistRowSpec(specs, 0, o_.sampling, std::nullopt, false);
+        sampling::FillShortlistRowSpec(specs, 0, o_.sampling, std::nullopt, false, &penalties_);
         const auto packets = eng_.TargetShortlistPackets(1, 0, specs);
         if (!packets.empty()) {
           if (auto dist = sampling::VerifyShortlistPacket(packets[0], o_.sampling, penalties_))
@@ -364,7 +364,8 @@ class SampledGeneration {
         if (sampling::CanPenaltyShortlist(o_.sampling) && depth + 1 <= sampling::kShortlistMaxRows) {
           sampling::ShortlistRowSpecs specs{};
           for (int r = 0; r <= depth; ++r)
-            sampling::FillShortlistRowSpec(specs, r, o_.sampling, std::nullopt, false);
+            sampling::FillShortlistRowSpec(specs, r, o_.sampling, std::nullopt, false, &penalties_,
+                                           std::span<const int>(proposals.ids).first(size_t(r)));
           packets = eng_.TargetShortlistPackets(depth + 1, 0, specs);
         }
       } else {

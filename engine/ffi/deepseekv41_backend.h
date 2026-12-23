@@ -2162,7 +2162,7 @@ class DeepseekV41HostServe final : public ServeBackend {
          std::to_string(ei.eos) + R"(,"layers":)" + std::to_string(ei.layers) + R"(,"streams":)" +
          std::to_string(si.slots) + R"(,"prefill_rows":)" + std::to_string(ei.prefill_rows) +
          R"(,"slot_contexts":)" + slot_ctxs + R"(,"slot_bytes":)" + std::to_string(slot_bytes) +
-         R"(,"output_sampling":1,"tool_sampling":1,"tool_sampling_multi":1,"constraint":1,"think_moe_top_k_max":)" +
+         R"(,"output_sampling":1,"tool_sampling":1,"tool_sampling_multi":1,"thinking_dry":1,"constraint":1,"think_moe_top_k_max":)" +
          std::to_string(cfg_.geom.MaxRouteK()) + R"(,"has_vision":)" + (ready_vision ? "true" : "false") +
          (ready_kv_pool ? R"(,"kv_pool":true,"kv_pool_release":true)" : "") +
          R"(,"ping":true,"engram_token_map":true,"cache_tail":false,"prefill_interleave":false,"line_bytes":)" +

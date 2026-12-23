@@ -176,11 +176,11 @@ pub fn continuation_request(request: &Request, room: i64, prompt_ids: &[i64], in
     if request.penalized() {
         follow.penalty_prompt = Some(prompt_ids.len() as i64);
     }
-    if request.phased() {
+    if request.phased() || in_thinking == Some(true) {
         follow.phase_prompt = Some(prompt_ids.len() as i64);
-        if let Some(thinking) = in_thinking {
-            follow.in_thinking = Some(thinking);
-        }
+    }
+    if let Some(thinking) = in_thinking {
+        follow.in_thinking = Some(thinking);
     }
     follow
 }
@@ -1006,6 +1006,11 @@ impl<'s> Handler<'s> {
         let mut prompt_count = prompt_ids.len();
         let mut first_id = 0usize;
         let mut event = first;
+        let mut closed_cap = cap;
+        let mut loop_guard = (self.service.thinking_loop_guard_active(request)
+            && self.service.tokenizer.has("think_close_ids"))
+        .then(crate::thinking_loop::ThinkingLoopGuard::new);
+        let mut seen_thinking = self.out().thinking();
         loop {
             let token = self.service.validate_event(&event, self.out().ids.len(), prompt_count, request, first_id)?;
             let Some(token) = token else {
@@ -1023,12 +1028,21 @@ impl<'s> Handler<'s> {
             };
             let is_stop = self.service.tokenizer.is_stop(token)?;
             let outcome = if is_stop {
-                self.keep_end_of_turn(request, prompt_ids, prompt_count, &job, token, first_id, options, cap.as_ref())?
+                self.keep_end_of_turn(
+                    request,
+                    prompt_ids,
+                    prompt_count,
+                    &job,
+                    token,
+                    first_id,
+                    options,
+                    closed_cap.as_ref(),
+                )?
             } else {
                 None
             };
             match outcome {
-                Some(Outcome::Ended) => return self.end_stopped(cap.as_ref(), prompt_ids),
+                Some(Outcome::Ended) => return self.end_stopped(closed_cap.as_ref(), prompt_ids),
                 Some(Outcome::Continued) => {
                     job = self.wire.jobs.last().unwrap().clone();
                     prompt_count = prompt_ids.len() + self.out().ids.len();
@@ -1038,6 +1052,7 @@ impl<'s> Handler<'s> {
                 }
                 None => {}
             }
+            let was_thinking = self.out().thinking();
             let crucible_t = event.get("crucible_t").cloned().unwrap_or(Value::Null);
             self.with_output(|o, w, s| o.token(w, s, token, crucible_t))?;
             if request.top_logprobs != 0 {
@@ -1045,18 +1060,63 @@ impl<'s> Handler<'s> {
                     self.output.as_mut().unwrap().scores = Some(lp.clone());
                 }
             }
-            if cap.is_some() && !self.out().thinking() && !job.think_cap().is_null() {
+            let now_thinking = self.out().thinking();
+            seen_thinking |= now_thinking;
+            if (seen_thinking && !now_thinking) || self.out().closed.is_some() {
+                if let Some(guard) = loop_guard.as_mut() {
+                    guard.disable();
+                }
+            }
+            if closed_cap.is_some() && !now_thinking && !job.think_cap().is_null() {
                 job.clear_think_cap();
             }
             if self.out().stopped() {
-                return self.end_stopped(cap.as_ref(), prompt_ids);
+                return self.end_stopped(closed_cap.as_ref(), prompt_ids);
             }
             // The model ended its turn. A close after its stop token would start a second answer.
-            if let Some(c) = cap.as_ref().filter(|_| !is_stop) {
-                if self.out().thinking() && self.out().ids.len() as i64 == c.tokens {
-                    match self.close_thinking(request, prompt_ids, c, options)? {
+            let mut closed_now = false;
+            if let Some(c) = closed_cap.clone().filter(|_| !is_stop) {
+                if now_thinking && self.out().ids.len() as i64 == c.tokens {
+                    closed_now = true;
+                    match self.close_thinking(request, prompt_ids, &c, options)? {
                         None => {
-                            self.log_turn(cap.as_ref(), prompt_ids, &dict! {"finish_reason" => "length"});
+                            self.log_turn(closed_cap.as_ref(), prompt_ids, &dict! {"finish_reason" => "length"});
+                            let ev = self.opened_count(dict! {"finish_reason" => "length"}, prompt_ids);
+                            return self.with_output(|o, w, s| o.finish(w, s, &ev));
+                        }
+                        Some(prompt) => {
+                            if let Some(guard) = loop_guard.as_mut() {
+                                guard.disable();
+                            }
+                            prompt_count = prompt.len();
+                            job = self.wire.jobs.last().unwrap().clone();
+                            first_id = self.out().ids.len();
+                        }
+                    }
+                }
+            }
+            // Stage 2 safety net: active only while thinking is open; never intervenes outside thinking.
+            if !closed_now && !is_stop && was_thinking && now_thinking && self.out().closed.is_none() {
+                if let Some(trigger) = loop_guard.as_mut().and_then(|g| g.observe(token)) {
+                    let n = self.out().ids.len() as i64;
+                    let request_id = self.wire.request_id();
+                    self.service.emit(&metrics::thinking_loop_guard_line(
+                        &request_id,
+                        n,
+                        trigger.period,
+                        trigger.repeats,
+                        trigger.window_dup,
+                    ));
+                    if !job.think_cap().is_null() {
+                        job.clear_think_cap();
+                    }
+                    let loop_cap = ThinkCap { tokens: n, by: "loop_guard" };
+                    closed_cap = Some(loop_cap.clone());
+                    let mut close_opts = options.clone();
+                    close_opts.insert("log_turn".into(), Value::Bool(false));
+                    match self.close_thinking(request, prompt_ids, &loop_cap, &close_opts)? {
+                        None => {
+                            self.log_turn(closed_cap.as_ref(), prompt_ids, &dict! {"finish_reason" => "length"});
                             let ev = self.opened_count(dict! {"finish_reason" => "length"}, prompt_ids);
                             return self.with_output(|o, w, s| o.finish(w, s, &ev));
                         }
@@ -1078,7 +1138,7 @@ impl<'s> Handler<'s> {
                 first_id = self.out().ids.len();
             }
         }
-        self.log_turn(cap.as_ref(), prompt_ids, &event);
+        self.log_turn(closed_cap.as_ref(), prompt_ids, &event);
         let end = end?;
         if first_id != 0 {
             event = self.opened_count(event, prompt_ids);
@@ -1111,6 +1171,7 @@ impl<'s> Handler<'s> {
         }
         let continuation = concat(prompt_ids, &self.out().ids);
         let mut opts = options.clone();
+        opts.shift_remove("thinking_dry");
         constraint_start(request, prompt_ids, &mut opts);
         let next = self.service.backend.submit(
             &continuation,
@@ -1198,6 +1259,9 @@ impl<'s> Handler<'s> {
             _ => 0,
         };
         let mut opts = options.clone();
+        if !thinking_now {
+            opts.shift_remove("thinking_dry");
+        }
         if left > 0 {
             opts.insert("think_cap".into(), Value::Int(left));
         }
@@ -1302,6 +1366,7 @@ impl<'s> Handler<'s> {
         }
         let follow = continuation_request(request, room, prompt_ids, Some(false));
         let mut opts = options.clone();
+        opts.shift_remove("thinking_dry");
         constraint_start(request, prompt_ids, &mut opts);
         let next = if service.backend.has_continue_job() {
             service.backend.continue_job(&first, &continuation, &follow, &opts)?

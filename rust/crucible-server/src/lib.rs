@@ -42,6 +42,7 @@ pub mod service;
 pub mod stop;
 pub mod structured;
 pub mod surrogate_body;
+pub mod thinking_loop;
 pub mod timings;
 pub mod tool_requests;
 pub mod tool_tail;

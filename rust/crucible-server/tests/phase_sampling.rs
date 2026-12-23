@@ -448,3 +448,47 @@ fn cli_rejects_serial_with_output_sampling_preset_and_round_trips_request() {
     assert!(back.supplied_output_sampling);
     assert_eq!(back.in_thinking, Some(false));
 }
+
+#[test]
+fn thinking_dry_wire_forwarding_is_strictly_thinking_phase_and_engine_gated() {
+    let ready_val =
+        pyjson::loads(r#"{"event": "ready", "context": 128, "output_sampling": 1, "thinking_dry": 1}"#).unwrap();
+    let mut cfg = EngineConfig { context: 128, ..EngineConfig::default() };
+    validate_ready_base(&mut cfg, &ready_val).unwrap();
+    assert!(cfg.thinking_dry_ready);
+    let dry_shared = Arc::new(Shared::new(cfg, Arc::new(SystemClock), Arc::new(CaptureSink::default())));
+    let legacy_shared = make_shared(true);
+
+    let o = ValidateOptions::new("crucible");
+    let dry_spec = crucible_server::thinking_loop::thinking_dry_spec();
+    let mut opts = SubmitOptions::new();
+    opts.think_end_id = Some(Some(248069));
+    opts.thinking_dry = Some(dry_spec.clone());
+
+    let think_req = validate_request(&chat_body(r#", "enable_thinking": true"#), "chat", &o).unwrap();
+    let job = build_job(&dry_shared, &[1, 2], &think_req, &opts).unwrap();
+    e1_common::assert_py_eq(job.payload.get("thinking_dry").unwrap(), &dry_spec);
+    e1_common::assert_py_eq(job.payload.get("in_thinking").unwrap(), &Value::Int(1));
+    e1_common::assert_py_eq(job.payload.get("think_end_id").unwrap(), &Value::Int(248069));
+
+    let legacy_job = build_job(&legacy_shared, &[1, 2], &think_req, &opts).unwrap();
+    assert!(!legacy_job.payload.contains_key("thinking_dry"));
+
+    let non_think = validate_request(&chat_body(r#", "enable_thinking": false"#), "chat", &o).unwrap();
+    let nt_job = build_job(&dry_shared, &[1, 2], &non_think, &opts).unwrap();
+    assert!(!nt_job.payload.contains_key("thinking_dry"));
+
+    let closed_cont = continuation_request(&think_req, 8, &[1, 2], Some(false));
+    let closed_job = build_job(&dry_shared, &[1, 2, 3, 248069], &closed_cont, &opts).unwrap();
+    assert!(!closed_job.payload.contains_key("thinking_dry"));
+
+    let open_cont = continuation_request(&think_req, 8, &[1, 2], Some(true));
+    let open_job = build_job(&dry_shared, &[1, 2, 3], &open_cont, &opts).unwrap();
+    e1_common::assert_py_eq(open_job.payload.get("thinking_dry").unwrap(), &dry_spec);
+    e1_common::assert_py_eq(open_job.payload.get("penalty_prompt").unwrap(), &Value::Int(2));
+
+    let mut no_end = opts.clone();
+    no_end.think_end_id = Some(None);
+    let skipped = build_job(&dry_shared, &[1, 2], &think_req, &no_end).unwrap();
+    assert!(!skipped.payload.contains_key("thinking_dry"));
+}

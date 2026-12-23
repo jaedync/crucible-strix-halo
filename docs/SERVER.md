@@ -331,7 +331,7 @@ The server protects itself against a bad client:
   [docs/QWEN4.md](QWEN4.md#batch-exactness). Logprobs stay the raw model values.
 - `max_tokens` or `max_completion_tokens`: a positive integer. When the request has neither field, the default is `max`:
   all the context room after the prompt. The flag `--default-max-tokens N|max` changes the default (see [Server defaults](#server-defaults)).
-  Use `--thinking-answer-room N` to reserve tokens for an answer. The default is 0.
+  Use `--thinking-answer-room auto|N` to reserve tokens for an answer. The default is `auto` (`0` under `CRUCIBLE_EXACT=1`).
 - `stop`: one string or at most four strings, each with 1 to 4096 UTF-8 bytes.
   Null, an empty list, or an omitted field disables text stops.
 - `stream`: `true` or `false`.
@@ -419,10 +419,11 @@ For models with a thinking end tag, the server separates the output at that tag:
   gets the policy check, and `tool_call_from_reasoning` is a count, not `true`. In a request with a call grammar, only
   complete calls of advertised functions in the checkpoint form or the `<invoke>` form count.
 
-By default, thinking can use the full token limit. To reserve tokens for the answer:
+By default, the server reserves tokens for the final answer so thinking models exit thinking cleanly:
 
-- Set `--thinking-answer-room N` to reserve N tokens. The default is `0` (off).
+- Set `--thinking-answer-room auto|N` to control the reserve. The default is `auto` (`0` under `CRUCIBLE_EXACT=1`).
 - Use `--thinking-answer-room auto` for `max(1024, 15% of max_tokens)` after clamping.
+- Use `--thinking-answer-room 0` to let thinking use the full token limit.
 - A thinking budget can close the block earlier: `max_thinking_tokens`, or the aliases `thinking_budget_tokens`,
   `thinking_budget`, and `thinking_token_budget` (two different values give HTTP 400).
   `--max-thinking-tokens N` sets a server default. The request value wins.
@@ -458,7 +459,7 @@ By default, thinking can use the full token limit. To reserve tokens for the ans
 - A skipped request has `usage.completion_tokens_details.reasoning_skipped_by` set to `min_thinking_tokens`.
   It has no `reasoning_content`, as with thinking off.
 - When the whole close text fits, `usage.completion_tokens_details` has `reasoning_closed_at` (the token count) and
-  `reasoning_closed_by` (`answer_room` or `max_thinking_tokens`).
+  `reasoning_closed_by` (`answer_room`, `max_thinking_tokens`, or `loop_guard`).
 - The close position depends only on the request, so it lands on the same token with any decode mode, layout, or load.
 
 The engine has no forced-token command. At the close, the server stops the engine job and starts a new one with the
@@ -946,6 +947,19 @@ the old behavior: the token ends the reply.
 An end-of-turn token that comes directly after the kept text also ends the reply (in the reasoning and in a tool call):
 the model means to end its turn. Before this rule, such a model got 16 kept tokens, 16 engine jobs and the same end.
 Before the guard keeps a token in the reasoning, it checks for complete calls there (see the `</think>` split under "Supported request options").
+
+The thinking loop guard (`--thinking-loop-guard on`, the default) protects chat requests against runaway loops inside thinking blocks only.
+It uses two stages and never modifies answer content or tool-call arguments:
+
+- Stage 1 applies thinking-only anti-cycle (DRY) logit suppression in the shared host sampler (`multiplier = 0.8`, `base = 1.75`, `allowed_length = 8`, `range = 1024`, `penalty_cap = 12.0`).
+  When a thinking suffix of 8 or more tokens matches an earlier thinking span, the sampler penalizes only the exact continuation token that would repeat the cycle.
+  Non-repeating steps incur 0.000000 KL and 0.0 shortlist margin, and speculation stays bit-identical to serial decode.
+  Stage 1 turns off automatically when thinking closes.
+- Stage 2 monitors thinking tokens on the server with bounded memory (512-token window).
+  If a hard periodic cycle (period 1 to 256, span 80 or more tokens, 5 repeats for periods 1 to 3 or 4 repeats for periods 4 to 256) or 16-gram duplication collapse (70 percent or higher over 512 thinking tokens) persists inside thinking, the server closes the thinking block (`reasoning_closed_by: "loop_guard"`), writes a `crucible_thinking_loop_guard` metric line to stderr, and continues generation in the answer phase.
+- Pass `--thinking-loop-guard off` to disable both stages.
+  Under `CRUCIBLE_EXACT=1`, both stages are disabled and omitted `--thinking-answer-room` resolves to `0`.
+  `GET /v1/identity` reports `thinking_loop_guard` and `thinking_answer_room` in `runtime_flags`.
 
 The client must execute each function and send one tool result for each call ID.
 Include the assistant message and its `tool_calls` before these results.

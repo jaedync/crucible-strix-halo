@@ -2284,7 +2284,7 @@ class BatchSpecDecoder : public BatchMtpSlots {
           const auto& active = s.phases.Active(s.sampling, c.draft_phase);
           if (!active.HostDraw() || !sampling::CanPenaltyShortlist(active)) continue;
           specs.k[j] = uint8_t(active.top_k);
-          specs.margin[j] = sampling::PenaltyShortlistMargin(active);
+          specs.margin[j] = sampling::PenaltyShortlistMargin(active, s.penalties, c.drafts);
           any = true;
         }
         if (!any) return;
@@ -2612,10 +2612,11 @@ class BatchSpecDecoder : public BatchMtpSlots {
     if (!use_packets && !s.grammar && depth + 1 <= sampling::kShortlistMaxRows) {
       if constexpr (requires { engine_.TargetShortlistPackets(depth + 1, first, sampling::ShortlistRowSpecs{}); }) {
         sampling::ShortlistRowSpecs specs{};
-        sampling::FillShortlistRowSpec(specs, 0, o, std::nullopt, false);
+        sampling::FillShortlistRowSpec(specs, 0, o, std::nullopt, false, &s.penalties);
         bool any = specs.k[0] > 0;
         for (int r = 1; r <= depth; ++r) {
-          sampling::FillPhaseShortlist(specs, r, s.sampling, s.phases, s.phase);
+          const auto extra = std::span<const int>(p.input).subspan(1, size_t(r));
+          sampling::FillPhaseShortlist(specs, r, s.sampling, s.phases, s.phase, &s.penalties, extra);
           any |= specs.k[r] > 0;
         }
         if (any) {

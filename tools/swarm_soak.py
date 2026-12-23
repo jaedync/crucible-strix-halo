@@ -1055,8 +1055,8 @@ def run_canary(cfg: SwarmConfig, model: str, stats: _SwarmStats, manager: _Serve
     return digest
 
 
-def _configured_answer_room(server_args: str, default: int = 0) -> int:
-    """The soak's short requests use the 1024-token floor for explicit auto mode."""
+def _configured_answer_room(server_args: str, default: int = 1024) -> int:
+    """The server default is auto, whose short-request floor is 1024 tokens."""
     try:
         tokens = shlex.split(server_args or "")
     except ValueError:

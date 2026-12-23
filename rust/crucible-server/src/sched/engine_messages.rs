@@ -8,7 +8,7 @@ pub const PREFIXES: [&str; 3] =
     ["duplicate request field: ", "MTP cache allocation failed: ", "MTP cache initialization failed: "];
 
 /// server/engine_messages.py: KNOWN
-pub const KNOWN: [&str; 387] = [
+pub const KNOWN: [&str; 394] = [
     "--dflash is only supported on Qwen4 GPU builds",
     "--kv-cold-max-idle-seconds must be finite and nonnegative",
     "--kv-cold-max-idle-seconds needs idle contraction (--kv-idle-shrink-seconds above 0)",
@@ -157,11 +157,17 @@ pub const KNOWN: [&str; 387] = [
     "draft_detail must be 0 or 1",
     "draft_head must be full or 64k",
     "draft_q must be finite and in [0,1]",
+    "dry_allowed_length must be in [1, 64]",
+    "dry_base must be in [1, 4]",
+    "dry_multiplier must be in [0, 10]",
+    "dry_penalty_cap must be in [0, 64]",
+    "dry_range must be in [0, 8192]",
     "duplicate batch command field",
     "duplicate batch option",
     "duplicate constraint field",
     "duplicate output_sampling field",
     "duplicate serve option",
+    "duplicate thinking_dry field",
     "duplicate tool_sampling field",
     "each batch prompt and output must fit --ctx",
     "empty logits or mismatched token mapping",
@@ -377,6 +383,7 @@ pub const KNOWN: [&str; 387] = [
     "unknown output_sampling field; check the serve protocol documentation",
     "unknown request field; check the serve protocol documentation",
     "unknown serve option",
+    "unknown thinking_dry field; check the serve protocol documentation",
     "unknown tool_sampling field; check the serve protocol documentation",
     "unsupported batch option",
     "unsupported raw cache layout",
@@ -451,7 +458,7 @@ mod tests {
 
     #[test]
     fn test_known_messages_are_sorted() {
-        assert_eq!(KNOWN.len(), 387);
+        assert_eq!(KNOWN.len(), 394);
         assert!(KNOWN.windows(2).all(|w| w[0] < w[1]), "sorted for the binary search");
     }
 
