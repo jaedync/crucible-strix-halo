@@ -222,6 +222,8 @@ inline BatchedServeSettings ParseBatchedServeSettings(std::span<const std::strin
   if (result.cache_mib<0 || result.cache_mib>kServeMaxCacheMib)
     throw std::invalid_argument("batch cache budget must fit 0..131072 MiB");
   CheckHostReserve(result.host_reserve_mib);
+  if (result.kv_cold_max_idle_seconds>0.0 && result.kv_idle_shrink_seconds==0.0)
+    throw std::invalid_argument("--kv-cold-max-idle-seconds needs idle contraction (--kv-idle-shrink-seconds above 0)");
   if (result.session_replay && !result.cache_mib && !paged)
     throw std::invalid_argument("session replay needs --conversation-cache-mib");
   if (!result.state_dir.empty() && !result.session_replay)

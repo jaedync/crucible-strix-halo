@@ -1767,6 +1767,36 @@ static void CheckColdMaxIdle(double limit) {
   pool.CheckInvariants();
 }
 
+// #334: maintenance can move pages, so an exception in it leaves the session state uncertain.
+static void CheckFailedMaintenancePoisons() {
+  HotPathPagedMock model;
+  NemoPagedOptions opts;
+  opts.kv_pages_per_segment = 2;
+  opts.kv_min_segments = 1;
+  opts.kv_max_segments = 3;
+  NemoSession session(model, 1024, true, 64, true, 2, {}, opts);
+  session.SetHostPressureOverrideForTest(crucible::nemochonk::HostPressureSample{64ULL << 30, 0.0, true});
+  OpenRequest request;
+  request.ids.assign(192, 11);
+  request.max_tokens = 2;
+  request.default_stop = false;
+  session.Open(1, request);
+  session.Close(1);
+  assert(session.PagePool()->AllocatedSegments() == 2 && !session.KvPoolStatusJson().empty());
+  int probes = 0;
+  session.SetHostPressureOverrideForTest(std::nullopt);
+  session.SetHostPressureProbeForTest([&]() -> crucible::nemochonk::HostPressureSample {
+    ++probes;
+    throw std::runtime_error("injected maintenance failure");
+  });
+  bool threw = false;
+  try { session.TickMaintenance(); } catch (const std::runtime_error&) { threw = true; }
+  assert(threw && probes == 1 && session.Poisoned());
+  // A poisoned session leaves the pool alone and reports no pool.
+  session.TickMaintenance();
+  assert(session.KvPoolStatusJson().empty() && probes == 1);
+}
+
 // Field report (v0.49.0, 4 sessions at 85K-210K tokens): the pool stayed at 8 of 121 segments and
 // evicted each session's cached tail with about 60 GB free, so the hit rate fell from 93-100% to 80%.
 // Four sessions that grow past the allocated segments must expand, not evict, while headroom remains.
@@ -5537,6 +5567,7 @@ int main(int argc,char** argv) {
   CheckIdleContraction(0.0, true);
   CheckColdMaxIdle(600.0);
   CheckColdMaxIdle(0.0);
+  CheckFailedMaintenancePoisons();
   CheckFourSessionsExpandWithoutEvicting();
   CheckThermalGateStaysClosedAfterDeviceLoss();
   CheckBranchCheckpointsSurviveSupersede();

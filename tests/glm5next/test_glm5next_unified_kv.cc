@@ -799,6 +799,19 @@ static void TestEnsureCapacityAndServeWireProtocol() {
     CHECK(serve.Command(R"({"op":"kv_pool_release","target_segments":256})") == 1);
     CHECK(lines.size() == 2u && lines[0].find(R"("supported":false)") != std::string::npos);
     CHECK(serve.Finish() == 1);
+    // The age limit needs idle contraction, so the parser refuses the pair before it loads an engine.
+    scfg.args = {"--streams", "2", "--ctx", "512", "--kv-idle-shrink-seconds", "0", "--kv-cold-max-idle-seconds", "600"};
+    bool loaded = false, refused = false;
+    try {
+      Glm5NextHostServe bad(scfg, [](std::string_view) {}, [&](const LoadConfig&) -> std::unique_ptr<EngineBackend> {
+        loaded = true;
+        throw std::runtime_error("the parser accepted the pair");
+      });
+    } catch (const ServeEnded& e) {
+      refused = e.Status() == CRUCIBLE_E_INVALID_ARGUMENT && e.ExitStatus() == 2;
+    } catch (const std::runtime_error&) {
+    }
+    CHECK(refused && !loaded);
     fs::remove_all(ckpt_dir);
   }
 }

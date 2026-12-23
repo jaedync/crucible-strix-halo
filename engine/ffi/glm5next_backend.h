@@ -1516,6 +1516,7 @@ class Glm5NextHostServe final : public ServeBackend {
       }
     }
 
+    CheckKvColdMaxIdle(sc.kv_idle_shrink_seconds, sc.kv_cold_max_idle_seconds);
     if (short_streams >= streams_ && short_streams > 0) {
       throw ServeEnded(CRUCIBLE_E_INVALID_ARGUMENT, 2, "glm5next serve: --short-streams must be < --streams");
     }

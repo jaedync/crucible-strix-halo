@@ -1413,6 +1413,8 @@ static void TestM2_PoolCliValidationAndStartupHeadroom() {
   };
   expect_serve_rejected({"--kv-idle-shrink-seconds", "nan"});
   expect_serve_rejected({"--kv-cold-max-idle-seconds", "nan"});
+  // The age limit needs idle contraction.
+  expect_serve_rejected({"--kv-idle-shrink-seconds", "0", "--kv-cold-max-idle-seconds", "600"});
   // Reject --kv-min-segments > --kv-max-segments.
   expect_serve_rejected({"--kv-pages-per-segment", "4", "--kv-min-segments", "4", "--kv-max-segments", "2"});
   expect_serve_rejected({"--kv-min-segments", "4", "--kv-max-segments", "2"});
@@ -1426,7 +1428,7 @@ static void TestM2_PoolCliValidationAndStartupHeadroom() {
     ServeConfig sc_ok;
     sc_ok.checkpoint = cfg_dir.string();
     sc_ok.args = {"--ctx", "128", "--streams", "1", "--kv-min-segments", "1", "--kv-max-segments", "4",
-                  "--kv-idle-shrink-seconds", "0", "--kv-cold-max-idle-seconds", "600"};
+                  "--kv-idle-shrink-seconds", "0.5", "--kv-cold-max-idle-seconds", "600"};
     DeepseekV41HostServe srv_ok(sc_ok, [](std::string_view) {});
     (void)srv_ok.Command(R"({"op":"shutdown"})");
     CHECK(srv_ok.Finish() == 0);

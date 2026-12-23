@@ -2068,6 +2068,7 @@ class DeepseekV41HostServe final : public ServeBackend {
                        "deepseekv41 serve: --dsv41-expert-store/--dsv41-expert-trace/--dsv41-expert-fingerprint "
                        "need --dsv41-expert-cache > 0");
     }
+    CheckKvColdMaxIdle(sc.kv_idle_shrink_seconds, sc.kv_cold_max_idle_seconds);
     if (sc.kv_pool_pages > 0 && sc.kv_pages_per_segment > 0) {
       throw ServeEnded(CRUCIBLE_E_INVALID_ARGUMENT, 2,
                        "deepseekv41 serve: cannot specify both --kv-pool-pages and --kv-pages-per-segment");

@@ -662,7 +662,13 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
   uint64_t VisionImagesEncoded() const noexcept override { return vision_images_encoded_; }
 
   void TickMaintenance() override {
-    if (kv_mgr_ && !poisoned_) kv_mgr_->TickMaintenance();
+    if (!kv_mgr_ || poisoned_) return;
+    try {
+      kv_mgr_->TickMaintenance();
+    } catch (...) {
+      poisoned_ = true;
+      throw;
+    }
   }
 
   std::string KvPoolReleaseJson(uint32_t target_segments) override {
@@ -676,7 +682,7 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
   }
 
   std::string KvPoolStatusJson() override {
-    if (!kv_mgr_) return {};
+    if (!kv_mgr_ || poisoned_) return {};
     const double now_s = glm5next::SteadyNowSeconds();
     std::vector<glm5next::Glm5NextSessionTelemetryItem> items;
     items.reserve(requests_.size());
