@@ -111,3 +111,26 @@ fn an_open_nano_call_in_the_thought_is_not_closed() {
     assert_eq!((run.content.as_str(), run.reason.as_str()), ("Done.", "stop"));
     assert_eq!(run.reasoning, "aping\n\nTime is up.");
 }
+
+/// The end of turn that makes the calls of the reasoning real can be the token at the think cap. The thought then stays
+/// open: a close would start a second answer after the calls.
+#[test]
+fn a_call_in_the_thought_that_ends_at_the_cap_ends_the_reply() {
+    let call = "<tool_call>\n<function=ping>\n</function>\n</tool_call>";
+    let jobs = [turn(&["Plan. ", call, EOS], "stop"), turn(&[call, EOS], "stop")];
+    for stream in [false, true] {
+        let body = json(&format!(
+            r#"{{"messages":[{{"role":"user","content":"Go"}}],"max_tokens":100,"enable_thinking":true,"stream":{stream},
+                "tools":[{{"type":"function","function":{{"name":"ping"}}}}]}}"#
+        ));
+        let seen = Submissions::default();
+        let opt = ServiceOptions { thinking_answer_room: Some(97), ..Default::default() };
+        let trace = serve_with(CHAT, &body, opt, |_| {
+            Jobs::new("qwen4", &jobs, &["Time is up.", "</think>"], false, seen.clone())
+        });
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        let all = trace.writes.concat();
+        assert_eq!(all.matches(r#""name": "ping""#).count(), 1, "{all}");
+        assert!(all.contains(r#""finish_reason": "tool_calls""#), "{all}");
+    }
+}

@@ -971,7 +971,8 @@ impl<'s> Handler<'s> {
             if self.out().stopped() {
                 return self.end_stopped(cap.as_ref(), prompt_ids);
             }
-            if let Some(c) = &cap {
+            // An end of turn can make the calls of the open thought the answer. The thought then needs no close.
+            if let Some(c) = cap.as_ref().filter(|_| self.out().reasoning_calls.is_none()) {
                 if self.out().thinking() && self.out().ids.len() as i64 == c.tokens {
                     match self.close_thinking(request, prompt_ids, c, options)? {
                         None => {
