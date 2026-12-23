@@ -533,6 +533,20 @@ class CiWorkflowTests(unittest.TestCase):
         r = subprocess.run(["bash", "-n", str(script)], capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr)
 
+    def test_apt_install_helper_is_valid_and_used_by_all_cpu_workflow_jobs(self):
+        helper = CI_DIR / "apt_install.sh"
+        self.assertTrue(helper.is_file(), "missing .ci/apt_install.sh")
+        self.assertTrue(os.access(helper, os.X_OK), ".ci/apt_install.sh must be executable")
+        r = subprocess.run(["bash", "-n", str(helper)], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        body = helper.read_text()
+        for req in ("Acquire::http::Timeout=", "Acquire::Retries=", "Acquire::ForceIPv4=true",
+                    "archive.ubuntu.com", "timeout "):
+            self.assertIn(req, body, f".ci/apt_install.sh missing resilient apt guard: {req}")
+        workflow = WORKFLOW.read_text()
+        self.assertNotIn("sudo apt-get", workflow, "cpu.yml should route all apt installs through .ci/apt_install.sh")
+        self.assertGreaterEqual(workflow.count("bash .ci/apt_install.sh "), 8)
+
 
 if __name__ == "__main__":
     unittest.main()
