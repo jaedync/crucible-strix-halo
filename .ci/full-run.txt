@@ -10,10 +10,12 @@
 /engine/**
 /third_party/**
 
-# Cross-language tools and shared test data/fixtures read by C++ and/or Rust tests
+# Cross-language tools invoked by Makefile/C++/Rust and shared test data/fixtures
 /tools/vendor_patch.py
 /tools/state_digest.py
+/tools/build_batch_gates.py
+/tools/release_engine.py
 /tests/data/**
 /tests/fixtures/**
 /tests/formal/**
-/tests/fake_batch_engine.py
+/tests/fake_*.py

@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -284,7 +285,7 @@ class CiWorkflowTests(unittest.TestCase):
             self.assertTrue(p_emb["run_rust"], f"Rust-embedded file {embedded} missed Rust shards!")
             self.assertTrue(p_emb["run_rust_build"], f"Rust-embedded file {embedded} missed rust-build!")
 
-        # 5. Pure Python test edit runs only that test and skips C++, Rust, and misc.
+        # 5. Pure Python test edit runs its reachable tests and skips C++, Rust, and misc.
         p_py = self._run_plan_pr("pull_request", changed=("tests/test_version.py",))
         self.assertEqual(p_py["mode"], "scoped")
         self.assertFalse(p_py["run_cpp"])
@@ -292,7 +293,43 @@ class CiWorkflowTests(unittest.TestCase):
         self.assertFalse(p_py["run_rust_build"])
         self.assertFalse(p_py["run_misc"])
         self.assertEqual(p_py["run_pytest"], "affected")
-        self.assertEqual(p_py["affected_tests"], ["tests/test_version.py"])
+        self.assertIn("tests/test_version.py", p_py["affected_tests"])
+
+        # 5b. H3: Python files loaded via importlib.util or subprocess (no static import edge) still select their tests.
+        for changed_py, must_hit in (
+            ("tools/kernel_regs.py", "tests/test_kernel_regs.py"),
+            ("tools/h2h_decode.py", "tests/test_h2h_request_shape.py"),
+            ("tools/isa_diff.py", "tests/test_isa_compare.py"),
+            ("tests/test_spec_sweep_exit.py", "tests/test_engine_guard.py"),
+        ):
+            p_dyn = self._run_plan_pr("pull_request", changed=(changed_py,))
+            self.assertEqual(p_dyn["run_pytest"], "affected", changed_py)
+            self.assertIn(must_hit, p_dyn["affected_tests"], f"{changed_py} missed {must_hit}")
+        # tools/isa_diff.py also reaches tools/tests/test_isa_diff.py in misc-and-reference.
+        self.assertTrue(self._run_plan_pr("pull_request", changed=("tools/isa_diff.py",))["run_misc"])
+
+        # 5c. H1: CLI modules & fakes reachable from tests/test_api_key_command.py MUST enable run_rust_build=True.
+        for parity_path in (
+            "tools/crucible_cli/api_key_cmd.py",
+            "tools/crucible_cli/commands.py",
+            "tests/crucible_cli_fakes.py",
+            "tests/test_api_key_command.py",
+        ):
+            p_par = self._run_plan_pr("pull_request", changed=(parity_path,))
+            self.assertTrue(p_par["run_rust_build"], f"{parity_path} must enable run_rust_build for RustCommandTest")
+
+        # 5d. H2: Non-.py fixtures under bench/suite/ must still run Python tests (e.g. test_resident_capture/test_shared_gates).
+        for fixture_path in ("bench/suite/kl/manifest.json", "bench/suite/kl/code-1024.ids"):
+            p_fix = self._run_plan_pr("pull_request", changed=(fixture_path,))
+            self.assertTrue(p_fix["run_misc"], fixture_path)
+            self.assertNotEqual(p_fix["run_pytest"], "none", f"{fixture_path} skipped Python tests")
+            if p_fix["run_pytest"] == "affected":
+                self.assertIn("tests/test_resident_capture.py", p_fix["affected_tests"])
+                self.assertIn("tests/test_shared_gates.py", p_fix["affected_tests"])
+
+        # 5e. L1: Affected Python tests that compile C++ set run_affected_cxx=True; install.sh/docs leave it False.
+        self.assertFalse(p_inst["run_affected_cxx"])
+        self.assertTrue(self._run_plan_pr("pull_request", changed=("tests/test_gen_cli_cpu.py",))["run_affected_cxx"])
 
         # 6. Pure tools/crucible_cli Python edit skips C++ and Rust shards while running full pytest.
         p_cli = self._run_plan_pr("pull_request", changed=("tools/crucible_cli/measured.py",))
@@ -319,7 +356,7 @@ class CiWorkflowTests(unittest.TestCase):
         self.assertEqual(p_cpp_t["run_pytest"], "full")
         self.assertFalse(p_cpp_t["run_misc"])
 
-        # 9. CANARY: Shared C++ engine header, workflow, VERSION, Cargo.toml, state_digest, deleted/unknown file -> FULL.
+        # 9. CANARY: Shared C++ engine header, workflow, VERSION, Cargo.toml, Makefile tools, fake engines, deleted/unknown -> FULL.
         for full_path in (
             "engine/switches.h",
             "engine/ffi/backend.h",
@@ -329,7 +366,10 @@ class CiWorkflowTests(unittest.TestCase):
             "rust/Cargo.toml",
             "rust/Cargo.lock",
             "tools/state_digest.py",
+            "tools/build_batch_gates.py",
+            "tools/release_engine.py",
             "tests/fake_batch_engine.py",
+            "tests/fake_engine.py",
             "unknown_top_level.xyz",
         ):
             p_full = self._run_plan_pr("pull_request", changed=(full_path,))
@@ -340,39 +380,77 @@ class CiWorkflowTests(unittest.TestCase):
         p_del = self._run_plan_pr("pull_request", deleted=("docs/ARCHITECTURE.md",))
         self.assertEqual(p_del["mode"], "full", "deleted file must force full CI")
 
-    def test_plan_pr_covers_every_rust_embedded_external_file(self):
-        """Regression guard: every include_str!/include_bytes! in rust/ pointing outside rust/ must trigger Rust CI."""
+    def test_plan_pr_falls_back_to_full_on_non_utf8_git_diff_path(self):
+        """M2: non-UTF-8 bytes in git diff output must fail closed cleanly (return None -> full_plan), never raise."""
+        mod = self._plan_mod()
+        fake = subprocess.CompletedProcess(args=["git"], returncode=0, stdout=b"M\x00bad\xffname.py\x00", stderr=b"")
+        with unittest.mock.patch.object(mod.subprocess, "run", return_value=fake):
+            entries = mod.git_changed_entries(ROOT, "origin/main")
+        self.assertIsNone(entries)
+        plan = mod.plan_pr(ROOT, "pull_request", entries)
+        self.assertEqual(plan["mode"], "full")
+
+    def test_plan_pr_covers_every_rust_external_file_ref(self):
+        """C1 regression guard: every include_str!/include_bytes! and repo/repo_root join in rust/ pointing outside
+        rust/ must trigger Rust CI."""
         inc_re = re.compile(r'include_(?:str|bytes)!\(\s*(?:concat!\(\s*env!\("CARGO_MANIFEST_DIR"\)\s*,\s*)?"([^"]+)"')
-        checked = 0
+        join_re = re.compile(r'(?:repo|repo_root)\(\)\.join\(\s*"([^"]+)"\s*\)')
+        manifest_join_re = re.compile(r'env!\("CARGO_MANIFEST_DIR"\)[^;\n]*\.join\(\s*"([^"]+)"\s*\)')
+        checked_inc = 0
+        checked_join = 0
+        resolved_root = ROOT.resolve()
         for rs in sorted((ROOT / "rust").rglob("*.rs")):
             text = rs.read_text(encoding="utf-8", errors="replace")
+            crate_dir = rs
+            while crate_dir != ROOT and not (crate_dir / "Cargo.toml").is_file():
+                crate_dir = crate_dir.parent
             for m in inc_re.finditer(text):
                 raw = m.group(1)
-                if raw.startswith("/"):
-                    # concat!(env!("CARGO_MANIFEST_DIR"), "/../../...")
-                    crate_dir = rs
-                    while crate_dir != ROOT and not (crate_dir / "Cargo.toml").is_file():
-                        crate_dir = crate_dir.parent
-                    target = (crate_dir / raw.lstrip("/")).resolve()
-                else:
-                    target = (rs.parent / raw).resolve()
+                target = (crate_dir / raw.lstrip("/")).resolve() if raw.startswith("/") else (rs.parent / raw).resolve()
                 try:
-                    rel = target.relative_to(ROOT.resolve()).as_posix()
+                    rel = target.relative_to(resolved_root).as_posix()
                 except ValueError:
                     continue
                 if rel.startswith("rust/"):
                     continue
-                checked += 1
+                checked_inc += 1
                 plan = self._run_plan_pr("pull_request", changed=(rel,))
                 self.assertTrue(plan["run_rust"], f"rust file {rs.relative_to(ROOT)} embeds {rel}, but run_rust=False!")
                 self.assertTrue(plan["run_rust_build"], f"rust file {rs.relative_to(ROOT)} embeds {rel}, but run_rust_build=False!")
-        self.assertGreaterEqual(checked, 4, "expected at least 4 external include_str!/include_bytes! paths in rust/")
+            for m in join_re.finditer(text):
+                raw = m.group(1)
+                target = (resolved_root / raw).resolve()
+                if not target.is_file():
+                    continue
+                rel = target.relative_to(resolved_root).as_posix()
+                if rel.startswith("rust/"):
+                    continue
+                checked_join += 1
+                plan = self._run_plan_pr("pull_request", changed=(rel,))
+                self.assertTrue(plan["run_rust"], f"rust file {rs.relative_to(ROOT)} joins {rel}, but run_rust=False!")
+                self.assertTrue(plan["run_rust_build"], f"rust file {rs.relative_to(ROOT)} joins {rel}, but run_rust_build=False!")
+            for m in manifest_join_re.finditer(text):
+                raw = m.group(1)
+                target = (crate_dir / raw).resolve()
+                if not target.is_file():
+                    continue
+                try:
+                    rel = target.relative_to(resolved_root).as_posix()
+                except ValueError:
+                    continue
+                if rel.startswith("rust/"):
+                    continue
+                checked_join += 1
+                plan = self._run_plan_pr("pull_request", changed=(rel,))
+                self.assertTrue(plan["run_rust"], f"rust file {rs.relative_to(ROOT)} joins {rel}, but run_rust=False!")
+        self.assertGreaterEqual(checked_inc, 4, "expected at least 4 external include_str!/include_bytes! paths in rust/")
+        self.assertGreaterEqual(checked_join, 3, "expected at least 3 external repo/manifest join file paths in rust/")
 
     def test_workflow_domain_gating_and_non_pr_full_enforcement(self):
         import yaml
         doc = yaml.safe_load(WORKFLOW.read_text())
         plan_outputs = doc["jobs"]["plan"]["outputs"]
-        for key in ("mode", "run_cpp", "run_rust", "run_rust_build", "run_pytest", "run_misc", "affected_tests"):
+        for key in ("mode", "run_cpp", "run_rust", "run_rust_build", "run_pytest", "run_misc", "run_affected_cxx", "affected_tests"):
             self.assertIn(key, plan_outputs, f"plan job missing output {key}")
         # Non-PR events must enforce all domains in tests-ok.
         gate_script = doc["jobs"]["tests-ok"]["steps"][0]["run"]

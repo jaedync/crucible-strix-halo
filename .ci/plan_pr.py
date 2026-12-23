@@ -4,13 +4,15 @@
 Non-PR events (push to main, merge_group, workflow_dispatch) ALWAYS select the full CI suite.
 For pull_request events, this script checks global triggers via .ci/lib/triggers.mjs (DEFAULT_TRIGGERS
 plus .ci/full-run.txt), then classifies every changed file into independent CI domains:
-  - run_cpp:        cpp-constraint + 8 C++ shards
-  - run_rust:       rust-clippy + rust-test + rust-asan
-  - run_rust_build: rust-build (also enabled when Rust runs or parity tests need build/crucible)
-  - run_pytest:     'full' (6 pytest shards), 'affected' (targeted affected job), or 'none'
-  - run_misc:       misc-and-reference (tools/tests, tools/ngram16, bench/suite, ref)
+  - run_cpp:          cpp-constraint + 8 C++ shards
+  - run_rust:         rust-clippy + rust-test + rust-asan
+  - run_rust_build:   rust-build (also enabled when Rust runs or parity tests need build/crucible)
+  - run_pytest:       'full' (6 pytest shards), 'affected' (targeted affected job), or 'none'
+  - run_misc:         misc-and-reference (tools/tests, tools/ngram16, bench/suite, ref)
+  - run_affected_cxx: true when affected Python tests invoke a C++ compiler ($CXX / g++)
 
-Any deleted file, quoted path, git error, trigger match, or unrecognized path fails closed to full CI.
+Any deleted file, quoted path, non-UTF-8 path, git error, trigger match, or unclassified path
+fails closed to full CI.
 """
 from __future__ import annotations
 
@@ -22,7 +24,6 @@ import os
 import re
 import subprocess
 import sys
-from collections import deque
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -67,19 +68,17 @@ SUBPROCESS_OR_SHARED_PY_PATTERNS = (
     "tests/fake_*.py",
 )
 
-# Files whose Python tests compare Python CLI behavior against the built Rust binary.
-RUST_PARITY_PY_PATHS = frozenset({
-    "crucible",
-    "tools/crucible_cli/cli.py",
-    "tools/crucible_cli/keyfile.py",
-    "tests/test_api_key_command.py",
-})
+RUST_PARITY_TEST = "tests/test_api_key_command.py"
+RUST_PARITY_EXTRA_PATHS = frozenset({"crucible", RUST_PARITY_TEST})
 
 CPP_TEST_SUFFIXES = (".cpp", ".cc", ".c", ".h", ".hpp", ".hip", ".cuh", ".inc")
 
 RUST_INCLUDE_RE = re.compile(
     r'include_(?:str|bytes)!\(\s*(?:concat!\(\s*env!\("CARGO_MANIFEST_DIR"\)\s*,\s*)?"([^"]+)"'
 )
+RUST_REPO_JOIN_RE = re.compile(r'(?:repo|repo_root)\(\)\.join\(\s*"([^"]+)"\s*\)')
+RUST_MANIFEST_JOIN_RE = re.compile(r'env!\("CARGO_MANIFEST_DIR"\)[^;\n]*\.join\(\s*"([^"]+)"\s*\)')
+PY_CXX_RE = re.compile(r'os\.environ\.get\(\s*["\']CXX["\']|-std=c\+\+20')
 
 
 def full_plan(reason: str) -> dict:
@@ -90,6 +89,7 @@ def full_plan(reason: str) -> dict:
         "run_rust_build": True,
         "run_pytest": "full",
         "run_misc": True,
+        "run_affected_cxx": False,
         "affected_tests": [],
         "reason": reason,
     }
@@ -145,7 +145,10 @@ def git_changed_entries(root: Path, base: str) -> list[dict[str, str]] | None:
     )
     if res.returncode != 0:
         return None
-    fields = [f.decode("utf-8", errors="surrogateescape") for f in res.stdout.split(b"\0") if f]
+    try:
+        fields = [f.decode("utf-8") for f in res.stdout.split(b"\0") if f]
+    except UnicodeDecodeError:
+        return None
     entries = []
     for i in range(0, len(fields) - 1, 2):
         entries.append({"status": fields[i], "path": fields[i + 1]})
@@ -158,58 +161,52 @@ def _cached_reverse_graph(root: Path) -> tuple[set[str], dict[str, set[str]]]:
 
 
 @functools.lru_cache(maxsize=4)
-def rust_embedded_external_files(root: Path) -> frozenset[str]:
-    """Return repo-relative paths outside rust/ embedded via include_str! / include_bytes! in rust/."""
+def rust_external_file_refs(root: Path) -> frozenset[str]:
+    """Return repo-relative paths outside rust/ referenced by rust/ via include_str!/include_bytes!/repo join."""
     rust_dir = root / "rust"
     if not rust_dir.is_dir():
         return frozenset()
     resolved_root = root.resolve()
-    embedded = set()
+    refs = set()
     for rs in sorted(rust_dir.rglob("*.rs")):
         text = rs.read_text(encoding="utf-8", errors="replace")
+        crate_dir = rs
+        while crate_dir != root and not (crate_dir / "Cargo.toml").is_file():
+            crate_dir = crate_dir.parent
         for m in RUST_INCLUDE_RE.finditer(text):
             raw = m.group(1)
-            if raw.startswith("/"):
-                crate_dir = rs
-                while crate_dir != root and not (crate_dir / "Cargo.toml").is_file():
-                    crate_dir = crate_dir.parent
-                target = (crate_dir / raw.lstrip("/")).resolve()
-            else:
-                target = (rs.parent / raw).resolve()
+            target = (crate_dir / raw.lstrip("/")).resolve() if raw.startswith("/") else (rs.parent / raw).resolve()
             try:
                 rel = target.relative_to(resolved_root).as_posix()
             except ValueError:
                 continue
             if not rel.startswith("rust/"):
-                embedded.add(rel)
-    return frozenset(embedded)
+                refs.add(rel)
+        for m in RUST_REPO_JOIN_RE.finditer(text):
+            target = (resolved_root / m.group(1)).resolve()
+            try:
+                rel = target.relative_to(resolved_root).as_posix()
+            except ValueError:
+                continue
+            if not rel.startswith("rust/"):
+                refs.add(rel)
+        for m in RUST_MANIFEST_JOIN_RE.finditer(text):
+            target = (crate_dir / m.group(1)).resolve()
+            try:
+                rel = target.relative_to(resolved_root).as_posix()
+            except ValueError:
+                continue
+            if not rel.startswith("rust/"):
+                refs.add(rel)
+    return frozenset(refs)
 
 
-def tests_referencing_tokens(root: Path, tokens: tuple[str, ...], rev_graph: dict[str, set[str]]) -> set[str]:
-    """Find all tests/**/test_*.py referencing any token directly or via an imported tests/ helper."""
-    seeds = set()
-    tests_dir = root / "tests"
-    if not tests_dir.is_dir():
-        return seeds
-    for p in sorted(tests_dir.rglob("*.py")):
-        if "__pycache__" in p.parts:
-            continue
-        rel = p.relative_to(root).as_posix()
-        text = p.read_text(encoding="utf-8", errors="replace")
-        if any(tok in text for tok in tokens):
-            seeds.add(rel)
-    reached = set()
-    seen = set(seeds)
-    q = deque(seeds)
-    while q:
-        cur = q.popleft()
-        if cur.startswith("tests/") and Path(cur).name.startswith("test_") and cur.endswith(".py"):
-            reached.add(cur)
-        for dep in rev_graph.get(cur, ()):
-            if dep not in seen:
-                seen.add(dep)
-                q.append(dep)
-    return reached
+def _needs_cxx_compiler(root: Path, test_files: set[str]) -> bool:
+    for rel in test_files:
+        p = root / rel
+        if p.is_file() and PY_CXX_RE.search(p.read_text(encoding="utf-8", errors="replace")):
+            return True
+    return False
 
 
 def _is_doc_path(rel: str) -> bool:
@@ -226,7 +223,7 @@ def plan_pr(root: Path, event: str, entries: list[dict[str, str]] | None) -> dic
     if event != "pull_request":
         return full_plan(f"event={event}")
     if entries is None:
-        return full_plan("git diff failed")
+        return full_plan("git diff failed or non-UTF-8 path")
     if not entries:
         return full_plan("no changed files")
 
@@ -235,38 +232,13 @@ def plan_pr(root: Path, event: str, entries: list[dict[str, str]] | None) -> dic
         return full_plan(trigger_reason)
 
     changed_paths = [e["path"] for e in entries]
-    embedded_by_rust = rust_embedded_external_files(root)
+    rust_refs = rust_external_file_refs(root)
     graph_cache: list[tuple[set[str], dict[str, set[str]]]] = []
 
     def get_graph() -> tuple[set[str], dict[str, set[str]]]:
         if not graph_cache:
             graph_cache.append(_cached_reverse_graph(root))
         return graph_cache[0]
-
-    def select_py_for(rel: str) -> tuple[str, list[str], str]:
-        known, rev = get_graph()
-        if rel not in known:
-            return "full", [], f"changed file outside Python graph: {rel}"
-        try:
-            _, dynamic = select_py.extract_imports(root / rel, rel)
-        except SyntaxError:
-            return "full", [], f"syntax error while parsing {rel}"
-        if dynamic:
-            return "full", [], f"dynamic import in {rel}"
-        seen = {rel}
-        q = deque([rel])
-        reached_tests = set()
-        while q:
-            cur = q.popleft()
-            if select_py.is_test_file(cur):
-                reached_tests.add(cur)
-            for dep in rev.get(cur, ()):
-                if dep not in seen:
-                    seen.add(dep)
-                    q.append(dep)
-        if not reached_tests:
-            return "full", [], f"no test files import {rel}"
-        return "affected", sorted(reached_tests), ""
 
     run_cpp = False
     run_rust = False
@@ -289,15 +261,26 @@ def plan_pr(root: Path, event: str, entries: list[dict[str, str]] | None) -> dic
                 pytest_mode = "affected"
         reasons.append(why)
 
+    def reaches_rust_parity(rel: str) -> bool:
+        if rel in RUST_PARITY_EXTRA_PATHS:
+            return True
+        if not rel.endswith(".py"):
+            return False
+        known, rev = get_graph()
+        if rel not in known:
+            return False
+        return RUST_PARITY_TEST in select_py.reachable_tests_from((rel,), rev)
+
     for rel in changed_paths:
-        if rel in embedded_by_rust:
+        if rel in rust_refs:
             run_rust = True
             run_rust_build = True
-            reasons.append(f"rust-embedded:{rel}")
+            reasons.append(f"rust-ref:{rel}")
 
         if rel == "install.sh":
             _, rev_graph = get_graph()
-            inst_tests = tests_referencing_tokens(root, ("install.sh",), rev_graph)
+            inst_tests = {t for t in select_py.tests_referencing_tokens(root, ("install.sh",), rev_graph, scan_dirs=("tests",))
+                          if t.startswith("tests/")}
             if not inst_tests:
                 return full_plan("no tests found for install.sh")
             add_affected(inst_tests, "installer:install.sh")
@@ -306,7 +289,8 @@ def plan_pr(root: Path, event: str, entries: list[dict[str, str]] | None) -> dic
         if _is_doc_path(rel):
             _, rev_graph = get_graph()
             tokens = (rel, Path(rel).name)
-            doc_tests = tests_referencing_tokens(root, tokens, rev_graph)
+            doc_tests = {t for t in select_py.tests_referencing_tokens(root, tokens, rev_graph, scan_dirs=("tests",))
+                         if t.startswith("tests/")}
             for core in CORE_DOC_TESTS:
                 if (root / core).is_file():
                     doc_tests.add(core)
@@ -326,7 +310,7 @@ def plan_pr(root: Path, event: str, entries: list[dict[str, str]] | None) -> dic
                 run_misc = True
             continue
 
-        if rel in RUST_PARITY_PY_PATHS:
+        if reaches_rust_parity(rel):
             run_rust_build = True
 
         if _match_any(rel, SUBPROCESS_OR_SHARED_PY_PATTERNS):
@@ -337,22 +321,30 @@ def plan_pr(root: Path, event: str, entries: list[dict[str, str]] | None) -> dic
 
         if rel.startswith("ref/") or rel.startswith("bench/suite/"):
             run_misc = True
-            known_py, _ = get_graph()
+            known_py, rev_graph = get_graph()
             if rel.endswith(".py") and rel in known_py:
-                mode, reached, why = select_py_for(rel)
+                mode, reached, why = select_py.select_tests_with_graph(
+                    root, [rel], known_py, rev_graph, include_token_refs=True
+                )
                 if mode == "affected":
                     py_tests = {t for t in reached if t.startswith("tests/")}
                     add_affected(py_tests, f"ref-or-bench:{rel}")
                 elif "syntax error" in why or "dynamic import" in why:
                     return full_plan(why)
+                else:
+                    add_pytest_full(f"ref-or-bench:{rel}")
             else:
-                reasons.append(f"ref-or-bench:{rel}")
+                # Non-.py fixtures under bench/suite/ or ref/ (e.g. bench/suite/kl/manifest.json,
+                # code-1024.ids) may be read by tests/ Python tests via constructed paths.
+                add_pytest_full(f"ref-or-bench-fixture:{rel}")
             continue
 
         if rel.endswith(".py"):
-            known_py, _ = get_graph()
+            known_py, rev_graph = get_graph()
             if rel in known_py:
-                mode, reached, why = select_py_for(rel)
+                mode, reached, why = select_py.select_tests_with_graph(
+                    root, [rel], known_py, rev_graph, include_token_refs=True
+                )
                 if mode != "affected":
                     if "syntax error" in why or "dynamic import" in why:
                         return full_plan(why)
@@ -362,7 +354,7 @@ def plan_pr(root: Path, event: str, entries: list[dict[str, str]] | None) -> dic
                     continue
                 py_tests = {t for t in reached if t.startswith("tests/")}
                 misc_tests = {t for t in reached if not t.startswith("tests/")}
-                if "tests/test_api_key_command.py" in py_tests:
+                if RUST_PARITY_TEST in py_tests:
                     run_rust_build = True
                 if py_tests:
                     add_affected(py_tests, f"py:{rel}")
@@ -385,6 +377,7 @@ def plan_pr(root: Path, event: str, entries: list[dict[str, str]] | None) -> dic
         return full_plan("affected pytest mode with empty test list")
 
     is_all = run_cpp and run_rust and run_rust_build and run_misc and pytest_mode == "full"
+    run_affected_cxx = (pytest_mode == "affected") and _needs_cxx_compiler(root, affected_tests)
     return {
         "mode": "full" if is_all else "scoped",
         "run_cpp": run_cpp,
@@ -392,6 +385,7 @@ def plan_pr(root: Path, event: str, entries: list[dict[str, str]] | None) -> dic
         "run_rust_build": run_rust_build,
         "run_pytest": pytest_mode,
         "run_misc": run_misc,
+        "run_affected_cxx": run_affected_cxx,
         "affected_tests": sorted(affected_tests) if pytest_mode == "affected" else [],
         "reason": "; ".join(reasons[:8]),
     }
@@ -405,6 +399,7 @@ def write_github_output(plan: dict, path: str) -> None:
         f"run_rust_build={'true' if plan['run_rust_build'] else 'false'}",
         f"run_pytest={plan['run_pytest']}",
         f"run_misc={'true' if plan['run_misc'] else 'false'}",
+        f"run_affected_cxx={'true' if plan['run_affected_cxx'] else 'false'}",
         f"affected_tests={json.dumps(plan['affected_tests'])}",
     ]
     with open(path, "a", encoding="utf-8") as fh:
@@ -434,7 +429,7 @@ def main(argv: list[str] | None = None) -> int:
     print(
         f"plan_pr: mode={plan['mode']} cpp={plan['run_cpp']} rust={plan['run_rust']} "
         f"rust_build={plan['run_rust_build']} pytest={plan['run_pytest']}({len(plan['affected_tests'])}) "
-        f"misc={plan['run_misc']} ({plan['reason']})",
+        f"misc={plan['run_misc']} affected_cxx={plan['run_affected_cxx']} ({plan['reason']})",
         file=sys.stderr,
     )
     if args.github_output:
