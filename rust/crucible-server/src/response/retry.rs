@@ -12,8 +12,9 @@ pub(super) fn allowed(service: &Service, request: &Request) -> bool {
         && !request.return_token_ids
         && request.top_logprobs == 0
         && service.structured()
-        // Inkling has no call grammar.
+        // Inkling and Muse-Glimmer have no call grammar.
         && !service.tokenizer.flag("inkling2")
+        && !service.tokenizer.flag("muse_glimmer")
 }
 
 impl CompletionResponse {
