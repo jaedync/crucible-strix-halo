@@ -990,6 +990,18 @@ fn actions() -> Vec<Action> {
             required: false,
         },
         Action {
+            option_strings: vec!["--tool-call-retry".into()],
+            dest: "tool_call_retry".into(),
+            kind: Kind::StoreTrue,
+            convert: None,
+            choices: None,
+            default: Arg::Bool(false),
+            default_is_str: false,
+            metavar: None,
+            help: Some("When a chat reply is only a malformed tool call, run its answer once more after the same reasoning, with a grammar that forces a tool call. The client gets the malformed text only when the retry fails too. A valid call costs nothing. The engine needs structured output. Off by default.".into()),
+            required: false,
+        },
+        Action {
             option_strings: vec!["--max-requests-per-client".into()],
             dest: "max_requests_per_client".into(),
             kind: Kind::Store,

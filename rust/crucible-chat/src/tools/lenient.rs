@@ -66,6 +66,8 @@ pub(super) struct Lenient {
     lines: Lines,
     /// The reason code of the malformed call that ended the calls.
     broken: Option<&'static str>,
+    /// The content length where the text of the failed calls starts.
+    broken_at: Option<usize>,
     /// pending starts with a call (or a spelled DSML block) that is still open.
     waiting: bool,
     spelled: Option<Hold>,
@@ -127,6 +129,11 @@ impl Lenient {
 
     pub(super) fn sites(&self) -> &[usize] {
         &self.sites
+    }
+
+    /// The part of the content before the failed call. All of it is prose when no call failed.
+    pub(super) fn before_failure<'t>(&self, content: &'t str) -> &'t str {
+        &content[..self.broken_at.unwrap_or(content.len())]
     }
 
     pub(super) fn only_calls(&self) -> bool {
@@ -391,6 +398,7 @@ impl ToolOutput {
     fn fail(&mut self, code: &'static str) {
         self.lenient.broken = Some(code);
         self.end_gap();
+        self.lenient.broken_at = Some(self.content.len());
         self.invalid = Some(code.to_string());
     }
 
@@ -421,6 +429,8 @@ impl ToolOutput {
                 self.prose(&text[at..ready]);
                 if end != End::Unknown && text[text.len() - held..].starts_with("<tool") {
                     self.fail("incomplete_call");
+                    // The content already ends with the cut tag.
+                    self.lenient.broken_at = Some(self.content.len() - held);
                 }
                 at = ready;
                 break;
@@ -827,6 +837,7 @@ impl ToolOutput {
             if let Some((at, raw)) = self.lenient.held.take() {
                 self.content.truncate(at);
                 self.content.push_str(&raw);
+                self.lenient.broken_at = Some(at);
             }
             self.lenient.calls.clear();
             self.lenient.sites.clear();

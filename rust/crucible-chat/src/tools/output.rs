@@ -424,6 +424,13 @@ impl ToolOutput {
         }
     }
 
+    /// Only white space comes before the call that failed.
+    pub fn failed_first(&self) -> bool {
+        // With a grammar, the text from the first call on stays out of the content.
+        let before = if self.is_lenient() { self.lenient.before_failure(&self.content) } else { &self.content };
+        pystr::strip(before).is_empty()
+    }
+
     /// Tool-call deltas that are ready to send now (stream mode).
     pub fn take_deltas(&mut self) -> Vec<Value> {
         std::mem::take(&mut self.deltas)

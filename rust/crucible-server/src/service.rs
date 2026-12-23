@@ -64,6 +64,8 @@ pub struct ServiceOptions {
     pub min_thinking_tokens: i64,
     pub client_request_id_header: String,
     pub end_of_turn_guard: bool,
+    /// Run a malformed call once more with a call grammar.
+    pub tool_call_retry: bool,
     pub model_name: String,
     /// Backwards-compatible stock model aliases accepted on incoming requests (e.g. `"crucible"`
     /// when `--model-id` was omitted and defaulted to the detected `model_name`). Not listed in
@@ -93,6 +95,7 @@ impl Default for ServiceOptions {
             min_thinking_tokens: 0,
             client_request_id_header: DEFAULT_CLIENT_REQUEST_ID_HEADER.into(),
             end_of_turn_guard: true,
+            tool_call_retry: false,
             model_name: String::new(),
             model_aliases: vec![],
             rope_reserve: None,
@@ -540,10 +543,11 @@ impl Service {
     }
 
     pub fn skips_thinking(&self, request: &Request) -> bool {
-        // GLM maps off to low effort and still opens a think block.
+        // GLM and NemoChonk map off to low effort and can still open a think block.
         if request.kind != "chat"
             || !request.enable_thinking
             || self.tokenizer.flag("glm5next")
+            || self.tokenizer.flag("nemochonk")
             || !self.tokenizer.has("think_close_ids")
         {
             return false;
@@ -585,13 +589,14 @@ impl Service {
 
     /// Service.think_cap: where the server closes the think block, or None.
     pub fn think_cap(&self, request: &Request) -> Option<ThinkCap> {
-        let glm = self.tokenizer.flag("glm5next");
-        if !crate::response::opens_thinking(request, glm) || !self.tokenizer.has("think_close_ids") {
+        // These families can think at each effort, also with thinking off.
+        let always = self.tokenizer.flag("glm5next") || self.tokenizer.flag("nemochonk");
+        if !crate::response::opens_thinking(request, always) || !self.tokenizer.has("think_close_ids") {
             return None;
         }
-        // A positive GLM reserve must fit the close token and at least one answer token.
+        // A positive reserve of these families must fit the close token and at least one answer token.
         let room = match self.opt.thinking_answer_room {
-            Some(1) if glm => Some(2),
+            Some(1) if always => Some(2),
             room => room,
         };
         thinking::think_cap(request.max_tokens, self.budget(request), room)

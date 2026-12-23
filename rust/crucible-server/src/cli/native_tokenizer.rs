@@ -723,13 +723,21 @@ impl HeadTokenizer for NativeTokenizer {
     }
 }
 
+/// The v15 history has the end marker directly after the reasoning and the answer directly after the marker.
+/// The encoder gives ordinary IDs only, so the sentence cannot hold a control.
+fn nemochonk_close_ids(encode: impl Fn(&str) -> crucible_chat::Result<Vec<u32>>) -> crucible_chat::Result<Vec<i64>> {
+    crucible_chat::thinking::close_ids(encode, "[/THINK]", Some(nemochonk::END_THINK), "", "").map(to_i64)
+}
+
 impl Tokenizer for NativeTokenizer {
     fn has(&self, name: &str) -> bool {
         if self.flag("nemochonk") {
-            // v15 generates its own channel markers.
+            // v15 generates its own channel markers. The raw output IDs are its history, so there is no
+            // closed_think_ids.
             return matches!(
                 name,
                 "render_prompt"
+                    | "think_close_ids"
                     | "encode_images"
                     | "cache_prefix_tokens"
                     | "shared_prefix_tokens"
@@ -900,7 +908,7 @@ impl Tokenizer for NativeTokenizer {
                 .ok_or_else(|| Fail::unexpected("ValueError", "The tokenizer has no </think> token."));
         }
         let res = self.think_close.get_or_init(|| match &self.kind {
-            Kind::NemoChonk { .. } => Ok(vec![nemochonk::END_THINK.into()]),
+            Kind::NemoChonk { tokenizer } => nemochonk_close_ids(|s| tokenizer.encode(s)).map_err(|e| e.to_string()),
             Kind::Qwen4 { segment, .. } => crucible_chat::thinking::close_ids(
                 |s| segment.tokenize_segment(s, false),
                 THINK_END_TAG,
@@ -1300,6 +1308,15 @@ mod tests {
         buf.push(0xaa);
         assert_eq!(drain_utf8(&mut buf), "\u{96ea}");
         assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn the_nemochonk_close_is_the_sentence_and_one_control_id() {
+        let ids = nemochonk_close_ids(|s| Ok(s.bytes().map(|b| nemochonk::SPECIALS + u32::from(b)).collect())).unwrap();
+        let (end, text) = ids.split_last().unwrap();
+        assert_eq!(*end, i64::from(nemochonk::END_THINK));
+        let text: String = text.iter().map(|id| char::from((id - i64::from(nemochonk::SPECIALS)) as u8)).collect();
+        assert_eq!(text, format!("\n\n{}", crucible_chat::thinking::QWEN_BUDGET_SENTENCE));
     }
 
     #[test]
