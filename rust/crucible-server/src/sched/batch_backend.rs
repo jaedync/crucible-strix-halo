@@ -44,6 +44,8 @@ pub struct BatchOptions {
     pub output_timeout: f64,
     pub prefill: Option<i64>,
     pub conversation_cache_mib: i64,
+    /// True when the engine's paged KV pool supports session replay and prefix caching at
+    /// `conversation_cache_mib == 0` (paged QSA, GLM-5.3, DeepSeek-V4.1; false for NemoChonk).
     pub paged_kv_pool: bool,
     pub short_streams: i64,
     pub short_ctx: i64,
@@ -209,11 +211,18 @@ pub fn plan(o: &BatchOptions) -> SchedResult<Plan> {
     if let Some(p) = o.prefill {
         add(&["--prefill", &p.to_string()]);
     }
+    let family = crate::cli::family::detect_family(Path::new(&o.checkpoint));
     let has_loop_adapter = match &o.environ {
         Some(env) => env.contains_key("CRUCIBLE_LOOP_ADAPTER"),
         None => std::env::var_os("CRUCIBLE_LOOP_ADAPTER").is_some(),
     };
-    if o.conversation_cache_mib != 0 || o.short_streams != 0 || has_loop_adapter {
+    // MuseGlimmerHostServe defaults cache_mib to 2048 when omitted (unlike other backends that default
+    // to 0), so forward explicit 0 to enforce UMA fit without breaking Hy4 (which rejects the flag).
+    if o.conversation_cache_mib != 0
+        || o.short_streams != 0
+        || has_loop_adapter
+        || family == crate::cli::family::FamilyId::MuseGlimmer
+    {
         add(&["--conversation-cache-mib", &o.conversation_cache_mib.to_string()]);
     }
     if o.short_streams != 0 {
@@ -252,7 +261,7 @@ pub fn plan(o: &BatchOptions) -> SchedResult<Plan> {
         return Err(SchedError::value(format!("The MTP window is 0..{}.", crate::api::MAX_MTP_WINDOW)));
     }
     // An explicit 4096 is a bounded override on Qwen4, not the engine default.
-    if !crate::cli::formats::is_hy4(Path::new(&o.checkpoint)) {
+    if family != crate::cli::family::FamilyId::Hy4 {
         add(&["--mtp-window", &o.mtp_window.to_string()]);
     }
     if let Some(dir) = &o.state_dir {
@@ -1236,5 +1245,51 @@ mod tests {
             let mut config = EngineConfig { context: ctx, stop_ids: vec![200001], ..EngineConfig::default() };
             assert!(check.validate(&mut config, &ready_json(ctx, bad)).is_err(), "ctx={ctx} bad={bad} must fail");
         }
+    }
+
+    #[test]
+    fn muse_glimmer_plan_forwards_zero_conversation_cache_mib_and_hy4_omits_it() {
+        let root = std::env::temp_dir().join(format!("crucible-bb-mg-cache0-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mg = root.join("muse_glimmer");
+        let hy4 = root.join("hy4");
+        std::fs::create_dir_all(&mg).unwrap();
+        std::fs::create_dir_all(&hy4).unwrap();
+        std::fs::write(
+            mg.join("config.json"),
+            r#"{"model_type":"muse_glimmer","text_config":{"model_type":"muse_glimmer_text"}}"#,
+        )
+        .unwrap();
+        std::fs::write(hy4.join("config.json"), r#"{"model_type":"hy_v4_flash"}"#).unwrap();
+
+        let mg_plan = plan(&BatchOptions {
+            checkpoint: mg.to_string_lossy().into_owned(),
+            streams: 1,
+            context: 32768,
+            conversation_cache_mib: 0,
+            ..BatchOptions::default()
+        })
+        .expect("Muse-Glimmer plan with cache=0 must succeed");
+        assert!(
+            mg_plan.engine_options.windows(2).any(|w| w == ["--conversation-cache-mib", "0"]),
+            "Muse-Glimmer must forward --conversation-cache-mib 0: {:?}",
+            mg_plan.engine_options
+        );
+
+        let hy4_plan = plan(&BatchOptions {
+            checkpoint: hy4.to_string_lossy().into_owned(),
+            streams: 1,
+            context: 32768,
+            conversation_cache_mib: 0,
+            ..BatchOptions::default()
+        })
+        .expect("Hy4 plan with cache=0 must succeed");
+        assert!(
+            !hy4_plan.engine_options.iter().any(|a| a == "--conversation-cache-mib"),
+            "Hy4 must not receive --conversation-cache-mib: {:?}",
+            hy4_plan.engine_options
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

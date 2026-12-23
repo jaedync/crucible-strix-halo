@@ -8,6 +8,7 @@ pub mod api_key_file;
 pub mod argparse;
 pub mod catalog;
 pub mod defaults;
+pub mod family;
 pub mod formats;
 mod glm5next_fit;
 pub mod hf_hub;

@@ -433,31 +433,23 @@ pub struct LocalCheckpoint {
 
 /// Detect the Crucible model family from the local model metadata.
 pub fn detect_checkpoint_family(dir: &Path) -> Option<&'static str> {
-    if super::nemochonk::is_nano(dir) {
-        return Some("nemochonk");
+    match super::family::detect_family(dir) {
+        super::family::FamilyId::Unknown => None,
+        fam => Some(fam.caps().plugin_name),
     }
-    if formats::is_deepseekv41(dir) {
-        return Some("deepseekv41");
+}
+
+fn resolve_catalog_family(dir: &Path, family: &str) -> super::family::FamilyId {
+    use super::family::{detect_family, FamilyId, FAMILY_CAPABILITIES};
+    let detected = detect_family(dir);
+    if detected != FamilyId::Unknown && detected.caps().plugin_name == family {
+        return detected;
     }
-    if formats::is_glm5next(dir) {
-        return Some("glm5next");
-    }
-    if formats::is_inkling2(dir) {
-        return Some("inkling2");
-    }
-    if formats::is_muse_glimmer(dir) {
-        return Some("muse_glimmer");
-    }
-    if formats::is_hy4(dir) {
-        return Some("hy4");
-    }
-    if formats::is_qwen4(dir) {
-        return Some("qwen4");
-    }
-    if formats::is_flashnext(dir) {
-        return Some("flashnext");
-    }
-    None
+    FAMILY_CAPABILITIES
+        .iter()
+        .find(|c| c.id != FamilyId::Unknown && c.plugin_name == family)
+        .map(|c| c.id)
+        .unwrap_or(FamilyId::Unknown)
 }
 
 fn has_mtp_assets(dir: &Path, family: &str) -> bool {
@@ -487,12 +479,16 @@ fn has_mtp_assets(dir: &Path, family: &str) -> bool {
 }
 
 /// Positively verify that a local checkpoint has runnable vision assets for its family.
-fn has_vision_assets(dir: &Path, family: &str) -> bool {
-    match family {
-        "inkling2" | "hy4" => false,
-        "nemochonk" => super::nemochonk::is_nano(dir),
-        "deepseekv41" => formats::deepseekv41_config(dir).is_ok_and(|c| c.has_vision),
-        "qwen4" | "flashnext" | "glm5next" => {
+fn has_vision_assets(dir: &Path, fam: super::family::FamilyId) -> bool {
+    use super::family::{FamilyId, VisionTemplate};
+    if fam == FamilyId::Unknown {
+        return false;
+    }
+    match fam.caps().vision_template {
+        VisionTemplate::None | VisionTemplate::Hy4 => false,
+        VisionTemplate::NemoChonk => super::nemochonk::is_nano(dir),
+        VisionTemplate::DeepseekV41 => formats::deepseekv41_config(dir).is_ok_and(|c| c.has_vision),
+        VisionTemplate::Qwen | VisionTemplate::FlashNext | VisionTemplate::Glm5Next => {
             if formats::tower_fault(dir).is_some() {
                 return false;
             }
@@ -517,24 +513,25 @@ fn has_vision_assets(dir: &Path, family: &str) -> bool {
             }
             false
         }
-        _ => false,
     }
 }
 
 /// Inspect built-in and sidecar modifiers available for a local checkpoint.
 pub fn detect_modifiers(dir: &Path, family: &str) -> Vec<String> {
+    use super::family::FamilyId;
+    let fam = resolve_catalog_family(dir, family);
     let mut mods = Vec::new();
-    if (family == "qwen4" && formats::is_qwen4_moe(dir)) || family == "flashnext" || family == "nemochonk" {
+    if fam.caps().has_ple_table || fam == FamilyId::NemoChonk {
         mods.push("-prime".into());
     }
     if has_mtp_assets(dir, family) {
         mods.push("MTP".into());
     }
-    if has_vision_assets(dir, family) {
+    if has_vision_assets(dir, fam) {
         mods.push("--vision".into());
     }
     if dir.join("ngram_embedding.safetensors").is_file()
-        || (family == "deepseekv41" && dir.join("external_engram.json").is_file())
+        || (fam == FamilyId::DeepseekV41 && dir.join("external_engram.json").is_file())
         || fs::read_dir(dir).ok().is_some_and(|rd| {
             rd.flatten().any(|e| {
                 e.file_name()
@@ -543,7 +540,7 @@ pub fn detect_modifiers(dir: &Path, family: &str) -> Vec<String> {
             })
         })
     {
-        mods.push(if family == "deepseekv41" { "NVMe Engram" } else { "PLE-host" }.into());
+        mods.push(if fam == FamilyId::DeepseekV41 { "NVMe Engram" } else { "PLE-host" }.into());
     }
     if dir.join("adapter_model.safetensors").is_file() {
         mods.push("--lora".into());
