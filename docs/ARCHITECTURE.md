@@ -218,6 +218,8 @@ this. A request with `cache_control: "bypass"` always runs a cold prefill.
 
 An append to a held slot (`batch-v1`, see [the server guide](SERVER.md#held-requests-and-append)) also continues from the
 rows that the decode path wrote. It gives the bits that a slot resume at the same token gives.
+After a thought with an expert route (`think_moe_top_k`), the held rows keep that route and the answer runs with the native one.
+Flash-Next and Qwen4 then keep the later pages of the slot private, because the KV pool files them under the thought's tenant.
 With `CRUCIBLE_EXACT=1`, Flash-Next and Qwen4 do not report `append`, so the server starts a new job there and keeps the
 bits of a cold prefill. Mistral 5 Nano reports it in both modes, because its exact decode rows have the bits of its prefill.
 
