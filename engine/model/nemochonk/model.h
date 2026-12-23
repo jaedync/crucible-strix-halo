@@ -285,6 +285,8 @@ class Model {
   virtual void CopyOverflowToPage(int /*slot*/, int32_t /*dst_page*/, int /*count*/, bool /*include_draft*/) {}
   virtual void ExtractGdpCheckpoint(int /*slot*/, uint8_t* /*dst_host*/) {}
   virtual void RestoreGdpCheckpoint(int /*slot*/, const uint8_t* /*src_host*/) {}
+  // Copies the committed recurrent state between slots on the device. False: use the two host transfers above.
+  virtual bool CopyGdpState(int /*dst_slot*/, int /*src_slot*/) { return false; }
   virtual void ExtractKvPage(int32_t /*page_id*/, uint8_t* /*dst_host*/) {}
   virtual void RestoreKvPage(int32_t /*page_id*/, const uint8_t* /*src_host*/) {}
   virtual void TransferPartialTail(int /*slot*/, int /*page_idx*/, int /*rem_tokens*/, uint8_t* /*host*/,

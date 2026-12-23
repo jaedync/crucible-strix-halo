@@ -4104,11 +4104,663 @@ static void CheckAppend() {
   std::puts("NemoChonk held-slot append test passed");
 }
 
+// Every row records who wrote it, for the target and for the draft, and each slot records its logits. A fork that
+// shares a page that a sibling still writes, or that copies too few rows, fails in CheckKv or CheckDraft.
+struct ForkModel : ProvenanceModel {
+  std::vector<std::array<int, 64>> draft_kv;
+  std::array<std::map<int, int>, kMaxSlots> draft_overflow;
+  std::array<std::vector<std::array<float, 40>>, kMaxSlots> seen;
+  int target_rows = 0, relocated = 0, state_copies = 0;
+  bool native_copy = true, fail_copy = false;
+  std::array<bool, kMaxSlots> check_draft{};  // the slots whose request needs draft rows
+
+  void Resize(uint32_t pages) {
+    kv.resize(pages);
+    draft_kv.resize(pages);
+  }
+  uint32_t ConfigureKvPool(uint32_t pages, int n, bool live) override {
+    Resize(pages);
+    return ProvenanceModel::ConfigureKvPool(pages, n, live);
+  }
+  uint32_t ConfigureDynamicKvPool(uint32_t pps, uint32_t init, uint32_t most, int n, bool live) override {
+    Resize(pps * most);
+    return ProvenanceModel::ConfigureDynamicKvPool(pps, init, most, n, live);
+  }
+  bool CopyGdpState(int dst, int src) override {
+    if (fail_copy) throw Failure(CRUCIBLE_E_DEVICE, "copy failed");
+    if (!native_copy) return false;
+    ++state_copies;
+    banks[dst].state = banks[src].state;
+    banks[dst].end = banks[src].end;
+    return true;
+  }
+  void CopyPageRows(int32_t dst, int a, int32_t src, int b, int count, bool draft) override {
+    ProvenanceModel::CopyPageRows(dst, a, src, b, count, draft);
+    if (draft) std::copy_n(draft_kv[src].begin(), count, draft_kv[dst].begin());
+    relocated += count == 64;
+  }
+  void CopyOverflowToPage(int slot, int32_t dst, int count, bool draft) override {
+    ProvenanceModel::CopyOverflowToPage(slot, dst, count, draft);
+    if (draft) for (const auto& [row, node] : draft_overflow[slot]) draft_kv[dst][row] = node;
+    draft_overflow[slot].clear();
+  }
+  void TransferPartialTail(int slot, int page, int count, uint8_t* host, bool restore, bool draft) override {
+    ProvenanceModel::TransferPartialTail(slot, page, count, host, restore, draft);
+    if (!draft) return;
+    int* rows = draft_kv[bound[slot].at(page)].data();
+    host += count * sizeof(int);
+    if (restore) std::memcpy(rows, host, count * sizeof(int));
+    else std::memcpy(host, rows, count * sizeof(int));
+  }
+  void Readout() override {
+    auto& b = banks[selected];
+    auto scores = Scores(int(b.state), b.end);
+    // Close runners-up, so that each seed gives its own text.
+    const int top = int(std::max_element(scores.begin(), scores.end()) - scores.begin());
+    if (top >= 10 && top < 30) {
+      scores[10 + (top - 9) % 20] = 65535.5f;
+      scores[10 + (top - 8) % 20] = 65535.f;
+    }
+    logits.push_back(scores);
+    seen[selected].push_back(scores);
+    b.greedy[0] = top;
+  }
+  void CheckDraft() const {
+    int node = int(banks[selected].state);
+    for (int i = banks[selected].end; i-- > 1;) {
+      assert(draft_kv[bound[selected].at(i / 64)][i % 64] == node);
+      node = rows[node].parent;
+    }
+  }
+  void Target(std::span<const int> ids, int pos, int count) override {
+    if (check_draft[selected]) CheckDraft();
+    target_rows += int(ids.size());
+    ProvenanceModel::Target(ids, pos, count);
+  }
+  void Commit(std::span<const int> ids, int pos, bool mtp) override {
+    if (!mtp) return;
+    int node = int(banks[selected].state);
+    for (int i = pos + int(ids.size()); i-- > std::max(pos, 1); node = rows[node].parent) {
+      const size_t page = i / 64;
+      if (page < bound[selected].size()) draft_kv[bound[selected][page]][i % 64] = node;
+      else draft_overflow[selected][i % 64] = node;
+    }
+  }
+};
+
+struct ForkSetup {
+  bool draft = false, resume = false;
+  int cache_mib = 0, slots = 4;
+  NemoPagedOptions paged{};
+};
+
+// Runs requests in one session and compares each of them with a run on its own.
+struct ForkRig {
+  struct Stream {
+    OpenRequest request;
+    int slot = -1, cached = -1;
+    std::vector<int> tokens;
+    std::vector<std::array<float, 40>> logits;
+    bool done = false, paused = false, closed = false;
+  };
+  ForkSetup setup;
+  ForkModel model;
+  NemoSession session;
+  std::map<uint64_t, Stream> streams;
+
+  explicit ForkRig(ForkSetup s)
+      : setup(s), session(model, 1024, s.draft, s.cache_mib, s.resume, s.slots, {}, s.paged) {}
+  int Open(uint64_t id, const OpenRequest& r, uint64_t donor = 0) {
+    const size_t sequences = session.PagePool()->ActiveSequenceCount();
+    const auto events = donor ? session.OpenFork(id, r, donor) : session.Open(id, r);
+    assert(events.size() == 1 && events[0].kind == CRUCIBLE_EVENT_OPENED && events[0].request_id == id);
+    assert(events[0].prompt_tokens == r.ids.size() && events[0].completion_tokens == 0);
+    const int cached = int(events[0].cached_tokens);
+    model.CheckOpened(r, cached);
+    model.seen[model.selected].clear();
+    model.check_draft[model.selected] = setup.draft && (setup.resume || setup.cache_mib) && r.cache_control != "bypass";
+    streams[id] = {.request = r, .slot = model.selected, .cached = cached};
+    session.PagePool()->CheckInvariants();
+    assert(session.PagePool()->ActiveSequenceCount() == sequences + 1);
+    return cached;
+  }
+  void Take(const Events& events) {
+    for (const auto& e : events) {
+      auto& s = streams.at(e.request_id);
+      assert(!s.done && !s.paused);
+      if (e.kind == CRUCIBLE_EVENT_TOKEN) s.tokens.push_back(e.token);
+      s.done = e.kind == CRUCIBLE_EVENT_DONE;
+      s.paused = e.kind == kEventPaused;
+      s.logits = model.seen[s.slot];
+    }
+    session.PagePool()->CheckInvariants();
+  }
+  void Prefill(uint64_t id) {
+    while (streams.at(id).tokens.empty() && !streams.at(id).done) Take(session.Prefill(id, {}, 0, {}));
+  }
+  std::vector<uint64_t> Active() const {
+    std::vector<uint64_t> ids;
+    for (const auto& [id, s] : streams) if (!s.done && !s.paused && !s.tokens.empty()) ids.push_back(id);
+    return ids;
+  }
+  void Step(int passes = 1) {
+    for (; passes-- > 0 && !Active().empty();) Take(session.Step(Active()));
+  }
+  void Close(uint64_t id) {
+    session.Close(id);
+    streams.at(id).done = streams.at(id).closed = true;
+    session.PagePool()->CheckInvariants();
+  }
+  void Finish() { while (!Active().empty()) Step(); }
+  // Each stream gives a prefix of its own cold run: all of it, unless the test closed or paused it.
+  void Check() const {
+    for (const auto& [id, s] : streams) {
+      ForkSetup alone{.draft = setup.draft, .slots = 2};
+      ForkRig cold(alone);
+      cold.model.close_at = model.close_at;
+      auto r = s.request;
+      r.cache_control = "auto";
+      assert(cold.Open(1, r) == 0);
+      cold.Prefill(1);
+      cold.Finish();
+      const auto& want = cold.streams.at(1);
+      const auto starts = [](const auto& all, const auto& part) {
+        return part.size() <= all.size() && std::equal(part.begin(), part.end(), all.begin());
+      };
+      assert(!s.tokens.empty() && starts(want.tokens, s.tokens));
+      if (s.done && !s.closed) assert(s.tokens == want.tokens);
+      assert(s.logits.size() >= s.tokens.size() && starts(want.logits, s.logits));
+    }
+  }
+};
+
+static OpenRequest ForkPrompt(int n, int max_tokens, uint64_t seed) {
+  auto r = RoutedPrompt(n, kTop);
+  r.phases = {};
+  r.max_tokens = max_tokens;
+  r.temperature = 1;
+  r.seed = seed;
+  return r;
+}
+
+static OpenRequest Sibling(OpenRequest r, uint64_t child) {
+  r.seed += child;
+  return r;
+}
+
+// One prompt, one to three children, on page edges and inside a page, for a stock and an ablated tenant.
+static void CheckForkParity() {
+  std::mt19937 rng(17);
+  for (const int prompt : {1, 40, 63, 64, 65, 100, 128, 300}) {
+    for (const int children : {1, 2, 3}) {
+      for (const int mode : {0, 1, 2, 3}) {
+        ForkRig rig({.draft = mode % 2 == 1, .resume = mode >= 1, .cache_mib = mode == 3 ? 128 : 0});
+        rig.model.native_copy = mode != 2;
+        auto r = ForkPrompt(prompt, 90, 1000 * prompt);
+        r.ablate = children == 2;
+        if (r.ablate) r.tenant[3] = 7;
+        assert(rig.Open(1, r) == 0);
+        rig.Prefill(1);
+        const auto& pool = *rig.session.PagePool();
+        const int rows = rig.model.target_rows;
+        for (int c = 1; c <= children; ++c) {
+          const uint32_t before = pool.Counts().active_unique_pages;
+          assert(rig.Open(1 + c, Sibling(r, c), 1) == prompt);
+          assert(pool.Counts().active_unique_pages == before + (prompt % 64 ? 1 : 0));
+        }
+        assert(rig.model.state_copies == (rig.model.native_copy ? children : 0));
+        // The donor and the first children can decode before the last child emits its first token.
+        for (int c = 1; c <= children; ++c) {
+          const int ran = rig.model.target_rows;
+          rig.Prefill(1 + c);
+          assert(rig.model.target_rows == ran);
+          rig.Step(int(rng() % 4));
+        }
+        assert(rows == prompt);
+        rig.Finish();
+        rig.Check();
+        for (int c = 1; c <= children; ++c) assert(rig.streams.at(1 + c).tokens != rig.streams.at(1).tokens);
+        assert(pool.ActiveSequenceCount() == 0 && !rig.session.Poisoned());
+      }
+    }
+  }
+  std::puts("NemoChonk fork parity test passed");
+}
+
+static void CheckForkLifetimes() {
+  for (const int prompt : {128, 150}) {
+    for (const bool resume : {false, true}) {
+      for (const int close_after : {0, 1, 70}) {
+        // The donor leaves first. Its pages and its slot serve another request while the children decode.
+        ForkRig rig({.draft = resume, .resume = resume, .cache_mib = resume ? 128 : 0});
+        const auto r = ForkPrompt(prompt, 100, 5);
+        rig.Open(1, r);
+        rig.Prefill(1);
+        for (uint64_t c : {2, 3}) assert(rig.Open(c, Sibling(r, c), 1) == prompt);
+        if (!close_after) rig.Close(1);
+        for (uint64_t c : {2, 3}) rig.Prefill(c);
+        rig.Step(close_after);
+        if (close_after) rig.Close(1);
+        auto other = ForkPrompt(200, 60, 9);
+        other.ids[0] = 9;
+        rig.Open(4, other);
+        rig.Prefill(4);
+        rig.Step(5);
+        rig.Close(3);
+        rig.Finish();
+        rig.Check();
+        assert(rig.session.PagePool()->ActiveSequenceCount() == 0);
+      }
+    }
+  }
+  {
+    // A child that ends on its first token, and a donor that ends before the fork.
+    ForkRig rig({});
+    auto r = ForkPrompt(70, 1, 5);
+    rig.Open(1, r);
+    rig.Prefill(1);
+    assert(rig.streams.at(1).done && rig.Open(2, r, 1) == 0);
+    rig.Close(2);
+    r.max_tokens = 20;
+    rig.Open(3, r);
+    rig.Prefill(3);
+    auto once = Sibling(r, 1);
+    once.max_tokens = 1;
+    assert(rig.Open(4, once, 3) == 70);
+    rig.Prefill(4);
+    assert(rig.streams.at(4).done);
+    rig.Finish();
+    rig.streams.erase(2);
+    rig.Check();
+  }
+  std::puts("NemoChonk fork lifetime test passed");
+}
+
+static void CheckForkPool() {
+  for (const bool resume : {false, true}) {
+    // LIFO: a full pool pauses the newest child, then the older child, then the donor. The oldest request survives.
+    ForkSetup setup{.draft = resume, .resume = resume};
+    setup.paged.kv_pool_pages = 8;
+    ForkRig rig(setup);
+    auto old = ForkPrompt(100, 400, 3);
+    old.ids[0] = 9;
+    rig.Open(1, old);
+    rig.Prefill(1);
+    const auto r = ForkPrompt(100, 300, 4);
+    rig.Open(2, r);
+    rig.Prefill(2);
+    for (uint64_t c : {3, 4}) assert(rig.Open(c, Sibling(r, c), 2) == 100);
+    for (uint64_t c : {3, 4}) rig.Prefill(c);
+    std::vector<uint64_t> paused;
+    while (!rig.Active().empty()) {
+      rig.Step();
+      for (uint64_t c : {4, 3, 2})
+        if (rig.streams.at(c).paused && std::find(paused.begin(), paused.end(), c) == paused.end()) paused.push_back(c);
+    }
+    assert((paused == std::vector<uint64_t>{4, 3, 2}) && rig.streams.at(1).done);
+    rig.Check();
+    // A paused child resumes as an ordinary request with its tokens so far.
+    auto again = rig.streams.at(4).request;
+    const auto part = rig.streams.at(4).tokens;
+    again.ids.insert(again.ids.end(), part.begin(), part.end());
+    again.max_tokens -= int(part.size());
+    rig.streams.clear();
+    rig.Open(5, again);
+    rig.Prefill(5);
+    rig.Finish();
+    rig.Check();
+  }
+  {
+    // Contraction moves shared pages while two children decode on them.
+    ForkSetup setup{.draft = true, .resume = true, .slots = 5};
+    setup.paged.kv_pages_per_segment = 8;
+    setup.paged.kv_min_segments = 1;
+    setup.paged.kv_max_segments = 6;
+    setup.paged.reserve_bytes = 1ULL << 30;
+    ForkRig rig(setup);
+    rig.session.SetHostPressureOverrideForTest(HostPressureSample{64ULL << 30, 0.0, true});
+    auto big = ForkPrompt(900, 40, 3);
+    big.ids[0] = 9;
+    big.cache_control = "bypass";
+    rig.Open(1, big);
+    rig.Prefill(1);
+    const auto r = ForkPrompt(150, 60, 4);
+    rig.Open(2, r);
+    rig.Prefill(2);
+    for (uint64_t c : {3, 4}) assert(rig.Open(c, Sibling(r, c), 2) == 150);
+    for (uint64_t c : {3, 4}) rig.Prefill(c);
+    rig.Step(3);
+    rig.Close(1);
+    rig.Close(2);
+    const auto& pool = *rig.session.PagePool();
+    const uint32_t before = pool.AllocatedSegments();
+    const int moved = rig.model.relocated;
+    while (pool.CanShrinkTailSegment() && rig.session.ShrinkTailSegmentNow(false)) rig.Step();
+    assert(pool.AllocatedSegments() < before && rig.model.relocated > moved);
+    rig.Finish();
+    rig.Check();
+  }
+  {
+    // Without a page for its own tail, the child is an ordinary open, and that open finds the pool full.
+    ForkSetup setup;
+    setup.paged.kv_pool_pages = 2;
+    ForkRig rig(setup);
+    const auto r = ForkPrompt(100, 20, 4);
+    rig.Open(1, r);
+    rig.Prefill(1);
+    try { rig.session.OpenFork(2, Sibling(r, 1), 1); assert(false); }
+    catch (const Failure& e) { assert(std::string_view(e.what()).starts_with("kv_pool_busy")); }
+    const auto& pool = *rig.session.PagePool();
+    pool.CheckInvariants();
+    assert(pool.ActiveSequenceCount() == 1 && !rig.session.Poisoned());
+    rig.Finish();
+    rig.Check();
+  }
+  {
+    // On a page edge the fork needs no page.
+    ForkSetup setup;
+    setup.paged.kv_pool_pages = 2;
+    ForkRig rig(setup);
+    const auto r = ForkPrompt(128, 1, 4);
+    auto donor = r;
+    donor.max_tokens = 2;
+    rig.Open(1, donor);
+    rig.Prefill(1);
+    assert(rig.Open(2, Sibling(r, 1), 1) == 128);
+    rig.Prefill(2);
+    rig.Check();
+  }
+  std::puts("NemoChonk fork under pool pressure test passed");
+}
+
+// Without a cache, every fallback opens cold, so cached_tokens tells which path ran.
+static void CheckForkFallback() {
+  const auto base = ForkPrompt(100, 20, 4);
+  const auto expect = [&](bool fork, const OpenRequest& donor, const OpenRequest& child, auto before, bool draft = false) {
+    ForkRig rig({.draft = draft});
+    rig.Open(1, donor);
+    rig.Prefill(1);
+    before(rig);
+    assert(rig.Open(2, child, 1) == (fork ? int(donor.ids.size()) : 0));
+    rig.Prefill(2);
+    if (child.spec) return;  // This model checks rows, not proposals.
+    rig.Finish();
+    rig.Check();
+  };
+  const auto none = [](ForkRig&) {};
+  const auto changed = [&](auto change, bool draft = false) {
+    auto child = base;
+    change(child);
+    expect(false, base, child, none, draft);
+  };
+  expect(true, base, base, none);
+  changed([](auto& r) { r.ids[50] ^= 1; });
+  changed([](auto& r) { r.ids.pop_back(); });
+  changed([](auto& r) { r.ids.push_back(5); });
+  changed([](auto& r) { r.tenant[0] ^= 1; });
+  changed([](auto& r) { r.ablate = true; });
+  changed([](auto& r) { r.cache_control = "refresh"; });
+  changed([](auto& r) { r.cache_control = "bypass"; });
+  changed([](auto& r) { r.phases = RoutedPrompt(1, 14).phases; });
+  {
+    // The draft rows of a donor without speculation do not exist, and its full blocks stay private.
+    expect(false, base, base, none, true);
+    auto donor = base;
+    donor.ids.resize(50);
+    expect(true, donor, donor, none, true);
+    auto child = donor;
+    child.spec = 2;
+    expect(false, donor, child, none, true);
+  }
+  expect(false, base, base, [](ForkRig& rig) { rig.Step(); });  // The donor decoded.
+  expect(false, base, base, [](ForkRig& rig) { rig.Close(1); });
+  // Sampling, limits and stops belong to the child.
+  auto child = base;
+  child.temperature = 0;
+  child.presence_penalty = 1.5;
+  child.max_tokens = 50;
+  child.stop_ids = {11};
+  expect(true, base, child, none);
+  // Full blocks of these requests are private, so the pool shares nothing. A shorter prompt has only a tail.
+  for (const char* policy : {"bypass", "refresh"}) {
+    auto r = base;
+    r.cache_control = policy;
+    expect(false, r, r, none);
+    r.ids.resize(50);
+    expect(true, r, r, none);
+  }
+  auto held = base;
+  held.pause_at = 1;
+  {
+    ForkRig rig({});
+    rig.Open(1, held);
+    Events first = rig.session.Prefill(1, {}, 0, {});
+    assert(first.back().kind == kEventHeld);
+    auto next = base;
+    next.pause_at = 0;
+    assert(rig.Open(2, next, 1) == 0);
+    rig.Close(2);
+    // An append ran decode rows as prefill rows, so the slot is no copy of a cold prompt.
+    next.ids.push_back(first.front().token);
+    next.ids.push_back(5);
+    rig.session.AppendTokens(1, next);
+    rig.session.Prefill(1, {}, 0, {});
+    assert(rig.Open(3, next, 1) == 0);
+    rig.Close(3);
+    // The donor has not run its prompt.
+    rig.Open(4, base);
+    assert(rig.Open(5, base, 4) == 0);
+    for (uint64_t bad : {0, 6, 99}) {
+      rig.Close(5);
+      rig.session.OpenFork(6, base, bad);
+      rig.session.Close(6);
+      rig.Open(5, base);
+    }
+    Refused([&] { rig.session.OpenFork(5, base, 1); });
+    Refused([&] { auto r = base; r.max_tokens = 5000; rig.session.OpenFork(6, r, 1); });
+  }
+  {
+    // No free slot, and a request that waits in the FIFO queue: the ordinary refusals.
+    ForkSetup setup{.slots = 2};
+    setup.paged.kv_pool_pages = 4;
+    ForkRig rig(setup);
+    rig.Open(1, base);
+    rig.Prefill(1);
+    auto big = base;
+    big.ids.assign(250, 9);
+    assert(rig.session.SubmitFifo(77, big).status != crucible::AdmitStatus::Admitted);
+    Refused([&] { rig.session.OpenFork(2, base, 1); });
+    rig.session.AdmissionController()->CancelSequence(77, {});
+    assert(rig.Open(2, base, 1) == 100);
+    Refused([&] { rig.session.OpenFork(3, base, 1); });
+    rig.session.PagePool()->CheckInvariants();
+  }
+  {
+    // A flat slot has no pages to share.
+    RoutedModel flat;
+    flat.paged = false;
+    NemoSession session(flat, 1024, false, 0, false, 2);
+    assert(!session.SupportsFork());
+    session.Open(1, base);
+    session.PrefillBatch({1});
+    assert(session.OpenFork(2, base, 1).front().cached_tokens == 0);
+  }
+  std::puts("NemoChonk fork fallback test passed");
+}
+
+static void CheckForkFailures() {
+  ForkRig rig({});
+  const auto r = ForkPrompt(100, 20, 4);
+  rig.Open(1, r);
+  rig.Prefill(1);
+  auto constrained = r;
+  constrained.constraint = crucible::ConstraintSpec{"json_schema", "{}", false};
+  Refused([&] { rig.session.OpenFork(2, constrained, 1); });
+  const auto& pool = *rig.session.PagePool();
+  assert(pool.ActiveSequenceCount() == 1 && !rig.session.Poisoned());
+  // A device failure leaves no child sequence, and the session ends as after a failed open.
+  rig.model.fail_copy = true;
+  try { rig.session.OpenFork(2, r, 1); assert(false); }
+  catch (const Failure& e) { assert(e.Status() == CRUCIBLE_E_DEVICE); }
+  assert(pool.ActiveSequenceCount() == 1 && rig.session.Poisoned());
+  pool.CheckInvariants();
+  std::puts("NemoChonk fork failure test passed");
+}
+
+// Reasoning on other experts. Routed rows in the prompt tail fork with it. Private routed blocks fall back.
+static void CheckForkRoutes() {
+  for (const bool resume : {false, true}) {
+    for (const bool reuse : {false, true}) {
+      for (const int start : {-1, 64, 90, 100, 20}) {
+        ForkSetup setup{.resume = resume, .cache_mib = resume ? 320 : 0};
+        ForkRig rig(setup);
+        rig.model.reuse = reuse;
+        auto r = ForkPrompt(100, 80, 6);
+        r.phases = RoutedPrompt(1, 14).phases;
+        r.phases.think_moe_start = start;
+        rig.model.close_at = 130;
+        rig.Open(1, r);
+        rig.Prefill(1);
+        auto other = Sibling(r, 1);
+        other.phases.think_moe_alpha_norm = true;
+        const int fallback = !resume ? 0 : start < 0 ? 100 : start;
+        assert(rig.Open(2, other, 1) == fallback);
+        rig.Close(2);
+        rig.streams.erase(2);
+        const int cached = rig.Open(3, Sibling(r, 2), 1);
+        assert(cached == (start == 20 ? fallback : 100));
+        rig.Open(4, Sibling(r, 3), 1);
+        for (uint64_t c : {3, 4}) rig.Prefill(c);
+        rig.Finish();
+        rig.Check();
+        // The reply of a child backs its own next turn.
+        auto next = rig.streams.at(3).request;
+        const auto reply = rig.streams.at(3).tokens;
+        AppendTurn(next, reply, 5, 200);
+        next.phases.think_moe_start = -1;
+        const int hit = rig.Open(5, next);
+        if (resume && reuse && start < 0) assert(hit == 100 + int(reply.size()) - 1);
+        rig.Close(5);
+      }
+    }
+  }
+  std::puts("NemoChonk fork with routed experts test passed");
+}
+
+struct ForkVision final : HotPathPagedMock {
+  int encoded = 0;
+  bool HasVision() const override { return true; }
+  std::vector<float> EncodeVisionImage(const uint8_t*, int h, int w) override {
+    ++encoded;
+    return std::vector<float>(size_t(h / kVisionUnit) * (w / kVisionUnit) * kWidth);
+  }
+  void PrefillWithOverrides(std::span<const int> ids, int pos, int logits, bool mtp, std::span<const int>,
+                            std::span<const float>) override { Prefill(ids, pos, logits, mtp); }
+};
+
+static void CheckForkImages() {
+  std::array<std::string, 2> path, digest;
+  for (int i = 0; i < 2; ++i) {
+    path[i] = "/tmp/nemochonk_test_fork" + std::to_string(i) + "_" + std::to_string(getpid()) + ".rgb";
+    const std::vector<uint8_t> rgb(28u * 56u * 3u, uint8_t(40 + i));
+    std::ofstream(path[i], std::ios::binary).write(reinterpret_cast<const char*>(rgb.data()), std::streamsize(rgb.size()));
+    digest[i] = ComputeImageDigest(28, 56, rgb.data(), rgb.size());
+  }
+  ForkVision model;
+  NemoSession session(model, 256, false, 0, false, 4);
+  OpenRequest r;
+  r.ids = {1, 3, 10, 10, 13, 4};
+  r.ids.resize(90, 7);
+  r.max_tokens = 9;
+  r.default_stop = false;
+  r.images = {{2, 28, 56, digest[0], path[0]}};
+  session.Open(1, r);
+  const int first = session.PrefillBatch({1}).front().token;
+  assert(session.OpenFork(2, r, 1).front().cached_tokens == 90);
+  assert(session.PrefillBatch({2}).front().token == first && model.encoded == 1);
+  auto other = r;
+  other.images[0].digest = digest[1];
+  other.images[0].path = path[1];
+  assert(session.OpenFork(3, other, 1).front().cached_tokens == 0);
+  session.PrefillBatch({3});
+  assert(model.encoded == 2);
+  for (const auto& p : path) std::remove(p.c_str());
+  std::puts("NemoChonk fork with images test passed");
+}
+
+// Close logits, so that sampled children differ, with real proposals and with the rebase at the end of a turn.
+struct ForkSpec : HotPathPagedMock {
+  bool rebase = false;
+  ForkSpec() { for (auto& b : banks) b.competing = true; }
+  bool NeedsRebase() const override { return rebase; }
+};
+
+static void CheckForkSpeculation() {
+  std::mt19937 rng(23);
+  for (int trial = 0; trial < 400; ++trial) {
+    ForkSpec model;
+    model.rebase = trial % 2;
+    NemoSession session(model, 1024, true, trial % 3 ? 0 : 128, trial % 4 < 2, 4);
+    OpenRequest r = ForkPrompt(1 + int(rng() % 150), 1 + int(rng() % 90), trial);
+    for (auto& v : r.ids) v = int(rng() % 32);
+    r.temperature = trial % 5 ? .8 : 0;
+    r.spec = int(rng() % 4);
+    if (trial % 7 == 0) r.presence_penalty = .75;
+    if (trial % 6 == 0) r.lookup = 3;
+    std::array<OpenRequest, 5> requests;
+    std::array<HeldRun, 5> runs;
+    const auto add = [&](const Events& events) {
+      for (uint64_t id = 1; id <= 4; ++id) runs[id].Add(id, events);
+    };
+    requests[1] = r;
+    session.Open(1, r);
+    while (runs[1].tokens.empty()) add(session.PrefillBatch({1}));
+    const int children = 1 + int(rng() % 3);
+    for (int c = 2; c <= 1 + children; ++c) {
+      auto child = Sibling(r, c);
+      if (child.spec) child.spec = 1 + int(rng() % 3);
+      requests[c] = child;
+      const bool published = r.ids.size() < 64 || r.spec || trial % 4 < 2 || trial % 3 == 0;
+      const bool forks = !runs[1].done && published;
+      const auto cached = session.OpenFork(c, child, 1).front().cached_tokens;
+      if (forks) assert(cached == r.ids.size());
+    }
+    for (int c = 2; c <= 1 + children; ++c) while (runs[c].tokens.empty()) add(session.PrefillBatch({uint64_t(c)}));
+    for (;;) {
+      std::vector<uint64_t> ids;
+      for (uint64_t id = 1; id <= uint64_t(1 + children); ++id) if (!runs[id].done) ids.push_back(id);
+      if (ids.empty()) break;
+      add(rng() % 3 ? session.VerifyStep(ids) : session.Step(ids));
+    }
+    for (int id = 1; id <= 1 + children; ++id)
+      assert(runs[id].tokens == ColdTurn<ForkSpec>(requests[id], true, rng));
+    session.PagePool()->CheckInvariants();
+    assert(session.PagePool()->ActiveSequenceCount() == 0 && !session.Poisoned());
+  }
+  std::puts("NemoChonk fork with speculation test passed");
+}
+
+static void CheckFork() {
+  CheckForkParity();
+  CheckForkLifetimes();
+  CheckForkPool();
+  CheckForkFallback();
+  CheckForkFailures();
+  CheckForkRoutes();
+  CheckForkImages();
+  CheckForkSpeculation();
+}
+
 int main(int argc,char** argv) {
   if (argc==2 && std::string_view(argv[1])=="--lookup-stats") {
     CheckLookupDispatch();
     return 0;
   }
+  if (argc==2 && std::string_view(argv[1])=="--fork") {
+    CheckFork();
+    return 0;
+  }
+  CheckFork();
   CheckAppend();
   CheckAppendRouterBias();
   CheckAppendDuringSpill();
