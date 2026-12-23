@@ -1364,6 +1364,7 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
         min_thinking,
         stream_tool_calls: args.str("stream_tool_calls").as_deref() == Some("on"),
         end_of_turn_guard: args.str("end_of_turn_guard").as_deref() == Some("on"),
+        tool_call_retry: args.flag("tool_call_retry"),
         max_requests_per_client: args.int("max_requests_per_client").unwrap_or(0),
         allowed_hosts,
         request_id_header,
@@ -1486,6 +1487,7 @@ struct Plan {
     min_thinking: i64,
     stream_tool_calls: bool,
     end_of_turn_guard: bool,
+    tool_call_retry: bool,
     max_requests_per_client: i64,
     allowed_hosts: Option<crate::hosts::Allowed>,
     request_id_header: String,
@@ -1614,6 +1616,7 @@ fn serve<S: Startup>(
         .kw("min_thinking_tokens", A::int(p.min_thinking))
         .kw("stream_tool_calls", A::bool(p.stream_tool_calls))
         .kw("end_of_turn_guard", A::bool(p.end_of_turn_guard))
+        .kw("tool_call_retry", A::bool(p.tool_call_retry))
         .kw("max_requests_per_client", A::int(p.max_requests_per_client))
         .kw("vision", obj(&vision))
         .kw("default_mtp_prefix", A::int(p.mtp_window))
@@ -2172,6 +2175,7 @@ mod tests {
         engine_options: Vec<String>,
         updates_disabled: Option<bool>,
         answer_room: Option<i64>,
+        tool_call_retry: Option<bool>,
         cache_mib: Option<i64>,
         max_temp: Option<i64>,
         write_budget: Option<i64>,
@@ -2193,6 +2197,7 @@ mod tests {
                 engine_options: Vec::new(),
                 updates_disabled: None,
                 answer_room: None,
+                tool_call_retry: None,
                 cache_mib: None,
                 max_temp: None,
                 write_budget: None,
@@ -2287,6 +2292,9 @@ mod tests {
             if let Some(A::V(Value::Int(v))) = call.get("thinking_answer_room") {
                 self.answer_room = Some(*v);
             }
+            if let Some(A::V(Value::Bool(v))) = call.get("tool_call_retry") {
+                self.tool_call_retry = Some(*v);
+            }
             self.service_has_vision = Some(matches!(call.get("vision"), Some(A::Obj("vision"))));
             if let Some(A::V(Value::Int(b))) = call.get("max_body_mib") {
                 self.service_max_body_mib = Some(*b);
@@ -2341,6 +2349,12 @@ mod tests {
         assert_eq!(startup_options(&[], &[]).answer_room, Some(0));
         assert_eq!(startup_options(&["--thinking-answer-room", "128"], &[]).answer_room, Some(128));
         assert_eq!(startup_options(&["--thinking-answer-room", "auto"], &[]).answer_room, None);
+    }
+
+    #[test]
+    fn opt_in_tool_call_retry() {
+        assert_eq!(startup_options(&[], &[]).tool_call_retry, Some(false));
+        assert_eq!(startup_options(&["--tool-call-retry"], &[]).tool_call_retry, Some(true));
     }
 
     #[test]

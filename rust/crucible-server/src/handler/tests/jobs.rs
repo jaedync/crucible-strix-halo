@@ -2,8 +2,14 @@
 use super::*;
 use crucible_chat::nemochonk::{ARGS, END_THINK, SPECIALS, THINK, TOOL_CALLS};
 
-const NATIVE: [(u32, &str); 6] =
-    [(2, ""), (4, "[/INST]"), (TOOL_CALLS, "[TOOL_CALLS]"), (ARGS, "[ARGS]"), (THINK, "[THINK]"), (END_THINK, "[/THINK]")];
+const NATIVE: [(u32, &str); 6] = [
+    (2, ""),
+    (4, "[/INST]"),
+    (TOOL_CALLS, "[TOOL_CALLS]"),
+    (ARGS, "[ARGS]"),
+    (THINK, "[THINK]"),
+    (END_THINK, "[/THINK]"),
+];
 
 #[derive(Clone)]
 pub(super) enum Turn {
@@ -35,13 +41,33 @@ pub(super) struct Jobs {
     turns: Mutex<VecDeque<Turn>>,
     close: Vec<String>,
     constrained: bool,
+    /// A job ends at the think cap, as in the serial backend. Else the handler closes the thought of a live job.
+    pub bounds: bool,
     seen: Submissions,
+}
+
+struct Bounded(JobRef, i64);
+
+impl Job for Bounded {
+    fn next_event(&self, timeout: f64) -> Res<Option<Value>> {
+        self.0.next_event(timeout)
+    }
+    fn cancel(&self) {}
+    fn bounded_at(&self) -> Value {
+        Value::Int(self.1)
+    }
 }
 
 pub(super) const PROMPT: &str = "<prompt>";
 
 impl Jobs {
-    pub(super) fn new(family: &'static str, turns: &[Turn], close: &[&str], constrained: bool, seen: Submissions) -> Self {
+    pub(super) fn new(
+        family: &'static str,
+        turns: &[Turn],
+        close: &[&str],
+        constrained: bool,
+        seen: Submissions,
+    ) -> Self {
         let mut table = vec![PROMPT.to_string()];
         let close: Vec<String> = close.iter().map(|s| s.to_string()).collect();
         let pieces = turns.iter().flat_map(|t| match t {
@@ -53,7 +79,7 @@ impl Jobs {
                 table.push(piece);
             }
         }
-        Self { family, table, turns: Mutex::new(turns.to_vec().into()), close, constrained, seen }
+        Self { family, table, turns: Mutex::new(turns.to_vec().into()), close, constrained, bounds: false, seen }
     }
 
     fn id(&self, piece: &str) -> i64 {
@@ -64,6 +90,11 @@ impl Jobs {
     fn piece(&self, id: i64) -> String {
         let control = NATIVE.iter().find(|(c, _)| i64::from(*c) == id).map(|(_, s)| s.to_string());
         control.unwrap_or_else(|| self.table[id as usize - SPECIALS as usize].clone())
+    }
+
+    /// The end-of-turn token has no text.
+    fn text(&self, id: i64) -> String {
+        Some(self.piece(id)).filter(|piece| piece != EOS).unwrap_or_default()
     }
 
     fn events(&self, pieces: &[String]) -> VecDeque<Value> {
@@ -105,10 +136,10 @@ impl Tokenizer for Jobs {
         Ok(Value::Null.into())
     }
     fn step(&self, _: &StreamState, token: i64) -> Res<String> {
-        Ok(self.piece(token))
+        Ok(self.text(token))
     }
     fn decode(&self, ids: &[i64]) -> Res<String> {
-        Ok(ids.iter().map(|&id| self.piece(id)).collect())
+        Ok(ids.iter().map(|&id| self.text(id)).collect())
     }
 }
 
@@ -124,20 +155,35 @@ impl Backend for Jobs {
             options: options.clone(),
         });
         let turn = self.turns.lock().unwrap().pop_front().expect("one job more than the script has");
-        let events = match turn {
-            Turn::Refused(status) => return Err(ApiError::status("The queue is full.", status).into()),
+        match turn {
+            Turn::Refused(status) => Err(ApiError::status("The queue is full.", status).into()),
             Turn::Broken(pieces) => {
                 let mut events = self.events(&pieces);
-                events.push_back(Value::Dict(dict! {"event" => "error", "message" => "constraint_replay: broken"}));
-                events
+                events.push_back(Value::Dict(dict! {"event" => "error", "error" => "constraint_replay: broken"}));
+                Ok(Arc::new(Events(Mutex::new(events))))
             }
-            Turn::Reply(pieces, reason) => {
+            Turn::Reply(mut pieces, mut reason) => {
+                let cap = match options.get("think_cap") {
+                    Some(Value::Int(cap)) if self.bounds && *cap < request.max_tokens => Some(*cap),
+                    _ => None,
+                };
+                let limit = cap.unwrap_or(request.max_tokens) as usize;
+                if pieces.len() > limit {
+                    let rest = pieces.split_off(limit);
+                    if cap.is_some() {
+                        self.turns.lock().unwrap().push_front(Turn::Reply(rest, reason));
+                    }
+                    reason = "length";
+                }
                 let mut events = self.events(&pieces);
                 events.push_back(Value::Dict(dict! {"event" => "done", "finish_reason" => reason,
                 "prompt_tokens" => ids.len(), "completion_tokens" => pieces.len()}));
-                events
+                let job: JobRef = Arc::new(Events(Mutex::new(events)));
+                Ok(match cap {
+                    Some(cap) => Arc::new(Bounded(job, cap)),
+                    None => job,
+                })
             }
-        };
-        Ok(Arc::new(Events(Mutex::new(events))))
+        }
     }
 }

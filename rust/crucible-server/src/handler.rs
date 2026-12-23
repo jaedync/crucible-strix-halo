@@ -14,8 +14,11 @@ use crucible_chat::thinking::ThinkCap;
 use crucible_chat::{Dict, Value};
 use std::sync::Arc;
 
+mod retry;
 #[cfg(test)]
 mod tests;
+
+pub use retry::RETRY_ROOM_FLOOR;
 
 pub const END_OF_TURN_KEPT: [i64; 2] = [16, 4];
 pub const COUNT_TOKENS_PATH: &str = "/v1/messages/count_tokens";
@@ -987,11 +990,19 @@ impl<'s> Handler<'s> {
             let first_wait = first_id != 0 && self.out().ids.len() == first_id;
             event = self.wait_event(&job, first_wait)?;
         }
+        let mut end = self.with_output(|o, _, s| o.conclude(s, &event));
+        if let Ok(first) = &end {
+            if let Some((done, retried)) = self.retry_tool_call(request, prompt_ids, options, &event, first)? {
+                (event, end) = (done, Ok(retried));
+                first_id = self.out().ids.len();
+            }
+        }
         self.log_turn(cap.as_ref(), prompt_ids, &event);
+        let end = end?;
         if first_id != 0 {
             event = self.opened_count(event, prompt_ids);
         }
-        self.with_output(|o, w, s| o.finish(w, s, &event))
+        self.with_output(|o, w, s| o.deliver(w, s, &event, end))
     }
 
     fn resume_bounded(

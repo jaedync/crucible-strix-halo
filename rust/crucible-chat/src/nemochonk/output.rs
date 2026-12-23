@@ -173,6 +173,11 @@ impl Parser {
         }
     }
 
+    /// The next ordinary token is answer text.
+    pub fn answering(&self) -> bool {
+        self.state == State::Answer
+    }
+
     fn parse_call(&self) -> Result<Vec<Value>, &'static str> {
         let body = &self.held[self.body..];
         let (name, args) = match self.args {

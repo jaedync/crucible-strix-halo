@@ -64,6 +64,8 @@ pub struct ServiceOptions {
     pub min_thinking_tokens: i64,
     pub client_request_id_header: String,
     pub end_of_turn_guard: bool,
+    /// Run a malformed call once more with a call grammar.
+    pub tool_call_retry: bool,
     pub model_name: String,
     /// Backwards-compatible stock model aliases accepted on incoming requests (e.g. `"crucible"`
     /// when `--model-id` was omitted and defaulted to the detected `model_name`). Not listed in
@@ -93,6 +95,7 @@ impl Default for ServiceOptions {
             min_thinking_tokens: 0,
             client_request_id_header: DEFAULT_CLIENT_REQUEST_ID_HEADER.into(),
             end_of_turn_guard: true,
+            tool_call_retry: false,
             model_name: String::new(),
             model_aliases: vec![],
             rope_reserve: None,

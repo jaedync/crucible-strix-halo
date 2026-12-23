@@ -16,6 +16,7 @@ mod models;
 mod native_calls;
 mod native_close;
 mod pd;
+mod tool_retry;
 
 /// A piece that is the end-of-turn token.
 const EOS: &str = "<|im_end|>";
