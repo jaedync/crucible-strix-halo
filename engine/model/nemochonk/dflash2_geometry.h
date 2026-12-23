@@ -44,6 +44,7 @@ inline constexpr int kDFlashMaxLayers = 8;
 inline constexpr int kDFlashMaxTaps = 8;
 inline constexpr int kDFlashMaxBlock = dflash::kBlockRows;  // 16
 inline constexpr int kDFlashMaxTopK = 32;
+inline constexpr int kDFlashMaxSelectorRank = 256;
 inline constexpr int kDFlashDefaultGlobalWindow = 4096;
 inline constexpr int kDFlashMaxGlobalWindow = 32768;
 
@@ -161,11 +162,13 @@ struct NemoDFlashGeometry {
   constexpr bool IsValid(bool allow_synthetic_target = false) const noexcept {
     if (hidden <= 0 || layers <= 0 || layers > kDFlashMaxLayers) return false;
     if (q_heads <= 0 || kv_heads <= 0 || head_dim <= 0 || intermediate <= 0) return false;
-    if ((head_dim % 2) != 0 || head_dim > 128 || (q_heads % kv_heads) != 0) return false;
+    if (head_dim < 32 || head_dim > 128 || (head_dim % 32) != 0 || (q_heads % kv_heads) != 0) return false;
     if (vocab <= 0 || block_size < 2 || block_size > kDFlashMaxBlock) return false;
     if (conv_taps < 1 || conv_taps > block_size) return false;
     if (conv_group_size <= 0 || (hidden % conv_group_size) != 0) return false;
-    if (selector_rank <= 0 || selector_top_k <= 0 || selector_top_k > kDFlashMaxTopK) return false;
+    if (selector_rank <= 0 || selector_rank > kDFlashMaxSelectorRank || selector_top_k <= 0 ||
+        selector_top_k > kDFlashMaxTopK)
+      return false;
     if (selector_top_k > vocab || mask_token_id < 0 || mask_token_id >= vocab) return false;
     if (sliding_window < block_size) return false;
     if (global_window < block_size) return false;

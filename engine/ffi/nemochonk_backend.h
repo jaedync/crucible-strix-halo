@@ -236,10 +236,19 @@ class NemoSession final : public ffi::SessionBackend {
   struct DFlashLineage {
     bool valid = false;
     bool ablate = false;
+    bool cacheable = true;
     StateTenant tenant{};
     RouteHistory routes;
     std::vector<int> ids;
+    std::vector<ImageSpanDesc> images;
   };
+  static std::vector<ImageSpanDesc> PrefixImages(const std::vector<ImageSpanDesc>& imgs, size_t len) {
+    std::vector<ImageSpanDesc> out;
+    for (const auto& img : imgs) {
+      if (img.end <= int32_t(len)) out.push_back(img);
+    }
+    return out;
+  }
   struct Slot {
     PromptRoute route{};
     int index = 0, cursor = 0, last = 0;
@@ -664,7 +673,7 @@ class NemoSession final : public ffi::SessionBackend {
     ffi::OpenRequest eff = r;
     eff.tenant = CacheTenant(r);
     eff.ids.resize(route.safe_prompt_tokens);
-    std::vector<ImageSpanDesc> img_spans;
+    std::vector<ImageSpanDesc> img_spans = ToImageSpanDescs(imgs);
     StateTenant pool_tenant = eff.tenant;
     PagedMatch match{.off_grid = off_grid_ckpts_.end()};
     const auto reply_tenant = ReplyTenant(eff, route);
@@ -672,7 +681,6 @@ class NemoSession final : public ffi::SessionBackend {
     const RouteHistory* const replay = paused == paused_routes_.end() ? nullptr : &paused->routes;
     if (paged_) {
       DrainSpillCompletions();
-      img_spans = ToImageSpanDescs(imgs);
       if (eff.cache_control == "bypass") pool_tenant = EphemeralBypassTenant(generation_ + 1);
       PromoteBranchPoints(pool_tenant, reply_tenant, eff, imgs);
       // M3: check hard capacity and FIFO queue gate BEFORE touching SSD spill tier.
@@ -763,38 +771,50 @@ class NemoSession final : public ffi::SessionBackend {
                         : cache_.Open(s.cache,eff,s.images);
       if (model_.HasDFlash()) {
         auto& lin = s.dflash_lineage;
+        const auto req_imgs = PrefixImages(s.pool_images, size_t(s.cursor));
+        const bool req_cacheable =
+            (s.request.cache_control != "bypass") && (!s.route.Routed() || s.reply_tenant.has_value());
         bool restored = false;
+        bool saved_old = false;
         // 1. Zero-copy in-place ring rewind when the slot already holds a superset of the cached prefix.
-        if (s.cursor > 0 && lin.valid && lin.ablate == s.request.ablate &&
+        if (s.cursor > 0 && lin.valid && lin.cacheable && lin.ablate == s.request.ablate &&
             lin.tenant == s.pool_tenant && lin.ids.size() >= size_t(s.cursor) &&
             lin.routes.Prefix(size_t(s.cursor)) == s.routes &&
+            PrefixImages(lin.images, size_t(s.cursor)) == req_imgs &&
             std::equal(s.request.ids.begin(), s.request.ids.begin() + s.cursor, lin.ids.begin())) {
           if (model_.RewindDFlash(s.index, s.cursor)) {
             lin.ids.resize(size_t(s.cursor));
             lin.routes = s.routes;
+            lin.images = req_imgs;
+            lin.cacheable = req_cacheable;
             restored = true;
           }
         }
         // 2. Host populated-row snapshot restore for cross-prompt / multi-slot conversation cache hits.
         if (!restored && s.cursor > 0) {
           RememberDFlashSnap(s);
+          saved_old = true;
           for (auto it = dflash_snaps_.rbegin(); it != dflash_snaps_.rend(); ++it) {
             const auto& cand = it->lineage;
-            if (!cand.valid || cand.ablate != s.request.ablate || cand.tenant != s.pool_tenant) continue;
+            if (!cand.valid || !cand.cacheable || cand.ablate != s.request.ablate || cand.tenant != s.pool_tenant)
+              continue;
             if (cand.ids.size() < size_t(s.cursor)) continue;
             if (!(cand.routes.Prefix(size_t(s.cursor)) == s.routes)) continue;
+            if (PrefixImages(cand.images, size_t(s.cursor)) != req_imgs) continue;
             if (!std::equal(s.request.ids.begin(), s.request.ids.begin() + s.cursor, cand.ids.begin())) continue;
             if (model_.RestoreDFlash(s.index, it->snap, s.cursor)) {
               lin = cand;
               lin.ids.resize(size_t(s.cursor));
               lin.routes = s.routes;
+              lin.images = req_imgs;
+              lin.cacheable = req_cacheable;
               restored = true;
               break;
             }
           }
         }
         if (!restored) {
-          RememberDFlashSnap(s);
+          if (!saved_old) RememberDFlashSnap(s);
           model_.ResetDFlash(s.index);
           s.dflash_lineage = {};
         }
@@ -840,6 +860,18 @@ class NemoSession final : public ffi::SessionBackend {
       if (tail) model_.CopyPageRows(tail->dst_page_id, 0, tail->src_page_id, 0, int(tail->partial_len), draft_);
       model_.BindSlotPages(s.index, PageSpan(s.pool_seq_id));
       CopyRecurrentState(s.index, donor->index);
+      if (model_.HasDFlash()) {
+        if (s.index != donor->index) RememberDFlashSnap(s);
+        if (donor->dflash_lineage.valid && donor->dflash_lineage.ids.size() == r.ids.size() &&
+            model_.CopyDFlash(s.index, donor->index)) {
+          s.dflash_lineage = donor->dflash_lineage;
+          s.dflash_lineage.cacheable =
+              (s.request.cache_control != "bypass") && (!s.route.Routed() || s.reply_tenant.has_value());
+        } else {
+          model_.ResetDFlash(s.index);
+          s.dflash_lineage = {};
+        }
+      }
       s.cursor = int(r.ids.size());
       s.progress.cached_tokens = s.cursor;
       s.progress.restore_seconds = Seconds(start);
@@ -1418,15 +1450,21 @@ class NemoSession final : public ffi::SessionBackend {
       s.cache.RememberImages(s.images, size_t(end));
       if (model_.HasDFlash()) {
         auto& lin = s.dflash_lineage;
+        const bool cacheable =
+            (s.request.cache_control != "bypass") && (!s.route.Routed() || s.reply_tenant.has_value());
         if (!lin.valid && s.cursor == 0) {
           lin.valid = true;
           lin.ablate = s.request.ablate;
+          lin.cacheable = cacheable;
           lin.tenant = s.pool_tenant;
           lin.ids.clear();
+          lin.images.clear();
         }
         if (lin.valid && lin.ids.size() == size_t(s.cursor)) {
           lin.ids.insert(lin.ids.end(), chunk.begin(), chunk.end());
           lin.routes = s.routes;
+          lin.images = PrefixImages(s.pool_images, lin.ids.size());
+          lin.cacheable = lin.cacheable && cacheable;
           if (final) RememberDFlashSnap(s);
         } else {
           lin.valid = false;
@@ -1640,7 +1678,6 @@ class NemoSession final : public ffi::SessionBackend {
       }
     }
     s.cursor += depth + 1;
-    if (model_.HasDFlash() && s.dflash_lineage.valid) s.dflash_lineage.routes = s.routes;
     return row + 1;
   }
   static constexpr int kDecodeCheckpointRows = 512;
@@ -1699,6 +1736,10 @@ class NemoSession final : public ffi::SessionBackend {
         const int from=s.cursor;
         const int kept=Accept(s,events[i],offset,input,fork,paged_ ? &committed[i] : nullptr);
         NoteRoute(s,from,rows[i].route.NonNative());
+        if (model_.HasDFlash() && s.dflash_lineage.valid) {
+          s.dflash_lineage.routes = s.routes;
+          if (rows[i].route.NonNative() && !s.reply_tenant) s.dflash_lineage.cacheable = false;
+        }
         if (spec_stats_) {
           ++s.stats.widths.at(input.size()-1);
           if (!matches[i].empty()) {
@@ -2776,22 +2817,34 @@ class NemoSession final : public ffi::SessionBackend {
     DFlashLineage lineage;
     DFlashKvSnapshot snap;
   };
+  static constexpr size_t kMaxDFlashSnapEntryBytes = 84ULL << 20;
+  static constexpr size_t kMaxDFlashSnapTotalBytes = 192ULL << 20;
   void RememberDFlashSnap(const Slot& s) {
-    if (!model_.HasDFlash() || !s.dflash_lineage.valid || s.dflash_lineage.ids.empty()) return;
+    const auto& lin = s.dflash_lineage;
+    if (!model_.HasDFlash() || !lin.valid || !lin.cacheable || lin.ids.empty()) return;
+    // Skip expensive device-to-host copies when the expected ring snapshot exceeds the per-entry cap.
+    const size_t expected_bytes = model_.DFlashExpectedSnapshotBytes(s.index);
+    if (expected_bytes > kMaxDFlashSnapEntryBytes) return;
+    // Check coverage before copying from device so redundant supersets avoid D2H traffic.
+    for (const auto& entry : dflash_snaps_) {
+      const auto& old = entry.lineage;
+      if (old.ablate == lin.ablate && old.tenant == lin.tenant && old.ids.size() >= lin.ids.size() &&
+          old.routes.Prefix(lin.ids.size()) == lin.routes &&
+          PrefixImages(old.images, lin.ids.size()) == lin.images &&
+          std::equal(lin.ids.begin(), lin.ids.end(), old.ids.begin())) {
+        return;
+      }
+    }
     DFlashKvSnapshot snap;
-    if (!model_.SaveDFlash(s.index, snap) || snap.Bytes() > (64ULL << 20)) return;
-    // Deduplicate identical lineage or replace a strict prefix that shares tenant/ablate/routes.
+    if (!model_.SaveDFlash(s.index, snap) || snap.Bytes() > kMaxDFlashSnapEntryBytes) return;
+    // Replace any strict prefix that shares tenant, ablation, routes, and image digests.
     for (auto it = dflash_snaps_.begin(); it != dflash_snaps_.end();) {
       const auto& old = it->lineage;
-      const bool same_env = (old.ablate == s.dflash_lineage.ablate && old.tenant == s.dflash_lineage.tenant);
-      const bool is_prefix = same_env && old.ids.size() <= s.dflash_lineage.ids.size() &&
-                             s.dflash_lineage.routes.Prefix(old.ids.size()) == old.routes &&
-                             std::equal(old.ids.begin(), old.ids.end(), s.dflash_lineage.ids.begin());
-      const bool covered_by_existing = same_env && old.ids.size() >= s.dflash_lineage.ids.size() &&
-                                       old.routes.Prefix(s.dflash_lineage.ids.size()) == s.dflash_lineage.routes &&
-                                       std::equal(s.dflash_lineage.ids.begin(), s.dflash_lineage.ids.end(),
-                                                  old.ids.begin());
-      if (covered_by_existing) return;
+      const bool same_env = (old.ablate == lin.ablate && old.tenant == lin.tenant);
+      const bool is_prefix = same_env && old.ids.size() <= lin.ids.size() &&
+                             lin.routes.Prefix(old.ids.size()) == old.routes &&
+                             PrefixImages(lin.images, old.ids.size()) == old.images &&
+                             std::equal(old.ids.begin(), old.ids.end(), lin.ids.begin());
       if (is_prefix) {
         dflash_snap_bytes_ -= it->snap.Bytes();
         it = dflash_snaps_.erase(it);
@@ -2800,8 +2853,8 @@ class NemoSession final : public ffi::SessionBackend {
       }
     }
     dflash_snap_bytes_ += snap.Bytes();
-    dflash_snaps_.push_back({s.dflash_lineage, std::move(snap)});
-    while (dflash_snaps_.size() > 16 || dflash_snap_bytes_ > (128ULL << 20)) {
+    dflash_snaps_.push_back({lin, std::move(snap)});
+    while (dflash_snaps_.size() > 16 || dflash_snap_bytes_ > kMaxDFlashSnapTotalBytes) {
       dflash_snap_bytes_ -= dflash_snaps_.front().snap.Bytes();
       dflash_snaps_.pop_front();
     }
@@ -2874,7 +2927,9 @@ template<class Network> class NemoEngine final : public ffi::EngineBackend {
     paged_opts.state_disk_max_temp_c = cfg.state_disk_max_temp_c;
     paged_opts.state_disk_write_delay_ms = cfg.state_disk_write_delay_ms;
 #ifdef __HIPCC__
-    const auto need = AdditionalReservation(context_,cfg.slots,cfg.slot_resume && network_.NeedsRebase(),0);
+    const auto need =
+        AdditionalReservation(context_, cfg.slots, cfg.slot_resume && network_.NeedsRebase(), 0) +
+        (network_.HasDFlash() ? NemoDFlashExtraSlotBytes(network_.DFlashKvBytesPerSlot(), cfg.slots) : 0ULL);
     size_t available=0, total=0;
     HIP_OK(hipMemGetInfo(&available,&total));
     const uint64_t host_avail = AvailableHostMemoryForStart().value_or(0);

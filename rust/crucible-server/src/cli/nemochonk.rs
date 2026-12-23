@@ -32,7 +32,7 @@ const DSA_ROWS: u64 = 8 * (528 + 132) + (1024 + 132); // FP8 target, BF16 draft,
 const PAGES_PER_SEGMENT: u64 = 1024;
 pub const PAGE_BUDGET_BYTES: u64 = PAGE_TOKENS * (DSA_ROWS + 4); // 64 * 6,440 = 412,160 B per unified KV page.
 const DSA_SCRATCH: u64 = 262_144;
-const DFLASH_WORKSPACE: u64 = 640 * MIB;
+const DFLASH_WORKSPACE: u64 = 672 * MIB;
 const DFLASH_DEFAULT_GLOBAL_WINDOW: u64 = 4096;
 const DFLASH_MAX_CONFIG_BYTES: u64 = MIB;
 
@@ -115,7 +115,14 @@ pub fn inspect_dflash(dir: &Path) -> Result<DFlashBudget, String> {
     let head_dim = int_in(&root, "head_dim")?;
     let sliding_window = int_in(&root, "sliding_window")?;
     let max_pos = int_in(&root, "max_position_embeddings")?;
-    if !(1..=8).contains(&layers) || head_dim == 0 || head_dim > 128 || head_dim % 2 != 0 || q_heads % kv_heads != 0 {
+    if !(1..=8).contains(&layers)
+        || q_heads > 256
+        || kv_heads > 256
+        || head_dim < 32
+        || head_dim > 128
+        || head_dim % 32 != 0
+        || q_heads % kv_heads != 0
+    {
         return Err("NemoChonk --dflash attention geometry is unsupported".into());
     }
     let Some(Value::Dict(dc)) = root.get("dflash_config") else {
@@ -128,6 +135,12 @@ pub fn inspect_dflash(dir: &Path) -> Result<DFlashBudget, String> {
     let block_size = int_in(dc, "block_size")?;
     if !(2..=16).contains(&block_size) || sliding_window < block_size {
         return Err("NemoChonk --dflash block_size or sliding_window is out of range".into());
+    }
+    if let Some(sr) = dc.get("selector_rank") {
+        match sr {
+            Value::Int(r) if (1..=256).contains(r) => {}
+            _ => return Err("NemoChonk --dflash selector_rank must be in 1..=256".into()),
+        }
     }
     let taps_ok = dc
         .get("target_layer_ids")
@@ -154,7 +167,8 @@ pub fn inspect_dflash(dir: &Path) -> Result<DFlashBudget, String> {
     }
     let kv_bytes_per_slot = kv_rows
         .checked_mul(2)
-        .and_then(|v| v.checked_mul(kv_heads * head_dim))
+        .and_then(|v| v.checked_mul(kv_heads))
+        .and_then(|v| v.checked_mul(head_dim))
         .and_then(|v| v.checked_mul(2))
         .ok_or("NemoChonk --dflash KV sizing overflow")?;
     Ok(DFlashBudget {
@@ -931,11 +945,21 @@ mod tests {
         let b_tlwu = inspect_dflash(&tlwu_dir).unwrap();
         assert_eq!(b_tlwu.weights_bytes, 1024);
         assert_eq!(b_tlwu.kv_bytes_per_slot, 10 * MIB);
-        assert_eq!(b_tlwu.workspace_bytes, DFLASH_WORKSPACE);
+        assert_eq!(b_tlwu.workspace_bytes, 672 * MIB);
 
         let b_sh0wie = inspect_dflash(&sh0wie_dir).unwrap();
         assert_eq!(b_sh0wie.weights_bytes, 2048);
         assert_eq!(b_sh0wie.kv_bytes_per_slot, 80 * MIB);
+
+        // M1 + M3 regressions: non-multiple-of-32 head_dim and overflowing kv_heads fail closed without panic.
+        for bad_cfg in [
+            r#"{"architectures":["DFlash2DraftModel"],"hidden_size":3072,"num_hidden_layers":5,"num_attention_heads":16,"num_key_value_heads":2,"head_dim":48,"intermediate_size":6144,"vocab_size":262144,"sliding_window":2048,"max_position_embeddings":1048576,"dflash_config":{"block_size":16,"tap_mode":"readout","target_layer_ids":[5,21,39,57,72]}}"#,
+            r#"{"architectures":["DFlash2DraftModel"],"hidden_size":3072,"num_hidden_layers":5,"num_attention_heads":9223372036854775807,"num_key_value_heads":9223372036854775807,"head_dim":128,"intermediate_size":6144,"vocab_size":262144,"sliding_window":2048,"max_position_embeddings":1048576,"dflash_config":{"block_size":16,"tap_mode":"readout","target_layer_ids":[5,21,39,57,72]}}"#,
+        ] {
+            std::fs::write(bad_dir.join("config.json"), bad_cfg).unwrap();
+            std::fs::write(bad_dir.join("model.safetensors"), vec![0u8; 64]).unwrap();
+            assert!(inspect_dflash(&bad_dir).is_err(), "expected invalid config rejection: {bad_cfg}");
+        }
 
         // Fail-closed checks: missing model.safetensors, wrong hidden_size, unsupported tap_mode.
         std::fs::write(bad_dir.join("config.json"), r#"{"architectures":["DFlash2DraftModel"]}"#).unwrap();

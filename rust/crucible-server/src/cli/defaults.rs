@@ -141,7 +141,7 @@ impl FamilyId {
             settings.set("spec", Field::Num(Num::Int(caps.default_spec)));
             settings.set("max_spec", Field::Num(Num::Int(caps.max_spec)));
         }
-        settings.sampled_spec_cap = caps.sampled_spec_cap;
+        settings.sampled_spec_cap = if args.str("dflash").is_some() { None } else { caps.sampled_spec_cap };
         settings.set("max_tokens", count);
         if self.is_qsa() {
             // A Qwen file covers thinking only. Switch stock values but keep pack-specific overrides.
@@ -455,8 +455,23 @@ mod tests {
         }
         let mut df_args = Args(Default::default());
         df_args.set("dflash", Arg::Str("/tmp/dflash2".into()));
-        let df = ModelFamily::NemoChonk.defaults(&checkpoint, &df_args, Field::Max).unwrap().native();
+        let df = FamilyId::NemoChonk.defaults(&checkpoint, &df_args, Field::Max).unwrap().native();
         assert_eq!((df.spec, df.max_spec), (15, 15));
+        assert_eq!(df.sampled_spec_cap, None);
+        // H1 regression: default temperature=1.0 HTTP request omitting spec keeps spec=15 with --dflash.
+        use crate::api::{validate_request, ValidateOptions};
+        let mut opts = ValidateOptions::new("nano");
+        opts.call_form = Some("nemochonk".into());
+        opts.defaults = df;
+        let req = validate_request(&crate::Value::Dict(crate::dict! {"prompt" => "a"}), "completion", &opts).unwrap();
+        assert_eq!(req.spec, 15);
+        let req_t1 = validate_request(
+            &crate::Value::Dict(crate::dict! {"prompt" => "a", "temperature" => 1.0}),
+            "completion",
+            &opts,
+        )
+        .unwrap();
+        assert_eq!(req_t1.spec, 15);
     }
 
     #[test]

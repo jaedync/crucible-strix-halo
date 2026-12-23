@@ -100,12 +100,13 @@ struct GpuWeightsRef {
 struct GpuKvSlotRef {
   std::array<uint16_t*, kDFlashMaxLayers> k_ring = {};
   std::array<uint16_t*, kDFlashMaxLayers> v_ring = {};
+  std::array<int, kDFlashMaxLayers> layer_valid = {};
   int end = 0;
   int valid = 0;
 
   int RowsAtLayer(const NemoDFlashGeometry& g, int layer, int pos) const noexcept {
     if (end != pos || layer < 0 || layer >= g.layers) return 0;
-    return std::min(valid, g.LayerWindow(layer));
+    return std::min(layer_valid[size_t(layer)], g.LayerWindow(layer));
   }
 };
 
@@ -359,11 +360,13 @@ struct OwnedGpuSlot {
       ref.k_ring[size_t(l)] = k_arena.As<uint16_t>() + offs[size_t(l)];
       ref.v_ring[size_t(l)] = v_arena.As<uint16_t>() + offs[size_t(l)];
     }
+    ref.layer_valid.fill(0);
     ref.end = 0;
     ref.valid = 0;
   }
 
   void Reset() noexcept {
+    ref.layer_valid.fill(0);
     ref.end = 0;
     ref.valid = 0;
   }
@@ -769,12 +772,56 @@ class GpuRuntime {
     auto& ref = slots_[size_t(slot)]->ref;
     if (target_end == ref.end) return true;
     if (target_end > ref.end) return false;
-    int min_win = geom_.MaxLayerWindow();
-    for (int l = 0; l < geom_.layers; ++l) min_win = std::min(min_win, geom_.LayerWindow(l));
-    const int oldest_intact = std::max(ref.end - ref.valid, ref.end - min_win);
-    if (target_end < oldest_intact) return false;
+    if (target_end == 0) {
+      slots_[size_t(slot)]->Reset();
+      return true;
+    }
+    std::array<int, kDFlashMaxLayers> next_valid = {};
+    int max_v = 0;
+    for (int l = 0; l < geom_.layers; ++l) {
+      const int oldest = ref.end - ref.layer_valid[size_t(l)];
+      if (target_end <= oldest) return false;
+      next_valid[size_t(l)] = target_end - oldest;
+      if (next_valid[size_t(l)] > max_v) max_v = next_valid[size_t(l)];
+    }
+    ref.layer_valid = next_valid;
     ref.end = target_end;
-    ref.valid = target_end - oldest_intact;
+    ref.valid = max_v;
+    return true;
+  }
+
+  size_t ExpectedSnapshotBytes(int slot) const noexcept {
+    if (slot < 0 || slot >= kMaxSlots || !slots_[size_t(slot)]) return 0;
+    const auto& ref = slots_[size_t(slot)]->ref;
+    if (ref.valid <= 0 || ref.end <= 0) return 0;
+    size_t total_elems = 0;
+    for (int l = 0; l < geom_.layers; ++l) {
+      total_elems += size_t(std::min(ref.layer_valid[size_t(l)], geom_.LayerWindow(l))) * size_t(geom_.KvDim());
+    }
+    return total_elems * 2u * sizeof(uint16_t);
+  }
+
+  bool CopySlot(int dst, int src) {
+    if (dst < 0 || dst >= kMaxSlots || src < 0 || src >= kMaxSlots) return false;
+    if (dst == src) return true;
+    if (!slots_[size_t(src)] || slots_[size_t(src)]->ref.valid <= 0 || slots_[size_t(src)]->ref.end <= 0) {
+      ResetSlot(dst);
+      return true;
+    }
+    EnsureSlot(dst);
+    const auto& s = *slots_[size_t(src)];
+    auto& d = *slots_[size_t(dst)];
+    if (s.k_arena.bytes > 0) {
+      CheckHip(hipMemcpyAsync(d.k_arena.ptr, s.k_arena.ptr, s.k_arena.bytes, hipMemcpyDeviceToDevice, nullptr),
+               "CopySlot K");
+    }
+    if (s.v_arena.bytes > 0) {
+      CheckHip(hipMemcpyAsync(d.v_arena.ptr, s.v_arena.ptr, s.v_arena.bytes, hipMemcpyDeviceToDevice, nullptr),
+               "CopySlot V");
+    }
+    d.ref.layer_valid = s.ref.layer_valid;
+    d.ref.end = s.ref.end;
+    d.ref.valid = s.ref.valid;
     return true;
   }
 
@@ -789,7 +836,7 @@ class GpuRuntime {
     out.kv_dim = geom_.KvDim();
     size_t total_elems = 0;
     for (int l = 0; l < geom_.layers; ++l) {
-      const int rows = std::min(ref.valid, geom_.LayerWindow(l));
+      const int rows = std::min(ref.layer_valid[size_t(l)], geom_.LayerWindow(l));
       out.layer_rows[size_t(l)] = rows;
       total_elems += size_t(rows) * size_t(out.kv_dim);
     }
@@ -828,42 +875,57 @@ class GpuRuntime {
   bool RestoreSlot(int slot, const DFlashKvSnapshot& snap, int target_end) {
     if (slot < 0 || slot >= kMaxSlots || target_end <= 0 || target_end > snap.end) return false;
     if (snap.layers != geom_.layers || snap.kv_dim != geom_.KvDim() || snap.valid <= 0) return false;
-    const int snap_oldest = snap.end - snap.valid;
-    if (target_end <= snap_oldest) return false;
+    // Validate ALL layers and backing payload sizes atomically BEFORE mutating any slot ring.
+    size_t expected_elems = 0;
+    std::array<int, kDFlashMaxLayers> next_valid = {};
+    int max_v = 0;
+    for (int l = 0; l < geom_.layers; ++l) {
+      const int saved_rows = snap.layer_rows[size_t(l)];
+      if (saved_rows <= 0 || saved_rows > snap.end) return false;
+      const int layer_oldest = snap.end - saved_rows;
+      if (target_end <= layer_oldest) return false;
+      const int n_keep = std::min(geom_.LayerWindow(l), target_end - layer_oldest);
+      next_valid[size_t(l)] = n_keep;
+      if (n_keep > max_v) max_v = n_keep;
+      expected_elems += size_t(saved_rows) * size_t(snap.kv_dim);
+    }
+    if (snap.k.size() != expected_elems || snap.v.size() != expected_elems) return false;
+
     EnsureSlot(slot);
     auto& ref = slots_[size_t(slot)]->ref;
     size_t layer_base = 0;
     for (int l = 0; l < geom_.layers; ++l) {
       const int saved_rows = snap.layer_rows[size_t(l)];
       const int layer_oldest = snap.end - saved_rows;
-      if (target_end <= layer_oldest) return false;
       const int win = geom_.LayerWindow(l);
-      const int n_keep = std::min(win, target_end - layer_oldest);
+      const int n_keep = next_valid[size_t(l)];
       const int first_pos = target_end - n_keep;
       const size_t src_off = layer_base + size_t(first_pos - layer_oldest) * size_t(snap.kv_dim);
       const int ring_start = first_pos % win;
       const int n1 = std::min(n_keep, win - ring_start);
       const int n2 = n_keep - n1;
       const size_t row_bytes = size_t(snap.kv_dim) * sizeof(uint16_t);
-      CheckHip(hipMemcpyAsync(ref.k_ring[size_t(l)] + size_t(ring_start) * size_t(snap.kv_dim),
-                              snap.k.data() + src_off, size_t(n1) * row_bytes, hipMemcpyHostToDevice, nullptr),
+      // Synchronous H2D so pageable snapshot vectors in dflash_snaps_ can be safely evicted on return.
+      CheckHip(hipMemcpy(ref.k_ring[size_t(l)] + size_t(ring_start) * size_t(snap.kv_dim),
+                         snap.k.data() + src_off, size_t(n1) * row_bytes, hipMemcpyHostToDevice),
                "RestoreSlot K1");
-      CheckHip(hipMemcpyAsync(ref.v_ring[size_t(l)] + size_t(ring_start) * size_t(snap.kv_dim),
-                              snap.v.data() + src_off, size_t(n1) * row_bytes, hipMemcpyHostToDevice, nullptr),
+      CheckHip(hipMemcpy(ref.v_ring[size_t(l)] + size_t(ring_start) * size_t(snap.kv_dim),
+                         snap.v.data() + src_off, size_t(n1) * row_bytes, hipMemcpyHostToDevice),
                "RestoreSlot V1");
       if (n2 > 0) {
         const size_t src2 = src_off + size_t(n1) * size_t(snap.kv_dim);
-        CheckHip(hipMemcpyAsync(ref.k_ring[size_t(l)], snap.k.data() + src2, size_t(n2) * row_bytes,
-                                hipMemcpyHostToDevice, nullptr),
+        CheckHip(hipMemcpy(ref.k_ring[size_t(l)], snap.k.data() + src2, size_t(n2) * row_bytes,
+                           hipMemcpyHostToDevice),
                  "RestoreSlot K2");
-        CheckHip(hipMemcpyAsync(ref.v_ring[size_t(l)], snap.v.data() + src2, size_t(n2) * row_bytes,
-                                hipMemcpyHostToDevice, nullptr),
+        CheckHip(hipMemcpy(ref.v_ring[size_t(l)], snap.v.data() + src2, size_t(n2) * row_bytes,
+                           hipMemcpyHostToDevice),
                  "RestoreSlot V2");
       }
       layer_base += size_t(saved_rows) * size_t(snap.kv_dim);
     }
+    ref.layer_valid = next_valid;
     ref.end = target_end;
-    ref.valid = std::min(geom_.MaxLayerWindow(), target_end - snap_oldest);
+    ref.valid = max_v;
     return true;
   }
 

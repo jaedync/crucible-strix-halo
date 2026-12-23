@@ -93,6 +93,15 @@ constexpr int NemoInterleavePasses(int every) {
 // can sample: it owns the per-request penalties and stop rules.
 using AcceptRows = std::function<int(int index, int offset, std::span<const int> input, TreeFork fork)>;
 using DFlashTreeFork = dflash::TreeFork<dflash::kBlockRows>;
+
+// Converts a 16-row DFlash2 tree fork into the 8-row fast-mode target TreeFork, preserving Branched().
+inline constexpr TreeFork NarrowDFlashFork(DFlashTreeFork fork) noexcept {
+  TreeFork out{};
+  if (!fork.branched) return out;
+  out.branched = true;
+  for (int i = 0; i < kTreeMaxRows; ++i) out.parent[i] = fork.parent[i];
+  return out;
+}
 using AcceptWideRows = std::function<int(int index, int offset, std::span<const int> input, DFlashTreeFork fork)>;
 
 struct DFlashKvSnapshot {
@@ -164,7 +173,10 @@ class Model {
   virtual bool HasDFlash() const { return false; }
   virtual int DFlashMaxSpec() const { return 0; }
   virtual bool DFlashTreeEnabled() const { return false; }
+  virtual uint64_t DFlashKvBytesPerSlot() const { return 0; }
+  virtual uint64_t DFlashExpectedSnapshotBytes(int /*slot*/) const { return 0; }
   virtual void ResetDFlash(int /*slot*/) {}
+  virtual bool CopyDFlash(int /*dst_slot*/, int /*src_slot*/) { return false; }
   virtual bool RewindDFlash(int /*slot*/, int /*target_end*/) { return false; }
   virtual bool SaveDFlash(int /*slot*/, DFlashKvSnapshot& /*out*/) { return false; }
   virtual bool RestoreDFlash(int /*slot*/, const DFlashKvSnapshot& /*snap*/, int /*target_end*/) { return false; }

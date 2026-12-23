@@ -716,6 +716,9 @@ void TestCoupledGumbelPositionAndNemoSessionDFlash2() {
   struct FakeDFlashModel final : Model {
     bool tree_mode = false;
     int selected = 0;
+    bool allow_routed_reuse = false;
+    bool vision_enabled = false;
+    size_t fake_expected_snap_bytes = 0;
     std::array<int, kMaxSlots> reset_calls{};
     std::array<int, kMaxSlots> rewind_calls{};
     std::array<int, kMaxSlots> save_calls{};
@@ -728,6 +731,16 @@ void TestCoupledGumbelPositionAndNemoSessionDFlash2() {
     bool HasDFlash() const override { return true; }
     int DFlashMaxSpec() const override { return 15; }
     bool DFlashTreeEnabled() const override { return tree_mode; }
+    bool ReusesRoutedReply() const override { return allow_routed_reuse; }
+    bool HasVision() const override { return vision_enabled; }
+    std::vector<float> EncodeVisionImage(const uint8_t*, int h, int w) override {
+      return std::vector<float>(size_t(h / kVisionUnit) * size_t(w / kVisionUnit) * size_t(kWidth), 0.1f);
+    }
+    void PrefillWithOverrides(std::span<const int> ids, int pos, int logits, bool mtp, std::span<const int>,
+                              std::span<const float>) override {
+      Prefill(ids, pos, logits, mtp);
+    }
+    size_t DFlashExpectedSnapshotBytes(int) const override { return fake_expected_snap_bytes; }
     void Select(int s) override { selected = s; }
     void Reset() override { slot_hist[size_t(selected)].clear(); }
     void ResetDFlash(int s) override {
@@ -987,6 +1000,253 @@ void TestCoupledGumbelPositionAndNemoSessionDFlash2() {
     sess.Open(5, r3);
     CHECK(model.reset_calls[0] == 3);
     sess.Close(5);
+
+    // M2 regression: cache_control="bypass" must NEVER call SaveDFlash or evict live snapshots!
+    const int saves_before_bypass = model.save_calls[0];
+    OpenRequest rbyp = r1;
+    rbyp.ids = {101, 102, 103, 104};
+    rbyp.cache_control = "bypass";
+    sess.Open(6, rbyp);
+    sess.Prefill(6, {}, 0, {});
+    model.df_end[0] = 4;
+    sess.Close(6);
+    CHECK(model.save_calls[0] == saves_before_bypass);
+    // Original prompt A snapshot must still restore cleanly after a bypass request!
+    auto op_after_byp = sess.Open(7, r1);
+    CHECK(op_after_byp.front().cached_tokens == 4);
+    CHECK(model.restore_calls[0] >= 2);
+    sess.Close(7);
+  }
+
+  // H3 regression (routed decode NoteRoute ordering + private routed skip + image digest isolation):
+  {
+    FakeDFlashModel model;
+    NemoSession sess(model, 128, /*draft=*/false, /*cache_mib=*/16, /*resume=*/true, /*slots=*/1);
+    OpenRequest r_routed;
+    r_routed.ids = {11, 22, 33, 44, kThinkStart};
+    r_routed.max_tokens = 2;
+    r_routed.spec = 7;
+    r_routed.default_stop = false;
+    r_routed.phases.in_thinking = true;
+    r_routed.phases.think_end_id = kThinkEnd;
+    r_routed.phases.think_moe_top_k = 14;
+    r_routed.phases.think_moe_start = 4;
+    r_routed.cache_control = "refresh";  // routed without reply_tenant -> private!
+    sess.Open(1, r_routed);
+    sess.Prefill(1, {}, 0, {});
+    model.df_end[0] = 5;
+    sess.SpecStep(1);
+    model.df_end[0] = 6;
+    // Private routed request must NOT have saved a snapshot into dflash_snaps_!
+    CHECK(model.save_calls[0] == 0);
+  }
+  {
+    // H3 regression: routed decode updates dflash_lineage.routes AFTER NoteRoute, so a native request
+    // with the same token prefix cannot restore routed DFlash KV.
+    FakeDFlashModel model;
+    model.allow_routed_reuse = true;
+    NemoSession sess(model, 128, /*draft=*/false, /*cache_mib=*/16, /*resume=*/true, /*slots=*/1);
+    OpenRequest r_routed;
+    r_routed.ids = {11, 22, 33, 44, kThinkStart};
+    r_routed.max_tokens = 2;
+    r_routed.spec = 7;
+    r_routed.default_stop = false;
+    r_routed.phases.in_thinking = true;
+    r_routed.phases.think_end_id = kThinkEnd;
+    r_routed.phases.think_moe_top_k = 14;
+    r_routed.phases.think_moe_start = 4;
+    sess.Open(1, r_routed);
+    auto ev_p = sess.Prefill(1, {}, 0, {});
+    model.df_end[0] = 5;
+    const int tok0 = ev_p.front().token;
+    auto ev_d = sess.SpecStep(1);
+    model.df_end[0] = 6;
+    const int tok1 = ev_d.front().token;
+    // Request 1 hit max_tokens=2 and auto-released (saving routed lineage snapshot).
+    // Now open a NATIVE request whose prompt includes the routed decode token: must NOT rewind/restore!
+    OpenRequest r_native;
+    r_native.ids = {11, 22, 33, 44, kThinkStart, tok0, tok1};
+    r_native.max_tokens = 2;
+    r_native.spec = 7;
+    r_native.default_stop = false;
+    const int resets_before = model.reset_calls[0];
+    const int rewinds_before = model.rewind_calls[0];
+    const int restores_before = model.restore_calls[0];
+    sess.Open(2, r_native);
+    CHECK(model.rewind_calls[0] == rewinds_before);
+    CHECK(model.restore_calls[0] == restores_before);
+    CHECK(model.reset_calls[0] == resets_before + 1);
+    sess.Close(2);
+  }
+  {
+    // Image digest mismatch: identical placeholder token IDs with different image digests must NOT reuse DFlash KV.
+    FakeDFlashModel model;
+    model.vision_enabled = true;
+    NemoSession sess(model, 128, /*draft=*/false, /*cache_mib=*/16, /*resume=*/true, /*slots=*/1);
+    const fs::path img_dir = fs::temp_directory_path() / "crucible-nemochonk-dflash2-img";
+    fs::create_directories(img_dir);
+    std::array<std::string, 2> paths, digests;
+    for (int i = 0; i < 2; ++i) {
+      paths[size_t(i)] = (img_dir / ("img" + std::to_string(i) + ".rgb")).string();
+      std::vector<uint8_t> rgb(28u * 56u * 3u, uint8_t(30 + i * 70));
+      std::ofstream(paths[size_t(i)], std::ios::binary)
+          .write(reinterpret_cast<const char*>(rgb.data()), std::streamsize(rgb.size()));
+      digests[size_t(i)] = ComputeImageDigest(28, 56, rgb.data(), rgb.size());
+    }
+    OpenRequest ri0;
+    ri0.ids = {1, 3, 10, 10, 13, 4, 7, 8};
+    ri0.max_tokens = 2;
+    ri0.spec = 7;
+    ri0.default_stop = false;
+    ri0.images = {{2, 28, 56, digests[0], paths[0]}};
+    sess.Open(1, ri0);
+    sess.Prefill(1, {}, 0, {});
+    model.df_end[0] = 8;
+    sess.Close(1);
+
+    OpenRequest ri1 = ri0;
+    ri1.images = {{2, 28, 56, digests[1], paths[1]}};
+    const int resets_before = model.reset_calls[0];
+    const int rewinds_before = model.rewind_calls[0];
+    const int restores_before = model.restore_calls[0];
+    sess.Open(2, ri1);
+    CHECK(model.rewind_calls[0] == rewinds_before);
+    CHECK(model.restore_calls[0] == restores_before);
+    CHECK(model.reset_calls[0] == resets_before + 1);
+    sess.Close(2);
+    std::error_code ec_img;
+    fs::remove_all(img_dir, ec_img);
+  }
+  {
+    // L2 regression: oversized expected snapshot skips SaveDFlash D2H copy entirely.
+    FakeDFlashModel model;
+    model.fake_expected_snap_bytes = 85ULL << 20;
+    NemoSession sess(model, 128, /*draft=*/false, /*cache_mib=*/16, /*resume=*/true, /*slots=*/1);
+    OpenRequest r;
+    r.ids = {11, 22, 33, 44};
+    r.max_tokens = 2;
+    r.spec = 7;
+    r.default_stop = false;
+    sess.Open(1, r);
+    sess.Prefill(1, {}, 0, {});
+    model.df_end[0] = 4;
+    sess.Close(1);
+    CHECK(model.save_calls[0] == 0);
+  }
+
+  // C1 regression: NarrowDFlashFork must preserve Branched() and all 8 parent indices.
+  {
+    crucible::dflash::TreeWindow<16, 15> tw;
+    tw.tokens[0] = 1;
+    tw.Add(0, 2);
+    tw.Add(0, 3);  // lateral sibling at depth 1
+    tw.Add(1, 4);
+    tw.Add(2, 5);
+    CHECK(tw.fork.Branched());
+    const TreeFork narrow = NarrowDFlashFork(tw.fork);
+    CHECK(narrow.Branched());
+    for (int i = 0; i < kTreeMaxRows; ++i) CHECK(narrow.parent[i] == tw.fork.parent[i]);
+    const DFlashTreeFork linear{};
+    CHECK(!NarrowDFlashFork(linear).Branched());
+  }
+
+  // H4 + M3 regression: DFlash2 extra-slot KV reservation and 672 MiB workspace constant.
+  {
+    CHECK(kNemoDFlashWorkspaceBytes == (672ULL << 20));
+    const uint64_t kv80 = 80ULL << 20;
+    CHECK(NemoDFlashExtraSlotBytes(kv80, 1) == 0ULL);
+    CHECK(NemoDFlashExtraSlotBytes(kv80, 8) == 7ULL * kv80);
+  }
+
+  // M1 regression: invalid head_dim, selector_rank > 256, and unsupported EXL3 K fail closed.
+  {
+    NemoDFlashGeometry g = kNemoDFlashTlwu;
+    g.head_dim = 16;
+    CHECK(!g.IsValid());
+    g.head_dim = 48;
+    CHECK(!g.IsValid());
+    g = kNemoDFlashTlwu;
+    g.selector_rank = 384;
+    CHECK(!g.IsValid());
+    CHECK(!dflash2_pack_detail::IsSupportedNemoDFlashExl3K(1));
+    CHECK(!dflash2_pack_detail::IsSupportedNemoDFlashExl3K(7));
+    for (int k : {2, 3, 4, 5, 6, 8}) CHECK(dflash2_pack_detail::IsSupportedNemoDFlashExl3K(k));
+  }
+
+  // H2 regression: mixed-window (sliding < global) commit, rewind, save, restore, atomic fail, and copy.
+  {
+    NemoDFlashGeometry g{};
+    g.hidden = 64;
+    g.layers = 2;
+    g.q_heads = 2;
+    g.kv_heads = 2;
+    g.head_dim = 32;
+    g.intermediate = 128;
+    g.vocab = 64;
+    g.block_size = 4;
+    g.conv_taps = 2;
+    g.conv_group_size = 16;
+    g.selector_rank = 32;
+    g.selector_top_k = 8;
+    g.mask_token_id = 3;
+    g.is_causal = false;
+    g.sliding_window = 16;
+    g.global_window = 32;
+    g.layer_is_full[1] = true;
+    g.tap_mode = NemoDFlashTapMode::kReadout;
+    g.num_taps = 2;
+    g.target_layer_ids = {5, 72};
+    g.rms_norm_eps = 1e-6f;
+    g.rope_theta = 10000.0f;
+    g.output_multiplier = 1.0f;
+    g.max_context = 128;
+    CHECK(g.ResolveTapSublayers() && g.IsValid(/*allow_synthetic_target=*/true));
+
+    std::mt19937 rng_h2(2026);
+    const fs::path p_h2 = fs::temp_directory_path() / "crucible-nemochonk-dflash2-h2.safetensors";
+    WriteSafetensors(p_h2, BuildSyntheticPack(g, false, false, 0, rng_h2));
+    const auto w_h2 = LoadNemoDFlashWeights(p_h2.string(), g, /*allow_synthetic_target=*/true);
+    std::error_code ec_h2;
+    fs::remove(p_h2, ec_h2);
+
+    std::vector<float> feats(40u * size_t(g.FeatureWidth()), 0.25f);
+    for (size_t i = 0; i < feats.size(); ++i) feats[i] = std::sin(float(i) * 0.01f);
+
+    NemoDFlashCpuState st(g);
+    CommitNemoDFlashContext(w_h2, feats.data(), 40, 0, &st);
+    CHECK(st.end == 40);
+    CHECK(st.RowsAtLayer(0, 40) == 16);
+    CHECK(st.RowsAtLayer(1, 40) == 32);
+
+    // Save snapshot at end=40 before rewinding; layer 0 has [24..40) (16 rows), layer 1 has [8..40) (32 rows).
+    DFlashKvSnapshot snap;
+    CHECK(st.SaveSnapshot(snap));
+    CHECK(st.ExpectedSnapshotBytes() == snap.Bytes());
+    CHECK(snap.layer_rows[0] == 16 && snap.layer_rows[1] == 32);
+
+    // Rewind to target_end = 28: layer 0 has ONLY 28 - 24 = 4 intact rows; layer 1 has 28 - 8 = 20 intact rows!
+    CHECK(st.Rewind(28));
+    CHECK(st.RowsAtLayer(0, 28) == 4);
+    CHECK(st.RowsAtLayer(1, 28) == 20);
+    // Out-of-range rewind (target_end <= oldest=24) fails atomically without mutating state.
+    CHECK(!st.Rewind(24));
+    CHECK(st.end == 28 && st.RowsAtLayer(0, 28) == 4 && st.RowsAtLayer(1, 28) == 20);
+
+    // Restore snapshot at target_end = 26 onto a fresh state: layer 0 gets 2 rows, layer 1 gets 18 rows!
+    NemoDFlashCpuState restored(g);
+    CHECK(restored.RestoreSnapshot(snap, 26));
+    CHECK(restored.end == 26);
+    CHECK(restored.RowsAtLayer(0, 26) == 2);
+    CHECK(restored.RowsAtLayer(1, 26) == 18);
+    // Atomic failure: restoring at target_end = 24 (layer 0 expired) must NOT overwrite `restored`!
+    CHECK(!restored.RestoreSnapshot(snap, 24));
+    CHECK(restored.end == 26 && restored.RowsAtLayer(0, 26) == 2 && restored.RowsAtLayer(1, 26) == 18);
+
+    // CopyFrom duplicates full state cleanly.
+    NemoDFlashCpuState copied(g);
+    copied.CopyFrom(restored);
+    CHECK(copied.end == 26 && copied.RowsAtLayer(0, 26) == 2 && copied.RowsAtLayer(1, 26) == 18);
+    CHECK(copied.k == restored.k && copied.v == restored.v);
   }
 }
 

@@ -8,6 +8,7 @@
 #include "../../runtime/dflash_accept.h"
 #include "../../runtime/dflash_tree.h"
 #include "dflash2_pack.h"
+#include "model.h"
 
 #include <algorithm>
 #include <array>
@@ -21,6 +22,7 @@ namespace crucible::nemochonk {
 struct NemoDFlashCpuState {
   NemoDFlashGeometry geom;
   std::array<size_t, kDFlashMaxLayers> layer_elem_off = {};
+  std::array<int, kDFlashMaxLayers> layer_valid = {};
   std::vector<uint16_t> k, v;
   int end = 0;
   int valid = 0;
@@ -41,6 +43,7 @@ struct NemoDFlashCpuState {
   void Reset() noexcept {
     end = 0;
     valid = 0;
+    layer_valid.fill(0);
     std::fill(k.begin(), k.end(), 0);
     std::fill(v.begin(), v.end(), 0);
   }
@@ -49,12 +52,117 @@ struct NemoDFlashCpuState {
 
   int RowsAtLayer(int layer, int pos) const noexcept {
     if (end != pos || layer < 0 || layer >= geom.layers) return 0;
-    return std::min(valid, geom.LayerWindow(layer));
+    return std::min(layer_valid[size_t(layer)], geom.LayerWindow(layer));
   }
 
   size_t RowOffset(int layer, int pos) const noexcept {
     const int win = geom.LayerWindow(layer);
     return layer_elem_off[size_t(layer)] + size_t(pos % win) * size_t(geom.KvDim());
+  }
+
+  bool Rewind(int target_end) noexcept {
+    if (target_end < 0 || target_end > end) return false;
+    if (target_end == end) return true;
+    if (target_end == 0) {
+      Reset();
+      return true;
+    }
+    std::array<int, kDFlashMaxLayers> next_valid = {};
+    int max_v = 0;
+    for (int l = 0; l < geom.layers; ++l) {
+      const int oldest = end - layer_valid[size_t(l)];
+      if (target_end <= oldest) return false;
+      next_valid[size_t(l)] = target_end - oldest;
+      if (next_valid[size_t(l)] > max_v) max_v = next_valid[size_t(l)];
+    }
+    layer_valid = next_valid;
+    end = target_end;
+    valid = max_v;
+    return true;
+  }
+
+  size_t ExpectedSnapshotBytes() const noexcept {
+    if (valid <= 0 || end <= 0) return 0;
+    size_t total_elems = 0;
+    for (int l = 0; l < geom.layers; ++l) {
+      total_elems += size_t(std::min(layer_valid[size_t(l)], geom.LayerWindow(l))) * size_t(geom.KvDim());
+    }
+    return total_elems * 2u * sizeof(uint16_t);
+  }
+
+  bool SaveSnapshot(DFlashKvSnapshot& out) const {
+    if (valid <= 0 || end <= 0) return false;
+    out = {};
+    out.end = end;
+    out.valid = valid;
+    out.layers = geom.layers;
+    out.kv_dim = geom.KvDim();
+    size_t total = 0;
+    for (int l = 0; l < geom.layers; ++l) {
+      out.layer_rows[size_t(l)] = std::min(layer_valid[size_t(l)], geom.LayerWindow(l));
+      total += size_t(out.layer_rows[size_t(l)]) * size_t(out.kv_dim);
+    }
+    out.k.resize(total);
+    out.v.resize(total);
+    size_t dst = 0;
+    for (int l = 0; l < geom.layers; ++l) {
+      const int rows = out.layer_rows[size_t(l)];
+      const int first_pos = end - rows;
+      for (int r = 0; r < rows; ++r) {
+        const size_t src = RowOffset(l, first_pos + r);
+        std::copy_n(k.data() + src, out.kv_dim, out.k.data() + dst);
+        std::copy_n(v.data() + src, out.kv_dim, out.v.data() + dst);
+        dst += size_t(out.kv_dim);
+      }
+    }
+    return true;
+  }
+
+  bool RestoreSnapshot(const DFlashKvSnapshot& snap, int target_end) {
+    if (target_end <= 0 || target_end > snap.end || snap.valid <= 0) return false;
+    if (snap.layers != geom.layers || snap.kv_dim != geom.KvDim()) return false;
+    size_t expected_elems = 0;
+    std::array<int, kDFlashMaxLayers> next_valid = {};
+    int max_v = 0;
+    for (int l = 0; l < geom.layers; ++l) {
+      const int saved_rows = snap.layer_rows[size_t(l)];
+      if (saved_rows <= 0 || saved_rows > snap.end) return false;
+      const int layer_oldest = snap.end - saved_rows;
+      if (target_end <= layer_oldest) return false;
+      const int n_keep = std::min(geom.LayerWindow(l), target_end - layer_oldest);
+      next_valid[size_t(l)] = n_keep;
+      if (n_keep > max_v) max_v = n_keep;
+      expected_elems += size_t(saved_rows) * size_t(snap.kv_dim);
+    }
+    if (snap.k.size() != expected_elems || snap.v.size() != expected_elems) return false;
+
+    size_t layer_base = 0;
+    for (int l = 0; l < geom.layers; ++l) {
+      const int saved_rows = snap.layer_rows[size_t(l)];
+      const int layer_oldest = snap.end - saved_rows;
+      const int n_keep = next_valid[size_t(l)];
+      const int first_pos = target_end - n_keep;
+      for (int r = 0; r < n_keep; ++r) {
+        const size_t src = layer_base + size_t(first_pos + r - layer_oldest) * size_t(snap.kv_dim);
+        const size_t dst = RowOffset(l, first_pos + r);
+        std::copy_n(snap.k.data() + src, snap.kv_dim, k.data() + dst);
+        std::copy_n(snap.v.data() + src, snap.kv_dim, v.data() + dst);
+      }
+      layer_base += size_t(saved_rows) * size_t(snap.kv_dim);
+    }
+    layer_valid = next_valid;
+    end = target_end;
+    valid = max_v;
+    return true;
+  }
+
+  void CopyFrom(const NemoDFlashCpuState& src) {
+    if (!(geom == src.geom)) throw std::invalid_argument("nemochonk dflash2: state geometry mismatch");
+    k = src.k;
+    v = src.v;
+    layer_valid = src.layer_valid;
+    end = src.end;
+    valid = src.valid;
   }
 };
 
@@ -182,7 +290,14 @@ inline void CommitNemoDFlashContext(const NemoDFlashHostWeights& w, const float*
       }
     }
   }
-  st->valid = std::min(g.MaxLayerWindow(), st->RowsAt(pos0) + n);
+  int max_v = 0;
+  for (int l = 0; l < g.layers; ++l) {
+    const int prev = (st->end == pos0) ? st->layer_valid[size_t(l)] : 0;
+    const int nv = std::min(g.LayerWindow(l), prev + n);
+    st->layer_valid[size_t(l)] = nv;
+    if (nv > max_v) max_v = nv;
+  }
+  st->valid = max_v;
   st->end = pos0 + n;
 }
 

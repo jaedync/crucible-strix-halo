@@ -212,6 +212,10 @@ inline void RequireFloat(const NemoDFlashSafetensorsHeader& h, const std::string
   if (ti.shape != shape) throw std::runtime_error("nemochonk dflash2: shape mismatch on " + name);
 }
 
+inline constexpr bool IsSupportedNemoDFlashExl3K(int k) noexcept {
+  return k == 2 || k == 3 || k == 4 || k == 5 || k == 6 || k == 8;
+}
+
 inline NemoDFlashExl3Meta ValidateExl3(const NemoDFlashSafetensorsHeader& h, std::ifstream& f,
                                        const std::string& prefix, int in_dim, int out_dim) {
   if ((in_dim % 128) != 0 || (out_dim % 128) != 0) {
@@ -225,7 +229,7 @@ inline NemoDFlashExl3Meta ValidateExl3(const NemoDFlashSafetensorsHeader& h, std
     throw std::runtime_error("nemochonk dflash2: bad trellis shape/dtype on " + prefix);
   }
   const int k = crucible::exl3_host::WidthCodeFromTrellisWords(tr.shape[2]);
-  if (!crucible::exl3_host::IsSupportedHostExl3K(k)) {
+  if (!crucible::exl3_host::IsSupportedHostExl3K(k) || !IsSupportedNemoDFlashExl3K(k)) {
     throw std::runtime_error("nemochonk dflash2: unsupported EXL3 K on " + prefix);
   }
   if (suh.dtype != "F16" || suh.shape != std::vector<int64_t>{in_dim}) {
@@ -432,7 +436,16 @@ inline NemoDFlashHostWeights LoadNemoDFlashWeights(const std::string& path, cons
   return w;
 }
 
-inline constexpr uint64_t kNemoDFlashWorkspaceBytes = 640ULL << 20;
+inline constexpr uint64_t kNemoDFlashWorkspaceBytes = 672ULL << 20;
+
+inline constexpr uint64_t NemoDFlashExtraSlotBytes(uint64_t kv_bytes_per_slot, int slots) noexcept {
+  if (slots <= 1 || kv_bytes_per_slot == 0) return 0;
+  const uint64_t extra = uint64_t(slots - 1);
+  if (kv_bytes_per_slot > std::numeric_limits<uint64_t>::max() / extra) {
+    return std::numeric_limits<uint64_t>::max();
+  }
+  return extra * kv_bytes_per_slot;
+}
 
 inline uint64_t NemoDFlashReservationBytes(const std::string& dir, int slots = 1,
                                            bool allow_synthetic_target = false,

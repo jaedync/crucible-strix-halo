@@ -431,7 +431,7 @@ inline void Network::DecodeBatchWide(std::span<const DecodeRow> rows, const Acce
       dflash_wide_verify_ = true;
       dflash_wide_fork_ = fork;
     } else if (fork.Branched()) {
-      for (int i = 0; i < kTreeMaxRows; ++i) fork_.parent[i] = fork.parent[i];
+      fork_ = NarrowDFlashFork(fork);
     }
 
     struct RestoreDump {

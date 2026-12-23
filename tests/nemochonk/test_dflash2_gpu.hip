@@ -652,6 +652,156 @@ void TestWideGdpTree16() {
   std::printf("  [WideGdpTree16] bit-exact match across all 14 accepted lateral-branch rows & recurrent state!\n");
 }
 
+void TestFastModeBranchedM8() {
+  // C1 regression: fast-mode (!exact_) M <= 8 branched tree verify must preserve fork_.branched = true
+  // through NarrowDFlashFork -> kernels::gdp_detail::scan<512, true, false, true, false> and attention masks.
+  constexpr int M = 8;
+  dflash::TreeWindow<16, 15> tw;
+  tw.tokens[0] = 10;
+  tw.Add(0, 20);  // row 1 (parent 0)
+  tw.Add(0, 30);  // row 2 (parent 0, lateral sibling of row 1!)
+  tw.Add(1, 40);  // row 3 (parent 1)
+  tw.Add(2, 50);  // row 4 (parent 2)
+  tw.Add(2, 60);  // row 5 (parent 2, lateral sibling of row 4!)
+  tw.Add(4, 70);  // row 6 (parent 4)
+  tw.Add(5, 80);  // row 7 (parent 5, lateral path 0 -> 2 -> 5 -> 7!)
+  CHECK(tw.Valid() && tw.count == M && tw.fork.Branched());
+
+  const TreeFork fork8 = NarrowDFlashFork(tw.fork);
+  CHECK(fork8.Branched());
+  for (int r = 0; r < M; ++r) {
+    for (int j = 0; j < M; ++j) {
+      CHECK(fork8.IsAncestor(j, r) == tw.fork.IsAncestor(j, r));
+      CHECK(fork8.Key(r, j) == tw.fork.Key(r, j));
+    }
+  }
+
+  std::mt19937 rng(888);
+  std::normal_distribution<float> nd(0.0f, 0.15f);
+  std::vector<float> qkv_gate(size_t(M) * size_t(kernels::kGdpInput));
+  std::vector<float> decay_beta(size_t(M) * size_t(kernels::kGdpLogits));
+  for (float& v : qkv_gate) v = NemoDFlashRoundBf16(nd(rng));
+  for (float& v : decay_beta) v = NemoDFlashRoundBf16(nd(rng));
+
+  std::vector<uint16_t> conv(size_t(kernels::kGdpChannels) * 4u);
+  std::vector<uint16_t> o_norm(static_cast<size_t>(kernels::kGdpOutput));
+  std::vector<float> a_log(static_cast<size_t>(kernels::kGdpHeads));
+  std::vector<float> dt_bias(static_cast<size_t>(kernels::kGdpHeads));
+  for (uint16_t& b : conv) b = NemoDFlashF32ToBf16(nd(rng));
+  for (uint16_t& b : o_norm) b = NemoDFlashF32ToBf16(1.0f + nd(rng));
+  for (float& v : a_log) v = -1.0f + nd(rng);
+  for (float& v : dt_bias) v = nd(rng);
+
+  DevBuf d_qkv, d_db, d_out_tree, d_out_linear_bug, d_out_seq, d_conv, d_onorm, d_alog, d_dt;
+  d_qkv.Upload(qkv_gate.data(), qkv_gate.size() * sizeof(float));
+  d_db.Upload(decay_beta.data(), decay_beta.size() * sizeof(float));
+  d_out_tree.Alloc(size_t(M) * size_t(kernels::kGdpOutput) * sizeof(float));
+  d_out_linear_bug.Alloc(size_t(M) * size_t(kernels::kGdpOutput) * sizeof(float));
+  d_conv.Upload(conv.data(), conv.size() * sizeof(uint16_t));
+  d_onorm.Upload(o_norm.data(), o_norm.size() * sizeof(uint16_t));
+  d_alog.Upload(a_log.data(), a_log.size() * sizeof(float));
+  d_dt.Upload(dt_bias.data(), dt_bias.size() * sizeof(float));
+
+  const size_t live_bytes = size_t(kernels::kGdpLiveFloats) * sizeof(float);
+  const size_t saved_bytes = size_t(kernels::kGdpWindowFloats) * sizeof(float);
+  DevBuf d_live, d_saved_tree, d_saved_bug, d_saved_seq;
+  d_live.Alloc(live_bytes);
+  d_live.Zero();
+  d_saved_tree.Alloc(saved_bytes);
+  d_saved_bug.Alloc(saved_bytes);
+  d_saved_seq.Alloc(saved_bytes);
+
+  kernels::GdpWeights gw{d_conv.As<uint16_t>(), d_onorm.As<uint16_t>(), d_alog.As<float>(), d_dt.As<float>()};
+  kernels::GdpState init_st{d_live.As<float>(), d_live.As<float>() + kernels::kGdpMatrix};
+  kernels::GdpState dst_tree{d_saved_tree.As<float>(),
+                             d_saved_tree.As<float>() + kernels::kGdpWindowRows * kernels::kGdpMatrix};
+  kernels::GdpState dst_bug{d_saved_bug.As<float>(),
+                            d_saved_bug.As<float>() + kernels::kGdpWindowRows * kernels::kGdpMatrix};
+  kernels::GdpState dst_seq{d_saved_seq.As<float>(),
+                            d_saved_seq.As<float>() + kernels::kGdpWindowRows * kernels::kGdpMatrix};
+
+  kernels::GdpRows io_tree{d_qkv.As<float>(), d_db.As<float>(), d_out_tree.As<float>(),
+                           kernels::kGdpInput, kernels::kGdpLogits, kernels::kGdpOutput, true};
+  kernels::GdpRows io_bug{d_qkv.As<float>(), d_db.As<float>(), d_out_linear_bug.As<float>(),
+                          kernels::kGdpInput, kernels::kGdpLogits, kernels::kGdpOutput, true};
+
+  // Branched fast-mode M <= 8 kernel (Tree=true) vs unbranched bug (Tree=false).
+  kernels::gdp_detail::scan<512, true, false, true, false><<<kernels::kGdpHeads, 512>>>(
+      M, gw, io_tree, init_st, dst_tree, nullptr, 0, fork8, {});
+  CheckHip(hipGetLastError(), "FastModeBranchedM8 scan tree");
+  kernels::gdp_detail::scan<512, true, false, false, false><<<kernels::kGdpHeads, 512>>>(
+      M, gw, io_bug, init_st, dst_bug, nullptr, 0, {}, {});
+  CheckHip(hipGetLastError(), "FastModeBranchedM8 scan unbranched");
+
+  // Sequential reference along lateral path 0 -> 2 -> 5 -> 7.
+  const int win_last = 7;
+  int8_t path[8];
+  const int depth = fork8.Path(win_last, path);
+  CHECK(depth == 3 && path[0] == 0 && path[1] == 2 && path[2] == 5 && path[3] == 7);
+  std::vector<float> seq_qkv(size_t(depth + 1) * size_t(kernels::kGdpInput));
+  std::vector<float> seq_db(size_t(depth + 1) * size_t(kernels::kGdpLogits));
+  for (int d = 0; d <= depth; ++d) {
+    const int src = int(path[d]);
+    std::memcpy(seq_qkv.data() + size_t(d) * kernels::kGdpInput, qkv_gate.data() + size_t(src) * kernels::kGdpInput,
+                size_t(kernels::kGdpInput) * sizeof(float));
+    std::memcpy(seq_db.data() + size_t(d) * kernels::kGdpLogits, decay_beta.data() + size_t(src) * kernels::kGdpLogits,
+                size_t(kernels::kGdpLogits) * sizeof(float));
+  }
+  DevBuf d_sqkv, d_sdb;
+  d_sqkv.Upload(seq_qkv.data(), seq_qkv.size() * sizeof(float));
+  d_sdb.Upload(seq_db.data(), seq_db.size() * sizeof(float));
+  d_out_seq.Alloc(size_t(depth + 1) * size_t(kernels::kGdpOutput) * sizeof(float));
+  kernels::GdpRows io_seq{d_sqkv.As<float>(), d_sdb.As<float>(), d_out_seq.As<float>(),
+                          kernels::kGdpInput, kernels::kGdpLogits, kernels::kGdpOutput, true};
+  kernels::gdp_detail::scan<512, true, false, false, false><<<kernels::kGdpHeads, 512>>>(
+      depth + 1, gw, io_seq, init_st, dst_seq, nullptr, 0, {}, {});
+  CheckHip(hipGetLastError(), "FastModeBranchedM8 scan seq");
+  CheckHip(hipDeviceSynchronize(), "FastModeBranchedM8 sync");
+
+  std::vector<float> out_tree(size_t(M) * size_t(kernels::kGdpOutput));
+  std::vector<float> out_bug(size_t(M) * size_t(kernels::kGdpOutput));
+  std::vector<float> out_seq(size_t(depth + 1) * size_t(kernels::kGdpOutput));
+  CheckHip(hipMemcpy(out_tree.data(), d_out_tree.ptr, out_tree.size() * sizeof(float), hipMemcpyDeviceToHost),
+           "out_tree");
+  CheckHip(hipMemcpy(out_bug.data(), d_out_linear_bug.ptr, out_bug.size() * sizeof(float), hipMemcpyDeviceToHost),
+           "out_bug");
+  CheckHip(hipMemcpy(out_seq.data(), d_out_seq.ptr, out_seq.size() * sizeof(float), hipMemcpyDeviceToHost), "out_seq");
+
+  float max_bug_diff = 0.0f;
+  for (int d = 0; d <= depth; ++d) {
+    const int src = int(path[d]);
+    for (int c = 0; c < kernels::kGdpOutput; ++c) {
+      const float vt = out_tree[size_t(src) * kernels::kGdpOutput + c];
+      const float vs = out_seq[size_t(d) * kernels::kGdpOutput + c];
+      const float vb = out_bug[size_t(src) * kernels::kGdpOutput + c];
+      CHECK(vt == vs);
+      if (d >= 1) max_bug_diff = std::max(max_bug_diff, std::fabs(vb - vs));
+    }
+  }
+  CHECK(max_bug_diff > 1e-4f);  // Confirms C1 unbranched bug indeed contaminates lateral siblings!
+
+  // Verify saved matrix and 3 conv history slots at win_last=7 match sequential depth=3 bit-for-bit!
+  std::vector<float> sav_tree(kernels::kGdpWindowFloats), sav_seq(kernels::kGdpWindowFloats);
+  CheckHip(hipMemcpy(sav_tree.data(), d_saved_tree.ptr, saved_bytes, hipMemcpyDeviceToHost), "sav_tree");
+  CheckHip(hipMemcpy(sav_seq.data(), d_saved_seq.ptr, saved_bytes, hipMemcpyDeviceToHost), "sav_seq");
+  for (int i = 0; i < kernels::kGdpMatrix; ++i) {
+    CHECK(sav_tree[size_t(win_last) * kernels::kGdpMatrix + i] == sav_seq[size_t(depth) * kernels::kGdpMatrix + i]);
+  }
+  int s0 = 0, s1 = 0, s2 = 0;
+  fork8.HistorySlots(win_last, s0, s1, s2);
+  const int slots_tree[3] = {s0, s1, s2};
+  const int slots_seq[3] = {depth + 2, depth + 1, depth};
+  const size_t hist_base = size_t(kernels::kGdpWindowRows) * kernels::kGdpMatrix;
+  for (int k = 0; k < 3; ++k) {
+    for (int c = 0; c < kernels::kGdpChannels; ++c) {
+      CHECK(sav_tree[hist_base + size_t(slots_tree[k]) * kernels::kGdpChannels + c] ==
+            sav_seq[hist_base + size_t(slots_seq[k]) * kernels::kGdpChannels + c]);
+    }
+  }
+  std::printf("  [FastModeBranchedM8] bit-exact match on M=8 lateral branch (unbranched bug diff=%.4f) OK!\n",
+              max_bug_diff);
+}
+
 }  // namespace
 
 int main() {
@@ -675,6 +825,7 @@ int main() {
   TestFusedQ4ScreenTopK();
   TestBatchedC4AndHipGraphAndAdaptive();
   TestWideGdpTree16();
+  TestFastModeBranchedM8();
 
   std::puts("nemochonk_dflash2_gpu: PASS");
   return 0;

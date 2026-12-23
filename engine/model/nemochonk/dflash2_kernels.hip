@@ -2259,8 +2259,14 @@ void LaunchCommitContextFp32(const GpuWeightsRef& w, const float* feats_fp32, in
       CheckHip(hipGetLastError(), "CtxKvWriteKernel");
     }
   }
-  const int prev_valid = (slot.end == pos0) ? slot.valid : 0;
-  slot.valid = std::min(g.MaxLayerWindow(), prev_valid + count);
+  int max_v = 0;
+  for (int l = 0; l < g.layers; ++l) {
+    const int prev = (slot.end == pos0) ? slot.layer_valid[size_t(l)] : 0;
+    const int nv = std::min(g.LayerWindow(l), prev + count);
+    slot.layer_valid[size_t(l)] = nv;
+    if (nv > max_v) max_v = nv;
+  }
+  slot.valid = max_v;
   slot.end = pos0 + count;
 }
 

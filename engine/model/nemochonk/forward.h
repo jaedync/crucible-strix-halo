@@ -587,6 +587,30 @@ class Network final : public Model {
   bool HasDFlash() const override { return dflash_active_; }
   int DFlashMaxSpec() const override { return dflash_active_ ? dflash_geom_.Proposals() : 0; }
   bool DFlashTreeEnabled() const override { return dflash_active_ && dflash_tree_; }
+  uint64_t DFlashKvBytesPerSlot() const override { return dflash_active_ ? dflash_geom_.RingKvBytesPerSlot() : 0; }
+  size_t DFlashExpectedSnapshotBytes(int slot) const override {
+    if (!dflash_active_ || slot < 0 || slot >= kMaxSlots || !slots_[slot]) return 0;
+#ifdef __HIPCC__
+    return dflash_gpu_ ? dflash_gpu_->ExpectedSnapshotBytes(slot) : 0;
+#else
+    return slots_[slot]->dflash_cpu ? slots_[slot]->dflash_cpu->ExpectedSnapshotBytes() : 0;
+#endif
+  }
+  bool CopyDFlash(int dst_slot, int src_slot) override {
+    if (!dflash_active_ || dst_slot < 0 || dst_slot >= kMaxSlots || src_slot < 0 || src_slot >= kMaxSlots ||
+        !slots_[dst_slot] || !slots_[src_slot]) {
+      return false;
+    }
+#ifdef __HIPCC__
+    return dflash_gpu_ ? dflash_gpu_->CopySlot(dst_slot, src_slot) : false;
+#else
+    auto* dst = slots_[dst_slot]->dflash_cpu.get();
+    const auto* src = slots_[src_slot]->dflash_cpu.get();
+    if (!dst || !src) return false;
+    dst->CopyFrom(*src);
+    return true;
+#endif
+  }
   void ResetDFlash(int slot) override {
     if (!dflash_active_ || slot < 0 || slot >= kMaxSlots || !slots_[slot]) return;
 #ifdef __HIPCC__
@@ -600,17 +624,7 @@ class Network final : public Model {
 #ifdef __HIPCC__
     return dflash_gpu_ ? dflash_gpu_->RewindSlot(slot, target_end) : false;
 #else
-    auto* st = slots_[slot]->dflash_cpu.get();
-    if (!st) return false;
-    if (target_end == st->end) return true;
-    if (target_end > st->end) return false;
-    int min_win = dflash_geom_.MaxLayerWindow();
-    for (int l = 0; l < dflash_geom_.layers; ++l) min_win = std::min(min_win, dflash_geom_.LayerWindow(l));
-    const int oldest_intact = std::max(st->end - st->valid, st->end - min_win);
-    if (target_end < oldest_intact) return false;
-    st->end = target_end;
-    st->valid = target_end - oldest_intact;
-    return true;
+    return slots_[slot]->dflash_cpu ? slots_[slot]->dflash_cpu->Rewind(target_end) : false;
 #endif
   }
   bool SaveDFlash(int slot, DFlashKvSnapshot& out) override {
@@ -618,32 +632,7 @@ class Network final : public Model {
 #ifdef __HIPCC__
     return dflash_gpu_ ? dflash_gpu_->SaveSlot(slot, out) : false;
 #else
-    const auto* st = slots_[slot]->dflash_cpu.get();
-    if (!st || st->valid <= 0 || st->end <= 0) return false;
-    out = {};
-    out.end = st->end;
-    out.valid = st->valid;
-    out.layers = dflash_geom_.layers;
-    out.kv_dim = dflash_geom_.KvDim();
-    size_t total = 0;
-    for (int l = 0; l < dflash_geom_.layers; ++l) {
-      out.layer_rows[size_t(l)] = std::min(st->valid, dflash_geom_.LayerWindow(l));
-      total += size_t(out.layer_rows[size_t(l)]) * size_t(out.kv_dim);
-    }
-    out.k.resize(total);
-    out.v.resize(total);
-    size_t dst = 0;
-    for (int l = 0; l < dflash_geom_.layers; ++l) {
-      const int rows = out.layer_rows[size_t(l)];
-      const int first_pos = st->end - rows;
-      for (int r = 0; r < rows; ++r) {
-        const size_t src = st->RowOffset(l, first_pos + r);
-        std::copy_n(st->k.data() + src, out.kv_dim, out.k.data() + dst);
-        std::copy_n(st->v.data() + src, out.kv_dim, out.v.data() + dst);
-        dst += size_t(out.kv_dim);
-      }
-    }
-    return true;
+    return slots_[slot]->dflash_cpu ? slots_[slot]->dflash_cpu->SaveSnapshot(out) : false;
 #endif
   }
   bool RestoreDFlash(int slot, const DFlashKvSnapshot& snap, int target_end) override {
@@ -651,30 +640,7 @@ class Network final : public Model {
 #ifdef __HIPCC__
     return dflash_gpu_ ? dflash_gpu_->RestoreSlot(slot, snap, target_end) : false;
 #else
-    auto* st = slots_[slot]->dflash_cpu.get();
-    if (!st || target_end <= 0 || target_end > snap.end || snap.valid <= 0) return false;
-    if (snap.layers != dflash_geom_.layers || snap.kv_dim != dflash_geom_.KvDim()) return false;
-    const int snap_oldest = snap.end - snap.valid;
-    if (target_end <= snap_oldest) return false;
-    size_t layer_base = 0;
-    for (int l = 0; l < dflash_geom_.layers; ++l) {
-      const int saved_rows = snap.layer_rows[size_t(l)];
-      const int layer_oldest = snap.end - saved_rows;
-      if (target_end <= layer_oldest) return false;
-      const int win = dflash_geom_.LayerWindow(l);
-      const int n_keep = std::min(win, target_end - layer_oldest);
-      const int first_pos = target_end - n_keep;
-      for (int r = 0; r < n_keep; ++r) {
-        const size_t src = layer_base + size_t(first_pos + r - layer_oldest) * size_t(snap.kv_dim);
-        const size_t dst = st->RowOffset(l, first_pos + r);
-        std::copy_n(snap.k.data() + src, snap.kv_dim, st->k.data() + dst);
-        std::copy_n(snap.v.data() + src, snap.kv_dim, st->v.data() + dst);
-      }
-      layer_base += size_t(saved_rows) * size_t(snap.kv_dim);
-    }
-    st->end = target_end;
-    st->valid = std::min(dflash_geom_.MaxLayerWindow(), target_end - snap_oldest);
-    return true;
+    return slots_[slot]->dflash_cpu ? slots_[slot]->dflash_cpu->RestoreSnapshot(snap, target_end) : false;
 #endif
   }
   bool AblateRequestMode() const override { return ablation_active_ && ablate_request_mode_; }
