@@ -738,17 +738,19 @@ class BadDownloadTest(InstallTestCase):
 
 
 def cut_points(text):
-    """Every line start, every byte of the first word of each line and the byte after it (the whole text runs)."""
+    """Every line start, every byte of the first word of each line and the byte after it (in UTF-8 byte offsets)."""
+    data = text.encode("utf-8")
     points, pos = set(), 0
     for line in text.splitlines(keepends=True):
         word = re.match(r"[ \t]*[^\s;(){}|&<>]*", line)
-        points.update(range(pos, pos + word.end() + 1))
-        pos += len(line)
-    return sorted(p for p in points if p < len(text))
+        word_bytes = len(line[:word.end()].encode("utf-8"))
+        points.update(range(pos, pos + word_bytes + 1))
+        pos += len(line.encode("utf-8"))
+    return sorted(p for p in points if p < len(data))
 
 
 def _brace_guarded_cut_points(text):
-    """For a script wrapped in one top-level `{ ... }` group, return (points, guarded_boundary):
+    """For a script wrapped in one top-level `{ ... }` group, return (points, guarded_boundary) in UTF-8 byte offsets:
     - every cut point before and on the opening `{` line (catches any command placed before `{`),
     - every single `}` character in (first_code, last_code) with zero regex masking (a `{ ... }` group
       cannot close early without parsing a `}` token; any premature closure exits 0 at that cut),
@@ -761,8 +763,9 @@ def _brace_guarded_cut_points(text):
     offsets = []
     pos = 0
     for ln in lines:
-        offsets.append((pos, pos + len(ln), ln))
-        pos += len(ln)
+        ln_bytes = len(ln.encode("utf-8"))
+        offsets.append((pos, pos + ln_bytes, ln))
+        pos += ln_bytes
     first_code = next((idx for idx, (_, _, ln) in enumerate(offsets) if ln.strip() and not ln.lstrip().startswith("#")), None)
     last_code = next((idx for idx in range(len(offsets) - 1, -1, -1) if offsets[idx][2].strip()), None)
     if first_code is None or last_code is None:
@@ -777,9 +780,10 @@ def _brace_guarded_cut_points(text):
     for idx in range(first_code + 1):
         start, end, ln = offsets[idx]
         word = re.match(r"[ \t]*[^\s;(){}|&<>]*", ln)
-        pts.update(range(start, start + word.end() + 1))
+        word_bytes = len(ln[:word.end()].encode("utf-8"))
+        pts.update(range(start, start + word_bytes + 1))
         pts.add(end)
-    # 2. Every single `}` character in the body before the final closing `}` (zero regex masking).
+    # 2. Every single `}` character in the body before the final closing `}` (zero regex masking, UTF-8 byte offsets).
     for idx in range(first_code + 1, last_code):
         start, _, ln = offsets[idx]
         if "}" in ln:
@@ -788,7 +792,7 @@ def _brace_guarded_cut_points(text):
                 hit = ln.find("}", search)
                 if hit < 0:
                     break
-                pts.add(start + hit + 1)
+                pts.add(start + len(ln[:hit + 1].encode("utf-8")))
                 search = hit + 1
         elif (idx - first_code) % 50 == 0:
             pts.add(start)
@@ -886,7 +890,9 @@ class TruncatedScriptTest(InstallTestCase):
             ("early close + comment + var", "#!/usr/bin/env bash\n{\nf() { :; }\n}\n# comment\nsums_hash=1\n{\n:\n}\n"),
             ("early close + blank + var + fn", "#!/usr/bin/env bash\n{\nf() { :; }\n}\n\nsums_hash=1\ng() {\n  :\n}\n"),
             ("early close after quoted ${x", "#!/usr/bin/env bash\n{\nf() { :; }\n: '${x'; }\nsums_hash=1\n{\n:\n}\n"),
+            ("early close after multibyte UTF-8", "#!/usr/bin/env bash\n# caf\u00e9 caf\u00e9 caf\u00e9\n{\nf() { :; }\n}\nsums_hash=1\n{\n:\n}\n"),
             ("unwrapped first word", "#!/usr/bin/env bash\nsums_hash=1\n"),
+            ("unwrapped first word after multibyte UTF-8", "#!/usr/bin/env bash\n# caf\u00e9 caf\u00e9\nsums_hash=1\n"),
         ):
             with self.subTest(label=label):
                 self.assertTrue(cuts_that_run(sample, self.w.t), f"missed unsafe truncation: {label}")
