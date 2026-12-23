@@ -56,3 +56,23 @@ A key is optional in the container. See [docs/DOCKER.md](docs/DOCKER.md).
 
 The switch that allows this works only when the file `/.dockerenv` or `/run/.containerenv` exists.
 Do not use `--network host` with no key: the container then opens the network of the host.
+
+## Threat model
+
+This section defines what Crucible defends against and what stays outside its scope.
+
+### In scope (defended by Crucible)
+
+- **Browser DNS rebinding against a local server:** Defended by strict `Host` header validation (`localhost`, `127.0.0.1`, `[::1]`, and the bind address) when no API key is configured.
+- **Accidental public exposure and unauthenticated connection floods:** Defended by refusing public or wildcard binds without `--api-key-file` (outside Docker), constant-time API key digest checks, 10-second header timeouts, and per-address unauthenticated slot caps.
+- **Credential leakage in logs and headers:** Defended by hashing the API key at startup, refusing credential header names for `--request-id-header`, and never logging prompt or output text in telemetry lines (`crucible_turn`, `crucible_prefill`, `crucible_decode`, `crucible_error`).
+- **Malformed or untrusted HTTP, JSON, tool, and sidecar inputs:** Defended by strict body size caps (`--max-body-mib`), fail-closed JSON and safetensors parsers, file size limits, and SHA-256 verification on pinned downloads and sidecars.
+- **Symlink traversal and cross-process corruption in managed directories:** Defended by regular-file and symlink refusal on `--state-dir`, `--out`, `--cache-dir`, and `--api-key-file`, `flock`-backed `.lock` ownership checks for sibling eviction (`engine/runtime/state_siblings.h`), and refusing to delete foreign files during `uninstall`.
+- **Cross-mode state leakage inside one server:** Defended by SHA-256 `StateTenant` isolation across stock, `-prime`, `--ablate`, router bias, and looped requests.
+
+### Out of scope (operator responsibility)
+
+- **Multi-tenant user isolation:** One API key grants full access to the server's sessions and prefix cache. Do not share one unproxied Crucible instance across mutually untrusted users.
+- **Transport encryption (TLS):** Crucible serves plain HTTP. Terminate TLS at a reverse proxy (see [docs/REMOTE_ACCESS.md](docs/REMOTE_ACCESS.md)) before exposing traffic over untrusted networks.
+- **Malicious local OS user or compromised model weights executing code:** Crucible runs as a normal unprivileged user and protects against malformed safetensors metadata, not against an attacker who already has shell access as that user or can replace local binaries.
+- **Tool execution:** Crucible only generates and validates tool-call JSON. It never executes tools on the host; the calling client enforces its own tool sandbox.
