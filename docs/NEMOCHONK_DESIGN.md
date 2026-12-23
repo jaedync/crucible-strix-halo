@@ -333,6 +333,11 @@ Projected vectors replace only `[IMG]` (`10`) embeddings before the three wide-r
 Prefix cache entries and live slot resume track `(offset, end, height, width, sha256_digest)` for each image.
 Follow-up turns reuse cached image KV without running the vision tower again, while distinct same-size images miss cleanly.
 
+In default mode (`CRUCIBLE_EXACT=0`), Pixtral self-attention uses BF16 WMMA for head dimension 128 when an image has at least 64 patches.
+It packs Q, K, and transposed V into recycled buffers inside the existing `528 MiB` vision scratch arena with no extra UMA allocation.
+Scores and online softmax stay in FP32, and unnormalized attention probabilities round to BF16 before the V product.
+`CRUCIBLE_EXACT=1`, other head dimensions, and images with fewer than 64 patches keep the original FP32 `VisionBidirectionalAttnKernel` path.
+
 ## UMA reservation
 
 The payload is 63,283,851,710 bytes. Vision accounts for 3,339,231,232 bytes. The text and draft tensors use 59,944,620,478 bytes before alignment.
@@ -393,6 +398,7 @@ python3 -m pytest -q tests/nemochonk
 cmake --build build --target nemochonk_gpu_tests crucible_plugin_nemochonk
 python3 tests/nemochonk/test_nemochonk_parity.py > build/nano.bin
 python3 tests/nemochonk/test_vision_parity.py --gpu-fixture | build/bin/nemochonk_vision_gpu
+python3 tests/nemochonk/test_vision_parity.py --gpu-fixture --wmma | build/bin/nemochonk_vision_gpu
 for exact in 0 1; do
   export CRUCIBLE_EXACT=$exact
   build/bin/nemochonk_parity_gpu < build/nano.bin

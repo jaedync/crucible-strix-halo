@@ -1,10 +1,11 @@
 // GPU vision parity check for NemoChonk Nano (gfx1151).
 // Reads binary fixture emitted by `python3 tests/nemochonk/test_vision_parity.py --gpu-fixture`,
-// runs GpuEncodeVisionImage, and checks cosine similarity > 0.9999 and max abs diff < 2e-2.
+// runs GpuEncodeVisionImage, and checks cosine similarity > 0.9999 and relative max error < 2e-2.
 #include "../../engine/model/nemochonk/vision_gpu.h"
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <deque>
 #include <vector>
 
@@ -84,6 +85,43 @@ int main() {
     std::fprintf(stderr, "FAIL: parity threshold missed (cos=%.8f, max_abs=%.6f, rel_max=%.6f)\n",
                  cos, max_abs, rel_max);
     return 1;
+  }
+  if (!crucible::NumericsExact()) {
+    // Check the fallback and repeatability on a shared workspace.
+    if (setenv("CRUCIBLE_EXACT", "1", 1) != 0) return 1;
+    auto exact = gpu::GpuEncodeVisionImage(plan, ws, rgb.data(), height, width, num_layers, hidden, heads, inner, text_dim);
+    if (exact.size() != actual.size()) return 1;
+    const int patches = (height / kVisionPatch) * (width / kVisionPatch);
+    if ((patches < 64 || hidden / heads != 128) &&
+        std::memcmp(actual.data(), exact.data(), actual.size() * sizeof(float)) != 0) {
+      std::fprintf(stderr, "FAIL: fallback differs from exact mode\n");
+      return 1;
+    }
+    if (setenv("CRUCIBLE_EXACT", "0", 1) != 0) return 1;
+    // Test V packing directly. Running the encoder first would overwrite the poisoned tail.
+    constexpr int n = 72, padded = 96;
+    std::vector<float> values(n * 128, 1.f);
+    Buffer::Upload(ws.v, values.data(), values.size() * sizeof(float));
+    auto* vt = reinterpret_cast<uint16_t*>(ws.k);
+    std::vector<uint16_t> panel(padded * 128);
+    const size_t bytes = panel.size() * sizeof(uint16_t);
+    if (hipMemset(vt, 0xff, bytes) != hipSuccess) return 1;
+    gpu::vision_detail::PackPixtral<true><<<dim3(padded / 2, 1), 256>>>(ws.v, vt, n, padded);
+    if (hipGetLastError() != hipSuccess) return 1;
+    Buffer::Fetch(panel.data(), vt, bytes);
+    for (size_t i = 0; i < panel.size(); ++i) {
+      // BF16 1.0 in the valid rows, zero in every padded row.
+      if (panel[i] != (i % padded < n ? 0x3f80 : 0)) {
+        std::fprintf(stderr, "FAIL: packed V mismatch at %zu\n", i);
+        return 1;
+      }
+    }
+    auto repeat = gpu::GpuEncodeVisionImage(plan, ws, rgb.data(), height, width, num_layers, hidden, heads, inner, text_dim);
+    if (repeat.size() != actual.size() ||
+        std::memcmp(actual.data(), repeat.data(), actual.size() * sizeof(float)) != 0) {
+      std::fprintf(stderr, "FAIL: repeated vision pass differs on reused workspace\n");
+      return 1;
+    }
   }
   return 0;
 }

@@ -4,6 +4,7 @@
 #pragma once
 
 #include "vision.h"
+#include "../../layers/numerics.h"
 #include "weights.h"
 #include "kernels/panel.h"
 
@@ -137,6 +138,112 @@ __global__ void __launch_bounds__(64) Vision2DRopeKernel(
 
   v[base] = RoundBf(v[base]);
   v[base + 1] = RoundBf(v[base + 1]);
+}
+
+// Adapted from engine/layers/kernels/vision.h for non-causal Pixtral hd128 (BF16 WMMA).
+// Inputs are already BF16-rounded by Vision2DRopeKernel. Zero pad V tails
+// because masked scores alone would not suppress a NaN in the last tile.
+// Grid: (padded / 2, heads), Block: 256. SCRATCH=0.
+template <bool transpose>
+__global__ void __launch_bounds__(256) PackPixtral(const float* __restrict__ src, uint16_t* __restrict__ dst,
+                                                   int n, int padded) {
+  const int row = int(blockIdx.x) * 2 + (int(threadIdx.x) >> 7);
+  const int d = int(threadIdx.x) & 127;
+  const int h = int(blockIdx.y);
+  const size_t offset = size_t(h) * size_t(padded) * 128u;
+  const float x = row < n ? src[(size_t(row) * size_t(gridDim.y) + size_t(h)) * 128u + size_t(d)] : 0.f;
+  dst[offset + (transpose ? size_t(d) * size_t(padded) + size_t(row) : size_t(row) * 128u + size_t(d))] =
+      uint16_t(__float_as_uint(x) >> 16);
+}
+
+using H16 = short __attribute__((ext_vector_type(16)));
+using F8 = float __attribute__((ext_vector_type(8)));
+
+// Non-causal Pixtral attention for head_dim == 128 via BF16 WMMA on gfx1151 Wave32.
+// 64 queries per block (4 waves x 16 queries), 32 keys per loop step.
+// Scores and online softmax stay in FP32; unnormalized probabilities P in [0, 1] round to BF16 in LDS.
+// Grid: (ceil(N / 64), heads), Block: 128 (4 waves). SCRATCH=0.
+__global__ void __launch_bounds__(128) PixtralWmmaKernel(const uint16_t* __restrict__ Q,
+                                                         const uint16_t* __restrict__ K,
+                                                         const uint16_t* __restrict__ Vt, int n, int npad,
+                                                         float* __restrict__ out) {
+  __shared__ uint16_t pl[4][16][32];
+  const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5, h = blockIdx.y;
+  const int q0 = blockIdx.x * 64 + wave * 16;
+  const uint16_t* qh = Q + (size_t)h * npad * 128;
+  const uint16_t* kh = K + (size_t)h * npad * 128;
+  const uint16_t* vh = Vt + (size_t)h * 128 * npad;
+  auto load16 = [](const uint16_t* p) {
+    H16 f;
+    reinterpret_cast<uint4*>(&f)[0] = reinterpret_cast<const uint4*>(p)[0];
+    reinterpret_cast<uint4*>(&f)[1] = reinterpret_cast<const uint4*>(p)[1];
+    return f;
+  };
+  H16 qf[8];
+  const int qrow = min(q0 + (lane & 15), npad - 1);
+#pragma unroll
+  for (int d = 0; d < 8; ++d) qf[d] = load16(qh + (size_t)qrow * 128 + d * 16);
+  constexpr float kScale = 0.08838834764831844f * 1.4426950408889634f;  // 128^-0.5 * log2(e)
+  F8 o[8] = {};
+  float m[8], l[8];
+#pragma unroll
+  for (int i = 0; i < 8; ++i) { m[i] = -INFINITY; l[i] = 0.f; }
+  for (int k0 = 0; k0 < n; k0 += 32) {
+    F8 s[2] = {};
+#pragma unroll
+    for (int t = 0; t < 2; ++t) {
+      const int key = k0 + 16 * t + (lane & 15);
+#pragma unroll
+      for (int d = 0; d < 8; ++d)
+        s[t] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(qf[d], load16(kh + (size_t)key * 128 + d * 16), s[t]);
+    }
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      float a = k0 + (lane & 15) < n ? s[0][i] * kScale : -INFINITY;
+      float b = k0 + 16 + (lane & 15) < n ? s[1][i] * kScale : -INFINITY;
+      float mx = fmaxf(a, b);
+      for (int x = 8; x; x >>= 1) mx = fmaxf(mx, __shfl_xor(mx, x));
+      const float next = fmaxf(m[i], mx), alpha = exp2f(m[i] - next);
+      m[i] = next;
+      a = exp2f(a - next);
+      b = exp2f(b - next);
+      l[i] = l[i] * alpha + a + b;
+#pragma unroll
+      for (int d = 0; d < 8; ++d) o[d][i] *= alpha;
+      const int prow = 2 * i + (lane >> 4);
+      pl[wave][prow][lane & 15] = kernels::format::Bfloat(a);
+      pl[wave][prow][16 + (lane & 15)] = kernels::format::Bfloat(b);
+    }
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront", "local");
+    __builtin_amdgcn_wave_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront", "local");
+#pragma unroll
+    for (int t = 0; t < 2; ++t) {
+      H16 pf;
+#pragma unroll
+      for (int e = 0; e < 16; ++e) pf[e] = pl[wave][lane & 15][16 * t + e];
+      const int key = k0 + 16 * t;
+#pragma unroll
+      for (int d = 0; d < 8; ++d)
+        o[d] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(
+            pf, load16(vh + (size_t)(d * 16 + (lane & 15)) * npad + key), o[d]);
+    }
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront", "local");
+    __builtin_amdgcn_wave_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront", "local");
+  }
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    float total = l[i];
+    for (int x = 8; x; x >>= 1) total += __shfl_xor(total, x);
+    const int row = q0 + 2 * i + (lane >> 4);
+    if (row >= n) continue;
+#pragma unroll
+    for (int d = 0; d < 8; ++d) {
+      const int dim = d * 16 + (lane & 15);
+      out[(size_t)row * gridDim.y * 128 + h * 128 + dim] = RoundBf(o[d][i] / total);
+    }
+  }
 }
 
 // Full bidirectional multi-head self-attention for vision patches [N, heads, head_dim] (head_dim <= 128).
@@ -407,6 +514,8 @@ inline std::vector<float> GpuEncodeVisionImage(
   HIP_OK(hipGetLastError());
 
   // 3. ViT transformer layers
+  // BF16 probability rounding changes the reduction. CRUCIBLE_EXACT=1 and images under 64 patches keep the original path.
+  const bool use_wmma = !NumericsExact() && head_dim == 128 && n_patches >= 64;
   const size_t x_elems = size_t(n_patches) * size_t(hidden);
   for (int l = 0; l < num_layers; ++l) {
     const auto& lw = w.layers[l];
@@ -420,12 +529,32 @@ inline std::vector<float> GpuEncodeVisionImage(
     vision_detail::Vision2DRopeKernel<<<dim3(n_patches, heads), 64>>>(ws.q, ws.k, ws.v, pw, heads, head_dim);
     HIP_OK(hipGetLastError());
 
-    vision_detail::VisionBidirectionalAttnKernel<<<dim3((n_patches + 7) / 8, heads), 256>>>(
-        ws.q, ws.k, ws.v, n_patches, heads, head_dim, ws.buf_h);
+    float* attention = ws.buf_h;
+    if (use_wmma) {
+      // Recycle each FP32 buffer only after its last read on this stream.
+      // padded <= 2*n_patches, so the existing arena holds each BF16 panel.
+      const int padded = (n_patches + 31) & ~31;
+      const dim3 grid(padded / 2, heads);
+      auto* q = reinterpret_cast<uint16_t*>(ws.buf_h);
+      auto* k = reinterpret_cast<uint16_t*>(ws.q);
+      auto* vt = reinterpret_cast<uint16_t*>(ws.k);
+      vision_detail::PackPixtral<false><<<grid, 256>>>(ws.q, q, n_patches, padded);
+      HIP_OK(hipGetLastError());
+      vision_detail::PackPixtral<false><<<grid, 256>>>(ws.k, k, n_patches, padded);
+      HIP_OK(hipGetLastError());
+      vision_detail::PackPixtral<true><<<grid, 256>>>(ws.v, vt, n_patches, padded);
+      HIP_OK(hipGetLastError());
+      attention = ws.v;
+      vision_detail::PixtralWmmaKernel<<<dim3((n_patches + 63) / 64, heads), 128>>>(
+          q, k, vt, n_patches, padded, attention);
+    } else {
+      vision_detail::VisionBidirectionalAttnKernel<<<dim3((n_patches + 7) / 8, heads), 256>>>(
+          ws.q, ws.k, ws.v, n_patches, heads, head_dim, attention);
+    }
     HIP_OK(hipGetLastError());
 
-    // wo writes into ws.q (disjoint from ws.buf_h and ws.x) then residual-adds into ws.x.
-    HIP_OK(kernels::DensePanel(lw.wo, ws.buf_h, ws.q, n_patches, hidden, hidden, hidden, nullptr));
+    // wo writes into ws.q (disjoint from attention and ws.x) then residual-adds into ws.x.
+    HIP_OK(kernels::DensePanel(lw.wo, attention, ws.q, n_patches, hidden, hidden, hidden, nullptr));
     vision_detail::VisionResidualAddKernel<<<(x_elems + 255) / 256, 256>>>(ws.x, ws.q, x_elems);
     HIP_OK(hipGetLastError());
 
