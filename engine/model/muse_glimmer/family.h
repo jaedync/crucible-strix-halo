@@ -133,13 +133,41 @@ inline MuseGlimmerGeometry ParseMuseGlimmerConfigText(const std::string& text,
       else if (key == "attention_bias") bias_ok = !ConfigBool(sc);
       else if (key == "tie_word_embeddings") untied_ok = !ConfigBool(sc);
       else if (key == "rope_parameters") {
+        auto parse_rope_leaf = [&](st::Scanner& rs, bool is_full) {
+          rs.Expect('{');
+          while (!rs.Peek('}')) {
+            const std::string sub = rs.Str();
+            rs.Expect(':');
+            if (sub == "rope_theta") {
+              const double th = rs.Real();
+              if (is_full) {
+                if (th != 0.0) rope_type_ok = false;
+              } else {
+                g.rope_theta = float(th);
+              }
+            } else if (sub == "rope_type") {
+              if (rs.Str() != "default") rope_type_ok = false;
+            } else {
+              rs.Skip();
+            }
+            rs.Separator('}');
+          }
+          rs.Expect('}');
+        };
         sc.Expect('{');
         while (!sc.Peek('}')) {
           const std::string rk = sc.Str();
           sc.Expect(':');
           if (rk == "rope_theta") g.rope_theta = float(sc.Real());
-          else if (rk == "rope_type") rope_type_ok = (sc.Str() == "default");
-          else sc.Skip();
+          else if (rk == "rope_type") {
+            if (sc.Str() != "default") rope_type_ok = false;
+          } else if (rk == "sliding_attention" && sc.Peek('{')) {
+            parse_rope_leaf(sc, /*is_full=*/false);
+          } else if (rk == "full_attention" && sc.Peek('{')) {
+            parse_rope_leaf(sc, /*is_full=*/true);
+          } else {
+            sc.Skip();
+          }
           sc.Separator('}');
         }
         sc.Expect('}');

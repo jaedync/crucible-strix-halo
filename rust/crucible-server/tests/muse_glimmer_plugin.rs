@@ -31,9 +31,9 @@ fn muse_config_json() -> &'static str {
       "text_config": {
         "model_type": "muse_glimmer_text",
         "hidden_size": 6656,
-        "intermediate_size": 33280,
+        "intermediate_size": 19968,
         "num_hidden_layers": 52,
-        "num_attention_heads": 52,
+        "num_attention_heads": 32,
         "num_key_value_heads": 2,
         "head_dim": 128,
         "vocab_size": 202048,

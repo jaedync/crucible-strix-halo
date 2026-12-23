@@ -1097,7 +1097,8 @@ __global__ void __launch_bounds__(256) MuseLogitSoftcapKernel(
   const int r = int(blockIdx.y);
   if (v >= vocab || r >= rows) return;
   float& val = logits[size_t(r) * stride + v];
-  val = cap * tanhf((val * output_multiplier) / cap);
+  const float scaled = val * output_multiplier;
+  val = (cap > 0.0f) ? (cap * tanhf(scaled / cap)) : scaled;
 }
 
 // Copies one lateral tree row (src -> dst) across all sliding staging layers and global full layers.
@@ -1762,7 +1763,8 @@ __global__ void __launch_bounds__(32) MuseDFlashWalkKernel(
   const int lane = int(threadIdx.x);
   const float temperature = meta.temperature[slot];
   const uint64_t seed = meta.seed[slot];
-  const uint64_t pos0 = uint64_t(meta.pos[slot]);
+  // Target verify row e evaluates the token at position r.state.pos + 1 + e (meta.pos[slot] == r.state.pos).
+  const uint64_t pos0 = uint64_t(meta.pos[slot]) + 1u;
   const size_t row_off = size_t(slot) * size_t(proposals);
 
   if (temperature > 0.0f) {

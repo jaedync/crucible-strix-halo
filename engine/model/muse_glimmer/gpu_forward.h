@@ -597,6 +597,7 @@ inline void CommitDFlashContextBatchGpu(const MuseDFlashDeviceWeights& w, const 
   if (B > kMaxSlotBatch) throw std::invalid_argument("muse_glimmer dflash: commit batch exceeds kMaxSlotBatch");
   const auto& g = w.geom;
   const int feat_w = g.FeatureWidth();
+  const int batch_cap = std::min(ws.max_commit_rows, kDFlashMaxBlock * kMaxSlotBatch);
   int total_rows = 0, max_c = 0;
   MuseDFlashCommitMeta8 cmeta{};
   for (int b = 0; b < B; ++b) {
@@ -607,18 +608,21 @@ inline void CommitDFlashContextBatchGpu(const MuseDFlashDeviceWeights& w, const 
     cmeta.pos0[b] = r.pos0;
     cmeta.row0[b] = total_rows;
     cmeta.count[b] = r.count;
-    HIP_OK(hipMemcpyAsync(ws.ctx_taps + size_t(total_rows) * feat_w,
-                          d_taps + size_t(r.src_row0) * feat_w,
-                          size_t(r.count) * feat_w * sizeof(float), hipMemcpyDeviceToDevice, stream));
     total_rows += r.count;
     max_c = std::max(max_c, r.count);
   }
-  if (total_rows > ws.max_commit_rows) {
-    // Fall back safely per slot if combined rows exceed commit buffer.
+  if (total_rows > batch_cap) {
+    // Fall back safely per slot before copying into ws.ctx_taps if combined rows exceed buffer capacity.
     for (const auto& r : reqs) {
       CommitDFlashContextGpu(w, d_taps + size_t(r.src_row0) * feat_w, r.count, r.pos0, *r.state, ws, stream);
     }
     return;
+  }
+  for (int b = 0; b < B; ++b) {
+    const auto& r = reqs[size_t(b)];
+    HIP_OK(hipMemcpyAsync(ws.ctx_taps + size_t(cmeta.row0[b]) * feat_w,
+                          d_taps + size_t(r.src_row0) * feat_w,
+                          size_t(r.count) * feat_w * sizeof(float), hipMemcpyDeviceToDevice, stream));
   }
   LaunchDFlashProj(w.fc, ws.ctx_taps, total_rows, ws.ctx_proj, ws, stream);
   MuseDFlashRmsNormKernel<<<total_rows, 256, 0, stream>>>(ws.ctx_proj, w.hidden_norm, g.hidden, g.rms_norm_eps,
@@ -728,12 +732,16 @@ inline std::vector<std::vector<int>> ProposeDFlashBatchGpu(
     HIP_OK(hipGetLastError());
   }
 
-  // Candidate selector: RAW unscaled, unsoftcapped target lm_head over [0, vocab).
+  // Candidate selector: target lm_head over [0, vocab) with drafter output_multiplier / softcap if configured.
   const int stride = target.lm_head.out_dim;
   if (stride > ws.logits_stride_cap) throw std::invalid_argument("muse_glimmer dflash: lm_head stride exceeds workspace");
   LaunchMuseLinear<false>(target.lm_head, ws.hid, total_p, ws.logits, stride,
                           target_ws->exl3_xh, target_ws->exl3_xh_cap_halves,
                           target_ws->exl3_partial, target_ws->exl3_partial_cap_floats, stream, force_exact);
+  if (g.output_multiplier != 1.0f || g.final_logit_softcap > 0.0f) {
+    MuseLogitSoftcapKernel<<<dim3((g.vocab + 255) / 256, total_p), 256, 0, stream>>>(
+        ws.logits, total_p, g.vocab, stride, g.output_multiplier, g.final_logit_softcap);
+  }
   MuseDFlashTopKChunkKernel<<<dim3(kDFlashTopKChunks, total_p), 256, 0, stream>>>(
       ws.logits, stride, g.vocab, K, ws.tmp_ids, ws.tmp_vals);
   MuseDFlashTopKMergeKernel<<<total_p, 256, 0, stream>>>(ws.tmp_ids, ws.tmp_vals, K, ws.cand, ws.unary);

@@ -516,6 +516,119 @@ static void RunSuite(const fs::path& base, bool exl3_target, bool exl3_draft, bo
   std::printf("[%s] batched C=4 tree vs C=1 tree max_abs_diff = %.6f\n", tag, b_tree_diff);
   CHECK(b_tree_diff < (force_exact ? 1e-5f : 2.5e-2f));
 
+  // 6. H1 Regression: Coupled T = 1.0 Gumbel proposal + target verification parity!
+  // Verify MuseDFlashWalkKernel uses pos0 = meta.pos[slot] + 1 matching target verify base_pos = state.pos + 1.
+  {
+    const uint64_t seed = 1337ull;
+    const float temp = 1.0f;
+    const int pos = int(prompt.size());
+    DFlashProposeOptions t1_opt{};
+    t1_opt.max_tokens = dg.Proposals();
+    t1_opt.temperature = temp;
+    t1_opt.seed = seed;
+    std::vector<int> t1_cands;
+    t1_opt.cand_ids = &t1_cands;
+    const auto t1_drafts = ProposeDFlashBlockGpu(*gpu_dfw, dw, &ws, gpu_dfs, df_ws, g_anchor,
+                                                 pos, t1_opt, stream, force_exact);
+    // Download the GPU lattice scores & verify host keyed Gumbel walk at pos0 = pos + 1 matches t1_drafts EXACTLY!
+    const int P = dg.Proposals(), K = dg.selector_top_k;
+    std::vector<float> h_lat(size_t(P) * size_t(K) * size_t(K));
+    HIP_OK(hipMemcpy(h_lat.data(), df_ws.lattice, h_lat.size() * sizeof(float), hipMemcpyDeviceToHost));
+    int prev = 0;
+    for (int e = 0; e < P; ++e) {
+      const float* row = h_lat.data() + (size_t(e) * K + size_t(prev)) * K;
+      float mx = -INFINITY;
+      for (int c = 0; c < K; ++c) mx = std::max(mx, row[c]);
+      double best_rate = -1.0;
+      int best_tok = -1, best_rank = 0;
+      for (int c = 0; c < K; ++c) {
+        const int cid = t1_cands[size_t(e * K + c)];
+        const double u = crucible::sampling::KeyedUniform(seed, uint64_t(pos) + 1u + uint64_t(e), cid);
+        const double rate = double(std::exp((row[c] - mx) / temp)) / -std::log(u);
+        if (rate > best_rate || (rate == best_rate && cid < best_tok)) {
+          best_rate = rate;
+          best_tok = cid;
+          best_rank = c;
+        }
+      }
+      CHECK(t1_drafts[size_t(e)] == best_tok);
+      prev = best_rank;
+    }
+
+    // Verify coupled T = 1.0 target tree verification matches serial T = 1.0 keyed-Gumbel AR token-for-token!
+    const auto t1_tree = crucible::dflash::Plan(g_anchor, t1_drafts, t1_cands, K);
+    const auto t1_paths = crucible::dflash::Layout(t1_tree);
+    MuseDeviceState t1_st(g, 64, kv_fmt), t1_ar(g, 64, kv_fmt);
+    (void)ForwardTokensGpu(dw, prompt, t1_st, ws, false, stream,
+                           ForwardLogitsMode::kSkipLogits, nullptr, {}, nullptr, force_exact);
+    (void)ForwardTokensGpu(dw, prompt, t1_ar, ws, false, stream,
+                           ForwardLogitsMode::kSkipLogits, nullptr, {}, nullptr, force_exact);
+    MuseVerifyStaging t1_stage(g, crucible::dflash::kTreeRows, kv_fmt);
+    EnqueueMuseForwardSingle(dw, t1_tree.Inputs(), t1_st, ws, false, stream,
+                             ForwardLogitsMode::kAllRows, &t1_stage, {}, &t1_paths, force_exact);
+    std::vector<uint64_t> seeds(size_t(t1_tree.count), seed);
+    std::vector<uint64_t> positions(size_t(t1_tree.count));
+    std::vector<float> temps(size_t(t1_tree.count), temp);
+    for (int i = 0; i < t1_tree.count; ++i) positions[size_t(i)] = uint64_t(pos) + 1u + uint64_t(t1_paths.depth[i]);
+    const auto t1_drawn = SampleMuseLogitsGpu(ws, t1_tree.count, g.vocab, dw.lm_head.out_dim,
+                                              seeds.data(), positions.data(), temps.data(), true, stream);
+    std::vector<int> t1_walk_toks;
+    (void)crucible::dflash::Walk(t1_tree, [&](int row, int) { return t1_drawn[size_t(row)]; },
+                                 [&](int tok, bool) { t1_walk_toks.push_back(tok); return false; });
+    std::vector<int> t1_ar_toks;
+    int cur = g_anchor;
+    for (size_t step = 0; step < t1_walk_toks.size(); ++step) {
+      int one[1] = {cur};
+      EnqueueMuseForwardSingle(dw, one, t1_ar, ws, false, stream,
+                               ForwardLogitsMode::kAllRows, nullptr, {}, nullptr, force_exact);
+      const uint64_t p_ar = uint64_t(pos) + 1u + uint64_t(step);
+      const auto d_ar = SampleMuseLogitsGpu(ws, 1, g.vocab, dw.lm_head.out_dim, &seed, &p_ar, &temp, true, stream);
+      cur = d_ar[0];
+      t1_ar_toks.push_back(cur);
+    }
+    if (force_exact) CHECK(t1_walk_toks == t1_ar_toks);
+    std::printf("[%s] H1 coupled T=1.0 walk(%zu toks) == serial T=1.0 AR (match=%d)\n",
+                tag, t1_walk_toks.size(), int(t1_walk_toks == t1_ar_toks));
+  }
+
+  // 7. M1 Regression: CommitDFlashContextBatchGpu fallback when total_rows exceeds small commit workspace!
+  {
+    MuseDFlashDeviceWorkspace small_ws(dg, /*commit_rows=*/6, /*batch=*/2);
+    MuseDFlashDeviceState st_a(dg), st_b(dg);
+    std::vector<DFlashBatchCommitReq> creqs = {
+        {&st_a, 0, 5, 0},
+        {&st_b, 5, 5, 0},  // combined 10 > small_ws.max_commit_rows=6 -> triggers safe per-slot fallback!
+    };
+    CommitDFlashContextBatchGpu(*gpu_dfw, gcap.rows, creqs, small_ws, stream);
+    HIP_OK(hipStreamSynchronize(stream));
+    CHECK(st_a.end == 5 && st_b.end == 5);
+  }
+
+  // 8. M4 Regression: Drafter output_multiplier + final_logit_softcap on GPU matches CPU DFlashCandidates!
+  if (force_exact) {
+    MuseDFlashDeviceWeights* orig = gpu_dfw.get();
+    orig->geom.output_multiplier = 0.5f;
+    orig->geom.final_logit_softcap = 10.0f;
+    std::vector<int> sc_gpu_cands;
+    DFlashProposeOptions sopt{};
+    sopt.max_tokens = dg.Proposals();
+    sopt.cand_ids = &sc_gpu_cands;
+    (void)ProposeDFlashBlockGpu(*orig, dw, &ws, gpu_dfs, df_ws, g_anchor, int(prompt.size()), sopt, stream, true);
+    auto dg_scaled = dg;
+    dg_scaled.output_multiplier = 0.5f;
+    dg_scaled.final_logit_softcap = 10.0f;
+    std::vector<int> sc_cpu_cands(size_t(dg.Proposals()) * size_t(dg.selector_top_k));
+    std::vector<float> sc_cpu_unary(sc_cpu_cands.size());
+    DFlashCandidates(dg_scaled, hw, cpu_hid.data(), dg.Proposals(), sc_cpu_cands.data(), sc_cpu_unary.data());
+    std::vector<float> sc_gpu_unary(sc_cpu_unary.size());
+    HIP_OK(hipMemcpy(sc_gpu_unary.data(), df_ws.unary, sc_gpu_unary.size() * sizeof(float), hipMemcpyDeviceToHost));
+    const float udiff = MaxAbsDiff(sc_cpu_unary, sc_gpu_unary);
+    std::printf("[%s] M4 drafter softcap unary max_abs_diff = %.6f\n", tag, udiff);
+    CHECK(udiff < 5e-2f);
+    orig->geom.output_multiplier = 1.0f;
+    orig->geom.final_logit_softcap = 0.0f;
+  }
+
   HIP_OK(hipStreamDestroy(stream));
 }
 

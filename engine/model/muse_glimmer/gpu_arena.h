@@ -242,6 +242,9 @@ inline size_t EstimateLinearBytes(st::Checkpoint& ck, const std::string& prefix,
 }
 
 inline MuseDeviceWeights UploadMuseCheckpoint(st::Checkpoint& ck, const MuseGlimmerGeometry& g) {
+  if (!g.IsValid() || g.head_dim > 128 || (g.head_dim % 32) != 0) {
+    throw std::invalid_argument("muse_glimmer GPU: unsupported geometry (requires valid geometry with head_dim in {32,64,96,128})");
+  }
   const PackSummary sum = ValidatePack(ck, g);
   st::NoMappedReads no_mapped_reads(ck);
   const bool exl3 = (sum.format == PackFormat::kExl3Mul1);
@@ -342,6 +345,10 @@ struct MuseDFlashDeviceWeights {
 inline std::unique_ptr<MuseDFlashDeviceWeights> LoadDFlashDeviceWeights(const std::string& dir,
                                                                         const MuseGlimmerGeometry& target) {
   const MuseGlimmerDFlashGeometry g = ParseDFlashConfigJson(dir + "/config.json", target);
+  if (g.head_dim > 128 || (g.head_dim % 32) != 0 || g.selector_rank > 256 || (g.FeatureWidth() % 4) != 0) {
+    throw std::invalid_argument(
+        "muse_glimmer dflash GPU: unsupported geometry (requires head_dim in {32,64,96,128}, selector_rank<=256, FeatureWidth%4==0)");
+  }
   const std::string path = dir + "/model.safetensors";
   const DFlashPackSummary sum = ValidateDFlashPack(path, g);
   const DFlashSafetensorsHeader h = ReadDFlashSafetensorsHeader(path);

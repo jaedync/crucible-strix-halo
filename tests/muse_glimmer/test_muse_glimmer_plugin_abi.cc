@@ -219,6 +219,8 @@ int main(int argc, char** argv) {
   CHECK(einfo.layers == 8);
   CHECK(einfo.hidden == 128);
   CHECK(einfo.context == 64);
+  // H3: zero-initialized LoadConfig (prefill_rows == 0) must default to a positive chunk size.
+  CHECK(einfo.prefill_rows == 256);
 
   crucible_session_cfg_t scfg{};
   scfg.struct_size = sizeof(scfg);
@@ -290,6 +292,83 @@ int main(int argc, char** argv) {
   send(R"({"op":"shutdown"})");
   CHECK(vt.serve_stop(srv, &exit_code) == CRUCIBLE_OK);
   CHECK(exit_code == 0);
+
+  // M5: unknown CLI flag must fail closed with exit code 2.
+  {
+    std::vector<std::string> bad_lines;
+    const char* bad_args[] = {"--streams", "1", "--ctx", "64", "--bogus-flag"};
+    crucible_serve_cfg_t bad_cfg{};
+    bad_cfg.struct_size = sizeof(bad_cfg);
+    bad_cfg.checkpoint = ckpt_str.c_str();
+    bad_cfg.args = bad_args;
+    bad_cfg.n_args = 5;
+    crucible_serve_t* bad_srv = nullptr;
+    int32_t bad_exit = 0;
+    CHECK(vt.serve_start(&bad_cfg, LineSinkCb, &bad_lines, &bad_srv, &bad_exit) != CRUCIBLE_OK);
+    CHECK(bad_srv == nullptr);
+    CHECK(bad_exit == 2);
+  }
+
+  // H3 + H5: --prefill 0 defaults cleanly, and mixed slot contexts (short_ctx=16, full ctx=24)
+  // re-stride full-attention KV without OOB write or logit drift.
+  {
+    std::vector<std::string> mix_lines;
+    const char* mix_args[] = {"--streams", "2", "--ctx", "24", "--short-streams", "1", "--short-ctx", "16",
+                              "--prefill", "0", "--cache-mib", "64"};
+    crucible_serve_cfg_t mix_cfg{};
+    mix_cfg.struct_size = sizeof(mix_cfg);
+    mix_cfg.checkpoint = ckpt_str.c_str();
+    mix_cfg.args = mix_args;
+    mix_cfg.n_args = 12;
+    crucible_serve_t* mix_srv = nullptr;
+    int32_t mix_exit = -1;
+    CHECK(vt.serve_start(&mix_cfg, LineSinkCb, &mix_lines, &mix_srv, &mix_exit) == CRUCIBLE_OK);
+    CHECK(mix_srv != nullptr);
+    auto send_mix = [&](const std::string& cmd) {
+      CHECK(vt.serve_command(mix_srv, cmd.c_str(), cmd.size()) == CRUCIBLE_OK);
+    };
+    // Request 10 (5 tokens, max_tokens=2 -> need=6 <= 16) lands on short_ctx=16 slot and caches prefix.
+    send_mix(R"({"op":"open","request_id":10,"request":{"ids":[1,5,9,13,17],"max_tokens":2,"temperature":0}})");
+    send_mix(R"({"op":"prefill","request_id":10})");
+    send_mix(R"({"op":"close","request_id":10})");
+
+    // Request 11 (18 tokens extending Request 10, max_tokens=2 -> need=19 > 16) lands on ctx=24 slot,
+    // restores 5 cached tokens from max_ctx=16 snapshot into max_ctx=24 state, and prefills past pos=16!
+    const size_t before_11 = mix_lines.size();
+    send_mix(R"({"op":"open","request_id":11,"request":{"ids":[1,5,9,13,17,21,25,29,33,37,41,45,49,53,57,61,65,69],"max_tokens":2,"temperature":0}})");
+    bool hit_5 = false;
+    for (size_t i = before_11; i < mix_lines.size(); ++i) {
+      if (mix_lines[i].find("\"cached_tokens\":5") != std::string::npos) hit_5 = true;
+    }
+    CHECK(hit_5);
+    const size_t before_p11 = mix_lines.size();
+    send_mix(R"({"op":"prefill","request_id":11})");
+    std::string tok11;
+    for (size_t i = before_p11; i < mix_lines.size(); ++i) {
+      if (mix_lines[i].find("\"event\":\"token\"") != std::string::npos) {
+        const auto p = mix_lines[i].find("\"id\":");
+        if (p != std::string::npos) tok11 = mix_lines[i].substr(p);
+      }
+    }
+    send_mix(R"({"op":"close","request_id":11})");
+
+    // Request 12: same 18-token prompt with cache bypass -> cold prefill token MUST match cached Request 11!
+    const size_t before_p12 = mix_lines.size();
+    send_mix(R"({"op":"open","request_id":12,"request":{"ids":[1,5,9,13,17,21,25,29,33,37,41,45,49,53,57,61,65,69],"max_tokens":2,"temperature":0,"cache_control":"bypass"}})");
+    send_mix(R"({"op":"prefill","request_id":12})");
+    std::string tok12;
+    for (size_t i = before_p12; i < mix_lines.size(); ++i) {
+      if (mix_lines[i].find("\"event\":\"token\"") != std::string::npos) {
+        const auto p = mix_lines[i].find("\"id\":");
+        if (p != std::string::npos) tok12 = mix_lines[i].substr(p);
+      }
+    }
+    CHECK(!tok11.empty() && tok11 == tok12);
+    send_mix(R"({"op":"close","request_id":12})");
+    send_mix(R"({"op":"shutdown"})");
+    CHECK(vt.serve_stop(mix_srv, &mix_exit) == CRUCIBLE_OK);
+    CHECK(mix_exit == 0);
+  }
 
   fs::remove_all(tmp);
   dlclose(handle);

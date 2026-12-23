@@ -90,6 +90,11 @@ struct MuseGlimmerDFlashGeometry {
     if (!(rms_norm_eps > 0.0f && rms_norm_eps < kInf) || !(rope_theta > 0.0f && rope_theta < kInf)) return false;
     if (!(output_multiplier > 0.0f && output_multiplier < kInf)) return false;
     if (!(final_logit_softcap >= 0.0f && final_logit_softcap < kInf)) return false;
+    constexpr int64_t kMaxInt = std::numeric_limits<int>::max();
+    if (int64_t(q_heads) * int64_t(head_dim) > kMaxInt) return false;
+    if (int64_t(kv_heads) * int64_t(head_dim) > kMaxInt) return false;
+    if (int64_t(num_taps) * int64_t(hidden) > kMaxInt) return false;
+    if (int64_t(2) * int64_t(conv_taps) * int64_t(hidden / conv_group_size) > kMaxInt) return false;
     return max_context > 0;
   }
 

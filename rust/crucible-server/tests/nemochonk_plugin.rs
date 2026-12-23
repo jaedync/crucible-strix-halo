@@ -60,6 +60,9 @@ fn only_historical_bundles_may_omit_the_nano_plugin() {
         assert!(manifest(&names, tag).is_err());
     }
     names.push("libcrucible_nemochonk.so".into());
+    assert!(manifest(&names, "v0.46.0").is_ok());
+    assert!(manifest(&names, "v0.45.2").is_err());
+    names.push("libcrucible_muse_glimmer.so".into());
     assert!(manifest(&names, "v0.45.2").is_ok());
 }
 

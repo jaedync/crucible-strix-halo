@@ -106,8 +106,8 @@ const MAX_HEADER_BYTES: usize = 256;
 const BETWEEN_PREFIX_TAGS: [&str; 7] =
     [EOS_TOKEN, EOT_TOKEN, EOM_TOKEN, START_ASSISTANT, " to=", "to=", ATEM_CALLS_OPEN];
 
-const SEGMENT_CLOSE_TAGS: [&str; 4] = [EOM_TOKEN, EOT_TOKEN, EOS_TOKEN, START_TOKEN];
-const SEGMENT_CLOSE_MAX_LEN: usize = EOS_TOKEN.len();
+const SEGMENT_CLOSE_TAGS: [&str; 4] = [EOM_TOKEN, EOT_TOKEN, EOS_TOKEN, START_ASSISTANT];
+const SEGMENT_CLOSE_MAX_LEN: usize = START_ASSISTANT.len();
 
 static INVOKE_OPEN_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"<atem:invoke\b[^>]*?\bname=(?:"([^"]*)"|'([^']*)')[^>]*>"#).expect("invoke regex"));
@@ -337,6 +337,9 @@ pub fn parse_atem_invokes(payload: &str) -> std::result::Result<Vec<(String, Str
         cursor = body_start + rel_close + ATEM_INVOKE_CLOSE.len();
     }
 
+    if trimmed.matches("<atem:invoke").count() != calls.len() {
+        return Err("malformed or incomplete <atem:invoke> block".into());
+    }
     if calls.is_empty() {
         return Err("missing <atem:invoke> block in tool call segment".into());
     }
@@ -583,9 +586,8 @@ impl MuseGlimmerStreamParser {
         if BETWEEN_PREFIX_TAGS.iter().any(|tag| tag.starts_with(self.buf.as_str())) {
             return false;
         }
-        let first_len = self.buf.chars().next().map_or(0, char::len_utf8);
-        let cut = self.buf[first_len..].find('<').map_or(self.buf.len(), |i| i + first_len);
-        self.emit_content(delta, cut);
+        // Not a structured framing prefix: enter plain content state so later chunks cannot hijack into a header.
+        self.enter_state(ParserState::Content);
         true
     }
 
@@ -593,18 +595,21 @@ impl MuseGlimmerStreamParser {
         let rest = &self.buf[prefix_len..];
         if let Some(nl) = rest.find('\n') {
             if rest[..nl].find(MESSAGE_TOKEN).is_none() {
+                self.enter_state(ParserState::Content);
                 self.emit_content(delta, prefix_len);
                 return true;
             }
         }
         let Some(lt_idx) = rest.find('<') else {
             if rest.len() > MAX_HEADER_BYTES {
+                self.enter_state(ParserState::Content);
                 self.emit_content(delta, prefix_len);
                 return true;
             }
             return false;
         };
         if lt_idx > MAX_HEADER_BYTES {
+            self.enter_state(ParserState::Content);
             self.emit_content(delta, prefix_len);
             return true;
         }
@@ -623,7 +628,8 @@ impl MuseGlimmerStreamParser {
         if MESSAGE_TOKEN.starts_with(after) {
             return false;
         }
-        // Not `<|message|>` after `to=<recipient>`: fall back by emitting just `prefix_len` bytes.
+        // Not `<|message|>` after `to=<recipient>`: fall back to plain content mode and emit `prefix_len` bytes.
+        self.enter_state(ParserState::Content);
         self.emit_content(delta, prefix_len);
         true
     }
@@ -639,10 +645,6 @@ impl MuseGlimmerStreamParser {
                 } else {
                     self.emit_content(delta, pos);
                 }
-            }
-            if tag == START_TOKEN {
-                self.state = ParserState::Between;
-                return true;
             }
             self.buf.drain(..tag.len());
             if tag == EOS_TOKEN || tag == EOT_TOKEN {
@@ -676,11 +678,7 @@ impl MuseGlimmerStreamParser {
         };
         let pos = scan_start + rel_pos;
         let payload = self.buf[..pos].to_string();
-        if tag == START_TOKEN {
-            self.buf.drain(..pos);
-        } else {
-            self.buf.drain(..pos + tag.len());
-        }
+        self.buf.drain(..pos + tag.len());
         self.tool_scan_from = 0;
         self.keep_payload(&payload);
         match parse_atem_invokes(&payload) {

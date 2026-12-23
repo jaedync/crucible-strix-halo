@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from bundle_fakes import FIVE_PLUGINS, write_bundle
+from bundle_fakes import FIVE_PLUGINS, SIX_PLUGINS, write_bundle
 import http.server
 import json
 import os
@@ -127,6 +127,18 @@ def test_five_plugins_only_match_their_published_tags(tmp_path, tag, accepted):
     assets = tmp_path / "dist"
     assets.mkdir()
     write_bundle(assets, tag, commit, plugins=FIVE_PLUGINS)
+    problems = version_gate.check_manifest(tag, repo, assets)
+    assert (not problems) == accepted, problems
+
+
+@pytest.mark.parametrize("tag,accepted", [
+    ("v0.46.0", True), ("v0.54.0", True), ("v0.55.0", True), ("v0.55.1", False), ("v0.56.0", False),
+])
+def test_six_plugins_only_match_their_published_tags(tmp_path, tag, accepted):
+    repo, commit = make_tagged_repo(tmp_path / "pub", tag)
+    assets = tmp_path / "dist"
+    assets.mkdir()
+    write_bundle(assets, tag, commit, plugins=SIX_PLUGINS)
     problems = version_gate.check_manifest(tag, repo, assets)
     assert (not problems) == accepted, problems
 

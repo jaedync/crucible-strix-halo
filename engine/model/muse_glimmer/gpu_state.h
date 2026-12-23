@@ -210,13 +210,19 @@ struct MusePrefixCache {
   }
 
   void Capture(const std::array<uint8_t, 32>& tenant, const std::vector<int>& prompt_tokens,
-               const MuseDeviceState& st, const MuseDFlashDeviceState* df, hipStream_t stream) {
+               const MuseDeviceState& st, const MuseDFlashDeviceState* df, hipStream_t stream,
+               bool refresh = false) {
     if (max_bytes == 0 || prompt_tokens.empty() || st.pos != int(prompt_tokens.size())) return;
-    // Avoid duplicating exact cached prefix for the same tenant.
+    // Reuse or replace an existing exact cached prefix for the same tenant.
     for (auto it = entries.begin(); it != entries.end(); ++it) {
       if (it->tenant == tenant && it->tokens == prompt_tokens) {
-        entries.splice(entries.begin(), entries, it);
-        return;
+        if (!refresh) {
+          entries.splice(entries.begin(), entries, it);
+          return;
+        }
+        used_bytes -= it->bytes;
+        entries.erase(it);
+        break;
       }
     }
     const MuseGlimmerDFlashGeometry* dg = (df && df->end == st.pos) ? &df->geom : nullptr;
@@ -361,7 +367,7 @@ struct MusePrefixCache {
                               copy_df_b, hipMemcpyDeviceToDevice, stream));
       }
       df->end = best_len;
-      df->valid = std::min(best_len, dg.sliding_window);
+      df->valid = std::min(best_len, snap.df_valid);
       df->ClearPending();
     }
     return best_len;

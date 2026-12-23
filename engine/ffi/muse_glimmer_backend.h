@@ -386,19 +386,39 @@ class MuseGlimmerHostSession final : public SessionBackend {
     auto it = requests_.try_emplace(id, id, gen, request, weights_.geom, slot_ctx).first;
     auto& r = it->second;
 
-    if (cache_enabled_ && r.req.cache_control == "auto" && r.req.ids.size() >= 2) {
+      if (cache_enabled_ && r.req.cache_control == "auto" && r.req.ids.size() >= 2) {
       const double t0 = SteadyNowSeconds();
       auto best = cache_.end();
       for (auto cit = cache_.begin(); cit != cache_.end(); ++cit) {
         if (cit->tenant != r.req.tenant) continue;
         if (cit->tokens.size() >= r.req.ids.size() || int(cit->tokens.size()) > slot_ctx - 1) continue;
+        // Reject wrapped SWA snapshots when slot_ctx changes the ring modulus.
+        if (cit->state.swa_cap != r.state.swa_cap &&
+            cit->state.pos > std::min(cit->state.swa_cap, r.state.swa_cap)) {
+          continue;
+        }
         if (std::equal(cit->tokens.begin(), cit->tokens.end(), r.req.ids.begin())) {
           if (best == cache_.end() || cit->tokens.size() > best->tokens.size()) best = cit;
         }
       }
       if (best != cache_.end()) {
-        r.state = best->state;
-        r.state.max_ctx = slot_ctx;
+        const auto& g = weights_.geom;
+        const size_t kv = size_t(g.KvDim());
+        const int pos = best->state.pos;
+        const int swa_rows = std::min(pos, best->state.swa_cap);
+        for (int s = 0; s < g.TotalSlidingLayers(); ++s) {
+          const size_t src_off = size_t(s) * size_t(best->state.swa_cap) * kv;
+          const size_t dst_off = size_t(s) * size_t(r.state.swa_cap) * kv;
+          std::copy_n(best->state.swa_k.data() + src_off, size_t(swa_rows) * kv, r.state.swa_k.data() + dst_off);
+          std::copy_n(best->state.swa_v.data() + src_off, size_t(swa_rows) * kv, r.state.swa_v.data() + dst_off);
+        }
+        for (int f = 0; f < g.TotalFullLayers(); ++f) {
+          const size_t src_off = size_t(f) * size_t(best->state.max_ctx) * kv;
+          const size_t dst_off = size_t(f) * size_t(r.state.max_ctx) * kv;
+          std::copy_n(best->state.full_k.data() + src_off, size_t(pos) * kv, r.state.full_k.data() + dst_off);
+          std::copy_n(best->state.full_v.data() + src_off, size_t(pos) * kv, r.state.full_v.data() + dst_off);
+        }
+        r.state.pos = pos;
         r.cached_tokens = int(best->tokens.size());
         r.restore_seconds = std::max(0.0, SteadyNowSeconds() - t0);
       }
@@ -427,7 +447,7 @@ class MuseGlimmerHostSession final : public SessionBackend {
     std::vector<float> logits;
     bool mutated = false;
     try {
-      r.PrefillChunks(info_.pass_rows, [&](const auto& slice, int, bool is_last) {
+      r.PrefillChunks(std::max(1, info_.pass_rows), [&](const auto& slice, int, bool is_last) {
         mutated = true;
         logits = crucible::muse_glimmer::ForwardTokensCpu(weights_, slice, r.state, /*all_rows=*/false);
         if (!is_last) logits.clear();
@@ -435,6 +455,14 @@ class MuseGlimmerHostSession final : public SessionBackend {
       r.prefill_seconds = std::max(0.0, SteadyNowSeconds() - t0);
       if (cache_enabled_ && r.req.cache_control != "bypass") {
         const double ct0 = SteadyNowSeconds();
+        if (r.req.cache_control == "refresh") {
+          for (auto cit = cache_.begin(); cit != cache_.end(); ++cit) {
+            if (cit->tenant == r.req.tenant && cit->tokens == r.req.ids) {
+              cache_.erase(cit);
+              break;
+            }
+          }
+        }
         cache_.push_front(HostPrefixSnapshot{r.req.tenant, r.req.ids, r.state});
         if (cache_.size() > 8) cache_.pop_back();
         r.capture_seconds = std::max(0.0, SteadyNowSeconds() - ct0);
@@ -577,9 +605,13 @@ class MuseGlimmerHostEngine final : public EngineBackend {
     } catch (const std::exception& e) {
       throw Failure(CRUCIBLE_E_ENGINE, e.what());
     }
+    if (config.prefill_rows < 0 || config.prefill_rows > kMuseMaxPrefillRows) {
+      throw Failure(CRUCIBLE_E_INVALID_ARGUMENT,
+                    "muse_glimmer plugin: prefill_rows out of range [0, " + std::to_string(kMuseMaxPrefillRows) + "]");
+    }
     info_.vocab = geom_.vocab;
     info_.context = ctx;
-    info_.prefill_rows = config.prefill_rows >= 0 ? config.prefill_rows : 256;
+    info_.prefill_rows = config.prefill_rows > 0 ? config.prefill_rows : 256;
     info_.eos = geom_.eos;
     info_.layers = geom_.layers;
     info_.hidden = geom_.hidden;
@@ -873,7 +905,7 @@ class MuseGlimmerHostServe final : public ServeBackend {
       : sink_(std::move(sink)) {
     LoadConfig lc;
     lc.checkpoint = config.checkpoint;
-    lc.prefill_rows = -1;
+    lc.prefill_rows = 0;
     std::string draft_path;
     bool tree = false;
     int cache_mib = 2048;  // 2 GiB default GPU prefix cache (overridable via --cache-mib 0..65536)
@@ -904,8 +936,8 @@ class MuseGlimmerHostServe final : public ServeBackend {
         draft_path = std::string(path);
       } else if (flag == "--prefill") {
         lc.prefill_rows = ParseStrictIntArg(require_val("--prefill"), 0, kMuseMaxPrefillRows, "--prefill");
-      } else if (flag == "--cache-mib") {
-        cache_mib = ParseStrictIntArg(require_val("--cache-mib"), 0, 65536, "--cache-mib");
+      } else if (flag == "--cache-mib" || flag == "--conversation-cache-mib") {
+        cache_mib = ParseStrictIntArg(require_val(flag.c_str()), 0, 65536, flag.c_str());
       } else if (flag == "--short-streams") {
         short_streams = ParseStrictIntArg(require_val("--short-streams"), 0, kMuseMaxServeStreams, "--short-streams");
       } else if (flag == "--short-ctx") {
@@ -915,6 +947,15 @@ class MuseGlimmerHostServe final : public ServeBackend {
         (void)require_val("--profile");
       } else if (flag == "--host-reserve-mib") {
         lc.host_reserve_mib = ParseStrictIntArg(require_val("--host-reserve-mib"), 0, 131072, "--host-reserve-mib");
+      } else if (flag == "--admission-reserve-mib" || flag == "--fit" || flag == "--cache-idle-minutes" ||
+                 flag == "--session-replay" || flag == "--slot-resume" || flag == "--slot-checkpoints" ||
+                 flag == "--cache-probation" || flag == "--mtp-window" || flag == "--state-dir" ||
+                 flag == "--state-disk-gib" || flag == "--state-disk-write-gib-per-day" ||
+                 flag == "--state-disk-max-temp-c" || flag == "--state-disk-write-delay-ms" ||
+                 flag == "--kv-cache-dtype") {
+        (void)require_val(flag.c_str());
+      } else {
+        throw ServeEnded(CRUCIBLE_E_INVALID_ARGUMENT, 2, "muse_glimmer serve: unknown argument: " + flag);
       }
     }
     if (tree && draft_path.empty()) {

@@ -15,7 +15,7 @@ ROCM_IMAGE="${ROCM_PLUGIN_IMAGE:-docker.io/rocm/dev-ubuntu-22.04:10.2.0-full}"
 ROCM_DIR="${ROCM_PLUGIN_DIR:-}"
 GPU_ARCH="${GPU_ARCH:-gfx1151}"
 DRY_RUN=0
-FAMILIES=(qwen4 flashnext glm5next inkling2 deepseekv41 nemochonk)
+FAMILIES=(qwen4 flashnext glm5next inkling2 deepseekv41 nemochonk muse_glimmer)
 PLUGINS=()
 for family in "${FAMILIES[@]}"; do
   PLUGINS+=("libcrucible_${family}.so")

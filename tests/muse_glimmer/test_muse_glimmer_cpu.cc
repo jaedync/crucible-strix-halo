@@ -529,11 +529,117 @@ void TestDFlash2AndSpecVerify(const fs::path& root) {
   }
 }
 
+void TestReviewRegressionsH6M3() {
+  // H6: signed int32 overflow in MuseGlimmerDFlashGeometry::IsValid() must fail closed without UB.
+  MuseGlimmerDFlashGeometry bad = kMuseGlimmerTinyDFlash;
+  bad.q_heads = 20000000;
+  bad.head_dim = 128;
+  assert(!bad.IsValid());
+
+  bool threw_overflow = false;
+  try {
+    const std::string bad_json = R"({
+      "architectures": ["DFlash2DraftModel"],
+      "is_causal": false,
+      "use_sliding_window": true,
+      "layer_types": ["sliding_attention", "sliding_attention"],
+      "hidden_act": "silu",
+      "attention_bias": false,
+      "tie_word_embeddings": false,
+      "num_target_layers": 8,
+      "hidden_size": 128,
+      "intermediate_size": 256,
+      "num_hidden_layers": 2,
+      "num_attention_heads": 20000000,
+      "num_key_value_heads": 1,
+      "head_dim": 128,
+      "vocab_size": 250,
+      "max_position_embeddings": 64,
+      "sliding_window": 16,
+      "rms_norm_eps": 1e-5,
+      "rope_theta": 500000.0,
+      "dflash_config": {
+        "block_size": 8,
+        "mask_token_id": 249,
+        "conv_kernel_size": 2,
+        "conv_group_size": 16,
+        "selector_rank": 16,
+        "selector_top_k": 4,
+        "target_layer_ids": [1, 3, 6]
+      }
+    })";
+    (void)ParseDFlashConfigText(bad_json, kMuseGlimmerTiny);
+  } catch (const std::exception&) {
+    threw_overflow = true;
+  }
+  assert(threw_overflow);
+
+  // M3: nested rope_parameters.{sliding_attention,full_attention} must reject unsupported rope_type (e.g. yarn).
+  const std::string yarn_cfg = R"({
+    "model_type": "muse_glimmer",
+    "text_config": {
+      "model_type": "muse_glimmer_text",
+      "hidden_size": 128, "intermediate_size": 256, "num_hidden_layers": 8,
+      "num_attention_heads": 2, "num_key_value_heads": 1, "head_dim": 128, "vocab_size": 250,
+      "sliding_window": 8, "max_position_embeddings": 64,
+      "rope_parameters": {
+        "sliding_attention": {"rope_type": "yarn", "rope_theta": 500000.0},
+        "full_attention": {"rope_theta": 0.0}
+      }
+    }
+  })";
+  bool threw_yarn = false;
+  try {
+    (void)ParseMuseGlimmerConfigText(yarn_cfg);
+  } catch (const std::exception&) {
+    threw_yarn = true;
+  }
+  assert(threw_yarn);
+
+  const std::string bad_full_rope = R"({
+    "model_type": "muse_glimmer",
+    "text_config": {
+      "model_type": "muse_glimmer_text",
+      "hidden_size": 128, "intermediate_size": 256, "num_hidden_layers": 8,
+      "num_attention_heads": 2, "num_key_value_heads": 1, "head_dim": 128, "vocab_size": 250,
+      "sliding_window": 8, "max_position_embeddings": 64,
+      "rope_parameters": {
+        "sliding_attention": {"rope_type": "default", "rope_theta": 500000.0},
+        "full_attention": {"rope_theta": 10000.0}
+      }
+    }
+  })";
+  bool threw_full = false;
+  try {
+    (void)ParseMuseGlimmerConfigText(bad_full_rope);
+  } catch (const std::exception&) {
+    threw_full = true;
+  }
+  assert(threw_full);
+
+  const std::string good_nested_rope = R"({
+    "model_type": "muse_glimmer",
+    "text_config": {
+      "model_type": "muse_glimmer_text",
+      "hidden_size": 128, "intermediate_size": 256, "num_hidden_layers": 8,
+      "num_attention_heads": 2, "num_key_value_heads": 1, "head_dim": 128, "vocab_size": 250,
+      "sliding_window": 8, "max_position_embeddings": 64,
+      "rope_parameters": {
+        "sliding_attention": {"rope_type": "default", "rope_theta": 250000.0},
+        "full_attention": {"rope_type": "default", "rope_theta": 0.0}
+      }
+    }
+  })";
+  const auto parsed = ParseMuseGlimmerConfigText(good_nested_rope);
+  assert(std::fabs(parsed.rope_theta - 250000.0f) < 1.0f);
+}
+
 }  // namespace
 
 int main() {
   const fs::path root = fs::temp_directory_path() / "crucible_muse_glimmer_cpu_test";
   TestGeometryAndConfig();
+  TestReviewRegressionsH6M3();
   TestTargetMathAndPrefillVsDecode(root);
   TestDFlash2AndSpecVerify(root);
   fs::remove_all(root);

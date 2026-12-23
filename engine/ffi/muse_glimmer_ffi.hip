@@ -253,7 +253,7 @@ class MuseGlimmerGpuSession final : public SessionBackend {
     std::vector<float> logits;
     bool mutated = false;
     try {
-      r.PrefillChunks(info_.pass_rows, [&](const auto& slice, int, bool is_last) {
+      r.PrefillChunks(std::max(1, info_.pass_rows), [&](const auto& slice, int, bool is_last) {
         mutated = true;
         const auto mode = is_last ? crucible::muse_glimmer::ForwardLogitsMode::kLastRowOnly
                                   : crucible::muse_glimmer::ForwardLogitsMode::kSkipLogits;
@@ -264,7 +264,8 @@ class MuseGlimmerGpuSession final : public SessionBackend {
       if (prefix_cache_.max_bytes > 0 && r.req.cache_control != "bypass" && r.req.ids.size() >= 2) {
         const double ct0 = muse_glimmer::SteadyNowSeconds();
         auto* df_ptr = r.dflash_state ? &(*r.dflash_state) : nullptr;
-        prefix_cache_.Capture(r.req.tenant, r.req.ids, r.state, df_ptr, stream_.handle);
+        prefix_cache_.Capture(r.req.tenant, r.req.ids, r.state, df_ptr, stream_.handle,
+                              /*refresh=*/(r.req.cache_control == "refresh"));
         HIP_OK(hipStreamSynchronize(stream_.handle));
         r.cache_bytes = prefix_cache_.used_bytes;
         r.capture_seconds = std::max(0.0, muse_glimmer::SteadyNowSeconds() - ct0);
@@ -1126,9 +1127,14 @@ class MuseGlimmerGpuEngine final : public EngineBackend {
     } catch (const std::exception& e) {
       throw Failure(CRUCIBLE_E_ENGINE, e.what());
     }
+    if (config.prefill_rows < 0 || config.prefill_rows > muse_glimmer::kMuseMaxPrefillRows) {
+      throw Failure(CRUCIBLE_E_INVALID_ARGUMENT,
+                    "muse_glimmer plugin: prefill_rows out of range [0, " +
+                        std::to_string(muse_glimmer::kMuseMaxPrefillRows) + "]");
+    }
     info_.vocab = geom_.vocab;
     info_.context = ctx;
-    info_.prefill_rows = config.prefill_rows >= 0 ? config.prefill_rows : (crucible::NumericsExact() ? 256 : 512);
+    info_.prefill_rows = config.prefill_rows > 0 ? config.prefill_rows : (crucible::NumericsExact() ? 256 : 512);
     info_.eos = geom_.eos;
     info_.layers = geom_.layers;
     info_.hidden = geom_.hidden;

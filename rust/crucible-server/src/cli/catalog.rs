@@ -445,6 +445,9 @@ pub fn detect_checkpoint_family(dir: &Path) -> Option<&'static str> {
     if formats::is_inkling2(dir) {
         return Some("inkling2");
     }
+    if formats::is_muse_glimmer(dir) {
+        return Some("muse_glimmer");
+    }
     if formats::is_hy4(dir) {
         return Some("hy4");
     }
@@ -876,9 +879,13 @@ mod tests {
             assert_eq!(hf_hub::parse_repo_spec(&entry.repo_display()), Some(spec));
             assert!(entry.disk_gb > 0 && [64, 96, 128].contains(&entry.min_ram_gb));
         }
-        for fam in ["qwen4", "flashnext", "inkling2", "glm5next", "deepseekv41", "nemochonk"] {
+        for fam in ["qwen4", "flashnext", "inkling2", "muse_glimmer", "glm5next", "deepseekv41", "nemochonk"] {
             assert!(families.contains(fam), "missing family {fam}");
         }
+        let mg_dir = temp_dir("detect_mg");
+        fs::write(mg_dir.join("config.json"), r#"{"model_type":"muse_glimmer"}"#).unwrap();
+        assert_eq!(detect_checkpoint_family(&mg_dir), Some("muse_glimmer"));
+        let _ = fs::remove_dir_all(&mg_dir);
     }
 
     #[test]
