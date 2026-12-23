@@ -19,6 +19,7 @@ ROCM_IMAGE="${ROCM_PLUGIN_IMAGE:-docker.io/rocm/dev-ubuntu-22.04:10.2.0-full}"
 ROCM_DIR="${ROCM_PLUGIN_DIR:-}"
 CACHE_DIR="${CRUCIBLE_PLUGIN_CACHE_DIR:-}"
 FAMILIES_ARG=""
+FAMILIES_SET=0
 GPU_ARCH="${GPU_ARCH:-gfx1151}"
 DRY_RUN=0
 ALL_FAMILIES=(qwen4 flashnext glm5next inkling2 deepseekv41 nemochonk muse_glimmer)
@@ -48,18 +49,21 @@ need_arg() {
 check_safe_dir() {
   local flag="$1"
   local raw="$2"
-  local norm
-  if [ -e "$raw" ] && [ -L "$raw" ]; then
+  local clean="$raw"
+  while [[ "$clean" == */ && "$clean" != "/" ]]; do
+    clean="${clean%/}"
+  done
+  if [ -L "$clean" ]; then
     echo "error: refusing symlink ${flag} directory: ${raw}" >&2
     exit 2
   fi
-  if [ -d "$raw" ]; then
-    norm="$(cd -- "$raw" && pwd -P)"
+  local norm
+  if [ -d "$clean" ]; then
+    norm="$(cd -- "$clean" && pwd -P)"
   elif command -v realpath >/dev/null 2>&1; then
-    norm="$(realpath -m -- "$raw")"
+    norm="$(realpath -m -- "$clean")"
   else
-    norm="${raw%/}"
-    [ -n "$norm" ] || norm="/"
+    norm="$clean"
   fi
   case "$norm" in
     / | /tmp | /usr | /etc | /var | /opt)
@@ -81,7 +85,7 @@ while [ "$#" -gt 0 ]; do
     --image) need_arg "$#" "$1"; ROCM_IMAGE="$2"; shift 2 ;;
     --rocm-dir) need_arg "$#" "$1"; ROCM_DIR="$2"; shift 2 ;;
     --cache-dir) need_arg "$#" "$1"; CACHE_DIR="$2"; shift 2 ;;
-    --families) need_arg "$#" "$1"; FAMILIES_ARG="$2"; shift 2 ;;
+    --families) need_arg "$#" "$1"; FAMILIES_ARG="$2"; FAMILIES_SET=1; shift 2 ;;
     --dry-run) DRY_RUN=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "unknown argument: $1" >&2; usage >&2; exit 2 ;;
@@ -111,7 +115,11 @@ if [ -n "$CACHE_DIR" ]; then
 fi
 
 FAMILIES=()
-if [ -n "$FAMILIES_ARG" ]; then
+if [ "$FAMILIES_SET" = 1 ]; then
+  if [ -z "$FAMILIES_ARG" ]; then
+    echo "error: --families must list at least one family" >&2
+    exit 2
+  fi
   IFS=',' read -r -a requested_families <<< "$FAMILIES_ARG"
   if [ "${#requested_families[@]}" -eq 0 ]; then
     echo "error: --families must list at least one family" >&2
@@ -211,6 +219,17 @@ if [ -n "${HOST_UID:-}" ] && [ -n "${HOST_GID:-}" ] && [ "$(id -u)" = 0 ] \
   is_real_root=1
 fi
 
+bdir="/tmp/crucible-plugin-build"
+cache_tmp=""
+cleanup() {
+  rm -rf -- "$bdir"
+  [ -n "${cache_tmp:-}" ] && rm -f -- "$cache_tmp"
+  if [ "$is_real_root" = 1 ] && [ -n "${CCACHE_DIR:-}" ] && [ -d "${CCACHE_DIR}" ]; then
+    chown -R "${HOST_UID}:${HOST_GID}" "${CCACHE_DIR}" 2>/dev/null || true
+  fi
+}
+trap cleanup EXIT
+
 CMAKE_VER="3.31.6"
 CMAKE_NAME="cmake-${CMAKE_VER}-linux-x86_64.tar.gz"
 CMAKE_SHA256="5a1133ff103c71eb5120e2cc3de922733e7d8a26a98ae716397e8676adb367bf"
@@ -224,10 +243,11 @@ else
   tar -xzf "$CMAKE_TGZ" --strip-components=1 -C /usr/local
   if [ -n "${CACHE_MOUNT_PATH:-}" ]; then
     mkdir -p -- "${CACHE_MOUNT_PATH}"
-    cache_tmp="${CACHE_MOUNT_PATH}/${CMAKE_NAME}.tmp.$$"
+    cache_tmp="$(mktemp "${CACHE_MOUNT_PATH}/${CMAKE_NAME}.tmp.XXXXXX")"
     cp -- "$CMAKE_TGZ" "$cache_tmp"
     [ "$is_real_root" = 1 ] && chown "${HOST_UID}:${HOST_GID}" "$cache_tmp" 2>/dev/null || true
     mv -f -- "$cache_tmp" "${CACHE_MOUNT_PATH}/${CMAKE_NAME}"
+    cache_tmp=""
   fi
   rm -f -- "$CMAKE_TGZ"
 fi
@@ -235,8 +255,6 @@ fi
 export CXX=/usr/bin/g++-12
 export CC=/usr/bin/gcc-12
 
-bdir="/tmp/crucible-plugin-build"
-trap 'rm -rf -- "$bdir"' EXIT
 cmake_extra=()
 if [ -n "${ROCM_MOUNT_PATH:-}" ]; then
   cmake_extra+=(-DROCM_PATH="${ROCM_MOUNT_PATH}")

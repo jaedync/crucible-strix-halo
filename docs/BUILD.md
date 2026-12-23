@@ -57,6 +57,8 @@ RUSTC_WRAPPER=sccache CRUCIBLE_CXX_LAUNCHER=sccache \
 ```
 
 `rust/Cargo.toml` sets `incremental = false` and `debug = "line-tables-only"`, which matches `sccache` caching requirements.
+`rust/crucible-ffi/build.rs` compiles C and C++ objects from the repository root with relative paths and `-ffile-prefix-map` so `sccache` and `ccache` reuse objects across worktrees.
+For external C or C++ builds outside `build.rs`, set `SCCACHE_BASEDIRS` or pass `-ffile-prefix-map=<worktree>=.`.
 Remove idle worktree `rust/target` folders after tests complete so disk usage stays bounded while `sccache` keeps cold rebuilds fast.
 
 After a kernel change:

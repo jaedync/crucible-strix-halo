@@ -209,6 +209,14 @@ class PluginBuildTest(unittest.TestCase):
             self.assertEqual(r_bad_fam.returncode, 2, r_bad_fam.stdout + r_bad_fam.stderr)
             self.assertIn("bogus", r_bad_fam.stderr)
 
+            r_empty_fam = subprocess.run(
+                ["bash", str(ROOT / "tools/build_release_plugins.sh"), "--out", str(target),
+                 "--families", "", "--dry-run"],
+                capture_output=True, text=True, check=False, env=env,
+            )
+            self.assertEqual(r_empty_fam.returncode, 2, r_empty_fam.stdout + r_empty_fam.stderr)
+            self.assertIn("at least one family", r_empty_fam.stderr)
+
             r_bad_cache = subprocess.run(
                 ["bash", str(ROOT / "tools/build_release_plugins.sh"), "--out", str(target),
                  "--cache-dir", "/tmp/sub/..", "--dry-run"],
@@ -216,6 +224,33 @@ class PluginBuildTest(unittest.TestCase):
             )
             self.assertEqual(r_bad_cache.returncode, 2, r_bad_cache.stdout + r_bad_cache.stderr)
             self.assertIn("unsafe --cache-dir", r_bad_cache.stderr)
+
+            real_dir = Path(td) / "real-dir"
+            real_dir.mkdir()
+            sym_live = Path(td) / "sym-live"
+            sym_live.symlink_to(real_dir)
+            sym_dangling = Path(td) / "sym-dangling"
+            sym_dangling.symlink_to(Path(td) / "does-not-exist")
+            for flag, bad_path in (
+                ("--out", f"{sym_live}/"),
+                ("--out", str(sym_dangling)),
+                ("--cache-dir", f"{sym_live}/"),
+                ("--cache-dir", str(sym_dangling)),
+            ):
+                with self.subTest(flag=flag, bad_path=bad_path):
+                    args = ["bash", str(ROOT / "tools/build_release_plugins.sh")]
+                    if flag == "--out":
+                        args += ["--out", bad_path, "--dry-run"]
+                    else:
+                        args += ["--out", str(target), "--cache-dir", bad_path, "--dry-run"]
+                    r_sym = subprocess.run(args, capture_output=True, text=True, check=False, env=env)
+                    self.assertEqual(r_sym.returncode, 2, r_sym.stdout + r_sym.stderr)
+                    self.assertIn("refusing symlink", r_sym.stderr)
+
+            script = (ROOT / "tools/build_release_plugins.sh").read_text()
+            self.assertIn("mktemp", script)
+            self.assertNotIn(".tmp.$$", script)
+            self.assertIn('chown -R "${HOST_UID}:${HOST_GID}" "${CCACHE_DIR}"', script)
 
     def test_unified_cmake_qwen4_plugin_matches_standalone_commands_and_dedups_host_builds(self):
         import re
