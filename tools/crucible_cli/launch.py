@@ -94,51 +94,50 @@ def _state_flags(s):
     return argv
 
 
-def _family_command(s):
-    """The command of a family other than Flash-Next. The server knows the sampling, the vision part, the drafts and the
-    memory fit of each family, so this command holds only what the user asked for."""
-    env = {} if s.runtime_lib is None else {"LD_LIBRARY_PATH": os.fspath(s.runtime_lib)}
-    argv = [str(s.server), "serve", str(s.ckpt or s.model), "--host", s.bind, "--port", str(s.port)]
+def server_command(s, python=None, is_plugin_bundle=None):
+    """Unified server launch builder for all seven model families.
+
+    Delegates UMA auto-fit (--streams, --ctx, --prefill, --conversation-cache-mib, --host-reserve-mib),
+    auto-vision, --clamp-max-tokens (default on), and --max-body-mib (256 MiB vision / >=16 MiB text)
+    to `crucible serve`. Passes --default-thinking on consistently across every family and --ablate on the CLI.
+    Flash-Next overlays (measured.ENV, --ngram16, own_head_dir, YaRN short slots, legacy --engine) stay strictly additive."""
+    env = {}
+    if s.flashnext:
+        env.update(measured.ENV)
+        env.update(s.spec.extra_env)
+        env.update(own_head_env(s))
+        if getattr(s, "ngram16", False):
+            env["CRUCIBLE_PLE_BF16"] = os.fspath(s.ngram16_file)   # --ngram16 (uses CRUCIBLE_PLE_HOST=1 from measured.ENV)
+    if getattr(s, "runtime_lib", None) is not None:
+        env["LD_LIBRARY_PATH"] = os.fspath(s.runtime_lib)   # private ROCm runtime (process_env prepends it)
+    crucible_bin = getattr(s, "crucible_bin", None)
+    if crucible_bin is None:
+        crucible_bin = s.server
+    target = s.ckpt or s.model
+    argv = [str(crucible_bin), "serve", str(target)]
+    if s.flashnext:
+        # An explicit --engine disables per-family plugin discovery; use it only for legacy standalone builds.
+        if is_plugin_bundle is None:
+            record = engine_release(s.repo)
+            is_plugin_bundle = bool(
+                (record and record["format"] == 2)
+                or (s.plugin is not None and s.plugin.is_file())
+            )
+        if not is_plugin_bundle:
+            argv += ["--engine", str(s.engine)]
+    argv += ["--host", s.bind, "--port", str(s.port)]
     if s.streams is not None:
         argv += ["--streams", str(s.streams)]
     if s.ctx is not None:
         argv += ["--ctx", str(s.ctx)]
-    if s.abliterated:
-        argv += ["--ablate", str(s.ablation_file)]   # request mode: the stock model stays the default
-    if s.full_trunk:
-        argv += ["--trunk", str(s.trunk_dir)]
-    return env, argv + _access_flags(s) + _state_flags(s)
-
-
-def server_command(s, python=None, is_plugin_bundle=None):
-    if not s.flashnext:
-        return _family_command(s)
-    env = {**measured.ENV, **s.spec.extra_env, **own_head_env(s)}
-    if getattr(s, "abliterated", False):
-        env["CRUCIBLE_ABLATE"] = os.fspath(s.ablation_file)   # --abliterated: one engine serves stock and ablated requests
-        env["CRUCIBLE_ABLATE_MODE"] = "request"
-    if getattr(s, "ngram16", False):
-        env["CRUCIBLE_PLE_BF16"] = os.fspath(s.ngram16_file)   # --ngram16 (needs CRUCIBLE_PLE_HOST=1, a measured word)
-    if getattr(s, "runtime_lib", None) is not None:
-        env["LD_LIBRARY_PATH"] = os.fspath(s.runtime_lib)   # the private ROCm runtime (process_env puts it before the caller's path)
-    flags = measured.SERVER_FLAGS
-    memory = getattr(s, "memory", None)   # machine.Fit; None or the 128 GB class: the measured cache budget
-    cache = memory.cache_mib if memory is not None else flags["--conversation-cache-mib"]
-    crucible_bin = getattr(s, "crucible_bin", None)
-    if crucible_bin is None:
-        crucible_bin = s.server
-    # An explicit --engine disables the Rust server's per-family plugin discovery.
-    if is_plugin_bundle is None:
-        record = engine_release(s.repo)
-        is_plugin_bundle = bool(record and record["format"] == 2)
-    engine = [] if is_plugin_bundle else ["--engine", str(s.engine)]
-    argv = [str(crucible_bin), "serve", str(s.ckpt), *engine, "--host", s.bind,
-            "--port", str(s.port), "--streams", str(s.streams), "--ctx", str(s.ctx), "--prefill", flags["--prefill"],
-            "--conversation-cache-mib", cache, "--host-reserve-mib", flags["--host-reserve-mib"]]
-    if getattr(s, "short_streams", 0):
+    if s.flashnext and getattr(s, "short_streams", 0):
         argv += ["--short-streams", str(s.short_streams), "--short-ctx", str(s.short_ctx)]
+    if getattr(s, "abliterated", False):
+        argv += ["--ablate", str(s.ablation_file)]   # request mode: the stock model stays the default
+    if getattr(s, "full_trunk", False):
+        argv += ["--trunk", str(s.trunk_dir)]
     argv += _access_flags(s) + _state_flags(s)
-    argv += ["--vision", "--clamp-max-tokens", "--default-thinking", "on", "--max-body-mib", "16"]
+    argv += ["--default-thinking", "on"]
     return env, argv
 
 
@@ -175,7 +174,7 @@ def serve_script(s, python, is_plugin_bundle=None):
     # A measured word is a default: the script sets it only when the caller's environment does not hold it (also empty).
     defaults = "".join(f'[ -n "${{{k}+x}}" ] || {k}={shlex.quote(v)}\nexport {k}\n' for k, v in env.items() if k in measured.ENV)
     words = " ".join(f"{k}={shlex.quote(v)}" for k, v in env.items() if k not in measured.ENV)
-    run = f"env {words} " if words or s.flashnext else ""
+    run = f"env {words} " if words else ""
     cmd = " ".join(shlex.quote(a) for a in argv)
     q = shlex.quote
     head = ""
