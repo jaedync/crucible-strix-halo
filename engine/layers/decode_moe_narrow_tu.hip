@@ -22,7 +22,7 @@ bool LaunchMoeQ4OrSg(int pass_rows, const MoeFusedLaunchArgs& a) {
                        a.done);
     return true;
   }
-  if (a.moe_b128 == 1 || (a.top_k != kTopK && pass_rows == 1)) {
+  if (MoeNarrowUsesB64(a.moe_b128, pass_rows)) {
     hipLaunchKernelGGL((MoeQ4Kernel<R, 4, 8, 1>), dim3(a.n_gu + a.n_dn), dim3(256),
                        MoeFusedLds(R, 0, a.gu_lds, a.dn_lds), 0, a.gu, a.gu_items, a.n_gu, a.dn, a.dn_items, a.n_dn,
                        a.done);

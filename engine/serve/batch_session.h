@@ -1322,7 +1322,14 @@ class BatchSession {
     const auto phase = state.PromptPhase(state.cursor);
     const int width = state.Route(phase).first;
     const int end = state.options.think_moe_end;
-    int limit = width && width != kTopK ? kPhaseMoePrefillRows : rows;
+    const int phase_rows = [&]() -> int {
+      if constexpr (requires { engine_.PhaseMoePrefillRows(width); }) {
+        const int cap = engine_.PhaseMoePrefillRows(width);
+        if (cap > 0) return cap;
+      }
+      return kPhaseMoePrefillRows;
+    }();
+    int limit = width && width != kTopK ? phase_rows : rows;
     if (width != kTopK && end > int64_t(state.cursor)) limit = std::min(limit, end - int(state.cursor));
     if (limit < rows) {
       rows = limit;

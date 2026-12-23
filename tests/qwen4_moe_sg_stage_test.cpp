@@ -373,13 +373,17 @@ void TestEligibilityAndFallbacks() {
       assert(!MoeSgStageEligible(kMoeB128Stage, r, kr, ks, 4, false, false, false, false, false, false, false));
     }
   }
-  // Non-default cache policy, FP8, diagnostic dumps/counts, ablation, loop adapter, nonfinite probe all fall back.
+  // Non-default cache policy, FP8, diagnostic dumps/counts, loop adapter, nonfinite probe all fall back.
+  // Ablation (abl_mlp = true) runs MoeSgStageKernel in store_y mode followed by AblateWriteMoe.
   assert(!MoeSgStageEligible(kMoeB128Stage, 2, 4, 6, 0, false, false, false, false, false, false, false));
   assert(!MoeSgStageEligible(kMoeB128Stage, 2, 4, 6, 4, true, false, false, false, false, false, false));
   assert(!MoeSgStageEligible(kMoeB128Stage, 2, 4, 6, 4, false, true, false, false, false, false, false));
   assert(!MoeSgStageEligible(kMoeB128Stage, 2, 4, 6, 4, false, false, true, false, false, false, false));
   assert(!MoeSgStageEligible(kMoeB128Stage, 2, 4, 6, 4, false, false, false, true, false, false, false));
-  assert(!MoeSgStageEligible(kMoeB128Stage, 2, 4, 6, 4, false, false, false, false, true, false, false));
+  for (int r = 1; r <= kMoeSgStageMaxR; ++r) {
+    assert(MoeSgStageEligible(kMoeB128Stage, r, 4, 6, 4, false, false, false, false, true, false, false));
+    assert(MoeSgStageEligible(kMoeB128Stage, r, 5, 8, 4, false, false, false, false, true, false, false));
+  }
   assert(!MoeSgStageEligible(kMoeB128Stage, 2, 4, 6, 4, false, false, false, false, false, true, false));
   assert(!MoeSgStageEligible(kMoeB128Stage, 2, 4, 6, 4, false, false, false, false, false, false, true));
 }

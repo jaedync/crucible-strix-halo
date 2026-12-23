@@ -120,17 +120,49 @@ void CheckPhaseScratch() {
       const auto m = PlanMoe(in);
       CheckMoe(in, m);
       assert(m.slots >= room * std::max(kSlots, k + 1));
-      assert(m.plain_slots >= std::min(room, size_t(512)) * 33);
+      assert(m.slots >= std::min(room, size_t(kPhasePrimePrefillRows)) * (kPhasePrimeMaxTopK + 1));
+      assert(m.plain_slots >= std::min(room, size_t(kPhaseMoePrefillRows)) * 33);
       if (k != kTopK) assert(m.plain_slots == m.slots);
       if (room > 4096 && k == kTopK) assert(m.slots == room * kSlots);
-      // A smaller global k uses the plain kernels. Only the native route uses tiles.
+      // With tile/PC kernels supporting dynamic top_k, plain_slots only covers launches below kPrefillMoeTileRows.
       in.moe_all_tile = true;
       const auto tiled = PlanMoe(in);
-      const size_t native = std::min(room, kStagePlainRows) * kSlots;
-      const size_t stock = k == kTopK ? native : room * (k + 1);
-      assert(tiled.plain_slots == std::max({native, stock, std::min(room, size_t(512)) * 33}));
+      const size_t plain_rows = std::min(room, kStagePlainRows);
+      const size_t native = plain_rows * kSlots;
+      const size_t prime = std::min(plain_rows, size_t(kPhasePrimePrefillRows)) * (kPhasePrimeMaxTopK + 1);
+      const size_t wide = std::min(plain_rows, size_t(kPhaseMoePrefillRows)) * 33;
+      const size_t stock = plain_rows * (k + 1);
+      assert(tiled.plain_slots == std::max({native, prime, wide, stock}));
       CheckMoe(in, tiled);
     }
+  }
+  // Verify PhaseMoePrefillRowLimit lifts -prime (k=12) off the 512-row cap with zero peak arena growth.
+  for (const size_t launch : {size_t(4096), size_t(8320), size_t(16512)}) {
+    StageInputs base{};
+    base.capacity = base.launch = launch;
+    base.bulk = true;
+    base.wcopy_halves = Wcopy();
+    base.decode_partial = kPartial;
+    base.moe_all_tile = true;
+    StageInputs phased = base;
+    phased.phase_capacity = 32;
+    const AttentionPlan ap = PlanAttention(phased);
+    const MoePlan mp_base = PlanMoe(base);
+    const MoePlan mp = PlanMoe(phased);
+    CheckAttention(phased, ap);
+    CheckMoe(phased, mp);
+    // Peak shared arena never grows beyond max(AttentionPlan, stock MoePlan).
+    assert(std::max(ap.bytes, mp.bytes) == std::max(ap.bytes, mp_base.bytes));
+    const int prime_rows = PhaseMoePrefillRowLimit(12, int(launch), mp.slots, mp.plain_slots, true,
+                                                   kPrefillMoeTileRows, 4096);
+    assert(prime_rows >= 4096);
+    assert(size_t(prime_rows) * 13 <= mp.slots);
+    const int wide_rows = PhaseMoePrefillRowLimit(32, int(launch), mp.slots, mp.plain_slots, true,
+                                                  kPrefillMoeTileRows, 4096);
+    assert(wide_rows >= kPhaseMoePrefillRows);
+    assert(size_t(wide_rows) * 33 <= mp.plain_slots);
+    assert(PhaseMoePrefillRowLimit(kTopK, int(launch), mp.slots, mp.plain_slots, true, kPrefillMoeTileRows, 4096) ==
+           int(launch));
   }
 }
 
