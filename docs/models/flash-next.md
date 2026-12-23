@@ -45,7 +45,7 @@ Every `crucible serve flash-next` process advertises both stock and `-prime` aut
 | Stock | `qwen3.8-flash-next` (alias `crucible`) | Native `k=10` routing (`81.1 / 77.5 tok/s` `C=1`, `173.2` `C=8` on `v0.53.0`) |
 | Prime (built in) | `qwen3.8-flash-next-prime` (alias `crucible-prime`) | Widens `<think>` to `k=12` with `alpha_norm` when thinking is enabled ([Prime guide](../PRIME.md)) |
 
-Flash Next starts with `--default-thinking off`.
+`./crucible serve flash-next` starts with `--default-thinking off`, while `./crucible setup` enables `--default-thinking on`.
 Pass `--default-thinking on` at launch or `"enable_thinking": true` per request to use widened `-prime` routing.
 
 Test the running server:
@@ -58,9 +58,9 @@ curl -s http://127.0.0.1:8790/v1/chat/completions \
 
 ## 4. Optional sidecars and modes
 
-- **Abliterated mode (`--abliterated yes`, opt in):** `./crucible setup --model flash-next --abliterated yes` downloads and verifies the pinned Heretic sidecar automatically (serves both stock and `-ablit` per request; details in [ABLITERATED.md](../ABLITERATED.md)).
+- **Abliterated mode (`--abliterated yes`, opt in):** Run `./crucible setup --model flash-next --abliterated yes` to download and verify the pinned Heretic sidecar. One process serves stock and `-ablit` per request ([ABLITERATED.md](../ABLITERATED.md)).
 - **16-bit n-gram table (`--ngram16 yes`, opt in):** `./crucible setup --model flash-next --ngram16 yes` builds the opt-in n-gram table ([NGRAM16.md](../NGRAM16.md)).
-- **Long context (`524K`):** Pass `--layout long` or `--layout two-long` to `./crucible setup` ([LONG_CONTEXT.md](../LONG_CONTEXT.md)).
+- **Long context (`524K`):** Pass `--layout long` (`96` or `128 GB`) or `--layout two-long` (`128 GB`) to `./crucible setup` ([LONG_CONTEXT.md](../LONG_CONTEXT.md)).
 
 ## Technical details
 

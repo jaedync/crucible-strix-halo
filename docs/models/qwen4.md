@@ -54,7 +54,7 @@ curl -s http://127.0.0.1:8790/v1/chat/completions \
 
 ## 4. Optional sidecars
 
-- **Abliterated mode (`--ablate`, opt in):** Build the pinned Qwen 4 Heretic sidecar for your pack (`4.08 HQ`, `5.05`, or `FP8`) and pass `--ablate <sidecar.safetensors>` to serve stock, `-prime`, `-ablit`, and `-prime-ablit` from one process. See [ABLITERATED.md](../ABLITERATED.md) for the exact conversion commands and SHA-256 pins.
+- **Abliterated mode (`--ablate`, opt in):** Build the pinned Qwen 4 Heretic sidecar for your pack (`4.08 HQ`, `5.05`, or `FP8`), then pass `--ablate <sidecar.safetensors>`. One process serves stock, `-prime`, `-ablit`, and `-prime-ablit` ([ABLITERATED.md](../ABLITERATED.md)).
 - **DFlash2 drafter (`--dflash`, opt in):** Download `RadixArk/Qwen4-35B-A3B-Dflash2` and pass `--dflash <dir>` for parallel block-diffusion drafting.
 
 ## Technical details

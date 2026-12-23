@@ -34,7 +34,8 @@ To install a persistent systemd user service with saved settings instead:
 ./crucible setup --yes --model deepseek --service yes
 ```
 
-For tighter memory budgets or co-residency, stream cold routed experts from NVMe with `--dsv41-expert-cache <MiB>` ([streaming guide](../DSV41_EXPERT_STREAMING.md)).
+For tighter memory budgets or co-residency, build the routed-expert sidecar first ([streaming guide](../DSV41_EXPERT_STREAMING.md)).
+Then pass `--dsv41-expert-cache <MiB>` and `--dsv41-expert-store <dir>`.
 
 ## 3. Client model ID and test request
 

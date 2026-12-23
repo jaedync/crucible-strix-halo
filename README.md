@@ -10,7 +10,7 @@ A native C++/HIP and Rust inference engine for AMD Strix Halo (`gfx1151`), servi
 | **[GLM 5.3 Flash](docs/models/glm5.md)**<br>MTP-3 · `v0.53.0` | EXL3 **`91 GB` (`2.32 bpw`)** (vision)<br>128 GB · 1M ctx | **689** | **30.4 / 28.4** | **62.4**<br>`--lookup 7` | **47.9 / 46.7**<br>4 streams |
 | **[DeepSeek V4.1 Flash](docs/models/deepseek.md)**<br>DSpark 5 · `v0.53.0` | EXL3 `1.68`, **`1.60`**, `1.55 bpw` (vision)<br>128 GB + 189 GiB NVMe · 1M ctx | **1,102** | **33.7 / 27.0** | **53.7**<br>`--lookup 7` | **83.4 / 73.5**<br>8 streams |
 
-*\* Copy on `v0.53.0`. See [Benchmarks](docs/BENCHMARKS.md) for Inkling-2-Mini and full sweeps.*
+*\* Copy on `v0.53.0`. See [Inkling-2-Mini](docs/models/inkling2.md) and [Benchmarks](docs/BENCHMARKS.md) for full sweeps.*
 
 ## Install and serve
 
@@ -94,7 +94,7 @@ Charts follow the 1 to 5 table order above.
 
 ## Read more
 
-- [NemoChonk](docs/NEMOCHONK_DESIGN.md), [Qwen 4](docs/QWEN4.md), [GLM 5.3](docs/GLM5.md), [Why Crucible](docs/WHY_CRUCIBLE.md), [Architecture](docs/ARCHITECTURE.md), [Server](docs/SERVER.md), and [all documents](docs/README.md).
+- [NemoChonk](docs/models/nemochonk.md), [Qwen 4](docs/models/qwen4.md), [GLM 5.3](docs/models/glm5.md), [Why Crucible](docs/WHY_CRUCIBLE.md), [Architecture](docs/ARCHITECTURE.md), [Server](docs/SERVER.md), and [all documents](docs/README.md).
 - [Changelog](CHANGELOG.md): changes and known limits for each release.
 - [Security](SECURITY.md) and [remote access](docs/REMOTE_ACCESS.md). The server listens on `127.0.0.1` without TLS or a key; public binds require a key (`./crucible api-key`).
 - [Updates](docs/UPDATES.md): update with `./crucible update` (`--check` reads GitHub only; automatic rollback on failure).

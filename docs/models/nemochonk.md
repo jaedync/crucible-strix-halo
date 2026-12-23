@@ -29,7 +29,7 @@ To install a persistent systemd user service with saved settings instead:
 ./crucible setup --yes --model nemochonk --service yes
 ```
 
-To save `3.6 GiB` of GPU memory when you do not need image input, add `--no-vision`.
+To save `3.63 GiB` of GPU memory when you do not need image input, add `--no-vision`.
 
 ## 3. Client model IDs and test request
 
@@ -52,7 +52,8 @@ curl -s http://127.0.0.1:8790/v1/chat/completions \
 
 ### Abliterated mode (`--ablate`, `1.03 MB`, opt in)
 
-Download the pinned sidecar and pass `--ablate` to serve stock, `-prime`, `-ablit`, and `-prime-ablit` from one process with isolated prefix caches ([full guide and SHA-256](../ABLITERATED.md)):
+Download the pinned sidecar and pass `--ablate`.
+One process serves stock, `-prime`, `-ablit`, and `-prime-ablit` with isolated prefix caches ([full guide and SHA-256](../ABLITERATED.md)):
 
 ```sh
 hf download OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored abliteration_edit.safetensors \
@@ -64,7 +65,8 @@ hf download OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored abliteration_edit.s
 
 ### Higher-quality EXL3 `full-k54` trunk sidecar (`1.88 GB`, opt in)
 
-Download the optional 5-bit EXL3 trunk sidecar and point `CRUCIBLE_NEMO_TRUNK` to its folder (trades about `8.5%` decode speed for higher trunk precision):
+Download the optional K5/K4 EXL3 trunk sidecar and set `CRUCIBLE_NEMO_TRUNK` to its folder.
+It requires default mode (`CRUCIBLE_EXACT=0`) and trades about `8.5%` single-stream (`C=1`) decode speed for higher trunk precision:
 
 ```sh
 hf download jaedynch/NemoChonk-Nano-95B-A7B-EXL3-full-k54 --local-dir ~/models/exl3/NemoChonk-Nano-95B-A7B-EXL3-full-k54
