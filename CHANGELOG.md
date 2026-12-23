@@ -3,21 +3,22 @@
 Releases are numbered `v0.<train>.<fix>`. This file lists the newest release first.
 The same text is in the notes of each release on GitHub.
 
-## Unreleased
+## v0.55.0 (2026-12-23)
 
-### Sidecar setup for Mistral 5 Nano and Qwen 4, short model aliases in requests, and model IDs in the ready lines
+### Restored `-prime` and `--ablate-mode request` fast paths (`#330`), multi-model sidecar setup and short catalog aliases (`#328`), NemoChonk safe landing and opt-in `--tool-call-retry` (`#331`), and hard `v2` evaluation panel (`#329`)
 
-- `./crucible setup --abliterated yes` now also takes `nemochonk`, `qwen4` and `qwen4-5.05`. It downloads the pinned sidecar at no more than 60 MB/s, checks each file by SHA-256, and passes `--ablate` to the server and the service. The `nemochonk` sidecar needs no Python environment. The mode stays off by default.
-- `./crucible setup --nemo-trunk full-k54` downloads the `1.88 GB` `full-k54` trunk of `nemochonk`. `crucible serve --trunk DIR` replaces `CRUCIBLE_NEMO_TRUNK` on the command line and checks the folder before a model download.
-- Requests can name the short alias of the loaded family with any mode suffix (`nemochonk`, `qwen4-prime`, `flash-next-ablit`). `/v1/models` lists the full IDs, and the alias of another family gets HTTP `404`.
-- The server and setup print `Models: ...` with each advertised model ID next to the address.
-- Setup downloads the new model when a saved `--ngram16` or `--abliterated` file is missing for it. Before, that check stopped the download.
-
-### One retry for a malformed tool call, and an answer reserve for Mistral 5 Nano thoughts
-
-- Added `--tool-call-retry` (off by default). When an answer starts with a malformed tool call, the server keeps the reasoning and runs the answer one more time with a grammar that forces a call. If that fails too, the client gets the first reply. It works on Chat Completions, Responses and Messages for Qwen, Hy4, DeepSeek V4.1 and Mistral 5 Nano. `usage` reports `tool_call_retried` and `tool_call_discarded_tokens`.
-- `--thinking-answer-room` now also applies to Mistral 5 Nano. A long thought ends with the budget sentence and `[/THINK]`, or only with `[/THINK]` in a small room, and the answer keeps its tokens. The default stays `0`.
-- Fixed a second answer after a finished reply: when the model ended its turn exactly at the think cap, the server closed the thought and started another answer. The client could get the same tool call twice.
+- Removed silent `-prime` and `--ablate-mode request` fallbacks and restored fast paths across Qwen 4, Flash Next, and Mistral 5 Nano (`#330`). Paired A/B/B/A runs on Radeon 8060S (`performance` profile vs `v0.54.0`) passed `27/27` `CRUCIBLE_EXACT=1` bit-equal checks and compiled `3,688` kernels with 0 spills:
+  - Kept FP16 `pf_H_` and `PrefillBatch` active for stock requests under `--ablate-mode request`, dispatched `R=1` K4/K6 narrow decode to `MoeQ4Kernel<1,4,8,1>`, and enabled `MoeSgStageKernel` for ablated MLP writes. Stock requests on `--ablate` servers gained `+41.0%` (Qwen 4) and `+43.7%` (Flash Next 4.05) on C=8 512-token bursts, and `+5.0%` (Flash Next 4.05) to `+7.9%` (Qwen 4) on 4K/16K prefill.
+  - Raised `-prime` (`k=12`) prefill chunk limits inside the existing shared arena (`0.0 MiB` peak arena growth on stock controls) and added dynamic `top_k` EXL3 prefill MoE kernels. `-prime` 4K/16K prefill gained `+89.0%`/`+83.8%` on Qwen 4 `4.08bpw-hq`, `+99.5%`/`+110.4%` on Flash Next `4.05bpw`, and `+76.4%`/`+87.2%` on Flash Next `3.05bpw`.
+  - Restored register-packed fused decode (`FusedRoutePlan`, `w.out`+W1 with `full-k54` sidecar overlap, `WideDecode` `mid` MX-prep, `shared.w1`+W2, `LaunchMixNorm`) on Mistral 5 Nano `-prime`. `m=1` decode gained `+2.1%` to `+3.2%` on `stock` (`99.2%` to `99.6%` of the byte floor), C=1 MTP-3 gained `+1.8%` (`stock`) to `+3.0%` (`full-k54`), and C=4/C=8 wall time gained `+1.1%` to `+2.2%` with 0 parity differences across 42 default cases.
+- Extended multi-model onboarding, sidecar setup, startup banners, and short model aliases (`#328`):
+  - `./crucible setup --abliterated yes` now supports `nemochonk`, `qwen4`, and `qwen4-5.05` with pinned SHA-256 downloads throttled to `<= 60 MB/s` (`nemochonk` needs no Python environment; off by default).
+  - `./crucible setup --nemo-trunk full-k54` downloads the `1.88 GB` `full-k54` trunk, and `crucible serve --trunk DIR` replaces `CRUCIBLE_NEMO_TRUNK` on the command line.
+  - HTTP requests accept the loaded family's short catalog alias with any active mode suffix (`nemochonk`, `qwen4-prime`, `flash-next-ablit`; wrong-family aliases return HTTP `404`), and startup prints `Models: ...` beside the address.
+- Added NemoChonk safe-landing close sentence, opt-in `--tool-call-retry`, and think-cap stop-token fix (`#331`):
+  - Added `--tool-call-retry` (off by default) to retry an initial malformed tool call once under a compiled tool grammar while preserving already-streamed reasoning across Chat Completions, Responses, and Messages for Qwen, Hy4, DeepSeek V4.1, and Mistral 5 Nano.
+  - Enabled `--thinking-answer-room` (default `0`) on Mistral 5 Nano with the budget close sentence and `[/THINK]` (or `[/THINK]` alone in tight room), and fixed a continuation bug when a stop token landed exactly on the think cap.
+- Added the 700-task hard `v2` evaluation panel to `tools/prime_eval.py` (`353` dev / `347` held-out; 54% code, multi-turn BFCL tools, and IFBench/IFEval instructions plus GPQA Diamond 198 and nine MathArena sets, `#329`). Added `--seeds`, `--concurrency 1..16`, `score --jobs 1..16`, task-clustered bootstrap, exact Wilcoxon tests, and deterministic sandboxed graders.
 
 ## v0.54.0 (2026-12-22)
 
