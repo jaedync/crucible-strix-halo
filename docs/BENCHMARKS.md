@@ -41,7 +41,7 @@ See [results.json](results.json) for full artifact hashes, corpus hashes, sampli
 | GLM 5.3 Flash | `91 GB` (`2.32 bpw`) | 1 | MTP-3 | 30.40 | 28.41 | 116.7 / 119.2 | 2,899 / 2,854 |
 | GLM 5.3 Flash | `91 GB` (`2.32 bpw`) | 4 | MTP-3 | 47.85 | 46.73 | 135.0 / 132.2 | 2,896 / 2,816 |
 | DeepSeek V4.1 Flash | `1214 EXL3 1.60 bpw` | 1 | DSpark 5 | 33.68 | 26.99 | 122.7 / 121.6 | 2,867 / 2,837 |
-| DeepSeek V4.1 Flash | `1214 EXL3 1.60 bpw` | 8 | DSpark 5 | 83.35 | 73.52 | 140.6 / 135.8 | 2,695 / 2,651 |
+| DeepSeek V4.1 Flash | `1214 EXL3 1.60 bpw` | 8 | DSpark 5 | 83.35 | 73.52 | 140.6 / 135.9 | 2,695 / 2,651 |
 
 NemoChonk `C=1` per-prompt medians (`512` tokens) were `86.85` prose, `93.01` Python code, and `117.54` math (`T=0`), and `87.56` prose, `91.19` code, and `101.81` math (sampled).
 NemoChonk `C=4` full-wall aggregate throughput was `162.45` (`T=0`) and `160.65` tok/s (sampled) at `--ctx 1048576`.
@@ -81,7 +81,7 @@ To keep the `v0.50.0` to `v0.53.0` delta directly comparable, we also ran NemoCh
 | Qwen 4 35B | 16 | 501.51 / 458.89 | 509.47 / 464.72 | +1.6% / +1.3% | +14.2% |
 | Qwen 3.8 Flash Next | 1 | 81.31 / 77.44 | 81.11 / 77.47 | -0.2% / +0.0% | +7.3% |
 | Qwen 3.8 Flash Next | 8 | 176.11 / 164.85 | 173.23 / 164.59 | -1.6% / -0.2% | +7.3% |
-| GLM 5.3 Flash | 1 | 28.72 / 26.72 | 30.40 / 28.41 | +5.9% / +6.3% | +0.2% |
+| GLM 5.3 Flash | 1 | 28.72 / 26.72 | 30.40 / 28.41 | +5.8% / +6.3% | +0.2% |
 | GLM 5.3 Flash | 4 | 48.00 / 43.92 | 47.85 / 46.73 | -0.3% / +6.4% | +0.2% |
 | DeepSeek V4.1 Flash | 1 | 31.62 / 25.36 | 33.68 / 26.99 | +6.5% / +6.4% | -0.3% |
 | DeepSeek V4.1 Flash | 8 | 42.19 / 34.32 | 83.35 / 73.52 | +97.6% / +114.2% | -0.3% |
