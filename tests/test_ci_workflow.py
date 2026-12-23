@@ -540,9 +540,47 @@ class CiWorkflowTests(unittest.TestCase):
         r = subprocess.run(["bash", "-n", str(helper)], capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr)
         body = helper.read_text()
-        for req in ("Acquire::http::Timeout=", "Acquire::Retries=", "Acquire::ForceIPv4=true",
-                    "archive.ubuntu.com", "timeout "):
+        for req in (
+            "Acquire::http::Timeout=",
+            "Acquire::Retries=",
+            "Acquire::ForceIPv4=true",
+            "archive.ubuntu.com",
+            "sudo env DEBIAN_FRONTEND=noninteractive timeout",
+            'chmod 0755 "$tmpdir"',
+            '-- "$@"',
+        ):
             self.assertIn(req, body, f".ci/apt_install.sh missing resilient apt guard: {req}")
+        self.assertIsNone(
+            re.search(r"timeout\b[^\n]*\bsudo\b", body),
+            ".ci/apt_install.sh must place sudo outside timeout so timeout can signal root apt/dpkg processes",
+        )
+        # Behavioral check: Stage 1 timeout (124) recovers dpkg and jumps directly to archive.ubuntu.com.
+        with tempfile.TemporaryDirectory() as td:
+            shim_dir = Path(td) / "bin"
+            shim_dir.mkdir()
+            log_path = Path(td) / "sudo.log"
+            sudo_shim = shim_dir / "sudo"
+            sudo_shim.write_text(
+                "#!/usr/bin/env bash\n"
+                f'printf "%s\\n" "$*" >> "{log_path}"\n'
+                'if [[ "$*" == *"apt-get install"* && "$*" != *"sourceparts="* ]]; then exit 124; fi\n'
+                "exit 0\n"
+            )
+            sudo_shim.chmod(0o755)
+            env = dict(os.environ, PATH=f"{shim_dir}:{os.environ['PATH']}")
+            sim = subprocess.run(
+                ["bash", str(helper), "g++-14", "ccache"],
+                env=env, capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(sim.returncode, 0, sim.stdout + sim.stderr)
+            calls = log_path.read_text().splitlines()
+            self.assertEqual(len(calls), 4, f"expected stage1 + dpkg + fallback update + fallback install, got: {calls}")
+            self.assertIn("env DEBIAN_FRONTEND=noninteractive timeout --kill-after=10 120 apt-get install", calls[0])
+            self.assertTrue(calls[0].endswith(" -- g++-14 ccache"), calls[0])
+            self.assertIn("env DEBIAN_FRONTEND=noninteractive timeout --kill-after=10 60 dpkg --configure -a", calls[1])
+            self.assertIn("env DEBIAN_FRONTEND=noninteractive timeout --kill-after=10 60 apt-get update", calls[2])
+            self.assertIn("env DEBIAN_FRONTEND=noninteractive timeout --kill-after=10 120 apt-get install", calls[3])
+            self.assertIn("archive.ubuntu.com", sim.stderr)
         workflow = WORKFLOW.read_text()
         self.assertNotIn("sudo apt-get", workflow, "cpu.yml should route all apt installs through .ci/apt_install.sh")
         self.assertGreaterEqual(workflow.count("bash .ci/apt_install.sh "), 8)

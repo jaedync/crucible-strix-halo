@@ -893,12 +893,17 @@ class TruncatedScriptTest(InstallTestCase):
             ("early close + comment + var", "#!/usr/bin/env bash\n{\nf() { :; }\n}\n# comment\nsums_hash=1\n{\n:\n}\n"),
             ("early close + blank + var + fn", "#!/usr/bin/env bash\n{\nf() { :; }\n}\n\nsums_hash=1\ng() {\n  :\n}\n"),
             ("early close after quoted ${x", "#!/usr/bin/env bash\n{\nf() { :; }\n: '${x'; }\nsums_hash=1\n{\n:\n}\n"),
-            ("early close after multibyte UTF-8", "#!/usr/bin/env bash\n# caf\u00e9 caf\u00e9 caf\u00e9\n{\nf() { :; }\n}\nsums_hash=1\n{\n:\n}\n"),
+            (
+                "early close after multibyte UTF-8",
+                "#!/usr/bin/env bash\n{\n# " + ("\u00e9" * 20) + "\nf() { :; }\n}\nsums_hash=1\n{\n# " + ("x" * 60) + "\n:\n}\n",
+            ),
             ("unwrapped first word", "#!/usr/bin/env bash\nsums_hash=1\n"),
-            ("unwrapped first word after multibyte UTF-8", "#!/usr/bin/env bash\n# caf\u00e9 caf\u00e9\nsums_hash=1\n"),
+            ("unwrapped first word after multibyte UTF-8", "#!/usr/bin/env bash\n# " + ("\u00e9" * 16) + "\nsu=1\n"),
         ):
             with self.subTest(label=label):
                 self.assertTrue(cuts_that_run(sample, self.w.t), f"missed unsafe truncation: {label}")
+        clean_utf8 = "#!/usr/bin/env bash\n# caf\u00e9 caf\u00e9 caf\u00e9\n{\nf() { :; }\n}\n"
+        self.assertEqual(cuts_that_run(clean_utf8, self.w.t), [], "false positive on clean wrapped UTF-8 script")
 
 
 class PackageTest(InstallTestCase):

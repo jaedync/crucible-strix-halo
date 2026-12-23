@@ -10,7 +10,6 @@ if [ "$#" -eq 0 ]; then
   exit 2
 fi
 
-export DEBIAN_FRONTEND=noninteractive
 APT_OPTS=(
   -o Acquire::Retries=2
   -o Acquire::http::Timeout=20
@@ -19,28 +18,49 @@ APT_OPTS=(
   -o DPkg::Lock::Timeout=60
 )
 
+run_apt_install() {
+  sudo env DEBIAN_FRONTEND=noninteractive timeout --kill-after=10 120 \
+    apt-get install -y --no-install-recommends "${APT_OPTS[@]}" "$@"
+}
+
+run_apt_update() {
+  sudo env DEBIAN_FRONTEND=noninteractive timeout --kill-after=10 60 \
+    apt-get update "${APT_OPTS[@]}" "$@"
+}
+
+recover_dpkg() {
+  sudo env DEBIAN_FRONTEND=noninteractive timeout --kill-after=10 60 \
+    dpkg --configure -a >/dev/null 2>&1 || true
+}
+
 # 1. Fast path: install directly from warm runner apt lists (no apt-get update).
-if timeout --kill-after=10 120 sudo apt-get install -y --no-install-recommends "${APT_OPTS[@]}" "$@"; then
+rc=0
+run_apt_install -- "$@" || rc=$?
+if [ "$rc" -eq 0 ]; then
   exit 0
 fi
-sudo dpkg --configure -a >/dev/null 2>&1 || true
+recover_dpkg
 
-# 2. Refresh Ubuntu's own package lists (skipping unrelated third-party PPAs in sources.list.d).
 tmpdir=$(mktemp -d)
+chmod 0755 "$tmpdir"
 trap 'rm -rf "$tmpdir"' EXIT
 
-if [ -f /etc/apt/sources.list.d/ubuntu.sources ]; then
-  cp /etc/apt/sources.list.d/ubuntu.sources "$tmpdir/ubuntu.sources"
-  SRC_OPTS=(-o Dir::Etc::sourcelist=/dev/null -o "Dir::Etc::sourceparts=$tmpdir")
-else
-  SRC_OPTS=()
-fi
+# 2. Refresh Ubuntu's own package lists (skipping unrelated third-party PPAs in sources.list.d).
+# If Stage 1 already timed out (124/137), skip retrying the primary mirror and go straight to archive.ubuntu.com.
+if [ "$rc" -ne 124 ] && [ "$rc" -ne 137 ]; then
+  if [ -f /etc/apt/sources.list.d/ubuntu.sources ]; then
+    cp /etc/apt/sources.list.d/ubuntu.sources "$tmpdir/ubuntu.sources"
+    chmod 0644 "$tmpdir/ubuntu.sources"
+    SRC_OPTS=(-o Dir::Etc::sourcelist=/dev/null -o "Dir::Etc::sourceparts=$tmpdir")
+  else
+    SRC_OPTS=()
+  fi
 
-if timeout --kill-after=10 60 sudo apt-get update "${APT_OPTS[@]}" "${SRC_OPTS[@]}" &&
-   timeout --kill-after=10 120 sudo apt-get install -y --no-install-recommends "${APT_OPTS[@]}" "${SRC_OPTS[@]}" "$@"; then
-  exit 0
+  if run_apt_update "${SRC_OPTS[@]}" && run_apt_install "${SRC_OPTS[@]}" -- "$@"; then
+    exit 0
+  fi
+  recover_dpkg
 fi
-sudo dpkg --configure -a >/dev/null 2>&1 || true
 
 # 3. Fallback: bypass a stalled Azure mirror using official archive.ubuntu.com directly.
 echo "apt_install: primary mirror failed or timed out; retrying with archive.ubuntu.com" >&2
@@ -57,6 +77,7 @@ Suites: ${codename} ${codename}-updates ${codename}-security
 Components: main universe
 Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
 EOF
+chmod 0644 "$tmpdir/ubuntu.sources"
 FALLBACK_OPTS=(-o Dir::Etc::sourcelist=/dev/null -o "Dir::Etc::sourceparts=$tmpdir")
-timeout --kill-after=10 60 sudo apt-get update "${APT_OPTS[@]}" "${FALLBACK_OPTS[@]}"
-timeout --kill-after=10 120 sudo apt-get install -y --no-install-recommends "${APT_OPTS[@]}" "${FALLBACK_OPTS[@]}" "$@"
+run_apt_update "${FALLBACK_OPTS[@]}"
+run_apt_install "${FALLBACK_OPTS[@]}" -- "$@"
