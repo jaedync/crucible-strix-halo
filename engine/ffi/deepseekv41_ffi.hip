@@ -314,6 +314,7 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
                                   ? std::numeric_limits<uint64_t>::max()
                                   : (prompt_len + extra_kv);
 
+    if (!slots_.empty()) CheckDsv41EngramReady(slots_.front().dev_state.engram_hash);
     const bool exact_mode = crucible::NumericsExact();
     const bool needs_mtp = (dspark_enabled_ && request.spec > 0);
     const auto policy = Dsv41ConversationPolicy(request, exact_mode, engram_map_gen_);
@@ -2009,11 +2010,9 @@ class DeepseekV41GpuEngine final : public EngineBackend {
 
   std::unique_ptr<SessionBackend> CreateSession(const SessionConfig& config) override {
     if (gpu_weights_ && gpu_model_ && shared_stream_) {
-      // Spilled pages are valid only for the same checkpoint, geometry, DSpark layout, and Engram token map.
       const std::string spill_identity =
-          "deepseekv41-kv-v1|ckpt=" + checkpoint_ + "|layers=" + std::to_string(cfg_.geom.num_hidden_layers) +
-          "|mtp=" + (enable_dspark_ ? "1" : "0") +
-          "|engram=" + std::to_string(HashDsv41EngramTokenMap(gpu_weights_->engram_token_map));
+          config.state_dir.empty() ? std::string{}
+                                   : Dsv41SpillIdentity(checkpoint_, cfg_.geom.num_hidden_layers, enable_dspark_);
       return std::make_unique<DeepseekV41GpuSession>(cfg_, gpu_weights_, gpu_model_, vision_weights_, vision_ws_,
                                                      model_mu_, shared_stream_, info_.context, info_.prefill_rows,
                                                      enable_dspark_, config, constraints_, spill_identity,

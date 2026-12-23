@@ -258,6 +258,7 @@ void RunCase(const std::string& tag, bool use_exl3_vision, bool emit_dup, bool m
 }  // namespace
 
 int main() {
+  crucible::deepseekv41::EngramIdentityMapForTest() = true;  // synthetic checkpoints have no tokenizer.json
   try {
     (void)Dsv41KernelTableAnchor();
     (void)Dsv41VisionKernelTableAnchor();

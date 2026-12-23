@@ -508,6 +508,8 @@ static void TestPluginServeMixedC4(const std::string& so_path, const fs::path& c
       return std::vector<std::string>(cap.lines.begin() + static_cast<ptrdiff_t>(before), cap.lines.end());
     };
 
+    (void)send(test_util::IdentityEngramMapCommand(LoadDeepseekV41Config(ckpt_dir.string())));
+
     if (!batched) {
       for (int b = 0; b < 4; ++b) {
         const std::string rid = std::to_string(b + 1);
@@ -588,6 +590,7 @@ static void TestPluginServeMixedC4(const std::string& so_path, const fs::path& c
 }
 
 int main(int argc, char** argv) {
+  crucible::deepseekv41::EngramIdentityMapForTest() = true;  // synthetic checkpoints have no tokenizer.json
   const bool exact_mode = crucible::NumericsExact();
   std::printf("test_deepseekv41_batched_gpu: exact_mode=%d\n", exact_mode ? 1 : 0);
   (void)Dsv41KernelTableAnchor();

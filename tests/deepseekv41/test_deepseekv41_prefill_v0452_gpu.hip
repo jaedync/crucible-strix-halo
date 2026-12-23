@@ -677,6 +677,7 @@ void TestIndexerIu4(hipStream_t stream) {
 }  // namespace
 
 int main() {
+  crucible::deepseekv41::EngramIdentityMapForTest() = true;  // synthetic checkpoints have no tokenizer.json
   const bool exact_mode = crucible::NumericsExact();
   std::printf("test_deepseekv41_prefill_v0452_gpu: starting (exact_mode=%d)\n", exact_mode ? 1 : 0);
   hipStream_t stream = nullptr;

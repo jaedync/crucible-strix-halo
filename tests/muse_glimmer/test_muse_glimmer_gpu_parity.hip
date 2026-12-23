@@ -19,12 +19,15 @@
 #include "../../engine/model/muse_glimmer/family.h"
 #include "../../engine/model/muse_glimmer/gpu_forward.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
+#include <limits>
 #include <map>
 #include <string>
 #include <unistd.h>
@@ -886,8 +889,40 @@ static void RunSuite(const fs::path& base, bool exl3_target, bool exl3_draft, bo
       for (__half pv : panel_out) {
         CHECK(std::isfinite(__half2float(pv)));
       }
+
+      // MG-FP-03: the clamp limits finite outliers only. A NaN in the MLP input stays NaN in the half output, so the
+      // sampler guards see the fault; fminf/fmaxf turned it into a finite -65504.
+      const int nan_rows[3] = {5, 130, R_out - 1};
+      std::vector<float> h_nan = h_big;
+      for (int r : nan_rows) h_nan[size_t(r) * size_t(in_d) + 3] = std::numeric_limits<float>::quiet_NaN();
+      HIP_OK(hipMemcpy(d_big, h_nan.data(), h_nan.size() * sizeof(float), hipMemcpyHostToDevice));
+      MusePackPanelBatchKernel<<<dim3(in_d / 128, MusePanelRows(R_out) / 16), 256, 0, stream>>>(
+          d_big, sc1, reinterpret_cast<crucible::U32x4*>(d_xh), in_d, R_out);
+      LaunchMuseExpandTileProduct<false, /*HalfOut=*/true>(
+          lin.tiles, lin.svh, K, front_s, in_d, out_d, out_d, R_out,
+          reinterpret_cast<const uint16_t*>(d_xh), d_fp16, d_y_fast, stream);
+      HIP_OK(hipStreamSynchronize(stream));
+      std::vector<__half> yn(yh.size());
+      HIP_OK(hipMemcpy(yn.data(), d_y_fast, yn.size() * sizeof(__half), hipMemcpyDeviceToHost));
+      size_t nan_lost = 0, clean_changed = 0;
+      for (int r = 0; r < R_out; ++r) {
+        const bool poisoned = std::find(std::begin(nan_rows), std::end(nan_rows), r) != std::end(nan_rows);
+        for (int c = 0; c < out_d; ++c) {
+          const size_t at = size_t(r) * size_t(out_d) + size_t(c);
+          const float got = __half2float(yn[at]);
+          if (poisoned) nan_lost += std::isnan(got) ? 0u : 1u;
+          else clean_changed += (got == __half2float(yh[at])) ? 0u : 1u;
+        }
+      }
+      if (nan_lost != 0 || clean_changed != 0) {
+        std::fprintf(stderr, "Check 10 MG-FP-03: %zu NaN outputs became finite, %zu clean outputs changed\n", nan_lost,
+                     clean_changed);
+      }
+      CHECK(nan_lost == 0);
+      CHECK(clean_changed == 0);
     }
-    std::printf("[%s] Check 10 FrontTile EXL3 (K=3,35,4,5,6; R=1..257, multi-job, SiluMulHalf + M2 clamp) OK\n", tag);
+    std::printf("[%s] Check 10 FrontTile EXL3 (K=3,35,4,5,6; R=1..257, multi-job, SiluMulHalf + M2 clamp + NaN) OK\n",
+                tag);
 
     // 11. GQA-4 Flash-Attention Prefill kernel parity vs MuseAttnExactKernel (both SWA and Full, q_heads=8, kv_heads=2).
     {

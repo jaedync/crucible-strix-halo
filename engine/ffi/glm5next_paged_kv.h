@@ -389,6 +389,7 @@ class Glm5NextPagedKvManager {
         off_grid_ckpts_.splice(off_grid_ckpts_.begin(), off_grid_ckpts_, best_off);
       } else if (best_full_cid != 0 && kda_store_.contains(best_full_cid)) {
         storage_.RestoreKdaCheckpoint(slot_idx, kda_store_.at(best_full_cid).data());
+        TouchKdaPayload(best_full_cid);
       } else {
         matched = 0;
       }
@@ -500,6 +501,7 @@ class Glm5NextPagedKvManager {
 
   void CaptureCheckpoint(int slot_idx, uint64_t seq_id, const StateTenant& eff_tenant, std::span<const int> ids,
                          const std::vector<crucible::glm5next::Glm5NextImageInput>& imgs, bool refresh) {
+    PruneOrphanedOffGridCheckpoints();
     if (ids.empty()) return;
     if (crucible::glm5next::ClampGlm5NextCachedTokens(ids.size(), imgs, cfg_.vision) != ids.size()) return;
     const size_t n = ids.size();
@@ -779,6 +781,7 @@ class Glm5NextPagedKvManager {
     seq_written_tokens_.erase(seq_id);
     UnbindSlot(slot_idx, seq_id);
     MaybeContractSegments();
+    PruneOrphanedOffGridCheckpoints();
   }
 
   size_t EnqueueProvenWriteThroughs(size_t max_pages = 64) {
@@ -925,8 +928,11 @@ class Glm5NextPagedKvManager {
 
   // #297: releases tail segments on demand, down to target_segments or the segments that active pages need.
   std::string ReleaseSegmentsJson(uint32_t target_segments) {
-    return ReleaseKvSegments(*kv_pool_, target_segments, geom_.SegmentAllocBytes(kv_pool_->PagesPerSegment()),
-                             [this] { return ShrinkTailSegmentNow(/*allow_spill_cold=*/false); });
+    std::string out =
+        ReleaseKvSegments(*kv_pool_, target_segments, geom_.SegmentAllocBytes(kv_pool_->PagesPerSegment()),
+                          [this] { return ShrinkTailSegmentNow(/*allow_spill_cold=*/false); });
+    PruneOrphanedOffGridCheckpoints();
+    return out;
   }
 
   void MaybeContractSegments() {
@@ -1192,6 +1198,36 @@ class Glm5NextPagedKvManager {
     }
   }
 
+  // A resume is a use: without this the LRU is insertion order, and a shared prefix that every request resumes from
+  // is the first payload that a burst of new checkpoints evicts.
+  void TouchKdaPayload(uint64_t cid) {
+    if (const auto it = kda_lru_pos_.find(cid); it != kda_lru_pos_.end()) {
+      kda_lru_.splice(kda_lru_.end(), kda_lru_, it->second);
+    }
+  }
+
+  // Drops off-grid checkpoints whose last full page left both the pool and the spill tier: no prompt can reach them,
+  // but they hold host cache budget. A page on disk (or on its way there) can leave with no cold eviction, so an entry
+  // that only the disk keeps alive is checked again at the next call.
+  void PruneOrphanedOffGridCheckpoints() {
+    const uint64_t evictions = kv_pool_->Stats().cold_evictions;
+    if (evictions == pruned_at_evictions_ && !prune_recheck_) return;
+    pruned_at_evictions_ = evictions;
+    prune_recheck_ = false;
+    for (auto it = off_grid_ckpts_.begin(); it != off_grid_ckpts_.end();) {
+      if (!it->last_full_key || kv_pool_->HasPrefixKey(*it->last_full_key)) {
+        ++it;
+      } else if (spill_store_ &&
+                 (spill_store_->HasPendingPage(*it->last_full_key) || spill_store_->HasPage(*it->last_full_key))) {
+        prune_recheck_ = true;
+        ++it;
+      } else {
+        off_grid_used_bytes_ -= it->charge;
+        it = off_grid_ckpts_.erase(it);
+      }
+    }
+  }
+
   void ReclaimEvictedKdaCheckpoints() {
     const auto evicted = kv_pool_->DrainEvictedGdpCheckpoints();
     for (const auto& meta : evicted) EraseKdaPayload(meta.checkpoint_id);
@@ -1310,6 +1346,10 @@ class Glm5NextPagedKvManager {
         continue;
       }
       if (crucible::glm5next::ClampGlm5NextCachedTokens(n, imgs, cfg_.vision) != n) continue;
+      // The tail and the KDA state continue the full pages below them, so those pages must be the ones of the capture.
+      // A tail inside the first page has no full page to check.
+      if (n >= kKvPageTokens && it->last_full_key &&
+          it->last_full_key->prefix_block_hash != plan.matched_hashes[n / kKvPageTokens - 1]) continue;
       match = n;
       best_off = it;
     }
@@ -1384,6 +1424,8 @@ class Glm5NextPagedKvManager {
   std::list<uint64_t> kda_lru_;
   std::unordered_map<uint64_t, std::list<uint64_t>::iterator> kda_lru_pos_;
   std::list<OffGridCheckpoint> off_grid_ckpts_;
+  uint64_t pruned_at_evictions_ = 0;
+  bool prune_recheck_ = false;
   size_t off_grid_used_bytes_ = 0;
 };
 
