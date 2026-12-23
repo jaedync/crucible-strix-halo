@@ -268,6 +268,18 @@ class AbliteratedModelsTest(Sidecars):
             for number in re.findall(r"\d[\d.,]*%?", row):
                 self.assertIn(number.rstrip(".,"), guide, row)
 
+    def test_sidecar_prompt_copy_is_concise_and_links_docs(self):
+        for alias in ("nemochonk", "qwen4", "qwen4-5.05", "flash-next"):
+            text = options.ablation_text(alias)
+            self.assertLessEqual(len(text.splitlines()), 6, (alias, text))
+            self.assertIn("docs/ABLITERATED.md", text, alias)
+            self.assertNotIn("October 2026", text, alias)
+        self.assertLessEqual(len(options.NGRAM16_TEXT.splitlines()), 4, options.NGRAM16_TEXT)
+        self.assertIn("docs/NGRAM16.md", options.NGRAM16_TEXT)
+        self.assertNotIn("Not measured:", options.NGRAM16_TEXT)
+        self.assertLessEqual(len(options.TRUNK_TEXT.splitlines()), 4, options.TRUNK_TEXT)
+        self.assertIn("docs/models/nemochonk.md", options.TRUNK_TEXT)
+
 
 class TrunkTest(Sidecars):
     def test_full_k54_downloads_the_files_and_reaches_the_server(self):

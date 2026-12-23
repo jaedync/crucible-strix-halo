@@ -228,13 +228,23 @@ def _build_settings(args, host, repo, **extra):
 
 
 def _picker_text(fit):
-    """The numbered list of the models that fit the memory class FIT."""
+    """The numbered list of the models that fit the memory class FIT, formatted for 80-column terminals."""
+    picks = [(number, packs.CATALOG_BY_ALIAS[alias]) for number, alias in enumerate(packs.PICKS[fit.name], 1)]
+    primary = [(n, m) for n, m in picks if m.default_pick]
+    other = [(n, m) for n, m in picks if not m.default_pick]
     lines = [f"Models for this {fit.name} machine:"]
-    for number, alias in enumerate(packs.PICKS[fit.name], 1):
-        m = packs.CATALOG_BY_ALIAS[alias]
-        lines.append(f"  {number:>2}) {alias:<16} {m.display_name + ' ' + m.bpw:<48} {f'{m.disk_gb} GB':>6}  "
-                     f"RAM {m.ram_tier}  {m.license}")
-    return "\n".join(lines + ["  none: write the settings only and download nothing"])
+    if primary:
+        lines.append("Recommended:")
+        for number, m in primary:
+            lines.append(f" {number:>2}) {m.alias:<15} {m.disk_gb:>3} GB  {m.display_name} {m.bpw}")
+            lines.append(f"     RAM {m.ram_tier}, {m.license}")
+    if other:
+        lines.append("Other variants:")
+        for number, m in other:
+            bpw = m.bpw if "GB" in m.bpw else f"{m.bpw} bpw"
+            lines.append(f" {number:>2}) {m.alias:<15} {m.disk_gb:>3} GB  {bpw:<8}  {m.ram_tier}, {m.license}")
+    lines.append(" none: save settings only (no download)")
+    return "\n".join(lines)
 
 
 def _read_choice(text, picks):
@@ -338,35 +348,37 @@ def _ask_settings(args, host, repo):
     """Interactive questions for what the flags did not set."""
     ask = host.prompt
     probe = _settings(args, host, repo)
+    if probe.flashnext:
+        _ask_modes(args, host, repo, probe.model)
+    else:
+        _ask_sidecars(args, host, repo, probe.model)
     _ask_folders(args, host, probe)
     if args.port is None:
         args.port = int(ask("Server port", str(probe.port)))
     if args.bind is None:
-        other = ask("Will other machines use this server?", "no").strip().lower()
+        other_default = "no" if keyfile.is_loopback(probe.bind) else "yes"
+        other = ask("Will other machines use this server?", other_default).strip().lower()
         while other not in ("yes", "y", "no", "n"):
-            other = ask("Will other machines use this server?", "no").strip().lower()
-        default = "127.0.0.1"
-        if other in ("yes", "y"):
+            other = ask("Will other machines use this server?", other_default).strip().lower()
+        if other in ("no", "n"):
+            args.bind = "127.0.0.1"
+        else:
             # Do not guess a LAN interface or silently leave remote access on loopback.
             default = probe.bind if not keyfile.is_loopback(probe.bind) else ""
-            host.out("Enter an address assigned to this machine, such as 192.168.1.2. All interfaces need an API key.")
-        args.bind = ask("Listen address", default).strip()
-        while True:
-            try:
-                _address(args.bind)
-                break
-            except argparse.ArgumentTypeError as error:
-                host.out(str(error))
-                args.bind = ask("Listen address", default).strip()
+            host.out("Enter an IP address on this machine, or 0.0.0.0 for all interfaces (public addresses and 0.0.0.0/:: require an API key).")
+            args.bind = ask("Listen address", default).strip()
+            while True:
+                try:
+                    _address(args.bind)
+                    break
+                except argparse.ArgumentTypeError as error:
+                    host.out(str(error))
+                    args.bind = ask("Listen address", default).strip()
     if args.api_key is None and keyfile.is_private_bind(args.bind) and not keyfile.is_loopback(args.bind):
         answer = ask("Use an API key?", "no").strip().lower()
         while answer not in ("yes", "y", "no", "n"):
             answer = ask("Use an API key?", "no").strip().lower()
         args.api_key = answer in ("yes", "y")
-    if probe.flashnext:
-        _ask_modes(args, host, repo, probe.model)
-    else:
-        _ask_sidecars(args, host, repo, probe.model)
 
 
 def _validate(s, host):
@@ -706,8 +718,8 @@ def main(argv=None, host=None, repo=None):
     if ask is not None:
         host.prompt = ask
     if not args.yes:
-        host.out("Crucible setup. It checks this machine, downloads the model that you choose and starts the server.")
-        host.out("It uses sudo only when you type yes to a kernel-parameter change, and never restarts the machine. Press Enter to take a default.")
+        host.out("Crucible setup (press Enter for defaults).")
+        host.out("Uses sudo only if you confirm a kernel-parameter change; never restarts.")
     _choose_model(args, host, repo)
     if not args.yes:
         _ask_settings(args, host, repo)
