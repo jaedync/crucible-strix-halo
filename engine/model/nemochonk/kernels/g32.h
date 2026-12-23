@@ -2,6 +2,7 @@
 #pragma once
 #include "mxfp8.h"
 #include "panel_layout.h"
+#include "short_prompt.h"
 
 namespace crucible::nemochonk::kernels::g64 {
 struct Matrix {
@@ -108,6 +109,7 @@ struct Block {
     }
     scale = format::Expand(a.scales[(row * a.k + j) / (Head ? 64 : 32)]);
   }
+  __device__ __forceinline__ Block(PackedCodePair l, unsigned h, uint16_t s) : lo(l), hi(h), scale(format::Expand(s)) {}
   __device__ __forceinline__ float Value(int t) const {
     const unsigned offset = (t & 7) * Bits;
     const unsigned word = lo[t / 8];
@@ -121,8 +123,23 @@ struct Block {
 template <int Bits>
 struct LowPrefill {
   Matrix a;
+  // The words of one block, before any conversion. Their loads can overlap.
+  struct Raw { typename Block<Bits>::PackedCodePair lo; unsigned hi; uint16_t scale; };
+  __device__ __forceinline__ Raw Read(size_t at) const {
+    const unsigned i = (a.row_major ? unsigned(at) : LowOffset(unsigned(at) / a.k, unsigned(at) % a.k, a.k)) / 16;
+    const auto* extra = a.values + unsigned(a.n * a.k) / 2;
+    Raw r;
+    r.lo = reinterpret_cast<const typename Block<Bits>::PackedCodePair*>(a.values)[i];
+    if constexpr (Bits == 5) r.hi = reinterpret_cast<const uint16_t*>(extra)[i];
+    if constexpr (Bits == 6) r.hi = reinterpret_cast<const uint32_t*>(extra)[i];
+    r.scale = a.scales[at / 32];
+    return r;
+  }
+  __device__ __forceinline__ static linear::Short16 Decode(const Raw& r) { return Round(Block<Bits>(r.lo, Bits == 4 ? 0 : r.hi, r.scale)); }
   __device__ __forceinline__ linear::Short16 operator()(size_t i) const {
-    Block<Bits> block(a, unsigned(i) / a.k, unsigned(i) % a.k);
+    return Round(Block<Bits>(a, unsigned(i) / a.k, unsigned(i) % a.k));
+  }
+  __device__ __forceinline__ static linear::Short16 Round(const Block<Bits>& block) {
     linear::Short16 fragment;
 #pragma unroll
     for (int j = 0; j < 16; ++j) {
@@ -581,6 +598,7 @@ inline hipError_t ProjectLow(Matrix a, const float* x, float* y, int rows, bool 
       launch.template operator()<6>();
       break;
     default:
+      if (brief::DenseFits(rows, a.k)) return brief::LaunchDense<Round>(LowPrefill<Bits>{a}, x, y, rows, a.n, a.k);
       linear::DensePanelKernel<LowPrefill<Bits>, Round><<<dim3((a.n + 127) / 128, (rows + 127) / 128), 256>>>(
           LowPrefill<Bits>{a}, x, y, rows, a.n, a.k, a.n);
   }

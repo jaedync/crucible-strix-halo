@@ -201,6 +201,37 @@ __global__ void __launch_bounds__(32 * lin_fused::kWaves<R>) FrontDecodeGdp(
   else lin_fused::DecodeBlock<5, R>(j, store, local, weight, xs);
 }
 
+// The four prompt projections have independent inputs and outputs. One grid
+// keeps the GPU full. Four launches of 12 to 72 blocks leave most of it idle.
+static __global__ void PackGdp(GdpMatrix q, GdpMatrix k, GdpMatrix v, GdpMatrix gate, const float* input,
+                               __half* packed, int rows) {
+  const GdpMatrix m = blockIdx.z == 0 ? q : blockIdx.z == 1 ? k : blockIdx.z == 2 ? v : gate;
+  LinJob j{};
+  j.src = input;
+  j.suh = m.suh;
+  j.xh = packed + size_t(blockIdx.z) * size_t(rows) * kWidth;
+  j.lds = kWidth;
+  j.R = rows;
+  lin_fused::PackRow(j);
+}
+
+template<int Fragments>
+__global__ void __launch_bounds__(256) FrontPrefillGdp(GdpMatrix q, GdpMatrix k, GdpMatrix v, GdpMatrix gate,
+                                                      __half* packed, float* dst, int rows) {
+  __shared__ float stage[lin_fused::kPrefillStage];
+  const auto [start, width, local] = GdpSlice(blockIdx.x * kGdpSplits);
+  const bool key = start == kGdpKey;
+  const int index = start == 0 ? 0 : key ? 1 : start == kGdpValue ? 2 : 3;
+  const auto w = index == 0 ? q : index == 1 ? k : index == 2 ? v : gate;
+  const LinJob j{w.tiles, w.suh, w.svh, nullptr, packed + size_t(index) * size_t(rows) * kWidth, nullptr,
+                 nullptr, nullptr, nullptr, 0, kWidth, width, key ? 4 : 5,
+                 kGdpSplits, rows, kWidth, kGdpStride, kEpiStore};
+  const Store store{dst + start, nullptr, nullptr, kGdpStride};
+  const int first = 16 * Fragments * blockIdx.y;
+  if (key) lin_fused::PrefillBlock<4, Fragments>(j, store, local / kGdpSplits, first, stage);
+  else lin_fused::PrefillBlock<5, Fragments>(j, store, local / kGdpSplits, first, stage);
+}
+
 struct GdpInput {
   const LinJob *q = nullptr, *k = nullptr, *v = nullptr, *gate = nullptr;
 
@@ -251,10 +282,24 @@ struct GdpInput {
         Decode(input + size_t(first) * kWidth, dst + size_t(first) * kGdpStride, std::min(8, rows - first), stream);
       return;
     }
-    Project(*q, input, dst, rows, kGdpStride, nullptr, nullptr, false, stream);
-    Project(*k, input, dst + kGdpKey, rows, kGdpStride, nullptr, nullptr, false, stream);
-    Project(*v, input, dst + kGdpValue, rows, kGdpStride, nullptr, nullptr, false, stream);
-    Project(*gate, input, dst + kGdpGate, rows, kGdpStride, nullptr, nullptr, false, stream);
+    static_assert(4 * kWidth <= kDenseWidth);
+    auto matrix = [](const LinJob* j) { return GdpMatrix{j->tiles, j->suh, j->svh}; };
+    for (int first = 0; first < rows; first += kPanelRows) {
+      const int count = std::min(kPanelRows, rows - first);
+      const float* src = input + size_t(first) * kWidth;
+      float* out = dst + size_t(first) * kGdpStride;
+      PackGdp<<<dim3(kWidth / 128, count, 4), 32, 0, stream>>>(matrix(q), matrix(k), matrix(v), matrix(gate), src, q->xh, count);
+      HIP_OK(hipGetLastError());
+      const int tile = lin_fused::PrefillRows(count);
+      const dim3 grid(kGdpStride / 128, (count + tile - 1) / tile);
+      auto launch = [&]<int Fragments>() {
+        FrontPrefillGdp<Fragments><<<grid, 256, 0, stream>>>(matrix(q), matrix(k), matrix(v), matrix(gate), q->xh, out, count);
+      };
+      if (tile == 128) launch.template operator()<8>();
+      else if (tile == 64) launch.template operator()<4>();
+      else launch.template operator()<2>();
+      HIP_OK(hipGetLastError());
+    }
   }
 };
 

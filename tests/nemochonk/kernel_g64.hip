@@ -48,6 +48,16 @@ static void CheckPartialPanels(int bits,int k) {
   const auto rounded=ref.Get();
   NK_CHECK(g64::Project<false>(a,dx.ptr,ref.ptr,max_rows,true));
   const auto raw=ref.Get();
+  // Up to 64 rows use the short kernels. The reference is the wide panel.
+  assert(brief::DenseFits(64,k) && !brief::DenseFits(65,k));
+  for (int rows:{1,2,7,8,15,16,17,31,32,33,48,49,63,64,65,127,128}) {
+    Poison(out);
+    NK_CHECK(g64::Project<true>(a,dx.ptr,out.ptr,rows,true));
+    CheckOutput(out,rounded,rows*n);
+    Poison(out);
+    NK_CHECK(g64::Project<false>(a,dx.ptr,out.ptr,rows,true));
+    CheckOutput(out,raw,rows*n);
+  }
   for (int rows:{1,17,63,64,65,127,128,129,255,256,257,383,384,448,511,512,513,1984,2047,2048,2049}) {
     const int padded=(rows+127)/128*128;
     Buffer<uint16_t> packed(padded*k+8);
@@ -565,6 +575,16 @@ static void CheckTrunkPanel(int in,int out,int splits) {
                      nullptr,0,in,out,K,splits,batch,in,out,crucible::kEpiStore};
   crucible::lin_fused::Launch<K>(j,StoreRows{ref.ptr,out},nullptr,true);
   auto want=ref.Get();
+  // The reference has 128-row blocks. The blocks of 32 and 64 rows keep more
+  // tiles in flight and must give the same floats.
+  static_assert(crucible::lin_fused::PrefillRows(255)==64 && crucible::lin_fused::PrefillRows(256)==128);
+  for (int rows:{1,7,8,15,16,17,32,63,64,127,128,255,256,511,512}) {
+    Poison(y);
+    j.R=rows;
+    crucible::lin_fused::Launch<K>(j,StoreRows{y.ptr,out},nullptr,true);
+    CheckOutput(y,want,size_t(rows)*out);
+  }
+  j.R=batch;
   for (auto& v:want) v=format::Expand(format::Bfloat(v));
   Poison(panel);
   for (int rows:{5,83,103,128,257,512,513}) {
@@ -637,6 +657,47 @@ static void CheckTrunkGdp() {
   std::puts("PASS shared GDP transforms and compact output");
 }
 
+// The prompt pass packs and projects all four GDP inputs in one grid. Compare
+// it with four separate products in 128-row blocks, also past one row chunk.
+static void CheckPromptGdp() {
+  namespace trunk=crucible::nemochonk::trunk;
+  constexpr int k=3072,n=trunk::kGdpStride,batch=769;
+  constexpr int widths[]={3072,9216,4608,1536};
+  std::mt19937 rng(511);
+  std::vector<float> input(size_t(batch)*k);
+  std::vector<uint16_t> scales(4*k+n);
+  std::vector<uint32_t> codes(size_t(k/16)*(n/16)*crucible::TileDwords(5));
+  for (auto& x:input) x=format::Expand(format::Bfloat((int(rng()%8193)-4096)/4097.f));
+  for (auto& s:scales) s=uint16_t((rng()&0x83ff)|(14+rng()%2)<<10);
+  for (auto& word:codes) word=rng();
+  Buffer<float> x(input),ref(size_t(batch)*n),out(ref.n+128);
+  Buffer<uint32_t> tiles(codes);
+  Buffer<uint16_t> gains(scales),work(size_t(4)*trunk::kPanelRows*k+128);
+  Poison(work);
+  auto* gain=reinterpret_cast<const __half*>(gains.ptr);
+  crucible::LinJob jobs[4]{};
+  int col=0;
+  for (int i=0;i<4;++i) {
+    const auto offset=size_t(col/16)*(k/16)*crucible::TileDwords(5);
+    jobs[i]={tiles.ptr+offset,gain+i*k,gain+4*k+col,x.ptr,reinterpret_cast<__half*>(work.ptr),nullptr,nullptr,nullptr,
+             nullptr,0,k,widths[i],i==1 ? 4 : 5,3,batch,k,n,crucible::kEpiStore};
+    if (i==1) crucible::lin_fused::Launch<4>(jobs[i],StoreRows{ref.ptr+col,n},nullptr,true);
+    else crucible::lin_fused::Launch<5>(jobs[i],StoreRows{ref.ptr+col,n},nullptr,true);
+    col+=widths[i];
+  }
+  auto want=ref.Get();
+  for (auto& v:want) v=format::Expand(format::Bfloat(v));
+  const trunk::GdpInput g{jobs,jobs+1,jobs+2,jobs+3};
+  for (int rows:{1,7,8,15,16,17,32,63,64,127,128,255,256,511,512,513,768,769}) {
+    Poison(out);
+    g.ProjectInto(x.ptr,out.ptr,rows,false,nullptr);
+    CheckOutput(out,want,size_t(rows)*n);
+  }
+  const auto used=work.Get();
+  for (size_t i=used.size()-128;i<used.size();++i) assert(used[i]==0xa5a5);
+  std::puts("PASS fused GDP prompt projection");
+}
+
 // Q, K and V leave one product in three buffers. The values must equal
 // one contiguous output, also for a partial last block of rows.
 static void CheckAttentionSplit() {
@@ -667,6 +728,7 @@ static void CheckAttentionSplit() {
 
 int main() {
   CheckTrunkGdp();
+  CheckPromptGdp();
   CheckTrunkPanel<5>(1536,3072,3);
   CheckTrunkPanel<5>(3072,4608,6);
   CheckTrunkPanel<4>(3072,9216,3);

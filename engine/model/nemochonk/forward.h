@@ -1271,7 +1271,7 @@ class Network final : public Model {
     } else if (verifying_)
       HIP_OK(kernels::LaunchGdpDecode(nullptr,m,w.params,io,state,gpu::State(slot_->saved.Data(),layer,true)));
     else if (compact) HIP_OK(kernels::LaunchGdpParallel<true>(nullptr,m,w.params,io,state));
-    else if (!exact_ && m>=128) HIP_OK(kernels::LaunchGdpParallel(nullptr,m,w.params,io,state));
+    else if (!exact_ && m>=kernels::gdp_detail::kScanTile) HIP_OK(kernels::LaunchGdpParallel(nullptr,m,w.params,io,state));
     else HIP_OK(kernels::LaunchGdpPrefill(nullptr,m,w.params,io,state));
 #else
     Bf(a_->q,a_->x,w.q,m,3072);

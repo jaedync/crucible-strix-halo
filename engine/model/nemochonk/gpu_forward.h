@@ -5,6 +5,7 @@
 #include "kernels/dsa.h"
 #include "kernels/batch_decode.h"
 #include "kernels/sparse_decode.h"
+#include "kernels/sparse_prompt.h"
 #include "../../layers/numerics.h"
 #include "../../layers/keyed_noise.h"
 
@@ -271,10 +272,10 @@ inline void PanelExperts(Scratch* a,k::ExpertTable table,const int* ids,float* d
   if (top_k==kTop) k::linear::GroupInput<<<blocks,256>>>(down,grouped_x,a->perm,slots);
   else GroupDynamicInput<<<blocks,256>>>(down,grouped_x,a->perm,slots,top_k);
   HIP_OK(hipGetLastError());
-  k::linear::PackedW1<true><<<dim3(kInner/128,bound),128>>>(table,a->tiles,grouped_x,packed,a->activation,slots);
-  HIP_OK(hipGetLastError());
-  k::linear::PackedW2<<<dim3(kLatent/64,bound),128>>>(table,a->tiles,a->perm,packed,out,slots);
-  HIP_OK(hipGetLastError());
+  // An expert holds at most one route of each row.
+  const int rows=slots/top_k;
+  HIP_OK(k::brief::First(table,a->tiles,grouped_x,packed,a->activation,slots,rows));
+  HIP_OK(k::sparse::Prompt(table,a->tiles,a->perm,packed,out,slots,rows));
 }
 
 template<int Cols,bool Packed>

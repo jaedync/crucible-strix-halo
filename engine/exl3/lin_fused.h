@@ -178,28 +178,87 @@ __global__ void __launch_bounds__(32 * kWaves<R>) FrontDecode(LinJob j, Store st
 }
 
 // Packed [I/16,R,16] input, without device job lists or allocations during capture.
-static __global__ void PackInput(LinJob j) {
+__device__ __forceinline__ void PackRow(const LinJob& j) {
   const int row = blockIdx.y, c = 128 * blockIdx.x + 4 * (threadIdx.x & 31);
   float v[4];
   LinInLane<false, true>(j.src + size_t(row) * size_t(j.lds) + c, j.suh + c, v);
 #pragma unroll
   for (int i = 0; i < 4; ++i) j.xh[PackedIndex(row, c + i, j.R)] = __float2half(v[i] * kHadNorm);
 }
+static __global__ void PackInput(LinJob j) { PackRow(j); }
 
-// Larger panels reuse each decoded tile across four WMMA fragments. Keep
+// Larger panels reuse each decoded tile across more WMMA fragments. Keep
 // two for short prompts so there are enough workgroups to fill the GPU.
-constexpr int PrefillRows(int rows) { return rows >= 128 ? 64 : 32; }
+constexpr int PrefillRows(int rows) { return rows >= 256 ? 128 : rows >= 128 ? 64 : 32; }
+constexpr int kPrefillStage = 16 * kFusedPad;
+
+// The WMMA sequence of PrefillWideBody<K, Rows, 1> with Depth input tiles in
+// flight. A short prompt has too few waves to hide one load in each step.
+template<int K, int Rows, int Depth>
+__device__ __forceinline__ void PrefillRing(const Exl3GemmJob& j, const Exl3GemmItem& it, uint32_t* ws, GemmF8* acc) {
+  constexpr int T = TileDwords(K);
+  const int lane = threadIdx.x & 31, wave = __builtin_amdgcn_readfirstlane(threadIdx.x >> 5);
+  const int tiles = j.I / 16, stride = j.Xrows * 32;
+  const LaneWindow<K> win(lane);
+  const size_t col = PrefillTileWalk::Col(it.b0 + wave), total = size_t(tiles) * (j.O / 16);
+  const auto weights = StreamRsrc(j.tiles + col * T, uint32_t((total - col) * T * 4));
+  const uint32_t extent = uint32_t(j.Xrows) * j.I * 2;
+  const auto inputs = StreamRsrc(reinterpret_cast<const uint32_t*>(j.x), extent);
+  uint32_t row[Rows];
+#pragma unroll
+  for (int r = 0; r < Rows; ++r) {
+    const int i = it.m0 + r * 16 + (lane & 15);
+    row[r] = i < j.M ? uint32_t(i) * 32 : extent;
+  }
+  uint32_t* stage = ws + wave * kGemmWaveWords;
+  const int o0 = win.d0 * 4, o1 = (win.d0 + 1) % T * 4, o2 = (win.d0 + 2) % T * 4;
+  struct Tile { uint32_t raw[3]; GemmH16 a[Rows]; };
+  Tile ring[Depth];
+  PrefillTileWalk walk(j);
+  auto read = [&](Tile& t, int a) {
+    if (a >= tiles) return;
+#pragma unroll
+    for (int r = 0; r < Rows; ++r)
+      if (it.m0 + r * 16 < j.M) t.a[r] = GemmAFragment<false>(inputs, row[r], a, nullptr, 0, stride);
+    const int base = walk.base * T * 4;
+    t.raw[0] = __builtin_amdgcn_raw_buffer_load_b32(weights, o0 + base, 0, 0);
+    t.raw[1] = __builtin_amdgcn_raw_buffer_load_b32(weights, o1 + base, 0, 0);
+    t.raw[2] = K >= 5 ? __builtin_amdgcn_raw_buffer_load_b32(weights, o2 + base, 0, 0) : 0;
+    walk.Next();
+  };
+#pragma unroll
+  for (int r = 0; r < Rows; ++r) acc[r] = {};
+#pragma unroll
+  for (int d = 0; d < Depth; ++d) read(ring[d], d);
+#pragma unroll 1
+  for (int a = 0; a < tiles; a += Depth) {
+#pragma unroll
+    for (int d = 0; d < Depth; ++d) {
+      const Tile t = ring[d];
+      read(ring[d], a + d + Depth);
+      __half2 pair[4];
+      DecodeLane<K, kMulTrue16>(t.raw[0], t.raw[1], t.raw[2], win.shift, pair);
+      const GemmH16 b = GemmBFragment<true>(pair, stage, lane);
+#pragma unroll
+      for (int r = 0; r < Rows; ++r) {
+        if (it.m0 + r * 16 >= j.M) break;
+        acc[r] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(t.a[r], b, acc[r]);
+      }
+    }
+  }
+}
 
 // Stage one fragment at a time so the output WHT can cross column boundaries.
 template<int K, int Fragments, class Store>
-__global__ void __launch_bounds__(256) FrontPrefill(LinJob j, Store store) {
-  __shared__ float stage[16 * kFusedPad];
-  static_assert(8 * kGemmWaveWords <= 16 * kFusedPad);
-  const int col = 128 * blockIdx.x, first = (16 * Fragments) * blockIdx.y;
+__device__ __forceinline__ void PrefillBlock(const LinJob& j, Store store, int column, int first, float* stage) {
+  static_assert(8 * kGemmWaveWords <= kPrefillStage);
+  const int col = 128 * column;
   const Exl3GemmJob gemm{j.tiles, j.xh, nullptr, nullptr, j.I, j.O, j.R, 1, K, j.R, j.S};
   const Exl3GemmItem it{0, 0, first, col / 16};
   GemmF8 acc[Fragments];
-  PrefillWideBody<K, Fragments, 1, true, false, false, false, true>(gemm, it, reinterpret_cast<uint32_t*>(stage), acc);
+  auto* words = reinterpret_cast<uint32_t*>(stage);
+  if constexpr (Fragments <= 4) PrefillRing<K, Fragments, 8 / Fragments>(gemm, it, words, acc);
+  else PrefillWideBody<K, Fragments, 1, true, false, false, false, true>(gemm, it, words, acc);
   const int wave = threadIdx.x / 32, lane = threadIdx.x & 31;
 #pragma unroll
   for (int r = 0; r < Fragments; ++r) {
@@ -218,6 +277,12 @@ __global__ void __launch_bounds__(256) FrontPrefill(LinJob j, Store store) {
   }
 }
 
+template<int K, int Fragments, class Store>
+__global__ void __launch_bounds__(256) FrontPrefill(LinJob j, Store store) {
+  __shared__ float stage[kPrefillStage];
+  PrefillBlock<K, Fragments>(j, store, blockIdx.x, 16 * Fragments * blockIdx.y, stage);
+}
+
 template<int K, int R = 1, class Store>
 inline void Launch(const LinJob& j, Store store, hipStream_t stream, bool prefill = false) {
   if (prefill || j.R > 8) {
@@ -232,7 +297,8 @@ inline void Launch(const LinJob& j, Store store, hipStream_t stream, bool prefil
     HIP_OK(hipGetLastError());
     const int rows = PrefillRows(j.R);
     const dim3 grid(j.O / 128, (j.R + rows - 1) / rows);
-    if (rows == 64) FrontPrefill<K, 4><<<grid, 256, 0, stream>>>(j, store);
+    if (rows == 128) FrontPrefill<K, 8><<<grid, 256, 0, stream>>>(j, store);
+    else if (rows == 64) FrontPrefill<K, 4><<<grid, 256, 0, stream>>>(j, store);
     else FrontPrefill<K, 2><<<grid, 256, 0, stream>>>(j, store);
   } else if (j.R == R) {
     // Check the largest vector offset, including the speculative drain.

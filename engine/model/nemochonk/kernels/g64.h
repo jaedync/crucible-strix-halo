@@ -54,11 +54,16 @@ __device__ __forceinline__ float Signed(unsigned word, int i) {
 
 template<bool Panel> struct Q8G64Prefill {
   Matrix a;
-  __device__ __forceinline__ linear::Short16 operator()(size_t i) const {
+  struct Raw { U32x4 values; uint16_t scale; };
+  __device__ __forceinline__ Raw Read(size_t i) const {
     const unsigned off=Panel ? i : Offset(i,a.k);
     const unsigned start=Panel ? PanelOffset(off/3072,off%3072) : off;
-    const auto raw=*reinterpret_cast<const U32x4*>(a.values+start);
-    const float scale=format::Expand(a.scales[off/64]);
+    return Raw{*reinterpret_cast<const U32x4*>(a.values+start),a.scales[off/64]};
+  }
+  __device__ __forceinline__ linear::Short16 operator()(size_t i) const { return Decode(Read(i)); }
+  __device__ __forceinline__ static linear::Short16 Decode(const Raw& r) {
+    const auto raw=r.values;
+    const float scale=format::Expand(r.scale);
     linear::Short16 fragment;
 #pragma unroll
     for (int j=0;j<16;++j) {
@@ -590,6 +595,9 @@ inline hipError_t Project(Matrix a,const float* x,float* y,int rows,bool prefill
     case 3: launch.template operator()<3>(); break;
     case 4: launch.template operator()<4>(); break;
     default:
+      if (brief::DenseFits(rows,a.k))
+        return a.panel ? brief::LaunchDense<Round>(Q8G64Prefill<true>{a},x,y,rows,a.n,a.k)
+                       : brief::LaunchDense<Round>(Q8G64Prefill<false>{a},x,y,rows,a.n,a.k);
       const dim3 grid((a.n+127)/128,(rows+127)/128);
       if (a.panel && rows%128==0) Panel3072<Round,true><<<grid,256>>>(a,x,y,rows);
       else if (a.panel) Panel3072<Round,false><<<grid,256>>>(a,x,y,rows);

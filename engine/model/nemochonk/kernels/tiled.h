@@ -283,11 +283,16 @@ __device__ __forceinline__ void PackedBody(ExpertTable table,Tile tile,const int
   }
 }
 
+// Above this many rows, few experts are short. A second launch over all tiles
+// then costs more than the short kernels save.
+constexpr int kShortPass=1024;
+
+// Tiles of at most `skip` routes belong to the sparse prompt kernel.
 static __global__ void __launch_bounds__(128) PackedW2(
     ExpertTable table,const Tile* tiles,const int* perm,
-    const uint16_t* x,float* y,int slots) {
+    const uint16_t* x,float* y,int slots,int skip) {
   const Tile tile=tiles[blockIdx.y];
-  if (!tile.span) return;
+  if (tile.span<=skip) return;
   if (tile.expert==kExperts) {
     for (int i=threadIdx.x;i<tile.span*64;i+=128) y[perm[tile.first+i/64]*768+blockIdx.x*64+i%64]=0;
     return;
