@@ -13,14 +13,15 @@ Commit hashes in the comments and in `docs/BENCHMARKS.md` name that history. The
 ## Overview
 
 Crucible is an inference engine for AMD Strix Halo (gfx1151).
-It runs six bundled model families: Qwen3.8-Flash-Next (EXL3 weight packs, exact speculative and batched decode),
+It runs seven bundled model families: Qwen3.8-Flash-Next (EXL3 weight packs, exact speculative and batched decode),
 Qwen4-35B-A3B (EXL3 and FP8 checkpoints; see [Qwen4 batch exactness](QWEN4.md#batch-exactness)),
 GLM-5.3-Flash ([GLM-5.3-Flash](GLM5.md)), Inkling 2 Mini,
-DeepSeek-V4.1-Flash ([DeepSeek-V4.1-Flash design](DEEPSEEK_V41_DESIGN.md)), and
-NemoChonk-Nano-95B-A7B ([NemoChonk Nano design](NEMOCHONK_DESIGN.md)).
+DeepSeek-V4.1-Flash ([DeepSeek-V4.1-Flash design](DEEPSEEK_V41_DESIGN.md)),
+NemoChonk-Nano-95B-A7B ([NemoChonk Nano design](NEMOCHONK_DESIGN.md)), and
+Muse-Glimmer-1.5-30B ([Muse-Glimmer-1.5-30B](models/muse-glimmer.md)).
 It has two parts:
 
-- The engine plugins: C++20 and HIP shared libraries (`libcrucible_flashnext.so`, `libcrucible_qwen4.so`, `libcrucible_glm5next.so`, `libcrucible_inkling2.so`, `libcrucible_deepseekv41.so`, and `libcrucible_nemochonk.so`) loaded in-process through `crucible_plugin_v1`.
+- The engine plugins: C++20 and HIP shared libraries (`libcrucible_flashnext.so`, `libcrucible_qwen4.so`, `libcrucible_glm5next.so`, `libcrucible_inkling2.so`, `libcrucible_deepseekv41.so`, `libcrucible_nemochonk.so`, and `libcrucible_muse_glimmer.so`) loaded in-process through `crucible_plugin_v1`.
 - The unified binary: a zero-Python Rust binary (`rust/crucible-server`, `crucible serve`) speaking the OpenAI Chat Completions, Responses, and Anthropic Messages APIs on `127.0.0.1`.
 
 The request path, from HTTP to the kernels and back:
@@ -222,6 +223,13 @@ After a thought with an expert route (`think_moe_top_k`), the held rows keep tha
 Flash-Next and Qwen4 then keep the later pages of the slot private, because the KV pool files them under the thought's tenant.
 With `CRUCIBLE_EXACT=1`, Flash-Next and Qwen4 do not report `append`, so the server starts a new job there and keeps the
 bits of a cold prefill. Mistral 5 Nano reports it in both modes, because its exact decode rows have the bits of its prefill.
+
+A fork (`batch-v1`, see [the server guide](SERVER.md#forks)) copies a slot at the end of its prompt, before its first decode step.
+The copy shares the full KV pages by reference (`KvPagePool::ForkSequence`) and gets its own partial page (`MakeTailPrivate`), so neither slot
+writes a page that the other one reads. The engine copies the recurrent state and the last prompt logits between the slots on the device.
+All rows come from the prefill of the source, so a copy gives the bits of a cold request with the same seed. The scheduler
+(`rust/crucible-server/src/sched/fork.rs`) keeps the other choices beside the queue until the first one has its first token. They hold no slot
+and no pages there, so requests with several choices cannot block each other.
 
 ## Speculative decoding
 

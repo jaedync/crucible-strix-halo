@@ -30,7 +30,7 @@
 #   it does not protect against a person who can push to main.
 # An empty pin gives a WARN line; a pin that is present and does not match stops the install (exit 4).
 PIN_TAG="v0.56.0"
-PIN_SUMS_SHA256=""
+PIN_SUMS_SHA256="c3038a600b254af85b450a649b108285c788670e5bd7976e2d48f74faa7b093c"
 REPO_URL_DEFAULT="https://github.com/jaedync/crucible-strix-halo.git"
 RELEASE_BASE_DEFAULT="https://github.com/jaedync/crucible-strix-halo/releases/download"
 GPU_ARCH_NAME="gfx1151"
@@ -94,6 +94,8 @@ glm5-91g 128 98 -
 deepseek 128 328 -
 deepseek-1017 128 333 -
 "
+# Paged-KV models have a default conversation cache state folder (synced with packs.CATALOG paged_kv in tests/test_install_sh.py).
+PAGED_KV_MODELS="qwen4 qwen4-4.5 qwen4-5.05 flash-next flash-next-96g flash-next-4.18 nemochonk glm5 glm5-91g deepseek deepseek-1017"
 MEM_MIN_KB=125829120
 GTT_MIN_BYTES=130000000000
 # The 96 GB class from 88 GiB and the 64 GB class from 56 GiB (tools/crucible_cli/machine.py): the GTT limit within 3 GiB
@@ -617,6 +619,13 @@ model_field() {
   awk -v a="$1" -v n="$2" '$1 == a { print $n; exit }' <<<"$MODEL_TABLE"
 }
 
+model_has_paged_kv() {
+  case " $PAGED_KV_MODELS " in
+    *" $1 "*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
 # setup_has_model: 0 when the setup that this run installs has --model. A clone at another commit has its own setup.
 setup_has_model() {
   if [ "$own_source" = 1 ]; then
@@ -867,8 +876,8 @@ machine_check() {
       FIXES+=("the disk space for the model")
     fi
   fi
-  # Only a Flash-Next model has a state folder by default.
-  if [ "$NEXT" != setup ] || { [ -z "$(setup_arg --state-dir)" ] && [ "$(model_field "${MODEL:-none}" 4 | tr -d -)" = "" ]; }; then
+  # Paged-KV models have a state folder by default.
+  if [ "$NEXT" != setup ] || { [ -z "$(setup_arg --state-dir)" ] && ! model_has_paged_kv "${MODEL:-none}"; }; then
     :
   elif setup_flag --no-state-dir; then
     check_line SKIP "disk for the conversation cache: in memory only (--no-state-dir)"

@@ -1,11 +1,11 @@
 //! Per-family engine plugin discovery (`libcrucible_<family>.so`) and in-process [`PluginServeLineLink`] implementing
 //! [`EngineLink`] over `crucible_ffi::PluginServeLine`.
+use super::family::{detect_family, unique_engine_binaries};
 use crate::sched::backend::{Environ, Shared, SERVICE_ENV_NAMES};
 use crate::sched::error::{SchedError, SchedResult};
 use crate::sched::lines::LineSink;
 use crate::sched::link::{parse_event_line, EngineLink, LinkObserver, ENGINE_EVENTS, ENGINE_STOPPED, INVALID_EVENT};
 use crate::sched::sync::{lock, BoundedQueue, Event};
-use crucible_chat::template::model_family;
 use crucible_chat::Value;
 use crucible_ffi::{EnginePlugin, PluginServeLine, ServeConfig, Status};
 use std::path::{Path, PathBuf};
@@ -15,30 +15,7 @@ use std::time::{Duration, Instant};
 
 /// Map a checkpoint folder's detected model family to its canonical plugin family name.
 pub fn checkpoint_family(checkpoint: &Path) -> &'static str {
-    if super::nemochonk::is_nano(checkpoint) {
-        return "nemochonk";
-    }
-    if super::formats::is_deepseekv41(checkpoint) {
-        return "deepseekv41";
-    }
-    if super::formats::is_glm5next(checkpoint) {
-        return "glm5next";
-    }
-    if super::formats::is_inkling2(checkpoint) {
-        return "inkling2";
-    }
-    if super::formats::is_muse_glimmer(checkpoint) {
-        return "muse_glimmer";
-    }
-    match model_family(checkpoint) {
-        "qwen4" => "qwen4",
-        "hy4" => "hy4",
-        "inkling2" => "inkling2",
-        "muse_glimmer" => "muse_glimmer",
-        "glm5next" => "glm5next",
-        "deepseekv41" => "deepseekv41",
-        _ => "flashnext",
-    }
+    detect_family(checkpoint).caps().plugin_name
 }
 
 /// True when `executable`'s filename is a `.so` shared library (explicit plugin selection).
@@ -55,9 +32,7 @@ pub fn is_plugin_path(executable: &str) -> bool {
 pub fn is_default_engine_target(executable: &str, repo_root: &Path) -> bool {
     let target = Path::new(executable);
     let build = repo_root.join("build/engine");
-    ["crucible", "crucible-qwen4", "crucible-hy4", "crucible-inkling2", "crucible-muse-glimmer", "crucible-glm5next", "crucible-deepseekv41", "crucible-nemochonk"]
-        .iter()
-        .any(|name| target == build.join(name))
+    unique_engine_binaries().into_iter().any(|name| target == build.join(name))
 }
 
 /// Search plugin directories for `libcrucible_<family>.so` in priority order:

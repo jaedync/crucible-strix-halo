@@ -146,6 +146,13 @@ class MockQsaKvSlab final : public QsaKvSlabBackend {
     ++restore_gdn_calls;
   }
 
+  bool CopyRecurrentState(int dst_slot, int src_slot) override {
+    if (fail_state_copy) throw std::runtime_error("state copy failed");
+    if (refuse_state_copy) return false;
+    slot_gdn_.at(size_t(dst_slot)) = slot_gdn_.at(size_t(src_slot));
+    return true;
+  }
+
   void Synchronize() override {
     synced_since_last_copy_ = true;
     ++sync_calls;
@@ -177,6 +184,7 @@ class MockQsaKvSlab final : public QsaKvSlabBackend {
   bool fail_next_alloc_ = false;
   bool fail_second_restore = false, fail_checkpoint_restore = false;
   bool fail_next_bind_ = false;
+  bool fail_state_copy = false, refuse_state_copy = false;
   size_t bind_bytes = 0;
   bool refuse_next_save_gdn_ = false;
   bool synced_since_last_copy_ = true;
@@ -2278,10 +2286,14 @@ void TestReleaseFinalizesPendingSpillOnce() {
     ctrl.SetHostPressureOverrideForTest(nemochonk::HostPressureSample{64ULL << 30, 0.0, true});
     CHECK(ctrl.OpenRequest(1, 0, 1, kLocalTenant, MakeTokens(1, 384), {}, "auto").ok);
     ctrl.CanonicalizeCompleted(0, 384);
+    // Hold async spill writes so ReleaseSlot -> ShrinkTailSegmentNow deterministically leaves
+    // the retiring tail segment waiting on pending disk writes (no race with fast worker completion).
+    ctrl.SpillStore()->SetWorkerPausedForTest(true);
     ctrl.ReleaseSlot(0, 384, /*keep_in_cache=*/true);
     CHECK(ctrl.Pool().AllocatedSegments() == 3);
     ctrl.ShrinkTailSegmentNow(/*allow_spill_cold=*/true);
     CHECK(ctrl.Pool().HasRetiringSegment());
+    ctrl.SpillStore()->SetWorkerPausedForTest(false);
     ctrl.SpillStore()->Flush();  // The writes are complete, but the controller did not collect them.
     const auto json = ctrl.ReleaseSegmentsJson(2);
     CHECK(ctrl.Pool().AllocatedSegments() == 2);
@@ -2520,6 +2532,7 @@ static void TestRepeatedCheckpointCharge() {
 struct TraceSlot {
   std::vector<int32_t> ids;
   uint64_t lease = 0;
+  bool at_prompt_end = false;
 };
 using TraceSlots = std::array<TraceSlot, 4>;
 
@@ -2577,6 +2590,18 @@ static bool OpenTraceSlot(QsaUnifiedKvController& ctrl, MockQsaKvSlab& slab, Tra
     }
   }
   ctrl.CanonicalizeCompleted(i, s.ids.size());
+  slab.StampGdn(i, uint8_t(lease));
+  return s.at_prompt_end = true;
+}
+
+// CheckBindings then reads the rows of both slots after each later write.
+static bool ForkTraceSlot(QsaUnifiedKvController& ctrl, MockQsaKvSlab& slab, TraceSlot& s, const TraceSlot& from,
+                          int i, int src, uint64_t lease) {
+  if (!ctrl.ForkSlot(lease, src, i, lease)) return false;
+  CHECK(from.lease && from.at_prompt_end && slab.ReadGdn(i) == slab.ReadGdn(src));
+  s = {from.ids, lease, true};
+  const auto mine = ctrl.SlotPages(i), theirs = ctrl.SlotPages(src);
+  for (size_t p = 0; p < mine.size(); ++p) CHECK((mine[p] == theirs[p]) == ((p + 1) * 64 <= s.ids.size()));
   return true;
 }
 
@@ -2593,6 +2618,7 @@ static void CommitTraceSlot(QsaUnifiedKvController& ctrl, MockQsaKvSlab& slab, T
   }
   if (result.outcome == QsaCommitOutcome::Ok) {
     s.ids.insert(s.ids.end(), extra.begin(), extra.end());
+    s.at_prompt_end = false;
     if (s.ids.size() % 64 == 0) {
       slab.StampGdn(i, uint8_t(s.ids.back()));
       ctrl.SaveRecurrentCheckpointAt(i, s.ids.size());
@@ -2618,7 +2644,7 @@ static void TestControllerTransitions() {
   opts.state_disk_gib = opts.state_disk_write_gib_per_day = 1;
   opts.runtime_identity_key = "qwen-trace";
   std::mt19937 rng(0x51a17);
-  uint64_t day = 0, written = 0, pauses = 0, moves = 0, reads = 0, resumes = 0;
+  uint64_t day = 0, written = 0, pauses = 0, moves = 0, reads = 0, resumes = 0, forks = 0;
   for (int epoch = 0; epoch < 5; ++epoch) {
     MockQsaKvSlab slab(64, 32, 4);
     QsaUnifiedKvController ctrl(slab, opts);
@@ -2646,6 +2672,9 @@ static void TestControllerTransitions() {
       } else if (op == 12) {
         ctrl.FlushSpills();
         CHECK(budget.PendingBytes() == 0);
+      } else if (const int src = int(step % slots.size()); s.ids.empty() && op < 60 &&
+                 ForkTraceSlot(ctrl, slab, s, slots[src], i, src, step)) {
+        ++forks;
       } else if (!s.lease) {
         const bool resume = !s.ids.empty();
         if (!resume) s.ids = MakeTokens(1 + int(rng() % 6) * 101, 64 + rng() % 150);
@@ -2672,9 +2701,54 @@ static void TestControllerTransitions() {
     reads += ctrl.SpillStore()->PagesReloadedTotal();
   }
   fs::remove_all(dir);
-  CHECK(pauses > 100 && moves > 100 && reads > 100 && resumes > 100);
-  std::printf("controller: 50000 steps, %zu pauses, %zu resumes, %zu moves, %zu reads\n",
-              size_t(pauses), size_t(resumes), size_t(moves), size_t(reads));
+  CHECK(pauses > 100 && moves > 100 && reads > 100 && resumes > 100 && forks > 100);
+  std::printf("controller: 50000 steps, %zu pauses, %zu resumes, %zu moves, %zu reads, %zu forks\n",
+              size_t(pauses), size_t(resumes), size_t(moves), size_t(reads), size_t(forks));
+}
+
+static void TestForkSlotRefusesWithoutATrace() {
+  QsaKvPoolOptions opts;
+  opts.max_slots = 3;
+  opts.pages_per_segment = 4;
+  opts.min_segments = opts.max_segments = 1;
+  opts.page_payload_bytes = opts.page_budget_bytes = 64;
+  opts.recurrent_checkpoint_bytes = 32;
+  opts.cache_budget_bytes = 128;
+  for (const size_t prompt : {100, 128}) {
+    MockQsaKvSlab slab(64, 32, 3);
+    QsaUnifiedKvController ctrl(slab, opts);
+    CHECK(ctrl.OpenRequest(1, 0, 1, kLocalTenant, MakeTokens(5, prompt), {}, "auto").ok);
+    const auto refused = [&](int src, int dst) {
+      const auto pages = ctrl.Pool().AllocatableFreePages();
+      const bool active = dst >= 0 && dst < 3 && ctrl.SlotActive(dst);
+      CHECK(!ctrl.ForkSlot(2, src, dst, 2));
+      ctrl.Pool().CheckInvariants();
+      CHECK(ctrl.Pool().ActiveSequenceCount() == 1 && ctrl.Pool().AllocatableFreePages() == pages);
+      if (dst > 0 && dst < 3) CHECK(ctrl.SlotActive(dst) == active && slab.BoundPages(dst).empty());
+    };
+    refused(0, 1);  // the prompt has rows that no pass wrote
+    ctrl.CanonicalizeCompleted(0, prompt);
+    slab.StampGdn(0, 9);
+    refused(1, 2), refused(0, 0), refused(0, 3), refused(0, -1), refused(7, 1);
+    slab.refuse_state_copy = true;
+    refused(0, 1);
+    slab.refuse_state_copy = false;
+    for (bool* const fault : {&slab.fail_next_bind_, &slab.fail_state_copy}) {
+      *fault = true;
+      bool threw = false;
+      try { ctrl.ForkSlot(2, 0, 1, 2); } catch (const std::runtime_error&) { threw = true; }
+      *fault = false;
+      CHECK(threw && !ctrl.SlotActive(1) && slab.BoundPages(1).empty() && ctrl.Pool().ActiveSequenceCount() == 1);
+      ctrl.Pool().CheckInvariants();
+    }
+    CHECK(ctrl.ForkSlot(2, 0, 1, 2) && ctrl.SlotTokenCount(1) == prompt && slab.ReadGdn(1) == slab.ReadGdn(0));
+    CheckBinding(ctrl, slab, 1);
+    CHECK(ctrl.CommitDecodeTokens(0, std::vector<int32_t>{7}, true).outcome == QsaCommitOutcome::Ok);
+    CHECK(!ctrl.ForkSlot(3, 0, 2, 3) && !ctrl.SlotActive(2));  // the source has decoded
+    CHECK(ctrl.ForkSlot(3, 1, 2, 3));                          // its sibling has not
+    ctrl.Pool().CheckInvariants();
+  }
+  std::printf("PASS TestForkSlotRefusesWithoutATrace\n");
 }
 
 static void TestRestoreFailureRollsBack() {
@@ -2901,6 +2975,7 @@ int main() {
   TestPartialDiskSnapshot();
   TestRepeatedCheckpointCharge();
   TestControllerTransitions();
+  TestForkSlotRefusesWithoutATrace();
   TestUnchangedLongPageBindings();
   TestPageBindingChanges();
   TestRetryMissingCheckpointAtShutdown();

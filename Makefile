@@ -30,7 +30,9 @@ CPU_TESTS += build/bench/static_layout build/bench/test_migration_wait
 # never ran them, and nemochonk_session_test failed on main unnoticed after #169. CMake keeps the other NemoChonk host
 # tests: serve and plugin need extra sources or the host plugin, and ops, linear, gdp and dsa have a .hip file of the
 # same name, which the build/%: %.hip rule would pick.
-NEMO_CPU_TESTS := $(addprefix build/tests/nemochonk/test_,session loader ablation router_bias routed_grouped_moe kld_long trunk)
+NEMO_CONSTRAINT_TESTS := $(addprefix build/tests/nemochonk/test_,session ablation router_bias)
+NEMO_PLAIN_CPU_TESTS := $(addprefix build/tests/nemochonk/test_,loader routed_grouped_moe kld_long trunk)
+NEMO_CPU_TESTS := $(NEMO_CONSTRAINT_TESTS) $(NEMO_PLAIN_CPU_TESTS)
 MODEL_CPU_TESTS := $(NEMO_CPU_TESTS) build/tests/nemochonk/kernel_huffman_test build/tests/glm5next/test_glm5next_unified_kv build/tests/muse_glimmer/test_muse_glimmer_cpu
 CPU_BINARIES += $(MODEL_CPU_TESTS)
 CPU_TESTS += $(MODEL_CPU_TESTS)
@@ -53,6 +55,25 @@ build/crucible: FORCE
 	@mkdir -p $(@D)
 	CRUCIBLE_STATIC_CODECS=$(CRUCIBLE_STATIC_CODECS) cargo build --manifest-path rust/Cargo.toml --release -p crucible-server --bin crucible
 	cp "$${CARGO_TARGET_DIR:-rust/target}/release/crucible" $@
+
+# Per-family dynamic engine plugins for local source builds (all seven catalog families).
+PLUGIN_FAMILIES := qwen4 flashnext glm5next inkling2 deepseekv41 nemochonk muse_glimmer
+CMAKE ?= cmake
+CMAKE_GENERATOR ?= $(if $(shell command -v ninja 2>/dev/null),Ninja,Unix Makefiles)
+PLUGIN_JOBS ?= $(or $(patsubst -j%,%,$(filter -j%,$(MAKEFLAGS))),1)
+
+define PLUGIN_RULE
+build/lib/libcrucible_$(1).so: FORCE
+	@mkdir -p build/lib
+	env -u MAKEFLAGS -u MFLAGS $$(CMAKE) -S . -B build/cmake-$(1) -G "$$(CMAKE_GENERATOR)" \
+	  -DROCM_PATH="$$(ROCM_PATH)" -DGPU_ARCH="$$(GPU_ARCH)" \
+	  -DQWEN4_MODEL_TARGET=$(if $(filter qwen4,$(1)),ON,OFF)
+	env -u MAKEFLAGS -u MFLAGS $$(CMAKE) --build build/cmake-$(1) -j $$(PLUGIN_JOBS) \
+	  --target $(if $(filter qwen4 flashnext,$(1)),crucible_plugin,crucible_plugin_$(1))
+	cp -f "build/cmake-$(1)/lib/libcrucible_$(1).so" "$$@.tmp"
+	mv -f "$$@.tmp" "$$@"
+endef
+$(foreach f,$(PLUGIN_FAMILIES),$(eval $(call PLUGIN_RULE,$(f))))
 binaries: $(HIP_BINARIES) $(CPU_BINARIES)
 benchmarks: $(filter build/bench/%,$(HIP_BINARIES) $(CPU_BINARIES))
 cpu-tests: $(filter build/tests/%,$(CPU_BINARIES)) $(CPU_TESTS)
@@ -143,8 +164,8 @@ $(CONSTRAINT_SETTINGS): FORCE
 	@$(PYTHON) -I tools/release_engine.py lib-settings --out $@ --cxx='$(call shq,$(CXX))' --xgr-defines='$(call shq,$(XGR_DEFINES))' --xgr-includes='$(call shq,$(XGR_INCLUDES))'
 $(CONSTRAINT_OBJECTS) $(CONSTRAINT_HELPER): $(CONSTRAINT_SETTINGS)
 CONSTRAINT_TESTS := build/tests/constraint_test build/tests/constraint_property_test build/tests/constraint_session_test build/tests/constraint_guard_test build/tests/constraint_hostile_test build/tests/constraint_fuzz_runner build/tests/constraint_text_check build/tests/phase_sampling_test
-# The NemoChonk tests link the grammar library (structured output), so they run with the constraint tests.
-CONSTRAINT_TESTS += $(NEMO_CPU_TESTS)
+# Only the NemoChonk tests that include nemochonk_backend.h link the grammar library; the other four run in the sharded cpp matrix.
+CONSTRAINT_TESTS += $(NEMO_CONSTRAINT_TESTS)
 # The guard test compares the helper's grammars with an in-process compile, so it includes the library headers.
 build/tests/constraint_guard_test build/tests/constraint_fuzz_runner: CPPFLAGS += $(XGR_DEFINES) $(XGR_INCLUDES)
 $(CONSTRAINT_TESTS): $(CONSTRAINT_LIB)
@@ -361,6 +382,6 @@ test-gpu: engine
 	$(PYTHON) tools/gates.py $(GATE_ARGS)
 
 help:
-	@printf '%s\n' 'make: build the engine' 'make crucible: build the unified zero-Python Rust crucible binary at build/crucible' 'make pd-prefill: build the experimental remote prefill producer at build/pd-prefill' 'make update: move to the newest release (CKPT=<model folder> adds the GPU self-test); make rollback: undo it' 'make binaries: build standard C++ and HIP binaries' 'make release-engine: package the server and six plugins in dist/' 'make test-fast: C++ unit tests and tests/ on 8 workers (the edit loop)' 'make test-rust: Rust clippy and ASan/UBSan test suite' 'make test-service: systemd fault tests and the dry run of the night driver (needs a user session)' 'make test-cpu: run all offline CPU tests' 'make test-reference: run optional PyTorch CPU codec tests' 'make test-gpu GATE_ARGS="...": run shared manual gates' 'See docs/BUILD.md for dependencies and options.'
+	@printf '%s\n' 'make: build the engine' 'make crucible: build the unified zero-Python Rust crucible binary at build/crucible' 'make pd-prefill: build the experimental remote prefill producer at build/pd-prefill' 'make update: move to the newest release (CKPT=<model folder> adds the GPU self-test); make rollback: undo it' 'make binaries: build standard C++ and HIP binaries' 'make release-engine: package the server and seven plugins in dist/' 'make test-fast: C++ unit tests and tests/ on 8 workers (the edit loop)' 'make test-rust: Rust clippy and ASan/UBSan test suite' 'make test-service: systemd fault tests and the dry run of the night driver (needs a user session)' 'make test-cpu: run all offline CPU tests' 'make test-reference: run optional PyTorch CPU codec tests' 'make test-gpu GATE_ARGS="...": run shared manual gates' 'See docs/BUILD.md for dependencies and options.'
 
 -include $(DEPFILES) build/engine/crucible.mono.d build/engine/crucible-qwen4.d

@@ -224,13 +224,15 @@ __device__ __forceinline__ void MoeSgStageCombineBlock(const MoeSgStageArgs& a, 
         if (k >= kSlots) break;
         float v[4];
         LinOutLane<true>(raw[q], reinterpret_cast<const __half*>(&hs[q]), v);
+        // Explicit fmaf keeps single-rounding accumulation in the same block before the optional
+        // ablation branch so LLVM cannot hoist v_mul_f32 across the CFG edge (Issue #356).
+#pragma unroll
+        for (int i = 0; i < 4; ++i) y[i] = fmaf(wk[q], v[i], y[i]);
         if (k == kTopK && a.abl_ys) {
           float4 sv{v[0], v[1], v[2], v[3]};
           *reinterpret_cast<float4*>(a.abl_ys + (size_t)r * kHidden + c0) = sv;
           if (blk == 0 && lane == 0 && a.abl_wts) a.abl_wts[(size_t)r * kSlots + kTopK] = wk[q];
         }
-#pragma unroll
-        for (int i = 0; i < 4; ++i) y[i] += wk[q] * v[i];
       }
     }
     if (!a.post) {
@@ -251,10 +253,10 @@ __device__ __forceinline__ void MoeSgStageCombineBlock(const MoeSgStageArgs& a, 
 #pragma unroll
     for (int s = 0; s < kStreams; ++s) {
       float4 h;
-      h.x = hv[s][0] + gs[s] * y[0];
-      h.y = hv[s][1] + gs[s] * y[1];
-      h.z = hv[s][2] + gs[s] * y[2];
-      h.w = hv[s][3] + gs[s] * y[3];
+      h.x = fmaf(gs[s], y[0], hv[s][0]);
+      h.y = fmaf(gs[s], y[1], hv[s][1]);
+      h.z = fmaf(gs[s], y[2], hv[s][2]);
+      h.w = fmaf(gs[s], y[3], hv[s][3]);
       *reinterpret_cast<float4*>(a.H + ((size_t)r * kStreams + s) * kHidden + c0) = h;
     }
   }

@@ -422,7 +422,11 @@ fn actions() -> Vec<Action> {
             default: Arg::None,
             default_is_str: false,
             metavar: Some("MiB".into()),
-            help: Some("Host memory for conversation snapshots in MiB. Qwen4 and Flash-Next use 0 with the shared KV pool and 2048 with serial or fixed slots. Set 0 to disable host snapshots. The memory fit can start a smaller cache.".into()),
+            help: Some(format!(
+                "Host memory for conversation snapshots in MiB. {} use 0 with the shared KV pool and 2048 with serial or fixed slots. {} use a unified paged KV pool in batch mode. Set 0 to disable host snapshots. The memory fit can start a smaller cache.",
+                super::family::format_family_list(|c| c.kv_pool == super::family::KvPoolKind::QsaPaged),
+                super::family::format_family_list(|c| c.kv_pool == super::family::KvPoolKind::AlwaysPaged),
+            )),
             required: false,
         },
         Action {
@@ -770,7 +774,11 @@ fn actions() -> Vec<Action> {
             default: Arg::None,
             default_is_str: false,
             metavar: Some("1..262144".into()),
-            help: Some("YaRN servers only (--ctx above 262144 or CRUCIBLE_ROPE_MODE=auto:F): a request is plain when its prompt plus min(max_tokens, N) - 1 fits 262144 positions, else YaRN. The server lowers the max_tokens of a plain request to that limit; a reply that reaches it ends with finish_reason length, and the next request runs YaRN (default 32768).".into()),
+            help: Some(format!(
+                "YaRN servers only (--ctx above the model's native context or CRUCIBLE_ROPE_MODE=auto:F): a request is plain when its prompt plus min(max_tokens, N) - 1 fits native positions (262144 for {}; 1048576 for {}), else YaRN. The server lowers the max_tokens of a plain request to that limit; a reply that reaches it ends with finish_reason length, and the next request runs YaRN (default 32768).",
+                super::family::format_family_list(|c| c.default_native_positions == 262_144),
+                super::family::format_family_list(|c| c.default_native_positions == 1_048_576),
+            )),
             required: false,
         },
         Action {
@@ -1142,7 +1150,10 @@ fn actions() -> Vec<Action> {
             default: Arg::None,
             default_is_str: false,
             metavar: Some("DIR".into()),
-            help: Some("DFlash 2 draft directory for Qwen4-35B-A3B, Inkling 2 Mini, Muse-Glimmer-1.5-30B, or Mistral 5 Nano (NemoChonk).".into()),
+            help: Some(format!(
+                "DFlash 2 draft directory for {}.",
+                super::family::format_family_list(|c| c.supports_dflash),
+            )),
             required: false,
         },
         Action {
@@ -1154,7 +1165,7 @@ fn actions() -> Vec<Action> {
             default: Arg::Bool(false),
             default_is_str: false,
             metavar: None,
-            help: Some("Verify draft tokens in a tree. Requires --dflash (Inkling 2 with --streams 1, Muse-Glimmer with --streams 1..8, or Mistral 5 Nano).".into()),
+            help: Some("Verify draft tokens in a tree. Requires --dflash (Inkling 2 with --streams 1, Muse-Glimmer with --streams 1..8, or NemoChonk with --streams 1..8).".into()),
             required: false,
         },
         Action {
@@ -1250,7 +1261,11 @@ fn actions() -> Vec<Action> {
             default: Arg::None,
             default_is_str: false,
             metavar: None,
-            help: Some("Thinking for chat requests that omit the switch and effort. Default on for Qwen4, Inkling, GLM and NemoChonk. Default off for Flash-Next and HY4.".into()),
+            help: Some(format!(
+                "Thinking for chat requests that omit the switch and effort. Default on for {}. Default off for {}.",
+                super::family::format_family_list(|c| c.default_thinking),
+                super::family::format_family_list(|c| !c.default_thinking),
+            )),
             required: false,
         },
         Action {

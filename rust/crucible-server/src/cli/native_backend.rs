@@ -209,7 +209,7 @@ pub fn build_native_backend_with_mode(
     opts.state_dir = arg_str(call.get("state_dir"));
     opts.state_disk_gib = arg_int(call.get("state_disk_gib"));
     opts.state_disk_max_temp_c = arg_int(call.get("state_disk_max_temp_c"));
-    opts.paged_qsa = arg_bool(call.get("paged_qsa")).unwrap_or(false);
+    opts.paged_kv_pool = arg_bool(call.get("paged_kv_pool")).unwrap_or(false);
     opts.cache_probation = arg_int(call.get("cache_probation"));
     opts.state_write_gib_per_day = arg_int(call.get("state_write_gib_per_day"));
     opts.state_write_delay_ms = arg_int(call.get("state_write_delay_ms"));
@@ -228,6 +228,7 @@ pub fn build_native_backend_with_mode(
         opts.log_prefix_cache = v;
     }
     let ckpt_path = std::path::PathBuf::from(&opts.checkpoint);
+    let detected_family = super::family::detect_family(&ckpt_path);
     let plugin_env = std::env::var("CRUCIBLE_PLUGIN_DIR").ok();
     let exe_path = std::env::current_exe().ok();
     let repo_root = crate::version::root();
@@ -243,10 +244,10 @@ pub fn build_native_backend_with_mode(
     {
         // M3a M2: point opts.executable at the resolved plugin .so so engine_id logs the actual loaded file.
         opts.executable = plugin_path.to_string_lossy().into_owned();
-        let expected = if explicit && !super::nemochonk::is_nano(&ckpt_path) {
+        let expected = if explicit && detected_family != super::family::FamilyId::NemoChonk {
             None
         } else {
-            Some(super::plugin_link::checkpoint_family(&ckpt_path))
+            Some(detected_family.caps().plugin_name)
         };
         let backend = BatchedEngineBackend::start_with_link(opts, move |argv, env, shared| {
             // M3a R2 H1: freeze server_version()/server_commit() OnceLocks before apply_filtered_env strips CRUCIBLE_ROOT.
@@ -260,7 +261,7 @@ pub fn build_native_backend_with_mode(
         .map_err(map_sched_error)?;
         return Ok(backend);
     }
-    if super::nemochonk::is_nano(&ckpt_path) {
+    if detected_family == super::family::FamilyId::NemoChonk {
         return Err(Raised::native("FileNotFoundError", "NemoChonk requires libcrucible_nemochonk.so."));
     }
     let backend = BatchedEngineBackend::start(opts).map_err(map_sched_error)?;

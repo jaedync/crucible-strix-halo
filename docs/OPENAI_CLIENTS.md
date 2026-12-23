@@ -112,6 +112,7 @@ The field is always on. A client that does not know it ignores it.
 
 Use `max_tokens` or `max_completion_tokens`, but not both.
 Chat treats `null` as an omitted value for these limits, `n`, `stream`, and `parallel_tool_calls`.
+`n` can be more than 1 when the server has that many streams (see `docs/SERVER.md`, "Several choices").
 A request that sends neither field takes the server default (see `docs/SERVER.md`, "Server defaults").
 Send one when you need a specific limit.
 The prompt and requested output must fit the server context.

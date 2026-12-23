@@ -972,6 +972,7 @@ int RunOracleCli(int argc, char** argv) {
 }  // namespace
 
 int main(int argc, char** argv) {
+  crucible::deepseekv41::EngramIdentityMapForTest() = true;  // synthetic checkpoints have no tokenizer.json
   try {
     if (argc >= 2 && std::string(argv[1]) == "--oracle") {
       return RunOracleCli(argc, argv);

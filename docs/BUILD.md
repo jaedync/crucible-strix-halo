@@ -35,11 +35,31 @@ The ISA is the same as with plain `hipcc`. Run `make SPLIT=0` for plain `hipcc`.
 
 Every `hipcc` recipe runs through `tools/hipcc_checked.sh`. `hipcc` exits 0 when the system kills its compiler (for example out of memory). The helper removes the old output first and fails when the compiler leaves no output. The engine recipe also writes `build/engine/crucible.build-info` (commit, clean tree, hash). This record applies to the standalone engine.
 
-On a clean release tag, `make release-engine` builds the Rust server and the six portable plugins (`libcrucible_flashnext.so`, `libcrucible_qwen4.so`, `libcrucible_glm5next.so`, `libcrucible_inkling2.so`, `libcrucible_deepseekv41.so`, and `libcrucible_nemochonk.so`).
+On a clean release tag, `make release-engine` builds the Rust server and the seven portable plugins (`libcrucible_flashnext.so`, `libcrucible_qwen4.so`, `libcrucible_glm5next.so`, `libcrucible_inkling2.so`, `libcrucible_deepseekv41.so`, `libcrucible_nemochonk.so`, and `libcrucible_muse_glimmer.so`).
 The server build needs static JPEG, zlib and WebP libraries.
 The plugin build uses `tools/build_release_plugins.sh` and a container runtime.
-The packager checks the FlashNext plugin against its build stamp and reads the dependencies of all seven files.
+Pass `--cache-dir DIR` to `tools/build_release_plugins.sh` to keep the verified CMake archive and host C++ `ccache` across runs (`hipcc` remains uncached and direct).
+Pass `--families LIST` to rebuild a subset of plugins during local checks.
+The packager checks the FlashNext plugin against its build stamp and reads the dependencies of all eight files.
 It writes the archive and `SHA256SUMS` to `dist/release-<TAG>/`.
+
+## Parallel worktrees and Rust cache
+
+Do not point concurrent git worktrees at one shared `CARGO_TARGET_DIR`.
+Cargo holds an exclusive file lock on `.cargo-lock` across each build, test, or clippy run, which blocks sibling workers and causes build-script path thrash in `crucible-ffi`.
+
+For concurrent worktrees, keep a separate `rust/target` per worktree and share compilation artifacts with `sccache`:
+
+```sh
+RUSTC_WRAPPER=sccache CRUCIBLE_CXX_LAUNCHER=sccache \
+  SCCACHE_DIR=~/.cache/sccache SCCACHE_CACHE_SIZE=6G \
+  cargo test --manifest-path rust/Cargo.toml --locked
+```
+
+`rust/Cargo.toml` sets `incremental = false` and `debug = "line-tables-only"`, which matches `sccache` caching requirements.
+`rust/crucible-ffi/build.rs` compiles C and C++ objects from the repository root with relative paths and `-ffile-prefix-map` so `sccache` and `ccache` reuse objects across worktrees.
+For external C or C++ builds outside `build.rs`, set `SCCACHE_BASEDIRS` or pass `-ffile-prefix-map=<worktree>=.`.
+Remove idle worktree `rust/target` folders after tests complete so disk usage stays bounded while `sccache` keeps cold rebuilds fast.
 
 After a kernel change:
 

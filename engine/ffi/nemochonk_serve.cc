@@ -143,7 +143,7 @@ Settings ParseArgs(const ServeConfig& config) {
   return settings;
 }
 
-std::string NemoReady(const EngineInfo& info, const SessionInfo& session, bool paged, bool append) {
+std::string NemoReady(const EngineInfo& info, const SessionInfo& session, bool paged, bool append, bool fork) {
   const auto context = std::to_string(info.context);
   auto contexts = context;
   for (int i = 1; i < session.slots; ++i) contexts += "," + context;
@@ -156,7 +156,7 @@ std::string NemoReady(const EngineInfo& info, const SessionInfo& session, bool p
   return R"({"event":"ready","protocol":"batch-v1","family":"nemochonk",)" + model +
          R"(,"context":)" + context + R"(,"streams":)" + std::to_string(session.slots) + R"(,"slot_contexts":[)" + contexts +
          R"(],"prefill_rows":)" + rows + R"(,"ping":true,"kv_pool":true,)" + (paged ? R"("kv_pool_release":true,)" : "") +
-         (append ? R"("append":true,)" : "") +
+         (append ? R"("append":true,)" : "") + (fork ? R"("fork":true,)" : "") +
          R"("cache_tail":false,"has_vision":)" +
          (info.has_vision ? "true," : "false,") +
          (info.ablate_request ? R"("ablate_request":1,)" : "") +
@@ -354,8 +354,17 @@ struct CommandLine {
   std::vector<uint64_t> ids;
   int every = 0;
   uint32_t target_segments = 0;
+  uint64_t fork_from = 0;  // 0: an ordinary open
   std::optional<OpenRequest> request;
 };
+
+// fork_children tells an engine to prepare for siblings. This engine can fork any slot, so it only checks the count.
+bool ValidOpen(const CommandLine& cmd, std::set<std::string> fields, uint64_t fork_children) {
+  const bool from = fields.erase("fork_from"), children = fields.erase("fork_children");
+  if (from && (children || !cmd.fork_from || cmd.fork_from == cmd.id)) return false;
+  if (children && (fork_children < 1 || fork_children > 15)) return false;
+  return cmd.id && fields == std::set<std::string>{"op", "request_id", "request"};
+}
 
 // Parse the envelope first. A rejected request must still get the open boundary
 // when the request object precedes the op field.
@@ -363,6 +372,7 @@ void ParseCommand(std::string_view line, const EngineInfo& info, CommandLine& cm
   if (line.size() > ServeLineBytes(info.context)) throw std::runtime_error("request exceeds the serve JSON-line limit");
   st::Scanner s(line, "batch-v1", /*recover=*/true);
   std::string_view request;
+  uint64_t fork_children = 0;
   std::set<std::string> fields;
   s.Expect('{');
   while (!s.Peek('}')) {
@@ -375,6 +385,8 @@ void ParseCommand(std::string_view line, const EngineInfo& info, CommandLine& cm
       cmd.op = op;
     } else if (k == "request_id") cmd.id = s.Uint();
     else if (k == "every") cmd.every = RequestInt(s);
+    else if (k == "fork_from") cmd.fork_from = s.Uint();
+    else if (k == "fork_children") fork_children = s.Uint();
     else if (k == "target_segments") cmd.target_segments = ParseKvReleaseTarget(s.Uint());
     else if (k == "request_ids") {
       s.Expect('[');
@@ -402,8 +414,9 @@ void ParseCommand(std::string_view line, const EngineInfo& info, CommandLine& cm
     if (fields != std::set<std::string>{"op", "target_segments"})
       throw std::runtime_error("kv_pool_release takes only target_segments");
   } else if (cmd.op == "open") {
-    if (!cmd.id || fields != std::set<std::string>{"op", "request_id", "request"})
-      throw std::runtime_error("open requires a positive request_id and a request");
+    if (!ValidOpen(cmd, fields, fork_children))
+      throw std::runtime_error("open requires a positive request_id and a request, and takes fork_from (another "
+                               "request ID) or fork_children (1 to 15)");
     cmd.request = ParseRequest(request, info);
   } else if (cmd.op == "append") {
     // Without a request: decode on to max_tokens. With one: reopen the held slot in place with a longer token list.
@@ -500,7 +513,8 @@ class NemoServe final : public ServeBackend {
         full_rows < si.pass_rows || full_rows > nemochonk::kPromptRows || full_rows % kGrid != 0)
       throw Failure(CRUCIBLE_E_ENGINE, "invalid NemoChonk slot layout");
     layout_ = si;
-    sink_(NemoReady(info_, si, !session_->KvPoolStatusJson().empty(), session_->SupportsAppend()));
+    sink_(NemoReady(info_, si, !session_->KvPoolStatusJson().empty(), session_->SupportsAppend(),
+                    session_->SupportsFork()));
   }
 
   std::optional<int> Command(std::string_view line) override {
@@ -603,7 +617,7 @@ class NemoServe final : public ServeBackend {
     if (slots_.size() == size_t(layout_.slots)) throw Failure(CRUCIBLE_E_REFUSED, "all NemoChonk slots are busy");
     const auto& request = *cmd.request;
     if (request.spec && no_mtp_ && !info_.has_dflash) throw Failure(CRUCIBLE_E_REFUSED, "spec requires MTP");
-    const auto events = session_->Open(cmd.id, request);
+    const auto events = cmd.fork_from ? session_->OpenFork(cmd.id, request, cmd.fork_from) : session_->Open(cmd.id, request);
     CheckSession();
     if (events.size() != 1 || events.front().request_id != cmd.id)
       throw Failure(CRUCIBLE_E_ENGINE, "invalid NemoChonk open reply");

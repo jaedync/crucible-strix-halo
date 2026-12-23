@@ -146,13 +146,8 @@ void TestBatchSessionMerges5079AndRespectsCacheFrontiers() {
     session.Open(1, req, true);
     while (session.Prefill(1).empty()) {}
     session.Close(1);
-#ifdef QWEN4_MODEL_TARGET
     assert((engine.chunks == std::vector<int>{-5079}));
     assert((spec_chunks == std::vector<std::pair<size_t, int>>{{0, 5079}}));
-#else
-    assert((engine.chunks == std::vector<int>{-4096, -983}));
-    assert((spec_chunks == std::vector<std::pair<size_t, int>>{{0, 4096}, {4096, 983}}));
-#endif
   }
 
   // 2. With cache capture frontier at 4,096 and no cut buffer: must still stop at 4,096 to save the frontier.
@@ -195,6 +190,66 @@ void TestBatchSessionMerges5079AndRespectsCacheFrontiers() {
   }
 }
 
+// qwen4-fn-01: a joined launch reports the plan without joins (the ledger and the cut window). That plan uses the same
+// warm-up stop as the join plan, so an MTP window of one grid chunk or less adds no launch end to it.
+void TestJoinLedgerUsesTheLiftedWarmupStop() {
+  // 1. 5,079 rows with join rows: the plan without joins runs one launch, so the ledger starts at row 0.
+  // 2. 32,848 rows at launch 8,192 with its frontier at 32,768 and a cut buffer: the plan without joins runs
+  //    [24,576, 32,768) as one launch, so the cut window starts at 24,576 (28,672 with the raw warm-up start 32,592).
+  for (const bool cut : {false, true}) {
+    const size_t prompt = cut ? 32848 : 5079;
+    MockEngine engine;
+    engine.prefill_rows = 4096;
+    engine.launch_rows = cut ? 8192 : 16384;
+    engine.join_rows = 1024;
+    engine.context = 65536;
+    BatchSession<MockEngine> session(engine, 1);
+    static float state[4], target[4];
+    std::vector<std::pair<size_t, size_t>> prepared;
+    std::vector<size_t> cut_captured;
+    BatchCacheHooks cache;
+    if (cut) {
+      cache.restore = [](const ServeRequest&) { return BatchRestore{}; };
+      cache.bytes = [] { return size_t(0); };
+      cache.capture = [](const ServeRequest&, size_t) {};
+      cache.next_capture = [](const ServeRequest&, size_t cursor) { return cursor < 32768 ? size_t(32768) : SIZE_MAX; };
+      cache.cut_ready = [](const ServeRequest&) { return true; };
+      cache.cut_prepare = [&](size_t position, size_t window) {
+        prepared.emplace_back(position, window);
+        return std::vector<PrefillCutCopy>{{state, target, sizeof state}};
+      };
+      cache.cut_capture = [&](const ServeRequest&, size_t position) { cut_captured.push_back(position); };
+      session.SetCacheHooks(cache);
+    }
+    BatchSpecHooks spec;
+    spec.check = [](const ServeRequest&) { return std::string(); };
+    spec.open = [](uint64_t, int, const ServeRequest&, size_t) {};
+    spec.chunk = [](uint64_t, size_t, int, bool) {};
+    spec.stacks = [&](uint64_t, size_t start, int rows) { return DraftWarmupRow(start, rows, prompt - 256); };
+    spec.first = [](uint64_t, int) {};
+    spec.step = [](uint64_t, int last, size_t, uint64_t) { return std::vector<int>{last + 1}; };
+    spec.close = [](uint64_t) {};
+    session.SetSpecHooks(spec);
+    ServeRequest req = Request(1, 4);
+    req.spec = 7;
+    req.mtp_prefix = 256;
+    req.ids.resize(prompt);
+    std::iota(req.ids.begin(), req.ids.end(), 1);
+    session.Open(1, req, true);
+    while (session.Prefill(1).empty()) {}
+    session.Close(1);
+    if (!cut) {
+      assert((engine.chunks == std::vector<int>{-5079}));
+      assert(engine.joins.size() == 1 && engine.joins[0].ledger == 0 && engine.joins[0].cut == 0);
+      continue;
+    }
+    assert((engine.chunks == std::vector<int>{-8192, -8192, -8192, -8272}));
+    assert((prepared == std::vector<std::pair<size_t, size_t>>{{32768, 24576}}));
+    assert((cut_captured == std::vector<size_t>{32768}));
+    assert(engine.joins.back().cut == 8192 && engine.joins.back().ledger == 8192);
+  }
+}
+
 void TestWarmupStopAndChunkMergeBoundaries() {
   constexpr int kStep = 4096, kLaunch = 16384;
   auto plan_for = [&](size_t prompt, int mtp_prefix) {
@@ -230,18 +285,23 @@ void TestWarmupStopAndChunkMergeBoundaries() {
   assert((plan_for(5079, 0) == std::vector<int>{5079}));
   assert((plan_for(43441, 0) == std::vector<int>{16384, 16384, 10673}));
 #else
-  // Flash-Next: PrefillWarmupStop keeps warm_start unchanged, preserving existing launch plans and cut_window.
-  assert(PrefillWarmupStop(256, kStep, DraftWarmupStart(5079, 256)) == 5079 - 256);
-  assert(PrefillWarmupStop(4096, kStep, DraftWarmupStart(5079, 4096)) == 5079 - 4096);
+  // Flash-Next: a window of 1 to step rows is warmed per grid piece, so it lifts the stop; the full-prompt window (0)
+  // and a window wider than one grid chunk keep it.
+  assert(PrefillWarmupStop(256, kStep, DraftWarmupStart(5079, 256)) == SIZE_MAX);
+  assert(PrefillWarmupStop(4096, kStep, DraftWarmupStart(5079, 4096)) == SIZE_MAX);
   assert(PrefillWarmupStop(0, kStep, DraftWarmupStart(5079, 0)) == 0);
+  assert(PrefillWarmupStop(4097, kStep, DraftWarmupStart(5079, 4097)) == 5079 - 4097);
+  assert(PrefillWarmupStop(256, 0, 4823) == 4823);
   assert((plan_for(256, 256) == std::vector<int>{256}));
   assert((plan_for(4096, 256) == std::vector<int>{4096}));
-  assert((plan_for(5079, 256) == std::vector<int>{4096, 983}));
-  // Verify Flash-Next JoinLaunch cut_window stays 28,672 on the 32,848-token release prompt at launch=8192.
+  assert((plan_for(5079, 256) == std::vector<int>{5079}));
+  assert((plan_for(5079, 0) == std::vector<int>{4096, 983}));
+  assert((plan_for(4101, 256) == std::vector<int>{4096, 5}));
+  // Flash-Next cut window of the 32,848-token release prompt at launch 8,192: one full launch, [24,576, 32,768).
   const size_t end = 32848, raw_warm = DraftWarmupStart(end, 256);
   const size_t warm = PrefillWarmupStop(256, kStep, raw_warm);
   const auto stop = [&](size_t at) { return std::min(at < 32768 ? size_t(32768) : SIZE_MAX, warm); };
-  assert(PrefillPlainStart(24576, 32768, end, kStep, 8192, stop) == 28672);
+  assert(PrefillPlainStart(24576, 32768, end, kStep, 8192, stop) == 24576);
 #endif
 }
 
@@ -291,7 +351,7 @@ void TestRunPromptMerges5079AndPreservesMtpAndDflashInvariants() {
   const auto fail_mtp = [](float*, const int*, int, int) { assert(false); };
   const auto noop_final = [](int) {};
 
-  // 1. 5,079-token prompt with MTP (mtp_prefix = 256): Qwen4 merges to one 5,079-row launch; Flash-Next keeps 4096+983.
+  // 1. 5,079-token prompt with MTP (mtp_prefix = 256): one 5,079-row launch that copies only the 256 window rows.
   {
     MockPrefillEngine eng;
     std::vector<int> ids(5079);
@@ -299,35 +359,24 @@ void TestRunPromptMerges5079AndPreservesMtpAndDflashInvariants() {
     int mpos = 0;
     const auto out = RunPrompt(eng, ids, 8, true, "", stk.data(), carry.data(), mpos, noop_copy, fail_mtp, noop_final, 256);
     assert(out.size() == 1 && out[0] == ids.back() + 1);
-#ifdef QWEN4_MODEL_TARGET
     assert((eng.prefill_calls == std::vector<int>{5079}));
     assert((eng.keep_calls == std::vector<int>{4823}));
     assert((eng.copy_calls == std::vector<std::pair<int, int>>{{4823, 256}}));
-#else
-    assert((eng.prefill_calls == std::vector<int>{4096, 983}));
-    assert((eng.keep_calls == std::vector<int>{4096, 727}));
-    assert((eng.copy_calls == std::vector<std::pair<int, int>>{{727, 256}}));
-#endif
     assert((eng.mtp_warm_counts == std::vector<int>{255}));
     assert(eng.mtp_warm_first_tokens[0] == ids[4824]);
     assert(mpos == 255);
   }
 
   // 2. 16,384 + 100 = 16,484-token prompt with MTP (mtp_prefix = 256):
-  //    Qwen4 runs 16,384 + 100 (155 + 100 = 255 pairs); Flash-Next stops before warm_start (12,288 + 4,096 + 100).
+  //    16,384 + 100 (155 + 100 = 255 pairs); the window crosses the launch end.
   {
     MockPrefillEngine eng;
     std::vector<int> ids(16484);
     std::iota(ids.begin(), ids.end(), 100);
     int mpos = 0;
     RunPrompt(eng, ids, 8, true, "", stk.data(), carry.data(), mpos, noop_copy, fail_mtp, noop_final, 256);
-#ifdef QWEN4_MODEL_TARGET
     assert((eng.prefill_calls == std::vector<int>{16384, 100}));
     assert((eng.copy_calls == std::vector<std::pair<int, int>>{{16228, 156}, {0, 100}}));
-#else
-    assert((eng.prefill_calls == std::vector<int>{12288, 4096, 100}));
-    assert((eng.copy_calls == std::vector<std::pair<int, int>>{{3940, 156}, {0, 100}}));
-#endif
     assert((eng.mtp_warm_counts == std::vector<int>{155, 100}));
     assert(eng.mtp_warm_first_tokens[0] == ids[16229]);
     assert(eng.mtp_warm_first_tokens[1] == ids[16384]);
@@ -461,6 +510,7 @@ int main() {
   TestHalfPathAndMoeRowTiles();
   TestStagePlanFitsNewPlainThreshold();
   TestWarmupStopAndChunkMergeBoundaries();
+  TestJoinLedgerUsesTheLiftedWarmupStop();
   TestRunPromptMerges5079AndPreservesMtpAndDflashInvariants();
   TestBatchSessionMerges5079AndRespectsCacheFrontiers();
   TestClampFp16Range();

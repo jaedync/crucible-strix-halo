@@ -8,6 +8,7 @@
 #include "kv_spill_storage.h"
 #include "sha256.h"
 #include "state_private_dir.h"
+#include "state_siblings.h"
 
 #include <algorithm>
 #include <array>
@@ -19,13 +20,13 @@
 #include <cstdio>
 #include <cstring>
 #include <deque>
-#include <dirent.h>
 #include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <functional>
 #include <limits>
 #include <list>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <sstream>
@@ -627,6 +628,13 @@ struct SpillStoreConfig {
   // Runtime identity digest scoping checkpoint, numerics mode (exact/packed), MTP enabled,
   // ablation mode (stock/process/request), ablation sidecar SHA-256, and KV layout version.
   BlockDigest runtime_identity{};
+  // The age of the other identities' byte count while the disk cap has room (state_siblings.h).
+  double sibling_scan_seconds = 60;
+  // Families with a speculative (DSpark) window in the checkpoint payload: true when the payload's window is valid.
+  // The store keeps the answer with the disk entry, so a plan can skip a checkpoint that cannot serve a speculative
+  // request without a read. Null: no such window, and the entry is recorded as not valid.
+  bool (*checkpoint_mtp_valid)(const std::vector<uint8_t>& payload) = nullptr;
+  std::function<void(const std::string&)> log;  // default stderr
 };
 
 struct CompletedSpill {
@@ -638,27 +646,50 @@ struct CompletedSpill {
 };
 
 // Asynchronous bounded SSD spill writer and verified reader for 64-token KV pages and GDP checkpoints.
+// max_disk_bytes covers the whole state folder: these files plus the folders of other identities that no live engine
+// holds (state_siblings.h). When another live engine holds this identity, the store is off: it reads and writes nothing.
 class KvPageSpillStore {
  public:
   explicit KvPageSpillStore(SpillStoreConfig cfg) : cfg_(std::move(cfg)) {
     if (cfg_.state_dir.empty()) throw std::invalid_argument("KvPageSpillStore state_dir is empty");
     if (cfg_.page_payload_bytes == 0) throw std::invalid_argument("KvPageSpillStore page_payload_bytes is zero");
+    if (!cfg_.log) cfg_.log = [](const std::string& line) { std::fprintf(stderr, "%s\n", line.c_str()); };
     const std::filesystem::path base = std::filesystem::path(cfg_.state_dir);
     auto opened = OpenPrivateDirectory(base, PrivateDirRule::Process(), /*make=*/true);
     if (!opened.Ok()) throw std::runtime_error("KvPageSpillStore: " + opened.message);
-    root_fd_ = std::move(opened.fd);
-
-    kv_root_fd_ = OpenOwnedSubdir(root_fd_.Get(), "kv_pages_v1");
-    const std::string id_dir = IdentityDirName(cfg_.runtime_identity);
-    dir_fd_ = OpenOwnedSubdir(kv_root_fd_.Get(), id_dir.c_str());
+    const std::string own = std::string(kKvPagesFolder) + "/" + IdentityDirName(cfg_.runtime_identity);
+    siblings_.emplace(std::move(opened.fd), own, cfg_.log, cfg_.sibling_scan_seconds);
+    auto hold = siblings_->Hold(cfg_.max_disk_bytes);
+    if (!hold.Ok()) {
+      // ENOENT: other engines removed the folder at each try. Both cases pass, so the engine runs without the tier.
+      if (!hold.busy && hold.error != ENOENT)
+        throw std::runtime_error("KvPageSpillStore: cannot open or lock " + own + ": " + std::strerror(hold.error));
+      cfg_.log("kv-pool: spill off reason=" +
+               (hold.busy ? std::string("locked") : "lock errno=" + std::to_string(hold.error)) + " dir=" + own);
+      return;
+    }
+    kv_root_fd_ = std::move(hold.parent);
+    dir_fd_ = std::move(hold.folder);
+    lock_ = std::move(hold.lock);
 
     ScanExistingFiles();
+    siblings_->Trim(disk_used_bytes_, 0, cfg_.max_disk_bytes, /*force=*/true);
+    DemoteProtectedToCapLocked();
+    EnforceDiskCapLocked(0);
     worker_ = std::thread([this] { WorkerLoop(); });
   }
+
+  // The store, or null when another live engine holds this identity (the pool then runs without a disk tier).
+  static std::unique_ptr<KvPageSpillStore> Open(SpillStoreConfig cfg) {
+    auto store = std::make_unique<KvPageSpillStore>(std::move(cfg));
+    return store->Enabled() ? std::move(store) : nullptr;
+  }
+  bool Enabled() const noexcept { return lock_.Valid(); }
 
   ~KvPageSpillStore() {
     {
       std::lock_guard<std::mutex> lock(mu_);
+      paused_for_test_ = false;
       stop_ = true;
     }
     cv_.notify_all();
@@ -689,7 +720,7 @@ class KvPageSpillStore {
 
   // A nested bind mount can put the page files on a different device from --state-dir.
   std::filesystem::path PageDirectory() const {
-    return std::filesystem::path(cfg_.state_dir) / "kv_pages_v1" / IdentityDirName(cfg_.runtime_identity);
+    return std::filesystem::path(cfg_.state_dir) / kKvPagesFolder / IdentityDirName(cfg_.runtime_identity);
   }
 
   std::string PageFileStem(const PageKey& key) const {
@@ -732,34 +763,20 @@ class KvPageSpillStore {
   // Enqueues an async write of `payload` (copied on host) for `page_id` and `key`.
   void EnqueueSpill(int32_t page_id, const PageKey& key, std::vector<uint8_t> payload, uint64_t day_id = 0,
                     bool is_protected = false) {
-    {
-      std::lock_guard<std::mutex> lock(mu_);
-      queue_.push_back(
-          SpillJob{page_id, /*is_gdp=*/false, is_protected, SpillTicket{}, day_id, key, std::move(payload)});
-    }
-    cv_.notify_one();
+    Enqueue(SpillJob{page_id, /*is_gdp=*/false, is_protected, SpillTicket{}, day_id, key, std::move(payload)});
   }
 
   // Enqueues an async write-through of a RAM-resident KV page charged through SpillBudget's auxiliary write path.
   void EnqueueWriteThrough(const PageKey& key, std::vector<uint8_t> payload, SpillTicket aux_ticket,
                            uint64_t day_id = 0, bool is_protected = true) {
-    {
-      std::lock_guard<std::mutex> lock(mu_);
-      queue_.push_back(
-          SpillJob{kInvalidPageId, /*is_gdp=*/false, is_protected, aux_ticket, day_id, key, std::move(payload)});
-    }
-    cv_.notify_one();
+    Enqueue(SpillJob{kInvalidPageId, /*is_gdp=*/false, is_protected, aux_ticket, day_id, key, std::move(payload)});
   }
 
   // Enqueues an async O(1) GDP checkpoint write charged through SpillBudget's auxiliary write path.
   void EnqueueGdpSpill(const PageKey& key, std::vector<uint8_t> payload, SpillTicket aux_ticket, uint64_t day_id = 0,
                        bool is_protected = false) {
-    {
-      std::lock_guard<std::mutex> lock(mu_);
-      queue_.push_back(
-          SpillJob{kInvalidPageId, /*is_gdp=*/true, is_protected, aux_ticket, day_id, key, std::move(payload)});
-    }
-    cv_.notify_one();
+    const bool mtp_valid = cfg_.checkpoint_mtp_valid && cfg_.checkpoint_mtp_valid(payload);
+    Enqueue(SpillJob{kInvalidPageId, /*is_gdp=*/true, is_protected, aux_ticket, day_id, key, std::move(payload), mtp_valid});
   }
 
   // Drains finished async spills in O(1) without blocking.
@@ -777,9 +794,26 @@ class KvPageSpillStore {
     return !completed_.empty();
   }
 
+  // Deterministic test gate: holds queued writes in the worker until resumed (zero wall-clock sleeps).
+  // Pausing waits for any already-started write to finish so subsequent enqueues stay pending.
+  void SetWorkerPausedForTest(bool paused) {
+    std::unique_lock<std::mutex> lock(mu_);
+    paused_for_test_ = paused;
+    if (paused) {
+      done_cv_.wait(lock, [this] { return !writing_; });
+    } else {
+      lock.unlock();
+      cv_.notify_all();
+    }
+  }
+
   // Waits until all queued async writes finish (used on clean shutdown and deterministic tests).
   void Flush() {
     std::unique_lock<std::mutex> lock(mu_);
+    if (paused_for_test_) {
+      paused_for_test_ = false;
+      cv_.notify_all();
+    }
     done_cv_.wait(lock, [this] { return queue_.empty() && !writing_; });
   }
 
@@ -790,10 +824,12 @@ class KvPageSpillStore {
   bool HasPendingGdp(const PageKey& key) { return HasPending(key, true); }
   size_t PagePayloadBytes() const noexcept { return cfg_.page_payload_bytes; }
 
-  bool HasGdpCheckpoint(const PageKey& key) {
+  // require_mtp: only a checkpoint whose speculative window is valid counts (SpillStoreConfig::checkpoint_mtp_valid).
+  bool HasGdpCheckpoint(const PageKey& key, bool require_mtp = false) {
     const std::string name = PageFileStem(key) + ".gdp";
     std::lock_guard<std::mutex> lock(disk_mu_);
-    return disk_map_.contains(name);
+    const auto it = disk_map_.find(name);
+    return it != disk_map_.end() && (!require_mtp || it->second.it->mtp_valid);
   }
 
   bool HasPending(const PageKey& key, bool gdp) {
@@ -894,6 +930,7 @@ class KvPageSpillStore {
   static constexpr size_t kHeaderBytes = 8 + 4 + 4 + 32 + 32 + 32 + 32;  // 144 bytes (includes runtime_identity)
   static constexpr size_t kDigestBytes = 32;
   static constexpr uint32_t kFlagProtected = 1u;
+  static constexpr uint32_t kFlagMtpValid = 2u;
 
   struct SpillJob {
     int32_t page_id = kInvalidPageId;
@@ -903,30 +940,28 @@ class KvPageSpillStore {
     uint64_t day_id = 0;
     PageKey key{};
     std::vector<uint8_t> payload;
+    bool mtp_valid = false;
   };
 
+  // mtp_valid describes the file, not its LRU place, so it lives in the list node: a promotion or a demotion moves
+  // the whole node, and only a new write (RecordDiskEntry) or the start scan sets it.
   struct DiskEntry {
     std::string name;
     uint64_t bytes = 0;
+    bool mtp_valid = false;
   };
 
-  static StateFd OpenOwnedSubdir(int parent_fd, const char* subdir) {
-    if (::mkdirat(parent_fd, subdir, 0700) != 0 && errno != EEXIST) {
-      throw std::runtime_error(std::string("KvPageSpillStore: cannot create ") + subdir);
-    }
-    const int sub_fd = ::openat(parent_fd, subdir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-    if (sub_fd < 0) throw std::runtime_error(std::string("KvPageSpillStore: cannot open ") + subdir);
-    StateFd fd(sub_fd);
-    struct stat st{};
-    if (::fstat(fd.Get(), &st) != 0 || st.st_uid != ::geteuid()) {
-      throw std::runtime_error(std::string("KvPageSpillStore: ownership check failed on ") + subdir);
-    }
-    if ((st.st_mode & 07777) != 0700) {
-      if (::fchmod(fd.Get(), 0700) != 0) {
-        throw std::runtime_error(std::string("KvPageSpillStore: cannot chmod 0700 on ") + subdir);
+  // A store that is off fails each write at once, so the pool frees the page and returns the budget ticket.
+  void Enqueue(SpillJob job) {
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      if (Enabled()) {
+        queue_.push_back(std::move(job));
+      } else {
+        completed_.push_back(CompletedSpill{job.page_id, job.is_gdp, job.aux_ticket, false, 0});
       }
     }
-    return fd;
+    (Enabled() ? cv_ : done_cv_).notify_one();
   }
 
   static bool WriteAll(int fd, const uint8_t* data, size_t bytes) {
@@ -991,17 +1026,13 @@ class KvPageSpillStore {
   }
 
   void ScanExistingFiles() {
-    const int dup_fd = ::dup(dir_fd_.Get());
-    if (dup_fd < 0) return;
-    DIR* dir = ::fdopendir(dup_fd);
-    if (!dir) {
-      ::close(dup_fd);
-      return;
+    std::vector<std::string> names;
+    if (const int error = StateFolderNames(dir_fd_.Get(), names)) {
+      cfg_.log("state_disk walk_error dir=" + std::string(kKvPagesFolder) + "/" +
+               IdentityDirName(cfg_.runtime_identity) + " errno=" + std::to_string(error));
     }
     const uid_t my_uid = ::geteuid();
-    while (struct dirent* ent = ::readdir(dir)) {
-      const std::string name(ent->d_name);
-      if (name == "." || name == "..") continue;
+    for (const std::string& name : names) {
       if (name.find(".tmp.") != std::string::npos) {
         ::unlinkat(dir_fd_.Get(), name.c_str(), 0);
         continue;
@@ -1013,21 +1044,23 @@ class KvPageSpillStore {
         continue;
       }
       const uint64_t bytes = static_cast<uint64_t>(std::max<off_t>(0, st.st_size));
-      bool is_protected = false;
+      bool is_protected = false, mtp_valid = false;
       const int fd = ::openat(dir_fd_.Get(), name.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
       if (fd >= 0) {
         std::array<uint8_t, 16> prefix{};
         if (ReadAll(fd, prefix.data(), prefix.size())) {
-          is_protected = (GetU32(prefix.data() + 12) & kFlagProtected) != 0;
+          const uint32_t flags = GetU32(prefix.data() + 12);
+          is_protected = (flags & kFlagProtected) != 0;
+          mtp_valid = (flags & kFlagMtpValid) != 0;
         }
         ::close(fd);
       }
       if (is_protected) {
-        protected_lru_.push_back(DiskEntry{name, bytes});
+        protected_lru_.push_back(DiskEntry{name, bytes, mtp_valid});
         disk_map_[name] = DiskMapEntry{std::prev(protected_lru_.end()), true};
         protected_used_bytes_ += bytes;
       } else {
-        probation_lru_.push_back(DiskEntry{name, bytes});
+        probation_lru_.push_back(DiskEntry{name, bytes, mtp_valid});
         disk_map_[name] = DiskMapEntry{std::prev(probation_lru_.end()), false};
       }
       disk_used_bytes_ += bytes;
@@ -1036,9 +1069,6 @@ class KvPageSpillStore {
         spilled_kv_bytes_ += bytes;
       }
     }
-    ::closedir(dir);
-    DemoteProtectedToCapLocked();
-    EnforceDiskCapLocked(0);
   }
 
   uint64_t ProtectedCapBytes() const noexcept { return cfg_.max_disk_bytes / 2; }
@@ -1056,7 +1086,7 @@ class KvPageSpillStore {
 
   void EnforceDiskCapLocked(uint64_t incoming) {
     while ((!probation_lru_.empty() || !protected_lru_.empty()) &&
-           (cfg_.max_disk_bytes < incoming || disk_used_bytes_ > cfg_.max_disk_bytes - incoming)) {
+           StateBytesOver(cfg_.max_disk_bytes, disk_used_bytes_, siblings_->Bytes(), incoming)) {
       DiskEntry victim;
       if (!probation_lru_.empty()) {
         victim = probation_lru_.front();
@@ -1076,7 +1106,7 @@ class KvPageSpillStore {
     }
   }
 
-  void RecordDiskEntry(const std::string& name, uint64_t bytes, bool is_protected) {
+  void RecordDiskEntry(const std::string& name, uint64_t bytes, bool is_protected, bool mtp_valid) {
     std::lock_guard<std::mutex> lock(disk_mu_);
     if (auto it = disk_map_.find(name); it != disk_map_.end()) {
       const uint64_t old_bytes = it->second.it->bytes;
@@ -1095,12 +1125,12 @@ class KvPageSpillStore {
     }
     EnforceDiskCapLocked(bytes);
     if (is_protected) {
-      protected_lru_.push_back(DiskEntry{name, bytes});
+      protected_lru_.push_back(DiskEntry{name, bytes, mtp_valid});
       disk_map_[name] = DiskMapEntry{std::prev(protected_lru_.end()), true};
       protected_used_bytes_ += bytes;
       DemoteProtectedToCapLocked();
     } else {
-      probation_lru_.push_back(DiskEntry{name, bytes});
+      probation_lru_.push_back(DiskEntry{name, bytes, mtp_valid});
       disk_map_[name] = DiskMapEntry{std::prev(probation_lru_.end()), false};
     }
     disk_used_bytes_ += bytes;
@@ -1147,14 +1177,17 @@ class KvPageSpillStore {
   }
 
   bool WriteVerifiedFile(const std::string& name, const char magic[8], const PageKey& key,
-                         const uint8_t* payload, size_t payload_bytes, bool is_protected) {
+                         const uint8_t* payload, size_t payload_bytes, bool is_protected, bool mtp_valid) {
     const uint64_t total_bytes = kHeaderBytes + payload_bytes + kDigestBytes;
     if (total_bytes > cfg_.max_disk_bytes || payload_bytes > std::numeric_limits<uint32_t>::max()) return false;
+    // The folders of other identities leave before any own page. Not under disk_mu_: a removal can take seconds.
+    siblings_->Trim(DiskUsedBytes(), total_bytes, cfg_.max_disk_bytes, /*force=*/false);
+    if (StateBytesOver(cfg_.max_disk_bytes, 0, siblings_->Bytes(), total_bytes)) return false;  // they could not leave
 
     std::array<uint8_t, kHeaderBytes> hdr{};
     std::memcpy(hdr.data(), magic, 8);
     PutU32(hdr.data() + 8, static_cast<uint32_t>(payload_bytes));
-    PutU32(hdr.data() + 12, is_protected ? kFlagProtected : 0u);
+    PutU32(hdr.data() + 12, (is_protected ? kFlagProtected : 0u) | (mtp_valid ? kFlagMtpValid : 0u));
     std::memcpy(hdr.data() + 16, cfg_.runtime_identity.data(), 32);
     std::memcpy(hdr.data() + 48, key.tenant.data(), 32);
     std::memcpy(hdr.data() + 80, key.prefix_block_hash.data(), 32);
@@ -1181,7 +1214,7 @@ class KvPageSpillStore {
       ::unlinkat(dir_fd_.Get(), tmp_name.c_str(), 0);
       return false;
     }
-    RecordDiskEntry(name, total_bytes, is_protected);
+    RecordDiskEntry(name, total_bytes, is_protected, mtp_valid);
     return true;
   }
 
@@ -1215,8 +1248,8 @@ class KvPageSpillStore {
       SpillJob job;
       {
         std::unique_lock<std::mutex> lock(mu_);
-        cv_.wait(lock, [this] { return stop_ || !queue_.empty(); });
-        if (stop_ && queue_.empty()) return;
+        cv_.wait(lock, [this] { return stop_ || (!paused_for_test_ && !queue_.empty()); });
+        if (stop_ && (paused_for_test_ || queue_.empty())) return;
         job = std::move(queue_.front());
         queue_.pop_front();
         writing_ = true;
@@ -1232,7 +1265,8 @@ class KvPageSpillStore {
         const std::string ext = job.is_gdp ? ".gdp" : ".kvp";
         const char* magic = job.is_gdp ? kGdpMagic : kKvMagic;
         const std::string name = PageFileStem(job.key) + ext;
-        ok = WriteVerifiedFile(name, magic, job.key, job.payload.data(), job.payload.size(), job.is_protected);
+        ok = WriteVerifiedFile(name, magic, job.key, job.payload.data(), job.payload.size(), job.is_protected,
+                               job.mtp_valid);
         if (ok) {
           PersistDailyLedgerWrite(job.day_id, payload_bytes);
           RecordWriteRateSample(payload_bytes);
@@ -1251,9 +1285,10 @@ class KvPageSpillStore {
   }
 
   SpillStoreConfig cfg_;
-  StateFd root_fd_;
   StateFd kv_root_fd_;
   StateFd dir_fd_;
+  StateFd lock_;  // the hold on dir_fd_ (HoldStateIdentity); invalid: the store is off
+  std::optional<StateSiblings> siblings_;  // the constructor, then the worker thread
   std::atomic<uint64_t> tmp_seq_{1};
 
   std::mutex ledger_mu_;
@@ -1303,6 +1338,7 @@ class KvPageSpillStore {
   bool writing_ = false;
   bool writing_gdp_ = false;
   std::optional<PageKey> writing_key_;  // Guarded by mu_.
+  bool paused_for_test_ = false;        // Guarded by mu_.
   bool stop_ = false;
   std::thread worker_;
 };

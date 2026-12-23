@@ -257,11 +257,15 @@ class AbliteratedTest(Base):
         self.assertIn("repackage", pack)
         self.assertEqual(pack[pack.index("--pack") + 1], "405")
         env = host.runner.spawned[0]["env"]
-        self.assertTrue(env["CRUCIBLE_ABLATE"].endswith(options.ABL_405_FILE))
-        self.assertEqual(env["CRUCIBLE_ABLATE_MODE"], "request")
-        self.assertFalse(Path(env["CRUCIBLE_ABLATE"]).is_relative_to(self.repo))   # the tool refuses the repo
+        argv = host.runner.spawned[0]["argv"]
+        self.assertNotIn("CRUCIBLE_ABLATE", env)
+        self.assertNotIn("CRUCIBLE_ABLATE_MODE", env)
+        ablate_path = argv[argv.index("--ablate") + 1]
+        self.assertTrue(ablate_path.endswith(options.ABL_405_FILE))
+        self.assertFalse(Path(ablate_path).is_relative_to(self.repo))   # the tool refuses the repo
         serve = (self.repo / ".crucible/serve.sh").read_text()
-        self.assertIn("CRUCIBLE_ABLATE_MODE=request", serve)
+        self.assertNotIn("CRUCIBLE_ABLATE", serve)
+        self.assertIn(f"--ablate {ablate_path}", serve)
         # how a client selects the mode
         self.assertIn("<model>-ablit", out)
         self.assertNotIn("crucible-abliterated", out)
@@ -271,7 +275,9 @@ class AbliteratedTest(Base):
         code, host, out = self.run_setup(["--yes", "--abliterated", "yes", "--pack", "3.05"])
         self.assertEqual(code, 0, out)
         self.assertEqual((len(host.http.downloads), host.runner.abl_calls), (2, []))
-        self.assertTrue(host.runner.spawned[0]["env"]["CRUCIBLE_ABLATE"].endswith(options.ABL_FILE))
+        argv = host.runner.spawned[0]["argv"]
+        self.assertNotIn("CRUCIBLE_ABLATE", host.runner.spawned[0]["env"])
+        self.assertTrue(argv[argv.index("--ablate") + 1].endswith(options.ABL_FILE))
 
     def test_a_download_with_another_sha256_is_refused_and_removed(self):
         code, host, out = self.run_setup(["--yes", "--abliterated", "yes"], http=AblHttp(source=b"x" * len(SIDE_305)))
@@ -299,7 +305,8 @@ class AbliteratedTest(Base):
         code, host, out = self.run_setup(["--yes"])
         self.assertEqual(code, 0, out)
         self.assertEqual((host.http.downloads, host.runner.abl_calls), ([], []))
-        self.assertEqual(host.runner.spawned[0]["env"]["CRUCIBLE_ABLATE_MODE"], "request")
+        self.assertIn("--ablate", host.runner.spawned[0]["argv"])
+        self.assertNotIn("CRUCIBLE_ABLATE_MODE", host.runner.spawned[0]["env"])
 
     def test_a_link_at_a_file_of_the_step_is_replaced(self):
         root = self.t / "home/.local/share/crucible/ablation"

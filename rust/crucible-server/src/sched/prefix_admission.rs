@@ -83,7 +83,9 @@ impl Batch {
         if arch == "nemochonk" {
             // Only the explicit system/tools boundary is available while the producer is busy.
             // A short settings header costs less than a pass. Do not serialize unrelated prompts on it.
-            let cut = prefix.filter(|&n| n >= 256 && n as usize <= ids.len()).unwrap_or(0);
+            let shared = int_of(job.payload.fields.get("shared_prefix_tokens")).filter(|n| *n > 0);
+            let floor = 256.max(self.prefix_min_cut as i64);
+            let cut = shared.filter(|&n| n >= floor && n as usize <= ids.len()).unwrap_or(0);
             return (cut as usize, None);
         }
         let paged_qwen4 = grid >= 64 && matches!(arch.as_str(), "qwen4_moe" | "qwen4_exp" | "qwen4_dense");
@@ -106,7 +108,11 @@ impl Batch {
         let marked = int_of(job.payload.fields.get("shared_prefix_tokens"))
             .filter(|&n| n > 0)
             .map_or(0, |n| stable.min(n as usize) / grid * grid);
-        let cut = self.waiting.iter().map(|other| common_rows(job, other, stable, grid)).max().unwrap_or(0);
+        // Siblings that cannot fork read this prefix after the leader's prompt. A fork copies the slot, and a cut would
+        // only change the prefill chunks of the leader.
+        let siblings = self.siblings.iter().filter(|s| !s.leader().is_some_and(|leader| self.forks(&leader)));
+        let peers = self.waiting.iter().chain(siblings);
+        let cut = peers.map(|other| common_rows(job, other, stable, grid)).max().unwrap_or(0);
         if cut > marked {
             if cut >= self.prefix_min_cut {
                 (cut, Some(cut))

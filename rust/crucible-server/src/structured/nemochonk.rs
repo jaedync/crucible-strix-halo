@@ -126,6 +126,15 @@ pub fn forbid_tool_tokens() -> Result<Value, ApiError> {
     Ok(Value::Dict(dict! {"kind" => "structural_tag", "spec" => spec}))
 }
 
+/// True when `constraint` matches [`forbid_tool_tokens`] (a token-exclusion mask that still permits free text
+/// and user `stop` strings).
+pub(crate) fn is_tool_token_mask(constraint: &Value) -> bool {
+    static MASK: std::sync::OnceLock<Option<Value>> = std::sync::OnceLock::new();
+    MASK.get_or_init(|| forbid_tool_tokens().ok())
+        .as_ref()
+        .is_some_and(|mask| crucible_chat::value::py_eq(constraint, mask))
+}
+
 /// Built NemoChonk tool-call grammar: either a complete call block (for `required`, named, or `auto`
 /// without `response_format`) or a `calls_sequence` that `structured::constraint` pairs with
 /// `answer_format` under `or` when `response_format` is also set.

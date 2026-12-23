@@ -550,7 +550,38 @@ static void CheckWideGeometryBypassCache() {
   fs::remove(path);
 }
 
+// DSV41-03: without a token map, the old state hashed `id % compressed_vocab` and read wrong Engram rows with no error.
+static void TestEngramHashNeedsTokenMap() {
+  DeepseekV41Config tiny;
+  tiny.geom = kDeepseekV41Tiny;
+  tiny.engram_layer_ids = {1};
+  tiny.engram_num_embeddings = {1024};
+  EngramHashState hash;
+  hash.Init(tiny, {});  // a session creates its slots before the server sends the map
+  bool threw = false;
+  try {
+    (void)hash.ComputeHashes({5, 11, 23}, 0);
+  } catch (const std::runtime_error& e) {
+    threw = std::string(e.what()).find("no compressed token map") != std::string::npos;
+  }
+  CHECK(threw);
+  std::vector<int> map(size_t(tiny.geom.vocab_size));
+  for (size_t i = 0; i < map.size(); ++i) map[i] = int(i * 5 + 3) % tiny.geom.engram_compressed_vocab_size;
+  hash.Init(tiny, map);
+  const auto mapped = hash.ComputeHashes({5, 11, 23}, 0);
+  CHECK(!mapped.empty());
+
+  EngramHashState no_layers;
+  auto plain = tiny;
+  plain.engram_layer_ids.clear();
+  plain.engram_num_embeddings.clear();
+  no_layers.Init(plain, {});
+  CHECK(no_layers.ComputeHashes({5, 11, 23}, 0).empty());
+}
+
 int main() {
+  TestEngramHashNeedsTokenMap();
+  EngramIdentityMapForTest() = true;  // the synthetic cases below have no tokenizer.json
   // Values from the routed projections where a second rounding changes the result.
   CHECK(test_util::Gfx11NormToHalf(0x1.1b48ep-5f) == 0x1.90cp-9f);
   CHECK(test_util::Gfx11NormToHalf(-0x1.1fe18p-6f) == -0x1.974p-10f);

@@ -27,6 +27,7 @@
 #include "gpu_weights.h"
 #include "kv_paging.h"
 #include "kv_pool_layout.h"
+#include "pinned_host_buf.h"
 
 namespace crucible::deepseekv41 {
 
@@ -46,70 +47,6 @@ constexpr HeadScreenHint Dsv41ScreenHint(bool exact, double temperature, int top
 constexpr int Dsv41DraftBlocks(int eligible_blocks, int proposals) {
   return eligible_blocks && proposals <= 3 ? kHeadScreenTopBSampled : 0;
 }
-
-// RAII pinned host staging buffer with HIP_OK_CLEANUP teardown (falls back to pageable vector if hipHostMalloc fails).
-struct Dsv41PinnedHostBuf {
-  uint8_t* ptr = nullptr;
-  size_t bytes = 0;
-  bool pinned = false;
-  std::vector<uint8_t> fallback;
-
-  Dsv41PinnedHostBuf() = default;
-  explicit Dsv41PinnedHostBuf(size_t n) { Resize(n); }
-  ~Dsv41PinnedHostBuf() { Release(); }
-
-  Dsv41PinnedHostBuf(const Dsv41PinnedHostBuf&) = delete;
-  Dsv41PinnedHostBuf& operator=(const Dsv41PinnedHostBuf&) = delete;
-  Dsv41PinnedHostBuf(Dsv41PinnedHostBuf&& o) noexcept
-      : ptr(o.ptr), bytes(o.bytes), pinned(o.pinned), fallback(std::move(o.fallback)) {
-    o.ptr = nullptr;
-    o.bytes = 0;
-    o.pinned = false;
-    if (!pinned && !fallback.empty()) ptr = fallback.data();
-  }
-  Dsv41PinnedHostBuf& operator=(Dsv41PinnedHostBuf&& o) noexcept {
-    if (this != &o) {
-      Release();
-      ptr = o.ptr;
-      bytes = o.bytes;
-      pinned = o.pinned;
-      fallback = std::move(o.fallback);
-      o.ptr = nullptr;
-      o.bytes = 0;
-      o.pinned = false;
-      if (!pinned && !fallback.empty()) ptr = fallback.data();
-    }
-    return *this;
-  }
-
-  void Release() noexcept {
-    if (pinned && ptr) {
-      HIP_OK_CLEANUP(hipHostFree(ptr));
-    }
-    ptr = nullptr;
-    bytes = 0;
-    pinned = false;
-    fallback.clear();
-  }
-
-  void Resize(size_t n) {
-    if (n <= bytes && ptr != nullptr) return;
-    Release();
-    if (n == 0) return;
-    void* p = nullptr;
-    const hipError_t err = hipHostMalloc(&p, n, hipHostMallocDefault);
-    if (err == hipSuccess && p != nullptr) {
-      ptr = static_cast<uint8_t*>(p);
-      bytes = n;
-      pinned = true;
-    } else {
-      fallback.resize(n);
-      ptr = fallback.data();
-      bytes = n;
-      pinned = false;
-    }
-  }
-};
 
 using EngramPrefetchWorker = EngramPrefetchPool<Dsv41PinnedHostBuf>;
 

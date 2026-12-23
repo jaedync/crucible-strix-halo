@@ -112,9 +112,9 @@ class UpdateUnifiedAssetsTest(unittest.TestCase):
         self.assertEqual(rc, 0, self.out)
         self.assertEqual(len(w.machine.make_calls), 1)
         argv, _ = w.machine.make_calls[0]
-        self.assertIn("engine", argv)
+        self.assertIn("build/lib/libcrucible_flashnext.so", argv)
         self.assertIn("crucible", argv)
-        self.assertTrue((w.dir / "build/engine/crucible").is_file())
+        self.assertTrue((w.dir / "build/lib/libcrucible_flashnext.so").is_file())
         self.assertTrue((w.dir / "build/crucible").is_file())
 
 
@@ -180,6 +180,149 @@ class PluginBuildTest(unittest.TestCase):
             )
             self.assertEqual(r_rocm.returncode, 0, r_rocm.stdout + r_rocm.stderr)
             self.assertIn("rocm-dir:", r_rocm.stdout)
+
+    def test_build_release_plugins_supports_cache_dir_and_families_and_rejects_bad_values(self):
+        import subprocess
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            target = Path(td) / "out"
+            cache_dir = Path(td) / "plugin-cache"
+            env = {"PATH": "/usr/bin:/bin", "CONTAINER_RUNTIME": "podman"}
+
+            r_ok = subprocess.run(
+                ["bash", str(ROOT / "tools/build_release_plugins.sh"), "--out", str(target),
+                 "--cache-dir", str(cache_dir), "--families", "nemochonk,glm5next", "--dry-run"],
+                capture_output=True, text=True, check=False, env=env,
+            )
+            self.assertEqual(r_ok.returncode, 0, r_ok.stdout + r_ok.stderr)
+            self.assertIn("cache-dir:", r_ok.stdout)
+            self.assertIn("libcrucible_nemochonk.so", r_ok.stdout)
+            self.assertIn("libcrucible_glm5next.so", r_ok.stdout)
+            self.assertNotIn("libcrucible_qwen4.so", r_ok.stdout)
+            self.assertFalse(cache_dir.exists())
+
+            r_bad_fam = subprocess.run(
+                ["bash", str(ROOT / "tools/build_release_plugins.sh"), "--out", str(target),
+                 "--families", "nemochonk,bogus", "--dry-run"],
+                capture_output=True, text=True, check=False, env=env,
+            )
+            self.assertEqual(r_bad_fam.returncode, 2, r_bad_fam.stdout + r_bad_fam.stderr)
+            self.assertIn("bogus", r_bad_fam.stderr)
+
+            r_empty_fam = subprocess.run(
+                ["bash", str(ROOT / "tools/build_release_plugins.sh"), "--out", str(target),
+                 "--families", "", "--dry-run"],
+                capture_output=True, text=True, check=False, env=env,
+            )
+            self.assertEqual(r_empty_fam.returncode, 2, r_empty_fam.stdout + r_empty_fam.stderr)
+            self.assertIn("at least one family", r_empty_fam.stderr)
+
+            r_bad_cache = subprocess.run(
+                ["bash", str(ROOT / "tools/build_release_plugins.sh"), "--out", str(target),
+                 "--cache-dir", "/tmp/sub/..", "--dry-run"],
+                capture_output=True, text=True, check=False, env=env,
+            )
+            self.assertEqual(r_bad_cache.returncode, 2, r_bad_cache.stdout + r_bad_cache.stderr)
+            self.assertIn("unsafe --cache-dir", r_bad_cache.stderr)
+
+            real_dir = Path(td) / "real-dir"
+            real_dir.mkdir()
+            sym_live = Path(td) / "sym-live"
+            sym_live.symlink_to(real_dir)
+            sym_dangling = Path(td) / "sym-dangling"
+            sym_dangling.symlink_to(Path(td) / "does-not-exist")
+            for flag, bad_path in (
+                ("--out", f"{sym_live}/"),
+                ("--out", str(sym_dangling)),
+                ("--cache-dir", f"{sym_live}/"),
+                ("--cache-dir", str(sym_dangling)),
+            ):
+                with self.subTest(flag=flag, bad_path=bad_path):
+                    args = ["bash", str(ROOT / "tools/build_release_plugins.sh")]
+                    if flag == "--out":
+                        args += ["--out", bad_path, "--dry-run"]
+                    else:
+                        args += ["--out", str(target), "--cache-dir", bad_path, "--dry-run"]
+                    r_sym = subprocess.run(args, capture_output=True, text=True, check=False, env=env)
+                    self.assertEqual(r_sym.returncode, 2, r_sym.stdout + r_sym.stderr)
+                    self.assertIn("refusing symlink", r_sym.stderr)
+
+            script = (ROOT / "tools/build_release_plugins.sh").read_text()
+            self.assertIn("mktemp", script)
+            self.assertNotIn(".tmp.$$", script)
+            self.assertIn('chown -R "${HOST_UID}:${HOST_GID}" "${CCACHE_DIR}"', script)
+
+    def test_unified_cmake_qwen4_plugin_matches_standalone_commands_and_dedups_host_builds(self):
+        import re
+        import shutil
+        import subprocess
+        import tempfile
+        cmake = shutil.which("cmake")
+        ninja = shutil.which("ninja")
+        if not cmake or not ninja:
+            self.skipTest("cmake or ninja not installed")
+
+        def normalize_qwen4_cmd(cmd, bdir):
+            text = cmd.replace(str(bdir), "<BDIR>")
+            text = text.replace("hip_objs_qwen4/", "hip_objs/")
+            text = text.replace("hip_objs_qwen4", "hip_objs")
+            text = text.replace("libcrucible_engine_qwen4.a", "libcrucible_engine.a")
+            text = text.replace("crucible_plugin_v1_qwen4_obj.dir", "crucible_plugin_v1_obj.dir")
+            text = re.sub(r"CMakeFiles/d/[0-9a-f]+\.d", "CMakeFiles/d/<HASH>.d", text)
+            return text
+
+        with tempfile.TemporaryDirectory() as td:
+            b_standalone = Path(td) / "standalone-qwen4"
+            b_unified = Path(td) / "unified-all"
+            for bdir, qflag in ((b_standalone, "ON"), (b_unified, "OFF")):
+                cfg = subprocess.run(
+                    [cmake, "-S", str(ROOT), "-B", str(bdir), "-G", "Ninja",
+                     "-DGPU_ARCH=gfx1151", f"-DQWEN4_MODEL_TARGET={qflag}", "-DCRUCIBLE_EMBED_RPATH=OFF"],
+                    capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(cfg.returncode, 0, cfg.stdout + cfg.stderr)
+
+            r_stand = subprocess.run(
+                [ninja, "-C", str(b_standalone), "-t", "commands", "crucible_plugin"],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(r_stand.returncode, 0, r_stand.stderr)
+            r_uni_q = subprocess.run(
+                [ninja, "-C", str(b_unified), "-t", "commands", "crucible_plugin_qwen4"],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(r_uni_q.returncode, 0, r_uni_q.stderr)
+
+            stand_hip = sorted(
+                normalize_qwen4_cmd(line, b_standalone)
+                for line in r_stand.stdout.splitlines() if "hipcc" in line
+            )
+            uni_q_hip = sorted(
+                normalize_qwen4_cmd(line, b_unified)
+                for line in r_uni_q.stdout.splitlines() if "hipcc" in line
+            )
+            self.assertEqual(len(stand_hip), 41)  # 40 HIP TUs + 1 shared-object link
+            self.assertEqual(uni_q_hip, stand_hip)
+
+            all_targets = [
+                "crucible_plugin",
+                "crucible_plugin_qwen4",
+                "crucible_plugin_glm5next",
+                "crucible_plugin_inkling2",
+                "crucible_plugin_deepseekv41",
+                "crucible_plugin_nemochonk",
+                "crucible_plugin_muse_glimmer",
+            ]
+            r_all = subprocess.run(
+                [ninja, "-C", str(b_unified), "-t", "commands", *all_targets],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(r_all.returncode, 0, r_all.stderr)
+            all_cmds = r_all.stdout.splitlines()
+            xgr_cmds = [c for c in all_cmds if any(k in c for k in ("xgrammar", "constraint_xgr", "constraint_helper"))]
+            # Single unified Ninja build builds xgrammar/constraint once (37 cmds) instead of 4x (148 cmds).
+            self.assertLessEqual(len(xgr_cmds), 40, f"unexpected duplicate xgrammar commands: {len(xgr_cmds)}")
+            self.assertLessEqual(len(all_cmds), 160, f"unexpected total command count: {len(all_cmds)}")
 
 
 if __name__ == "__main__":

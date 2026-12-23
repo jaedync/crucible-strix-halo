@@ -145,6 +145,11 @@ class FakeRunner:
                 srv = Path(cwd) / "build" / "crucible"
                 srv.write_text("#!/bin/sh\n")
                 srv.chmod(0o755)
+            for arg in argv:
+                if arg.startswith("build/lib/libcrucible_") and arg.endswith(".so"):
+                    so = Path(cwd) / arg
+                    so.parent.mkdir(parents=True, exist_ok=True)
+                    so.write_text("x")
             return hostmod.Result(0, "")
         return hostmod.Result(0, "")
 
@@ -263,7 +268,7 @@ def state_disk(host, disk="pci0000:00/0000:01:00.0/nvme/nvme0/nvme0n1", partitio
 
 def make_machine(tmp, *, gtt=GTT_OK, gtt_used=2_000_000, vram_used=600_000_000, version="10.2.0", rocm=True,
                  hipcc=True, mem_total_kb=130_000_000, cmdline="root=/dev/nvme0n1p2 rw", py=(3, 14, 0),
-                 free=2_000_000_000_000, busy_ports=(), deny=(), tools=("make", "g++", "git", "sudo"),
+                 free=2_000_000_000_000, busy_ports=(), deny=(), tools=("make", "cmake", "g++", "git", "sudo"),
                  groups=("video", "render"), platform="linux", libs=(), kfd_gfx=None, rocminfo=True, env=None,
                  cgroup=SHELL_CGROUP):
     """Build a healthy fake machine under tmp/machine. Arguments break one thing at a time.

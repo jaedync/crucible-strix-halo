@@ -286,12 +286,22 @@ enum PdRetry {
     Staging(Option<Box<Payload>>),
 }
 
+enum PausedAdmit {
+    Admitted,
+    Busy,
+    None,
+}
+
 /// The worker state of server/batch_backend.py BatchedEngineBackend.
 pub struct Batch {
     pub shared: Arc<Shared>,
     pub link: Arc<dyn EngineLink>,
     pub active: IndexMap<u64, LiveRequest>,
     pub waiting: VecDeque<Arc<SchedJob>>,
+    /// Choices 1.. of n > 1 requests whose leader has no first token yet (fork.rs).
+    pub(super) siblings: VecDeque<Arc<SchedJob>>,
+    /// The requests that the worker took from the queue.
+    pub(super) arrivals: u64,
     pub paused: VecDeque<PausedJob>,
     pub completion_epoch: u64,
     /// Temporary holder while resuming a paused job across `open_resumed` -> `run_command`.
@@ -383,6 +393,8 @@ impl Batch {
             link,
             active: IndexMap::new(),
             waiting: VecDeque::new(),
+            siblings: VecDeque::new(),
+            arrivals: 0,
             paused: VecDeque::new(),
             completion_epoch: 0,
             resuming_job: None,
@@ -1461,7 +1473,16 @@ impl Batch {
         let _in_flight_guard = self.note_in_flight(op, in_flight_now, |id| selected.contains(&id) || decoders.contains(&id));
         if let Some(prompt) = open {
             let id = request_id.expect("open has a request ID");
-            self.link.send_owned(format!(r#"{{"op":"open","request_id":{id},"request":{}}}"#, prompt.line()))?;
+            let mut line = format!(r#"{{"op":"open","request_id":{id}"#);
+            for key in ["fork_from", "fork_children"] {
+                if let Some(value) = payload.get(key).and_then(|v| as_id(Some(v))) {
+                    line.push_str(&format!(r#","{key}":{value}"#));
+                }
+            }
+            line.push_str(r#","request":"#);
+            line.push_str(prompt.line());
+            line.push('}');
+            self.link.send_owned(line)?;
         } else {
             self.send(&payload)?;
         }
@@ -1696,7 +1717,7 @@ impl Batch {
                     pj.paused_epoch = self.completion_epoch;
                     self.insert_paused(pj);
                 } else {
-                    self.waiting.push_front(entry.job);
+                    self.requeue(entry.job);
                 }
                 self.kv_pool_blocked = true;
                 self.sync_count();
@@ -1831,7 +1852,7 @@ impl Batch {
     pub fn admit(&mut self) -> SchedResult<bool> {
         while self.waiting.len() < WAITING_LIMIT || (!self.kept.is_empty() && self.successors().is_empty()) {
             match self.shared.jobs.get_nowait() {
-                Some(job) => self.waiting.push_back(job),
+                Some(job) => self.accept(job),
                 None => break,
             }
         }
@@ -1843,12 +1864,10 @@ impl Batch {
             return Ok(true);
         }
         // Resume LIFO-paused sessions ahead of brand-new waiting sessions as soon as pages free up.
-        if self.admit_paused()? {
-            return Ok(true);
-        }
-        if self.next_paused().is_some() {
-            // Strict FIFO anti-starvation: keep brand-new waiting jobs behind paused sessions until they resume.
-            return Ok(false);
+        match self.admit_paused()? {
+            PausedAdmit::Admitted => return Ok(true),
+            PausedAdmit::Busy => return Ok(false),
+            PausedAdmit::None => {}
         }
         if self.state_disk {
             self.stage_ahead()?;
@@ -1872,7 +1891,18 @@ impl Batch {
             if job.is_cancelled() {
                 slot_context = None;
             } else if self.pd_retries.contains_key(&job.key()) {
+                if self.compile_waits.get(&job.key()).is_some_and(|w| self.mono() < w.1) {
+                    continue;
+                }
+                let need_banks = job.loop_banks_needed();
+                if need_banks > 0 && (looped_blocked || need_banks > self.free_loop_banks()) {
+                    looped_blocked = true;
+                    continue;
+                }
                 let Some(slot) = self.slot_for(job) else { continue };
+                if self.paused_blocks_slot(slot) {
+                    continue;
+                }
                 let retry = self.pd_retries.remove(&job.key()).expect("retry is owned by the worker");
                 prepared = match retry {
                     PdRetry::Preparing(rx) => match rx.try_recv() {
@@ -1889,7 +1919,7 @@ impl Batch {
                 // A failed attachment must not start a local read or prefill.
                 if job.is_cancelled() || self.shared.closed.is_set() {
                     self.take_waiting(job);
-                    self.shared.add_pending(-job.ids_len());
+                    self.shared.add_pending(-job.reserved_tokens());
                     self.forget_job(job);
                     return Ok(true);
                 }
@@ -1912,8 +1942,8 @@ impl Batch {
                     continue;
                 }
                 match self.slot_for(job) {
-                    Some(slot) => slot_context = Some(slot),
-                    None => continue,
+                    Some(slot) if !self.paused_blocks_slot(slot) => slot_context = Some(slot),
+                    _ => continue,
                 }
             } else {
                 let need_banks = job.loop_banks_needed();
@@ -1922,8 +1952,8 @@ impl Batch {
                     continue;
                 }
                 match self.slot_for(job) {
-                    Some(slot) => slot_context = Some(slot),
-                    None => continue,
+                    Some(slot) if !self.paused_blocks_slot(slot) => slot_context = Some(slot),
+                    _ => continue,
                 }
                 // Size/heat-aware slot protection: if admitting this cold/helper job would evict a hot large
                 // resident slot (>= 100K tokens, heat > 0) AND a queued returning turn of that hot session is
@@ -1971,7 +2001,7 @@ impl Batch {
             }
             self.take_waiting(job);
             let Some(slot) = slot_context else {
-                self.shared.add_pending(-job.ids_len());
+                self.shared.add_pending(-job.reserved_tokens());
                 self.forget_job(job);
                 return Ok(true);
             };
@@ -2001,7 +2031,7 @@ impl Batch {
         }
         self.waiting.retain(|j| !j.is_cancelled() || !cancelled.iter().any(|c| Arc::ptr_eq(c, j)));
         self.kv_pool_blocked = false;
-        self.shared.add_pending(-cancelled.iter().map(|j| j.ids_len()).sum::<i64>());
+        self.shared.add_pending(-cancelled.iter().map(|j| j.reserved_tokens()).sum::<i64>());
         for job in &cancelled {
             self.forget_job(job);
         }
@@ -2018,9 +2048,16 @@ impl Batch {
             && self.mono() - pj.paused_at < self.output_timeout
     }
 
-    /// The oldest paused job that can resume. A job that waits at its cap needs no pages, so it stops nobody.
-    fn next_paused(&self) -> Option<usize> {
-        self.paused.iter().position(|pj| !self.waits_at_cap(pj))
+    /// True if any resumable paused job can use `slot` (anti-starvation without blocking smaller slots or
+    /// unrelated jobs behind a paused job waiting at its cap or in grammar compilation backoff).
+    pub(super) fn paused_blocks_slot(&self, slot: i64) -> bool {
+        let now = self.mono();
+        self.paused.iter().any(|pj| {
+            !pj.job.is_cancelled()
+                && !self.waits_at_cap(pj)
+                && !self.compile_waits.get(&pj.job.key()).is_some_and(|w| now < w.1)
+                && pj.original_prompt_len + pj.original_max_tokens - 1 <= slot
+        })
     }
 
     /// Ascending by original_request_id: the strict arrival order of the resumes (M4).
@@ -2030,29 +2067,44 @@ impl Batch {
         self.paused.insert(pos, pj);
     }
 
-    /// Re-admit the oldest LIFO-paused session as soon as an older session completes or the pool clears.
-    fn admit_paused(&mut self) -> SchedResult<bool> {
-        let Some(index) = self.next_paused() else {
-            return Ok(false);
-        };
-        let front = &self.paused[index];
-        if front.job.is_cancelled() {
-            let pj = self.paused.remove(index).expect("checked index");
-            self.forget_job(&pj.job);
-            self.kv_pool_blocked = false;
-            return Ok(true);
+    /// Re-admit the oldest eligible LIFO-paused session as soon as an older session completes or a fitting slot opens.
+    /// Scans in arrival order so a paused head waiting on `compile_waits` or a larger slot class never deadlocks a
+    /// smaller free slot, while preserving strict FIFO among paused jobs competing for the same slot class.
+    fn admit_paused(&mut self) -> SchedResult<PausedAdmit> {
+        let now = self.mono();
+        let mut blocked_min_need: Option<i64> = None;
+        let mut chosen: Option<(usize, i64)> = None;
+        for (idx, pj) in self.paused.iter().enumerate() {
+            if pj.job.is_cancelled() {
+                let pj = self.paused.remove(idx).expect("checked index");
+                self.forget_job(&pj.job);
+                self.kv_pool_blocked = false;
+                return Ok(PausedAdmit::Admitted);
+            }
+            if self.waits_at_cap(pj) {
+                continue;
+            }
+            // Respect grammar compilation backoff if a resumed constrained job hit compile_pending (M1).
+            if self.compile_waits.get(&pj.job.key()).is_some_and(|w| now < w.1) {
+                continue;
+            }
+            let need = pj.original_prompt_len + pj.original_max_tokens - 1;
+            let Some(slot_context) = self.slot_for_need(need) else {
+                continue;
+            };
+            // Prevent thrash re-admission until at least one active session finishes/cancels or zero remain.
+            if !self.active.is_empty() && self.completion_epoch <= pj.paused_epoch {
+                blocked_min_need = Some(blocked_min_need.map_or(need, |m| m.min(need)));
+                continue;
+            }
+            if blocked_min_need.is_some_and(|min_need| slot_context >= min_need) {
+                continue;
+            }
+            chosen = Some((idx, slot_context));
+            break;
         }
-        // Prevent thrash re-admission until at least one active session finishes/cancels or zero remain.
-        if !self.active.is_empty() && self.completion_epoch <= front.paused_epoch {
-            return Ok(false);
-        }
-        // Respect grammar compilation backoff if a resumed constrained job hit compile_pending (M1).
-        if self.compile_waits.get(&front.job.key()).is_some_and(|w| self.mono() < w.1) {
-            return Ok(false);
-        }
-        let need = front.original_prompt_len + front.original_max_tokens - 1;
-        let Some(slot_context) = self.slot_for_need(need) else {
-            return Ok(false);
+        let Some((index, slot_context)) = chosen else {
+            return Ok(PausedAdmit::None);
         };
         let pj = self.paused.remove(index).expect("checked index");
         let already = pj.generated_tokens.len() as i64;
@@ -2084,7 +2136,7 @@ impl Batch {
             let stamped = self.shared.stamp(&pj.job, Value::Dict(done));
             self.deliver(&pj.job, stamped)?;
             self.forget_job(&pj.job);
-            return Ok(true);
+            return Ok(PausedAdmit::Admitted);
         }
         let config = self.shared.config();
         let resumed_payload = pj
@@ -2102,7 +2154,7 @@ impl Batch {
         self.open_resumed(pj, slot_context, resumed_payload)
     }
 
-    fn open_resumed(&mut self, pj: PausedJob, slot_context: i64, resumed_payload: Payload) -> SchedResult<bool> {
+    fn open_resumed(&mut self, pj: PausedJob, slot_context: i64, resumed_payload: Payload) -> SchedResult<PausedAdmit> {
         if self.next_id >= 1u128 << 64 {
             return protocol("The request ID limit was reached. Restart the worker.");
         }
@@ -2139,13 +2191,13 @@ impl Batch {
         // clears the capacity block without another completion to advance the epoch.
         if self.active.contains_key(&id) {
             self.kv_pool_blocked = false;
-            return Ok(true);
+            return Ok(PausedAdmit::Admitted);
         }
-        Ok(!self.kv_pool_blocked)
+        Ok(if self.kv_pool_blocked { PausedAdmit::Busy } else { PausedAdmit::Admitted })
     }
 
     /// server/batch_backend.py: _compile_pending. The engine refused the open because the grammar still compiles:
-    /// the turn holds no slot meanwhile, goes back to the head of the line and opens again after
+    /// the turn holds no slot meanwhile, goes back to its place in the line and opens again after
     /// COMPILE_POLL_SECONDS. Other turns may take the free slot. After COMPILE_WAIT_SECONDS it ends with
     /// COMPILE_TIMEOUT.
     fn compile_pending(&mut self, entry: LiveRequest, resumed: Option<PausedJob>) -> SchedResult<()> {
@@ -2163,7 +2215,7 @@ impl Batch {
             // M1: Preserve paused resume state (already_emitted + generated_tokens) instead of downgrading to waiting.
             self.insert_paused(pj);
         } else {
-            self.waiting.push_front(job);
+            self.requeue(job);
         }
         Ok(())
     }
@@ -2467,19 +2519,26 @@ impl Batch {
     /// server/batch_backend.py: _open
     fn open_waiting(&mut self, job: &Arc<SchedJob>, slot_context: i64, prepared: Option<Payload>) -> SchedResult<bool> {
         // A submitter can run while open waits on the engine. Keep the reservation until we know
-        // whether compile_pending put this job back at the front. Never hold the lock over I/O.
-        let result = self.open_with(job, slot_context, prepared);
-        if !self.waiting.front().is_some_and(|head| Arc::ptr_eq(head, job)) {
-            self.shared.add_pending(-job.ids_len());
+        // whether the engine put this job back in the queue. Never hold the lock over I/O.
+        let result = self.open_with(job, slot_context, prepared, None);
+        if !self.waiting.iter().any(|waiting| Arc::ptr_eq(waiting, job)) {
+            self.shared.add_pending(-job.reserved_tokens());
         }
         result
     }
 
     pub fn open(&mut self, job: &Arc<SchedJob>, slot_context: i64) -> SchedResult<bool> {
-        self.open_with(job, slot_context, None)
+        self.open_with(job, slot_context, None, None)
     }
 
-    fn open_with(&mut self, job: &Arc<SchedJob>, slot_context: i64, prepared: Option<Payload>) -> SchedResult<bool> {
+    /// fork_from: the lease that this job copies (fork.rs).
+    pub(super) fn open_with(
+        &mut self,
+        job: &Arc<SchedJob>,
+        slot_context: i64,
+        prepared: Option<Payload>,
+        fork_from: Option<u64>,
+    ) -> SchedResult<bool> {
         if let Some(stub) = self.open_stub.as_mut() {
             return Ok(stub(job, slot_context));
         }
@@ -2494,7 +2553,8 @@ impl Batch {
         })?;
         self.free_contexts.remove(index);
         self.prefix_waits.remove(&job.key());
-        let (cut, upgraded_shared) = self.plan_prefix(job);
+        // A copied slot has the whole prompt, so no peer waits for a part of it.
+        let (cut, upgraded_shared) = if fork_from.is_some() { (0, None) } else { self.plan_prefix(job) };
         let mut entry = LiveRequest::new(job.clone());
         entry.prefix_cut = cut;
         entry.admitted_at = self.mono();
@@ -2516,17 +2576,35 @@ impl Batch {
         });
         self.sync_count();
         let mut payload = crate::dict! {"op" => "open", "request_id" => id_value(id)};
-        let upgraded = prepared.or_else(|| upgraded_shared.map(|n| job.payload.with_shared_prefix(n)));
-        let request = upgraded.as_ref().unwrap_or(&job.payload);
+        if let Some(leader) = fork_from {
+            payload.insert("fork_from".into(), id_value(leader));
+        }
+        let children = self.fork_children(job);
+        if children != 0 {
+            payload.insert("fork_children".into(), Value::Int(children as i64));
+        }
+        let upgraded = if prepared.is_none() {
+            upgraded_shared.map(|n| job.payload.with_shared_prefix(n))
+        } else {
+            None
+        };
+        let request = prepared.as_ref().or(upgraded.as_ref()).unwrap_or(&job.payload);
         job.set_wire_cache_control(request.fields.get("cache_control").and_then(Value::as_str));
         let prompt = request.prompt.as_ref().filter(|_| self.command_stub.is_none());
         if prompt.is_none() {
             payload.insert("request".into(), Value::Dict((**request).clone()));
         }
         self.run_command(payload, None, prompt)?;
-        if self.kv_pool_blocked && !self.active.contains_key(&id) {
-            // Requeued to waiting front due to kv_pool_busy; yield so the worker loop sleeps instead of spinning.
-            return Ok(false);
+        if !self.active.contains_key(&id) {
+            if let Some(p) = prepared {
+                if self.waiting.iter().any(|w| Arc::ptr_eq(w, job)) {
+                    self.pd_retries.insert(job.key(), PdRetry::Staging(Some(Box::new(p))));
+                }
+            }
+            if self.kv_pool_blocked {
+                // Requeued to waiting due to kv_pool_busy; yield so the worker loop sleeps instead of spinning.
+                return Ok(false);
+            }
         }
         if let (Some(router), Some(entry)) = (&self.shared.pd, self.active.get(&id)) {
             if let Some(lease) = lock(&job.pd_lease).take() {
@@ -2556,7 +2634,7 @@ impl Batch {
                     }
                     self.slot_lru.release_if_busy(id, SlotFinishReason::Cancelled, self.mono());
                     self.free_contexts.push(slot_context);
-                    self.waiting.push_front(job.clone());
+                    self.requeue(job.clone());
                     let (tx, rx) = mpsc::channel();
                     self.pd_retries.insert(job.key(), PdRetry::Preparing(rx));
                     let job = job.clone();
@@ -2654,6 +2732,8 @@ impl Batch {
             if gone || now - since > self.keep_seconds {
                 self.kept.shift_remove(&key);
                 self.free_contexts.push(slot_context);
+                self.kv_pool_blocked = false;
+                self.completion_epoch = self.completion_epoch.saturating_add(1);
                 if let (true, true, Some(follow)) = (gone, queued, follow.as_ref()) {
                     self.take_waiting(follow);
                     self.shared.add_pending(-follow.ids_len());
@@ -2678,6 +2758,8 @@ impl Batch {
                 let Some(chosen) = chosen else {
                     self.kept.shift_remove(&key);
                     self.free_contexts.push(slot_context);
+                    self.kv_pool_blocked = false;
+                    self.completion_epoch = self.completion_epoch.saturating_add(1);
                     return Ok(true);
                 };
                 self.kept.shift_remove(&key);
@@ -3197,13 +3279,15 @@ impl Batch {
         self.capacity_commands()?;
         // Bound admissions per pass so a refusal stream cannot starve active decoders or shutdown.
         for _ in 0..WAITING_LIMIT {
-            if !self.admit()? {
+            // An admission can also end a leader, and its siblings are then the next ones to open.
+            let forked = self.fork_siblings()?;
+            if !self.admit()? && !forked {
                 break;
             }
             progress = true;
             if let Some(wait) = self.cold_burst_wait() {
                 if let Some(job) = self.shared.jobs.get_timeout(wait) {
-                    self.waiting.push_back(job);
+                    self.accept(job);
                 }
             }
         }
@@ -3223,6 +3307,7 @@ impl Batch {
         self.active.clear();
         self.last_prefill_id = None;
         self.waiting.clear();
+        self.siblings.clear();
         self.paused.clear();
         self.resuming_job = None;
         self.pd_retries.clear();

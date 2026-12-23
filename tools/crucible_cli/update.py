@@ -608,7 +608,9 @@ class Update:
         """Source build install: make in the staging folder. The live tree and the running server are not touched."""
         h, say = self.host, self.say
         make = h.env.get("CRUCIBLE_MAKE") or h.which("make") or "make"
-        argv = [make, f"-j{self.s.jobs}", "engine", "crucible"]
+        use_plugin = self.s.entry is not None
+        targets = ["crucible", f"build/lib/libcrucible_{self.s.family}.so"] if use_plugin else ["crucible"]
+        argv = [make, f"-j{self.s.jobs}", *targets]
         if h.which("nice"):
             argv = ["nice", "-n", "19", *argv]
         if h.which("systemd-run") and service.manager_ok(h):
@@ -618,15 +620,12 @@ class Update:
             "The server keeps running.")
         with self.box.open_log(work / "build.log") as log:
             res = h.runner.run(argv, cwd=str(stage), env=env, log=log)
-            if res.rc != 0 and "argument facts drift" in res.out:
-                say("The build stopped with 'argument facts drift'. Building again with SPLIT=0 (slower).")
-                res = h.runner.run(argv + ["SPLIT=0"], cwd=str(stage), env=env, log=log)
-        eng_bin = stage / "build/engine/crucible"
         srv_bin = stage / "build/crucible"
+        eng_bin = stage / f"build/lib/libcrucible_{self.s.family}.so" if use_plugin else None
         if (
             res.rc != 0
-            or eng_bin.is_symlink() or not eng_bin.is_file()
             or srv_bin.is_symlink() or not srv_bin.is_file()
+            or (eng_bin is not None and (eng_bin.is_symlink() or not eng_bin.is_file()))
         ):
             raise CheckFailed("The build of the new release failed. " + res.out[-300:].strip())
 
@@ -971,7 +970,7 @@ class Update:
         serve_path = self.real / ".crucible/serve.sh"
         if not refreshed_serve and self.s.entry is not None and not serve_path.is_symlink() and serve_path.is_file() and (self.real / ".crucible/config.json").is_file():
             # Keep serve.sh aligned with plugin vs standalone layout in non-service and Kiln modes.
-            self.box.write_text(serve_path, launch.serve_script(self.s, self.s.launch_python, is_plugin_bundle=release_mode), executable=True)
+            self.box.write_text(serve_path, launch.serve_script(self.s, self.s.launch_python, is_plugin_bundle=None), executable=True)
         crash_point("refreshed")
         if mode == "service-active":
             if service.start(host, self.s, restart=True) != 0:
@@ -1177,11 +1176,9 @@ def _uninstall(host, real, home, args, ask, box):
     pack_dirs = [p for p in pack_dirs if p.exists() or p.is_symlink()]
     state = Path(s.state_dir) if s.state_dir else None
     state_ok = state is not None and (state.exists() or state.is_symlink())
-    # --remove-models removes a state folder only when setup made it (the record in the work folder names this path).
+    # --remove-models removes a state folder only when setup made it and it holds only engine files (including kv_pages_v1).
     state_owned = state_ok and settings_mod.state_owned(real, state)
-    # Setup may record a folder that did not exist yet (for example ~/.cache), and other programs fill it later. Look inside:
-    # the folder is removed only when it holds nothing but what the engine writes there.
-    state_why = settings_mod.state_dir_problem(home, real, state, look_inside=True) if state_owned else None
+    state_why = _state_remove_problem(home, real, state, check_owned=False) if state_owned else None
     if state_why:
         state_owned = False
     models = Path(s.models_dir)
@@ -1230,17 +1227,20 @@ def _uninstall(host, real, home, args, ask, box):
             say("The server did not stop. Nothing was removed. Wait a minute, then run this again.")
             return EXIT_FAILED
     removed_outside = []
+    kept = set(keep_names)
     if remove_models:
         for p in removable:
             if p == state:
                 if _drop_state(home, real, state, say):
                     removed_outside.append(p)
+                elif _within(state, real):
+                    extra, _ = _keep_names(real, [state])
+                    kept.update(extra)
                 continue
             _drop(box, p, say)
             removed_outside.append(p)
         if models.is_dir() and not models.is_symlink() and not any(models.iterdir()) and _within(models, real):
             box.rmdir(models)
-    kept = set(keep_names)
     entries = sorted(os.listdir(real), key=lambda n: (n in ("crucible", ".git"), n))
     for n in entries:
         if n in kept:
@@ -1260,19 +1260,28 @@ def _uninstall(host, real, home, args, ask, box):
     return EXIT_OK
 
 
+def _state_remove_problem(home, repo, state, check_owned=True):
+    """Reason not to remove STATE (ownership, state root contents, and kv_pages_v1 contents), or None."""
+    why = None if (not check_owned or settings_mod.state_owned(repo, state)) else "setup did not make this folder"
+    why = why or settings_mod.state_dir_problem(home, repo, state, look_inside=True)
+    paged_dir = Path(state) / state_root.PAGED_DIR
+    if not why and os.path.lexists(paged_dir):
+        why = state_root.paged_dir_problem(paged_dir)
+    return why
+
+
 def _drop_state(home, repo, state, say):
     """Remove the state folder that setup made (inside or outside the home folder): only the names that the engine writes
     there, then the empty folder. Never its parent folder. The check runs again first, so a file that came after the plan
     (or a link, or a parent that other users can now write) keeps the folder. True when the folder is gone."""
-    why = None if settings_mod.state_owned(repo, state) else "setup did not make this folder"
-    why = why or settings_mod.state_dir_problem(home, repo, state, look_inside=True)
+    why = _state_remove_problem(home, repo, state)
     if why:
         say(f"Not removed: {state} ({why}). Remove it yourself if you want.")
         return False
     try:
         box = Sandbox([state])
         for name in sorted(os.listdir(state)):
-            if name == state_root.LEDGER or state_root.IDENTITY.match(name):
+            if name in (state_root.LEDGER, state_root.PAGED_DIR) or state_root.IDENTITY.match(name):
                 box.rmtree(Path(state) / name)
         box.rmdir(state)
     except (OSError, ValueError, OutsideRoots) as exc:

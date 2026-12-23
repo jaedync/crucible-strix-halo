@@ -34,12 +34,13 @@ class LayoutTest(unittest.TestCase):
         self.assertEqual(measured.LAYOUTS["long"], (3, 524288, 2, 262144))
         self.assertEqual(measured.LAYOUTS["two-long"], (2, 524288, 0, 0))
 
-    def test_default_layout_keeps_the_measured_command(self):
+    def test_default_layout_delegates_to_server_auto_fit(self):
         s = self.build()
         self.assertEqual(s.layout, "default")
+        self.assertEqual((s.streams, s.ctx), (None, None))
         argv = self.flags(s)
-        f = flag_values(argv)
-        self.assertEqual((f["--streams"], f["--ctx"]), ("4", "262144"))
+        self.assertNotIn("--streams", argv)
+        self.assertNotIn("--ctx", argv)
         self.assertNotIn("--short-streams", argv)
         self.assertIn("--state-dir", argv)
 
@@ -68,7 +69,7 @@ class LayoutTest(unittest.TestCase):
         self.assertEqual((again.layout, again.streams, again.ctx), ("long", 3, 524288))
         self.assertIsNone(again.state_dir)
         back = self.build(layout="default")
-        self.assertEqual((back.layout, back.streams, back.ctx), ("default", 4, 262144))
+        self.assertEqual((back.layout, back.streams, back.ctx), ("default", None, None))
         self.assertIsNotNone(back.state_dir)
 
     def test_a_context_above_262144_keeps_the_cache_in_memory(self):

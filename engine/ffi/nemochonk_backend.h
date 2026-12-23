@@ -33,6 +33,7 @@
 #include <span>
 #include <sstream>
 #include <unordered_map>
+#include <utility>
 
 namespace crucible::nemochonk {
 inline constexpr int kEos = 2, kEndInst = 4, kEndToolResults = 8;
@@ -217,6 +218,7 @@ class NemoSession final : public ffi::SessionBackend {
   struct PromptRoute {
     MoeRoute thinking;
     size_t safe_prompt_tokens, routed_end;
+    bool operator==(const PromptRoute&) const = default;
     bool Routed() const { return thinking.NonNative(); }
   };
   struct PagedMatch {
@@ -265,6 +267,7 @@ class NemoSession final : public ffi::SessionBackend {
     std::shared_ptr<Constraint> grammar;
     bool dead_end = false;
     bool held = false;  // at request.pause_at: no decode until AppendTokens or ReleaseHold
+    bool appended = false;  // The prompt holds rows that decode wrote.
     std::vector<ImageInput> images;
     std::vector<StagedImage> staged_images;
     std::vector<EncodedImageSpan> encoded_images;
@@ -324,13 +327,15 @@ class NemoSession final : public ffi::SessionBackend {
         scfg.write_delay_ms = uint32_t(std::max(0, paged_opts.state_disk_write_delay_ms));
         scfg.page_payload_bytes = kNemoPagePayloadBytes;
         scfg.runtime_identity = KvPageSpillStore::ComputeRuntimeIdentity(model_.SpillIdentityKey(draft_));
-        spill_store_ = std::make_unique<KvPageSpillStore>(std::move(scfg));
-        if (pcfg.spill.thermal_gate_enabled) {
+        spill_store_ = KvPageSpillStore::Open(std::move(scfg));
+        if (spill_store_ && pcfg.spill.thermal_gate_enabled) {
           thermal_.Configure(spill_store_->PageDirectory());
           thermal_.StartSampler();
         }
-        const PoolClock init_clk = NowClock();
-        kv_pool_->RestoreDailyWrittenBytes(init_clk.day_id, spill_store_->ReadDailyLedger(init_clk.day_id));
+        if (spill_store_) {
+          const PoolClock init_clk = NowClock();
+          kv_pool_->RestoreDailyWrittenBytes(init_clk.day_id, spill_store_->ReadDailyLedger(init_clk.day_id));
+        }
       }
       paged_ = true;
     } else {
@@ -632,6 +637,7 @@ class NemoSession final : public ffi::SessionBackend {
     // The release of a live slot captures the end of the whole reply. Without live reuse, the prefill can capture its
     // end only when decode wrote the draft rows too: want_mtp and the page publication follow this flag.
     s.cache.host = s.cache.host && !s.cache.live && (r.spec || !draft_);
+    s.appended = true;
     const Event before = s.progress;
     s.progress = {};
     s.progress.request_id = id;
@@ -653,7 +659,6 @@ class NemoSession final : public ffi::SessionBackend {
     Admitted in = Admit(r);
     const auto& route = in.route;
     const auto& imgs = in.images;
-    const int cap = r.slot_context ? r.slot_context : capacity_;
     // Bound every lookup, including legacy live slots and off-grid GDP. Admission
     // still reserves private space for the entire prompt, including native rows.
     ffi::OpenRequest eff = r;
@@ -748,19 +753,7 @@ class NemoSession final : public ffi::SessionBackend {
       paused_routes_.erase(paused);
     }
     s.pool_images = std::move(img_spans);
-    s.pool_seq_opened = paged_;
-    s.admit_order = next_admit_order;
-    s.opened_at = Clock::now();
-    s.spilled_pages = 0;
-    s.progress = {};
-    s.progress.slot_context = cap;
-    s.progress.prompt_tokens = r.ids.size();
-    s.progress.has_draft = r.spec > 0 || r.lookup > 0;
-    generation_ = next_gen;
-    s.progress.slot_generation = generation_;
-    s.pool_seq_id = s.progress.slot_generation;
-    s.progress.request_id = id;
-    s.progress.kind = CRUCIBLE_EVENT_OPENED;
+    StartLease(s, id, r, next_gen, next_admit_order);
     return Guard([&]() -> Events {
       auto start = Clock::now();
       model_.Select(s.index);
@@ -809,6 +802,49 @@ class NemoSession final : public ffi::SessionBackend {
       s.progress.cached_tokens = s.cursor;
       if (s.cursor) s.progress.restore_seconds = Seconds(start);
       s.id = id;
+      return {s.progress};
+    });
+  }
+  bool SupportsFork() const override { return paged_; }
+  // The child shares the prompt pages of the donor and copies its recurrent state. The end-of-prompt hidden row is
+  // part of that state, so the prefill of the child runs no row and only reads its first token out. The child keeps
+  // its own sampler, grammar and limits. Each doubt about the state of the donor runs the ordinary open.
+  Events OpenFork(uint64_t id, const ffi::OpenRequest& r, uint64_t donor_id) override {
+    CheckHealthy();
+    const Slot* const donor = FindForkDonor(r, donor_id);
+    if (!donor) return Open(id, r);
+    Admitted in = Admit(r);
+    if (!SameForkRows(*donor, r, in)) return Open(id, r);
+    auto& s = Choose(id, r, in.images);
+    ForkedSequence child{*kv_pool_, generation_ + 1};
+    std::optional<CowCopyDesc> tail;
+    if (!ForkPages(*donor, child.seq, tail)) {
+      child.Release();
+      return Open(id, r);
+    }
+    BindRequest(s, r, std::move(in));
+    s.request.tenant = donor->request.tenant;
+    s.pool_tenant = donor->pool_tenant;
+    s.reply_tenant = donor->reply_tenant;
+    s.routes = donor->routes;
+    s.replay.reset();
+    s.pool_images = donor->pool_images;
+    s.cache = donor->cache;
+    admit_seq_ += 1;
+    StartLease(s, id, r, child.seq, admit_seq_);
+    return Guard([&]() -> Events {
+      const auto start = Clock::now();
+      model_.Select(s.index);
+      model_.SetAblate(s.request.ablate);
+      model_.SetRace(RaceFor(s));
+      if (tail) model_.CopyPageRows(tail->dst_page_id, 0, tail->src_page_id, 0, int(tail->partial_len), draft_);
+      model_.BindSlotPages(s.index, PageSpan(s.pool_seq_id));
+      CopyRecurrentState(s.index, donor->index);
+      s.cursor = int(r.ids.size());
+      s.progress.cached_tokens = s.cursor;
+      s.progress.restore_seconds = Seconds(start);
+      s.id = id;
+      child.armed = false;
       return {s.progress};
     });
   }
@@ -1018,6 +1054,73 @@ class NemoSession final : public ffi::SessionBackend {
       s.lookup.emplace(r.lookup_min,r.ids.size()+size_t(r.max_tokens),LookupIndex::Mode::PrimaryOnly);
       s.lookup->Append(r.ids);
     }
+  }
+  // The page sequence and the progress of a request that BindRequest put in the slot.
+  void StartLease(Slot& s, uint64_t id, const ffi::OpenRequest& r, uint64_t generation, uint64_t admit_order) {
+    s.appended = false;
+    s.pool_seq_opened = paged_;
+    s.admit_order = admit_order;
+    s.opened_at = Clock::now();
+    s.spilled_pages = 0;
+    s.progress = {};
+    s.progress.slot_context = r.slot_context ? r.slot_context : capacity_;
+    s.progress.prompt_tokens = r.ids.size();
+    s.progress.has_draft = r.spec > 0 || r.lookup > 0;
+    generation_ = generation;
+    s.progress.slot_generation = generation;
+    s.pool_seq_id = generation;
+    s.progress.request_id = id;
+    s.progress.kind = CRUCIBLE_EVENT_OPENED;
+  }
+  // Releases the pages of a child that did not open.
+  struct ForkedSequence {
+    KvPagePool& pool;
+    uint64_t seq;
+    bool armed = true;
+    // An ordinary open that follows uses the same sequence ID, so a second release would free its pages.
+    void Release() {
+      if (std::exchange(armed, false)) pool.ReleaseSequence(seq, /*keep_in_cache=*/true);
+    }
+    ~ForkedSequence() { Release(); }
+  };
+  // The donor must still be at the end of a prompt that ran as a prefill, with its first token out.
+  const Slot* FindForkDonor(const ffi::OpenRequest& r, uint64_t donor_id) const {
+    if (!paged_ || !donor_id || admission_->QueueSize() > 0) return nullptr;
+    const auto it = std::find_if(slots_.begin(), slots_.end(), [&](const Slot& s) { return s.id == donor_id; });
+    if (it == slots_.end()) return nullptr;
+    const Slot& s = *it;
+    const auto& o = s.request;
+    const size_t prompt = o.ids.size();
+    const bool at_end = s.progress.completion_tokens == 1 && !s.held && !s.appended && s.pool_seq_opened &&
+                        size_t(s.cursor) == prompt &&
+                        size_t(kv_pool_->GetPageTableView(s.pool_seq_id).token_count) == prompt;
+    // The draft rows of the prompt exist only when the donor needed them. A bypass or a refresh runs its own prompt.
+    const bool same = CacheTenant(r) == o.tenant && r.ablate == o.ablate && r.cache_control == "auto" &&
+                      o.cache_control == "auto" && bool(r.spec) == bool(o.spec) && r.ids == o.ids;
+    return at_end && same ? &s : nullptr;
+  }
+  // A resumed request must follow the experts of its own reply, so neither side may have a pause to replay.
+  bool SameForkRows(const Slot& donor, const ffi::OpenRequest& r, const Admitted& in) {
+    return in.route == donor.route && SameImages(in.images, donor.images) && !donor.replay &&
+           (!donor.reply_tenant || FindPausedRoutes(r, *donor.reply_tenant, in.route) == paused_routes_.end());
+  }
+  bool ForkPages(const Slot& donor, uint64_t seq, std::optional<CowCopyDesc>& tail) {
+    DrainSpillCompletions();
+    const uint32_t need = donor.request.ids.size() % kKvPageTokens ? 1 : 0;
+    if (need && NeedsLowWaterExpand(need, 0)) EnsurePagesOrExpand(need, 0);
+    if (!kv_pool_->ForkSequence(donor.pool_seq_id, seq, admit_seq_ + 1)) return false;
+    // Decode writes its rows before the pool commits them, so two slots must not hold one partial page.
+    const auto own = kv_pool_->MakeTailPrivate(seq, NowClock());
+    ReclaimEvictedGdpCheckpoints();
+    TouchHighUsageIfNeeded();
+    tail = own.cow_copy;
+    return own.ok;
+  }
+  void CopyRecurrentState(int dst, int src) {
+    if (model_.CopyGdpState(dst, src)) return;
+    std::vector<uint8_t> state(kNemoGdpCheckpointBytes);
+    model_.ExtractGdpCheckpoint(src, state.data());
+    model_.RestoreGdpCheckpoint(dst, state.data());
   }
   // Extend the page sequence of a held slot. The new rows stay private until their prefill writes them.
   void GrowForAppend(Slot& s, std::span<const int> rows) {

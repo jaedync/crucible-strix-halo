@@ -13,6 +13,7 @@
 #include "../../exl3/kernels/exl3_gemm.h"
 #include "../../gfx1151/cache_hints.h"
 #include "../../gfx1151/common.h"
+#include "../../gfx1151/fp16_clamp.h"
 #include "dflash_geometry.h"
 
 #include <hip/hip_fp16.h>
@@ -347,10 +348,9 @@ __global__ void __launch_bounds__(Rows) MuseTileProductKernel(
       crucible::LinOutLaneAt(stage + (r + side) * 128 + ((lane * 4) ^ (side << 4)), sv_h, v, lane);
       if constexpr (HalfOut) {
         typedef _Float16 H4 __attribute__((ext_vector_type(4)));
-        // Clamp to finite FP16 range so extreme MLP outliers never overflow to -inf and produce NaN in SiLU.
-        auto to_finite_f16 = [](float x) -> _Float16 {
-          return static_cast<_Float16>(fminf(fmaxf(x, -65504.0f), 65504.0f));
-        };
+        // Clamp to the FP16 range so extreme MLP outliers never overflow to -inf and produce NaN in SiLU. A NaN input
+        // stays NaN: fminf/fmaxf return the other operand, which hid a numerical fault as a finite -65504.
+        auto to_finite_f16 = [](float x) -> _Float16 { return static_cast<_Float16>(crucible::ClampFp16Range(x)); };
         const H4 h4 = {to_finite_f16(v[0]), to_finite_f16(v[1]), to_finite_f16(v[2]), to_finite_f16(v[3])};
         *reinterpret_cast<H4*>(reinterpret_cast<__half*>(y) + size_t(row) * size_t(out_stride) + col + lane * 4) = h4;
       } else {

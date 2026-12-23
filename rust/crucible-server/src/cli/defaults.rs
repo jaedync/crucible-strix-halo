@@ -1,6 +1,7 @@
 //! server/api.py ServerDefaults.checked and describe, with the Python value types of each field (int or float), so the
 //! start line and the RPC ServerDefaults object match the Python server's.
 use super::argparse::Arg;
+use super::family::FamilyId;
 use super::formats::{self, Num};
 use super::options::Args;
 use crate::api::{
@@ -24,6 +25,7 @@ pub enum Field {
 pub struct PyDefaults {
     pub fields: Vec<(String, Field)>,
     pub greedy_penalties: Option<[f64; 3]>,
+    pub sampled_spec_cap: Option<i64>,
 }
 
 /// The dataclass defaults: temperature 0, top_k 0, top_p 1, min_p 0, max_tokens 128, spec 7, max_spec 7,
@@ -78,47 +80,14 @@ fn integer(value: &Field, name: &str, low: i64, high: i64) -> Result<Field, Stri
     }
 }
 
-/// The checkpoint determines this value, even when the operator changes the display name.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum ModelFamily {
-    FlashNext,
-    Qwen4Moe,
-    Qwen4Dense,
-    Glm,
-    Inkling,
-    MuseGlimmer,
-    NemoChonk,
-    DeepseekV41,
-    Hy4,
-    Unknown,
-}
-
-impl ModelFamily {
+impl FamilyId {
     /// The primary `crucible models` alias of the family. Requests can name it instead of the full model ID.
     pub(super) fn catalog_alias(self) -> Option<&'static str> {
-        match self {
-            Self::FlashNext => Some("flash-next"),
-            Self::Qwen4Moe => Some("qwen4"),
-            Self::Glm => Some("glm5"),
-            Self::Inkling => Some("inkling2"),
-            Self::MuseGlimmer => Some("muse-glimmer"),
-            Self::NemoChonk => Some("nemochonk"),
-            Self::DeepseekV41 => Some("deepseek"),
-            Self::Qwen4Dense | Self::Hy4 | Self::Unknown => None,
-        }
+        self.caps().catalog_alias
     }
 
     pub(super) fn thinking(self) -> bool {
-        matches!(
-            self,
-            Self::Qwen4Moe
-                | Self::Qwen4Dense
-                | Self::Glm
-                | Self::Inkling
-                | Self::MuseGlimmer
-                | Self::NemoChonk
-                | Self::DeepseekV41
-        )
+        self.caps().default_thinking
     }
 
     fn profile(self) -> &'static [(&'static str, Num)] {
@@ -141,6 +110,7 @@ impl ModelFamily {
     }
 
     pub(super) fn defaults(self, checkpoint: &Path, args: &Args, count: Field) -> Result<PyDefaults, String> {
+        let caps = self.caps();
         let file =
             formats::generation_defaults(checkpoint).map_err(|e| format!("generation_config.json: {}", e.text))?;
         let vocab = if self == Self::NemoChonk { i64::from(crucible_chat::nemochonk::VOCAB) } else { VOCAB };
@@ -156,31 +126,24 @@ impl ModelFamily {
                 settings.set(key, Field::Num(value));
             }
         }
-        if self == Self::NemoChonk {
-            let (spec, max_spec) = if args.str("dflash").is_some() {
-                (15, 15)
-            } else {
-                match (args.int("mtp_window"), args.int("streams")) {
-                    (Some(0), _) => (0, 0),
-                    (_, Some(1)) => (5, 5),
-                    _ => (3, 5),
-                }
+        if let Some(dflash_spec) = caps.dflash_spec.filter(|_| args.str("dflash").is_some()) {
+            settings.set("spec", Field::Num(Num::Int(dflash_spec)));
+            settings.set("max_spec", Field::Num(Num::Int(dflash_spec)));
+        } else if self == Self::NemoChonk {
+            let (spec, max_spec) = match (args.int("mtp_window"), args.int("streams")) {
+                (Some(0), _) => (0, 0),
+                (_, Some(1)) => (caps.max_spec, caps.max_spec),
+                _ => (caps.default_spec, caps.max_spec),
             };
             settings.set("spec", Field::Num(Num::Int(spec)));
             settings.set("max_spec", Field::Num(Num::Int(max_spec)));
+        } else if caps.default_spec != 7 || caps.max_spec != 7 {
+            settings.set("spec", Field::Num(Num::Int(caps.default_spec)));
+            settings.set("max_spec", Field::Num(Num::Int(caps.max_spec)));
         }
-        if self == Self::Hy4 {
-            // HY4 has no draft head.
-            settings.set("spec", Field::Num(Num::Int(0)));
-            settings.set("max_spec", Field::Num(Num::Int(0)));
-        }
-        if self == Self::MuseGlimmer {
-            let (spec, max_spec) = if args.str("dflash").is_some() { (15, 15) } else { (0, 0) };
-            settings.set("spec", Field::Num(Num::Int(spec)));
-            settings.set("max_spec", Field::Num(Num::Int(max_spec)));
-        }
+        settings.sampled_spec_cap = caps.sampled_spec_cap;
         settings.set("max_tokens", count);
-        if matches!(self, Self::FlashNext | Self::Qwen4Moe | Self::Qwen4Dense) {
+        if self.is_qsa() {
             // A Qwen file covers thinking only. Switch stock values but keep pack-specific overrides.
             let mut off = settings.clone();
             for (key, value) in formats::VENDOR_NON_THINKING {
@@ -207,6 +170,7 @@ impl PyDefaults {
     }
 
     fn with_flags(mut self, args: &Args, vocab: i64) -> Result<Self, String> {
+        let sampled_spec_cap = self.sampled_spec_cap;
         for key in OUTPUT_SAMPLING_FIELDS {
             let value = match args.get(key) {
                 Arg::Float(f) => Num::Float(*f),
@@ -219,6 +183,7 @@ impl PyDefaults {
         // Model penalties alter argmax. Only explicit penalties apply to greedy benchmarks.
         checked.greedy_penalties =
             Some(PENALTY_FIELDS.map(|(name, neutral)| args.get(name).float().unwrap_or(neutral)));
+        checked.sampled_spec_cap = sampled_spec_cap;
         Ok(checked)
     }
 
@@ -255,7 +220,7 @@ impl PyDefaults {
                 _ => value.clone(),
             };
         }
-        Ok(PyDefaults { fields: values, greedy_penalties: None })
+        Ok(PyDefaults { fields: values, greedy_penalties: None, sampled_spec_cap: None })
     }
 
     // Sampling has a separate log entry for the active mode. The stored profiles include
@@ -314,6 +279,7 @@ impl PyDefaults {
             },
             spec: i("spec"),
             max_spec: i("max_spec"),
+            sampled_spec_cap: self.sampled_spec_cap,
             presence_penalty: f("presence_penalty"),
             frequency_penalty: f("frequency_penalty"),
             repetition_penalty: f("repetition_penalty"),
@@ -341,17 +307,18 @@ mod tests {
     #[test]
     fn each_catalog_alias_names_a_model_of_its_family() {
         for (family, alias, catalog_family) in [
-            (ModelFamily::NemoChonk, "nemochonk", "nemochonk"),
-            (ModelFamily::Qwen4Moe, "qwen4", "qwen4"),
-            (ModelFamily::FlashNext, "flash-next", "flashnext"),
-            (ModelFamily::Glm, "glm5", "glm5next"),
-            (ModelFamily::DeepseekV41, "deepseek", "deepseekv41"),
-            (ModelFamily::Inkling, "inkling2", "inkling2"),
+            (FamilyId::NemoChonk, "nemochonk", "nemochonk"),
+            (FamilyId::Qwen4Moe, "qwen4", "qwen4"),
+            (FamilyId::FlashNext, "flash-next", "flashnext"),
+            (FamilyId::Glm, "glm5", "glm5next"),
+            (FamilyId::DeepseekV41, "deepseek", "deepseekv41"),
+            (FamilyId::Inkling, "inkling2", "inkling2"),
+            (FamilyId::MuseGlimmer, "muse-glimmer", "muse_glimmer"),
         ] {
             assert_eq!(family.catalog_alias(), Some(alias));
             assert_eq!(super::super::catalog::find_alias(alias).map(|e| e.family), Some(catalog_family));
         }
-        for family in [ModelFamily::Qwen4Dense, ModelFamily::Hy4, ModelFamily::Unknown] {
+        for family in [FamilyId::Qwen4Dense, FamilyId::Hy4, FamilyId::Unknown] {
             assert_eq!(family.catalog_alias(), None);
         }
     }
@@ -413,6 +380,7 @@ mod tests {
         assert_eq!(PyDefaults::default().describe(), "");
         let d = PyDefaults {
             greedy_penalties: None,
+            sampled_spec_cap: None,
             fields: vec![
                 ("temperature".into(), num(0.6)),
                 ("top_k".into(), Field::Num(Num::Int(20))),
@@ -444,11 +412,11 @@ mod tests {
         let checkpoint = std::env::temp_dir().join("unused-nano-top-k");
         let mut args = Args(Default::default());
         args.set("top_k", Arg::Int(262_144));
-        let settings = ModelFamily::NemoChonk.defaults(&checkpoint, &args, Field::Max).unwrap();
+        let settings = FamilyId::NemoChonk.defaults(&checkpoint, &args, Field::Max).unwrap();
         assert_eq!(settings.native().top_k, 262_144);
-        assert!(ModelFamily::Qwen4Moe.defaults(&checkpoint, &args, Field::Max).is_err());
+        assert!(FamilyId::Qwen4Moe.defaults(&checkpoint, &args, Field::Max).is_err());
         args.set("top_k", Arg::Int(262_145));
-        assert!(ModelFamily::NemoChonk.defaults(&checkpoint, &args, Field::Max).is_err());
+        assert!(FamilyId::NemoChonk.defaults(&checkpoint, &args, Field::Max).is_err());
     }
 
     #[test]
@@ -462,7 +430,7 @@ mod tests {
             args.set("mtp_window", Arg::Int(window));
             let mut options = ValidateOptions::new("nano");
             options.call_form = Some("nemochonk".into());
-            options.defaults = ModelFamily::NemoChonk.defaults(&checkpoint, &args, Field::Max).unwrap().native();
+            options.defaults = FamilyId::NemoChonk.defaults(&checkpoint, &args, Field::Max).unwrap().native();
             let check = |body| validate_request(&Value::Dict(body), "completion", &options).unwrap().spec;
             assert_eq!(check(crate::dict! {"prompt" => "a"}), sampled);
             assert_eq!(check(crate::dict! {"prompt" => "a", "temperature" => 0}), greedy);
@@ -481,7 +449,7 @@ mod tests {
         for (window, default_spec, max_spec) in [(4096, 3, 5), (0, 0, 0)] {
             let mut args = Args(Default::default());
             args.set("mtp_window", Arg::Int(window));
-            let d = ModelFamily::NemoChonk.defaults(&checkpoint, &args, Field::Max).unwrap().native();
+            let d = FamilyId::NemoChonk.defaults(&checkpoint, &args, Field::Max).unwrap().native();
             assert_eq!((d.temperature, d.top_p, d.min_p), (1.0, 1.0, 0.005));
             assert_eq!((d.spec, d.max_spec), (default_spec, max_spec));
         }
@@ -509,7 +477,7 @@ mod tests {
             if let Some(cfg) = gen_cfg {
                 std::fs::write(sub.join("generation_config.json"), cfg).unwrap();
             }
-            for family in [ModelFamily::Qwen4Moe, ModelFamily::Qwen4Dense] {
+            for family in [FamilyId::Qwen4Moe, FamilyId::Qwen4Dense] {
                 assert!(family.thinking(), "{family:?} must default to thinking mode");
                 let defs = family.defaults(&sub, &empty_args, Field::Max).unwrap().native();
                 // Thinking coding mode: never implicit T=0 loop trap; presence_penalty strictly 0.0.

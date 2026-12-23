@@ -71,7 +71,11 @@ int main() {
         # Repinned on purpose by v0.46.0 gfx1151 cache-hint refinement (MoeGemvCols and MoeGemvColsChunked route
         # raw_buffer_load_b32 through DecodeStreamCacheHint(CACHE) so streaming decode loads use aux=6 SLC/DLC bypass;
         # verified 0-ULP on live gfx1151 silicon and 0 scratch/VGPR/SGPR spills across 1,615 Qwen4 Bookworm ROCm 10.2 kernels).
-        expected="2586d02f5e7a99cbb57e543d050b1b3095733fc1d8cc7a3cbe9fb295f1cb3bd9"
+        # Repinned on purpose by Issue #356 (explicit IEEE-754 fmaf() in MoeRowsCombineKernel and MoeRowsCombineDynKernel;
+        # ROCm 10.2 tools/isa_diff.py against trunk ee73cf3 confirms MoeRowsCombineKernel<false/true>, all 16/16
+        # MoeFusedKernel K4 instances, and all 72/72 MoeFusedKernelWide R1-2 instances are SAME ISA on both Qwen4 and
+        # Flash-Next, with only MoeRowsCombineDynKernel<false/true> and MoeStageKernel<1,3/4> text changing and 0 spills).
+        expected="650206739e4c87b2ab95f59b2908af582f8e26b6fa6234dda4828d462ff513d7"
         # A LIVE contract, not the bytes of one commit: this pin must change only with an ISA review. It stays a working-tree
         # check on purpose.
         self.assertEqual(hashlib.sha256((ROOT/"engine/layers/moe_rows.h").read_bytes()).hexdigest(),expected,

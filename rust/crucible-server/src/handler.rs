@@ -14,6 +14,7 @@ use crucible_chat::thinking::ThinkCap;
 use crucible_chat::{Dict, Value};
 use std::sync::Arc;
 
+mod choices;
 mod retry;
 #[cfg(test)]
 mod tests;
@@ -25,10 +26,11 @@ pub const COUNT_TOKENS_PATH: &str = "/v1/messages/count_tokens";
 pub const DRAIN_LIMIT_BYTES: u64 = 256 * 1024 * 1024;
 pub const MESSAGES_PATH: &str = "/v1/messages";
 pub const RESPONSES_PATH: &str = "/v1/responses";
-pub const LOGGED_PATHS: [&str; 13] = [
+pub const LOGGED_PATHS: [&str; 14] = [
     "/v1/chat/completions",
     "/v1/completions",
     "/v1/models",
+    "/v1/identity",
     "/v1/crucible/trace",
     "/v1/crucible/version",
     KV_POOL_RELEASE_PATH,
@@ -93,6 +95,26 @@ pub fn declared_length(headers: Option<&Headers>) -> Option<u64> {
         return None;
     }
     l.parse().ok()
+}
+
+/// Parse optional `?digest=full` or `?digest=manifest` on `GET /v1/identity`.
+pub fn identity_full_digest(query: &str) -> Result<bool, ApiError> {
+    let mut full = false;
+    for pair in query.split(['&', ';']) {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        if percent_decode(k) == "digest" {
+            let value = percent_decode(v);
+            match value.as_str() {
+                "full" => full = true,
+                "" | "manifest" => full = false,
+                _ => return Err(ApiError::param("digest must be 'full' or 'manifest'.", "digest")),
+            }
+        }
+    }
+    Ok(full)
 }
 
 /// http.trace_since
@@ -241,6 +263,12 @@ pub struct Handler<'s> {
     pub on_keyed: Option<Box<dyn FnMut() + 's>>,
     /// The read deadline: the head and body are in (Handler.request_read).
     pub on_read: Option<Box<dyn FnMut() + 's>>,
+    /// The last check of the client while events come.
+    client_checked: f64,
+    /// The tokens of the choices of an n > 1 request.
+    choice_tokens: usize,
+    /// The request of this choice (n > 1).
+    group: Option<Arc<choices::Group>>,
 }
 
 enum Outcome {
@@ -260,7 +288,17 @@ impl<'s> Handler<'s> {
             api_body: Value::Null,
             on_keyed: None,
             on_read: None,
+            client_checked: monotonic(),
+            choice_tokens: 0,
+            group: None,
         }
+    }
+
+    fn push_job(&mut self, job: JobRef) {
+        if let Some(group) = &self.group {
+            group.add(&job);
+        }
+        self.wire.jobs.push(job);
     }
 
     fn headers(&self) -> Headers {
@@ -442,6 +480,14 @@ impl<'s> Handler<'s> {
             "commit" => crate::version::server_commit()};
             return self.wire.send_json(200, &Value::Dict(body), &[]);
         }
+        if path == "/v1/identity" {
+            let full = identity_full_digest(query)?;
+            let body = match service.identity() {
+                Some(state) => state.to_response_dict(service, full),
+                None => crate::identity::fallback_response_dict(service),
+            };
+            return self.wire.send_json(200, &Value::Dict(body), &[]);
+        }
         if path == "/v1/crucible/kv-pool" {
             let body = match service.backend.kv_pool_snapshot() {
                 Some(mut snapshot) => {
@@ -570,8 +616,23 @@ impl<'s> Handler<'s> {
         self.keepalive(crate::tunables::get().keepalive_seconds)
     }
 
+    /// idle() runs only when no event comes. Tokens can come faster than its poll, so read the client here too.
+    fn check_client(&mut self) -> Res<()> {
+        let now = monotonic();
+        if now - self.client_checked < crate::tunables::get().poll_seconds {
+            return Ok(());
+        }
+        self.client_checked = now;
+        if self.wire.conn.client_gone() {
+            return Err(Fail::Gone("ConnectionResetError"));
+        }
+        Ok(())
+    }
+
     fn keepalive(&mut self, interval: f64) -> Res<()> {
-        if self.output.as_ref().is_some_and(|o| o.headers_sent) && monotonic() - self.wire.last_write >= interval {
+        // The choices of one reply share a wire. Their request keeps it alive.
+        if self.output.as_ref().is_some_and(|o| o.headers_sent && !o.is_choice())
+            && monotonic() - self.wire.last_write >= interval {
             self.wire.write(b": keepalive\n\n")?;
             self.wire.last_write = monotonic();
         }
@@ -584,6 +645,7 @@ impl<'s> Handler<'s> {
         let timeout = if first { t.first_event_seconds } else { t.next_event_seconds };
         let mut idle = || self.idle();
         let event = next_event(job.as_ref(), timeout, Some(&mut idle))?;
+        self.check_client()?;
         // A busy queue can still leave the wire silent while the tool parser buffers arguments.
         self.keepalive(t.keepalive_seconds)?;
         Ok(event)
@@ -625,6 +687,10 @@ impl<'s> Handler<'s> {
             render_strict,
             call_form: s.call_form().map(str::to_string),
             allow_numeric_reasoning_effort: s.tokenizer.flag("deepseekv41"),
+            choices: self
+                .adapter
+                .is_none()
+                .then(|| crate::api::ChoiceLimit { streams: s.backend.choice_slots() }),
         })
     }
 
@@ -728,6 +794,7 @@ impl<'s> Handler<'s> {
         self.wire.jobs.clear();
         self.output = None;
         self.body_read = false;
+        self.choice_tokens = 0;
         self.wire.last_write = monotonic();
         let address = self.wire.conn.client_address();
         let route = self.req.path.split('?').next().unwrap_or("").to_string();
@@ -746,8 +813,9 @@ impl<'s> Handler<'s> {
             Err(Fail::Gone(_)) => {
                 self.wire.close_connection = true;
                 if !self.wire.jobs.is_empty() {
+                    let started = started || self.output.as_ref().is_some_and(|o| o.headers_sent);
                     let request_id = self.wire.request_id();
-                    let count = self.output.as_ref().map(|o| o.ids.len()).unwrap_or(0);
+                    let count = self.output.as_ref().map_or(0, |o| o.ids.len()) + self.choice_tokens;
                     let crid = self.wire.client_request_id.clone();
                     self.service.emit(&metrics::cancel_line(&request_id, count as i64, started, crid.as_deref()));
                 }
@@ -768,14 +836,9 @@ impl<'s> Handler<'s> {
     }
 
     fn capture(&mut self, request: &Request, prompt_ids: &[i64]) {
+        self.capture_turn(request, prompt_ids);
         let service = self.service;
         let output_ids = self.output.as_ref().map(|o| o.ids.as_slice()).unwrap_or_default();
-        let (tools, thinking) = (!request.tools.is_empty(), request.enable_thinking);
-        if service.capture.is_some() {
-            service.capture_turn(tools, thinking, prompt_ids, output_ids);
-            let turns: Vec<Value> = self.wire.jobs.iter().map(|job| job.turn()).collect();
-            service.capture_draft(tools, thinking, &turns);
-        }
         if service.opt.extend_tool_tails {
             if let Some(message) = self.output.as_ref().and_then(|o| o.message.as_ref()) {
                 if message.truthy() {
@@ -783,6 +846,18 @@ impl<'s> Handler<'s> {
                 }
             }
         }
+    }
+
+    fn capture_turn(&self, request: &Request, prompt_ids: &[i64]) {
+        let service = self.service;
+        if service.capture.is_none() {
+            return;
+        }
+        let output_ids = self.output.as_ref().map(|o| o.ids.as_slice()).unwrap_or_default();
+        let (tools, thinking) = (!request.tools.is_empty(), request.enable_thinking);
+        service.capture_turn(tools, thinking, prompt_ids, output_ids);
+        let turns: Vec<Value> = self.wire.jobs.iter().map(|job| job.turn()).collect();
+        service.capture_draft(tools, thinking, &turns);
     }
 
     fn post_body(
@@ -880,10 +955,14 @@ impl<'s> Handler<'s> {
         if let Some(c) = &cap {
             first_options.insert("think_cap".into(), Value::Int(c.tokens));
         }
+        if !request.choice_seeds.is_empty() {
+            let shared = choices::Shared { prompt_ids: &prompt_ids, options: &options, cap: &cap };
+            return self.serve_choices(&request, &first_options, shared, adapted, started);
+        }
         let job = service
             .backend
             .submit_checked(&prompt_ids, &request, &first_options, &mut || self.wire.conn.client_gone())?;
-        self.wire.jobs.push(job);
+        self.push_job(job);
         let sink = self.adapter.as_ref().map(|a| a.sink(&request, &self.api_body));
         let mut output = CompletionResponse::new(service, &request, &prompt_ids, sink)?;
         output.adapted = adapted;
@@ -1038,7 +1117,7 @@ impl<'s> Handler<'s> {
             &continuation_request(request, room, prompt_ids, Some(false)),
             &opts,
         )?;
-        self.wire.jobs.push(next);
+        self.push_job(next);
         Ok(Some(continuation))
     }
 
@@ -1125,7 +1204,7 @@ impl<'s> Handler<'s> {
         constraint_start(request, prompt_ids, &mut opts);
         let ids = concat(prompt_ids, &self.out().ids);
         let next = service.backend.submit(&ids, &follow, &opts)?;
-        self.wire.jobs.push(next);
+        self.push_job(next);
         Ok(Some(Outcome::Continued))
     }
 
@@ -1189,7 +1268,11 @@ impl<'s> Handler<'s> {
         let close = service.tokenizer.think_close_ids()?;
         let n = self.out().ids.len() as i64;
         let keep = (request.max_tokens - n).max(0) as usize;
-        let close = if service.tokenizer.flag("nemochonk") { shortest_close(close, keep) } else { close };
+        let end_id = match service.tokenizer.think_end_id() {
+            Value::Int(id) => Some(id),
+            _ => None,
+        };
+        let close = shortest_close(close, keep, end_id);
         let written: Vec<i64> = close.iter().take(keep).copied().collect();
         for token in &written {
             let t = *token;
@@ -1226,14 +1309,17 @@ impl<'s> Handler<'s> {
             first.cancel();
             service.backend.submit(&continuation, &follow, &opts)?
         };
-        self.wire.jobs.push(next);
+        self.push_job(next);
         Ok(Some(continuation))
     }
 }
 
 /// When the sentence leaves no answer token in room, the end token alone still lands the thought.
-fn shortest_close(mut close: Vec<i64>, room: usize) -> Vec<i64> {
+fn shortest_close(mut close: Vec<i64>, room: usize, end_id: Option<i64>) -> Vec<i64> {
     if close.len() > 1 && close.len() >= room {
+        if let Some(pos) = end_id.and_then(|e| close.iter().rposition(|&id| id == e)) {
+            return vec![close[pos]];
+        }
         close.drain(..close.len() - 1);
     }
     close

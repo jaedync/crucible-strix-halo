@@ -13,11 +13,13 @@
 //!   not ended (it never blocks another turn: risk 4) and the turns behind a continuation whose first job runs;
 //! - held slots: a request stops at its think cap, runs no pass while the engine holds it, and an append only extends
 //!   the tokens of a held slot;
+//! - n > 1 groups: a fork copies a lease that just ended its prompt and that kept its output for the forks, and a parked
+//!   sibling waits only for a leader that still comes;
 //! - at the end (the clock runs on): every job that the client did not leave has exactly one terminal event, and
 //!   the worker is idle with all slots free.
 use super::backend::{EngineConfig, Shared, SubmitOptions};
 use super::batch::{Batch, WORKER_FAILED};
-use super::batch_backend::{batch_continue, batch_submit};
+use super::batch_backend::{batch_continue, batch_submit, batch_submit_choices};
 use super::clock::FakeClock;
 use super::constraint;
 use super::error::SchedError;
@@ -56,6 +58,8 @@ struct Lease {
     held: bool,
     /// the age of the lease: the engine preempts the newest one
     order: i64,
+    /// the forks that the open announced
+    children: i64,
 }
 
 /// The rules of fake_batch_engine.py that the scheduler meets, and the faults that a case arms per job tag.
@@ -74,6 +78,11 @@ struct FakeEngine {
     refused_appends: usize,
     /// accepted appends
     appends: usize,
+    /// forks that open as an ordinary request, and forks that find no free page
+    cold_forks: usize,
+    busy_forks: usize,
+    /// opens that copied a lease
+    forks: usize,
     /// the next decode pass preempts the newest lease (a full KV pool)
     preempt: bool,
     preemptions_of_holds: usize,
@@ -173,12 +182,38 @@ impl FakeEngine {
             pause_at: None,
             held: false,
             order: lease.order,
+            children: 0,
         };
         self.appends += 1;
         events.push(v(&format!(
             r#"{{"event": "opened", "request_id": {id}, "slot_generation": {}, "slot_context": {}, "cached_tokens": {live}}}"#,
             lease.generation, self.contexts[lease.slot]
         )));
+    }
+
+    /// The rows that an open with fork_from starts with, or None when the engine is full.
+    fn fork(&mut self, id: i64, donor: i64, ids: &[i64]) -> Option<i64> {
+        let Some(lease) = self.active.get_mut(&donor) else {
+            self.violations.push(format!("fork {id} of request {donor}, which holds no lease"));
+            return Some(0);
+        };
+        if lease.count != 1 || lease.cursor != lease.len || lease.held || lease.ids[..lease.len as usize] != *ids {
+            self.violations.push(format!("fork {id} of request {donor}, which is not at the end of the same prompt"));
+        }
+        lease.children -= 1;
+        if lease.children < 0 {
+            self.violations.push(format!("fork {id} of request {donor}, which did not expect it"));
+        }
+        if self.busy_forks > 0 {
+            self.busy_forks -= 1;
+            return None;
+        }
+        if self.cold_forks > 0 {
+            self.cold_forks -= 1;
+            return Some(0);
+        }
+        self.forks += 1;
+        Some(ids.len() as i64)
     }
 
     fn respond(&mut self, command: &Value) -> Vec<Value> {
@@ -210,6 +245,17 @@ impl FakeEngine {
                     events.push(end(&op));
                     return events;
                 }
+                let cached = match int_of(command.get("fork_from")) {
+                    None => 0,
+                    Some(donor) => match self.fork(id, donor, &ids) {
+                        Some(rows) => rows,
+                        None => {
+                            events.push(v(r#"{"event": "error", "error": "kv_pool_busy: unified KV pool active pages full", "recoverable": true}"#));
+                            events.push(end(&op));
+                            return events;
+                        }
+                    },
+                };
                 self.generation += 1;
                 let need = ids.len() as i64 + max_tokens - 1;
                 let used: HashSet<usize> = self.active.values().map(|l| l.slot).collect();
@@ -234,15 +280,16 @@ impl FakeEngine {
                     token: ids.last().copied().unwrap_or(0),
                     generation: self.generation,
                     slot,
-                    cursor: 0,
+                    cursor: cached,
                     ids,
                     pause_at: int_of(request.and_then(|r| r.get("pause_at"))),
                     held: false,
                     order: self.generation,
+                    children: int_of(command.get("fork_children")).unwrap_or(0),
                 };
                 self.active.insert(id, lease);
                 events.push(v(&format!(
-                    r#"{{"event": "opened", "request_id": {id}, "slot_generation": {}, "slot_context": {}, "cached_tokens": 0}}"#,
+                    r#"{{"event": "opened", "request_id": {id}, "slot_generation": {}, "slot_context": {}, "cached_tokens": {cached}}}"#,
                     self.generation, self.contexts[slot]
                 )));
             }
@@ -295,6 +342,10 @@ enum Op {
     Open { prompt: i64, max_tokens: i64, pending: i64, rejected: bool, dead_end: bool },
     /// A turn whose thinking the client bounds: prompt length, cap, max_tokens.
     Think { prompt: i64, cap: i64, max_tokens: i64 },
+    /// An n > 1 request.
+    Group { prompt: i64, max_tokens: i64, n: usize },
+    /// The next fork opens as an ordinary request (true), or finds no free page (false).
+    RefuseFork(bool),
     /// The client closes the thinking of held job index % held jobs. Not strict: the history before the close changed.
     Answer { index: usize, extra: i64, max_tokens: i64, strict: bool },
     /// The model closed the thinking itself.
@@ -327,6 +378,8 @@ fn op_strategy() -> impl Strategy<Value = Op> {
         3 => (any::<usize>(), 1i64..=9, 1i64..=6, prop::bool::weighted(0.8))
             .prop_map(|(index, extra, max_tokens, strict)| Op::Answer { index, extra, max_tokens, strict }),
         1 => any::<usize>().prop_map(Op::Closed),
+        3 => (1i64..=20, 1i64..=6, 2usize..=5).prop_map(|(prompt, max_tokens, n)| Op::Group { prompt, max_tokens, n }),
+        1 => any::<bool>().prop_map(Op::RefuseFork),
         1 => Just(Op::RefuseAppend),
         2 => Just(Op::Preempt),
         5 => (1usize..=4).prop_map(Op::Tick),
@@ -364,6 +417,10 @@ struct Harness {
 
 impl Harness {
     fn new(limit: i64, contexts: &[i64]) -> Harness {
+        Harness::with_fork(limit, contexts, true)
+    }
+
+    fn with_fork(limit: i64, contexts: &[i64], fork_op: bool) -> Harness {
         let clock = Arc::new(FakeClock::at(100.0));
         let config = EngineConfig {
             context: 64,
@@ -371,6 +428,7 @@ impl Harness {
             counts_stall: true,
             event_capacity: 32,
             append_op: true,
+            fork_op,
             ..Default::default()
         };
         let shared = Arc::new(Shared::new(config, clock.clone(), Arc::new(CaptureSink::default())));
@@ -515,8 +573,45 @@ impl Harness {
         }
     }
 
+    /// An n > 1 request. Its choices have one prompt, so the engine cannot name the job of an open: jobs has none.
+    fn submit_group(&mut self, prompt: i64, max_tokens: i64, n: usize) {
+        let tag = self.next_tag;
+        self.next_tag += 10;
+        let ids = vec![tag; prompt as usize];
+        let before = self.shared.pending_tokens();
+        let refuse = self.shared.jobs.full()
+            || prompt > self.limit - before
+            || self.shared.closed.is_set()
+            || self.shared.fatal().is_some();
+        let requests = vec![request(max_tokens); n];
+        let result = batch_submit_choices(&self.shared, &ids, &requests, &SubmitOptions::new(), &mut || false);
+        assert_eq!(result.is_err(), refuse);
+        assert_eq!(self.shared.pending_tokens(), before + if refuse { 0 } else { prompt }, "one prompt");
+        for job in result.unwrap_or_default() {
+            self.jobs.push(Tracked {
+                job,
+                events: vec![],
+                left: false,
+                tag,
+                max_tokens,
+                rejected: false,
+                dead_end: false,
+                appended: false,
+            });
+        }
+    }
+
     fn apply(&mut self, op: &Op) {
         match op {
+            Op::Group { prompt, max_tokens, n } => self.submit_group(*prompt, *max_tokens, *n),
+            Op::RefuseFork(cold) => {
+                let mut engine = lock(&self.engine);
+                if *cold {
+                    engine.cold_forks = 1;
+                } else {
+                    engine.busy_forks = 1;
+                }
+            }
             Op::Open { prompt, max_tokens, pending, rejected, dead_end } => {
                 self.submit(*prompt, *max_tokens, None, (*pending, *rejected, *dead_end));
             }
@@ -594,7 +689,12 @@ impl Harness {
                     self.jobs[n].left = true;
                     self.jobs[n].job.cancel_job();
                 }
-                while self.batch.admit()? {}
+                loop {
+                    let forked = self.batch.fork_siblings()?;
+                    if !self.batch.admit()? && !forked {
+                        break;
+                    }
+                }
                 self.batch.sync_count();
                 self.check_admitted();
                 self.batch.schedule()
@@ -709,16 +809,21 @@ impl Harness {
                 assert_eq!(*at, tracked.events.len() - 1, "job {} got events after its terminal event", tracked.tag);
             }
         }
+        let order: Vec<u64> = b.waiting.iter().map(|j| j.arrival.load(std::sync::atomic::Ordering::Relaxed)).collect();
+        assert!(order.is_sorted(), "the queue keeps the arrival order: {order:?}");
         // Admission: the pending tokens are the tokens of the queued turns.
-        let queued: i64 = b.waiting.iter().map(|j| j.ids_len()).sum::<i64>()
-            + self.shared.jobs.with_items(|q| q.iter().map(|j| j.ids_len()).sum::<i64>());
+        let queued: i64 = b.waiting.iter().map(|j| j.reserved_tokens()).sum::<i64>()
+            + self.shared.jobs.with_items(|q| q.iter().map(|j| j.reserved_tokens()).sum::<i64>());
         assert_eq!(self.shared.pending_tokens(), queued, "pending tokens");
         let load = self.shared.request_load();
-        assert_eq!(load, (b.active.len(), b.waiting.len() + b.paused.len() + self.shared.jobs.qsize()), "HTTP load");
-        // The server took a continuation of a held slot without a reservation, so a refused append can pass the limit.
-        let appended = |job: &Arc<SchedJob>| self.jobs.iter().any(|t| t.appended && Arc::ptr_eq(&t.job, job));
-        let unreserved: i64 = b.waiting.iter().filter(|j| appended(j)).map(|j| j.ids_len()).sum();
-        assert!(self.shared.pending_tokens() - unreserved <= self.limit);
+        let arriving = self.shared.jobs.with_items(|q| q.iter().map(|j| 1 + j.siblings().len()).sum::<usize>());
+        let waiting = b.waiting.len() + b.siblings.len() + b.paused.len() + arriving;
+        assert_eq!(load, (b.active.len(), waiting), "HTTP load");
+        // S2-F6: serve_held enforces WAITING_LIMIT and admission headroom on fallback, so pending never exceeds limit.
+        assert!(self.shared.pending_tokens() <= self.limit);
+        if b.kept.is_empty() {
+            assert!(b.waiting.len() <= super::batch::WAITING_LIMIT);
+        }
         assert!(b.active.len() <= self.contexts.len());
     }
 
@@ -727,6 +832,11 @@ impl Harness {
     /// it (the Python rule).
     fn check_admitted(&self) {
         let b = &self.batch;
+        for job in &b.siblings {
+            let leader = job.fork_of.as_ref().and_then(std::sync::Weak::upgrade).expect("a leader");
+            let prefills = b.active.values().any(|e| Arc::ptr_eq(&e.job, &leader) && !e.ready);
+            assert!(prefills || b.waiting.iter().any(|j| Arc::ptr_eq(j, &leader)), "a sibling waits for nobody");
+        }
         // A preempted request goes first, but one that waits for its answer stops nobody.
         let stopped = b.paused.iter().any(|p| p.job.think_cap_value() != Some(p.generated_tokens.len() as i64));
         // A kept slot waits only for a live continuation, and for KEEP_SECONDS at most.
@@ -775,7 +885,8 @@ impl Harness {
                         .iter()
                         .any(|e| matches!(e.get("event").and_then(Value::as_str), Some("done" | "error")))
             });
-            let busy = !self.batch.active.is_empty()
+            let busy = !self.batch.siblings.is_empty()
+                || !self.batch.active.is_empty()
                 || !self.batch.waiting.is_empty()
                 || !self.batch.paused.is_empty()
                 || !self.batch.kept.is_empty()
@@ -811,16 +922,24 @@ impl Harness {
                     assert_eq!(int_of(terminal.get("completion_tokens")), Some(tracked.max_tokens));
                     assert_eq!(tokens.len() as i64, tracked.max_tokens);
                 }
-                _ => assert!(
-                    self.died || tracked.rejected || (tracked.dead_end && tracked.max_tokens > 1),
-                    "job {} failed without a cause: {terminal:?}",
-                    tracked.tag
-                ),
+                _ => {
+                    let append_overflow = tracked.appended
+                        && terminal.get("error").and_then(Value::as_str)
+                            == Some("The batch request queue is full. Try again later.");
+                    assert!(
+                        self.died || tracked.rejected || append_overflow || (tracked.dead_end && tracked.max_tokens > 1),
+                        "job {} failed without a cause: {terminal:?}",
+                        tracked.tag
+                    );
+                }
             }
         }
         if self.failed.is_none() {
             assert!(
-                self.batch.active.is_empty() && self.batch.waiting.is_empty() && self.batch.kept.is_empty(),
+                self.batch.active.is_empty()
+                    && self.batch.waiting.is_empty()
+                    && self.batch.siblings.is_empty()
+                    && self.batch.kept.is_empty(),
                 "the worker did not settle"
             );
             assert_eq!(self.shared.pending_tokens(), 0);
@@ -836,8 +955,8 @@ impl Harness {
     }
 }
 
-fn run_case(limit: i64, contexts: &[i64], ops: &[Op], death_at: Option<usize>) {
-    let mut h = Harness::new(limit, contexts);
+fn run_case(limit: i64, contexts: &[i64], ops: &[Op], death_at: Option<usize>, fork: bool) {
+    let mut h = Harness::with_fork(limit, contexts, fork);
     for (index, op) in ops.iter().enumerate() {
         if death_at == Some(index) {
             h.die();
@@ -857,8 +976,9 @@ proptest! {
         limit in prop_oneof![2 => Just(1_000_000i64), 1 => 40i64..=120],
         ops in prop::collection::vec(op_strategy().prop_filter("no continuation", |op| !matches!(op, Op::Continue { .. })), 1..60),
         death_at in prop::option::weighted(0.2, 0usize..60),
+        fork in any::<bool>(),
     ) {
-        run_case(limit, &MIXED, &ops, death_at);
+        run_case(limit, &MIXED, &ops, death_at, fork);
     }
 
     /// One slot class, with continuations (kept slots).
@@ -867,8 +987,9 @@ proptest! {
         limit in prop_oneof![2 => Just(1_000_000i64), 1 => 40i64..=120],
         ops in prop::collection::vec(op_strategy(), 1..60),
         death_at in prop::option::weighted(0.2, 0usize..60),
+        fork in any::<bool>(),
     ) {
-        run_case(limit, &UNIFORM, &ops, death_at);
+        run_case(limit, &UNIFORM, &ops, death_at, fork);
     }
 
     /// Mixed slot classes (--short-streams), with continuations (kept slots): matches engine FreeSlot and never
@@ -878,9 +999,163 @@ proptest! {
         limit in prop_oneof![2 => Just(1_000_000i64), 1 => 40i64..=120],
         ops in prop::collection::vec(op_strategy(), 1..60),
         death_at in prop::option::weighted(0.2, 0usize..60),
+        fork in any::<bool>(),
     ) {
-        run_case(limit, &MIXED, &ops, death_at);
+        run_case(limit, &MIXED, &ops, death_at, fork);
     }
+}
+
+/// The prompt rows that the engine ran for a request: its prefill commands less the ones that ran no row.
+fn prefills(h: &Harness) -> usize {
+    h.link.ops().iter().filter(|op| *op == "prefill").count()
+}
+
+#[test]
+fn a_group_runs_its_prompt_once() {
+    let mut h = Harness::new(1_000_000, &UNIFORM);
+    h.submit_group(12, 5, 3);
+    h.settle();
+    assert_eq!(lock(&h.engine).forks, 2);
+    // Three chunks of the leader, and one command without a row for each fork.
+    assert_eq!(prefills(&h), 5);
+}
+
+/// More choices than free slots: the last ones open later, and no choice is lost.
+#[test]
+fn a_group_without_enough_slots_ends_all_its_choices() {
+    let mut h = Harness::new(1_000_000, &UNIFORM);
+    h.submit(8, 9, None, (0, false, false)).expect("peer");
+    h.round();
+    h.submit_group(12, 5, 3);
+    h.settle();
+    assert_eq!((h.jobs.len(), lock(&h.engine).forks), (4, 1));
+}
+
+/// Two groups that together need more slots than the engine has: each one goes on, and neither waits for the other.
+#[test]
+fn two_groups_on_too_few_slots_end_all_their_choices() {
+    let mut h = Harness::new(1_000_000, &UNIFORM);
+    h.submit(8, 6, None, (0, false, false)).expect("peer");
+    h.round();
+    h.submit_group(12, 5, 3);
+    h.submit_group(12, 5, 3);
+    h.settle();
+    assert_eq!(h.jobs.len(), 7);
+}
+
+/// The rounds until a request opens that waits for the large slot while requests for the small slots keep coming.
+fn rounds_until_old_job_opens(n: usize, max_tokens: i64, fork: bool) -> Option<usize> {
+    let mut h = Harness::with_fork(1_000_000, &[64, 16, 16], fork);
+    h.submit(40, 20, None, (0, false, false)).expect("the large slot");
+    for _ in 0..12 {
+        h.round();
+    }
+    h.submit(40, 5, None, (0, false, false)).expect("the old job");
+    h.round();
+    (0..800).find(|_| {
+        if h.batch.waiting.len() + h.batch.siblings.len() + h.shared.jobs.qsize() < 2 {
+            h.submit_group(4, max_tokens, n);
+        }
+        h.round();
+        !h.jobs[1].events.is_empty()
+    })
+}
+
+/// The siblings that open as ordinary requests keep the place of their request.
+#[test]
+fn a_stream_of_groups_does_not_starve_an_older_request() {
+    for (n, max_tokens) in [(2, 6), (3, 2), (3, 6), (3, 12)] {
+        for fork in [true, false] {
+            let rounds = rounds_until_old_job_opens(n, max_tokens, fork);
+            assert!(rounds.is_some_and(|r| r < 200), "n={n} max_tokens={max_tokens} fork={fork}: {rounds:?}");
+        }
+    }
+}
+
+/// An older request that cannot open yet (its grammar compiles) keeps one slot. The siblings fork into the others.
+#[test]
+fn a_request_that_waits_does_not_stop_forks_into_other_slots() {
+    for (contexts, n) in [(&[64; 8][..], 4), (&[64; 3][..], 2)] {
+        let mut h = Harness::with_fork(1_000_000, contexts, true);
+        h.submit(4, 4, None, (3, false, false)).expect("the grammar compiles");
+        h.submit_group(20, 6, n);
+        h.settle();
+        assert_eq!(lock(&h.engine).forks, n - 1, "{} slots", contexts.len());
+    }
+}
+
+/// The pool refuses the fork of a sibling while an older request waits. The sibling goes behind that request.
+#[test]
+fn a_refused_fork_stays_behind_an_older_request() {
+    let mut h = Harness::with_fork(1_000_000, &[64, 16, 16, 16], true);
+    h.submit(40, 12, None, (0, false, false)).expect("the large slot");
+    h.round();
+    let old = h.submit(40, 5, None, (0, false, false)).expect("the old job");
+    lock(&h.engine).busy_forks = 1;
+    h.submit_group(4, 6, 3);
+    let mut behind = false;
+    while h.jobs[1].events.is_empty() {
+        h.round(); // Each round checks the order and the pending tokens.
+        behind |= h.batch.waiting.len() > 1 && Arc::ptr_eq(&h.batch.waiting[0], &old);
+    }
+    assert!(behind && lock(&h.engine).busy_forks == 0);
+    h.settle();
+}
+
+/// The donor leaves right after the forks. Its children go on.
+#[test]
+fn a_cancelled_leader_does_not_stop_its_siblings() {
+    for early in [true, false] {
+        let mut h = Harness::new(1_000_000, &UNIFORM);
+        h.submit_group(12, 6, 3);
+        while h.jobs[0].events.is_empty() {
+            h.round();
+        }
+        if !early {
+            h.round();
+            assert_eq!(h.batch.active.len(), 3);
+        }
+        h.jobs[0].left = true;
+        h.jobs[0].job.cancel_job();
+        h.settle();
+        assert_eq!(lock(&h.engine).forks, if early { 0 } else { 2 }, "early={early}");
+    }
+}
+
+#[test]
+fn a_client_that_leaves_ends_each_choice_in_one_pass() {
+    for rounds in 0..8 {
+        let mut h = Harness::new(1_000_000, &UNIFORM);
+        h.submit(4, 4, None, (0, false, false)).expect("peer");
+        h.submit_group(12, 40, 4);
+        for _ in 0..rounds {
+            h.round();
+        }
+        for tracked in &mut h.jobs[1..] {
+            tracked.left = true;
+            tracked.job.cancel_job();
+        }
+        h.round();
+        let b = &h.batch;
+        assert!(b.siblings.is_empty() && b.waiting.is_empty(), "rounds={rounds}");
+        assert!(b.active.values().all(|e| Arc::ptr_eq(&e.job, &h.jobs[0].job)), "rounds={rounds}");
+        h.settle();
+    }
+}
+
+/// The engine preempts a choice of the group. It resumes and ends with the same tokens.
+#[test]
+fn a_preempted_choice_resumes() {
+    let mut h = Harness::new(1_000_000, &UNIFORM);
+    h.submit_group(12, 9, 3);
+    while h.batch.active.len() < 3 {
+        h.round();
+    }
+    lock(&h.engine).preempt = true;
+    while h.batch.paused.is_empty() {
+        h.round();
+    }
+    h.settle();
 }
 
 /// The continuation of a held slot runs only the last output token and the new tokens: no close, no open.

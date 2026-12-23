@@ -35,6 +35,10 @@ if state_disk: ready["state_disk"] = True
 # has a request (the request stays held).
 append_mode = os.environ.get("FAKE_APPEND", "")
 if append_mode: ready["append"] = True
+# FAKE_FORK=1: an open with fork_from copies a request that just ended its prompt, so its prefill runs no row.
+# FAKE_FORK=cold takes the field and opens an ordinary request.
+fork_mode = os.environ.get("FAKE_FORK", "")
+if fork_mode: ready["fork"] = True
 # FAKE_FIT=STEP (cache, streams or context): the engine's start-time memory fit changed the layout (memory stage 2,
 # engine/serve/batched_serve.h BatchFitJson). The requested values come from the arguments; FAKE_SLOT_CONTEXTS is the
 # fitted layout and FAKE_FIT_CACHE_MIB the fitted cache budget. FAKE_FIT_REQUESTED=JSON replaces the requested object.
@@ -430,6 +434,12 @@ for line in sys.stdin:
             cached = len(ends[slot]) if repeats(slot) else 0
             ends[slot] = list(request["ids"])
         if state_disk: cached = max(cached, staged.pop(tuple(request["ids"]), 0))
+        if "fork_from" in command or "fork_children" in command:
+            assert fork_mode, "a fork field for an engine that has no fork"
+        if "fork_from" in command:
+            donor = active[command["fork_from"]]
+            assert donor["count"] == 1 and donor["request"]["ids"] == request["ids"], "the donor left its prompt end"
+            if fork_mode == "1": cached = len(request["ids"])
         if log:
             with open(log, "a") as file: file.write(f"{command['request_id']} {contexts[slot]}\n")
         prompts[command["request_id"]] = request["ids"]

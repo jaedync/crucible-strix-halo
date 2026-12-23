@@ -25,6 +25,7 @@ def configured(tmp_path, log_text, ready_after=10 ** 6):
     host = wire(tmp_path, runner=FakeRunner(), http=FakeHttp(ready_after=ready_after))
     repo = make_repo(tmp_path)
     (repo / "build/engine").mkdir(parents=True, exist_ok=True)
+    (repo / "build/crucible").write_text("#!/bin/sh\n")
     (repo / "build/engine/crucible").write_text("#!/bin/sh\n")
     (repo / ".crucible").mkdir()
     (repo / ".crucible/config.json").write_text("{}")

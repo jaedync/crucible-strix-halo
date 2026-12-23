@@ -1496,6 +1496,7 @@ class BatchSpecDecoder : public BatchMtpSlots {
     hooks.check = [](const crucible::ServeRequest& r) { return Check(r); };
     hooks.open = [this](uint64_t id, int slot, const crucible::ServeRequest& r, size_t cached) { Open(id, slot, r, cached); };
     hooks.extend = [this](uint64_t id, int slot, const crucible::ServeRequest& r, size_t live) { Extend(id, slot, r, live); };
+    hooks.fork = [this](uint64_t id, uint64_t donor) { Fork(states_.at(id), states_.at(donor)); };
     hooks.chunk = [this](uint64_t id, size_t start, int rows, bool bulk) { Chunk(states_.at(id), start, rows, bulk); };
     hooks.chunk_stacks = [this](uint64_t id, size_t start, int rows, int offset, bool skip_warm) {
       ChunkFromPromptStacks(states_.at(id), start, rows, offset, skip_warm);
@@ -1699,6 +1700,13 @@ class BatchSpecDecoder : public BatchMtpSlots {
     }
     held_.at(size_t(slot)).reset();
     Open(id, slot, r, live, kept);
+  }
+  // A fork runs no prompt row, so the trunk stack that First pairs with its first token comes from the donor. The MTP
+  // cache starts empty, as after a restore of the whole prompt. Drafts only: the output does not depend on it.
+  void Fork(State& s, const State& donor) {
+    if (s.dflash || !donor.have_carry) return;
+    Copy(carry_[s.slot], carry_[donor.slot], kWide);
+    s.have_carry = true;
   }
   void Open(uint64_t id, int slot, const crucible::ServeRequest& r, size_t cached,
             const std::optional<Kept>& kept = std::nullopt) {
@@ -3027,6 +3035,8 @@ class BatchedServeLoop {
   ready.kv_pool = session.UnifiedKvPoolOn();
   // An append goes on from decode-written rows. Exact mode promises the bits of a cold prefill, so it starts a new job.
   ready.append = pd.role.empty() && !crucible::NumericsExact();
+  // The fork shares the pages of the pool. It copies the state that a cold prefill leaves, so exact mode takes it too.
+  ready.fork = session.UnifiedKvPoolOn() && pd.role.empty();
   if (engine.LoopRequests()) {
     ready.loop = ",\"loop_request\":1,\"loop_max_passes\":" + std::to_string(engine.LoopMaxPasses());
     if (engine.LoopPassBanks() > 0) ready.loop += ",\"loop_pass_banks\":" + std::to_string(engine.LoopPassBanks());

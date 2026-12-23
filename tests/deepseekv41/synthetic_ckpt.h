@@ -54,6 +54,17 @@ struct SyntheticCkptOptions {
   uint32_t seed = 20261214u;
 };
 
+// The serve command that installs the identity Engram map. A plugin has its own copy of EngramIdentityMapForTest, so a
+// dlopen test sends the map as the server does.
+inline std::string IdentityEngramMapCommand(const DeepseekV41Config& cfg) {
+  std::string cmd = R"({"op":"set_engram_token_map","ids":[)";
+  for (int i = 0; i < cfg.geom.vocab_size; ++i) {
+    if (i) cmd += ',';
+    cmd += std::to_string(i % std::max(1, cfg.geom.engram_compressed_vocab_size));
+  }
+  return cmd + "]}";
+}
+
 inline void WriteSafetensorsFile(const std::filesystem::path& path, const std::vector<RawTensor>& tensors) {
   std::string hdr = "{";
   uint64_t off = 0;
