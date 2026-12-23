@@ -186,7 +186,10 @@ inline StateRootVerdict ContentProblem(const std::filesystem::path& real, uid_t 
   std::vector<std::string> foreign, other_owner;
   for (const auto& name : names) {
     struct stat info{};
-    if (::lstat((real / name).c_str(), &info) != 0) { foreign.push_back(name); continue; }
+    if (::lstat((real / name).c_str(), &info) != 0) {
+      if (errno != ENOENT) foreign.push_back(name);  // ENOENT: another engine just removed this unused folder
+      continue;
+    }
     if (name != "write-ledger" && !((name == "kv_pages_v1" || StateIdentityDirectoryName(name)) && S_ISDIR(info.st_mode)))
       foreign.push_back(name);
     else if (info.st_uid != uid) other_owner.push_back(name);

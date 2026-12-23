@@ -151,6 +151,8 @@ def _content_problem(real, uid):
     for name in names:
         try:
             st = os.lstat(os.path.join(real, name))
+        except FileNotFoundError:
+            continue  # a running engine just removed this unused folder
         except OSError:
             foreign.append(name)
             continue

@@ -177,13 +177,15 @@ class Glm5NextPagedKvManager {
       scfg.page_payload_bytes = geom_.page_payload_bytes;
       scfg.runtime_identity = crucible::nemochonk::KvPageSpillStore::ComputeRuntimeIdentity(
           opts_.spill_identity.empty() ? "glm5next-v1" : opts_.spill_identity);
-      spill_store_ = std::make_unique<crucible::nemochonk::KvPageSpillStore>(std::move(scfg));
-      if (pcfg.spill.thermal_gate_enabled) {
+      spill_store_ = crucible::nemochonk::KvPageSpillStore::Open(std::move(scfg));
+      if (spill_store_ && pcfg.spill.thermal_gate_enabled) {
         thermal_.Configure(spill_store_->PageDirectory());
         thermal_.StartSampler();
       }
-      const PoolClock init_clk = NowClock();
-      kv_pool_->RestoreDailyWrittenBytes(init_clk.day_id, spill_store_->ReadDailyLedger(init_clk.day_id));
+      if (spill_store_) {
+        const PoolClock init_clk = NowClock();
+        kv_pool_->RestoreDailyWrittenBytes(init_clk.day_id, spill_store_->ReadDailyLedger(init_clk.day_id));
+      }
     }
     slot_seq_map_.assign(std::max<size_t>(1u, size_t(opts_.max_slots)), 0);
   }

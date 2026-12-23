@@ -8,6 +8,7 @@
 #include "kv_spill_storage.h"
 #include "sha256.h"
 #include "state_private_dir.h"
+#include "state_siblings.h"
 
 #include <algorithm>
 #include <array>
@@ -19,13 +20,13 @@
 #include <cstdio>
 #include <cstring>
 #include <deque>
-#include <dirent.h>
 #include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <functional>
 #include <limits>
 #include <list>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <sstream>
@@ -627,6 +628,9 @@ struct SpillStoreConfig {
   // Runtime identity digest scoping checkpoint, numerics mode (exact/packed), MTP enabled,
   // ablation mode (stock/process/request), ablation sidecar SHA-256, and KV layout version.
   BlockDigest runtime_identity{};
+  // The age of the other identities' byte count while the disk cap has room (state_siblings.h).
+  double sibling_scan_seconds = 60;
+  std::function<void(const std::string&)> log;  // default stderr
 };
 
 struct CompletedSpill {
@@ -638,23 +642,45 @@ struct CompletedSpill {
 };
 
 // Asynchronous bounded SSD spill writer and verified reader for 64-token KV pages and GDP checkpoints.
+// max_disk_bytes covers the whole state folder: these files plus the folders of other identities that no live engine
+// holds (state_siblings.h). When another live engine holds this identity, the store is off: it reads and writes nothing.
 class KvPageSpillStore {
  public:
   explicit KvPageSpillStore(SpillStoreConfig cfg) : cfg_(std::move(cfg)) {
     if (cfg_.state_dir.empty()) throw std::invalid_argument("KvPageSpillStore state_dir is empty");
     if (cfg_.page_payload_bytes == 0) throw std::invalid_argument("KvPageSpillStore page_payload_bytes is zero");
+    if (!cfg_.log) cfg_.log = [](const std::string& line) { std::fprintf(stderr, "%s\n", line.c_str()); };
     const std::filesystem::path base = std::filesystem::path(cfg_.state_dir);
     auto opened = OpenPrivateDirectory(base, PrivateDirRule::Process(), /*make=*/true);
     if (!opened.Ok()) throw std::runtime_error("KvPageSpillStore: " + opened.message);
-    root_fd_ = std::move(opened.fd);
-
-    kv_root_fd_ = OpenOwnedSubdir(root_fd_.Get(), "kv_pages_v1");
-    const std::string id_dir = IdentityDirName(cfg_.runtime_identity);
-    dir_fd_ = OpenOwnedSubdir(kv_root_fd_.Get(), id_dir.c_str());
+    const std::string own = std::string(kKvPagesFolder) + "/" + IdentityDirName(cfg_.runtime_identity);
+    siblings_.emplace(std::move(opened.fd), own, cfg_.log, cfg_.sibling_scan_seconds);
+    auto hold = siblings_->Hold(cfg_.max_disk_bytes);
+    if (!hold.Ok()) {
+      // ENOENT: other engines removed the folder at each try. Both cases pass, so the engine runs without the tier.
+      if (!hold.busy && hold.error != ENOENT)
+        throw std::runtime_error("KvPageSpillStore: cannot open or lock " + own + ": " + std::strerror(hold.error));
+      cfg_.log("kv-pool: spill off reason=" +
+               (hold.busy ? std::string("locked") : "lock errno=" + std::to_string(hold.error)) + " dir=" + own);
+      return;
+    }
+    kv_root_fd_ = std::move(hold.parent);
+    dir_fd_ = std::move(hold.folder);
+    lock_ = std::move(hold.lock);
 
     ScanExistingFiles();
+    siblings_->Trim(disk_used_bytes_, 0, cfg_.max_disk_bytes, /*force=*/true);
+    DemoteProtectedToCapLocked();
+    EnforceDiskCapLocked(0);
     worker_ = std::thread([this] { WorkerLoop(); });
   }
+
+  // The store, or null when another live engine holds this identity (the pool then runs without a disk tier).
+  static std::unique_ptr<KvPageSpillStore> Open(SpillStoreConfig cfg) {
+    auto store = std::make_unique<KvPageSpillStore>(std::move(cfg));
+    return store->Enabled() ? std::move(store) : nullptr;
+  }
+  bool Enabled() const noexcept { return lock_.Valid(); }
 
   ~KvPageSpillStore() {
     {
@@ -689,7 +715,7 @@ class KvPageSpillStore {
 
   // A nested bind mount can put the page files on a different device from --state-dir.
   std::filesystem::path PageDirectory() const {
-    return std::filesystem::path(cfg_.state_dir) / "kv_pages_v1" / IdentityDirName(cfg_.runtime_identity);
+    return std::filesystem::path(cfg_.state_dir) / kKvPagesFolder / IdentityDirName(cfg_.runtime_identity);
   }
 
   std::string PageFileStem(const PageKey& key) const {
@@ -732,34 +758,19 @@ class KvPageSpillStore {
   // Enqueues an async write of `payload` (copied on host) for `page_id` and `key`.
   void EnqueueSpill(int32_t page_id, const PageKey& key, std::vector<uint8_t> payload, uint64_t day_id = 0,
                     bool is_protected = false) {
-    {
-      std::lock_guard<std::mutex> lock(mu_);
-      queue_.push_back(
-          SpillJob{page_id, /*is_gdp=*/false, is_protected, SpillTicket{}, day_id, key, std::move(payload)});
-    }
-    cv_.notify_one();
+    Enqueue(SpillJob{page_id, /*is_gdp=*/false, is_protected, SpillTicket{}, day_id, key, std::move(payload)});
   }
 
   // Enqueues an async write-through of a RAM-resident KV page charged through SpillBudget's auxiliary write path.
   void EnqueueWriteThrough(const PageKey& key, std::vector<uint8_t> payload, SpillTicket aux_ticket,
                            uint64_t day_id = 0, bool is_protected = true) {
-    {
-      std::lock_guard<std::mutex> lock(mu_);
-      queue_.push_back(
-          SpillJob{kInvalidPageId, /*is_gdp=*/false, is_protected, aux_ticket, day_id, key, std::move(payload)});
-    }
-    cv_.notify_one();
+    Enqueue(SpillJob{kInvalidPageId, /*is_gdp=*/false, is_protected, aux_ticket, day_id, key, std::move(payload)});
   }
 
   // Enqueues an async O(1) GDP checkpoint write charged through SpillBudget's auxiliary write path.
   void EnqueueGdpSpill(const PageKey& key, std::vector<uint8_t> payload, SpillTicket aux_ticket, uint64_t day_id = 0,
                        bool is_protected = false) {
-    {
-      std::lock_guard<std::mutex> lock(mu_);
-      queue_.push_back(
-          SpillJob{kInvalidPageId, /*is_gdp=*/true, is_protected, aux_ticket, day_id, key, std::move(payload)});
-    }
-    cv_.notify_one();
+    Enqueue(SpillJob{kInvalidPageId, /*is_gdp=*/true, is_protected, aux_ticket, day_id, key, std::move(payload)});
   }
 
   // Drains finished async spills in O(1) without blocking.
@@ -910,23 +921,17 @@ class KvPageSpillStore {
     uint64_t bytes = 0;
   };
 
-  static StateFd OpenOwnedSubdir(int parent_fd, const char* subdir) {
-    if (::mkdirat(parent_fd, subdir, 0700) != 0 && errno != EEXIST) {
-      throw std::runtime_error(std::string("KvPageSpillStore: cannot create ") + subdir);
-    }
-    const int sub_fd = ::openat(parent_fd, subdir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-    if (sub_fd < 0) throw std::runtime_error(std::string("KvPageSpillStore: cannot open ") + subdir);
-    StateFd fd(sub_fd);
-    struct stat st{};
-    if (::fstat(fd.Get(), &st) != 0 || st.st_uid != ::geteuid()) {
-      throw std::runtime_error(std::string("KvPageSpillStore: ownership check failed on ") + subdir);
-    }
-    if ((st.st_mode & 07777) != 0700) {
-      if (::fchmod(fd.Get(), 0700) != 0) {
-        throw std::runtime_error(std::string("KvPageSpillStore: cannot chmod 0700 on ") + subdir);
+  // A store that is off fails each write at once, so the pool frees the page and returns the budget ticket.
+  void Enqueue(SpillJob job) {
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      if (Enabled()) {
+        queue_.push_back(std::move(job));
+      } else {
+        completed_.push_back(CompletedSpill{job.page_id, job.is_gdp, job.aux_ticket, false, 0});
       }
     }
-    return fd;
+    (Enabled() ? cv_ : done_cv_).notify_one();
   }
 
   static bool WriteAll(int fd, const uint8_t* data, size_t bytes) {
@@ -991,17 +996,13 @@ class KvPageSpillStore {
   }
 
   void ScanExistingFiles() {
-    const int dup_fd = ::dup(dir_fd_.Get());
-    if (dup_fd < 0) return;
-    DIR* dir = ::fdopendir(dup_fd);
-    if (!dir) {
-      ::close(dup_fd);
-      return;
+    std::vector<std::string> names;
+    if (const int error = StateFolderNames(dir_fd_.Get(), names)) {
+      cfg_.log("state_disk walk_error dir=" + std::string(kKvPagesFolder) + "/" +
+               IdentityDirName(cfg_.runtime_identity) + " errno=" + std::to_string(error));
     }
     const uid_t my_uid = ::geteuid();
-    while (struct dirent* ent = ::readdir(dir)) {
-      const std::string name(ent->d_name);
-      if (name == "." || name == "..") continue;
+    for (const std::string& name : names) {
       if (name.find(".tmp.") != std::string::npos) {
         ::unlinkat(dir_fd_.Get(), name.c_str(), 0);
         continue;
@@ -1036,9 +1037,6 @@ class KvPageSpillStore {
         spilled_kv_bytes_ += bytes;
       }
     }
-    ::closedir(dir);
-    DemoteProtectedToCapLocked();
-    EnforceDiskCapLocked(0);
   }
 
   uint64_t ProtectedCapBytes() const noexcept { return cfg_.max_disk_bytes / 2; }
@@ -1056,7 +1054,7 @@ class KvPageSpillStore {
 
   void EnforceDiskCapLocked(uint64_t incoming) {
     while ((!probation_lru_.empty() || !protected_lru_.empty()) &&
-           (cfg_.max_disk_bytes < incoming || disk_used_bytes_ > cfg_.max_disk_bytes - incoming)) {
+           StateBytesOver(cfg_.max_disk_bytes, disk_used_bytes_, siblings_->Bytes(), incoming)) {
       DiskEntry victim;
       if (!probation_lru_.empty()) {
         victim = probation_lru_.front();
@@ -1150,6 +1148,9 @@ class KvPageSpillStore {
                          const uint8_t* payload, size_t payload_bytes, bool is_protected) {
     const uint64_t total_bytes = kHeaderBytes + payload_bytes + kDigestBytes;
     if (total_bytes > cfg_.max_disk_bytes || payload_bytes > std::numeric_limits<uint32_t>::max()) return false;
+    // The folders of other identities leave before any own page. Not under disk_mu_: a removal can take seconds.
+    siblings_->Trim(DiskUsedBytes(), total_bytes, cfg_.max_disk_bytes, /*force=*/false);
+    if (StateBytesOver(cfg_.max_disk_bytes, 0, siblings_->Bytes(), total_bytes)) return false;  // they could not leave
 
     std::array<uint8_t, kHeaderBytes> hdr{};
     std::memcpy(hdr.data(), magic, 8);
@@ -1251,9 +1252,10 @@ class KvPageSpillStore {
   }
 
   SpillStoreConfig cfg_;
-  StateFd root_fd_;
   StateFd kv_root_fd_;
   StateFd dir_fd_;
+  StateFd lock_;  // the hold on dir_fd_ (HoldStateIdentity); invalid: the store is off
+  std::optional<StateSiblings> siblings_;  // the constructor, then the worker thread
   std::atomic<uint64_t> tmp_seq_{1};
 
   std::mutex ledger_mu_;

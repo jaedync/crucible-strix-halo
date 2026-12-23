@@ -268,8 +268,12 @@ fn state_dir_has_no_foreign_files(path: &Path, my_uid: u32) -> Result<(), String
         .map_err(|e| format!("cannot read state folder {}: {e}", path.display()))?;
     for entry in entries {
         let entry = entry.map_err(|e| format!("cannot inspect entry in {}: {e}", path.display()))?;
-        let meta = std::fs::symlink_metadata(entry.path())
-            .map_err(|e| format!("cannot stat entry in {}: {e}", path.display()))?;
+        let meta = match std::fs::symlink_metadata(entry.path()) {
+            Ok(meta) => meta,
+            // A running engine just removed this unused identity folder.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("cannot stat entry in {}: {e}", path.display())),
+        };
         if meta.file_type().is_symlink() {
             return Err(format!("existing folder {} contains symlink {:?}", path.display(), entry.file_name()));
         }
