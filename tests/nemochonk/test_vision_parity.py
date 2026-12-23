@@ -316,7 +316,8 @@ if __name__ == "__main__":
     if "--gpu-fixture" in sys.argv:
         # Full NemoChonk vision dimensions (2048/16/6144/3072) with 2 layers for fast GPU check
         num_layers, hidden, heads, inner, text_dim = 2, 2048, 16, 6144, 3072
-        h, w = 56, 84
+        # 72 patches exercise a partially masked 16-key sub-tile, a masked second sub-tile, and a partial query wave.
+        h, w = (84, 168) if "--wmma" in sys.argv else (56, 84)
         rng = np.random.default_rng(7)
         rgb = rng.integers(0, 256, size=(h, w, 3), dtype=np.uint8)
         weights = make_synthetic_weights(99, num_layers, hidden, inner, text_dim)
