@@ -165,6 +165,110 @@ class Inkling2GatedSidecarTest(unittest.TestCase):
             sha = hashlib.sha256(out_path.read_bytes()).hexdigest()
             self.assertEqual(len(sha), 64)
 
+    def test_source_stat_regular_size_and_oserror_fail_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            out_path = tmp_dir / "out.safetensors"
+            # Missing source file -> clean exit 1, no unhandled OSError traceback.
+            rc_missing = MOD.main(["convert", str(tmp_dir / "missing.safetensors"), str(out_path)])
+            self.assertEqual(rc_missing, 1)
+            # Directory as source -> rejected before read_bytes().
+            rc_dir = MOD.main(["convert", str(tmp_dir), str(out_path)])
+            self.assertEqual(rc_dir, 1)
+            # Oversized (> 16 MiB) sparse source file -> rejected by stat() size check.
+            big_src = tmp_dir / "too_big.safetensors"
+            with open(big_src, "wb") as fh:
+                fh.truncate(16 * 1024 * 1024 + 1)
+            rc_big = MOD.main(["convert", str(big_src), str(out_path), "--allow-unverified-source"])
+            self.assertEqual(rc_big, 1)
+            self.assertFalse(out_path.exists())
+
+    def test_refuse_in_repo_blocks_symlink_pointing_outside(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            fake_repo = tmp_dir / "repo"
+            fake_repo.mkdir()
+            outside = tmp_dir / "outside.safetensors"
+            in_repo_link = fake_repo / "escape.safetensors"
+            in_repo_link.symlink_to(outside)
+            old_root = MOD.REPO_ROOT
+            MOD.REPO_ROOT = fake_repo.resolve()
+            try:
+                with self.assertRaises(MOD.SidecarError):
+                    MOD._refuse_in_repo(in_repo_link)
+            finally:
+                MOD.REPO_ROOT = old_root
+
+    def test_dangling_symlink_and_atomic_overwrite(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            src_path = tmp_dir / "src.safetensors"
+            src_path.write_bytes(_build_synthetic_satellitedown(visits=MOD.VISITS, hidden=MOD.HIDDEN))
+
+            # Dangling symlink must be refused without --overwrite.
+            dangling_target = tmp_dir / "never_created.safetensors"
+            dangling_link = tmp_dir / "dangling.safetensors"
+            dangling_link.symlink_to(dangling_target)
+            rc_refused = MOD.main([
+                "convert", str(src_path), str(dangling_link), "--ungated", "--allow-unverified-source"
+            ])
+            self.assertEqual(rc_refused, 1)
+            self.assertTrue(dangling_link.is_symlink())
+            self.assertFalse(dangling_target.exists())
+
+            # With --overwrite, replace the symlink atomically without following it.
+            rc_replaced = MOD.main([
+                "convert", str(src_path), str(dangling_link), "--ungated", "--allow-unverified-source", "--overwrite"
+            ])
+            self.assertEqual(rc_replaced, 0)
+            self.assertFalse(dangling_link.is_symlink())
+            self.assertTrue(dangling_link.is_file())
+            self.assertFalse(dangling_target.exists())
+
+            # Atomic overwrite must preserve existing file if new_file() fails.
+            existing = tmp_dir / "existing.safetensors"
+            existing.write_bytes(b"KEEP_EXISTING_BYTES")
+            orig_new_file = MOD.new_file
+
+            def failing_new_file(_path):
+                raise OSError("simulated disk full")
+
+            MOD.new_file = failing_new_file
+            try:
+                rc_fail = MOD.main([
+                    "convert", str(src_path), str(existing), "--ungated", "--allow-unverified-source", "--overwrite"
+                ])
+            finally:
+                MOD.new_file = orig_new_file
+            self.assertEqual(rc_fail, 1)
+            self.assertEqual(existing.read_bytes(), b"KEEP_EXISTING_BYTES")
+
+    def test_rejects_json_booleans_in_shape_and_offsets(self):
+        def make_raw(header_obj: dict[str, object], payload: bytes) -> bytes:
+            text = json.dumps(header_obj, separators=(",", ":")).encode("utf-8")
+            return struct.pack("<Q", len(text)) + text + payload
+
+        raw_bad_shape = make_raw(
+            {"gate": {"dtype": "F32", "shape": [True], "data_offsets": [0, 4]}},
+            struct.pack("<1f", 1.0),
+        )
+        with self.assertRaises(MOD.SidecarError):
+            MOD._parse_safetensors(raw_bad_shape)
+
+        raw_bad_offsets_0 = make_raw(
+            {"gate": {"dtype": "F32", "shape": [1], "data_offsets": [False, 4]}},
+            struct.pack("<1f", 1.0),
+        )
+        with self.assertRaises(MOD.SidecarError):
+            MOD._parse_safetensors(raw_bad_offsets_0)
+
+        raw_bad_offsets_1 = make_raw(
+            {"gate": {"dtype": "F32", "shape": [1], "data_offsets": [0, True]}},
+            struct.pack("<1f", 1.0),
+        )
+        with self.assertRaises(MOD.SidecarError):
+            MOD._parse_safetensors(raw_bad_offsets_1)
+
 
 if __name__ == "__main__":
     unittest.main()

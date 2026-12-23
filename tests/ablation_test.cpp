@@ -621,6 +621,50 @@ void TestGatedAblationFormatAndRef() {
     trunc.resize(trunc.size() - 8);
     rejects_geom(trunc, ink_geom, "payload");
   }
+  {
+    // HIGH-1 regression: linear a/b tensors on post_attn / post_mlp must be rejected
+    // by ParseAblation (Flash-Next/Qwen4 allow_extended=true), ParseAblationForGeometry,
+    // and LoadEngineAblationFile (unpinned crucible.ablate.3).
+    const std::string meta_v3 = "\"format\":\"crucible.ablate.3\"";
+    std::vector<Tensor> linear_post_attn = Pair(0, "post_attn", 1.0f);
+    std::vector<Tensor> linear_post_mlp = Pair(0, "post_mlp", 1.0f);
+    Rejects(Safetensors(linear_post_attn, "", meta_v3), "crucible.ablate.4");
+    Rejects(Safetensors(linear_post_mlp, "", meta_v3), "crucible.ablate.4");
+
+    // Combined unpinned crucible.ablate.3 file matching the exact review repro.
+    std::vector<Tensor> combined = Pair(0, "attn", 1.0f);
+    for (const Tensor& t : linear_post_attn) combined.push_back(t);
+    for (const Tensor& t : linear_post_mlp) combined.push_back(t);
+    const std::vector<uint8_t> combined_bytes = Safetensors(combined, "", meta_v3);
+    Rejects(combined_bytes, "crucible.ablate.4");
+
+    // Also verify Inkling2 geometry (allow_post_conv=true) rejects linear a/b on post_attn.
+    const std::vector<Tensor> ink_lin_post = {
+        {gkey(0, "post_attn", "a"), "F32", {2304}, r0},
+        {gkey(0, "post_attn", "b"), "F32", {2304}, r0},
+    };
+    rejects_geom(Safetensors(ink_lin_post, "", meta_v3), ink_geom, "crucible.ablate.4");
+
+    const std::string tmp_path = "/tmp/ablation_test_linear_post_conv.safetensors";
+    struct Cleanup {
+      std::string p;
+      ~Cleanup() { std::remove(p.c_str()); }
+    } cleanup{tmp_path};
+    {
+      std::ofstream out(tmp_path, std::ios::binary | std::ios::trunc);
+      assert(out.good());
+      out.write(reinterpret_cast<const char*>(combined_bytes.data()), std::streamsize(combined_bytes.size()));
+      assert(out.good());
+    }
+    bool threw = false;
+    try {
+      (void)crucible::LoadEngineAblationFile(tmp_path);
+    } catch (const std::invalid_argument& e) {
+      assert(std::strstr(e.what(), "crucible.ablate.4") != nullptr);
+      threw = true;
+    }
+    assert(threw);
+  }
 
   // Exact CPU reference vs FP64 reference across all gate regimes:
   // (a) detector fires + clamped positive, (b) detector below threshold -> 0-ULP untouched,

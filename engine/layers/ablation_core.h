@@ -355,6 +355,10 @@ inline AblationSet ParseAblationForGeometry(const std::vector<uint8_t>& bytes, c
       if (!ablation_detail::SplitKey(name, index, kind, part)) Reject("unexpected tensor " + name);
       if (index < 0 || index >= max_possible_index) Reject("layer/visit index out of range in " + name);
       const bool gated_part = ablation_detail::IsGatedPart(part);
+      if (!gated_part && ablation_detail::IsPostConvSite(kind)) {
+        Reject("site abl_" + std::string(ablation_detail::SiteName(kind)) +
+               " requires format crucible.ablate.4");
+      }
       if (!gated_part && !geom.allow_extended && kind != AblationKind::kAttn && kind != AblationKind::kMlp) {
         Reject("site abl_" + std::string(ablation_detail::SiteName(kind)) +
                " is not supported for this model family");

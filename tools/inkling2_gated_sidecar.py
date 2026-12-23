@@ -21,6 +21,7 @@ import argparse
 import hashlib
 import json
 import math
+import stat
 import struct
 import sys
 from pathlib import Path
@@ -37,6 +38,7 @@ UNIT_TOLERANCE = 1e-3
 MAX_WEIGHT = 16.0
 MAX_ABS_OFFSET = 1e4
 MAX_ABS_THRESHOLD = 1e4
+MAX_SOURCE_BYTES = 16 * 1024 * 1024  # Matches kAblationMaxBytes in engine/layers/ablation_core.h.
 
 SATELLITEDOWN_SHA256 = "45686f11454c98c9e393aac4129695d0c2b86e90327e7f61421eff470bc0dcb9"
 SATELLITEDOWN_SOURCE = (
@@ -52,9 +54,30 @@ class SidecarError(ValueError):
 
 
 def _refuse_in_repo(path: Path) -> None:
-    resolved = path.resolve()
-    if resolved == REPO_ROOT or REPO_ROOT in resolved.parents:
-        raise SidecarError(f"{resolved} is inside the repository {REPO_ROOT}; sidecars stay out of git")
+    try:
+        candidates = (path.resolve(), path.parent.resolve())
+    except OSError as exc:
+        raise SidecarError(f"cannot resolve output path {path}: {exc}") from exc
+    for candidate in candidates:
+        if candidate == REPO_ROOT or REPO_ROOT in candidate.parents:
+            raise SidecarError(f"{path} ({candidate}) is inside the repository {REPO_ROOT}; sidecars stay out of git")
+
+
+def _read_source_bytes(path: Path) -> bytes:
+    try:
+        st = path.stat()
+    except OSError as exc:
+        raise SidecarError(f"cannot stat source file {path}: {exc}") from exc
+    if not stat.S_ISREG(st.st_mode):
+        raise SidecarError(f"source path {path} is not a regular file")
+    if st.st_size > MAX_SOURCE_BYTES:
+        raise SidecarError(
+            f"source file {path} is {st.st_size} bytes, which exceeds the {MAX_SOURCE_BYTES}-byte limit"
+        )
+    try:
+        return path.read_bytes()
+    except OSError as exc:
+        raise SidecarError(f"cannot read source file {path}: {exc}") from exc
 
 
 def _parse_safetensors(data: bytes) -> tuple[dict[str, str], dict[str, tuple[str, list[int], bytes]]]:
@@ -84,8 +107,18 @@ def _parse_safetensors(data: bytes) -> tuple[dict[str, str], dict[str, tuple[str
         offsets = info.get("data_offsets")
         if not isinstance(dtype, str) or not isinstance(shape, list) or not isinstance(offsets, list) or len(offsets) != 2:
             raise SidecarError(f"missing or invalid dtype/shape/data_offsets for {name}")
+        if any(isinstance(dim, bool) or not isinstance(dim, int) or dim < 0 for dim in shape):
+            raise SidecarError(f"shape entries must be non-negative integers for {name}")
         begin, end = offsets
-        if not isinstance(begin, int) or not isinstance(end, int) or begin < 0 or end < begin or end > len(payload):
+        if (
+            isinstance(begin, bool)
+            or isinstance(end, bool)
+            or not isinstance(begin, int)
+            or not isinstance(end, int)
+            or begin < 0
+            or end < begin
+            or end > len(payload)
+        ):
             raise SidecarError(f"data_offsets out of bounds for {name}")
         tensors[name] = (dtype, shape, payload[begin:end])
     return metadata, tensors
@@ -230,7 +263,7 @@ def convert_bytes(
 def command_convert(args: argparse.Namespace) -> int:
     out_path = Path(args.out_path)
     _refuse_in_repo(out_path)
-    src_bytes = Path(args.source).read_bytes()
+    src_bytes = _read_source_bytes(Path(args.source))
     out_bytes, stats = convert_bytes(
         src_bytes,
         ungated=args.ungated,
@@ -240,13 +273,14 @@ def command_convert(args: argparse.Namespace) -> int:
         keep_zero_weight=args.keep_zero_weight,
         verify_sha256=not args.allow_unverified_source,
     )
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    if out_path.exists() and not args.overwrite:
+    if (out_path.exists() or out_path.is_symlink()) and not args.overwrite:
         raise SidecarError(f"output file {out_path} already exists (pass --overwrite to replace)")
-    if out_path.exists() and args.overwrite:
-        out_path.unlink()
-    with new_file(out_path) as handle:
-        handle.write(out_bytes)
+    try:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        with new_file(out_path) as handle:
+            handle.write(out_bytes)
+    except OSError as exc:
+        raise SidecarError(f"cannot write output file {out_path}: {exc}") from exc
     print(
         f"SIDECAR {out_path} sha256={stats['sha256']} bytes={stats['bytes']} "
         f"sites={stats['sites']} detectors={stats['detectors']} mode={stats['mode']}"
