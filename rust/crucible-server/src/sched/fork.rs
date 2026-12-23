@@ -6,6 +6,7 @@ use super::backend::Shared;
 use super::batch::Batch;
 use super::error::SchedResult;
 use super::job::SchedJob;
+use super::lines::int_of;
 use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Weak};
@@ -58,17 +59,23 @@ impl Shared {
 impl Batch {
     /// Take a job from the queue. Its siblings wait beside the queue, so they do not block later requests.
     pub(super) fn accept(&mut self, job: Arc<SchedJob>) {
-        self.arrivals += 1;
-        for job in group(&job) {
-            job.arrival.store(self.arrivals, Ordering::Relaxed);
-        }
+        self.stamp(&job);
         self.siblings.extend(job.take_siblings());
         self.waiting.push_back(job);
     }
 
+    /// Give a request its place in the arrival order.
+    pub(super) fn stamp(&mut self, job: &Arc<SchedJob>) {
+        self.arrivals += 1;
+        for job in group(job) {
+            job.arrival.store(self.arrivals, Ordering::Relaxed);
+        }
+    }
+
     /// The slot of this job stays at the end of its prompt long enough for its siblings to copy it.
     pub(super) fn forks(&self, leader: &SchedJob) -> bool {
-        self.shared.can_fork() && leader.loop_passes() == 0 && leader.max_tokens() > 1
+        let held_at_first = int_of(leader.payload.fields.get("pause_at")) == Some(1);
+        self.shared.can_fork() && leader.loop_passes() == 0 && leader.max_tokens() > 1 && !held_at_first
     }
 
     /// The number of siblings that will fork this job. The engine then keeps its last prompt output for them.
@@ -98,14 +105,22 @@ impl Batch {
         }
     }
 
-    /// The slot of a fork, or None when no slot is free or an earlier request has the first right to it.
+    /// The slot of a fork, or None when earlier requests have the first right to each free slot of that size.
     fn fork_slot(&self, job: &SchedJob) -> Option<i64> {
         if self.kv_pool_blocked || !self.paused.is_empty() {
             return None;
         }
         let slot = self.slot_for(job)?;
-        let mut earlier = self.waiting.iter().filter(|other| other.arrived() < job.arrived() && !other.is_cancelled());
-        (!earlier.any(|other| self.slot_for(other) == Some(slot))).then_some(slot)
+        let free = self.free_contexts.iter().filter(|context| **context == slot).count();
+        let earlier = self.waiting.iter().filter(|other| other.arrived() < job.arrived() && !other.is_cancelled());
+        (earlier.filter(|other| self.slot_for(other) == Some(slot)).count() < free).then_some(slot)
+    }
+
+    /// A sibling that opens as an ordinary request keeps the place of its request. A leader can pass a job that waits for
+    /// a larger slot, but its siblings must not go in front of that job again and again.
+    fn wait_in_order(&mut self, job: Arc<SchedJob>) {
+        let place = self.waiting.iter().rposition(|other| other.arrived() <= job.arrived()).map_or(0, |last| last + 1);
+        self.waiting.insert(place, job);
     }
 
     /// Runs before each decode step: a leader is a valid source only until its first one.
@@ -115,7 +130,6 @@ impl Batch {
         }
         let parked: VecDeque<Arc<SchedJob>> = std::mem::take(&mut self.siblings);
         let mut progress = false;
-        let mut ordinary = vec![];
         for job in parked {
             if job.is_cancelled() {
                 self.forget_job(&job);
@@ -130,20 +144,14 @@ impl Batch {
                         Some(slot) => {
                             self.open_with(&job, slot, None, Some(id))?;
                         }
-                        None => ordinary.push(job),
+                        None => self.wait_in_order(job),
                     }
                 }
                 Leader::Passed => {
                     progress = true;
-                    ordinary.push(job);
+                    self.wait_in_order(job);
                 }
             }
-        }
-        // They keep the place of their request. A leader can pass a job that waits for a larger slot, but its siblings
-        // must not go in front of that job again and again.
-        for job in ordinary {
-            let place = self.waiting.iter().position(|other| other.arrived() > job.arrived());
-            self.waiting.insert(place.unwrap_or(self.waiting.len()), job);
         }
         Ok(progress)
     }

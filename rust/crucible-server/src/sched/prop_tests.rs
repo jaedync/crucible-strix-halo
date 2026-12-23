@@ -1064,6 +1064,18 @@ fn a_stream_of_groups_does_not_starve_an_older_request() {
     }
 }
 
+/// An older request that cannot open yet (its grammar compiles) keeps one slot. The siblings fork into the others.
+#[test]
+fn a_request_that_waits_does_not_stop_forks_into_other_slots() {
+    for (contexts, n) in [(&[64; 8][..], 4), (&[64; 3][..], 2)] {
+        let mut h = Harness::with_fork(1_000_000, contexts, true);
+        h.submit(4, 4, None, (3, false, false)).expect("the grammar compiles");
+        h.submit_group(20, 6, n);
+        h.settle();
+        assert_eq!(lock(&h.engine).forks, n - 1, "{} slots", contexts.len());
+    }
+}
+
 /// The donor leaves right after the forks. Its children go on.
 #[test]
 fn a_cancelled_leader_does_not_stop_its_siblings() {
