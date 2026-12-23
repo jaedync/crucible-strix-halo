@@ -515,6 +515,19 @@ fn a_client_that_leaves_cancels_each_choice() {
     }
 }
 
+/// A continuation or a retry that a choice adds stops with the request, also when it comes after the cancel.
+#[test]
+fn a_cancelled_request_stops_the_added_jobs() {
+    let [early, late] = [Arc::new(Live::default()), Arc::new(Live::default())];
+    let group = super::super::choices::Group::default();
+    group.add(&(early.clone() as JobRef));
+    assert!(!early.cancelled.load(Ordering::SeqCst));
+    group.cancel();
+    assert!(early.cancelled.load(Ordering::SeqCst));
+    group.add(&(late.clone() as JobRef));
+    assert!(late.cancelled.load(Ordering::SeqCst));
+}
+
 #[test]
 fn a_failed_write_cancels_each_choice() {
     for n in [1, 3] {

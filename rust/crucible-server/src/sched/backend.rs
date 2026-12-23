@@ -595,6 +595,9 @@ impl PixelFiles for crate::vision::pixel_files::PixelFiles {
     fn remove(&self) {
         let _ = crate::vision::pixel_files::PixelFiles::remove(self);
     }
+    fn share(&self) -> Option<Box<dyn PixelFiles>> {
+        Some(Box::new(crate::vision::pixel_files::PixelFiles::share(self)))
+    }
 }
 
 impl PixelStore for crate::vision::pixel_files::PixelStore {
@@ -1439,7 +1442,11 @@ pub fn build_job(
     let (markers, tool_seqs) = phase_fields(&config, request, options, ids, think_open, &mut policy)?;
     let mut pixels = None;
     if !request.images.is_empty() {
-        let files = shared.pixels.write(&request.images)?;
+        // The choices of one request have the same images.
+        let files = match options.fork_of.as_ref().and_then(|leader| leader.pixels.as_ref()?.share()) {
+            Some(files) => files,
+            None => shared.pixels.write(&request.images)?,
+        };
         let paths = files.paths();
         if options.image_offsets.len() != request.images.len() || paths.len() != request.images.len() {
             files.remove();

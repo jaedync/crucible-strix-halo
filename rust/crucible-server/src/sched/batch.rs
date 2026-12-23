@@ -294,6 +294,8 @@ pub struct Batch {
     pub waiting: VecDeque<Arc<SchedJob>>,
     /// Choices 1.. of n > 1 requests whose leader has no first token yet (fork.rs).
     pub(super) siblings: VecDeque<Arc<SchedJob>>,
+    /// The requests that the worker took from the queue.
+    pub(super) arrivals: u64,
     pub paused: VecDeque<PausedJob>,
     pub completion_epoch: u64,
     /// Temporary holder while resuming a paused job across `open_resumed` -> `run_command`.
@@ -386,6 +388,7 @@ impl Batch {
             active: IndexMap::new(),
             waiting: VecDeque::new(),
             siblings: VecDeque::new(),
+            arrivals: 0,
             paused: VecDeque::new(),
             completion_epoch: 0,
             resuming_job: None,

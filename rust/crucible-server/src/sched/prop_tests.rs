@@ -1035,6 +1035,35 @@ fn two_groups_on_too_few_slots_end_all_their_choices() {
     assert_eq!(h.jobs.len(), 7);
 }
 
+/// The rounds until a request opens that waits for the large slot while requests for the small slots keep coming.
+fn rounds_until_old_job_opens(n: usize, max_tokens: i64, fork: bool) -> Option<usize> {
+    let mut h = Harness::with_fork(1_000_000, &[64, 16, 16], fork);
+    h.submit(40, 20, None, (0, false, false)).expect("the large slot");
+    for _ in 0..12 {
+        h.round();
+    }
+    h.submit(40, 5, None, (0, false, false)).expect("the old job");
+    h.round();
+    (0..800).find(|_| {
+        if h.batch.waiting.len() + h.batch.siblings.len() + h.shared.jobs.qsize() < 2 {
+            h.submit_group(4, max_tokens, n);
+        }
+        h.round();
+        !h.jobs[1].events.is_empty()
+    })
+}
+
+/// The siblings that open as ordinary requests keep the place of their request.
+#[test]
+fn a_stream_of_groups_does_not_starve_an_older_request() {
+    for (n, max_tokens) in [(2, 6), (3, 2), (3, 6), (3, 12)] {
+        for fork in [true, false] {
+            let rounds = rounds_until_old_job_opens(n, max_tokens, fork);
+            assert!(rounds.is_some_and(|r| r < 200), "n={n} max_tokens={max_tokens} fork={fork}: {rounds:?}");
+        }
+    }
+}
+
 /// The donor leaves right after the forks. Its children go on.
 #[test]
 fn a_cancelled_leader_does_not_stop_its_siblings() {

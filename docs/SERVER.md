@@ -558,6 +558,7 @@ With `--state-dir`, states also go to the disk and stay over a restart
 The server runs the prompt one time. It then decodes the choices in parallel, and each choice uses one stream.
 
 - The limit is the smaller of `--streams` and `16`. Another value gets HTTP 400. The message names the active `--streams` value.
+  `/tokenize` and `/apply-template` check `n` in the same way and do not use it.
 - Choice `i` uses the seed `seed + i` (modulo 2^64). Without a `seed`, each choice gets its own random seed.
   Each choice reports its `seed` and its `timings`: in the choice object, or in the choice of its last chunk in a stream.
 - With `temperature: 0`, the choices are equal. The server accepts the request.
@@ -567,6 +568,7 @@ The server runs the prompt one time. It then decodes the choices in parallel, an
 - `usage.prompt_tokens` counts the prompt one time. `usage.completion_tokens` is the sum of the choices.
   With `include_usage`, a stream sends one usage chunk at its end. `crucible_metrics` is a list with one item for each choice.
 - An error in one choice ends the request with that error. A client that disconnects cancels all choices.
+  A client that closes only its sending side counts as disconnected.
 - The request waits in the queue as one request and reserves its prompt one time.
   When fewer streams are free than `n`, the other choices start as streams become free.
 
@@ -1036,8 +1038,8 @@ The server uses this for the choices of a request with `n` above 1.
 4. The next `prefill` runs no row. It draws the first token of the copy from the kept logits with the seed and the grammar of the copy.
 
 `fork_from` is a request, not a condition. When the engine cannot copy the slot, it opens an ordinary request, and `cached_tokens` gives
-the rows that the cache had. Causes are a source that is gone or already decoded, other `ids`, another tenant (ablation, expert route, adapter),
-an image prompt, or too few free pages. The source and its copies are independent: each can end, stop or pause without an effect on the others.
+the rows that the cache had. Causes are a source that is gone or already decoded, other `ids` or images, another tenant (ablation, expert route,
+adapter), `cache_control: "bypass"`, loop passes, or too few free pages. The source and its copies are independent: each can end, stop or pause without an effect on the others.
 
 Both modes use exact target verification.
 Positive temperature applies top-k, top-p, and min-p in that order, then normalizes the probabilities.

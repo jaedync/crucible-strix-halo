@@ -108,7 +108,7 @@ impl Batch {
             .map_or(0, |n| stable.min(n as usize) / grid * grid);
         // Siblings that cannot fork read this prefix after the leader's prompt. A fork copies the slot, and a cut would
         // only change the prefill chunks of the leader.
-        let siblings = self.siblings.iter().filter(|_| !self.shared.can_fork());
+        let siblings = self.siblings.iter().filter(|s| !s.leader().is_some_and(|leader| self.forks(&leader)));
         let peers = self.waiting.iter().chain(siblings);
         let cut = peers.map(|other| common_rows(job, other, stable, grid)).max().unwrap_or(0);
         if cut > marked {

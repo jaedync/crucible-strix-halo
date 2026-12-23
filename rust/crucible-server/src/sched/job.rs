@@ -12,6 +12,10 @@ use std::sync::{Arc, Mutex, Weak};
 pub trait PixelFiles: Send + Sync {
     fn paths(&self) -> Vec<String>;
     fn remove(&self);
+    /// The same files for one more job. They stay until each owner removed them. None: write new files.
+    fn share(&self) -> Option<Box<dyn PixelFiles>> {
+        None
+    }
 }
 
 /// server/backend.py: Job
@@ -36,6 +40,8 @@ pub struct SchedJob {
     /// takes them.
     pub(super) fork_of: Option<Weak<SchedJob>>,
     siblings: Mutex<Vec<Arc<SchedJob>>>,
+    /// The place of the request in the order in which the worker took the requests. A group has one place.
+    pub(super) arrival: AtomicU64,
     /// True when the loaded engine runs fresh prompt prefill with native experts (`think_moe_start` ready).
     pub native_think_prefill: bool,
     pub tool_match: Mutex<usize>,
@@ -102,6 +108,7 @@ impl SchedJob {
             tool_seqs: parts.tool_seqs,
             fork_of: parts.fork_of,
             siblings: Mutex::new(vec![]),
+            arrival: AtomicU64::new(0),
             native_think_prefill: parts.native_think_prefill,
             tool_match: Mutex::new(tool_match),
             session_key: AtomicU64::new(0),

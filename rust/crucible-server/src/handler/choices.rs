@@ -9,6 +9,7 @@ use crucible_chat::surrogates;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender};
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 /// The frames that can wait for a slow client. A full channel holds the choices, as a full socket does.
@@ -19,11 +20,34 @@ enum Message {
     End(usize, Res<ChoiceEnd>),
 }
 
+/// Every job of the request, also the continuations and retries that a choice adds. When the request ends early, all of
+/// them stop at once, and a job that comes later stops immediately.
+#[derive(Default)]
+pub(super) struct Group {
+    gone: AtomicBool,
+    jobs: Mutex<Vec<JobRef>>,
+}
+
+impl Group {
+    pub(super) fn add(&self, job: &JobRef) {
+        let mut jobs = self.jobs.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.gone.load(Ordering::SeqCst) {
+            job.cancel();
+        }
+        jobs.push(job.clone());
+    }
+
+    pub(super) fn cancel(&self) {
+        let jobs = self.jobs.lock().unwrap_or_else(PoisonError::into_inner);
+        self.gone.store(true, Ordering::SeqCst);
+        jobs.iter().for_each(|job| job.cancel());
+    }
+}
+
 /// The wire of one choice.
 struct ChoiceConn {
     messages: SyncSender<Message>,
-    /// The request ended without this choice.
-    gone: Arc<AtomicBool>,
+    group: Arc<Group>,
 }
 
 impl Conn for ChoiceConn {
@@ -36,7 +60,7 @@ impl Conn for ChoiceConn {
         self.messages.send(Message::Frame(data.to_vec())).map_err(|_| Fail::Gone("BrokenPipeError"))
     }
     fn client_gone(&mut self) -> bool {
-        self.gone.load(Ordering::SeqCst)
+        self.group.gone.load(Ordering::SeqCst)
     }
     fn read_body(&mut self, _: usize) -> Res<Vec<u8>> {
         Ok(vec![])
@@ -81,6 +105,7 @@ impl Choice<'_> {
         let _block = surrogates::Scope::request();
         surrogates::set(self.surrogates);
         let messages = self.conn.messages.clone();
+        let group = self.conn.group.clone();
         let wire = Wire {
             conn: Box::new(self.conn),
             response_started: false,
@@ -93,6 +118,7 @@ impl Choice<'_> {
         };
         let incoming = Incoming { command: "POST".into(), path: String::new(), headers: None };
         let mut handler = Handler::new(self.service, wire, incoming);
+        handler.group = Some(group);
         let (request, shared) = (&self.request, self.shared);
         let run = || handler.serve_choice(request, shared, self.base, self.index);
         let end = catch_unwind(AssertUnwindSafe(run)).unwrap_or_else(|_| Err(Fail::unexpected("Panic", "a choice")));
@@ -143,7 +169,8 @@ impl Handler<'_> {
         }
         *started = self.out().headers_sent;
         self.wire.last_write = monotonic();
-        let gone = Arc::new(AtomicBool::new(false));
+        let group = Arc::new(Group::default());
+        jobs.iter().for_each(|job| group.add(job));
         let tokens = AtomicUsize::new(0);
         let (messages, frames) = sync_channel(WAITING_FRAMES);
         let count = jobs.len();
@@ -156,7 +183,7 @@ impl Handler<'_> {
                 request,
                 job,
                 base: base.clone(),
-                conn: ChoiceConn { messages: messages.clone(), gone: gone.clone() },
+                conn: ChoiceConn { messages: messages.clone(), group: group.clone() },
                 client_request_id: self.wire.client_request_id.clone(),
                 log: self.wire.log.clone(),
                 tokens: &tokens,
@@ -178,9 +205,8 @@ impl Handler<'_> {
                 }
             };
             if result.is_err() {
-                // The scope waits for the threads. The receiver is closed, and idle() of each choice reads gone.
-                gone.store(true, Ordering::SeqCst);
-                self.wire.jobs.iter().for_each(|job| job.cancel());
+                // The scope waits for the threads. The receiver is closed, and idle() of each choice reads the group.
+                group.cancel();
             }
             result
         });

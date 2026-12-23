@@ -246,6 +246,8 @@ pub struct Handler<'s> {
     client_checked: f64,
     /// The tokens of the choices of an n > 1 request.
     choice_tokens: usize,
+    /// The request of this choice (n > 1).
+    group: Option<Arc<choices::Group>>,
 }
 
 enum Outcome {
@@ -267,7 +269,15 @@ impl<'s> Handler<'s> {
             on_read: None,
             client_checked: monotonic(),
             choice_tokens: 0,
+            group: None,
         }
+    }
+
+    fn push_job(&mut self, job: JobRef) {
+        if let Some(group) = &self.group {
+            group.add(&job);
+        }
+        self.wire.jobs.push(job);
     }
 
     fn headers(&self) -> Headers {
@@ -922,7 +932,7 @@ impl<'s> Handler<'s> {
         let job = service
             .backend
             .submit_checked(&prompt_ids, &request, &first_options, &mut || self.wire.conn.client_gone())?;
-        self.wire.jobs.push(job);
+        self.push_job(job);
         let sink = self.adapter.as_ref().map(|a| a.sink(&request, &self.api_body));
         let mut output = CompletionResponse::new(service, &request, &prompt_ids, sink)?;
         output.adapted = adapted;
@@ -1077,7 +1087,7 @@ impl<'s> Handler<'s> {
             &continuation_request(request, room, prompt_ids, Some(false)),
             &opts,
         )?;
-        self.wire.jobs.push(next);
+        self.push_job(next);
         Ok(Some(continuation))
     }
 
@@ -1164,7 +1174,7 @@ impl<'s> Handler<'s> {
         constraint_start(request, prompt_ids, &mut opts);
         let ids = concat(prompt_ids, &self.out().ids);
         let next = service.backend.submit(&ids, &follow, &opts)?;
-        self.wire.jobs.push(next);
+        self.push_job(next);
         Ok(Some(Outcome::Continued))
     }
 
@@ -1265,7 +1275,7 @@ impl<'s> Handler<'s> {
             first.cancel();
             service.backend.submit(&continuation, &follow, &opts)?
         };
-        self.wire.jobs.push(next);
+        self.push_job(next);
         Ok(Some(continuation))
     }
 }
