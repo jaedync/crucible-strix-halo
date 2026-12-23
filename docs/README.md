@@ -5,6 +5,12 @@ These documents are part of the public source tree.
 | Document | Content |
 |---|---|
 | [QUICKSTART.md](QUICKSTART.md) | From a new machine to a running server, step by step, with a check after each step |
+| [models/nemochonk.md](models/nemochonk.md) | Run NemoChonk Nano (Mistral 5 Nano): install, serve, `-prime`, `--ablate`, and `full-k54` sidecar |
+| [models/qwen4.md](models/qwen4.md) | Run Qwen 4 35B-A3B: packs, serve, `-prime`, and optional sidecars |
+| [models/flash-next.md](models/flash-next.md) | Run Qwen 3.8 Flash Next: packs, serve, `-prime`, `--abliterated`, and `--ngram16` |
+| [models/glm5.md](models/glm5.md) | Run GLM 5.3 Flash: packs, serve, and client test |
+| [models/deepseek.md](models/deepseek.md) | Run DeepSeek V4.1 Flash: packs, NVMe Engram, serve, and expert streaming |
+| [models/inkling2.md](models/inkling2.md) | Run Inkling-2-Mini: packs, serve, and `--dflash` |
 | [QWEN4.md](QWEN4.md) | Qwen4-35B-A3B build, EXL3 and FP8 checkpoints, and measured speeds on Radeon 8060S |
 | [GLM5.md](GLM5.md) | GLM-5.3-Flash multimodal plugin build, EXL3 checkpoint setup, and measured v0.44.0 to v0.44.2 speeds on Radeon 8060S |
 | [DEEPSEEK_V41_DESIGN.md](DEEPSEEK_V41_DESIGN.md) | DeepSeek-V4.1-Flash standalone plugin architecture, EXL3 K-bit coverage, UMA budget, and release bundling |
