@@ -29,8 +29,8 @@
 #   it makes a replaced release file visible as a commit on main (who replaces SHA256SUMS must change this line too);
 #   it does not protect against a person who can push to main.
 # An empty pin gives a WARN line; a pin that is present and does not match stops the install (exit 4).
-PIN_TAG="v0.55.0"
-PIN_SUMS_SHA256="e64f3dbbdefa5089ed1faad1f59fd77db772eb79a5d158027056fa4ee6e61a04"
+PIN_TAG="v0.56.0"
+PIN_SUMS_SHA256=""
 REPO_URL_DEFAULT="https://github.com/jaedync/crucible-strix-halo.git"
 RELEASE_BASE_DEFAULT="https://github.com/jaedync/crucible-strix-halo/releases/download"
 GPU_ARCH_NAME="gfx1151"
@@ -45,7 +45,7 @@ PIPE_CHAR="|"
 SETUP_OPTIONS="
 -h flag
 --help flag
---model choice:qwen4,qwen4-4.5,qwen4-5.05,flash-next,flash-next-96g,flash-next-4.18,nemochonk,inkling2,inkling2-5.10,glm5,glm5-91g,deepseek,deepseek-1017,none
+--model choice:qwen4,qwen4-4.5,qwen4-5.05,flash-next,flash-next-96g,flash-next-4.18,nemochonk,inkling2,inkling2-5.10,muse-glimmer,glm5,glm5-91g,deepseek,deepseek-1017,none
 --pack choice:3.05,4.05,4.18
 --models-dir value
 --state-dir value

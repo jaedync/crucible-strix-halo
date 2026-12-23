@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Release tag to package (for example, v0.55.0)
+        description: Release tag to package (for example, v0.56.0)
         required: true
         type: string
       update_latest:

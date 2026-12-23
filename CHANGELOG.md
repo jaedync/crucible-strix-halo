@@ -3,14 +3,28 @@
 Releases are numbered `v0.<train>.<fix>`. This file lists the newest release first.
 The same text is in the notes of each release on GitHub.
 
-## Unreleased
+## v0.56.0 (2026-12-23)
 
-### Age limit for cold KV pages (`#297`)
+### Meta Muse-Glimmer-1.5-30B bundled plugin and lossless speedups (`#333`, `#341`), live in-place slot append (`#342`), NemoChonk route dump and router bias (`#337`), detector-gated ablation (`#340`), Pixtral BF16 WMMA vision (`#339`), and cold KV page age limits (`#334`, `#338`)
 
-- Added `--kv-cold-max-idle-seconds N` for the paged KV pool of all four engines. Idle contraction can then evict cached prefixes that no request used for `N` seconds. With no active request, it releases all unused segments in one step. The default, `0`, keeps cached prefixes as before.
-- `GET /v1/crucible/kv-pool` now runs pool maintenance on Qwen 4 and Flash Next when no request is open, as on the other engines. Before, a client that polled the status more often than every 10 seconds stopped idle contraction.
-- An exception during pool maintenance now marks the session as failed on Qwen 4, Flash Next, GLM and NemoChonk, as on DeepSeek. The engine loop then stops. Before, the loops of Qwen 4, Flash Next and GLM continued with an uncertain pool state.
-- The engine now also refuses `--kv-cold-max-idle-seconds` above `0` together with `--kv-idle-shrink-seconds 0`, not only `crucible serve`.
+- Added Meta `Muse-Glimmer-1.5-30B` as the seventh bundled plugin (`libcrucible_muse_glimmer.so`, `#333`, closes `#266`) and optimized its `gfx1151` kernels with zero quality loss (`#341`):
+  - Supports `EXL3` and `EXL3-SC` checkpoints, linear and opt-in 31-node `--dflash-tree` DFlash2 speculative decoding, ATEM XML tool-call streaming, and full 7-plugin release packaging, Docker, and native self-update verification.
+  - Added FrontTile EXL3 weight repacking and 8-wave coalesced decode, Split-K and wide WMMA, Expand-to-FP16 + 64x64 TileProduct prefill (`48.2 TFLOP/s`, `89.6%` of FP16 WMMA peak; `214 GB/s`, `97%` of DRAM bandwidth), fused SwiGLU+PackPanel, GQA-4 Flash-Attention prefill, bounded LRU HIP Graph caches, and geometry-exact UMA `prefill_rows` accounting.
+  - On Radeon 8060S (`performance` profile, 3-run paired A/B/B/A on `4.0bpw` EXL3-SC + `6.0bpw` assistant): `C=1` AR rose `9.55 -> 15.05 tok/s` (`1.58x`), `C=1` linear DFlash2 `22.93 -> 41.84` (`1.83x`), `C=1` 31-node tree at `T=1.0` `26.79 -> 45.41` (`1.70x`), `C=4` AR `22.62 -> 57.35` (`2.54x`), `C=4` linear DFlash2 `58.46 -> 93.89` (`1.61x`), cold `2K` prefill `399.21 -> 696.85` (`1.75x`), and `16K` prefill `324.25 -> 586.12 tok/s` (`1.81x`). Verified `CRUCIBLE_EXACT=1` `0` ULP across 7 records, default fast-mode `100%` top-1 match (`KL <= 7.98e-5`), and `159/159` zero-spill kernels.
+- Added live in-place slot append when `--thinking-answer-room` closes a capped thought (`#342`):
+  - Continues the answer directly on the held engine slot across `crucible-server`, Mistral 5 Nano, Qwen 4, and Flash Next (Tier 2 backends keep `continue_job`), with LIFO preemption hold handling and `CRUCIBLE_ROUTER_BIAS` boundary isolation.
+  - On Radeon 8060S at `16K` prompt, latency from the last thought token to the first answer token dropped from `2,786` to `140 ms` (`19.9x`) on a 6,000-token Mistral 5 Nano thought (`506 to 647` to `138 to 141 ms` at 333 tokens), `484 to 516` to `88 to 89 ms` on Qwen 4 (`4.8 s -> 125 ms`, `38.8x` on `-prime`), and `406 to 423` to `141 to 143 ms` on Flash Next (`8.7 s -> 193 ms`, `45.5x` on `-prime`), with byte-identical device kernels.
+  - **Numerics note:** In default mode, the answer after a capped thought continues from decode-written KV rows (matching reply-cache reuse) rather than a cold prefill, so greedy tokens can differ slightly from cold prefill. Under `CRUCIBLE_EXACT=1`, Mistral 5 Nano append matches cold prefill bit-for-bit, while Qwen 4 and Flash Next disable live append and keep `continue_job`.
+- Added Mistral 5 Nano route dumping, per-phase router bias sidecars, and offline fitting (`#337`):
+  - Added `CRUCIBLE_ROUTE_DUMP` (`CRTD v1` binary traces with committed-only speculative buffering), `CRUCIBLE_ROUTER_BIAS` (`57 KB` `crucible.router_bias.1` thinking-phase sidecars with load-time pre-addition, unmodified stock fast kernels, SHA-256 tenant/spill/state-disk isolation, and `646/646` zero-spill kernels), and pure-stdlib `tools/route_bias_fit.py` with super-expert exclusion and firing-rate-matched random controls.
+- Added per-token detector-gated runtime ablation (`crucible.ablate.4`) and Inkling-2-Mini post-ShortConv sites (`#340`):
+  - Added fail-closed `crucible.ablate.4` detector-gated projection (`if dot(d, y) > t`), 48-visit Inkling-2-Mini post-ShortConv sites (`212/212` zero-spill kernels), pure-stdlib `tools/inkling2_gated_sidecar.py`, and the 50-prompt Mistral 5 Nano MTP receipt (`OpenUncensored@ebe02149` matches stock: `+1.13 pp` paired mean accept, `94.12` vs `94.42 tok/s`).
+  - On Inkling-2-Mini (`4,608` neutral positions), detector gating cut exact FP64 harmless KL by `-94.88%` (thinking off) and `-85.61%` (thinking on) against identical-direction ungated ablation while preserving DFlash2 throughput (`81.48` vs `79.92 tok/s`). Kept opt-in via `--ablate`.
+- Accelerated Mistral 5 Nano Pixtral vision attention with default-on BF16 WMMA on `gfx1151` (`#339`, closes `#335`):
+  - Cut `1288x728` vision encode from `7,410.1 ms` (`136.8 W`) to `2,581.1 ms` (`81.6 W`, `2.87x` faster) and `1540x1540` from `39,388.2 ms` to `7,376.6 ms` (`5.34x` faster) on Radeon 8060S, with `649/649` zero-spill kernels, `+20 KiB` peak GTT, and byte-identical `CRUCIBLE_EXACT=1` output.
+- Added cold KV page age limits and pool maintenance guards (`#334`, `#338`, for `#297`):
+  - Added `--kv-cold-max-idle-seconds N` (default `0`) across all four paged KV engines so idle contraction can evict cached prefixes unused for `N` seconds and release unused segments in one step when no request is active; both `crucible serve` and engine parsers refuse `N > 0` together with `--kv-idle-shrink-seconds 0`.
+  - Enabled idle pool maintenance in `GET /v1/crucible/kv-pool` on Qwen 4 and Flash Next, and marked sessions failed on maintenance exceptions across Qwen 4, Flash Next, GLM, and Mistral 5 Nano.
 
 ## v0.55.0 (2026-12-23)
 
