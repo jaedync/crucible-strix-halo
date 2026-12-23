@@ -67,6 +67,13 @@ struct ServeRequest : DecodePolicy, sampling::Phases {
   StateTenant base_tenant = kLocalTenant;   // the tenant before addon and RoPE derivation
   StateTenant wire_tenant = kLocalTenant;   // the tenant of the request line, before any derivation
 };
+// The fork fields of an open's envelope (batch-v1 fork_from and fork_children, OpenAI n > 1). They are no part of the
+// request: a sibling that cannot fork opens as any other request.
+struct BatchFork {
+  uint64_t from = 0;  // the donor: a request that is still at the end of the same prompt (0: none)
+  int children = 0;   // the siblings that will fork this request, so it keeps the outputs of its prompt end
+};
+inline constexpr int kMaxForkChildren = 15;  // the donor and its siblings fill sixteen slots
 // The constraint object of the request line: {"kind": ..., "spec": "<JSON text>", "reasoning": 0|1, "require_answer": 0|1}.
 inline ConstraintSpec ParseConstraintSpec(st::Scanner& scanner) {
   ConstraintSpec spec;
