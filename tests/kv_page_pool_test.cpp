@@ -1799,6 +1799,67 @@ static void TestInterleavedCheckpointAccounting() {
   }
 }
 
+// An engine writes decode rows into the bound tail page before it commits them, so a fork needs its own tail.
+static void TestForkMakeTailPrivate() {
+  KvPagePoolConfig cfg;
+  cfg.total_pages = 4;
+  cfg.spill.daily_write_cap_bytes = 0;
+  KvPagePool pool(cfg);
+  const PoolClock clk{1.0, 1, 45.0};
+  const auto prompt = MakeTokens(10, 70);  // 1 full page and 6 tail rows
+  CHECK(pool.OpenSequence(1, kLocalTenant, prompt, {}, clk, 1));
+  const int32_t* const donor = pool.GetPageTableView(1).page_ids;
+  const std::array<int32_t, 2> donor_pages{donor[0], donor[1]};
+
+  CHECK(!pool.MakeTailPrivate(9, clk).ok);
+  // The only owner of a tail keeps it.
+  const auto own = pool.MakeTailPrivate(1, clk);
+  CHECK(own.ok && !own.cow_copy.has_value());
+
+  CHECK(pool.ForkSequence(1, 2, 2));
+  const uint64_t generation = pool.GetPageTableView(2).mapping_generation;
+  const auto first = pool.MakeTailPrivate(2, clk);
+  CHECK(first.ok && first.cow_copy.has_value());
+  const auto child = pool.GetPageTableView(2);
+  CHECK((*first.cow_copy == CowCopyDesc{donor_pages[1], child.page_ids[1], 6}));
+  CHECK(child.page_ids[0] == donor_pages[0] && child.page_ids[1] != donor_pages[1]);
+  CHECK(child.mapping_generation != generation);
+  CHECK(pool.GetPageActiveRef(donor_pages[0]) == 2);
+  CHECK(pool.GetPageActiveRef(donor_pages[1]) == 1);
+  CHECK(pool.GetPageActiveRef(child.page_ids[1]) == 1);
+  CHECK(pool.Stats().cow_copies == 1);
+  CHECK(!pool.MakeTailPrivate(2, clk).cow_copy.has_value());
+  pool.CheckInvariants();
+
+  // A full pool refuses and keeps the shared tail. The caller then releases the fork.
+  CHECK(pool.ForkSequence(1, 3, 3) && pool.MakeTailPrivate(3, clk).ok);
+  CHECK(pool.ForkSequence(1, 4, 4));
+  CHECK(!pool.MakeTailPrivate(4, clk).ok);
+  CHECK(pool.GetPageTableView(4).page_ids[1] == donor_pages[1]);
+  pool.CheckInvariants();
+  CHECK(pool.ReleaseSequence(4, false));
+  CHECK(pool.GetPageActiveRef(donor_pages[1]) == 1);
+
+  // The donor goes first. Each child then appends its own tokens with no further copy.
+  CHECK(pool.ReleaseSequence(1, true));
+  for (uint64_t id : {2u, 3u}) {
+    const int32_t token[1] = {int32_t(9000 + id)};
+    const auto grown = pool.AppendTokens(id, token, clk);
+    CHECK(grown.status == GrowStatus::Ok && grown.cow_copies == 0);
+  }
+  CHECK(pool.GetPageActiveRef(donor_pages[0]) == 2);
+  pool.CheckInvariants();
+
+  // A prompt that ends on a page boundary has no tail.
+  KvPagePool aligned(cfg);
+  CHECK(aligned.OpenSequence(1, kLocalTenant, MakeTokens(1, 128), {}, clk, 1));
+  CHECK(aligned.ForkSequence(1, 2, 2));
+  const auto none = aligned.MakeTailPrivate(2, clk);
+  CHECK(none.ok && !none.cow_copy.has_value());
+  CHECK(aligned.Counts().active_unique_pages == 2);
+  aligned.CheckInvariants();
+}
+
 static void TestCheckpointHeadroom() {
   SpillBudget budget;
   std::vector<SpillTicket> pages(256);
@@ -1839,6 +1900,7 @@ int main() {
   TestDynamicSegmentExpandShrinkAndRelocation();
   TestDynamicSegmentRandomizedFuzzer(0.0);
   TestDynamicSegmentRandomizedFuzzer(2.0);
-  std::printf("PASS kv_page_pool_test all 21 suites\n");
+  TestForkMakeTailPrivate();
+  std::printf("PASS kv_page_pool_test all 22 suites\n");
   return 0;
 }

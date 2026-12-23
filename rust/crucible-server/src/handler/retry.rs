@@ -91,7 +91,7 @@ impl Handler<'_> {
         // The thought is part of the prompt here, so the grammar replays no output (no constraint_from).
         follow.constraint = Some(grammar);
         let job = self.service.backend.submit(&ids, &follow, options)?;
-        self.wire.jobs.push(job.clone());
+        self.push_job(job.clone());
         loop {
             let event = self.wait_event(&job, tokens.is_empty())?;
             let count = kept.len() + tokens.len();

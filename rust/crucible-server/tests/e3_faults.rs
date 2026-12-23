@@ -11,6 +11,8 @@
 use crucible_chat::{Dict, Value};
 #[path = "common/fake_plugin.rs"]
 mod fake_plugin;
+#[path = "e3_faults/choices.rs"]
+mod choices;
 use crucible_server::cli::native::ServeBackend;
 use crucible_server::cli::plugin_link::PluginServeLineLink;
 use crucible_server::cli::sd_notify::{self, Fatal, Fault, WatchTarget, Watchdog, WatchdogOptions};
@@ -179,12 +181,14 @@ fn start_relay_backend(extra_env: &[(&str, &str)]) -> (EnvGuard, Arc<BatchedEngi
     let mut env_pairs: Vec<(&str, &str)> =
         vec![("FAKE_SERVE_COMMAND", &cmd), ("FAKE_SLOT_CONTEXTS", "128,128"), ("FAKE_DELAY", "0.002")];
     env_pairs.extend_from_slice(extra_env);
+    let slots = env_pairs.iter().rev().find(|(name, _)| *name == "FAKE_SLOT_CONTEXTS").expect("slots").1;
+    let streams = slots.split(',').count() as i64;
     let guard = EnvGuard::set(&env_pairs);
     let mut opts = BatchOptions {
         executable: "unused".into(),
         checkpoint: "unused".into(),
         context: 128,
-        streams: 2,
+        streams,
         output_timeout: 5.0,
         sink: Some(Arc::new(CaptureSink::default())),
         environ: Some(os_environ()),

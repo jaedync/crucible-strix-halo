@@ -518,6 +518,8 @@ struct BatchSpecHooks {
   // Optional: the request goes on in its slot with a longer prompt (BatchSession::Append). The rows below `live` are
   // unchanged. Without it the draft state starts again, as after a restore of `live` rows.
   std::function<void(uint64_t id, int slot, const ServeRequest&, size_t live)> extend;
+  // Optional: request `id`, opened just now with its whole prompt cached, goes on from the prompt end of `donor`.
+  std::function<void(uint64_t id, uint64_t donor)> fork;
   std::function<void(uint64_t id, size_t start, int rows, bool bulk)> chunk;
   // Optional: multi-slot prefill batch warm-up reading trunk stacks from the last PrefillBatch at `offset`.
   // When `skip_warm` is true (high-concurrency AR mode), only the final carry row is copied and MTP warm-up is skipped.
@@ -752,7 +754,8 @@ class BatchSession {
   size_t PrefillRestored() const { return prefill_restored_; }
   bool Poisoned() const { return poisoned_; }
 
-  std::vector<BatchEvent> Open(uint64_t id, const ServeRequest& submitted, bool deferred = false) {
+  // `fork`: see BatchFork. A sibling whose donor cannot serve it opens here as any other request.
+  std::vector<BatchEvent> Open(uint64_t id, const ServeRequest& submitted, bool deferred = false, BatchFork fork = {}) {
     SettlePrompt();
     if (cache_.pd_fenced && cache_.pd_fenced->load())
       throw RecoverableOpenError("USB4 group fenced");
@@ -771,6 +774,8 @@ class BatchSession {
     } catch (const std::invalid_argument& error) {
       throw RecoverableOpenError(error.what());
     }
+    if (fork.from && OpenFork(id, submitted, slot, addons, grammar, fork.from))
+      return deferred ? std::vector<BatchEvent>{OpenedEvent(id)} : PrefillToFirstEvent(id);
     // Y2: a slot that last ran the other RoPE mode or a different AddonSet holds no state that this request may
     // resume: the open resets it, binds the mode/addons, then restores or prefills.
     LoopPassPool::ReclaimPlan loop_plan;
@@ -851,6 +856,7 @@ class BatchSession {
     const size_t plain_tokens = request.rope == RopeMode::Plain ? 0 : PlainStateTokens(request);
     auto state = std::make_unique<Request>(id, slot, ++generations_[slot], request, std::move(grammar));
     state->cold_plan = request.images.empty();
+    state->fork_children = fork.children;
     std::optional<BatchResident> resident;
     const bool held = resident_[size_t(slot)].has_value();
     const std::vector<int> key = Key(request, request.ids);
@@ -934,13 +940,7 @@ class BatchSession {
         if (cache_.overwrite) cache_.overwrite(slot);
         engine_.Reset();
       }
-      // Bind canonical per-slot runtime addons on the reset/resumed slot before any forward or restore.
-      if constexpr (requires { engine_.SetStreamAddons(slot, addons); }) engine_.SetStreamAddons(slot, addons);
-      if constexpr (requires { engine_.SetStreamAblate(slot, true); }) engine_.SetStreamAblate(slot, addons.ablate());
-      if constexpr (requires { engine_.SetStreamLoop(slot, 0); }) engine_.SetStreamLoop(slot, addons.loop_passes());
-      slot_addons_[size_t(slot)] = addons;
-      // Y2: on the reset slot (a mode change) or on a resume of this mode (a no-op), before any forward or restore.
-      SetSlotRope(slot, request.rope);
+      BindSlotModes(slot, addons, request.rope);
       if (request.rope != RopeMode::Plain) ++rope_counters_.yarn_opens;
       Request& owned = *state;
       active_.emplace(id, std::move(state));
@@ -1071,25 +1071,11 @@ class BatchSession {
                                            std::min(size_t(std::max(owned.options.max_tokens, 0)), kTailExpectRows));
       // Every open rebinds, so a text request never sees a previous request's images. The encoder work waits
       // for this request's prefill commands, so peers decode between its slices.
-      if constexpr (requires { engine_.BindImages(engine_.ActiveSequence(), owned.options.images, size_t{0}, true); }) {
-        owned.vision = engine_.BindImages(engine_.ActiveSequence(), owned.options.images, owned.cached, true);
-        owned.vision_slices = engine_.VisionSlicesLeft(engine_.ActiveSequence());
-      }
+      BindRequestImages(owned);
       if (owned.spec) spec_.open(id, slot, owned.options, owned.cached);
     });
     paged_guard.committed = true;
-    if (deferred) {
-      BatchEvent opened{id, generations_[slot], {}, false, false, request.ids.size()};
-      opened.slot_context = contexts_[slot];
-      opened.cached_tokens = active_.at(id)->cached;
-      opened.cache_miss = active_.at(id)->diag.miss;
-      opened.closest_tokens = active_.at(id)->diag.shared;
-      opened.closest_age_s = active_.at(id)->diag.age_s;
-      opened.closest_outcome = active_.at(id)->diag.outcome;
-      if (!request.images.empty()) opened.vision_slices = active_.at(id)->vision_slices;
-      return {opened};
-    }
-    return PrefillToFirstEvent(id);
+    return deferred ? std::vector<BatchEvent>{OpenedEvent(id)} : PrefillToFirstEvent(id);
   }
 
   // Lets a held request decode on to its max_tokens. No row runs.
@@ -1483,6 +1469,7 @@ class BatchSession {
     // RunPrompt also reads the prompt logits before it pairs the MTP rows.
     if (final && output.empty()) throw std::runtime_error("engine returned no prompt prediction");
     const int row = bulk ? 0 : rows - 1;
+    if (final) KeepForkOutputs(state, output.back(), row);
     // Fix A: the End point keeps the first token's greedy ID and logits row, copied before MTP pairing reuses the
     // buffer. The carry is the final chunk's MTP carry, which a speculative request warms before the End save.
     if (final && cache_.checkpoint_save && state.options.cache_control != "bypass")
@@ -1504,7 +1491,7 @@ class BatchSession {
       state.prefill += Clock() - start;
       return {};  // Router closes this request. Only the decoder may sample and publish.
     }
-    const int token = final ? Sample(state, output.back(), row, state.outputs ? state.outputs->logits : nullptr) : -1;
+    const int token = final ? Sample(state, output.back(), row, state.SavedLogits()) : -1;
     // A first token that does not end its request is published before the rest of the prompt end:
     // SettlePrompt runs it before any later device work, in the old order. Outputs do not depend on drafts.
     if (final && !Ends(state, token)) {
@@ -1677,7 +1664,8 @@ class BatchSession {
             if (cache_.checkpoint_save && state.options.cache_control != "bypass")
               state.outputs = std::make_shared<const PromptOutputs>(PromptOutputs{
                   greedy[i], std::make_shared<const std::vector<float>>(eng.CopyLogits(1, int(i))), state.spec});
-            sampled[i] = Sample(state, greedy[i], int(i), state.outputs ? state.outputs->logits : nullptr);
+            KeepForkOutputs(state, greedy[i], int(i));
+            sampled[i] = Sample(state, greedy[i], int(i), state.SavedLogits());
           }
           const double elapsed = Clock() - start;
           int expected_decoders = 0;
@@ -2287,6 +2275,117 @@ class BatchSession {
   }
 
  private:
+  struct Request;
+  BatchEvent OpenedEvent(uint64_t id) const {
+    const Request& state = *active_.at(id);
+    BatchEvent opened{id, state.generation, {}, false, false, state.options.ids.size()};
+    opened.slot_context = contexts_[size_t(state.slot)];
+    opened.cached_tokens = state.cached;
+    opened.cache_miss = state.diag.miss;
+    opened.closest_tokens = state.diag.shared;
+    opened.closest_age_s = state.diag.age_s;
+    opened.closest_outcome = state.diag.outcome;
+    if (!state.options.images.empty()) opened.vision_slices = state.vision_slices;
+    return opened;
+  }
+  // Binds the canonical per-slot runtime addons and the RoPE mode (Y2) on a reset slot, or on a resume of the same ones
+  // (a no-op), before any forward or restore.
+  void BindSlotModes(int slot, const AddonSet& addons, RopeMode rope) {
+    if constexpr (requires { engine_.SetStreamAddons(slot, addons); }) engine_.SetStreamAddons(slot, addons);
+    if constexpr (requires { engine_.SetStreamAblate(slot, true); }) engine_.SetStreamAblate(slot, addons.ablate());
+    if constexpr (requires { engine_.SetStreamLoop(slot, 0); }) engine_.SetStreamLoop(slot, addons.loop_passes());
+    slot_addons_[size_t(slot)] = addons;
+    SetSlotRope(slot, rope);
+  }
+  void BindRequestImages(Request& owned) {
+    if constexpr (requires { engine_.BindImages(engine_.ActiveSequence(), owned.options.images, size_t{0}, true); }) {
+      owned.vision = engine_.BindImages(engine_.ActiveSequence(), owned.options.images, owned.cached, true);
+      owned.vision_slices = engine_.VisionSlicesLeft(engine_.ActiveSequence());
+    }
+  }
+  // Slot forks need the paged pool, with none of the hooks that keep or move whole slot states.
+  bool ForksOn() const {
+    return kv_pool_ && !cache_.pd_claim && !cache_.pd_export && !cache_.restore && !cache_.checkpoint_save;
+  }
+  // A donor keeps its greedy ID and its full logits row for the siblings' first tokens. The copy comes before MTP
+  // pairing, which reuses the buffer. The pass ran with the donor's own head hint, so the greedy ID is that of a run
+  // without siblings; the row is exact also after a screened pass (CopyLogits).
+  void KeepForkOutputs(Request& state, int greedy, int row) {
+    if (!state.fork_children || !ForksOn() || state.options.cache_control != "auto") return;
+    state.fork_outputs = std::make_shared<const PromptOutputs>(PromptOutputs{
+        greedy, std::make_shared<const std::vector<float>>(engine_.CopyLogits(1, row)), state.spec});
+  }
+  // The rows of `donor` are those that a cold run of `request` would have: the same tokens, images, tenant, modes and
+  // expert route, and the same settings that place the prefill cuts.
+  static bool SamePromptRows(const ServeRequest& donor, const ServeRequest& request) {
+    return request.ids == donor.ids && SameImages(request.images, donor.images) && request.tenant == donor.tenant &&
+           request.wire_tenant == donor.wire_tenant && request.rope == donor.rope &&
+           RequestAddons(request) == RequestAddons(donor) && request.cache_control == donor.cache_control &&
+           request.shared_prefix_tokens == donor.shared_prefix_tokens && request.mtp_prefix == donor.mtp_prefix &&
+           request.think_moe_top_k == donor.think_moe_top_k && request.think_moe_end == donor.think_moe_end &&
+           request.think_moe_start == donor.think_moe_start &&
+           request.think_moe_alpha_norm == donor.think_moe_alpha_norm && request.Initial() == donor.Initial();
+  }
+  // The request that sibling `state` can fork, or nullptr: it has its first token and has run no decode row.
+  const Request* ForkDonor(uint64_t from, const Request& state) const {
+    const auto found = active_.find(from);
+    if (!ForksOn() || found == active_.end()) return nullptr;
+    const Request& donor = *found->second;
+    // One sibling with drafts and one without would have other prefill cuts and no draft state to go on from.
+    if (!donor.fork_outputs || donor.count != 1 || donor.held || donor.cursor != donor.options.ids.size() ||
+        donor.spec != state.spec || !SamePromptRows(donor.options, state.options))
+      return nullptr;
+    // The greedy ID of the prompt end comes from the donor's head pass. Another screen than that of a cold run can find
+    // another ID.
+    if (RequestHeadScreenHint(state.options, state.options.Initial()) !=
+        RequestHeadScreenHint(donor.options, donor.options.Initial()))
+      return nullptr;
+    // Loop passes keep state in borrowed banks, and a PD ticket names a state of its own.
+    if (RequestAddons(state.options).loop_passes() || !state.options.pd_ticket.empty() || !donor.options.pd_ticket.empty())
+      return nullptr;
+    return &donor;
+  }
+  // Opens `id` on free slot `slot` at the prompt end of request `from`: shared pages, a copy of the recurrent state and
+  // the donor's prompt outputs. Its first prefill command then runs no row (ResumeEnd). Returns false when the donor
+  // cannot serve it; the slot is then free, and the ordinary open resets it.
+  bool OpenFork(uint64_t id, const ServeRequest& request, int slot, const AddonSet& addons,
+                const std::shared_ptr<Constraint>& grammar, uint64_t from) {
+    if (generations_[size_t(slot)] == std::numeric_limits<uint64_t>::max()) return false;
+    auto state = std::make_unique<Request>(id, slot, generations_[size_t(slot)] + 1, request, grammar);
+    const Request* const donor = ForkDonor(from, *state);
+    if (!donor) return false;
+    return DeviceUpdate([&] {
+      const double start = Clock();
+      engine_.SelectStream(slot);
+      if (loop_pool_) {
+        const auto bound = loop_pool_->BindSlot(slot, 0, false);
+        if constexpr (requires { engine_.BindSlotLoopBanks(slot, bound.attached); })
+          engine_.BindSlotLoopBanks(slot, bound.attached);
+      }
+      engine_.Reset();
+      BindSlotModes(slot, addons, request.rope);
+      if (!kv_pool_->ForkSlot(id, donor->slot, slot, state->generation)) {
+        MarkSlotLoopIdle(slot);
+        return false;
+      }
+      ++generations_[size_t(slot)];
+      resident_[size_t(slot)].reset();
+      if (request.rope != RopeMode::Plain) ++rope_counters_.yarn_opens;
+      Request& owned = *state;
+      active_.emplace(id, std::move(state));
+      owned.cached = owned.cursor = owned.options.ids.size();
+      owned.cache_shared = owned.header_tried = true;
+      owned.end_outputs = donor->fork_outputs;
+      owned.diag.miss = "none";
+      BindRequestImages(owned);
+      if (owned.spec) {
+        spec_.open(id, slot, owned.options, owned.cached);
+        if (spec_.fork) spec_.fork(id, from);
+      }
+      owned.restore = Clock() - start;
+      return true;
+    });
+  }
   void MarkSlotLoopIdle(int slot) {
     if (loop_pool_) loop_pool_->MarkSlotIdle(slot);
   }
@@ -2418,6 +2517,11 @@ class BatchSession {
     bool twin = false;
     std::shared_ptr<const PromptOutputs> end_outputs;  // fix A: the End point's outputs; set until the first token
     std::shared_ptr<const PromptOutputs> outputs;      // fix A: this prompt's outputs, for its End point
+    int fork_children = 0;                             // the siblings that will fork this request (BatchFork)
+    std::shared_ptr<const PromptOutputs> fork_outputs;  // this prompt's outputs for them, until the first decode step
+    std::shared_ptr<const std::vector<float>> SavedLogits() const {
+      return outputs ? outputs->logits : fork_outputs ? fork_outputs->logits : nullptr;
+    }
     bool end_resumed = false;  // fix A: the open restored the whole prompt (the event's end_resume)
     int tail_replay = 0;
     int replay = 0;
@@ -2956,6 +3060,11 @@ class BatchSession {
   void RequireNotHeld(uint64_t id) const {
     if (active_.at(id)->held) throw std::invalid_argument("the request is held; send append or close");
   }
+  static bool SameImages(const std::vector<ImageInput>& a, const std::vector<ImageInput>& b) {
+    return std::equal(a.begin(), a.end(), b.begin(), b.end(), [](const ImageInput& x, const ImageInput& y) {
+      return x.digest == y.digest && x.offset == y.offset && x.height == y.height && x.width == y.width;
+    });
+  }
   // The held rows belong to the new request only when it repeats every token and every setting that shaped a row.
   static void CheckAppend(const Request& old, const ServeRequest& request) {
     const auto& ids = request.ids;
@@ -2969,10 +3078,7 @@ class BatchSession {
     if (request.wire_tenant != old.options.wire_tenant || (!routed && !same_tenant) ||
         request.rope != old.options.rope || !request.pd_ticket.empty() ||
         request.cache_control != old.options.cache_control || RequestAddons(request) != RequestAddons(old.options) ||
-        !std::equal(request.images.begin(), request.images.end(), old.options.images.begin(), old.options.images.end(),
-                    [](const ImageInput& a, const ImageInput& b) {
-                      return a.digest == b.digest && a.offset == b.offset && a.height == b.height && a.width == b.width;
-                    }))
+        !SameImages(request.images, old.options.images))
       throw RecoverableOpenError("append cannot change the tenant, mode, addons, images or cache use of the held request");
     // The new request must name the expert route that each live row ran with. In the thinking phase, all of them had the
     // route of the thought. Later, only the same phases describe them, and a request that still thinks does not.
@@ -3341,8 +3447,11 @@ class BatchSession {
     return true;
   }
   static crucible::HeadScreenHint RequestHeadScreenHint(const Request& s) {
-    if (s.options.grammar || s.options.top_logprobs) return crucible::HeadScreenHint::kExact;
-    return PhaseHeadScreenHint(s.options.sampling, s.options, s.phase);
+    return RequestHeadScreenHint(s.options, s.phase);
+  }
+  static crucible::HeadScreenHint RequestHeadScreenHint(const ServeRequest& options, sampling::Phase phase) {
+    if (options.grammar || options.top_logprobs) return crucible::HeadScreenHint::kExact;
+    return PhaseHeadScreenHint(options.sampling, options, phase);
   }
   sampling::ShortlistPackets CollectBatchShortlistPackets(const std::vector<uint64_t>& ids) {
     if constexpr (requires { engine_.TargetShortlistPackets(int(ids.size()), 0, sampling::ShortlistRowSpecs{}); }) {
@@ -3472,7 +3581,7 @@ class BatchSession {
     if (state.options.grammar && state.options.grammar->DeadEnd() && token == state.options.grammar->StopToken())
       return EndDeadEnd(id);
     state.last = token;
-    ++state.count;
+    if (++state.count > 1) state.fork_outputs.reset();  // a decode row ran: no sibling can fork this state
     if (state.penalties.Active()) state.penalties.Add(token);
     state.phase = state.options.Next(state.phase, token);
     const bool stopped = Stops(state, token);

@@ -168,6 +168,34 @@ impl ServerDefaults {
     }
 }
 
+/// The most choices of one request. Each choice holds a stream until it ends.
+pub const MAX_CHOICES: i64 = 16;
+
+/// The sessions that the server decodes at the same time (--streams). They limit n.
+#[derive(Clone, Copy, Debug)]
+pub struct ChoiceLimit {
+    pub streams: i64,
+}
+
+impl ChoiceLimit {
+    /// The number of choices in n.
+    fn read(self, n: &Value) -> Result<i64, ApiError> {
+        let high = self.streams.clamp(1, MAX_CHOICES);
+        integer(Some(n), "n", 1, high).map_err(|_| {
+            let streams = self.streams.max(1);
+            let reason = if high < MAX_CHOICES {
+                format!(
+                    "Each choice needs one stream, and this server runs with --streams {streams}. For more choices, \
+                     restart it with a larger --streams value."
+                )
+            } else {
+                format!("One request can have {MAX_CHOICES} choices or fewer. This server runs with --streams {streams}.")
+            };
+            ApiError::param(format!("n must be an integer in [1,{high}]. {reason}"), "n")
+        })
+    }
+}
+
 /// The keyword arguments of validate_request.
 #[derive(Clone, Debug)]
 pub struct ValidateOptions {
@@ -190,6 +218,8 @@ pub struct ValidateOptions {
     pub call_form: Option<String>,
     /// Allow numeric `reasoning_effort` (`1..=100` int or digit string); enabled only for DeepSeek-V4.1.
     pub allow_numeric_reasoning_effort: bool,
+    /// The limit of n on the OpenAI routes. None: the route has one choice.
+    pub choices: Option<ChoiceLimit>,
 }
 
 impl ValidateOptions {
@@ -213,6 +243,7 @@ impl ValidateOptions {
             render_strict: true,
             call_form: None,
             allow_numeric_reasoning_effort: false,
+            choices: None,
         }
     }
 }
@@ -919,9 +950,11 @@ pub(crate) fn validate_with_recipe(
         Some(_) => return Err(ApiError::param("cache_control must be auto, bypass, or refresh.", "cache_control")),
     };
     let optional = |key: &str| body.get(key).filter(|v| !v.is_null());
-    if let Some(n) = optional("n") {
-        integer(Some(n), "n", 1, 1)?;
-    }
+    let choices = match (optional("n"), o.choices) {
+        (None, _) => 1,
+        (Some(n), None) => integer(Some(n), "n", 1, 1)?,
+        (Some(n), Some(limit)) => limit.read(n)?,
+    };
     let (count, fill) = match (optional("max_tokens"), optional("max_completion_tokens")) {
         (Some(_), Some(_)) => {
             return Err(ApiError::param("Use max_tokens or max_completion_tokens, not both.", "max_tokens"));
@@ -1088,6 +1121,11 @@ pub(crate) fn validate_with_recipe(
     r.top_p = top_p;
     r.min_p = min_p;
     r.seed = seed;
+    if choices > 1 {
+        let supplied = controls.contains_key("seed");
+        let next = |i: u64| if supplied || i == 0 { seed.wrapping_add(i) } else { crate::pyval::randbits64() };
+        r.choice_seeds = (0..choices as u64).map(next).collect();
+    }
     r.cache_control = cache_control;
     r.draft_q = draft_q;
     r.draft_head = draft_head;

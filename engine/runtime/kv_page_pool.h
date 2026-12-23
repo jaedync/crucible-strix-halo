@@ -411,6 +411,11 @@ struct CowCopyDesc {
   bool operator==(const CowCopyDesc&) const = default;
 };
 
+struct TailPrivateResult {
+  bool ok = false;
+  std::optional<CowCopyDesc> cow_copy;
+};
+
 struct EnqueuedSpillDesc {
   int32_t page_id = kInvalidPageId;
   PageKey key{};
@@ -915,6 +920,36 @@ class KvPagePool {
     return true;
   }
 
+  // Gives a forked sequence its own partial tail page. An engine writes decode rows into the bound tail before
+  // AppendTokens commits them, so two sequences must not decode on one tail. The caller copies the rows of cow_copy
+  // before the next write. When no page is free, ok is false and the tail stays shared.
+  TailPrivateResult MakeTailPrivate(uint64_t seq_id, PoolClock clock) {
+    TailPrivateResult res;
+    const auto it = sequences_.find(seq_id);
+    if (it == sequences_.end()) return res;
+    ActiveSequence& seq = it->second;
+    if (seq.partial_tokens == 0) {
+      res.ok = true;
+      return res;
+    }
+    const int32_t old_tail_id = seq.page_ids.back();
+    {
+      const PageDesc& tail = pages_[static_cast<size_t>(old_tail_id)];
+      if (tail.active_ref == 1 && tail.tree_node == kInvalidTreeNode) {
+        res.ok = true;
+        return res;
+      }
+    }
+    if (uint64_t(AllocatableFreePages()) + uint64_t(counts_.cold_cached_pages) == 0) return res;
+    const std::vector<int32_t> fresh = AllocateUrgentPages(1, clock);
+    if (fresh.empty()) return res;
+    const int32_t tail_id = fresh.front();
+    CopyPartialTail(seq, tail_id);
+    res.ok = true;
+    res.cow_copy = CowCopyDesc{old_tail_id, tail_id, seq.partial_tokens};
+    return res;
+  }
+
   // Calculates exact pages required for AppendTokens (worst case before deduplication of full blocks).
   std::optional<uint32_t> PagesNeededToAppend(uint64_t seq_id, size_t new_token_count) const noexcept {
     const auto it = sequences_.find(seq_id);
@@ -987,15 +1022,7 @@ class KvPagePool {
       PageDesc& old_tail = pages_[static_cast<size_t>(old_tail_id)];
       if (old_tail.active_ref > 1 || old_tail.tree_node != kInvalidTreeNode) {
         const int32_t cow_page = fresh[fresh_idx++];
-        PageDesc& dst = pages_[static_cast<size_t>(cow_page)];
-        dst.partial_len = seq.partial_tokens;
-        std::copy(old_tail.partial_tokens.begin(),
-                  old_tail.partial_tokens.begin() + static_cast<std::ptrdiff_t>(seq.partial_tokens),
-                  dst.partial_tokens.begin());
-        seq.page_ids.back() = cow_page;
-        seq.mapping_generation = ++mapping_nonce_;
-        ReleaseActivePage(old_tail_id, /*keep_in_cache=*/true);
-        ++stats_.cow_copies;
+        CopyPartialTail(seq, cow_page);
         ++res.cow_copies;
         ++res.allocated_pages;
         res.cow_copy = CowCopyDesc{old_tail_id, cow_page, seq.partial_tokens};
@@ -2105,6 +2132,19 @@ class KvPagePool {
     --seg.pages_cold;
     ++seg.pages_free;
     seg.free_list.push_back(page_id);
+  }
+
+  // Puts the partial tail tokens of seq into the fresh page and drops its reference to the old tail.
+  void CopyPartialTail(ActiveSequence& seq, int32_t fresh_page) {
+    const int32_t old_page = seq.page_ids.back();
+    const PageDesc& src = pages_[static_cast<size_t>(old_page)];
+    PageDesc& dst = pages_[static_cast<size_t>(fresh_page)];
+    dst.partial_len = seq.partial_tokens;
+    std::copy_n(src.partial_tokens.begin(), seq.partial_tokens, dst.partial_tokens.begin());
+    seq.page_ids.back() = fresh_page;
+    seq.mapping_generation = ++mapping_nonce_;
+    ReleaseActivePage(old_page, /*keep_in_cache=*/true);
+    ++stats_.cow_copies;
   }
 
   void ReleaseActivePage(int32_t page_id, bool keep_in_cache) {

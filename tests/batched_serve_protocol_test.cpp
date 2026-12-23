@@ -37,8 +37,38 @@ static void GeneratedRequests() {
   }
 }
 
+// OpenAI n > 1: a donor open names how many siblings will fork it, and a sibling open names its donor.
+static void ForkFields() {
+  const auto open = [](const std::string& envelope) {
+    return crucible::ParseBatchCommand(R"({"op":"open","request_id":7)" + envelope +
+                                       R"(,"request":{"ids":[1,2],"max_tokens":3,"spec":0}})", 32);
+  };
+  assert(open("").fork.from == 0 && open("").fork.children == 0);
+  assert(open(R"(,"fork_children":1)").fork.children == 1 && open(R"(,"fork_children":15)").fork.children == 15);
+  const auto child = open(R"(,"fork_from":5)");
+  assert(child.fork.from == 5 && child.fork.children == 0 && child.request_id == 7 && child.request->ids.size() == 2);
+  assert(crucible::ParseBatchCommand(R"({"request":{"ids":[1],"max_tokens":3,"spec":0},"fork_from":9,"request_id":8,"op":"open"})",
+                                     32).fork.from == 9);
+  for (const char* bad : {R"(,"fork_children":0)", R"(,"fork_children":16)", R"(,"fork_children":-1)",
+                          R"(,"fork_children":4294967297)", R"(,"fork_children":"2")", R"(,"fork_children":1.5)",
+                          R"(,"fork_children":null)", R"(,"fork_children":2,"fork_children":2)", R"(,"fork_from":0)",
+                          R"(,"fork_from":7)", R"(,"fork_from":-5)", R"(,"fork_from":"5")", R"(,"fork_from":true)",
+                          R"(,"fork_from":5,"fork_children":2)", R"(,"fork_from":0,"fork_children":0)"}) {
+    try { open(bad); assert(false); } catch (const std::runtime_error&) {}
+  }
+  // The fields belong to an open only.
+  for (const char* bad : {R"({"op":"prefill","request_id":1,"fork_from":2})", R"({"op":"close","request_id":1,"fork_children":2})",
+                          R"({"op":"append","request_id":1,"fork_from":2})", R"({"op":"step","request_ids":[1],"fork_from":2})",
+                          R"({"op":"append","request_id":1,"fork_from":2,"request":{"ids":[1,2],"max_tokens":3,"spec":0}})",
+                          R"({"op":"stage","fork_from":2,"request":{"ids":[1,2],"max_tokens":3,"spec":0}})",
+                          R"({"op":"ping","fork_children":1})", R"({"op":"open","request_id":1,"fork_from":2})"}) {
+    try { crucible::ParseBatchCommand(bad, 32); assert(false); } catch (const std::runtime_error&) {}
+  }
+}
+
 int main() {
   GeneratedRequests();
+  ForkFields();
   using crucible::ParseBatchCommand;
   const auto open = ParseBatchCommand(R"({"op":"open","request_id":1,"request":{"ids":[1,2],"max_tokens":3,"spec":0}})", 32);
   assert(open.op == "open" && open.request_id == 1 && open.request->spec == 0);

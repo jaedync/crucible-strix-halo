@@ -22,6 +22,7 @@ struct BatchedServeCommand {
   bool read = true;
   uint32_t target_segments = 0;  // kv_pool_release
   uint64_t job = 0;  // the server's tag of the staging turn (log lines only; 0: an older server)
+  BatchFork fork;    // open only
 };
 
 inline BatchedServeCommand ParseBatchCommand(const std::string& line, int context,
@@ -74,6 +75,14 @@ inline BatchedServeCommand ParseBatchCommand(const std::string& line, int contex
       command.read = read == 1;
     } else if (key == "job") {
       command.job = scanner.Uint();
+    } else if (key == "fork_from") {
+      command.fork.from = scanner.Uint();
+      if (!command.fork.from) throw std::runtime_error("fork_from must be a positive request ID");
+    } else if (key == "fork_children") {
+      const uint64_t children = scanner.Uint();
+      if (children < 1 || children > uint64_t(kMaxForkChildren))
+        throw std::runtime_error("fork_children must be 1 to 15");
+      command.fork.children = int(children);
     } else if (key == "request_ids") {
       scanner.Expect('[');
       while (!scanner.Peek(']')) {
@@ -88,6 +97,10 @@ inline BatchedServeCommand ParseBatchCommand(const std::string& line, int contex
   scanner.Expect('}');
   scanner.Finish();
   if (command.op == "open") {
+    if (command.fork.from && (command.fork.children || command.fork.from == command.request_id))
+      throw std::runtime_error("fork_from names another request and excludes fork_children");
+    fields.erase("fork_from");
+    fields.erase("fork_children");
     if (fields != std::set<std::string>{"op", "request_id", "request"} || !command.request_id ||
         (!command.request && !command.refusal))
       throw std::runtime_error("open requires a positive request ID and an explicit spec request");

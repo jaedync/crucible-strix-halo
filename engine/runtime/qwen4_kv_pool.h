@@ -46,6 +46,10 @@ class QsaKvSlabBackend {
   virtual void RestoreKvPage(int32_t pool_pid, const uint8_t* src_host) = 0;
   virtual bool SaveRecurrentCheckpoint(int slot, uint8_t* dst_host) = 0;
   virtual void RestoreRecurrentCheckpoint(int slot, const uint8_t* src_host) = 0;
+  // Copies every state outside the pages that a decode row of the slot reads: the recurrent state, the raw keys of the
+  // open 4-row group and the token history. A page-boundary checkpoint has no raw keys, so it cannot serve a prompt end.
+  // Returns false, with the target unchanged, when the source has rows that wait for replay.
+  virtual bool CopyRecurrentState(int /*dst_slot*/, int /*src_slot*/) { return false; }
   virtual void Synchronize() = 0;
 };
 
@@ -358,6 +362,69 @@ class QsaUnifiedKvController {
     res.matched_tokens = matched_tokens;
     res.matched_checkpoint_id = best_ckpt_id;
     return res;
+  }
+
+  // Opens `request_id` on the free slot `dst_slot` at the prompt end of `src_slot`: the slots share every full page, and
+  // the new slot gets its own copy of the open tail page and of the recurrent state. The caller has checked that the
+  // two prompts are equal. Returns false with nothing changed when the source has decoded, has private blocks or uses
+  // no shared cache, or when the pool has no page or lease for it; the caller then opens the request as any other.
+  bool ForkSlot(uint64_t request_id, int src_slot, int dst_slot, uint64_t slot_generation) {
+    if (!CanForkSlot(src_slot, dst_slot)) return false;
+    const SlotEntry src = slots_[size_t(src_slot)];
+    DrainSpillCompletions();
+    const bool open_tail = src.token_count % kKvPageTokens != 0;
+    if (open_tail && (kv_pool_->AllocatableFreePages() == 0 || NeedsLowWaterExpand(1, 0))) EnsurePagesOrExpand(1, 0);
+
+    const uint64_t seq_id = ++seq_nonce_;
+    const uint64_t admit = ++admit_seq_;
+    if (!kv_pool_->ForkSequence(src.pool_seq_id, seq_id, admit)) return false;
+    auto& entry = slots_[size_t(dst_slot)];
+    const auto undo = [&] {
+      entry = SlotEntry{};
+      kv_pool_->ReleaseSequence(seq_id, /*keep_in_cache=*/true);
+      ReclaimEvictedCheckpoints();
+      slab_.BindSlotPages(dst_slot, {}, /*attach_overflow=*/false);
+    };
+    try {
+      // Decode rows reach the bound tail before the pool commits them, so the tail must be private before any step.
+      const TailPrivateResult tail = kv_pool_->MakeTailPrivate(seq_id, NowClock());
+      ReclaimEvictedCheckpoints();
+      if (!tail.ok) {
+        undo();
+        return false;
+      }
+      if (tail.cow_copy) {
+        slab_.CopyPageRows(tail.cow_copy->dst_page_id, 0, tail.cow_copy->src_page_id, 0,
+                           static_cast<int>(tail.cow_copy->partial_len));
+      }
+      entry = src;
+      entry.request_id = request_id;
+      entry.slot_generation = slot_generation;
+      entry.pool_seq_id = seq_id;
+      entry.bound_generation = 0;
+      entry.admit_order = admit;
+      entry.spilled_pages = 0;
+      entry.matched_ckpt_id = 0;
+      entry.opened_at = Clock::now();
+      PrepareSlotForDecode(dst_slot);
+      if (!slab_.CopyRecurrentState(dst_slot, src_slot)) {
+        undo();
+        return false;
+      }
+    } catch (...) {
+      undo();
+      throw;
+    }
+    TouchHighUsageIfNeeded();
+    return true;
+  }
+
+  // Requests that wait in the queue came first, so a fork does not pass them.
+  bool CanForkSlot(int src_slot, int dst_slot) const {
+    if (!SlotActive(src_slot) || dst_slot < 0 || size_t(dst_slot) >= slots_.size() || SlotActive(dst_slot)) return false;
+    const SlotEntry& src = slots_[size_t(src_slot)];
+    return src.generated_tokens == 0 && src.written_tokens == src.token_count && src.cache_control == "auto" &&
+           admission_->QueueSize() == 0 && kv_pool_->ActiveSequenceCount() < kv_pool_->MaxActiveSequences();
   }
 
   // Re-applies the matched recurrent checkpoint after a caller resets slot scratch/MTP buffers.
