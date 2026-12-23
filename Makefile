@@ -30,7 +30,7 @@ CPU_TESTS += build/bench/static_layout build/bench/test_migration_wait
 # never ran them, and nemochonk_session_test failed on main unnoticed after #169. CMake keeps the other NemoChonk host
 # tests: serve and plugin need extra sources or the host plugin, and ops, linear, gdp and dsa have a .hip file of the
 # same name, which the build/%: %.hip rule would pick.
-NEMO_CPU_TESTS := $(addprefix build/tests/nemochonk/test_,session loader ablation routed_grouped_moe kld_long trunk)
+NEMO_CPU_TESTS := $(addprefix build/tests/nemochonk/test_,session loader ablation router_bias routed_grouped_moe kld_long trunk)
 MODEL_CPU_TESTS := $(NEMO_CPU_TESTS) build/tests/nemochonk/kernel_huffman_test build/tests/glm5next/test_glm5next_unified_kv
 CPU_BINARIES += $(MODEL_CPU_TESTS)
 CPU_TESTS += $(MODEL_CPU_TESTS)

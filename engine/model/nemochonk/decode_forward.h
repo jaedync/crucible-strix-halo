@@ -92,8 +92,8 @@ inline void Network::DecodeGdp(const RecurrentWeights& w,int m,int layer,const E
     else if (verifying_) launch.template operator()<false,true>();
     else launch.template operator()<false,false>();
   };
-  if (Routed()) {
-    const auto plan=MakeFusedPlan(m);
+  if (DynamicRouted(m)) {
+    const auto plan=MakeFusedPlan(m,next);
     const auto scratch=RoutedScratch();
     run_scan(gpu::DynamicRouting{plan,{a_->indices,a_->weights,a_->routing,next->bias},scratch.slot_row,a_->down});
     const gpu::Projection wo=w.out.sidecar ? gpu::Projection{} : gpu::Projection{w.out.q8,a_->update};
@@ -102,7 +102,7 @@ inline void Network::DecodeGdp(const RecurrentWeights& w,int m,int layer,const E
     });
     return;
   }
-  run_scan(gpu::Routing{{a_->indices,a_->weights,a_->routing,next->bias},a_->down});
+  run_scan(gpu::Routing{{a_->indices,a_->weights,a_->routing,UniformBiasPtr(*next,m)},a_->down});
   sidecar_.WithProjection(w.out.sidecar,a_->heads,a_->update,m,[&] {
     gpu::ProjectExperts<6,false>({next->table,a_->indices,a_->down,a_->expert_mid,&a_->gpu},
                                  {w.out.q8,a_->update},a_->heads,m);
@@ -115,7 +115,10 @@ template<int Bits,bool Draft> inline void Network::DecodeMixture(const ExpertWei
   static_assert(gpu::kFusedRows*kInner<=kExactChunk*9216);
   auto* shared=a_->k;
   auto* packed=Bits==5 && m>6 && !w.shared.w2.sidecar ? reinterpret_cast<uint16_t*>(a_->mid) : nullptr;
-  if (!Draft && Routed()) {
+  if constexpr (!Draft) {
+    if (route_dump_.Enabled()) DumpGpuIndices(w.moe_index,m,DynamicRouted(m));
+  }
+  if (!Draft && DynamicRouted(m)) {
     // Routed W1 already ran during the preceding w.out and WideDecode prepared expert_mid.
     static_assert(gpu::kFusedRows<=kernels::routed::kSharedRows);
     const auto plan=MakeFusedPlan(m);

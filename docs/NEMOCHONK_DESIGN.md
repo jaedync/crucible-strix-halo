@@ -288,6 +288,26 @@ Run `build/bin/nemochonk_unified_kv_gpu CHECKPOINT --routed-reply` to measure a 
 Run `build/bin/nemochonk_cache_gpu CHECKPOINT` to verify cache continuity and exact-mode parity, and run
 `build/bin/nemochonk_unified_kv_gpu CHECKPOINT --reply-reuse` to check full and partial reply checkpoints past 512 rows.
 
+## Per-phase router bias and route dumps
+
+Set `CRUCIBLE_ROUTER_BIAS=PATH` to load a validated `crucible.router_bias.1` safetensors sidecar (`router_bias_delta`,
+`F32`, shape `[28, 512]`, `57,344` bytes).
+At load time, the engine pre-adds the delta onto each trunk MoE layer's `router_biases` into a separate 57 KB device
+buffer and leaves the base weights untouched.
+During thinking decode and thinking replay, the router selects experts with the pre-added table and leaves the mixture
+weight formula unchanged.
+Prompt prefill, answer decode, tool calls, and the MTP draft layer use the base biases.
+Uniform `top_k=10` passes stay on the stock kernels, and mixed batches select per-row bias pointers inside
+`FusedRoutePlan` and `RoutedPlan`.
+`NemoRoutedTenant` and `SpillIdentityKey` include the sidecar SHA-256 digest so biased thinking KV pages stay isolated
+from stock and differently biased pages.
+
+Set `CRUCIBLE_ROUTE_DUMP=FILE` to append self-describing `CRTD` v1 binary routing records per trunk MoE layer.
+Each record stores the layer index, pass flags, per-row `top_k`, phase/routed flags, slot index, token ID, and selected
+expert IDs.
+Use `tools/route_bias_fit.py` to parse `CRTD` dumps, exclude high-frequency or high-norm super experts, and emit both
+a candidate bias sidecar and a firing-rate-matched seeded random control sidecar.
+
 ## Tekken and chat
 
 The model card calls the tokenizer n4-v6. The serialized format is Tekken v15.

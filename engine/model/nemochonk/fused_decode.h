@@ -139,8 +139,10 @@ struct FusedRoutePlan {
   uint64_t off0=0,off1=0,off2=0,off3=0;
   uint64_t width_lo=0,width_hi=0;
   uint64_t denom_lo=0,denom_hi=0;
+  const float* alt_bias=nullptr;
   int rows=0;
   int total_slots=0;
+  uint16_t bias_mask=0;
 
   __host__ __device__ int Slots() const { return total_slots; }
   __host__ __device__ int Offset(int i) const {
@@ -159,8 +161,11 @@ struct FusedRoutePlan {
     const int k=Width(i),d=Denom(i);
     return k>d ? k : d;
   }
+  __host__ __device__ bool Biased(int i) const {
+    return alt_bias && ((bias_mask>>i)&1u);
+  }
   __host__ __device__ Router Row(Router batch,int i) const {
-    return {batch.ids+Offset(i),batch.weights+Offset(i),batch.logits+i*kExperts,batch.bias};
+    return {batch.ids+Offset(i),batch.weights+Offset(i),batch.logits+i*kExperts,Biased(i) ? alt_bias : batch.bias};
   }
   __host__ __device__ void Finish(Router op,const int* ranked,int* slot_row,int i) const {
     const int base=Offset(i),k=Width(i);
@@ -171,7 +176,8 @@ struct FusedRoutePlan {
     } else op.FinishRanks(ranked,k,Denom(i));
   }
 };
-template<class RouteAt> inline FusedRoutePlan MakeFusedRoutePlan(int rows,RouteAt route_at) {
+template<class RouteAt>
+inline FusedRoutePlan MakeFusedRoutePlan(int rows,RouteAt route_at,const float* alt_bias=nullptr) {
   Require(rows>0 && rows<=kFusedRows,"invalid fused routed decode width");
   FusedRoutePlan plan{};
   int off=0;
@@ -187,8 +193,10 @@ template<class RouteAt> inline FusedRoutePlan MakeFusedRoutePlan(int rows,RouteA
     const uint64_t d=uint64_t(route.alpha_norm ? kTop : route.top_k)<<((i&7)*8);
     if (i<8) { plan.width_lo|=w; plan.denom_lo|=d; }
     else { plan.width_hi|=w; plan.denom_hi|=d; }
+    if (alt_bias && route.bias) plan.bias_mask|=uint16_t(1u<<i);
     off+=route.top_k;
   }
+  plan.alt_bias=plan.bias_mask ? alt_bias : nullptr;
   plan.rows=rows;
   plan.total_slots=off;
   return plan;
