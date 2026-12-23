@@ -821,7 +821,7 @@ __global__ void __launch_bounds__(256) MoeRowsCombineKernel(const LinJob* __rest
     for (int i = 0; i < 4; ++i) v[i] = 0.f + raw[k][i];  // LinOutBlock's S=1 sum, signed zeros included
     Wht128Dpp(v);
 #pragma unroll
-    for (int i = 0; i < 4; ++i) y[i] += wk[k] * (v[i] * (kHadNorm * sv[k][i]));
+    for (int i = 0; i < 4; ++i) y[i] = fmaf(wk[k], v[i] * (kHadNorm * sv[k][i]), y[i]);
   }
   if constexpr (StoreY) {
 #pragma unroll
@@ -833,7 +833,7 @@ __global__ void __launch_bounds__(256) MoeRowsCombineKernel(const LinJob* __rest
     const float gs = post[r * kStreams + s];
     float* h = H + ((size_t)r * kStreams + s) * kHidden + c0;
 #pragma unroll
-    for (int i = 0; i < 4; ++i) h[i] += gs * y[i];
+    for (int i = 0; i < 4; ++i) h[i] = fmaf(gs, y[i], h[i]);
   }
 }
 
@@ -862,7 +862,7 @@ __global__ void __launch_bounds__(256) MoeRowsCombineDynKernel(const LinJob* __r
     Wht128Dpp(v);
     const float wk = wts[(size_t)r * slots + k];
 #pragma unroll
-    for (int i = 0; i < 4; ++i) y[i] += wk * (v[i] * (kHadNorm * __half2float(d.svh[c0 + i])));
+    for (int i = 0; i < 4; ++i) y[i] = fmaf(wk, v[i] * (kHadNorm * __half2float(d.svh[c0 + i])), y[i]);
   }
   if constexpr (StoreY) {
 #pragma unroll
@@ -874,7 +874,7 @@ __global__ void __launch_bounds__(256) MoeRowsCombineDynKernel(const LinJob* __r
     const float gs = post[r * kStreams + s];
     float* h = H + ((size_t)r * kStreams + s) * kHidden + c0;
 #pragma unroll
-    for (int i = 0; i < 4; ++i) h[i] += gs * y[i];
+    for (int i = 0; i < 4; ++i) h[i] = fmaf(gs, y[i], h[i]);
   }
 }
 
