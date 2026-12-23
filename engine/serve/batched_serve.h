@@ -3023,7 +3023,8 @@ class BatchedServeLoop {
   ready.prefill_batch = engine.CanPrefillBatch();
   ready.prefill_batch_rows = ready.prefill_batch ? engine.PrefillLaunchRows() : 0;
   ready.kv_pool = session.UnifiedKvPoolOn();
-  ready.append = pd.role.empty();
+  // An append goes on from decode-written rows. Exact mode promises the bits of a cold prefill, so it starts a new job.
+  ready.append = pd.role.empty() && !crucible::NumericsExact();
   if (engine.LoopRequests()) {
     ready.loop = ",\"loop_request\":1,\"loop_max_passes\":" + std::to_string(engine.LoopMaxPasses());
     if (engine.LoopPassBanks() > 0) ready.loop += ",\"loop_pass_banks\":" + std::to_string(engine.LoopPassBanks());

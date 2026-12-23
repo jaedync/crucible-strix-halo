@@ -426,7 +426,7 @@ By default, thinking can use the full token limit. To reserve tokens for the ans
   answer starts after a prefill of those tokens only. As of the `append` operation, Mistral 5 Nano, Flash-Next and Qwen4 do this.
   If the thought ends before that token or on it, the request continues with no prefill.
   In these cases the server ends the first job and starts a second one, which reads the thought again or takes it from the cache:
-  the engine does not report `append`, the engine refuses the append, or the close changes earlier tokens of the thought.
+  the engine does not report `append` (Flash-Next and Qwen4 with `CRUCIBLE_EXACT=1`), the engine refuses the append, or the close changes earlier tokens of the thought.
   Flash-Next, Qwen4 and DeepSeek V4.1 tokenize the closed thought again, so the last case can occur there.
   [Held requests](#held-requests-and-append) gives the engine operations.
 - With `--thinking-answer-room auto` and a `max_tokens` of 1025 or less, the block would close after 1 token, and the reasoning would be only Qwen's budget sentence.
