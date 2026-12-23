@@ -264,9 +264,10 @@ fn a_close_without_answer_room_frees_the_held_slot() {
     assert_eq!(new.bodies, old.bodies);
     assert_eq!((count(&new, "open"), count(&new, "append"), count(&new, "close")), (1, 1, 0), "{:?}", new.ops);
 
-    // At max_tokens=2, one thinking token plus the shortened end token leaves zero room for an answer: free the held slot.
+    // At max_tokens=2 with explicit thinking_budget=1 (so min_thinking_tokens=1 does not skip thinking),
+    // one thinking token plus the shortened end token leaves zero room for an answer: free the held slot.
     let body_two =
-        r#"{"model":"crucible","messages":[{"role":"user","content":"Go"}],"enable_thinking":true,"max_tokens":2}"#;
+        r#"{"model":"crucible","messages":[{"role":"user","content":"Go"}],"enable_thinking":true,"max_tokens":2,"thinking_budget":1}"#;
     let old2 = exchange("", "/v1/chat/completions", body_two, -1, (1, 0));
     let new2 = exchange("1", "/v1/chat/completions", body_two, -1, (1, 0));
     assert_eq!(new2.bodies, old2.bodies);

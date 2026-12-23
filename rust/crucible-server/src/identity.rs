@@ -151,22 +151,28 @@ impl IdentityState {
         let Some(manifest) = self.manifest.clone() else {
             return false;
         };
+        if manifest.shards.is_empty() || self.stop.load(Ordering::Acquire) {
+            return false;
+        }
+        // Lock-free fast-path exit when already running, ready, or cached.
+        let fast = self.status.load(Ordering::Acquire);
+        if fast != DigestStatus::Idle as u8 && fast != DigestStatus::Failed as u8 {
+            return false;
+        }
+        // Hold `self.worker` across stop/status re-check, stale handle join, spawn, and handle storage
+        // so `stop()` never misses a concurrent spawn and retries never block on an active scan.
+        let mut worker = self.worker.lock().unwrap_or_else(|e| e.into_inner());
         if self.stop.load(Ordering::Acquire) {
             return false;
         }
-        loop {
-            let cur = self.status.load(Ordering::Acquire);
-            if cur != DigestStatus::Idle as u8 && cur != DigestStatus::Failed as u8 {
-                return false;
-            }
-            if self
-                .status
-                .compare_exchange(cur, DigestStatus::Running as u8, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-            {
-                break;
-            }
+        let cur = self.status.load(Ordering::Acquire);
+        if cur != DigestStatus::Idle as u8 && cur != DigestStatus::Failed as u8 {
+            return false;
         }
+        if let Some(old) = worker.take() {
+            let _ = old.join();
+        }
+        self.status.store(DigestStatus::Running as u8, Ordering::Release);
         let checkpoint = self.checkpoint.clone();
         let cache_path = self.cache_path.clone();
         let status = self.status.clone();
@@ -192,10 +198,7 @@ impl IdentityState {
         });
         match spawned {
             Ok(handle) => {
-                let prev = self.worker.lock().unwrap_or_else(|e| e.into_inner()).replace(handle);
-                if let Some(old) = prev {
-                    let _ = old.join();
-                }
+                *worker = Some(handle);
                 true
             }
             Err(_) => {
@@ -222,7 +225,8 @@ impl IdentityState {
         let weights = match &self.manifest {
             Some(m) => {
                 let status = self.status();
-                let sha = self.sha256();
+                // Read sha256 only after observing a terminal ready/cached status (Acquire) to avoid torn reads.
+                let sha = if matches!(status, DigestStatus::Ready | DigestStatus::Cached) { self.sha256() } else { None };
                 Value::Dict(dict! {
                     "format" => m.format.as_str(),
                     "shard_count" => m.shard_count as i64,
@@ -357,7 +361,7 @@ pub fn compute_manifest_digest(checkpoint: &Path) -> Result<WeightsDigest, Strin
             if size > MAX_METADATA_BYTES {
                 return Err(format!("metadata JSON exceeds 64 MiB limit: {rel}"));
             }
-            let bytes = read_bounded(&path, MAX_METADATA_BYTES)?;
+            let bytes = read_bounded_exact(&path, MAX_METADATA_BYTES, false)?;
             if rel == "crucible_pack.json" {
                 pack_format = extract_pack_format(&bytes);
             }
@@ -368,15 +372,16 @@ pub fn compute_manifest_digest(checkpoint: &Path) -> Result<WeightsDigest, Strin
             hasher.update(&bytes);
         } else if rel.ends_with(".safetensors") {
             saw_safetensors = true;
-            let (hdr_len, hdr_bytes) = read_safetensors_header(&path, size)?;
+            let (hdr_len, hdr_bytes, fd_meta) = read_safetensors_header(&path)?;
+            let fd_size = fd_meta.len();
             hasher.update(b"safetensors\0");
             hasher.update(rel.as_bytes());
             hasher.update(b"\0");
-            hasher.update(size.to_le_bytes());
+            hasher.update(fd_size.to_le_bytes());
             hasher.update(hdr_len.to_le_bytes());
             hasher.update(&hdr_bytes);
-            total_bytes = total_bytes.saturating_add(size);
-            shards.push(fingerprint(rel, &fmeta));
+            total_bytes = total_bytes.saturating_add(fd_size);
+            shards.push(fingerprint(rel, &fd_meta));
         } else if is_non_safetensors_shard(&rel) {
             if rel.ends_with(".gguf") {
                 saw_gguf = true;
@@ -385,15 +390,16 @@ pub fn compute_manifest_digest(checkpoint: &Path) -> Result<WeightsDigest, Strin
             } else if rel.ends_with(".bin") || rel.ends_with(".pt") || rel.ends_with(".pth") {
                 saw_pytorch = true;
             }
-            let prefix = read_bounded(&path, NON_SAFETENSORS_PREFIX_BYTES)?;
+            let (prefix, fd_meta) = read_prefix_bounded(&path, NON_SAFETENSORS_PREFIX_BYTES)?;
+            let fd_size = fd_meta.len();
             hasher.update(b"shard\0");
             hasher.update(rel.as_bytes());
             hasher.update(b"\0");
-            hasher.update(size.to_le_bytes());
+            hasher.update(fd_size.to_le_bytes());
             hasher.update((prefix.len() as u64).to_le_bytes());
             hasher.update(&prefix);
-            total_bytes = total_bytes.saturating_add(size);
-            shards.push(fingerprint(rel, &fmeta));
+            total_bytes = total_bytes.saturating_add(fd_size);
+            shards.push(fingerprint(rel, &fd_meta));
         }
     }
 
@@ -430,17 +436,21 @@ fn walk_checkpoint(
     if depth > MAX_WALK_DEPTH {
         return Ok(());
     }
-    let entries = fs::read_dir(dir).map_err(|e| format!("read_dir failed: {e}"))?;
-    for entry in entries.flatten() {
+    let mut entries: Vec<(String, PathBuf)> = Vec::new();
+    for entry in fs::read_dir(dir).map_err(|e| format!("read_dir failed: {e}"))?.flatten() {
         let os_name = entry.file_name();
         let Some(name) = os_name.to_str() else { continue };
         if name.starts_with('.') {
             continue;
         }
-        let path = entry.path();
+        entries.push((name.to_string(), entry.path()));
+    }
+    // Sort directory entries before recursing so symlink-diamond discovery order is deterministic.
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    for (name, path) in entries {
         // Follow symlinks so Hugging Face snapshot symlinks to blobs/ hash their targets transparently.
         let Ok(meta) = fs::metadata(&path) else { continue };
-        let rel = if prefix.is_empty() { name.to_string() } else { format!("{prefix}/{name}") };
+        let rel = if prefix.is_empty() { name } else { format!("{prefix}/{name}") };
         if meta.is_file() {
             out.push((rel, path, meta));
         } else if meta.is_dir() && depth < MAX_WALK_DEPTH {
@@ -479,18 +489,49 @@ fn extract_pack_format(bytes: &[u8]) -> Option<String> {
     }
 }
 
-fn read_bounded(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
-    let file = File::open(path).map_err(|e| format!("open failed: {e}"))?;
+fn open_regular_file(path: &Path, nofollow: bool) -> Result<(File, fs::Metadata), String> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let flags = libc::O_NONBLOCK | if nofollow { libc::O_NOFOLLOW } else { 0 };
+        opts.custom_flags(flags);
+    }
+    let file = opts.open(path).map_err(|e| format!("open failed: {e}"))?;
+    let meta = file.metadata().map_err(|e| format!("fstat failed: {e}"))?;
+    if !meta.is_file() {
+        return Err("path is not a regular file".into());
+    }
+    Ok((file, meta))
+}
+
+fn read_bounded_exact(path: &Path, limit: u64, nofollow: bool) -> Result<Vec<u8>, String> {
+    let (file, meta) = open_regular_file(path, nofollow)?;
+    if meta.len() > limit {
+        return Err("file exceeds size limit".into());
+    }
     let mut buf = Vec::new();
-    file.take(limit).read_to_end(&mut buf).map_err(|e| format!("read failed: {e}"))?;
+    file.take(limit.saturating_add(1)).read_to_end(&mut buf).map_err(|e| format!("read failed: {e}"))?;
+    if buf.len() as u64 > limit {
+        return Err("file grew past size limit during read".into());
+    }
     Ok(buf)
 }
 
-fn read_safetensors_header(path: &Path, file_size: u64) -> Result<(u64, Vec<u8>), String> {
+fn read_prefix_bounded(path: &Path, limit: u64) -> Result<(Vec<u8>, fs::Metadata), String> {
+    let (file, meta) = open_regular_file(path, false)?;
+    let mut buf = Vec::new();
+    file.take(limit).read_to_end(&mut buf).map_err(|e| format!("read failed: {e}"))?;
+    Ok((buf, meta))
+}
+
+fn read_safetensors_header(path: &Path) -> Result<(u64, Vec<u8>, fs::Metadata), String> {
+    let (mut file, meta) = open_regular_file(path, false)?;
+    let file_size = meta.len();
     if file_size < 8 {
         return Err("safetensors file shorter than 8-byte header length".into());
     }
-    let mut file = File::open(path).map_err(|e| format!("open safetensors failed: {e}"))?;
     let mut len_buf = [0u8; 8];
     file.read_exact(&mut len_buf).map_err(|e| format!("read safetensors header length failed: {e}"))?;
     let hdr_len = u64::from_le_bytes(len_buf);
@@ -499,10 +540,13 @@ fn read_safetensors_header(path: &Path, file_size: u64) -> Result<(u64, Vec<u8>)
     }
     let mut hdr = vec![0u8; hdr_len as usize];
     file.read_exact(&mut hdr).map_err(|e| format!("read safetensors header failed: {e}"))?;
-    Ok((hdr_len, hdr))
+    Ok((hdr_len, hdr, meta))
 }
 
 fn stream_full_sha256(checkpoint: &Path, manifest: &WeightsDigest, stop: &AtomicBool) -> Result<Option<String>, ()> {
+    if manifest.shards.is_empty() {
+        return Err(());
+    }
     let is_single_file = fs::metadata(checkpoint).map(|m| m.is_file()).unwrap_or(false);
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
@@ -511,7 +555,10 @@ fn stream_full_sha256(checkpoint: &Path, manifest: &WeightsDigest, stop: &Atomic
             return Ok(None);
         }
         let path = if is_single_file { checkpoint.to_path_buf() } else { checkpoint.join(&shard.name) };
-        let mut file = File::open(&path).map_err(|_| ())?;
+        let (mut file, pre_meta) = open_regular_file(&path, false).map_err(|_| ())?;
+        if fingerprint(shard.name.clone(), &pre_meta) != *shard {
+            return Err(());
+        }
         let mut read_total: u64 = 0;
         loop {
             if stop.load(Ordering::Acquire) {
@@ -530,6 +577,10 @@ fn stream_full_sha256(checkpoint: &Path, manifest: &WeightsDigest, stop: &Atomic
         if read_total != shard.size {
             return Err(());
         }
+        let post_meta = file.metadata().map_err(|_| ())?;
+        if !post_meta.is_file() || fingerprint(shard.name.clone(), &post_meta) != *shard {
+            return Err(());
+        }
     }
     if stop.load(Ordering::Acquire) {
         return Ok(None);
@@ -538,11 +589,7 @@ fn stream_full_sha256(checkpoint: &Path, manifest: &WeightsDigest, stop: &Atomic
 }
 
 fn load_cached_sha256(cache_path: &Path, manifest: &WeightsDigest) -> Option<String> {
-    let meta = fs::symlink_metadata(cache_path).ok()?;
-    if !meta.file_type().is_file() || meta.len() > MAX_CACHE_FILE_BYTES {
-        return None;
-    }
-    let bytes = read_bounded(cache_path, MAX_CACHE_FILE_BYTES).ok()?;
+    let bytes = read_bounded_exact(cache_path, MAX_CACHE_FILE_BYTES, true).ok()?;
     let text = std::str::from_utf8(&bytes).ok()?;
     let doc = pyjson::loads(text).ok()?;
     if int_field(&doc, "schema_version") != Some(CACHE_SCHEMA_VERSION) {
@@ -581,7 +628,9 @@ fn save_cached_sha256(cache_path: &Path, manifest: &WeightsDigest, sha256: &str)
     let Some(parent) = cache_path.parent() else {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "cache path has no parent"));
     };
-    fs::create_dir_all(parent)?;
+    if !parent.as_os_str().is_empty() {
+        fs::create_dir_all(parent)?;
+    }
 
     let mut entries = load_existing_entries(cache_path);
     entries.shift_remove(&manifest.manifest_sha256);
@@ -620,7 +669,7 @@ fn save_cached_sha256(cache_path: &Path, manifest: &WeightsDigest, sha256: &str)
     static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_name = format!("weights-digest-v1.json.tmp.{}.{seq}", std::process::id());
-    let tmp_path = parent.join(tmp_name);
+    let tmp_path = if parent.as_os_str().is_empty() { PathBuf::from(&tmp_name) } else { parent.join(&tmp_name) };
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
@@ -646,11 +695,7 @@ fn save_cached_sha256(cache_path: &Path, manifest: &WeightsDigest, sha256: &str)
 }
 
 fn load_existing_entries(cache_path: &Path) -> Dict {
-    let Ok(meta) = fs::symlink_metadata(cache_path) else { return Dict::new() };
-    if !meta.file_type().is_file() || meta.len() > MAX_CACHE_FILE_BYTES {
-        return Dict::new();
-    }
-    let Ok(bytes) = read_bounded(cache_path, MAX_CACHE_FILE_BYTES) else { return Dict::new() };
+    let Ok(bytes) = read_bounded_exact(cache_path, MAX_CACHE_FILE_BYTES, true) else { return Dict::new() };
     let Ok(text) = std::str::from_utf8(&bytes) else { return Dict::new() };
     let Ok(doc) = pyjson::loads(text) else { return Dict::new() };
     if int_field(&doc, "schema_version") != Some(CACHE_SCHEMA_VERSION) {
@@ -932,5 +977,117 @@ mod tests {
         let m = compute_manifest_digest(&cyc).unwrap();
         assert_eq!(m.shard_count, 0);
         let _ = fs::remove_dir_all(&cyc);
+    }
+
+    #[test]
+    fn full_digest_rejects_zero_shards_fifo_swap_and_mutated_shard() {
+        // 1. 0-shard checkpoint: trigger_full_digest returns false and never hashes "" (e3b0c442...).
+        let empty = temp_dir("zero-shards");
+        let empty_cache = empty.join(".cache.json");
+        fs::write(empty.join("config.json"), br#"{"model_type":"qwen4"}"#).unwrap();
+        let st_empty =
+            IdentityState::new_with_options(&empty, Some(empty_cache.clone()), 0.1, Value::Dict(Dict::new()), false);
+        assert!(!st_empty.trigger_full_digest(), "0-shard checkpoint must not spawn full digest");
+        assert_eq!(st_empty.status(), DigestStatus::Idle);
+        assert_eq!(st_empty.status().as_str(), "not_computed");
+        assert_eq!(st_empty.sha256(), None);
+        assert!(!empty_cache.exists());
+        let _ = fs::remove_dir_all(&empty);
+
+        // 2. Shard swapped with a FIFO before trigger_full_digest: must fail fast (never block) and not cache.
+        #[cfg(unix)]
+        {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt;
+
+            let fifo_dir = temp_dir("fifo-swap");
+            let fifo_cache = fifo_dir.join(".cache.json");
+            let shard_path = fifo_dir.join("model.safetensors");
+            let st_bytes = make_safetensors(r#"{"w":{"dtype":"U8","shape":[4],"data_offsets":[0,4]}}"#, &[1, 2, 3, 4]);
+            fs::write(&shard_path, &st_bytes).unwrap();
+            let state = IdentityState::new_with_options(
+                &fifo_dir,
+                Some(fifo_cache.clone()),
+                0.1,
+                Value::Dict(Dict::new()),
+                false,
+            );
+            fs::remove_file(&shard_path).unwrap();
+            let cpath = CString::new(shard_path.as_os_str().as_bytes()).unwrap();
+            // SAFETY: valid NUL-terminated path passed to mkfifo.
+            assert_eq!(unsafe { libc::mkfifo(cpath.as_ptr(), 0o600) }, 0);
+
+            assert!(state.trigger_full_digest());
+            let deadline = Instant::now() + Duration::from_millis(500);
+            while state.status() == DigestStatus::Running && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            if state.status() == DigestStatus::Running {
+                // Unblock a blocking open before panicking so the test runner never hangs.
+                let _unblock = OpenOptions::new().write(true).open(&shard_path);
+                state.stop();
+                let _ = fs::remove_dir_all(&fifo_dir);
+                panic!("FIFO swap blocked stream_full_sha256 open");
+            }
+            assert_eq!(state.status(), DigestStatus::Failed);
+            assert_eq!(state.sha256(), None);
+            assert!(!fifo_cache.exists());
+            state.stop();
+            let _ = fs::remove_dir_all(&fifo_dir);
+        }
+
+        // 3. Shard replaced with same-size different-content file before trigger_full_digest:
+        //    must detect fingerprint mismatch, fail, and NEVER poison Tier 2 cache.
+        let mut_dir = temp_dir("mut-swap");
+        let mut_cache = mut_dir.join(".cache.json");
+        let shard_path = mut_dir.join("model.safetensors");
+        let st1 = make_safetensors(r#"{"w":{"dtype":"U8","shape":[4],"data_offsets":[0,4]}}"#, &[1, 2, 3, 4]);
+        let st2 = make_safetensors(r#"{"w":{"dtype":"U8","shape":[4],"data_offsets":[0,4]}}"#, &[9, 9, 9, 9]);
+        fs::write(&shard_path, &st1).unwrap();
+        let state =
+            IdentityState::new_with_options(&mut_dir, Some(mut_cache.clone()), 0.1, Value::Dict(Dict::new()), false);
+        let replacement = mut_dir.join("model.safetensors.new");
+        fs::write(&replacement, &st2).unwrap();
+        fs::rename(&replacement, &shard_path).unwrap();
+
+        assert!(state.trigger_full_digest());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while state.status() == DigestStatus::Running && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(state.status(), DigestStatus::Failed, "mutated shard must fail instead of poisoning cache");
+        assert_eq!(state.sha256(), None);
+        assert!(!mut_cache.exists(), "mutated shard must never write Tier 2 cache");
+        state.stop();
+        let _ = fs::remove_dir_all(&mut_dir);
+    }
+
+    #[test]
+    fn bounded_reads_reject_symlinks_and_oversize_and_stop_blocks_late_triggers() {
+        let dir = temp_dir("m3-h2");
+        let real = dir.join("real.json");
+        fs::write(&real, b"0123456789").unwrap();
+        // Exact limit passes; limit - 1 fails closed.
+        assert_eq!(read_bounded_exact(&real, 10, true).unwrap(), b"0123456789");
+        assert!(read_bounded_exact(&real, 9, true).is_err());
+
+        // Cache reads use nofollow=true and reject symlinks via O_NOFOLLOW.
+        #[cfg(unix)]
+        {
+            let link = dir.join("link.json");
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            assert!(read_bounded_exact(&link, 10, true).is_err());
+            assert_eq!(read_bounded_exact(&link, 10, false).unwrap(), b"0123456789");
+        }
+
+        // H2: stop() followed by trigger_full_digest() never spawns or leaks a worker handle.
+        let shard = make_safetensors(r#"{"w":{"dtype":"U8","shape":[4],"data_offsets":[0,4]}}"#, &[1, 2, 3, 4]);
+        fs::write(dir.join("model.safetensors"), &shard).unwrap();
+        let state = IdentityState::new_with_options(&dir, None, 0.1, Value::Dict(Dict::new()), false);
+        state.stop();
+        assert!(!state.trigger_full_digest());
+        assert!(state.worker.lock().unwrap().is_none());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

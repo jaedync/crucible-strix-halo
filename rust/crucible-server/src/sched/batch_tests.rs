@@ -3984,3 +3984,206 @@ fn paused_job_blocks_only_fitting_ready_slots() {
     s3.batch.open_stub = Some(Box::new(|_, _| panic!("must not steal slot from resumable paused job")));
     assert!(!s3.batch.admit().unwrap(), "resumable paused job fitting 2048 must still block waiting job");
 }
+
+#[test]
+fn admit_paused_scans_past_oversized_and_compiling_paused_heads() {
+    use crate::sched::batch::PausedJob;
+
+    // Scenario 1 (H1): mixed slot classes — paused[0] needs 8192, paused[1] needs 512, waiting[0] needs 16,
+    // free_contexts = [2048]. admit() must resume paused[1] on 2048 instead of deadlocking the free slot.
+    let mut s = scripted();
+    s.batch.free_contexts = vec![2048];
+    s.batch.completion_epoch = 2;
+    let p_big = job(r#"{"ids":[1,2,3],"max_tokens":8190}"#);
+    let p_small = job(r#"{"ids":[4,5],"max_tokens":510}"#);
+    s.batch.paused.push_back(PausedJob {
+        job: p_big,
+        original_prompt_len: 3,
+        original_max_tokens: 8190,
+        generated_tokens: vec![10],
+        paused_at: 0.0,
+        paused_count: 1,
+        paused_epoch: 1,
+        original_request_id: 1,
+        paused_generation: 1,
+    });
+    s.batch.paused.push_back(PausedJob {
+        job: p_small.clone(),
+        original_prompt_len: 2,
+        original_max_tokens: 510,
+        generated_tokens: vec![11],
+        paused_at: 0.0,
+        paused_count: 1,
+        paused_epoch: 1,
+        original_request_id: 2,
+        paused_generation: 2,
+    });
+    let w = job(r#"{"ids":[6,7],"max_tokens":16}"#);
+    s.batch.shared.add_pending(w.ids_len());
+    s.batch.waiting.push_back(w);
+    s.link.respond(|cmd| {
+        let rid = int_of(cmd.get("request_id")).unwrap();
+        vec![
+            v(&format!(r#"{{"event":"opened","request_id":{rid},"slot_generation":10,"slot_context":2048,"cached_tokens":2}}"#)),
+            batch_end("open"),
+        ]
+    });
+    assert!(s.batch.admit().unwrap(), "paused[1] must resume on free 2048 slot when paused[0] needs 8192");
+    assert!(s.batch.running(&p_small));
+    assert_eq!(s.batch.paused.len(), 1);
+
+    // Scenario 2 (H1): paused[0] is in active compile_waits, paused[1] is ready for 2048.
+    let mut s2 = scripted();
+    s2.clock.set(1.0);
+    s2.batch.free_contexts = vec![2048];
+    s2.batch.completion_epoch = 2;
+    let p_comp = job(r#"{"ids":[1,2],"max_tokens":64}"#);
+    let p_ready = job(r#"{"ids":[4,5],"max_tokens":64}"#);
+    s2.batch.compile_waits.insert(p_comp.key(), (0.5, 5.0));
+    s2.batch.paused.push_back(PausedJob {
+        job: p_comp,
+        original_prompt_len: 2,
+        original_max_tokens: 64,
+        generated_tokens: vec![10],
+        paused_at: 0.0,
+        paused_count: 1,
+        paused_epoch: 1,
+        original_request_id: 1,
+        paused_generation: 1,
+    });
+    s2.batch.paused.push_back(PausedJob {
+        job: p_ready.clone(),
+        original_prompt_len: 2,
+        original_max_tokens: 64,
+        generated_tokens: vec![11],
+        paused_at: 0.0,
+        paused_count: 1,
+        paused_epoch: 1,
+        original_request_id: 2,
+        paused_generation: 2,
+    });
+    let w2 = job(r#"{"ids":[6,7],"max_tokens":16}"#);
+    s2.batch.shared.add_pending(w2.ids_len());
+    s2.batch.waiting.push_back(w2);
+    s2.link.respond(|cmd| {
+        let rid = int_of(cmd.get("request_id")).unwrap();
+        vec![
+            v(&format!(r#"{{"event":"opened","request_id":{rid},"slot_generation":11,"slot_context":2048,"cached_tokens":2}}"#)),
+            batch_end("open"),
+        ]
+    });
+    assert!(s2.batch.admit().unwrap(), "paused[1] must resume on 2048 when paused[0] is in compile_waits");
+    assert!(s2.batch.running(&p_ready));
+    assert_eq!(s2.batch.paused.len(), 1);
+
+    // Scenario 3 (H1 FIFO preservation): active non-empty, paused[0] (need=1000) blocked on completion_epoch,
+    // paused[1] (need=1000) has older paused_epoch -> must NOT jump ahead of paused[0] onto competing 2048 slot.
+    // Meanwhile paused[2] (need=200) CAN resume onto a smaller non-competing 512 slot (< 1000).
+    let mut s3 = scripted();
+    s3.batch.free_contexts = vec![2048];
+    s3.batch.completion_epoch = 2;
+    s3.batch.active.insert(1, LiveRequest::new(job(r#"{"ids":[9],"max_tokens":8}"#)));
+    let p_blocked = job(r#"{"ids":[1,2],"max_tokens":999}"#);
+    let p_later = job(r#"{"ids":[3,4],"max_tokens":999}"#);
+    s3.batch.paused.push_back(PausedJob {
+        job: p_blocked,
+        original_prompt_len: 2,
+        original_max_tokens: 999,
+        generated_tokens: vec![10],
+        paused_at: 0.0,
+        paused_count: 1,
+        paused_epoch: 2, // == completion_epoch -> blocked
+        original_request_id: 2,
+        paused_generation: 1,
+    });
+    s3.batch.paused.push_back(PausedJob {
+        job: p_later.clone(),
+        original_prompt_len: 2,
+        original_max_tokens: 999,
+        generated_tokens: vec![11],
+        paused_at: 0.0,
+        paused_count: 1,
+        paused_epoch: 1, // < completion_epoch, but competes for 2048 (>= 1000)
+        original_request_id: 3,
+        paused_generation: 2,
+    });
+    assert!(!s3.batch.admit().unwrap(), "paused[1] must not jump ahead of competing epoch-blocked paused[0]");
+    assert!(!s3.batch.running(&p_later));
+
+    let p_tiny = job(r#"{"ids":[5,6],"max_tokens":199}"#);
+    s3.batch.paused.push_back(PausedJob {
+        job: p_tiny.clone(),
+        original_prompt_len: 2,
+        original_max_tokens: 199,
+        generated_tokens: vec![12],
+        paused_at: 0.0,
+        paused_count: 1,
+        paused_epoch: 1,
+        original_request_id: 4,
+        paused_generation: 3,
+    });
+    s3.batch.free_contexts.push(512);
+    s3.link.respond(|cmd| {
+        let rid = int_of(cmd.get("request_id")).unwrap();
+        vec![
+            v(&format!(r#"{{"event":"opened","request_id":{rid},"slot_generation":12,"slot_context":512,"cached_tokens":2}}"#)),
+            batch_end("open"),
+        ]
+    });
+    assert!(s3.batch.admit().unwrap(), "non-competing paused[2] (need 200) must resume on 512 slot (< 1000)");
+    assert!(s3.batch.running(&p_tiny));
+}
+
+#[test]
+fn fork_slot_allows_sibling_when_paused_job_cannot_use_slot() {
+    use crate::sched::batch::PausedJob;
+    use crate::sched::job::JobParts;
+
+    let mut s = scripted();
+    s.batch.shared.config_mut().fork_op = true;
+    s.batch.free_contexts = vec![2048];
+    s.batch.completion_epoch = 1;
+
+    let leader = job(r#"{"ids":[1,2,3],"max_tokens":16,"cache_control":"auto"}"#);
+    s.batch.stamp(&leader);
+    let mut entry = LiveRequest::new(leader.clone());
+    entry.ready = true;
+    entry.count = 1;
+    entry.slot_context = 2048;
+    s.batch.active.insert(1, entry);
+
+    let sibling = SchedJob::from_parts(JobParts {
+        fork_of: Some(Arc::downgrade(&leader)),
+        ..JobParts::new(crate::dict! {"ids" => crate::pyval::ints(&[1, 2, 3]), "max_tokens" => 16_i64, "cache_control" => "auto"}, 0.0)
+    });
+    s.batch.stamp(&sibling);
+    s.batch.siblings.push_back(sibling.clone());
+
+    // Paused job needs 8192 (> 2048): must NOT block sibling from forking into 2048!
+    let big_paused = job(r#"{"ids":[9,9],"max_tokens":8191}"#);
+    s.batch.paused.push_back(PausedJob {
+        job: big_paused,
+        original_prompt_len: 2,
+        original_max_tokens: 8191,
+        generated_tokens: vec![50],
+        paused_at: 0.0,
+        paused_count: 1,
+        paused_epoch: 1,
+        original_request_id: 9,
+        paused_generation: 1,
+    });
+
+    let seen_fork = std::sync::Arc::new(std::sync::Mutex::new(None::<i64>));
+    let seen_fork_cb = seen_fork.clone();
+    s.link.respond(move |cmd| {
+        *seen_fork_cb.lock().unwrap() = int_of(cmd.get("fork_from"));
+        let rid = int_of(cmd.get("request_id")).unwrap();
+        vec![
+            v(&format!(r#"{{"event":"opened","request_id":{rid},"slot_generation":5,"slot_context":2048,"cached_tokens":3}}"#)),
+            batch_end("open"),
+        ]
+    });
+    assert!(s.batch.fork_siblings().unwrap());
+    assert_eq!(*seen_fork.lock().unwrap(), Some(1), "sibling must fork leader into 2048 slot when paused job needs 8192");
+    assert!(s.batch.running(&sibling));
+}

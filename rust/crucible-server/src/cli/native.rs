@@ -568,11 +568,9 @@ impl Startup for NativeStartup {
         runtime_flags: Value,
     ) -> R<()> {
         let NativeObj::Service(service) = service else { return Err(Raised::native("TypeError", "not a service")) };
-        let state = Arc::new(crate::identity::IdentityState::new(
-            std::path::Path::new(checkpoint),
-            load_seconds,
-            runtime_flags,
-        ));
+        let ckpt = std::path::Path::new(checkpoint);
+        let resolved = if ckpt.is_absolute() { ckpt.to_path_buf() } else { self.cwd().join(ckpt) };
+        let state = Arc::new(crate::identity::IdentityState::new(&resolved, load_seconds, runtime_flags));
         service.set_identity(state);
         Ok(())
     }
@@ -671,6 +669,9 @@ impl Startup for NativeStartup {
             identity.stop();
         }
         join(&s);
+        if let Some(identity) = s.server.service.identity() {
+            identity.stop();
+        }
         s.listener.lock().unwrap_or_else(|e| e.into_inner()).take();
         Ok(())
     }

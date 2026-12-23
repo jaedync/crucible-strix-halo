@@ -219,3 +219,27 @@ fn flash_next_tight_room_keeps_think_end_token_not_trailing_newlines() {
     assert_eq!(msg.get("content").and_then(Value::as_str), Some("Answer."), "{reply:?}");
     assert_eq!(msg.get("reasoning_content").and_then(Value::as_str), Some("Plan.More."), "{reply:?}");
 }
+
+/// M1: `Service::skips_thinking()` must apply the same `Some(1) => Some(2)` `thinking_answer_room` upgrade
+/// as `Service::think_cap()` so the boundary at `max_tokens = 257, room = 1, min_thinking_tokens = 256` matches.
+#[test]
+fn skips_thinking_upgrades_room_1_to_2_consistently_with_think_cap() {
+    let seen = Submissions::default();
+    let jobs = Arc::new(Jobs::new("qwen4", &[], &["Time is up.", "</think>"], false, seen));
+    let opt = ServiceOptions {
+        thinking_answer_room: Some(1),
+        min_thinking_tokens: 256,
+        ..Default::default()
+    };
+    let service = Service::new(jobs.clone(), jobs, opt, None, None, Arc::new(Recorder::default()));
+
+    let mut req_257 = Request::new("chat", "qwen4", 257, 0);
+    req_257.enable_thinking = true;
+    assert_eq!(service.think_cap(&req_257).map(|c| c.tokens), Some(255));
+    assert!(service.skips_thinking(&req_257), "257 - 2 = 255 < 256 must skip thinking");
+
+    let mut req_258 = Request::new("chat", "qwen4", 258, 0);
+    req_258.enable_thinking = true;
+    assert_eq!(service.think_cap(&req_258).map(|c| c.tokens), Some(256));
+    assert!(!service.skips_thinking(&req_258), "258 - 2 = 256 >= 256 must keep thinking");
+}

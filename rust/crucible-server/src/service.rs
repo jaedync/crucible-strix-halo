@@ -553,6 +553,14 @@ impl Service {
         request.thinking_budget.filter(|b| *b != 0).or(self.opt.max_thinking_tokens)
     }
 
+    fn effective_answer_room(&self) -> Option<i64> {
+        // A positive reserve must fit the close token and at least one answer token on all close-capable families.
+        match self.opt.thinking_answer_room {
+            Some(1) => Some(2),
+            room => room,
+        }
+    }
+
     pub fn skips_thinking(&self, request: &Request) -> bool {
         // GLM and NemoChonk map off to low effort and can still open a think block.
         if request.kind != "chat"
@@ -566,7 +574,7 @@ impl Service {
         thinking::skips_thinking(
             request.max_tokens,
             self.budget(request),
-            self.opt.thinking_answer_room,
+            self.effective_answer_room(),
             self.opt.min_thinking_tokens,
         )
     }
@@ -605,12 +613,7 @@ impl Service {
         if !crate::response::opens_thinking(request, always) || !self.tokenizer.has("think_close_ids") {
             return None;
         }
-        // A positive reserve must fit the close token and at least one answer token on all close-capable families.
-        let room = match self.opt.thinking_answer_room {
-            Some(1) => Some(2),
-            room => room,
-        };
-        thinking::think_cap(request.max_tokens, self.budget(request), room)
+        thinking::think_cap(request.max_tokens, self.budget(request), self.effective_answer_room())
     }
 
     /// The legacy vocabulary of a backend without model fields.

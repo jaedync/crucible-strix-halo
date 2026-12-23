@@ -111,10 +111,13 @@ impl Batch {
 
     /// The slot of a fork, or None when earlier requests have the first right to each free slot of that size.
     fn fork_slot(&self, job: &SchedJob) -> Option<i64> {
-        if self.kv_pool_blocked || !self.paused.is_empty() {
+        if self.kv_pool_blocked {
             return None;
         }
         let slot = self.slot_for(job)?;
+        if self.paused_blocks_slot(slot) {
+            return None;
+        }
         let free = self.free_contexts.iter().filter(|context| **context == slot).count();
         let earlier = self.waiting.iter().filter(|other| other.arrived() < job.arrived() && !other.is_cancelled());
         (earlier.filter(|other| self.slot_for(other) == Some(slot)).count() < free).then_some(slot)

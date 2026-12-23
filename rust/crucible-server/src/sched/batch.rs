@@ -2048,14 +2048,9 @@ impl Batch {
             && self.mono() - pj.paused_at < self.output_timeout
     }
 
-    /// The oldest paused job that can resume. A job that waits at its cap needs no pages, so it stops nobody.
-    fn next_paused(&self) -> Option<usize> {
-        self.paused.iter().position(|pj| !self.waits_at_cap(pj))
-    }
-
     /// True if any resumable paused job can use `slot` (anti-starvation without blocking smaller slots or
     /// unrelated jobs behind a paused job waiting at its cap or in grammar compilation backoff).
-    fn paused_blocks_slot(&self, slot: i64) -> bool {
+    pub(super) fn paused_blocks_slot(&self, slot: i64) -> bool {
         let now = self.mono();
         self.paused.iter().any(|pj| {
             !pj.job.is_cancelled()
@@ -2072,28 +2067,43 @@ impl Batch {
         self.paused.insert(pos, pj);
     }
 
-    /// Re-admit the oldest LIFO-paused session as soon as an older session completes or the pool clears.
+    /// Re-admit the oldest eligible LIFO-paused session as soon as an older session completes or a fitting slot opens.
+    /// Scans in arrival order so a paused head waiting on `compile_waits` or a larger slot class never deadlocks a
+    /// smaller free slot, while preserving strict FIFO among paused jobs competing for the same slot class.
     fn admit_paused(&mut self) -> SchedResult<PausedAdmit> {
-        let Some(index) = self.next_paused() else {
-            return Ok(PausedAdmit::None);
-        };
-        let front = &self.paused[index];
-        if front.job.is_cancelled() {
-            let pj = self.paused.remove(index).expect("checked index");
-            self.forget_job(&pj.job);
-            self.kv_pool_blocked = false;
-            return Ok(PausedAdmit::Admitted);
+        let now = self.mono();
+        let mut blocked_min_need: Option<i64> = None;
+        let mut chosen: Option<(usize, i64)> = None;
+        for (idx, pj) in self.paused.iter().enumerate() {
+            if pj.job.is_cancelled() {
+                let pj = self.paused.remove(idx).expect("checked index");
+                self.forget_job(&pj.job);
+                self.kv_pool_blocked = false;
+                return Ok(PausedAdmit::Admitted);
+            }
+            if self.waits_at_cap(pj) {
+                continue;
+            }
+            // Respect grammar compilation backoff if a resumed constrained job hit compile_pending (M1).
+            if self.compile_waits.get(&pj.job.key()).is_some_and(|w| now < w.1) {
+                continue;
+            }
+            let need = pj.original_prompt_len + pj.original_max_tokens - 1;
+            let Some(slot_context) = self.slot_for_need(need) else {
+                continue;
+            };
+            // Prevent thrash re-admission until at least one active session finishes/cancels or zero remain.
+            if !self.active.is_empty() && self.completion_epoch <= pj.paused_epoch {
+                blocked_min_need = Some(blocked_min_need.map_or(need, |m| m.min(need)));
+                continue;
+            }
+            if blocked_min_need.is_some_and(|min_need| slot_context >= min_need) {
+                continue;
+            }
+            chosen = Some((idx, slot_context));
+            break;
         }
-        // Prevent thrash re-admission until at least one active session finishes/cancels or zero remain.
-        if !self.active.is_empty() && self.completion_epoch <= front.paused_epoch {
-            return Ok(PausedAdmit::None);
-        }
-        // Respect grammar compilation backoff if a resumed constrained job hit compile_pending (M1).
-        if self.compile_waits.get(&front.job.key()).is_some_and(|w| self.mono() < w.1) {
-            return Ok(PausedAdmit::None);
-        }
-        let need = front.original_prompt_len + front.original_max_tokens - 1;
-        let Some(slot_context) = self.slot_for_need(need) else {
+        let Some((index, slot_context)) = chosen else {
             return Ok(PausedAdmit::None);
         };
         let pj = self.paused.remove(index).expect("checked index");
