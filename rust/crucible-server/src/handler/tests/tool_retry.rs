@@ -278,6 +278,47 @@ fn a_reply_that_a_retry_cannot_replace_stays_the_same() {
     }
 }
 
+/// The reader looks at a long open call only near an end tag. One token can then complete call 1 and fail call 2.
+#[test]
+fn a_valid_call_that_ends_with_the_failure_of_the_next_call_still_goes_out() {
+    let mut pieces = vec!["</think>", "<tool_call>", "\n<function=write", "_file>\n<parameter=content", ">\n"];
+    pieces.extend(["word "; 60]);
+    pieces.extend([
+        "\n",
+        "</",
+        "parameter",
+        ">",
+        "\n",
+        "</",
+        "function",
+        ">",
+        "\n",
+        "<tool_call>",
+        "\n",
+        "<",
+        "function",
+    ]);
+    pieces.extend(["=read", "_file", ">", "\n", "<", "parameter", "=path", ">", "\n", "a.py", "\n", "</", "parameter"]);
+    pieces.extend([">", "\n", "DAMAGED", "\n", "</", "function", ">", "\n", "</tool_call>"]);
+    let tool = |name: &str, key: &str| {
+        format!(
+            r#"{{"type":"function","function":{{"name":"{name}","parameters":{{"type":"object","properties":{{"{key}":{{"type":"string"}}}},"required":["{key}"]}}}}}}"#
+        )
+    };
+    let tools = [tool("write_file", "content"), tool("read_file", "path")].join(",");
+    for (family, stream) in [("qwen4", false), ("qwen4", true), ("checkpoint", false), ("checkpoint", true)] {
+        let request = json(&format!(
+            r#"{{"messages":[{{"role":"user","content":"Go"}}],"max_tokens":4096,"enable_thinking":true,"stream":{stream},
+                "stream_options":{},"tools":[{tools}]}}"#,
+            if stream { r#"{"include_usage":true}"# } else { "null" }
+        ));
+        let note = format!("{family} stream={stream}");
+        let run = send(family, CHAT, &request, options(true), true, &[turn(&pieces, "stop")]);
+        assert_eq!((run.seen.len(), run.reply.calls.len()), (1, 1), "{note}: {:?}", run.reply);
+        check_same(family, CHAT, &request, true, &[turn(&pieces, "stop")], &note);
+    }
+}
+
 #[test]
 fn a_retry_that_fails_gives_the_first_reply_and_ends_there() {
     for family in &FAMILIES {
@@ -421,8 +462,8 @@ proptest! {
         let end = if nano { "" } else { EOS };
         let mut turns = vec![];
         let mut pieces: Vec<&str> = family.open.to_vec();
-        for word in 0..words {
-            pieces.push(WORDS[word]);
+        for (word, piece) in WORDS.iter().take(words).enumerate() {
+            pieces.push(piece);
             if !nano && word < guard {
                 pieces.push(EOS);
                 turns.push(turn(&std::mem::take(&mut pieces), "stop"));

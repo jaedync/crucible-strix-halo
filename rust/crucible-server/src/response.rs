@@ -559,7 +559,8 @@ impl CompletionResponse {
         let base = tools.content_len();
         let shown = tools.feed(&delta).map_err(tool_fail)?;
         let deltas = tools.take_deltas();
-        if self.retry && !self.answered && tools.invalid.is_some() {
+        // One token can complete a valid call and fail the next one. The valid call then goes out.
+        if self.retry && !self.answered && tools.invalid.is_some() && deltas.is_empty() {
             return Ok(());
         }
         self.content_and_calls(wire, &shown, base, deltas, token)
