@@ -22,6 +22,10 @@ fn commands(scratch: &Scratch, op: &str) -> Vec<Value> {
 }
 
 fn run(fork: Option<&str>) -> Vec<Value> {
+    run_with(fork, "auto")
+}
+
+fn run_with(fork: Option<&str>, cache_control: &str) -> Vec<Value> {
     let scratch = Scratch::new();
     let log = scratch.file("commands");
     let mut env = vec![("FAKE_COMMAND_LOG", log.as_str()), ("FAKE_SLOT_CONTEXTS", "128,128,128,128")];
@@ -30,7 +34,9 @@ fn run(fork: Option<&str>) -> Vec<Value> {
     options.streams = 4;
     freeze_clock(&mut options);
     let server = start(options);
-    let jobs = submit(&server, &[40, 41, 42], &choices(4, 5));
+    let requests: Vec<_> =
+        choices(4, 5).into_iter().map(|r| Request { cache_control: cache_control.into(), ..r }).collect();
+    let jobs = submit(&server, &[40, 41, 42], &requests);
     assert_eq!(jobs.len(), 4);
     for job in &jobs {
         assert_eq!(collect_done(job).0, [43, 44, 45, 46, 47]);
@@ -60,6 +66,16 @@ fn an_engine_without_fork_gets_ordinary_opens() {
     let opens = run(None);
     assert_eq!(opens.len(), 4);
     assert!(opens.iter().all(|open| open.as_dict().unwrap().len() == 3), "{opens:?}");
+}
+
+/// A bypass and a refresh ask for their own prompt.
+#[test]
+fn only_auto_cache_control_forks() {
+    for cache_control in ["bypass", "refresh"] {
+        let opens = run_with(Some("1"), cache_control);
+        assert_eq!(opens.len(), 4);
+        assert!(opens.iter().all(|open| open.as_dict().unwrap().len() == 3), "{opens:?}");
+    }
 }
 
 /// The bytes of the open of a single choice do not depend on the fork capability.

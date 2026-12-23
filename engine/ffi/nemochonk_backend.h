@@ -1043,9 +1043,9 @@ class NemoSession final : public ffi::SessionBackend {
     const bool at_end = s.progress.completion_tokens == 1 && !s.held && !s.appended && s.pool_seq_opened &&
                         size_t(s.cursor) == prompt &&
                         size_t(kv_pool_->GetPageTableView(s.pool_seq_id).token_count) == prompt;
-    // The draft rows of the prompt exist only when the donor needed them.
-    const bool same = CacheTenant(r) == o.tenant && r.ablate == o.ablate && r.cache_control == o.cache_control &&
-                      bool(r.spec) == bool(o.spec) && r.ids == o.ids;
+    // The draft rows of the prompt exist only when the donor needed them. A bypass or a refresh runs its own prompt.
+    const bool same = CacheTenant(r) == o.tenant && r.ablate == o.ablate && r.cache_control == "auto" &&
+                      o.cache_control == "auto" && bool(r.spec) == bool(o.spec) && r.ids == o.ids;
     return at_end && same ? &s : nullptr;
   }
   // A resumed request must follow the experts of its own reply, so neither side may have a pause to replay.

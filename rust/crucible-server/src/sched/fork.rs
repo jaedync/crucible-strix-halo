@@ -7,6 +7,7 @@ use super::batch::Batch;
 use super::error::SchedResult;
 use super::job::SchedJob;
 use super::lines::int_of;
+use crucible_chat::Value;
 use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Weak};
@@ -74,8 +75,11 @@ impl Batch {
 
     /// The slot of this job stays at the end of its prompt long enough for its siblings to copy it.
     pub(super) fn forks(&self, leader: &SchedJob) -> bool {
-        let held_at_first = int_of(leader.payload.fields.get("pause_at")) == Some(1);
-        self.shared.can_fork() && leader.loop_passes() == 0 && leader.max_tokens() > 1 && !held_at_first
+        let fields = &leader.payload.fields;
+        let held_at_first = int_of(fields.get("pause_at")) == Some(1);
+        // A bypass or a refresh runs its own prompt.
+        let shares = fields.get("cache_control").and_then(Value::as_str) == Some("auto");
+        self.shared.can_fork() && shares && leader.loop_passes() == 0 && leader.max_tokens() > 1 && !held_at_first
     }
 
     /// The number of siblings that will fork this job. The engine then keeps its last prompt output for them.
@@ -121,6 +125,12 @@ impl Batch {
     fn wait_in_order(&mut self, job: Arc<SchedJob>) {
         let place = self.waiting.iter().rposition(|other| other.arrived() <= job.arrived()).map_or(0, |last| last + 1);
         self.waiting.insert(place, job);
+    }
+
+    /// A request that the engine did not open yet gets its place back, in front of the later ones and of its siblings.
+    pub(super) fn requeue(&mut self, job: Arc<SchedJob>) {
+        let place = self.waiting.iter().position(|other| other.arrived() >= job.arrived());
+        self.waiting.insert(place.unwrap_or(self.waiting.len()), job);
     }
 
     /// Runs before each decode step: a leader is a valid source only until its first one.

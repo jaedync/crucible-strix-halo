@@ -784,6 +784,7 @@ impl<'s> Handler<'s> {
             Err(Fail::Gone(_)) => {
                 self.wire.close_connection = true;
                 if !self.wire.jobs.is_empty() {
+                    let started = started || self.output.as_ref().is_some_and(|o| o.headers_sent);
                     let request_id = self.wire.request_id();
                     let count = self.output.as_ref().map_or(0, |o| o.ids.len()) + self.choice_tokens;
                     let crid = self.wire.client_request_id.clone();

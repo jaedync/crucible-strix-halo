@@ -1711,7 +1711,7 @@ impl Batch {
                     pj.paused_epoch = self.completion_epoch;
                     self.insert_paused(pj);
                 } else {
-                    self.waiting.push_front(entry.job);
+                    self.requeue(entry.job);
                 }
                 self.kv_pool_blocked = true;
                 self.sync_count();
@@ -2160,7 +2160,7 @@ impl Batch {
     }
 
     /// server/batch_backend.py: _compile_pending. The engine refused the open because the grammar still compiles:
-    /// the turn holds no slot meanwhile, goes back to the head of the line and opens again after
+    /// the turn holds no slot meanwhile, goes back to its place in the line and opens again after
     /// COMPILE_POLL_SECONDS. Other turns may take the free slot. After COMPILE_WAIT_SECONDS it ends with
     /// COMPILE_TIMEOUT.
     fn compile_pending(&mut self, entry: LiveRequest, resumed: Option<PausedJob>) -> SchedResult<()> {
@@ -2178,7 +2178,7 @@ impl Batch {
             // M1: Preserve paused resume state (already_emitted + generated_tokens) instead of downgrading to waiting.
             self.insert_paused(pj);
         } else {
-            self.waiting.push_front(job);
+            self.requeue(job);
         }
         Ok(())
     }
@@ -2482,9 +2482,9 @@ impl Batch {
     /// server/batch_backend.py: _open
     fn open_waiting(&mut self, job: &Arc<SchedJob>, slot_context: i64, prepared: Option<Payload>) -> SchedResult<bool> {
         // A submitter can run while open waits on the engine. Keep the reservation until we know
-        // whether compile_pending put this job back at the front. Never hold the lock over I/O.
+        // whether the engine put this job back in the queue. Never hold the lock over I/O.
         let result = self.open_with(job, slot_context, prepared, None);
-        if !self.waiting.front().is_some_and(|head| Arc::ptr_eq(head, job)) {
+        if !self.waiting.iter().any(|waiting| Arc::ptr_eq(waiting, job)) {
             self.shared.add_pending(-job.reserved_tokens());
         }
         result
@@ -2586,7 +2586,7 @@ impl Batch {
                     }
                     self.slot_lru.release_if_busy(id, SlotFinishReason::Cancelled, self.mono());
                     self.free_contexts.push(slot_context);
-                    self.waiting.push_front(job.clone());
+                    self.requeue(job.clone());
                     let (tx, rx) = mpsc::channel();
                     self.pd_retries.insert(job.key(), PdRetry::Preparing(rx));
                     let job = job.clone();

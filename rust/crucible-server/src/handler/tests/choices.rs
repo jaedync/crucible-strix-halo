@@ -366,6 +366,9 @@ impl Backend for StageRef {
         self.0.next.fetch_add(1, Ordering::SeqCst);
         Ok(job)
     }
+    fn constraint_ready(&self) -> bool {
+        true
+    }
     fn choice_slots(&self) -> i64 {
         8
     }
@@ -411,6 +414,16 @@ impl Conn for StageConn {
 
 /// One request on its own thread. act controls the jobs and the client while it runs.
 fn staged(n: usize, stream: bool, endless: bool, act: impl FnOnce(&Stage)) -> (Arc<Stage>, Trace, Duration) {
+    staged_with("", n, stream, endless, act)
+}
+
+fn staged_with(
+    extra: &str,
+    n: usize,
+    stream: bool,
+    endless: bool,
+    act: impl FnOnce(&Stage),
+) -> (Arc<Stage>, Trace, Duration) {
     let record = Arc::new(Recorder::default());
     let live = || Arc::new(Live { endless, ..Default::default() });
     let stage = Arc::new(Stage {
@@ -431,7 +444,8 @@ fn staged(n: usize, stream: bool, endless: bool, act: impl FnOnce(&Stage)) -> (A
             };
             let backend = Arc::new(StageRef(stage.clone()));
             let service = Service::new(backend, Arc::new(words), Default::default(), None, None, record.clone());
-            let raw = pyjson::dumps(&chat(&format!(r#","n":{n},"max_tokens":100000,"stream":{stream}"#))).into_bytes();
+            let raw =
+                pyjson::dumps(&chat(&format!(r#","n":{n},"max_tokens":100000,"stream":{stream}{extra}"#))).into_bytes();
             let headers = Headers::new(vec![
                 ("Content-Type".into(), "application/json".into()),
                 ("Content-Length".into(), raw.len().to_string()),
@@ -526,6 +540,25 @@ fn a_cancelled_request_stops_the_added_jobs() {
     assert!(early.cancelled.load(Ordering::SeqCst));
     group.add(&(late.clone() as JobRef));
     assert!(late.cancelled.load(Ordering::SeqCst));
+}
+
+/// A request with a grammar sends its headers with the first token, so the cancel line reads the state at the end.
+#[test]
+fn the_cancel_line_of_a_constrained_stream_says_streamed() {
+    let format = r#","response_format":{"type":"json_object"}"#;
+    for n in [1, 2] {
+        for sent in [false, true] {
+            let (_, trace, _) = staged_with(format, n, true, false, |stage| {
+                if sent {
+                    stage.jobs[0].token(0);
+                    until(|| frames(stage, "data: ") > 0);
+                }
+                stage.gone.store(true, Ordering::SeqCst);
+            });
+            let line = trace.logs.iter().find(|l| l.contains("crucible_cancel")).expect("a cancel line");
+            assert!(line.contains(&format!(r#""streamed": {sent}"#)), "n={n}: {line}");
+        }
+    }
 }
 
 #[test]

@@ -4524,13 +4524,13 @@ static void CheckForkFallback() {
   child.max_tokens = 50;
   child.stop_ids = {11};
   expect(true, base, child, none);
-  // Full blocks of these requests are private, so the pool shares nothing. A shorter prompt has only a tail.
+  // Only "auto" shares rows, for each prompt length.
   for (const char* policy : {"bypass", "refresh"}) {
     auto r = base;
     r.cache_control = policy;
     expect(false, r, r, none);
     r.ids.resize(50);
-    expect(true, r, r, none);
+    expect(false, r, r, none);
   }
   auto held = base;
   held.pause_at = 1;

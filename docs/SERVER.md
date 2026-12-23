@@ -1039,7 +1039,7 @@ The server uses this for the choices of a request with `n` above 1.
 
 `fork_from` is a request, not a condition. When the engine cannot copy the slot, it opens an ordinary request, and `cached_tokens` gives
 the rows that the cache had. Causes are a source that is gone or already decoded, other `ids` or images, another tenant (ablation, expert route,
-adapter), `cache_control: "bypass"`, loop passes, or too few free pages. The source and its copies are independent: each can end, stop or pause without an effect on the others.
+adapter), a `cache_control` other than `auto`, loop passes, or too few free pages. The source and its copies are independent: each can end, stop or pause without an effect on the others.
 
 Both modes use exact target verification.
 Positive temperature applies top-k, top-p, and min-p in that order, then normalizes the probabilities.

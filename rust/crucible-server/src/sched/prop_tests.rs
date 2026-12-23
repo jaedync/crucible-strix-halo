@@ -809,6 +809,8 @@ impl Harness {
                 assert_eq!(*at, tracked.events.len() - 1, "job {} got events after its terminal event", tracked.tag);
             }
         }
+        let order: Vec<u64> = b.waiting.iter().map(|j| j.arrival.load(std::sync::atomic::Ordering::Relaxed)).collect();
+        assert!(order.is_sorted(), "the queue keeps the arrival order: {order:?}");
         // Admission: the pending tokens are the tokens of the queued turns.
         let queued: i64 = b.waiting.iter().map(|j| j.reserved_tokens()).sum::<i64>()
             + self.shared.jobs.with_items(|q| q.iter().map(|j| j.reserved_tokens()).sum::<i64>());
@@ -1074,6 +1076,24 @@ fn a_request_that_waits_does_not_stop_forks_into_other_slots() {
         h.settle();
         assert_eq!(lock(&h.engine).forks, n - 1, "{} slots", contexts.len());
     }
+}
+
+/// The pool refuses the fork of a sibling while an older request waits. The sibling goes behind that request.
+#[test]
+fn a_refused_fork_stays_behind_an_older_request() {
+    let mut h = Harness::with_fork(1_000_000, &[64, 16, 16, 16], true);
+    h.submit(40, 12, None, (0, false, false)).expect("the large slot");
+    h.round();
+    let old = h.submit(40, 5, None, (0, false, false)).expect("the old job");
+    lock(&h.engine).busy_forks = 1;
+    h.submit_group(4, 6, 3);
+    let mut behind = false;
+    while h.jobs[1].events.is_empty() {
+        h.round(); // Each round checks the order and the pending tokens.
+        behind |= h.batch.waiting.len() > 1 && Arc::ptr_eq(&h.batch.waiting[0], &old);
+    }
+    assert!(behind && lock(&h.engine).busy_forks == 0);
+    h.settle();
 }
 
 /// The donor leaves right after the forks. Its children go on.
