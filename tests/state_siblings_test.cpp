@@ -1,7 +1,10 @@
 // One disk cap for the whole state folder (engine/runtime/state_siblings.h, issue #344): the paged KV store
 // (kv_spill_io.h) and the slot-state store (state_disk.h) count and remove the unused identity folders of both, keep the
 // folders of live engines, and never follow a link or remove a foreign file.
+#undef _FORTIFY_SOURCE  // this file defines openat, which the fortified headers define too
 #include <cassert>
+#include <cerrno>
+#include <cstdarg>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -14,6 +17,7 @@
 #include <string>
 #include <utility>
 #include <vector>
+#include <fcntl.h>
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -37,15 +41,47 @@ static int Disown(int result, struct stat* info) {
   if (result == 0 && foreign_inodes.contains(info->st_ino)) info->st_uid = ::geteuid() + 1;
   return result;
 }
-// What another engine does just before the next fstat or flock call of this program (one time).
+// What another engine does just before the next fstat call or the next exclusive flock of this program (one time).
 std::function<void()> before_fstat, before_flock;
+// The errno that mkdirat or openat gives (0: the real call), what follows a mkdirat, and what follows an unlinkat.
+std::function<int(const char* name, int flags)> openat_fault;
+std::function<int(const char* name)> mkdirat_fault;
+std::function<void(const char* name)> after_mkdirat, after_unlinkat;
 extern "C" int fstat(int fd, struct stat* info) noexcept {
   if (before_fstat) std::exchange(before_fstat, nullptr)();
   return Disown(int(::syscall(SYS_fstat, fd, info)), info);
 }
 extern "C" int flock(int fd, int operation) noexcept {
-  if (before_flock) std::exchange(before_flock, nullptr)();
+  if (before_flock && (operation & LOCK_EX)) std::exchange(before_flock, nullptr)();
   return int(::syscall(SYS_flock, fd, operation));
+}
+extern "C" int openat(int dir, const char* name, int flags, ...) {
+  mode_t mode = 0;
+  if (flags & O_CREAT) {
+    va_list list;
+    va_start(list, flags);
+    mode = va_arg(list, mode_t);
+    va_end(list);
+  }
+  if (openat_fault)
+    if (const int fault = openat_fault(name, flags)) { errno = fault; return -1; }
+  return int(::syscall(SYS_openat, dir, name, flags, mode));
+}
+extern "C" int mkdirat(int dir, const char* name, mode_t mode) noexcept {
+  if (mkdirat_fault)
+    if (const int fault = mkdirat_fault(name)) { errno = fault; return -1; }
+  const int result = int(::syscall(SYS_mkdirat, dir, name, mode));
+  const int saved = errno;
+  if (after_mkdirat) after_mkdirat(name);
+  errno = saved;
+  return result;
+}
+extern "C" int unlinkat(int dir, const char* name, int flags) noexcept {
+  const int result = int(::syscall(SYS_unlinkat, dir, name, flags));
+  const int saved = errno;
+  if (after_unlinkat) after_unlinkat(name);
+  errno = saved;
+  return result;
 }
 extern "C" int fstatat(int dir, const char* name, struct stat* info, int flags) noexcept {
   return Disown(int(::syscall(SYS_newfstatat, dir, name, info, flags)), info);
@@ -59,7 +95,6 @@ extern "C" int fstatat(int dir, const char* name, struct stat* info, int flags) 
 #include <fstream>
 #include <optional>
 #include <thread>
-#include <fcntl.h>
 #include <sys/wait.h>
 
 using namespace crucible;
@@ -363,8 +398,11 @@ void SameIdentityIsOff() {
   auto first = KvPageSpillStore::Open(KvConfig(root, "x", 4 * kKvFile));
   assert(first && first->Enabled() && Write(*first, 1));
   Put(root / KvFolder("x") / "page.kvp.tmp.9", 10);  // a write in progress of the first engine
+  const auto rollback = Unused(root, KvFolder("rollback"), 2, 3000), slots = Unused(root, SlotFolder('4'), 2, 3000);
   const auto before = Look(root).at(KvFolder("x").string()).files;
   assert(!KvPageSpillStore::Open(KvConfig(root, "x", kKvFile)));
+  // An engine that gets no folder removes nothing, whatever its limit is.
+  assert(Look(root).at(KvFolder("rollback").string()).files.size() == 2 && fs::exists(slots));
   assert(logs.Count("kv-pool: spill off reason=locked dir=" + KvFolder("x").string()) == 1);
   {
     KvPageSpillStore second(KvConfig(root, "x", kKvFile));
@@ -375,6 +413,8 @@ void SameIdentityIsOff() {
     assert(done.size() == 1 && done[0].is_gdp && !done[0].succeeded && done[0].aux_ticket.ticket_id == 7);
   }
   assert(Look(root).at(KvFolder("x").string()).files == before);
+  fs::remove_all(rollback);
+  fs::remove_all(slots);
   assert(Write(*first, 4));
   first.reset();
   first = KvPageSpillStore::Open(KvConfig(root, "x", 4 * kKvFile));
@@ -566,6 +606,233 @@ void FolderChangesAfterScan() {
   assert(siblings.Trim(0, 0, kKvFile, true).removed == 1 && !fs::exists(folder) && siblings.Bytes() == 0);
 }
 
+StateSiblings Siblings(const fs::path& root) {
+  return StateSiblings(StateFd(::open(root.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC)), "own", logs.Sink(), 60);
+}
+
+// Another engine used the folder between the scan and the removal, so it holds other bytes than the scan saw. The count
+// after the trim is the bytes on the disk: too few pass the cap, too many refuse writes and remove more folders.
+void SizeChangesAfterScan() {
+  {
+    const fs::path root = NewRoot("grows");
+    Unused(root, KvFolder("1"), 1, 5000);
+    const auto second = Unused(root, KvFolder("2"), 3, 3000);
+    auto siblings = Siblings(root);
+    before_flock = [&] { Unused(root, KvFolder("1"), 4, 5000); };
+    siblings.Trim(0, 0, 2 * kKvFile, true);
+    assert(!before_flock && UnheldBytes(root) <= 2 * kKvFile && siblings.Bytes() == UnheldBytes(root));
+    assert(!fs::exists(second));
+  }
+  {
+    const fs::path root = NewRoot("shrinks");
+    const auto first = Unused(root, KvFolder("1"), 3, 5000), second = Unused(root, KvFolder("2"), 1, 3000);
+    auto siblings = Siblings(root);
+    before_flock = [&] {
+      for (const char digit : {'0', '1', '2'}) fs::remove(first / (std::string(63, 'a') + digit + ".kvp"));
+    };
+    siblings.Trim(0, 0, kKvFile, true);
+    assert(!before_flock && fs::exists(second) && siblings.Bytes() == kKvFile && UnheldBytes(root) == kKvFile);
+  }
+}
+
+// A full disk has no room for the .lock that a removal makes in the folder of an old engine. One file leaves for it, and
+// no more without the lock: an engine that starts in the folder meanwhile keeps its lock and its files.
+void FullDiskRemovalTakesTheLock() {
+  const fs::path root = NewRoot("full-removal");
+  const auto old = Unused(root, KvFolder("v056"), 3, 5000, /*lock=*/false);
+  const auto pages = [&] { return Look(root).at(KvFolder("v056").string()).files.size(); };
+  auto siblings = Siblings(root);
+  bool full = true;
+  openat_fault = [&](const char* name, int flags) {
+    return full && !std::strcmp(name, ".lock") && (flags & O_CREAT) && !fs::exists(old / ".lock") ? ENOSPC : 0;
+  };
+  // Still full after one file: the rest stays and counts, and the next trim tries again at once.
+  siblings.Trim(0, 0, 0, true);
+  assert(pages() == 2 && !fs::exists(old / ".lock") && siblings.Bytes() == 2 * kKvFile);
+  // The file that leaves makes room, and another engine takes the folder first.
+  StateFd engine;
+  after_unlinkat = [&](const char* name) {
+    if (engine.Valid() || !std::string_view(name).ends_with(".kvp")) return;
+    full = false;
+    engine = StateFd(::open((old / ".lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600));
+    assert(::flock(engine.Get(), LOCK_EX | LOCK_NB) == 0);
+  };
+  siblings.Trim(0, 0, 0, true);
+  after_unlinkat = nullptr;
+  assert(engine.Valid() && pages() == 1);
+  struct stat held{}, named{};
+  assert(::fstat(engine.Get(), &held) == 0 && ::lstat((old / ".lock").c_str(), &named) == 0);
+  assert(held.st_ino == named.st_ino && siblings.Bytes() == 0);  // a held folder does not count
+  engine = StateFd();
+  siblings.Trim(0, 0, 0, true);
+  assert(!fs::exists(old));
+  // Room after one file: the removal takes the lock and ends its work.
+  Unused(root, KvFolder("v056"), 3, 5000, /*lock=*/false);
+  full = true;
+  after_unlinkat = [&](const char*) { full = false; };
+  siblings.Trim(0, 0, 0, true);
+  after_unlinkat = nullptr;
+  openat_fault = nullptr;
+  assert(!fs::exists(old) && siblings.Bytes() == 0);
+}
+
+// The files of old identities filled the disk: a start with a new identity removes what is above the cap, then gets its
+// folder. With the others inside the cap it removes nothing and gives the reason.
+void FullDiskStartMakesRoom() {
+  const fs::path root = NewRoot("full-start");
+  const auto old = Unused(root, KvFolder("old"), 3, 5000), newer = Unused(root, KvFolder("newer"), 1, 3000);
+  const std::string own = KvFolder("own").filename().string();
+  mkdirat_fault = [&](const char* name) { return own == name && fs::exists(old) ? ENOSPC : 0; };
+  { KvPageSpillStore store(KvConfig(root, "own", 2 * kKvFile)); assert(store.Enabled() && Write(store, 1)); }
+  assert(!fs::exists(old) && fs::exists(newer));
+  fs::remove_all(root / KvFolder("own"));
+  mkdirat_fault = [&](const char* name) { return own == name ? ENOSPC : 0; };
+  bool threw = false;
+  try { KvPageSpillStore store(KvConfig(root, "own", 2 * kKvFile)); }
+  catch (const std::runtime_error& error) { threw = std::string(error.what()).find(std::strerror(ENOSPC)) != std::string::npos; }
+  mkdirat_fault = nullptr;
+  assert(threw && fs::exists(newer));
+}
+
+// Only a regular .lock of this user is a lock, and only while the folder names that same file.
+void OnlyOwnLockFilesCount() {
+  const fs::path root = NewRoot("lock-files");
+  const auto theirs = Unused(root, KvFolder("theirs"), 1, 5000), pipe = Unused(root, KvFolder("pipe"), 1, 4000, false);
+  assert(::mkfifo((pipe / ".lock").c_str(), 0600) == 0);
+  struct stat info{};
+  assert(::lstat((theirs / ".lock").c_str(), &info) == 0);
+  foreign_inodes.insert(info.st_ino);
+  auto siblings = Siblings(root);
+  siblings.Trim(0, 0, 0, true);
+  assert(siblings.Bytes() == 0 && fs::exists(theirs / ".lock") && fs::is_fifo(pipe / ".lock"));
+  for (const auto& folder : {theirs, pipe}) assert(fs::exists(folder / (std::string(63, 'a') + "0.kvp")));
+  for (const char* id : {"theirs", "pipe"}) {
+    bool threw = false;
+    try { KvPageSpillStore store(KvConfig(root, id, kKvFile)); } catch (const std::runtime_error&) { threw = true; }
+    assert(threw);
+  }
+  foreign_inodes.clear();
+  // Another lock file took the name between the open and the flock; the old one lives on under a second name.
+  const auto folder = Unused(root, KvFolder("replaced"), 1, 100);
+  before_flock = [&] {
+    fs::create_hard_link(folder / ".lock", root / "kv_pages_v1/second-name");
+    fs::remove(folder / ".lock");
+    Put(folder / ".lock", 0);
+  };
+  const auto store = KvPageSpillStore::Open(KvConfig(root, "replaced", 4 * kKvFile));
+  assert(!before_flock && store && Look(root).at(KvFolder("replaced").string()).held);
+  // The same change before the flock of a removal: the engine that holds the new lock keeps its files.
+  const fs::path second = NewRoot("lock-files-removal");
+  const auto taken = Unused(second, KvFolder("taken"), 2, 100);
+  auto others = Siblings(second);
+  StateFd engine;
+  before_flock = [&] {
+    fs::create_hard_link(taken / ".lock", second / "kv_pages_v1/second-name");
+    fs::remove(taken / ".lock");
+    engine = StateFd(::open((taken / ".lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600));
+    assert(::flock(engine.Get(), LOCK_EX | LOCK_NB) == 0);
+  };
+  others.Trim(0, 0, 0, true);
+  assert(!before_flock && Look(second).at(KvFolder("taken").string()).files.size() == 2 && fs::exists(taken / ".lock"));
+}
+
+// The identity folder of a start: another user's folder and a link stop it, and another mode becomes 0700.
+void OwnFolderRules() {
+  const fs::path root = NewRoot("own-folder");
+  const auto stops = [&] {
+    int stopped = 0;
+    try { KvPageSpillStore store(KvConfig(root, "o", 4 * kKvFile)); } catch (const std::runtime_error&) { ++stopped; }
+    try { Disk disk(SlotOptions(root, '1', 4 * kSlotFile)); } catch (const std::invalid_argument&) { ++stopped; }
+    return stopped == 2;
+  };
+  const fs::path folders[] = {root / KvFolder("o"), root / SlotFolder('1')};
+  for (const auto& folder : folders) {
+    fs::create_directories(folder);
+    fs::permissions(folder, fs::perms::owner_all);
+    struct stat info{};
+    assert(::lstat(folder.c_str(), &info) == 0);
+    foreign_inodes.insert(info.st_ino);
+  }
+  assert(stops());
+  foreign_inodes.clear();
+  for (const auto& folder : folders) fs::permissions(folder, fs::perms(0300));
+  {
+    KvPageSpillStore store(KvConfig(root, "o", 4 * kKvFile));
+    Disk disk(SlotOptions(root, '1', 4 * kSlotFile));
+    assert(store.Enabled() && disk.Enabled());
+  }
+  const fs::path target = Base() / "own-folder-target";
+  fs::create_directories(target);
+  for (const auto& folder : folders) {
+    assert(fs::status(folder).permissions() == fs::perms::owner_all);
+    fs::remove_all(folder);
+    fs::create_directory_symlink(target, folder);
+  }
+  assert(stops() && fs::is_empty(target));
+}
+
+// A removal takes the folder between the mkdir and the open of a start: both stores try again. When it never gets its
+// folder, the engine runs without the tier.
+void FolderVanishesAtStart() {
+  const fs::path root = NewRoot("vanishes");
+  int calls = 0;
+  const auto vanish = [&](const fs::path& folder, int times) {
+    calls = 0;
+    after_mkdirat = [&calls, name = folder.filename().string(), path = root / folder, times](const char* made) {
+      if (name == made && calls < times) ++calls, ::rmdir(path.c_str());
+    };
+  };
+  vanish(SlotFolder('1'), 2);
+  { Disk disk(SlotOptions(root, '1', 4 * kSlotFile)); assert(calls == 2 && disk.Enabled()); Write(disk, 1); }
+  vanish(KvFolder("k"), 2);
+  { KvPageSpillStore store(KvConfig(root, "k", 4 * kKvFile)); assert(calls == 2 && store.Enabled() && Write(store, 1)); }
+  fs::remove_all(root / KvFolder("k"));
+  vanish(KvFolder("k"), INT32_MAX);
+  assert(!KvPageSpillStore::Open(KvConfig(root, "k", 4 * kKvFile)));
+  vanish(SlotFolder('2'), INT32_MAX);
+  assert(!Disk(SlotOptions(root, '2', 4 * kSlotFile)).Enabled());
+  assert(logs.Count("state_disk off reason=lock errno=" + std::to_string(ENOENT)) == 1);
+  after_mkdirat = nullptr;
+  assert(logs.Count("kv-pool: spill off reason=lock errno=" + std::to_string(ENOENT)) == 1);
+}
+
+// A slot-state engine starts beside files that cannot leave: its own states make the room at once, not at a write.
+void SlotStartBesideStuckFiles() {
+  if (::geteuid() == 0) { std::puts("skipped: SlotStartBesideStuckFiles (root removes files in a 0500 folder)"); return; }
+  const fs::path root = NewRoot("slot-stuck");
+  { Disk disk(SlotOptions(root, '1', 4 * kSlotFile)); for (int i = 0; i < 4; ++i) Write(disk, i); assert(disk.Entries() == 4); }
+  const auto stuck = Unused(root, SlotFolder('2'), 2, 5000);
+  fs::permissions(stuck, fs::perms::owner_read | fs::perms::owner_exec);
+  {
+    Disk disk(SlotOptions(root, '1', 4 * kSlotFile));
+    assert(disk.Entries() == 2 && disk.Bytes() + UnheldBytes(root) <= 4 * kSlotFile);
+  }
+  fs::permissions(stuck, fs::perms::owner_all);
+}
+
+// The default scan period is not 0: a write that needs room scans at once, and a write that has room scans when the last
+// scan is old, so the folder of an engine that stopped counts from then on.
+void ScanPeriod() {
+  const fs::path root = NewRoot("period");
+  auto config = KvConfig(root, "a", 4 * kKvFile);
+  config.sibling_scan_seconds = 3600;
+  {
+    const auto unused = Unused(root, KvFolder("unused"), 2, 3000);
+    KvPageSpillStore store(config);
+    assert(Write(store, 1) && Write(store, 2) && fs::exists(unused));
+    assert(Write(store, 3) && !fs::exists(unused));
+  }
+  constexpr double kPeriod = 0.5;
+  config.sibling_scan_seconds = kPeriod;
+  KvPageSpillStore store(config);
+  auto other = KvPageSpillStore::Open(KvConfig(root, "b", 4 * kKvFile));
+  for (uint32_t i = 0; i < 4; ++i) assert(Write(*other, i));
+  other.reset();
+  std::this_thread::sleep_for(std::chrono::duration<double>(kPeriod));
+  assert(Write(store, 4));  // four own pages fit: only the age of the count makes this scan
+  assert(!fs::exists(root / KvFolder("b")) && store.SpilledPagesOnDisk() == 4);
+}
+
 // Engines of many identities start, write and stop at the same time on one root with a small cap. Each start gets its
 // folder, each write lands, and a live engine keeps its newest page.
 void ConcurrentEngines() {
@@ -677,22 +944,27 @@ void RandomSequences(uint32_t seed, int steps) {
 
 }  // namespace
 
-int main() {
-  OtherProcessHolds();  // first: it forks, so no other thread may run
-  Issue344();
-  StartRemovesOldestFirst();
-  GrowthRemovesOthersBeforeOwnPages();
-  RestartKeepsOwnPages();
-  LiveFoldersStay();
-  SameIdentityIsOff();
-  StoresShareOneCap();
-  AgeRuleLeavesPagedFolders();
-  ForeignEntriesStay();
-  UnremovableBytesCount();
-  StartWaitsForRemoval();
-  UnlinkedLockIsNoHold();
-  FolderChangesAfterScan();
-  ConcurrentEngines();
+// `state_siblings_test NAME`: one test alone (a RED run of a test that stops the process).
+int main(int argc, char** argv) {
+#define TEST(name) {#name, name}
+  const std::pair<const char*, void (*)()> tests[] = {
+      TEST(OtherProcessHolds),  // first: it forks, so no other thread may run
+      TEST(Issue344), TEST(StartRemovesOldestFirst), TEST(GrowthRemovesOthersBeforeOwnPages),
+      TEST(RestartKeepsOwnPages), TEST(LiveFoldersStay), TEST(SameIdentityIsOff), TEST(StoresShareOneCap),
+      TEST(AgeRuleLeavesPagedFolders), TEST(ForeignEntriesStay), TEST(UnremovableBytesCount), TEST(StartWaitsForRemoval),
+      TEST(UnlinkedLockIsNoHold), TEST(FolderChangesAfterScan), TEST(SizeChangesAfterScan),
+      TEST(FullDiskRemovalTakesTheLock), TEST(FullDiskStartMakesRoom), TEST(OnlyOwnLockFilesCount), TEST(OwnFolderRules),
+      TEST(FolderVanishesAtStart), TEST(SlotStartBesideStuckFiles), TEST(ScanPeriod), TEST(ConcurrentEngines)};
+#undef TEST
+  bool found = argc < 2;
+  for (const auto& [name, test] : tests)
+    if (argc < 2 || !std::strcmp(argv[1], name)) test(), found = true;
+  if (!found) return 2;
+  if (argc > 1) {
+    fs::remove_all(Base());
+    std::printf("%s passed\n", argv[1]);
+    return 0;
+  }
   const char* seeds = std::getenv("STATE_SIBLINGS_SEEDS");
   for (int seed = 1; seed <= (seeds ? std::atoi(seeds) : 4); ++seed) {
     std::printf("random sequence seed=%d\n", seed);

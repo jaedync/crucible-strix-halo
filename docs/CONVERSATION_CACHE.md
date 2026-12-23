@@ -44,7 +44,8 @@ See [Unified KV pool](UNIFIED_KV_POOL.md) for the shutdown limits and drop count
 Each state has a small file and shared 4,096-token block files. The server writes eligible states of at least
 16,384 tokens on eviction from the host cache or a slot, and at shutdown.
 
-The following queue sizes, speed estimates and folder cleanup rules apply to the legacy layout.
+The queue sizes, speed estimates and shared blocks in the next three sections apply to the legacy layout. The disk limit
+applies to both layouts.
 
 ## What a slow disk does
 
@@ -85,6 +86,8 @@ States with equal blocks share the block files, so the disk gets fewer bytes tha
   once a minute.
 - Only one engine can use an identity at a time. A second server with the same model and settings on the same state folder
   runs without the disk cache. It logs `state_disk off reason=locked` or `kv-pool: spill off reason=locked dir=<folder>`.
+- When other engines remove the folder of an engine at each try of its start, that engine also runs without the disk
+  cache. The log line then has `reason=lock errno=2`.
 - A paged engine of v0.56.0 or earlier makes no `.lock` file. Stop it before you start a newer engine on the same state
   folder.
 - The engine removes only the files that it writes. The two `write-ledger` files and other files stay.

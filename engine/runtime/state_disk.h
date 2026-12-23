@@ -452,13 +452,15 @@ class StateDisk {
       throw std::invalid_argument("state disk ladder widths must nest");
     PrepareRoot();
     dir_ = options_.root / options_.directory;
-    auto hold = HoldStateIdentity([this] { return MakePrivateDirectory(dir_); });
+    siblings_.emplace(MakePrivateDirectory(options_.root), options_.directory, options_.log, options_.other_scan_seconds);
+    auto hold = siblings_->Hold(options_.budget);
     if (!hold.Ok()) {
+      // A folder that can never open (a link, another user's folder) stops the start: this call throws the reason.
+      if (!hold.folder.Valid() && hold.error != ENOENT) MakePrivateDirectory(dir_);
       Log("state_disk off reason=" + (hold.busy ? std::string("locked") : "lock errno=" + std::to_string(hold.error)));
       return;
     }
     lock_ = std::move(hold.lock);
-    siblings_.emplace(MakePrivateDirectory(options_.root), options_.directory, options_.log, options_.other_scan_seconds);
     const size_t aged = PruneOtherIdentities();
     const double start = Now();
     const auto rebuilt = Rebuild();
@@ -469,6 +471,11 @@ class StateDisk {
     char ms[32];
     std::snprintf(ms, sizeof ms, "%.1f", (Now() - start) * 1e3);
     const auto pruned = TrimOthers(0, true);  // after Rebuild: the cap needs the own bytes
+    {
+      std::lock_guard lock(mutex_);
+      MakeRoom(0, nullptr);  // for the files of the others that could not leave
+    }
+    Unlink();
     Log("state_disk start entries=" + std::to_string(index_.size()) + " blocks=" + std::to_string(blocks_.size()) +
         " bytes=" + std::to_string(bytes_) + " orphans=" + std::to_string(rebuilt.orphans) + " broken=" +
         std::to_string(rebuilt.broken) + " rebuild_ms=" + ms + " removed_dirs=" + std::to_string(aged + pruned.removed) +

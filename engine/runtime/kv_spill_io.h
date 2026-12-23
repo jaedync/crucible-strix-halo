@@ -653,26 +653,23 @@ class KvPageSpillStore {
     const std::filesystem::path base = std::filesystem::path(cfg_.state_dir);
     auto opened = OpenPrivateDirectory(base, PrivateDirRule::Process(), /*make=*/true);
     if (!opened.Ok()) throw std::runtime_error("KvPageSpillStore: " + opened.message);
-    const int root = opened.fd.Get();
-    const std::string id_dir = IdentityDirName(cfg_.runtime_identity);
-    siblings_.emplace(std::move(opened.fd), std::string(kKvPagesFolder) + "/" + id_dir, cfg_.log,
-                      cfg_.sibling_scan_seconds);
-    // Before the first new folder: the files of old identities may have filled the disk (issue #344).
-    siblings_->Trim(0, 0, cfg_.max_disk_bytes, /*force=*/true);
-
-    kv_root_fd_ = OpenOwnedSubdir(root, kKvPagesFolder);
-    auto hold = HoldStateIdentity([&] { return OpenOwnedSubdir(kv_root_fd_.Get(), id_dir.c_str()); });
+    const std::string own = std::string(kKvPagesFolder) + "/" + IdentityDirName(cfg_.runtime_identity);
+    siblings_.emplace(std::move(opened.fd), own, cfg_.log, cfg_.sibling_scan_seconds);
+    auto hold = siblings_->Hold(cfg_.max_disk_bytes);
     if (!hold.Ok()) {
-      if (!hold.busy)
-        throw std::runtime_error("KvPageSpillStore: cannot lock " + id_dir + ": " + std::strerror(hold.error));
-      cfg_.log("kv-pool: spill off reason=locked dir=" + std::string(kKvPagesFolder) + "/" + id_dir);
+      // ENOENT: other engines removed the folder at each try. Both cases pass, so the engine runs without the tier.
+      if (!hold.busy && hold.error != ENOENT)
+        throw std::runtime_error("KvPageSpillStore: cannot open or lock " + own + ": " + std::strerror(hold.error));
+      cfg_.log("kv-pool: spill off reason=" +
+               (hold.busy ? std::string("locked") : "lock errno=" + std::to_string(hold.error)) + " dir=" + own);
       return;
     }
+    kv_root_fd_ = std::move(hold.parent);
     dir_fd_ = std::move(hold.folder);
     lock_ = std::move(hold.lock);
 
     ScanExistingFiles();
-    siblings_->Trim(disk_used_bytes_, 0, cfg_.max_disk_bytes, /*force=*/false);
+    siblings_->Trim(disk_used_bytes_, 0, cfg_.max_disk_bytes, /*force=*/true);
     DemoteProtectedToCapLocked();
     EnforceDiskCapLocked(0);
     worker_ = std::thread([this] { WorkerLoop(); });
@@ -923,24 +920,6 @@ class KvPageSpillStore {
     std::string name;
     uint64_t bytes = 0;
   };
-
-  // Invalid with errno ENOENT when another engine removed the unused folder between the two calls (HoldStateIdentity
-  // tries again).
-  static StateFd OpenOwnedSubdir(int parent_fd, const char* subdir) {
-    if (::mkdirat(parent_fd, subdir, 0700) != 0 && errno != EEXIST) {
-      throw std::runtime_error(std::string("KvPageSpillStore: cannot create ") + subdir + ": " + std::strerror(errno));
-    }
-    StateFd fd = OpenOwnedFolderAt(parent_fd, subdir);
-    if (!fd.Valid()) {
-      if (errno == ENOENT) return fd;
-      throw std::runtime_error(std::string("KvPageSpillStore: cannot open ") + subdir + ": " + std::strerror(errno));
-    }
-    struct stat st{};
-    if (::fstat(fd.Get(), &st) != 0 || ((st.st_mode & 07777) != 0700 && ::fchmod(fd.Get(), 0700) != 0)) {
-      throw std::runtime_error(std::string("KvPageSpillStore: cannot chmod 0700 on ") + subdir);
-    }
-    return fd;
-  }
 
   // A store that is off fails each write at once, so the pool frees the page and returns the budget ticket.
   void Enqueue(SpillJob job) {
