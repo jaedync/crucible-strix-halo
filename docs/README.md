@@ -4,7 +4,7 @@ These documents are part of the public source tree.
 
 | Document | Content |
 |---|---|
-| [QUICKSTART.md](QUICKSTART.md) | From a new machine to a running server, step by step, with a check after each step |
+| [QUICKSTART.md](QUICKSTART.md) | One-command install, interactive setup, host checks, and systemd service |
 | [models/nemochonk.md](models/nemochonk.md) | Run NemoChonk Nano (Mistral 5 Nano): install, serve, `-prime`, `--ablate`, and `full-k54` sidecar |
 | [models/qwen4.md](models/qwen4.md) | Run Qwen 4 35B-A3B: packs, serve, `-prime`, and optional sidecars |
 | [models/flash-next.md](models/flash-next.md) | Run Qwen 3.8 Flash Next: packs, serve, `-prime`, `--abliterated`, and `--ngram16` |
