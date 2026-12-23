@@ -441,6 +441,18 @@ class UnifiedSourceBuildTest(Case):
         s.server.write_text("#!/bin/sh\n")
         self.assertTrue(doctor.engine_ready(s))
 
+    def test_plugin_fix_and_missing_engine_never_format_none_when_no_model_selected(self):
+        s = self.build(model="none")
+        self.assertIsNone(s.family)
+        self.assertIsNone(s.plugin)
+        fix = doctor.plugin_fix(s)
+        self.assertNotIn("None", fix)
+        self.assertIn(str(s.server), fix)
+        self.assertNotIn("None", doctor.missing_engine(s))
+        s.server.parent.mkdir(parents=True, exist_ok=True)
+        s.server.write_text("#!/bin/sh\n")
+        self.assertNotIn("None", doctor.missing_engine(s))
+
     def test_l2_dead_code_removed_and_cmake_checked_for_source_builds(self):
         self.assertFalse(hasattr(doctor, "engine_missing_fix"))
         self.assertNotIn("SPLIT=0", (ROOT / "tools/crucible_cli/steps.py").read_text())

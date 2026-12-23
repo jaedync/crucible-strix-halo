@@ -290,10 +290,17 @@ def engine_ready(s, rel=None):
 
 def missing_engine(s):
     """The file that the server misses: the server first, because it loads the plugin."""
-    return f"the engine plugin {s.plugin}" if s.server.is_file() else f"the server binary {s.server}"
+    if s.server.is_file() and s.plugin is not None:
+        return f"the engine plugin {s.plugin}"
+    return f"the server binary {s.server}"
 
 
 def plugin_fix(s):
+    if s.family is None or s.plugin is None:
+        return (f"The server binary {s.server} is missing. Choose one path:\n"
+                "  1. Release files (recommended): install a release with install.sh, then run "
+                "./crucible setup --private-runtime yes for the isolated ROCm runtime.\n"
+                "  2. Local source build: choose a model and run ./crucible setup (or make crucible with cargo).")
     return (f"The server loads the {s.family} engine from {s.plugin}. Choose one path:\n"
             "  1. Release files (recommended): install a release with install.sh, then run "
             "./crucible setup --private-runtime yes for the isolated ROCm runtime.\n"
