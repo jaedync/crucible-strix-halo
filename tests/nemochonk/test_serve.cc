@@ -1074,7 +1074,7 @@ int main() {
     CHECK(!t.lines[0].contains("router_bias") && t.lines[0].at("route_dump") == "1");
     t.Bad(R"({"op":"open","request_id":1,"request":{"ids":[1,3,4,34],"max_tokens":4,"in_thinking":1,"think_end_id":35,"think_moe_start":3}})", "open", true);
   }
-  // DFlash2 serve flags, ready advertisement, and wide spec=15 verification pass_rows.
+  // DFlash2 serve flags, ready advertisement, and wide spec=15 verification (omits pass_rows for sched/batch.rs).
   {
     Test t({"--ctx", "64", "--streams", "1", "--dflash", "/tmp/df2", "--dflash-tree"});
     CHECK(mock.load.dflash_dir == "/tmp/df2" && mock.load.dflash_tree);
@@ -1084,7 +1084,7 @@ int main() {
     t.Send(R"({"op":"open","request_id":1,"request":{"ids":[7],"max_tokens":20,"spec":15,"stop_ids":[99]}})", "open");
     t.Send(R"({"op":"prefill","request_id":1})", "prefill");
     t.Send(R"({"op":"verify_step","request_ids":[1]})", "verify_step");
-    CHECK(t.lines.back().at("pass_rows") == "16");
+    CHECK(!t.lines.back().contains("pass_rows"));
     t.Send(R"({"op":"close","request_id":1})", "close");
     CHECK(t.serve->Finish() == 0);
   }

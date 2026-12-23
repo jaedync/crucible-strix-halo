@@ -717,6 +717,10 @@ void TestCoupledGumbelPositionAndNemoSessionDFlash2() {
     bool tree_mode = false;
     int selected = 0;
     std::array<int, kMaxSlots> reset_calls{};
+    std::array<int, kMaxSlots> rewind_calls{};
+    std::array<int, kMaxSlots> save_calls{};
+    std::array<int, kMaxSlots> restore_calls{};
+    std::array<int, kMaxSlots> df_end{};
     std::array<std::vector<int>, kMaxSlots> slot_hist{};
     std::vector<float> logits_buf = std::vector<float>(size_t(kPackedRows) * size_t(kVocab), -10.0f);
     int logit_rows = 0;
@@ -726,7 +730,35 @@ void TestCoupledGumbelPositionAndNemoSessionDFlash2() {
     bool DFlashTreeEnabled() const override { return tree_mode; }
     void Select(int s) override { selected = s; }
     void Reset() override { slot_hist[size_t(selected)].clear(); }
-    void ResetDFlash(int s) override { ++reset_calls[size_t(s)]; }
+    void ResetDFlash(int s) override {
+      ++reset_calls[size_t(s)];
+      df_end[size_t(s)] = 0;
+    }
+    bool RewindDFlash(int s, int target_end) override {
+      if (target_end < 0 || target_end > df_end[size_t(s)]) return false;
+      ++rewind_calls[size_t(s)];
+      df_end[size_t(s)] = target_end;
+      return true;
+    }
+    bool SaveDFlash(int s, DFlashKvSnapshot& out) override {
+      if (df_end[size_t(s)] <= 0) return false;
+      ++save_calls[size_t(s)];
+      out = {};
+      out.end = df_end[size_t(s)];
+      out.valid = df_end[size_t(s)];
+      out.layers = 1;
+      out.kv_dim = 4;
+      out.layer_rows[0] = out.valid;
+      out.k.assign(size_t(out.valid) * 4u, uint16_t(s + 1));
+      out.v.assign(size_t(out.valid) * 4u, uint16_t(s + 2));
+      return true;
+    }
+    bool RestoreDFlash(int s, const DFlashKvSnapshot& snap, int target_end) override {
+      if (target_end <= 0 || target_end > snap.end) return false;
+      ++restore_calls[size_t(s)];
+      df_end[size_t(s)] = target_end;
+      return true;
+    }
     void Synchronize() override {}
     void Save() override {}
     void Rollback(std::span<const int>, int) override {}
@@ -762,11 +794,13 @@ void TestCoupledGumbelPositionAndNemoSessionDFlash2() {
         FillRowLogits(r, pos + i, tokens[size_t(i)]);
       }
       logit_rows = rows;
+      df_end[size_t(selected)] = pos + m;
     }
     void Commit(std::span<const int> tokens, int pos, bool) override {
       auto& h = slot_hist[size_t(selected)];
       h.resize(size_t(pos));
       h.insert(h.end(), tokens.begin(), tokens.end());
+      df_end[size_t(selected)] = int(h.size());
     }
     std::vector<int> Propose(int, int, int) override { return {}; }
     std::span<const float> Logits(int row) override {
@@ -909,10 +943,10 @@ void TestCoupledGumbelPositionAndNemoSessionDFlash2() {
     for (size_t i = 0; i < 4; ++i) CHECK(outs[i] == ar);
   }
 
-  // Tenant isolation: cross-tenant open resets DFlash2 KV; same-slot same-tenant continuation keeps it.
+    // Tenant isolation + prefix-cache rewind + cross-prompt snapshot restore!
   {
     FakeDFlashModel model;
-    NemoSession sess(model, 128, /*draft=*/false, /*cache_mib=*/0, /*resume=*/true, /*slots=*/1);
+    NemoSession sess(model, 128, /*draft=*/false, /*cache_mib=*/16, /*resume=*/true, /*slots=*/1);
     OpenRequest r1;
     r1.ids = {11, 22, 33, 44};
     r1.max_tokens = 2;
@@ -921,23 +955,38 @@ void TestCoupledGumbelPositionAndNemoSessionDFlash2() {
     sess.Open(1, r1);
     CHECK(model.reset_calls[0] == 1);
     auto ev1 = sess.Prefill(1, {}, 0, {});
+    model.df_end[0] = 4;
     const int t0 = ev1.front().token;
     auto ev2 = sess.SpecStep(1);
+    model.df_end[0] = 5;
     const int t1 = ev2.front().token;
-    // Same-tenant continuation matching exact committed lineage (ids + t0) keeps DFlash2 KV!
-    OpenRequest r2 = r1;
-    r2.ids = {11, 22, 33, 44, t0, t1};
-    r2.max_tokens = 1;
-    auto op2 = sess.Open(2, r2);
-    CHECK(op2.front().cached_tokens == 5);
-    CHECK(model.reset_calls[0] == 1);  // Preserved!
+    // Request 1 reached max_tokens=2 and auto-released cleanly.
+    // 1. Same-slot prefix rewind (prompt 4 < previous end 5): preserves DFlash2 KV with 0 resets!
+    auto op_rw = sess.Open(2, r1);
+    CHECK(op_rw.front().cached_tokens == 4);
+    CHECK(model.reset_calls[0] == 1);
+    CHECK(model.rewind_calls[0] >= 1);
     sess.Close(2);
-    // Different tenant forces ResetDFlash!
-    OpenRequest r3 = r2;
-    r3.tenant[0] ^= 0xFF;
-    sess.Open(3, r3);
+    // 2. Interleaving prompt B overwrites slot 0, then re-opening prompt A restores from snapshot cache!
+    OpenRequest rb = r1;
+    rb.ids = {55, 66, 77, 88};
+    sess.Open(3, rb);
     CHECK(model.reset_calls[0] == 2);
+    sess.Prefill(3, {}, 0, {});
+    model.df_end[0] = 4;
     sess.Close(3);
+    auto op_snap = sess.Open(4, r1);
+    CHECK(op_snap.front().cached_tokens == 4);
+    CHECK(model.reset_calls[0] == 2);  // Restored from snapshot cache without ResetDFlash!
+    CHECK(model.restore_calls[0] >= 1);
+    sess.Close(4);
+    // 3. Different tenant forces ResetDFlash (never reuses another tenant's ring or snapshot)!
+    OpenRequest r3 = r1;
+    r3.ids = {11, 22, 33, 44, t0, t1};
+    r3.tenant[0] ^= 0xFF;
+    sess.Open(5, r3);
+    CHECK(model.reset_calls[0] == 3);
+    sess.Close(5);
   }
 }
 

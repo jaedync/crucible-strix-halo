@@ -31,7 +31,7 @@ const DSA_ROWS: u64 = 8 * (528 + 132) + (1024 + 132); // FP8 target, BF16 draft,
 const PAGES_PER_SEGMENT: u64 = 1024;
 pub const PAGE_BUDGET_BYTES: u64 = PAGE_TOKENS * (DSA_ROWS + 4); // 64 * 6,440 = 412,160 B per unified KV page.
 const DSA_SCRATCH: u64 = 262_144;
-const DFLASH_WORKSPACE: u64 = 256 * MIB;
+const DFLASH_WORKSPACE: u64 = 640 * MIB;
 const DFLASH_DEFAULT_GLOBAL_WINDOW: u64 = 4096;
 const DFLASH_MAX_CONFIG_BYTES: u64 = MIB;
 

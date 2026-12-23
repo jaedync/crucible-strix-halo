@@ -3,6 +3,7 @@
 #include "../switches.h"
 #include <cstdio>
 #include "../model/nemochonk/model.h"
+#include "../model/nemochonk/dflash2_pack.h"
 #include "../model/nemochonk/schema.h"
 #include "../runtime/ablate_request.h"
 #include "../runtime/constraint_vocab.h"
@@ -768,12 +769,39 @@ class NemoSession final : public ffi::SessionBackend {
       s.cursor = paged_ ? RestoreOpenedPagedSequence(s, match)
                         : cache_.Open(s.cache,eff,s.images);
       if (model_.HasDFlash()) {
-        const auto& lin = s.dflash_lineage;
-        const bool lineage_ok = s.cursor > 0 && lin.valid && lin.ablate == s.request.ablate &&
-                                lin.tenant == s.pool_tenant && lin.routes == s.routes &&
-                                lin.ids.size() == size_t(s.cursor) &&
-                                std::equal(lin.ids.begin(), lin.ids.end(), s.request.ids.begin());
-        if (!lineage_ok) {
+        auto& lin = s.dflash_lineage;
+        bool restored = false;
+        // 1. Zero-copy in-place ring rewind when the slot already holds a superset of the cached prefix.
+        if (s.cursor > 0 && lin.valid && lin.ablate == s.request.ablate &&
+            lin.tenant == s.pool_tenant && lin.ids.size() >= size_t(s.cursor) &&
+            lin.routes.Prefix(size_t(s.cursor)) == s.routes &&
+            std::equal(s.request.ids.begin(), s.request.ids.begin() + s.cursor, lin.ids.begin())) {
+          if (model_.RewindDFlash(s.index, s.cursor)) {
+            lin.ids.resize(size_t(s.cursor));
+            lin.routes = s.routes;
+            restored = true;
+          }
+        }
+        // 2. Host populated-row snapshot restore for cross-prompt / multi-slot conversation cache hits.
+        if (!restored && s.cursor > 0) {
+          RememberDFlashSnap(s);
+          for (auto it = dflash_snaps_.rbegin(); it != dflash_snaps_.rend(); ++it) {
+            const auto& cand = it->lineage;
+            if (!cand.valid || cand.ablate != s.request.ablate || cand.tenant != s.pool_tenant) continue;
+            if (cand.ids.size() < size_t(s.cursor)) continue;
+            if (!(cand.routes.Prefix(size_t(s.cursor)) == s.routes)) continue;
+            if (!std::equal(s.request.ids.begin(), s.request.ids.begin() + s.cursor, cand.ids.begin())) continue;
+            if (model_.RestoreDFlash(s.index, it->snap, s.cursor)) {
+              lin = cand;
+              lin.ids.resize(size_t(s.cursor));
+              lin.routes = s.routes;
+              restored = true;
+              break;
+            }
+          }
+        }
+        if (!restored) {
+          RememberDFlashSnap(s);
           model_.ResetDFlash(s.index);
           s.dflash_lineage = {};
         }
@@ -1296,6 +1324,7 @@ class NemoSession final : public ffi::SessionBackend {
         if (lin.valid && lin.ids.size() == size_t(s.cursor)) {
           lin.ids.insert(lin.ids.end(), chunk.begin(), chunk.end());
           lin.routes = s.routes;
+          if (final) RememberDFlashSnap(s);
         } else {
           lin.valid = false;
         }
@@ -1329,6 +1358,7 @@ class NemoSession final : public ffi::SessionBackend {
     const size_t rebase_cap = size_t(std::min(Info().pass_rows, 512));
     if (slots_.size()>1 && model_.NeedsRebase() && s.cache.ids.size()>prompt+rebase_cap)
       s.cache.ids.resize(prompt+rebase_cap);
+    if (model_.HasDFlash()) RememberDFlashSnap(s);
     if (paged_) {
       FinishPagedRelease(s, prompt);
     } else {
@@ -2274,6 +2304,7 @@ class NemoSession final : public ffi::SessionBackend {
     }
     model_.BindSlotPages(victim.index, {});
     if (model_.HasDFlash()) {
+      RememberDFlashSnap(victim);
       model_.ResetDFlash(victim.index);
       victim.dflash_lineage = {};
     }
@@ -2638,6 +2669,42 @@ class NemoSession final : public ffi::SessionBackend {
   LayerPauseState* layer_pause_ = nullptr;
   uint64_t pinned_prefill_id_ = 0;
   uint64_t pinned_prefill_pool_seq_id_ = 0;
+  struct DFlashSnapEntry {
+    DFlashLineage lineage;
+    DFlashKvSnapshot snap;
+  };
+  void RememberDFlashSnap(const Slot& s) {
+    if (!model_.HasDFlash() || !s.dflash_lineage.valid || s.dflash_lineage.ids.empty()) return;
+    DFlashKvSnapshot snap;
+    if (!model_.SaveDFlash(s.index, snap) || snap.Bytes() > (64ULL << 20)) return;
+    // Deduplicate identical lineage or replace a strict prefix that shares tenant/ablate/routes.
+    for (auto it = dflash_snaps_.begin(); it != dflash_snaps_.end();) {
+      const auto& old = it->lineage;
+      const bool same_env = (old.ablate == s.dflash_lineage.ablate && old.tenant == s.dflash_lineage.tenant);
+      const bool is_prefix = same_env && old.ids.size() <= s.dflash_lineage.ids.size() &&
+                             s.dflash_lineage.routes.Prefix(old.ids.size()) == old.routes &&
+                             std::equal(old.ids.begin(), old.ids.end(), s.dflash_lineage.ids.begin());
+      const bool covered_by_existing = same_env && old.ids.size() >= s.dflash_lineage.ids.size() &&
+                                       old.routes.Prefix(s.dflash_lineage.ids.size()) == s.dflash_lineage.routes &&
+                                       std::equal(s.dflash_lineage.ids.begin(), s.dflash_lineage.ids.end(),
+                                                  old.ids.begin());
+      if (covered_by_existing) return;
+      if (is_prefix) {
+        dflash_snap_bytes_ -= it->snap.Bytes();
+        it = dflash_snaps_.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    dflash_snap_bytes_ += snap.Bytes();
+    dflash_snaps_.push_back({s.dflash_lineage, std::move(snap)});
+    while (dflash_snaps_.size() > 16 || dflash_snap_bytes_ > (128ULL << 20)) {
+      dflash_snap_bytes_ -= dflash_snaps_.front().snap.Bytes();
+      dflash_snaps_.pop_front();
+    }
+  }
+  std::deque<DFlashSnapEntry> dflash_snaps_;
+  size_t dflash_snap_bytes_ = 0;
   std::vector<Slot> slots_;
 };
 class NemoClaim {

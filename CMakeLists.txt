@@ -1128,8 +1128,17 @@ foreach(tool IN ITEMS capture encode)
     DEPENDS "${trunk_obj}" VERBATIM)
   add_custom_target(${name} DEPENDS "${bin}")
 endforeach()
-# The scalar HIP operators above are parity controls. Only the fused TU runs in the plugin.
-set(NEMO_OBJECTS "${NEMO_FORWARD}")
+# The scalar HIP operators above are parity controls. Only the fused TU and DFlash2 TU run in the plugin.
+add_hip_tu(nemochonk_dflash2 engine/model/nemochonk/dflash2_kernels.hip NEMO_DFLASH2)
+set(NEMO_OBJECTS "${NEMO_FORWARD}" "${NEMO_DFLASH2}")
+add_hip_tu(nemochonk_dflash2_check tests/nemochonk/test_dflash2_gpu.hip NEMO_DFLASH2_TEST_OBJ)
+set(NEMO_DFLASH2_GPU "${CMAKE_BINARY_DIR}/bin/nemochonk_dflash2_gpu")
+add_custom_command(OUTPUT "${NEMO_DFLASH2_GPU}"
+  COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/bin"
+  COMMAND "${HIPCC}" --offload-arch=${GPU_ARCH} --rocm-path=${ROCM_PATH}
+          "${NEMO_DFLASH2_TEST_OBJ}" "${NEMO_DFLASH2}" ${CRUCIBLE_LINK_RPATH} -o "${NEMO_DFLASH2_GPU}"
+  DEPENDS "${NEMO_DFLASH2_TEST_OBJ}" "${NEMO_DFLASH2}" VERBATIM)
+add_custom_target(nemochonk_dflash2_gpu DEPENDS "${NEMO_DFLASH2_GPU}")
 set(NEMO_SO "${CMAKE_BINARY_DIR}/lib/libcrucible_nemochonk.so")
 add_custom_command(OUTPUT "${NEMO_SO}"
   COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/lib"

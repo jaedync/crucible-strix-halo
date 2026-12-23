@@ -432,7 +432,7 @@ inline NemoDFlashHostWeights LoadNemoDFlashWeights(const std::string& path, cons
   return w;
 }
 
-inline constexpr uint64_t kNemoDFlashWorkspaceBytes = 256ULL << 20;
+inline constexpr uint64_t kNemoDFlashWorkspaceBytes = 640ULL << 20;
 
 inline uint64_t NemoDFlashReservationBytes(const std::string& dir, int slots = 1,
                                            bool allow_synthetic_target = false,

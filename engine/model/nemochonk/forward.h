@@ -11,6 +11,7 @@
 #include "linear.h"
 #ifdef __HIPCC__
 #include "gpu_forward.h"
+#include "dflash2_gpu.h"
 #include "vision_gpu.h"
 #include "kernels/head_screen.h"
 #include "kernels/routed_grouped_decode.h"
@@ -387,6 +388,11 @@ class Network final : public Model {
       }
     }
 #ifdef __HIPCC__
+    if (dflash_gpu_) {
+      for (int i = 0; i < slots; ++i) dflash_gpu_->EnsureSlot(i);
+    }
+#endif
+#ifdef __HIPCC__
     for (int i=0;i<slots;++i) {
       if (slots>1 && !exact_ && !slots_[i]->prior.Data()) slots_[i]->prior.Allocate(kVocab*sizeof(float));
       if (slots>1 && resume && NeedsRebase() && !slots_[i]->prompt.Data()) slots_[i]->prompt.Allocate(kBank+kWidth*sizeof(float));
@@ -549,7 +555,11 @@ class Network final : public Model {
     dflash_tree_ = tree;
     dflash_active_ = true;
 #ifdef __HIPCC__
-    throw std::runtime_error("NemoChonk GPU DFlash2 not initialized yet");
+    dflash_gpu_ = std::make_unique<dflash2_gpu::GpuRuntime>();
+    dflash_gpu_->Init(loaded, PassRows(), exact_, tree);
+    for (int i = 0; i < kMaxSlots; ++i) {
+      if (slots_[i]) dflash_gpu_->EnsureSlot(i);
+    }
 #else
     dflash_host_ = std::move(loaded);
     for (int i = 0; i < kMaxSlots; ++i) {
@@ -562,8 +572,92 @@ class Network final : public Model {
   bool DFlashTreeEnabled() const override { return dflash_active_ && dflash_tree_; }
   void ResetDFlash(int slot) override {
     if (!dflash_active_ || slot < 0 || slot >= kMaxSlots || !slots_[slot]) return;
-#ifndef __HIPCC__
+#ifdef __HIPCC__
+    if (dflash_gpu_) dflash_gpu_->ResetSlot(slot);
+#else
     if (slots_[slot]->dflash_cpu) slots_[slot]->dflash_cpu->Reset();
+#endif
+  }
+  bool RewindDFlash(int slot, int target_end) override {
+    if (!dflash_active_ || slot < 0 || slot >= kMaxSlots || !slots_[slot] || target_end < 0) return false;
+#ifdef __HIPCC__
+    return dflash_gpu_ ? dflash_gpu_->RewindSlot(slot, target_end) : false;
+#else
+    auto* st = slots_[slot]->dflash_cpu.get();
+    if (!st) return false;
+    if (target_end == st->end) return true;
+    if (target_end > st->end) return false;
+    int min_win = dflash_geom_.MaxLayerWindow();
+    for (int l = 0; l < dflash_geom_.layers; ++l) min_win = std::min(min_win, dflash_geom_.LayerWindow(l));
+    const int oldest_intact = std::max(st->end - st->valid, st->end - min_win);
+    if (target_end < oldest_intact) return false;
+    st->end = target_end;
+    st->valid = target_end - oldest_intact;
+    return true;
+#endif
+  }
+  bool SaveDFlash(int slot, DFlashKvSnapshot& out) override {
+    if (!dflash_active_ || slot < 0 || slot >= kMaxSlots || !slots_[slot]) return false;
+#ifdef __HIPCC__
+    return dflash_gpu_ ? dflash_gpu_->SaveSlot(slot, out) : false;
+#else
+    const auto* st = slots_[slot]->dflash_cpu.get();
+    if (!st || st->valid <= 0 || st->end <= 0) return false;
+    out = {};
+    out.end = st->end;
+    out.valid = st->valid;
+    out.layers = dflash_geom_.layers;
+    out.kv_dim = dflash_geom_.KvDim();
+    size_t total = 0;
+    for (int l = 0; l < dflash_geom_.layers; ++l) {
+      out.layer_rows[size_t(l)] = std::min(st->valid, dflash_geom_.LayerWindow(l));
+      total += size_t(out.layer_rows[size_t(l)]) * size_t(out.kv_dim);
+    }
+    out.k.resize(total);
+    out.v.resize(total);
+    size_t dst = 0;
+    for (int l = 0; l < dflash_geom_.layers; ++l) {
+      const int rows = out.layer_rows[size_t(l)];
+      const int first_pos = st->end - rows;
+      for (int r = 0; r < rows; ++r) {
+        const size_t src = st->RowOffset(l, first_pos + r);
+        std::copy_n(st->k.data() + src, out.kv_dim, out.k.data() + dst);
+        std::copy_n(st->v.data() + src, out.kv_dim, out.v.data() + dst);
+        dst += size_t(out.kv_dim);
+      }
+    }
+    return true;
+#endif
+  }
+  bool RestoreDFlash(int slot, const DFlashKvSnapshot& snap, int target_end) override {
+    if (!dflash_active_ || slot < 0 || slot >= kMaxSlots || !slots_[slot]) return false;
+#ifdef __HIPCC__
+    return dflash_gpu_ ? dflash_gpu_->RestoreSlot(slot, snap, target_end) : false;
+#else
+    auto* st = slots_[slot]->dflash_cpu.get();
+    if (!st || target_end <= 0 || target_end > snap.end || snap.valid <= 0) return false;
+    if (snap.layers != dflash_geom_.layers || snap.kv_dim != dflash_geom_.KvDim()) return false;
+    const int snap_oldest = snap.end - snap.valid;
+    if (target_end <= snap_oldest) return false;
+    size_t layer_base = 0;
+    for (int l = 0; l < dflash_geom_.layers; ++l) {
+      const int saved_rows = snap.layer_rows[size_t(l)];
+      const int layer_oldest = snap.end - saved_rows;
+      if (target_end <= layer_oldest) return false;
+      const int win = dflash_geom_.LayerWindow(l);
+      const int n_keep = std::min(win, target_end - layer_oldest);
+      const int first_pos = target_end - n_keep;
+      for (int r = 0; r < n_keep; ++r) {
+        const size_t src = layer_base + size_t(first_pos + r - layer_oldest) * size_t(snap.kv_dim);
+        const size_t dst = st->RowOffset(l, first_pos + r);
+        std::copy_n(snap.k.data() + src, snap.kv_dim, st->k.data() + dst);
+        std::copy_n(snap.v.data() + src, snap.kv_dim, st->v.data() + dst);
+      }
+      layer_base += size_t(saved_rows) * size_t(snap.kv_dim);
+    }
+    st->end = target_end;
+    st->valid = std::min(dflash_geom_.MaxLayerWindow(), target_end - snap_oldest);
+    return true;
 #endif
   }
   bool AblateRequestMode() const override { return ablation_active_ && ablate_request_mode_; }
@@ -607,6 +701,7 @@ class Network final : public Model {
     slot_->prior_valid = false;
     verifying_ = false;
     gdp_mapped_verify_ = false;
+    if (dflash_gpu_) dflash_gpu_->ResetSlot(selected_slot_);
 #else
     if (dflash_active_ && slot_->dflash_cpu) slot_->dflash_cpu->Reset();
 #endif
@@ -689,10 +784,28 @@ class Network final : public Model {
     struct PrefillScope {
       bool& flag;
       bool prev;
-      explicit PrefillScope(bool& f) : flag(f), prev(f) { flag = true; }
-      ~PrefillScope() { flag = prev; }
-    } scope(prefill_);
+      bool& cap_flag;
+      bool prev_cap;
+      int& tap_off;
+      int prev_off;
+      PrefillScope(bool& f, bool& cf, int& to, bool enable_cap)
+          : flag(f), prev(f), cap_flag(cf), prev_cap(cf), tap_off(to), prev_off(to) {
+        flag = true;
+        if (enable_cap) {
+          cap_flag = true;
+          tap_off = 0;
+        }
+      }
+      ~PrefillScope() {
+        flag = prev;
+        cap_flag = prev_cap;
+        tap_off = prev_off;
+      }
+    } scope(prefill_, dflash_capture_taps_, dflash_tap_row_offset_, dflash_gpu_ && !dflash_suppress_commit_);
     Model::Prefill(ids,pos,logits,mtp);
+    if (dflash_gpu_ && !dflash_suppress_commit_ && !ids.empty()) {
+      dflash_gpu_->CommitCapturedLinear(selected_slot_, 0, int(ids.size()), pos);
+    }
   }
   bool NeedsRebase() const override { return !exact_ && !reuse_reply_; }
   bool ReusesRoutedReply() const override { return !exact_ && reuse_reply_; }
@@ -709,9 +822,17 @@ class Network final : public Model {
     struct SuppressDump {
       bool& flag;
       bool prev;
-      explicit SuppressDump(bool& f) : flag(f), prev(f) { flag = true; }
-      ~SuppressDump() { flag = prev; }
-    } suppress{dump_suppressed_};
+      bool& df_flag;
+      bool df_prev;
+      SuppressDump(bool& f, bool& df) : flag(f), prev(f), df_flag(df), df_prev(df) {
+        flag = true;
+        df_flag = true;
+      }
+      ~SuppressDump() {
+        flag = prev;
+        df_flag = df_prev;
+      }
+    } suppress{dump_suppressed_, dflash_suppress_commit_};
     Buffer::Copy(slot_->live.Data(),PromptBank(),kBank);
     slot_->gdp_map.Reset();
     Buffer::Copy(slot_->Anchor(),PromptBank()+kBank,(kWidth*sizeof(float)));
@@ -775,9 +896,10 @@ class Network final : public Model {
     }
 #endif
 #ifdef __HIPCC__
-    Require(!verifying_ || pass_ || m <= kLookupRows, "invalid verify span");
-    gdp_mapped_verify_ = verifying_ && FuseDecode(m) && !pass_;
-    if (!FuseDecode(m) && !pass_) MaterializeLive(*slot_);
+    Require(!verifying_ || pass_ || m <= (dflash_wide_verify_ ? dflash::kBlockRows : kLookupRows),
+            "invalid verify span");
+    gdp_mapped_verify_ = verifying_ && FuseDecode(m) && !pass_ && !dflash_wide_verify_;
+    if ((!FuseDecode(m) || dflash_wide_verify_) && !pass_) MaterializeLive(*slot_);
     if (FuseDecode(m)) {
       static_assert(kPattern.starts_with("M-"));
       if (!pass_ && m>1) Buffer::Upload(a_->gpu.tokens,tokens.data(),tokens.size_bytes());
@@ -818,10 +940,12 @@ class Network final : public Model {
       const auto& l = plan_.layers[i];
       bool input_panel=false;
 #ifdef __HIPCC__
+      const int tap_slot = (dflash_gpu_ && dflash_capture_taps_) ? dflash_geom_.TapSlotForSublayer(int(i)) : -1;
       // The previous writer and both readers use the same three streams.
       // Read the shortcut before this mixer changes the streams.
       if (!FuseDecode(m) || (i && kPattern[i-1]!='E' && kPattern[i-1]!='-'))
-        input_panel=Wide(a_->x,l.first,l.shortcut,m,i);
+        input_panel=Wide(a_->x,l.first,l.shortcut,m,i,tap_slot<0);
+      if (tap_slot >= 0) dflash_gpu_->CaptureTap(a_->x, m, tap_slot, dflash_tap_row_offset_);
       if (l.shortcut.read) shortcut_panel=input_panel;
       if (FuseDecode(m)) {
         const auto* next=l.shortcut.read ? &plan_.layers[i+1].experts : nullptr;
@@ -867,6 +991,10 @@ class Network final : public Model {
     }
 #ifdef __HIPCC__
     if (!FuseDecode(m)) Wide(a_->hidden,plan_.readout,{},m,kPattern.size());
+    if (dflash_gpu_ && dflash_capture_taps_) {
+      const int final_tap = dflash_geom_.TapSlotForSublayer(int(kPattern.size()));
+      if (final_tap >= 0) dflash_gpu_->CaptureTap(a_->hidden, m, final_tap, dflash_tap_row_offset_);
+    }
 #else
     Wide(a_->hidden,plan_.readout,m);
     if (dflash_active_) {
@@ -986,7 +1114,7 @@ class Network final : public Model {
     if (host_.empty()) {
       const int n=compacted_ ? published_[logit_rows_-1]+1 : logit_rows_;
       host_.resize(n*kVocab);
-      const float* source=(compacted_ || pass_) ? Scores() : a_->logits;
+      const float* source=(compacted_ || pass_ || dflash_wide_logits_) ? Scores() : a_->logits;
       if (screened_) {
         // Neither an overflow nor an ABI read may overwrite the prior for
         // the next draft. Commit, rollback and tail replay can all reuse
@@ -1002,6 +1130,7 @@ class Network final : public Model {
   }
 #ifdef __HIPCC__
   void DecodeBatch(std::span<const DecodeRow>, const AcceptRows&) override;
+  void DecodeBatchWide(std::span<const DecodeRow>, const AcceptWideRows&) override;
   // The first draft has already stored its KV using the real anchor.
   void VerifyTree(int pos,TreeWindow window,MoeRoute route,const AcceptRows&);
   void SetRace(Race race) override { slot_->race=race; }
@@ -1296,6 +1425,11 @@ class Network final : public Model {
       bool dump_buffering;
       bool dump_suppressed;
       std::vector<RouteDumpRecord> dump_buffer;
+      bool df_cap;
+      int df_tap_off;
+      bool df_wide;
+      DFlashTreeFork df_fork;
+      bool df_wide_logits;
       ~PauseGuard() {
         net.slot_ = slot;
         net.selected_slot_ = selected_slot;
@@ -1310,10 +1444,16 @@ class Network final : public Model {
         net.dump_buffering_ = dump_buffering;
         net.dump_suppressed_ = dump_suppressed;
         net.dump_buffer_ = std::move(dump_buffer);
+        net.dflash_capture_taps_ = df_cap;
+        net.dflash_tap_row_offset_ = df_tap_off;
+        net.dflash_wide_verify_ = df_wide;
+        net.dflash_wide_fork_ = df_fork;
+        net.dflash_wide_logits_ = df_wide_logits;
       }
     } guard{*this, slot_, selected_slot_, prefill_, ActiveRoutes(), Pause(), override_rows_, override_embeds_,
             dump_tokens_, dump_thinking_mask_, std::move(dump_batch_slots_), dump_buffering_, dump_suppressed_,
-            std::move(dump_buffer_)};
+            std::move(dump_buffer_), dflash_capture_taps_, dflash_tap_row_offset_, dflash_wide_verify_,
+            dflash_wide_fork_, dflash_wide_logits_};
 
     prefill_ = false;
     SetActiveRoutes({});
@@ -1326,6 +1466,11 @@ class Network final : public Model {
     dump_buffering_ = false;
     dump_suppressed_ = false;
     dump_buffer_.clear();
+    dflash_capture_taps_ = false;
+    dflash_tap_row_offset_ = 0;
+    dflash_wide_verify_ = false;
+    dflash_wide_fork_ = {};
+    dflash_wide_logits_ = false;
     guard.pause.run();
 
     Buffer::Copy(a_->packed_streams, stash, streams_bytes);
@@ -1344,8 +1489,29 @@ class Network final : public Model {
   }
   void Head(const float* h, int m, bool fetch=true) {
 #ifdef __HIPCC__
-    if (pass_) return BatchHead(h,m);
+    if (pass_) {
+      dflash_wide_logits_ = false;
+      return BatchHead(h,m);
+    }
     compacted_=false;
+    if (m > Workspace::kLogitRows || dflash_wide_verify_) {
+      dflash_wide_logits_ = true;
+      host_.clear();
+      logit_rows_ = m;
+      if (exact_) {
+        gpu::ExactHead(plan_.head, h, Scores(), m);
+        if (!fetch) return;
+        host_.resize(size_t(m) * size_t(kVocab));
+        Buffer::Fetch(host_.data(), Scores(), host_.size() * sizeof(float));
+        return;
+      }
+      screened_ = false;
+      HIP_OK(kernels::g64::Readout(plan_.target_head, plan_.target_tail, h, Scores(), m,
+                                   reinterpret_cast<uint32_t*>(a_->gpu.prepared)));
+      gpu::SelectTarget(&a_->gpu, Scores(), m, selected_.data(), packets_.data(), slot_->race);
+      return;
+    }
+    dflash_wide_logits_ = false;
     if (!exact_) {
       const auto* scores=TargetScores(h,a_->logits,m);
       gpu::SelectTarget(&a_->gpu,scores,m,selected_.data(),packets_.data(),slot_->race);
@@ -1431,7 +1597,7 @@ class Network final : public Model {
 #ifdef __HIPCC__
   // Both outputs have the same layout. Return the actual format so the
   // next expert layer never infers it from an unrelated shared weight.
-  bool Wide(float* y, WideWeights r, WideWeights shortcut, int m, size_t i) {
+  bool Wide(float* y, WideWeights r, WideWeights shortcut, int m, size_t i, bool allow_panel = true) {
     kernels::WideWrite write{};
     if (i) {
       const auto& previous = plan_.layers[i-1];
@@ -1446,7 +1612,7 @@ class Network final : public Model {
       const int mid_slots=kPattern[i]=='E' && DynamicRouted(m) ? MakeFusedPlan(m).Slots() : 0;
       gpu::WideDecode(a_->streams,{r.read,r.norm,y},second,write,wide_[i-1],mx,mid,m,mid_slots);
     } else if (!exact_ && i) {
-      if (m%128==0 && i<kPattern.size() && kPattern[i]=='M' &&
+      if (allow_panel && m%128==0 && i<kPattern.size() && kPattern[i]=='M' &&
           (!plan_.layers[i].recurrent.sidecar.q || TrunkPanels(m))) {
         HIP_OK(kernels::ApplyWide<true>(nullptr,m,a_->packed_streams,{r.read,r.norm,y},second,write,wide_[i-1]));
         return true;
@@ -1529,7 +1695,10 @@ class Network final : public Model {
     }
     const auto state = gpu::State(slot_->live.Data(),layer,false);
     if (pass_) RunRecurrent(io,w.params,layer);
-    else if (fork_.Branched()) {
+    else if (dflash_wide_verify_) {
+      dflash2_gpu::LaunchWideGdpScan(m, w.params, io, reinterpret_cast<float*>(slot_->live.Data()),
+                                     dflash_gpu_->WideGdpSaved(), layer, dflash_wide_fork_, nullptr);
+    } else if (fork_.Branched()) {
       const auto saved=gpu::State(slot_->saved.Data(),layer,true);
       kernels::gdp_detail::scan<512,true,false,true><<<kernels::kGdpHeads,512>>>(
           m,w.params,io,state,saved,nullptr,0,fork_);
@@ -1581,7 +1750,7 @@ class Network final : public Model {
         },project);
       } else project();
       const int context=pass_ ? pass_->attention[layer].context : pos+m;
-      if (context<=kernels::kDsaTopK) {
+      if (context<=kernels::kDsaTopK && !(dflash_wide_verify_ && dflash_wide_fork_.Branched())) {
         gpu::CacheRows cache{slot_->kv[layer].Row(pos),pass_ ? DevicePass()->attention[layer].rows : nullptr};
         auto attend=[&]<bool Draft>() {
           if constexpr (!Draft) {
@@ -1669,6 +1838,7 @@ class Network final : public Model {
 #ifdef __HIPCC__
     if (pass_) gpu::AttendBatch(pass_->attention[layer],&a_->gpu.attention,a_->q,a_->k,a_->v,a_->iq,a_->ik,
                                a_->iw,a_->heads,layer==kDsa,DevicePass()->attention[layer].rows);
+    else if (dflash_wide_verify_ && dflash_wide_fork_.Branched()) AttendWideTree16(layer, pos, m);
     else slot_->kv[layer].Attend(&a_->gpu.attention,a_->q,a_->k,a_->v,a_->iq,a_->ik,a_->iw,a_->heads,
                                   pos,m,layer==kDsa,exact_,prefill_,Tiles(),layer==kDsa ? draft_fork_ : fork_);
 #else
@@ -2085,10 +2255,192 @@ class Network final : public Model {
   std::span<const float> override_embeds_;
   int cap_, logit_rows_ = 0;
   std::vector<float> host_;
+#ifdef __HIPCC__
+  void AttendWideTree16(int layer, int pos, int m) {
+    auto& kv = slot_->kv[layer];
+    auto* att = &a_->gpu.attention;
+    auto row = kv.Row(pos);
+    HIP_OK(kernels::launch_dsa_pack_kv(a_->k, a_->v, static_cast<kernels::DsaKvRow*>(row.kv), m, nullptr,
+                                       row.page_ids, pos, row.kv_segs));
+    const int context = pos + m;
+    const int count = std::min(context, kernels::kDsaTopK);
+    if (context <= kernels::kDsaTopK) {
+      kernels::dsa_detail::pack_index<><<<m, 160>>>(nullptr, a_->ik, nullptr, nullptr, row.pages, pos,
+                                                    row.page_ids, 0, row.idx_segs);
+      dflash2_gpu::LaunchTreeIds16(att->ids, count, pos, m, dflash_wide_fork_, nullptr);
+      kernels::DsaBatch batch{m, context, pos, row.page_ids, row.kv_segs, row.idx_segs};
+      HIP_OK((kernels::launch_dsa_mqa<false, kernels::DsaKvRow>(
+          a_->q, static_cast<const kernels::DsaKvRow*>(row.kv), att->ids, a_->heads, nullptr, batch, count,
+          gpu::AttentionScratch::kSplits, att->partials, sizeof(att->partials), nullptr)));
+    } else {
+      HIP_OK(kernels::launch_dsa_pack_index(a_->iq, a_->ik, a_->iw, att->queries, row.pages, m, pos, nullptr,
+                                            row.page_ids, 0, row.idx_segs));
+      const int limit = std::min(gpu::AttentionScratch::kScoreCount / context, 8);
+      for (int r = 0; r < m; r += limit) {
+        const int q_batch = std::min(limit, m - r);
+        kernels::DsaBatch batch{q_batch, context, pos + r, row.page_ids, row.kv_segs, row.idx_segs};
+        HIP_OK((kernels::launch_dsa_index_scores<6, false>(att->queries + r, row.pages, att->scores, batch, nullptr)));
+        dflash2_gpu::LaunchMaskSiblings16(att->scores, context, pos, r, q_batch, dflash_wide_fork_, nullptr);
+        HIP_OK(kernels::launch_dsa_select_fast(att->scores, att->ids, batch, q_batch, count,
+                                               att->retained, sizeof(att->retained), nullptr));
+        HIP_OK((kernels::launch_dsa_mqa<false, kernels::DsaKvRow>(
+            a_->q + r * 4096, static_cast<const kernels::DsaKvRow*>(row.kv), att->ids, a_->heads + r * 4096, nullptr,
+            batch, count, gpu::AttentionScratch::kSplits, att->partials, sizeof(att->partials), nullptr)));
+      }
+    }
+  }
+  const float* DFlashSlotPrior(int slot_idx) const {
+    if (exact_) return nullptr;
+    const auto& s = *slots_[slot_idx];
+    if (s.prior.Data()) {
+      return s.prior_valid ? reinterpret_cast<const float*>(s.prior.Data()) : nullptr;
+    }
+    if (slot_idx == selected_slot_ && logit_rows_ > 0) {
+      const float* base = dflash_wide_logits_ ? Scores() : a_->logits;
+      return base + size_t(compacted_ ? 0 : (logit_rows_ - 1)) * size_t(kVocab);
+    }
+    return nullptr;
+  }
+  void DraftDFlash2One(int slot_idx, int anchor_token, int pos, int max_d, int route_k, bool allow_tree,
+                       std::vector<int>& out_input, DFlashTreeFork& out_fork) {
+    const auto& g = dflash_geom_;
+    const auto& w = dflash_gpu_->Weights();
+    const auto& ws = dflash_gpu_->Ws();
+    const int P = g.Proposals();
+    const bool run_tree = allow_tree && dflash_tree_ && max_d > 1;
+    const auto curve = dflash2_gpu::ResolveAdaptiveCurve(route_k, exact_, dflash_gpu_->EstimatedDraftMs());
+
+    out_input.clear();
+    out_fork = {};
+
+    if (!exact_ && !dflash_gpu_->UseQ8Head()) {
+      dflash2_gpu::SingleStepArgs args{};
+      args.slot = dflash_gpu_->MakeSlotDesc(slot_idx, anchor_token, pos, max_d, slots_[slot_idx]->race.temperature,
+                                            slots_[slot_idx]->race.seed, DFlashSlotPrior(slot_idx));
+      args.curve = curve;
+      if (run_tree) {
+        args.tree.anchor = anchor_token;
+        args.tree.max_nodes = max_d;
+        args.tree.temperature = slots_[slot_idx]->race.temperature;
+        args.tree.seed = slots_[slot_idx]->race.seed;
+        args.tree.pos = pos;
+        args.tree.couple_noise = true;
+        args.tree.curve = curve;
+      }
+      dflash2_gpu::DraftLinearOut lin_out{};
+      dflash::TreeWindow<dflash::kBlockRows, dflash::kBlockRows - 1> tree{};
+      dflash_gpu_->RunSingleFastDraft(plan_.embedding, Screen()->codes, Screen()->scales, args, run_tree, &lin_out,
+                                      &tree);
+      if (run_tree) {
+        out_input.assign(tree.tokens.begin(), tree.tokens.begin() + tree.count);
+        out_fork = tree.fork;
+      } else {
+        const int d = std::clamp(lin_out.count, 0, max_d);
+        out_input.resize(size_t(d + 1));
+        out_input[0] = anchor_token;
+        for (int j = 0; j < d; ++j) out_input[size_t(1 + j)] = lin_out.tokens[j];
+      }
+      return;
+    }
+
+    // Exact (CRUCIBLE_EXACT=1) or Q8 readout head path.
+    const auto& st = dflash_gpu_->Slot(slot_idx);
+    dflash2_gpu::LaunchDraftBlock(w, st, plan_.embedding, anchor_token, pos, ws, exact_, nullptr);
+    if (exact_) {
+      gpu::ExactHead(plan_.head, ws.draft_out, ws.logits, P);
+    } else {
+      HIP_OK(kernels::g64::Readout(plan_.target_head, plan_.target_tail, ws.draft_out, ws.logits, P,
+                                   reinterpret_cast<uint32_t*>(a_->gpu.prepared)));
+    }
+    dflash2_gpu::LaunchScaleSoftcapLogits(ws.logits, P, kVocab, g.output_multiplier, g.final_logit_softcap, nullptr);
+    dflash2_gpu::LaunchTopK32(ws.logits, P, kVocab, g.selector_top_k, ws.topk_tmp_ids, ws.topk_tmp_vals,
+                              ws.cand_ids, ws.unary, nullptr);
+    dflash2_gpu::LaunchLinear(w.sel_hidden_proj, ws.draft_out, P, ws.hproj, g.selector_rank, ws.exl3_xh,
+                              ws.exl3_xh_elems, exact_, nullptr);
+
+    if (run_tree) {
+      dflash2_gpu::GpuTreePlanParams params{};
+      params.anchor = anchor_token;
+      params.max_nodes = max_d;
+      params.temperature = slots_[slot_idx]->race.temperature;
+      params.seed = slots_[slot_idx]->race.seed;
+      params.pos = pos;
+      params.couple_noise = true;
+      params.curve = curve;
+      dflash2_gpu::LaunchPlanTree(w, ws.hproj, ws.cand_ids, ws.unary, params, ws.sel_tree_out, nullptr);
+      dflash::TreeWindow<dflash::kBlockRows, dflash::kBlockRows - 1> tree{};
+      Buffer::Fetch(&tree, ws.sel_tree_out, sizeof(tree));
+      out_input.assign(tree.tokens.begin(), tree.tokens.begin() + tree.count);
+      out_fork = tree.fork;
+    } else {
+      dflash2_gpu::LaunchLinearWalk(w, ws.hproj, ws.cand_ids, ws.unary, max_d, anchor_token,
+                                    slots_[slot_idx]->race.temperature, slots_[slot_idx]->race.seed, pos, curve,
+                                    ws.sel_linear_out, nullptr);
+      dflash2_gpu::DraftLinearOut lin_out{};
+      Buffer::Fetch(&lin_out, ws.sel_linear_out, sizeof(lin_out));
+      const int d = std::clamp(lin_out.count, 0, max_d);
+      out_input.resize(size_t(d + 1));
+      out_input[0] = anchor_token;
+      for (int j = 0; j < d; ++j) out_input[size_t(1 + j)] = lin_out.tokens[j];
+    }
+  }
+  // True batched multi-slot DFlash2 drafting (C = 2..8): reads drafter & ScreenHead weights ONCE across all C slots!
+  void DraftDFlash2Batch(const std::vector<dflash2_gpu::BatchSlotDesc>& descs, int route_k,
+                         std::vector<dflash2_gpu::DraftLinearOut>& out_slots) {
+    const int n_slots = int(descs.size());
+    out_slots.assign(size_t(n_slots), {});
+    if (n_slots <= 0) return;
+    const auto& g = dflash_geom_;
+    const auto& w = dflash_gpu_->Weights();
+    const auto& ws = dflash_gpu_->Ws();
+    const int P = g.Proposals();
+    const int total_prop = n_slots * P;
+    const auto curve = dflash2_gpu::ResolveAdaptiveCurve(route_k, exact_, dflash_gpu_->EstimatedDraftMs());
+
+    Buffer::Upload(ws.batch_descs, descs.data(), size_t(n_slots) * sizeof(dflash2_gpu::BatchSlotDesc));
+    dflash2_gpu::LaunchDraftBlockBatch(w, ws.batch_descs, n_slots, plan_.embedding, ws, exact_, nullptr);
+
+    if (!exact_ && !dflash_gpu_->UseQ8Head()) {
+      dflash2_gpu::LaunchFusedQ4ScreenTopK(Screen()->codes, Screen()->scales, kVocab, kWidth, ws.draft_out,
+                                           ws.draft_out_bf16, total_prop, g.selector_top_k, g.output_multiplier,
+                                           g.final_logit_softcap, dflash_gpu_->HeadMode(), ws.batch_descs, n_slots, P,
+                                           ws.topk_tmp_ids, ws.topk_tmp_vals, ws.cand_ids, ws.unary, nullptr);
+    } else {
+      for (int s = 0; s < n_slots; ++s) {
+        const float* x_s = ws.draft_out + size_t(s * P) * size_t(kWidth);
+        if (exact_) {
+          gpu::ExactHead(plan_.head, x_s, ws.logits, P);
+        } else {
+          HIP_OK(kernels::g64::Readout(plan_.target_head, plan_.target_tail, x_s, ws.logits, P,
+                                       reinterpret_cast<uint32_t*>(a_->gpu.prepared)));
+        }
+        dflash2_gpu::LaunchScaleSoftcapLogits(ws.logits, P, kVocab, g.output_multiplier, g.final_logit_softcap,
+                                              nullptr);
+        dflash2_gpu::LaunchTopK32(ws.logits, P, kVocab, g.selector_top_k, ws.topk_tmp_ids, ws.topk_tmp_vals,
+                                  ws.cand_ids + size_t(s * P) * size_t(g.selector_top_k),
+                                  ws.unary + size_t(s * P) * size_t(g.selector_top_k), nullptr);
+      }
+    }
+
+    dflash2_gpu::LaunchLinear(w.sel_hidden_proj, ws.draft_out, total_prop, ws.hproj, g.selector_rank, ws.exl3_xh,
+                              ws.exl3_xh_elems, exact_, nullptr);
+    dflash2_gpu::LaunchLinearWalkBatch(w, ws.hproj, ws.cand_ids, ws.unary, ws.batch_descs, n_slots, curve,
+                                       ws.sel_linear_out, nullptr);
+    Buffer::Fetch(out_slots.data(), ws.sel_linear_out, size_t(n_slots) * sizeof(dflash2_gpu::DraftLinearOut));
+  }
+#endif
   bool dflash_active_ = false;
   bool dflash_tree_ = false;
   NemoDFlashGeometry dflash_geom_{};
-#ifndef __HIPCC__
+#ifdef __HIPCC__
+  std::unique_ptr<dflash2_gpu::GpuRuntime> dflash_gpu_;
+  bool dflash_capture_taps_ = false;
+  int dflash_tap_row_offset_ = 0;
+  bool dflash_wide_verify_ = false;
+  DFlashTreeFork dflash_wide_fork_{};
+  bool dflash_wide_logits_ = false;
+  bool dflash_suppress_commit_ = false;
+#else
   std::optional<NemoDFlashHostWeights> dflash_host_;
   std::vector<float> dflash_cpu_taps_;
   int dflash_cpu_tap_rows_ = 0;

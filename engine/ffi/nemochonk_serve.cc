@@ -482,7 +482,10 @@ std::string EventLine(const Event& e, int context) {
 class NemoServe final : public ServeBackend {
  public:
   NemoServe(const Settings& settings, LineSink sink)
-      : sink_(std::move(sink)), engine_(LoadEngineBackend(settings.load)), no_mtp_(settings.load.mtp_window == 0) {
+      : sink_(std::move(sink)),
+        engine_(LoadEngineBackend(settings.load)),
+        no_mtp_(settings.load.mtp_window == 0),
+        dflash_active_(!settings.load.dflash_dir.empty()) {
     if (!engine_) throw Failure(CRUCIBLE_E_ENGINE, "NemoChonk engine did not load");
     info_ = engine_->Info();
     if (info_.context != settings.load.context || info_.prefill_rows != kGrid || info_.eos < 0 ||
@@ -543,7 +546,7 @@ class NemoServe final : public ServeBackend {
     out.imbue(std::locale::classic());
     out << R"({"event":"batch_end","op":)" << JsonQuote(cmd.op);
     if (cursor) out << R"(,"cursor":)" << *cursor;
-    if (pass_rows) out << R"(,"pass_rows":)" << *pass_rows;
+    if (pass_rows && !dflash_active_) out << R"(,"pass_rows":)" << *pass_rows;
     out << R"(,"engine_s":)" << std::fixed << std::setprecision(6)
         << std::chrono::duration<double>(Clock::now() - start).count() << '}';
     sink_(std::move(out).str());
@@ -769,7 +772,11 @@ class NemoServe final : public ServeBackend {
       std::vector<uint64_t> live_decoders = cmd.ids;
       if (!cmd.ids.empty()) part = [&](const Events& events) {
         const auto verified = Publish(live_decoders, events, true);
-        sink_(R"({"event":"batch_part","op":"verify_step","pass_rows":)" + std::to_string(verified) + "}");
+        if (dflash_active_) {
+          sink_(R"({"event":"batch_part","op":"verify_step"})");
+        } else {
+          sink_(R"({"event":"batch_part","op":"verify_step","pass_rows":)" + std::to_string(verified) + "}");
+        }
         std::erase_if(live_decoders, [&](uint64_t did) {
           const auto it = slots_.find(did);
           return it == slots_.end() || it->second.held;
@@ -802,6 +809,7 @@ class NemoServe final : public ServeBackend {
   EngineInfo info_;
   SessionInfo layout_;
   bool no_mtp_;
+  bool dflash_active_ = false;
   std::map<uint64_t, Slot> slots_;
   std::optional<int> exit_;
 };

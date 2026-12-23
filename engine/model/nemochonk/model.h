@@ -95,6 +95,17 @@ using AcceptRows = std::function<int(int index, int offset, std::span<const int>
 using DFlashTreeFork = dflash::TreeFork<dflash::kBlockRows>;
 using AcceptWideRows = std::function<int(int index, int offset, std::span<const int> input, DFlashTreeFork fork)>;
 
+struct DFlashKvSnapshot {
+  int end = 0;
+  int valid = 0;
+  int layers = 0;
+  int kv_dim = 0;
+  std::array<int, 8> layer_rows = {};
+  std::vector<uint16_t> k;
+  std::vector<uint16_t> v;
+  size_t Bytes() const noexcept { return (k.size() + v.size()) * sizeof(uint16_t); }
+};
+
 // The model publishes new recurrent state only at Commit. Save/Rollback cover speculative GDP writes.
 class Model {
  public:
@@ -154,6 +165,9 @@ class Model {
   virtual int DFlashMaxSpec() const { return 0; }
   virtual bool DFlashTreeEnabled() const { return false; }
   virtual void ResetDFlash(int /*slot*/) {}
+  virtual bool RewindDFlash(int /*slot*/, int /*target_end*/) { return false; }
+  virtual bool SaveDFlash(int /*slot*/, DFlashKvSnapshot& /*out*/) { return false; }
+  virtual bool RestoreDFlash(int /*slot*/, const DFlashKvSnapshot& /*snap*/, int /*target_end*/) { return false; }
   virtual void DecodeBatchWide(std::span<const DecodeRow> rows, const AcceptWideRows& accept) {
     DecodeBatch(rows, [&](int idx, int offset, std::span<const int> input, TreeFork fork) {
       DFlashTreeFork wide{};
