@@ -194,6 +194,16 @@ pub trait Startup {
     fn key_gate(&mut self, digest: [u8; 32]) -> R<Self::Obj>;
     /// Service(backend, tokenizer, model_id, **options)
     fn service(&mut self, call: Call<Self::Obj>) -> R<Self::Obj>;
+    /// Attach startup identity metadata to the service for `GET /v1/identity`.
+    fn set_identity(
+        &mut self,
+        _service: &Self::Obj,
+        _checkpoint: &str,
+        _load_seconds: f64,
+        _runtime_flags: Value,
+    ) -> R<()> {
+        Ok(())
+    }
     /// The model IDs that the service lists at /v1/models, for the ready lines.
     fn advertised_models(&mut self, _service: &Self::Obj) -> R<Vec<String>> {
         Ok(vec![])

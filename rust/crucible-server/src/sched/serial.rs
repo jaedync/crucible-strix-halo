@@ -89,12 +89,14 @@ pub struct EngineBackend {
     pub process: Arc<SubprocessLink>,
     closer: Arc<Closer>,
     pub engine_arguments: Vec<String>,
+    pub load_seconds: Option<f64>,
     pub worker_done: Arc<Event>,
 }
 
 impl EngineBackend {
     /// EngineBackend(...): the engine process, the ready event and the worker thread. A failed start stops the engine.
     pub fn start(options: SerialOptions) -> SchedResult<Arc<EngineBackend>> {
+        let load_start = std::time::Instant::now();
         let environ = options.environ.clone().unwrap_or_else(os_environ);
         let checkpoint = Path::new(&options.checkpoint);
         let clock = options.clock.clone().unwrap_or_else(|| Arc::new(SystemClock));
@@ -143,12 +145,14 @@ impl EngineBackend {
         }
         lock(&shared.watch).measure_gaps = true;
         let worker_done = Arc::new(Event::new());
+        let load_seconds = Some(load_start.elapsed().as_secs_f64());
         let backend = Arc::new(EngineBackend {
             shared: shared.clone(),
             link: link.clone(),
             process,
             closer: closer.clone(),
             engine_arguments: arguments,
+            load_seconds,
             worker_done: worker_done.clone(),
         });
         let handle = std::thread::Builder::new().name("serial-worker".into()).spawn(move || {
@@ -353,5 +357,23 @@ impl Backend for EngineBackend {
     }
     fn model_info_vocab(&self) -> i64 {
         self.shared.config().model.vocab
+    }
+    fn engine_identity(&self) -> Option<crate::traits::EngineIdentity> {
+        let cfg = self.shared.config();
+        Some(crate::traits::EngineIdentity {
+            arch: cfg.model.arch.clone(),
+            vocab: cfg.model.vocab,
+            layers: cfg.model.layers,
+            hidden: cfg.model.hidden,
+            context: cfg.context,
+            streams: 1,
+            prefill_rows: None,
+            engine_id: cfg.engine_id.clone(),
+            kv_pool_op: false,
+            append_op: false,
+            constraint_ready: cfg.constraint_ready,
+            state_disk: false,
+            load_seconds: self.load_seconds,
+        })
     }
 }

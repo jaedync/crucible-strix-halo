@@ -92,6 +92,16 @@ The `X-Crucible-Adapted` response header and the `crucible_adapted` log entry id
 Each entry reports the known context limit per slot in `max_model_len` and `context_length`.
 Looped IDs use the lower of the slot limit and the loop limit.
 The response also includes `crucible_version`. Use `GET /v1/crucible/version` for the version and the git commit.
+Use `GET /v1/identity` for a full build, target, model, runtime-flag, and checkpoint-weight identity object
+(`object: "crucible.identity"`, `schema_version: 1`).
+At startup, the server computes a fast manifest digest (`weights.manifest_sha256`) from sorted metadata JSON files
+and safetensors headers (or the first 1 MiB of non-safetensors shards) without reading weight tensors.
+A full streaming SHA-256 (`weights.sha256`) is cached under `$XDG_CACHE_HOME/crucible/weights-digest-v1.json`
+(fallback `~/.cache/crucible/weights-digest-v1.json`, mode `0600`) and validated against shard stat fingerprints.
+On a cache miss, `weights.sha256` is `null` and `weights.sha256_status` is `"not_computed"` until a caller sends
+`GET /v1/identity?digest=full` or starts the server with `CRUCIBLE_IDENTITY_FULL_DIGEST=1`.
+The route enforces the same `Host` check and API key requirement as other `/v1/*` endpoints, writes an access log
+line, and omits filesystem paths, secrets, and raw `allowed_hosts` entries.
 Startup checks are off by default. Use `--update-check` or `CRUCIBLE_UPDATE_CHECK=1` to check GitHub Releases at startup.
 Run `build/crucible update --check` or `./crucible update --check` to check GitHub manually (see [Updates](UPDATES.md)).
 

@@ -560,6 +560,22 @@ impl Startup for NativeStartup {
         let backend: Arc<dyn Backend> = Arc::new(BackendRef(backend));
         Ok(NativeObj::Service(Arc::new(Service::new(backend, tokenizer, o, api_key, capture, Arc::new(StderrLog)))))
     }
+    fn set_identity(
+        &mut self,
+        service: &NativeObj,
+        checkpoint: &str,
+        load_seconds: f64,
+        runtime_flags: Value,
+    ) -> R<()> {
+        let NativeObj::Service(service) = service else { return Err(Raised::native("TypeError", "not a service")) };
+        let state = Arc::new(crate::identity::IdentityState::new(
+            std::path::Path::new(checkpoint),
+            load_seconds,
+            runtime_flags,
+        ));
+        service.set_identity(state);
+        Ok(())
+    }
     fn advertised_models(&mut self, service: &NativeObj) -> R<Vec<String>> {
         let NativeObj::Service(service) = service else { return Err(Raised::native("TypeError", "not a service")) };
         Ok(service.advertised_models())
@@ -651,6 +667,9 @@ impl Startup for NativeStartup {
     fn server_close(&mut self, server: &NativeObj) -> R<()> {
         let s = server_of(server)?;
         s.server.stop.store(true, Ordering::SeqCst);
+        if let Some(identity) = s.server.service.identity() {
+            identity.stop();
+        }
         join(&s);
         s.listener.lock().unwrap_or_else(|e| e.into_inner()).take();
         Ok(())
@@ -780,6 +799,9 @@ impl Backend for BackendRef {
     }
     fn kv_pool_release(&self, target_segments: u32) -> crate::error::Res<Option<crucible_chat::Dict>> {
         self.0.kv_pool_release(target_segments)
+    }
+    fn engine_identity(&self) -> Option<crate::traits::EngineIdentity> {
+        self.0.engine_identity()
     }
 }
 

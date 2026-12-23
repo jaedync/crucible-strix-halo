@@ -8,7 +8,7 @@ use crucible_chat::thinking::{self, ThinkCap};
 use crucible_chat::{Dict, Value};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 pub const DEFAULT_CLIENT_REQUEST_ID_HEADER: &str = "X-Client-Request-Id";
 pub const SKIPPED_BY: &str = "min_thinking_tokens";
@@ -121,6 +121,8 @@ pub struct Service {
     /// Python reads service.default_thinking at each request, and a caller can set it on a running service.
     default_thinking: AtomicBool,
     pub tail_extensions: Arc<dyn crate::tool_tail::TailPending>,
+    /// Startup identity metadata and Tier 2 weight-digest coordinator for `GET /v1/identity`.
+    identity: OnceLock<Arc<crate::identity::IdentityState>>,
     /// The adapter mode of the test seam: a reply header that proves the Rust server answered.
     pub canary_header: bool,
 }
@@ -165,8 +167,17 @@ impl Service {
             client_requests: Mutex::new(HashMap::new()),
             default_thinking,
             tail_extensions: Arc::new(crate::tool_tail::Pending::default()),
+            identity: OnceLock::new(),
             canary_header: false,
         }
+    }
+
+    pub fn set_identity(&self, state: Arc<crate::identity::IdentityState>) {
+        let _ = self.identity.set(state);
+    }
+
+    pub fn identity(&self) -> Option<&Arc<crate::identity::IdentityState>> {
+        self.identity.get()
     }
 
     /// Service.validate_event: check one engine event (ids: the output IDs so far). A continuation job starts at output

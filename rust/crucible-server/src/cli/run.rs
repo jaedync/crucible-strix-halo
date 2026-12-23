@@ -1450,6 +1450,82 @@ struct Plan {
     no_update_check: bool,
 }
 
+impl Plan {
+    /// Safe scalar and boolean runtime flags for `GET /v1/identity`.
+    /// Never emits filesystem paths, API key files, credentials, or raw `allowed_hosts`.
+    fn identity_flags(
+        &self,
+        vision_enabled: bool,
+        capture_enabled: bool,
+        api_key_required: bool,
+        env: impl Fn(&str) -> Option<String>,
+    ) -> Value {
+        let opt_i64 = |v: Option<i64>| v.map(Value::Int).unwrap_or(Value::Null);
+        let opt_str = |v: Option<&str>| v.map(Value::str).unwrap_or(Value::Null);
+        let has_opt = |flag: &str| {
+            let prefix = format!("{flag}=");
+            self.engine_options.iter().any(|arg| arg == flag || arg.starts_with(&prefix))
+        };
+        let env_bool = |name: &str| env(name).is_some_and(|v| v.trim() == "1");
+        let env_present = |name: &str| env(name).is_some_and(|v| !v.trim().is_empty());
+        let env_i64 = |name: &str| env(name).and_then(|v| v.trim().parse::<i64>().ok()).map(Value::Int).unwrap_or(Value::Null);
+        let kv_dtype = env("CRUCIBLE_KV_CACHE_DTYPE")
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty() && v.len() <= 32 && v.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')))
+            .map(Value::Str)
+            .unwrap_or(Value::Null);
+        Value::Dict(crate::dict! {
+            "serial" => self.serial,
+            "ctx" => self.ctx,
+            "streams" => self.streams,
+            "short_streams" => self.short_streams,
+            "short_ctx" => self.short_ctx,
+            "conversation_cache_mib" => self.conversation_cache_mib,
+            "session_replay" => self.session_replay != 0,
+            "paged_kv_pool" => self.paged_kv_pool,
+            "lookup" => self.lookup,
+            "mtp_window" => self.mtp_window,
+            "packed_op" => self.packed_op.as_str(),
+            "prefill_interleave" => self.prefill_interleave,
+            "interleave_min_rows" => self.interleave_min_rows,
+            "slot_resume" => opt_i64(self.slot_resume),
+            "slot_checkpoints" => opt_i64(self.slot_checkpoints),
+            "fit" => self.fit.as_str(),
+            "default_thinking" => self.default_thinking,
+            "thinking_answer_room" => opt_i64(self.room),
+            "max_thinking_tokens" => opt_i64(self.max_thinking),
+            "min_thinking_tokens" => self.min_thinking,
+            "clamp_max_tokens" => self.clamp_max_tokens,
+            "stream_tool_calls" => self.stream_tool_calls,
+            "end_of_turn_guard" => self.end_of_turn_guard,
+            "tool_call_retry" => self.tool_call_retry,
+            "extend_tool_tails" => self.extend_tool_tails,
+            "lenient_fields" => self.lenient_fields,
+            "rope_word" => opt_str(self.rope_word.as_deref()),
+            "rope_reserve" => opt_i64(self.rope_reserve),
+            "content_special_tokens" => self.content_special_tokens.as_str(),
+            "max_body_mib" => self.max_body_mib,
+            "max_requests_per_client" => self.max_requests_per_client,
+            "state_dir_enabled" => self.state_dir.is_some(),
+            "allowed_hosts_enabled" => self.allowed_hosts.is_some(),
+            "vision_enabled" => vision_enabled,
+            "capture_enabled" => capture_enabled,
+            "api_key_required" => api_key_required,
+            "dflash_enabled" => has_opt("--dflash"),
+            "dflash_tree" => has_opt("--dflash-tree"),
+            "lora_enabled" => has_opt("--lora"),
+            "crucible_exact" => env_bool("CRUCIBLE_EXACT"),
+            "crucible_moe_top_k" => env_i64("CRUCIBLE_MOE_TOP_K"),
+            "crucible_moe_alpha_norm" => env_bool("CRUCIBLE_MOE_ALPHA_NORM"),
+            "crucible_kv_cache_dtype" => kv_dtype,
+            "crucible_ple_host" => env_bool("CRUCIBLE_PLE_HOST"),
+            "crucible_ablate_enabled" => env_present("CRUCIBLE_ABLATE"),
+            "crucible_nemo_trunk_enabled" => env_present("CRUCIBLE_NEMO_TRUNK"),
+            "crucible_pd_config_enabled" => env_present("CRUCIBLE_PD_CONFIG"),
+        })
+    }
+}
+
 struct Held<O> {
     backend: Option<O>,
     server: Option<O>,
@@ -1479,6 +1555,7 @@ fn serve<S: Startup>(
     notifier: &Arc<Notifier>,
     held: &mut Held<S::Obj>,
 ) -> R<()> {
+    let load_start = std::time::Instant::now();
     let s = &mut *m.s;
     let tokenizer = s.tokenizer(
         Call::new(vec![A::Path(p.checkpoint.clone())])
@@ -1581,6 +1658,9 @@ fn serve<S: Startup>(
         call = call.kw("model_aliases", A::strs(&p.model_aliases));
     }
     let service = s.service(call)?;
+    let load_seconds = load_start.elapsed().as_secs_f64();
+    let runtime_flags = p.identity_flags(vision.is_some(), capture.is_some(), api_gate.is_some(), |k| s.env(k));
+    s.set_identity(&service, &p.checkpoint, load_seconds, runtime_flags)?;
     let handler = s.handler_for(&service)?;
     let server = s.bind_server(p.host, p.port, &handler)?;
     held.server = Some(server.clone());
@@ -3675,5 +3755,109 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn identity_flags_emits_safe_scalars_only_and_never_leaks_paths_or_secrets() {
+        let plan = Plan {
+            serial: false,
+            systemd: false,
+            stall: 50,
+            checkpoint: "/secret/user/checkpoint/dir".into(),
+            engine: "/secret/user/engine/bin".into(),
+            ctx: 32768,
+            conversation_cache_mib: 2048,
+            prefill: Some(2048),
+            session_replay: 1,
+            engine_options: vec![
+                "--dflash".into(),
+                "/secret/dflash/model".into(),
+                "--dflash-tree".into(),
+                "--lora=/secret/lora/adapter.safetensors".into(),
+            ],
+            lookup: 7,
+            streams: 4,
+            short_streams: 0,
+            short_ctx: 0,
+            packed_op: "auto".into(),
+            slot_resume: None,
+            slot_checkpoints: None,
+            prefill_interleave: 0,
+            interleave_min_rows: 1024,
+            state_dir: Some("/secret/state/dir".into()),
+            disk_gib: Some(20),
+            probation: None,
+            per_day: None,
+            max_temp: None,
+            paged_kv_pool: true,
+            delay: None,
+            cache_idle: None,
+            mtp_window: 4096,
+            fit: "auto".into(),
+            draft_stats: false,
+            log_prefix_cache: false,
+            content_special_tokens: "escape".into(),
+            model_id: "qwen4-35b-a3b".into(),
+            model_name: "qwen4-35b-a3b".into(),
+            model_aliases: vec![],
+            clamp_max_tokens: false,
+            default_thinking: true,
+            max_body_mib: 1,
+            room: Some(1024),
+            max_thinking: None,
+            min_thinking: 256,
+            stream_tool_calls: true,
+            end_of_turn_guard: true,
+            tool_call_retry: false,
+            max_requests_per_client: 0,
+            allowed_hosts: Some(vec![("private-proxy.internal".into(), Some("8443".into()))]),
+            request_id_header: "X-Client-Request-Id".into(),
+            rope_reserve: None,
+            rope_word: None,
+            lenient_fields: true,
+            extend_tool_tails: true,
+            host: Ip::V4(u32::from_be_bytes([127, 0, 0, 1])),
+            port: 8790,
+            api_key_file: Some("/secret/api_key.txt".into()),
+            open_in_container: false,
+            no_update_check: true,
+        };
+        let env = |k: &str| match k {
+            "CRUCIBLE_EXACT" => Some("1".into()),
+            "CRUCIBLE_MOE_TOP_K" => Some("12".into()),
+            "CRUCIBLE_MOE_ALPHA_NORM" => Some("1".into()),
+            "CRUCIBLE_KV_CACHE_DTYPE" => Some("bf16".into()),
+            "CRUCIBLE_PLE_HOST" => Some("1".into()),
+            "CRUCIBLE_ABLATE" => Some("/secret/ablate.bin".into()),
+            "CRUCIBLE_NEMO_TRUNK" => Some("/secret/trunk/dir".into()),
+            "CRUCIBLE_PD_CONFIG" => Some("/secret/pd.json".into()),
+            _ => None,
+        };
+        let flags = plan.identity_flags(true, true, true, env);
+        let serialized = crucible_chat::pyjson::dumps(&flags);
+        for forbidden in [
+            "/secret/",
+            "private-proxy.internal",
+            "api_key.txt",
+            "ablate.bin",
+            "trunk/dir",
+            "pd.json",
+            "adapter.safetensors",
+            "dflash/model",
+        ] {
+            assert!(!serialized.contains(forbidden), "leaked {forbidden} in {serialized}");
+        }
+        assert!(matches!(flags.get("dflash_enabled"), Some(Value::Bool(true))));
+        assert!(matches!(flags.get("dflash_tree"), Some(Value::Bool(true))));
+        assert!(matches!(flags.get("lora_enabled"), Some(Value::Bool(true))));
+        assert!(matches!(flags.get("state_dir_enabled"), Some(Value::Bool(true))));
+        assert!(matches!(flags.get("allowed_hosts_enabled"), Some(Value::Bool(true))));
+        assert!(matches!(flags.get("api_key_required"), Some(Value::Bool(true))));
+        assert!(matches!(flags.get("crucible_exact"), Some(Value::Bool(true))));
+        assert!(matches!(flags.get("crucible_moe_top_k"), Some(Value::Int(12))));
+        assert!(matches!(flags.get("crucible_kv_cache_dtype"), Some(Value::Str(s)) if s == "bf16"));
+        assert!(matches!(flags.get("crucible_ablate_enabled"), Some(Value::Bool(true))));
+        assert!(matches!(flags.get("crucible_nemo_trunk_enabled"), Some(Value::Bool(true))));
+        assert!(matches!(flags.get("crucible_pd_config_enabled"), Some(Value::Bool(true))));
     }
 }
