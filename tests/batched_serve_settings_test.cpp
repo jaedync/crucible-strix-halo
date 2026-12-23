@@ -154,6 +154,40 @@ int main() {
   }
   const auto kv = parse({"--streams", "1", "--kv-min-segments", "4", "--kv-idle-shrink-seconds", "0.25"});
   assert(kv.kv_min_segments == 4 && kv.kv_idle_shrink_seconds == 0.25 && kv.kv_cold_max_idle_seconds == 0.0);
+  assert(kv.prefill_checkpoint_interval == 0);
+  assert(parse({"--streams", "1", "--prefill-checkpoint-interval", "0"}).prefill_checkpoint_interval == 0);
+  assert(parse({"--streams", "1", "--prefill-checkpoint-interval", "4096"}).prefill_checkpoint_interval == 4096);
+  for (const char* bad : {"-64", "1", "63", "65", "100", "1048640"}) {
+    bool threw = false;
+    try { parse({"--streams", "1", "--prefill-checkpoint-interval", bad}); } catch (const std::exception&) { threw = true; }
+    assert(threw);
+  }
+  {
+    // Non-paged short-streams config rejects positive --prefill-checkpoint-interval.
+    bool threw = false;
+    try { parse({"--streams", "2", "--short-streams", "1", "--short-ctx", "8192", "--prefill-checkpoint-interval", "4096"}); }
+    catch (const std::exception&) { threw = true; }
+    assert(threw);
+  }
+  {
+    // CRUCIBLE_EXACT=1 rejects positive --prefill-checkpoint-interval, allows 0.
+    setenv("CRUCIBLE_EXACT", "1", 1);
+    assert(parse({"--streams", "1", "--prefill-checkpoint-interval", "0"}).prefill_checkpoint_interval == 0);
+    bool threw = false;
+    try { parse({"--streams", "1", "--prefill-checkpoint-interval", "4096"}); }
+    catch (const std::exception&) { threw = true; }
+    unsetenv("CRUCIBLE_EXACT");
+    assert(threw);
+  }
+  {
+    // Serial ParseServeSettings allows 0 and rejects positive --prefill-checkpoint-interval.
+    const std::string_view ok_serial[] = {"--prefill-checkpoint-interval", "0"};
+    assert(ParseServeSettings(ok_serial).prefill_checkpoint_interval == 0);
+    const std::string_view bad_serial[] = {"--prefill-checkpoint-interval", "4096"};
+    bool threw = false;
+    try { ParseServeSettings(bad_serial); } catch (const std::exception&) { threw = true; }
+    assert(threw);
+  }
   assert(parse({"--streams", "1", "--kv-cold-max-idle-seconds", "600"}).kv_cold_max_idle_seconds == 600.0);
   for (const char* bad : {"-1", "nan", "inf", "1.0x"}) {
     bool threw = false;

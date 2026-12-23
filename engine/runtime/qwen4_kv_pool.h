@@ -344,6 +344,7 @@ class QsaUnifiedKvController {
       PrepareSlotForDecode(slot);
       if (matched_tokens > 0 && best_ckpt_id != 0) {
         slab_.RestoreRecurrentCheckpoint(slot, ckpt_store_.at(best_ckpt_id).data.data());
+        TouchCheckpointLru(ckpt_lru_, ckpt_store_, best_ckpt_id);
       }
     } catch (...) {
       // The caller takes ownership only after OpenRequest returns. Keep the verified
@@ -434,6 +435,7 @@ class QsaUnifiedKvController {
     const auto it = ckpt_store_.find(entry.matched_ckpt_id);
     if (it != ckpt_store_.end()) {
       slab_.RestoreRecurrentCheckpoint(slot, it->second.data.data());
+      TouchCheckpointLru(ckpt_lru_, ckpt_store_, entry.matched_ckpt_id);
     }
   }
 

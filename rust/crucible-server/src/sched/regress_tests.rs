@@ -517,6 +517,7 @@ fn test_engine_messages_cover_the_serve_path() {
         "engine/model/flashnext/vision.h",
         "engine/serve/serve_settings.h",
         "engine/serve/batched_serve_settings.h",
+        "engine/runtime/prefill_checkpoints.h",
         "engine/engine.hip",
         "engine/runtime/draft_policy.h",
     ];

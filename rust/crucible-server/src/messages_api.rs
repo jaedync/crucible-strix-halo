@@ -430,6 +430,10 @@ impl Adapter for Messages {
     fn chat_body(&self, body: &Value) -> Result<Value, ApiError> {
         chat_body(body)
     }
+    fn prompt_request(&self, mut request: Request, api_body: &Value) -> Result<Request, ApiError> {
+        request.cache_breakpoints = anthropic::extract_cache_breakpoints(api_body);
+        Ok(request)
+    }
     /// output(handler, service, request, prompt_ids): the sink of the request's CompletionResponse.
     fn sink(&self, request: &Request, api_body: &Value) -> Box<dyn Sink> {
         let mut sink = MessagesSink::new(&request.model);
@@ -967,5 +971,31 @@ event: message_stop\ndata: {{\"type\": \"message_stop\"}}\n\n"
         assert_eq!(PATH, crate::handler::MESSAGES_PATH);
         assert_eq!(adapter.format_field(), "output_config.format");
         assert!(!adapter.render_strict());
+    }
+
+    #[test]
+    fn prompt_request_populates_cache_breakpoints_without_polluting_chat_body() {
+        let body = j(r#"{
+            "model": "m",
+            "max_tokens": 16,
+            "system": [
+                {"type": "text", "text": "Static rules. ", "cache_control": {"type": "ephemeral"}},
+                {"type": "text", "text": "Dynamic tail."}
+            ],
+            "messages": [{"role": "user", "content": "hi"}]
+        }"#);
+        let converted = chat_body(&body).expect("chat_body");
+        let serialized = pyjson::dumps(&converted);
+        assert!(!serialized.contains("cache_control"));
+        assert!(!serialized.contains("cache_breakpoints"));
+        let req = adapter().prompt_request(Request::new("chat", "m", 16, 0), &body).expect("prompt_request");
+        assert_eq!(
+            req.cache_breakpoints,
+            vec![crate::request::CacheBreakpoint::MessagePart {
+                msg_idx: 0,
+                part_idx: 0,
+                text_byte_end: Some("Static rules. ".len()),
+            }]
+        );
     }
 }

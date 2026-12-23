@@ -6734,4 +6734,141 @@ int main(int argc,char** argv) {
     session.Close(2);
     std::puts("NemoChonk multi-slot single-active depth-5 test passed");
   }
+  // 4) Issue #347 + #349 Ask #3: mid-system cache_breakpoints + periodic prefill checkpoints +
+  //    resident gdp_lru_ promotion under burst + CRUCIBLE_EXACT=1 invariance.
+  {
+    struct SpanSpyMock : HotPathPagedMock {
+      std::vector<int> span_lengths;
+      int PassRows() const override { return 4096; }
+      bool SupportsLayerInterleave() const override { return true; }
+      void Prefill(std::span<const int> ids, int pos, int logits, bool mtp) override {
+        span_lengths.push_back(int(ids.size()));
+        HotPathPagedMock::Prefill(ids, pos, logits, mtp);
+      }
+    };
+    // Static system (260) + dynamic system suffix (90) + 40 tools (250) + user turn (100) = 700 tokens.
+    SpanSpyMock model;
+    NemoPagedOptions opts;
+    opts.kv_pool_pages = 128;
+    opts.prefill_checkpoint_interval = 128;
+    NemoSession session(model, 4096, true, 512, true, 2, {}, opts);
+
+    OpenRequest r1;
+    r1.ids.resize(700);
+    std::iota(r1.ids.begin(), r1.ids.end(), 100);
+    r1.max_tokens = 1;
+    r1.default_stop = false;
+    r1.cache_breakpoints = {260};
+    RunTurn(session, 1, r1);
+    // Expected cuts at 128, 256, 384, 512, 640 -> spans {128, 128, 128, 128, 128, 60}.
+    assert(model.span_lengths == (std::vector<int>{128, 128, 128, 128, 128, 60}));
+
+    // Turn 2: dynamic system suffix changes at token 260 -> hits snapped mid-system breakpoint at 256.
+    OpenRequest r2 = r1;
+    r2.cache_breakpoints.clear();
+    r2.ids[260] = 99999;
+    int cached = 0;
+    RunTurn(session, 2, r2, &cached);
+    assert(cached == 256);
+
+    // Turn 3: shares 384 tokens -> hits periodic checkpoint at 384.
+    OpenRequest r3 = r1;
+    r3.cache_breakpoints.clear();
+    r3.ids[384] = 88888;
+    RunTurn(session, 3, r3, &cached);
+    assert(cached == 384);
+
+    // Turn 4: shares 512 tokens -> hits periodic checkpoint at 512.
+    OpenRequest r4 = r1;
+    r4.cache_breakpoints.clear();
+    r4.ids[512] = 77777;
+    RunTurn(session, 4, r4, &cached);
+    assert(cached == 512);
+
+    // Turn 5: bypass runs unsplit and saves zero checkpoints.
+    model.span_lengths.clear();
+    const size_t gdp_before = session.GdpCheckpointCountForTest();
+    OpenRequest byp = r1;
+    for (int& t : byp.ids) t += 50000;
+    byp.cache_control = "bypass";
+    RunTurn(session, 5, byp, &cached);
+    assert(cached == 0);
+    assert(model.span_lengths.size() == 1 && model.span_lengths[0] == 700);
+    assert(session.GdpCheckpointCountForTest() == gdp_before);
+
+    // Resident gdp_lru_ promotion: shared prefix survives a burst of mid-prefill checkpoints.
+    {
+      HotPathPagedMock lru_model;
+      NemoPagedOptions lru_opts;
+      lru_opts.kv_pool_pages = 128;
+      // 128 MiB holds 4 x ~30.19 MiB GDP checkpoints.
+      NemoSession lru_sess(lru_model, 4096, true, 128, true, 2, {}, lru_opts);
+      auto make_req = [](int base, size_t len) {
+        OpenRequest r;
+        r.ids.resize(len);
+        for (size_t i = 0; i < len; ++i) r.ids[i] = base + int(i);
+        r.max_tokens = 1;
+        r.default_stop = false;
+        return r;
+      };
+      const auto shared_a = make_req(1000, 128);
+      RunTurn(lru_sess, 1, shared_a);           // [A]
+      RunTurn(lru_sess, 2, make_req(2000, 64)); // [A, B]
+      RunTurn(lru_sess, 3, make_req(3000, 64)); // [A, B, C]
+      RunTurn(lru_sess, 4, make_req(4000, 64)); // [A, B, C, D]
+      // Hit A -> must promote A to MRU [B, C, D, A].
+      auto hit_a = shared_a;
+      hit_a.ids.push_back(99991);
+      auto ev1 = lru_sess.Open(5, hit_a);
+      assert(ev1.front().cached_tokens == 128);
+      lru_sess.Close(5);
+      // Burst 2 new checkpoints E, F -> evicts B, C; A must survive.
+      RunTurn(lru_sess, 6, make_req(5000, 64));
+      RunTurn(lru_sess, 7, make_req(6000, 64));
+      auto hit_a2 = shared_a;
+      hit_a2.ids.push_back(99992);
+      auto ev2 = lru_sess.Open(8, hit_a2);
+      assert(ev2.front().cached_tokens == 128);
+      lru_sess.Close(8);
+    }
+
+    // CRUCIBLE_EXACT=1: positive interval fails closed; cache_breakpoints runs unsplit with zero mid-prefill captures.
+    setenv("CRUCIBLE_EXACT", "1", 1);
+    {
+      bool threw = false;
+      try {
+        SpanSpyMock bad_m;
+        NemoPagedOptions bad_opts;
+        bad_opts.kv_pool_pages = 32;
+        bad_opts.prefill_checkpoint_interval = 128;
+        NemoSession bad_s(bad_m, 4096, true, 256, true, 2, {}, bad_opts);
+      } catch (const std::exception&) {
+        threw = true;
+      }
+      assert(threw);
+
+      SpanSpyMock exact_m;
+      NemoPagedOptions exact_opts;
+      exact_opts.kv_pool_pages = 64;
+      exact_opts.prefill_checkpoint_interval = 0;
+      NemoSession exact_s(exact_m, 4096, true, 256, true, 2, {}, exact_opts);
+      OpenRequest er;
+      er.ids.resize(700);
+      std::iota(er.ids.begin(), er.ids.end(), 100);
+      er.max_tokens = 1;
+      er.default_stop = false;
+      er.cache_breakpoints = {260, 520};
+      RunTurn(exact_s, 1, er);
+      assert(exact_m.span_lengths.size() == 1 && exact_m.span_lengths[0] == 700);
+      // Mid-prefill checkpoints at 256 and 512 were NOT saved.
+      OpenRequest er2 = er;
+      er2.cache_breakpoints.clear();
+      er2.ids[260] = 54321;
+      int exact_cached = 0;
+      RunTurn(exact_s, 2, er2, &exact_cached);
+      assert(exact_cached == 0);
+    }
+    unsetenv("CRUCIBLE_EXACT");
+    std::puts("NemoChonk prefill checkpoints, LRU promotion, and exact-mode tests passed");
+  }
 }

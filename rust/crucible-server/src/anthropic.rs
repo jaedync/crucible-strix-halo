@@ -5,6 +5,7 @@
 //! that /v1/chat/completions prefills for the same conversation with the same server flags.
 use crate::dict;
 use crate::error::ApiError;
+use crate::request::CacheBreakpoint;
 use crucible_chat::pyjson::{self, DumpOptions};
 use crucible_chat::{Dict, Value};
 
@@ -407,6 +408,183 @@ pub fn unknown_fields(body: &Dict, known: impl Fn(&str) -> bool) -> Vec<&String>
     let mut unknown: Vec<&String> = body.keys().filter(|k| !known(k)).collect();
     unknown.sort_by(|a, b| crucible_chat::surrogates::py_cmp(a, b)); // Python's str order (a lone surrogate)
     unknown
+}
+
+/// True when an Anthropic tool or content block carries `cache_control: {"type": "ephemeral", ...}`.
+/// Empty objects (`{}`) or other types are clean no-ops.
+fn is_ephemeral_cache_control(obj: &Value) -> bool {
+    matches!(
+        obj.get("cache_control"),
+        Some(Value::Dict(d)) if matches!(d.get("type"), Some(Value::Str(t)) if t == "ephemeral")
+    )
+}
+
+fn push_text_list_breakpoints(
+    parts: &[Value],
+    msg_idx: usize,
+    out: &mut Vec<CacheBreakpoint>,
+) {
+    let mut byte_end = 0usize;
+    for (part_idx, block) in parts.iter().enumerate() {
+        if let Some(Value::Str(s)) = block.get("text") {
+            byte_end += s.len();
+        }
+        if is_ephemeral_cache_control(block) {
+            if part_idx + 1 == parts.len() {
+                out.push(CacheBreakpoint::Message(msg_idx));
+            } else {
+                out.push(CacheBreakpoint::MessagePart {
+                    msg_idx,
+                    part_idx,
+                    text_byte_end: Some(byte_end),
+                });
+            }
+        }
+    }
+}
+
+/// Extract structural `CacheBreakpoint` descriptors from a validated Anthropic `/v1/messages` body.
+/// Mirrors `chat_messages` / `user_messages` / `assistant_message` / `chat_tools` index layout exactly
+/// (including `system` prepend at message index 0 and `user_messages()` expanding `tool_result` blocks
+/// ahead of trailing user `text`/`image` blocks) without mutating or injecting keys into the chat dict.
+pub fn extract_cache_breakpoints(body: &Value) -> Vec<CacheBreakpoint> {
+    let Some(body) = body.as_dict() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    if let Some(Value::List(tools)) = body.get("tools").filter(|v| !v.is_null()) {
+        for (tool_idx, tool) in tools.iter().enumerate() {
+            if is_ephemeral_cache_control(tool) {
+                out.push(CacheBreakpoint::Tool(tool_idx));
+            }
+        }
+    }
+    let mut msg_idx = 0usize;
+    if let Some(system) = body.get("system") {
+        if let Value::List(parts) = system {
+            push_text_list_breakpoints(parts, msg_idx, &mut out);
+        }
+        msg_idx += 1;
+    }
+    let Some(Value::List(list)) = body.get("messages") else {
+        return out;
+    };
+    for message in list {
+        let Some(m) = message.as_dict() else {
+            continue;
+        };
+        let role = m.get("role").and_then(Value::as_str);
+        let Some(content) = m.get("content") else {
+            continue;
+        };
+        match role {
+            Some("system") => {
+                if let Value::List(parts) = content {
+                    push_text_list_breakpoints(parts, msg_idx, &mut out);
+                }
+                msg_idx += 1;
+            }
+            Some("user") => {
+                let raw_blocks: Vec<Value> = match content {
+                    Value::Str(s) => vec![text_part(s.as_str())],
+                    Value::List(l) => l.clone(),
+                    _ => continue,
+                };
+                // Pass 1: tool_result blocks become individual tool messages first, in order.
+                for block in &raw_blocks {
+                    if !kind_is(block, "tool_result") {
+                        continue;
+                    }
+                    let is_error = given(block, "is_error").is_some_and(Value::truthy);
+                    if let Some(Value::List(inner)) = given(block, "content") {
+                        let has_img = inner.iter().any(|item| kind_is(item, "image"));
+                        let mut byte_end = if is_error { "Error: ".len() } else { 0 };
+                        let part_offset = usize::from(is_error);
+                        for (j, item) in inner.iter().enumerate() {
+                            if !has_img {
+                                if let Some(Value::Str(s)) = item.get("text") {
+                                    byte_end += s.len();
+                                }
+                            }
+                            if is_ephemeral_cache_control(item) {
+                                if j + 1 == inner.len() {
+                                    out.push(CacheBreakpoint::Message(msg_idx));
+                                } else {
+                                    out.push(CacheBreakpoint::MessagePart {
+                                        msg_idx,
+                                        part_idx: j + part_offset,
+                                        text_byte_end: (!has_img).then_some(byte_end),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    if is_ephemeral_cache_control(block) {
+                        out.push(CacheBreakpoint::Message(msg_idx));
+                    }
+                    msg_idx += 1;
+                }
+                // Pass 2: remaining text/image blocks form a single trailing user message.
+                let user_blocks: Vec<&Value> = raw_blocks.iter().filter(|b| !kind_is(b, "tool_result")).collect();
+                if !user_blocks.is_empty() {
+                    let has_img = user_blocks.iter().any(|b| kind_is(b, "image"));
+                    let mut byte_end = 0usize;
+                    for (part_idx, block) in user_blocks.iter().enumerate() {
+                        if !has_img {
+                            if let Some(Value::Str(s)) = block.get("text") {
+                                byte_end += s.len();
+                            }
+                        }
+                        if is_ephemeral_cache_control(block) {
+                            if part_idx + 1 == user_blocks.len() {
+                                out.push(CacheBreakpoint::Message(msg_idx));
+                            } else {
+                                out.push(CacheBreakpoint::MessagePart {
+                                    msg_idx,
+                                    part_idx,
+                                    text_byte_end: (!has_img).then_some(byte_end),
+                                });
+                            }
+                        }
+                    }
+                    msg_idx += 1;
+                }
+            }
+            Some("assistant") => {
+                if let Value::List(parts) = content {
+                    let total_text = parts.iter().filter(|b| kind_is(b, "text")).count();
+                    let has_tool_use = parts.iter().any(|b| kind_is(b, "tool_use"));
+                    let mut seen_text = 0usize;
+                    let mut byte_end = 0usize;
+                    for (j, block) in parts.iter().enumerate() {
+                        let is_last = j + 1 == parts.len();
+                        if kind_is(block, "text") {
+                            if let Some(Value::Str(s)) = block.get("text") {
+                                byte_end += s.len();
+                            }
+                            seen_text += 1;
+                            if is_ephemeral_cache_control(block) {
+                                if is_last || (!has_tool_use && seen_text == total_text) {
+                                    out.push(CacheBreakpoint::Message(msg_idx));
+                                } else {
+                                    out.push(CacheBreakpoint::MessagePart {
+                                        msg_idx,
+                                        part_idx: seen_text - 1,
+                                        text_byte_end: Some(byte_end),
+                                    });
+                                }
+                            }
+                        } else if is_ephemeral_cache_control(block) && (is_last || kind_is(block, "tool_use")) {
+                            out.push(CacheBreakpoint::Message(msg_idx));
+                        }
+                    }
+                }
+                msg_idx += 1;
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 /// chat_body(body): the server's chat request body for one Anthropic Messages body. validate_request checks the
@@ -846,5 +1024,64 @@ mod tests {
         let msg_req = validate_request(&msg_body, "chat", &opts).unwrap();
         assert_eq!(count_req.enable_thinking, msg_req.enable_thinking);
         assert!(!count_req.enable_thinking);
+    }
+
+    #[test]
+    fn extract_cache_breakpoints_aligns_system_tools_and_expanded_tool_results() {
+        let raw = j(r#"{
+            "model": "m",
+            "system": [
+                {"type": "text", "text": "Static prefix. ", "cache_control": {"type": "ephemeral"}},
+                {"type": "text", "text": "Dynamic date: 2026-12-23", "cache_control": {}}
+            ],
+            "tools": [
+                {"name": "read", "description": "Read", "input_schema": {"type": "object"}},
+                {"name": "write", "description": "Write", "input_schema": {"type": "object"}, "cache_control": {"type": "ephemeral", "ttl": "5m"}}
+            ],
+            "messages": [
+                {"role": "user", "content": "start"},
+                {"role": "assistant", "content": [
+                    {"type": "thinking", "thinking": "plan"},
+                    {"type": "text", "text": "calling", "cache_control": {"type": "ephemeral"}},
+                    {"type": "tool_use", "id": "t1", "name": "read", "input": {}},
+                    {"type": "tool_use", "id": "t2", "name": "write", "input": {}, "cache_control": {"type": "ephemeral"}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "t1", "is_error": true, "content": [
+                        {"type": "text", "text": "fail ", "cache_control": {"type": "ephemeral"}},
+                        {"type": "text", "text": "details"}
+                    ]},
+                    {"type": "tool_result", "tool_use_id": "t2", "content": "ok", "cache_control": {"type": "ephemeral"}},
+                    {"type": "text", "text": "Part A. ", "cache_control": {"type": "ephemeral"}},
+                    {"type": "text", "text": "Part B."}
+                ]}
+            ]
+        }"#);
+        let converted = chat_body(&raw).expect("valid body");
+        let msgs = converted.get("messages").and_then(Value::as_list).unwrap();
+        // 0: system, 1: user("start"), 2: assistant, 3: tool(t1), 4: tool(t2), 5: user("Part A. Part B.")
+        assert_eq!(msgs.len(), 6);
+        assert_eq!(msgs[0].get("role").and_then(Value::as_str), Some("system"));
+        assert_eq!(msgs[3].get("role").and_then(Value::as_str), Some("tool"));
+        assert_eq!(msgs[4].get("role").and_then(Value::as_str), Some("tool"));
+        assert_eq!(msgs[5].get("role").and_then(Value::as_str), Some("user"));
+
+        let bps = extract_cache_breakpoints(&raw);
+        assert_eq!(
+            bps,
+            vec![
+                CacheBreakpoint::Tool(1),
+                CacheBreakpoint::MessagePart { msg_idx: 0, part_idx: 0, text_byte_end: Some("Static prefix. ".len()) },
+                CacheBreakpoint::MessagePart { msg_idx: 2, part_idx: 0, text_byte_end: Some("calling".len()) },
+                CacheBreakpoint::Message(2),
+                CacheBreakpoint::MessagePart {
+                    msg_idx: 3,
+                    part_idx: 1, // shifted by prepended "Error: "
+                    text_byte_end: Some("Error: fail ".len()),
+                },
+                CacheBreakpoint::Message(4),
+                CacheBreakpoint::MessagePart { msg_idx: 5, part_idx: 0, text_byte_end: Some("Part A. ".len()) },
+            ]
+        );
     }
 }

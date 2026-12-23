@@ -19,6 +19,7 @@
 #include "../serve/glm5next_reserved_frontiers.h"
 #include "../runtime/batch_admission.h"
 #include "../runtime/draft_policy.h"
+#include "../runtime/prefill_checkpoints.h"
 #include "../runtime/sampling_topk_gpu.h"
 #include "../serve/batch_conversation_cache.h"
 #include "glm5next_backend.h"
@@ -585,7 +586,13 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
         conc_rollbacks_(MakeConcRollbacks(dw.cfg, slots, mtp_enabled && !dw.mtp_layers.empty())),
         info_{slots, context, prefill_rows},
         mtp_enabled_(mtp_enabled && !dw.mtp_layers.empty()),
+        prefill_checkpoint_interval_(settings.prefill_checkpoint_interval),
         logit_view_(logit_view) {
+    try {
+      crucible::CheckPrefillCheckpointInterval(prefill_checkpoint_interval_, crucible::NumericsExact());
+    } catch (const std::invalid_argument& e) {
+      throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, std::string("glm5next gpu session: ") + e.what());
+    }
     const std::vector<int> slot_ctxs =
         settings.slot_contexts.empty() ? std::vector<int>(static_cast<size_t>(slots), context) : settings.slot_contexts;
     const auto geom = crucible::glm5next::ComputeGlm5NextPagedKvGeometry(dw.cfg);
@@ -644,7 +651,13 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
     kopts.state_disk_max_temp_c = settings.state_disk_max_temp_c;
     kopts.state_disk_write_delay_ms = settings.state_disk_write_delay_ms;
     kopts.spill_identity = std::move(spill_identity);
+    const uint64_t checkpoint_budget_bytes = kopts.cache_budget_bytes;
     kv_mgr_ = std::make_unique<glm5next::Glm5NextPagedKvManager>(dw.cfg, *storage_, std::move(kopts));
+    if (prefill_checkpoint_interval_ > 0) {
+      const std::string budget_warn = crucible::FormatPrefillCheckpointBudgetWarning(
+          "glm-5.3-flash", context, prefill_checkpoint_interval_, geom.kda_checkpoint_bytes, checkpoint_budget_bytes);
+      if (!budget_warn.empty()) std::fprintf(stderr, "%s\n", budget_warn.c_str());
+    }
 
     std::fprintf(stderr,
                  "glm5next unified kv pool: pps=%u segs=%u..%u seg_mib=%.2f fixed_slots_mib=%.2f spill=%s\n",
@@ -956,8 +969,9 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
     int greedy_tok = -1;
     bool mutated = false;
     try {
+      const bool exact_mode = crucible::NumericsExact();
       std::vector<CacheFrontier> frontiers;
-      if (r.can_cache && r.req.ids.size() > 1) {
+      if (r.can_cache && !exact_mode && r.req.ids.size() > 1) {
         const size_t limit = r.req.ids.size() - 1;
         const size_t boundary = r.req.cache_prefix_tokens ? std::min(size_t(r.req.cache_prefix_tokens), limit) : limit;
         frontiers = glm5next::Glm5NextCacheFrontiers(r.req.ids.size(), boundary, chunk,
@@ -970,7 +984,8 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
         size_t n = pass.rows;
         const size_t next_capture = r.can_cache
             ? kv_mgr_->NextPrefillCapture(off, r.req.ids.size(), size_t(r.req.cache_prefix_tokens),
-                                          size_t(r.req.shared_prefix_tokens))
+                                          size_t(r.req.shared_prefix_tokens), r.req.cache_breakpoints,
+                                          prefill_checkpoint_interval_, r.image_spans, exact_mode, r.req.cache_control)
             : r.req.ids.size();
         const bool split_for_frontier = next_capture < off + n;
         if (split_for_frontier) n = next_capture - off;
@@ -1022,7 +1037,7 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
           const bool refresh = (r.req.cache_control == "refresh");
           const bool at_frontier = off + n == next_capture || std::any_of(
               frontiers.begin(), frontiers.end(), [&](const auto& f) { return f.position == off + n; });
-          if (at_frontier) {
+          if (at_frontier && (is_last || !exact_mode)) {
             const double c0 = glm5next::SteadyNowSeconds();
             kv_mgr_->CaptureCheckpoint(r.slot_idx, r.pool_seq_id, r.eff_tenant, r.CacheKey().first(off + n), r.images,
                                        refresh);
@@ -2338,6 +2353,7 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
   std::vector<std::unique_ptr<crucible::glm5next::Glm5NextKdaRollbackBuffer>> conc_rollbacks_;
   SessionInfo info_;
   bool mtp_enabled_ = false;
+  int prefill_checkpoint_interval_ = 0;
   Glm5NextGpuLogitView* logit_view_ = nullptr;
   std::unique_ptr<Glm5NextGpuPagedStorage> storage_;
   std::unique_ptr<glm5next::Glm5NextPagedKvManager> kv_mgr_;

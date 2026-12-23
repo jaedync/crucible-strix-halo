@@ -30,12 +30,14 @@
 #include <vector>
 
 #include "../exl3/safetensors.h"
+#include "../layers/numerics.h"
 #include "../model/glm5next/arena_plan.h"
 #include "../model/glm5next/config.h"
 #include "../model/glm5next/geometry.h"
 #include "../model/glm5next/prefix_snapshot.h"
 #include "../model/glm5next/vision_cache.h"
 #include "../runtime/kv_pool_release.h"
+#include "../runtime/prefill_checkpoints.h"
 #include "../runtime/ablate_request.h"
 #include "../runtime/batch_admission.h"
 #include "../runtime/fatal.h"
@@ -211,6 +213,11 @@ inline void ValidateOpenRequest(const OpenRequest& req, const crucible::glm5next
   }
   if (req.penalty_prompt > int64_t(req.ids.size())) {
     throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "glm5next session: penalty_prompt exceeds prompt length");
+  }
+  try {
+    ValidateCacheBreakpoints(req.cache_breakpoints, req.ids.size());
+  } catch (const std::exception& e) {
+    throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, std::string("glm5next session: ") + e.what());
   }
 }
 
@@ -1205,6 +1212,8 @@ inline OpenRequest ParseGlm5NextServeRequest(std::string_view json_obj, int voca
       if (v < 0) throw std::runtime_error(key + " must be nonnegative");
       if (key == "cache_prefix_tokens") req.cache_prefix_tokens = v;
       else req.shared_prefix_tokens = v;
+    } else if (key == "cache_breakpoints") {
+      req.cache_breakpoints = ParseCacheBreakpoints(s);
     } else if (key == "draft_q") {
       (void)s.Real();
     } else if (key == "draft_head" || key == "rope") {
@@ -1256,6 +1265,7 @@ inline OpenRequest ParseGlm5NextServeRequest(std::string_view json_obj, int voca
   if (req.penalty_prompt > int64_t(req.ids.size())) {
     throw std::runtime_error("penalty_prompt must be -1 or a prompt length");
   }
+  ValidateCacheBreakpoints(req.cache_breakpoints, req.ids.size());
   if (req.ablate) req.tenant = crucible::AblatedTenant(req.tenant);
   return req;
 }
@@ -1487,6 +1497,10 @@ class Glm5NextHostServe final : public ServeBackend {
         sc.kv_cold_max_idle_seconds = ParseKvColdMaxIdleSeconds(need_val(a.c_str()));
       } else if (a == "--kv-min-segments") {
         sc.kv_min_segments = uint32_t(ParseStrictIntArg(need_val(a.c_str()), 0, 256, a.c_str()));
+      } else if (a == "--prefill-checkpoint-interval") {
+        sc.prefill_checkpoint_interval =
+            ParseStrictIntArg(need_val("--prefill-checkpoint-interval"), 0, kMaxPrefillCheckpointInterval,
+                              "--prefill-checkpoint-interval");
       } else if (a == "--state-disk-gib") {
         sc.state_disk_gib = ParseStrictIntArg(need_val("--state-disk-gib"), 1, 65536, "--state-disk-gib");
       } else if (a == "--state-disk-write-gib-per-day") {
@@ -1517,6 +1531,11 @@ class Glm5NextHostServe final : public ServeBackend {
     }
 
     CheckKvColdMaxIdle(sc.kv_idle_shrink_seconds, sc.kv_cold_max_idle_seconds);
+    try {
+      CheckPrefillCheckpointInterval(sc.prefill_checkpoint_interval, NumericsExact());
+    } catch (const std::invalid_argument& e) {
+      throw ServeEnded(CRUCIBLE_E_INVALID_ARGUMENT, 2, std::string("glm5next serve: ") + e.what());
+    }
     if (short_streams >= streams_ && short_streams > 0) {
       throw ServeEnded(CRUCIBLE_E_INVALID_ARGUMENT, 2, "glm5next serve: --short-streams must be < --streams");
     }
@@ -1569,7 +1588,7 @@ class Glm5NextHostServe final : public ServeBackend {
         R"(,"output_sampling":1,"tool_sampling":1,"think_moe_top_k_max":)" +
         std::to_string(crucible::glm5next::Glm5NextMaxThinkingTopK(cfg_.geom)) +
         (info_.ablate_request ? R"(,"ablate_request":1)" : "") +
-        (ready_kv_pool ? R"(,"kv_pool":true,"kv_pool_release":true)" : "") +
+        (ready_kv_pool ? R"(,"kv_pool":true,"kv_pool_release":true,"cache_breakpoints":true)" : "") +
         R"(,"ping":true,"cache_tail":false,"prefill_interleave":false,"line_bytes":)" + std::to_string(kGlm5NextServeLineBytes) +
         R"(,"model":{"arch":"glm5_next","vocab":)" + std::to_string(info_.vocab) + R"(,"eos":)" +
         std::to_string(info_.eos) + R"(,"layers":)" + std::to_string(info_.layers) + R"(,"hidden":)" +

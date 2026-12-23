@@ -2819,6 +2819,77 @@ static void TestSpillIdentityFollowsTokenizer() {
   fs::remove_all(dir);
 }
 
+static void TestPrefillCheckpointsBreakpointsPeriodicAndOrphanRelease() {
+  // 1. Dsv41ChunkCapturePoints merges cache_breakpoints + periodic_interval on 64-token grid,
+  //    clamps out of image spans, and suppresses mid-prefill cuts under exact_mode / bypass.
+  const std::vector<int> bps{150, 390};
+  const auto pts = Dsv41ChunkCapturePoints(0, 500, 500, 0, 0, bps, 256, {}, false, "auto");
+  CHECK(pts.size() == 4u && pts[0].pos == 128u && pts[1].pos == 256u && pts[2].pos == 384u && pts[3].pos == 500u);
+
+  const std::vector<ImageSpanDesc> imgs{{250, 270, 64, 64, {}}};
+  const std::vector<int> img_bp{260};
+  const auto img_pts = Dsv41ChunkCapturePoints(0, 320, 320, 0, 0, img_bp, 0, imgs, false, "auto");
+  CHECK(img_pts.size() == 2u && img_pts[0].pos == 192u && img_pts[1].pos == 320u);
+
+  const auto exact_pts = Dsv41ChunkCapturePoints(0, 500, 500, 0, 0, bps, 128, {}, true, "auto");
+  CHECK(exact_pts.size() == 1u && exact_pts[0].pos == 500u);
+
+  const auto bypass_pts = Dsv41ChunkCapturePoints(0, 500, 500, 256, 256, bps, 128, {}, false, "bypass");
+  CHECK(bypass_pts.empty());
+
+  // 2. Orphaned off-grid checkpoint pruning on ReleaseSequence(..., keep_in_cache=false) with 0 cold_evictions.
+  const auto tiny = MakeTinyConfig();
+  FakePagedStorage storage(tiny, false, 8, 1, 1, 2);
+  Dsv41PagedKvManager mgr(tiny, storage, Opts(8, 1, 1, 2));
+  const auto ids = Seq(100, 17);
+  auto r = mgr.OpenSequence(0, 1, 1, kLocalTenant, "", ids, kNoImages, false, "auto", false);
+  CHECK(r.admitted);
+  mgr.MarkWrittenTokens(1, ids.size());
+  mgr.CanonicalizeCompletedBlocks(0, 1, 1);
+  CHECK(mgr.CaptureCheckpoint(0, 1, r.effective_tenant, ids, kNoImages, Coherent(ids.size()), false));
+  CHECK(mgr.OffGridCheckpointCountForTest() == 1u);
+  const uint64_t evictions_before = mgr.Pool().Stats().cold_evictions;
+  mgr.ReleaseSequence(0, 1, /*keep_in_cache=*/false);
+  CHECK(mgr.Pool().Stats().cold_evictions == evictions_before);
+  CHECK(mgr.OffGridCheckpointCountForTest() == 0u);
+  CHECK(mgr.HostCheckpointBytesForTest() == 0u);
+
+  // 3. DeepseekV41HostServe CLI + wire validation for --prefill-checkpoint-interval and cache_breakpoints.
+  const fs::path cfg_dir = WriteTinyServeConfig("ckpt");
+  for (const char* bad : {"-64", "65", "1048577"}) {
+    ServeConfig sc{cfg_dir.string(), {"--ctx", "128", "--streams", "1", "--prefill-checkpoint-interval", bad}};
+    bool rejected = false;
+    try { DeepseekV41HostServe srv(sc, [](std::string_view) {}); }
+    catch (const ServeEnded& e) { rejected = (e.Status() == CRUCIBLE_E_INVALID_ARGUMENT && e.ExitStatus() == 2); }
+    CHECK(rejected);
+  }
+  setenv("CRUCIBLE_EXACT", "1", 1);
+  {
+    ServeConfig sc{cfg_dir.string(), {"--ctx", "128", "--streams", "1", "--prefill-checkpoint-interval", "64"}};
+    bool rejected = false;
+    try { DeepseekV41HostServe srv(sc, [](std::string_view) {}); }
+    catch (const ServeEnded& e) { rejected = (e.Status() == CRUCIBLE_E_INVALID_ARGUMENT && e.ExitStatus() == 2); }
+    CHECK(rejected);
+  }
+  unsetenv("CRUCIBLE_EXACT");
+  {
+    std::vector<std::string> lines;
+    ServeConfig sc{cfg_dir.string(), {"--ctx", "128", "--streams", "1", "--prefill-checkpoint-interval", "64"}};
+    DeepseekV41HostServe srv(sc, [&](std::string_view l) { lines.emplace_back(l); });
+    lines.clear();
+    srv.Command(R"({"op":"open","request_id":1,"request":{"ids":[1,2,3],"max_tokens":1,"cache_breakpoints":[0,2,3]}})");
+    CHECK(!lines.empty() && lines[0].find(R"("event":"opened")") != std::string::npos);
+    srv.Command(R"({"op":"close","request_id":1})");
+    lines.clear();
+    srv.Command(R"({"op":"open","request_id":2,"request":{"ids":[1,2],"max_tokens":1,"cache_breakpoints":[3]}})");
+    CHECK(!lines.empty() && lines[0].find(R"("event":"error")") != std::string::npos &&
+          lines[0].find(R"("recoverable":true)") != std::string::npos);
+    (void)srv.Command(R"({"op":"shutdown"})");
+    CHECK(srv.Finish() == 0);
+  }
+  fs::remove_all(cfg_dir);
+}
+
 int main() {
   TestRefusedDiskCheckpointKeepsResident();
   TestDiskPlanSkipsCheckpointWithoutMtpWindow();
@@ -2870,6 +2941,7 @@ int main() {
   TestPrivateRefreshReplacesKeyedCheckpoint();
   TestPrivateCheckpointKeyUpgrade();
   TestPeriodicDecodeCheckpointPolicyAndManager();
+  TestPrefillCheckpointsBreakpointsPeriodicAndOrphanRelease();
   if (g_failures) {
     std::fprintf(stderr, "deepseekv41_unified_kv_test: %d failures\n", g_failures);
     return 1;

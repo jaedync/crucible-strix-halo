@@ -28,6 +28,7 @@
 
 #include "../exl3/safetensors.h"
 #include "../layers/numerics.h"
+#include "../runtime/prefill_checkpoints.h"
 #include "../model/deepseekv41/arena_plan.h"
 #include "../model/deepseekv41/config.h"
 #include "../model/deepseekv41/cpu_ref.h"
@@ -702,9 +703,13 @@ struct Dsv41CapturePoint {
   bool speculative = false;
 };
 
-inline std::vector<Dsv41CapturePoint> Dsv41ChunkCapturePoints(size_t off, size_t end, size_t prompt_len,
-                                                              int shared_prefix, int cache_prefix) {
+inline std::vector<Dsv41CapturePoint> Dsv41ChunkCapturePoints(
+    size_t off, size_t end, size_t prompt_len, int shared_prefix, int cache_prefix,
+    std::span<const int> cache_breakpoints = {}, int periodic_interval = 0,
+    std::span<const ImageSpanDesc> images = {}, bool exact_mode = false,
+    std::string_view cache_control = "auto") {
   std::vector<Dsv41CapturePoint> pts;
+  if (cache_control == "bypass") return pts;
   const size_t shared_cut =
       (shared_prefix > 0 && static_cast<size_t>(shared_prefix) < prompt_len) ? static_cast<size_t>(shared_prefix) : 0u;
   const size_t prefix_cut =
@@ -714,6 +719,24 @@ inline std::vector<Dsv41CapturePoint> Dsv41ChunkCapturePoints(size_t off, size_t
   }
   if (prefix_cut > off && prefix_cut <= end && prefix_cut != shared_cut) {
     pts.push_back({prefix_cut, crucible::CacheRetention::Session, false});
+  }
+  if (!exact_mode && (!cache_breakpoints.empty() || periodic_interval > 0)) {
+    PrefillCheckpointPlan plan;
+    plan.range_start = off;
+    plan.range_end = end;
+    plan.prompt_len = prompt_len;
+    plan.shared_prefix_tokens = 0;
+    plan.cache_breakpoints = cache_breakpoints;
+    plan.periodic_interval = periodic_interval;
+    plan.images = images;
+    plan.min_tail_rows = 0;
+    plan.exact_mode = exact_mode;
+    plan.cache_control = cache_control;
+    plan.allow_range_end = true;
+    for (const size_t cut : CollectPrefillCheckpoints(plan)) {
+      const bool exists = std::any_of(pts.begin(), pts.end(), [&](const Dsv41CapturePoint& p) { return p.pos == cut; });
+      if (!exists) pts.push_back({cut, crucible::CacheRetention::Session, false});
+    }
   }
   std::sort(pts.begin(), pts.end(), [](const Dsv41CapturePoint& a, const Dsv41CapturePoint& b) { return a.pos < b.pos; });
   if (end == prompt_len && prompt_len > off) {
@@ -1175,7 +1198,8 @@ class DeepseekV41HostSession final : public DeepseekV41Session {
     std::vector<Dsv41CapturePoint> points;
     if (can_cache) {
       points = Dsv41ChunkCapturePoints(sl.prefill_cursor, chunk_end, total, sl.req.shared_prefix_tokens,
-                                       sl.req.cache_prefix_tokens);
+                                       sl.req.cache_prefix_tokens, sl.req.cache_breakpoints, 0, {},
+                                       sl.exact_mode, sl.req.cache_control);
     }
 
     size_t sub_off = sl.prefill_cursor;
@@ -2059,6 +2083,11 @@ class DeepseekV41HostServe final : public ServeBackend {
                                         int(crucible::deepseekv41::kDsv41KvMaxSegments), a.c_str());
         (a == "--kv-min-segments" ? sc.kv_min_segments : sc.kv_max_segments) = uint32_t(v);
       }
+      else if (a == "--prefill-checkpoint-interval") {
+        sc.prefill_checkpoint_interval =
+            ParseStrictIntArg(need("--prefill-checkpoint-interval"), 0, kMaxPrefillCheckpointInterval,
+                              "--prefill-checkpoint-interval");
+      }
       else if (a == "--mtp-window") mtp_window = ParseStrictIntArg(need("--mtp-window"), 0, 262144, "--mtp-window");
       else if (a == "--conversation-cache-mib") sc.cache_mib = ParseStrictIntArg(need("--conversation-cache-mib"), 0, 131072, "--conversation-cache-mib");
       else if (a == "--host-reserve-mib") sc.host_reserve_mib = ParseStrictIntArg(need("--host-reserve-mib"), 1024, 131072, "--host-reserve-mib");
@@ -2099,6 +2128,11 @@ class DeepseekV41HostServe final : public ServeBackend {
                        "need --dsv41-expert-cache > 0");
     }
     CheckKvColdMaxIdle(sc.kv_idle_shrink_seconds, sc.kv_cold_max_idle_seconds);
+    try {
+      CheckPrefillCheckpointInterval(sc.prefill_checkpoint_interval, NumericsExact());
+    } catch (const std::invalid_argument& e) {
+      throw ServeEnded(CRUCIBLE_E_INVALID_ARGUMENT, 2, std::string("deepseekv41 serve: ") + e.what());
+    }
     if (sc.kv_pool_pages > 0 && sc.kv_pages_per_segment > 0) {
       throw ServeEnded(CRUCIBLE_E_INVALID_ARGUMENT, 2,
                        "deepseekv41 serve: cannot specify both --kv-pool-pages and --kv-pages-per-segment");
@@ -2164,7 +2198,7 @@ class DeepseekV41HostServe final : public ServeBackend {
          R"(,"slot_contexts":)" + slot_ctxs + R"(,"slot_bytes":)" + std::to_string(slot_bytes) +
          R"(,"output_sampling":1,"tool_sampling":1,"tool_sampling_multi":1,"constraint":1,"think_moe_top_k_max":)" +
          std::to_string(cfg_.geom.MaxRouteK()) + R"(,"has_vision":)" + (ready_vision ? "true" : "false") +
-         (ready_kv_pool ? R"(,"kv_pool":true,"kv_pool_release":true)" : "") +
+         (ready_kv_pool ? R"(,"kv_pool":true,"kv_pool_release":true,"cache_breakpoints":true)" : "") +
          R"(,"ping":true,"engram_token_map":true,"cache_tail":false,"prefill_interleave":false,"line_bytes":)" +
          std::to_string(kDsv41ServeLineBytes) + R"(,"model":{"arch":"deepseek_v41","vocab":)" +
          std::to_string(ei.vocab) + R"(,"eos":)" + std::to_string(ei.eos) + R"(,"layers":)" +
@@ -2296,6 +2330,12 @@ class DeepseekV41HostServe final : public ServeBackend {
               if (v < 0) throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "deepseekv41 serve: negative " + rk);
               if (rk == "cache_prefix_tokens") open_req.cache_prefix_tokens = v;
               else open_req.shared_prefix_tokens = v;
+            } else if (rk == "cache_breakpoints") {
+              try {
+                open_req.cache_breakpoints = ParseCacheBreakpoints(s);
+              } catch (const std::exception& e) {
+                throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, std::string("deepseekv41 serve: ") + e.what());
+              }
             } else if (rk == "lookup") {
               open_req.lookup = read_i32(s.Int(), "lookup");
             } else if (rk == "lookup_min") {
@@ -2346,6 +2386,11 @@ class DeepseekV41HostServe final : public ServeBackend {
             s.Separator('}');
           }
           s.Expect('}');
+          try {
+            ValidateCacheBreakpoints(open_req.cache_breakpoints, open_req.ids.size());
+          } catch (const std::exception& e) {
+            throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, std::string("deepseekv41 serve: ") + e.what());
+          }
           phases.Apply(open_req.phases, SamplingOptionsFromRequest(open_req), cfg_.geom.vocab_size,
                        cfg_.geom.MaxRouteK(), /*allow_multi_tool=*/true);
         } else {

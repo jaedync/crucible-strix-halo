@@ -9,6 +9,7 @@
 #include "../runtime/kv_page_pool.h"
 #include "../runtime/kv_pool_release.h"
 #include "../runtime/kv_spill_policy.h"
+#include "../runtime/prefill_checkpoints.h"
 #include "../runtime/sha256.h"
 #include "../runtime/tenant.h"
 
@@ -220,14 +221,46 @@ class Glm5NextPagedKvManager {
   void AdvanceTimeForTest(std::chrono::seconds delta) { start_time_ -= delta; }
 
   // A KDA snapshot cannot be reconstructed from the state after a partial page.
-  static size_t NextPrefillCapture(size_t off, size_t length, size_t cache, size_t shared) {
-    if (off >= length) return length;
+  static size_t NextPrefillCapture(size_t off, size_t length, size_t cache, size_t shared,
+                                   std::span<const int> cache_breakpoints = {}, int periodic_interval = 0,
+                                   std::span<const ImageSpanDesc> images = {}, bool exact_mode = false,
+                                   std::string_view cache_control = "auto") {
+    if (off >= length || exact_mode || cache_control == "bypass") return length;
     size_t next = length;
+    auto straddles_image = [&](size_t pos) {
+      for (const auto& img : images) {
+        if (img.offset >= 0 && img.end > img.offset && size_t(img.offset) < pos && pos < size_t(img.end)) {
+          return true;
+        }
+      }
+      return false;
+    };
     for (size_t end : {length, std::min(cache, length - 1), std::min(shared, length - 1)}) {
       if (end < kKvPageTokens || end <= off) continue;
       const size_t grid = end - end % kKvPageTokens;
-      next = std::min(next, grid > off ? grid : end);
+      if (grid > off) {
+        if (grid < length) {
+          const size_t safe = AlignSafeCheckpointPos(grid, off + 1, grid, images);
+          if (safe > off) next = std::min(next, safe);
+        }
+      } else if (!straddles_image(end)) {
+        next = std::min(next, end);
+      }
     }
+    PrefillCheckpointPlan plan;
+    plan.range_start = off;
+    plan.range_end = length;
+    plan.prompt_len = length;
+    plan.shared_prefix_tokens = 0;
+    plan.cache_breakpoints = cache_breakpoints;
+    plan.periodic_interval = periodic_interval;
+    plan.images = images;
+    plan.min_tail_rows = 0;
+    plan.exact_mode = exact_mode;
+    plan.cache_control = cache_control;
+    plan.allow_range_end = false;
+    const auto cuts = CollectPrefillCheckpoints(plan);
+    if (!cuts.empty()) next = std::min(next, cuts.front());
     return next;
   }
 
@@ -358,8 +391,10 @@ class Glm5NextPagedKvManager {
         if (*committed) return;
         try {
           if (self->IsSequenceActive(seq_id)) {
+            self->prune_recheck_ = true;
             self->kv_pool_->ReleaseSequence(seq_id, /*keep_in_cache=*/false);
             self->ReclaimEvictedKdaCheckpoints();
+            self->PruneOrphanedOffGridCheckpoints();
           }
           self->seq_admit_order_.erase(seq_id);
           self->seq_written_tokens_.erase(seq_id);
@@ -756,6 +791,7 @@ class Glm5NextPagedKvManager {
 
   void PauseSequence(int slot_idx, uint64_t seq_id, bool keep_in_cache) {
     if (IsSequenceActive(seq_id)) {
+      if (!keep_in_cache) prune_recheck_ = true;
       kv_pool_->ReleaseSequence(seq_id, keep_in_cache);
       kv_pool_->RecordPreemption();
       ReclaimEvictedKdaCheckpoints();
@@ -763,10 +799,12 @@ class Glm5NextPagedKvManager {
     seq_admit_order_.erase(seq_id);
     seq_written_tokens_.erase(seq_id);
     UnbindSlot(slot_idx, seq_id);
+    if (!keep_in_cache) PruneOrphanedOffGridCheckpoints();
   }
 
   void ReleaseSequence(int slot_idx, uint64_t seq_id, bool keep_in_cache) {
     if (IsSequenceActive(seq_id)) {
+      if (!keep_in_cache) prune_recheck_ = true;
       kv_pool_->ReleaseSequence(seq_id, keep_in_cache);
       ReclaimEvictedKdaCheckpoints();
       EnqueueProvenWriteThroughs();
@@ -1201,31 +1239,15 @@ class Glm5NextPagedKvManager {
   // A resume is a use: without this the LRU is insertion order, and a shared prefix that every request resumes from
   // is the first payload that a burst of new checkpoints evicts.
   void TouchKdaPayload(uint64_t cid) {
-    if (const auto it = kda_lru_pos_.find(cid); it != kda_lru_pos_.end()) {
-      kda_lru_.splice(kda_lru_.end(), kda_lru_, it->second);
-    }
+    crucible::TouchCheckpointLru(kda_lru_, kda_lru_pos_, cid);
   }
 
   // Drops off-grid checkpoints whose last full page left both the pool and the spill tier: no prompt can reach them,
   // but they hold host cache budget. A page on disk (or on its way there) can leave with no cold eviction, so an entry
   // that only the disk keeps alive is checked again at the next call.
   void PruneOrphanedOffGridCheckpoints() {
-    const uint64_t evictions = kv_pool_->Stats().cold_evictions;
-    if (evictions == pruned_at_evictions_ && !prune_recheck_) return;
-    pruned_at_evictions_ = evictions;
-    prune_recheck_ = false;
-    for (auto it = off_grid_ckpts_.begin(); it != off_grid_ckpts_.end();) {
-      if (!it->last_full_key || kv_pool_->HasPrefixKey(*it->last_full_key)) {
-        ++it;
-      } else if (spill_store_ &&
-                 (spill_store_->HasPendingPage(*it->last_full_key) || spill_store_->HasPage(*it->last_full_key))) {
-        prune_recheck_ = true;
-        ++it;
-      } else {
-        off_grid_used_bytes_ -= it->charge;
-        it = off_grid_ckpts_.erase(it);
-      }
-    }
+    crucible::PruneOrphanedOffGridCheckpoints(*kv_pool_, spill_store_.get(), off_grid_ckpts_, off_grid_used_bytes_,
+                                              pruned_at_evictions_, prune_recheck_);
   }
 
   void ReclaimEvictedKdaCheckpoints() {
