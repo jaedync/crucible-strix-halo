@@ -89,9 +89,9 @@ class FitTest(Base):
 class SettingsTest(Base):
     def test_defaults_follow_the_machine(self):
         _, s = self.settings(MEM_96)
-        self.assertEqual((s.pack, s.streams, s.ctx, s.short_streams), ("3.05", 2, 262144, 0))
+        self.assertEqual((s.pack, s.streams, s.ctx, s.short_streams), ("3.05", None, None, 0))
         _, s = self.settings(MEM_128)
-        self.assertEqual((s.pack, s.streams, s.ctx), ("4.05", 4, 262144))
+        self.assertEqual((s.pack, s.streams, s.ctx), ("4.05", None, None))
 
     def test_the_user_choice_wins(self):
         _, s = self.settings(MEM_96, pack="4.05", streams=3)
@@ -107,28 +107,31 @@ class SettingsTest(Base):
     def test_layouts_of_a_128_gb_machine_do_not_change(self):
         for name, want in measured.LAYOUTS.items():
             _, s = self.settings(MEM_128, layout=name)
-            self.assertEqual((s.streams, s.ctx, s.short_streams, s.short_ctx), want)
+            expected = (None, None, 0, 0) if name == "default" else want
+            self.assertEqual((s.streams, s.ctx, s.short_streams, s.short_ctx), expected)
 
 
 class CommandTest(Base):
-    def test_the_128_gb_command_is_the_measured_one(self):
+    def test_the_128_gb_command_delegates_auto_fit_and_keeps_measured_env(self):
         _, s = self.settings(MEM_128)
         env, argv = launch.server_command(s, "/py")
-        i = argv.index("--streams")
-        self.assertEqual(argv[i:i + len(ARGV_128_TAIL)], ARGV_128_TAIL)
+        for flag in ("--streams", "--ctx", "--prefill", "--conversation-cache-mib", "--host-reserve-mib", "--vision"):
+            self.assertNotIn(flag, argv)
+        self.assertEqual(argv[argv.index("--default-thinking") + 1], "on")
         self.assertEqual(env, {**measured.ENV, **launch.own_head_env(s)})
-        # A Settings object without a machine (older callers, tests) gives the same command.
+        # A Settings object without a machine (older callers, tests) gives the same auto-fit delegation.
         bare = settings_mod.Settings(repo=self.repo)
-        self.assertEqual(launch.server_command(bare, "/py")[1][i:i + len(ARGV_128_TAIL)], ARGV_128_TAIL)
+        _, bare_argv = launch.server_command(bare, "/py")
+        for flag in ("--streams", "--ctx", "--prefill", "--conversation-cache-mib", "--host-reserve-mib"):
+            self.assertNotIn(flag, bare_argv)
 
     def test_the_96_gb_command(self):
         _, s = self.settings(MEM_96)
         _, argv = launch.server_command(s, "/py")
-        i = argv.index("--streams")
-        self.assertEqual(argv[i:i + 10], ["--streams", "2", "--ctx", "262144", "--prefill", "4096",
-                                          "--conversation-cache-mib", "4096", "--host-reserve-mib", "11264"])
-        self.assertIn("Qwen3.8-Flash-Next-exl3-3.05bpw_h5_ng5", argv[2])
-        self.assertIn("--vision", argv)
+        for flag in ("--streams", "--ctx", "--prefill", "--conversation-cache-mib", "--host-reserve-mib", "--vision"):
+            self.assertNotIn(flag, argv)
+        self.assertEqual(argv[2], "flash-next-96g")
+        self.assertEqual(argv[argv.index("--default-thinking") + 1], "on")
 
 
 class DoctorTest(Base):
@@ -141,7 +144,7 @@ class DoctorTest(Base):
         r = self.checks(MEM_96, gtt=94208 * 2 ** 20)
         self.assertEqual(r["memory"].status, "pass", r["memory"].fix)
         self.assertIn("3.05 pack", r["memory"].detail)
-        self.assertIn("2 sessions of 262,144 tokens", r["memory"].detail)
+        self.assertIn("the server fits to the free memory", r["memory"].detail)
         self.assertEqual(r["gtt"].status, "pass", r["gtt"].detail)
 
     def test_96_gb_refuses_the_4_05_pack(self):

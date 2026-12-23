@@ -16,9 +16,9 @@ GIB_KB = 1024 * 1024
 HOSTS = {"64 GB": 61 * GIB_KB, "96 GB": 93 * GIB_KB, "128 GB": 125 * GIB_KB}
 OTHER = [m for m in packs.CATALOG if m.family != "flashnext"]
 FAMILIES = sorted({m.family for m in packs.CATALOG})
-# The words that belong to the Flash-Next command only.
+# The words that belong to the Flash-Next command only (when not explicitly requested).
 FLASHNEXT_FLAGS = ("--engine", "--ctx", "--streams", "--conversation-cache-mib", "--host-reserve-mib", "--prefill", "--vision",
-                   "--default-thinking", "--clamp-max-tokens", "--short-streams", "--state-dir", "--state-disk-gib")
+                   "--clamp-max-tokens", "--short-streams")
 RUST = (ROOT / "rust/crucible-server/src/cli/catalog.rs").read_text()
 
 
@@ -326,12 +326,18 @@ class ServerCommandTest(Case):
                 s = self.build(model=m.alias)
                 env, argv = launch.server_command(s)
                 self.assertEqual(env, {})
-                self.assertEqual(argv, [str(self.repo / "build/crucible"), "serve", str(snap), "--host", "127.0.0.1", "--port", "8790",
-                                        "--allowed-host", "localhost,127.0.0.1,[::1]"])
+                expected = [str(self.repo / "build/crucible"), "serve", str(snap), "--host", "127.0.0.1", "--port", "8790",
+                            "--allowed-host", "localhost,127.0.0.1,[::1]"]
+                if m.paged_kv:
+                    expected += ["--state-dir", str(self.t / "home/.cache/crucible/states"), "--state-disk-gib", "200"]
+                    self.assertEqual(s.state_dir, self.t / "home/.cache/crucible/states")
+                else:
+                    self.assertIsNone(s.state_dir)
+                expected += ["--default-thinking", "on"]
+                self.assertEqual(argv, expected)
                 script = launch.serve_script(s, s.launch_python)
                 for word in (*measured.ENV, "CRUCIBLE_", "head_word", *FLASHNEXT_FLAGS):
                     self.assertNotIn(word, script)
-                self.assertIsNone(s.state_dir)
 
     def test_requested_flags_reach_the_command(self):
         s = self.build(model="qwen4", streams=2, ctx=400000, state_dir=self.t / "home/states", state_disk_gib=20,
@@ -354,8 +360,10 @@ class ServerCommandTest(Case):
             env, argv = launch.server_command(by_model)
             for word, value in measured.ENV.items():
                 self.assertEqual(env[word], value)
-            for flag in ("--streams", "--ctx", "--conversation-cache-mib", "--vision", "--default-thinking", "--state-dir"):
+            for flag in ("--default-thinking", "--state-dir"):
                 self.assertIn(flag, argv)
+            for auto_flag in ("--streams", "--ctx", "--conversation-cache-mib", "--host-reserve-mib", "--prefill", "--vision"):
+                self.assertNotIn(auto_flag, argv)
 
     def test_the_private_runtime_reaches_every_family(self):
         s = self.build(model="glm5")
@@ -382,14 +390,18 @@ class SettingsModelTest(Case):
         self.save(model="flash-next", pack="4.05", streams=3, ctx=524288, layout="long", short_streams=2, short_ctx=1024,
                   state_dir="/x/y", ngram16=True, abliterated=True, port=9001, bind="0.0.0.0", model_path="/old")
         s = self.build(model="qwen4")
-        self.assertEqual((s.streams, s.ctx, s.short_streams, s.state_dir, s.ngram16, s.abliterated, s.model_path),
-                         (None, None, 0, None, False, False, None))
+        self.assertEqual((s.streams, s.ctx, s.short_streams, s.ngram16, s.abliterated, s.model_path),
+                         (None, None, 0, False, False, None))
+        # qwen4 is paged_kv=True so it gets the default SSD state folder (not the old custom /x/y).
+        self.assertEqual(s.state_dir, self.t / "home/.cache/crucible/states")
         self.assertEqual((s.port, s.bind), (9001, "0.0.0.0"))
+        # inkling2 is static-slot (paged_kv=False) so it gets no default state folder.
+        self.assertIsNone(self.build(model="inkling2").state_dir)
 
     def test_back_to_flash_next_gets_its_defaults(self):
         self.save(**{**self.build(model="qwen4").to_json(), "port": 9001})
         s = self.build(model="flash-next")
-        self.assertEqual((s.streams, s.ctx, s.port, s.pack), (measured.STREAMS, measured.CTX, 9001, "4.05"))
+        self.assertEqual((s.streams, s.ctx, s.port, s.pack), (None, None, 9001, "4.05"))
         self.assertIsNotNone(s.state_dir)
 
     def test_flash_next_options_are_refused_for_another_model(self):
@@ -522,12 +534,12 @@ class SetupFlowTest(Case):
         self.assertEqual(self.main(host, "setup", "--yes"), 0, "\n".join(host.lines))
 
     def test_a_missing_plugin_stops_before_the_download(self):
-        host = self.host()
+        host = self.host(runner=FakeRunner(fail=("make",)))
         self.assertEqual(self.main(host, "setup", "--yes", "--model", "qwen4"), 1)
         self.assertEqual(host.runner.pulls, [])
         self.assertIn("libcrucible_qwen4.so", "\n".join(host.lines))
         make = [c for c in host.runner.calls if Path(c[0]).name == "make"]
-        self.assertTrue(make and "engine" not in make[0], "only the server is built for another family")
+        self.assertTrue(make and "crucible" in make[0] and "build/lib/libcrucible_qwen4.so" in make[0], make)
 
     def test_a_complete_old_pack_folder_is_used(self):
         add_engine(self.repo, *FAMILIES)
@@ -563,7 +575,8 @@ class SetupFlowTest(Case):
                     self.assertIn(entry.ram_tier, block)
                     self.assertIn(entry.license, block)
                 asked = " ".join(host.prompt.asked)
-                self.assertEqual("conversation cache" in asked, want.startswith("flash-next"))
+                want_entry = packs.CATALOG_BY_ALIAS.get(want)
+                self.assertEqual("conversation cache" in asked, bool(want_entry and want_entry.paged_kv))
                 self.assertEqual("n-gram" in asked, want.startswith("flash-next"))
 
     def test_picker_fits_80_columns_and_groups_recommended_first(self):

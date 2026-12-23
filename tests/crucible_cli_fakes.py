@@ -145,6 +145,11 @@ class FakeRunner:
                 srv = Path(cwd) / "build" / "crucible"
                 srv.write_text("#!/bin/sh\n")
                 srv.chmod(0o755)
+            for arg in argv:
+                if arg.startswith("build/lib/libcrucible_") and arg.endswith(".so"):
+                    so = Path(cwd) / arg
+                    so.parent.mkdir(parents=True, exist_ok=True)
+                    so.write_text("x")
             return hostmod.Result(0, "")
         return hostmod.Result(0, "")
 

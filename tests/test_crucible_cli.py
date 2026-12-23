@@ -166,8 +166,8 @@ class DoctorTest(Base):
         host = wire(self.t)
         s = self.settings(host)
         self.assertEqual({x.id: x for x in doctor.run_checks(host, s)}["pack"].status, "skip")
-        s.ckpt.mkdir(parents=True)
-        (s.ckpt / "config.json").write_text("{}")
+        s.pack_folder.mkdir(parents=True)
+        (s.pack_folder / "config.json").write_text("{}")
         r = {x.id: x for x in doctor.run_checks(host, s)}["pack"]
         self.assertEqual(r.status, "fail")
         self.assertIn("ngram_embedding.safetensors", r.detail)
@@ -175,16 +175,16 @@ class DoctorTest(Base):
     def test_pack_with_a_missing_shard_fails_and_a_partial_file_fails(self):
         host = wire(self.t)
         s = self.settings(host)
-        s.ckpt.mkdir(parents=True)
+        s.pack_folder.mkdir(parents=True)
         for n in ("config.json", "tokenizer.json", "ngram_embedding.safetensors"):
-            (s.ckpt / n).write_text("x")
-        (s.ckpt / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {"a": "m-1.safetensors"}}))
+            (s.pack_folder / n).write_text("x")
+        (s.pack_folder / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {"a": "m-1.safetensors"}}))
         r = {x.id: x for x in doctor.run_checks(host, s)}["pack"]
         self.assertEqual(r.status, "fail")
         self.assertIn("m-1.safetensors", r.detail)
-        (s.ckpt / "m-1.safetensors").write_text("x")
-        (s.ckpt / ".cache/huggingface/download").mkdir(parents=True)
-        (s.ckpt / ".cache/huggingface/download/m-2.safetensors.incomplete").write_text("x")
+        (s.pack_folder / "m-1.safetensors").write_text("x")
+        (s.pack_folder / ".cache/huggingface/download").mkdir(parents=True)
+        (s.pack_folder / ".cache/huggingface/download/m-2.safetensors.incomplete").write_text("x")
         r = {x.id: x for x in doctor.run_checks(host, s)}["pack"]
         self.assertEqual(r.status, "fail")
         self.assertIn("incomplete", r.detail)
@@ -286,14 +286,10 @@ class SetupTest(Base):
         self.assertIn("models--turboderp--Qwen3.8-Flash-Next-exl3/snapshots/", argv[2])
         self.assertEqual(spawn["env"]["CRUCIBLE_PLE_HOST"], "1")
         self.assertEqual(spawn["env"]["CRUCIBLE_PF_LAUNCH_ROWS"], "16384+128")   # README words: tests/test_service_config.py
-        self.assertEqual(argv[argv.index("--streams") + 1], "4")
-        self.assertEqual(argv[argv.index("--ctx") + 1], "262144")
-        self.assertEqual(argv[argv.index("--conversation-cache-mib") + 1], "9700")
-        self.assertEqual(argv[argv.index("--host-reserve-mib") + 1], "11264")
+        for auto_flag in ("--streams", "--ctx", "--prefill", "--conversation-cache-mib", "--host-reserve-mib", "--vision", "--clamp-max-tokens", "--max-body-mib"):
+            self.assertNotIn(auto_flag, argv)
         self.assertEqual(argv[argv.index("--state-disk-gib") + 1], "200")
         self.assertIn("--state-dir", argv)
-        for flag in ("--vision", "--clamp-max-tokens"):
-            self.assertIn(flag, argv)
         self.assertEqual(argv[argv.index("--default-thinking") + 1], "on")
         self.assertEqual(argv[argv.index("--host") + 1], "127.0.0.1")
         self.assertEqual(spawn["cwd"], str(self.repo))
@@ -316,7 +312,7 @@ class SetupTest(Base):
         spawn = host.runner.spawned[0]
         self.assertEqual(spawn["env"]["CRUCIBLE_PF_LAUNCH_ROWS"], "16384+128")
         self.assertEqual(spawn["env"]["CRUCIBLE_PLE_HOST"], "1")
-        self.assertIn("--vision", spawn["argv"])   # the 4.18 pack keeps the EXL3 tower in shard 9 (q_proj.trellis), as 3.05 does
+        self.assertNotIn("--vision", spawn["argv"])   # crucible serve auto-enables vision on checkpoints with a vision tower
 
     def test_interactive_answer_selects_the_4_18_pack(self):
         host = wire(self.t, prompt=FakePrompt(["4.18"]))
@@ -745,7 +741,7 @@ class OwnHeadHookTest(Base):
         self.assertNotIn("CRUCIBLE_MTP_SIDECAR=/", text)
         self.assertIn("head_word", text)
         s = self.settings(host)
-        head_part = text.split("exec env")[0].split("\n", 3)[3]   # the lines after "cd"
+        head_part = text.split("exec ")[0].split("\n", 3)[3]   # the lines after "cd"
         head_part = head_part.replace(str(self.repo / ".venv/bin/python"), sys.executable).replace(str(self.repo / "tools"), str(ROOT / "tools"))
 
         def run(parent):

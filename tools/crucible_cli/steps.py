@@ -34,7 +34,7 @@ HINT = "To run it as a service: ./crucible service install"
 # Item 10: a failed machine check stops the model download (up to 330 GB) before it starts. These checks do not stop it: a busy
 # GPU or port passes when the other program stops, setup makes the key file itself, and the disk check blocks the download already.
 DOWNLOAD_GOES_ON = frozenset({"gpu-free", "port", "key-file", "disk-models", "pack", "engine"})
-ANYWAY_QUESTION = "These checks failed, so the server cannot start yet. Download the pack anyway? (y/N)"
+ANYWAY_QUESTION = "These checks failed, so the server cannot start yet. Download the model anyway? (y/N)"
 
 
 # Setup makes these files in the same run, so a missing one is not a failure yet. The step itself reports a failure.
@@ -341,7 +341,7 @@ class Setup:
         h, s = self.host, self.s
         if s.model_state()[0] == "ok":
             s.model_path = self._snapshot_word(s.ckpt)
-            return "the pack is on the disk" if s.flashnext else "the model is on the disk"
+            return "the model is on the disk"
         if not s.server.is_file():
             raise StepFailed(f"the server binary {s.server} is missing, and it does the download. Install a release with "
                              "install.sh, or run make crucible.")
@@ -452,33 +452,23 @@ class Setup:
         rocm_path = h.env.get("ROCM_PATH")
         return h.which("make") or "make", process_env(h.env, {"ROCM_PATH": rocm_path}) if rocm_path else None
 
-    def _family_build(self, results):
-        """The engine of another family is a plugin of the release files. make builds the server when it is missing."""
-        h, s = self.host, self.s
-        rel = doctor.release_engine(s.repo)
-        if not s.server.is_file():
-            make, env = self._make_words()
-            self.say(f"  Building the server (make crucible). Log: {s.work / 'build.log'}")
-            res = h.runner.run([make, f"-j{s.jobs}", "crucible"], cwd=s.repo, env=env, log=self._log("build.log"))
-            if res.rc != 0 or not s.server.is_file():
-                raise StepFailed(f"make failed to build build/crucible (log: {s.work / 'build.log'}). Last lines: "
-                                 + res.out[-400:])
-        if not s.plugin.is_file():
-            raise StepFailed(f"{doctor.missing_engine(s)} is missing.\n" + doctor.plugin_fix(s))
-        results[:] = [r for r in results if r.id != "engine"] + doctor.engine_results(s)
-        self._block(results)
-        return f"release engine {rel['tag']} (verified)" if rel else f"{s.server} and {s.plugin}"
-
     def step_build(self, results):
         h, s = self.host, self.s
-        srv_bin = s.repo / "build/crucible"
-        if not s.flashnext:
-            return self._family_build(results)
-        if s.engine.is_file() and srv_bin.is_file() and self.state["steps"].get("build", {}).get("status") == "done":
-            return "already built (delete build/ to build again)"
         rel = doctor.release_engine(s.repo)
-        if rel:
+        if rel and doctor.engine_ready(s, rel):
             return f"release engine {rel['tag']} (verified)"
+        srv_bin = s.repo / "build/crucible"
+        plugin = s.plugin
+        if doctor.engine_ready(s, rel):
+            if (srv_bin.is_file() and not srv_bin.is_symlink()
+                    and plugin is not None and plugin.is_file() and not plugin.is_symlink()):
+                if self.state["steps"].get("build", {}).get("status") == "done":
+                    return "already built (delete build/ to build again)"
+                return f"{srv_bin} and {plugin}"
+            if (s.flashnext and srv_bin.is_file() and not srv_bin.is_symlink()
+                    and s.engine.is_file() and not s.engine.is_symlink()
+                    and self.state["steps"].get("build", {}).get("status") == "done"):
+                return "already built (delete build/ to build again)"
         make, env = self._make_words()
         log = self._log("build.log")
         if s.jobs <= 1:
@@ -488,19 +478,21 @@ class Setup:
             self.say(f"  Building with {s.jobs} compile jobs; with 8 jobs a first build took 4 to 6 minutes on our "
                      f"build machine. Each job needs its own memory: lower --jobs if the machine runs out of memory. "
                      f"Log: {s.work / 'build.log'}")
-        argv = [make, f"-j{s.jobs}", "engine", "crucible"]
+        plugin_target = f"build/lib/libcrucible_{s.family}.so"
+        argv = [make, f"-j{s.jobs}", "crucible", plugin_target]
         res = h.runner.run(argv, cwd=s.repo, env=env, log=log)
         if res.rc != 0 and "argument facts drift" in res.out:
             self.say("  The build stopped with 'argument facts drift' (another ROCm build). Building again with SPLIT=0 (slower).")
             res = h.runner.run(argv + ["SPLIT=0"], cwd=s.repo, env=env, log=log)
-        if res.rc != 0 or s.engine.is_symlink() or not s.engine.is_file() or srv_bin.is_symlink() or not srv_bin.is_file():
+        if (res.rc != 0 or srv_bin.is_symlink() or not srv_bin.is_file()
+                or plugin.is_symlink() or not plugin.is_file()):
             raise StepFailed(
-                f"make failed to build build/engine/crucible and build/crucible (log: {s.work / 'build.log'}). "
+                f"make failed to build build/crucible and {plugin_target} (log: {s.work / 'build.log'}). "
                 "Last lines: " + res.out[-400:]
             )
         results[:] = [r for r in results if r.id != "engine"] + doctor.engine_results(s)
         self._block(results)
-        return "built build/engine/crucible and build/crucible"
+        return f"built build/crucible and {plugin_target}"
 
     def step_config(self, results):
         s = self.s
@@ -596,8 +588,6 @@ class Setup:
             self.say(f"  The server from an earlier run is still running (process {pid}).")
         else:
             if not doctor.engine_ready(s):
-                if s.flashnext:
-                    raise StepFailed(f"the engine binary {s.engine} is missing.\n" + doctor.engine_missing_fix(s))
                 raise StepFailed(f"{doctor.missing_engine(s)} is missing.\n" + doctor.plugin_fix(s))
             causes = logcause.last_stop(s.work / "server.log")
             if causes:

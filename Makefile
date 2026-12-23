@@ -53,6 +53,25 @@ build/crucible: FORCE
 	@mkdir -p $(@D)
 	CRUCIBLE_STATIC_CODECS=$(CRUCIBLE_STATIC_CODECS) cargo build --manifest-path rust/Cargo.toml --release -p crucible-server --bin crucible
 	cp "$${CARGO_TARGET_DIR:-rust/target}/release/crucible" $@
+
+# Per-family dynamic engine plugins for local source builds (all seven catalog families).
+PLUGIN_FAMILIES := qwen4 flashnext glm5next inkling2 deepseekv41 nemochonk muse_glimmer
+CMAKE ?= cmake
+CMAKE_GENERATOR ?= $(if $(shell command -v ninja 2>/dev/null),Ninja,Unix Makefiles)
+PLUGIN_JOBS ?= $(or $(patsubst -j%,%,$(filter -j%,$(MAKEFLAGS))),1)
+
+define PLUGIN_RULE
+build/lib/libcrucible_$(1).so: FORCE
+	@mkdir -p build/lib
+	env -u MAKEFLAGS -u MFLAGS $$(CMAKE) -S . -B build/cmake-$(1) -G "$$(CMAKE_GENERATOR)" \
+	  -DROCM_PATH="$$(ROCM_PATH)" -DGPU_ARCH="$$(GPU_ARCH)" \
+	  -DQWEN4_MODEL_TARGET=$(if $(filter qwen4,$(1)),ON,OFF)
+	env -u MAKEFLAGS -u MFLAGS $$(CMAKE) --build build/cmake-$(1) -j $$(PLUGIN_JOBS) \
+	  --target $(if $(filter qwen4 flashnext,$(1)),crucible_plugin,crucible_plugin_$(1))
+	cp -f "build/cmake-$(1)/lib/libcrucible_$(1).so" "$$@.tmp"
+	mv -f "$$@.tmp" "$$@"
+endef
+$(foreach f,$(PLUGIN_FAMILIES),$(eval $(call PLUGIN_RULE,$(f))))
 binaries: $(HIP_BINARIES) $(CPU_BINARIES)
 benchmarks: $(filter build/bench/%,$(HIP_BINARIES) $(CPU_BINARIES))
 cpu-tests: $(filter build/tests/%,$(CPU_BINARIES)) $(CPU_TESTS)

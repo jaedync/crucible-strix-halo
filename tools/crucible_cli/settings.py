@@ -40,8 +40,8 @@ class Settings:
     port: int = 8790
     bind: str = "127.0.0.1"
     api_key_file: Path = None  # the path only; the key is never in settings. None: no key (private addresses only)
-    streams: int = measured.STREAMS
-    ctx: int = measured.CTX
+    streams: int = None
+    ctx: int = None
     layout: str = "default"   # a name of measured.LAYOUTS; it sets streams, ctx, short_streams and short_ctx
     short_streams: int = 0
     short_ctx: int = 0
@@ -89,8 +89,18 @@ class Settings:
 
     @property
     def flashnext(self):
-        """True for the one family with measured engine words, packs, layouts and the two optional modes."""
+        """True for the Flash-Next family (YaRN layouts, --ngram16 and own-head overlays)."""
         return self.family == packs.FLASHNEXT
+
+    @property
+    def paged_kv(self):
+        """True when the model family uses the unified paged KV pool with disk spillover."""
+        return bool(self.entry and self.entry.paged_kv)
+
+    @property
+    def nvme_engram(self):
+        """True when the model family streams an Engram table from NVMe storage."""
+        return bool(self.entry and self.entry.nvme_engram)
 
     @property
     def spec(self):
@@ -111,8 +121,8 @@ class Settings:
 
     @property
     def ckpt(self):
-        """The folder of the model: a complete older pack folder, the saved snapshot, or the snapshot in the cache.
-        None when there is none yet. For Flash-Next then the older pack folder."""
+        """The folder of the model: a complete legacy pack folder, the saved snapshot, or the snapshot in the cache.
+        None when nothing is on disk yet."""
         if self.entry is None:
             return None
         old = self.pack_folder
@@ -121,7 +131,9 @@ class Settings:
         if self.model_path and Path(self.model_path).is_dir():
             return Path(self.model_path)
         found = snapshots.find(self.hub_dir, self.entry) if self.hub_dir is not None else None
-        return found or old
+        if found is not None:
+            return found
+        return old if old is not None and old.is_dir() else None
 
     def model_state(self):
         """(state, detail): missing, incomplete or ok."""
@@ -132,8 +144,8 @@ class Settings:
 
     @property
     def model_name(self):
-        """The model in a sentence: "the 4.05 pack" or "qwen4"."""
-        return f"the {self.pack} pack" if self.flashnext else self.model
+        """The model alias in a sentence."""
+        return self.model
 
     @property
     def ngram16_dir(self):
@@ -251,13 +263,19 @@ def write_limit_line(s):
 
 
 def ledger_today(state_dir, now):
-    """Bytes that the state folder wrote today (the engine's write-ledger: one line "YYYY-MM-DD BYTES", local day)."""
+    """Bytes that the state folder wrote today across the paged pool and legacy cache ledgers (local day)."""
     import time
-    try:
-        day, count = (Path(state_dir) / "write-ledger").read_text().split()[:2]
-        return int(count) if day == time.strftime("%Y-%m-%d", time.localtime(now)) else 0
-    except (OSError, ValueError):
-        return 0
+    today = time.strftime("%Y-%m-%d", time.localtime(now))
+    total = 0
+    base = Path(state_dir)
+    for rel in ("write-ledger", "kv_pages_v1/write-ledger"):
+        try:
+            day, count = (base / rel).read_text().split()[:2]
+            if day == today:
+                total += int(count)
+        except (OSError, ValueError):
+            pass
+    return total
 
 
 def load_saved(repo):
@@ -341,9 +359,9 @@ def build(repo, host, **kw):
     model = _pick_model(kw, repo, saved, fit)
     entry = packs.CATALOG_BY_ALIAS.get(model)
     flashnext = entry is not None and entry.family == packs.FLASHNEXT
-    # Flash-Next: the defaults of this machine's memory class (on a 128 GB machine the measured ones). Another family:
-    # no number, so the server fits its sessions and its context to the free memory.
-    values = {"streams": fit.streams if flashnext else None, "ctx": fit.ctx if flashnext else None}
+    paged_kv = bool(entry and entry.paged_kv)
+    # All families delegate UMA auto-fit (streams, ctx) to crucible serve unless explicitly configured.
+    values = {"streams": None, "ctx": None}
     values.update(_carried(saved, saved_model(repo, saved), model, flashnext))
     for key, value in kw.items():
         if value is not UNSET and value is not None:
@@ -362,11 +380,10 @@ def build(repo, host, **kw):
             raise ValueError(f"--layout {layout} sets the sessions and the context; do not give --streams or --ctx with it.")
         streams = kw.get("streams")
         ctx = kw.get("ctx")
-        values["streams"], values["ctx"], values["short_streams"], values["short_ctx"] = machine.layout_choice(fit, layout)
-        if streams is not None:
-            values["streams"] = streams
-        if ctx is not None:
-            values["ctx"] = ctx
+        if layout == "default":
+            values["streams"], values["ctx"], values["short_streams"], values["short_ctx"] = streams, ctx, 0, 0
+        else:
+            values["streams"], values["ctx"], values["short_streams"], values["short_ctx"] = machine.layout_choice(fit, layout)
     elif kw.get("streams") is not None or kw.get("ctx") is not None:
         values["layout"], values["short_streams"], values["short_ctx"] = "default", 0, 0  # own sizes: no short class
     api_key = values.pop("api_key", None)
@@ -375,8 +392,8 @@ def build(repo, host, **kw):
     # The user's choice of no folder: --no-state-dir now, or a saved one that no --state-dir now replaces.
     no_state = bool(kw.get("no_state_dir")) or (saved.get("no_state_dir") is True and not explicit_state)
     values.pop("no_state_dir", None)
-    if not flashnext and not explicit_state and state_dir is UNSET:
-        state_dir = None  # another family gets a state folder only when the user names one
+    if not paged_kv and not explicit_state and state_dir is UNSET:
+        state_dir = None  # static-slot families and "none" get a state folder only when the user names one
     if (flashnext and state_dir is None and not explicit_state and not no_state
             and int(saved.get("ctx") or 0) > measured.PLAIN_CTX):
         state_dir = UNSET  # the saved "no folder" came from a YaRN layout: a plain layout gets the default folder back
@@ -403,7 +420,7 @@ def build(repo, host, **kw):
         s.state_dir = Path(host.home) / ".cache/crucible/states"
     else:
         s.state_dir = Path(state_dir).expanduser() if state_dir else None
-    if flashnext and s.ctx > measured.PLAIN_CTX:
+    if flashnext and (s.ctx or 0) > measured.PLAIN_CTX:
         # YaRN: the server refuses --state-dir (first version), so the cache stays in memory. A folder on the command
         # line is refused here, before setup changes anything; a saved or default folder is turned off with a reason.
         if not no_state and explicit_state:

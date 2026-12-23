@@ -608,7 +608,9 @@ class Update:
         """Source build install: make in the staging folder. The live tree and the running server are not touched."""
         h, say = self.host, self.say
         make = h.env.get("CRUCIBLE_MAKE") or h.which("make") or "make"
-        argv = [make, f"-j{self.s.jobs}", "engine", "crucible"]
+        use_plugin = self.s.entry is not None and not self.s.flashnext
+        targets = ["crucible", f"build/lib/libcrucible_{self.s.family}.so"] if use_plugin else ["engine", "crucible"]
+        argv = [make, f"-j{self.s.jobs}", *targets]
         if h.which("nice"):
             argv = ["nice", "-n", "19", *argv]
         if h.which("systemd-run") and service.manager_ok(h):
@@ -621,7 +623,7 @@ class Update:
             if res.rc != 0 and "argument facts drift" in res.out:
                 say("The build stopped with 'argument facts drift'. Building again with SPLIT=0 (slower).")
                 res = h.runner.run(argv + ["SPLIT=0"], cwd=str(stage), env=env, log=log)
-        eng_bin = stage / "build/engine/crucible"
+        eng_bin = stage / (f"build/lib/libcrucible_{self.s.family}.so" if use_plugin else "build/engine/crucible")
         srv_bin = stage / "build/crucible"
         if (
             res.rc != 0
