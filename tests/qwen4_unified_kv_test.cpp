@@ -963,7 +963,10 @@ void TestAppendGrowsTheHeldSlot() {
   CHECK(ctrl.Pool().Counts().active_unique_pages == 3);
   // The 64-token block fills with rows that no kernel has written, so it is not shared before its prefill.
   for (int id : MakeTokens(900, 10)) next.ids.push_back(id);
+  // The rows of a held slot are all in its pages. The overflow page has nothing for the new page.
+  const auto promoted = slab.overflow_promote_calls;
   CHECK(session.Append(1, next)[0].cached_tokens == 62);
+  CHECK(slab.overflow_promote_calls == promoted);
   CHECK(ctrl.SlotTokenCount(0) == 73 && ctrl.Pool().Counts().active_unique_pages == 4);
   CheckBinding(ctrl, slab, 0);
   session.Close(1);

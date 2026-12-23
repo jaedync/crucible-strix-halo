@@ -2971,7 +2971,7 @@ class BatchSession {
         request.cache_control != old.options.cache_control || RequestAddons(request) != RequestAddons(old.options) ||
         !std::equal(request.images.begin(), request.images.end(), old.options.images.begin(), old.options.images.end(),
                     [](const ImageInput& a, const ImageInput& b) {
-                      return a.digest == b.digest && a.offset == b.offset && a.End() == b.End();
+                      return a.digest == b.digest && a.offset == b.offset && a.height == b.height && a.width == b.width;
                     }))
       throw RecoverableOpenError("append cannot change the tenant, mode, addons, images or cache use of the held request");
     // The new request must name the expert route that each live row ran with. In the thinking phase, all of them had the
@@ -2985,6 +2985,10 @@ class BatchSession {
       throw RecoverableOpenError("append cannot change the experts of the held request's rows");
   }
   void ValidateRequest(const ServeRequest& request) const {
+    if (request.pause_at < 0 || (request.pause_at && request.pause_at >= request.max_tokens))
+      throw RecoverableOpenError("pause_at must be positive and below max_tokens");
+    // An append goes on from decode-written rows, and exact mode promises the bits of a cold prefill (ready.append).
+    if (request.pause_at && NumericsExact()) throw RecoverableOpenError("pause_at needs the default numerics");
     // Y2: the mode and the state tenant agree (ParseServeRequest derives one from the other), so a restore that
     // matches the tenant always matches the mode.
     if (!rope_setting_.Forced() && RopeTenantMode(request.tenant) != request.rope)

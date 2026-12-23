@@ -574,7 +574,8 @@ class QsaUnifiedKvController {
                          static_cast<int>(gr.cow_copy->partial_len));
     }
     const auto pages_after = kv_pool_->GetPageTableView(entry.pool_seq_id);
-    if (overflow_rows > 0 && pages_after.num_pages > 0) {
+    // Only a pass writes rows to the overflow page. The rows of an extended prompt have not run.
+    if (written && overflow_rows > 0 && pages_after.num_pages > 0) {
       slab_.CopyFromOverflow(pages_after.page_ids[pages_after.num_pages - 1], slot, overflow_rows);
     }
 

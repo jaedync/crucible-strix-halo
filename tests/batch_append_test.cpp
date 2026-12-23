@@ -457,6 +457,24 @@ void TestAnInterleavedDecoderHolds() {
   CHECK(holds == 1 && tokens.size() == 3);
 }
 
+// A direct caller gets the checks of the request line, and exact mode takes no pause.
+void TestThePauseIsChecked() {
+  HashEngine engine;
+  engine.prefill_rows = 12;
+  BatchSession<HashEngine> session(engine, 1);
+  auto request = Request(3, 6);
+  for (const int pause : {-1, 6, 7}) {
+    request.pause_at = pause;
+    Refused([&] { session.Open(1, request, true); }, "pause_at must be positive and below max_tokens");
+  }
+  request.pause_at = 2;
+  setenv("CRUCIBLE_EXACT", "1", 1);
+  Refused([&] { session.Open(1, request, true); }, "pause_at needs the default numerics");
+  unsetenv("CRUCIBLE_EXACT");
+  session.Open(1, request, true);
+  CHECK(session.Active() == 1);
+}
+
 void TestWire() {
   struct Lines : BatchServeOutput {
     std::vector<std::string> lines;
@@ -511,6 +529,7 @@ int main() {
   TestAnAppendOwnsItsCheckpoints();
   TestAStopEndsTheRequestAtItsPause();
   TestAnInterleavedDecoderHolds();
+  TestThePauseIsChecked();
   TestWire();
   std::puts("batch_append_test: all tests pass");
 }

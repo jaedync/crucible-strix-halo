@@ -597,6 +597,8 @@ class NemoSession final : public ffi::SessionBackend {
     auto& s = Find(id);
     Check(SupportsAppend() && s.held, "append needs a held request");
     Admitted in = Admit(r);
+    const int room = int(s.progress.slot_context) - int(r.ids.size()) + 1;
+    Check(room > 0 && r.max_tokens <= room, "append exceeds the context of the held slot");
     const auto& old = s.request;
     const size_t live = size_t(s.cursor);
     const size_t written = old.ids.size() + size_t(s.progress.completion_tokens);
@@ -974,8 +976,19 @@ class NemoSession final : public ffi::SessionBackend {
           "append found an open decode pass");
     const uint32_t need = kv_pool_->PagesNeededToAppend(s.pool_seq_id, rows.size()).value_or(0);
     if (need > 0 && NeedsLowWaterExpand(need, 0)) EnsurePagesOrExpand(need, 0);
-    const auto grown = kv_pool_->AppendTokens(s.pool_seq_id, rows, NowClock(), /*canonicalize_completed=*/false);
-    ReclaimEvictedGdpCheckpoints();
+    const auto append = [&] {
+      auto result = kv_pool_->AppendTokens(s.pool_seq_id, rows, NowClock(), /*canonicalize_completed=*/false);
+      ReclaimEvictedGdpCheckpoints();
+      return result;
+    };
+    auto grown = append();
+    // A page that still goes to disk is free after its write, as in Open and CommitPagedDecodeOutcome.
+    if (grown.status != GrowStatus::Ok && spill_store_ && kv_pool_->Counts().spilling_pages > 0) {
+      spill_store_->Flush();
+      DrainSpillCompletions();
+      if (need > 0) EnsurePagesOrExpand(need, 0);
+      grown = append();
+    }
     if (grown.status != GrowStatus::Ok)
       throw ffi::Failure(CRUCIBLE_E_REFUSED, "kv_pool_busy: unified KV pool active pages full");
     TouchHighUsageIfNeeded();

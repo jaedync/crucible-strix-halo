@@ -2325,7 +2325,7 @@ struct RoutedModel : HotPathPagedMock {
   bool AblateRequestMode() const override { return true; }
   void SetAblate(bool value) override { ablated = value; }
   static uint32_t Advance(uint32_t state, int token, MoeRoute route, bool ablate) {
-    const uint32_t mode = route.top_k + 64u * route.alpha_norm + 128u * ablate;
+    const uint32_t mode = route.top_k + 64u * route.alpha_norm + 128u * ablate + 256u * route.bias;
     return (state ^ (mode * 1000003u + token)) * 16777619u;
   }
   static auto Head(uint32_t state, bool close) {
@@ -3736,7 +3736,7 @@ static void PrefillAndClose(NemoSession& session, uint64_t id, const OpenRequest
 }
 
 // Stock and routed turns in one session. The release of a stock turn calls FinishTail, which has no rebase here.
-struct AppendRouted final : RoutedModel {
+struct AppendRouted : RoutedModel {
   void FinishTail(std::span<const int>, int, bool) override {}
 };
 
@@ -3889,6 +3889,102 @@ static void CheckAppendParity(uint32_t seed, bool resume, int cache_mib) {
   assert(!session.Poisoned());
 }
 
+// A router bias sidecar routes the thought of every request, also without think_moe_top_k.
+struct AppendBiased final : AppendRouted {
+  std::vector<std::pair<int, bool>> rows;  // each row that ran: its position and its bias
+  bool HasRouterBias() const override { return true; }
+  std::string_view RouterBiasSha256() const override { return "test bias sidecar"; }
+  void Target(std::span<const int> ids, int pos, int out) override {
+    for (int row = 0; row < int(ids.size()); ++row) rows.emplace_back(pos + row, RouteAt(0).bias);
+    AppendRouted::Target(ids, pos, out);
+  }
+};
+
+static void CheckAppendRouterBias() {
+  std::mt19937 rng(8);
+  for (const int pause : {1, 10, 70}) {
+    AppendBiased model;
+    NemoSession session(model, 1024, false, 128, true, 2);
+    auto first = RoutedPrompt(128, kTop);
+    first.max_tokens = 100;
+    first.pause_at = pause;
+    session.Open(1, first);
+    const auto thought = RunToHold(session, 1, rng, false);
+    assert(thought.held);
+    auto next = first;
+    next.pause_at = 0;
+    next.ids.insert(next.ids.end(), thought.tokens.begin(), thought.tokens.end());
+    next.ids.insert(next.ids.end(), {5, 6});
+    const int end = int(next.ids.size());
+    next.ids.insert(next.ids.end(), {kThinkEnd, 7});
+    next.phases.in_thinking = false;
+    // Without the boundaries, the held rows would count as native.
+    Refused([&] { session.AppendTokens(1, next); });
+    next.phases.think_moe_start = 128;
+    next.phases.think_moe_end = end;
+    assert(session.AppendTokens(1, next).front().cached_tokens == size_t(128 + pause - 1));
+    const auto answer = RunToHold(session, 1, rng, false);
+    assert(answer.done && answer.tokens == ColdTurn<AppendBiased>(next, false, rng));
+    // Each row ran once. The bias covers the thought and the text before the close token, and no answer row.
+    assert(model.rows.size() == next.ids.size() + answer.tokens.size() - 1);
+    for (size_t i = 0; i < model.rows.size(); ++i)
+      assert(model.rows[i].first == int(i) && model.rows[i].second == (int(i) >= 128 && int(i) < end));
+    // A stock request with the same tokens takes the native prompt pages only.
+    model.rows.clear();
+    auto stock = next;
+    stock.phases = {};
+    stock.ids.insert(stock.ids.end(), answer.tokens.begin(), answer.tokens.end());
+    stock.max_tokens = 5;
+    assert(session.Open(2, stock).front().cached_tokens <= 128);
+    assert(RunToHold(session, 2, rng, false).tokens == ColdTurn<AppendBiased>(stock, false, rng));
+    assert(std::none_of(model.rows.begin(), model.rows.end(), [](const auto& row) { return row.second; }));
+    session.PagePool()->CheckInvariants();
+  }
+  std::puts("NemoChonk append with a router bias test passed");
+}
+
+// The spill of a cold page is a page that an append can wait for, as an open does.
+static void CheckAppendDuringSpill() {
+  namespace fs = std::filesystem;
+  const auto dir = fs::temp_directory_path() / ("nemo-append-spill-" + std::to_string(::getpid()));
+  {
+    HotPathPagedMock model;
+    NemoPagedOptions opts;
+    opts.kv_pool_pages = 2;
+    opts.state_dir = dir.string();
+    opts.state_disk_write_delay_ms = 250;
+    NemoSession session(model, 1024, false, 0, false, 2, {}, opts);
+    session.SetNvmeTempOverrideForTest(45.0);
+    std::mt19937 rng(9);
+    OpenRequest held;
+    held.default_stop = false;
+    held.max_tokens = 8;
+    held.pause_at = 2;
+    held.ids.assign(60, 21);
+    session.Open(1, held);
+    const auto thought = RunToHold(session, 1, rng, false);
+    OpenRequest peer;
+    peer.default_stop = false;
+    peer.max_tokens = 4;
+    peer.ids.assign(64, 22);
+    session.Open(2, peer);
+    session.PrefillBatch({2});
+    session.Close(2);
+    const auto& pool = *session.PagePool();
+    assert(pool.Counts().spilling_pages == 1);
+    auto next = held;
+    next.pause_at = 0;
+    next.ids.insert(next.ids.end(), thought.tokens.begin(), thought.tokens.end());
+    next.ids.resize(100, 5);
+    session.AppendTokens(1, next);
+    assert(!pool.Counts().spilling_pages);
+    assert(RunToHold(session, 1, rng, false).tokens == ColdTurn<HotPathPagedMock>(next, false, rng));
+    pool.CheckInvariants();
+  }
+  fs::remove_all(dir);
+  std::puts("NemoChonk append during a spill test passed");
+}
+
 static void CheckAppend() {
   for (uint32_t seed : {1, 2, 3}) {
     for (bool resume : {false, true}) {
@@ -3930,6 +4026,26 @@ static void CheckAppend() {
     const auto stopped = RunToHold(session, 2, rng, true);
     assert(stopped.done && !stopped.held && stopped.tokens.back() == held.tokens[3]);
     r.stop_ids.clear();
+  }
+  {
+    // The slot keeps the context of its open, also when the append names no context.
+    HotPathPagedMock model;
+    NemoSession session(model, 1024, true, 0, false, 2);
+    std::mt19937 rng(10);
+    auto small = r;
+    small.pause_at = 3;
+    small.slot_context = 128;
+    session.Open(1, small);
+    const auto held = RunToHold(session, 1, rng, true);
+    auto next = small;
+    next.pause_at = next.slot_context = 0;
+    next.ids.insert(next.ids.end(), held.tokens.begin(), held.tokens.end());
+    next.ids.resize(120, 5);
+    next.max_tokens = 10;
+    Refused([&] { session.AppendTokens(1, next); });
+    next.max_tokens = 9;
+    session.AppendTokens(1, next);
+    assert(RunToHold(session, 1, rng, true).tokens == ColdTurn<HotPathPagedMock>(next, true, rng));
   }
   {
     // A full pool refuses the append and keeps the held slot. The append succeeds after the peer closes.
@@ -3994,6 +4110,8 @@ int main(int argc,char** argv) {
     return 0;
   }
   CheckAppend();
+  CheckAppendRouterBias();
+  CheckAppendDuringSpill();
   CheckRoutedReplies();
   for (bool paged : {false, true}) {
     RoutedModel model;

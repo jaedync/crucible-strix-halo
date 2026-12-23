@@ -8,7 +8,7 @@ pub const PREFIXES: [&str; 3] =
     ["duplicate request field: ", "MTP cache allocation failed: ", "MTP cache initialization failed: "];
 
 /// server/engine_messages.py: KNOWN
-pub const KNOWN: [&str; 383] = [
+pub const KNOWN: [&str; 384] = [
     "--dflash is only supported on Qwen4 GPU builds",
     "--kv-cold-max-idle-seconds must be finite and nonnegative",
     "--kv-cold-max-idle-seconds needs idle contraction (--kv-idle-shrink-seconds above 0)",
@@ -244,6 +244,7 @@ pub const KNOWN: [&str; 383] = [
     "packed verify rows must be 8 to 32",
     "paged KV max_slots must be in [1,16]",
     "pause_at must be positive and below max_tokens",
+    "pause_at needs the default numerics",
     "penalized request without a penalty history",
     "penalty history has no such output token",
     "penalty prompt boundary is outside the IDs",
@@ -447,7 +448,7 @@ mod tests {
 
     #[test]
     fn test_known_messages_are_sorted() {
-        assert_eq!(KNOWN.len(), 383);
+        assert_eq!(KNOWN.len(), 384);
         assert!(KNOWN.windows(2).all(|w| w[0] < w[1]), "sorted for the binary search");
     }
 
