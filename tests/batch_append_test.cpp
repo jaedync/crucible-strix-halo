@@ -34,7 +34,9 @@ void Refused(F&& f, const std::string& text) {
 
 struct HashEngine : MockEngine {
   std::map<int, int> pending;  // per slot: verified rows whose recurrent state the next pass must replay
-  int rows_run = 0;
+  int rows_run = 0, route = 0;
+  std::map<int, std::vector<int>> routes;  // per slot: the expert count of each live row
+  void SetPhaseRouting(int experts, bool) { route = experts; }
   int Length() const {
     const auto found = histories.find(selected);
     return found == histories.end() ? 0 : int(found->second.size());
@@ -47,10 +49,11 @@ struct HashEngine : MockEngine {
   void Row(int slot, int id) {
     CHECK(size_t(StreamCapacity(slot)) > histories[slot].size());
     histories[slot].push_back(id);
+    routes[slot].push_back(route);
     last.push_back(Next(slot));
     ++rows_run;
   }
-  void Reset() { MockEngine::Reset(); pending[selected] = 0; }
+  void Reset() { MockEngine::Reset(); pending[selected] = 0; routes[selected].clear(); }
   std::vector<int> Forward(const int* ids, int rows, int replay, int) {
     CHECK(replay == pending[selected]);
     pending[selected] = 0;
@@ -315,10 +318,12 @@ void TestRefusalsKeepTheSlotHeld() {
 void TestAnAppendKeepsTheThinkingRoute() {
   Rig rig(1);
   // The request lines of the server: the parser puts the phases in the state tenant, and the close changes them.
-  const auto wire = [](const std::vector<int>& ids, const std::string& phases) {
+  int end_id = 14;
+  const auto wire = [&](const std::vector<int>& ids, const std::string& phases) {
     std::string line = R"({"ids":[)";
     for (size_t i = 0; i < ids.size(); ++i) line += (i ? "," : "") + std::to_string(ids[i]);
-    return ParseServeRequest(line + R"(],"max_tokens":12,"spec":0,"think_moe_top_k":12,"think_end_id":14,)" + phases + "}", 64);
+    return ParseServeRequest(line + R"(],"max_tokens":12,"spec":0,"think_moe_top_k":12,"think_end_id":)" +
+                             std::to_string(end_id) + "," + phases + "}", 64);
   };
   const auto first = wire({3}, R"("in_thinking":1,"pause_at":4)");
   rig.session.Open(5, first, true);
@@ -339,10 +344,30 @@ void TestAnAppendKeepsTheThinkingRoute() {
   bad.think_moe_alpha_norm = !bad.think_moe_alpha_norm;
   Refused([&] { rig.session.Append(5, bad); }, "cannot change");
   bad = next;
-  bad.think_moe_end = int64_t(first.ids.size());
+  // The slot has 4 live rows: the prompt and all thought tokens but the last. One native row among them is too many.
+  bad.think_moe_end = 3;
   Refused([&] { rig.session.Append(5, bad); }, "cannot change");
   rig.session.Append(5, next);
   CHECK(!rig.Prompt(5).empty());
+  const auto& routes = rig.engine.routes.at(0);
+  CHECK(routes.size() > ids.size());
+  for (size_t row = 0; row < routes.size(); ++row) CHECK((routes[row] == 12) == (row < ids.size() - 1));
+
+  // The boundary can be the first row that has not run.
+  rig.session.Open(6, first, true);
+  CHECK(rig.Prompt(6) == thought);
+  rig.session.Append(6, wire(ids, R"("in_thinking":0,"think_moe_end":4)"));
+  rig.Prompt(6);
+  for (size_t row = 0; row < rig.engine.routes.at(0).size(); ++row) CHECK((rig.engine.routes.at(0)[row] == 12) == (row < 4));
+
+  // The model ended its thought before the hold, so the last held row is native. No route of a new line fits.
+  end_id = thought[1];
+  CHECK(thought[0] != end_id);
+  rig.session.Open(7, wire({3}, R"("in_thinking":1,"pause_at":4)"), true);
+  CHECK(rig.Prompt(7) == thought);
+  Refused([&] { rig.session.Append(7, wire(ids, R"("in_thinking":1)")); }, "cannot change");
+  Refused([&] { rig.session.Append(7, wire(ids, closed)); }, "cannot change");
+  rig.session.ReleaseHold(7);
 }
 
 // The slot points of the answer belong to another turn than those of the thought, as with a new request.

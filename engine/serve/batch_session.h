@@ -2968,11 +2968,14 @@ class BatchSession {
                       return a.digest == b.digest && a.offset == b.offset && a.End() == b.End();
                     }))
       throw RecoverableOpenError("append cannot change the tenant, mode, addons, images or cache use of the held request");
-    // The live thinking rows ran with the expert route of the old request: the new one must name it for all of them.
+    // The new request must name the expert route that each live row ran with. In the thinking phase, all of them had the
+    // route of the thought. Later, only the same phases describe them, and a request that still thinks does not.
     const size_t live = prompt + old.output.size() - 1;
+    const bool same_routes = old.phase == sampling::Phase::Thinking
+                                 ? request.in_thinking || request.think_moe_end >= int64_t(live)
+                                 : same_tenant && !request.in_thinking;
     if (request.think_moe_top_k != old.options.think_moe_top_k ||
-        request.think_moe_alpha_norm != old.options.think_moe_alpha_norm ||
-        (!same_tenant && (old.phase != sampling::Phase::Thinking || request.think_moe_end < int64_t(live))))
+        request.think_moe_alpha_norm != old.options.think_moe_alpha_norm || (routed && !same_routes))
       throw RecoverableOpenError("append cannot change the experts of the held request's rows");
   }
   void ValidateRequest(const ServeRequest& request) const {
