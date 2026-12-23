@@ -8,7 +8,7 @@
 //   - Only 16 state VGPRs/thread (~64 VGPRs total -> 4 blocks/CU, all 128 blocks resident at once for R <= 8).
 //   - Pipelined 1-LDS-barrier-per-row recurrence over KR = replay + R rows (up to 31 LDS rows).
 //   - Last finishing column-block per (span, head) runs RMSNorm + Sigmoid(z) + Wht128 -> xh_out.
-//   - The 16-slot qkv ring limits CRUCIBLE_SPEC_SPAN to 13 even with the 16-row specialization.
+//   - Rows 13..15 of a span write hist_side: the 16-slot qkv ring keeps the 3 rows before the span.
 //   - CRUCIBLE_EXACT=1 keeps GdnVerifyKernel / GdnKernel for 0-ULP reference parity.
 #pragma once
 
@@ -56,7 +56,6 @@ __global__ void __launch_bounds__(256) GdnVerifySplitKernel(Args args, GdnSplitS
   static_assert(sizeof(StateT) == sizeof(float) || sizeof(StateT) == sizeof(uint16_t));
   static_assert(MAX_R == 8 || MAX_R == 16);
   constexpr bool kBf16State = sizeof(StateT) == sizeof(uint16_t);
-  constexpr int PEND = kGdnPendRows<Args>;
 
   const GdnArgs a = GdnRowArgs(args, blockIdx.z);
   const int h = blockIdx.x;
@@ -101,7 +100,7 @@ __global__ void __launch_bounds__(256) GdnVerifySplitKernel(Args args, GdnSplitS
   // Load replay rows from a.pend (zero DRAM loads when a.replay == 0).
   if (a.replay > 0) {
     for (int i = 0; i < a.replay; ++i) {
-      const float* pe = a.pend + ((size_t)h * PEND + i) * kPend;
+      const float* pe = a.pend + GdnPendAt<Args>(h, i);
       if (t < 128) L.k[i][t] = pe[t];
       if (w == 0) L.v[i][lane] = pe[128 + j_col];
       if (t < 2) L.dec[i][t] = pe[256 + t];
@@ -188,7 +187,7 @@ __global__ void __launch_bounds__(256) GdnVerifySplitKernel(Args args, GdnSplitS
   // Write each column-block's disjoint pending v slice now (k and dec are shared across cb=0..3
   // and written in Step 3 by is_last after all 4 blocks finish reading a.pend).
   for (int r = a.commit; r < a.R; ++r) {
-    float* pe = a.pend + ((size_t)h * PEND + (r - a.commit)) * kPend;
+    float* pe = a.pend + GdnPendAt<Args>(h, r - a.commit);
     const int i = a.replay + r;
     if (w == 0) pe[128 + j_col] = L.v[i][lane];
   }
@@ -310,7 +309,7 @@ __global__ void __launch_bounds__(256) GdnVerifySplitKernel(Args args, GdnSplitS
 
   // All 4 column-blocks finished reading a.pend before Step 3; write shared k and dec safely now.
   for (int r = a.commit; r < a.R; ++r) {
-    float* pe = a.pend + ((size_t)h * PEND + (r - a.commit)) * kPend;
+    float* pe = a.pend + GdnPendAt<Args>(h, r - a.commit);
     const int i = a.replay + r;
     if (t < 128) pe[t] = L.k[i][t];
     if (t < 2) pe[256 + t] = L.dec[i][t];

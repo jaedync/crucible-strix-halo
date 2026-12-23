@@ -45,7 +45,7 @@ inline constexpr StateSwitchRule kStateSwitchRules[] = {
   {"CRUCIBLE_QSA_CAPTURE_INDEX_ONLY", true, "capture of attention tensors; it can select another QSA path while it runs, so a state written under capture stays apart"},
   {"CRUCIBLE_ROUTE_DUMP", false, "appends the MoE routing records to a file; reads only"},
   {"CRUCIBLE_SERVE_PROFILE", false, "packed-pass timings on stderr"},
-  {"CRUCIBLE_SPEC_SPAN", true, "a span above 8 rows gives every sequence 16 pending GDN rows a head (the stored fixed state grows) and a session tail up to 13 replay rows, so a state of one value does not restore under another"},
+  {"CRUCIBLE_SPEC_SPAN", true, "a span above 8 rows gives every sequence 16 pending GDN rows a head (the stored fixed state grows) and a session tail up to 15 replay rows, so a state of one value does not restore under another"},
   {"CRUCIBLE_SPEC_STATS", false, "draft counts on stderr"},
   {"CRUCIBLE_STATE_CACHE", false, "row policy state cache level; schedule only"},
   {"CRUCIBLE_STATIC_CACHE", false, "row policy static cache level; schedule only"},

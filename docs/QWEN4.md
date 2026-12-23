@@ -131,9 +131,11 @@ projection `WaveSumScaled`, BF16 `o_proj` quarter-accumulator merge for `R = 5..
     EXL3 `4.08 bpw`, 4 sessions matched 1 session (32 of 32) and repeated 1-session runs matched (32 of 32).
   - Long-context batching: EXL3 `5.05 bpw`, 4 streams with 16K prompts (`128` output tokens, `--spec 0`,
     `--prefill 0 --chunk 8`): all 4 streams matched single-stream token IDs.
-- **Known limit (`CRUCIBLE_SPEC_SPAN=13`):** FP8 span 13 matched span 8 on 32 of 32 requests. EXL3 `4.08 bpw` span 13
-  matched span 8 on only 1 of 32 requests (at span 13, 4 sessions still matched 1 session). It was not bit-exact in
-  `v0.42.8` either; the remaining cause is under investigation.
+- **Verify spans of 9 to 16 rows (`CRUCIBLE_SPEC_SPAN`, default 16):** On EXL3 `4.08 bpw`, `tests/spec_span_parity_gpu_test.hip`
+  compares all logits of 192 generated rows for each span of 2 to 16 rows, with rejected drafts and with a save and a
+  restore of the conversation state. In default mode, each span of 9 to 16 rows gives the bits of an 8-row span. With
+  `CRUCIBLE_EXACT=1`, each span of 2 to 16 rows gives the bits of one-row decode. In `v0.42.9`, a double rounding in
+  `GdnVerifyKernel` made span 13 match span 8 on 1 of 32 requests (`tests/test_gdn_verify_qwen4_isa.py` guards it).
 - **Speed ratios (balanced profile, median of 4 interleaved pairs, `v0.42.9 / v0.42.8`):** batch decode `B = 1 / 4 / 8`:
   `1.000 / 1.000 / 0.996`; server at 1 session (default speculation): FP8 `0.995`, `4.08` `0.998`; server at 4 sessions
   (default speculation): FP8 `0.972`, `4.08` `1.017`. The FP8 ratios compare different generated text at 1 and 4

@@ -148,8 +148,9 @@ class SampledGeneration {
         ctoks_.back() = result_.ids.back();
       } else { copy_(stk_, carry_, kWide); ctoks_ = {result_.ids.back()}; }
     }
-    const int copy_span = CopyDepth(eng_, o_.lookup, o_.spec > 0 && !o_.dflash_draft && !o_.conversation);
+    copy_rule_ = RunCopySpan(eng_, o_.lookup, o_.spec > 0 && !o_.dflash_draft && !o_.conversation);
     while (!Done()) {
+      const int copy_span = copy_rule_.Depth();
       if (o_.spec == 0 && !(o_.dflash_draft && o_.lookup > 1)) { Serial(); continue; }
       const int bound = o_.dflash_draft
           ? std::min(std::max(o_.spec, o_.lookup), std::max(0, eng_.Context() - int(eng_.Length()) - 1))
@@ -405,6 +406,7 @@ class SampledGeneration {
     if (proposals.lookup) {
       result_.lookup_accepted += accepted;
       history_.ObserveCopy(depth, accepted);
+      copy_rule_.Observe(depth, accepted);
     }
     ++result_.forwards;
     metrics_.Accepted(depth, accepted);
@@ -422,6 +424,7 @@ class SampledGeneration {
   std::optional<int> first_;  // the first token, drawn when the prompt's last row is on the host
   sampling::PenaltyHistory penalties_;  // inactive for neutral options
   LookupIndex history_;
+  CopySpan copy_rule_;
   std::vector<int> ctoks_;
   std::vector<float> tail_logits_;
   ConversationResume resume_;

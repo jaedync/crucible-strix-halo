@@ -5,6 +5,7 @@
 #include "../gfx1151/common.h"
 #include "../exl3/exl3.h"
 #include "cache_storage.h"
+#include "gdn_pend.h"
 #include "gdn_state_bf16.h"
 #include "moe_routing_config.h"
 #include "nonfinite_probe.h"
@@ -498,9 +499,9 @@ __device__ __forceinline__ GdnArgs GdnRowArgs(PackedStateArgs<GdnArgs, N> a, uns
   return a.rows[row];
 }
 
-// The arguments of GdnKernel for the sequences of an engine with a verify span (CRUCIBLE_SPEC_SPAN,
-// runtime/spec_span.h): the same fields, but a.pend holds 16 pending rows per head. A type of its own keeps
-// the names and the code of the default GdnKernel instances (kMaxRows pending rows) those of trunk.
+// The arguments of GdnKernel for a pass that writes or reads more than kMaxRows pending rows (WidePend,
+// gdn_pend.h): the same fields, but rows 8..15 of a.pend are in a second part (SpanPendRow). A type of its
+// own keeps the names and the code of the default GdnKernel instances those of trunk.
 struct GdnSpanArgs { GdnArgs a; };
 struct GdnSpanPackedArgs { PackedStateArgs<GdnArgs, kMaxStreams> p; };
 // Wrapper arg types for SiLU output gate (Qwen4-27B dense when output_gate_type is "silu").
@@ -514,6 +515,12 @@ __device__ __forceinline__ GdnArgs GdnRowArgs(GdnSiluPackedArgs a, unsigned row)
 template <class Args> inline constexpr int kGdnPendRows = kMaxRows;
 template <> inline constexpr int kGdnPendRows<GdnSpanArgs> = 2 * kMaxRows;
 template <> inline constexpr int kGdnPendRows<GdnSpanPackedArgs> = 2 * kMaxRows;
+// The offset of pending row `row` of head `head` in a.pend.
+template <class Args>
+__device__ __forceinline__ size_t GdnPendAt(int head, int row) {
+  if constexpr (kGdnPendRows<Args> == kMaxRows) return ((size_t)head * kMaxRows + row) * kPend;
+  else return SpanPendRow(kGdnHeads, head, row) * kPend;
+}
 template <class Args> inline constexpr bool kGdnSiluGate = false;
 template <> inline constexpr bool kGdnSiluGate<GdnSiluArgs> = true;
 template <> inline constexpr bool kGdnSiluGate<GdnSiluPackedArgs> = true;
@@ -522,7 +529,6 @@ template <int CACHE = 0, bool STREAM_STORE = false, class Args = GdnArgs, class 
 __global__ void __launch_bounds__(256) GdnKernel(Args args) {
   static_assert(sizeof(StateT) == sizeof(float) || sizeof(StateT) == sizeof(uint16_t));
   constexpr bool kBf16State = sizeof(StateT) == sizeof(uint16_t);
-  constexpr int PEND = kGdnPendRows<Args>;  // pending rows per head in a.pend
   const GdnArgs a = GdnRowArgs(args, blockIdx.y);
   PublishWeights(a.ab);
   __shared__ float qs[128], ks[128], red[8], ob[128], part[2][128];
@@ -566,7 +572,7 @@ __global__ void __launch_bounds__(256) GdnKernel(Args args) {
   // update they computed there, so rollback costs no state traffic and the
   // committed state is bitwise what serial decoding would hold.
   for (int i = 0; i < a.replay; ++i) {
-    const float* pe = a.pend + ((size_t)h * PEND + i) * kPend;
+    const float* pe = a.pend + GdnPendAt<Args>(h, i);
     if (t < 128) ks[t] = pe[t];
     __syncthreads();
     const float decay = pe[256], beta = pe[257], cv = pe[128 + j];
@@ -641,7 +647,7 @@ __global__ void __launch_bounds__(256) GdnKernel(Args args) {
     const float decay = expf(A * softplus);
     const float beta = Sigmoid(pb);
     if (r >= a.commit) {
-      float* pe = a.pend + ((size_t)h * PEND + (r - a.commit)) * kPend;
+      float* pe = a.pend + GdnPendAt<Args>(h, r - a.commit);
       if (t < 128) {
         pe[t] = ks[t];
         pe[128 + t] = cv;

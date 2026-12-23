@@ -2415,8 +2415,8 @@ mod tests {
         // ServeBytes charges 20,741,830,656 bytes with one short slot, or 19,211,008,000 with bounded MTP.
         // Charge 428,371,200 more bytes for phase routes. Spans above eight double the pending GDN rows.
         let expected = match std::env::var("CRUCIBLE_SPEC_SPAN").as_deref() {
-            Ok("9" | "10" | "11" | "12" | "13" | "14" | "15" | "16") => [0, 260, 1720],
-            _ => [0, 290, 1750],
+            Ok("8") => [0, 290, 1750],
+            _ => [0, 260, 1720],
         };
         assert_eq!([cache(false, "0"), cache(true, "0"), cache(true, "4096")], expected);
 

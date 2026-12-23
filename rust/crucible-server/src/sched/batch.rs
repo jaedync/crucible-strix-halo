@@ -65,11 +65,8 @@ pub const PING_IDLE_SECONDS: f64 = 10.0;
 /// server/batch_backend.py: _fail_all
 pub const WORKER_FAILED: &str = "The batch worker failed. Restart the server and check its stderr log.";
 
-/// server/batch_backend.py: spec_span_rows. The verify span that the engine runs with (CRUCIBLE_SPEC_SPAN).
+/// The verify span that the engine runs with (CRUCIBLE_SPEC_SPAN; engine/runtime/spec_span.h). Unset is 16 rows.
 pub fn spec_span_rows(setting: &str) -> usize {
-    if setting.is_empty() {
-        return PASS_ROWS as usize;
-    }
     match (PASS_ROWS..=SPEC_SPAN_MAX as i64).find(|n| n.to_string() == setting) {
         Some(n) => n as usize,
         None => SPEC_SPAN_MAX,

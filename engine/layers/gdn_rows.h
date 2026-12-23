@@ -9,8 +9,7 @@
 
 namespace crucible {
 
-// GdnKernel with a pending-row stride of 16 rows per head: the sequences of an engine with a single-session verify
-// span (CRUCIBLE_SPEC_SPAN, runtime/spec_span.h). The engine refuses CRUCIBLE_GDN_VERIFY with a span.
+// GdnKernel for a pass that writes or reads more than kMaxRows pending rows (WidePend, gdn_pend.h).
 // Args: GdnSpanArgs (one sequence, grid 48) or GdnSpanPackedArgs (one grid row per span).
 template <class Args>
 inline void LaunchGdnSpan(const Args& a, dim3 grid, int state_cache, hipStream_t stream = 0, bool state_bf16 = false) {
@@ -26,12 +25,11 @@ inline void LaunchGdnSpan(const Args& a, dim3 grid, int state_cache, hipStream_t
   else GdnKernel<0, false, Args><<<grid, 256, 0, stream>>>(a);
 }
 
-// state_cache as LayerGroups. pend_rows: the pending rows per head of the sequence (kMaxRows, or kPackedRows with a
-// verify span). state_bf16: opt-in BF16 recurrent state storage (CRUCIBLE_GDN_STATE_BF16=1).
+// state_cache as LayerGroups. state_bf16: opt-in BF16 recurrent state storage (CRUCIBLE_GDN_STATE_BF16=1).
 // CRUCIBLE_GDN_VERIFY=N runs GdnVerifyKernel (bitwise equal) at N or more rows.
-inline void LaunchGdnCore(const GdnArgs& a, int state_cache, hipStream_t stream = 0, int pend_rows = kMaxRows,
+inline void LaunchGdnCore(const GdnArgs& a, int state_cache, hipStream_t stream = 0,
                           bool state_bf16 = false) {
-  if (pend_rows != kMaxRows) LaunchGdnSpan(GdnSpanArgs{a}, dim3(kGdnHeads), state_cache, stream, state_bf16);
+  if (WidePend(a.R, a.replay)) LaunchGdnSpan(GdnSpanArgs{a}, dim3(kGdnHeads), state_cache, stream, state_bf16);
   else if (!a.ab_delta && GdnVerifyOn(a.R)) LaunchGdnVerify(a, 1, state_cache, stream, state_bf16);
   else if (state_bf16) {
     if (state_cache == 6) GdnKernel<4, true, GdnArgs, uint16_t><<<kGdnHeads, 256, 0, stream>>>(a);
