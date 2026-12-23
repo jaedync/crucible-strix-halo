@@ -636,6 +636,7 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
     kopts.cache_budget_bytes =
         settings.cache_mib > 0 ? (size_t(settings.cache_mib) << 20) : std::max<size_t>(size_t(512) << 20, 4u * geom.kda_checkpoint_bytes);
     kopts.idle_shrink_seconds = settings.kv_idle_shrink_seconds;
+    kopts.cold_max_idle_seconds = settings.kv_cold_max_idle_seconds;
     kopts.mtp_enabled = mtp_enabled_;
     kopts.state_dir = settings.state_dir;
     kopts.state_disk_gib = settings.state_disk_gib;

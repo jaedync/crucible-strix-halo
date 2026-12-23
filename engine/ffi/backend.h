@@ -84,6 +84,7 @@ struct SessionConfig {
   uint32_t kv_min_segments = 0;       // 0 => default 2 (lean startup).
   uint32_t kv_max_segments = 0;       // 0 => auto-fit from host UMA headroom.
   double kv_idle_shrink_seconds = 45.0;  // Zero disables idle contraction, not pressure relief.
+  double kv_cold_max_idle_seconds = 0.0;  // Zero keeps cold pages through idle contraction.
   // Internal C++ test toggle (no CLI/env switch): false keeps flat slots for bit-exact parity tests.
   bool kv_pool_enabled = true;
   std::string state_dir;           // Optional async SSD spill directory (--state-dir).
@@ -232,13 +233,21 @@ inline int ParseServeDiskLimit(int (*parse)(std::string_view), std::string_view 
   }
 }
 
-inline double ParseKvIdleShrinkSeconds(std::string_view value) {
+inline double ParseKvSeconds(std::string_view value, const char* error) {
   double seconds = 0;
   const auto end = value.data() + value.size();
   const auto parsed = std::from_chars(value.data(), end, seconds);
   if (parsed.ec != std::errc{} || parsed.ptr != end || !std::isfinite(seconds) || seconds < 0.0)
-    throw ServeEnded(CRUCIBLE_E_INVALID_ARGUMENT, 2, "--kv-idle-shrink-seconds must be finite and nonnegative");
+    throw ServeEnded(CRUCIBLE_E_INVALID_ARGUMENT, 2, error);
   return seconds;
+}
+
+inline double ParseKvIdleShrinkSeconds(std::string_view value) {
+  return ParseKvSeconds(value, "--kv-idle-shrink-seconds must be finite and nonnegative");
+}
+
+inline double ParseKvColdMaxIdleSeconds(std::string_view value) {
+  return ParseKvSeconds(value, "--kv-cold-max-idle-seconds must be finite and nonnegative");
 }
 
 class ServeBackend {

@@ -17,6 +17,9 @@ Set a positive value to make idle sessions eligible for eviction after that many
 
 With normal memory headroom, idle contraction keeps cached prefixes in RAM, even without `--state-dir`.
 The paged KV pool can release unused capacity after 45 seconds.
+Use `--kv-cold-max-idle-seconds N` to let idle contraction also evict prefixes that no request used for N seconds.
+The default, `0`, keeps them. A later turn of an evicted conversation computes its prompt again,
+unless `--state-dir` has a copy.
 Use `--kv-idle-shrink-seconds 0` to disable idle contraction.
 Use `--kv-min-segments N` to keep at least N segments resident, subject to the memory limit.
 

@@ -225,6 +225,18 @@ Phase 2C replaces the monolithic startup KV slab with chunked dynamic GPU segmen
 - **Idle contraction**: `--kv-idle-shrink-seconds` sets the delay in seconds (default `45`, `0` disables it).
   Active and cold pages together must occupy at most half the capacity of the remaining segments throughout the delay.
   The last segment must contain no cold pages. Active pages must fit in free space in earlier segments.
+- **Age limit for cold pages**: `--kv-cold-max-idle-seconds N` lets idle contraction evict cold pages that no request
+  used for `N` seconds. The default, `0`, keeps cold pages until memory pressure or an allocation needs the space.
+  A cache hit or a reload from disk restarts the age of the pages that it uses. The limit needs idle contraction, so the server refuses it
+  together with `--kv-idle-shrink-seconds 0`.
+  - The age counts from the first maintenance step that sees the page cold, so a page never expires early.
+    An idle server does this step about every 10 seconds. A `GET /v1/crucible/kv-pool` request also does it
+    when no request is open.
+  - Expired pages do not count toward the half-capacity rule and do not keep the last segment.
+    When the idle delay is also over and no request is active, the pool releases all unused segments in one step,
+    down to the segment floor. With active requests, it releases one segment per idle delay.
+  - Expired pages stay usable until contraction or an allocation takes them. Contraction evicts them without a disk
+    write and counts them in `stats.idle_shrink_evicted_pages`.
 - **Memory pressure**: the pool can contract immediately when available memory falls below the reserve or memory PSI `some avg10` reaches `10`.
   The pool can evict cold subtrees without a disk write. It relocates active pages before it releases a segment.
   The counters in `stats` count all cold pages that contraction evicts, including descendants in other segments.
