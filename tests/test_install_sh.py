@@ -748,13 +748,16 @@ def cut_points(text):
 
 
 def _brace_guarded_cut_points(text):
-    """For a script wrapped in one top-level `{ ... }` group, return every cut point that could possibly finish or
-    precede that group: every cut before `{`, every cut right after each `}` (and the end of its line plus the next
-    line's first word), every byte of the last two lines, and periodic interior line starts. Returns None if TEXT is
-    not wrapped in a single `{ ... }` group (caller falls back to exhaustive cut_points(text))."""
+    """For a script wrapped in one top-level `{ ... }` group, return (points, guarded_boundary):
+    - every cut point before and on the opening `{` line (catches any command placed before `{`),
+    - every single `}` character in (first_code, last_code) with zero regex masking (a `{ ... }` group
+      cannot close early without parsing a `}` token; any premature closure exits 0 at that cut),
+    - every byte of the line before the final `}` up through the byte right before the final `}`,
+    - periodic interior line starts.
+    Returns (None, None) if TEXT is not wrapped in `{ ... }` (caller runs exhaustive cut_points(text))."""
     lines = text.splitlines(keepends=True)
     if not lines:
-        return None
+        return None, None
     offsets = []
     pos = 0
     for ln in lines:
@@ -763,10 +766,12 @@ def _brace_guarded_cut_points(text):
     first_code = next((idx for idx, (_, _, ln) in enumerate(offsets) if ln.strip() and not ln.lstrip().startswith("#")), None)
     last_code = next((idx for idx in range(len(offsets) - 1, -1, -1) if offsets[idx][2].strip()), None)
     if first_code is None or last_code is None:
-        return None
+        return None, None
     if offsets[first_code][2].strip() != "{" or offsets[last_code][2].strip() != "}":
-        return None
+        return None, None
 
+    guarded_boundary = offsets[first_code][1]
+    last_brace_pos = offsets[last_code][0]
     pts = set()
     # 1. Every cut point up through the opening `{` line (catches any command placed before `{`).
     for idx in range(first_code + 1):
@@ -774,33 +779,23 @@ def _brace_guarded_cut_points(text):
         word = re.match(r"[ \t]*[^\s;(){}|&<>]*", ln)
         pts.update(range(start, start + word.end() + 1))
         pts.add(end)
-    # 2. Every non-expansion `}` in the body before the final closing `}`: a `{ ... }` group cannot finish and
-    #    execute without parsing a `}` reserved-word token (parameter expansions `${...}` cannot close a group).
+    # 2. Every single `}` character in the body before the final closing `}` (zero regex masking).
     for idx in range(first_code + 1, last_code):
-        start, end, ln = offsets[idx]
-        masked = re.sub(r"\$\{[^{}]*\}", lambda m: " " * len(m.group(0)), ln)
-        if "}" in masked:
+        start, _, ln = offsets[idx]
+        if "}" in ln:
             search = 0
             while True:
-                hit = masked.find("}", search)
+                hit = ln.find("}", search)
                 if hit < 0:
                     break
                 pts.add(start + hit + 1)
-                if start + hit + 2 <= offsets[last_code][0]:
-                    pts.add(start + hit + 2)
                 search = hit + 1
-            if end <= offsets[last_code][0]:
-                pts.add(end)
-            if idx + 1 < last_code:
-                nstart, _, nln = offsets[idx + 1]
-                word = re.match(r"[ \t]*[^\s;(){}|&<>]*", nln)
-                pts.update(range(nstart, nstart + word.end() + 1))
         elif (idx - first_code) % 50 == 0:
             pts.add(start)
     # 3. Every byte of the line before the final `}` up through the byte right before the final `}`.
     tail_start = offsets[max(0, last_code - 1)][0]
-    pts.update(range(tail_start, offsets[last_code][0] + 1))
-    return sorted(p for p in pts if p <= offsets[last_code][0])
+    pts.update(range(tail_start, last_brace_pos + 1))
+    return sorted(p for p in pts if p <= last_brace_pos), guarded_boundary
 
 
 def quiet_line(line):
@@ -811,13 +806,13 @@ def quiet_line(line):
 
 
 def cuts_that_run(text, workdir):
-    """The cuts of TEXT after which bash ran a line: output, or an exit code other than 0 (only comments) or 2 (a
-    syntax error at the end). PATH is an empty folder, so a command prints "command not found" and runs nothing."""
+    """The cuts of TEXT after which bash ran a line (or closed an outer `{ ... }` group early).
+    PATH is an empty folder, so any executed external command prints 'command not found'."""
     empty = Path(workdir) / "empty-path"
     empty.mkdir(exist_ok=True)
     env = {"PATH": str(empty), "HOME": str(empty), "LC_ALL": "C"}
     data = text.encode()
-    points = _brace_guarded_cut_points(text)
+    points, guarded_boundary = _brace_guarded_cut_points(text)
     if points is None:
         points = cut_points(text)
 
@@ -825,7 +820,13 @@ def cuts_that_run(text, workdir):
         r = subprocess.run(["/bin/bash", "-s", "--", "--yes"], input=data[:n], capture_output=True, env=env, cwd=empty,
                            timeout=60)
         err = [ln for ln in r.stderr.decode(errors="replace").splitlines() if ln.strip()]
-        ran = r.stdout or not ((r.returncode == 0 and not err) or (r.returncode == 2 and err and all(map(quiet_line, err))))
+        if guarded_boundary is not None and n >= guarded_boundary:
+            # Strictly inside an unclosed outer `{ ... }` group: bash MUST fail to parse at EOF (never exit 0).
+            eof_quote_err = r.returncode == 1 and any("unexpected EOF while looking for matching" in ln for ln in err)
+            safe = (not r.stdout) and bool(err) and all(map(quiet_line, err)) and (r.returncode == 2 or eof_quote_err)
+            ran = not safe
+        else:
+            ran = r.stdout or not ((r.returncode == 0 and not err) or (r.returncode == 2 and err and all(map(quiet_line, err))))
         return (n, data[max(0, n - 24):n].decode(errors="replace"), r.returncode, err[-2:]) if ran else None
 
     with concurrent.futures.ThreadPoolExecutor(min(8, os.cpu_count() or 4)) as pool:
@@ -879,9 +880,16 @@ class TruncatedScriptTest(InstallTestCase):
 
     def test_cuts_that_run_catches_code_before_brace_early_close_and_unwrapped_words(self):
         """Canary: prove the brace-guarded cut checker still fails red on every unsafe truncation pattern."""
-        self.assertTrue(cuts_that_run("#!/usr/bin/env bash\necho oops\n{\n:\n}\n", self.w.t))
-        self.assertTrue(cuts_that_run("#!/usr/bin/env bash\n{\necho oops\n}\n{\n:\n}\n", self.w.t))
-        self.assertTrue(cuts_that_run("#!/usr/bin/env bash\nsums_hash=1\n", self.w.t))
+        for label, sample in (
+            ("code before {", "#!/usr/bin/env bash\necho oops\n{\n:\n}\n"),
+            ("early close with command", "#!/usr/bin/env bash\n{\necho oops\n}\n{\n:\n}\n"),
+            ("early close + comment + var", "#!/usr/bin/env bash\n{\nf() { :; }\n}\n# comment\nsums_hash=1\n{\n:\n}\n"),
+            ("early close + blank + var + fn", "#!/usr/bin/env bash\n{\nf() { :; }\n}\n\nsums_hash=1\ng() {\n  :\n}\n"),
+            ("early close after quoted ${x", "#!/usr/bin/env bash\n{\nf() { :; }\n: '${x'; }\nsums_hash=1\n{\n:\n}\n"),
+            ("unwrapped first word", "#!/usr/bin/env bash\nsums_hash=1\n"),
+        ):
+            with self.subTest(label=label):
+                self.assertTrue(cuts_that_run(sample, self.w.t), f"missed unsafe truncation: {label}")
 
 
 class PackageTest(InstallTestCase):
