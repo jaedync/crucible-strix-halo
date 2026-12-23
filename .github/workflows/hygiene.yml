@@ -43,6 +43,7 @@ jobs:
           python3 -I tools/readme/readme_results.py --check
           python3 -I tools/readme/readme_charts.py --check
           python3 -I tools/readme/readme_budget.py
+          python3 -I tools/readme/bench_freshness.py
       - name: Gitleaks secret scan (pinned CLI binary)
         env:
           GITLEAKS_VERSION: '8.30.1'

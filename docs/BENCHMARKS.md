@@ -1098,3 +1098,17 @@ The suite's token checks cover selected Gate 3 cases only.
 Use the shared gate tool for complete engine qualification.
 It requires fresh full-size dumps, byte equality, complete IDs, and all three successful gates.
 Its bulk option also checks live decode and speculative continuation after prefill.
+
+## Benchmark freshness policy
+
+Benchmark refreshes do not block releases. A release ships after its build, register-spill, version, and hardware smoke gates pass.
+
+Run `python3 tools/readme/bench_freshness.py` to check [results.json](results.json) for stale families. The tool flags a model family as stale when any condition below holds:
+
+- One or more `perf` commits touched that family's engine files or shared hot paths since its recorded commit.
+- `VERSION` is at least `2` minor release trains ahead of the family's recorded release.
+- The family's recorded date is older than `14` days and an engine commit touched its paths.
+
+The tool exits `0` by default so CI and releases stay unblocked. Pass `--fail-on-stale` in periodic idle-host checks.
+
+During idle GPU time, refresh only stale families on the released binary with low-priority `tools/gpu-run` leases. Record optional per-family `measured_release`, `measured_commit`, and `measured_date` keys in [results.json](results.json) for `bench_freshness.py`. Update top-level `release` and `date` when all five families finish, then regenerate the SVG charts and [README.md](../README.md).
