@@ -1,4 +1,5 @@
 """Plain HTTP to the local server, with urllib."""
+import http.client
 import json
 import time
 import urllib.error
@@ -41,9 +42,10 @@ _DOWNLOAD_OPENER = urllib.request.build_opener(_HttpsOnly)
 
 
 class Http:
-    def download(self, url, out, start=None, end=None, timeout=600):
+    def download(self, url, out, start=None, end=None, timeout=600, limit=None, rate=None):
         """Write the bytes START..END (inclusive) of URL to OUT, a binary file that the caller opened (through its Sandbox).
-        Returns (status, bytes written); (0, 0) when no server answered."""
+        Returns (status, bytes written); (0, 0) when no server answered. LIMIT: a longer body stops with status 413.
+        RATE: at most this many bytes a second."""
         headers = {"User-Agent": "crucible-setup"}
         if start is not None:
             headers["Range"] = f"bytes={start}-{end}"
@@ -51,15 +53,20 @@ class Http:
         try:
             with _DOWNLOAD_OPENER.open(urllib.request.Request(url, headers=headers), timeout=timeout) as resp:
                 while True:
+                    began = time.monotonic()
                     chunk = resp.read(1 << 20)
                     if not chunk:
                         break
+                    if limit is not None and written + len(chunk) > limit:
+                        return 413, written
                     out.write(chunk)
                     written += len(chunk)
+                    if rate:  # each chunk pays for itself, so a stall gives no credit for a burst
+                        time.sleep(max(0.0, len(chunk) / rate - (time.monotonic() - began)))
                 return resp.status, written
         except urllib.error.HTTPError as exc:
             return exc.code, 0
-        except (OSError, ValueError):
+        except (OSError, ValueError, http.client.HTTPException):
             return (0, 0) if written == 0 else (206, written)
 
     def get(self, url, timeout=5, key_file=None):

@@ -13,7 +13,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import hostcheck, keyfile, machine, options, packs, rocm, service, state_root, settings as settings_mod
+from . import hostcheck, keyfile, machine, options, packs, rocm, service, sidecars, state_root, settings as settings_mod
 from .files import Sandbox
 from .memfit import memory_advice
 from .measured import SERVER_FLAGS
@@ -1532,13 +1532,14 @@ def run_checks(host, s, measure=False, offer_private_runtime=True, nvme_read_che
         add("venv", "Python environment", "pass", str(s.venv))
     else:
         add("venv", "Python environment", "skip", "not made yet: ./crucible setup makes it" if s.needs_venv else
-            "not needed: only --ngram16 and --abliterated use it")
+            "not needed for these settings")
     out.extend(engine_results(s, rel=rel))
     if s.entry:
         _model_check(s, add, state, detail)
     _key_file_check(s, add)
     out.extend(ngram16_results(s))
     out.extend(ablation_results(s))
+    out.extend(trunk_results(s))
     return out
 
 
@@ -1554,6 +1555,21 @@ def ablation_results(s):
     return [CheckResult("abliterated", title, "fail", f"{s.ablation_file} is missing or has another sha256",
                         "Run ./crucible setup again: it downloads the sidecar again. Or turn it off: "
                         "./crucible setup --abliterated no", ("start",))]
+
+
+def trunk_results(s):
+    """The check of the full-k54 trunk (--nemo-trunk). The engine hashes the weights at its start, so this check reads
+    their size only."""
+    if not getattr(s, "full_trunk", False):
+        return []
+    title = "full-k54 trunk"
+    if sidecars.complete(sidecars.TRUNK, s.trunk_dir, quick=True):
+        return [CheckResult("nemo-trunk", title, "pass", str(s.trunk_dir))]
+    if not (s.work / "config.json").exists():
+        return [CheckResult("nemo-trunk", title, "skip", "not downloaded yet: ./crucible setup downloads it")]
+    return [CheckResult("nemo-trunk", title, "fail", f"{s.trunk_dir} is missing or incomplete",
+                        "Run ./crucible setup again: it downloads the files again. Or use the stock trunk: "
+                        "./crucible setup --nemo-trunk stock", ("start",))]
 
 
 def ngram16_results(s):

@@ -5,7 +5,7 @@ import os
 import sys
 from pathlib import Path
 
-from . import api_key_cmd, doctor, keyfile, logcause, machine, measured, options, packs, rocm, runtime, service, settings as settings_mod, steps, update
+from . import api_key_cmd, doctor, keyfile, launch, logcause, machine, measured, options, packs, rocm, runtime, service, settings as settings_mod, sidecars, steps, update
 from .host import Host
 from .commands import output_text
 from .settings import UNSET
@@ -135,8 +135,13 @@ def parser(repo=None):
                          "measured rows). The question of setup; with --yes and no --ngram16: the saved choice, else no")
     st.add_argument("--abliterated", choices=("yes", "no"), default=None,
                     help="also serve the abliterated mode (docs/ABLITERATED.md: a public sidecar, its measured costs and "
-                         "the responsibility note). The stock model stays the default of every request. The question of "
+                         "the responsibility note). For " + ", ".join(sidecars.ABLITERATED_MODELS) + ". The stock model "
+                         "stays the default of every request. The question of "
                          "setup (Enter means no); with --yes and no --abliterated: the saved choice, else no")
+    st.add_argument("--nemo-trunk", choices=(sidecars.TRUNK_STOCK, sidecars.TRUNK_FULL), default=None,
+                    help=f"the trunk weights of nemochonk. {sidecars.TRUNK_FULL}: a {sidecars.TRUNK.size / 1e9:.2f} GB download "
+                         "with higher precision, about 8.5%% slower decode of one stream. With --yes and no --nemo-trunk: "
+                         "the saved choice, else stock")
     st.add_argument("--download-anyway", action="store_true",
                     help="download the model also when a machine check failed (for example before the restart for the "
                          "kernel parameters). Without it, setup stops before the download, or asks")
@@ -217,6 +222,7 @@ def _build_settings(args, host, repo, **extra):
         bind=getattr(args, "bind", None), api_key=getattr(args, "api_key", None),
         allowed_hosts=getattr(args, "allowed_host", None),
         ngram16=_yes_no(getattr(args, "ngram16", None)), abliterated=_yes_no(getattr(args, "abliterated", None)),
+        nemo_trunk=getattr(args, "nemo_trunk", None),
         streams=getattr(args, "streams", None), ctx=getattr(args, "ctx", None), layout=getattr(args, "layout", None),
         jobs=getattr(args, "jobs", None), **extra)
 
@@ -260,12 +266,13 @@ def _ask_model(host, saved):
 
 
 def _choose_model(args, host, repo):
-    """The model of a setup run: --model, --pack or a Flash-Next option, else the question, else the saved model, else the first pick."""
+    """The model of a setup run: --model, --pack or an option of one model, else the question, else the saved model, else the first pick."""
     if args.model is not None or args.pack is not None:
         return
     saved = settings_mod.saved_model(repo)
-    if saved is None and (args.layout or args.ngram16 == "yes" or args.abliterated == "yes"):
-        return  # the option names Flash-Next: settings.build takes the pack of this machine
+    if saved is None and (args.layout or args.ngram16 == "yes" or args.nemo_trunk == sidecars.TRUNK_FULL
+                          or (args.abliterated == "yes" and args.yes)):
+        return  # the option names the model (settings.build). More models take --abliterated, so a terminal run asks
     if not args.yes:
         args.model = _ask_model(host, saved)
     elif saved is None and args.api_key and not args.smoke and args.service != "yes":
@@ -279,7 +286,7 @@ def _choose_model(args, host, repo):
                  f"License: {packs.CATALOG_BY_ALIAS[args.model].license}. Another one: --model ALIAS. None: --model none.")
 
 
-def _ask_modes(args, host, repo):
+def _ask_modes(args, host, repo, model):
     """The two optional Flash-Next modes. Asked until the config of a Flash-Next model holds an answer."""
     ask = host.prompt
     saved = settings_mod.load_saved(repo)
@@ -288,9 +295,26 @@ def _ask_modes(args, host, repo):
     if args.ngram16 is None and "ngram16" not in answered:
         host.out(options.NGRAM16_TEXT)
         args.ngram16 = "yes" if ask(options.NGRAM16_QUESTION, "n").strip().lower() in ("y", "yes") else "no"
-    if args.abliterated is None and "abliterated" not in answered:
-        host.out(options.ABL_TEXT)
-        args.abliterated = "yes" if ask(options.ABL_QUESTION, "n").strip().lower() in ("y", "yes") else "no"
+    _ask_abliterated(args, host, model, answered)
+
+
+def _ask_abliterated(args, host, model, answered):
+    if args.abliterated is None and "abliterated" not in answered and model in sidecars.ABLITERATED_MODELS:
+        host.out(options.ablation_text(model))
+        args.abliterated = "yes" if host.prompt(options.ABL_QUESTION, "n").strip().lower() in ("y", "yes") else "no"
+
+
+def _ask_sidecars(args, host, repo, model):
+    """The optional sidecars of a model of another family. Asked until the config of that model holds an answer."""
+    saved = settings_mod.load_saved(repo)
+    # The releases before --nemo-trunk saved "abliterated": false for these models with no question.
+    answered = saved if settings_mod.saved_model(repo, saved) == model and "nemo_trunk" in saved else {}
+    _ask_abliterated(args, host, model, answered)
+    if model != sidecars.TRUNK_MODEL or args.nemo_trunk is not None or "nemo_trunk" in answered:
+        return
+    host.out(options.TRUNK_TEXT)
+    while args.nemo_trunk not in (sidecars.TRUNK_STOCK, sidecars.TRUNK_FULL):
+        args.nemo_trunk = host.prompt(options.TRUNK_QUESTION, sidecars.TRUNK_STOCK).strip().lower()
 
 
 def _ask_folders(args, host, probe):
@@ -340,7 +364,9 @@ def _ask_settings(args, host, repo):
             answer = ask("Use an API key?", "no").strip().lower()
         args.api_key = answer in ("yes", "y")
     if probe.flashnext:
-        _ask_modes(args, host, repo)
+        _ask_modes(args, host, repo, probe.model)
+    else:
+        _ask_sidecars(args, host, repo, probe.model)
 
 
 def _validate(s, host):
@@ -375,6 +401,9 @@ def _none_ok(args, host, s):
 
 def _ready(host, s):
     host.out(f"Crucible is ready. Base URL: {s.base_url}/v1")
+    models = launch.advertised_models(host, s)
+    if models:
+        host.out("Models: " + ", ".join(models))
     host.out(keyfile.client_words(s))
     return 0
 
@@ -702,7 +731,7 @@ def main(argv=None, host=None, repo=None):
             host.out(settings_mod.write_limit_line(s))
         elif s.state_off_yarn:
             host.out(settings_mod.memory_only_line(s))
-        results = doctor.run_checks(host, s)
+        results = steps.run_checks(host, s)
         host.out(doctor.format_text(results))
         bad = steps.download_stoppers(results)
         if bad and s.entry is not None and not args.download_anyway:

@@ -221,9 +221,9 @@ class FakePrompt:
 
 
 class ModesNo(FakePrompt):
-    """A FakePrompt that gives the default (no) to the optional-mode questions of setup (the 16-bit n-gram table and the
-    abliterated mode). Setup asks them only while the config does not hold an answer, so a list answer would shift."""
-    MODES = ("Build the 16-bit n-gram table now?", "Turn on the abliterated mode")
+    """A FakePrompt that gives the default to the optional-mode questions of setup (the 16-bit n-gram table, the
+    abliterated mode and the trunk of nemochonk). Setup asks them only while the config does not hold an answer, so a list answer would shift."""
+    MODES = ("Build the 16-bit n-gram table now?", "Turn on the abliterated mode", "Trunk weights")
 
     def __call__(self, question, default=""):
         if question.startswith(self.MODES):

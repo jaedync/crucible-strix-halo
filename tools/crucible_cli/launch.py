@@ -103,6 +103,10 @@ def _family_command(s):
         argv += ["--streams", str(s.streams)]
     if s.ctx is not None:
         argv += ["--ctx", str(s.ctx)]
+    if s.abliterated:
+        argv += ["--ablate", str(s.ablation_file)]   # request mode: the stock model stays the default
+    if s.full_trunk:
+        argv += ["--trunk", str(s.trunk_dir)]
     return env, argv + _access_flags(s) + _state_flags(s)
 
 
@@ -136,6 +140,16 @@ def server_command(s, python=None, is_plugin_bundle=None):
     argv += _access_flags(s) + _state_flags(s)
     argv += ["--vision", "--clamp-max-tokens", "--default-thinking", "on", "--max-body-mib", "16"]
     return env, argv
+
+
+def advertised_models(host, s):
+    """The model IDs of GET /v1/models, or () when the server gives no usable list."""
+    code, body = host.http.get(f"{s.base_url}/v1/models", key_file=s.api_key_file)
+    try:
+        ids = [entry["id"] for entry in json.loads(body)["data"]] if code == 200 else []
+    except (ValueError, KeyError, TypeError):
+        return ()
+    return tuple(x for x in ids if isinstance(x, str) and x and x.isprintable())
 
 
 def process_env(base, env):

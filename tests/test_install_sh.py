@@ -314,6 +314,14 @@ class NoModelByDefaultTest(InstallTestCase):
         path.write_text(re.sub(r'^--model [^\n]*\n', "", text, count=1, flags=re.M))
         return path
 
+    def script_with_sidecars(self):
+        """install.sh as it is when the pinned release has setup --nemo-trunk."""
+        path = self.w.t / "install-sidecars.sh"
+        text = re.sub(r"^--nemo-trunk .*\n", "", INSTALL.read_text(), count=1, flags=re.M)
+        path.write_text(re.sub(r"^(--abliterated choice:yes,no\n)", r"\1--nemo-trunk choice:stock,full-k54\n", text,
+                               count=1, flags=re.M))
+        return path
+
     @staticmethod
     def packs():
         sys.path.insert(0, str(ROOT / "tools"))
@@ -422,6 +430,33 @@ class NoModelByDefaultTest(InstallTestCase):
         for args in (("--model", "qwen4", "--ngram16", "no"), ("--model", "flash-next", "--layout", "long")):
             r = self.w.install("--dry-run", *args)
             self.assertEqual(r.returncode, 0, self.out(r))
+
+    def test_the_sidecar_options_stop_for_a_model_that_has_none(self):
+        script = self.script_with_sidecars()
+        abliterated, trunk = ("--abliterated", "yes"), ("--nemo-trunk", "full-k54")
+        for model, flag, words in (("glm5", abliterated, "not for glm5"), ("qwen4-4.5", abliterated, "not for qwen4-4.5"),
+                                   ("flash-next-4.18", abliterated, "not for flash-next-4.18"),
+                                   ("none", abliterated, "not for none"), ("qwen4", trunk, "for nemochonk only"),
+                                   ("qwen4", ("--ngram16", "yes"), "for the Flash-Next models only")):
+            with self.subTest(model=model, flag=flag):
+                r = self.w.install("--model", model, *flag, script=script)
+                self.assertEqual(r.returncode, 2, self.out(r))
+                self.assertIn(words, self.out(r))
+                self.assertEqual(self.w.calls("curl"), [])
+        for model, flags in (("nemochonk", abliterated + trunk), ("qwen4", abliterated), ("qwen4-5.05", abliterated),
+                             ("flash-next", abliterated), ("glm5", ("--abliterated", "no", "--nemo-trunk", "stock"))):
+            with self.subTest(model=model, flags=flags):
+                r = self.w.install("--dry-run", "--model", model, *flags, script=script)
+                self.assertEqual(r.returncode, 0, self.out(r))
+        r = self.w.install("--model", "nemochonk", "--nemo-trunk", "full-k54", "--yes", script=script)
+        self.assertEqual(r.returncode, 0, self.out(r))
+        self.assertEqual(self.runs(), ["setup --nemo-trunk full-k54 --yes --model nemochonk"])
+
+    def test_the_sidecar_models_are_the_models_of_setup(self):
+        self.packs()
+        from crucible_cli import sidecars
+        listed = re.search(r'^ABLITERATED_MODELS="([^"]+)"$', INSTALL.read_text(), re.M).group(1)
+        self.assertEqual(tuple(listed.split()), sidecars.ABLITERATED_MODELS)
 
     def test_model_none_saves_the_settings_only(self):
         old = self.script_without_model()

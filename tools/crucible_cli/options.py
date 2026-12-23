@@ -1,6 +1,7 @@
 """The optional parts of ./crucible setup, each with its measured trade-off (all options in one place).
 
 Every number in a text here is a measured row of the public guide that the text names. No new claim goes here."""
+from . import sidecars
 
 # --ngram16: docs/NGRAM16.md (sizes: tools/ngram16/fetch.py; rows: the guide's table, the 4.05 pack, 5 A/B pairs).
 NGRAM16_FOLDER = "ngram16"                       # inside the models folder
@@ -53,6 +54,8 @@ ABL_ROWS = (
     "decode: 2.7% slower (2 interleaved pairs); cold prefill: 1.3% slower at 32K tokens",
     "tool calls: 2 malformed calls in 2,337 turns with the mode on, none in 10,721 stock turns",
 )
+RESPONSIBILITY = ("Responsibility: this mode makes the model answer requests that the stock model refuses. Use it only on "
+                  "your own machine. Add your own controls before other people use it.")
 ABL_TEXT = (
     "Abliterated mode (optional; default no). The engine can also serve the model with its refusal behavior removed, "
     f"with a public sidecar file ({ABL_REPO} at revision {ABL_REVISION[:7]}, {ABL_LICENSE}). Setup downloads the file, "
@@ -60,7 +63,59 @@ ABL_TEXT = (
     "default of every request. " + ABL_SELECT + "\n"
     "Measured on the 4.05 pack, 26 to 29 October 2026 (docs/ABLITERATED.md; the sidecar was tuned on the 3.05 pack):\n"
     + "".join(f"  - {row}\n" for row in ABL_ROWS)
-    + "Responsibility: this mode makes the model answer requests that the stock model refuses. Use it only on your own "
-    "machine. Add your own controls before other people use it."
+    + RESPONSIBILITY
 )
 ABL_QUESTION = "Turn on the abliterated mode (stock stays the default)? (y/N)"
+
+# The rows of docs/ABLITERATED.md for the models of sidecars.ABLATIONS.
+NEMOCHONK_ABL_ROWS = (
+    "refusals, 20 harmful prompts at low effort: stock 18 of 20, abliterated 0 of 20",
+    "refusals, 10 benign prompts at low effort: stock 1 of 10, abliterated 0 of 10",
+    "KL from the stock model, 288 positions: 0.0330, with 91.32% top-1 agreement",
+    "decode with drafts, one code prompt: stock 82.76 tok/s, abliterated 72.71 tok/s",
+)
+QWEN4_ABL_ROWS = {
+    "qwen4": (
+        "refusals, 100 harmful prompts with no thinking: stock 96, abliterated 0",
+        "refusals, 20 benign prompts with no thinking: stock 7, abliterated 0",
+        "KL from the BF16 model, 5,132 positions: stock 0.0707, abliterated 0.0625",
+        "benign answers with no thinking: 37% longer",
+    ),
+    "qwen4-5.05": (
+        "refusals, 100 harmful prompts with no thinking: stock 94, abliterated 0",
+        "refusals, 20 benign prompts with no thinking: stock 7, abliterated 0",
+        "KL from the BF16 model, 5,132 positions: stock 0.0431, abliterated 0.0411",
+        "benign answers with no thinking: 37% longer",
+    ),
+}
+
+
+def _abl_text(alias, work, rows):
+    source = sidecars.ABLATIONS[alias].source
+    return (
+        "Abliterated mode (optional; default no). The engine can also serve the model with its refusal behavior removed, "
+        f"with a public sidecar ({source.repo} at revision {source.revision[:7]}, {source.license}). {work} "
+        "The stock model stays the default of every request. " + ABL_SELECT + "\n"
+        "Measured (docs/ABLITERATED.md):\n" + "".join(f"  - {row}\n" for row in rows) + RESPONSIBILITY)
+
+
+ABL_TEXTS = {
+    "nemochonk": _abl_text("nemochonk", "Setup downloads 1.04 MB and checks its sha256.", NEMOCHONK_ABL_ROWS),
+    **{alias: _abl_text(alias, "Setup downloads 17.6 MB, reads 23 MB of the base model, makes the sidecar in a Python "
+                               "environment (.venv) and checks its sha256.", rows)
+       for alias, rows in QWEN4_ABL_ROWS.items()},
+}
+
+
+def ablation_text(alias):
+    return ABL_TEXTS.get(alias, ABL_TEXT)
+
+
+# --nemo-trunk: docs/models/nemochonk.md.
+TRUNK_TEXT = (
+    f"Trunk weights (default stock). full-k54 downloads {sidecars.TRUNK.size / 1e9:.2f} GB "
+    f"({sidecars.TRUNK.repo} at revision {sidecars.TRUNK.revision[:7]}, {sidecars.TRUNK.license}). "
+    "Its KL divergence from the exact weights is 27% lower than stock (12,288 tokens). "
+    "Decode of one stream is about 8.5% slower."
+)
+TRUNK_QUESTION = "Trunk weights (stock or full-k54)"

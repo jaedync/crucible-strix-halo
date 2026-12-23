@@ -624,12 +624,37 @@ setup_has_model() {
   fi
 }
 
+# setup_has_sidecars: 0 when the setup of this run has the sidecars of nemochonk and qwen4. They came with --nemo-trunk.
+setup_has_sidecars() {
+  if [ "$own_source" = 1 ]; then
+    grep -q '"--nemo-trunk"' "$DIR/tools/crucible_cli/cli.py" 2>/dev/null
+  else
+    [ -n "$(setup_opt_kind --nemo-trunk)" ]
+  fi
+}
+
+# The models that setup --abliterated yes takes, when setup_has_sidecars.
+ABLITERATED_MODELS="nemochonk qwen4 qwen4-5.05 flash-next flash-next-96g"
+
+# check_sidecar_options NAME: stop before any download when the model NAME has no such sidecar.
+check_sidecar_options() {
+  setup_has_sidecars || return 0
+  if [ "$(setup_arg --abliterated)" = yes ]; then
+    case " $ABLITERATED_MODELS " in
+      *" $1 "*) ;;
+      *) die 2 "--abliterated yes is for ${ABLITERATED_MODELS// /, }, not for $1. Nothing was downloaded." ;;
+    esac
+  fi
+  [ "$(setup_arg --nemo-trunk)" != full-k54 ] || [ "$1" = nemochonk ] ||
+    die 2 "--nemo-trunk full-k54 is for nemochonk only, not for $1. Nothing was downloaded."
+}
+
 # check_flash_options NAME: setup refuses the Flash-Next options for the model NAME, so stop here before any download.
 check_flash_options() {
   local flag=""
   [ -z "$(setup_arg --layout)" ] || flag=--layout
   [ "$(setup_arg --ngram16)" != yes ] || flag="--ngram16 yes"
-  [ "$(setup_arg --abliterated)" != yes ] || flag="--abliterated yes"
+  [ "$(setup_arg --abliterated)" != yes ] || setup_has_sidecars || flag="--abliterated yes"
   [ -z "$flag" ] || die 2 "$flag is for the Flash-Next models only ($(awk '$4 != "-" && NF { printf "%s%s", s, $1; s = ", " }' <<<"$MODEL_TABLE")), not for $1. Nothing was downloaded."
 }
 
@@ -655,6 +680,7 @@ plan_model() {
     if [ "$none" = 1 ] || [ "$(model_field "$a" 4)" = - ]; then
       check_flash_options "$a"
     fi
+    check_sidecar_options "$a"
   fi
   check_state_dir_yarn
   for a in "${PASS[@]}"; do
@@ -1604,12 +1630,12 @@ finish() {
   exit 0
 }
 
-# needs_venv: 0 when the setup of this run makes a Python environment. A setup with --model makes one only for the two
-# optional Flash-Next modes.
+# needs_venv: 0 when the setup of this run makes a Python environment. A setup with --model makes one only for --ngram16
+# and for the --abliterated sidecars that need a conversion or the hf command (nemochonk needs neither).
 needs_venv() {
   [ "$NEXT" = setup ] || return 1
   setup_has_model || return 0
-  [ "$(setup_arg --ngram16)" = yes ] || [ "$(setup_arg --abliterated)" = yes ]
+  [ "$(setup_arg --ngram16)" = yes ] || { [ "$(setup_arg --abliterated)" = yes ] && [ "$MODEL" != nemochonk ]; }
 }
 
 cmd_install() {
