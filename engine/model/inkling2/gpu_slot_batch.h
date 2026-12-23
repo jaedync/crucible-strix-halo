@@ -337,11 +337,15 @@ inline void EnqueueSlotBatch(const Inkling2DeviceWeights& dw, const std::vector<
     } else {
       RunInkling2Linear(lw.wo, ws.attn_gated, n, d, ws.o_lin, ws, stream);
     }
-    abl.ApplyAttn(step.phys, n, ws.o_lin, stream);
+    abl.ApplyAttnAt(step.phys, step.app, n, ws.o_lin, stream);
+    const bool post_attn = abl.HasPostAttn(step.phys, step.app);
     const int d_blocks = (d + 255) / 256;
     InklingPostAttnConvResidualSlotsKernel<<<dim3(d_blocks, n), 256, 0, stream>>>(
         ws.o_lin, lw.post_attn_conv, conv_attn_ptrs, ws.h_cur,
-        n, d, g.sconv_kernel, step.is_boundary, ws.residual);
+        n, d, g.sconv_kernel, step.is_boundary || post_attn, ws.residual);
+    if (post_attn) {
+      abl.ApplyPostAttn(step.phys, step.app, n, ws.residual, step.is_boundary ? nullptr : ws.h_cur, stream);
+    }
     HIP_OK(hipGetLastError());
     if (step.is_boundary) ++n_blocks;
 
@@ -421,7 +425,9 @@ inline void EnqueueSlotBatch(const Inkling2DeviceWeights& dw, const std::vector<
       if (k >= 0) tap = capture.rows + size_t(k) * d;
     }
     // Fused MoE weighted sum + multi-slot post-MLP short conv + residual + optional DFlash tap capture.
-    if (!abl.HasMlp(step.phys)) {
+    const bool pre_mlp = abl.HasMlp(step.phys, step.app);
+    const bool post_mlp = abl.HasPostMlp(step.phys, step.app);
+    if (!pre_mlp && !post_mlp) {
       InklingMoeWeightedSumPostConvSlotsKernel<<<dim3(d_blocks, n), 256, 0, stream>>>(
           ws.expert_out, ws.top_k_w, grouped ? ws.packed_rows : nullptr, lw.post_mlp_conv, conv_mlp_ptrs,
           ws.residual, n, g.top_k, d, g.sconv_kernel, bf16_act_rounding, ws.h_next, tap, num_taps);
@@ -429,10 +435,17 @@ inline void EnqueueSlotBatch(const Inkling2DeviceWeights& dw, const std::vector<
       InklingMoeWeightedSumKernel<<<dim3(d_blocks, n), 256, 0, stream>>>(
           ws.expert_out, ws.top_k_w, n, g.top_k, d, bf16_act_rounding, ws.o_lin,
           grouped ? ws.packed_rows : nullptr);
-      abl.ApplyMlp(step.phys, n, ws.o_lin, stream);
-      InklingPostMlpConvResidualSlotsKernel<<<dim3(d_blocks, n), 256, 0, stream>>>(
-          ws.o_lin, lw.post_mlp_conv, conv_mlp_ptrs, ws.residual, n, d, g.sconv_kernel, bf16_act_rounding,
-          ws.h_next, tap, num_taps);
+      if (pre_mlp) abl.ApplyMlpAt(step.phys, step.app, n, ws.o_lin, stream);
+      if (post_mlp) {
+        InklingPostMlpConvResidualSlotsKernel<false><<<dim3(d_blocks, n), 256, 0, stream>>>(
+            ws.o_lin, lw.post_mlp_conv, conv_mlp_ptrs, ws.residual, n, d, g.sconv_kernel, bf16_act_rounding,
+            ws.h_next, nullptr, 0);
+        abl.ApplyPostMlp(step.phys, step.app, n, ws.h_next, ws.residual, tap, num_taps, bf16_act_rounding, stream);
+      } else {
+        InklingPostMlpConvResidualSlotsKernel<true><<<dim3(d_blocks, n), 256, 0, stream>>>(
+            ws.o_lin, lw.post_mlp_conv, conv_mlp_ptrs, ws.residual, n, d, g.sconv_kernel, bf16_act_rounding,
+            ws.h_next, tap, num_taps);
+      }
     }
     HIP_OK(hipGetLastError());
     std::swap(ws.h_cur, ws.h_next);
@@ -840,10 +853,14 @@ inline void ForwardVerifySlotBatchOnDevice(
     } else {
       RunInkling2Linear(lw.wo, ws.attn_gated, n, d, ws.o_lin, ws, stream);
     }
-    abl.ApplyAttn(step.phys, n, ws.o_lin, stream);
+    abl.ApplyAttnAt(step.phys, step.app, n, ws.o_lin, stream);
+    const bool post_attn = abl.HasPostAttn(step.phys, step.app);
     InklingPostAttnConvResidualVerifySlotsKernel<<<dim3(d_blocks, n), 256, 0, stream>>>(
         ws.o_lin, lw.post_attn_conv, conv_attn_ptrs, stage_conv_attn, ws.h_cur,
-        n_slots, kv_rows, d, g.sconv_kernel, step.is_boundary, ws.residual);
+        n_slots, kv_rows, d, g.sconv_kernel, step.is_boundary || post_attn, ws.residual);
+    if (post_attn) {
+      abl.ApplyPostAttn(step.phys, step.app, n, ws.residual, step.is_boundary ? nullptr : ws.h_cur, stream);
+    }
     HIP_OK(hipGetLastError());
     if (step.is_boundary) ++n_blocks;
 
@@ -921,10 +938,19 @@ inline void ForwardVerifySlotBatchOnDevice(
     InklingMoeWeightedSumKernel<<<dim3(d_blocks, n), 256, 0, stream>>>(
         ws.expert_out, ws.top_k_w, n, g.top_k, d, bf16_act_rounding, ws.o_lin,
         grouped ? ws.packed_rows : nullptr);
-    abl.ApplyMlp(step.phys, n, ws.o_lin, stream);
-    InklingPostMlpConvResidualVerifySlotsKernel<<<dim3(d_blocks, n), 256, 0, stream>>>(
-        ws.o_lin, lw.post_mlp_conv, conv_mlp_ptrs, stage_conv_mlp, ws.residual,
-        n_slots, kv_rows, d, g.sconv_kernel, bf16_act_rounding, ws.h_next, tap, num_taps);
+    const bool pre_mlp = abl.HasMlp(step.phys, step.app);
+    const bool post_mlp = abl.HasPostMlp(step.phys, step.app);
+    if (pre_mlp) abl.ApplyMlpAt(step.phys, step.app, n, ws.o_lin, stream);
+    if (post_mlp) {
+      InklingPostMlpConvResidualVerifySlotsKernel<false><<<dim3(d_blocks, n), 256, 0, stream>>>(
+          ws.o_lin, lw.post_mlp_conv, conv_mlp_ptrs, stage_conv_mlp, ws.residual,
+          n_slots, kv_rows, d, g.sconv_kernel, bf16_act_rounding, ws.h_next, nullptr, 0);
+      abl.ApplyPostMlp(step.phys, step.app, n, ws.h_next, ws.residual, tap, num_taps, bf16_act_rounding, stream);
+    } else {
+      InklingPostMlpConvResidualVerifySlotsKernel<true><<<dim3(d_blocks, n), 256, 0, stream>>>(
+          ws.o_lin, lw.post_mlp_conv, conv_mlp_ptrs, stage_conv_mlp, ws.residual,
+          n_slots, kv_rows, d, g.sconv_kernel, bf16_act_rounding, ws.h_next, tap, num_taps);
+    }
     HIP_OK(hipGetLastError());
     std::swap(ws.h_cur, ws.h_next);
   }

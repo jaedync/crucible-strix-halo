@@ -1720,6 +1720,83 @@ static void CheckIdleContraction(double seconds, bool cache) {
   pool.CheckInvariants();
 }
 
+// #297: with an age limit, one tick releases every segment that only expired cold pages keep.
+static void CheckColdMaxIdle(double limit) {
+  HotPathPagedMock model;
+  NemoPagedOptions opts;
+  opts.kv_pages_per_segment = 2;
+  opts.kv_min_segments = 1;
+  opts.kv_max_segments = 3;
+  opts.idle_shrink_seconds = 45.0;
+  opts.cold_max_idle_seconds = limit;
+  NemoSession session(model, 1024, true, 64, true, 2, {}, opts);
+  session.SetHostPressureOverrideForTest(crucible::nemochonk::HostPressureSample{64ULL << 30, 0.0, true});
+  OpenRequest pin;
+  pin.ids.assign(192, 11);
+  pin.max_tokens = 2;
+  pin.default_stop = false;
+  OpenRequest prefix = pin;
+  prefix.ids.assign(128, 22);
+  session.Open(1, pin);
+  session.Open(2, prefix);
+  session.PrefillBatch({2});
+  session.Close(2);
+  session.Close(1);
+  const auto& pool = *session.PagePool();
+  assert(pool.AllocatedSegments() == 3);
+  assert(pool.Counts().cold_cached_pages == 2u);
+  assert(pool.SegmentSnapshots().back().pages_cold == 1u);
+  session.TickMaintenance();
+  session.AdvanceTimeForTest(std::chrono::seconds(590));
+  session.TickMaintenance();
+  assert(pool.AllocatedSegments() == 3 && pool.Stats().cold_evictions == 0);
+  // A hit restarts the age.
+  prefix.ids.push_back(42);
+  assert(session.Open(3, prefix).front().cached_tokens == 128);
+  session.Close(3);
+  session.AdvanceTimeForTest(std::chrono::seconds(2));
+  session.TickMaintenance();
+  session.AdvanceTimeForTest(std::chrono::seconds(590));
+  session.TickMaintenance();
+  assert(pool.AllocatedSegments() == 3 && pool.Stats().cold_evictions == 0);
+  session.AdvanceTimeForTest(std::chrono::seconds(20));
+  session.TickMaintenance();
+  assert(pool.AllocatedSegments() == (limit > 0.0 ? 1u : 3u));
+  assert(pool.Stats().idle_shrink_evicted_pages == (limit > 0.0 ? 2u : 0u));
+  assert(pool.Stats().pressure_shrink_evicted_pages == 0);
+  pool.CheckInvariants();
+}
+
+// #334: maintenance can move pages, so an exception in it leaves the session state uncertain.
+static void CheckFailedMaintenancePoisons() {
+  HotPathPagedMock model;
+  NemoPagedOptions opts;
+  opts.kv_pages_per_segment = 2;
+  opts.kv_min_segments = 1;
+  opts.kv_max_segments = 3;
+  NemoSession session(model, 1024, true, 64, true, 2, {}, opts);
+  session.SetHostPressureOverrideForTest(crucible::nemochonk::HostPressureSample{64ULL << 30, 0.0, true});
+  OpenRequest request;
+  request.ids.assign(192, 11);
+  request.max_tokens = 2;
+  request.default_stop = false;
+  session.Open(1, request);
+  session.Close(1);
+  assert(session.PagePool()->AllocatedSegments() == 2 && !session.KvPoolStatusJson().empty());
+  int probes = 0;
+  session.SetHostPressureOverrideForTest(std::nullopt);
+  session.SetHostPressureProbeForTest([&]() -> crucible::nemochonk::HostPressureSample {
+    ++probes;
+    throw std::runtime_error("injected maintenance failure");
+  });
+  bool threw = false;
+  try { session.TickMaintenance(); } catch (const std::runtime_error&) { threw = true; }
+  assert(threw && probes == 1 && session.Poisoned());
+  // A poisoned session leaves the pool alone and reports no pool.
+  session.TickMaintenance();
+  assert(session.KvPoolStatusJson().empty() && probes == 1);
+}
+
 // Field report (v0.49.0, 4 sessions at 85K-210K tokens): the pool stayed at 8 of 121 segments and
 // evicted each session's cached tail with about 60 GB free, so the hit rate fell from 93-100% to 80%.
 // Four sessions that grow past the allocated segments must expand, not evict, while headroom remains.
@@ -5488,6 +5565,9 @@ int main(int argc,char** argv) {
   CheckIdleContraction(45.0, false);
   CheckIdleContraction(0.0, false);
   CheckIdleContraction(0.0, true);
+  CheckColdMaxIdle(600.0);
+  CheckColdMaxIdle(0.0);
+  CheckFailedMaintenancePoisons();
   CheckFourSessionsExpandWithoutEvicting();
   CheckThermalGateStaysClosedAfterDeviceLoss();
   CheckBranchCheckpointsSurviveSupersede();

@@ -154,6 +154,63 @@ void Check(const Routes& routes,int capacity,kernels::ExpertTable table,bool exa
   }
   Same("down",down,ref_down);
 }
+void CheckMixedBias(kernels::ExpertTable table, bool exact) {
+  const Routes routes = {
+      MoeRoute{kTop, false, false},  // row 0: unbiased stock
+      MoeRoute{kTop, false, true},   // row 1: biased k=10
+      MoeRoute{14, true, true},      // row 2: biased k=14 alpha_norm
+      MoeRoute{14, false, false},    // row 3: unbiased k=14
+      MoeRoute{kTop, false, true},   // row 4: biased k=10
+      MoeRoute{12, false, false},    // row 5: unbiased k=12
+  };
+  const int m = int(routes.size());
+  auto base_host = Bias();
+  auto alt_host = base_host;
+  // Strongly suppress half the experts in alt_bias so selection diverges cleanly.
+  for (int e = 0; e < kExperts; e += 2) alt_host[size_t(e)] -= 5.0f;
+  Device<float> logits(Logits(m)), base_bias(base_host), alt_bias(alt_host);
+  std::vector<float> input(size_t(m) * kLatent);
+  for (auto& v : input) v = (int(rng() % 8193) - 4096) / 4097.f;
+  Device<float> down(input), ref_down(input);
+
+  const auto plan = MakeRoutedPlan(m, 256, [&](int r) { return routes[size_t(r)]; }, alt_bias.ptr);
+  const int n = plan.Slots();
+  Device<int> perm(n), ordinal(n), slot_row(n);
+  Device<kernels::Tile> tiles(kernels::TileBound<128>(n));
+  Result ref(n, m), got(n, m);
+  int s = 0;
+  for (int i = 0; i < m; ++i) {
+    const auto route = routes[size_t(i)];
+    const int k = route.top_k;
+    const float* bptr = route.bias ? alt_bias.ptr : base_bias.ptr;
+    GpuOps::Route(ref.ids.ptr + s, ref.weights.ptr + s, logits.ptr + i * kExperts, bptr, 1, route);
+    NK_CHECK(hipGetLastError());
+    auto* x = ref_down.ptr + i * kLatent;
+    NK_CHECK(kernels::PrepareInput(x, x, kLatent, true, nullptr));
+    auto decode = exact ? gpu::DynamicDecode<1, false> : gpu::DynamicDecode<2, true>;
+    decode(table, ref.ids.ptr + s, x, ref.mid.ptr + s * kInner, ref.out.ptr + s * kLatent, k, k);
+    GpuOps::Mix(ref.mix.ptr + i * kLatent, ref.out.ptr + s * kLatent, ref.weights.ptr + s, kLatent, 1, k);
+    s += k;
+  }
+  NK_CHECK(rg::Grouped(plan, table, {got.ids.ptr, got.weights.ptr, logits.ptr, base_bias.ptr},
+                       down.ptr, got.mid.ptr, got.out.ptr, got.mix.ptr,
+                       {tiles.ptr, perm.ptr, ordinal.ptr, slot_row.ptr}, exact, {}));
+  Same("mixed-bias ids", got.ids, ref.ids);
+  Same("mixed-bias weights", got.weights, ref.weights);
+  Same("mixed-bias mix", got.mix, ref.mix);
+
+  if (!exact) {
+    const auto fplan = gpu::MakeFusedRoutePlan(m, [&](int r) { return routes[size_t(r)]; }, alt_bias.ptr);
+    Device<float> fdown(input);
+    Result fgot(n, m);
+    Device<int> fslot_row(n);
+    rg::Route<<<m, kExperts>>>(fplan, {fgot.ids.ptr, fgot.weights.ptr, logits.ptr, base_bias.ptr},
+                               fslot_row.ptr, fdown.ptr);
+    NK_CHECK(hipGetLastError());
+    Same("fused mixed-bias ids", fgot.ids, ref.ids);
+    Same("fused mixed-bias weights", fgot.weights, ref.weights);
+  }
+}
 }  // namespace
 
 int main() {
@@ -174,6 +231,7 @@ int main() {
     }
     Device<const uint8_t*> table(planes);
     Cases([&](const Routes& routes,int capacity){Check(routes,capacity,table.ptr,exact,w1);});
+    CheckMixedBias(table.ptr, exact);
   }
   std::puts("Grouped routed MoE matches independent decode rows.");
 }

@@ -168,6 +168,12 @@ target_include_directories(inkling2_graph_cache_test PRIVATE "${CMAKE_SOURCE_DIR
 target_compile_options(inkling2_graph_cache_test PRIVATE -O2 -UNDEBUG)
 add_test(NAME inkling2_graph_cache_test COMMAND inkling2_graph_cache_test)
 
+add_executable(inkling2_gated_ablation_test tests/inkling2_gated_ablation_test.cpp)
+target_include_directories(inkling2_gated_ablation_test PRIVATE "${CMAKE_SOURCE_DIR}")
+target_link_libraries(inkling2_gated_ablation_test PRIVATE crucible_host Threads::Threads)
+target_compile_options(inkling2_gated_ablation_test PRIVATE -O2 -UNDEBUG)
+add_test(NAME inkling2_gated_ablation_test COMMAND inkling2_gated_ablation_test)
+
 # Meta Muse-Glimmer-1.5-30B pure-host C++20 unit tests (geometry, pack reader, EXL3/dense CPU ref, DFlash2).
 add_executable(muse_glimmer_cpu_test tests/muse_glimmer/test_muse_glimmer_cpu.cc)
 target_include_directories(muse_glimmer_cpu_test PRIVATE "${CMAKE_SOURCE_DIR}")
@@ -1132,7 +1138,7 @@ add_custom_command(OUTPUT "${NEMO_SO}"
 add_custom_target(crucible_plugin_nemochonk DEPENDS "${NEMO_SO}")
 
 # Exercise private APIs without adding exports to the shared object.
-foreach(unit IN ITEMS rollback cache lookup unified_kv)
+foreach(unit IN ITEMS rollback cache lookup unified_kv router_bias_live)
   add_library(nemochonk_${unit}_driver OBJECT EXCLUDE_FROM_ALL tests/nemochonk/test_${unit}.cc)
   target_compile_options(nemochonk_${unit}_driver PRIVATE -O3)
   set(NEMO_CHECK "${CMAKE_BINARY_DIR}/bin/nemochonk_${unit}_gpu")
@@ -1151,7 +1157,7 @@ foreach(unit IN ITEMS rollback cache lookup unified_kv)
   add_custom_target(nemochonk_${unit}_gpu DEPENDS "${NEMO_CHECK}")
 endforeach()
 
-foreach(unit IN ITEMS loader ops session plugin linear gdp dsa serve ablation routed_grouped_moe trunk)
+foreach(unit IN ITEMS loader ops session plugin linear gdp dsa serve ablation router_bias routed_grouped_moe trunk)
   set(check nemochonk_${unit}_test)
   add_executable(${check} tests/nemochonk/test_${unit}.cc)
   target_compile_options(${check} PRIVATE -UNDEBUG)

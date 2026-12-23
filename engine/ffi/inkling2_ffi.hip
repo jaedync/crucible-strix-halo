@@ -1307,7 +1307,8 @@ class Inkling2GpuEngine final : public EngineBackend {
       throw Failure(CRUCIBLE_E_ENGINE, e.what());
     }
     try {
-      const crucible::AblationGeometry abl_geom{geom_.layers, geom_.hidden, 0, false, "inkling2"};
+      const crucible::AblationGeometry abl_geom{geom_.layers, geom_.hidden, 0, false, "inkling2",
+                                                geom_.LogicalApps(), /*allow_gated=*/true, /*allow_post_conv=*/true};
       ablation_ = crucible::LoadFamilyDeviceAblationFromEnv(abl_geom);
     } catch (const std::exception& e) {
       throw Failure(CRUCIBLE_E_CONFIG, std::string("CRUCIBLE_ABLATE error: ") + e.what());

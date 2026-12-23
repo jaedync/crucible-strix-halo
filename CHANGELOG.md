@@ -3,6 +3,15 @@
 Releases are numbered `v0.<train>.<fix>`. This file lists the newest release first.
 The same text is in the notes of each release on GitHub.
 
+## Unreleased
+
+### Age limit for cold KV pages (`#297`)
+
+- Added `--kv-cold-max-idle-seconds N` for the paged KV pool of all four engines. Idle contraction can then evict cached prefixes that no request used for `N` seconds. With no active request, it releases all unused segments in one step. The default, `0`, keeps cached prefixes as before.
+- `GET /v1/crucible/kv-pool` now runs pool maintenance on Qwen 4 and Flash Next when no request is open, as on the other engines. Before, a client that polled the status more often than every 10 seconds stopped idle contraction.
+- An exception during pool maintenance now marks the session as failed on Qwen 4, Flash Next, GLM and NemoChonk, as on DeepSeek. The engine loop then stops. Before, the loops of Qwen 4, Flash Next and GLM continued with an uncertain pool state.
+- The engine now also refuses `--kv-cold-max-idle-seconds` above `0` together with `--kv-idle-shrink-seconds 0`, not only `crucible serve`.
+
 ## v0.55.0 (2026-12-23)
 
 ### Restored `-prime` and `--ablate-mode request` fast paths (`#330`), multi-model sidecar setup and short catalog aliases (`#328`), NemoChonk safe landing and opt-in `--tool-call-retry` (`#331`), and hard `v2` evaluation panel (`#329`)

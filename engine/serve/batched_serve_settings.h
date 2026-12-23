@@ -30,6 +30,7 @@ struct BatchedServeSettings {
   int cache_idle_minutes=0;
   uint32_t kv_min_segments=0;
   double kv_idle_shrink_seconds=45.0;
+  double kv_cold_max_idle_seconds=0.0;
   // The disk tier (state_disk.h): a directory inside $HOME for spilled states, empty for off, and its size limit.
   std::string state_dir;
   int state_disk_gib=64;
@@ -93,6 +94,11 @@ inline BatchedServeSettings ParseBatchedServeSettings(std::span<const std::strin
       result.kv_idle_shrink_seconds=ServeNumber<double>(value);
       if (!std::isfinite(result.kv_idle_shrink_seconds) || result.kv_idle_shrink_seconds<0.0)
         throw std::invalid_argument("--kv-idle-shrink-seconds must be finite and nonnegative");
+    }
+    else if (key=="--kv-cold-max-idle-seconds") {
+      result.kv_cold_max_idle_seconds=ServeNumber<double>(value);
+      if (!std::isfinite(result.kv_cold_max_idle_seconds) || result.kv_cold_max_idle_seconds<0.0)
+        throw std::invalid_argument("--kv-cold-max-idle-seconds must be finite and nonnegative");
     }
     else if (key=="--kv-min-segments") {
       result.kv_min_segments=ServeNumber<uint32_t>(value);
@@ -216,6 +222,8 @@ inline BatchedServeSettings ParseBatchedServeSettings(std::span<const std::strin
   if (result.cache_mib<0 || result.cache_mib>kServeMaxCacheMib)
     throw std::invalid_argument("batch cache budget must fit 0..131072 MiB");
   CheckHostReserve(result.host_reserve_mib);
+  if (result.kv_cold_max_idle_seconds>0.0 && result.kv_idle_shrink_seconds==0.0)
+    throw std::invalid_argument("--kv-cold-max-idle-seconds needs idle contraction (--kv-idle-shrink-seconds above 0)");
   if (result.session_replay && !result.cache_mib && !paged)
     throw std::invalid_argument("session replay needs --conversation-cache-mib");
   if (!result.state_dir.empty() && !result.session_replay)

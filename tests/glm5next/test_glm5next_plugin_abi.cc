@@ -347,7 +347,7 @@ int main(int argc, char** argv) {
     const char* args[] = {
         "--ctx", "64", "--streams", "1", "--prefill", "0", "--vision", "0", "--no-mtp",
         "--slot-resume", "0", "--slot-checkpoints", "0", "--cache-probation", "0",
-        "--kv-idle-shrink-seconds", "0.5", "--kv-min-segments", "3",
+        "--kv-idle-shrink-seconds", "0.5", "--kv-cold-max-idle-seconds", "600", "--kv-min-segments", "3",
         "--cache-idle-minutes", "60", "--state-disk-gib", "8",
         "--state-disk-write-gib-per-day", "10", "--state-disk-write-delay-ms", "100"};
     crucible_serve_cfg_t scfg{};

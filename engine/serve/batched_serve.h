@@ -2771,6 +2771,7 @@ class BatchedServeLoop {
                         settings.state_disk_max_temp_c,settings.cache_idle_minutes,settings.mtp_window,draft_blocks,settings.state_write_delay_ms,
                         settings.state_disk_ladder,settings.state_disk_fork,settings.fit,cli,
                         settings.dflash, settings.pd, settings.kv_min_segments, settings.kv_idle_shrink_seconds,
+                        settings.kv_cold_max_idle_seconds,
                         lora_host ? &*lora_host : nullptr))
       return status;
     loop = std::move(self);
@@ -2812,7 +2813,7 @@ class BatchedServeLoop {
             bool cache_probation, int state_write_gib_per_day, int state_disk_max_temp_c, int cache_idle_minutes, int mtp_window,
             const std::vector<int>& draft_blocks, int state_write_delay_ms, bool state_disk_ladder,
             bool state_disk_fork, bool fit, bool cli, const std::string& dflash, const crucible::pd::Options& pd,
-            uint32_t kv_min_segments, double kv_idle_shrink_seconds,
+            uint32_t kv_min_segments, double kv_idle_shrink_seconds, double kv_cold_max_idle_seconds,
             const crucible::LmHeadLoraHost* lora_host = nullptr) {
   // Each slot's MTP cache holds the positions that the server's default window needs, not the context.
   int mtp_rows = crucible::MtpSlotRows(context, mtp_window);
@@ -2895,6 +2896,7 @@ class BatchedServeLoop {
             ? (uint64_t(cache_budget) > pd_reserve_bytes ? uint64_t(cache_budget) - pd_reserve_bytes : uint64_t(0))
             : (uint64_t(2048) << 20);
     pool_opts.idle_shrink_seconds = kv_idle_shrink_seconds;
+    pool_opts.cold_max_idle_seconds = kv_cold_max_idle_seconds;
     pool_opts.state_dir = state_dir;
     pool_opts.state_disk_gib = state_disk_gib;
     pool_opts.state_disk_write_gib_per_day = state_write_gib_per_day;

@@ -58,6 +58,7 @@ struct DecodeRow {
   bool mtp;
   std::span<const int> lookup{};
   MoeRoute route{};
+  bool thinking = false;
 };
 struct LayerPause {
   int every = 0;
@@ -107,6 +108,27 @@ class Model {
     return routes_.empty() ? MoeRoute{} : routes_[routes_.size()==1 ? 0 : row];
   }
   bool Routed() const { return !routes_.empty(); }
+  // True when a pass needs per-row dynamic widths or mixed bias selection across rows.
+  // Uniform top_k == kTop passes (including uniform thinking bias) stay on stock fast kernels.
+  bool DynamicRouted(int rows) const {
+    if (routes_.empty()) return false;
+    if (routes_.size() == 1) return routes_[0].top_k != kTop;
+    const int n = std::min(rows, int(routes_.size()));
+    const bool first_bias = routes_[0].bias;
+    for (int i = 0; i < n; ++i) {
+      if (routes_[i].top_k != kTop || routes_[i].bias != first_bias) return true;
+    }
+    return false;
+  }
+  bool UniformBiased(int rows) const {
+    if (routes_.empty()) return false;
+    if (routes_.size() == 1) return routes_[0].bias;
+    const int n = std::min(rows, int(routes_.size()));
+    for (int i = 0; i < n; ++i) {
+      if (!routes_[i].bias) return false;
+    }
+    return n > 0;
+  }
   int RouteRows(int first,int remaining,int capacity) const {
     const auto route=RouteAt(first);
     const int limit=std::min(remaining,capacity/route.top_k);
@@ -119,6 +141,30 @@ class Model {
   virtual void Select(int) {}
   virtual bool AblateRequestMode() const { return false; }
   virtual void SetAblate(bool) {}
+  virtual bool HasRouterBias() const { return false; }
+  virtual std::string_view RouterBiasSha256() const { return {}; }
+  virtual bool RouteDumpEnabled() const { return false; }
+  virtual void SetDumpThinkingMask(uint64_t) {}
+  virtual void BeginRouteDumpBuffer() {}
+  virtual void FlushRouteDumpBuffer(std::span<const int>) {}
+  virtual void DiscardRouteDumpBuffer() {}
+  struct RouteDumpBufferScope {
+    Model& model;
+    bool active = false;
+    RouteDumpBufferScope(Model& m, bool enable) : model(m), active(enable) {
+      if (active) model.BeginRouteDumpBuffer();
+    }
+    RouteDumpBufferScope(const RouteDumpBufferScope&) = delete;
+    RouteDumpBufferScope& operator=(const RouteDumpBufferScope&) = delete;
+    void Flush(std::span<const int> committed_rows) {
+      if (!active) return;
+      active = false;
+      model.FlushRouteDumpBuffer(committed_rows);
+    }
+    ~RouteDumpBufferScope() {
+      if (active) model.DiscardRouteDumpBuffer();
+    }
+  };
   // The scalar oracle and one-slot engine finish a window before the next
   // one starts. The GPU override packs all windows into one target pass.
   virtual void DecodeBatch(std::span<const DecodeRow> rows, const AcceptRows& accept) {
@@ -138,17 +184,35 @@ class Model {
         Save();
       }
       auto verify=[&] {
+        RouteDumpBufferScope dump_scope(*this, RouteDumpEnabled() && input.size() > 1);
         Target(input,r.pos,int(input.size()));
         const int kept = accept(index++,0,input,{});
         if (kept<1 || kept>int(input.size())) throw std::runtime_error("invalid committed window");
+        if (dump_scope.active) {
+          std::vector<int> committed_rows(static_cast<size_t>(kept));
+          for (int j = 0; j < kept; ++j) committed_rows[static_cast<size_t>(j)] = j;
+          dump_scope.Flush(committed_rows);
+        }
         if (kept<int(input.size())) {
           input.resize(kept);
           // The CPU oracle replays the accepted inputs with the target route.
           Rollback(input,r.pos);
         }
       };
-      if (r.route.top_k==kTop) verify();
-      else WithRoutes({&r.route,1},verify);
+      auto run_verify = [&] {
+        if (!r.route.NonNative()) verify();
+        else WithRoutes({&r.route,1},verify);
+      };
+      if (RouteDumpEnabled()) {
+        struct RestoreMask {
+          Model& m;
+          ~RestoreMask() { m.SetDumpThinkingMask(0); }
+        } restore{*this};
+        SetDumpThinkingMask(r.thinking ? ~uint64_t(0) : 0ull);
+        run_verify();
+      } else {
+        run_verify();
+      }
       Commit(input,r.pos,r.mtp);
     }
   }
