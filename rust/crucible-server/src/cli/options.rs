@@ -1142,7 +1142,7 @@ fn actions() -> Vec<Action> {
             default: Arg::None,
             default_is_str: false,
             metavar: Some("DIR".into()),
-            help: Some("DFlash 2 draft directory for Qwen4-35B-A3B, Inkling 2 Mini, or Muse-Glimmer-1.5-30B.".into()),
+            help: Some("DFlash 2 draft directory for Qwen4-35B-A3B, Inkling 2 Mini, Muse-Glimmer-1.5-30B, or Mistral 5 Nano (NemoChonk).".into()),
             required: false,
         },
         Action {
@@ -1154,7 +1154,7 @@ fn actions() -> Vec<Action> {
             default: Arg::Bool(false),
             default_is_str: false,
             metavar: None,
-            help: Some("Verify up to 31 draft tokens in a tree. Requires --dflash (Inkling 2 with --streams 1, or Muse-Glimmer with --streams 1..8).".into()),
+            help: Some("Verify draft tokens in a tree. Requires --dflash (Inkling 2 with --streams 1, Muse-Glimmer with --streams 1..8, or Mistral 5 Nano).".into()),
             required: false,
         },
         Action {

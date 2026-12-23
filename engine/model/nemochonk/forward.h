@@ -3,6 +3,7 @@
 #include "route_dump.h"
 #include "router_bias.h"
 #include "model.h"
+#include "dflash2_cpu_forward.h"
 #include "weights.h"
 #include "ops.h"
 #include "dsa.h"
@@ -291,6 +292,7 @@ struct SlotState {
 #else
   Buffer saved{kBank};
   std::array<void* const*, kDsa + 1> kv{};
+  std::unique_ptr<NemoDFlashCpuState> dflash_cpu;
 #endif
   SlotState() = default;
   float* Anchor() const { return reinterpret_cast<float*>(anchor.Data()); }
@@ -377,7 +379,12 @@ class Network final : public Model {
     Require(slots>0 && slots<=kMaxSlots,"invalid slot count");
     // Even a single slot can verify an eight-row prompt match.
     for (int i=1;i<slots;++i) {
-      if (!slots_[i]) slots_[i]=std::make_unique<SlotState>();
+      if (!slots_[i]) {
+        slots_[i]=std::make_unique<SlotState>();
+#ifndef __HIPCC__
+        if (dflash_active_) slots_[i]->dflash_cpu = std::make_unique<NemoDFlashCpuState>(dflash_geom_);
+#endif
+      }
     }
 #ifdef __HIPCC__
     for (int i=0;i<slots;++i) {
@@ -534,6 +541,31 @@ class Network final : public Model {
     slot_=slots_[i].get();
     selected_slot_=i;
   }
+  void LoadDFlash(const std::string& dir, bool tree) override {
+    Require(!dir.empty(), "NemoChonk: empty --dflash directory");
+    Require(w_.DraftOverlaySha256().empty(), "NemoChonk: --dflash cannot be combined with --draft-overlay");
+    auto loaded = LoadNemoDFlashDir(dir);
+    dflash_geom_ = loaded.geom;
+    dflash_tree_ = tree;
+    dflash_active_ = true;
+#ifdef __HIPCC__
+    throw std::runtime_error("NemoChonk GPU DFlash2 not initialized yet");
+#else
+    dflash_host_ = std::move(loaded);
+    for (int i = 0; i < kMaxSlots; ++i) {
+      if (slots_[i]) slots_[i]->dflash_cpu = std::make_unique<NemoDFlashCpuState>(dflash_geom_);
+    }
+#endif
+  }
+  bool HasDFlash() const override { return dflash_active_; }
+  int DFlashMaxSpec() const override { return dflash_active_ ? dflash_geom_.Proposals() : 0; }
+  bool DFlashTreeEnabled() const override { return dflash_active_ && dflash_tree_; }
+  void ResetDFlash(int slot) override {
+    if (!dflash_active_ || slot < 0 || slot >= kMaxSlots || !slots_[slot]) return;
+#ifndef __HIPCC__
+    if (slots_[slot]->dflash_cpu) slots_[slot]->dflash_cpu->Reset();
+#endif
+  }
   bool AblateRequestMode() const override { return ablation_active_ && ablate_request_mode_; }
   void SetAblate(bool on) override { slot_->ablate = on; }
   bool HasRouterBias() const override { return router_bias_active_; }
@@ -575,6 +607,8 @@ class Network final : public Model {
     slot_->prior_valid = false;
     verifying_ = false;
     gdp_mapped_verify_ = false;
+#else
+    if (dflash_active_ && slot_->dflash_cpu) slot_->dflash_cpu->Reset();
 #endif
     logit_rows_ = 0;
     // Position zero overwrites each KV prefix before it can be read.
@@ -728,9 +762,18 @@ class Network final : public Model {
 #ifdef __HIPCC__
     if (pass_) Require(m>0 && m<=gpu::kBatchRows && rows==m,"invalid packed target");
     else
-#endif
-    Require(m > 0 && m <= PassRows() && pos >= 0 && pos <= cap_-m && rows >= 0 && rows <= std::min(m,Workspace::kLogitRows),
+    Require(m > 0 && m <= PassRows() && pos >= 0 && pos <= cap_-m && rows >= 0 &&
+            rows <= std::min(m, dflash_active_ ? dflash::kBlockRows : Workspace::kLogitRows),
             "invalid target span");
+#else
+    Require(m > 0 && m <= PassRows() && pos >= 0 && pos <= cap_-m && rows >= 0 &&
+            rows <= std::min(m, dflash_active_ ? dflash::kBlockRows : Workspace::kLogitRows),
+            "invalid target span");
+    if (dflash_active_) {
+      dflash_cpu_taps_.assign(size_t(m) * size_t(dflash_geom_.FeatureWidth()), 0.0f);
+      dflash_cpu_tap_rows_ = m;
+    }
+#endif
 #ifdef __HIPCC__
     Require(!verifying_ || pass_ || m <= kLookupRows, "invalid verify span");
     gdp_mapped_verify_ = verifying_ && FuseDecode(m) && !pass_;
@@ -794,6 +837,16 @@ class Network final : public Model {
       }
 #else
       Wide(a_->x,l.first,m);
+      if (dflash_active_) {
+        const int slot_k = dflash_geom_.TapSlotForSublayer(int(i));
+        if (slot_k >= 0) {
+          const int fw = dflash_geom_.FeatureWidth();
+          for (int r = 0; r < m; ++r) {
+            std::memcpy(dflash_cpu_taps_.data() + size_t(r) * fw + size_t(slot_k) * kWidth,
+                        a_->x + size_t(r) * kWidth, kWidth * sizeof(float));
+          }
+        }
+      }
       if (l.shortcut.read) Wide(a_->shortcut,l.shortcut,m);
 #endif
       switch (kPattern[i]) {
@@ -816,6 +869,16 @@ class Network final : public Model {
     if (!FuseDecode(m)) Wide(a_->hidden,plan_.readout,{},m,kPattern.size());
 #else
     Wide(a_->hidden,plan_.readout,m);
+    if (dflash_active_) {
+      const int slot_k = dflash_geom_.TapSlotForSublayer(int(kPattern.size()));
+      if (slot_k >= 0) {
+        const int fw = dflash_geom_.FeatureWidth();
+        for (int r = 0; r < m; ++r) {
+          std::memcpy(dflash_cpu_taps_.data() + size_t(r) * fw + size_t(slot_k) * kWidth,
+                      a_->hidden + size_t(r) * kWidth, kWidth * sizeof(float));
+        }
+      }
+    }
 #endif
     if (rows) Head(a_->hidden + (m-rows)*kWidth,rows);
     CheckLaunch();
@@ -836,6 +899,11 @@ class Network final : public Model {
       }
       verifying_ = false;
       gdp_mapped_verify_ = false;
+    }
+#endif
+#ifndef __HIPCC__
+    if (dflash_active_ && slot_->dflash_cpu && !tokens.empty() && dflash_cpu_tap_rows_ >= int(tokens.size())) {
+      CommitNemoDFlashContext(*dflash_host_, dflash_cpu_taps_.data(), int(tokens.size()), pos, slot_->dflash_cpu.get());
     }
 #endif
     if (!mtp) {
@@ -942,6 +1010,94 @@ class Network final : public Model {
   }
   std::span<const int> Greedy() const override {
     return {selected_.data(),exact_ || (!pass_ && slot_->race.temperature>0) ? 0u : size_t(logit_rows_)};
+  }
+#endif
+#ifndef __HIPCC__
+  void DecodeBatchWide(std::span<const DecodeRow> rows, const AcceptWideRows& accept) override {
+    if (!dflash_active_) return Model::DecodeBatchWide(rows, accept);
+    int index = 0;
+    for (const auto& r : rows) {
+      Select(r.slot);
+      std::vector<int> input{r.token};
+      DFlashTreeFork fork{};
+      if (!r.lookup.empty()) {
+        input.insert(input.end(), r.lookup.begin(), r.lookup.end());
+        Save();
+      } else if (r.depth > 0 && r.pos > 0 && r.pos <= cap_ - 2) {
+        const auto& g = dflash_geom_;
+        const int max_d = std::min({r.depth, g.Proposals(), cap_ - r.pos - 1});
+        if (max_d > 0 && r.pos <= g.max_context - g.block_size) {
+          std::vector<float> embeds(size_t(g.block_size) * size_t(kWidth));
+          const uint16_t* anchor_emb = Embedding(r.token);
+          const uint16_t* mask_emb = Embedding(g.mask_token_id);
+          for (int c = 0; c < kWidth; ++c) embeds[size_t(c)] = UnpackBf(anchor_emb[c]);
+          for (int b = 1; b < g.block_size; ++b) {
+            for (int c = 0; c < kWidth; ++c) {
+              embeds[size_t(b) * kWidth + size_t(c)] = UnpackBf(mask_emb[c]);
+            }
+          }
+          const std::vector<float> draft_h = DraftNemoDFlashBlock(*dflash_host_, *slot_->dflash_cpu, embeds.data(), r.pos);
+          const int P = g.Proposals();
+          std::vector<float> dlogits(size_t(P) * size_t(kVocab));
+          Linear(dlogits.data(), draft_h.data(), plan_.head, nullptr, P, kVocab, kWidth);
+          std::vector<int> cand_ids(size_t(P) * size_t(g.selector_top_k));
+          std::vector<float> unary(size_t(P) * size_t(g.selector_top_k));
+          DFlashTopKFromLogits(g, dlogits.data(), P, cand_ids.data(), unary.data());
+          const std::vector<float> hproj = DFlashSelectorHidden(*dflash_host_, draft_h.data(), P);
+          if (dflash_tree_ && max_d > 1) {
+            NemoDFlashTreeOptions opts;
+            opts.max_nodes = max_d;
+            opts.pos = r.pos;
+            const auto tree = PlanNemoDFlashTree(g, *dflash_host_, hproj.data(), cand_ids.data(), unary.data(),
+                                                 r.token, opts);
+            input.assign(tree.tokens.begin(), tree.tokens.begin() + tree.count);
+            fork = tree.fork;
+          } else {
+            const std::vector<float> lattice =
+                BuildDFlashLattice(*dflash_host_, hproj.data(), cand_ids.data(), unary.data(), P, r.token);
+            std::vector<int> path(static_cast<size_t>(P)), linear_tokens(static_cast<size_t>(P));
+            DFlashGreedyWalk(g, lattice.data(), cand_ids.data(), P, path.data(), linear_tokens.data());
+            for (int d = 0; d < max_d; ++d) input.push_back(linear_tokens[size_t(d)]);
+          }
+          Save();
+        }
+      }
+      auto verify = [&] {
+        RouteDumpBufferScope dump_scope(*this, RouteDumpEnabled() && input.size() > 1);
+        Target(input, r.pos, int(input.size()));
+        const int end = accept(index++, 0, input, fork);
+        Require(end >= 1 && end <= int(input.size()), "invalid DFlash2 committed window");
+        const int last = end - 1;
+        int8_t path_buf[dflash::kBlockRows];
+        const int depth = fork.Path(last, path_buf);
+        const int kept = depth + 1;
+        if (dump_scope.active) {
+          std::vector<int> committed_rows(static_cast<size_t>(kept));
+          for (int d = 0; d <= depth; ++d) committed_rows[size_t(d)] = int(path_buf[d]);
+          dump_scope.Flush(committed_rows);
+        }
+        std::vector<int> accepted_tokens(static_cast<size_t>(kept));
+        for (int d = 0; d <= depth; ++d) accepted_tokens[size_t(d)] = input[size_t(path_buf[d])];
+        if (kept < int(input.size()) || fork.Lateral(last)) {
+          Rollback(accepted_tokens, r.pos);
+        }
+        Commit(accepted_tokens, r.pos, false);
+      };
+      auto run_verify = [&] {
+        if (!r.route.NonNative()) verify();
+        else WithRoutes({&r.route, 1}, verify);
+      };
+      if (RouteDumpEnabled()) {
+        struct RestoreMask {
+          Model& m;
+          ~RestoreMask() { m.SetDumpThinkingMask(0); }
+        } restore{*this};
+        SetDumpThinkingMask(r.thinking ? ~uint64_t(0) : 0ull);
+        run_verify();
+      } else {
+        run_verify();
+      }
+    }
   }
 #endif
   int LogitRows() const { return logit_rows_; }
@@ -1204,7 +1360,13 @@ class Network final : public Model {
     HIP_OK(kernels::huffman::Project(plan_.head,h,a_->logits,m,nullptr));
     if (!fetch) return;
 #else
-    Linear(a_->logits,h,plan_.head,nullptr,m,kVocab,kWidth);
+    host_.resize(size_t(m) * size_t(kVocab));
+    Linear(host_.data(),h,plan_.head,nullptr,m,kVocab,kWidth);
+    if (m <= Workspace::kLogitRows) {
+      std::memcpy(a_->logits, host_.data(), host_.size() * sizeof(float));
+    }
+    logit_rows_ = m;
+    return;
 #endif
     host_.resize(m*kVocab);
     Buffer::Fetch(host_.data(),a_->logits,host_.size()*sizeof(float));
@@ -1923,6 +2085,14 @@ class Network final : public Model {
   std::span<const float> override_embeds_;
   int cap_, logit_rows_ = 0;
   std::vector<float> host_;
+  bool dflash_active_ = false;
+  bool dflash_tree_ = false;
+  NemoDFlashGeometry dflash_geom_{};
+#ifndef __HIPCC__
+  std::optional<NemoDFlashHostWeights> dflash_host_;
+  std::vector<float> dflash_cpu_taps_;
+  int dflash_cpu_tap_rows_ = 0;
+#endif
 };
 }  // namespace crucible::nemochonk
 #ifdef __HIPCC__

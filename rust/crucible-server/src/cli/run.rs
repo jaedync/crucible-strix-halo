@@ -324,6 +324,17 @@ fn hy4_start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Family, Ear
         args.set("trunk", Arg::Str(trunk));
     }
     if is_nemo {
+        if let Some(dflash_raw) = args.str("dflash") {
+            let dflash = m.expanduser(&dflash_raw).map_err(Flow::Raise)?;
+            if dflash.is_empty() || dflash.len() > 4096 || dflash.chars().any(char::is_control) {
+                return Err(m.error("--dflash must be an existing directory"));
+            }
+            let dflash_fs = m.fs(&dflash);
+            if !dflash_fs.is_dir() {
+                return Err(m.error("--dflash must be an existing directory"));
+            }
+            args.set("dflash", Arg::Str(normalize_path(&dflash_fs.to_string_lossy())));
+        }
         // Direct crucible-server starts bypass zero_config. Check the final options and current free memory too.
         let meminfo = std::fs::read_to_string("/proc/meminfo").map_err(|e| m.error(&format!("/proc/meminfo: {e}")))?;
         let host = super::nemochonk::host_from_meminfo(&meminfo).map_err(|msg| m.error(&msg))?;
@@ -865,8 +876,11 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
     if args.flag("dflash_tree") {
         let valid_inkling = family.model == ModelFamily::Inkling && args.str("dflash").is_some() && streams == Some(1);
         let valid_muse = family.model == ModelFamily::MuseGlimmer && args.str("dflash").is_some();
-        if !valid_inkling && !valid_muse {
-            return Err(m.error("--dflash-tree requires Inkling 2 (--streams 1) or Muse-Glimmer with --dflash"));
+        let valid_nemo = family.model == ModelFamily::NemoChonk && args.str("dflash").is_some();
+        if !valid_inkling && !valid_muse && !valid_nemo {
+            return Err(m.error(
+                "--dflash-tree requires Inkling 2 (--streams 1), Muse-Glimmer, or NemoChonk with --dflash",
+            ));
         }
     }
     if (short_streams != 0 || short_ctx != 0)

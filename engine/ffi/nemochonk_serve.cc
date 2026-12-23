@@ -46,7 +46,10 @@ Settings ParseArgs(const ServeConfig& config) {
   for (size_t i = 0; i < config.args.size(); ++i) {
     const auto& flag = config.args[i];
     if (!seen.insert(flag).second) throw std::runtime_error("duplicate serve flag: " + flag);
-    if (flag == "--batch" || flag == "--batched" || flag == "--no-mtp") continue;
+    if (flag == "--batch" || flag == "--batched" || flag == "--no-mtp" || flag == "--dflash-tree") {
+      if (flag == "--dflash-tree") load.dflash_tree = true;
+      continue;
+    }
     if (++i == config.args.size()) throw std::runtime_error("missing value for " + flag);
     const auto& value = config.args[i];
     if (flag == "--ctx") {
@@ -93,6 +96,9 @@ Settings ParseArgs(const ServeConfig& config) {
     } else if (flag == "--draft-overlay-sha256") {
       if (value.empty()) throw std::runtime_error("--draft-overlay-sha256 cannot be empty");
       load.draft_overlay_sha256 = value;
+    } else if (flag == "--dflash") {
+      if (value.empty()) throw std::runtime_error("--dflash cannot be empty");
+      load.dflash_dir = value;
     } else if (flag == "--state-dir") {
       if (value.empty()) throw std::runtime_error("--state-dir cannot be empty");
       session.state_dir = value;
@@ -123,6 +129,14 @@ Settings ParseArgs(const ServeConfig& config) {
   if (!seen.contains("--slot-resume")) session.slot_resume = replay;
   if (!load.draft_overlay_sha256.empty() && load.draft_overlay.empty())
     throw std::runtime_error("--draft-overlay-sha256 requires --draft-overlay");
+  if (load.dflash_tree && load.dflash_dir.empty())
+    throw std::runtime_error("--dflash-tree requires --dflash");
+  if (!load.dflash_dir.empty() && !load.draft_overlay.empty())
+    throw std::runtime_error("--dflash cannot be combined with --draft-overlay");
+  if (!load.dflash_dir.empty() && seen.contains("--no-mtp"))
+    throw std::runtime_error("--dflash cannot be combined with --no-mtp");
+  if (!load.dflash_dir.empty() && load.mtp_window == 0)
+    throw std::runtime_error("--dflash cannot be combined with --mtp-window 0");
   // The session admits the host cache with the extra slots after the model loads.
   load.host_reserve_mib = session.host_reserve_mib;
   session.slot_contexts.assign(session.slots, load.context);
@@ -148,6 +162,9 @@ std::string NemoReady(const EngineInfo& info, const SessionInfo& session, bool p
          (info.ablate_request ? R"("ablate_request":1,)" : "") +
          (info.router_bias ? R"("router_bias":1,)" : "") +
          (info.route_dump ? R"("route_dump":1,)" : "") +
+         (info.has_dflash ? R"("has_dflash":true,"max_spec":)" +
+                                std::to_string(info.max_spec > 0 ? info.max_spec : nemochonk::kTreeDepth) + ","
+                          : "") +
          R"("output_sampling":1,"tool_sampling":1,"tool_sampling_multi":1,"tool_match_len":1,)"
          R"("constraint":1,"think_moe_start":1,"pause_id":1,"think_moe_top_k_max":)" + std::to_string(nemochonk::kMaxRouteK) + "," + features +
          R"(,"line_bytes":)" + std::to_string(ServeLineBytes(info.context)) +
@@ -292,8 +309,10 @@ OpenRequest ParseRequest(std::string_view json, const EngineInfo& info) {
   if (r.pause_at >= std::max(1, r.max_tokens)) throw std::runtime_error("pause_at must be positive and below max_tokens");
   if (!fields.contains("default_stop")) r.default_stop = !fields.contains("stop_ids");
   if (r.default_stop && !r.stop_ids.empty()) throw std::runtime_error("default_stop cannot specify stop IDs");
-  if (r.spec < 0 || r.spec > nemochonk::kTreeDepth) throw std::runtime_error("spec must be in [0,5]");
-  draft.spec = r.spec;
+  const int max_spec = info.has_dflash && info.max_spec > 0 ? info.max_spec : nemochonk::kTreeDepth;
+  if (r.spec < 0 || r.spec > max_spec)
+    throw std::runtime_error("spec must be in [0," + std::to_string(max_spec) + "]");
+  draft.spec = std::min(r.spec, 7);
   CheckDecodePolicy(draft);
   r.lookup = draft.lookup;
   r.lookup_min = draft.lookup_min;
@@ -580,7 +599,7 @@ class NemoServe final : public ServeBackend {
     if (slots_.contains(cmd.id)) throw Failure(CRUCIBLE_E_REFUSED, "duplicate active request ID");
     if (slots_.size() == size_t(layout_.slots)) throw Failure(CRUCIBLE_E_REFUSED, "all NemoChonk slots are busy");
     const auto& request = *cmd.request;
-    if (request.spec && no_mtp_) throw Failure(CRUCIBLE_E_REFUSED, "spec requires MTP");
+    if (request.spec && no_mtp_ && !info_.has_dflash) throw Failure(CRUCIBLE_E_REFUSED, "spec requires MTP");
     const auto events = session_->Open(cmd.id, request);
     CheckSession();
     if (events.size() != 1 || events.front().request_id != cmd.id)
@@ -613,7 +632,7 @@ class NemoServe final : public ServeBackend {
       slot.pause_at = 0;
       return;
     }
-    if (cmd.request->spec && no_mtp_) throw Failure(CRUCIBLE_E_REFUSED, "spec requires MTP");
+    if (cmd.request->spec && no_mtp_ && !info_.has_dflash) throw Failure(CRUCIBLE_E_REFUSED, "spec requires MTP");
     const auto events = session_->AppendTokens(cmd.id, *cmd.request);
     CheckSession();
     if (events.size() != 1 || events.front().kind != CRUCIBLE_EVENT_OPENED || events.front().request_id != cmd.id ||
@@ -694,7 +713,9 @@ class NemoServe final : public ServeBackend {
       if (speculative && out.count) {
         // Each token carries the cumulative proposal count, including rejected drafts. Count its delta once per lease.
         const int remaining = (slot.pause_at ? slot.pause_at : slot.limit) - slot.generated - 1;
-        const int tree = nemochonk::TreeRows(std::min(slot.mtp, remaining));
+        const int max_dflash = info_.max_spec > 0 ? info_.max_spec : nemochonk::kTreeDepth;
+        const int tree = info_.has_dflash ? (remaining > 0 ? 1 + std::min(slot.mtp, max_dflash) : 1)
+                                          : nemochonk::TreeRows(std::min(slot.mtp, remaining));
         const int proposals = std::max(std::min(slot.spec, remaining), tree - 1);
         if (out.proposed < slot.proposed + out.count - 1 || out.proposed > slot.proposed + proposals)
           throw Failure(CRUCIBLE_E_ENGINE, "invalid NemoChonk draft count");

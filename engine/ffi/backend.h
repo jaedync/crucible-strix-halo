@@ -58,6 +58,9 @@ struct LoadConfig {
   // Optional BF16 MTP draft overlay for NemoChonk (CLI --draft-overlay / --draft-overlay-sha256).
   std::string draft_overlay;
   std::string draft_overlay_sha256;
+  // Optional external DFlash 2 drafter directory for NemoChonk (CLI --dflash / --dflash-tree).
+  std::string dflash_dir;
+  bool dflash_tree = false;
 };
 
 struct EngineInfo {
@@ -67,6 +70,8 @@ struct EngineInfo {
   bool has_vision = false;
   bool router_bias = false;
   bool route_dump = false;
+  bool has_dflash = false;
+  int max_spec = 0;
 };
 
 struct SessionConfig {

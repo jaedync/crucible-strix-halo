@@ -157,10 +157,14 @@ impl ModelFamily {
             }
         }
         if self == Self::NemoChonk {
-            let (spec, max_spec) = match (args.int("mtp_window"), args.int("streams")) {
-                (Some(0), _) => (0, 0),
-                (_, Some(1)) => (5, 5),
-                _ => (3, 5),
+            let (spec, max_spec) = if args.str("dflash").is_some() {
+                (15, 15)
+            } else {
+                match (args.int("mtp_window"), args.int("streams")) {
+                    (Some(0), _) => (0, 0),
+                    (_, Some(1)) => (5, 5),
+                    _ => (3, 5),
+                }
             };
             settings.set("spec", Field::Num(Num::Int(spec)));
             settings.set("max_spec", Field::Num(Num::Int(max_spec)));
@@ -481,6 +485,10 @@ mod tests {
             assert_eq!((d.temperature, d.top_p, d.min_p), (1.0, 1.0, 0.005));
             assert_eq!((d.spec, d.max_spec), (default_spec, max_spec));
         }
+        let mut df_args = Args(Default::default());
+        df_args.set("dflash", Arg::Str("/tmp/dflash2".into()));
+        let df = ModelFamily::NemoChonk.defaults(&checkpoint, &df_args, Field::Max).unwrap().native();
+        assert_eq!((df.spec, df.max_spec), (15, 15));
     }
 
     #[test]
