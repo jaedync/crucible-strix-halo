@@ -26,6 +26,9 @@ import struct
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from crucible_cli.files import new_file  # noqa: E402
+
 TOOL = "tools/ablation_pack.py"
 
 # The engine's geometry and tolerance (engine/ablation.h, engine/geometry.h).
@@ -130,7 +133,8 @@ def _refuse_in_repo(path):
 def _write(path, data):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(data)
+    with new_file(path) as out:
+        out.write(data)
     return hashlib.sha256(data).hexdigest()
 
 
@@ -232,8 +236,7 @@ def command_repackage(args):
     what = (f"andrevp Heretic sidecar values unchanged, {PACKS[args.pack][0]}, "
             f"repackage of {HERETIC_SHA256[:8]}")
     _report(path, data, args.pack, what, sites)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(data)
+    _write(path, data)
     return 0
 
 

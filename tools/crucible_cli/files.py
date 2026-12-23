@@ -3,8 +3,10 @@
 A Sandbox never writes a system file. The one system change of the tool, the kernel command line, goes through
 Runner.run_root after the user typed yes (see kernelparams.py), never through a Sandbox.
 """
+import contextlib
 import json
 import os
+import secrets
 import shutil
 import tempfile
 from pathlib import Path
@@ -22,6 +24,23 @@ class OutsideRoots(Exception):
 
 def _real(path):
     return os.path.realpath(os.path.abspath(os.fspath(path)))
+
+
+@contextlib.contextmanager
+def new_file(path):
+    """A new binary file next to PATH, moved to PATH when the block ends with no error, else removed. The temporary name
+    is random and must not exist, and a link at PATH is replaced, so no write follows a link."""
+    path = Path(path)
+    tmp = path.with_name(f".{path.name}.{secrets.token_hex(8)}.part")
+    out = open(tmp, "xb")
+    try:
+        with out:
+            yield out
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 class Sandbox:
@@ -106,7 +125,8 @@ class Sandbox:
         os.chmod(self._name(path), mode)
 
     def copyfile(self, src, dst):
-        shutil.copyfile(src, self._name(dst))
+        with open(src, "rb") as data, new_file(self._name(dst)) as out:
+            shutil.copyfileobj(data, out)
 
     def mkdtemp(self, prefix, dir):
         return Path(tempfile.mkdtemp(prefix=prefix, dir=self._name(dir)))

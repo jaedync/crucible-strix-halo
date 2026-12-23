@@ -93,6 +93,19 @@ pub(super) enum ModelFamily {
 }
 
 impl ModelFamily {
+    /// The primary `crucible models` alias of the family. Requests can name it instead of the full model ID.
+    pub(super) fn catalog_alias(self) -> Option<&'static str> {
+        match self {
+            Self::FlashNext => Some("flash-next"),
+            Self::Qwen4Moe => Some("qwen4"),
+            Self::Glm => Some("glm5"),
+            Self::Inkling => Some("inkling2"),
+            Self::NemoChonk => Some("nemochonk"),
+            Self::DeepseekV41 => Some("deepseek"),
+            Self::Qwen4Dense | Self::Hy4 | Self::Unknown => None,
+        }
+    }
+
     pub(super) fn thinking(self) -> bool {
         matches!(
             self,
@@ -301,6 +314,24 @@ mod tests {
 
     fn num(f: f64) -> Field {
         Field::Num(Num::Float(f))
+    }
+
+    #[test]
+    fn each_catalog_alias_names_a_model_of_its_family() {
+        for (family, alias, catalog_family) in [
+            (ModelFamily::NemoChonk, "nemochonk", "nemochonk"),
+            (ModelFamily::Qwen4Moe, "qwen4", "qwen4"),
+            (ModelFamily::FlashNext, "flash-next", "flashnext"),
+            (ModelFamily::Glm, "glm5", "glm5next"),
+            (ModelFamily::DeepseekV41, "deepseek", "deepseekv41"),
+            (ModelFamily::Inkling, "inkling2", "inkling2"),
+        ] {
+            assert_eq!(family.catalog_alias(), Some(alias));
+            assert_eq!(super::super::catalog::find_alias(alias).map(|e| e.family), Some(catalog_family));
+        }
+        for family in [ModelFamily::Qwen4Dense, ModelFamily::Hy4, ModelFamily::Unknown] {
+            assert_eq!(family.catalog_alias(), None);
+        }
     }
 
     #[test]

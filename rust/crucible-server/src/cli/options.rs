@@ -1170,6 +1170,18 @@ fn actions() -> Vec<Action> {
             required: false,
         },
         Action {
+            option_strings: vec!["--trunk".into()],
+            dest: "trunk".into(),
+            kind: Kind::Store,
+            convert: Some(to_path),
+            choices: None,
+            default: Arg::None,
+            default_is_str: false,
+            metavar: Some("DIR".into()),
+            help: Some("NemoChonk full-k54 trunk directory with trunk.safetensors and trunk.safetensors.index.json (sets CRUCIBLE_NEMO_TRUNK).".into()),
+            required: false,
+        },
+        Action {
             option_strings: vec!["--draft-overlay".into()],
             dest: "draft_overlay".into(),
             kind: Kind::Store,

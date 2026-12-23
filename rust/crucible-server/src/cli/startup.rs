@@ -194,6 +194,10 @@ pub trait Startup {
     fn key_gate(&mut self, digest: [u8; 32]) -> R<Self::Obj>;
     /// Service(backend, tokenizer, model_id, **options)
     fn service(&mut self, call: Call<Self::Obj>) -> R<Self::Obj>;
+    /// The model IDs that the service lists at /v1/models, for the ready lines.
+    fn advertised_models(&mut self, _service: &Self::Obj) -> R<Vec<String>> {
+        Ok(vec![])
+    }
     /// handler_for(service)
     fn handler_for(&mut self, service: &Self::Obj) -> R<Self::Obj>;
     /// bind_server(host, port, handler)

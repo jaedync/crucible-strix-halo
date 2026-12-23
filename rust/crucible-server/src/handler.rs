@@ -488,7 +488,7 @@ impl<'s> Handler<'s> {
             "ablate" => ablate, "loop" => looping, "prime" => canon, "canon" => canon, "vision" => service.opt.vision.is_some(),
         };
         let mut data = Vec::new();
-        for mode in crate::modifiers::Modifiers::advertised(canon, looping, ablate) {
+        for mode in service.advertised_modes() {
             let active = mode.names().map(Value::str).collect();
             let mut caps = capabilities.clone();
             caps.insert("active_modifiers".into(), Value::List(active));

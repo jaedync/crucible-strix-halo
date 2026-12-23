@@ -321,6 +321,29 @@ mod tests {
     }
 
     #[test]
+    fn a_catalog_alias_takes_each_modifier_and_only_its_own_family() {
+        let options = opts_with_aliases("nemochonk-nano-95b-a7b-preview", &["crucible", "nemochonk"]);
+        for (suffix, canon, passes, ablate) in [
+            ("", false, 0, false),
+            ("-prime", true, 0, false),
+            ("-canon", true, 0, false),
+            ("-ablit", false, 0, true),
+            ("-prime-ablit", true, 0, true),
+            ("-loop-ablit", false, DEFAULT_LOOP_PASSES, true),
+        ] {
+            for root in ["nemochonk", "crucible", "nemochonk-nano-95b-a7b-preview"] {
+                let body = req(&format!("{root}{suffix}"));
+                let (_, mode) = resolve(&body, &options).unwrap();
+                assert_eq!((mode.canon, mode.passes, mode.ablate), (canon, passes, ablate), "{root}{suffix}");
+            }
+        }
+        for other in ["qwen4", "qwen4-prime", "flash-next", "nemochonk-nano", "nemochonk-nano-prime", "nemochonky"] {
+            assert_eq!(resolve(&req(other), &options).unwrap_err().status, 404, "{other}");
+        }
+        assert_eq!(resolve(&req("nemochonk-ablit-prime"), &options).unwrap_err().status, 400);
+    }
+
+    #[test]
     fn canon_suffix_stays_a_compat_alias_for_prime() {
         let options = ValidateOptions::new("crucible");
         for (suffix, passes, ablate) in [

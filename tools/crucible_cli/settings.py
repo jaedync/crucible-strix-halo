@@ -6,7 +6,8 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import keyfile, machine, measured, options, packs, rocm, snapshots, state_root
+from . import keyfile, machine, measured, options, packs, rocm, sidecars, snapshots, state_root
+from .sidecars import file_sha256
 
 UNSET = object()
 # The state folder is owned by the engine, which refuses a folder that holds other files. So the proof that setup made
@@ -15,9 +16,10 @@ STATE_MARKER = "state-dir.json"
 STATE_IDENTITY = state_root.IDENTITY
 SAVED = ("model", "model_path", "pack", "models_dir", "state_dir", "port", "streams", "ctx", "state_disk_gib", "jobs", "bind", "api_key_file",
          "allowed_hosts", "layout", "short_streams", "short_ctx", "ngram16", "abliterated",
-         "state_write_gib_day", "no_state_dir")
+         "nemo_trunk", "state_write_gib_day", "no_state_dir")
 # These choices belong to one model. A change of the family gives them their defaults again.
-MODEL_CHOICES = ("model_path", "state_dir", "streams", "ctx", "layout", "short_streams", "short_ctx", "ngram16", "abliterated")
+MODEL_CHOICES = ("model_path", "state_dir", "streams", "ctx", "layout", "short_streams", "short_ctx", "ngram16", "abliterated",
+                 "nemo_trunk")
 
 # One name for the Host list: a host name or an IPv4 address, or an IPv6 literal in brackets, then an optional port.
 HOST_NAME = re.compile(r"(?:[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?|\[[0-9A-Fa-f:.]+\])(?::([0-9]{1,5}))?")
@@ -52,6 +54,8 @@ class Settings:
     ngram16: bool = False      # --ngram16: the 16-bit n-gram table (CRUCIBLE_PLE_BF16), built in the models folder
     abliterated: bool = False  # --abliterated: CRUCIBLE_ABLATE with CRUCIBLE_ABLATE_MODE=request (stock stays the default)
     ablation_dir: Path = None  # where the sidecar lives: outside the repo (tools/ablation_pack.py refuses the repo)
+    nemo_trunk: str = sidecars.TRUNK_STOCK  # --nemo-trunk: the trunk weights of nemochonk
+    trunk_root: Path = None    # where the full-k54 trunk lives: outside the repo, next to ablation_dir
     memory: object = None      # the machine.Fit of this machine (not saved); None: the measured 128 GB values
     state_off_yarn: bool = False  # a saved or default state folder that a YaRN context turned off (not saved; issue 17)
     no_state_dir: bool = False    # no state folder: --no-state-dir, or "none" to the folder question
@@ -140,7 +144,18 @@ class Settings:
         return self.ngram16_dir / options.NGRAM16_FILE
 
     @property
+    def full_trunk(self):
+        return self.model == sidecars.TRUNK_MODEL and self.nemo_trunk == sidecars.TRUNK_FULL
+
+    @property
+    def trunk_dir(self):
+        return Path(self.trunk_root) / sidecars.TRUNK.folder
+
+    @property
     def ablation_file(self):
+        if self.model in sidecars.ABLATIONS:
+            abl = sidecars.ABLATIONS[self.model]
+            return Path(self.ablation_dir) / abl.source.folder / abl.file
         if self.pack == "4.05":
             return Path(self.ablation_dir) / options.ABL_405_FOLDER / options.ABL_405_FILE
         return Path(self.ablation_dir) / options.ABL_SOURCE_FOLDER / options.ABL_FILE
@@ -164,8 +179,8 @@ class Settings:
 
     @property
     def needs_venv(self):
-        """Only the two optional Flash-Next modes run Python programs with packages."""
-        return self.ngram16 or self.abliterated
+        """The 16-bit table and the sidecars of Flash-Next and Qwen4 run Python programs with packages."""
+        return self.ngram16 or (self.abliterated and self.model != sidecars.TRUNK_MODEL)
 
     @property
     def engine(self):
@@ -211,18 +226,11 @@ def ngram16_ready(s):
         return False
 
 
-def file_sha256(path):
-    import hashlib
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        for block in iter(lambda: f.read(1 << 20), b""):
-            h.update(block)
-    return h.hexdigest()
-
-
 def ablation_ready(s, path=None, pack=None):
-    """True when the sidecar of the pack (or PATH for PACK) is a plain file with the sha256 that the engine pins."""
+    """True when the sidecar of the model (or PATH for PACK) is a plain file with the sha256 that the engine pins."""
     path = Path(path or s.ablation_file)
+    if s.model in sidecars.ABLATIONS:
+        return sidecars.pinned(path, sidecars.ABLATIONS[s.model].sha256)
     try:
         return not path.is_symlink() and path.is_file() and file_sha256(path) == options.ABL_SHA256[pack or s.pack]
     except (OSError, KeyError):
@@ -279,25 +287,36 @@ def saved_model(repo, saved=None):
 
 def flashnext_options(kw):
     """The options in KW that only a Flash-Next model has."""
-    return [flag for flag, given in (("--layout", kw.get("layout") is not None), ("--ngram16 yes", kw.get("ngram16")),
-                                     ("--abliterated yes", kw.get("abliterated"))) if given]
+    return [flag for flag, given in (("--layout", kw.get("layout") is not None), ("--ngram16 yes", kw.get("ngram16"))) if given]
+
+
+def _implied_model(kw, fit):
+    """The model that an option names when nothing else does."""
+    if kw.get("nemo_trunk") == sidecars.TRUNK_FULL:
+        return sidecars.TRUNK_MODEL
+    return packs.PACK_ALIASES[fit.pack] if flashnext_options(kw) or kw.get("abliterated") else packs.NONE
 
 
 def _pick_model(kw, repo, saved, fit):
-    """--model, else --pack, else the saved model, else the Flash-Next pack of this machine when an option names
-    Flash-Next (the commands of the releases before --model), else "none"."""
+    """--model, else --pack, else the saved model, else the model that an option names (the commands of the releases
+    before --model), else "none"."""
     model, pack = kw.get("model"), kw.get("pack")
     by_pack = packs.PACK_ALIASES[pack] if pack is not None else None
     if model is not None and by_pack not in (None, model):
         raise ValueError(f"--pack {pack} is the model {by_pack}, not {model}. Use --model only.")
-    implied = packs.PACK_ALIASES[fit.pack] if flashnext_options(kw) else packs.NONE
-    return model or by_pack or saved_model(repo, saved) or implied
+    return model or by_pack or saved_model(repo, saved) or _implied_model(kw, fit)
 
 
-def _refuse_flashnext_options(model, kw):
-    for flag in flashnext_options(kw):
+def _refuse_options(model, flashnext, kw):
+    """Stop for an option that MODEL does not have."""
+    for flag in () if flashnext else flashnext_options(kw):
         raise ValueError(f"{flag} is for the Flash-Next models only ({', '.join(packs.PACK_ALIASES.values())}), "
                          f"not for {model}.")
+    if kw.get("abliterated") and model not in sidecars.ABLITERATED_MODELS:
+        raise ValueError(f"--abliterated yes is for {', '.join(sidecars.ABLITERATED_MODELS)}, not for {model}. "
+                         "See docs/ABLITERATED.md.")
+    if kw.get("nemo_trunk") == sidecars.TRUNK_FULL and model != sidecars.TRUNK_MODEL:
+        raise ValueError(f"--nemo-trunk {sidecars.TRUNK_FULL} is for {sidecars.TRUNK_MODEL} only, not for {model}.")
 
 
 def _carried(saved, before, model, flashnext):
@@ -332,8 +351,9 @@ def build(repo, host, **kw):
     if "model" not in saved and kw.get("models_dir") is None and values.get("models_dir") == str(Path(repo) / "models"):
         values["models_dir"] = None  # an older release saved its default folder; the default is the Hugging Face cache now
     values["model"], values["pack"] = model, entry.bpw if flashnext else None
-    if not flashnext:
-        _refuse_flashnext_options(model, kw)
+    _refuse_options(model, flashnext, kw)
+    if model not in sidecars.ABLITERATED_MODELS:
+        values["abliterated"] = False  # a saved yes of another Flash-Next pack
     layout = kw.get("layout")
     if layout is not None:
         if layout not in measured.LAYOUTS:
@@ -362,8 +382,8 @@ def build(repo, host, **kw):
         state_dir = UNSET  # the saved "no folder" came from a YaRN layout: a plain layout gets the default folder back
     s = Settings(repo=Path(repo), memory=fit, no_state_dir=no_state, **values)
     xdg = host.env.get("XDG_DATA_HOME")
-    s.own_head_dir = (Path(xdg) if xdg else Path(host.home) / ".local/share") / "crucible/own-head"
-    s.ablation_dir = (Path(xdg) if xdg else Path(host.home) / ".local/share") / "crucible/ablation"
+    data = (Path(xdg) if xdg else Path(host.home) / ".local/share") / "crucible"
+    s.own_head_dir, s.ablation_dir, s.trunk_root = data / "own-head", data / "ablation", data / "trunk"
     if isinstance(s.models_dir, str):
         s.models_dir = Path(s.models_dir)
     s.hub_dir = s.models_dir if s.custom_models_dir else snapshots.hub_dir(host.env, host.home)

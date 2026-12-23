@@ -393,7 +393,7 @@ class SettingsModelTest(Case):
         self.assertIsNotNone(s.state_dir)
 
     def test_flash_next_options_are_refused_for_another_model(self):
-        for kw in ({"layout": "long"}, {"ngram16": True}, {"abliterated": True}, {"pack": "4.05"}):
+        for kw in ({"layout": "long"}, {"ngram16": True}, {"pack": "4.05"}):
             with self.subTest(kw=kw), self.assertRaises(ValueError) as caught:
                 self.build(model="qwen4", **kw)
             self.assertIn("--", str(caught.exception))

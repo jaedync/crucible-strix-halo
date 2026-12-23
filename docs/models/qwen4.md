@@ -41,8 +41,8 @@ Every `crucible serve qwen4` process advertises both stock and `-prime` automati
 
 | Mode | Client `model` ID | Notes |
 | --- | --- | --- |
-| Stock | `qwen4-35b-a3b` (alias `crucible`) | Native `k=8` routing (`126.0 / 117.5 tok/s` `C=1`, `509.5` `C=16` on `v0.53.0`) |
-| Prime (built in) | `qwen4-35b-a3b-prime` (alias `crucible-prime`) | Widens `<think>` to `k=12` with `alpha_norm` and verified phase sampling ([Prime guide](../PRIME.md)) |
+| Stock | `qwen4-35b-a3b` (aliases `qwen4`, `crucible`) | Native `k=8` routing (`126.0 / 117.5 tok/s` `C=1`, `509.5` `C=16` on `v0.53.0`) |
+| Prime (built in) | `qwen4-35b-a3b-prime` (aliases `qwen4-prime`, `crucible-prime`) | Widens `<think>` to `k=12` with `alpha_norm` and verified phase sampling ([Prime guide](../PRIME.md)) |
 
 Test the running server:
 
@@ -54,7 +54,7 @@ curl -s http://127.0.0.1:8790/v1/chat/completions \
 
 ## 4. Optional sidecars
 
-- **Abliterated mode (`--ablate`, opt in):** Build the pinned Qwen 4 Heretic sidecar for your pack (`4.08 HQ`, `5.05`, or `FP8`), then pass `--ablate <sidecar.safetensors>`. One process serves stock, `-prime`, `-ablit`, and `-prime-ablit` ([ABLITERATED.md](../ABLITERATED.md)).
+- **Abliterated mode (`--abliterated yes`, opt in):** Run `./crucible setup --model qwen4 --abliterated yes` (or `--model qwen4-5.05`) to make the pinned Heretic sidecar of the pack, check its SHA-256, and save the choice. For the `FP8` checkpoint, make the sidecar by hand and pass `--ablate <sidecar.safetensors>`. One process serves stock, `-prime`, `-ablit`, and `-prime-ablit` ([ABLITERATED.md](../ABLITERATED.md)).
 - **DFlash2 drafter (`--dflash`, opt in):** Download `RadixArk/Qwen4-35B-A3B-Dflash2` and pass `--dflash <dir>` for parallel block-diffusion drafting.
 
 ## Technical details

@@ -37,7 +37,7 @@ To install a persistent systemd user service with saved settings instead:
 
 ## 3. Client model ID and test request
 
-The server advertises `glm-5.3-flash` (with compatibility alias `crucible`).
+The server advertises `glm-5.3-flash` (with the aliases `glm5` and `crucible`).
 
 Test the running server:
 

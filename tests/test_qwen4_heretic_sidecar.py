@@ -103,35 +103,22 @@ class PairMathTests(unittest.TestCase):
             self.assertGreater(np.linalg.norm(y - b * (a @ y) - target), 1e-3)
 
 
-def fake_hub(data, cache):
-    """A huggingface_hub stand-in that serves one safetensors file from memory (no network)."""
-    weight_map = {name: "model-00001.safetensors" for name in TOOL.base_names()}
-
-    def hf_hub_download(repo, filename, revision):
-        path = pathlib.Path(cache) / filename
-        path.write_text(json.dumps({"weight_map": weight_map}))
-        return str(path)
-
-    class HfFileSystem:
-        def cat_file(self, path, start, end):
-            return data[start:end]
-
-    return types.SimpleNamespace(hf_hub_download=hf_hub_download, HfFileSystem=HfFileSystem)
+def zeros(self, url, out, start=None, end=None, timeout=600, limit=None, rate=None):
+    """Http.download that serves zero bytes (no network)."""
+    assert url.startswith("https://") and rate == 60_000_000 and limit == end - start + 1
+    out.write(bytes(limit))
+    return 206, limit
 
 
 class FetchBaseTests(unittest.TestCase):
-    def served_file(self):
-        raw = bytes(TOOL.HIDDEN * TOOL.MOE_INTER * 2)
-        return TOOL.safetensors_raw_bytes(
-            [(name, "BF16", [TOOL.HIDDEN, TOOL.MOE_INTER], raw) for name in TOOL.base_names()], {})
-
-    def fetch(self, tmp, served, pin=None):
+    def fetch(self, tmp, pin=None):
+        from crucible_cli import http, sidecars
         out = pathlib.Path(tmp) / "base" / "qwen4-base-shared-down.safetensors"
         err = io.StringIO()
         with contextlib.ExitStack() as stack:
-            stack.enter_context(mock.patch.dict(sys.modules, {"huggingface_hub": fake_hub(served, tmp)}))
+            stack.enter_context(mock.patch.object(http.Http, "download", zeros))
             if pin:
-                stack.enter_context(mock.patch.object(TOOL, "BASE_SHA256", pin))
+                stack.enter_context(mock.patch.object(sidecars, "QWEN4_BASE_SHA256", pin))
             stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
             stack.enter_context(contextlib.redirect_stderr(err))
             rc = TOOL.main(["fetch-base", str(out)])
@@ -140,21 +127,20 @@ class FetchBaseTests(unittest.TestCase):
     def test_a_corrupted_download_leaves_no_file(self):
         # L2 of the 2026-12-05 review: fetch-base wrote the file before it checked the sha256.
         with tempfile.TemporaryDirectory() as tmp:
-            rc, out, err = self.fetch(tmp, self.served_file())
+            rc, out, err = self.fetch(tmp)
             self.assertEqual(rc, 1)
-            self.assertIn("is not the pinned", err)
+            self.assertIn("does not have the pinned sha256", err)
             self.assertFalse(out.exists())
             self.assertEqual(list(out.parent.iterdir()) if out.parent.exists() else [], [])
 
     def test_a_good_download_is_renamed_into_place(self):
-        served = self.served_file()
         with tempfile.TemporaryDirectory() as tmp:
             # The expected bytes: the served tensors with the metadata that fetch-base writes.
             want = TOOL.safetensors_raw_bytes(
                 [(name, "BF16", [TOOL.HIDDEN, TOOL.MOE_INTER], bytes(TOOL.HIDDEN * TOOL.MOE_INTER * 2))
                  for name in TOOL.base_names()],
                 {"source": f"{TOOL.BASE_REPO}@{TOOL.BASE_REVISION}", "tool": TOOL.TOOL})
-            rc, out, err = self.fetch(tmp, served, pin=hashlib.sha256(want).hexdigest())
+            rc, out, err = self.fetch(tmp, pin=hashlib.sha256(want).hexdigest())
             self.assertEqual((rc, err), (0, ""))
             self.assertEqual(out.read_bytes(), want)
             self.assertEqual([p.name for p in out.parent.iterdir()], [out.name])
@@ -305,6 +291,26 @@ class SidecarFileTests(unittest.TestCase):
         patches.enter_context(mock.patch.dict(TOOL.OUTPUT_SHA256,
                                               {k: hashlib.sha256(v).hexdigest() for k, v in pins.items()}))
         return delta_path, base_path, patches
+
+    def test_convert_replaces_links_and_never_writes_through_them(self):
+        # H1 of the 2026-12-23 review: the identity file was written through a link.
+        for extra in ([], ["--sidecar-only"]):
+            with tempfile.TemporaryDirectory() as tmp:
+                delta_path, base_path, patches = self.write_inputs(tmp)
+                out, victim = pathlib.Path(tmp) / "out", pathlib.Path(tmp) / "victim"
+                out.mkdir()
+                victim.write_bytes(b"mine")
+                names = [f"qwen4-heretic-{kind}-fp8.safetensors" for kind in ("davetha", "identity")]
+                for name in names:
+                    (out / name).symlink_to(victim)
+                with patches, contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(TOOL.main(["convert", str(delta_path), str(base_path), str(out), "--pack", "fp8", *extra]), 0)
+                self.assertEqual(victim.read_bytes(), b"mine")
+                self.assertEqual([(out / name).is_symlink() for name in names], [False, bool(extra)])
+                self.assertEqual(sorted(p.name for p in out.iterdir()), names, "no temporary file")
+
+    def test_sidecar_only_leaves_out_the_identity_file(self):
+        self.assertEqual(self.run_convert(["--sidecar-only"]), (0, ["qwen4-heretic-davetha-fp8.safetensors"]))
 
     def run_convert(self, extra):
         with tempfile.TemporaryDirectory() as tmp:

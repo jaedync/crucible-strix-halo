@@ -13,7 +13,7 @@ use crucible_server::error::Res;
 use crucible_server::listener::Server;
 use crucible_server::request::Request;
 use crucible_server::service::{Log, Service, ServiceOptions};
-use crucible_server::traits::{Backend, Job, JobRef, StreamState, Tokenizer};
+use crucible_server::traits::{Backend, Job, JobRef, SamplingLimits, StreamState, Tokenizer};
 use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Write};
@@ -226,6 +226,10 @@ impl Startup for RecordingStartup {
     fn watch_target(&mut self, _backend: &u64, _server: &u64) -> Arc<dyn WatchTarget> {
         Arc::new(DummyWatch)
     }
+    fn advertised_models(&mut self, _service: &u64) -> R<Vec<String>> {
+        let id = self.service_model_id().unwrap_or_default();
+        Ok(vec![id.clone(), format!("{id}-prime"), format!("{id}-ablit"), format!("{id}-prime-ablit")])
+    }
     fn serve_forever(&mut self, _server: &u64) -> R<()> {
         Ok(())
     }
@@ -260,14 +264,14 @@ fn default_model_id_tracks_detected_model_name_across_families() {
             cfg: Some(r#"{"model_type":"qwen4_exp","hidden_size":2560}"#),
             want_id: "qwen3.8-flash-next",
             want_name: "qwen3.8-flash-next",
-            want_aliases: &["crucible"],
+            want_aliases: &["crucible", "flash-next"],
         },
         FamilyCase {
             tag: "qwen4-moe",
             cfg: Some(r#"{"model_type":"qwen4_moe","hidden_size":2048}"#),
             want_id: "qwen4-35b-a3b",
             want_name: "qwen4-35b-a3b",
-            want_aliases: &["crucible"],
+            want_aliases: &["crucible", "qwen4"],
         },
         FamilyCase {
             tag: "qwen4-dense",
@@ -283,21 +287,21 @@ fn default_model_id_tracks_detected_model_name_across_families() {
             cfg: Some(r#"{"model_type":"glm5_next","text_config":{"model_type":"glm5_next_text"}}"#),
             want_id: "glm-5.3-flash",
             want_name: "glm-5.3-flash",
-            want_aliases: &["crucible"],
+            want_aliases: &["crucible", "glm5"],
         },
         FamilyCase {
             tag: "inkling2",
             cfg: Some(r#"{"model_type":"inkling2_loop","text_config":{"model_type":"inkling2_loop_text"}}"#),
             want_id: "inkling2-mini",
             want_name: "inkling2-mini",
-            want_aliases: &["crucible"],
+            want_aliases: &["crucible", "inkling2"],
         },
         FamilyCase {
             tag: "deepseekv41",
             cfg: Some(r#"{"model_type":"deepseek_v41","text_config":{"model_type":"deepseek_v41_text"}}"#),
             want_id: "deepseek-v4.1-flash",
             want_name: "deepseek-v4.1-flash",
-            want_aliases: &["crucible"],
+            want_aliases: &["crucible", "deepseek"],
         },
         FamilyCase {
             tag: "hy4",
@@ -348,6 +352,17 @@ fn explicit_model_id_and_model_name_overrides() {
     assert_eq!(flow, Flow::Return(0), "stderr={}", rec.stderr);
     assert_eq!(rec.service_model_id().as_deref(), Some("my-family"));
     assert_eq!(rec.service_model_name().as_deref(), Some("my-family"));
+    assert_eq!(rec.service_model_aliases(), vec!["crucible".to_string(), "qwen4".into()]);
+
+    // A display name of another family does not add the alias of that family.
+    let (flow, rec) = run_startup(&dir, &["--model-name", "nemochonk", "--no-update-check"]);
+    assert_eq!(flow, Flow::Return(0), "stderr={}", rec.stderr);
+    assert_eq!(rec.service_model_aliases(), vec!["crucible".to_string(), "qwen4".into()]);
+
+    // A display name equal to the alias is the primary ID, so it is not an alias too.
+    let (flow, rec) = run_startup(&dir, &["--model-name", "qwen4", "--no-update-check"]);
+    assert_eq!(flow, Flow::Return(0), "stderr={}", rec.stderr);
+    assert_eq!(rec.service_model_id().as_deref(), Some("qwen4"));
     assert_eq!(rec.service_model_aliases(), vec!["crucible".to_string()]);
 
     // Explicit empty --model-id "" is still rejected.
@@ -361,6 +376,21 @@ fn explicit_model_id_and_model_name_overrides() {
     assert_eq!(flow, Flow::Exit(2));
     assert!(rec.stderr.contains("--model-name must contain at most 200 characters"), "stderr={}", rec.stderr);
 
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_ready_lines_name_the_address_and_then_each_advertised_model() {
+    let dir = scratch_dir("ready");
+    fs::write(dir.join("config.json"), r#"{"model_type":"qwen4_moe","hidden_size":2048}"#).unwrap();
+    let (flow, rec) = run_startup(&dir, &["--no-update-check"]);
+    assert_eq!(flow, Flow::Return(0), "stderr={}", rec.stderr);
+    let lines: Vec<&str> = rec.stderr.lines().collect();
+    let ready = lines.iter().position(|l| l.starts_with("Crucible is ready at http://127.0.0.1:8790/v1")).unwrap();
+    assert_eq!(
+        lines[ready + 1],
+        "Models: qwen4-35b-a3b, qwen4-35b-a3b-prime, qwen4-35b-a3b-ablit, qwen4-35b-a3b-prime-ablit"
+    );
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -388,7 +418,9 @@ impl Job for StubJob {
     }
 }
 
+#[derive(Default)]
 struct StubBackend {
+    arch: Option<&'static str>,
     ablate: bool,
     loop_req: bool,
     last_models: Mutex<Vec<(String, bool, i64)>>,
@@ -419,6 +451,13 @@ impl Backend for StubBackend {
     fn fatal(&self) -> Value {
         Value::Null
     }
+    fn output_sampling_ready(&self) -> bool {
+        self.arch.is_some()
+    }
+    fn sampling_limits(&self) -> SamplingLimits {
+        let think_moe_top_k_max = if self.arch.is_some() { 32 } else { 0 };
+        SamplingLimits { arch: self.arch.map(Into::into), think_moe_top_k_max, ..Default::default() }
+    }
     fn ablate_request(&self) -> bool {
         self.ablate
     }
@@ -448,6 +487,9 @@ impl Backend for StubBackend {
 
 struct StubTokenizer;
 impl Tokenizer for StubTokenizer {
+    fn think_end_id(&self) -> Value {
+        Value::Int(35)
+    }
     fn has(&self, _name: &str) -> bool {
         false
     }
@@ -495,15 +537,50 @@ fn http_json(port: u16, method: &str, path: &str, body: Option<&str>) -> (u16, V
 }
 
 #[test]
+fn the_nemochonk_alias_takes_the_prime_modes_on_each_route() {
+    let id = "nemochonk-nano-95b-a7b-preview";
+    let backend = Arc::new(StubBackend { arch: Some("nemochonk"), ablate: true, ..Default::default() });
+    let mut opt = ServiceOptions { model: id.into(), model_name: id.into(), ..ServiceOptions::default() };
+    opt.model_aliases = vec!["crucible".into(), "nemochonk".into()];
+    let svc = Arc::new(Service::new(backend.clone(), Arc::new(StubTokenizer), opt, None, None, Arc::new(NullLog)));
+    let modes = ["", "-ablit", "-prime", "-prime-ablit"];
+    assert_eq!(svc.advertised_models(), modes.map(|mode| format!("{id}{mode}")));
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().unwrap().port();
+    let server = Server::new(svc);
+    let serving = server.clone();
+    let thread = std::thread::spawn(move || serving.serve(listener));
+    for (route, fields) in [
+        ("/v1/chat/completions", r#""messages":[{"role":"user","content":"hi"}],"max_tokens":4"#),
+        ("/v1/responses", r#""input":"hi","max_output_tokens":4"#),
+        ("/v1/messages", r#""messages":[{"role":"user","content":"hi"}],"max_tokens":4"#),
+    ] {
+        for mode in ["", "-prime", "-canon", "-ablit", "-prime-ablit"] {
+            let body = format!(r#"{{"model":"nemochonk{mode}",{fields}}}"#);
+            let (st, resp) = http_json(port, "POST", route, Some(&body));
+            assert_eq!(st, 200, "{route} {mode}: {resp:?}");
+            let ablate = backend.last_models.lock().unwrap().last().unwrap().1;
+            assert_eq!(ablate, mode.ends_with("-ablit"), "{route} {mode}");
+        }
+        let (st, _) = http_json(port, "POST", route, Some(&format!(r#"{{"model":"qwen4-prime",{fields}}}"#)));
+        assert_eq!(st, 404, "{route}");
+    }
+    server.stop.store(true, Ordering::SeqCst);
+    let _ = TcpStream::connect(("127.0.0.1", port));
+    thread.join().expect("join server");
+}
+
+#[test]
 fn http_v1_models_and_crucible_backwards_compat_across_all_endpoints() {
-    let backend = Arc::new(StubBackend { ablate: true, loop_req: true, last_models: Mutex::new(vec![]) });
+    let backend = Arc::new(StubBackend { ablate: true, loop_req: true, ..Default::default() });
     let mut opt = ServiceOptions {
         model: "qwen4-35b-a3b".into(),
         model_name: "qwen4-35b-a3b".into(),
         ..ServiceOptions::default()
     };
-    opt.model_aliases = vec!["crucible".into()];
+    opt.model_aliases = vec!["crucible".into(), "qwen4".into()];
     let svc = Arc::new(Service::new(backend.clone(), Arc::new(StubTokenizer), opt, None, None, Arc::new(NullLog)));
+    let banner = svc.advertised_models();
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
     let port = listener.local_addr().unwrap().port();
     let server = Server::new(svc);
@@ -516,6 +593,7 @@ fn http_v1_models_and_crucible_backwards_compat_across_all_endpoints() {
     let entries = models.get("data").and_then(Value::as_list).unwrap();
     let ids: Vec<_> = entries.iter().map(|e| e.get("id").and_then(Value::as_str).unwrap()).collect();
     assert_eq!(ids, vec!["qwen4-35b-a3b", "qwen4-35b-a3b-ablit", "qwen4-35b-a3b-loop", "qwen4-35b-a3b-loop-ablit"]);
+    assert_eq!(ids, banner, "the ready line and /v1/models name the same models");
     for (entry, expected) in entries.iter().zip([4096, 4096, 1024, 1024]) {
         for key in ["max_model_len", "context_length"] {
             assert!(matches!(entry.get(key), Some(Value::Int(n)) if *n == expected), "{entry:?}");
@@ -542,6 +620,31 @@ fn http_v1_models_and_crucible_backwards_compat_across_all_endpoints() {
         Some(r#"{"model":"other","messages":[{"role":"user","content":"hi"}],"max_tokens":4}"#),
     );
     assert_eq!(st, 404, "err={err:?}");
+
+    // The catalog alias of the loaded family works on each route. The alias of another family or pack gets 404.
+    let routes = [
+        ("/v1/chat/completions", r#""messages":[{"role":"user","content":"hi"}],"max_tokens":4"#),
+        ("/v1/completions", r#""prompt":"hi","max_tokens":4"#),
+        ("/v1/responses", r#""input":"hi","max_output_tokens":4"#),
+        ("/v1/messages", r#""messages":[{"role":"user","content":"hi"}],"max_tokens":4"#),
+        ("/v1/messages/count_tokens", r#""messages":[{"role":"user","content":"hi"}]"#),
+    ];
+    for (route, fields) in routes {
+        for name in ["qwen4", "qwen4-ablit", "qwen4-loop", "qwen4-loop-ablit", "qwen4-abliterated"] {
+            let (st, resp) = http_json(port, "POST", route, Some(&format!(r#"{{"model":"{name}",{fields}}}"#)));
+            assert_eq!(st, 200, "{route} {name}: {resp:?}");
+        }
+        for name in ["nemochonk", "nemochonk-prime", "flash-next", "glm5-ablit", "deepseek", "inkling2", "qwen4-5.05", "qwen4x", "QWEN4"] {
+            let (st, resp) = http_json(port, "POST", route, Some(&format!(r#"{{"model":"{name}",{fields}}}"#)));
+            assert_eq!(st, 404, "{route} {name}: {resp:?}");
+        }
+        // This engine has no verified prime recipe: a known family with an inactive mode is a 400, not a 404.
+        let (st, resp) = http_json(port, "POST", route, Some(&format!(r#"{{"model":"qwen4-prime",{fields}}}"#)));
+        assert_eq!(st, 400, "{route}: {resp:?}");
+    }
+    let seen = backend.last_models.lock().unwrap().clone();
+    assert!(seen.contains(&("qwen4-ablit".into(), true, 0)) && seen.contains(&("qwen4-loop-ablit".into(), true, 2)));
+    assert!(!seen.iter().any(|(name, ..)| name == "qwen4"), "the bare alias reports the primary ID: {seen:?}");
 
     // OpenAI Responses API: detected ID, legacy "crucible", omitted model all succeed; unknown gets 404.
     for (payload, want_model) in [
@@ -620,7 +723,7 @@ fn http_v1_models_and_crucible_backwards_compat_across_all_endpoints() {
 
 #[test]
 fn explicit_model_id_rejects_unaliased_crucible_with_404() {
-    let backend = Arc::new(StubBackend { ablate: false, loop_req: false, last_models: Mutex::new(vec![]) });
+    let backend = Arc::new(StubBackend::default());
     let opt = ServiceOptions {
         model: "my-custom-id".into(),
         model_name: "qwen4-35b-a3b".into(),
@@ -681,7 +784,7 @@ fn crucible_ablated_and_looped_aliases_report_400_on_stock_only_engine_and_zero_
     assert_eq!(ckpt_idx, Some(3));
     assert_eq!(filtered[3], "/models/qwen4");
 
-    let backend = Arc::new(StubBackend { ablate: false, loop_req: false, last_models: Mutex::new(vec![]) });
+    let backend = Arc::new(StubBackend::default());
     let mut opt = ServiceOptions {
         model: "qwen3.8-flash-next".into(),
         model_name: "qwen3.8-flash-next".into(),

@@ -258,6 +258,20 @@ struct Family {
     native_positions: i64,
 }
 
+/// The absolute `--trunk` directory after the checks that need no engine.
+fn check_trunk<S: Startup>(m: &mut Main<S>, raw: &str, is_nemo: bool) -> Result<String, Early> {
+    if !is_nemo {
+        return Err(m.error("--trunk is only supported for NemoChonk checkpoints"));
+    }
+    let trunk = m.expanduser(raw).map_err(Flow::Raise)?;
+    let dir = m.fs(&trunk);
+    let exact = m.s.env("CRUCIBLE_EXACT");
+    if let Some(fault) = super::nemochonk::trunk_option_fault(&trunk, &dir, exact.as_deref()) {
+        return Err(m.error(&fault));
+    }
+    Ok(normalize_path(&dir.to_string_lossy()))
+}
+
 fn hy4_start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Family, Early> {
     m.s.set_engine_explicit(!args.get("engine").is_none());
     let build = m.s.root().join("build/engine");
@@ -304,6 +318,10 @@ fn hy4_start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Family, Ear
             return Err(m.error("--draft-overlay-sha256 must be 64 hexadecimal characters"));
         }
         args.set("draft_overlay_sha256", Arg::Str(sha_raw.to_ascii_lowercase()));
+    }
+    if let Some(raw) = args.str("trunk") {
+        let trunk = check_trunk(m, &raw, is_nemo)?;
+        args.set("trunk", Arg::Str(trunk));
     }
     if is_nemo {
         // Direct crucible-server starts bypass zero_config. Check the final options and current free memory too.
@@ -1161,7 +1179,12 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
     if model_name.chars().count() > 200 {
         return Err(m.error("--model-name must contain at most 200 characters"));
     }
-    let (model_id, model_aliases) = resolve_model_id(args.str("model_id").as_deref(), &model_name);
+    let explicit_id = args.str("model_id");
+    let (model_id, mut model_aliases) = resolve_model_id(explicit_id.as_deref(), &model_name);
+    // The checkpoint selects the alias, not --model-name, so a request for another family stays a 404.
+    if let Some(alias) = family.model.catalog_alias().filter(|a| explicit_id.is_none() && *a != model_id) {
+        model_aliases.push(alias.into());
+    }
     if model_id.is_empty() || model_id.chars().count() > 200 {
         return Err(m.error("--model-id must contain 1 to 200 characters"));
     }
@@ -1223,6 +1246,9 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
     }
     if args.flag("moe_alpha_norm") {
         m.s.env_set("CRUCIBLE_MOE_ALPHA_NORM", "1");
+    }
+    if let Some(trunk) = args.str("trunk") {
+        m.s.env_set("CRUCIBLE_NEMO_TRUNK", &trunk);
     }
     if let Some(ablate) = args.str("ablate") {
         m.s.env_set("CRUCIBLE_ABLATE", &ablate);
@@ -1627,6 +1653,10 @@ fn serve<S: Startup>(
         listen_url(p.host, p.port),
         p.content_special_tokens
     ));
+    let models = m.s.advertised_models(&service)?;
+    if !models.is_empty() {
+        m.say(&format!("Models: {}", models.join(", ")));
+    }
     if p.lenient_fields {
         m.say("Lenient request fields: on (an allow-list of fields is ignored; see docs/OPENAI_CLIENTS.md).");
     }
