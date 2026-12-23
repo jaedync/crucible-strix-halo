@@ -70,7 +70,7 @@ impl Batch {
             }
             // The first job closes with its state saved, and its slot waits for this successor.
             first.cancel_job();
-            self.shared.add_pending(follow.ids_len());
+            self.shared.add_pending(follow.reserved_tokens());
             self.waiting.push_back(follow);
         }
         let now = self.mono();

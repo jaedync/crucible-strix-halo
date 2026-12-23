@@ -32,6 +32,10 @@ pub struct SchedJob {
     pub bounded_at: Option<i64>,
     pub markers: [i64; 3],
     pub tool_seqs: Option<(Vec<i64>, Vec<i64>)>,
+    /// The first choice of the same n > 1 request (fork.rs). Weak: the leader holds its siblings until the worker
+    /// takes them.
+    pub(super) fork_of: Option<Weak<SchedJob>>,
+    siblings: Mutex<Vec<Arc<SchedJob>>>,
     /// True when the loaded engine runs fresh prompt prefill with native experts (`think_moe_start` ready).
     pub native_think_prefill: bool,
     pub tool_match: Mutex<usize>,
@@ -55,6 +59,7 @@ pub struct JobParts {
     pub markers: [i64; 3],
     pub tool_seqs: Option<(Vec<i64>, Vec<i64>)>,
     pub native_think_prefill: bool,
+    pub(super) fork_of: Option<Weak<SchedJob>>,
 }
 
 impl JobParts {
@@ -70,6 +75,7 @@ impl JobParts {
             markers: lines::MARKERS,
             tool_seqs: None,
             native_think_prefill: false,
+            fork_of: None,
         }
     }
 }
@@ -94,6 +100,8 @@ impl SchedJob {
             bounded_at: parts.bounded_at,
             markers: parts.markers,
             tool_seqs: parts.tool_seqs,
+            fork_of: parts.fork_of,
+            siblings: Mutex::new(vec![]),
             native_think_prefill: parts.native_think_prefill,
             tool_match: Mutex::new(tool_match),
             session_key: AtomicU64::new(0),
@@ -130,6 +138,27 @@ impl SchedJob {
     /// first.successor = job (a test links a job that it never submits).
     pub fn set_successor(&self, job: &Arc<SchedJob>) {
         *lock(&self.successor) = Some(Arc::downgrade(job));
+    }
+
+    pub(super) fn set_siblings(&self, siblings: Vec<Arc<SchedJob>>) {
+        *lock(&self.siblings) = siblings;
+    }
+
+    pub(super) fn siblings(&self) -> Vec<Arc<SchedJob>> {
+        lock(&self.siblings).clone()
+    }
+
+    pub(super) fn take_siblings(&self) -> Vec<Arc<SchedJob>> {
+        std::mem::take(&mut *lock(&self.siblings))
+    }
+
+    /// The queue tokens that this job reserves. The leader of an n > 1 request reserves the one shared prompt.
+    pub(super) fn reserved_tokens(&self) -> i64 {
+        if self.fork_of.is_some() {
+            0
+        } else {
+            self.ids_len()
+        }
     }
 
     pub fn think_cap_value(&self) -> Option<i64> {

@@ -292,6 +292,8 @@ pub struct Batch {
     pub link: Arc<dyn EngineLink>,
     pub active: IndexMap<u64, LiveRequest>,
     pub waiting: VecDeque<Arc<SchedJob>>,
+    /// Choices 1.. of n > 1 requests whose leader has no first token yet (fork.rs).
+    pub(super) siblings: VecDeque<Arc<SchedJob>>,
     pub paused: VecDeque<PausedJob>,
     pub completion_epoch: u64,
     /// Temporary holder while resuming a paused job across `open_resumed` -> `run_command`.
@@ -383,6 +385,7 @@ impl Batch {
             link,
             active: IndexMap::new(),
             waiting: VecDeque::new(),
+            siblings: VecDeque::new(),
             paused: VecDeque::new(),
             completion_epoch: 0,
             resuming_job: None,
@@ -1461,7 +1464,16 @@ impl Batch {
         let _in_flight_guard = self.note_in_flight(op, in_flight_now, |id| selected.contains(&id) || decoders.contains(&id));
         if let Some(prompt) = open {
             let id = request_id.expect("open has a request ID");
-            self.link.send_owned(format!(r#"{{"op":"open","request_id":{id},"request":{}}}"#, prompt.line()))?;
+            let mut line = format!(r#"{{"op":"open","request_id":{id}"#);
+            for key in ["fork_from", "fork_children"] {
+                if let Some(value) = payload.get(key).and_then(|v| as_id(Some(v))) {
+                    line.push_str(&format!(r#","{key}":{value}"#));
+                }
+            }
+            line.push_str(r#","request":"#);
+            line.push_str(prompt.line());
+            line.push('}');
+            self.link.send_owned(line)?;
         } else {
             self.send(&payload)?;
         }
@@ -1831,7 +1843,7 @@ impl Batch {
     pub fn admit(&mut self) -> SchedResult<bool> {
         while self.waiting.len() < WAITING_LIMIT || (!self.kept.is_empty() && self.successors().is_empty()) {
             match self.shared.jobs.get_nowait() {
-                Some(job) => self.waiting.push_back(job),
+                Some(job) => self.accept(job),
                 None => break,
             }
         }
@@ -1889,7 +1901,7 @@ impl Batch {
                 // A failed attachment must not start a local read or prefill.
                 if job.is_cancelled() || self.shared.closed.is_set() {
                     self.take_waiting(job);
-                    self.shared.add_pending(-job.ids_len());
+                    self.shared.add_pending(-job.reserved_tokens());
                     self.forget_job(job);
                     return Ok(true);
                 }
@@ -1971,7 +1983,7 @@ impl Batch {
             }
             self.take_waiting(job);
             let Some(slot) = slot_context else {
-                self.shared.add_pending(-job.ids_len());
+                self.shared.add_pending(-job.reserved_tokens());
                 self.forget_job(job);
                 return Ok(true);
             };
@@ -2001,7 +2013,7 @@ impl Batch {
         }
         self.waiting.retain(|j| !j.is_cancelled() || !cancelled.iter().any(|c| Arc::ptr_eq(c, j)));
         self.kv_pool_blocked = false;
-        self.shared.add_pending(-cancelled.iter().map(|j| j.ids_len()).sum::<i64>());
+        self.shared.add_pending(-cancelled.iter().map(|j| j.reserved_tokens()).sum::<i64>());
         for job in &cancelled {
             self.forget_job(job);
         }
@@ -2468,18 +2480,25 @@ impl Batch {
     fn open_waiting(&mut self, job: &Arc<SchedJob>, slot_context: i64, prepared: Option<Payload>) -> SchedResult<bool> {
         // A submitter can run while open waits on the engine. Keep the reservation until we know
         // whether compile_pending put this job back at the front. Never hold the lock over I/O.
-        let result = self.open_with(job, slot_context, prepared);
+        let result = self.open_with(job, slot_context, prepared, None);
         if !self.waiting.front().is_some_and(|head| Arc::ptr_eq(head, job)) {
-            self.shared.add_pending(-job.ids_len());
+            self.shared.add_pending(-job.reserved_tokens());
         }
         result
     }
 
     pub fn open(&mut self, job: &Arc<SchedJob>, slot_context: i64) -> SchedResult<bool> {
-        self.open_with(job, slot_context, None)
+        self.open_with(job, slot_context, None, None)
     }
 
-    fn open_with(&mut self, job: &Arc<SchedJob>, slot_context: i64, prepared: Option<Payload>) -> SchedResult<bool> {
+    /// fork_from: the lease that this job copies (fork.rs).
+    pub(super) fn open_with(
+        &mut self,
+        job: &Arc<SchedJob>,
+        slot_context: i64,
+        prepared: Option<Payload>,
+        fork_from: Option<u64>,
+    ) -> SchedResult<bool> {
         if let Some(stub) = self.open_stub.as_mut() {
             return Ok(stub(job, slot_context));
         }
@@ -2494,7 +2513,8 @@ impl Batch {
         })?;
         self.free_contexts.remove(index);
         self.prefix_waits.remove(&job.key());
-        let (cut, upgraded_shared) = self.plan_prefix(job);
+        // A copied slot has the whole prompt, so no peer waits for a part of it.
+        let (cut, upgraded_shared) = if fork_from.is_some() { (0, None) } else { self.plan_prefix(job) };
         let mut entry = LiveRequest::new(job.clone());
         entry.prefix_cut = cut;
         entry.admitted_at = self.mono();
@@ -2516,6 +2536,13 @@ impl Batch {
         });
         self.sync_count();
         let mut payload = crate::dict! {"op" => "open", "request_id" => id_value(id)};
+        if let Some(leader) = fork_from {
+            payload.insert("fork_from".into(), id_value(leader));
+        }
+        let children = self.fork_children(job);
+        if children != 0 {
+            payload.insert("fork_children".into(), Value::Int(children as i64));
+        }
         let upgraded = prepared.or_else(|| upgraded_shared.map(|n| job.payload.with_shared_prefix(n)));
         let request = upgraded.as_ref().unwrap_or(&job.payload);
         job.set_wire_cache_control(request.fields.get("cache_control").and_then(Value::as_str));
@@ -3197,13 +3224,15 @@ impl Batch {
         self.capacity_commands()?;
         // Bound admissions per pass so a refusal stream cannot starve active decoders or shutdown.
         for _ in 0..WAITING_LIMIT {
-            if !self.admit()? {
+            // An admission can also end a leader, and its siblings are then the next ones to open.
+            let forked = self.fork_siblings()?;
+            if !self.admit()? && !forked {
                 break;
             }
             progress = true;
             if let Some(wait) = self.cold_burst_wait() {
                 if let Some(job) = self.shared.jobs.get_timeout(wait) {
-                    self.waiting.push_back(job);
+                    self.accept(job);
                 }
             }
         }
@@ -3223,6 +3252,7 @@ impl Batch {
         self.active.clear();
         self.last_prefill_id = None;
         self.waiting.clear();
+        self.siblings.clear();
         self.paused.clear();
         self.resuming_job = None;
         self.pd_retries.clear();

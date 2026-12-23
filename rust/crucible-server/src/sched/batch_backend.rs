@@ -387,6 +387,7 @@ impl ReadyCheck {
         config.kv_pool_op = matches!(ready.get("kv_pool"), Some(Value::Bool(true)));
         config.kv_pool_release_op = matches!(ready.get("kv_pool_release"), Some(Value::Bool(true)));
         config.append_op = matches!(ready.get("append"), Some(Value::Bool(true)));
+        config.fork_op = matches!(ready.get("fork"), Some(Value::Bool(true)));
         if self.state_disk || (config.kv_pool_op && has_state_dir) {
             config.flush_seconds = STATE_FLUSH_SECONDS;
         }
@@ -832,6 +833,45 @@ fn batch_submit_checked(
     Ok(job)
 }
 
+/// The choices of an n > 1 request as one queue entry: one leader and its siblings (fork.rs). They have the same prompt
+/// and options.
+pub(super) fn batch_submit_choices(
+    shared: &Shared,
+    ids: &[i64],
+    requests: &[Request],
+    options: &SubmitOptions,
+    gone: &mut dyn FnMut() -> bool,
+) -> SchedResult<Vec<Arc<SchedJob>>> {
+    let requests = requests.iter().map(batched_request).collect::<SchedResult<Vec<_>>>()?;
+    let (first, rest) = requests.split_first().ok_or_else(|| SchedError::value("no choices"))?;
+    let reservation = Reservation::new(shared, ids.len() as i64)?;
+    let mut leader = build_job(shared, ids, first, options)?;
+    if let Some(router) = &shared.pd {
+        // Only the leader can use a remote prefill. The dispatch can replace the job.
+        router.dispatch(&mut leader, ids, first, options, &mut || shared.closed.is_set() || gone())?;
+        if leader.payload.fields.contains_key("pd_ticket") && (shared.closed.is_set() || gone()) {
+            return Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe).into());
+        }
+    }
+    let options = SubmitOptions { fork_of: Some(leader.clone()), ..options.clone() };
+    let mut siblings = vec![];
+    for request in rest {
+        match build_job(shared, ids, request, &options) {
+            Ok(job) => siblings.push(job),
+            Err(error) => {
+                leader.set_siblings(siblings);
+                super::fork::remove_pixels(&leader);
+                return Err(error);
+            }
+        }
+    }
+    leader.set_siblings(siblings.clone());
+    enqueue(shared, &leader, Some(reservation))?;
+    shared.work_ready.set();
+    siblings.insert(0, leader);
+    Ok(siblings)
+}
+
 /// server/batch_backend.py: _work. The worker loop; an error fails the backend and closes it.
 fn work(shared: &Arc<Shared>, state: &Arc<Mutex<Batch>>, closer: &Closer) {
     let result = loop {
@@ -884,6 +924,16 @@ impl Backend for BatchedEngineBackend {
     fn submit(&self, ids: &[i64], request: &Request, options: &Dict) -> Res<JobRef> {
         let job = self.submit_job(ids, request, &SubmitOptions::from_dict(options))?;
         Ok(job)
+    }
+    fn submit_choices(
+        &self,
+        ids: &[i64],
+        requests: &[Request],
+        options: &Dict,
+        gone: &mut dyn FnMut() -> bool,
+    ) -> Res<Vec<JobRef>> {
+        let jobs = batch_submit_choices(&self.shared, ids, requests, &SubmitOptions::from_dict(options), gone)?;
+        Ok(jobs.into_iter().map(|job| job as JobRef).collect())
     }
     fn has_continue_job(&self) -> bool {
         true

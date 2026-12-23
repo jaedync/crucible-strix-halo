@@ -106,7 +106,11 @@ impl Batch {
         let marked = int_of(job.payload.fields.get("shared_prefix_tokens"))
             .filter(|&n| n > 0)
             .map_or(0, |n| stable.min(n as usize) / grid * grid);
-        let cut = self.waiting.iter().map(|other| common_rows(job, other, stable, grid)).max().unwrap_or(0);
+        // Siblings that cannot fork read this prefix after the leader's prompt. A fork copies the slot, and a cut would
+        // only change the prefill chunks of the leader.
+        let siblings = self.siblings.iter().filter(|_| !self.shared.can_fork());
+        let peers = self.waiting.iter().chain(siblings);
+        let cut = peers.map(|other| common_rows(job, other, stable, grid)).max().unwrap_or(0);
         if cut > marked {
             if cut >= self.prefix_min_cut {
                 (cut, Some(cut))

@@ -14,6 +14,7 @@ pub mod constraint;
 pub mod digest;
 pub mod engine_messages;
 pub mod error;
+mod fork;
 pub mod job;
 pub mod lines;
 pub mod link;
@@ -33,6 +34,8 @@ mod batch_tests;
 mod drafts_tests;
 #[cfg(test)]
 mod fake_tests;
+#[cfg(test)]
+mod fork_tests;
 #[cfg(test)]
 mod lines_tests;
 #[cfg(test)]
