@@ -5,6 +5,7 @@
 //! The engine is reached through the EngineLink trait (link.rs): a subprocess that speaks batch-v1 over its stdin and
 //! stdout, and later the in-process serve-line C ABI. Every engine call runs on the one worker thread.
 pub mod admission;
+mod append;
 pub mod backend;
 pub mod batch;
 pub mod batch_backend;

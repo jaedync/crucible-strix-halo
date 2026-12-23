@@ -382,6 +382,7 @@ impl ReadyCheck {
         self.state_disk = has_state_dir && matches!(ready.get("state_disk"), Some(Value::Bool(true)));
         config.kv_pool_op = matches!(ready.get("kv_pool"), Some(Value::Bool(true)));
         config.kv_pool_release_op = matches!(ready.get("kv_pool_release"), Some(Value::Bool(true)));
+        config.append_op = matches!(ready.get("append"), Some(Value::Bool(true)));
         if self.state_disk || (config.kv_pool_op && has_state_dir) {
             config.flush_seconds = STATE_FLUSH_SECONDS;
         }
@@ -710,7 +711,8 @@ impl BatchedEngineBackend {
         batch_submit(&self.shared, ids, request, options)
     }
 
-    /// server/backend.py: continue_job. Queue the continuation (linked to job), then cancel job.
+    /// server/backend.py: continue_job. A held job gives its slot to the continuation (append.rs). Otherwise queue the
+    /// continuation (linked to job), then cancel job.
     pub fn continue_with(
         &self,
         job: &Arc<SchedJob>,
@@ -718,10 +720,7 @@ impl BatchedEngineBackend {
         request: &Request,
         options: &SubmitOptions,
     ) -> SchedResult<Arc<SchedJob>> {
-        let options = SubmitOptions { after: Some(job.clone()), ..options.clone() };
-        let follow = self.submit_job(ids, request, &options)?;
-        job.cancel_job();
-        Ok(follow)
+        batch_continue(&self.shared, job, ids, request, options)
     }
 
     /// session_counts(): (busy sessions, sessions)
@@ -762,13 +761,27 @@ pub fn batch_submit(
     batch_submit_checked(shared, ids, request, options, &mut || false)
 }
 
-fn batch_submit_checked(
+/// BatchedEngineBackend.continue_with on the shared state.
+pub(super) fn batch_continue(
     shared: &Shared,
+    job: &Arc<SchedJob>,
     ids: &[i64],
     request: &Request,
     options: &SubmitOptions,
-    gone: &mut dyn FnMut() -> bool,
 ) -> SchedResult<Arc<SchedJob>> {
+    let options = SubmitOptions { after: Some(job.clone()), ..options.clone() };
+    if job.is_held() && !job.is_cancelled() {
+        let follow = build_job(shared, ids, &batched_request(request)?, &options)?;
+        super::append::enqueue_append(shared, &follow)?;
+        return Ok(follow);
+    }
+    let follow = batch_submit(shared, ids, request, &options)?;
+    job.cancel_job();
+    Ok(follow)
+}
+
+/// The speculation settings that the batched engine runs, or a 400 for the ones that only serial mode has.
+fn batched_request(request: &Request) -> SchedResult<Request> {
     let mut request = request.clone();
     if request.spec != 0 && request.max_tokens > 1 {
         // G6a: solo speculative steps with one fixed head; serial serve is the reference.
@@ -791,6 +804,17 @@ fn batch_submit_checked(
         }
         request.draft_adapt = Some(0);
     }
+    Ok(request)
+}
+
+fn batch_submit_checked(
+    shared: &Shared,
+    ids: &[i64],
+    request: &Request,
+    options: &SubmitOptions,
+    gone: &mut dyn FnMut() -> bool,
+) -> SchedResult<Arc<SchedJob>> {
+    let request = batched_request(request)?;
     let reservation = Reservation::new(shared, ids.len() as i64)?;
     let mut job = build_job(shared, ids, &request, options)?;
     if let Some(router) = &shared.pd {

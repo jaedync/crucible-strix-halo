@@ -233,11 +233,13 @@ class NemoSession final : public ffi::SessionBackend {
     sampling::Options options;
     sampling::PhaseState phase;
     sampling::PenaltyHistory history;
+    std::vector<int> output;  // the emitted tokens, for the check of Append
     PrefixCache::Resident cache;
     std::optional<LookupIndex> lookup;
     SpecStats stats;
     std::shared_ptr<Constraint> grammar;
     bool dead_end = false;
+    bool held = false;  // at request.pause_at: no decode until AppendTokens or ReleaseHold
     std::vector<ImageInput> images;
     std::vector<StagedImage> staged_images;
     std::vector<EncodedImageSpan> encoded_images;
@@ -557,59 +559,67 @@ class NemoSession final : public ffi::SessionBackend {
     auto& s = Find(id);
     Guard([&] { Release(s); return Events{}; });
   }
+  // Fast decode with the prompt-order rebase cannot publish an appended tail, so that mode keeps the replay path.
+  bool SupportsAppend() const override { return !model_.NeedsRebase(); }
+  void ReleaseHold(uint64_t id) override {
+    auto& s = Find(id);
+    Check(s.held, "append needs a held request");
+    s.held = false;
+    s.request.pause_at = 0;
+  }
+  // The slot keeps its pages and its recurrent state. Only the last output token and the new IDs run, as a prefill.
+  // Everything that Open derives from a request (phases, penalties, grammar, lookup index) is built again from the
+  // full token list, so the answer phase starts as it does after a cold prefill of the same IDs.
+  Events AppendTokens(uint64_t id, const ffi::OpenRequest& r) override {
+    auto& s = Find(id);
+    Check(SupportsAppend() && s.held, "append needs a held request");
+    Admitted in = Admit(r);
+    const auto& old = s.request;
+    const size_t live = size_t(s.cursor);
+    const size_t written = old.ids.size() + size_t(s.progress.completion_tokens);
+    Check(live + 1 == written && s.output.size() == size_t(s.progress.completion_tokens), "append found an open decode pass");
+    Check(r.ids.size() > written && std::equal(old.ids.begin(), old.ids.end(), r.ids.begin()) &&
+          std::equal(s.output.begin(), s.output.end(), r.ids.begin() + std::ptrdiff_t(old.ids.size())),
+          "append must extend the tokens of the held request");
+    Check(CacheTenant(r) == old.tenant && r.ablate == old.ablate && r.cache_control == old.cache_control &&
+          bool(r.spec) == bool(old.spec), "append cannot change the tenant, cache, ablation or draft mode");
+    // Every live output row ran under the old phase. The new history must give each of them the same experts.
+    const bool routed = s.route.Routed();
+    Check(in.route.Routed() == routed && (!routed || (in.route.thinking == s.route.thinking &&
+          in.route.safe_prompt_tokens == s.route.safe_prompt_tokens && in.route.routed_end >= live &&
+          s.phase.phase == sampling::Phase::Thinking)), "append cannot change the experts of committed rows");
+    Check(SameImages(in.images, s.images), "append cannot change the images");
+    for (const auto& image : in.images) Check(size_t(image.End()) <= live, "append cannot change the images");
+    // Reserve the pages outside Guard: a full pool refuses the append and the request stays held.
+    if (paged_) GrowForAppend(s, std::span<const int>(r.ids).subspan(live));
+    const auto tenant = old.tenant;
+    BindRequest(s, r, std::move(in));
+    s.request.tenant = tenant;
+    // The release of a live slot captures the end of the whole reply. Without live reuse, the prefill can capture its
+    // end only when decode wrote the draft rows too: want_mtp and the page publication follow this flag.
+    s.cache.host = s.cache.host && !s.cache.live && (r.spec || !draft_);
+    const Event before = s.progress;
+    s.progress = {};
+    s.progress.request_id = id;
+    s.progress.slot_generation = before.slot_generation;
+    s.progress.slot_context = before.slot_context;
+    s.progress.prompt_tokens = r.ids.size();
+    s.progress.cached_tokens = live;
+    s.progress.has_draft = r.spec > 0 || r.lookup > 0;
+    s.progress.kind = CRUCIBLE_EVENT_OPENED;
+    return Guard([&]() -> Events {
+      model_.Select(s.index);
+      model_.SetAblate(s.request.ablate);
+      model_.SetRace(RaceFor(s));
+      return {s.progress};
+    });
+  }
   Events Open(uint64_t id, const ffi::OpenRequest& r) override {
     CheckHealthy();
-    Check(r.slot_context >= 0 && r.slot_context <= capacity_, "invalid slot context");
-    int cap = r.slot_context ? r.slot_context : capacity_;
-    Check(!r.ids.empty() && r.ids.size() <= size_t(cap) && r.max_tokens >= 0 &&
-          r.max_tokens <= cap - int(r.ids.size()) + 1, "request exceeds context");
-    Check(std::all_of(r.ids.begin(), r.ids.end(), Valid) &&
-          std::all_of(r.stop_ids.begin(), r.stop_ids.end(), Valid), "invalid token ID");
-    Check(r.spec >= 0 && r.spec <= kTreeDepth && (!r.spec || draft_), "MTP depth must be enabled and at most five");
-    const auto route = PromptRouteFor(r);
-    Check(r.cache_prefix_tokens >= 0 && size_t(r.cache_prefix_tokens) <= r.ids.size() &&
-          r.shared_prefix_tokens >= 0 && size_t(r.shared_prefix_tokens) <= r.ids.size(), "invalid cache prefix");
-    Check(r.lookup>=0 && r.lookup<kLookupRows && r.lookup_min>=1 && r.lookup_min<=32,
-          "lookup must be in [0,7] and lookup_min in [1,32]");
-    Check(r.top_logprobs >= 0 && r.top_logprobs <= kMaxTopLogprobs, "invalid logprob count");
-    if (r.top_logprobs > 0) {
-      Check(!r.constraint, "constraint_scoring: a constrained request has no top_logprobs");
-    }
-    Check(r.constraint_from >= -1 &&
-          (r.constraint_from < 0 || (r.constraint && size_t(r.constraint_from) <= r.ids.size())),
-          "constraint_from: the output start is past the prompt");
-    sampling::Options o{r.temperature,r.top_k,r.top_p,r.min_p,r.seed,r.presence_penalty,
-                        r.frequency_penalty,r.repetition_penalty,r.penalty_prompt};
-    Check(o.Error(kVocab).empty() && o.penalty_prompt <= int(r.ids.size()), "invalid sampling parameters");
-    std::shared_ptr<Constraint> grammar;
-    if (r.constraint) {
-      if (!constraints_)
-        throw ffi::Failure(CRUCIBLE_E_REFUSED, "constraint_unsupported: this engine has no structured output");
-      try {
-        grammar = constraints_(*r.constraint);
-      } catch (const ConstraintError& e) {
-        throw ffi::Failure(CRUCIBLE_E_REFUSED, e.what());
-      }
-      const int stop_tok = grammar->StopToken();
-      const bool has_stop = (r.default_stop && stop_tok == kEos) ||
-                            std::find(r.stop_ids.begin(), r.stop_ids.end(), stop_tok) != r.stop_ids.end();
-      Check(has_stop && grammar->ExcludeOtherStops(r.stop_ids),
-            "constraint_stop: a constrained request must stop on the grammar's stop token");
-      const size_t from = r.constraint_from < 0 ? r.ids.size() : size_t(r.constraint_from);
-      for (size_t i = from; i < r.ids.size(); ++i) {
-        Check(grammar->Accept(r.ids[i]), "constraint_replay: the output so far breaks the constraint");
-      }
-      Check(!grammar->Terminated(), "constraint_replay: the output so far is complete");
-    }
-    std::vector<ImageInput> imgs = ToImageInputs(r.images);
-    if (!imgs.empty()) {
-      Check(model_.HasVision(), "this engine runs without the vision tower; start serve with --vision 1");
-      try {
-        ValidateImages(imgs, r.ids);
-      } catch (const std::runtime_error& e) {
-        throw ffi::Failure(CRUCIBLE_E_REFUSED, e.what());
-      }
-    }
+    Admitted in = Admit(r);
+    const auto& route = in.route;
+    const auto& imgs = in.images;
+    const int cap = r.slot_context ? r.slot_context : capacity_;
     // Bound every lookup, including legacy live slots and off-grid GDP. Admission
     // still reserves private space for the entire prompt, including native rows.
     ffi::OpenRequest eff = r;
@@ -691,17 +701,9 @@ class NemoSession final : public ffi::SessionBackend {
       admit_seq_ = next_admit_order;
       TouchHighUsageIfNeeded();
     }
-    s.history = sampling::RequestPenalties(r.ids,o,r.phases,kVocab);
-    s.route = route;
-    s.request = r;
+    BindRequest(s, r, std::move(in));
     s.request.tenant = eff.tenant;
-    s.options = o;
-    s.phase = r.phases.InitialState();
-    s.grammar = std::move(grammar);
-    s.dead_end = false;
-    s.images = std::move(imgs);
     s.staged_images = std::move(staged);
-    s.encoded_images.assign(s.images.size(), {});
     s.pool_tenant = pool_tenant;
     s.reply_tenant = reply_tenant;
     s.routes = std::move(match.routes);
@@ -720,14 +722,6 @@ class NemoSession final : public ffi::SessionBackend {
     s.progress.slot_context = cap;
     s.progress.prompt_tokens = r.ids.size();
     s.progress.has_draft = r.spec > 0 || r.lookup > 0;
-    s.stats = {};
-    s.lookup.reset();
-    // Prefill emits the first token. A copy needs room for a draft and a correction.
-    if (r.lookup && r.max_tokens>=3 && r.ids.size()+size_t(r.max_tokens)>size_t(r.lookup_min)+2) {
-      // A copied span may start anywhere in the prompt, even after a prefix hit.
-      s.lookup.emplace(r.lookup_min,r.ids.size()+size_t(r.max_tokens),LookupIndex::Mode::PrimaryOnly);
-      s.lookup->Append(r.ids);
-    }
     generation_ = next_gen;
     s.progress.slot_generation = generation_;
     s.pool_seq_id = s.progress.slot_generation;
@@ -852,12 +846,129 @@ class NemoSession final : public ffi::SessionBackend {
     std::array<bool,kMaxSlots> seen{};
     for (size_t i=0;i<ids.size();++i) {
       auto& s = Find(ids[i]);
-      Check(!seen[s.index] && bool(s.progress.completion_tokens)==decoding,"duplicate or unready request");
+      Check(!seen[s.index] && bool(s.progress.completion_tokens)==decoding && !s.held,"duplicate or unready request");
       seen[s.index] = true;
       batch[i] = &s;
     }
     return batch;
   }
+  // The request checks that Open and AppendTokens share. They change no slot.
+  struct Admitted {
+    PromptRoute route;
+    sampling::Options options{};
+    std::shared_ptr<Constraint> grammar{};
+    std::vector<ImageInput> images{};
+  };
+  Admitted Admit(const ffi::OpenRequest& r) {
+    Check(r.slot_context >= 0 && r.slot_context <= capacity_, "invalid slot context");
+    const int cap = r.slot_context ? r.slot_context : capacity_;
+    Check(!r.ids.empty() && r.ids.size() <= size_t(cap) && r.max_tokens >= 0 &&
+          r.max_tokens <= cap - int(r.ids.size()) + 1, "request exceeds context");
+    Check(r.pause_at == 0 || (r.pause_at > 0 && r.pause_at < r.max_tokens && SupportsAppend()), "invalid pause_at");
+    Check(std::all_of(r.ids.begin(), r.ids.end(), Valid) &&
+          std::all_of(r.stop_ids.begin(), r.stop_ids.end(), Valid), "invalid token ID");
+    Check(r.spec >= 0 && r.spec <= kTreeDepth && (!r.spec || draft_), "MTP depth must be enabled and at most five");
+    Admitted in{.route = PromptRouteFor(r)};
+    Check(r.cache_prefix_tokens >= 0 && size_t(r.cache_prefix_tokens) <= r.ids.size() &&
+          r.shared_prefix_tokens >= 0 && size_t(r.shared_prefix_tokens) <= r.ids.size(), "invalid cache prefix");
+    Check(r.lookup>=0 && r.lookup<kLookupRows && r.lookup_min>=1 && r.lookup_min<=32,
+          "lookup must be in [0,7] and lookup_min in [1,32]");
+    Check(r.top_logprobs >= 0 && r.top_logprobs <= kMaxTopLogprobs, "invalid logprob count");
+    if (r.top_logprobs > 0) {
+      Check(!r.constraint, "constraint_scoring: a constrained request has no top_logprobs");
+    }
+    Check(r.constraint_from >= -1 &&
+          (r.constraint_from < 0 || (r.constraint && size_t(r.constraint_from) <= r.ids.size())),
+          "constraint_from: the output start is past the prompt");
+    in.options = {r.temperature,r.top_k,r.top_p,r.min_p,r.seed,r.presence_penalty,
+                        r.frequency_penalty,r.repetition_penalty,r.penalty_prompt};
+    const auto& o = in.options;
+    Check(o.Error(kVocab).empty() && o.penalty_prompt <= int(r.ids.size()), "invalid sampling parameters");
+    auto& grammar = in.grammar;
+    if (r.constraint) {
+      if (!constraints_)
+        throw ffi::Failure(CRUCIBLE_E_REFUSED, "constraint_unsupported: this engine has no structured output");
+      try {
+        grammar = constraints_(*r.constraint);
+      } catch (const ConstraintError& e) {
+        throw ffi::Failure(CRUCIBLE_E_REFUSED, e.what());
+      }
+      const int stop_tok = grammar->StopToken();
+      const bool has_stop = (r.default_stop && stop_tok == kEos) ||
+                            std::find(r.stop_ids.begin(), r.stop_ids.end(), stop_tok) != r.stop_ids.end();
+      Check(has_stop && grammar->ExcludeOtherStops(r.stop_ids),
+            "constraint_stop: a constrained request must stop on the grammar's stop token");
+      const size_t from = r.constraint_from < 0 ? r.ids.size() : size_t(r.constraint_from);
+      for (size_t i = from; i < r.ids.size(); ++i) {
+        Check(grammar->Accept(r.ids[i]), "constraint_replay: the output so far breaks the constraint");
+      }
+      Check(!grammar->Terminated(), "constraint_replay: the output so far is complete");
+    }
+    in.images = ToImageInputs(r.images);
+    const auto& imgs = in.images;
+    if (!imgs.empty()) {
+      Check(model_.HasVision(), "this engine runs without the vision tower; start serve with --vision 1");
+      try {
+        ValidateImages(imgs, r.ids);
+      } catch (const std::runtime_error& e) {
+        throw ffi::Failure(CRUCIBLE_E_REFUSED, e.what());
+      }
+    }
+    return in;
+  }
+  static bool SameImages(const std::vector<ImageInput>& a, const std::vector<ImageInput>& b) {
+    return std::equal(a.begin(), a.end(), b.begin(), b.end(), [](const ImageInput& x, const ImageInput& y) {
+      return x.offset == y.offset && x.height == y.height && x.width == y.width && x.digest == y.digest;
+    });
+  }
+  // The request fields of a slot, apart from its cache, pages and progress.
+  void BindRequest(Slot& s, const ffi::OpenRequest& r, Admitted in) {
+    s.history = sampling::RequestPenalties(r.ids,in.options,r.phases,kVocab);
+    s.route = in.route;
+    s.request = r;
+    s.options = in.options;
+    s.phase = r.phases.InitialState();
+    s.grammar = std::move(in.grammar);
+    s.dead_end = false;
+    s.held = false;
+    s.output.clear();
+    s.images = std::move(in.images);
+    s.staged_images.clear();
+    s.staged_images.resize(s.images.size());
+    s.encoded_images.assign(s.images.size(), {});
+    s.stats = {};
+    s.lookup.reset();
+    // Prefill emits the first token. A copy needs room for a draft and a correction.
+    if (r.lookup && r.max_tokens>=3 && r.ids.size()+size_t(r.max_tokens)>size_t(r.lookup_min)+2) {
+      // A copied span may start anywhere in the prompt, even after a prefix hit.
+      s.lookup.emplace(r.lookup_min,r.ids.size()+size_t(r.max_tokens),LookupIndex::Mode::PrimaryOnly);
+      s.lookup->Append(r.ids);
+    }
+  }
+  // Extend the page sequence of a held slot. The new rows stay private until their prefill writes them.
+  void GrowForAppend(Slot& s, std::span<const int> rows) {
+    Check(s.pool_seq_opened && kv_pool_->GetPageTableView(s.pool_seq_id).token_count == s.cursor,
+          "append found an open decode pass");
+    const uint32_t need = kv_pool_->PagesNeededToAppend(s.pool_seq_id, rows.size()).value_or(0);
+    if (need > 0 && NeedsLowWaterExpand(need, 0)) EnsurePagesOrExpand(need, 0);
+    const auto grown = kv_pool_->AppendTokens(s.pool_seq_id, rows, NowClock(), /*canonicalize_completed=*/false);
+    ReclaimEvictedGdpCheckpoints();
+    if (grown.status != GrowStatus::Ok)
+      throw ffi::Failure(CRUCIBLE_E_REFUSED, "kv_pool_busy: unified KV pool active pages full");
+    TouchHighUsageIfNeeded();
+    // From here the pages and the slot must agree, so a failure ends the session.
+    Guard([&] {
+      model_.Select(s.index);
+      if (grown.cow_copy.has_value()) {
+        model_.CopyPageRows(grown.cow_copy->dst_page_id, 0, grown.cow_copy->src_page_id, 0,
+                            int(grown.cow_copy->partial_len), draft_);
+      }
+      model_.BindSlotPages(s.index, PageSpan(s.pool_seq_id));
+      return Events{};
+    });
+  }
+  // The output count that ends the current run of decode passes: the pause, or max_tokens.
+  static int RunLimit(const Slot& s) { return s.request.pause_at ? s.request.pause_at : s.request.max_tokens; }
   bool HasActiveDecoder(uint64_t exclude_id) const {
     for (const auto& s : slots_) {
       if (s.id && s.id != exclude_id && s.progress.completion_tokens > 0) return true;
@@ -1016,7 +1127,7 @@ class NemoSession final : public ffi::SessionBackend {
     --st->passes_left;
     st->part(ev);
     std::erase_if(st->live_decoders, [&](uint64_t did) {
-      return !std::any_of(slots_.begin(), slots_.end(), [&](const Slot& sl) { return sl.id == did; });
+      return !std::any_of(slots_.begin(), slots_.end(), [&](const Slot& sl) { return sl.id == did && !sl.held; });
     });
   }
   void PrefillTo(Slot& s, std::span<const int> prompt, int end, bool final) {
@@ -1156,6 +1267,8 @@ class NemoSession final : public ffi::SessionBackend {
     s.lookup.reset();
     s.grammar.reset();
     s.dead_end = false;
+    s.held = false;
+    s.output.clear();
     s.id = 0;
     if (paged_) MaybeContractSegments();
   }
@@ -1224,6 +1337,7 @@ class NemoSession final : public ffi::SessionBackend {
     s.progress.stopped = (s.request.default_stop && s.last == kEos) ||
                          std::find(stops.begin(),stops.end(),s.last) != stops.end();
     ++s.progress.completion_tokens;
+    if (s.request.pause_at) s.output.push_back(s.last);
     auto event = s.progress;
     event.kind = CRUCIBLE_EVENT_TOKEN;
     event.token = s.last;
@@ -1249,7 +1363,15 @@ class NemoSession final : public ffi::SessionBackend {
       return;
     }
     if (!s.progress.stopped && !s.progress.pool_limit &&
-        s.progress.completion_tokens<uint64_t(s.request.max_tokens)) return;
+        s.progress.completion_tokens<uint64_t(s.request.max_tokens)) {
+      if (s.request.pause_at && s.progress.completion_tokens == uint64_t(s.request.pause_at)) {
+        s.held = true;
+        auto event = s.progress;
+        event.kind = ffi::kEventHeld;
+        out.push_back(std::move(event));
+      }
+      return;
+    }
     if (s.grammar) s.progress.constraint_counts = s.grammar->counts;
     if (spec_stats_ && s.progress.has_draft) PrintSpecStats(s);
     Release(s);
@@ -1320,7 +1442,7 @@ class NemoSession final : public ffi::SessionBackend {
         // slot cannot roll its recurrent state back by truncating its token IDs.
         // A paged routed reply publishes under the tenants of its history instead.
         if (s.route.Routed() && !s.reply_tenant && s.cache.live) InvalidateLive(s);
-        int remaining = s.request.max_tokens-int(s.progress.completion_tokens);
+        int remaining = RunLimit(s)-int(s.progress.completion_tokens);
         // A speculative commit must not jump over a spill checkpoint.
         if (CheckpointsReply(s)) {
           remaining = std::min(remaining, kDecodeCheckpointRows - s.cursor % kDecodeCheckpointRows);
@@ -2058,6 +2180,8 @@ class NemoSession final : public ffi::SessionBackend {
     victim.lookup.reset();
     victim.grammar.reset();
     victim.dead_end = false;
+    victim.held = false;
+    victim.output.clear();
     victim.id = 0;
   }
 

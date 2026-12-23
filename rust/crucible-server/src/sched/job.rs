@@ -5,7 +5,7 @@ use super::payload::{Payload, Prompt};
 use super::sync::{lock, BoundedQueue, Event};
 use crate::error::Res;
 use crucible_chat::{Dict, Value};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 /// The pixel files of one image request (server/pixel_files.py PixelFiles). remove() is idempotent.
@@ -27,6 +27,8 @@ pub struct SchedJob {
     successor: Mutex<Option<Weak<SchedJob>>>,
     pub pixels: Option<Box<dyn PixelFiles>>,
     think_cap: Mutex<Option<i64>>,
+    /// The engine holds this request at its think cap. The worker sets it before the client sees the last token.
+    held: AtomicBool,
     pub bounded_at: Option<i64>,
     pub markers: [i64; 3],
     pub tool_seqs: Option<(Vec<i64>, Vec<i64>)>,
@@ -88,6 +90,7 @@ impl SchedJob {
             successor: Mutex::new(None),
             pixels: parts.pixels,
             think_cap: Mutex::new(parts.think_cap),
+            held: AtomicBool::new(false),
             bounded_at: parts.bounded_at,
             markers: parts.markers,
             tool_seqs: parts.tool_seqs,
@@ -135,6 +138,14 @@ impl SchedJob {
 
     pub fn set_think_cap(&self, cap: Option<i64>) {
         *lock(&self.think_cap) = cap;
+    }
+
+    pub(super) fn is_held(&self) -> bool {
+        self.held.load(Ordering::Acquire)
+    }
+
+    pub(super) fn set_held(&self, held: bool) {
+        self.held.store(held, Ordering::Release);
     }
 
     pub fn is_cancelled(&self) -> bool {

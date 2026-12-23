@@ -106,6 +106,8 @@ struct SessionInfo {
 struct OpenRequest {
   std::vector<int> ids;
   int max_tokens = 0;
+  // Hold the slot open after this many output tokens (below max_tokens); 0: never. No pass, draft or token goes past it.
+  int pause_at = 0;
   int spec = 0;
   bool default_stop = true;
   std::vector<int> stop_ids;
@@ -131,6 +133,8 @@ struct OpenRequest {
 
 // Internal session event kind for live mid-generation LIFO pause (not a public C ABI constant).
 inline constexpr int kEventPaused = 6;
+// The request reached pause_at: it keeps its slot, KV rows and recurrent state until Append, ReleaseHold or Close.
+inline constexpr int kEventHeld = 7;
 
 struct Event {
   int kind = 0;
@@ -174,6 +178,17 @@ class SessionBackend {
   virtual Events Step(const std::vector<uint64_t>& ids) = 0;
   virtual Events VerifyStep(const std::vector<uint64_t>& ids) = 0;
   virtual Events SpecStep(uint64_t id) = 0;
+  // Live slot append. Only a held request (kEventHeld) accepts these calls. A refusal changes nothing: the request stays held.
+  virtual bool SupportsAppend() const { return false; }
+  // Reopens the held request in place. request.ids must repeat every committed row and the last output token, then add
+  // at least one ID. All other fields mean what they mean in Open. The OPENED event counts the live rows as cached.
+  virtual Events AppendTokens(uint64_t /*id*/, const OpenRequest& /*request*/) {
+    throw Failure(CRUCIBLE_E_REFUSED, "append is not supported by this engine");
+  }
+  // Decodes on to max_tokens under the same request.
+  virtual void ReleaseHold(uint64_t /*id*/) {
+    throw Failure(CRUCIBLE_E_REFUSED, "append is not supported by this engine");
+  }
   virtual void Settle() = 0;
   // Frees the slot of an active request. The C layer tracks the active requests and calls this only for one of them
   // (BatchSession::Close throws on an inactive request).

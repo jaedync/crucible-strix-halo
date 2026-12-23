@@ -3658,11 +3658,265 @@ static void PrefillAndClose(NemoSession& session, uint64_t id, const OpenRequest
   session.Close(id);
 }
 
+// Stock and routed turns in one session. The release of a stock turn calls FinishTail, which has no rebase here.
+struct AppendRouted final : RoutedModel {
+  void FinishTail(std::span<const int>, int, bool) override {}
+};
+
+// A held request takes more tokens in its slot and gives the same output as a cold prefill of the whole list.
+struct HeldRun {
+  std::vector<int> tokens;
+  bool held = false, done = false;
+  void Add(uint64_t id, const Events& events) {
+    for (const auto& e : events) {
+      if (e.request_id != id) continue;
+      assert(!held && !done);
+      if (e.kind == CRUCIBLE_EVENT_TOKEN) tokens.push_back(e.token);
+      else if (e.kind == kEventHeld) held = true;
+      else if (e.kind == CRUCIBLE_EVENT_DONE) done = true;
+      else assert(false && "unexpected event");
+    }
+  }
+};
+
+static HeldRun RunToHold(NemoSession& session, uint64_t id, std::mt19937& rng, bool draft) {
+  HeldRun run;
+  while (run.tokens.empty() && !run.done) run.Add(id, session.PrefillBatch({id}));
+  while (!run.held && !run.done) {
+    const auto pick = rng() % 3;
+    run.Add(id, draft && pick == 0 ? session.SpecStep(id) : pick == 1 ? session.VerifyStep({id}) : session.Step({id}));
+  }
+  return run;
+}
+
+template <class M>
+static std::vector<int> ColdTurn(const OpenRequest& r, bool draft, std::mt19937& rng) {
+  M model;
+  NemoSession session(model, 1024, draft, 0, false, 2);
+  auto cold = r;
+  cold.pause_at = 0;
+  assert(session.Open(1, cold).front().cached_tokens == 0);
+  return RunToHold(session, 1, rng, draft).tokens;
+}
+
+template <class M>
+static void CheckAppendParity(uint32_t seed, bool resume, int cache_mib) {
+  constexpr bool routed = std::is_same_v<M, AppendRouted>;
+  const bool draft = !routed;
+  std::mt19937 rng(seed);
+  M model;
+  NemoSession session(model, 1024, draft, cache_mib, resume, 2);
+  assert(session.SupportsAppend());
+  uint64_t id = 100;
+  for (int trial = 0; trial < 150; ++trial) {
+    auto first = RoutedPrompt(1 + int(rng() % 150), routed && trial % 4 ? 12 : kTop);
+    if (!routed) first.phases = {};
+    for (auto& v : first.ids) v = int(rng() % 32);
+    first.ids.back() = 20;  // [/INST] at the end would let the first draw skip the thinking phase
+    if (!routed) {
+      first.spec = int(rng() % 4);
+      first.lookup = rng() % 3 ? 0 : 3;
+      first.lookup_min = 1 + int(rng() % 3);
+      if (trial % 3 == 0) { first.temperature = .7; first.seed = trial; }
+      if (trial % 5 == 0) first.presence_penalty = .75;
+      if (trial % 7 == 0) first.repetition_penalty = 1.2;
+    }
+    if (trial % 6 == 5) first.cache_control = "bypass";
+    const int pause = 1 + int(rng() % 90);
+    first.max_tokens = pause + 1 + int(rng() % 40);
+    auto capped = first;
+    capped.max_tokens = pause;
+    first.pause_at = pause;
+
+    const uint64_t other = rng() % 2 ? ++id : 0;
+    OpenRequest peer = RoutedPrompt(40, kTop);
+    peer.phases = {};
+    peer.max_tokens = 300;
+    HeldRun peer_run;
+    if (other) {
+      session.Open(other, peer);
+      peer_run.Add(other, session.PrefillBatch({other}));
+    }
+    ++id;
+    session.Open(id, first);
+    auto run = RunToHold(session, id, rng, draft);
+    assert(run.held && int(run.tokens.size()) == pause && run.tokens == ColdTurn<M>(capped, draft, rng));
+    Refused([&] { session.Step({id}); });
+    Refused([&] { session.PrefillBatch({id}); });
+    if (other) for (int i = 0; i < 3; ++i) peer_run.Add(other, session.Step({other}));
+
+    const int action = int(rng() % 8);
+    if (action == 0) {
+      session.Close(id);
+    } else if (action == 1) {
+      session.ReleaseHold(id);
+      Refused([&] { session.ReleaseHold(id); });
+      while (!run.done) {
+        run.held = false;
+        run.Add(id, session.Step({id}));
+      }
+      assert(run.tokens == ColdTurn<M>(first, draft, rng));
+    } else {
+      auto next = first;
+      next.pause_at = 0;
+      next.ids.insert(next.ids.end(), run.tokens.begin(), run.tokens.end());
+      const int tail = 1 + int(rng() % 130);
+      for (int i = 0; i < tail; ++i) next.ids.push_back(int(rng() % 32));
+      next.max_tokens = 1 + int(rng() % 30);
+      if (first.phases.think_moe_top_k != kTop && routed) {
+        next.phases.in_thinking = false;
+        next.phases.think_moe_start = int64_t(first.ids.size());
+        next.phases.think_moe_end = int(next.ids.size());
+      }
+      auto wrong = next;
+      wrong.ids[first.ids.size()] ^= 1;
+      Refused([&] { session.AppendTokens(id, wrong); });
+      wrong = next;
+      wrong.ids.resize(first.ids.size() + size_t(pause));
+      Refused([&] { session.AppendTokens(id, wrong); });
+      wrong = next;
+      wrong.max_tokens = 1024 - int(next.ids.size()) + 2;
+      Refused([&] { session.AppendTokens(id, wrong); });
+      wrong = next;
+      wrong.tenant[0] ^= 1;
+      Refused([&] { session.AppendTokens(id, wrong); });
+      wrong = next;
+      wrong.cache_control = "refresh";
+      Refused([&] { session.AppendTokens(id, wrong); });
+      const auto opened = session.AppendTokens(id, next);
+      assert(opened.size() == 1 && opened[0].kind == CRUCIBLE_EVENT_OPENED && opened[0].request_id == id);
+      assert(opened[0].cached_tokens == first.ids.size() + size_t(pause) - 1);
+      assert(opened[0].prompt_tokens == next.ids.size() && opened[0].completion_tokens == 0);
+      Refused([&] { session.AppendTokens(id, next); });
+      const auto reply = RunToHold(session, id, rng, draft);
+      assert(reply.done && reply.tokens == ColdTurn<M>(next, draft, rng));
+      // The state that the release keeps must also be right for the next turn.
+      next.ids.insert(next.ids.end(), reply.tokens.begin(), reply.tokens.end());
+      next.ids.push_back(7);
+      next.max_tokens = 4;
+      if (next.phases.think_moe_end > 0) next.phases.in_thinking = false;
+      session.Open(++id, next);
+      assert(RunToHold(session, id, rng, draft).tokens == ColdTurn<M>(next, draft, rng));
+    }
+    if (other) {
+      for (int i = 0; i < 3; ++i) peer_run.Add(other, session.Step({other}));
+      session.Close(other);
+      peer.max_tokens = int(peer_run.tokens.size());
+      assert(peer_run.tokens == ColdTurn<M>(peer, draft, rng));
+    }
+    if (session.PagePool()) {
+      session.PagePool()->CheckInvariants();
+      assert(session.PagePool()->ActiveSequenceCount() == 0);
+    }
+  }
+  assert(!session.Poisoned());
+}
+
+static void CheckAppend() {
+  for (uint32_t seed : {1, 2, 3}) {
+    for (bool resume : {false, true}) {
+      for (int cache_mib : {0, 128}) {
+        CheckAppendParity<Packed>(seed, resume, cache_mib);
+        CheckAppendParity<HotPathPagedMock>(seed, resume, cache_mib);
+        CheckAppendParity<AppendRouted>(seed, resume, cache_mib);
+      }
+    }
+  }
+  OpenRequest r = RoutedPrompt(63, kTop);
+  r.phases = {};
+  r.max_tokens = 8;
+  {
+    // The fast order with a rebase replays the reply at the end of a turn, so it has no append.
+    RoutedModel model;
+    model.rebase = true;
+    NemoSession session(model, 512, false, 0, true, 2);
+    assert(!session.SupportsAppend());
+    r.pause_at = 2;
+    Refused([&] { session.Open(1, r); });
+  }
+  {
+    // A stop token before the pause ends the request. A pause on the last token is a request error.
+    HotPathPagedMock model;
+    NemoSession session(model, 512, true, 0, false, 2);
+    for (int pause : {-1, 8, 9}) {
+      r.pause_at = pause;
+      Refused([&] { session.Open(1, r); });
+    }
+    r.pause_at = 4;
+    std::mt19937 rng(5);
+    session.Open(1, r);
+    const auto held = RunToHold(session, 1, rng, true);
+    assert(held.held);
+    session.Close(1);
+    r.stop_ids = {held.tokens[3]};
+    session.Open(2, r);
+    const auto stopped = RunToHold(session, 2, rng, true);
+    assert(stopped.done && !stopped.held && stopped.tokens.back() == held.tokens[3]);
+    r.stop_ids.clear();
+  }
+  {
+    // A full pool refuses the append and keeps the held slot. The append succeeds after the peer closes.
+    HotPathPagedMock model;
+    NemoPagedOptions opts;
+    opts.kv_pool_pages = 4;
+    NemoSession session(model, 256, true, 0, false, 2, {}, opts);
+    std::mt19937 rng(6);
+    r.pause_at = 3;
+    session.Open(1, r);
+    const auto held = RunToHold(session, 1, rng, true);
+    auto peer = r;
+    peer.pause_at = 0;
+    peer.ids.assign(100, 9);
+    session.Open(2, peer);
+    auto next = r;
+    next.pause_at = 0;
+    next.ids.insert(next.ids.end(), held.tokens.begin(), held.tokens.end());
+    next.ids.resize(150, 5);
+    Refused([&] { session.AppendTokens(1, next); });
+    session.PagePool()->CheckInvariants();
+    session.Close(2);
+    session.AppendTokens(1, next);
+    assert(RunToHold(session, 1, rng, true).tokens == ColdTurn<Packed>(next, true, rng));
+    session.PagePool()->CheckInvariants();
+  }
+  {
+    // A decoder that reaches its pause in an interleaved pass takes no part in the next pass of that chunk.
+    struct Layered : HotPathPagedMock {
+      bool SupportsLayerInterleave() const override { return true; }
+      void Prefill(std::span<const int> ids, int pos, int rows, bool mtp) override {
+        const int slot = selected;
+        if (const auto pause = Pause(); pause.run) {
+          ClearPause();
+          for (int i = 0; i < 4; ++i) pause.run();
+          assert(selected == slot);
+        }
+        HotPathPagedMock::Prefill(ids, pos, rows, mtp);
+      }
+    } model;
+    NemoSession session(model, 1024, true, 0, false, 2);
+    std::mt19937 rng(7);
+    r.pause_at = 2;
+    session.Open(1, r);
+    HeldRun run;
+    run.Add(1, session.PrefillBatch({1}));
+    auto peer = r;
+    peer.pause_at = 0;
+    peer.ids.assign(600, 9);
+    session.Open(2, peer);
+    session.Prefill(2, {1}, 8, [&](const Events& events) { run.Add(1, events); });
+    assert(run.held && !session.Poisoned());
+    session.Close(1);
+    session.Close(2);
+  }
+  std::puts("NemoChonk held-slot append test passed");
+}
+
 int main(int argc,char** argv) {
   if (argc==2 && std::string_view(argv[1])=="--lookup-stats") {
     CheckLookupDispatch();
     return 0;
   }
+  CheckAppend();
   CheckRoutedReplies();
   for (bool paged : {false, true}) {
     RoutedModel model;

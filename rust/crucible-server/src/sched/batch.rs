@@ -158,6 +158,10 @@ pub struct LiveRequest {
     pub last_step: Option<f64>,
     pub stepped: bool,
     pub capped_at: Option<f64>,
+    /// The engine output count at which this lease pauses.
+    pub(super) pause_at: Option<i64>,
+    /// The time of the pause. A held request has no decode step until the worker lifts or appends.
+    pub(super) held: Option<f64>,
 }
 
 impl LiveRequest {
@@ -171,7 +175,10 @@ impl LiveRequest {
 
     pub fn new(job: Arc<SchedJob>) -> LiveRequest {
         let prompt_len = job.ids_len();
+        let pause_at = int_of(job.payload.fields.get("pause_at"));
         LiveRequest {
+            pause_at,
+            held: None,
             job,
             generation: 0,
             ready: false,
@@ -356,7 +363,7 @@ pub type OpenStub = Box<dyn FnMut(&Arc<SchedJob>, i64) -> bool + Send>;
 pub type StageStub = Box<dyn FnMut(&Dict, i64, bool, i64) -> StageReply + Send>;
 
 /// Clears `Shared::watch.in_flight` automatically when `Batch::run_command` returns or unwinds.
-struct InFlightGuard(Arc<Shared>);
+pub(super) struct InFlightGuard(Arc<Shared>);
 
 impl Drop for InFlightGuard {
     fn drop(&mut self) {
@@ -433,7 +440,7 @@ impl Batch {
         }
     }
 
-    fn mono(&self) -> f64 {
+    pub(super) fn mono(&self) -> f64 {
         self.shared.clock.monotonic()
     }
 
@@ -621,7 +628,7 @@ impl Batch {
         }
     }
 
-    fn now(&self) -> f64 {
+    pub(super) fn now(&self) -> f64 {
         self.shared.clock.now()
     }
 
@@ -655,7 +662,7 @@ impl Batch {
         self.shared.next_event(self.link.as_ref())
     }
 
-    fn trace(&self, start: f64, end: f64, op: &str, ids: Vec<Value>, rows: Option<i64>, engine_s: Option<f64>) {
+    pub(super) fn trace(&self, start: f64, end: f64, op: &str, ids: Vec<Value>, rows: Option<i64>, engine_s: Option<f64>) {
         self.shared.trace.add(TraceEntry {
             t_start: start,
             t_end: end,
@@ -768,7 +775,7 @@ impl Batch {
     }
 
     /// Record the command that the engine runs now for the silence log, until the guard drops.
-    fn note_in_flight(&self, op: &str, started_at: f64, in_cmd: impl Fn(u64) -> bool) -> InFlightGuard {
+    pub(super) fn note_in_flight(&self, op: &str, started_at: f64, in_cmd: impl Fn(u64) -> bool) -> InFlightGuard {
         let active = self
             .active
             .iter()
@@ -860,7 +867,7 @@ impl Batch {
                 || (!seen.is_empty() && !["spec_step", "verify_step"].contains(&op))
                 || seen.len() >= SPEC_SPAN_MAX
                 || !token.is_some_and(|t| (0..self.model_vocab).contains(&t))
-                || entry.count + seen.len() as i64 >= entry.effective_max_tokens()
+                || entry.count + seen.len() as i64 >= entry.run_limit()
                 || seen.last().is_some_and(|last| entry.job.is_stop(*last));
             if invalid {
                 return protocol("The engine returned an invalid batch token.");
@@ -933,15 +940,27 @@ impl Batch {
         }
     }
 
+    /// A request stops at its pause: every token up to it came, and no stop token ended the request.
+    fn check_held(&self, event: &Value, selected: &[u64], tokens: &IndexMap<u64, Vec<i64>>) -> SchedResult<u64> {
+        let id = self.check_dead(event, &IndexSet::new(), selected)?;
+        let entry = self.entry(id)?;
+        let seen = tokens.get(&id).map_or(&[][..], Vec::as_slice);
+        let last = seen.last().copied();
+        if entry.pause_at != Some(entry.count + seen.len() as i64) || last.is_none_or(|t| entry.job.is_stop(t)) {
+            return protocol("The engine returned an invalid hold event.");
+        }
+        Ok(id)
+    }
+
     /// server/batch_backend.py: _check_complete
     fn check_complete(
         &self,
         op: &str,
         selected: &[u64],
         tokens: &IndexMap<u64, Vec<i64>>,
-        outcomes: [&IndexSet<u64>; 4],
+        outcomes: [&IndexSet<u64>; 5],
     ) -> SchedResult<()> {
-        let [finished, dead, paused, pool_limited] = outcomes;
+        let [finished, dead, paused, pool_limited, held] = outcomes;
         // validate_event, check_dead, and check_paused already rejected invalid IDs.
         if (STEP_OPS.contains(&op) || op == "prefill_batch")
             && selected.iter().any(|id| !tokens.contains_key(id) && !dead.contains(id) && !paused.contains(id))
@@ -963,6 +982,8 @@ impl Batch {
                     return protocol("The engine omitted a required completion event.");
                 }
                 terminal += 1;
+            } else if (entry.pause_at == Some(entry.count + seen.len() as i64)) != held.contains(id) {
+                return protocol("The engine omitted a required hold event.");
             }
         }
         if finished.len() != terminal {
@@ -1113,6 +1134,13 @@ impl Batch {
         finished: &IndexSet<u64>,
         dead: &IndexSet<u64>,
     ) -> SchedResult<()> {
+        let events: Vec<Value> = events.into_iter().collect();
+        // The client thread can answer the last token at once, so it must find the hold already set.
+        for event in events.iter().filter(|e| str_of(e, "event") == Some("held")) {
+            if let Some(entry) = as_id(event.get("request_id")).and_then(|id| self.active.get(&id)) {
+                entry.job.set_held(true);
+            }
+        }
         for event in events {
             let id = as_id(event.get("request_id")).ok_or_else(|| key_error("batch_backend.py: _publish"))?;
             let kind = str_of(&event, "event").unwrap_or_default();
@@ -1176,6 +1204,7 @@ impl Batch {
                     let stamped = self.shared.stamp(&job, event);
                     self.deliver(&job, stamped)?;
                 }
+                "held" => entry.held = Some(mono),
                 "paused" => {
                     // Mid-generation LIFO pause: keep the client SchedJob open (SSE keepalive continues)
                     // and move this lease into `self.paused` for transparent FIFO resume with zero lost tokens.
@@ -1442,12 +1471,12 @@ impl Batch {
         }
         let mut events: Vec<Value> = vec![];
         let mut tokens: IndexMap<u64, Vec<i64>> = IndexMap::new();
-        let (mut finished, mut dead, mut paused, mut pool_limited, mut paused_ever) =
-            (IndexSet::new(), IndexSet::new(), IndexSet::new(), IndexSet::new(), IndexSet::new());
+        let (mut finished, mut dead, mut paused, mut pool_limited, mut paused_ever, mut held) =
+            (IndexSet::new(), IndexSet::new(), IndexSet::new(), IndexSet::new(), IndexSet::new(), IndexSet::new());
         let mut part: Vec<Value> = vec![];
         let mut part_tokens: IndexMap<u64, Vec<i64>> = IndexMap::new();
-        let (mut part_finished, mut part_dead, mut part_paused, mut part_pool_limited) =
-            (IndexSet::new(), IndexSet::new(), IndexSet::new(), IndexSet::new());
+        let (mut part_finished, mut part_dead, mut part_paused, mut part_pool_limited, mut part_held) =
+            (IndexSet::new(), IndexSet::new(), IndexSet::new(), IndexSet::new(), IndexSet::new());
         let mut part_start = start;
         let mut opened = false;
         let mut prefill_paused_in_part = false;
@@ -1480,7 +1509,7 @@ impl Batch {
                     "verify_step",
                     &decoders,
                     &part_tokens,
-                    [&part_finished, &part_dead, &part_paused, &part_pool_limited],
+                    [&part_finished, &part_dead, &part_paused, &part_pool_limited, &part_held],
                 )?;
                 let stepped = self.count_rounds(&part_tokens, "verify_step", event.get("pass_rows"))?;
                 self.publish(part.drain(..), &part_finished, &part_dead)?;
@@ -1495,7 +1524,9 @@ impl Batch {
                         entry.stepped = true;
                     }
                 }
-                decoders.retain(|id| !part_finished.contains(id) && !part_dead.contains(id) && !part_paused.contains(id));
+                decoders.retain(|id| {
+                    ![&part_finished, &part_dead, &part_paused, &part_held].iter().any(|ended| ended.contains(id))
+                });
                 if request_id.is_some_and(|rid| part_paused.contains(&rid)) {
                     prefill_paused_in_part = true;
                 }
@@ -1504,6 +1535,7 @@ impl Batch {
                 part_dead.clear();
                 part_paused.clear();
                 part_pool_limited.clear();
+                part_held.clear();
                 part_start = end;
                 passes += 1;
                 continue;
@@ -1538,6 +1570,19 @@ impl Batch {
                     paused.insert(paused_id);
                     events.push(event);
                 }
+                continue;
+            }
+            if kind == Some("held") {
+                let in_part = id.is_some_and(|id| decoders.contains(&id)) && events.is_empty();
+                let (batch, seen, set, out) = if in_part {
+                    (&decoders, &part_tokens, &mut part_held, &mut part)
+                } else {
+                    (&selected, &tokens, &mut held, &mut events)
+                };
+                if !set.insert(self.check_held(&event, batch, seen)?) {
+                    return protocol("The engine returned an invalid hold event.");
+                }
+                out.push(event);
                 continue;
             }
             if kind == Some("error") && Self::dead_end(&event, op) {
@@ -1679,7 +1724,7 @@ impl Batch {
             return protocol("The engine omitted a sequence lease.");
         }
         self.resuming_job = None;
-        self.check_complete(op, &selected, &tokens, [&finished, &dead, &paused, &pool_limited])?;
+        self.check_complete(op, &selected, &tokens, [&finished, &dead, &paused, &pool_limited, &held])?;
         let stepped = if STEP_OPS.contains(&op) {
             self.count_rounds(&tokens, op, boundary.get("pass_rows"))?
         } else {
@@ -2055,6 +2100,7 @@ impl Batch {
         entry.original_prompt_len = pj.original_prompt_len;
         entry.resumed_prompt_len = Some(pj.original_prompt_len + already);
         entry.resumed_max_tokens = Some(pj.original_max_tokens - already);
+        entry.pause_at = int_of(resumed_payload.fields.get("pause_at"));
         entry.generated_tokens = pj.generated_tokens.clone();
         entry.paused_count = pj.paused_count;
         entry.original_request_id = Some(pj.original_request_id);
@@ -2641,7 +2687,7 @@ impl Batch {
         let mut ready = Vec::with_capacity(self.active.len());
         let now = self.mono();
         for (&id, entry) in &mut self.active {
-            if entry.job.is_cancelled() {
+            if entry.job.is_cancelled() || entry.held.is_some() {
                 continue;
             }
             // Room for one step's tokens plus done; a speculative step can publish the engine's span (8 by default).
@@ -3000,7 +3046,8 @@ impl Batch {
                     entry.last_step = Some(last);
                     entry.stepped = true;
                 }
-                let decoders = self.active.values().filter(|e| e.ready && !e.job.is_cancelled()).count();
+                let decoders =
+                    self.active.values().filter(|e| e.ready && e.held.is_none() && !e.job.is_cancelled()).count();
                 self.packed = packed_mode(self.packed, decoders, self.pack_enter);
                 if self.packed {
                     let op = self.packed_op.clone();
@@ -3118,7 +3165,8 @@ impl Batch {
     pub fn work_once(&mut self) -> SchedResult<bool> {
         self.apply_pending_slot_outcomes();
         // A cancelled request gives back its active pages before a release and before the telemetry.
-        let mut progress = self.cancelled()?;
+        let mut progress = self.serve_held()?;
+        progress = self.cancelled()? || progress;
         let released = self.release_kv_pool()?;
         let requested =
             self.kv_pool_op && self.shared.kv_pool_requested.swap(false, std::sync::atomic::Ordering::AcqRel);
@@ -3159,6 +3207,7 @@ impl Batch {
         self.resuming_job = None;
         self.pd_retries.clear();
         self.shared.jobs.drain();
+        lock(&self.shared.appends).clear();
         lock(&self.shared.kv_pool_releases).clear();
         admission.pending = 0;
         drop(admission);
