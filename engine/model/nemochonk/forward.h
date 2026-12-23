@@ -495,6 +495,23 @@ class Network final : public Model {
     Buffer::Upload(s.Anchor(), src_host + kBank, kWidth * sizeof(float));
     logit_rows_ = 0;
   }
+  bool CopyGdpState(int dst_slot, int src_slot) override {
+    Require(dst_slot >= 0 && dst_slot < configured_slots_ && src_slot >= 0 && src_slot < configured_slots_ &&
+            dst_slot != src_slot && slots_[dst_slot] && slots_[src_slot], "invalid GDP copy");
+    auto& src = *slots_[src_slot];
+    auto& dst = *slots_[dst_slot];
+#ifdef __HIPCC__
+    MaterializeLive(src);
+    dst.gdp_map.Reset();
+    dst.prior_valid = false;
+    verifying_ = false;
+    gdp_mapped_verify_ = false;
+#endif
+    Buffer::Copy(dst.live.Data(), src.live.Data(), kBank);
+    Buffer::Copy(dst.Anchor(), src.Anchor(), kWidth * sizeof(float));
+    logit_rows_ = 0;
+    return true;
+  }
   void ExtractKvPage(int32_t page_id, uint8_t* dst_host) override {
     Require(kv_slab_.Allocated(), "KV pool not configured");
     kv_slab_.ExtractPage(kv_slab_.EncodeGpuPageId(page_id), dst_host);

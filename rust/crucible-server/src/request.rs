@@ -130,6 +130,8 @@ pub struct Request {
     pub phase_prompt: Option<i64>,
     /// Continuation phase override: None = infer from first job, Some(true/false) = explicit continuation state.
     pub in_thinking: Option<bool>,
+    /// The seed of each choice when n > 1 (seed is the first one). Empty: the request has one choice.
+    pub choice_seeds: Vec<u64>,
 }
 
 impl Request {
@@ -187,7 +189,14 @@ impl Request {
             think_moe_alpha_norm: false,
             phase_prompt: None,
             in_thinking: None,
+            choice_seeds: vec![],
         }
+    }
+
+    /// The request of each choice: a request with one choice and the seed of that choice.
+    pub fn choices(&self) -> Vec<Request> {
+        let one = Request { choice_seeds: vec![], ..self.clone() };
+        self.choice_seeds.iter().map(|&seed| Request { seed, ..one.clone() }).collect()
     }
 
     pub fn is_chat(&self) -> bool {
@@ -309,6 +318,10 @@ impl Request {
             d.insert("think_moe_top_k".into(), Value::Int(k));
             d.insert("think_moe_alpha_norm".into(), Value::Bool(self.think_moe_alpha_norm));
         }
+        if !self.choice_seeds.is_empty() {
+            let seeds = self.choice_seeds.iter().map(|&seed| crate::pyval::IntoValue::into_value(seed)).collect();
+            d.insert("choice_seeds".into(), Value::List(seeds));
+        }
         Value::Dict(d)
     }
 
@@ -406,6 +419,16 @@ impl Request {
                 "think_moe_alpha_norm" => r.think_moe_alpha_norm = boolean()?,
                 "supplied_output_sampling" => r.supplied_output_sampling = boolean()?,
                 "in_thinking" => r.in_thinking = if v.is_null() { None } else { Some(boolean()?) },
+                "choice_seeds" => {
+                    r.choice_seeds = list()?
+                        .iter()
+                        .map(|seed| match seed {
+                            Value::Int(i) => u64::try_from(*i).map_err(|_| bad()),
+                            Value::Big(b) => b.parse().map_err(|_| bad()),
+                            _ => Err(bad()),
+                        })
+                        .collect::<Result<_, _>>()?
+                }
                 other => return Err(format!("Request has no field {other}")),
             }
         }

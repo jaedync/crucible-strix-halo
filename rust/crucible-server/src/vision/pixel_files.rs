@@ -15,7 +15,7 @@ use std::io::{self, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub const PREFIX: &str = "crucible-vision-";
@@ -45,16 +45,24 @@ pub fn default_root() -> PathBuf {
     }
 }
 
-/// The files of one engine request. remove() is idempotent.
+/// The files of one engine request. remove() is idempotent. The jobs of one n > 1 request share them, and the last
+/// remove() deletes them.
 #[derive(Debug)]
 pub struct PixelFiles {
     pub paths: Vec<PathBuf>,
     removed: AtomicBool,
+    owners: Arc<AtomicUsize>,
 }
 
 impl PixelFiles {
     pub fn new(paths: Vec<PathBuf>) -> PixelFiles {
-        PixelFiles { paths, removed: AtomicBool::new(false) }
+        PixelFiles { paths, removed: AtomicBool::new(false), owners: Arc::new(AtomicUsize::new(1)) }
+    }
+
+    /// The same files for one more owner. The caller still owns them.
+    pub fn share(&self) -> PixelFiles {
+        self.owners.fetch_add(1, Ordering::SeqCst);
+        PixelFiles { paths: self.paths.clone(), removed: AtomicBool::new(false), owners: self.owners.clone() }
     }
 
     /// The paths as the engine protocol sends them.
@@ -63,7 +71,7 @@ impl PixelFiles {
     }
 
     pub fn remove(&self) -> io::Result<()> {
-        if self.removed.swap(true, Ordering::SeqCst) {
+        if self.removed.swap(true, Ordering::SeqCst) || self.owners.fetch_sub(1, Ordering::SeqCst) > 1 {
             return Ok(());
         }
         for path in &self.paths {

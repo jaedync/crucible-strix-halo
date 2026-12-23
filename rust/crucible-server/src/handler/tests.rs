@@ -8,6 +8,7 @@ use crucible_chat::{pyjson, qwen4};
 use std::collections::VecDeque;
 use std::sync::Mutex;
 
+mod choices;
 mod client_history;
 mod drifted_calls;
 mod held;

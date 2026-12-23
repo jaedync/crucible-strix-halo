@@ -63,6 +63,8 @@ struct Mock {
   bool omit_last = false, early_token = false, ablate_request = false, pause_prefiller_in_part = false;
   bool append = true, omit_held = false, append_moves = false;
   int append_failure = 0, appends = 0, lifts = 0;
+  bool fork = true, fork_eligible = true;
+  uint64_t fork_from = 0;  // the donor of the last fork; 0: an ordinary open
   bool router_bias = false, route_dump = false;
 };
 // Each Rust integration test runs the plugin on a dedicated owner thread.
@@ -80,10 +82,19 @@ class Session final : public SessionBackend {
   Events Open(uint64_t id, const OpenRequest& request) override {
     CHECK(id && !mock.active.contains(id) && mock.active.size() < size_t(mock.config.slots));
     ++mock.opens;
+    mock.fork_from = 0;
     if (mock.open_failure) throw Failure(mock.open_failure, "cannot \"open\"\nthis request");
     mock.active.emplace(id, Mock::Lease{request, ++mock.generation});
     if (mock.fail_after_open) throw std::runtime_error("failure after slot assignment");
     return {Make(id, CRUCIBLE_EVENT_OPENED)};
+  }
+  bool SupportsFork() const override { return mock.fork; }
+  Events OpenFork(uint64_t id, const OpenRequest& request, uint64_t donor) override {
+    auto events = Open(id, request);
+    mock.fork_from = donor;
+    if (!mock.fork_eligible) return events;
+    events[0].cached_tokens = mock.active.at(id).cursor = request.ids.size();
+    return events;
   }
   bool SupportsAppend() const override { return mock.append; }
   void ReleaseHold(uint64_t id) override {
@@ -839,6 +850,79 @@ void HeldAppend() {
   }
 }
 
+void Fork() {
+  const std::string request = R"("request":{"ids":[7,8],"max_tokens":3,"stop_ids":[99]}})";
+  {
+    Test t({"--ctx", "64", "--streams", "3"});
+    CHECK(t.lines[0].at("fork") == "true");
+    CHECK(t.first.find(R"("append":true,"fork":true,"cache_tail":false)") != t.first.npos);
+    // The hint changes nothing for this engine.
+    t.Send(R"({"op":"open","request_id":1,"fork_children":2,)" + request, "open");
+    CHECK(t.lines[0] == Fields(R"({"event":"opened","request_id":1,"slot_generation":1,"slot_context":64,"cached_tokens":0})"));
+    CHECK(mock.opens == 1 && mock.fork_from == 0);
+    t.Send(R"({"op":"prefill","request_id":1})", "prefill");
+    t.Send(R"({"op":"open","request_id":2,"fork_from":1,)" + request, "open");
+    CHECK(t.lines.size() == 2 && mock.fork_from == 1);
+    CHECK(t.lines[0] == Fields(R"({"event":"opened","request_id":2,"slot_generation":2,"slot_context":64,"cached_tokens":2})"));
+    // No row is left. The prefill gives the first token.
+    t.Send(R"({"op":"prefill","request_id":2})", "prefill");
+    CHECK(t.lines.size() == 2 && t.lines[0].at("event") == "\"token\"" && t.lines[0].at("request_id") == "2");
+    CHECK(t.lines.back().at("cursor") == "2");
+    // A child that cannot fork is an ordinary open. The fields can follow the request.
+    mock.fork_eligible = false;
+    t.Send(R"({"request":{"ids":[7,8],"max_tokens":3,"stop_ids":[99]},"fork_from":1,"request_id":3,"op":"open"})", "open");
+    CHECK(mock.fork_from == 1 && t.lines[0].at("cached_tokens") == "0");
+    t.Send(R"({"op":"prefill","request_id":3,"request_ids":[1,2],"every":8})", "prefill");
+    t.Send(R"({"op":"step","request_ids":[1,2,3]})", "step");
+    CHECK(t.serve->Finish() == 0);
+  }
+  {
+    // A refused fork is a refused open.
+    Test t({"--ctx", "64", "--streams", "2"});
+    mock.open_failure = CRUCIBLE_E_REFUSED;
+    t.Bad(R"({"op":"open","request_id":2,"fork_from":1,)" + request, "open", true);
+    mock.open_failure = 0;
+    t.Send(R"({"op":"open","request_id":2,"fork_from":1,)" + request, "open");
+    t.Bad(R"({"op":"open","request_id":2,"fork_from":1,)" + request, "open", true);
+  }
+  {
+    Test t({"--ctx", "64", "--streams", "2"});
+    for (const std::string bad : {R"("fork_from":0)", R"("fork_from":2)", R"("fork_from":-1)", R"("fork_from":1.5)",
+         R"("fork_from":"1")", R"("fork_from":true)", R"("fork_from":null)", R"("fork_from":[1])",
+         R"("fork_from":18446744073709551616)", R"("fork_from":1,"fork_from":1)", R"("fork_children":0)",
+         R"("fork_children":16)", R"("fork_children":-1)", R"("fork_children":2.5)", R"("fork_children":"2")",
+         R"("fork_children":true)", R"("fork_children":null)", R"("fork_children":4294967297)",
+         R"("fork_from":1,"fork_children":1)", R"("fork":1)", R"("fork_from":1,"every":1)"})
+      t.Bad(R"({"op":"open","request_id":2,)" + bad + "," + request, "open", true);
+    CHECK(mock.opens == 0);
+    for (int n : {1, 15}) {
+      t.Send(R"({"op":"open","request_id":2,"fork_children":)" + std::to_string(n) + "," + request, "open");
+      t.Send(R"({"op":"close","request_id":2})", "close");
+    }
+    // Only an open takes the fields.
+    t.Bad(R"({"op":"append","request_id":2,"fork_from":1})", "append", true);
+    t.Bad(R"({"op":"ping","fork_from":1})", "ping", false);
+    t.Bad(R"({"op":"prefill","request_id":2,"fork_children":1})", "prefill", false);
+    t.Bad(R"({"op":"open","request_id":2,"fork_from":1})", "open", true);
+  }
+  {
+    // An engine without the feature reports the same bytes as before.
+    std::string first;
+    mock = {};
+    const auto ready = [&](bool fork) {
+      mock.fork = fork;
+      std::string line;
+      auto serve = StartServeBackend({"model", {"--ctx", "64", "--streams", "2"}}, [&](auto text) { line = text; });
+      return line;
+    };
+    std::string with = ready(true);
+    const auto without = ready(false);
+    const std::string field = R"("fork":true,)";
+    with.erase(with.find(field), field.size());
+    CHECK(with == without && without.find("fork") == without.npos);
+  }
+}
+
 void FatalErrors() {
   {
     Test t;
@@ -918,6 +1002,7 @@ int main() {
   RoutedThinking();
   Rejections();
   HeldAppend();
+  Fork();
   FatalErrors();
   // Verify structured output and top_logprobs protocol fields, emission, and JSON serialization.
   {

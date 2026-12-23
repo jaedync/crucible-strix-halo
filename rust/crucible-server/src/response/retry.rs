@@ -98,6 +98,7 @@ impl CompletionResponse {
         self.sink = old.sink;
         self.headers_sent = old.headers_sent;
         self.adapted = old.adapted;
+        self.place = old.place;
         self.closed = old.closed;
         self.end_of_turn_kept = old.end_of_turn_kept;
         self.retry = false;

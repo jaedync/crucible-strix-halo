@@ -264,6 +264,19 @@ struct ReadyEngine {
   int LoopMaxPasses() const { return loop_passes; }
 };
 
+void TestReadyLineNamesTheFork() {
+  crucible::BatchReadyFields ready;
+  ready.append = true;
+  const std::string without = crucible::BatchReadyLine(ready);
+  CHECK(without.find("fork") == std::string::npos);
+  ready.fork = true;
+  std::string with = crucible::BatchReadyLine(ready);
+  const std::string field = R"("fork":true,)";
+  const auto at = with.find(field);
+  CHECK(at != std::string::npos);
+  CHECK(with.erase(at, field.size()) == without);
+}
+
 void TestReadyLineMatchesTheOldCode() {
   int cases = 0;
   for (const bool disk : {false, true})
@@ -409,6 +422,7 @@ int main() {
   TestCommandLoopBytesMatchTheOldCode();
   TestPoisonedSessionStopsTheLoopAsBefore();
   TestReadyLineMatchesTheOldCode();
+  TestReadyLineNamesTheFork();
   TestStartErrorsMatchTheOldCode();
   TestFatalErrorLeavesTheLoop();
   std::puts("batch_serve_loop_test: all tests pass");

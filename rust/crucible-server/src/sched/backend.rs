@@ -363,6 +363,8 @@ pub struct EngineConfig {
     pub kv_pool_release_op: bool,
     /// The engine holds a request at `pause_at` and takes the `append` op.
     pub append_op: bool,
+    /// The engine can open a request as a copy of a slot that just ended its prompt (fork.rs).
+    pub fork_op: bool,
 }
 
 impl Default for EngineConfig {
@@ -403,6 +405,7 @@ impl Default for EngineConfig {
             kv_pool_op: false,
             kv_pool_release_op: false,
             append_op: false,
+            fork_op: false,
         }
     }
 }
@@ -591,6 +594,9 @@ impl PixelFiles for crate::vision::pixel_files::PixelFiles {
     }
     fn remove(&self) {
         let _ = crate::vision::pixel_files::PixelFiles::remove(self);
+    }
+    fn share(&self) -> Option<Box<dyn PixelFiles>> {
+        Some(Box::new(crate::vision::pixel_files::PixelFiles::share(self)))
     }
 }
 
@@ -839,6 +845,8 @@ impl Shared {
 
     /// Own a job that the queue function accepts. A refused job loses its pixel files.
     pub(super) fn own(&self, job: &Arc<SchedJob>, queue: impl FnOnce() -> bool) -> SchedResult<()> {
+        // The worker can take the siblings as soon as the queue has the job.
+        let jobs = super::fork::group(job);
         let mut owned = lock(&self.owned);
         let refusal = if self.closed.is_set() || self.fatal().is_some() {
             Some("The engine is not available. Check its stderr log.")
@@ -848,15 +856,17 @@ impl Shared {
             None
         };
         if let Some(text) = refusal {
-            if let Some(p) = &job.pixels {
-                p.remove();
-            }
+            super::fork::remove_pixels(job);
             return Err(SchedError::Api(ApiError::status(text, 503)));
         }
-        owned.insert(job.key(), job.clone());
-        self.outstanding.fetch_add(1, Ordering::Relaxed);
+        for job in &jobs {
+            owned.insert(job.key(), job.clone());
+        }
+        self.outstanding.fetch_add(jobs.len(), Ordering::Relaxed);
         drop(owned);
-        self.remember(job);
+        for job in &jobs {
+            self.remember(job);
+        }
         Ok(())
     }
 
@@ -1055,6 +1065,8 @@ pub struct SubmitOptions {
     pub log_turn: bool,
     pub image_offsets: Vec<Value>,
     pub after: Option<Arc<SchedJob>>,
+    /// The leader of the n > 1 request whose sibling this job is.
+    pub fork_of: Option<Arc<SchedJob>>,
     pub think_cap: Option<i64>,
     pub client_request_id: Option<Value>,
     pub constraint_from: Option<Value>,
@@ -1089,6 +1101,7 @@ impl SubmitOptions {
                 .map(<[Value]>::to_vec)
                 .unwrap_or_default(),
             after: None,
+            fork_of: None,
             think_cap: int_of(options.get("think_cap")),
             client_request_id: some("client_request_id"),
             constraint_from: some("constraint_from"),
@@ -1429,7 +1442,11 @@ pub fn build_job(
     let (markers, tool_seqs) = phase_fields(&config, request, options, ids, think_open, &mut policy)?;
     let mut pixels = None;
     if !request.images.is_empty() {
-        let files = shared.pixels.write(&request.images)?;
+        // The choices of one request have the same images.
+        let files = match options.fork_of.as_ref().and_then(|leader| leader.pixels.as_ref()?.share()) {
+            Some(files) => files,
+            None => shared.pixels.write(&request.images)?,
+        };
         let paths = files.paths();
         if options.image_offsets.len() != request.images.len() || paths.len() != request.images.len() {
             files.remove();
@@ -1575,6 +1592,7 @@ pub fn build_job(
             markers,
             tool_seqs,
             native_think_prefill: config.think_moe_start_ready,
+            fork_of: options.fork_of.as_ref().map(Arc::downgrade),
         },
         payload.prompt,
     );

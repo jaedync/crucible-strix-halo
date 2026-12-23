@@ -107,6 +107,20 @@ fn files_are_private_and_hold_the_pixels() {
 }
 
 #[test]
+fn shared_files_stay_until_the_last_owner_removes_them() {
+    let scratch = Scratch::new();
+    let store = PixelStore::new(Some(scratch.dir("shm")), Some(scratch.dir("tmp")));
+    let first = store.write(&[image(32, 64, 7)]).expect("write");
+    let second = first.share();
+    assert_eq!(first.paths, second.paths);
+    first.remove().expect("remove");
+    first.remove().expect("idempotent");
+    assert!(second.paths[0].exists());
+    second.remove().expect("remove");
+    assert!(!second.paths[0].exists());
+}
+
+#[test]
 fn close_removes_files_that_a_request_still_holds() {
     let scratch = Scratch::new();
     let store = PixelStore::new(Some(scratch.dir("shm")), Some(scratch.dir("tmp")));

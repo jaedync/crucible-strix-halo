@@ -414,7 +414,8 @@ class Engine {
             }
             return true;
           }
-        });
+        },
+        [this](int dst_slot, int src_slot) { return CopyPagedSlotState(dst_slot, src_slot); });
     paged_kv_ctrl_ = std::make_unique<QsaUnifiedKvController>(*paged_kv_slab_, opts);
 
     for (int slot = 0; slot < opts.max_slots; ++slot) {
@@ -436,6 +437,38 @@ class Engine {
       WarmUp();
       paged_kv_slab_->BindSlotPages(0, {}, /*attach_overflow=*/false);
     }
+  }
+
+  // The state of `src_slot` outside the paged KV, for a sibling that goes on from the same row (QsaUnifiedKvController::
+  // ForkSlot). The bytes and the flags go verbatim: a lazy GDN scale stays lazy, so the first decode row of each slot
+  // materializes it as a cold run does. The raw ring holds the keys of the open 4-row group, which no page has yet.
+  // Every check comes before the first write. The copies run on the null stream, in order with the passes around them.
+  bool CopyPagedSlotState(int dst_slot, int src_slot) {
+    if (dst_slot == src_slot) return false;
+    SequenceState& dst = *sequences_.at(size_t(dst_slot));
+    const SequenceState& src = *sequences_.at(size_t(src_slot));
+    const auto rows = src.retained.Fields();
+    if (rows[0] != rows[1] || rows[0] != src.hist.size() || src.hist.empty() || src.rope_mode != dst.rope_mode ||
+        !src.borrowed_qsa_layers.empty() || !src.borrowed_gdn_layers.empty() || !dst.borrowed_qsa_layers.empty() ||
+        !dst.borrowed_gdn_layers.empty() || !src.FixedSlabBytes() || src.FixedSlabBytes() != dst.FixedSlabBytes())
+      return false;
+    std::vector<std::pair<float*, const float*>> rings;
+    for (const auto& [layer, cache] : src.qc) {
+      if (QsaUnifiedKvSlab::TrunkQsaIndex(layer) < 0) continue;
+      const auto found = dst.qc.find(layer);
+      if (found == dst.qc.end() || cache.raw_slots != kQsaRawSlots || found->second.raw_slots != kQsaRawSlots) return false;
+      rings.emplace_back(found->second.ik_raw, cache.ik_raw);
+    }
+    HIP_OK(hipMemcpyAsync(const_cast<uint8_t*>(dst.FixedSlabBase()), src.FixedSlabBase(), src.FixedSlabBytes(),
+                          hipMemcpyDeviceToDevice, 0));
+    for (const auto& [to, from] : rings)
+      HIP_OK(hipMemcpyAsync(to, from, size_t(kQsaRawSlots) * kQsaRawDim * sizeof(float), hipMemcpyDeviceToDevice, 0));
+    dst.gdn_lazy = src.gdn_lazy;
+    dst.gdn_bf16 = src.gdn_bf16;
+    dst.gdn_bf16_unknown = src.gdn_bf16_unknown;
+    dst.hist = src.hist;
+    dst.retained = src.retained;
+    return true;
   }
 
   void RestorePagedPrefixState(int slot, std::span<const int> prefix_tokens) {

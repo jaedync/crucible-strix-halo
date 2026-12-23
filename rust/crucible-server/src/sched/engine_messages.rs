@@ -8,7 +8,7 @@ pub const PREFIXES: [&str; 3] =
     ["duplicate request field: ", "MTP cache allocation failed: ", "MTP cache initialization failed: "];
 
 /// server/engine_messages.py: KNOWN
-pub const KNOWN: [&str; 384] = [
+pub const KNOWN: [&str; 387] = [
     "--dflash is only supported on Qwen4 GPU builds",
     "--kv-cold-max-idle-seconds must be finite and nonnegative",
     "--kv-cold-max-idle-seconds needs idle contraction (--kv-idle-shrink-seconds above 0)",
@@ -173,6 +173,9 @@ pub const KNOWN: [&str; 384] = [
     "engine returned wrong prefill_batch width",
     "every image token must be the image pad ID",
     "fit must be auto or off",
+    "fork_children must be 1 to 15",
+    "fork_from must be a positive request ID",
+    "fork_from names another request and excludes fork_children",
     "forward length overflow",
     "frequency_penalty must be in [-2, 2]",
     "grouped proposal count does not match",
@@ -448,7 +451,7 @@ mod tests {
 
     #[test]
     fn test_known_messages_are_sorted() {
-        assert_eq!(KNOWN.len(), 384);
+        assert_eq!(KNOWN.len(), 387);
         assert!(KNOWN.windows(2).all(|w| w[0] < w[1]), "sorted for the binary search");
     }
 
