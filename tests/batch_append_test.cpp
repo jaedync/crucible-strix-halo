@@ -311,6 +311,79 @@ void TestRefusalsKeepTheSlotHeld() {
   CHECK(rig.Prompt(9) == Cold(fresh, false));
 }
 
+// Rows that ran with one expert count must not belong to a request that names another one.
+void TestAnAppendKeepsTheThinkingRoute() {
+  Rig rig(1);
+  auto first = Request(3, 12);
+  first.think_moe_top_k = 12;
+  first.in_thinking = true;
+  first.think_end_id = 14;
+  first.pause_at = 4;
+  rig.session.Open(5, first, true);
+  const auto thought = rig.Prompt(5);
+  CHECK(thought.size() == 4 && rig.held.size() == 1);
+  auto next = first;
+  next.pause_at = 0;
+  next.ids.insert(next.ids.end(), thought.begin(), thought.end());
+  next.ids.push_back(14);
+  next.in_thinking = false;
+  next.think_moe_end = int64_t(next.ids.size());
+  auto bad = next;
+  bad.think_moe_top_k = 16;
+  Refused([&] { rig.session.Append(5, bad); }, "cannot change");
+  bad = next;
+  bad.think_moe_alpha_norm = !bad.think_moe_alpha_norm;
+  Refused([&] { rig.session.Append(5, bad); }, "cannot change");
+  bad = next;
+  bad.think_moe_end = int64_t(first.ids.size());
+  Refused([&] { rig.session.Append(5, bad); }, "cannot change");
+  rig.session.Append(5, next);
+  CHECK(!rig.Prompt(5).empty());
+}
+
+// The slot points of the answer belong to another turn than those of the thought, as with a new request.
+void TestAnAppendOwnsItsCheckpoints() {
+  HashEngine engine;
+  engine.prefill_rows = 12;
+  std::vector<uint64_t> owners;
+  BatchCacheHooks hooks;
+  hooks.restore = [](const ServeRequest&) -> BatchRestore { return 0; };
+  hooks.peek = [](const ServeRequest&) { return size_t(0); };
+  hooks.checkpoint_save = [](int, int) {};
+  hooks.checkpoint_load = [&](int slot, int, const SlotCheckpoint& point) {
+    owners.push_back(point.owner);
+    engine.histories[slot] = point.hist;
+  };
+  BatchSession<HashEngine> session(engine, 1);
+  session.SetCacheHooks(hooks);
+  const auto finish = [&](uint64_t id) {
+    std::vector<int> out;
+    for (;;) {
+      auto events = out.empty() ? session.Prefill(id) : session.Step({id});
+      for (const auto& event : events) {
+        if (event.token) out.push_back(*event.token);
+        if (event.done || event.held) return out;
+      }
+    }
+  };
+  auto first = Request(3, 12);
+  first.ids.assign(20, 3);
+  first.pause_at = 4;
+  session.Open(5, first, true);
+  const auto thought = finish(5);
+  auto next = first;
+  next.pause_at = 0;
+  next.max_tokens = 2;
+  next.ids.insert(next.ids.end(), thought.begin(), thought.end());
+  next.ids.insert(next.ids.end(), 14, 14);
+  session.Append(5, next);
+  finish(5);
+  next.ids.push_back(1);
+  session.Open(6, next, true);
+  finish(6);
+  CHECK(owners.size() == 1 && owners[0] != 5);
+}
+
 void TestAStopEndsTheRequestAtItsPause() {
   auto first = Request(3, 12);
   first.stop_ids = {15};
@@ -405,6 +478,8 @@ void TestWire() {
 int main() {
   TestRandomTurnsEqualAColdPrefill();
   TestRefusalsKeepTheSlotHeld();
+  TestAnAppendKeepsTheThinkingRoute();
+  TestAnAppendOwnsItsCheckpoints();
   TestAStopEndsTheRequestAtItsPause();
   TestAnInterleavedDecoderHolds();
   TestWire();

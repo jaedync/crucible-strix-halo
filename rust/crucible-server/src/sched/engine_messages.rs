@@ -8,7 +8,7 @@ pub const PREFIXES: [&str; 3] =
     ["duplicate request field: ", "MTP cache allocation failed: ", "MTP cache initialization failed: "];
 
 /// server/engine_messages.py: KNOWN
-pub const KNOWN: [&str; 380] = [
+pub const KNOWN: [&str; 381] = [
     "--dflash is only supported on Qwen4 GPU builds",
     "--kv-idle-shrink-seconds must be finite and nonnegative",
     "--kv-min-segments must be in [0,256]",
@@ -65,6 +65,7 @@ pub const KNOWN: [&str; 380] = [
     "an image file is not a regular file of height * width * 3 bytes",
     "an image file is shorter than height * width * 3 bytes",
     "an image needs offset, height, width, digest, and path",
+    "append cannot change the experts of the held request's rows",
     "append cannot change the tenant, mode, addons, images or cache use of the held request",
     "append exceeds the context of the held slot",
     "append must extend the tokens of the held request",
@@ -444,7 +445,7 @@ mod tests {
 
     #[test]
     fn test_known_messages_are_sorted() {
-        assert_eq!(KNOWN.len(), 380);
+        assert_eq!(KNOWN.len(), 381);
         assert!(KNOWN.windows(2).all(|w| w[0] < w[1]), "sorted for the binary search");
     }
 

@@ -1123,6 +1123,7 @@ class BatchSession {
     state->from_tail = state->slot_resume = state->header_tried = true;
     state->cold_plan = false;
     state->tail_guarded = guarded;
+    state->owner = --append_owner_;
     state->diag.miss = "none";
     const bool grown = DeviceUpdate([&] {
       if (kv_pool_ && !kv_pool_->ExtendPrompt(slot, std::span<const int>(request.ids).subspan(live))) return false;
@@ -2392,6 +2393,7 @@ class BatchSession {
   }
   struct Request {
     const uint64_t id;
+    uint64_t owner = id;  // the owner of its slot points: an append gets its own, as a new request does
     const int slot;
     const uint64_t generation;
     const ServeRequest options;
@@ -2960,6 +2962,12 @@ class BatchSession {
                       return a.digest == b.digest && a.offset == b.offset && a.End() == b.End();
                     }))
       throw RecoverableOpenError("append cannot change the tenant, mode, addons, images or cache use of the held request");
+    // The live thinking rows ran with the expert route of the old request: the new one must name it for all of them.
+    const size_t live = prompt + old.output.size() - 1;
+    if (request.think_moe_top_k != old.options.think_moe_top_k ||
+        request.think_moe_alpha_norm != old.options.think_moe_alpha_norm ||
+        (request.think_moe_top_k && old.phase == sampling::Phase::Thinking && request.think_moe_end < int64_t(live)))
+      throw RecoverableOpenError("append cannot change the experts of the held request's rows");
   }
   void ValidateRequest(const ServeRequest& request) const {
     // Y2: the mode and the state tenant agree (ParseServeRequest derives one from the other), so a restore that
@@ -3230,7 +3238,7 @@ class BatchSession {
       const std::span<const int> below(state.options.ids.data(), cursor);
       auto key = Key(state.options, below);
       const AddonSet addons = RequestAddons(state.options);
-      const auto pick = checkpoints_.FrontierVictim(state.slot, key, state.id, state.options.tenant, addons);
+      const auto pick = checkpoints_.FrontierVictim(state.slot, key, state.owner, state.options.tenant, addons);
       if (!pick.held && !pick.index) return false;
       if (pick.held) {
         // The slot holds this state already; a confirmed frontier confirms it (LOW-3).
@@ -3239,7 +3247,7 @@ class BatchSession {
         if (from_cut) cache_.cut_save(state.slot, *pick.index);
         else cache_.checkpoint_save(state.slot, *pick.index);
         checkpoints_.Store(state.slot, *pick.index, {std::vector<int>(below.begin(), below.end()), std::move(key), 0,
-                                                     false, CheckpointKind::Frontier, state.id, meta,
+                                                     false, CheckpointKind::Frontier, state.owner, meta,
                                                      state.options.tenant, nullptr, state.cold_plan, addons});
       }
       state.saved_tokens = std::max(state.saved_tokens, cursor);
@@ -3298,18 +3306,18 @@ class BatchSession {
     if (boundary && exact_resume_ && kind == CheckpointKind::End && !cut && !EndExtends(below.size())) return false;
     auto key = Key(state.options, below);
     const AddonSet addons = RequestAddons(state.options);
-    const auto victim = checkpoints_.Victim(state.slot, key, kind, state.id, state.options.tenant, boundary, addons);
+    const auto victim = checkpoints_.Victim(state.slot, key, kind, state.owner, state.options.tenant, boundary, addons);
     if (!victim) return false;
     // Row 6: with its own Pre point in the slot, a request's End point does not evict
     // another request's point (the point it resumed from: a branch point of the chat). The Pre point serves its next
     // turn and an identical re-send (64 rows more than the End point); the branch point serves an edit or a second
     // follow-up of the earlier prompt, which would else prefill the whole prompt.
-    if (exact_resume_ && kind == CheckpointKind::End && !cut && checkpoints_.DisplacesBase(state.slot, *victim, state.id))
+    if (exact_resume_ && kind == CheckpointKind::End && !cut && checkpoints_.DisplacesBase(state.slot, *victim, state.owner))
       return false;
     if (cut) cache_.cut_save(state.slot, *victim);
     else cache_.checkpoint_save(state.slot, *victim);
     checkpoints_.Store(state.slot, *victim, {std::vector<int>(below.begin(), below.end()), std::move(key),
-                                             replay, guarded, kind, state.id, {}, state.options.tenant,
+                                             replay, guarded, kind, state.owner, {}, state.options.tenant,
                                              std::move(outputs), state.cold_plan && replay == 0, addons});
     return true;
   }
@@ -3527,6 +3535,7 @@ class BatchSession {
   std::vector<FinishedTail> tails_;
   std::vector<std::optional<Resident>> resident_;
   SlotCheckpoints checkpoints_;
+  uint64_t append_owner_ = 0;  // counts down from the top, so it meets no request ID
   uint64_t resident_tick_ = 0;
   std::array<uint64_t, kMaxStreams> slot_used_{};  // per slot: when its last request ended (Affinity)
   std::array<uint64_t, kMaxStreams> generations_{};
