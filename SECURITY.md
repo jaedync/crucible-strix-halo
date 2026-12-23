@@ -63,16 +63,16 @@ This section defines what Crucible defends against and what stays outside its sc
 
 ### In scope (defended by Crucible)
 
-- **Browser DNS rebinding against a local server:** Defended by strict `Host` header validation (`localhost`, `127.0.0.1`, `[::1]`, and the bind address) when no API key is configured.
-- **Accidental public exposure and unauthenticated connection floods:** Defended by refusing public or wildcard binds without `--api-key-file` (outside Docker), constant-time API key digest checks, 10-second header timeouts, and per-address unauthenticated slot caps.
-- **Credential leakage in logs and headers:** Defended by hashing the API key at startup, refusing credential header names for `--request-id-header`, and never logging prompt or output text in telemetry lines (`crucible_turn`, `crucible_prefill`, `crucible_decode`, `crucible_error`).
-- **Malformed or untrusted HTTP, JSON, tool, and sidecar inputs:** Defended by strict body size caps (`--max-body-mib`), fail-closed JSON and safetensors parsers, file size limits, and SHA-256 verification on pinned downloads and sidecars.
-- **Symlink traversal and cross-process corruption in managed directories:** Defended by regular-file and symlink refusal on `--state-dir`, `--out`, `--cache-dir`, and `--api-key-file`, `flock`-backed `.lock` ownership checks for sibling eviction (`engine/runtime/state_siblings.h`), and refusing to delete foreign files during `uninstall`.
-- **Cross-mode state leakage inside one server:** Defended by SHA-256 `StateTenant` isolation across stock, `-prime`, `--ablate`, router bias, and looped requests.
+- **Browser DNS rebinding against a local server:** Crucible validates the `Host` header against `localhost`, `127.0.0.1`, `[::1]`, and the bind address when no API key is configured.
+- **Accidental public exposure and connection floods:** Crucible refuses public or wildcard binds without `--api-key-file` (outside Docker). It enforces constant-time API key digest checks, 10-second header timeouts, and per-address unauthenticated slot caps.
+- **Credential leakage in logs and headers:** Crucible hashes the API key at startup and rejects credential header names for `--client-request-id-header`. Telemetry lines (`crucible_turn`, `crucible_prefill`, `crucible_decode`, `crucible_error`) never log prompt or output text.
+- **Malformed or untrusted HTTP, JSON, tool, and sidecar inputs:** Crucible enforces `--max-body-mib` body caps, fail-closed JSON and safetensors parsers, file size limits, and SHA-256 verification on pinned downloads and sidecars.
+- **Symlink traversal and cross-process corruption in managed directories:** Crucible refuses symlinks and non-directories for `--state-dir` and `--models-dir`. It refuses symlinks and non-regular files for `--api-key-file`. Sibling eviction checks `flock`-backed `.lock` ownership (`engine/runtime/state_siblings.h`), and `uninstall` leaves foreign files intact.
+- **Cross-mode state leakage inside one server:** Crucible isolates prefix caches with SHA-256 `StateTenant` keys across stock, `-prime`, `--ablate`, router bias, and looped requests.
 
 ### Out of scope (operator responsibility)
 
 - **Multi-tenant user isolation:** One API key grants full access to the server's sessions and prefix cache. Do not share one unproxied Crucible instance across mutually untrusted users.
 - **Transport encryption (TLS):** Crucible serves plain HTTP. Terminate TLS at a reverse proxy (see [docs/REMOTE_ACCESS.md](docs/REMOTE_ACCESS.md)) before exposing traffic over untrusted networks.
-- **Malicious local OS user or compromised model weights executing code:** Crucible runs as a normal unprivileged user and protects against malformed safetensors metadata, not against an attacker who already has shell access as that user or can replace local binaries.
-- **Tool execution:** Crucible only generates and validates tool-call JSON. It never executes tools on the host; the calling client enforces its own tool sandbox.
+- **Malicious local OS user or compromised local binaries:** Crucible runs as an unprivileged user and blocks malformed safetensors metadata. It does not defend against a local user who already holds shell access or replaces binaries.
+- **Tool execution:** Crucible only generates and validates tool-call JSON. It never runs tools on the host; the calling client enforces its own tool sandbox.
