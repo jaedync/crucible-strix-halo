@@ -33,6 +33,7 @@ class StateFd {
   StateFd& operator=(const StateFd&) = delete;
   ~StateFd() { Reset(-1); }
   int Get() const { return fd_; }
+  int Release() { return std::exchange(fd_, -1); }  // the caller closes it now
   bool Valid() const { return fd_ >= 0; }
 
  private:
