@@ -185,7 +185,11 @@ impl SchedJob {
     /// and shares KV prefixes, slot affinity, and prefill batches with stock turns.
     pub(super) fn thinking_routes(&self) -> Option<[i64; 6]> {
         let field = |key: &str| lines::int_of(self.payload.fields.get(key));
-        let k = field("think_moe_top_k")?;
+        let k = match field("think_moe_top_k") {
+            Some(k) => k,
+            None if field("think_moe_start").is_some() || field("think_moe_end").is_some() => 0,
+            None => return None,
+        };
         let start = field("think_moe_start").unwrap_or(-1);
         let end = field("think_moe_end").unwrap_or(-1);
         let prompt_len = self.ids_len();

@@ -77,6 +77,14 @@ pub(super) fn resume_tool_phase(fields: &mut Dict, output: &[i64], tool_match_re
     }
 }
 
+fn has_routed_thinking(fields: &Dict, config: &EngineConfig) -> bool {
+    fields.contains_key("think_moe_top_k")
+        || (config.router_bias_ready
+            && (int_of(fields.get("in_thinking")) == Some(1)
+                || fields.contains_key("think_moe_start")
+                || fields.contains_key("think_moe_end")))
+}
+
 impl Payload {
     pub(super) fn with_shared_prefix(&self, cut: usize) -> Self {
         let mut fields = self.fields.clone();
@@ -89,7 +97,7 @@ impl Payload {
 
     /// Name the pause that a resumed payload continues. Only a routed reply has a history to restore.
     pub(super) fn with_pause_id(self, generation: u64, config: &EngineConfig) -> Self {
-        if !config.pause_id_ready || !self.fields.contains_key("think_moe_top_k") {
+        if !config.pause_id_ready || !has_routed_thinking(&self.fields, config) {
             return self;
         }
         let mut fields = self.fields.clone();
@@ -127,7 +135,8 @@ impl Payload {
         if !fields.contains_key("penalty_prompt") {
             fields.insert("penalty_prompt".into(), Value::Int(original_prompt_len));
         }
-        if config.think_moe_start_ready && fields.contains_key("think_moe_top_k") {
+        let routed_thinking = has_routed_thinking(&fields, config);
+        if config.think_moe_start_ready && routed_thinking {
             // A continuation can itself pause. Its prompt already includes generated rows.
             fields.entry("think_moe_start".into()).or_insert(Value::Int(original_prompt_len));
         }
@@ -136,7 +145,7 @@ impl Payload {
                 .and_then(|end| thinking_boundary(generated, optional_think_start, end));
             if let Some((idx, output)) = boundary {
                 fields.insert("in_thinking".into(), Value::Int(0));
-                if fields.contains_key("think_moe_top_k") {
+                if routed_thinking {
                     fields.insert("think_moe_end".into(), Value::Int(original_prompt_len + idx as i64));
                 }
                 resume_tool_phase(&mut fields, output, config.tool_match_ready);
@@ -320,6 +329,63 @@ mod tests {
         let cont_resumed = cont_payload.with_resumed_tokens(&[101, 35, 102], 17, 5, None, &EngineConfig::default());
         assert_eq!(super::super::lines::int_of(cont_resumed.fields.get("in_thinking")), Some(0));
         assert_eq!(super::super::lines::int_of(cont_resumed.fields.get("think_moe_end")), Some(3));
+    }
+
+    #[test]
+    fn with_resumed_tokens_and_pause_id_track_router_bias_without_think_moe_top_k() {
+        let mut bias_cfg = EngineConfig { context: 128, stop_ids: vec![2], markers: [35, 9, 2], ..Default::default() };
+        let ready = crucible_chat::pyjson::loads(
+            r#"{"event":"ready","context":128,"think_moe_start":1,"pause_id":1,"router_bias":1,"model":{"arch":"nemochonk","vocab":262144,"eos":2,"layers":72,"hidden":3072}}"#,
+        )
+        .unwrap();
+        super::super::backend::validate_ready_base(&mut bias_cfg, &ready).unwrap();
+
+        let fields = crate::dict! {
+            "max_tokens" => 20i64,
+            "in_thinking" => 1i64,
+            "think_end_id" => 35i64,
+            "output_sampling" => crate::dict! {"temperature" => 0.6}
+        };
+        let (payload, _) = Payload::prepare(fields, &[1, 3, 4]);
+
+        // Pause while still inside thinking: sets think_moe_start and pause_id.
+        let thinking = payload
+            .with_resumed_tokens(&[34, 100], 18, 3, Some(34), &bias_cfg)
+            .with_pause_id(77, &bias_cfg);
+        assert_eq!(int_of(thinking.fields.get("in_thinking")), Some(1));
+        assert_eq!(int_of(thinking.fields.get("think_moe_start")), Some(3));
+        assert!(!thinking.fields.contains_key("think_moe_end"));
+        assert_eq!(int_of(thinking.fields.get("pause_id")), Some(77));
+
+        // Pause after crossing think_end_id: clears in_thinking, sets think_moe_start, think_moe_end, and pause_id.
+        let crossed = payload
+            .with_resumed_tokens(&[34, 100, 35, 200], 16, 3, Some(34), &bias_cfg)
+            .with_pause_id(88, &bias_cfg);
+        assert_eq!(int_of(crossed.fields.get("in_thinking")), Some(0));
+        assert_eq!(int_of(crossed.fields.get("think_moe_start")), Some(3));
+        assert_eq!(int_of(crossed.fields.get("think_moe_end")), Some(5));
+        assert_eq!(int_of(crossed.fields.get("pause_id")), Some(88));
+
+        // Second pause after already crossing think_end_id: preserves start/end and updates pause_id.
+        let again = crossed
+            .with_resumed_tokens(&[201, 202], 14, 7, None, &bias_cfg)
+            .with_pause_id(99, &bias_cfg);
+        assert_eq!(int_of(again.fields.get("in_thinking")), Some(0));
+        assert_eq!(int_of(again.fields.get("think_moe_start")), Some(3));
+        assert_eq!(int_of(again.fields.get("think_moe_end")), Some(5));
+        assert_eq!(int_of(again.fields.get("pause_id")), Some(99));
+
+        // Non-thinking request under router_bias does not emit think_moe_start/end/pause_id.
+        let (non_think, _) = Payload::prepare(
+            crate::dict! {"max_tokens" => 20i64, "in_thinking" => 0i64, "think_end_id" => 35i64},
+            &[1, 3, 4],
+        );
+        let non_think_resumed = non_think
+            .with_resumed_tokens(&[100, 101], 18, 3, None, &bias_cfg)
+            .with_pause_id(55, &bias_cfg);
+        assert!(!non_think_resumed.fields.contains_key("think_moe_start"));
+        assert!(!non_think_resumed.fields.contains_key("think_moe_end"));
+        assert!(!non_think_resumed.fields.contains_key("pause_id"));
     }
 
     #[test]

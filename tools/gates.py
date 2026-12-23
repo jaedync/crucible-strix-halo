@@ -78,6 +78,7 @@ RUNTIME_KNOBS = (
     'CRUCIBLE_EXACT','CRUCIBLE_EXACT_RESUME','CRUCIBLE_TWIN','CRUCIBLE_UMA_OVERLAP',
     'CRUCIBLE_PACKED_ROWS',
     'CRUCIBLE_ROPE_MODE',
+    'CRUCIBLE_ROUTER_BIAS',
     'CRUCIBLE_SPEC_SPAN',
 
 )
@@ -91,7 +92,7 @@ NUMERICS_SWITCHES = (
 )
 
 # Cache keys keep the sidecar and BF16 table paths hashed: they name the user's home.
-CACHE_PUBLIC_KNOBS = tuple(name for name in RUNTIME_KNOBS if name not in ('CRUCIBLE_MTP_SIDECAR', 'CRUCIBLE_NEMO_TRUNK', 'CRUCIBLE_PLE_BF16'))
+CACHE_PUBLIC_KNOBS = tuple(name for name in RUNTIME_KNOBS if name not in ('CRUCIBLE_MTP_SIDECAR', 'CRUCIBLE_NEMO_TRUNK', 'CRUCIBLE_PLE_BF16', 'CRUCIBLE_ROUTER_BIAS'))
 
 
 def ple_bf16_public(value):
@@ -110,6 +111,8 @@ def runtime_environment(env):
     out = {name: env.get(name) for name in RUNTIME_KNOBS}
     if out.get('CRUCIBLE_NEMO_TRUNK'):
         out['CRUCIBLE_NEMO_TRUNK'] = 'set'
+    if out.get('CRUCIBLE_ROUTER_BIAS'):
+        out['CRUCIBLE_ROUTER_BIAS'] = 'set'
     if out.get('CRUCIBLE_MTP_SIDECAR'):
         out['CRUCIBLE_MTP_SIDECAR'] = 'set (see mtp_sidecar)'
     if out.get('CRUCIBLE_PLE_BF16'):

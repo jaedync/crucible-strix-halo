@@ -20,6 +20,8 @@ std::unique_ptr<EngineBackend> LoadEngineBackend(const LoadConfig& cfg) {
     throw Failure(CRUCIBLE_E_REFUSED,e.what());
   } catch (const nemochonk::NemoAblationError& e) {
     throw Failure(CRUCIBLE_E_CONFIG, std::string("CRUCIBLE_ABLATE error: ") + e.what());
+  } catch (const nemochonk::NemoRouterBiasError& e) {
+    throw Failure(CRUCIBLE_E_CONFIG, std::string("CRUCIBLE_ROUTER_BIAS error: ") + e.what());
   }
 }
 }  // namespace crucible::ffi
