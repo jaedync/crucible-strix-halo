@@ -395,6 +395,8 @@ struct HipPinnedStages {
           sl.cap = stage_bytes;
           sl.pinned = true;
         } else {
+          // Consume the sticky ROCm error of the failed optional allocation (as in pinned_host_buf.h).
+          (void)hipGetLastError();
           sl.fallback.resize(stage_bytes);
           sl.ptr = sl.fallback.data();
           sl.cap = stage_bytes;
