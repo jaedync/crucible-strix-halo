@@ -1382,7 +1382,7 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
         probation,
         per_day,
         max_temp,
-        paged_qsa,
+        paged_kv_pool,
         delay,
         cache_idle,
         mtp_window,
@@ -1508,7 +1508,7 @@ struct Plan {
     probation: Option<i64>,
     per_day: Option<i64>,
     max_temp: Option<i64>,
-    paged_qsa: bool,
+    paged_kv_pool: bool,
     delay: Option<i64>,
     cache_idle: Option<i64>,
     mtp_window: i64,
@@ -1613,7 +1613,7 @@ fn serve<S: Startup>(
             .kw("cache_probation", A::opt_int(p.probation))
             .kw("state_write_gib_per_day", A::opt_int(p.per_day))
             .kw("state_disk_max_temp_c", A::opt_int(p.max_temp))
-            .kw("paged_qsa", A::bool(p.paged_qsa))
+            .kw("paged_kv_pool", A::bool(p.paged_kv_pool))
             .kw("state_write_delay_ms", A::opt_int(p.delay))
             .kw("cache_idle_minutes", A::opt_int(p.cache_idle))
             .kw("engine_options", A::strs(&p.engine_options))
@@ -2220,6 +2220,8 @@ mod tests {
         max_temp: Option<i64>,
         write_budget: Option<i64>,
         backend_log_prefix_cache: Option<bool>,
+        backend_paged_kv_pool: Option<bool>,
+        backend_session_replay: Option<bool>,
         vision_family: Option<String>,
         vision_max_pixels: Option<i64>,
         service_has_vision: Option<bool>,
@@ -2242,6 +2244,8 @@ mod tests {
                 max_temp: None,
                 write_budget: None,
                 backend_log_prefix_cache: None,
+                backend_paged_kv_pool: None,
+                backend_session_replay: None,
                 vision_family: None,
                 vision_max_pixels: None,
                 service_has_vision: None,
@@ -2306,6 +2310,12 @@ mod tests {
             self.write_budget = int(call.get("state_write_gib_per_day"));
             if let Some(A::V(Value::Bool(v))) = call.get("log_prefix_cache") {
                 self.backend_log_prefix_cache = Some(*v);
+            }
+            if let Some(A::V(Value::Bool(v))) = call.get("paged_kv_pool") {
+                self.backend_paged_kv_pool = Some(*v);
+            }
+            if let Some(A::V(Value::Bool(v))) = call.get("session_replay") {
+                self.backend_session_replay = Some(*v);
             }
             if let Some(A::Tuple(items)) = call.get("engine_options") {
                 self.engine_options = items
@@ -3499,5 +3509,54 @@ mod tests {
             ckpt,
         ]);
         assert_eq!(ckpt_idx, Some(2), "scanned={scanned:?}");
+    }
+
+    #[test]
+    fn deepseek_and_glm_zero_cache_thread_paged_kv_pool_to_batch_backend() {
+        for (name, cfg) in [
+            ("dsv41", r#"{"model_type":"deepseek_v41","text_config":{"model_type":"deepseek_v41_text"}}"#),
+            ("glm5", r#"{"model_type":"glm5_next","text_config":{"model_type":"glm5_next_text"}}"#),
+        ] {
+            let dir = Scratch::new(&format!("paged-zero-{name}"));
+            std::fs::write(dir.0.join("config.json"), cfg).unwrap();
+            let ckpt = dir.0.to_string_lossy().into_owned();
+            let sd = dir.0.join("states").to_string_lossy().into_owned();
+            for extra in [
+                vec!["--conversation-cache-mib".into(), "0".into()],
+                vec![
+                    "--conversation-cache-mib".into(),
+                    "0".into(),
+                    "--host-reserve-mib".into(),
+                    "6144".into(),
+                    "--state-dir".into(),
+                    sd.clone(),
+                ],
+            ] {
+                let mut argv = vec!["crucible".into(), ckpt.clone(), "--no-update-check".into()];
+                argv.extend(extra);
+                let mut spy = SpyStartup::new(argv);
+                assert_eq!(main(&mut spy), Flow::Return(0), "{name} stderr={}", spy.stderr);
+                assert_eq!(spy.cache_mib, Some(0), "{name}");
+                assert_eq!(spy.backend_paged_kv_pool, Some(true), "{name}");
+                assert_eq!(spy.backend_session_replay, Some(true), "{name}");
+            }
+            let mut opts = crate::sched::batch_backend::BatchOptions {
+                checkpoint: ckpt,
+                context: 65536,
+                conversation_cache_mib: 0,
+                session_replay: true,
+                state_dir: Some(sd),
+                paged_kv_pool: false,
+                ..Default::default()
+            };
+            assert!(crate::sched::batch_backend::plan(&opts).is_err(), "{name} must reject without paged_kv_pool");
+            opts.paged_kv_pool = true;
+            let plan = crate::sched::batch_backend::plan(&opts).expect("paged_kv_pool must accept zero cache");
+            assert!(
+                plan.engine_options.windows(2).any(|w| w == ["--session-replay", "1"]),
+                "{:?}",
+                plan.engine_options
+            );
+        }
     }
 }

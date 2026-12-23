@@ -205,6 +205,17 @@ class UnifiedStateDirPolicyTest(Case):
             s_plain = self.build(model="qwen4", ctx=262_144)
             self.assertEqual(s_plain.state_dir, self.t / "home/.cache/crucible/states")
             self.assertFalse(s_plain.state_off_yarn)
+        # L2: YARN state reason formats from entry.native_ctx instead of hardcoding 262,144.
+        custom_q4 = replace(packs.CATALOG_BY_ALIAS["qwen4"], native_ctx=131_072)
+        with mock.patch.dict(packs.CATALOG_BY_ALIAS, {"qwen4": custom_q4}):
+            host = self.host()
+            s_custom = self.build(host, model="qwen4", ctx=262_144)
+            self.assertTrue(s_custom.state_off_yarn)
+            self.assertIn("131,072", settings_mod.memory_only_line(s_custom))
+            self.assertNotIn("262,144", settings_mod.memory_only_line(s_custom))
+            checks = {r.id: r for r in doctor.run_checks(host, s_custom)}
+            self.assertIn("131,072", checks["state-dir"].detail)
+            self.assertNotIn("262,144", checks["state-dir"].detail)
 
     def test_uninstall_remove_models_removes_paged_kv_pages_v1_state_dir(self):
         home = self.t / "home"
@@ -228,6 +239,45 @@ class UnifiedStateDirPolicyTest(Case):
         said = []
         self.assertTrue(update._drop_state(home, self.repo, sd, said.append), said)
         self.assertFalse(sd.exists())
+
+    def test_uninstall_remove_models_preserves_foreign_file_inside_repo_kv_pages_v1(self):
+        # H1: uninstall --yes --remove-models must keep <repo>/states when kv_pages_v1 contains a foreign file
+        # (both in pre-plan keep_names AND via the TOCTOU guard if _drop_state returns False).
+        from crucible_update_fakes import World
+        w = World(self)
+        state_in_repo = w.dir / "states"
+        (state_in_repo / "kv_pages_v1").mkdir(parents=True)
+        important = state_in_repo / "kv_pages_v1/user_important_notes.txt"
+        important.write_text("do not delete")
+        host = w.host()
+        s = settings_mod.build(w.dir, host, model="qwen4", state_dir=state_in_repo)
+        (w.dir / ".crucible/config.json").write_text(json.dumps(s.to_json()))
+        settings_mod.state_marker_path(w.dir).write_text(settings_mod.state_marker_text(state_in_repo))
+        rc = cli.main(["uninstall", "--yes", "--remove-models"], host=host, repo=w.dir)
+        out = "\n".join(host.lines)
+        self.assertEqual(rc, 0, out)
+        self.assertTrue(important.is_file(), f"foreign file inside kv_pages_v1 was deleted! output:\n{out}")
+        self.assertEqual(important.read_text(), "do not delete")
+
+        # TOCTOU guard: if a foreign file arrives after plan so _drop_state returns False, <repo>/states stays intact.
+        w2 = World(self)
+        sd2 = w2.dir / "states"
+        (sd2 / "kv_pages_v1").mkdir(parents=True)
+        host2 = w2.host()
+        s2 = settings_mod.build(w2.dir, host2, model="qwen4", state_dir=sd2)
+        (w2.dir / ".crucible/config.json").write_text(json.dumps(s2.to_json()))
+        settings_mod.state_marker_path(w2.dir).write_text(settings_mod.state_marker_text(sd2))
+        late = sd2 / "kv_pages_v1/late_arrival.txt"
+        real_drop = update._drop_state
+
+        def drop_with_race(h, r, st, say):
+            late.write_text("arrived after plan")
+            return real_drop(h, r, st, say)
+
+        with mock.patch.object(update, "_drop_state", side_effect=drop_with_race):
+            rc2 = cli.main(["uninstall", "--yes", "--remove-models"], host=host2, repo=w2.dir)
+        self.assertEqual(rc2, 0, "\n".join(host2.lines))
+        self.assertTrue(late.is_file(), "TOCTOU guard must preserve <repo>/states when _drop_state returns False")
 
     def test_identity_usage_and_doctor_disk_state_include_kv_pages_v1(self):
         host = self.host()
@@ -371,6 +421,12 @@ class UnifiedSourceBuildTest(Case):
                     res = doctor.engine_results(s)
                     self.assertEqual(res[0].status, "fail", f"{kind}/{model}: {res}")
                     self.assertIn("release.json", res[0].detail)
+                # L1: doctor.start_failures reuses the damaged release.json CheckResult instead of saying "is missing".
+                s_q4 = settings_mod.build(repo, host, model="qwen4")
+                sf = [f for f in doctor.start_failures(host, s_q4) if f.id == "engine"]
+                self.assertEqual(len(sf), 1, sf)
+                self.assertIn("release.json", sf[0].detail)
+                self.assertNotIn("is missing", sf[0].detail)
                 # Local source build removes the stale/corrupt release.json so setup recovers cleanly.
                 code = cli.main(["setup", "--yes", "--model", "qwen4", "--no-disk-check"], host=host, repo=repo)
                 self.assertEqual(code, 0, f"{kind}: " + "\n".join(host.lines))
@@ -424,6 +480,45 @@ class UnifiedSourceBuildTest(Case):
                 self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
                 self.assertNotIn("disk for the conversation cache", r.stdout)
 
+    def _write_minimal_hf_tokenizer(self, ck, added):
+        vocab = {chr(0x010A): 0, chr(0x0120): 1}
+        next_id = 2
+        for b in range(0x21, 0x7F):
+            vocab[chr(b)] = next_id
+            next_id += 1
+        for tok, tid in added:
+            vocab[tok] = tid
+        added_tokens = [
+            {
+                "id": tid,
+                "content": tok,
+                "single_word": False,
+                "lstrip": False,
+                "rstrip": False,
+                "normalized": False,
+                "special": True,
+            }
+            for tok, tid in added
+        ]
+        byte_level = {
+            "type": "ByteLevel",
+            "add_prefix_space": False,
+            "trim_offsets": True,
+            "use_regex": False,
+        }
+        data = {
+            "version": "1.0",
+            "truncation": None,
+            "padding": None,
+            "added_tokens": added_tokens,
+            "normalizer": None,
+            "pre_tokenizer": byte_level,
+            "post_processor": None,
+            "decoder": byte_level,
+            "model": {"type": "BPE", "vocab": vocab, "merges": []},
+        }
+        (ck / "tokenizer.json").write_text(json.dumps(data))
+
     def _make_synthetic_checkpoint(self, base, alias):
         ck = base / f"ckpt-{alias}"
         ck.mkdir(parents=True, exist_ok=True)
@@ -434,13 +529,37 @@ class UnifiedSourceBuildTest(Case):
         elif alias == "deepseek":
             (ck / "config.json").write_text(json.dumps({
                 "model_type": "deepseek_v41",
-                "text_config": {"model_type": "deepseek_v41_text"},
+                "text_config": {"model_type": "deepseek_v41_text", "vocab_size": 129_280, "eos_token_id": 128_001},
             }))
+            self._write_minimal_hf_tokenizer(ck, [
+                ("<\uff5cbegin\u2581of\u2581sentence\uff5c>", 128_000),
+                ("<\uff5cend\u2581of\u2581sentence\uff5c>", 128_001),
+                ("<\uff5c\u2581pad\u2581\uff5c>", 128_002),
+                ("<think>", 128_798),
+                ("</think>", 128_799),
+                ("<\uff5cSystem\uff5c>", 128_801),
+                ("<\uff5cUser\uff5c>", 128_802),
+                ("<\uff5cAssistant\uff5c>", 128_803),
+                ("\uff5cDSML\uff5c", 128_806),
+                ("<\uff5clatest_reminder\uff5c>", 128_810),
+                ("<\uff5cdeepseek_image\uff5c>", 129_264),
+            ])
         elif alias == "glm5":
             (ck / "config.json").write_text(json.dumps({
                 "model_type": "glm5_next",
                 "text_config": {"model_type": "glm5_next_text"},
             }))
+            (ck / "tokenizer_config.json").write_text(json.dumps({
+                "chat_template": "{% for m in messages %}{{ m.content }}{% endfor %}",
+            }))
+            self._write_minimal_hf_tokenizer(ck, [
+                ("<|endoftext|>", 154_820),
+                ("<|user|>", 154_827),
+                ("<|observation|>", 154_829),
+                ("<|begin_of_image|>", 154_830),
+                ("<|end_of_image|>", 154_831),
+                ("<|image|>", 154_854),
+            ])
         elif alias == "inkling2":
             (ck / "config.json").write_text(json.dumps({
                 "model_type": "inkling2_loop",
@@ -514,6 +633,7 @@ class UnifiedSourceBuildTest(Case):
         for alias in ("deepseek", "glm5"):
             ck = self._make_synthetic_checkpoint(self.t, alias)
             for extra in (
+                ["--conversation-cache-mib", "0"],
                 ["--conversation-cache-mib", "0", "--state-dir", str(sd)],
                 ["--conversation-cache-mib", "0", "--host-reserve-mib", "6144", "--state-dir", str(sd)],
             ):
@@ -523,6 +643,9 @@ class UnifiedSourceBuildTest(Case):
                         cwd=ROOT, capture_output=True, text=True, timeout=60, env=run_env,
                     )
                     self.assertNotEqual(proc.returncode, 2, f"{alias} {extra}: {proc.stderr[-500:]}")
+                    self.assertNotIn("Session replay needs a conversation cache.", proc.stderr,
+                                     f"{alias} {extra}: {proc.stderr[-500:]}")
+                    self.assertNotIn("tokenizer", proc.stderr.lower(), f"{alias} {extra}: {proc.stderr[-500:]}")
         # H2 live parity: qwen4 (1M native) accepts --ctx 524288 --state-dir, flash-next (262K native) rejects it.
         q4_ck = self._make_synthetic_checkpoint(self.t, "qwen4")
         fn_ck = self._make_synthetic_checkpoint(self.t, "flash-next")

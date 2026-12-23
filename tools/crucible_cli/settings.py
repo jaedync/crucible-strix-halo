@@ -454,9 +454,15 @@ STATE_DIR_YARN_REFUSAL = (f"Crucible cannot use --state-dir with a context above
                           f"(--layout default or --ctx {measured.PLAIN_CTX}).")
 
 
+def yarn_state_reason(s):
+    """Reason why a YaRN context keeps conversation states in memory, formatted from the model's native_ctx."""
+    native_ctx = s.entry.native_ctx if getattr(s, "entry", None) is not None else measured.PLAIN_CTX
+    return f"contexts above {native_ctx:,} tokens keep states in memory"
+
+
 def _no_folder(s):
     """The words "no state folder", with the reason when a YaRN context turned off a saved or default folder."""
-    return "no state folder" + (f": {YARN_STATE_REASON}" if getattr(s, "state_off_yarn", False) else "")
+    return "no state folder" + (f": {yarn_state_reason(s)}" if getattr(s, "state_off_yarn", False) else "")
 
 
 def memory_only_line(s):

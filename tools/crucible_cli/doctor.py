@@ -1529,7 +1529,7 @@ def run_checks(host, s, measure=False, offer_private_runtime=True, nvme_read_che
     else:
         why = "--no-state-dir" if getattr(s, "no_state_dir", False) else "no state folder"
         if getattr(s, "state_off_yarn", False):
-            why = settings_mod.YARN_STATE_REASON
+            why = settings_mod.yarn_state_reason(s)
         elif getattr(s, "state_off_ssd", False):
             why = "no local SSD detected for the default folder"
         add("state-dir", "State folder", "skip", f"the conversation cache stays in memory ({why})")
@@ -1697,9 +1697,11 @@ def start_failures(host, s):
     if s.entry is None:
         fails.append(CheckResult("model", "Model", "fail", "no model is selected", NO_MODEL_FIX, ("start",)))
         return fails
-    if not any(r.id == "engine" and r.status == "pass" for r in checks):
-        fails.append(CheckResult("engine", "Engine is built", "fail", missing_engine(s) + " is missing",
-                                 plugin_fix(s), ("start",)))
+    engine_checks = [r for r in checks if r.id == "engine"]
+    if not any(r.status == "pass" for r in engine_checks):
+        failed = next((r for r in engine_checks if r.status == "fail"), None)
+        fails.append(failed or CheckResult("engine", "Engine is built", "fail", missing_engine(s) + " is missing",
+                                           plugin_fix(s), ("start",)))
     state, detail = s.model_state()
     if state != "ok":
         what = "is missing" if state == "missing" else "is incomplete (" + detail + ")"
