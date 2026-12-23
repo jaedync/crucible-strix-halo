@@ -55,7 +55,9 @@ Set `stream` to `false` for one JSON response.
 Use `GET /v1/models` to find the model IDs that this server accepts.
 By default, the first ID is the detected model name. If detection fails, the server uses `crucible`.
 Examples include `qwen4-35b-a3b`, `qwen4-27b`, `qwen3.8-flash-next`, `glm-5.3-flash`, `inkling2-mini`, `deepseek-v4.1-flash` and `hy4-flash`.
-Use `--model-id NAME` to set the base ID. Otherwise, the server also accepts `crucible` for compatibility.
+Use `--model-id NAME` to set the base ID. Otherwise, the server also accepts `crucible` for compatibility,
+and the short alias of the loaded family: `nemochonk`, `qwen4`, `flash-next`, `glm5`, `deepseek` or `inkling2`.
+The alias takes the same mode suffixes as the base ID. The alias of another family gets HTTP `404`.
 
 Add suffixes to the base ID in this order: `<id>[-prime][-loop][-ablit]`.
 Chat Completions, text completions, Responses and Messages use the same IDs.
@@ -180,7 +182,7 @@ export CRUCIBLE_ALLOWED_HOSTS='127.0.0.1,localhost,[::1],myserver'
 
 - `--host ADDRESS` sets the bind address. The default is `127.0.0.1`, so nothing changes without the flag.
 - `ADDRESS` is an IPv4 or IPv6 literal, for example `0.0.0.0`, `::`, or `::1`. A host name or a scope id (`%eth0`) stops the start (exit 2).
-- The start line `Crucible is ready at ...` shows the real address.
+- The start line `Crucible is ready at ...` shows the real address. The `Models:` line after it lists the IDs of `/v1/models`.
 - Private addresses need no key: loopback (`127.0.0.0/8`, `::1`), RFC1918, link-local (`169.254/16`, `fe80::/10`) and ULA (`fc00::/7`).
 - Public addresses need `--api-key-file`. Wildcards (`0.0.0.0`, `::`), mapped IPv6 and reserved addresses also need it.
   Without the flag, these binds exit with code 2 before the model loads.

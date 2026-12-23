@@ -6,11 +6,21 @@ Crucible supports opt-in runtime abliteration for three model families with revi
 - **Qwen3.8-Flash-Next** (EXL3 3.05 bpw and EXL3 4.05 bpw packs)
 - **Qwen4-35B-A3B** (FP8, EXL3 4.08 bpw hq, and EXL3 5.05 bpw packs)
 
-Abliterated mode is off by default. Crucible hosts no sidecar file and never downloads a sidecar automatically. Read [Responsibility](#responsibility) before you turn it on.
+Abliterated mode is off by default. Crucible hosts no sidecar file. `./crucible setup` downloads a sidecar only after you turn the mode on, and `crucible serve` never downloads one. Read [Responsibility](#responsibility) before you turn it on.
 
 ## Quick start and recommended sidecars
 
-Pass `--ablate <file>` to `crucible serve` to enable abliterated mode without environment variables:
+`./crucible setup` downloads the pinned sidecar, checks its SHA-256, and passes it to the server and the service:
+
+```sh
+./crucible setup --model nemochonk --abliterated yes
+```
+
+This works for `nemochonk`, `qwen4` (EXL3 4.08 bpw hq), `qwen4-5.05`, `flash-next` and `flash-next-96g`.
+Setup keeps the files in `~/.local/share/crucible/ablation`. For the Qwen models it uses a Python environment in `.venv`.
+To turn the mode off, use `--abliterated no`.
+
+For another checkpoint or your own sidecar, pass `--ablate <file>` to `crucible serve`:
 
 ```sh
 build/crucible serve <checkpoint> --ablate <sidecar.safetensors>

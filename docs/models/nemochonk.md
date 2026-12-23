@@ -37,8 +37,8 @@ Every `crucible serve nemochonk` process advertises both stock and `-prime` auto
 
 | Mode | Client `model` ID | Notes |
 | --- | --- | --- |
-| Stock (fastest) | `nemochonk-nano-95b-a7b-preview` (alias `crucible`) | Native `k=10` routing (`97.5 / 93.4 tok/s` `C=1` on `v0.53.0`) |
-| Prime (built in) | `nemochonk-nano-95b-a7b-preview-prime` (alias `crucible-prime`) | Widens `[THINK]` to `k=14`; native `k=10` prefill and answers ([Prime guide](../PRIME.md)) |
+| Stock (fastest) | `nemochonk-nano-95b-a7b-preview` (aliases `nemochonk`, `crucible`) | Native `k=10` routing (`97.5 / 93.4 tok/s` `C=1` on `v0.53.0`) |
+| Prime (built in) | `nemochonk-nano-95b-a7b-preview-prime` (aliases `nemochonk-prime`, `crucible-prime`) | Widens `[THINK]` to `k=14`; native `k=10` prefill and answers ([Prime guide](../PRIME.md)) |
 
 Test the running server:
 
@@ -49,6 +49,14 @@ curl -s http://127.0.0.1:8790/v1/chat/completions \
 ```
 
 ## 4. Optional sidecars
+
+Setup downloads each sidecar, checks its SHA-256, and saves the choice for the server and the service:
+
+```sh
+./crucible setup --yes --model nemochonk --abliterated yes --nemo-trunk full-k54
+```
+
+To turn one off again, use `--abliterated no` or `--nemo-trunk stock`. The next two sections give the manual steps.
 
 ### Abliterated mode (`--ablate`, `1.03 MB`, opt in)
 
@@ -65,12 +73,14 @@ hf download OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored abliteration_edit.s
 
 ### Higher-quality EXL3 `full-k54` trunk sidecar (`1.88 GB`, opt in)
 
-Download the optional K5/K4 EXL3 trunk sidecar and set `CRUCIBLE_NEMO_TRUNK` to its folder.
+Download the optional K5/K4 EXL3 trunk sidecar and pass its folder with `--trunk`.
 It requires default mode (`CRUCIBLE_EXACT=0`) and trades about `8.5%` single-stream (`C=1`) decode speed for higher trunk precision:
 
 ```sh
-hf download jaedynch/NemoChonk-Nano-95B-A7B-EXL3-full-k54 --local-dir ~/models/exl3/NemoChonk-Nano-95B-A7B-EXL3-full-k54
-CRUCIBLE_NEMO_TRUNK=~/models/exl3/NemoChonk-Nano-95B-A7B-EXL3-full-k54 ./crucible serve nemochonk
+hf download jaedynch/NemoChonk-Nano-95B-A7B-EXL3-full-k54 \
+  --revision 5ee92c6adbe501a6d158f3af1b174dc5d4ad2442 --local-dir ~/models/exl3/NemoChonk-Nano-95B-A7B-EXL3-full-k54
+
+./crucible serve nemochonk --trunk ~/models/exl3/NemoChonk-Nano-95B-A7B-EXL3-full-k54
 ```
 
 ## Technical details

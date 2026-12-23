@@ -38,7 +38,7 @@ Add `--dflash <drafter_dir>` to enable DFlash2 parallel block-diffusion drafting
 
 ## 3. Client model ID and test request
 
-The server advertises `inkling2-mini` (with compatibility alias `crucible`).
+The server advertises `inkling2-mini` (with the aliases `inkling2` and `crucible`).
 
 Test the running server:
 
