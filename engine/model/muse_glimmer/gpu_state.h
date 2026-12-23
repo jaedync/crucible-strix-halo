@@ -27,6 +27,20 @@ inline constexpr int kDFlashTopKChunks = 64;  // 202048 / 64 = 3157 -> 13 floats
 inline constexpr int kSampleMaxRows = 256;  // supports C=8 x 32 tree rows!
 inline constexpr int kSplitKvMaxSplits = 16;
 
+struct SlotMeta8 {
+  int pos[kMaxSlotBatch] = {};
+  int swa_cap[kMaxSlotBatch] = {};
+  int max_ctx[kMaxSlotBatch] = {};
+};
+
+struct MuseDFlashBatchMeta8 {
+  int pos[kMaxSlotBatch] = {};
+  int ctx_rows[kMaxSlotBatch] = {};
+  int anchor[kMaxSlotBatch] = {};
+  float temperature[kMaxSlotBatch] = {};
+  uint64_t seed[kMaxSlotBatch] = {};
+};
+
 // Per-request device KV cache:
 //   - 39 SWA-2048 ring layers (fixed size: TotalSlidingLayers * swa_cap * 2 * KvDim * elem_bytes)
 //   - 13 Global full-attention layers (TotalFullLayers * max_ctx * 2 * KvDim * elem_bytes)
@@ -382,9 +396,13 @@ struct MuseDeviceWorkspace {
   int vocab_stride = 0;
   size_t exl3_xh_cap_halves = 0;
   size_t exl3_partial_cap_floats = 0;
+  size_t exl3_done_cap = 0;
 
   DeviceArena arena;
+  DeviceArena exl3_fp16_arena;    // lazy expanded FP16 tile buffer for large prefill (R >= 192)
   int* tokens = nullptr;          // [max_tokens]
+  int* pos_dev = nullptr;         // [1] device pos0 word for single-slot HIP graph replay
+  SlotMeta8* meta_dev = nullptr;  // [1] device SlotMeta8 for multi-slot HIP graph replay
   float* residual = nullptr;      // [max_tokens, D]
   float* h = nullptr;             // [max_tokens, D]
   float* q = nullptr;             // [max_tokens, Q]
@@ -396,8 +414,9 @@ struct MuseDeviceWorkspace {
   float* mlp_g = nullptr;         // [max_tokens, I]
   float* mlp_u = nullptr;         // [max_tokens, I]
   float* logits = nullptr;        // [max_logit_rows, vocab_stride]
-  __half* exl3_xh = nullptr;      // pre-transformed FP16 WHT-128 scratch for WMMA prefill & large linears
-  float* exl3_partial = nullptr;  // split-K partial sums (4 splits * max_proj_out)
+  __half* exl3_xh = nullptr;      // pre-transformed FP16 WHT-128 / panel scratch
+  float* exl3_partial = nullptr;  // split-K partial sums (FrontDecode + FrontWmmaSplitK)
+  unsigned* exl3_done = nullptr;  // zero-initialized per-128-col atomic completion counters
   // Split-KV scratch for long-context B=1 global attention: [q_heads, kSplitKvMaxSplits, HD + 2].
   float* split_kv_out = nullptr;
   float* split_kv_m = nullptr;
@@ -413,24 +432,43 @@ struct MuseDeviceWorkspace {
   uint64_t* sample_positions = nullptr;
   float* sample_temps = nullptr;
 
+  uint16_t* EnsureExl3Fp16Tile(size_t halves, hipStream_t stream = nullptr) {
+    const size_t need = Align256(CheckedMulBytes(halves, sizeof(uint16_t)));
+    if (exl3_fp16_arena.capacity < need) {
+      if (exl3_fp16_arena.base != nullptr) {
+        if (stream) HIP_OK(hipStreamSynchronize(stream));
+        exl3_fp16_arena.Release();
+      }
+      exl3_fp16_arena = DeviceArena(need);
+    }
+    return reinterpret_cast<uint16_t*>(exl3_fp16_arena.base);
+  }
+
   MuseDeviceWorkspace(const MuseGlimmerGeometry& g, int max_toks, int max_log_rows, int head_stride)
       : geom(g), max_tokens(max_toks), max_logit_rows(max_log_rows), vocab_stride(head_stride) {
     if (!g.IsValid() || max_toks < 1 || max_log_rows < 1 || head_stride < g.vocab) {
       throw std::invalid_argument("muse_glimmer: invalid workspace parameters");
     }
     const size_t R = size_t(max_toks);
+    const size_t R_panel = ((R + 127u) / 128u) * 128u;
     const size_t D = size_t(g.hidden), I = size_t(g.intermediate), Q = size_t(g.QDim()), KV = size_t(g.KvDim());
-    // Pre-transformed WHT scratch: max(4 * R * D, R * I) so QKVGate (4 jobs) or mlp_down (I) fits in 1 pass.
-    // Note: for 52-layer 30B with prefill chunk R=512: 4 * 512 * 6656 = 13.6M halves (27 MB); 512 * 19968 = 10.2M halves (20 MB).
-    // Even for R=1024: 54 MB.
-    exl3_xh_cap_halves = std::max(CheckedMul3(4, R, D), CheckedMulBytes(R, I));
-    // Split-K partials: up to 8 splits x max(Q+KV+KV+Q, 2*I, head_stride) floats.
+    // Pre-transformed WHT / panel scratch: supports 4-job QKVGate or mlp_down for full PanelRows(R).
+    exl3_xh_cap_halves = std::max(CheckedMul3(4, R_panel, D), CheckedMulBytes(R_panel, I));
+    // Split-K partials: supports FrontDecode (R=1..8) and FrontWmmaSplitK (R=9..32) across all shapes.
     const size_t max_o = std::max({2 * Q + 2 * KV, 2 * I, size_t(head_stride)});
-    exl3_partial_cap_floats = CheckedMulBytes(8, max_o);
+    exl3_partial_cap_floats = std::max({
+        CheckedMulBytes(8, max_o),
+        CheckedMul3(32, 2, 2 * I),
+        CheckedMul3(32, 6, D),
+        CheckedMul3(32, 4, 2 * Q + 2 * KV),
+    });
+    exl3_done_cap = (max_o + 127u) / 128u;
 
     size_t total = 0;
     auto add = [&](size_t bytes) { total = CheckedAddBytes(total, Align256(bytes)); };
     add(R * sizeof(int));
+    add(sizeof(int));
+    add(sizeof(SlotMeta8));
     add(CheckedMul3(R, D, sizeof(float)));       // residual
     add(CheckedMul3(R, D, sizeof(float)));       // h
     add(CheckedMul3(R, Q, sizeof(float)));       // q
@@ -444,6 +482,7 @@ struct MuseDeviceWorkspace {
     add(CheckedMul3(size_t(max_log_rows), size_t(head_stride), sizeof(float)));  // logits
     add(CheckedMulBytes(exl3_xh_cap_halves, sizeof(__half)));
     add(CheckedMulBytes(exl3_partial_cap_floats, sizeof(float)));
+    add(CheckedMulBytes(exl3_done_cap, sizeof(unsigned)));
     add(CheckedMul3(size_t(g.q_heads), size_t(kSplitKvMaxSplits), size_t(g.head_dim) * sizeof(float)));
     add(CheckedMul3(size_t(g.q_heads), size_t(kSplitKvMaxSplits), sizeof(float)));
     add(CheckedMul3(size_t(g.q_heads), size_t(kSplitKvMaxSplits), sizeof(float)));
@@ -459,6 +498,8 @@ struct MuseDeviceWorkspace {
     arena = DeviceArena(total);
     auto alloc_f = [&](size_t count) { return reinterpret_cast<float*>(arena.AllocBytes(count * sizeof(float))); };
     tokens = reinterpret_cast<int*>(arena.AllocBytes(R * sizeof(int)));
+    pos_dev = reinterpret_cast<int*>(arena.AllocBytes(sizeof(int)));
+    meta_dev = reinterpret_cast<SlotMeta8*>(arena.AllocBytes(sizeof(SlotMeta8)));
     residual = alloc_f(R * D);
     h = alloc_f(R * D);
     q = alloc_f(R * Q);
@@ -472,6 +513,8 @@ struct MuseDeviceWorkspace {
     logits = alloc_f(size_t(max_log_rows) * size_t(head_stride));
     exl3_xh = reinterpret_cast<__half*>(arena.AllocBytes(exl3_xh_cap_halves * sizeof(__half)));
     exl3_partial = alloc_f(exl3_partial_cap_floats);
+    exl3_done = reinterpret_cast<unsigned*>(arena.AllocBytes(exl3_done_cap * sizeof(unsigned)));
+    HIP_OK(hipMemset(exl3_done, 0, exl3_done_cap * sizeof(unsigned)));
     split_kv_out = alloc_f(size_t(g.q_heads) * size_t(kSplitKvMaxSplits) * size_t(g.head_dim));
     split_kv_m = alloc_f(size_t(g.q_heads) * size_t(kSplitKvMaxSplits));
     split_kv_l = alloc_f(size_t(g.q_heads) * size_t(kSplitKvMaxSplits));
@@ -506,6 +549,11 @@ struct MuseDFlashDeviceWorkspace {
   int *path = nullptr, *out_tokens = nullptr;
   __half* exl3_xh = nullptr;
   size_t exl3_xh_cap_halves = 0;
+  float* exl3_partial = nullptr;
+  size_t exl3_partial_cap_floats = 0;
+  unsigned* exl3_done = nullptr;
+  size_t exl3_done_cap = 0;
+  MuseDFlashBatchMeta8* meta_dev = nullptr;
   std::array<int, kDFlashMaxBlock * kMaxSlotBatch> host_tokens{};
 
   MuseDFlashDeviceWorkspace(const MuseGlimmerDFlashGeometry& g, int commit_rows = 128, int batch = 1)
@@ -522,6 +570,13 @@ struct MuseDFlashDeviceWorkspace {
     const size_t F = size_t(g.FeatureWidth());
     const size_t batch_commit = size_t(kDFlashMaxBlock * kMaxSlotBatch);
     exl3_xh_cap_halves = std::max({CheckedMulBytes(C, F), CheckedMul3(3, Bk, D), CheckedMulBytes(Bk, I)});
+    const size_t df_max_o = std::max({size_t(g.QDim() + 2 * g.KvDim()), 2 * I, D});
+    exl3_partial_cap_floats = std::max({
+        CheckedMul3(32, 10, D),
+        CheckedMul3(32, 2, 2 * I),
+        CheckedMul3(32, 4, size_t(g.QDim() + 2 * g.KvDim())),
+    });
+    exl3_done_cap = (df_max_o + 127u) / 128u;
 
     const std::vector<size_t> f32 = {
         batch_commit * F, C * D, C * D, C * size_t(g.KvDim()), C * size_t(g.KvDim()),
@@ -533,12 +588,18 @@ struct MuseDFlashDeviceWorkspace {
     const std::vector<size_t> i32 = {Bk, P * size_t(kDFlashTopKChunks) * K, P * K, P, P};
 
     size_t total = Align256(CheckedMulBytes(exl3_xh_cap_halves, sizeof(__half)));
+    total = CheckedAddBytes(total, Align256(CheckedMulBytes(exl3_partial_cap_floats, sizeof(float))));
+    total = CheckedAddBytes(total, Align256(CheckedMulBytes(exl3_done_cap, sizeof(unsigned))));
+    total = CheckedAddBytes(total, Align256(sizeof(MuseDFlashBatchMeta8)));
     for (size_t n : f32) total = CheckedAddBytes(total, Align256(n * sizeof(float) + 16));
     for (size_t n : i32) total = CheckedAddBytes(total, Align256(n * sizeof(int) + 16));
     arena = DeviceArena(total);
     HIP_OK(hipMemset(arena.base, 0, arena.capacity));
 
     exl3_xh = reinterpret_cast<__half*>(arena.AllocBytes(exl3_xh_cap_halves * sizeof(__half)));
+    exl3_partial = reinterpret_cast<float*>(arena.AllocBytes(exl3_partial_cap_floats * sizeof(float)));
+    exl3_done = reinterpret_cast<unsigned*>(arena.AllocBytes(exl3_done_cap * sizeof(unsigned)));
+    meta_dev = reinterpret_cast<MuseDFlashBatchMeta8*>(arena.AllocBytes(sizeof(MuseDFlashBatchMeta8)));
     size_t fi = 0;
     auto Fp = [&]() { return reinterpret_cast<float*>(arena.AllocBytes(f32[fi++] * sizeof(float) + 16)); };
     size_t ii = 0;

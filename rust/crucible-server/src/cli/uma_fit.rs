@@ -1812,6 +1812,7 @@ fn recommend_muse_glimmer_defaults_inner(
     weights_bytes: u64,
     budget_bytes: u64,
     reserve_mib: i64,
+    prefill_rows: i64,
 ) -> UmaDefaults {
     let candidates: &[(i64, i64, i64)] = match host.class {
         MemoryClass::Full128G | MemoryClass::Unknown => &[
@@ -1834,7 +1835,7 @@ fn recommend_muse_glimmer_defaults_inner(
     let reserve_bytes = (reserve_mib.max(0) as u64).saturating_mul(1u64 << 20);
     for &(streams, ctx, cache_mib) in candidates {
         if weights_bytes == 0
-            || super::memory_fit::muse_glimmer_layout_fits_uma(
+            || super::memory_fit::muse_glimmer_layout_fits_uma_with_prefill(
                 budget_bytes,
                 weights_bytes,
                 reserve_bytes,
@@ -1844,6 +1845,7 @@ fn recommend_muse_glimmer_defaults_inner(
                 0,
                 0,
                 cache_mib,
+                prefill_rows,
                 dflash,
             )
             .is_ok()
@@ -1870,12 +1872,13 @@ fn recommend_muse_glimmer_defaults_inner(
     }
 }
 
-/// Recommend UMA defaults for a Muse-Glimmer checkpoint given host memory, parsed config, and weight size.
-pub fn recommend_muse_glimmer_defaults(
+/// Recommend UMA defaults for a Muse-Glimmer checkpoint given host memory, parsed config, weight size, and prefill grid.
+pub fn recommend_muse_glimmer_defaults_with_prefill(
     host: &HostMemory,
     cfg: &formats::MuseGlimmerConfig,
     weights_bytes: u64,
     dflash: bool,
+    prefill_rows: i64,
     reserve_override_mib: Option<i64>,
 ) -> UmaDefaults {
     let Some(budget_bytes) = effective_budget_bytes(host) else {
@@ -1887,7 +1890,18 @@ pub fn recommend_muse_glimmer_defaults(
         return defaults;
     };
     let reserve_mib = reserve_override_mib.unwrap_or_else(|| reserve_mib_for_class(host.class));
-    recommend_muse_glimmer_defaults_inner(dflash, host, cfg, weights_bytes, budget_bytes, reserve_mib)
+    recommend_muse_glimmer_defaults_inner(dflash, host, cfg, weights_bytes, budget_bytes, reserve_mib, prefill_rows)
+}
+
+/// Recommend UMA defaults for a Muse-Glimmer checkpoint using the default fast prefill grid.
+pub fn recommend_muse_glimmer_defaults(
+    host: &HostMemory,
+    cfg: &formats::MuseGlimmerConfig,
+    weights_bytes: u64,
+    dflash: bool,
+    reserve_override_mib: Option<i64>,
+) -> UmaDefaults {
+    recommend_muse_glimmer_defaults_with_prefill(host, cfg, weights_bytes, dflash, 0, reserve_override_mib)
 }
 
 /// The GLM layout already includes the reserve. Do not borrow another 4 GiB from it.

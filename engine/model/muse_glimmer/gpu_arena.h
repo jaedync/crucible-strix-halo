@@ -127,7 +127,8 @@ inline size_t Exl3MatrixBytes(int in_dim, int out_dim, int k) {
 struct MuseLinearRef {
   int in_dim = 0;
   int out_dim = 0;
-  int k = 0;  // 0 => dense; nonzero => EXL3 mul1 width code
+  int k = 0;        // 0 => dense; nonzero => EXL3 mul1 width code
+  int front_s = 0;  // 0 => Crucible [B][A][T] order; >= 1 => FrontTile order with split count front_s
   const uint32_t* tiles = nullptr;
   const __half* suh = nullptr;
   const __half* svh = nullptr;
@@ -167,18 +168,23 @@ struct MuseDeviceWeights {
 };
 
 inline MuseLinearRef UploadExl3Linear(DeviceArena& arena, const uint8_t* raw_trellis, const uint16_t* suh_f16,
-                                      const uint16_t* svh_f16, int in_dim, int out_dim, int k) {
+                                      const uint16_t* svh_f16, int in_dim, int out_dim, int k, int front_s = 0) {
   if (!raw_trellis || !suh_f16 || !svh_f16 || !IsSupportedGpuExl3K(k)) {
     throw std::invalid_argument("muse_glimmer: invalid EXL3 linear upload parameters");
   }
   const size_t n_tiles = CheckedMulBytes(size_t(in_dim / 16), size_t(out_dim / 16));
   const size_t t_dwords = size_t(crucible::TileDwords(k));
   std::vector<uint32_t> repacked(CheckedMulBytes(n_tiles, t_dwords));
-  crucible::exl3_host::RepackTrellisToCrucible(raw_trellis, in_dim, out_dim, k, repacked.data());
+  if (front_s > 0) {
+    crucible::exl3_host::RepackTrellisToFront(raw_trellis, in_dim, out_dim, k, front_s, repacked.data());
+  } else {
+    crucible::exl3_host::RepackTrellisToCrucible(raw_trellis, in_dim, out_dim, k, repacked.data());
+  }
   MuseLinearRef ref{};
   ref.in_dim = in_dim;
   ref.out_dim = out_dim;
   ref.k = k;
+  ref.front_s = front_s;
   ref.tiles = arena.UploadVector(repacked);
   ref.suh = reinterpret_cast<const __half*>(arena.UploadRaw(suh_f16, size_t(in_dim) * sizeof(uint16_t)));
   ref.svh = reinterpret_cast<const __half*>(arena.UploadRaw(svh_f16, size_t(out_dim) * sizeof(uint16_t)));
@@ -200,7 +206,8 @@ inline std::vector<uint16_t> ReadFloatTensorAsBf16(st::Checkpoint& ck, const std
 }
 
 inline MuseLinearRef UploadCheckpointLinear(st::Checkpoint& ck, DeviceArena& arena, const std::string& prefix,
-                                            int in_dim, int out_dim, bool exl3, bool allow_padded_out = false) {
+                                            int in_dim, int out_dim, bool exl3, bool allow_padded_out = false,
+                                            int group_out_dim = 0) {
   if (exl3) {
     const Exl3LinearMeta m = detail::ValidateExl3Linear(ck, prefix, in_dim, out_dim, allow_padded_out);
     if (!IsSupportedGpuExl3K(m.k)) {
@@ -213,7 +220,8 @@ inline MuseLinearRef UploadCheckpointLinear(st::Checkpoint& ck, DeviceArena& are
     ck.ReadBytes(prefix + ".trellis", raw.data(), raw.size());
     ck.ReadBytes(prefix + ".suh", suh.data(), suh.size() * sizeof(uint16_t));
     ck.ReadBytes(prefix + ".svh", svh.data(), svh.size() * sizeof(uint16_t));
-    return UploadExl3Linear(arena, raw.data(), suh.data(), svh.data(), m.in_dim, m.out_dim, m.k);
+    const int front_s = SelectMuseFrontSplits(m.in_dim, group_out_dim > 0 ? group_out_dim : m.out_dim, m.k);
+    return UploadExl3Linear(arena, raw.data(), suh.data(), svh.data(), m.in_dim, m.out_dim, m.k, front_s);
   }
   MuseLinearRef ref{};
   ref.in_dim = in_dim;
@@ -301,14 +309,16 @@ inline MuseDeviceWeights UploadMuseCheckpoint(st::Checkpoint& ck, const MuseGlim
       dl.post_attn_norm = arena.UploadVector(detail::ReadFloatTensorF32(ck, lp + "post_attention_layernorm.weight"));
       dl.pre_ffn_norm = arena.UploadVector(detail::ReadFloatTensorF32(ck, lp + "pre_feedforward_layernorm.weight"));
       dl.post_ffn_norm = arena.UploadVector(detail::ReadFloatTensorF32(ck, lp + "post_feedforward_layernorm.weight"));
-      dl.q_proj = UploadCheckpointLinear(ck, arena, lp + "self_attn.q_proj", g.hidden, q_dim, exl3);
-      dl.k_proj = UploadCheckpointLinear(ck, arena, lp + "self_attn.k_proj", g.hidden, kv_dim, exl3);
-      dl.v_proj = UploadCheckpointLinear(ck, arena, lp + "self_attn.v_proj", g.hidden, kv_dim, exl3);
-      dl.gate_proj = UploadCheckpointLinear(ck, arena, lp + "self_attn.gate_proj", g.hidden, q_dim, exl3);
-      dl.o_proj = UploadCheckpointLinear(ck, arena, lp + "self_attn.o_proj", q_dim, g.hidden, exl3);
-      dl.mlp_gate = UploadCheckpointLinear(ck, arena, lp + "mlp.gate_proj", g.hidden, g.intermediate, exl3);
-      dl.mlp_up = UploadCheckpointLinear(ck, arena, lp + "mlp.up_proj", g.hidden, g.intermediate, exl3);
-      dl.mlp_down = UploadCheckpointLinear(ck, arena, lp + "mlp.down_proj", g.intermediate, g.hidden, exl3);
+      const int qkvg_out = 2 * q_dim + 2 * kv_dim;
+      const int mlp_gu_out = 2 * g.intermediate;
+      dl.q_proj = UploadCheckpointLinear(ck, arena, lp + "self_attn.q_proj", g.hidden, q_dim, exl3, false, qkvg_out);
+      dl.k_proj = UploadCheckpointLinear(ck, arena, lp + "self_attn.k_proj", g.hidden, kv_dim, exl3, false, qkvg_out);
+      dl.v_proj = UploadCheckpointLinear(ck, arena, lp + "self_attn.v_proj", g.hidden, kv_dim, exl3, false, qkvg_out);
+      dl.gate_proj = UploadCheckpointLinear(ck, arena, lp + "self_attn.gate_proj", g.hidden, q_dim, exl3, false, qkvg_out);
+      dl.o_proj = UploadCheckpointLinear(ck, arena, lp + "self_attn.o_proj", q_dim, g.hidden, exl3, false, g.hidden);
+      dl.mlp_gate = UploadCheckpointLinear(ck, arena, lp + "mlp.gate_proj", g.hidden, g.intermediate, exl3, false, mlp_gu_out);
+      dl.mlp_up = UploadCheckpointLinear(ck, arena, lp + "mlp.up_proj", g.hidden, g.intermediate, exl3, false, mlp_gu_out);
+      dl.mlp_down = UploadCheckpointLinear(ck, arena, lp + "mlp.down_proj", g.intermediate, g.hidden, exl3, false, g.hidden);
     }
   }
   return dw;
@@ -394,7 +404,7 @@ inline std::unique_ptr<MuseDFlashDeviceWeights> LoadDFlashDeviceWeights(const st
   auto up_bf16 = [&](const std::string& name) -> const uint16_t* {
     return w->arena.UploadVector(dflash_detail::ReadFloatAsBf16(h, f, name));
   };
-  auto up_lin = [&](const std::string& prefix, int in_d, int out_d) -> MuseLinearRef {
+  auto up_lin = [&](const std::string& prefix, int in_d, int out_d, int group_out_d = 0) -> MuseLinearRef {
     if (h.tensors.find(prefix + ".trellis") != h.tensors.end()) {
       const Exl3LinearMeta m = dflash_detail::ValidateExl3(h, f, prefix, in_d, out_d);
       const size_t n_tiles = CheckedMulBytes(size_t(m.in_dim / 16), size_t(m.out_dim / 16));
@@ -409,7 +419,8 @@ inline std::unique_ptr<MuseDFlashDeviceWeights> LoadDFlashDeviceWeights(const st
       f.seekg(std::streamoff(dflash_detail::Require(h, prefix + ".svh").begin));
       f.read(reinterpret_cast<char*>(svh.data()), std::streamsize(svh.size() * sizeof(uint16_t)));
       if (!f) throw std::runtime_error("muse_glimmer dflash: short read on EXL3 " + prefix);
-      return UploadExl3Linear(w->arena, raw.data(), suh.data(), svh.data(), m.in_dim, m.out_dim, m.k);
+      const int front_s = SelectMuseFrontSplits(m.in_dim, group_out_d > 0 ? group_out_d : m.out_dim, m.k);
+      return UploadExl3Linear(w->arena, raw.data(), suh.data(), svh.data(), m.in_dim, m.out_dim, m.k, front_s);
     }
     MuseLinearRef ref{};
     ref.in_dim = in_d;
@@ -424,8 +435,10 @@ inline std::unique_ptr<MuseDFlashDeviceWeights> LoadDFlashDeviceWeights(const st
   w->sel_succ = up_bf16("candidate_selector.successor_codebook");
   w->hidden_norm = up_bf16("hidden_norm.weight");
   w->norm = up_bf16("norm.weight");
-  w->fc = up_lin("fc", g.FeatureWidth(), g.hidden);
+  w->fc = up_lin("fc", g.FeatureWidth(), g.hidden, g.hidden);
   w->layers.resize(size_t(g.layers));
+  const int df_qkv_out = g.QDim() + 2 * g.KvDim();
+  const int df_gu_out = 2 * g.intermediate;
   for (int l = 0; l < g.layers; ++l) {
     const std::string p = "layers." + std::to_string(l) + ".";
     auto& L = w->layers[size_t(l)];
@@ -437,13 +450,13 @@ inline std::unique_ptr<MuseDFlashDeviceWeights> LoadDFlashDeviceWeights(const st
     L.post_attn_norm = up_bf16(p + "post_attention_layernorm.weight");
     L.q_norm = up_bf16(p + "self_attn.q_norm.weight");
     L.k_norm = up_bf16(p + "self_attn.k_norm.weight");
-    L.q_proj = up_lin(p + "self_attn.q_proj", g.hidden, g.QDim());
-    L.k_proj = up_lin(p + "self_attn.k_proj", g.hidden, g.KvDim());
-    L.v_proj = up_lin(p + "self_attn.v_proj", g.hidden, g.KvDim());
-    L.o_proj = up_lin(p + "self_attn.o_proj", g.QDim(), g.hidden);
-    L.gate_proj = up_lin(p + "mlp.gate_proj", g.hidden, g.intermediate);
-    L.up_proj = up_lin(p + "mlp.up_proj", g.hidden, g.intermediate);
-    L.down_proj = up_lin(p + "mlp.down_proj", g.intermediate, g.hidden);
+    L.q_proj = up_lin(p + "self_attn.q_proj", g.hidden, g.QDim(), df_qkv_out);
+    L.k_proj = up_lin(p + "self_attn.k_proj", g.hidden, g.KvDim(), df_qkv_out);
+    L.v_proj = up_lin(p + "self_attn.v_proj", g.hidden, g.KvDim(), df_qkv_out);
+    L.o_proj = up_lin(p + "self_attn.o_proj", g.QDim(), g.hidden, g.hidden);
+    L.gate_proj = up_lin(p + "mlp.gate_proj", g.hidden, g.intermediate, df_gu_out);
+    L.up_proj = up_lin(p + "mlp.up_proj", g.hidden, g.intermediate, df_gu_out);
+    L.down_proj = up_lin(p + "mlp.down_proj", g.intermediate, g.hidden, g.hidden);
   }
   return w;
 }

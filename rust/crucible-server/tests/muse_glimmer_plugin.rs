@@ -135,6 +135,53 @@ fn memory_fit_and_uma_defaults_cover_strix_halo_classes() {
     // 8 x 1M on 64 GB must be refused.
     assert!(memory_fit::muse_glimmer_layout_fits_uma(58 * GIB, weights_18g, reserve_8g, &cfg, 8, 1_048_576, 0, 0, 512, true).is_err());
 
+    // H3 regression: default prefill_rows = 2048 allocates ~948 MiB workspace + FP16 expansion buffer
+    // without DFlash, and ~3,800+ MiB (weights + workspace + draft_taps + draft_ws + stagings) with DFlash.
+    let mib = 1u64 << 20;
+    let stream_32k = memory_fit::muse_glimmer_stream_bytes(&cfg, 32_768);
+    let need_no_df = memory_fit::muse_glimmer_layout_fits_uma(
+        u64::MAX, weights_18g, reserve_8g, &cfg, 1, 32_768, 0, 0, 0, false,
+    )
+    .unwrap();
+    let overhead_no_df = need_no_df - weights_18g - reserve_8g - stream_32k;
+    assert!(
+        overhead_no_df >= 900 * mib && overhead_no_df <= 1050 * mib,
+        "expected ~948 MiB workspace+fp16 overhead at prefill=2048 without DFlash, got {} MiB",
+        overhead_no_df / mib
+    );
+
+    let need_df_c4 = memory_fit::muse_glimmer_layout_fits_uma(
+        u64::MAX, weights_18g, reserve_8g, &cfg, 4, 32_768, 0, 0, 0, true,
+    )
+    .unwrap();
+    let overhead_df_c4 = need_df_c4 - weights_18g - reserve_8g - 4 * stream_32k;
+    assert!(
+        overhead_df_c4 >= 3_600 * mib && overhead_df_c4 <= 4_300 * mib,
+        "expected ~3,800-4,050 MiB DFlash+workspace overhead at C=4 prefill=2048, got {} MiB",
+        overhead_df_c4 / mib
+    );
+    // Exact boundary rejection.
+    assert_eq!(
+        memory_fit::muse_glimmer_layout_fits_uma(need_df_c4 - 1, weights_18g, reserve_8g, &cfg, 4, 32_768, 0, 0, 0, true),
+        Err(need_df_c4)
+    );
+    // Explicit prefill_rows scaling: 2048 > 256 (adds ~590 MiB activations+panels), and 256 > 128 (adds 253.5 MiB FP16 tile).
+    let need_128 = memory_fit::muse_glimmer_layout_fits_uma_with_prefill(
+        u64::MAX, weights_18g, reserve_8g, &cfg, 1, 32_768, 0, 0, 0, 128, false,
+    )
+    .unwrap();
+    let need_256 = memory_fit::muse_glimmer_layout_fits_uma_with_prefill(
+        u64::MAX, weights_18g, reserve_8g, &cfg, 1, 32_768, 0, 0, 0, 256, false,
+    )
+    .unwrap();
+    let need_2048 = memory_fit::muse_glimmer_layout_fits_uma_with_prefill(
+        u64::MAX, weights_18g, reserve_8g, &cfg, 1, 32_768, 0, 0, 0, 2048, false,
+    )
+    .unwrap();
+    assert_eq!(need_2048, need_no_df);
+    assert!(need_256 - need_128 > 250 * mib);
+    assert!(need_2048 - need_256 > 550 * mib);
+
     let host_128 = HostMemory {
         mem_total_kb: Some(125 * KIB_PER_GIB),
         mem_available_kb: Some(118 * KIB_PER_GIB),

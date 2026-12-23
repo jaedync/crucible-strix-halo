@@ -1127,11 +1127,12 @@ fn prepare_for_backend(
             };
             let Some(mut rec) = (if is_muse_glimmer {
                 let cfg = formats::muse_glimmer_config(&ckpt).unwrap_or_else(|_| formats::MuseGlimmerConfig::model_15_30b());
-                Some(uma_fit::recommend_muse_glimmer_defaults(
+                Some(uma_fit::recommend_muse_glimmer_defaults_with_prefill(
                     host,
                     &cfg,
                     fp.weights_bytes,
                     moe.dflash,
+                    moe.prefill.unwrap_or(0),
                     flags.explicit_uma_reserve_mib,
                 ))
             } else {
