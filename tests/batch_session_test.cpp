@@ -2384,6 +2384,47 @@ int main() {
       assert(e2.prefill_batch_calls == 0);
     }
 
+    // Request-mode ablation keeps PrefillBatch active for homogeneous stock prompt bursts while
+    // routing ablated requests to single-slot Prefill, and keeps FP16 prefill residuals for stock passes.
+    {
+      // Pure policy checks across all (abl_loaded, abl_request, pass_ablated, loop_loaded, loop_request) combos.
+      assert(crucible::PrefillFp16ResidualAllowed(false, false, false));
+      assert(crucible::PrefillFp16ResidualAllowed(true, true, false));
+      assert(!crucible::PrefillFp16ResidualAllowed(true, true, true));
+      assert(!crucible::PrefillFp16ResidualAllowed(true, false, false));
+      assert(!crucible::PrefillFp16ResidualAllowed(true, false, true));
+      assert(crucible::PrefillBatchAllowedByAddons(false, false, false, false));
+      assert(crucible::PrefillBatchAllowedByAddons(true, true, false, false));
+      assert(crucible::PrefillBatchAllowedByAddons(true, true, true, true));
+      assert(!crucible::PrefillBatchAllowedByAddons(true, false, false, false));
+      assert(!crucible::PrefillBatchAllowedByAddons(false, false, true, false));
+
+      struct AblateRequestMockEngine : MockEngine {
+        std::map<int, bool> stream_ablate;
+        bool AblateRequests() const { return true; }
+        void SetStreamAblate(int slot, bool on) { stream_ablate[slot] = on; }
+        std::vector<int> PrefillBatch(const std::vector<PrefillSpan>& spans) {
+          for (const auto& sp : spans) assert(!stream_ablate[sp.stream]);
+          return MockEngine::PrefillBatch(spans);
+        }
+      };
+      AblateRequestMockEngine e; e.context = 256; e.prefill_rows = 256; e.launch_rows = 1024;
+      crucible::BatchSession<AblateRequestMockEngine> s(e, 4);
+      auto r1 = Request(1, 3); r1.ids.assign(16, 1);
+      auto r2 = Request(2, 3); r2.ids.assign(16, 2);
+      auto r_abl = Request(3, 3); r_abl.ids.assign(16, 3);
+      r_abl.ablate = 1;
+      r_abl.addons = crucible::AddonSet::Make({.ablate = true});
+      r_abl.tenant = crucible::DeriveAddonTenant(r_abl.base_tenant, r_abl.addons);
+      s.Open(1, r1, true);
+      s.Open(2, r2, true);
+      s.Open(3, r_abl, true);
+      const auto evs = s.PrefillBatch({1, 2, 3});
+      assert(evs.size() == 3);
+      assert(e.prefill_batch_calls == 1);
+      assert(e.prefill_batch_widths == std::vector<int>{32});
+    }
+
     // A twin copy is only visible after admission. Exact resume splits a 65-row
     // fallback at row 56, but the batch protocol still requires both first tokens.
     {

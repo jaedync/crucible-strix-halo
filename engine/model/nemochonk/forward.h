@@ -48,6 +48,7 @@ struct RoutedPlan {
   int rows;
 
   int Slots() const { return offset[rows]; }
+  NEMO_ROUTE_HD int Offset(int i) const { return offset[i]; }
   NEMO_ROUTE_HD int Width(int i) const { return offset[i+1]-offset[i]; }
   NEMO_ROUTE_HD int Select(int i) const { return Width(i)>denom[i] ? Width(i) : denom[i]; }
   NEMO_ROUTE_HD Router Row(Router batch,int i) const {
@@ -896,6 +897,13 @@ class Network final : public Model {
   bool TrunkPanels(int m) const { return !exact_ && m>=768; }
   // Prompt panels change the arithmetic above four Q8 or six low-bit rows.
   bool DecodeProjection(int m) const { return pass_ || verifying_ || FuseDecode(m); }
+  gpu::FusedRoutePlan MakeFusedPlan(int m) const {
+    return gpu::MakeFusedRoutePlan(m,[&](int r){ return RouteAt(r); });
+  }
+  kernels::routed::Scratch RoutedScratch() const {
+    constexpr int slots=sizeof(Workspace::expert_mid)/sizeof(float)/kInner;
+    return {a_->gpu.tiles,a_->gpu.perm,a_->gpu.ordinal,a_->indices+slots};
+  }
   // Keep the existing workspace. FP32 W1 fits half as many routes as the
   // BF16 panels. Split only expert work, never attention or recurrent state.
   void RoutedMixture(const ExpertWeights& w,int m,kernels::routed::Shared shared={}) {
@@ -1177,8 +1185,9 @@ class Network final : public Model {
     if (FuseDecode(m) && i && i<kPattern.size() && kPattern[i]!='M') {
       // Only the DSA index projection still needs the raw wide read.
       float* mx=kPattern[i]=='*' ? a_->gpu.prepared : y;
-      float* mid=kPattern[i]=='E' && !Routed() ? a_->expert_mid : nullptr;
-      gpu::WideDecode(a_->streams,{r.read,r.norm,y},second,write,wide_[i-1],mx,mid,m);
+      float* mid=kPattern[i]=='E' ? a_->expert_mid : nullptr;
+      const int mid_slots=kPattern[i]=='E' && Routed() ? MakeFusedPlan(m).Slots() : 0;
+      gpu::WideDecode(a_->streams,{r.read,r.norm,y},second,write,wide_[i-1],mx,mid,m,mid_slots);
     } else if (!exact_ && i) {
       if (m%128==0 && i<kPattern.size() && kPattern[i]=='M' &&
           (!plan_.layers[i].recurrent.sidecar.q || TrunkPanels(m))) {
@@ -1318,12 +1327,25 @@ class Network final : public Model {
       if (context<=kernels::kDsaTopK) {
         gpu::CacheRows cache{slot_->kv[layer].Row(pos),pass_ ? DevicePass()->attention[layer].rows : nullptr};
         auto attend=[&]<bool Draft>() {
-          // A null route keeps KV packing and attention fused without ranking ten experts.
+          if constexpr (!Draft) {
+            if (routed) {
+              const auto plan=MakeFusedPlan(m);
+              const auto scratch=RoutedScratch();
+              const gpu::DynamicRouting route{plan,{a_->indices,a_->weights,a_->routing,next->bias},
+                                              scratch.slot_row,a_->down};
+              gpu::DecodeAttention<false,gpu::DynamicRouting>(&a_->gpu.attention,cache,a_->q,a_->k,a_->v,
+                  {nullptr,a_->ik,w.k_norm,w.k_bias,128,false},a_->heads,m,context,route,fork_);
+              const gpu::Projection wo=w.out.sidecar ? gpu::Projection{} : gpu::Projection{w.out.q8,a_->update};
+              sidecar_.WithProjection(w.out.sidecar,a_->heads,a_->update,m,[&] {
+                gpu::ProjectRoutedW1<6>(next->table,a_->indices,scratch,plan.Slots(),
+                                        a_->down,a_->expert_mid,wo,a_->heads,m);
+              });
+              return;
+            }
+          }
           const gpu::Routing route{{a_->indices,a_->weights,a_->routing,next->bias},a_->down};
           gpu::DecodeAttention<Draft>(&a_->gpu.attention,cache,a_->q,a_->k,a_->v,
-              {nullptr,a_->ik,w.k_norm,w.k_bias,128,false},a_->heads,m,context,
-              routed ? gpu::Routing{} : route,Draft ? draft_fork_ : fork_);
-          if (routed) return Mx(a_->update,a_->heads,w.out,m);
+              {nullptr,a_->ik,w.k_norm,w.k_bias,128,false},a_->heads,m,context,route,Draft ? draft_fork_ : fork_);
           sidecar_.WithProjection(w.out.sidecar,a_->heads,a_->update,m,[&] {
             gpu::ProjectExperts<Draft ? 4 : 6,false>({next->table,a_->indices,a_->down,a_->expert_mid,&a_->gpu},
                                                      {w.out.q8,a_->update},a_->heads,m);
@@ -1334,8 +1356,12 @@ class Network final : public Model {
         return;
       }
       Norm(a_->ik,a_->ik,w.k_norm,m,128,w.k_bias);
-      if (routed) next=nullptr;  // Only project attention output below. DecodeMixture owns W1.
-      else gpu::RouteAndPrepare(a_->indices,a_->weights,a_->routing,next->bias,a_->down,m);
+      if (routed) {
+        const auto plan=MakeFusedPlan(m);
+        kernels::routed::Route<<<m,kExperts>>>(plan,{a_->indices,a_->weights,a_->routing,next->bias},
+                                               RoutedScratch().slot_row,a_->down);
+        HIP_OK(hipGetLastError());
+      } else gpu::RouteAndPrepare(a_->indices,a_->weights,a_->routing,next->bias,a_->down,m);
     } else
 #endif
     {
@@ -1408,6 +1434,14 @@ class Network final : public Model {
     const auto* input=Prepare(a_->heads,m*4096);
 #ifdef __HIPCC__
     if (next) {
+      if (layer!=kDsa && Routed()) {
+        const auto plan=MakeFusedPlan(m);
+        const gpu::Projection wo=w.out.sidecar ? gpu::Projection{} : gpu::Projection{w.out.q8,a_->update};
+        return sidecar_.WithProjection(w.out.sidecar,input,a_->update,m,[&] {
+          gpu::ProjectRoutedW1<6>(next->table,a_->indices,RoutedScratch(),plan.Slots(),
+                                  a_->down,a_->expert_mid,wo,input,m);
+        });
+      }
       const gpu::ExpertGrid grid{next->table,a_->indices,a_->down,a_->expert_mid,&a_->gpu};
       return sidecar_.WithProjection(w.out.sidecar,input,a_->update,m,[&] {
         if (layer==kDsa) return gpu::ProjectExperts<4,false>(grid,{w.out.q8,a_->update},input,m);

@@ -60,9 +60,7 @@ inline void Network::DecodeGdp(const RecurrentWeights& w,int m,int layer,const E
                       kernels::kGdpOutput,true};
   const kernels::GdpState live_base{reinterpret_cast<float*>(slot_->live.Data()),nullptr};
   const kernels::GdpState saved_base{reinterpret_cast<float*>(slot_->saved.Data()),nullptr};
-  // ProjectInput also produced gate and down for variable-width routes.
-  // Their W1 must wait for the full permutation, not the ten-rank ScanRoute.
-  if (!next || Routed()) {
+  if (!next) {
     if (pass_) RunRecurrent(io,w.params,layer);
     else if (fork_.Branched()) {
       kernels::gdp_detail::scan<512,true,false,true,true><<<kernels::kGdpHeads,512>>>(
@@ -79,19 +77,32 @@ inline void Network::DecodeGdp(const RecurrentWeights& w,int m,int layer,const E
     }
     return Bf(a_->update,a_->heads,w.out,m,kWidth,1536);
   }
-  const gpu::Routing route{{a_->indices,a_->weights,a_->routing,next->bias},a_->down};
   const dim3 blocks(kernels::kGdpHeads+m,pass_ ? pass_->sequences : 1);
-  auto launch=[&]<bool Batch,bool Save,bool Tree=false>() {
-    gpu::ScanRoute<Save,Batch,Tree,true><<<blocks,512>>>(m,w.params,io,live_base,saved_base,
-                                              Batch ? DevicePass()->gdp : nullptr,layer,route,fork_,slot_->gdp_map);
-    HIP_OK(hipGetLastError());
+  auto run_scan=[&](auto route) {
+    using RouteArg=decltype(route);
+    auto launch=[&]<bool Batch,bool Save,bool Tree=false>() {
+      gpu::ScanRoute<Save,Batch,Tree,true,RouteArg><<<blocks,512>>>(m,w.params,io,live_base,saved_base,
+                                                Batch ? DevicePass()->gdp : nullptr,layer,route,fork_,slot_->gdp_map);
+      HIP_OK(hipGetLastError());
+    };
+    if (pass_) {
+      if (pass_->verify) launch.template operator()<true,true>();
+      else launch.template operator()<true,false>();
+    } else if (fork_.Branched()) launch.template operator()<false,true,true>();
+    else if (verifying_) launch.template operator()<false,true>();
+    else launch.template operator()<false,false>();
   };
-  if (pass_) {
-    if (pass_->verify) launch.template operator()<true,true>();
-    else launch.template operator()<true,false>();
-  } else if (fork_.Branched()) launch.template operator()<false,true,true>();
-  else if (verifying_) launch.template operator()<false,true>();
-  else launch.template operator()<false,false>();
+  if (Routed()) {
+    const auto plan=MakeFusedPlan(m);
+    const auto scratch=RoutedScratch();
+    run_scan(gpu::DynamicRouting{plan,{a_->indices,a_->weights,a_->routing,next->bias},scratch.slot_row,a_->down});
+    const gpu::Projection wo=w.out.sidecar ? gpu::Projection{} : gpu::Projection{w.out.q8,a_->update};
+    sidecar_.WithProjection(w.out.sidecar,a_->heads,a_->update,m,[&] {
+      gpu::ProjectRoutedW1<6>(next->table,a_->indices,scratch,plan.Slots(),a_->down,a_->expert_mid,wo,a_->heads,m);
+    });
+    return;
+  }
+  run_scan(gpu::Routing{{a_->indices,a_->weights,a_->routing,next->bias},a_->down});
   sidecar_.WithProjection(w.out.sidecar,a_->heads,a_->update,m,[&] {
     gpu::ProjectExperts<6,false>({next->table,a_->indices,a_->down,a_->expert_mid,&a_->gpu},
                                  {w.out.q8,a_->update},a_->heads,m);
@@ -105,16 +116,15 @@ template<int Bits,bool Draft> inline void Network::DecodeMixture(const ExpertWei
   auto* shared=a_->k;
   auto* packed=Bits==5 && m>6 && !w.shared.w2.sidecar ? reinterpret_cast<uint16_t*>(a_->mid) : nullptr;
   if (!Draft && Routed()) {
-    // Variable-width experts use expert_mid and expert_out, not x or k.
-    // Wait for both streams before the in-place activation.
+    // Routed W1 already ran during the preceding w.out and WideDecode prepared expert_mid.
     static_assert(gpu::kFusedRows<=kernels::routed::kSharedRows);
-    if (m==1 || w.shared.w1.sidecar) {
-      if (!w.shared.w1.sidecar) Mx(shared,a_->x,w.shared.w1,m);
-      sidecar_.WithProjection(w.shared.w1.sidecar,a_->x,shared,m,[&] { RoutedMixture(w,m); });
-      const int count=m*kInner;
-      kernels::linear::InputKernel<true><<<count/256,256>>>(shared,shared,count,true);
-      HIP_OK(hipGetLastError());
-    } else RoutedMixture(w,m,{w.shared.w1.q8,a_->x,shared,packed});
+    const auto plan=MakeFusedPlan(m);
+    const gpu::Projection sh=w.shared.w1.sidecar ? gpu::Projection{} : gpu::Projection{w.shared.w1.q8,shared};
+    sidecar_.WithProjection(w.shared.w1.sidecar,a_->x,shared,m,[&] {
+      gpu::ProjectRoutedW2<Bits>(w.table,a_->indices,RoutedScratch(),plan.Slots(),
+                                 a_->expert_mid,a_->gpu.expert_out,sh,a_->x,packed,m,&a_->gpu);
+    });
+    HIP_OK(kernels::routed::LaunchMixNorm(plan,a_->mixture,a_->gpu.expert_out,a_->weights,w.norm,shared,packed));
   } else {
     sidecar_.WithProjection(w.shared.w1.sidecar,a_->x,shared,m,[&] {
       gpu::ProjectExperts<Bits,true>({w.table,a_->indices,a_->expert_mid,a_->gpu.expert_out,&a_->gpu},

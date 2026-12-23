@@ -23,4 +23,18 @@ inline StateTenant AblatedTenant(const StateTenant& tenant) {
   sha.Update(tenant.data(), tenant.size());
   return sha.Digest();
 }
+// FP16 prefill residuals stay enabled on --ablate-mode request servers for stock passes; only passes
+// that actually execute ablation write-backs fall back to FP32 pf_H_.
+inline constexpr bool PrefillFp16ResidualAllowed(bool abl_loaded, bool abl_request, bool pass_ablated) {
+  if (!abl_loaded) return true;
+  return abl_request && !pass_ablated;
+}
+// Homogeneous stock prompt bursts can use PrefillBatch when request-mode addons are configured;
+// process-wide ablation or loop adapters apply to every prompt and keep single-slot prefill.
+inline constexpr bool PrefillBatchAllowedByAddons(bool abl_loaded, bool abl_request,
+                                                  bool loop_loaded, bool loop_request) {
+  if (abl_loaded && !abl_request) return false;
+  if (loop_loaded && !loop_request) return false;
+  return true;
+}
 }  // namespace crucible

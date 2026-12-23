@@ -6,6 +6,7 @@
 #include "kernels/batch_decode.h"
 #include "kernels/sparse_decode.h"
 #include "kernels/sparse_prompt.h"
+#include "kernels/routed_grouped_decode.h"
 #include "../../layers/numerics.h"
 #include "../../layers/keyed_noise.h"
 

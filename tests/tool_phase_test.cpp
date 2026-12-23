@@ -174,6 +174,25 @@ void TestBoundedPrefill() {
   engine.chunks.clear();
   Complete(session, 4, req);
   assert(native == engine.chunks);
+  // An engine with PhaseMoePrefillRows lifts -prime (k=12) chunks off the 512-row floor while still honoring think_moe_end.
+  struct WidePhaseEngine : RoutedEngine {
+    int PhaseMoePrefillRows(int width) const { return width == 12 ? 4096 : kPhaseMoePrefillRows; }
+  };
+  WidePhaseEngine wide_eng;
+  wide_eng.context = 8192;
+  wide_eng.prefill_rows = 4096;
+  wide_eng.launch_rows = 8192;
+  BatchSession<WidePhaseEngine> wide_sess(wide_eng, 1);
+  auto prime = ParseServeRequest(R"({"ids":[1],"spec":0,"max_tokens":1,"in_thinking":1,"think_end_id":2,
+      "think_moe_top_k":12})", 8192);
+  prime.ids.resize(4096, 1);
+  Complete(wide_sess, 1, prime);
+  assert((wide_eng.chunks == std::vector<int>{-4096}));
+  wide_eng.chunks.clear();
+  prime.in_thinking = false;
+  prime.think_moe_end = 1500;
+  Complete(wide_sess, 2, prime);
+  assert((wide_eng.chunks == std::vector<int>{-1500, -(4096 - 1500)}));
 }
 
 // The batch protocol requires a first token for each selected ID, even when a route splits its prefill.

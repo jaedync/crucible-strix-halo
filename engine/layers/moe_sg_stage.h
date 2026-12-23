@@ -30,9 +30,11 @@ struct MoeSgStageArgs {
   const LinJob* dn;
   const float* logits;  // [R][kExperts + 1] router logits, shared gate last
   const ExpertPtrs* experts;
-  const float* post;    // [R][kStreams] inject gates
-  float* H;             // [R][kStreams][kHidden] residual streams
+  const float* post;    // [R][kStreams] inject gates; nullptr => ablation store_y mode (writes H = abl_y_)
+  float* H;             // [R][kStreams][kHidden] residual streams, or [R][kHidden] abl_y_ when post == nullptr
   unsigned* ctl;        // kSgCtlWords zeroed control words (left zeroed on exit)
+  float* abl_ys = nullptr;   // optional [R][kHidden] pre-gate shared expert output (Qwen4 ablate.2)
+  float* abl_wts = nullptr;  // optional [R][kSlots] shared gate weight at [r * kSlots + kTopK] (Qwen4 ablate.2)
 };
 
 // Persistent per-block routing state (survives the prologue for all claimed units and combines).
@@ -218,12 +220,23 @@ __device__ __forceinline__ void MoeSgStageCombineBlock(const MoeSgStageArgs& a, 
       }
 #pragma unroll
       for (int q = 0; q < kG; ++q) {
-        if (k0 + q >= kSlots) break;
+        const int k = k0 + q;
+        if (k >= kSlots) break;
         float v[4];
         LinOutLane<true>(raw[q], reinterpret_cast<const __half*>(&hs[q]), v);
+        if (k == kTopK && a.abl_ys) {
+          float4 sv{v[0], v[1], v[2], v[3]};
+          *reinterpret_cast<float4*>(a.abl_ys + (size_t)r * kHidden + c0) = sv;
+          if (blk == 0 && lane == 0 && a.abl_wts) a.abl_wts[(size_t)r * kSlots + kTopK] = wk[q];
+        }
 #pragma unroll
         for (int i = 0; i < 4; ++i) y[i] += wk[q] * v[i];
       }
+    }
+    if (!a.post) {
+      float4 out{y[0], y[1], y[2], y[3]};
+      *reinterpret_cast<float4*>(a.H + (size_t)r * kHidden + c0) = out;
+      continue;
     }
     float gs[kStreams], hv[kStreams][4];
 #pragma unroll
