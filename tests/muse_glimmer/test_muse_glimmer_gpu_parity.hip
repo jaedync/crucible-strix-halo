@@ -629,6 +629,202 @@ static void RunSuite(const fs::path& base, bool exl3_target, bool exl3_draft, bo
     orig->geom.final_logit_softcap = 0.0f;
   }
 
+  // 9. Fast-mode HIP Graph replay parity (single-slot AR, multi-slot C=4, and DFlash2 proposal).
+  if (!force_exact) {
+    MuseForwardGraphs fgraphs;
+    MuseDFlashGraphs dgraphs;
+    MuseDeviceState st_eager(g, 64, kv_fmt), st_graph(g, 64, kv_fmt);
+    (void)ForwardTokensGpu(dw, prompt, st_eager, ws, false, stream, ForwardLogitsMode::kLastRowOnly, nullptr, {}, nullptr, false, nullptr);
+    (void)ForwardTokensGpu(dw, prompt, st_graph, ws, false, stream, ForwardLogitsMode::kLastRowOnly, nullptr, {}, nullptr, false, &fgraphs);
+    for (int step = 0; step < 4; ++step) {
+      int tok[1] = {(11 + step * 7) % g.vocab};
+      const auto le = ForwardTokensGpu(dw, tok, st_eager, ws, false, stream, ForwardLogitsMode::kAllRows, nullptr, {}, nullptr, false, nullptr);
+      const auto lg = ForwardTokensGpu(dw, tok, st_graph, ws, false, stream, ForwardLogitsMode::kAllRows, nullptr, {}, nullptr, false, &fgraphs);
+      CHECK(MaxAbsDiff(le, lg) == 0.0f);
+    }
+    CHECK(fgraphs.cache.stats().captures == 1);
+    CHECK(fgraphs.cache.stats().replays == 3);
+    fgraphs.EvictKvArena(st_graph.kv_arena.base);
+    CHECK(fgraphs.cache.size() == 0);
+
+    // DFlash2 proposal graph replay parity across 2 consecutive positions.
+    DFlashProposeOptions gopt{};
+    gopt.max_tokens = dg.Proposals();
+    for (int step = 0; step < 2; ++step) {
+      const auto pe = ProposeDFlashBlockGpu(*gpu_dfw, dw, &ws, gpu_dfs, df_ws, g_anchor + step, int(prompt.size()), gopt, stream, false, nullptr);
+      const auto pg = ProposeDFlashBlockGpu(*gpu_dfw, dw, &ws, gpu_dfs, df_ws, g_anchor + step, int(prompt.size()), gopt, stream, false, &dgraphs);
+      CHECK(pe == pg);
+    }
+    CHECK(dgraphs.cache.stats().captures == 1);
+    CHECK(dgraphs.cache.stats().replays == 1);
+    dgraphs.EvictRingArena(gpu_dfs.arena.base);
+    CHECK(dgraphs.cache.size() == 0);
+    std::printf("[%s] Check 9 HIP Graph replay parity (AR + DFlash2) OK\n", tag);
+  }
+
+  // 10. Fast-mode FrontTile EXL3 kernels (FrontDecode R=1,2,4; FrontWmmaSplit R=16,32; FrontWmmaWide R=64;
+  //     Expand+TileProduct R=256 + fused SiluMulPackPanel) across all K in {3, 35, 4, 5, 6} vs exact GEMV!
+  if (exl3_target && !force_exact) {
+    const int k_list[5] = {3, 35, 4, 5, 6};
+    const int r_list[7] = {1, 2, 4, 16, 32, 64, 256};
+    const int in_d = 512, out_d = 256, front_s = 2;
+    const int max_r = 256;
+    std::vector<float> h_x(size_t(max_r) * size_t(in_d)), h_u(size_t(max_r) * size_t(in_d));
+    uint32_t s = 0x51a7u;
+    for (size_t i = 0; i < h_x.size(); ++i) {
+      s = s * 1664525u + 1013904223u;
+      h_x[i] = (float(int32_t(s >> 8)) / float(1 << 23) - 1.0f) * 0.5f;
+      s = s * 1664525u + 1013904223u;
+      h_u[i] = (float(int32_t(s >> 8)) / float(1 << 23) - 1.0f) * 0.5f;
+    }
+    DeviceArena test_arena(64u * 1024u * 1024u);
+    float* d_x = test_arena.UploadVector(h_x);
+    float* d_u = test_arena.UploadVector(h_u);
+    float* d_y_fast = reinterpret_cast<float*>(test_arena.AllocBytes(size_t(max_r) * size_t(out_d) * sizeof(float)));
+    float* d_y_exact = reinterpret_cast<float*>(test_arena.AllocBytes(size_t(max_r) * size_t(out_d) * sizeof(float)));
+    __half* d_xh = reinterpret_cast<__half*>(test_arena.AllocBytes(size_t(max_r) * size_t(in_d) * sizeof(__half)));
+    float* d_part = reinterpret_cast<float*>(test_arena.AllocBytes(size_t(front_s) * 32u * size_t(out_d) * sizeof(float)));
+    unsigned* d_done = reinterpret_cast<unsigned*>(test_arena.AllocBytes(16u * sizeof(unsigned)));
+    uint16_t* d_fp16 = reinterpret_cast<uint16_t*>(test_arena.AllocBytes(size_t(in_d) * size_t(out_d) * sizeof(uint16_t)));
+    HIP_OK(hipMemset(d_done, 0, 16u * sizeof(unsigned)));
+
+    for (int ki = 0; ki < 5; ++ki) {
+      const int K = k_list[ki];
+      const int words_u16 = crucible::TileDwords(K) * 2;
+      const size_t n_u16 = size_t(in_d / 16) * size_t(out_d / 16) * size_t(words_u16);
+      std::vector<uint8_t> raw_t(n_u16 * 2);
+      for (size_t i = 0; i < n_u16; ++i) {
+        s = s * 1664525u + 1013904223u;
+        const uint16_t w = uint16_t(s >> 16);
+        std::memcpy(raw_t.data() + i * 2, &w, 2);
+      }
+      std::vector<uint16_t> suh(static_cast<size_t>(in_d));
+      std::vector<uint16_t> svh(static_cast<size_t>(out_d));
+      for (int i = 0; i < in_d; ++i) suh[size_t(i)] = F32ToF16((i & 1) ? 0.13f : -0.11f);
+      for (int o = 0; o < out_d; ++o) svh[size_t(o)] = F32ToF16((o & 1) ? 0.15f : -0.12f);
+      DeviceArena w_arena(Exl3MatrixBytes(in_d, out_d, K) + 4096u);
+      const MuseLinearRef lin = UploadExl3Linear(w_arena, raw_t.data(), suh.data(), svh.data(), in_d, out_d, K, front_s);
+
+      for (int ri = 0; ri < 7; ++ri) {
+        const int R = r_list[ri];
+        LaunchMuseLinear<false>(lin, d_x, R, d_y_exact, out_d, d_xh, size_t(max_r) * size_t(in_d),
+                                d_part, size_t(front_s) * 32u * size_t(out_d), stream, /*force_exact=*/true);
+        LaunchMuseLinear<false>(lin, d_x, R, d_y_fast, out_d, d_xh, size_t(max_r) * size_t(in_d),
+                                d_part, size_t(front_s) * 32u * size_t(out_d), stream, /*force_exact=*/false,
+                                d_done, 16u, (R >= 192) ? d_fp16 : nullptr);
+        HIP_OK(hipStreamSynchronize(stream));
+        std::vector<float> ye(size_t(R) * size_t(out_d)), yf(size_t(R) * size_t(out_d));
+        HIP_OK(hipMemcpy(ye.data(), d_y_exact, ye.size() * sizeof(float), hipMemcpyDeviceToHost));
+        HIP_OK(hipMemcpy(yf.data(), d_y_fast, yf.size() * sizeof(float), hipMemcpyDeviceToHost));
+        const float d = MaxAbsDiff(ye, yf);
+        if (d >= 5e-3f) {
+          std::fprintf(stderr, "Check 10 K=%d R=%d max_abs_diff=%.6f\n", K, R, d);
+        }
+        CHECK(d < 5e-3f);
+      }
+
+      // Fused MuseSiluMulPackPanelKernel + LaunchMuseExpandTileProduct vs exact SiluMul + GEMV at R=256.
+      std::vector<float> h_silu(size_t(max_r) * size_t(in_d));
+      for (size_t i = 0; i < h_silu.size(); ++i) {
+        const float gx = h_x[i];
+        h_silu[i] = (gx / (1.0f + std::exp(-gx))) * h_u[i];
+      }
+      DeviceArena s_arena(Align256(h_silu.size() * sizeof(float)) + 4096u);
+      float* d_silu = s_arena.UploadVector(h_silu);
+      LaunchMuseLinear<false>(lin, d_silu, max_r, d_y_exact, out_d, d_xh, size_t(max_r) * size_t(in_d),
+                              d_part, size_t(front_s) * 32u * size_t(out_d), stream, /*force_exact=*/true);
+      MuseSiluMulPackPanelKernel<<<dim3(in_d / 128, MusePanelRows(max_r) / 16), 256, 0, stream>>>(
+          d_x, d_u, lin.suh, reinterpret_cast<crucible::U32x4*>(d_xh), in_d, max_r, false);
+      LaunchMuseExpandTileProduct<false>(lin.tiles, lin.svh, K, front_s, in_d, out_d, out_d, max_r,
+                                         reinterpret_cast<const uint16_t*>(d_xh), d_fp16, d_y_fast, stream);
+      HIP_OK(hipStreamSynchronize(stream));
+      std::vector<float> ye(size_t(max_r) * size_t(out_d)), yf(size_t(max_r) * size_t(out_d));
+      HIP_OK(hipMemcpy(ye.data(), d_y_exact, ye.size() * sizeof(float), hipMemcpyDeviceToHost));
+      HIP_OK(hipMemcpy(yf.data(), d_y_fast, yf.size() * sizeof(float), hipMemcpyDeviceToHost));
+      const float sd = MaxAbsDiff(ye, yf);
+      if (sd >= 5e-3f) {
+        std::fprintf(stderr, "Check 10 SiluMulPackPanel K=%d max_abs_diff=%.6f\n", K, sd);
+      }
+      CHECK(sd < 5e-3f);
+
+      // FP16 HalfOut TileProduct + fused MuseSiluMulHalfPackPanelKernel parity at R=256.
+      std::vector<__half> h_xh(h_x.size()), h_uh(h_u.size());
+      for (size_t i = 0; i < h_x.size(); ++i) {
+        h_xh[i] = __float2half(h_x[i]);
+        h_uh[i] = __float2half(h_u[i]);
+      }
+      DeviceArena h_arena(Align256(h_xh.size() * sizeof(__half)) * 2u + 4096u);
+      __half* d_xh_in = h_arena.UploadVector(h_xh);
+      __half* d_uh_in = h_arena.UploadVector(h_uh);
+      MuseSiluMulHalfPackPanelKernel<<<dim3(in_d / 128, MusePanelRows(max_r) / 16), 256, 0, stream>>>(
+          d_xh_in, d_uh_in, lin.suh, reinterpret_cast<crucible::U32x4*>(d_xh), in_d, max_r, false);
+      LaunchMuseExpandTileProduct<false, /*HalfOut=*/true>(
+          lin.tiles, lin.svh, K, front_s, in_d, out_d, out_d, max_r,
+          reinterpret_cast<const uint16_t*>(d_xh), d_fp16, d_y_fast, stream);
+      HIP_OK(hipStreamSynchronize(stream));
+      std::vector<__half> yh_out(size_t(max_r) * size_t(out_d));
+      HIP_OK(hipMemcpy(yh_out.data(), d_y_fast, yh_out.size() * sizeof(__half), hipMemcpyDeviceToHost));
+      for (size_t i = 0; i < yh_out.size(); ++i) yf[i] = __half2float(yh_out[i]);
+      const float hd = MaxAbsDiff(ye, yf);
+      if (hd >= 1e-2f) {
+        std::fprintf(stderr, "Check 10 SiluMulHalfPackPanel+HalfOut K=%d max_abs_diff=%.6f\n", K, hd);
+      }
+      CHECK(hd < 1e-2f);
+    }
+    std::printf("[%s] Check 10 FrontTile EXL3 (K=3,35,4,5,6; R=1..256 + fused SiluMulPackPanel) OK\n", tag);
+
+    // 11. GQA-4 Flash-Attention Prefill kernel parity vs MuseAttnExactKernel (both SWA and Full, q_heads=8, kv_heads=2).
+    {
+      constexpr int QH = 8, KVH = 2, HD = 128, R_PF = 48, PRE = 24, SW = 32, SWA_CAP = 32;
+      const float sc = 3.87f / std::sqrt(float(HD));
+      std::vector<float> hq(size_t(R_PF) * QH * HD), hg(size_t(R_PF) * QH * HD);
+      std::vector<float> hwk(size_t(R_PF) * KVH * HD), hwv(size_t(R_PF) * KVH * HD);
+      std::vector<uint16_t> hkk(size_t(PRE + R_PF) * KVH * HD), hkv(size_t(PRE + R_PF) * KVH * HD);
+      uint32_t ps = 0x7713u;
+      auto next_f = [&]() {
+        ps = ps * 1664525u + 1013904223u;
+        return (float(int32_t(ps >> 8)) / float(1 << 23) - 1.0f) * 0.4f;
+      };
+      for (float& v : hq) v = next_f();
+      for (float& v : hg) v = next_f();
+      for (size_t i = 0; i < hkk.size(); ++i) {
+        hkk[i] = crucible::exl3_host::F32ToBf16Bits(next_f());
+        hkv[i] = crucible::exl3_host::F32ToBf16Bits(next_f());
+      }
+      for (size_t i = 0; i < hwk.size(); ++i) {
+        hwk[i] = crucible::exl3_host::Bf16BitsToF32(hkk[size_t(PRE) * KVH * HD + i]);
+        hwv[i] = crucible::exl3_host::Bf16BitsToF32(hkv[size_t(PRE) * KVH * HD + i]);
+      }
+      DeviceArena aa(16u * 1024u * 1024u);
+      float* dq = aa.UploadVector(hq);
+      float* dg_a = aa.UploadVector(hg);
+      float* dwk = aa.UploadVector(hwk);
+      float* dwv = aa.UploadVector(hwv);
+      uint16_t* dkk = aa.UploadVector(hkk);
+      uint16_t* dkv = aa.UploadVector(hkv);
+      float* dout_e = reinterpret_cast<float*>(aa.AllocBytes(hq.size() * sizeof(float)));
+      float* dout_f = reinterpret_cast<float*>(aa.AllocBytes(hq.size() * sizeof(float)));
+
+      for (int full_i = 0; full_i < 2; ++full_i) {
+        const bool is_f = (full_i == 1);
+        MuseAttnExactKernel<uint16_t><<<dim3(QH, R_PF), 32, 0, stream>>>(
+            dq, dg_a, dkk, dkv, nullptr, nullptr, is_f ? nullptr : dwk, is_f ? nullptr : dwv,
+            QH, KVH, HD, sc, PRE, SWA_CAP, SW, is_f, false, dout_e, nullptr);
+        MuseAttnPrefillGqa4Kernel<uint16_t><<<dim3(QH / 4, (R_PF + 15) / 16), 128, 0, stream>>>(
+            dq, dg_a, dkk, dkv, is_f ? nullptr : dwk, is_f ? nullptr : dwv,
+            R_PF, PRE, QH, KVH, sc, SW, SWA_CAP, is_f, false, dout_f);
+        HIP_OK(hipStreamSynchronize(stream));
+        std::vector<float> oe(hq.size()), of(hq.size());
+        HIP_OK(hipMemcpy(oe.data(), dout_e, oe.size() * sizeof(float), hipMemcpyDeviceToHost));
+        HIP_OK(hipMemcpy(of.data(), dout_f, of.size() * sizeof(float), hipMemcpyDeviceToHost));
+        const float ad = MaxAbsDiff(oe, of);
+        if (ad >= 5e-3f) std::fprintf(stderr, "Check 11 Gqa4 full=%d max_abs_diff=%.6f\n", int(is_f), ad);
+        CHECK(ad < 5e-3f);
+      }
+      std::printf("[%s] Check 11 GQA-4 Flash-Attention Prefill parity (SWA + Full) OK\n", tag);
+    }
+  }
+
   HIP_OK(hipStreamDestroy(stream));
 }
 

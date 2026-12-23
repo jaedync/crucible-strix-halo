@@ -9,6 +9,7 @@
 //     and tree speculative verification matching serial greedy target output.
 #include "../../engine/model/muse_glimmer/cpu_forward.h"
 #include "../../engine/model/muse_glimmer/dflash_cpu_forward.h"
+#include "../../engine/model/muse_glimmer/forward_graph_cache.h"
 #include "../../engine/model/muse_glimmer/dflash_geometry.h"
 #include "../../engine/model/muse_glimmer/dflash_pack.h"
 #include "../../engine/model/muse_glimmer/family.h"
@@ -634,12 +635,78 @@ void TestReviewRegressionsH6M3() {
   assert(std::fabs(parsed.rope_theta - 250000.0f) < 1.0f);
 }
 
+void TestFrontSplitsAndGraphCache() {
+  // Verify deterministic FrontTile split selection across 30B target, DFlash2 drafter, and Tiny.
+  assert(SelectMuseFrontSplits(6656, 4096 + 256 + 256 + 4096, 4) == 4);   // Q+K+V+Gate
+  assert(SelectMuseFrontSplits(4096, 6656, 5) == 4);                      // o_proj
+  assert(SelectMuseFrontSplits(6656, 19968 * 2, 35) == 2);                // mlp_gate + mlp_up
+  assert(SelectMuseFrontSplits(19968, 6656, 4) == 6);                     // mlp_down
+  assert(SelectMuseFrontSplits(6656, 202112, 6) == 1);                    // lm_head
+  assert(SelectMuseFrontSplits(33280, 6656, 6) == 10);                    // dflash fc
+  assert(SelectMuseFrontSplits(6656, 4096 + 1024 + 1024, 6) == 4);        // dflash qkv
+  assert(SelectMuseFrontSplits(128, 256, 4) == 1);                        // tiny synthetic
+  assert(SelectMuseFrontSplits(6656, 4096, 2) == 0);                      // K=2 uses Crucible fallback
+  assert(SelectMuseFrontSplits(6656, 4096, 25) == 0);                     // K=2.5 uses Crucible fallback
+  assert(SelectMuseFrontSplits(6656, 4096, 7) == 0);                      // K=7 uses Crucible fallback
+  assert(SelectMuseFrontSplits(6656, 4096, 8) == 0);                      // K=8 uses Crucible fallback
+
+  // Verify KV split quantization buckets for B=1 graph stability.
+  assert(MuseGraphKvSplitBucket(0) == 0);
+  assert(MuseGraphKvSplitBucket(1023) == 0);
+  assert(MuseGraphKvSplitBucket(1024) == 4);
+  assert(MuseGraphKvSplitBucket(2047) == 4);
+  assert(MuseGraphKvSplitBucket(2048) == 8);
+  assert(MuseGraphKvSplitBucket(4095) == 8);
+  assert(MuseGraphKvSplitBucket(4096) == 16);
+  assert(MuseGraphKvSplitBucket(65536) == 16);
+
+  // Verify bounded LRU graph cache: hit, miss, LRU eviction, duplicate guard, and kv_base eviction.
+  std::vector<int> destroyed;
+  MuseBoundedGraphCache<MuseForwardGraphKey, int> cache(2, [&](int h) { destroyed.push_back(h); });
+  MuseForwardGraphKey k1{}, k2{}, k3{};
+  k1.rows_per_slot = 1;
+  k1.slot_kv[0] = 0x1000;
+  k2.rows_per_slot = 16;
+  k2.slot_kv[0] = 0x2000;
+  k3.rows_per_slot = 32;
+  k3.slot_kv[0] = 0x1000;
+
+  assert(cache.Find(k1) == nullptr);
+  cache.Insert(k1, 101);
+  cache.Insert(k2, 102);
+  assert(cache.size() == 2);
+  // Touch k1 so k2 becomes LRU.
+  auto* hit = cache.Find(k1);
+  assert(hit != nullptr && hit->handle == 101);
+  // Inserting k3 evicts k2 (102).
+  cache.Insert(k3, 103);
+  assert(cache.size() == 2);
+  assert(destroyed.size() == 1 && destroyed[0] == 102);
+  assert(cache.Find(k2) == nullptr);
+  // Duplicate insert destroys the incoming handle and throws.
+  bool threw_dup = false;
+  try {
+    cache.Insert(k1, 999);
+  } catch (const std::logic_error&) {
+    threw_dup = true;
+  }
+  assert(threw_dup);
+  assert(destroyed.size() == 2 && destroyed[1] == 999);
+  // Evict all graphs referencing kv_base 0x1000 (both k1 and k3).
+  const size_t evicted = cache.EvictIf([](const MuseForwardGraphKey& k) { return k.slot_kv[0] == 0x1000; });
+  assert(evicted == 2 && cache.size() == 0);
+  assert(destroyed.size() == 4);
+  assert(cache.stats().captures == 3 && cache.stats().replays == 1 && cache.stats().evictions == 1 &&
+         cache.stats().invalidations == 2);
+}
+
 }  // namespace
 
 int main() {
   const fs::path root = fs::temp_directory_path() / "crucible_muse_glimmer_cpu_test";
   TestGeometryAndConfig();
   TestReviewRegressionsH6M3();
+  TestFrontSplitsAndGraphCache();
   TestTargetMathAndPrefillVsDecode(root);
   TestDFlash2AndSpecVerify(root);
   fs::remove_all(root);
