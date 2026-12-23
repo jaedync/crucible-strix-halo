@@ -48,6 +48,7 @@ class CatalogModel:
     default_pick: bool = False
     paged_kv: bool = False
     nvme_engram: bool = False
+    native_ctx: int = 1_048_576
 
     @property
     def repo_display(self):
@@ -62,11 +63,14 @@ CATALOG = (
     CatalogModel("qwen4-5.05", "qwen4", "Qwen4-35B-A3B", "ProCreations/Qwen4-35B-A3B-EXL3-5.05bpw", "main",
                  "5.05", 64, "64 to 128 GB", 46, "Apache-2.0", ("-prime", "MTP-7", "vision"), False, paged_kv=True),
     CatalogModel("flash-next", "flashnext", "Qwen3.8-Flash-Next", "turboderp/Qwen3.8-Flash-Next-exl3", "4.05bpw_h6_ng6",
-                 "4.05", 128, "128 GB", 110, "Qwen Community License 1.0", ("-prime", "MTP-7", "vision"), True, paged_kv=True),
+                 "4.05", 128, "128 GB", 110, "Qwen Community License 1.0", ("-prime", "MTP-7", "vision"), True,
+                 paged_kv=True, native_ctx=262_144),
     CatalogModel("flash-next-96g", "flashnext", "Qwen3.8-Flash-Next", "turboderp/Qwen3.8-Flash-Next-exl3", "3.05bpw_h5_ng5",
-                 "3.05", 96, "96 to 128 GB", 90, "Qwen Community License 1.0", ("-prime", "MTP-7", "vision"), False, paged_kv=True),
+                 "3.05", 96, "96 to 128 GB", 90, "Qwen Community License 1.0", ("-prime", "MTP-7", "vision"), False,
+                 paged_kv=True, native_ctx=262_144),
     CatalogModel("flash-next-4.18", "flashnext", "Qwen3.8-Flash-Next", "turboderp/Qwen3.8-Flash-Next-exl3", "4.18bpw_h6_ng8",
-                 "4.18", 128, "128 GB", 125, "Qwen Community License 1.0", ("-prime", "MTP-7", "vision"), False, paged_kv=True),
+                 "4.18", 128, "128 GB", 125, "Qwen Community License 1.0", ("-prime", "MTP-7", "vision"), False,
+                 paged_kv=True, native_ctx=262_144),
     CatalogModel("nemochonk", "nemochonk", "NemoChonk-Nano-95B-A7B-Preview", "mistralai/NemoChonk-Nano-95B-A7B-Preview",
                  "9cd610c3f4de49ebdaed5ca745acee74757713d6", "4.41 (MXFP4+Q4/5/6)", 96, "96 to 128 GB", 64,
                  "Mistral 5 Ecosystem Open-Weight License", ("-prime", "MTP-3", "vision"), True, paged_kv=True),

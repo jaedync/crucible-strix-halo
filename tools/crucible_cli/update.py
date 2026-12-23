@@ -608,8 +608,8 @@ class Update:
         """Source build install: make in the staging folder. The live tree and the running server are not touched."""
         h, say = self.host, self.say
         make = h.env.get("CRUCIBLE_MAKE") or h.which("make") or "make"
-        use_plugin = self.s.entry is not None and not self.s.flashnext
-        targets = ["crucible", f"build/lib/libcrucible_{self.s.family}.so"] if use_plugin else ["engine", "crucible"]
+        use_plugin = self.s.entry is not None
+        targets = ["crucible", f"build/lib/libcrucible_{self.s.family}.so"] if use_plugin else ["crucible"]
         argv = [make, f"-j{self.s.jobs}", *targets]
         if h.which("nice"):
             argv = ["nice", "-n", "19", *argv]
@@ -620,15 +620,12 @@ class Update:
             "The server keeps running.")
         with self.box.open_log(work / "build.log") as log:
             res = h.runner.run(argv, cwd=str(stage), env=env, log=log)
-            if res.rc != 0 and "argument facts drift" in res.out:
-                say("The build stopped with 'argument facts drift'. Building again with SPLIT=0 (slower).")
-                res = h.runner.run(argv + ["SPLIT=0"], cwd=str(stage), env=env, log=log)
-        eng_bin = stage / (f"build/lib/libcrucible_{self.s.family}.so" if use_plugin else "build/engine/crucible")
         srv_bin = stage / "build/crucible"
+        eng_bin = stage / f"build/lib/libcrucible_{self.s.family}.so" if use_plugin else None
         if (
             res.rc != 0
-            or eng_bin.is_symlink() or not eng_bin.is_file()
             or srv_bin.is_symlink() or not srv_bin.is_file()
+            or (eng_bin is not None and (eng_bin.is_symlink() or not eng_bin.is_file()))
         ):
             raise CheckFailed("The build of the new release failed. " + res.out[-300:].strip())
 
@@ -973,7 +970,7 @@ class Update:
         serve_path = self.real / ".crucible/serve.sh"
         if not refreshed_serve and self.s.entry is not None and not serve_path.is_symlink() and serve_path.is_file() and (self.real / ".crucible/config.json").is_file():
             # Keep serve.sh aligned with plugin vs standalone layout in non-service and Kiln modes.
-            self.box.write_text(serve_path, launch.serve_script(self.s, self.s.launch_python, is_plugin_bundle=release_mode), executable=True)
+            self.box.write_text(serve_path, launch.serve_script(self.s, self.s.launch_python, is_plugin_bundle=None), executable=True)
         crash_point("refreshed")
         if mode == "service-active":
             if service.start(host, self.s, restart=True) != 0:
@@ -1268,13 +1265,16 @@ def _drop_state(home, repo, state, say):
     (or a link, or a parent that other users can now write) keeps the folder. True when the folder is gone."""
     why = None if settings_mod.state_owned(repo, state) else "setup did not make this folder"
     why = why or settings_mod.state_dir_problem(home, repo, state, look_inside=True)
+    paged_dir = Path(state) / state_root.PAGED_DIR
+    if not why and os.path.lexists(paged_dir):
+        why = state_root.paged_dir_problem(paged_dir)
     if why:
         say(f"Not removed: {state} ({why}). Remove it yourself if you want.")
         return False
     try:
         box = Sandbox([state])
         for name in sorted(os.listdir(state)):
-            if name == state_root.LEDGER or state_root.IDENTITY.match(name):
+            if name in (state_root.LEDGER, state_root.PAGED_DIR) or state_root.IDENTITY.match(name):
                 box.rmtree(Path(state) / name)
         box.rmdir(state)
     except (OSError, ValueError, OutsideRoots) as exc:

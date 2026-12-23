@@ -116,6 +116,7 @@ class DoctorTest(Base):
     def test_missing_build_tools_fail_one_by_one(self):
         res = self.checks(tools=("git",))
         self.assertEqual(res["tool-make"].status, "fail")
+        self.assertEqual(res["tool-cmake"].status, "fail")
         self.assertEqual(res["tool-cxx"].status, "warn")  # the engine builds with hipcc
         self.assertEqual(res["tool-git"].status, "pass")
 
@@ -387,15 +388,6 @@ class SetupTest(Base):
                 for w in words:
                     self.assertIn(w, out)
                 self.assertIn("Building with", out)   # a test tool finds a source build by this text
-
-    def test_make_drift_error_retries_with_split_check_off(self):
-        host = wire(self.t)
-        host.runner.make_output = "error: argument facts drift\n"
-        code, host, out = self.setup(["--yes"], host=host)
-        self.assertEqual(code, 0, out)
-        makes = [c for c in host.runner.calls if Path(c[0]).name == "make"]
-        self.assertEqual(len(makes), 2)
-        self.assertIn("SPLIT=0", makes[1])
 
     def test_other_build_error_stops_with_the_log_path(self):
         host = wire(self.t, runner=FakeRunner(fail=("make",)))

@@ -1,10 +1,11 @@
 """./crucible setup: resumable steps. Each step checks its own result on the disk, so a re-run continues."""
 import json
+import os
 import time
 from dataclasses import replace
 from pathlib import Path
 
-from . import doctor, kernelparams, keyfile, launch, logcause, options, private_dir, rocm, runtime as runtime_mod, service, settings as settings_mod, sidecars
+from . import doctor, kernelparams, keyfile, launch, logcause, options, private_dir, release as release_mod, rocm, runtime as runtime_mod, service, settings as settings_mod, sidecars
 from .files import Sandbox
 from .launch import process_env
 
@@ -481,15 +482,16 @@ class Setup:
         plugin_target = f"build/lib/libcrucible_{s.family}.so"
         argv = [make, f"-j{s.jobs}", "crucible", plugin_target]
         res = h.runner.run(argv, cwd=s.repo, env=env, log=log)
-        if res.rc != 0 and "argument facts drift" in res.out:
-            self.say("  The build stopped with 'argument facts drift' (another ROCm build). Building again with SPLIT=0 (slower).")
-            res = h.runner.run(argv + ["SPLIT=0"], cwd=s.repo, env=env, log=log)
         if (res.rc != 0 or srv_bin.is_symlink() or not srv_bin.is_file()
                 or plugin.is_symlink() or not plugin.is_file()):
             raise StepFailed(
                 f"make failed to build build/crucible and {plugin_target} (log: {s.work / 'build.log'}). "
                 "Last lines: " + res.out[-400:]
             )
+        rec = s.repo / release_mod.RECORD
+        if os.path.lexists(rec):
+            box = Sandbox([s.repo / "build/engine"])
+            box.unlink(rec, missing_ok=True)
         results[:] = [r for r in results if r.id != "engine"] + doctor.engine_results(s)
         self._block(results)
         return f"built build/crucible and {plugin_target}"

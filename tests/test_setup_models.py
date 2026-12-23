@@ -489,9 +489,7 @@ class SetupFlowTest(Case):
 
     def test_none_can_get_the_private_runtime_for_serve(self):
         # docs/QUICKSTART.md, "No ROCm on the machine": the runtime without a model.
-        engine = self.repo / "build/engine/crucible"
-        engine.parent.mkdir(parents=True, exist_ok=True)
-        engine.write_text("")
+        add_engine(self.repo, "qwen4")
         host = self.host()
         with mock.patch("crucible_cli.cli.rocm.detect", return_value=mock.Mock(state="none", version=None, source="")), \
                 mock.patch("crucible_cli.steps.runtime_mod.install", return_value="installed") as install:

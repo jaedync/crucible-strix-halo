@@ -11,6 +11,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 IDENTITY = re.compile(r"^[0-9a-f]{16}-[0-9a-f]{16}-[0-9a-f]{16}$")
+PAGED_DIR = "kv_pages_v1"
+PAGED_IDENTITY = re.compile(r"^[0-9a-f]{32}$")
 LEDGER = "write-ledger"
 # A system folder and every folder inside it.
 SYSTEM_TREES = ("/etc", "/usr", "/proc", "/sys", "/dev", "/boot", "/efi", "/bin", "/sbin", "/lib", "/lib32", "/lib64",
@@ -154,7 +156,7 @@ def _content_problem(real, uid):
         except OSError:
             foreign.append(name)
             continue
-        if name != LEDGER and not ((name == "kv_pages_v1" or IDENTITY.match(name)) and stat.S_ISDIR(st.st_mode)):
+        if name != LEDGER and not ((name == PAGED_DIR or IDENTITY.match(name)) and stat.S_ISDIR(st.st_mode)):
             foreign.append(name)
         elif st.st_uid != uid:
             other_owner.append(name)
@@ -172,10 +174,63 @@ def _tier_file(name):
                               any(part in name for part in (".state.tmp.", ".state.dead.", ".block.tmp.", ".block.dead.")))
 
 
+def _paged_file(name):
+    """A file name that the paged KV disk tier writes (engine/runtime/kv_spill_io.h)."""
+    return name.endswith((".kvp", ".gdp")) or any(part in name for part in (".kvp.tmp.", ".gdp.tmp."))
+
+
+def paged_dir_problem(paged_dir, uid=None):
+    """Verify kv_pages_v1 contains only paged-KV engine files owned by uid (no symlinks or foreign entries)."""
+    uid = os.geteuid() if uid is None else uid
+    try:
+        names = sorted(os.listdir(paged_dir))
+    except OSError as exc:
+        return f"the list of {paged_dir} cannot be read ({exc.strerror})."
+    foreign, other_owner = [], []
+    for name in names:
+        try:
+            st = os.lstat(os.path.join(paged_dir, name))
+        except OSError:
+            foreign.append(name)
+            continue
+        is_ledger = name == LEDGER and stat.S_ISREG(st.st_mode)
+        is_ident = bool(PAGED_IDENTITY.match(name)) and stat.S_ISDIR(st.st_mode)
+        if not (is_ledger or is_ident):
+            foreign.append(name)
+        elif st.st_uid != uid:
+            other_owner.append(name)
+    if foreign:
+        more = ", ..." if len(foreign) > 3 else ""
+        return f"{paged_dir} holds files that Crucible did not make ({', '.join(foreign[:3])}{more})."
+    if other_owner:
+        return f"{paged_dir} holds files of another user ({', '.join(other_owner[:3])})."
+    return None
+
+
+def _scan_identity_folder(folder, matcher):
+    used, total = 0, 0
+    try:
+        used = os.lstat(os.path.join(folder, ".lock")).st_mtime
+    except OSError:
+        pass
+    try:
+        files = os.listdir(folder)
+    except OSError:
+        files = []
+    for file in files:
+        try:
+            st = os.lstat(os.path.join(folder, file))
+        except OSError:
+            continue
+        if matcher(file) and stat.S_ISREG(st.st_mode):
+            total += st.st_size
+            used = max(used, st.st_mtime)
+    return used, total
+
+
 def identity_usage(path):
-    """[(last_use, bytes)] for each state identity folder in PATH, newest last use first. The bytes are those of the tier's
-    files; the last use is the newest modification time of them and of the folder's .lock (the engine's rule,
-    state_disk.h ScanOthers). [] when PATH cannot be read."""
+    """[(last_use, bytes)] for each legacy and paged-KV state identity folder in PATH, newest last use first.
+    [] when PATH cannot be read."""
     usage = []
     try:
         names = os.listdir(path)
@@ -183,26 +238,20 @@ def identity_usage(path):
         return usage
     for name in names:
         folder = os.path.join(path, name)
-        if not IDENTITY.match(name) or os.path.islink(folder) or not os.path.isdir(folder):
+        if os.path.islink(folder) or not os.path.isdir(folder):
             continue
-        used, total = 0, 0
-        try:
-            used = os.lstat(os.path.join(folder, ".lock")).st_mtime
-        except OSError:
-            pass
-        try:
-            files = os.listdir(folder)
-        except OSError:
-            files = []
-        for file in files:
+        if IDENTITY.match(name):
+            usage.append(_scan_identity_folder(folder, _tier_file))
+        elif name == PAGED_DIR:
             try:
-                st = os.lstat(os.path.join(folder, file))
+                paged_names = os.listdir(folder)
             except OSError:
-                continue
-            if _tier_file(file) and stat.S_ISREG(st.st_mode):
-                total += st.st_size
-                used = max(used, st.st_mtime)
-        usage.append((used, total))
+                paged_names = []
+            for pname in paged_names:
+                pfolder = os.path.join(folder, pname)
+                if not PAGED_IDENTITY.match(pname) or os.path.islink(pfolder) or not os.path.isdir(pfolder):
+                    continue
+                usage.append(_scan_identity_folder(pfolder, _paged_file))
     usage.sort(reverse=True)
     return usage
 

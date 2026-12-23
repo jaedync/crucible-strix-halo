@@ -265,13 +265,15 @@ def write_limit_line(s):
 def ledger_today(state_dir, now):
     """Bytes that the state folder wrote today across the paged pool and legacy cache ledgers (local day)."""
     import time
-    today = time.strftime("%Y-%m-%d", time.localtime(now))
+    lt = time.localtime(now)
+    today_iso = time.strftime("%Y-%m-%d", lt)
+    today_compact = time.strftime("%Y%m%d", lt)
     total = 0
     base = Path(state_dir)
-    for rel in ("write-ledger", "kv_pages_v1/write-ledger"):
+    for rel, expected in (("write-ledger", (today_iso,)), ("kv_pages_v1/write-ledger", (today_compact, today_iso))):
         try:
             day, count = (base / rel).read_text().split()[:2]
-            if day == today:
+            if day in expected:
                 total += int(count)
         except (OSError, ValueError):
             pass
@@ -392,10 +394,11 @@ def build(repo, host, **kw):
     # The user's choice of no folder: --no-state-dir now, or a saved one that no --state-dir now replaces.
     no_state = bool(kw.get("no_state_dir")) or (saved.get("no_state_dir") is True and not explicit_state)
     values.pop("no_state_dir", None)
+    native_ctx = entry.native_ctx if entry is not None else measured.PLAIN_CTX
     if not paged_kv and not explicit_state and state_dir is UNSET:
         state_dir = None  # static-slot families and "none" get a state folder only when the user names one
-    if (flashnext and state_dir is None and not explicit_state and not no_state
-            and int(saved.get("ctx") or 0) > measured.PLAIN_CTX):
+    if (paged_kv and state_dir is None and not explicit_state and not no_state
+            and int(saved.get("ctx") or 0) > native_ctx):
         state_dir = UNSET  # the saved "no folder" came from a YaRN layout: a plain layout gets the default folder back
     s = Settings(repo=Path(repo), memory=fit, no_state_dir=no_state, **values)
     xdg = host.env.get("XDG_DATA_HOME")
@@ -420,11 +423,11 @@ def build(repo, host, **kw):
         s.state_dir = Path(host.home) / ".cache/crucible/states"
     else:
         s.state_dir = Path(state_dir).expanduser() if state_dir else None
-    if flashnext and (s.ctx or 0) > measured.PLAIN_CTX:
-        # YaRN: the server refuses --state-dir (first version), so the cache stays in memory. A folder on the command
+    if entry is not None and (s.ctx or 0) > native_ctx:
+        # YaRN: the server refuses --state-dir above native_ctx, so the cache stays in memory. A folder on the command
         # line is refused here, before setup changes anything; a saved or default folder is turned off with a reason.
         if not no_state and explicit_state:
-            raise ValueError(STATE_DIR_YARN_REFUSAL)
+            raise ValueError(_state_dir_yarn_refusal(native_ctx))
         s.state_off_yarn = s.state_dir is not None
         s.state_dir = None
     elif state_dir is UNSET and s.state_dir is not None and not host.is_local_ssd(s.state_dir):
@@ -432,6 +435,14 @@ def build(repo, host, **kw):
         s.state_off_ssd = True
         s.state_dir = None
     return s
+
+
+def _state_dir_yarn_refusal(native_ctx):
+    if native_ctx == measured.PLAIN_CTX:
+        return STATE_DIR_YARN_REFUSAL
+    return (f"Crucible cannot use --state-dir with a context above {native_ctx:,} tokens a session, "
+            "because the engine then uses YaRN and keeps the conversation states in memory. "
+            f"Remove --state-dir, or use a context of {native_ctx:,} or less (--ctx {native_ctx}).")
 
 
 YARN_STATE_REASON = f"contexts above {measured.PLAIN_CTX:,} tokens keep states in memory"

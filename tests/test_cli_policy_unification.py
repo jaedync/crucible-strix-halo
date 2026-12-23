@@ -19,7 +19,7 @@ from crucible_cli_fakes import (
     ROOT, FakeHttp, FakePrompt, FakeRunner, add_engine, hub_of, make_repo, make_snapshot, state_disk, wire,
 )
 
-from crucible_cli import cli, doctor, launch, measured, options, packs, steps  # noqa: E402
+from crucible_cli import cli, doctor, launch, measured, options, packs, state_root, steps, update  # noqa: E402
 from crucible_cli import settings as settings_mod  # noqa: E402
 
 GIB_KB = 1024 * 1024
@@ -161,12 +161,87 @@ class UnifiedStateDirPolicyTest(Case):
                 else:
                     self.assertNotIn(question, prompt.asked)
 
-    def test_ledger_today_reads_paged_kv_pages_v1_ledger(self):
+    def test_ledger_today_reads_paged_kv_pages_v1_compact_day_and_sums_legacy(self):
         sd = self.t / "states"
         (sd / "kv_pages_v1").mkdir(parents=True)
-        today = time.strftime("%Y-%m-%d", time.localtime(1000.0))
-        (sd / "kv_pages_v1/write-ledger").write_text(f"{today} 5000000000\n")
-        self.assertEqual(settings_mod.ledger_today(sd, 1000.0), 5_000_000_000)
+        now = 1_700_000_000.0
+        today_compact = time.strftime("%Y%m%d", time.localtime(now))
+        today_iso = time.strftime("%Y-%m-%d", time.localtime(now))
+        yesterday_compact = time.strftime("%Y%m%d", time.localtime(now - 86400))
+        # C++ paged-KV LocalDayId() writes YYYYMMDD BYTES.
+        (sd / "kv_pages_v1/write-ledger").write_text(f"{today_compact} 5000000000\n")
+        self.assertEqual(settings_mod.ledger_today(sd, now), 5_000_000_000)
+        # Combined legacy (%Y-%m-%d) + paged (%Y%m%d) sums both ledgers.
+        (sd / "write-ledger").write_text(f"{today_iso} 2000000000\n")
+        self.assertEqual(settings_mod.ledger_today(sd, now), 7_000_000_000)
+        # Yesterday's compact day is ignored.
+        (sd / "kv_pages_v1/write-ledger").write_text(f"{yesterday_compact} 9000000000\n")
+        self.assertEqual(settings_mod.ledger_today(sd, now), 2_000_000_000)
+
+    def test_native_ctx_drives_yarn_state_dir_guard_across_catalog(self):
+        for m in packs.CATALOG:
+            expected_native = 262_144 if m.family == packs.FLASHNEXT else 1_048_576
+            self.assertEqual(m.native_ctx, expected_native, m.alias)
+        # Qwen4-35B-A3B has 1M native positions (matching formats.rs QWEN4_MAX_POSITION_EMBEDDINGS).
+        q4 = self.build(model="qwen4", ctx=524_288)
+        self.assertEqual(q4.state_dir, self.t / "home/.cache/crucible/states")
+        self.assertFalse(q4.state_off_yarn)
+        # Flash-Next has 262,144 native positions: ctx=524,288 triggers YaRN state-dir guard.
+        fn = self.build(model="flash-next", ctx=524_288)
+        self.assertIsNone(fn.state_dir)
+        self.assertTrue(fn.state_off_yarn)
+        # Non-flashnext entry with native_ctx=262,144 gets the exact same data-driven YaRN guard.
+        from dataclasses import replace
+        narrow_q4 = replace(packs.CATALOG_BY_ALIAS["qwen4"], native_ctx=262_144)
+        with mock.patch.dict(packs.CATALOG_BY_ALIAS, {"qwen4": narrow_q4}):
+            s_yarn = self.build(model="qwen4", ctx=524_288)
+            self.assertIsNone(s_yarn.state_dir)
+            self.assertTrue(s_yarn.state_off_yarn)
+            with self.assertRaises(ValueError):
+                self.build(model="qwen4", ctx=524_288, state_dir=self.t / "home/explicit-states")
+            # Returning to <= native_ctx restores the default state_dir when saved config came from YaRN.
+            (self.repo / ".crucible").mkdir(exist_ok=True)
+            (self.repo / ".crucible/config.json").write_text(json.dumps(s_yarn.to_json()))
+            s_plain = self.build(model="qwen4", ctx=262_144)
+            self.assertEqual(s_plain.state_dir, self.t / "home/.cache/crucible/states")
+            self.assertFalse(s_plain.state_off_yarn)
+
+    def test_uninstall_remove_models_removes_paged_kv_pages_v1_state_dir(self):
+        home = self.t / "home"
+        home.mkdir(exist_ok=True)
+        sd = home / ".cache/crucible/states"
+        ident = "0123456789abcdef0123456789abcdef"
+        (sd / "kv_pages_v1" / ident).mkdir(parents=True)
+        (sd / "kv_pages_v1" / ident / "page0.kvp").write_bytes(b"kvp" * 1024)
+        (sd / "kv_pages_v1" / ident / "page0.gdp").write_bytes(b"gdp" * 512)
+        (sd / "kv_pages_v1/write-ledger").write_text("20261223 4608\n")
+        (sd / "write-ledger").write_text("2026-12-23 1024\n")
+        (self.repo / ".crucible").mkdir(exist_ok=True)
+        settings_mod.state_marker_path(self.repo).write_text(settings_mod.state_marker_text(sd))
+        # Foreign file inside kv_pages_v1 blocks deletion (safe ownership/symlink guard).
+        foreign = sd / "kv_pages_v1/notes.txt"
+        foreign.write_text("keep")
+        said_refused = []
+        self.assertFalse(update._drop_state(home, self.repo, sd, said_refused.append), said_refused)
+        self.assertTrue(sd.exists())
+        foreign.unlink()
+        said = []
+        self.assertTrue(update._drop_state(home, self.repo, sd, said.append), said)
+        self.assertFalse(sd.exists())
+
+    def test_identity_usage_and_doctor_disk_state_include_kv_pages_v1(self):
+        host = self.host()
+        s = self.build(host, model="qwen4")
+        ident = "fedcba9876543210fedcba9876543210"
+        folder = s.state_dir / "kv_pages_v1" / ident
+        folder.mkdir(parents=True)
+        (folder / "page0.kvp").write_bytes(b"a" * 200_000)
+        (folder / "page1.gdp").write_bytes(b"b" * 100_000)
+        usage = state_root.identity_usage(s.state_dir)
+        self.assertEqual(len(usage), 1)
+        self.assertEqual(usage[0][1], 300_000)
+        checks = {r.id: r for r in doctor.run_checks(host, s)}
+        self.assertIn("in 1 identity folder", checks["disk-state"].detail)
 
 
 class UnifiedStorageAndLegacyCompatTest(Case):
@@ -212,7 +287,8 @@ class UnifiedDoctorDiskSpeedAndWordingTest(Case):
                 self.assertEqual(checks["disk-speed"].status, "pass", f"{alias}: {checks['disk-speed']}")
                 self.assertEqual(len(measured_paths), 1)
 
-        # DeepSeek-V4.1 NVMe Engram MUST still run disk-speed even with --no-state-dir!
+        # DeepSeek-V4.1 NVMe Engram MUST still run disk-speed even with --no-state-dir,
+        # and keep the same cache key (s.model_folder) before and after crucible pull creates snapshots/<commit>.
         (self.repo / ".crucible/disk-measure.json").unlink(missing_ok=True)
         measured_paths = []
         host = self.host()
@@ -223,6 +299,13 @@ class UnifiedDoctorDiskSpeedAndWordingTest(Case):
         self.assertIn("disk-speed", checks)
         self.assertEqual(checks["disk-speed"].status, "pass", checks["disk-speed"])
         self.assertEqual(len(measured_paths), 1)
+        # After pull creates a snapshot, disk-speed must reuse the cached model_folder measurement (not re-probe snapshots/<commit>).
+        make_snapshot(s_ds.hub_dir, "deepseek")
+        s_ds_pulled = self.build(host, model="deepseek", no_state_dir=True)
+        self.assertIsNotNone(s_ds_pulled.ckpt)
+        checks2 = {r.id: r for r in doctor.run_checks(host, s_ds_pulled, measure=True)}
+        self.assertEqual(checks2["disk-speed"].status, "pass", checks2["disk-speed"])
+        self.assertEqual(len(measured_paths), 1, "cache key must stay s.model_folder after pull")
 
         # Static-slot families without --state-dir skip disk-speed entirely
         for alias in STATIC_TWO:
@@ -266,9 +349,136 @@ class UnifiedSourceBuildTest(Case):
             family = packs.CATALOG_BY_ALIAS[alias].family
             self.assertIn(family, mk)
         self.assertIn("build/lib/libcrucible_", mk)
+        self.assertIn("seven plugins", mk)
+        self.assertNotIn("six plugins", mk)
+
+    def test_damaged_release_json_fails_closed_for_all_models_and_recovers_after_source_build(self):
+        # Corrupt release.json and broken symlink release.json both fail closed (even for --model none).
+        for kind in ("corrupt", "broken_symlink"):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as tmp:
+                repo = make_repo(Path(tmp).resolve())
+                add_engine(repo, "qwen4", "flashnext")
+                rec = repo / "build/engine/release.json"
+                rec.parent.mkdir(parents=True, exist_ok=True)
+                if kind == "corrupt":
+                    rec.write_text("{not valid json")
+                else:
+                    rec.symlink_to(repo / "does-not-exist.json")
+                host = wire(Path(tmp).resolve(), mem_total_kb=MEM_128, gtt=GTT_128)
+                for model in ("none", "qwen4", "flash-next"):
+                    s = settings_mod.build(repo, host, model=model)
+                    self.assertFalse(doctor.engine_ready(s), f"{kind}/{model}")
+                    res = doctor.engine_results(s)
+                    self.assertEqual(res[0].status, "fail", f"{kind}/{model}: {res}")
+                    self.assertIn("release.json", res[0].detail)
+                # Local source build removes the stale/corrupt release.json so setup recovers cleanly.
+                code = cli.main(["setup", "--yes", "--model", "qwen4", "--no-disk-check"], host=host, repo=repo)
+                self.assertEqual(code, 0, f"{kind}: " + "\n".join(host.lines))
+                self.assertFalse(os.path.lexists(rec))
+                self.assertTrue(doctor.engine_ready(settings_mod.build(repo, host, model="qwen4")))
+
+    def test_flash_next_standalone_engine_requires_server_binary(self):
+        s = self.build(model="flash-next")
+        s.engine.parent.mkdir(parents=True, exist_ok=True)
+        s.engine.write_text("#!/bin/sh\n")
+        self.assertFalse(doctor.engine_ready(s), "standalone engine without build/crucible must not be ready")
+        s.server.write_text("#!/bin/sh\n")
+        self.assertTrue(doctor.engine_ready(s))
+
+    def test_l2_dead_code_removed_and_cmake_checked_for_source_builds(self):
+        self.assertFalse(hasattr(doctor, "engine_missing_fix"))
+        self.assertNotIn("SPLIT=0", (ROOT / "tools/crucible_cli/steps.py").read_text())
+        self.assertNotIn("SPLIT=0", (ROOT / "tools/crucible_cli/update.py").read_text())
+        host = self.host(tools=("make", "g++", "git", "sudo"))
+        checks = {r.id: r for r in doctor.run_checks(host, self.build(host, model="qwen4"))}
+        self.assertEqual(checks["tool-cmake"].status, "fail")
+        host_ok = self.host(tools=("make", "cmake", "g++", "git", "sudo"))
+        checks_ok = {r.id: r for r in doctor.run_checks(host_ok, self.build(host_ok, model="qwen4"))}
+        self.assertEqual(checks_ok["tool-cmake"].status, "pass")
+
+    def test_m4_update_source_build_builds_flashnext_plugin_not_monolithic_engine(self):
+        from crucible_update_fakes import World
+        w = World(self, release_engine=False)
+        host = w.host()
+        rc = cli.main(["update", "--yes", "--source-build"], host=host, repo=w.dir)
+        out = "\n".join(host.lines)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(len(w.machine.make_calls), 1)
+        argv, _ = w.machine.make_calls[0]
+        self.assertIn("crucible", argv)
+        self.assertIn("build/lib/libcrucible_flashnext.so", argv)
+        self.assertNotIn("engine", argv)
+        self.assertTrue((w.dir / "build/lib/libcrucible_flashnext.so").is_file())
+
+    def test_m4_install_sh_checks_conversation_cache_disk_for_all_paged_kv_families(self):
+        import test_install_sh as ish
+        env = ish.Env(self)
+        for alias in PAGED_FIVE:
+            with self.subTest(paged=alias):
+                r = env.install("--dry-run", "--model", alias, "--yes")
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertIn("disk for the conversation cache", r.stdout)
+        for alias in STATIC_TWO:
+            with self.subTest(static=alias):
+                r = env.install("--dry-run", "--model", alias, "--yes")
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertNotIn("disk for the conversation cache", r.stdout)
+
+    def _make_synthetic_checkpoint(self, base, alias):
+        ck = base / f"ckpt-{alias}"
+        ck.mkdir(parents=True, exist_ok=True)
+        if alias == "flash-next":
+            (ck / "config.json").write_text(json.dumps({"model_type": "qwen4_exp"}))
+        elif alias == "qwen4":
+            (ck / "config.json").write_text(json.dumps({"model_type": "qwen4_moe", "text_config": {"hidden_size": 2048}}))
+        elif alias == "deepseek":
+            (ck / "config.json").write_text(json.dumps({
+                "model_type": "deepseek_v41",
+                "text_config": {"model_type": "deepseek_v41_text"},
+            }))
+        elif alias == "glm5":
+            (ck / "config.json").write_text(json.dumps({
+                "model_type": "glm5_next",
+                "text_config": {"model_type": "glm5_next_text"},
+            }))
+        elif alias == "inkling2":
+            (ck / "config.json").write_text(json.dumps({
+                "model_type": "inkling2_loop",
+                "eos_token_id": 200006,
+                "text_config": {
+                    "model_type": "inkling2_loop_text",
+                    "model_max_length": 1_048_576,
+                    "hidden_size": 2304,
+                    "num_hidden_layers": 24,
+                    "num_key_value_heads": 8,
+                    "head_dim": 128,
+                    "sliding_window_size": 1024,
+                    "sconv_kernel_size": 4,
+                    "local_layer_ids": [0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 12, 13, 14, 15, 16, 18, 19, 20, 21, 22],
+                    "loop_config": {"core_start": 6, "core_end": 18, "num_passes": 3, "gate_rank": 64},
+                },
+            }))
+        elif alias == "muse-glimmer":
+            (ck / "config.json").write_text(json.dumps({
+                "model_type": "muse_glimmer",
+                "text_config": {"model_type": "muse_glimmer_text"},
+            }))
+        elif alias == "nemochonk":
+            (ck / "tekken.json").write_text("{}")
+            (ck / "params.json").write_text(json.dumps({
+                "dim": 3072,
+                "n_layers": 72,
+                "vocab_size": 262_144,
+                "gdp": {"num_householder": 3},
+                "moe": {"num_experts": 512},
+                "converted": {"PackMxfp4RoutedExperts": True},
+            }))
+        else:
+            raise AssertionError(f"unknown alias {alias}")
+        return ck
 
     def test_real_crucible_binary_accepts_unified_flags_for_all_seven_families(self):
-        """When build/crucible exists, verify its real Rust CLI parser accepts every unified argv across all 7 families."""
+        """Run real build/crucible serve on synthetic valid checkpoints so family detection and CLI validation run."""
         import subprocess
         crucible_bin = ROOT / "build/crucible"
         if not crucible_bin.is_file():
@@ -277,18 +487,56 @@ class UnifiedSourceBuildTest(Case):
         home.mkdir(exist_ok=True)
         for alias in ALL_SEVEN:
             with self.subTest(alias=alias):
+                ck = self._make_synthetic_checkpoint(self.t, alias)
                 s = self.build(model=alias)
                 s.repo = ROOT
-                s.model_path = str(self.t / "missing-ckpt")
+                s.model_path = str(ck)
                 env, argv = launch.server_command(s, is_plugin_bundle=True)
                 argv[0] = str(crucible_bin)
-                argv[2] = str(self.t / "missing-ckpt")
+                argv[2] = str(ck)
                 proc = subprocess.run(
                     argv, cwd=ROOT, capture_output=True, text=True, timeout=60,
                     env={**launch.process_env(os.environ, env), "HOME": str(home), "CRUCIBLE_NO_UPDATE_CHECK": "1"},
                 )
-                self.assertNotEqual(proc.returncode, 2, f"{alias}: {proc.stderr[-400:]}")
+                self.assertNotEqual(proc.returncode, 2, f"{alias}: {proc.stderr[-500:]}")
                 self.assertNotIn("unrecognized arguments", proc.stderr)
+
+    def test_real_crucible_binary_accepts_zero_cache_state_dir_for_deepseek_and_glm5(self):
+        """C1: deepseek and glm5 paged-KV pools accept --state-dir and --host-reserve-mib when --conversation-cache-mib 0."""
+        import subprocess
+        crucible_bin = ROOT / "build/crucible"
+        if not crucible_bin.is_file():
+            self.skipTest("build/crucible not built")
+        home = self.t / "home"
+        sd = home / ".cache/crucible/states"
+        sd.mkdir(parents=True, exist_ok=True)
+        run_env = {**os.environ, "HOME": str(home), "CRUCIBLE_NO_UPDATE_CHECK": "1"}
+        for alias in ("deepseek", "glm5"):
+            ck = self._make_synthetic_checkpoint(self.t, alias)
+            for extra in (
+                ["--conversation-cache-mib", "0", "--state-dir", str(sd)],
+                ["--conversation-cache-mib", "0", "--host-reserve-mib", "6144", "--state-dir", str(sd)],
+            ):
+                with self.subTest(alias=alias, extra=extra):
+                    proc = subprocess.run(
+                        [str(crucible_bin), "serve", str(ck), *extra],
+                        cwd=ROOT, capture_output=True, text=True, timeout=60, env=run_env,
+                    )
+                    self.assertNotEqual(proc.returncode, 2, f"{alias} {extra}: {proc.stderr[-500:]}")
+        # H2 live parity: qwen4 (1M native) accepts --ctx 524288 --state-dir, flash-next (262K native) rejects it.
+        q4_ck = self._make_synthetic_checkpoint(self.t, "qwen4")
+        fn_ck = self._make_synthetic_checkpoint(self.t, "flash-next")
+        r_q4 = subprocess.run(
+            [str(crucible_bin), "serve", str(q4_ck), "--ctx", "524288", "--state-dir", str(sd)],
+            cwd=ROOT, capture_output=True, text=True, timeout=60, env=run_env,
+        )
+        self.assertNotEqual(r_q4.returncode, 2, r_q4.stderr[-500:])
+        r_fn = subprocess.run(
+            [str(crucible_bin), "serve", str(fn_ck), "--ctx", "524288", "--state-dir", str(sd)],
+            cwd=ROOT, capture_output=True, text=True, timeout=60, env=run_env,
+        )
+        self.assertEqual(r_fn.returncode, 2, r_fn.stderr[-500:])
+        self.assertIn("CRUCIBLE_ROPE_MODE=auto:2", r_fn.stderr)
 
 
 if __name__ == "__main__":

@@ -242,8 +242,8 @@ def build_tools_fix(distro=None):
     """Distro-specific build tool install guidance."""
     if distro is None or distro.id == "linux":
         return (
-            "Install the build tools: Arch: sudo pacman -S --needed base-devel git. "
-            "Ubuntu or Debian: sudo apt install build-essential git. Fedora: sudo dnf install make gcc-c++ git."
+            "Install the build tools: Arch: sudo pacman -S --needed base-devel cmake git. "
+            "Ubuntu or Debian: sudo apt install build-essential cmake git. Fedora: sudo dnf install make gcc-c++ cmake git."
         )
     if distro.immutable:
         return (
@@ -251,35 +251,40 @@ def build_tools_fix(distro=None):
             "layering host compilers, or build inside a distrobox container."
         )
     if distro.id == "arch":
-        return "On Arch Linux: sudo pacman -S --needed base-devel git"
+        return "On Arch Linux: sudo pacman -S --needed base-devel cmake git"
     if distro.id in ("ubuntu", "debian"):
-        return f"On {distro.name}: sudo apt install build-essential git"
-    return "On Fedora: sudo dnf install make gcc-c++ git"
+        return f"On {distro.name}: sudo apt install build-essential cmake git"
+    return "On Fedora: sudo dnf install make gcc-c++ cmake git"
 
 
-def engine_missing_fix(s):
-    """Clear step-by-step guidance when the engine binary is missing."""
-    return (
-        f"The engine binary {s.engine} is missing. Choose one path:\n"
-        "  1. Prebuilt release binary (recommended): install a release with install.sh, then run "
-        "./crucible setup --private-runtime yes for the isolated ROCm runtime.\n"
-        "  2. Local source build: run ./crucible setup (or run make with a system ROCm compiler hipcc)."
-    )
+def _release_record_damaged(repo, rel=None):
+    """True when build/engine/release.json exists (including a broken symlink) but does not verify."""
+    from . import release as release_mod
+    rel = release_engine(repo) if rel is None else rel
+    return rel is None and os.path.lexists(Path(repo) / release_mod.RECORD)
+
+
+def _damaged_release_result(s):
+    from . import release as release_mod
+    rec = s.repo / release_mod.RECORD
+    fix = (plugin_fix(s) if s.entry is not None else
+           "Reinstall the release with install.sh, or remove build/engine/release.json and run ./crucible setup.")
+    return [CheckResult("engine", "Engine is built", "fail",
+                        f"{rec} is damaged or does not match the installed files", fix, ("start",))]
 
 
 def engine_ready(s, rel=None):
     """True when the server can load an engine for the model: a verified release, a local build of the family plugin,
     or (for legacy Flash-Next builds) the standalone engine binary. A damaged release record fails closed."""
-    from . import release as release_mod
     rel = release_engine(s.repo) if rel is None else rel
-    if rel is None and (s.repo / release_mod.RECORD).exists():
+    if _release_record_damaged(s.repo, rel):
         return False
     if s.entry is None:
-        return bool(rel) or s.server.is_file() or s.engine.exists()
+        return bool(rel) or s.server.is_file()
     if s.server.is_file() and s.plugin.is_file():
         return True
     if s.flashnext:
-        return bool(rel) or s.engine.exists()
+        return bool(rel) or (s.server.is_file() and s.engine.is_file())
     return False
 
 
@@ -297,6 +302,8 @@ def plugin_fix(s):
 
 def _plugin_results(s, rel):
     title = "Engine is built"
+    if _release_record_damaged(s.repo, rel):
+        return _damaged_release_result(s)
     if engine_ready(s, rel):
         found = f"release engine {rel['tag']}" if rel else (str(s.plugin) if s.plugin.is_file() else str(s.engine))
         return [CheckResult("engine", title, "pass", found)]
@@ -309,9 +316,11 @@ def _plugin_results(s, rel):
 def engine_results(s, rel=None):
     """Accept a verified plugin release, a built family plugin, or a legacy standalone Flash-Next build."""
     rel = release_engine(s.repo) if rel is None else rel
+    if _release_record_damaged(s.repo, rel):
+        return _damaged_release_result(s)
     if s.entry is None:
-        if rel or s.server.is_file() or s.engine.exists():
-            detail = f"release engine {rel['tag']}" if rel else (str(s.server) if s.server.is_file() else str(s.engine))
+        if engine_ready(s, rel):
+            detail = f"release engine {rel['tag']}" if rel else str(s.server)
             return [CheckResult("engine", "Engine is built", "pass", detail)]
         return [CheckResult("engine", "Engine is built", "skip",
                             f"no engine file at {s.server}: install a release with install.sh, or choose a model and let setup build it")]
@@ -1401,8 +1410,8 @@ def run_checks(host, s, measure=False, offer_private_runtime=True, nvme_read_che
             ("start",))
 
     # Build tools
-    for id_, names, level in (("tool-make", ("make",), "fail"), ("tool-cxx", ("g++", "c++", "clang++"), "warn"),
-                              ("tool-git", ("git",), "warn")):
+    for id_, names, level in (("tool-make", ("make",), "fail"), ("tool-cmake", ("cmake",), "fail"),
+                              ("tool-cxx", ("g++", "c++", "clang++"), "warn"), ("tool-git", ("git",), "warn")):
         found = next((n for n in names if host.which(n)), None)
         title = f"{'/'.join(names)} installed"
         if found:
@@ -1411,7 +1420,7 @@ def run_checks(host, s, measure=False, offer_private_runtime=True, nvme_read_che
             add(id_, title, "skip", NOT_NEEDED)
         else:
             add(id_, title, level, f"{names[0]} not found", build_tools_fix(distro),
-                ("build", "start") if id_ == "tool-make" else ())
+                ("build", "start") if id_ in ("tool-make", "tool-cmake") else ())
 
     # Memory
     total = _meminfo(host, "MemTotal")
@@ -1525,7 +1534,7 @@ def run_checks(host, s, measure=False, offer_private_runtime=True, nvme_read_che
             why = "no local SSD detected for the default folder"
         add("state-dir", "State folder", "skip", f"the conversation cache stays in memory ({why})")
         if s.nvme_engram:
-            _disk_speed(host, s, add, measure, target=s.ckpt or s.model_folder, for_engram=True)
+            _disk_speed(host, s, add, measure, target=s.model_folder, for_engram=True)
     _nvme_health_check(host, s, add, _proc_mounts(host))
     _nvme_read_rate_check(host, s, add, measure, nvme_read_check)
 

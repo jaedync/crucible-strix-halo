@@ -116,6 +116,8 @@ class Base(unittest.TestCase):
         (s.work / "config.json").write_text(json.dumps({"pack": s.pack}))
         s.venv_python.parent.mkdir(parents=True, exist_ok=True)
         s.venv_python.write_text("#!/bin/sh\n")
+        s.server.parent.mkdir(parents=True, exist_ok=True)
+        s.server.write_text("#!/bin/sh\n")
         s.engine.parent.mkdir(parents=True, exist_ok=True)
         s.engine.write_text("#!/bin/sh\n")
         target = s.ckpt or s.pack_folder

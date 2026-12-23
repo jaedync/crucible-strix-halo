@@ -513,10 +513,13 @@ class NoModelByDefaultTest(InstallTestCase):
         self.assertEqual(self.w.calls("curl"), [])
 
     def test_the_model_table_is_the_catalog(self):
-        block = re.search(r'^MODEL_TABLE="\n(.*?)\n"$', INSTALL.read_text(), re.S | re.M).group(1)
+        text = INSTALL.read_text()
+        block = re.search(r'^MODEL_TABLE="\n(.*?)\n"$', text, re.S | re.M).group(1)
         packs = self.packs()
         want = [f"{m.alias} {m.min_ram_gb} {m.disk_gb} {m.bpw if m.family == packs.FLASHNEXT else '-'}" for m in packs.CATALOG]
         self.assertEqual(block.splitlines(), want)
+        paged = re.search(r'^PAGED_KV_MODELS="([^"]+)"$', text, re.M).group(1).split()
+        self.assertEqual(paged, [m.alias for m in packs.CATALOG if m.paged_kv])
 
     def test_the_dry_run_names_what_comes_next(self):
         r = self.w.install("--dry-run")

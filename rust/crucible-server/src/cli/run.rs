@@ -665,6 +665,7 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
     let qsa = matches!(family.model, ModelFamily::Qwen4Moe | ModelFamily::Qwen4Dense | ModelFamily::FlashNext);
     let static_backend = serial || m.s.env_os("CRUCIBLE_LOOP_ADAPTER").is_some();
     let paged_qsa = qsa && !static_backend && args.int("short_streams").unwrap_or(0) == 0;
+    let paged_kv_pool = paged_qsa || (!serial && matches!(family.model, ModelFamily::DeepseekV41 | ModelFamily::Glm));
     if args.get("conversation_cache_mib").is_none() {
         let cache = if qsa {
             super::uma_fit::qsa_cache_mib(paged_qsa, args.str("pd_config").is_some())
@@ -880,7 +881,7 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
     }
     let memory_reserve_mib = memory_reserve_gib.map(|g| g * 1024);
     let mut host_reserve = args.int("host_reserve_mib");
-    let pool_uses_host_reserve = paged_qsa || matches!(family.model, ModelFamily::NemoChonk | ModelFamily::DeepseekV41);
+    let pool_uses_host_reserve = paged_kv_pool || family.model == ModelFamily::NemoChonk;
     if host_reserve.is_some_and(|h| (conversation_cache_mib == 0 && !pool_uses_host_reserve) || !(1024..=MAX_CONVERSATION_CACHE_MIB).contains(&h)) {
         return Err(m.error(&format!(
             "--host-reserve-mib needs --conversation-cache-mib and a value in [1024,{MAX_CONVERSATION_CACHE_MIB}]"
@@ -938,7 +939,7 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
         (None, None, Some(mem)) => Some(mem),
         (None, None, None) => None,
     };
-    let has_cache = conversation_cache_mib != 0 || paged_qsa;
+    let has_cache = conversation_cache_mib != 0 || paged_kv_pool;
     if args.int("session_replay").is_some_and(|v| v != 0) && !has_cache {
         return Err(m.error("--session-replay needs --conversation-cache-mib"));
     }
@@ -1334,7 +1335,7 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
         m.say("Warning: SSD daily write protection is disabled. Writes to --state-dir have no daily limit.");
     }
     // The paged pool can reuse prefixes without host snapshots.
-    if !hy4 && !paged_qsa && family.model != ModelFamily::NemoChonk {
+    if !hy4 && !paged_kv_pool && family.model != ModelFamily::NemoChonk {
         if let Some(notice) = conversation_cache_notice(conversation_cache_mib) {
             m.say(&notice);
         }

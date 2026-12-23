@@ -347,14 +347,21 @@ class UpdateRunner(Runner):
             m.make_calls.append((argv, str(cwd)))
             if m.fail_make:
                 return hostmod.Result(2, m.fail_make if isinstance(m.fail_make, str) else "error: build failed")
-            exe = Path(cwd) / "build/engine/crucible"
-            exe.parent.mkdir(parents=True, exist_ok=True)
-            exe.write_text("#!/bin/sh\necho built\n")
-            exe.chmod(0o755)
+            if "engine" in argv:
+                exe = Path(cwd) / "build/engine/crucible"
+                exe.parent.mkdir(parents=True, exist_ok=True)
+                exe.write_text("#!/bin/sh\necho built\n")
+                exe.chmod(0o755)
             if "crucible" in argv:
                 srv = Path(cwd) / "build/crucible"
+                srv.parent.mkdir(parents=True, exist_ok=True)
                 srv.write_text("#!/bin/sh\necho built-crucible\n")
                 srv.chmod(0o755)
+            for arg in argv:
+                if arg.startswith("build/lib/libcrucible_") and arg.endswith(".so"):
+                    so = Path(cwd) / arg
+                    so.parent.mkdir(parents=True, exist_ok=True)
+                    so.write_text("built-plugin\n")
             return hostmod.Result(0, "")
         if name in ("ldconfig",):
             return hostmod.Result(0, "")
