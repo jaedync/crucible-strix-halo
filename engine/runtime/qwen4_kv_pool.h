@@ -422,6 +422,12 @@ class QsaUnifiedKvController {
     }
   }
 
+  // The later rows of the slot do not belong to its tenant. Its finished blocks stay shared; no later block becomes so.
+  void StopSharing(int slot) {
+    auto& entry = slots_.at(size_t(slot));
+    if (entry.active && entry.cache_control == "auto") entry.cache_control = "refresh";
+  }
+
   // Canonicalizes completed 64-token blocks after prefill writes finish into private pages (Phase 2B C3).
   void CanonicalizeCompleted(int slot, size_t written_tokens) {
     auto& entry = slots_.at(size_t(slot));

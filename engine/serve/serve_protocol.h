@@ -65,6 +65,7 @@ struct ServeRequest : DecodePolicy, sampling::Phases {
   RopeMode rope = RopeMode::Plain;
   StateTenant plain_tenant = kLocalTenant;  // the tenant before the mode (Way A crossing count only)
   StateTenant base_tenant = kLocalTenant;   // the tenant before addon and RoPE derivation
+  StateTenant wire_tenant = kLocalTenant;   // the tenant of the request line, before any derivation
 };
 // The constraint object of the request line: {"kind": ..., "spec": "<JSON text>", "reasoning": 0|1, "require_answer": 0|1}.
 inline ConstraintSpec ParseConstraintSpec(st::Scanner& scanner) {
@@ -278,6 +279,7 @@ inline ServeRequest ParseServeRequest(const std::string& line, int ctx, const De
     if (!parsed) throw ServeTenantError("tenant must be 64 hex characters");
     request.tenant = *parsed;
   }
+  request.wire_tenant = request.tenant;
   request.tenant = PhaseTenant(request.tenant, request);
   request.base_tenant = request.tenant;
   request.tenant = DeriveAddonTenant(request.tenant, request.addons);

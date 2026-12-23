@@ -314,21 +314,25 @@ void TestRefusalsKeepTheSlotHeld() {
 // Rows that ran with one expert count must not belong to a request that names another one.
 void TestAnAppendKeepsTheThinkingRoute() {
   Rig rig(1);
-  auto first = Request(3, 12);
-  first.think_moe_top_k = 12;
-  first.in_thinking = true;
-  first.think_end_id = 14;
-  first.pause_at = 4;
+  // The request lines of the server: the parser puts the phases in the state tenant, and the close changes them.
+  const auto wire = [](const std::vector<int>& ids, const std::string& phases) {
+    std::string line = R"({"ids":[)";
+    for (size_t i = 0; i < ids.size(); ++i) line += (i ? "," : "") + std::to_string(ids[i]);
+    return ParseServeRequest(line + R"(],"max_tokens":12,"spec":0,"think_moe_top_k":12,"think_end_id":14,)" + phases + "}", 64);
+  };
+  const auto first = wire({3}, R"("in_thinking":1,"pause_at":4)");
   rig.session.Open(5, first, true);
   const auto thought = rig.Prompt(5);
   CHECK(thought.size() == 4 && rig.held.size() == 1);
-  auto next = first;
-  next.pause_at = 0;
-  next.ids.insert(next.ids.end(), thought.begin(), thought.end());
-  next.ids.push_back(14);
-  next.in_thinking = false;
-  next.think_moe_end = int64_t(next.ids.size());
-  auto bad = next;
+  auto ids = first.ids;
+  ids.insert(ids.end(), thought.begin(), thought.end());
+  ids.push_back(14);
+  const std::string closed = R"("in_thinking":0,"think_moe_end":)" + std::to_string(ids.size() - 1);
+  const auto next = wire(ids, closed);
+  CHECK(next.tenant != first.tenant);
+  auto bad = wire(ids, closed + R"(,"tenant":")" + std::string(64, 'a') + "\"");
+  Refused([&] { rig.session.Append(5, bad); }, "cannot change the tenant");
+  bad = next;
   bad.think_moe_top_k = 16;
   Refused([&] { rig.session.Append(5, bad); }, "cannot change");
   bad = next;

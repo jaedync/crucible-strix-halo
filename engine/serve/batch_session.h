@@ -1127,6 +1127,8 @@ class BatchSession {
     state->diag.miss = "none";
     const bool grown = DeviceUpdate([&] {
       if (kv_pool_ && !kv_pool_->ExtendPrompt(slot, std::span<const int>(request.ids).subspan(live))) return false;
+      // The pool files the pages of the slot under the tenant of its open. The answer of a routed thought has another.
+      if (kv_pool_ && request.tenant != old.options.tenant) kv_pool_->StopSharing(slot);
       if (cache_.request) cache_.request(id);
       Request& owned = *state;
       active_.at(id) = std::move(state);
@@ -2955,7 +2957,11 @@ class BatchSession {
     if (ids.size() <= prompt + old.output.size() || !std::equal(old.options.ids.begin(), old.options.ids.end(), ids.begin()) ||
         !std::equal(old.output.begin(), old.output.end(), ids.begin() + std::ptrdiff_t(prompt)))
       throw RecoverableOpenError("append must extend the tokens of the held request");
-    if (request.tenant != old.options.tenant || request.rope != old.options.rope || !request.pd_ticket.empty() ||
+    // The tenant of a routed request names its phases (PhaseTenant), and the close of the thought changes them. The
+    // route check below covers those, so the tenants of the two lines must match before that step.
+    const bool routed = request.think_moe_top_k != 0, same_tenant = request.tenant == old.options.tenant;
+    if (request.wire_tenant != old.options.wire_tenant || (!routed && !same_tenant) ||
+        request.rope != old.options.rope || !request.pd_ticket.empty() ||
         request.cache_control != old.options.cache_control || RequestAddons(request) != RequestAddons(old.options) ||
         !std::equal(request.images.begin(), request.images.end(), old.options.images.begin(), old.options.images.end(),
                     [](const ImageInput& a, const ImageInput& b) {
@@ -2966,7 +2972,7 @@ class BatchSession {
     const size_t live = prompt + old.output.size() - 1;
     if (request.think_moe_top_k != old.options.think_moe_top_k ||
         request.think_moe_alpha_norm != old.options.think_moe_alpha_norm ||
-        (request.think_moe_top_k && old.phase == sampling::Phase::Thinking && request.think_moe_end < int64_t(live)))
+        (!same_tenant && (old.phase != sampling::Phase::Thinking || request.think_moe_end < int64_t(live))))
       throw RecoverableOpenError("append cannot change the experts of the held request's rows");
   }
   void ValidateRequest(const ServeRequest& request) const {
