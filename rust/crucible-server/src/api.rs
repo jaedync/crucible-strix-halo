@@ -106,6 +106,7 @@ pub struct ServerDefaults {
     pub max_tokens: MaxDefault,
     pub spec: i64,
     pub max_spec: i64,
+    pub sampled_spec_cap: Option<i64>,
     pub presence_penalty: f64,
     pub frequency_penalty: f64,
     pub repetition_penalty: f64,
@@ -125,6 +126,7 @@ impl Default for ServerDefaults {
             max_tokens: MaxDefault::Count(128),
             spec: 7,
             max_spec: 7,
+            sampled_spec_cap: None,
             presence_penalty: 0.0,
             frequency_penalty: 0.0,
             repetition_penalty: 1.0,
@@ -935,7 +937,11 @@ pub(crate) fn validate_with_recipe(
     };
     // At positive temperatures the extra verification rows cost more than
     // the passes they save. Only change the fallback, not an explicit depth.
-    let spec_default = Value::Int(if nemochonk && temperature > 0.0 { defaults.spec.min(3) } else { defaults.spec });
+    let spec_default = Value::Int(if temperature > 0.0 {
+        defaults.sampled_spec_cap.map_or(defaults.spec, |cap| defaults.spec.min(cap))
+    } else {
+        defaults.spec
+    });
     let spec_value = get_or(body, "spec", &spec_default);
     if defaults.max_spec == 0 && matches!(spec_value, Value::Int(s) if *s > 0) {
         return Err(ApiError::param("spec: this model has no draft head. Send spec 0 or no spec.", "spec"));
@@ -1124,4 +1130,26 @@ pub(crate) fn validate_with_recipe(
     r.repetition_penalty = penalties[2];
     resolve_phase_sampling(&mut r, &controls, o.vocab, output_preset)?;
     Ok((r, rules))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sampled_spec_cap_applies_without_family_boolean() {
+        let mut options = ValidateOptions::new("generic-model");
+        options.defaults = ServerDefaults {
+            temperature: 1.0,
+            spec: 5,
+            max_spec: 5,
+            sampled_spec_cap: Some(3),
+            ..Default::default()
+        };
+        let check = |body| validate_request(&Value::Dict(body), "completion", &options).unwrap().spec;
+        assert_eq!(check(crate::dict! {"prompt" => "a"}), 3);
+        assert_eq!(check(crate::dict! {"prompt" => "a", "temperature" => 0}), 5);
+        assert_eq!(check(crate::dict! {"prompt" => "a", "temperature" => 0.01}), 3);
+        assert_eq!(check(crate::dict! {"prompt" => "a", "temperature" => 1, "spec" => 5}), 5);
+    }
 }

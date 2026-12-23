@@ -44,6 +44,8 @@ pub struct BatchOptions {
     pub output_timeout: f64,
     pub prefill: Option<i64>,
     pub conversation_cache_mib: i64,
+    /// True when the engine's paged KV pool supports session replay and prefix caching at
+    /// `conversation_cache_mib == 0` (paged QSA, GLM-5.3, DeepSeek-V4.1; false for NemoChonk).
     pub paged_kv_pool: bool,
     pub short_streams: i64,
     pub short_ctx: i64,

@@ -344,9 +344,8 @@ fn qwen4_dense_uma_fit_zero_config_and_plugin_routing_end_to_end() {
     fs::write(dir.join("ngram_embedding.safetensors"), vec![0u8; 4096]).unwrap();
 
     let fp = measure_checkpoint_with(&dir, false);
-    assert!(fp.is_qwen4);
-    assert!(fp.is_qwen4_dense);
-    assert!(!fp.is_hy4);
+    assert_eq!(fp.family, crucible_server::cli::family::FamilyId::Qwen4Dense);
+    assert!(fp.family.is_qwen4());
     assert_eq!(fp.ple_bytes, 0, "dense checkpoint must never charge PLE bytes");
     assert_eq!(fp.weights_bytes, 16_106_127_360);
     assert!(fp.slot_256k_bytes > 800_000_000 && fp.slot_256k_bytes < 1_000_000_000);

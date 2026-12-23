@@ -3,7 +3,8 @@
 //! collaborator goes through the Startup trait; the Python names stay in the comments.
 use super::api_key::{self, EXIT_BAD_KEY_FILE};
 use super::argparse::{Arg, Parser};
-use super::defaults::{Field, ModelFamily, PyDefaults};
+use super::defaults::{Field, PyDefaults};
+use super::family::{detect_family, format_family_list, FamilyId, KvPoolKind, VisionTemplate};
 use super::formats::{self, Num};
 use super::ip::Ip;
 use super::memory_fit;
@@ -11,7 +12,7 @@ use super::options::{self, normalize_path, Args};
 use super::sd_notify::{Notifier, Watchdog, WatchdogOptions};
 use super::startup::{Call, Class, Flow, Raised, Startup, Stream, A, R};
 use crate::api::{MAX_COUNT, MAX_MTP_WINDOW};
-use crate::rope::{self, ROPE_ENV, ROPE_NATIVE_POSITIONS, YARN_REPLY_RESERVE};
+use crate::rope::{self, ROPE_ENV, YARN_REPLY_RESERVE};
 use crucible_chat::Value;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -40,8 +41,6 @@ pub const MAX_ALL: &str = "max";
 /// Default served model ID when no model name is detected or passed, and backwards-compatible
 /// request alias when `--model-id` is omitted and defaults to the detected model name.
 pub const DEFAULT_MODEL_ID: &str = "crucible";
-/// request.MTP_WINDOW
-const MTP_WINDOW: i64 = crate::request::MTP_WINDOW;
 
 /// Resolve `(model_id, model_aliases)` from an optional explicit `--model-id` and `model_name`.
 /// When `--model-id` is omitted and a model name is known, serve that name and accept `"crucible"`
@@ -78,11 +77,11 @@ pub fn conversation_cache_notice(conversation_cache_mib: i64) -> Option<String> 
 }
 
 // A backend can cache prompt chunks without saving the exact end of a tool reply.
-fn extend_tool_tails(explicit: Option<i64>, replay: i64, glm5next: bool) -> Result<bool, &'static str> {
+fn extend_tool_tails(explicit: Option<i64>, replay: i64, default_on: bool) -> Result<bool, &'static str> {
     if explicit.is_some_and(|v| v != 0) && replay == 0 {
         return Err("--extend-tool-tails needs session replay (a conversation cache)");
     }
-    Ok(explicit.map_or(replay != 0 && !glm5next, |v| v != 0))
+    Ok(explicit.map_or(replay != 0 && default_on, |v| v != 0))
 }
 
 /// ngram_notice: warn before model loading when the table uses the engine's default GPU placement.
@@ -90,9 +89,9 @@ pub fn ngram_notice(ple_host: Option<&str>) -> Option<&'static str> {
     ngram_notice_for_family(ple_host, false)
 }
 
-/// Family-aware n-gram PLE notice: Qwen4-27B dense has no PLE table, so suppress the warning.
-pub fn ngram_notice_for_family(ple_host: Option<&str>, qwen4_dense: bool) -> Option<&'static str> {
-    if qwen4_dense || ple_host == Some("1") {
+/// Family-aware n-gram PLE notice: suppress the warning for families without a PLE table.
+pub fn ngram_notice_for_family(ple_host: Option<&str>, no_ple_table: bool) -> Option<&'static str> {
+    if no_ple_table || ple_host == Some("1") {
         return None;
     }
     Some(
@@ -253,9 +252,52 @@ pub(super) fn home_of(user: Option<&str>) -> Option<String> {
 }
 
 struct Family {
-    model: ModelFamily,
+    model: FamilyId,
     hy4_engine_options: Vec<String>,
     native_positions: i64,
+}
+
+/// Validate shared family-gated CLI flags against [`super::family::FAMILY_CAPABILITIES`].
+pub(super) fn validate_family_flags(family: FamilyId, args: &Args) -> Result<(), String> {
+    let caps = family.caps();
+    if args.get("dflash").str().is_some() {
+        if !caps.supports_dflash {
+            let supported = format_family_list(|c| c.supports_dflash);
+            return Err(format!("--dflash is only supported for {supported} checkpoints"));
+        }
+        if caps.dflash_batch_only && args.flag("serial") {
+            return Err(format!("{} DFlash requires the batch plugin. Remove --serial.", family.display_name()));
+        }
+    }
+    if args.get("lora").str().is_some() && !caps.supports_lora {
+        return Err("--lora is only supported for Flash-Next and Qwen4 MoE checkpoints".into());
+    }
+    if (args.str("ablate").is_some() || args.str("ablate_mode").is_some()) && !caps.supports_ablate {
+        return Err(format!("--ablate is not supported for {} checkpoints", family.display_name()));
+    }
+    if (args.int("moe_top_k").is_some() || args.flag("moe_alpha_norm")) && !caps.supports_startup_moe_override {
+        return Err(format!(
+            "--moe-top-k and --moe-alpha-norm are not supported for {} checkpoints",
+            family.display_name()
+        ));
+    }
+    if let Some(dt @ ("q8" | "q8-q4_1")) = args.str("kv_cache_dtype").as_deref() {
+        if !caps.supports_kv_cache_quant {
+            return Err(format!(
+                "--kv-cache-dtype {dt} is only supported for Qwen4 MoE and Flash-Next checkpoints"
+            ));
+        }
+    }
+    if args.flag("serial") && !caps.supports_serial {
+        return Err(format!("--serial is not supported for {} checkpoints", family.display_name()));
+    }
+    if args.str("state_dir").is_some() && !caps.supports_state_dir {
+        return Err(format!("--state-dir is not supported for {} checkpoints", family.display_name()));
+    }
+    if family == FamilyId::Hy4 && args.int("mtp_window").is_some_and(|v| v != 0) {
+        return Err("--mtp-window must be 0 or omitted for Hy4-flash checkpoints (Hy4-flash has no draft head)".into());
+    }
+    Ok(())
 }
 
 /// The absolute `--trunk` directory after the checks that need no engine.
@@ -275,24 +317,29 @@ fn check_trunk<S: Startup>(m: &mut Main<S>, raw: &str, is_nemo: bool) -> Result<
 fn hy4_start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Family, Early> {
     m.s.set_engine_explicit(!args.get("engine").is_none());
     let build = m.s.root().join("build/engine");
-    let mut family =
-        Family { model: ModelFamily::Unknown, hy4_engine_options: vec![], native_positions: ROPE_NATIVE_POSITIONS };
     let checkpoint = args.str("checkpoint").unwrap_or_default();
     let ckpt = m.fs(&checkpoint);
-    // Direct crucible-server starts bypass zero_config. Keep an explicit 4096 distinct from omission.
+    let family_id = detect_family(&ckpt);
+    let caps = family_id.caps();
+    // Direct crucible-server starts bypass zero_config. Resolve omitted --mtp-window from the family table.
     if args.int("mtp_window").is_none() {
-        args.set("mtp_window", Arg::Int(crate::request::default_mtp_window(formats::is_qwen4(&ckpt))));
+        args.set("mtp_window", Arg::Int(caps.default_mtp_window));
     }
+    let mut family = Family {
+        model: family_id,
+        hy4_engine_options: vec![],
+        native_positions: caps.default_native_positions,
+    };
     let k4mc = formats::is_k4mc(&ckpt);
     let engram = args.str("hy4_engram");
     let view = args.str("hy4_view");
-    if (engram.is_some() || view.is_some()) && !(k4mc && formats::is_hy4(&ckpt)) {
+    if (engram.is_some() || view.is_some()) && !(k4mc && family_id == FamilyId::Hy4) {
         return Err(
             m.error("--hy4-engram and --hy4-view are for a K4-MC pack (crucible_pack.json format hy4-exl3-mc) only")
         );
     }
     let path_text = |p: PathBuf| normalize_path(&p.to_string_lossy());
-    let is_nemo = super::nemochonk::is_nano(&ckpt);
+    let is_nemo = family_id == FamilyId::NemoChonk;
     if let Some(overlay_raw) = args.str("draft_overlay") {
         if !is_nemo {
             return Err(m.error("--draft-overlay is only supported for NemoChonk checkpoints"));
@@ -323,233 +370,108 @@ fn hy4_start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Family, Ear
         let trunk = check_trunk(m, &raw, is_nemo)?;
         args.set("trunk", Arg::Str(trunk));
     }
-    if is_nemo {
-        // Direct crucible-server starts bypass zero_config. Check the final options and current free memory too.
-        let meminfo = std::fs::read_to_string("/proc/meminfo").map_err(|e| m.error(&format!("/proc/meminfo: {e}")))?;
-        let host = super::nemochonk::host_from_meminfo(&meminfo).map_err(|msg| m.error(&msg))?;
-        let host = super::uma_fit::cap_host(host, Path::new("/proc"), Path::new("/sys"));
-        let layout = super::nemochonk::preflight(&ckpt, args, &host).map_err(|msg| m.error(&msg))?;
-        if layout.vision_degraded {
-            m.say(formats::VISION_DEGRADED_NOTE);
-        }
-        args.set("vision", Arg::Bool(layout.vision));
-        args.set("host_reserve_mib", Arg::Int(layout.reserve));
-        if args.get("engine").is_none() {
-            args.set("engine", Arg::Str(path_text(build.join("crucible-nemochonk"))));
-        }
-        if args.str("model_name").unwrap_or_default().is_empty() {
-            args.set("model_name", Arg::Str("nemochonk-nano-95b-a7b-preview".into()));
-        }
-        args.set("ctx", Arg::Int(layout.ctx));
-        if args.int("streams").is_none() {
-            args.set("streams", Arg::Int(layout.streams));
-        }
-        if args.int("conversation_cache_mib").is_none() {
-            args.set("conversation_cache_mib", Arg::Int(super::nemochonk::DEFAULT_CACHE_MIB));
-        }
-        args.set("prefill", Arg::Int(super::nemochonk::PREFILL));
-        args.set("slot_checkpoints", Arg::None);
-        family.native_positions = super::nemochonk::MAX_CONTEXT;
-        family.model = ModelFamily::NemoChonk;
-        return Ok(family);
-    }
-    if !formats::is_hy4(&ckpt) {
-        if formats::is_deepseekv41(&ckpt) {
+    // Parse family-specific config.json before applying engine/name defaults.
+    match family_id {
+        FamilyId::DeepseekV41 => {
             let info = formats::deepseekv41_config(&ckpt).map_err(|msg| m.error(&msg))?;
-            if args.get("dflash").str().is_some() {
-                return Err(m.error("--dflash is only supported for Qwen4-35B-A3B checkpoints"));
-            }
-            if args.get("lora").str().is_some() {
-                return Err(m.error("--lora is only supported for Flash-Next and Qwen4 MoE checkpoints"));
-            }
-            if args.str("ablate").is_some() || args.str("ablate_mode").is_some() {
-                return Err(m.error("--ablate is not supported for DeepSeek-V4.1 checkpoints"));
-            }
-            if let Some(dt @ ("q8" | "q8-q4_1")) = args.str("kv_cache_dtype").as_deref() {
-                return Err(m.error(&format!("--kv-cache-dtype {dt} is only supported for Qwen4 MoE and Flash-Next checkpoints")));
-            }
-            if args.get("engine").is_none() {
-                args.set("engine", Arg::Str(path_text(build.join(formats::DEEPSEEKV41_ENGINE_NAME))));
-            }
-            if args.str("model_name").unwrap_or_default().is_empty() {
-                args.set("model_name", Arg::Str(formats::DEEPSEEKV41_MODEL_NAME.into()));
-            }
             family.native_positions = info.max_position_embeddings;
-            family.model = ModelFamily::DeepseekV41;
-            return Ok(family);
         }
-        if formats::is_glm5next(&ckpt) {
+        FamilyId::Glm => {
             let info = formats::glm5next_config(&ckpt).map_err(|msg| m.error(&msg))?;
-            if args.get("dflash").str().is_some() {
-                return Err(m.error("--dflash is only supported for Qwen4-35B-A3B checkpoints"));
-            }
-            if args.get("lora").str().is_some() {
-                return Err(m.error("--lora is only supported for Flash-Next and Qwen4 MoE checkpoints"));
-            }
-            if let Some(dt @ ("q8" | "q8-q4_1")) = args.str("kv_cache_dtype").as_deref() {
-                return Err(m.error(&format!("--kv-cache-dtype {dt} is only supported for Qwen4 MoE and Flash-Next checkpoints")));
-            }
-            if args.get("engine").is_none() {
-                args.set("engine", Arg::Str(path_text(build.join(formats::GLM5NEXT_ENGINE_NAME))));
-            }
-            if args.str("model_name").unwrap_or_default().is_empty() {
-                args.set("model_name", Arg::Str(formats::GLM5NEXT_MODEL_NAME.into()));
-            }
             family.native_positions = info.max_position_embeddings;
-            family.model = ModelFamily::Glm;
-            return Ok(family);
         }
-        if formats::is_inkling2(&ckpt) {
+        FamilyId::Inkling => {
             let info = formats::inkling2_config(&ckpt).map_err(|msg| m.error(&msg))?;
-            if args.get("dflash").str().is_some() && args.flag("serial") {
-                return Err(m.error("Inkling 2 DFlash requires the batch plugin. Remove --serial."));
+            family.native_positions = info.max_position_embeddings;
+        }
+        FamilyId::MuseGlimmer => {
+            let info = formats::muse_glimmer_config(&ckpt).map_err(|msg| m.error(&msg))?;
+            family.native_positions = info.max_position_embeddings;
+        }
+        FamilyId::Qwen4Dense => {
+            let info = formats::qwen4_dense_config(&ckpt).map_err(|msg| m.error(&msg))?;
+            family.native_positions = info.max_position_embeddings;
+        }
+        _ => {}
+    }
+    validate_family_flags(family_id, args).map_err(|msg| m.error(&msg))?;
+    if args.get("engine").is_none() {
+        args.set("engine", Arg::Str(path_text(build.join(caps.engine_binary))));
+    }
+    if args.str("model_name").unwrap_or_default().is_empty() {
+        if let Some(default_name) = caps.default_model_name {
+            args.set("model_name", Arg::Str(default_name.into()));
+        }
+    }
+    match family_id {
+        FamilyId::NemoChonk => {
+            // Direct crucible-server starts bypass zero_config. Check the final options and current free memory too.
+            let meminfo =
+                std::fs::read_to_string("/proc/meminfo").map_err(|e| m.error(&format!("/proc/meminfo: {e}")))?;
+            let host = super::nemochonk::host_from_meminfo(&meminfo).map_err(|msg| m.error(&msg))?;
+            let host = super::uma_fit::cap_host(host, Path::new("/proc"), Path::new("/sys"));
+            let layout = super::nemochonk::preflight(&ckpt, args, &host).map_err(|msg| m.error(&msg))?;
+            if layout.vision_degraded {
+                m.say(formats::VISION_DEGRADED_NOTE);
             }
-            if args.get("lora").str().is_some() {
-                return Err(m.error("--lora is only supported for Flash-Next and Qwen4 MoE checkpoints"));
+            args.set("vision", Arg::Bool(layout.vision));
+            args.set("host_reserve_mib", Arg::Int(layout.reserve));
+            args.set("ctx", Arg::Int(layout.ctx));
+            if args.int("streams").is_none() {
+                args.set("streams", Arg::Int(layout.streams));
             }
-            if let Some(dt @ ("q8" | "q8-q4_1")) = args.str("kv_cache_dtype").as_deref() {
-                return Err(m.error(&format!("--kv-cache-dtype {dt} is only supported for Qwen4 MoE and Flash-Next checkpoints")));
+            if args.int("conversation_cache_mib").is_none() {
+                args.set("conversation_cache_mib", Arg::Int(super::nemochonk::DEFAULT_CACHE_MIB));
             }
-            if args.get("engine").is_none() {
-                args.set("engine", Arg::Str(path_text(build.join(formats::INKLING2_ENGINE_NAME))));
-            }
-            if args.str("model_name").unwrap_or_default().is_empty() {
-                args.set("model_name", Arg::Str(formats::INKLING2_MODEL_NAME.into()));
-            }
+            args.set("prefill", Arg::Int(super::nemochonk::PREFILL));
+            args.set("slot_checkpoints", Arg::None);
+        }
+        FamilyId::Inkling => {
             if let Some(rows) = args.int("prefill") {
                 let env = m.s.env("CRUCIBLE_MOE_TOP_K");
                 let k = super::moe_fit::routing_k(args.int("moe_top_k"), env.as_deref());
                 args.set("prefill", Arg::Int(super::moe_fit::inkling_prefill(rows, k)));
             }
-            family.native_positions = info.max_position_embeddings;
-            family.model = ModelFamily::Inkling;
-            return Ok(family);
         }
-        if formats::is_muse_glimmer(&ckpt) {
-            let info = formats::muse_glimmer_config(&ckpt).map_err(|msg| m.error(&msg))?;
-            if args.get("dflash").str().is_some() && args.flag("serial") {
-                return Err(m.error("Muse-Glimmer DFlash requires the batch plugin. Remove --serial."));
+        FamilyId::Hy4 => {
+            if k4mc {
+                let Some(engram) = engram else {
+                    return Err(m.error(
+                        "a K4-MC pack has no Engram tables: give --hy4-engram <the kusuriya pack folder>",
+                    ));
+                };
+                family.hy4_engine_options = vec![
+                    "--view".into(),
+                    view.unwrap_or_else(|| formats::K4MC_VIEWS[0].into()),
+                    "--engram".into(),
+                    engram,
+                ];
             }
-            if args.get("lora").str().is_some() {
-                return Err(m.error("--lora is only supported for Flash-Next and Qwen4 MoE checkpoints"));
+            let set = |d: &str| !args.get(d).is_none();
+            let refused = [
+                ("--conversation-cache-mib", args.int("conversation_cache_mib").is_some_and(|v| v != 0)),
+                ("--short-streams", args.int("short_streams").is_some_and(|v| v != 0)),
+                ("--fit", set("fit")),
+                ("--memory-reserve-gib", set("memory_reserve_gib")),
+                ("--admission-reserve-mib", set("admission_reserve_mib")),
+                ("--prompt-cache-ram-margin-gib", set("prompt_cache_ram_margin_gib")),
+                ("--draft-blocks", set("draft_blocks")),
+                ("--draft-capture", set("draft_capture")),
+            ];
+            for (flag, used) in refused {
+                if used {
+                    return Err(m.error(&format!(
+                        "{flag} is an option of the Flash-Next engine; the Hy4-flash engine (step a) runs one slot with spec 0 and \
+                         no conversation cache"
+                    )));
+                }
             }
-            if args.str("ablate").is_some() || args.str("ablate_mode").is_some() {
-                return Err(m.error("--ablate is not supported for Muse-Glimmer checkpoints"));
-            }
-            if let Some(dt @ ("q8" | "q8-q4_1")) = args.str("kv_cache_dtype").as_deref() {
-                return Err(m.error(&format!("--kv-cache-dtype {dt} is only supported for Qwen4 MoE and Flash-Next checkpoints")));
-            }
-            if args.get("engine").is_none() {
-                args.set("engine", Arg::Str(path_text(build.join(formats::MUSE_GLIMMER_ENGINE_NAME))));
-            }
-            if args.str("model_name").unwrap_or_default().is_empty() {
-                args.set("model_name", Arg::Str(formats::MUSE_GLIMMER_MODEL_NAME.into()));
-            }
-            family.native_positions = info.max_position_embeddings;
-            family.model = ModelFamily::MuseGlimmer;
-            return Ok(family);
-        }
-        if formats::is_qwen4_dense(&ckpt) {
-            let info = formats::qwen4_dense_config(&ckpt).map_err(|msg| m.error(&msg))?;
-            if args.get("dflash").str().is_some() {
-                return Err(m.error("--dflash is only supported for Qwen4-35B-A3B checkpoints"));
-            }
-            if args.get("lora").str().is_some() {
-                return Err(m.error("--lora is only supported for Flash-Next and Qwen4 MoE checkpoints"));
-            }
-            if args.str("ablate").is_some() || args.str("ablate_mode").is_some() {
-                return Err(m.error("--ablate is not supported for Qwen4 dense checkpoints"));
-            }
-            if let Some(dt @ ("q8" | "q8-q4_1")) = args.str("kv_cache_dtype").as_deref() {
-                return Err(m.error(&format!("--kv-cache-dtype {dt} is only supported for Qwen4 MoE and Flash-Next checkpoints")));
-            }
-            if args.int("moe_top_k").is_some() || args.flag("moe_alpha_norm") {
-                return Err(m.error(
-                    "--moe-top-k and --moe-alpha-norm apply only to MoE models; remove them for Qwen4 dense checkpoints",
-                ));
-            }
-            if args.get("engine").is_none() {
-                args.set("engine", Arg::Str(path_text(build.join(formats::QWEN4_ENGINE_NAME))));
-            }
-            if args.str("model_name").unwrap_or_default().is_empty() {
-                args.set("model_name", Arg::Str(formats::QWEN4_DENSE_MODEL_NAME.into()));
-            }
-            family.native_positions = info.max_position_embeddings;
-            family.model = ModelFamily::Qwen4Dense;
-            return Ok(family);
-        }
-        if formats::is_qwen4_moe(&ckpt) {
-            if args.get("engine").is_none() {
-                args.set("engine", Arg::Str(path_text(build.join(formats::QWEN4_ENGINE_NAME))));
-            }
-            if args.str("model_name").unwrap_or_default().is_empty() {
-                args.set("model_name", Arg::Str(formats::QWEN4_MODEL_NAME.into()));
-            }
-            family.native_positions = formats::QWEN4_MAX_POSITION_EMBEDDINGS;
-            family.model = ModelFamily::Qwen4Moe;
-            return Ok(family);
-        }
-        if args.get("dflash").str().is_some() {
-            return Err(m.error("--dflash is only supported for Qwen4-35B-A3B checkpoints"));
-        }
-        if args.get("engine").is_none() {
-            args.set("engine", Arg::Str(path_text(build.join("crucible"))));
-        }
-        if formats::is_flashnext(&ckpt) {
-            family.model = ModelFamily::FlashNext;
-            if args.str("model_name").unwrap_or_default().is_empty() {
-                args.set("model_name", Arg::Str(formats::FLASHNEXT_MODEL_NAME.into()));
+            if !matches!(args.int("streams"), None | Some(1)) {
+                return Err(m.error("the Hy4-flash engine runs one slot (step a): use --streams 1"));
             }
         }
-        return Ok(family);
+        _ => {}
     }
-    if k4mc {
-        let Some(engram) = engram else {
-            return Err(m.error("a K4-MC pack has no Engram tables: give --hy4-engram <the kusuriya pack folder>"));
-        };
-        family.hy4_engine_options =
-            vec!["--view".into(), view.unwrap_or_else(|| formats::K4MC_VIEWS[0].into()), "--engram".into(), engram];
-    }
-    if args.get("engine").is_none() {
-        args.set("engine", Arg::Str(path_text(build.join(formats::HY4_ENGINE_NAME))));
-    }
-    if args.str("model_name").unwrap_or_default().is_empty() {
-        args.set("model_name", Arg::Str(formats::HY4_MODEL_NAME.into()));
-    }
-    if let Some(dt @ ("q8" | "q8-q4_1")) = args.str("kv_cache_dtype").as_deref() {
-        return Err(m.error(&format!("--kv-cache-dtype {dt} is only supported for Qwen4 MoE and Flash-Next checkpoints")));
-    }
-    if args.str("ablate").is_some() || args.str("ablate_mode").is_some() {
-        return Err(m.error("--ablate is not supported for Hy4-flash checkpoints"));
-    }
-    let set = |d: &str| !args.get(d).is_none();
-    let refused = [
-        ("--serial", args.flag("serial")),
-        ("--conversation-cache-mib", args.int("conversation_cache_mib").is_some_and(|v| v != 0)),
-        ("--short-streams", args.int("short_streams").is_some_and(|v| v != 0)),
-        ("--fit", set("fit")),
-        ("--memory-reserve-gib", set("memory_reserve_gib")),
-        ("--admission-reserve-mib", set("admission_reserve_mib")),
-        ("--prompt-cache-ram-margin-gib", set("prompt_cache_ram_margin_gib")),
-        ("--draft-blocks", set("draft_blocks")),
-        ("--draft-capture", set("draft_capture")),
-        ("--dflash", set("dflash")),
-        ("--lora", set("lora")),
-        ("--mtp-window", args.int("mtp_window") != Some(MTP_WINDOW)),
-        ("--state-dir", set("state_dir")),
-    ];
-    for (flag, used) in refused {
-        if used {
-            return Err(m.error(&format!(
-                "{flag} is an option of the Flash-Next engine; the Hy4-flash engine (step a) runs one slot with spec 0 and \
-                 no conversation cache"
-            )));
-        }
-    }
-    if !matches!(args.int("streams"), None | Some(1)) {
-        return Err(m.error("the Hy4-flash engine runs one slot (step a): use --streams 1"));
-    }
-    family.model = ModelFamily::Hy4;
     Ok(family)
 }
 
@@ -584,9 +506,10 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
     }
     let (kv_idle_seconds, kv_cold_seconds, kv_min_segments) = args.kv_pool_controls().map_err(|msg| m.error(msg))?;
     let family = hy4_start(m, args)?;
-    let hy4 = family.model == ModelFamily::Hy4;
+    let caps = family.model.caps();
+    let hy4 = family.model == FamilyId::Hy4;
     let mut expert_fingerprint: Option<String> = None;
-    let expert_stream = if family.model == ModelFamily::DeepseekV41 {
+    let expert_stream = if family.model == FamilyId::DeepseekV41 {
         let checkpoint = m.fs(&args.str("checkpoint").unwrap_or_default());
         let expert_store = match args.str("dsv41_expert_store") {
             Some(raw) if raw.is_empty() => Some(String::new()),
@@ -660,12 +583,18 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
     }
     // Keep the native context unless auto-fit or the caller selected another size.
     if args.get("ctx").is_none() {
-        args.set("ctx", Arg::Int(if hy4 { HY4_CTX_DEFAULT } else { CTX_DEFAULT }));
+        args.set("ctx", Arg::Int(caps.default_ctx));
     }
-    let qsa = matches!(family.model, ModelFamily::Qwen4Moe | ModelFamily::Qwen4Dense | ModelFamily::FlashNext);
+    let qsa = family.model.is_qsa();
     let static_backend = serial || m.s.env_os("CRUCIBLE_LOOP_ADAPTER").is_some();
-    let paged_qsa = qsa && !static_backend && args.int("short_streams").unwrap_or(0) == 0;
-    let paged_kv_pool = paged_qsa || (!serial && matches!(family.model, ModelFamily::DeepseekV41 | ModelFamily::Glm));
+    let short_streams_initial = args.int("short_streams").unwrap_or(0);
+    let paged_pool = match caps.kv_pool {
+        KvPoolKind::QsaPaged => !static_backend && short_streams_initial == 0,
+        KvPoolKind::AlwaysPaged => !serial,
+        KvPoolKind::None => false,
+    };
+    let paged_qsa = qsa && paged_pool;
+    let has_cache_at_zero = paged_pool && caps.has_cache_at_zero;
     if args.get("conversation_cache_mib").is_none() {
         let cache = if qsa {
             super::uma_fit::qsa_cache_mib(paged_qsa, args.str("pd_config").is_some())
@@ -837,7 +766,7 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
     }
     if yarn_reply_reserve.is_some() && rope_reserve.is_none_or(|r| !(1..=MAX_COUNT).contains(&r)) {
         return Err(m.error(&format!(
-            "--yarn-reply-reserve needs a count in [1,{MAX_COUNT}] and a YaRN context (--ctx above 262144 or {ROPE_ENV}=auto:2 \
+            "--yarn-reply-reserve needs a count in [1,{MAX_COUNT}] and a YaRN context (--ctx above {native} or {ROPE_ENV}=auto:2 \
              or auto:4)"
         )));
     }
@@ -850,24 +779,18 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
         )));
     }
     let short_streams = args.int("short_streams").unwrap_or(0);
-    if kv_idle_seconds.is_some() || kv_cold_seconds.is_some() || kv_min_segments != 0 {
-        let fixed_slots = static_backend || short_streams != 0;
-        if serial
-            || matches!(family.model, ModelFamily::Hy4 | ModelFamily::Inkling | ModelFamily::MuseGlimmer)
-            || (qsa && fixed_slots)
-        {
-            return Err(m.error(
-                "--kv-idle-shrink-seconds, --kv-cold-max-idle-seconds and --kv-min-segments require a paged KV pool",
-            ));
-        }
+    if (kv_idle_seconds.is_some() || kv_cold_seconds.is_some() || kv_min_segments != 0) && !paged_pool {
+        return Err(m.error(
+            "--kv-idle-shrink-seconds, --kv-cold-max-idle-seconds and --kv-min-segments require a paged KV pool",
+        ));
     }
     let short_ctx = args.int("short_ctx").unwrap_or(0);
     let streams = args.int("streams");
     if args.flag("dflash_tree") {
-        let valid_inkling = family.model == ModelFamily::Inkling && args.str("dflash").is_some() && streams == Some(1);
-        let valid_muse = family.model == ModelFamily::MuseGlimmer && args.str("dflash").is_some();
-        if !valid_inkling && !valid_muse {
-            return Err(m.error("--dflash-tree requires Inkling 2 (--streams 1) or Muse-Glimmer with --dflash"));
+        let max_tree = caps.dflash_tree_max_streams;
+        let ok = max_tree > 0 && args.str("dflash").is_some() && streams.is_some_and(|s| (1..=max_tree).contains(&s));
+        if !ok {
+            return Err(m.error("--dflash-tree requires Inkling 2 (--streams 1) or Muse-Glimmer (--streams 1..8) with --dflash"));
         }
     }
     if (short_streams != 0 || short_ctx != 0)
@@ -881,10 +804,10 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
     }
     let memory_reserve_mib = memory_reserve_gib.map(|g| g * 1024);
     let mut host_reserve = args.int("host_reserve_mib");
-    let pool_uses_host_reserve = paged_kv_pool || family.model == ModelFamily::NemoChonk;
+    let pool_uses_host_reserve = paged_pool && caps.host_reserve_without_cache;
     if host_reserve.is_some_and(|h| (conversation_cache_mib == 0 && !pool_uses_host_reserve) || !(1024..=MAX_CONVERSATION_CACHE_MIB).contains(&h)) {
         return Err(m.error(&format!(
-            "--host-reserve-mib needs --conversation-cache-mib and a value in [1024,{MAX_CONVERSATION_CACHE_MIB}]"
+            "--host-reserve-mib needs --conversation-cache-mib or a paged KV pool and a value in [1024,{MAX_CONVERSATION_CACHE_MIB}]"
         )));
     }
     if host_reserve.is_none()
@@ -906,8 +829,7 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
     if let Some(margin_gib) = prompt_cache_ram_margin_gib {
         if margin_gib > 0 && (conversation_cache_mib > 0 || paged_qsa) {
             let ple_streaming = m.s.env("CRUCIBLE_PLE_HOST").as_deref() == Some("1")
-                || (!matches!(family.model, ModelFamily::Qwen4Dense | ModelFamily::DeepseekV41)
-                    && super::uma_fit::has_ple_sidecar(&checkpoint_path));
+                || (caps.has_ple_table && super::uma_fit::has_ple_sidecar(&checkpoint_path));
             if ple_streaming {
                 let dec = crate::sched::slot_lru::guard_prompt_cache_ram_margin(
                     crate::sched::slot_lru::PromptCacheRamMarginRequest {
@@ -939,14 +861,14 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
         (None, None, Some(mem)) => Some(mem),
         (None, None, None) => None,
     };
-    let has_cache = conversation_cache_mib != 0 || paged_kv_pool;
+    let has_cache = conversation_cache_mib != 0 || has_cache_at_zero;
     if args.int("session_replay").is_some_and(|v| v != 0) && !has_cache {
-        return Err(m.error("--session-replay needs --conversation-cache-mib"));
+        return Err(m.error("--session-replay needs --conversation-cache-mib or a paged KV pool"));
     }
     // User decision (Oct 4): replay is the default whenever a conversation cache exists.
     let session_replay = args.int("session_replay").unwrap_or(i64::from(has_cache));
     let extend_tool_tails =
-        extend_tool_tails(args.int("extend_tool_tails"), session_replay, family.model == ModelFamily::Glm)
+        extend_tool_tails(args.int("extend_tool_tails"), session_replay, caps.default_extend_tool_tails)
             .map_err(|msg| m.error(msg))?;
     let mut state_dir = args.str("state_dir");
     if let Some(dir) = state_dir.clone() {
@@ -967,12 +889,12 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
     let cache_idle = args.int("cache_idle_minutes");
     if cache_idle.is_some_and(|c| serial || (!has_cache && c != 0) || !(0..=10080).contains(&c)) {
         return Err(
-            m.error("--cache-idle-minutes needs --conversation-cache-mib, a value in [0,10080], and not --serial")
+            m.error("--cache-idle-minutes needs --conversation-cache-mib or a paged KV pool, a value in [0,10080], and not --serial")
         );
     }
     let probation = args.int("cache_probation");
     if probation.is_some() && (serial || !has_cache) {
-        return Err(m.error("--cache-probation needs --conversation-cache-mib and not --serial"));
+        return Err(m.error("--cache-probation needs --conversation-cache-mib or a paged KV pool and not --serial"));
     }
     let per_day = args.int("state_disk_write_gib_per_day");
     if per_day.is_some() && state_dir.is_none() {
@@ -1009,7 +931,7 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
             Err(raised) => return Err(Flow::Raise(raised)),
         }
     }
-    if family.model != ModelFamily::NemoChonk {
+    if family.model != FamilyId::NemoChonk {
         if let Some(host) = m.s.host_memory() {
             let ckpt_path = m.fs(&checkpoint);
             let kv_dtype = args.str("kv_cache_dtype");
@@ -1077,8 +999,7 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
     }
     let mut vision = None;
     if vision_on {
-        let is_hy4 = formats::is_hy4(&m.fs(&checkpoint));
-        let dsv_vision_pixels = if family.model == ModelFamily::DeepseekV41 {
+        let dsv_vision_pixels = if family.model == FamilyId::DeepseekV41 {
             formats::deepseekv41_config(&m.fs(&checkpoint))
                 .ok()
                 .map(|c| c.vision_family().max_pixels)
@@ -1086,18 +1007,13 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
         } else {
             0
         };
-        let (template, family_pixels) = if family.model == ModelFamily::DeepseekV41 {
-            ("deepseekv41", dsv_vision_pixels)
-        } else if family.model == ModelFamily::NemoChonk {
-            ("nemochonk", crate::vision::NEMOCHONK_VISION.max_pixels)
-        } else if family.model == ModelFamily::Glm {
-            ("glm5next", crate::vision::GLM5NEXT_VISION.max_pixels)
-        } else if is_hy4 {
-            ("hy4", formats::HY4_MAX_PIXELS)
-        } else if matches!(family.model, ModelFamily::Qwen4Moe | ModelFamily::Qwen4Dense) {
-            ("qwen", formats::QWEN_MAX_PIXELS)
-        } else {
-            ("flashnext", formats::QWEN_MAX_PIXELS)
+        let (template, family_pixels) = match caps.vision_template {
+            VisionTemplate::DeepseekV41 => ("deepseekv41", dsv_vision_pixels),
+            VisionTemplate::NemoChonk => ("nemochonk", crate::vision::NEMOCHONK_VISION.max_pixels),
+            VisionTemplate::Glm5Next => ("glm5next", crate::vision::GLM5NEXT_VISION.max_pixels),
+            VisionTemplate::Hy4 => ("hy4", formats::HY4_MAX_PIXELS),
+            VisionTemplate::Qwen => ("qwen", formats::QWEN_MAX_PIXELS),
+            VisionTemplate::FlashNext | VisionTemplate::None => ("flashnext", formats::QWEN_MAX_PIXELS),
         };
         // The image tokens of one request must fit the context (review F2: no aggregate pixel cap otherwise).
         let mut call = Call::new(vec![])
@@ -1114,7 +1030,7 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
                     None => formats::VISION_MAX_IMAGE_BYTES,
                 }),
             );
-        if family.model == ModelFamily::DeepseekV41 {
+        if family.model == FamilyId::DeepseekV41 {
             call = call.kw("checkpoint", A::str(&checkpoint));
         }
         vision = Some(m.s.vision_settings(call, template).map_err(Flow::Raise)?);
@@ -1148,7 +1064,7 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
     if let Some(h) = host_reserve {
         engine_options.extend(["--host-reserve-mib".into(), h.to_string()]);
     }
-    if let Some(a) = admission.filter(|_| family.model != ModelFamily::NemoChonk) {
+    if let Some(a) = admission.filter(|_| family.model != FamilyId::NemoChonk) {
         engine_options.extend(["--admission-reserve-mib".into(), a.to_string()]);
     }
     if let Some(b) = args.str("draft_blocks") {
@@ -1181,12 +1097,7 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
     if let Some(fp) = &expert_fingerprint {
         engine_options.extend(["--dsv41-expert-fingerprint".into(), fp.clone()]);
     }
-    if serial
-        && !matches!(
-            family.model,
-            ModelFamily::Glm | ModelFamily::Inkling | ModelFamily::MuseGlimmer | ModelFamily::DeepseekV41
-        )
-    {
+    if serial && caps.serial_sends_mtp_prefix {
         engine_options.extend(["--mtp-prefix".into(), mtp_window.to_string()]);
     }
     engine_options.extend(family.hy4_engine_options.iter().cloned());
@@ -1335,15 +1246,12 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
         m.say("Warning: SSD daily write protection is disabled. Writes to --state-dir have no daily limit.");
     }
     // The paged pool can reuse prefixes without host snapshots.
-    if !hy4 && !paged_kv_pool && family.model != ModelFamily::NemoChonk {
+    if !hy4 && !paged_pool {
         if let Some(notice) = conversation_cache_notice(conversation_cache_mib) {
             m.say(&notice);
         }
     }
-    if let Some(notice) = ngram_notice_for_family(
-        m.s.env("CRUCIBLE_PLE_HOST").as_deref(),
-        matches!(family.model, ModelFamily::Qwen4Dense | ModelFamily::DeepseekV41 | ModelFamily::NemoChonk),
-    ) {
+    if let Some(notice) = ngram_notice_for_family(m.s.env("CRUCIBLE_PLE_HOST").as_deref(), !caps.has_ple_table) {
         m.say(notice);
     }
     notifier.send("STATUS=loading the model");
@@ -1368,7 +1276,7 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
         prefill,
         session_replay,
         engine_options,
-        lookup: args.int("lookup").unwrap_or(if family.model == ModelFamily::NemoChonk { 0 } else { 7 }),
+        lookup: args.int("lookup").unwrap_or(caps.default_lookup),
         streams: args.int("streams").unwrap_or(1),
         short_streams,
         short_ctx,
@@ -1382,7 +1290,7 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
         probation,
         per_day,
         max_temp,
-        paged_kv_pool,
+        paged_kv_pool: has_cache_at_zero,
         delay,
         cache_idle,
         mtp_window,
@@ -1775,15 +1683,16 @@ mod tests {
     //! Mirrors the helper tests of server/tests/test_ngram_notice.py, test_raw_start_defaults.py
     //! (conversation_cache_notice), test_client_request_id_header.py (the resolver) and test_host_flag.py (listen_url).
     use super::*;
+    use crate::rope::ROPE_NATIVE_POSITIONS;
 
     #[test]
     fn replay_off_and_glm_prefix_reuse_skip_tool_tail_jobs_by_default() {
-        assert_eq!(extend_tool_tails(None, 0, false), Ok(false));
-        assert_eq!(extend_tool_tails(None, 1, true), Ok(false));
-        assert_eq!(extend_tool_tails(Some(1), 1, true), Ok(true));
-        assert_eq!(extend_tool_tails(None, 1, false), Ok(true));
-        assert_eq!(extend_tool_tails(Some(0), 1, false), Ok(false));
-        assert!(extend_tool_tails(Some(1), 0, true).is_err());
+        assert_eq!(extend_tool_tails(None, 0, true), Ok(false));
+        assert_eq!(extend_tool_tails(None, 1, false), Ok(false));
+        assert_eq!(extend_tool_tails(Some(1), 1, false), Ok(true));
+        assert_eq!(extend_tool_tails(None, 1, true), Ok(true));
+        assert_eq!(extend_tool_tails(Some(0), 1, true), Ok(false));
+        assert!(extend_tool_tails(Some(1), 0, false).is_err());
     }
 
     #[test]
@@ -2007,7 +1916,7 @@ mod tests {
             let parser = super::super::options::parser("crucible-server", "test", 80);
             let mut args = Args(parser.parse_args(&argv[1..]).unwrap());
             let mut m = Main { s: &mut startup, parser };
-            assert_eq!(hy4_start(&mut m, &mut args).unwrap().model, ModelFamily::Inkling);
+            assert_eq!(hy4_start(&mut m, &mut args).unwrap().model, FamilyId::Inkling);
             assert_eq!(args.int("prefill"), Some(reported));
         }
     }
@@ -2038,7 +1947,7 @@ mod tests {
         let mut args = Args(parser.parse_args(&argv[1..]).expect("parse"));
         let mut m = Main { s: &mut startup, parser };
         let family = hy4_start(&mut m, &mut args).expect("hy4_start");
-        assert_eq!(family.model, ModelFamily::Qwen4Dense);
+        assert_eq!(family.model, FamilyId::Qwen4Dense);
         assert_eq!(family.native_positions, 524288);
         assert_eq!(args.int("mtp_window"), Some(0));
         assert_eq!(args.str("model_name").as_deref(), Some(formats::QWEN4_DENSE_MODEL_NAME));
@@ -2057,7 +1966,7 @@ mod tests {
         let mut args = Args(parser.parse_args(&argv[1..]).expect("parse"));
         let mut m = Main { s: &mut startup, parser };
         let family = hy4_start(&mut m, &mut args).expect("hy4_start must accept omitted --mtp-window");
-        assert_eq!(family.model, ModelFamily::Hy4);
+        assert_eq!(family.model, FamilyId::Hy4);
     }
 
     #[test]
@@ -2078,7 +1987,7 @@ mod tests {
             if serial {
                 assert!(result.is_err());
             } else {
-                assert_eq!(result.expect("DFlash 2 plugin").model, ModelFamily::Inkling);
+                assert_eq!(result.expect("DFlash 2 plugin").model, FamilyId::Inkling);
                 assert_eq!(args.str("dflash").as_deref(), Some(ckpt.as_str()));
             }
         }
@@ -2160,7 +2069,7 @@ mod tests {
         let mut args = Args(parser.parse_args(&argv[1..]).expect("parse"));
         let mut m = Main { s: &mut startup, parser };
         let fam = hy4_start(&mut m, &mut args).expect("qwen4 moe must accept --kv-cache-dtype q8");
-        assert_eq!(fam.model, ModelFamily::Qwen4Moe);
+        assert_eq!(fam.model, FamilyId::Qwen4Moe);
         let argv_q4 = vec![
             "crucible-server".into(),
             s_q4.0.to_string_lossy().into_owned(),
@@ -2172,7 +2081,7 @@ mod tests {
         let mut args_q4 = Args(parser_q4.parse_args(&argv_q4[1..]).expect("parse"));
         let mut m_q4 = Main { s: &mut startup_q4, parser: parser_q4 };
         let fam_q4 = hy4_start(&mut m_q4, &mut args_q4).expect("qwen4 moe must accept --kv-cache-dtype q8-q4_1");
-        assert_eq!(fam_q4.model, ModelFamily::Qwen4Moe);
+        assert_eq!(fam_q4.model, FamilyId::Qwen4Moe);
     }
 
     #[test]
@@ -3539,6 +3448,11 @@ mod tests {
                 assert_eq!(spy.cache_mib, Some(0), "{name}");
                 assert_eq!(spy.backend_paged_kv_pool, Some(true), "{name}");
                 assert_eq!(spy.backend_session_replay, Some(true), "{name}");
+                assert!(
+                    !spy.stderr.contains("NOTICE: the conversation cache is off"),
+                    "{name} must suppress conversation_cache_notice: {}",
+                    spy.stderr
+                );
             }
             let mut opts = crate::sched::batch_backend::BatchOptions {
                 checkpoint: ckpt,
@@ -3556,6 +3470,179 @@ mod tests {
                 plan.engine_options.windows(2).any(|w| w == ["--session-replay", "1"]),
                 "{:?}",
                 plan.engine_options
+            );
+        }
+        // NemoChonk keeps has_cache_at_zero = false (matching nemochonk_serve.cc:122) and rejects
+        // --conversation-cache-mib 0 --session-replay 1.
+        assert!(!FamilyId::NemoChonk.caps().has_cache_at_zero);
+        let nemo_opts = crate::sched::batch_backend::BatchOptions {
+            checkpoint: "nemo".into(),
+            context: 65536,
+            conversation_cache_mib: 0,
+            session_replay: true,
+            paged_kv_pool: FamilyId::NemoChonk.caps().has_cache_at_zero,
+            ..Default::default()
+        };
+        assert!(crate::sched::batch_backend::plan(&nemo_opts).is_err());
+
+        // End-to-end DeepSeek-V4.1 explicit --ctx 1048576 --state-dir through zero_config -> run::main.
+        let dsv = Scratch::new("dsv41-1m-e2e");
+        std::fs::write(
+            dsv.0.join("config.json"),
+            r#"{"model_type":"deepseek_v41","text_config":{"model_type":"deepseek_v41_text"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dsv.0.join("model.safetensors.index.json"),
+            r#"{"metadata":{"total_size":122782000000}}"#,
+        )
+        .unwrap();
+        let sd = dsv.0.join("states");
+        let host_128 = super::super::uma_fit::HostMemory {
+            mem_total_kb: Some(125 << 20),
+            mem_available_kb: Some((124 << 20) + (512 << 10)),
+            hard_cap_kb: None,
+            kfd_gfx: vec![],
+            class: super::super::uma_fit::MemoryClass::Full128G,
+        };
+        let raw_argv = [
+            "crucible", "--offline", "--no-auto-mtp", "--no-update-check",
+            dsv.0.to_str().unwrap(), "--ctx", "1048576", "--state-dir", sd.to_str().unwrap(),
+        ]
+        .map(String::from);
+        let prep = super::super::zero_config::prepare_serve_with(
+            &raw_argv,
+            None,
+            &host_128,
+            &Default::default(),
+            &Default::default(),
+        )
+        .expect("prepare_serve_with must succeed for DeepSeek-V4.1 1M with --state-dir");
+        let mut spy = SpyStartup::new(prep.argv);
+        assert_eq!(main(&mut spy), Flow::Return(0), "run::main e2e failed: {}", spy.stderr);
+        assert_eq!(spy.cache_mib, Some(0));
+        assert_eq!(spy.backend_paged_kv_pool, Some(true));
+        assert_eq!(spy.backend_session_replay, Some(true));
+    }
+
+    #[test]
+    fn muse_glimmer_dflash_tree_caps_streams_at_8() {
+        let dir = Scratch::new("mg-dflash-tree-cap");
+        std::fs::write(
+            dir.0.join("config.json"),
+            r#"{"model_type":"muse_glimmer","text_config":{"model_type":"muse_glimmer_text"}}"#,
+        )
+        .unwrap();
+        let ckpt = dir.0.to_string_lossy().into_owned();
+        let mut spy_ok = SpyStartup::new(vec![
+            "crucible".into(), ckpt.clone(), "--no-update-check".into(),
+            "--dflash".into(), ckpt.clone(), "--dflash-tree".into(), "--streams".into(), "8".into(),
+        ]);
+        assert_eq!(main(&mut spy_ok), Flow::Return(0), "stderr={}", spy_ok.stderr);
+
+        let mut spy_bad = SpyStartup::new(vec![
+            "crucible".into(), ckpt.clone(), "--no-update-check".into(),
+            "--dflash".into(), ckpt, "--dflash-tree".into(), "--streams".into(), "9".into(),
+        ]);
+        assert_eq!(main(&mut spy_bad), Flow::Exit(2), "expected --streams 9 with --dflash-tree to be rejected");
+        assert!(spy_bad.stderr.contains("--dflash-tree"), "stderr={}", spy_bad.stderr);
+    }
+
+    #[test]
+    fn hy4_accepts_mtp_window_zero_and_rejects_nonzero() {
+        let dir = Scratch::new("hy4-mtp-zero");
+        std::fs::write(dir.0.join("config.json"), r#"{"model_type":"hy_v4_flash"}"#).unwrap();
+        std::fs::write(dir.0.join("generation_config.json"), r#"{"temperature":0.9,"top_p":1}"#).unwrap();
+        let ckpt = dir.0.to_string_lossy().into_owned();
+
+        let mut spy_zero = SpyStartup::new(vec![
+            "crucible".into(), ckpt.clone(), "--no-update-check".into(), "--mtp-window".into(), "0".into(),
+        ]);
+        assert_eq!(main(&mut spy_zero), Flow::Return(0), "Hy4 must accept --mtp-window 0: {}", spy_zero.stderr);
+
+        let mut spy_nonzero = SpyStartup::new(vec![
+            "crucible".into(), ckpt, "--no-update-check".into(), "--mtp-window".into(), "16".into(),
+        ]);
+        assert_eq!(main(&mut spy_nonzero), Flow::Exit(2), "Hy4 must reject --mtp-window 16");
+    }
+
+    #[test]
+    fn table_driven_flag_validation_moe_ablate_dflash_and_ple_notice() {
+        let cases: &[(&str, &str, bool, bool, bool)] = &[
+            // (tag, config.json, supports_moe_override, supports_ablate, supports_dflash)
+            ("qwen4_moe", r#"{"model_type":"qwen4_moe","hidden_size":2048}"#, true, true, true),
+            ("flashnext", r#"{"model_type":"qwen4_exp"}"#, true, true, false),
+            ("glm", r#"{"model_type":"glm5_next"}"#, true, true, false),
+            ("inkling", r#"{"model_type":"inkling2_loop","eos_token_id":200006}"#, true, true, true),
+            ("muse", r#"{"model_type":"muse_glimmer","text_config":{"model_type":"muse_glimmer_text"}}"#, false, false, true),
+            ("dsv41", r#"{"model_type":"deepseek_v41","text_config":{"model_type":"deepseek_v41_text"}}"#, false, false, false),
+            ("qwen4_dense", r#"{"model_type":"qwen4"}"#, false, false, false),
+            ("hy4", r#"{"model_type":"hy_v4_flash"}"#, false, false, false),
+        ];
+        for &(tag, cfg, moe_ok, ablate_ok, dflash_ok) in cases {
+            let dir = Scratch::new(&format!("tbl-flags-{tag}"));
+            std::fs::write(dir.0.join("config.json"), cfg).unwrap();
+            let sidecar = dir.0.join("ablate.safetensors");
+            std::fs::write(&sidecar, b"stub").unwrap();
+            let ckpt = dir.0.to_string_lossy().into_owned();
+            let ablate_s = sidecar.to_string_lossy().into_owned();
+
+            // --moe-top-k 4 and --moe-alpha-norm
+            for extra in [vec!["--moe-top-k", "4"], vec!["--moe-alpha-norm"]] {
+                let mut argv = vec!["crucible".into(), ckpt.clone(), "--no-update-check".into(), "--no-vision".into()];
+                argv.extend(extra.iter().map(|s| s.to_string()));
+                let mut spy = SpyStartup::new(argv);
+                let flow = main(&mut spy);
+                if moe_ok {
+                    assert_eq!(flow, Flow::Return(0), "{tag} {extra:?} should pass: {}", spy.stderr);
+                } else {
+                    assert_eq!(flow, Flow::Exit(2), "{tag} {extra:?} should be rejected");
+                }
+            }
+
+            // --ablate
+            let mut spy_ab = SpyStartup::new(vec![
+                "crucible".into(), ckpt.clone(), "--no-update-check".into(), "--no-vision".into(),
+                "--ablate".into(), ablate_s,
+            ]);
+            let flow_ab = main(&mut spy_ab);
+            if ablate_ok {
+                assert_eq!(flow_ab, Flow::Return(0), "{tag} --ablate should pass: {}", spy_ab.stderr);
+            } else {
+                assert_eq!(flow_ab, Flow::Exit(2), "{tag} --ablate should be rejected");
+            }
+
+            // --dflash error string lists all three supported families when unsupported
+            if !dflash_ok {
+                let mut spy_df = SpyStartup::new(vec![
+                    "crucible".into(), ckpt.clone(), "--no-update-check".into(), "--no-vision".into(),
+                    "--dflash".into(), ckpt.clone(),
+                ]);
+                assert_eq!(main(&mut spy_df), Flow::Exit(2), "{tag} --dflash should be rejected");
+                for name in ["Qwen4-35B-A3B", "Inkling 2 Mini", "Muse-Glimmer-1.5-30B"] {
+                    assert!(spy_df.stderr.contains(name), "{tag} --dflash error missing {name}: {}", spy_df.stderr);
+                }
+            }
+        }
+
+        // NemoChonk flag validation via validate_family_flags (no 60 GB snapshot required):
+        let parser = super::super::options::parser("crucible", "test", 80);
+        let parse = |extra: &[&str]| {
+            let mut argv = vec!["ckpt".to_string()];
+            argv.extend(extra.iter().map(|s| s.to_string()));
+            Args(parser.parse_args(&argv).unwrap())
+        };
+        assert!(validate_family_flags(FamilyId::NemoChonk, &parse(&["--moe-top-k", "4"])).is_err());
+        assert!(validate_family_flags(FamilyId::NemoChonk, &parse(&["--moe-alpha-norm"])).is_err());
+        assert!(validate_family_flags(FamilyId::NemoChonk, &parse(&["--ablate", "/tmp/x"])).is_ok());
+
+        // ngram_notice_for_family: only FlashNext and Qwen4Moe have a PLE table.
+        for family in FamilyId::ALL {
+            let expected_some = matches!(family, FamilyId::FlashNext | FamilyId::Qwen4Moe);
+            assert_eq!(
+                ngram_notice_for_family(None, !family.caps().has_ple_table).is_some(),
+                expected_some,
+                "{family:?}"
             );
         }
     }
