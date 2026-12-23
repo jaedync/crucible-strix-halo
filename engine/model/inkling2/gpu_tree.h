@@ -50,6 +50,8 @@ __global__ void InklingCompactTreeKernel(float* conv, Kv* swa, Kv* full,
 
 inline void CompactTreeGpu(Inkling2DeviceState& st, Inkling2VerifyStaging& stage, DFlashTapBuffer taps,
                            const dflash::TreePaths& paths, int last, hipStream_t stream) {
+  if ((taps.rows != nullptr) != (taps.geom != nullptr))
+    throw std::invalid_argument("inkling2: half-initialized DFlash tap buffer");
   const auto& g = st.geom;
   const int kv = g.kv_heads * g.head_dim;
   const int sliding = 2 * g.TotalSlidingApps();
@@ -63,9 +65,13 @@ inline void CompactTreeGpu(Inkling2DeviceState& st, Inkling2VerifyStaging& stage
           g.LogicalApps(), sliding, kv, g.hidden, stage.max_rows, st.max_ctx, st.pos, dst, src);
     });
     HIP_OK(hipGetLastError());
-    const size_t width = taps.geom->FeatureWidth();
-    HIP_OK(hipMemcpyAsync(taps.rows + dst * width, taps.rows + src * width, width * sizeof(float),
-                          hipMemcpyDeviceToDevice, stream));
+    if (taps.rows) {
+      if (dst >= taps.capacity || src >= taps.capacity)
+        throw std::out_of_range("inkling2: DFlash tap buffer too small for tree compaction");
+      const size_t width = taps.geom->FeatureWidth();
+      HIP_OK(hipMemcpyAsync(taps.rows + dst * width, taps.rows + src * width, width * sizeof(float),
+                            hipMemcpyDeviceToDevice, stream));
+    }
   });
 }
 }  // namespace crucible::inkling2
