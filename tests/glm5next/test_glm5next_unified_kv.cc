@@ -1814,7 +1814,124 @@ static void TestPairedKvRows() {
   }
 }
 
+static Glm5NextPagedKvOptions HostCacheOpts(uint32_t pages, size_t budget) {
+  Glm5NextPagedKvOptions opts;
+  opts.pages_per_segment = pages;
+  opts.min_segments = opts.initial_segments = opts.max_segments = 1;
+  opts.max_slots = 2;
+  opts.cache_budget_bytes = budget;
+  opts.mtp_enabled = false;
+  return opts;
+}
+
+static std::vector<int> Tokens(size_t n, int base) {
+  std::vector<int> ids(n);
+  for (size_t i = 0; i < n; ++i) ids[i] = base + int(i % 40);
+  return ids;
+}
+
+// One finished turn: the prompt's pages and its checkpoint stay in the cache.
+static void CacheTurn(Glm5NextPagedKvManager& mgr, uint64_t id, const std::vector<int>& ids) {
+  CHECK(mgr.OpenSequence(0, id, id, kLocalTenant, ids, {}, 1, "auto", false).admitted);
+  mgr.MarkWrittenTokens(id, ids.size());
+  mgr.CanonicalizeCompletedBlocks(0, id, ids.size() / 64);
+  mgr.CaptureCheckpoint(0, id, kLocalTenant, ids, {}, false);
+  mgr.ReleaseSequence(0, id, true);
+}
+
+// G5: a hit on a full-grid checkpoint is a use. Every request resumes from the shared prefix, and each one also stores
+// a new checkpoint; the prefix must outlive them at the four-entry budget.
+static void TestSharedPrefixCheckpointSurvivesBurst() {
+  const auto tiny = MakeTinyConfig();
+  FakePagedStorage storage(tiny, 64, 1, 1, 2);
+  Glm5NextPagedKvManager mgr(tiny, storage, HostCacheOpts(64, 1));
+  const auto shared = Tokens(128, 5);
+  CacheTurn(mgr, 1, shared);
+  auto prompt = shared;
+  prompt.push_back(99);
+  for (uint64_t i = 0; i < 12; ++i) {
+    const auto hit = mgr.OpenSequence(1, 100 + i, 100 + i, kLocalTenant, prompt, {}, 1, "auto", true);
+    CHECK(hit.admitted && hit.matched_tokens == 128);
+    mgr.ReleaseSequence(1, 100 + i, true);
+    CacheTurn(mgr, 200 + i, Tokens(64, 1000 + int(i) * 50));
+    CHECK(mgr.KdaStoreSizeForTest() == mgr.KdaLruSizeForTest() && mgr.KdaStoreSizeForTest() <= 4);
+  }
+  // Peek is a query, not a use: the fourth checkpoint after the last hit (the burst stored the first) evicts the prefix.
+  for (uint64_t i = 0; i < 3; ++i) {
+    CHECK(mgr.PeekMatchTokens(kLocalTenant, prompt, {}) == 128);
+    CacheTurn(mgr, 300 + i, Tokens(64, 3000 + int(i) * 50));
+  }
+  CHECK(mgr.PeekMatchTokens(kLocalTenant, prompt, {}) == 0);
+}
+
+// G6: an off-grid checkpoint is reachable only through the full pages below it. When they leave RAM and disk, it must
+// give its host budget back.
+static void TestOrphanedOffGridCheckpointPruning() {
+  const auto tiny = MakeTinyConfig();
+  const auto evict_all = [](Glm5NextPagedKvManager& mgr, uint64_t id) {
+    CHECK(mgr.OpenSequence(1, id, id, kLocalTenant, Tokens(8 * 64, 7000), {}, 0, "bypass", false).admitted);
+    mgr.ReleaseSequence(1, id, false);
+  };
+  {
+    FakePagedStorage storage(tiny, 8, 1, 1, 2);
+    Glm5NextPagedKvManager mgr(tiny, storage, HostCacheOpts(8, 32ULL << 20));
+    const auto below_page = Tokens(40, 300);
+    CacheTurn(mgr, 1, Tokens(100, 5));
+    CacheTurn(mgr, 2, below_page);
+    CHECK(mgr.OffGridCheckpointCountForTest() == 2);
+    evict_all(mgr, 3);
+    // The 40-token checkpoint holds its whole prompt, so it needs no page and still serves a hit.
+    CHECK(mgr.OffGridCheckpointCountForTest() == 1);
+    auto prompt = below_page;
+    prompt.push_back(9);
+    const auto hit = mgr.OpenSequence(0, 4, 4, kLocalTenant, prompt, {}, 1, "auto", true);
+    CHECK(hit.admitted && hit.matched_tokens == 40);
+    mgr.ReleaseSequence(0, 4, false);
+  }
+  const auto dir = fs::temp_directory_path() / ("glm-orphan-" + std::to_string(::getpid()));
+  fs::remove_all(dir);
+  {
+    FakePagedStorage storage(tiny, 8, 1, 1, 2);
+    auto opts = HostCacheOpts(8, 32ULL << 20);
+    opts.state_dir = dir.string();
+    opts.state_disk_gib = opts.state_disk_write_gib_per_day = 1;
+    opts.spill_identity = "glm-orphan";
+    Glm5NextPagedKvManager mgr(tiny, storage, opts);
+    mgr.SetNvmeTempOverrideForTest(40);
+    auto& store = *mgr.SpillStore();
+    const auto ids = Tokens(100, 5);
+    CacheTurn(mgr, 1, ids);
+    mgr.SpillColdPages(8);
+    mgr.FlushSpills();
+    const auto key = spill_test::BlockKey(ids, 1);
+    CHECK(store.HasPage(key));
+    evict_all(mgr, 2);
+    CHECK(!mgr.Pool().HasPrefixKey(key));
+    CHECK(mgr.OffGridCheckpointCountForTest() == 1);  // the page is on disk, so the tail is reachable
+    auto prompt = ids;
+    prompt.push_back(9);
+    const auto hit = mgr.OpenSequence(0, 3, 3, kLocalTenant, prompt, {}, 1, "auto", true);
+    CHECK(hit.admitted && hit.matched_tokens == 100);
+    mgr.ReleaseSequence(0, 3, false);
+    evict_all(mgr, 4);
+    CHECK(mgr.OffGridCheckpointCountForTest() == 1);
+
+    // The disk copy goes (a bad digest deletes the file) with no further cold eviction.
+    fs::resize_file(store.PageDirectory() / (store.PageFileStem(key) + ".kvp"), 10);
+    const uint64_t evictions = mgr.Pool().Stats().cold_evictions;
+    CHECK(mgr.OpenSequence(0, 5, 5, kLocalTenant, prompt, {}, 1, "auto", true).matched_tokens == 0);
+    CHECK(!store.HasPage(key));
+    mgr.ReleaseSequence(0, 5, false);
+    CHECK(mgr.Pool().Stats().cold_evictions == evictions);
+    CHECK(mgr.OffGridCheckpointCountForTest() == 0);
+    CHECK(mgr.HostCheckpointBytesForTest() == 0);
+  }
+  fs::remove_all(dir);
+}
+
 int main() {
+  TestSharedPrefixCheckpointSurvivesBurst();
+  TestOrphanedOffGridCheckpointPruning();
   TestFullPoolReload();
   TestPageTableSync();
   TestPairedKvRows();
