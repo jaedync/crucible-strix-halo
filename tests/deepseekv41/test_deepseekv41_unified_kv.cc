@@ -2652,7 +2652,178 @@ static void TestPartialTailsAfterSpill() {
   fs::remove_all(dir);
 }
 
+// DSV41-02: a DSpark request finds a better checkpoint on disk than the resident one, but the host budget refuses it.
+// The resident checkpoint must stay in the store: the old code reused its ID, so StoreCheckpoint erased it first.
+static void TestRefusedDiskCheckpointKeepsResident() {
+  auto tiny = MakeTinyConfig();
+  tiny.compress_ratios = {0, 0, 1, 1, 1, 1};  // a 63-row tail is then larger than two checkpoints
+  const auto dir = fs::temp_directory_path() / ("dsv41-refused-" + std::to_string(::getpid()));
+  fs::remove_all(dir);
+  {
+    FakePagedStorage storage(tiny, false, 16, 1, 1, 4);
+    auto opts = Opts(16, 1, 1, 1, /*mtp=*/true);
+    opts.state_dir = dir.string();
+    opts.state_disk_gib = opts.state_disk_write_gib_per_day = 1;
+    opts.cache_budget_bytes = 1;  // the floor: four stored checkpoints
+    Dsv41PagedKvManager mgr(tiny, storage, opts);
+    mgr.SetNvmeTempOverrideForTest(40);
+    const auto ids = Seq(128, 55);
+    const auto r = mgr.OpenSequence(0, 1, 1, kLocalTenant, "", ids, kNoImages, true, "auto", false);
+    CHECK(r.admitted);
+    mgr.MarkWrittenTokens(1, 128);
+    mgr.CanonicalizeCompletedBlocks(0, 1, 2);
+    CHECK(mgr.CaptureCheckpoint(0, 1, r.effective_tenant, ids, kNoImages, Coherent(128, false), false));
+    CHECK(mgr.CaptureCheckpoint(0, 1, r.effective_tenant, std::span(ids).first(127), kNoImages, Coherent(127, true), false));
+    CHECK(mgr.CheckpointStoreSizeForTest() == 1u && mgr.OffGridCheckpointCountForTest() == 1u);
+    const size_t stored = mgr.StoredCheckpointBytes();
+    CHECK(mgr.HostCheckpointBytesForTest() + stored > 4 * stored);
+    std::vector<uint8_t> disk(stored, 0x33);
+    disk.back() = 1;  // the DSpark window is valid
+    mgr.SpillStore()->EnqueueGdpSpill(spill_test::BlockKey(ids, 2), disk, {});
+    mgr.FlushSpills();
+
+    auto longer = ids;
+    longer.push_back(99);
+    CHECK(mgr.PeekMatchTokens(kLocalTenant, "", longer, kNoImages, /*need_mtp=*/false) == 128u);
+    const auto hit = mgr.OpenSequence(1, 2, 2, kLocalTenant, "", longer, kNoImages, /*need_mtp=*/true, "auto", true);
+    CHECK(hit.admitted && hit.matched_tokens == 127u && hit.matched_mtp_valid);
+    CHECK(mgr.CheckpointStoreSizeForTest() == 1u);
+    CHECK(mgr.PeekMatchTokens(kLocalTenant, "", longer, kNoImages, /*need_mtp=*/false) == 128u);
+    mgr.ReleaseSequence(1, 2, false);
+    mgr.ReleaseSequence(0, 1, false);
+    mgr.Pool().CheckInvariants();
+  }
+  fs::remove_all(dir);
+}
+
+// DSV41-07: pages under a disk checkpoint without a DSpark window are useless to a DSpark request with a short suffix, so
+// they are not read. A page chain is read up to the last checkpoint that the request can use.
+static void TestDiskPlanSkipsCheckpointWithoutMtpWindow() {
+  const auto tiny = MakeTinyConfig();
+  const auto dir = fs::temp_directory_path() / ("dsv41-mtp-plan-" + std::to_string(::getpid()));
+  fs::remove_all(dir);
+  struct Case {
+    const char* name;
+    int first, second;  // checkpoint of block 1 and 2: -1 none, 0 no window, 1 window
+    size_t prompt;
+    bool need_mtp;
+    size_t match, pages_read;
+  };
+  const Case cases[] = {
+      {"no-window", -1, 0, 129, true, 0, 0},      {"window", -1, 1, 129, true, 128, 2},
+      {"plain-request", -1, 0, 129, false, 128, 2}, {"long-suffix", -1, 0, 134, true, 128, 2},
+      {"short-suffix", -1, 0, 133, true, 0, 0},   {"window-below", 1, 0, 129, true, 64, 1},
+      {"no-window-below", 0, 0, 129, true, 64, 1},
+  };
+  for (const auto& c : cases) {
+    auto opts = Opts(4, 2, 2, 2, /*mtp=*/true);
+    opts.state_dir = (dir / c.name).string();
+    opts.state_disk_gib = opts.state_disk_write_gib_per_day = 1;
+    const auto ids = Seq(int(c.prompt), 7);
+    for (bool restart : {false, true}) {  // the second manager reads the flag back from the files
+      FakePagedStorage storage(tiny, false, 4, 2, 2, 4);
+      Dsv41PagedKvManager mgr(tiny, storage, opts);
+      auto& store = *mgr.SpillStore();
+      if (!restart) {
+        for (int b = 0; b < 2; ++b) {
+          const auto key = spill_test::BlockKey(ids, size_t(b) + 1);
+          store.EnqueueSpill(b, key, std::vector<uint8_t>(storage.geom.page_payload_bytes, 0x57));
+          const int window = b == 0 ? c.first : c.second;
+          if (window < 0) continue;
+          std::vector<uint8_t> ckpt(mgr.StoredCheckpointBytes(), 0x44);
+          ckpt.back() = uint8_t(window);
+          store.EnqueueGdpSpill(key, std::move(ckpt), {});
+        }
+        store.Flush();
+        (void)store.DrainCompleted();
+      }
+      const auto hit = mgr.OpenSequence(0, 1, 1, kLocalTenant, "", ids, kNoImages, c.need_mtp, "auto", true);
+      const bool ok = hit.admitted && hit.matched_tokens == c.match && store.PagesReloadedTotal() == c.pages_read;
+      if (!ok) {
+        std::fprintf(stderr, "case %s restart=%d: matched=%zu pages_read=%llu\n", c.name, int(restart), hit.matched_tokens,
+                     static_cast<unsigned long long>(store.PagesReloadedTotal()));
+      }
+      CHECK(ok);
+      mgr.ReleaseSequence(0, 1, false);
+      mgr.Pool().CheckInvariants();
+    }
+  }
+  fs::remove_all(dir);
+}
+
+// DSV41-07: the window flag follows the file through promotion on reload, demotion at the protected cap, overwrite,
+// eviction and a restart scan, in any order.
+static void TestDiskMtpFlagFollowsTheFile() {
+  using Store = crucible::nemochonk::KvPageSpillStore;
+  const auto dir = fs::temp_directory_path() / ("dsv41-mtp-flag-" + std::to_string(::getpid()));
+  fs::remove_all(dir);
+  constexpr size_t kPayload = 64, kKeys = 9;
+  crucible::nemochonk::SpillStoreConfig cfg;
+  cfg.state_dir = dir.string();
+  cfg.page_payload_bytes = kPayload;
+  cfg.max_disk_bytes = 6 * (144 + kPayload + 32);  // six files, so three protected ones
+  cfg.checkpoint_mtp_valid = [](const std::vector<uint8_t>& p) { return (p.back() & 1u) != 0; };
+  cfg.log = [](const std::string&) {};
+  std::vector<PageKey> keys;
+  const auto ids = Seq(int(kKeys * kKvPageTokens), 3);
+  for (size_t k = 0; k < kKeys; ++k) keys.push_back(spill_test::BlockKey(ids, k + 1));
+  std::vector<bool> window(kKeys, false);
+  std::mt19937 rng(0xd507);
+  auto store = std::make_unique<Store>(cfg);
+  size_t present_windows = 0, reloads = 0;
+  for (int step = 0; step < 600; ++step) {
+    const size_t k = rng() % kKeys;
+    const unsigned op = rng() % 16;
+    if (op < 7) {
+      window[k] = rng() % 2;
+      std::vector<uint8_t> payload(kPayload, uint8_t(step));
+      payload.back() = uint8_t(window[k]);
+      store->EnqueueGdpSpill(keys[k], std::move(payload), {}, 0, /*is_protected=*/rng() % 2);
+      store->Flush();
+      CHECK(store->HasGdpCheckpoint(keys[k], window[k]));
+    } else if (op < 15) {
+      std::vector<uint8_t> out;
+      if (store->TryReloadGdpCheckpoint(keys[k], out, kPayload)) {
+        ++reloads;
+        CHECK((out.back() & 1u) == unsigned(window[k]));
+      }
+    } else {
+      store.reset();
+      store = std::make_unique<Store>(cfg);
+    }
+    for (size_t i = 0; i < kKeys; ++i) {
+      const bool on_disk = store->HasGdpCheckpoint(keys[i]);
+      CHECK(store->HasGdpCheckpoint(keys[i], /*require_mtp=*/true) == (on_disk && window[i]));
+      present_windows += on_disk && window[i];
+    }
+  }
+  CHECK(present_windows > 100 && reloads > 50);  // the walk reached the states that it checks
+  store.reset();
+  fs::remove_all(dir);
+}
+
+// DSV41-03: the spill folder key changes with the bytes of tokenizer.json. The old key hashed a map that was always empty.
+static void TestSpillIdentityFollowsTokenizer() {
+  const auto dir = fs::temp_directory_path() / ("dsv41-identity-" + std::to_string(::getpid()));
+  fs::remove_all(dir);
+  fs::create_directories(dir);
+  const auto write = [&](const char* text) { std::ofstream(dir / "tokenizer.json") << text; };
+  const std::string none = Dsv41SpillIdentity(dir.string(), 40, true);
+  write(R"({"model":{"vocab":{"a":0,"b":1}}})");
+  const std::string first = Dsv41SpillIdentity(dir.string(), 40, true);
+  CHECK(first == Dsv41SpillIdentity(dir.string(), 40, true));
+  write(R"({"model":{"vocab":{"a":1,"b":0}}})");
+  const std::string second = Dsv41SpillIdentity(dir.string(), 40, true);
+  CHECK(none != first && first != second && none != second);
+  CHECK(second != Dsv41SpillIdentity(dir.string(), 39, true) && second != Dsv41SpillIdentity(dir.string(), 40, false));
+  fs::remove_all(dir);
+}
+
 int main() {
+  TestRefusedDiskCheckpointKeepsResident();
+  TestDiskPlanSkipsCheckpointWithoutMtpWindow();
+  TestDiskMtpFlagFollowsTheFile();
+  TestSpillIdentityFollowsTokenizer();
   TestPartialDiskSnapshot();
   TestPartialTailsAfterSpill();
   test_util::TestPagedKeyReads();

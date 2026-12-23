@@ -17,6 +17,7 @@
 #include "../runtime/tenant.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -273,6 +274,7 @@ class Dsv41PagedKvManager {
       scfg.page_payload_bytes = geom_.page_payload_bytes;
       scfg.runtime_identity = crucible::nemochonk::KvPageSpillStore::ComputeRuntimeIdentity(
           opts_.spill_identity.empty() ? "deepseekv41-v1" : opts_.spill_identity);
+      scfg.checkpoint_mtp_valid = [](const std::vector<uint8_t>& payload) { return CheckpointMtpValid(payload); };
       spill_store_ = crucible::nemochonk::KvPageSpillStore::Open(std::move(scfg));
       if (spill_store_ && pcfg.spill.thermal_gate_enabled) {
         thermal_.Configure(spill_store_->PageDirectory());
@@ -1371,19 +1373,31 @@ class Dsv41PagedKvManager {
                                 std::span<const ImageSpanDesc> imgs, bool need_mtp) {
     if (!spill_store_ || tokens.size() < kKvPageTokens) return;
     const PrefixPlan plan = kv_pool_->PlanPrefix(tenant, tokens, imgs);
-    const auto keys = PlanSpilledPrefix(*spill_store_, plan, tenant, tokens, imgs, [&](const PageKey& key, size_t blocks) {
+    // Same rule as mtp_ok in FindPagedMatch (tokens is the prompt without its last token).
+    auto window_required = [&](size_t n) {
+      return need_mtp && tokens.size() + 1 - n < size_t(std::max(1, cfg_.geom.sliding_window));
+    };
+    auto matches_tail = [&](const PageKey& key, size_t blocks) {
       for (const auto& c : off_grid_ckpts_) {
         if (c.tokens / kKvPageTokens != blocks || c.tokens > tokens.size() || c.tenant != tenant) continue;
         if (c.last_full_key && c.last_full_key != key) continue;
         const auto suffix = tokens.first(c.tokens).last(c.suffix.size());
         if (!std::equal(c.suffix.begin(), c.suffix.end(), suffix.begin())) continue;
-        if (need_mtp && !CheckpointMtpValid(c.ckpt_bytes) &&
-            tokens.size() + 1 - c.tokens < size_t(std::max(1, cfg_.geom.sliding_window))) continue;
+        if (window_required(c.tokens) && !CheckpointMtpValid(c.ckpt_bytes)) continue;
         if (dsv::Dsv41ImagesPrefixMatch(c.images, imgs_input, cfg_.vision, c.tokens) &&
             ClampDsv41CachedTokens(c.tokens, imgs_input, cfg_.vision) == c.tokens) return true;
       }
       return false;
-    });
+    };
+    auto keys = PlanSpilledPrefix(*spill_store_, plan, tenant, tokens, imgs, matches_tail);
+    // The shared plan ends at the last page with any checkpoint. A page above the last checkpoint that this request can
+    // resume from costs a read and a pool page, and FindPagedMatch then rejects it.
+    while (!keys.empty()) {
+      const size_t blocks = plan.matched_nodes.size() + keys.size();
+      if (spill_store_->HasGdpCheckpoint(keys.back(), window_required(blocks * kKvPageTokens)) ||
+          matches_tail(keys.back(), blocks)) break;
+      keys.pop_back();
+    }
     if (keys.empty()) return;
     uint32_t parent_node = plan.matched_nodes.empty() ? kInvalidTreeNode : plan.matched_nodes.back();
     std::vector<uint8_t> page_buf(geom_.page_payload_bytes);
@@ -1458,15 +1472,21 @@ class Dsv41PagedKvManager {
         // A resident checkpoint can lack the DSpark window present on disk.
         const auto image = ComputeBlockImageDigest(img_spans, b * kKvPageTokens, kKvPageTokens);
         const PageKey key{tenant, plan.matched_hashes[b], image};
+        if (!spill_store_->HasGdpCheckpoint(key, need_mtp && prompt_len - n < mtp_rebuild)) continue;
         std::vector<uint8_t> bytes;
         if (!spill_store_->TryReloadGdpCheckpoint(key, bytes, StoredCheckpointBytes()) || !mtp_ok(bytes, n)) continue;
-        const auto cid = meta ? meta->checkpoint_id : ++next_ckpt_id_;
+        // A new ID, not the resident one: the store can refuse the payload (budget) and the attach can fail, and the
+        // node must then still name a resident checkpoint that is in the store.
+        const uint64_t cid = ++next_ckpt_id_;
+        const uint64_t resident_cid = meta ? meta->checkpoint_id : 0;
+        const std::array<uint64_t, 2> pinned{best_full_cid, resident_cid};
         const auto* keep = best_off == off_grid_ckpts_.end() ? nullptr : &*best_off;
-        if (!StoreCheckpoint(cid, std::move(bytes), {&best_full_cid, 1}, /*optional=*/true, keep)) continue;
+        if (!StoreCheckpoint(cid, std::move(bytes), pinned, /*optional=*/true, keep)) continue;
         if (!kv_pool_->AttachGdpCheckpointByKey(key, uint32_t(n), cid, StoredCheckpointBytes())) {
           EraseCheckpoint(cid);
           continue;
         }
+        if (resident_cid != 0) EraseCheckpoint(resident_cid);
         best_off = off_grid_ckpts_.end();
         best_full_cid = cid;
         return n;
