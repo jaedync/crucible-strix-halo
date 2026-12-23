@@ -50,26 +50,34 @@ def flashnext_source():
 
 
 ABL_SELECT = 'Select per request with <model>-ablit or "crucible_ablate": true. Stock stays the default.'
+ABL_SELECT_SHORT = 'Use per request: <model>-ablit or "crucible_ablate": true.'
 ABL_ROWS = (
     "4.05 pack: 25 of 25 -> 0 harmful, 6 of 10 -> 0 benign refusals;",
     "KL 0.0206 -> 0.0248, top-1 94.87% -> 94.42% (896 pos); decode 2.7% slower,",
     "32K prefill 1.3% slower; 2 malformed calls in 2,337 (none in 10,721 stock).",
 )
 RESPONSIBILITY = "Responsibility: answers prompts stock refuses. Use locally or add controls."
-ABL_TEXT = (
-    "Abliterated mode (optional, default no; docs/ABLITERATED.md):\n"
-    f"  Sidecar: {ABL_REPO}@{ABL_REVISION[:7]}\n"
-    f"  (746 KB, {ABL_LICENSE}, SHA-256 verified).\n"
-    '  Use per request: <model>-ablit or "crucible_ablate": true.\n'
-    + "\n".join(f"  {row}" for row in ABL_ROWS)
-    + f"\n  {RESPONSIBILITY}"
-)
+
+
+def _format_ablation(repo, revision, work, license_name, rows):
+    return (
+        "Abliterated mode (optional, default no; docs/ABLITERATED.md):\n"
+        f"  Sidecar: {repo}@{revision[:7]}\n"
+        f"  ({work}, {license_name}, SHA-256 verified).\n"
+        f"  {ABL_SELECT_SHORT}\n"
+        + "\n".join(f"  {row}" for row in rows)
+        + f"\n  {RESPONSIBILITY}"
+    )
+
+
+ABL_TEXT = _format_ablation(ABL_REPO, ABL_REVISION, "746 KB", ABL_LICENSE, ABL_ROWS)
 ABL_QUESTION = "Turn on the abliterated mode (stock stays the default)? (y/N)"
 
 # The rows of docs/ABLITERATED.md for the models of sidecars.ABLATIONS.
 NEMOCHONK_ABL_ROWS = (
     "Low effort: 18 of 20 -> 0 harmful, 1 of 10 -> 0 benign refusals;",
-    "KL 0.0330, 91.32% top-1 (288 pos); decode 94.42 -> 94.12 tok/s (+1.13 pp).",
+    "KL 0.0330, 91.32% top-1 (288 pos);",
+    "decode 94.42 -> 94.12 tok/s (+1.13 pp draft acceptance).",
 )
 QWEN4_ABL_ROWS = {
     "qwen4": (
@@ -85,14 +93,7 @@ QWEN4_ABL_ROWS = {
 
 def _abl_text(alias, work, rows):
     source = sidecars.ABLATIONS[alias].source
-    return (
-        "Abliterated mode (optional, default no; docs/ABLITERATED.md):\n"
-        f"  Sidecar: {source.repo}@{source.revision[:7]}\n"
-        f"  ({work}, {source.license}, SHA-256 verified).\n"
-        '  Use per request: <model>-ablit or "crucible_ablate": true.\n'
-        + "\n".join(f"  {row}" for row in rows)
-        + f"\n  {RESPONSIBILITY}"
-    )
+    return _format_ablation(source.repo, source.revision, work, source.license, rows)
 
 
 ABL_TEXTS = {

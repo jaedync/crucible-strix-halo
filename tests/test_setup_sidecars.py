@@ -278,6 +278,7 @@ class AbliteratedModelsTest(Sidecars):
             self.assertIn("docs/ABLITERATED.md", text, alias)
             self.assertNotIn("October 2026", text, alias)
         self.assertIn("10,721", options.ablation_text("flash-next"))
+        self.assertIn("draft acceptance", options.ablation_text("nemochonk"))
         for label, text, max_lines in (("ngram16", options.NGRAM16_TEXT, 5), ("trunk", options.TRUNK_TEXT, 4)):
             lines = text.splitlines()
             self.assertLessEqual(len(lines), max_lines, (label, text))
