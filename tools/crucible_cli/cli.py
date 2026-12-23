@@ -87,7 +87,7 @@ def _common(p):
                    help="folder for the model files (default: the Hugging Face cache, HF_HUB_CACHE or ~/.cache/huggingface/hub)")
     p.add_argument("--state-dir", type=Path, default=None,
                    help="save the conversation cache in a private folder "
-                        "(default for Flash-Next: ~/.cache/crucible/states if setup detects a local SSD; otherwise memory only)")
+                        "(default for paged-KV models: ~/.cache/crucible/states if setup detects a local SSD; otherwise memory only)")
     p.add_argument("--no-state-dir", action="store_true", help="keep the conversation cache in memory only")
     p.add_argument("--state-disk-gib", type=int, default=None, help="largest size of the cache on the disk (default 200)")
     p.add_argument("--state-write-gib-day", type=_gib_day, default=None, metavar="N",
@@ -107,8 +107,8 @@ def _common(p):
     p.add_argument("--allowed-host", action="append", type=_host_name, default=None, metavar="NAME",
                    help="a Host name that the server accepts besides localhost, 127.0.0.1, [::1] and the bind address "
                         "(for a reverse proxy; repeat the flag for more). The names replace the saved list")
-    p.add_argument("--streams", type=int, choices=range(1, 17), default=None, help="sessions at the same time (default for Flash-Next: 4, or 2 on a 96 GB machine; other models: the server fits them)")
-    p.add_argument("--ctx", type=int, default=None, help="tokens per session (default for Flash-Next: 262144; other models: the server fits it)")
+    p.add_argument("--streams", type=int, choices=range(1, 17), default=None, help="sessions at the same time (default: the server fits them to free memory)")
+    p.add_argument("--ctx", type=int, default=None, help="tokens per session (default: the server fits it to free memory)")
     p.add_argument("--layout", choices=tuple(measured.LAYOUTS), default=None,
                    help="named sessions of Flash-Next. On a 128 GB machine: default (4 x 262,144), long (1 x 524,288 and 2 x 262,144), "
                         "two-long (2 x 524,288). On a 96 GB machine: default (2 x 262,144), long (1 x 524,288); "
@@ -328,12 +328,12 @@ def _ask_sidecars(args, host, repo, model):
 
 
 def _ask_folders(args, host, probe):
-    """The folder of the model, and for Flash-Next the folder of the conversation cache."""
+    """The folder of the model, and for paged-KV families the folder of the conversation cache."""
     ask = host.prompt
     if args.models_dir is None and probe.entry is not None and probe.model_state()[0] != "ok":
         folder = Path(ask(f"Folder for the model files ({probe.spec.download_gb} GB)", str(probe.model_folder))).expanduser()
         args.models_dir = None if folder == probe.model_folder else folder
-    if probe.flashnext and args.state_dir is None and not args.no_state_dir and not probe.state_off_yarn:
+    if probe.paged_kv and args.state_dir is None and not args.no_state_dir and not probe.state_off_yarn:
         # A YaRN context keeps the states in memory (issue 17): no question; the plan line says why.
         # No folder (a saved --no-state-dir): the default is "none", the word of the question (issue 17 review L2).
         default = "none" if probe.state_dir is None else str(probe.state_dir)

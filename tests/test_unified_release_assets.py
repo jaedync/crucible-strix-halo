@@ -112,9 +112,9 @@ class UpdateUnifiedAssetsTest(unittest.TestCase):
         self.assertEqual(rc, 0, self.out)
         self.assertEqual(len(w.machine.make_calls), 1)
         argv, _ = w.machine.make_calls[0]
-        self.assertIn("engine", argv)
+        self.assertIn("build/lib/libcrucible_flashnext.so", argv)
         self.assertIn("crucible", argv)
-        self.assertTrue((w.dir / "build/engine/crucible").is_file())
+        self.assertTrue((w.dir / "build/lib/libcrucible_flashnext.so").is_file())
         self.assertTrue((w.dir / "build/crucible").is_file())
 
 

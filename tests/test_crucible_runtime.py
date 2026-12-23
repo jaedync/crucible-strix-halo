@@ -447,6 +447,7 @@ class SetupOfferTest(SetupBase):
 
     def test_a_source_build_gets_no_offer(self):
         doctor.release_engine = lambda repo: None
+        (self.repo / "build/lib/libcrucible_flashnext.so").unlink(missing_ok=True)
         code, host, out = self.run_setup(["--yes", "--private-runtime", "yes"])
         self.assertFalse(self.downloaded(host))
         self.assertIn("build", out)

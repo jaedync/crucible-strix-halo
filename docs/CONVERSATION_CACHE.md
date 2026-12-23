@@ -44,7 +44,8 @@ See [Unified KV pool](UNIFIED_KV_POOL.md) for the shutdown limits and drop count
 Each state has a small file and shared 4,096-token block files. The server writes eligible states of at least
 16,384 tokens on eviction from the host cache or a slot, and at shutdown.
 
-The following queue sizes, speed estimates and folder cleanup rules apply to the legacy layout.
+The queue sizes, speed estimates and shared blocks in the next three sections apply to the legacy layout. The disk limit
+applies to both layouts.
 
 ## What a slow disk does
 
@@ -71,22 +72,34 @@ States with equal blocks share the block files, so the disk gets fewer bytes tha
 
 ## The disk limit covers the whole state folder
 
-- `--state-disk-gib` limits all the states in the state folder, not only the states of the running engine.
-- Each state identity (state epoch, pack and state settings) has its own folder in the state folder. An update or a
-  changed setting makes a new folder. The old folder stays while the limit has room, so a rollback finds its states.
-- When the total is above the limit, the engine removes the folders of other identities first, oldest first. It does
-  this at start and before each state write. Only then does it remove its own oldest states.
-- The engine never removes a folder that another running engine uses. That folder does not count against the limit
-  of this engine. Thus two servers on one state folder use at most the sum of their two limits.
-- The engine removes only the files that it writes. The `write-ledger` file and other files stay.
-- Each removed folder gives one log line with its size, its file count and the age of its newest file:
+- `--state-disk-gib` limits all the files in the state folder, not only the files of the running engine.
+- Each state identity (state epoch, pack and state settings) has its own folder. Paged models use
+  `kv_pages_v1/<identity>/`. The legacy host cache uses `<identity>/`. An update or a changed setting makes a new folder.
+  The old folder stays while the limit has room, so a rollback finds its states.
+- One limit covers both types of folder. Thus a change between a paged model and a legacy model keeps one total.
+- When the total is above the limit, the engine removes the folders of other identities first, the folder that was used
+  longest ago first. It does this at start and before each write. Only then does it remove its own oldest files.
+- A running engine locks the `.lock` file in its folder. The engine never removes a folder that another running engine
+  uses. That folder does not count against the limit of this engine. Thus two servers on one state folder use at most the
+  sum of their two limits.
+- The folder of a server that stops counts for the other server from its next scan. A server that has room scans at most
+  once a minute.
+- Only one engine can use an identity at a time. A second server with the same model and settings on the same state folder
+  runs without the disk cache. It logs `state_disk off reason=locked` or `kv-pool: spill off reason=locked dir=<folder>`.
+- When other engines remove the folder of an engine at each try of its start, that engine also runs without the disk
+  cache. The log line then has `reason=lock errno=2`.
+- A paged engine of v0.56.0 or earlier makes no `.lock` file. Stop it before you start a newer engine on the same state
+  folder.
+- The engine removes only the files that it writes. The two `write-ledger` files and other files stay.
+- Each removed folder gives one log line with its size, its file count and the age of its newest file. The name of a paged
+  folder starts with `kv_pages_v1/`:
   `state_disk remove_dir dir=<folder> reason=cap bytes=<B> files=<N> newest_age_s=<S>`.
 - When a file cannot be removed, the line also gives `left_files=<N> errno=<E>`. The bytes that stay still count, so
   the engine removes more of its own states. The engine tries that folder again after one hour.
 - When a folder cannot be read, the engine logs `state_disk walk_error dir=<folder> errno=<E>` and continues. It does
   not count or remove that folder.
-- A folder of another identity also leaves at start when it was not used for 7 days. The folder that was used last
-  before this start stays under that rule.
+- A legacy folder of another identity also leaves when a legacy engine starts and the folder was not used for 7 days. The
+  folder that was used last before this start stays under that rule. Paged folders leave only for the limit.
 - The removal changes no reply. A state is read only by an engine of the same identity, so this engine can never read
   the states that it removes.
 
@@ -106,7 +119,9 @@ States with equal blocks share the block files, so the disk gets fewer bytes tha
 
 ## Where the state folder can be
 
-`serve` uses memory only unless you specify `--state-dir`. Setup suggests a folder only on a confirmed local SSD.
+`serve` uses memory only unless you specify `--state-dir`.
+`./crucible setup` defaults `--state-dir` to `~/.cache/crucible/states` on a confirmed local SSD for all five paged-KV families (`nemochonk`, `qwen4`, `flash-next`, `glm5`, `deepseek`), and keeps static-slot families (`inkling2`, `muse-glimmer`) in memory unless you pass `--state-dir`.
+`./crucible doctor` measures disk speed whenever `--state-dir` is enabled or a DeepSeek-V4.1 NVMe Engram model is selected.
 The state folder can be on any disk, also outside your home folder (for example a second, faster SSD).
 Set it with `./crucible setup --state-dir DIR`, or start the server with `--state-dir DIR`.
 The engine, setup, doctor and uninstall use the same rule:

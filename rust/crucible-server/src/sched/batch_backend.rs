@@ -44,7 +44,7 @@ pub struct BatchOptions {
     pub output_timeout: f64,
     pub prefill: Option<i64>,
     pub conversation_cache_mib: i64,
-    pub paged_qsa: bool,
+    pub paged_kv_pool: bool,
     pub short_streams: i64,
     pub short_ctx: i64,
     pub packed_op: String,
@@ -95,7 +95,7 @@ impl Default for BatchOptions {
             output_timeout: 30.0,
             prefill: None,
             conversation_cache_mib: 0,
-            paged_qsa: false,
+            paged_kv_pool: false,
             short_streams: 0,
             short_ctx: 0,
             packed_op: "verify_step".into(),
@@ -159,7 +159,7 @@ pub fn plan(o: &BatchOptions) -> SchedResult<Plan> {
     if !short_ok {
         return bad("Use 1..streams-1 short streams with a short context below the full context.");
     }
-    let has_cache = o.conversation_cache_mib != 0 || o.paged_qsa;
+    let has_cache = o.conversation_cache_mib != 0 || o.paged_kv_pool;
     if o.session_replay && !has_cache {
         return bad("Session replay needs a conversation cache.");
     }

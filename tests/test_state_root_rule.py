@@ -7,6 +7,7 @@ import shutil
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
@@ -135,6 +136,16 @@ class StateRootTableTest(unittest.TestCase):
         verdict = state_root.state_root_verdict(case.h / "fast" / "states")
         self.assertEqual(verdict.path, str(case.t / "fast" / "states"))
         self.assertFalse(verdict.exists)
+
+    def test_a_folder_that_a_running_engine_removes_meanwhile_is_not_foreign(self):
+        # Issue #344: engines remove unused identity folders, so a listed name can be gone at its lstat.
+        case = Case(self.base)
+        self.addCleanup(case.cleanup)
+        states = case.h / "states"
+        states.mkdir(mode=0o700)
+        gone = "-".join(["0123456789abcdef"] * 3)
+        with unittest.mock.patch.object(state_root.os, "listdir", return_value=[gone]):
+            self.assertEqual(state_root.state_root_verdict(states).code, "ok")
 
     def test_messages_name_the_folder_and_the_reason(self):
         case = Case(self.base)

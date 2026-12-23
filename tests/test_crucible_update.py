@@ -700,7 +700,8 @@ class SourceBuildTest(Base):
         self.assertEqual(len(w.machine.make_calls), 1)
         argv, cwd = w.machine.make_calls[0]
         self.assertNotEqual(Path(cwd).resolve(), w.dir.resolve(), "the build must not touch the live tree")
-        self.assertEqual((w.dir / "build/engine/crucible").read_text(), "#!/bin/sh\necho built\n")
+        self.assertEqual((w.dir / "build/lib/libcrucible_flashnext.so").read_text(), "built-plugin\n")
+        self.assertEqual((w.dir / "build/crucible").read_text(), "#!/bin/sh\necho built-crucible\n")
         self.assertFalse((w.dir / "build/engine/release.json").exists())
         self.assertEqual((w.dir / "VERSION").read_text(), "0.2.0\n")
 
@@ -1593,11 +1594,12 @@ class CrossVersionBundleTest(Base):
         serve_v2 = (w.dir / ".crucible/serve.sh").read_text()
         self.assertIn("build/crucible", serve_v2)
         self.assertNotIn("--engine", serve_v2)
-        # Format 2 -> --source-build restores --engine build/engine/crucible in serve.sh.
+        # Format 2 -> --source-build builds the family plugin and keeps plugin serve.sh (no dead --engine).
         self.assertEqual(self.update("--yes", "--tag", OLD, "--source-build"), 0, self.out)
         serve_src = (w.dir / ".crucible/serve.sh").read_text()
-        self.assertIn("--engine", serve_src)
-        self.assertIn("build/engine/crucible", serve_src)
+        self.assertIn("build/crucible", serve_src)
+        self.assertNotIn("--engine", serve_src)
+        self.assertTrue((w.dir / "build/lib/libcrucible_flashnext.so").is_file())
 
     def test_tty_prompt_works_on_non_seekable_pty_without_fd_leak(self):
         import pty

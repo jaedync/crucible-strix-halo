@@ -116,12 +116,15 @@ class Base(unittest.TestCase):
         (s.work / "config.json").write_text(json.dumps({"pack": s.pack}))
         s.venv_python.parent.mkdir(parents=True, exist_ok=True)
         s.venv_python.write_text("#!/bin/sh\n")
+        s.server.parent.mkdir(parents=True, exist_ok=True)
+        s.server.write_text("#!/bin/sh\n")
         s.engine.parent.mkdir(parents=True, exist_ok=True)
         s.engine.write_text("#!/bin/sh\n")
-        s.ckpt.mkdir(parents=True, exist_ok=True)
+        target = s.ckpt or s.pack_folder
+        target.mkdir(parents=True, exist_ok=True)
         for n in ("config.json", "tokenizer.json", "ngram_embedding.safetensors", "m-1.safetensors"):
-            (s.ckpt / n).write_text("x")
-        (s.ckpt / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {"a": "m-1.safetensors"}}))
+            (target / n).write_text("x")
+        (target / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {"a": "m-1.safetensors"}}))
         return s
 
     def check_file(self):
@@ -612,11 +615,11 @@ class StartCheckTest(Base):
         self.assertEqual(code, 78, out)
         self.assertEqual(len(host.lines), 1)
         self.assertIn("pack", host.lines[0])
-        self.assertIn(str(s.ckpt), host.lines[0])
+        self.assertIn(str(s.model_folder), host.lines[0])
         data = self.check_file()
         self.assertEqual((data["ok"], data["code"]), (False, 78))
         self.assertEqual(data["failed"][0]["id"], "pack")
-        self.assertIn(str(s.ckpt), data["failed"][0]["detail"])
+        self.assertIn(str(s.model_folder), data["failed"][0]["detail"])
 
     def test_a_missing_engine_exits_78_and_a_missing_venv_does_not_stop_the_start(self):
         s = self.ready_repo()
