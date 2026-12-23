@@ -7,7 +7,9 @@
 #include "../engine/switches.h"
 
 #include <algorithm>
+#include <bit>
 #include <cassert>
+#include <cmath>
 #include <cstdint>
 #include <iostream>
 #include <numeric>
@@ -388,6 +390,68 @@ void TestEligibilityAndFallbacks() {
   assert(!MoeSgStageEligible(kMoeB128Stage, 2, 4, 6, 4, false, false, false, false, false, false, true));
 }
 
+void TestCombineFmaExactContract() {
+  // Single-rounding FMA differs from unfused mul+add when the exact product rounds before
+  // the sum (the Issue #356 CFG-split failure mode on lane v[3]).
+  const float wk = std::bit_cast<float>(0x3f800003u);  // 1 + 3*2^-23
+  const float v = std::bit_cast<float>(0x3f800003u);   // exact wk*v = 1 + 6*2^-23 + 9*2^-46
+  const float acc = -1.0f;
+  const float fused = std::fmaf(wk, v, acc);
+  const volatile float prod = wk * v;
+  const float unfused = acc + prod;
+  assert(std::bit_cast<uint32_t>(fused) != std::bit_cast<uint32_t>(unfused));
+
+  // Verify batched kG slot accumulation with optional shared-expert capture matches
+  // flat MoeRowsCombineKernel slot order (0..kSlots-1) bit-for-bit under std::fmaf.
+  constexpr int kG = (kSlots % 3 == 0) ? 3 : 4;
+  std::mt19937 rng(0x35600001u);
+  std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
+  for (int trial = 0; trial < 200; ++trial) {
+    float v_slots[kSlots][4], w_slots[kSlots];
+    for (int k = 0; k < kSlots; ++k) {
+      w_slots[k] = dist(rng);
+      for (int i = 0; i < 4; ++i) v_slots[k][i] = dist(rng);
+    }
+    float gs[kStreams], h_ref[kStreams][4], h_sg[kStreams][4];
+    for (int s = 0; s < kStreams; ++s) {
+      gs[s] = dist(rng);
+      for (int i = 0; i < 4; ++i) h_ref[s][i] = h_sg[s][i] = dist(rng);
+    }
+
+    float y_ref[4] = {0.f, 0.f, 0.f, 0.f};
+    for (int k = 0; k < kSlots; ++k)
+      for (int i = 0; i < 4; ++i) y_ref[i] = std::fmaf(w_slots[k], v_slots[k][i], y_ref[i]);
+    for (int s = 0; s < kStreams; ++s)
+      for (int i = 0; i < 4; ++i) h_ref[s][i] = std::fmaf(gs[s], y_ref[i], h_ref[s][i]);
+
+    float y_sg[4] = {0.f, 0.f, 0.f, 0.f};
+    float abl_ys[4] = {0.f, 0.f, 0.f, 0.f};
+    float abl_wt = 0.f;
+    for (int k0 = 0; k0 < kSlots; k0 += kG) {
+      for (int q = 0; q < kG; ++q) {
+        const int k = k0 + q;
+        if (k >= kSlots) break;
+        for (int i = 0; i < 4; ++i) y_sg[i] = std::fmaf(w_slots[k], v_slots[k][i], y_sg[i]);
+        if (k == kTopK) {
+          for (int i = 0; i < 4; ++i) abl_ys[i] = v_slots[k][i];
+          abl_wt = w_slots[k];
+        }
+      }
+    }
+    for (int s = 0; s < kStreams; ++s)
+      for (int i = 0; i < 4; ++i) h_sg[s][i] = std::fmaf(gs[s], y_sg[i], h_sg[s][i]);
+
+    for (int i = 0; i < 4; ++i) {
+      assert(std::bit_cast<uint32_t>(y_sg[i]) == std::bit_cast<uint32_t>(y_ref[i]));
+      assert(std::bit_cast<uint32_t>(abl_ys[i]) == std::bit_cast<uint32_t>(v_slots[kTopK][i]));
+    }
+    assert(std::bit_cast<uint32_t>(abl_wt) == std::bit_cast<uint32_t>(w_slots[kTopK]));
+    for (int s = 0; s < kStreams; ++s)
+      for (int i = 0; i < 4; ++i)
+        assert(std::bit_cast<uint32_t>(h_sg[s][i]) == std::bit_cast<uint32_t>(h_ref[s][i]));
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -396,6 +460,7 @@ int main() {
   TestRoutingDedupAndPacking();
   TestWorkItemScheduleAndCombineCounters();
   TestEligibilityAndFallbacks();
+  TestCombineFmaExactContract();
   std::cout << "qwen4_moe_sg_stage_test: ok\n";
   return 0;
 }

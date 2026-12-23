@@ -82,7 +82,6 @@ struct CompileCtx<'a> {
     cxx: &'a str,
     ar: &'a str,
     launcher: Option<&'a str>,
-    prefix_map: &'a str,
     sanitize: bool,
 }
 
@@ -95,15 +94,26 @@ impl CompileCtx<'_> {
         } else {
             Command::new(tool)
         };
-        // -fno-working-directory omits GCC's `# 1 "<cwd>//"` marker under -g so sccache/ccache preprocessed
-        // output is 100% invariant across git worktrees.
-        cmd.current_dir(self.root).arg(self.prefix_map).arg("-fno-working-directory");
+        // Compile from repo root with repo-relative source and include paths plus -fno-working-directory (and no
+        // absolute worktree path in CLI flags) so sccache and ccache share C/C++ cache keys across git worktrees.
+        // Preprocessed output and __FILE__ stay worktree-free; dev/test DWARF DW_AT_comp_dir keeps the originating
+        // build dir because GCC lacks a flag-free debug-dir remap, while release binaries never run build_fake()
+        // and keep -ffile-prefix-map.
+        cmd.current_dir(self.root).arg("-fno-working-directory");
         cmd
     }
 }
 
 fn rel_to_root(root: &Path, path: &Path) -> PathBuf {
-    path.strip_prefix(root).unwrap_or(path).to_path_buf()
+    if let Ok(rel) = path.strip_prefix(root) {
+        return rel.to_path_buf();
+    }
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        if let Ok(rel) = canon.strip_prefix(root) {
+            return rel.to_path_buf();
+        }
+    }
+    path.to_path_buf()
 }
 
 fn build_jobs() -> usize {
@@ -205,7 +215,6 @@ fn build_constraint_for_host_plugin(manifest: &Path, out: &Path, ctx: &CompileCt
     let inc_picojson = Path::new("third_party/xgrammar/3rdparty/picojson");
     let inc_dlpack = Path::new("third_party/xgrammar/3rdparty/dlpack/include");
     let patched_root = rel_to_root(root, &out.join("patched"));
-    let patched_file_prefix = format!("-ffile-prefix-map={}=.", patched_root.display());
     let patched_macro_prefix = format!("-fmacro-prefix-map={}/=", patched_root.display());
     let jobs = build_jobs();
 
@@ -250,7 +259,7 @@ fn build_constraint_for_host_plugin(manifest: &Path, out: &Path, ctx: &CompileCt
                 .arg("-isystem")
                 .arg(inc_dlpack);
             if *is_patched {
-                cmd.arg(&patched_file_prefix).arg(&patched_macro_prefix);
+                cmd.arg(&patched_macro_prefix);
             }
             cmd.arg("-c").arg(rel_to_root(root, src)).arg("-o").arg(obj);
             run(&mut cmd);
@@ -387,7 +396,6 @@ fn link_host_plugin(
 fn build_fake(ffi: &Path, manifest: &Path) {
     let out = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
     let root = std::fs::canonicalize(manifest.join("../..")).unwrap_or_else(|_| manifest.join("../.."));
-    let prefix_map = format!("-ffile-prefix-map={}=.", root.display());
     let cxx = env::var("CXX").unwrap_or_else(|_| "c++".into());
     let cc = env::var("CC").unwrap_or_else(|_| "cc".into());
     let ar = env::var("AR").unwrap_or_else(|_| "ar".into());
@@ -424,7 +432,7 @@ fn build_fake(ffi: &Path, manifest: &Path) {
     let plugin_dsv41_o = out.join("plugin_v1_deepseekv41.o");
     let dsv41_o = out.join("deepseekv41_backend.o");
 
-    // Compile every C/C++ TU from repo root with relative paths and -ffile-prefix-map so ccache/sccache
+    // Compile every C/C++ TU from repo root with relative paths and -fno-working-directory so ccache/sccache
     // share identical preprocessed cache keys across concurrent git worktrees.
     struct Unit {
         is_c: bool,
@@ -458,7 +466,6 @@ fn build_fake(ffi: &Path, manifest: &Path) {
         cxx: &cxx,
         ar: &ar,
         launcher: launcher.as_deref(),
-        prefix_map: &prefix_map,
         sanitize,
     };
     run_parallel(jobs, &units, |u| {
