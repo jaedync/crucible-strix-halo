@@ -1,5 +1,7 @@
 #pragma once
 #include "ablation.h"
+#include "route_dump.h"
+#include "router_bias.h"
 #include "model.h"
 #include "weights.h"
 #include "ops.h"
@@ -42,17 +44,20 @@ inline constexpr auto Dsa = cpu_dsa;
 struct RoutedPlan {
   using Router=vector_ops::Router;
   static constexpr int kRanks=kMaxRouteK;
-  static_assert(kExactChunk*kMaxRouteK<=UINT16_MAX && kMaxRouteK<=UINT8_MAX);
+  static_assert(kExactChunk*kMaxRouteK<=UINT16_MAX && kMaxRouteK<=0x7F);  // Bit 7 of denom[i] packs bias.
   uint16_t offset[kExactChunk+1];
   uint8_t denom[kExactChunk];
+  const float* alt_bias=nullptr;
   int rows;
 
   int Slots() const { return offset[rows]; }
   NEMO_ROUTE_HD int Offset(int i) const { return offset[i]; }
   NEMO_ROUTE_HD int Width(int i) const { return offset[i+1]-offset[i]; }
-  NEMO_ROUTE_HD int Select(int i) const { return Width(i)>denom[i] ? Width(i) : denom[i]; }
+  NEMO_ROUTE_HD int Denom(int i) const { return int(denom[i]&0x7Fu); }
+  NEMO_ROUTE_HD bool Biased(int i) const { return alt_bias && ((denom[i]&0x80u)!=0); }
+  NEMO_ROUTE_HD int Select(int i) const { return Width(i)>Denom(i) ? Width(i) : Denom(i); }
   NEMO_ROUTE_HD Router Row(Router batch,int i) const {
-    return {batch.ids+offset[i],batch.weights+offset[i],batch.logits+i*kExperts,batch.bias};
+    return {batch.ids+offset[i],batch.weights+offset[i],batch.logits+i*kExperts,Biased(i) ? alt_bias : batch.bias};
   }
   NEMO_ROUTE_HD void Finish(Router op,const int* ranked,int* slot_row,int i) const {
     const int k=Width(i);
@@ -61,7 +66,7 @@ struct RoutedPlan {
     if (k==kTop) {
       for (int j=0;j<kTop;++j) op.ids[j]=ranked[j];
       op.Finish();
-    } else op.FinishRanks(ranked,k,denom[i]);
+    } else op.FinishRanks(ranked,k,Denom(i));
   }
   NEMO_ROUTE_HD void Mix(float* dst,const float* x,const float* weights,int i,int col,int width) const {
     vector_ops::Mix{dst+i*width,x+offset[i]*width,weights+offset[i],width}.Apply(col,Width(i));
@@ -71,7 +76,8 @@ struct RoutedPlan {
 
 // Only split between complete rows. The denominator can use more ranks
 // than the output width, but those ranks never need a projection slot.
-template<class RouteAt> inline RoutedPlan MakeRoutedPlan(int remaining,int capacity,RouteAt route_at) {
+template<class RouteAt>
+inline RoutedPlan MakeRoutedPlan(int remaining,int capacity,RouteAt route_at,const float* alt_bias=nullptr) {
   RoutedPlan plan{};
   while (plan.rows<remaining && plan.rows<kExactChunk) {
     const int i=plan.rows;
@@ -79,7 +85,10 @@ template<class RouteAt> inline RoutedPlan MakeRoutedPlan(int remaining,int capac
     if (route.top_k<1 || route.top_k>kMaxRouteK) throw std::invalid_argument("invalid NemoChonk route width");
     if (plan.offset[i]+route.top_k>capacity) break;
     plan.offset[i+1]=plan.offset[i]+route.top_k;
-    plan.denom[i]=route.alpha_norm ? kTop : route.top_k;
+    const uint8_t d=uint8_t(route.alpha_norm ? kTop : route.top_k);
+    const bool use_alt=alt_bias && route.bias;
+    plan.denom[i]=uint8_t(d|(use_alt ? 0x80u : 0u));
+    if (use_alt) plan.alt_bias=alt_bias;
     ++plan.rows;
   }
   if (!plan.rows) throw std::invalid_argument("NemoChonk route exceeds scratch capacity");
@@ -333,6 +342,8 @@ class Network final : public Model {
     slots_[0]=std::make_unique<SlotState>();
     Select(0);
     InitAblationArena();
+    InitRouterBias();
+    route_dump_.OpenFromEnv();
 #ifdef __HIPCC__
     if (vision) vision_ws_.Init();
     if (!exact_) {
@@ -401,6 +412,7 @@ class Network final : public Model {
                       "|draft=" + (draft ? "1" : "0") + "|ablate=";
     if (!ablation_active_) key += "none";
     else key += std::string(ablate_request_mode_ ? "req:" : "proc:") + ablation_sha256_;
+    if (router_bias_active_) key += "|router_bias=" + router_bias_sha256_;
     if (!exact_ && !NeedsRebase()) key += "|reply=decode";
 #ifdef __HIPCC__
     if (!w_.TrunkDigest().empty()) key += "|trunk=front-v1:" + w_.TrunkDigest();
@@ -520,9 +532,37 @@ class Network final : public Model {
   void Select(int i) override {
     Require(i>=0 && i<kMaxSlots && slots_[i],"invalid model slot");
     slot_=slots_[i].get();
+    selected_slot_=i;
   }
   bool AblateRequestMode() const override { return ablation_active_ && ablate_request_mode_; }
   void SetAblate(bool on) override { slot_->ablate = on; }
+  bool HasRouterBias() const override { return router_bias_active_; }
+  std::string_view RouterBiasSha256() const override { return router_bias_sha256_; }
+  bool RouteDumpEnabled() const override { return route_dump_.Enabled(); }
+  void SetDumpThinkingMask(uint64_t mask) override { dump_thinking_mask_ = mask; }
+  void BeginRouteDumpBuffer() override {
+    if (!RouteDumpActive()) return;
+    dump_buffer_.clear();
+    dump_buffering_ = true;
+  }
+  void FlushRouteDumpBuffer(std::span<const int> committed_rows) override {
+    dump_buffering_ = false;
+    if (!RouteDumpActive() || committed_rows.empty()) {
+      dump_buffer_.clear();
+      return;
+    }
+    for (const RouteDumpRecord& rec : dump_buffer_) {
+      const RouteDumpRecord filtered = FilterRouteDumpRecord(rec, committed_rows);
+      if (!filtered.rows.empty()) {
+        route_dump_.WriteRecord(filtered.moe_layer, filtered.pass_flags, filtered.rows, filtered.ids);
+      }
+    }
+    dump_buffer_.clear();
+  }
+  void DiscardRouteDumpBuffer() override {
+    dump_buffering_ = false;
+    dump_buffer_.clear();
+  }
   int PassRows() const override { return exact_ ? kExactChunk : kChunk; }
 #ifdef __HIPCC__
   bool SupportsLayerInterleave() const override { return !exact_; }
@@ -632,6 +672,12 @@ class Network final : public Model {
     if (exact_ || reuse_reply_) return;
     // WMMA prefill and GEMV decode round differently. The old KV rows
     // are immutable. Recompute only committed output rows in prompt order.
+    struct SuppressDump {
+      bool& flag;
+      bool prev;
+      explicit SuppressDump(bool& f) : flag(f), prev(f) { flag = true; }
+      ~SuppressDump() { flag = prev; }
+    } suppress{dump_suppressed_};
     Buffer::Copy(slot_->live.Data(),PromptBank(),kBank);
     slot_->gdp_map.Reset();
     Buffer::Copy(slot_->Anchor(),PromptBank()+kBank,(kWidth*sizeof(float)));
@@ -654,7 +700,13 @@ class Network final : public Model {
     Require(!kept.empty() && int(kept.size()) <= logit_rows_, "invalid verification prefix");
     logit_rows_ = int(kept.size());
 #ifndef __HIPCC__
-    // The CPU oracle replays the prefix. GPU verification leaves live state untouched.
+    // The CPU oracle replays the prefix. Suppress route dump so committed rows are not duplicated.
+    struct SuppressDump {
+      bool& flag;
+      bool prev;
+      explicit SuppressDump(bool& f) : flag(f), prev(f) { flag = true; }
+      ~SuppressDump() { flag = prev; }
+    } suppress{dump_suppressed_};
     Buffer::Copy(slot_->live.Data(),slot_->saved.Data(),kBank);
     Target(kept,pos,0);
 #endif
@@ -666,6 +718,12 @@ class Network final : public Model {
   }
   void Target(std::span<const int> tokens, int pos, int rows) override {
     if (!kv_slab_.Allocated()) Configure(1, false);
+    struct RestoreDumpTokens {
+      std::span<const int>& slot;
+      std::span<const int> prev;
+      ~RestoreDumpTokens() { slot = prev; }
+    } dump_tok_guard{dump_tokens_, dump_tokens_};
+    if (route_dump_.Enabled()) dump_tokens_ = tokens;
     int m = int(tokens.size());
 #ifdef __HIPCC__
     if (pass_) Require(m>0 && m<=gpu::kBatchRows && rows==m,"invalid packed target");
@@ -897,8 +955,8 @@ class Network final : public Model {
   bool TrunkPanels(int m) const { return !exact_ && m>=768; }
   // Prompt panels change the arithmetic above four Q8 or six low-bit rows.
   bool DecodeProjection(int m) const { return pass_ || verifying_ || FuseDecode(m); }
-  gpu::FusedRoutePlan MakeFusedPlan(int m) const {
-    return gpu::MakeFusedRoutePlan(m,[&](int r){ return RouteAt(r); });
+  gpu::FusedRoutePlan MakeFusedPlan(int m, const ExpertWeights* w = nullptr) const {
+    return gpu::MakeFusedRoutePlan(m,[&](int r){ return RouteAt(r); }, w ? ThinkingBias(*w) : nullptr);
   }
   kernels::routed::Scratch RoutedScratch() const {
     constexpr int slots=sizeof(Workspace::expert_mid)/sizeof(float)/kInner;
@@ -914,25 +972,39 @@ class Network final : public Model {
     static_assert(sizeof(Workspace::indices)>=2*slots*sizeof(int) && sizeof(Workspace::weights)>=2*slots*sizeof(float));
     static_assert(sizeof(gpu::Scratch::expert_out)>=2*slots*kLatent*sizeof(float));
     const int capacity=panel ? 2*slots : slots;
+    std::vector<int32_t> dumped_ids;
+    const bool dump=RouteDumpActive();
+    const float* alt_bias=ThinkingBias(w);
     for (int first=0;first<m;) {
       if (!panel && m>1) {
         namespace rg=kernels::routed;
         static_assert(kLatent==rg::kLatent && kInner==rg::kInner && kExperts==rg::kExperts);
-        const auto plan=MakeRoutedPlan(m-first,capacity,[&](int r){return RouteAt(first+r);});
+        const auto plan=MakeRoutedPlan(m-first,capacity,[&](int r){return RouteAt(first+r);},alt_bias);
         // FP32 decode leaves the second half of indices free for the input row map.
         rg::Scratch scratch{a_->gpu.tiles,a_->gpu.perm,a_->gpu.ordinal,a_->indices+slots};
         HIP_OK(rg::Grouped(plan,w.table,{a_->indices,a_->weights,a_->routing+first*kExperts,w.bias},
                            a_->down+first*kLatent,a_->expert_mid,a_->gpu.expert_out,
                            a_->mixture+first*kLatent,scratch,exact_,shared));
+        if (dump) {
+          const size_t base=dumped_ids.size();
+          dumped_ids.resize(base+size_t(plan.Slots()));
+          Buffer::Fetch(dumped_ids.data()+base,a_->indices,size_t(plan.Slots())*sizeof(int32_t));
+        }
         first+=plan.rows;
         continue;
       }
       const auto route=RouteAt(first);
       const int k=route.top_k;
       const int rows=RouteRows(first,m-first,capacity);
+      const float* bptr=(route.bias && alt_bias) ? alt_bias : w.bias;
       float* down=a_->down+first*kLatent;
-      Ops::Route(a_->indices,a_->weights,a_->routing+first*kExperts,w.bias,rows,route);
+      Ops::Route(a_->indices,a_->weights,a_->routing+first*kExperts,bptr,rows,route);
       HIP_OK(hipGetLastError());
+      if (dump) {
+        const size_t base=dumped_ids.size();
+        dumped_ids.resize(base+size_t(rows)*size_t(k));
+        Buffer::Fetch(dumped_ids.data()+base,a_->indices,size_t(rows)*size_t(k)*sizeof(int32_t));
+      }
       HIP_OK(kernels::PrepareInput(down,down,rows*kLatent,true,nullptr));
       auto* out=a_->gpu.expert_out;
       if (panel) gpu::PanelExperts(&a_->gpu,w.table,a_->indices,down,a_->expert_mid,out,rows*k,k);
@@ -941,6 +1013,7 @@ class Network final : public Model {
       Ops::Mix(a_->mixture+first*kLatent,out,a_->weights,kLatent,rows,k);
       first+=rows;
     }
+    if (dump) DumpHostIndices(w.moe_index,m,dumped_ids);
     Norm(a_->mixture,a_->mixture,w.norm,m,kLatent);
   }
 
@@ -1055,26 +1128,48 @@ class Network final : public Model {
     struct PauseGuard {
       Network& net;
       SlotState* slot;
+      int selected_slot;
       bool prefill;
       std::span<const MoeRoute> routes;
       LayerPause pause;
       std::span<const int> ov_rows;
       std::span<const float> ov_embeds;
+      std::span<const int> dump_tokens;
+      uint64_t dump_thinking_mask;
+      std::vector<uint16_t> dump_batch_slots;
+      bool dump_buffering;
+      bool dump_suppressed;
+      std::vector<RouteDumpRecord> dump_buffer;
       ~PauseGuard() {
         net.slot_ = slot;
+        net.selected_slot_ = selected_slot;
         net.prefill_ = prefill;
         net.SetActiveRoutes(routes);
         net.RestorePause(std::move(pause));
         net.override_rows_ = ov_rows;
         net.override_embeds_ = ov_embeds;
+        net.dump_tokens_ = dump_tokens;
+        net.dump_thinking_mask_ = dump_thinking_mask;
+        net.dump_batch_slots_ = std::move(dump_batch_slots);
+        net.dump_buffering_ = dump_buffering;
+        net.dump_suppressed_ = dump_suppressed;
+        net.dump_buffer_ = std::move(dump_buffer);
       }
-    } guard{*this, slot_, prefill_, ActiveRoutes(), Pause(), override_rows_, override_embeds_};
+    } guard{*this, slot_, selected_slot_, prefill_, ActiveRoutes(), Pause(), override_rows_, override_embeds_,
+            dump_tokens_, dump_thinking_mask_, std::move(dump_batch_slots_), dump_buffering_, dump_suppressed_,
+            std::move(dump_buffer_)};
 
     prefill_ = false;
     SetActiveRoutes({});
     ClearPause();
     override_rows_ = {};
     override_embeds_ = {};
+    dump_tokens_ = {};
+    dump_thinking_mask_ = 0;
+    dump_batch_slots_.clear();
+    dump_buffering_ = false;
+    dump_suppressed_ = false;
+    dump_buffer_.clear();
     guard.pause.run();
 
     Buffer::Copy(a_->packed_streams, stash, streams_bytes);
@@ -1186,7 +1281,7 @@ class Network final : public Model {
       // Only the DSA index projection still needs the raw wide read.
       float* mx=kPattern[i]=='*' ? a_->gpu.prepared : y;
       float* mid=kPattern[i]=='E' ? a_->expert_mid : nullptr;
-      const int mid_slots=kPattern[i]=='E' && Routed() ? MakeFusedPlan(m).Slots() : 0;
+      const int mid_slots=kPattern[i]=='E' && DynamicRouted(m) ? MakeFusedPlan(m).Slots() : 0;
       gpu::WideDecode(a_->streams,{r.read,r.norm,y},second,write,wide_[i-1],mx,mid,m,mid_slots);
     } else if (!exact_ && i) {
       if (m%128==0 && i<kPattern.size() && kPattern[i]=='M' &&
@@ -1310,7 +1405,7 @@ class Network final : public Model {
 #ifdef __HIPCC__
     if (next) {
       const bool draft=layer==kDsa;
-      const bool routed=!draft && Routed();
+      const bool routed=!draft && DynamicRouted(m);
       gpu::InputGrid grid{a_->gpu.prepared,a_->x,a_->shortcut,{w.q.q8,a_->q},{w.k.q8,a_->k},
                           {w.v.q8,a_->v},{w.ik.q8,a_->ik},{next->gate.q8,a_->routing},{next->down.q8,a_->down}};
       auto project=[&] {
@@ -1329,7 +1424,7 @@ class Network final : public Model {
         auto attend=[&]<bool Draft>() {
           if constexpr (!Draft) {
             if (routed) {
-              const auto plan=MakeFusedPlan(m);
+              const auto plan=MakeFusedPlan(m,next);
               const auto scratch=RoutedScratch();
               const gpu::DynamicRouting route{plan,{a_->indices,a_->weights,a_->routing,next->bias},
                                               scratch.slot_row,a_->down};
@@ -1343,7 +1438,7 @@ class Network final : public Model {
               return;
             }
           }
-          const gpu::Routing route{{a_->indices,a_->weights,a_->routing,next->bias},a_->down};
+          const gpu::Routing route{{a_->indices,a_->weights,a_->routing,UniformBiasPtr(*next,m,Draft)},a_->down};
           gpu::DecodeAttention<Draft>(&a_->gpu.attention,cache,a_->q,a_->k,a_->v,
               {nullptr,a_->ik,w.k_norm,w.k_bias,128,false},a_->heads,m,context,route,Draft ? draft_fork_ : fork_);
           sidecar_.WithProjection(w.out.sidecar,a_->heads,a_->update,m,[&] {
@@ -1357,11 +1452,11 @@ class Network final : public Model {
       }
       Norm(a_->ik,a_->ik,w.k_norm,m,128,w.k_bias);
       if (routed) {
-        const auto plan=MakeFusedPlan(m);
+        const auto plan=MakeFusedPlan(m,next);
         kernels::routed::Route<<<m,kExperts>>>(plan,{a_->indices,a_->weights,a_->routing,next->bias},
                                                RoutedScratch().slot_row,a_->down);
         HIP_OK(hipGetLastError());
-      } else gpu::RouteAndPrepare(a_->indices,a_->weights,a_->routing,next->bias,a_->down,m);
+      } else gpu::RouteAndPrepare(a_->indices,a_->weights,a_->routing,UniformBiasPtr(*next,m,draft),a_->down,m);
     } else
 #endif
     {
@@ -1434,7 +1529,7 @@ class Network final : public Model {
     const auto* input=Prepare(a_->heads,m*4096);
 #ifdef __HIPCC__
     if (next) {
-      if (layer!=kDsa && Routed()) {
+      if (layer!=kDsa && DynamicRouted(m)) {
         const auto plan=MakeFusedPlan(m);
         const gpu::Projection wo=w.out.sidecar ? gpu::Projection{} : gpu::Projection{w.out.q8,a_->update};
         return sidecar_.WithProjection(w.out.sidecar,input,a_->update,m,[&] {
@@ -1518,10 +1613,12 @@ class Network final : public Model {
     }
     auto table = w.table;
 #ifdef __HIPCC__
-    if (!draft && Routed()) RoutedMixture(w,m);
+    if (!draft && DynamicRouted(m)) RoutedMixture(w,m);
     else {
-      if (exact_) Ops::Route(a_->indices,a_->weights,a_->routing,w.bias,m);
-      else gpu::RouteAndPrepare(a_->indices,a_->weights,a_->routing,w.bias,a_->down,m);
+      const float* bptr=UniformBiasPtr(w,m,draft);
+      if (exact_) Ops::Route(a_->indices,a_->weights,a_->routing,bptr,m);
+      else gpu::RouteAndPrepare(a_->indices,a_->weights,a_->routing,bptr,a_->down,m);
+      if (!draft && RouteDumpActive()) DumpGpuIndices(w.moe_index,m,false);
       gpu::Experts(&a_->gpu,table,a_->indices,a_->down,a_->expert_mid,a_->gpu.expert_out,m,exact_,prefill_,pass_!=nullptr);
       if (exact_) {
         Ops::Mix(a_->mixture,a_->gpu.expert_out,a_->weights,kLatent,m);
@@ -1529,15 +1626,21 @@ class Network final : public Model {
       } else gpu::MixAndNormalize(a_->mixture,a_->gpu.expert_out,a_->weights,w.norm,m);
     }
 #else
+    std::vector<int32_t> dumped_ids;
+    const bool dump=!draft && RouteDumpActive();
+    const float* alt_bias=draft ? nullptr : ThinkingBias(w);
     for (int i=0;i<m;++i) {
       const auto route=draft ? MoeRoute{} : RouteAt(i);
       const int k=route.top_k;
-      Ops::Route(a_->indices,a_->weights,a_->routing+i*kExperts,w.bias,1,route);
+      const float* bptr=(!draft && route.bias && alt_bias) ? alt_bias : w.bias;
+      Ops::Route(a_->indices,a_->weights,a_->routing+i*kExperts,bptr,1,route);
+      if (dump) dumped_ids.insert(dumped_ids.end(),a_->indices,a_->indices+k);
       Experts(a_->expert_mid,a_->down+i*kLatent,table,table+kExperts,a_->indices,k,kInner,kLatent,true);
       Ops::Activate(a_->expert_mid,k*kInner,true);
       Experts(a_->expert_out,a_->expert_mid,table+2*kExperts,table+3*kExperts,a_->indices,k,kLatent,kInner,false);
       Ops::Mix(a_->mixture+i*kLatent,a_->expert_out,a_->weights,kLatent,1,k);
     }
+    if (dump) DumpHostIndices(w.moe_index,m,dumped_ids);
     Norm(a_->mixture,a_->mixture,w.norm,m,kLatent);
 #endif
     Bf(a_->routed,a_->mixture,w.up,m,kWidth,kLatent);
@@ -1608,6 +1711,93 @@ class Network final : public Model {
     std::string path;
     LoadedAblation() { set = LoadNemoAblationFromEnv(request_mode, path); }
   };
+  struct LoadedRouterBias {
+    std::optional<NemoRouterBiasSet> set;
+    std::string path;
+    LoadedRouterBias() { set = LoadNemoRouterBiasFromEnv(path); }
+  };
+  void InitRouterBias() {
+    if (!loaded_router_bias_.set) return;
+    const NemoRouterBiasSet& set = *loaded_router_bias_.set;
+    std::vector<float> combined(kRouterBiasFloats);
+    std::array<float, kExperts> base{};
+    int moe = 0;
+    for (size_t i = 0; i < kPattern.size(); ++i) {
+      if (kPattern[i] != 'E') continue;
+      const auto& ew = plan_.layers[i].experts;
+      Require(ew.moe_index == moe, "unexpected NemoChonk MoE layer order");
+      Buffer::Fetch(base.data(), ew.bias, size_t(kExperts) * sizeof(float));
+      CombineRouterBiasLayer(base.data(), set.Layer(moe), combined.data() + size_t(moe) * size_t(kExperts));
+      ++moe;
+    }
+    Require(moe == kMoe, "unexpected NemoChonk MoE layer count");
+    router_bias_arena_.Allocate(kRouterBiasPayloadBytes);
+    Buffer::Upload(router_bias_arena_.Data(), combined.data(), kRouterBiasPayloadBytes);
+    router_bias_active_ = true;
+    router_bias_sha256_ = set.sha256;
+    loaded_router_bias_.set.reset();
+  }
+  const float* ThinkingBias(const ExpertWeights& w) const noexcept {
+    if (!router_bias_active_ || w.moe_index < 0 || w.moe_index >= kMoe) return nullptr;
+    return reinterpret_cast<const float*>(router_bias_arena_.Data()) + size_t(w.moe_index) * size_t(kExperts);
+  }
+  const float* UniformBiasPtr(const ExpertWeights& w, int m, bool draft = false) const noexcept {
+    if (!draft && UniformBiased(m)) {
+      if (const float* tb = ThinkingBias(w)) return tb;
+    }
+    return w.bias;
+  }
+  bool RouteDumpActive() const noexcept { return route_dump_.Enabled() && !dump_suppressed_; }
+  void DumpHostIndices(int moe_index, int m, std::span<const int32_t> ids) {
+    if (!RouteDumpActive() || moe_index < 0 || moe_index >= kMoe || m <= 0) return;
+    uint32_t pass_flags = 0;
+#ifdef __HIPCC__
+    if (prefill_) pass_flags |= kRoutePassPrefill;
+    if (pass_) pass_flags |= kRoutePassBatched;
+#endif
+    if (exact_) pass_flags |= kRoutePassExact;
+    if (router_bias_active_) pass_flags |= kRoutePassBiasLoaded;
+    std::vector<RouteDumpRowMeta> meta(static_cast<size_t>(m));
+    for (int r = 0; r < m; ++r) {
+      const MoeRoute rt = Routed() ? RouteAt(r) : MoeRoute{};
+      const bool bias_applied = rt.bias && router_bias_active_;
+      const bool thinking = rt.bias || dump_thinking_mask_ == ~uint64_t(0) ||
+                            (r < 64 && ((dump_thinking_mask_ >> r) & 1ull));
+      uint8_t flags = 0;
+      if (rt.NonNative()) flags |= kRouteRowRouted;
+      if (rt.alpha_norm) flags |= kRouteRowAlphaNorm;
+      if (bias_applied) flags |= kRouteRowBiasApplied;
+      if (thinking) flags |= kRouteRowThinking;
+      const uint16_t slot_id =
+          size_t(r) < dump_batch_slots_.size() ? dump_batch_slots_[size_t(r)] : uint16_t(selected_slot_);
+      const int32_t tok = size_t(r) < dump_tokens_.size() ? int32_t(dump_tokens_[size_t(r)]) : -1;
+      meta[size_t(r)] = {uint8_t(rt.top_k), flags, slot_id, tok};
+    }
+    if (dump_buffering_) {
+      RouteDumpRecord rec;
+      rec.moe_layer = uint16_t(moe_index);
+      rec.pass_flags = pass_flags;
+      rec.rows = std::move(meta);
+      rec.ids.assign(ids.begin(), ids.end());
+      dump_buffer_.push_back(std::move(rec));
+      return;
+    }
+    route_dump_.WriteRecord(uint16_t(moe_index), pass_flags, meta, ids);
+  }
+#ifdef __HIPCC__
+  void DumpGpuIndices(int moe_index, int m, bool dynamic) {
+    if (!RouteDumpActive() || moe_index < 0 || moe_index >= kMoe || m <= 0) return;
+    size_t total_slots = 0;
+    if (dynamic) {
+      for (int r = 0; r < m; ++r) total_slots += size_t(RouteAt(r).top_k);
+    } else {
+      total_slots = size_t(m) * size_t(kTop);
+    }
+    std::vector<int32_t> ids(total_slots);
+    Buffer::Fetch(ids.data(), a_->indices, total_slots * sizeof(int32_t));
+    DumpHostIndices(moe_index, m, ids);
+  }
+#endif
   struct BlockAblate {
     const float* basis = nullptr;
     std::array<float, kNemoAblateMaxRank> strength{};
@@ -1682,19 +1872,31 @@ class Network final : public Model {
 #endif
   std::string checkpoint_root_;
   std::string ablation_sha256_;
-  LoadedAblation loaded_ablation_;  // Validate CRUCIBLE_ABLATE fail-closed before reading checkpoint weights.
+  std::string router_bias_sha256_;
+  LoadedAblation loaded_ablation_;       // Validate CRUCIBLE_ABLATE fail-closed before reading checkpoint weights.
+  LoadedRouterBias loaded_router_bias_;  // Validate CRUCIBLE_ROUTER_BIAS fail-closed before reading checkpoint weights.
   Weights w_;
   const WeightPlan plan_;
   Buffer work_;
   Workspace* a_;
   Buffer ablation_arena_;
+  Buffer router_bias_arena_;
   std::array<BlockAblate, kNemoBlocks> block_ablate_{};
   bool ablation_active_ = false;
   bool ablate_request_mode_ = false;
   bool batch_ablate_active_ = false;
   uint64_t batch_stock_mask_ = 0;
+  bool router_bias_active_ = false;
+  RouteDumpWriter route_dump_;
+  std::span<const int> dump_tokens_;
+  uint64_t dump_thinking_mask_ = 0;
+  std::vector<uint16_t> dump_batch_slots_;
+  bool dump_buffering_ = false;
+  bool dump_suppressed_ = false;
+  std::vector<RouteDumpRecord> dump_buffer_;
   std::array<std::unique_ptr<SlotState>,kMaxSlots> slots_;
   SlotState* slot_=nullptr;
+  int selected_slot_ = 0;
   int configured_slots_ = 1;
 #ifdef __HIPCC__
   gpu::UnifiedKvSlab kv_slab_;

@@ -53,6 +53,7 @@ struct NemoPagedOptions {
   uint32_t kv_max_segments = 0;
   uint64_t reserve_bytes = uint64_t(8192) << 20;
   double idle_shrink_seconds = 45.0;
+  double cold_max_idle_seconds = 0.0;
   std::string state_dir;
   int state_disk_gib = 64;
   int state_disk_write_gib_per_day = 300;
@@ -125,6 +126,22 @@ class NemoPromptFifo {
       if (pool_.HasSequence(p.request.request_id)) throw std::logic_error("active request in prompt queue");
   }
 };
+
+inline StateTenant NemoRoutedTenant(const StateTenant& tenant, MoeRoute route,
+                                    std::string_view router_bias_sha256 = {}) {
+  static constexpr char kTag[] = "crucible-nemochonk-route-v1";
+  Sha256 sha;
+  sha.Update(reinterpret_cast<const uint8_t*>(kTag), sizeof(kTag) - 1);
+  sha.Update(tenant.data(), tenant.size());
+  HashLittleEndian32(sha, uint32_t(route.top_k));
+  HashLittleEndian32(sha, uint32_t(route.alpha_norm));
+  if (route.bias && !router_bias_sha256.empty()) {
+    static constexpr char kBiasTag[] = "|router_bias_v1:";
+    sha.Update(reinterpret_cast<const uint8_t*>(kBiasTag), sizeof(kBiasTag) - 1);
+    sha.Update(reinterpret_cast<const uint8_t*>(router_bias_sha256.data()), router_bias_sha256.size());
+  }
+  return sha.Digest();
+}
 
 class NemoSession final : public ffi::SessionBackend {
   using Clock = std::chrono::steady_clock;
@@ -199,7 +216,7 @@ class NemoSession final : public ffi::SessionBackend {
   struct PromptRoute {
     MoeRoute thinking;
     size_t safe_prompt_tokens, routed_end;
-    bool Routed() const { return thinking.top_k != kTop; }
+    bool Routed() const { return thinking.NonNative(); }
   };
   struct PagedMatch {
     size_t tokens = 0;
@@ -255,6 +272,7 @@ class NemoSession final : public ffi::SessionBackend {
     for (int i=0;i<slots;++i) slots_[i].index = i;
     if (model_.SupportsPagedKv()) {
       KvPagePoolConfig pcfg;
+      pcfg.cold_max_idle_seconds = paged_opts.cold_max_idle_seconds;
       if (paged_opts.kv_pages_per_segment > 0) {
         const uint32_t pps = std::min<uint32_t>(paged_opts.kv_pages_per_segment, kKvDefaultPagesPerSegment);
         const uint32_t max_s = std::clamp<uint32_t>(
@@ -875,20 +893,23 @@ class NemoSession final : public ffi::SessionBackend {
     race.screen=!s.request.top_logprobs && (!o.HostDraw() || race.temperature>0);
     return race;
   }
-  static MoeRoute RouteFor(const sampling::Phases& phases, sampling::Phase phase) {
-    const int k=phases.RouteK(phase,kTop,kTop);
-    return {k,k!=kTop && phases.RouteAlpha(phase,false)};
+  static MoeRoute RouteFor(const sampling::Phases& phases, sampling::Phase phase, bool router_bias_active = false) {
+    const int k = phases.RouteK(phase, kTop, kTop);
+    const bool bias = router_bias_active && phase == sampling::Phase::Thinking;
+    return {k, k != kTop && phases.RouteAlpha(phase, false), bias};
   }
   PromptRoute PromptRouteFor(const ffi::OpenRequest& r) const {
     Check(r.cache_control == "auto" || r.cache_control == "refresh" || r.cache_control == "bypass", "invalid cache policy");
-    if (const auto error = r.phases.Error(kVocab, kMaxRouteK, /*allow_multi_tool=*/true); !error.empty())
+    if (const auto error = r.phases.Error(kVocab, kMaxRouteK, /*allow_multi_tool=*/true,
+                                          /*router_bias=*/model_.HasRouterBias()); !error.empty())
       throw ffi::Failure(CRUCIBLE_E_REFUSED, error);
     Check(r.phases.think_moe_start <= int64_t(r.ids.size()), "think_moe_start exceeds prompt length");
     Check(r.phases.think_moe_end <= int64_t(r.ids.size()), "think_moe_end exceeds prompt length");
     Check(!r.ablate || model_.AblateRequestMode(), "ablate needs an engine started with CRUCIBLE_ABLATE_MODE=request");
-    const auto thinking = RouteFor(r.phases, sampling::Phase::Thinking);
+    const bool think_reachable = r.phases.in_thinking || r.phases.think_moe_start >= 0 || r.phases.think_moe_end > 0;
+    const auto thinking = RouteFor(r.phases, sampling::Phase::Thinking, model_.HasRouterBias() && think_reachable);
     const size_t n = r.ids.size();
-    if (thinking.top_k == kTop) return {thinking, n, n};
+    if (!thinking.NonNative()) return {thinking, n, n};
     const size_t end = size_t(std::max(0, r.phases.think_moe_end));
     if (r.phases.think_moe_start >= 0) {
       const size_t start = size_t(r.phases.think_moe_start);
@@ -900,22 +921,18 @@ class NemoSession final : public ffi::SessionBackend {
   static StateTenant CacheTenant(const ffi::OpenRequest& r) {
     return r.ablate ? crucible::AblatedTenant(r.tenant) : r.tenant;
   }
-  // The tenant of every page and state that depends on a row of this route. It covers the ablation
-  // and the owner of the request too, because it derives from the native tenant.
-  static StateTenant RoutedTenant(const StateTenant& tenant, MoeRoute route) {
-    static constexpr char kTag[] = "crucible-nemochonk-route-v1";
-    Sha256 sha;
-    sha.Update(reinterpret_cast<const uint8_t*>(kTag), sizeof(kTag) - 1);
-    sha.Update(tenant.data(), tenant.size());
-    HashLittleEndian32(sha, uint32_t(route.top_k));
-    HashLittleEndian32(sha, uint32_t(route.alpha_norm));
-    return sha.Digest();
+  // The tenant of every page and state that depends on a row of this route. It covers the ablation,
+  // any active thinking router bias sidecar digest, and the owner of the request too, because it
+  // derives from the native tenant.
+  static StateTenant RoutedTenant(const StateTenant& tenant, MoeRoute route,
+                                  std::string_view router_bias_sha256 = {}) {
+    return NemoRoutedTenant(tenant, route, router_bias_sha256);
   }
   // Without a native prompt (a legacy replay names no start), the routed rows are not a reply.
   std::optional<StateTenant> ReplyTenant(const ffi::OpenRequest& r, const PromptRoute& route) const {
     if (!paged_ || !resume_ || !route.Routed() || !route.safe_prompt_tokens || r.cache_control == "bypass" ||
         !model_.ReusesRoutedReply()) return std::nullopt;
-    return RoutedTenant(r.tenant, route.thinking);
+    return RoutedTenant(r.tenant, route.thinking, model_.RouterBiasSha256());
   }
   // Call before the rows are published.
   void NoteRoute(Slot& s, int row, bool routed) {
@@ -976,8 +993,20 @@ class NemoSession final : public ffi::SessionBackend {
       }
       const bool routed = routed_at(s.cursor);
       NoteRoute(s, s.cursor, routed);
-      if (routed) model_.WithRoutes({&s.route.thinking, 1}, [&] { prefill_to(stop); });
-      else prefill_to(stop);
+      const auto run_prefill = [&] {
+        if (routed) model_.WithRoutes({&s.route.thinking, 1}, [&] { prefill_to(stop); });
+        else prefill_to(stop);
+      };
+      if (model_.RouteDumpEnabled()) {
+        struct ClearMask {
+          nemochonk::Model& m;
+          ~ClearMask() { m.SetDumpThinkingMask(0); }
+        } clear{model_};
+        model_.SetDumpThinkingMask(routed ? ~uint64_t(0) : 0ull);
+        run_prefill();
+      } else {
+        run_prefill();
+      }
     } while (s.cursor < end);
     // M1: if sub-span splits kept every non-final sub-span <256 rows, yield once before returning.
     if ((!final || !s.request.max_tokens) && layer_pause_ &&
@@ -1265,7 +1294,8 @@ class NemoSession final : public ffi::SessionBackend {
     }
     const auto& phases=s.request.phases;
     const auto start_phase=s.phase.phase;
-    const auto start_route=RouteFor(phases,start_phase);
+    const bool bias_on=model_.HasRouterBias();
+    const auto start_route=RouteFor(phases,start_phase,bias_on);
     const auto& start_active=phases.Active(s.options,start_phase);
     int row=0;
     for (;;) {
@@ -1273,7 +1303,7 @@ class NemoSession final : public ffi::SessionBackend {
       if (s.dead_end) break;
       // This row predicted the delimiter under the old policy. Its child would
       // consume it under that same policy. Leave it as the next pass's root.
-      if (s.phase.phase!=start_phase && (RouteFor(phases,s.phase.phase)!=start_route ||
+      if (s.phase.phase!=start_phase && (RouteFor(phases,s.phase.phase,bias_on)!=start_route ||
           phases.Active(s.options,s.phase.phase)!=start_active)) break;
       const int next=fork.Child(input,row,s.last);
       if (next<0) break;
@@ -1325,7 +1355,7 @@ class NemoSession final : public ffi::SessionBackend {
         if (CheckpointsReply(s)) {
           remaining = std::min(remaining, kDecodeCheckpointRows - s.cursor % kDecodeCheckpointRows);
         }
-        const auto route=RouteFor(s.request.phases,s.phase.phase);
+        const auto route=RouteFor(s.request.phases,s.phase.phase,model_.HasRouterBias());
         if (s.request.phases.HasSampling()) {
           model_.Select(s.index);
           model_.SetRace(RaceFor(s));
@@ -1342,14 +1372,15 @@ class NemoSession final : public ffi::SessionBackend {
           if (spec_stats_) ++s.stats.probes;
         }
         rows[i] = {s.index,s.last,s.cursor,matches[i].empty() ? depth : 0,
-                   draft_ && (s.request.spec || s.cache.live),matches[i],route};
+                   draft_ && (s.request.spec || s.cache.live),matches[i],route,
+                   s.phase.phase == sampling::Phase::Thinking};
       }
       model_.DecodeBatch(std::span(rows).first(ids.size()),[&](int i, int offset, std::span<const int> input, TreeFork fork) {
         auto& s=*batch[i];
         const auto before=s.progress.draft_accepted;
         const int from=s.cursor;
         const int kept=Accept(s,events[i],offset,input,fork,paged_ ? &committed[i] : nullptr);
-        NoteRoute(s,from,rows[i].route.top_k!=kTop);
+        NoteRoute(s,from,rows[i].route.NonNative());
         if (spec_stats_) {
           ++s.stats.widths.at(input.size()-1);
           if (!matches[i].empty()) {
@@ -1607,6 +1638,7 @@ class NemoSession final : public ffi::SessionBackend {
       TryFinalizeRetiringSegment();
       return;
     }
+    kv_pool_->ExpireColdPages(ElapsedSeconds());
     TouchHighUsageIfNeeded();
     if (!kv_pool_->CanShrinkTailSegment()) return;
     // C2: Re-probe fresh host pressure so contraction reacts to current headroom.
@@ -1626,9 +1658,11 @@ class NemoSession final : public ffi::SessionBackend {
       }
       return;
     }
-    if (idle_shrink_seconds_ > 0.0 && ElapsedSeconds() - last_high_usage_s_ >= idle_shrink_seconds_ &&
-        kv_pool_->CanIdleShrinkTailSegment()) {
-      ExecuteShrinkTailSegment(/*allow_spill_cold=*/false, ShrinkReason::Idle);
+    if (idle_shrink_seconds_ > 0.0 && ElapsedSeconds() - last_high_usage_s_ >= idle_shrink_seconds_) {
+      // Each shrink restarts the idle timer.
+      while (kv_pool_->CanIdleShrinkTailSegment() &&
+             ExecuteShrinkTailSegment(/*allow_spill_cold=*/false, ShrinkReason::Idle) && kv_pool_->IdleShrinkReleasesAll()) {
+      }
     }
   }
   std::string ComputePressureState(double now_mono, const PoolCounts& counts, const HostPressureSample& ps) const {
@@ -2432,7 +2466,8 @@ template<class Network> class NemoEngine final : public ffi::EngineBackend {
         })),
         network_(cfg.checkpoint,context_,cfg.vision,cfg.draft_overlay,cfg.draft_overlay_sha256) {}
   ffi::EngineInfo Info() const override {
-    return {kVocab,context_,kPrefillGrid,2,72,kWidth,false,network_.AblateRequestMode(),network_.HasVision()};
+    return {kVocab,context_,kPrefillGrid,2,72,kWidth,false,network_.AblateRequestMode(),
+            network_.HasVision(),network_.HasRouterBias(),network_.RouteDumpEnabled()};
   }
   std::unique_ptr<ffi::SessionBackend> CreateSession(const ffi::SessionConfig& cfg) override {
     if (created_) throw ffi::Failure(CRUCIBLE_E_BUSY,"reload the engine before creating another session");
@@ -2452,6 +2487,7 @@ template<class Network> class NemoEngine final : public ffi::EngineBackend {
     paged_opts.kv_max_segments = cfg.kv_max_segments;
     paged_opts.reserve_bytes = uint64_t(std::max(0, reserve_mib_)) << 20;
     paged_opts.idle_shrink_seconds = cfg.kv_idle_shrink_seconds;
+    paged_opts.cold_max_idle_seconds = cfg.kv_cold_max_idle_seconds;
     paged_opts.state_dir = cfg.state_dir;
     paged_opts.state_disk_gib = cfg.state_disk_gib;
     paged_opts.state_disk_write_gib_per_day = cfg.state_disk_write_gib_per_day;

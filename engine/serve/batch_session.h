@@ -713,7 +713,7 @@ class BatchSession {
   void SetUnifiedKvPool(QsaUnifiedKvController* pool) { kv_pool_ = pool; }
   bool UnifiedKvPoolOn() const { return kv_pool_ != nullptr; }
   void TickMaintenance() {
-    if (kv_pool_) kv_pool_->TickMaintenance();
+    if (kv_pool_ && !poisoned_) kv_pool_->TickMaintenance();
   }
   std::string KvPoolStatusJson() {
     return kv_pool_ ? kv_pool_->KvPoolStatusJson()

@@ -976,7 +976,7 @@ fn prepare_for_backend(
         return Ok(PreparedServe { argv: out, set_ple_host, notes });
     };
     let parsed = options::Args(parsed);
-    let (kv_idle_seconds, kv_min_segments) = parsed.kv_pool_controls()?;
+    let (kv_idle_seconds, kv_cold_seconds, kv_min_segments) = parsed.kv_pool_controls()?;
     let dsv41_expert_stream = if is_deepseekv41 {
         let expert_store = match parsed.str("dsv41_expert_store") {
             Some(raw) => Some(resolve_cli_path(&raw)?),
@@ -1149,7 +1149,7 @@ fn prepare_for_backend(
             };
             let inject_ctx = !flags.has_ctx && !(flags.has_short_ctx && rec.ctx < CTX_DEFAULT);
             // Short QSA slots select a non-paged backend. Keep the full slots when paged controls are explicit.
-            if (kv_idle_seconds.is_some() || kv_min_segments != 0)
+            if (kv_idle_seconds.is_some() || kv_cold_seconds.is_some() || kv_min_segments != 0)
                 && rec.short_streams > 0
                 && !flags.has_streams && !flags.has_ctx && !flags.has_short_streams && !flags.has_short_ctx
             {
@@ -2262,7 +2262,9 @@ mod tests {
             prepare_serve_with(&argv, None, &host, &HfOptions::default(), &MtpFetchOptions::default()).unwrap().argv
         };
         assert!(prepare(&[]).iter().any(|s| s == "--short-streams"));
-        for option in [["--kv-idle-shrink-seconds", "0"], ["--kv-min-segments", "2"]] {
+        for option in
+            [["--kv-idle-shrink-seconds", "0"], ["--kv-cold-max-idle-seconds", "600"], ["--kv-min-segments", "2"]]
+        {
             let args = prepare(&option);
             assert!(!args.iter().any(|s| s == "--short-streams"), "{args:?}");
             assert!(args.windows(2).any(|w| w == ["--streams", "1"]), "{args:?}");

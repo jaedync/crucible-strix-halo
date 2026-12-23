@@ -152,10 +152,14 @@ int main() {
     assert(threw);
   }
   const auto kv = parse({"--streams", "1", "--kv-min-segments", "4", "--kv-idle-shrink-seconds", "0.25"});
-  assert(kv.kv_min_segments == 4 && kv.kv_idle_shrink_seconds == 0.25);
+  assert(kv.kv_min_segments == 4 && kv.kv_idle_shrink_seconds == 0.25 && kv.kv_cold_max_idle_seconds == 0.0);
+  assert(parse({"--streams", "1", "--kv-cold-max-idle-seconds", "600"}).kv_cold_max_idle_seconds == 600.0);
   for (const char* bad : {"-1", "nan", "inf", "1.0x"}) {
     bool threw = false;
     try { parse({"--streams", "1", "--kv-idle-shrink-seconds", bad}); } catch (const std::exception&) { threw = true; }
+    assert(threw);
+    threw = false;
+    try { parse({"--streams", "1", "--kv-cold-max-idle-seconds", bad}); } catch (const std::exception&) { threw = true; }
     assert(threw);
   }
   // Cache probation (batch_conversation_cache.h): on unless turned off.

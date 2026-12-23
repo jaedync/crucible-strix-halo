@@ -58,6 +58,7 @@ struct Glm5NextPagedKvOptions {
   uint64_t reserve_bytes = uint64_t(8192) << 20;
   size_t cache_budget_bytes = 0;
   double idle_shrink_seconds = 45.0;
+  double cold_max_idle_seconds = 0.0;
   bool mtp_enabled = true;
   std::string state_dir;
   int state_disk_gib = 64;
@@ -146,6 +147,7 @@ class Glm5NextPagedKvManager {
     const uint32_t init_s = std::clamp<uint32_t>(opts_.initial_segments ? opts_.initial_segments : min_s, min_s, max_s);
 
     KvPagePoolConfig pcfg;
+    pcfg.cold_max_idle_seconds = opts_.cold_max_idle_seconds;
     pcfg.pages_per_segment = pps;
     pcfg.min_segments = min_s;
     pcfg.initial_segments = init_s;
@@ -932,6 +934,7 @@ class Glm5NextPagedKvManager {
       TryFinalizeRetiringSegment();
       return;
     }
+    kv_pool_->ExpireColdPages(ElapsedSeconds());
     TouchHighUsageIfNeeded();
     if (!kv_pool_->CanShrinkTailSegment()) return;
     const auto ps = pressure_.ReadFresh();
@@ -949,9 +952,11 @@ class Glm5NextPagedKvManager {
       }
       return;
     }
-    if (idle_shrink_seconds_ > 0.0 && ElapsedSeconds() - last_high_usage_s_ >= idle_shrink_seconds_ &&
-        kv_pool_->CanIdleShrinkTailSegment()) {
-      ShrinkTailSegmentNow(/*allow_spill_cold=*/false, ShrinkReason::Idle);
+    if (idle_shrink_seconds_ > 0.0 && ElapsedSeconds() - last_high_usage_s_ >= idle_shrink_seconds_) {
+      // Each shrink restarts the idle timer.
+      while (kv_pool_->CanIdleShrinkTailSegment() &&
+             ShrinkTailSegmentNow(/*allow_spill_cold=*/false, ShrinkReason::Idle) && kv_pool_->IdleShrinkReleasesAll()) {
+      }
     }
   }
 

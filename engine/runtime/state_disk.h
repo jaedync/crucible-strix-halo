@@ -110,6 +110,8 @@ inline std::vector<std::string> StateDiskSettings(char** environ_list, int prefi
     // The sidecar's content, not only its path: a file that changes in place gives other MTP rows and drafts.
     if (entry.rfind("CRUCIBLE_MTP_SIDECAR=", 0) == 0)
       settings.push_back("mtp_sidecar_sha256=" + FileSha256(entry.substr(21)));
+    if (entry.rfind("CRUCIBLE_ROUTER_BIAS=", 0) == 0)
+      settings.push_back("router_bias_sha256=" + FileSha256(entry.substr(21)));
     // The BF16 n-gram table (102 GB) is too large to hash at each start: size and modification time, as the
     // checkpoint identity names its weight files, plus inode and ctime. touch -r can set the mtime of a
     // same-size replacement back; a rename then gives a new inode and an in-place rewrite a new ctime.

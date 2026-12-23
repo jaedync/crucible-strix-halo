@@ -306,6 +306,88 @@ fn nano_thinking_route_replays_only_the_committed_prefix() {
 }
 
 #[test]
+fn nano_router_bias_and_route_dump_enable_phase_tracking_and_continuations_on_stock_chat() {
+    use crucible_chat::Value;
+    use crucible_server::handler::continuation_request;
+    use crucible_server::sched::backend::{build_job, validate_ready_base, EngineConfig, Shared, SubmitOptions};
+    use crucible_server::sched::clock::SystemClock;
+    use crucible_server::sched::lines::CaptureSink;
+    use std::sync::Arc;
+
+    let make_engine = |extra_ready: &str| {
+        let mut config = EngineConfig {
+            context: 128,
+            stop_ids: vec![2],
+            markers: [35, 9, 2],
+            ..Default::default()
+        };
+        let ready = pyjson::loads(&format!(
+            r#"{{"event":"ready","context":128,"output_sampling":1,"tool_sampling":1,"think_moe_start":1,"pause_id":1,"think_moe_top_k_max":32,{extra_ready}"model":{{"arch":"nemochonk","vocab":262144,"eos":2,"layers":72,"hidden":3072}}}}"#
+        ))
+        .unwrap();
+        validate_ready_base(&mut config, &ready).unwrap();
+        Shared::new(config, Arc::new(SystemClock), Arc::new(CaptureSink::default()))
+    };
+
+    let stock_req = chat(r#", "max_tokens":8"#).unwrap();
+    assert!(
+        stock_req.output_sampling.is_none()
+            && stock_req.tool_sampling.is_none()
+            && stock_req.think_moe_top_k.is_none()
+    );
+    let opts = SubmitOptions::new();
+    let ids = [1, 3, 4];
+
+    // Baseline without router_bias or route_dump: stock chat stays unphased.
+    let plain_engine = make_engine("");
+    let plain_job = build_job(&plain_engine, &ids, &stock_req, &opts).unwrap();
+    assert!(!plain_job.payload.contains_key("in_thinking"));
+    assert!(!plain_job.payload.contains_key("think_end_id"));
+
+    // With route_dump advertised: stock chat sends in_thinking=1 + think_end_id=35, no think_moe_start.
+    let dump_engine = make_engine(r#""route_dump":1,"#);
+    let dump_job = build_job(&dump_engine, &ids, &stock_req, &opts).unwrap();
+    assert!(matches!(dump_job.payload.get("in_thinking"), Some(Value::Int(1))));
+    assert!(matches!(dump_job.payload.get("think_end_id"), Some(Value::Int(35))));
+    assert!(!dump_job.payload.contains_key("think_moe_start"));
+
+    // With router_bias advertised: stock chat sends in_thinking=1 + think_end_id=35.
+    let bias_engine = make_engine(r#""router_bias":1,"#);
+    let bias_job = build_job(&bias_engine, &ids, &stock_req, &opts).unwrap();
+    assert!(matches!(bias_job.payload.get("in_thinking"), Some(Value::Int(1))));
+    assert!(matches!(bias_job.payload.get("think_end_id"), Some(Value::Int(35))));
+    assert!(!bias_job.payload.contains_key("think_moe_start"));
+
+    // Think-cap continuation on stock chat (options.after = Some(bias_job)) emits think_moe_start and think_moe_end.
+    let stock_cont_req = continuation_request(&stock_req, 4, &ids, Some(false));
+    let mut cont_opts = SubmitOptions::new();
+    cont_opts.after = Some(bias_job.clone());
+    let stock_cont = build_job(&bias_engine, &[1, 3, 4, 34, 100, 35, 200], &stock_cont_req, &cont_opts).unwrap();
+    assert!(matches!(stock_cont.payload.get("in_thinking"), Some(Value::Int(0))));
+    assert!(matches!(stock_cont.payload.get("think_moe_start"), Some(Value::Int(3))));
+    assert!(matches!(stock_cont.payload.get("think_moe_end"), Some(Value::Int(5))));
+
+    // output_sampling continuation without think_moe_top_k under router_bias also emits think_moe_start and think_moe_end.
+    let output_only = chat(r#", "max_tokens":8, "output_sampling":{"temperature":0.6}"#).unwrap();
+    let open_cont = continuation_request(&output_only, 4, &ids, Some(true));
+    let open_job = build_job(&bias_engine, &[1, 3, 4, 34, 100], &open_cont, &opts).unwrap();
+    assert!(matches!(open_job.payload.get("in_thinking"), Some(Value::Int(1))));
+    assert!(matches!(open_job.payload.get("think_moe_start"), Some(Value::Int(3))));
+    assert!(!open_job.payload.contains_key("think_moe_end"));
+    let closed_cont = continuation_request(&output_only, 4, &ids, Some(false));
+    let closed_job = build_job(&bias_engine, &[1, 3, 4, 34, 100, 35, 200], &closed_cont, &opts).unwrap();
+    assert!(matches!(closed_job.payload.get("in_thinking"), Some(Value::Int(0))));
+    assert!(matches!(closed_job.payload.get("think_moe_start"), Some(Value::Int(3))));
+    assert!(matches!(closed_job.payload.get("think_moe_end"), Some(Value::Int(5))));
+
+    // Explicit null think_end_id fails closed when router_bias or route_dump requires thinking phase tracking.
+    let mut missing_end = SubmitOptions::new();
+    missing_end.think_end_id = Some(None);
+    assert!(build_job(&bias_engine, &ids, &stock_req, &missing_end).is_err());
+    assert!(build_job(&dump_engine, &ids, &stock_req, &missing_end).is_err());
+}
+
+#[test]
 fn http_validation_maps_openai_efforts_to_v15_levels() {
     let default_req = chat("").unwrap();
     assert_eq!(default_req.reasoning_effort, "high");
