@@ -1,9 +1,9 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 480 336" width="480" height="336" role="img" aria-label="Bar chart: Cold 16K prefill throughput across five model families, in tokens per second: NemoChonk 4.41 2,515; Qwen4-35B 4.08 4,052; Flash-Next 4.05 2,193; GLM-5.3 91 GB 687; DeepSeek-V4.1 1.60 1,105. v0.50.0, Dec 19, 2026." font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif">
-<title>Bar chart: Cold 16K prefill throughput across five model families, in tokens per second: NemoChonk 4.41 2,515; Qwen4-35B 4.08 4,052; Flash-Next 4.05 2,193; GLM-5.3 91 GB 687; DeepSeek-V4.1 1.60 1,105. v0.50.0, Dec 19, 2026.</title>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 480 336" width="480" height="336" role="img" aria-label="Bar chart: Cold 16K prefill throughput across five model families, in tokens per second: NemoChonk 4.41 2,529; Qwen4-35B 4.08 4,629; Flash-Next 4.05 2,352; GLM-5.3 91 GB 689; DeepSeek-V4.1 1.60 1,102. v0.53.0, Dec 22, 2026." font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif">
+<title>Bar chart: Cold 16K prefill throughput across five model families, in tokens per second: NemoChonk 4.41 2,529; Qwen4-35B 4.08 4,629; Flash-Next 4.05 2,352; GLM-5.3 91 GB 689; DeepSeek-V4.1 1.60 1,102. v0.53.0, Dec 22, 2026.</title>
 <rect x="0.5" y="0.5" width="479" height="335" rx="6" fill="#0d1117" stroke="#30363d"/>
 <text x="16" y="27" font-size="16" font-weight="600" fill="#e6edf3">Cold 16K prefill by model family</text>
 <text x="464" y="27" font-size="14" text-anchor="end" fill="#9198a1">tok/s</text>
-<text x="16" y="46" font-size="13.5" fill="#9198a1">v0.50.0 · Dec 19, 2026 · ROCm 10.2 · performance</text>
+<text x="16" y="46" font-size="13.5" fill="#9198a1">v0.53.0 · Dec 22, 2026 · ROCm 10.2 · performance</text>
 <rect x="16.0" y="57" width="11" height="11" rx="2" fill="#f0875a"/>
 <text x="32.0" y="67" font-size="13" fill="#e6edf3">Cold 16K source prefill (cache=0)</text>
 <line x1="166.0" y1="82" x2="166.0" y2="302" stroke="#21262d" stroke-width="1"/>
@@ -19,18 +19,18 @@
 <line x1="420.0" y1="82" x2="420.0" y2="302" stroke="#21262d" stroke-width="1"/>
 <text x="420.0" y="321" font-size="13" text-anchor="middle" fill="#9198a1">5,000</text>
 <text x="156" y="108.5" font-size="13" font-weight="600" text-anchor="end" fill="#e6edf3">NemoChonk 4.41</text>
-<rect x="166" y="94.0" width="127.7" height="20.0" rx="2" fill="#f0875a"/>
-<text x="299.7" y="108.3" font-size="12.5" font-weight="600" fill="#e6edf3">2,515</text>
+<rect x="166" y="94.0" width="128.5" height="20.0" rx="2" fill="#f0875a"/>
+<text x="300.5" y="108.3" font-size="12.5" font-weight="600" fill="#e6edf3">2,529</text>
 <text x="156" y="152.5" font-size="13" font-weight="600" text-anchor="end" fill="#e6edf3">Qwen4-35B 4.08</text>
-<rect x="166" y="138.0" width="205.9" height="20.0" rx="2" fill="#f0875a"/>
-<text x="377.9" y="152.3" font-size="12.5" font-weight="600" fill="#e6edf3">4,052</text>
+<rect x="166" y="138.0" width="235.1" height="20.0" rx="2" fill="#f0875a"/>
+<text x="407.1" y="152.3" font-size="12.5" font-weight="600" fill="#e6edf3">4,629</text>
 <text x="156" y="196.5" font-size="13" font-weight="600" text-anchor="end" fill="#e6edf3">Flash-Next 4.05</text>
-<rect x="166" y="182.0" width="111.4" height="20.0" rx="2" fill="#f0875a"/>
-<text x="283.4" y="196.3" font-size="12.5" font-weight="600" fill="#e6edf3">2,193</text>
+<rect x="166" y="182.0" width="119.5" height="20.0" rx="2" fill="#f0875a"/>
+<text x="291.5" y="196.3" font-size="12.5" font-weight="600" fill="#e6edf3">2,352</text>
 <text x="156" y="240.5" font-size="13" font-weight="600" text-anchor="end" fill="#e6edf3">GLM-5.3 91 GB</text>
-<rect x="166" y="226.0" width="34.9" height="20.0" rx="2" fill="#f0875a"/>
-<text x="206.9" y="240.3" font-size="12.5" font-weight="600" fill="#e6edf3">687</text>
+<rect x="166" y="226.0" width="35.0" height="20.0" rx="2" fill="#f0875a"/>
+<text x="207.0" y="240.3" font-size="12.5" font-weight="600" fill="#e6edf3">689</text>
 <text x="156" y="284.5" font-size="13" font-weight="600" text-anchor="end" fill="#e6edf3">DeepSeek-V4.1 1.60</text>
-<rect x="166" y="270.0" width="56.1" height="20.0" rx="2" fill="#f0875a"/>
-<text x="228.1" y="284.3" font-size="12.5" font-weight="600" fill="#e6edf3">1,105</text>
+<rect x="166" y="270.0" width="56.0" height="20.0" rx="2" fill="#f0875a"/>
+<text x="228.0" y="284.3" font-size="12.5" font-weight="600" fill="#e6edf3">1,102</text>
 </svg>
