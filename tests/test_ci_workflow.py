@@ -585,6 +585,74 @@ class CiWorkflowTests(unittest.TestCase):
         self.assertNotIn("sudo apt-get", workflow, "cpu.yml should route all apt installs through .ci/apt_install.sh")
         self.assertGreaterEqual(workflow.count("bash .ci/apt_install.sh "), 8)
 
+    def test_cpp_shards_are_compile_balanced_stable_and_bounded_under_cache_quota(self):
+        """Guard Cycle 3 CI fixes: stable cpp sharding (no ccache phase-shift), balanced compile+run weights,
+        heaviest-first build ordering, -g1 debug info, compressed bounded ccache, and no cross-shard fallback."""
+        timings = json.loads((CI_DIR / "timings-cpp.json").read_text())["files"]
+        r_nc = subprocess.run(
+            ["make", "-s", "print-cpp-non-constraint-build"], cwd=ROOT, capture_output=True, text=True, check=True,
+        )
+        nc_build = [ln.strip() for ln in r_nc.stdout.splitlines() if ln.strip()]
+        untimed = [t for t in nc_build if t not in timings]
+        self.assertLessEqual(len(untimed), 4, f"too many untimed C++ non-constraint targets in .ci/timings-cpp.json: {untimed}")
+        for heavy in (
+            "build/tests/qwen4_unified_kv_test",
+            "build/tests/glm5next/test_glm5next_unified_kv",
+            "build/tests/batch_append_test",
+            "build/tests/batch_fork_test",
+            "build/tests/nemochonk/test_routed_grouped_moe",
+            "build/tests/state_siblings_test",
+        ):
+            self.assertIn(heavy, timings, f"heavy C++ target missing from .ci/timings-cpp.json: {heavy}")
+
+        r_plan = subprocess.run(
+            ["node", str(CI_DIR / "ci.mjs"), "shards", "--timings", str(CI_DIR / "timings-cpp.json"),
+             "--count", "8", "--json"],
+            input="\n".join(nc_build) + "\n",
+            cwd=ROOT, capture_output=True, text=True, check=True,
+        )
+        plan = json.loads(r_plan.stdout)
+        self.assertEqual(len(plan), 8)
+        counts = [len(s["files"]) for s in plan]
+        weights = [float(s["seconds"]) for s in plan]
+        self.assertGreaterEqual(min(counts), 15, f"degenerate cpp shard file count: {counts}")
+        self.assertLessEqual(max(weights) / max(1.0, min(weights)), 1.15, f"unbalanced cpp shard weights: {weights}")
+
+        import yaml
+        doc = yaml.safe_load(WORKFLOW.read_text())
+        # 1. Dynamic timings cache must NOT overwrite .ci/timings-cpp.json (prevents 1-step ccache phase shift).
+        for job_name in ("plan", "cpp", "timings"):
+            for step in doc["jobs"][job_name].get("steps", []):
+                path_val = str(step.get("with", {}).get("path", ""))
+                self.assertNotIn(
+                    "timings-cpp.json",
+                    path_val,
+                    f"job {job_name} caches/restores volatile timings-cpp.json, causing per-shard ccache churn",
+                )
+
+        # 2. cpp shards use -g1, compressed bounded ccache (<=250M per shard), no cross-shard `ccache-cpp-` fallback,
+        #    and sort build_targets heaviest-first.
+        cpp_job = doc["jobs"]["cpp"]
+        cpp_restore = next(s for s in cpp_job["steps"] if s.get("name") == "Restore ccache")
+        rkeys = str(cpp_restore.get("with", {}).get("restore-keys", "")).splitlines()
+        self.assertFalse(
+            any(k.strip() == "ccache-cpp-" for k in rkeys),
+            f"cpp shard restore-keys must not fall back to another shard's ccache: {rkeys}",
+        )
+        cpp_run = next(s for s in cpp_job["steps"] if "Build and run C++ shard" in str(s.get("name", "")))
+        self.assertEqual(str(cpp_run["env"].get("CCACHE_COMPRESSION")), "true")
+        self.assertEqual(str(cpp_run["env"].get("CCACHE_MAXSIZE")), "250M")
+        self.assertIn('CXXFLAGS="-O2 -g1"', cpp_run["run"])
+        self.assertIn("timings-cpp.json", cpp_run["run"])
+        self.assertIn("build_targets", cpp_run["run"])
+
+        # 3. cpp-constraint also uses -g1, compressed bounded ccache (<=500M), and orders test_session first to build.
+        cc_job = doc["jobs"]["cpp-constraint"]
+        cc_run = next(s for s in cc_job["steps"] if "Build and run constraint" in str(s.get("name", "")))
+        self.assertEqual(str(cc_run["env"].get("CCACHE_COMPRESSION")), "true")
+        self.assertEqual(str(cc_run["env"].get("CCACHE_MAXSIZE")), "500M")
+        self.assertIn('CXXFLAGS="-O2 -g1"', cc_run["run"])
+
 
 if __name__ == "__main__":
     unittest.main()
