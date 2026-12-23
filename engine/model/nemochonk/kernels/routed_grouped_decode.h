@@ -23,9 +23,8 @@ struct Shared {
 constexpr int kSharedRows=16;
 
 template<class Plan>
-__global__ void Route(Plan plan,typename Plan::Router batch,int* slot_row,float* down) {
+__device__ __forceinline__ void RouteRow(Plan plan,typename Plan::Router batch,int* slot_row,float* down,int row) {
   __shared__ int ranked[Plan::kRanks];
-  const int row=blockIdx.x;
   const auto op=plan.Row(batch,row);
   // All 32 lanes of each MX group read the same row before writing it.
   down+=row*kLatent;
@@ -33,6 +32,56 @@ __global__ void Route(Plan plan,typename Plan::Router batch,int* slot_row,float*
     down[i]=format::Expand(linear::InputValue<false>(down,i,true));
   RankRow(op,ranked,plan.Select(row));
   if (!threadIdx.x) plan.Finish(op,ranked,slot_row,row);
+}
+
+template<class Plan>
+__global__ void Route(Plan plan,typename Plan::Router batch,int* slot_row,float* down) {
+  RouteRow(plan,batch,slot_row,down,blockIdx.x);
+}
+
+template<class Plan>
+__global__ void __launch_bounds__(vector_ops::kNormThreads) MixNorm(
+    Plan plan,float* out,const float* x,const float* weights,const uint16_t* gain,
+    int rows,float* shared,uint16_t* packed) {
+  constexpr int step=vector_ops::kNormThreads,cols=kLatent/step;
+  static_assert(kLatent%step==0 && kInner%step==0);
+  const int row=blockIdx.x,lane=threadIdx.x;
+  if (row>=rows) {
+    const int i=(row-rows)*step+lane;
+    const auto bits=linear::InputValue<true>(shared,i,true);
+    if (packed) g64::StoreDecodeBits(packed,i,bits);
+    else shared[i]=format::Expand(bits);
+    return;
+  }
+  const int base=plan.Offset(row),k=plan.Width(row);
+  x+=base*kLatent;
+  weights+=base;
+  float mixed[cols]={};
+  for (int e=0;e<k;++e) {
+#pragma unroll
+    for (int j=0;j<cols;++j)
+      mixed[j]=fmaf(RoundBf(x[e*kLatent+lane+j*step]),weights[e],mixed[j]);
+  }
+  float sum=0;
+#pragma unroll
+  for (int j=0;j<cols;++j) {
+    mixed[j]=RoundBf(mixed[j]);
+    sum=fmaf(mixed[j],mixed[j],sum);
+  }
+  const float inv=1.f/sqrtf(vector_ops::Sum(sum)/kLatent+1e-5f);
+#pragma unroll
+  for (int j=0;j<cols;++j) {
+    const int col=lane+j*step;
+    out[row*kLatent+col]=RoundBf(fmaf(RoundBf(mixed[j]*inv),UnpackBf(gain[col]),0.f));
+  }
+}
+
+template<class Plan>
+inline hipError_t LaunchMixNorm(const Plan& plan,float* out,const float* x,const float* weights,
+                                const uint16_t* gain,float* shared=nullptr,uint16_t* packed=nullptr) {
+  const int blocks=plan.rows+(shared ? plan.rows*kInner/vector_ops::kNormThreads : 0);
+  MixNorm<<<blocks,vector_ops::kNormThreads>>>(plan,out,x,weights,gain,plan.rows,shared,packed);
+  return hipGetLastError();
 }
 
 template<class Plan>
@@ -57,7 +106,8 @@ __device__ __forceinline__ void W1(ExpertTable table,int id,const int* slots,con
                                     const float* x,float* y,int valid) {
   constexpr int cols=Packed ? 2 : 1;
   const int lane=threadIdx.x&31;
-  const int slot=slots[min(lane,valid-1)],input=slot_row[slot];
+  const int slot=slots ? slots[min(lane,valid-1)] : int(blockIdx.y);
+  const int input=slot_row ? slot_row[slot] : 0;
   const auto w=StreamRsrc(reinterpret_cast<const uint32_t*>(table[id]),kInner*kLatent/2);
   const auto* scales=reinterpret_cast<const uint32_t*>(table[id+kExperts]);
   const int first=linear::ExpertRow<kLatent,kInner,cols>(0);

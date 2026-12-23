@@ -13,6 +13,12 @@ The same text is in the notes of each release on GitHub.
 - The server and setup print `Models: ...` with each advertised model ID next to the address.
 - Setup downloads the new model when a saved `--ngram16` or `--abliterated` file is missing for it. Before, that check stopped the download.
 
+### One retry for a malformed tool call, and an answer reserve for Mistral 5 Nano thoughts
+
+- Added `--tool-call-retry` (off by default). When an answer starts with a malformed tool call, the server keeps the reasoning and runs the answer one more time with a grammar that forces a call. If that fails too, the client gets the first reply. It works on Chat Completions, Responses and Messages for Qwen, Hy4, DeepSeek V4.1 and Mistral 5 Nano. `usage` reports `tool_call_retried` and `tool_call_discarded_tokens`.
+- `--thinking-answer-room` now also applies to Mistral 5 Nano. A long thought ends with the budget sentence and `[/THINK]`, or only with `[/THINK]` in a small room, and the answer keeps its tokens. The default stays `0`.
+- Fixed a second answer after a finished reply: when the model ended its turn exactly at the think cap, the server closed the thought and started another answer. The client could get the same tool call twice.
+
 ## v0.54.0 (2026-12-22)
 
 ### Lossless short-prompt and copy-span speedups across Mistral 5 Nano (`#323`), Qwen 4 / Flash Next (`#324`), and GLM 5.3 (`#324`), shared DFlash2 tree verification (`#319`), `gfx1150` prefill spill fix (`#318`), and refreshed docs and model tutorials (`#321`, `#322`, `#325`)

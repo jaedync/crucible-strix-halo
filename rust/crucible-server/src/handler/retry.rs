@@ -1,0 +1,119 @@
+//! --tool-call-retry: when a reply is one malformed call, run its answer once more with a grammar that forces a call.
+use super::*;
+use crate::response::Conclusion;
+use crate::structured::retry::{forced_call, GLM};
+
+/// The fewest tokens that a retry gets. A short call needs about this many, so a smaller room gives another cut call.
+pub const RETRY_ROOM_FLOOR: i64 = 64;
+
+impl Handler<'_> {
+    /// Replace a malformed call with the calls of one constrained job. event and end: the finished reply, which did not
+    /// go out. None keeps that reply: no retry ran, or its output is not a clean call.
+    pub(super) fn retry_tool_call(
+        &mut self,
+        request: &Request,
+        prompt_ids: &[i64],
+        options: &Dict,
+        event: &Dict,
+        end: &Conclusion,
+    ) -> Res<Option<(Dict, Conclusion)>> {
+        // At the token limit the call is cut, and no room is left for another one.
+        let ended = event.get("finish_reason").and_then(Value::as_str) == Some("stop");
+        if !ended || !self.out().only_a_failed_call(end) {
+            return Ok(None);
+        }
+        let service = self.service;
+        // This read sends nothing, so an error cannot be a lost client. The first reply still goes out.
+        let Some(kept) = self.with_output(|o, w, s| o.kept_ids(w, s, prompt_ids)).unwrap_or(None) else {
+            return Ok(None);
+        };
+        if request.max_tokens - (kept.len() as i64) < RETRY_ROOM_FLOOR {
+            return Ok(None);
+        }
+        let form = service.call_form().or(service.tokenizer.flag("glm5next").then_some(GLM));
+        let Some(grammar) = forced_call(&request.tools, &request.tool_choice, request.parallel_tool_calls, form) else {
+            return Ok(None);
+        };
+        let jobs = self.wire.jobs.len();
+        let mut tokens = vec![];
+        let done = match self.run_retry(request, prompt_ids, &kept, grammar, options, &mut tokens) {
+            Ok(done) => self.is_call(request, prompt_ids, &kept, &tokens, &done)?.then_some(done),
+            Err(Fail::Gone(kind)) => return Err(Fail::Gone(kind)),
+            // The first reply is complete. An engine that refuses the retry must not change it to an error.
+            Err(_) => None,
+        };
+        let (rescued, generated) = (done.is_some(), self.out().ids.len());
+        // kept can have an end token that the server added. It is not a token of the model.
+        let own = self.out().answer_from;
+        let discarded = if rescued { generated.saturating_sub(own) } else { tokens.len() } as i64;
+        service.emit(&metrics::tool_call_retry_line(
+            &self.wire.request_id(),
+            request.stream,
+            self.out().invalid(),
+            rescued,
+            discarded,
+        ));
+        let Some(done) = done else {
+            for job in self.wire.jobs.drain(jobs..) {
+                job.cancel();
+            }
+            self.output.as_mut().expect("an output").retried = Some(discarded);
+            return Ok(None);
+        };
+        let mut next = CompletionResponse::resumed(service, request, prompt_ids, &mut self.wire, &kept)?;
+        next.take_over(self.output.take().expect("an output"));
+        next.retried = Some(discarded);
+        self.output = Some(next);
+        for (token, time) in tokens {
+            self.with_output(|o, w, s| o.token(w, s, token, time))?;
+        }
+        let end = self.with_output(|o, _, s| o.conclude(s, &done))?;
+        Ok(Some((done, end)))
+    }
+
+    /// One job after the kept thought. Its tokens stay here until the calls are known to be good.
+    fn run_retry(
+        &mut self,
+        request: &Request,
+        prompt_ids: &[i64],
+        kept: &[i64],
+        grammar: Value,
+        options: &Dict,
+        tokens: &mut Vec<(i64, Value)>,
+    ) -> Res<Dict> {
+        let ids = concat(prompt_ids, kept);
+        let mut follow = continuation_request(request, request.max_tokens - kept.len() as i64, prompt_ids, None);
+        follow.in_thinking = Some(false);
+        // The thought is part of the prompt here, so the grammar replays no output (no constraint_from).
+        follow.constraint = Some(grammar);
+        let job = self.service.backend.submit(&ids, &follow, options)?;
+        self.wire.jobs.push(job.clone());
+        loop {
+            let event = self.wait_event(&job, tokens.is_empty())?;
+            let count = kept.len() + tokens.len();
+            match self.service.validate_event(&event, count, ids.len(), request, kept.len())? {
+                Some(token) => tokens.push((token, event.get("crucible_t").cloned().unwrap_or(Value::Null))),
+                None => return Ok(event),
+            }
+        }
+    }
+
+    /// Read the retry in a reply that sends nothing. The stream can start only when each call is complete and valid.
+    fn is_call(
+        &mut self,
+        request: &Request,
+        prompt_ids: &[i64],
+        kept: &[i64],
+        tokens: &[(i64, Value)],
+        done: &Dict,
+    ) -> Res<bool> {
+        let quiet = Request { stream: false, ..request.clone() };
+        let ids = concat(kept, &tokens.iter().map(|(id, _)| *id).collect::<Vec<_>>());
+        let read = CompletionResponse::resumed(self.service, &quiet, prompt_ids, &mut self.wire, &ids)
+            .and_then(|mut probe| probe.conclude(self.service, done).map(|end| end.called() && !probe.fell_back()));
+        match read {
+            Err(Fail::Gone(kind)) => Err(Fail::Gone(kind)),
+            read => Ok(read.unwrap_or(false)),
+        }
+    }
+}

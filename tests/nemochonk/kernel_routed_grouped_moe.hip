@@ -79,6 +79,9 @@ void Check(const Routes& routes,int capacity,kernels::ExpertTable table,bool exa
       GpuOps::Mix(ref.mix.ptr+i*kLatent,ref.out.ptr+s*kLatent,ref.weights.ptr+s,kLatent,1,k);
       s+=k;
     }
+    Device<float> ref_w1_mid(rows <= gpu::kFusedRows && !exact ? ref.mid.n : 1);
+    if (rows <= gpu::kFusedRows && !exact)
+      NK_CHECK(hipMemcpy(ref_w1_mid.ptr, ref.mid.ptr, ref.mid.n * sizeof(float), hipMemcpyDeviceToDevice));
     NK_CHECK(rg::Grouped(plan,table,{got.ids.ptr,got.weights.ptr,logits.ptr+first*kExperts,bias.ptr},
                          down.ptr+first*kLatent,got.mid.ptr,got.out.ptr,got.mix.ptr,
                          {tiles.ptr,perm.ptr,ordinal.ptr,slot_row.ptr},exact,
@@ -99,6 +102,54 @@ void Check(const Routes& routes,int capacity,kernels::ExpertTable table,bool exa
     Same("mix",got.mix,ref.mix);
     for (auto* y:{got.mix.ptr,ref.mix.ptr}) GpuOps::Norm(y,y,gain.ptr,nullptr,rows,kLatent,true);
     Same("norm",got.mix,ref.mix);
+    // Also verify fused decode routed W1/W2 + MixNorm (m <= kFusedRows, !exact) matches independent decode bit-for-bit.
+    if (!exact && rows <= gpu::kFusedRows) {
+      const auto fplan = gpu::MakeFusedRoutePlan(rows, [&](int r) { return routes[first + r]; });
+      std::vector<float> fdown_host(input.begin() + first * kLatent, input.begin() + (first + rows) * kLatent);
+      Device<float> fdown(fdown_host);
+      Result fgot(n, rows);
+      Device<int> fperm(n), fordinal(n), fslot_row(n);
+      Device<kernels::Tile> ftiles(kernels::TileBound<128>(n));
+      Device<float> fshared(rows * kInner);
+      Device<uint16_t> fpacked(rows > 6 ? rows * kInner : 1);
+      Device<float> ref_packed_ref(rows * kInner);
+      rg::Scratch fscratch{ftiles.ptr, fperm.ptr, fordinal.ptr, fslot_row.ptr};
+      rg::Route<<<rows, kExperts>>>(fplan, {fgot.ids.ptr, fgot.weights.ptr, logits.ptr + first * kExperts, bias.ptr},
+                                    fslot_row.ptr, fdown.ptr);
+      NK_CHECK(hipGetLastError());
+      gpu::ProjectRoutedW1<6>(table, fgot.ids.ptr, fscratch, n, fdown.ptr, fgot.mid.ptr, {}, nullptr, rows);
+      // Also verify fused w.out + routed W1 (stock non-sidecar path) matches independent W1 and g64::Project.
+      Device<float> fmid_fused((n + 1) * kInner), fwo(rows * kInner), ref_wo(rows * kInner);
+      NK_CHECK(hipMemset(fmid_fused.ptr, 0xff, fmid_fused.n * sizeof(float)));
+      gpu::ProjectRoutedW1<5>(table, fgot.ids.ptr, fscratch, n, fdown.ptr, fmid_fused.ptr, {w1, fwo.ptr}, x.ptr, rows);
+      NK_CHECK(kernels::g64::Project<true>(w1, x.ptr, ref_wo.ptr, rows, false, true));
+      Same("fused w.out", fwo, ref_wo);
+      NK_CHECK(kernels::PrepareInput(fmid_fused.ptr, fmid_fused.ptr, n * kInner, true, nullptr));
+      Same("fused w.out+W1", fmid_fused, ref_w1_mid);
+      NK_CHECK(kernels::PrepareInput(fgot.mid.ptr, fgot.mid.ptr, n * kInner, true, nullptr));
+      gpu::ProjectRoutedW2<5>(table, fgot.ids.ptr, fscratch, n, fgot.mid.ptr, fgot.out.ptr,
+                              {w1, fshared.ptr}, x.ptr, rows > 6 ? fpacked.ptr : nullptr, rows, nullptr);
+      NK_CHECK(rg::LaunchMixNorm(fplan, fgot.mix.ptr, fgot.out.ptr, fgot.weights.ptr, gain.ptr,
+                                 fshared.ptr, rows > 6 ? fpacked.ptr : nullptr));
+      Same("fused ids", fgot.ids, ref.ids);
+      Same("fused weights", fgot.weights, ref.weights);
+      Same("fused prepared W1", fgot.mid, ref_w1_mid);
+      Same("fused W2", fgot.out, ref.out);
+      Same("fused mix+norm", fgot.mix, ref.mix);
+      if (rows <= 6) {
+        NK_CHECK(kernels::g64::Project<true>(w1, x.ptr, ref_packed_ref.ptr, rows, false, true));
+        kernels::linear::InputKernel<true><<<rows * kInner / 256, 256>>>(
+            ref_packed_ref.ptr, ref_packed_ref.ptr, rows * kInner, true);
+        NK_CHECK(hipGetLastError());
+        Same("fused shared act", fshared, ref_packed_ref);
+      } else {
+        Device<uint16_t> exp_packed(rows * kInner);
+        NK_CHECK(kernels::g64::Project<true>(w1, x.ptr, ref_packed_ref.ptr, rows, false, true));
+        kernels::g64::PackPrepared<true><<<rows * kInner / 256, 256>>>(ref_packed_ref.ptr, exp_packed.ptr);
+        NK_CHECK(hipGetLastError());
+        Same("fused shared packed", fpacked, exp_packed);
+      }
+    }
     first+=rows;
   }
   Same("down",down,ref_down);

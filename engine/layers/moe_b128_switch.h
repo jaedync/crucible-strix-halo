@@ -125,14 +125,22 @@ inline constexpr bool MoeB128UsesSgStage(int mode, int pass_rows) {
 }
 
 // Complete eligibility check for MoeSgStageKernel<R> (pure function so CPU unit tests cover every fallback).
-// Only supported (kr, ks) pairs with cache policy 4 and clean stock decode (no FP8, route dump, expert count,
-// ablation, loop adapter, or nonfinite route probe) enter MoeSgStageKernel; all other cases fall back cleanly.
+// Supported (kr, ks) pairs with cache policy 4 run MoeSgStageKernel for stock and ablated passes (when abl_mlp is
+// true, MoeSgStageCombineBlock writes unablated y into abl_y_ and optional shared output into abl_ys_/wts_ before
+// AblateWriteMoe); FP8, route dump, expert count, loop adapter, or nonfinite route probe fall back cleanly.
 inline constexpr bool MoeSgStageEligible(int mode, int pass_rows, int kr, int ks, int cache, bool native_fp8_bf16,
                                          bool layer_fp8, bool route_dump, bool ecount, bool abl_mlp, bool loop_active,
                                          bool debug_nonfinite, int kr_dn = -1) {
+  (void)abl_mlp;
   return (kr_dn < 0 || kr == kr_dn) && MoeB128UsesSgStage(mode, pass_rows) && MoeSgSupportedWidths(kr, ks) &&
-         cache == 4 && !native_fp8_bf16 && !layer_fp8 && !route_dump && !ecount && !abl_mlp && !loop_active &&
+         cache == 4 && !native_fp8_bf16 && !layer_fp8 && !route_dump && !ecount && !loop_active &&
          !debug_nonfinite;
+}
+
+// K4/K6 narrow decode fallback: dispatch R = 1 passes to the exact B64 body (MoeQ4Kernel<1,4,8,1>) whenever
+// CRUCIBLE_MOE_B128 is active (modes 1, 2, 3, 12, 13), avoiding the legacy v0 MoeFusedKernel<1,4> path.
+inline constexpr bool MoeNarrowUsesB64(int mode, int pass_rows) {
+  return mode != kMoeB128Off && (mode == 1 || pass_rows == 1);
 }
 
 // The modes that launch MoeSgKernel or MoeSgStageKernel need the stream-grid control words.

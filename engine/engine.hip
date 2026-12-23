@@ -75,6 +75,7 @@
 #include "layers/persistent_decode.h"
 #include "layers/persistent_gdn.h"
 #include "layers/ablation_device.h"
+#include "runtime/ablate_request.h"
 #include "layers/lm_head_lora_device.h"
 #include "layers/loop_adapter_device.h"
 #include "runtime/loop_request.h"
@@ -1200,9 +1201,15 @@ class Engine {
     const int* tokens = nullptr;
     int rows = 0;
   };
+  int PhaseMoePrefillRows(int width) const {
+    if (prefill_rows_ <= 0) return 0;
+    return crucible::PhaseMoePrefillRowLimit(width, pf_launch_rows_, pf_moe_slots_, pf_moe_plain_slots_,
+                                             pf_moe_all_tile_, kPrefillMoeTileRows, prefill_rows_);
+  }
   bool CanPrefillBatch() const {
-    if (prefill_rows_ < 64 || abl_request_ || route_dump_ || interleave_check_ ||
-        crucible::SwitchText("CRUCIBLE_QSA_CAPTURE_DIR"))
+    if (prefill_rows_ < 64 ||
+        !crucible::PrefillBatchAllowedByAddons(abl_y_ != nullptr, abl_request_, loop_loaded_, loop_request_) ||
+        route_dump_ || interleave_check_ || crucible::SwitchText("CRUCIBLE_QSA_CAPTURE_DIR"))
       return false;
     return true;
   }
@@ -1223,7 +1230,7 @@ class Engine {
   void CopyPrefillStacks(float* dst, int first, int rows) const {
     if (first < 0 || rows < 1 || first + rows > last_prefill_rows_) std::abort();
     const int ldh = PrefillHStride(last_prefill_rows_);
-    if (UseFp16PrefillH(last_prefill_rows_)) {
+    if (last_prefill_h_fp16_) {
       Fp16RowsToFp32Kernel<<<dim3(kWide / 1024, rows), 256>>>(
           PrefillHFp16(last_prefill_rows_, first), ldh, dst, kWide, rows);
       return;
@@ -1695,13 +1702,16 @@ class Engine {
         (size_t)MoeExpertJobs(kPackedRows, moe_capacity_) * kMaxRows * (2 * kMoeInter + kHidden);
     in.decode_partial = std::max(kPartial, moe_decode_partial);
     in.unfused = crucible::SwitchText("CRUCIBLE_PF_TILES") != nullptr;
-    in.moe_all_tile = (phase_routing_ || !MoeOverrideActive()) && MoeAllTile();
+    in.moe_all_tile = MoeAllTile();
     in.moe_slots = (size_t)moe_slots_;
     in.phase_capacity = phase_routing_ ? moe_capacity_ : 0;
     partial_capacity_ = crucible::StagePartialFloats(in);
     partial_plan_floats_ = crucible::StagePlanFloats(in);
     const crucible::AttentionPlan ap = crucible::PlanAttention(in);
     const crucible::MoePlan mp = crucible::PlanMoe(in);
+    pf_moe_slots_ = mp.slots;
+    pf_moe_plain_slots_ = mp.plain_slots;
+    pf_moe_all_tile_ = in.moe_all_tile;
     constexpr bool shared = true;
     const StageLayout layout = StageArenaLayout(ap.bytes, mp.bytes, shared);
     char* arena = Scratch<char>(layout.bytes);
@@ -2669,8 +2679,15 @@ class Engine {
     if (loop_active_passes_ > 0 && li < kLayers)
       LoopLoraAddF32(x_, kHidden, rlog_, kExperts + 1, loop_pass_, li, LoopTarget::kMoeGate, R);
     if (sg_stage) {
-      MoeSgStage(L, G, R);
-      Mark("moe_gateup");
+      if (const float* ab = AblMlp(li)) {
+        MoeSgStage(L, G, R, true, AblMoeExt(li));
+        Mark("moe_gateup");
+        AblateWriteMoe(li, ab, abl_ys_, kHidden, H_, kWide, R);
+        Mark("moe_combine");
+      } else {
+        MoeSgStage(L, G, R, false, false);
+        Mark("moe_gateup");
+      }
       return;
     }
     if (stage) {
@@ -2857,8 +2874,10 @@ class Engine {
            MoeSgModeSupportsWidths(moe_b128_, G.kr, G.kr_dn, G.ks);
   }
 
-  void MoeSgStage(const Layer& L, const LayerGroups& G, int R) {
-    const MoeSgStageArgs a{G.gu.d_jobs, G.dn.d_jobs, rlog_, L.moe.d_experts, post_, H_, moe_sg_ctl_};
+  void MoeSgStage(const Layer& L, const LayerGroups& G, int R, bool ablate_store_y = false, bool ablate_ext = false) {
+    const MoeSgStageArgs a{G.gu.d_jobs, G.dn.d_jobs, rlog_, L.moe.d_experts,
+                           ablate_store_y ? nullptr : post_, ablate_store_y ? abl_y_ : H_, moe_sg_ctl_,
+                           ablate_ext ? abl_ys_ : nullptr, ablate_ext ? wts_ : nullptr};
 #ifdef MODULAR_BUILD
     LaunchMoeSgStageModeModular(R, moe_b128_, G.kr, G.ks, a);
 #else
@@ -2976,7 +2995,7 @@ class Engine {
                              G.dn.d_jobs, G.dn.d_items, G.dn.nitems, moe_done_);
           return;
         }
-        if (moe_b128_ == 1 || (MoeOverrideActive() && pass_rows == 1)) {
+        if (MoeNarrowUsesB64(moe_b128_, pass_rows)) {
           hipLaunchKernelGGL((MoeQ4Kernel<R, 4, 8, 1>), dim3(G.gu.nitems + G.dn.nitems), dim3(256),
                              MoeFusedLds(R, 0, G.gu.lds, G.dn.lds), 0, G.gu.d_jobs, G.gu.d_items, G.gu.nitems,
                              G.dn.d_jobs, G.dn.d_items, G.dn.nitems, moe_done_);
@@ -4197,7 +4216,7 @@ class Engine {
   static std::vector<int> MoeLayerWidths(const Layer& L);
   int ChoosePrefillRows(int requested);
   void InitPrefill();
-  const PrefillPlans& PrefillPlansFor(int R);
+  const PrefillPlans& PrefillPlansFor(int R, bool h_fp16);
   void FreePrefillPlans(bool oldest_only);
   void PrefillBlock(int li, const Layer& L, const PrefillLayer& P, int R, int pos0, bool cache_only = false,
                     int first = 0);
@@ -4304,8 +4323,9 @@ class Engine {
   bool pf_join_set_ = false;
   std::vector<char> pf_cut_done_;
   size_t xh_capacity_, partial_capacity_, partial_plan_floats_ = 0;  // floats; the plan size is the old partial size
-  // Budget: 1 GiB and 16 entries, or one oversized custom plan. Scratch is separate.
-  std::map<int,std::pair<uint64_t,std::unique_ptr<PrefillPlans>>> prefill_plans_;
+  // Budget: 1 GiB and 16 entries, or one oversized custom plan. Keyed by {rows, h_fp16} so
+  // --ablate-mode request keeps FP16 residual plans for stock prompts and FP32 plans for ablated prompts.
+  std::map<std::pair<int, bool>, std::pair<uint64_t, std::unique_ptr<PrefillPlans>>> prefill_plans_;
   size_t prefill_plan_bytes_ = 0;
   float* dump_pack_ = nullptr;  // --dump staging for strided bulk H; debug only, never freed
   size_t dump_pack_floats_ = 0;
@@ -4316,6 +4336,9 @@ class Engine {
   unsigned long long* pf_gdn_prog_=nullptr;
   unsigned pf_gdn_gen_=0;
   PrefillMoe pf_moe_{};
+  size_t pf_moe_slots_ = 0;
+  size_t pf_moe_plain_slots_ = 0;
+  bool pf_moe_all_tile_ = false;
   Group pf_head_;
   float *pf_ab_, *pf_y_, *pf_context_;
   __half *pf_qhi_, *pf_qlo_, *pf_thi_, *pf_tlo_;
@@ -4338,21 +4361,37 @@ class Engine {
   float* pf_H_ = nullptr;
   int pf_hstride_ = kWide;
   bool pf_pad_h_ = false;      // pf_H_ exists (CRUCIBLE_PF_PAD_H), so H_ holds only kPackedRows rows
-  bool pf_h_fp16_ = false;     // Qwen4 !NumericsExact(): store bulk prefill pf_H_ as FP16 uint16_t inside pf_H_ storage
+  bool pf_h_fp16_ = false;     // !NumericsExact(): store stock bulk prefill pf_H_ as FP16 uint16_t inside pf_H_ storage
+  bool pf_pass_h_fp16_ = false;
   // RAII guard separating bulk prefill passes from single-stream/packed decode passes (R = 9..16),
   // safe across interleaved decode calls inside Prefill.
   struct InPrefillScope {
     bool& flag;
-    bool prev;
-    InPrefillScope(bool& f, bool v) : flag(f), prev(f) { flag = v; }
-    ~InPrefillScope() { flag = prev; }
+    bool* h_fp16 = nullptr;
+    bool prev_flag;
+    bool prev_h_fp16 = false;
+    InPrefillScope(bool& f, bool v) : flag(f), prev_flag(f) { flag = v; }
+    InPrefillScope(bool& f, bool v, bool& h, bool hv)
+        : flag(f), h_fp16(&h), prev_flag(f), prev_h_fp16(h) {
+      flag = v;
+      h = hv;
+    }
+    ~InPrefillScope() {
+      flag = prev_flag;
+      if (h_fp16) *h_fp16 = prev_h_fp16;
+    }
   };
   bool in_prefill_ = false;
   int last_prefill_rows_ = 0;  // rows of the last Prefill call, for CopyPrefillStacks
+  bool last_prefill_h_fp16_ = false;
   float* PrefillH(int R) const { return R > kMaxRows && pf_H_ ? pf_H_ : H_; }
   int PrefillHStride(int R) const { return R > kMaxRows && pf_H_ ? pf_hstride_ : kWide; }
+  bool CanUseFp16PrefillH(int R, bool pass_ablated) const {
+    return pf_h_fp16_ && crucible::PrefillFp16ResidualAllowed(abl_y_ != nullptr, abl_request_, pass_ablated) &&
+           R > kMaxRows && pf_H_ != nullptr && pf_tiles_.Out(R).rm <= 8;
+  }
   bool UseFp16PrefillH(int R) const {
-    return pf_h_fp16_ && R > kMaxRows && pf_H_ != nullptr && pf_tiles_.Out(R).rm <= 8;
+    return pf_pass_h_fp16_ && R > kMaxRows && pf_H_ != nullptr && pf_tiles_.Out(R).rm <= 8;
   }
   float* PrefillHAt(int shape_rows, int row_offset) const {
     if (UseFp16PrefillH(shape_rows))

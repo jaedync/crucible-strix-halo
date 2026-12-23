@@ -163,6 +163,21 @@ impl Parser {
         self.state == State::Done
     }
 
+    /// The next ordinary token is reasoning. A call that opened in the thought is not: it is a real call unless
+    /// [/THINK] follows. Without calls, its text is reasoning when the thought closes.
+    pub fn reasoning(&self) -> bool {
+        match self.state {
+            State::Reasoning => true,
+            State::Call => self.in_thought && !self.parse_tools,
+            State::Answer | State::Done => false,
+        }
+    }
+
+    /// The next ordinary token is answer text.
+    pub fn answering(&self) -> bool {
+        self.state == State::Answer
+    }
+
     fn parse_call(&self) -> Result<Vec<Value>, &'static str> {
         let body = &self.held[self.body..];
         let (name, args) = match self.args {

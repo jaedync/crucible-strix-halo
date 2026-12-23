@@ -95,9 +95,10 @@ __device__ __forceinline__ void PrefillMoeJobs(PrefillMoe a, const ExpertPtrs* e
     a.g_gu[e*2]=PrefillGemmJob(a.gu[e*2]); a.g_gu[e*2+1]=PrefillGemmJob(a.gu[e*2+1]);
     a.g_down[e]=PrefillGemmJob(a.down[e]);
   }
-  for (int i=e; i<R*kTopK; i+=512) a.inverse[a.dispatch.pairs[i]]=i;
+  const int tk = a.top_k;
+  for (int i=e; i<R*tk; i+=512) a.inverse[a.dispatch.pairs[i]]=i;
   if (e==0) {
-    const int off=R*kTopK, sh=kExperts;
+    const int off=R*tk, sh=kExperts;
     a.gu[sh*2]=PrefillExpertJob(sg.tiles,sg.suh,sg.svh,a.xg+(size_t)off*kHidden,
                              a.pg+(size_t)off*kMoeInter,kHidden,kMoeInter,R,sg.K);
     a.gu[sh*2+1]=PrefillExpertJob(su.tiles,su.suh,su.svh,a.xu+(size_t)off*kHidden,
@@ -560,7 +561,7 @@ __device__ __forceinline__ void PrefillFxTransform(const PrefillMoe& a, int x, _
 #pragma unroll
   for (int i=0; i<4; ++i) {
     const int l=rg*16+wave*4+i;
-    const int r=l<M ? (shared ? l : a.dispatch.pairs[off+l]/kTopK) : -1;
+    const int r=l<M ? (shared ? l : a.dispatch.row_ids[off+l]) : -1;
     // Wave-uniform row pointers keep the row branches scalar.
     src[i]=r>=0 ? PrefillUniform(a.xh+(size_t)r*kHidden) : nullptr;
   }
@@ -1030,16 +1031,62 @@ __global__ void __launch_bounds__(256) PrefillMoeCombineDynKernel(PrefillMoe a,
   const int r = w / kCombBlocks, blk = w % kCombBlocks;
   const int tk = a.top_k, slots = tk + 1;
   float y[4] = {};
-  for (int k = 0; k < slots; ++k) {
-    const int pair = r * tk + k;
-    const int e = k < tk ? PrefillUniform(a.dispatch.selected[pair]) : kExperts;
-    const int local = k < tk ? PrefillUniform(a.inverse[pair] - a.dispatch.offsets[e]) : r;
-    float v[4];
-    if constexpr (HALF) LinOutBlockHalf(a.down[e], local, blk, v);
-    else LinOutBlock(a.down[e], local, blk, v);
-    const float weight = weights[(size_t)r * slots + k];
+  if constexpr (HALF) {
+    if (slots <= 32) {
+      const int c0 = blk * 128 + lane * 4;
+      const int sel_lane = lane < tk ? a.dispatch.selected[(size_t)r * tk + lane] : kExperts;
+      const int inv_lane = lane < tk ? a.inverse[(size_t)r * tk + lane] : r;
+      const float wt_lane = lane < slots ? weights[(size_t)r * slots + lane] : 0.f;
+      const int off_lane = lane < tk ? a.dispatch.offsets[sel_lane] : 0;
+      const int loc_lane = lane < tk ? (inv_lane - off_lane) : r;
+      for (int k0 = 0; k0 < slots; k0 += 4) {
+        uint2 pw[4], sw[4];
+        float wt[4];
 #pragma unroll
-    for (int i = 0; i < 4; ++i) y[i] += weight * v[i];
+        for (int q = 0; q < 4; ++q) {
+          const int k = k0 + q;
+          if (k < slots) {
+            const int e = PrefillUniform(__shfl(sel_lane, k));
+            const int local = PrefillUniform(__shfl(loc_lane, k));
+            wt[q] = __shfl(wt_lane, k);
+            const LinJob& j = a.down[e];
+            pw[q] = MoeCombLoadNT64(reinterpret_cast<const __half*>(j.partial) + (size_t)local * j.O + c0);
+            sw[q] = *reinterpret_cast<const uint2*>(&j.svh[c0]);
+          }
+        }
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+          if (k0 + q < slots) {
+            float v[4];
+            LinOutBlockHalfFromWords(pw[q], sw[q], v);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) y[i] += wt[q] * v[i];
+          }
+        }
+      }
+    } else {
+      for (int k = 0; k < slots; ++k) {
+        const int pair = r * tk + k;
+        const int e = k < tk ? PrefillUniform(a.dispatch.selected[pair]) : kExperts;
+        const int local = k < tk ? PrefillUniform(a.inverse[pair] - a.dispatch.offsets[e]) : r;
+        float v[4];
+        LinOutBlockHalf(a.down[e], local, blk, v);
+        const float weight = weights[(size_t)r * slots + k];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) y[i] += weight * v[i];
+      }
+    }
+  } else {
+    for (int k = 0; k < slots; ++k) {
+      const int pair = r * tk + k;
+      const int e = k < tk ? PrefillUniform(a.dispatch.selected[pair]) : kExperts;
+      const int local = k < tk ? PrefillUniform(a.inverse[pair] - a.dispatch.offsets[e]) : r;
+      float v[4];
+      LinOutBlock(a.down[e], local, blk, v);
+      const float weight = weights[(size_t)r * slots + k];
+#pragma unroll
+      for (int i = 0; i < 4; ++i) y[i] += weight * v[i];
+    }
   }
   const int c = blk * 128 + lane * 4;
   if constexpr (STORE_Y) {
@@ -1080,8 +1127,8 @@ void LaunchPrefillMoeRouteWaveModular(const float* logits, int* sel, float* wts,
   else PrefillMoeRouteWaveDynKernel<<<(R + 7) / 8, 256>>>(logits, sel, wts, R, top_k, alpha_norm ? 1 : 0);
 }
 void LaunchPrefillMoePlanModular(bool fused, PrefillMoe a, const ExpertPtrs* experts, Lin sg, Lin su, Lin sd) {
-  if (a.top_k != kTopK) PrefillMoePlanDynKernel<<<1, 512>>>(a, experts, sg, su, sd);
-  else if (fused) PrefillMoeFxPlanKernel<<<1, 512>>>(a, experts, sg, su, sd);
+  if (fused) PrefillMoeFxPlanKernel<<<1, 512>>>(a, experts, sg, su, sd);
+  else if (a.top_k != kTopK) PrefillMoePlanDynKernel<<<1, 512>>>(a, experts, sg, su, sd);
   else PrefillMoePlanKernel<<<1, 512>>>(a, experts, sg, su, sd);
 }
 void LaunchPrefillMoeInputModular(bool packed, int R, PrefillMoe a) {

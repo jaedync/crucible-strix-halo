@@ -96,6 +96,26 @@ void TestStagePlanFitsNewPlainThreshold() {
   assert(m.pg >= m.xu + StageAlignUp(m.plain_slots * kHidden * kStageHalfBytes));
   assert(m.pu >= m.pg + StageAlignUp(m.plain_slots * kMoeInter * sizeof(float)));
   assert(m.bytes >= m.pu + StageAlignUp(m.plain_slots * kMoeInter * sizeof(float)));
+
+  // Phase routing lifts -prime (k=12) chunks to >=4096 (8192 Qwen4 / 12288 Flash-Next at 16K) with 0 extra arena bytes.
+  for (const size_t launch : {size_t(4096), size_t(16512)}) {
+    StageInputs base = in;
+    base.capacity = base.launch = launch;
+    StageInputs phased = base;
+    phased.phase_capacity = 32;
+    const AttentionPlan ap = PlanAttention(phased);
+    const MoePlan mp_base = PlanMoe(base);
+    const MoePlan mp = PlanMoe(phased);
+    assert(std::max(ap.bytes, mp.bytes) == std::max(ap.bytes, mp_base.bytes));
+    const int prime_rows = PhaseMoePrefillRowLimit(12, int(launch), mp.slots, mp.plain_slots, true,
+                                                   kPrefillMoeTileRows, 4096);
+#ifdef QWEN4_MODEL_TARGET
+    assert(prime_rows == (launch >= 16384 ? 8192 : 4096));
+#else
+    assert(prime_rows == (launch >= 16384 ? 12288 : 4096));
+#endif
+    assert(size_t(prime_rows) * 13 <= mp.slots);
+  }
 }
 
 void TestBatchSessionMerges5079AndRespectsCacheFrontiers() {

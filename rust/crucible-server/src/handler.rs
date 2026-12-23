@@ -14,8 +14,11 @@ use crucible_chat::thinking::ThinkCap;
 use crucible_chat::{Dict, Value};
 use std::sync::Arc;
 
+mod retry;
 #[cfg(test)]
 mod tests;
+
+pub use retry::RETRY_ROOM_FLOOR;
 
 pub const END_OF_TURN_KEPT: [i64; 2] = [16, 4];
 pub const COUNT_TOKENS_PATH: &str = "/v1/messages/count_tokens";
@@ -939,7 +942,8 @@ impl<'s> Handler<'s> {
                     }
                 }
             };
-            let outcome = if self.service.tokenizer.is_stop(token)? {
+            let is_stop = self.service.tokenizer.is_stop(token)?;
+            let outcome = if is_stop {
                 self.keep_end_of_turn(request, prompt_ids, prompt_count, &job, token, first_id, options, cap.as_ref())?
             } else {
                 None
@@ -962,14 +966,15 @@ impl<'s> Handler<'s> {
                     self.output.as_mut().unwrap().scores = Some(lp.clone());
                 }
             }
-            if cap.is_some() && !self.out().think.thinking && !job.think_cap().is_null() {
+            if cap.is_some() && !self.out().thinking() && !job.think_cap().is_null() {
                 job.clear_think_cap();
             }
             if self.out().stopped() {
                 return self.end_stopped(cap.as_ref(), prompt_ids);
             }
-            if let Some(c) = &cap {
-                if self.out().think.thinking && self.out().ids.len() as i64 == c.tokens {
+            // The model ended its turn. A close after its stop token would start a second answer.
+            if let Some(c) = cap.as_ref().filter(|_| !is_stop) {
+                if self.out().thinking() && self.out().ids.len() as i64 == c.tokens {
                     match self.close_thinking(request, prompt_ids, c, options)? {
                         None => {
                             self.log_turn(cap.as_ref(), prompt_ids, &dict! {"finish_reason" => "length"});
@@ -987,11 +992,19 @@ impl<'s> Handler<'s> {
             let first_wait = first_id != 0 && self.out().ids.len() == first_id;
             event = self.wait_event(&job, first_wait)?;
         }
+        let mut end = self.with_output(|o, _, s| o.conclude(s, &event));
+        if let Ok(first) = &end {
+            if let Some((done, retried)) = self.retry_tool_call(request, prompt_ids, options, &event, first)? {
+                (event, end) = (done, Ok(retried));
+                first_id = self.out().ids.len();
+            }
+        }
         self.log_turn(cap.as_ref(), prompt_ids, &event);
+        let end = end?;
         if first_id != 0 {
             event = self.opened_count(event, prompt_ids);
         }
-        self.with_output(|o, w, s| o.finish(w, s, &event))
+        self.with_output(|o, w, s| o.deliver(w, s, &event, end))
     }
 
     fn resume_bounded(
@@ -1012,7 +1025,7 @@ impl<'s> Handler<'s> {
         let Some(bounded) = bounded else { return Ok(None) };
         if first_id as i64 + bounded != n
             || room < 1
-            || self.out().think.thinking
+            || self.out().thinking()
             || event.get("finish_reason").and_then(Value::as_str) != Some("length")
         {
             return Ok(None);
@@ -1176,6 +1189,7 @@ impl<'s> Handler<'s> {
         let close = service.tokenizer.think_close_ids()?;
         let n = self.out().ids.len() as i64;
         let keep = (request.max_tokens - n).max(0) as usize;
+        let close = if service.tokenizer.flag("nemochonk") { shortest_close(close, keep) } else { close };
         let written: Vec<i64> = close.iter().take(keep).copied().collect();
         for token in &written {
             let t = *token;
@@ -1215,6 +1229,14 @@ impl<'s> Handler<'s> {
         self.wire.jobs.push(next);
         Ok(Some(continuation))
     }
+}
+
+/// When the sentence leaves no answer token in room, the end token alone still lands the thought.
+fn shortest_close(mut close: Vec<i64>, room: usize) -> Vec<i64> {
+    if close.len() > 1 && close.len() >= room {
+        close.drain(..close.len() - 1);
+    }
+    close
 }
 
 fn sampling_defaults(service: &Service) -> Value {

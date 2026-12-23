@@ -105,8 +105,41 @@ pub fn call_format(tool: &Value, strict: bool) -> Result<Value, ApiError> {
     Ok(tag(&begin, content, &end))
 }
 
+/// The syntax of one invoke call: known parameter names, raw text for a string and any JSON value for the other types.
+pub(super) fn frame(tool: &Value) -> Result<Value, ApiError> {
+    let name = function_name(tool);
+    let Some(properties) = super::retry::declared(tool).filter(|p| {
+        is_safe_dsml_attr(name) && p.keys().all(|key| is_safe_dsml_attr(key))
+    }) else {
+        return call_format(tool, false);
+    };
+    let root = tool.get("function").and_then(|f| f.get("parameters")).expect("declared parameters");
+    let mut budget = super::grammar_work_budget();
+    let tags = properties
+        .iter()
+        .map(|(key, schema)| {
+            let is_string = raw_string(schema, root, &mut budget).unwrap_or(false);
+            let json = Value::Dict(dict! {
+                "type" => "json_schema", "json_schema" => Dict::new(), "max_whitespace_cnt" => super::MAX_WHITESPACE,
+            });
+            argument_tag(key, is_string, (!is_string).then_some(json), &mark_close(), &param_end_nl())
+        })
+        .collect();
+    Ok(tag(&format!("<{DSML} invoke name=\"{name}\">\n"), super::retry::arguments(tags), &invoke_end()))
+}
+
 /// DeepSeek-V4.1 DSML structural-tag format for `auto`, `required`, or named `tool_choice`; `None` for `none`/empty.
 pub fn tool_format(tools: &[Value], choice: &Value, parallel: bool) -> Result<Option<Value>, ApiError> {
+    tool_format_with(tools, choice, parallel, |tool| call_format(tool, is_strict(tool)))
+}
+
+/// tool_format with another format of one call.
+pub(super) fn tool_format_with(
+    tools: &[Value],
+    choice: &Value,
+    parallel: bool,
+    format: impl Fn(&Value) -> Result<Value, ApiError>,
+) -> Result<Option<Value>, ApiError> {
     if tools.is_empty() || choice.as_str() == Some("none") {
         return Ok(None);
     }
@@ -117,7 +150,7 @@ pub fn tool_format(tools: &[Value], choice: &Value, parallel: bool) -> Result<Op
     let tags = tools
         .iter()
         .filter(|tool| named.is_none_or(|n| function_name(tool) == n))
-        .map(|tool| call_format(tool, is_strict(tool)))
+        .map(format)
         .collect::<Result<Vec<_>, _>>()?;
     if tags.is_empty() {
         return Err(crash("StopIteration", ""));
