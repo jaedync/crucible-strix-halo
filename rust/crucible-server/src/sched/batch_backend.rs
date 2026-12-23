@@ -363,7 +363,11 @@ impl ReadyCheck {
             Some(0 | crate::cli::nemochonk::PREFILL) if nano => rows,
             Some(0) if config.model.arch == "glm5_next" => Some(config.context.min(2048)),
             Some(0) if config.model.arch == "deepseek_v41" => Some(config.context.min(4096)),
-            Some(0) if config.model.arch == "muse_glimmer" => Some(rows.filter(|&r| r == 256 || r == 512).unwrap_or(-1)),
+            Some(0) if config.model.arch == "muse_glimmer" => {
+                let fast_def = config.context.min(2048);
+                let exact_def = config.context.min(256);
+                Some(rows.filter(|&r| r == fast_def || r == exact_def || r == 256 || r == 512).unwrap_or(-1))
+            }
             other => other,
         };
         match rows {
@@ -1113,13 +1117,13 @@ mod tests {
 
     #[test]
     fn muse_glimmer_ready_check_accepts_prefill_zero_default() {
-        let ready_json = |rows: i64| {
+        let ready_json = |ctx: i64, rows: i64| {
             crucible_chat::pyjson::loads(&format!(
-                r#"{{"event":"ready","protocol":"batch-v1","context":4096,"streams":1,"prefill_rows":{rows},"slot_contexts":[4096],"kv_pool":false,"kv_pool_release":false,"state_disk":false,"model":{{"arch":"muse_glimmer","vocab":202048,"eos":200001,"layers":52,"hidden":6656}}}}"#
+                r#"{{"event":"ready","protocol":"batch-v1","context":{ctx},"streams":1,"prefill_rows":{rows},"slot_contexts":[{ctx}],"kv_pool":false,"kv_pool_release":false,"state_disk":false,"model":{{"arch":"muse_glimmer","vocab":202048,"eos":200001,"layers":52,"hidden":6656}}}}"#
             ))
             .unwrap()
         };
-        for resolved in [256i64, 512] {
+        for resolved in [256i64, 512, 2048] {
             let mut check = ReadyCheck {
                 streams: 1,
                 requested_prefill: Some(0),
@@ -1128,20 +1132,35 @@ mod tests {
                 ..ReadyCheck::default()
             };
             let mut config = EngineConfig { context: 4096, stop_ids: vec![200001], ..EngineConfig::default() };
-            let ready = ready_json(resolved);
+            let ready = ready_json(4096, resolved);
             check.validate(&mut config, &ready).expect("muse_glimmer --prefill 0 should accept default grid");
             assert_eq!(check.prefill_rows, Some(resolved));
         }
-        for bad in [0i64, 1024] {
+        // Short contexts clamp the fast-mode default (2048) and exact-mode default (256) to ctx.
+        for (ctx, resolved) in [(1024i64, 1024i64), (1024, 256), (128, 128)] {
             let mut check = ReadyCheck {
                 streams: 1,
                 requested_prefill: Some(0),
-                expected_contexts: vec![4096],
-                requested_layout: (1, 4096, 0),
+                expected_contexts: vec![ctx],
+                requested_layout: (1, ctx, 0),
                 ..ReadyCheck::default()
             };
-            let mut config = EngineConfig { context: 4096, stop_ids: vec![200001], ..EngineConfig::default() };
-            assert!(check.validate(&mut config, &ready_json(bad)).is_err(), "bad={bad} must fail");
+            let mut config = EngineConfig { context: ctx, stop_ids: vec![200001], ..EngineConfig::default() };
+            check
+                .validate(&mut config, &ready_json(ctx, resolved))
+                .unwrap_or_else(|e| panic!("ctx={ctx} resolved={resolved} should pass: {e:?}"));
+            assert_eq!(check.prefill_rows, Some(resolved));
+        }
+        for (ctx, bad) in [(4096i64, 0i64), (4096, 1024), (4096, 4096), (1024, 2048)] {
+            let mut check = ReadyCheck {
+                streams: 1,
+                requested_prefill: Some(0),
+                expected_contexts: vec![ctx],
+                requested_layout: (1, ctx, 0),
+                ..ReadyCheck::default()
+            };
+            let mut config = EngineConfig { context: ctx, stop_ids: vec![200001], ..EngineConfig::default() };
+            assert!(check.validate(&mut config, &ready_json(ctx, bad)).is_err(), "ctx={ctx} bad={bad} must fail");
         }
     }
 }

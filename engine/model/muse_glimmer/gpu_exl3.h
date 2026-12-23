@@ -1134,9 +1134,9 @@ inline void LaunchMuseExl3Batch(const MuseExl3Batch& batch, int rows, __half* xh
     const int panel_r = MusePanelRows(rows);
     const size_t need_panel = size_t(batch.count) * size_t(panel_r) * size_t(batch.in_dim);
     if (need_panel <= xh_cap_halves) {
-      MusePanelSuh4 scales{};
+      MusePanelInScales4 scales{};
       scales.count = batch.count;
-      for (int j = 0; j < batch.count; ++j) scales.suh[j] = batch.jobs[j].suh;
+      for (int j = 0; j < batch.count; ++j) scales.in_scales[j] = batch.jobs[j].suh;
       MusePackPanelBatchKernel<<<dim3(batch.in_dim / 128, panel_r / 16), 256, 0, stream>>>(
           batch.jobs[0].input, scales, reinterpret_cast<crucible::U32x4*>(xh_scratch), batch.in_dim, rows);
       HIP_OK(hipGetLastError());

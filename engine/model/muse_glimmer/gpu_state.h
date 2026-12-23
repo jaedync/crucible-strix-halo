@@ -432,9 +432,13 @@ struct MuseDeviceWorkspace {
   uint64_t* sample_positions = nullptr;
   float* sample_temps = nullptr;
 
-  uint16_t* EnsureExl3Fp16Tile(size_t halves) {
+  uint16_t* EnsureExl3Fp16Tile(size_t halves, hipStream_t stream = nullptr) {
     const size_t need = Align256(CheckedMulBytes(halves, sizeof(uint16_t)));
     if (exl3_fp16_arena.capacity < need) {
+      if (exl3_fp16_arena.base != nullptr) {
+        if (stream) HIP_OK(hipStreamSynchronize(stream));
+        exl3_fp16_arena.Release();
+      }
       exl3_fp16_arena = DeviceArena(need);
     }
     return reinterpret_cast<uint16_t*>(exl3_fp16_arena.base);

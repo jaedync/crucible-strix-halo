@@ -85,16 +85,16 @@ __global__ void __launch_bounds__(256) MuseExpandExl3Fp16Kernel(
   }
 }
 
-struct MusePanelSuh4 {
-  const __half* suh[4] = {};
+struct MusePanelInScales4 {
+  const __half* in_scales[4] = {};
   int count = 0;
 };
 
-// Reads shared FP32 input x[rows, in_dim] ONCE per (16-row strip, 128-col block), applies WHT-128 + suh[p]
+// Reads shared FP32 input x[rows, in_dim] ONCE per (16-row strip, 128-col block), applies WHT-128 + in_scales[p]
 // for each job p in [0..count), and writes transposed FP16 panels [p][panel_128][in_dim/8][128] U32x4.
 // Grid: (in_dim / 128, PanelRows(rows) / 16), Block: 256. LDS: 4,352 B.
 __global__ void __launch_bounds__(256) MusePackPanelBatchKernel(
-    const float* __restrict__ x, MusePanelSuh4 scales, crucible::U32x4* __restrict__ dst,
+    const float* __restrict__ x, MusePanelInScales4 scales, crucible::U32x4* __restrict__ dst,
     int in_dim, int rows) {
   __shared__ crucible::U32x4 stage[16][17];
   const int t = int(threadIdx.x);
@@ -124,7 +124,7 @@ __global__ void __launch_bounds__(256) MusePackPanelBatchKernel(
   for (int p = 0; p < scales.count; ++p) {
     if (p > 0) __syncthreads();
     __half s_in[4];
-    crucible::LinScaleLane(scales.suh[p], c, s_in);
+    crucible::LinScaleLane(scales.in_scales[p], c, s_in);
     float v0[4], v1[4];
     crucible::LinInLaneAt(s0, s_in, v0, lane);
     crucible::LinInLaneAt(s1, s_in, v1, lane);
@@ -347,7 +347,11 @@ __global__ void __launch_bounds__(Rows) MuseTileProductKernel(
       crucible::LinOutLaneAt(stage + (r + side) * 128 + ((lane * 4) ^ (side << 4)), sv_h, v, lane);
       if constexpr (HalfOut) {
         typedef _Float16 H4 __attribute__((ext_vector_type(4)));
-        const H4 h4 = {(_Float16)v[0], (_Float16)v[1], (_Float16)v[2], (_Float16)v[3]};
+        // Clamp to finite FP16 range so extreme MLP outliers never overflow to -inf and produce NaN in SiLU.
+        auto to_finite_f16 = [](float x) -> _Float16 {
+          return static_cast<_Float16>(fminf(fmaxf(x, -65504.0f), 65504.0f));
+        };
+        const H4 h4 = {to_finite_f16(v[0]), to_finite_f16(v[1]), to_finite_f16(v[2]), to_finite_f16(v[3])};
         *reinterpret_cast<H4*>(reinterpret_cast<__half*>(y) + size_t(row) * size_t(out_stride) + col + lane * 4) = h4;
       } else {
         float* out = reinterpret_cast<float*>(y) + size_t(row) * size_t(out_stride) + col + lane * 4;

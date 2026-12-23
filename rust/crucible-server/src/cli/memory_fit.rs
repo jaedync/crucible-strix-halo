@@ -212,7 +212,163 @@ pub fn muse_glimmer_stream_bytes(cfg: &super::formats::MuseGlimmerConfig, ctx: i
     swa.saturating_add(full)
 }
 
-/// Check whether a Muse-Glimmer serving layout fits within `budget_bytes`.
+/// GPU workspace + FP16 prefill expansion tile (+ optional DFlash2 drafter weights, taps, workspace,
+/// and verify stagings) matching `engine/model/muse_glimmer/gpu_state.h` and `engine/ffi/muse_glimmer_ffi.hip`.
+pub fn muse_glimmer_workspace_bytes(
+    cfg: &super::formats::MuseGlimmerConfig,
+    streams: i64,
+    prefill_rows: i64,
+    dflash: bool,
+) -> u64 {
+    let align256 = |n: u64| n.saturating_add(255) & !255u64;
+    let max_b = if dflash { streams.clamp(1, 8) as u64 } else { 1 };
+    // Conservatively size for 31-node tree verify (32 rows) when DFlash is enabled.
+    let verify_cap: u64 = if dflash { 32 } else { 16 };
+    let r = (prefill_rows.max(1) as u64).max(verify_cap.saturating_mul(max_b));
+    let r_panel = (r.saturating_add(127) / 128).saturating_mul(128);
+    let max_log_rows = verify_cap.saturating_mul(max_b);
+
+    let d = cfg.hidden_size.max(0) as u64;
+    let i = cfg.intermediate_size.max(0) as u64;
+    let q = (cfg.q_heads.max(0) as u64).saturating_mul(cfg.head_dim.max(0) as u64);
+    let kv = (cfg.kv_heads.max(0) as u64).saturating_mul(cfg.head_dim.max(0) as u64);
+    let head_stride = (((cfg.vocab_size.max(0) as u64).saturating_add(127)) / 128).saturating_mul(128);
+
+    // Target MuseDeviceWorkspace activations, logits, exl3_xh panels, Split-K partials, and sampler scratch.
+    let act_floats = r.saturating_mul(
+        3u64.saturating_mul(d)
+            .saturating_add(3u64.saturating_mul(q))
+            .saturating_add(2u64.saturating_mul(kv))
+            .saturating_add(2u64.saturating_mul(i)),
+    );
+    let exl3_xh_halves = 4u64.saturating_mul(r_panel).saturating_mul(d).max(r_panel.saturating_mul(i));
+    let max_o = 2u64
+        .saturating_mul(q)
+        .saturating_add(2u64.saturating_mul(kv))
+        .max(2u64.saturating_mul(i))
+        .max(head_stride);
+    let exl3_partial_floats = 8u64
+        .saturating_mul(max_o)
+        .max(32u64.saturating_mul(4).saturating_mul(i))
+        .max(32u64.saturating_mul(6).saturating_mul(d))
+        .max(32u64.saturating_mul(4).saturating_mul(2u64.saturating_mul(q).saturating_add(2u64.saturating_mul(kv))));
+    let split_kv_and_sample: u64 = (cfg.q_heads.max(0) as u64)
+        .saturating_mul(16)
+        .saturating_mul((cfg.head_dim.max(0) as u64).saturating_add(2))
+        .saturating_mul(4)
+        .saturating_add(2u64 << 20);
+    let target_ws = align256(act_floats.saturating_mul(4))
+        .saturating_add(align256(r.saturating_mul(4)))
+        .saturating_add(align256(max_log_rows.saturating_mul(head_stride).saturating_mul(4)))
+        .saturating_add(align256(exl3_xh_halves.saturating_mul(2)))
+        .saturating_add(align256(exl3_partial_floats.saturating_mul(4)))
+        .saturating_add(split_kv_and_sample);
+
+    // Lazy FP16 expansion buffer (pre-sized to max layer matrix, capped at 256M halves = 512 MiB) for R >= 192.
+    let max_layer_halves = d
+        .saturating_mul(i)
+        .max(d.saturating_mul(q))
+        .max(d.saturating_mul(kv))
+        .min(256 * 1024 * 1024);
+    let fp16_tile = if r >= 192 { align256(max_layer_halves.saturating_mul(2)) } else { 0 };
+
+    let mut total = target_ws.saturating_add(fp16_tile);
+    if dflash {
+        // DFlash2 drafter weights (~2.35 GiB for 6.0bpw assistant) + draft_taps_ + draft_ws_ + verify_stagings_.
+        const DFLASH_WEIGHTS_BYTES: u64 = 2_406 * (1u64 << 20);
+        const DFLASH_TAPS: u64 = 5;
+        let feat_w = DFLASH_TAPS.saturating_mul(d);
+        let draft_taps = align256(r.saturating_mul(feat_w).saturating_mul(4));
+
+        // MuseDFlashDeviceWorkspace(g, commit_rows=256, max_b): assistant uses kv_dim=1024 (8x128), top_k=16, rank=256.
+        let commit_rows: u64 = 256;
+        let bk = 16u64.saturating_mul(max_b);
+        let p_rows = 15u64.saturating_mul(max_b);
+        let df_kv = kv.max(1024);
+        let conv_out = d / 4;
+        let df_xh_halves = commit_rows
+            .saturating_mul(feat_w)
+            .max(3u64.saturating_mul(bk).saturating_mul(d))
+            .max(bk.saturating_mul(i));
+        let df_partial_floats = 32u64
+            .saturating_mul(10)
+            .saturating_mul(d)
+            .max(32u64.saturating_mul(4).saturating_mul(i))
+            .max(32u64.saturating_mul(4).saturating_mul(q.saturating_add(2u64.saturating_mul(df_kv))));
+        let df_f32 = 128u64
+            .saturating_mul(feat_w)
+            .saturating_add(commit_rows.saturating_mul(2u64.saturating_mul(d).saturating_add(2u64.saturating_mul(df_kv))))
+            .saturating_add(bk.saturating_mul(
+                4u64.saturating_mul(d)
+                    .saturating_add(2u64.saturating_mul(conv_out))
+                    .saturating_add(2u64.saturating_mul(q))
+                    .saturating_add(2u64.saturating_mul(df_kv))
+                    .saturating_add(2u64.saturating_mul(i)),
+            ))
+            .saturating_add(p_rows.saturating_mul(d.saturating_add(head_stride).saturating_add(256 * 16 + 512)));
+        let draft_ws = align256(df_xh_halves.saturating_mul(2))
+            .saturating_add(align256(df_partial_floats.saturating_mul(4)))
+            .saturating_add(align256(df_f32.saturating_mul(4)))
+            .saturating_add(align256(p_rows.saturating_mul(256 * 16 + 64).saturating_mul(4)));
+
+        // verify_stagings_ (max_b) + single staging_ (1): SWA layers * 2 (K+V) * verify_cap * kv * BF16.
+        let one_staging = align256(
+            (cfg.total_sliding_layers.max(0) as u64)
+                .saturating_mul(2)
+                .saturating_mul(verify_cap)
+                .saturating_mul(kv)
+                .saturating_mul(MUSE_GLIMMER_GPU_KV_ELEM_BYTES),
+        );
+        let stagings = one_staging.saturating_mul(max_b.saturating_add(1));
+
+        total = total
+            .saturating_add(DFLASH_WEIGHTS_BYTES)
+            .saturating_add(draft_taps)
+            .saturating_add(draft_ws)
+            .saturating_add(stagings);
+    }
+    total
+}
+
+/// Check whether a Muse-Glimmer serving layout fits within `budget_bytes` for an explicit or default `prefill_rows`.
+/// `prefill_rows == 0` resolves to the fast-mode GPU default `full_ctx.min(2048)`.
+#[allow(clippy::too_many_arguments)]
+pub fn muse_glimmer_layout_fits_uma_with_prefill(
+    budget_bytes: u64,
+    weights_bytes: u64,
+    reserve_bytes: u64,
+    cfg: &super::formats::MuseGlimmerConfig,
+    full_streams: i64,
+    full_ctx: i64,
+    short_streams: i64,
+    short_ctx: i64,
+    cache_mib: i64,
+    prefill_rows: i64,
+    dflash: bool,
+) -> Result<u64, u64> {
+    let total_streams = full_streams.max(0).saturating_add(short_streams.max(0)).max(1);
+    let eff_prefill = if prefill_rows > 0 { prefill_rows } else { full_ctx.clamp(1, 2048) };
+    let fixed_workspace = muse_glimmer_workspace_bytes(cfg, total_streams, eff_prefill, dflash);
+    let dflash_per_stream: u64 = if dflash { 44 * (1u64 << 20) } else { 0 };
+    let full_bytes = (full_streams.max(0) as u64)
+        .saturating_mul(muse_glimmer_stream_bytes(cfg, full_ctx).saturating_add(dflash_per_stream));
+    let short_bytes = (short_streams.max(0) as u64)
+        .saturating_mul(muse_glimmer_stream_bytes(cfg, short_ctx).saturating_add(dflash_per_stream));
+    let cache_bytes = (cache_mib.max(0) as u64).saturating_mul(1u64 << 20);
+    let need = weights_bytes
+        .saturating_add(fixed_workspace)
+        .saturating_add(reserve_bytes)
+        .saturating_add(full_bytes)
+        .saturating_add(short_bytes)
+        .saturating_add(cache_bytes);
+    if need < u64::MAX && need <= budget_bytes {
+        Ok(need)
+    } else {
+        Err(need)
+    }
+}
+
+/// Check whether a Muse-Glimmer serving layout fits within `budget_bytes` using the default fast prefill grid.
 #[allow(clippy::too_many_arguments)]
 pub fn muse_glimmer_layout_fits_uma(
     budget_bytes: u64,
@@ -226,25 +382,19 @@ pub fn muse_glimmer_layout_fits_uma(
     cache_mib: i64,
     dflash: bool,
 ) -> Result<u64, u64> {
-    // DFlash2 drafter weights (~2.35 GiB) + ~40 MiB BF16 SWA KV ring per stream + ~256 MiB workspace.
-    let dflash_fixed: u64 = if dflash { 2_700 * (1u64 << 20) } else { 256 * (1u64 << 20) };
-    let dflash_per_stream: u64 = if dflash { 44 * (1u64 << 20) } else { 0 };
-    let full_bytes = (full_streams.max(0) as u64)
-        .saturating_mul(muse_glimmer_stream_bytes(cfg, full_ctx).saturating_add(dflash_per_stream));
-    let short_bytes = (short_streams.max(0) as u64)
-        .saturating_mul(muse_glimmer_stream_bytes(cfg, short_ctx).saturating_add(dflash_per_stream));
-    let cache_bytes = (cache_mib.max(0) as u64).saturating_mul(1u64 << 20);
-    let need = weights_bytes
-        .saturating_add(dflash_fixed)
-        .saturating_add(reserve_bytes)
-        .saturating_add(full_bytes)
-        .saturating_add(short_bytes)
-        .saturating_add(cache_bytes);
-    if need < u64::MAX && need <= budget_bytes {
-        Ok(need)
-    } else {
-        Err(need)
-    }
+    muse_glimmer_layout_fits_uma_with_prefill(
+        budget_bytes,
+        weights_bytes,
+        reserve_bytes,
+        cfg,
+        full_streams,
+        full_ctx,
+        short_streams,
+        short_ctx,
+        cache_mib,
+        0,
+        dflash,
+    )
 }
 
 pub use super::glm5next_fit::GlmRun;

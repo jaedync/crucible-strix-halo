@@ -662,13 +662,15 @@ static void RunSuite(const fs::path& base, bool exl3_target, bool exl3_draft, bo
     std::printf("[%s] Check 9 HIP Graph replay parity (AR + DFlash2) OK\n", tag);
   }
 
-  // 10. Fast-mode FrontTile EXL3 kernels (FrontDecode R=1,2,4; FrontWmmaSplit R=16,32; FrontWmmaWide R=64;
-  //     Expand+TileProduct R=256 + fused SiluMulPackPanel) across all K in {3, 35, 4, 5, 6} vs exact GEMV!
+  // 10. Fast-mode FrontTile EXL3 kernels (FrontDecode R=1,2,3,4; FrontWmmaSplit R=16,17,32; FrontWmmaWide R=64;
+  //     Expand+TileProduct R=193,256,257 + fused SiluMulPackPanel + multi-job count=2,4 + M2 FP16 outlier clamp)
+  //     across all K in {3, 35, 4, 5, 6} vs exact GEMV!
   if (exl3_target && !force_exact) {
     const int k_list[5] = {3, 35, 4, 5, 6};
-    const int r_list[7] = {1, 2, 4, 16, 32, 64, 256};
+    const int r_list[10] = {1, 2, 3, 4, 16, 17, 32, 64, 193, 257};
     const int in_d = 512, out_d = 256, front_s = 2;
-    const int max_r = 256;
+    const int max_r = 257;
+    const int max_panel_r = MusePanelRows(max_r);  // 384 (covers non-128-multiple tail rows)
     std::vector<float> h_x(size_t(max_r) * size_t(in_d)), h_u(size_t(max_r) * size_t(in_d));
     uint32_t s = 0x51a7u;
     for (size_t i = 0; i < h_x.size(); ++i) {
@@ -677,16 +679,18 @@ static void RunSuite(const fs::path& base, bool exl3_target, bool exl3_draft, bo
       s = s * 1664525u + 1013904223u;
       h_u[i] = (float(int32_t(s >> 8)) / float(1 << 23) - 1.0f) * 0.5f;
     }
-    DeviceArena test_arena(64u * 1024u * 1024u);
+    DeviceArena test_arena(96u * 1024u * 1024u);
     float* d_x = test_arena.UploadVector(h_x);
     float* d_u = test_arena.UploadVector(h_u);
     float* d_y_fast = reinterpret_cast<float*>(test_arena.AllocBytes(size_t(max_r) * size_t(out_d) * sizeof(float)));
     float* d_y_exact = reinterpret_cast<float*>(test_arena.AllocBytes(size_t(max_r) * size_t(out_d) * sizeof(float)));
-    __half* d_xh = reinterpret_cast<__half*>(test_arena.AllocBytes(size_t(max_r) * size_t(in_d) * sizeof(__half)));
-    float* d_part = reinterpret_cast<float*>(test_arena.AllocBytes(size_t(front_s) * 32u * size_t(out_d) * sizeof(float)));
-    unsigned* d_done = reinterpret_cast<unsigned*>(test_arena.AllocBytes(16u * sizeof(unsigned)));
+    const size_t xh_cap = size_t(4) * size_t(max_panel_r) * size_t(in_d);
+    __half* d_xh = reinterpret_cast<__half*>(test_arena.AllocBytes(xh_cap * sizeof(__half)));
+    const size_t part_cap = size_t(front_s) * 32u * size_t(out_d) * 4u;
+    float* d_part = reinterpret_cast<float*>(test_arena.AllocBytes(part_cap * sizeof(float)));
+    unsigned* d_done = reinterpret_cast<unsigned*>(test_arena.AllocBytes(64u * sizeof(unsigned)));
     uint16_t* d_fp16 = reinterpret_cast<uint16_t*>(test_arena.AllocBytes(size_t(in_d) * size_t(out_d) * sizeof(uint16_t)));
-    HIP_OK(hipMemset(d_done, 0, 16u * sizeof(unsigned)));
+    HIP_OK(hipMemset(d_done, 0, 64u * sizeof(unsigned)));
 
     for (int ki = 0; ki < 5; ++ki) {
       const int K = k_list[ki];
@@ -705,13 +709,12 @@ static void RunSuite(const fs::path& base, bool exl3_target, bool exl3_draft, bo
       DeviceArena w_arena(Exl3MatrixBytes(in_d, out_d, K) + 4096u);
       const MuseLinearRef lin = UploadExl3Linear(w_arena, raw_t.data(), suh.data(), svh.data(), in_d, out_d, K, front_s);
 
-      for (int ri = 0; ri < 7; ++ri) {
+      for (int ri = 0; ri < 10; ++ri) {
         const int R = r_list[ri];
-        LaunchMuseLinear<false>(lin, d_x, R, d_y_exact, out_d, d_xh, size_t(max_r) * size_t(in_d),
-                                d_part, size_t(front_s) * 32u * size_t(out_d), stream, /*force_exact=*/true);
-        LaunchMuseLinear<false>(lin, d_x, R, d_y_fast, out_d, d_xh, size_t(max_r) * size_t(in_d),
-                                d_part, size_t(front_s) * 32u * size_t(out_d), stream, /*force_exact=*/false,
-                                d_done, 16u, (R >= 192) ? d_fp16 : nullptr);
+        LaunchMuseLinear<false>(lin, d_x, R, d_y_exact, out_d, d_xh, xh_cap, d_part, part_cap, stream,
+                                /*force_exact=*/true);
+        LaunchMuseLinear<false>(lin, d_x, R, d_y_fast, out_d, d_xh, xh_cap, d_part, part_cap, stream,
+                                /*force_exact=*/false, d_done, 64u, (R >= 192) ? d_fp16 : nullptr);
         HIP_OK(hipStreamSynchronize(stream));
         std::vector<float> ye(size_t(R) * size_t(out_d)), yf(size_t(R) * size_t(out_d));
         HIP_OK(hipMemcpy(ye.data(), d_y_exact, ye.size() * sizeof(float), hipMemcpyDeviceToHost));
@@ -723,7 +726,7 @@ static void RunSuite(const fs::path& base, bool exl3_target, bool exl3_draft, bo
         CHECK(d < 5e-3f);
       }
 
-      // Fused MuseSiluMulPackPanelKernel + LaunchMuseExpandTileProduct vs exact SiluMul + GEMV at R=256.
+      // Fused MuseSiluMulPackPanelKernel + LaunchMuseExpandTileProduct vs exact SiluMul + GEMV at R=257 (non-multiple).
       std::vector<float> h_silu(size_t(max_r) * size_t(in_d));
       for (size_t i = 0; i < h_silu.size(); ++i) {
         const float gx = h_x[i];
@@ -731,8 +734,8 @@ static void RunSuite(const fs::path& base, bool exl3_target, bool exl3_draft, bo
       }
       DeviceArena s_arena(Align256(h_silu.size() * sizeof(float)) + 4096u);
       float* d_silu = s_arena.UploadVector(h_silu);
-      LaunchMuseLinear<false>(lin, d_silu, max_r, d_y_exact, out_d, d_xh, size_t(max_r) * size_t(in_d),
-                              d_part, size_t(front_s) * 32u * size_t(out_d), stream, /*force_exact=*/true);
+      LaunchMuseLinear<false>(lin, d_silu, max_r, d_y_exact, out_d, d_xh, xh_cap, d_part, part_cap, stream,
+                              /*force_exact=*/true);
       MuseSiluMulPackPanelKernel<<<dim3(in_d / 128, MusePanelRows(max_r) / 16), 256, 0, stream>>>(
           d_x, d_u, lin.suh, reinterpret_cast<crucible::U32x4*>(d_xh), in_d, max_r, false);
       LaunchMuseExpandTileProduct<false>(lin.tiles, lin.svh, K, front_s, in_d, out_d, out_d, max_r,
@@ -747,7 +750,7 @@ static void RunSuite(const fs::path& base, bool exl3_target, bool exl3_draft, bo
       }
       CHECK(sd < 5e-3f);
 
-      // FP16 HalfOut TileProduct + fused MuseSiluMulHalfPackPanelKernel parity at R=256.
+      // FP16 HalfOut TileProduct + fused MuseSiluMulHalfPackPanelKernel parity at R=257.
       std::vector<__half> h_xh(h_x.size()), h_uh(h_u.size());
       for (size_t i = 0; i < h_x.size(); ++i) {
         h_xh[i] = __float2half(h_x[i]);
@@ -771,7 +774,120 @@ static void RunSuite(const fs::path& base, bool exl3_target, bool exl3_draft, bo
       }
       CHECK(hd < 1e-2f);
     }
-    std::printf("[%s] Check 10 FrontTile EXL3 (K=3,35,4,5,6; R=1..256 + fused SiluMulPackPanel) OK\n", tag);
+
+    // L1: Multi-job FrontTile batches (count=2 like mlp_gu, count=4 like QKVGate with mixed out_dims)
+    // across non-tile-multiple R in {1, 3, 17, 64, 193, 257}.
+    {
+      const int K = 4;
+      const int dims4[4] = {256, 128, 128, 256};
+      DeviceArena mj_arena(32u * 1024u * 1024u);
+      MuseLinearRef lins[4];
+      float* yf_ptrs[4];
+      float* ye_ptrs[4];
+      for (int j = 0; j < 4; ++j) {
+        const int od = dims4[j];
+        const size_t n_u16 = size_t(in_d / 16) * size_t(od / 16) * size_t(crucible::TileDwords(K) * 2);
+        std::vector<uint8_t> raw_t(n_u16 * 2);
+        for (size_t i = 0; i < n_u16; ++i) {
+          s = s * 1664525u + 1013904223u;
+          const uint16_t w = uint16_t(s >> 16);
+          std::memcpy(raw_t.data() + i * 2, &w, 2);
+        }
+        std::vector<uint16_t> suh(static_cast<size_t>(in_d)), svh(static_cast<size_t>(od));
+        for (int i = 0; i < in_d; ++i) suh[size_t(i)] = F32ToF16(((i + j) & 1) ? 0.12f : -0.10f);
+        for (int o = 0; o < od; ++o) svh[size_t(o)] = F32ToF16(((o + j) & 1) ? 0.14f : -0.11f);
+        lins[j] = UploadExl3Linear(mj_arena, raw_t.data(), suh.data(), svh.data(), in_d, od, K, front_s);
+        yf_ptrs[j] = reinterpret_cast<float*>(mj_arena.AllocBytes(size_t(max_r) * size_t(od) * sizeof(float)));
+        ye_ptrs[j] = reinterpret_cast<float*>(mj_arena.AllocBytes(size_t(max_r) * size_t(od) * sizeof(float)));
+      }
+      const int batch_r[6] = {1, 3, 17, 64, 193, 257};
+      for (int count : {2, 4}) {
+        for (int R : batch_r) {
+          MuseExl3Batch bf{}, be{};
+          for (int j = 0; j < count; ++j) {
+            bf.Add(lins[j], d_x, yf_ptrs[j]);
+            be.Add(lins[j], d_x, ye_ptrs[j]);
+          }
+          LaunchMuseExl3Batch<false>(be, R, d_xh, xh_cap, d_part, part_cap, stream, /*force_exact=*/true);
+          LaunchMuseExl3Batch<false>(bf, R, d_xh, xh_cap, d_part, part_cap, stream, /*force_exact=*/false,
+                                     d_done, 64u, (R >= 192) ? d_fp16 : nullptr);
+          HIP_OK(hipStreamSynchronize(stream));
+          for (int j = 0; j < count; ++j) {
+            const int od = dims4[j];
+            std::vector<float> ye(size_t(R) * size_t(od)), yf(size_t(R) * size_t(od));
+            HIP_OK(hipMemcpy(ye.data(), ye_ptrs[j], ye.size() * sizeof(float), hipMemcpyDeviceToHost));
+            HIP_OK(hipMemcpy(yf.data(), yf_ptrs[j], yf.size() * sizeof(float), hipMemcpyDeviceToHost));
+            const float d = MaxAbsDiff(ye, yf);
+            if (d >= 5e-3f) {
+              std::fprintf(stderr, "Check 10 multi-job count=%d job=%d R=%d max_abs_diff=%.6f\n", count, j, R, d);
+            }
+            CHECK(d < 5e-3f);
+          }
+        }
+      }
+    }
+
+    // M2 regression: MLP outlier values beyond FP16 max (-70000 / +70000) in MuseTileProductKernel<HalfOut=true>
+    // must clamp to [-65504, 65504] so MuseSiluMulHalfPackPanelKernel never produces -inf / NaN.
+    {
+      const int K = 4, R_out = 193;
+      const size_t n_u16 = size_t(in_d / 16) * size_t(out_d / 16) * size_t(crucible::TileDwords(K) * 2);
+      std::vector<uint8_t> raw_t(n_u16 * 2);
+      for (size_t i = 0; i < n_u16; ++i) {
+        s = s * 1664525u + 1013904223u;
+        const uint16_t w = uint16_t(s >> 16);
+        std::memcpy(raw_t.data() + i * 2, &w, 2);
+      }
+      std::vector<uint16_t> suh(static_cast<size_t>(in_d), F32ToF16(10.0f));
+      std::vector<uint16_t> svh(static_cast<size_t>(out_d), F32ToF16(4000.0f));
+      std::vector<float> h_big(size_t(R_out) * size_t(in_d));
+      for (size_t i = 0; i < h_big.size(); ++i) h_big[i] = h_x[i] * 50.0f;
+      DeviceArena m2_arena(16u * 1024u * 1024u);
+      const MuseLinearRef lin = UploadExl3Linear(m2_arena, raw_t.data(), suh.data(), svh.data(), in_d, out_d, K, front_s);
+      float* d_big = m2_arena.UploadVector(h_big);
+      LaunchMuseLinear<false>(lin, d_big, R_out, d_y_exact, out_d, d_xh, xh_cap, d_part, part_cap, stream,
+                              /*force_exact=*/true);
+      MusePanelInScales4 sc1{};
+      sc1.count = 1;
+      sc1.in_scales[0] = lin.suh;
+      MusePackPanelBatchKernel<<<dim3(in_d / 128, MusePanelRows(R_out) / 16), 256, 0, stream>>>(
+          d_big, sc1, reinterpret_cast<crucible::U32x4*>(d_xh), in_d, R_out);
+      LaunchMuseExpandTileProduct<false, /*HalfOut=*/true>(
+          lin.tiles, lin.svh, K, front_s, in_d, out_d, out_d, R_out,
+          reinterpret_cast<const uint16_t*>(d_xh), d_fp16, d_y_fast, stream);
+      HIP_OK(hipStreamSynchronize(stream));
+
+      std::vector<float> ye(size_t(R_out) * size_t(out_d));
+      std::vector<__half> yh(size_t(R_out) * size_t(out_d));
+      HIP_OK(hipMemcpy(ye.data(), d_y_exact, ye.size() * sizeof(float), hipMemcpyDeviceToHost));
+      HIP_OK(hipMemcpy(yh.data(), d_y_fast, yh.size() * sizeof(__half), hipMemcpyDeviceToHost));
+      float min_e = 0.0f, max_e = 0.0f;
+      for (float v : ye) {
+        min_e = std::min(min_e, v);
+        max_e = std::max(max_e, v);
+      }
+      CHECK(min_e < -70000.0f && max_e > 70000.0f);
+      for (__half hv : yh) {
+        const float fv = __half2float(hv);
+        CHECK(std::isfinite(fv) && fv >= -65504.0f && fv <= 65504.0f);
+      }
+
+      // Feed clamped FP16 outliers (including -65504.0f) into MuseSiluMulHalfPackPanelKernel -> must stay finite.
+      std::vector<__half> h_u_finite(size_t(R_out) * size_t(out_d), __float2half(1.0f));
+      __half* d_u_fin = m2_arena.UploadVector(h_u_finite);
+      std::vector<uint16_t> suh_out(static_cast<size_t>(out_d), F32ToF16(0.01f));
+      const __half* d_suh_out = reinterpret_cast<const __half*>(m2_arena.UploadVector(suh_out));
+      MuseSiluMulHalfPackPanelKernel<<<dim3(out_d / 128, MusePanelRows(R_out) / 16), 256, 0, stream>>>(
+          reinterpret_cast<const __half*>(d_y_fast), d_u_fin, d_suh_out,
+          reinterpret_cast<crucible::U32x4*>(d_xh), out_d, R_out, false);
+      HIP_OK(hipStreamSynchronize(stream));
+      std::vector<__half> panel_out(size_t(MusePanelRows(R_out)) * size_t(out_d));
+      HIP_OK(hipMemcpy(panel_out.data(), d_xh, panel_out.size() * sizeof(__half), hipMemcpyDeviceToHost));
+      for (__half pv : panel_out) {
+        CHECK(std::isfinite(__half2float(pv)));
+      }
+    }
+    std::printf("[%s] Check 10 FrontTile EXL3 (K=3,35,4,5,6; R=1..257, multi-job, SiluMulHalf + M2 clamp) OK\n", tag);
 
     // 11. GQA-4 Flash-Attention Prefill kernel parity vs MuseAttnExactKernel (both SWA and Full, q_heads=8, kv_heads=2).
     {

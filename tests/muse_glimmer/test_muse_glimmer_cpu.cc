@@ -663,13 +663,19 @@ void TestFrontSplitsAndGraphCache() {
   // Verify bounded LRU graph cache: hit, miss, LRU eviction, duplicate guard, and kv_base eviction.
   std::vector<int> destroyed;
   MuseBoundedGraphCache<MuseForwardGraphKey, int> cache(2, [&](int h) { destroyed.push_back(h); });
-  MuseForwardGraphKey k1{}, k2{}, k3{};
+  MuseForwardGraphKey k1{}, k2{}, k3{}, k4{};
   k1.rows_per_slot = 1;
   k1.slot_kv[0] = 0x1000;
+  k1.slot_stage_max_rows[0] = 16;
   k2.rows_per_slot = 16;
   k2.slot_kv[0] = 0x2000;
+  k2.slot_stage_max_rows[0] = 16;
   k3.rows_per_slot = 32;
   k3.slot_kv[0] = 0x1000;
+  k3.slot_stage_max_rows[0] = 32;
+  k4 = k1;
+  k4.slot_stage_max_rows[0] = 32;
+  assert(!(k4 == k1));
 
   assert(cache.Find(k1) == nullptr);
   cache.Insert(k1, 101);

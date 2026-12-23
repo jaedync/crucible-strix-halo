@@ -33,12 +33,25 @@ struct MuseDFlashTapBuffer {
 // while keeping huge lm_head out of the expanded FP16 path if kAllRows is ever requested at R >= 192).
 inline constexpr size_t kMaxFp16ExpandHalves = 256u * 1024u * 1024u;
 
+inline size_t MaxLayerFp16Halves(const MuseGlimmerGeometry& g) noexcept {
+  return std::max({size_t(g.hidden) * size_t(g.intermediate),
+                   size_t(g.hidden) * size_t(g.QDim()),
+                   size_t(g.hidden) * size_t(g.KvDim())});
+}
+
 struct MuseForwardGraphs {
   MuseBoundedGraphCache<MuseForwardGraphKey, hipGraphExec_t> cache{
       kDefaultMaxForwardGraphs, [](hipGraphExec_t exec) {
-        if (exec) (void)hipGraphExecDestroy(exec);
+        if (exec) HIP_OK_CLEANUP(hipGraphExecDestroy(exec));
       }};
   SlotMeta8 host_meta{};
+
+  auto& InsertOnStream(const MuseForwardGraphKey& key, hipGraphExec_t exec, hipStream_t stream) {
+    if (cache.size() >= cache.capacity() && stream) {
+      HIP_OK(hipStreamSynchronize(stream));
+    }
+    return cache.Insert(key, exec);
+  }
 
   void EvictKvArena(const void* kv_base) {
     const uintptr_t addr = uintptr_t(kv_base);
@@ -55,9 +68,16 @@ struct MuseForwardGraphs {
 struct MuseDFlashGraphs {
   MuseBoundedGraphCache<MuseDFlashGraphKey, hipGraphExec_t> cache{
       kDefaultMaxDFlashGraphs, [](hipGraphExec_t exec) {
-        if (exec) (void)hipGraphExecDestroy(exec);
+        if (exec) HIP_OK_CLEANUP(hipGraphExecDestroy(exec));
       }};
   MuseDFlashBatchMeta8 host_meta{};
+
+  auto& InsertOnStream(const MuseDFlashGraphKey& key, hipGraphExec_t exec, hipStream_t stream) {
+    if (cache.size() >= cache.capacity() && stream) {
+      HIP_OK(hipStreamSynchronize(stream));
+    }
+    return cache.Insert(key, exec);
+  }
 
   void EvictRingArena(const void* ring_base) {
     const uintptr_t addr = uintptr_t(ring_base);
@@ -77,8 +97,8 @@ struct HipCaptureGuard {
   ~HipCaptureGuard() {
     if (active && stream) {
       hipGraph_t junk = nullptr;
-      (void)hipStreamEndCapture(stream, &junk);
-      if (junk) (void)hipGraphDestroy(junk);
+      HIP_OK_CLEANUP(hipStreamEndCapture(stream, &junk));
+      if (junk) HIP_OK_CLEANUP(hipGraphDestroy(junk));
     }
   }
 };
@@ -97,21 +117,26 @@ inline void WithKvType(KvFormat fmt, Fn&& fn) {
   else fn.template operator()<float>();
 }
 
-inline uint16_t* MaybeEnsureFp16Tile(MuseDeviceWorkspace& ws, const MuseExl3Batch& batch, int rows, bool exact) {
+inline uint16_t* MaybeEnsureFp16Tile(MuseDeviceWorkspace& ws, const MuseExl3Batch& batch, int rows, bool exact,
+                                     hipStream_t stream) {
   if (exact || rows < 192 || !batch.AllUniformFrontK() || !batch.AllSameInput()) return nullptr;
   size_t max_elems = 0;
   for (int i = 0; i < batch.count; ++i) {
     max_elems = std::max(max_elems, size_t(batch.in_dim) * size_t(batch.jobs[i].out_dim));
   }
   if (max_elems == 0 || max_elems > kMaxFp16ExpandHalves) return nullptr;
-  return ws.EnsureExl3Fp16Tile(max_elems);
+  // Pre-size once to the largest layer matrix so QKV -> MLP prefill never reallocates mid-stream.
+  const size_t target = std::max(max_elems, std::min(kMaxFp16ExpandHalves, MaxLayerFp16Halves(ws.geom)));
+  return ws.EnsureExl3Fp16Tile(target, stream);
 }
 
-inline uint16_t* MaybeEnsureFp16TileSingle(MuseDeviceWorkspace& ws, const MuseLinearRef& lin, int rows, bool exact) {
+inline uint16_t* MaybeEnsureFp16TileSingle(MuseDeviceWorkspace& ws, const MuseLinearRef& lin, int rows, bool exact,
+                                           hipStream_t stream) {
   if (exact || rows < 192 || !lin.IsExl3() || lin.front_s < 1 || !IsMuseFrontExl3K(lin.k)) return nullptr;
   const size_t elems = size_t(lin.in_dim) * size_t(lin.out_dim);
   if (elems == 0 || elems > kMaxFp16ExpandHalves) return nullptr;
-  return ws.EnsureExl3Fp16Tile(elems);
+  const size_t target = std::max(elems, std::min(kMaxFp16ExpandHalves, MaxLayerFp16Halves(ws.geom)));
+  return ws.EnsureExl3Fp16Tile(target, stream);
 }
 
 inline void LaunchLayerQkvGate(const MuseDeviceLayer& dl, const float* h, int rows,
@@ -123,14 +148,14 @@ inline void LaunchLayerQkvGate(const MuseDeviceLayer& dl, const float* h, int ro
     batch.Add(dl.k_proj, h, ws.k);
     batch.Add(dl.v_proj, h, ws.v);
     batch.Add(dl.gate_proj, h, ws.gate);
-    uint16_t* fp16_tile = MaybeEnsureFp16Tile(ws, batch, rows, exact);
+    uint16_t* fp16_tile = MaybeEnsureFp16Tile(ws, batch, rows, exact, stream);
     LaunchMuseExl3Batch<false>(batch, rows, ws.exl3_xh, ws.exl3_xh_cap_halves,
                                ws.exl3_partial, ws.exl3_partial_cap_floats, stream, force_exact,
                                ws.exl3_done, ws.exl3_done_cap, fp16_tile);
     return;
   }
   auto run_one = [&](const MuseLinearRef& lin, float* dst) {
-    uint16_t* fp16_tile = MaybeEnsureFp16TileSingle(ws, lin, rows, exact);
+    uint16_t* fp16_tile = MaybeEnsureFp16TileSingle(ws, lin, rows, exact, stream);
     LaunchMuseLinear<false>(lin, h, rows, dst, 0, ws.exl3_xh, ws.exl3_xh_cap_halves,
                             ws.exl3_partial, ws.exl3_partial_cap_floats, stream, force_exact,
                             ws.exl3_done, ws.exl3_done_cap, fp16_tile);
@@ -148,14 +173,14 @@ inline void LaunchLayerMlpGateUp(const MuseDeviceLayer& dl, const float* h, int 
     MuseExl3Batch batch;
     batch.Add(dl.mlp_gate, h, ws.mlp_g);
     batch.Add(dl.mlp_up, h, ws.mlp_u);
-    uint16_t* fp16_tile = MaybeEnsureFp16Tile(ws, batch, rows, exact);
+    uint16_t* fp16_tile = MaybeEnsureFp16Tile(ws, batch, rows, exact, stream);
     LaunchMuseExl3Batch<false>(batch, rows, ws.exl3_xh, ws.exl3_xh_cap_halves,
                                ws.exl3_partial, ws.exl3_partial_cap_floats, stream, force_exact,
                                ws.exl3_done, ws.exl3_done_cap, fp16_tile);
     return;
   }
   auto run_one = [&](const MuseLinearRef& lin, float* dst) {
-    uint16_t* fp16_tile = MaybeEnsureFp16TileSingle(ws, lin, rows, exact);
+    uint16_t* fp16_tile = MaybeEnsureFp16TileSingle(ws, lin, rows, exact, stream);
     LaunchMuseLinear<false>(lin, h, rows, dst, 0, ws.exl3_xh, ws.exl3_xh_cap_halves,
                             ws.exl3_partial, ws.exl3_partial_cap_floats, stream, force_exact,
                             ws.exl3_done, ws.exl3_done_cap, fp16_tile);
@@ -263,7 +288,7 @@ inline void EnqueueMuseForwardSingleBody(
       }
     });
 
-    uint16_t* o_tile = MaybeEnsureFp16TileSingle(ws, dl.o_proj, R, exact);
+    uint16_t* o_tile = MaybeEnsureFp16TileSingle(ws, dl.o_proj, R, exact, stream);
     LaunchMuseLinear<false>(dl.o_proj, ws.attn, R, ws.o, 0, ws.exl3_xh, ws.exl3_xh_cap_halves,
                             ws.exl3_partial, ws.exl3_partial_cap_floats, stream, force_exact,
                             ws.exl3_done, ws.exl3_done_cap, o_tile);
@@ -272,7 +297,7 @@ inline void EnqueueMuseForwardSingleBody(
         nullptr, 0, 0, dl.pre_ffn_norm, g.rms_norm_eps, /*next_centered=*/true, ws.h, exact);
     HIP_OK(hipGetLastError());
 
-    uint16_t* down_tile = MaybeEnsureFp16TileSingle(ws, dl.mlp_down, R, exact);
+    uint16_t* down_tile = MaybeEnsureFp16TileSingle(ws, dl.mlp_down, R, exact, stream);
     const size_t down_panel_halves = size_t(MusePanelRows(R)) * size_t(dl.mlp_down.in_dim);
     const bool fp16_mlp_pipe =
         down_tile && (down_panel_halves <= ws.exl3_xh_cap_halves) &&
@@ -285,15 +310,15 @@ inline void EnqueueMuseForwardSingleBody(
       // Prefill FP16 MLP pipeline: mlp_gate/mlp_up store FP16 into ws.mlp_g/ws.mlp_u (halving DRAM traffic),
       // then fused SwiGLU+WHT-128 reads FP16 directly into the mlp_down input panel.
       const int panel_r = MusePanelRows(R);
-      MusePanelSuh4 scales{};
+      MusePanelInScales4 scales{};
       scales.count = 2;
-      scales.suh[0] = dl.mlp_gate.suh;
-      scales.suh[1] = dl.mlp_up.suh;
+      scales.in_scales[0] = dl.mlp_gate.suh;
+      scales.in_scales[1] = dl.mlp_up.suh;
       MusePackPanelBatchKernel<<<dim3(dl.mlp_gate.in_dim / 128, panel_r / 16), 256, 0, stream>>>(
           ws.h, scales, reinterpret_cast<crucible::U32x4*>(ws.exl3_xh), dl.mlp_gate.in_dim, R);
       HIP_OK(hipGetLastError());
       const size_t job_halves = size_t(panel_r) * size_t(dl.mlp_gate.in_dim);
-      uint16_t* gu_tile = MaybeEnsureFp16TileSingle(ws, dl.mlp_gate, R, exact);
+      uint16_t* gu_tile = MaybeEnsureFp16TileSingle(ws, dl.mlp_gate, R, exact, stream);
       LaunchMuseExpandTileProduct<false, /*HalfOut=*/true>(
           dl.mlp_gate.tiles, dl.mlp_gate.svh, dl.mlp_gate.k, dl.mlp_gate.front_s,
           dl.mlp_gate.in_dim, dl.mlp_gate.out_dim, dl.mlp_gate.out_dim, R,
@@ -350,7 +375,7 @@ inline void EnqueueMuseForwardSingleBody(
         /*centered=*/false, bf16_act, ws.h);
     HIP_OK(hipGetLastError());
   }
-  uint16_t* head_tile = MaybeEnsureFp16TileSingle(ws, dw.lm_head, out_rows, exact);
+  uint16_t* head_tile = MaybeEnsureFp16TileSingle(ws, dw.lm_head, out_rows, exact, stream);
   LaunchMuseLinear<false>(dw.lm_head, ws.h, out_rows, ws.logits, ws.vocab_stride,
                           ws.exl3_xh, ws.exl3_xh_cap_halves, ws.exl3_partial, ws.exl3_partial_cap_floats,
                           stream, force_exact, ws.exl3_done, ws.exl3_done_cap, head_tile);
@@ -445,6 +470,7 @@ inline void EnqueueMuseForwardSingle(
     key.slot_stage[0] = stage ? uintptr_t(stage->swa_arena.base) : 0u;
     key.slot_max_ctx[0] = st.max_ctx;
     key.slot_swa_cap[0] = st.swa_cap;
+    key.slot_stage_max_rows[0] = stage ? stage->max_rows : 0;
 
     auto* entry = graphs->cache.Find(key);
     if (!entry) {
@@ -453,13 +479,17 @@ inline void EnqueueMuseForwardSingle(
       EnqueueMuseForwardSingleBody(dw, R, pos0, st, ws, bf16_act, stream, logits_mode, stage, taps,
                                    d_tree, force_exact, ws.pos_dev, meta_dev, kv_splits);
       hipGraph_t graph = nullptr;
-      HIP_OK(hipStreamEndCapture(stream, &graph));
       guard.active = false;
+      const hipError_t end_err = hipStreamEndCapture(stream, &graph);
+      if (end_err != hipSuccess) {
+        if (graph) HIP_OK_CLEANUP(hipGraphDestroy(graph));
+        HIP_OK(end_err);
+      }
       hipGraphExec_t exec = nullptr;
       const hipError_t inst_err = hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0);
-      (void)hipGraphDestroy(graph);
+      HIP_OK_CLEANUP(hipGraphDestroy(graph));
       HIP_OK(inst_err);
-      entry = &graphs->cache.Insert(key, exec);
+      entry = &graphs->InsertOnStream(key, exec, stream);
     }
     HIP_OK(hipGraphLaunch(entry->handle, stream));
   } else {
@@ -681,6 +711,7 @@ inline void EnqueueMuseForwardSlots(
       key.slot_stage[size_t(b)] = staged ? uintptr_t(stagings[size_t(b)]->swa_arena.base) : 0u;
       key.slot_max_ctx[size_t(b)] = slots[size_t(b)]->max_ctx;
       key.slot_swa_cap[size_t(b)] = slots[size_t(b)]->swa_cap;
+      key.slot_stage_max_rows[size_t(b)] = staged ? stagings[size_t(b)]->max_rows : 0;
     }
 
     auto* entry = graphs->cache.Find(key);
@@ -690,13 +721,17 @@ inline void EnqueueMuseForwardSlots(
       EnqueueMuseForwardSlotsBody(dw, slots, stagings, meta, rows_per_slot, ws, bf16_act, stream,
                                   taps, d_trees, force_exact, ws.meta_dev);
       hipGraph_t graph = nullptr;
-      HIP_OK(hipStreamEndCapture(stream, &graph));
       guard.active = false;
+      const hipError_t end_err = hipStreamEndCapture(stream, &graph);
+      if (end_err != hipSuccess) {
+        if (graph) HIP_OK_CLEANUP(hipGraphDestroy(graph));
+        HIP_OK(end_err);
+      }
       hipGraphExec_t exec = nullptr;
       const hipError_t inst_err = hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0);
-      (void)hipGraphDestroy(graph);
+      HIP_OK_CLEANUP(hipGraphDestroy(graph));
       HIP_OK(inst_err);
-      entry = &graphs->cache.Insert(key, exec);
+      entry = &graphs->InsertOnStream(key, exec, stream);
     }
     HIP_OK(hipGraphLaunch(entry->handle, stream));
   } else {
@@ -1100,13 +1135,17 @@ inline std::vector<std::vector<int>> ProposeDFlashBatchGpu(
       HipCaptureGuard guard{stream, true};
       ProposeDFlashBatchBody(w, target, target_ws, reqs, meta, ws, stream, force_exact, ws.meta_dev);
       hipGraph_t graph = nullptr;
-      HIP_OK(hipStreamEndCapture(stream, &graph));
       guard.active = false;
+      const hipError_t end_err = hipStreamEndCapture(stream, &graph);
+      if (end_err != hipSuccess) {
+        if (graph) HIP_OK_CLEANUP(hipGraphDestroy(graph));
+        HIP_OK(end_err);
+      }
       hipGraphExec_t exec = nullptr;
       const hipError_t inst_err = hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0);
-      (void)hipGraphDestroy(graph);
+      HIP_OK_CLEANUP(hipGraphDestroy(graph));
       HIP_OK(inst_err);
-      entry = &graphs->cache.Insert(key, exec);
+      entry = &graphs->InsertOnStream(key, exec, stream);
     }
     HIP_OK(hipGraphLaunch(entry->handle, stream));
   } else {

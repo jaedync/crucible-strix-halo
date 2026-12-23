@@ -55,6 +55,7 @@ struct MuseForwardGraphKey {
   std::array<uintptr_t, kMaxGraphSlots> slot_stage = {};
   std::array<int, kMaxGraphSlots> slot_max_ctx = {};
   std::array<int, kMaxGraphSlots> slot_swa_cap = {};
+  std::array<int, kMaxGraphSlots> slot_stage_max_rows = {};
 
   friend bool operator==(const MuseForwardGraphKey&, const MuseForwardGraphKey&) = default;
 };

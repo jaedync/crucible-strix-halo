@@ -214,7 +214,7 @@ class MuseGlimmerGpuSession final : public SessionBackend {
   }
 
   ~MuseGlimmerGpuSession() override {
-    if (stream_.handle) (void)hipStreamSynchronize(stream_.handle);
+    if (stream_.handle) HIP_OK_CLEANUP(hipStreamSynchronize(stream_.handle));
     forward_graphs_.reset();
     dflash_graphs_.reset();
     if (logit_view_ && logit_view_->gpu_logits == ws_.logits) logit_view_->Clear();
@@ -1171,7 +1171,8 @@ class MuseGlimmerGpuEngine final : public EngineBackend {
     }
     info_.vocab = geom_.vocab;
     info_.context = ctx;
-    info_.prefill_rows = config.prefill_rows > 0 ? config.prefill_rows : (crucible::NumericsExact() ? 256 : 2048);
+    const int default_prefill = std::min(ctx, crucible::NumericsExact() ? 256 : 2048);
+    info_.prefill_rows = config.prefill_rows > 0 ? config.prefill_rows : default_prefill;
     info_.eos = geom_.eos;
     info_.layers = geom_.layers;
     info_.hidden = geom_.hidden;
