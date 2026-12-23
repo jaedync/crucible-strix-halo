@@ -28,10 +28,10 @@ class CiWorkflowTests(unittest.TestCase):
 
     def test_workflow_rust_split_caches_and_gate(self):
         text = WORKFLOW.read_text()
-        # Split Rust jobs run in parallel after plan; pytest-tests waits on rust-build only.
+        # Split Rust jobs run in parallel after plan; pytest-tests waits on rust-build only (never blocked on cpp-constraint).
         for job in ("rust-build:", "rust-clippy:", "rust-test:", "rust-asan:"):
             self.assertIn(f"\n  {job}\n", text, f"missing split Rust job {job}")
-        self.assertIn("needs: [plan, cpp-constraint, rust-build]", text)
+        self.assertIn("needs: [plan, rust-build]", text)
         # Gate must require all split Rust jobs, C++ shards, pytest shards, and misc.
         for req in ("CPP_CONSTRAINT", "CPP", "RUST_BUILD", "RUST_CLIPPY", "RUST_TEST", "RUST_ASAN", "TESTS", "MISC"):
             self.assertIn(f'test "${req}" = success', text, f"tests-ok missing required check {req}")
@@ -85,6 +85,15 @@ class CiWorkflowTests(unittest.TestCase):
         self.assertIn("build/tests/constraint_text_check", c_build)
         self.assertIn("build/tests/constraint_property_test", c_build)
         self.assertIn("build/tests/draft_vocab_test", nc_build)
+        # Constraint-free NemoChonk CPU tests belong in the sharded cpp matrix, not the unsharded cpp-constraint job.
+        for plain in (
+            "build/tests/nemochonk/test_loader",
+            "build/tests/nemochonk/test_routed_grouped_moe",
+            "build/tests/nemochonk/test_kld_long",
+            "build/tests/nemochonk/test_trunk",
+        ):
+            self.assertIn(plain, nc_build)
+            self.assertNotIn(plain, c_build)
 
         # Verify ci.mjs shards packs 100% of nc_build across 8 shards with zero drops.
         r = subprocess.run(
