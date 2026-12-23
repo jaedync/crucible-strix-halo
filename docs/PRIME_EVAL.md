@@ -1,6 +1,7 @@
 # Prime evaluation
 
 Use `tools/prime_eval.py` to compare expert counts during reasoning.
+For what `<model>-prime` enables on each supported family, see [PRIME.md](PRIME.md).
 The primary measures are pass rate and solves per million generated tokens.
 Run the screen first. Confirm only the selected candidate against stock.
 Report confirmation results even when stock wins.

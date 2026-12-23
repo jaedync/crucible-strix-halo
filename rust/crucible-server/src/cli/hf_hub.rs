@@ -22,6 +22,7 @@ pub const DEFAULT_PULL_SPACE_RESERVE_BYTES: u64 = 16u64 << 30;
 const MAX_API_BYTES: u64 = 16 << 20;
 const MAX_SINGLE_FILE_BYTES: u64 = 64u64 << 30;
 const MAX_ENGRAM_FILE_BYTES: u64 = 256u64 << 30;
+const MAX_EXTERNAL_ENGRAM_MANIFEST_BYTES: u64 = 64 * 1024;
 const HASH_CHUNK_BYTES: usize = 1 << 20;
 const TTY_REFRESH_INTERVAL: Duration = Duration::from_millis(250);
 const LOG_REFRESH_INTERVAL: Duration = Duration::from_secs(15);
@@ -486,6 +487,62 @@ fn nonempty(path: &Path) -> bool {
     fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() > 0)
 }
 
+fn valid_external_engram_shard(file: &str) -> bool {
+    file.ends_with(".safetensors")
+        && !file.starts_with('.')
+        && !file.contains("..")
+        && file.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+fn check_external_engram_manifest(dir: &Path, engram_layer_ids: &[i64]) -> Result<(), String> {
+    let manifest = dir.join("external_engram.json");
+    let file = File::open(&manifest).map_err(|_| "unreadable external_engram.json")?;
+    let meta = file.metadata().map_err(|_| "unreadable external_engram.json")?;
+    if !meta.is_file() {
+        return Err("invalid external_engram.json size or type".into());
+    }
+    let mut raw = Vec::new();
+    file.take(MAX_EXTERNAL_ENGRAM_MANIFEST_BYTES + 1)
+        .read_to_end(&mut raw)
+        .map_err(|_| "unreadable external_engram.json")?;
+    if raw.is_empty() || raw.len() as u64 > MAX_EXTERNAL_ENGRAM_MANIFEST_BYTES {
+        return Err("invalid external_engram.json size or type".into());
+    }
+    let text = std::str::from_utf8(&raw).map_err(|_| "invalid external_engram.json")?;
+    let doc = pyjson::loads(text).map_err(|_| "invalid external_engram.json")?;
+    let map = doc
+        .get("weight_map")
+        .and_then(Value::as_dict)
+        .filter(|m| !m.is_empty())
+        .ok_or("missing or empty weight_map in external_engram.json")?;
+    let mut expected_keys = HashSet::with_capacity(engram_layer_ids.len().saturating_mul(2));
+    for &lid in engram_layer_ids {
+        expected_keys.insert(format!("layers.{lid}.engram.embed.weight"));
+        expected_keys.insert(format!("layers.{lid}.engram.embed.scale"));
+    }
+    if map.len() != expected_keys.len() {
+        return Err("incomplete or unexpected entries in external_engram.json".into());
+    }
+    let mut shards = HashSet::new();
+    for key in &expected_keys {
+        let file = map
+            .get(key)
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("missing external Engram tensor {key:?} in external_engram.json"))?;
+        if !valid_external_engram_shard(file) {
+            return Err(format!("invalid external Engram shard {file:?} in external_engram.json"));
+        }
+        shards.insert(file);
+    }
+    let ext_dir = dir.join("external_engram");
+    for file in shards {
+        if !nonempty(&dir.join(file)) && !nonempty(&ext_dir.join(file)) {
+            return Err(format!("missing or empty external Engram shard {file:?}"));
+        }
+    }
+    Ok(())
+}
+
 fn check_deepseek_engram(dir: &Path, weight_map: Option<&crucible_chat::Dict>) -> Result<(), String> {
     if !super::formats::is_deepseekv41(dir) {
         return Ok(());
@@ -510,6 +567,9 @@ fn check_deepseek_engram(dir: &Path, weight_map: Option<&crucible_chat::Dict>) -
             }
         }
         return Ok(());
+    }
+    if dir.join("external_engram.json").symlink_metadata().is_ok() {
+        return check_external_engram_manifest(dir, &cfg.engram_layer_ids);
     }
     if !nonempty(&dir.join("ngram_embedding.safetensors")) {
         return Err("missing or empty ngram_embedding.safetensors for deepseek_v41 Engram layers".into());
@@ -695,7 +755,12 @@ fn parse_tree(bytes: &[u8]) -> Result<Vec<RemoteFile>, String> {
                 _ => None,
             })
             .ok_or_else(|| format!("HF tree item {path} missing valid size"))?;
-        let limit = if super::memory_fit::is_engram_sidecar(&path) { MAX_ENGRAM_FILE_BYTES } else { MAX_SINGLE_FILE_BYTES };
+        let is_ext_engram = path.strip_prefix("external_engram/").is_some_and(valid_external_engram_shard);
+        let limit = if super::memory_fit::is_engram_sidecar(&path) || is_ext_engram {
+            MAX_ENGRAM_FILE_BYTES
+        } else {
+            MAX_SINGLE_FILE_BYTES
+        };
         if size > limit {
             return Err(format!("HF tree item {path} size {size} exceeds limit {limit}"));
         }
@@ -1167,13 +1232,21 @@ mod tests {
             ("engram-00001-of-00002.safetensors", 101_535_150_936),
             ("engram-00002-of-00002.safetensors", 101_537_926_640),
             ("ngram_embedding-00002-of-00002.safetensors", 101_537_926_640),
+            ("external_engram/model-00047-of-00048.safetensors", 101_535_150_936),
+            ("external_engram/engram-00002-of-00002.safetensors", 101_537_926_640),
         ] {
             let files = tree(name, size).unwrap();
             assert_eq!(files[0].path, name);
             assert_eq!(files[0].size, size);
             assert!(tree(name, 257 << 30).is_err());
         }
-        for name in ["model.safetensors", "engram-.safetensors", "engram-1.json"] {
+        for name in [
+            "model.safetensors",
+            "engram-.safetensors",
+            "engram-1.json",
+            "external_engram/nested/a.safetensors",
+            "external_engram/manifest.json",
+        ] {
             assert!(tree(name, (64 << 30) + 1).is_err());
         }
     }
@@ -1503,7 +1576,66 @@ mod tests {
         assert!(err.contains("layers.14.engram.embed"), "unexpected err={err}");
         assert!(!snapshot_complete(&snap_1214));
 
-        // 3. DeepSeek-V4.1 checkpoint with explicit empty engram_layer_ids does not require Engram files.
+        // 3. External Engram manifest layout (external_engram.json with shards under external_engram/ or root).
+        let snap_ext = dir.join("ext-engram");
+        fs::create_dir_all(snap_ext.join("external_engram")).unwrap();
+        fs::write(snap_ext.join("config.json"), r#"{"model_type":"deepseek_v41"}"#).unwrap();
+        fs::write(snap_ext.join("tokenizer.json"), b"{}").unwrap();
+        fs::write(snap_ext.join("model-00001-of-00001.safetensors"), b"weights").unwrap();
+        fs::write(
+            snap_ext.join("model.safetensors.index.json"),
+            r#"{"weight_map":{"embed.weight":"model-00001-of-00001.safetensors"}}"#,
+        )
+        .unwrap();
+        let ext_manifest = r#"{"source":"DeepSeek-V4.1-Flash-1214","weight_map":{
+            "layers.1.engram.embed.weight":"model-00047-of-00048.safetensors",
+            "layers.1.engram.embed.scale":"model-00047-of-00048.safetensors",
+            "layers.14.engram.embed.weight":"model-00048-of-00048.safetensors",
+            "layers.14.engram.embed.scale":"model-00048-of-00048.safetensors"
+        }}"#;
+        fs::write(snap_ext.join("external_engram.json"), ext_manifest).unwrap();
+        fs::write(snap_ext.join("external_engram/model-00047-of-00048.safetensors"), b"eng1").unwrap();
+        // Missing shard 48 fails even if stale ngram_embedding.safetensors is present.
+        fs::write(snap_ext.join("ngram_embedding.safetensors"), b"stale").unwrap();
+        let err = check_snapshot(&snap_ext).unwrap_err();
+        assert!(err.contains("model-00048-of-00048.safetensors"), "unexpected err={err}");
+        fs::remove_file(snap_ext.join("ngram_embedding.safetensors")).unwrap();
+        // Adding shard 48 under external_engram/ completes the snapshot.
+        fs::write(snap_ext.join("external_engram/model-00048-of-00048.safetensors"), b"eng2").unwrap();
+        assert!(snapshot_complete(&snap_ext));
+        // Moving shards to the checkpoint root also completes the snapshot.
+        fs::rename(
+            snap_ext.join("external_engram/model-00047-of-00048.safetensors"),
+            snap_ext.join("model-00047-of-00048.safetensors"),
+        )
+        .unwrap();
+        fs::rename(
+            snap_ext.join("external_engram/model-00048-of-00048.safetensors"),
+            snap_ext.join("model-00048-of-00048.safetensors"),
+        )
+        .unwrap();
+        assert!(snapshot_complete(&snap_ext));
+        // Invalid external shard paths and incomplete manifests fail.
+        for bad in [
+            r#"{"weight_map":{"layers.1.engram.embed.weight":"../x.safetensors","layers.1.engram.embed.scale":"model-00047-of-00048.safetensors","layers.14.engram.embed.weight":"model-00048-of-00048.safetensors","layers.14.engram.embed.scale":"model-00048-of-00048.safetensors"}}"#,
+            r#"{"weight_map":{"layers.1.engram.embed.weight":"model-00047-of-00048.safetensors","layers.1.engram.embed.scale":"model-00047-of-00048.safetensors"}}"#,
+            r#"{"weight_map":{"layers.1.engram.embed.weight":"model-00047-of-00048.safetensors","layers.1.engram.embed.scale":"model-00047-of-00048.safetensors","layers.14.engram.embed.weight":"model-00048-of-00048.safetensors","layers.14.engram.embed.scale":"model-00048-of-00048.safetensors","extra":"model-00048-of-00048.safetensors"}}"#,
+            r#"{"weight_map":{"layers.1.engram.embed.weight":".hidden.safetensors","layers.1.engram.embed.scale":"model-00047-of-00048.safetensors","layers.14.engram.embed.weight":"model-00048-of-00048.safetensors","layers.14.engram.embed.scale":"model-00048-of-00048.safetensors"}}"#,
+            "{",
+        ] {
+            fs::write(snap_ext.join("external_engram.json"), bad).unwrap();
+            assert!(!snapshot_complete(&snap_ext), "expected invalid manifest to fail: {bad}");
+        }
+        // Oversized external_engram.json (> 64 KiB) fails closed.
+        fs::write(snap_ext.join("external_engram.json"), vec![b' '; 65 * 1024]).unwrap();
+        assert!(!snapshot_complete(&snap_ext));
+        // Duplicate engram_layer_ids in config.json fail closed (matching C++ config.h).
+        fs::write(snap_ext.join("external_engram.json"), ext_manifest).unwrap();
+        fs::write(snap_ext.join("config.json"), r#"{"model_type":"deepseek_v41","engram_layer_ids":[1,1]}"#).unwrap();
+        let err = check_snapshot(&snap_ext).unwrap_err();
+        assert!(err.contains("duplicate engram_layer_id"), "unexpected err={err}");
+
+        // 4. DeepSeek-V4.1 checkpoint with explicit empty engram_layer_ids does not require Engram files.
         let snap_no_engram = dir.join("no-engram");
         fs::create_dir_all(&snap_no_engram).unwrap();
         fs::write(snap_no_engram.join("config.json"), r#"{"model_type":"deepseek_v41","engram_layer_ids":[]}"#).unwrap();

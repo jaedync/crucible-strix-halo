@@ -791,7 +791,8 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
           const size_t b = group[0];
           Slot& sl = *slot_ptrs[b];
           props.push_back(crucible::deepseekv41::RunDsv41ProposeDsparkTu(*model_, sl.last_token, sl.dev_state,
-                                                                         k_max_per_slot[b], /*conf_threshold=*/0.0f,
+                                                                         k_max_per_slot[b],
+                                                                         draft_confidence_,
                                                                          exact_mode, stream_->handle,
                                                                          ScreenHint(sl, exact_mode)));
         } else {
@@ -807,7 +808,8 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
             batch_hint = CombineHeadScreenHint(batch_hint, ScreenHint(*slot_ptrs[b], exact_mode));
           }
           props = crucible::deepseekv41::RunDsv41ProposeDsparkBatchTu(
-              *model_, seeds, states, max_drafts, /*conf_threshold=*/0.0f, exact_mode, stream_->handle, batch_hint);
+              *model_, seeds, states, max_drafts, draft_confidence_, exact_mode,
+              stream_->handle, batch_hint);
         }
         std::vector<int> no_buckets;
         for (size_t i = 0; i < group.size(); ++i) {
@@ -1238,7 +1240,8 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
     crucible::deepseekv41::DsparkProposal prop;
     try {
       prop = crucible::deepseekv41::RunDsv41ProposeDsparkTu(*model_, sl.last_token, sl.dev_state, k_max,
-                                                            /*conf_threshold=*/0.0f, exact_mode, stream_->handle,
+                                                            draft_confidence_, exact_mode,
+                                                            stream_->handle,
                                                             ScreenHint(sl, exact_mode));
     } catch (...) {
       poisoned_ = true;

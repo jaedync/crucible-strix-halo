@@ -199,7 +199,7 @@ void VerifyRoutes(const DeepseekV41Config& cfg, const Dsv41DeviceLayerWeights& l
   const float* input = arena.UploadVector(x);
   auto project = [&](const auto* device, Dsv41MoeWidths plan) {
     gpu_detail::RunVerifyMoe(plan, device, slots, 2, g.hidden_size, g.moe_intermediate_size,
-                             g.swiglu_limit, input, ws, nullptr);
+                             g.swiglu_limit, input, ws, nullptr, /*split=*/false);
     return Read(ws.moe_exp_out, slots * g.hidden_size);
   };
   auto got = project(layer.d_experts, layer.moe_widths);
@@ -251,7 +251,7 @@ void SplitDecode() {
     HIP_OK(hipMemset(ws.exl3_part_a, 0xff, topk * 2 * H * sizeof(float)));
     HIP_OK(hipMemset(ws.exl3_part_b, 0xff, topk * 4 * I * sizeof(float)));
     gpu_detail::RunVerifyMoe(Dsv41MoeWidths::Detect(table), a.UploadVector(table), topk, topk, H, I,
-                             10.f, input, ws, nullptr);
+                             10.f, input, ws, nullptr, /*split=*/true);
     return Read(ws.moe_exp_out, topk * H);
   };
   for (int phase : {0, 3}) {

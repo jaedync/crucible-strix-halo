@@ -60,28 +60,11 @@ inline DraftPair RankDraft(const Packet& p, Race race, int position, int step) {
   return {first.id, second.id, float(1.0 / mass), float(w1 / mass)};
 }
 
-struct TreeWindow {
-  std::array<int, kTreeMaxRows> tokens{};
-  int count = 1;
-  TreeFork fork{};
-  std::span<const int> Input() const { return {tokens.data(), size_t(count)}; }
-  void Append(int id) { Add(count - 1, id); }
-  void Add(int parent, int id) {
-    if (parent != count - 1) fork.branched = true;
-    fork.parent[count] = int8_t(parent);
-    tokens[count++] = id;
-  }
-  void Split(int parent, int id) { Add(parent, id); }
-  bool Valid() const {
-    if (count < 1 || count > kTreeMaxRows || fork.parent[0] != -1) return false;
-    for (int r = 1; r < count; ++r) {
-      const int p = fork.Parent(r);
-      if (p < 0 || p >= r) return false;
-      if (!fork.Branched() && p != r - 1) return false;
-      if (fork.Depth(r) > kTreeDepth) return false;
-    }
-    return true;
-  }
+struct TreeWindow : dflash::TreeWindow<kTreeMaxRows, kTreeDepth> {
+  TreeWindow() = default;
+  TreeWindow(std::array<int, kTreeMaxRows> ids, int size, TreeFork layout)
+      : dflash::TreeWindow<kTreeMaxRows, kTreeDepth>{ids, size, layout} {}
+  std::span<const int> Input() const { return Inputs(); }
 };
 
 // Score each candidate node by its unconditional path reach probability.

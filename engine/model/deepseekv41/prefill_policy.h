@@ -36,6 +36,44 @@ constexpr bool Dsv41UsePackedDense(bool exact_mode, int rows, bool has_scratch, 
          Dsv41PackedBytesFit(rows, in_dim);
 }
 
+// Batched decode and short appends (wide_decode.h): one weight stream serves up to 32 rows, so the DRAM traffic
+// does not grow with the rows. The one-row and six-row GEMVs stay in use up to six rows. From 33 rows the
+// projection runs in two strips, up to the packed 128-row tile. The short parts of a long prefill (the decoder
+// tail and the last attention strip) also use this path. CRUCIBLE_EXACT=1 keeps its reduction order.
+constexpr int kDsv41WideTileRows = 32;
+constexpr int kDsv41WideMinRows = 7;
+
+// Two near-equal strips, so no strip falls below kDsv41WideMinRows and changes to the short-row GEMV order.
+constexpr int Dsv41WideStripRows(int rows) { return rows > kDsv41WideTileRows ? (rows + 1) / 2 : rows; }
+
+constexpr bool Dsv41UseWideExl3(bool exact_mode, int rows, int exl3_k, int in_dim, int out_dim) {
+  return !exact_mode && rows >= kDsv41WideMinRows && rows < kDsv41PackedMinRows && exl3_k >= 4 && exl3_k <= 6 &&
+         in_dim > 0 && out_dim > 0 && in_dim % 128 == 0 && out_dim % 128 == 0;
+}
+
+// The Engram projection (6144 to 25600). A workgroup writes 128 columns, and 40 workgroups fill the GPU.
+// The input copy is FP16. The caller sets fp16_input when that copy is exact: Engram embeddings are, FP32
+// activations are not.
+constexpr int kDsv41WideF16MinCols = 40 * 128;
+constexpr bool Dsv41UseWideF16(bool exact_mode, int rows, bool has_scratch, bool fp16_input, int in_dim, int out_dim) {
+  return !exact_mode && has_scratch && fp16_input && rows >= 2 && rows < kDsv41PackedMinRows &&
+         in_dim > 0 && in_dim % 64 == 0 && out_dim >= kDsv41WideF16MinCols && out_dim % 128 == 0;
+}
+
+// Shared-memory tables of the expert group kernel: route slots of one pass, and expert ids.
+constexpr int kDsv41GroupSlots = 384;
+constexpr int kDsv41GroupExperts = 512;
+
+// Routed experts of 9 to 63 rows: read each active expert once for its rows in place of once for each row.
+constexpr bool Dsv41UseWideMoe(bool exact_mode, bool fast_width, int rows, int n_experts) {
+  return !exact_mode && fast_width && rows > 8 && rows < kDsv41PackedMinRows && n_experts <= kDsv41GroupExperts;
+}
+
+// DSpark drafts are verified up to the first draft whose confidence is below this value. A weak draft costs
+// almost one full row share of the verify pass. The target still samples each token, so this value changes
+// the speed and not the output distribution. CRUCIBLE_EXACT=1 verifies the full block.
+constexpr float kDsv41DraftConfidence = 0.5f;
+
 // The grouped wo_a projection (RunWoAGroupsGpu): all groups share one EXL3 width.
 constexpr bool Dsv41UsePackedWoA(bool exact_mode, bool grouped, int rows, int wo_a_k, int grp_in) {
   return grouped && !exact_mode && rows >= kDsv41PackedMinRows && Dsv41PackedDenseWidth(wo_a_k) &&

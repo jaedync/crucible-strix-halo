@@ -12,6 +12,7 @@
 #include <fstream>
 #include <string>
 #include <unistd.h>
+#include <utility>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -496,6 +497,10 @@ int main() {
     const uint64_t ws_6 = PlanDeepseekV41WorkspaceBytes(flash_cfg, 6, 262144);
     CHECK(ws_256 > 0 && ws_2048 > ws_256);
     CHECK(ws_6 > 0 && ws_6 < ws_256);
+    // The Rust planner has the same values (rust/crucible-server/tests/deepseekv41_plugin.rs).
+    const std::pair<int, uint64_t> kPlans[] = {{6, 47196672},   {8, 61358336},   {64, 111877120},
+                                               {128, 167613952}, {255, 279030016}, {256, 282003968}};
+    for (const auto& [rows, bytes] : kPlans) CHECK(PlanDeepseekV41WorkspaceBytes(flash_cfg, rows, 1048576) == bytes);
   }
 
   // 4. Directory detector check.

@@ -299,6 +299,10 @@ fn deepseekv41_128g_uma_fit_and_engram_ssd_exclusion() {
     assert_eq!(ws_2048, 1_548_972_032);
     assert_eq!(ws_4096, 2_165_817_344);
     assert_eq!(memory_fit::deepseekv41_live_workspace_bytes(&cfg, 256, 16_896), 259_656_192);
+    // Below 256 rows the grouped decode slots set the MoE bucket size. test_deepseekv41_config_arena.cc has the same values.
+    for (rows, bytes) in [(6, 47_196_672), (8, 61_358_336), (64, 111_877_120), (128, 167_613_952), (255, 279_030_016)] {
+        assert_eq!(memory_fit::deepseekv41_live_workspace_bytes(&cfg, rows, 1_048_576), bytes, "rows={rows}");
+    }
 
     // Exact Phase 3D unified paged KV constants mirroring engine/model/deepseekv41/kv_pool_layout.h.
     assert_eq!(memory_fit::deepseekv41_fixed_slot_bytes(&cfg, true), 2_930_688);

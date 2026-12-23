@@ -8,6 +8,7 @@
 // with the earlier jobs of a server continuation (Options::penalty_prompt). A neutral request never reaches this file.
 #pragma once
 #include "sampling.h"
+#include "dflash_accept.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -298,15 +299,15 @@ std::vector<int> MatchAccept(std::span<const int> drafts, PenaltyHistory* histor
     }
   } prefix{history && history->Active() ? history : nullptr, drafts};
   std::vector<int> verified;
-  for (size_t row = 0;; ++row) {
-    const int token = target(row);
+  dflash::Walk(dflash::Linear{drafts}, [&](int row, int) { return target(size_t(row)); },
+               [&](int token, bool matched) {
     verified.push_back(token);
-    if (row == drafts.size() || token != drafts[row]) break;
-    if (prefix.history) {
+    if (matched && prefix.history) {
       prefix.history->Add(token);
       ++prefix.count;
     }
-  }
+    return false;
+  });
   return verified;
 }
 

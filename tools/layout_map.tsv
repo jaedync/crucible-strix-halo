@@ -58,6 +58,8 @@ engine/draft_overlap.h	engine/runtime/draft_overlap.h	runtime	Fragment in engine
 engine/draft_policy.h	engine/runtime/draft_policy.h	runtime	CPU proposal helpers.	
 engine/draft_value.h	engine/runtime/draft_value.h	runtime	Value-aware draft length.	
 engine/runtime/draft_accept.h	engine/runtime/draft_accept.h	runtime	Draft acceptance prior from the MTP margin (moved down from cli).	
+engine/runtime/dflash_tree.h	engine/runtime/dflash_tree.h	runtime	Shared DFlash2 and NemoChonk verification topology, ancestor paths and row compaction.	Tests: tests/dflash_tree_test.cpp.
+engine/runtime/dflash_accept.h	engine/runtime/dflash_accept.h	runtime	Shared linear and tree target verification and sparse rejection sampling.	Tests: tests/dflash_tree_test.cpp.
 engine/runtime/dflash_lookup_greedy.h	engine/runtime/dflash_lookup_greedy.h	runtime	Greedy DFlash2 and prompt lookup decode loop shared by gen_cli.h and CPU property tests.	New file (tdlk-review M1); tests/dflash_lookup_prop_test.cpp.
 engine/runtime/draft_stop.h	engine/runtime/draft_stop.h	runtime	No draft row after a stop ID or past the token limit.	
 engine/runtime/gen_options.h	engine/runtime/gen_options.h	runtime	Generation options and draft selection rules (moved down from cli).	
@@ -362,6 +364,7 @@ engine/model/inkling2/gpu_arena.h	engine/model/inkling2/gpu_arena.h	model/inklin
 engine/model/inkling2/gpu_state.h	engine/model/inkling2/gpu_state.h	model/inkling2	HIP device KV cache, short-conv rings, and activation workspace for inkling2_loop.	New file (feat/inkling2-phase2); tests/inkling2/test_inkling2_gpu_parity.hip.
 engine/model/inkling2/gpu_kernels.h	engine/model/inkling2/gpu_kernels.h	model/inkling2	Fused gfx1151 wave32 embed, AttnRes, ShortConv, QRelClip, and GQA attention kernels for inkling2_loop.	New file (feat/inkling2-phase2); tests/inkling2/test_inkling2_gpu_parity.hip.
 engine/model/inkling2/gpu_moe_kernels.h	engine/model/inkling2/gpu_moe_kernels.h	model/inkling2	Fused gfx1151 wave32 post-attn, MoE router/softcap, final-head, and EXL3 mul1 K=2..8 reuse kernels for inkling2_loop.	New file (feat/inkling2-phase2); tests/inkling2/test_inkling2_gpu_parity.hip.
+engine/model/inkling2/gpu_tree.h	engine/model/inkling2/gpu_tree.h	model/inkling2	Branch-aware target verification and state compaction.	Tests: tests/inkling2/test_inkling2_gpu_parity.hip.
 engine/model/inkling2/gpu_forward.h	engine/model/inkling2/gpu_forward.h	model/inkling2	GPU forward pass orchestrator for inkling2_loop prefill and incremental decode.	New file (feat/inkling2-phase2); tests/inkling2/test_inkling2_gpu_parity.hip.
 engine/model/inkling2/head_policy.h	engine/model/inkling2/head_policy.h	model/inkling2	Target projection modes and eligibility for Inkling 2 screening.	Tests: tests/inkling2/test_inkling2_graph_cache.cc.
 engine/model/inkling2/forward_graph_cache.h	engine/model/inkling2/forward_graph_cache.h	model/inkling2	Pure-host bounded LRU cache and address key for inkling2_loop forward HIP graphs.	Tests: tests/inkling2/test_inkling2_graph_cache.cc.
@@ -448,6 +451,7 @@ engine/model/deepseekv41/fp8_linear.h	engine/model/deepseekv41/fp8_linear.h	mode
 engine/model/deepseekv41/prefill_wmma.h	engine/model/deepseekv41/prefill_wmma.h	model/deepseekv41	Packed dense and routed projections, HC tiles and fused output transforms.	tests/deepseekv41/test_deepseekv41_gpu_parity.hip.
 engine/model/deepseekv41/moe_widths.h	engine/model/deepseekv41/moe_widths.h	model/deepseekv41	Routed expert width sets for fast decode and grouped prefill.	tests/deepseekv41/test_deepseekv41_prefill_policy.cc
 engine/model/deepseekv41/prefill_policy.h	engine/model/deepseekv41/prefill_policy.h	model/deepseekv41	Pure-host dispatch rules for packed K=5/K=6 dense prefill and the decode cache policy (aux=6).	New file (perf/dsv41-prefill-v0452); tests/deepseekv41/test_deepseekv41_prefill_policy.cc.
+engine/model/deepseekv41/wide_decode.h	engine/model/deepseekv41/wide_decode.h	model/deepseekv41	WMMA decode projections that read each weight tile once for up to 32 rows.	New file (perf/dsv41-wide-decode); tests/deepseekv41/test_deepseekv41_wide_decode_gpu.hip.
 engine/model/deepseekv41/hc_fused_math.h	engine/model/deepseekv41/hc_fused_math.h	model/deepseekv41	Shared host/device BF16-rounded arithmetic and slot helpers for the fused HC prefill pass.	New file (perf/dsv41-prefill-v0452); tests/deepseekv41/test_deepseekv41_hc_fused_host.cc.
 engine/model/deepseekv41/hc_fused.h	engine/model/deepseekv41/hc_fused.h	model/deepseekv41	Bitwise-identical fused Hyper-Connection PostRes + Mix + PreNorm prefill kernel.	New file (perf/dsv41-prefill-v0452); tests/deepseekv41/test_deepseekv41_prefill_v0452_gpu.hip.
 engine/model/deepseekv41/indexer_iu4.h	engine/model/deepseekv41/indexer_iu4.h	model/deepseekv41	Orthonormal Wht128 INT4 WMMA Lightning Indexer (32 keys/wave) with per-tile FP32 fallback.	New file (perf/dsv41-prefill-v0452); tests/deepseekv41/test_deepseekv41_indexer_iu4_host.cc.

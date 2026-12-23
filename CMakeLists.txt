@@ -403,6 +403,11 @@ target_link_libraries(crucible_constraint PUBLIC crucible_xgr_core Threads::Thre
 # ---------------------------------------------------------------------------
 separate_arguments(HIP_EXTRA_FLAGS UNIX_COMMAND "${CRUCIBLE_HIP_FLAGS}")
 set(CRUCIBLE_MODEL_DEFS "")
+option(NEMOCHONK_WIDE_PREFILL "Enable 8192-row NemoChonk prompt passes (about 1 GiB extra GPU memory)" OFF)
+if(NEMOCHONK_WIDE_PREFILL)
+  add_compile_definitions(NEMOCHONK_WIDE_PREFILL=1)
+  list(APPEND CRUCIBLE_MODEL_DEFS -DNEMOCHONK_WIDE_PREFILL=1)
+endif()
 if(QWEN4_MODEL_TARGET)
   list(APPEND CRUCIBLE_MODEL_DEFS -DQWEN4_MODEL_TARGET=1)
 endif()
@@ -1161,3 +1166,24 @@ add_custom_command(
   COMMAND_EXPAND_LISTS
 )
 add_custom_target(test_deepseekv41_prefill_v0452_gpu DEPENDS "${TEST_DEEPSEEKV41_PREFILL_V0452_GPU_BIN}")
+
+# Wide decode kernels: accuracy, batch invariance and output bounds (built offline, run on the GPU host).
+add_hip_tu(test_deepseekv41_wide_decode_gpu_obj tests/deepseekv41/test_deepseekv41_wide_decode_gpu.hip TEST_DSV41_WIDE_DECODE_GPU_OBJ)
+set(TEST_DEEPSEEKV41_WIDE_DECODE_GPU_BIN "${CMAKE_BINARY_DIR}/bin/test_deepseekv41_wide_decode_gpu")
+add_custom_command(
+  OUTPUT "${TEST_DEEPSEEKV41_WIDE_DECODE_GPU_BIN}"
+  COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/bin"
+  COMMAND "${HIPCC}" --offload-arch=${GPU_ARCH} --rocm-path=${ROCM_PATH}
+          "${TEST_DSV41_WIDE_DECODE_GPU_OBJ}"
+          "${DEEPSEEKV41_VISION_KERNELS_OBJ}"
+          -Wl,--start-group
+          "$<TARGET_FILE:crucible_host>"
+          -Wl,--end-group
+          ${CRUCIBLE_LINK_RPATH} -ldl -pthread
+          -o "${TEST_DEEPSEEKV41_WIDE_DECODE_GPU_BIN}"
+  DEPENDS test_deepseekv41_wide_decode_gpu_obj crucible_deepseekv41_vision_kernels crucible_host
+          "${TEST_DSV41_WIDE_DECODE_GPU_OBJ}" "${DEEPSEEKV41_VISION_KERNELS_OBJ}"
+  COMMENT "LINK ${TEST_DEEPSEEKV41_WIDE_DECODE_GPU_BIN}"
+  COMMAND_EXPAND_LISTS
+)
+add_custom_target(test_deepseekv41_wide_decode_gpu DEPENDS "${TEST_DEEPSEEKV41_WIDE_DECODE_GPU_BIN}")

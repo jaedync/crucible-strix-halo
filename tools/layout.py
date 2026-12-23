@@ -44,7 +44,8 @@ RANKS = {
 LEAVES = frozenset({'engine/model/flashnext/geometry.h', 'engine/model/inkling2/geometry.h',
                     'engine/model/glm5next/geometry.h', 'engine/model/deepseekv41/geometry.h',
                     'engine/switches.h', 'engine/runtime/sha256.h', 'engine/runtime/fatal.h',
-                    'engine/runtime/meminfo.h'})
+                    'engine/runtime/meminfo.h', 'engine/runtime/dflash_tree.h',
+                    'engine/runtime/dflash_accept.h'})
 INCLUDE_RE = re.compile(r'^[ \t]*#[ \t]*include[ \t]*"([^"]+)"', re.M)
 
 
