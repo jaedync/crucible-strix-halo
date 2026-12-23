@@ -9,6 +9,7 @@
 //      - Fail-closed ForwardTokensGpu checks + st.pos preservation on error
 #include "../../engine/model/inkling2/cpu_forward.h"
 #include "../../engine/model/inkling2/gpu_forward.h"
+#include "../../engine/model/inkling2/gpu_tree.h"
 #include "../../engine/model/inkling2/gpu_forward_graph.h"
 #include "../../engine/model/inkling2/gpu_mtp_state.h"
 #include "../../engine/model/inkling2/gpu_slot_batch.h"
@@ -846,6 +847,50 @@ static void TestExpertGroups() {
   }
 }
 
+static std::vector<uint8_t> DeviceBytes(const void*, size_t);
+
+// The last row is a deep lateral path. Compare every row on the path, the
+// committed taps and subsequent serial logits after a sliding-ring wrap.
+static void TestTreeCommit() {
+  const auto g = kInkling2Tiny;
+  const auto& dg = kInkling2TinyDFlash;
+  const auto weights = UploadInkling2DenseWeights(MakeSyntheticWeights(g, 361));
+  crucible::dflash::Tree tree;
+  tree.tokens[0] = 1;
+  for (int r = 1; r < 32; ++r) tree.Add((r - 1) / 2, r + 1);
+  const auto paths = crucible::dflash::Layout(tree);
+  Inkling2DeviceWorkspace ws(g, 32);
+  const size_t width = dg.FeatureWidth();
+  DeviceArena taps(32 * width * sizeof(float)), oracle(32 * width * sizeof(float));
+  for (auto fmt : {KvFormat::kF32, KvFormat::kBf16}) {
+    Inkling2DeviceState actual(g, 64, fmt), serial(g, 64, fmt);
+    Inkling2VerifyStaging stage(g, 32, fmt);
+    for (auto* st : {&actual, &serial}) (void)ForwardTokensGpu(weights, {7, 1, 2, 3, 4, 5, 6}, *st, ws, true);
+    DFlashTapBuffer capture{&dg, reinterpret_cast<float*>(taps.base), 32};
+    EnqueueTreeGpu(weights, tree, paths, actual, ws, stage, capture, nullptr);
+    auto logits = FinishForwardTokensGpu(weights, 32, actual.pos, actual, ws, nullptr,
+                                         ForwardLogitsMode::kAllRows, &stage);
+    assert(actual.pos == 7);
+    const int keep = paths.depth[31] + 1;
+    CompactTreeGpu(actual, stage, capture, paths, 31, nullptr);
+    CommitVerifyPrefix(actual, stage, keep, nullptr);
+    for (int j = 0; j < keep; ++j) {
+      int r = paths.key[31][j];
+      DFlashTapBuffer taps_row{&dg, reinterpret_cast<float*>(oracle.base) + j * width, 1};
+      auto row = ForwardTokensGpu(weights, {tree.tokens[r]}, serial, ws, true, nullptr, nullptr,
+                                  ForwardLogitsMode::kAllRows, 0, nullptr, nullptr, taps_row);
+      assert(std::memcmp(row.data(), logits.data() + size_t(r) * row.size(), row.size() * sizeof(float)) == 0);
+    }
+    const size_t bytes = width * keep * sizeof(float);
+    assert(DeviceBytes(taps.base, bytes) == DeviceBytes(oracle.base, bytes));
+    for (int token : {2, 3, 4, 5}) {
+      const auto a = ForwardTokensGpu(weights, {token}, actual, ws, true);
+      const auto b = ForwardTokensGpu(weights, {token}, serial, ws, true);
+      assert(a == b);
+    }
+  }
+}
+
 static void TestVerifyPrefix() {
   const auto g = kInkling2Tiny;
   const auto weights = UploadInkling2DenseWeights(MakeSyntheticWeights(g, 142));
@@ -1561,6 +1606,7 @@ int main() {
   TestRouterOrdering();
   TestExpertGroups();
   TestVerifyPrefix();
+  TestTreeCommit();
   TestForwardGraphReplay();
   TestBf16Head();
   for (int in : {32, 128, 1152, 2304}) TestBlockFp(in);

@@ -62,6 +62,37 @@ The draft uses the same seed and token keys to increase agreement with the targe
 The target supplies normalized embeddings, features 5, 23, 41 and 48, and the output projection.
 Feature 48 comes after final normalization.
 
+### Experimental tree verification
+
+Use `--dflash-tree` with one stream and the full target head. Set `spec` to 7.
+For the measured configuration, set `EXACT=1` and `HEAD_SCREEN=0` with the prefix specified above.
+
+```sh
+crucible-server serve "$TARGET" --dflash "$DRAFT" --streams 1 --ctx 4096 --dflash-tree
+```
+
+The selector supplies the primary path. The remaining rows hold alternatives from each position, up to 31 proposals plus the anchor.
+The target draws one token per position. Only the matched path enters the cache.
+With penalties, phase changes, ablation, a screened head, or fewer than 32 free context rows, the plugin uses linear verification.
+
+Linear verification remains the default. These medians use the Mini EXL3 target and the BF16 draft on gfx1151 with ROCm 7.2.4.
+Each case used a serial control, three linear/tree/tree/linear groups, 64 output tokens, seed 371 and the full vocabulary.
+In exact mode, all 2,304 tree tokens and all 2,304 linear tokens matched serial decoding.
+Use exact mode for reproducible tokens. In a separate fast-mode check, tree and linear decoding differed at 78 of 384 positions.
+Fast mode uses different projection and expert kernels at different row counts.
+The acceptance columns count matched proposals per round, excluding the bonus token.
+
+| Prompt | Temperature | Linear tok/s | Tree tok/s | Linear accepted | Tree accepted |
+|---|---:|---:|---:|---:|---:|
+| Code | 0 | 52.14 | 41.97 | 2.444 | 3.769 |
+| Code | 0.8 | 73.74 | 45.36 | 3.846 | 4.250 |
+| Math | 0 | 80.96 | 53.94 | 3.846 | 4.727 |
+| Math | 0.8 | 68.03 | 45.60 | 3.429 | 3.846 |
+| Prose | 0 | 35.14 | 23.77 | 1.172 | 1.583 |
+| Prose | 0.8 | 34.77 | 25.79 | 1.250 | 1.864 |
+
+### Linear verification
+
 The GPU records a HIP graph for each decode or verification shape of one to eight tokens.
 Each replay reads the current sequence position from device memory.
 

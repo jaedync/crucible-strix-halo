@@ -4,6 +4,7 @@
 // matching Crucible's exact keyed sampling verify discipline (engine/runtime/sampling_penalty.h MatchAccept).
 #pragma once
 
+#include "../../runtime/dflash_accept.h"
 #include "arena_plan.h"
 #include "cpu_forward.h"
 #include "geometry.h"
@@ -266,23 +267,19 @@ SpecVerifyResult VerifyDraftRows(
     }
   } undo{provisional_added, remove_provisional};
 
-  for (size_t row = 0; row <= drafts.size(); ++row) {
-    const float* row_ptr = verify_logits + row * size_t(unpadded_vocab);
-    const int tok = draw_row(row, row_ptr, unpadded_vocab);
+  dflash::Walk(dflash::Linear{drafts}, [&](int row, int) {
+    return draw_row(size_t(row), verify_logits + size_t(row) * unpadded_vocab, unpadded_vocab);
+  }, [&](int tok, bool matched) {
     res.verified_tokens.push_back(tok);
-    const bool hit_stop = is_stop(tok);
-    const bool hit_limit = int(res.verified_tokens.size()) >= remaining_tokens;
-    const bool matched_draft = (row < drafts.size() && tok == drafts[row]);
-    if (matched_draft) ++res.accepted_drafts;
-    if (hit_stop || hit_limit) {
-      res.stopped = hit_stop;
-      res.done = true;
-      break;
+    res.stopped = is_stop(tok);
+    res.done = res.stopped || int(res.verified_tokens.size()) >= remaining_tokens;
+    if (matched) ++res.accepted_drafts;
+    if (matched && !res.done) {
+      add_provisional(tok);
+      provisional_added.push_back(tok);
     }
-    if (!matched_draft) break;
-    add_provisional(tok);
-    provisional_added.push_back(tok);
-  }
+    return res.done;
+  });
   res.committed_rows = int(res.verified_tokens.size());
   return res;
 }

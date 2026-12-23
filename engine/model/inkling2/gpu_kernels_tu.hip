@@ -14,8 +14,22 @@
 #include "gpu_mtp_kernels.h"
 #include "gpu_dflash_runtime.h"
 #include "gpu_slot_batch.h"
+#include "gpu_tree.h"
 
 namespace crucible::inkling2 {
+
+void RunInkling2TreeTu(const Inkling2DeviceWeights& dw, const dflash::Tree& tree,
+                       const dflash::TreePaths& paths, Inkling2DeviceState& st,
+                       Inkling2DeviceWorkspace& ws, Inkling2VerifyStaging& stage,
+                       DFlashTapBuffer taps, hipStream_t stream) {
+  EnqueueTreeGpu(dw, tree, paths, st, ws, stage, taps, stream);
+}
+
+void CommitInkling2TreeTu(Inkling2DeviceState& st, Inkling2VerifyStaging& stage, DFlashTapBuffer taps,
+                          const dflash::TreePaths& paths, int last, hipStream_t stream) {
+  CompactTreeGpu(st, stage, taps, paths, last, stream);
+  CommitVerifyPrefix(st, stage, paths.depth[last] + 1, stream);
+}
 
 // CopyLogits exposes the entire target row even after a sparse draw. Reuse the normalized input saved by Score.
 void RestoreInkling2LogitsTu(const Inkling2DeviceWeights& dw, Inkling2DeviceWorkspace& ws, int row, hipStream_t stream) {
