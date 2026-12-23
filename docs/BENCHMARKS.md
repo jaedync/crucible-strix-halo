@@ -1101,12 +1101,14 @@ Its bulk option also checks live decode and speculative continuation after prefi
 
 ## Benchmark freshness policy
 
-Benchmark refreshes do not block releases. A release ships as soon as its build, register-spill, version, and hardware smoke gates pass.
+Benchmark refreshes do not block releases. A release ships after its build, register-spill, version, and hardware smoke gates pass.
 
-To keep [README.md](../README.md) and [results.json](results.json) current without slowing down releases, run `python3 tools/readme/bench_freshness.py`. A model family is marked stale when any of these conditions holds:
+Run `python3 tools/readme/bench_freshness.py` to check [results.json](results.json) for stale families. The tool flags a model family as stale when any condition below holds:
 
-- At least one `perf:` or `perf(<scope>):` commit touched that family's engine directory or shared hot paths (`engine/exl3/`, `engine/runtime/`, `rust/crucible-server/src/sched/`) since the family's recorded commit.
+- One or more `perf` commits touched that family's engine files or shared hot paths since its recorded commit.
 - `VERSION` is at least `2` minor release trains ahead of the family's recorded release.
-- The family's recorded date is older than `14` days and at least one engine or scheduler commit landed since its recorded commit.
+- The family's recorded date is older than `14` days and an engine commit touched its paths.
 
-The tool exits `0` by default so CI and releases stay unblocked. Pass `--fail-on-stale` in periodic idle-host checks. When the test GPU is idle, refresh only the stale families on the released binary under preemptible `gpu-run --filler` leases, record per-family `measured_release`, `measured_commit`, and `measured_date` in [results.json](results.json), and regenerate the SVG charts and README sweep block.
+The tool exits `0` by default so CI and releases stay unblocked. Pass `--fail-on-stale` in periodic idle-host checks.
+
+During idle GPU time, refresh only stale families on the released binary with low-priority `tools/gpu-run` leases. Record optional per-family `measured_release`, `measured_commit`, and `measured_date` keys in [results.json](results.json) for `bench_freshness.py`. Update top-level `release` and `date` when all five families finish, then regenerate the SVG charts and [README.md](../README.md).
