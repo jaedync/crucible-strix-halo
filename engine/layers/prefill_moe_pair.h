@@ -10,6 +10,15 @@
 #include "prefill_moe_kset.h"
 
 namespace crucible {
+// Minimum waves per SIMD for a register budget written for gfx1151 (1,536 wave32 VGPRs per SIMD). gfx1150 has
+// 1,024, so the same request leaves a third fewer registers and the tile kernels spill. Two thirds of the waves
+// keep the budget: 8 -> 5 (192 VGPRs), 6 -> 4 (256), 10 -> 6 (160).
+#if defined(__gfx1150__)
+constexpr int PrefillMinWaves(int waves) { return waves * 2 / 3; }
+#else
+constexpr int PrefillMinWaves(int waves) { return waves; }
+#endif
+
 constexpr int kPairPad=256+4;                 // stage row: gate 128 | up 128 | pad
 constexpr int kPairTileWords=2*(2*16*136/2);  // the double-buffered tiles of two X items
 static_assert(kPairTileWords>=16*kPairPad);
@@ -121,7 +130,7 @@ template<int K,int RM,int MUT,int TOP=RM> __device__ __forceinline__ void Prefil
 // Eight waves per SIMD allow four groups of eight waves per WGP instead of three.
 constexpr int kPairMinWaves = kPairWaveMoves ? 8 : 6;
 template<int RM,int KMAX=5,int MUT=0> __global__ void __launch_bounds__(256)
-__attribute__((amdgpu_waves_per_eu(kPairMinWaves)))
+__attribute__((amdgpu_waves_per_eu(PrefillMinWaves(kPairMinWaves))))
 PrefillMoePairKernel(PrefillMoe a, int lead) {
   constexpr int per=kMoeGuGroups/kMoeNb;  // pairs per unit
   __shared__ __attribute__((aligned(16))) uint32_t lds[kPairTileWords];

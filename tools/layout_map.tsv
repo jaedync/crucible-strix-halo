@@ -58,6 +58,8 @@ engine/draft_overlap.h	engine/runtime/draft_overlap.h	runtime	Fragment in engine
 engine/draft_policy.h	engine/runtime/draft_policy.h	runtime	CPU proposal helpers.	
 engine/draft_value.h	engine/runtime/draft_value.h	runtime	Value-aware draft length.	
 engine/runtime/draft_accept.h	engine/runtime/draft_accept.h	runtime	Draft acceptance prior from the MTP margin (moved down from cli).	
+engine/runtime/dflash_tree.h	engine/runtime/dflash_tree.h	runtime	Shared DFlash2 and NemoChonk verification topology, ancestor paths and row compaction.	Tests: tests/dflash_tree_test.cpp.
+engine/runtime/dflash_accept.h	engine/runtime/dflash_accept.h	runtime	Shared linear and tree target verification and sparse rejection sampling.	Tests: tests/dflash_tree_test.cpp.
 engine/runtime/dflash_lookup_greedy.h	engine/runtime/dflash_lookup_greedy.h	runtime	Greedy DFlash2 and prompt lookup decode loop shared by gen_cli.h and CPU property tests.	New file (tdlk-review M1); tests/dflash_lookup_prop_test.cpp.
 engine/runtime/draft_stop.h	engine/runtime/draft_stop.h	runtime	No draft row after a stop ID or past the token limit.	
 engine/runtime/gen_options.h	engine/runtime/gen_options.h	runtime	Generation options and draft selection rules (moved down from cli).	
@@ -363,6 +365,7 @@ engine/model/inkling2/gpu_arena.h	engine/model/inkling2/gpu_arena.h	model/inklin
 engine/model/inkling2/gpu_state.h	engine/model/inkling2/gpu_state.h	model/inkling2	HIP device KV cache, short-conv rings, and activation workspace for inkling2_loop.	New file (feat/inkling2-phase2); tests/inkling2/test_inkling2_gpu_parity.hip.
 engine/model/inkling2/gpu_kernels.h	engine/model/inkling2/gpu_kernels.h	model/inkling2	Fused gfx1151 wave32 embed, AttnRes, ShortConv, QRelClip, and GQA attention kernels for inkling2_loop.	New file (feat/inkling2-phase2); tests/inkling2/test_inkling2_gpu_parity.hip.
 engine/model/inkling2/gpu_moe_kernels.h	engine/model/inkling2/gpu_moe_kernels.h	model/inkling2	Fused gfx1151 wave32 post-attn, MoE router/softcap, final-head, and EXL3 mul1 K=2..8 reuse kernels for inkling2_loop.	New file (feat/inkling2-phase2); tests/inkling2/test_inkling2_gpu_parity.hip.
+engine/model/inkling2/gpu_tree.h	engine/model/inkling2/gpu_tree.h	model/inkling2	Branch-aware target verification and state compaction.	Tests: tests/inkling2/test_inkling2_gpu_parity.hip.
 engine/model/inkling2/gpu_forward.h	engine/model/inkling2/gpu_forward.h	model/inkling2	GPU forward pass orchestrator for inkling2_loop prefill and incremental decode.	New file (feat/inkling2-phase2); tests/inkling2/test_inkling2_gpu_parity.hip.
 engine/model/inkling2/head_policy.h	engine/model/inkling2/head_policy.h	model/inkling2	Target projection modes and eligibility for Inkling 2 screening.	Tests: tests/inkling2/test_inkling2_graph_cache.cc.
 engine/model/inkling2/forward_graph_cache.h	engine/model/inkling2/forward_graph_cache.h	model/inkling2	Pure-host bounded LRU cache and address key for inkling2_loop forward HIP graphs.	Tests: tests/inkling2/test_inkling2_graph_cache.cc.

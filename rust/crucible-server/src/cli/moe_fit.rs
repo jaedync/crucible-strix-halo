@@ -10,6 +10,7 @@ pub(super) struct MoeFit {
     pub top_k: Option<i64>,
     pub prefill: Option<i64>,
     pub dflash: bool,
+    pub dflash_tree: bool,
     pub pack: MoePack,
 }
 
@@ -17,6 +18,14 @@ impl MoeFit {
     pub fn resolve(cli: Option<i64>, prefill: Option<i64>, dflash: bool) -> Self {
         let env = std::env::var("CRUCIBLE_MOE_TOP_K").ok();
         Self { top_k: routing_k(cli, env.as_deref()), prefill, dflash, ..Self::default() }
+    }
+
+    pub fn with_tree(self, enabled: bool) -> Self {
+        Self { dflash_tree: self.dflash && enabled, ..self }
+    }
+
+    fn solo_rows(self) -> u64 {
+        if self.dflash_tree { 32 } else { 17 }
     }
 
     /// Batch serve can receive a wider route than the launch default. The native reserve covers stock K.
@@ -32,12 +41,12 @@ impl MoeFit {
         const WEIGHTS: u64 = 989_966_848;
         const FEATURE_BYTES: u64 = 4 * 2304 * 4;
         // FP32 convolution rows and BF16 sliding K and V rows (Inkling2VerifyStaging).
-        const VERIFY: u64 = (48 * (1024 + 2304) * 4 + 40 * 1024 * 2) * 2 * 17;
+        const VERIFY_ROW: u64 = (48 * (1024 + 2304) * 4 + 40 * 1024 * 2) * 2;
         let batch = slots.clamp(1, 8) as u64;
         // The session also keeps a solo verification buffer. Each open slot owns its
         // draft ring and 256 pending tap rows, including slots outside the current batch.
-        let taps = self.inkling_rows(exact).max(17 * batch) * FEATURE_BYTES;
-        let shared = WEIGHTS + inkling_draft_workspace(batch) + (1 + batch) * VERIFY + taps;
+        let taps = self.inkling_rows(exact).max(self.solo_rows()).max(17 * batch) * FEATURE_BYTES;
+        let shared = WEIGHTS + inkling_draft_workspace(batch) + (self.solo_rows() + 17 * batch) * VERIFY_ROW + taps;
         (slots.max(0) as u64).saturating_mul((40 << 20) + 256 * FEATURE_BYTES).saturating_add(shared)
     }
 
@@ -49,7 +58,8 @@ impl MoeFit {
     // Inkling2GpuSession reserves one shared target pool. DFlash can verify eight slots in one pass.
     pub fn inkling_workspace(self, slots: i64, exact: bool) -> u64 {
         let k = self.top_k.unwrap_or(8);
-        let logit_rows = 17 * if self.dflash { slots.clamp(1, 8) as u64 } else { 1 };
+        let batch = if self.dflash { slots.clamp(1, 8) as u64 } else { 1 };
+        let logit_rows = self.solo_rows().max(17 * batch);
         inkling_pool(self.inkling_rows(exact).max(logit_rows), logit_rows, k as u64)
     }
 }
@@ -107,6 +117,20 @@ fn inkling_pool(r: u64, logits: u64, k: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tree_reserves_one_wider_solo_stage_and_full_target_rows() {
+        let linear = MoeFit { dflash: true, prefill: Some(0), ..MoeFit::default() };
+        let tree = linear.with_tree(true);
+        let stage_row = 2 * (48 * (1024 + 2304) * 4 + 40 * 1024 * 2);
+        let tap_row = 4 * 2304 * 4;
+        assert_eq!(tree.inkling_workspace(1, true), inkling_pool(32, 32, 8));
+        assert_eq!(tree.inkling_draft_bytes(1, true) - linear.inkling_draft_bytes(1, true),
+                   15 * (stage_row + tap_row));
+        let large = MoeFit { prefill: Some(256), ..linear };
+        assert_eq!(large.with_tree(true).inkling_draft_bytes(1, true) - large.inkling_draft_bytes(1, true),
+                   15 * stage_row);
+    }
 
     use proptest::prelude::*;
 
