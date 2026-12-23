@@ -2601,7 +2601,7 @@ static void TestPlan1DecodeTurboParity(std::mt19937& rng) {
   }
   // Plan 2 + Plan 3A + Plan 3B Prefill Turbo unit parity checks:
   //   1. Plan 2: Glm5NextMoeGroupedWmmaHalf8W128Kernel (8-wave RM=1..8, same-K & mixed K=25/35, live=1..8, cnt=145)
-  //      vs single-row EXL3 GEMV reference, K=6 PrefillK6Out128W4 == PrefillK6Out bit-exact (0.0f), and KdaFgaBProjWmmaF16.
+  //      vs single-row EXL3 GEMV reference, K=6 PrefillK6Pipeline == PrefillK6Out128W4 bit-exact (0.0f), and KdaFgaBProjWmmaF16.
   //   2. Plan 3A: Glm5NextMhcPostResUpdateFusedKernel == PostResUpdateKernel bit-exact (0.0f), clamped FP16 mHC
   //      stream pipeline parity, streams_f32_rows workspace sizing, and BF16/FP16 KDA prefill parity vs FP32 WY!
   //   3. Plan 3B: Glm5NextDsaScoreBlocksWmmaBf16BatchedKernel<8> vs BatchBf16 reference across qb=1,7,17,64!
@@ -2720,19 +2720,19 @@ static void TestPlan1DecodeTurboParity(std::mt19937& rng) {
     }
     CheckParity("P2 8-wave Half8W128 + IntKernel vs exact GEMV (live=1..8, cnt=145)", max_grouped_diff, 1.5e-2f);
 
-    // 1b. K=6 4-wave NB=2 RM=8 PrefillK6Out128W4 == PrefillK6Out bit-exact (M = 160 -> 128 + 32 tail)!
+    // 1b. K=6 PrefillK6Pipeline == 4-wave NB=2 RM=8 PrefillK6Out128W4 bit-exact (M = 160 -> 128 + 32 tail)!
     const int M_k6 = 160;
     const auto hx_k6 = RandVec(rng, size_t(M_k6 * H_m), -0.4f, 0.4f);
     DevBuf<float> dx_k6(hx_k6), dy_k6_ref(size_t(M_k6 * I_m)), dy_k6_128(size_t(M_k6 * I_m));
     DevBuf<__half> dxh_k6(size_t(M_k6 * H_m));
     hipLaunchKernelGGL(Glm5NextExl3InPackedKernel, dim3((M_k6 * (H_m / 128) + 7) / 8), dim3(256), 0, nullptr,
                        dx_k6.ptr, d_sh_h.ptr, dxh_k6.ptr, M_k6, H_m);
-    hipLaunchKernelGGL(Glm5NextExl3PrefillK6OutKernel<false>, dim3((M_k6 + 63) / 64, I_m / 128), dim3(128), 0, nullptr,
+    hipLaunchKernelGGL((Glm5NextExl3PrefillK6PipelineKernel<64, false>), dim3((M_k6 + 63) / 64, I_m / 128), dim3(256), 0, nullptr,
                        d_u6.ptr, dxh_k6.ptr, d_sh_i.ptr, nullptr, dy_k6_ref.ptr, H_m, I_m, I_m, M_k6);
     hipLaunchKernelGGL(Glm5NextExl3PrefillK6Out128W4Kernel<false>, dim3((M_k6 + 127) / 128, I_m / 128), dim3(128), 0, nullptr,
                        d_u6.ptr, dxh_k6.ptr, d_sh_i.ptr, nullptr, dy_k6_128.ptr, H_m, I_m, I_m, M_k6);
     HIP_CHECK(hipDeviceSynchronize());
-    CheckParity("P2 K=6 PrefillK6Out128W4 == PrefillK6Out bit-exact",
+    CheckParity("P2 K=6 PrefillK6Pipeline == PrefillK6Out128W4 bit-exact",
                 MaxAbsDiff(dy_k6_ref.ToHost(), dy_k6_128.ToHost()), 0.0f);
 
     // 1c. Fused 1-pass KdaFgaBProjWmmaF16 == 3x Glm5NextLinearF16WmmaKernel bit-exact!
