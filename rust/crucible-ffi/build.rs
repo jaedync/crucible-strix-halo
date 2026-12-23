@@ -96,13 +96,24 @@ impl CompileCtx<'_> {
         };
         // Compile from repo root with repo-relative source and include paths plus -fno-working-directory (and no
         // absolute worktree path in CLI flags) so sccache and ccache share C/C++ cache keys across git worktrees.
+        // Preprocessed output and __FILE__ stay worktree-free; dev/test DWARF DW_AT_comp_dir keeps the originating
+        // build dir because GCC lacks a flag-free debug-dir remap, while release binaries never run build_fake()
+        // and keep -ffile-prefix-map.
         cmd.current_dir(self.root).arg("-fno-working-directory");
         cmd
     }
 }
 
 fn rel_to_root(root: &Path, path: &Path) -> PathBuf {
-    path.strip_prefix(root).unwrap_or(path).to_path_buf()
+    if let Ok(rel) = path.strip_prefix(root) {
+        return rel.to_path_buf();
+    }
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        if let Ok(rel) = canon.strip_prefix(root) {
+            return rel.to_path_buf();
+        }
+    }
+    path.to_path_buf()
 }
 
 fn build_jobs() -> usize {
@@ -421,7 +432,7 @@ fn build_fake(ffi: &Path, manifest: &Path) {
     let plugin_dsv41_o = out.join("plugin_v1_deepseekv41.o");
     let dsv41_o = out.join("deepseekv41_backend.o");
 
-    // Compile every C/C++ TU from repo root with relative paths and -ffile-prefix-map so ccache/sccache
+    // Compile every C/C++ TU from repo root with relative paths and -fno-working-directory so ccache/sccache
     // share identical preprocessed cache keys across concurrent git worktrees.
     struct Unit {
         is_c: bool,

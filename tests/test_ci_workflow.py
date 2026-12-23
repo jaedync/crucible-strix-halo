@@ -605,6 +605,13 @@ class CiWorkflowTests(unittest.TestCase):
         ):
             self.assertIn(heavy, timings, f"heavy C++ target missing from .ci/timings-cpp.json: {heavy}")
 
+        # M2: qwen4_unified_kv_test is the heaviest single compile+run pole, and LPT separates the heavy KV/batch TUs.
+        self.assertEqual(
+            max(timings, key=lambda k: float(timings[k])),
+            "build/tests/qwen4_unified_kv_test",
+            "qwen4_unified_kv_test must be the highest-weighted target so LPT isolates it and builds it first",
+        )
+
         r_plan = subprocess.run(
             ["node", str(CI_DIR / "ci.mjs"), "shards", "--timings", str(CI_DIR / "timings-cpp.json"),
              "--count", "8", "--json"],
@@ -617,6 +624,18 @@ class CiWorkflowTests(unittest.TestCase):
         weights = [float(s["seconds"]) for s in plan]
         self.assertGreaterEqual(min(counts), 15, f"degenerate cpp shard file count: {counts}")
         self.assertLessEqual(max(weights) / max(1.0, min(weights)), 1.15, f"unbalanced cpp shard weights: {weights}")
+        shard_of = {f: s["index"] for s in plan for f in s["files"]}
+        heavy_poles = [
+            "build/tests/qwen4_unified_kv_test",
+            "build/tests/batch_fork_test",
+            "build/tests/batch_append_test",
+            "build/tests/glm5next/test_glm5next_unified_kv",
+        ]
+        self.assertEqual(
+            len({shard_of[t] for t in heavy_poles}),
+            len(heavy_poles),
+            f"heavy compile poles collided onto the same shard: {[(t, shard_of[t]) for t in heavy_poles]}",
+        )
 
         import yaml
         doc = yaml.safe_load(WORKFLOW.read_text())
@@ -630,8 +649,26 @@ class CiWorkflowTests(unittest.TestCase):
                     f"job {job_name} caches/restores volatile timings-cpp.json, causing per-shard ccache churn",
                 )
 
-        # 2. cpp shards use -g1, compressed bounded ccache (<=250M per shard), no cross-shard `ccache-cpp-` fallback,
-        #    and sort build_targets heaviest-first.
+        # 2. H2 + L1: All 5 ccache jobs must use real ccache env vars (CCACHE_COMPRESS / CCACHE_COMPRESSLEVEL=6),
+        #    never silently ignored CCACHE_COMPRESSION / CCACHE_COMPRESSIONLEVEL.
+        expected_ccache_jobs = {
+            "cpp-constraint": ("Build and run constraint", "500M"),
+            "cpp": ("Build and run C++ shard", "250M"),
+            "rust-clippy": ("Run Rust clippy", "500M"),
+            "rust-test": ("Run Rust unit and integration tests", "500M"),
+            "rust-asan": ("Run Rust ASan/UBSan suite", "500M"),
+        }
+        for job_name, (step_substr, maxsize) in expected_ccache_jobs.items():
+            step = next(s for s in doc["jobs"][job_name]["steps"] if step_substr in str(s.get("name", "")))
+            env = step.get("env", {})
+            self.assertNotIn("CCACHE_COMPRESSION", env, f"{job_name} uses invalid env var CCACHE_COMPRESSION")
+            self.assertNotIn("CCACHE_COMPRESSIONLEVEL", env, f"{job_name} uses invalid env var CCACHE_COMPRESSIONLEVEL")
+            self.assertIn(str(env.get("CCACHE_COMPRESS")), ("1", "true"), f"{job_name} missing CCACHE_COMPRESS")
+            self.assertEqual(str(env.get("CCACHE_COMPRESSLEVEL")), "6", f"{job_name} missing CCACHE_COMPRESSLEVEL=6")
+            self.assertEqual(str(env.get("CCACHE_MAXSIZE")), maxsize, f"{job_name} unexpected CCACHE_MAXSIZE")
+
+        # 3. cpp shards use -g1, no cross-shard `ccache-cpp-` fallback, sort build_targets heaviest-first,
+        #    and propagate errors without `< <(...)` process substitution.
         cpp_job = doc["jobs"]["cpp"]
         cpp_restore = next(s for s in cpp_job["steps"] if s.get("name") == "Restore ccache")
         rkeys = str(cpp_restore.get("with", {}).get("restore-keys", "")).splitlines()
@@ -640,18 +677,76 @@ class CiWorkflowTests(unittest.TestCase):
             f"cpp shard restore-keys must not fall back to another shard's ccache: {rkeys}",
         )
         cpp_run = next(s for s in cpp_job["steps"] if "Build and run C++ shard" in str(s.get("name", "")))
-        self.assertEqual(str(cpp_run["env"].get("CCACHE_COMPRESSION")), "true")
-        self.assertEqual(str(cpp_run["env"].get("CCACHE_MAXSIZE")), "250M")
         self.assertIn('CXXFLAGS="-O2 -g1"', cpp_run["run"])
         self.assertIn("timings-cpp.json", cpp_run["run"])
         self.assertIn("build_targets", cpp_run["run"])
+        self.assertNotIn("< <(", cpp_run["run"], "cpp must not use `< <(...)` process substitution (swallows exit codes)")
+        self.assertIn('test "${#build_targets[@]}" -gt 0', cpp_run["run"])
+        self.assertIn('test "${#all_run[@]}" -gt 0', cpp_run["run"])
 
-        # 3. cpp-constraint also uses -g1, compressed bounded ccache (<=500M), and orders test_session first to build.
+        # 4. cpp-constraint uses -g1, orders test_session first to build and run, and avoids `< <(...)`.
         cc_job = doc["jobs"]["cpp-constraint"]
         cc_run = next(s for s in cc_job["steps"] if "Build and run constraint" in str(s.get("name", "")))
-        self.assertEqual(str(cc_run["env"].get("CCACHE_COMPRESSION")), "true")
-        self.assertEqual(str(cc_run["env"].get("CCACHE_MAXSIZE")), "500M")
         self.assertIn('CXXFLAGS="-O2 -g1"', cc_run["run"])
+        self.assertIn("ordered_build", cc_run["run"])
+        self.assertIn("build/tests/nemochonk/test_session", cc_run["run"])
+        self.assertNotIn("< <(", cc_run["run"], "cpp-constraint must not use `< <(...)` process substitution")
+        self.assertIn('test "${#ordered_build[@]}" -gt 0', cc_run["run"])
+        self.assertIn('test "${#ordered_run[@]}" -gt 0', cc_run["run"])
+
+        # 5. H1 behavioral regression: run the exact cpp shard shell script against shims for
+        #    (a) failing python helper (must fail closed, never exit 0) and
+        #    (b) build-only shard with empty runnable list (must skip run_cpp_shard.sh cleanly, never pass "").
+        with tempfile.TemporaryDirectory() as td:
+            t = Path(td)
+            shim = t / "bin"
+            shim.mkdir()
+            log = t / "calls.log"
+            for tool in ("ccache", "make"):
+                p = shim / tool
+                if tool == "make":
+                    p.write_text(
+                        "#!/usr/bin/env bash\n"
+                        'if [ "${1:-}" = "-s" ] && [ "${2:-}" = "print-cpp-non-constraint-run" ]; then\n'
+                        '  echo "build/tests/other_test"\n'
+                        "  exit 0\n"
+                        "fi\n"
+                        f'echo "make $*" >> "{log}"\n'
+                    )
+                else:
+                    p.write_text("#!/usr/bin/env bash\nexit 0\n")
+                p.chmod(0o755)
+            work = t / "work"
+            (work / ".ci").mkdir(parents=True)
+            (work / ".ci/run_cpp_shard.sh").write_text(f'#!/usr/bin/env bash\necho "run_cpp_shard $*" >> "{log}"\nexit 99\n')
+            (work / ".ci/run_cpp_shard.sh").chmod(0o755)
+
+            base_env = {
+                **os.environ,
+                "PATH": f"{shim}:{os.environ['PATH']}",
+                "CCACHE_DIR": str(t / "ccache"),
+                "SANITIZERS": "",
+                "SHARD_FILES": json.dumps(["build/tests/build_only_helper"]),
+                "SHARD_ID": "1",
+            }
+            # (a) Missing .ci/timings-cpp.json causes python3 to fail -> script MUST exit non-zero (fail closed).
+            r_fail = subprocess.run(
+                ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", cpp_run["run"]],
+                cwd=work, env=base_env, capture_output=True, text=True, check=False,
+            )
+            self.assertNotEqual(r_fail.returncode, 0, "cpp shard failed open when python3 helper errored!")
+
+            # (b) Valid .ci/timings-cpp.json with build-only SHARD_FILES -> runnable is [] -> skips run_cpp_shard.sh cleanly.
+            (work / ".ci/timings-cpp.json").write_text('{"version":1,"files":{"build/tests/build_only_helper":1.0}}\n')
+            log.unlink(missing_ok=True)
+            r_empty = subprocess.run(
+                ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", cpp_run["run"]],
+                cwd=work, env=base_env, capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(r_empty.returncode, 0, f"build-only shard failed on empty runnable list: {r_empty.stdout}{r_empty.stderr}")
+            calls = log.read_text() if log.exists() else ""
+            self.assertIn("build/tests/build_only_helper", calls)
+            self.assertNotIn("run_cpp_shard", calls, f"run_cpp_shard.sh was invoked for empty runnable list: {calls}")
 
 
 if __name__ == "__main__":

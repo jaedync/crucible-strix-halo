@@ -108,25 +108,35 @@ jobs:
           CCACHE_NOHASHDIR: 'true'
           CCACHE_BASEDIR: ${{ github.workspace }}
           CCACHE_SLOPPINESS: pch_defines,time_macros
-          CCACHE_COMPRESSION: 'true'
-          CCACHE_COMPRESSIONLEVEL: '6'
+          CCACHE_COMPRESS: 'true'
+          CCACHE_COMPRESSLEVEL: '6'
           CCACHE_MAXSIZE: 500M
         run: |
           mkdir -p "$CCACHE_DIR"
           ccache -z
-          mapfile -t targets < <(make -s print-constraint-build)
-          mapfile -t run_targets < <(make -s print-constraint-run)
+          targets_raw=$(make -s print-constraint-build)
+          run_targets_raw=$(make -s print-constraint-run)
+          if [ -n "$targets_raw" ]; then mapfile -t targets <<< "$targets_raw"; else targets=(); fi
+          if [ -n "$run_targets_raw" ]; then mapfile -t run_targets <<< "$run_targets_raw"; else run_targets=(); fi
           # Compile and launch the heaviest binaries first so they overlap with the rest from t=0.
-          mapfile -t ordered_build < <(python3 -c '
+          ordered_build_raw=$(python3 -c '
           import sys
           prio = {"build/tests/nemochonk/test_session": 0, "build/tests/constraint_test": 1, "build/tests/constraint_hostile_test": 2}
-          print("\n".join(sorted(sys.argv[1:], key=lambda t: (prio.get(t, 10), t))))
+          items = sorted(sys.argv[1:], key=lambda t: (prio.get(t, 10), t))
+          if items:
+              print("\n".join(items))
           ' "${targets[@]}")
-          mapfile -t ordered_run < <(python3 -c '
+          ordered_run_raw=$(python3 -c '
           import sys
           prio = {"build/tests/nemochonk/test_session": 0, "build/tests/constraint_test": 1, "build/tests/constraint_hostile_test": 2}
-          print("\n".join(sorted(sys.argv[1:], key=lambda t: (prio.get(t, 10), t))))
+          items = sorted(sys.argv[1:], key=lambda t: (prio.get(t, 10), t))
+          if items:
+              print("\n".join(items))
           ' "${run_targets[@]}")
+          if [ -n "$ordered_build_raw" ]; then mapfile -t ordered_build <<< "$ordered_build_raw"; else ordered_build=(); fi
+          if [ -n "$ordered_run_raw" ]; then mapfile -t ordered_run <<< "$ordered_run_raw"; else ordered_run=(); fi
+          test "${#ordered_build[@]}" -gt 0
+          test "${#ordered_run[@]}" -gt 0
           make -j"$(nproc)" CXX="ccache g++-14" CXXFLAGS="-O2 -g1" PYTHON=python SANITIZERS="$SANITIZERS" "${ordered_build[@]}"
           bash .ci/run_cpp_shard.sh "$(nproc)" "${ordered_run[@]}"
           ccache -s
@@ -168,8 +178,8 @@ jobs:
           CCACHE_NOHASHDIR: 'true'
           CCACHE_BASEDIR: ${{ github.workspace }}
           CCACHE_SLOPPINESS: pch_defines,time_macros
-          CCACHE_COMPRESSION: 'true'
-          CCACHE_COMPRESSIONLEVEL: '6'
+          CCACHE_COMPRESS: 'true'
+          CCACHE_COMPRESSLEVEL: '6'
           CCACHE_MAXSIZE: 250M
           SHARD_FILES: ${{ toJSON(matrix.files) }}
           SHARD_ID: ${{ matrix.shard }}
@@ -177,23 +187,30 @@ jobs:
           mkdir -p "$CCACHE_DIR"
           ccache -z
           # Build heaviest TUs first so long cold compiles start at t=0 across all cores.
-          mapfile -t build_targets < <(python3 -c '
+          build_targets_raw=$(python3 -c '
           import json, os
           timings = json.load(open(".ci/timings-cpp.json")).get("files", {})
           files = json.loads(os.environ["SHARD_FILES"])
           files.sort(key=lambda t: (-float(timings.get(t, 0.0)), t))
-          print("\n".join(files))
+          if files:
+              print("\n".join(files))
           ')
+          if [ -n "$build_targets_raw" ]; then mapfile -t build_targets <<< "$build_targets_raw"; else build_targets=(); fi
+          test "${#build_targets[@]}" -gt 0
           make -j"$(nproc)" CXX="ccache g++-14" CXXFLAGS="-O2 -g1" PYTHON=python SANITIZERS="$SANITIZERS" "${build_targets[@]}"
-          mapfile -t all_run < <(make -s print-cpp-non-constraint-run)
-          mapfile -t shard_run < <(python3 -c '
+          all_run_raw=$(make -s print-cpp-non-constraint-run)
+          if [ -n "$all_run_raw" ]; then mapfile -t all_run <<< "$all_run_raw"; else all_run=(); fi
+          test "${#all_run[@]}" -gt 0
+          shard_run_raw=$(python3 -c '
           import json, os, sys
           shard = set(json.loads(os.environ["SHARD_FILES"]))
           timings = json.load(open(".ci/timings-cpp.json")).get("files", {})
           runnable = [t for t in sys.argv[1:] if t in shard]
           runnable.sort(key=lambda t: (-float(timings.get(t, 0.0)), t))
-          print("\n".join(runnable))
+          if runnable:
+              print("\n".join(runnable))
           ' "${all_run[@]}")
+          if [ -n "$shard_run_raw" ]; then mapfile -t shard_run <<< "$shard_run_raw"; else shard_run=(); fi
           if [ "${#shard_run[@]}" -gt 0 ]; then
             bash .ci/run_cpp_shard.sh "$(nproc)" "${shard_run[@]}"
           fi
@@ -296,8 +313,8 @@ jobs:
           CCACHE_NOHASHDIR: 'true'
           CCACHE_BASEDIR: ${{ github.workspace }}
           CCACHE_SLOPPINESS: pch_defines,time_macros
-          CCACHE_COMPRESSION: 'true'
-          CCACHE_COMPRESSIONLEVEL: '6'
+          CCACHE_COMPRESS: 'true'
+          CCACHE_COMPRESSLEVEL: '6'
           CCACHE_MAXSIZE: 500M
         run: |
           mkdir -p "$CCACHE_DIR" "$RUNNER_TEMP/ccache-bin"
@@ -365,8 +382,8 @@ jobs:
           CCACHE_NOHASHDIR: 'true'
           CCACHE_BASEDIR: ${{ github.workspace }}
           CCACHE_SLOPPINESS: pch_defines,time_macros
-          CCACHE_COMPRESSION: 'true'
-          CCACHE_COMPRESSIONLEVEL: '6'
+          CCACHE_COMPRESS: 'true'
+          CCACHE_COMPRESSLEVEL: '6'
           CCACHE_MAXSIZE: 500M
         run: |
           mkdir -p "$CCACHE_DIR" "$RUNNER_TEMP/ccache-bin"
@@ -439,8 +456,8 @@ jobs:
           CCACHE_NOHASHDIR: 'true'
           CCACHE_BASEDIR: ${{ github.workspace }}
           CCACHE_SLOPPINESS: pch_defines,time_macros
-          CCACHE_COMPRESSION: 'true'
-          CCACHE_COMPRESSIONLEVEL: '6'
+          CCACHE_COMPRESS: 'true'
+          CCACHE_COMPRESSLEVEL: '6'
           CCACHE_MAXSIZE: 500M
         run: |
           mkdir -p "$CCACHE_DIR" "$RUNNER_TEMP/ccache-bin"
@@ -517,7 +534,9 @@ jobs:
           SHARD_ID: ${{ matrix.shard }}
         run: |
           [ -f build/crucible ] && chmod +x build/crucible
-          mapfile -t files < <(python3 -c 'import json,os; print("\n".join(json.loads(os.environ["SHARD_FILES"])))')
+          files_raw=$(python3 -c 'import json,os; files=json.loads(os.environ["SHARD_FILES"]); print("\n".join(files)) if files else None')
+          if [ -n "$files_raw" ]; then mapfile -t files <<< "$files_raw"; else files=(); fi
+          test "${#files[@]}" -gt 0
           .venv-ci/bin/python -m pytest -q -p no:cacheprovider -n auto -o junit_family=xunit1 --junitxml="report-tests-${SHARD_ID}.xml" "${files[@]}"
       - if: github.ref == 'refs/heads/main'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -603,7 +622,8 @@ jobs:
           if [ "$RUN_AFFECTED_CXX" = true ]; then
             export CXX=g++-14
           fi
-          mapfile -t files < <(python3 -c 'import json,os; print("\n".join(json.loads(os.environ["AFFECTED_FILES"])))')
+          files_raw=$(python3 -c 'import json,os; files=json.loads(os.environ["AFFECTED_FILES"]); print("\n".join(files)) if files else None')
+          if [ -n "$files_raw" ]; then mapfile -t files <<< "$files_raw"; else files=(); fi
           test "${#files[@]}" -gt 0
           .venv-ci/bin/python -m pytest -q -p no:cacheprovider -n auto "${files[@]}"
 
