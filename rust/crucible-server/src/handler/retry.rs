@@ -43,7 +43,9 @@ impl Handler<'_> {
             Err(_) => None,
         };
         let (rescued, generated) = (done.is_some(), self.out().ids.len());
-        let discarded = if rescued { generated.saturating_sub(kept.len()) } else { tokens.len() } as i64;
+        // kept can have an end token that the server added. It is not a token of the model.
+        let own = self.out().answer_from;
+        let discarded = if rescued { generated.saturating_sub(own) } else { tokens.len() } as i64;
         service.emit(&metrics::tool_call_retry_line(
             &self.wire.request_id(),
             request.stream,

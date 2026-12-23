@@ -77,9 +77,15 @@ fn supported(tools: &[Value], form: Option<&str>) -> Vec<Value> {
     let (mut nodes, mut budget) = (grammar_work_budget(), GrammarBudget::new());
     let mut fits = |tool: &Value| {
         let parameters = tool.get("function").and_then(|f| f.get("parameters")).unwrap_or(&empty);
-        strict_call(tool, form).is_ok()
-            && nodes.inspect(parameters).is_ok()
-            && budget.check(parameters, "tools").is_ok()
+        // A schema that fails is not in the grammar, so its part of the limits stays free.
+        let (mut trial_nodes, mut trial_budget) = (nodes.clone(), budget.clone());
+        let fits = strict_call(tool, form).is_ok()
+            && trial_nodes.inspect(parameters).is_ok()
+            && trial_budget.check(parameters, "tools").is_ok();
+        if fits {
+            (nodes, budget) = (trial_nodes, trial_budget);
+        }
+        fits
     };
     tools.iter().map(|tool| if is_strict(tool) && !fits(tool) { loosened(tool) } else { tool.clone() }).collect()
 }
@@ -207,6 +213,24 @@ mod tests {
                 assert!(!spec.contains("multipleOf") && !spec.contains("9999"), "{form:?} {spec}");
             }
         }
+    }
+
+    /// A schema over a limit is not in the grammar, so it takes nothing from the limits of the next tool.
+    #[test]
+    fn a_tool_over_a_limit_takes_no_room_from_the_next_tool() {
+        // The JSON form of the arguments takes a pattern.
+        let form = Some("nemochonk");
+        let field = |i: usize| format!(r#""f{i}":{{"type":"string","pattern":"^a$"}}"#);
+        let fields: Vec<String> = (0..65).map(field).collect();
+        let odd = format!(
+            r#"{{"type":"object","properties":{{{}}},"required":["f0"],"additionalProperties":false}}"#,
+            fields.join(",")
+        );
+        let good = r#"{"type":"object","properties":{"code":{"type":"string","pattern":"^[A-Z]{3}$"}},"required":["code"],"additionalProperties":false}"#;
+        let tools = supported(&[tool("odd", true, &odd), tool("good", true, good)], form);
+        assert_eq!(tools.iter().map(is_strict).collect::<Vec<_>>(), [false, true]);
+        let spec = text(&tools, &Value::str("auto"), true, form);
+        assert!(spec.contains("[A-Z]{3}") && !spec.contains("^a$"), "{spec}");
     }
 
     #[test]

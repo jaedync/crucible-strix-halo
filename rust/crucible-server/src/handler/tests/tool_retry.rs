@@ -61,16 +61,34 @@ const FAMILIES: [Family; 5] = [
         name: "deepseekv41",
         open: &[],
         close: "</think>",
+        // The marker is one control token. The reader takes only that token as a marker.
         bad: &[
             "\n\n",
-            "<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"read\">\n",
-            "DAMAGED\n",
-            "</｜DSML｜invoke>\n</｜DSML｜tool_calls>",
+            "<",
+            "｜DSML｜",
+            "tool_calls>\n<",
+            "｜DSML｜",
+            "invoke name=\"read\">\n",
+            "DAMAGED\n</",
+            "｜DSML｜",
+            "invoke>\n</",
+            "｜DSML｜",
+            "tool_calls>",
         ],
         good: &[
-            "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"read\">\n",
-            "<｜DSML｜ parameter name=\"path\" string=\"true\">a.py</｜DSML｜ parameter>\n",
-            "</｜DSML｜ invoke>\n</｜DSML｜ calls>",
+            "<",
+            "｜DSML｜",
+            " calls>\n<",
+            "｜DSML｜",
+            " invoke name=\"read\">\n<",
+            "｜DSML｜",
+            " parameter name=\"path\" string=\"true\">a.py</",
+            "｜DSML｜",
+            " parameter>\n</",
+            "｜DSML｜",
+            " invoke>\n</",
+            "｜DSML｜",
+            " calls>",
         ],
     },
 ];
@@ -316,6 +334,93 @@ fn a_valid_call_that_ends_with_the_failure_of_the_next_call_still_goes_out() {
         let run = send(family, CHAT, &request, options(true), true, &[turn(&pieces, "stop")]);
         assert_eq!((run.seen.len(), run.reply.calls.len()), (1, 1), "{note}: {:?}", run.reply);
         check_same(family, CHAT, &request, true, &[turn(&pieces, "stop")], &note);
+    }
+}
+
+/// Prose can start with the same character as a call. It stands, also when a filter or the reader held it.
+#[test]
+fn prose_that_looks_like_a_tag_before_a_malformed_call_stands() {
+    let stop = |path: &str, stream: bool| {
+        let mut request = body(path, stream, false);
+        if let Value::Dict(d) = &mut request {
+            d.insert("stop".into(), json(r#"["[END]"]"#));
+        }
+        request
+    };
+    let call = |path: &str, tail: &str| {
+        format!(
+            "<tool_calls:opensource><tool_call:opensource>read<arg_key:opensource>path</arg_key:opensource>\
+             <arg_value:opensource>{path}</arg_value:opensource>{tail}</tool_calls:opensource>"
+        )
+    };
+    // The drifted end tag in the middle of a line makes the first block an example.
+    let example = call(&"word ".repeat(60), "</tool_call:opensource >");
+    let failed = call("a.py", "DAMAGED</tool_call:opensource>");
+    let (failed, end) = failed.split_at(failed.len() - "</tool_calls:opensource>".len());
+    let open = example.trim_end_matches("</tool_calls:opensource>");
+    let hy4 = ["</think:opensource>", open, "</tool_calls:opensource>", " is an example.\n", failed, end];
+    for stream in [false, true] {
+        let mut bad = vec!["[EN"];
+        bad.extend(FAMILIES[0].bad);
+        for pieces in [bad.clone(), [&["[THINK]", "Plan it.", "[/THINK]"], &bad[..]].concat()] {
+            check_same("nemochonk", CHAT, &stop(CHAT, stream), true, &[turn(&pieces, "stop")], "held stop prefix");
+        }
+        for path in PATHS {
+            let run = send("hy4", path, &body(path, stream, false), options(true), true, &[turn(&hy4, "stop")]);
+            assert!(run.reply.fallback && run.reply.text.contains("is an example."), "{:?}", run.reply);
+            check_same("hy4", path, &body(path, stream, false), true, &[turn(&hy4, "stop")], "example");
+        }
+    }
+}
+
+/// The stop string cuts the text of the failed group, so its length no longer tells where the prose ends.
+#[test]
+fn a_stop_string_inside_a_failed_group_keeps_the_text_before_it() {
+    let pieces = ["éééé", "[TOOL_CALLS]", "read", "[ARGS]", "{DAMAGED", ""];
+    for stream in [false, true] {
+        let mut request = body(CHAT, stream, false);
+        if let Value::Dict(d) = &mut request {
+            d.insert("stop".into(), json(r#"["D"]"#));
+        }
+        check_same("nemochonk", CHAT, &request, true, &[turn(&pieces, "stop")], "stop in the group");
+    }
+}
+
+/// A model that stops inside the start tag wrote no prose.
+#[test]
+fn a_cut_start_tag_is_a_failed_call() {
+    for (tail, jobs) in [("<tool", 2), ("See <tool", 1)] {
+        for stream in [false, true] {
+            let turns = [turn(&["Plan.", "</think>", tail], "stop"), turn(FAMILIES[1].good, "stop")];
+            let run = send("qwen4", CHAT, &body(CHAT, stream, false), options(true), true, &turns);
+            assert_eq!((run.seen.len(), run.reply.calls.len()), (jobs, jobs - 1), "{tail}: {:?}", run.reply);
+        }
+    }
+}
+
+/// With a grammar for the first request, the header of a call goes out before the call can fail.
+#[test]
+fn a_call_whose_header_went_out_stands() {
+    let mut request = body(CHAT, true, false);
+    if let Value::Dict(d) = &mut request {
+        d.insert("tool_choice".into(), Value::str("required"));
+    }
+    let bad = thought(&FAMILIES[1], FAMILIES[1].bad);
+    check_same("qwen4", CHAT, &request, true, &[bad], "the header went out");
+}
+
+/// The end token that the server adds to a thought is not a token of the model.
+#[test]
+fn the_discarded_tokens_of_a_call_in_a_nano_thought_are_all_counted() {
+    let failed = ["[TOOL_CALLS]", "read", "[ARGS]", r#"{"path": DAMAGED"#, ""];
+    for (failed, discarded) in [(&failed[..], 5), (&failed[..1], 1)] {
+        for stream in [false, true] {
+            let turns = [turn(&[&["[THINK]", "Plan it."], failed].concat(), "stop"), turn(FAMILIES[0].good, "stop")];
+            let run = send("nemochonk", CHAT, &body(CHAT, stream, false), options(true), true, &turns);
+            assert_eq!(run.reply.calls, [ARGUMENTS]);
+            let count = retry_field(&run, CHAT, "tool_call_discarded_tokens");
+            assert!(matches!(count, Some(Value::Int(n)) if n == discarded), "{count:?} {discarded}");
+        }
     }
 }
 

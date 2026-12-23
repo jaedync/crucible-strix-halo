@@ -118,7 +118,7 @@ pub struct CompletionResponse {
     /// Answer text or a call delta left the parser. In a stream, the client has it.
     answered: bool,
     /// The IDs before the answer: the closed thought and the blank text after it.
-    answer_from: usize,
+    pub(crate) answer_from: usize,
     /// The client already has the deltas of these tokens.
     muted: bool,
     /// The tokens that a tool-call retry dropped, if one ran.
@@ -134,6 +134,8 @@ pub(crate) struct Conclusion {
     reasoning_tail: String,
     full_text: String,
     native_cut: bool,
+    /// The bytes of full_text that a failed native call group takes at its end.
+    native_failed: Option<usize>,
 }
 
 /// What a native JSON parser found at the end of the output.
@@ -559,8 +561,8 @@ impl CompletionResponse {
         let base = tools.content_len();
         let shown = tools.feed(&delta).map_err(tool_fail)?;
         let deltas = tools.take_deltas();
-        // One token can complete a valid call and fail the next one. The valid call then goes out.
-        if self.retry && !self.answered && tools.invalid.is_some() && deltas.is_empty() {
+        // One token can complete a valid call or an example and fail the call after it. The first part then goes out.
+        if self.retry && !self.answered && tools.invalid.is_some() && deltas.is_empty() && tools.failed_first() {
             return Ok(());
         }
         self.content_and_calls(wire, &shown, base, deltas, token)
@@ -736,6 +738,7 @@ impl CompletionResponse {
         let mut tail = self.stop_filter.feed(&answer);
         let eos_seen = native.as_ref().is_some_and(|n| n.eos_seen);
         let native_cut = upstream == "length" && native.is_some() && !eos_seen;
+        let native_held = native.as_ref().map_or(0, |n| n.held.len());
         let native = match native {
             Some(native) => {
                 let (mut calls, mut deltas, runs) = self.check_native(native, upstream)?;
@@ -803,11 +806,12 @@ impl CompletionResponse {
                 d.insert("reasoning_content".into(), Value::str(reasoning));
             }
         }
-        Ok(Conclusion { message, deltas, reason, reasoning_tail, full_text, native_cut })
+        let native_failed = self.native_invalid.map(|_| native_held);
+        Ok(Conclusion { message, deltas, reason, reasoning_tail, full_text, native_cut, native_failed })
     }
 
     pub(crate) fn deliver(&mut self, wire: &mut Wire, service: &Service, event: &Dict, end: Conclusion) -> Res<()> {
-        let Conclusion { message, deltas, reason, reasoning_tail, full_text, native_cut } = end;
+        let Conclusion { message, deltas, reason, reasoning_tail, full_text, native_cut, .. } = end;
         self.message = Some(message.clone());
         if self.request.kind == "chat" && service.tokenizer.has("remember_output") {
             service.tokenizer.remember_output(&self.ids, &message)?;
@@ -815,7 +819,8 @@ impl CompletionResponse {
         let n = self.ids.len() as i64;
         let mut usage = dict! {"prompt_tokens" => self.prompt_count, "completion_tokens" => n, "total_tokens" => self.prompt_count + n};
         let mut details: Option<Dict> = None;
-        if self.think.enabled {
+        // The server can close a native thought before it has text.
+        if self.think.enabled || self.closed.is_some() {
             let mut d = dict! {"reasoning_tokens" => self.reasoning_tokens};
             if let Some(c) = &self.closed {
                 d.insert("reasoning_closed_at".into(), Value::Int(c.tokens));

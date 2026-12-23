@@ -44,9 +44,18 @@ impl CompletionResponse {
 
     /// The reply can get a retry, the failed call is all of its answer, and nothing of the answer went out.
     pub(crate) fn only_a_failed_call(&self, end: &Conclusion) -> bool {
-        // Text that a filter still held is in the content before the call. A call starts with its tag or marker.
-        let tag_first = end.full_text.trim_start().chars().next().is_none_or(|c| matches!(c, '<' | '['));
-        self.retry && self.fell_back() && !self.answered && !self.stopped() && end.calls() == 0 && tag_first
+        if !self.retry || !self.fell_back() || self.answered || self.stopped() || end.calls() != 0 {
+            return false;
+        }
+        // A filter or the reader can hold prose until the end. That prose did not go out, but it is part of the answer.
+        match end.native_failed {
+            // Without a stop string, the text ends with the complete group.
+            Some(held) => {
+                let before = end.full_text.len().checked_sub(held).and_then(|at| end.full_text.get(..at));
+                before.is_some_and(|text| text.trim().is_empty())
+            }
+            None => self.tools.as_ref().is_some_and(ToolOutput::failed_first),
+        }
     }
 
     /// The IDs that a retry keeps: the thought with its end. None when the thought has no clean end.

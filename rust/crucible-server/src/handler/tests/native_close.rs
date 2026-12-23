@@ -134,3 +134,57 @@ fn a_call_in_the_thought_that_ends_at_the_cap_ends_the_reply() {
         assert!(all.contains(r#""finish_reason": "tool_calls""#), "{all}");
     }
 }
+
+/// The end of turn ends the reply also when the guard does not keep it. A close would put the stop token in the next
+/// prompt.
+#[test]
+fn a_stop_token_at_the_cap_never_starts_a_second_answer() {
+    let call = "<tool_call>\n<function=ping>\n</function>\n</tool_call>";
+    let cases = [
+        (true, ["Plan. ", "Done. ", EOS], "guard has no room before the cap"),
+        (true, ["Plan. ", call, EOS], "call in the thought"),
+        (false, ["Plan. ", "Done. ", EOS], "guard off"),
+        (false, ["Plan. ", call, EOS], "guard off, call in the thought"),
+    ];
+    for (guard, pieces, note) in cases {
+        for stream in [false, true] {
+            let body = json(&format!(
+                r#"{{"messages":[{{"role":"user","content":"Go"}}],"max_tokens":100,"enable_thinking":true,"stream":{stream},
+                    "tools":[{{"type":"function","function":{{"name":"ping"}}}}]}}"#
+            ));
+            let seen = Submissions::default();
+            let opt = ServiceOptions { thinking_answer_room: Some(97), end_of_turn_guard: guard, ..Default::default() };
+            let jobs = [turn(&pieces, "stop"), turn(&["Second.", EOS], "stop")];
+            let close = ["Time is up.", "</think>"];
+            let trace = serve_with(CHAT, &body, opt, |_| Jobs::new("qwen4", &jobs, &close, false, seen.clone()));
+            assert_eq!(seen.lock().unwrap().len(), 1, "{note}");
+            let all = trace.writes.concat();
+            assert!(!all.contains("Second.") && !all.contains("Time is up."), "{note}: {all}");
+        }
+    }
+}
+
+#[test]
+fn a_close_keeps_its_end_token_in_each_room() {
+    for (close, room, kept) in [
+        (vec![7, 8, 9], 4, vec![7, 8, 9]),
+        (vec![7, 8, 9], 3, vec![9]),
+        (vec![7, 8, 9], 0, vec![9]),
+        (vec![9], 0, vec![9]),
+        (vec![], 0, vec![]),
+    ] {
+        assert_eq!(shortest_close(close, room), kept, "{room}");
+    }
+}
+
+/// The first token is the marker, so the thought has no text when the server closes it.
+#[test]
+fn a_nano_close_directly_after_the_marker_is_in_the_usage() {
+    let jobs = [turn(&["[THINK]", "a", "b"], "stop"), turn(&["Done.", ""], "stop")];
+    for stream in [false, true] {
+        let run = run_jobs(stream, 4, 3, "", &jobs);
+        assert_eq!((run.reasoning.as_str(), run.content.as_str()), ("", "Done."));
+        assert!(matches!(detail(&run, "reasoning_closed_at"), Some(Value::Int(1))), "{:?}", run.usage);
+        assert_eq!(detail(&run, "reasoning_closed_by").unwrap().as_str(), Some("answer_room"));
+    }
+}

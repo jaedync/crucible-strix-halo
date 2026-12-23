@@ -871,8 +871,9 @@ This works the same way on `/v1/chat/completions`, `/v1/responses` and `/v1/mess
     and Mistral 5 Nano have it. GLM and Inkling replies keep the fallback.
   - The model ended its turn. A call that `max_tokens` or a `stop` string cut keeps the fallback.
   - The malformed call is the first text of the answer. If answer text or a valid call came before it, that output stands.
+    White space before the call does not count as answer text.
     Mistral calls are one group: a malformed call fails the whole group, and the retry writes the group again.
-    With `stream`, a call whose first arguments already went out also stands.
+    With `stream`, a call whose header or arguments already went out also stands.
   - After the reasoning, 64 tokens or more of `max_tokens` are left.
   - The request has no `return_token_ids` and no `logprobs`, and `tool_choice` is not `none`.
 - The grammar keeps `parallel_tool_calls` and a named `tool_choice`. A tool with `strict: true` keeps its schema if the schema has a

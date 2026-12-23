@@ -942,7 +942,8 @@ impl<'s> Handler<'s> {
                     }
                 }
             };
-            let outcome = if self.service.tokenizer.is_stop(token)? {
+            let is_stop = self.service.tokenizer.is_stop(token)?;
+            let outcome = if is_stop {
                 self.keep_end_of_turn(request, prompt_ids, prompt_count, &job, token, first_id, options, cap.as_ref())?
             } else {
                 None
@@ -971,8 +972,8 @@ impl<'s> Handler<'s> {
             if self.out().stopped() {
                 return self.end_stopped(cap.as_ref(), prompt_ids);
             }
-            // An end of turn can make the calls of the open thought the answer. The thought then needs no close.
-            if let Some(c) = cap.as_ref().filter(|_| self.out().reasoning_calls.is_none()) {
+            // The model ended its turn. A close after its stop token would start a second answer.
+            if let Some(c) = cap.as_ref().filter(|_| !is_stop) {
                 if self.out().thinking() && self.out().ids.len() as i64 == c.tokens {
                     match self.close_thinking(request, prompt_ids, c, options)? {
                         None => {
@@ -1185,13 +1186,10 @@ impl<'s> Handler<'s> {
     ) -> Res<Option<Vec<i64>>> {
         let service = self.service;
         let first = self.wire.jobs.last().unwrap().clone();
-        let mut close = service.tokenizer.think_close_ids()?;
+        let close = service.tokenizer.think_close_ids()?;
         let n = self.out().ids.len() as i64;
         let keep = (request.max_tokens - n).max(0) as usize;
-        if service.tokenizer.flag("nemochonk") && close.len() >= keep {
-            // The sentence leaves no answer token. The end token alone still lands the thought.
-            close.drain(..close.len() - 1);
-        }
+        let close = if service.tokenizer.flag("nemochonk") { shortest_close(close, keep) } else { close };
         let written: Vec<i64> = close.iter().take(keep).copied().collect();
         for token in &written {
             let t = *token;
@@ -1231,6 +1229,14 @@ impl<'s> Handler<'s> {
         self.wire.jobs.push(next);
         Ok(Some(continuation))
     }
+}
+
+/// When the sentence leaves no answer token in room, the end token alone still lands the thought.
+fn shortest_close(mut close: Vec<i64>, room: usize) -> Vec<i64> {
+    if close.len() > 1 && close.len() >= room {
+        close.drain(..close.len() - 1);
+    }
+    close
 }
 
 fn sampling_defaults(service: &Service) -> Value {

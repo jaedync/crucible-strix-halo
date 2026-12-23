@@ -1,5 +1,6 @@
 //! An engine that answers each submitted job from a script, so a test can follow a reply over its continuations.
 use super::*;
+use crucible_chat::deepseekv41::DSML;
 use crucible_chat::nemochonk::{ARGS, END_THINK, SPECIALS, THINK, TOOL_CALLS};
 
 const NATIVE: [(u32, &str); 6] = [
@@ -87,6 +88,11 @@ impl Jobs {
         i64::from(control.unwrap_or_else(|| SPECIALS + self.table.iter().position(|p| p == piece).unwrap() as u32))
     }
 
+    /// The ID of a DeepSeek control that the script uses.
+    fn control(&self, piece: &str) -> Option<i64> {
+        (self.family == "deepseekv41" && self.table.iter().any(|p| p == piece)).then(|| self.id(piece))
+    }
+
     fn piece(&self, id: i64) -> String {
         let control = NATIVE.iter().find(|(c, _)| i64::from(*c) == id).map(|(_, s)| s.to_string());
         control.unwrap_or_else(|| self.table[id as usize - SPECIALS as usize].clone())
@@ -122,6 +128,12 @@ impl Tokenizer for Jobs {
     }
     fn flag(&self, name: &str) -> bool {
         name == self.family
+    }
+    fn think_end_id(&self) -> Value {
+        self.control("</think>").map_or(Value::Null, Value::Int)
+    }
+    fn deepseek_dsml_id(&self) -> Option<u32> {
+        self.control(DSML).map(|id| id as u32)
     }
     fn encode(&self, _: &Request) -> Res<Vec<i64>> {
         Ok(vec![self.id(PROMPT)])
