@@ -8,19 +8,32 @@ import json
 import math
 import os
 import random
+import statistics
 import sys
 import time
 import urllib.parse
 from concurrent import futures
+from fractions import Fraction
 from pathlib import Path
 
+import prime_agent
 import prime_data as data
+import prime_data_v2 as data_v2
 import prime_grade as grade
 
 DRAWS = 10_000
 SEED = 1729
 WIDTHS = [10, 12, 14, 16, 20, 24]
 MAX_RESPONSE = 64 << 20
+MAX_CONCURRENCY = 16
+OUTCOMES = ("passed", "capped", "no_answer", "wrong")
+# 1.96 + 0.84: a two-sided 5 percent test with 80 percent power.
+DETECTABLE = 2.80
+FLOOR_TASKS = 5
+
+
+def source(panel):
+    return {"v1": data, "v2": data_v2}[panel]
 
 
 def usage_counts(usage):
@@ -125,17 +138,7 @@ def receive(response, start):
     raise ValueError("Incomplete SSE stream")
 
 
-def request(endpoint, config, task, arm, timeout):
-    body = dict(
-        config["sampling"],
-        **config["arms"][arm],
-        model=config["model"],
-        stream=True,
-        stream_options={"include_usage": True},
-        messages=[{"role": "user", "content": task["prompt"]}],
-    )
-    if "tools" in task:
-        body["tools"] = task["tools"]
+def exchange(endpoint, body, timeout):
     headers = {"Content-Type": "application/json"}
     if key := os.environ.get("PRIME_API_KEY"):
         headers["Authorization"] = "Bearer " + key
@@ -149,10 +152,34 @@ def request(endpoint, config, task, arm, timeout):
             raw, first = receive(response, start)
     finally:
         client.close()
-    wall = time.monotonic() - start
-    return dict(
-        config=config, id=task["id"], arm=arm, raw=raw, ttft_s=first, wall_s=wall, **parse(raw, body["seed"])
+    return raw, first, time.monotonic() - start
+
+
+def request(endpoint, config, task, arm, timeout, seed=None):
+    base = dict(
+        config["sampling"],
+        **config["arms"][arm],
+        model=config["model"],
+        stream=True,
+        stream_options={"include_usage": True},
     )
+    if seed is not None:
+        base["seed"] = seed
+
+    def send(messages, tools):
+        body = dict(base, messages=messages)
+        if tools:
+            body["tools"] = tools
+        raw, first, wall = exchange(endpoint, body, timeout)
+        return raw, first, wall, parse(raw, body["seed"])
+
+    row = dict(config=config, id=task["id"], arm=arm)
+    if seed is not None:
+        row["seed"] = seed
+    if task["kind"] == "agent":
+        return dict(row, **prime_agent.episode(task, send))
+    raw, first, wall, reply = send([{"role": "user", "content": task["prompt"]}], task.get("tools"))
+    return dict(row, raw=raw, ttft_s=first, wall_s=wall, **reply)
 
 
 def profile(args, manifest):
@@ -194,6 +221,17 @@ def profile(args, manifest):
         and 0 <= args.seed < 2**64
     ):
         raise ValueError("Invalid sampling or timeout")
+    seeds = getattr(args, "seeds", None) or [args.seed]
+    if len(set(seeds)) != len(seeds) or not all(0 <= s < 2**64 for s in seeds):
+        raise ValueError("Use distinct seeds from 0 to 2**64 - 1")
+    # One seed keeps the v1 configuration, so that earlier receipts resume and confirm unchanged.
+    sampling["seed"] = seeds[0]
+    extra = {}
+    if len(seeds) > 1:
+        del sampling["seed"]
+        extra["seeds"] = seeds
+    if (panel := getattr(args, "panel", "v1")) != "v1":
+        extra["panel"] = panel
     sampling["enable_thinking"] = True
     native = args.native_k
     if native is None and any(s in args.model.lower() for s in ("nemochonk", "mistral-5-nano")):
@@ -206,6 +244,7 @@ def profile(args, manifest):
         "model": args.model,
         "sampling": sampling,
         "concurrency": args.concurrency,
+        **extra,
     }
     if args.split == "heldout":
         if not args.confirm or args.k or args.alpha_norm is not None:
@@ -215,7 +254,8 @@ def profile(args, manifest):
         if not decision.exists() or json.loads(decision.read_bytes()) != report["config"]:
             raise ValueError("Use an unmodified dev report from score with this cache")
         dev = report["config"]
-        if dev["split"] != "dev" or any(dev[k] != v for k, v in base.items()):
+        settings = {k: v for k, v in dev.items() if k not in ("split", "arms")}
+        if dev["split"] != "dev" or settings != base:
             raise ValueError("Confirmation must use the original dev settings")
         winner = choose(report["arms"], native)
         if not winner or winner != report["winner"] or set(report["arms"]) != set(dev["arms"]):
@@ -237,13 +277,29 @@ def profile(args, manifest):
     return dict(base, split="dev", arms=arms)
 
 
-def schedule(panel, arms):
+def schedule(panel, arms, start=0):
     # Rotate the first arm per task, including stock. Restarting skips only durable pairs.
     order = sorted(arms)
-    for i, task in enumerate(panel):
+    for i, task in enumerate(panel, start):
         n = i % len(order)
         for arm in order[n:] + order[:n]:
             yield task, arm
+
+
+def seeds_of(config):
+    """Return the seeds of a multi-seed run. A single-seed run has no seed in its keys."""
+    return config.get("seeds", [None])
+
+
+def trials(config, panel):
+    # Finish one seed before the next. Each seed starts the rotation at another arm.
+    for i, seed in enumerate(seeds_of(config)):
+        for task, arm in schedule(panel, config["arms"], i):
+            yield task, arm, seed
+
+
+def pair_key(task_id, arm, seed=None):
+    return (task_id, arm) if seed is None else (task_id, arm, seed)
 
 
 def read_rows(stream, repair=False):
@@ -264,10 +320,10 @@ def read_rows(stream, repair=False):
 
 
 def collect(stream, config, panel, repair=False):
-    expected = {(t["id"], a) for t, a in schedule(panel, config["arms"])}
+    expected = {pair_key(t["id"], a, s) for t, a, s in trials(config, panel)}
     rows = {}
     for record in read_rows(stream, repair):
-        key = (record["id"], record["arm"])
+        key = pair_key(record["id"], record["arm"], record.get("seed"))
         if record["config"] != config or key not in expected:
             raise ValueError("Mismatched run configuration or panel")
         if key in rows:
@@ -279,7 +335,7 @@ def collect(stream, config, panel, repair=False):
 
 
 def run(args):
-    manifest, panel = data.load(args.cache, args.split)
+    manifest, panel = source(args.panel).load(args.cache, args.split)
     config = profile(args, manifest)
     args.receipts.parent.mkdir(parents=True, exist_ok=True)
     with args.receipts.open("a+b") as stream:
@@ -287,19 +343,21 @@ def run(args):
         stream.seek(0)
         seen = collect(stream, config, panel, repair=True)
         if args.split == "heldout":
-            lock = args.cache / ("confirmation-" + data.digest(args.model) + ".json")
+            name = args.model if args.panel == "v1" else [args.model, args.panel]
+            lock = args.cache / ("confirmation-" + data.digest(name) + ".json")
             binding = {"config": config, "receipt_path_hash": data.digest(str(args.receipts.resolve()))}
             if not lock.exists():
                 with lock.open("xb") as f:
                     f.write(data.encode(binding))
             if json.loads(lock.read_bytes()) != binding:
                 raise ValueError("Confirmation already locked for this model")
-        jobs = ((task, arm) for task, arm in schedule(panel, config["arms"]) if (task["id"], arm) not in seen)
+        jobs = (t for t in trials(config, panel) if pair_key(t[0]["id"], *t[1:]) not in seen)
         with futures.ThreadPoolExecutor(max_workers=args.concurrency) as pool:
             pending = set()
             while True:
                 while len(pending) < args.concurrency and (job := next(jobs, None)):
-                    pending.add(pool.submit(request, args.endpoint, config, *job, args.timeout))
+                    task, arm, seed = job
+                    pending.add(pool.submit(request, args.endpoint, config, task, arm, args.timeout, seed))
                 if not pending:
                     break
                 done, pending = futures.wait(pending, return_when=futures.FIRST_COMPLETED)
@@ -315,8 +373,45 @@ def mcnemar(wins, losses):
     return min(1, 2 * sum(math.comb(n, i) for i in range(min(wins, losses) + 1)) / 2**n)
 
 
-def bootstrap(pairs):
-    """Resample whole tasks in pairs. Include tokens from failures in each denominator."""
+def wilcoxon(differences):
+    """Exact two-sided signed-rank test on one difference per task, with midranks for ties.
+
+    The seeds of one task are not independent. A test on task totals accounts for that.
+    """
+    values = [d for d in differences if d]
+    sizes = sorted(map(abs, values))
+    if not sizes:
+        return 1.0
+    # Twice the midrank is always an integer.
+    twice = {s: 2 * sizes.index(s) + sizes.count(s) + 1 for s in set(sizes)}
+    ranks = [twice[abs(d)] for d in values]
+    unit = math.gcd(*ranks)
+    ranks = [r // unit for r in ranks]
+    up = sum(r for r, d in zip(ranks, values, strict=True) if d > 0)
+    low = min(up, sum(ranks) - up)
+    # Count the sign patterns for each rank sum. Pack the counts in one integer, a few bytes for each.
+    width = len(ranks) // 8 + 1
+    keep = (1 << 8 * width * (low + 1)) - 1
+    counts = 1
+    for rank in ranks:
+        counts = (counts + (counts << 8 * width * rank)) & keep
+    packed = counts.to_bytes(width * (low + 1), "little")
+    tail = sum(int.from_bytes(packed[i : i + width], "little") for i in range(0, len(packed), width))
+    return float(min(Fraction(1), Fraction(2 * tail, 2 ** len(ranks))))
+
+
+def detectable(differences):
+    """Return the smallest pass-rate change that a repeat of this design detects with 80 percent power."""
+    if len(differences) < 2:
+        return None
+    return DETECTABLE * statistics.stdev(differences) / math.sqrt(len(differences))
+
+
+def bootstrap(pairs, repeats=1):
+    """Resample whole tasks in pairs. Include tokens from failures in each denominator.
+
+    Each pair holds the totals of one task over all its seeds, so a draw keeps the seeds together.
+    """
     rng = random.Random(SEED)
     draws = {k: [] for k in ("pass_delta", "solves_per_mtok_delta", "token_savings")}
     complete = all(x is not None and y is not None for _, x, _, y in pairs)
@@ -324,7 +419,7 @@ def bootstrap(pairs):
         pairs = [(a, 0, b, 0) for a, _, b, _ in pairs]
     for _ in range(DRAWS):
         a, ta, b, tb = map(sum, zip(*rng.choices(pairs, k=len(pairs))))
-        draws["pass_delta"].append((b - a) / len(pairs))
+        draws["pass_delta"].append((b - a) / (len(pairs) * repeats))
         if not complete:
             continue
         draws["solves_per_mtok_delta"].append(1e6 * b / tb - 1e6 * a / ta)
@@ -334,25 +429,68 @@ def bootstrap(pairs):
     }
 
 
-def summarize(panel, rows, arm):
-    pairs = []
-    elapsed = total = missing = 0
+def add(values):
+    values = list(values)
+    return None if any(v is None for v in values) else sum(values)
+
+
+def rates(rows, stock):
+    """Separate the runs that reached a limit from the runs that gave a wrong answer."""
+    if any("outcome" not in r for r in [*rows, *stock]):
+        return {}
+    n = len(rows)
+    counts = {k: sum(r["outcome"] == k for r in rows) for k in OUTCOMES}
+    capped = sum(r["outcome"] == "capped" for r in stock)
+    return {
+        "outcomes": counts,
+        "capped_rate": counts["capped"] / n,
+        "capped_delta": (counts["capped"] - capped) / n,
+        "no_answer_rate": counts["no_answer"] / n,
+        "wrong_rate": counts["wrong"] / n,
+        "pass_rate_uncapped": counts["passed"] / (n - counts["capped"]) if n > counts["capped"] else None,
+    }
+
+
+def suite(rows, arm):
+    """Summarize the (stock, candidate) rows of one task kind."""
+    result = {"n": len(rows), "passed": sum(b["passed"] for _, b in rows)}
+    if arm != "stock" and all("outcome" in b for _, b in rows):
+        result.update(
+            rescued=sum(b["passed"] and not a["passed"] for a, b in rows),
+            lost=sum(a["passed"] and not b["passed"] for a, b in rows),
+            capped=sum(b["outcome"] == "capped" for _, b in rows),
+            stock_capped=sum(a["outcome"] == "capped" for a, _ in rows),
+        )
+    return result
+
+
+def summarize(panel, rows, arm, seeds=(None,)):
+    groups = [
+        [(rows[pair_key(t["id"], "stock", s)], rows[pair_key(t["id"], arm, s)]) for s in seeds] for t in panel
+    ]
+    flat = [pair for group in groups for pair in group]
+    elapsed = sum(b["wall_s"] for _, b in flat)
+    total = sum(b["total_tokens"] or 0 for _, b in flat)
+    missing = sum(b["completion_tokens"] is None for _, b in flat)
+    # One entry for each task. The seeds of a task stay together in every resample.
+    pairs = [
+        tuple(
+            add(row[side][field] for row in group)
+            for side in (0, 1)
+            for field in ("passed", "completion_tokens")
+        )
+        for group in groups
+    ]
     suites = {}
-    for task in panel:
-        a = rows[task["id"], "stock"]
-        b = rows[task["id"], arm]
-        pairs.append((a["passed"], a["completion_tokens"], b["passed"], b["completion_tokens"]))
-        elapsed += b["wall_s"]
-        total += b["total_tokens"] or 0
-        missing += b["completion_tokens"] is None
-        counts = suites.setdefault(task["kind"], {"n": 0, "passed": 0})
-        counts["n"] += 1
-        counts["passed"] += b["passed"]
+    for task, group in zip(panel, groups, strict=True):
+        suites.setdefault(task["kind"], []).extend(group)
+    suites = {kind: suite(pairs_of_kind, arm) for kind, pairs_of_kind in suites.items()}
     paired = all(x is not None and y is not None for _, x, _, y in pairs)
     a, ta, b, tb = map(sum, zip(*[(a, x or 0, b, y or 0) for a, x, b, y in pairs]))
-    n = len(panel)
-    wins = sum(y and not x for x, _, y, _ in pairs)
-    losses = sum(x and not y for x, _, y, _ in pairs)
+    n = len(flat)
+    wins = sum(y["passed"] and not x["passed"] for x, y in flat)
+    losses = sum(x["passed"] and not y["passed"] for x, y in flat)
+    changes = [y - x for x, _, y, _ in pairs]
     return {
         "n": n,
         "passed": b,
@@ -370,8 +508,25 @@ def summarize(panel, rows, arm):
         "stock_failed": n - a,
         "rescued_fraction": wins / (n - a) if n > a else None,
         "mcnemar_p": mcnemar(wins, losses),
-        "ci95": bootstrap(pairs) if arm != "stock" else {},
+        "wilcoxon_p": wilcoxon(changes),
+        "detectable_delta": detectable([c / len(seeds) for c in changes]) if arm != "stock" else None,
+        "ci95": bootstrap(pairs, len(seeds)) if arm != "stock" else {},
         "suites": suites,
+        **rates([b for _, b in flat], [a for a, _ in flat]),
+    }
+
+
+def extremes(panel, rows, config):
+    """Name the task groups that no run passes or that every run passes. A floor can be a grader fault."""
+    passed = {}
+    for task, arm, seed in trials(config, panel):
+        passed.setdefault(task.get("group", task["kind"]), {}).setdefault(task["id"], []).append(
+            rows[pair_key(task["id"], arm, seed)]["passed"]
+        )
+    large = {k: sum(tasks.values(), []) for k, tasks in passed.items() if len(tasks) >= FLOOR_TASKS}
+    return {
+        "floor": sorted(k for k, v in large.items() if not any(v)),
+        "ceiling": sorted(k for k, v in large.items() if all(v)),
     }
 
 
@@ -422,6 +577,7 @@ def markdown(report):
     for arm, stats in report["arms"].items():
         counts = [stats["suites"][kind] for kind in kinds]
         lines.append(f"|{arm}|" + "|".join(f"{c['passed']}/{c['n']}" for c in counts) + "|")
+    lines.extend(outcome_table(report))
     if stage == "dev":
         lines.extend(["", f"Selected: {report['winner'] or 'none'}."])
     lines.extend(
@@ -429,10 +585,35 @@ def markdown(report):
             "",
             "Mtok counts generated tokens, including reasoning and failures. Hours sum request latencies.",
             "Intervals use 10,000 paired task resamples. Dev comparisons are exploratory.",
-            "",
         ]
     )
-    return "\n".join(lines)
+    if len(seeds := seeds_of(report["config"])) > 1:
+        lines.append(
+            f"Each task ran with {len(seeds)} seeds. Intervals and Wilcoxon p use task totals. "
+            "McNemar p treats all pairs as independent, so prefer Wilcoxon p."
+        )
+    return "\n".join([*lines, ""])
+
+
+def outcome_table(report):
+    if any("outcomes" not in v for v in report["arms"].values()):
+        return []
+    lines = [
+        "",
+        "|Arm|Wrong answer|Reached a limit|No final answer|Limit Δ|Wilcoxon p|Detectable Δ|",
+        "|---|---:|---:|---:|---:|---:|---:|",
+    ]
+    for arm, v in report["arms"].items():
+        change = "-|-|-" if arm == "stock" else f"{v['capped_delta']:+.1%}|{v['wilcoxon_p']:.5g}|"
+        if arm != "stock":
+            change += "-" if v["detectable_delta"] is None else f"{v['detectable_delta']:.1%}"
+        lines.append(
+            f"|{arm}|{v['wrong_rate']:.1%}|{v['capped_rate']:.1%}|{v['no_answer_rate']:.1%}|{change}|"
+        )
+    for name, text in (("floor", "No run passes"), ("ceiling", "Every run passes")):
+        if groups := report["extremes"][name]:
+            lines.extend(["", f"{text}: {', '.join(groups)}. Check the tasks before you use these groups."])
+    return lines
 
 
 def score(args):
@@ -446,20 +627,27 @@ def score(args):
         stream.seek(0)
         if config["split"] not in ("dev", "heldout"):
             raise ValueError("Invalid split")
-        manifest, panel = data.load(args.cache, config["split"])
+        manifest, panel = source(config.get("panel", "v1")).load(args.cache, config["split"])
         if manifest != config["manifest"]:
             raise ValueError("Manifest changed")
         rows = collect(stream, config, panel)
+    seeds = seeds_of(config)
+    order = list(trials(config, panel))
+    with futures.ThreadPoolExecutor(max_workers=args.jobs) as pool:
+        found = pool.map(lambda t: grade.outcome(t[0], rows[pair_key(t[0]["id"], *t[1:])]), order)
+        for (task, arm, seed), outcome in zip(order, found, strict=True):
+            rows[pair_key(task["id"], arm, seed)].update(outcome=outcome, passed=outcome == "passed")
     results = {}
-    for task, arm in schedule(panel, config["arms"]):
-        row = rows[task["id"], arm]
-        row["passed"] = grade.verify(task, row)
-        results.setdefault(task["id"], {})[arm] = row["passed"]
-    arms = {arm: summarize(panel, rows, arm) for arm in config["arms"]}
+    for task in panel:
+        for arm in config["arms"]:
+            passed = [rows[pair_key(task["id"], arm, s)]["passed"] for s in seeds]
+            results.setdefault(task["id"], {})[arm] = passed if len(seeds) > 1 else passed[0]
+    arms = {arm: summarize(panel, rows, arm, seeds) for arm in config["arms"]}
     report = {
         "config": config,
         "arms": arms,
         "results": results,
+        "extremes": extremes(panel, rows, config),
         "draws": DRAWS,
         "bootstrap_seed": SEED,
         "winner": choose(arms, config["native_k"]) if config["split"] == "dev" else None,
@@ -490,6 +678,11 @@ def main(argv=None):
     scorer = commands.add_parser("score")
     for sub in (prep, runner, scorer):
         sub.add_argument("--cache", type=Path, default=data.CACHE)
+    for sub in (prep, runner):
+        sub.add_argument("--panel", choices=("v1", "v2"), default="v1", help="v2 is the hard panel")
+    scorer.add_argument(
+        "--jobs", type=int, choices=range(1, MAX_CONCURRENCY + 1), default=1, help="Tasks to grade at once"
+    )
     for sub in (runner, scorer):
         sub.add_argument("--receipts", type=Path, required=True)
     scorer.add_argument("--out", type=Path, required=True, help="Markdown and JSON output prefix")
@@ -516,13 +709,15 @@ def main(argv=None):
     runner.add_argument("--temperature", type=float, default=1.0)
     runner.add_argument("--top-p", type=float, default=1.0)
     runner.add_argument("--top-k", type=int, default=0)
-    runner.add_argument("--seed", type=int, default=SEED)
+    sampler = runner.add_mutually_exclusive_group()
+    sampler.add_argument("--seed", type=int, default=SEED)
+    sampler.add_argument("--seeds", nargs="+", type=int, help="Run every task and arm with each seed")
     runner.add_argument("--max-tokens", type=int, default=16384)
-    runner.add_argument("--concurrency", type=int, choices=range(1, 9), default=1)
+    runner.add_argument("--concurrency", type=int, choices=range(1, MAX_CONCURRENCY + 1), default=1)
     runner.add_argument("--timeout", type=int, default=1800)
     args = parser.parse_args(argv)
     if args.command == "prepare":
-        print(json.dumps(data.prepare(args.cache)["splits"], indent=2))
+        print(json.dumps(source(args.panel).prepare(args.cache)["splits"], indent=2))
     elif args.command == "run":
         run(args)
     else:

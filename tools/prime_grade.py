@@ -94,9 +94,11 @@ import ctypes as c
 import os, random, resource, sys
 from resource import setrlimit
 
-setrlimit(resource.RLIMIT_CPU,(2,2))
-setrlimit(resource.RLIMIT_AS,(512<<20,512<<20))
-setrlimit(resource.RLIMIT_FSIZE,(65536,65536))
+source=sys.argv.pop()
+cpu,memory,output=map(int,sys.argv.pop().split(','))
+setrlimit(resource.RLIMIT_CPU,(cpu,cpu))
+setrlimit(resource.RLIMIT_AS,(memory,memory))
+setrlimit(resource.RLIMIT_FSIZE,(output,output))
 setrlimit(resource.RLIMIT_CORE,(0,0))
 setrlimit(resource.RLIMIT_NOFILE,(32,32))
 random.seed(0)
@@ -118,13 +120,16 @@ if lib.seccomp_load(ctx):
     raise RuntimeError('seccomp_load')
 os.write(2,b'READY\n')
 os.close(2)
-source=sys.argv.pop()
 sys.argv=['solution.py']
 exec(compile(source,'solution.py','exec'),{'__name__':'__main__','__file__':'solution.py'})
 """
 
 
-def case(source, stdin, expected, timeout=4):
+LIMITS = {"cpu": 2, "memory": 512 << 20, "output": 65536}
+
+
+def sandbox(source, stdin, timeout=4, limits=LIMITS):
+    """Run one program. Return whether it finished cleanly, and its standard output."""
     # Read-only runtime, empty root, no home, proc, devices or host environment.
     # The filter additionally forbids networking, subprocesses and further exec.
     runtime = Path(sys.base_prefix)
@@ -163,6 +168,7 @@ def case(source, stdin, expected, timeout=4):
             "-BPSs",
             "-c",
             LAUNCHER,
+            ",".join(str(limits[k]) for k in ("cpu", "memory", "output")),
             source,
         ]
     )
@@ -177,16 +183,61 @@ def case(source, stdin, expected, timeout=4):
                 check=False,
             )
         except subprocess.TimeoutExpired:
-            return False
+            return False, b""
         if not proc.stderr.startswith(b"READY\n"):
             raise RuntimeError("Sandbox setup failed. Check bubblewrap, user namespaces and libseccomp.")
         output.seek(0)
-        return proc.returncode == 0 and output.read().strip() == expected.strip().encode()
+        return proc.returncode == 0, output.read()
+
+
+def case(source, stdin, expected, timeout=4, limits=LIMITS, tokens=False):
+    done, output = sandbox(source, stdin, timeout, limits)
+    if tokens:
+        return done and output.split() == expected.encode().split()
+    return done and output.strip() == expected.strip().encode()
+
+
+def program(text):
+    """Return the single fenced Python program, or None."""
+    blocks = re.findall(r"^```([^\r\n]*)\r?\n(.*?)^```[ \t]*\r?$", text, re.MULTILINE | re.DOTALL)
+    if len(blocks) != 1 or not re.fullmatch(r"(?:python3?|py)?[ \t]*", blocks[0][0], re.IGNORECASE):
+        return None
+    code = blocks[0][1]
+    return None if "\0" in code or len(code.encode()) > 96 * 1024 else code
+
+
+def answered(task, receipt):
+    """Report whether the reply contains a final answer in the requested form."""
+    kind, text = task["kind"], receipt.get("content") or ""
+    if kind in ("math", "mcq"):
+        return answer(text, kind) is not None
+    if kind == "closed":
+        return bool(prime_math.boxes(text))
+    if kind == "code":
+        return program(text) is not None
+    if kind == "tool":
+        return bool(receipt.get("tool_calls"))
+    if kind == "agent":
+        return any(receipt["turns"])
+    return bool(text.strip())
+
+
+def outcome(task, receipt):
+    """Classify one receipt. A run that reached a limit is not the same fault as a wrong answer."""
+    if verify(task, receipt):
+        return "passed"
+    if receipt["finish_reason"] in ("length", "step_limit"):
+        return "capped"
+    if receipt["finish_reason"] == "invalid_tool_call" or answered(task, receipt):
+        return "wrong"
+    return "no_answer"
 
 
 def verify(task, receipt):
     kind, gold = task["kind"], task["gold"]
     calls = receipt.get("tool_calls")
+    if kind == "agent":
+        return prime_agent.verify(task, receipt)
     if kind == "tool":
         return receipt["finish_reason"] == "tool_calls" and parallel(calls, gold)
     if receipt["finish_reason"] != "stop" or calls:
@@ -194,12 +245,22 @@ def verify(task, receipt):
     text = receipt["content"] or ""
     if kind in ("math", "mcq"):
         return answer(text, kind) == gold
+    if kind == "closed":
+        return prime_math.correct(text, gold)
+    if kind == "instruction":
+        return prime_if.follows(text, gold)
     if kind != "code":
         raise ValueError(f"Unknown task kind: {kind}")
-    blocks = re.findall(r"^```([^\r\n]*)\r?\n(.*?)^```[ \t]*\r?$", text, re.MULTILINE | re.DOTALL)
-    if len(blocks) != 1 or not re.fullmatch(r"(?:python3?|py)?[ \t]*", blocks[0][0], re.IGNORECASE):
+    code = program(text)
+    if code is None:
         return False
-    code = blocks[0][1]
-    if "\0" in code or len(code.encode()) > 96 * 1024:
-        return False
-    return all(case(code, t["input"], t["output"]) for t in gold)
+    if "limits" not in task:
+        return all(case(code, t["input"], t["output"]) for t in gold)
+    wall = 2 * task["limits"]["cpu"]
+    return all(case(code, t["input"], t["output"], wall, task["limits"], tokens=True) for t in gold)
+
+
+# These modules use the sandbox and the JSON helper above.
+import prime_agent  # noqa: E402
+import prime_if  # noqa: E402
+import prime_math  # noqa: E402
