@@ -23,9 +23,10 @@ __global__ void __launch_bounds__(256) WideMx(float* streams,k::WideRead a,k::Wi
 }
 
 inline void WideDecode(float* streams,k::WideRead a,k::WideRead b,k::WideWrite w,k::WideFactors factors,
-                       float* mx,float* mid,int rows) {
+                       float* mx,float* mid,int rows,int mid_slots=0) {
   static_assert(kInner%256==0);
-  const int blocks=rows+(mid ? rows*kTop*kInner/256 : 0);
+  const int slots=mid_slots>0 ? mid_slots : rows*kTop;
+  const int blocks=rows+(mid ? slots*kInner/256 : 0);
   auto launch=[&]<bool Two,bool Extra>() {
     if (w.ablate.rank > 0) WideMx<Two,Extra,true><<<blocks,256>>>(streams,a,b,w,factors,mx,mid,rows);
     else WideMx<Two,Extra,false><<<blocks,256>>>(streams,a,b,w,factors,mx,mid,rows);
@@ -129,14 +130,87 @@ struct Routing {
   vector_ops::Router router;
   float* down;
 };
-template<bool Save,bool Batch,bool Tree=false,bool Mapped=false>
+// Register-packed route plan for fused decode passes (m <= kFusedRows).
+// Avoids by-value array members so AMDGPU never creates a private scratch alloca on dynamic row lookup.
+struct FusedRoutePlan {
+  using Router=vector_ops::Router;
+  static constexpr int kRanks=kMaxRouteK;
+  static_assert(kFusedRows==16 && kFusedRows*kMaxRouteK<=UINT16_MAX && kMaxRouteK<=UINT8_MAX);
+  uint64_t off0=0,off1=0,off2=0,off3=0;
+  uint64_t width_lo=0,width_hi=0;
+  uint64_t denom_lo=0,denom_hi=0;
+  int rows=0;
+  int total_slots=0;
+
+  __host__ __device__ int Slots() const { return total_slots; }
+  __host__ __device__ int Offset(int i) const {
+    const uint64_t w=(i<8) ? ((i<4) ? off0 : off1) : ((i<12) ? off2 : off3);
+    return int((w>>((i&3)*16))&0xFFFFu);
+  }
+  __host__ __device__ int Width(int i) const {
+    const uint64_t w=(i<8) ? width_lo : width_hi;
+    return int((w>>((i&7)*8))&0xFFu);
+  }
+  __host__ __device__ int Denom(int i) const {
+    const uint64_t w=(i<8) ? denom_lo : denom_hi;
+    return int((w>>((i&7)*8))&0xFFu);
+  }
+  __host__ __device__ int Select(int i) const {
+    const int k=Width(i),d=Denom(i);
+    return k>d ? k : d;
+  }
+  __host__ __device__ Router Row(Router batch,int i) const {
+    return {batch.ids+Offset(i),batch.weights+Offset(i),batch.logits+i*kExperts,batch.bias};
+  }
+  __host__ __device__ void Finish(Router op,const int* ranked,int* slot_row,int i) const {
+    const int base=Offset(i),k=Width(i);
+    for (int s=base;s<base+k;++s) slot_row[s]=i;
+    if (k==kTop) {
+      for (int j=0;j<kTop;++j) op.ids[j]=ranked[j];
+      op.Finish();
+    } else op.FinishRanks(ranked,k,Denom(i));
+  }
+};
+template<class RouteAt> inline FusedRoutePlan MakeFusedRoutePlan(int rows,RouteAt route_at) {
+  Require(rows>0 && rows<=kFusedRows,"invalid fused routed decode width");
+  FusedRoutePlan plan{};
+  int off=0;
+  for (int i=0;i<rows;++i) {
+    const auto route=route_at(i);
+    Require(route.top_k>=1 && route.top_k<=kMaxRouteK,"invalid NemoChonk route width");
+    const uint64_t o=uint64_t(off)<<((i&3)*16);
+    if (i<4) plan.off0|=o;
+    else if (i<8) plan.off1|=o;
+    else if (i<12) plan.off2|=o;
+    else plan.off3|=o;
+    const uint64_t w=uint64_t(route.top_k)<<((i&7)*8);
+    const uint64_t d=uint64_t(route.alpha_norm ? kTop : route.top_k)<<((i&7)*8);
+    if (i<8) { plan.width_lo|=w; plan.denom_lo|=d; }
+    else { plan.width_hi|=w; plan.denom_hi|=d; }
+    off+=route.top_k;
+  }
+  plan.rows=rows;
+  plan.total_slots=off;
+  return plan;
+}
+struct DynamicRouting {
+  FusedRoutePlan plan;
+  vector_ops::Router router;
+  int* slot_row;
+  float* down;
+};
+template<bool Save,bool Batch,bool Tree=false,bool Mapped=false,class RouteArg=Routing>
 __global__ void __launch_bounds__(512) ScanRoute(int rows,k::GdpWeights w,k::GdpRows io,
                                                  k::GdpState state,k::GdpState saved,
-                                                 const k::GdpWindow* windows,int layer,Routing route,TreeFork fork,
+                                                 const k::GdpWindow* windows,int layer,RouteArg route,TreeFork fork,
                                                  k::GdpBankMap map={}) {
   if (blockIdx.x<k::kGdpHeads)
     k::gdp_detail::scan_body<512,Save,Batch,Tree,Mapped>(rows,w,io,state,(Mapped || Save) ? saved : state,windows,layer,fork,map);
-  else if (!blockIdx.y) RouteRow(route.router,route.down,blockIdx.x-k::kGdpHeads);
+  else if (!blockIdx.y) {
+    if constexpr (std::is_same_v<RouteArg,DynamicRouting>)
+      k::routed::RouteRow(route.plan,route.router,route.slot_row,route.down,blockIdx.x-k::kGdpHeads);
+    else RouteRow(route.router,route.down,blockIdx.x-k::kGdpHeads);
+  }
 }
 
 // Reserve the leading Y rows for the expert kernel. Its physical X
@@ -219,6 +293,75 @@ inline void ProjectExperts(ExpertGrid e,Projection p,const float* x,int rows) {
     if constexpr (Down) SparseProjection<R,Bits><<<grid,k::sparse::kSparseThreads>>>(e,p,x,rows,groups);
     else ExpertProjection<R,Bits><<<grid,k::linear::kNemoThreads>>>(e,p,x,rows,groups);
   });
+}
+
+template<int Rows,int Bits>
+__global__ void __launch_bounds__(k::linear::kNemoThreads) RoutedW1Projection(
+    k::ExpertTable table,const int* ids,k::routed::Scratch scratch,int bound,
+    const float* down,float* mid,int groups,Projection p,const float* wo_in,int rows) {
+  if (blockIdx.y<unsigned(groups)) {
+    if constexpr (Rows==1) {
+      k::routed::W1<1,true>(table,ids[blockIdx.y],nullptr,nullptr,down,mid,1);
+    } else {
+      for (int i=blockIdx.y;i<bound;i+=groups) {
+        const k::Tile tile=scratch.tiles[i];
+        if (!tile.count) return;
+        for (int start=0;start<tile.count;start+=4) {
+          const int n=min(4,tile.count-start);
+          if (n==1)
+            k::routed::W1<1,true>(table,tile.expert,scratch.perm+tile.first+start,scratch.slot_row,down,mid,1);
+          else if (n==2)
+            k::routed::W1<2,true>(table,tile.expert,scratch.perm+tile.first+start,scratch.slot_row,down,mid,2);
+          else
+            k::routed::W1<4,true>(table,tile.expert,scratch.perm+tile.first+start,scratch.slot_row,down,mid,n);
+        }
+      }
+    }
+    return;
+  }
+  unsigned wave=((blockIdx.y-groups)*gridDim.x+blockIdx.x)*k::linear::kWaves+threadIdx.x/32;
+  LowRange<Rows,Bits,true,true>(wave,p,wo_in,rows);
+}
+
+template<int Bits>
+inline void ProjectRoutedW1(k::ExpertTable table,const int* ids,k::routed::Scratch scratch,int slots,
+                            const float* down,float* mid,Projection p,const float* wo_in,int rows) {
+  if (rows>1)
+    HIP_OK((k::GroupRoutes<false,128>(ids,slots,scratch.tiles,scratch.perm,scratch.ordinal,nullptr)));
+  // Sidecar builds run w.out on the side stream (p.w.n == 0); let routed::Launch use full Max tile reuse.
+  if (rows>1 && p.w.n==0) {
+    HIP_OK((k::routed::Launch<false,true>(table,scratch,slots,rows,down,mid,{})));
+    return;
+  }
+  DecodeWidth(rows,[&]<int R>() {
+    constexpr int waves=k::linear::kWaves;
+    constexpr int blocks=kInner/(waves*2);
+    const int bound=R==1 ? slots : k::TileBound<128>(slots);
+    const int groups=R==1 ? slots : std::min(bound,(slots+3)/4);
+    const int extra=p.w.n/(waves*k::g64::kLowCols<Bits,R>);
+    const dim3 grid(blocks,groups+(extra+blocks-1)/blocks);
+    RoutedW1Projection<R,Bits><<<grid,k::linear::kNemoThreads>>>(
+        table,ids,scratch,bound,down,mid,groups,p,wo_in,rows);
+  });
+}
+
+template<int Bits>
+inline void ProjectRoutedW2(k::ExpertTable table,const int* ids,k::routed::Scratch scratch,int slots,
+                            const float* mid,float* out,Projection shared_p,const float* x,uint16_t* packed,
+                            int rows,Scratch* gpu_scratch) {
+  if (rows==1) {
+    constexpr int waves=k::sparse::kSparseWaves;
+    constexpr int blocks=k::w2::kLines;
+    const int extra=shared_p.w.n/(waves*k::g64::kLowCols<Bits,1>);
+    const dim3 grid(blocks,slots+(extra+blocks-1)/blocks);
+    SparseProjection<1,Bits><<<grid,k::sparse::kSparseThreads>>>(
+        {table,ids,mid,out,gpu_scratch},shared_p,x,1,slots);
+    HIP_OK(hipGetLastError());
+    return;
+  }
+  const k::routed::Shared shared=shared_p.w.n ? k::routed::Shared{shared_p.w,x,shared_p.y,packed}
+                                              : k::routed::Shared{};
+  HIP_OK((k::routed::Launch<true,true>(table,scratch,slots,rows,mid,out,shared)));
 }
 
 template<int Rows,int Bits>
