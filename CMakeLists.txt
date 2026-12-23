@@ -1215,6 +1215,11 @@ target_compile_options(kv_spill_thermal_test PRIVATE -UNDEBUG)
 target_link_libraries(kv_spill_thermal_test PRIVATE crucible_host Threads::Threads)
 add_test(NAME kv_spill_thermal_test COMMAND kv_spill_thermal_test)
 
+add_executable(state_siblings_test tests/state_siblings_test.cpp)
+target_compile_options(state_siblings_test PRIVATE -UNDEBUG)
+target_link_libraries(state_siblings_test PRIVATE Threads::Threads)
+add_test(NAME state_siblings_test COMMAND state_siblings_test)
+
 add_executable(qwen4_unified_kv_test tests/qwen4_unified_kv_test.cpp)
 target_compile_options(qwen4_unified_kv_test PRIVATE -O2 -UNDEBUG)
 target_include_directories(qwen4_unified_kv_test PRIVATE "${CMAKE_SOURCE_DIR}")

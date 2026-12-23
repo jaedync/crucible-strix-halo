@@ -105,6 +105,11 @@ A `.gdp` file holds a checkpoint: GDP for NemoChonk, KDA for GLM-5.3, GDN for Qw
 or the DeepSeek-V4.1 state. The legacy host cache uses a small state file and 4,096-token block files instead.
 See [Conversation cache](CONVERSATION_CACHE.md) for non-paged families and the legacy `--exact` path.
 
+`--state-disk-gib` covers this folder, the `kv_pages_v1/` folders of other identities and the legacy state folders.
+The store removes the unused folders of other identities before its own pages, at start and before a page write.
+[state_siblings.h](../engine/runtime/state_siblings.h) holds the rule for both disk stores.
+See [The disk limit covers the whole state folder](CONVERSATION_CACHE.md#the-disk-limit-covers-the-whole-state-folder).
+
 NemoChonk and GLM-5.3 save state at the last full page before a partial prompt boundary.
 The exact partial state stays in RAM. Before a disk read, these controllers check the in-memory file index.
 They load only contiguous pages through the last usable checkpoint. A matching partial state in RAM also permits a reload.

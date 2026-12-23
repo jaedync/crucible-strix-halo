@@ -242,8 +242,8 @@ def build_tools_fix(distro=None):
     """Distro-specific build tool install guidance."""
     if distro is None or distro.id == "linux":
         return (
-            "Install the build tools: Arch: sudo pacman -S --needed base-devel git. "
-            "Ubuntu or Debian: sudo apt install build-essential git. Fedora: sudo dnf install make gcc-c++ git."
+            "Install the build tools: Arch: sudo pacman -S --needed base-devel cmake git. "
+            "Ubuntu or Debian: sudo apt install build-essential cmake git. Fedora: sudo dnf install make gcc-c++ cmake git."
         )
     if distro.immutable:
         return (
@@ -251,46 +251,69 @@ def build_tools_fix(distro=None):
             "layering host compilers, or build inside a distrobox container."
         )
     if distro.id == "arch":
-        return "On Arch Linux: sudo pacman -S --needed base-devel git"
+        return "On Arch Linux: sudo pacman -S --needed base-devel cmake git"
     if distro.id in ("ubuntu", "debian"):
-        return f"On {distro.name}: sudo apt install build-essential git"
-    return "On Fedora: sudo dnf install make gcc-c++ git"
+        return f"On {distro.name}: sudo apt install build-essential cmake git"
+    return "On Fedora: sudo dnf install make gcc-c++ cmake git"
 
 
-def engine_missing_fix(s):
-    """Clear step-by-step guidance when the engine binary is missing."""
-    return (
-        f"The engine binary {s.engine} is missing. Choose one path:\n"
-        "  1. Prebuilt release binary (recommended): install a release with install.sh, then run "
-        "./crucible setup --private-runtime yes for the isolated ROCm runtime.\n"
-        "  2. Local source build: run ./crucible setup (or run make with a system ROCm compiler hipcc)."
-    )
+def _release_record_damaged(repo, rel=None):
+    """True when build/engine/release.json exists (including a broken symlink) but does not verify."""
+    from . import release as release_mod
+    rel = release_engine(repo) if rel is None else rel
+    return rel is None and os.path.lexists(Path(repo) / release_mod.RECORD)
+
+
+def _damaged_release_result(s):
+    from . import release as release_mod
+    rec = s.repo / release_mod.RECORD
+    fix = (plugin_fix(s) if s.entry is not None else
+           "Reinstall the release with install.sh, or remove build/engine/release.json and run ./crucible setup.")
+    return [CheckResult("engine", "Engine is built", "fail",
+                        f"{rec} is damaged or does not match the installed files", fix, ("start",))]
 
 
 def engine_ready(s, rel=None):
-    """True when the server can load an engine for the model: the plugin of the family, or the Flash-Next engine binary."""
+    """True when the server can load an engine for the model: a verified release, a local build of the family plugin,
+    or (for legacy Flash-Next builds) the standalone engine binary. A damaged release record fails closed."""
     rel = release_engine(s.repo) if rel is None else rel
-    if s.entry is None or s.flashnext:
-        return bool(rel) or s.engine.exists()
-    return s.server.is_file() and s.plugin.is_file()
+    if _release_record_damaged(s.repo, rel):
+        return False
+    if s.entry is None:
+        return bool(rel) or s.server.is_file()
+    if s.server.is_file() and s.plugin.is_file():
+        return True
+    if s.flashnext:
+        return bool(rel) or (s.server.is_file() and s.engine.is_file())
+    return False
 
 
 def missing_engine(s):
-    """The file that a server of a family other than Flash-Next misses: the server first, because it loads the plugin."""
-    return f"the engine plugin {s.plugin}" if s.server.is_file() else f"the server binary {s.server}"
+    """The file that the server misses: the server first, because it loads the plugin."""
+    if s.server.is_file() and s.plugin is not None:
+        return f"the engine plugin {s.plugin}"
+    return f"the server binary {s.server}"
 
 
 def plugin_fix(s):
+    if s.family is None or s.plugin is None:
+        return (f"The server binary {s.server} is missing. Choose one path:\n"
+                "  1. Release files (recommended): install a release with install.sh, then run "
+                "./crucible setup --private-runtime yes for the isolated ROCm runtime.\n"
+                "  2. Local source build: choose a model and run ./crucible setup (or make crucible with cargo).")
     return (f"The server loads the {s.family} engine from {s.plugin}. Choose one path:\n"
-            "  1. Release files (recommended): install a release with install.sh. It holds the plugins of all families.\n"
-            "  2. Source build in the release container: make crucible && "
-            "bash tools/build_release_plugins.sh --out build/lib --crucible-bin build/crucible")
+            "  1. Release files (recommended): install a release with install.sh, then run "
+            "./crucible setup --private-runtime yes for the isolated ROCm runtime.\n"
+            f"  2. Local source build: run ./crucible setup (or make crucible build/lib/libcrucible_{s.family}.so with hipcc and cmake).")
 
 
 def _plugin_results(s, rel):
     title = "Engine is built"
+    if _release_record_damaged(s.repo, rel):
+        return _damaged_release_result(s)
     if engine_ready(s, rel):
-        return [CheckResult("engine", title, "pass", f"release engine {rel['tag']}" if rel else str(s.plugin))]
+        found = f"release engine {rel['tag']}" if rel else (str(s.plugin) if s.plugin.is_file() else str(s.engine))
+        return [CheckResult("engine", title, "pass", found)]
     missing = s.plugin if s.server.is_file() else s.server
     if (s.work / "config.json").exists():
         return [CheckResult("engine", title, "fail", f"{missing} is missing", plugin_fix(s), ("start",))]
@@ -298,21 +321,17 @@ def _plugin_results(s, rel):
 
 
 def engine_results(s, rel=None):
-    """Accept a verified plugin release or a standalone source build."""
+    """Accept a verified plugin release, a built family plugin, or a legacy standalone Flash-Next build."""
     rel = release_engine(s.repo) if rel is None else rel
-    if s.entry is None and not rel and not s.engine.exists():
-        return [CheckResult("engine", "Engine is built", "skip", f"no engine file at {s.engine}: install a release with "
-                            "install.sh, or choose a model and let setup build it")]
-    if s.entry is not None and not s.flashnext:
-        return _plugin_results(s, rel)
-    if rel or s.engine.exists():
-        return [CheckResult("engine", "Engine is built", "pass", f"release engine {rel['tag']}" if rel else str(s.engine))]
-    if (s.work / "config.json").exists() and not rel:
-        return [CheckResult("engine", "Engine is built", "fail", f"the engine binary {s.engine} is missing",
-                            engine_missing_fix(s), ("start",))]
-    return [CheckResult("engine", "Engine is built", "skip",
-                        f"no engine binary at {s.engine} yet: install a release binary with install.sh, or run ./crucible setup to build",
-                        engine_missing_fix(s))]
+    if _release_record_damaged(s.repo, rel):
+        return _damaged_release_result(s)
+    if s.entry is None:
+        if engine_ready(s, rel):
+            detail = f"release engine {rel['tag']}" if rel else str(s.server)
+            return [CheckResult("engine", "Engine is built", "pass", detail)]
+        return [CheckResult("engine", "Engine is built", "skip",
+                            f"no engine file at {s.server}: install a release with install.sh, or choose a model and let setup build it")]
+    return _plugin_results(s, rel)
 
 
 @dataclass
@@ -404,11 +423,12 @@ NVME_READ_CHUNK_BYTES = 4 * MIB
 _NVME_DEV_RE = re.compile(r"^(nvme\d+)(?:n\d+(?:p\d+)?)?$")
 
 
-def _disk_speed(host, s, add, measure):
-    """Item 8: the state folder's disk, measured one time (the result is saved in .crucible/disk-measure.json)."""
-    title = "Disk speed of the state folder"
+def _disk_speed(host, s, add, measure, target=None, title=None, for_engram=False):
+    """Item 8: the state or model folder's disk, measured one time (the result is saved in .crucible/disk-measure.json)."""
+    target = Path(target if target is not None else s.state_dir)
+    title = title or ("Disk speed of the model folder" if for_engram else "Disk speed of the state folder")
     record = s.work / MEASURE_FILE
-    key = os.path.realpath(s.state_dir)
+    key = os.path.realpath(target)
     saved = None
     try:
         data = json.loads(record.read_text())
@@ -418,12 +438,12 @@ def _disk_speed(host, s, add, measure):
     if saved is None:
         from .diskmeasure import SIZE
         why = ("not asked in this run (--no-disk-check, or doctor --for start)" if not measure else "the server runs" if _server_alive(host, s)
-               else "less than 4 GB free" if host.disk_free(s.state_dir) < 2 * SIZE
+               else "less than 4 GB free" if host.disk_free(target) < 2 * SIZE
                else "no measure tool" if host.disk_measure is None else "")
         if why:
             add("disk-speed", title, "skip", f"not measured ({why})")
             return
-        res = host.disk_measure(Path(s.state_dir), SIZE)
+        res = host.disk_measure(target, SIZE)
         if not res:
             add("disk-speed", title, "skip", "not measured: the file system does not take direct I/O")
             return
@@ -434,12 +454,17 @@ def _disk_speed(host, s, add, measure):
         except (OSError, ValueError):
             pass
     w, r = saved["write_mbps"], saved["read_mbps"]
-    detail = (f"write {w} MB/s, read {r} MB/s (measured {saved.get('at', '')}); at this read rate a 100K-token state "
-              f"({STATE_100K_GB} GB) in about {STATE_100K_GB * 1000 / max(r, 1):.1f} s")
+    if for_engram:
+        detail = (f"write {w} MB/s, read {r} MB/s (measured {saved.get('at', '')}); "
+                  "NVMe Engram streams model tables from this disk")
+    else:
+        detail = (f"write {w} MB/s, read {r} MB/s (measured {saved.get('at', '')}); at this read rate a 100K-token state "
+                  f"({STATE_100K_GB} GB) in about {STATE_100K_GB * 1000 / max(r, 1):.1f} s")
     if w < SLOW_WRITE_MBPS or r < SLOW_READ_MBPS:
+        fix = ("Move the model files to a faster NVMe SSD (--models-dir DIR)." if for_engram else
+               "Use a folder on a faster SSD (--state-dir DIR) or keep the cache in memory (--no-state-dir).")
         add("disk-speed", title, "warn", detail + f"; slower than {SLOW_WRITE_MBPS} MB/s write or {SLOW_READ_MBPS} MB/s "
-            "read: turns that come back start slowly, and full write queues refuse states",
-            "Use a folder on a faster SSD (--state-dir DIR) or keep the cache in memory (--no-state-dir).")
+            "read: turns that come back start slowly, and full write queues refuse states", fix)
     else:
         add("disk-speed", title, "pass", detail)
 
@@ -1281,9 +1306,9 @@ def _same_disk(host, a, b):
 
 
 def _disk_model_check(host, s, add, state):
-    title = "Disk space for the pack" if s.flashnext else "Disk space for the model"
+    title = "Disk space for the model"
     if state == "ok":
-        add("disk-models", title, "pass", "the pack is on the disk already" if s.flashnext else "the model is on the disk already")
+        add("disk-models", title, "pass", "the model is on the disk already")
         return
     free = host.disk_free(s.model_folder)
     detail = f"{_gb(free)} free; {s.model_name} needs about {s.spec.disk_gb} GB"
@@ -1295,7 +1320,7 @@ def _disk_model_check(host, s, add, state):
 
 
 def _model_check(s, add, state, detail):
-    title = f"Pack {s.pack} is complete" if s.flashnext else f"Model {s.model} is complete"
+    title = f"Model {s.model} is complete"
     if state == "ok":
         add("pack", title, "pass", str(s.ckpt))
     elif state == "missing":
@@ -1392,8 +1417,8 @@ def run_checks(host, s, measure=False, offer_private_runtime=True, nvme_read_che
             ("start",))
 
     # Build tools
-    for id_, names, level in (("tool-make", ("make",), "fail"), ("tool-cxx", ("g++", "c++", "clang++"), "warn"),
-                              ("tool-git", ("git",), "warn")):
+    for id_, names, level in (("tool-make", ("make",), "fail"), ("tool-cmake", ("cmake",), "fail"),
+                              ("tool-cxx", ("g++", "c++", "clang++"), "warn"), ("tool-git", ("git",), "warn")):
         found = next((n for n in names if host.which(n)), None)
         title = f"{'/'.join(names)} installed"
         if found:
@@ -1402,7 +1427,7 @@ def run_checks(host, s, measure=False, offer_private_runtime=True, nvme_read_che
             add(id_, title, "skip", NOT_NEEDED)
         else:
             add(id_, title, level, f"{names[0]} not found", build_tools_fix(distro),
-                ("build", "start") if id_ == "tool-make" else ())
+                ("build", "start") if id_ in ("tool-make", "tool-cmake") else ())
 
     # Memory
     total = _meminfo(host, "MemTotal")
@@ -1478,7 +1503,7 @@ def run_checks(host, s, measure=False, offer_private_runtime=True, nvme_read_che
             need_ng += s.spec.disk_gb * GB   # the pack is not on the disk yet and goes to the same disk
         free_ng = host.disk_free(s.ngram16_dir)
         what = f"the 16-bit n-gram table needs about {options.NGRAM16_PEAK_GB} GB at the peak" + \
-            (f", and the pack {s.spec.disk_gb} GB" if same and state != "ok" else "")
+            (f", and the model {s.spec.disk_gb} GB" if same and state != "ok" else "")
         if free_ng >= need_ng:
             add("disk-ngram16", "Disk space for the 16-bit n-gram table", "pass", f"{_gb(free_ng)} free; {what}")
         else:
@@ -1507,14 +1532,16 @@ def run_checks(host, s, measure=False, offer_private_runtime=True, nvme_read_che
                 "the folder holds a file that is not a Crucible state file", "Use a new, empty folder: ./crucible setup --state-dir DIR")
         else:
             add("state-dir", "State folder", "pass", str(sd))
-        _disk_speed(host, s, add, measure and s.flashnext)
+        _disk_speed(host, s, add, measure)
     else:
         why = "--no-state-dir" if getattr(s, "no_state_dir", False) else "no state folder"
         if getattr(s, "state_off_yarn", False):
-            why = settings_mod.YARN_STATE_REASON
+            why = settings_mod.yarn_state_reason(s)
         elif getattr(s, "state_off_ssd", False):
             why = "no local SSD detected for the default folder"
         add("state-dir", "State folder", "skip", f"the conversation cache stays in memory ({why})")
+        if s.nvme_engram:
+            _disk_speed(host, s, add, measure, target=s.model_folder, for_engram=True)
     _nvme_health_check(host, s, add, _proc_mounts(host))
     _nvme_read_rate_check(host, s, add, measure, nvme_read_check)
 
@@ -1677,15 +1704,15 @@ def start_failures(host, s):
     if s.entry is None:
         fails.append(CheckResult("model", "Model", "fail", "no model is selected", NO_MODEL_FIX, ("start",)))
         return fails
-    if not any(r.id == "engine" and r.status == "pass" for r in checks):
-        missing = (f"the engine file {s.engine}" if s.flashnext else missing_engine(s)) + " is missing"
-        fails.append(CheckResult("engine", "Engine is built", "fail", missing,
-                                 engine_missing_fix(s) if s.flashnext else plugin_fix(s), ("start",)))
+    engine_checks = [r for r in checks if r.id == "engine"]
+    if not any(r.status == "pass" for r in engine_checks):
+        failed = next((r for r in engine_checks if r.status == "fail"), None)
+        fails.append(failed or CheckResult("engine", "Engine is built", "fail", missing_engine(s) + " is missing",
+                                           plugin_fix(s), ("start",)))
     state, detail = s.model_state()
     if state != "ok":
         what = "is missing" if state == "missing" else "is incomplete (" + detail + ")"
-        name, folder = (f"Pack {s.pack}", f"the pack folder {s.ckpt}") if s.flashnext else \
-            (f"Model {s.model}", f"the model folder {s.ckpt or s.model_folder}")
+        name, folder = f"Model {s.model}", f"the model folder {s.ckpt or s.model_folder}"
         fails.append(CheckResult("pack", name, "fail", f"{folder} {what}", fix, ("start",)))
     return fails
 

@@ -14,6 +14,7 @@
 #include "state_private_dir.h"
 #include "state_format.h"
 #include "state_root.h"
+#include "state_siblings.h"
 #include "state_switches.h"
 #include "state_disk_limits.h"
 #include "../switches.h"
@@ -143,6 +144,7 @@ struct StateDiskOptions {
   // state files, oldest first. A folder that a live engine holds is never touched and does not count.
   uint64_t keep_other_bytes = uint64_t(64) << 30;
   double keep_other_days = 7;
+  double other_scan_seconds = 60;              // the age of the other folders' byte count while the cap has room
   int io_threads = 8;                          // parallel requests of one read or write (the test machine: 8 reach 6.9 GB/s)
   double stage_seconds = 60;                   // a read state that no request uses within this time leaves memory
   std::function<uint64_t()> free_space;        // tests; default statvfs of the directory
@@ -450,13 +452,15 @@ class StateDisk {
       throw std::invalid_argument("state disk ladder widths must nest");
     PrepareRoot();
     dir_ = options_.root / options_.directory;
-    const auto folder = MakePrivateDirectory(dir_);
-    lock_ = ::openat(folder.Get(), ".lock", O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
-    if (lock_ < 0 || ::flock(lock_, LOCK_EX | LOCK_NB) != 0) {
-      Log("state_disk off reason=locked");
+    siblings_.emplace(MakePrivateDirectory(options_.root), options_.directory, options_.log, options_.other_scan_seconds);
+    auto hold = siblings_->Hold(options_.budget);
+    if (!hold.Ok()) {
+      // A folder that can never open (a link, another user's folder) stops the start: this call throws the reason.
+      if (!hold.folder.Valid() && hold.error != ENOENT) MakePrivateDirectory(dir_);
+      Log("state_disk off reason=" + (hold.busy ? std::string("locked") : "lock errno=" + std::to_string(hold.error)));
       return;
     }
-    ::futimens(lock_, nullptr);  // this start is the "last use" of this identity (the next start reads it)
+    lock_ = std::move(hold.lock);
     const size_t aged = PruneOtherIdentities();
     const double start = Now();
     const auto rebuilt = Rebuild();
@@ -467,6 +471,11 @@ class StateDisk {
     char ms[32];
     std::snprintf(ms, sizeof ms, "%.1f", (Now() - start) * 1e3);
     const auto pruned = TrimOthers(0, true);  // after Rebuild: the cap needs the own bytes
+    {
+      std::lock_guard lock(mutex_);
+      MakeRoom(0, nullptr);  // for the files of the others that could not leave
+    }
+    Unlink();
     Log("state_disk start entries=" + std::to_string(index_.size()) + " blocks=" + std::to_string(blocks_.size()) +
         " bytes=" + std::to_string(bytes_) + " orphans=" + std::to_string(rebuilt.orphans) + " broken=" +
         std::to_string(rebuilt.broken) + " rebuild_ms=" + ms + " removed_dirs=" + std::to_string(aged + pruned.removed) +
@@ -485,7 +494,6 @@ class StateDisk {
     work_.notify_all();
     if (writer_.joinable()) writer_.join();
     if (reader_.joinable()) reader_.join();
-    if (lock_ >= 0) ::close(lock_);
   }
   StateDisk(const StateDisk&) = delete;
   StateDisk& operator=(const StateDisk&) = delete;
@@ -1050,195 +1058,41 @@ class StateDisk {
     if (!result.Ok()) throw std::invalid_argument("the state directory is not accepted: " + result.message);
     return std::move(result.fd);
   }
-  // Every name that this tier writes. Train 22 matches the same names, so a rollback to it
-  // removes this directory in full.
-  static bool StateFileName(const std::string& name) {
-    return name.size() > 6 && (name.ends_with(".state") || name.find(".state.tmp.") != std::string::npos ||
-                               name.find(".state.dead.") != std::string::npos || BlockFileName(name));
-  }
-  static bool BlockFileName(const std::string& name) {
-    return name.size() > 6 && (name.ends_with(".block") || name.find(".block.tmp.") != std::string::npos ||
-                               name.find(".block.dead.") != std::string::npos);
-  }
   // Directories of other identities (another epoch, checkpoint or setting) stay at start, within the limits of
-  // StateDiskOptions::keep_other_* and of the disk cap. The previous identity (the other folder with the newest last use)
-  // stays under the keep_other_* rules; the cap (TrimOthers) takes it too, last. A folder that a live engine holds is
-  // skipped. Only state and block files, temporary files and the lock are removed; anything else stays. The last use of a
-  // folder is the newest modification time of its lock and its state files.
+  // StateDiskOptions::keep_other_* and of the disk cap (state_siblings.h). The previous identity (the other folder with the
+  // newest last use) stays under the keep_other_* rules; the cap (TrimOthers) takes it too, last.
   // A state of another identity can never be read by this process: Rebuild lists only dir_, and a state or block file
   // must name options_.identity in its header and in its file name (Name, BlockName). So a removal changes no token.
-  struct PruneCounts { size_t removed = 0, kept = 0; uint64_t kept_bytes = 0; };
-  struct Other {
-    std::filesystem::path path;
-    uint64_t bytes = 0, files = 0;                  // the tier files at the scan
-    uint64_t removed_bytes = 0, removed_files = 0;  // the tier files that RemoveOther removed
-    time_t used = 0;
-    bool lock = false;  // the folder has a .lock
-    // cut: RemoveOther ran on it; gone: its folder too; held: a live engine took it, or it went before.
-    bool cut = false, gone = false, held = false;
-    // Nothing of the tier is in it (a folder that keeps only a foreign file): no rule removes or counts it.
-    bool Empty() const { return !files && !lock; }
-  };
-  // Calls each(entry) for each entry of `dir`. Returns 0, or the errno of the error that stopped the walk. The range-for
-  // of directory_iterator throws from its increment (a read error, or ENOENT for a folder that another process removes
-  // meanwhile); this walk never throws, so an error does not stop the writer thread (review state-cap M1).
-  template<class Each> static int Walk(const std::filesystem::path& dir, Each each) {
-    std::error_code error;
-    std::filesystem::directory_iterator it(dir, error), end;
-    for (; !error && it != end; it.increment(error)) each(*it);
-    return error.value();
-  }
-  // A folder that failed (a walk error, or tier files that did not leave) is not tried again and logs no new line for
-  // kOtherRetrySeconds. The bytes that stay in it still count against the cap. Writer thread or constructor only.
-  static constexpr double kOtherRetrySeconds = 3600;
-  bool OtherWaiting(const std::string& name) const {
-    const auto found = other_retry_.find(name);
-    return found != other_retry_.end() && Now() < found->second;
-  }
-  void OtherFailed(const std::string& name) { other_retry_[name] = Now() + kOtherRetrySeconds; }
-  // The folders of other identities that no live engine holds now, oldest last use first (a tie goes by name, so the
-  // choice does not depend on the directory order). The lock is only tested here, not kept: a start of that identity
-  // a moment later must not find it held. RemoveOther takes it again. A folder whose walk fails is left out: its bytes
-  // are not known, so it neither counts nor leaves. One `walk_error` line for each such folder (and for the root).
-  std::vector<Other> ScanOthers() {
-    std::vector<Other> others;
-    const auto failed = [&](const std::string& name, int error) {
-      if (OtherWaiting(name)) return;
-      OtherFailed(name);
-      Log("state_disk walk_error dir=" + name + " errno=" + std::to_string(error));
-    };
-    const int root_error = Walk(options_.root, [&](const std::filesystem::directory_entry& item) {
-      std::error_code error;
-      const std::string name = item.path().filename();
-      if (name == options_.directory || !item.is_directory(error) || item.is_symlink(error) ||
-          !IdentityDirectory(name)) return;
-      const int fd = ::open((item.path() / ".lock").c_str(), O_RDWR | O_CLOEXEC | O_NOFOLLOW);
-      if (fd >= 0) {
-        const bool held = ::flock(fd, LOCK_EX | LOCK_NB) != 0;
-        ::close(fd);
-        if (held) return;
-      }
-      Other other{item.path()};
-      struct stat info{};
-      bool any = false;
-      if (::lstat((item.path() / ".lock").c_str(), &info) == 0) other.used = info.st_mtim.tv_sec, any = other.lock = true;
-      const int walk = Walk(item.path(), [&](const std::filesystem::directory_entry& file) {
-        std::error_code file_error;
-        if (!StateFileName(file.path().filename()) || !file.is_regular_file(file_error) ||
-            ::lstat(file.path().c_str(), &info) != 0) return;
-        other.bytes += uint64_t(info.st_size);
-        ++other.files;
-        other.used = std::max<time_t>(other.used, info.st_mtim.tv_sec);
-        any = true;
-      });
-      if (walk) return failed(name, walk);
-      if (!any && ::lstat(item.path().c_str(), &info) == 0) other.used = info.st_mtim.tv_sec;
-      others.push_back(std::move(other));
-    });
-    if (root_error) failed("root", root_error);
-    std::sort(others.begin(), others.end(), [](const Other& x, const Other& y) {
-      return x.used != y.used ? x.used < y.used : x.path < y.path;
-    });
-    return others;
-  }
-  // Removes the tier files of `other` under its lock, then the lock and the folder (it stays when other files are in it),
-  // and only then lets the lock go. false when a live engine holds it now (it started after the scan), or when it is gone
-  // (another engine on this root removed it): nothing is removed. One log line for each folder that this call works on:
-  // the bytes and files that really left, and with a failure the tier files that stay and the errno of the first one
-  // (review state-cap M2). A failed folder waits kOtherRetrySeconds before the next try.
-  bool RemoveOther(Other& other, const char* reason) {
-    const std::string name = other.path.filename();
-    const int fd = ::open((other.path / ".lock").c_str(), O_RDWR | O_CLOEXEC | O_NOFOLLOW);
-    if (fd >= 0 && ::flock(fd, LOCK_EX | LOCK_NB) != 0) { ::close(fd); other.held = true; return false; }
-    std::error_code error;
-    if (fd < 0 && !std::filesystem::is_directory(other.path, error)) { other.held = true; return false; }
-    other.cut = true;
-    int first = 0;      // the errno of the first failure
-    uint64_t left = 0;  // tier files that did not leave
-    const int walk = Walk(other.path, [&](const std::filesystem::directory_entry& file) {
-      std::error_code file_error;
-      if (!StateFileName(file.path().filename()) || !file.is_regular_file(file_error)) return;
-      struct stat info{};
-      const uint64_t size = ::lstat(file.path().c_str(), &info) == 0 ? uint64_t(info.st_size) : 0;
-      if (::unlink(file.path().c_str()) == 0) {
-        other.removed_bytes += size;
-        ++other.removed_files;
-      } else {
-        ++left;
-        if (!first) first = errno;
-      }
-    });
-    if (walk && !first) first = walk;
-    if (::unlink((other.path / ".lock").c_str()) != 0 && errno != ENOENT && !first) first = errno;
-    other.gone = ::rmdir(other.path.c_str()) == 0;  // a foreign file keeps the folder: that is not a failure
-    if (fd >= 0) ::close(fd);  // after the rmdir (review state-cap L1): a start cannot take the old lock before
-    if (first) OtherFailed(name);
-    Log("state_disk remove_dir dir=" + name + " reason=" + reason + " bytes=" + std::to_string(other.removed_bytes) +
-        " files=" + std::to_string(other.removed_files) + " newest_age_s=" +
-        std::to_string(std::max<int64_t>(0, int64_t(::time(nullptr) - other.used))) +
-        (first ? " left_files=" + std::to_string(left) + " errno=" + std::to_string(first) : std::string()));
-    return true;
-  }
-  // The start rules of StateDiskOptions::keep_other_*: the age limit, then the byte limit of the others without the
-  // previous identity, oldest first.
+  // The start rules of keep_other_*: the age limit, then the byte limit of the others without the previous identity,
+  // oldest first. They cover the slot-state folders. The paged KV folders leave only for the cap.
   size_t PruneOtherIdentities() {
-    auto others = ScanOthers();
+    auto others = siblings_->Scan(/*kv_pages=*/false);
     size_t removed = 0;
     const time_t now = ::time(nullptr);
     uint64_t kept_other = 0;  // bytes of the folders that the byte limit counts: all but the previous identity
     // others.back() is the previous identity: it stays. The age limit takes the others that were not used for long.
     for (size_t rank = 0; rank + 1 < others.size(); ++rank) {
-      Other& other = others[rank];
+      auto& other = others[rank];
       if (other.Empty()) continue;
-      if (double(now - other.used) > options_.keep_other_days * 86400) {
-        if (RemoveOther(other, "age")) removed += other.gone;
+      if (double(now) - double(other.used_ns) / 1e9 > options_.keep_other_days * 86400) {
+        if (siblings_->Remove(other, "age")) removed += other.gone;
       } else {
         kept_other += other.bytes;
       }
     }
     // The byte limit takes the oldest of the rest first.
     for (size_t rank = 0; rank + 1 < others.size() && kept_other > options_.keep_other_bytes; ++rank) {
-      Other& other = others[rank];
+      auto& other = others[rank];
       if (other.cut || other.Empty()) continue;
       kept_other -= std::min(kept_other, other.bytes);
-      if (RemoveOther(other, "others")) removed += other.gone;
+      if (siblings_->Remove(other, "others")) removed += other.gone;
     }
     return removed;
   }
-  // The disk cap covers the whole root: the own states (bytes_), the state files of the other
-  // folders that no live engine holds, and `need` (a write that waits) stay at or below options_.budget. When they do
-  // not, the other folders leave first, oldest last use first; MakeRoom then evicts own states only for the rest. A held
-  // folder does not count: its own engine's cap holds it. The bytes that stay in a failed folder count, so the own states
-  // make that room. Runs on the writer thread, or in the constructor before it.
-  // `force`, or a count older than kOtherScanSeconds, scans again (an engine that stopped leaves an unheld folder).
-  static constexpr double kOtherScanSeconds = 60;
-  PruneCounts TrimOthers(uint64_t need, bool force) {
-    uint64_t own;
-    {
-      std::lock_guard lock(mutex_);
-      own = bytes_;
-      if (!force && own + others_bytes_ + need <= options_.budget && Now() - others_scan_ < kOtherScanSeconds) return {};
-    }
-    auto others = ScanOthers();
-    uint64_t total = 0;
-    for (const auto& other : others) total += other.bytes;
-    PruneCounts counts;
-    for (auto& other : others) {
-      if (own + total + need <= options_.budget) break;
-      if (other.Empty() || OtherWaiting(other.path.filename())) continue;
-      if (!RemoveOther(other, "cap")) {
-        total -= std::min(total, other.bytes);  // held now, or gone: it no longer counts
-        continue;
-      }
-      total -= std::min(total, other.removed_bytes);
-      counts.removed += other.gone;
-    }
-    for (const auto& other : others)
-      if (!other.cut && !other.held && !other.Empty()) { ++counts.kept; counts.kept_bytes += other.bytes; }
-    std::lock_guard lock(mutex_);
-    others_bytes_ = total;
-    others_scan_ = Now();
-    return counts;
+  // The other folders, slot states and paged KV, leave for the cap before MakeRoom evicts own states. Runs on the writer
+  // thread, or in the constructor before it.
+  StateSiblings::TrimCounts TrimOthers(uint64_t need, bool force) {
+    return siblings_->Trim(Bytes(), need, options_.budget, force);
   }
 
   using Aligned = std::unique_ptr<uint8_t, void (*)(void*)>;
@@ -1304,7 +1158,7 @@ class StateDisk {
     std::vector<std::filesystem::path> states;
     for (const auto& item : std::filesystem::directory_iterator(dir_, error)) {
       const std::string name = item.path().filename();
-      if (!StateFileName(name) || !item.is_regular_file(error)) continue;
+      if (!StateTierFileName(StateFolderKind::Slots, name) || !item.is_regular_file(error)) continue;
       if (name.ends_with(".state")) { states.push_back(item.path()); continue; }
       if (name.ends_with(".block")) {
         try {
@@ -1385,8 +1239,8 @@ class StateDisk {
   // The bytes that MakeRoom would free for a write of `file_bytes` (0 when the budget has room).
   uint64_t EvictableBytes(uint64_t file_bytes, const StateMeta& incoming) {
     std::lock_guard lock(mutex_);
-    if (bytes_ + others_bytes_ + file_bytes <= options_.budget) return 0;
-    return std::min(Evictable(incoming), bytes_ + others_bytes_ + file_bytes - options_.budget);
+    if (bytes_ + siblings_->Bytes() + file_bytes <= options_.budget) return 0;
+    return std::min(Evictable(incoming), bytes_ + siblings_->Bytes() + file_bytes - options_.budget);
   }
   // Disk eviction: a state that a longer state of its own branch extends leaves first (it cannot be the best
   // match any more, unless it is a shared frontier), a rung of the branch ladder next, then the least recently used. A state's blocks leave with it
@@ -1395,7 +1249,7 @@ class StateDisk {
   // (Insert, Remove), so a choice is one pass. Holds mutex_.
   bool MakeRoom(uint64_t need, const StateMeta* incoming) {
     const auto over = [&] {
-      return bytes_ + others_bytes_ + need > options_.budget || index_.size() + (incoming ? 1 : 0) > options_.max_states;
+      return bytes_ + siblings_->Bytes() + need > options_.budget || index_.size() + (incoming ? 1 : 0) > options_.max_states;
     };
     while (over()) {
       // Class 0: superseded, not a rung; class 1: a superseded rung; class 2: all others (live and shared states).
@@ -1843,7 +1697,7 @@ class StateDisk {
       if (write_bytes > options_.budget) return "result=refused reason=budget";
     }
     // The folders of other identities leave before any own state (TrimOthers), so their space counts as free here.
-    // A write that a later check refuses can still remove them: no state of this process is lost (ScanOthers).
+    // A write that a later check refuses can still remove them: no state of this process is lost (state_siblings.h).
     TrimOthers(write_bytes, false);
     // The space of files that eviction would free counts toward the free space (files of earlier evictions leave first).
     Unlink();
@@ -1853,8 +1707,8 @@ class StateDisk {
     {
       // Step 5. Pinned and bad blocks cannot leave, so the room must be there without them.
       std::lock_guard lock(mutex_);
-      if (bytes_ + others_bytes_ + write_bytes > options_.budget &&
-          bytes_ + others_bytes_ - Evictable(meta) + write_bytes > options_.budget)
+      if (bytes_ + siblings_->Bytes() + write_bytes > options_.budget &&
+          bytes_ + siblings_->Bytes() - Evictable(meta) + write_bytes > options_.budget)
         return "result=refused reason=budget";
       if (!MakeRoom(write_bytes, &meta)) return "result=refused reason=budget";
     }
@@ -2116,7 +1970,8 @@ class StateDisk {
 
   StateDiskOptions options_;
   std::filesystem::path dir_;
-  int lock_ = -1;
+  StateFd lock_;  // the hold on dir_ until the threads end
+  std::optional<StateSiblings> siblings_;  // set when lock_ is held
   bool enabled_ = false;
   mutable std::mutex mutex_;
   std::mutex charge_mutex_;  // Charge only; taken before mutex_
@@ -2126,10 +1981,6 @@ class StateDisk {
   std::map<std::string, StateMeta> index_;
   std::map<std::string, BlockMeta> blocks_;
   uint64_t bytes_ = 0, tick_ = 0, dead_serial_ = 0, revision_ = 0;
-  // TrimOthers: the state bytes of the other folders that no live engine held at the last scan, and the time of it.
-  uint64_t others_bytes_ = 0;
-  double others_scan_ = 0;
-  std::map<std::string, double> other_retry_;  // a failed other folder: the time of its next try (OtherWaiting)
   std::vector<std::filesystem::path> doomed_;
   std::deque<Job> jobs_;
   std::set<std::string> queued_names_;
