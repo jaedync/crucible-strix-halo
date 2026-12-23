@@ -1063,7 +1063,8 @@ fn prepare_for_backend(
             parsed.int("moe_top_k"),
             parsed.int("prefill"),
             flags.has_dflash,
-        );
+        )
+        .with_tree(parsed.flag("dflash_tree"));
         let has_vision = formats::has_runnable_vision_tower(&ckpt);
         let initial_vision = match vision_mode {
             options::VisionMode::On => true,

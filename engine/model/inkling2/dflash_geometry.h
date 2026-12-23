@@ -11,6 +11,7 @@
 
 #include "../../exl3/safetensors.h"
 #include "geometry.h"
+#include "../../runtime/dflash_tree.h"
 
 #include <array>
 #include <cmath>
@@ -33,7 +34,7 @@
 namespace crucible::inkling2 {
 
 inline constexpr int kDFlashMaxTaps = 8;
-inline constexpr int kDFlashMaxBlock = 16;
+inline constexpr int kDFlashMaxBlock = dflash::kBlockRows;
 inline constexpr int kDFlashMaxSlotBatch = 8;
 inline constexpr int kDFlashMaxTopK = 32;
 

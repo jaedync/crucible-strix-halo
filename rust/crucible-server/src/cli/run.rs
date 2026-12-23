@@ -815,6 +815,11 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
     }
     let short_ctx = args.int("short_ctx").unwrap_or(0);
     let streams = args.int("streams");
+    if args.flag("dflash_tree")
+        && (family.model != ModelFamily::Inkling || args.str("dflash").is_none() || streams != Some(1))
+    {
+        return Err(m.error("--dflash-tree requires Inkling 2, --dflash and --streams 1"));
+    }
     if (short_streams != 0 || short_ctx != 0)
         && (serial || !(0 < short_streams && Some(short_streams) < streams) || !(0 < short_ctx && short_ctx < ctx))
     {
@@ -962,7 +967,8 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
                 args.int("moe_top_k"),
                 prefill,
                 args.str("dflash").is_some(),
-            );
+            )
+            .with_tree(args.flag("dflash_tree"));
             let ple_host_active = m.s.env("CRUCIBLE_PLE_HOST").as_deref() == Some("1");
             let check = super::uma_fit::ServeVisionCheck {
                 checkpoint: &ckpt_path,
@@ -1097,6 +1103,9 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
     }
     if let Some(d) = args.str("dflash") {
         engine_options.extend(["--dflash".into(), d]);
+        if args.flag("dflash_tree") {
+            engine_options.push("--dflash-tree".into());
+        }
     }
     if let Some(l) = args.str("lora") {
         engine_options.extend(["--lora".into(), l]);
@@ -2831,6 +2840,37 @@ mod tests {
             hard_cap_kb: None, kfd_gfx: vec!["gfx1151".into()], class: MemoryClass::Mid96G,
         };
         let ink_s = ink.0.to_str().unwrap();
+        for streams in ["1", "2"] {
+            let argv = [
+                "crucible",
+                "--offline",
+                "--no-state-dir",
+                ink_s,
+                "--dflash",
+                ink_s,
+                "--dflash-tree",
+                "--streams",
+                streams,
+            ]
+            .map(String::from);
+            let prepared = super::super::zero_config::prepare_serve_with(
+                &argv,
+                None,
+                &host_96,
+                &Default::default(),
+                &Default::default(),
+            )
+            .unwrap();
+            let mut spy = SpyStartup::new(prepared.argv).with_host_memory(host_96.clone());
+            let flow = main(&mut spy);
+            if streams == "1" {
+                assert_eq!(flow, Flow::Return(0), "{}", spy.stderr);
+                assert!(spy.engine_options.iter().any(|o| o == "--dflash-tree"));
+            } else {
+                assert_eq!(flow, Flow::Exit(2));
+                assert!(spy.stderr.contains("--dflash-tree"));
+            }
+        }
         let argv = ["crucible", "--offline", "--no-state-dir", ink_s, "--dflash", ink_s].map(String::from);
         let prepared = super::super::zero_config::prepare_serve_with(&argv, None, &host_96, &Default::default(), &Default::default()).unwrap();
         assert!(prepared.argv.iter().any(|a| a == "--conversation-cache-mib"), "{:?}", prepared.argv);

@@ -104,7 +104,7 @@ inline void CommitVerifyPrefix(Inkling2DeviceState& st, Inkling2VerifyStaging& s
 
 // Fail-closed host checks shared by the eager and the graph entry points.
 inline void ValidateForwardTokensGpu(
-    const Inkling2DeviceWeights& dw, const std::vector<int>& tokens,
+    const Inkling2DeviceWeights& dw, std::span<const int> tokens,
     const Inkling2DeviceState& st, const Inkling2DeviceWorkspace& ws, bool bf16_act_rounding,
     ForwardLogitsMode logits_mode, const Inkling2MtpDeviceWorkspace* tap_ws,
     const Inkling2VerifyStaging* verify, DFlashTapBuffer capture = {}) {
@@ -192,12 +192,15 @@ inline void ValidateForwardTokensGpu(
 // unless `on_app` is set, so a stream capture can record it. With `pos_dev`
 // set, every position-dependent kernel reads the position from device memory.
 // ws.tokens must already hold the `n_tokens` token IDs.
+template<class Rows = SerialRows>
 inline void EnqueueForwardBody(
     const Inkling2DeviceWeights& dw, int n_tokens, int pos0, const int* pos_dev,
     Inkling2DeviceState& st, Inkling2DeviceWorkspace& ws, bool bf16_act_rounding,
     const std::function<void(int, const std::vector<float>&)>& on_app, hipStream_t stream,
     ForwardLogitsMode logits_mode, uint64_t on_app_mask, Inkling2MtpDeviceWorkspace* tap_ws,
-    Inkling2VerifyStaging* verify, DFlashTapBuffer capture = {}, crucible::FamilyAblationPass abl = {}) {
+    Inkling2VerifyStaging* verify, DFlashTapBuffer capture = {}, crucible::FamilyAblationPass abl = {},
+    Rows rows = {}) {
+  constexpr bool tree = std::is_same_v<Rows, BranchRows>;
   const auto g = dw.geom.WithRoute(st.route);
   const size_t final_smem = CheckedMulBytes(size_t(g.hidden), sizeof(float));
   const int d = g.hidden;
@@ -347,7 +350,7 @@ inline void EnqueueForwardBody(
       Kv* chunk_k = stage_swa && verify ? verify->KvRows(st, kv_k) : reinterpret_cast<Kv*>(ws.k_chunk);
       Kv* chunk_v = stage_swa && verify ? verify->KvRows(st, kv_v) : reinterpret_cast<Kv*>(ws.v_chunk);
       // The SWA commit precedes MoE on this stream. Verification uses dense rollback rows.
-      const bool tiled = !exact && g.head_dim == 128 && n_tokens >= 16;
+      const bool tiled = !tree && !exact && g.head_dim == 128 && n_tokens >= 16;
       const int pitch = stage_swa && !verify && tiled
                             ? int(SwaChunkPitch(kv_dim, n_tokens, ws.expert_slots * g.moe_inter, sizeof(Kv))) : kv_dim;
       if (pitch != kv_dim) {
@@ -362,7 +365,7 @@ inline void EnqueueForwardBody(
           n_tokens, pos0, pos_dev, g.kv_heads, g.head_dim, d, g.sconv_kernel,
           kv_slot.capacity, lw.is_full, stage_swa, g.qk_l2_clip, g.rms_norm_eps, bf16_act_rounding,
           (verify && hist_len > 0) ? verify->ConvRows(st, conv_slot.k) : nullptr,
-          (verify && hist_len > 0) ? verify->ConvRows(st, conv_slot.v) : nullptr, pitch);
+          (verify && hist_len > 0) ? verify->ConvRows(st, conv_slot.v) : nullptr, pitch, rows);
       if (!verify && n_tokens > 1 && hist_len > 0) {
         update_conv(ws.k_lin, conv_slot.k, kv_dim);
         update_conv(ws.v_lin, conv_slot.v, kv_dim);
@@ -371,11 +374,11 @@ inline void EnqueueForwardBody(
 
       // 5. Q + Rel clip + log-scale + rel_proj + sink_proj.
       const int rel_ext = lw.is_full ? g.rel_extent : g.sliding_window;
-      const int splits = !exact && lw.is_full ? SplitCount(ws, n_tokens, pos0) : 0;
+      const int splits = !tree && !exact && lw.is_full ? SplitCount(ws, n_tokens, pos0) : 0;
       // Zero-materialization GQA-shared flash attention skips the [R, q_heads, rel_ext]
       // bias table and shares each KV tile across all 3 query heads. Require >=64 tokens
       // on SWA / within-rel chunks so the 8-KV-head grid saturates all 40 CUs.
-      const bool flash = !exact && bf16_act_rounding && lw.exl3_experts &&
+      const bool flash = !tree && !exact && bf16_act_rounding && lw.exl3_experts &&
                          ((lw.is_full && pos0 >= rel_ext) || n_tokens >= 64) &&
                          rel_ext >= g.d_rel &&
                          FlashAttentionEligible(g.head_dim, g.q_heads, g.kv_heads, g.d_rel, n_tokens);
@@ -383,7 +386,7 @@ inline void EnqueueForwardBody(
           ws.q_lin, ws.rel_lin, ws.q_in, lw.q_clip_s, lw.rel_clip_s, lw.rel_proj, lw.sink_proj,
           n_tokens, pos0, pos_dev, g.q_heads, g.head_dim, g.d_rel, rel_ext, d,
           lw.is_full, g.qk_l2_clip, g.rel_l2_clip, g.log_scale_n_floor, g.log_scale_alpha, bf16_act_rounding,
-          ws.bias_table, ws.sinks, (flash || splits) ? ws.bias_table : nullptr);
+          ws.bias_table, ws.sinks, (flash || splits) ? ws.bias_table : nullptr, rows);
 
       // 6. GQA SWA/FullAttn + rel bias + per-token sink + gated o_proj input.
       auto attend = [&]<bool Mini>() {
@@ -392,7 +395,7 @@ inline void EnqueueForwardBody(
             stage_swa ? chunk_k : nullptr, stage_swa ? chunk_v : nullptr,
             ws.bias_table, ws.sinks, ws.gate_lin,
             n_tokens, pos0, pos_dev, g.q_heads, g.kv_heads, g.head_dim, rel_ext,
-            g.sliding_window, kv_slot.capacity, lw.is_full, bf16_act_rounding, ws.attn_gated);
+            g.sliding_window, kv_slot.capacity, lw.is_full, bf16_act_rounding, ws.attn_gated, rows);
       };
       if (splits) {
         LaunchSplitFlash(ws.q_lin, kv_k, kv_v, ws.bias_table, lw.rel_proj, ws.sinks, ws.gate_lin,
@@ -459,7 +462,7 @@ inline void EnqueueForwardBody(
     InklingPostAttnConvResidualKernel<<<dim3(d_blocks, n_tokens), 256, 0, stream>>>(
         ws.o_lin, lw.post_attn_conv, conv_slot.attn, ws.h_cur,
         n_tokens, d, g.sconv_kernel, step.is_boundary, ws.residual,
-        (verify && hist_len > 0) ? verify->ConvRows(st, conv_slot.attn) : nullptr);
+        (verify && hist_len > 0) ? verify->ConvRows(st, conv_slot.attn) : nullptr, rows);
     if (!verify && n_tokens > 1 && hist_len > 0) {
       update_conv(ws.o_lin, conv_slot.attn, d);
     }
@@ -592,7 +595,7 @@ inline void EnqueueForwardBody(
       InklingPostMlpConvResidualKernel<<<dim3(d_blocks, n_tokens), 256, 0, stream>>>(
           ws.o_lin, lw.post_mlp_conv, conv_slot.mlp, ws.residual,
           n_tokens, d, g.sconv_kernel, bf16_act_rounding, ws.h_next, tap, num_taps,
-          (verify && hist_len > 0) ? verify->ConvRows(st, conv_slot.mlp) : nullptr);
+          (verify && hist_len > 0) ? verify->ConvRows(st, conv_slot.mlp) : nullptr, rows);
       if (!verify && n_tokens > 1 && hist_len > 0) {
         update_conv(ws.o_lin, conv_slot.mlp, d);
       }
