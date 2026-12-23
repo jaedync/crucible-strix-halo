@@ -3,6 +3,7 @@
 // routing passes, eviction, compaction, and exception-safe rollback when a HIP copy fails
 // mid-compaction.
 #include "../../engine/model/deepseekv41/expert_store.h"
+#include "../../engine/model/deepseekv41/pinned_host_buf.h"
 
 #include <atomic>
 #include <cstdint>
@@ -724,7 +725,46 @@ void TestLayerWorkingSetAdmission() {
 
 }  // namespace
 
+// DSV41-01: a failed hipHostMalloc leaves a sticky error. The pageable fallback handles the failure, so the next
+// hipGetLastError() check (after a kernel launch) must see a clean state. The fallback logs one line for the process.
+void TestPinnedHostBufFallbackConsumesHipError() {
+  (void)hipGetLastError();
+  std::FILE* captured = std::tmpfile();
+  CHECK(captured != nullptr);
+  std::fflush(stderr);
+  const int saved = ::dup(STDERR_FILENO);
+  ::dup2(::fileno(captured), STDERR_FILENO);
+  g_fail_host_malloc = true;
+  Dsv41PinnedHostBuf first(4096);
+  const hipError_t after_first = g_last_error;
+  Dsv41PinnedHostBuf second;
+  second.Resize(8192);
+  const hipError_t after_second = g_last_error;
+  g_fail_host_malloc = false;
+  std::fflush(stderr);
+  ::dup2(saved, STDERR_FILENO);
+  ::close(saved);
+  std::rewind(captured);
+  std::string log(4096, '\0');
+  log.resize(std::fread(log.data(), 1, log.size(), captured));
+  std::fclose(captured);
+
+  CHECK(after_first == hipSuccess && after_second == hipSuccess);
+  CHECK(hipGetLastError() == hipSuccess);
+  CHECK(!first.pinned && first.ptr == first.fallback.data() && first.bytes == 4096);
+  CHECK(!second.pinned && second.ptr == second.fallback.data() && second.bytes == 8192);
+  const size_t line = log.find("staging buffers use pageable memory");
+  CHECK(line != std::string::npos && log.find("staging buffers", line + 1) == std::string::npos);
+
+  first.ptr[4095] = 7;
+  Dsv41PinnedHostBuf moved(std::move(first));
+  CHECK(moved.ptr == moved.fallback.data() && moved.ptr[4095] == 7 && first.ptr == nullptr);
+  second.Resize(16384);  // the allocator works again
+  CHECK(second.pinned && second.bytes == 16384);
+}
+
 int main() {
+  TestPinnedHostBufFallbackConsumesHipError();
   TestStandaloneHeaderAndBasicMetadata();
   TestManifestValidationRejectsBadSidecars();
   TestEvictionCompactionAndRollback();

@@ -53,6 +53,24 @@ pub struct Load {
     pub sessions: Option<i64>,
 }
 
+/// Static engine identity reported for `GET /v1/identity` without acquiring scheduler locks.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct EngineIdentity {
+    pub arch: String,
+    pub vocab: i64,
+    pub layers: i64,
+    pub hidden: i64,
+    pub context: i64,
+    pub streams: i64,
+    pub prefill_rows: Option<i64>,
+    pub engine_id: Option<String>,
+    pub kv_pool_op: bool,
+    pub append_op: bool,
+    pub constraint_ready: bool,
+    pub state_disk: bool,
+    pub load_seconds: Option<f64>,
+}
+
 /// The backend (EngineBackend, BatchedEngineBackend, or a test fake).
 pub trait Backend: Send + Sync {
     /// backend.submit(ids, request, **options)
@@ -186,6 +204,10 @@ pub trait Backend: Send + Sync {
     /// Release idle KV segments down to target_segments and wait for the result (None on non-pooled backends).
     fn kv_pool_release(&self, _target_segments: u32) -> Res<Option<Dict>> {
         Ok(None)
+    }
+    /// Static engine identity metadata for `GET /v1/identity`.
+    fn engine_identity(&self) -> Option<EngineIdentity> {
+        None
     }
 }
 

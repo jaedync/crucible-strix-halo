@@ -4,6 +4,7 @@
 //! checkpoint weight footprint (`model.safetensors.index.json` / `*.safetensors` + `ngram_embedding.safetensors`) to
 //! pick safe defaults for `--streams`, `--ctx`, `--short-streams`, `--short-ctx`, and `--conversation-cache-mib`
 //! whenever the user did not supply those flags explicitly.
+use super::family::{detect_family, FamilyId, KvPoolKind};
 use super::formats;
 use super::memory_fit;
 use super::moe_fit::{MoeFit, MoePack};
@@ -249,14 +250,10 @@ pub struct CheckpointFootprint {
     pub weights_bytes: u64,
     pub ple_bytes: u64,
     pub head_screen_bytes: u64,
-    pub is_qwen4: bool,
-    pub is_qwen4_dense: bool,
-    pub is_hy4: bool,
-    pub is_inkling2: bool,
+    pub family: FamilyId,
     pub inkling2_config: Option<formats::Inkling2Config>,
-    pub is_glm5next: bool,
+    pub muse_glimmer_config: Option<formats::MuseGlimmerConfig>,
     pub glm5next_config: Option<formats::Glm5NextConfig>,
-    pub is_deepseekv41: bool,
     pub deepseekv41_config: Option<formats::DeepseekV41Config>,
     pub slot_256k_bytes: u64,
     pub mtp_window: i64,
@@ -471,7 +468,7 @@ pub(super) fn cap_host(host: HostMemory, proc_root: &Path, sysfs_root: &Path) ->
 /// Compute checkpoint weight footprint and n-gram PLE table size on disk using the active `CRUCIBLE_COMPACT_STATE`
 /// and `CRUCIBLE_QSA_KV_QUANT` environment settings (`CRUCIBLE_EXACT=1` forces FP16 KV).
 pub fn measure_checkpoint(checkpoint: &Path) -> CheckpointFootprint {
-    let window = crate::request::default_mtp_window(formats::is_qwen4(checkpoint));
+    let window = detect_family(checkpoint).caps().default_mtp_window;
     measure_checkpoint_for_window(checkpoint, window, None, MoeFit::resolve(None, None, false)).0
 }
 
@@ -529,7 +526,7 @@ pub fn measure_checkpoint_with(checkpoint: &Path, compact: bool) -> CheckpointFo
 }
 
 pub fn measure_checkpoint_with_kv(checkpoint: &Path, compact: bool, kv_layout: KvCacheLayout) -> CheckpointFootprint {
-    let window = crate::request::default_mtp_window(formats::is_qwen4(checkpoint));
+    let window = detect_family(checkpoint).caps().default_mtp_window;
     let modes = StorageModes { exact: false, pool: "auto", head_screen: "auto", vision: false, expert_stream: None };
     measure_storage(checkpoint, compact, window, modes, kv_layout, 8)
         .expect("default checkpoint measurement cannot fail")
@@ -1055,18 +1052,20 @@ fn measure_storage(
     kv_layout: KvCacheLayout,
     pending_rows: u64,
 ) -> Result<(CheckpointFootprint, SlotStorage, MoePack), String> {
-    let is_qwen4_dense = formats::is_qwen4_dense(checkpoint);
-    let is_qwen4 = is_qwen4_dense || formats::is_qwen4_moe(checkpoint);
-    let is_hy4 = formats::is_hy4(checkpoint);
-    let is_inkling2 = formats::is_inkling2(checkpoint);
+    let family = detect_family(checkpoint);
+    let caps = family.caps();
+    let is_qwen4_dense = family == FamilyId::Qwen4Dense;
+    let is_qwen4 = family.is_qwen4();
+    let is_inkling2 = family == FamilyId::Inkling;
     let inkling2_config = if is_inkling2 { formats::inkling2_config(checkpoint).ok() } else { None };
-    let is_muse_glimmer = formats::is_muse_glimmer(checkpoint);
-    let is_glm5next = formats::is_glm5next(checkpoint);
+    let is_muse_glimmer = family == FamilyId::MuseGlimmer;
+    let muse_glimmer_config = if is_muse_glimmer { formats::muse_glimmer_config(checkpoint).ok() } else { None };
+    let is_glm5next = family == FamilyId::Glm;
     let mut glm5next_config = if is_glm5next { formats::glm5next_config(checkpoint).ok() } else { None };
-    let is_deepseekv41 = formats::is_deepseekv41(checkpoint);
+    let is_deepseekv41 = family == FamilyId::DeepseekV41;
     let deepseekv41_config = if is_deepseekv41 { formats::deepseekv41_config(checkpoint).ok() } else { None };
-    // Qwen4-27B dense has no PLE table (has_ple=false); never charge stray files as PLE overhead.
-    let ple_bytes = if is_qwen4_dense || is_deepseekv41 { 0 } else { ple_sidecar_bytes(checkpoint).unwrap_or(0) };
+    // Only families with a PLE n-gram table charge PLE sidecar bytes.
+    let ple_bytes = if caps.has_ple_table { ple_sidecar_bytes(checkpoint).unwrap_or(0) } else { 0 };
 
     let mut weights_bytes: u64 = 0;
     let mut routed_expert_bytes: u64 = 0;
@@ -1171,28 +1170,32 @@ fn measure_storage(
     let pool_bf16 = !exact && (pool == "1" || (matches!(pool, "" | "auto") && exl3));
     let eff_kv = if exact || is_qwen4_dense { KvCacheLayout::Fp16 } else { kv_layout };
     let storage = SlotStorage { pending_rows, compact, pool_bf16, window, kv_layout: eff_kv, has_mtp };
-    let slot_256k_bytes = if is_deepseekv41 {
-        deepseekv41_config
+    let slot_256k_bytes = match family {
+        FamilyId::DeepseekV41 => deepseekv41_config
             .as_ref()
             .map(|cfg| memory_fit::deepseekv41_stream_bytes(cfg, CTX_DEFAULT, window != 0 && cfg.num_nextn_predict_layers > 0))
             .unwrap_or_else(|| {
                 let d = formats::DeepseekV41Config::flash_41(false);
                 memory_fit::deepseekv41_stream_bytes(&d, CTX_DEFAULT, true)
-            })
-    } else if is_glm5next {
-        glm5next_config
+            }),
+        FamilyId::Glm => glm5next_config
             .as_ref()
             .map(|cfg| memory_fit::glm5next_stream_bytes(cfg, CTX_DEFAULT, window != 0 && cfg.num_nextn_predict_layers > 0))
             .unwrap_or_else(|| {
                 let d = formats::Glm5NextConfig::flash_53(true);
                 memory_fit::glm5next_stream_bytes(&d, CTX_DEFAULT, window != 0)
-            })
-    } else if is_qwen4_dense {
-        formats::qwen4_dense_config(checkpoint)
+            }),
+        FamilyId::MuseGlimmer => muse_glimmer_config
+            .as_ref()
+            .map(|cfg| memory_fit::muse_glimmer_stream_bytes(cfg, CTX_DEFAULT))
+            .unwrap_or_else(|| {
+                let d = formats::MuseGlimmerConfig::model_15_30b();
+                memory_fit::muse_glimmer_stream_bytes(&d, CTX_DEFAULT)
+            }),
+        FamilyId::Qwen4Dense => formats::qwen4_dense_config(checkpoint)
             .map(|cfg| storage.dense_slot_bytes(&cfg, CTX_DEFAULT, CTX_DEFAULT))
-            .unwrap_or_else(|_| storage.moe_slot_bytes(true))
-    } else {
-        storage.moe_slot_bytes(is_qwen4)
+            .unwrap_or_else(|_| storage.moe_slot_bytes(true)),
+        _ => storage.moe_slot_bytes(is_qwen4),
     };
     if weights_bytes == 0 {
         if let Ok(entries) = fs::read_dir(checkpoint) {
@@ -1227,29 +1230,14 @@ fn measure_storage(
                 weights_bytes = weights_bytes.saturating_add(meta.len());
             }
         }
-        if vision
-            && !counted_vision_k6
-            && !is_hy4
-            && !is_inkling2
-            && !is_muse_glimmer
-            && !is_glm5next
-            && !is_deepseekv41
-        {
+        if vision && !counted_vision_k6 && caps.kv_pool == KvPoolKind::QsaPaged {
             // Standalone vision_k6.safetensors (~310 MiB) sits outside model.safetensors.index.json when added as a sidecar.
             if let Ok(meta) = fs::metadata(checkpoint.join("vision_k6.safetensors")) {
                 weights_bytes = weights_bytes.saturating_add(meta.len());
             }
         }
     }
-    let head_screen_on = !exact
-        && head_screen != "0"
-        && exl3
-        && !is_qwen4_dense
-        && !is_hy4
-        && !is_inkling2
-        && !is_muse_glimmer
-        && !is_glm5next
-        && !is_deepseekv41;
+    let head_screen_on = !exact && head_screen != "0" && exl3 && caps.kv_pool == KvPoolKind::QsaPaged && !is_qwen4_dense;
     // Inkling stores the padded projection, not just the 200,058 valid output scores.
     let head_screen_bytes = if inkling_exl3_head {
         head_screen_total_bytes(2304, 201_088)
@@ -1282,14 +1270,10 @@ fn measure_storage(
         weights_bytes,
         ple_bytes,
         head_screen_bytes,
-        is_qwen4,
-        is_qwen4_dense,
-        is_hy4,
-        is_inkling2,
+        family,
         inkling2_config,
-        is_glm5next,
+        muse_glimmer_config,
         glm5next_config,
-        is_deepseekv41,
         deepseekv41_config,
         slot_256k_bytes,
         mtp_window: window,
@@ -1306,11 +1290,17 @@ fn budget_bytes(host: &HostMemory, reclaim_kb: u64) -> Option<u64> {
     [host.mem_total_kb, available, host.hard_cap_kb].into_iter().flatten().min().map(|kb| kb.saturating_mul(1024))
 }
 
-/// QSA and Inkling planning, the PLE margin and final admission share one host cache allowance.
-pub fn effective_budget_bytes(host: &HostMemory) -> Option<u64> {
-    budget_bytes(host, 4 * KIB_PER_GIB)
+/// Return the effective UMA budget for `family` using its configured host cache reclaim allowance.
+pub fn budget_for_family(host: &HostMemory, family: FamilyId) -> Option<u64> {
+    budget_bytes(host, family.caps().budget_reclaim_gib * KIB_PER_GIB)
 }
 
+/// QSA and Inkling planning, the PLE margin and final admission share one host cache allowance.
+pub fn effective_budget_bytes(host: &HostMemory) -> Option<u64> {
+    budget_for_family(host, FamilyId::Qwen4Moe)
+}
+
+#[cfg(test)]
 fn admission_budget_bytes(host: &HostMemory) -> Option<u64> {
     budget_bytes(host, 0)
 }
@@ -1389,8 +1379,8 @@ fn paged_qsa_bytes(
             (layers, dim, layers.saturating_mul(kv.saturating_add(pool)))
         }
         None => {
-            let layers = if fp.is_qwen4 { 10 } else { 12 };
-            let dim = if fp.is_qwen4_dense { 256 } else { 128 };
+            let layers = if fp.family.is_qwen4() { 10 } else { 12 };
+            let dim = if fp.family == FamilyId::Qwen4Dense { 256 } else { 128 };
             let page = qwen4_unified_kv_page_bytes(layers, dim, storage.kv_layout, storage.pool_bf16);
             (layers, dim, page)
         }
@@ -1413,16 +1403,18 @@ impl QsaLayout {
     pub fn budget(self, checkpoint: &Path, fp: &CheckpointFootprint, storage: SlotStorage, moe: MoeFit) -> UmaBudget {
         let streams = self.streams.max(1) as u64;
         let ctx = self.ctx.clamp(1, crate::rope::ROPE_MAX_POSITIONS);
-        let dense = if fp.is_qwen4_dense { formats::qwen4_dense_config(checkpoint).ok() } else { None };
+        let is_qwen4 = fp.family.is_qwen4();
+        let is_qwen4_dense = fp.family == FamilyId::Qwen4Dense;
+        let dense = if is_qwen4_dense { formats::qwen4_dense_config(checkpoint).ok() } else { None };
         let private = |rows| match &dense {
             Some(cfg) => {
                 let mtp = if storage.has_mtp { mtp_rows(ctx, storage.window).min(rows) } else { 0 };
                 cfg.private_slot_bytes(storage.pool_bf16, storage.compact, mtp)
             }
-            None => storage.private_slot_bytes(fp.is_qwen4, rows, ctx),
+            None => storage.private_slot_bytes(is_qwen4, rows, ctx),
         };
         let mut state = fp.head_screen_bytes
-            .saturating_add(if fp.is_qwen4_dense { 0 } else { moe.stage_bytes(fp.is_qwen4) })
+            .saturating_add(if is_qwen4_dense { 0 } else { moe.stage_bytes(is_qwen4) })
             .saturating_add(if self.vision { QWEN_VISION_SCRATCH_BYTES } else { 0 });
         let (kv, kv_label) = if self.static_backend || self.short_streams > 0 {
             let short = self.short_streams.clamp(0, self.streams.max(1)) as u64;
@@ -1430,7 +1422,7 @@ impl QsaLayout {
             let sc = self.short_ctx.clamp(0, ctx) + crate::sched::batch::PASS_ROWS;
             let trunk = |rows| match &dense {
                 Some(cfg) => cfg.trunk_bytes(rows, storage.pool_bf16, storage.compact),
-                None => storage.trunk_bytes(fp.is_qwen4, rows),
+                None => storage.trunk_bytes(is_qwen4, rows),
             };
             let slots = |a: u64, b: u64| full.saturating_mul(a).saturating_add(short.saturating_mul(b));
             state = state.saturating_add(slots(private(ctx), private(sc)));
@@ -1442,7 +1434,7 @@ impl QsaLayout {
             state = state.saturating_add(slots);
             (pool, label)
         };
-        let ple = if fp.is_qwen4_dense || self.ple_host_active { 0 } else { fp.ple_bytes };
+        let ple = if !fp.family.caps().has_ple_table || self.ple_host_active { 0 } else { fp.ple_bytes };
         UmaBudget {
             weights: fp.weights_bytes.saturating_add(ple), state_and_scratch: state, kv, kv_label,
             cache: (self.cache_mib.max(0) as u64).saturating_mul(BYTES_PER_MIB),
@@ -1483,7 +1475,7 @@ pub(super) struct ServeVisionCheck<'a> {
 // QSA prices the selected floor directly, including a one-segment override.
 pub(super) fn kv_floor_delta(fp: &CheckpointFootprint, ctx: i64, segments: u64) -> i64 {
     use super::glm5next_fit as glm;
-    if segments == 0 || fp.is_inkling2 || fp.is_hy4 {
+    if segments == 0 || matches!(fp.family, FamilyId::Inkling | FamilyId::MuseGlimmer | FamilyId::Hy4) {
         return 0;
     }
     let ctx = ctx.max(0) as u64;
@@ -1528,7 +1520,7 @@ fn check_serve_uma(req: &ServeVisionCheck<'_>, vision: bool) -> VisionUmaOutcome
         Ok(v) => v,
         Err(msg) => return VisionUmaOutcome::Refuse(msg),
     };
-    if fp.weights_bytes == 0 || fp.is_hy4 {
+    if fp.weights_bytes == 0 || fp.family == FamilyId::Hy4 {
         return VisionUmaOutcome::Fit;
     }
     let delta = kv_floor_delta(&fp, req.ctx, req.kv_min_segments);
@@ -1536,200 +1528,235 @@ fn check_serve_uma(req: &ServeVisionCheck<'_>, vision: bool) -> VisionUmaOutcome
     let short = req.short_streams.clamp(0, eff_streams);
     let full = eff_streams - short;
     let layout = if vision { "layout with vision" } else { "text-only layout" };
-    if fp.is_inkling2 {
-        // Direct and serial starts bypass the default ladder. Check the final split slots too.
-        let Some(budget) = effective_budget_bytes(req.host) else { return VisionUmaOutcome::Fit };
-        let Some(cfg) = &fp.inkling2_config else {
-            return VisionUmaOutcome::Refuse("Inkling 2 needs a valid config.json".into());
-        };
-        let reserve = req.reserve_override_mib.unwrap_or_else(|| reserve_mib_for_class(req.host.class));
-        let exact = std::env::var("CRUCIBLE_EXACT").as_deref() == Ok("1");
-        let layout = UmaDefaults {
-            class: req.host.class, streams: eff_streams, ctx: req.ctx, short_streams: short,
-            short_ctx: req.short_ctx, conversation_cache_mib: req.cache_mib, host_reserve_mib: reserve,
-        };
-        return match layout.inkling_fit(budget, &fp, cfg, moe, exact) {
-            Ok(_) => VisionUmaOutcome::Fit,
-            Err(need) => VisionUmaOutcome::Refuse(format!(
-                "Inkling 2 UMA memory fit refused: layout needs {:.1} GiB, exceeding {:.1} GiB budget. \
-                 Lower --streams, --ctx or --conversation-cache-mib.",
-                need as f64 / BYTES_PER_GIB as f64, budget as f64 / BYTES_PER_GIB as f64,
-            )),
-        };
-    }
-    if fp.is_deepseekv41 {
-        let (Some(budget), Some(ref cfg)) = (glm5next_budget_bytes(req.host), &fp.deepseekv41_config) else {
-            return VisionUmaOutcome::Fit;
-        };
-        let reserve_mib = req.reserve_override_mib.unwrap_or(DEEPSEEKV41_RESERVE_MIB_128G);
-        let reserve_bytes = (reserve_mib.max(0) as u64).saturating_mul(BYTES_PER_MIB).saturating_add_signed(delta);
-        let prefill = moe.prefill.unwrap_or(0);
-        let include_mtp = req.mtp_window != 0 && cfg.num_nextn_predict_layers > 0;
-        let Err(need) = memory_fit::deepseekv41_layout_fits_uma_with_vision(
-            budget,
-            fp.weights_bytes,
-            reserve_bytes,
-            cfg,
-            full,
-            req.ctx,
-            short,
-            req.short_ctx,
-            req.cache_mib,
-            prefill,
-            include_mtp,
-            vision,
-        ) else {
-            return VisionUmaOutcome::Fit;
-        };
-        let msg = if vision {
-            format!(
-                "DeepSeek-V4.1 UMA memory fit refused: layout with vision needs {:.1} GiB, exceeding {:.1} GiB {} budget. \
-                 Use --no-vision or lower --prefill, --streams, --ctx or --conversation-cache-mib.",
-                need as f64 / BYTES_PER_GIB as f64,
-                budget as f64 / BYTES_PER_GIB as f64,
-                req.host.class.label()
-            )
-        } else {
-            format!(
-                "DeepSeek-V4.1 UMA memory fit refused: text-only layout needs {:.1} GiB, exceeding {:.1} GiB {} budget. \
-                 Lower --prefill, --streams, --ctx or --conversation-cache-mib.",
-                need as f64 / BYTES_PER_GIB as f64,
-                budget as f64 / BYTES_PER_GIB as f64,
-                req.host.class.label()
-            )
-        };
-        if !vision {
-            return VisionUmaOutcome::Refuse(msg);
+    match fp.family {
+        FamilyId::Hy4 | FamilyId::NemoChonk => VisionUmaOutcome::Fit,
+        FamilyId::Inkling => {
+            // Direct and serial starts bypass the default ladder. Check the final split slots too.
+            let Some(budget) = budget_for_family(req.host, fp.family) else { return VisionUmaOutcome::Fit };
+            let Some(cfg) = &fp.inkling2_config else {
+                return VisionUmaOutcome::Refuse("Inkling 2 needs a valid config.json".into());
+            };
+            let reserve = req.reserve_override_mib.unwrap_or_else(|| reserve_mib_for_class(req.host.class));
+            let exact = std::env::var("CRUCIBLE_EXACT").as_deref() == Ok("1");
+            let layout = UmaDefaults {
+                class: req.host.class, streams: eff_streams, ctx: req.ctx, short_streams: short,
+                short_ctx: req.short_ctx, conversation_cache_mib: req.cache_mib, host_reserve_mib: reserve,
+            };
+            match layout.inkling_fit(budget, &fp, cfg, moe, exact) {
+                Ok(_) => VisionUmaOutcome::Fit,
+                Err(need) => VisionUmaOutcome::Refuse(format!(
+                    "Inkling 2 UMA memory fit refused: layout needs {:.1} GiB, exceeding {:.1} GiB budget. \
+                     Lower --streams, --ctx or --conversation-cache-mib.",
+                    need as f64 / BYTES_PER_GIB as f64, budget as f64 / BYTES_PER_GIB as f64,
+                )),
+            }
         }
-        let (fp_txt, _, _) = match measure_checkpoint_for_run(
-            req.checkpoint,
-            req.mtp_window,
-            req.kv_cache_dtype,
-            req.moe_base,
-            false,
-            req.expert_stream,
-        ) {
-            Ok(v) => v,
-            Err(msg) => return VisionUmaOutcome::Refuse(msg),
-        };
-        if memory_fit::deepseekv41_layout_fits_uma_with_vision(
-            budget,
-            fp_txt.weights_bytes,
-            reserve_bytes,
-            cfg,
-            full,
-            req.ctx,
-            short,
-            req.short_ctx,
-            req.cache_mib,
-            prefill,
-            include_mtp,
-            false,
-        )
-        .is_ok()
-        {
-            return VisionUmaOutcome::DegradeToText(msg);
+        FamilyId::MuseGlimmer => {
+            let Some(budget) = budget_for_family(req.host, fp.family) else { return VisionUmaOutcome::Fit };
+            let Some(cfg) = &fp.muse_glimmer_config else {
+                return VisionUmaOutcome::Refuse("Muse-Glimmer needs a valid config.json".into());
+            };
+            let reserve_mib = req.reserve_override_mib.unwrap_or_else(|| reserve_mib_for_class(req.host.class));
+            let reserve_bytes = (reserve_mib.max(0) as u64).saturating_mul(BYTES_PER_MIB);
+            match memory_fit::muse_glimmer_layout_fits_uma_with_prefill(
+                budget,
+                fp.weights_bytes,
+                reserve_bytes,
+                cfg,
+                full,
+                req.ctx,
+                short,
+                req.short_ctx,
+                req.cache_mib,
+                moe.prefill.unwrap_or(0),
+                moe.dflash,
+            ) {
+                Ok(_) => VisionUmaOutcome::Fit,
+                Err(need) => VisionUmaOutcome::Refuse(format!(
+                    "Muse-Glimmer UMA memory fit refused: layout needs {:.1} GiB, exceeding {:.1} GiB {} budget. \
+                     Lower --streams, --ctx or --conversation-cache-mib.",
+                    need as f64 / BYTES_PER_GIB as f64,
+                    budget as f64 / BYTES_PER_GIB as f64,
+                    req.host.class.label(),
+                )),
+            }
         }
-        return VisionUmaOutcome::Refuse(msg);
-    }
-    if fp.is_glm5next {
-        let (Some(budget), Some(ref cfg)) = (glm5next_budget_bytes(req.host), &fp.glm5next_config) else {
-            return VisionUmaOutcome::Fit;
-        };
-        let reserve_mib = req.reserve_override_mib.unwrap_or_else(|| reserve_mib_for_class(req.host.class));
-        let reserve_bytes = (reserve_mib.max(0) as u64).saturating_mul(BYTES_PER_MIB).saturating_add_signed(delta);
-        let run = memory_fit::GlmRun {
-            prefill: moe.prefill.unwrap_or(0),
-            mtp: req.mtp_window != 0,
-            vision,
-            ..Default::default()
-        };
-        let Err(need) = memory_fit::glm5next_layout_fits_uma(
-            budget,
-            fp.weights_bytes,
-            reserve_bytes,
-            cfg,
-            full,
-            req.ctx,
-            short,
-            req.short_ctx,
-            req.cache_mib,
-            run,
-        ) else {
-            return VisionUmaOutcome::Fit;
-        };
-        let msg = if vision {
-            format!(
-                "GLM-5.3-Flash UMA memory fit refused: layout with vision needs {:.1} GiB, exceeding {:.1} GiB {} budget. \
-                 Use --no-vision or lower --prefill, --streams, --ctx or --conversation-cache-mib.",
-                need as f64 / BYTES_PER_GIB as f64,
-                budget as f64 / BYTES_PER_GIB as f64,
-                req.host.class.label()
+        FamilyId::DeepseekV41 => {
+            let (Some(budget), Some(ref cfg)) = (budget_for_family(req.host, fp.family), &fp.deepseekv41_config) else {
+                return VisionUmaOutcome::Fit;
+            };
+            let reserve_mib = req.reserve_override_mib.unwrap_or(DEEPSEEKV41_RESERVE_MIB_128G);
+            let reserve_bytes = (reserve_mib.max(0) as u64).saturating_mul(BYTES_PER_MIB).saturating_add_signed(delta);
+            let prefill = moe.prefill.unwrap_or(0);
+            let include_mtp = req.mtp_window != 0 && cfg.num_nextn_predict_layers > 0;
+            let Err(need) = memory_fit::deepseekv41_layout_fits_uma_with_vision(
+                budget,
+                fp.weights_bytes,
+                reserve_bytes,
+                cfg,
+                full,
+                req.ctx,
+                short,
+                req.short_ctx,
+                req.cache_mib,
+                prefill,
+                include_mtp,
+                vision,
+            ) else {
+                return VisionUmaOutcome::Fit;
+            };
+            let msg = if vision {
+                format!(
+                    "DeepSeek-V4.1 UMA memory fit refused: layout with vision needs {:.1} GiB, exceeding {:.1} GiB {} budget. \
+                     Use --no-vision or lower --prefill, --streams, --ctx or --conversation-cache-mib.",
+                    need as f64 / BYTES_PER_GIB as f64,
+                    budget as f64 / BYTES_PER_GIB as f64,
+                    req.host.class.label()
+                )
+            } else {
+                format!(
+                    "DeepSeek-V4.1 UMA memory fit refused: text-only layout needs {:.1} GiB, exceeding {:.1} GiB {} budget. \
+                     Lower --prefill, --streams, --ctx or --conversation-cache-mib.",
+                    need as f64 / BYTES_PER_GIB as f64,
+                    budget as f64 / BYTES_PER_GIB as f64,
+                    req.host.class.label()
+                )
+            };
+            if !vision {
+                return VisionUmaOutcome::Refuse(msg);
+            }
+            let (fp_txt, _, _) = match measure_checkpoint_for_run(
+                req.checkpoint,
+                req.mtp_window,
+                req.kv_cache_dtype,
+                req.moe_base,
+                false,
+                req.expert_stream,
+            ) {
+                Ok(v) => v,
+                Err(msg) => return VisionUmaOutcome::Refuse(msg),
+            };
+            if memory_fit::deepseekv41_layout_fits_uma_with_vision(
+                budget,
+                fp_txt.weights_bytes,
+                reserve_bytes,
+                cfg,
+                full,
+                req.ctx,
+                short,
+                req.short_ctx,
+                req.cache_mib,
+                prefill,
+                include_mtp,
+                false,
             )
-        } else {
-            format!(
-                "GLM-5.3-Flash UMA memory fit refused: text-only layout needs {:.1} GiB, exceeding {:.1} GiB {} budget. \
-                 Lower --prefill, --streams, --ctx or --conversation-cache-mib.",
-                need as f64 / BYTES_PER_GIB as f64,
-                budget as f64 / BYTES_PER_GIB as f64,
-                req.host.class.label()
+            .is_ok()
+            {
+                return VisionUmaOutcome::DegradeToText(msg);
+            }
+            VisionUmaOutcome::Refuse(msg)
+        }
+        FamilyId::Glm => {
+            let (Some(budget), Some(ref cfg)) = (budget_for_family(req.host, fp.family), &fp.glm5next_config) else {
+                return VisionUmaOutcome::Fit;
+            };
+            let reserve_mib = req.reserve_override_mib.unwrap_or_else(|| reserve_mib_for_class(req.host.class));
+            let reserve_bytes = (reserve_mib.max(0) as u64).saturating_mul(BYTES_PER_MIB).saturating_add_signed(delta);
+            let run = memory_fit::GlmRun {
+                prefill: moe.prefill.unwrap_or(0),
+                mtp: req.mtp_window != 0,
+                vision,
+                ..Default::default()
+            };
+            let Err(need) = memory_fit::glm5next_layout_fits_uma(
+                budget,
+                fp.weights_bytes,
+                reserve_bytes,
+                cfg,
+                full,
+                req.ctx,
+                short,
+                req.short_ctx,
+                req.cache_mib,
+                run,
+            ) else {
+                return VisionUmaOutcome::Fit;
+            };
+            let msg = if vision {
+                format!(
+                    "GLM-5.3-Flash UMA memory fit refused: layout with vision needs {:.1} GiB, exceeding {:.1} GiB {} budget. \
+                     Use --no-vision or lower --prefill, --streams, --ctx or --conversation-cache-mib.",
+                    need as f64 / BYTES_PER_GIB as f64,
+                    budget as f64 / BYTES_PER_GIB as f64,
+                    req.host.class.label()
+                )
+            } else {
+                format!(
+                    "GLM-5.3-Flash UMA memory fit refused: text-only layout needs {:.1} GiB, exceeding {:.1} GiB {} budget. \
+                     Lower --prefill, --streams, --ctx or --conversation-cache-mib.",
+                    need as f64 / BYTES_PER_GIB as f64,
+                    budget as f64 / BYTES_PER_GIB as f64,
+                    req.host.class.label()
+                )
+            };
+            if !vision {
+                return VisionUmaOutcome::Refuse(msg);
+            }
+            let run_txt = memory_fit::GlmRun { vision: false, ..run };
+            if memory_fit::glm5next_layout_fits_uma(
+                budget,
+                fp.weights_bytes,
+                reserve_bytes,
+                cfg,
+                full,
+                req.ctx,
+                short,
+                req.short_ctx,
+                req.cache_mib,
+                run_txt,
             )
-        };
-        if !vision {
-            return VisionUmaOutcome::Refuse(msg);
+            .is_ok()
+            {
+                return VisionUmaOutcome::DegradeToText(msg);
+            }
+            VisionUmaOutcome::Refuse(msg)
         }
-        let run_txt = memory_fit::GlmRun { vision: false, ..run };
-        if memory_fit::glm5next_layout_fits_uma(
-            budget,
-            fp.weights_bytes,
-            reserve_bytes,
-            cfg,
-            full,
-            req.ctx,
-            short,
-            req.short_ctx,
-            req.cache_mib,
-            run_txt,
-        )
-        .is_ok()
-        {
-            return VisionUmaOutcome::DegradeToText(msg);
+        FamilyId::FlashNext | FamilyId::Qwen4Moe | FamilyId::Qwen4Dense | FamilyId::Unknown => {
+            let Some(budget) = budget_for_family(req.host, fp.family) else {
+                return VisionUmaOutcome::Fit;
+            };
+            let reserve_mib = req.reserve_override_mib.unwrap_or_else(|| reserve_mib_for_class(req.host.class));
+            let qsa = QsaLayout {
+                streams: eff_streams, ctx: req.ctx, short_streams: short, short_ctx: req.short_ctx,
+                static_backend: req.static_backend, kv_min_segments: req.kv_min_segments,
+                cache_mib: req.cache_mib, reserve_mib, ple_host_active: req.ple_host_active, vision,
+            };
+            let need = qsa.budget(req.checkpoint, &fp, storage, moe);
+            if need.total() <= budget {
+                return VisionUmaOutcome::Fit;
+            }
+            let msg = need.refusal(&format!("UMA memory fit: {layout}"), budget);
+            if !vision {
+                return VisionUmaOutcome::Refuse(msg);
+            }
+            let (fp_txt, storage_txt, moe_txt) = match measure_checkpoint_for_run(
+                req.checkpoint,
+                req.mtp_window,
+                req.kv_cache_dtype,
+                req.moe_base,
+                false,
+                req.expert_stream,
+            ) {
+                Ok(v) => v,
+                Err(msg) => return VisionUmaOutcome::Refuse(msg),
+            };
+            let text = QsaLayout { vision: false, ..qsa };
+            if text.budget(req.checkpoint, &fp_txt, storage_txt, moe_txt).total() <= budget {
+                VisionUmaOutcome::DegradeToText(msg)
+            } else {
+                VisionUmaOutcome::Refuse(msg)
+            }
         }
-        return VisionUmaOutcome::Refuse(msg);
-    }
-    let Some(budget) = effective_budget_bytes(req.host) else {
-        return VisionUmaOutcome::Fit;
-    };
-    let reserve_mib = req.reserve_override_mib.unwrap_or_else(|| reserve_mib_for_class(req.host.class));
-    let qsa = QsaLayout {
-        streams: eff_streams, ctx: req.ctx, short_streams: short, short_ctx: req.short_ctx,
-        static_backend: req.static_backend, kv_min_segments: req.kv_min_segments,
-        cache_mib: req.cache_mib, reserve_mib, ple_host_active: req.ple_host_active, vision,
-    };
-    let need = qsa.budget(req.checkpoint, &fp, storage, moe);
-    if need.total() <= budget {
-        return VisionUmaOutcome::Fit;
-    }
-    let msg = need.refusal(&format!("UMA memory fit: {layout}"), budget);
-    if !vision {
-        return VisionUmaOutcome::Refuse(msg);
-    }
-    let (fp_txt, storage_txt, moe_txt) = match measure_checkpoint_for_run(
-        req.checkpoint,
-        req.mtp_window,
-        req.kv_cache_dtype,
-        req.moe_base,
-        false,
-        req.expert_stream,
-    ) {
-        Ok(v) => v,
-        Err(msg) => return VisionUmaOutcome::Refuse(msg),
-    };
-    let text = QsaLayout { vision: false, ..qsa };
-    if text.budget(req.checkpoint, &fp_txt, storage_txt, moe_txt).total() <= budget {
-        VisionUmaOutcome::DegradeToText(msg)
-    } else {
-        VisionUmaOutcome::Refuse(msg)
     }
 }
 
@@ -1906,7 +1933,7 @@ pub fn recommend_muse_glimmer_defaults(
 
 /// The GLM layout already includes the reserve. Do not borrow another 4 GiB from it.
 pub fn glm5next_budget_bytes(host: &HostMemory) -> Option<u64> {
-    admission_budget_bytes(host)
+    budget_for_family(host, FamilyId::Glm)
 }
 
 // Match Glm5NextHeadQ2Bytes: one uint4 and one FP16 scale per 64 values, shared by all slots and MTP.
@@ -2072,12 +2099,11 @@ fn recommend_deepseekv41_defaults(
 /// Returns `None` for Hy4 checkpoints (single-slot fixed contract).
 pub fn recommend_defaults(host: &HostMemory, ckpt: &CheckpointFootprint, ple_host: bool) -> Option<UmaDefaults> {
     let moe = MoeFit::resolve(None, None, false);
-    let vision = if ckpt.is_deepseekv41 {
-        ckpt.deepseekv41_config.as_ref().is_some_and(|c| c.has_vision)
-    } else if ckpt.is_glm5next {
-        ckpt.glm5next_config.as_ref().is_some_and(|c| c.vision.is_some())
-    } else {
-        !ckpt.is_inkling2 && !ckpt.is_hy4
+    let vision = match ckpt.family {
+        FamilyId::DeepseekV41 => ckpt.deepseekv41_config.as_ref().is_some_and(|c| c.has_vision),
+        FamilyId::Glm => ckpt.glm5next_config.as_ref().is_some_and(|c| c.vision.is_some()),
+        FamilyId::Inkling | FamilyId::MuseGlimmer | FamilyId::Hy4 => false,
+        _ => true,
     };
     let run = memory_fit::GlmRun {
         mtp: ckpt.mtp_window != 0,
@@ -2101,12 +2127,12 @@ pub(super) fn recommend_with_run(
     reserve_override_mib: Option<i64>,
     full_cache_mib: i64,
 ) -> Option<UmaDefaults> {
-    if ckpt.is_hy4 {
+    if ckpt.family == FamilyId::Hy4 {
         return None;
     }
-    let Some(budget_bytes) = effective_budget_bytes(host) else {
+    let Some(budget_bytes) = budget_for_family(host, ckpt.family) else {
         let mut defaults = full_128g_defaults(host.class, full_cache_mib);
-        if ckpt.is_deepseekv41 || ckpt.is_glm5next || ckpt.is_inkling2 {
+        if matches!(ckpt.family, FamilyId::DeepseekV41 | FamilyId::Glm | FamilyId::Inkling | FamilyId::MuseGlimmer) {
             defaults.conversation_cache_mib = super::run::OTHER_BATCH_CACHE_MIB;
         }
         if let Some(r) = reserve_override_mib {
@@ -2115,35 +2141,46 @@ pub(super) fn recommend_with_run(
         return Some(defaults);
     };
     let reserve_mib = reserve_override_mib.unwrap_or_else(|| reserve_mib_for_class(host.class));
-    if ckpt.is_deepseekv41 {
-        let budget = glm5next_budget_bytes(host)?;
-        return Some(recommend_deepseekv41_defaults(host, ckpt, budget, run.prefill, run.vision, reserve_override_mib));
+    match ckpt.family {
+        FamilyId::DeepseekV41 => {
+            return Some(recommend_deepseekv41_defaults(
+                host, ckpt, budget_bytes, run.prefill, run.vision, reserve_override_mib,
+            ));
+        }
+        FamilyId::Glm => {
+            return Some(recommend_glm5next_defaults(run, host, ckpt, budget_bytes, reserve_mib));
+        }
+        FamilyId::Inkling => {
+            return Some(recommend_inkling2_defaults(moe, run.exact, host, ckpt, budget_bytes, reserve_mib));
+        }
+        FamilyId::MuseGlimmer => {
+            let cfg = ckpt.muse_glimmer_config.clone().unwrap_or_else(formats::MuseGlimmerConfig::model_15_30b);
+            return Some(recommend_muse_glimmer_defaults_inner(
+                moe.dflash, host, &cfg, ckpt.weights_bytes, budget_bytes, reserve_mib, moe.prefill.unwrap_or(0),
+            ));
+        }
+        _ => {}
     }
-    if ckpt.is_glm5next {
-        let budget = glm5next_budget_bytes(host)?;
-        return Some(recommend_glm5next_defaults(run, host, ckpt, budget, reserve_mib));
-    }
-    if ckpt.is_inkling2 {
-        return Some(recommend_inkling2_defaults(moe, run.exact, host, ckpt, budget_bytes, reserve_mib));
-    }
+    let is_qwen4 = ckpt.family.is_qwen4();
+    let is_qwen4_dense = ckpt.family == FamilyId::Qwen4Dense;
     // Under CRUCIBLE_PLE_HOST=1, ngram_embedding.safetensors is demand-paged from disk in the OS page cache
     // (reclaimable, already reflected in MemAvailable), not pinned GPU VRAM. Only charge ple_bytes when the
     // table is GPU-resident (ple_host == false).
-    let ple_overhead = if !ckpt.is_qwen4_dense && !ple_host && ckpt.ple_bytes > 0 { ckpt.ple_bytes } else { 0 };
+    let ple_overhead = if ckpt.family.caps().has_ple_table && !ple_host && ckpt.ple_bytes > 0 { ckpt.ple_bytes } else { 0 };
     let vision_scratch = if run.vision { QWEN_VISION_SCRATCH_BYTES } else { 0 };
     let fixed_bytes = ckpt
         .weights_bytes
         .saturating_add(ple_overhead)
         .saturating_add(ckpt.head_screen_bytes)
         .saturating_add(vision_scratch)
-        .saturating_add(if ckpt.is_qwen4_dense { 0 } else { moe.stage_bytes(ckpt.is_qwen4) })
+        .saturating_add(if is_qwen4_dense { 0 } else { moe.stage_bytes(is_qwen4) })
         .saturating_add((reserve_mib as u64).saturating_mul(BYTES_PER_MIB));
     let headroom = budget_bytes.saturating_sub(fixed_bytes);
     // Choose concurrency conservatively: allow simultaneous full contexts, including the wide-stream
     // scratch cushion. Only admission and the cache margin price the actual shared pool.
     let slot_bytes = if ckpt.slot_256k_bytes > 0 {
         ckpt.slot_256k_bytes
-    } else if ckpt.is_qwen4 {
+    } else if is_qwen4 {
         qwen4_moe_slot_256k_bytes(true)
     } else {
         flashnext_slot_256k_bytes(true)
@@ -2153,7 +2190,7 @@ pub(super) fn recommend_with_run(
     let full_headroom = headroom.saturating_sub((full_cache_mib as u64) * BYTES_PER_MIB);
     // Four dense slots also need the scratch margin, independent of the snapshot budget.
     let four_need = slot_bytes.saturating_mul(4)
-        .saturating_add(if ckpt.is_qwen4_dense { WIDE_STREAM_SCRATCH_CUSHION_BYTES } else { 0 });
+        .saturating_add(if is_qwen4_dense { WIDE_STREAM_SCRATCH_CUSHION_BYTES } else { 0 });
     let short_need = slot_bytes.saturating_mul(3)
         .saturating_add((CONVERSATION_CACHE_MIB_DEFAULT as u64) * BYTES_PER_MIB);
     match host.class {
@@ -2208,7 +2245,7 @@ pub(super) fn recommend_with_run(
         MemoryClass::Mid96G => {
             // 96 GB Strix Halo: compact Qwen4 MoE packs (~20-26 GB weights, demand-paged PLE) can fit 6-8 full
             // 256K streams; dense ~14-18 GB packs fit 4 full 256K streams; larger packs step down smoothly.
-            if ckpt.is_qwen4 && !ckpt.is_qwen4_dense && ckpt.weights_bytes > 0 {
+            if is_qwen4 && !is_qwen4_dense && ckpt.weights_bytes > 0 {
                 for &streams in &[8i64, 6, 4] {
                     let cushion = if streams > 4 { WIDE_STREAM_SCRATCH_CUSHION_BYTES } else { 0 };
                     let need = slot_bytes.saturating_mul(streams as u64).saturating_add(cushion);
@@ -2225,7 +2262,7 @@ pub(super) fn recommend_with_run(
                     }
                 }
             }
-            if ckpt.is_qwen4_dense && ckpt.weights_bytes > 0 && full_headroom >= four_need {
+            if is_qwen4_dense && ckpt.weights_bytes > 0 && full_headroom >= four_need {
                 Some(UmaDefaults {
                     class: host.class,
                     streams: 4,
@@ -2235,7 +2272,7 @@ pub(super) fn recommend_with_run(
                     conversation_cache_mib: full_cache_mib,
                     host_reserve_mib: reserve_mib,
                 })
-            } else if ckpt.is_qwen4 && ckpt.weights_bytes > 0 && headroom >= short_need {
+            } else if is_qwen4 && ckpt.weights_bytes > 0 && headroom >= short_need {
                 Some(UmaDefaults {
                     class: host.class,
                     streams: 3,
@@ -2355,8 +2392,8 @@ mod tests {
             let model = ["qwen4_moe", "qwen4", "qwen4_exp"][family];
             fs::write(dir.join("config.json"), format!(r#"{{"model_type":"{model}","hidden_size":2048}}"#)).unwrap();
             let mut fp = measure_checkpoint_with(&dir, compact);
-            prop_assert_eq!(fp.is_qwen4_dense, family == 1);
-            prop_assert_eq!(fp.is_qwen4, family != 2);
+            prop_assert_eq!(fp.family == FamilyId::Qwen4Dense, family == 1);
+            prop_assert_eq!(fp.family.is_qwen4(), family != 2);
             fp.weights_bytes = 24 << 30;
             fp.ple_bytes = 10 << 30;
             let kind = if family == 1 { 0 } else { quant };
@@ -2931,14 +2968,10 @@ mod tests {
             weights_bytes: 20 * BYTES_PER_GIB,
             ple_bytes: 10 * BYTES_PER_GIB,
             head_screen_bytes: head_screen_total_bytes(2048, 248_320),
-            is_qwen4: true,
-            is_qwen4_dense: false,
-            is_hy4: false,
-            is_inkling2: false,
+            family: FamilyId::Qwen4Moe,
             inkling2_config: None,
-            is_glm5next: false,
+            muse_glimmer_config: None,
             glm5next_config: None,
-            is_deepseekv41: false,
             deepseekv41_config: None,
             slot_256k_bytes: qwen4_moe_slot_256k_bytes(true),
         };
@@ -2947,14 +2980,10 @@ mod tests {
             weights_bytes: 70 * BYTES_PER_GIB,
             ple_bytes: 10 * BYTES_PER_GIB,
             head_screen_bytes: head_screen_total_bytes(2560, 248_320),
-            is_qwen4: false,
-            is_qwen4_dense: false,
-            is_hy4: false,
-            is_inkling2: false,
+            family: FamilyId::FlashNext,
             inkling2_config: None,
-            is_glm5next: false,
+            muse_glimmer_config: None,
             glm5next_config: None,
-            is_deepseekv41: false,
             deepseekv41_config: None,
             slot_256k_bytes: flashnext_slot_256k_bytes(true),
         };
@@ -2963,14 +2992,10 @@ mod tests {
             weights_bytes: 20 * BYTES_PER_GIB,
             ple_bytes: 0,
             head_screen_bytes: 0,
-            is_qwen4: false,
-            is_qwen4_dense: false,
-            is_hy4: true,
-            is_inkling2: false,
+            family: FamilyId::Hy4,
             inkling2_config: None,
-            is_glm5next: false,
+            muse_glimmer_config: None,
             glm5next_config: None,
-            is_deepseekv41: false,
             deepseekv41_config: None,
             slot_256k_bytes: qwen4_moe_slot_256k_bytes(true),
         };
@@ -2987,14 +3012,10 @@ mod tests {
             weights_bytes: 37 * BYTES_PER_GIB,
             ple_bytes: 20 * BYTES_PER_GIB,
             head_screen_bytes: 0,
-            is_qwen4: true,
-            is_qwen4_dense: false,
-            is_hy4: false,
-            is_inkling2: false,
+            family: FamilyId::Qwen4Moe,
             inkling2_config: None,
-            is_glm5next: false,
+            muse_glimmer_config: None,
             glm5next_config: None,
-            is_deepseekv41: false,
             deepseekv41_config: None,
             slot_256k_bytes: SlotStorage { pending_rows: 8, compact: true, kv_layout: KvCacheLayout::Fp16, pool_bf16: false, window: 0, has_mtp: true }.moe_slot_bytes(true),
         };
@@ -3389,8 +3410,9 @@ mod tests {
             let mixed = QsaLayout {
                 streams: 3, ctx: 524_288, short_streams: 1, short_ctx: 32_768, ..Default::default()
             }.budget(&dir, &fp, storage, moe).total();
-            assert_eq!(mixed, moe.stage_bytes(fp.is_qwen4) + 2 * storage.serve_slot_bytes(fp.is_qwen4, 524_288, 524_288)
-                + storage.serve_slot_bytes(fp.is_qwen4, 32_768 + crate::sched::batch::PASS_ROWS, 524_288));
+            let is_qwen4 = fp.family.is_qwen4();
+            assert_eq!(mixed, moe.stage_bytes(is_qwen4) + 2 * storage.serve_slot_bytes(is_qwen4, 524_288, 524_288)
+                + storage.serve_slot_bytes(is_qwen4, 32_768 + crate::sched::batch::PASS_ROWS, 524_288));
             assert!(need(3, 524_288, 0) < mixed);
         }
         fs::remove_dir_all(dir).unwrap();
@@ -3654,6 +3676,80 @@ mod tests {
         .unwrap()
         .0;
         assert_eq!(cached.weights_bytes, norm + (512u64 << 20) + 16_384);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn muse_glimmer_check_serve_text_uma_uses_muse_glimmer_not_qsa() {
+        let dir = std::env::temp_dir().join(format!("crucible-uma-mg-text-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let weights = 18 * BYTES_PER_GIB;
+        fs::write(
+            dir.join("config.json"),
+            r#"{"model_type":"muse_glimmer","text_config":{"model_type":"muse_glimmer_text","hidden_size":6656,"intermediate_size":19968,"num_hidden_layers":52,"num_attention_heads":32,"num_key_value_heads":2,"head_dim":128,"vocab_size":202048,"sliding_window":2048,"max_position_embeddings":1048576}}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("model.safetensors.index.json"),
+            format!(r#"{{"metadata":{{"total_size":{weights}}}}}"#),
+        )
+        .unwrap();
+        let cfg = formats::muse_glimmer_config(&dir).unwrap();
+        let reserve_mib = 8192i64;
+        let exact_need = memory_fit::muse_glimmer_layout_fits_uma_with_prefill(
+            u64::MAX,
+            weights,
+            (reserve_mib as u64) * BYTES_PER_MIB,
+            &cfg,
+            4,
+            131_072,
+            0,
+            0,
+            2048,
+            0,
+            true,
+        )
+        .unwrap();
+        let need_kb = exact_need.div_ceil(1024);
+        let host_fit = HostMemory {
+            mem_total_kb: Some(need_kb),
+            mem_available_kb: Some(need_kb),
+            hard_cap_kb: None,
+            kfd_gfx: vec![],
+            class: MemoryClass::Full128G,
+        };
+        let host_tight = HostMemory {
+            mem_total_kb: Some(need_kb - 1),
+            mem_available_kb: Some(need_kb - 1),
+            hard_cap_kb: None,
+            kfd_gfx: vec![],
+            class: MemoryClass::Full128G,
+        };
+        let moe = MoeFit::resolve(None, None, true);
+        let make_req = |host| ServeVisionCheck {
+            checkpoint: &dir,
+            host,
+            mtp_window: 4096,
+            kv_cache_dtype: None,
+            moe_base: moe,
+            ple_host_active: false,
+            static_backend: false,
+            streams: 4,
+            ctx: 131_072,
+            short_streams: 0,
+            short_ctx: 0,
+            cache_mib: 2048,
+            reserve_override_mib: Some(reserve_mib),
+            kv_min_segments: 0,
+            expert_stream: None,
+        };
+        assert!(matches!(check_serve_text_uma(&make_req(&host_fit)), VisionUmaOutcome::Fit));
+        match check_serve_text_uma(&make_req(&host_tight)) {
+            VisionUmaOutcome::Refuse(msg) => assert!(msg.contains("Muse-Glimmer"), "msg={msg}"),
+            VisionUmaOutcome::Fit => panic!("expected Muse-Glimmer refusal at need-1 KiB"),
+            VisionUmaOutcome::DegradeToText(msg) => panic!("unexpected degrade: {msg}"),
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }

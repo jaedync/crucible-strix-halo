@@ -16,6 +16,7 @@ pub mod draft_capture;
 pub mod error;
 pub mod handler;
 pub mod hosts;
+pub mod identity;
 pub mod lenient;
 pub mod listener;
 pub mod looped;

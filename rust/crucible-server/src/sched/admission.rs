@@ -16,6 +16,15 @@ impl Admission {
     pub(super) fn new(limit: i64) -> Self {
         Self { pending: 0, limit, building: 0, reserved: 0 }
     }
+
+    /// Reserve pending tokens directly when a held continuation falls back to the waiting queue.
+    pub(super) fn try_reserve_pending(&mut self, tokens: i64) -> bool {
+        if tokens > self.limit - self.pending - self.reserved {
+            return false;
+        }
+        self.pending += tokens;
+        true
+    }
 }
 
 pub(super) struct Reservation<'a> {

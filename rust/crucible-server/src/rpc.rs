@@ -610,6 +610,7 @@ fn defaults_of(v: &Value) -> Result<crate::api::ServerDefaults, String> {
         },
         spec: i("spec", 7),
         max_spec: i("max_spec", 7),
+        sampled_spec_cap: crate::pyval::as_int(d.get("sampled_spec_cap")),
         presence_penalty: f("presence_penalty", 0.0),
         frequency_penalty: f("frequency_penalty", 0.0),
         repetition_penalty: f("repetition_penalty", 1.0),

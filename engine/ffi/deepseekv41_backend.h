@@ -479,6 +479,35 @@ inline uint64_t HashDsv41EngramTokenMap(std::span<const int> token_map) {
   return h == 0 ? 1u : h;
 }
 
+// The key of the --state-dir folder: spilled pages are valid only for the same checkpoint, geometry, DSpark layout and
+// tokenizer. The Engram rows, and so every KV row above them, depend on the token map that the server builds from
+// tokenizer.json. The map itself is not known yet when the session opens the folder, so the key holds the file's hash.
+// The map also enters the policy tenant of each page (Dsv41PolicyTenant).
+inline std::string Dsv41SpillIdentity(const std::string& checkpoint, int layers, bool dspark) {
+  const std::string tokenizer = Dsv41FindTokenizerJson(checkpoint);
+  std::string sha = "none";
+  if (!tokenizer.empty()) {
+    std::ifstream in(tokenizer, std::ios::binary);
+    crucible::Sha256 hash;
+    std::vector<char> buf(size_t{1} << 20);
+    while (in.read(buf.data(), std::streamsize(buf.size())) || in.gcount() > 0) {
+      hash.Update(reinterpret_cast<const uint8_t*>(buf.data()), size_t(in.gcount()));
+    }
+    if (!in.eof() || in.bad()) throw Failure(CRUCIBLE_E_CONFIG, "deepseekv41: --state-dir needs a readable tokenizer.json");
+    sha = hash.HexDigest();
+  }
+  return "deepseekv41-kv-v2|ckpt=" + checkpoint + "|layers=" + std::to_string(layers) + "|mtp=" + (dspark ? "1" : "0") +
+         "|tokenizer_sha256=" + sha;
+}
+
+// Refuses a request on a checkpoint with Engram layers before the server installs the token map: the forward would
+// throw and poison the session.
+inline void CheckDsv41EngramReady(const crucible::deepseekv41::EngramHashState& hash) {
+  if (hash.Ready()) return;
+  throw Failure(CRUCIBLE_E_CONFIG,
+                "deepseekv41 open: no Engram token map is installed; the checkpoint needs a tokenizer.json");
+}
+
 inline crucible::StateTenant Dsv41PolicyTenant(const crucible::StateTenant& tenant,
                                                const crucible::sampling::Phases& phases, uint64_t engram_map_gen) {
   const crucible::StateTenant base = crucible::PhaseTenant(tenant, phases);
@@ -987,6 +1016,7 @@ class DeepseekV41HostSession final : public DeepseekV41Session {
                                   ? std::numeric_limits<uint64_t>::max()
                                   : (prompt_len + extra_kv);
 
+    if (model_ && !slots_.empty()) CheckDsv41EngramReady(slots_.front().cpu_state.engram_hash);
     const bool exact_mode = crucible::NumericsExact();
     const bool needs_mtp = (dspark_ != nullptr && request.spec > 0);
     const auto policy = Dsv41ConversationPolicy(request, exact_mode, engram_map_gen_);

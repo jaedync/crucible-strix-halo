@@ -26,10 +26,11 @@ pub const COUNT_TOKENS_PATH: &str = "/v1/messages/count_tokens";
 pub const DRAIN_LIMIT_BYTES: u64 = 256 * 1024 * 1024;
 pub const MESSAGES_PATH: &str = "/v1/messages";
 pub const RESPONSES_PATH: &str = "/v1/responses";
-pub const LOGGED_PATHS: [&str; 13] = [
+pub const LOGGED_PATHS: [&str; 14] = [
     "/v1/chat/completions",
     "/v1/completions",
     "/v1/models",
+    "/v1/identity",
     "/v1/crucible/trace",
     "/v1/crucible/version",
     KV_POOL_RELEASE_PATH,
@@ -94,6 +95,26 @@ pub fn declared_length(headers: Option<&Headers>) -> Option<u64> {
         return None;
     }
     l.parse().ok()
+}
+
+/// Parse optional `?digest=full` or `?digest=manifest` on `GET /v1/identity`.
+pub fn identity_full_digest(query: &str) -> Result<bool, ApiError> {
+    let mut full = false;
+    for pair in query.split(['&', ';']) {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        if percent_decode(k) == "digest" {
+            let value = percent_decode(v);
+            match value.as_str() {
+                "full" => full = true,
+                "" | "manifest" => full = false,
+                _ => return Err(ApiError::param("digest must be 'full' or 'manifest'.", "digest")),
+            }
+        }
+    }
+    Ok(full)
 }
 
 /// http.trace_since
@@ -457,6 +478,14 @@ impl<'s> Handler<'s> {
         if path == "/v1/crucible/version" {
             let body = dict! {"object" => "crucible.version", "version" => crate::version::server_version(),
             "commit" => crate::version::server_commit()};
+            return self.wire.send_json(200, &Value::Dict(body), &[]);
+        }
+        if path == "/v1/identity" {
+            let full = identity_full_digest(query)?;
+            let body = match service.identity() {
+                Some(state) => state.to_response_dict(service, full),
+                None => crate::identity::fallback_response_dict(service),
+            };
             return self.wire.send_json(200, &Value::Dict(body), &[]);
         }
         if path == "/v1/crucible/kv-pool" {
@@ -1239,7 +1268,11 @@ impl<'s> Handler<'s> {
         let close = service.tokenizer.think_close_ids()?;
         let n = self.out().ids.len() as i64;
         let keep = (request.max_tokens - n).max(0) as usize;
-        let close = if service.tokenizer.flag("nemochonk") { shortest_close(close, keep) } else { close };
+        let end_id = match service.tokenizer.think_end_id() {
+            Value::Int(id) => Some(id),
+            _ => None,
+        };
+        let close = shortest_close(close, keep, end_id);
         let written: Vec<i64> = close.iter().take(keep).copied().collect();
         for token in &written {
             let t = *token;
@@ -1282,8 +1315,11 @@ impl<'s> Handler<'s> {
 }
 
 /// When the sentence leaves no answer token in room, the end token alone still lands the thought.
-fn shortest_close(mut close: Vec<i64>, room: usize) -> Vec<i64> {
+fn shortest_close(mut close: Vec<i64>, room: usize, end_id: Option<i64>) -> Vec<i64> {
     if close.len() > 1 && close.len() >= room {
+        if let Some(pos) = end_id.and_then(|e| close.iter().rposition(|&id| id == e)) {
+            return vec![close[pos]];
+        }
         close.drain(..close.len() - 1);
     }
     close

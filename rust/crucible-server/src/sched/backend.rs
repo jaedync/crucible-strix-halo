@@ -119,8 +119,8 @@ pub const ENGINE_KEEP_SWITCHES: [&str; 56] = [
 ];
 /// Opt-in server-only env var for per-request prefix-cache hit/miss telemetry logging (`--log-prefix-cache`).
 pub const LOG_PREFIX_CACHE_ENV: &str = "CRUCIBLE_LOG_PREFIX_CACHE";
-/// server/backend.py: SERVER_ONLY_VARIABLES (+ M3 plugin/root/re-exec server-only vars).
-pub const SERVER_ONLY_VARIABLES: [&str; 7] = [
+/// server/backend.py: SERVER_ONLY_VARIABLES (+ M3 plugin/root/re-exec/identity server-only vars).
+pub const SERVER_ONLY_VARIABLES: [&str; 8] = [
     "CRUCIBLE_NO_UPDATE_CHECK",
     "CRUCIBLE_UPDATE_CHECK",
     "CRUCIBLE_CLIENT_REQUEST_ID_HEADER",
@@ -128,6 +128,7 @@ pub const SERVER_ONLY_VARIABLES: [&str; 7] = [
     "CRUCIBLE_PLUGIN_DIR",
     "CRUCIBLE_ROOT",
     "CRUCIBLE_PRIVATE_RUNTIME_REEXEC",
+    crate::identity::FULL_DIGEST_ENV,
 ];
 
 /// Resolve opt-in prefix-cache telemetry logging from `--log-prefix-cache` or `CRUCIBLE_LOG_PREFIX_CACHE`.

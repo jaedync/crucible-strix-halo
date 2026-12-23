@@ -19,6 +19,8 @@ These documents are part of the public source tree.
 | [NEMOCHONK_DESIGN.md](NEMOCHONK_DESIGN.md) | NemoChonk-Nano-95B-A7B-Preview tensor layout, text and vision inference contract, structured output, and `Q8_G64` / `CRUCIBLE_EXACT=1` execution modes |
 | [UNIFIED_KV_POOL.md](UNIFIED_KV_POOL.md) | Unified dynamic 64-token paged KV pool, dynamic GPU segments, LIFO pause/resume, SSD spill budget, and `GET /v1/crucible/kv-pool` telemetry |
 | [WHY_CRUCIBLE.md](WHY_CRUCIBLE.md) | Five design choices: EXL3, KL gates, private ROCm runtime, unified memory, and runtime addons |
+| [DESIGN.md](DESIGN.md) | Seven engine-wide design principles: uniform policy, fail-closed boundaries, exactness, and execution-mode cache isolation |
+| [VERIFY.md](VERIFY.md) | Adversarial subsystem verification checklists for CLI, server, engine, and release changes |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | The modules, the data flow, the exactness rules, serving, caches and speculative decoding |
 | [PREFILL_DECODE.md](PREFILL_DECODE.md) | Experimental remote prefill for two Linux hosts with private TCP links and optional USB4STREAM payloads |
 | [how-it-got-fast.md](how-it-got-fast.md) | Six ideas behind the speed, in plain words |

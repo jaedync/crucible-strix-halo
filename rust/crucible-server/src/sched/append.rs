@@ -37,7 +37,14 @@ impl LiveRequest {
 /// Queue the continuation of a held job for the worker. It uses the slot of that job, so it reserves no tokens.
 pub(super) fn enqueue_append(shared: &Shared, job: &Arc<SchedJob>) -> SchedResult<()> {
     shared.own(job, || {
-        lock(&shared.appends).push_back(job.clone());
+        let mut appends = lock(&shared.appends);
+        let duplicate = job.after.as_ref().is_some_and(|first| {
+            appends.iter().any(|queued| queued.after.as_ref().is_some_and(|other| Arc::ptr_eq(other, first)))
+        });
+        if appends.len() >= shared.jobs.maxsize() || duplicate {
+            return false;
+        }
+        appends.push_back(job.clone());
         true
     })?;
     shared.work_ready.set();
@@ -69,8 +76,23 @@ impl Batch {
                 }
             }
             // The first job closes with its state saved, and its slot waits for this successor.
+            let tokens = follow.reserved_tokens();
+            let admitted = {
+                let mut state = lock(&self.shared.admission);
+                self.waiting.len() < super::batch::WAITING_LIMIT && state.try_reserve_pending(tokens)
+            };
+            if !admitted {
+                // Deliver the 503 error before cancelling follow so try_deliver publishes to its queue.
+                let _ = self.shared.try_deliver(
+                    &follow,
+                    super::backend::error_event("The batch request queue is full. Try again later."),
+                );
+                first.cancel_job();
+                follow.cancel_job();
+                self.forget_job(&follow);
+                continue;
+            }
             first.cancel_job();
-            self.shared.add_pending(follow.reserved_tokens());
             self.stamp(&follow);
             self.waiting.push_back(follow);
         }
@@ -121,6 +143,7 @@ impl Batch {
         entry.admitted_at = mono;
         entry.prefilled = cached;
         entry.restored = true;
+        entry.stepped = old.stepped;
         entry.initial_prefill_rows = Some(follow.ids_len() - cached);
         self.active.insert(id, entry);
         self.slot_lru.record_progress(id, follow.ids_len().max(0) as u64, mono);
@@ -201,5 +224,114 @@ impl Batch {
         }
         self.trace(start, self.now(), "append", vec![id_value(id)], None, engine_s);
         Ok(opened)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sched::batch::WAITING_LIMIT;
+    use crate::sched::job::JobParts;
+    use crate::sched::testkit::{job, scripted, v};
+
+    fn follow_for(first: &Arc<SchedJob>, ids: &[i64], max_tokens: i64) -> Arc<SchedJob> {
+        let fields = crate::dict! {"ids" => crate::pyval::ints(ids), "max_tokens" => max_tokens};
+        let (payload, _) = crate::sched::payload::Payload::prepare(fields, ids);
+        let mut parts = JobParts::new(payload.fields, 0.0);
+        parts.after = Some(first.clone());
+        SchedJob::with_prompt(parts, payload.prompt)
+    }
+
+    #[test]
+    fn enqueue_append_rejects_full_queue_and_duplicate_first() {
+        let s = scripted();
+        let shared = &s.batch.shared;
+        let first = job(r#"{"ids":[1,2],"max_tokens":4}"#);
+        let f1 = follow_for(&first, &[1, 2, 3, 4], 4);
+        enqueue_append(shared, &f1).expect("first continuation accepted");
+        assert_eq!(shared.pending_tokens(), 0, "held appends reserve 0 pending tokens");
+
+        // Duplicate continuation for the same first job must return 503.
+        let dup = follow_for(&first, &[1, 2, 3, 5], 4);
+        let err = enqueue_append(shared, &dup).unwrap_err();
+        assert!(matches!(err, SchedError::Api(ref e) if e.status == 503), "expected 503 for dup, got {err:?}");
+
+        // Fill appends up to shared.jobs.maxsize(), then the next distinct job must return 503.
+        let max = shared.jobs.maxsize();
+        while lock(&shared.appends).len() < max {
+            let parent = job(r#"{"ids":[1,2],"max_tokens":4}"#);
+            let child = follow_for(&parent, &[1, 2, 3, 4], 4);
+            enqueue_append(shared, &child).unwrap();
+        }
+        let extra_parent = job(r#"{"ids":[1,2],"max_tokens":4}"#);
+        let extra_child = follow_for(&extra_parent, &[1, 2, 3, 4], 4);
+        let err = enqueue_append(shared, &extra_child).unwrap_err();
+        assert!(matches!(err, SchedError::Api(ref e) if e.status == 503), "expected 503 at maxsize, got {err:?}");
+        assert_eq!(shared.pending_tokens(), 0);
+    }
+
+    #[test]
+    fn serve_held_fallback_enforces_waiting_limit_and_admission_headroom() {
+        // Case 1: waiting queue is already at WAITING_LIMIT.
+        let mut s = scripted();
+        for _ in 0..WAITING_LIMIT {
+            s.batch.waiting.push_back(job(r#"{"ids":[1],"max_tokens":2}"#));
+        }
+        let first = job(r#"{"ids":[1,2],"max_tokens":4}"#);
+        let follow = follow_for(&first, &[1, 2, 3, 4], 4);
+        enqueue_append(&s.batch.shared, &follow).unwrap();
+        assert!(s.batch.serve_held().unwrap());
+        assert_eq!(s.batch.waiting.len(), WAITING_LIMIT);
+        assert!(first.is_cancelled());
+        assert!(follow.is_cancelled());
+        let ev = follow.events.get_timeout(0.0).expect("503 error event delivered");
+        assert_eq!(ev.get("event").and_then(Value::as_str), Some("error"));
+        assert!(!lock(&s.batch.shared.owned).contains_key(&follow.key()));
+
+        // Case 2: admission pending token budget has no room for follow.
+        let mut s2 = scripted();
+        lock(&s2.batch.shared.admission).limit = 5;
+        lock(&s2.batch.shared.admission).pending = 3;
+        let first2 = job(r#"{"ids":[1,2],"max_tokens":4}"#);
+        let follow2 = follow_for(&first2, &[1, 2, 3, 4], 4); // 4 tokens > 2 remaining
+        enqueue_append(&s2.batch.shared, &follow2).unwrap();
+        assert!(s2.batch.serve_held().unwrap());
+        assert!(s2.batch.waiting.is_empty());
+        assert_eq!(s2.batch.shared.pending_tokens(), 3);
+        assert!(first2.is_cancelled());
+        assert!(follow2.is_cancelled());
+        let ev2 = follow2.events.get_timeout(0.0).expect("503 error event delivered");
+        assert_eq!(ev2.get("event").and_then(Value::as_str), Some("error"));
+        assert!(!lock(&s2.batch.shared.owned).contains_key(&follow2.key()));
+    }
+
+    #[test]
+    fn append_preserves_old_stepped_flag() {
+        let mut s = scripted();
+        let (first_payload, _) =
+            crate::sched::payload::Payload::prepare(crate::dict! {"ids" => crate::pyval::ints(&[1, 2]), "max_tokens" => 4_i64}, &[1, 2]);
+        let first = SchedJob::with_prompt(JobParts::new(first_payload.fields, 0.0), first_payload.prompt);
+        let mut entry = LiveRequest::new(first.clone());
+        entry.generation = 7;
+        entry.slot_context = 64;
+        entry.held = Some(0.0);
+        entry.stepped = true;
+        entry.last_step = Some(1.5);
+        entry.generated_tokens = vec![10, 11];
+        entry.count = 2;
+        s.batch.active.insert(1, entry);
+
+        let follow = follow_for(&first, &[1, 2, 10, 11, 99], 4);
+        enqueue_append(&s.batch.shared, &follow).unwrap();
+        s.link.respond(|_| {
+            vec![
+                v(r#"{"event":"opened","request_id":1,"slot_generation":7,"slot_context":64,"cached_tokens":3}"#),
+                v(r#"{"event":"batch_end","op":"append"}"#),
+            ]
+        });
+        assert!(s.batch.serve_held().unwrap());
+        let live = &s.batch.active[&1];
+        assert!(live.stepped, "Batch::append must preserve old.stepped");
+        assert!(live.last_step.is_none(), "Batch::append must leave last_step as None");
     }
 }

@@ -46,6 +46,7 @@ pub(super) struct Jobs {
     pub bounds: bool,
     /// --streams
     pub streams: i64,
+    pub think_end: Option<i64>,
     seen: Submissions,
 }
 
@@ -82,7 +83,22 @@ impl Jobs {
                 table.push(piece);
             }
         }
-        Self { family, table, turns: Mutex::new(turns.to_vec().into()), close, constrained, bounds: false, streams: 1, seen }
+        Self {
+            family,
+            table,
+            turns: Mutex::new(turns.to_vec().into()),
+            close,
+            constrained,
+            bounds: false,
+            streams: 1,
+            think_end: None,
+            seen,
+        }
+    }
+
+    pub(super) fn with_think_end(mut self, piece: &str) -> Self {
+        self.think_end = Some(self.id(piece));
+        self
     }
 
     fn id(&self, piece: &str) -> i64 {
@@ -132,7 +148,7 @@ impl Tokenizer for Jobs {
         name == self.family
     }
     fn think_end_id(&self) -> Value {
-        self.control("</think>").map_or(Value::Null, Value::Int)
+        self.think_end.or_else(|| self.control("</think>")).map_or(Value::Null, Value::Int)
     }
     fn deepseek_dsml_id(&self) -> Option<u32> {
         self.control(DSML).map(|id| id as u32)

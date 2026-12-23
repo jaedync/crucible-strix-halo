@@ -1,8 +1,9 @@
 //! Nano Preview admission for uniform slots. The four header hashes bind the memory plan to all 60,861
 //! tensor names, shapes, dtypes and offsets at revision 9cd610c3f4de49ebdaed5ca745acee74757713d6.
 //! The hashes include the eight-byte length. No tensor data enters the server process here.
+use super::family::FamilyId;
 use super::options::{Args, VisionMode};
-use super::uma_fit::{reserve_mib_for_class, HostMemory, MemoryClass, UmaBudget};
+use super::uma_fit::{budget_for_family, reserve_mib_for_class, HostMemory, MemoryClass, UmaBudget};
 pub use crucible_chat::nemochonk::is_nano;
 use sha2::{Digest, Sha256};
 use std::io::Read;
@@ -258,8 +259,7 @@ impl Admission<'_> {
             cache: self.cache_mib as u64 * MIB, reserve,
         };
         let available = self.host.mem_available_kb
-            .map(|a| a.min(self.host.mem_total_kb.unwrap_or(a)).min(self.host.hard_cap_kb.unwrap_or(a)))
-            .and_then(|kb| kb.checked_mul(1024))
+            .and_then(|_| budget_for_family(self.host, FamilyId::NemoChonk))
             .ok_or("NemoChonk: cannot determine available UMA memory")?;
         if need.total() > available {
             let layout = format!("NemoChonk UMA memory fit refused: --streams {streams}, --ctx {ctx}");
@@ -375,7 +375,8 @@ pub(super) fn preflight(root: &Path, args: &Args, host: &HostMemory) -> Result<L
     if let Some(s) = explicit_streams {
         check_streams(s)?;
     }
-    if args.int("short_streams").unwrap_or(0) != 0 || args.int("short_ctx").unwrap_or(0) != 0 || args.flag("serial") {
+    super::run::validate_family_flags(FamilyId::NemoChonk, args)?;
+    if args.int("short_streams").unwrap_or(0) != 0 || args.int("short_ctx").unwrap_or(0) != 0 {
         return Err("NemoChonk requires equal batch slots. Do not use --serial or short slots.".into());
     }
     if args.int("slot_checkpoints").unwrap_or(0) != 0 {
@@ -390,14 +391,10 @@ pub(super) fn preflight(root: &Path, args: &Args, host: &HostMemory) -> Result<L
     if args.str("content_special_tokens").as_deref() == Some("parse") {
         return Err("NemoChonk requires --content-special-tokens text.".into());
     }
-    for key in ["dflash", "lora", "kv_cache_dtype", "draft_blocks", "draft_capture", "moe_top_k", "max_thinking_tokens"]
-    {
+    for key in ["kv_cache_dtype", "draft_blocks", "draft_capture", "max_thinking_tokens"] {
         if !args.get(key).is_none() {
             return Err(format!("NemoChonk does not support --{}.", key.replace('_', "-")));
         }
-    }
-    if args.flag("moe_alpha_norm") {
-        return Err("NemoChonk does not support --moe-alpha-norm.".into());
     }
     let mem_reserve_mib = match args.int("memory_reserve_gib") {
         Some(g) if (1..=128).contains(&g) => Some(g * 1024),

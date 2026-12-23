@@ -1078,3 +1078,195 @@ fn kv_pool_release_requires_auth_local_host_and_a_valid_json_body() {
         assert!(calls.is_empty());
     }
 }
+
+#[test]
+fn identity_endpoint_enforces_host_auth_and_logging() {
+    struct StaticKeyGate(&'static str);
+    impl crate::service::KeyGate for StaticKeyGate {
+        fn check(&self, headers: &Headers) -> Result<(), ApiError> {
+            if headers.get("authorization").map(str::trim) == Some(self.0) {
+                Ok(())
+            } else {
+                Err(ApiError::status("unauthorized", 401))
+            }
+        }
+    }
+    struct DummyBackend;
+    impl Backend for DummyBackend {
+        fn submit(&self, _: &[i64], _: &Request, _: &Dict) -> Res<JobRef> {
+            unreachable!()
+        }
+    }
+
+    let call = |path: &str, hosts: &[&str], api_key: Option<&'static str>, auth: Option<&str>| -> Trace {
+        let record = Arc::new(Recorder::default());
+        {
+            let script =
+                Arc::new(Script { record: record.clone(), pieces: vec![], family: "qwen4", empty_polls: 0, mask: 0 });
+            let opt = ServiceOptions {
+                model: "qwen4-35b-a3b".into(),
+                model_name: "qwen4-35b-a3b".into(),
+                allowed_hosts: Some(vec![("127.0.0.1".into(), None)]),
+                ..ServiceOptions::default()
+            };
+            let gate: Option<Arc<dyn crate::service::KeyGate>> =
+                api_key.map(|k| Arc::new(StaticKeyGate(k)) as Arc<dyn crate::service::KeyGate>);
+            let service = Service::new(Arc::new(DummyBackend), script, opt, gate, None, record.clone());
+            let mut h = vec![];
+            for host in hosts {
+                h.push(("Host".into(), (*host).into()));
+            }
+            if let Some(a) = auth {
+                h.push(("Authorization".into(), a.into()));
+            }
+            let incoming = Incoming { command: "GET".into(), path: path.into(), headers: Some(Headers::new(h)) };
+            let wire = Wire {
+                conn: Box::new(MemoryConn { record: record.clone(), body: vec![] }),
+                response_started: false,
+                close_connection: false,
+                last_write: 0.0,
+                jobs: vec![],
+                client_request_id: None,
+                log: record.clone(),
+                canary: false,
+            };
+            Handler::new(&service, wire, incoming).dispatch_raising().unwrap();
+        }
+        Arc::into_inner(record).unwrap().0.into_inner().unwrap()
+    };
+
+    assert!(LOGGED_PATHS.contains(&"/v1/identity"));
+    assert!(!QUIET_PATHS.contains(&"/v1/identity"));
+
+    let ok = call("/v1/identity", &["127.0.0.1:8790"], Some("Bearer secret"), Some("Bearer secret"));
+    assert_eq!(ok.status, [200], "{:?}", ok.writes);
+    let body = json(&ok.writes.concat());
+    assert_eq!(body.get("object").and_then(Value::as_str), Some("crucible.identity"));
+    assert!(matches!(body.get("schema_version"), Some(Value::Int(1))));
+
+    // Missing / wrong API key -> 401; bad or missing Host -> 403; duplicate Host -> 400; invalid digest -> 400.
+    assert_eq!(call("/v1/identity", &["127.0.0.1:8790"], Some("Bearer secret"), None).status, [401]);
+    assert_eq!(call("/v1/identity", &["127.0.0.1:8790"], Some("Bearer secret"), Some("Bearer wrong")).status, [401]);
+    assert_eq!(call("/v1/identity", &["evil.example.com:8790"], None, None).status, [403]);
+    assert_eq!(call("/v1/identity", &[], None, None).status, [403]);
+    assert_eq!(call("/v1/identity", &["127.0.0.1:8790", "127.0.0.1:8790"], None, None).status, [400]);
+    assert_eq!(call("/v1/identity?digest=bogus", &["127.0.0.1:8790"], None, None).status, [400]);
+}
+
+#[test]
+fn identity_endpoint_returns_engine_weights_triggers_full_digest_and_leaks_no_paths() {
+    struct EngineIdBackend;
+    impl Backend for EngineIdBackend {
+        fn submit(&self, _: &[i64], _: &Request, _: &Dict) -> Res<JobRef> {
+            unreachable!()
+        }
+        fn engine_identity(&self) -> Option<crate::traits::EngineIdentity> {
+            Some(crate::traits::EngineIdentity {
+                arch: "nemochonk".into(),
+                vocab: 131072,
+                layers: 40,
+                hidden: 4096,
+                context: 65536,
+                streams: 4,
+                prefill_rows: Some(2048),
+                engine_id: Some("0123456789ab".into()),
+                kv_pool_op: true,
+                append_op: true,
+                constraint_ready: true,
+                state_disk: false,
+                load_seconds: Some(2.345),
+            })
+        }
+    }
+
+    let ckpt = std::env::temp_dir().join(format!("crucible-handler-id-secret-ckpt-{}", std::process::id()));
+    let cache_file = std::env::temp_dir().join(format!("crucible-handler-id-cache-{}.json", std::process::id()));
+    let _ = std::fs::remove_dir_all(&ckpt);
+    let _ = std::fs::remove_file(&cache_file);
+    std::fs::create_dir_all(&ckpt).unwrap();
+    let hdr = br#"{"w":{"dtype":"BF16","shape":[2],"data_offsets":[0,4]}}"#;
+    let mut st = Vec::new();
+    st.extend_from_slice(&(hdr.len() as u64).to_le_bytes());
+    st.extend_from_slice(hdr);
+    st.extend_from_slice(&[1, 2, 3, 4]);
+    std::fs::write(ckpt.join("config.json"), br#"{"model_type":"nemochonk"}"#).unwrap();
+    std::fs::write(ckpt.join("model.safetensors"), &st).unwrap();
+
+    let record = Arc::new(Recorder::default());
+    let script =
+        Arc::new(Script { record: record.clone(), pieces: vec![], family: "nemochonk", empty_polls: 0, mask: 0 });
+    let opt = ServiceOptions {
+        model: "nemochonk-nano-95b-a7b-preview".into(),
+        model_name: "nemochonk-nano-95b-a7b-preview".into(),
+        allowed_hosts: Some(vec![("secret-proxy.internal".into(), None), ("127.0.0.1".into(), None)]),
+        ..ServiceOptions::default()
+    };
+    let service = Service::new(Arc::new(EngineIdBackend), script, opt, None, None, record.clone());
+    let id_state = Arc::new(crate::identity::IdentityState::new_with_options(
+        &ckpt,
+        Some(cache_file.clone()),
+        3.5,
+        Value::Dict(dict! {"streams" => 4_i64, "api_key_required" => false}),
+        false,
+    ));
+    service.set_identity(id_state.clone());
+
+    let fetch = |path: &str| -> (u16, String) {
+        let rec = Arc::new(Recorder::default());
+        let incoming = Incoming {
+            command: "GET".into(),
+            path: path.into(),
+            headers: Some(Headers::new(vec![("Host".into(), "127.0.0.1:8790".into())])),
+        };
+        let wire = Wire {
+            conn: Box::new(MemoryConn { record: rec.clone(), body: vec![] }),
+            response_started: false,
+            close_connection: false,
+            last_write: 0.0,
+            jobs: vec![],
+            client_request_id: None,
+            log: rec.clone(),
+            canary: false,
+        };
+        Handler::new(&service, wire, incoming).dispatch_raising().unwrap();
+        let t = Arc::into_inner(rec).unwrap().0.into_inner().unwrap();
+        (t.status[0], t.writes.concat())
+    };
+
+    // Initial GET /v1/identity: Tier 1 manifest ready, Tier 2 not_computed, zero secret/path leakage.
+    let (status, raw) = fetch("/v1/identity");
+    assert_eq!(status, 200);
+    assert!(!raw.contains("secret-proxy.internal"), "allowed_hosts leaked: {raw}");
+    assert!(!raw.contains(&ckpt.to_string_lossy().to_string()), "checkpoint path leaked: {raw}");
+    let body = json(&raw);
+    assert_eq!(body.get("object").and_then(Value::as_str), Some("crucible.identity"));
+    assert_eq!(body.get("model").and_then(|m| m.get("arch")).and_then(Value::as_str), Some("nemochonk"));
+    assert!(matches!(body.get("model").and_then(|m| m.get("streams")), Some(Value::Int(4))));
+    let weights = body.get("weights").unwrap();
+    assert_eq!(weights.get("format").and_then(Value::as_str), Some("safetensors"));
+    assert_eq!(weights.get("sha256_status").and_then(Value::as_str), Some("not_computed"));
+    assert!(weights.get("sha256").is_some_and(Value::is_null));
+
+    // Trigger ?digest=full and wait briefly for completion.
+    let (status2, _) = fetch("/v1/identity?digest=full");
+    assert_eq!(status2, 200);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut final_raw = String::new();
+    while std::time::Instant::now() < deadline {
+        let (_, r) = fetch("/v1/identity");
+        let b = json(&r);
+        if b.get("weights").and_then(|w| w.get("sha256_status")).and_then(Value::as_str) == Some("computed") {
+            final_raw = r;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(!final_raw.is_empty(), "expected ?digest=full to reach computed status");
+    let final_body = json(&final_raw);
+    let sha = final_body.get("weights").and_then(|w| w.get("sha256")).and_then(Value::as_str).unwrap();
+    assert_eq!(sha.len(), 64);
+
+    id_state.stop();
+    let _ = std::fs::remove_dir_all(&ckpt);
+    let _ = std::fs::remove_file(&cache_file);
+}

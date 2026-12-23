@@ -3,6 +3,19 @@
 Releases are numbered `v0.<train>.<fix>`. This file lists the newest release first.
 The same text is in the notes of each release on GitHub.
 
+## Unreleased
+
+### Server identity endpoint (`GET /v1/identity`) and scheduler/server reliability fixes
+
+- Added `GET /v1/identity` (`object: "crucible.identity"`, `schema_version: 1`) reporting version, git commit (with `CRUCIBLE_GIT_SHA` fallback), host and KFD `gfx` target architecture, loaded engine identity, startup load time, sanitized scalar/boolean runtime flags, and two-tier checkpoint weight digests (`weights.manifest_sha256` computed synchronously from metadata and safetensors headers, plus opt-in single-flight streaming `weights.sha256` persisted at mode `0600` via `CRUCIBLE_IDENTITY_FULL_DIGEST=1` or `?digest=full`). Enforces standard `Host` validation, API key auth, and access logging with zero filesystem path or secret leakage.
+- Fixed six server and scheduler bugs in `crucible-server`:
+  - Read `shared_prefix_tokens` (with `prefix_min_cut` floor) instead of `cache_prefix_tokens` for NemoChonk prefix admission while preserving tenant, exact, ablation, spec, and route isolation.
+  - Unified `thinking_answer_room=1 -> 2` and `shortest_close` (`think_end_id`-aware) across all close-capable families so Flash-Next preserves `</think>` over trailing `"\n\n"` in tight room.
+  - Preserved `PdRetry::Staging` payloads across failed opens (`kv_pool_busy:` / `compile_pending`) and checked `compile_waits` backoff and `loop_banks_needed()` before popping `pd_retries`.
+  - Cleared `kv_pool_blocked` and incremented `completion_epoch` when returning kept slots to `free_contexts`, and replaced the blanket `next_paused().is_some()` admission gate with per-candidate `paused_blocks_slot(slot)`.
+  - Preserved user `stop` strings alongside NemoChonk's `tool_choice: "none"` tool-token exclusion mask (`is_tool_token_mask`).
+  - Bounded `enqueue_append` (`503` at `maxsize` or duplicate `first`), enforced `WAITING_LIMIT` and admission token headroom in `serve_held` fallback with clean 503 error delivery, and preserved `entry.stepped` in `Batch::append`.
+
 ## v0.56.0 (2026-12-23)
 
 ### Meta Muse-Glimmer-1.5-30B bundled plugin and lossless speedups (`#333`, `#341`), live in-place slot append (`#342`), NemoChonk route dump and router bias (`#337`), detector-gated ablation (`#340`), Pixtral BF16 WMMA vision (`#339`), and cold KV page age limits (`#334`, `#338`)
