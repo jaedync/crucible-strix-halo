@@ -2335,10 +2335,10 @@ class BatchSession {
     if (!donor.fork_outputs || donor.count != 1 || donor.held || donor.cursor != donor.options.ids.size() ||
         donor.spec != state.spec || !SamePromptRows(donor.options, state.options))
       return nullptr;
-    // The greedy ID of the prompt end comes from the donor's head pass. A wider screen than that of a greedy cold run can
-    // find another ID.
-    const auto hint = RequestHeadScreenHint(state.options, state.options.Initial());
-    if (hint == HeadScreenHint::kGreedy && RequestHeadScreenHint(donor.options, donor.options.Initial()) != hint)
+    // The greedy ID of the prompt end comes from the donor's head pass. Another screen than that of a cold run can find
+    // another ID.
+    if (RequestHeadScreenHint(state.options, state.options.Initial()) !=
+        RequestHeadScreenHint(donor.options, donor.options.Initial()))
       return nullptr;
     // Loop passes keep state in borrowed banks, and a PD ticket names a state of its own.
     if (RequestAddons(state.options).loop_passes() || !state.options.pd_ticket.empty() || !donor.options.pd_ticket.empty())

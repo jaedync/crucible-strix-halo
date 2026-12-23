@@ -614,6 +614,8 @@ void TestEveryMismatchOpensCold() {
   refused("decoded", base, base, {.children = 1}, [](Rig& rig) { rig.Step({1}); });
   refused("closed", base, base, {.children = 1}, [](Rig& rig) { rig.session.Close(1); });
   refused("screen", base, with([](auto& r) { r.sampling.temperature = 0; }));
+  const auto greedy = with([](auto& r) { r.sampling.temperature = 0; });
+  refused("exact", greedy, with([](auto& r) { r.sampling.temperature = 0; r.top_logprobs = 5; }));
   refused("held", with([](auto& r) { r.pause_at = 1; }), base);
   refused("refused state", base, base, {.children = 1}, [](Rig& rig) { rig.slab.refuse_state = true; });
   // An unknown donor, and a donor whose prompt has not run.
