@@ -582,7 +582,7 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
     if let Err(msg) = super::temp_env::check_temp_env_os_in_with(&cwd, |name| m.s.env_os(name)) {
         return Err(m.error(&msg));
     }
-    let (kv_idle_seconds, kv_min_segments) = args.kv_pool_controls().map_err(|msg| m.error(msg))?;
+    let (kv_idle_seconds, kv_cold_seconds, kv_min_segments) = args.kv_pool_controls().map_err(|msg| m.error(msg))?;
     let family = hy4_start(m, args)?;
     let hy4 = family.model == ModelFamily::Hy4;
     let mut expert_fingerprint: Option<String> = None;
@@ -849,13 +849,15 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
         )));
     }
     let short_streams = args.int("short_streams").unwrap_or(0);
-    if kv_idle_seconds.is_some() || kv_min_segments != 0 {
+    if kv_idle_seconds.is_some() || kv_cold_seconds.is_some() || kv_min_segments != 0 {
         let fixed_slots = static_backend || short_streams != 0;
         if serial
             || matches!(family.model, ModelFamily::Hy4 | ModelFamily::Inkling | ModelFamily::MuseGlimmer)
             || (qsa && fixed_slots)
         {
-            return Err(m.error("--kv-idle-shrink-seconds and --kv-min-segments require a paged KV pool"));
+            return Err(m.error(
+                "--kv-idle-shrink-seconds, --kv-cold-max-idle-seconds and --kv-min-segments require a paged KV pool",
+            ));
         }
     }
     let short_ctx = args.int("short_ctx").unwrap_or(0);
@@ -1135,6 +1137,9 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
     // Both serve paths use crucible_serve_cfg_t.args. Omit defaults for older plugins.
     if let Some(seconds) = kv_idle_seconds {
         engine_options.extend(["--kv-idle-shrink-seconds".into(), seconds.to_string()]);
+    }
+    if let Some(seconds) = kv_cold_seconds {
+        engine_options.extend(["--kv-cold-max-idle-seconds".into(), seconds.to_string()]);
     }
     if kv_min_segments != 0 {
         engine_options.extend(["--kv-min-segments".into(), kv_min_segments.to_string()]);
@@ -2724,9 +2729,10 @@ mod tests {
         };
         let idle = "--kv-idle-shrink-seconds";
         let floor = "--kv-min-segments";
+        let cold = "--kv-cold-max-idle-seconds";
         let mut defaults = spy(&[]);
         assert_eq!(main(&mut defaults), Flow::Return(0));
-        assert!(!defaults.engine_options.iter().any(|s| s == idle || s == floor));
+        assert!(!defaults.engine_options.iter().any(|s| s == idle || s == floor || s == cold));
         let mut looped = spy(&[idle, "0"]).with_env("CRUCIBLE_LOOP_ADAPTER", "adapter");
         assert_ne!(main(&mut looped), Flow::Return(0));
         assert!(looped.stderr.contains("require a paged KV pool"));
@@ -2744,7 +2750,26 @@ mod tests {
             assert!(custom.engine_options.windows(2).any(|w| w == [idle, seconds]));
             assert!(custom.engine_options.windows(2).any(|w| w == [floor, "4"]));
         }
-        for bad in [[idle, "-1"], [idle, "nan"], [idle, "inf"], [idle, "1e999"], [floor, "-1"], [floor, "4294967296"]] {
+        let mut aged = spy(&[cold, "600"]);
+        assert_eq!(main(&mut aged), Flow::Return(0), "{}", aged.stderr);
+        assert!(aged.engine_options.windows(2).any(|w| w == [cold, "600"]), "{:?}", aged.engine_options);
+        // 0 is the default and stays out of the command line of older plugins.
+        let mut off = spy(&[cold, "0", idle, "0"]);
+        assert_eq!(main(&mut off), Flow::Return(0), "{}", off.stderr);
+        assert!(!off.engine_options.iter().any(|s| s == cold));
+        let mut no_contraction = spy(&[cold, "600", idle, "0"]);
+        assert_ne!(main(&mut no_contraction), Flow::Return(0));
+        assert!(no_contraction.stderr.contains("needs idle contraction"), "{}", no_contraction.stderr);
+        for bad in [
+            [cold, "-1"],
+            [cold, "nan"],
+            [idle, "-1"],
+            [idle, "nan"],
+            [idle, "inf"],
+            [idle, "1e999"],
+            [floor, "-1"],
+            [floor, "4294967296"],
+        ] {
             let mut invalid = spy(&bad);
             assert_ne!(main(&mut invalid), Flow::Return(0), "{bad:?}");
             assert!(invalid.engine_options.is_empty());
@@ -2755,7 +2780,9 @@ mod tests {
     fn serial_glm_rejects_paged_kv_controls() {
         let glm = Scratch::new("spy-serial-glm");
         std::fs::write(glm.0.join("config.json"), r#"{"model_type":"glm5_next"}"#).unwrap();
-        for (flag, value) in [("--kv-idle-shrink-seconds", "0"), ("--kv-min-segments", "1")] {
+        for (flag, value) in
+            [("--kv-idle-shrink-seconds", "0"), ("--kv-cold-max-idle-seconds", "600"), ("--kv-min-segments", "1")]
+        {
             let mut spy = SpyStartup::new(vec![
                 "crucible".into(), glm.0.to_string_lossy().into_owned(), "--no-update-check".into(),
                 "--serial".into(), flag.into(), value.into(),

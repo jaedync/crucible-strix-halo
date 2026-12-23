@@ -194,14 +194,20 @@ inline void Network::VerifyTree(int pos,TreeWindow window,MoeRoute route,const A
   Save();
   fork_=fork;
   try {
+    RouteDumpBufferScope dump_scope(*this, RouteDumpActive());
     auto target=[&] { Target(window.Input(),pos,window.count); };
-    if (route.top_k==kTop) target();
+    if (!route.NonNative()) target();
     else WithRoutes({&route,1},target);
     const int end=accept(0,0,window.Input(),fork);
     Require(end>=1 && end<=window.count,"invalid tree commit");
     const int last=end-1;
     int8_t path[kTreeMaxRows];
     const int depth=fork.Path(last,path);
+    if (dump_scope.active) {
+      std::array<int, kTreeMaxRows> committed_rows{};
+      for (int d = 0; d <= depth; ++d) committed_rows[size_t(d)] = int(path[d]);
+      dump_scope.Flush(std::span<const int>(committed_rows.data(), size_t(depth + 1)));
+    }
     for (int d=1;d<=depth;++d) {
       const int src=path[d];
       if (src==d) continue;
@@ -268,6 +274,15 @@ inline void Network::DecodeBatch(std::span<const DecodeRow> rows,const AcceptRow
     const bool allow_pair=r.pos+2<cap_;
     const auto window=PlanTree2(r.token,propose_one,propose_pair,r.depth,
                                 std::min(cap_-r.pos,TreeRows(r.depth)),allow_pair);
+    if (route_dump_.Enabled()) {
+      struct RestoreDump {
+        Network& n;
+        uint64_t mask;
+        ~RestoreDump() { n.dump_thinking_mask_=mask; }
+      } restore{*this,dump_thinking_mask_};
+      dump_thinking_mask_=r.thinking ? ~uint64_t(0) : 0ull;
+      return VerifyTree(r.pos,window,r.route,accept);
+    }
     return VerifyTree(r.pos,window,r.route,accept);
   }
   if (!metadata_.Data() || (rows.size()==1 && rows[0].lookup.empty()))
@@ -321,10 +336,35 @@ inline void Network::DecodeBatch(std::span<const DecodeRow> rows,const AcceptRow
     }
   }
   Buffer::Upload(DevicePass(),&p,sizeof(p));
+  struct RestoreBatchDump {
+    Network& n;
+    uint64_t mask;
+    bool active;
+    ~RestoreBatchDump() {
+      if (active) {
+        n.dump_thinking_mask_=mask;
+        n.dump_batch_slots_.clear();
+      }
+    }
+  } dump_guard{*this,dump_thinking_mask_,route_dump_.Enabled()};
+  if (route_dump_.Enabled()) {
+    uint64_t mask=0;
+    dump_batch_slots_.clear();
+    dump_batch_slots_.reserve(size_t(p.count));
+    for (size_t i=0;i<rows.size();++i) {
+      for (int j=0;j<windows[i].count;++j) {
+        const int row_idx=windows[i].first+j;
+        if (rows[i].thinking && row_idx<64) mask|=uint64_t(1)<<row_idx;
+        dump_batch_slots_.push_back(uint16_t(rows[i].slot));
+      }
+    }
+    dump_thinking_mask_=mask;
+  }
   // Keep all packed rows in one target call. The projection plan can then
   // share each weight tile across sequences, including tentative rows.
+  RouteDumpBufferScope dump_scope(*this, RouteDumpActive() && p.verify);
   auto target=[&] { Target({p.tokens,size_t(p.count)},0,p.count); };
-  if (std::any_of(rows.begin(),rows.end(),[](const auto& r){ return r.route.top_k!=kTop; })) {
+  if (std::any_of(rows.begin(),rows.end(),[](const auto& r){ return r.route.NonNative(); })) {
     // Native peers may have several verification rows. Preserve their offsets
     // for sampling, rollback and the ABI's compacted logits.
     std::array<MoeRoute,gpu::kBatchRows> routes;
@@ -336,6 +376,14 @@ inline void Network::DecodeBatch(std::span<const DecodeRow> rows,const AcceptRow
     auto& w=windows[i];
     w.kept=accept(int(i),w.first,{w.input,size_t(w.count)},{});
     Require(w.kept>0 && w.kept<=w.count,"invalid committed row count");
+  }
+  if (dump_scope.active) {
+    std::vector<int> committed_rows;
+    committed_rows.reserve(size_t(p.count));
+    for (size_t i = 0; i < rows.size(); ++i) {
+      for (int j = 0; j < windows[i].kept; ++j) committed_rows.push_back(windows[i].first + j);
+    }
+    dump_scope.Flush(committed_rows);
   }
   CommitBatch(rows,windows);
   scope.Publish();

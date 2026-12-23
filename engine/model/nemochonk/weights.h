@@ -552,6 +552,7 @@ struct ExpertWeights {
   const float* bias;
   const uint8_t* const* table;
   DenseWeights shared;
+  int moe_index = -1;
 };
 struct RecurrentWeights {
   Lossless q,k,v,gate,decay,beta;
@@ -695,7 +696,8 @@ struct WeightPlan {
   ExpertWeights Experts(const std::string& p, int index) const {
     return {Projection(p+"gate"),Projection(p+"routed_expert_down_proj"),
             w_.Bf(p+"routed_expert_norm.weight"),Projection(p+"routed_expert_up_proj"),
-            w_.Float(p+"router_biases"),w_.Experts(index),Dense(p+"shared_experts.",kInner)};
+            w_.Float(p+"router_biases"),w_.Experts(index),Dense(p+"shared_experts.",kInner),
+            index};
   }
   RecurrentWeights GdpLayer(const std::string& p, int index) const {
 #ifdef __HIPCC__

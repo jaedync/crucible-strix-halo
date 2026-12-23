@@ -433,7 +433,7 @@ pub(super) fn preflight(root: &Path, args: &Args, host: &HostMemory) -> Result<L
         }
         mode => mode,
     };
-    let (_, min_segments) = args.kv_pool_controls()?;
+    let (_, _, min_segments) = args.kv_pool_controls()?;
     let fit = Admission { host, ctx, resume, reserve_mib: reserve, cache_mib: cache, min_segments };
     let (streams, device, vision, vision_degraded) = fit.select(explicit_streams, mode)?;
     check_snapshot(root)?;

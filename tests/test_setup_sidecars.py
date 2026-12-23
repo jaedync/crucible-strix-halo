@@ -227,7 +227,7 @@ class AbliteratedModelsTest(Sidecars):
         self.assertNotIn("FAIL", out)
 
     def test_the_question_names_the_cost_and_enter_means_no(self):
-        for alias, words in (("nemochonk", ("1.03 MB", "18 of 20", "72.71", "Mistral 5")), ("qwen4", ("17.6 MB", "0.0707", "Apache-2.0")),
+        for alias, words in (("nemochonk", ("1.03 MB", "18 of 20", "94.12", "Mistral 5")), ("qwen4", ("17.6 MB", "0.0707", "Apache-2.0")),
                              ("qwen4-5.05", ("0.0431",))):
             with self.subTest(alias=alias):
                 prompt = FakePrompt()

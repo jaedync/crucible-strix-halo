@@ -858,6 +858,62 @@ void TestBatchSessionAndCommandLoopUnifiedKv() {
   }
   CHECK(saw_pool_limit);
   CHECK(session.Active() == 0);
+
+  // 8) #297: status polls keep the server from sending pings, so they do the maintenance of an idle session.
+  //    With an open request, they leave the pool alone.
+  for (const bool busy : {true, false}) {
+    MockQsaKvSlab idle_slab(kPageBytes, kGdnBytes, 4);
+    opts.min_segments = 1;
+    opts.max_segments = 3;
+    opts.cold_max_idle_seconds = 600.0;
+    QsaUnifiedKvController idle_ctrl(idle_slab, opts);
+    idle_ctrl.SetHostPressureOverrideForTest(nemochonk::HostPressureSample{64ULL << 30, 0.0, true});
+    BatchSession<PooledMockEngine> idle_session(engine, 4);
+    idle_session.SetUnifiedKvPool(&idle_ctrl);
+    BatchCommandLoop<PooledMockEngine> idle_loop(engine, idle_session, 512, out);
+    // The open request takes the first segment, so only the guard keeps the cold tail segment.
+    if (busy) CHECK(idle_loop.Handle(make_open_cmd(1, MakeTokens(10, 64), 8), false) && idle_session.Active() == 1);
+    CHECK(idle_ctrl.OpenRequest(90, 3, 90, kLocalTenant, MakeTokens(3000, 384), {}, "auto").ok);
+    idle_ctrl.CanonicalizeCompleted(3, 384);
+    idle_ctrl.ReleaseSlot(3, 384, /*keep_in_cache=*/true);
+    CHECK(idle_ctrl.Pool().AllocatedSegments() == 2);
+    idle_ctrl.AdvanceTimeForTest(std::chrono::seconds(2));  // The open request scanned less than a second ago.
+    idle_ctrl.TickMaintenance();  // The age starts here.
+    idle_ctrl.AdvanceTimeForTest(std::chrono::seconds(660));
+    out.lines.clear();
+    CHECK(idle_loop.Handle(R"({"op":"kv_pool_status"})", false));
+    CHECK(out.lines.size() == 2);
+    CHECK(idle_ctrl.Pool().AllocatedSegments() == (busy ? 2u : 1u));
+  }
+
+  // 9) #334: maintenance can move pages, so an exception in it leaves the state uncertain and stops the loop.
+  for (const char* op : {"ping", "kv_pool_status"}) {
+    MockQsaKvSlab slab2(kPageBytes, kGdnBytes, 4);
+    QsaUnifiedKvController fail_ctrl(slab2, opts);
+    fail_ctrl.SetHostPressureOverrideForTest(nemochonk::HostPressureSample{64ULL << 30, 0.0, true});
+    BatchSession<PooledMockEngine> fail_session(engine, 4);
+    fail_session.SetUnifiedKvPool(&fail_ctrl);
+    BatchCommandLoop<PooledMockEngine> fail_loop(engine, fail_session, 512, out);
+    CHECK(fail_ctrl.OpenRequest(90, 3, 90, kLocalTenant, MakeTokens(3000, 384), {}, "auto").ok);
+    fail_ctrl.ReleaseSlot(3, 384, /*keep_in_cache=*/false);
+    CHECK(fail_ctrl.Pool().AllocatedSegments() == 2);
+    int probes = 0;
+    fail_ctrl.SetHostPressureOverrideForTest(std::nullopt);
+    fail_ctrl.SetHostPressureProbeForTest([&]() -> nemochonk::HostPressureSample {
+      ++probes;
+      throw std::runtime_error("injected maintenance failure");
+    });
+    out.lines.clear();
+    CHECK(!fail_loop.Handle(std::string(R"({"op":")") + op + R"("})", false));
+    CHECK(probes == 1 && fail_session.Poisoned());
+    CHECK(out.lines.size() == 2);
+    CHECK(out.lines[0].find("injected maintenance failure") != std::string::npos);
+    CHECK(out.lines[0].find(R"("recoverable":false)") != std::string::npos);
+    // A poisoned session leaves the pool alone and reports no pool.
+    fail_session.TickMaintenance();
+    CHECK(fail_session.KvPoolStatusJson().find(R"("supported":false)") != std::string::npos);
+    CHECK(probes == 1);
+  }
   CHECK(ctrl.Pool().Counts().active_unique_pages == 0);
   std::printf("PASS TestBatchSessionAndCommandLoopUnifiedKv\n");
 }
@@ -2053,6 +2109,62 @@ static void CheckIdleContraction(double seconds, bool cache) {
   pool.CheckInvariants();
 }
 
+// #297: with an age limit, one tick releases every segment that only expired cold pages keep.
+static void CheckColdMaxIdle(double limit, bool busy = false) {
+  MockQsaKvSlab slab(8192, 256, 2);
+  QsaKvPoolOptions opts;
+  opts.max_slots = 2;
+  opts.pages_per_segment = 2;
+  opts.min_segments = 1;
+  opts.max_segments = 3;
+  opts.page_payload_bytes = 8192;
+  opts.recurrent_checkpoint_bytes = 256;
+  opts.cache_budget_bytes = 8192;
+  opts.idle_shrink_seconds = 45.0;
+  opts.cold_max_idle_seconds = limit;
+  QsaUnifiedKvController ctrl(slab, opts);
+  ctrl.SetHostPressureOverrideForTest(crucible::nemochonk::HostPressureSample{64ULL << 30, 0.0, true});
+  auto prefix = MakeTokens(500, 128);
+  CHECK(ctrl.OpenRequest(1, 0, 1, kLocalTenant, MakeTokens(10, 192), {}, "auto").ok);
+  CHECK(ctrl.OpenRequest(2, 1, 2, kLocalTenant, prefix, {}, "auto").ok);
+  ctrl.CanonicalizeCompleted(1, 128);
+  ctrl.SaveRecurrentCheckpointAt(1, 128);
+  ctrl.ReleaseSlot(1, 128, true);
+  ctrl.ReleaseSlot(0, 192, false);
+  const auto& pool = ctrl.Pool();
+  CHECK(pool.AllocatedSegments() == 3);
+  CHECK(pool.Counts().cold_cached_pages == 2u);
+  CHECK(pool.SegmentSnapshots().back().pages_cold == 1u);
+  ctrl.TickMaintenance();
+  ctrl.AdvanceTimeForTest(std::chrono::seconds(590));
+  ctrl.TickMaintenance();
+  CHECK(pool.AllocatedSegments() == 3 && pool.Stats().cold_evictions == 0);
+  // A hit restarts the age.
+  prefix.push_back(42);
+  const auto hit = ctrl.OpenRequest(3, 1, 3, kLocalTenant, prefix, {}, "auto");
+  CHECK(hit.ok && hit.matched_tokens == 128);
+  ctrl.ReleaseSlot(1, 129, true);
+  ctrl.AdvanceTimeForTest(std::chrono::seconds(2));
+  ctrl.TickMaintenance();
+  ctrl.AdvanceTimeForTest(std::chrono::seconds(590));
+  ctrl.TickMaintenance();
+  CHECK(pool.AllocatedSegments() == 3 && pool.Stats().cold_evictions == 0);
+  if (busy) CHECK(ctrl.OpenRequest(4, 0, 4, kLocalTenant, MakeTokens(900, 1), {}, "auto").ok);
+  ctrl.AdvanceTimeForTest(std::chrono::seconds(busy ? 46 : 20));  // The open restarted the idle delay.
+  ctrl.TickMaintenance();
+  if (busy) {
+    // An active request must not wait for the release of all segments, so one goes per delay.
+    CHECK(pool.AllocatedSegments() == 2);
+    ctrl.AdvanceTimeForTest(std::chrono::seconds(46));
+    ctrl.TickMaintenance();
+    ctrl.ReleaseSlot(0, 1, false);
+  }
+  CHECK(pool.AllocatedSegments() == (limit > 0.0 ? 1u : 3u));
+  CHECK(pool.Stats().idle_shrink_evicted_pages == (limit > 0.0 ? 2u : 0u));
+  CHECK(pool.Stats().pressure_shrink_evicted_pages == 0);
+  pool.CheckInvariants();
+}
+
 // #176: a turn whose active pages sit between the shrink cap (half of the remaining segments) and
 // the old 3/4 high-usage threshold did not reset the idle timer, so the tail segment shrank and
 // evicted its cache right after Close.
@@ -2210,6 +2322,9 @@ void TestReleaseFailurePoisonsSession() {
     threw = true;
   }
   CHECK(threw && session.Poisoned());
+  // Maintenance would finish the release and free the segment that the old page table still names.
+  session.TickMaintenance();
+  CHECK(ctrl.Pool().AllocatedSegments() == 2);
   std::printf("PASS TestReleaseFailurePoisonsSession\n");
 }
 
@@ -2812,6 +2927,9 @@ int main() {
   CheckIdleContraction(45.0, false);
   CheckIdleContraction(0.0, false);
   CheckIdleContraction(0.0, true);
+  CheckColdMaxIdle(600.0);
+  CheckColdMaxIdle(600.0, /*busy=*/true);
+  CheckColdMaxIdle(0.0);
   TestIdleTimerResetsAboveShrinkCap();
   TestReleaseSegments();
   TestReleaseFinalizesPendingSpillOnce();

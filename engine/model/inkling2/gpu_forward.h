@@ -457,12 +457,17 @@ inline void EnqueueForwardBody(
     } else {
       RunInkling2Linear(lw.wo, ws.attn_gated, n_tokens, d, ws.o_lin, ws, stream);
     }
-    abl.ApplyAttn(step.phys, n_tokens, ws.o_lin, stream);
+    abl.ApplyAttnAt(step.phys, step.app, n_tokens, ws.o_lin, stream);
+    const bool post_attn = abl.HasPostAttn(step.phys, step.app);
     const int d_blocks = (d + 255) / 256;
     InklingPostAttnConvResidualKernel<<<dim3(d_blocks, n_tokens), 256, 0, stream>>>(
         ws.o_lin, lw.post_attn_conv, conv_slot.attn, ws.h_cur,
-        n_tokens, d, g.sconv_kernel, step.is_boundary, ws.residual,
+        n_tokens, d, g.sconv_kernel, step.is_boundary || post_attn, ws.residual,
         (verify && hist_len > 0) ? verify->ConvRows(st, conv_slot.attn) : nullptr, rows);
+    if (post_attn) {
+      abl.ApplyPostAttn(step.phys, step.app, n_tokens, ws.residual,
+                        step.is_boundary ? nullptr : ws.h_cur, stream);
+    }
     if (!verify && n_tokens > 1 && hist_len > 0) {
       update_conv(ws.o_lin, conv_slot.attn, d);
     }
@@ -583,7 +588,9 @@ inline void EnqueueForwardBody(
     for (int k = 0; tap_ws && k < num_taps; ++k) {
       if (tap_ws->geom.target_layer_ids[k] == step.app + 1) tap = tap_ws->taps + size_t(k) * d;
     }
-    if (!verify && n_tokens == 1 && !abl.HasMlp(step.phys)) {
+    const bool pre_mlp = abl.HasMlp(step.phys, step.app);
+    const bool post_mlp = abl.HasPostMlp(step.phys, step.app);
+    if (!verify && n_tokens == 1 && !pre_mlp && !post_mlp) {
       InklingMoeWeightedSumPostConv1Kernel<<<dim3(d_blocks), 256, 0, stream>>>(
           ws.expert_out, ws.top_k_w, grouped ? ws.packed_rows : nullptr, lw.post_mlp_conv,
           conv_slot.mlp, ws.residual, g.top_k, d, g.sconv_kernel, bf16_act_rounding, ws.h_next, tap);
@@ -591,11 +598,20 @@ inline void EnqueueForwardBody(
       InklingMoeWeightedSumKernel<<<dim3(d_blocks, n_tokens), 256, 0, stream>>>(
           ws.expert_out, ws.top_k_w, n_tokens, g.top_k, d, bf16_act_rounding, ws.o_lin,
           grouped ? ws.packed_rows : nullptr);
-      abl.ApplyMlp(step.phys, n_tokens, ws.o_lin, stream);
-      InklingPostMlpConvResidualKernel<<<dim3(d_blocks, n_tokens), 256, 0, stream>>>(
-          ws.o_lin, lw.post_mlp_conv, conv_slot.mlp, ws.residual,
-          n_tokens, d, g.sconv_kernel, bf16_act_rounding, ws.h_next, tap, num_taps,
-          (verify && hist_len > 0) ? verify->ConvRows(st, conv_slot.mlp) : nullptr, rows);
+      if (pre_mlp) abl.ApplyMlpAt(step.phys, step.app, n_tokens, ws.o_lin, stream);
+      if (post_mlp) {
+        InklingPostMlpConvResidualKernel<Rows, false><<<dim3(d_blocks, n_tokens), 256, 0, stream>>>(
+            ws.o_lin, lw.post_mlp_conv, conv_slot.mlp, ws.residual,
+            n_tokens, d, g.sconv_kernel, bf16_act_rounding, ws.h_next, nullptr, 0,
+            (verify && hist_len > 0) ? verify->ConvRows(st, conv_slot.mlp) : nullptr, rows);
+        abl.ApplyPostMlp(step.phys, step.app, n_tokens, ws.h_next, ws.residual, tap, num_taps, bf16_act_rounding,
+                         stream);
+      } else {
+        InklingPostMlpConvResidualKernel<Rows, true><<<dim3(d_blocks, n_tokens), 256, 0, stream>>>(
+            ws.o_lin, lw.post_mlp_conv, conv_slot.mlp, ws.residual,
+            n_tokens, d, g.sconv_kernel, bf16_act_rounding, ws.h_next, tap, num_taps,
+            (verify && hist_len > 0) ? verify->ConvRows(st, conv_slot.mlp) : nullptr, rows);
+      }
       if (!verify && n_tokens > 1 && hist_len > 0) {
         update_conv(ws.o_lin, conv_slot.mlp, d);
       }

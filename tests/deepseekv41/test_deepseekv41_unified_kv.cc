@@ -829,6 +829,50 @@ static void CheckIdleContraction(double seconds, bool cache) {
   pool.CheckInvariants();
 }
 
+// #297: with an age limit, one tick releases every segment that only expired cold pages keep.
+static void CheckColdMaxIdle(double limit) {
+  const auto tiny = MakeTinyConfig();
+  FakePagedStorage storage(tiny, false, 2, 1, 3, 4);
+  auto opts = Opts(2, 1, 1, 3);
+  opts.idle_shrink_seconds = 45.0;
+  opts.cold_max_idle_seconds = limit;
+  Dsv41PagedKvManager mgr(tiny, storage, opts);
+  mgr.SetHostPressureOverrideForTest(crucible::nemochonk::HostPressureSample{64ULL << 30, 0.0, true});
+  auto prefix = Seq(128, 22);
+  CHECK(mgr.OpenSequence(0, 1, 1, kLocalTenant, "", Seq(192, 11), kNoImages, false, "auto", false).admitted);
+  const auto r = mgr.OpenSequence(1, 2, 2, kLocalTenant, "", prefix, kNoImages, false, "auto", true);
+  CHECK(r.admitted);
+  mgr.MarkWrittenTokens(2, 128);
+  mgr.CanonicalizeCompletedBlocks(1, 2, 2);
+  CHECK(mgr.CaptureCheckpoint(1, 2, r.effective_tenant, prefix, kNoImages, Coherent(128), false));
+  mgr.ReleaseSequence(1, 2, true);
+  mgr.ReleaseSequence(0, 1, false);
+  const auto& pool = mgr.Pool();
+  CHECK(pool.AllocatedSegments() == 3);
+  CHECK(pool.Counts().cold_cached_pages == 2u);
+  CHECK(pool.SegmentSnapshots().back().pages_cold == 1u);
+  mgr.TickMaintenance();
+  mgr.AdvanceTimeForTest(std::chrono::seconds(590));
+  mgr.TickMaintenance();
+  CHECK(pool.AllocatedSegments() == 3 && pool.Stats().cold_evictions == 0);
+  // A hit restarts the age.
+  prefix.push_back(42);
+  const auto hit = mgr.OpenSequence(1, 3, 3, kLocalTenant, "", prefix, kNoImages, false, "auto", true);
+  CHECK(hit.admitted && hit.matched_tokens == 128);
+  mgr.ReleaseSequence(1, 3, true);
+  mgr.AdvanceTimeForTest(std::chrono::seconds(2));
+  mgr.TickMaintenance();
+  mgr.AdvanceTimeForTest(std::chrono::seconds(590));
+  mgr.TickMaintenance();
+  CHECK(pool.AllocatedSegments() == 3 && pool.Stats().cold_evictions == 0);
+  mgr.AdvanceTimeForTest(std::chrono::seconds(20));
+  mgr.TickMaintenance();
+  CHECK(pool.AllocatedSegments() == (limit > 0.0 ? 1u : 3u));
+  CHECK(pool.Stats().idle_shrink_evicted_pages == (limit > 0.0 ? 2u : 0u));
+  CHECK(pool.Stats().pressure_shrink_evicted_pages == 0);
+  pool.CheckInvariants();
+}
+
 // #297: a release evicts cold tail pages at normal headroom and keeps the active page.
 static void TestReleaseSegments() {
   const auto tiny = MakeTinyConfig();
@@ -1368,6 +1412,9 @@ static void TestM2_PoolCliValidationAndStartupHeadroom() {
     CHECK(rejected);
   };
   expect_serve_rejected({"--kv-idle-shrink-seconds", "nan"});
+  expect_serve_rejected({"--kv-cold-max-idle-seconds", "nan"});
+  // The age limit needs idle contraction.
+  expect_serve_rejected({"--kv-idle-shrink-seconds", "0", "--kv-cold-max-idle-seconds", "600"});
   // Reject --kv-min-segments > --kv-max-segments.
   expect_serve_rejected({"--kv-pages-per-segment", "4", "--kv-min-segments", "4", "--kv-max-segments", "2"});
   expect_serve_rejected({"--kv-min-segments", "4", "--kv-max-segments", "2"});
@@ -1381,7 +1428,7 @@ static void TestM2_PoolCliValidationAndStartupHeadroom() {
     ServeConfig sc_ok;
     sc_ok.checkpoint = cfg_dir.string();
     sc_ok.args = {"--ctx", "128", "--streams", "1", "--kv-min-segments", "1", "--kv-max-segments", "4",
-                  "--kv-idle-shrink-seconds", "0"};
+                  "--kv-idle-shrink-seconds", "0.5", "--kv-cold-max-idle-seconds", "600"};
     DeepseekV41HostServe srv_ok(sc_ok, [](std::string_view) {});
     (void)srv_ok.Command(R"({"op":"shutdown"})");
     CHECK(srv_ok.Finish() == 0);
@@ -2621,6 +2668,8 @@ int main() {
   CheckIdleContraction(45.0, false);
   CheckIdleContraction(0.0, false);
   CheckIdleContraction(0.0, true);
+  CheckColdMaxIdle(600.0);
+  CheckColdMaxIdle(0.0);
   TestIdleShrinkHighUsageThreshold();
   TestReleaseSegments();
   TestReleaseFinalizesPendingSpillOnce();

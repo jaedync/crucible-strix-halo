@@ -83,12 +83,13 @@ class PhaseParser {
     return true;
   }
   void Apply(sampling::Phases& p, const sampling::Options& base, int vocab, int max_route_k,
-             bool allow_multi_tool = false) const {
+             bool allow_multi_tool = false, bool router_bias = false) const {
     p = options_;
     if (output_) p.output_sampling = output_->Apply(base);
     if (tool_) p.tool_sampling = tool_->Apply(p.output_sampling ? *p.output_sampling : base);
     if (has_alpha_ && !p.think_moe_top_k) throw std::runtime_error("think_moe_alpha_norm requires think_moe_top_k");
-    if (auto error = p.Error(vocab, max_route_k, allow_multi_tool); !error.empty()) throw std::runtime_error(error);
+    if (auto error = p.Error(vocab, max_route_k, allow_multi_tool, router_bias); !error.empty())
+      throw std::runtime_error(error);
   }
  private:
   static std::vector<int> ToolSeq(st::Scanner& s) {

@@ -66,6 +66,8 @@ Settings ParseArgs(const ServeConfig& config) {
       session.fit = value == "auto";
     } else if (flag == "--kv-idle-shrink-seconds") {
       session.kv_idle_shrink_seconds = ParseKvIdleShrinkSeconds(value);
+    } else if (flag == "--kv-cold-max-idle-seconds") {
+      session.kv_cold_max_idle_seconds = ParseKvColdMaxIdleSeconds(value);
     } else if (flag == "--kv-min-segments") {
       session.kv_min_segments = ServeNumber<uint32_t>(value);
       if (session.kv_min_segments > 256) throw std::runtime_error("--kv-min-segments must be in [0,256]");
@@ -114,6 +116,7 @@ Settings ParseArgs(const ServeConfig& config) {
     }
   }
   if (!seen.contains("--streams")) throw std::runtime_error("batch-v1 requires --streams");
+  CheckKvColdMaxIdle(session.kv_idle_shrink_seconds, session.kv_cold_max_idle_seconds);
   if (!seen.contains("--ctx")) load.context = kContextLimit;
   if (seen.contains("--no-mtp")) load.mtp_window = 0;
   if (replay && !session.cache_mib) throw std::runtime_error("session replay needs --conversation-cache-mib");
@@ -143,6 +146,8 @@ std::string NemoReady(const EngineInfo& info, const SessionInfo& session, bool p
          R"("cache_tail":false,"has_vision":)" +
          (info.has_vision ? "true," : "false,") +
          (info.ablate_request ? R"("ablate_request":1,)" : "") +
+         (info.router_bias ? R"("router_bias":1,)" : "") +
+         (info.route_dump ? R"("route_dump":1,)" : "") +
          R"("output_sampling":1,"tool_sampling":1,"tool_sampling_multi":1,"tool_match_len":1,)"
          R"("constraint":1,"think_moe_start":1,"pause_id":1,"think_moe_top_k_max":)" + std::to_string(nemochonk::kMaxRouteK) + "," + features +
          R"(,"line_bytes":)" + std::to_string(ServeLineBytes(info.context)) +
@@ -300,7 +305,8 @@ OpenRequest ParseRequest(std::string_view json, const EngineInfo& info) {
   const sampling::Options options{r.temperature, r.top_k, r.top_p, r.min_p, r.seed, r.presence_penalty,
                                   r.frequency_penalty, r.repetition_penalty, r.penalty_prompt};
   if (const auto error = options.Error(info.vocab); !error.empty()) throw std::runtime_error(error);
-  phases.Apply(r.phases, options, info.vocab, nemochonk::kMaxRouteK, /*allow_multi_tool=*/true);
+  phases.Apply(r.phases, options, info.vocab, nemochonk::kMaxRouteK, /*allow_multi_tool=*/true,
+               /*router_bias=*/info.router_bias);
   if (r.phases.think_moe_start > int64_t(r.ids.size())) throw std::runtime_error("think_moe_start exceeds prompt length");
   if (r.phases.think_moe_end > int64_t(r.ids.size())) throw std::runtime_error("think_moe_end exceeds prompt length");
   if (r.penalty_prompt > int64_t(r.ids.size())) throw std::runtime_error("penalty_prompt exceeds prompt length");

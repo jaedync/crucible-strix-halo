@@ -636,6 +636,7 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
     kopts.cache_budget_bytes =
         settings.cache_mib > 0 ? (size_t(settings.cache_mib) << 20) : std::max<size_t>(size_t(512) << 20, 4u * geom.kda_checkpoint_bytes);
     kopts.idle_shrink_seconds = settings.kv_idle_shrink_seconds;
+    kopts.cold_max_idle_seconds = settings.kv_cold_max_idle_seconds;
     kopts.mtp_enabled = mtp_enabled_;
     kopts.state_dir = settings.state_dir;
     kopts.state_disk_gib = settings.state_disk_gib;
@@ -661,7 +662,13 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
   uint64_t VisionImagesEncoded() const noexcept override { return vision_images_encoded_; }
 
   void TickMaintenance() override {
-    if (kv_mgr_ && !poisoned_) kv_mgr_->TickMaintenance();
+    if (!kv_mgr_ || poisoned_) return;
+    try {
+      kv_mgr_->TickMaintenance();
+    } catch (...) {
+      poisoned_ = true;
+      throw;
+    }
   }
 
   std::string KvPoolReleaseJson(uint32_t target_segments) override {
@@ -675,7 +682,7 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
   }
 
   std::string KvPoolStatusJson() override {
-    if (!kv_mgr_) return {};
+    if (!kv_mgr_ || poisoned_) return {};
     const double now_s = glm5next::SteadyNowSeconds();
     std::vector<glm5next::Glm5NextSessionTelemetryItem> items;
     items.reserve(requests_.size());

@@ -18,7 +18,9 @@ inline constexpr int kMaxRouteK = std::min(kMaxRuntimeMoeTopK,kExperts);
 struct MoeRoute {
   int top_k = kTop;
   bool alpha_norm = false;
+  bool bias = false;
   bool operator==(const MoeRoute&) const = default;
+  constexpr bool NonNative() const noexcept { return top_k != kTop || bias; }
 };
 inline constexpr int kMaxSlots = 16;
 inline constexpr int kGdp = 32, kDsa = 8, kMoe = 28, kExactChunk = 256;

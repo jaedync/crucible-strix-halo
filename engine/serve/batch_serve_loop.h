@@ -256,6 +256,9 @@ class BatchCommandLoop {
         session_.TickMaintenance();
       }  // the watchdog's liveness check: batch_end below is the reply
       else if (op == "kv_pool_status") {
+        // A client that polls the status resets the server's idle timer, so an idle server sends no ping. The status
+        // then does the maintenance of the ping. With open requests, their own commands do it (#168).
+        if (session_.Active() == 0) session_.TickMaintenance();
         const std::string status_json = session_.KvPoolStatusJson();
         out_.Line("{\"event\":\"kv_pool\",\"data\":" + status_json + "}");
       }

@@ -63,6 +63,7 @@ struct Mock {
   bool omit_last = false, early_token = false, ablate_request = false, pause_prefiller_in_part = false;
   bool append = true, omit_held = false, append_moves = false;
   int append_failure = 0, appends = 0, lifts = 0;
+  bool router_bias = false, route_dump = false;
 };
 // Each Rust integration test runs the plugin on a dedicated owner thread.
 thread_local Mock mock;
@@ -249,7 +250,8 @@ class Session final : public SessionBackend {
 class Engine final : public EngineBackend {
  public:
   EngineInfo Info() const override {
-    return {262144, mock.load.context, 16, 2, 72, 3072, false, mock.ablate_request, mock.load.vision};
+    return {262144, mock.load.context, 16, 2, 72, 3072, false, mock.ablate_request, mock.load.vision,
+            mock.router_bias, mock.route_dump};
   }
   std::unique_ptr<SessionBackend> CreateSession(const SessionConfig& config) override {
     mock.config = config;
@@ -265,10 +267,12 @@ struct Test {
   std::vector<Object> lines;
   std::unique_ptr<ServeBackend> serve;
   explicit Test(std::vector<std::string> args = {"--ctx", "64", "--streams", "1"}, bool ablate_req = false,
-                bool paged = true) {
+                bool paged = true, bool router_bias = false, bool route_dump = false) {
     mock = {};
     mock.ablate_request = ablate_req;
     mock.paged = paged;
+    mock.router_bias = router_bias;
+    mock.route_dump = route_dump;
     serve = StartServeBackend({"model", std::move(args)}, [&](auto line) {
       if (lines.empty()) first = line;
       lines.push_back(Fields(line));
@@ -300,7 +304,7 @@ struct Test {
 void Startup() {
   Test t({"--streams", "1", "--prefill", "16", "--ctx", "65536", "--mtp-window", "4096", "--vision", "0",
           "--conversation-cache-mib", "0", "--host-reserve-mib", "11264", "--fit", "off",
-          "--kv-min-segments", "4", "--kv-idle-shrink-seconds", "0"});
+          "--kv-min-segments", "4", "--kv-idle-shrink-seconds", "0.5", "--kv-cold-max-idle-seconds", "600"});
   const auto& ready = t.lines[0];
   CHECK(ready.at("protocol") == "\"batch-v1\"" && ready.at("family") == "\"nemochonk\"");
   CHECK(ready.at("context") == "65536" && ready.at("streams") == "1" && ready.at("slot_contexts") == "[65536]");
@@ -310,6 +314,7 @@ void Startup() {
   CHECK(ready.at("think_moe_top_k_max") == "32");
   CHECK(ready.at("think_moe_start") == "1" && ready.at("pause_id") == "1");
   CHECK(!ready.contains("ablate_request"));
+  CHECK(!ready.contains("router_bias") && !ready.contains("route_dump"));
   CHECK(ready.at("output_sampling") == "1" && ready.at("tool_sampling") == "1");
   CHECK(ready.at("tool_sampling_multi") == "1" && ready.at("tool_match_len") == "1");
   CHECK(Fields(ready.at("model")) == Fields(R"({"arch":"nemochonk","vocab":262144,"eos":2,"layers":72,"hidden":3072})"));
@@ -317,7 +322,8 @@ void Startup() {
   CHECK(mock.load.mtp_window == 4096 && mock.config.slots == 1 && mock.config.slot_contexts == std::vector<int>{65536});
   CHECK(mock.config.cache_mib == 0 && !mock.config.fit && mock.config.host_reserve_mib == 11264);
   CHECK(mock.load.host_reserve_mib == 11264);
-  CHECK(mock.config.kv_min_segments == 4 && mock.config.kv_idle_shrink_seconds == 0.0);
+  CHECK(mock.config.kv_min_segments == 4 && mock.config.kv_idle_shrink_seconds == 0.5);
+  CHECK(mock.config.kv_cold_max_idle_seconds == 600.0);
   t.Send(R"({"op":"ping"})", "ping");
   CHECK(t.lines.size() == 1);
   t.Send(R"({"op":"shutdown"})", "shutdown");
@@ -361,7 +367,9 @@ void StartupErrors() {
   };
   mock = {};
   for (const auto& args : std::vector<std::vector<std::string>>{
-           {"--kv-idle-shrink-seconds", "-1"}, {"--kv-min-segments", "257"},
+           {"--kv-idle-shrink-seconds", "-1"}, {"--kv-cold-max-idle-seconds", "-1"},
+           {"--streams", "1", "--kv-idle-shrink-seconds", "0", "--kv-cold-max-idle-seconds", "600"},
+           {"--kv-min-segments", "257"},
            {"--streams", "0"}, {"--streams", "17"}, {"--streams", "1x"}, {"--streams", "1", "--ctx"},
            {"--streams", "1", "--ctx", "0"}, {"--streams", "1", "--ctx", "1048577"},
            {"--streams", "1", "--prefill", "32"}, {"--streams", "1", "--mtp-window", "262145"},
@@ -1033,6 +1041,33 @@ int main() {
     send(R"({"op":"prefill","request_id":2,"request_ids":[1],"every":8})");
     CHECK(lines.back().at("cursor") == "2560");
     CHECK(serve->Finish() == 0);
+  }
+  // H1/H2: router_bias and route_dump ready advertisement + think_moe_start/end replay without think_moe_top_k
+  // and fail-closed missing think_end_id when router_bias is active.
+  {
+    Test t({"--ctx", "64", "--streams", "2"}, /*ablate_req=*/false, /*paged=*/true,
+           /*router_bias=*/true, /*route_dump=*/true);
+    CHECK(t.lines[0].at("router_bias") == "1" && t.lines[0].at("route_dump") == "1");
+    // Open thinking resume with think_moe_start and no think_moe_top_k is accepted.
+    t.Send(R"({"op":"open","request_id":1,"request":{"ids":[1,3,4,34,100],"max_tokens":4,"in_thinking":1,"think_end_id":35,"think_moe_start":3,"pause_id":7}})", "open");
+    CHECK(t.lines[0].at("event") == "\"opened\"");
+    CHECK(mock.active.at(1).request.phases.in_thinking && mock.active.at(1).request.phases.think_moe_start == 3);
+    CHECK(mock.active.at(1).request.pause_id == 7);
+    // Closed thinking resume with think_moe_start/think_moe_end and no think_moe_top_k is accepted.
+    t.Send(R"({"op":"open","request_id":2,"request":{"ids":[1,3,4,34,100,35,200],"max_tokens":4,"in_thinking":0,"think_end_id":35,"think_moe_start":3,"think_moe_end":5,"pause_id":8}})", "open");
+    CHECK(t.lines[0].at("event") == "\"opened\"");
+    CHECK(!mock.active.at(2).request.phases.in_thinking && mock.active.at(2).request.phases.think_moe_end == 5);
+    // H2: in_thinking=1 without think_end_id fails closed under active router_bias.
+    t.Bad(R"({"op":"open","request_id":3,"request":{"ids":[1,3,4],"max_tokens":4,"in_thinking":1}})", "open", true);
+    // think_moe_end with in_thinking=1 stays refused.
+    t.Bad(R"({"op":"open","request_id":4,"request":{"ids":[1,3,4,34],"max_tokens":4,"in_thinking":1,"think_end_id":35,"think_moe_start":3,"think_moe_end":3}})", "open", true);
+  }
+  {
+    // Without router_bias, think_moe_start without think_moe_top_k stays refused.
+    Test t({"--ctx", "64", "--streams", "1"}, /*ablate_req=*/false, /*paged=*/true,
+           /*router_bias=*/false, /*route_dump=*/true);
+    CHECK(!t.lines[0].contains("router_bias") && t.lines[0].at("route_dump") == "1");
+    t.Bad(R"({"op":"open","request_id":1,"request":{"ids":[1,3,4,34],"max_tokens":4,"in_thinking":1,"think_end_id":35,"think_moe_start":3}})", "open", true);
   }
   std::puts("NemoChonk batch-v1 serve tests passed");
 }

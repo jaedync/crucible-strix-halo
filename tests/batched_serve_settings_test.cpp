@@ -1,4 +1,5 @@
 #include "../engine/serve/batched_serve_settings.h"
+#include <array>
 #include <cassert>
 #include <vector>
 #include <random>
@@ -152,12 +153,25 @@ int main() {
     assert(threw);
   }
   const auto kv = parse({"--streams", "1", "--kv-min-segments", "4", "--kv-idle-shrink-seconds", "0.25"});
-  assert(kv.kv_min_segments == 4 && kv.kv_idle_shrink_seconds == 0.25);
+  assert(kv.kv_min_segments == 4 && kv.kv_idle_shrink_seconds == 0.25 && kv.kv_cold_max_idle_seconds == 0.0);
+  assert(parse({"--streams", "1", "--kv-cold-max-idle-seconds", "600"}).kv_cold_max_idle_seconds == 600.0);
   for (const char* bad : {"-1", "nan", "inf", "1.0x"}) {
     bool threw = false;
     try { parse({"--streams", "1", "--kv-idle-shrink-seconds", bad}); } catch (const std::exception&) { threw = true; }
     assert(threw);
+    threw = false;
+    try { parse({"--streams", "1", "--kv-cold-max-idle-seconds", bad}); } catch (const std::exception&) { threw = true; }
+    assert(threw);
   }
+  // The age limit needs idle contraction, in either flag order. A limit of 0 is off, so it needs nothing.
+  for (const auto& pair : {std::array{"--kv-idle-shrink-seconds", "0", "--kv-cold-max-idle-seconds", "600"},
+                           std::array{"--kv-cold-max-idle-seconds", "600", "--kv-idle-shrink-seconds", "0"}}) {
+    bool threw = false;
+    try { parse({"--streams", "1", pair[0], pair[1], pair[2], pair[3]}); }
+    catch (const std::invalid_argument& error) { threw = std::string(error.what()).starts_with("--kv-cold-max-idle-seconds needs"); }
+    assert(threw);
+  }
+  assert(parse({"--streams", "1", "--kv-idle-shrink-seconds", "0", "--kv-cold-max-idle-seconds", "0"}).kv_idle_shrink_seconds == 0.0);
   // Cache probation (batch_conversation_cache.h): on unless turned off.
   assert(parse({"--streams","4"}).cache_probation && !parse({"--streams","4","--cache-probation","0"}).cache_probation);
   assert(parse({"--streams","4"}).cache_idle_minutes==0 &&
