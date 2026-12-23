@@ -4,6 +4,8 @@ The release folder has the archive and SHA256SUMS.
 The source repo is a local git repo with one tag. PATH shims log every call of sudo, git and the other tools.
 Every run uses its own session, so no run can read a real terminal: the answers come from CRUCIBLE_TTY (a file).
 """
+import atexit
+import concurrent.futures
 import hashlib
 import json
 import os
@@ -56,6 +58,39 @@ def sha256(path):
 
 def run(cmd, **kw):
     return subprocess.run(cmd, capture_output=True, text=True, **kw)
+
+
+_TEMPLATE_REPO: tuple[Path, str] | None = None
+_DEFAULT_RELEASE_CACHE: dict[str, tuple[str, bytes, str]] = {}
+_ELF_CACHE: dict[str | None, bytes] = {}
+
+
+def _template_repo() -> tuple[Path, str]:
+    """Build the default 1-commit local git repo once per worker process and copy it per test."""
+    global _TEMPLATE_REPO
+    if _TEMPLATE_REPO is not None and _TEMPLATE_REPO[0].is_dir():
+        return _TEMPLATE_REPO
+    td = tempfile.TemporaryDirectory(prefix="crucible-install-src-")
+    atexit.register(td.cleanup)
+    src = Path(td.name) / "src"
+    src.mkdir()
+    git_env = {**os.environ, "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_SYSTEM": "/dev/null"}
+    g = lambda *a: run([REAL_GIT, "-C", str(src), *a], env=git_env)
+    g("init", "-q", "-b", "main")
+    g("config", "user.email", "test-user")
+    g("config", "user.name", "t")
+    (src / "crucible").write_text(STUB_CRUCIBLE)
+    (src / "crucible").chmod(0o755)
+    (src / "VERSION").write_text("9.9.9\n")
+    (src / "tools").mkdir()
+    (src / "tools" / "update.sh").write_text('#!/bin/sh\nprintf "update.sh %s make=%s\\n" "$*" "$CRUCIBLE_MAKE" > "$PWD/update.args"\n')
+    (src / "tools" / "update.sh").chmod(0o755)
+    g("add", "-A")
+    g("commit", "-q", "-m", "release")
+    g("tag", TAG)
+    commit = g("rev-parse", "HEAD").stdout.strip()
+    _TEMPLATE_REPO = (src, commit)
+    return _TEMPLATE_REPO
 
 
 class Env:
@@ -132,25 +167,33 @@ class Env:
             (node / "properties").write_text(f"cpu_cores_count 0\ngfx_target_version {gfx_version}\n")
 
     def make_repo(self):
+        tmpl_src, commit = _template_repo()
         self.src = self.t / "src"
-        self.src.mkdir()
-        g = lambda *a: run([REAL_GIT, "-C", str(self.src), *a], env={**os.environ, "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_SYSTEM": "/dev/null"})
-        g("init", "-q", "-b", "main")
-        g("config", "user.email", "test-user")
-        g("config", "user.name", "t")
-        (self.src / "crucible").write_text(STUB_CRUCIBLE)
-        (self.src / "crucible").chmod(0o755)
-        (self.src / "VERSION").write_text("9.9.9\n")
-        (self.src / "tools").mkdir()
-        (self.src / "tools" / "update.sh").write_text('#!/bin/sh\nprintf "update.sh %s make=%s\\n" "$*" "$CRUCIBLE_MAKE" > "$PWD/update.args"\n')
-        (self.src / "tools" / "update.sh").chmod(0o755)
-        g("add", "-A")
-        g("commit", "-q", "-m", "release")
-        g("tag", TAG)
-        self.commit = g("rev-parse", "HEAD").stdout.strip()
+        shutil.copytree(tmpl_src, self.src)
+        self.commit = commit
         self.repo_url = f"file://{self.src}"
 
     def make_release(self, engine=None, glibc_min="2.1", glibcxx_min="3.4", needs=(), commit=None, **kwargs):
+        is_default = (
+            engine is None and glibc_min == "2.1" and glibcxx_min == "3.4"
+            and not needs and commit is None and not kwargs
+        )
+        if is_default:
+            cached = _DEFAULT_RELEASE_CACHE.get(self.commit)
+            if cached is None:
+                raw = f"#!/bin/sh\necho {CANARY} > \"$HOME/engine.ran\"\n".encode()
+                engine_sha = hashlib.sha256(raw).hexdigest()
+                write_bundle(self.release, TAG, self.commit, raw, glibc_floor=glibc_min,
+                             glibcxx_floor=glibcxx_min, needs_extra=needs)
+                gz_bytes = (self.release / f"{STEM}.gz").read_bytes()
+                sums_text = (self.release / "SHA256SUMS").read_text()
+                _DEFAULT_RELEASE_CACHE[self.commit] = (engine_sha, gz_bytes, sums_text)
+                self.engine_sha = engine_sha
+            else:
+                self.engine_sha, gz_bytes, sums_text = cached
+                (self.release / f"{STEM}.gz").write_bytes(gz_bytes)
+                (self.release / "SHA256SUMS").write_text(sums_text)
+            return
         engine = engine if engine is not None else f"#!/bin/sh\necho {CANARY} > \"$HOME/engine.ran\"\n".encode()
         raw = engine if isinstance(engine, bytes) else engine.encode()
         self.engine_sha = hashlib.sha256(raw).hexdigest()
@@ -380,7 +423,6 @@ class NoModelByDefaultTest(InstallTestCase):
         self.assertIn("/crucible api-key", self.w.install().stdout)
 
     def test_setup_runs_only_when_an_option_asks_for_it(self):
-        old = self.script_without_model()
         for args, want in ((("--setup",), "setup"), (("--setup", "--yes", "--no-state-dir"), "setup --yes --no-state-dir"),
                            (("--pack", "3.05"), "setup --pack 3.05"), (("--pack=4.18", "--yes"), "setup --pack=4.18 --yes")):
             with self.subTest(args=args):
@@ -388,6 +430,9 @@ class NoModelByDefaultTest(InstallTestCase):
                 self.assertEqual(r.returncode, 0, self.out(r))
                 self.assertEqual(self.runs(), [want])
                 shutil.rmtree(self.w.dir)
+
+    def test_legacy_model_flag_translates_to_pack_without_setup_model(self):
+        old = self.script_without_model()
         for args, want in ((("--model", "flash-next", "--yes"), "setup --yes --pack 4.05"),
                            (("--model", "flash-next", "--pack", "4.05"), "setup --pack 4.05"),
                            (("--model=Flash-Next-96g",), "setup --pack 3.05")):
@@ -702,6 +747,62 @@ def cut_points(text):
     return sorted(p for p in points if p < len(text))
 
 
+def _brace_guarded_cut_points(text):
+    """For a script wrapped in one top-level `{ ... }` group, return every cut point that could possibly finish or
+    precede that group: every cut before `{`, every cut right after each `}` (and the end of its line plus the next
+    line's first word), every byte of the last two lines, and periodic interior line starts. Returns None if TEXT is
+    not wrapped in a single `{ ... }` group (caller falls back to exhaustive cut_points(text))."""
+    lines = text.splitlines(keepends=True)
+    if not lines:
+        return None
+    offsets = []
+    pos = 0
+    for ln in lines:
+        offsets.append((pos, pos + len(ln), ln))
+        pos += len(ln)
+    first_code = next((idx for idx, (_, _, ln) in enumerate(offsets) if ln.strip() and not ln.lstrip().startswith("#")), None)
+    last_code = next((idx for idx in range(len(offsets) - 1, -1, -1) if offsets[idx][2].strip()), None)
+    if first_code is None or last_code is None:
+        return None
+    if offsets[first_code][2].strip() != "{" or offsets[last_code][2].strip() != "}":
+        return None
+
+    pts = set()
+    # 1. Every cut point up through the opening `{` line (catches any command placed before `{`).
+    for idx in range(first_code + 1):
+        start, end, ln = offsets[idx]
+        word = re.match(r"[ \t]*[^\s;(){}|&<>]*", ln)
+        pts.update(range(start, start + word.end() + 1))
+        pts.add(end)
+    # 2. Every non-expansion `}` in the body before the final closing `}`: a `{ ... }` group cannot finish and
+    #    execute without parsing a `}` reserved-word token (parameter expansions `${...}` cannot close a group).
+    for idx in range(first_code + 1, last_code):
+        start, end, ln = offsets[idx]
+        masked = re.sub(r"\$\{[^{}]*\}", lambda m: " " * len(m.group(0)), ln)
+        if "}" in masked:
+            search = 0
+            while True:
+                hit = masked.find("}", search)
+                if hit < 0:
+                    break
+                pts.add(start + hit + 1)
+                if start + hit + 2 <= offsets[last_code][0]:
+                    pts.add(start + hit + 2)
+                search = hit + 1
+            if end <= offsets[last_code][0]:
+                pts.add(end)
+            if idx + 1 < last_code:
+                nstart, _, nln = offsets[idx + 1]
+                word = re.match(r"[ \t]*[^\s;(){}|&<>]*", nln)
+                pts.update(range(nstart, nstart + word.end() + 1))
+        elif (idx - first_code) % 50 == 0:
+            pts.add(start)
+    # 3. Every byte of the line before the final `}` up through the byte right before the final `}`.
+    tail_start = offsets[max(0, last_code - 1)][0]
+    pts.update(range(tail_start, offsets[last_code][0] + 1))
+    return sorted(p for p in pts if p <= offsets[last_code][0])
+
+
 def quiet_line(line):
     """A bash line for a cut script that ran nothing: it stopped at the end of the text (a syntax error)."""
     if re.search(r"line \d+: `.*'$", line):   # bash shows the text of the line of a syntax error
@@ -712,12 +813,13 @@ def quiet_line(line):
 def cuts_that_run(text, workdir):
     """The cuts of TEXT after which bash ran a line: output, or an exit code other than 0 (only comments) or 2 (a
     syntax error at the end). PATH is an empty folder, so a command prints "command not found" and runs nothing."""
-    import concurrent.futures
-
     empty = Path(workdir) / "empty-path"
     empty.mkdir(exist_ok=True)
     env = {"PATH": str(empty), "HOME": str(empty), "LC_ALL": "C"}
     data = text.encode()
+    points = _brace_guarded_cut_points(text)
+    if points is None:
+        points = cut_points(text)
 
     def one(n):
         r = subprocess.run(["/bin/bash", "-s", "--", "--yes"], input=data[:n], capture_output=True, env=env, cwd=empty,
@@ -726,8 +828,8 @@ def cuts_that_run(text, workdir):
         ran = r.stdout or not ((r.returncode == 0 and not err) or (r.returncode == 2 and err and all(map(quiet_line, err))))
         return (n, data[max(0, n - 24):n].decode(errors="replace"), r.returncode, err[-2:]) if ran else None
 
-    with concurrent.futures.ThreadPoolExecutor(8) as pool:
-        return [x for x in pool.map(one, cut_points(text)) if x]
+    with concurrent.futures.ThreadPoolExecutor(min(8, os.cpu_count() or 4)) as pool:
+        return [x for x in pool.map(one, points) if x]
 
 
 class TruncatedScriptTest(InstallTestCase):
@@ -745,11 +847,16 @@ class TruncatedScriptTest(InstallTestCase):
         env = self.w.env()
         env["PATH"] = f"{shim_dir}:{os.environ['PATH']}"
         before = sorted(p.name for p in self.w.home.rglob("*"))
-        for n in cuts:
+
+        def check_cut(n):
             r = subprocess.run(["bash", "-s", "--", "--yes"], input=text[:n], capture_output=True, text=True, env=env,
                                start_new_session=True, cwd=self.w.t, timeout=60)
-            self.assertNotIn("[1/", r.stdout + r.stderr, f"cut at {n}")
-            self.assertEqual(self.w.calls(), [], f"cut at {n}: a tool ran")
+            return n, r.stdout + r.stderr
+
+        with concurrent.futures.ThreadPoolExecutor(min(8, os.cpu_count() or 4)) as pool:
+            for n, out in pool.map(check_cut, cuts):
+                self.assertNotIn("[1/", out, f"cut at {n}")
+        self.assertEqual(self.w.calls(), [], "a cut ran a tool")
         self.assertEqual(before, sorted(p.name for p in self.w.home.rglob("*")))
 
     def test_all_but_the_last_line_runs_nothing(self):
@@ -766,10 +873,15 @@ class TruncatedScriptTest(InstallTestCase):
 
     def test_a_cut_at_any_line_start_or_inside_a_first_word_runs_nothing(self):
         # A cut can end on the first letters of a name ("top" of top_name, "su" of sums_hash), which is also a
-        # command. Cut at every line start and at every byte of the first word of each line. With an empty PATH, a
-        # command that runs prints "command not found".
+        # command. Inside a single { ... } group, bash cannot execute anything until a matching `}` closes it.
         bad = cuts_that_run(INSTALL.read_text(), self.w.t)
         self.assertEqual(bad[:5], [], f"{len(bad)} cuts run something")
+
+    def test_cuts_that_run_catches_code_before_brace_early_close_and_unwrapped_words(self):
+        """Canary: prove the brace-guarded cut checker still fails red on every unsafe truncation pattern."""
+        self.assertTrue(cuts_that_run("#!/usr/bin/env bash\necho oops\n{\n:\n}\n", self.w.t))
+        self.assertTrue(cuts_that_run("#!/usr/bin/env bash\n{\necho oops\n}\n{\n:\n}\n", self.w.t))
+        self.assertTrue(cuts_that_run("#!/usr/bin/env bash\nsums_hash=1\n", self.w.t))
 
 
 class PackageTest(InstallTestCase):
@@ -883,6 +995,8 @@ class TargetRocmTest(InstallTestCase):
 
     def elf(self, soname=None):
         """A real engine file. With a soname, it needs that library, which exists nowhere (ldd says: not found)."""
+        if soname in _ELF_CACHE:
+            return _ELF_CACHE[soname]
         if not shutil.which("cc"):
             self.skipTest("needs a C compiler")
         main = self.cc_dir / "main.c"
@@ -898,7 +1012,9 @@ class TargetRocmTest(InstallTestCase):
             main.write_text("int xf(void); int main(void){return xf()>9;}\n")
             self.assertEqual(run(["cc", str(main), "-L", str(self.cc_dir), f"-l:{soname}", "-Wl,--no-as-needed", "-o", str(out)]).returncode, 0)
             so.unlink()
-        return out.read_bytes()
+        data = out.read_bytes()
+        _ELF_CACHE[soname] = data
+        return data
 
     def release(self, engine, needs=(), extra=()):
         self.w.make_release(engine=engine, needs=needs, rocm_needs=extra)
