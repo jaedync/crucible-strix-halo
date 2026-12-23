@@ -453,6 +453,7 @@ void TestProjectionScratch() {
 }  // namespace
 
 int main() {
+  crucible::deepseekv41::EngramIdentityMapForTest() = true;  // synthetic checkpoints have no tokenizer.json
   TestProjectionScratch();
   hipStream_t stream = nullptr;
   HIP_OK(hipStreamCreate(&stream));

@@ -144,6 +144,7 @@ static void CheckDefaultAccuracy(test_util::SyntheticCkptOptions opt, const fs::
 }
 
 int main(int argc, char** argv) {
+  crucible::deepseekv41::EngramIdentityMapForTest() = true;  // synthetic checkpoints have no tokenizer.json
   if (argc < 2) {
     std::fprintf(stderr, "usage: %s <path/to/libcrucible_deepseekv41.so> [--rexl3|--external-engram]\n", argv[0]);
     return 2;
@@ -364,6 +365,15 @@ int main(int argc, char** argv) {
         return std::vector<std::string>(cap.lines.begin() + static_cast<ptrdiff_t>(before), cap.lines.end());
       };
 
+      const std::string engram_map_cmd = test_util::IdentityEngramMapCommand(LoadDeepseekV41Config(base.string()));
+      // Without a token map the open is refused, and the session stays usable.
+      const size_t before_refusal = cap.lines.size();
+      const std::string early = R"({"op":"open","request_id":9,"request":{"ids":[7,13],"max_tokens":1}})";
+      (void)vt.serve_command(srv, early.data(), early.size());
+      CHECK(cap.lines.size() > before_refusal &&
+            cap.lines[before_refusal].find("no Engram token map") != std::string::npos);
+      (void)send(engram_map_cmd);
+
       // ping
       auto ping_ev = send(R"({"op":"ping"})");
       CHECK(!ping_ev.empty() && ping_ev.back().find("\"op\":\"ping\"") != std::string::npos);
@@ -520,6 +530,7 @@ int main(int argc, char** argv) {
             CHECK(vt.serve_command(csrv, cmd.data(), cmd.size()) == CRUCIBLE_OK);
             return std::vector<std::string>(ccap.lines.begin() + static_cast<ptrdiff_t>(before), ccap.lines.end());
           };
+          (void)csend(engram_map_cmd);
           auto join_ids = [](const std::vector<int>& v) {
             std::string s = "[";
             for (size_t i = 0; i < v.size(); ++i) {
@@ -747,6 +758,8 @@ int main(int argc, char** argv) {
           return out;
         }
         out.ready = pcap.lines.empty() ? std::string{} : pcap.lines[0];
+        const std::string map_cmd = test_util::IdentityEngramMapCommand(LoadDeepseekV41Config(base.string()));
+        CHECK(vt.serve_command(psrv, map_cmd.data(), map_cmd.size()) == CRUCIBLE_OK);
         auto psend = [&](const std::string& cmd) {
           const size_t before = pcap.lines.size();
           CHECK(vt.serve_command(psrv, cmd.data(), cmd.size()) == CRUCIBLE_OK);

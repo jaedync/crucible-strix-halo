@@ -886,6 +886,7 @@ static void TestSlabHostOps(Dsv41UnifiedKvSlab& slab, hipStream_t stream) {
 }
 
 int main() {
+  crucible::deepseekv41::EngramIdentityMapForTest() = true;  // synthetic checkpoints have no tokenizer.json
   const bool exact = crucible::NumericsExact();
   std::printf("test_deepseekv41_unified_kv_gpu: exact_mode=%d\n", exact ? 1 : 0);
   (void)Dsv41KernelTableAnchor();
