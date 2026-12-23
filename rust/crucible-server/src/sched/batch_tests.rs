@@ -2577,6 +2577,104 @@ fn test_decode_kv_pool_busy_ends_only_overflowing_request_without_protocol_error
     }
 }
 
+/// A pool preemption of a held slot: the request still waits for its answer phase and decodes no token past its cap.
+#[test]
+fn a_preempted_hold_waits_for_its_answer() {
+    for outcome in ["timeout", "closed", "answered"] {
+        let mut s = scripted();
+        s.clock.set(1.0);
+        s.batch.free_contexts = vec![];
+        let peer = job(r#"{"ids": [1, 2, 3], "max_tokens": 3}"#);
+        let capped = job(r#"{"ids": [10, 11, 12], "max_tokens": 6, "pause_at": 2}"#);
+        capped.set_think_cap(Some(2));
+        for (id, j) in [(1, &peer), (2, &capped)] {
+            let mut entry = live(j.clone());
+            entry.generation = id;
+            entry.slot_context = 128;
+            entry.ready = true;
+            entry.pause_at = int_of(j.payload.fields.get("pause_at"));
+            s.batch.active.insert(id, entry);
+        }
+        let step = |ids: &[i64]| {
+            crate::dict! {"op" => "step", "request_ids" => Value::List(ids.iter().map(|id| Value::Int(*id)).collect())}
+        };
+        s.link.respond(|_| vec![token(1, 1, 50), token(2, 2, 60), batch_end("step")]);
+        s.batch.command(step(&[1, 2]), None).expect("step");
+        s.link.respond(|_| {
+            vec![
+                token(1, 1, 51),
+                token(2, 2, 61),
+                v(r#"{"event":"held","request_id":2,"slot_generation":2}"#),
+                batch_end("step"),
+            ]
+        });
+        s.batch.command(step(&[1, 2]), None).expect("hold");
+        assert!(capped.is_held());
+        s.link.respond(|_| {
+            vec![
+                token(1, 1, 52),
+                v(r#"{"event":"paused","request_id":2,"slot_generation":2,"reason":"kv_pool_lifo"}"#),
+                v(r#"{"event":"done","request_id":1,"slot_generation":1,"finish_reason":"length","prompt_tokens":3,"completion_tokens":3}"#),
+                batch_end("step"),
+            ]
+        });
+        s.batch.command(step(&[1]), None).expect("preemption");
+        assert!(!capped.is_held(), "the slot is gone, so the answer needs a reservation");
+        assert_eq!(s.batch.paused[0].generated_tokens, vec![60, 61]);
+
+        // The peer has ended, but the capped request does not decode on.
+        let opened = Arc::new(Mutex::new(vec![]));
+        let seen = opened.clone();
+        s.link.respond(move |cmd| {
+            seen.lock().unwrap().push(cmd.clone());
+            let id = int_of(cmd.get("request_id")).unwrap();
+            vec![
+                v(&format!(r#"{{"event":"opened","request_id":{id},"slot_generation":{},"slot_context":128,"cached_tokens":0}}"#, id + 2)),
+                batch_end("open"),
+            ]
+        });
+        assert!(!s.batch.admit().expect("wait"));
+        assert_eq!((s.batch.paused.len(), opened.lock().unwrap().len()), (1, 0));
+        // It holds no slot, so it does not stop a new request.
+        let fresh = job(r#"{"ids": [7, 8], "max_tokens": 2}"#);
+        s.batch.waiting.push_back(fresh.clone());
+        s.batch.shared.add_pending(2);
+        assert!(s.batch.admit().expect("a new request"));
+        assert_eq!((s.batch.active.len(), s.batch.paused.len()), (1, 1));
+        let id = *s.batch.active.keys().next().unwrap();
+        s.batch.release(id).expect("the new request ends");
+
+        match outcome {
+            "timeout" => s.clock.advance(s.batch.output_timeout),
+            "closed" => capped.set_think_cap(None),
+            _ => {
+                capped.cancel_job();
+                assert!(s.batch.admit().expect("answered"));
+                assert!(s.batch.paused.is_empty());
+                assert_eq!(opened.lock().unwrap().len(), 1);
+                continue;
+            }
+        }
+        // No answer comes: the request goes on as it does after the hold of a slot.
+        assert!(s.batch.admit().expect("resume"));
+        let commands = opened.lock().unwrap();
+        let request = commands.last().unwrap().get("request").expect("request");
+        assert_eq!(int_of(request.get("max_tokens")), Some(4), "{outcome}");
+        assert!(request.get("pause_at").is_none());
+    }
+}
+
+/// The end of a lease ends its hold.
+#[test]
+fn a_released_job_is_not_held() {
+    let mut s = scripted();
+    let j = job(r#"{"ids": [1, 2, 3], "max_tokens": 6, "pause_at": 2}"#);
+    j.set_held(true);
+    s.batch.active.insert(1, live(j.clone()));
+    s.batch.release(1).expect("release");
+    assert!(!j.is_held());
+}
+
 #[test]
 fn test_lifo_pause_resume_zero_lost_or_duplicated_tokens_and_cancel_while_paused() {
     let mut s = scripted();

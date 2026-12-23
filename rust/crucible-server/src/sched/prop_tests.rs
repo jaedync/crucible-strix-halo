@@ -54,6 +54,8 @@ struct Lease {
     ids: Vec<i64>,
     pause_at: Option<i64>,
     held: bool,
+    /// the age of the lease: the engine preempts the newest one
+    order: i64,
 }
 
 /// The rules of fake_batch_engine.py that the scheduler meets, and the faults that a case arms per job tag.
@@ -72,6 +74,9 @@ struct FakeEngine {
     refused_appends: usize,
     /// accepted appends
     appends: usize,
+    /// the next decode pass preempts the newest lease (a full KV pool)
+    preempt: bool,
+    preemptions_of_holds: usize,
     /// the engine has exited: no more events
     dead: bool,
     /// protocol breaks of the server that the engine saw
@@ -167,6 +172,7 @@ impl FakeEngine {
             ids,
             pause_at: None,
             held: false,
+            order: lease.order,
         };
         self.appends += 1;
         events.push(v(&format!(
@@ -188,7 +194,8 @@ impl FakeEngine {
                 let request = command.get("request");
                 let ids = ints(request.and_then(|r| r.get("ids")));
                 let max_tokens = int_of(request.and_then(|r| r.get("max_tokens"))).unwrap_or(0);
-                let tag = ids.last().copied().unwrap_or(0);
+                // The prompt of a preempted request ends with its output: tag + 1, tag + 2, ... (less than 10 tokens).
+                let tag = ids.last().copied().unwrap_or(0) / 10 * 10;
                 if self.jobs.get(&tag).is_some_and(|job| job.is_cancelled()) {
                     self.violations.push(format!("open of request {id}, whose client has left"));
                 }
@@ -231,6 +238,7 @@ impl FakeEngine {
                     ids,
                     pause_at: int_of(request.and_then(|r| r.get("pause_at"))),
                     held: false,
+                    order: self.generation,
                 };
                 self.active.insert(id, lease);
                 events.push(v(&format!(
@@ -264,6 +272,15 @@ impl FakeEngine {
                 for id in ints(command.get("request_ids")) {
                     self.advance(id, &op, &mut events);
                 }
+                if self.active.len() > 1 && std::mem::take(&mut self.preempt) {
+                    let id = *self.active.iter().max_by_key(|(_, lease)| lease.order).expect("a lease").0;
+                    let lease = self.active.remove(&id).expect("a lease");
+                    self.preemptions_of_holds += usize::from(lease.held);
+                    events.push(v(&format!(
+                        r#"{{"event": "paused", "request_id": {id}, "slot_generation": {}, "reason": "kv_pool_lifo"}}"#,
+                        lease.generation
+                    )));
+                }
             }
             other => self.violations.push(format!("unexpected op {other}")),
         }
@@ -284,6 +301,8 @@ enum Op {
     Closed(usize),
     /// The engine refuses the next append.
     RefuseAppend,
+    /// The KV pool of the engine is full: the next decode pass preempts the newest lease.
+    Preempt,
     /// The client leaves job index % jobs.
     Cancel(usize),
     /// The client leaves job index % jobs during the next worker pass, after its cancel sweep (the HTTP thread
@@ -309,6 +328,7 @@ fn op_strategy() -> impl Strategy<Value = Op> {
             .prop_map(|(index, extra, max_tokens, strict)| Op::Answer { index, extra, max_tokens, strict }),
         1 => any::<usize>().prop_map(Op::Closed),
         1 => Just(Op::RefuseAppend),
+        2 => Just(Op::Preempt),
         5 => (1usize..=4).prop_map(Op::Tick),
     ]
 }
@@ -392,6 +412,14 @@ impl Harness {
         faults: (i64, bool, bool),
     ) -> Option<Arc<SchedJob>> {
         self.submit_capped(prompt, max_tokens, after, faults, None)
+    }
+
+    /// Job n got the last token below its think cap, and nobody answered yet.
+    fn at_cap(&self, n: usize) -> bool {
+        let t = &self.jobs[n];
+        let tokens = t.events.iter().filter(|e| e.get("id").is_some()).count() as i64;
+        let ended = t.events.iter().any(|e| matches!(e.get("event").and_then(Value::as_str), Some("done" | "error")));
+        !t.left && !ended && t.job.think_cap_value().is_some_and(|cap| cap == tokens && cap < t.max_tokens)
     }
 
     /// The answer phase of a held job, as the handler sends it.
@@ -496,8 +524,8 @@ impl Harness {
                 self.submit_capped(*prompt, *max_tokens, None, (0, false, false), Some(*cap));
             }
             Op::Answer { index, extra, max_tokens, strict } => {
-                let held: Vec<usize> =
-                    (0..self.jobs.len()).filter(|n| !self.jobs[*n].left && self.jobs[*n].job.is_held()).collect();
+                // The handler sees the token of the cap, not the hold. A preemption can end the hold before the answer.
+                let held: Vec<usize> = (0..self.jobs.len()).filter(|n| self.at_cap(*n)).collect();
                 if !held.is_empty() {
                     self.answer(held[index % held.len()], *extra, *max_tokens, *strict);
                 }
@@ -508,6 +536,7 @@ impl Harness {
                 }
             }
             Op::RefuseAppend => lock(&self.engine).refused_appends = 1,
+            Op::Preempt => lock(&self.engine).preempt = true,
             Op::Cancel(index) => {
                 if !self.jobs.is_empty() {
                     let n = index % self.jobs.len();
@@ -648,6 +677,17 @@ impl Harness {
                 assert_eq!(entry.held.is_some(), lease.held, "hold state of request {id}");
                 assert!(!lease.held || entry.job.is_held());
             }
+            for (n, tracked) in self.jobs.iter().enumerate() {
+                let job = &tracked.job;
+                assert!(
+                    !job.is_held() || b.active.values().any(|e| e.held.is_some() && Arc::ptr_eq(&e.job, job)),
+                    "job {} has no slot, but it counts as held",
+                    tracked.tag
+                );
+                // The clock of a case stays below output_timeout until settle() clears the caps.
+                let tokens = tracked.events.iter().filter(|e| e.get("id").is_some()).count() as i64;
+                assert!(job.think_cap_value().is_none_or(|cap| tokens <= cap), "job {n} decoded past its think cap");
+            }
         }
         // Terminal events: at most one, and nothing after it.
         for tracked in &self.jobs {
@@ -674,7 +714,7 @@ impl Harness {
             + self.shared.jobs.with_items(|q| q.iter().map(|j| j.ids_len()).sum::<i64>());
         assert_eq!(self.shared.pending_tokens(), queued, "pending tokens");
         let load = self.shared.request_load();
-        assert_eq!(load, (b.active.len(), b.waiting.len() + self.shared.jobs.qsize()), "HTTP load");
+        assert_eq!(load, (b.active.len(), b.waiting.len() + b.paused.len() + self.shared.jobs.qsize()), "HTTP load");
         // The server took a continuation of a held slot without a reservation, so a refused append can pass the limit.
         let appended = |job: &Arc<SchedJob>| self.jobs.iter().any(|t| t.appended && Arc::ptr_eq(&t.job, job));
         let unreserved: i64 = b.waiting.iter().filter(|j| appended(j)).map(|j| j.ids_len()).sum();
@@ -687,6 +727,8 @@ impl Harness {
     /// it (the Python rule).
     fn check_admitted(&self) {
         let b = &self.batch;
+        // A preempted request goes first, but one that waits for its answer stops nobody.
+        let stopped = b.paused.iter().any(|p| p.job.think_cap_value() != Some(p.generated_tokens.len() as i64));
         // A kept slot waits only for a live continuation, and for KEEP_SECONDS at most.
         let now = self.clock.monotonic_now();
         for (first, _, since) in b.kept.values() {
@@ -696,7 +738,7 @@ impl Harness {
             );
             assert!(now - since <= super::batch::KEEP_SECONDS, "a kept slot outlived KEEP_SECONDS");
         }
-        {
+        if !stopped && !(b.kv_pool_blocked && !b.active.is_empty()) {
             let now = self.clock.monotonic_now();
             for job in &b.waiting {
                 if job.is_cancelled() {
@@ -735,6 +777,7 @@ impl Harness {
             });
             let busy = !self.batch.active.is_empty()
                 || !self.batch.waiting.is_empty()
+                || !self.batch.paused.is_empty()
                 || !self.batch.kept.is_empty()
                 || !self.shared.jobs.is_empty();
             if !open && !busy {
@@ -867,6 +910,36 @@ fn an_answer_goes_on_in_the_held_slot() {
     assert_eq!(follow.turn_get("opened_cached").and_then(|v| int_of(Some(&v))), Some(34));
     assert_eq!(ops.iter().filter(|op| *op == "prefill").count(), 1);
     assert_eq!(h.batch.slot_lru.stats().opens, 2);
+}
+
+/// A full KV pool takes the held slot. The answer then opens a new request, and the first job decodes no token more.
+#[test]
+fn an_answer_after_a_preempted_hold_opens_again() {
+    let mut h = Harness::new(1_000_000, &UNIFORM);
+    h.submit(3, 30, None, (0, false, false)).expect("peer");
+    h.round();
+    h.submit_capped(30, 12, None, (0, false, false), Some(2)).expect("first");
+    while !h.jobs[1].job.is_held() {
+        h.round();
+    }
+    h.clock.advance(super::batch::CAP_HOLD_SECONDS);
+    lock(&h.engine).preempt = true;
+    while h.batch.paused.is_empty() {
+        h.round();
+    }
+    assert_eq!(lock(&h.engine).preemptions_of_holds, 1);
+    for _ in 0..5 {
+        h.round();
+    }
+    assert_eq!(h.jobs[1].events.len(), 2, "no token after the cap");
+    let sent = h.link.ops().len();
+    let follow = h.answer(1, 3, 4, true).expect("answer");
+    h.settle();
+    let ops = h.link.ops().split_off(sent);
+    assert_eq!(ops.iter().filter(|op| *op == "open").count(), 1);
+    assert!(!ops.iter().any(|op| op == "append"), "{ops:?}");
+    let answer = h.jobs.iter().find(|t| Arc::ptr_eq(&t.job, &follow)).expect("tracked");
+    assert_eq!(answer.events.iter().filter(|e| e.get("id").is_some()).count(), 4);
 }
 
 /// Refused, rewritten and late answers use the usual path, and no slot is lost.

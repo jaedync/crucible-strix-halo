@@ -1216,6 +1216,8 @@ impl Batch {
                     self.slot_lru.release_if_busy(id, SlotFinishReason::Cancelled, mono);
                     self.free_contexts.push(entry.slot_context);
                     self.kv_pool_blocked = true;
+                    // The preemption took the slot of a hold too. An answer now opens a new request with a reservation.
+                    entry.job.set_held(false);
                     let orig_max = entry.already_emitted + entry.effective_max_tokens();
                     let orig_id = entry.original_request_id.unwrap_or(id);
                     let pj = PausedJob {
@@ -1229,13 +1231,7 @@ impl Batch {
                         original_request_id: orig_id,
                         paused_generation: entry.generation,
                     };
-                    // M4: Insert ascending by original_request_id to preserve strict arrival-order FIFO resume.
-                    let pos = self
-                        .paused
-                        .iter()
-                        .position(|existing| existing.original_request_id > pj.original_request_id)
-                        .unwrap_or(self.paused.len());
-                    self.paused.insert(pos, pj);
+                    self.insert_paused(pj);
                     self.sync_count();
                 }
                 "error" => {
@@ -1698,7 +1694,7 @@ impl Batch {
                 self.free_contexts.push(entry.slot_context);
                 if let Some(mut pj) = self.resuming_job.take() {
                     pj.paused_epoch = self.completion_epoch;
-                    self.paused.push_front(pj);
+                    self.insert_paused(pj);
                 } else {
                     self.waiting.push_front(entry.job);
                 }
@@ -1850,7 +1846,7 @@ impl Batch {
         if self.admit_paused()? {
             return Ok(true);
         }
-        if !self.paused.is_empty() {
+        if self.next_paused().is_some() {
             // Strict FIFO anti-starvation: keep brand-new waiting jobs behind paused sessions until they resume.
             return Ok(false);
         }
@@ -2012,13 +2008,36 @@ impl Batch {
         true
     }
 
+    /// The preempted job got the last token below its think cap. Its client answers with a continuation, so a resume would
+    /// decode past the cap. As in a held slot (append.rs), the wait ends after output_timeout or when the thought closed.
+    fn waits_at_cap(&self, pj: &PausedJob) -> bool {
+        let generated = pj.generated_tokens.len() as i64;
+        !pj.job.is_cancelled()
+            && generated < pj.original_max_tokens
+            && pj.job.think_cap_value() == Some(generated)
+            && self.mono() - pj.paused_at < self.output_timeout
+    }
+
+    /// The oldest paused job that can resume. A job that waits at its cap needs no pages, so it stops nobody.
+    fn next_paused(&self) -> Option<usize> {
+        self.paused.iter().position(|pj| !self.waits_at_cap(pj))
+    }
+
+    /// Ascending by original_request_id: the strict arrival order of the resumes (M4).
+    fn insert_paused(&mut self, pj: PausedJob) {
+        let later = |other: &PausedJob| other.original_request_id > pj.original_request_id;
+        let pos = self.paused.iter().position(later).unwrap_or(self.paused.len());
+        self.paused.insert(pos, pj);
+    }
+
     /// Re-admit the oldest LIFO-paused session as soon as an older session completes or the pool clears.
     fn admit_paused(&mut self) -> SchedResult<bool> {
-        let Some(front) = self.paused.front() else {
+        let Some(index) = self.next_paused() else {
             return Ok(false);
         };
+        let front = &self.paused[index];
         if front.job.is_cancelled() {
-            let pj = self.paused.pop_front().expect("checked front");
+            let pj = self.paused.remove(index).expect("checked index");
             self.forget_job(&pj.job);
             self.kv_pool_blocked = false;
             return Ok(true);
@@ -2035,7 +2054,7 @@ impl Batch {
         let Some(slot_context) = self.slot_for_need(need) else {
             return Ok(false);
         };
-        let pj = self.paused.pop_front().expect("checked front");
+        let pj = self.paused.remove(index).expect("checked index");
         let already = pj.generated_tokens.len() as i64;
         let remaining = pj.original_max_tokens - already;
         if remaining <= 0 {
@@ -2142,7 +2161,7 @@ impl Batch {
         self.compile_waits.insert(job.key(), (first, now + constraint::COMPILE_POLL_SECONDS));
         if let Some(pj) = resumed {
             // M1: Preserve paused resume state (already_emitted + generated_tokens) instead of downgrading to waiting.
-            self.paused.push_front(pj);
+            self.insert_paused(pj);
         } else {
             self.waiting.push_front(job);
         }
@@ -2151,6 +2170,7 @@ impl Batch {
 
     /// server/batch_backend.py: _forget_job
     pub fn forget_job(&mut self, job: &Arc<SchedJob>) {
+        job.set_held(false);
         if self.shared.pd.is_some() {
             lock(&job.pd_lease).take();
         }

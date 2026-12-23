@@ -995,7 +995,11 @@ In batch mode, an engine whose `ready` event has `"append": true` can hold a req
    The `prefill` operations then run the last output token and the new tokens.
 
 An append that the engine refuses gives an `error` event with `"recoverable": true` and changes nothing: the request stays held.
-The engine refuses an unknown request, a request that is not held, `ids` that do not extend the slot, and a request that passes the context limit.
+The engine refuses an unknown request, a request that is not held, `ids` that do not extend the slot, and a request that passes the context limit of the slot.
+In exact mode, an engine without `"append": true` also refuses an `open` with `pause_at`.
+
+A full KV pool can preempt a held request (event `paused`). The server then keeps the request out of the engine until its answer phase arrives.
+That answer opens a new request. Without an answer, the first request resumes after the output timeout. Other requests do not wait for it.
 
 Both modes use exact target verification.
 Positive temperature applies top-k, top-p, and min-p in that order, then normalizes the probabilities.
