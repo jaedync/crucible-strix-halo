@@ -296,7 +296,7 @@ __device__ __forceinline__ void MoeStageCombine(const MoeStageArgs& a, int g, co
         for (int i = 0; i < 4; ++i) v[i] = 0.f + raw[q][i];  // LinOutBlock's S=1 sum, signed zeros included
         Wht128Dpp(v);
 #pragma unroll
-        for (int i = 0; i < 4; ++i) y[i] += wk[q] * (v[i] * (kHadNorm * sv[q][i]));
+        for (int i = 0; i < 4; ++i) y[i] = fmaf(wk[q], v[i] * (kHadNorm * sv[q][i]), y[i]);
       }
     }
     // The residual streams and gates load after the slots (rocm10-retune): loaded with the first slots, their 20
@@ -315,10 +315,10 @@ __device__ __forceinline__ void MoeStageCombine(const MoeStageArgs& a, int g, co
 #pragma unroll
     for (int s = 0; s < kStreams; ++s) {
       float4 h;
-      h.x = hv[s][0] + gs[s] * y[0];
-      h.y = hv[s][1] + gs[s] * y[1];
-      h.z = hv[s][2] + gs[s] * y[2];
-      h.w = hv[s][3] + gs[s] * y[3];
+      h.x = fmaf(gs[s], y[0], hv[s][0]);
+      h.y = fmaf(gs[s], y[1], hv[s][1]);
+      h.z = fmaf(gs[s], y[2], hv[s][2]);
+      h.w = fmaf(gs[s], y[3], hv[s][3]);
       *reinterpret_cast<float4*>(a.H + ((size_t)r * kStreams + s) * kHidden + c0) = h;
     }
   }
