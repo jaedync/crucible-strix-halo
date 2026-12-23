@@ -84,8 +84,13 @@ Charts follow the 1 to 5 table order above.
 - Rust `crucible` server loads C++20 ROCm/HIP EXL3 and native MXFP4 plugins (`libcrucible_*.so`) in-process.
 - Exact speculative decoding (MTP, DSpark, and DFlash2) verified by the target model ([Qwen4 limits](docs/QWEN4.md#batch-exactness)).
 - Unified dynamic GPU KV pool with prefix sharing, LIFO pause and resume, SSD spill, and `/v1/crucible/kv-pool`.
-- OpenAI Chat, OpenAI Responses (including Codex `namespace` tools), and Anthropic Messages APIs with vision, `--lora`, `--ablate`, and up to 16 streams.
+- OpenAI Chat, OpenAI Responses (including Codex `namespace` tools), and Anthropic Messages APIs with vision, `--lora`, and up to 16 streams.
 - [Kiln](https://github.com/jaedync/crucible-kiln): multi-model gateway and dashboard.
+
+## Prime and abliterated modes
+
+- **Prime mode (`<model>-prime`):** Built in and enabled by default on NemoChonk, Qwen 4, and Flash Next, with no extra download. It widens active MoE experts during thinking and applies verified phase sampling, then returns to native routing for answers ([per-model guide](docs/PRIME.md)).
+- **Abliterated mode (`--ablate <file>`):** Opt in and off by default. Pass a small sidecar file to serve both stock `<model>` and `<model>-ablit` (or `<model>-prime-ablit`) in one process with isolated prefix caches ([sidecars and setup](docs/ABLITERATED.md)).
 
 ## Read more
 
