@@ -3,6 +3,22 @@
 Releases are numbered `v0.<train>.<fix>`. This file lists the newest release first.
 The same text is in the notes of each release on GitHub.
 
+## v0.54.0 (2026-12-22)
+
+### Lossless short-prompt and copy-span speedups across Mistral 5 Nano (`#323`), Qwen 4 / Flash Next (`#324`), and GLM 5.3 (`#324`), shared DFlash2 tree verification (`#319`), `gfx1150` prefill spill fix (`#318`), and refreshed docs and model tutorials (`#321`, `#322`, `#325`)
+
+- Accelerated Mistral 5 Nano short prompt passes and warm multi-turn KV appends with bit-identical logits (`#323`):
+  - Added sparse prompt `W2` skipping exact zero pairs for 1 to 8 routes, a pipelined 8-strip short `W1` kernel for 1 to 16 routes, 64-row short dense panels, and single-launch `full-k54` GDP projections.
+  - On Radeon 8060S (`performance` profile, paired A/B/B/A): stock cold prefill rose `+58.9%` at 16 tokens, `+40.3%` at 64, `+11.0%` at 256, and `+5.5%` at 512 (`32K + M` warm appends: `+57.3%`, `+32.8%`, `+9.0%`, `+4.7%`).
+  - `full-k54` cold prefill rose `+42.6%` at 16 tokens, `+32.2%` at 64, `+13.8%` at 256, and `+9.0%` at 512 (`32K + M` warm appends: `+36.6%`, `+22.6%`, `+12.3%`, `+8.1%`). `16K`/`32K` prefill stayed within `-0.2%` to `+0.6%`, decode stayed within `+0.01%` to `+0.20%`, peak GTT stayed equal, and `630/630` kernels compiled with 0 spills.
+- Added adaptive 16-row solo copy spans for Qwen 4 and Flash Next and pipelined short prefill kernels for GLM 5.3 (`#324`):
+  - Solo prompt-lookup copy depth widens adaptively (`7 -> 11 -> 15`, up to 16 verify rows) on consecutive full matches and resets immediately to 7 on any miss, keeping neural MTP/DFlash2 depths and multi-stream packed passes unchanged.
+  - On Radeon 8060S (identical token IDs): Qwen 4 `4.08 HQ` file edit rose `+19.5%` (`287.8 -> 343.9 tok/s`), refactor `+19.7%` (`304.7 -> 364.6`), copy `+25.3%` (`301.0 -> 377.3`), and `T=0.7` edit/copy `+19.4%`/`+21.6%`, while code/prose/JSON and 4-session mixes stayed within `-0.1%` to `+0.8%`. Flash Next `3.05` edit/copy rose `+22.9%`/`+27.9%` (`241.3 tok/s` copy).
+  - Added pipelined short-group and `K=6` prefill kernels for GLM 5.3 (`240/240` full-logit rows bit-identical across default and exact modes, `266/266` zero-spill kernels), raising cold 128/256-token prefill `+42.3%`/`+51.2%` (`248.4` / `412.4 tok/s`) and warm 256-token append `+48.2%` (`964 -> 651 ms`). Single-stream launches (`streams == 1`) now default to `--prefill 4096` when memory permits (`+8.8%`/`+9.2%` at 4K/16K, `+1.62 GiB` peak GTT).
+- Added the shared hardware-aware `DFlash2` and tree-verification subsystem (`engine/runtime/dflash_tree.h`, `dflash_accept.h`, `engine/model/inkling2/gpu_tree.h`, opt-in `--dflash-tree` CLI flag, `#319`). Linear verification stays default on MoE families, `2,453/2,453` kernels compile with 0 spills, and Qwen 4 `.hip_fatbin` stays byte-identical.
+- Fixed `gfx1150` (Radeon 890M) MoE prefill VGPR spills (`26 -> 0` spills, `3.11x` to `3.80x` faster prefill on `gfx1150`, zero `gfx1151` codegen diff, `#318`, closes `#316`).
+- Refreshed unified `v0.53.0` five-family benchmark receipts and SVG charts (`#321`), added `docs/PRIME.md` and README Prime/abliterated guidance (`#322`), added six per-model quickstart tutorials under `docs/models/` linked from `README.md` (`#325`), added non-blocking `tools/readme/bench_freshness.py` (`#317`), and hardened dead-kernel and pidfile tests (`#320`).
+
 ## v0.53.0 (2026-12-22)
 
 ### Lossless decode and prefill speedups across DeepSeek V4.1 (`#312`), Mistral 5 Nano (`#309`, `#303`, `#302`), and Inkling 2 Mini (`#310`), Prometheus `/metrics` (`#301`), on-demand KV pool release (`#304`), and external Engram manifests (`#313`)
