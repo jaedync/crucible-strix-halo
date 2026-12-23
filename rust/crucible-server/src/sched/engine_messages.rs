@@ -8,7 +8,7 @@ pub const PREFIXES: [&str; 3] =
     ["duplicate request field: ", "MTP cache allocation failed: ", "MTP cache initialization failed: "];
 
 /// server/engine_messages.py: KNOWN
-pub const KNOWN: [&str; 373] = [
+pub const KNOWN: [&str; 384] = [
     "--dflash is only supported on Qwen4 GPU builds",
     "--kv-cold-max-idle-seconds must be finite and nonnegative",
     "--kv-cold-max-idle-seconds needs idle contraction (--kv-idle-shrink-seconds above 0)",
@@ -67,6 +67,12 @@ pub const KNOWN: [&str; 373] = [
     "an image file is not a regular file of height * width * 3 bytes",
     "an image file is shorter than height * width * 3 bytes",
     "an image needs offset, height, width, digest, and path",
+    "append cannot change the experts of the held request's rows",
+    "append cannot change the tenant, mode, addons, images or cache use of the held request",
+    "append exceeds the context of the held slot",
+    "append must extend the tokens of the held request",
+    "append needs a held request",
+    "append requires a positive request_id and takes only a request",
     "batch cache budget must fit 0..131072 MiB",
     "batch capacities must match stream state",
     "batch capture needs a committed frontier with target state or full MTP rows",
@@ -75,7 +81,7 @@ pub const KNOWN: [&str; 373] = [
     "batch list has too many streams",
     "batch list is empty",
     "batch needs one token per stream and a supported row count",
-    "batch op must be open, prefill, prefill_batch, step, verify_step, spec_step, stage, ping, kv_pool_status, kv_pool_release, or close",
+    "batch op must be open, append, prefill, prefill_batch, step, verify_step, spec_step, stage, ping, kv_pool_status, kv_pool_release, or close",
     "batch options need values",
     "batch prefill rows exceed the supported range",
     "batch slots must be in [1,16]",
@@ -204,6 +210,7 @@ pub const KNOWN: [&str; 373] = [
     "invalid sampling logit rows",
     "invalid tool delimiter prefix length",
     "invalid verification limits",
+    "kv_pool_busy: unified KV pool active pages full",
     "kv_pool_release takes only target_segments",
     "kv_pool_status takes no fields",
     "lookup history does not match the emitted tokens",
@@ -236,6 +243,8 @@ pub const KNOWN: [&str; 373] = [
     "output_sampling_unsupported: phase-dependent sampling needs the batch worker",
     "packed verify rows must be 8 to 32",
     "paged KV max_slots must be in [1,16]",
+    "pause_at must be positive and below max_tokens",
+    "pause_at needs the default numerics",
     "penalized request without a penalty history",
     "penalty history has no such output token",
     "penalty prompt boundary is outside the IDs",
@@ -322,6 +331,8 @@ pub const KNOWN: [&str; 373] = [
     "tenant must be 64 hex characters",
     "the EXL3 output projection of the layer has no input scale (suh)",
     "the extended ablation sites do not combine with CRUCIBLE_LOOP_ADAPTER",
+    "the held slot has rows after its last token",
+    "the request is held; send append or close",
     "the request's RoPE mode does not match its state tenant",
     "the request's addons do not match its state tenant",
     "think_end_id must be in [0, vocabulary)",
@@ -437,7 +448,7 @@ mod tests {
 
     #[test]
     fn test_known_messages_are_sorted() {
-        assert_eq!(KNOWN.len(), 373);
+        assert_eq!(KNOWN.len(), 384);
         assert!(KNOWN.windows(2).all(|w| w[0] < w[1]), "sorted for the binary search");
     }
 

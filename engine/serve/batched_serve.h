@@ -1495,6 +1495,7 @@ class BatchSpecDecoder : public BatchMtpSlots {
     crucible::BatchSpecHooks hooks;
     hooks.check = [](const crucible::ServeRequest& r) { return Check(r); };
     hooks.open = [this](uint64_t id, int slot, const crucible::ServeRequest& r, size_t cached) { Open(id, slot, r, cached); };
+    hooks.extend = [this](uint64_t id, int slot, const crucible::ServeRequest& r, size_t live) { Extend(id, slot, r, live); };
     hooks.chunk = [this](uint64_t id, size_t start, int rows, bool bulk) { Chunk(states_.at(id), start, rows, bulk); };
     hooks.chunk_stacks = [this](uint64_t id, size_t start, int rows, int offset, bool skip_warm) {
       ChunkFromPromptStacks(states_.at(id), start, rows, offset, skip_warm);
@@ -1683,7 +1684,24 @@ class BatchSpecDecoder : public BatchMtpSlots {
     std::vector<int> ctoks;
     bool full = false;
   };
-  void Open(uint64_t id, int slot, const crucible::ServeRequest& r, size_t cached) {
+  // The MTP history of a slot whose request goes on with a longer prompt. The carry is the trunk stack of the last row.
+  struct Kept { int mpos = 0; size_t origin = 0; int restarts = 0; };
+  // Every pending pair but the newest enters the MTP cache. The newest stack becomes the carry: the next prompt row is
+  // the token that follows it, so the warm-up of the new rows continues the history as one more prompt chunk.
+  void Extend(uint64_t id, int slot, const crucible::ServeRequest& r, size_t live) {
+    State& s = states_.at(id);
+    std::optional<Kept> kept;
+    if (!s.dflash && !s.mtp_off && !s.mtp_needs_reset) {
+      s.lead = 0;
+      if (!s.ctoks.empty()) Trim(s, 1);
+      Copy(carry_[slot], stk_[slot], kWide);
+      kept = Kept{s.mpos, s.origin, s.mtp_restarts};
+    }
+    held_.at(size_t(slot)).reset();
+    Open(id, slot, r, live, kept);
+  }
+  void Open(uint64_t id, int slot, const crucible::ServeRequest& r, size_t cached,
+            const std::optional<Kept>& kept = std::nullopt) {
     State state;
     state.slot = slot; state.spec = r.spec; state.draft_q = float(r.draft_q); state.ids = r.ids; state.stops = r.stop_ids;
     state.sampling = r.sampling;
@@ -1726,7 +1744,13 @@ class BatchSpecDecoder : public BatchMtpSlots {
     state.mtp_start = DraftWarmupStart(r.ids.size(), r.mtp_prefix);
     const auto held = std::exchange(held_.at(size_t(slot)), std::nullopt);
     closed_.at(size_t(slot)).reset();
-    if (!r.pd_ticket.empty() && cached == r.ids.size()) {
+    if (kept) {
+      state.mpos = kept->mpos;
+      state.origin = kept->origin;
+      state.mtp_restarts = kept->restarts;
+      state.have_carry = state.continued = true;
+      state.mtp_start = std::min(state.mtp_start, cached);  // the warm-up window must not leave a gap in the history
+    } else if (!r.pd_ticket.empty() && cached == r.ids.size()) {
       // A complete PD prompt resumes without another Chunk. First must see the
       // transferred last-row carry, even for a one-row bounded window.
       if (!held || held->length != cached || held->origin < state.mtp_start || held->origin >= cached)
@@ -2131,8 +2155,9 @@ class BatchSpecDecoder : public BatchMtpSlots {
       const int limit = sampled ? std::min(bound, int(remaining) - 1) : bound;
       // Greedy drafts stop at the token limit too: the step commits at most drafts + 1 tokens.
       const int room = crucible::DraftRoom(remaining);
-      if (limit <= 0) s.mtp_off = true;
-      else if (cap > 0) {
+      // One token left (a pause or the end) needs no draft, but a held request can go on after it.
+      if (bound <= 0) s.mtp_off = true;
+      else if (cap > 0 && limit > 0) {
         const int depth = std::min({s.spec, limit, cap, room});
         const int copy_depth = std::min({std::max(s.spec, s.lookup), limit, cap, room});
         if (s.lookup && (s.history.Empty() || s.history.Back() != last))
@@ -3000,6 +3025,8 @@ class BatchedServeLoop {
   ready.prefill_batch = engine.CanPrefillBatch();
   ready.prefill_batch_rows = ready.prefill_batch ? engine.PrefillLaunchRows() : 0;
   ready.kv_pool = session.UnifiedKvPoolOn();
+  // An append goes on from decode-written rows. Exact mode promises the bits of a cold prefill, so it starts a new job.
+  ready.append = pd.role.empty() && !crucible::NumericsExact();
   if (engine.LoopRequests()) {
     ready.loop = ",\"loop_request\":1,\"loop_max_passes\":" + std::to_string(engine.LoopMaxPasses());
     if (engine.LoopPassBanks() > 0) ready.loop += ",\"loop_pass_banks\":" + std::to_string(engine.LoopPassBanks());

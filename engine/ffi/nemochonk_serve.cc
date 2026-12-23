@@ -129,7 +129,7 @@ Settings ParseArgs(const ServeConfig& config) {
   return settings;
 }
 
-std::string NemoReady(const EngineInfo& info, const SessionInfo& session, bool paged) {
+std::string NemoReady(const EngineInfo& info, const SessionInfo& session, bool paged, bool append) {
   const auto context = std::to_string(info.context);
   auto contexts = context;
   for (int i = 1; i < session.slots; ++i) contexts += "," + context;
@@ -142,6 +142,7 @@ std::string NemoReady(const EngineInfo& info, const SessionInfo& session, bool p
   return R"({"event":"ready","protocol":"batch-v1","family":"nemochonk",)" + model +
          R"(,"context":)" + context + R"(,"streams":)" + std::to_string(session.slots) + R"(,"slot_contexts":[)" + contexts +
          R"(],"prefill_rows":)" + rows + R"(,"ping":true,"kv_pool":true,)" + (paged ? R"("kv_pool_release":true,)" : "") +
+         (append ? R"("append":true,)" : "") +
          R"("cache_tail":false,"has_vision":)" +
          (info.has_vision ? "true," : "false,") +
          (info.ablate_request ? R"("ablate_request":1,)" : "") +
@@ -219,7 +220,10 @@ OpenRequest ParseRequest(std::string_view json, const EngineInfo& info) {
     s.Expect(':');
     if (k == "ids") r.ids = Tokens(s, info.context, info.vocab);
     else if (k == "max_tokens") r.max_tokens = RequestInt(s);
-    else if (k == "spec") r.spec = RequestInt(s);
+    else if (k == "pause_at") {
+      r.pause_at = RequestInt(s);
+      if (r.pause_at < 1) throw std::runtime_error("pause_at must be positive and below max_tokens");
+    } else if (k == "spec") r.spec = RequestInt(s);
     else if (k == "slot_context") r.slot_context = RequestInt(s);
     else if (k == "stop_ids") r.stop_ids = Tokens(s, kStopLimit, info.vocab);
     else if (k == "default_stop") {
@@ -285,6 +289,7 @@ OpenRequest ParseRequest(std::string_view json, const EngineInfo& info) {
   // The Rust scheduler and raw session C API require positive max_tokens.
   if (r.max_tokens < 0 || !RequestFitsContext(r.ids.size(), std::max(1, r.max_tokens), info.context))
     throw std::runtime_error("a nonempty prompt and max_tokens must fit the slot");
+  if (r.pause_at >= std::max(1, r.max_tokens)) throw std::runtime_error("pause_at must be positive and below max_tokens");
   if (!fields.contains("default_stop")) r.default_stop = !fields.contains("stop_ids");
   if (r.default_stop && !r.stop_ids.empty()) throw std::runtime_error("default_stop cannot specify stop IDs");
   if (r.spec < 0 || r.spec > nemochonk::kTreeDepth) throw std::runtime_error("spec must be in [0,5]");
@@ -381,6 +386,12 @@ void ParseCommand(std::string_view line, const EngineInfo& info, CommandLine& cm
     if (!cmd.id || fields != std::set<std::string>{"op", "request_id", "request"})
       throw std::runtime_error("open requires a positive request_id and a request");
     cmd.request = ParseRequest(request, info);
+  } else if (cmd.op == "append") {
+    // Without a request: decode on to max_tokens. With one: reopen the held slot in place with a longer token list.
+    if (!cmd.id || (fields != std::set<std::string>{"op", "request_id"} &&
+                    fields != std::set<std::string>{"op", "request_id", "request"}))
+      throw std::runtime_error("append requires a positive request_id and takes only a request");
+    if (fields.contains("request")) cmd.request = ParseRequest(request, info);
   } else if (cmd.op == "prefill" && !cmd.ids.empty()) {
     if (!cmd.id || cmd.every < 1 || cmd.every > 47 || std::ranges::find(cmd.ids, cmd.id) != cmd.ids.end() ||
         fields != std::set<std::string>{"op", "request_id", "request_ids", "every"})
@@ -421,6 +432,7 @@ std::string EventLine(const Event& e, int context) {
            R"(,"cached_tokens":)" + std::to_string(e.cached_tokens) + "}";
   if (e.kind == CRUCIBLE_EVENT_ERROR)
     return R"({"event":"error")" + lease + R"(,"recoverable":true,"error":)" + JsonQuote(e.message) + "}";
+  if (e.kind == kEventHeld) return R"({"event":"held")" + lease + "}";
   if (e.kind == kEventPaused)
     return R"({"event":"paused")" + lease + R"(,"reason":)" +
            JsonQuote(e.message.empty() ? std::string("kv_pool_lifo") : e.message) + "}";
@@ -466,7 +478,7 @@ class NemoServe final : public ServeBackend {
         full_rows < si.pass_rows || full_rows > nemochonk::kPromptRows || full_rows % kGrid != 0)
       throw Failure(CRUCIBLE_E_ENGINE, "invalid NemoChonk slot layout");
     layout_ = si;
-    sink_(NemoReady(info_, si, !session_->KvPoolStatusJson().empty()));
+    sink_(NemoReady(info_, si, !session_->KvPoolStatusJson().empty(), session_->SupportsAppend()));
   }
 
   std::optional<int> Command(std::string_view line) override {
@@ -483,6 +495,7 @@ class NemoServe final : public ServeBackend {
         Finish();
         CheckSession();
       } else if (cmd.op == "open") Open(cmd);
+      else if (cmd.op == "append") Append(cmd);
       else if (cmd.op == "kv_pool_status") {
         session_->TickMaintenance();
         const std::string status = session_->KvPoolStatusJson();
@@ -549,11 +562,13 @@ class NemoServe final : public ServeBackend {
     size_t prompt, cursor;
     int limit, generated, spec, mtp;
     std::vector<int> stops;
+    int pause_at = 0;
+    bool held = false;
     int64_t proposed = 0;
   };
 
   void Error(const CommandLine& cmd, const std::string& text) {
-    const bool recoverable = cmd.op == "open" && !exit_ && !session_->Poisoned();
+    const bool recoverable = (cmd.op == "open" || cmd.op == "append") && !exit_ && !session_->Poisoned();
     sink_(R"({"event":"error","error":)" + JsonQuote(text) + R"(,"recoverable":)" + (recoverable ? "true}" : "false}"));
   }
 
@@ -574,11 +589,39 @@ class NemoServe final : public ServeBackend {
     if (e.kind != CRUCIBLE_EVENT_ERROR) {
       if (e.kind != CRUCIBLE_EVENT_OPENED || !e.slot_generation || (e.slot_context && e.slot_context != info_.context) ||
           e.cached_tokens > request.ids.size()) throw Failure(CRUCIBLE_E_ENGINE, "invalid NemoChonk slot lease");
-      slots_.emplace(cmd.id, Slot{e.slot_generation, request.ids.size(), e.cached_tokens, request.max_tokens, 0,
-                                 std::max(request.spec,request.lookup), request.spec,
-                                 request.default_stop ? std::vector<int>{info_.eos} : request.stop_ids});
+      slots_.emplace(cmd.id, Lease(e, request));
     }
     sink_(EventLine(e, info_.context));
+  }
+
+  Slot Lease(const Event& e, const OpenRequest& request) const {
+    return {e.slot_generation, request.ids.size(), e.cached_tokens, request.max_tokens, 0,
+            std::max(request.spec,request.lookup), request.spec,
+            request.default_stop ? std::vector<int>{info_.eos} : request.stop_ids, request.pause_at};
+  }
+
+  // Every refusal leaves the held slot as it was, so the server can close it and send the request again as an open.
+  void Append(const CommandLine& cmd) {
+    const auto it = slots_.find(cmd.id);
+    if (it == slots_.end()) throw Failure(CRUCIBLE_E_REFUSED, "no active request with that ID");
+    auto& slot = it->second;
+    if (!slot.held) throw Failure(CRUCIBLE_E_REFUSED, "append needs a held request");
+    if (!cmd.request) {
+      session_->ReleaseHold(cmd.id);
+      CheckSession();
+      slot.held = false;
+      slot.pause_at = 0;
+      return;
+    }
+    if (cmd.request->spec && no_mtp_) throw Failure(CRUCIBLE_E_REFUSED, "spec requires MTP");
+    const auto events = session_->AppendTokens(cmd.id, *cmd.request);
+    CheckSession();
+    if (events.size() != 1 || events.front().kind != CRUCIBLE_EVENT_OPENED || events.front().request_id != cmd.id ||
+        events.front().slot_generation != slot.generation || events.front().cached_tokens >= cmd.request->ids.size() ||
+        events.front().cached_tokens + 1 != slot.prompt + size_t(slot.generated))
+      throw Failure(CRUCIBLE_E_ENGINE, "invalid NemoChonk append reply");
+    slot = Lease(events.front(), *cmd.request);
+    sink_(EventLine(events.front(), info_.context));
   }
 
   bool HasActiveDecoder(uint64_t exclude_id) const {
@@ -591,6 +634,7 @@ class NemoServe final : public ServeBackend {
   Slot& Active(uint64_t id, bool prefill) {
     auto it = slots_.find(id);
     if (it == slots_.end()) throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "no active request with that ID");
+    if (it->second.held) throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "the request is held; send append or close");
     if (prefill != (it->second.generated == 0))
       throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "wrong operation for the current request phase");
     return it->second;
@@ -602,7 +646,7 @@ class NemoServe final : public ServeBackend {
     struct Output {
       int count = 0;
       int64_t proposed = 0;
-      bool stopped = false, done = false, error = false, paused = false, pool_limit = false;
+      bool stopped = false, done = false, error = false, paused = false, held = false, pool_limit = false;
     };
     std::map<uint64_t, Output> outputs;
     std::set<uint64_t> extra_paused;
@@ -619,11 +663,12 @@ class NemoServe final : public ServeBackend {
       }
       auto& out = it->second;
       const auto& slot = slots_.at(e.request_id);
-      if (e.slot_generation != slot.generation || out.done || out.error || out.paused)
+      if (e.slot_generation != slot.generation || out.done || out.error || out.paused ||
+          (out.held && e.kind != kEventPaused))
         throw Failure(CRUCIBLE_E_ENGINE, "invalid NemoChonk sequence event");
       if (e.kind == CRUCIBLE_EVENT_TOKEN) {
         if (out.stopped || e.token < 0 || e.token >= info_.vocab || out.count >= (speculative ? 1 + slot.spec : 1) ||
-            slot.generated + out.count >= slot.limit)
+            slot.generated + out.count >= (slot.pause_at ? slot.pause_at : slot.limit))
           throw Failure(CRUCIBLE_E_ENGINE, "invalid NemoChonk token event");
         out.proposed = e.draft_proposed;
         ++out.count;
@@ -637,6 +682,8 @@ class NemoServe final : public ServeBackend {
         out.pool_limit = e.pool_limit;
       } else if (e.kind == CRUCIBLE_EVENT_ERROR) {
         out.error = true;
+      } else if (e.kind == kEventHeld) {
+        out.held = true;
       } else if (e.kind == kEventPaused) {
         out.paused = true;
       } else throw Failure(CRUCIBLE_E_ENGINE, "invalid NemoChonk output span");
@@ -646,7 +693,7 @@ class NemoServe final : public ServeBackend {
       auto& slot = slots_.at(id);
       if (speculative && out.count) {
         // Each token carries the cumulative proposal count, including rejected drafts. Count its delta once per lease.
-        const int remaining = slot.limit - slot.generated - 1;
+        const int remaining = (slot.pause_at ? slot.pause_at : slot.limit) - slot.generated - 1;
         const int tree = nemochonk::TreeRows(std::min(slot.mtp, remaining));
         const int proposals = std::max(std::min(slot.spec, remaining), tree - 1);
         if (out.proposed < slot.proposed + out.count - 1 || out.proposed > slot.proposed + proposals)
@@ -656,8 +703,11 @@ class NemoServe final : public ServeBackend {
       }
       slot.generated += out.count;
       const bool expect_done = out.stopped || slot.generated == slot.limit || out.pool_limit;
-      if (!out.error && !out.paused && ((!out.count && slot.limit) || out.done != expect_done))
+      const bool expect_held = slot.pause_at && slot.generated == slot.pause_at && !expect_done;
+      if (!out.error && !out.paused &&
+          ((!out.count && slot.limit) || out.done != expect_done || out.held != expect_held))
         throw Failure(CRUCIBLE_E_ENGINE, "NemoChonk omitted a token or completion");
+      slot.held = out.held;
       if (out.done || out.error || out.paused) slots_.erase(id);  // The session already freed this request.
     }
     for (uint64_t pid : extra_paused) slots_.erase(pid);
@@ -699,7 +749,10 @@ class NemoServe final : public ServeBackend {
       if (!cmd.ids.empty()) part = [&](const Events& events) {
         const auto verified = Publish(live_decoders, events, true);
         sink_(R"({"event":"batch_part","op":"verify_step","pass_rows":)" + std::to_string(verified) + "}");
-        std::erase_if(live_decoders, [&](uint64_t did) { return !slots_.contains(did); });
+        std::erase_if(live_decoders, [&](uint64_t did) {
+          const auto it = slots_.find(did);
+          return it == slots_.end() || it->second.held;
+        });
       };
       const auto events = session_->Prefill(cmd.id, cmd.ids, cmd.every, part);
       CheckSession();

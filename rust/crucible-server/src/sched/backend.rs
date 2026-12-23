@@ -361,6 +361,8 @@ pub struct EngineConfig {
     pub ping_op: bool,
     pub kv_pool_op: bool,
     pub kv_pool_release_op: bool,
+    /// The engine holds a request at `pause_at` and takes the `append` op.
+    pub append_op: bool,
 }
 
 impl Default for EngineConfig {
@@ -400,6 +402,7 @@ impl Default for EngineConfig {
             ping_op: false,
             kv_pool_op: false,
             kv_pool_release_op: false,
+            append_op: false,
         }
     }
 }
@@ -652,6 +655,8 @@ pub struct Shared {
     pub fatal: Mutex<Option<String>>,
     /// self.jobs (queue.Queue(maxsize=64))
     pub jobs: BoundedQueue<Arc<SchedJob>>,
+    /// Continuations of held jobs (append.rs). At most one for each slot.
+    pub(super) appends: Mutex<VecDeque<Arc<SchedJob>>>,
     /// self.owned_jobs under self.ownership_lock: id(job) -> job.
     pub owned: Mutex<IndexMap<usize, Arc<SchedJob>>>,
     pub admission: Mutex<Admission>,
@@ -692,6 +697,7 @@ impl Shared {
             closed: Event::new(),
             fatal: Mutex::new(None),
             jobs: BoundedQueue::new(64),
+            appends: Mutex::new(VecDeque::new()),
             owned: Mutex::new(IndexMap::new()),
             admission: Mutex::new(Admission::new(pending_limit)),
             work_ready: Arc::new(Event::new()),
@@ -831,6 +837,29 @@ impl Shared {
         lock(&self.made).get(&key).and_then(std::sync::Weak::upgrade)
     }
 
+    /// Own a job that the queue function accepts. A refused job loses its pixel files.
+    pub(super) fn own(&self, job: &Arc<SchedJob>, queue: impl FnOnce() -> bool) -> SchedResult<()> {
+        let mut owned = lock(&self.owned);
+        let refusal = if self.closed.is_set() || self.fatal().is_some() {
+            Some("The engine is not available. Check its stderr log.")
+        } else if !queue() {
+            Some("The request queue is full. Try again later.")
+        } else {
+            None
+        };
+        if let Some(text) = refusal {
+            if let Some(p) = &job.pixels {
+                p.remove();
+            }
+            return Err(SchedError::Api(ApiError::status(text, 503)));
+        }
+        owned.insert(job.key(), job.clone());
+        self.outstanding.fetch_add(1, Ordering::Relaxed);
+        drop(owned);
+        self.remember(job);
+        Ok(())
+    }
+
     fn remember(&self, job: &Arc<SchedJob>) {
         let mut made = lock(&self.made);
         made.retain(|_, weak| weak.strong_count() > 0);
@@ -905,6 +934,7 @@ impl Shared {
         owned.clear();
         self.outstanding.store(0, Ordering::Relaxed);
         self.jobs.drain();
+        lock(&self.appends).clear();
     }
 
     /// server/backend.py: _next. The next engine event; fatal, closed or 300 s of silence end the wait.
@@ -1459,6 +1489,9 @@ pub fn build_job(
             "min_p" => request.min_p, "seed" => request.seed, "cache_control" => &request.cache_control,
             "cache_prefix_tokens" => options.cache_prefix_tokens.clone().unwrap_or(Value::Int(0)),
         };
+        if let Some(cap) = options.think_cap.filter(|cap| config.append_op && !bounded && (1..request.max_tokens).contains(cap)) {
+            payload.insert("pause_at".into(), Value::Int(cap));
+        }
         payload.extend(policy);
         payload.extend(scoring);
         payload.extend(engine_penalties(request));
@@ -1550,30 +1583,11 @@ pub fn build_job(
 
 /// server/backend.py: the end of EngineBackend.submit: queue the job and own it, or refuse with 503.
 pub(super) fn enqueue(shared: &Shared, job: &Arc<SchedJob>, reservation: Option<Reservation<'_>>) -> SchedResult<()> {
-    let publish = || {
-        let mut owned = lock(&shared.owned);
-        if shared.closed.is_set() || shared.fatal().is_some() {
-            return Err(SchedError::Api(ApiError::status("The engine is not available. Check its stderr log.", 503)));
-        }
-        if shared.jobs.put_nowait(job.clone()).is_err() {
-            return Err(SchedError::Api(ApiError::status("The request queue is full. Try again later.", 503)));
-        }
-        owned.insert(job.key(), job.clone());
-        shared.outstanding.fetch_add(1, Ordering::Relaxed);
-        Ok(())
-    };
-    let result = match reservation {
+    let publish = || shared.own(job, || shared.jobs.put_nowait(job.clone()).is_ok());
+    match reservation {
         Some(slot) => slot.publish(publish),
         None => publish(),
-    };
-    if let Err(error) = result {
-        if let Some(p) = &job.pixels {
-            p.remove();
-        }
-        return Err(error);
     }
-    shared.remember(job);
-    Ok(())
 }
 
 /// batch_submit on a Shared without an engine (the unit tests of the admission checks).

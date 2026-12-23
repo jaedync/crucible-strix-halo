@@ -424,6 +424,12 @@ class QsaUnifiedKvController {
     }
   }
 
+  // The later rows of the slot do not belong to its tenant. Its finished blocks stay shared; no later block becomes so.
+  void StopSharing(int slot) {
+    auto& entry = slots_.at(size_t(slot));
+    if (entry.active && entry.cache_control == "auto") entry.cache_control = "refresh";
+  }
+
   // Canonicalizes completed 64-token blocks after prefill writes finish into private pages (Phase 2B C3).
   void CanonicalizeCompleted(int slot, size_t written_tokens) {
     auto& entry = slots_.at(size_t(slot));
@@ -467,6 +473,21 @@ class QsaUnifiedKvController {
   // sequence cannot grow further.
   QsaCommitResult CommitDecodeTokens(int slot, std::span<const int32_t> committed_tokens,
                                      bool allow_preempt = true) {
+    return Grow(slot, committed_tokens, allow_preempt, /*written=*/true);
+  }
+
+  // Adds prompt tokens to a live slot. Their rows run later, so no block becomes shared before CanonicalizeCompleted
+  // sees its rows. A full pool returns false: the slot and its peers stay as they were.
+  bool ExtendPrompt(int slot, std::span<const int32_t> tokens) {
+    const bool ceiling = pressure_ceiling_;
+    if (!SlotActive(slot) || tokens.empty()) return false;
+    if (Grow(slot, tokens, /*allow_preempt=*/false, /*written=*/false).outcome == QsaCommitOutcome::Ok) return true;
+    pressure_ceiling_ = ceiling;
+    return false;
+  }
+
+ private:
+  QsaCommitResult Grow(int slot, std::span<const int32_t> committed_tokens, bool allow_preempt, bool written) {
     QsaCommitResult out;
     auto& entry = slots_.at(size_t(slot));
     if (!entry.active || committed_tokens.empty()) return out;
@@ -553,20 +574,26 @@ class QsaUnifiedKvController {
                          static_cast<int>(gr.cow_copy->partial_len));
     }
     const auto pages_after = kv_pool_->GetPageTableView(entry.pool_seq_id);
-    if (overflow_rows > 0 && pages_after.num_pages > 0) {
+    // Only a pass writes rows to the overflow page. The rows of an extended prompt have not run.
+    if (written && overflow_rows > 0 && pages_after.num_pages > 0) {
       slab_.CopyFromOverflow(pages_after.page_ids[pages_after.num_pages - 1], slot, overflow_rows);
     }
 
     entry.token_count += committed_tokens.size();
-    entry.written_tokens = entry.token_count;
-    entry.generated_tokens += committed_tokens.size();
-    if (entry.cache_control == "auto" && prev_tokens / kKvPageTokens != entry.token_count / kKvPageTokens)
+    if (written) {
+      entry.written_tokens = entry.token_count;
+      entry.generated_tokens += committed_tokens.size();
+    } else {
+      entry.prompt_tokens = entry.token_count;
+    }
+    if (written && entry.cache_control == "auto" && prev_tokens / kKvPageTokens != entry.token_count / kKvPageTokens)
       kv_pool_->CanonicalizeCompletedBlocks(entry.pool_seq_id, entry.token_count / kKvPageTokens);
     BindIfChanged(slot, entry, kv_pool_->GetPageTableView(entry.pool_seq_id));
     TouchHighUsageIfNeeded();
     return out;
   }
 
+ public:
   // Returns active slot indices sorted in ascending admit_order (oldest first for strict LIFO).
   std::vector<int> ActiveSlotsByAdmitOrder(std::span<const int> candidate_slots) const {
     std::vector<int> out(candidate_slots.begin(), candidate_slots.end());

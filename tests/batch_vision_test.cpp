@@ -217,6 +217,27 @@ int main() {
   const auto starved = session.Prefill(20);
   assert(starved.size() == 1 && starved.front().error && !session.Poisoned() && session.Active() == 1);
   engine.alloc_fails = false;
+  // An append names the images of the held rows with their shape.
+  auto held = ImageRequest(dir, 1);
+  held.pause_at = 1;
+  session.Open(21, held, true);
+  std::vector<crucible::BatchEvent> hold;
+  while (hold.empty()) hold = session.Prefill(21);
+  assert(hold.back().held);
+  auto next = held;
+  next.pause_at = 0;
+  next.ids.push_back(*hold.front().token);
+  next.ids.push_back(6);
+  for (int side = 0; side < 2; ++side) {
+    auto reshaped = next;
+    (side ? reshaped.images[0].height : reshaped.images[0].width) += 1;
+    try { session.Append(21, reshaped); assert(false); }
+    catch (const crucible::RecoverableOpenError& error) {
+      assert(std::string(error.what()).find("append cannot change the tenant") != std::string::npos);
+    }
+  }
+  assert(session.Append(21, next).front().cached_tokens == held.ids.size());
+  session.Close(21);
   for (const char* name : {"image0", "image1", "short", "image0x"}) std::remove((dir + "/" + name).c_str());
   rmdir(dir.c_str());
   return 0;

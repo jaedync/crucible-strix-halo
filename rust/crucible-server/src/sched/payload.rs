@@ -121,6 +121,15 @@ impl Payload {
         let mut fields = self.fields.clone();
         fields.insert("max_tokens".into(), Value::Int(remaining_max_tokens));
         fields.shift_remove("ids");
+        // The engine counts the output of the resumed request from zero.
+        if let Some(pause) = int_of(fields.get("pause_at")) {
+            let left = pause - generated.len() as i64;
+            if left > 0 {
+                fields.insert("pause_at".into(), Value::Int(left));
+            } else {
+                fields.shift_remove("pause_at");
+            }
+        }
         // Single-use PD tickets are already consumed on the initial open; resumed turns recover locally.
         if fields.shift_remove("pd_ticket").is_some()
             && fields.get("cache_control").and_then(Value::as_str) == Some("refresh")

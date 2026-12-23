@@ -25,6 +25,8 @@ inline std::string ReadyModelJson() {
 struct ServeRequest : DecodePolicy, sampling::Phases {
   std::vector<int> ids;
   int max_tokens = 32;
+  // The slot stops after this many output tokens and stays open for an append (0: no stop).
+  int pause_at = 0;
   int cache_prefix_tokens = 0;
   // End of the system-and-tools rendering that sessions share (G7).
   int shared_prefix_tokens = 0;
@@ -63,6 +65,7 @@ struct ServeRequest : DecodePolicy, sampling::Phases {
   RopeMode rope = RopeMode::Plain;
   StateTenant plain_tenant = kLocalTenant;  // the tenant before the mode (Way A crossing count only)
   StateTenant base_tenant = kLocalTenant;   // the tenant before addon and RoPE derivation
+  StateTenant wire_tenant = kLocalTenant;   // the tenant of the request line, before any derivation
 };
 // The constraint object of the request line: {"kind": ..., "spec": "<JSON text>", "reasoning": 0|1, "require_answer": 0|1}.
 inline ConstraintSpec ParseConstraintSpec(st::Scanner& scanner) {
@@ -157,6 +160,10 @@ inline ServeRequest ParseServeRequest(const std::string& line, int ctx, const De
     scanner.Expect(':');
     if (key == "ids") request.ids = RequestIds(scanner);
     else if (key == "max_tokens") request.max_tokens = RequestInt(scanner);
+    else if (key == "pause_at") {
+      request.pause_at = RequestInt(scanner);
+      if (request.pause_at < 1) throw std::runtime_error("pause_at must be positive and below max_tokens");
+    }
     else if (key == "spec") request.spec = RequestInt(scanner);
     else if (key == "draft_q") request.draft_q = scanner.Real();
     else if (key == "draft_head") request.draft_head = scanner.Str();
@@ -226,6 +233,8 @@ inline ServeRequest ParseServeRequest(const std::string& line, int ctx, const De
   scanner.Expect('}');
   scanner.Finish();
   if (request.pd_full_logits && request.pd_ticket.empty()) throw std::runtime_error("invalid PD ticket");
+  if (request.pause_at && request.pause_at >= request.max_tokens)
+    throw std::runtime_error("pause_at must be positive and below max_tokens");
   // Explicit per-request draft_q disables Qwen4's default draft_value=1 unless draft_value was also passed.
   if (!fields.contains("draft_value") && fields.contains("draft_q")) request.draft_value = 0;
   if (request.top_logprobs < 0 || request.top_logprobs > kMaxTopLogprobs ||
@@ -270,6 +279,7 @@ inline ServeRequest ParseServeRequest(const std::string& line, int ctx, const De
     if (!parsed) throw ServeTenantError("tenant must be 64 hex characters");
     request.tenant = *parsed;
   }
+  request.wire_tenant = request.tenant;
   request.tenant = PhaseTenant(request.tenant, request);
   request.base_tenant = request.tenant;
   request.tenant = DeriveAddonTenant(request.tenant, request.addons);

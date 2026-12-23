@@ -240,6 +240,10 @@ Because fast decode and prefill use different reductions, follow-up logits can d
 (a 12-turn, 36,545-token check measured flat divergence with no compounding drift vs `CRUCIBLE_EXACT=1`).
 This mode uses a separate spill identity (`|reply=decode`) for packed state.
 
+An append to a held request uses the same rule: it continues from the committed decode state of the slot.
+Exact mode gives the bits of a cold prefill. Default mode can differ slightly from one, as a follow-up turn can.
+The engine reports `append` only when it reuses decode state, so `CRUCIBLE_NEMO_REUSE_REPLY=0` turns it off.
+
 Set `CRUCIBLE_NEMO_REUSE_REPLY=0` at startup to roll back to `FinishTail` prompt-reduction rebase: one slot saves
 the prompt bank in unused workspace, multiple slots allocate separate 32 MiB prompt banks and retain up to 512
 rebased reply tokens at release, and the next turn processes any longer tail as ordinary prefill.
