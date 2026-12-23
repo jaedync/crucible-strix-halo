@@ -193,6 +193,19 @@ pub fn end_of_turn_kept_line(request_id: &Value, where_: &str, completion_tokens
     format!("crucible_end_of_turn_kept {}", dumps_log(&Value::Dict(d)))
 }
 
+/// One tool-call retry: the reason code of the first call, the result, and the tokens that the reply does not hold.
+pub fn tool_call_retry_line(
+    request_id: &Value,
+    streamed: bool,
+    invalid: Option<&str>,
+    rescued: bool,
+    discarded: i64,
+) -> String {
+    let d = dict! {"request_id" => log_id(Some(request_id)), "streamed" => streamed,
+    "invalid" => invalid.map(Value::str).unwrap_or(Value::Null), "rescued" => rescued, "discarded_tokens" => discarded};
+    format!("crucible_tool_call_retry {}", dumps_log(&Value::Dict(d)))
+}
+
 /// request_line(first_turn, event, closed=None, cont_turn=None, cont_event=None): the crucible_turn line of a
 /// request whose think block the server closed, or that the server logs itself (metrics_turn::request_line).
 /// A continuation needs closed (Python reads closed.tokens); without it the line is the first job's.

@@ -31,7 +31,7 @@ CPU_TESTS += build/bench/static_layout build/bench/test_migration_wait
 # tests: serve and plugin need extra sources or the host plugin, and ops, linear, gdp and dsa have a .hip file of the
 # same name, which the build/%: %.hip rule would pick.
 NEMO_CPU_TESTS := $(addprefix build/tests/nemochonk/test_,session loader ablation router_bias routed_grouped_moe kld_long trunk)
-MODEL_CPU_TESTS := $(NEMO_CPU_TESTS) build/tests/nemochonk/kernel_huffman_test build/tests/glm5next/test_glm5next_unified_kv
+MODEL_CPU_TESTS := $(NEMO_CPU_TESTS) build/tests/nemochonk/kernel_huffman_test build/tests/glm5next/test_glm5next_unified_kv build/tests/muse_glimmer/test_muse_glimmer_cpu
 CPU_BINARIES += $(MODEL_CPU_TESTS)
 CPU_TESTS += $(MODEL_CPU_TESTS)
 # Header dependencies come from the -MMD files (DEPFILES, included at the end), per program. Do not list all
@@ -310,7 +310,7 @@ release-engine: crucible
 	GPU_ARCH=gfx1151 bash tools/build_release_plugins.sh --out build/lib --crucible-bin build/crucible
 	$(ENGINE_STAMP) end --plugin build/lib/libcrucible_flashnext.so
 	$(PYTHON) tools/release_engine.py release --server-binary build/crucible \
-	  $(foreach f,flashnext qwen4 glm5next inkling2 deepseekv41 nemochonk,--$(f)-plugin build/lib/libcrucible_$(f).so) \
+	  $(foreach f,flashnext qwen4 glm5next inkling2 deepseekv41 nemochonk muse_glimmer,--$(f)-plugin build/lib/libcrucible_$(f).so) \
 	  --rocm-path $(ROCM_PATH) $(foreach d,$(RELEASE_LIBDIRS),--libdir $(d)) --tag $(RELEASE_TAG) --commit "$$(git rev-parse HEAD)" --out dist/release-$(RELEASE_TAG)
 
 test: test-cpu

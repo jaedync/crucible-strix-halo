@@ -92,7 +92,7 @@ class OnboardingCatalogTest(unittest.TestCase):
         text = "\n".join(lines)
         self.assertNotIn("\u2014", text)
         self.assertNotIn("\u2013", text)
-        for alias in ("qwen4", "flash-next", "nemochonk", "inkling2", "glm5", "deepseek"):
+        for alias in ("qwen4", "flash-next", "nemochonk", "inkling2", "muse-glimmer", "glm5", "deepseek"):
             self.assertIn(alias, text)
 
         json_lines = []

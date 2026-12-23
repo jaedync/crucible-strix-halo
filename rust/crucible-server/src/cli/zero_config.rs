@@ -931,11 +931,12 @@ fn prepare_for_backend(
 
     let is_nemochonk = super::nemochonk::is_nano(&ckpt);
     let is_inkling2 = formats::is_inkling2(&ckpt);
+    let is_muse_glimmer = formats::is_muse_glimmer(&ckpt);
     let is_glm5next = formats::is_glm5next(&ckpt);
     let is_deepseekv41 = formats::is_deepseekv41(&ckpt);
 
-    // 3. Native Rust Qwen4 mtp_fc_hidden_bf16.safetensors fetch (not applicable to Inkling 2, GLM-5.3-Flash, or DeepSeek-V4.1)
-    if !flags.no_auto_mtp && !flags.has_dflash && !is_inkling2 && !is_glm5next && !is_deepseekv41 && !is_nemochonk {
+    // 3. Native Rust Qwen4 mtp_fc_hidden_bf16.safetensors fetch (not applicable to Inkling 2, Muse-Glimmer, GLM-5.3-Flash, or DeepSeek-V4.1)
+    if !flags.no_auto_mtp && !flags.has_dflash && !is_inkling2 && !is_muse_glimmer && !is_glm5next && !is_deepseekv41 && !is_nemochonk {
         let mut m_opts = mtp_opts.clone();
         m_opts.offline = m_opts.offline || flags.offline;
         if let Some(applied) = mtp_fetch::ensure_mtp_patch(&ckpt, &m_opts)? {
@@ -1124,15 +1125,26 @@ fn prepare_for_backend(
                 vision: try_vision,
                 ..Default::default()
             };
-            let Some(mut rec) = uma_fit::recommend_with_run(
-                host,
-                &fp,
-                ple_host_active,
-                run,
-                moe,
-                flags.explicit_uma_reserve_mib,
-                full_cache,
-            ) else {
+            let Some(mut rec) = (if is_muse_glimmer {
+                let cfg = formats::muse_glimmer_config(&ckpt).unwrap_or_else(|_| formats::MuseGlimmerConfig::model_15_30b());
+                Some(uma_fit::recommend_muse_glimmer_defaults(
+                    host,
+                    &cfg,
+                    fp.weights_bytes,
+                    moe.dflash,
+                    flags.explicit_uma_reserve_mib,
+                ))
+            } else {
+                uma_fit::recommend_with_run(
+                    host,
+                    &fp,
+                    ple_host_active,
+                    run,
+                    moe,
+                    flags.explicit_uma_reserve_mib,
+                    full_cache,
+                )
+            }) else {
                 break;
             };
             let inject_ctx = !flags.has_ctx && !(flags.has_short_ctx && rec.ctx < CTX_DEFAULT);
@@ -1156,7 +1168,7 @@ fn prepare_for_backend(
             // recommended short slots. The PLE margin must use the same pool as the vision check.
             let mut ple_margin_note = None;
             let short_streams = if inject_short { rec.short_streams } else { flags.explicit_short_streams.unwrap_or(0) };
-            let is_qsa = !fp.is_deepseekv41 && !fp.is_glm5next && !fp.is_inkling2 && !fp.is_hy4;
+            let is_qsa = !fp.is_deepseekv41 && !fp.is_glm5next && !fp.is_inkling2 && !is_muse_glimmer && !fp.is_hy4;
             let paged_qsa = full_paged && short_streams == 0;
             let qsa = is_qsa.then(|| {
                 rec.conversation_cache_mib = if short_streams == 0 { full_cache } else { super::run::CONVERSATION_CACHE_MIB_DEFAULT };
@@ -1839,7 +1851,7 @@ pub fn run_setup(args: &[String]) -> i32 {
         rt.lib.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "none".into()),
     );
     println!("Pinned fallback runtime: ROCm {} (HIP {}, {} files)", pin.rocm, pin.hip, pin.members.len());
-    for fam in ["qwen4", "flashnext", "hy4", "inkling2", "glm5next", "deepseekv41", "nemochonk"] {
+    for fam in ["qwen4", "flashnext", "hy4", "inkling2", "muse_glimmer", "glm5next", "deepseekv41", "nemochonk"] {
         if let Some(p) = plugin_link::find_plugin(fam, plugin_env.as_deref(), exe_path.as_deref()) {
             println!("Plugin {fam}: {}", p.display());
         }

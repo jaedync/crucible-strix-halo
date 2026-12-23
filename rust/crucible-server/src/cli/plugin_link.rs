@@ -27,10 +27,14 @@ pub fn checkpoint_family(checkpoint: &Path) -> &'static str {
     if super::formats::is_inkling2(checkpoint) {
         return "inkling2";
     }
+    if super::formats::is_muse_glimmer(checkpoint) {
+        return "muse_glimmer";
+    }
     match model_family(checkpoint) {
         "qwen4" => "qwen4",
         "hy4" => "hy4",
         "inkling2" => "inkling2",
+        "muse_glimmer" => "muse_glimmer",
         "glm5next" => "glm5next",
         "deepseekv41" => "deepseekv41",
         _ => "flashnext",
@@ -51,7 +55,7 @@ pub fn is_plugin_path(executable: &str) -> bool {
 pub fn is_default_engine_target(executable: &str, repo_root: &Path) -> bool {
     let target = Path::new(executable);
     let build = repo_root.join("build/engine");
-    ["crucible", "crucible-qwen4", "crucible-hy4", "crucible-inkling2", "crucible-glm5next", "crucible-deepseekv41", "crucible-nemochonk"]
+    ["crucible", "crucible-qwen4", "crucible-hy4", "crucible-inkling2", "crucible-muse-glimmer", "crucible-glm5next", "crucible-deepseekv41", "crucible-nemochonk"]
         .iter()
         .any(|name| target == build.join(name))
 }

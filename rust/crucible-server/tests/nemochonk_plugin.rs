@@ -60,6 +60,9 @@ fn only_historical_bundles_may_omit_the_nano_plugin() {
         assert!(manifest(&names, tag).is_err());
     }
     names.push("libcrucible_nemochonk.so".into());
+    assert!(manifest(&names, "v0.46.0").is_ok());
+    assert!(manifest(&names, "v0.45.2").is_err());
+    names.push("libcrucible_muse_glimmer.so".into());
     assert!(manifest(&names, "v0.45.2").is_ok());
 }
 
@@ -388,6 +391,13 @@ fn native_chat_ids_stop_and_utf8_stream_match_tekken() {
         t.cache_prefix_tokens(&request, &encoded).unwrap(),
         crucible_chat::Value::Int(n) if n == encoded.len() as i64
     ));
+    // The forced close is the budget sentence in ordinary IDs and one end marker, as in the native history.
+    assert!(t.has("think_close_ids"));
+    let close = t.think_close_ids().unwrap();
+    let sentence = crucible_chat::thinking::QWEN_BUDGET_SENTENCE;
+    assert_eq!(t.decode(&close).unwrap(), format!("\n\n{sentence}[/THINK]"));
+    assert_eq!(close.last(), Some(&35));
+    assert!(close[..close.len() - 1].iter().all(|id| *id >= 1000), "{close:?}");
     let ids = [34, 1240, 1159, 1144, 1172, 35, 21424, 2];
     let mut text = String::new();
     let stream = t.stream().unwrap();

@@ -10,6 +10,7 @@ pub mod grammar_limits;
 pub mod hy4;
 pub mod nemochonk;
 pub mod pattern_grammar;
+pub mod retry;
 pub mod schema_exact;
 mod triggered_suffix;
 
@@ -274,6 +275,11 @@ pub fn has_ref(schema: &Value) -> bool {
     }
 }
 
+/// Text up to a tag.
+fn any_text(exclude: &str) -> Value {
+    Value::Dict(dict! {"type" => "any_text", "excludes" => vec![Value::str(exclude)]})
+}
+
 /// structured.parameter_tag.
 fn parameter_tag(key: &str, value: Option<Value>) -> Value {
     let (begin, end) = (format!("<parameter={key}>\n"), "\n</parameter>\n");
@@ -430,6 +436,16 @@ fn star_after_newline(one: &Value) -> Value {
 /// structured.tool_format: the call grammar for tool_choice required or named, or the triggered calls for auto; None
 /// when not enforced.
 pub fn tool_format(tools: &[Value], choice: &Value, parallel: bool) -> Result<Option<Calls>, ApiError> {
+    tool_format_with(tools, choice, parallel, |tool| call_format(tool, is_strict(tool)))
+}
+
+/// tool_format with another format of one call.
+fn tool_format_with(
+    tools: &[Value],
+    choice: &Value,
+    parallel: bool,
+    format: impl Fn(&Value) -> Result<Value, ApiError>,
+) -> Result<Option<Calls>, ApiError> {
     if tools.is_empty() || choice.as_str() == Some("none") {
         return Ok(None);
     }
@@ -437,9 +453,9 @@ pub fn tool_format(tools: &[Value], choice: &Value, parallel: bool) -> Result<Op
         let Some(tool) = tools.iter().find(|t| function_name(t) == name) else {
             return Err(crash("StopIteration", ""));
         };
-        return Ok(Some(Calls::Format(call_format(tool, is_strict(tool))?)));
+        return Ok(Some(Calls::Format(format(tool)?)));
     }
-    let calls = tools.iter().map(|tool| call_format(tool, is_strict(tool))).collect::<Result<Vec<_>, _>>()?;
+    let calls = tools.iter().map(format).collect::<Result<Vec<_>, _>>()?;
     let one = if calls.len() == 1 {
         calls[0].clone()
     } else {
@@ -602,14 +618,14 @@ pub fn constraint(
 }
 
 /// structured.engine_constraint: the constraint object of the engine line, with the phase: a chat request with
-/// thinking on starts in reasoning.
+/// thinking on starts in reasoning, unless the constraint names its own phase (a retry after the thought).
 pub fn engine_constraint(request: &Request) -> Option<Value> {
     let constraint = request.constraint.as_ref()?;
     let reasoning = i64::from(request.kind == "chat" && request.enable_thinking);
     let mut wire = dict! {
         "kind" => constraint.get("kind").cloned().unwrap_or(Value::Null),
         "spec" => constraint.get("spec").cloned().unwrap_or(Value::Null),
-        "reasoning" => reasoning,
+        "reasoning" => constraint.get("reasoning").cloned().unwrap_or(Value::Int(reasoning)),
     };
     if let Some(required) = constraint.get("require_answer") {
         wire.insert("require_answer".into(), required.clone());

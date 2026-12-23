@@ -363,6 +363,7 @@ impl ReadyCheck {
             Some(0 | crate::cli::nemochonk::PREFILL) if nano => rows,
             Some(0) if config.model.arch == "glm5_next" => Some(config.context.min(2048)),
             Some(0) if config.model.arch == "deepseek_v41" => Some(config.context.min(4096)),
+            Some(0) if config.model.arch == "muse_glimmer" => Some(rows.filter(|&r| r == 256 || r == 512).unwrap_or(-1)),
             other => other,
         };
         match rows {
@@ -1107,6 +1108,40 @@ mod tests {
         for bad in [0, 17] {
             let opts = BatchOptions { streams: bad, ..BatchOptions::default() };
             assert!(plan(&opts).is_err(), "streams={bad} must be rejected");
+        }
+    }
+
+    #[test]
+    fn muse_glimmer_ready_check_accepts_prefill_zero_default() {
+        let ready_json = |rows: i64| {
+            crucible_chat::pyjson::loads(&format!(
+                r#"{{"event":"ready","protocol":"batch-v1","context":4096,"streams":1,"prefill_rows":{rows},"slot_contexts":[4096],"kv_pool":false,"kv_pool_release":false,"state_disk":false,"model":{{"arch":"muse_glimmer","vocab":202048,"eos":200001,"layers":52,"hidden":6656}}}}"#
+            ))
+            .unwrap()
+        };
+        for resolved in [256i64, 512] {
+            let mut check = ReadyCheck {
+                streams: 1,
+                requested_prefill: Some(0),
+                expected_contexts: vec![4096],
+                requested_layout: (1, 4096, 0),
+                ..ReadyCheck::default()
+            };
+            let mut config = EngineConfig { context: 4096, stop_ids: vec![200001], ..EngineConfig::default() };
+            let ready = ready_json(resolved);
+            check.validate(&mut config, &ready).expect("muse_glimmer --prefill 0 should accept default grid");
+            assert_eq!(check.prefill_rows, Some(resolved));
+        }
+        for bad in [0i64, 1024] {
+            let mut check = ReadyCheck {
+                streams: 1,
+                requested_prefill: Some(0),
+                expected_contexts: vec![4096],
+                requested_layout: (1, 4096, 0),
+                ..ReadyCheck::default()
+            };
+            let mut config = EngineConfig { context: 4096, stop_ids: vec![200001], ..EngineConfig::default() };
+            assert!(check.validate(&mut config, &ready_json(bad)).is_err(), "bad={bad} must fail");
         }
     }
 }

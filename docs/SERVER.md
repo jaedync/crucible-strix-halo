@@ -418,6 +418,10 @@ By default, thinking can use the full token limit. To reserve tokens for the ans
   `--max-thinking-tokens N` sets a server default. The request value wins.
 - The block closes after `max(1, max_tokens - room)` generated tokens, or after the budget if it is smaller.
   The server then writes Qwen's budget sentence, `</think>`, and two newlines. These tokens count against `max_tokens`.
+- Mistral 5 Nano (NemoChonk) uses the same reserve at each reasoning effort. The server writes the budget sentence as ordinary text
+  and then the `[/THINK]` control token. If the sentence leaves no token for the answer, the server writes only `[/THINK]`.
+  A reserve of 1 counts as 2: the end token and one answer token. A call that the model opened in its thought stays open, because it can be the real call.
+  `--min-thinking-tokens` does not apply, because low effort can also think. Use `reasoning_effort` to select the amount of thinking.
 - With `--thinking-answer-room auto` and a `max_tokens` of 1025 or less, the block would close after 1 token, and the reasoning would be only Qwen's budget sentence.
   This happens only with `--min-thinking-tokens 0` or an explicit thinking budget. See the next rule.
 - `--min-thinking-tokens N` (default 256, range 0 to 262144) skips thinking when the room leaves too little.
@@ -855,6 +859,34 @@ A call that starts in the reasoning is a real call only if `[/THINK]` does not f
 stays in the reasoning. Other control tokens outside a call are dropped.
 If `max_tokens` cuts a call group, Mistral returns its text with `incomplete_call` and `finish_reason` `length`.
 Inkling returns only the text outside the calls in that case.
+
+`--tool-call-retry` gives a malformed call one more try. It is off by default. When the answer of a chat reply starts with a
+malformed call, the server keeps the reasoning, drops the call and all text after it, and starts one new engine job. A grammar forces that job to write a call.
+The client then gets the valid calls with `finish_reason` `tool_calls`, and the reasoning only one time.
+This works the same way on `/v1/chat/completions`, `/v1/responses` and `/v1/messages`, with and without `stream`.
+
+- A valid call and a plain answer run as before: the server builds the grammar only after a malformed call.
+- The server retries only if all of these are true:
+  - The engine has structured output, and the model family has a call grammar. As of v0.54.0, the engines of Qwen, Hy4, DeepSeek V4.1
+    and Mistral 5 Nano have it. GLM and Inkling replies keep the fallback.
+  - The model ended its turn. A call that `max_tokens` or a `stop` string cut keeps the fallback.
+  - The malformed call is the first text of the answer. If answer text or a valid call came before it, that output stands.
+    White space before the call does not count as answer text.
+    Mistral calls are one group: a malformed call fails the whole group, and the retry writes the group again.
+    With `stream`, a call whose header or arguments already went out also stands.
+  - After the reasoning, 64 tokens or more of `max_tokens` are left.
+  - The request has no `return_token_ids` and no `logprobs`, and `tool_choice` is not `none`.
+- The grammar keeps `parallel_tool_calls` and a named `tool_choice`. A tool with `strict: true` keeps its schema if the schema has a
+  grammar. Other tools get the syntax of the call form, and the model selects the values. The Qwen, GLM and
+  DeepSeek forms also bind the parameter names.
+- The retry goes through the normal job queue. On a busy server, the client can wait longer for the end of the reply.
+- If the retry fails too, or the engine refuses it, the client gets the first reply with `tool_call_fallback: true`, as without the flag.
+- With the flag, the text of a malformed first call goes out at the end of the output, not live. The calls of a retry also go out
+  when they are complete. The stream sends keepalive comments during that time.
+- `usage.completion_tokens_details` then has `tool_call_retried: true` and `tool_call_discarded_tokens`, the generated tokens that the
+  reply does not hold. `completion_tokens` counts the tokens of the reply only, so it stays at or below `max_tokens`.
+  `/v1/responses` and `/v1/messages` have the two fields directly in `usage`.
+- Each retry writes one `crucible_tool_call_retry` line to stderr with the reason code, `rescued` and the counts, with no model text.
 
 The end-of-turn guard (`--end-of-turn-guard on`, the default) handles a model that writes an end-of-turn token
 (`<|im_end|>` or `<|endoftext|>`) inside its reasoning or inside an open tool call, for example when it quotes a chat

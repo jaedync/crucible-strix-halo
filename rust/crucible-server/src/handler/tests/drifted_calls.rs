@@ -33,7 +33,7 @@ const FAMILIES: [(&str, &str, &str); 5] = [
     ),
 ];
 
-fn body(path: &str, stream: bool, strict: bool) -> Value {
+pub(super) fn body(path: &str, stream: bool, strict: bool) -> Value {
     let schema =
         r#"{"type":"object","properties":{"path":{"type":"string"}},"required":["path"],"additionalProperties":false}"#;
     let options = if stream { r#"{"include_usage":true}"# } else { "null" };
@@ -52,11 +52,11 @@ fn body(path: &str, stream: bool, strict: bool) -> Value {
 }
 
 #[derive(Debug, Default, PartialEq)]
-struct Reply {
-    text: String,
-    calls: Vec<String>,
-    end: String,
-    fallback: bool,
+pub(super) struct Reply {
+    pub text: String,
+    pub calls: Vec<String>,
+    pub end: String,
+    pub fallback: bool,
 }
 
 fn string(v: &Value, key: &str) -> String {
@@ -72,7 +72,7 @@ fn arguments(call: &Value) -> String {
 }
 
 /// The reply as the client library of each API reads it.
-fn read(path: &str, stream: bool, trace: &Trace) -> Reply {
+pub(super) fn read(path: &str, stream: bool, trace: &Trace) -> Reply {
     assert_eq!(trace.status, [200], "{:?}", trace.writes);
     let all = trace.writes.concat();
     let mut reply = Reply { fallback: all.contains(r#""tool_call_fallback": true"#), ..Default::default() };

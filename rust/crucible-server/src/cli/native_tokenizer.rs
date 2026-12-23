@@ -10,7 +10,7 @@ use crate::sched::prefix_marks::{HeadTokenizer, PrefixMarks};
 use crate::traits::{RenderedPrompt, StreamState, Tokenizer};
 use crate::vision::{expand_pads, VisionFamily, DEEPSEEKV41_VISION, GLM5NEXT_VISION, HY4_VISION, NEMOCHONK_VISION, QWEN_VISION};
 use crucible_chat::content::{ContentEncoder, Restore};
-use crucible_chat::{inkling2, nemochonk};
+use crucible_chat::{inkling2, muse_glimmer, nemochonk};
 use crucible_chat::qwen4::{prepare_chat_inputs, template_effort, EncodeOptions, Qwen4ChatEncoder, Segment};
 use crucible_chat::surrogates::has_surrogate;
 use crucible_chat::template::{model_family, ChatTemplate, RenderOptions};
@@ -317,10 +317,13 @@ impl NativeTokenizer {
             tokenizer_json.parse().map_err(|e| Raised::native("ValueError", format!("tokenizer.json: {e}")))?;
         let template = ChatTemplate::load(checkpoint).map_err(|e| Raised::native("ValueError", e.to_string()))?;
         let inkling = family == "inkling2";
+        let muse = family == "muse_glimmer";
         let hy4 = family == "hy4";
         let glm5next = family == "glm5next";
         let stop_ids = if inkling {
             inkling2::STOP_TOKEN_IDS.map(i64::from).to_vec()
+        } else if muse {
+            muse_glimmer::STOP_TOKEN_IDS.map(i64::from).to_vec()
         } else if hy4 {
             HY4_STOP_IDS.to_vec()
         } else if glm5next {
@@ -330,6 +333,8 @@ impl NativeTokenizer {
         };
         let (think_end_tag, tool_tags) = if inkling {
             (inkling2::END_MESSAGE, [inkling2::CONTENT_INVOKE_TOOL_JSON, inkling2::END_MESSAGE])
+        } else if muse {
+            (muse_glimmer::EOM_TOKEN, [muse_glimmer::MESSAGE_TOKEN, muse_glimmer::EOM_TOKEN])
         } else if hy4 {
             (HY4_THINK_END_TAG, ["<tool_calls:opensource>", "</tool_calls:opensource>"])
         } else {
@@ -351,6 +356,8 @@ impl NativeTokenizer {
         };
         let required: &[(&str, u32)] = if inkling {
             &inkling2::SPECIAL_IDS
+        } else if muse {
+            &muse_glimmer::SPECIAL_IDS
         } else if hy4 {
             &HY4_REQUIRED
         } else if glm5next {
@@ -393,6 +400,8 @@ impl NativeTokenizer {
             tool_seqs: [None, None],
             turn_start: if inkling {
                 inkling2::MESSAGE_USER
+            } else if muse {
+                "<|start|>user<|message|>"
             } else if hy4 {
                 HY4_TURN_START
             } else if glm5next {
@@ -723,13 +732,21 @@ impl HeadTokenizer for NativeTokenizer {
     }
 }
 
+/// The v15 history has the end marker directly after the reasoning and the answer directly after the marker.
+/// The encoder gives ordinary IDs only, so the sentence cannot hold a control.
+fn nemochonk_close_ids(encode: impl Fn(&str) -> crucible_chat::Result<Vec<u32>>) -> crucible_chat::Result<Vec<i64>> {
+    crucible_chat::thinking::close_ids(encode, "[/THINK]", Some(nemochonk::END_THINK), "", "").map(to_i64)
+}
+
 impl Tokenizer for NativeTokenizer {
     fn has(&self, name: &str) -> bool {
         if self.flag("nemochonk") {
-            // v15 generates its own channel markers.
+            // v15 generates its own channel markers. The raw output IDs are its history, so there is no
+            // closed_think_ids.
             return matches!(
                 name,
                 "render_prompt"
+                    | "think_close_ids"
                     | "encode_images"
                     | "cache_prefix_tokens"
                     | "shared_prefix_tokens"
@@ -740,7 +757,9 @@ impl Tokenizer for NativeTokenizer {
         }
         // Inkling uses separate messages for reasoning and text. Injecting a Qwen
         // </think> continuation would put an ordinary string into its generation.
-        if self.flag("inkling2") && matches!(name, "think_close_ids" | "closed_think_ids" | "end_of_turn_text_ids") {
+        if (self.flag("inkling2") || self.flag("muse_glimmer"))
+            && matches!(name, "think_close_ids" | "closed_think_ids" | "end_of_turn_text_ids")
+        {
             return false;
         }
         matches!(
@@ -770,6 +789,7 @@ impl Tokenizer for NativeTokenizer {
             "deepseekv41" => self.deepseekv41,
             "nemochonk" => matches!(self.kind, Kind::NemoChonk { .. }),
             "inkling2" => matches!(&self.kind, Kind::Hf { template, .. } if template.inkling2),
+            "muse_glimmer" => matches!(&self.kind, Kind::Hf { template, .. } if template.muse_glimmer),
             _ => false,
         }
     }
@@ -900,7 +920,7 @@ impl Tokenizer for NativeTokenizer {
                 .ok_or_else(|| Fail::unexpected("ValueError", "The tokenizer has no </think> token."));
         }
         let res = self.think_close.get_or_init(|| match &self.kind {
-            Kind::NemoChonk { .. } => Ok(vec![nemochonk::END_THINK.into()]),
+            Kind::NemoChonk { tokenizer } => nemochonk_close_ids(|s| tokenizer.encode(s)).map_err(|e| e.to_string()),
             Kind::Qwen4 { segment, .. } => crucible_chat::thinking::close_ids(
                 |s| segment.tokenize_segment(s, false),
                 THINK_END_TAG,
@@ -1300,6 +1320,15 @@ mod tests {
         buf.push(0xaa);
         assert_eq!(drain_utf8(&mut buf), "\u{96ea}");
         assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn the_nemochonk_close_is_the_sentence_and_one_control_id() {
+        let ids = nemochonk_close_ids(|s| Ok(s.bytes().map(|b| nemochonk::SPECIALS + u32::from(b)).collect())).unwrap();
+        let (end, text) = ids.split_last().unwrap();
+        assert_eq!(*end, i64::from(nemochonk::END_THINK));
+        let text: String = text.iter().map(|id| char::from((id - i64::from(nemochonk::SPECIALS)) as u8)).collect();
+        assert_eq!(text, format!("\n\n{}", crucible_chat::thinking::QWEN_BUDGET_SENTENCE));
     }
 
     #[test]

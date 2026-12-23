@@ -4,6 +4,7 @@
 //! filters follow Python's str() and str.strip().
 use crate::glm5next;
 use crate::inkling2;
+use crate::muse_glimmer;
 use crate::pyjson::{self, DumpOptions};
 use crate::pystr;
 use crate::qwen4::{prepare_chat_inputs, py_str, template_effort};
@@ -71,6 +72,9 @@ pub fn model_family(root: &Path) -> &'static str {
     }
     if model_type == Some(inkling2::MODEL_TYPE) {
         return "inkling2";
+    }
+    if muse_glimmer::is_model_type(model_type) {
+        return "muse_glimmer";
     }
     if model_type == Some("hy_v4_flash") {
         return "hy4";
@@ -324,6 +328,50 @@ fn environment() -> Environment<'static> {
         Ok(strip_chars(&py_text(&value)?, chars.as_deref()).to_string())
     });
     env.add_filter("string", |value: JValue| -> std::result::Result<String, minijinja::Error> { py_text(&value) });
+    env.add_test("sameas", |a: JValue, b: JValue| a.kind() == b.kind() && a == b);
+    env.add_filter(
+        "unique",
+        |value: JValue, kwargs: Kwargs| -> std::result::Result<JValue, minijinja::Error> {
+            let case_sensitive: bool = kwargs.get::<Option<bool>>("case_sensitive")?.unwrap_or(false);
+            kwargs.assert_all_used()?;
+            let mut seen: Vec<(Value, Option<String>)> = Vec::new();
+            let mut out: Vec<JValue> = Vec::new();
+            for item in value.try_iter()? {
+                let v = from_jinja(&item)?;
+                let lower = if case_sensitive { None } else { v.as_str().map(str::to_lowercase) };
+                let dup = seen.iter().any(|(sv, sl)| match (&lower, sl) {
+                    (Some(a), Some(b)) => a == b,
+                    (None, None) => crate::value::py_eq(sv, &v),
+                    _ => false,
+                });
+                if !dup {
+                    seen.push((v, lower));
+                    out.push(item);
+                }
+            }
+            Ok(JValue::from(out))
+        },
+    );
+    env.add_filter(
+        "sort",
+        |value: JValue, kwargs: Kwargs| -> std::result::Result<JValue, minijinja::Error> {
+            let reverse: bool = kwargs.get::<Option<bool>>("reverse")?.unwrap_or(false);
+            let case_sensitive: bool = kwargs.get::<Option<bool>>("case_sensitive")?.unwrap_or(false);
+            let attribute: Option<String> = kwargs.get("attribute")?;
+            kwargs.assert_all_used()?;
+            let mut entries: Vec<(JValue, JValue, Value)> = Vec::new();
+            for item in value.try_iter()? {
+                let key_j = match attribute.as_deref() {
+                    Some(attr) => item.get_attr(attr)?,
+                    None => item.clone(),
+                };
+                let key_v = from_jinja(&key_j)?;
+                entries.push((item, JValue::from(()), key_v));
+            }
+            let sorted = stable_merge_sort(entries, case_sensitive, reverse)?;
+            Ok(JValue::from(sorted.into_iter().map(|(item, _, _)| item).collect::<Vec<_>>()))
+        },
+    );
     env
 }
 
@@ -522,6 +570,7 @@ pub struct ChatTemplate {
     pub hy4: bool,
     pub inkling2: bool,
     pub glm5next: bool,
+    pub muse_glimmer: bool,
     /// The *_token strings of the tokenizer config, passed to the template.
     pub special_tokens: Dict,
 }
@@ -554,6 +603,7 @@ impl ChatTemplate {
             hy4: family == "hy4",
             inkling2: family == "inkling2",
             glm5next: family == "glm5next",
+            muse_glimmer: family == "muse_glimmer",
             special_tokens,
         })
     }
@@ -576,6 +626,8 @@ impl ChatTemplate {
             inkling2::canonicalize_messages(&prepared)?
         } else if self.glm5next {
             glm5next::canonicalize_messages(&prepared, vision_enabled)?
+        } else if self.muse_glimmer {
+            muse_glimmer::canonicalize_messages(&prepared)?
         } else {
             prepared
         };
@@ -587,6 +639,12 @@ impl ChatTemplate {
             )?
         } else if self.glm5next {
             glm5next::map_reasoning_effort(
+                options.enable_thinking,
+                options.effort_word.as_deref(),
+                &options.reasoning_effort,
+            )?
+        } else if self.muse_glimmer {
+            muse_glimmer::map_reasoning_effort(
                 options.enable_thinking,
                 options.effort_word.as_deref(),
                 &options.reasoning_effort,
@@ -626,6 +684,9 @@ impl ChatTemplate {
         }
         for (k, v) in &self.special_tokens {
             context.insert(k.clone(), v.clone());
+        }
+        if self.muse_glimmer && !context.contains_key("bos_token") {
+            context.insert("bos_token".into(), Value::str(muse_glimmer::BOS_TOKEN));
         }
         let template = self.env.get_template("chat").map_err(|e| Error::Template(e.to_string()))?;
         template.render(to_jinja(&Value::Dict(context))).map_err(map_error)

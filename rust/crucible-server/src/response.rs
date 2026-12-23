@@ -1,5 +1,7 @@
 //! server/response.py CompletionResponse: the chat and completion replies (JSON and SSE) from the engine tokens.
 mod inkling;
+mod muse_glimmer;
+mod retry;
 use crate::dict;
 use crate::error::{ApiError, Fail, Res};
 use crate::pyval::{ints, py_len, py_slice_from, uuid4_hex, wall_time};
@@ -34,6 +36,12 @@ pub(crate) fn copy_fallback(chat_usage: &Value, usage: &mut Value) {
     let Value::Dict(usage) = usage else { return };
     for key in ["tool_call_fallback", "tool_call_invalid"] {
         if let Some(value) = chat_usage.get(key) {
+            usage.insert(key.into(), value.clone());
+        }
+    }
+    let details = chat_usage.get("completion_tokens_details");
+    for key in ["tool_call_retried", "tool_call_discarded_tokens"] {
+        if let Some(value) = details.and_then(|d| d.get(key)) {
             usage.insert(key.into(), value.clone());
         }
     }
@@ -86,6 +94,7 @@ pub struct CompletionResponse {
     pub think: ThinkSplitter,
     deepseek_dsml_id: Option<u32>,
     inkling: Option<Box<crucible_chat::inkling2::Inkling2StreamParser>>,
+    muse_glimmer: Option<Box<crucible_chat::muse_glimmer::MuseGlimmerStreamParser>>,
     nemochonk: Option<Box<crucible_chat::nemochonk::Parser>>,
     /// The reason code of a native call group that went out as content.
     native_invalid: Option<&'static str>,
@@ -106,6 +115,29 @@ pub struct CompletionResponse {
     pub flavor: Flavor,
     pub stream_tool_calls: bool,
     pub whole: bool,
+    /// A reply that is one malformed call can still get a retry, so its text waits for the end of the output.
+    retry: bool,
+    /// Answer text or a call delta left the parser. In a stream, the client has it.
+    answered: bool,
+    /// The IDs before the answer: the closed thought and the blank text after it.
+    pub(crate) answer_from: usize,
+    /// The client already has the deltas of these tokens.
+    muted: bool,
+    /// The tokens that a tool-call retry dropped, if one ran.
+    pub(crate) retried: Option<i64>,
+}
+
+/// A parsed reply that did not go out yet.
+pub(crate) struct Conclusion {
+    message: Value,
+    deltas: Vec<Value>,
+    reason: String,
+    /// Reasoning that the parser held until the end.
+    reasoning_tail: String,
+    full_text: String,
+    native_cut: bool,
+    /// The bytes of full_text that a failed native call group takes at its end.
+    native_failed: Option<usize>,
 }
 
 /// What a native JSON parser found at the end of the output.
@@ -224,12 +256,14 @@ impl CompletionResponse {
         };
         let inkling = (chat && service.tokenizer.flag("inkling2"))
             .then(|| Box::new(crucible_chat::inkling2::Inkling2StreamParser::new().with_forms(call_forms(request))));
+        let muse_glimmer = (chat && service.tokenizer.flag("muse_glimmer"))
+            .then(|| Box::new(crucible_chat::muse_glimmer::MuseGlimmerStreamParser::new()));
         let parse_nemochonk_tools = tools.is_some() && request.tool_choice.as_str() != Some("none");
         let nemochonk = (chat && service.tokenizer.flag("nemochonk"))
             .then(|| crucible_chat::nemochonk::Parser::with_tools(parse_nemochonk_tools))
             .map(|parser| Box::new(parser.with_forms(call_forms(request))));
         let mut think = ThinkSplitter::new(opens_thinking(request, glm5next), think_end, end_id);
-        if inkling.is_some() || nemochonk.is_some() {
+        if inkling.is_some() || muse_glimmer.is_some() || nemochonk.is_some() {
             // The model generates its own opening marker. Do not start in the Qwen reasoning channel.
             think.thinking = false;
         }
@@ -252,6 +286,7 @@ impl CompletionResponse {
             think,
             deepseek_dsml_id,
             inkling,
+            muse_glimmer,
             nemochonk,
             native_invalid: None,
             held_prose: vec![String::new()],
@@ -270,6 +305,11 @@ impl CompletionResponse {
             flavor,
             stream_tool_calls: stream_calls,
             whole,
+            retry: retry::allowed(service, request),
+            answered: false,
+            answer_from: 0,
+            muted: false,
+            retried: None,
         })
     }
 
@@ -348,6 +388,9 @@ impl CompletionResponse {
         extra: Option<&Dict>,
         ended: bool,
     ) -> Res<()> {
+        if self.muted {
+            return Ok(());
+        }
         let mut choice = dict! {"index" => 0i64, "finish_reason" => reason.map(Value::str).unwrap_or(Value::Null)};
         if ended {
             choice.insert("stop_reason".into(), self.stop_reason());
@@ -420,7 +463,9 @@ impl CompletionResponse {
     }
 
     pub fn content(&mut self, wire: &mut Wire, text: &str, token: Option<i64>) -> Res<()> {
-        if self.request.stream && (!text.is_empty() || (token.is_some() && self.request.return_token_ids)) {
+        self.answered |= !text.is_empty();
+        if !self.muted
+            && self.request.stream && (!text.is_empty() || (token.is_some() && self.request.return_token_ids)) {
             self.text_chunk(wire, text, token, false)?;
             self.displayed += py_len(text);
         }
@@ -438,6 +483,7 @@ impl CompletionResponse {
         mut token: Option<i64>,
     ) -> Res<()> {
         let mut from = 0;
+        self.answered |= !deltas.is_empty();
         for delta in deltas {
             let call = delta.get("tool_calls").and_then(Value::as_list).and_then(|calls| calls.first());
             let index = match call.and_then(|call| call.get("index")) {
@@ -454,7 +500,8 @@ impl CompletionResponse {
     }
 
     pub fn reasoning(&mut self, wire: &mut Wire, text: &str, token: Option<i64>) -> Res<()> {
-        if self.request.stream && (!text.is_empty() || (token.is_some() && self.request.return_token_ids)) {
+        if !self.muted
+            && self.request.stream && (!text.is_empty() || (token.is_some() && self.request.return_token_ids)) {
             self.text_chunk(wire, text, token, true)?;
         }
         Ok(())
@@ -469,6 +516,13 @@ impl CompletionResponse {
     }
 
     pub fn token(&mut self, wire: &mut Wire, service: &Service, token: i64, server_time: Value) -> Res<()> {
+        let (thinking, raw) = (self.thinking(), self.raw_text.len());
+        self.read_token(wire, service, token, server_time)?;
+        self.mark_answer(token, thinking, raw);
+        Ok(())
+    }
+
+    fn read_token(&mut self, wire: &mut Wire, service: &Service, token: i64, server_time: Value) -> Res<()> {
         self.ids.push(token);
         self.token_time = server_time;
         let raw_delta = service.tokenizer.step(&self.stream, token)?;
@@ -489,6 +543,9 @@ impl CompletionResponse {
         }
         if self.inkling.is_some() {
             return self.inkling_token(wire, token, &raw_delta);
+        }
+        if self.muse_glimmer.is_some() {
+            return self.muse_glimmer_token(wire, token, &raw_delta);
         }
         let thinking = self.think.thinking;
         let id = u32::try_from(token).ok();
@@ -512,6 +569,10 @@ impl CompletionResponse {
         let base = tools.content_len();
         let shown = tools.feed(&delta).map_err(tool_fail)?;
         let deltas = tools.take_deltas();
+        // One token can complete a valid call or an example and fail the call after it. The first part then goes out.
+        if self.retry && !self.answered && tools.invalid.is_some() && deltas.is_empty() && tools.failed_first() {
+            return Ok(());
+        }
         self.content_and_calls(wire, &shown, base, deltas, token)
     }
 
@@ -528,7 +589,9 @@ impl CompletionResponse {
 
     /// CompletionResponse.calls_from_reasoning
     pub fn calls_from_reasoning(&mut self) -> Res<bool> {
-        let Some(tools) = self.tools.as_ref().filter(|_| self.inkling.is_none() && self.nemochonk.is_none()) else {
+        let Some(tools) =
+            self.tools.as_ref().filter(|_| self.inkling.is_none() && self.muse_glimmer.is_none() && self.nemochonk.is_none())
+        else {
             return Ok(false);
         };
         if self.deepseek_dsml_id.is_some() {
@@ -567,6 +630,11 @@ impl CompletionResponse {
             Some(t) => t.open_call().map_err(tool_fail),
             None => Ok(false),
         }
+    }
+
+    /// The output is inside an open thought that the server can close.
+    pub(crate) fn thinking(&self) -> bool {
+        self.think.thinking || self.nemochonk.as_ref().is_some_and(|parser| parser.reasoning())
     }
 
     /// A stop string is in the text that went out, or in held text that will go out.
@@ -608,6 +676,12 @@ impl CompletionResponse {
     }
 
     pub fn finish(&mut self, wire: &mut Wire, service: &Service, event: &Dict) -> Res<()> {
+        let end = self.conclude(service, event)?;
+        self.deliver(wire, service, event, end)
+    }
+
+    /// Parse the complete output. Nothing goes to the client yet.
+    pub(crate) fn conclude(&mut self, service: &Service, event: &Dict) -> Res<Conclusion> {
         let decoded = service.tokenizer.decode(&self.ids)?;
         if !decoded.starts_with(&self.raw_text) {
             return Err(ApiError::status("The incremental tokenizer output is inconsistent.", 500).into());
@@ -663,6 +737,25 @@ impl CompletionResponse {
             self.think.reasoning.push_str(&tail);
             self.think.enabled |= !self.think.reasoning.is_empty();
             (reasoning + &tail, answer, Some(native))
+        } else if self.muse_glimmer.is_some() {
+            let (reasoning, _) = self.muse_glimmer_feed(None, &rest);
+            if self.stopped() {
+                upstream = "stop";
+            }
+            let parser = self.muse_glimmer.as_mut().expect("Muse-Glimmer response");
+            let (tail, answer, mut native) = muse_glimmer::finish(parser, upstream);
+            let last = native.plain.concat();
+            self.held_stop.feed(&last);
+            if self.stopped() {
+                upstream = "stop";
+            } else if upstream == "length" && !native.eos_seen {
+                native.held.clear();
+            }
+            native.plain = std::mem::take(&mut self.held_prose);
+            native.plain.last_mut().expect("one run or more").push_str(&last);
+            self.think.reasoning.push_str(&tail);
+            self.think.enabled |= !self.think.reasoning.is_empty();
+            (reasoning + &tail, answer, Some(native))
         } else if let (Some(dsml), Some(tools)) = (self.deepseek_dsml_id, self.tools.as_mut()) {
             let (reasoning, answer) = tools.deepseek_token(&mut self.think, &rest, None, dsml, true);
             (reasoning, answer, None)
@@ -674,6 +767,7 @@ impl CompletionResponse {
         let mut tail = self.stop_filter.feed(&answer);
         let eos_seen = native.as_ref().is_some_and(|n| n.eos_seen);
         let native_cut = upstream == "length" && native.is_some() && !eos_seen;
+        let native_held = native.as_ref().map_or(0, |n| n.held.len());
         let native = match native {
             Some(native) => {
                 let (mut calls, mut deltas, runs) = self.check_native(native, upstream)?;
@@ -741,6 +835,12 @@ impl CompletionResponse {
                 d.insert("reasoning_content".into(), Value::str(reasoning));
             }
         }
+        let native_failed = self.native_invalid.map(|_| native_held);
+        Ok(Conclusion { message, deltas, reason, reasoning_tail, full_text, native_cut, native_failed })
+    }
+
+    pub(crate) fn deliver(&mut self, wire: &mut Wire, service: &Service, event: &Dict, end: Conclusion) -> Res<()> {
+        let Conclusion { message, deltas, reason, reasoning_tail, full_text, native_cut, .. } = end;
         self.message = Some(message.clone());
         if self.request.kind == "chat" && service.tokenizer.has("remember_output") {
             service.tokenizer.remember_output(&self.ids, &message)?;
@@ -748,7 +848,8 @@ impl CompletionResponse {
         let n = self.ids.len() as i64;
         let mut usage = dict! {"prompt_tokens" => self.prompt_count, "completion_tokens" => n, "total_tokens" => self.prompt_count + n};
         let mut details: Option<Dict> = None;
-        if self.think.enabled {
+        // The server can close a native thought before it has text.
+        if self.think.enabled || self.closed.is_some() {
             let mut d = dict! {"reasoning_tokens" => self.reasoning_tokens};
             if let Some(c) = &self.closed {
                 d.insert("reasoning_closed_at".into(), Value::Int(c.tokens));
@@ -773,6 +874,12 @@ impl CompletionResponse {
         if kept != 0 {
             let mut d = usage.get("completion_tokens_details").and_then(|v| v.as_dict().cloned()).unwrap_or_default();
             d.insert("end_of_turn_kept".into(), Value::Int(kept));
+            usage.insert("completion_tokens_details".into(), Value::Dict(d));
+        }
+        if let Some(discarded) = self.retried {
+            let mut d = usage.get("completion_tokens_details").and_then(|v| v.as_dict().cloned()).unwrap_or_default();
+            d.insert("tool_call_retried".into(), Value::Bool(true));
+            d.insert("tool_call_discarded_tokens".into(), Value::Int(discarded));
             usage.insert("completion_tokens_details".into(), Value::Dict(d));
         }
         if let Some(cached) = event.get("cached_tokens") {

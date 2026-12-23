@@ -1,0 +1,451 @@
+// SPDX-License-Identifier: Apache-2.0
+// HIP device arena allocator and weight uploader for Meta Muse-Glimmer-1.5-30B (gfx1151).
+// Supports both Honkware EXL3 mul1 packs (standard exl3 and exl3-SC, integer K=2..8 and half-integer
+// K=1.5/2.5/3.5) and dense BF16/F16/F32 checkpoints, skipping vision tower tensors cleanly.
+#pragma once
+
+#include "../../exl3/host_exl3.h"
+#include "../../gfx1151/common.h"
+#include "dflash_pack.h"
+#include "geometry.h"
+#include "pack_reader.h"
+
+#include <hip/hip_fp16.h>
+#include <hip/hip_runtime.h>
+
+#include <cstddef>
+#include <cstdint>
+#include <fstream>
+#include <limits>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace crucible::muse_glimmer {
+
+inline constexpr size_t Align256(size_t n) noexcept { return (n + 255u) & ~size_t(255u); }
+
+inline size_t CheckedMulBytes(size_t a, size_t b) {
+  if (a != 0 && b > std::numeric_limits<size_t>::max() / a) {
+    throw std::overflow_error("muse_glimmer: byte size overflow");
+  }
+  return a * b;
+}
+
+inline size_t CheckedMul3(size_t a, size_t b, size_t c) { return CheckedMulBytes(CheckedMulBytes(a, b), c); }
+
+inline size_t CheckedAddBytes(size_t a, size_t b) {
+  if (a > std::numeric_limits<size_t>::max() - b) {
+    throw std::overflow_error("muse_glimmer: byte sum overflow");
+  }
+  return a + b;
+}
+
+struct DeviceArena {
+  uint8_t* base = nullptr;
+  size_t capacity = 0;
+  size_t offset = 0;
+
+  DeviceArena() = default;
+  explicit DeviceArena(size_t bytes) : capacity(Align256(bytes)), offset(0) {
+    if (capacity > 0) HIP_OK(hipMalloc(&base, capacity));
+  }
+  ~DeviceArena() { Release(); }
+
+  DeviceArena(const DeviceArena&) = delete;
+  DeviceArena& operator=(const DeviceArena&) = delete;
+  DeviceArena(DeviceArena&& o) noexcept : base(o.base), capacity(o.capacity), offset(o.offset) {
+    o.base = nullptr;
+    o.capacity = 0;
+    o.offset = 0;
+  }
+  DeviceArena& operator=(DeviceArena&& o) noexcept {
+    if (this != &o) {
+      Release();
+      base = o.base;
+      capacity = o.capacity;
+      offset = o.offset;
+      o.base = nullptr;
+      o.capacity = 0;
+      o.offset = 0;
+    }
+    return *this;
+  }
+
+  void Release() noexcept {
+    if (base) {
+      (void)hipFree(base);
+      base = nullptr;
+    }
+    capacity = 0;
+    offset = 0;
+  }
+
+  uint8_t* AllocBytes(size_t n) {
+    const size_t aligned = Align256(n);
+    if (aligned > capacity - offset) {
+      throw std::runtime_error("muse_glimmer: DeviceArena capacity exceeded");
+    }
+    uint8_t* p = base + offset;
+    offset += aligned;
+    return p;
+  }
+
+  template <class T>
+  T* UploadVector(const std::vector<T>& host) {
+    if (host.empty()) return nullptr;
+    const size_t bytes = CheckedMulBytes(host.size(), sizeof(T));
+    uint8_t* dst = AllocBytes(bytes);
+    HIP_OK(hipMemcpy(dst, host.data(), bytes, hipMemcpyHostToDevice));
+    return reinterpret_cast<T*>(dst);
+  }
+
+  uint8_t* UploadRaw(const void* src, size_t bytes) {
+    if (bytes == 0) return nullptr;
+    if (!src) throw std::invalid_argument("muse_glimmer: null source pointer in DeviceArena::UploadRaw");
+    uint8_t* dst = AllocBytes(bytes);
+    HIP_OK(hipMemcpy(dst, src, bytes, hipMemcpyHostToDevice));
+    return dst;
+  }
+};
+
+inline bool IsSupportedGpuExl3K(int k) noexcept {
+  return (k >= 2 && k <= 8) || k == 25 || k == 35;
+}
+
+inline size_t Exl3MatrixBytes(int in_dim, int out_dim, int k) {
+  const size_t n_tiles = CheckedMulBytes(size_t(in_dim / 16), size_t(out_dim / 16));
+  const size_t tile_bytes = CheckedMulBytes(n_tiles, size_t(crucible::TileDwords(k)) * sizeof(uint32_t));
+  const size_t suh_bytes = CheckedMulBytes(size_t(in_dim), sizeof(uint16_t));
+  const size_t svh_bytes = CheckedMulBytes(size_t(out_dim), sizeof(uint16_t));
+  return CheckedAddBytes(Align256(tile_bytes), CheckedAddBytes(Align256(suh_bytes), Align256(svh_bytes)));
+}
+
+// Device linear weight reference: either EXL3 mul1 (K in {2,25,3,35,4,5,6,7,8}) or dense BF16/FP32.
+struct MuseLinearRef {
+  int in_dim = 0;
+  int out_dim = 0;
+  int k = 0;  // 0 => dense; nonzero => EXL3 mul1 width code
+  const uint32_t* tiles = nullptr;
+  const __half* suh = nullptr;
+  const __half* svh = nullptr;
+  const uint16_t* bf16_w = nullptr;  // [out_dim, in_dim] BF16 when k == 0 and dense_w == nullptr
+  const float* dense_w = nullptr;    // [out_dim, in_dim] FP32 when k == 0 and bf16_w == nullptr
+
+  bool IsExl3() const noexcept { return k != 0 && tiles != nullptr; }
+};
+
+struct MuseDeviceLayer {
+  bool is_full = false;
+  bool use_rope = false;
+  const float* input_norm = nullptr;
+  const float* post_attn_norm = nullptr;
+  const float* pre_ffn_norm = nullptr;
+  const float* post_ffn_norm = nullptr;
+  MuseLinearRef q_proj;
+  MuseLinearRef k_proj;
+  MuseLinearRef v_proj;
+  MuseLinearRef gate_proj;
+  MuseLinearRef o_proj;
+  MuseLinearRef mlp_gate;
+  MuseLinearRef mlp_up;
+  MuseLinearRef mlp_down;
+};
+
+struct MuseDeviceWeights {
+  MuseGlimmerGeometry geom;
+  PackFormat format = PackFormat::kDenseBf16;
+  std::vector<DeviceArena> layer_arenas;  // one arena per layer (or grouped) to stay well under KFD limits
+  DeviceArena global_arena;               // embed_tokens (BF16), final_norm (FP32), lm_head
+  const uint16_t* embed_tokens = nullptr;  // [vocab, hidden] BF16 raw embeddings
+  const float* final_norm = nullptr;       // [hidden] FP32 plain RMSNorm weights
+  MuseLinearRef lm_head;                   // [lm_head_out_dim, hidden]
+  std::vector<MuseDeviceLayer> layers;
+  uint64_t total_weight_bytes = 0;
+};
+
+inline MuseLinearRef UploadExl3Linear(DeviceArena& arena, const uint8_t* raw_trellis, const uint16_t* suh_f16,
+                                      const uint16_t* svh_f16, int in_dim, int out_dim, int k) {
+  if (!raw_trellis || !suh_f16 || !svh_f16 || !IsSupportedGpuExl3K(k)) {
+    throw std::invalid_argument("muse_glimmer: invalid EXL3 linear upload parameters");
+  }
+  const size_t n_tiles = CheckedMulBytes(size_t(in_dim / 16), size_t(out_dim / 16));
+  const size_t t_dwords = size_t(crucible::TileDwords(k));
+  std::vector<uint32_t> repacked(CheckedMulBytes(n_tiles, t_dwords));
+  crucible::exl3_host::RepackTrellisToCrucible(raw_trellis, in_dim, out_dim, k, repacked.data());
+  MuseLinearRef ref{};
+  ref.in_dim = in_dim;
+  ref.out_dim = out_dim;
+  ref.k = k;
+  ref.tiles = arena.UploadVector(repacked);
+  ref.suh = reinterpret_cast<const __half*>(arena.UploadRaw(suh_f16, size_t(in_dim) * sizeof(uint16_t)));
+  ref.svh = reinterpret_cast<const __half*>(arena.UploadRaw(svh_f16, size_t(out_dim) * sizeof(uint16_t)));
+  return ref;
+}
+
+inline std::vector<uint16_t> ReadFloatTensorAsBf16(st::Checkpoint& ck, const std::string& name) {
+  const st::TensorInfo ti = detail::RequireTensor(ck, name);
+  size_t elems = 1;
+  for (int64_t d : ti.shape) elems = CheckedMulBytes(elems, size_t(d));
+  std::vector<uint16_t> out(elems);
+  if (ti.dtype == "BF16") {
+    ck.ReadBytes(name, out.data(), elems * sizeof(uint16_t));
+  } else {
+    const std::vector<float> f32 = detail::ReadFloatTensorF32(ck, name);
+    for (size_t i = 0; i < elems; ++i) out[i] = crucible::exl3_host::F32ToBf16Bits(f32[i]);
+  }
+  return out;
+}
+
+inline MuseLinearRef UploadCheckpointLinear(st::Checkpoint& ck, DeviceArena& arena, const std::string& prefix,
+                                            int in_dim, int out_dim, bool exl3, bool allow_padded_out = false) {
+  if (exl3) {
+    const Exl3LinearMeta m = detail::ValidateExl3Linear(ck, prefix, in_dim, out_dim, allow_padded_out);
+    if (!IsSupportedGpuExl3K(m.k)) {
+      throw std::runtime_error("muse_glimmer: unsupported GPU EXL3 K=" + std::to_string(m.k) + " on " + prefix);
+    }
+    const size_t n_tiles = CheckedMulBytes(size_t(m.in_dim / 16), size_t(m.out_dim / 16));
+    const size_t t_bytes = CheckedMulBytes(n_tiles, size_t(crucible::TileDwords(m.k)) * sizeof(uint32_t));
+    std::vector<uint8_t> raw(t_bytes);
+    std::vector<uint16_t> suh(size_t(m.in_dim)), svh(size_t(m.out_dim));
+    ck.ReadBytes(prefix + ".trellis", raw.data(), raw.size());
+    ck.ReadBytes(prefix + ".suh", suh.data(), suh.size() * sizeof(uint16_t));
+    ck.ReadBytes(prefix + ".svh", svh.data(), svh.size() * sizeof(uint16_t));
+    return UploadExl3Linear(arena, raw.data(), suh.data(), svh.data(), m.in_dim, m.out_dim, m.k);
+  }
+  MuseLinearRef ref{};
+  ref.in_dim = in_dim;
+  ref.out_dim = out_dim;
+  ref.k = 0;
+  const st::TensorInfo ti = detail::RequireTensor(ck, prefix + ".weight");
+  if (ti.dtype == "F32") {
+    const auto w = detail::ReadFloatTensorF32(ck, prefix + ".weight");
+    ref.dense_w = arena.UploadVector(w);
+  } else {
+    const auto w = ReadFloatTensorAsBf16(ck, prefix + ".weight");
+    ref.bf16_w = arena.UploadVector(w);
+  }
+  return ref;
+}
+
+inline size_t EstimateLinearBytes(st::Checkpoint& ck, const std::string& prefix, int in_dim, int out_dim,
+                                  bool exl3, bool allow_padded_out = false) {
+  if (exl3) {
+    const Exl3LinearMeta m = detail::ValidateExl3Linear(ck, prefix, in_dim, out_dim, allow_padded_out);
+    return Exl3MatrixBytes(m.in_dim, m.out_dim, m.k);
+  }
+  const st::TensorInfo ti = detail::RequireTensor(ck, prefix + ".weight");
+  const size_t elem_b = (ti.dtype == "F32") ? sizeof(float) : sizeof(uint16_t);
+  return Align256(CheckedMul3(size_t(out_dim), size_t(in_dim), elem_b));
+}
+
+inline MuseDeviceWeights UploadMuseCheckpoint(st::Checkpoint& ck, const MuseGlimmerGeometry& g) {
+  if (!g.IsValid() || g.head_dim > 128 || (g.head_dim % 32) != 0) {
+    throw std::invalid_argument("muse_glimmer GPU: unsupported geometry (requires valid geometry with head_dim in {32,64,96,128})");
+  }
+  const PackSummary sum = ValidatePack(ck, g);
+  st::NoMappedReads no_mapped_reads(ck);
+  const bool exl3 = (sum.format == PackFormat::kExl3Mul1);
+  const std::string& kp = sum.key_prefix;
+
+  MuseDeviceWeights dw;
+  dw.geom = g;
+  dw.format = sum.format;
+
+  // Global arena: embed_tokens (BF16) + final_norm (FP32) + lm_head.
+  const size_t embed_bytes = Align256(CheckedMul3(size_t(g.vocab), size_t(g.hidden), sizeof(uint16_t)));
+  const size_t norm_bytes = Align256(size_t(g.hidden) * sizeof(float));
+  const size_t head_bytes = EstimateLinearBytes(ck, "lm_head", g.hidden, g.vocab, exl3, /*allow_padded_out=*/true);
+  dw.global_arena = DeviceArena(CheckedAddBytes(CheckedAddBytes(embed_bytes, norm_bytes), head_bytes));
+  dw.embed_tokens = dw.global_arena.UploadVector(ReadFloatTensorAsBf16(ck, kp + "embed_tokens.weight"));
+  dw.final_norm = dw.global_arena.UploadVector(detail::ReadFloatTensorF32(ck, kp + "norm.weight"));
+  dw.lm_head = UploadCheckpointLinear(ck, dw.global_arena, "lm_head", g.hidden, g.vocab, exl3, true);
+  dw.total_weight_bytes = dw.global_arena.capacity;
+
+  // Consolidate layers into 4 contiguous arenas (13 layers each for 52 layers) for low KFD map count.
+  const int n_groups = std::min(4, g.layers);
+  dw.layer_arenas.resize(size_t(n_groups));
+  dw.layers.resize(size_t(g.layers));
+  const int q_dim = g.QDim(), kv_dim = g.KvDim();
+
+  auto layer_bytes = [&](int l) -> size_t {
+    const std::string lp = kp + "layers." + std::to_string(l) + ".";
+    size_t b = 4 * Align256(size_t(g.hidden) * sizeof(float));
+    b = CheckedAddBytes(b, EstimateLinearBytes(ck, lp + "self_attn.q_proj", g.hidden, q_dim, exl3));
+    b = CheckedAddBytes(b, EstimateLinearBytes(ck, lp + "self_attn.k_proj", g.hidden, kv_dim, exl3));
+    b = CheckedAddBytes(b, EstimateLinearBytes(ck, lp + "self_attn.v_proj", g.hidden, kv_dim, exl3));
+    b = CheckedAddBytes(b, EstimateLinearBytes(ck, lp + "self_attn.gate_proj", g.hidden, q_dim, exl3));
+    b = CheckedAddBytes(b, EstimateLinearBytes(ck, lp + "self_attn.o_proj", q_dim, g.hidden, exl3));
+    b = CheckedAddBytes(b, EstimateLinearBytes(ck, lp + "mlp.gate_proj", g.hidden, g.intermediate, exl3));
+    b = CheckedAddBytes(b, EstimateLinearBytes(ck, lp + "mlp.up_proj", g.hidden, g.intermediate, exl3));
+    b = CheckedAddBytes(b, EstimateLinearBytes(ck, lp + "mlp.down_proj", g.intermediate, g.hidden, exl3));
+    return b;
+  };
+
+  for (int grp = 0; grp < n_groups; ++grp) {
+    const int l0 = (grp * g.layers) / n_groups;
+    const int l1 = ((grp + 1) * g.layers) / n_groups;
+    size_t grp_bytes = 0;
+    for (int l = l0; l < l1; ++l) grp_bytes = CheckedAddBytes(grp_bytes, layer_bytes(l));
+    dw.layer_arenas[size_t(grp)] = DeviceArena(grp_bytes);
+    dw.total_weight_bytes += dw.layer_arenas[size_t(grp)].capacity;
+    DeviceArena& arena = dw.layer_arenas[size_t(grp)];
+    for (int l = l0; l < l1; ++l) {
+      const std::string lp = kp + "layers." + std::to_string(l) + ".";
+      auto& dl = dw.layers[size_t(l)];
+      dl.is_full = g.IsFullAttn(l);
+      dl.use_rope = g.UsesRope(l);
+      dl.input_norm = arena.UploadVector(detail::ReadFloatTensorF32(ck, lp + "input_layernorm.weight"));
+      dl.post_attn_norm = arena.UploadVector(detail::ReadFloatTensorF32(ck, lp + "post_attention_layernorm.weight"));
+      dl.pre_ffn_norm = arena.UploadVector(detail::ReadFloatTensorF32(ck, lp + "pre_feedforward_layernorm.weight"));
+      dl.post_ffn_norm = arena.UploadVector(detail::ReadFloatTensorF32(ck, lp + "post_feedforward_layernorm.weight"));
+      dl.q_proj = UploadCheckpointLinear(ck, arena, lp + "self_attn.q_proj", g.hidden, q_dim, exl3);
+      dl.k_proj = UploadCheckpointLinear(ck, arena, lp + "self_attn.k_proj", g.hidden, kv_dim, exl3);
+      dl.v_proj = UploadCheckpointLinear(ck, arena, lp + "self_attn.v_proj", g.hidden, kv_dim, exl3);
+      dl.gate_proj = UploadCheckpointLinear(ck, arena, lp + "self_attn.gate_proj", g.hidden, q_dim, exl3);
+      dl.o_proj = UploadCheckpointLinear(ck, arena, lp + "self_attn.o_proj", q_dim, g.hidden, exl3);
+      dl.mlp_gate = UploadCheckpointLinear(ck, arena, lp + "mlp.gate_proj", g.hidden, g.intermediate, exl3);
+      dl.mlp_up = UploadCheckpointLinear(ck, arena, lp + "mlp.up_proj", g.hidden, g.intermediate, exl3);
+      dl.mlp_down = UploadCheckpointLinear(ck, arena, lp + "mlp.down_proj", g.intermediate, g.hidden, exl3);
+    }
+  }
+  return dw;
+}
+
+// ---- DFlash 2 Device Weights (supports BOTH EXL3 mul1 and dense BF16/F16/F32 drafters) --------
+
+struct MuseDFlashDeviceLayer {
+  const uint16_t* attn_conv_base = nullptr;  // BF16 [2, conv_taps, D]
+  const uint16_t* attn_conv_proj = nullptr;  // BF16 [NC, D]
+  const uint16_t* input_norm = nullptr;      // BF16 [D]
+  const uint16_t* mlp_conv_base = nullptr;   // BF16 [2, conv_taps, D]
+  const uint16_t* mlp_conv_proj = nullptr;   // BF16 [NC, D]
+  const uint16_t* post_attn_norm = nullptr;  // BF16 [D]
+  const uint16_t* q_norm = nullptr;          // BF16 [HD]
+  const uint16_t* k_norm = nullptr;          // BF16 [HD]
+  MuseLinearRef q_proj, k_proj, v_proj, o_proj;
+  MuseLinearRef gate_proj, up_proj, down_proj;
+};
+
+struct MuseDFlashDeviceWeights {
+  MuseGlimmerDFlashGeometry geom;
+  PackFormat format = PackFormat::kDenseBf16;
+  DeviceArena arena;
+  const uint16_t* sel_hidden_proj = nullptr;  // BF16 [R, D]
+  const uint16_t* sel_pred = nullptr;         // BF16 [V, R]
+  const uint16_t* sel_succ = nullptr;         // BF16 [V, R]
+  MuseLinearRef fc;                           // [D, FeatureWidth] EXL3 or BF16
+  const uint16_t* hidden_norm = nullptr;      // BF16 [D]
+  const uint16_t* norm = nullptr;             // BF16 [D]
+  std::vector<MuseDFlashDeviceLayer> layers;
+};
+
+inline std::unique_ptr<MuseDFlashDeviceWeights> LoadDFlashDeviceWeights(const std::string& dir,
+                                                                        const MuseGlimmerGeometry& target) {
+  const MuseGlimmerDFlashGeometry g = ParseDFlashConfigJson(dir + "/config.json", target);
+  if (g.head_dim > 128 || (g.head_dim % 32) != 0 || g.selector_rank > 256 || (g.FeatureWidth() % 4) != 0) {
+    throw std::invalid_argument(
+        "muse_glimmer dflash GPU: unsupported geometry (requires head_dim in {32,64,96,128}, selector_rank<=256, FeatureWidth%4==0)");
+  }
+  const std::string path = dir + "/model.safetensors";
+  const DFlashPackSummary sum = ValidateDFlashPack(path, g);
+  const DFlashSafetensorsHeader h = ReadDFlashSafetensorsHeader(path);
+  std::ifstream f(path, std::ios::binary);
+  if (!f) throw std::runtime_error("muse_glimmer dflash: cannot open " + path);
+
+  auto est_lin = [&](const std::string& prefix, int in_d, int out_d) -> size_t {
+    if (h.tensors.find(prefix + ".trellis") != h.tensors.end()) {
+      const Exl3LinearMeta m = dflash_detail::ValidateExl3(h, f, prefix, in_d, out_d);
+      if (!IsSupportedGpuExl3K(m.k)) {
+        throw std::runtime_error("muse_glimmer dflash: unsupported GPU EXL3 K=" + std::to_string(m.k));
+      }
+      return Exl3MatrixBytes(m.in_dim, m.out_dim, m.k);
+    }
+    return Align256(CheckedMul3(size_t(out_d), size_t(in_d), sizeof(uint16_t)));
+  };
+
+  size_t total = 0;
+  total = CheckedAddBytes(total, Align256(CheckedMul3(size_t(g.selector_rank), size_t(g.hidden), sizeof(uint16_t))));
+  total = CheckedAddBytes(total, 2 * Align256(CheckedMul3(size_t(g.vocab), size_t(g.selector_rank), sizeof(uint16_t))));
+  total = CheckedAddBytes(total, 2 * Align256(size_t(g.hidden) * sizeof(uint16_t)));
+  total = CheckedAddBytes(total, est_lin("fc", g.FeatureWidth(), g.hidden));
+  for (int l = 0; l < g.layers; ++l) {
+    const std::string p = "layers." + std::to_string(l) + ".";
+    total = CheckedAddBytes(total, 2 * Align256(CheckedMul3(2, size_t(g.conv_taps) * size_t(g.hidden), sizeof(uint16_t))));
+    total = CheckedAddBytes(total, 2 * Align256(CheckedMul3(size_t(g.ConvProjOut()), size_t(g.hidden), sizeof(uint16_t))));
+    total = CheckedAddBytes(total, 2 * Align256(size_t(g.hidden) * sizeof(uint16_t)));
+    total = CheckedAddBytes(total, 2 * Align256(size_t(g.head_dim) * sizeof(uint16_t)));
+    total = CheckedAddBytes(total, est_lin(p + "self_attn.q_proj", g.hidden, g.QDim()));
+    total = CheckedAddBytes(total, est_lin(p + "self_attn.k_proj", g.hidden, g.KvDim()));
+    total = CheckedAddBytes(total, est_lin(p + "self_attn.v_proj", g.hidden, g.KvDim()));
+    total = CheckedAddBytes(total, est_lin(p + "self_attn.o_proj", g.QDim(), g.hidden));
+    total = CheckedAddBytes(total, est_lin(p + "mlp.gate_proj", g.hidden, g.intermediate));
+    total = CheckedAddBytes(total, est_lin(p + "mlp.up_proj", g.hidden, g.intermediate));
+    total = CheckedAddBytes(total, est_lin(p + "mlp.down_proj", g.intermediate, g.hidden));
+  }
+
+  auto w = std::make_unique<MuseDFlashDeviceWeights>();
+  w->geom = g;
+  w->format = sum.format;
+  w->arena = DeviceArena(total);
+
+  auto up_bf16 = [&](const std::string& name) -> const uint16_t* {
+    return w->arena.UploadVector(dflash_detail::ReadFloatAsBf16(h, f, name));
+  };
+  auto up_lin = [&](const std::string& prefix, int in_d, int out_d) -> MuseLinearRef {
+    if (h.tensors.find(prefix + ".trellis") != h.tensors.end()) {
+      const Exl3LinearMeta m = dflash_detail::ValidateExl3(h, f, prefix, in_d, out_d);
+      const size_t n_tiles = CheckedMulBytes(size_t(m.in_dim / 16), size_t(m.out_dim / 16));
+      const size_t t_bytes = CheckedMulBytes(n_tiles, size_t(crucible::TileDwords(m.k)) * sizeof(uint32_t));
+      std::vector<uint8_t> raw(t_bytes);
+      std::vector<uint16_t> suh(size_t(m.in_dim)), svh(size_t(m.out_dim));
+      const st::TensorInfo tr = dflash_detail::Require(h, prefix + ".trellis");
+      f.seekg(std::streamoff(tr.begin));
+      f.read(reinterpret_cast<char*>(raw.data()), std::streamsize(raw.size()));
+      f.seekg(std::streamoff(dflash_detail::Require(h, prefix + ".suh").begin));
+      f.read(reinterpret_cast<char*>(suh.data()), std::streamsize(suh.size() * sizeof(uint16_t)));
+      f.seekg(std::streamoff(dflash_detail::Require(h, prefix + ".svh").begin));
+      f.read(reinterpret_cast<char*>(svh.data()), std::streamsize(svh.size() * sizeof(uint16_t)));
+      if (!f) throw std::runtime_error("muse_glimmer dflash: short read on EXL3 " + prefix);
+      return UploadExl3Linear(w->arena, raw.data(), suh.data(), svh.data(), m.in_dim, m.out_dim, m.k);
+    }
+    MuseLinearRef ref{};
+    ref.in_dim = in_d;
+    ref.out_dim = out_d;
+    ref.k = 0;
+    ref.bf16_w = up_bf16(prefix + ".weight");
+    return ref;
+  };
+
+  w->sel_hidden_proj = up_bf16("candidate_selector.hidden_projection.weight");
+  w->sel_pred = up_bf16("candidate_selector.predecessor_codebook");
+  w->sel_succ = up_bf16("candidate_selector.successor_codebook");
+  w->hidden_norm = up_bf16("hidden_norm.weight");
+  w->norm = up_bf16("norm.weight");
+  w->fc = up_lin("fc", g.FeatureWidth(), g.hidden);
+  w->layers.resize(size_t(g.layers));
+  for (int l = 0; l < g.layers; ++l) {
+    const std::string p = "layers." + std::to_string(l) + ".";
+    auto& L = w->layers[size_t(l)];
+    L.attn_conv_base = up_bf16(p + "attention_conv.base_kernel");
+    L.attn_conv_proj = up_bf16(p + "attention_conv.kernel_projection.weight");
+    L.input_norm = up_bf16(p + "input_layernorm.weight");
+    L.mlp_conv_base = up_bf16(p + "mlp_conv.base_kernel");
+    L.mlp_conv_proj = up_bf16(p + "mlp_conv.kernel_projection.weight");
+    L.post_attn_norm = up_bf16(p + "post_attention_layernorm.weight");
+    L.q_norm = up_bf16(p + "self_attn.q_norm.weight");
+    L.k_norm = up_bf16(p + "self_attn.k_norm.weight");
+    L.q_proj = up_lin(p + "self_attn.q_proj", g.hidden, g.QDim());
+    L.k_proj = up_lin(p + "self_attn.k_proj", g.hidden, g.KvDim());
+    L.v_proj = up_lin(p + "self_attn.v_proj", g.hidden, g.KvDim());
+    L.o_proj = up_lin(p + "self_attn.o_proj", g.QDim(), g.hidden);
+    L.gate_proj = up_lin(p + "mlp.gate_proj", g.hidden, g.intermediate);
+    L.up_proj = up_lin(p + "mlp.up_proj", g.hidden, g.intermediate);
+    L.down_proj = up_lin(p + "mlp.down_proj", g.intermediate, g.hidden);
+  }
+  return w;
+}
+
+}  // namespace crucible::muse_glimmer

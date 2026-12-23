@@ -10,7 +10,7 @@ A native C++/HIP and Rust inference engine for AMD Strix Halo (`gfx1151`), servi
 | **[GLM 5.3 Flash](docs/models/glm5.md)**<br>MTP-3 · `v0.53.0` | EXL3 **`91 GB` (`2.32 bpw`)** (vision)<br>128 GB · 1M ctx | **689** | **30.4 / 28.4** | **62.4**<br>`--lookup 7` | **47.9 / 46.7**<br>4 streams |
 | **[DeepSeek V4.1 Flash](docs/models/deepseek.md)**<br>DSpark 5 · `v0.53.0` | EXL3 `1.68`, **`1.60`**, `1.55 bpw` (vision)<br>128 GB + 189 GiB NVMe · 1M ctx | **1,102** | **33.7 / 27.0** | **53.7**<br>`--lookup 7` | **83.4 / 73.5**<br>8 streams |
 
-*\* Copy on `v0.53.0`. See [Inkling-2-Mini](docs/models/inkling2.md) and [Benchmarks](docs/BENCHMARKS.md) for full sweeps.*
+*\* Copy on `v0.53.0`. See [Inkling-2-Mini](docs/models/inkling2.md), [Muse-Glimmer-1.5-30B](docs/models/muse-glimmer.md), and [Benchmarks](docs/BENCHMARKS.md) for full sweeps.*
 
 ## Install and serve
 
@@ -32,7 +32,7 @@ curl -fsSL https://raw.githubusercontent.com/jaedync/crucible-strix-halo/main/in
 
 <!-- results:start clone -->
 ```sh
-git clone --branch v0.54.0 https://github.com/jaedync/crucible-strix-halo.git
+git clone --branch v0.55.0 https://github.com/jaedync/crucible-strix-halo.git
 cd crucible-strix-halo
 ./crucible setup
 ```

@@ -29,8 +29,8 @@
 #   it makes a replaced release file visible as a commit on main (who replaces SHA256SUMS must change this line too);
 #   it does not protect against a person who can push to main.
 # An empty pin gives a WARN line; a pin that is present and does not match stops the install (exit 4).
-PIN_TAG="v0.54.0"
-PIN_SUMS_SHA256="2147ed5e0f786086f49bd6b6f819a6bb1ad818e8d38e28ea8e9d28ce29b42245"
+PIN_TAG="v0.55.0"
+PIN_SUMS_SHA256=""
 REPO_URL_DEFAULT="https://github.com/jaedync/crucible-strix-halo.git"
 RELEASE_BASE_DEFAULT="https://github.com/jaedync/crucible-strix-halo/releases/download"
 GPU_ARCH_NAME="gfx1151"
@@ -69,6 +69,7 @@ SETUP_OPTIONS="
 --private-runtime choice:yes,no
 --ngram16 choice:yes,no
 --abliterated choice:yes,no
+--nemo-trunk choice:stock,full-k54
 --download-anyway flag
 --jobs int
 --start-timeout int
@@ -87,6 +88,7 @@ flash-next-4.18 128 125 4.18
 nemochonk 96 64 -
 inkling2 64 16 -
 inkling2-5.10 64 20 -
+muse-glimmer 64 18 -
 glm5 128 109 -
 glm5-91g 128 98 -
 deepseek 128 328 -
@@ -1005,16 +1007,26 @@ import zlib
 
 ARCH = "gfx1151"
 ROCM_SERIES = "10.2"
-FAMILIES = ("deepseekv41", "flashnext", "glm5next", "inkling2", "nemochonk", "qwen4")
+FAMILIES = ("deepseekv41", "flashnext", "glm5next", "inkling2", "muse_glimmer", "nemochonk", "qwen4")
 FILES = ("crucible", *(f"libcrucible_{family}.so" for family in FAMILIES))
 MAX_UNPACKED = 4 << 30
 MAX_MANIFEST = 1 << 20
+FIVE_PLUGIN_TAGS = (
+    "v0.44.27", "v0.44.28", "v0.44.29", "v0.44.30", "v0.44.31", "v0.44.32", "v0.44.33", "v0.45.0", "v0.45.1",
+)
+SIX_PLUGIN_TAGS = (
+    "v0.46.0", "v0.46.1", "v0.46.2", "v0.46.3", "v0.46.4", "v0.46.5", "v0.46.6", "v0.46.7", "v0.46.8",
+    "v0.47.0", "v0.48.0", "v0.48.1", "v0.49.0", "v0.50.0", "v0.51.0", "v0.51.1", "v0.51.2", "v0.51.3",
+    "v0.51.4", "v0.51.5", "v0.51.6", "v0.52.0", "v0.53.0", "v0.54.0", "v0.55.0",
+)
 
 
 def published_families(tag):
-    # Only these published tags shipped five plugins. Never infer the list from the download.
-    if tag in ("v0.44.27", "v0.44.28", "v0.44.29", "v0.44.30", "v0.44.31", "v0.44.32", "v0.44.33", "v0.45.0", "v0.45.1"):
+    # Only these published tags shipped five or six plugins. Never infer the list from the download.
+    if tag in FIVE_PLUGIN_TAGS:
         return ("deepseekv41", "flashnext", "glm5next", "inkling2", "qwen4")
+    if tag in SIX_PLUGIN_TAGS:
+        return ("deepseekv41", "flashnext", "glm5next", "inkling2", "nemochonk", "qwen4")
     return FAMILIES
 
 
