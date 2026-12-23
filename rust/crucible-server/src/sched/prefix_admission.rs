@@ -83,7 +83,9 @@ impl Batch {
         if arch == "nemochonk" {
             // Only the explicit system/tools boundary is available while the producer is busy.
             // A short settings header costs less than a pass. Do not serialize unrelated prompts on it.
-            let cut = prefix.filter(|&n| n >= 256 && n as usize <= ids.len()).unwrap_or(0);
+            let shared = int_of(job.payload.fields.get("shared_prefix_tokens")).filter(|n| *n > 0);
+            let floor = 256.max(self.prefix_min_cut as i64);
+            let cut = shared.filter(|&n| n >= floor && n as usize <= ids.len()).unwrap_or(0);
             return (cut as usize, None);
         }
         let paged_qwen4 = grid >= 64 && matches!(arch.as_str(), "qwen4_moe" | "qwen4_exp" | "qwen4_dense");

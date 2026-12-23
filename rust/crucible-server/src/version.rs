@@ -70,6 +70,18 @@ pub fn read_version(root: &std::path::Path) -> String {
     }
 }
 
+fn valid_commit(raw: &str) -> Option<String> {
+    let commit = raw.trim();
+    let ok =
+        (7..=40).contains(&commit.len()) && commit.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    ok.then(|| commit.to_string())
+}
+
+/// Optional compile-time git SHA (`CRUCIBLE_GIT_SHA`), validated to 7..=40 lowercase hex chars.
+pub fn embedded_commit() -> Option<String> {
+    option_env!("CRUCIBLE_GIT_SHA").and_then(valid_commit)
+}
+
 pub fn git_commit(root: &std::path::Path) -> Option<String> {
     if !root.join(".git").exists() {
         return None;
@@ -83,10 +95,8 @@ pub fn git_commit(root: &std::path::Path) -> Option<String> {
     if !out.status.success() {
         return None;
     }
-    let commit = String::from_utf8(out.stdout).ok()?.trim().to_string();
-    let ok =
-        (7..=40).contains(&commit.len()) && commit.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
-    ok.then_some(commit)
+    let stdout = String::from_utf8(out.stdout).ok()?;
+    valid_commit(&stdout)
 }
 
 pub fn server_version() -> String {
@@ -96,5 +106,22 @@ pub fn server_version() -> String {
 
 pub fn server_commit() -> Value {
     static C: OnceLock<Option<String>> = OnceLock::new();
-    C.get_or_init(|| git_commit(&root())).clone().map(Value::Str).unwrap_or(Value::Null)
+    C.get_or_init(|| git_commit(&root()).or_else(embedded_commit)).clone().map(Value::Str).unwrap_or(Value::Null)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn valid_commit_accepts_7_to_40_lowercase_hex_only() {
+        assert_eq!(valid_commit("5f1909b").as_deref(), Some("5f1909b"));
+        assert_eq!(valid_commit("  5f1909b12 \n").as_deref(), Some("5f1909b12"));
+        assert_eq!(valid_commit(&"a".repeat(40)).as_deref(), Some("a".repeat(40).as_str()));
+        assert_eq!(valid_commit("123456"), None);
+        assert_eq!(valid_commit(&"a".repeat(41)), None);
+        assert_eq!(valid_commit("5F1909B"), None);
+        assert_eq!(valid_commit("5f1909g"), None);
+        assert_eq!(valid_commit(""), None);
+    }
 }

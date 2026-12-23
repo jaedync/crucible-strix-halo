@@ -194,8 +194,9 @@ pub(crate) fn opens_thinking(request: &Request, glm5next: bool) -> bool {
 }
 
 /// A grammar decides the end of its output, so stop strings do not apply to it.
+/// The NemoChonk tool-token exclusion mask still permits free text, so user stop strings stay active.
 fn stop_strings(request: &Request) -> Vec<String> {
-    if request.constraint.is_some() {
+    if request.constraint.as_ref().is_some_and(|c| !crate::structured::nemochonk::is_tool_token_mask(c)) {
         vec![]
     } else {
         request.stop.clone()
@@ -1265,5 +1266,16 @@ mod tests {
         let (r2, c2) = split.flush();
         assert_eq!(format!("{r1}{r2}"), "brief thought");
         assert_eq!(format!("{c1}{c2}"), "Final answer.");
+    }
+
+    #[test]
+    fn stop_strings_preserved_for_nemochonk_tool_token_mask() {
+        let mut req = Request::new("chat", "nemochonk", 16, 0);
+        req.stop = vec!["END".into()];
+        req.constraint = Some(crate::structured::nemochonk::forbid_tool_tokens().unwrap());
+        assert_eq!(stop_strings(&req), vec!["END"]);
+
+        req.constraint = Some(Value::Dict(dict! {"kind" => "json_object", "spec" => "{}"}));
+        assert!(stop_strings(&req).is_empty());
     }
 }

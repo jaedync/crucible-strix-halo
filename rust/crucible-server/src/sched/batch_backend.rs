@@ -487,6 +487,8 @@ pub struct BatchedEngineBackend {
     pub memory_fit: Option<MemoryFit>,
     pub streams: i64,
     pub prefill_rows: Option<i64>,
+    pub state_disk: bool,
+    pub load_seconds: Option<f64>,
     pub engine_arguments: Vec<String>,
     pub worker_done: Arc<Event>,
 }
@@ -512,6 +514,7 @@ impl BatchedEngineBackend {
         options: BatchOptions,
         custom_link: Option<Box<dyn FnOnce(&[String], &Environ, Arc<Shared>) -> SchedResult<Arc<dyn EngineLink>>>>,
     ) -> SchedResult<Arc<BatchedEngineBackend>> {
+        let load_start = std::time::Instant::now();
         let mut plan = plan(&options)?;
         let environ = options.environ.clone().unwrap_or_else(os_environ);
         let checkpoint = Path::new(&options.checkpoint);
@@ -653,6 +656,7 @@ impl BatchedEngineBackend {
         }
         let state = Arc::new(Mutex::new(batch));
         let worker_done = Arc::new(Event::new());
+        let load_seconds = Some(load_start.elapsed().as_secs_f64());
         let backend = Arc::new(BatchedEngineBackend {
             shared: shared.clone(),
             link,
@@ -662,6 +666,8 @@ impl BatchedEngineBackend {
             memory_fit: check.memory_fit.clone(),
             streams: check.streams,
             prefill_rows: check.prefill_rows,
+            state_disk: check.state_disk,
+            load_seconds,
             engine_arguments: arguments,
             worker_done: worker_done.clone(),
         });
@@ -1010,6 +1016,24 @@ impl Backend for BatchedEngineBackend {
     }
     fn prom_counters(&self) -> crate::metrics_prom::CounterSnapshot {
         self.shared.prom.snapshot()
+    }
+    fn engine_identity(&self) -> Option<crate::traits::EngineIdentity> {
+        let cfg = self.shared.config();
+        Some(crate::traits::EngineIdentity {
+            arch: cfg.model.arch.clone(),
+            vocab: cfg.model.vocab,
+            layers: cfg.model.layers,
+            hidden: cfg.model.hidden,
+            context: cfg.context,
+            streams: self.streams,
+            prefill_rows: self.prefill_rows,
+            engine_id: cfg.engine_id.clone(),
+            kv_pool_op: cfg.kv_pool_op,
+            append_op: cfg.append_op,
+            constraint_ready: cfg.constraint_ready,
+            state_disk: self.state_disk,
+            load_seconds: self.load_seconds,
+        })
     }
     fn kv_pool_snapshot(&self) -> Option<Dict> {
         if !self.shared.config().kv_pool_op || self.shared.closed.is_set() {

@@ -166,3 +166,91 @@ fn prefix_cache_logging_reports_pd_wire_refresh_override() {
         r#"crucible_prefix_cache {"request_id": 1, "prompt_tokens": 4, "cached_tokens": 4, "hit_pct": 100.0, "prefill_tokens": 0, "restore_ms": 2.0, "cache_control": "refresh"}"#
     );
 }
+
+#[test]
+fn pd_retry_preserves_prepared_payload_across_failed_opens_and_checks_backoff_and_banks() {
+    use crate::sched::testkit::{job, scripted, v};
+
+    let mut s = scripted();
+    s.clock.set(1.0);
+    s.batch.free_contexts = vec![128];
+    s.batch.loop_pass_banks = 2;
+
+    // An earlier waiting job that needs a larger slot sits at waiting.front(), so arrival-order requeue
+    // places the PD retry behind it rather than at waiting.front().
+    let big_earlier = job(r#"{"ids":[1,2,3],"max_tokens":512}"#);
+    s.batch.stamp(&big_earlier);
+    s.batch.shared.add_pending(big_earlier.ids_len());
+    s.batch.waiting.push_back(big_earlier);
+
+    let j = job(r#"{"ids":[1,2,3,4],"cache_control":"auto","max_tokens":2,"loop_passes":2}"#);
+    s.batch.stamp(&j);
+    s.batch.shared.add_pending(j.ids_len());
+    s.batch.waiting.push_back(j.clone());
+
+    let ticket = "b".repeat(64);
+    let fields = crate::dict! {
+        "pd_ticket" => ticket.as_str(),
+        "cache_control" => "refresh",
+        "max_tokens" => 2i64,
+        "loop_passes" => 2i64,
+    };
+    let prepared = Payload::prepare(fields, &[1, 2, 3, 4]).0;
+    s.batch.pd_retries.insert(j.key(), PdRetry::Staging(Some(Box::new(prepared))));
+
+    // 1. Insufficient loop banks must skip WITHOUT popping pd_retries.
+    let holder = job(r#"{"ids":[9],"max_tokens":2,"loop_passes":3}"#);
+    s.batch.active.insert(99, LiveRequest::new(holder));
+    assert!(!s.batch.admit().unwrap());
+    assert!(s.batch.pd_retries.contains_key(&j.key()), "pd_retries must stay intact when loop banks are busy");
+    s.batch.active.shift_remove(&99);
+
+    // 2. First open fails with kv_pool_busy: prepared payload must be re-inserted into pd_retries.
+    let opens = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+    let opens_cb = opens.clone();
+    let attempt = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let attempt_cb = attempt.clone();
+    s.link.respond(move |cmd| {
+        opens_cb.lock().unwrap().push(cmd.clone());
+        let n = attempt_cb.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let rid = int_of(cmd.get("request_id")).unwrap();
+        match n {
+            0 => vec![
+                v(&format!(r#"{{"event":"error","request_id":{rid},"error":"kv_pool_busy: no pages","recoverable":true}}"#)),
+                v(r#"{"event":"batch_end","op":"open"}"#),
+            ],
+            1 => vec![
+                v(&format!(r#"{{"event":"error","request_id":{rid},"error":"constraint_pending: compiling","recoverable":true}}"#)),
+                v(r#"{"event":"batch_end","op":"open"}"#),
+            ],
+            _ => vec![
+                v(&format!(r#"{{"event":"opened","request_id":{rid},"slot_generation":1,"slot_context":128,"cached_tokens":4}}"#)),
+                v(r#"{"event":"batch_end","op":"open"}"#),
+            ],
+        }
+    });
+
+    assert!(!s.batch.admit().unwrap(), "kv_pool_busy open yields false");
+    assert!(s.batch.pd_retries.contains_key(&j.key()), "kv_pool_busy must preserve PdRetry::Staging payload");
+
+    // 3. Second open fails with compile_pending: prepared payload must be re-inserted and compile_waits backoff respected.
+    s.batch.kv_pool_blocked = false;
+    assert!(s.batch.admit().unwrap(), "compile_pending open returns Ok(true) after requeue");
+    assert!(s.batch.pd_retries.contains_key(&j.key()), "compile_pending must preserve PdRetry::Staging payload");
+    assert!(s.batch.compile_waits.contains_key(&j.key()));
+
+    // Before backoff expires, admit must not pop pd_retries or send another open.
+    assert!(!s.batch.admit().unwrap());
+    assert_eq!(opens.lock().unwrap().len(), 2);
+    assert!(s.batch.pd_retries.contains_key(&j.key()));
+
+    // 4. Advance past compile backoff: final open succeeds and STILL sends the preserved pd_ticket.
+    s.clock.set(1.0 + crate::sched::constraint::COMPILE_POLL_SECONDS + 0.1);
+    assert!(s.batch.admit().unwrap());
+    let sent = opens.lock().unwrap();
+    assert_eq!(sent.len(), 3);
+    for (i, cmd) in sent.iter().enumerate() {
+        let req = cmd.get("request").expect("open has request");
+        assert_eq!(req.get("pd_ticket").and_then(Value::as_str), Some(ticket.as_str()), "open attempt {i}");
+    }
+}
