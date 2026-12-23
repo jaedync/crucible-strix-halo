@@ -223,6 +223,13 @@ Flash-Next and Qwen4 then keep the later pages of the slot private, because the 
 With `CRUCIBLE_EXACT=1`, Flash-Next and Qwen4 do not report `append`, so the server starts a new job there and keeps the
 bits of a cold prefill. Mistral 5 Nano reports it in both modes, because its exact decode rows have the bits of its prefill.
 
+A fork (`batch-v1`, see [the server guide](SERVER.md#forks)) copies a slot at the end of its prompt, before its first decode step.
+The copy shares the full KV pages by reference (`KvPagePool::ForkSequence`) and gets its own partial page (`MakeTailPrivate`), so neither slot
+writes a page that the other one reads. The engine copies the recurrent state and the last prompt logits between the slots on the device.
+All rows come from the prefill of the source, so a copy gives the bits of a cold request with the same seed. The scheduler
+(`rust/crucible-server/src/sched/fork.rs`) keeps the other choices beside the queue until the first one has its first token. They hold no slot
+and no pages there, so requests with several choices cannot block each other.
+
 ## Speculative decoding
 
 The draft source is the MTP head of the checkpoint. An n-gram lookup can add drafts.

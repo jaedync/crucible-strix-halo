@@ -369,7 +369,7 @@ The server protects itself against a bad client:
 - `reasoning_effort`: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max`.
   The server maps `minimal` to `low`, and `high` and `max` to `xhigh`.
   Without an explicit `enable_thinking`, a level turns thinking on and `none` turns it off.
-- `n`: only `1`.
+- `n`: the number of choices, `1` through the smaller of `--streams` and `16`. See [Several choices](#several-choices-n).
 - `return_token_ids`: an optional diagnostic extension.
 
 The diagnostic extension adds `token_ids` to a non-streamed choice.
@@ -551,6 +551,28 @@ Only text chats with `cache_control: "auto"` use or populate this cache. A resta
 
 With `--state-dir`, states also go to the disk and stay over a restart
 ([conversation cache](CONVERSATION_CACHE.md): what is written, when, and the SSD wear guard).
+
+### Several choices (`n`)
+
+`/v1/chat/completions` and `/v1/completions` accept `n`, with and without `stream`. `/v1/messages` and `/v1/responses` have one choice.
+The server runs the prompt one time. It then decodes the choices in parallel, and each choice uses one stream.
+
+- The limit is the smaller of `--streams` and `16`. Another value gets HTTP 400. The message names the active `--streams` value.
+- Choice `i` uses the seed `seed + i` (modulo 2^64). Without a `seed`, each choice gets its own random seed.
+  Each choice reports its `seed` and its `timings`: in the choice object, or in the choice of its last chunk in a stream.
+- With `temperature: 0`, the choices are equal. The server accepts the request.
+- Each choice has its own text, reasoning, tool calls, `finish_reason` and `logprobs`. The thinking budget, the answer reserve and
+  `--tool-call-retry` apply to each choice.
+- A stream sends the chunks as they come, and `index` gives the choice. A slow choice does not hold the others.
+- `usage.prompt_tokens` counts the prompt one time. `usage.completion_tokens` is the sum of the choices.
+  With `include_usage`, a stream sends one usage chunk at its end. `crucible_metrics` is a list with one item for each choice.
+- An error in one choice ends the request with that error. A client that disconnects cancels all choices.
+- The request waits in the queue as one request and reserves its prompt one time.
+  When fewer streams are free than `n`, the other choices start as streams become free.
+
+Mistral 5 Nano, Qwen4 and Flash-Next copy the slot of the first choice when its prompt ends ([Forks](#forks)). The other engines open
+each choice as a request with the same prompt, which reads the shared prefix from the cache where the engine has one.
+A choice also opens this way when the first choice ended or decoded before a stream was free.
 
 ### Server defaults
 
@@ -1000,6 +1022,22 @@ In exact mode, an engine without `"append": true` also refuses an `open` with `p
 
 A full KV pool can preempt a held request (event `paused`). The server then keeps the request out of the engine until its answer phase arrives.
 That answer opens a new request. Without an answer, the first request resumes after the output timeout. Other requests do not wait for it.
+
+### Forks
+
+In batch mode, an engine whose `ready` event has `"fork": true` can open a request as a copy of a request that just ended its prompt.
+The server uses this for the choices of a request with `n` above 1.
+
+1. The `open` of the first choice has `"fork_children":K` (1 to 15). The engine then keeps the last prompt logits of that request.
+2. After the first token of that request and before its next step, the server sends
+   `{"op":"open","request_id":C,"fork_from":P,"request":{...}}`. The `request` has the same `ids` and routing fields, with its own seed and grammar.
+3. The engine shares the full KV pages of `P`, copies its partial page and its recurrent state, and answers with `opened`.
+   `cached_tokens` is then the prompt length.
+4. The next `prefill` runs no row. It draws the first token of the copy from the kept logits with the seed and the grammar of the copy.
+
+`fork_from` is a request, not a condition. When the engine cannot copy the slot, it opens an ordinary request, and `cached_tokens` gives
+the rows that the cache had. Causes are a source that is gone or already decoded, other `ids`, another tenant (ablation, expert route, adapter),
+an image prompt, or too few free pages. The source and its copies are independent: each can end, stop or pause without an effect on the others.
 
 Both modes use exact target verification.
 Positive temperature applies top-k, top-p, and min-p in that order, then normalizes the probabilities.
