@@ -73,6 +73,21 @@ pub fn check_snapshot(root: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// The files that the engine reads from a full-k54 trunk directory. The engine checks their content.
+pub const TRUNK_FILES: [&str; 2] = ["trunk.safetensors", "trunk.safetensors.index.json"];
+
+/// The reason that `dir` cannot be a `--trunk` directory, or None.
+pub fn trunk_fault(dir: &Path) -> Option<String> {
+    if !dir.is_dir() {
+        return Some(format!("--trunk must be an existing directory: {}", dir.display()));
+    }
+    let missing = TRUNK_FILES.iter().find(|name| {
+        let file = std::fs::metadata(dir.join(name));
+        !file.is_ok_and(|m| m.is_file() && m.len() > 0)
+    })?;
+    Some(format!("--trunk {} has no {missing}", dir.display()))
+}
+
 pub fn parse_exact_env(value: Option<&std::ffi::OsStr>) -> Result<bool, String> {
     match value.map(std::ffi::OsStr::to_str) {
         None | Some(Some("0")) => Ok(false),

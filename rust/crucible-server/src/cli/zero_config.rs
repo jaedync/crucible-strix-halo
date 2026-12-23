@@ -829,9 +829,22 @@ fn apply_ple_margin(
     }
 }
 
-/// Resolve `--dsv41-expert-store` the way `run.rs` resolves `m.expanduser` + `m.fs`: expand a
+/// Check `--trunk` before a checkpoint download starts. `run.rs` makes the full check on the local checkpoint.
+fn precheck_trunk(args: &[String], entry: Option<&catalog::CatalogEntry>) -> Result<(), String> {
+    let Ok(parsed) = options::parser("crucible", "", 80).parse_args(args) else {
+        return Ok(()); // Native serve prints its own usage.
+    };
+    let Some(raw) = options::Args(parsed).str("trunk") else { return Ok(()) };
+    if let Some(entry) = entry.filter(|e| e.family != "nemochonk") {
+        return Err(format!("--trunk is only supported for NemoChonk checkpoints, not {}", entry.alias));
+    }
+    let dir = resolve_cli_path(&raw)?;
+    super::nemochonk::trunk_fault(Path::new(&dir)).map_or(Ok(()), Err)
+}
+
+/// Resolve a path option such as `--dsv41-expert-store` the way `run.rs` resolves `m.expanduser` + `m.fs`: expand a
 /// leading `~`, then anchor a relative path at the current directory, matching `--dflash` / `--lora`.
-fn resolve_dsv41_expert_store_path(raw: &str) -> Result<String, String> {
+fn resolve_cli_path(raw: &str) -> Result<String, String> {
     if raw.is_empty() {
         return Ok(String::new());
     }
@@ -889,6 +902,7 @@ fn prepare_for_backend(
 
     // 1. Curated catalog alias or Hugging Face repo resolution (<alias> or <org>/<repo>[@<rev>])
     if let Some((spec, catalog_entry)) = catalog::resolve_model_spec(&out[idx]) {
+        precheck_trunk(&out[1..], catalog_entry)?;
         if let Some(entry) = catalog_entry {
             notes.push(format!("crucible: resolved model alias '{}' -> {}", entry.alias, entry.repo_display()));
         }
@@ -963,7 +977,7 @@ fn prepare_for_backend(
     let (kv_idle_seconds, kv_min_segments) = parsed.kv_pool_controls()?;
     let dsv41_expert_stream = if is_deepseekv41 {
         let expert_store = match parsed.str("dsv41_expert_store") {
-            Some(raw) => Some(resolve_dsv41_expert_store_path(&raw)?),
+            Some(raw) => Some(resolve_cli_path(&raw)?),
             None => None,
         };
         // Auto-fit only needs the validated layout. Native admission hashes the current
@@ -3240,14 +3254,14 @@ mod tests {
 
     #[test]
     fn dsv41_expert_store_path_resolves_relative_and_absolute() {
-        assert_eq!(resolve_dsv41_expert_store_path("").unwrap(), "");
+        assert_eq!(resolve_cli_path("").unwrap(), "");
         assert_eq!(
-            resolve_dsv41_expert_store_path("/tmp/./sidecar//").unwrap(),
+            resolve_cli_path("/tmp/./sidecar//").unwrap(),
             options::normalize_path("/tmp/sidecar")
         );
         let cwd = std::env::current_dir().unwrap();
         assert_eq!(
-            resolve_dsv41_expert_store_path("relative/sidecar").unwrap(),
+            resolve_cli_path("relative/sidecar").unwrap(),
             cwd.join("relative/sidecar").to_string_lossy()
         );
         let stream = uma_fit::resolve_dsv41_expert_stream(

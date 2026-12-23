@@ -260,6 +260,16 @@ impl Service {
         self.backend.loop_request()
     }
 
+    /// The modes that `/v1/models` lists for this start.
+    pub(crate) fn advertised_modes(&self) -> impl Iterator<Item = crate::modifiers::Modifiers> {
+        crate::modifiers::Modifiers::advertised(self.canon_available(), self.loop_available(), self.ablate_available())
+    }
+
+    /// The model IDs that `/v1/models` lists, for the ready line.
+    pub fn advertised_models(&self) -> Vec<String> {
+        self.advertised_modes().map(|mode| mode.id(&self.opt.model)).collect()
+    }
+
     pub fn loop_max_passes(&self) -> i64 {
         self.backend.loop_max_passes()
     }

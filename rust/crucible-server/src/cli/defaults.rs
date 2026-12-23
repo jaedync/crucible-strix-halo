@@ -93,6 +93,19 @@ pub(super) enum ModelFamily {
 }
 
 impl ModelFamily {
+    /// The primary `crucible models` alias of the family. Requests can name it instead of the full model ID.
+    pub(super) fn catalog_alias(self) -> Option<&'static str> {
+        match self {
+            Self::FlashNext => Some("flash-next"),
+            Self::Qwen4Moe => Some("qwen4"),
+            Self::Glm => Some("glm5"),
+            Self::Inkling => Some("inkling2"),
+            Self::NemoChonk => Some("nemochonk"),
+            Self::DeepseekV41 => Some("deepseek"),
+            Self::Qwen4Dense | Self::Hy4 | Self::Unknown => None,
+        }
+    }
+
     pub(super) fn thinking(self) -> bool {
         matches!(
             self,
