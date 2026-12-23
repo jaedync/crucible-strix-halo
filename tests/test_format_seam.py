@@ -86,7 +86,9 @@ ALLOWED = {
     # +1 scale (v0.44.23 Flash-Next): PrefillMoeCombineKernel wave-wide preload + 4-deep LoadNT.
     # +3 wht, +9 scale (v0.44.24 moe-alpha-norm): PrefillMoePlanDynKernel, PrefillMoeInputDynKernel,
     # PrefillMoeInputPackedDynKernel, and PrefillMoeMidDynKernel keep the native kTopK path 0-ULP unchanged.
-    'engine/layers/prefill_moe.h': {'wht': 8, 'scale': 20},
+    # +1 scale (prime-ablate-fastpaths): PrefillMoeCombineDynKernel<true> wave-wide preload + 4-deep LoadNT
+    # mirrors PrefillMoeCombineKernel while keeping the native kTopK path unchanged.
+    'engine/layers/prefill_moe.h': {'wht': 8, 'scale': 21},
     'engine/layers/qsa_long.h': {'wht': 1, 'scale': 1},
     'engine/model/flashnext/model.h': {'scale': 2, 'type': 1},
     # Pillar-3 standalone plugin (libcrucible_glm5next.so, zero link/header coupling to engine/exl3/):

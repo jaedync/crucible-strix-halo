@@ -15,6 +15,7 @@
 namespace crucible {
 constexpr int kTileRm = 12;                         // row tiles per item: tile_rows 192
 constexpr int kTileRows = 16 * kTileRm;
+constexpr int kPcRingUnits = 16;
 constexpr int kTileFxLead = 32;
 inline int PrefillTileFxLead() { return kTileFxLead; }
 inline bool PrefillMoeTileShape(PrefillGemmShape g, bool half_pd, int kmax) {
@@ -1165,7 +1166,6 @@ struct PcNoXProd {
 // 16-unit MALL-resident ring buffer for xg/xu on Qwen4 (16 * 2 * 192 * 2048 * 2 B = 24 MiB <= 32 MiB MALL).
 // Eliminates ~128 GB of dead dirty xg/xu DRAM writebacks across 40 layers at 43K while staying 100% bit-exact.
 // Low 16 bits of fx_ready[u] count completed X items (<= 24); high 16 bits count completed G pairs (<= per = 4).
-constexpr int kPcRingUnits = 16;
 constexpr int kPcRingLead = 48;  // up to 2 full 192-row units ahead; clamped per-unit by ring_xcap at u + 3 (< 16)
 static_assert((size_t)kPrefillMoeTileRows * kSlots * kHidden >= (size_t)kPcRingUnits * 2 * kTileRows * kHidden,
               "xg buffer must fit the 16-unit ring for every tile-path launch");
@@ -1207,7 +1207,7 @@ __device__ __forceinline__ void PcFxPairTransform(const PrefillMoe& a, int x, in
   for (int i = 0; i < 4; ++i) {
     const int l = rg * 16 + wave * 4 + i;
     const bool live = l < M;
-    const int r = PrefillUniform(live ? (shared ? l : a.dispatch.pairs[off + l] / kTopK) : 0);
+    const int r = PrefillUniform(live ? (shared ? l : a.dispatch.row_ids[off + l]) : 0);
     xo[i] = live ? (uint32_t)r * kHidden * 2 : 0x80000000u;
     ro[i] = live ? (uint32_t)(l - m0) * 32 : 0x80000000u;
   }
@@ -1877,7 +1877,7 @@ __device__ __forceinline__ void PcPairLoop(const PrefillMoe& a, int lead, uint32
           xp.sg = *reinterpret_cast<const uint2*>(PrefillUniform(a.gu[e * 2].suh) + cb * 128 + lane * 4);
           xp.su = *reinterpret_cast<const uint2*>(PrefillUniform(a.gu[e * 2 + 1].suh) + cb * 128 + lane * 4);
         } else if (t < L) {
-          rows[t] = e == kExperts ? tt.m0 + t : a.dispatch.pairs[PrefillUniform(a.dispatch.offsets[e]) + tt.m0 + t] / kTopK;
+          rows[t] = e == kExperts ? tt.m0 + t : a.dispatch.row_ids[PrefillUniform(a.dispatch.offsets[e]) + tt.m0 + t];
         }
       }
     }

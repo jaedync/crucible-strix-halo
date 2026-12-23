@@ -156,7 +156,12 @@ def save(path, value):
 def fetch(root, name, repo, revision, filename, expected):
     target = root / name
     if not target.exists():
-        req = urllib.request.Request(f"https://huggingface.co/datasets/{repo}/resolve/{revision}/{filename}")
+        page = f"https://huggingface.co/datasets/{repo}"
+        link = f"{page}/resolve/{revision}/{filename}"
+        if repo.startswith("github:"):
+            page = "https://github.com/" + repo.removeprefix("github:")
+            link = f"https://raw.githubusercontent.com/{repo.removeprefix('github:')}/{revision}/{filename}"
+        req = urllib.request.Request(link)
         if repo == "Idavidrein/gpqa":
             from huggingface_hub import get_token
 
@@ -179,9 +184,7 @@ def fetch(root, name, repo, revision, filename, expected):
                     raise ValueError(f"SHA-256 mismatch: {name}")
                 os.link(f.name, target)
         except urllib.error.HTTPError as exc:
-            raise ValueError(
-                f"HTTP {exc.code}: check access to https://huggingface.co/datasets/{repo}"
-            ) from None
+            raise ValueError(f"HTTP {exc.code}: check access to {page}") from None
     if checksum(target) != expected:
         raise ValueError(f"SHA-256 mismatch: {target}. Use a clean cache.")
     return target
@@ -206,29 +209,36 @@ def math_rows(path, year):
         }
 
 
-def physics(path):
+def gpqa(path):
     with path.open(encoding="utf-8", newline="") as stream:
-        for row in csv.DictReader(stream):
-            if (
-                row["High-level domain"] != "Physics"
-                or row["Expert Validator Accuracy"] != "1.0"
-                or row["Extra Revised Question"]
-            ):
-                continue
-            key = "gpqa-" + row["Record ID"]
-            correct = row["Correct Answer"].strip()
-            answers = [correct] + [row[f"Incorrect Answer {i}"].strip() for i in range(1, 4)]
-            if not all(answers) or len(set(answers)) != 4:
-                raise ValueError(f"Ambiguous alternatives: {key}")
-            answers.sort(key=lambda a: digest([key, a]))
-            choices = "\n".join(f"{k}. {v}" for k, v in zip("ABCD", answers, strict=True))
-            yield {
-                "kind": "mcq",
-                "group": "physics",
-                "id": key,
-                "gold": "ABCD"[answers.index(correct)],
-                "prompt": f"{row['Question']}\n{choices}\nOn the last line, give only 'Answer: X' where X is one letter A-D.",
-            }
+        yield from csv.DictReader(stream)
+
+
+def choice_row(row, group, distinct=4):
+    key = "gpqa-" + row["Record ID"]
+    correct = row["Correct Answer"].strip()
+    answers = [correct] + [row[f"Incorrect Answer {i}"].strip() for i in range(1, 4)]
+    if not all(answers) or len(set(answers)) < distinct or answers.count(correct) != 1:
+        raise ValueError(f"Ambiguous alternatives: {key}")
+    answers.sort(key=lambda a: digest([key, a]))
+    choices = "\n".join(f"{k}. {v}" for k, v in zip("ABCD", answers, strict=True))
+    return {
+        "kind": "mcq",
+        "group": group,
+        "id": key,
+        "gold": "ABCD"[answers.index(correct)],
+        "prompt": f"{row['Question']}\n{choices}\nOn the last line, give only 'Answer: X' where X is one letter A-D.",
+    }
+
+
+def physics(path):
+    for row in gpqa(path):
+        if (
+            row["High-level domain"] == "Physics"
+            and row["Expert Validator Accuracy"] == "1.0"
+            and not row["Extra Revised Question"]
+        ):
+            yield choice_row(row, "physics")
 
 
 def decode_cases(encoded):
@@ -316,7 +326,9 @@ def tool_rows(root, group, selection):
         }
 
 
-def split(rows):
+def split(rows, salt="prime-v1", fixed=None):
+    """Alternate the tasks of each group in hash order. A task in fixed keeps its given panel."""
+    fixed = fixed or {}
     groups = defaultdict(list)
     ids, prompts = set(), set()
     for row in rows:
@@ -327,9 +339,13 @@ def split(rows):
         raise ValueError("Duplicate ID or prompt")
     panels = {"dev": [], "heldout": []}
     for group in sorted(groups):
-        items = sorted(groups[group], key=lambda r: digest(["prime-v1", r["id"]]))
-        for i, panel in enumerate(panels.values()):
-            panel.extend(items[i::2])
+        counts = dict.fromkeys(panels, 0)
+        items = sorted(groups[group], key=lambda r: (r["id"] not in fixed, digest([salt, r["id"]])))
+        for item in items:
+            # Fill the smaller side. On a tie, the first panel (dev) is next.
+            name = fixed.get(item["id"]) or min(panels, key=counts.get)
+            counts[name] += 1
+            panels[name].append(item)
     for panel in panels.values():
         panel.sort(key=lambda r: digest(["order", r["id"]]))
     return panels

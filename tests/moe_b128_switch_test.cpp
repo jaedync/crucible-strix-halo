@@ -71,6 +71,10 @@ int main() {
   }
   assert(!MoeB128UsesStreamGrid(0, 2) && !MoeB128UsesStreamGrid(0, 16));
   assert(!MoeB128UsesStreamGrid(1, 4) && !MoeB128UsesStreamGrid(2, 4));
+  // R = 1 K4/K6 narrow fallback dispatches to B64 (MoeQ4Kernel<1,4,8,1>) in every active mode, never v0.
+  for (int m : {1, 2, 3, 12, 13}) assert(MoeNarrowUsesB64(m, 1));
+  assert(!MoeNarrowUsesB64(0, 1) && !MoeNarrowUsesB64(0, 4));
+  assert(MoeNarrowUsesB64(1, 4) && !MoeNarrowUsesB64(12, 4) && !MoeNarrowUsesB64(13, 4));
   // The stream-grid grid: all 120 blocks when they fit, fewer when not, 0 when the occupancy query gives 0 blocks.
   static_assert(MoeSgGridBlocks(120, 3, 20) == 60 && MoeSgGridBlocks(120, 6, 20) == 120 && MoeSgGridBlocks(120, 1, 40) == 40);
   static_assert(MoeSgGridBlocks(120, 0, 20) == 0 && MoeSgGridBlocks(120, 3, 0) == 0 && MoeSgGridBlocks(120, -1, 20) == 0);
