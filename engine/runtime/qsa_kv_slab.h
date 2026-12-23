@@ -109,8 +109,10 @@ __global__ void __launch_bounds__(256) QsaSerializeKvPageKernel(
 class QsaUnifiedKvSlab final : public QsaKvSlabBackend {
  public:
   using RecurrentHook = std::function<bool(int slot, uint8_t* host_buf, bool restore)>;
+  using SlotCopyHook = std::function<bool(int dst_slot, int src_slot)>;
 
-  QsaUnifiedKvSlab(int kv_layout, bool pool_bf16, int max_context, RecurrentHook recurrent_hook)
+  QsaUnifiedKvSlab(int kv_layout, bool pool_bf16, int max_context, RecurrentHook recurrent_hook,
+                   SlotCopyHook slot_copy_hook = {})
       : kv_layout_(kv_layout),
         pool_bf16_(pool_bf16),
         max_logical_pages_(static_cast<uint32_t>(KvPagePool::PagesForTokens(static_cast<size_t>(std::max(1, max_context)))) + 2u),
@@ -120,7 +122,8 @@ class QsaUnifiedKvSlab final : public QsaKvSlabBackend {
         v_page_bytes_(static_cast<size_t>(QsaPagedVPageBytes(kv_layout))),
         pool_page_bytes_(static_cast<size_t>(QsaPagedPoolPageBytes(pool_bf16))),
         page_payload_bytes_(static_cast<size_t>(QsaPagedPagePayloadBytes(kQsaTrunkLayers, kv_layout, pool_bf16))),
-        recurrent_hook_(std::move(recurrent_hook)) {}
+        recurrent_hook_(std::move(recurrent_hook)),
+        slot_copy_hook_(std::move(slot_copy_hook)) {}
 
   ~QsaUnifiedKvSlab() override { ReleaseAll(); }
   QsaUnifiedKvSlab(const QsaUnifiedKvSlab&) = delete;
@@ -253,6 +256,10 @@ class QsaUnifiedKvSlab final : public QsaKvSlabBackend {
     if (recurrent_hook_) (void)recurrent_hook_(slot, const_cast<uint8_t*>(src_host), /*restore=*/true);
   }
 
+  bool CopyRecurrentState(int dst_slot, int src_slot) override {
+    return slot_copy_hook_ && slot_copy_hook_(dst_slot, src_slot);
+  }
+
   void Synchronize() override { HIP_OK(hipStreamSynchronize(0)); }
 
   const QsaPagedLayerSegs* LayerSegsPtr(int qsa_idx) const noexcept { return dev_layer_segs_.at(size_t(qsa_idx)); }
@@ -359,6 +366,7 @@ class QsaUnifiedKvSlab final : public QsaKvSlabBackend {
   const size_t pool_page_bytes_;
   const size_t page_payload_bytes_;
   RecurrentHook recurrent_hook_;
+  SlotCopyHook slot_copy_hook_;
 
   bool configured_ = false;
   uint32_t pages_per_seg_ = 0;

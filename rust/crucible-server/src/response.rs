@@ -1,7 +1,9 @@
 //! server/response.py CompletionResponse: the chat and completion replies (JSON and SSE) from the engine tokens.
+mod choices;
 mod inkling;
 mod muse_glimmer;
 mod retry;
+pub(crate) use choices::ChoiceEnd;
 use crate::dict;
 use crate::error::{ApiError, Fail, Res};
 use crate::pyval::{ints, py_len, py_slice_from, uuid4_hex, wall_time};
@@ -125,6 +127,8 @@ pub struct CompletionResponse {
     muted: bool,
     /// The tokens that a tool-call retry dropped, if one ran.
     pub(crate) retried: Option<i64>,
+    /// This reply is one choice of a reply with n > 1.
+    place: Option<choices::Place>,
 }
 
 /// A parsed reply that did not go out yet.
@@ -310,6 +314,7 @@ impl CompletionResponse {
             answer_from: 0,
             muted: false,
             retried: None,
+            place: None,
         })
     }
 
@@ -356,6 +361,10 @@ impl CompletionResponse {
         if !self.request.stream || self.headers_sent {
             return Ok(());
         }
+        if self.is_choice() {
+            self.headers_sent = true; // The reply sends them with its first frame.
+            return Ok(());
+        }
         wire.send_response(200);
         wire.send_header("Content-Type", "text/event-stream");
         if let Some(names) = &self.adapted {
@@ -391,7 +400,8 @@ impl CompletionResponse {
         if self.muted {
             return Ok(());
         }
-        let mut choice = dict! {"index" => 0i64, "finish_reason" => reason.map(Value::str).unwrap_or(Value::Null)};
+        let mut choice =
+            dict! {"index" => self.index(), "finish_reason" => reason.map(Value::str).unwrap_or(Value::Null)};
         if ended {
             choice.insert("stop_reason".into(), self.stop_reason());
         }
@@ -400,6 +410,9 @@ impl CompletionResponse {
             if self.request.return_token_ids {
                 choice.insert("token_id".into(), Value::Int(t));
             }
+        }
+        if ended {
+            choice.extend(self.own_fields());
         }
         let mut body = self.base.clone();
         body.insert("choices".into(), Value::List(vec![Value::Dict(choice)]));
@@ -431,13 +444,14 @@ impl CompletionResponse {
             };
             return self.chunk(wire, delta, None, token, None, false);
         }
+        let index = self.index();
         let frame = &mut self.text_frame;
         if frame.is_empty() {
             let base = crate::pyval::dumps_reply(&Value::Dict(self.base.clone()))?;
             frame.reserve(base.len() + 160);
             frame.push_str("data: ");
             frame.push_str(base.strip_suffix('}').expect("object"));
-            frame.push_str(r#", "choices": [{"index": 0, "finish_reason": null, "#);
+            write!(frame, r#", "choices": [{{"index": {index}, "finish_reason": null, "#).expect("string write");
         }
         let prefix = frame.len();
         frame.push_str(match (chat, reasoning) {
@@ -930,13 +944,16 @@ impl CompletionResponse {
         }
         let draft = crate::timings::draft_counters(&wire.jobs, event, n);
         let timing = crate::timings::timings(&wire.jobs, self.prompt_count, n, cached.as_ref(), None, draft.as_ref());
-        let timing = timing.map(|t| dict! {"timings" => Value::Dict(t)});
+        let mut timing = timing.map(|t| dict! {"timings" => Value::Dict(t)});
+        if let Some(place) = &mut self.place {
+            place.timings = timing.take();
+        }
         if self.request.stream {
             self.reasoning(wire, &reasoning_tail, None)?;
             self.finish_stream(wire, &message, deltas, &reason, usage, timing)
         } else {
             let mut choice =
-                dict! {"index" => 0i64, "finish_reason" => reason.as_str(), "stop_reason" => self.stop_reason()};
+                dict! {"index" => self.index(), "finish_reason" => reason.as_str(), "stop_reason" => self.stop_reason()};
             if self.request.kind == "chat" {
                 choice.insert("message".into(), message);
             } else {
@@ -951,17 +968,28 @@ impl CompletionResponse {
                     self.ids.first().copied().ok_or_else(|| Fail::unexpected("IndexError", "response.py:finish"))?;
                 choice.insert("logprobs".into(), scoring_field(&self.request, first, &scores)?);
             }
+            choice.extend(self.own_fields());
+            if let Some(place) = &mut self.place {
+                place.end = Some(ChoiceEnd { choice: Value::Dict(choice), usage });
+                return Ok(());
+            }
             let mut body = self.base.clone();
-            body.insert(
-                "object".into(),
-                Value::str(if self.request.kind == "chat" { "chat.completion" } else { "text_completion" }),
-            );
+            body.insert("object".into(), Value::str(self.whole_object()));
             body.insert("choices".into(), Value::List(vec![Value::Dict(choice)]));
             body.insert("usage".into(), Value::Dict(usage));
             if let Some(t) = timing {
                 body.extend(t);
             }
             self.send_json(wire, Value::Dict(body))
+        }
+    }
+
+    /// The object name of a reply without a stream.
+    fn whole_object(&self) -> &'static str {
+        if self.request.kind == "chat" {
+            "chat.completion"
+        } else {
+            "text_completion"
         }
     }
 
@@ -980,6 +1008,10 @@ impl CompletionResponse {
         let last = if self.request.include_usage { None } else { timing.clone() };
         let empty = if self.request.kind == "chat" { Value::Dict(Dict::new()) } else { Value::str("") };
         self.chunk(wire, empty, Some(reason), None, last.as_ref(), true)?;
+        if let Some(place) = &mut self.place {
+            place.end = Some(ChoiceEnd { choice: Value::Null, usage });
+            return Ok(());
+        }
         if self.request.include_usage {
             let mut body = self.base.clone();
             body.insert("choices".into(), Value::List(vec![]));

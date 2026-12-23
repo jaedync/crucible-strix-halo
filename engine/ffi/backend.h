@@ -168,6 +168,11 @@ class SessionBackend {
   // True after a device failure: the state is uncertain and every later call must fail.
   virtual bool Poisoned() const = 0;
   virtual Events Open(uint64_t id, const OpenRequest& request) = 0;
+  virtual bool SupportsFork() const { return false; }
+  // Opens a request that repeats the prompt of the active request donor. The engine copies the slot of the donor when
+  // that gives the state of a prefill of the same prompt, and else runs Open. The OPENED event counts the copied rows
+  // as cached.
+  virtual Events OpenFork(uint64_t id, const OpenRequest& request, uint64_t /*donor*/) { return Open(id, request); }
   virtual Events Prefill(uint64_t id, const std::vector<uint64_t>& decoders, int every, const PartCallback& part) = 0;
   // Multi-slot short-prefill batch; default falls back to sequential single-slot Prefill calls.
   virtual Events PrefillBatch(const std::vector<uint64_t>& ids) {

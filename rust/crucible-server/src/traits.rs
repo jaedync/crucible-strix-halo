@@ -67,6 +67,31 @@ pub trait Backend: Send + Sync {
     ) -> Res<JobRef> {
         self.submit(ids, request, options)
     }
+    /// The choices of one n > 1 request: the same prompt and options, one request for each choice. A backend can share
+    /// the prompt work between them.
+    fn submit_choices(
+        &self,
+        ids: &[i64],
+        requests: &[Request],
+        options: &Dict,
+        gone: &mut dyn FnMut() -> bool,
+    ) -> Res<Vec<JobRef>> {
+        let mut jobs: Vec<JobRef> = vec![];
+        for request in requests {
+            match self.submit_checked(ids, request, options, gone) {
+                Ok(job) => jobs.push(job),
+                Err(error) => {
+                    jobs.iter().for_each(|job| job.cancel());
+                    return Err(error);
+                }
+            }
+        }
+        Ok(jobs)
+    }
+    /// The sessions that the backend decodes at the same time (--streams). They limit n.
+    fn choice_slots(&self) -> i64 {
+        self.health_load().sessions.unwrap_or(1)
+    }
     /// getattr(backend, "continue_job", None) is not None
     fn has_continue_job(&self) -> bool {
         false

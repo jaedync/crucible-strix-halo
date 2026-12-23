@@ -118,6 +118,7 @@ struct BatchReadyFields {
   std::string model;          // ReadyModelJson()
   bool state_disk = false, ablate_request = false, prefill_batch = false, kv_pool = false;
   bool append = false;  // a request may pause (pause_at), and its slot takes the append op
+  bool fork = false;    // an open may name a donor (fork_from) whose prompt state it shares
   int prefill_batch_rows = 0;
   std::string loop;           // the loop request fields, or empty
   std::string constraint;     // BatchReadyConstraintField()
@@ -132,8 +133,9 @@ inline std::string BatchReadyLine(const BatchReadyFields& f) {
              : std::string(",\"prefill_batch\":true"))
       : std::string();
   return ServeText("{\"event\":\"ready\",\"context\":%d,\"streams\":%d,\"prefill_rows\":%d,\"slot_contexts\":[%s],"
-                   "\"protocol\":\"batch-v1\",\"prefill_interleave\":true,\"cache_tail\":true,\"line_bytes\":%zu,\"ping\":true,%s%s%s%s%s%s%s%s%s%s}", f.context, f.streams,
-                   f.prefill_rows, f.slot_contexts.c_str(), f.line_bytes, f.append ? "\"append\":true," : "", f.model.c_str(),
+                   "\"protocol\":\"batch-v1\",\"prefill_interleave\":true,\"cache_tail\":true,\"line_bytes\":%zu,\"ping\":true,%s%s%s%s%s%s%s%s%s%s%s}", f.context, f.streams,
+                   f.prefill_rows, f.slot_contexts.c_str(), f.line_bytes, f.append ? "\"append\":true," : "",
+                   f.fork ? "\"fork\":true," : "", f.model.c_str(),
                    f.state_disk ? ",\"state_disk\":true,\"stage_job\":true" : "", f.ablate_request ? ",\"ablate_request\":1" : "",
                    prefill_batch_fields.c_str(),
                    f.kv_pool ? ",\"kv_pool\":true,\"kv_pool_release\":true" : "",
@@ -193,7 +195,7 @@ class BatchCommandLoop {
       // W1: a bad tenant field refuses only this open (recoverable, the fixed message). A stage reads nothing.
       if (command.refusal && (op == "open" || op == "append")) throw RecoverableOpenError(*command.refusal);
       if (command.refusal && op == "stage") out_.Line("{\"event\":\"staged\",\"state\":\"none\",\"tokens\":0}");
-      else if (op == "open") events = session_.Open(command.request_id, *command.request, true);
+      else if (op == "open") events = session_.Open(command.request_id, *command.request, true, command.fork);
       else if (op == "append") {
         if (command.request) events = session_.Append(command.request_id, *command.request);
         else session_.ReleaseHold(command.request_id);
