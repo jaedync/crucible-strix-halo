@@ -30,7 +30,9 @@ CPU_TESTS += build/bench/static_layout build/bench/test_migration_wait
 # never ran them, and nemochonk_session_test failed on main unnoticed after #169. CMake keeps the other NemoChonk host
 # tests: serve and plugin need extra sources or the host plugin, and ops, linear, gdp and dsa have a .hip file of the
 # same name, which the build/%: %.hip rule would pick.
-NEMO_CPU_TESTS := $(addprefix build/tests/nemochonk/test_,session loader ablation router_bias routed_grouped_moe kld_long trunk)
+NEMO_CONSTRAINT_TESTS := $(addprefix build/tests/nemochonk/test_,session ablation router_bias)
+NEMO_PLAIN_CPU_TESTS := $(addprefix build/tests/nemochonk/test_,loader routed_grouped_moe kld_long trunk)
+NEMO_CPU_TESTS := $(NEMO_CONSTRAINT_TESTS) $(NEMO_PLAIN_CPU_TESTS)
 MODEL_CPU_TESTS := $(NEMO_CPU_TESTS) build/tests/nemochonk/kernel_huffman_test build/tests/glm5next/test_glm5next_unified_kv build/tests/muse_glimmer/test_muse_glimmer_cpu
 CPU_BINARIES += $(MODEL_CPU_TESTS)
 CPU_TESTS += $(MODEL_CPU_TESTS)
@@ -143,8 +145,8 @@ $(CONSTRAINT_SETTINGS): FORCE
 	@$(PYTHON) -I tools/release_engine.py lib-settings --out $@ --cxx='$(call shq,$(CXX))' --xgr-defines='$(call shq,$(XGR_DEFINES))' --xgr-includes='$(call shq,$(XGR_INCLUDES))'
 $(CONSTRAINT_OBJECTS) $(CONSTRAINT_HELPER): $(CONSTRAINT_SETTINGS)
 CONSTRAINT_TESTS := build/tests/constraint_test build/tests/constraint_property_test build/tests/constraint_session_test build/tests/constraint_guard_test build/tests/constraint_hostile_test build/tests/constraint_fuzz_runner build/tests/constraint_text_check build/tests/phase_sampling_test
-# The NemoChonk tests link the grammar library (structured output), so they run with the constraint tests.
-CONSTRAINT_TESTS += $(NEMO_CPU_TESTS)
+# Only the NemoChonk tests that include nemochonk_backend.h link the grammar library; the other four run in the sharded cpp matrix.
+CONSTRAINT_TESTS += $(NEMO_CONSTRAINT_TESTS)
 # The guard test compares the helper's grammars with an in-process compile, so it includes the library headers.
 build/tests/constraint_guard_test build/tests/constraint_fuzz_runner: CPPFLAGS += $(XGR_DEFINES) $(XGR_INCLUDES)
 $(CONSTRAINT_TESTS): $(CONSTRAINT_LIB)
