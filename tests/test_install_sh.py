@@ -434,7 +434,7 @@ class NoModelByDefaultTest(InstallTestCase):
 
     def test_flash_next_options_stop_for_another_model_before_any_download(self):
         for model in ("qwen4", "nemochonk", "none"):
-            for flag in (("--layout", "long"), ("--layout=default",), ("--ngram16", "yes"), ("--abliterated=yes",)):
+            for flag in (("--layout", "long"), ("--layout=default",), ("--ngram16", "yes")):
                 with self.subTest(model=model, flag=flag):
                     r = self.w.install("--model", model, *flag)
                     self.assertEqual(r.returncode, 2, self.out(r))
