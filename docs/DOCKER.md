@@ -102,7 +102,7 @@ Example: `docker build --build-arg BUILD_JOBS=2 -t crucible:v0.56.0 .`
 
 ## Model
 
-Download a pack as in [step 5 of the setup guide](QUICKSTART.md#step-5-download-the-405-pack). Read the model license note first.
+Download a checkpoint with `./crucible pull <alias>` (see [Choose a model](QUICKSTART.md#choose-a-model) or [Qwen 3.8 Flash Next](models/flash-next.md)). Read the [model license note](THIRD_PARTY.md#model-weights) first.
 
 ## Run
 

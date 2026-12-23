@@ -64,7 +64,7 @@ What the long configurations cost:
 | Requests above 524,288 tokens | HTTP 400 `context_length` | |
 
 More limits of this first version are in the [Changelog](../CHANGELOG.md) (v0.37.0, "Long context").
-The setup steps are in the [setup guide](QUICKSTART.md#option-a-long-context-yarn).
+The setup steps are in the [Flash-Next guide](models/flash-next.md#4-optional-sidecars-and-modes).
 
 ## QSA KV cache quantization (`--kv-cache-dtype`)
 

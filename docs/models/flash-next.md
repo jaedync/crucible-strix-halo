@@ -67,4 +67,4 @@ curl -s http://127.0.0.1:8790/v1/chat/completions \
 - [FLASHNEXT_FORWARD.md](../FLASHNEXT_FORWARD.md): forward pass and MTP head architecture.
 - [PRIME.md](../PRIME.md): `-prime` routing and `N=400` factorial evaluation.
 - [ABLITERATED.md](../ABLITERATED.md): abliterated sidecar setup, measured costs, and responsibility note.
-- [QUICKSTART.md](../QUICKSTART.md): manual step-by-step setup and ROCm configuration.
+- [QUICKSTART.md](../QUICKSTART.md): full setup, ROCm runtime, and kernel parameter guide.
