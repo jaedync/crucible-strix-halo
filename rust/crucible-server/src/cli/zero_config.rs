@@ -202,7 +202,7 @@ pub fn should_auto_ple_host(checkpoint: &Path, existing_ple_env: Option<&str>) -
     if existing_ple_env.is_some_and(|v| !v.is_empty()) {
         return false;
     }
-    formats::is_qwen4_moe(checkpoint) && super::uma_fit::has_ple_sidecar(checkpoint)
+    detect_family(checkpoint) == FamilyId::Qwen4Moe && super::uma_fit::has_ple_sidecar(checkpoint)
 }
 
 /// Probed filesystem info for the optional SSD cache (`--state-dir`).
@@ -548,7 +548,8 @@ fn step_down_paged_defaults(
         return false;
     }
     let streams = parsed.int("streams");
-    let short = parsed.int("short_streams").unwrap_or(rec.short_streams);
+    // options.rs defaults --short-streams to 0; ignore 0 so rec.short_streams still bounds step-down.
+    let short = parsed.int("short_streams").filter(|&n| n != 0).unwrap_or(rec.short_streams);
     let cache = parsed.int("conversation_cache_mib");
     let serial = parsed.flag("serial");
     let paged_pool = match caps.kv_pool {
@@ -558,10 +559,12 @@ fn step_down_paged_defaults(
     };
     let has_cache_at_zero = paged_pool && caps.has_cache_at_zero;
     let host_reserve_needs_cache = !(paged_pool && caps.host_reserve_without_cache);
+    // Match run.rs and batch_backend.rs: any explicit --cache-probation (0 or 1) requires a cache when !has_cache_at_zero.
     let needs_nonzero_cache = !has_cache_at_zero
         && ((host_reserve_needs_cache && !parsed.get("host_reserve_mib").is_none())
             || !parsed.get("state_dir").is_none()
-            || ["session_replay", "extend_tool_tails", "cache_idle_minutes", "cache_probation"]
+            || !parsed.get("cache_probation").is_none()
+            || ["session_replay", "extend_tool_tails", "cache_idle_minutes"]
                 .iter()
                 .any(|key| parsed.int(key).is_some_and(|n| n != 0)));
     let initial_cache = cache.unwrap_or(rec.conversation_cache_mib);
@@ -1266,6 +1269,7 @@ fn prepare_for_backend(
             // recommended short slots. The PLE margin must use the same pool as the vision check.
             let mut ple_margin_note = None;
             let short_streams = if inject_short { rec.short_streams } else { flags.explicit_short_streams.unwrap_or(0) };
+            // Unknown checkpoints fall back to QSA weight/slot estimation without QSA sidecars or paged-KV claims.
             let is_qsa = fp.family.is_qsa() || fp.family == FamilyId::Unknown;
             let paged_qsa = full_paged && short_streams == 0;
             let qsa = is_qsa.then(|| {
@@ -2471,7 +2475,8 @@ mod tests {
     #[test]
     fn opt_in_zero_idle_allows_glm_to_drop_the_host_cache() {
         let parser = options::parser("serve", "", 80);
-        for extra in [&["--cache-idle-minutes", "0"][..], &["--serial", "--cache-probation", "0"][..]] {
+        // --cache-idle-minutes 0 allows dropping cache even in serial mode, and batch mode allows --cache-probation 0.
+        for extra in [&["--cache-idle-minutes", "0"][..], &["--serial", "--cache-idle-minutes", "0"][..], &["--cache-probation", "0"][..]] {
             let mut argv = vec!["model".to_string()];
             argv.extend(extra.iter().map(|s| s.to_string()));
             let args = options::Args(parser.parse_args(&argv).unwrap());
@@ -2482,6 +2487,33 @@ mod tests {
             assert!(step_down_paged_defaults(FamilyId::Glm, &mut rec, &args, |_, cache| cache == 0), "{extra:?}");
             assert_eq!(rec.conversation_cache_mib, 0, "{extra:?}");
         }
+        // When !has_cache_at_zero (--serial), any explicit --cache-probation (0 or 1) requires a nonzero cache
+        // so step_down_paged_defaults agrees with run.rs and batch_backend.rs.
+        for prob in ["0", "1"] {
+            let args = options::Args(
+                parser
+                    .parse_args(&["model", "--serial", "--cache-probation", prob].map(String::from))
+                    .unwrap(),
+            );
+            let mut rec = uma_fit::UmaDefaults {
+                class: MemoryClass::Full128G, streams: 2, ctx: 262144, short_streams: 0, short_ctx: 0,
+                conversation_cache_mib: 2048, host_reserve_mib: 11264,
+            };
+            assert!(
+                !step_down_paged_defaults(FamilyId::Glm, &mut rec, &args, |_, cache| cache == 0),
+                "--serial --cache-probation {prob} must not drop cache to 0"
+            );
+        }
+        // When --short-streams is omitted (parser defaults it to 0), rec.short_streams still bounds stream step-down.
+        let omitted_short = options::Args(parser.parse_args(&["model".to_string()]).unwrap());
+        let mut rec = uma_fit::UmaDefaults {
+            class: MemoryClass::Full128G, streams: 4, ctx: 262144, short_streams: 2, short_ctx: 65536,
+            conversation_cache_mib: 2048, host_reserve_mib: 11264,
+        };
+        assert!(
+            !step_down_paged_defaults(FamilyId::Glm, &mut rec, &omitted_short, |streams, _| streams <= 2),
+            "step_down_paged_defaults must not lower streams to <= rec.short_streams"
+        );
     }
 
     #[test]

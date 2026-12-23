@@ -1064,7 +1064,7 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
     if let Some(h) = host_reserve {
         engine_options.extend(["--host-reserve-mib".into(), h.to_string()]);
     }
-    if let Some(a) = admission.filter(|_| family.model != FamilyId::NemoChonk) {
+    if let Some(a) = admission.filter(|_| caps.accepts_admission_reserve_mib) {
         engine_options.extend(["--admission-reserve-mib".into(), a.to_string()]);
     }
     if let Some(b) = args.str("draft_blocks") {
@@ -3644,6 +3644,36 @@ mod tests {
                 expected_some,
                 "{family:?}"
             );
+        }
+    }
+
+    #[test]
+    fn admission_reserve_mib_forwards_only_to_supporting_backends() {
+        let cases: &[(&str, &str, bool)] = &[
+            ("qwen4_moe", r#"{"model_type":"qwen4_moe","hidden_size":2048}"#, true),
+            ("qwen4_dense", r#"{"model_type":"qwen4"}"#, true),
+            ("flashnext", r#"{"model_type":"qwen4_exp"}"#, true),
+            ("muse", r#"{"model_type":"muse_glimmer","text_config":{"model_type":"muse_glimmer_text"}}"#, true),
+            ("glm", r#"{"model_type":"glm5_next"}"#, false),
+            ("dsv41", r#"{"model_type":"deepseek_v41","text_config":{"model_type":"deepseek_v41_text"}}"#, false),
+            ("inkling", r#"{"model_type":"inkling2_loop","eos_token_id":200006}"#, false),
+        ];
+        for &(tag, cfg, expect_forwarded) in cases {
+            let dir = Scratch::new(&format!("adm-res-fwd-{tag}"));
+            std::fs::write(dir.0.join("config.json"), cfg).unwrap();
+            let ckpt = dir.0.to_string_lossy().into_owned();
+            for extra in [&["--memory-reserve-gib", "12"][..], &["--admission-reserve-mib", "12288"][..]] {
+                let mut argv = vec!["crucible".into(), ckpt.clone(), "--no-update-check".into(), "--no-vision".into()];
+                argv.extend(extra.iter().map(|s| s.to_string()));
+                let mut spy = SpyStartup::new(argv);
+                assert_eq!(main(&mut spy), Flow::Return(0), "{tag} {extra:?} failed: {}", spy.stderr);
+                let forwarded = spy.engine_options.windows(2).any(|w| w == ["--admission-reserve-mib", "12288"]);
+                assert_eq!(
+                    forwarded, expect_forwarded,
+                    "{tag} {extra:?}: engine_options={:?}",
+                    spy.engine_options
+                );
+            }
         }
     }
 }
