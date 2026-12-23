@@ -220,7 +220,10 @@ class EquivalenceTest(unittest.TestCase):
         script = self.root/'spawn_cpu_child.py'
         script.write_text('import pathlib,subprocess,sys,time\n'
                           'child=subprocess.Popen([sys.executable,"-c","import time;time.sleep(60)"])\n'
-                          'pathlib.Path(sys.argv[1]).write_text(str(child.pid))\n'
+                          'dest=pathlib.Path(sys.argv[1])\n'
+                          'tmp=dest.with_suffix(".tmp")\n'
+                          'tmp.write_text(str(child.pid))\n'
+                          'tmp.replace(dest)\n'
                           'if len(sys.argv)>2: time.sleep(60)\n')
         for interruption in (False, True):
             with self.subTest(interruption=interruption):
@@ -252,8 +255,10 @@ class EquivalenceTest(unittest.TestCase):
                     if process.poll() is None: process.kill(); process.wait(timeout=10)
                     for path in pids:
                         if path.exists():
-                            try: os.kill(int(path.read_text()), 9)
-                            except ProcessLookupError: pass
+                            text = path.read_text().strip()
+                            if text.isdigit():
+                                try: os.kill(int(text), 9)
+                                except ProcessLookupError: pass
 
     def test_parent_one_lease_and_mutations_fail_closed(self):
         for mutation in (None, 'source', 'checkpoint', 'manifest', 'plan', 'ids', 'noop', 'failed'):

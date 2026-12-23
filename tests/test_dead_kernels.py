@@ -20,19 +20,41 @@ ROOT = Path(__file__).resolve().parents[1]
 SUFFIXES = {".h", ".hip", ".inc", ".cc", ".cpp"}
 GLOBAL = re.compile(r"\b__global__\b")
 # Attributes between `__global__` and the kernel name: `__launch_bounds__(256)`,
-# `__attribute__((amdgpu_waves_per_eu(8, 8)))`. Object-like macros (no parentheses) stay.
-ATTRIBUTE = re.compile(r"\b__launch_bounds__\s*\((?:[^()]|\([^()]*\))*\)|"
-                       r"\b__attribute__\s*\(\((?:[^()]|\([^()]*\))*\)\)")
+# `__attribute__((amdgpu_waves_per_eu(PrefillMinWaves(8))))`. Object-like macros (no parentheses) stay.
+ATTRIBUTE_HEAD = re.compile(r"\b(?:__launch_bounds__|__attribute__)\s*\(")
 NAME = re.compile(r"\b([A-Za-z_]\w*)\s*\(")
 IDENTIFIER = re.compile(r"\b[A-Za-z_]\w*\b")
+
+
+def blank_attributes(head):
+    """Replace `__launch_bounds__(...)` and `__attribute__((...))` with spaces, keeping offsets."""
+    chars = list(head)
+    pos = 0
+    while True:
+        m = ATTRIBUTE_HEAD.search(head, pos)
+        if not m:
+            break
+        depth = 1
+        i = m.end()
+        while i < len(head) and depth > 0:
+            if head[i] == "(":
+                depth += 1
+            elif head[i] == ")":
+                depth -= 1
+            i += 1
+        if depth == 0:
+            chars[m.start():i] = [" "] * (i - m.start())
+            pos = i
+        else:
+            pos = m.end()
+    return "".join(chars)
 
 
 def definitions(code):
     """Yield (name, offset of the name) for each `__global__` definition or declaration in code."""
     for m in GLOBAL.finditer(code):
         ends = [i for i in (code.find("{", m.end()), code.find(";", m.end())) if i >= 0]
-        head = code[m.end():min(ends, default=len(code))]
-        head = ATTRIBUTE.sub(lambda a: " " * len(a.group()), head)
+        head = blank_attributes(code[m.end():min(ends, default=len(code))])
         name = NAME.search(head)
         if name:
             yield name.group(1), m.end() + name.start(1)
@@ -87,7 +109,20 @@ class DeadKernelRatchet(unittest.TestCase):
                  if p.suffix in SUFFIXES and p.is_file()]
         names = [name for code in codes for name, _ in definitions(code)]
         self.assertEqual(len(names), sum(len(GLOBAL.findall(code)) for code in codes))
+        self.assertNotIn("__attribute__", names)
+        self.assertNotIn("__launch_bounds__", names)
         self.assertGreaterEqual(len(set(names)), 120)
+
+    def test_nested_attribute_parens_do_not_hide_kernel_name(self):
+        self.assertEqual(scan_text({
+            "engine/k.h": "__global__ void __launch_bounds__(256) "
+                          "__attribute__((amdgpu_waves_per_eu(PrefillMinWaves(8))))\n"
+                          "UsedKernel(int x) {}\n"
+                          "__global__ void __launch_bounds__(512) "
+                          "__attribute__((amdgpu_waves_per_eu(PrefillMinWaves(10))))\n"
+                          "UnusedKernel(int x) {}\n",
+            "engine/run.hip": "void Run() { UsedKernel<<<1, 256>>>(0); }\n",
+        }), {"UnusedKernel": ["engine/k.h"]})
 
     def test_launch_forms_count(self):
         self.assertEqual(scan_text({
