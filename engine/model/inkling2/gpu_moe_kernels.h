@@ -340,7 +340,7 @@ __global__ void __launch_bounds__(256) InklingMoeWeightedSumKernel(
   mlp_accum[size_t(t) * size_t(hidden) + size_t(c)] = DevMaybeBf16(acc, bf16_act);
 }
 
-template<class Rows = SerialRows>
+template<class Rows = SerialRows, bool AddResidual = true>
 __global__ void __launch_bounds__(256) InklingPostMlpConvResidualKernel(
     const float* __restrict__ mlp_accum, const float* __restrict__ post_mlp_conv,
     float* __restrict__ conv_mlp_ring, const float* __restrict__ residual,
@@ -364,9 +364,13 @@ __global__ void __launch_bounds__(256) InklingPostMlpConvResidualKernel(
   }
   const float y = (acc + x0) * inv_norm;
   const size_t idx = size_t(t) * size_t(hidden) + size_t(c);
-  const float value = DevMaybeBf16(residual[idx] + y, bf16_act);
-  h_out[idx] = value;
-  if (tap) tap[size_t(t) * num_taps * hidden + c] = value;
+  if constexpr (AddResidual) {
+    const float value = DevMaybeBf16(residual[idx] + y, bf16_act);
+    h_out[idx] = value;
+    if (tap) tap[size_t(t) * num_taps * hidden + c] = value;
+  } else {
+    h_out[idx] = y;
+  }
 
   if (n_tokens == 1 && hist_len > 0) {
     for (int i = 0; i + 1 < hist_len; ++i) {
@@ -377,6 +381,7 @@ __global__ void __launch_bounds__(256) InklingPostMlpConvResidualKernel(
   }
 }
 
+template<bool AddResidual = true>
 __global__ void __launch_bounds__(256) InklingPostMlpConvResidualVerifySlotsKernel(
     const float* __restrict__ mlp_accum_base, const float* __restrict__ post_mlp_conv,
     SlotBatchPtrs8 conv_mlp_rings, SlotBatchPtrs8 stage_conv_mlp,
@@ -406,13 +411,18 @@ __global__ void __launch_bounds__(256) InklingPostMlpConvResidualVerifySlotsKern
   }
   const float y = (acc + x0) * inv_norm;
   const size_t idx = size_t(row) * size_t(hidden) + size_t(c);
-  const float value = DevMaybeBf16(residual[idx] + y, bf16_act);
-  h_out[idx] = value;
-  if (tap) tap[size_t(row) * size_t(num_taps) * size_t(hidden) + size_t(c)] = value;
+  if constexpr (AddResidual) {
+    const float value = DevMaybeBf16(residual[idx] + y, bf16_act);
+    h_out[idx] = value;
+    if (tap) tap[size_t(row) * size_t(num_taps) * size_t(hidden) + size_t(c)] = value;
+  } else {
+    h_out[idx] = y;
+  }
 }
 
 // Multi-slot unfused post-MLP ShortConv + residual + optional DFlash tap capture (used only on ablated MLP layers
-// so abl_mlp can edit ws.o_lin in place between InklingMoeWeightedSumKernel and the post-MLP conv).
+// so abl_mlp / abl_post_mlp can edit pre- or post-conv outputs cleanly).
+template<bool AddResidual = true>
 __global__ void __launch_bounds__(256) InklingPostMlpConvResidualSlotsKernel(
     const float* __restrict__ mlp_accum, const float* __restrict__ post_mlp_conv,
     SlotBatchPtrs8 conv_mlp_rings, const float* __restrict__ residual,
@@ -433,9 +443,13 @@ __global__ void __launch_bounds__(256) InklingPostMlpConvResidualSlotsKernel(
     acc += xl * wc[sconv_k - 1 - lag];
   }
   const float y = (acc + x0) * inv_norm;
-  const float value = DevMaybeBf16(residual[idx] + y, bf16_act);
-  h_out[idx] = value;
-  if (tap) tap[size_t(b) * size_t(num_taps) * size_t(hidden) + size_t(c)] = value;
+  if constexpr (AddResidual) {
+    const float value = DevMaybeBf16(residual[idx] + y, bf16_act);
+    h_out[idx] = value;
+    if (tap) tap[size_t(b) * size_t(num_taps) * size_t(hidden) + size_t(c)] = value;
+  } else {
+    h_out[idx] = y;
+  }
   if (hist_len > 0) {
     for (int i = 0; i + 1 < hist_len; ++i) {
       conv_mlp_ring[size_t(i) * size_t(hidden) + size_t(c)] =

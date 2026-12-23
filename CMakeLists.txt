@@ -168,6 +168,12 @@ target_include_directories(inkling2_graph_cache_test PRIVATE "${CMAKE_SOURCE_DIR
 target_compile_options(inkling2_graph_cache_test PRIVATE -O2 -UNDEBUG)
 add_test(NAME inkling2_graph_cache_test COMMAND inkling2_graph_cache_test)
 
+add_executable(inkling2_gated_ablation_test tests/inkling2_gated_ablation_test.cpp)
+target_include_directories(inkling2_gated_ablation_test PRIVATE "${CMAKE_SOURCE_DIR}")
+target_link_libraries(inkling2_gated_ablation_test PRIVATE crucible_host Threads::Threads)
+target_compile_options(inkling2_gated_ablation_test PRIVATE -O2 -UNDEBUG)
+add_test(NAME inkling2_gated_ablation_test COMMAND inkling2_gated_ablation_test)
+
 # Meta Muse-Glimmer-1.5-30B pure-host C++20 unit tests (geometry, pack reader, EXL3/dense CPU ref, DFlash2).
 add_executable(muse_glimmer_cpu_test tests/muse_glimmer/test_muse_glimmer_cpu.cc)
 target_include_directories(muse_glimmer_cpu_test PRIVATE "${CMAKE_SOURCE_DIR}")

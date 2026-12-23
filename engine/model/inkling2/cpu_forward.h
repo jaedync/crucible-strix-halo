@@ -3,6 +3,7 @@
 // including prefill and cached incremental single-token decode equivalence.
 #pragma once
 
+#include "../../layers/ablation_core.h"
 #include "geometry.h"
 #include "pack_reader.h"
 #include "state.h"
@@ -310,7 +311,8 @@ inline void DynamicShortConvStep(const float* x, const float* dyn_in, const floa
 
 inline void RunAttentionStep(const Inkling2Geometry& g, const LayerWeights& lw, int pos, int slot,
                              const float* q_in, const float* k_in, const float* v_in, Inkling2State& st,
-                             bool bf16_act, float* out) {
+                             bool bf16_act, float* out, const crucible::HostFamilyAblation* abl = nullptr,
+                             int phys = 0, int app = 0) {
   const int q_dim = g.q_heads * g.head_dim;
   const int kv_dim = g.kv_heads * g.head_dim;
   const int r_dim = g.q_heads * g.d_rel;
@@ -400,11 +402,14 @@ inline void RunAttentionStep(const Inkling2Geometry& g, const LayerWeights& lw, 
   MaybeRoundBf16(attn_concat, bf16_act);
   std::vector<float> o_lin(static_cast<size_t>(g.hidden));
   Linear(attn_concat.data(), lw.wo.data(), g.hidden, q_dim, o_lin.data());
+  if (abl) abl->ApplyAttn(phys, app, o_lin.data());
   StaticShortConvStep(o_lin.data(), lw.post_attn_conv.data(), g.hidden, g.sconv_kernel, st.conv_attn[size_t(slot)], out);
+  if (abl) abl->ApplyPostAttn(phys, app, out);
 }
 
 inline void RunMoeStep(const Inkling2Geometry& g, const LayerWeights& lw, int slot, const float* x,
-                       Inkling2State& st, bool bf16_act, float* out) {
+                       Inkling2State& st, bool bf16_act, float* out, const crucible::HostFamilyAblation* abl = nullptr,
+                       int phys = 0, int app = 0) {
   std::vector<float> router_logits(size_t(g.n_experts));
   Linear(x, lw.router_w.data(), g.n_experts, g.hidden, router_logits.data());
   std::vector<float> scores(size_t(g.n_experts));
@@ -442,14 +447,17 @@ inline void RunMoeStep(const Inkling2Geometry& g, const LayerWeights& lw, int sl
     for (int i = 0; i < g.hidden; ++i) accum[size_t(i)] += rw * e_out[size_t(i)];
   }
   MaybeRoundBf16(accum, bf16_act);
+  if (abl) abl->ApplyMlp(phys, app, accum.data());
   StaticShortConvStep(accum.data(), lw.post_mlp_conv.data(), g.hidden, g.sconv_kernel, st.conv_mlp[size_t(slot)], out);
+  if (abl) abl->ApplyPostMlp(phys, app, out);
 }
 
 inline std::vector<float> RunLayerApplication(const Inkling2Weights& w, const Inkling2Geometry& g,
                                               const AppStep& step, int pos,
                                               const std::vector<float>& h_in,
                                               std::vector<std::vector<float>>& blocks,
-                                              const std::vector<float>* msgs, Inkling2State& st, bool bf16_act) {
+                                              const std::vector<float>* msgs, Inkling2State& st, bool bf16_act,
+                                              const crucible::HostFamilyAblation* abl = nullptr) {
   const auto& lw = w.layers[size_t(step.phys)];
   const int D = g.hidden;
   const std::vector<float> block_residual = h_in;
@@ -504,7 +512,8 @@ inline std::vector<float> RunLayerApplication(const Inkling2Weights& w, const In
   MaybeRoundBf16(v_in, bf16_act);
 
   std::vector<float> attn_out(du);
-  RunAttentionStep(g, lw, pos, step.cache_slot, q_in.data(), k_in.data(), v_in.data(), st, bf16_act, attn_out.data());
+  RunAttentionStep(g, lw, pos, step.cache_slot, q_in.data(), k_in.data(), v_in.data(), st, bf16_act, attn_out.data(),
+                   abl, step.phys, step.app);
 
   std::vector<float> residual = attn_out;
   if (step.is_boundary) {
@@ -528,7 +537,7 @@ inline std::vector<float> RunLayerApplication(const Inkling2Weights& w, const In
   MaybeRoundBf16(mlp_normed, bf16_act);
 
   std::vector<float> mlp_out(du);
-  RunMoeStep(g, lw, step.cache_slot, mlp_normed.data(), st, bf16_act, mlp_out.data());
+  RunMoeStep(g, lw, step.cache_slot, mlp_normed.data(), st, bf16_act, mlp_out.data(), abl, step.phys, step.app);
 
   std::vector<float> h_out(du);
   for (int i = 0; i < D; ++i) h_out[size_t(i)] = residual[size_t(i)] + mlp_out[size_t(i)];
@@ -544,7 +553,8 @@ inline std::vector<float> RunLayerApplication(const Inkling2Weights& w, const In
 inline std::vector<float> ForwardTokens(
     const Inkling2Weights& w, const std::vector<int>& tokens, Inkling2State* state = nullptr,
     bool bf16_act_rounding = false,
-    const std::function<void(int, const std::vector<float>&)>& on_app = nullptr) {
+    const std::function<void(int, const std::vector<float>&)>& on_app = nullptr,
+    const crucible::HostFamilyAblation* abl = nullptr) {
   if (!w.geom.IsValid()) throw std::invalid_argument("inkling2: invalid weights geometry");
   if (state && !(state->geom == w.geom)) throw std::invalid_argument("inkling2: state geometry mismatch");
   const auto g = state ? w.geom.WithRoute(state->route) : w.geom;
@@ -604,7 +614,7 @@ inline std::vector<float> ForwardTokens(
         msg_ptr = &msg_buf;
       }
 
-      h = ops::RunLayerApplication(w, g, step, pos, h, blocks, msg_ptr, st, bf16_act_rounding);
+      h = ops::RunLayerApplication(w, g, step, pos, h, blocks, msg_ptr, st, bf16_act_rounding, abl);
       if (on_app) std::copy_n(h.data(), du, app_bufs[size_t(step.app)].data() + size_t(t) * du);
     }
 
