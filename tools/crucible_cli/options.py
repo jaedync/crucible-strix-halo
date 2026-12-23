@@ -82,7 +82,7 @@ NEMOCHONK_ABL_ROWS = (
     "refusals, 20 harmful prompts at low effort: stock 18 of 20, abliterated 0 of 20",
     "refusals, 10 benign prompts at low effort: stock 1 of 10, abliterated 0 of 10",
     "KL from the stock model, 288 positions: 0.0330, with 91.32% top-1 agreement",
-    "decode with drafts, one code prompt: stock 82.76 tok/s, abliterated 72.71 tok/s",
+    "decode with drafts, 50 prompts (spec=3): stock 94.42 tok/s, abliterated 94.12 tok/s (+1.13 pp acceptance)",
 )
 QWEN4_ABL_ROWS = {
     "qwen4": (

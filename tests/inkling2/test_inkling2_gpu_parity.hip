@@ -1598,9 +1598,155 @@ static void TestInkling2Rank2AblationParity() {
   std::puts("PASS: TestInkling2Rank2AblationParity (0-ULP b=0, mixed slot-batch, HIP graph capture/replay)");
 }
 
+static void TestInkling2GatedPostConvParity() {
+  const auto& g = kInkling2Tiny;  // 8 physical layers, 16 logical visits
+  const Inkling2Weights host_w = MakeSyntheticWeights(g, 20261223u);
+  const Inkling2DeviceWeights dw = UploadInkling2DenseWeights(host_w);
+  Inkling2DeviceWorkspace ws(g, 32);
+
+  auto make_unit = [&](uint32_t seed) {
+    std::vector<float> v(static_cast<size_t>(g.hidden));
+    double s = 0.0;
+    uint32_t x = seed * 2654435761u + 1u;
+    for (float& f : v) {
+      x = x * 1664525u + 1013904223u;
+      f = float(x >> 8) / float(1u << 24) - 0.5f;
+      s += double(f) * double(f);
+    }
+    for (float& f : v) f = float(double(f) / std::sqrt(s));
+    return v;
+  };
+  auto build_gated_set = [&](float weight_scale, float threshold) {
+    crucible::AblationSet set;
+    set.sha256 = std::string(64, 'd');
+    set.format = "crucible.ablate.4";
+    set.visit_indexed = true;
+    // Cover boundary visit 0, loop pass 0 (visit 2), pass 1 (visit 6), pass 2 (visit 10), and final visit 15.
+    for (int v : {0, 2, 6, 10, 15}) {
+      crucible::GatedAblationSite sa;
+      sa.index = v;
+      sa.mlp = false;
+      sa.kind = crucible::AblationKind::kPostAttn;
+      sa.r = make_unit(uint32_t(1100 + v));
+      sa.d = make_unit(uint32_t(1200 + v));
+      for (float& f : sa.d) f *= 3.0f;
+      sa.weight = 1.4f * weight_scale;
+      sa.offset = -0.3f;
+      sa.threshold = threshold;
+      sa.clamp_positive = true;
+      set.gated_sites.push_back(std::move(sa));
+
+      crucible::GatedAblationSite sm;
+      sm.index = v;
+      sm.mlp = true;
+      sm.kind = crucible::AblationKind::kPostMlp;
+      sm.r = make_unit(uint32_t(1300 + v));
+      // Mix detector-gated (even visits) and ungated d==nullptr fallback (odd visits).
+      if ((v % 2) == 0) {
+        sm.d = make_unit(uint32_t(1400 + v));
+        for (float& f : sm.d) f *= 3.0f;
+        sm.threshold = threshold;
+      }
+      sm.weight = 1.8f * weight_scale;
+      sm.offset = -0.5f;
+      sm.clamp_positive = true;
+      set.gated_sites.push_back(std::move(sm));
+    }
+    return set;
+  };
+
+  const auto set_zero = build_gated_set(0.0f, -10.0f);
+  const auto set_high_t = build_gated_set(1.0f, 500.0f);
+  const auto set_active = build_gated_set(1.0f, -0.25f);
+  const auto dev_zero = crucible::FamilyDeviceAblation::Upload(set_zero, g.layers, g.hidden, true, "zero", g.LogicalApps());
+  const auto dev_active = crucible::FamilyDeviceAblation::Upload(set_active, g.layers, g.hidden, true, "active", g.LogicalApps());
+  const auto host_active = crucible::HostFamilyAblation::FromSet(set_active, g.layers, g.hidden, g.LogicalApps());
+
+  // Separate all-detector high-threshold set to verify 0-ULP stock invariance when gate never fires on live GPU.
+  crucible::AblationSet set_never = set_high_t;
+  for (auto& s : set_never.gated_sites) {
+    if (s.d.empty()) {
+      s.d = make_unit(uint32_t(1500 + s.index));
+      s.threshold = 500.0f;
+    }
+  }
+  const auto dev_never = crucible::FamilyDeviceAblation::Upload(set_never, g.layers, g.hidden, true, "never", g.LogicalApps());
+
+  const std::vector<int> prompt = {1, 3, 5, 7};
+  Inkling2DeviceState st_stock(g, 32), st_zero(g, 32), st_never(g, 32), st_abl(g, 32);
+  const auto l_stock = ForwardTokensGpu(dw, prompt, st_stock, ws, true);
+  const auto l_zero = ForwardTokensGpu(dw, prompt, st_zero, ws, true, nullptr, nullptr, ForwardLogitsMode::kAllRows, 0,
+                                       nullptr, nullptr, {}, crucible::MakeSingleRowAblationPass(&dev_zero, true));
+  const auto l_never = ForwardTokensGpu(dw, prompt, st_never, ws, true, nullptr, nullptr, ForwardLogitsMode::kAllRows, 0,
+                                        nullptr, nullptr, {}, crucible::MakeSingleRowAblationPass(&dev_never, true));
+  const auto l_abl = ForwardTokensGpu(dw, prompt, st_abl, ws, true, nullptr, nullptr, ForwardLogitsMode::kAllRows, 0,
+                                      nullptr, nullptr, {}, crucible::MakeSingleRowAblationPass(&dev_active, true));
+
+  // 1. 0-ULP stock invariance for w=0 and non-firing detector threshold.
+  assert(std::memcmp(l_stock.data(), l_zero.data(), l_stock.size() * sizeof(float)) == 0);
+  assert(std::memcmp(l_stock.data(), l_never.data(), l_stock.size() * sizeof(float)) == 0);
+  assert(MaxAbsDiff(l_stock, l_abl) > 1e-3f);
+
+  // 2. Host CPU reference parity vs GPU forward (FP32 non-bf16 for tight numeric tolerance).
+  {
+    Inkling2DeviceState st_gpu_f32(g, 32);
+    const auto gpu_f32 = ForwardTokensGpu(dw, prompt, st_gpu_f32, ws, false, nullptr, nullptr,
+                                          ForwardLogitsMode::kAllRows, 0, nullptr, nullptr, {},
+                                          crucible::MakeSingleRowAblationPass(&dev_active, true));
+    const auto cpu_f32 = ForwardTokens(host_w, prompt, nullptr, false, nullptr, &host_active);
+    const float diff = MaxAbsDiff(gpu_f32, cpu_f32);
+    assert(diff < 5e-4f);
+  }
+
+  // 3. Mixed multi-slot decode + HIP graph capture/replay + batched verify parity: slot 0 ablated, slot 1 stock.
+  hipStream_t stream = nullptr;
+  HIP_OK(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking));
+  Inkling2ForwardGraphs graphs(dw, 4);
+  Inkling2DeviceState bs0(g, 32), bs1(g, 32), bm0(g, 32), bm1(g, 32), bg0(g, 32), bg1(g, 32), solo_a(g, 32);
+  for (auto* s : {&bs0, &bm0, &bg0, &solo_a}) (void)ForwardTokensGpu(dw, prompt, *s, ws, true);
+  for (auto* s : {&bs1, &bm1, &bg1}) (void)ForwardTokensGpu(dw, {2, 4, 6}, *s, ws, true);
+
+  const auto batch_stock = ForwardSlotBatchGpu(dw, {9, 11}, {&bs0, &bs1}, ws, true, stream, ForwardLogitsMode::kAllRows);
+  const auto mixed_pass = crucible::MakeBatchAblationPass(&dev_active, std::vector<bool>{true, false});
+  const auto batch_mixed =
+      ForwardSlotBatchGpu(dw, {9, 11}, {&bm0, &bm1}, ws, true, stream, ForwardLogitsMode::kAllRows, {}, mixed_pass);
+  const auto graph_mixed =
+      graphs.ForwardSlots(dw, {9, 11}, {&bg0, &bg1}, ws, true, stream, ForwardLogitsMode::kAllRows, {}, mixed_pass);
+  const auto single_abl = ForwardTokensGpu(dw, {9}, solo_a, ws, true, nullptr, nullptr, ForwardLogitsMode::kAllRows, 0,
+                                           nullptr, nullptr, {}, crucible::MakeSingleRowAblationPass(&dev_active, true));
+  const size_t V = static_cast<size_t>(g.unpadded_vocab);
+  assert(std::memcmp(batch_stock.data() + V, batch_mixed.data() + V, V * sizeof(float)) == 0);
+  assert(std::memcmp(single_abl.data(), batch_mixed.data(), V * sizeof(float)) == 0);
+  assert(std::memcmp(batch_mixed.data(), graph_mixed.data(), 2 * V * sizeof(float)) == 0);
+
+  // 4. Batched multi-slot verify parity (kv_rows=3): slot 0 ablated, slot 1 stock.
+  Inkling2DeviceState vs0(g, 32), vs1(g, 32), solo_v0(g, 32), solo_v1(g, 32);
+  for (auto* s : {&vs0, &solo_v0}) (void)ForwardTokensGpu(dw, prompt, *s, ws, true);
+  for (auto* s : {&vs1, &solo_v1}) (void)ForwardTokensGpu(dw, {2, 4, 6}, *s, ws, true);
+  Inkling2VerifyStaging stg0(g, 4), stg1(g, 4), stg_s0(g, 4), stg_s1(g, 4);
+  const std::vector<int> vtok0 = {9, 10, 12};
+  const std::vector<int> vtok1 = {11, 13, 14};
+  std::vector<int> vtok_all = vtok0;
+  vtok_all.insert(vtok_all.end(), vtok1.begin(), vtok1.end());
+  const auto vpass = crucible::MakeBatchAblationPass(&dev_active, std::vector<bool>{true, true, true, false, false, false});
+  ForwardVerifySlotBatchOnDevice(dw, vtok_all, {&vs0, &vs1}, {&stg0, &stg1}, 3, ws, true, stream, {}, vpass);
+  std::vector<float> got_verify(6 * V);
+  HIP_OK(hipMemcpyAsync(got_verify.data(), ws.logits, got_verify.size() * sizeof(float), hipMemcpyDeviceToHost, stream));
+  HIP_OK(hipStreamSynchronize(stream));
+  const auto want_v0 = ForwardTokensGpu(dw, vtok0, solo_v0, ws, true, nullptr, stream, ForwardLogitsMode::kAllRows, 0,
+                                        nullptr, &stg_s0, {}, crucible::MakeSingleRowAblationPass(&dev_active, true));
+  const auto want_v1 = ForwardTokensGpu(dw, vtok1, solo_v1, ws, true, nullptr, stream, ForwardLogitsMode::kAllRows, 0,
+                                        nullptr, &stg_s1, {}, {});
+  assert(std::memcmp(want_v0.data(), got_verify.data(), 3 * V * sizeof(float)) == 0);
+  assert(std::memcmp(want_v1.data(), got_verify.data() + 3 * V, 3 * V * sizeof(float)) == 0);
+  HIP_OK(hipStreamDestroy(stream));
+  std::puts("PASS: TestInkling2GatedPostConvParity (0-ULP stock/never, CPU parity, mixed batch/graph/verify)");
+}
+
 int main() {
   TestPackedKvParity();
   TestInkling2Rank2AblationParity();
+  TestInkling2GatedPostConvParity();
   TestSlotBatchDecodeParity();
   TestAttentionPipeline();
   TestRouterOrdering();
