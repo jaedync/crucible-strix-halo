@@ -106,7 +106,9 @@ States with equal blocks share the block files, so the disk gets fewer bytes tha
 
 ## Where the state folder can be
 
-`serve` uses memory only unless you specify `--state-dir`. Setup suggests a folder only on a confirmed local SSD.
+`serve` uses memory only unless you specify `--state-dir`.
+`./crucible setup` defaults `--state-dir` to `~/.cache/crucible/states` on a confirmed local SSD for all five paged-KV families (`nemochonk`, `qwen4`, `flash-next`, `glm5`, `deepseek`), and keeps static-slot families (`inkling2`, `muse-glimmer`) in memory unless you pass `--state-dir`.
+`./crucible doctor` measures disk speed whenever `--state-dir` is enabled or a DeepSeek-V4.1 NVMe Engram model is selected.
 The state folder can be on any disk, also outside your home folder (for example a second, faster SSD).
 Set it with `./crucible setup --state-dir DIR`, or start the server with `--state-dir DIR`.
 The engine, setup, doctor and uninstall use the same rule:

@@ -58,13 +58,12 @@ curl -fsSL https://raw.githubusercontent.com/jaedync/crucible-strix-halo/main/in
 ```
 
 Use `--dir FOLDER` for a custom empty install folder, or `--dry-run` to preview checks without changes.
-Pass `--source-build` to skip prebuilt release binaries; full plugin source builds use [Build and test](BUILD.md).
+Pass `--source-build` to build `build/crucible` and the selected family's plugin (`build/lib/libcrucible_<family>.so`) from source; see [Build and test](BUILD.md).
 
 ## Path B: interactive setup and saved settings
 
 `./crucible serve` runs in the foreground and saves no configuration.
-Use `./crucible setup` to pick a model, configure sidecars, save settings in `.crucible/`, and run a test request.
-It can also install the systemd user service:
+Use `./crucible setup` to pick a model, configure sidecars, save settings in `.crucible/`, test the server, and optionally install the systemd service:
 
 ```sh
 ./crucible setup
@@ -92,6 +91,7 @@ Model: type a number, an alias or none [qwen4]:
 ...
 Turn on the abliterated mode (stock stays the default)? (y/N) [n]:
 Folder for the model files (31 GB) [~/.cache/huggingface/hub]:
+Folder for the conversation cache on the disk (type none to keep it in memory) [~/.cache/crucible/states]:
 Server port [8790]:
 Will other machines use this server? [no]:
 ```
@@ -110,13 +110,13 @@ Common setup options:
 - `--service yes|no`: install or skip the systemd user service (`--yes` alone does not install it).
 - `--abliterated yes|no`: opt-in [abliterated mode](ABLITERATED.md) for `nemochonk`, `qwen4`, `qwen4-5.05`, `flash-next`, or `flash-next-96g`.
 - `--nemo-trunk full-k54`: download the `1.88 GB` higher-precision trunk for `nemochonk` ([details](models/nemochonk.md#4-optional-sidecars)).
-- `--port N`, `--models-dir DIR`, `--state-dir DIR`, `--no-state-dir`, `--download-anyway`, `--dry-run`.
+- `--state-dir DIR`, `--no-state-dir`: disk KV cache (defaults to `~/.cache/crucible/states` on a local SSD for paged-KV models: `nemochonk`, `qwen4`, `flash-next`, `glm5`, `deepseek`).
+- `--port N`, `--models-dir DIR`, `--download-anyway`, `--dry-run` (all seven families download to the Hugging Face cache; existing legacy `models/` Flash-Next packs stay usable).
 - Python environment: `./crucible` uses only the system Python standard library; setup creates `.venv` only for `--ngram16` or Qwen `--abliterated`.
 
 ### LAN access and API keys
 
-Loopback (`127.0.0.1`) needs no API key.
-For LAN or remote access, create a mode `0600` key file with `./crucible api-key` and see [Remote access](REMOTE_ACCESS.md):
+Loopback (`127.0.0.1`) needs no API key; for LAN or remote access, create a mode `0600` key file with `./crucible api-key` and see [Remote access](REMOTE_ACCESS.md):
 
 ```sh
 ./crucible api-key                                                   # creates ~/.config/crucible/api-key
