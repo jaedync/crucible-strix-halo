@@ -63,11 +63,11 @@ This section defines what Crucible defends against and what stays outside its sc
 
 ### In scope (defended by Crucible)
 
-- **Browser DNS rebinding against a local server:** Crucible validates the `Host` header against `localhost`, `127.0.0.1`, `[::1]`, and the bind address when no API key is configured.
+- **Browser DNS rebinding against a local server:** When no API key is configured, Crucible validates the `Host` header. It allows only `localhost`, `127.0.0.1`, `[::1]`, and the bind address.
 - **Accidental public exposure and connection floods:** Crucible refuses public or wildcard binds without `--api-key-file` (outside Docker). It enforces constant-time API key digest checks, 10-second header timeouts, and per-address unauthenticated slot caps.
 - **Credential leakage in logs and headers:** Crucible hashes the API key at startup and rejects credential header names for `--client-request-id-header`. Telemetry lines (`crucible_turn`, `crucible_prefill`, `crucible_decode`, `crucible_error`) never log prompt or output text.
-- **Malformed or untrusted HTTP, JSON, tool, and sidecar inputs:** Crucible enforces `--max-body-mib` body caps, fail-closed JSON and safetensors parsers, file size limits, and SHA-256 verification on pinned downloads and sidecars.
-- **Symlink traversal and cross-process corruption in managed directories:** Crucible refuses symlinks and non-directories for `--state-dir` and `--models-dir`. It refuses symlinks and non-regular files for `--api-key-file`. Sibling eviction checks `flock`-backed `.lock` ownership (`engine/runtime/state_siblings.h`), and `uninstall` leaves foreign files intact.
+- **Malformed or untrusted HTTP, JSON, tool, and sidecar inputs:** Crucible enforces `--max-body-mib` body caps, file size limits, and fail-closed JSON and safetensors parsers. Pinned downloads and sidecars require matching SHA-256 digests.
+- **Symlink traversal and cross-process corruption in managed directories:** Crucible refuses symlinks and non-directories for `--state-dir` and `--draft-capture`, and refuses symlinks and non-regular files for `--api-key-file`. `crucible pull` rejects dangling `HF_HUB_CACHE` symlinks. Sibling eviction checks `flock`-backed `.lock` ownership (`engine/runtime/state_siblings.h`), and `uninstall` leaves foreign files intact.
 - **Cross-mode state leakage inside one server:** Crucible isolates prefix caches with SHA-256 `StateTenant` keys across stock, `-prime`, `--ablate`, router bias, and looped requests.
 
 ### Out of scope (operator responsibility)

@@ -10,8 +10,8 @@ Build the Rust `crucible` binary (`build/crucible`).
 Test both `build/crucible` and `./crucible` (`tools/crucible_cli/`) or `install.sh` against a temporary folder.
 
 - **Re-run preservation:** Run `./crucible setup` twice with saved settings (LAN bind, `::1`, API key, `--state-dir`). Press Enter and confirm every choice stays intact.
-- **Symlink and dangling paths:** Pass live, trailing-slash, and dangling symlinks to `--state-dir`, `--models-dir`, `--dir`, and `--api-key-file`. Confirm refusal without touching targets.
-- **Flag off and empty values:** Test `--model none`, `--conversation-cache-mib 0` with paged KV, and `--prefill 0` with `--ctx 1024`. Confirm zero `"None"` output and clean startup validation.
+- **Symlink and dangling paths:** Pass live, trailing-slash, and dangling symlinks to `--state-dir`, `--draft-capture`, `--api-key-file`, and `crucible api-key --path`. Pass a dangling symlink to `HF_HUB_CACHE` for `crucible pull`. Confirm refusal without touching targets.
+- **Flag off and zero values:** Test `--model none`, `--conversation-cache-mib 0` with paged KV, and `--prefill 0` with `--ctx 1024`. Confirm zero `"None"` output and clean startup validation.
 - **Uninstall safety:** Place foreign files in the install folder, beside `<state-dir>/kv_pages_v1/`, and in an external `HF_HUB_CACHE`. Run `uninstall --yes` and `uninstall --yes --remove-models`. Confirm foreign files and external caches stay intact.
 - **Terminal formatting:** Check interactive prompts wrap within 80 columns. Confirm non-TTY stdin fails cleanly when required answers are missing.
 
@@ -20,7 +20,7 @@ Test both `build/crucible` and `./crucible` (`tools/crucible_cli/`) or `install.
 Test streaming and non-streaming requests on `/v1/chat/completions`, `/v1/completions`, and `/v1/messages`.
 
 - **Mid-stream disconnect and cancel:** Abort clients during prefill, thinking, and tool calls. Confirm slots free within one second and later traffic flows.
-- **Think cap, pause, and retry edges:** Hit `thinking_budget` with a boundary stop token, a stop string inside a partial tool call, `--tool-call-retry` on and off, and preemption. Confirm no duplicate output and no decode past the cap.
+- **Think cap, pause, and retry edges:** Hit `thinking_budget` with a boundary stop token, a stop string inside a partial tool call, and preemption. Test `--tool-call-retry` on and off. Confirm no duplicate output and no decode past the cap.
 - **Queue fairness and `n > 1` forks:** Trigger `kv_pool_busy` and `constraint_pending` behind an older request. Confirm arrival order holds and only `cache_control: "auto"` requests fork.
 - **Hostile inputs:** Send oversized bodies, invalid UTF-8, wrong `Host` headers, and bad API keys on LAN binds. Test forbidden `--client-request-id-header` names (`Authorization`, `Cookie`, `x-api-key`).
 - **Tests and lint:** Run `cargo test --manifest-path rust/Cargo.toml`, `cargo clippy --manifest-path rust/Cargo.toml --all-targets -- -D warnings`, and scheduler property tests.
@@ -31,7 +31,7 @@ Test streaming and non-streaming requests on `/v1/chat/completions`, `/v1/comple
 - **Stock invariance:** Turn the new flag or addon off. Confirm 0-ULP identical output and stock fast-path dispatch.
 - **Hostile sidecars and checkpoints:** Feed truncated files, FIFOs, directories, oversized files, NaN/Inf weights, wrong shapes, and bad SHA-256 digests. Confirm clean rejection and zero crashes under ASan + UBSan.
 - **Concurrency and disk caps:** Run ASan + UBSan + TSan on `state_siblings`, `kv_page_pool`, and session tests. Verify `--state-disk-gib` holds under concurrent sibling writes and missing or foreign `.lock` files.
-- **GPU register and ABI gates:** Run `python3 tools/kernel_regs.py check-spills <plugin.so ...>` (`0` spills, `0` scratch) and `compare <base> <new> --strict`. Verify only `crucible_plugin_v1` exports. Measure paired A/B/B/A timings under the host performance power profile (`tools/repro/readme_rows.py --profile performance`).
+- **GPU register and ABI gates:** Run `python3 tools/kernel_regs.py check-spills <plugin.so ...>` (`0` spills, `0` scratch) and `compare <base> <new> --strict`. Verify only `crucible_plugin_v1` exports. Measure paired A/B/B/A timings under the host performance power profile (`tools/repro/readme_rows.py rows --profile performance ...`).
 
 ## 4. Release Packaging, CI, and Docker (`tools/build_release_plugins.sh`, `.ci/`, `Dockerfile*`)
 
