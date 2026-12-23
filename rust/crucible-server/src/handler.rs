@@ -1239,7 +1239,11 @@ impl<'s> Handler<'s> {
         let close = service.tokenizer.think_close_ids()?;
         let n = self.out().ids.len() as i64;
         let keep = (request.max_tokens - n).max(0) as usize;
-        let close = if service.tokenizer.flag("nemochonk") { shortest_close(close, keep) } else { close };
+        let end_id = match service.tokenizer.think_end_id() {
+            Value::Int(id) => Some(id),
+            _ => None,
+        };
+        let close = shortest_close(close, keep, end_id);
         let written: Vec<i64> = close.iter().take(keep).copied().collect();
         for token in &written {
             let t = *token;
@@ -1282,8 +1286,11 @@ impl<'s> Handler<'s> {
 }
 
 /// When the sentence leaves no answer token in room, the end token alone still lands the thought.
-fn shortest_close(mut close: Vec<i64>, room: usize) -> Vec<i64> {
+fn shortest_close(mut close: Vec<i64>, room: usize, end_id: Option<i64>) -> Vec<i64> {
     if close.len() > 1 && close.len() >= room {
+        if let Some(pos) = end_id.and_then(|e| close.iter().rposition(|&id| id == e)) {
+            return vec![close[pos]];
+        }
         close.drain(..close.len() - 1);
     }
     close

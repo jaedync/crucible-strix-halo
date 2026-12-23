@@ -166,14 +166,18 @@ fn a_stop_token_at_the_cap_never_starts_a_second_answer() {
 
 #[test]
 fn a_close_keeps_its_end_token_in_each_room() {
-    for (close, room, kept) in [
-        (vec![7, 8, 9], 4, vec![7, 8, 9]),
-        (vec![7, 8, 9], 3, vec![9]),
-        (vec![7, 8, 9], 0, vec![9]),
-        (vec![9], 0, vec![9]),
-        (vec![], 0, vec![]),
+    for (close, room, end_id, kept) in [
+        (vec![7, 8, 9], 4, None, vec![7, 8, 9]),
+        (vec![7, 8, 9], 3, None, vec![9]),
+        (vec![7, 8, 9], 0, None, vec![9]),
+        // Flash-Next close ends with `</think>` (8) followed by `\n\n` (9): keep `</think>`, not `\n\n`.
+        (vec![7, 8, 9], 3, Some(8), vec![8]),
+        (vec![7, 8, 9], 2, Some(8), vec![8]),
+        (vec![7, 8, 9], 4, Some(8), vec![7, 8, 9]),
+        (vec![9], 0, Some(9), vec![9]),
+        (vec![], 0, Some(8), vec![]),
     ] {
-        assert_eq!(shortest_close(close, room), kept, "{room}");
+        assert_eq!(shortest_close(close, room, end_id), kept, "{room} {end_id:?}");
     }
 }
 
@@ -187,4 +191,31 @@ fn a_nano_close_directly_after_the_marker_is_in_the_usage() {
         assert!(matches!(detail(&run, "reasoning_closed_at"), Some(Value::Int(1))), "{:?}", run.usage);
         assert_eq!(detail(&run, "reasoning_closed_by").unwrap().as_str(), Some("answer_room"));
     }
+}
+
+/// S2-F2: Flash-Next close ends with `</think>` followed by `\n\n`. Tight room must pick `</think>` (via `think_end_id`),
+/// not the trailing `\n\n`, and `thinking_answer_room=1` must leave room for both the close token and an answer token.
+#[test]
+fn flash_next_tight_room_keeps_think_end_token_not_trailing_newlines() {
+    let jobs = [turn(&["Plan.", "More."], "length"), turn(&["Answer.", EOS], "stop")];
+    let body = json(
+        r#"{"messages":[{"role":"user","content":"Go"}],"max_tokens":4,"enable_thinking":true,"stream":false}"#,
+    );
+    let seen = Submissions::default();
+    let opt = ServiceOptions { thinking_answer_room: Some(1), ..Default::default() };
+    let close = ["Time is up.\n", "</think>", "\n\n"];
+    let trace = serve_with(CHAT, &body, opt, |_| {
+        Jobs::new("qwen4", &jobs, &close, false, seen.clone()).with_think_end("</think>")
+    });
+    assert_eq!(seen.lock().unwrap().len(), 2, "must leave room for continuation answer");
+    let reply = json(&trace.writes.concat());
+    let msg = reply
+        .get("choices")
+        .and_then(Value::as_list)
+        .and_then(|c| c.first())
+        .and_then(|c| c.get("message"))
+        .and_then(Value::as_dict)
+        .unwrap();
+    assert_eq!(msg.get("content").and_then(Value::as_str), Some("Answer."), "{reply:?}");
+    assert_eq!(msg.get("reasoning_content").and_then(Value::as_str), Some("Plan.More."), "{reply:?}");
 }

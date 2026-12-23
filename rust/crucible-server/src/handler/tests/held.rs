@@ -256,11 +256,19 @@ fn a_client_that_leaves_a_held_slot_frees_it() {
 
 #[test]
 fn a_close_without_answer_room_frees_the_held_slot() {
-    // The close needs two tokens and one is left.
-    let body =
+    // S2-F2: thinking_answer_room=1 upgrades to 2 and shortens the close to the end token, so max_tokens=5 leaves 1 answer token.
+    let body_five =
         r#"{"model":"crucible","messages":[{"role":"user","content":"Go"}],"enable_thinking":true,"max_tokens":5}"#;
-    let old = exchange("", "/v1/chat/completions", body, -1, (1, 0));
-    let new = exchange("1", "/v1/chat/completions", body, -1, (1, 0));
+    let old = exchange("", "/v1/chat/completions", body_five, -1, (1, 0));
+    let new = exchange("1", "/v1/chat/completions", body_five, -1, (1, 0));
     assert_eq!(new.bodies, old.bodies);
-    assert_eq!((count(&new, "open"), count(&new, "append"), count(&new, "close")), (1, 0, 1), "{:?}", new.ops);
+    assert_eq!((count(&new, "open"), count(&new, "append"), count(&new, "close")), (1, 1, 0), "{:?}", new.ops);
+
+    // At max_tokens=2, one thinking token plus the shortened end token leaves zero room for an answer: free the held slot.
+    let body_two =
+        r#"{"model":"crucible","messages":[{"role":"user","content":"Go"}],"enable_thinking":true,"max_tokens":2}"#;
+    let old2 = exchange("", "/v1/chat/completions", body_two, -1, (1, 0));
+    let new2 = exchange("1", "/v1/chat/completions", body_two, -1, (1, 0));
+    assert_eq!(new2.bodies, old2.bodies);
+    assert_eq!((count(&new2, "open"), count(&new2, "append"), count(&new2, "close")), (1, 0, 1), "{:?}", new2.ops);
 }

@@ -594,9 +594,9 @@ impl Service {
         if !crate::response::opens_thinking(request, always) || !self.tokenizer.has("think_close_ids") {
             return None;
         }
-        // A positive reserve of these families must fit the close token and at least one answer token.
+        // A positive reserve must fit the close token and at least one answer token on all close-capable families.
         let room = match self.opt.thinking_answer_room {
-            Some(1) if always => Some(2),
+            Some(1) => Some(2),
             room => room,
         };
         thinking::think_cap(request.max_tokens, self.budget(request), room)

@@ -819,10 +819,11 @@ impl Harness {
         let arriving = self.shared.jobs.with_items(|q| q.iter().map(|j| 1 + j.siblings().len()).sum::<usize>());
         let waiting = b.waiting.len() + b.siblings.len() + b.paused.len() + arriving;
         assert_eq!(load, (b.active.len(), waiting), "HTTP load");
-        // The server took a continuation of a held slot without a reservation, so a refused append can pass the limit.
-        let appended = |job: &Arc<SchedJob>| self.jobs.iter().any(|t| t.appended && Arc::ptr_eq(&t.job, job));
-        let unreserved: i64 = b.waiting.iter().filter(|j| appended(j)).map(|j| j.ids_len()).sum();
-        assert!(self.shared.pending_tokens() - unreserved <= self.limit);
+        // S2-F6: serve_held enforces WAITING_LIMIT and admission headroom on fallback, so pending never exceeds limit.
+        assert!(self.shared.pending_tokens() <= self.limit);
+        if b.kept.is_empty() {
+            assert!(b.waiting.len() <= super::batch::WAITING_LIMIT);
+        }
         assert!(b.active.len() <= self.contexts.len());
     }
 
@@ -921,11 +922,16 @@ impl Harness {
                     assert_eq!(int_of(terminal.get("completion_tokens")), Some(tracked.max_tokens));
                     assert_eq!(tokens.len() as i64, tracked.max_tokens);
                 }
-                _ => assert!(
-                    self.died || tracked.rejected || (tracked.dead_end && tracked.max_tokens > 1),
-                    "job {} failed without a cause: {terminal:?}",
-                    tracked.tag
-                ),
+                _ => {
+                    let append_overflow = tracked.appended
+                        && terminal.get("error").and_then(Value::as_str)
+                            == Some("The batch request queue is full. Try again later.");
+                    assert!(
+                        self.died || tracked.rejected || append_overflow || (tracked.dead_end && tracked.max_tokens > 1),
+                        "job {} failed without a cause: {terminal:?}",
+                        tracked.tag
+                    );
+                }
             }
         }
         if self.failed.is_none() {

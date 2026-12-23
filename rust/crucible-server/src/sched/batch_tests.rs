@@ -350,7 +350,11 @@ fn nano_branch_waits_for_the_exact_system_cut_not_a_whole_pass() {
     let mut s = scripted();
     s.batch.shared.config_mut().model.arch = "nemochonk".into();
     s.batch.prefix_grid = Some(1);
-    let options = SubmitOptions { cache_prefix_tokens: Some(Value::Int(513)), ..SubmitOptions::new() };
+    let options = SubmitOptions {
+        cache_prefix_tokens: Some(Value::Int(514)),
+        shared_prefix_tokens: Some(Value::Int(513)),
+        ..SubmitOptions::new()
+    };
     let job = |token| {
         let mut ids = vec![7; 513];
         ids.push(token);
@@ -366,6 +370,47 @@ fn nano_branch_waits_for_the_exact_system_cut_not_a_whole_pass() {
     assert!(s.batch.wait_for_prefix(&consumer));
     s.batch.active.get_mut(&1).unwrap().prefilled = 513;
     assert!(!s.batch.wait_for_prefix(&consumer));
+}
+
+#[test]
+fn nemochonk_prefix_admission_uses_shared_prefix_and_respects_min_cut() {
+    use super::backend::build_job;
+    let mut s = scripted();
+    s.batch.shared.config_mut().model.arch = "nemochonk".into();
+    s.batch.prefix_grid = Some(1);
+    s.batch.prefix_min_cut = 300;
+    let ids = vec![7; 400];
+    // cache_prefix_tokens alone must not create a cut on NemoChonk.
+    let cache_only = build_job(
+        &s.batch.shared,
+        &ids,
+        &request(1),
+        &SubmitOptions { cache_prefix_tokens: Some(Value::Int(350)), ..SubmitOptions::new() },
+    )
+    .unwrap();
+    assert_eq!(s.batch.plan_prefix(&cache_only), (0, None));
+    // shared_prefix_tokens below prefix_min_cut is skipped.
+    let too_short = build_job(
+        &s.batch.shared,
+        &ids,
+        &request(1),
+        &SubmitOptions { shared_prefix_tokens: Some(Value::Int(299)), ..SubmitOptions::new() },
+    )
+    .unwrap();
+    assert_eq!(s.batch.plan_prefix(&too_short), (0, None));
+    // shared_prefix_tokens >= max(256, prefix_min_cut) is used.
+    let ok = build_job(
+        &s.batch.shared,
+        &ids,
+        &request(1),
+        &SubmitOptions {
+            cache_prefix_tokens: Some(Value::Int(400)),
+            shared_prefix_tokens: Some(Value::Int(320)),
+            ..SubmitOptions::new()
+        },
+    )
+    .unwrap();
+    assert_eq!(s.batch.plan_prefix(&ok), (320, None));
 }
 
 #[test]
@@ -3819,4 +3864,123 @@ fn routed_resume_names_its_pause() {
         let open = seen.lock().unwrap().clone().expect("open sent");
         assert_eq!(int_of(open.get("request").and_then(|r| r.get("pause_id"))), expected);
     }
+}
+
+#[test]
+fn kept_slot_return_unblocks_kv_pool_and_bumps_completion_epoch() {
+    // Expired or gone kept slot return to free_contexts must unblock kv_pool_blocked and advance completion_epoch.
+    let mut s = scripted();
+    s.clock.set(100.0);
+    s.batch.kv_pool_blocked = true;
+    s.batch.completion_epoch = 3;
+    let first = job(r#"{"ids":[1,2],"max_tokens":4}"#);
+    s.batch.kept.insert(first.key(), (first.clone(), 2048, 0.0));
+    assert!(s.batch.admit().unwrap());
+    assert!(s.batch.kept.is_empty());
+    assert_eq!(s.batch.free_contexts, vec![2048]);
+    assert!(!s.batch.kv_pool_blocked);
+    assert_eq!(s.batch.completion_epoch, 4);
+
+    // Kept successor whose need exceeds all free+kept slots also returns slot_context cleanly.
+    let mut s2 = scripted();
+    s2.clock.set(1.0);
+    s2.batch.kv_pool_blocked = true;
+    s2.batch.completion_epoch = 7;
+    let first2 = job(r#"{"ids":[1,2],"max_tokens":4}"#);
+    let follow2 = SchedJob::from_parts(crate::sched::job::JobParts {
+        after: Some(first2.clone()),
+        ..crate::sched::job::JobParts::new(
+            crate::dict! {"ids" => crate::pyval::ints(&[1; 100]), "max_tokens" => 4000_i64},
+            0.0,
+        )
+    });
+    s2.batch.kept.insert(first2.key(), (first2.clone(), 2048, 0.0));
+    s2.batch.waiting.push_back(follow2.clone());
+    assert!(s2.batch.admit().unwrap());
+    assert!(s2.batch.kept.is_empty());
+    assert_eq!(s2.batch.free_contexts, vec![2048]);
+    assert!(!s2.batch.kv_pool_blocked);
+    assert_eq!(s2.batch.completion_epoch, 8);
+}
+
+#[test]
+fn paused_job_blocks_only_fitting_ready_slots() {
+    use crate::sched::batch::PausedJob;
+
+    // 1. A paused job requiring a larger slot (8192) must not block a short waiting job from taking a 2048 slot.
+    let mut s = scripted();
+    s.batch.free_contexts = vec![2048];
+    s.batch.completion_epoch = 1;
+    let big_paused = job(r#"{"ids":[1,2,3],"max_tokens":8190}"#);
+    s.batch.paused.push_back(PausedJob {
+        job: big_paused,
+        original_prompt_len: 3,
+        original_max_tokens: 8190,
+        generated_tokens: vec![10],
+        paused_at: 0.0,
+        paused_count: 1,
+        paused_epoch: 1,
+        original_request_id: 1,
+        paused_generation: 1,
+    });
+    let short_wait = job(r#"{"ids":[4,5],"max_tokens":16}"#);
+    s.batch.shared.add_pending(short_wait.ids_len());
+    s.batch.waiting.push_back(short_wait.clone());
+    s.batch.open_stub = Some(Box::new(|_, slot| {
+        assert_eq!(slot, 2048);
+        true
+    }));
+    assert!(s.batch.admit().unwrap(), "short job should use 2048 slot while paused job needs 8192");
+    assert!(s.batch.waiting.is_empty());
+
+    // 2. A paused job waiting in compile_waits must not block a waiting job from taking a free 2048 slot.
+    let mut s2 = scripted();
+    s2.clock.set(1.0);
+    s2.batch.free_contexts = vec![2048];
+    s2.batch.completion_epoch = 2;
+    let compiling = job(r#"{"ids":[1,2],"max_tokens":16}"#);
+    s2.batch.compile_waits.insert(compiling.key(), (0.5, 5.0));
+    s2.batch.paused.push_back(PausedJob {
+        job: compiling,
+        original_prompt_len: 2,
+        original_max_tokens: 16,
+        generated_tokens: vec![10],
+        paused_at: 0.0,
+        paused_count: 1,
+        paused_epoch: 1,
+        original_request_id: 1,
+        paused_generation: 1,
+    });
+    let wait2 = job(r#"{"ids":[4,5],"max_tokens":16}"#);
+    s2.batch.shared.add_pending(wait2.ids_len());
+    s2.batch.waiting.push_back(wait2);
+    s2.batch.open_stub = Some(Box::new(|_, slot| {
+        assert_eq!(slot, 2048);
+        true
+    }));
+    assert!(s2.batch.admit().unwrap(), "waiting job should proceed while paused job is in compile_waits");
+
+    // 3. A resumable paused job that fits 2048 (waiting on completion_epoch while active is busy) still blocks 2048.
+    let mut s3 = scripted();
+    s3.batch.free_contexts = vec![2048];
+    s3.batch.completion_epoch = 1;
+    let active_job = job(r#"{"ids":[9],"max_tokens":8}"#);
+    s3.batch.active.insert(1, LiveRequest::new(active_job));
+    let ready_paused = job(r#"{"ids":[1,2],"max_tokens":16}"#);
+    s3.batch.paused.push_back(PausedJob {
+        job: ready_paused,
+        original_prompt_len: 2,
+        original_max_tokens: 16,
+        generated_tokens: vec![10],
+        paused_at: 0.0,
+        paused_count: 1,
+        paused_epoch: 1,
+        original_request_id: 2,
+        paused_generation: 1,
+    });
+    let wait3 = job(r#"{"ids":[4,5],"max_tokens":16}"#);
+    s3.batch.shared.add_pending(wait3.ids_len());
+    s3.batch.waiting.push_back(wait3);
+    s3.batch.open_stub = Some(Box::new(|_, _| panic!("must not steal slot from resumable paused job")));
+    assert!(!s3.batch.admit().unwrap(), "resumable paused job fitting 2048 must still block waiting job");
 }

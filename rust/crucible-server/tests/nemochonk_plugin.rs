@@ -841,9 +841,10 @@ fn nemochonk_tool_choice_none_constrains_tool_tokens_when_compatible() {
         assert_eq!(excluded, vec![9, 32]);
     }
 
-    // Compatible guards: stop strings, response_format, enable_thinking, non-structured engine, and non-NemoChonk.
+    // S2-F5: stop strings stay active alongside the NemoChonk tool-token exclusion mask.
     let with_stop = validate_with(r#", "tool_choice":"none", "stop":["DONE"]"#, Some("nemochonk"), true).unwrap();
-    assert!(with_stop.constraint.is_none());
+    let expected_mask = crucible_server::structured::nemochonk::forbid_tool_tokens().unwrap();
+    assert!(with_stop.constraint.as_ref().is_some_and(|c| crucible_chat::value::py_eq(c, &expected_mask)));
     assert_eq!(with_stop.stop, vec!["DONE"]);
 
     for (thinking, want_reasoning) in [(true, 1i64), (false, 0i64)] {

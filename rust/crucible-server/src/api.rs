@@ -1088,7 +1088,6 @@ pub(crate) fn validate_with_recipe(
         && kind == "chat"
         && o.structured
         && choice.as_str() == Some("none")
-        && stop.is_empty()
         && top == 0
     {
         constraint = Some(crate::structured::nemochonk::forbid_tool_tokens()?);
@@ -1189,5 +1188,36 @@ mod tests {
         assert_eq!(check(crate::dict! {"prompt" => "a", "temperature" => 0}), 5);
         assert_eq!(check(crate::dict! {"prompt" => "a", "temperature" => 0.01}), 3);
         assert_eq!(check(crate::dict! {"prompt" => "a", "temperature" => 1, "spec" => 5}), 5);
+    }
+
+    #[test]
+    fn nemochonk_tool_choice_none_keeps_tool_mask_with_user_stop_strings() {
+        let mut options = ValidateOptions::new("nemochonk");
+        options.structured = true;
+        options.call_form = Some("nemochonk".into());
+        let body = crate::dict! {
+            "messages" => vec![Value::Dict(crate::dict! {"role" => "user", "content" => "hi"})],
+            "tool_choice" => "none",
+            "stop" => vec![Value::str("END")],
+        };
+        let req = validate_request(&Value::Dict(body), "chat", &options).unwrap();
+        assert_eq!(req.stop, vec!["END"]);
+        let expected = crate::structured::nemochonk::forbid_tool_tokens().unwrap();
+        assert!(
+            req.constraint.as_ref().is_some_and(|c| crucible_chat::value::py_eq(c, &expected)),
+            "expected forbid_tool_tokens mask even with stop strings, got {:?}",
+            req.constraint
+        );
+
+        // When structured output is disabled on the engine, constraint stays None.
+        let mut unstructured = options.clone();
+        unstructured.structured = false;
+        let body_unstructured = crate::dict! {
+            "messages" => vec![Value::Dict(crate::dict! {"role" => "user", "content" => "hi"})],
+            "tool_choice" => "none",
+            "stop" => vec![Value::str("END")],
+        };
+        let req_unstructured = validate_request(&Value::Dict(body_unstructured), "chat", &unstructured).unwrap();
+        assert!(req_unstructured.constraint.is_none());
     }
 }
