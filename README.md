@@ -89,8 +89,8 @@ Charts follow the 1 to 5 table order above.
 
 ## Prime and abliterated modes
 
-- **Prime mode (`<model>-prime`):** Built in and enabled by default on NemoChonk, Qwen 4, and Flash Next, with no extra download. It widens active MoE experts during thinking and applies verified phase sampling, then returns to native routing for answers ([per-model guide](docs/PRIME.md)).
-- **Abliterated mode (`--ablate <file>`):** Opt in and off by default. Pass a small sidecar file to serve both stock `<model>` and `<model>-ablit` (or `<model>-prime-ablit`) in one process with isolated prefix caches ([sidecars and setup](docs/ABLITERATED.md)).
+- **Prime mode (`<model>-prime`):** Built in and enabled by default on NemoChonk, Qwen 4 35B, and Flash Next, with no extra download. It widens active MoE experts during thinking and applies verified phase sampling, then returns to native routing for answers ([per-model guide](docs/PRIME.md)).
+- **Abliterated mode (`--ablate <file>`):** Opt in and off by default. Pass a sidecar file to enable it. One process serves stock `<model>` and `<model>-ablit` (or `<model>-prime-ablit`) with isolated prefix caches ([sidecars and setup](docs/ABLITERATED.md)).
 
 ## Read more
 
