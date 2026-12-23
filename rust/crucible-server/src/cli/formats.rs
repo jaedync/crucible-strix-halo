@@ -38,6 +38,46 @@ pub const INKLING2_MTP_SLIDING_LAYERS: i64 = 2;
 pub const INKLING2_MTP_FULL_LAYERS: i64 = 1;
 pub const INKLING2_MTP_BLOCK_SIZE: i64 = 8;
 
+// ---- muse_glimmer_format ----
+pub const MUSE_GLIMMER_MODEL_TYPE: &str = "muse_glimmer";
+pub const MUSE_GLIMMER_TEXT_MODEL_TYPE: &str = "muse_glimmer_text";
+pub const MUSE_GLIMMER_ENGINE_NAME: &str = "crucible-muse-glimmer";
+pub const MUSE_GLIMMER_MODEL_NAME: &str = "muse-glimmer-1.5-30b";
+pub const MUSE_GLIMMER_HIDDEN_SIZE: i64 = 6656;
+pub const MUSE_GLIMMER_NUM_LAYERS: i64 = 52;
+pub const MUSE_GLIMMER_KV_HEADS: i64 = 2;
+pub const MUSE_GLIMMER_HEAD_DIM: i64 = 128;
+pub const MUSE_GLIMMER_SLIDING_WINDOW: i64 = 2048;
+pub const MUSE_GLIMMER_MAX_POSITION_EMBEDDINGS: i64 = 1_048_576;
+
+/// Validated Meta Muse-Glimmer-1.5-30B (`muse_glimmer`) config.json fields for CLI discovery and UMA fit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MuseGlimmerConfig {
+    pub hidden_size: i64,
+    pub num_hidden_layers: i64,
+    pub total_full_layers: i64,
+    pub total_sliding_layers: i64,
+    pub kv_heads: i64,
+    pub head_dim: i64,
+    pub sliding_window: i64,
+    pub max_position_embeddings: i64,
+}
+
+impl MuseGlimmerConfig {
+    pub fn model_15_30b() -> Self {
+        MuseGlimmerConfig {
+            hidden_size: MUSE_GLIMMER_HIDDEN_SIZE,
+            num_hidden_layers: MUSE_GLIMMER_NUM_LAYERS,
+            total_full_layers: 13,
+            total_sliding_layers: 39,
+            kv_heads: MUSE_GLIMMER_KV_HEADS,
+            head_dim: MUSE_GLIMMER_HEAD_DIM,
+            sliding_window: MUSE_GLIMMER_SLIDING_WINDOW,
+            max_position_embeddings: MUSE_GLIMMER_MAX_POSITION_EMBEDDINGS,
+        }
+    }
+}
+
 /// Validated Inkling 2 Mini (`inkling2_loop`) config.json fields used by CLI discovery and 1M UMA memory fit.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Inkling2Config {
@@ -937,6 +977,67 @@ pub fn is_qwen4(checkpoint: &Path) -> bool {
 pub fn is_inkling2(checkpoint: &Path) -> bool {
     let Ok(Value::Dict(config)) = read_json(&checkpoint.join("config.json")) else { return false };
     config.get("model_type").and_then(Value::as_str) == Some(INKLING2_MODEL_TYPE)
+}
+
+/// is_muse_glimmer: config.json names top-level or text_config model_type `"muse_glimmer"` / `"muse_glimmer_text"`.
+pub fn is_muse_glimmer(checkpoint: &Path) -> bool {
+    let Ok(Value::Dict(config)) = read_json(&checkpoint.join("config.json")) else { return false };
+    if let Some(mt) = config.get("model_type").and_then(Value::as_str) {
+        if mt == MUSE_GLIMMER_MODEL_TYPE || mt == MUSE_GLIMMER_TEXT_MODEL_TYPE {
+            return true;
+        }
+    }
+    config
+        .get("text_config")
+        .and_then(Value::as_dict)
+        .and_then(|t| t.get("model_type"))
+        .and_then(Value::as_str)
+        .is_some_and(|mt| mt == MUSE_GLIMMER_MODEL_TYPE || mt == MUSE_GLIMMER_TEXT_MODEL_TYPE)
+}
+
+/// Parse and validate Muse-Glimmer-1.5 config.json fields for CLI startup and UMA memory fit.
+pub fn muse_glimmer_config(checkpoint: &Path) -> Result<MuseGlimmerConfig, String> {
+    let Ok(Value::Dict(config)) = read_json(&checkpoint.join("config.json")) else {
+        return Err(format!("checkpoint {} is not a muse_glimmer model", checkpoint.display()));
+    };
+    if !is_muse_glimmer(checkpoint) {
+        return Err(format!("checkpoint {} is not a muse_glimmer model", checkpoint.display()));
+    }
+    let text_cfg = match config.get("text_config") {
+        None | Some(Value::Null) => &config,
+        Some(Value::Dict(t)) => t,
+        Some(_) => return Err("muse_glimmer text_config must be an object or null".into()),
+    };
+    let hidden_size = require_inkling2_int(text_cfg, "hidden_size", MUSE_GLIMMER_HIDDEN_SIZE)?;
+    let num_layers = require_inkling2_int(text_cfg, "num_hidden_layers", MUSE_GLIMMER_NUM_LAYERS)?;
+    let kv_heads = require_inkling2_int(text_cfg, "num_key_value_heads", MUSE_GLIMMER_KV_HEADS)?;
+    let head_dim = require_inkling2_int(text_cfg, "head_dim", MUSE_GLIMMER_HEAD_DIM)?;
+    let sliding_window = require_inkling2_int(text_cfg, "sliding_window", MUSE_GLIMMER_SLIDING_WINDOW)?;
+    let max_pos = require_inkling2_int(text_cfg, "max_position_embeddings", MUSE_GLIMMER_MAX_POSITION_EMBEDDINGS)?;
+    if hidden_size <= 0 || !(1..=1024).contains(&num_layers) || kv_heads <= 0 || head_dim <= 0 {
+        return Err("muse_glimmer text_config dimensions must be positive".into());
+    }
+    if sliding_window <= 0 || max_pos <= 0 || max_pos > MUSE_GLIMMER_MAX_POSITION_EMBEDDINGS {
+        return Err(format!(
+            "muse_glimmer requires sliding_window > 0 and max_position_embeddings in [1, 1048576], got {max_pos}"
+        ));
+    }
+    let total_full = if let Some(Value::List(types)) = text_cfg.get("layer_types") {
+        types.iter().filter(|v| v.as_str() == Some("full_attention")).count() as i64
+    } else {
+        num_layers / 4
+    };
+    let total_sliding = (num_layers - total_full).max(0);
+    Ok(MuseGlimmerConfig {
+        hidden_size,
+        num_hidden_layers: num_layers,
+        total_full_layers: total_full,
+        total_sliding_layers: total_sliding,
+        kv_heads,
+        head_dim,
+        sliding_window,
+        max_position_embeddings: max_pos,
+    })
 }
 
 fn require_inkling2_int(cfg: &crucible_chat::Dict, key: &str, default: i64) -> Result<i64, String> {
@@ -1944,6 +2045,9 @@ pub fn tower_fault(checkpoint: &Path) -> Option<&'static str> {
     }
     if is_inkling2(checkpoint) {
         return Some(crate::vision::INKLING2_TOWER_MISSING);
+    }
+    if is_muse_glimmer(checkpoint) {
+        return Some(crate::vision::MUSE_GLIMMER_TOWER_MISSING);
     }
     if is_deepseekv41(checkpoint) {
         return match deepseekv41_config(checkpoint) {

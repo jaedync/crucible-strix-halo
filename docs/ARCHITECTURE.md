@@ -94,6 +94,7 @@ Each module has one row in the table.
 | `engine/layers/kernels/` | layers/kernels | 2 | `engine/layers/kernels/README.md` | Prefill GDN, QSA, HC, MoE, vision device code |
 | `engine/model/flashnext/` | model/flashnext | 3 | `engine/model/flashnext/README.md` | Config, weights, tensor names, state layout |
 | `engine/model/inkling2/` | model/inkling2 | 3 | `engine/model/inkling2/README.md` | Inkling 2 Mini geometry, pack validation, CPU oracle, state layout |
+| `engine/model/muse_glimmer/` | model/muse_glimmer | 3 | `engine/model/muse_glimmer/README.md` | Meta Muse-Glimmer-1.5-30B geometry, EXL3/dense CPU oracle, Wave32 HIP kernels, and DFlash 2 drafter |
 | `engine/model/glm5next/` | model/glm5next | 3 | `engine/model/glm5next/README.md` | GLM-5.3-Flash geometry, config validation, 128 GB UMA planner, CPU text and vision reference |
 | `engine/model/deepseekv41/` | model/deepseekv41 | 3 | `engine/model/deepseekv41/README.md` | DeepSeek-V4.1-Flash geometry, config validation, 128 GiB UMA planner, SSD Engram reader, CPU reference, and Wave32 HIP kernels |
 | `engine/model/nemochonk/` | model/nemochonk | 3 | `engine/model/nemochonk/README.md` | Nano Preview checkpoint, text model, MTP, CPU reference and HIP kernels |

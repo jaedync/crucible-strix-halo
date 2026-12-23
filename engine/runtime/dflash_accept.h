@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 #include <algorithm>
+#include <cmath>
 #include <span>
 #include <stdexcept>
 #include <vector>
@@ -31,7 +32,9 @@ inline int Walk(const Window& window, Draw draw, Emit emit) {
 // Accept the draft token when u * q(x) < p(x). On reject, sample from max(p - q, 0) / Z.
 template<class Uniform>
 inline bool DFlashAcceptDraft(float p_draft_token, float q_draft_token, Uniform u) {
-  return u * q_draft_token < p_draft_token;
+  const double ud = static_cast<double>(u);
+  if (!(std::isfinite(p_draft_token) && std::isfinite(q_draft_token) && std::isfinite(ud))) return false;
+  return ud * static_cast<double>(q_draft_token) < static_cast<double>(p_draft_token);
 }
 
 // Residual distribution over the vocab, unnormalized: max(p[v] - q(v), 0). Returns Z (its sum).
@@ -42,7 +45,7 @@ inline double DFlashResidual(const float* p, int vocab, const int* cand_ids, con
   for (int c = 0; c < K; ++c) (*out)[size_t(cand_ids[c])] -= q_row[c];
   double z = 0.0;
   for (auto& x : *out) {
-    x = std::max(x, 0.0);
+    x = x > 0.0 ? x : 0.0;
     z += x;
   }
   return z;
@@ -54,23 +57,49 @@ inline double DFlashResidual(const float* p, int vocab, const int* cand_ids, con
 inline int RejectSample(std::span<const float> p, std::span<const int> ids,
                         std::span<const float> q, int choice, double accept,
                         double replacement, std::vector<double>& residual) {
-  if (ids.size() != q.size() || size_t(choice) >= q.size() || !(q[choice] > 0))
+  if (p.empty() || ids.size() != q.size() || size_t(choice) >= q.size() ||
+      !(std::isfinite(q[choice]) && q[choice] > 0.0f))
     throw std::invalid_argument("invalid sparse draft choice");
+  if (!(std::isfinite(accept) && accept >= 0.0 && accept <= 1.0) ||
+      !(std::isfinite(replacement) && replacement >= 0.0 && replacement <= 1.0))
+    throw std::invalid_argument("invalid uniform draw");
   for (size_t i = 0; i < ids.size(); ++i) {
     if (size_t(ids[i]) >= p.size()) throw std::out_of_range("draft candidate outside vocabulary");
+    if (!(std::isfinite(q[i]) && q[i] >= 0.0f)) throw std::invalid_argument("invalid sparse draft probability");
     if (std::find(ids.begin(), ids.begin() + i, ids[i]) != ids.begin() + i)
       throw std::invalid_argument("duplicate sparse draft candidate");
   }
+  for (float pv : p) {
+    if (!(std::isfinite(pv) && pv >= 0.0f)) throw std::invalid_argument("invalid target probability");
+  }
   if (DFlashAcceptDraft(p[ids[choice]], q[choice], accept)) return ids[choice];
   const double z = DFlashResidual(p.data(), int(p.size()), ids.data(), q.data(), int(q.size()), &residual);
-  double point = replacement * z;
-  int last = -1;
-  for (int v = 0; v < int(p.size()); ++v) {
-    if (residual[v] > 0) last = v;
-    point -= residual[v];
-    if (point < 0) return v;
+  if (z > 0.0) {
+    double point = replacement * z;
+    int last = -1;
+    for (int v = 0; v < int(p.size()); ++v) {
+      if (residual[v] > 0.0) last = v;
+      point -= residual[v];
+      if (point < 0.0) return v;
+    }
+    if (last >= 0) return last;
   }
-  if (last < 0) throw std::domain_error("empty rejection residual");
-  return last;
+  // 1-ULP rounding between normalized float32 distributions can leave p <= q everywhere after
+  // rejecting u * q >= p. Sample from p itself so zero-mass tokens stay impossible.
+  double total_p = 0.0;
+  int last_p = -1;
+  for (int v = 0; v < int(p.size()); ++v) {
+    if (p[v] > 0.0f) {
+      total_p += double(p[v]);
+      last_p = v;
+    }
+  }
+  if (!(total_p > 0.0) || last_p < 0) throw std::domain_error("empty rejection residual");
+  double point = replacement * total_p;
+  for (int v = 0; v < int(p.size()); ++v) {
+    point -= double(p[v]);
+    if (point < 0.0) return v;
+  }
+  return last_p;
 }
 }  // namespace crucible::dflash

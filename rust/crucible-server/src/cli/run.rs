@@ -425,6 +425,30 @@ fn hy4_start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Family, Ear
             family.model = ModelFamily::Inkling;
             return Ok(family);
         }
+        if formats::is_muse_glimmer(&ckpt) {
+            let info = formats::muse_glimmer_config(&ckpt).map_err(|msg| m.error(&msg))?;
+            if args.get("dflash").str().is_some() && args.flag("serial") {
+                return Err(m.error("Muse-Glimmer DFlash requires the batch plugin. Remove --serial."));
+            }
+            if args.get("lora").str().is_some() {
+                return Err(m.error("--lora is only supported for Flash-Next and Qwen4 MoE checkpoints"));
+            }
+            if args.str("ablate").is_some() || args.str("ablate_mode").is_some() {
+                return Err(m.error("--ablate is not supported for Muse-Glimmer checkpoints"));
+            }
+            if let Some(dt @ ("q8" | "q8-q4_1")) = args.str("kv_cache_dtype").as_deref() {
+                return Err(m.error(&format!("--kv-cache-dtype {dt} is only supported for Qwen4 MoE and Flash-Next checkpoints")));
+            }
+            if args.get("engine").is_none() {
+                args.set("engine", Arg::Str(path_text(build.join(formats::MUSE_GLIMMER_ENGINE_NAME))));
+            }
+            if args.str("model_name").unwrap_or_default().is_empty() {
+                args.set("model_name", Arg::Str(formats::MUSE_GLIMMER_MODEL_NAME.into()));
+            }
+            family.native_positions = info.max_position_embeddings;
+            family.model = ModelFamily::MuseGlimmer;
+            return Ok(family);
+        }
         if formats::is_qwen4_dense(&ckpt) {
             let info = formats::qwen4_dense_config(&ckpt).map_err(|msg| m.error(&msg))?;
             if args.get("dflash").str().is_some() {
@@ -827,16 +851,21 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
     let short_streams = args.int("short_streams").unwrap_or(0);
     if kv_idle_seconds.is_some() || kv_min_segments != 0 {
         let fixed_slots = static_backend || short_streams != 0;
-        if serial || matches!(family.model, ModelFamily::Hy4 | ModelFamily::Inkling) || (qsa && fixed_slots) {
+        if serial
+            || matches!(family.model, ModelFamily::Hy4 | ModelFamily::Inkling | ModelFamily::MuseGlimmer)
+            || (qsa && fixed_slots)
+        {
             return Err(m.error("--kv-idle-shrink-seconds and --kv-min-segments require a paged KV pool"));
         }
     }
     let short_ctx = args.int("short_ctx").unwrap_or(0);
     let streams = args.int("streams");
-    if args.flag("dflash_tree")
-        && (family.model != ModelFamily::Inkling || args.str("dflash").is_none() || streams != Some(1))
-    {
-        return Err(m.error("--dflash-tree requires Inkling 2, --dflash and --streams 1"));
+    if args.flag("dflash_tree") {
+        let valid_inkling = family.model == ModelFamily::Inkling && args.str("dflash").is_some() && streams == Some(1);
+        let valid_muse = family.model == ModelFamily::MuseGlimmer && args.str("dflash").is_some();
+        if !valid_inkling && !valid_muse {
+            return Err(m.error("--dflash-tree requires Inkling 2 (--streams 1) or Muse-Glimmer with --dflash"));
+        }
     }
     if (short_streams != 0 || short_ctx != 0)
         && (serial || !(0 < short_streams && Some(short_streams) < streams) || !(0 < short_ctx && short_ctx < ctx))
@@ -1146,7 +1175,12 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
     if let Some(fp) = &expert_fingerprint {
         engine_options.extend(["--dsv41-expert-fingerprint".into(), fp.clone()]);
     }
-    if serial && !matches!(family.model, ModelFamily::Glm | ModelFamily::Inkling | ModelFamily::DeepseekV41) {
+    if serial
+        && !matches!(
+            family.model,
+            ModelFamily::Glm | ModelFamily::Inkling | ModelFamily::MuseGlimmer | ModelFamily::DeepseekV41
+        )
+    {
         engine_options.extend(["--mtp-prefix".into(), mtp_window.to_string()]);
     }
     engine_options.extend(family.hy4_engine_options.iter().cloned());

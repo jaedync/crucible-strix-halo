@@ -30,6 +30,11 @@ RUN cmake -S . -B build/qwen4 -G Ninja -DGPU_ARCH=gfx1151 -DQWEN4_MODEL_TARGET=O
       *) ninja -C build/flashnext -j "${BUILD_JOBS}" crucible_plugin_nemochonk \
          && cp build/flashnext/lib/libcrucible_nemochonk.so /opt/crucible/lib/crucible/ ;; \
     esac \
+ && case "$CRUCIBLE_VERSION" in \
+      v0.44.2[7-9]|v0.44.3[0-3]|v0.45.[01]|v0.46.[0-8]|v0.47.0|v0.48.[01]|v0.49.0|v0.50.0|v0.51.[0-6]|v0.52.0|v0.53.0|v0.54.0|v0.55.0) ;; \
+      *) ninja -C build/flashnext -j "${BUILD_JOBS}" crucible_plugin_muse_glimmer \
+         && cp build/flashnext/lib/libcrucible_muse_glimmer.so /opt/crucible/lib/crucible/ ;; \
+    esac \
  && rm -rf build/qwen4 build/flashnext .git
 
 FROM ${RUST_IMAGE} AS rust-build

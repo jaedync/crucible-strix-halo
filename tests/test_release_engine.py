@@ -201,6 +201,9 @@ class LibraryListTest(Fixture):
         nemo_plugin = self.t / "nemochonk.so"
         self.cc(nemo_plugin, "int nemo(void){return 5;}", "-shared", "-fPIC")
         args[args.index("--nemochonk-plugin") + 1] = str(nemo_plugin)
+        muse_plugin = self.t / "muse_glimmer.so"
+        self.cc(muse_plugin, "int muse(void){return 7;}", "-shared", "-fPIC")
+        args[args.index("--muse_glimmer-plugin") + 1] = str(muse_plugin)
         r = self.tool(*args)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual({p.name for p in out.iterdir()}, {"SHA256SUMS", ASSET})
@@ -216,7 +219,7 @@ class LibraryListTest(Fixture):
             manifest = json.load(tar.extractfile("manifest.json"))
             self.assertEqual(set(manifest["members"]), names)
             distinct = {"libcrucible_qwen4.so": plugin, "libcrucible_deepseekv41.so": dsv41_plugin,
-                        "libcrucible_nemochonk.so": nemo_plugin}
+                        "libcrucible_nemochonk.so": nemo_plugin, "libcrucible_muse_glimmer.so": muse_plugin}
             for name in names:
                 expected = distinct.get(name, binary)
                 self.assertEqual(tar.extractfile(name).read(), expected.read_bytes())

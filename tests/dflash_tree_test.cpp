@@ -7,6 +7,7 @@
 #include <cassert>
 #include <cmath>
 #include <cstdio>
+#include <limits>
 #include <numeric>
 #include <random>
 #include <vector>
@@ -164,6 +165,76 @@ void CheckSampling() {
     assert(tv < .015 && chi < 70);
   }
   std::printf("16 joint laws x %d: max TV %.6f, max chi-square %.3f\n", trials, max_tv, max_chi);
+
+  // M2 regressions: NaN/non-finite/out-of-range inputs fail closed; 1-ULP rounding falls back to p.
+  const float nan_f = std::numeric_limits<float>::quiet_NaN();
+  const float inf_f = std::numeric_limits<float>::infinity();
+  const double nan_d = std::numeric_limits<double>::quiet_NaN();
+  const int pair_ids[] = {0, 1};
+  const float valid_p[] = {0.5f, 0.5f};
+  const float valid_q[] = {0.5f, 0.5f};
+  auto expect_invalid = [&](auto fn) {
+    bool threw = false;
+    try {
+      (void)fn();
+    } catch (const std::invalid_argument&) {
+      threw = true;
+    }
+    assert(threw);
+  };
+  expect_invalid([&] { return RejectSample(valid_p, pair_ids, valid_q, 0, nan_d, 0.5, scratch); });
+  expect_invalid([&] { return RejectSample(valid_p, pair_ids, valid_q, 0, 0.5, nan_d, scratch); });
+  expect_invalid([&] { return RejectSample(valid_p, pair_ids, valid_q, 0, -0.1, 0.5, scratch); });
+  expect_invalid([&] { return RejectSample(valid_p, pair_ids, valid_q, 0, 0.5, 1.1, scratch); });
+  const float q_nan[] = {0.5f, nan_f};
+  const float q_inf[] = {inf_f, 0.5f};
+  const float q_neg[] = {0.5f, -0.1f};
+  expect_invalid([&] { return RejectSample(valid_p, pair_ids, q_nan, 0, 0.9, 0.5, scratch); });
+  expect_invalid([&] { return RejectSample(valid_p, pair_ids, q_inf, 0, 0.9, 0.5, scratch); });
+  expect_invalid([&] { return RejectSample(valid_p, pair_ids, q_neg, 0, 0.9, 0.5, scratch); });
+  const float p_nan0[] = {nan_f, 0.5f};
+  const float p_nan1[] = {0.5f, nan_f};
+  const float p_neg[] = {0.5f, -0.1f};
+  expect_invalid([&] { return RejectSample(p_nan0, pair_ids, valid_q, 0, 0.0, 0.5, scratch); });
+  expect_invalid([&] { return RejectSample(p_nan1, pair_ids, valid_q, 0, 0.0, 0.5, scratch); });
+  expect_invalid([&] { return RejectSample(p_neg, pair_ids, valid_q, 0, 0.0, 0.5, scratch); });
+  assert(!DFlashAcceptDraft(nan_f, 0.5f, 0.1));
+  assert(!DFlashAcceptDraft(0.5f, nan_f, 0.1));
+  assert(!DFlashAcceptDraft(0.5f, 0.5f, nan_d));
+
+  // 1-ULP rounding: p[v] <= q(v) everywhere so residual is zero after rejecting u * q >= p.
+  const float p_ulp[] = {std::nextafter(0.5f, 0.0f), std::nextafter(0.5f, 0.0f)};
+  assert(RejectSample(p_ulp, pair_ids, valid_q, 0, 0.99999999, 0.25, scratch) == 0);
+  assert(RejectSample(p_ulp, pair_ids, valid_q, 0, 0.99999999, 0.75, scratch) == 1);
+  // Zero-mass candidate with 1-ULP rounded other entry must never emit the zero-mass token.
+  const float p_zero_c[] = {0.0f, std::nextafter(1.0f, 0.0f)};
+  const float q_dom[] = {1e-7f, 1.0f};
+  assert(RejectSample(p_zero_c, pair_ids, q_dom, 0, 0.5, 0.0, scratch) == 1);
+  assert(RejectSample(p_zero_c, pair_ids, q_dom, 0, 0.5, 1.0, scratch) == 1);
+  // All-zero target distribution still fails closed with domain_error.
+  const float p_all_zero[] = {0.0f, 0.0f};
+  bool threw_domain = false;
+  try {
+    (void)RejectSample(p_all_zero, pair_ids, valid_q, 0, 0.5, 0.5, scratch);
+  } catch (const std::domain_error&) {
+    threw_domain = true;
+  }
+  assert(threw_domain);
+}
+
+void CheckCompactBounds() {
+  Tree tree;
+  tree.tokens[0] = 7;
+  const auto paths = Layout(tree);
+  for (int bad : {-1, kTreeRows}) {
+    bool threw = false;
+    try {
+      paths.Compact(bad, [](int, int) {});
+    } catch (const std::out_of_range&) {
+      threw = true;
+    }
+    assert(threw);
+  }
 }
 }  // namespace
 
@@ -171,5 +242,6 @@ int main() {
   for (int run = 0; run < 12000; ++run) CheckTree(1 + Pick(32), run);
   CheckPlanner();
   CheckSampling();
+  CheckCompactBounds();
   std::puts("12000 rooted trees passed");
 }

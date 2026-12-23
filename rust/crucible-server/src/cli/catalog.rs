@@ -176,6 +176,20 @@ pub const CATALOG: &[CatalogEntry] = &[
         default_pick: false,
     },
     CatalogEntry {
+        alias: "muse-glimmer",
+        family: "muse_glimmer",
+        display_name: "Muse-Glimmer-1.5-30B",
+        repo: "Honkware/Muse-Glimmer-1.5-30B-exl3-SC-4.0bpw",
+        revision: "main",
+        bpw: "4.0 SC",
+        min_ram_gb: 64,
+        ram_tier: "64 to 128 GB",
+        disk_gb: 18,
+        license: "Apache-2.0",
+        modifiers: &["DFlash2"],
+        default_pick: true,
+    },
+    CatalogEntry {
         alias: "glm5",
         family: "glm5next",
         display_name: "GLM-5.3-Flash",
@@ -303,14 +317,15 @@ pub fn resolve_pull_spec(raw: &str) -> Option<(RepoSpec, Option<&'static Catalog
 }
 
 /// The setup list of a 64 GB machine, best choice first (synced with `tools/crucible_cli/packs.py::PICKS`).
-pub const PICKS_64: &[&str] = &["qwen4", "inkling2", "qwen4-4.5", "qwen4-5.05", "inkling2-5.10"];
+pub const PICKS_64: &[&str] = &["qwen4", "inkling2", "muse-glimmer", "qwen4-4.5", "qwen4-5.05", "inkling2-5.10"];
 /// The setup list of a 96 GB machine.
-pub const PICKS_96: &[&str] =
-    &["nemochonk", "qwen4", "inkling2", "qwen4-4.5", "qwen4-5.05", "inkling2-5.10", "flash-next-96g"];
+pub const PICKS_96: &[&str] = &[
+    "nemochonk", "qwen4", "inkling2", "muse-glimmer", "qwen4-4.5", "qwen4-5.05", "inkling2-5.10", "flash-next-96g",
+];
 /// The setup list of a 128 GB machine.
 pub const PICKS_128: &[&str] = &[
-    "nemochonk", "qwen4", "glm5", "deepseek", "flash-next", "inkling2", "qwen4-4.5", "qwen4-5.05", "inkling2-5.10",
-    "flash-next-96g", "flash-next-4.18", "glm5-91g", "deepseek-1017",
+    "nemochonk", "qwen4", "glm5", "deepseek", "flash-next", "inkling2", "muse-glimmer", "qwen4-4.5", "qwen4-5.05",
+    "inkling2-5.10", "flash-next-96g", "flash-next-4.18", "glm5-91g", "deepseek-1017",
 ];
 
 /// Return the catalog entries that guided setup offers on `host`, best choice first.
@@ -429,6 +444,9 @@ pub fn detect_checkpoint_family(dir: &Path) -> Option<&'static str> {
     }
     if formats::is_inkling2(dir) {
         return Some("inkling2");
+    }
+    if formats::is_muse_glimmer(dir) {
+        return Some("muse_glimmer");
     }
     if formats::is_hy4(dir) {
         return Some("hy4");
@@ -861,9 +879,13 @@ mod tests {
             assert_eq!(hf_hub::parse_repo_spec(&entry.repo_display()), Some(spec));
             assert!(entry.disk_gb > 0 && [64, 96, 128].contains(&entry.min_ram_gb));
         }
-        for fam in ["qwen4", "flashnext", "inkling2", "glm5next", "deepseekv41", "nemochonk"] {
+        for fam in ["qwen4", "flashnext", "inkling2", "muse_glimmer", "glm5next", "deepseekv41", "nemochonk"] {
             assert!(families.contains(fam), "missing family {fam}");
         }
+        let mg_dir = temp_dir("detect_mg");
+        fs::write(mg_dir.join("config.json"), r#"{"model_type":"muse_glimmer"}"#).unwrap();
+        assert_eq!(detect_checkpoint_family(&mg_dir), Some("muse_glimmer"));
+        let _ = fs::remove_dir_all(&mg_dir);
     }
 
     #[test]

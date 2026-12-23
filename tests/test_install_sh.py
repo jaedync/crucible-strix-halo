@@ -17,7 +17,7 @@ import unittest
 import unittest.mock
 from pathlib import Path
 
-from bundle_fakes import FIVE_FAMILIES, FIVE_PLUGINS, FOUR_FAMILIES, FOUR_PLUGINS, STEM as ASSET_STEM, bundle_source, write_bundle
+from bundle_fakes import FIVE_FAMILIES, FIVE_PLUGINS, FOUR_FAMILIES, FOUR_PLUGINS, SIX_FAMILIES, SIX_PLUGINS, STEM as ASSET_STEM, bundle_source, write_bundle
 
 ROOT = Path(__file__).resolve().parents[1]
 INSTALL = ROOT / "install.sh"
@@ -212,6 +212,19 @@ class GoodDownloadTest(InstallTestCase):
         r = self.w.install("--yes", via_pipe=True, CRUCIBLE_SUMS_SHA256=sha256(self.w.release / "SHA256SUMS"))
         self.assertEqual(r.returncode, 4, self.out(r))
         self.assertFalse(self.w.dir.exists())
+
+    def test_published_six_plugin_release_installs_and_new_release_requires_muse_glimmer(self):
+        tag = "v0.54.0"
+        run([REAL_GIT, "-C", str(self.w.src), "tag", tag], check=True)
+        write_bundle(self.w.release, tag, self.w.commit, plugins=SIX_PLUGINS)
+        pin = sha256(self.w.release / "SHA256SUMS")
+        result = self.w.install("--yes", "--tag", tag, via_pipe=True, CRUCIBLE_SUMS_SHA256=pin)
+        self.assertEqual(result.returncode, 0, self.out(result))
+        self.assertEqual({p.name for p in (self.w.dir / "build/lib").iterdir()}, set(SIX_PLUGINS))
+        # A new release tag cannot omit libcrucible_muse_glimmer.so.
+        self.w.make_release(plugins=SIX_PLUGINS)
+        r = self.w.install("--yes", via_pipe=True, CRUCIBLE_SUMS_SHA256=sha256(self.w.release / "SHA256SUMS"))
+        self.assertEqual(r.returncode, 4, self.out(r))
 
     def test_tag_flag_overrides_environment_and_is_not_passed_to_setup(self):
         for option in ("--tag", "--version", "--tag=", "--version="):

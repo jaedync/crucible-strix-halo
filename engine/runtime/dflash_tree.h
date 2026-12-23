@@ -178,6 +178,7 @@ struct TreePaths {
   // Ancestors precede children, so ascending copies cannot overwrite a later source.
   template<class Copy>
   void Compact(int row, Copy copy) const {
+    if (row < 0 || row >= kTreeRows) throw std::out_of_range("tree compaction row out of range");
     for (int j = 1; j <= depth[row]; ++j)
       if (key[row][j] != j) copy(j, key[row][j]);
   }

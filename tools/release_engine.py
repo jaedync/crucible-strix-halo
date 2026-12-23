@@ -2,7 +2,7 @@
 """Inspect ELF dependencies, record build provenance and package the unified Linux release.
 
 Run stamp begin and end around the plugin build. Release checks the FlashNext stamp,
-scans the server and all six plugins with readelf, and writes a reproducible USTAR
+scans the server and all seven plugins with readelf, and writes a reproducible USTAR
 archive and SHA256SUMS to a new folder. See release --help for the required files.
 """
 import argparse
@@ -23,7 +23,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 ARCH = "gfx1151"
 ROCM_SERIES = "10.2"
-FAMILIES = ("deepseekv41", "flashnext", "glm5next", "inkling2", "nemochonk", "qwen4")
+FAMILIES = ("deepseekv41", "flashnext", "glm5next", "inkling2", "muse_glimmer", "nemochonk", "qwen4")
 BASE = frozenset({"libc.so.6", "libm.so.6", "libstdc++.so.6", "libgcc_s.so.1", "libdl.so.2", "libpthread.so.0", "librt.so.1",
                   "libutil.so.1", "ld-linux-x86-64.so.2", "linux-vdso.so.1"})
 ROCM_NAME = re.compile(r"^lib(amdhip|amd_comgr|hsa-runtime|hsakmt|hip|roc|rccl|miopen|migraphx)")

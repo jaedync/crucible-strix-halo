@@ -244,6 +244,8 @@ pub fn family_stop_ids(checkpoint: &Path) -> Vec<i64> {
             }
         }
         INKLING2_STOP_IDS.to_vec()
+    } else if crate::cli::formats::is_muse_glimmer(checkpoint) {
+        crucible_chat::muse_glimmer::STOP_TOKEN_IDS.map(i64::from).to_vec()
     } else {
         STOP_IDS.to_vec()
     }
@@ -263,6 +265,9 @@ pub fn family_markers(checkpoint: &Path) -> [i64; 3] {
     } else if crate::cli::formats::is_inkling2(checkpoint) {
         use crucible_chat::inkling2::{CONTENT_INVOKE_TOOL_JSON_ID, END_MESSAGE_ID};
         [END_MESSAGE_ID, CONTENT_INVOKE_TOOL_JSON_ID, END_MESSAGE_ID].map(i64::from)
+    } else if crate::cli::formats::is_muse_glimmer(checkpoint) {
+        use crucible_chat::muse_glimmer::{EOM_TOKEN_ID, EOT_TOKEN_ID, MESSAGE_TOKEN_ID};
+        [EOM_TOKEN_ID, MESSAGE_TOKEN_ID, EOT_TOKEN_ID].map(i64::from)
     } else {
         lines::MARKERS
     }

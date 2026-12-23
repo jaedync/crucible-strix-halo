@@ -1,0 +1,649 @@
+// SPDX-License-Identifier: Apache-2.0
+// GPU vs CPU reference parity test for Meta Muse-Glimmer-1.5-30B (gfx1151).
+// Verifies BOTH default fast mode and CRUCIBLE_EXACT=1 mode across:
+//   1. Dense BF16 target (prefill, SWA wrap-around > swa_cap, serial decode, prefix cache restore).
+//   2. Mixed EXL3 mul1 target with K in {2.5, 3, 3.5, 4, 5, 6, 8} + padded lm_head (vocab=250, out_dim=256).
+//   3. EXL3 + dense BF16 DFlash2 drafter context commit + block proposal GPU vs CPU parity.
+//   4. Linear DFlash2 speculative verify & rollback exact parity vs serial AR.
+//   5. 31-node --dflash-tree single-slot AND batched C=4 tree verify exact parity vs serial AR!
+#ifndef MODULAR_BUILD
+#define MODULAR_BUILD 1
+#endif
+#ifndef MODULAR_SKIP_SHARED_GLOBALS
+#define MODULAR_SKIP_SHARED_GLOBALS 1
+#endif
+
+#include "../../engine/exl3/host_exl3.h"
+#include "../../engine/model/muse_glimmer/cpu_forward.h"
+#include "../../engine/model/muse_glimmer/dflash_cpu_forward.h"
+#include "../../engine/model/muse_glimmer/family.h"
+#include "../../engine/model/muse_glimmer/gpu_forward.h"
+
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <string>
+#include <unistd.h>
+#include <vector>
+
+namespace fs = std::filesystem;
+using namespace crucible::muse_glimmer;
+
+static int g_failures = 0;
+
+#define CHECK(cond)                                                        \
+  do {                                                                     \
+    if (!(cond)) {                                                         \
+      std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+      ++g_failures;                                                        \
+    }                                                                      \
+  } while (0)
+
+struct TensorBlob {
+  std::string dtype;
+  std::vector<int64_t> shape;
+  std::vector<uint8_t> bytes;
+};
+
+static uint16_t F32ToF16(float x) {
+  __half h = __float2half(x);
+  uint16_t u = 0;
+  std::memcpy(&u, &h, 2);
+  return u;
+}
+
+static TensorBlob MakeBf16(const std::vector<int64_t>& shape, uint32_t seed, float scale = 0.08f) {
+  size_t n = 1;
+  for (int64_t d : shape) n *= size_t(d);
+  TensorBlob b{"BF16", shape, std::vector<uint8_t>(n * 2)};
+  uint32_t s = seed ? seed : 1u;
+  for (size_t i = 0; i < n; ++i) {
+    s = s * 1664525u + 1013904223u;
+    const float v = (float(int32_t(s >> 8)) / float(1 << 23) - 1.0f) * scale;
+    const uint16_t bf = crucible::exl3_host::F32ToBf16Bits(v);
+    std::memcpy(b.bytes.data() + i * 2, &bf, 2);
+  }
+  return b;
+}
+
+static TensorBlob MakeConstBf16(const std::vector<int64_t>& shape, float val) {
+  size_t n = 1;
+  for (int64_t d : shape) n *= size_t(d);
+  TensorBlob b{"BF16", shape, std::vector<uint8_t>(n * 2)};
+  const uint16_t bf = crucible::exl3_host::F32ToBf16Bits(val);
+  for (size_t i = 0; i < n; ++i) std::memcpy(b.bytes.data() + i * 2, &bf, 2);
+  return b;
+}
+
+static void AddExl3Tensors(std::map<std::string, TensorBlob>& map, const std::string& prefix,
+                           int in_dim, int out_dim, int k, uint32_t seed) {
+  const int words_u16 = crucible::TileDwords(k) * 2;
+  const int64_t a = in_dim / 16, b = out_dim / 16;
+  const size_t n_u16 = size_t(a) * size_t(b) * size_t(words_u16);
+  TensorBlob trellis{"I16", {a, b, words_u16}, std::vector<uint8_t>(n_u16 * 2)};
+  uint32_t s = seed ? seed : 1u;
+  for (size_t i = 0; i < n_u16; ++i) {
+    s = s * 1664525u + 1013904223u;
+    const uint16_t w = uint16_t(s >> 16);
+    std::memcpy(trellis.bytes.data() + i * 2, &w, 2);
+  }
+  TensorBlob suh{"F16", {in_dim}, std::vector<uint8_t>(size_t(in_dim) * 2)};
+  TensorBlob svh{"F16", {out_dim}, std::vector<uint8_t>(size_t(out_dim) * 2)};
+  for (int i = 0; i < in_dim; ++i) {
+    const uint16_t h = F32ToF16(((i & 1) ? 0.12f : -0.11f));
+    std::memcpy(suh.bytes.data() + size_t(i) * 2, &h, 2);
+  }
+  for (int o = 0; o < out_dim; ++o) {
+    const uint16_t h = F32ToF16(((o & 1) ? 0.14f : -0.13f));
+    std::memcpy(svh.bytes.data() + size_t(o) * 2, &h, 2);
+  }
+  TensorBlob mul1{"I32", {}, std::vector<uint8_t>(4)};
+  const uint32_t marker = kExl3Mul1Marker;
+  std::memcpy(mul1.bytes.data(), &marker, 4);
+  map[prefix + ".trellis"] = std::move(trellis);
+  map[prefix + ".suh"] = std::move(suh);
+  map[prefix + ".svh"] = std::move(svh);
+  map[prefix + ".mul1"] = std::move(mul1);
+}
+
+static void WriteSafetensorsFile(const fs::path& path, const std::map<std::string, TensorBlob>& tensors) {
+  std::string hdr = "{";
+  size_t off = 0;
+  bool first = true;
+  for (const auto& [name, blob] : tensors) {
+    if (!first) hdr += ",";
+    first = false;
+    hdr += "\"" + name + "\":{\"dtype\":\"" + blob.dtype + "\",\"shape\":[";
+    for (size_t i = 0; i < blob.shape.size(); ++i) {
+      if (i) hdr += ",";
+      hdr += std::to_string(blob.shape[i]);
+    }
+    hdr += "],\"data_offsets\":[" + std::to_string(off) + "," + std::to_string(off + blob.bytes.size()) + "]}";
+    off += blob.bytes.size();
+  }
+  hdr += "}";
+  while (hdr.size() % 8 != 0) hdr.push_back(' ');
+  std::ofstream out(path, std::ios::binary);
+  const uint64_t hlen = hdr.size();
+  out.write(reinterpret_cast<const char*>(&hlen), 8);
+  out.write(hdr.data(), std::streamsize(hdr.size()));
+  for (const auto& [_, blob] : tensors) {
+    out.write(reinterpret_cast<const char*>(blob.bytes.data()), std::streamsize(blob.bytes.size()));
+  }
+  std::ofstream idx(path.parent_path() / "model.safetensors.index.json");
+  idx << "{\"metadata\":{\"total_size\":" << off << "},\"weight_map\":{";
+  bool ifirst = true;
+  for (const auto& [name, _] : tensors) {
+    if (!ifirst) idx << ",";
+    ifirst = false;
+    idx << "\"" << name << "\":\"" << path.filename().string() << "\"";
+  }
+  idx << "}}\n";
+}
+
+static void WriteTinyTarget(const fs::path& dir, bool exl3) {
+  fs::create_directories(dir);
+  const auto& g = kMuseGlimmerTiny;
+  {
+    std::ofstream cfg(dir / "config.json");
+    cfg << R"({
+      "model_type": "muse_glimmer",
+      "text_config": {
+        "model_type": "muse_glimmer_text",
+        "hidden_size": 128,
+        "intermediate_size": 256,
+        "num_hidden_layers": 8,
+        "num_attention_heads": 2,
+        "num_key_value_heads": 1,
+        "head_dim": 128,
+        "vocab_size": 250,
+        "max_position_embeddings": 64,
+        "sliding_window": 8,
+        "layer_types": ["sliding_attention", "sliding_attention", "sliding_attention", "full_attention",
+                        "sliding_attention", "sliding_attention", "sliding_attention", "full_attention"],
+        "rms_norm_eps": 1e-5,
+        "post_norm_eps": 1e-8,
+        "qk_scale_factor": 3.87,
+        "output_multiplier": 0.19611613513818404,
+        "final_logit_softcapping": 20.0,
+        "rope_parameters": {
+          "sliding_attention": {"rope_theta": 500000.0},
+          "full_attention": {"rope_theta": 0.0}
+        },
+        "bos_token_id": 1,
+        "eos_token_id": 2,
+        "pad_token_id": 0
+      }
+    })";
+  }
+  std::map<std::string, TensorBlob> t;
+  const std::string kp = "model.language_model.";
+  t[kp + "embed_tokens.weight"] = MakeBf16({g.vocab, g.hidden}, 1, 0.25f);
+  t[kp + "norm.weight"] = MakeConstBf16({g.hidden}, 1.0f);
+  if (exl3) AddExl3Tensors(t, "lm_head", g.hidden, 256, 6, 2);  // padded 256 > vocab 250!
+  else t["lm_head.weight"] = MakeBf16({g.vocab, g.hidden}, 2, 0.15f);
+
+  // Mix integer and half-integer EXL3 K values across the 8 layers: {25, 3, 35, 4, 5, 6, 7, 8}!
+  const int ks[8][8] = {
+      {35, 5, 6, 4, 3, 35, 4, 5},
+      {4, 6, 5, 35, 4, 3, 5, 35},
+      {25, 4, 5, 3, 6, 25, 4, 7},
+      {8, 6, 5, 4, 35, 4, 6, 8},
+      {3, 4, 5, 6, 4, 35, 5, 4},
+      {35, 6, 4, 5, 3, 4, 6, 35},
+      {2, 5, 4, 3, 6, 3, 4, 5},
+      {6, 5, 4, 35, 8, 4, 5, 6},
+  };
+  for (int l = 0; l < g.layers; ++l) {
+    const std::string lp = kp + "layers." + std::to_string(l) + ".";
+    const uint32_t s = uint32_t(100 + l * 41);
+    t[lp + "input_layernorm.weight"] = MakeBf16({g.hidden}, s + 1, 0.05f);
+    t[lp + "post_attention_layernorm.weight"] = MakeBf16({g.hidden}, s + 2, 0.05f);
+    t[lp + "pre_feedforward_layernorm.weight"] = MakeBf16({g.hidden}, s + 3, 0.05f);
+    t[lp + "post_feedforward_layernorm.weight"] = MakeBf16({g.hidden}, s + 4, 0.05f);
+    if (exl3) {
+      AddExl3Tensors(t, lp + "self_attn.q_proj", g.hidden, g.QDim(), ks[l][0], s + 10);
+      AddExl3Tensors(t, lp + "self_attn.k_proj", g.hidden, g.KvDim(), ks[l][1], s + 11);
+      AddExl3Tensors(t, lp + "self_attn.v_proj", g.hidden, g.KvDim(), ks[l][2], s + 12);
+      AddExl3Tensors(t, lp + "self_attn.gate_proj", g.hidden, g.QDim(), ks[l][3], s + 13);
+      AddExl3Tensors(t, lp + "self_attn.o_proj", g.QDim(), g.hidden, ks[l][4], s + 14);
+      AddExl3Tensors(t, lp + "mlp.gate_proj", g.hidden, g.intermediate, ks[l][5], s + 15);
+      AddExl3Tensors(t, lp + "mlp.up_proj", g.hidden, g.intermediate, ks[l][6], s + 16);
+      AddExl3Tensors(t, lp + "mlp.down_proj", g.intermediate, g.hidden, ks[l][7], s + 17);
+    } else {
+      t[lp + "self_attn.q_proj.weight"] = MakeBf16({g.QDim(), g.hidden}, s + 10);
+      t[lp + "self_attn.k_proj.weight"] = MakeBf16({g.KvDim(), g.hidden}, s + 11);
+      t[lp + "self_attn.v_proj.weight"] = MakeBf16({g.KvDim(), g.hidden}, s + 12);
+      t[lp + "self_attn.gate_proj.weight"] = MakeBf16({g.QDim(), g.hidden}, s + 13);
+      t[lp + "self_attn.o_proj.weight"] = MakeBf16({g.hidden, g.QDim()}, s + 14);
+      t[lp + "mlp.gate_proj.weight"] = MakeBf16({g.intermediate, g.hidden}, s + 15);
+      t[lp + "mlp.up_proj.weight"] = MakeBf16({g.intermediate, g.hidden}, s + 16);
+      t[lp + "mlp.down_proj.weight"] = MakeBf16({g.hidden, g.intermediate}, s + 17);
+    }
+  }
+  WriteSafetensorsFile(dir / "model.safetensors", t);
+}
+
+static void WriteTinyDFlash(const fs::path& dir, bool exl3) {
+  fs::create_directories(dir);
+  const auto& g = kMuseGlimmerTinyDFlash;
+  {
+    std::ofstream cfg(dir / "config.json");
+    cfg << R"({
+      "architectures": ["DFlash2DraftModel"],
+      "model_type": "dflash2",
+      "is_causal": false,
+      "use_sliding_window": true,
+      "layer_types": ["sliding_attention", "sliding_attention"],
+      "hidden_act": "silu",
+      "attention_bias": false,
+      "tie_word_embeddings": false,
+      "num_target_layers": 8,
+      "hidden_size": 128,
+      "intermediate_size": 256,
+      "num_hidden_layers": 2,
+      "num_attention_heads": 2,
+      "num_key_value_heads": 1,
+      "head_dim": 128,
+      "vocab_size": 250,
+      "max_position_embeddings": 64,
+      "sliding_window": 16,
+      "rms_norm_eps": 1e-5,
+      "rope_theta": 500000.0,
+      "dflash_config": {
+        "block_size": 8,
+        "mask_token_id": 249,
+        "conv_kernel_size": 2,
+        "conv_group_size": 16,
+        "selector_rank": 16,
+        "selector_top_k": 4,
+        "target_layer_ids": [1, 3, 6]
+      }
+    })";
+  }
+  std::map<std::string, TensorBlob> t;
+  t["candidate_selector.hidden_projection.weight"] = MakeBf16({g.selector_rank, g.hidden}, 501);
+  t["candidate_selector.predecessor_codebook"] = MakeBf16({g.vocab, g.selector_rank}, 502);
+  t["candidate_selector.successor_codebook"] = MakeBf16({g.vocab, g.selector_rank}, 503);
+  t["hidden_norm.weight"] = MakeConstBf16({g.hidden}, 1.0f);
+  t["norm.weight"] = MakeConstBf16({g.hidden}, 1.0f);
+  if (exl3) AddExl3Tensors(t, "fc", g.FeatureWidth(), g.hidden, 6, 504);
+  else t["fc.weight"] = MakeBf16({g.hidden, g.FeatureWidth()}, 504);
+  for (int l = 0; l < g.layers; ++l) {
+    const std::string p = "layers." + std::to_string(l) + ".";
+    const uint32_t s = uint32_t(600 + l * 31);
+    t[p + "attention_conv.base_kernel"] = MakeBf16({2, g.conv_taps, g.hidden}, s + 1, 0.2f);
+    t[p + "attention_conv.kernel_projection.weight"] = MakeBf16({g.ConvProjOut(), g.hidden}, s + 2, 0.05f);
+    t[p + "input_layernorm.weight"] = MakeConstBf16({g.hidden}, 1.0f);
+    t[p + "mlp_conv.base_kernel"] = MakeBf16({2, g.conv_taps, g.hidden}, s + 3, 0.2f);
+    t[p + "mlp_conv.kernel_projection.weight"] = MakeBf16({g.ConvProjOut(), g.hidden}, s + 4, 0.05f);
+    t[p + "post_attention_layernorm.weight"] = MakeConstBf16({g.hidden}, 1.0f);
+    t[p + "self_attn.q_norm.weight"] = MakeConstBf16({g.head_dim}, 1.0f);
+    t[p + "self_attn.k_norm.weight"] = MakeConstBf16({g.head_dim}, 1.0f);
+    if (exl3) {
+      AddExl3Tensors(t, p + "self_attn.q_proj", g.hidden, g.QDim(), 6, s + 10);
+      AddExl3Tensors(t, p + "self_attn.k_proj", g.hidden, g.KvDim(), 35, s + 11);
+      AddExl3Tensors(t, p + "self_attn.v_proj", g.hidden, g.KvDim(), 6, s + 12);
+      AddExl3Tensors(t, p + "self_attn.o_proj", g.QDim(), g.hidden, 6, s + 13);
+      AddExl3Tensors(t, p + "mlp.gate_proj", g.hidden, g.intermediate, 6, s + 14);
+      AddExl3Tensors(t, p + "mlp.up_proj", g.hidden, g.intermediate, 6, s + 15);
+      AddExl3Tensors(t, p + "mlp.down_proj", g.intermediate, g.hidden, 6, s + 16);
+    } else {
+      t[p + "self_attn.q_proj.weight"] = MakeBf16({g.QDim(), g.hidden}, s + 10);
+      t[p + "self_attn.k_proj.weight"] = MakeBf16({g.KvDim(), g.hidden}, s + 11);
+      t[p + "self_attn.v_proj.weight"] = MakeBf16({g.KvDim(), g.hidden}, s + 12);
+      t[p + "self_attn.o_proj.weight"] = MakeBf16({g.hidden, g.QDim()}, s + 13);
+      t[p + "mlp.gate_proj.weight"] = MakeBf16({g.intermediate, g.hidden}, s + 14);
+      t[p + "mlp.up_proj.weight"] = MakeBf16({g.intermediate, g.hidden}, s + 15);
+      t[p + "mlp.down_proj.weight"] = MakeBf16({g.hidden, g.intermediate}, s + 16);
+    }
+  }
+  WriteSafetensorsFile(dir / "model.safetensors", t);
+}
+
+static float MaxAbsDiff(const std::vector<float>& a, const std::vector<float>& b) {
+  float m = 0.0f;
+  for (size_t i = 0; i < a.size(); ++i) m = std::max(m, std::fabs(a[i] - b[i]));
+  return m;
+}
+
+static int ArgMaxRow(const float* p, int n) {
+  int best = 0;
+  for (int i = 1; i < n; ++i) if (p[i] > p[best]) best = i;
+  return best;
+}
+
+static void RunSuite(const fs::path& base, bool exl3_target, bool exl3_draft, bool force_exact) {
+  const char* tag = exl3_target ? (force_exact ? "EXL3-EXACT" : "EXL3-FAST")
+                                : (force_exact ? "DENSE-EXACT" : "DENSE-FAST");
+  const fs::path tdir = base / (exl3_target ? "target_exl3" : "target_dense");
+  const fs::path ddir = base / (exl3_draft ? "draft_exl3" : "draft_dense");
+  WriteTinyTarget(tdir, exl3_target);
+  WriteTinyDFlash(ddir, exl3_draft);
+
+  const auto g = ParseMuseGlimmerConfigJson((tdir / "config.json").string());
+  st::Checkpoint ck(tdir.string());
+  const HostModelWeights hw = LoadHostModelWeights(ck, g);
+  const MuseDeviceWeights dw = UploadMuseCheckpoint(ck, g);
+
+  hipStream_t stream = nullptr;
+  HIP_OK(hipStreamCreate(&stream));
+
+  // 1. CPU vs GPU forward parity over 14 tokens (> sliding_window=8 to exercise SWA wrap-around!).
+  std::vector<int> prompt(14);
+  for (int i = 0; i < 14; ++i) prompt[size_t(i)] = 5 + ((i * 11) % 200);
+
+  MuseGlimmerCpuState cpu_st(g, 64);
+  const auto cpu_logits = ForwardTokensCpu(hw, prompt, cpu_st, /*all_rows=*/true, /*bf16_act=*/false);
+
+  MuseDeviceState gpu_st(g, 64, KvFormat::kF32);
+  MuseDeviceWorkspace ws(g, 128, 128, dw.lm_head.out_dim);
+  const auto gpu_logits = ForwardTokensGpu(dw, prompt, gpu_st, ws, false, stream,
+                                           ForwardLogitsMode::kAllRows, nullptr, {}, nullptr, force_exact);
+  const float diff_prefill = MaxAbsDiff(cpu_logits, gpu_logits);
+  const float tol = force_exact ? 2e-3f : 2.5e-2f;
+  std::printf("[%s] prefill(14 > swa=8) max_abs_diff = %.6f (tol=%.4f)\n", tag, diff_prefill, tol);
+  CHECK(diff_prefill < tol);
+
+  // Verify serial decode step matches chunked prefill on GPU.
+  MuseDeviceState serial_st(g, 64, KvFormat::kF32);
+  std::vector<float> serial_logits;
+  for (int tok : prompt) {
+    int one[1] = {tok};
+    auto r = ForwardTokensGpu(dw, one, serial_st, ws, false, stream,
+                              ForwardLogitsMode::kLastRowOnly, nullptr, {}, nullptr, force_exact);
+    serial_logits.insert(serial_logits.end(), r.begin(), r.end());
+  }
+  const float diff_serial = MaxAbsDiff(serial_logits, gpu_logits);
+  std::printf("[%s] gpu prefill vs serial max_abs_diff = %.6f\n", tag, diff_serial);
+  CHECK(diff_serial < (force_exact ? 1e-4f : 2.5e-2f));
+
+  // 2. Prefix cache capture + restore parity.
+  MusePrefixCache cache(64ull * 1024ull * 1024ull);
+  std::array<uint8_t, 32> tenant{};
+  cache.Capture(tenant, prompt, gpu_st, nullptr, stream);
+  HIP_OK(hipStreamSynchronize(stream));
+  std::vector<int> ext_prompt = prompt;
+  ext_prompt.push_back(42);
+  ext_prompt.push_back(77);
+  MuseDeviceState cached_st(g, 64, KvFormat::kF32);
+  const int restored = cache.RestoreBestPrefix(tenant, ext_prompt, cached_st, nullptr, stream);
+  CHECK(restored == 14);
+  std::vector<int> suffix = {42, 77};
+  const auto cached_logits = ForwardTokensGpu(dw, suffix, cached_st, ws, false, stream,
+                                              ForwardLogitsMode::kLastRowOnly, nullptr, {}, nullptr, force_exact);
+  const auto cold_logits = ForwardTokensGpu(dw, suffix, gpu_st, ws, false, stream,
+                                            ForwardLogitsMode::kLastRowOnly, nullptr, {}, nullptr, force_exact);
+  const float diff_cache = MaxAbsDiff(cached_logits, cold_logits);
+  std::printf("[%s] prefix cache restore max_abs_diff = %.7f\n", tag, diff_cache);
+  CHECK(diff_cache == 0.0f);
+
+  // 3. DFlash2 GPU vs CPU drafter parity + Linear & 31-node Tree speculative verify parity!
+  const auto dg = ParseDFlashConfigJson((ddir / "config.json").string(), g);
+  const auto cpu_dfw = LoadDFlashWeights((ddir / "model.safetensors").string(), dg);
+  const auto gpu_dfw = LoadDFlashDeviceWeights(ddir.string(), g);
+
+  MuseGlimmerCpuState cpu_df_target(g, 64);
+  MuseGlimmerDFlashState cpu_dfs(dg);
+  std::vector<float> cpu_taps(prompt.size() * size_t(dg.FeatureWidth()));
+  CpuTapCapture ccap{dg.target_layer_ids.data(), dg.num_taps, cpu_taps.data(), int(prompt.size())};
+  const auto c_pref = ForwardTokensCpu(hw, prompt, cpu_df_target, false, false, &ccap);
+  const int anchor = ArgMaxRow(c_pref.data(), g.vocab);
+  CommitDFlashContext(cpu_dfw, cpu_taps.data(), int(prompt.size()), 0, &cpu_dfs);
+  std::vector<float> cpu_embeds(size_t(dg.block_size) * size_t(dg.hidden));
+  for (int b = 0; b < dg.block_size; ++b) {
+    const int tok = (b == 0) ? anchor : dg.mask_token_id;
+    std::memcpy(cpu_embeds.data() + size_t(b) * dg.hidden,
+                hw.embed_tokens.data() + size_t(tok) * dg.hidden,
+                size_t(dg.hidden) * sizeof(float));
+  }
+  const auto cpu_hid = DraftDFlashBlock(cpu_dfw, cpu_dfs, cpu_embeds.data(), int(prompt.size()));
+  std::vector<int> cpu_cands(size_t(dg.Proposals()) * size_t(dg.selector_top_k));
+  std::vector<float> cpu_unary(cpu_cands.size());
+  DFlashCandidates(dg, hw, cpu_hid.data(), dg.Proposals(), cpu_cands.data(), cpu_unary.data());
+  const auto cpu_hproj = DFlashSelectorHidden(cpu_dfw, cpu_hid.data(), dg.Proposals());
+  const auto cpu_lat = BuildDFlashLattice(cpu_dfw, cpu_hproj.data(), cpu_cands.data(), cpu_unary.data(), dg.Proposals(), anchor);
+  std::vector<int> cpu_path(size_t(dg.Proposals())), cpu_drafts(size_t(dg.Proposals()));
+  DFlashGreedyWalk(dg, cpu_lat.data(), cpu_cands.data(), dg.Proposals(), cpu_path.data(), cpu_drafts.data());
+
+  const KvFormat kv_fmt = force_exact ? KvFormat::kF32 : KvFormat::kBf16;
+  MuseDeviceState gpu_df_target(g, 64, kv_fmt);
+  MuseDFlashDeviceState gpu_dfs(dg);
+  MuseDFlashDeviceWorkspace df_ws(dg, 64, 4);
+  DeviceArena tap_arena(size_t(128) * size_t(dg.FeatureWidth()) * sizeof(float));
+  MuseDFlashTapBuffer gcap{&dg, reinterpret_cast<float*>(tap_arena.base), 128};
+  const auto g_pref = ForwardTokensGpu(dw, prompt, gpu_df_target, ws, false, stream,
+                                       ForwardLogitsMode::kLastRowOnly, nullptr, gcap, nullptr, force_exact);
+  const int g_anchor = ArgMaxRow(g_pref.data(), g.vocab);
+  CommitDFlashContextGpu(*gpu_dfw, gcap.rows, int(prompt.size()), 0, gpu_dfs, df_ws, stream, force_exact);
+  std::vector<int> gpu_cands;
+  DFlashProposeOptions popt{};
+  popt.max_tokens = dg.Proposals();
+  popt.cand_ids = &gpu_cands;
+  const auto gpu_drafts = ProposeDFlashBlockGpu(*gpu_dfw, dw, &ws, gpu_dfs, df_ws, g_anchor,
+                                                int(prompt.size()), popt, stream, force_exact);
+  std::vector<float> gpu_hid(cpu_hid.size());
+  HIP_OK(hipMemcpy(gpu_hid.data(), df_ws.hid, gpu_hid.size() * sizeof(float), hipMemcpyDeviceToHost));
+  const float hid_diff = MaxAbsDiff(cpu_hid, gpu_hid);
+  CHECK(gpu_drafts.size() == cpu_drafts.size());
+  if (force_exact) {
+    CHECK(g_anchor == anchor);
+    CHECK(hid_diff < 5e-2f);
+    CHECK(gpu_drafts == cpu_drafts);
+  }
+  std::printf("[%s] DFlash2 hid_diff=%.6f anchor=%d/%d drafts[0]=%d/%d (match=%d)\n",
+              tag, hid_diff, g_anchor, anchor, gpu_drafts[0], cpu_drafts[0], int(gpu_drafts == cpu_drafts));
+  std::fflush(stdout);
+
+  // 4. Verify 31-node Tree single-slot AND batched C=4 tree verify against serial AR!
+  const auto tree = crucible::dflash::Plan(g_anchor, gpu_drafts, gpu_cands, dg.selector_top_k);
+  const auto paths = crucible::dflash::Layout(tree);
+  const auto tree_inputs = tree.Inputs();
+  MuseVerifyStaging stage(g, crucible::dflash::kTreeRows, kv_fmt);
+  const auto tree_logits = ForwardTokensGpu(dw, tree_inputs, gpu_df_target, ws, false, stream,
+                                            ForwardLogitsMode::kAllRows, &stage, gcap, &paths, force_exact);
+
+  // Compare tree walk tokens against serial AR starting from the identical post-prefill state!
+  auto tree_draw = [&](int row, int) { return ArgMaxRow(tree_logits.data() + size_t(row) * g.vocab, g.vocab); };
+  std::vector<int> walk_tokens;
+  int walk_accepted = 0;
+  const int walk_last = crucible::dflash::Walk(tree, tree_draw, [&](int token, bool matched) {
+    walk_tokens.push_back(token);
+    walk_accepted += matched ? 1 : 0;
+    return int(walk_tokens.size()) >= 16;
+  });
+
+  // Run serial AR from a clean identical GPU state to check exact token parity!
+  MuseDeviceState ar_st(g, 64, kv_fmt);
+  (void)ForwardTokensGpu(dw, prompt, ar_st, ws, false, stream,
+                         ForwardLogitsMode::kLastRowOnly, nullptr, {}, nullptr, force_exact);
+  std::vector<int> ar_tokens;
+  int cur = g_anchor;
+  for (size_t step = 0; step < walk_tokens.size(); ++step) {
+    int one[1] = {cur};
+    auto r = ForwardTokensGpu(dw, one, ar_st, ws, false, stream,
+                              ForwardLogitsMode::kLastRowOnly, nullptr, {}, nullptr, force_exact);
+    cur = ArgMaxRow(r.data(), g.vocab);
+    ar_tokens.push_back(cur);
+  }
+  if (force_exact) {
+    CHECK(walk_tokens == ar_tokens);
+  }
+  // Compact + commit the tree winning path, then check next decode token matches serial AR!
+  CompactTreeGpu(gpu_df_target, stage, gcap, 0, paths, walk_last, stream);
+  CommitVerifyPrefixGpu(gpu_df_target, stage, paths.depth[walk_last] + 1, stream);
+  int next_in[1] = {walk_tokens.back()};
+  const auto post_tree = ForwardTokensGpu(dw, next_in, gpu_df_target, ws, false, stream,
+                                          ForwardLogitsMode::kLastRowOnly, nullptr, {}, nullptr, force_exact);
+  const auto post_ar = ForwardTokensGpu(dw, next_in, ar_st, ws, false, stream,
+                                        ForwardLogitsMode::kLastRowOnly, nullptr, {}, nullptr, force_exact);
+  const float post_diff = MaxAbsDiff(post_tree, post_ar);
+  std::printf("[%s] 31-node tree walk(%zu toks, acc=%d) post-commit max_diff = %.6f\n",
+              tag, walk_tokens.size(), walk_accepted, post_diff);
+  if (force_exact) CHECK(post_diff < 1e-5f);
+  else CHECK(post_diff < 3e-2f);
+
+  // 5. Batched C=4 tree verify (4 independent slots simultaneously in ONE forward pass!).
+  std::vector<std::unique_ptr<MuseDeviceState>> b_states;
+  std::vector<std::unique_ptr<MuseVerifyStaging>> b_stages;
+  std::vector<MuseDeviceState*> b_st_ptrs;
+  std::vector<MuseVerifyStaging*> b_stg_ptrs;
+  std::vector<crucible::dflash::TreePaths> b_paths(4, paths);
+  std::vector<int> b_tokens;
+  for (int b = 0; b < 4; ++b) {
+    b_states.push_back(std::make_unique<MuseDeviceState>(g, 64, kv_fmt));
+    b_stages.push_back(std::make_unique<MuseVerifyStaging>(g, crucible::dflash::kTreeRows, kv_fmt));
+    (void)ForwardTokensGpu(dw, prompt, *b_states.back(), ws, false, stream,
+                           ForwardLogitsMode::kSkipLogits, nullptr, {}, nullptr, force_exact);
+    b_st_ptrs.push_back(b_states.back().get());
+    b_stg_ptrs.push_back(b_stages.back().get());
+    b_tokens.insert(b_tokens.end(), tree_inputs.begin(), tree_inputs.end());
+  }
+  EnqueueMuseForwardSlots(dw, b_tokens, b_st_ptrs, b_stg_ptrs, tree.count, ws, false, stream,
+                          gcap, &b_paths, force_exact);
+  std::vector<float> slot3_logits(size_t(tree.count) * size_t(g.vocab));
+  for (int r = 0; r < tree.count; ++r) {
+    HIP_OK(hipMemcpyAsync(slot3_logits.data() + size_t(r) * g.vocab,
+                          ws.logits + size_t(3 * tree.count + r) * ws.vocab_stride,
+                          size_t(g.vocab) * sizeof(float), hipMemcpyDeviceToHost, stream));
+  }
+  HIP_OK(hipStreamSynchronize(stream));
+  const float b_tree_diff = MaxAbsDiff(slot3_logits, tree_logits);
+  std::printf("[%s] batched C=4 tree vs C=1 tree max_abs_diff = %.6f\n", tag, b_tree_diff);
+  CHECK(b_tree_diff < (force_exact ? 1e-5f : 2.5e-2f));
+
+  // 6. H1 Regression: Coupled T = 1.0 Gumbel proposal + target verification parity!
+  // Verify MuseDFlashWalkKernel uses pos0 = meta.pos[slot] + 1 matching target verify base_pos = state.pos + 1.
+  {
+    const uint64_t seed = 1337ull;
+    const float temp = 1.0f;
+    const int pos = int(prompt.size());
+    DFlashProposeOptions t1_opt{};
+    t1_opt.max_tokens = dg.Proposals();
+    t1_opt.temperature = temp;
+    t1_opt.seed = seed;
+    std::vector<int> t1_cands;
+    t1_opt.cand_ids = &t1_cands;
+    const auto t1_drafts = ProposeDFlashBlockGpu(*gpu_dfw, dw, &ws, gpu_dfs, df_ws, g_anchor,
+                                                 pos, t1_opt, stream, force_exact);
+    // Download the GPU lattice scores & verify host keyed Gumbel walk at pos0 = pos + 1 matches t1_drafts EXACTLY!
+    const int P = dg.Proposals(), K = dg.selector_top_k;
+    std::vector<float> h_lat(size_t(P) * size_t(K) * size_t(K));
+    HIP_OK(hipMemcpy(h_lat.data(), df_ws.lattice, h_lat.size() * sizeof(float), hipMemcpyDeviceToHost));
+    int prev = 0;
+    for (int e = 0; e < P; ++e) {
+      const float* row = h_lat.data() + (size_t(e) * K + size_t(prev)) * K;
+      float mx = -INFINITY;
+      for (int c = 0; c < K; ++c) mx = std::max(mx, row[c]);
+      double best_rate = -1.0;
+      int best_tok = -1, best_rank = 0;
+      for (int c = 0; c < K; ++c) {
+        const int cid = t1_cands[size_t(e * K + c)];
+        const double u = crucible::sampling::KeyedUniform(seed, uint64_t(pos) + 1u + uint64_t(e), cid);
+        const double rate = double(std::exp((row[c] - mx) / temp)) / -std::log(u);
+        if (rate > best_rate || (rate == best_rate && cid < best_tok)) {
+          best_rate = rate;
+          best_tok = cid;
+          best_rank = c;
+        }
+      }
+      CHECK(t1_drafts[size_t(e)] == best_tok);
+      prev = best_rank;
+    }
+
+    // Verify coupled T = 1.0 target tree verification matches serial T = 1.0 keyed-Gumbel AR token-for-token!
+    const auto t1_tree = crucible::dflash::Plan(g_anchor, t1_drafts, t1_cands, K);
+    const auto t1_paths = crucible::dflash::Layout(t1_tree);
+    MuseDeviceState t1_st(g, 64, kv_fmt), t1_ar(g, 64, kv_fmt);
+    (void)ForwardTokensGpu(dw, prompt, t1_st, ws, false, stream,
+                           ForwardLogitsMode::kSkipLogits, nullptr, {}, nullptr, force_exact);
+    (void)ForwardTokensGpu(dw, prompt, t1_ar, ws, false, stream,
+                           ForwardLogitsMode::kSkipLogits, nullptr, {}, nullptr, force_exact);
+    MuseVerifyStaging t1_stage(g, crucible::dflash::kTreeRows, kv_fmt);
+    EnqueueMuseForwardSingle(dw, t1_tree.Inputs(), t1_st, ws, false, stream,
+                             ForwardLogitsMode::kAllRows, &t1_stage, {}, &t1_paths, force_exact);
+    std::vector<uint64_t> seeds(size_t(t1_tree.count), seed);
+    std::vector<uint64_t> positions(size_t(t1_tree.count));
+    std::vector<float> temps(size_t(t1_tree.count), temp);
+    for (int i = 0; i < t1_tree.count; ++i) positions[size_t(i)] = uint64_t(pos) + 1u + uint64_t(t1_paths.depth[i]);
+    const auto t1_drawn = SampleMuseLogitsGpu(ws, t1_tree.count, g.vocab, dw.lm_head.out_dim,
+                                              seeds.data(), positions.data(), temps.data(), true, stream);
+    std::vector<int> t1_walk_toks;
+    (void)crucible::dflash::Walk(t1_tree, [&](int row, int) { return t1_drawn[size_t(row)]; },
+                                 [&](int tok, bool) { t1_walk_toks.push_back(tok); return false; });
+    std::vector<int> t1_ar_toks;
+    int cur = g_anchor;
+    for (size_t step = 0; step < t1_walk_toks.size(); ++step) {
+      int one[1] = {cur};
+      EnqueueMuseForwardSingle(dw, one, t1_ar, ws, false, stream,
+                               ForwardLogitsMode::kAllRows, nullptr, {}, nullptr, force_exact);
+      const uint64_t p_ar = uint64_t(pos) + 1u + uint64_t(step);
+      const auto d_ar = SampleMuseLogitsGpu(ws, 1, g.vocab, dw.lm_head.out_dim, &seed, &p_ar, &temp, true, stream);
+      cur = d_ar[0];
+      t1_ar_toks.push_back(cur);
+    }
+    if (force_exact) CHECK(t1_walk_toks == t1_ar_toks);
+    std::printf("[%s] H1 coupled T=1.0 walk(%zu toks) == serial T=1.0 AR (match=%d)\n",
+                tag, t1_walk_toks.size(), int(t1_walk_toks == t1_ar_toks));
+  }
+
+  // 7. M1 Regression: CommitDFlashContextBatchGpu fallback when total_rows exceeds small commit workspace!
+  {
+    MuseDFlashDeviceWorkspace small_ws(dg, /*commit_rows=*/6, /*batch=*/2);
+    MuseDFlashDeviceState st_a(dg), st_b(dg);
+    std::vector<DFlashBatchCommitReq> creqs = {
+        {&st_a, 0, 5, 0},
+        {&st_b, 5, 5, 0},  // combined 10 > small_ws.max_commit_rows=6 -> triggers safe per-slot fallback!
+    };
+    CommitDFlashContextBatchGpu(*gpu_dfw, gcap.rows, creqs, small_ws, stream);
+    HIP_OK(hipStreamSynchronize(stream));
+    CHECK(st_a.end == 5 && st_b.end == 5);
+  }
+
+  // 8. M4 Regression: Drafter output_multiplier + final_logit_softcap on GPU matches CPU DFlashCandidates!
+  if (force_exact) {
+    MuseDFlashDeviceWeights* orig = gpu_dfw.get();
+    orig->geom.output_multiplier = 0.5f;
+    orig->geom.final_logit_softcap = 10.0f;
+    std::vector<int> sc_gpu_cands;
+    DFlashProposeOptions sopt{};
+    sopt.max_tokens = dg.Proposals();
+    sopt.cand_ids = &sc_gpu_cands;
+    (void)ProposeDFlashBlockGpu(*orig, dw, &ws, gpu_dfs, df_ws, g_anchor, int(prompt.size()), sopt, stream, true);
+    auto dg_scaled = dg;
+    dg_scaled.output_multiplier = 0.5f;
+    dg_scaled.final_logit_softcap = 10.0f;
+    std::vector<int> sc_cpu_cands(size_t(dg.Proposals()) * size_t(dg.selector_top_k));
+    std::vector<float> sc_cpu_unary(sc_cpu_cands.size());
+    DFlashCandidates(dg_scaled, hw, cpu_hid.data(), dg.Proposals(), sc_cpu_cands.data(), sc_cpu_unary.data());
+    std::vector<float> sc_gpu_unary(sc_cpu_unary.size());
+    HIP_OK(hipMemcpy(sc_gpu_unary.data(), df_ws.unary, sc_gpu_unary.size() * sizeof(float), hipMemcpyDeviceToHost));
+    const float udiff = MaxAbsDiff(sc_cpu_unary, sc_gpu_unary);
+    std::printf("[%s] M4 drafter softcap unary max_abs_diff = %.6f\n", tag, udiff);
+    CHECK(udiff < 5e-2f);
+    orig->geom.output_multiplier = 1.0f;
+    orig->geom.final_logit_softcap = 0.0f;
+  }
+
+  HIP_OK(hipStreamDestroy(stream));
+}
+
+int main() {
+  const fs::path tmp = fs::temp_directory_path() / ("muse_glimmer_gpu_parity_" + std::to_string(getpid()));
+  RunSuite(tmp, /*exl3_target=*/false, /*exl3_draft=*/false, /*force_exact=*/true);
+  RunSuite(tmp, /*exl3_target=*/false, /*exl3_draft=*/false, /*force_exact=*/false);
+  RunSuite(tmp, /*exl3_target=*/true, /*exl3_draft=*/true, /*force_exact=*/true);
+  RunSuite(tmp, /*exl3_target=*/true, /*exl3_draft=*/true, /*force_exact=*/false);
+  fs::remove_all(tmp);
+
+  if (g_failures == 0) {
+    std::printf("PASS: test_muse_glimmer_gpu_parity (all 4 suites passed)\n");
+    return 0;
+  }
+  std::fprintf(stderr, "FAIL: %d failures in test_muse_glimmer_gpu_parity\n", g_failures);
+  return 1;
+}
