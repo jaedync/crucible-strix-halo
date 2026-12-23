@@ -370,14 +370,19 @@ fn uma_fit_respects_the_available_budget_grid_and_mtp_mode() {
     assert!(fixed.argv.windows(2).any(|p| p == ["--conversation-cache-mib", "1024"]), "{:?}", fixed.argv);
     let uncached = prepare(&["--kv-min-segments=22", "--streams=8", "--memory-reserve-gib=11", "--vision"]).unwrap();
     assert!(uncached.argv.windows(2).any(|p| p == ["--conversation-cache-mib", "0"]));
-    for required in [
+    // GLM batch mode uses the paged KV pool, so replay/state-dir/reserve flags step to 0 MiB cache
+    // and keep vision active instead of degrading to --no-vision.
+    for paged_flag in [
         "--session-replay=1", "--extend-tool-tails=1", "--cache-idle-minutes=10", "--cache-probation=1",
         "--state-dir=states", "--host-reserve-mib=11264",
     ] {
-        let cached = prepare(&["--kv-min-segments=22", "--streams=8", "--memory-reserve-gib=11", required]).unwrap();
-        assert!(cached.argv.iter().any(|a| a == "--no-vision"), "{required}: {:?}", cached.argv);
-        assert!(cached.argv.windows(2).any(|p| p == ["--conversation-cache-mib", "2048"]));
+        let paged = prepare(&["--kv-min-segments=22", "--streams=8", "--memory-reserve-gib=11", paged_flag]).unwrap();
+        assert!(!paged.argv.iter().any(|a| a == "--no-vision"), "{paged_flag}: {:?}", paged.argv);
+        assert!(paged.argv.windows(2).any(|p| p == ["--conversation-cache-mib", "0"]), "{paged_flag}: {:?}", paged.argv);
     }
+    // An explicit --conversation-cache-mib=2048 cannot step down, so auto-fit degrades vision instead.
+    let pinned_cache = prepare(&["--kv-min-segments=22", "--streams=8", "--memory-reserve-gib=11", "--conversation-cache-mib=2048"]).unwrap();
+    assert!(pinned_cache.argv.iter().any(|a| a == "--no-vision"), "{:?}", pinned_cache.argv);
     let floored = prepare(&["--kv-min-segments=16"]).unwrap();
     assert!(!floored.argv.iter().any(|a| a == "--no-vision"), "{:?}", floored.argv);
     for pair in [["--streams", "4"], ["--conversation-cache-mib", "2048"]] {

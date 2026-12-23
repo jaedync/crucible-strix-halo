@@ -268,8 +268,12 @@ fn state_dir_has_no_foreign_files(path: &Path, my_uid: u32) -> Result<(), String
         .map_err(|e| format!("cannot read state folder {}: {e}", path.display()))?;
     for entry in entries {
         let entry = entry.map_err(|e| format!("cannot inspect entry in {}: {e}", path.display()))?;
-        let meta = std::fs::symlink_metadata(entry.path())
-            .map_err(|e| format!("cannot stat entry in {}: {e}", path.display()))?;
+        let meta = match std::fs::symlink_metadata(entry.path()) {
+            Ok(meta) => meta,
+            // A running engine just removed this unused identity folder.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("cannot stat entry in {}: {e}", path.display())),
+        };
         if meta.file_type().is_symlink() {
             return Err(format!("existing folder {} contains symlink {:?}", path.display(), entry.file_name()));
         }
@@ -537,10 +541,14 @@ fn step_down_glm_defaults(
     let streams = parsed.int("streams");
     let short = parsed.int("short_streams").unwrap_or(rec.short_streams);
     let cache = parsed.int("conversation_cache_mib");
-    // A zero cache must also pass the startup checks for replay and cache options.
-    let needs_cache = ["host_reserve_mib", "cache_probation", "state_dir"]
-        .iter().any(|key| !parsed.get(key).is_none())
-        || ["session_replay", "extend_tool_tails", "cache_idle_minutes"].iter().any(|key| parsed.int(key).is_some_and(|n| n != 0));
+    // GLM batch mode uses the paged KV pool and accepts a zero host cache with replay/state-dir/reserve flags.
+    let needs_cache = parsed.flag("serial")
+        && (["host_reserve_mib", "cache_probation", "state_dir"]
+            .iter()
+            .any(|key| !parsed.get(key).is_none())
+            || ["session_replay", "extend_tool_tails", "cache_idle_minutes"]
+                .iter()
+                .any(|key| parsed.int(key).is_some_and(|n| n != 0)));
     let initial = cache.unwrap_or(rec.conversation_cache_mib);
     let smaller = [1024, 0].into_iter().filter(|&mib| cache.is_none() && mib < initial && (mib > 0 || !needs_cache));
     for mib in std::iter::once(initial).chain(smaller) {
@@ -1284,7 +1292,7 @@ fn prepare_for_backend(
                 injected.push("--conversation-cache-mib".into());
                 injected.push(chosen_cache_mib.to_string());
                 applied.push(format!("--conversation-cache-mib {chosen_cache_mib}"));
-                if !flags.has_host_reserve && (chosen_cache_mib > 0 || fp.is_deepseekv41 || paged_qsa) {
+                if !flags.has_host_reserve && (chosen_cache_mib > 0 || fp.is_deepseekv41 || fp.is_glm5next || paged_qsa) {
                     injected.push("--host-reserve-mib".into());
                     injected.push(chosen_reserve_mib.to_string());
                     applied.push(format!("--host-reserve-mib {chosen_reserve_mib}"));
@@ -2417,6 +2425,49 @@ mod tests {
         };
         assert!(step_down_glm_defaults(&mut rec, &args, |_, cache| cache == 0));
         assert_eq!(rec.conversation_cache_mib, 0);
+    }
+
+    #[test]
+    fn glm_paged_kv_steps_to_zero_cache_with_state_dir_and_keeps_host_reserve() {
+        let parser = options::parser("serve", "", 80);
+        let args = options::Args(
+            parser
+                .parse_args(
+                    &["model", "--state-dir", "/tmp/states", "--host-reserve-mib", "6144"].map(String::from),
+                )
+                .unwrap(),
+        );
+        let mut rec = uma_fit::UmaDefaults {
+            class: MemoryClass::Full128G,
+            streams: 2,
+            ctx: 262144,
+            short_streams: 0,
+            short_ctx: 0,
+            conversation_cache_mib: 2048,
+            host_reserve_mib: 11264,
+        };
+        assert!(step_down_glm_defaults(&mut rec, &args, |_, cache| cache == 0));
+        assert_eq!(rec.conversation_cache_mib, 0);
+
+        // When GLM auto-fit chooses 0 MiB cache (tight 128 GB memory), --host-reserve-mib is still injected.
+        let dir = std::env::temp_dir().join(format!("crucible-zc-glm-zero-cache-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config.json"), r#"{"model_type":"glm5_next"}"#).unwrap();
+        std::fs::write(dir.join("model.safetensors.index.json"), r#"{"metadata":{"total_size":109000000000}}"#)
+            .unwrap();
+        let host = HostMemory {
+            mem_total_kb: Some(124 << 20),
+            mem_available_kb: Some(117 << 20),
+            hard_cap_kb: None,
+            kfd_gfx: vec![],
+            class: MemoryClass::Full128G,
+        };
+        let argv = ["crucible", "--offline", "--no-auto-mtp", "--state-dir", "/tmp/states", dir.to_str().unwrap()]
+            .map(String::from);
+        let prep = prepare_for_backend(&argv, None, &host, &Default::default(), &Default::default(), true).unwrap();
+        assert!(prep.argv.windows(2).any(|w| w == ["--conversation-cache-mib", "0"]), "{:?}", prep.argv);
+        assert!(prep.argv.iter().any(|a| a == "--host-reserve-mib"), "{:?}", prep.argv);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -665,6 +665,7 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
     let qsa = matches!(family.model, ModelFamily::Qwen4Moe | ModelFamily::Qwen4Dense | ModelFamily::FlashNext);
     let static_backend = serial || m.s.env_os("CRUCIBLE_LOOP_ADAPTER").is_some();
     let paged_qsa = qsa && !static_backend && args.int("short_streams").unwrap_or(0) == 0;
+    let paged_kv_pool = paged_qsa || (!serial && matches!(family.model, ModelFamily::DeepseekV41 | ModelFamily::Glm));
     if args.get("conversation_cache_mib").is_none() {
         let cache = if qsa {
             super::uma_fit::qsa_cache_mib(paged_qsa, args.str("pd_config").is_some())
@@ -880,7 +881,7 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
     }
     let memory_reserve_mib = memory_reserve_gib.map(|g| g * 1024);
     let mut host_reserve = args.int("host_reserve_mib");
-    let pool_uses_host_reserve = paged_qsa || matches!(family.model, ModelFamily::NemoChonk | ModelFamily::DeepseekV41);
+    let pool_uses_host_reserve = paged_kv_pool || family.model == ModelFamily::NemoChonk;
     if host_reserve.is_some_and(|h| (conversation_cache_mib == 0 && !pool_uses_host_reserve) || !(1024..=MAX_CONVERSATION_CACHE_MIB).contains(&h)) {
         return Err(m.error(&format!(
             "--host-reserve-mib needs --conversation-cache-mib and a value in [1024,{MAX_CONVERSATION_CACHE_MIB}]"
@@ -938,7 +939,7 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
         (None, None, Some(mem)) => Some(mem),
         (None, None, None) => None,
     };
-    let has_cache = conversation_cache_mib != 0 || paged_qsa;
+    let has_cache = conversation_cache_mib != 0 || paged_kv_pool;
     if args.int("session_replay").is_some_and(|v| v != 0) && !has_cache {
         return Err(m.error("--session-replay needs --conversation-cache-mib"));
     }
@@ -1334,7 +1335,7 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
         m.say("Warning: SSD daily write protection is disabled. Writes to --state-dir have no daily limit.");
     }
     // The paged pool can reuse prefixes without host snapshots.
-    if !hy4 && !paged_qsa && family.model != ModelFamily::NemoChonk {
+    if !hy4 && !paged_kv_pool && family.model != ModelFamily::NemoChonk {
         if let Some(notice) = conversation_cache_notice(conversation_cache_mib) {
             m.say(&notice);
         }
@@ -1381,7 +1382,7 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
         probation,
         per_day,
         max_temp,
-        paged_qsa,
+        paged_kv_pool,
         delay,
         cache_idle,
         mtp_window,
@@ -1507,7 +1508,7 @@ struct Plan {
     probation: Option<i64>,
     per_day: Option<i64>,
     max_temp: Option<i64>,
-    paged_qsa: bool,
+    paged_kv_pool: bool,
     delay: Option<i64>,
     cache_idle: Option<i64>,
     mtp_window: i64,
@@ -1612,7 +1613,7 @@ fn serve<S: Startup>(
             .kw("cache_probation", A::opt_int(p.probation))
             .kw("state_write_gib_per_day", A::opt_int(p.per_day))
             .kw("state_disk_max_temp_c", A::opt_int(p.max_temp))
-            .kw("paged_qsa", A::bool(p.paged_qsa))
+            .kw("paged_kv_pool", A::bool(p.paged_kv_pool))
             .kw("state_write_delay_ms", A::opt_int(p.delay))
             .kw("cache_idle_minutes", A::opt_int(p.cache_idle))
             .kw("engine_options", A::strs(&p.engine_options))
@@ -2219,6 +2220,8 @@ mod tests {
         max_temp: Option<i64>,
         write_budget: Option<i64>,
         backend_log_prefix_cache: Option<bool>,
+        backend_paged_kv_pool: Option<bool>,
+        backend_session_replay: Option<bool>,
         vision_family: Option<String>,
         vision_max_pixels: Option<i64>,
         service_has_vision: Option<bool>,
@@ -2241,6 +2244,8 @@ mod tests {
                 max_temp: None,
                 write_budget: None,
                 backend_log_prefix_cache: None,
+                backend_paged_kv_pool: None,
+                backend_session_replay: None,
                 vision_family: None,
                 vision_max_pixels: None,
                 service_has_vision: None,
@@ -2305,6 +2310,12 @@ mod tests {
             self.write_budget = int(call.get("state_write_gib_per_day"));
             if let Some(A::V(Value::Bool(v))) = call.get("log_prefix_cache") {
                 self.backend_log_prefix_cache = Some(*v);
+            }
+            if let Some(A::V(Value::Bool(v))) = call.get("paged_kv_pool") {
+                self.backend_paged_kv_pool = Some(*v);
+            }
+            if let Some(A::V(Value::Bool(v))) = call.get("session_replay") {
+                self.backend_session_replay = Some(*v);
             }
             if let Some(A::Tuple(items)) = call.get("engine_options") {
                 self.engine_options = items
@@ -3498,5 +3509,54 @@ mod tests {
             ckpt,
         ]);
         assert_eq!(ckpt_idx, Some(2), "scanned={scanned:?}");
+    }
+
+    #[test]
+    fn deepseek_and_glm_zero_cache_thread_paged_kv_pool_to_batch_backend() {
+        for (name, cfg) in [
+            ("dsv41", r#"{"model_type":"deepseek_v41","text_config":{"model_type":"deepseek_v41_text"}}"#),
+            ("glm5", r#"{"model_type":"glm5_next","text_config":{"model_type":"glm5_next_text"}}"#),
+        ] {
+            let dir = Scratch::new(&format!("paged-zero-{name}"));
+            std::fs::write(dir.0.join("config.json"), cfg).unwrap();
+            let ckpt = dir.0.to_string_lossy().into_owned();
+            let sd = dir.0.join("states").to_string_lossy().into_owned();
+            for extra in [
+                vec!["--conversation-cache-mib".into(), "0".into()],
+                vec![
+                    "--conversation-cache-mib".into(),
+                    "0".into(),
+                    "--host-reserve-mib".into(),
+                    "6144".into(),
+                    "--state-dir".into(),
+                    sd.clone(),
+                ],
+            ] {
+                let mut argv = vec!["crucible".into(), ckpt.clone(), "--no-update-check".into()];
+                argv.extend(extra);
+                let mut spy = SpyStartup::new(argv);
+                assert_eq!(main(&mut spy), Flow::Return(0), "{name} stderr={}", spy.stderr);
+                assert_eq!(spy.cache_mib, Some(0), "{name}");
+                assert_eq!(spy.backend_paged_kv_pool, Some(true), "{name}");
+                assert_eq!(spy.backend_session_replay, Some(true), "{name}");
+            }
+            let mut opts = crate::sched::batch_backend::BatchOptions {
+                checkpoint: ckpt,
+                context: 65536,
+                conversation_cache_mib: 0,
+                session_replay: true,
+                state_dir: Some(sd),
+                paged_kv_pool: false,
+                ..Default::default()
+            };
+            assert!(crate::sched::batch_backend::plan(&opts).is_err(), "{name} must reject without paged_kv_pool");
+            opts.paged_kv_pool = true;
+            let plan = crate::sched::batch_backend::plan(&opts).expect("paged_kv_pool must accept zero cache");
+            assert!(
+                plan.engine_options.windows(2).any(|w| w == ["--session-replay", "1"]),
+                "{:?}",
+                plan.engine_options
+            );
+        }
     }
 }

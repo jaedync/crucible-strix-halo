@@ -102,7 +102,17 @@ Example: `docker build --build-arg BUILD_JOBS=2 -t crucible:v0.56.0 .`
 
 ## Model
 
-Download a pack as in [step 5 of the setup guide](QUICKSTART.md#step-5-download-the-405-pack). Read the model license note first.
+Read the [model license note](THIRD_PARTY.md#model-weights) first.
+Download a self-contained pack directory into `$CKPT` (for example, the 4.05 bpw Flash-Next pack, ~107 GB):
+
+```sh
+PACK=4.05bpw_h6_ng6
+CKPT="$PWD/models/Qwen3.8-Flash-Next-exl3-$PACK"
+hf download turboderp/Qwen3.8-Flash-Next-exl3 --revision "$PACK" --local-dir "$CKPT"
+```
+
+Do not bind-mount a single `snapshots/<commit>` folder from `~/.cache/huggingface/hub` alone, because Hugging Face cache snapshots use relative symlinks (`../../blobs/...`) that break outside the repo cache directory.
+For other models and packs, see [Choose a model](QUICKSTART.md#choose-a-model) and [Qwen 3.8 Flash Next](models/flash-next.md).
 
 ## Run
 

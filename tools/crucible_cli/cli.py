@@ -87,7 +87,7 @@ def _common(p):
                    help="folder for the model files (default: the Hugging Face cache, HF_HUB_CACHE or ~/.cache/huggingface/hub)")
     p.add_argument("--state-dir", type=Path, default=None,
                    help="save the conversation cache in a private folder "
-                        "(default for Flash-Next: ~/.cache/crucible/states if setup detects a local SSD; otherwise memory only)")
+                        "(default for paged-KV models: ~/.cache/crucible/states if setup detects a local SSD; otherwise memory only)")
     p.add_argument("--no-state-dir", action="store_true", help="keep the conversation cache in memory only")
     p.add_argument("--state-disk-gib", type=int, default=None, help="largest size of the cache on the disk (default 200)")
     p.add_argument("--state-write-gib-day", type=_gib_day, default=None, metavar="N",
@@ -107,8 +107,8 @@ def _common(p):
     p.add_argument("--allowed-host", action="append", type=_host_name, default=None, metavar="NAME",
                    help="a Host name that the server accepts besides localhost, 127.0.0.1, [::1] and the bind address "
                         "(for a reverse proxy; repeat the flag for more). The names replace the saved list")
-    p.add_argument("--streams", type=int, choices=range(1, 17), default=None, help="sessions at the same time (default for Flash-Next: 4, or 2 on a 96 GB machine; other models: the server fits them)")
-    p.add_argument("--ctx", type=int, default=None, help="tokens per session (default for Flash-Next: 262144; other models: the server fits it)")
+    p.add_argument("--streams", type=int, choices=range(1, 17), default=None, help="sessions at the same time (default: the server fits them to free memory)")
+    p.add_argument("--ctx", type=int, default=None, help="tokens per session (default: the server fits it to free memory)")
     p.add_argument("--layout", choices=tuple(measured.LAYOUTS), default=None,
                    help="named sessions of Flash-Next. On a 128 GB machine: default (4 x 262,144), long (1 x 524,288 and 2 x 262,144), "
                         "two-long (2 x 524,288). On a 96 GB machine: default (2 x 262,144), long (1 x 524,288); "
@@ -228,13 +228,23 @@ def _build_settings(args, host, repo, **extra):
 
 
 def _picker_text(fit):
-    """The numbered list of the models that fit the memory class FIT."""
+    """The numbered list of the models that fit the memory class FIT, formatted for 80-column terminals."""
+    picks = [(number, packs.CATALOG_BY_ALIAS[alias]) for number, alias in enumerate(packs.PICKS[fit.name], 1)]
+    primary = [(n, m) for n, m in picks if m.default_pick]
+    other = [(n, m) for n, m in picks if not m.default_pick]
     lines = [f"Models for this {fit.name} machine:"]
-    for number, alias in enumerate(packs.PICKS[fit.name], 1):
-        m = packs.CATALOG_BY_ALIAS[alias]
-        lines.append(f"  {number:>2}) {alias:<16} {m.display_name + ' ' + m.bpw:<48} {f'{m.disk_gb} GB':>6}  "
-                     f"RAM {m.ram_tier}  {m.license}")
-    return "\n".join(lines + ["  none: write the settings only and download nothing"])
+    if primary:
+        lines.append("Recommended:")
+        for number, m in primary:
+            lines.append(f" {number:>2}) {m.alias:<15} {m.disk_gb:>3} GB  {m.display_name} {m.bpw}")
+            lines.append(f"     RAM {m.ram_tier}, {m.license}")
+    if other:
+        lines.append("Other variants:")
+        for number, m in other:
+            bpw = m.bpw if "GB" in m.bpw else f"{m.bpw} bpw"
+            lines.append(f" {number:>2}) {m.alias:<15} {m.disk_gb:>3} GB  {bpw:<8}  {m.ram_tier}, {m.license}")
+    lines.append(" none: save settings only (no download)")
+    return "\n".join(lines)
 
 
 def _read_choice(text, picks):
@@ -318,12 +328,12 @@ def _ask_sidecars(args, host, repo, model):
 
 
 def _ask_folders(args, host, probe):
-    """The folder of the model, and for Flash-Next the folder of the conversation cache."""
+    """The folder of the model, and for paged-KV families the folder of the conversation cache."""
     ask = host.prompt
     if args.models_dir is None and probe.entry is not None and probe.model_state()[0] != "ok":
         folder = Path(ask(f"Folder for the model files ({probe.spec.download_gb} GB)", str(probe.model_folder))).expanduser()
         args.models_dir = None if folder == probe.model_folder else folder
-    if probe.flashnext and args.state_dir is None and not args.no_state_dir and not probe.state_off_yarn:
+    if probe.paged_kv and args.state_dir is None and not args.no_state_dir and not probe.state_off_yarn:
         # A YaRN context keeps the states in memory (issue 17): no question; the plan line says why.
         # No folder (a saved --no-state-dir): the default is "none", the word of the question (issue 17 review L2).
         default = "none" if probe.state_dir is None else str(probe.state_dir)
@@ -338,35 +348,38 @@ def _ask_settings(args, host, repo):
     """Interactive questions for what the flags did not set."""
     ask = host.prompt
     probe = _settings(args, host, repo)
-    _ask_folders(args, host, probe)
-    if args.port is None:
-        args.port = int(ask("Server port", str(probe.port)))
-    if args.bind is None:
-        other = ask("Will other machines use this server?", "no").strip().lower()
-        while other not in ("yes", "y", "no", "n"):
-            other = ask("Will other machines use this server?", "no").strip().lower()
-        default = "127.0.0.1"
-        if other in ("yes", "y"):
-            # Do not guess a LAN interface or silently leave remote access on loopback.
-            default = probe.bind if not keyfile.is_loopback(probe.bind) else ""
-            host.out("Enter an address assigned to this machine, such as 192.168.1.2. All interfaces need an API key.")
-        args.bind = ask("Listen address", default).strip()
-        while True:
-            try:
-                _address(args.bind)
-                break
-            except argparse.ArgumentTypeError as error:
-                host.out(str(error))
-                args.bind = ask("Listen address", default).strip()
-    if args.api_key is None and keyfile.is_private_bind(args.bind) and not keyfile.is_loopback(args.bind):
-        answer = ask("Use an API key?", "no").strip().lower()
-        while answer not in ("yes", "y", "no", "n"):
-            answer = ask("Use an API key?", "no").strip().lower()
-        args.api_key = answer in ("yes", "y")
     if probe.flashnext:
         _ask_modes(args, host, repo, probe.model)
     else:
         _ask_sidecars(args, host, repo, probe.model)
+    _ask_folders(args, host, probe)
+    if args.port is None:
+        args.port = int(ask("Server port", str(probe.port)))
+    if args.bind is None:
+        other_default = "no" if keyfile.is_loopback(probe.bind) else "yes"
+        other = ask("Will other machines use this server?", other_default).strip().lower()
+        while other not in ("yes", "y", "no", "n"):
+            other = ask("Will other machines use this server?", other_default).strip().lower()
+        if other in ("no", "n"):
+            args.bind = probe.bind if keyfile.is_loopback(probe.bind) else "127.0.0.1"
+        else:
+            # Do not guess a LAN interface or silently leave remote access on loopback.
+            default = probe.bind if not keyfile.is_loopback(probe.bind) else ""
+            host.out("Enter an IP address on this machine, or 0.0.0.0 for all interfaces (public addresses and 0.0.0.0/:: require an API key).")
+            args.bind = ask("Listen address", default).strip()
+            while True:
+                try:
+                    _address(args.bind)
+                    break
+                except argparse.ArgumentTypeError as error:
+                    host.out(str(error))
+                    args.bind = ask("Listen address", default).strip()
+    if args.api_key is None and keyfile.is_private_bind(args.bind) and not keyfile.is_loopback(args.bind):
+        key_default = "yes" if probe.api_key_file is not None else "no"
+        answer = ask("Use an API key?", key_default).strip().lower()
+        while answer not in ("yes", "y", "no", "n"):
+            answer = ask("Use an API key?", key_default).strip().lower()
+        args.api_key = answer in ("yes", "y")
 
 
 def _validate(s, host):
@@ -706,8 +719,8 @@ def main(argv=None, host=None, repo=None):
     if ask is not None:
         host.prompt = ask
     if not args.yes:
-        host.out("Crucible setup. It checks this machine, downloads the model that you choose and starts the server.")
-        host.out("It uses sudo only when you type yes to a kernel-parameter change, and never restarts the machine. Press Enter to take a default.")
+        host.out("Crucible setup (press Enter for defaults).")
+        host.out("Uses sudo only if you confirm a kernel-parameter change; never restarts.")
     _choose_model(args, host, repo)
     if not args.yes:
         _ask_settings(args, host, repo)

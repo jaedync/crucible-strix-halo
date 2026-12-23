@@ -16,9 +16,9 @@ GIB_KB = 1024 * 1024
 HOSTS = {"64 GB": 61 * GIB_KB, "96 GB": 93 * GIB_KB, "128 GB": 125 * GIB_KB}
 OTHER = [m for m in packs.CATALOG if m.family != "flashnext"]
 FAMILIES = sorted({m.family for m in packs.CATALOG})
-# The words that belong to the Flash-Next command only.
+# The words that belong to the Flash-Next command only (when not explicitly requested).
 FLASHNEXT_FLAGS = ("--engine", "--ctx", "--streams", "--conversation-cache-mib", "--host-reserve-mib", "--prefill", "--vision",
-                   "--default-thinking", "--clamp-max-tokens", "--short-streams", "--state-dir", "--state-disk-gib")
+                   "--clamp-max-tokens", "--short-streams")
 RUST = (ROOT / "rust/crucible-server/src/cli/catalog.rs").read_text()
 
 
@@ -326,12 +326,18 @@ class ServerCommandTest(Case):
                 s = self.build(model=m.alias)
                 env, argv = launch.server_command(s)
                 self.assertEqual(env, {})
-                self.assertEqual(argv, [str(self.repo / "build/crucible"), "serve", str(snap), "--host", "127.0.0.1", "--port", "8790",
-                                        "--allowed-host", "localhost,127.0.0.1,[::1]"])
+                expected = [str(self.repo / "build/crucible"), "serve", str(snap), "--host", "127.0.0.1", "--port", "8790",
+                            "--allowed-host", "localhost,127.0.0.1,[::1]"]
+                if m.paged_kv:
+                    expected += ["--state-dir", str(self.t / "home/.cache/crucible/states"), "--state-disk-gib", "200"]
+                    self.assertEqual(s.state_dir, self.t / "home/.cache/crucible/states")
+                else:
+                    self.assertIsNone(s.state_dir)
+                expected += ["--default-thinking", "on"]
+                self.assertEqual(argv, expected)
                 script = launch.serve_script(s, s.launch_python)
                 for word in (*measured.ENV, "CRUCIBLE_", "head_word", *FLASHNEXT_FLAGS):
                     self.assertNotIn(word, script)
-                self.assertIsNone(s.state_dir)
 
     def test_requested_flags_reach_the_command(self):
         s = self.build(model="qwen4", streams=2, ctx=400000, state_dir=self.t / "home/states", state_disk_gib=20,
@@ -354,8 +360,10 @@ class ServerCommandTest(Case):
             env, argv = launch.server_command(by_model)
             for word, value in measured.ENV.items():
                 self.assertEqual(env[word], value)
-            for flag in ("--streams", "--ctx", "--conversation-cache-mib", "--vision", "--default-thinking", "--state-dir"):
+            for flag in ("--default-thinking", "--state-dir"):
                 self.assertIn(flag, argv)
+            for auto_flag in ("--streams", "--ctx", "--conversation-cache-mib", "--host-reserve-mib", "--prefill", "--vision"):
+                self.assertNotIn(auto_flag, argv)
 
     def test_the_private_runtime_reaches_every_family(self):
         s = self.build(model="glm5")
@@ -382,14 +390,18 @@ class SettingsModelTest(Case):
         self.save(model="flash-next", pack="4.05", streams=3, ctx=524288, layout="long", short_streams=2, short_ctx=1024,
                   state_dir="/x/y", ngram16=True, abliterated=True, port=9001, bind="0.0.0.0", model_path="/old")
         s = self.build(model="qwen4")
-        self.assertEqual((s.streams, s.ctx, s.short_streams, s.state_dir, s.ngram16, s.abliterated, s.model_path),
-                         (None, None, 0, None, False, False, None))
+        self.assertEqual((s.streams, s.ctx, s.short_streams, s.ngram16, s.abliterated, s.model_path),
+                         (None, None, 0, False, False, None))
+        # qwen4 is paged_kv=True so it gets the default SSD state folder (not the old custom /x/y).
+        self.assertEqual(s.state_dir, self.t / "home/.cache/crucible/states")
         self.assertEqual((s.port, s.bind), (9001, "0.0.0.0"))
+        # inkling2 is static-slot (paged_kv=False) so it gets no default state folder.
+        self.assertIsNone(self.build(model="inkling2").state_dir)
 
     def test_back_to_flash_next_gets_its_defaults(self):
         self.save(**{**self.build(model="qwen4").to_json(), "port": 9001})
         s = self.build(model="flash-next")
-        self.assertEqual((s.streams, s.ctx, s.port, s.pack), (measured.STREAMS, measured.CTX, 9001, "4.05"))
+        self.assertEqual((s.streams, s.ctx, s.port, s.pack), (None, None, 9001, "4.05"))
         self.assertIsNotNone(s.state_dir)
 
     def test_flash_next_options_are_refused_for_another_model(self):
@@ -477,9 +489,7 @@ class SetupFlowTest(Case):
 
     def test_none_can_get_the_private_runtime_for_serve(self):
         # docs/QUICKSTART.md, "No ROCm on the machine": the runtime without a model.
-        engine = self.repo / "build/engine/crucible"
-        engine.parent.mkdir(parents=True, exist_ok=True)
-        engine.write_text("")
+        add_engine(self.repo, "qwen4")
         host = self.host()
         with mock.patch("crucible_cli.cli.rocm.detect", return_value=mock.Mock(state="none", version=None, source="")), \
                 mock.patch("crucible_cli.steps.runtime_mod.install", return_value="installed") as install:
@@ -522,12 +532,12 @@ class SetupFlowTest(Case):
         self.assertEqual(self.main(host, "setup", "--yes"), 0, "\n".join(host.lines))
 
     def test_a_missing_plugin_stops_before_the_download(self):
-        host = self.host()
+        host = self.host(runner=FakeRunner(fail=("make",)))
         self.assertEqual(self.main(host, "setup", "--yes", "--model", "qwen4"), 1)
         self.assertEqual(host.runner.pulls, [])
         self.assertIn("libcrucible_qwen4.so", "\n".join(host.lines))
         make = [c for c in host.runner.calls if Path(c[0]).name == "make"]
-        self.assertTrue(make and "engine" not in make[0], "only the server is built for another family")
+        self.assertTrue(make and "crucible" in make[0] and "build/lib/libcrucible_qwen4.so" in make[0], make)
 
     def test_a_complete_old_pack_folder_is_used(self):
         add_engine(self.repo, *FAMILIES)
@@ -552,15 +562,135 @@ class SetupFlowTest(Case):
                 text = "\n".join(host.lines)
                 self.assertEqual(code, 0, text)
                 self.assertIn(f"Model: {want}" if want != "none" else "No model is selected", text)
-                for alias in packs.PICKS[name]:
+                picker_lines = [x for line in host.lines for x in line.splitlines()]
+                for idx, alias in enumerate(packs.PICKS[name], 1):
                     entry = packs.CATALOG_BY_ALIAS[alias]
-                    line = next(x for x in host.lines for x in x.splitlines() if re.match(rf"\s*\d+\) {re.escape(alias)} ", x))
-                    self.assertIn(f"{entry.disk_gb} GB", line)
-                    self.assertIn(entry.ram_tier, line)
-                    self.assertIn(entry.license, line)
+                    pos = next(i for i, x in enumerate(picker_lines) if re.match(rf"\s*{idx}\) {re.escape(alias)} ", x))
+                    block = picker_lines[pos]
+                    if entry.default_pick and pos + 1 < len(picker_lines):
+                        block += "\n" + picker_lines[pos + 1]
+                    self.assertIn(f"{entry.disk_gb} GB", block)
+                    self.assertIn(entry.ram_tier, block)
+                    self.assertIn(entry.license, block)
                 asked = " ".join(host.prompt.asked)
-                self.assertEqual("conversation cache" in asked, want.startswith("flash-next"))
+                want_entry = packs.CATALOG_BY_ALIAS.get(want)
+                self.assertEqual("conversation cache" in asked, bool(want_entry and want_entry.paged_kv))
                 self.assertEqual("n-gram" in asked, want.startswith("flash-next"))
+
+    def test_picker_fits_80_columns_and_groups_recommended_first(self):
+        for name, kb in HOSTS.items():
+            with self.subTest(name=name):
+                fit = machine.fit(kb)
+                text = cli._picker_text(fit)
+                lines = text.splitlines()
+                for line in lines:
+                    self.assertLessEqual(len(line), 80, f"line exceeds 80 cols ({len(line)}): {line!r}")
+                self.assertIn("Recommended:", lines)
+                self.assertIn("Other variants:", lines)
+                rec_idx = lines.index("Recommended:")
+                other_idx = lines.index("Other variants:")
+                self.assertLess(rec_idx, other_idx)
+                for idx, alias in enumerate(packs.PICKS[name], 1):
+                    entry = packs.CATALOG_BY_ALIAS[alias]
+                    pos = next(i for i, x in enumerate(lines) if re.match(rf"\s*{idx}\) {re.escape(alias)} ", x))
+                    if entry.default_pick:
+                        self.assertTrue(rec_idx < pos < other_idx, alias)
+                    else:
+                        self.assertGreater(pos, other_idx, alias)
+
+    def test_interactive_no_other_machines_skips_listen_address(self):
+        add_engine(self.repo, *FAMILIES)
+        prompt = FakePrompt()
+        host = self.host(HOSTS["64 GB"], prompt=prompt)
+        host.is_tty = True
+        code = self.main(host, "setup", "--dry-run", "--model", "qwen4", "--service", "no")
+        self.assertEqual(code, 0, "\n".join(host.lines))
+        self.assertIn("Will other machines use this server?", prompt.asked)
+        self.assertNotIn("Listen address", prompt.asked)
+
+    def test_interactive_yes_other_machines_prompts_listen_address_and_api_key(self):
+        add_engine(self.repo, *FAMILIES)
+
+        class NetPrompt(FakePrompt):
+            def __init__(self):
+                super().__init__()
+                self.bind_answers = ["not-an-ip", "169.254.1.2"]
+
+            def __call__(self, question, default=""):
+                self.asked.append(question)
+                if question == "Will other machines use this server?":
+                    return "yes"
+                if question == "Listen address":
+                    return self.bind_answers.pop(0)
+                if question == "Use an API key?":
+                    return "no"
+                return default
+
+        prompt = NetPrompt()
+        host = self.host(HOSTS["64 GB"], prompt=prompt)
+        host.is_tty = True
+        code = self.main(host, "setup", "--dry-run", "--model", "qwen4", "--service", "no")
+        self.assertEqual(code, 0, "\n".join(host.lines))
+        self.assertEqual(prompt.asked.count("Listen address"), 2)
+        self.assertIn("Use an API key?", prompt.asked)
+        self.assertIn("http://169.254.1.2:8790", "\n".join(host.lines))
+
+    def test_interactive_saved_lan_bind_defaults_to_yes_and_keeps_address(self):
+        add_engine(self.repo, *FAMILIES)
+        self.assertEqual(self.main(self.host(HOSTS["64 GB"]), "setup", "--yes", "--model", "qwen4", "--bind", "169.254.1.2"), 0)
+        prompt = FakePrompt()
+        host = self.host(HOSTS["64 GB"], prompt=prompt)
+        host.is_tty = True
+        code = self.main(host, "setup", "--dry-run", "--model", "qwen4", "--service", "no")
+        self.assertEqual(code, 0, "\n".join(host.lines))
+        self.assertIn("Listen address", prompt.asked)
+        self.assertIn("http://169.254.1.2:8790", "\n".join(host.lines))
+
+    def test_interactive_saved_lan_bind_with_api_key_preserves_auth_on_enter(self):
+        add_engine(self.repo, *FAMILIES)
+        self.assertEqual(
+            self.main(self.host(HOSTS["64 GB"]), "setup", "--yes", "--model", "qwen4", "--bind", "169.254.1.2", "--api-key"),
+            0,
+        )
+        prompt = FakePrompt()
+        host = self.host(HOSTS["64 GB"], prompt=prompt)
+        host.is_tty = True
+        code = self.main(host, "setup", "--model", "qwen4", "--service", "no")
+        self.assertEqual(code, 0, "\n".join(host.lines))
+        self.assertIn("Use an API key?", prompt.asked)
+        self.assertIsNotNone(self.config()["api_key_file"])
+        self.assertIn("--api-key-file", self.serve())
+
+    def test_interactive_saved_ipv6_loopback_preserved_on_enter(self):
+        add_engine(self.repo, *FAMILIES)
+        self.assertEqual(self.main(self.host(HOSTS["64 GB"]), "setup", "--yes", "--model", "qwen4", "--bind", "::1"), 0)
+        prompt = FakePrompt()
+        host = self.host(HOSTS["64 GB"], prompt=prompt)
+        host.is_tty = True
+        code = self.main(host, "setup", "--dry-run", "--model", "qwen4", "--service", "no")
+        self.assertEqual(code, 0, "\n".join(host.lines))
+        self.assertNotIn("Listen address", prompt.asked)
+        self.assertIn("http://[::1]:8790", "\n".join(host.lines))
+
+    def test_interactive_asks_sidecars_before_folders_port_and_network(self):
+        add_engine(self.repo, *FAMILIES)
+        for alias, sidecar_q in (("nemochonk", "Turn on the abliterated mode"),
+                                  ("qwen4", "Turn on the abliterated mode"),
+                                  ("flash-next", "Build the 16-bit n-gram table")):
+            with self.subTest(alias=alias):
+                prompt = FakePrompt()
+                host = self.host(HOSTS["128 GB"], prompt=prompt)
+                host.is_tty = True
+                code = self.main(host, "setup", "--dry-run", "--model", alias, "--service", "no")
+                self.assertEqual(code, 0, "\n".join(host.lines))
+                sidecar_pos = next(i for i, q in enumerate(prompt.asked) if q.startswith(sidecar_q))
+                port_pos = prompt.asked.index("Server port")
+                net_pos = prompt.asked.index("Will other machines use this server?")
+                self.assertLess(sidecar_pos, port_pos, prompt.asked)
+                self.assertLess(sidecar_pos, net_pos, prompt.asked)
+                folder_positions = [i for i, q in enumerate(prompt.asked) if q.startswith("Folder for the model files")]
+                if folder_positions:
+                    self.assertLess(sidecar_pos, folder_positions[0], prompt.asked)
 
     def test_bad_combinations_exit_2(self):
         for args in (("--model", "qwen4", "--pack", "4.05"), ("--model", "qwen4", "--layout", "long"), ("--model", "nope"),

@@ -33,7 +33,8 @@ Rank 4 (runtime).
   `pass_rows.h`.
 - State caches: `conversation_*.h`, `slot_checkpoints.h`,
   `snapshot_bytes.h`, `state_disk.h`, `state_root.h` (where the state folder
-  can be), `kv_page_pool.h`, `kv_spill_budget.h` (unified 64-token paged KV
+  can be), `state_siblings.h` (the lock, the byte count and the removal of
+  the identity folders for both disk stores), `kv_page_pool.h`, `kv_spill_budget.h` (unified 64-token paged KV
   pool, prefix page tree, FIFO admission, and bounded SSD spill budget).
 - `sha256.h`: a leaf. Any module may include it. It includes only the
   standard library.
