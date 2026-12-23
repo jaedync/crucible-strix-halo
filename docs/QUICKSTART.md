@@ -14,7 +14,7 @@ This guide gets Crucible running on AMD Strix Halo (`gfx1151`) in two paths:
 | 128 GB (120 GiB+) | `nemochonk`, `qwen4`, `glm5`, `deepseek`, `flash-next`, `inkling2`, `muse-glimmer` | `qwen4-4.5`, `qwen4-5.05`, `inkling2-5.10`, `flash-next-96g`, `flash-next-4.18`, `glm5-91g`, `deepseek-1017` |
 
 Set the UMA frame buffer in BIOS/UEFI to `512 MB` so Linux exposes the full memory class.
-Run `./crucible models` to inspect exact disk sizes, licenses, and fit on your machine.
+Run `./crucible models` to check disk sizes and fit on your machine (add `--json` for licenses).
 
 Per-model setup and client guides:
 
@@ -181,8 +181,8 @@ For a live multi-model gateway and dashboard, see [Kiln](https://github.com/jaed
 
 ## Run as a service
 
-Run `./crucible service install` (or `./crucible setup --service yes`) inside `~/crucible` to create, enable, and start the `crucible-server.service` systemd user unit.
-The unit runs `./crucible doctor --for start` before launch and starts the model saved by `./crucible setup`.
+Run `./crucible setup --service yes` inside `~/crucible` to save settings and install `crucible-server.service`.
+Use `./crucible service install` to install the unit from an existing setup configuration; it runs `./crucible doctor --for start` before launch.
 
 ```sh
 ./crucible service status       # state, health, linger, and failure reason
@@ -201,7 +201,7 @@ The unit runs `./crucible doctor --for start` before launch and starts the model
 ```
 
 Uninstall removes the systemd unit, private ROCm runtime, and install folder.
-Checkpoints in the Hugging Face cache (`~/.cache/huggingface/hub`) stay on disk so other tools can reuse them.
+Checkpoints in the default or external Hugging Face cache (`~/.cache/huggingface/hub` outside the install folder) stay on disk.
 Add `--remove-models` to also delete legacy `models/` packs and setup-managed conversation caches.
 
 ## For an LLM agent
