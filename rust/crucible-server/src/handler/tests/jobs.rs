@@ -1,0 +1,143 @@
+//! An engine that answers each submitted job from a script, so a test can follow a reply over its continuations.
+use super::*;
+use crucible_chat::nemochonk::{ARGS, END_THINK, SPECIALS, THINK, TOOL_CALLS};
+
+const NATIVE: [(u32, &str); 6] =
+    [(2, ""), (4, "[/INST]"), (TOOL_CALLS, "[TOOL_CALLS]"), (ARGS, "[ARGS]"), (THINK, "[THINK]"), (END_THINK, "[/THINK]")];
+
+#[derive(Clone)]
+pub(super) enum Turn {
+    /// The pieces of a job and its finish reason.
+    Reply(Vec<String>, &'static str),
+    /// submit fails with this HTTP status.
+    Refused(u16),
+    /// The engine reports this error after the pieces.
+    Broken(Vec<String>),
+}
+
+pub(super) fn turn(pieces: &[&str], reason: &'static str) -> Turn {
+    Turn::Reply(pieces.iter().map(|p| p.to_string()).collect(), reason)
+}
+
+pub(super) struct Seen {
+    pub ids: Vec<i64>,
+    /// ids as text.
+    pub text: String,
+    pub request: Request,
+    pub options: Dict,
+}
+
+pub(super) type Submissions = Arc<Mutex<Vec<Seen>>>;
+
+pub(super) struct Jobs {
+    family: &'static str,
+    table: Vec<String>,
+    turns: Mutex<VecDeque<Turn>>,
+    close: Vec<String>,
+    constrained: bool,
+    seen: Submissions,
+}
+
+pub(super) const PROMPT: &str = "<prompt>";
+
+impl Jobs {
+    pub(super) fn new(family: &'static str, turns: &[Turn], close: &[&str], constrained: bool, seen: Submissions) -> Self {
+        let mut table = vec![PROMPT.to_string()];
+        let close: Vec<String> = close.iter().map(|s| s.to_string()).collect();
+        let pieces = turns.iter().flat_map(|t| match t {
+            Turn::Reply(pieces, _) | Turn::Broken(pieces) => pieces.clone(),
+            Turn::Refused(_) => vec![],
+        });
+        for piece in close.iter().cloned().chain(pieces).chain(["<|im_".into(), "end|>".into()]) {
+            if !table.contains(&piece) {
+                table.push(piece);
+            }
+        }
+        Self { family, table, turns: Mutex::new(turns.to_vec().into()), close, constrained, seen }
+    }
+
+    fn id(&self, piece: &str) -> i64 {
+        let control = NATIVE.iter().find(|(_, s)| self.family == "nemochonk" && *s == piece).map(|(id, _)| *id);
+        i64::from(control.unwrap_or_else(|| SPECIALS + self.table.iter().position(|p| p == piece).unwrap() as u32))
+    }
+
+    fn piece(&self, id: i64) -> String {
+        let control = NATIVE.iter().find(|(c, _)| i64::from(*c) == id).map(|(_, s)| s.to_string());
+        control.unwrap_or_else(|| self.table[id as usize - SPECIALS as usize].clone())
+    }
+
+    fn events(&self, pieces: &[String]) -> VecDeque<Value> {
+        pieces.iter().map(|p| Value::Dict(dict! {"event" => "token", "id" => self.id(p)})).collect()
+    }
+}
+
+impl Tokenizer for Jobs {
+    fn is_stop(&self, token: i64) -> Res<bool> {
+        let piece = self.piece(token);
+        Ok(piece == EOS || (self.family == "nemochonk" && token == 2))
+    }
+    fn has(&self, name: &str) -> bool {
+        match name {
+            "think_close_ids" => !self.close.is_empty(),
+            "end_of_turn_text_ids" => self.family != "nemochonk",
+            _ => false,
+        }
+    }
+    fn end_of_turn_text_ids(&self, _: i64) -> Res<Option<Vec<i64>>> {
+        Ok(Some(vec![self.id("<|im_"), self.id("end|>")]))
+    }
+    fn think_close_ids(&self) -> Res<Vec<i64>> {
+        Ok(self.close.iter().map(|p| self.id(p)).collect())
+    }
+    fn flag(&self, name: &str) -> bool {
+        name == self.family
+    }
+    fn encode(&self, _: &Request) -> Res<Vec<i64>> {
+        Ok(vec![self.id(PROMPT)])
+    }
+    fn encode_images(&self, _: &Request) -> Res<(Vec<i64>, Vec<i64>)> {
+        unreachable!()
+    }
+    fn render_chat(&self, _: &Request) -> Res<String> {
+        unreachable!()
+    }
+    fn stream(&self) -> Res<StreamState> {
+        Ok(Value::Null.into())
+    }
+    fn step(&self, _: &StreamState, token: i64) -> Res<String> {
+        Ok(self.piece(token))
+    }
+    fn decode(&self, ids: &[i64]) -> Res<String> {
+        Ok(ids.iter().map(|&id| self.piece(id)).collect())
+    }
+}
+
+impl Backend for Jobs {
+    fn constraint_ready(&self) -> bool {
+        self.constrained
+    }
+    fn submit(&self, ids: &[i64], request: &Request, options: &Dict) -> Res<JobRef> {
+        self.seen.lock().unwrap().push(Seen {
+            ids: ids.to_vec(),
+            text: self.decode(ids)?,
+            request: request.clone(),
+            options: options.clone(),
+        });
+        let turn = self.turns.lock().unwrap().pop_front().expect("one job more than the script has");
+        let events = match turn {
+            Turn::Refused(status) => return Err(ApiError::status("The queue is full.", status).into()),
+            Turn::Broken(pieces) => {
+                let mut events = self.events(&pieces);
+                events.push_back(Value::Dict(dict! {"event" => "error", "message" => "constraint_replay: broken"}));
+                events
+            }
+            Turn::Reply(pieces, reason) => {
+                let mut events = self.events(&pieces);
+                events.push_back(Value::Dict(dict! {"event" => "done", "finish_reason" => reason,
+                "prompt_tokens" => ids.len(), "completion_tokens" => pieces.len()}));
+                events
+            }
+        };
+        Ok(Arc::new(Events(Mutex::new(events))))
+    }
+}

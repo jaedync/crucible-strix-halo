@@ -10,9 +10,11 @@ use std::sync::Mutex;
 
 mod client_history;
 mod drifted_calls;
+mod jobs;
 mod lenient_calls;
 mod models;
 mod native_calls;
+mod native_close;
 mod pd;
 
 /// A piece that is the end-of-turn token.
@@ -270,10 +272,18 @@ fn serve<E: Tokenizer + Backend + 'static>(
     lenient: bool,
     make: impl FnOnce(Arc<Recorder>) -> E,
 ) -> Trace {
+    serve_with(path, body, ServiceOptions { lenient_fields: lenient, ..Default::default() }, make)
+}
+
+fn serve_with<E: Tokenizer + Backend + 'static>(
+    path: &str,
+    body: &Value,
+    opt: ServiceOptions,
+    make: impl FnOnce(Arc<Recorder>) -> E,
+) -> Trace {
     let record = Arc::new(Recorder::default());
     {
         let engine = Arc::new(make(record.clone()));
-        let opt = ServiceOptions { lenient_fields: lenient, ..Default::default() };
         let service = Service::new(engine.clone(), engine, opt, None, None, record.clone());
         let raw = pyjson::dumps(body).into_bytes();
         let incoming = Incoming {

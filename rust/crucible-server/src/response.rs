@@ -569,6 +569,11 @@ impl CompletionResponse {
         }
     }
 
+    /// The output is inside an open thought that the server can close.
+    pub(crate) fn thinking(&self) -> bool {
+        self.think.thinking || self.nemochonk.as_ref().is_some_and(|parser| parser.reasoning())
+    }
+
     /// A stop string is in the text that went out, or in held text that will go out.
     pub(crate) fn stopped(&self) -> bool {
         self.stop_filter.stopped || self.held_stop.stopped

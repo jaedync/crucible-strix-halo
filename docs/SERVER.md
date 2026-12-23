@@ -418,6 +418,10 @@ By default, thinking can use the full token limit. To reserve tokens for the ans
   `--max-thinking-tokens N` sets a server default. The request value wins.
 - The block closes after `max(1, max_tokens - room)` generated tokens, or after the budget if it is smaller.
   The server then writes Qwen's budget sentence, `</think>`, and two newlines. These tokens count against `max_tokens`.
+- Mistral 5 Nano (NemoChonk) uses the same reserve at each reasoning effort. The server writes the budget sentence as ordinary text
+  and then the `[/THINK]` control token. If the sentence leaves no token for the answer, the server writes only `[/THINK]`.
+  A reserve of 1 counts as 2: the end token and one answer token. A call that the model opened in its thought stays open, because it can be the real call.
+  `--min-thinking-tokens` does not apply, because low effort can also think. Use `reasoning_effort` to select the amount of thinking.
 - With `--thinking-answer-room auto` and a `max_tokens` of 1025 or less, the block would close after 1 token, and the reasoning would be only Qwen's budget sentence.
   This happens only with `--min-thinking-tokens 0` or an explicit thinking budget. See the next rule.
 - `--min-thinking-tokens N` (default 256, range 0 to 262144) skips thinking when the room leaves too little.

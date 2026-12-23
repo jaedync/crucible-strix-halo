@@ -962,14 +962,14 @@ impl<'s> Handler<'s> {
                     self.output.as_mut().unwrap().scores = Some(lp.clone());
                 }
             }
-            if cap.is_some() && !self.out().think.thinking && !job.think_cap().is_null() {
+            if cap.is_some() && !self.out().thinking() && !job.think_cap().is_null() {
                 job.clear_think_cap();
             }
             if self.out().stopped() {
                 return self.end_stopped(cap.as_ref(), prompt_ids);
             }
             if let Some(c) = &cap {
-                if self.out().think.thinking && self.out().ids.len() as i64 == c.tokens {
+                if self.out().thinking() && self.out().ids.len() as i64 == c.tokens {
                     match self.close_thinking(request, prompt_ids, c, options)? {
                         None => {
                             self.log_turn(cap.as_ref(), prompt_ids, &dict! {"finish_reason" => "length"});
@@ -1012,7 +1012,7 @@ impl<'s> Handler<'s> {
         let Some(bounded) = bounded else { return Ok(None) };
         if first_id as i64 + bounded != n
             || room < 1
-            || self.out().think.thinking
+            || self.out().thinking()
             || event.get("finish_reason").and_then(Value::as_str) != Some("length")
         {
             return Ok(None);
@@ -1173,9 +1173,13 @@ impl<'s> Handler<'s> {
     ) -> Res<Option<Vec<i64>>> {
         let service = self.service;
         let first = self.wire.jobs.last().unwrap().clone();
-        let close = service.tokenizer.think_close_ids()?;
+        let mut close = service.tokenizer.think_close_ids()?;
         let n = self.out().ids.len() as i64;
         let keep = (request.max_tokens - n).max(0) as usize;
+        if service.tokenizer.flag("nemochonk") && close.len() >= keep {
+            // The sentence leaves no answer token. The end token alone still lands the thought.
+            close.drain(..close.len() - 1);
+        }
         let written: Vec<i64> = close.iter().take(keep).copied().collect();
         for token in &written {
             let t = *token;
