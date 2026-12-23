@@ -66,6 +66,8 @@ Settings ParseArgs(const ServeConfig& config) {
       session.fit = value == "auto";
     } else if (flag == "--kv-idle-shrink-seconds") {
       session.kv_idle_shrink_seconds = ParseKvIdleShrinkSeconds(value);
+    } else if (flag == "--kv-cold-max-idle-seconds") {
+      session.kv_cold_max_idle_seconds = ParseKvColdMaxIdleSeconds(value);
     } else if (flag == "--kv-min-segments") {
       session.kv_min_segments = ServeNumber<uint32_t>(value);
       if (session.kv_min_segments > 256) throw std::runtime_error("--kv-min-segments must be in [0,256]");

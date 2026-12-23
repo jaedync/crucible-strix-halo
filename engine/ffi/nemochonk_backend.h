@@ -53,6 +53,7 @@ struct NemoPagedOptions {
   uint32_t kv_max_segments = 0;
   uint64_t reserve_bytes = uint64_t(8192) << 20;
   double idle_shrink_seconds = 45.0;
+  double cold_max_idle_seconds = 0.0;
   std::string state_dir;
   int state_disk_gib = 64;
   int state_disk_write_gib_per_day = 300;
@@ -255,6 +256,7 @@ class NemoSession final : public ffi::SessionBackend {
     for (int i=0;i<slots;++i) slots_[i].index = i;
     if (model_.SupportsPagedKv()) {
       KvPagePoolConfig pcfg;
+      pcfg.cold_max_idle_seconds = paged_opts.cold_max_idle_seconds;
       if (paged_opts.kv_pages_per_segment > 0) {
         const uint32_t pps = std::min<uint32_t>(paged_opts.kv_pages_per_segment, kKvDefaultPagesPerSegment);
         const uint32_t max_s = std::clamp<uint32_t>(
@@ -1607,6 +1609,7 @@ class NemoSession final : public ffi::SessionBackend {
       TryFinalizeRetiringSegment();
       return;
     }
+    kv_pool_->ExpireColdPages(ElapsedSeconds());
     TouchHighUsageIfNeeded();
     if (!kv_pool_->CanShrinkTailSegment()) return;
     // C2: Re-probe fresh host pressure so contraction reacts to current headroom.
@@ -1626,9 +1629,11 @@ class NemoSession final : public ffi::SessionBackend {
       }
       return;
     }
-    if (idle_shrink_seconds_ > 0.0 && ElapsedSeconds() - last_high_usage_s_ >= idle_shrink_seconds_ &&
-        kv_pool_->CanIdleShrinkTailSegment()) {
-      ExecuteShrinkTailSegment(/*allow_spill_cold=*/false, ShrinkReason::Idle);
+    if (idle_shrink_seconds_ > 0.0 && ElapsedSeconds() - last_high_usage_s_ >= idle_shrink_seconds_) {
+      // Each shrink restarts the idle timer.
+      while (kv_pool_->CanIdleShrinkTailSegment() &&
+             ExecuteShrinkTailSegment(/*allow_spill_cold=*/false, ShrinkReason::Idle) && kv_pool_->IdleShrinkReleasesAll()) {
+      }
     }
   }
   std::string ComputePressureState(double now_mono, const PoolCounts& counts, const HostPressureSample& ps) const {
@@ -2452,6 +2457,7 @@ template<class Network> class NemoEngine final : public ffi::EngineBackend {
     paged_opts.kv_max_segments = cfg.kv_max_segments;
     paged_opts.reserve_bytes = uint64_t(std::max(0, reserve_mib_)) << 20;
     paged_opts.idle_shrink_seconds = cfg.kv_idle_shrink_seconds;
+    paged_opts.cold_max_idle_seconds = cfg.kv_cold_max_idle_seconds;
     paged_opts.state_dir = cfg.state_dir;
     paged_opts.state_disk_gib = cfg.state_disk_gib;
     paged_opts.state_disk_write_gib_per_day = cfg.state_disk_write_gib_per_day;

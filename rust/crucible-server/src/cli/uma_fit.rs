@@ -2419,7 +2419,7 @@ mod tests {
                     let req = ServeVisionCheck {
                         checkpoint: &dir, host: &host, streams, ctx, short_streams: 0, short_ctx: 0,
                         cache_mib: parsed.int("conversation_cache_mib").unwrap(), reserve_override_mib: Some(reserve * 1024),
-                        static_backend: false, kv_min_segments: parsed.kv_pool_controls().unwrap().1,
+                        static_backend: false, kv_min_segments: parsed.kv_pool_controls().unwrap().2,
                         moe_base: MoeFit::default(), ple_host_active: false, mtp_window: parsed.int("mtp_window").unwrap_or(0),
                         kv_cache_dtype: None, expert_stream: None,
                     };

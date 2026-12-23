@@ -60,6 +60,7 @@ struct QsaKvPoolOptions {
   uint64_t cache_budget_bytes = uint64_t(2048) << 20;
   uint64_t reserve_bytes = uint64_t(8192) << 20;
   double idle_shrink_seconds = 45.0;
+  double cold_max_idle_seconds = 0.0;
   std::string state_dir;
   int state_disk_gib = 64;
   int state_disk_write_gib_per_day = 300;
@@ -148,6 +149,7 @@ class QsaUnifiedKvController {
     slab_.ConfigureDynamic(pps, min_s, max_s, opts_.max_slots);
 
     KvPagePoolConfig pcfg;
+    pcfg.cold_max_idle_seconds = opts_.cold_max_idle_seconds;
     pcfg.pages_per_segment = pps;
     pcfg.min_segments = min_s;
     pcfg.initial_segments = min_s;
@@ -1066,6 +1068,7 @@ class QsaUnifiedKvController {
       TryFinalizeRetiringSegment();
       return;
     }
+    kv_pool_->ExpireColdPages(ElapsedSeconds());
     TouchHighUsageIfNeeded();
     if (!kv_pool_->CanShrinkTailSegment()) return;
     const nemochonk::HostPressureSample ps = pressure_.ReadFresh();
@@ -1082,9 +1085,11 @@ class QsaUnifiedKvController {
       }
       return;
     }
-    if (idle_shrink_seconds_ > 0.0 && ElapsedSeconds() - last_high_usage_s_ >= idle_shrink_seconds_ &&
-        kv_pool_->CanIdleShrinkTailSegment()) {
-      ExecuteShrinkTailSegment(/*allow_spill_cold=*/false, ShrinkReason::Idle);
+    if (idle_shrink_seconds_ > 0.0 && ElapsedSeconds() - last_high_usage_s_ >= idle_shrink_seconds_) {
+      // Each shrink restarts the idle timer.
+      while (kv_pool_->CanIdleShrinkTailSegment() &&
+             ExecuteShrinkTailSegment(/*allow_spill_cold=*/false, ShrinkReason::Idle) && kv_pool_->IdleShrinkReleasesAll()) {
+      }
     }
   }
 

@@ -1483,6 +1483,8 @@ class Glm5NextHostServe final : public ServeBackend {
         sc.cache_idle_minutes = ParseStrictIntArg(need_val("--cache-idle-minutes"), 0, 10080, "--cache-idle-minutes");
       } else if (a == "--kv-idle-shrink-seconds") {
         sc.kv_idle_shrink_seconds = ParseKvIdleShrinkSeconds(need_val(a.c_str()));
+      } else if (a == "--kv-cold-max-idle-seconds") {
+        sc.kv_cold_max_idle_seconds = ParseKvColdMaxIdleSeconds(need_val(a.c_str()));
       } else if (a == "--kv-min-segments") {
         sc.kv_min_segments = uint32_t(ParseStrictIntArg(need_val(a.c_str()), 0, 256, a.c_str()));
       } else if (a == "--state-disk-gib") {

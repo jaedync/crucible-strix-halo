@@ -618,6 +618,18 @@ fn actions() -> Vec<Action> {
             required: false,
         },
         Action {
+            option_strings: vec!["--kv-cold-max-idle-seconds".into()],
+            dest: "kv_cold_max_idle_seconds".into(),
+            kind: Kind::Store,
+            convert: Some(to_float),
+            choices: None,
+            default: Arg::None,
+            default_is_str: false,
+            metavar: Some("SECONDS".into()),
+            help: Some("Let idle contraction evict cached prefixes that no request used for this long, so an idle paged KV pool returns its memory to other processes (default 0: keep them until memory pressure). Needs idle contraction.".into()),
+            required: false,
+        },
+        Action {
             option_strings: vec!["--kv-min-segments".into()],
             dest: "kv_min_segments".into(),
             kind: Kind::Store,
@@ -1281,17 +1293,26 @@ impl Args {
     pub fn int(&self, dest: &str) -> Option<i64> {
         self.get(dest).int()
     }
-    pub(super) fn kv_pool_controls(&self) -> Result<(Option<f64>, u64), &'static str> {
+    /// The idle delay, the age limit of cold pages (None: off) and the segment floor.
+    pub(super) fn kv_pool_controls(&self) -> Result<(Option<f64>, Option<f64>, u64), &'static str> {
         let idle = self.get("kv_idle_shrink_seconds").float();
         if idle.is_some_and(|s| !s.is_finite() || s < 0.0) {
             return Err("--kv-idle-shrink-seconds must be finite and nonnegative (0 disables idle contraction)");
+        }
+        let cold = self.get("kv_cold_max_idle_seconds").float();
+        if cold.is_some_and(|s| !s.is_finite() || s < 0.0) {
+            return Err("--kv-cold-max-idle-seconds must be finite and nonnegative (0 keeps cached prefixes)");
+        }
+        let cold = cold.filter(|s| *s > 0.0);
+        if cold.is_some() && idle == Some(0.0) {
+            return Err("--kv-cold-max-idle-seconds needs idle contraction (--kv-idle-shrink-seconds above 0)");
         }
         let segments = self.int("kv_min_segments").unwrap_or(0);
         if !(0..=256).contains(&segments) {
             return Err("--kv-min-segments must be in [0,256] (0 selects the model default)");
         }
         // Canonicalize signed zero before serializing the validated interval for the engine.
-        Ok((idle.map(f64::abs), segments as u64))
+        Ok((idle.map(f64::abs), cold, segments as u64))
     }
     pub fn flag(&self, dest: &str) -> bool {
         self.get(dest).flag()

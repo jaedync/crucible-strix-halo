@@ -647,6 +647,7 @@ inline Dsv41PagedKvOptions PlanDsv41PagedKvOptions(
   o.cache_budget_bytes = sc.cache_mib > 0 ? (size_t(sc.cache_mib) << 20)
                                           : std::max<size_t>(size_t(512) << 20, 4u * geom.checkpoint_bytes);
   o.idle_shrink_seconds = sc.kv_idle_shrink_seconds;
+  o.cold_max_idle_seconds = sc.kv_cold_max_idle_seconds;
   o.mtp_enabled = mtp_enabled;
   o.tier = tier;
   o.state_dir = sc.state_dir;
@@ -2016,6 +2017,7 @@ class DeepseekV41HostServe final : public ServeBackend {
       else if (a == "--state-disk-max-temp-c") sc.state_disk_max_temp_c = ParseServeDiskLimit(ParseDiskMaxTemp, need(a.c_str()));
       else if (a == "--state-disk-write-delay-ms") sc.state_disk_write_delay_ms = ParseStrictIntArg(need("--state-disk-write-delay-ms"), 0, 60000, "--state-disk-write-delay-ms");
       else if (a == "--kv-idle-shrink-seconds") sc.kv_idle_shrink_seconds = ParseKvIdleShrinkSeconds(need(a.c_str()));
+      else if (a == "--kv-cold-max-idle-seconds") sc.kv_cold_max_idle_seconds = ParseKvColdMaxIdleSeconds(need(a.c_str()));
       else if (a == "--kv-pages-per-segment" || a == "--kv-pool-pages") {
         const int v = ParseStrictIntArg(need(a.c_str()), 1, int(crucible::deepseekv41::kDsv41KvMaxPagesPerSeg), a.c_str());
         if (!crucible::deepseekv41::IsValidDsv41PagesPerSegment(uint32_t(v))) {
