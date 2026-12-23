@@ -194,6 +194,7 @@ inline void Network::VerifyTree(int pos,TreeWindow window,MoeRoute route,const A
   Save();
   fork_=fork;
   try {
+    RouteDumpBufferScope dump_scope(*this, RouteDumpActive());
     auto target=[&] { Target(window.Input(),pos,window.count); };
     if (!route.NonNative()) target();
     else WithRoutes({&route,1},target);
@@ -202,6 +203,11 @@ inline void Network::VerifyTree(int pos,TreeWindow window,MoeRoute route,const A
     const int last=end-1;
     int8_t path[kTreeMaxRows];
     const int depth=fork.Path(last,path);
+    if (dump_scope.active) {
+      std::array<int, kTreeMaxRows> committed_rows{};
+      for (int d = 0; d <= depth; ++d) committed_rows[size_t(d)] = int(path[d]);
+      dump_scope.Flush(std::span<const int>(committed_rows.data(), size_t(depth + 1)));
+    }
     for (int d=1;d<=depth;++d) {
       const int src=path[d];
       if (src==d) continue;
@@ -356,6 +362,7 @@ inline void Network::DecodeBatch(std::span<const DecodeRow> rows,const AcceptRow
   }
   // Keep all packed rows in one target call. The projection plan can then
   // share each weight tile across sequences, including tentative rows.
+  RouteDumpBufferScope dump_scope(*this, RouteDumpActive() && p.verify);
   auto target=[&] { Target({p.tokens,size_t(p.count)},0,p.count); };
   if (std::any_of(rows.begin(),rows.end(),[](const auto& r){ return r.route.NonNative(); })) {
     // Native peers may have several verification rows. Preserve their offsets
@@ -369,6 +376,14 @@ inline void Network::DecodeBatch(std::span<const DecodeRow> rows,const AcceptRow
     auto& w=windows[i];
     w.kept=accept(int(i),w.first,{w.input,size_t(w.count)},{});
     Require(w.kept>0 && w.kept<=w.count,"invalid committed row count");
+  }
+  if (dump_scope.active) {
+    std::vector<int> committed_rows;
+    committed_rows.reserve(size_t(p.count));
+    for (size_t i = 0; i < rows.size(); ++i) {
+      for (int j = 0; j < windows[i].kept; ++j) committed_rows.push_back(windows[i].first + j);
+    }
+    dump_scope.Flush(committed_rows);
   }
   CommitBatch(rows,windows);
   scope.Publish();

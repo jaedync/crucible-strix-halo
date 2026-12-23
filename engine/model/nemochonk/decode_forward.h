@@ -116,7 +116,7 @@ template<int Bits,bool Draft> inline void Network::DecodeMixture(const ExpertWei
   auto* shared=a_->k;
   auto* packed=Bits==5 && m>6 && !w.shared.w2.sidecar ? reinterpret_cast<uint16_t*>(a_->mid) : nullptr;
   if constexpr (!Draft) {
-    if (route_dump_.Enabled()) DumpGpuIndices(w.moe_index,m,DynamicRouted(m));
+    if (RouteDumpActive()) DumpGpuIndices(w.moe_index,m,DynamicRouted(m));
   }
   if (!Draft && DynamicRouted(m)) {
     // Routed W1 already ran during the preceding w.out and WideDecode prepared expert_mid.

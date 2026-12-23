@@ -130,6 +130,7 @@ class TokenRoute:
     prefill: bool
     layers: tuple[tuple[int, ...], ...]  # length NUM_LAYERS
     text: str = ""
+    session_id: int = 0
 
 
 SegmentClassifier = Callable[[Sequence[TokenRoute]], list[str]]
@@ -218,52 +219,74 @@ def reconstruct_tokens(
     exclude_prefill: bool = True,
     token_texts: Sequence[str] | None = None,
 ) -> list[TokenRoute]:
-    """Groups per-layer records (0..27) of each forward pass into aligned TokenRoute items."""
+    """Groups per-layer records (0..27) of each forward pass into aligned TokenRoute items.
+
+    Keeps separate pending assembly state for prefill vs decode passes so layer-interleaved
+    prefill (RunLayerPause) never desynchronizes subsequent decode passes, and tracks
+    per-slot session turns across prefill reuse and thinking/output boundaries.
+    """
     out: list[TokenRoute] = []
-    pending: dict[int, RouteRecord] = {}
+    pending_by_kind: dict[bool, dict[int, RouteRecord]] = {False: {}, True: {}}
+    slot_turn: dict[int, int] = defaultdict(int)
+    slot_saw_decode: dict[int, bool] = defaultdict(bool)
+    slot_saw_non_thinking: dict[int, bool] = defaultdict(bool)
     token_idx = 0
 
-    def flush_pass() -> None:
+    def flush_pass(pending: dict[int, RouteRecord]) -> None:
         nonlocal token_idx
-        if len(pending) != NUM_LAYERS:
-            pending.clear()
-            return
-        r0 = pending[0]
-        nrows = len(r0.rows)
-        for l in range(1, NUM_LAYERS):
-            if len(pending[l].rows) != nrows:
-                pending.clear()
+        try:
+            if len(pending) != NUM_LAYERS:
                 return
-        for row_i in range(nrows):
-            meta = r0.rows[row_i]
+            r0 = pending[0]
+            nrows = len(r0.rows)
+            for l in range(1, NUM_LAYERS):
+                if len(pending[l].rows) != nrows:
+                    return
             is_prefill = r0.prefill
-            if exclude_prefill and is_prefill:
-                continue
-            if thinking_only and not meta.thinking:
-                continue
-            layers = tuple(pending[l].expert_ids[row_i] for l in range(NUM_LAYERS))
-            txt = token_texts[token_idx] if token_texts is not None and token_idx < len(token_texts) else ""
-            out.append(
-                TokenRoute(
-                    index=token_idx,
-                    token_id=meta.token_id,
-                    slot_id=meta.slot_id,
-                    thinking=meta.thinking,
-                    prefill=is_prefill,
-                    layers=layers,
-                    text=txt,
+            for row_i in range(nrows):
+                meta = r0.rows[row_i]
+                sid = meta.slot_id
+                if is_prefill:
+                    if slot_saw_decode[sid]:
+                        slot_turn[sid] += 1
+                        slot_saw_decode[sid] = False
+                        slot_saw_non_thinking[sid] = False
+                else:
+                    if meta.thinking and slot_saw_non_thinking[sid]:
+                        slot_turn[sid] += 1
+                        slot_saw_non_thinking[sid] = False
+                    slot_saw_decode[sid] = True
+                    if not meta.thinking:
+                        slot_saw_non_thinking[sid] = True
+                if exclude_prefill and is_prefill:
+                    continue
+                if thinking_only and not meta.thinking:
+                    continue
+                layers = tuple(pending[l].expert_ids[row_i] for l in range(NUM_LAYERS))
+                txt = token_texts[token_idx] if token_texts is not None and token_idx < len(token_texts) else ""
+                out.append(
+                    TokenRoute(
+                        index=token_idx,
+                        token_id=meta.token_id,
+                        slot_id=sid,
+                        thinking=meta.thinking,
+                        prefill=is_prefill,
+                        layers=layers,
+                        text=txt,
+                        session_id=slot_turn[sid],
+                    )
                 )
-            )
-            token_idx += 1
-        pending.clear()
+                token_idx += 1
+        finally:
+            pending.clear()
 
     for rec in records:
-        if rec.moe_layer in pending:
-            # Start of a new pass before the previous pass finished all 28 layers.
+        pending = pending_by_kind[rec.prefill]
+        if rec.moe_layer == 0 or rec.moe_layer in pending:
             pending.clear()
         pending[rec.moe_layer] = rec
-        if rec.moe_layer == NUM_LAYERS - 1 and len(pending) == NUM_LAYERS:
-            flush_pass()
+        if rec.moe_layer == NUM_LAYERS - 1:
+            flush_pass(pending)
     return out
 
 
@@ -297,6 +320,14 @@ def classify_from_labels(
     return out
 
 
+def _group_by_stream(tokens: Sequence[TokenRoute]) -> list[list[int]]:
+    """Groups token indices by independent (slot_id, session_id) stream in chronological order."""
+    groups: dict[tuple[int, int], list[int]] = {}
+    for i, tok in enumerate(tokens):
+        groups.setdefault((tok.slot_id, tok.session_id), []).append(i)
+    return list(groups.values())
+
+
 def classify_heuristic(
     tokens: Sequence[TokenRoute],
     *,
@@ -305,59 +336,73 @@ def classify_heuristic(
     cue_radius: int = 8,
     tail_fallback_fraction: float = 0.35,
 ) -> list[str]:
-    """Labels doubt/restart cue windows and repeated token n-gram loops as overthinking."""
+    """Labels doubt/restart cue windows and repeated token n-gram loops per (slot_id, session_id)."""
     n = len(tokens)
     if n == 0:
         return []
     labels = ["productive"] * n
+    streams = _group_by_stream(tokens)
 
-    # 1. Text-based doubt/restart cue windows when decoded token text is available.
-    if any(t.text for t in tokens):
-        joined_chunks: list[str] = []
-        char_to_tok: list[int] = []
-        for idx, tok in enumerate(tokens):
-            piece = tok.text
-            joined_chunks.append(piece)
-            char_to_tok.extend([idx] * len(piece))
-        full_text = "".join(joined_chunks)
-        for m in DOUBT_RE.finditer(full_text):
-            if m.start() < len(char_to_tok):
-                center = char_to_tok[m.start()]
-                lo = max(0, center - 1)
-                hi = min(n, center + cue_radius)
-                for i in range(lo, hi):
-                    labels[i] = "overthinking"
+    for idxs in streams:
+        stream_toks = [tokens[i] for i in idxs]
+        m = len(stream_toks)
+        # 1. Text-based doubt/restart cue windows when decoded token text is available.
+        if any(t.text for t in stream_toks):
+            joined_chunks: list[str] = []
+            char_to_local: list[int] = []
+            for local_idx, tok in enumerate(stream_toks):
+                piece = tok.text
+                joined_chunks.append(piece)
+                char_to_local.extend([local_idx] * len(piece))
+            full_text = "".join(joined_chunks)
+            for match in DOUBT_RE.finditer(full_text):
+                if match.start() < len(char_to_local):
+                    center = char_to_local[match.start()]
+                    lo = max(0, center - 1)
+                    hi = min(m, center + cue_radius)
+                    for local_i in range(lo, hi):
+                        labels[idxs[local_i]] = "overthinking"
 
-    # 2. Token-ID n-gram repetition detection (works without tokenizer text).
-    if ngram_size >= 2 and n >= ngram_size * 2:
-        seen_at: dict[tuple[int, ...], int] = {}
-        ids = [t.token_id for t in tokens]
-        for i in range(0, n - ngram_size + 1):
-            if ids[i] < 0:
-                continue
-            gram = tuple(ids[i:i + ngram_size])
-            prev = seen_at.get(gram)
-            if prev is not None and (i - prev) <= repeat_window:
-                for j in range(i, min(n, i + ngram_size)):
-                    labels[j] = "overthinking"
-            seen_at[gram] = i
+        # 2. Token-ID n-gram repetition detection (works without tokenizer text).
+        if ngram_size >= 2 and m >= ngram_size * 2:
+            seen_at: dict[tuple[int, ...], int] = {}
+            ids = [t.token_id for t in stream_toks]
+            for local_i in range(0, m - ngram_size + 1):
+                if ids[local_i] < 0:
+                    continue
+                gram = tuple(ids[local_i:local_i + ngram_size])
+                prev = seen_at.get(gram)
+                if prev is not None and (local_i - prev) <= repeat_window:
+                    for local_j in range(local_i, min(m, local_i + ngram_size)):
+                        labels[idxs[local_j]] = "overthinking"
+                seen_at[gram] = local_i
 
-    # 3. Tail fallback if neither cues nor n-gram repeats triggered on a short/synthetic trace.
-    if "overthinking" not in labels and tail_fallback_fraction > 0.0 and n >= 2:
-        split = max(1, int(round(n * (1.0 - tail_fallback_fraction))))
-        for i in range(split, n):
-            labels[i] = "overthinking"
+    # 3. Tail fallback only if neither cues nor n-gram repeats triggered on any stream.
+    if "overthinking" not in labels and tail_fallback_fraction > 0.0:
+        for idxs in streams:
+            m = len(idxs)
+            if m >= 2:
+                split = max(1, int(round(m * (1.0 - tail_fallback_fraction))))
+                for local_i in range(split, m):
+                    labels[idxs[local_i]] = "overthinking"
 
     return labels
 
 
 def classify_position_tail(tokens: Sequence[TokenRoute], *, tail_fraction: float = 0.35) -> list[str]:
-    """Simple baseline classifier: final fraction of thinking tokens is labeled overthinking."""
+    """Simple baseline classifier: final fraction of each (slot_id, session_id) stream is overthinking."""
     n = len(tokens)
-    if n < 2:
-        return ["productive"] * n
-    split = max(1, min(n - 1, int(round(n * (1.0 - tail_fraction)))))
-    return ["productive"] * split + ["overthinking"] * (n - split)
+    if n == 0:
+        return []
+    labels = ["productive"] * n
+    for idxs in _group_by_stream(tokens):
+        m = len(idxs)
+        if m < 2:
+            continue
+        split = max(1, min(m - 1, int(round(m * (1.0 - tail_fraction)))))
+        for local_i in range(split, m):
+            labels[idxs[local_i]] = "overthinking"
+    return labels
 
 
 CLASSIFIERS: dict[str, SegmentClassifier] = {
@@ -548,6 +593,8 @@ def select_matched_random_control(
     Never selects any super expert and prefers experts disjoint from `selected` in the same
     layer and firing-rate bucket (expanding to nearest bucket in the same layer if needed).
     """
+    if num_buckets < 1:
+        raise ValueError(f"num_buckets must be >= 1, got {num_buckets}")
     rng = random.Random(seed)
     by_layer: dict[int, list[ExpertStat]] = defaultdict(list)
     for s in selected:
@@ -609,6 +656,8 @@ def fit_router_bias(
         raise ValueError(f"top_m must be in [0, {ROUTER_BIAS_FLOATS}]")
     if not math.isfinite(alpha) or alpha < 0.0 or alpha > ROUTER_BIAS_MAX_ABS:
         raise ValueError(f"alpha must be finite and in [0, {ROUTER_BIAS_MAX_ABS}]")
+    if rate_buckets < 1:
+        raise ValueError(f"rate_buckets must be >= 1, got {rate_buckets}")
 
     stats, over_tokens, prod_tokens, total_tokens = compute_expert_stats(
         tokens,
@@ -691,7 +740,11 @@ def write_router_bias_sidecar(path: str | Path, delta: Sequence[float], metadata
 
 def validate_router_bias_sidecar(path: str | Path) -> dict:
     """Strictly validates a crucible.router_bias.1 file (mirrors C++ ParseNemoRouterBias)."""
-    raw = Path(path).read_bytes()
+    p = Path(path)
+    st_info = p.stat()
+    if st_info.st_size > ROUTER_BIAS_MAX_BYTES:
+        raise ValueError(f"{path}: file exceeds {ROUTER_BIAS_MAX_BYTES} bytes")
+    raw = p.read_bytes()
     if len(raw) > ROUTER_BIAS_MAX_BYTES:
         raise ValueError(f"{path}: file exceeds {ROUTER_BIAS_MAX_BYTES} bytes")
     if len(raw) < 8:
@@ -706,37 +759,48 @@ def validate_router_bias_sidecar(path: str | Path) -> dict:
     if not isinstance(hdr, dict):
         raise ValueError(f"{path}: header is not a JSON object")
     meta = hdr.get("__metadata__")
-    if not isinstance(meta, dict) or meta.get("format") != ROUTER_BIAS_FORMAT:
+    if not isinstance(meta, dict):
+        raise ValueError(f"{path}: __metadata__ must be a JSON object")
+    fmt = meta.get("format")
+    if not isinstance(fmt, str) or fmt != ROUTER_BIAS_FORMAT:
         raise ValueError(f"{path}: __metadata__.format must be {ROUTER_BIAS_FORMAT}")
-    family = meta.get("family", "")
-    if family and family != ROUTER_BIAS_FAMILY:
-        raise ValueError(f"{path}: __metadata__.family={family!r} != {ROUTER_BIAS_FAMILY!r}")
+    if "family" in meta:
+        family = meta["family"]
+        if not isinstance(family, str) or family != ROUTER_BIAS_FAMILY:
+            raise ValueError(f"{path}: __metadata__.family={family!r} != {ROUTER_BIAS_FAMILY!r}")
     tensor_keys = [k for k in hdr if k != "__metadata__"]
     if tensor_keys != [ROUTER_BIAS_TENSOR]:
         raise ValueError(f"{path}: expected single tensor {ROUTER_BIAS_TENSOR!r}, got {tensor_keys!r}")
     t = hdr[ROUTER_BIAS_TENSOR]
-    if t.get("dtype") != "F32" or t.get("shape") != [NUM_LAYERS, NUM_EXPERTS] or t.get("data_offsets") != [0, ROUTER_BIAS_PAYLOAD_BYTES]:
+    if (
+        not isinstance(t, dict)
+        or t.get("dtype") != "F32"
+        or t.get("shape") != [NUM_LAYERS, NUM_EXPERTS]
+        or t.get("data_offsets") != [0, ROUTER_BIAS_PAYLOAD_BYTES]
+    ):
         raise ValueError(f"{path}: invalid tensor descriptor {t!r}")
     vals = struct.unpack(f"<{ROUTER_BIAS_FLOATS}f", payload)
     nonzero = 0
-    min_v = 0.0
-    max_v = 0.0
+    min_v = math.inf
+    max_v = -math.inf
     per_layer = [0] * NUM_LAYERS
     for i, v in enumerate(vals):
         if not math.isfinite(v):
             raise ValueError(f"{path}: non-finite value at index {i}")
         if abs(v) > ROUTER_BIAS_MAX_ABS:
             raise ValueError(f"{path}: value {v} exceeds limit at index {i}")
+        if v < min_v:
+            min_v = v
+        if v > max_v:
+            max_v = v
         if v != 0.0:
             nonzero += 1
             per_layer[i // NUM_EXPERTS] += 1
-            min_v = min(min_v, v)
-            max_v = max(max_v, v)
     return {
         "path": str(path),
         "bytes": len(raw),
         "sha256": hashlib.sha256(raw).hexdigest(),
-        "format": meta["format"],
+        "format": fmt,
         "family": meta.get("family", ""),
         "metadata": meta,
         "nonzero": nonzero,
@@ -790,6 +854,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--seed", type=int, default=42, help="Seed for matched random control generator")
     ap.add_argument("--rate-buckets", type=int, default=10, help="Firing-rate quantile buckets per layer")
     args = ap.parse_args(argv)
+    if args.rate_buckets < 1:
+        ap.error("--rate-buckets must be a positive integer (>= 1)")
 
     if args.emit_zero:
         sha = write_router_bias_sidecar(args.emit_zero, [0.0] * ROUTER_BIAS_FLOATS, {"kind": "zero"})
@@ -830,6 +896,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 prefill=t.prefill,
                 layers=t.layers,
                 text=vocab.get(t.token_id, ""),
+                session_id=t.session_id,
             )
             for t in tokens
         ]

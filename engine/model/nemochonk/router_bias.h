@@ -13,11 +13,13 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <fcntl.h>
 #include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <sys/stat.h>
+#include <unistd.h>
 #include <vector>
 
 namespace crucible::nemochonk {
@@ -59,19 +61,29 @@ namespace router_bias_detail {
 }
 
 inline std::vector<uint8_t> ReadBoundedBytes(const std::string& path) {
+  const int fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+  if (fd < 0) {
+    Reject("cannot open " + path + ": " + std::strerror(errno));
+  }
   struct stat st_info {};
-  if (::stat(path.c_str(), &st_info) != 0) {
-    Reject("cannot stat " + path + ": " + std::strerror(errno));
+  if (::fstat(fd, &st_info) != 0) {
+    const int err = errno;
+    ::close(fd);
+    Reject("cannot stat " + path + ": " + std::strerror(err));
   }
   if (!S_ISREG(st_info.st_mode)) {
+    ::close(fd);
     Reject(path + " must be a regular file");
   }
   if (st_info.st_size < 0 || uint64_t(st_info.st_size) > kRouterBiasMaxBytes) {
+    ::close(fd);
     Reject(path + " exceeds maximum sidecar size (" + std::to_string(kRouterBiasMaxBytes) + " bytes)");
   }
-  FILE* f = std::fopen(path.c_str(), "rb");
+  FILE* f = ::fdopen(fd, "rb");
   if (!f) {
-    Reject("cannot open " + path + ": " + std::strerror(errno));
+    const int err = errno;
+    ::close(fd);
+    Reject("cannot open stream for " + path + ": " + std::strerror(err));
   }
   std::vector<uint8_t> bytes(static_cast<size_t>(st_info.st_size));
   const size_t got = bytes.empty() ? 0 : std::fread(bytes.data(), 1, bytes.size(), f);
@@ -109,6 +121,7 @@ inline NemoRouterBiasSet ParseNemoRouterBias(const std::vector<uint8_t>& bytes) 
   std::string format;
   std::string family;
   bool has_metadata = false;
+  bool has_family = false;
   bool has_tensor = false;
   std::vector<int64_t> offsets;
 
@@ -126,10 +139,13 @@ inline NemoRouterBiasSet ParseNemoRouterBias(const std::vector<uint8_t>& bytes) 
         while (!sc.Peek('}')) {
           const std::string mk = sc.Str();
           sc.Expect(':');
-          if (sc.Peek('"')) {
-            const std::string mv = sc.Str();
-            if (mk == "format") format = mv;
-            else if (mk == "family") family = mv;
+          if (mk == "format") {
+            if (!sc.Peek('"')) Reject("metadata format must be a string");
+            format = sc.Str();
+          } else if (mk == "family") {
+            if (!sc.Peek('"')) Reject("metadata family must be a string");
+            family = sc.Str();
+            has_family = true;
           } else {
             sc.Skip();
           }
@@ -189,7 +205,7 @@ inline NemoRouterBiasSet ParseNemoRouterBias(const std::vector<uint8_t>& bytes) 
   if (!has_metadata || format != kRouterBiasFormat) {
     Reject("metadata format must be " + std::string(kRouterBiasFormat));
   }
-  if (!family.empty() && family != kRouterBiasFamily) {
+  if (has_family && family != kRouterBiasFamily) {
     Reject("metadata family " + family + " does not match " + std::string(kRouterBiasFamily));
   }
   if (!has_tensor) {

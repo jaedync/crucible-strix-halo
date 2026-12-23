@@ -299,13 +299,15 @@ weight formula unchanged.
 Prompt prefill, answer decode, tool calls, and the MTP draft layer use the base biases.
 Uniform `top_k=10` passes stay on the stock kernels, and mixed batches select per-row bias pointers inside
 `FusedRoutePlan` and `RoutedPlan`.
-`NemoRoutedTenant` and `SpillIdentityKey` include the sidecar SHA-256 digest so biased thinking KV pages stay isolated
+`NemoRoutedTenant`, `SpillIdentityKey`, and `StateDiskSettings` include the sidecar SHA-256 digest so biased thinking KV pages and disk states stay isolated
 from stock and differently biased pages.
+When `CRUCIBLE_ROUTER_BIAS` or `CRUCIBLE_ROUTE_DUMP` is active, `NemoReady` advertises `"router_bias":1` and `"route_dump":1` so `crucible-server` sends thinking-phase boundaries on stock chat requests and preserves `think_moe_start`, `think_moe_end`, and `pause_id` across LIFO pause and resume.
 
 Set `CRUCIBLE_ROUTE_DUMP=FILE` to append self-describing `CRTD` v1 binary routing records per trunk MoE layer.
 Each record stores the layer index, pass flags, per-row `top_k`, phase/routed flags, slot index, token ID, and selected
 expert IDs.
-Use `tools/route_bias_fit.py` to parse `CRTD` dumps, exclude high-frequency or high-norm super experts, and emit both
+Speculative verification passes buffer records and write only the committed path after acceptance, excluding rejected drafts, off-path tree siblings, and replay passes.
+Use `tools/route_bias_fit.py` to parse `CRTD` dumps, isolate per-slot turns, exclude high-frequency or high-norm super experts, and emit both
 a candidate bias sidecar and a firing-rate-matched seeded random control sidecar.
 
 ## Tekken and chat

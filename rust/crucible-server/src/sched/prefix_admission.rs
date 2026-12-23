@@ -242,6 +242,11 @@ mod tests {
         let malformed = make(14, Some(5), Some(2));
         assert_eq!(common_rows(&stock, &malformed, 4, 2), 0);
         assert_ne!(Batch::job_session_key(&stock), Batch::job_session_key(&malformed));
+
+        // Router-bias resumed prompt without think_moe_top_k (think_moe_start < prompt_len) stays isolated too.
+        let bias_resumed = make(0, Some(3), Some(4));
+        assert_eq!(common_rows(&stock, &bias_resumed, 4, 2), 0);
+        assert_ne!(Batch::job_session_key(&stock), Batch::job_session_key(&bias_resumed));
     }
 
     #[test]

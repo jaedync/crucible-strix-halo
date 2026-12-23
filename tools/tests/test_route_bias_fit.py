@@ -239,6 +239,165 @@ class RouteBiasFitTests(unittest.TestCase):
             blob = rbf.encode_router_bias_sidecar(res.candidate_delta)
             self.assertGreater(len(blob), rbf.ROUTER_BIAS_PAYLOAD_BYTES)
 
+    def test_reconstruct_tokens_recovers_after_layer_interleaved_prefill(self):
+        # H3: prefill 0..10 -> interleaved decode 0..27 -> resumed prefill 11..27 -> 50 decode passes.
+        def mk_pass(layers, *, prefill: bool, token_id: int, slot_id: int = 0) -> list[rbf.RouteRecord]:
+            flags = 0 if prefill else rbf.ROW_FLAG_THINKING
+            pflags = rbf.PASS_FLAG_PREFILL if prefill else 0
+            meta = (rbf.RowMeta(top_k=10, flags=flags, slot_id=slot_id, token_id=token_id),)
+            eids = (tuple(range(10)),)
+            return [rbf.RouteRecord(moe_layer=l, pass_flags=pflags, rows=meta, expert_ids=eids) for l in layers]
+
+        recs: list[rbf.RouteRecord] = []
+        recs.extend(mk_pass(range(0, 11), prefill=True, token_id=10))
+        recs.extend(mk_pass(range(0, rbf.NUM_LAYERS), prefill=False, token_id=500))
+        recs.extend(mk_pass(range(11, rbf.NUM_LAYERS), prefill=True, token_id=10))
+        for i in range(1, 51):
+            recs.extend(mk_pass(range(0, rbf.NUM_LAYERS), prefill=False, token_id=500 + i))
+
+        toks = rbf.reconstruct_tokens(recs, thinking_only=True, exclude_prefill=True)
+        self.assertEqual([t.token_id for t in toks], list(range(500, 551)))
+
+        # Including prefill also recovers the interrupted prefill cleanly.
+        all_toks = rbf.reconstruct_tokens(recs, thinking_only=False, exclude_prefill=False)
+        self.assertEqual(len(all_toks), 52)
+
+        # Truncated decode pass (layers 5..27) must clear at layer 27 and not poison subsequent passes.
+        trunc_recs = mk_pass(range(5, rbf.NUM_LAYERS), prefill=False, token_id=999)
+        for i in range(3):
+            trunc_recs.extend(mk_pass(range(0, rbf.NUM_LAYERS), prefill=False, token_id=700 + i))
+        recovered = rbf.reconstruct_tokens(trunc_recs, thinking_only=True, exclude_prefill=True)
+        self.assertEqual([t.token_id for t in recovered], [700, 701, 702])
+
+    def test_multi_slot_concurrent_classification_isolated_and_splits_on_reuse(self):
+        # H4: 2 concurrent slots packed into batched records must classify independently.
+        recs: list[rbf.RouteRecord] = []
+        loop_ids = [200, 201, 202, 203] * 5  # 20 tokens, 5x 4-gram loop -> >= 16 overthinking tokens on slot 1
+        slot0_texts = [f" step{i}" for i in range(20)]
+        slot1_texts = [f" think{i}" for i in range(20)]
+        slot1_texts[1] = " Wait,"
+        for step in range(20):
+            meta = (
+                rbf.RowMeta(top_k=10, flags=rbf.ROW_FLAG_THINKING, slot_id=0, token_id=1000 + step),
+                rbf.RowMeta(top_k=10, flags=rbf.ROW_FLAG_THINKING, slot_id=1, token_id=loop_ids[step]),
+            )
+            eids = (tuple(range(10)), tuple(range(10, 20)))
+            for layer in range(rbf.NUM_LAYERS):
+                recs.append(rbf.RouteRecord(moe_layer=layer, pass_flags=rbf.PASS_FLAG_BATCHED, rows=meta, expert_ids=eids))
+
+        raw_toks = rbf.reconstruct_tokens(recs, thinking_only=True, exclude_prefill=True)
+        texts_by_slot = {0: slot0_texts, 1: slot1_texts}
+        seen_slot = {0: 0, 1: 0}
+        toks = []
+        for t in raw_toks:
+            k = seen_slot[t.slot_id]
+            seen_slot[t.slot_id] += 1
+            toks.append(rbf.TokenRoute(
+                index=t.index,
+                token_id=t.token_id,
+                slot_id=t.slot_id,
+                thinking=t.thinking,
+                prefill=t.prefill,
+                layers=t.layers,
+                text=texts_by_slot[t.slot_id][k],
+                session_id=getattr(t, "session_id", 0),
+            ))
+
+        labels = rbf.classify_heuristic(toks, cue_radius=5)
+        slot0_labels = [lbl for t, lbl in zip(toks, labels) if t.slot_id == 0]
+        slot1_labels = [lbl for t, lbl in zip(toks, labels) if t.slot_id == 1]
+        self.assertEqual(slot0_labels.count("overthinking"), 0)
+        self.assertGreaterEqual(slot1_labels.count("overthinking"), 16)
+
+        # Position-tail classifier also splits each slot independently.
+        pos_labels = rbf.classify_position_tail(toks, tail_fraction=0.35)
+        pos_s0 = [lbl for t, lbl in zip(toks, pos_labels) if t.slot_id == 0]
+        pos_s1 = [lbl for t, lbl in zip(toks, pos_labels) if t.slot_id == 1]
+        self.assertEqual(pos_s0, ["productive"] * 13 + ["overthinking"] * 7)
+        self.assertEqual(pos_s1, ["productive"] * 13 + ["overthinking"] * 7)
+
+        # Single slot reused across two turns separated by prefill: cue at start of turn 2 cannot bleed into turn 1.
+        turn_recs: list[rbf.RouteRecord] = []
+        for turn_i, ids_turn in enumerate(([300, 301, 302, 303], [400, 401, 402, 403])):
+            pm = (rbf.RowMeta(top_k=10, flags=0, slot_id=0, token_id=10 + turn_i),)
+            for layer in range(rbf.NUM_LAYERS):
+                turn_recs.append(rbf.RouteRecord(moe_layer=layer, pass_flags=rbf.PASS_FLAG_PREFILL, rows=pm, expert_ids=(tuple(range(10)),)))
+            for tid in ids_turn:
+                dm = (rbf.RowMeta(top_k=10, flags=rbf.ROW_FLAG_THINKING, slot_id=0, token_id=tid),)
+                for layer in range(rbf.NUM_LAYERS):
+                    turn_recs.append(rbf.RouteRecord(moe_layer=layer, pass_flags=0, rows=dm, expert_ids=(tuple(range(10)),)))
+        reused = rbf.reconstruct_tokens(turn_recs, thinking_only=True, exclude_prefill=True)
+        turn_texts = [" a", " b", " c", " d", " Wait,", " check", " x", " y"]
+        reused = [
+            rbf.TokenRoute(
+                index=t.index,
+                token_id=t.token_id,
+                slot_id=t.slot_id,
+                thinking=t.thinking,
+                prefill=t.prefill,
+                layers=t.layers,
+                text=turn_texts[i],
+                session_id=getattr(t, "session_id", 0),
+            )
+            for i, t in enumerate(reused)
+        ]
+        reused_labels = rbf.classify_heuristic(reused, cue_radius=3)
+        self.assertEqual(reused_labels[:4], ["productive"] * 4)
+        self.assertEqual(reused_labels[4], "overthinking")
+
+    def test_l1_validation_hardening_and_cli_rate_buckets(self):
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+
+            # 1. Oversized file rejected before read_bytes().
+            big = tmp_dir / "big.safetensors"
+            big.write_bytes(b"\x00" * (rbf.ROUTER_BIAS_MAX_BYTES + 1))
+            with patch.object(Path, "read_bytes", side_effect=AssertionError("read_bytes must not run for oversized file")):
+                with self.assertRaises(ValueError):
+                    rbf.validate_router_bias_sidecar(big)
+
+            # 2. Non-dict tensor entry raises ValueError (not AttributeError).
+            hdr = json.dumps({
+                "__metadata__": {"format": rbf.ROUTER_BIAS_FORMAT, "family": rbf.ROUTER_BIAS_FAMILY},
+                rbf.ROUTER_BIAS_TENSOR: [1, 2, 3],
+            }).encode("utf-8")
+            bad_tensor = tmp_dir / "bad_tensor.safetensors"
+            bad_tensor.write_bytes(struct.pack("<Q", len(hdr)) + hdr + b"\x00" * rbf.ROUTER_BIAS_PAYLOAD_BYTES)
+            with self.assertRaises(ValueError):
+                rbf.validate_router_bias_sidecar(bad_tensor)
+
+            # 3. All-negative entries report min_delta == max_delta == -0.5.
+            all_neg = tmp_dir / "all_neg.safetensors"
+            rbf.write_router_bias_sidecar(all_neg, [-0.5] * rbf.ROUTER_BIAS_FLOATS)
+            info = rbf.validate_router_bias_sidecar(all_neg)
+            self.assertEqual(info["min_delta"], -0.5)
+            self.assertEqual(info["max_delta"], -0.5)
+
+            # 4. Non-string or empty __metadata__.family rejected (omitted family stays accepted).
+            for bad_fam in (None, 0, 123, False, "", "qwen4"):
+                meta_hdr = json.dumps({
+                    "__metadata__": {"format": rbf.ROUTER_BIAS_FORMAT, "family": bad_fam},
+                    rbf.ROUTER_BIAS_TENSOR: {
+                        "dtype": "F32",
+                        "shape": [rbf.NUM_LAYERS, rbf.NUM_EXPERTS],
+                        "data_offsets": [0, rbf.ROUTER_BIAS_PAYLOAD_BYTES],
+                    },
+                }).encode("utf-8")
+                fp = tmp_dir / "bad_fam.safetensors"
+                fp.write_bytes(struct.pack("<Q", len(meta_hdr)) + meta_hdr + b"\x00" * rbf.ROUTER_BIAS_PAYLOAD_BYTES)
+                with self.assertRaises(ValueError, msg=f"family={bad_fam!r} must fail"):
+                    rbf.validate_router_bias_sidecar(fp)
+
+            # 5. --rate-buckets <= 0 rejected cleanly by CLI and API.
+            for bad_buckets in ("0", "-3"):
+                with self.assertRaises(SystemExit) as cm:
+                    rbf.main(["--rate-buckets", bad_buckets, "--emit-zero", str(tmp_dir / "z.safetensors")])
+                self.assertEqual(cm.exception.code, 2)
+            with self.assertRaises(ValueError):
+                rbf.select_matched_random_control([], [], num_buckets=0)
+
 
 if __name__ == "__main__":
     unittest.main()

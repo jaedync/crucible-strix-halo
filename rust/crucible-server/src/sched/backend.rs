@@ -353,6 +353,8 @@ pub struct EngineConfig {
     pub think_moe_start_ready: bool,
     /// The engine tells apart paused requests with equal tokens by the `slot_generation` of the pause.
     pub pause_id_ready: bool,
+    pub router_bias_ready: bool,
+    pub route_dump_ready: bool,
     pub think_moe_top_k_max: i64,
     pub model: ModelInfo,
     pub model_reported: bool,
@@ -390,6 +392,8 @@ impl Default for EngineConfig {
             tool_match_ready: false,
             think_moe_start_ready: false,
             pause_id_ready: false,
+            router_bias_ready: false,
+            route_dump_ready: false,
             think_moe_top_k_max: 0,
             model: legacy_model(),
             model_reported: false,
@@ -492,6 +496,12 @@ pub fn validate_ready_base(config: &mut EngineConfig, ready: &Value) -> SchedRes
         && config.model.arch == "nemochonk"
         && matches!(ready.get("think_moe_start"), Some(Value::Int(1)));
     config.pause_id_ready = config.think_moe_start_ready && matches!(ready.get("pause_id"), Some(Value::Int(1)));
+    config.router_bias_ready = config.model_reported
+        && config.model.arch == "nemochonk"
+        && matches!(ready.get("router_bias"), Some(Value::Int(1)));
+    config.route_dump_ready = config.model_reported
+        && config.model.arch == "nemochonk"
+        && matches!(ready.get("route_dump"), Some(Value::Int(1)));
     Ok(())
 }
 
@@ -1100,12 +1110,13 @@ fn optional_think_start(config: &EngineConfig, prompt: &[i64]) -> Option<i64> {
 /// The close token itself is the first row with native routing. Ignore tool tags before that token.
 fn resume_phases(
     request: &Request,
+    phase_prompt: Option<i64>,
     ids: &[i64],
     end: i64,
     config: &EngineConfig,
     policy: &mut Dict,
 ) -> Result<(), ApiError> {
-    let Some(prompt) = request.phase_prompt else { return Ok(()) };
+    let Some(prompt) = phase_prompt else { return Ok(()) };
     let Some(generated) = usize::try_from(prompt).ok().and_then(|n| ids.get(n..)) else {
         return Err(ApiError::new("The original prompt exceeds the continuation length."));
     };
@@ -1114,7 +1125,7 @@ fn resume_phases(
     if crate::response::should_split_thinking(request.is_chat(), request.enable_thinking, glm) {
         let start = optional_think_start(config, &ids[..prompt as usize]);
         if let Some((index, tail)) = super::payload::thinking_boundary(generated, start, end) {
-            if request.think_moe_top_k.is_some() {
+            if request.think_moe_top_k.is_some() || config.router_bias_ready {
                 policy.insert("think_moe_end".into(), Value::Int(prompt + index as i64));
             }
             output = tail;
@@ -1138,9 +1149,21 @@ fn phase_fields(
     if request.think_moe_alpha_norm && request.think_moe_top_k.is_none() {
         return Err(ApiError::param("think_moe_alpha_norm requires think_moe_top_k.", "think_moe_alpha_norm"));
     }
-    if !request.phased() {
+    let engine_phased = config.router_bias_ready || config.route_dump_ready;
+    if !request.phased() && !engine_phased {
         return Ok((config.markers, None));
     }
+    let effective_phase_prompt = request.phase_prompt.or_else(|| {
+        config
+            .router_bias_ready
+            .then(|| {
+                options
+                    .after
+                    .as_ref()
+                    .map(|prev| int_of(prev.payload.fields.get("think_moe_start")).unwrap_or_else(|| prev.ids_len()))
+            })
+            .flatten()
+    });
     let marker = |explicit: Option<Option<i64>>, index: usize| {
         explicit.unwrap_or(Some(config.markers[index])).filter(|id| (0..config.model.vocab).contains(id))
     };
@@ -1245,17 +1268,37 @@ fn phase_fields(
             "output_sampling"
         } else if request.tool_sampling.is_some() {
             "tool_sampling"
-        } else {
+        } else if request.think_moe_top_k.is_some() {
             "think_moe_top_k"
+        } else if config.router_bias_ready {
+            "router_bias"
+        } else {
+            "route_dump"
         };
         return Err(ApiError::param(format!("This model has no think-end token for {field}."), field));
     }
     if !thinking {
-        resume_phases(request, ids, markers[0], config, policy)?;
-    } else if config.model.arch == "nemochonk" {
-        // Nano also needs the original boundary for phase routing when penalties are neutral.
-        if let Some(prompt) = request.phase_prompt {
-            policy.insert("penalty_prompt".into(), Value::Int(prompt));
+        resume_phases(request, effective_phase_prompt, ids, markers[0], config, policy)?;
+        if request.think_moe_top_k.is_none()
+            && config.router_bias_ready
+            && config.think_moe_start_ready
+            && policy.contains_key("think_moe_end")
+        {
+            if let Some(prompt) = effective_phase_prompt {
+                policy.insert("think_moe_start".into(), Value::Int(prompt));
+            }
+        }
+    } else {
+        if request.think_moe_top_k.is_none() && config.router_bias_ready && config.think_moe_start_ready {
+            if let Some(prompt) = effective_phase_prompt {
+                policy.insert("think_moe_start".into(), Value::Int(prompt));
+            }
+        }
+        if config.model.arch == "nemochonk" {
+            // Nano also needs the original boundary for phase routing when penalties are neutral.
+            if let Some(prompt) = effective_phase_prompt {
+                policy.insert("penalty_prompt".into(), Value::Int(prompt));
+            }
         }
     }
     Ok((markers, tool_seqs))

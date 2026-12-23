@@ -898,7 +898,8 @@ class NemoSession final : public ffi::SessionBackend {
   }
   PromptRoute PromptRouteFor(const ffi::OpenRequest& r) const {
     Check(r.cache_control == "auto" || r.cache_control == "refresh" || r.cache_control == "bypass", "invalid cache policy");
-    if (const auto error = r.phases.Error(kVocab, kMaxRouteK, /*allow_multi_tool=*/true); !error.empty())
+    if (const auto error = r.phases.Error(kVocab, kMaxRouteK, /*allow_multi_tool=*/true,
+                                          /*router_bias=*/model_.HasRouterBias()); !error.empty())
       throw ffi::Failure(CRUCIBLE_E_REFUSED, error);
     Check(r.phases.think_moe_start <= int64_t(r.ids.size()), "think_moe_start exceeds prompt length");
     Check(r.phases.think_moe_end <= int64_t(r.ids.size()), "think_moe_end exceeds prompt length");
@@ -2460,7 +2461,8 @@ template<class Network> class NemoEngine final : public ffi::EngineBackend {
         })),
         network_(cfg.checkpoint,context_,cfg.vision,cfg.draft_overlay,cfg.draft_overlay_sha256) {}
   ffi::EngineInfo Info() const override {
-    return {kVocab,context_,kPrefillGrid,2,72,kWidth,false,network_.AblateRequestMode(),network_.HasVision()};
+    return {kVocab,context_,kPrefillGrid,2,72,kWidth,false,network_.AblateRequestMode(),
+            network_.HasVision(),network_.HasRouterBias(),network_.RouteDumpEnabled()};
   }
   std::unique_ptr<ffi::SessionBackend> CreateSession(const ffi::SessionConfig& cfg) override {
     if (created_) throw ffi::Failure(CRUCIBLE_E_BUSY,"reload the engine before creating another session");

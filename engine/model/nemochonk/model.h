@@ -145,6 +145,26 @@ class Model {
   virtual std::string_view RouterBiasSha256() const { return {}; }
   virtual bool RouteDumpEnabled() const { return false; }
   virtual void SetDumpThinkingMask(uint64_t) {}
+  virtual void BeginRouteDumpBuffer() {}
+  virtual void FlushRouteDumpBuffer(std::span<const int>) {}
+  virtual void DiscardRouteDumpBuffer() {}
+  struct RouteDumpBufferScope {
+    Model& model;
+    bool active = false;
+    RouteDumpBufferScope(Model& m, bool enable) : model(m), active(enable) {
+      if (active) model.BeginRouteDumpBuffer();
+    }
+    RouteDumpBufferScope(const RouteDumpBufferScope&) = delete;
+    RouteDumpBufferScope& operator=(const RouteDumpBufferScope&) = delete;
+    void Flush(std::span<const int> committed_rows) {
+      if (!active) return;
+      active = false;
+      model.FlushRouteDumpBuffer(committed_rows);
+    }
+    ~RouteDumpBufferScope() {
+      if (active) model.DiscardRouteDumpBuffer();
+    }
+  };
   // The scalar oracle and one-slot engine finish a window before the next
   // one starts. The GPU override packs all windows into one target pass.
   virtual void DecodeBatch(std::span<const DecodeRow> rows, const AcceptRows& accept) {
@@ -164,9 +184,15 @@ class Model {
         Save();
       }
       auto verify=[&] {
+        RouteDumpBufferScope dump_scope(*this, RouteDumpEnabled() && input.size() > 1);
         Target(input,r.pos,int(input.size()));
         const int kept = accept(index++,0,input,{});
         if (kept<1 || kept>int(input.size())) throw std::runtime_error("invalid committed window");
+        if (dump_scope.active) {
+          std::vector<int> committed_rows(static_cast<size_t>(kept));
+          for (int j = 0; j < kept; ++j) committed_rows[static_cast<size_t>(j)] = j;
+          dump_scope.Flush(committed_rows);
+        }
         if (kept<int(input.size())) {
           input.resize(kept);
           // The CPU oracle replays the accepted inputs with the target route.

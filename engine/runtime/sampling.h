@@ -155,15 +155,16 @@ struct Phases {
     // Only value chains have a margin bucket for each retained draft.
     if (buckets.size() > drafts.size()) buckets.resize(drafts.size());
   }
-  std::string Error(int vocab, int max_route_k, bool allow_multi_tool = false) const {
+  std::string Error(int vocab, int max_route_k, bool allow_multi_tool = false, bool router_bias = false) const {
     for (const auto* opts : {&output_sampling, &tool_sampling}) {
       if (*opts) {
         auto err = (*opts)->Error(vocab);
         if (!err.empty()) return err;
       }
     }
+    const bool routed_thinking = think_moe_top_k != 0 || router_bias;
     if (think_end_id < -1 || think_end_id >= vocab) return "think_end_id must be in [0, vocabulary)";
-    if (in_thinking && think_end_id < 0 && (HasSampling() || think_moe_top_k))
+    if (in_thinking && think_end_id < 0 && (HasSampling() || routed_thinking))
       return "in_thinking with a phase override requires think_end_id";
     if (!allow_multi_tool && HasMultiTokenToolDelimiters())
       return "multi-token tool delimiters are not supported by this engine";
@@ -197,9 +198,9 @@ struct Phases {
       return "think_moe_top_k exceeds the model routing limit";
     if (!think_moe_top_k && think_moe_alpha_norm) return "think_moe_alpha_norm requires think_moe_top_k";
     if (think_moe_start < -1) return "think_moe_start must be nonnegative";
-    if (think_moe_start >= 0 && !think_moe_top_k) return "think_moe_start requires think_moe_top_k";
+    if (think_moe_start >= 0 && !routed_thinking) return "think_moe_start requires think_moe_top_k";
     if (think_moe_end >= 0 && think_moe_start > think_moe_end) return "think_moe_start exceeds think_moe_end";
-    if (think_moe_end < -1 || (think_moe_end >= 0 && (!think_moe_top_k || in_thinking)))
+    if (think_moe_end < -1 || (think_moe_end >= 0 && (!routed_thinking || in_thinking)))
       return "think_moe_end requires a routed continuation";
     return {};
   }

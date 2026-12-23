@@ -65,6 +65,8 @@ struct EngineInfo {
   bool fake = false;
   bool ablate_request = false;
   bool has_vision = false;
+  bool router_bias = false;
+  bool route_dump = false;
 };
 
 struct SessionConfig {

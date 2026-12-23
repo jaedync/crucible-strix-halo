@@ -6,7 +6,9 @@
 #include "schema.h"
 #include "../../switches.h"
 
+#include <atomic>
 #include <cerrno>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -126,13 +128,14 @@ class RouteDumpWriter {
     }
     file_ = f;
     path_ = path;
+    enabled_.store(true, std::memory_order_release);
   }
 
-  bool Enabled() const noexcept { return file_ != nullptr; }
+  bool Enabled() const noexcept { return enabled_.load(std::memory_order_acquire); }
 
   void WriteRecord(uint16_t moe_layer, uint32_t pass_flags, std::span<const RouteDumpRowMeta> meta,
                    std::span<const int32_t> ids) {
-    if (!file_) return;
+    if (!Enabled()) return;
     if (moe_layer >= uint16_t(kMoe) || meta.empty() || meta.size() > 65535u) {
       throw std::invalid_argument("CRUCIBLE_ROUTE_DUMP: invalid record header");
     }
@@ -172,6 +175,7 @@ class RouteDumpWriter {
 
  private:
   void CloseLocked() {
+    enabled_.store(false, std::memory_order_release);
     if (!file_) return;
     std::fflush(file_);
     std::fclose(file_);
@@ -179,10 +183,40 @@ class RouteDumpWriter {
   }
 
   std::mutex mu_;
+  std::atomic<bool> enabled_{false};
   FILE* file_ = nullptr;
   std::string path_;
   std::vector<uint8_t> staging_;
 };
+
+// Selects only committed row indices (in caller order) from a buffered record,
+// preserving per-row variable top_k and metadata while discarding rejected drafts and off-path siblings.
+inline RouteDumpRecord FilterRouteDumpRecord(const RouteDumpRecord& rec, std::span<const int> keep_rows) {
+  std::vector<size_t> offsets(rec.rows.size(), 0);
+  size_t off = 0;
+  for (size_t r = 0; r < rec.rows.size(); ++r) {
+    offsets[r] = off;
+    off += size_t(rec.rows[r].top_k);
+  }
+  RouteDumpRecord out;
+  out.moe_layer = rec.moe_layer;
+  out.pass_flags = rec.pass_flags;
+  out.rows.reserve(keep_rows.size());
+  for (int idx : keep_rows) {
+    if (idx < 0 || size_t(idx) >= rec.rows.size()) {
+      throw std::invalid_argument("CRUCIBLE_ROUTE_DUMP: committed row index out of range");
+    }
+    const RouteDumpRowMeta& meta = rec.rows[size_t(idx)];
+    const size_t start = offsets[size_t(idx)];
+    if (start + size_t(meta.top_k) > rec.ids.size()) {
+      throw std::invalid_argument("CRUCIBLE_ROUTE_DUMP: buffered slot count mismatch");
+    }
+    out.rows.push_back(meta);
+    out.ids.insert(out.ids.end(), rec.ids.begin() + ptrdiff_t(start),
+                   rec.ids.begin() + ptrdiff_t(start + size_t(meta.top_k)));
+  }
+  return out;
+}
 
 // Reads and strictly validates all records from a CRTD v1 dump file.
 inline std::vector<RouteDumpRecord> ReadRouteDump(const std::string& path) {
@@ -200,7 +234,13 @@ inline std::vector<RouteDumpRecord> ReadRouteDump(const std::string& path) {
   for (;;) {
     RouteDumpRecordHeader rhdr{};
     const size_t got = std::fread(&rhdr, 1, sizeof(rhdr), f);
-    if (got == 0) break;
+    if (got == 0) {
+      if (std::ferror(f)) {
+        std::fclose(f);
+        throw std::runtime_error("CRUCIBLE_ROUTE_DUMP: read error on " + path);
+      }
+      break;
+    }
     if (got != sizeof(rhdr) || rhdr.record_magic != kRouteDumpRecordMagic ||
         rhdr.moe_layer >= uint16_t(kMoe) || rhdr.rows == 0) {
       std::fclose(f);

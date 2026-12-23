@@ -807,6 +807,25 @@ void IdentityText() {
            settings_with.end());
     fs::remove(file);
   }
+  // M2: CRUCIBLE_ROUTER_BIAS enters the identity by file content, so an in-place sidecar replacement misses.
+  {
+    const fs::path file = Root() / "router_bias.safetensors";
+    const std::string path_entry = "CRUCIBLE_ROUTER_BIAS=" + file.string();
+    const char* bias_env[] = {path_entry.c_str(), nullptr};
+    const auto identity = [&](const std::string& content) {
+      { std::ofstream(file, std::ios::binary | std::ios::trunc) << content; }
+      return StateDiskIdentityFor(b1, c1, StateDiskSettings(const_cast<char**>(bias_env), 4096, false));
+    };
+    const auto one = identity("router bias one");
+    const auto again = identity("router bias one");
+    const auto other = identity("router bias two");
+    assert(one.sha == again.sha && one.sha != other.sha && one.directory != other.directory);
+    const auto settings_with = StateDiskSettings(const_cast<char**>(bias_env), 4096, false);
+    assert(std::find_if(settings_with.begin(), settings_with.end(),
+                        [](const std::string& item) { return item.rfind("router_bias_sha256=", 0) == 0; }) !=
+           settings_with.end());
+    fs::remove(file);
+  }
   // The BF16 n-gram table enters by size, modification time, inode and ctime: a replaced file at the same path must
   // miss.
   {

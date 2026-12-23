@@ -131,6 +131,24 @@ void CheckParserValidation() {
     (void)ParseNemoRouterBias(BuildRouterBiasBytes(zeros, "F32", {kMoe, kExperts}, std::string(kRouterBiasTensorName),
                                                    R"({"format":"crucible.router_bias.1","family":"qwen4"})"));
   }, "wrong family");
+  // L1: reject non-string or empty __metadata__.family and non-string format; allow omitted family.
+  for (const char* bad_meta : {
+           R"({"format":"crucible.router_bias.1","family":123})",
+           R"({"format":"crucible.router_bias.1","family":null})",
+           R"({"format":"crucible.router_bias.1","family":""})",
+           R"({"format":123,"family":"nemochonk"})",
+       }) {
+    ExpectBiasError([&] {
+      (void)ParseNemoRouterBias(
+          BuildRouterBiasBytes(zeros, "F32", {kMoe, kExperts}, std::string(kRouterBiasTensorName), bad_meta));
+    }, bad_meta);
+  }
+  {
+    const auto no_fam = ParseNemoRouterBias(
+        BuildRouterBiasBytes(zeros, "F32", {kMoe, kExperts}, std::string(kRouterBiasTensorName),
+                             R"({"format":"crucible.router_bias.1"})"));
+    assert(no_fam.AllZero());
+  }
   ExpectBiasError([&] {
     (void)ParseNemoRouterBias(BuildRouterBiasBytes(zeros, "F32", {kMoe, kExperts}, std::string(kRouterBiasTensorName), ""));
   }, "missing metadata");
@@ -183,6 +201,23 @@ void CheckParserValidation() {
   assert(env_path == path);
   assert(env_loaded->sha256 == sparse_set.sha256);
   std::remove(path.c_str());
+
+  // L2: reject symlink sidecar via O_NOFOLLOW.
+  {
+    const std::string target_path =
+        "/tmp/nemochonk_router_bias_target_" + std::to_string(static_cast<long>(getpid())) + ".safetensors";
+    const std::string link_path =
+        "/tmp/nemochonk_router_bias_link_" + std::to_string(static_cast<long>(getpid())) + ".safetensors";
+    std::remove(link_path.c_str());
+    FILE* f = std::fopen(target_path.c_str(), "wb");
+    assert(f != nullptr);
+    assert(std::fwrite(sparse_bytes.data(), 1, sparse_bytes.size(), f) == sparse_bytes.size());
+    std::fclose(f);
+    assert(::symlink(target_path.c_str(), link_path.c_str()) == 0);
+    ExpectBiasError([&] { (void)LoadNemoRouterBiasFile(link_path); }, "symlink sidecar");
+    std::remove(link_path.c_str());
+    std::remove(target_path.c_str());
+  }
 
   // Missing file throws NemoRouterBiasError.
   ExpectBiasError([&] { (void)LoadNemoRouterBiasFile(path + ".missing"); }, "missing file");
@@ -466,6 +501,60 @@ void CheckTenantIsolation() {
   (void)run_request(sess, 6, plain, cached_plain);
   assert(cached_plain == 64);
   for (const auto& rt : model.observed_routes) assert(!rt.bias);
+
+  // H2: in_thinking=true with think_end_id=-1 under active router bias MUST fail closed (CRUCIBLE_E_REFUSED).
+  {
+    OpenRequest bad_h2;
+    bad_h2.ids.resize(64);
+    std::iota(bad_h2.ids.begin(), bad_h2.ids.end(), 100);
+    bad_h2.max_tokens = 4;
+    bad_h2.default_stop = false;
+    bad_h2.phases.in_thinking = true;
+    bad_h2.phases.think_end_id = -1;
+    bool refused = false;
+    try {
+      (void)sess.Open(7, bad_h2);
+    } catch (const Failure& e) {
+      refused = (e.Status() == CRUCIBLE_E_REFUSED);
+    }
+    assert(refused);
+  }
+
+  // H1 (C++): think_moe_start/think_moe_end replay without think_moe_top_k works when HasRouterBias()==true,
+  // replaying [64, 67) biased and [67, end) unbiased, and is refused when HasRouterBias()==false.
+  {
+    BiasMockModel m_replay;
+    m_replay.has_bias = true;
+    m_replay.sha = sha_a;
+    NemoSession s_replay(m_replay, 512, false, 64, true, 1, {}, opts);
+
+    OpenRequest replay_closed;
+    replay_closed.ids.resize(64);
+    std::iota(replay_closed.ids.begin(), replay_closed.ids.end(), 100);
+    replay_closed.ids.insert(replay_closed.ids.end(), {11, 12, 13, kThinkEnd, 20, 21});
+    replay_closed.max_tokens = 2;
+    replay_closed.default_stop = false;
+    replay_closed.phases.in_thinking = false;
+    replay_closed.phases.think_end_id = kThinkEnd;
+    replay_closed.phases.think_moe_start = 64;
+    replay_closed.phases.think_moe_end = 67;
+    int c_closed = -1;
+    (void)run_request(s_replay, 10, replay_closed, c_closed);
+    assert(m_replay.observed_routes.size() == 70 + 1);
+    for (int i = 0; i < 64; ++i) assert(!m_replay.observed_routes[size_t(i)].bias);
+    for (int i = 64; i < 67; ++i) assert(m_replay.observed_routes[size_t(i)].bias);
+    for (size_t i = 67; i < m_replay.observed_routes.size(); ++i) assert(!m_replay.observed_routes[i].bias);
+
+    // Same request with HasRouterBias()==false MUST fail closed.
+    m_replay.has_bias = false;
+    bool refused_no_bias = false;
+    try {
+      (void)s_replay.Open(11, replay_closed);
+    } catch (const Failure& e) {
+      refused_no_bias = (e.Status() == CRUCIBLE_E_REFUSED);
+    }
+    assert(refused_no_bias);
+  }
 }
 
 void CheckRouteDumpRoundTrip() {
@@ -532,6 +621,126 @@ void CheckRouteDumpRoundTrip() {
     assert(threw);
   }
   std::remove(path.c_str());
+
+  // 4. M1: FilterRouteDumpRecord keeps only committed rows (mixed top_k, lateral tree paths, multi-slot subsets).
+  {
+    RouteDumpRecord raw;
+    raw.moe_layer = 7;
+    raw.pass_flags = kRoutePassBatched;
+    raw.rows = {
+        {10, kRouteRowThinking, 0, 100},  // row 0: root
+        {14, kRouteRowThinking, 0, 101},  // row 1: rejected spine child
+        {10, kRouteRowThinking, 0, 102},  // row 2: rejected spine grandchild
+        {10, kRouteRowThinking, 0, 103},  // row 3: accepted lateral sibling
+        {12, kRouteRowThinking, 1, 200},  // row 4: accepted slot 1 root
+        {12, kRouteRowThinking, 1, 201},  // row 5: rejected slot 1 draft
+    };
+    for (size_t r = 0; r < raw.rows.size(); ++r) {
+      for (int k = 0; k < raw.rows[r].top_k; ++k) raw.ids.push_back(int32_t(r * 50 + k));
+    }
+    const std::array<int, 3> keep = {0, 3, 4};
+    const auto filtered = FilterRouteDumpRecord(raw, keep);
+    assert(filtered.moe_layer == 7 && filtered.pass_flags == kRoutePassBatched);
+    assert(filtered.rows.size() == 3);
+    assert(filtered.rows[0].token_id == 100 && filtered.rows[0].top_k == 10);
+    assert(filtered.rows[1].token_id == 103 && filtered.rows[1].top_k == 10);
+    assert(filtered.rows[2].token_id == 200 && filtered.rows[2].top_k == 12 && filtered.rows[2].slot_id == 1);
+    assert(filtered.ids.size() == 32);
+    assert(filtered.ids[0] == 0 && filtered.ids[10] == 150 && filtered.ids[20] == 200);
+  }
+
+  // 5. M1: Model::DecodeBatch speculative verify buffers and flushes ONLY committed rows; Rollback does not duplicate.
+  {
+    const std::string spec_path =
+        "/tmp/nemochonk_route_dump_spec_" + std::to_string(static_cast<long>(getpid())) + ".routes";
+    std::remove(spec_path.c_str());
+
+    struct SpecDumpModel : Model {
+      RouteDumpWriter writer;
+      bool buffering = false;
+      bool suppressed = false;
+      std::vector<RouteDumpRecord> buf;
+      int target_calls = 0;
+      int rollback_calls = 0;
+
+      explicit SpecDumpModel(const std::string& p) : writer(p) {}
+      bool RouteDumpEnabled() const override { return writer.Enabled(); }
+      void BeginRouteDumpBuffer() override {
+        if (!writer.Enabled() || suppressed) return;
+        buf.clear();
+        buffering = true;
+      }
+      void FlushRouteDumpBuffer(std::span<const int> keep) override {
+        buffering = false;
+        if (!writer.Enabled() || suppressed) {
+          buf.clear();
+          return;
+        }
+        for (const auto& rec : buf) {
+          const auto f = FilterRouteDumpRecord(rec, keep);
+          writer.WriteRecord(f.moe_layer, f.pass_flags, f.rows, f.ids);
+        }
+        buf.clear();
+      }
+      void DiscardRouteDumpBuffer() override {
+        buffering = false;
+        buf.clear();
+      }
+      void Reset() override {}
+      size_t SnapshotBytes(int, bool) const override { return 0; }
+      void Transfer(int, uint8_t*, bool, bool) override {}
+      void Readout() override {}
+      void Save() override {}
+      void Rollback(std::span<const int> kept, int pos) override {
+        ++rollback_calls;
+        struct Suppress {
+          bool& flag;
+          ~Suppress() { flag = false; }
+        } s{suppressed};
+        suppressed = true;
+        Target(kept, pos, 0);
+      }
+      void Synchronize() override {}
+      std::vector<int> Propose(int, int, int) override { return {11, 12, 13}; }
+      void Target(std::span<const int> tokens, int, int) override {
+        ++target_calls;
+        if (!writer.Enabled() || suppressed) return;
+        for (int l = 0; l < kMoe; ++l) {
+          RouteDumpRecord rec;
+          rec.moe_layer = uint16_t(l);
+          for (int tok : tokens) {
+            rec.rows.push_back({10, kRouteRowThinking, 0, tok});
+            for (int k = 0; k < 10; ++k) rec.ids.push_back((l * 10 + k) % kExperts);
+          }
+          if (buffering) buf.push_back(std::move(rec));
+          else writer.WriteRecord(rec.moe_layer, rec.pass_flags, rec.rows, rec.ids);
+        }
+      }
+      void Commit(std::span<const int>, int, bool) override {}
+      std::span<const float> Logits(int) override { return {}; }
+    };
+
+    SpecDumpModel sm(spec_path);
+    const std::array<DecodeRow, 1> rows = {DecodeRow{0, 10, 5, 3, true, {}, MoeRoute{}, true}};
+    // Proposes {11, 12, 13} -> Target sees 4 rows {10, 11, 12, 13}, accept keeps only 2 rows {10, 11}.
+    // Rollback replays {10, 11} through Target() a second time.
+    sm.DecodeBatch(rows, [](int, int, std::span<const int> input, TreeFork) {
+      assert(input.size() == 4 && input[0] == 10 && input[1] == 11 && input[2] == 12 && input[3] == 13);
+      return 2;
+    });
+    assert(sm.target_calls == 2 && sm.rollback_calls == 1);
+    sm.writer.Close();
+
+    const auto recs = ReadRouteDump(spec_path);
+    assert(recs.size() == size_t(kMoe));  // Exactly 1 committed pass (28 layers), zero Rollback duplicates!
+    for (int l = 0; l < kMoe; ++l) {
+      assert(recs[size_t(l)].moe_layer == uint16_t(l));
+      assert(recs[size_t(l)].rows.size() == 2);  // Rejected rows {12, 13} excluded!
+      assert(recs[size_t(l)].rows[0].token_id == 10);
+      assert(recs[size_t(l)].rows[1].token_id == 11);
+    }
+    std::remove(spec_path.c_str());
+  }
 }
 
 }  // namespace
