@@ -52,7 +52,15 @@ fn main() {
         manifest.join("../../third_party/patches/xgrammar/0001-bounded-string-control-characters.patch").display()
     );
     println!("cargo:rerun-if-changed={}", manifest.join("../../tools/vendor_patch.py").display());
-    for var in ["CRUCIBLE_ENGINE_BUILD_DIR", "ROCM_PATH", "CRUCIBLE_FFI_SANITIZE", "CXX", "CC", "AR"] {
+    for var in [
+        "CRUCIBLE_ENGINE_BUILD_DIR",
+        "ROCM_PATH",
+        "CRUCIBLE_FFI_SANITIZE",
+        "CRUCIBLE_CXX_LAUNCHER",
+        "CXX",
+        "CC",
+        "AR",
+    ] {
         println!("cargo:rerun-if-env-changed={var}");
     }
     if env::var_os("CARGO_FEATURE_ENGINE").is_some() {
@@ -67,6 +75,36 @@ fn main() {
 fn run(command: &mut Command) {
     let status = command.status().unwrap_or_else(|error| panic!("cannot run {command:?}: {error}"));
     assert!(status.success(), "{command:?} failed with {status}");
+}
+
+fn compile_cmd(launcher: Option<&str>, tool: &str) -> Command {
+    if let Some(wrap) = launcher {
+        let mut cmd = Command::new(wrap);
+        cmd.arg(tool);
+        cmd
+    } else {
+        Command::new(tool)
+    }
+}
+
+fn build_jobs() -> usize {
+    env::var("CARGO_BUILD_JOBS").ok().and_then(|s| s.parse::<usize>().ok()).filter(|&n| n >= 1).unwrap_or(4).min(8)
+}
+
+fn run_parallel<T: Sync>(jobs: usize, items: &[T], work: impl Fn(&T) + Sync) {
+    if items.is_empty() {
+        return;
+    }
+    let next_idx = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..jobs.min(items.len()) {
+            scope.spawn(|| loop {
+                let i = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(item) = items.get(i) else { break };
+                work(item);
+            });
+        }
+    });
 }
 
 fn is_newer(dst: &Path, srcs: &[&Path]) -> bool {
@@ -87,6 +125,7 @@ fn build_constraint_for_host_plugin(
     out: &Path,
     cxx: &str,
     ar: &str,
+    launcher: Option<&str>,
     sanitize: bool,
 ) -> (PathBuf, PathBuf) {
     let root = manifest.join("../..");
@@ -154,12 +193,7 @@ fn build_constraint_for_host_plugin(
     let inc_picojson = xgr.join("3rdparty/picojson");
     let inc_dlpack = xgr.join("3rdparty/dlpack/include");
     let patched_prefix = format!("-fmacro-prefix-map={}/=", out.join("patched").display());
-    let jobs = env::var("CARGO_BUILD_JOBS")
-        .ok()
-        .and_then(|s| s.parse::<usize>().ok())
-        .filter(|&n| n >= 1)
-        .unwrap_or(4)
-        .min(4);
+    let jobs = build_jobs();
 
     let compile_xgr_archive = |dir: &Path, san: bool| -> (PathBuf, PathBuf) {
         let obj_dir = dir.join("xgr_objs");
@@ -176,46 +210,37 @@ fn build_constraint_for_host_plugin(
             }
             xgr_objs.push(obj);
         }
-        if !to_compile.is_empty() {
-            let next_idx = std::sync::atomic::AtomicUsize::new(0);
-            std::thread::scope(|scope| {
-                for _ in 0..jobs.min(to_compile.len()) {
-                    scope.spawn(|| loop {
-                        let i = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        let Some((src, obj, is_patched)) = to_compile.get(i) else { break };
-                        let mut cmd = Command::new(cxx);
-                        cmd.args([
-                            "-std=c++17",
-                            if san { "-O1" } else { "-O2" },
-                            "-fPIC",
-                            "-DXGRAMMAR_ENABLE_CPPTRACE=0",
-                            "-DXGRAMMAR_LOG_CUSTOMIZE=1",
-                        ]);
-                        if san {
-                            cmd.args([
-                                "-g",
-                                "-fsanitize=address,undefined",
-                                "-fno-sanitize-recover=undefined",
-                                "-fno-omit-frame-pointer",
-                            ]);
-                        }
-                        cmd.arg("-I")
-                            .arg(&inc_include)
-                            .arg("-I")
-                            .arg(&inc_cpp)
-                            .arg("-isystem")
-                            .arg(&inc_picojson)
-                            .arg("-isystem")
-                            .arg(&inc_dlpack);
-                        if *is_patched {
-                            cmd.arg(&patched_prefix);
-                        }
-                        cmd.arg("-c").arg(src).arg("-o").arg(obj);
-                        run(&mut cmd);
-                    });
-                }
-            });
-        }
+        run_parallel(jobs, &to_compile, |(src, obj, is_patched)| {
+            let mut cmd = compile_cmd(launcher, cxx);
+            cmd.args([
+                "-std=c++17",
+                if san { "-O1" } else { "-O2" },
+                "-fPIC",
+                "-DXGRAMMAR_ENABLE_CPPTRACE=0",
+                "-DXGRAMMAR_LOG_CUSTOMIZE=1",
+            ]);
+            if san {
+                cmd.args([
+                    "-g",
+                    "-fsanitize=address,undefined",
+                    "-fno-sanitize-recover=undefined",
+                    "-fno-omit-frame-pointer",
+                ]);
+            }
+            cmd.arg("-I")
+                .arg(&inc_include)
+                .arg("-I")
+                .arg(&inc_cpp)
+                .arg("-isystem")
+                .arg(&inc_picojson)
+                .arg("-isystem")
+                .arg(&inc_dlpack);
+            if *is_patched {
+                cmd.arg(&patched_prefix);
+            }
+            cmd.arg("-c").arg(src).arg("-o").arg(obj);
+            run(&mut cmd);
+        });
         let xgr_core_a = dir.join("libcrucible_xgr_core.a");
         let obj_refs: Vec<&Path> = xgr_objs.iter().map(PathBuf::as_path).collect();
         if !is_newer(&xgr_core_a, &obj_refs) {
@@ -231,7 +256,7 @@ fn build_constraint_for_host_plugin(
         let mut cx_deps = common_deps.clone();
         cx_deps.extend([constraint_xgr_cc.as_path(), c_h.as_path(), cv_h.as_path(), ch_h.as_path()]);
         if !is_newer(&constraint_xgr_o, &cx_deps) {
-            let mut cmd = Command::new(cxx);
+            let mut cmd = compile_cmd(launcher, cxx);
             cmd.args([
                 "-std=c++20",
                 if san { "-O1" } else { "-O2" },
@@ -297,7 +322,7 @@ fn build_constraint_for_host_plugin(
     let helper_img_cc = runtime.join("constraint_helper_image.cc");
     let helper_img_o = host_dir.join("constraint_helper_image.o");
     if !is_newer(&helper_img_o, &[&helper_img_cc, &runtime.join("constraint_helper.h"), &build_rs]) {
-        let mut cmd = Command::new(cxx);
+        let mut cmd = compile_cmd(launcher, cxx);
         cmd.args(["-std=c++20", if sanitize { "-O1" } else { "-O2" }, "-fPIC"]);
         if sanitize {
             cmd.args(["-g", "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined", "-fno-omit-frame-pointer"]);
@@ -314,12 +339,38 @@ fn build_constraint_for_host_plugin(
     (constraint_a, xgr_core_a)
 }
 
+fn link_host_plugin(
+    cxx: &str,
+    version_script: &Path,
+    objects: &[&Path],
+    archives: &[&Path],
+    output: &Path,
+    sanitize: bool,
+) {
+    let _ = std::fs::remove_file(output);
+    let mut cmd = Command::new(cxx);
+    cmd.arg("-shared")
+        .arg("-fPIC")
+        .arg(format!("-Wl,--version-script={}", version_script.display()))
+        .args(objects);
+    if !archives.is_empty() {
+        cmd.arg("-Wl,--start-group").args(archives).arg("-Wl,--end-group");
+    }
+    cmd.arg("-pthread").arg("-o").arg(output);
+    if sanitize {
+        cmd.args(["-fsanitize=address,undefined", "-fno-sanitize-recover=undefined"]);
+    }
+    run(&mut cmd);
+}
+
 fn build_fake(ffi: &Path, manifest: &Path) {
     let out = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
     let cxx = env::var("CXX").unwrap_or_else(|_| "c++".into());
     let cc = env::var("CC").unwrap_or_else(|_| "cc".into());
     let ar = env::var("AR").unwrap_or_else(|_| "ar".into());
+    let launcher = env::var("CRUCIBLE_CXX_LAUNCHER").ok().filter(|s| !s.trim().is_empty());
     let sanitize = env::var("CRUCIBLE_FFI_SANITIZE").is_ok_and(|value| value == "1");
+    let jobs = build_jobs();
     // -O2 as the Makefile and CMake builds. GCC 16.2.1 at -O1 -fPIC (its x86_cse pass) puts a TLS local-dynamic call
     // (last_error) at the start of a catch landing pad, before the exception pointer (rax) and selector (rdx) are read:
     // __cxa_begin_catch gets the TLS base and std::current_exception() returns NULL (a SIGSEGV in
@@ -330,166 +381,104 @@ fn build_fake(ffi: &Path, manifest: &Path) {
     if sanitize {
         flags.extend(["-fsanitize=address,undefined", "-fno-sanitize-recover=undefined", "-fno-omit-frame-pointer"]);
     }
-    let mut objects = Vec::new();
-    // serve_relay.cc: the serve line of the fake library relays to a child process (FAKE_SERVE_COMMAND).
-    for source in ["crucible_c_api.cc", "fake_backend.cc", "serve_relay.cc"] {
-        let object = out.join(source.replace(".cc", ".o"));
-        run(Command::new(&cxx).arg("-std=c++20").args(&flags).arg("-c").arg(ffi.join(source)).arg("-o").arg(&object));
-        objects.push(object);
-    }
-    // The C view of the structs (sizes and offsets), compared with the Rust structs by tests/fake_abi.rs.
-    let probe = out.join("layout_probe.o");
-    run(Command::new(&cc)
-        .arg("-std=c99")
-        .args(&flags)
-        .arg("-I")
-        .arg(ffi)
-        .arg("-c")
-        .arg(manifest.join("tests/layout_probe.c"))
-        .arg("-o")
-        .arg(&probe));
-    objects.push(probe);
-    let archive = out.join("libcrucible_engine_fake.a");
-    let _ = std::fs::remove_file(&archive);
-    run(Command::new(&ar).arg("crs").arg(&archive).args(&objects));
 
-    // Also build the dynamic plugin libcrucible_fake.so exporting ONLY crucible_plugin_v1 via plugin_v1.map.
-    let plugin_obj = out.join("plugin_v1_fake.o");
-    run(Command::new(&cxx)
-        .arg("-std=c++20")
-        .args(&flags)
-        .arg("-fvisibility=hidden")
-        .arg("-DCRUCIBLE_PLUGIN_FAMILY=\"fake\"")
-        .arg("-c")
-        .arg(ffi.join("plugin_v1.cc"))
-        .arg("-o")
-        .arg(&plugin_obj));
-    let plugin_so = out.join("libcrucible_fake.so");
-    let _ = std::fs::remove_file(&plugin_so);
-    let mut so_cmd = Command::new(&cxx);
-    so_cmd
-        .arg("-shared")
-        .arg("-fPIC")
-        .arg(format!("-Wl,--version-script={}", ffi.join("plugin_v1.map").display()))
-        .arg(&objects[0]) // crucible_c_api.o
-        .arg(&objects[1]) // fake_backend.o
-        .arg(&objects[2]) // serve_relay.o
-        .arg(&plugin_obj)
-        .arg("-pthread")
-        .arg("-o")
-        .arg(&plugin_so);
-    if sanitize {
-        so_cmd.args(["-fsanitize=address,undefined", "-fno-sanitize-recover=undefined"]);
-    }
-    run(&mut so_cmd);
-    println!("cargo:rustc-env=CRUCIBLE_FAKE_PLUGIN_SO={}", plugin_so.display());
-
-    // Build pure-host libcrucible_inkling2_host.so (family="inkling2") for live Rust BatchedEngineBackend tests.
-    let inkling_plugin_obj = out.join("plugin_v1_inkling2.o");
-    run(Command::new(&cxx)
-        .arg("-std=c++20")
-        .args(&flags)
-        .arg("-fvisibility=hidden")
-        .arg("-DCRUCIBLE_PLUGIN_FAMILY=\"inkling2\"")
-        .arg("-c")
-        .arg(ffi.join("plugin_v1.cc"))
-        .arg("-o")
-        .arg(&inkling_plugin_obj));
-    let inkling_backend_obj = out.join("inkling2_backend.o");
-    run(Command::new(&cxx)
-        .arg("-std=c++20")
-        .args(&flags)
-        .arg("-fvisibility=hidden")
-        .arg("-c")
-        .arg(ffi.join("inkling2_backend.cc"))
-        .arg("-o")
-        .arg(&inkling_backend_obj));
-    let inkling_so = out.join("libcrucible_inkling2_host.so");
-    let _ = std::fs::remove_file(&inkling_so);
-    let mut inkling_cmd = Command::new(&cxx);
-    inkling_cmd
-        .arg("-shared")
-        .arg("-fPIC")
-        .arg(format!("-Wl,--version-script={}", ffi.join("plugin_v1.map").display()))
-        .arg(&objects[0]) // crucible_c_api.o
-        .arg(&inkling_backend_obj)
-        .arg(&inkling_plugin_obj)
-        .arg("-pthread")
-        .arg("-o")
-        .arg(&inkling_so);
-    if sanitize {
-        inkling_cmd.args(["-fsanitize=address,undefined", "-fno-sanitize-recover=undefined"]);
-    }
-    run(&mut inkling_cmd);
-    println!("cargo:rustc-env=CRUCIBLE_INKLING2_HOST_SO={}", inkling_so.display());
-
-    // Build pure-host libcrucible_glm5next_host.so (family="glm5next") for live Rust plugin tests.
-    let glm5_plugin_obj = out.join("plugin_v1_glm5next.o");
-    run(Command::new(&cxx)
-        .arg("-std=c++20")
-        .args(&flags)
-        .arg("-fvisibility=hidden")
-        .arg("-DCRUCIBLE_PLUGIN_FAMILY=\"glm5next\"")
-        .arg("-c")
-        .arg(ffi.join("plugin_v1.cc"))
-        .arg("-o")
-        .arg(&glm5_plugin_obj));
     let fixture = manifest.join("tests/glm5next_fixture.cc");
     println!("cargo:rerun-if-changed={}", fixture.display());
-    let glm5_so = out.join("libcrucible_glm5next_host.so");
-    for (source, library) in
-        [(ffi.join("glm5next_backend.cc"), glm5_so.clone()), (fixture, out.join("libcrucible_glm5next_fixture.so"))]
-    {
-        run(Command::new(&cxx)
-            .arg("-std=c++20")
-            .args(&flags)
-            .arg("-fvisibility=hidden")
-            .arg("-shared")
-            .arg(format!("-Wl,--version-script={}", ffi.join("plugin_v1.map").display()))
-            .arg(&objects[0]) // crucible_c_api.o
-            .arg(source)
-            .arg(&glm5_plugin_obj)
-            .arg("-pthread")
-            .arg("-o")
-            .arg(library));
+
+    let c_api_o = out.join("crucible_c_api.o");
+    let fake_o = out.join("fake_backend.o");
+    let relay_o = out.join("serve_relay.o");
+    let probe_o = out.join("layout_probe.o");
+    let plugin_fake_o = out.join("plugin_v1_fake.o");
+    let plugin_inkling_o = out.join("plugin_v1_inkling2.o");
+    let inkling_o = out.join("inkling2_backend.o");
+    let plugin_glm5_o = out.join("plugin_v1_glm5next.o");
+    let glm5_o = out.join("glm5next_backend.o");
+    let glm5_fixture_o = out.join("glm5next_fixture.o");
+    let plugin_dsv41_o = out.join("plugin_v1_deepseekv41.o");
+    let dsv41_o = out.join("deepseekv41_backend.o");
+
+    // Compile every C/C++ TU with `-c` in parallel so ccache/sccache caches every backend object (including
+    // deepseekv41_backend.cc, glm5next_backend.cc, and glm5next_fixture.cc) and heavy TUs start at t=0.
+    struct Unit {
+        is_c: bool,
+        src: PathBuf,
+        obj: PathBuf,
+        extra: Vec<String>,
     }
+    let hidden = || vec!["-fvisibility=hidden".to_string()];
+    let plugin_extra = |fam: &str| vec!["-fvisibility=hidden".to_string(), format!("-DCRUCIBLE_PLUGIN_FAMILY=\"{fam}\"")];
+    let units = vec![
+        Unit { is_c: false, src: ffi.join("deepseekv41_backend.cc"), obj: dsv41_o.clone(), extra: hidden() },
+        Unit { is_c: false, src: ffi.join("glm5next_backend.cc"), obj: glm5_o.clone(), extra: hidden() },
+        Unit { is_c: false, src: fixture, obj: glm5_fixture_o.clone(), extra: hidden() },
+        Unit { is_c: false, src: ffi.join("inkling2_backend.cc"), obj: inkling_o.clone(), extra: hidden() },
+        Unit { is_c: false, src: ffi.join("fake_backend.cc"), obj: fake_o.clone(), extra: vec![] },
+        Unit { is_c: false, src: ffi.join("serve_relay.cc"), obj: relay_o.clone(), extra: vec![] },
+        Unit { is_c: false, src: ffi.join("crucible_c_api.cc"), obj: c_api_o.clone(), extra: vec![] },
+        Unit {
+            is_c: true,
+            src: manifest.join("tests/layout_probe.c"),
+            obj: probe_o.clone(),
+            extra: vec!["-I".to_string(), ffi.display().to_string()],
+        },
+        Unit { is_c: false, src: ffi.join("plugin_v1.cc"), obj: plugin_fake_o.clone(), extra: plugin_extra("fake") },
+        Unit { is_c: false, src: ffi.join("plugin_v1.cc"), obj: plugin_inkling_o.clone(), extra: plugin_extra("inkling2") },
+        Unit { is_c: false, src: ffi.join("plugin_v1.cc"), obj: plugin_glm5_o.clone(), extra: plugin_extra("glm5next") },
+        Unit { is_c: false, src: ffi.join("plugin_v1.cc"), obj: plugin_dsv41_o.clone(), extra: plugin_extra("deepseekv41") },
+    ];
+    run_parallel(jobs, &units, |u| {
+        let mut cmd = if u.is_c {
+            let mut c = compile_cmd(launcher.as_deref(), &cc);
+            c.arg("-std=c99");
+            c
+        } else {
+            let mut c = compile_cmd(launcher.as_deref(), &cxx);
+            c.arg("-std=c++20");
+            c
+        };
+        cmd.args(&flags).args(&u.extra).arg("-c").arg(&u.src).arg("-o").arg(&u.obj);
+        run(&mut cmd);
+    });
+
+    let archive = out.join("libcrucible_engine_fake.a");
+    let _ = std::fs::remove_file(&archive);
+    run(Command::new(&ar).arg("crs").arg(&archive).args([&c_api_o, &fake_o, &relay_o, &probe_o]));
+
+    let version_script = ffi.join("plugin_v1.map");
+    let (constraint_a, xgr_core_a) =
+        build_constraint_for_host_plugin(manifest, &out, &cxx, &ar, launcher.as_deref(), sanitize);
+
+    let plugin_so = out.join("libcrucible_fake.so");
+    link_host_plugin(&cxx, &version_script, &[&c_api_o, &fake_o, &relay_o, &plugin_fake_o], &[], &plugin_so, sanitize);
+    println!("cargo:rustc-env=CRUCIBLE_FAKE_PLUGIN_SO={}", plugin_so.display());
+
+    let inkling_so = out.join("libcrucible_inkling2_host.so");
+    link_host_plugin(&cxx, &version_script, &[&c_api_o, &inkling_o, &plugin_inkling_o], &[], &inkling_so, sanitize);
+    println!("cargo:rustc-env=CRUCIBLE_INKLING2_HOST_SO={}", inkling_so.display());
+
+    let glm5_so = out.join("libcrucible_glm5next_host.so");
+    link_host_plugin(&cxx, &version_script, &[&c_api_o, &glm5_o, &plugin_glm5_o], &[], &glm5_so, sanitize);
+    let glm5_fixture_so = out.join("libcrucible_glm5next_fixture.so");
+    link_host_plugin(
+        &cxx,
+        &version_script,
+        &[&c_api_o, &glm5_fixture_o, &plugin_glm5_o],
+        &[],
+        &glm5_fixture_so,
+        sanitize,
+    );
     println!("cargo:rustc-env=CRUCIBLE_GLM5NEXT_HOST_SO={}", glm5_so.display());
 
-    // Build pure-host libcrucible_deepseekv41_host.so (family="deepseekv41") for live Rust plugin tests.
-    let (constraint_a, xgr_core_a) = build_constraint_for_host_plugin(manifest, &out, &cxx, &ar, sanitize);
-    let dsv41_plugin_obj = out.join("plugin_v1_deepseekv41.o");
-    run(Command::new(&cxx)
-        .arg("-std=c++20")
-        .args(&flags)
-        .arg("-fvisibility=hidden")
-        .arg("-DCRUCIBLE_PLUGIN_FAMILY=\"deepseekv41\"")
-        .arg("-c")
-        .arg(ffi.join("plugin_v1.cc"))
-        .arg("-o")
-        .arg(&dsv41_plugin_obj));
     let dsv41_so = out.join("libcrucible_deepseekv41_host.so");
-    let _ = std::fs::remove_file(&dsv41_so);
-    let mut dsv41_cmd = Command::new(&cxx);
-    dsv41_cmd
-        .arg("-std=c++20")
-        .args(&flags)
-        .arg("-fvisibility=hidden")
-        .arg("-shared")
-        .arg(format!("-Wl,--version-script={}", ffi.join("plugin_v1.map").display()))
-        .arg(&objects[0]) // crucible_c_api.o
-        .arg(ffi.join("deepseekv41_backend.cc"))
-        .arg(&dsv41_plugin_obj)
-        .arg("-Wl,--start-group")
-        .arg(&constraint_a)
-        .arg(&xgr_core_a)
-        .arg("-Wl,--end-group")
-        .arg("-pthread")
-        .arg("-o")
-        .arg(&dsv41_so);
-    if sanitize {
-        dsv41_cmd.args(["-fsanitize=address,undefined", "-fno-sanitize-recover=undefined"]);
-    }
-    run(&mut dsv41_cmd);
+    link_host_plugin(
+        &cxx,
+        &version_script,
+        &[&c_api_o, &dsv41_o, &plugin_dsv41_o],
+        &[&constraint_a, &xgr_core_a],
+        &dsv41_so,
+        sanitize,
+    );
     println!("cargo:rustc-env=CRUCIBLE_DEEPSEEKV41_HOST_SO={}", dsv41_so.display());
 
     println!("cargo:rustc-link-search=native={}", out.display());
