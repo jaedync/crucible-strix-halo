@@ -30,6 +30,7 @@
 #include "../exl3/safetensors.h"
 #include "../model/flashnext/geometry.h"
 #include "draft_accept.h"
+#include "dflash_tree.h"
 
 #ifdef __HIPCC__
 #include "../exl3/kernels/exl3_gemv.h"
@@ -52,7 +53,7 @@ inline constexpr int kDFlashGqaRatio = kDFlashQHeads / kDFlashKvHeads;  // 8
 inline constexpr int kDFlashKvWidth = kDFlashKvHeads * kDFlashHeadDim;  // 256
 inline constexpr int kDFlashBlock = 8;
 inline constexpr int kDFlashProposals = kDFlashBlock - 1;  // 7
-inline constexpr int kDFlashMaxBlock = 16;
+inline constexpr int kDFlashMaxBlock = dflash::kBlockRows;
 inline constexpr int kDFlashMaxProposals = kDFlashMaxBlock - 1;  // 15
 // DFlash2 q_proj and o_proj always run fixed R = kDFlashBlock (8) rows on one stream, so they opt into the
 // single-pass 8-row fp16-staged square kernel (identical to v0.42.9) rather than two 4-row float launches.

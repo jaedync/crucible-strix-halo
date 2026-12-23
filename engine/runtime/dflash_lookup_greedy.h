@@ -5,6 +5,7 @@
 #include <span>
 #include <vector>
 
+#include "dflash_accept.h"
 #include "draft_accept.h"
 #include "draft_policy.h"
 #include "draft_stop.h"
@@ -77,8 +78,8 @@ inline int RunGreedyDFlashLookupLoop(EngineT& eng, const OptsT& o, ResT& res, St
     st.Begin();
     const std::vector<int> ys = eng.Forward(rows.data(), depth + 1, replay, 1);
     st.End(StepsT::kVerify, depth + 1);
-    int a = 0;
-    while (a < depth && drafts[a] == ys[a]) ++a;
+    const int a = dflash::Walk(dflash::Linear{drafts}, [&](int row, int) { return ys[row]; },
+                               [](int, bool) { return false; });
     eng.Truncate(base + a + 1);
     if (depth > 0) eng.DFlashCommit(static_cast<int>(base), a + 1, 0);
     const size_t first = gen.size();

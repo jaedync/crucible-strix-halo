@@ -1122,6 +1122,18 @@ fn actions() -> Vec<Action> {
             required: false,
         },
         Action {
+            option_strings: vec!["--dflash-tree".into()],
+            dest: "dflash_tree".into(),
+            kind: Kind::StoreTrue,
+            convert: None,
+            choices: None,
+            default: Arg::Bool(false),
+            default_is_str: false,
+            metavar: None,
+            help: Some("Verify up to 31 draft tokens in a tree. Requires Inkling 2, --dflash and --streams 1.".into()),
+            required: false,
+        },
+        Action {
             option_strings: vec!["--lora".into()],
             dest: "lora".into(),
             kind: Kind::Store,

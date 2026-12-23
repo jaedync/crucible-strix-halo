@@ -32,6 +32,14 @@ std::vector<float> RunInkling2ForwardGraphTu(
     bool bf16_act_rounding, hipStream_t stream,
     ForwardLogitsMode logits_mode, Inkling2MtpDeviceWorkspace* taps, Inkling2VerifyStaging* verify = nullptr,
     DFlashTapBuffer capture = {}, crucible::FamilyAblationPass abl = {});
+void RunInkling2TreeTu(const Inkling2DeviceWeights& dw, const dflash::Tree& tree,
+                       const dflash::TreePaths& paths, Inkling2DeviceState& st,
+                       Inkling2DeviceWorkspace& ws, Inkling2VerifyStaging& stage,
+                       DFlashTapBuffer taps, hipStream_t stream);
+
+void CommitInkling2TreeTu(Inkling2DeviceState& st, Inkling2VerifyStaging& stage, DFlashTapBuffer taps,
+                          const dflash::TreePaths& paths, int last, hipStream_t stream);
+
 void CommitInkling2PrefixTu(Inkling2DeviceState& st, Inkling2VerifyStaging& stage, int keep, hipStream_t stream);
 // One AR token for each of 1..8 distinct slots (gpu_slot_batch.h). Returns [B, unpadded_vocab].
 std::vector<float> RunInkling2SlotBatchTu(
@@ -185,16 +193,17 @@ class Inkling2GpuSession final : public SessionBackend {
                      Inkling2GpuLogitView* logit_view,
                      const crucible::inkling2::Inkling2MtpDeviceWeights* mtp_dw,
                      const crucible::inkling2::Inkling2DFlashDeviceWeights* dflash,
-                     const crucible::FamilyDeviceAblation* abl = nullptr)
+                     const crucible::FamilyDeviceAblation* abl, bool tree)
       : dw_(dw),
         abl_(abl),
         dflash_(dflash),
         mtp_dw_(mtp_dw),
+        tree_enabled_(tree && !abl),
         ws_(dw.geom,
-            std::max({1, prefill_rows,
+            std::max({VerifyCapacity(), prefill_rows,
                       (dflash ? std::min(std::max(1, slots), kSlotBatchMax) : 1) *
                           (crucible::inkling2::kInkling2MaxSpecDrafts + 1)}),
-            std::max(crucible::inkling2::kInkling2MaxSpecDrafts + 1,
+            std::max(VerifyCapacity(),
                      (dflash ? std::min(std::max(1, slots), kSlotBatchMax) : 1) *
                          (crucible::inkling2::kInkling2MaxSpecDrafts + 1))),
         info_{slots, context, prefill_rows},
@@ -217,7 +226,7 @@ class Inkling2GpuSession final : public SessionBackend {
     }
     if (dflash_ || mtp_dw_) {
       staging_ = std::make_unique<crucible::inkling2::Inkling2VerifyStaging>(
-          dw_.geom, crucible::inkling2::kInkling2MaxSpecDrafts + 1, kTargetKvFormat);
+          dw_.geom, VerifyCapacity(), kTargetKvFormat);
     }
     InitScreen();
   }
@@ -658,7 +667,10 @@ class Inkling2GpuSession final : public SessionBackend {
     try {
       if (r.dflash_state && r.dflash_state->pending_count > 0) mutated = true;
       FlushPendingDraft(r);
-      const auto proposal = Propose(r, max_drafts);
+      const bool use_tree = tree_enabled_ && room_ctx >= dflash::kTreeRows && !r.Phased() &&
+                            !r.penalties.Active() && !ws_.screen;
+      std::vector<int> candidates;
+      const auto proposal = Propose(r, max_drafts, use_tree ? &candidates : nullptr);
       const std::vector<int> drafts =
           crucible::inkling2::TrimSpecDrafts(proposal, max_drafts, dw_.geom.unpadded_vocab, is_stop);
       if (drafts.empty()) return Step({id});
@@ -680,7 +692,11 @@ class Inkling2GpuSession final : public SessionBackend {
       crucible::inkling2::SpecVerifyResult res;
       const auto mode = TargetMode(r, int(verify_tokens.size()));
       const crucible::FamilyAblationPass abl_pass = crucible::MakeSingleRowAblationPass(abl_, r.req.ablate);
-      if (CanGpuSampleRequest(r) && verify_tokens.size() <= size_t(crucible::inkling2::kMaxGraphForwardTokens)) {
+      if (use_tree) {
+        const auto tree = dflash::Plan(r.last_token, drafts, candidates, dflash_->geom.selector_top_k);
+        res = VerifyTree(r, tree, remaining, unembed_stride, is_stop);
+        r.decode_seconds += std::max(0.0, inkling2::SteadyNowSeconds() - t0);
+      } else if (CanGpuSampleRequest(r) && verify_tokens.size() <= size_t(crucible::inkling2::kMaxGraphForwardTokens)) {
         crucible::inkling2::RunInkling2ForwardOnDeviceTu(
             *r.graphs, dw_, verify_tokens, r.state, ws_, true, stream_.handle,
             mode, mtp_ws_.get(), staging_.get(), Capture(r), abl_pass);
@@ -800,6 +816,60 @@ class Inkling2GpuSession final : public SessionBackend {
   }
 
  private:
+  int VerifyCapacity() const {
+    return tree_enabled_ ? dflash::kTreeRows : crucible::inkling2::kInkling2MaxSpecDrafts + 1;
+  }
+
+  // Only single-phase requests without penalties use the parallel draws.
+  // The sampler key follows logical depth, including for lateral rows.
+  crucible::inkling2::SpecVerifyResult VerifyTree(Inkling2GpuRequest& r, const dflash::Tree& tree,
+                                                   int remaining, int stride, const auto& is_stop) {
+    const auto paths = dflash::Layout(tree);
+    const auto taps = Capture(r);
+    const int vocab = dw_.geom.unpadded_vocab;
+    const bool device = CanGpuSampleRequest(r);
+    std::vector<int> drawn;
+    std::vector<float> logits(device ? 0 : vocab);
+    auto host_draw = r.DrawRows();
+    crucible::inkling2::RunInkling2TreeTu(dw_, tree, paths, r.state, ws_, *staging_, taps, stream_.handle);
+    if (device) {
+      std::array<uint64_t, dflash::kTreeRows> seeds, positions;
+      std::array<float, dflash::kTreeRows> temperatures;
+      for (int i = 0; i < tree.count; ++i) {
+        seeds[i] = r.Active().seed;
+        positions[i] = r.req.ids.size() + r.generated + paths.depth[i];
+        temperatures[i] = float(r.Active().temperature);
+      }
+      drawn = crucible::inkling2::SampleInkling2LogitsGpuTu(ws_, tree.count, vocab, stride, seeds.data(),
+          positions.data(), temperatures.data(), r.Active().temperature > 0, stream_.handle);
+    }
+    auto draw = [&](int row, int depth) {
+      if (device) return CheckGpuSampledToken(drawn[row]);
+      HIP_OK(hipMemcpyAsync(logits.data(), ws_.logits + size_t(row) * stride, size_t(vocab) * sizeof(float),
+                            hipMemcpyDeviceToHost, stream_.handle));
+      HIP_OK(hipStreamSynchronize(stream_.handle));
+      return host_draw(depth, logits.data(), vocab);
+    };
+    crucible::inkling2::SpecVerifyResult res;
+    res.proposed = tree.count - 1;
+    const int last = dflash::Walk(tree, draw, [&](int token, bool matched) {
+      res.verified_tokens.push_back(token);
+      res.accepted_drafts += matched;
+      res.stopped = is_stop(token);
+      res.done = res.stopped || int(res.verified_tokens.size()) == remaining;
+      return res.done;
+    });
+    res.committed_rows = paths.depth[last] + 1;
+    if (res.done) {
+      staging_->source = nullptr;
+    } else {
+      crucible::inkling2::CommitInkling2TreeTu(r.state, *staging_, taps, paths, last, stream_.handle);
+      CommitDraft(r, res.committed_rows);
+    }
+    PublishTarget(crucible::inkling2::ForwardLogitsMode::kAllRows, last, stride);
+    return res;
+  }
+
   void InitScreen() {
     const auto& head = dw_.unembed;
     if (!crucible::HeadScreenFromEnv() || abl_ || !head.IsExl3() ||
@@ -1053,13 +1123,14 @@ class Inkling2GpuSession final : public SessionBackend {
                                              *r.dflash_state, *draft_ws_, stream_.handle);
   }
 
-  std::vector<int> Propose(Inkling2GpuRequest& r, int count) {
+  std::vector<int> Propose(Inkling2GpuRequest& r, int count, std::vector<int>* candidates) {
     if (!r.dflash_state) {
       return crucible::inkling2::RunInkling2MtpProposeTu(*mtp_dw_, *r.mtp_state, r.last_token, dw_,
           *mtp_ws_, &ws_, false, stream_.handle, count).draft_tokens;
     }
     crucible::inkling2::DFlashProposeOptions options;
     options.max_tokens = count;
+    options.cand_ids = candidates;
     options.temperature = float(r.Active().temperature);
     // Share the target's keyed noise. Verification still uses the complete target distribution.
     options.seed = r.Active().seed;
@@ -1160,6 +1231,7 @@ class Inkling2GpuSession final : public SessionBackend {
   std::unique_ptr<crucible::inkling2::Inkling2DFlashDeviceWorkspace> draft_ws_;
   crucible::inkling2::DeviceArena draft_taps_;
   const crucible::inkling2::Inkling2MtpDeviceWeights* mtp_dw_ = nullptr;
+  const bool tree_enabled_;
   crucible::inkling2::Inkling2DeviceWorkspace ws_;
   std::unique_ptr<crucible::inkling2::Inkling2MtpDeviceWorkspace> mtp_ws_;
   std::unique_ptr<crucible::inkling2::Inkling2VerifyStaging> staging_;
@@ -1178,7 +1250,8 @@ class Inkling2GpuSession final : public SessionBackend {
 
 class Inkling2GpuEngine final : public EngineBackend {
  public:
-  explicit Inkling2GpuEngine(const LoadConfig& config, const std::string& draft_path = {}) {
+  explicit Inkling2GpuEngine(const LoadConfig& config, const std::string& draft_path = {}, bool tree = false)
+      : tree_(tree) {
     geom_ = inkling2::ResolveInkling2Geometry(config.checkpoint);
     try {
       static_assert(crucible::inkling2::kInkling2Mini.MaxRouteK() == crucible::kMaxRuntimeMoeTopK);
@@ -1258,7 +1331,7 @@ class Inkling2GpuEngine final : public EngineBackend {
     const int slots = config.slots > 0 ? config.slots : 1;
     return std::make_unique<Inkling2GpuSession>(*device_weights_, slots, info_.context, info_.prefill_rows,
                                                 &logit_view_, mtp_device_weights_.get(), dflash_.get(),
-                                                ablation_ ? &(*ablation_) : nullptr);
+                                                ablation_ ? &(*ablation_) : nullptr, tree_);
   }
 
   void CopyLogits(int first_row, int rows, float* dst) override {
@@ -1289,6 +1362,7 @@ class Inkling2GpuEngine final : public EngineBackend {
   }
 
  private:
+  const bool tree_;
   crucible::inkling2::Inkling2Geometry geom_;
   std::unique_ptr<crucible::inkling2::Inkling2DeviceWeights> device_weights_;
   std::unique_ptr<crucible::inkling2::Inkling2DFlashDeviceWeights> dflash_;
@@ -1312,8 +1386,8 @@ std::unique_ptr<ServeBackend> StartServeBackend(const ServeConfig& config, LineS
     throw Failure(CRUCIBLE_E_ENGINE, "cannot set the HIP host allocation policy");
   }
   return std::make_unique<inkling2::Inkling2HostServe>(
-      config, std::move(sink), [](const LoadConfig& lc, const std::string& draft_path) {
-        return std::make_unique<Inkling2GpuEngine>(lc, draft_path);
+      config, std::move(sink), [](const LoadConfig& lc, const std::string& draft_path, bool tree) {
+        return std::make_unique<Inkling2GpuEngine>(lc, draft_path, tree);
       });
 }
 

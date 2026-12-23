@@ -1161,13 +1161,14 @@ inline std::string FormatBatchEndJson(const std::string& op, std::optional<size_
 
 class Inkling2HostServe final : public ServeBackend {
  public:
-  using EngineFactory = std::function<std::unique_ptr<EngineBackend>(const LoadConfig&, const std::string&)>;
+  using EngineFactory = std::function<std::unique_ptr<EngineBackend>(const LoadConfig&, const std::string&, bool)>;
 
   Inkling2HostServe(const ServeConfig& config, LineSink sink, EngineFactory factory = nullptr)
       : sink_(std::move(sink)) {
     LoadConfig lc;
     lc.checkpoint = config.checkpoint;
     std::string draft_path;
+    bool tree = false;
     lc.prefill_rows = -1;
     int short_streams = 0;
     int short_ctx = 0;
@@ -1183,6 +1184,8 @@ class Inkling2HostServe final : public ServeBackend {
         lc.context = ParseStrictIntArg(require_val("--ctx"), 1, crucible::inkling2::kInkling2Mini.max_context, "--ctx");
       } else if (flag == "--streams") {
         streams_ = ParseStrictIntArg(require_val("--streams"), 1, kInkling2MaxServeStreams, "--streams");
+      } else if (flag == "--dflash-tree") {
+        tree = true;
       } else if (flag == "--dflash") {
         const auto path = require_val("--dflash");
         if (!factory || !draft_path.empty() || path.empty() || path.starts_with("--") || path.size() > 4096 ||
@@ -1200,6 +1203,9 @@ class Inkling2HostServe final : public ServeBackend {
             ParseStrictIntArg(require_val("--short-ctx"), 1, crucible::inkling2::kInkling2Mini.max_context, "--short-ctx");
       }
     }
+    if (tree && (draft_path.empty() || streams_ != 1)) {
+      throw ServeEnded(CRUCIBLE_E_INVALID_ARGUMENT, 2, "inkling2: --dflash-tree requires --dflash and --streams 1");
+    }
     if (short_streams > 0 && short_streams >= streams_) {
       throw ServeEnded(CRUCIBLE_E_INVALID_ARGUMENT, 2,
                        "inkling2 serve: --short-streams must be strictly less than --streams");
@@ -1209,7 +1215,7 @@ class Inkling2HostServe final : public ServeBackend {
                        "inkling2 serve: --short-ctx requires --short-streams > 0");
     }
     try {
-      engine_ = factory ? factory(lc, draft_path) : std::make_unique<Inkling2HostEngine>(lc);
+      engine_ = factory ? factory(lc, draft_path, tree) : std::make_unique<Inkling2HostEngine>(lc);
       SessionConfig sc;
       sc.slots = streams_;
       session_ = engine_->CreateSession(sc);
