@@ -3,12 +3,13 @@
 Each file has a pinned revision, size and sha256. The download uses the standard library only, sends no token, and moves a
 file to its name only after the check. The Flash-Next sidecar has its own step (steps.py)."""
 import hashlib
-import os
-import secrets
+import json
+import struct
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import urlsplit
 
-from .files import OutsideRoots
+from .files import OutsideRoots, new_file
 
 HUB = "https://huggingface.co"
 RATE_BYTES_S = 60_000_000      # the most that one download takes from the network
@@ -72,9 +73,17 @@ TRUNK = Source(
      PinnedFile("trunk.safetensors.index.json", 86_123, "4a781d83a9418ba0feb57074394c07d2a2badd3b7f9a9f30d651d1878564b849"),
      MISTRAL_LICENSE_FILE))
 
-# The 11 base tensors that the Qwen4 conversion reads (tools/qwen4_heretic_sidecar.py fetch-base, BASE_SHA256).
+# The 11 base tensors that the Qwen4 conversion reads (BASE_SHA256 of tools/qwen4_heretic_sidecar.py). The revision fixes
+# the place of each tensor, so no index is read: (layer, shard, first byte).
+QWEN4_BASE_REPO = "Qwen/Qwen4-35B-A3B"
+QWEN4_BASE_REVISION = "849378c8db0d4537b7c6731738147378729d8920"
 QWEN4_BASE_FILE = "qwen4-base-shared-down.safetensors"
 QWEN4_BASE_SHA256 = "9ef82be71334d8ccdb1d78e6e3b22e9a3bfbd73b0320748f905ad2c090b8aab9"
+QWEN4_BASE_SHAPE = (2048, 512)  # BF16
+QWEN4_BASE_TENSORS = (
+    (20, 31, 223_861_184), (21, 32, 2_676_963_192), (22, 32, 2_718_283_640), (23, 32, 2_741_450_616),
+    (24, 33, 586_578_968), (25, 33, 657_095_768), (26, 33, 731_807_192), (27, 33, 746_552_792), (28, 33, 816_153_944),
+    (29, 33, 902_629_080), (30, 31, 262_990_272))
 
 ABLATIONS = {
     "nemochonk": Ablation(NEMOCHONK_ABL, "abliteration_edit.safetensors",
@@ -122,28 +131,34 @@ def complete(source, folder, quick=False):
 
 
 def _hub(env):
+    """The address of the hub. The value of HF_ENDPOINT can hold a password, so no message shows it."""
     base = (env.get("HF_ENDPOINT") or HUB).rstrip("/")
-    if not base.startswith("https://"):
-        raise SidecarFailed("HF_ENDPOINT must start with https://.")
+    try:
+        parts = urlsplit(base)
+        good = parts.scheme == "https" and parts.hostname and "@" not in parts.netloc and not (parts.query or parts.fragment)
+    except ValueError:
+        good = False
+    if not good:
+        raise SidecarFailed("HF_ENDPOINT must be an https:// address with no user name and no password.")
     return base
 
 
-def _download(host, box, url, f, folder):
-    """One file: a new temporary file in FOLDER, the check, then the move. The final name never holds unchecked bytes."""
-    tmp = folder / f".{f.name}.{secrets.token_hex(8)}.part"
-    try:
-        with box.open_out(tmp, "xb") as out:
-            status, written = host.http.download(url, out, timeout=60, limit=f.size, rate=RATE_BYTES_S)
-            out.flush()
-            os.fsync(out.fileno())
-        if status != 200 or written < f.size:
-            reason = f"HTTP {status}" if status not in (0, 200, 206) else f"{written} of {f.size} bytes"
-            raise SidecarFailed(f"the download of {f.name} stopped ({reason}). Check the network, then run setup again.")
-        if not pinned(tmp, f.sha256, f.size):
-            raise SidecarFailed(f"{f.name} does not have the pinned sha256 {f.sha256[:16]}... The download was removed.")
-        box.replace(tmp, folder / f.name)
-    finally:
-        box.unlink(tmp, missing_ok=True)
+def _get(host, url, out, name, size, start=None):
+    """Write SIZE bytes of URL to OUT, from byte START when it is given."""
+    end = None if start is None else start + size - 1
+    status, written = host.http.download(url, out, start, end, timeout=60, limit=size, rate=RATE_BYTES_S)
+    if status != (200 if start is None else 206) or written != size:
+        reason = f"HTTP {status}" if status not in (0, 200, 206) else f"{written} of {size} bytes"
+        raise SidecarFailed(f"the download of {name} stopped ({reason}). Check the network, then run setup again.")
+
+
+def _save(box, path, sha256, fill):
+    """Make PATH with FILL(file). The final name never holds unchecked bytes."""
+    with new_file(box.check(path.parent) / path.name) as out:
+        fill(out)
+        out.flush()
+        if not pinned(out.name, sha256):
+            raise SidecarFailed(f"{path.name} does not have the pinned sha256 {sha256[:16]}... The download was removed.")
 
 
 def fetch(host, box, source, folder):
@@ -163,27 +178,41 @@ def fetch(host, box, source, folder):
         if free < need:
             raise SidecarFailed(f"{folder} needs {need / 1e9:.1f} GB of free disk, and {free / 1e9:.1f} GB is free.")
         for f in missing:
-            _download(host, box, f"{base}/{source.repo}/resolve/{source.revision}/{f.path}", f, folder)
+            url = f"{base}/{source.repo}/resolve/{source.revision}/{f.path}"
+            _save(box, folder / f.name, f.sha256, lambda out, f=f, url=url: _get(host, url, out, f.name, f.size))
     except (OSError, OutsideRoots) as exc:
         raise SidecarFailed(f"cannot write {folder}: {exc}") from None
     return True
 
 
-def _run_tool(host, s, box, log, argv, want, sha256):
-    """Run tools/qwen4_heretic_sidecar.py ARGV. WANT must then be a plain file with SHA256."""
-    if pinned(want, sha256):
+def qwen4_base_header():
+    """The safetensors header of the base file: the pinned sha256 covers these bytes too."""
+    size = 2 * QWEN4_BASE_SHAPE[0] * QWEN4_BASE_SHAPE[1]
+    header = {"__metadata__": {"source": f"{QWEN4_BASE_REPO}@{QWEN4_BASE_REVISION}", "tool": "tools/qwen4_heretic_sidecar.py"}}
+    for i, (layer, _, _) in enumerate(QWEN4_BASE_TENSORS):
+        header[f"model.language_model.layers.{layer}.mlp.shared_expert.down_proj.weight"] = {
+            "dtype": "BF16", "shape": list(QWEN4_BASE_SHAPE), "data_offsets": [i * size, (i + 1) * size]}
+    text = json.dumps(header, separators=(",", ":")).encode()
+    return struct.pack("<Q", len(text)) + text
+
+
+def fetch_qwen4_base(host, box, path):
+    """Range-read the base tensors (23 MB) into the file PATH. Raises SidecarFailed."""
+    path = Path(path)
+    if pinned(path, QWEN4_BASE_SHA256):
         return
-    from .launch import process_env
-    box.unlink(want, missing_ok=True)  # a link here would send the output of the tool to another file
-    argv = [str(s.venv_python), str(s.repo / "tools/qwen4_heretic_sidecar.py"), *map(str, argv)]
-    # The files are public: the tool sends no saved Hugging Face token.
-    env = process_env(host.env, {"HF_HUB_DISABLE_IMPLICIT_TOKEN": "1"})
-    res = host.runner.run(argv, cwd=s.repo, env=env, log=log)
-    if res.rc == 0 and pinned(want, sha256):
-        return
-    box.unlink(want, missing_ok=True)
-    raise SidecarFailed(f"{Path(want).name} was not made with the pinned sha256 (log: {s.work / 'abliterated.log'}). "
-                        + res.out[-300:])
+    base = f"{_hub(host.env)}/{QWEN4_BASE_REPO}/resolve/{QWEN4_BASE_REVISION}"
+    size = 2 * QWEN4_BASE_SHAPE[0] * QWEN4_BASE_SHAPE[1]
+
+    def fill(out):
+        out.write(qwen4_base_header())
+        for _, shard, start in QWEN4_BASE_TENSORS:
+            _get(host, f"{base}/model-{shard:05d}-of-00033.safetensors", out, path.name, size, start)
+    try:
+        box.mkdir(path.parent)
+        _save(box, path, QWEN4_BASE_SHA256, fill)
+    except (OSError, OutsideRoots) as exc:
+        raise SidecarFailed(f"cannot write {path}: {exc}") from None
 
 
 def install_ablation(host, s, box, open_log):
@@ -195,9 +224,15 @@ def install_ablation(host, s, box, open_log):
         return
     base = folder / QWEN4_BASE_FILE
     delta = folder / abl.source.files[0].name
+    fetch_qwen4_base(host, box, base)
+    argv = [str(s.venv_python), str(s.repo / "tools/qwen4_heretic_sidecar.py"), "convert", str(delta), str(base), str(folder),
+            "--pack", abl.pack, "--sidecar-only"]
     try:
-        log = open_log()
-        _run_tool(host, s, box, log, ["fetch-base", base], base, QWEN4_BASE_SHA256)
-        _run_tool(host, s, box, log, ["convert", delta, base, folder, "--pack", abl.pack], s.ablation_file, abl.sha256)
+        res = host.runner.run(argv, cwd=s.repo, log=open_log())
+        if res.rc == 0 and pinned(s.ablation_file, abl.sha256):
+            return
+        box.unlink(s.ablation_file, missing_ok=True)
     except (OSError, OutsideRoots) as exc:
         raise SidecarFailed(f"cannot write {folder}: {exc}") from None
+    raise SidecarFailed(f"{abl.file} was not made with the pinned sha256 (log: {s.work / 'abliterated.log'}). "
+                        + res.out[-300:])

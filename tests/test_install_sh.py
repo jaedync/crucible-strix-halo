@@ -443,6 +443,11 @@ class NoModelByDefaultTest(InstallTestCase):
                 self.assertEqual(r.returncode, 2, self.out(r))
                 self.assertIn(words, self.out(r))
                 self.assertEqual(self.w.calls("curl"), [])
+        for args in (("--pack", "4.18", *abliterated), ("--pack", "4.05", *trunk), ("--setup", "--pack", "4.05", *trunk)):
+            with self.subTest(args=args):
+                r = self.w.install(*args, script=script)
+                self.assertEqual(r.returncode, 2, self.out(r))
+                self.assertEqual(self.w.calls("curl"), [])
         for model, flags in (("nemochonk", abliterated + trunk), ("qwen4", abliterated), ("qwen4-5.05", abliterated),
                              ("flash-next", abliterated), ("glm5", ("--abliterated", "no", "--nemo-trunk", "stock"))):
             with self.subTest(model=model, flags=flags):

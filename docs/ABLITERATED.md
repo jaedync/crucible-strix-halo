@@ -322,8 +322,8 @@ the exactness of Qwen4 FP8, batched serving and `CRUCIBLE_SPEC_SPAN`, see
 
 2. Read the 11 base shared-expert tensors (23 MB, range reads of
    `Qwen/Qwen4-35B-A3B` at revision `849378c8db0d4537b7c6731738147378729d8920`).
-   The shared-expert mapping needs them. The tool needs the Python packages
-   `numpy` and `huggingface_hub`:
+   The shared-expert mapping needs them. The tool needs the Python package
+   `numpy`:
 
    ```sh
    python3 tools/qwen4_heretic_sidecar.py fetch-base ~/models/ablation/qwen4-base-shared-down.safetensors
@@ -339,7 +339,8 @@ the exactness of Qwen4 FP8, batched serving and `CRUCIBLE_SPEC_SPAN`, see
    ```
 
    The tool writes a file only when its sha256 is the value that the engine
-   pins for that pack. It also writes an identity file (b = 0) for tests.
+   pins for that pack. It also writes an identity file (b = 0) for tests;
+   `--sidecar-only` leaves that file out.
    For the KL reference, add `--test-files` (FP8 only). Then the tool also
    writes the routed-only file. A release engine refuses that file.
 

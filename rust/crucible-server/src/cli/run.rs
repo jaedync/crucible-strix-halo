@@ -264,15 +264,10 @@ fn check_trunk<S: Startup>(m: &mut Main<S>, raw: &str, is_nemo: bool) -> Result<
         return Err(m.error("--trunk is only supported for NemoChonk checkpoints"));
     }
     let trunk = m.expanduser(raw).map_err(Flow::Raise)?;
-    if trunk.is_empty() || trunk.len() > 4096 || trunk.chars().any(char::is_control) {
-        return Err(m.error("--trunk must be a valid directory path"));
-    }
     let dir = m.fs(&trunk);
-    if let Some(fault) = super::nemochonk::trunk_fault(&dir) {
+    let exact = m.s.env("CRUCIBLE_EXACT");
+    if let Some(fault) = super::nemochonk::trunk_option_fault(&trunk, &dir, exact.as_deref()) {
         return Err(m.error(&fault));
-    }
-    if m.s.env("CRUCIBLE_EXACT").as_deref() == Some("1") {
-        return Err(m.error("--trunk needs CRUCIBLE_EXACT=0"));
     }
     Ok(normalize_path(&dir.to_string_lossy()))
 }

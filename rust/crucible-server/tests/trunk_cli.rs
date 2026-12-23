@@ -121,16 +121,23 @@ fn an_alias_with_a_wrong_trunk_stops_before_the_download() {
     let s = Scratch::new("alias");
     let good = trunk(&s.0);
     let absent = s.0.join("absent");
+    let (good, absent) = (good.to_str().unwrap(), absent.to_str().unwrap());
+    let long = "x".repeat(4097);
     let bin = env!("CARGO_BIN_EXE_crucible");
-    for (alias, dir, want) in [
-        ("qwen4", good.as_path(), "--trunk is only supported for NemoChonk"),
-        ("nemochonk", absent.as_path(), "--trunk must be an existing directory"),
+    for (alias, dir, exact, want) in [
+        ("qwen4", good, "0", "--trunk is only supported for NemoChonk"),
+        ("nemochonk", absent, "0", "--trunk must be an existing directory"),
+        ("nemochonk", good, "1", "--trunk needs CRUCIBLE_EXACT=0"),
+        ("nemochonk", long.as_str(), "0", "--trunk must be a valid directory path"),
+        ("nemochonk", "a\nb", "0", "--trunk must be a valid directory path"),
+        ("nemochonk", "", "0", "has no trunk.safetensors"),
     ] {
         let hub = s.0.join("hub");
         let out = Command::new(bin)
-            .args(["serve", alias, "--no-update-check", "--offline", "--trunk", dir.to_str().unwrap()])
+            .args(["serve", alias, "--no-update-check", "--offline", "--trunk", dir])
             .env("HF_HUB_CACHE", &hub)
-            .env_remove("CRUCIBLE_EXACT")
+            .env("CRUCIBLE_EXACT", exact)
+            .current_dir(&s.0)
             .output()
             .expect("spawn crucible");
         let err = String::from_utf8_lossy(&out.stderr);

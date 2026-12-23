@@ -30,10 +30,12 @@ NGRAM16_QUESTION = "Build the 16-bit n-gram table now? (y/N)"
 ABL_REPO = "andrevp/Qwen3.8-Flash-Next-exl3-3.05bpw-heretic"
 ABL_REVISION = "da2b870f01da36c6601557bc386d0d45c51b36fc"
 ABL_FILE = "abliteration.safetensors"
+ABL_BYTES = 745_632
 ABL_LICENSE = "Qwen Community License 1.0"
 # The LICENSE file at ABL_REVISION. Condition 1 of the license: the notice goes with every copy, so setup keeps it next to
 # the sidecar and next to the 4.05 copy.
 ABL_LICENSE_FILE = "LICENSE"
+ABL_LICENSE_BYTES = 3235
 ABL_LICENSE_SHA256 = "a0dc422560841fd68e06d974907f8b4c709bca44a67daad2b528437bdf676c08"
 ABL_SOURCE_FOLDER = "andrevp-heretic-da2b870"
 ABL_405_FOLDER = "andrevp-heretic-405"
@@ -44,8 +46,16 @@ ABL_SHA256 = {
     "3.05": "05f77ae18082de58b31fb645f52ec5689dce22820add8bb81439e06f01998e5f",
     "4.05": "1bb0d4132a5798d2a7da7820b65af1e5d37e39a0cf5726f1986be924f2678baa",
 }
-ABL_SELECT = ('A client selects the mode for one request with the model name crucible-abliterated, or with the body field '
-              '"crucible_ablate": true. Every other request gets the stock model.')
+
+
+def flashnext_source():
+    return sidecars.Source(ABL_REPO, ABL_REVISION, ABL_LICENSE, ABL_SOURCE_FOLDER, (
+        sidecars.PinnedFile(ABL_FILE, ABL_BYTES, ABL_SHA256["3.05"]),
+        sidecars.PinnedFile(ABL_LICENSE_FILE, ABL_LICENSE_BYTES, ABL_LICENSE_SHA256)))
+
+
+ABL_SELECT = ('A client selects the mode for one request with the model ID that ends in -ablit (<model>-ablit), or with the '
+              'body field "crucible_ablate": true on the stock model ID. Every other request gets the stock model.')
 ABL_ROWS = (
     "refusals, 25 harmful prompts: stock 25 of 25, abliterated 0 of 25",
     "refusals, 10 benign prompts: stock 6 of 10, abliterated 0 of 10",
@@ -100,7 +110,7 @@ def _abl_text(alias, work, rows):
 
 
 ABL_TEXTS = {
-    "nemochonk": _abl_text("nemochonk", "Setup downloads 1.04 MB and checks its sha256.", NEMOCHONK_ABL_ROWS),
+    "nemochonk": _abl_text("nemochonk", "Setup downloads 1.03 MB and checks its sha256.", NEMOCHONK_ABL_ROWS),
     **{alias: _abl_text(alias, "Setup downloads 17.6 MB, reads 23 MB of the base model, makes the sidecar in a Python "
                                "environment (.venv) and checks its sha256.", rows)
        for alias, rows in QWEN4_ABL_ROWS.items()},

@@ -7,7 +7,7 @@ import unittest
 from unittest import mock
 from pathlib import Path
 
-from crucible_cli_fakes import FakePrompt, FakeRunner, ROOT, flash_build, flash_next, make_repo, wire  # noqa: E402
+from crucible_cli_fakes import FakeHttp, FakePrompt, FakeRunner, ROOT, flash_build, flash_next, make_repo, wire  # noqa: E402
 
 from crucible_cli import cli, doctor, launch, options  # noqa: E402
 from crucible_cli.commands import command_text  # noqa: E402
@@ -179,27 +179,30 @@ SIDE_405 = b"fake heretic sidecar 4.05 header"
 LICENSE_TEXT = b"Qwen Community License 1.0\n(test copy)\n"
 
 
-class AblRunner(NgramRunner):
-    """hf download of the sidecar writes a fake file; tools/ablation_pack.py writes the fake 4.05 copy."""
+class AblHttp(FakeHttp):
+    """Serves the sidecar and its license text, as the pinned revision does."""
 
-    def __init__(self, *a, source=SIDE_305, license=LICENSE_TEXT, **kw):
+    def __init__(self, source=SIDE_305, license=LICENSE_TEXT):
+        super().__init__()
+        self.files = {options.ABL_FILE: source, "LICENSE": license}
+        self.downloads = []
+
+    def download(self, url, out, start=None, end=None, timeout=600, limit=None, rate=None):
+        self.downloads.append(url)
+        data = self.files[url.rsplit("/", 1)[1]]
+        out.write(data)
+        return 200, len(data)
+
+
+class AblRunner(NgramRunner):
+    """tools/ablation_pack.py writes the fake 4.05 copy."""
+
+    def __init__(self, *a, **kw):
         super().__init__(*a, **kw)
-        self.source = source
-        self.license = license
         self.abl_calls = []
 
     def run(self, argv, cwd=None, env=None, log=None, echo=False):
         argv = [str(a) for a in argv]
-        if Path(argv[0]).name == "hf" and options.ABL_REPO in argv:
-            self.calls.append(argv)
-            self.abl_calls.append(argv)
-            out = Path(argv[argv.index("--local-dir") + 1])
-            out.mkdir(parents=True, exist_ok=True)
-            (out / options.ABL_FILE).write_bytes(self.source)
-            if "LICENSE" in argv:
-                (out / "LICENSE").write_bytes(self.license)
-            from crucible_cli.host import Result
-            return Result(0, "")
         if len(argv) > 1 and argv[1].endswith("tools/ablation_pack.py"):
             self.calls.append(argv)
             self.abl_calls.append(argv)
@@ -226,12 +229,14 @@ class AbliteratedTest(Base):
         patcher = mock.patch.object(options, "ABL_SHA256", {"3.05": pins["source"], "4.05": pins["4.05"]})
         patcher.start()
         self.addCleanup(patcher.stop)
-        lic = mock.patch.object(options, "ABL_LICENSE_SHA256", hashlib.sha256(LICENSE_TEXT).hexdigest())
-        lic.start()
-        self.addCleanup(lic.stop)
+        for name, value in (("ABL_LICENSE_SHA256", hashlib.sha256(LICENSE_TEXT).hexdigest()),
+                            ("ABL_BYTES", len(SIDE_305)), ("ABL_LICENSE_BYTES", len(LICENSE_TEXT))):
+            lic = mock.patch.object(options, name, value)
+            lic.start()
+            self.addCleanup(lic.stop)
 
-    def run_setup(self, argv, runner=None, **machine):
-        host = wire(self.t, runner=runner or AblRunner(), **machine)
+    def run_setup(self, argv, http=None, **machine):
+        host = wire(self.t, runner=AblRunner(), http=http or AblHttp(), **machine)
         return self.setup(argv, host=host)
 
     def test_default_is_no_and_the_engine_gets_no_word(self):
@@ -245,9 +250,10 @@ class AbliteratedTest(Base):
     def test_yes_on_the_4_05_pack_downloads_the_pinned_file_repackages_it_and_starts_in_request_mode(self):
         code, host, out = self.run_setup(["--yes", "--abliterated", "yes"])
         self.assertEqual(code, 0, out)
-        dl, pack = host.runner.abl_calls
-        self.assertEqual(dl[dl.index("--revision") + 1], options.ABL_REVISION)
-        self.assertIn(options.ABL_FILE, dl)
+        [pack] = host.runner.abl_calls
+        self.assertEqual(host.http.downloads, [
+            f"https://huggingface.co/{options.ABL_REPO}/resolve/{options.ABL_REVISION}/{name}"
+            for name in (options.ABL_FILE, "LICENSE")])
         self.assertIn("repackage", pack)
         self.assertEqual(pack[pack.index("--pack") + 1], "405")
         env = host.runner.spawned[0]["env"]
@@ -257,17 +263,18 @@ class AbliteratedTest(Base):
         serve = (self.repo / ".crucible/serve.sh").read_text()
         self.assertIn("CRUCIBLE_ABLATE_MODE=request", serve)
         # how a client selects the mode
-        self.assertIn("-abliterated", out)
+        self.assertIn("<model>-ablit", out)
+        self.assertNotIn("crucible-abliterated", out)
         self.assertIn("crucible_ablate", out)
 
     def test_yes_on_the_3_05_pack_uses_the_download_as_it_is(self):
         code, host, out = self.run_setup(["--yes", "--abliterated", "yes", "--pack", "3.05"])
         self.assertEqual(code, 0, out)
-        self.assertEqual(len(host.runner.abl_calls), 1)
+        self.assertEqual((len(host.http.downloads), host.runner.abl_calls), (2, []))
         self.assertTrue(host.runner.spawned[0]["env"]["CRUCIBLE_ABLATE"].endswith(options.ABL_FILE))
 
     def test_a_download_with_another_sha256_is_refused_and_removed(self):
-        code, host, out = self.run_setup(["--yes", "--abliterated", "yes"], runner=AblRunner(source=b"something else"))
+        code, host, out = self.run_setup(["--yes", "--abliterated", "yes"], http=AblHttp(source=b"x" * len(SIDE_305)))
         self.assertEqual(code, 1)
         self.assertIn("sha256", out)
         self.assertEqual(host.runner.spawned, [])
@@ -277,25 +284,33 @@ class AbliteratedTest(Base):
         """Qwen Community License 1.0, condition 1: the notice goes with every copy (license read of Nov 12)."""
         code, host, out = self.run_setup(["--yes", "--abliterated", "yes"])
         self.assertEqual(code, 0, out)
-        dl = host.runner.abl_calls[0]
-        self.assertIn("LICENSE", dl)
         root = self.t / "home/.local/share/crucible/ablation"
         self.assertEqual((root / options.ABL_SOURCE_FOLDER / "LICENSE").read_bytes(), LICENSE_TEXT)
         self.assertEqual((root / options.ABL_405_FOLDER / "LICENSE").read_bytes(), LICENSE_TEXT)
 
     def test_a_license_text_with_another_sha256_is_refused(self):
-        code, host, out = self.run_setup(["--yes", "--abliterated", "yes"], runner=AblRunner(license=b"other terms"))
+        code, host, out = self.run_setup(["--yes", "--abliterated", "yes"], http=AblHttp(license=b"x" * len(LICENSE_TEXT)))
         self.assertEqual(code, 1, out)
         self.assertIn("LICENSE", out)
         self.assertEqual(host.runner.spawned, [])
-
 
     def test_a_second_run_does_not_download_again(self):
         self.assertEqual(self.run_setup(["--yes", "--abliterated", "yes"])[0], 0)
         code, host, out = self.run_setup(["--yes"])
         self.assertEqual(code, 0, out)
-        self.assertEqual(host.runner.abl_calls, [])
+        self.assertEqual((host.http.downloads, host.runner.abl_calls), ([], []))
         self.assertEqual(host.runner.spawned[0]["env"]["CRUCIBLE_ABLATE_MODE"], "request")
+
+    def test_a_link_at_a_file_of_the_step_is_replaced(self):
+        root = self.t / "home/.local/share/crucible/ablation"
+        victim = self.t / "victim"
+        victim.write_bytes(b"mine")
+        for folder, name in ((options.ABL_SOURCE_FOLDER, options.ABL_FILE), (options.ABL_SOURCE_FOLDER, "LICENSE"),
+                             (options.ABL_405_FOLDER, "LICENSE")):
+            (root / folder).mkdir(parents=True, exist_ok=True)
+            (root / folder / name).symlink_to(victim)
+        code, host, out = self.run_setup(["--yes", "--abliterated", "yes"])
+        self.assertEqual(victim.read_bytes(), b"mine", out)
 
     def test_no_turns_it_off(self):
         self.assertEqual(self.run_setup(["--yes", "--abliterated", "yes"])[0], 0)

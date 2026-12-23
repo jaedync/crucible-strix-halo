@@ -680,8 +680,9 @@ plan_model() {
     if [ "$none" = 1 ] || [ "$(model_field "$a" 4)" = - ]; then
       check_flash_options "$a"
     fi
-    check_sidecar_options "$a"
   fi
+  [ "$none" = 0 ] || check_sidecar_options none
+  [ -z "$MODEL" ] || check_sidecar_options "$MODEL"
   check_state_dir_yarn
   for a in "${PASS[@]}"; do
     case "$a" in

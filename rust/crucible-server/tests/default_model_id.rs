@@ -13,7 +13,7 @@ use crucible_server::error::Res;
 use crucible_server::listener::Server;
 use crucible_server::request::Request;
 use crucible_server::service::{Log, Service, ServiceOptions};
-use crucible_server::traits::{Backend, Job, JobRef, StreamState, Tokenizer};
+use crucible_server::traits::{Backend, Job, JobRef, SamplingLimits, StreamState, Tokenizer};
 use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Write};
@@ -418,7 +418,9 @@ impl Job for StubJob {
     }
 }
 
+#[derive(Default)]
 struct StubBackend {
+    arch: Option<&'static str>,
     ablate: bool,
     loop_req: bool,
     last_models: Mutex<Vec<(String, bool, i64)>>,
@@ -449,6 +451,13 @@ impl Backend for StubBackend {
     fn fatal(&self) -> Value {
         Value::Null
     }
+    fn output_sampling_ready(&self) -> bool {
+        self.arch.is_some()
+    }
+    fn sampling_limits(&self) -> SamplingLimits {
+        let think_moe_top_k_max = if self.arch.is_some() { 32 } else { 0 };
+        SamplingLimits { arch: self.arch.map(Into::into), think_moe_top_k_max, ..Default::default() }
+    }
     fn ablate_request(&self) -> bool {
         self.ablate
     }
@@ -478,6 +487,9 @@ impl Backend for StubBackend {
 
 struct StubTokenizer;
 impl Tokenizer for StubTokenizer {
+    fn think_end_id(&self) -> Value {
+        Value::Int(35)
+    }
     fn has(&self, _name: &str) -> bool {
         false
     }
@@ -525,8 +537,42 @@ fn http_json(port: u16, method: &str, path: &str, body: Option<&str>) -> (u16, V
 }
 
 #[test]
+fn the_nemochonk_alias_takes_the_prime_modes_on_each_route() {
+    let id = "nemochonk-nano-95b-a7b-preview";
+    let backend = Arc::new(StubBackend { arch: Some("nemochonk"), ablate: true, ..Default::default() });
+    let mut opt = ServiceOptions { model: id.into(), model_name: id.into(), ..ServiceOptions::default() };
+    opt.model_aliases = vec!["crucible".into(), "nemochonk".into()];
+    let svc = Arc::new(Service::new(backend.clone(), Arc::new(StubTokenizer), opt, None, None, Arc::new(NullLog)));
+    let modes = ["", "-ablit", "-prime", "-prime-ablit"];
+    assert_eq!(svc.advertised_models(), modes.map(|mode| format!("{id}{mode}")));
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().unwrap().port();
+    let server = Server::new(svc);
+    let serving = server.clone();
+    let thread = std::thread::spawn(move || serving.serve(listener));
+    for (route, fields) in [
+        ("/v1/chat/completions", r#""messages":[{"role":"user","content":"hi"}],"max_tokens":4"#),
+        ("/v1/responses", r#""input":"hi","max_output_tokens":4"#),
+        ("/v1/messages", r#""messages":[{"role":"user","content":"hi"}],"max_tokens":4"#),
+    ] {
+        for mode in ["", "-prime", "-canon", "-ablit", "-prime-ablit"] {
+            let body = format!(r#"{{"model":"nemochonk{mode}",{fields}}}"#);
+            let (st, resp) = http_json(port, "POST", route, Some(&body));
+            assert_eq!(st, 200, "{route} {mode}: {resp:?}");
+            let ablate = backend.last_models.lock().unwrap().last().unwrap().1;
+            assert_eq!(ablate, mode.ends_with("-ablit"), "{route} {mode}");
+        }
+        let (st, _) = http_json(port, "POST", route, Some(&format!(r#"{{"model":"qwen4-prime",{fields}}}"#)));
+        assert_eq!(st, 404, "{route}");
+    }
+    server.stop.store(true, Ordering::SeqCst);
+    let _ = TcpStream::connect(("127.0.0.1", port));
+    thread.join().expect("join server");
+}
+
+#[test]
 fn http_v1_models_and_crucible_backwards_compat_across_all_endpoints() {
-    let backend = Arc::new(StubBackend { ablate: true, loop_req: true, last_models: Mutex::new(vec![]) });
+    let backend = Arc::new(StubBackend { ablate: true, loop_req: true, ..Default::default() });
     let mut opt = ServiceOptions {
         model: "qwen4-35b-a3b".into(),
         model_name: "qwen4-35b-a3b".into(),
@@ -677,7 +723,7 @@ fn http_v1_models_and_crucible_backwards_compat_across_all_endpoints() {
 
 #[test]
 fn explicit_model_id_rejects_unaliased_crucible_with_404() {
-    let backend = Arc::new(StubBackend { ablate: false, loop_req: false, last_models: Mutex::new(vec![]) });
+    let backend = Arc::new(StubBackend::default());
     let opt = ServiceOptions {
         model: "my-custom-id".into(),
         model_name: "qwen4-35b-a3b".into(),
@@ -738,7 +784,7 @@ fn crucible_ablated_and_looped_aliases_report_400_on_stock_only_engine_and_zero_
     assert_eq!(ckpt_idx, Some(3));
     assert_eq!(filtered[3], "/models/qwen4");
 
-    let backend = Arc::new(StubBackend { ablate: false, loop_req: false, last_models: Mutex::new(vec![]) });
+    let backend = Arc::new(StubBackend::default());
     let mut opt = ServiceOptions {
         model: "qwen3.8-flash-next".into(),
         model_name: "qwen3.8-flash-next".into(),

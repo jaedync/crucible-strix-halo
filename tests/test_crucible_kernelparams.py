@@ -492,7 +492,7 @@ class SetupTest(SetupBase):
         self.grub_machine(host)
         host.lines = []
         cli.main(["setup", "--state-dir", str(self.t / "home/states"), "--pack", "4.05", "--models-dir", str(self.repo / "models"),
-                  "--port", "8790", "--service", "no", "--bind", "127.0.0.1"], host=host, repo=self.repo)
+                  "--port", "8790", "--service", "no", "--bind", "127.0.0.1", "--abliterated", "no"], host=host, repo=self.repo)
         self.assertEqual(host.runner.root_calls, [])
         self.assertFalse(any("yes" in q for q in host.prompt.asked))
 

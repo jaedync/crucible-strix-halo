@@ -317,6 +317,24 @@ mod tests {
     }
 
     #[test]
+    fn each_catalog_alias_names_a_model_of_its_family() {
+        for (family, alias, catalog_family) in [
+            (ModelFamily::NemoChonk, "nemochonk", "nemochonk"),
+            (ModelFamily::Qwen4Moe, "qwen4", "qwen4"),
+            (ModelFamily::FlashNext, "flash-next", "flashnext"),
+            (ModelFamily::Glm, "glm5", "glm5next"),
+            (ModelFamily::DeepseekV41, "deepseek", "deepseekv41"),
+            (ModelFamily::Inkling, "inkling2", "inkling2"),
+        ] {
+            assert_eq!(family.catalog_alias(), Some(alias));
+            assert_eq!(super::super::catalog::find_alias(alias).map(|e| e.family), Some(catalog_family));
+        }
+        for family in [ModelFamily::Qwen4Dense, ModelFamily::Hy4, ModelFamily::Unknown] {
+            assert_eq!(family.catalog_alias(), None);
+        }
+    }
+
+    #[test]
     fn checked_follows_the_request_ranges() {
         let ok = PyDefaults::checked(vec![
             ("temperature".into(), Field::Num(Num::Int(1))),

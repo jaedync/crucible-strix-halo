@@ -24,8 +24,10 @@ from crucible_cli.http import Http  # noqa: E402
 BODY = {"abliteration_edit.safetensors": b"nemochonk edit", "LICENSE.md": b"mistral terms", "LICENSE": b"apache terms",
         "delta/qwen4-35b-a3b-heretic-delta.safetensors": b"qwen4 delta",
         "trunk.safetensors": b"trunk weights " * 9, "trunk.safetensors.index.json": b'{"weight_map": {}}'}
-BASE = b"qwen4 base tensors"
+BASE = b"t" * 2 * 2 * 1  # one base tensor of the shape (2, 1)
 MADE = {"408": b"sidecar 4.08", "505": b"sidecar 5.05"}
+REAL_TRUNK = sidecars.TRUNK
+REAL_HEADER = sidecars.qwen4_base_header()
 IDS = ["nemochonk-nano-95b-a7b-preview", "nemochonk-nano-95b-a7b-preview-prime"]
 
 
@@ -44,14 +46,19 @@ class HubHttp(FakeHttp):
     def __init__(self, change=None, status=None, ids=IDS):
         super().__init__()
         self.change, self.status, self.ids = change or {}, status or {}, ids
-        self.downloads = []
+        self.downloads, self.ranges = [], []
 
     def download(self, url, out, start=None, end=None, timeout=600, limit=None, rate=None):
         self.downloads.append(url)
         assert rate == 60_000_000 and limit is not None, "each sidecar download has the rate and the size limit"
         path = re.fullmatch(r"https://[^/]+/[^/]+/[^/]+/resolve/[0-9a-f]{40}/(.+)", url).group(1)
+        self.ranges.append((path, start, end))
         if path in self.status:
             return self.status[path], 0
+        if start is not None:
+            data = self.change.get("base", BASE)
+            out.write(data)
+            return 206, len(data)
         data = self.change.get(path, BODY[path])
         if len(data) > limit:
             return 413, 0
@@ -64,26 +71,21 @@ class HubHttp(FakeHttp):
 
 
 class HereticRunner(FakeRunner):
-    """tools/qwen4_heretic_sidecar.py as a fake that writes the base file and the sidecar of the pack."""
+    """tools/qwen4_heretic_sidecar.py convert as a fake that writes the sidecar of the pack."""
 
-    def __init__(self, made=None, base=BASE):
+    def __init__(self, made=None):
         super().__init__()
-        self.made, self.base = made or MADE, base
+        self.made = made or MADE
         self.tool = []
-        self.tool_env = []
 
     def run(self, argv, cwd=None, env=None, log=None, echo=False):
         argv = [str(a) for a in argv]
         if len(argv) < 2 or not argv[1].endswith("tools/qwen4_heretic_sidecar.py"):
             return super().run(argv, cwd=cwd, env=env, log=log, echo=echo)
         self.tool.append(argv[2:])
-        self.tool_env.append(env)
-        if argv[2] == "fetch-base":
-            Path(argv[3]).write_bytes(self.base)
-        else:
-            pack = argv[argv.index("--pack") + 1]
-            name = {"408": "exl3-4.08bpw-hq", "505": "exl3-5.05bpw"}[pack]
-            (Path(argv[5]) / f"qwen4-heretic-davetha-{name}.safetensors").write_bytes(self.made[pack])
+        pack = argv[argv.index("--pack") + 1]
+        name = {"408": "exl3-4.08bpw-hq", "505": "exl3-5.05bpw"}[pack]
+        (Path(argv[5]) / f"qwen4-heretic-davetha-{name}.safetensors").write_bytes(self.made[pack])
         return Result(0, "ok")
 
 
@@ -99,10 +101,13 @@ class Sidecars(Case):
                 ("ABLATIONS", {"nemochonk": replace(real["nemochonk"], source=nemo, sha256=nemo.files[0].sha256),
                                "qwen4": replace(real["qwen4"], source=qwen, sha256=sha(MADE["408"])),
                                "qwen4-5.05": replace(real["qwen4-5.05"], source=qwen, sha256=sha(MADE["505"]))}),
-                ("TRUNK", small(sidecars.TRUNK)), ("QWEN4_BASE_SHA256", sha(BASE))):
+                ("TRUNK", small(sidecars.TRUNK)), ("QWEN4_BASE_SHAPE", (2, 1)),
+                ("QWEN4_BASE_SHA256", None)):
             patcher = mock.patch.object(sidecars, name, value)
             patcher.start()
             self.addCleanup(patcher.stop)
+        # The cleanup of the patcher above restores the real pin.
+        sidecars.QWEN4_BASE_SHA256 = sha(sidecars.qwen4_base_header() + BASE * len(sidecars.QWEN4_BASE_TENSORS))
         self.data = self.t / "home/.local/share/crucible"
 
     def host(self, kb=HOSTS["128 GB"], **kw):
@@ -152,12 +157,11 @@ class AbliteratedModelsTest(Sidecars):
                 folder = self.data / "ablation" / abl.source.folder
                 self.assertEqual(host.runner.tool[-1], [
                     "convert", str(folder / "qwen4-35b-a3b-heretic-delta.safetensors"),
-                    str(folder / sidecars.QWEN4_BASE_FILE), str(folder), "--pack", pack])
+                    str(folder / sidecars.QWEN4_BASE_FILE), str(folder), "--pack", pack, "--sidecar-only"])
                 self.assertEqual((folder / abl.file).read_bytes(), MADE[pack])
                 self.assertIn(f"--ablate {folder / abl.file}", self.serve())
-                self.assertEqual({env["HF_HUB_DISABLE_IMPLICIT_TOKEN"] for env in host.runner.tool_env}, {"1"})
-        self.assertEqual([c[0] for c in host.runner.tool], ["convert"], "the second pack uses the same downloads")
-        self.assertEqual(host.http.downloads, [])
+                self.assertEqual([c[0] for c in host.runner.tool], ["convert"])
+        self.assertEqual(host.http.downloads, [], "the second pack uses the same downloads")
 
     def test_off_by_default_and_a_second_run_keeps_the_choice(self):
         for alias in ("nemochonk", "qwen4", "qwen4-5.05"):
@@ -196,8 +200,8 @@ class AbliteratedModelsTest(Sidecars):
         self.assertFalse(self.build(model="flash-next-4.18").abliterated)
 
     def test_a_conversion_with_another_sha256_stops_the_setup(self):
-        for runner in (HereticRunner(base=b"other"), HereticRunner(made={"408": b"other"})):
-            code, host, out = self.setup("--yes", "--model", "qwen4", "--abliterated", "yes", runner=runner)
+        for kw in ({"http": HubHttp(change={"base": b"xxxx"})}, {"runner": HereticRunner(made={"408": b"other"})}):
+            code, host, out = self.setup("--yes", "--model", "qwen4", "--abliterated", "yes", **kw)
             self.assertEqual((code, host.runner.spawned), (1, []), out)
             self.assertIn("pinned sha256", out)
             self.assertIn("--abliterated no", out)
@@ -223,14 +227,15 @@ class AbliteratedModelsTest(Sidecars):
         self.assertNotIn("FAIL", out)
 
     def test_the_question_names_the_cost_and_enter_means_no(self):
-        for alias, words in (("nemochonk", ("1.04 MB", "18 of 20", "72.71", "Mistral 5")), ("qwen4", ("17.6 MB", "0.0707", "Apache-2.0")),
+        for alias, words in (("nemochonk", ("1.03 MB", "18 of 20", "72.71", "Mistral 5")), ("qwen4", ("17.6 MB", "0.0707", "Apache-2.0")),
                              ("qwen4-5.05", ("0.0431",))):
             with self.subTest(alias=alias):
                 prompt = FakePrompt()
                 code, host, out = self.ask("--model", alias, prompt=prompt)
                 self.assertEqual(code, 0, out)
                 self.assertIn(options.ABL_QUESTION, prompt.asked)
-                for word in (*words, "Responsibility", "default no"):
+                self.assertNotIn("crucible-abliterated", out)
+                for word in (*words, "Responsibility", "default no", "<model>-ablit"):
                     self.assertIn(word, out)
                 self.assertFalse(self.config()["abliterated"])
                 prompt = FakePrompt()
@@ -362,11 +367,11 @@ class FetchTest(Sidecars):
 
     def test_a_stopped_run_keeps_the_checked_files_and_removes_its_temporary_file(self):
         class Stop(HubHttp):
-            def download(self, url, out, **kw):
+            def download(self, url, out, *args, **kw):
                 if url.endswith("index.json"):
                     out.write(b"part")
                     raise KeyboardInterrupt
-                return super().download(url, out, **kw)
+                return super().download(url, out, *args, **kw)
         with self.assertRaises(KeyboardInterrupt):
             self.fetch(http=Stop())
         self.assertEqual([p.name for p in self.folder.iterdir()], ["trunk.safetensors"])
@@ -398,23 +403,72 @@ class FetchTest(Sidecars):
 
     def test_the_mirror_must_use_https_and_its_password_is_not_shown(self):
         login = "user:hunter2" + "@"
-        out = self.refused("https://", env={"HF_ENDPOINT": f"http://{login}mirror.example"})
-        self.assertNotIn("hunter2", out)
-        out = self.refused("HTTP 404", env={"HF_ENDPOINT": f"https://{login}mirror.example/"},
-                           http=HubHttp(status={"trunk.safetensors": 404}))
-        self.assertNotIn("hunter2", out)
+        for bad in (f"http://{login}mirror.example", f"https://{login}mirror.example/", "http://mirror.example", "https://",
+                    "https://mirror.example/?token=hunter2", "https://[bad", "mirror.example"):
+            http = HubHttp()
+            self.assertNotIn("hunter2", self.refused("no password", env={"HF_ENDPOINT": bad}, http=http))
+            self.assertEqual(http.downloads, [])
         _, host = self.fetch(env={"HF_ENDPOINT": "https://mirror.example/"})
         self.assertTrue(all(u.startswith("https://mirror.example/jaedynch/") for u in host.http.downloads))
 
     def test_the_pins_are_full_and_the_licenses_are_there(self):
-        for source in (sidecars.NEMOCHONK_ABL, sidecars.QWEN4_DELTA):
+        for source in (sidecars.NEMOCHONK_ABL, sidecars.QWEN4_DELTA, REAL_TRUNK, options.flashnext_source()):
             self.assertRegex(source.revision, r"^[0-9a-f]{40}$")
             self.assertTrue(any(f.name.startswith("LICENSE") for f in source.files))
             for f in source.files:
                 self.assertRegex(f.sha256, r"^[0-9a-f]{64}$")
 
 
+class Qwen4BaseTest(Sidecars):
+    """The base tensors of the Qwen4 conversion: the same download rules as each other sidecar file."""
+
+    def base(self, http=None, env=None):
+        host = self.host(http=http or HubHttp())
+        host.env.update(env or {})
+        self.path = self.data / "ablation/x" / sidecars.QWEN4_BASE_FILE
+        sidecars.fetch_qwen4_base(host, Sandbox([self.data / "ablation"]), self.path)
+        return host
+
+    def test_each_tensor_is_one_range_of_the_pinned_size(self):
+        host = self.base()
+        self.assertEqual(host.http.ranges, [
+            (f"model-{shard:05d}-of-00033.safetensors", start, start + len(BASE) - 1)
+            for _, shard, start in sidecars.QWEN4_BASE_TENSORS])
+        self.assertEqual([p.name for p in self.path.parent.iterdir()], [self.path.name])
+        self.assertEqual(self.base().http.downloads, [])
+
+    def test_a_bad_mirror_is_refused_when_the_delta_is_there(self):
+        self.assertEqual(self.setup("--yes", "--model", "qwen4", "--abliterated", "yes")[0], 0)
+        folder = self.build(model="qwen4").ablation_file.parent
+        self.build(model="qwen4").ablation_file.unlink()
+        (folder / sidecars.QWEN4_BASE_FILE).unlink()
+        host = self.host()
+        host.env["HF_ENDPOINT"] = "http://user:hunter2" + "@127.0.0.1:9"
+        code, host, out = self.setup("--yes", host=host)
+        self.assertEqual((code, host.http.downloads, host.runner.tool), (1, [], []), out)
+        self.assertIn("HF_ENDPOINT", out)
+        self.assertNotIn("hunter2", out)
+
+    def test_a_failure_leaves_no_file_and_a_link_is_replaced(self):
+        shard = "model-00032-of-00033.safetensors"
+        for http in (HubHttp(change={"base": b"xxxx"}), HubHttp(change={"base": b"x"}), HubHttp(status={shard: 200})):
+            with self.assertRaises(sidecars.SidecarFailed):
+                self.base(http=http)
+            self.assertEqual(list(self.path.parent.iterdir()), [])
+        victim = self.t / "victim"
+        victim.write_bytes(b"mine")
+        self.path.symlink_to(victim)
+        self.base()
+        self.assertFalse(self.path.is_symlink())
+        self.assertEqual(victim.read_bytes(), b"mine")
+
+
 class PinsTest(unittest.TestCase):
+    def test_the_base_header_is_the_header_of_the_tool(self):
+        # The base file of 2026-12-05 (sha256 9ef82be7...) has 23,070,323 bytes: this header and 11 tensors.
+        self.assertEqual(len(REAL_HEADER) + 11 * 2 * 2048 * 512, 23_070_323)
+        self.assertIn(b"layers.20.mlp.shared_expert.down_proj.weight", REAL_HEADER)
+
     def test_the_pins_are_the_pins_of_the_engine_the_tool_and_the_guide(self):
         guide = (ROOT / "docs/ABLITERATED.md").read_text()
         tool = (ROOT / "tools/qwen4_heretic_sidecar.py").read_text()

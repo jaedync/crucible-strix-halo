@@ -76,6 +76,15 @@ pub fn check_snapshot(root: &Path) -> Result<(), String> {
 /// The files that the engine reads from a full-k54 trunk directory. The engine checks their content.
 pub const TRUNK_FILES: [&str; 2] = ["trunk.safetensors", "trunk.safetensors.index.json"];
 
+/// The reason that `text` (after the home expansion) cannot be a `--trunk` value, or None. DIR is its absolute path and
+/// EXACT is the value of CRUCIBLE_EXACT. Both the check before the download and the check at the start use it.
+pub fn trunk_option_fault(text: &str, dir: &Path, exact: Option<&str>) -> Option<String> {
+    if text.is_empty() || text.len() > 4096 || text.chars().any(char::is_control) {
+        return Some("--trunk must be a valid directory path".into());
+    }
+    trunk_fault(dir).or_else(|| (exact == Some("1")).then(|| "--trunk needs CRUCIBLE_EXACT=0".into()))
+}
+
 /// The reason that `dir` cannot be a `--trunk` directory, or None.
 pub fn trunk_fault(dir: &Path) -> Option<String> {
     if !dir.is_dir() {

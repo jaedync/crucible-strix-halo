@@ -410,27 +410,13 @@ class Setup:
                 raise StepFailed(f"{exc} To go on without it, use --abliterated no.") from None
             note = f"checked by sha256: {s.ablation_file}"
         else:
-            src_dir = s.ablation_dir / options.ABL_SOURCE_FOLDER
-            src = src_dir / options.ABL_FILE
-            if not settings_mod.ablation_ready(s, src, "3.05"):
-                self.box.mkdir(src_dir)
-                argv = [str(s.venv / "bin" / "hf"), "download", options.ABL_REPO, options.ABL_FILE,
-                        options.ABL_LICENSE_FILE, "--revision", options.ABL_REVISION, "--local-dir", str(src_dir)]
-                res = h.runner.run(argv, cwd=s.repo, log=self._log("abliterated.log"))
-                if res.rc != 0:
-                    raise StepFailed(f"the download of the sidecar stopped (log: {s.work / 'abliterated.log'}). "
-                                     "Run setup again, or use --abliterated no. " + res.out[-200:])
-                if not settings_mod.ablation_ready(s, src, "3.05"):
-                    if src.exists() and not src.is_symlink():
-                        self.box.remove(src)
-                    raise StepFailed(f"the sidecar from {options.ABL_REPO} does not have the pinned sha256 "
-                                     f"{options.ABL_SHA256['3.05'][:16]}... The file was removed. Use --abliterated no.")
-            lic = src_dir / options.ABL_LICENSE_FILE
-            if not _sha_ok(lic, options.ABL_LICENSE_SHA256):
-                if lic.exists() and not lic.is_symlink():
-                    self.box.remove(lic)
-                raise StepFailed(f"the LICENSE file of {options.ABL_REPO} is missing or does not have the pinned sha256 "
-                                 f"{options.ABL_LICENSE_SHA256[:16]}... (the {options.ABL_LICENSE}). Use --abliterated no.")
+            source = options.flashnext_source()
+            src_dir = s.ablation_dir / source.folder
+            src, lic = src_dir / options.ABL_FILE, src_dir / options.ABL_LICENSE_FILE
+            try:
+                sidecars.fetch(h, self.box, source, src_dir)
+            except sidecars.SidecarFailed as exc:
+                raise StepFailed(f"{exc} To go on without it, use --abliterated no.") from None
             if s.pack == "4.05":
                 out = s.ablation_file.parent
                 self.box.mkdir(out)
@@ -675,14 +661,6 @@ class Setup:
                 h.runner.terminate(pid)
                 self.box.remove(s.work / "server.pid")
         return note
-
-
-def _sha_ok(path, want):
-    """True when PATH is a plain file with the sha256 WANT."""
-    try:
-        return not path.is_symlink() and path.is_file() and settings_mod.file_sha256(path) == want
-    except OSError:
-        return False
 
 
 def stop(host, s):

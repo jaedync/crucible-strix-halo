@@ -839,7 +839,8 @@ fn precheck_trunk(args: &[String], entry: Option<&catalog::CatalogEntry>) -> Res
         return Err(format!("--trunk is only supported for NemoChonk checkpoints, not {}", entry.alias));
     }
     let dir = resolve_cli_path(&raw)?;
-    super::nemochonk::trunk_fault(Path::new(&dir)).map_or(Ok(()), Err)
+    let exact = std::env::var("CRUCIBLE_EXACT").ok();
+    super::nemochonk::trunk_option_fault(&dir, Path::new(&dir), exact.as_deref()).map_or(Ok(()), Err)
 }
 
 /// Resolve a path option such as `--dsv41-expert-store` the way `run.rs` resolves `m.expanduser` + `m.fs`: expand a
