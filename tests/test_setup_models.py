@@ -635,6 +635,32 @@ class SetupFlowTest(Case):
         self.assertIn("Listen address", prompt.asked)
         self.assertIn("http://169.254.1.2:8790", "\n".join(host.lines))
 
+    def test_interactive_saved_lan_bind_with_api_key_preserves_auth_on_enter(self):
+        add_engine(self.repo, *FAMILIES)
+        self.assertEqual(
+            self.main(self.host(HOSTS["64 GB"]), "setup", "--yes", "--model", "qwen4", "--bind", "169.254.1.2", "--api-key"),
+            0,
+        )
+        prompt = FakePrompt()
+        host = self.host(HOSTS["64 GB"], prompt=prompt)
+        host.is_tty = True
+        code = self.main(host, "setup", "--model", "qwen4", "--service", "no")
+        self.assertEqual(code, 0, "\n".join(host.lines))
+        self.assertIn("Use an API key?", prompt.asked)
+        self.assertIsNotNone(self.config()["api_key_file"])
+        self.assertIn("--api-key-file", self.serve())
+
+    def test_interactive_saved_ipv6_loopback_preserved_on_enter(self):
+        add_engine(self.repo, *FAMILIES)
+        self.assertEqual(self.main(self.host(HOSTS["64 GB"]), "setup", "--yes", "--model", "qwen4", "--bind", "::1"), 0)
+        prompt = FakePrompt()
+        host = self.host(HOSTS["64 GB"], prompt=prompt)
+        host.is_tty = True
+        code = self.main(host, "setup", "--dry-run", "--model", "qwen4", "--service", "no")
+        self.assertEqual(code, 0, "\n".join(host.lines))
+        self.assertNotIn("Listen address", prompt.asked)
+        self.assertIn("http://[::1]:8790", "\n".join(host.lines))
+
     def test_interactive_asks_sidecars_before_folders_port_and_network(self):
         add_engine(self.repo, *FAMILIES)
         for alias, sidecar_q in (("nemochonk", "Turn on the abliterated mode"),

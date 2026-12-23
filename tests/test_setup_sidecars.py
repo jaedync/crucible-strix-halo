@@ -271,13 +271,20 @@ class AbliteratedModelsTest(Sidecars):
     def test_sidecar_prompt_copy_is_concise_and_links_docs(self):
         for alias in ("nemochonk", "qwen4", "qwen4-5.05", "flash-next"):
             text = options.ablation_text(alias)
-            self.assertLessEqual(len(text.splitlines()), 6, (alias, text))
+            lines = text.splitlines()
+            self.assertLessEqual(len(lines), 8, (alias, text))
+            for line in lines:
+                self.assertLessEqual(len(line), 80, f"{alias} line exceeds 80 cols ({len(line)}): {line!r}")
             self.assertIn("docs/ABLITERATED.md", text, alias)
             self.assertNotIn("October 2026", text, alias)
-        self.assertLessEqual(len(options.NGRAM16_TEXT.splitlines()), 4, options.NGRAM16_TEXT)
+        self.assertIn("10,721", options.ablation_text("flash-next"))
+        for label, text, max_lines in (("ngram16", options.NGRAM16_TEXT, 5), ("trunk", options.TRUNK_TEXT, 4)):
+            lines = text.splitlines()
+            self.assertLessEqual(len(lines), max_lines, (label, text))
+            for line in lines:
+                self.assertLessEqual(len(line), 80, f"{label} line exceeds 80 cols ({len(line)}): {line!r}")
         self.assertIn("docs/NGRAM16.md", options.NGRAM16_TEXT)
         self.assertNotIn("Not measured:", options.NGRAM16_TEXT)
-        self.assertLessEqual(len(options.TRUNK_TEXT.splitlines()), 4, options.TRUNK_TEXT)
         self.assertIn("docs/models/nemochonk.md", options.TRUNK_TEXT)
 
 

@@ -10,15 +10,14 @@ NGRAM16_BYTES = 102_400_496_832
 NGRAM16_SHA256 = "71205584be130551594a3e1f43949f47c576a3cc65486f1e51f4e7ba45fa42be"
 NGRAM16_PEAK_GB = 207                            # the 104.3 GB download and the 102.4 GB file, before the download is deleted
 NGRAM16_ROWS = (
-    "KL 5.7% lower (95% CI 1.2 to 9.9%)",
-    "4-stream 32K decode 1.3% slower",
-    "code with speculation 2.2% faster",
-    "serial decode (-0.1%) and 32K prefill (+0.4%) flat",
+    "4.05 pack (5 A/B pairs): KL 5.7% lower (95% CI 1.2 to 9.9%);",
+    "4-stream 32K decode 1.3% slower; code with speculation 2.2% faster;",
+    "serial decode (-0.1%) and 32K prefill (+0.4%) flat.",
 )
 NGRAM16_TEXT = (
-    f"16-bit n-gram table (optional, default no; docs/NGRAM16.md):\n"
-    f"  Downloads 104.3 GB and builds a 102.4 GB SSD file ({NGRAM16_PEAK_GB} GB peak disk, ~26 min, SHA-256 verified).\n"
-    "  Measured (4.05 pack, 5 A/B pairs): " + "; ".join(NGRAM16_ROWS) + "."
+    "16-bit n-gram table (optional, default no; docs/NGRAM16.md):\n"
+    f"  104.3 GB download -> 102.4 GB SSD file ({NGRAM16_PEAK_GB} GB peak, ~26 min, SHA-256).\n"
+    + "\n".join(f"  {row}" for row in NGRAM16_ROWS)
 )
 NGRAM16_QUESTION = "Build the 16-bit n-gram table now? (y/N)"
 
@@ -52,36 +51,34 @@ def flashnext_source():
 
 ABL_SELECT = 'Select per request with <model>-ablit or "crucible_ablate": true. Stock stays the default.'
 ABL_ROWS = (
-    "refusals: 25 of 25 -> 0 harmful, 6 of 10 -> 0 benign",
-    "KL 0.0206 -> 0.0248, top-1 94.87% -> 94.42% (896 pos)",
-    "decode 2.7% slower, 32K prefill 1.3% slower; 2 malformed tool calls in 2,337 turns",
+    "4.05 pack: 25 of 25 -> 0 harmful, 6 of 10 -> 0 benign refusals;",
+    "KL 0.0206 -> 0.0248, top-1 94.87% -> 94.42% (896 pos); decode 2.7% slower,",
+    "32K prefill 1.3% slower; 2 malformed calls in 2,337 (none in 10,721 stock).",
 )
-RESPONSIBILITY = "Responsibility: answers requests stock refuses. Use on your own machine or add your own controls."
+RESPONSIBILITY = "Responsibility: answers prompts stock refuses. Use locally or add controls."
 ABL_TEXT = (
     "Abliterated mode (optional, default no; docs/ABLITERATED.md):\n"
-    f"  Sidecar: {ABL_REPO}@{ABL_REVISION[:7]} (746 KB, {ABL_LICENSE}, SHA-256 verified).\n"
+    f"  Sidecar: {ABL_REPO}@{ABL_REVISION[:7]}\n"
+    f"  (746 KB, {ABL_LICENSE}, SHA-256 verified).\n"
     '  Use per request: <model>-ablit or "crucible_ablate": true.\n'
-    "  4.05 pack: " + "; ".join(ABL_ROWS) + ".\n"
-    "  " + RESPONSIBILITY
+    + "\n".join(f"  {row}" for row in ABL_ROWS)
+    + f"\n  {RESPONSIBILITY}"
 )
 ABL_QUESTION = "Turn on the abliterated mode (stock stays the default)? (y/N)"
 
 # The rows of docs/ABLITERATED.md for the models of sidecars.ABLATIONS.
 NEMOCHONK_ABL_ROWS = (
-    "refusals (low effort): 18 of 20 -> 0 harmful, 1 of 10 -> 0 benign",
-    "KL 0.0330, 91.32% top-1 (288 pos)",
-    "decode 94.42 -> 94.12 tok/s (+1.13 pp acceptance, spec=3)",
+    "Low effort: 18 of 20 -> 0 harmful, 1 of 10 -> 0 benign refusals;",
+    "KL 0.0330, 91.32% top-1 (288 pos); decode 94.42 -> 94.12 tok/s (+1.13 pp).",
 )
 QWEN4_ABL_ROWS = {
     "qwen4": (
-        "refusals (no thinking): 96 of 100 -> 0 harmful, 7 of 20 -> 0 benign",
-        "KL 0.0707 -> 0.0625 (5,132 pos)",
-        "benign answers 37% longer",
+        "No thinking: 96 of 100 -> 0 harmful, 7 of 20 -> 0 benign refusals;",
+        "KL 0.0707 -> 0.0625 (5,132 pos); benign answers 37% longer.",
     ),
     "qwen4-5.05": (
-        "refusals (no thinking): 94 of 100 -> 0 harmful, 7 of 20 -> 0 benign",
-        "KL 0.0431 -> 0.0411 (5,132 pos)",
-        "benign answers 37% longer",
+        "No thinking: 94 of 100 -> 0 harmful, 7 of 20 -> 0 benign refusals;",
+        "KL 0.0431 -> 0.0411 (5,132 pos); benign answers 37% longer.",
     ),
 }
 
@@ -90,10 +87,11 @@ def _abl_text(alias, work, rows):
     source = sidecars.ABLATIONS[alias].source
     return (
         "Abliterated mode (optional, default no; docs/ABLITERATED.md):\n"
-        f"  Sidecar: {source.repo}@{source.revision[:7]} ({work}, {source.license}, SHA-256 verified).\n"
+        f"  Sidecar: {source.repo}@{source.revision[:7]}\n"
+        f"  ({work}, {source.license}, SHA-256 verified).\n"
         '  Use per request: <model>-ablit or "crucible_ablate": true.\n'
-        "  Measured: " + "; ".join(rows) + ".\n"
-        "  " + RESPONSIBILITY
+        + "\n".join(f"  {row}" for row in rows)
+        + f"\n  {RESPONSIBILITY}"
     )
 
 
@@ -111,8 +109,8 @@ def ablation_text(alias):
 # --nemo-trunk: docs/models/nemochonk.md.
 TRUNK_TEXT = (
     "NemoChonk trunk weights (default stock; docs/models/nemochonk.md):\n"
-    f"  full-k54: {sidecars.TRUNK.size / 1e9:.2f} GB ({sidecars.TRUNK.repo}@{sidecars.TRUNK.revision[:7]}, "
-    f"{sidecars.TRUNK.license}).\n"
-    "  Trade-off: 27% lower KL divergence (12,288 tokens), about 8.5% slower single-stream decode."
+    f"  full-k54: {sidecars.TRUNK.size / 1e9:.2f} GB ({sidecars.TRUNK.repo}@{sidecars.TRUNK.revision[:7]},\n"
+    f"  {sidecars.TRUNK.license}).\n"
+    "  Trade-off: 27% lower KL (12,288 tokens), ~8.5% slower 1-stream decode."
 )
 TRUNK_QUESTION = "Trunk weights (stock or full-k54)"

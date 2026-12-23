@@ -361,7 +361,7 @@ def _ask_settings(args, host, repo):
         while other not in ("yes", "y", "no", "n"):
             other = ask("Will other machines use this server?", other_default).strip().lower()
         if other in ("no", "n"):
-            args.bind = "127.0.0.1"
+            args.bind = probe.bind if keyfile.is_loopback(probe.bind) else "127.0.0.1"
         else:
             # Do not guess a LAN interface or silently leave remote access on loopback.
             default = probe.bind if not keyfile.is_loopback(probe.bind) else ""
@@ -375,9 +375,10 @@ def _ask_settings(args, host, repo):
                     host.out(str(error))
                     args.bind = ask("Listen address", default).strip()
     if args.api_key is None and keyfile.is_private_bind(args.bind) and not keyfile.is_loopback(args.bind):
-        answer = ask("Use an API key?", "no").strip().lower()
+        key_default = "yes" if probe.api_key_file is not None else "no"
+        answer = ask("Use an API key?", key_default).strip().lower()
         while answer not in ("yes", "y", "no", "n"):
-            answer = ask("Use an API key?", "no").strip().lower()
+            answer = ask("Use an API key?", key_default).strip().lower()
         args.api_key = answer in ("yes", "y")
 
 
