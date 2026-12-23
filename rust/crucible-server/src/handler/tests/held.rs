@@ -122,7 +122,13 @@ fn run(
     client: impl FnOnce(TcpStream) -> String,
 ) -> Reply {
     let scratch = Scratch::new();
-    let mut options = fake_options(&[("FAKE_COMMAND_LOG", &scratch.file("commands")), ("FAKE_APPEND", append)]);
+    // A client that leaves is seen between two events, so its engine must not finish the answer first.
+    let delay = if tokenizer.gate.is_some() { "0.2" } else { "0" };
+    let mut options = fake_options(&[
+        ("FAKE_COMMAND_LOG", &scratch.file("commands")),
+        ("FAKE_APPEND", append),
+        ("FAKE_DELAY", delay),
+    ]);
     options.output_timeout = 30.0;
     let started = start(options);
     let service = Service::new(

@@ -91,6 +91,11 @@ inline BatchedServeCommand ParseBatchCommand(const std::string& line, int contex
     if (fields != std::set<std::string>{"op", "request_id", "request"} || !command.request_id ||
         (!command.request && !command.refusal))
       throw std::runtime_error("open requires a positive request ID and an explicit spec request");
+  } else if (command.op == "append") {
+    // Without a request, the held slot decodes on. With one, the slot goes on with a longer token list.
+    const bool lift = fields == std::set<std::string>{"op", "request_id"};
+    if (!command.request_id || (!lift && fields != std::set<std::string>{"op", "request_id", "request"}))
+      throw std::runtime_error("append requires a positive request_id and takes only a request");
   } else if (command.op == "step" || command.op == "verify_step" || command.op == "prefill_batch") {
     const auto& ids = command.request_ids;
     if (fields != std::set<std::string>{"op", "request_ids"} || ids.empty() ||
@@ -131,7 +136,7 @@ inline BatchedServeCommand ParseBatchCommand(const std::string& line, int contex
   } else if (command.op == "close" || command.op == "prefill" || command.op == "spec_step") {
     if (fields != std::set<std::string>{"op", "request_id"} || !command.request_id)
       throw std::runtime_error("close and prefill require a positive request ID");
-  } else throw std::runtime_error("batch op must be open, prefill, prefill_batch, step, verify_step, spec_step, stage, ping, kv_pool_status, kv_pool_release, or close");
+  } else throw std::runtime_error("batch op must be open, append, prefill, prefill_batch, step, verify_step, spec_step, stage, ping, kv_pool_status, kv_pool_release, or close");
   return command;
 }
 }  // namespace crucible

@@ -465,6 +465,21 @@ class QsaUnifiedKvController {
   // sequence cannot grow further.
   QsaCommitResult CommitDecodeTokens(int slot, std::span<const int32_t> committed_tokens,
                                      bool allow_preempt = true) {
+    return Grow(slot, committed_tokens, allow_preempt, /*written=*/true);
+  }
+
+  // Adds prompt tokens to a live slot. Their rows run later, so no block becomes shared before CanonicalizeCompleted
+  // sees its rows. A full pool returns false: the slot and its peers stay as they were.
+  bool ExtendPrompt(int slot, std::span<const int32_t> tokens) {
+    const bool ceiling = pressure_ceiling_;
+    if (!SlotActive(slot) || tokens.empty()) return false;
+    if (Grow(slot, tokens, /*allow_preempt=*/false, /*written=*/false).outcome == QsaCommitOutcome::Ok) return true;
+    pressure_ceiling_ = ceiling;
+    return false;
+  }
+
+ private:
+  QsaCommitResult Grow(int slot, std::span<const int32_t> committed_tokens, bool allow_preempt, bool written) {
     QsaCommitResult out;
     auto& entry = slots_.at(size_t(slot));
     if (!entry.active || committed_tokens.empty()) return out;
@@ -556,15 +571,20 @@ class QsaUnifiedKvController {
     }
 
     entry.token_count += committed_tokens.size();
-    entry.written_tokens = entry.token_count;
-    entry.generated_tokens += committed_tokens.size();
-    if (entry.cache_control == "auto" && prev_tokens / kKvPageTokens != entry.token_count / kKvPageTokens)
+    if (written) {
+      entry.written_tokens = entry.token_count;
+      entry.generated_tokens += committed_tokens.size();
+    } else {
+      entry.prompt_tokens = entry.token_count;
+    }
+    if (written && entry.cache_control == "auto" && prev_tokens / kKvPageTokens != entry.token_count / kKvPageTokens)
       kv_pool_->CanonicalizeCompletedBlocks(entry.pool_seq_id, entry.token_count / kKvPageTokens);
     BindIfChanged(slot, entry, kv_pool_->GetPageTableView(entry.pool_seq_id));
     TouchHighUsageIfNeeded();
     return out;
   }
 
+ public:
   // Returns active slot indices sorted in ascending admit_order (oldest first for strict LIFO).
   std::vector<int> ActiveSlotsByAdmitOrder(std::span<const int> candidate_slots) const {
     std::vector<int> out(candidate_slots.begin(), candidate_slots.end());

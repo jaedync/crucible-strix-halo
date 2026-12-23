@@ -43,7 +43,7 @@ class RecoverableOpenError : public std::invalid_argument {
 inline bool IsRecoverableBatchError(const std::exception& error, std::string_view op, bool poisoned) {
   // A failed capacity probe never owns a device slot.
   return !poisoned && (op == "pd_reserve" ||
-                       (op == "open" && dynamic_cast<const RecoverableOpenError*>(&error) != nullptr));
+                       ((op == "open" || op == "append") && dynamic_cast<const RecoverableOpenError*>(&error) != nullptr));
 }
 
 // A speculative request's draft counters over its whole life (BatchSpecDecoder): drafts proposed and accepted, and
@@ -119,6 +119,7 @@ struct BatchEvent {
   bool paused = false;
   bool pool_limit = false;
   std::string pause_reason;
+  bool held = false;  // the request reached its pause_at: the slot waits for an append or a close
 };
 
 // The done event's structured-output counters (numbers only); empty for a request with no constraint, so its done
@@ -514,6 +515,9 @@ struct BatchSpecHooks {
   std::function<std::string(const ServeRequest&)> check;
   std::function<void(uint64_t id, int slot, const ServeRequest&, size_t cached)> open;
   // Runs after each prompt chunk [start, start+rows); `bulk` marks the GEMM prefill path.
+  // Optional: the request goes on in its slot with a longer prompt (BatchSession::Append). The rows below `live` are
+  // unchanged. Without it the draft state starts again, as after a restore of `live` rows.
+  std::function<void(uint64_t id, int slot, const ServeRequest&, size_t live)> extend;
   std::function<void(uint64_t id, size_t start, int rows, bool bulk)> chunk;
   // Optional: multi-slot prefill batch warm-up reading trunk stacks from the last PrefillBatch at `offset`.
   // When `skip_warm` is true (high-concurrency AR mode), only the final carry row is copied and MTP warm-up is skipped.
@@ -1082,6 +1086,71 @@ class BatchSession {
     return PrefillToFirstEvent(id);
   }
 
+  // Lets a held request decode on to its max_tokens. No row runs.
+  void ReleaseHold(uint64_t id) {
+    SettlePrompt();
+    RequireHealthy();
+    Request& state = HeldRequest(id);
+    state.held = false;
+    state.pause_at = 0;
+    state.output.clear();
+  }
+
+  // Continues a held request in its slot with `request`, whose tokens are the prompt, the output so far, and more. The
+  // live rows are those of a finished turn that the next prompt repeats (session replay), so the prefill of the other
+  // rows starts as after a slot resume. The last output token has no row yet, so at least two rows are left to run.
+  // Every refusal (RecoverableOpenError) comes before the first state change: the request stays held.
+  std::vector<BatchEvent> Append(uint64_t id, const ServeRequest& request) {
+    SettlePrompt();
+    RequireHealthy();
+    const Request& old = HeldRequest(id);
+    const int slot = old.slot;
+    const uint64_t generation = old.generation;
+    const size_t prompt = old.options.ids.size(), live = prompt + old.count - 1;
+    CheckAppend(old, request);
+    ValidateRequest(request);
+    if (!RequestFitsContext(request.ids.size(), request.max_tokens, contexts_[size_t(slot)]))
+      throw RecoverableOpenError("append exceeds the context of the held slot");
+    auto grammar = OpenConstraint(request);
+    engine_.SelectStream(slot);
+    if constexpr (requires { engine_.Length(); })
+      if (size_t(engine_.Length()) != live) throw RecoverableOpenError("the held slot has rows after its last token");
+    const int replay = old.spec && spec_.replay ? spec_.replay(id) : 0;
+    const bool guarded = old.options.cache_tail == "guard", spec = old.spec;
+    auto state = std::make_unique<Request>(id, slot, generation, request, std::move(grammar));
+    state->cached = state->cursor = live;
+    state->replay = state->tail_replay = replay;
+    state->from_tail = state->slot_resume = state->header_tried = true;
+    state->cold_plan = false;
+    state->tail_guarded = guarded;
+    state->diag.miss = "none";
+    const bool grown = DeviceUpdate([&] {
+      if (kv_pool_ && !kv_pool_->ExtendPrompt(slot, std::span<const int>(request.ids).subspan(live))) return false;
+      if (cache_.request) cache_.request(id);
+      Request& owned = *state;
+      active_.at(id) = std::move(state);
+      if (cache_.expect && CanSaveTail(owned.options))
+        cache_.expect(owned.options, slot, owned.options.ids.size() +
+                                           std::min(size_t(std::max(owned.options.max_tokens, 0)), kTailExpectRows));
+      if constexpr (requires { engine_.BindImages(engine_.ActiveSequence(), owned.options.images, size_t{0}, true); }) {
+        owned.vision = engine_.BindImages(engine_.ActiveSequence(), owned.options.images, live, true);
+        owned.vision_slices = engine_.VisionSlicesLeft(engine_.ActiveSequence());
+      }
+      if (spec && owned.spec && spec_.extend) {
+        spec_.extend(id, slot, owned.options, live);
+      } else {
+        if (spec) spec_.close(id);
+        if (owned.spec) spec_.open(id, slot, owned.options, live);
+      }
+      return true;
+    });
+    if (!grown) throw RecoverableOpenError("kv_pool_busy: unified KV pool active pages full");
+    BatchEvent opened{id, generation, {}, false, false, request.ids.size()};
+    opened.slot_context = contexts_[size_t(slot)];
+    opened.cached_tokens = live;
+    return {opened};
+  }
+
   // every Frontier point as (slot, buffer index, point), the longest of each slot first. A stopping engine
   // writes them to disk before the held tails (BatchPrefixCache::FlushToDisk).
   std::vector<std::tuple<int, int, SlotCheckpoint>> FrontierPoints() const {
@@ -1169,7 +1238,8 @@ class BatchSession {
     bool prefill_aborted = false;
     PrefillBetween between{every, [&] {
       std::vector<uint64_t> live;
-      for (const uint64_t decoder : decoders) if (active_.contains(decoder)) live.push_back(decoder);
+      for (const uint64_t decoder : decoders)
+        if (active_.contains(decoder) && !active_.at(decoder)->held) live.push_back(decoder);
       if (live.empty()) return;
       auto events = VerifyEvents(live, CheckVerify(live));
       SaveTails(&events);
@@ -1706,6 +1776,7 @@ class BatchSession {
     for (uint64_t id : ids) {
       if (!unique.insert(id).second || !active_.contains(id) || active_.at(id)->last < 0)
         throw std::invalid_argument("batch step contains a duplicate or inactive request");
+      RequireNotHeld(id);
       if (active_.at(id)->spec && (!spec_.commit || !spec_.packed))
         throw std::invalid_argument("this worker decodes a speculative request only with spec_step");
     }
@@ -1913,6 +1984,7 @@ class BatchSession {
     for (uint64_t id : ids) {
       if (!unique.insert(id).second || !active_.contains(id) || active_.at(id)->last < 0)
         throw std::invalid_argument("verify step contains a duplicate or inactive request");
+      RequireNotHeld(id);
       speculative.push_back(active_.at(id)->spec);
       if (speculative.back() && (!spec_.propose || !spec_.accept || !spec_.settle))
         throw std::invalid_argument("this worker has no packed verification");
@@ -1979,7 +2051,7 @@ class BatchSession {
         if (!state.spec) continue;
         group.push_back(ids[i]);
         lasts.push_back(state.last);
-        remaining.push_back(size_t(state.options.max_tokens) - state.count);
+        remaining.push_back(state.Remaining());
         positions.push_back(state.options.ids.size() + state.count);
         group_caps.push_back(caps[i]);
       }
@@ -2000,7 +2072,7 @@ class BatchSession {
           throw std::logic_error("speculative proposal does not fit its row cap");
       } else if (state.spec) {
         engine_.SelectStream(state.slot);
-        span = spec_.propose(ids[i], state.last, size_t(state.options.max_tokens) - state.count,
+        span = spec_.propose(ids[i], state.last, state.Remaining(),
                              state.options.ids.size() + state.count, caps[i]);
         span.stream = state.slot;
         if (span.tokens.empty() || span.tokens.front() != state.last || span.tokens.size() > size_t(1 + caps[i]))
@@ -2132,6 +2204,7 @@ class BatchSession {
     RequireHealthy();
     if (!active_.contains(id) || active_.at(id)->last < 0 || !active_.at(id)->spec)
       throw std::invalid_argument("spec_step needs an active speculative request after prefill");
+    RequireNotHeld(id);
     return DeviceUpdate([&] {
       Request& state = *active_.at(id);
       const int32_t old_last = state.last;
@@ -2139,7 +2212,7 @@ class BatchSession {
       engine_.SelectStream(state.slot);
       const double start = Clock();
       BindRoute(state);
-      const auto tokens = spec_.step(id, state.last, size_t(state.options.max_tokens) - state.count,
+      const auto tokens = spec_.step(id, state.last, state.Remaining(),
                                      state.options.ids.size() + state.count);
       // A solo step verifies at most kSpecSpanMax rows (CRUCIBLE_SPEC_SPAN; kMaxRows on the trunk path).
       if (tokens.empty() || tokens.size() > size_t(crucible::kSpecSpanMax)) throw std::runtime_error("spec step returned no tokens");
@@ -2281,6 +2354,7 @@ class BatchSession {
   }
   void PublishPoolLimit(uint64_t id, std::span<const int> tokens, std::optional<BatchDraftCounts> counts,
                         std::vector<BatchEvent>& events) {
+    active_.at(id)->pause_at = 0;  // the request ends here, so it cannot wait for an append
     for (const int token : tokens) {
       if (token < 0 || token >= kVocab) throw std::runtime_error("engine returned an invalid token ID");
       auto one = Publish(id, token);
@@ -2341,6 +2415,11 @@ class BatchSession {
     size_t saved_tokens = 0;
     std::string refused;
     std::vector<int> generated;  // kept only when the tail hook is set
+    size_t pause_at = size_t(options.pause_at);  // the output count that holds the request (0: none)
+    bool held = false;
+    std::vector<int> output;     // the output of a request with a pause: an append must repeat it
+    // The tokens that a step may emit. Drafts stop at the pause too, so no verified row passes it.
+    size_t Remaining() const { return (pause_at ? pause_at : size_t(options.max_tokens)) - count; }
     // The open's cache diagnosis: the miss word and the state nearest to the prompt.
     BatchCacheDiagnosis diag;
     // The miss ledger (start plan B1a): the tiers' nearest states before the open, and the open's verdict.
@@ -2857,6 +2936,32 @@ class BatchSession {
     RequireHealthy();
     if (id == 0 || active_.contains(id)) throw std::invalid_argument("request ID must be unique and positive");
     if (active_.size() >= size_t(slots_)) throw std::invalid_argument("all sequence slots are in use");
+    ValidateRequest(request);
+  }
+  Request& HeldRequest(uint64_t id) const {
+    const auto found = active_.find(id);
+    if (found == active_.end() || !found->second->held) throw RecoverableOpenError("append needs a held request");
+    return *found->second;
+  }
+  void RequireNotHeld(uint64_t id) const {
+    if (active_.at(id)->held) throw std::invalid_argument("the request is held; send append or close");
+  }
+  // The held rows belong to the new request only when it repeats every token and every setting that shaped a row.
+  static void CheckAppend(const Request& old, const ServeRequest& request) {
+    const auto& ids = request.ids;
+    const size_t prompt = old.options.ids.size();
+    if (ids.size() <= prompt + old.output.size() || !std::equal(old.options.ids.begin(), old.options.ids.end(), ids.begin()) ||
+        !std::equal(old.output.begin(), old.output.end(), ids.begin() + std::ptrdiff_t(prompt)))
+      throw RecoverableOpenError("append must extend the tokens of the held request");
+    if (request.tenant != old.options.tenant || request.rope != old.options.rope || !request.pd_ticket.empty() ||
+        request.cache_control != old.options.cache_control || RequestAddons(request) != RequestAddons(old.options) ||
+        !std::equal(request.images.begin(), request.images.end(), old.options.images.begin(), old.options.images.end(),
+                    [](const ImageInput& a, const ImageInput& b) {
+                      return a.digest == b.digest && a.offset == b.offset && a.End() == b.End();
+                    }))
+      throw RecoverableOpenError("append cannot change the tenant, mode, addons, images or cache use of the held request");
+  }
+  void ValidateRequest(const ServeRequest& request) const {
     // Y2: the mode and the state tenant agree (ParseServeRequest derives one from the other), so a restore that
     // matches the tenant always matches the mode.
     if (!rope_setting_.Forced() && RopeTenantMode(request.tenant) != request.rope)
@@ -3357,6 +3462,7 @@ class BatchSession {
     events.back().frontier_copy = state.frontier_copy;
     events.back().end_resume = state.end_resumed;
     if (CanSaveTail(state.options)) state.generated.push_back(token);
+    if (state.pause_at) state.output.push_back(token);
     if (stopped || state.count >= size_t(state.options.max_tokens)) {
       BatchEvent done = events.front();
       done.token.reset();
@@ -3390,6 +3496,11 @@ class BatchSession {
       MarkSlotLoopIdle(slot);
       active_.erase(id);
       if (spec) spec_.close(id);
+    } else if (state.pause_at && state.count >= state.pause_at) {
+      state.held = true;
+      BatchEvent held{id, state.generation};
+      held.held = true;
+      events.push_back(std::move(held));
     }
     return events;
   }
