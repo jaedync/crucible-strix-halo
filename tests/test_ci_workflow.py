@@ -141,7 +141,7 @@ class CiWorkflowTests(unittest.TestCase):
         self.assertEqual(r2.stdout.strip(), "FULL")
 
     def test_full_run_triggers_catch_canary_non_import_paths(self):
-        """Prove that breaking non-import paths (fixtures, install.sh, Makefile, engine) forces full CI."""
+        """Prove that breaking global non-import paths (Makefile, VERSION, Cargo.toml, engine, fixtures) forces full CI."""
         email = "t" + chr(64) + "example.invalid"
         env = {**os.environ, "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_SYSTEM": "/dev/null",
                "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": email,
@@ -154,24 +154,31 @@ class CiWorkflowTests(unittest.TestCase):
             git("init", "-q", "-b", "main")
             (repo / ".ci").mkdir()
             (repo / ".ci/full-run.txt").write_text((CI_DIR / "full-run.txt").read_text())
-            for rel in ("install.sh", "Makefile", "tests/data/sample.txt", "tests/test_version.py", "engine/x.h", "rust/crucible-server/src/lib.rs"):
+            for rel in (
+                "install.sh", "Makefile", "VERSION", "rust/Cargo.toml",
+                "tests/data/sample.txt", "tests/fake_batch_engine.py",
+                "tests/test_version.py", "engine/x.h", "docs/ARCHITECTURE.md",
+            ):
                 p = repo / rel
                 p.parent.mkdir(parents=True, exist_ok=True)
                 p.write_text("v1\n")
             git("add", "-A")
             git("commit", "-q", "-m", "base")
 
-            # 1. Pure Python test module change -> affected.
-            git("checkout", "-q", "-b", "pr-py")
-            (repo / "tests/test_version.py").write_text("v2\n")
-            git("commit", "-qam", "edit py")
-            r = subprocess.run(["node", str(CI_DIR / "ci.mjs"), "select", "--base", "main",
-                                "--triggers", ".ci/full-run.txt"],
-                               cwd=repo, capture_output=True, text=True, check=True)
-            self.assertEqual(r.stdout.strip(), "affected", r.stderr)
+            # 1. Domain-narrowable edits (Python test, install.sh, docs) pass ci.mjs select into plan_pr.py.
+            for narrow in ("tests/test_version.py", "install.sh", "docs/ARCHITECTURE.md"):
+                git("checkout", "-q", "main")
+                git("checkout", "-q", "-B", "pr-narrow")
+                (repo / narrow).write_text("v2\n")
+                git("commit", "-qam", f"edit {narrow}")
+                r = subprocess.run(["node", str(CI_DIR / "ci.mjs"), "select", "--base", "main",
+                                    "--triggers", ".ci/full-run.txt"],
+                                   cwd=repo, capture_output=True, text=True, check=True)
+                self.assertEqual(r.stdout.strip(), "affected", f"{narrow}: {r.stderr}")
 
-            # 2. Canary: non-import fixture / script / engine / Rust edits MUST trigger full.
-            for canary in ("install.sh", "Makefile", "tests/data/sample.txt", "engine/x.h", "rust/crucible-server/src/lib.rs"):
+            # 2. Canary: global triggers (Makefile, VERSION, Cargo.toml, data, fake_batch_engine, engine) MUST force full.
+            for canary in ("Makefile", "VERSION", "rust/Cargo.toml", "tests/data/sample.txt",
+                           "tests/fake_batch_engine.py", "engine/x.h"):
                 git("checkout", "-q", "main")
                 git("checkout", "-q", "-B", "pr-canary")
                 (repo / canary).write_text("broken-canary\n")
@@ -180,6 +187,190 @@ class CiWorkflowTests(unittest.TestCase):
                                     "--triggers", ".ci/full-run.txt"],
                                    cwd=repo, capture_output=True, text=True, check=True)
                 self.assertEqual(r.stdout.strip(), "full", f"canary {canary} was NOT forced to full!")
+
+    @classmethod
+    def _plan_mod(cls):
+        if not hasattr(cls, "_cached_plan_mod"):
+            import importlib.util
+            spec = importlib.util.spec_from_file_location("ci_plan_pr", CI_DIR / "plan_pr.py")
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            cls._cached_plan_mod = mod
+        return cls._cached_plan_mod
+
+    def _run_plan_pr(self, event, changed=(), deleted=()):
+        entries = [{"status": "M", "path": p} for p in changed]
+        entries.extend({"status": "D", "path": p} for p in deleted)
+        return self._plan_mod().plan_pr(ROOT, event, entries)
+
+    def test_plan_pr_cli_and_github_output(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            gh_out = Path(tmp) / "github_output.txt"
+            r = subprocess.run(
+                [sys.executable, str(CI_DIR / "plan_pr.py"),
+                 "--event", "pull_request", "--changed", "install.sh", "--github-output", "--json"],
+                cwd=ROOT, env={**os.environ, "GITHUB_OUTPUT": str(gh_out)},
+                capture_output=True, text=True, check=True,
+            )
+            plan = json.loads(r.stdout)
+            self.assertEqual(plan["mode"], "scoped")
+            out_lines = dict(ln.split("=", 1) for ln in gh_out.read_text().splitlines() if "=" in ln)
+            self.assertEqual(out_lines["mode"], "scoped")
+            self.assertEqual(out_lines["run_cpp"], "false")
+            self.assertEqual(out_lines["run_rust"], "false")
+            self.assertEqual(out_lines["run_rust_build"], "false")
+            self.assertEqual(out_lines["run_pytest"], "affected")
+            self.assertEqual(out_lines["run_misc"], "false")
+            self.assertIn("tests/test_install_sh.py", json.loads(out_lines["affected_tests"]))
+
+    def test_plan_pr_narrows_install_docs_and_python_while_keeping_canaries_red(self):
+        # 1. Non-PR events ALWAYS run full CI (Rule 1: full suite before main).
+        for event in ("push", "merge_group", "workflow_dispatch"):
+            plan = self._run_plan_pr(event, changed=("install.sh",))
+            self.assertEqual(plan["mode"], "full", f"{event} must never narrow")
+            self.assertTrue(plan["run_cpp"] and plan["run_rust"] and plan["run_rust_build"] and plan["run_misc"])
+            self.assertEqual(plan["run_pytest"], "full")
+
+        # 2. install.sh-only PR (like PR #345 PIN_SUMS_SHA256) skips C++, Rust, and misc,
+        #    and runs EVERY Python test referencing install.sh.
+        p_inst = self._run_plan_pr("pull_request", changed=("install.sh",))
+        self.assertEqual(p_inst["mode"], "scoped")
+        self.assertFalse(p_inst["run_cpp"])
+        self.assertFalse(p_inst["run_rust"])
+        self.assertFalse(p_inst["run_rust_build"])
+        self.assertFalse(p_inst["run_misc"])
+        self.assertEqual(p_inst["run_pytest"], "affected")
+        for must_run in (
+            "tests/test_install_sh.py",
+            "tests/test_sec_install.py",
+            "tests/test_sec_delta_install.py",
+            "tests/test_crucible_update.py",
+            "tests/test_install_command_text.py",
+            "tests/test_version.py",
+            "tests/test_setup_options.py",
+            "tests/test_release_pin.py",
+        ):
+            self.assertIn(must_run, p_inst["affected_tests"])
+        # Verify dynamic completeness: every tests/test_*.py referencing "install.sh" is selected.
+        for path in sorted((ROOT / "tests").glob("test_*.py")):
+            if "install.sh" in path.read_text(encoding="utf-8", errors="replace"):
+                rel = path.relative_to(ROOT).as_posix()
+                self.assertIn(rel, p_inst["affected_tests"], f"{rel} references install.sh but was missed")
+
+        # 3. Ordinary docs/-only or README.md-only PR skips C++, Rust, and misc, and runs doc tests.
+        for doc in ("docs/ARCHITECTURE.md", "README.md", "CHANGELOG.md"):
+            p_doc = self._run_plan_pr("pull_request", changed=(doc,))
+            self.assertEqual(p_doc["mode"], "scoped", doc)
+            self.assertFalse(p_doc["run_cpp"], doc)
+            self.assertFalse(p_doc["run_rust"], doc)
+            self.assertFalse(p_doc["run_rust_build"], doc)
+            self.assertFalse(p_doc["run_misc"], doc)
+            self.assertEqual(p_doc["run_pytest"], "affected", doc)
+            self.assertIn("tests/test_hygiene_ci.py", p_doc["affected_tests"], doc)
+
+        # 4. CANARY: Rust-embedded non-Rust files (docs/PREFILL_DECODE.md, tools/crucible_cli/runtime-pin.json)
+        #    MUST trigger Rust shards!
+        for embedded in ("docs/PREFILL_DECODE.md", "tools/crucible_cli/runtime-pin.json"):
+            p_emb = self._run_plan_pr("pull_request", changed=(embedded,))
+            self.assertTrue(p_emb["run_rust"], f"Rust-embedded file {embedded} missed Rust shards!")
+            self.assertTrue(p_emb["run_rust_build"], f"Rust-embedded file {embedded} missed rust-build!")
+
+        # 5. Pure Python test edit runs only that test and skips C++, Rust, and misc.
+        p_py = self._run_plan_pr("pull_request", changed=("tests/test_version.py",))
+        self.assertEqual(p_py["mode"], "scoped")
+        self.assertFalse(p_py["run_cpp"])
+        self.assertFalse(p_py["run_rust"])
+        self.assertFalse(p_py["run_rust_build"])
+        self.assertFalse(p_py["run_misc"])
+        self.assertEqual(p_py["run_pytest"], "affected")
+        self.assertEqual(p_py["affected_tests"], ["tests/test_version.py"])
+
+        # 6. Pure tools/crucible_cli Python edit skips C++ and Rust shards while running full pytest.
+        p_cli = self._run_plan_pr("pull_request", changed=("tools/crucible_cli/measured.py",))
+        self.assertEqual(p_cli["mode"], "scoped")
+        self.assertFalse(p_cli["run_cpp"])
+        self.assertFalse(p_cli["run_rust"])
+        self.assertEqual(p_cli["run_pytest"], "full")
+
+        # 7. CANARY: Real Rust source edit triggers ALL Rust jobs + pytest, skips C++ and misc.
+        p_rs = self._run_plan_pr("pull_request", changed=("rust/crucible-server/src/lib.rs",))
+        self.assertEqual(p_rs["mode"], "scoped")
+        self.assertFalse(p_rs["run_cpp"])
+        self.assertTrue(p_rs["run_rust"])
+        self.assertTrue(p_rs["run_rust_build"])
+        self.assertEqual(p_rs["run_pytest"], "full")
+        self.assertFalse(p_rs["run_misc"])
+
+        # 8. CANARY: Real C++ test edit triggers ALL C++ jobs + pytest, skips Rust and misc.
+        p_cpp_t = self._run_plan_pr("pull_request", changed=("tests/batch_session_test.cpp",))
+        self.assertEqual(p_cpp_t["mode"], "scoped")
+        self.assertTrue(p_cpp_t["run_cpp"])
+        self.assertFalse(p_cpp_t["run_rust"])
+        self.assertFalse(p_cpp_t["run_rust_build"])
+        self.assertEqual(p_cpp_t["run_pytest"], "full")
+        self.assertFalse(p_cpp_t["run_misc"])
+
+        # 9. CANARY: Shared C++ engine header, workflow, VERSION, Cargo.toml, state_digest, deleted/unknown file -> FULL.
+        for full_path in (
+            "engine/switches.h",
+            "engine/ffi/backend.h",
+            ".github/workflows/cpu.yml",
+            ".ci/plan_pr.py",
+            "VERSION",
+            "rust/Cargo.toml",
+            "rust/Cargo.lock",
+            "tools/state_digest.py",
+            "tests/fake_batch_engine.py",
+            "unknown_top_level.xyz",
+        ):
+            p_full = self._run_plan_pr("pull_request", changed=(full_path,))
+            self.assertEqual(p_full["mode"], "full", f"{full_path} must force full CI")
+            self.assertTrue(p_full["run_cpp"] and p_full["run_rust"] and p_full["run_rust_build"] and p_full["run_misc"])
+            self.assertEqual(p_full["run_pytest"], "full")
+
+        p_del = self._run_plan_pr("pull_request", deleted=("docs/ARCHITECTURE.md",))
+        self.assertEqual(p_del["mode"], "full", "deleted file must force full CI")
+
+    def test_plan_pr_covers_every_rust_embedded_external_file(self):
+        """Regression guard: every include_str!/include_bytes! in rust/ pointing outside rust/ must trigger Rust CI."""
+        inc_re = re.compile(r'include_(?:str|bytes)!\(\s*(?:concat!\(\s*env!\("CARGO_MANIFEST_DIR"\)\s*,\s*)?"([^"]+)"')
+        checked = 0
+        for rs in sorted((ROOT / "rust").rglob("*.rs")):
+            text = rs.read_text(encoding="utf-8", errors="replace")
+            for m in inc_re.finditer(text):
+                raw = m.group(1)
+                if raw.startswith("/"):
+                    # concat!(env!("CARGO_MANIFEST_DIR"), "/../../...")
+                    crate_dir = rs
+                    while crate_dir != ROOT and not (crate_dir / "Cargo.toml").is_file():
+                        crate_dir = crate_dir.parent
+                    target = (crate_dir / raw.lstrip("/")).resolve()
+                else:
+                    target = (rs.parent / raw).resolve()
+                try:
+                    rel = target.relative_to(ROOT.resolve()).as_posix()
+                except ValueError:
+                    continue
+                if rel.startswith("rust/"):
+                    continue
+                checked += 1
+                plan = self._run_plan_pr("pull_request", changed=(rel,))
+                self.assertTrue(plan["run_rust"], f"rust file {rs.relative_to(ROOT)} embeds {rel}, but run_rust=False!")
+                self.assertTrue(plan["run_rust_build"], f"rust file {rs.relative_to(ROOT)} embeds {rel}, but run_rust_build=False!")
+        self.assertGreaterEqual(checked, 4, "expected at least 4 external include_str!/include_bytes! paths in rust/")
+
+    def test_workflow_domain_gating_and_non_pr_full_enforcement(self):
+        import yaml
+        doc = yaml.safe_load(WORKFLOW.read_text())
+        plan_outputs = doc["jobs"]["plan"]["outputs"]
+        for key in ("mode", "run_cpp", "run_rust", "run_rust_build", "run_pytest", "run_misc", "affected_tests"):
+            self.assertIn(key, plan_outputs, f"plan job missing output {key}")
+        # Non-PR events must enforce all domains in tests-ok.
+        gate_script = doc["jobs"]["tests-ok"]["steps"][0]["run"]
+        self.assertIn('if [ "$EVENT" != pull_request ]; then', gate_script)
+        for var in ("RUN_CPP", "RUN_RUST", "RUN_RUST_BUILD", "RUN_MISC"):
+            self.assertIn(f'test "${var}" = true', gate_script)
+        self.assertIn('test "$RUN_PYTEST" = full', gate_script)
 
     def test_ccache_dir_matches_cache_path(self):
         """Every ccache actions/cache step must use the same directory as CCACHE_DIR (no ~/.ccache vs ~/.cache/ccache miss)."""
