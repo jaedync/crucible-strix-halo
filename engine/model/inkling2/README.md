@@ -77,7 +77,9 @@ With penalties, phase changes, ablation, a screened head, or fewer than 32 free 
 
 Linear verification remains the default. These medians use the Mini EXL3 target and the BF16 draft on gfx1151 with ROCm 7.2.4.
 Each case used a serial control, three linear/tree/tree/linear groups, 64 output tokens, seed 371 and the full vocabulary.
-The exact mode kept the same token IDs for all 2,304 tree outputs and all 2,304 linear outputs.
+In exact mode, all 2,304 tree tokens and all 2,304 linear tokens matched serial decoding.
+Use exact mode for reproducible tokens. In a separate fast-mode check, tree and linear decoding differed at 78 of 384 positions.
+Fast mode uses different projection and expert kernels at different row counts.
 The acceptance columns count matched proposals per round, excluding the bonus token.
 
 | Prompt | Temperature | Linear tok/s | Tree tok/s | Linear accepted | Tree accepted |
