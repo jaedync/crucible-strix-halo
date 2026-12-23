@@ -2896,13 +2896,9 @@ class BatchSession {
     in.second = in.first == SIZE_MAX ? SIZE_MAX : next(in.first);
     in.cut = capture_cut && cache_.capture && cache_.cut_ready && cache_.cut_prepare && cache_.cut_capture &&
              cache_.cut_ready(request);
-    // The warm-up start stops a launch unless the engine warms per grid chunk (Qwen4 lifts warm-up stop for every
-    // mtp_prefix; Flash-Next lifts only windows <= step so BatchSpecHooks::chunk warms per grid piece).
-#ifdef QWEN4_MODEL_TARGET
+    // The same stop as `plain`: with a different one, the ledger and the cut window describe launches that the plan
+    // without joins does not run.
     in.warm = warm;
-#else
-    in.warm = request.mtp_prefix > 0 && request.mtp_prefix <= step ? SIZE_MAX : raw_warm;
-#endif
     const auto plan = PrefillJoinPlan(in);
     JoinedLaunch out;
     out.rows = plan.rows;

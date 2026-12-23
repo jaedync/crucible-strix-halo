@@ -46,17 +46,16 @@ constexpr int kDefaultPrefillLaunchGrid = 4096;
 // with a ready decoder, as it is for a request that resumes from a cached 4,096 k point.
 constexpr int kPrefillJoinSmallRows = 8;
 
-// MTP warm-up stop for bulk launch merging: on Qwen4, RunPrompt and BatchSpecHooks::Chunk warm MTP in
-// PrefillGridPieces(R, step) slices so CopyPrefillStacks / PromptStacks() always stays <= step, allowing merged
-// bulk launches for every mtp_prefix (including full-prompt 0 and wide windows). Flash-Next keeps warm_start.
+// MTP warm-up stop for bulk launch merging. RunPrompt and BatchSpecHooks::Chunk warm MTP in PrefillGridPieces(R, step)
+// slices, so CopyPrefillStacks / PromptStacks() always stays <= step and a launch can pass the warm-up start. Qwen4
+// lifts the stop for every mtp_prefix (including full-prompt 0 and wide windows); Flash-Next lifts it for windows of 1
+// to step rows. JoinLaunch and the plan without joins (its ledger and cut window) must use this one rule.
 constexpr size_t PrefillWarmupStop(int mtp_prefix, int step, size_t warm_start) {
 #ifdef QWEN4_MODEL_TARGET
   (void)mtp_prefix;
   return step > 0 ? SIZE_MAX : warm_start;
 #else
-  (void)mtp_prefix;
-  (void)step;
-  return warm_start;
+  return step > 0 && mtp_prefix > 0 && mtp_prefix <= step ? SIZE_MAX : warm_start;
 #endif
 }
 
