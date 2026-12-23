@@ -437,16 +437,17 @@ if(QWEN4_MODEL_TARGET)
   list(APPEND CRUCIBLE_MODEL_DEFS -DQWEN4_MODEL_TARGET=1)
 endif()
 
-function(add_hip_tu TARGET_NAME SRC_REL OUT_OBJ_VAR)
+function(add_hip_tu_in TARGET_NAME SRC_REL OUT_OBJ_VAR OBJ_SUBDIR MODEL_DEFS)
   set(SRC_ABS "${CMAKE_SOURCE_DIR}/${SRC_REL}")
   get_filename_component(STEM "${SRC_REL}" NAME_WE)
-  set(OBJ_PATH "${CMAKE_BINARY_DIR}/hip_objs/${STEM}.hip.o")
-  set(DEP_PATH "${CMAKE_BINARY_DIR}/hip_objs/${STEM}.hip.o.d")
+  set(OBJ_DIR "${CMAKE_BINARY_DIR}/${OBJ_SUBDIR}")
+  set(OBJ_PATH "${OBJ_DIR}/${STEM}.hip.o")
+  set(DEP_PATH "${OBJ_DIR}/${STEM}.hip.o.d")
 
   add_custom_command(
     OUTPUT "${OBJ_PATH}"
-    COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/hip_objs"
-    COMMAND "${HIPCC}" ${HIP_EXTRA_FLAGS} -fPIC ${CRUCIBLE_PREFIX_MAP_FLAGS} ${CRUCIBLE_MODEL_DEFS} -std=c++20
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${OBJ_DIR}"
+    COMMAND "${HIPCC}" ${HIP_EXTRA_FLAGS} -fPIC ${CRUCIBLE_PREFIX_MAP_FLAGS} ${MODEL_DEFS} -std=c++20
             --offload-arch=${GPU_ARCH}
             --rocm-path=${ROCM_PATH}
             -I${ROCM_PATH}/include
@@ -461,89 +462,66 @@ function(add_hip_tu TARGET_NAME SRC_REL OUT_OBJ_VAR)
   set(${OUT_OBJ_VAR} "${OBJ_PATH}" PARENT_SCOPE)
 endfunction()
 
-# Extracted real kernel families (35 standalone .hip TUs, zero -fgpu-rdc, zero devsplit.py).
-# Ordered heaviest-first so Ninja schedules long HIP compiles at t=0 in parallel with host/xgrammar TUs.
-add_hip_tu(crucible_decode_moe_wide_r8_b  engine/layers/decode_moe_wide_r8_b_tu.hip  DECODE_MOE_WIDE_R8_B_OBJ)
-add_hip_tu(crucible_decode_moe_wide_r8_a  engine/layers/decode_moe_wide_r8_a_tu.hip  DECODE_MOE_WIDE_R8_A_OBJ)
-add_hip_tu(crucible_decode_moe_wide_r7_b  engine/layers/decode_moe_wide_r7_b_tu.hip  DECODE_MOE_WIDE_R7_B_OBJ)
-add_hip_tu(crucible_decode_moe_wide_r7_a  engine/layers/decode_moe_wide_r7_a_tu.hip  DECODE_MOE_WIDE_R7_A_OBJ)
-add_hip_tu(crucible_decode_moe_wide_r6_b  engine/layers/decode_moe_wide_r6_b_tu.hip  DECODE_MOE_WIDE_R6_B_OBJ)
-add_hip_tu(crucible_decode_moe_wide_r6_a  engine/layers/decode_moe_wide_r6_a_tu.hip  DECODE_MOE_WIDE_R6_A_OBJ)
-add_hip_tu(crucible_decode_moe_wide_r5_b  engine/layers/decode_moe_wide_r5_b_tu.hip  DECODE_MOE_WIDE_R5_B_OBJ)
-add_hip_tu(crucible_decode_moe_wide_r5_a  engine/layers/decode_moe_wide_r5_a_tu.hip  DECODE_MOE_WIDE_R5_A_OBJ)
-add_hip_tu(crucible_decode_moe_wide_r34_b engine/layers/decode_moe_wide_r34_b_tu.hip DECODE_MOE_WIDE_R34_B_OBJ)
-add_hip_tu(crucible_decode_moe_wide_r34_a engine/layers/decode_moe_wide_r34_a_tu.hip DECODE_MOE_WIDE_R34_A_OBJ)
-add_hip_tu(crucible_decode_moe_wide_r12   engine/layers/decode_moe_wide_r12_tu.hip   DECODE_MOE_WIDE_R12_OBJ)
-add_hip_tu(crucible_decode_moe_k3_hi      engine/layers/decode_moe_k3_hi_tu.hip      DECODE_MOE_K3_HI_OBJ)
-add_hip_tu(crucible_decode_moe_k3_lo      engine/layers/decode_moe_k3_lo_tu.hip      DECODE_MOE_K3_LO_OBJ)
-add_hip_tu(crucible_decode_moe_k4         engine/layers/decode_moe_k4_tu.hip         DECODE_MOE_K4_OBJ)
-add_hip_tu(crucible_decode_moe_narrow     engine/layers/decode_moe_narrow_tu.hip     DECODE_MOE_NARROW_OBJ)
-add_hip_tu(crucible_decode_gemv_policy_hi engine/exl3/decode_gemv_policy_hi_tu.hip   DECODE_GEMV_POLICY_HI_OBJ)
-add_hip_tu(crucible_decode_gemv_policy    engine/exl3/decode_gemv_policy_tu.hip      DECODE_GEMV_POLICY_OBJ)
-add_hip_tu(crucible_decode_gemv_base      engine/exl3/decode_gemv_base_tu.hip        DECODE_GEMV_BASE_OBJ)
-add_hip_tu(crucible_decode_gemv_ring      engine/exl3/decode_gemv_ring_tu.hip        DECODE_GEMV_RING_OBJ)
-add_hip_tu(crucible_moe_tile_pair_hi      engine/layers/moe_tile_pair_hi_tu.hip      MOE_TILE_PAIR_HI_OBJ)
-add_hip_tu(crucible_moe_tile_pair_k75     engine/layers/moe_tile_pair_k75_tu.hip     MOE_TILE_PAIR_K75_OBJ)
-add_hip_tu(crucible_moe_tile_pair_lo      engine/layers/moe_tile_pair_lo_tu.hip      MOE_TILE_PAIR_LO_OBJ)
-add_hip_tu(crucible_moe_tile_kernels      engine/layers/moe_tile_kernels_tu.hip      MOE_TILE_TU_OBJ)
-add_hip_tu(crucible_prefill_moe_fx        engine/layers/prefill_moe_fx_tu.hip        PREFILL_MOE_FX_OBJ)
-add_hip_tu(crucible_prefill_moe_pair      engine/layers/prefill_moe_pair_tu.hip      PREFILL_MOE_PAIR_OBJ)
-add_hip_tu(crucible_prefill_moe_gemm_f32  engine/layers/prefill_moe_gemm_f32_tu.hip  PREFILL_MOE_GEMM_F32_OBJ)
-add_hip_tu(crucible_prefill_moe_gemm_f16  engine/layers/prefill_moe_gemm_f16_tu.hip  PREFILL_MOE_GEMM_F16_OBJ)
-add_hip_tu(crucible_prefill_linear        engine/exl3/prefill_linear_tu.hip          PREFILL_LINEAR_OBJ)
-add_hip_tu(crucible_prefill_gdn_epi       engine/layers/prefill_gdn_epi_tu.hip       PREFILL_GDN_EPI_OBJ)
-add_hip_tu(crucible_decode_moe_sg_k8      engine/layers/decode_moe_sg_k8_tu.hip      DECODE_MOE_SG_K8_OBJ)
-add_hip_tu(crucible_decode_moe_sg_k7      engine/layers/decode_moe_sg_k7_tu.hip      DECODE_MOE_SG_K7_OBJ)
-add_hip_tu(crucible_decode_moe_sg         engine/layers/decode_moe_sg_tu.hip         DECODE_MOE_SG_OBJ)
-add_hip_tu(crucible_hc_kernels            engine/layers/hc_kernels_tu.hip            HC_TU_OBJ)
-add_hip_tu(crucible_qsa_kernels           engine/layers/qsa_kernels_tu.hip           QSA_TU_OBJ)
-add_hip_tu(crucible_gdn_kernels           engine/layers/gdn_kernels_tu.hip           GDN_TU_OBJ)
-add_hip_tu(crucible_exl3_kernels          engine/exl3/exl3_kernels_tu.hip            EXL3_TU_OBJ)
-add_hip_tu(crucible_head_screen           engine/exl3/head_screen_tu.hip             HEAD_SCREEN_TU_OBJ)
-add_hip_tu(crucible_layers_kernels        engine/layers/layers_kernels_tu.hip        LAYERS_TU_OBJ)
-# The engine core: engine/engine.hip with the C ABI backend (Pillar 2), the CLI entry renamed to CrucibleCliMain.
-add_hip_tu(crucible_engine_ffi            engine/ffi/engine_ffi.hip                  ENGINE_CORE_OBJ)
+function(add_hip_tu TARGET_NAME SRC_REL OUT_OBJ_VAR)
+  add_hip_tu_in(${TARGET_NAME} "${SRC_REL}" _hip_obj "hip_objs" "${CRUCIBLE_MODEL_DEFS}" ${ARGN})
+  set(${OUT_OBJ_VAR} "${_hip_obj}" PARENT_SCOPE)
+endfunction()
 
-set(CRUCIBLE_KERNEL_TU_OBJS
-  "${DECODE_MOE_WIDE_R8_B_OBJ}"
-  "${DECODE_MOE_WIDE_R8_A_OBJ}"
-  "${DECODE_MOE_WIDE_R7_B_OBJ}"
-  "${DECODE_MOE_WIDE_R7_A_OBJ}"
-  "${DECODE_MOE_WIDE_R6_B_OBJ}"
-  "${DECODE_MOE_WIDE_R6_A_OBJ}"
-  "${DECODE_MOE_WIDE_R5_B_OBJ}"
-  "${DECODE_MOE_WIDE_R5_A_OBJ}"
-  "${DECODE_MOE_WIDE_R34_B_OBJ}"
-  "${DECODE_MOE_WIDE_R34_A_OBJ}"
-  "${DECODE_MOE_WIDE_R12_OBJ}"
-  "${DECODE_MOE_K3_HI_OBJ}"
-  "${DECODE_MOE_K3_LO_OBJ}"
-  "${DECODE_MOE_K4_OBJ}"
-  "${DECODE_MOE_NARROW_OBJ}"
-  "${DECODE_GEMV_POLICY_HI_OBJ}"
-  "${DECODE_GEMV_POLICY_OBJ}"
-  "${DECODE_GEMV_BASE_OBJ}"
-  "${DECODE_GEMV_RING_OBJ}"
-  "${MOE_TILE_PAIR_HI_OBJ}"
-  "${MOE_TILE_PAIR_K75_OBJ}"
-  "${MOE_TILE_PAIR_LO_OBJ}"
-  "${MOE_TILE_TU_OBJ}"
-  "${PREFILL_MOE_FX_OBJ}"
-  "${PREFILL_MOE_PAIR_OBJ}"
-  "${PREFILL_MOE_GEMM_F32_OBJ}"
-  "${PREFILL_MOE_GEMM_F16_OBJ}"
-  "${PREFILL_LINEAR_OBJ}"
-  "${PREFILL_GDN_EPI_OBJ}"
-  "${DECODE_MOE_SG_K8_OBJ}"
-  "${DECODE_MOE_SG_K7_OBJ}"
-  "${DECODE_MOE_SG_OBJ}"
-  "${HC_TU_OBJ}"
-  "${QSA_TU_OBJ}"
-  "${GDN_TU_OBJ}"
-  "${EXL3_TU_OBJ}"
-  "${HEAD_SCREEN_TU_OBJ}"
-  "${LAYERS_TU_OBJ}"
+# Extracted real kernel families (38 standalone .hip TUs, zero -fgpu-rdc, zero devsplit.py).
+# Ordered heaviest-first so Ninja schedules long HIP compiles at t=0 in parallel with host/xgrammar TUs.
+set(CRUCIBLE_CORE_KERNEL_TU_SPECS
+  "decode_moe_wide_r8_b:engine/layers/decode_moe_wide_r8_b_tu.hip:DECODE_MOE_WIDE_R8_B_OBJ"
+  "decode_moe_wide_r8_a:engine/layers/decode_moe_wide_r8_a_tu.hip:DECODE_MOE_WIDE_R8_A_OBJ"
+  "decode_moe_wide_r7_b:engine/layers/decode_moe_wide_r7_b_tu.hip:DECODE_MOE_WIDE_R7_B_OBJ"
+  "decode_moe_wide_r7_a:engine/layers/decode_moe_wide_r7_a_tu.hip:DECODE_MOE_WIDE_R7_A_OBJ"
+  "decode_moe_wide_r6_b:engine/layers/decode_moe_wide_r6_b_tu.hip:DECODE_MOE_WIDE_R6_B_OBJ"
+  "decode_moe_wide_r6_a:engine/layers/decode_moe_wide_r6_a_tu.hip:DECODE_MOE_WIDE_R6_A_OBJ"
+  "decode_moe_wide_r5_b:engine/layers/decode_moe_wide_r5_b_tu.hip:DECODE_MOE_WIDE_R5_B_OBJ"
+  "decode_moe_wide_r5_a:engine/layers/decode_moe_wide_r5_a_tu.hip:DECODE_MOE_WIDE_R5_A_OBJ"
+  "decode_moe_wide_r34_b:engine/layers/decode_moe_wide_r34_b_tu.hip:DECODE_MOE_WIDE_R34_B_OBJ"
+  "decode_moe_wide_r34_a:engine/layers/decode_moe_wide_r34_a_tu.hip:DECODE_MOE_WIDE_R34_A_OBJ"
+  "decode_moe_wide_r12:engine/layers/decode_moe_wide_r12_tu.hip:DECODE_MOE_WIDE_R12_OBJ"
+  "decode_moe_k3_hi:engine/layers/decode_moe_k3_hi_tu.hip:DECODE_MOE_K3_HI_OBJ"
+  "decode_moe_k3_lo:engine/layers/decode_moe_k3_lo_tu.hip:DECODE_MOE_K3_LO_OBJ"
+  "decode_moe_k4:engine/layers/decode_moe_k4_tu.hip:DECODE_MOE_K4_OBJ"
+  "decode_moe_narrow:engine/layers/decode_moe_narrow_tu.hip:DECODE_MOE_NARROW_OBJ"
+  "decode_gemv_policy_hi:engine/exl3/decode_gemv_policy_hi_tu.hip:DECODE_GEMV_POLICY_HI_OBJ"
+  "decode_gemv_policy:engine/exl3/decode_gemv_policy_tu.hip:DECODE_GEMV_POLICY_OBJ"
+  "decode_gemv_base:engine/exl3/decode_gemv_base_tu.hip:DECODE_GEMV_BASE_OBJ"
+  "decode_gemv_ring:engine/exl3/decode_gemv_ring_tu.hip:DECODE_GEMV_RING_OBJ"
+  "moe_tile_pair_hi:engine/layers/moe_tile_pair_hi_tu.hip:MOE_TILE_PAIR_HI_OBJ"
+  "moe_tile_pair_k75:engine/layers/moe_tile_pair_k75_tu.hip:MOE_TILE_PAIR_K75_OBJ"
+  "moe_tile_pair_lo:engine/layers/moe_tile_pair_lo_tu.hip:MOE_TILE_PAIR_LO_OBJ"
+  "moe_tile_kernels:engine/layers/moe_tile_kernels_tu.hip:MOE_TILE_TU_OBJ"
+  "prefill_moe_fx:engine/layers/prefill_moe_fx_tu.hip:PREFILL_MOE_FX_OBJ"
+  "prefill_moe_pair:engine/layers/prefill_moe_pair_tu.hip:PREFILL_MOE_PAIR_OBJ"
+  "prefill_moe_gemm_f32:engine/layers/prefill_moe_gemm_f32_tu.hip:PREFILL_MOE_GEMM_F32_OBJ"
+  "prefill_moe_gemm_f16:engine/layers/prefill_moe_gemm_f16_tu.hip:PREFILL_MOE_GEMM_F16_OBJ"
+  "prefill_linear:engine/exl3/prefill_linear_tu.hip:PREFILL_LINEAR_OBJ"
+  "prefill_gdn_epi:engine/layers/prefill_gdn_epi_tu.hip:PREFILL_GDN_EPI_OBJ"
+  "decode_moe_sg_k8:engine/layers/decode_moe_sg_k8_tu.hip:DECODE_MOE_SG_K8_OBJ"
+  "decode_moe_sg_k7:engine/layers/decode_moe_sg_k7_tu.hip:DECODE_MOE_SG_K7_OBJ"
+  "decode_moe_sg:engine/layers/decode_moe_sg_tu.hip:DECODE_MOE_SG_OBJ"
+  "hc_kernels:engine/layers/hc_kernels_tu.hip:HC_TU_OBJ"
+  "qsa_kernels:engine/layers/qsa_kernels_tu.hip:QSA_TU_OBJ"
+  "gdn_kernels:engine/layers/gdn_kernels_tu.hip:GDN_TU_OBJ"
+  "exl3_kernels:engine/exl3/exl3_kernels_tu.hip:EXL3_TU_OBJ"
+  "head_screen:engine/exl3/head_screen_tu.hip:HEAD_SCREEN_TU_OBJ"
+  "layers_kernels:engine/layers/layers_kernels_tu.hip:LAYERS_TU_OBJ"
 )
+
+set(CRUCIBLE_KERNEL_TU_OBJS "")
+foreach(_spec IN LISTS CRUCIBLE_CORE_KERNEL_TU_SPECS)
+  string(REPLACE ":" ";" _parts "${_spec}")
+  list(GET _parts 0 _stem)
+  list(GET _parts 1 _src)
+  list(GET _parts 2 _var)
+  add_hip_tu("crucible_${_stem}" "${_src}" "${_var}")
+  list(APPEND CRUCIBLE_KERNEL_TU_OBJS "${${_var}}")
+endforeach()
+# The engine core: engine/engine.hip with the C ABI backend (Pillar 2), the CLI entry renamed to CrucibleCliMain.
+add_hip_tu(crucible_engine_ffi engine/ffi/engine_ffi.hip ENGINE_CORE_OBJ)
+
 # The extended ablation kernels (Qwen4 Heretic sidecars, format crucible.ablate.2): Qwen4 only.
 if(QWEN4_MODEL_TARGET)
   add_hip_tu(crucible_ablation_ext engine/layers/ablation_ext_tu.hip ABLATION_EXT_OBJ)
@@ -667,6 +645,57 @@ add_custom_command(
   COMMAND_EXPAND_LISTS
 )
 add_custom_target(crucible_plugin DEPENDS "${CRUCIBLE_PLUGIN_SO}")
+
+# Opt-in Qwen4 plugin target in the default (QWEN4_MODEL_TARGET=OFF) build graph so tools/build_release_plugins.sh
+# builds all seven release plugins in one Ninja invocation while compiling xgrammar, crucible_host, and crucible_c_api once.
+if(NOT QWEN4_MODEL_TARGET)
+  set(CRUCIBLE_QWEN4_MODEL_DEFS ${CRUCIBLE_MODEL_DEFS} -DQWEN4_MODEL_TARGET=1)
+  set(CRUCIBLE_QWEN4_KERNEL_TU_OBJS "")
+  foreach(_spec IN LISTS CRUCIBLE_CORE_KERNEL_TU_SPECS)
+    string(REPLACE ":" ";" _parts "${_spec}")
+    list(GET _parts 0 _stem)
+    list(GET _parts 1 _src)
+    add_hip_tu_in("crucible_qwen4_${_stem}" "${_src}" _qwen4_obj "hip_objs_qwen4" "${CRUCIBLE_QWEN4_MODEL_DEFS}")
+    list(APPEND CRUCIBLE_QWEN4_KERNEL_TU_OBJS "${_qwen4_obj}")
+  endforeach()
+  add_hip_tu_in(crucible_qwen4_ablation_ext engine/layers/ablation_ext_tu.hip QWEN4_ABLATION_EXT_OBJ "hip_objs_qwen4" "${CRUCIBLE_QWEN4_MODEL_DEFS}")
+  list(APPEND CRUCIBLE_QWEN4_KERNEL_TU_OBJS "${QWEN4_ABLATION_EXT_OBJ}")
+  add_hip_tu_in(crucible_qwen4_engine_ffi engine/ffi/engine_ffi.hip QWEN4_ENGINE_CORE_OBJ "hip_objs_qwen4" "${CRUCIBLE_QWEN4_MODEL_DEFS}")
+
+  set_source_files_properties(${QWEN4_ENGINE_CORE_OBJ} ${CRUCIBLE_QWEN4_KERNEL_TU_OBJS}
+    PROPERTIES EXTERNAL_OBJECT TRUE GENERATED TRUE)
+  add_library(crucible_engine_qwen4 STATIC EXCLUDE_FROM_ALL
+    $<TARGET_OBJECTS:crucible_c_api> ${QWEN4_ENGINE_CORE_OBJ} ${CRUCIBLE_QWEN4_KERNEL_TU_OBJS})
+  set_target_properties(crucible_engine_qwen4 PROPERTIES LINKER_LANGUAGE CXX)
+  add_dependencies(crucible_engine_qwen4 crucible_qwen4_engine_ffi)
+
+  add_library(crucible_plugin_v1_qwen4_obj OBJECT EXCLUDE_FROM_ALL engine/ffi/plugin_v1.cc)
+  target_compile_options(crucible_plugin_v1_qwen4_obj PRIVATE -O2 -g -fPIC -fvisibility=hidden)
+  target_compile_definitions(crucible_plugin_v1_qwen4_obj PRIVATE CRUCIBLE_PLUGIN_FAMILY="qwen4")
+
+  set(CRUCIBLE_PLUGIN_QWEN4_SO "${CMAKE_BINARY_DIR}/lib/libcrucible_qwen4.so")
+  add_custom_command(
+    OUTPUT "${CRUCIBLE_PLUGIN_QWEN4_SO}"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/lib"
+    COMMAND "${HIPCC}" -shared -fPIC --offload-arch=${GPU_ARCH} --rocm-path=${ROCM_PATH}
+            $<TARGET_OBJECTS:crucible_plugin_v1_qwen4_obj>
+            "-Wl,--whole-archive,$<TARGET_FILE:crucible_engine_qwen4>,--no-whole-archive"
+            -Wl,--start-group
+            "$<TARGET_FILE:crucible_host>"
+            "$<TARGET_FILE:crucible_constraint>"
+            "$<TARGET_FILE:crucible_xgr_core>"
+            -Wl,--end-group
+            "-Wl,--version-script=${CMAKE_SOURCE_DIR}/engine/ffi/plugin_v1.map"
+            ${CRUCIBLE_LINK_RPATH} -pthread
+            -o "${CRUCIBLE_PLUGIN_QWEN4_SO}"
+    DEPENDS crucible_plugin_v1_qwen4_obj crucible_engine_qwen4 crucible_host crucible_constraint crucible_xgr_core
+            "${CMAKE_SOURCE_DIR}/engine/ffi/plugin_v1.map"
+            $<TARGET_OBJECTS:crucible_plugin_v1_qwen4_obj> $<TARGET_FILE:crucible_engine_qwen4>
+    COMMENT "LINK ${CRUCIBLE_PLUGIN_QWEN4_SO} (crucible_plugin_v1)"
+    COMMAND_EXPAND_LISTS
+  )
+  add_custom_target(crucible_plugin_qwen4 DEPENDS "${CRUCIBLE_PLUGIN_QWEN4_SO}")
+endif()
 
 # ---------------------------------------------------------------------------
 # 6. Inkling 2 Mini per-family dynamic engine plugin (Pillar 3 Phase 3A):
