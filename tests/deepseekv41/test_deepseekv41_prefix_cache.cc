@@ -793,6 +793,7 @@ static void TestThinkMoePrefixCacheIsolation(const std::string& ckpt_dir) {
   SessionConfig sc;
   sc.slots = 1;
   sc.cache_mib = 32;
+  sc.host_reserve_mib = 1024;  // the 8 GiB default refuses captures on a host with less free memory
   auto sess = eng.CreateSession(sc);
   auto& dsv = dynamic_cast<DeepseekV41Session&>(*sess);
 
