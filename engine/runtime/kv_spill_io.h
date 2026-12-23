@@ -659,6 +659,7 @@ class KvPageSpillStore {
   ~KvPageSpillStore() {
     {
       std::lock_guard<std::mutex> lock(mu_);
+      paused_for_test_ = false;
       stop_ = true;
     }
     cv_.notify_all();
@@ -777,9 +778,26 @@ class KvPageSpillStore {
     return !completed_.empty();
   }
 
+  // Deterministic test gate: holds queued writes in the worker until resumed (zero wall-clock sleeps).
+  // Pausing waits for any already-started write to finish so subsequent enqueues stay pending.
+  void SetWorkerPausedForTest(bool paused) {
+    std::unique_lock<std::mutex> lock(mu_);
+    paused_for_test_ = paused;
+    if (paused) {
+      done_cv_.wait(lock, [this] { return !writing_; });
+    } else {
+      lock.unlock();
+      cv_.notify_all();
+    }
+  }
+
   // Waits until all queued async writes finish (used on clean shutdown and deterministic tests).
   void Flush() {
     std::unique_lock<std::mutex> lock(mu_);
+    if (paused_for_test_) {
+      paused_for_test_ = false;
+      cv_.notify_all();
+    }
     done_cv_.wait(lock, [this] { return queue_.empty() && !writing_; });
   }
 
@@ -1215,8 +1233,8 @@ class KvPageSpillStore {
       SpillJob job;
       {
         std::unique_lock<std::mutex> lock(mu_);
-        cv_.wait(lock, [this] { return stop_ || !queue_.empty(); });
-        if (stop_ && queue_.empty()) return;
+        cv_.wait(lock, [this] { return stop_ || (!paused_for_test_ && !queue_.empty()); });
+        if (stop_ && (paused_for_test_ || queue_.empty())) return;
         job = std::move(queue_.front());
         queue_.pop_front();
         writing_ = true;
@@ -1303,6 +1321,7 @@ class KvPageSpillStore {
   bool writing_ = false;
   bool writing_gdp_ = false;
   std::optional<PageKey> writing_key_;  // Guarded by mu_.
+  bool paused_for_test_ = false;        // Guarded by mu_.
   bool stop_ = false;
   std::thread worker_;
 };
