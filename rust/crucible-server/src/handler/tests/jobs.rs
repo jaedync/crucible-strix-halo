@@ -44,6 +44,8 @@ pub(super) struct Jobs {
     constrained: bool,
     /// A job ends at the think cap, as in the serial backend. Else the handler closes the thought of a live job.
     pub bounds: bool,
+    /// --streams
+    pub streams: i64,
     seen: Submissions,
 }
 
@@ -80,7 +82,7 @@ impl Jobs {
                 table.push(piece);
             }
         }
-        Self { family, table, turns: Mutex::new(turns.to_vec().into()), close, constrained, bounds: false, seen }
+        Self { family, table, turns: Mutex::new(turns.to_vec().into()), close, constrained, bounds: false, streams: 1, seen }
     }
 
     fn id(&self, piece: &str) -> i64 {
@@ -156,6 +158,9 @@ impl Tokenizer for Jobs {
 }
 
 impl Backend for Jobs {
+    fn choice_slots(&self) -> i64 {
+        self.streams
+    }
     fn constraint_ready(&self) -> bool {
         self.constrained
     }
