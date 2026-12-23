@@ -298,4 +298,32 @@ inline HostModelWeights LoadHostModelWeights(st::Checkpoint& ck, const MuseGlimm
   return w;
 }
 
+inline constexpr bool IsMuseFrontExl3K(int k) noexcept {
+  return k == 3 || k == 35 || k == 4 || k == 5 || k == 6;
+}
+
+// Deterministic FrontTile split count S for EXL3 mul1 matrices (K in {3, 3.5, 4, 5, 6}).
+// Guarantees (in_dim / S) % 128 == 0 and FrontFitsShape(in_dim/16, out_dim/16, S) so every split
+// holds whole 128-input WHT blocks and fits LDS cleanly across R=1..4. Pass group_out_dim as the
+// combined output width of co-launched projections (e.g., Q+K+V+Gate or mlp_gate+mlp_up).
+inline constexpr int SelectMuseFrontSplits(int in_dim, int group_out_dim, int k) noexcept {
+  if (!IsMuseFrontExl3K(k) || in_dim <= 0 || group_out_dim <= 0 ||
+      (in_dim % 128) != 0 || (group_out_dim % 128) != 0) {
+    return 0;
+  }
+  const int n_wht = in_dim / 128;
+  const int groups = group_out_dim / 128;
+  // Very wide matrices (lm_head: 1579 groups) already saturate 40 CUs at S = 1 with zero partials.
+  if (groups >= 512) return 1;
+  for (int s = 1; s <= n_wht; ++s) {
+    if ((n_wht % s) != 0) continue;
+    if (groups * s >= 180 && (in_dim / s) <= 3328) return s;
+  }
+  for (int s = 1; s <= n_wht; ++s) {
+    if ((n_wht % s) != 0) continue;
+    if (groups * s >= 128 && (in_dim / s) <= 4096) return s;
+  }
+  return 1;
+}
+
 }  // namespace crucible::muse_glimmer

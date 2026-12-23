@@ -11,13 +11,15 @@ Geometry, pack validation, state sizing, CPU reference oracle, DFlash 2 drafter 
 - `cpu_forward.h`: exact host CPU reference forward matching Hugging Face `MuseGlimmerForConditionalGeneration` (weightless `embed_norm`, centered pre/post norms with `1e-5`/`1e-8` eps, weightless QK norm + `qk_scale_factor`, 3:1 SWA-2048/NoPE, sigmoid output gating, `output_multiplier` + tanh softcap, DFlash 2 post-layer tap capture, and rooted tree evaluation).
 - `dflash_geometry.h`, `dflash_pack.h`, `dflash_cpu_forward.h`: pure-host DFlash 2 drafter geometry, EXL3/BF16 single-file safetensors loader, and CPU reference (using raw `embed_tokens` and raw `lm_head`).
 - `gpu_arena.h`, `gpu_state.h`: HIP device arenas, weight uploader (target + EXL3/BF16 DFlash 2 drafter), BF16 KV state, GPU prefix cache, and rollback staging.
-- `gpu_exl3.h`: `gfx1151` Wave32 EXL3 `mul1` (`K = 2, 2.5, 3, 3.5, 4, 5, 6, 7, 8`) GEMV, split-K, and WMMA 32/64/128-row projection kernels plus dense BF16/FP32 fallback.
-- `gpu_kernels.h`: `gfx1151` Wave32 target norms, QK norm + RoPE/NoPE, exact/tree/split-KV/WMMA-prefill/slot-batch attention, SwiGLU, logit softcap, GPU sampler, and DFlash 2 drafter kernels.
+- `forward_graph_cache.h`: pure-host bounded LRU graph cache and keys for target forward and DFlash 2 drafter HIP Graph replay.
+- `gpu_exl3.h`: `gfx1151` Wave32 EXL3 `mul1` (`K = 2, 2.5, 3, 3.5, 4, 5, 6, 7, 8`) FrontTile fused decode, Split-K WMMA, wide WMMA, and dense BF16/FP32 fallback kernels.
+- `gpu_exl3_panel.h`: expand-once FP16 `256x128` WMMA prefill and fused SwiGLU panel kernels for EXL3 `mul1`.
+- `gpu_kernels.h`: `gfx1151` Wave32 target norms, QK norm + RoPE/NoPE, exact/tree/split-KV/GQA-4-prefill/slot-batch attention, SwiGLU, logit softcap, GPU sampler, and DFlash 2 drafter kernels.
 - `gpu_forward.h`: target forward, tree verify/compaction, slot-batch AR/verify, and DFlash 2 draft/commit orchestrators.
 - `muse_glimmer_kernels_tu.hip`: standalone `gfx1151` translation unit compiled into `libcrucible_muse_glimmer.so`.
 
 ## Invariants
 
-- Pure-host headers (`geometry.h`, `family.h`, `pack_reader.h`, `state.h`, `cpu_forward.h`, `dflash_geometry.h`, `dflash_pack.h`, `dflash_cpu_forward.h`) have zero HIP dependency.
+- Pure-host headers (`geometry.h`, `family.h`, `pack_reader.h`, `state.h`, `cpu_forward.h`, `dflash_geometry.h`, `dflash_pack.h`, `dflash_cpu_forward.h`, `forward_graph_cache.h`) have zero HIP dependency.
 - Includes stay within `model/muse_glimmer/` and lower ranks (`gfx1151/`, `exl3/`, `layers/`, leaves).
 - Zero VGPR spills and zero scratch across all kernels (`tools/kernel_regs.py check-spills`).
