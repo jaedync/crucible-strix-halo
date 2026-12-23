@@ -87,10 +87,11 @@ struct HashEngine : MockEngine {
     }
     return last;
   }
-  // The accepted rows of a verify pass stay. A rejected row leaves state that the next pass replays.
+  // The accepted rows of a verify pass stay. A rejected row leaves state that the next pass replays. The pass before a
+  // hold accepts all its rows, so some full passes leave such rows too: the append must hand them to its first pass.
   void Settle(int slot, size_t rows, bool rejected) {
     histories[slot].resize(rows);
-    pending[slot] = rejected ? 2 : 0;
+    pending[slot] = rejected || rows % 3 == 0 ? 2 : 0;
   }
 };
 
@@ -256,7 +257,7 @@ void TestRandomTurnsEqualAColdPrefill() {
     CHECK((rig.Run({5}, prompt, solo)[5]) == Cold(next, solo));
     CHECK(rig.session.Active() == 0 || rig.session.Active() == 1);
   }
-  std::printf("random turns: %d holds, %d appends with drafts, %d with rows to replay\n", holds, spec_turns, replayed);
+  std::fprintf(stderr, "random turns: %d holds, %d appends with drafts, %d with rows to replay\n", holds, spec_turns, replayed);
   CHECK(holds > 1500 && spec_turns > 300 && replayed > 100);
 }
 

@@ -862,6 +862,72 @@ void TestBatchSessionAndCommandLoopUnifiedKv() {
   std::printf("PASS TestBatchSessionAndCommandLoopUnifiedKv\n");
 }
 
+// A held request grows its page table for the appended prompt. A full pool refuses with no change to the slot or a peer.
+void TestAppendGrowsTheHeldSlot() {
+  struct PooledMockEngine : MockEngine {
+    void RestorePagedPrefixState(int slot, std::span<const int> prefix) { histories[slot].assign(prefix.begin(), prefix.end()); }
+  };
+  MockQsaKvSlab slab(64 * 128, 256, 2);
+  QsaKvPoolOptions opts;
+  opts.max_slots = 2;
+  opts.pages_per_segment = 4;
+  opts.min_segments = opts.max_segments = 1;
+  opts.page_payload_bytes = opts.page_budget_bytes = 64 * 128;
+  opts.recurrent_checkpoint_bytes = 256;
+  opts.cache_budget_bytes = 16 * 256;
+  QsaUnifiedKvController ctrl(slab, opts);
+  PooledMockEngine engine;
+  engine.context = 512;
+  engine.prefill_rows = 64;
+  BatchSession<PooledMockEngine> session(engine, 2);
+  session.SetUnifiedKvPool(&ctrl);
+  ServeRequest first = Request(0, 40);
+  first.ids = MakeTokens(10, 60);
+  first.pause_at = 3;
+  session.Open(1, first, true);
+  std::vector<BatchEvent> events;
+  while (events.empty()) events = session.Prefill(1);
+  auto next = first;
+  next.pause_at = 0;
+  for (;;) {
+    for (const auto& event : events) if (event.token) next.ids.push_back(*event.token);
+    if (events.back().held) break;
+    events = session.Step({1});
+  }
+  CHECK(next.ids.size() == 63 && ctrl.SlotTokenCount(0) == 62 && ctrl.Pool().Counts().active_unique_pages == 1);
+  session.Open(2, [] { auto r = Request(0, 40); r.ids = MakeTokens(5000, 120); return r; }(), true);
+  // The pool has one free page. 150 more tokens need two, and the peer must not pause for them.
+  auto large = next;
+  for (int id : MakeTokens(900, 150)) large.ids.push_back(id);
+  bool busy = false;
+  try { session.Append(1, large); } catch (const RecoverableOpenError& error) {
+    busy = std::string(error.what()).starts_with("kv_pool_busy:");
+  }
+  CHECK(busy && !session.Poisoned() && session.Active() == 2 && ctrl.SlotTokenCount(0) == 62);
+  CHECK(ctrl.Pool().Counts().active_unique_pages == 3);
+  // The 64-token block fills with rows that no kernel has written, so it is not shared before its prefill.
+  for (int id : MakeTokens(900, 10)) next.ids.push_back(id);
+  CHECK(session.Append(1, next)[0].cached_tokens == 62);
+  CHECK(ctrl.SlotTokenCount(0) == 73 && ctrl.Pool().Counts().active_unique_pages == 4);
+  CheckBinding(ctrl, slab, 0);
+  session.Close(1);
+  ServeRequest again = next;
+  again.ids.resize(66);
+  session.Close(2);
+  CHECK(session.Open(3, again, true)[0].cached_tokens == 0);
+  session.Close(3);
+  // The appended rows run, and the finished blocks serve a later prompt.
+  session.Open(4, first, true);
+  for (events.clear(); events.empty() || !events.back().held;) events = events.empty() ? session.Prefill(4) : session.Step({4});
+  session.Append(4, next);
+  const int slot = engine.selected;
+  for (events.clear(); events.empty();) events = session.Prefill(4);
+  CHECK(std::equal(next.ids.begin(), next.ids.end(), engine.histories[slot].end() - 73));
+  while (!events.back().done) events = session.Step({4});
+  CHECK(session.Active() == 0 && ctrl.Pool().Counts().active_unique_pages == 0);
+  std::printf("PASS TestAppendGrowsTheHeldSlot\n");
+}
+
 // 8. C1 regression: mid-prefill LIFO pause MUST NOT canonicalize unwritten or half-prefilled GPU pages.
 void TestC1MidPrefillLifoPauseNeverCanonicalizesUnwrittenPages() {
   constexpr size_t kPageBytes = 64 * 128;
@@ -2666,6 +2732,7 @@ int main() {
   TestLifoPauseSingleSessionCeilingAndOverflowPromotion();
   TestKvPoolStatusJsonSchemaAndSanitization();
   TestBatchSessionAndCommandLoopUnifiedKv();
+  TestAppendGrowsTheHeldSlot();
   TestC1MidPrefillLifoPauseNeverCanonicalizesUnwrittenPages();
   TestC2ExactMultiplePromptMatchNeverCrashesPrefill();
   TestC3SpeculativeReplaySkipsRecurrentCheckpointSave();

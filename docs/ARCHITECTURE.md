@@ -216,6 +216,9 @@ same tokens. A request that repeats a whole prompt at a saved end point runs no 
 that saved the checkpoint, not the bits of a cold prefill. `CRUCIBLE_EXACT` and `CRUCIBLE_EXACT_RESUME` do not change
 this. A request with `cache_control: "bypass"` always runs a cold prefill.
 
+An append to a held slot (`batch-v1`, see [the server guide](SERVER.md#held-requests-and-append)) also continues from the
+rows that the decode path wrote. It gives the bits that a slot resume at the same token gives.
+
 ## Speculative decoding
 
 The draft source is the MTP head of the checkpoint. An n-gram lookup can add drafts.

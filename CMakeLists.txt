@@ -59,6 +59,12 @@ add_executable(batch_session_test tests/batch_session_test.cpp)
 target_link_libraries(batch_session_test PRIVATE crucible_host Threads::Threads)
 target_compile_options(batch_session_test PRIVATE -O2 -UNDEBUG)
 
+# Append to a held slot against a cold prefill (needs the constraint library, as the session does).
+add_executable(batch_append_test tests/batch_append_test.cpp)
+target_link_libraries(batch_append_test PRIVATE crucible_host crucible_constraint Threads::Threads)
+target_compile_options(batch_append_test PRIVATE -O2 -UNDEBUG)
+add_test(NAME batch_append_test COMMAND batch_append_test)
+
 add_executable(channel_stagger_test tests/channel_stagger_test.cpp)
 target_compile_options(channel_stagger_test PRIVATE -O2 -UNDEBUG)
 add_test(NAME channel_stagger_test COMMAND channel_stagger_test)

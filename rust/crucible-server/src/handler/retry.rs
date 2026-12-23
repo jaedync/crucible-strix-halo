@@ -9,6 +9,10 @@ pub const RETRY_ROOM_FLOOR: i64 = 64;
 impl Handler<'_> {
     /// Replace a malformed call with the calls of one constrained job. event and end: the finished reply, which did not
     /// go out. None keeps that reply: no retry ran, or its output is not a clean call.
+    ///
+    /// The retry is a new job, not an append to a held slot (sched/append.rs). An append only adds tokens after the
+    /// tokens of the slot, and the retry removes the malformed call. The malformed call is also known only after the
+    /// model ended its turn, when the slot is already free: a hold there would keep each good reply's slot too.
     pub(super) fn retry_tool_call(
         &mut self,
         request: &Request,

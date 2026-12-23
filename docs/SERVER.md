@@ -422,6 +422,13 @@ By default, thinking can use the full token limit. To reserve tokens for the ans
   and then the `[/THINK]` control token. If the sentence leaves no token for the answer, the server writes only `[/THINK]`.
   A reserve of 1 counts as 2: the end token and one answer token. A call that the model opened in its thought stays open, because it can be the real call.
   `--min-thinking-tokens` does not apply, because low effort can also think. Use `reasoning_effort` to select the amount of thinking.
+- The engine holds the slot at the token where the block closes. The server then adds the close tokens to the same slot, so the
+  answer starts after a prefill of those tokens only. As of the `append` operation, Mistral 5 Nano, Flash-Next and Qwen4 do this.
+  If the thought ends before that token or on it, the request continues with no prefill.
+  In these cases the server ends the first job and starts a second one, which reads the thought again or takes it from the cache:
+  the engine does not report `append`, the engine refuses the append, or the close changes earlier tokens of the thought.
+  Flash-Next, Qwen4 and DeepSeek V4.1 tokenize the closed thought again, so the last case can occur there.
+  [Held requests](#held-requests-and-append) gives the engine operations.
 - With `--thinking-answer-room auto` and a `max_tokens` of 1025 or less, the block would close after 1 token, and the reasoning would be only Qwen's budget sentence.
   This happens only with `--min-thinking-tokens 0` or an explicit thinking budget. See the next rule.
 - `--min-thinking-tokens N` (default 256, range 0 to 262144) skips thinking when the room leaves too little.
@@ -880,6 +887,9 @@ This works the same way on `/v1/chat/completions`, `/v1/responses` and `/v1/mess
   grammar. Other tools get the syntax of the call form, and the model selects the values. The Qwen, GLM and
   DeepSeek forms also bind the parameter names.
 - The retry goes through the normal job queue. On a busy server, the client can wait longer for the end of the reply.
+- The retry is a new job and not an append to the slot of the first one. An append can only add tokens after the tokens of the slot, and the
+  retry removes the malformed call. The server also finds the malformed call after the first job ended and its slot is free.
+  The prefix cache can supply the prompt and the kept reasoning.
 - If the retry fails too, or the engine refuses it, the client gets the first reply with `tool_call_fallback: true`, as without the flag.
 - With the flag, the text of a malformed first call goes out at the end of the output, not live. The calls of a retry also go out
   when they are complete. The stream sends keepalive comments during that time.
@@ -970,6 +980,22 @@ request's cumulative `draft_proposed`, `draft_accepted` and `spec_steps` after t
 other `token` events and all events of plain requests do not change.
 Only stdout carries protocol events.
 The engine writes diagnostics to stderr.
+
+### Held requests and append
+
+In batch mode, an engine whose `ready` event has `"append": true` can hold a request and add tokens to it.
+
+1. An `open` with `pause_at` (1 to `max_tokens - 1`) holds the request after that many output tokens. The engine sends the token and then
+   `{"event":"held","request_id":N,"slot_generation":G}`. A request that ends on that token sends `done` and is not held.
+2. A held request keeps its slot, its KV rows and its recurrent state. It refuses `prefill` and the step operations. `close` frees it.
+3. `{"op":"append","request_id":N}` lifts the hold. The request continues as if it had no `pause_at`, and no row runs.
+4. `{"op":"append","request_id":N,"request":{...}}` continues the slot with a new request. The object has the fields of an `open`.
+   Its `ids` must be the old prompt, all output tokens, and one or more new tokens. Its sampling, phase, stop, grammar and routing fields replace the old ones.
+   The engine answers with `opened`. The `request_id` and `slot_generation` stay the same, and `cached_tokens` counts the rows that the slot keeps.
+   The `prefill` operations then run the last output token and the new tokens.
+
+An append that the engine refuses gives an `error` event with `"recoverable": true` and changes nothing: the request stays held.
+The engine refuses an unknown request, a request that is not held, `ids` that do not extend the slot, and a request that passes the context limit.
 
 Both modes use exact target verification.
 Positive temperature applies top-k, top-p, and min-p in that order, then normalizes the probabilities.
