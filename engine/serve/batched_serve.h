@@ -2631,8 +2631,7 @@ class BatchSpecDecoder : public BatchMtpSlots {
     s.tally.Round(std::span<const int>(p.input).subspan(1), accepted, verified.back(), p.lookup);
     if (p.lookup) {
       s.lookup_accepted += accepted;
-      s.history.ObserveCopy(depth, accepted);
-      s.copy.Observe(depth, accepted);
+      s.copy.Observe(s.history, depth, accepted);
       s.lookup = s.copy.Depth();
     }
 #ifdef QWEN4_MODEL_TARGET

@@ -638,8 +638,7 @@ GenResult RunGen(Engine& eng, const GenOptions& o, const std::vector<int>& block
       eng.ObserveDraft(ys.data(), a + 1);
       if (use_lookup) {
         res.lookup_accepted += a;
-        history.ObserveCopy(depth, a);
-        copy_rule.Observe(depth, a);
+        copy_rule.Observe(history, depth, a);
       }
       replay = a;
       if (save_tail) {

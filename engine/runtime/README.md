@@ -46,7 +46,8 @@ Rank 4 (runtime).
   or an invalid row selects the full logits path.
 - A single session verifies up to `SPEC_SPAN` rows (default 16) in one pass.
   Only prompt copies use rows past eight. The copy depth starts at 7. It rises
-  after each fully accepted copy and falls back to 7 at the first miss
+  after each fully accepted copy and falls back to 7 at the first miss.
+  A wide copy that keeps no more than seven tokens delays the next wide copy
   (`CopySpan` in `spec_span.h`). The engine saves up to eight pending
   pairs before it warms the MTP cache with the older pairs. CLI conversation
   runs keep the eight-row limit.

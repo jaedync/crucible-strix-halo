@@ -46,21 +46,41 @@ inline constexpr int SpecPendRows(int span) { return span > kMaxRows ? kSpecSpan
 // The deepest draft of a request: the API maximum (7) means "as deep as the span allows".
 inline constexpr int SpanDraftDepth(int spec, int span) { return span > kMaxRows && spec == kMaxRows - 1 ? span - 1 : spec; }
 // The copy depth of one request. It starts at the request's depth, rises after each fully accepted copy up to what the
-// span allows, and falls back at the first miss, so text without long copies never runs a wide pass.
+// span allows, and falls back at the first miss, so text without long copies never runs a wide pass. A wide copy that
+// keeps no more tokens than a normal one doubles the copied tokens that the next one needs (four copies at most):
+// in JSON, a repeated key pattern ends soon after one full copy each time.
 class CopySpan {
  public:
   constexpr CopySpan() = default;
   constexpr CopySpan(int depth, int span) : base_(depth), top_(SpanDraftDepth(depth, span)), depth_(depth) {}
   constexpr int Depth() const { return depth_; }
   constexpr void Observe(int proposed, int accepted) {
-    if (accepted < proposed) depth_ = base_;
+    const bool wide = proposed > base_;
+    if (accepted < proposed) {
+      if (wide && accepted <= base_) need_ = need_ * 2 < kMostCopies * base_ ? need_ * 2 : kMostCopies * base_;
+      else if (wide) need_ = base_;
+      depth_ = base_;
+      copied_ = 0;
+      return;
+    }
+    if (wide) need_ = base_;
+    copied_ = copied_ + accepted < kMostCopies * base_ ? copied_ + accepted : kMostCopies * base_;
     // A copy that a cap, a stop token or the history end cut short says nothing about the rows past it.
-    else if (proposed >= depth_) depth_ = depth_ + kStep < top_ ? depth_ + kStep : top_;
+    if (proposed >= depth_ && copied_ >= need_) depth_ = depth_ + kStep < top_ ? depth_ + kStep : top_;
+  }
+  // The lookup threshold falls and rises on the accepted half of a copy. It gets the rows of a normal copy only: 5 of
+  // 11 tokens is as good a match as 5 of 7.
+  template <class History>
+  constexpr void Observe(History& history, int proposed, int accepted) {
+    history.ObserveCopy(proposed < base_ ? proposed : base_, accepted < base_ ? accepted : base_);
+    Observe(proposed, accepted);
   }
 
  private:
   static constexpr int kStep = kMaxRows / 2;
+  static constexpr int kMostCopies = 4;
   int base_ = 0, top_ = 0, depth_ = 0;
+  int need_ = base_, copied_ = 0;  // copied tokens in a row: needed for a wider copy, and seen
 };
 // One verify pass: a lone span may hold `span` rows; spans of a packed pass keep kMaxRows each.
 inline constexpr bool SpanRowsFit(int rows, int span, int spans) { return rows <= (spans == 1 ? span : kMaxRows); }

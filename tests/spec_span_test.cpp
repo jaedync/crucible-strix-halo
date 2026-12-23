@@ -47,6 +47,28 @@ static void CheckCopySpan() {
   assert(c.Depth() == 7);  // one miss ends the wide passes
   c.Observe(3, 3);
   assert(c.Depth() == 7);  // a copy that a cap cut short does not widen the next one
+  // JSON keys repeat about 8 to 13 tokens. A wide copy that keeps no more than a normal one makes the next one wait
+  // for twice as many copied tokens, up to four copies. A full wide copy ends the wait.
+  CopySpan j(7, 16);
+  for (const int copies : {1, 2, 4, 4}) {
+    for (int i = 1; i < copies; ++i) { j.Observe(7, 7); assert(j.Depth() == 7); }
+    j.Observe(7, 7);
+    assert(j.Depth() == 11);
+    j.Observe(11, copies == 2 ? 7 : 2);
+    assert(j.Depth() == 7);
+  }
+  for (int i = 0; i < 4; ++i) j.Observe(7, 7);
+  j.Observe(11, 11);
+  assert(j.Depth() == 15);
+  j.Observe(15, 9);  // better than a normal copy: the next wide copy waits for one copy only
+  j.Observe(7, 7);
+  assert(j.Depth() == 11);
+  // The lookup threshold judges a wide copy by its first rows, as it judges a normal copy.
+  struct { int proposed = 0, accepted = 0; void ObserveCopy(int p, int a) { proposed = p; accepted = a; } } history;
+  j.Observe(history, 11, 5);
+  assert(history.proposed == 7 && history.accepted == 5 && j.Depth() == 7);
+  j.Observe(history, 4, 1);
+  assert(history.proposed == 4 && history.accepted == 1);
   // Every event order: the depth stays in [7, span - 1], a miss gives 7, and only a full copy raises it.
   unsigned seed = 1;
   const auto next = [&](int n) { seed = seed * 1664525u + 1013904223u; return int((seed >> 16) % unsigned(n)); };
@@ -59,6 +81,10 @@ static void CheckCopySpan() {
       if (accepted < proposed) assert(s.Depth() == 7);
       else if (proposed < before) assert(s.Depth() == before);
       else assert(s.Depth() >= before);
+      // From every state, four full copies are enough to widen.
+      CopySpan again = s;
+      for (int i = 0; i < 4; ++i) again.Observe(again.Depth(), again.Depth());
+      assert(again.Depth() > 7);
     }
   }
 }

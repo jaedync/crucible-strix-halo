@@ -405,8 +405,7 @@ class SampledGeneration {
     result_.attempted += depth;
     if (proposals.lookup) {
       result_.lookup_accepted += accepted;
-      history_.ObserveCopy(depth, accepted);
-      copy_rule_.Observe(depth, accepted);
+      copy_rule_.Observe(history_, depth, accepted);
     }
     ++result_.forwards;
     metrics_.Accepted(depth, accepted);
