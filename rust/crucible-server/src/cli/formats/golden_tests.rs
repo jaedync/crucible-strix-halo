@@ -3,7 +3,8 @@
 //! Each parser reads small configs with one or two changed fields. Two changed fields show which check runs first.
 use super::*;
 use crate::testkit::{assert_digests, Picks, TestDir};
-use crucible_chat::Dict;
+use crucible_chat::{pyjson, Dict, Value};
+use std::path::Path;
 
 /// Values that each field gets: small numbers, limits and wrong types.
 const COMMON: &str = r#"[null, true, -1, 0, 1, 2, 3, 7, 30, 64, 9999, 2147483520, 2147483648, 99999999999999999999, 0.5, "x", [], {}]"#;

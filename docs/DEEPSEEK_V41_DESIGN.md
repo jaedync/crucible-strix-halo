@@ -183,7 +183,7 @@ The `tests/test_format_seam.py` allowlist stays unchanged.
 - **Plugin discovery and UMA fit:**
   - `crucible_plugin_v1.h`: `CRUCIBLE_PLUGIN_FAMILY_DEEPSEEKV41 = "deepseekv41"`.
   - `rust/crucible-chat/src/template.rs`: maps `model_type` `"deepseek_v41"` and `"deepseek_v41_text"` to family `"deepseekv41"`.
-  - `rust/crucible-server/src/cli/formats.rs`: `DeepseekV41Config`, `is_deepseekv41()`, and fail-closed `deepseekv41_config()`.
+  - `rust/crucible-server/src/cli/formats/deepseekv41.rs`: `DeepseekV41Config`, `is_deepseekv41()`, and fail-closed `deepseekv41_config()`.
   - `rust/crucible-server/src/cli/plugin_link.rs`: auto-discovers `libcrucible_deepseekv41.so` for `deepseek_v41` checkpoints.
   - `rust/crucible-server/src/cli/memory_fit.rs` and `uma_fit.rs`: mirrors `arena_plan.h` native FP4/FP8 KV accounting. It excludes SSD-streamed `1017` and `1214` Engram tables from GPU weights while charging GPU-resident `1214` projections and the 256 MiB cache budget. It picks safe 128 GiB UMA defaults from `4 x 256K` down to `1 x 16K`.
 - **Prompt encoding, DSML tool calling, and GPU execution:**

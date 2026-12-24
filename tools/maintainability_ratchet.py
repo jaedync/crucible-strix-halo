@@ -80,7 +80,6 @@ FILE_LOC_CEILINGS: dict[str, int] = {
     'engine/runtime/kv_page_pool.h': 2503,
     'engine/runtime/qwen4_dflash2.h': 1748,
     'engine/runtime/state_disk.h': 2004,
-    'rust/crucible-server/src/cli/formats.rs': 2174,
     'rust/crucible-server/src/cli/native_tokenizer.rs': 1776,
     'rust/crucible-server/src/sched/backend.rs': 1752,
 }
@@ -110,10 +109,6 @@ FUNC_LOC_CEILINGS: dict[tuple[str, str], int] = {
     ('engine/serve/serve_protocol.h', 'crucible::ParseServeRequest'): 157,
     ('rust/crucible-chat/src/template.rs', 'environment'): 195,
     ('rust/crucible-server/src/api.rs', 'validate_with_recipe'): 399,
-    ('rust/crucible-server/src/cli/formats.rs', 'deepseekv41_config'): 336,
-    ('rust/crucible-server/src/cli/formats.rs', 'glm5next_config'): 360,
-    ('rust/crucible-server/src/cli/formats.rs', 'inkling2_config'): 151,
-    ('rust/crucible-server/src/cli/formats.rs', 'qwen4_dense_config'): 233,
     ('rust/crucible-server/src/cli/memory_fit.rs', 'deepseekv41_live_workspace_bytes'): 208,
     ('rust/crucible-server/src/cli/native_tokenizer.rs', 'load'): 221,
     ('rust/crucible-server/src/cli/self_update.rs', 'execute_update'): 157,
