@@ -1,0 +1,686 @@
+[0] help
+  options: ["-h", "--help"]
+  kind: Help, required: false
+  default: None, default_is_str: false
+  metavar: None, choices: None
+  convert: None
+  help: Some("show this help message and exit")
+[1] checkpoint
+  options: []
+  kind: Store, required: true
+  default: None, default_is_str: false
+  metavar: None, choices: None
+  convert: ["7" => Str("7"), "-7" => Str("-7"), "-0" => Str("-0"), "1_000" => Str("1_000"), "65537" => Str("65537"), "1.5" => Str("1.5"), "nan" => Str("nan"), "unlimited" => Str("unlimited"), "a//b/./" => Str("a/b"), "::1" => Str("::1"), "fe80::1%lo" => Str("fe80::1%lo"), "" => Str(".")]
+  help: None
+[2] version
+  options: ["--version"]
+  kind: Version, required: false
+  default: None, default_is_str: false
+  metavar: None, choices: None
+  convert: None
+  help: Some("show program's version number and exit")
+[3] update_check
+  options: ["--update-check"]
+  kind: StoreTrue, required: false
+  default: Bool(false), default_is_str: false
+  metavar: None, choices: None
+  convert: None
+  help: Some("Check GitHub for a newer release at startup (off by default). CRUCIBLE_UPDATE_CHECK=1 does the same.")
+[4] no_update_check
+  options: ["--no-update-check"]
+  kind: StoreTrue, required: false
+  default: Bool(false), default_is_str: false
+  metavar: None, choices: None
+  convert: None
+  help: Some("Do not ask GitHub for a newer release at start. CRUCIBLE_NO_UPDATE_CHECK=1 does the same.")
+[5] engine
+  options: ["--engine"]
+  kind: Store, required: false
+  default: None, default_is_str: false
+  metavar: None, choices: None
+  convert: ["7" => Str("7"), "-7" => Str("-7"), "-0" => Str("-0"), "1_000" => Str("1_000"), "65537" => Str("65537"), "1.5" => Str("1.5"), "nan" => Str("nan"), "unlimited" => Str("unlimited"), "a//b/./" => Str("a/b"), "::1" => Str("::1"), "fe80::1%lo" => Str("fe80::1%lo"), "" => Str(".")]
+  help: None
+[6] hy4_engram
+  options: ["--hy4-engram"]
+  kind: Store, required: false
+  default: None, default_is_str: false
+  metavar: None, choices: None
+  convert: ["7" => Str("7"), "-7" => Str("-7"), "-0" => Str("-0"), "1_000" => Str("1_000"), "65537" => Str("65537"), "1.5" => Str("1.5"), "nan" => Str("nan"), "unlimited" => Str("unlimited"), "a//b/./" => Str("a/b"), "::1" => Str("::1"), "fe80::1%lo" => Str("fe80::1%lo"), "" => Str(".")]
+  help: Some("a K4-MC Hy4-flash pack: the folder with the kusuriya Engram tables (the engine's --engram)")
+[7] hy4_view
+  options: ["--hy4-view"]
+  kind: Store, required: false
+  default: None, default_is_str: false
+  metavar: None, choices: Some(["k8-compact", "k6-compact"])
+  convert: None
+  help: Some("a K4-MC Hy4-flash pack: the view (default k8-compact; the engine's --view)")
+[8] ctx
+  options: ["--ctx"]
+  kind: Store, required: false
+  default: None, default_is_str: false
+  metavar: None, choices: None
+  convert: ["7" => Int(7), "-7" => Int(-7), "-0" => Int(0), "1_000" => Int(1000), "65537" => Int(65537), "1.5" => invalid int, "nan" => invalid int, "unlimited" => invalid int, "a//b/./" => invalid int, "::1" => invalid int, "fe80::1%lo" => invalid int, "" => invalid int]
+  help: Some("Context tokens of each slot (default 262144, the highest context without YaRN; 32768 for a Hy4-flash checkpoint). Above the native RoPE context (262144 for Flash-Next, 1048576 for Qwen4), YaRN is on. When the layout does not fit the free memory, the memory fit (--fit) can start a lower --ctx.")
+[9] kv_cache_dtype
+  options: ["--kv-cache-dtype"]
+  kind: Store, required: false
+  default: None, default_is_str: false
+  metavar: None, choices: Some(["fp16", "q8", "q8-q4_1"])
+  convert: None
+  help: Some("QSA K/V cache storage dtype (maps to CRUCIBLE_QSA_KV_QUANT): fp16 (default, 2048 B/pos), q8 (inline Q8_0-g32, 1088 B/pos; recommended compressed floor for coding), or q8-q4_1 (hybrid Q8_0-g32 K + affine Q4_1-g32 V, 864 B/pos, -58% QSA KV RAM; trades V precision for maximum concurrency and context; see docs/LONG_CONTEXT.md). CRUCIBLE_EXACT=1 forces fp16.")
+[10] moe_top_k
+  options: ["--moe-top-k"]
+  kind: Store, required: false
+  default: None, default_is_str: false
+  metavar: Some("N"), choices: None
+  convert: ["7" => Int(7), "-7" => Int(-7), "-0" => Int(0), "1_000" => Int(1000), "65537" => Int(65537), "1.5" => invalid int, "nan" => invalid int, "unlimited" => invalid int, "a//b/./" => invalid int, "::1" => invalid int, "fe80::1%lo" => invalid int, "" => invalid int]
+  help: Some("Override MoE active experts per token at runtime (maps to CRUCIBLE_MOE_TOP_K; default: checkpoint native top_k). Valid range 1..min(num_experts, 32).")
+[11] moe_alpha_norm
+  options: ["--moe-alpha-norm"]
+  kind: StoreTrue, required: false
+  default: Bool(false), default_is_str: false
+  metavar: None, choices: None
+  convert: None
+  help: Some("Enable Ebing & Glavas (arXiv:2612.13386 Eq. 4) per-token MoE alpha_norm (maps to CRUCIBLE_MOE_ALPHA_NORM=1): preserves native top-k denominator Z_k when --moe-top-k overrides active experts.")
+[12] dsv41_expert_cache
+  options: ["--dsv41-expert-cache"]
+  kind: Store, required: false
+  default: None, default_is_str: false
+  metavar: Some("MIB"), choices: None
+  convert: ["7" => Int(7), "-7" => Int(-7), "-0" => Int(0), "1_000" => Int(1000), "65537" => Int(65537), "1.5" => invalid int, "nan" => invalid int, "unlimited" => invalid int, "a//b/./" => invalid int, "::1" => invalid int, "fe80::1%lo" => invalid int, "" => invalid int]
+  help: Some("DeepSeek-V4.1-Flash runtime routed-expert streaming cache in MiB (omitted or 0: all experts resident; minimum 512). Routed experts stay in an NVMe sidecar and a bounded UMA cache holds the active working set.")
+[13] dsv41_expert_store
+  options: ["--dsv41-expert-store"]
+  kind: Store, required: false
+  default: None, default_is_str: false
+  metavar: Some("DIR"), choices: None
+  convert: ["7" => Str("7"), "-7" => Str("-7"), "-0" => Str("-0"), "1_000" => Str("1_000"), "65537" => Str("65537"), "1.5" => Str("1.5"), "nan" => Str("nan"), "unlimited" => Str("unlimited"), "a//b/./" => Str("a/b"), "::1" => Str("::1"), "fe80::1%lo" => Str("fe80::1%lo"), "" => Str(".")]
+  help: Some("DeepSeek-V4.1-Flash routed-expert sidecar directory (default: <checkpoint>-expert-sidecar). Requires --dsv41-expert-cache.")
+[14] dsv41_expert_trace
+  options: ["--dsv41-expert-trace"]
+  kind: StoreTrue, required: false
+  default: Bool(false), default_is_str: false
+  metavar: None, choices: None
+  convert: None
+  help: Some("Print one stderr line per MoE layer for DeepSeek-V4.1-Flash routed-expert streaming (hits, misses, evictions, load time). Requires --dsv41-expert-cache.")
+[15] model_id
+  options: ["--model-id"]
+  kind: Store, required: false
+  default: None, default_is_str: false
+  metavar: None, choices: None
+  convert: None
+  help: Some("Model ID returned by GET /v1/models (default: the detected model name, or crucible when unknown).")
+[16] model_name
+  options: ["--model-name"]
+  kind: Store, required: false
+  default: Str(""), default_is_str: true
+  metavar: None, choices: None
+  convert: None
+  help: None
+[17] host
+  options: ["--host"]
+  kind: Store, required: false
+  default: Str("127.0.0.1"), default_is_str: true
+  metavar: Some("ADDRESS"), choices: None
+  convert: ["7" => error "'7' is not an IPv4 or IPv6 address literal (host names and scope ids are not accepted)", "-7" => error "'-7' is not an IPv4 or IPv6 address literal (host names and scope ids are not accepted)", "-0" => error "'-0' is not an IPv4 or IPv6 address literal (host names and scope ids are not accepted)", "1_000" => error "'1_000' is not an IPv4 or IPv6 address literal (host names and scope ids are not accepted)", "65537" => error "'65537' is not an IPv4 or IPv6 address literal (host names and scope ids are not accepted)", "1.5" => error "'1.5' is not an IPv4 or IPv6 address literal (host names and scope ids are not accepted)", "nan" => error "'nan' is not an IPv4 or IPv6 address literal (host names and scope ids are not accepted)", "unlimited" => error "'unlimited' is not an IPv4 or IPv6 address literal (host names and scope ids are not accepted)", "a//b/./" => error "'a//b/./' is not an IPv4 or IPv6 address literal (host names and scope ids are not accepted)", "::1" => Str("::1"), "fe80::1%lo" => error "'fe80::1%lo' is not an IPv4 or IPv6 address literal (host names and scope ids are not accepted)", "" => error "'' is not an IPv4 or IPv6 address literal (host names and scope ids are not accepted)"]
+  help: Some("Bind address: an IPv4 or IPv6 literal (default 127.0.0.1). An address that is not private needs --api-key-file, including 0.0.0.0, :: and IPv4-mapped addresses. A private LAN address starts without a key, with a warning. Use --allowed-host and a firewall too.")
+[18] api_key_file
+  options: ["--api-key-file"]
+  kind: Store, required: false
+  default: None, default_is_str: false
+  metavar: Some("PATH"), choices: None
+  convert: ["7" => Str("7"), "-7" => Str("-7"), "-0" => Str("-0"), "1_000" => Str("1_000"), "65537" => Str("65537"), "1.5" => Str("1.5"), "nan" => Str("nan"), "unlimited" => Str("unlimited"), "a//b/./" => Str("a/b"), "::1" => Str("::1"), "fe80::1%lo" => Str("fe80::1%lo"), "" => Str(".")]
+  help: Some("An absolute path of a file that holds the API key (one key of 32 to 256 characters). Every request but GET /health then needs it: Authorization: Bearer KEY or x-api-key: KEY. The file must be a regular file of the server user with mode 0600 (exit 78 otherwise). The key is read once at start: to change it, replace the file and restart. ./crucible setup --bind ADDRESS makes the file.")
+[19] port
+  options: ["--port"]
+  kind: Store, required: false
+  default: Int(8790), default_is_str: false
+  metavar: None, choices: None
+  convert: ["7" => Int(7), "-7" => Int(-7), "-0" => Int(0), "1_000" => Int(1000), "65537" => Int(65537), "1.5" => invalid int, "nan" => invalid int, "unlimited" => invalid int, "a//b/./" => invalid int, "::1" => invalid int, "fe80::1%lo" => invalid int, "" => invalid int]
+  help: Some("Port (default 8790).")
+[20] streams
+  options: ["--streams"]
+  kind: Store, required: false
+  default: None, default_is_str: false
+  metavar: None, choices: Some(["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16"])
+  convert: ["7" => Int(7), "-7" => Int(-7), "-0" => Int(0), "1_000" => Int(1000), "65537" => Int(65537), "1.5" => invalid int, "nan" => invalid int, "unlimited" => invalid int, "a//b/./" => invalid int, "::1" => invalid int, "fe80::1%lo" => invalid int, "" => invalid int]
+  help: Some("Batch slots (default 1). The batched stack serves every request, including speculation.")
+[21] fit
+  options: ["--fit"]
+  kind: Store, required: false
+  default: None, default_is_str: false
+  metavar: None, choices: Some(["auto", "off"])
+  convert: None
+  help: Some("Memory fit at start of the batched server (default auto): when the layout does not fit the free memory, the engine starts with a smaller conversation cache, then fewer --streams at the same --ctx, then (with one slot) a lower --ctx, and prints one line that says why. Tokens do not change. off: a layout that does not fit stops the start (exit 4). Not with --serial.")
+[22] serial
+  options: ["--serial"]
+  kind: StoreTrue, required: false
+  default: Bool(false), default_is_str: false
+  metavar: None, choices: None
+  convert: None
+  help: Some("Serve with the serial worker: one request at a time, in a FIFO queue. It accepts draft_head full, draft_adapt 1 and draft_q 0. Not with --streams.")
+[23] conversation_cache_mib
+  options: ["--conversation-cache-mib"]
+  kind: Store, required: false
+  default: None, default_is_str: false
+  metavar: Some("MiB"), choices: None
+  convert: ["7" => Int(7), "-7" => Int(-7), "-0" => Int(0), "1_000" => Int(1000), "65537" => Int(65537), "1.5" => invalid int, "nan" => invalid int, "unlimited" => invalid int, "a//b/./" => invalid int, "::1" => invalid int, "fe80::1%lo" => invalid int, "" => invalid int]
+  help: Some("Host memory for conversation snapshots in MiB. Qwen4-27B, Qwen4-35B-A3B, and Flash-Next use 0 with the shared KV pool and 2048 with serial or fixed slots. NemoChonk, DeepSeek-V4.1, and GLM-5.3-Flash use a unified paged KV pool in batch mode. Set 0 to disable host snapshots. The memory fit can start a smaller cache.")
+[24] prefill
+  options: ["--prefill"]
+  kind: Store, required: false
+  default: None, default_is_str: false
+  metavar: None, choices: None
+  convert: ["7" => Int(7), "-7" => Int(-7), "-0" => Int(0), "1_000" => Int(1000), "65537" => Int(65537), "1.5" => invalid int, "nan" => invalid int, "unlimited" => invalid int, "a//b/./" => invalid int, "::1" => invalid int, "fe80::1%lo" => invalid int, "" => invalid int]
+  help: None
+[25] memory_reserve_gib
+  options: ["--memory-reserve-gib"]
+  kind: Store, required: false
+  default: None, default_is_str: false
+  metavar: Some("1..128"), choices: None
+  convert: ["7" => Int(7), "-7" => Int(-7), "-0" => Int(0), "1_000" => Int(1000), "65537" => Int(65537), "1.5" => invalid int, "nan" => invalid int, "unlimited" => invalid int, "a//b/./" => invalid int, "::1" => invalid int, "fe80::1%lo" => invalid int, "" => invalid int]
+  help: Some("Unified memory reserve in GiB kept free for the OS and host tools. Sets both the start-time admission reserve and the conversation cache host reserve unless --admission-reserve-mib or --host-reserve-mib overrides either one. Batched server only.")
+[26] host_reserve_mib
+  options: ["--host-reserve-mib"]
+  kind: Store, required: false
+  default: None, default_is_str: false
+  metavar: Some("1024..131072"), choices: None
+  convert: ["7" => Int(7), "-7" => Int(-7), "-0" => Int(0), "1_000" => Int(1000), "65537" => Int(65537), "1.5" => invalid int, "nan" => invalid int, "unlimited" => invalid int, "a//b/./" => invalid int, "::1" => invalid int, "fe80::1%lo" => invalid int, "" => invalid int]
+  help: Some("Free host memory (MemAvailable less free CMA pages (CmaFree)) that each conversation cache save keeps (default 11264 with the default cache; 8192, the engine's, with an explicit --conversation-cache-mib). On a unified-memory host the GPU uses the same memory.")
+[27] prompt_cache_ram_margin_gib
+  options: ["--prompt-cache-ram-margin-gib"]
+  kind: Store, required: false
+  default: None, default_is_str: false
+  metavar: Some("0..128"), choices: None
+  convert: ["7" => Int(7), "-7" => Int(-7), "-0" => Int(0), "1_000" => Int(1000), "65537" => Int(65537), "1.5" => invalid int, "nan" => invalid int, "unlimited" => invalid int, "a//b/./" => invalid int, "::1" => invalid int, "fe80::1%lo" => invalid int, "" => invalid int]
+  help: Some("Free host RAM headroom in GiB kept for Linux page cache when SSD-streamed PLE tables (CRUCIBLE_PLE_HOST=1) are active (default 14 in crucible serve; 0 disables the PLE margin guard). Respects --host-reserve-mib and --conversation-cache-mib.")
+[28] admission_reserve_mib
+  options: ["--admission-reserve-mib"]
+  kind: Store, required: false
+  default: None, default_is_str: false
+  metavar: Some("1024..1048576"), choices: None
+  convert: ["7" => Int(7), "-7" => Int(-7), "-0" => Int(0), "1_000" => Int(1000), "65537" => Int(65537), "1.5" => invalid int, "nan" => invalid int, "unlimited" => invalid int, "a//b/./" => invalid int, "::1" => invalid int, "fe80::1%lo" => invalid int, "" => invalid int]
+  help: Some("Free memory (the smaller of host MemAvailable less free CMA pages (CmaFree) and device free) kept at each start (default 9216 MiB: 8 GiB OS, 512 MiB plans, 512 MiB host part). Batched server only. A low value leaves less memory for the OS; on a unified-memory host the GPU uses the same memory. Cache saves keep --host-reserve-mib separately.")
+[29] short_streams
+  options: ["--short-streams"]
+  kind: Store, required: false
+  default: Int(0), default_is_str: false
+  metavar: None, choices: None
+  convert: ["7" => Int(7), "-7" => Int(-7), "-0" => Int(0), "1_000" => Int(1000), "65537" => Int(65537), "1.5" => invalid int, "nan" => invalid int, "unlimited" => invalid int, "a//b/./" => invalid int, "::1" => invalid int, "fe80::1%lo" => invalid int, "" => invalid int]
+  help: Some("Batch slots that hold only --short-ctx tokens.")
+[30] short_ctx
+  options: ["--short-ctx"]
+  kind: Store, required: false
+  default: Int(0), default_is_str: false
+  metavar: None, choices: None
+  convert: ["7" => Int(7), "-7" => Int(-7), "-0" => Int(0), "1_000" => Int(1000), "65537" => Int(65537), "1.5" => invalid int, "nan" => invalid int, "unlimited" => invalid int, "a//b/./" => invalid int, "::1" => invalid int, "fe80::1%lo" => invalid int, "" => invalid int]
+  help: None
+[31] packed_op
+  options: ["--packed-op"]
+  kind: Store, required: false
+  default: None, default_is_str: false
+  metavar: None, choices: Some(["verify_step", "step"])
+  convert: None
+  help: Some("Batch decode with several sessions: packed verification (default verify_step) or the G6c packed step.")
+[32] prefill_interleave
+  options: ["--prefill-interleave"]
+  kind: Store, required: false
+  default: None, default_is_str: false
+  metavar: Some("LAYERS"), choices: None
+  convert: ["7" => Int(7), "-7" => Int(-7), "-0" => Int(0), "1_000" => Int(1000), "65537" => Int(65537), "1.5" => invalid int, "nan" => invalid int, "unlimited" => invalid int, "a//b/./" => invalid int, "::1" => invalid int, "fe80::1%lo" => invalid int, "" => invalid int]
+  help: Some("Batch mode (default 10): decoders run one pass after every LAYERS layers of another request's prompt chunk (0 = off). Lower values cut the longest token gap and slow the prompt.")
+[33] interleave_min_rows
+  options: ["--interleave-min-rows"]
+  kind: Store, required: false
+  default: None, default_is_str: false
+  metavar: Some("ROWS"), choices: None
+  convert: ["7" => Int(7), "-7" => Int(-7), "-0" => Int(0), "1_000" => Int(1000), "65537" => Int(65537), "1.5" => invalid int, "nan" => invalid int, "unlimited" => invalid int, "a//b/./" => invalid int, "::1" => invalid int, "fe80::1%lo" => invalid int, "" => invalid int]
+  help: Some("Batch mode: a prompt chunk with fewer rows runs without decode passes; it ends within the decode gap (default 300; 0 = passes in every bulk chunk).")
+[34] session_replay
+  options: ["--session-replay"]
+  kind: Store, required: false
+  default: None, default_is_str: false
+  metavar: None, choices: Some(["0", "1"])
+  convert: ["7" => Int(7), "-7" => Int(-7), "-0" => Int(0), "1_000" => Int(1000), "65537" => Int(65537), "1.5" => invalid int, "nan" => invalid int, "unlimited" => invalid int, "a//b/./" => invalid int, "::1" => invalid int, "fe80::1%lo" => invalid int, "" => invalid int]
+  help: Some("Session replay (default 1 with a conversation cache): a later turn resumes from the previous turn's decode-time state when its prompt repeats the generated tokens. Use 0 for the fresh-request path (exact reproduction of a request alone).")
+[35] extend_tool_tails
+  options: ["--extend-tool-tails"]
+  kind: Store, required: false
+  default: None, default_is_str: false
+  metavar: None, choices: Some(["0", "1"])
+  convert: ["7" => Int(7), "-7" => Int(-7), "-0" => Int(0), "1_000" => Int(1000), "65537" => Int(65537), "1.5" => invalid int, "nan" => invalid int, "unlimited" => invalid int, "a//b/./" => invalid int, "::1" => invalid int, "fe80::1%lo" => invalid int, "" => invalid int]
+  help: Some("With session replay, this defaults to 0 for GLM-5.3-Flash and 1 for other families. After a turn with tool calls, prefill the reply as the next request renders it while the client runs its tools, so that request resumes from the end of the reply. 0 turns it off.")
+[36] slot_resume
+  options: ["--slot-resume"]
+  kind: Store, required: false
+  default: None, default_is_str: false
+  metavar: None, choices: Some(["0", "1"])
+  convert: ["7" => Int(7), "-7" => Int(-7), "-0" => Int(0), "1_000" => Int(1000), "65537" => Int(65537), "1.5" => invalid int, "nan" => invalid int, "unlimited" => invalid int, "a//b/./" => invalid int, "::1" => invalid int, "fe80::1%lo" => invalid int, "" => invalid int]
+  help: Some("Batch serve with session replay (default 1): a turn that repeats the state still on its slot resumes there with no host restore. 0 always restores from the host cache; outputs are the same.")
+[37] slot_checkpoints
+  options: ["--slot-checkpoints"]
+  kind: Store, required: false
+  default: None, default_is_str: false
+  metavar: None, choices: Some(["0", "1"])
+  convert: ["7" => Int(7), "-7" => Int(-7), "-0" => Int(0), "1_000" => Int(1000), "65537" => Int(65537), "1.5" => invalid int, "nan" => invalid int, "unlimited" => invalid int, "a//b/./" => invalid int, "::1" => invalid int, "fe80::1%lo" => invalid int, "" => invalid int]
+  help: Some("Batch serve with session replay (default 1): keep resume points on each slot at a turn's start, last chunk boundary and prompt end, so a turn that leaves the previous output prefills only the rest. 0 turns them off.")
+[38] cache_probation
+  options: ["--cache-probation"]
+  kind: Store, required: false
+  default: None, default_is_str: false
+  metavar: None, choices: Some(["0", "1"])
+  convert: ["7" => Int(7), "-7" => Int(-7), "-0" => Int(0), "1_000" => Int(1000), "65537" => Int(65537), "1.5" => invalid int, "nan" => invalid int, "unlimited" => invalid int, "a//b/./" => invalid int, "::1" => invalid int, "fe80::1%lo" => invalid int, "" => invalid int]
+  help: Some("Batch serve with a conversation cache (default 1): a state that no later request used (for example a one-time summary request) leaves the cache first and never takes the place of a live session's state. Outputs are the same; 0 turns it off.")
+[39] kv_idle_shrink_seconds
+  options: ["--kv-idle-shrink-seconds"]
+  kind: Store, required: false
+  default: None, default_is_str: false
+  metavar: Some("SECONDS"), choices: None
+  convert: ["7" => Float(7.0), "-7" => Float(-7.0), "-0" => Float(-0.0), "1_000" => Float(1000.0), "65537" => Float(65537.0), "1.5" => Float(1.5), "nan" => Float(NaN), "unlimited" => invalid float, "a//b/./" => invalid float, "::1" => invalid float, "fe80::1%lo" => invalid float, "" => invalid float]
+  help: Some("Wait this long before the paged KV pool releases unused capacity (default 45 seconds). Use 0 to disable idle contraction. Memory pressure can still release segments.")
+[40] kv_cold_max_idle_seconds
+  options: ["--kv-cold-max-idle-seconds"]
+  kind: Store, required: false
+  default: None, default_is_str: false
+  metavar: Some("SECONDS"), choices: None
+  convert: ["7" => Float(7.0), "-7" => Float(-7.0), "-0" => Float(-0.0), "1_000" => Float(1000.0), "65537" => Float(65537.0), "1.5" => Float(1.5), "nan" => Float(NaN), "unlimited" => invalid float, "a//b/./" => invalid float, "::1" => invalid float, "fe80::1%lo" => invalid float, "" => invalid float]
+  help: Some("Let idle contraction evict cached prefixes that no request used for this long, so an idle paged KV pool returns its memory to other processes (default 0: keep them until memory pressure). Needs idle contraction.")
+[41] kv_min_segments
+  options: ["--kv-min-segments"]
+  kind: Store, required: false
+  default: None, default_is_str: false
+  metavar: Some("N"), choices: None
+  convert: ["7" => Int(7), "-7" => Int(-7), "-0" => Int(0), "1_000" => Int(1000), "65537" => Int(65537), "1.5" => invalid int, "nan" => invalid int, "unlimited" => invalid int, "a//b/./" => invalid int, "::1" => invalid int, "fe80::1%lo" => invalid int, "" => invalid int]
+  help: Some("Keep at least N paged KV segments in memory (0 selects the model default, usually 2).")
+[42] prefill_checkpoint_interval
+  options: ["--prefill-checkpoint-interval"]
+  kind: Store, required: false
+  default: None, default_is_str: false
+  metavar: Some("N"), choices: None
+  convert: ["7" => Int(7), "-7" => Int(-7), "-0" => Int(0), "1_000" => Int(1000), "65537" => Int(65537), "1.5" => invalid int, "nan" => invalid int, "unlimited" => invalid int, "a//b/./" => invalid int, "::1" => invalid int, "fe80::1%lo" => invalid int, "" => invalid int]
+  help: Some("Save one mid-prefill checkpoint every N tokens on paged KV pools (0 disables it, default 0). Must be a multiple of 64 up to 1048576. Cannot be used with CRUCIBLE_EXACT=1.")
+[43] cache_idle_minutes
+  options: ["--cache-idle-minutes"]
+  kind: Store, required: false
+  default: None, default_is_str: false
+  metavar: Some("0..10080"), choices: None
+  convert: ["7" => Int(7), "-7" => Int(-7), "-0" => Int(0), "1_000" => Int(1000), "65537" => Int(65537), "1.5" => invalid int, "nan" => invalid int, "unlimited" => invalid int, "a//b/./" => invalid int, "::1" => invalid int, "fe80::1%lo" => invalid int, "" => invalid int]
+  help: Some("Allow eviction from the host cache after N idle minutes. The default is 0 (memory pressure or a full cache only).")
+[44] state_dir
+  options: ["--state-dir"]
+  kind: Store, required: false
+  default: None, default_is_str: false
+  metavar: Some("DIR"), choices: None
+  convert: ["7" => Str("7"), "-7" => Str("-7"), "-0" => Str("-0"), "1_000" => Str("1_000"), "65537" => Str("65537"), "1.5" => Str("1.5"), "nan" => Str("nan"), "unlimited" => Str("unlimited"), "a//b/./" => Str("a/b"), "::1" => Str("::1"), "fe80::1%lo" => Str("fe80::1%lo"), "" => Str(".")]
+  help: Some("Use a private directory for conversation state across restarts (absolute path, mode 0700). Paged models write 64-token .kvp pages and .gdp checkpoints in kv_pages_v1/<identity>/ on prefix reuse, eviction and bounded shutdown. The default daily write limit is 300 GiB. The legacy host cache writes a small state file and 4,096-token blocks. Example: ~/.cache/crucible/states")
+[45] state_disk_max_temp_c
+  options: ["--state-disk-max-temp-c"]
+  kind: Store, required: false
+  default: None, default_is_str: false
+  metavar: Some("N"), choices: None
+  convert: ["7" => Int(7), "-7" => error "expected a non-negative integer", "-0" => error "expected a non-negative integer", "1_000" => Int(1000), "65537" => Int(65537), "1.5" => invalid int, "nan" => invalid int, "unlimited" => invalid int, "a//b/./" => invalid int, "::1" => invalid int, "fe80::1%lo" => invalid int, "" => invalid int]
+  help: Some("Pause new writes to --state-dir at N degrees Celsius. The default is 0 (off).")
+[46] state_disk_gib
+  options: ["--state-disk-gib"]
+  kind: Store, required: false
+  default: None, default_is_str: false
+  metavar: Some("1..65536"), choices: None
+  convert: ["7" => Int(7), "-7" => Int(-7), "-0" => Int(0), "1_000" => Int(1000), "65537" => Int(65537), "1.5" => invalid int, "nan" => invalid int, "unlimited" => invalid int, "a//b/./" => invalid int, "::1" => invalid int, "fe80::1%lo" => invalid int, "" => invalid int]
+  help: Some("Largest size of the files in --state-dir (default 64 GiB).")
+[47] state_disk_write_gib_per_day
+  options: ["--state-disk-write-gib-per-day"]
+  kind: Store, required: false
+  default: None, default_is_str: false
+  metavar: Some("0..65536|unlimited"), choices: None
+  convert: ["7" => Int(7), "-7" => error "expected 0..65536 or unlimited", "-0" => error "expected 0..65536 or unlimited", "1_000" => Int(1000), "65537" => error "expected 0..65536 or unlimited", "1.5" => error "expected 0..65536 or unlimited", "nan" => error "expected 0..65536 or unlimited", "unlimited" => Int(-1), "a//b/./" => error "expected 0..65536 or unlimited", "::1" => error "expected 0..65536 or unlimited", "fe80::1%lo" => error "expected 0..65536 or unlimited", "" => error "expected 0..65536 or unlimited"]
+  help: Some("Limit SSD writes to --state-dir in GiB per local day across restarts (default 300). Use 0 for read-only access or unlimited to remove the daily limit.")
+[48] state_disk_write_delay_ms
+  options: ["--state-disk-write-delay-ms"]
+  kind: Store, required: false
+  default: None, default_is_str: false
+  metavar: Some("0..60000"), choices: None
+  convert: ["7" => Int(7), "-7" => Int(-7), "-0" => Int(0), "1_000" => Int(1000), "65537" => Int(65537), "1.5" => invalid int, "nan" => invalid int, "unlimited" => invalid int, "a//b/./" => invalid int, "::1" => invalid int, "fe80::1%lo" => invalid int, "" => invalid int]
+  help: Some("Tests only: each state write waits this long first (the same-second restore proof). Its states go to their own folder. Default 0.")
+[49] client_request_id_header
+  options: ["--client-request-id-header"]
+  kind: Store, required: false
+  default: None, default_is_str: false
+  metavar: Some("NAME"), choices: None
+  convert: None
+  help: Some("Name of the request header in which a gateway sends its id for the request. A valid value (1 to 64 characters of letters, digits and _ . : -) goes to the log lines as client_request_id; it is never part of a reply. It replaces CRUCIBLE_CLIENT_REQUEST_ID_HEADER. Default: X-Client-Request-Id.")
+[50] allowed_host
+  options: ["--allowed-host"]
+  kind: Append, required: false
+  default: List([]), default_is_str: false
+  metavar: Some("HOST[:PORT]"), choices: None
+  convert: None
+  help: Some("Strict mode: refuse (HTTP 403) every request whose Host header is not listed. Repeat the flag or use commas; HOST without a port matches any port; the match ignores case. It replaces CRUCIBLE_ALLOWED_HOSTS (same format). Default: any Host is accepted, which a reverse proxy needs; strict mode is the defence against DNS rebinding, so use it where a browser can reach the server, for example --allowed-host 127.0.0.1,localhost,[::1].")
+[51] lenient_fields
+  options: ["--lenient-fields"]
+  kind: Store, required: false
+  default: None, default_is_str: false
+  metavar: None, choices: Some(["on", "off"])
+  convert: None
+  help: Some("on: ignore an allow-list of request fields that cannot change the tokens (user, metadata, neutral sampling values, docs/OPENAI_CLIENTS.md); every other unknown field is still refused. off: strict mode, every unknown field is refused. Default on, or CRUCIBLE_LENIENT_FIELDS (0 turns it off).")
+[52] clamp_max_tokens
+  options: ["--clamp-max-tokens", "--no-clamp-max-tokens"]
+  kind: BoolOptional, required: false
+  default: Bool(true), default_is_str: false
+  metavar: None, choices: None
+  convert: None
+  help: Some("Lower max_tokens to the context room instead of rejecting the request (default on, as ./crucible start). --no-clamp-max-tokens refuses such a request with HTTP 400.")
+[53] yarn_reply_reserve
+  options: ["--yarn-reply-reserve"]
+  kind: Store, required: false
+  default: None, default_is_str: false
+  metavar: Some("1..262144"), choices: None
+  convert: ["7" => Int(7), "-7" => Int(-7), "-0" => Int(0), "1_000" => Int(1000), "65537" => Int(65537), "1.5" => invalid int, "nan" => invalid int, "unlimited" => invalid int, "a//b/./" => invalid int, "::1" => invalid int, "fe80::1%lo" => invalid int, "" => invalid int]
+  help: Some("YaRN servers only (--ctx above the model's native context or CRUCIBLE_ROPE_MODE=auto:F): a request is plain when its prompt plus min(max_tokens, N) - 1 fits native positions (262144 for HY4 and Flash-Next; 1048576 for NemoChonk, DeepSeek-V4.1, GLM-5.3-Flash, Inkling 2 Mini, Muse-Glimmer-1.5-30B, Qwen4-27B, and Qwen4-35B-A3B), else YaRN. The server lowers the max_tokens of a plain request to that limit; a reply that reaches it ends with finish_reason length, and the next request runs YaRN (default 32768).")
+[54] temperature
+  options: ["--temperature"]
+  kind: Store, required: false
+  default: None, default_is_str: false
+  metavar: Some("0..2"), choices: None
+  convert: ["7" => Float(7.0), "-7" => Float(-7.0), "-0" => Float(-0.0), "1_000" => Float(1000.0), "65537" => Float(65537.0), "1.5" => Float(1.5), "nan" => Float(NaN), "unlimited" => invalid float, "a//b/./" => invalid float, "::1" => invalid float, "fe80::1%lo" => invalid float, "" => invalid float]
+  help: Some("Override the model temperature. Use 0 for greedy decoding. A scoring request defaults to 0.")
+[55] top_k
+  options: ["--top-k"]
+  kind: Store, required: false
+  default: None, default_is_str: false
+  metavar: Some("N"), choices: None
+  convert: ["7" => Int(7), "-7" => Int(-7), "-0" => Int(0), "1_000" => Int(1000), "65537" => Int(65537), "1.5" => invalid int, "nan" => invalid int, "unlimited" => invalid int, "a//b/./" => invalid int, "::1" => invalid int, "fe80::1%lo" => invalid int, "" => invalid int]
+  help: Some("Override the model top_k up to its vocabulary size. Use 0 to disable the filter.")
+[56] top_p
+  options: ["--top-p"]
+  kind: Store, required: false
+  default: None, default_is_str: false
+  metavar: Some("0..1"), choices: None
+  convert: ["7" => Float(7.0), "-7" => Float(-7.0), "-0" => Float(-0.0), "1_000" => Float(1000.0), "65537" => Float(65537.0), "1.5" => Float(1.5), "nan" => Float(NaN), "unlimited" => invalid float, "a//b/./" => invalid float, "::1" => invalid float, "fe80::1%lo" => invalid float, "" => invalid float]
+  help: Some("Override the model top_p. Use 1 to disable the filter.")
+[57] min_p
+  options: ["--min-p"]
+  kind: Store, required: false
+  default: None, default_is_str: false
+  metavar: Some("0..1"), choices: None
+  convert: ["7" => Float(7.0), "-7" => Float(-7.0), "-0" => Float(-0.0), "1_000" => Float(1000.0), "65537" => Float(65537.0), "1.5" => Float(1.5), "nan" => Float(NaN), "unlimited" => invalid float, "a//b/./" => invalid float, "::1" => invalid float, "fe80::1%lo" => invalid float, "" => invalid float]
+  help: Some("Override the model min_p. Use 0 to disable the filter.")
+[58] presence_penalty
+  options: ["--presence-penalty"]
+  kind: Store, required: false
+  default: None, default_is_str: false
+  metavar: Some("-2..2"), choices: None
+  convert: ["7" => Float(7.0), "-7" => Float(-7.0), "-0" => Float(-0.0), "1_000" => Float(1000.0), "65537" => Float(65537.0), "1.5" => Float(1.5), "nan" => Float(NaN), "unlimited" => invalid float, "a//b/./" => invalid float, "::1" => invalid float, "fe80::1%lo" => invalid float, "" => invalid float]
+  help: Some("Override the model presence penalty. A scoring request keeps 0.")
+[59] frequency_penalty
+  options: ["--frequency-penalty"]
+  kind: Store, required: false
+  default: None, default_is_str: false
+  metavar: Some("-2..2"), choices: None
+  convert: ["7" => Float(7.0), "-7" => Float(-7.0), "-0" => Float(-0.0), "1_000" => Float(1000.0), "65537" => Float(65537.0), "1.5" => Float(1.5), "nan" => Float(NaN), "unlimited" => invalid float, "a//b/./" => invalid float, "::1" => invalid float, "fe80::1%lo" => invalid float, "" => invalid float]
+  help: Some("Override the model frequency penalty. A scoring request keeps 0.")
+[60] repetition_penalty
+  options: ["--repetition-penalty"]
+  kind: Store, required: false
+  default: None, default_is_str: false
+  metavar: Some("0.01..2"), choices: None
+  convert: ["7" => Float(7.0), "-7" => Float(-7.0), "-0" => Float(-0.0), "1_000" => Float(1000.0), "65537" => Float(65537.0), "1.5" => Float(1.5), "nan" => Float(NaN), "unlimited" => invalid float, "a//b/./" => invalid float, "::1" => invalid float, "fe80::1%lo" => invalid float, "" => invalid float]
+  help: Some("Override the model repetition penalty. A scoring request keeps 1.")
+[61] output_sampling_preset
+  options: ["--output-sampling-preset"]
+  kind: Store, required: false
+  default: Str("none"), default_is_str: true
+  metavar: None, choices: Some(["none", "vendor-non-thinking"])
+  convert: None
+  help: Some("Default output_sampling applied after </think> for thinking chat requests that send no output_sampling (default none: single-phase sampling; vendor-non-thinking: Qwen4 non-thinking values).")
+[62] default_max_tokens
+  options: ["--default-max-tokens"]
+  kind: Store, required: false
+  default: Str("max"), default_is_str: true
+  metavar: Some("1..262144|max"), choices: None
+  convert: None
+  help: Some("Output tokens for a request that sends no max_tokens or max_completion_tokens (default max: all the context room after its prompt). A request count is not changed.")
+[63] max_body_mib
+  options: ["--max-body-mib"]
+  kind: Store, required: false
+  default: None, default_is_str: false
+  metavar: Some("N"), choices: None
+  convert: ["7" => Int(7), "-7" => Int(-7), "-0" => Int(0), "1_000" => Int(1000), "65537" => Int(65537), "1.5" => invalid int, "nan" => invalid int, "unlimited" => invalid int, "a//b/./" => invalid int, "::1" => invalid int, "fe80::1%lo" => invalid int, "" => invalid int]
+  help: Some("Largest request body: 1..64 MiB for text-only (default at least 16 MiB), or 1..1024 MiB with vision active (default 256 MiB).")
+[64] vision
+  options: ["--vision", "--no-vision"]
+  kind: BoolOptional, required: false
+  default: None, default_is_str: false
+  metavar: None, choices: None
+  convert: None
+  help: Some("Load the vision tower and accept image_url parts (base64 data: URLs). Enabled automatically when the checkpoint has a runnable vision tower and fits in UMA memory. Use --no-vision to disable image input and reclaim RAM.")
+[65] vision_max_pixels
+  options: ["--vision-max-pixels"]
+  kind: Store, required: false
+  default: None, default_is_str: false
+  metavar: None, choices: None
+  convert: ["7" => Int(7), "-7" => Int(-7), "-0" => Int(0), "1_000" => Int(1000), "65537" => Int(65537), "1.5" => invalid int, "nan" => invalid int, "unlimited" => invalid int, "a//b/./" => invalid int, "::1" => invalid int, "fe80::1%lo" => invalid int, "" => invalid int]
+  help: Some("Downscale larger images to this pixel count (default 2560*1440, as Halogen).")
+[66] vision_max_images
+  options: ["--vision-max-images"]
+  kind: Store, required: false
+  default: None, default_is_str: false
+  metavar: Some("N"), choices: None
+  convert: ["7" => Int(7), "-7" => Int(-7), "-0" => Int(0), "1_000" => Int(1000), "65537" => Int(65537), "1.5" => invalid int, "nan" => invalid int, "unlimited" => invalid int, "a//b/./" => invalid int, "::1" => invalid int, "fe80::1%lo" => invalid int, "" => invalid int]
+  help: Some("Most images in one request (default and limit 256).")
+[67] vision_max_image_mib
+  options: ["--vision-max-image-mib"]
+  kind: Store, required: false
+  default: None, default_is_str: false
+  metavar: Some("N"), choices: None
+  convert: ["7" => Int(7), "-7" => Int(-7), "-0" => Int(0), "1_000" => Int(1000), "65537" => Int(65537), "1.5" => invalid int, "nan" => invalid int, "unlimited" => invalid int, "a//b/./" => invalid int, "::1" => invalid int, "fe80::1%lo" => invalid int, "" => invalid int]
+  help: Some("Largest encoded image in MiB (default 16).")
+[68] thinking_answer_room
+  options: ["--thinking-answer-room"]
+  kind: Store, required: false
+  default: None, default_is_str: false
+  metavar: Some("auto|N"), choices: None
+  convert: None
+  help: Some("Reserve N tokens for the answer. The default is auto (the larger of 1024 tokens and 15%% of max_tokens; 0 under CRUCIBLE_EXACT=1). Use 0 to disable.")
+[69] min_thinking_tokens
+  options: ["--min-thinking-tokens"]
+  kind: Store, required: false
+  default: Int(256), default_is_str: false
+  metavar: Some("N"), choices: None
+  convert: ["7" => Int(7), "-7" => Int(-7), "-0" => Int(0), "1_000" => Int(1000), "65537" => Int(65537), "1.5" => invalid int, "nan" => invalid int, "unlimited" => invalid int, "a//b/./" => invalid int, "::1" => invalid int, "fe80::1%lo" => invalid int, "" => invalid int]
+  help: Some("A thinking request with no explicit thinking budget is served with thinking off when the answer room leaves fewer than N tokens before the close (default 256; 0 = never). Below it the forced close sentence is a large part of the thinking.")
+[70] max_thinking_tokens
+  options: ["--max-thinking-tokens"]
+  kind: Store, required: false
+  default: None, default_is_str: false
+  metavar: Some("N"), choices: None
+  convert: ["7" => Int(7), "-7" => Int(-7), "-0" => Int(0), "1_000" => Int(1000), "65537" => Int(65537), "1.5" => invalid int, "nan" => invalid int, "unlimited" => invalid int, "a//b/./" => invalid int, "::1" => invalid int, "fe80::1%lo" => invalid int, "" => invalid int]
+  help: Some("Server default thinking budget. A request's own budget wins.")
+[71] stream_tool_calls
+  options: ["--stream-tool-calls"]
+  kind: Store, required: false
+  default: Str("on"), default_is_str: true
+  metavar: None, choices: Some(["on", "off"])
+  convert: None
+  help: Some("Stream each tool call when it closes, or as it is written with a strict grammar (default on).")
+[72] end_of_turn_guard
+  options: ["--end-of-turn-guard"]
+  kind: Store, required: false
+  default: Str("on"), default_is_str: true
+  metavar: None, choices: Some(["on", "off"])
+  convert: None
+  help: Some("An end-of-turn token (<|im_end|> or <|endoftext|>) that the model writes inside its reasoning (16 a reply) or inside an open tool call (4 a reply) is kept as text and generation goes on, as in Halogen. A model that quotes a chat template then does not end its reply there. Chat requests only (default on; off: the token ends the reply, as before).")
+[73] thinking_loop_guard
+  options: ["--thinking-loop-guard"]
+  kind: Store, required: false
+  default: Str("on"), default_is_str: true
+  metavar: None, choices: Some(["on", "off"])
+  convert: None
+  help: Some("Guard against runaway loops inside thinking blocks only. Stage 1 suppresses repeated continuation logits while thinking stays open. Stage 2 closes thinking if a hard loop persists. Never intervenes outside thinking. Default on; forced off under CRUCIBLE_EXACT=1.")
+[74] tool_call_retry
+  options: ["--tool-call-retry"]
+  kind: StoreTrue, required: false
+  default: Bool(false), default_is_str: false
+  metavar: None, choices: None
+  convert: None
+  help: Some("When a chat reply is only a malformed tool call, run its answer once more after the same reasoning, with a grammar that forces a tool call. The client gets the malformed text only when the retry fails too. A valid call costs nothing. The engine needs structured output. Off by default.")
+[75] max_requests_per_client
+  options: ["--max-requests-per-client"]
+  kind: Store, required: false
+  default: Int(0), default_is_str: false
+  metavar: Some("0..64"), choices: Some(["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16", "17", "18", "19", "20", "21", "22", "23", "24", "25", "26", "27", "28", "29", "30", "31", "32", "33", "34", "35", "36", "37", "38", "39", "40", "41", "42", "43", "44", "45", "46", "47", "48", "49", "50", "51", "52", "53", "54", "55", "56", "57", "58", "59", "60", "61", "62", "63", "64"])
+  convert: ["7" => Int(7), "-7" => Int(-7), "-0" => Int(0), "1_000" => Int(1000), "65537" => Int(65537), "1.5" => invalid int, "nan" => invalid int, "unlimited" => invalid int, "a//b/./" => invalid int, "::1" => invalid int, "fe80::1%lo" => invalid int, "" => invalid int]
+  help: Some("Open completion requests per client address (0, the default: no limit). All loopback clients share one address.")
+[76] log_engine_errors
+  options: ["--log-engine-errors"]
+  kind: StoreTrue, required: false
+  default: Bool(false), default_is_str: false
+  metavar: None, choices: None
+  convert: None
+  help: Some("Also log the raw text of engine errors that are not known engine messages. Off by default: such a text could quote request content, so use it only to debug with your own data.")
+[77] log_prefix_cache
+  options: ["--log-prefix-cache"]
+  kind: StoreTrue, required: false
+  default: Bool(false), default_is_str: false
+  metavar: None, choices: None
+  convert: None
+  help: Some("Log one stderr line per completed request with prefix-cache hit and miss counts. CRUCIBLE_LOG_PREFIX_CACHE=1 does the same. Off by default.")
+[78] content_special_tokens
+  options: ["--content-special-tokens"]
+  kind: Store, required: false
+  default: Str("text"), default_is_str: true
+  metavar: None, choices: Some(["text", "parse"])
+  convert: None
+  help: Some("Special-token strings such as <|im_end|> or <tool_call> in message content, tool results, tool arguments and tool definitions: text (default) encodes them as plain text; parse makes them control tokens, as before. Only the chat template writes control tokens with text. Prompts with no such string get the same IDs in both modes.")
+[79] lookup
+  options: ["--lookup"]
+  kind: Store, required: false
+  default: None, default_is_str: false
+  metavar: Some("0..7"), choices: Some(["0", "1", "2", "3", "4", "5", "6", "7"])
+  convert: ["7" => Int(7), "-7" => Int(-7), "-0" => Int(0), "1_000" => Int(1000), "65537" => Int(65537), "1.5" => invalid int, "nan" => invalid int, "unlimited" => invalid int, "a//b/./" => invalid int, "::1" => invalid int, "fe80::1%lo" => invalid int, "" => invalid int]
+  help: Some("Prompt lookup depth for speculative requests. The default is 0 for NemoChonk and 7 for other models. Set 0 to disable lookup.")
+[80] mtp_window
+  options: ["--mtp-window"]
+  kind: Store, required: false
+  default: None, default_is_str: false
+  metavar: Some("0..262144"), choices: None
+  convert: ["7" => Int(7), "-7" => Int(-7), "-0" => Int(0), "1_000" => Int(1000), "65537" => Int(65537), "1.5" => invalid int, "nan" => invalid int, "unlimited" => invalid int, "a//b/./" => invalid int, "::1" => invalid int, "fe80::1%lo" => invalid int, "" => invalid int]
+  help: Some("MTP warm-up rows (mtp_prefix). On Qwen4 (default 0) and Flash-Next (default 4096), 0 sets an unbounded full-prompt MTP window; send \"spec\": 0 in the request JSON to disable MTP during serving. On GLM-5.3 (default 4096) and DeepSeek-V4.1, 0 disables MTP at startup. NemoChonk defaults to MTP-5 for single-slot greedy requests and MTP-3 otherwise. Set 0 to disable it. Set CRUCIBLE_EXACT=1 for byte-exact greedy runs.")
+[81] draft_capture
+  options: ["--draft-capture"]
+  kind: Store, required: false
+  default: None, default_is_str: false
+  metavar: Some("DIR"), choices: None
+  convert: ["7" => Str("7"), "-7" => Str("-7"), "-0" => Str("-0"), "1_000" => Str("1_000"), "65537" => Str("65537"), "1.5" => Str("1.5"), "nan" => Str("nan"), "unlimited" => Str("unlimited"), "a//b/./" => Str("a/b"), "::1" => Str("::1"), "fe80::1%lo" => Str("fe80::1%lo"), "" => Str(".")]
+  help: Some("Batch mode, default off (#122): write draft vocabulary data of finished turns to DIR (absolute, made 0700). Never text, request IDs or times finer than the day.")
+[82] draft_capture_mode
+  options: ["--draft-capture-mode"]
+  kind: Store, required: false
+  default: Str("counts"), default_is_str: true
+  metavar: None, choices: Some(["counts", "tokens"])
+  convert: None
+  help: Some("counts (default): block counts of generated tokens per day and turn class, numbers only; it never writes a token ID. tokens: a token ID spool for the machine-only training pipeline; only this exact value turns it on, and it needs the user's explicit approval.")
+[83] draft_capture_max_gib
+  options: ["--draft-capture-max-gib"]
+  kind: Store, required: false
+  default: None, default_is_str: false
+  metavar: Some("1..1024"), choices: None
+  convert: ["7" => Int(7), "-7" => Int(-7), "-0" => Int(0), "1_000" => Int(1000), "65537" => Int(65537), "1.5" => invalid int, "nan" => invalid int, "unlimited" => invalid int, "a//b/./" => invalid int, "::1" => invalid int, "fe80::1%lo" => invalid int, "" => invalid int]
+  help: Some("tokens mode: the spool size limit over all days (default 8).")
+[84] draft_blocks
+  options: ["--draft-blocks"]
+  kind: Store, required: false
+  default: None, default_is_str: false
+  metavar: Some("FILE"), choices: None
+  convert: ["7" => Str("7"), "-7" => Str("-7"), "-0" => Str("-0"), "1_000" => Str("1_000"), "65537" => Str("65537"), "1.5" => Str("1.5"), "nan" => Str("nan"), "unlimited" => Str("unlimited"), "a//b/./" => Str("a/b"), "::1" => Str("::1"), "fe80::1%lo" => Str("fe80::1%lo"), "" => Str(".")]
+  help: Some("Batch mode: the draft head's 128-token vocabulary blocks (sorted unique IDs, comma-separated; default the built-in 64K head). It changes only the drafts, never an output (#122).")
+[85] dflash
+  options: ["--dflash"]
+  kind: Store, required: false
+  default: None, default_is_str: false
+  metavar: Some("DIR"), choices: None
+  convert: ["7" => Str("7"), "-7" => Str("-7"), "-0" => Str("-0"), "1_000" => Str("1_000"), "65537" => Str("65537"), "1.5" => Str("1.5"), "nan" => Str("nan"), "unlimited" => Str("unlimited"), "a//b/./" => Str("a/b"), "::1" => Str("::1"), "fe80::1%lo" => Str("fe80::1%lo"), "" => Str(".")]
+  help: Some("DFlash 2 draft directory for NemoChonk, Inkling 2 Mini, Muse-Glimmer-1.5-30B, and Qwen4-35B-A3B.")
+[86] dflash_tree
+  options: ["--dflash-tree"]
+  kind: StoreTrue, required: false
+  default: Bool(false), default_is_str: false
+  metavar: None, choices: None
+  convert: None
+  help: Some("Verify draft tokens in a tree. Requires --dflash (Inkling 2 with --streams 1, Muse-Glimmer with --streams 1..8, or NemoChonk with --streams 1..8).")
+[87] lora
+  options: ["--lora"]
+  kind: Store, required: false
+  default: None, default_is_str: false
+  metavar: Some("DIR"), choices: None
+  convert: None
+  help: Some("Startup lm_head-only PEFT LoRA adapter directory (adapter_config.json and adapter_model.safetensors, or a peft/ subdirectory).")
+[88] ablate
+  options: ["--ablate"]
+  kind: Store, required: false
+  default: None, default_is_str: false
+  metavar: Some("PATH"), choices: None
+  convert: ["7" => Str("7"), "-7" => Str("-7"), "-0" => Str("-0"), "1_000" => Str("1_000"), "65537" => Str("65537"), "1.5" => Str("1.5"), "nan" => Str("nan"), "unlimited" => Str("unlimited"), "a//b/./" => Str("a/b"), "::1" => Str("::1"), "fe80::1%lo" => Str("fe80::1%lo"), "" => Str(".")]
+  help: Some("Opt-in runtime abliteration sidecar file (maps to CRUCIBLE_ABLATE). Serves both the stock model and <model>-ablit (alias <model>-abliterated) in one process by default (--ablate-mode request). Off by default; never downloads sidecars.")
+[89] ablate_mode
+  options: ["--ablate-mode"]
+  kind: Store, required: false
+  default: None, default_is_str: false
+  metavar: Some("request|all"), choices: Some(["request", "all"])
+  convert: None
+  help: Some("Abliteration mode with --ablate: request (default; serves both stock and <model>-ablit per request via CRUCIBLE_ABLATE_MODE=request) or all (process-wide abliteration for every request).")
+[90] trunk
+  options: ["--trunk"]
+  kind: Store, required: false
+  default: None, default_is_str: false
+  metavar: Some("DIR"), choices: None
+  convert: ["7" => Str("7"), "-7" => Str("-7"), "-0" => Str("-0"), "1_000" => Str("1_000"), "65537" => Str("65537"), "1.5" => Str("1.5"), "nan" => Str("nan"), "unlimited" => Str("unlimited"), "a//b/./" => Str("a/b"), "::1" => Str("::1"), "fe80::1%lo" => Str("fe80::1%lo"), "" => Str(".")]
+  help: Some("NemoChonk full-k54 trunk directory with trunk.safetensors and trunk.safetensors.index.json (sets CRUCIBLE_NEMO_TRUNK).")
+[91] draft_overlay
+  options: ["--draft-overlay"]
+  kind: Store, required: false
+  default: None, default_is_str: false
+  metavar: Some("PATH"), choices: None
+  convert: ["7" => Str("7"), "-7" => Str("-7"), "-0" => Str("-0"), "1_000" => Str("1_000"), "65537" => Str("65537"), "1.5" => Str("1.5"), "nan" => Str("nan"), "unlimited" => Str("unlimited"), "a//b/./" => Str("a/b"), "::1" => Str("::1"), "fe80::1%lo" => Str("fe80::1%lo"), "" => Str(".")]
+  help: Some("Optional NemoChonk BF16 MTP draft overlay safetensors file (17 BF16 draft-layer tensors, plus optional FP32 router_biases). Disabled in exact mode.")
+[92] draft_overlay_sha256
+  options: ["--draft-overlay-sha256"]
+  kind: Store, required: false
+  default: None, default_is_str: false
+  metavar: Some("HEX"), choices: None
+  convert: None
+  help: Some("Expected 64-hex SHA-256 digest for --draft-overlay (requires --draft-overlay).")
+[93] draft_stats
+  options: ["--draft-stats"]
+  kind: StoreTrue, required: false
+  default: Bool(false), default_is_str: false
+  metavar: None, choices: None
+  convert: None
+  help: Some("Batch mode, default off (#122; needs --draft-capture in counts mode): also write counts of draft tokens by position, turn class and rejected target token to DIR/draft-stats-DAY.json. Counts of single token IDs only; the engine merges each request before it reports.")
+[94] default_thinking
+  options: ["--default-thinking"]
+  kind: Store, required: false
+  default: None, default_is_str: false
+  metavar: None, choices: Some(["on", "off"])
+  convert: None
+  help: Some("Thinking for chat requests that omit the switch and effort. Default on for NemoChonk, DeepSeek-V4.1, GLM-5.3-Flash, Inkling 2 Mini, Muse-Glimmer-1.5-30B, Qwen4-27B, and Qwen4-35B-A3B. Default off for HY4 and Flash-Next.")
+[95] systemd
+  options: ["--systemd"]
+  kind: StoreTrue, required: false
+  default: Bool(false), default_is_str: false
+  metavar: None, choices: None
+  convert: None
+  help: Some("Run as a systemd Type=notify service (the unit that ./crucible service install writes sets it): tell systemd when the engine is loaded and the port listens, feed the watchdog while the engine makes progress, and exit with code 3 when the engine stops. Needs NOTIFY_SOCKET.")
+[96] watchdog_stall_seconds
+  options: ["--watchdog-stall-seconds"]
+  kind: Store, required: false
+  default: None, default_is_str: false
+  metavar: Some("10..600"), choices: None
+  convert: ["7" => Int(7), "-7" => Int(-7), "-0" => Int(0), "1_000" => Int(1000), "65537" => Int(65537), "1.5" => invalid int, "nan" => invalid int, "unlimited" => invalid int, "a//b/./" => invalid int, "::1" => invalid int, "fe80::1%lo" => invalid int, "" => invalid int]
+  help: Some("With --systemd: stop feeding the systemd watchdog when the engine sent no line for this long (default 50). A hung engine is found within this time plus WatchdogSec.")
+[97] pd_config
+  options: ["--pd-config"]
+  kind: Store, required: false
+  default: None, default_is_str: false
+  metavar: Some("FILE"), choices: None
+  convert: None
+  help: Some("Experimental remote prefill settings (JSON). Disabled by default.")
