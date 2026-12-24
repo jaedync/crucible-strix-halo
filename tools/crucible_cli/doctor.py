@@ -43,7 +43,7 @@ from .doctor_storage import (  # noqa: F401
     _disk_ngram16_check, _disk_speed, _same_disk, _state_dir_check, _state_usage,
 )
 from .doctor_traps import (  # noqa: F401
-    DEV_SHM_MIN_BYTES, TMPFS_TMP_WARN_BYTES, UMA_WARN_BYTES, ZFS_ARC_WARN_BYTES, _is_container,
+    DEV_SHM_MIN_BYTES, TMPFS_TMP_WARN_BYTES, UMA_WARN_BYTES, ZFS_ARC_WARN_BYTES, _gfx_pipe1_check, _is_container,
     _strix_halo_host_traps,
 )
 from .files import Sandbox
@@ -158,6 +158,7 @@ def run_checks(host, s, measure=False, offer_private_runtime=True, nvme_read_che
     live = _server_alive(host, s)
     _gpu_free_check(host, add, live)
     _strix_halo_host_traps(host, s, add, total, fit, distro, gtt)
+    _gfx_pipe1_check(host, add)
 
     state, detail = s.model_state() if s.entry else ("ok", "")
     if s.entry:

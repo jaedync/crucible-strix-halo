@@ -1,6 +1,8 @@
 """The doctor checks of the known Strix Halo host traps. They only read /proc and /sys."""
+import re
 from pathlib import Path
 
+from . import rocm
 from .doctor_base import GIB, MIB, _int, _mount_for_path, _proc_mounts, _read, _vram_total
 from .doctor_fixes import kernel_fix
 
@@ -8,6 +10,8 @@ ZFS_ARC_WARN_BYTES = 8 * GIB
 TMPFS_TMP_WARN_BYTES = 4 * GIB
 UMA_WARN_BYTES = 1024 * MIB
 DEV_SHM_MIN_BYTES = 2 * GIB
+GFX_PIPE1_ISSUE = "https://github.com/ROCm/amdgpu/issues/251"
+GFX_PIPE1_FIXED_7_3 = 11   # Linux 7.3.11 and 7.4 turn off gfx pipe1 again (upstream 8125240b6d69)
 
 
 def _is_container(host):
@@ -20,6 +24,32 @@ def _is_container(host):
         if any(tok in text for tok in ("docker", "containerd", "kubepods", "podman", "libpod")):
             return True
     return False
+
+
+def _has_gfx_pipe1(major, minor, patch, is_rc):
+    """True for the mainline kernels that use the second gfx pipe: 7.3 to 7.3.10, and each 7.4 release candidate."""
+    if (major, minor) == (7, 3):
+        return patch < GFX_PIPE1_FIXED_7_3
+    return (major, minor) == (7, 4) and is_rc
+
+
+def _gfx_pipe1_check(host, add):
+    """The gfx_0.1.0 ring timeouts of Linux 7.3 on gfx1151. No row for another GPU or an unknown kernel version."""
+    release = _read(Path(host.proc) / "sys/kernel/osrelease")
+    version = re.match(r"(\d+)\.(\d+)(?:\.(\d+))?", release or "")
+    if version is None or not host.platform.startswith("linux") or "gfx1151" not in rocm.kfd_gfx(host):
+        return
+    major, minor, patch = (int(x or 0) for x in version.groups())
+    title = "Linux kernel gfx pipe1 on gfx1151"
+    if not _has_gfx_pipe1(major, minor, patch, bool(re.search(r"[-.]rc\d", release))):
+        add("gfx-pipe1", title, "pass", f"Linux {release}")
+        return
+    add("gfx-pipe1", title, "warn",
+        f"Linux {release} can stop the GPU with 'ring gfx_0.1.0 timeout' errors, mostly when a desktop or a game runs",
+        "Use Linux 7.3.11 or later, Linux 7.4 or later, or Linux 7.2. As an alternative, use a 7.3 kernel with the patch "
+        "\"drm/amdgpu/gfx11: disable gfx pipe1 support\".\n"
+        "If your distribution kernel has this patch, ignore this warning.\n"
+        f"Details: {GFX_PIPE1_ISSUE}")
 
 
 def _strix_halo_host_traps(host, s, add, total_mem_kb, fit, distro, gtt):
