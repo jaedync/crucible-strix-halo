@@ -316,7 +316,7 @@ fn engine_texts() -> std::collections::BTreeSet<String> {
     for name in [
         "engine/runtime/constraint_helper.h",
         "engine/runtime/constraint_xgr.cc",
-        "engine/serve/batch_session.h",
+        "engine/serve/batch_session_validate.h",
         "engine/serve/serve.h",
     ] {
         let text = std::fs::read_to_string(root.join(name)).unwrap_or_else(|e| panic!("{name}: {e}"));
