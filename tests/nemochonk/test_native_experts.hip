@@ -286,6 +286,46 @@ int main() {
   ExpertWeightsFixture wf;
   Buffer<uint16_t> d_act(linear::kActivationCount);
   NK_CHECK(linear::InitActivationTable(d_act.ptr));
+  // Also verify every tile width explicitly (1,2,4,8,9,16,17,32,33,48,64,65,96,127,128 + padding).
+  {
+    const std::vector<int> spans = {1, 2, 3, 4, 7, 8, 9, 15, 16, 17, 24, 32, 33, 48, 63, 64, 65, 96, 127, 128};
+    std::vector<int> h_ids;
+    int exp = 0;
+    for (int sp : spans) h_ids.insert(h_ids.end(), sp, exp++);
+    h_ids.insert(h_ids.end(), 135, -1);  // forces >128 padding tiles (128 + 7)
+    while (h_ids.size() % kTop != 0) h_ids.push_back(exp);
+    const int rows = int(h_ids.size()) / kTop;
+    const int slots = int(h_ids.size());
+    const int padded = g64::PanelRows(rows);
+    const int bound = TileBound<128>(slots);
+    std::shuffle(h_ids.begin(), h_ids.end(), rng);
+    std::vector<float> h_down(size_t(rows) * kLatent);
+    for (float& v : h_down) v = format::Expand(format::Bfloat((int(rng() % 2049) - 1024) * 0x1p-10f));
+    std::vector<float> h_w(slots, 0.25f);
+    std::vector<uint16_t> h_gain(kLatent);
+    for (auto& g : h_gain) g = format::Bfloat(0.875f);
+    Buffer<int> d_ids(h_ids), d_perm(slots), d_ord(slots);
+    Buffer<Tile> d_tiles(bound);
+    Buffer<float> d_down(h_down), d_w(h_w), d_out32(size_t(slots) * kLatent), d_mix(size_t(rows) * kLatent);
+    Buffer<uint16_t> d_gain(h_gain), d_mid(size_t(slots) * kInner), ref_panel(size_t(padded) * kLatent);
+    NK_CHECK((GroupRoutes<false, 128>(d_ids.ptr, slots, d_tiles.ptr, d_perm.ptr, d_ord.ptr, nullptr)));
+    auto* d_gx = reinterpret_cast<uint16_t*>(d_out32.ptr);
+    linear::GroupInput<<<(slots * (kLatent / 8) + 255) / 256, 256>>>(d_down.ptr, d_gx, d_perm.ptr, slots);
+    NK_CHECK(hipGetLastError());
+    NK_CHECK(brief::First(wf.table.ptr, d_tiles.ptr, d_gx, d_mid.ptr, d_act.ptr, slots, rows));
+    NK_CHECK(sparse::Prompt(wf.table.ptr, d_tiles.ptr, d_perm.ptr, d_mid.ptr, d_out32.ptr, slots, rows));
+    gpu::MixAndNormalize(d_mix.ptr, d_out32.ptr, d_w.ptr, d_gain.ptr, rows);
+    NK_CHECK(g64::PackInput<kLatent>(d_mix.ptr, ref_panel.ptr, rows));
+    const auto ref_host = ref_panel.Get();
+    Buffer<uint16_t> d_out16(size_t(slots) * kLatent + 512), got_panel(size_t(padded) * kLatent + 512);
+    Poison(d_out16);
+    Poison(got_panel);
+    NK_CHECK(ne::PrefillExpertsAndMixPanel(wf.table.ptr, d_ids.ptr, d_w.ptr, d_gain.ptr, d_down.ptr,
+                                           d_mid.ptr, d_out16.ptr, got_panel.ptr, d_act.ptr,
+                                           d_tiles.ptr, d_perm.ptr, d_ord.ptr, rows));
+    CheckBitwiseWithCanary(got_panel, ref_host, size_t(padded) * kLatent, "PrefillExpertsAndMixPanel.all_spans");
+    std::puts("PASS PrefillExpertsAndMixPanel.all_spans (1..128 + wide padding, bitwise + canary)");
+  }
   for (int rows : {1, 16, 31, 127, 128, 129, 257, 8192}) {
     CheckEndToEndRows(wf, d_act, rows);
   }
