@@ -4239,6 +4239,10 @@ __global__ void __launch_bounds__(256) Glm5NextMoeGroupedCombineKernel(
   dst[3] = acc.w;
 }
 
+inline constexpr int kGlm5NextWideRows = 32;  // gpu_wide_rows.h
+template <bool Stream>
+void LaunchGlm5NextPackedRowsK6(const Glm5NextLinearRef&, const __half* xh_packed, float* dst, int out_stride, int rows, hipStream_t);
+
 // ---------------------------------------------------------------------------
 // 4. Unified zero-sync EXL3 / dense host launcher (WMMA prefill + direct GEMV)
 // ---------------------------------------------------------------------------
@@ -4473,7 +4477,11 @@ inline void LaunchGlm5NextLinearEx(const Glm5NextLinearRef& lin, const void* d_s
     // Enforces split_s == pick_split(1) so R=5..16 matches R=1 bit-for-bit while reading weights ONCE!
     const int s1 = pick_split(1);
     if (!is_half && rem >= 5 && sc.done != nullptr && ((a_blocks / s1) & 7) == 0 && max_chunk >= 5) {
-      const int stream_cap = std::min(rem, std::min(16, max_chunk));
+      // One K=6 WMMA pass reads the weights once for up to 32 rows. The other kernels stop at 16 rows.
+      const int wide_cap = std::min({rem, kGlm5NextWideRows, max_chunk});
+      const bool wide = lin.k == 6 && n_out_groups >= 4 && pick_split(wide_cap) == s1 && !crucible::NumericsExact() &&
+                        sc.xh_packed != nullptr && size_t(wide_cap) * size_t(lin.in_dim) <= sc.xh_packed_elems;
+      const int stream_cap = wide ? wide_cap : std::min(wide_cap, 16);
       if (stream_cap >= 5 && pick_split(stream_cap) == s1) {
         const int in_waves = stream_cap * n_in_blocks;
         if ((lin.k == 4 || lin.k == 5 || lin.k == 6) && !crucible::NumericsExact() && sc.xh_packed != nullptr &&
@@ -4485,16 +4493,7 @@ inline void LaunchGlm5NextLinearEx(const Glm5NextLinearRef& lin, const void* d_s
           // the final dispatch fits in a single wave tile.
           auto project = [&]<bool Stream>() {
             if (lin.k == 6) {
-              const unsigned wgrid = static_cast<unsigned>(std::min(40, n_out_groups));
-              if (lin.in_dim <= 4096 && (a_blocks & 7) == 0 && a_blocks >= 64) {
-                hipLaunchKernelGGL(Glm5NextExl3CoopDecodeWmmaK6Kernel<Stream>, dim3(wgrid), dim3(256), 0, stream,
-                                   lin.tiles, sc.xh_packed, lin.svh, lin.bias, dst_r,
-                                   lin.in_dim, lin.out_dim, out_stride, stream_cap);
-              } else {
-                hipLaunchKernelGGL(Glm5NextExl3StagDecodeWmmaK6Kernel<Stream>, dim3(wgrid), dim3(256), 0, stream,
-                                   lin.tiles, sc.xh_packed, lin.svh, lin.bias, dst_r,
-                                   lin.in_dim, lin.out_dim, out_stride, stream_cap);
-              }
+              LaunchGlm5NextPackedRowsK6<Stream>(lin, sc.xh_packed, dst_r, out_stride, stream_cap, stream);
             } else if (lin.k == 5) {
               hipLaunchKernelGGL((Glm5NextExl3DecodeWmmaKernel<5, Stream>), dim3(static_cast<unsigned>(n_out_groups)), dim3(256), 0,
                                  stream, lin.tiles, sc.xh_packed, lin.svh, lin.bias, dst_r,
@@ -4691,3 +4690,4 @@ inline void LaunchGlm5NextLinear(const Glm5NextLinearRef& lin, const float* d_sr
 }
 
 }  // namespace crucible::glm5next
+#include "gpu_wide_rows.h"

@@ -922,6 +922,44 @@ add_custom_command(
 )
 add_custom_target(test_glm5next_vision_cache_gpu DEPENDS "${TEST_GLM5NEXT_VISION_CACHE_GPU_BIN}")
 
+# Multi-row decode kernels: bit parity with one weight read per row (built offline, run on the GPU host).
+add_hip_tu(test_glm5next_decode_rows_gpu_obj tests/glm5next/test_glm5next_decode_rows_gpu.hip TEST_GLM5NEXT_DECODE_ROWS_GPU_OBJ)
+set(TEST_GLM5NEXT_DECODE_ROWS_GPU_BIN "${CMAKE_BINARY_DIR}/bin/test_glm5next_decode_rows_gpu")
+add_custom_command(
+  OUTPUT "${TEST_GLM5NEXT_DECODE_ROWS_GPU_BIN}"
+  COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/bin"
+  COMMAND "${HIPCC}" --offload-arch=${GPU_ARCH} --rocm-path=${ROCM_PATH}
+          "${TEST_GLM5NEXT_DECODE_ROWS_GPU_OBJ}"
+          -Wl,--start-group
+          "$<TARGET_FILE:crucible_host>"
+          -Wl,--end-group
+          ${CRUCIBLE_LINK_RPATH} -pthread
+          -o "${TEST_GLM5NEXT_DECODE_ROWS_GPU_BIN}"
+  DEPENDS test_glm5next_decode_rows_gpu_obj crucible_host "${TEST_GLM5NEXT_DECODE_ROWS_GPU_OBJ}"
+  COMMENT "LINK ${TEST_GLM5NEXT_DECODE_ROWS_GPU_BIN}"
+  COMMAND_EXPAND_LISTS
+)
+add_custom_target(test_glm5next_decode_rows_gpu DEPENDS "${TEST_GLM5NEXT_DECODE_ROWS_GPU_BIN}")
+
+# Decode projections with F16 weights: bit parity with one output per workgroup (built offline, run on the GPU host).
+add_hip_tu(test_glm5next_f16_tiles_gpu_obj tests/glm5next/test_glm5next_f16_tiles_gpu.hip TEST_GLM5NEXT_F16_TILES_GPU_OBJ)
+set(TEST_GLM5NEXT_F16_TILES_GPU_BIN "${CMAKE_BINARY_DIR}/bin/test_glm5next_f16_tiles_gpu")
+add_custom_command(
+  OUTPUT "${TEST_GLM5NEXT_F16_TILES_GPU_BIN}"
+  COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/bin"
+  COMMAND "${HIPCC}" --offload-arch=${GPU_ARCH} --rocm-path=${ROCM_PATH}
+          "${TEST_GLM5NEXT_F16_TILES_GPU_OBJ}"
+          -Wl,--start-group
+          "$<TARGET_FILE:crucible_host>"
+          -Wl,--end-group
+          ${CRUCIBLE_LINK_RPATH} -pthread
+          -o "${TEST_GLM5NEXT_F16_TILES_GPU_BIN}"
+  DEPENDS test_glm5next_f16_tiles_gpu_obj crucible_host "${TEST_GLM5NEXT_F16_TILES_GPU_OBJ}"
+  COMMENT "LINK ${TEST_GLM5NEXT_F16_TILES_GPU_BIN}"
+  COMMAND_EXPAND_LISTS
+)
+add_custom_target(test_glm5next_f16_tiles_gpu DEPENDS "${TEST_GLM5NEXT_F16_TILES_GPU_BIN}")
+
 # ---------------------------------------------------------------------------
 # 8. DeepSeek-V4.1-Flash (deepseek_v41) per-family dynamic engine plugin:
 #    - crucible_plugin_deepseekv41: lib/libcrucible_deepseekv41.so (HIP gfx1151, independent of engine.hip)
