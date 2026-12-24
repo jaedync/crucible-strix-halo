@@ -707,18 +707,20 @@ inline std::vector<Dsv41CapturePoint> Dsv41ChunkCapturePoints(
     size_t off, size_t end, size_t prompt_len, int shared_prefix, int cache_prefix,
     std::span<const int> cache_breakpoints = {}, int periodic_interval = 0,
     std::span<const ImageSpanDesc> images = {}, bool exact_mode = false,
-    std::string_view cache_control = "auto") {
+    std::string_view cache_control = "auto", bool allow_legacy_exact_splits = false) {
   std::vector<Dsv41CapturePoint> pts;
   if (cache_control == "bypass") return pts;
   const size_t shared_cut =
       (shared_prefix > 0 && static_cast<size_t>(shared_prefix) < prompt_len) ? static_cast<size_t>(shared_prefix) : 0u;
   const size_t prefix_cut =
       (cache_prefix > 0 && static_cast<size_t>(cache_prefix) < prompt_len) ? static_cast<size_t>(cache_prefix) : 0u;
-  if (shared_cut > off && shared_cut <= end) {
-    pts.push_back({shared_cut, crucible::CacheRetention::Shared, false});
-  }
-  if (prefix_cut > off && prefix_cut <= end && prefix_cut != shared_cut) {
-    pts.push_back({prefix_cut, crucible::CacheRetention::Session, false});
+  if (!exact_mode || allow_legacy_exact_splits) {
+    if (shared_cut > off && shared_cut <= end) {
+      pts.push_back({shared_cut, crucible::CacheRetention::Shared, false});
+    }
+    if (prefix_cut > off && prefix_cut <= end && prefix_cut != shared_cut) {
+      pts.push_back({prefix_cut, crucible::CacheRetention::Session, false});
+    }
   }
   if (!exact_mode && (!cache_breakpoints.empty() || periodic_interval > 0)) {
     PrefillCheckpointPlan plan;
@@ -734,13 +736,14 @@ inline std::vector<Dsv41CapturePoint> Dsv41ChunkCapturePoints(
     plan.cache_control = cache_control;
     plan.allow_range_end = true;
     for (const size_t cut : CollectPrefillCheckpoints(plan)) {
-      const bool exists = std::any_of(pts.begin(), pts.end(), [&](const Dsv41CapturePoint& p) { return p.pos == cut; });
+      const bool exists =
+          std::any_of(pts.begin(), pts.end(), [&](const Dsv41CapturePoint& p) { return p.pos == cut; });
       if (!exists) pts.push_back({cut, crucible::CacheRetention::Session, false});
     }
   }
   std::sort(pts.begin(), pts.end(), [](const Dsv41CapturePoint& a, const Dsv41CapturePoint& b) { return a.pos < b.pos; });
   if (end == prompt_len && prompt_len > off) {
-    pts.push_back({prompt_len, crucible::CacheRetention::Session, prefix_cut > 0});
+    pts.push_back({prompt_len, crucible::CacheRetention::Session, (!exact_mode || allow_legacy_exact_splits) && prefix_cut > 0});
   }
   return pts;
 }
@@ -1199,7 +1202,7 @@ class DeepseekV41HostSession final : public DeepseekV41Session {
     if (can_cache) {
       points = Dsv41ChunkCapturePoints(sl.prefill_cursor, chunk_end, total, sl.req.shared_prefix_tokens,
                                        sl.req.cache_prefix_tokens, sl.req.cache_breakpoints, 0, {},
-                                       sl.exact_mode, sl.req.cache_control);
+                                       sl.exact_mode, sl.req.cache_control, /*allow_legacy_exact_splits=*/true);
     }
 
     size_t sub_off = sl.prefill_cursor;
@@ -2181,6 +2184,10 @@ class DeepseekV41HostServe final : public ServeBackend {
     const auto* dsv_sess = dynamic_cast<const DeepseekV41Session*>(session_.get());
     const bool ready_vision = dsv_sess != nullptr && dsv_sess->HasVisionLoaded();
     const bool ready_kv_pool = dsv_sess != nullptr && dsv_sess->UsesUnifiedKv();
+    if (sc.prefill_checkpoint_interval > 0 && !ready_kv_pool) {
+      throw ServeEnded(CRUCIBLE_E_INVALID_ARGUMENT, 2,
+                       "deepseekv41 serve: --prefill-checkpoint-interval requires unified paged KV");
+    }
     std::string slot_ctxs = "[";
     for (int i = 0; i < si.slots; ++i) {
       if (i > 0) slot_ctxs += ',';

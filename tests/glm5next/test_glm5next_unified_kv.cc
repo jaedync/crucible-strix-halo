@@ -1956,6 +1956,39 @@ static void TestPrefillCheckpointsAndOrphanReleasePrune() {
   CHECK(Glm5NextPagedKvManager::NextPrefillCapture(0, 500, 256, 256, bps, 128, {}, true, "auto") == 500u);
   CHECK(Glm5NextPagedKvManager::NextPrefillCapture(0, 500, 256, 256, bps, 128, {}, false, "bypass") == 500u);
 
+  // H1: cooperative yield every <= chunk rows even when prefill_checkpoint_interval < pass_rows.
+  for (const int interval : {1024, 768, 64}) {
+    constexpr size_t kPrompt = 5000;
+    constexpr size_t kChunk = 2048;
+    size_t pos = 0;
+    int yield_count = 0;
+    std::vector<size_t> captured;
+    while (pos < kPrompt) {
+      const size_t call_start = pos;
+      const size_t yield_at = std::min(kPrompt, call_start + kChunk);
+      while (pos < kPrompt) {
+        const size_t next_cap =
+            Glm5NextPagedKvManager::NextPrefillCapture(pos, kPrompt, 0, 0, {}, interval, {}, false, "auto");
+        const auto step = crucible::ffi::glm5next::PlanGlm5NextPrefillStep(pos, kPrompt, kChunk, yield_at, next_cap, false);
+        CHECK(step.rows > 0 && pos + step.rows <= yield_at);
+        pos += step.rows;
+        if (pos == next_cap && pos < kPrompt) captured.push_back(pos);
+        if (step.should_yield_after) {
+          ++yield_count;
+          break;
+        }
+      }
+      CHECK(pos - call_start <= kChunk);
+    }
+    CHECK(pos == kPrompt);
+    CHECK(yield_count == 2);  // Yields at 2048 and 4096 on a 5000-token prompt with chunk=2048.
+    for (size_t expected = size_t(interval); expected < kPrompt; expected += size_t(interval)) {
+      if (expected + 64 <= kPrompt || expected % 64 == 0) {
+        CHECK(std::find(captured.begin(), captured.end(), expected) != captured.end());
+      }
+    }
+  }
+
   // 2. PR #358 M1 regression: ReleaseSequence(..., keep_in_cache=false) prunes orphaned off-grid
   //    checkpoints immediately even when cold_evictions did not increment.
   const auto tiny = MakeTinyConfig();
@@ -2066,6 +2099,41 @@ static void TestPrefillCheckpointsAndOrphanReleasePrune() {
     CHECK(threw);
   }
   unsetenv("CRUCIBLE_EXACT");
+  // M2: non-paged Glm5NextHostServe must reject positive --prefill-checkpoint-interval.
+  {
+    struct NonPagedSession final : Glm5NextSessionBase {
+      NonPagedSession(int slots, const SessionConfig& s) : Glm5NextSessionBase(slots, s) {}
+      SessionInfo Info() const override { return SessionInfo{1, 512, 64}; }
+      bool Poisoned() const override { return false; }
+      std::string KvPoolStatusJson() override { return {}; }
+      Events Open(uint64_t, const OpenRequest&) override { return {}; }
+      void AttachImages(uint64_t, std::vector<Glm5NextImageInput>) override {}
+      Events OpenWithImages(uint64_t, const OpenRequest&, std::vector<Glm5NextImageInput>) override { return {}; }
+      Events Prefill(uint64_t, const std::vector<uint64_t>&, int, const PartCallback&) override { return {}; }
+      Events Step(const std::vector<uint64_t>&) override { return {}; }
+      Events VerifyStep(const std::vector<uint64_t>&) override { return {}; }
+      Events SpecStep(uint64_t) override { return {}; }
+      void Settle() override {}
+      void Close(uint64_t) override {}
+    };
+    struct NonPagedEngine final : EngineBackend {
+      EngineInfo Info() const override { return EngineInfo{128, 512, 64, 2, 2, 64, false, false}; }
+      std::unique_ptr<SessionBackend> CreateSession(const SessionConfig& s) override {
+        return std::make_unique<NonPagedSession>(s.slots, s);
+      }
+      void CopyLogits(int, int, float*) override {}
+      int LogitRows() const override { return 0; }
+    };
+    bool rejected = false;
+    try {
+      Glm5NextHostServe bad_np({ckpt_dir.string(), {"--streams", "1", "--ctx", "512", "--prefill-checkpoint-interval", "64"}},
+                               [](std::string_view) {},
+                               [](const LoadConfig&) { return std::make_unique<NonPagedEngine>(); });
+    } catch (const ServeEnded& e) {
+      rejected = (e.Status() == CRUCIBLE_E_INVALID_ARGUMENT && e.ExitStatus() == 2);
+    }
+    CHECK(rejected);
+  }
   fs::remove_all(ckpt_dir);
 }
 

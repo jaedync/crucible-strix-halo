@@ -977,18 +977,19 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
         frontiers = glm5next::Glm5NextCacheFrontiers(r.req.ids.size(), boundary, chunk,
                                                      size_t(r.req.shared_prefix_tokens), r.images, dw_.cfg.vision);
       }
+      const size_t yield_at = std::min(r.req.ids.size(), size_t(r.State().pos) + size_t(chunk));
       while (size_t(r.State().pos) < r.req.ids.size()) {
         const size_t off = size_t(r.State().pos);
         const auto pass = r.sampling_opts.Prefill(dw_.cfg.geom, off, r.req.ids.size(), size_t(chunk));
         ws_.moe_route = pass.moe;
-        size_t n = pass.rows;
         const size_t next_capture = r.can_cache
             ? kv_mgr_->NextPrefillCapture(off, r.req.ids.size(), size_t(r.req.cache_prefix_tokens),
                                           size_t(r.req.shared_prefix_tokens), r.req.cache_breakpoints,
                                           prefill_checkpoint_interval_, r.image_spans, exact_mode, r.req.cache_control)
             : r.req.ids.size();
-        const bool split_for_frontier = next_capture < off + n;
-        if (split_for_frontier) n = next_capture - off;
+        const auto step = glm5next::PlanGlm5NextPrefillStep(
+            off, r.req.ids.size(), pass.rows, yield_at, next_capture, !r.images.empty());
+        const size_t n = step.rows;
         std::vector<float> chunk_embeds;
         std::vector<int> chunk_slots;
         if (!r.images.empty()) {
@@ -1044,7 +1045,7 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
             r.capture_seconds += glm5next::SteadyNowSeconds() - c0;
           }
         }
-        if (!is_last && !split_for_frontier && r.images.empty()) {
+        if (step.should_yield_after) {
           if (logit_view_) logit_view_->ClearIfGpu(ws_.logits);
           r.prefill_seconds += std::max(0.0, glm5next::SteadyNowSeconds() - t0);
           return YieldPrefill(size_t(r.State().pos));

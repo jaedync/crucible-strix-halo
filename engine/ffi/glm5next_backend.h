@@ -1578,6 +1578,10 @@ class Glm5NextHostServe final : public ServeBackend {
     const auto slot_bytes = crucible::glm5next::PlanGlm5NextSlotBytes(cfg_, info_.context).TotalBytes();
     const bool ready_vision = cfg_.has_vision && vision_enabled_;
     const bool ready_kv_pool = session_ && !session_->KvPoolStatusJson().empty();
+    if (sc.prefill_checkpoint_interval > 0 && !ready_kv_pool) {
+      throw ServeEnded(CRUCIBLE_E_INVALID_ARGUMENT, 2,
+                       "glm5next serve: --prefill-checkpoint-interval requires unified paged KV");
+    }
     const std::string ready =
         std::string(R"({"event":"ready","protocol":"batch-v1","family":"glm5next","vocab":)") +
         std::to_string(info_.vocab) + R"(,"context":)" + std::to_string(info_.context) + R"(,"eos":)" +

@@ -33,6 +33,26 @@
 
 namespace crucible::ffi::glm5next {
 
+struct Glm5NextPrefillStep {
+  size_t rows = 0;
+  bool split_for_frontier = false;
+  bool should_yield_after = false;
+};
+
+// Plans one sub-pass inside Glm5NextGpuSession::Prefill while capping each call at `yield_at`
+// (start + pass_rows) so sub-chunk checkpoint intervals still yield cooperatively every <= pass_rows.
+inline Glm5NextPrefillStep PlanGlm5NextPrefillStep(size_t off, size_t prompt_len, size_t pass_rows, size_t yield_at,
+                                                   size_t next_capture, bool has_images) noexcept {
+  size_t n = std::min(pass_rows, prompt_len > off ? prompt_len - off : 0u);
+  if (!has_images && yield_at > off && yield_at < off + n) n = yield_at - off;
+  const bool split = next_capture > off && next_capture < off + n;
+  if (split) n = next_capture - off;
+  const size_t after = off + n;
+  const bool is_last = (after >= prompt_len);
+  const bool should_yield = !is_last && after >= yield_at && !has_images;
+  return {n, split, should_yield};
+}
+
 struct Glm5NextPagedStorage {
   virtual ~Glm5NextPagedStorage() = default;
   virtual bool TryAllocateSegment(uint32_t seg_id) = 0;

@@ -636,7 +636,7 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
       points = Dsv41ChunkCapturePoints(sl.prefill_cursor, chunk_end, total, sl.req.shared_prefix_tokens,
                                        sl.req.cache_prefix_tokens, sl.req.cache_breakpoints,
                                        paged_ ? prefill_checkpoint_interval_ : 0, img_spans, exact_mode,
-                                       sl.req.cache_control);
+                                       sl.req.cache_control, /*allow_legacy_exact_splits=*/can_cache);
     }
     bool device_mutated = false;
     try {

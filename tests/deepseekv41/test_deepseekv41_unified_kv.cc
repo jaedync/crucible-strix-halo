@@ -2831,7 +2831,8 @@ static void TestPrefillCheckpointsBreakpointsPeriodicAndOrphanRelease() {
   const auto img_pts = Dsv41ChunkCapturePoints(0, 320, 320, 0, 0, img_bp, 0, imgs, false, "auto");
   CHECK(img_pts.size() == 2u && img_pts[0].pos == 192u && img_pts[1].pos == 320u);
 
-  const auto exact_pts = Dsv41ChunkCapturePoints(0, 500, 500, 0, 0, bps, 128, {}, true, "auto");
+  // H2: exact_mode must suppress shared_prefix, cache_prefix, cache_breakpoints, and periodic cuts.
+  const auto exact_pts = Dsv41ChunkCapturePoints(0, 500, 500, 128, 256, bps, 128, {}, true, "auto");
   CHECK(exact_pts.size() == 1u && exact_pts[0].pos == 500u);
 
   const auto bypass_pts = Dsv41ChunkCapturePoints(0, 500, 500, 256, 256, bps, 128, {}, false, "bypass");
@@ -2872,13 +2873,73 @@ static void TestPrefillCheckpointsBreakpointsPeriodicAndOrphanRelease() {
     CHECK(rejected);
   }
   unsetenv("CRUCIBLE_EXACT");
+  // M2: non-paged DeepseekV41HostServe rejects positive --prefill-checkpoint-interval.
   {
+    ServeConfig sc{cfg_dir.string(), {"--ctx", "128", "--streams", "1", "--prefill-checkpoint-interval", "64"}};
+    bool rejected = false;
+    try { DeepseekV41HostServe srv(sc, [](std::string_view) {}); }
+    catch (const ServeEnded& e) { rejected = (e.Status() == CRUCIBLE_E_INVALID_ARGUMENT && e.ExitStatus() == 2); }
+    CHECK(rejected);
+  }
+  // Paged DeepseekV41HostServe accepts positive --prefill-checkpoint-interval, advertises cache_breakpoints, and validates wire arrays.
+  {
+    struct PagedMockSession final : DeepseekV41Session {
+      SessionConfig sc;
+      std::vector<int> last_bps;
+      explicit PagedMockSession(const SessionConfig& s) : sc(s) {}
+      SessionInfo Info() const override { return SessionInfo{sc.slots, 128, 64}; }
+      bool Poisoned() const override { return false; }
+      bool UsesUnifiedKv() const noexcept override { return true; }
+      Events Open(uint64_t id, const OpenRequest& r) override { return OpenWithImages(id, r, {}); }
+      Events OpenWithImages(uint64_t id, const OpenRequest& r,
+                            std::vector<crucible::deepseekv41::Dsv41ImageInput>) override {
+        last_bps = r.cache_breakpoints;
+        Event ev;
+        ev.kind = CRUCIBLE_EVENT_OPENED;
+        ev.request_id = id;
+        ev.slot_generation = id;
+        ev.slot_context = r.slot_context;
+        return {ev};
+      }
+      Events PrefillChunk(uint64_t, size_t&) override { return {}; }
+      Events Step(const std::vector<uint64_t>&) override { return {}; }
+      Events VerifyStep(const std::vector<uint64_t>&) override { return {}; }
+      Events SpecStep(uint64_t) override { return {}; }
+      void Settle() override {}
+      void Close(uint64_t) override {}
+      void SetEngramTokenMap(std::vector<int>) override {}
+    };
+    struct PagedMockEngine final : EngineBackend {
+      SessionConfig* out_sc = nullptr;
+      PagedMockSession* last = nullptr;
+      EngineInfo Info() const override { return EngineInfo{128, 128, 64, 2, 2, 64, false, false}; }
+      std::unique_ptr<SessionBackend> CreateSession(const SessionConfig& s) override {
+        *out_sc = s;
+        auto ptr = std::make_unique<PagedMockSession>(s);
+        last = ptr.get();
+        return ptr;
+      }
+      void CopyLogits(int, int, float*) override {}
+      int LogitRows() const override { return 0; }
+    };
+    SessionConfig sc_got;
+    PagedMockEngine* eng_ptr = nullptr;
     std::vector<std::string> lines;
     ServeConfig sc{cfg_dir.string(), {"--ctx", "128", "--streams", "1", "--prefill-checkpoint-interval", "64"}};
-    DeepseekV41HostServe srv(sc, [&](std::string_view l) { lines.emplace_back(l); });
+    DeepseekV41HostServe srv(
+        sc, [&](std::string_view l) { lines.emplace_back(l); },
+        [&](const LoadConfig&, bool) {
+          auto e = std::make_unique<PagedMockEngine>();
+          e->out_sc = &sc_got;
+          eng_ptr = e.get();
+          return e;
+        });
+    CHECK(sc_got.prefill_checkpoint_interval == 64);
+    CHECK(!lines.empty() && lines[0].find(R"("cache_breakpoints":true)") != std::string::npos);
     lines.clear();
     srv.Command(R"({"op":"open","request_id":1,"request":{"ids":[1,2,3],"max_tokens":1,"cache_breakpoints":[0,2,3]}})");
     CHECK(!lines.empty() && lines[0].find(R"("event":"opened")") != std::string::npos);
+    CHECK((eng_ptr->last->last_bps == std::vector<int>{0, 2, 3}));
     srv.Command(R"({"op":"close","request_id":1})");
     lines.clear();
     srv.Command(R"({"op":"open","request_id":2,"request":{"ids":[1,2],"max_tokens":1,"cache_breakpoints":[3]}})");

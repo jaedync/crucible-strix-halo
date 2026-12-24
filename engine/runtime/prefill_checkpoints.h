@@ -47,7 +47,7 @@ inline size_t AlignSafeCheckpointPos(size_t pos, size_t min_pos, size_t max_pos,
   size_t upper = max_pos;
   if (prompt_len > 0) {
     if (min_tail_rows > 0) {
-      if (prompt_len <= min_tail_rows + 1) return 0;
+      if (prompt_len <= min_tail_rows || prompt_len - min_tail_rows <= 1) return 0;
       upper = std::min(upper, prompt_len - min_tail_rows - 1);
     } else {
       upper = std::min(upper, prompt_len);
@@ -97,7 +97,9 @@ inline std::vector<size_t> CollectPrefillCheckpoints(const PrefillCheckpointPlan
   if (plan.prompt_len <= kPrefillCheckpointGrid || plan.range_end <= plan.range_start) return {};
 
   const size_t prompt_limit = plan.min_tail_rows > 0
-      ? (plan.prompt_len > plan.min_tail_rows + 1 ? plan.prompt_len - plan.min_tail_rows - 1 : 0)
+      ? ((plan.prompt_len > plan.min_tail_rows && plan.prompt_len - plan.min_tail_rows > 1)
+             ? plan.prompt_len - plan.min_tail_rows - 1
+             : 0)
       : (plan.prompt_len - 1);
   if (prompt_limit < kPrefillCheckpointGrid) return {};
 
@@ -144,10 +146,12 @@ inline std::vector<size_t> CollectPrefillCheckpoints(const PrefillCheckpointPlan
         }
       }
     }
-    const size_t first = ((plan.range_start / step) + 1) * step;
-    for (size_t pos = first; pos <= scan_limit; pos += step) {
-      maybe_add(pos, kPrefillCheckpointGrid);
-      if (pos > std::numeric_limits<size_t>::max() - step) break;
+    if (plan.range_start / step < std::numeric_limits<size_t>::max() / step) {
+      const size_t first = ((plan.range_start / step) + 1) * step;
+      for (size_t pos = first; pos <= scan_limit; pos += step) {
+        maybe_add(pos, kPrefillCheckpointGrid);
+        if (pos > std::numeric_limits<size_t>::max() - step) break;
+      }
     }
   }
 

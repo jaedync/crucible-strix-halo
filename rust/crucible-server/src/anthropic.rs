@@ -448,6 +448,13 @@ fn push_text_list_breakpoints(
 /// (including `system` prepend at message index 0 and `user_messages()` expanding `tool_result` blocks
 /// ahead of trailing user `text`/`image` blocks) without mutating or injecting keys into the chat dict.
 pub fn extract_cache_breakpoints(body: &Value) -> Vec<CacheBreakpoint> {
+    extract_cache_breakpoints_with_messages(body, &[])
+}
+
+/// Same as `extract_cache_breakpoints`, resolving `tool_result` breakpoints by `tool_call_id` against
+/// already-normalized `request.messages` so out-of-order multimodal parallel `tool_result` reordering
+/// (`reorder_tool_results == true`) keeps exact post-reorder message indices.
+pub fn extract_cache_breakpoints_with_messages(body: &Value, normalized_messages: &[Value]) -> Vec<CacheBreakpoint> {
     let Some(body) = body.as_dict() else {
         return Vec::new();
     };
@@ -495,6 +502,15 @@ pub fn extract_cache_breakpoints(body: &Value) -> Vec<CacheBreakpoint> {
                     if !kind_is(block, "tool_result") {
                         continue;
                     }
+                    let tool_use_id = given(block, "tool_use_id").and_then(Value::as_str);
+                    let resolved_msg_idx = tool_use_id
+                        .and_then(|id| {
+                            normalized_messages.iter().position(|nm| {
+                                nm.get("role").and_then(Value::as_str) == Some("tool")
+                                    && nm.get("tool_call_id").and_then(Value::as_str) == Some(id)
+                            })
+                        })
+                        .unwrap_or(msg_idx);
                     let is_error = given(block, "is_error").is_some_and(Value::truthy);
                     if let Some(Value::List(inner)) = given(block, "content") {
                         let has_img = inner.iter().any(|item| kind_is(item, "image"));
@@ -508,10 +524,10 @@ pub fn extract_cache_breakpoints(body: &Value) -> Vec<CacheBreakpoint> {
                             }
                             if is_ephemeral_cache_control(item) {
                                 if j + 1 == inner.len() {
-                                    out.push(CacheBreakpoint::Message(msg_idx));
+                                    out.push(CacheBreakpoint::Message(resolved_msg_idx));
                                 } else {
                                     out.push(CacheBreakpoint::MessagePart {
-                                        msg_idx,
+                                        msg_idx: resolved_msg_idx,
                                         part_idx: j + part_offset,
                                         text_byte_end: (!has_img).then_some(byte_end),
                                     });
@@ -520,7 +536,7 @@ pub fn extract_cache_breakpoints(body: &Value) -> Vec<CacheBreakpoint> {
                         }
                     }
                     if is_ephemeral_cache_control(block) {
-                        out.push(CacheBreakpoint::Message(msg_idx));
+                        out.push(CacheBreakpoint::Message(resolved_msg_idx));
                     }
                     msg_idx += 1;
                 }

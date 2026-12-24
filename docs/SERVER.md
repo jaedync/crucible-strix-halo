@@ -589,8 +589,8 @@ Use `--conversation-cache-mib` to size the host checkpoint budget for your promp
 | Family | Checkpoint size | 64-token page size | Default budget (`cache_mib=0`) | 128K prompt RAM (`interval=4096 / 8192 / 16384 / 32768`) |
 | --- | --- | --- | --- | --- |
 | Mistral 5 Nano (NemoChonk) | `31,666,176 B` (`30.20 MiB`) | `411,904 B` (`402.25 KiB`) | `120.80 MiB` (4 ckpts) | `966.4 / 483.2 / 241.6 / 120.8 MiB` |
-| Qwen4-35B-A3B (`span-16` / `span-8`) | `95,026,688 B` (`90.62 MiB`) / `83.07 MiB` | `1,351,680 B` (`1,320 KiB`) | `2,048 MiB` (22 / 24 ckpts) | `2,887.1 / 1,443.5 / 721.8 / 360.9 MiB` (`span-16`) |
-| Flash-Next (`span-16` / `span-8`) | `166,036,480 B` (`158.34 MiB`) / `144.74 MiB` | `1,622,016 B` (`1,584 KiB`) | `2,048 MiB` (12 / 14 ckpts) | `5,054.1 / 2,527.0 / 1,263.5 / 631.8 MiB` (`span-16`) |
+| Qwen4-35B-A3B (`span-16` / `span-8`) | `95,026,688 B` (`90.62 MiB`) / `83.07 MiB` | `1,351,680 B` (`1,320 KiB`) | `2,048 MiB` (22 / 24 ckpts) | `2,900.0 / 1,450.0 / 725.0 / 362.5 MiB` (`span-16`) |
+| Flash-Next (`span-16` / `span-8`) | `166,036,480 B` (`158.34 MiB`) / `144.74 MiB` | `1,622,016 B` (`1,584 KiB`) | `2,048 MiB` (12 / 14 ckpts) | `5,067.0 / 2,533.5 / 1,266.8 / 633.4 MiB` (`span-16`) |
 | GLM-5.3-Flash | `81,391,616 B` (`77.62 MiB`) | `441,344 B` (`431.00 KiB`) | `512 MiB` (6 ckpts) | `2,483.9 / 1,241.9 / 621.0 / 310.5 MiB` |
 | DeepSeek-V4.1-Flash (MTP / no MTP) | `2,930,704 B` (`2.79 MiB`) / `2.60 MiB` | `56,960 B` (`55.625 KiB`) | `512 MiB` (183 MTP ckpts) | `89.4 / 44.7 / 22.4 / 11.2 MiB` |
 

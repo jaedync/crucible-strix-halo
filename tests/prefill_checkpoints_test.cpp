@@ -361,6 +361,28 @@ void TestRandomizedProperty() {
   }
 }
 
+void TestSizeMaxWrapSafety() {
+  const size_t kMax = std::numeric_limits<size_t>::max();
+  // L3: AlignSafeCheckpointPos must not wrap when prompt_len - min_tail_rows <= 1 or prompt_len <= min_tail_rows.
+  assert(AlignSafeCheckpointPos(128, 0, kMax, {}, /*prompt_len=*/8, /*min_tail_rows=*/8) == 0);
+  assert(AlignSafeCheckpointPos(128, 0, kMax, {}, /*prompt_len=*/9, /*min_tail_rows=*/8) == 0);
+  assert(AlignSafeCheckpointPos(128, 0, kMax, {}, /*prompt_len=*/4, /*min_tail_rows=*/8) == 0);
+  assert(AlignSafeCheckpointPos(128, 0, kMax, {}, /*prompt_len=*/1000, /*min_tail_rows=*/kMax) == 0);
+  // L3: CollectPrefillCheckpoints periodic loop must not wrap near SIZE_MAX.
+  PrefillCheckpointPlan p;
+  p.range_start = kMax - 64;
+  p.range_end = kMax;
+  p.prompt_len = kMax;
+  p.periodic_interval = 128;
+  p.allow_range_end = true;
+  assert(CollectPrefillCheckpoints(p).empty());
+  p.range_start = kMax - 256;
+  const auto near_max = CollectPrefillCheckpoints(p);
+  for (const size_t c : near_max) {
+    assert(c > p.range_start && c < p.prompt_len && (c % 128) == 0);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -370,6 +392,7 @@ int main() {
   TestParseCacheBreakpointsAndBudgetWarning();
   TestTouchCheckpointLruAndPruneOrphaned();
   TestRandomizedProperty();
+  TestSizeMaxWrapSafety();
   std::puts("prefill_checkpoints_test: PASS");
   return 0;
 }
