@@ -39,6 +39,10 @@ Add `--dflash-tree` with `--dflash` to enable 31-node tree verification for sing
 Use `--dflash --dflash-tree` for single-stream interactive latency (`--streams 1`), where 31-node tree verification increases accepted tokens per round inside the memory-bandwidth regime.
 Use linear `--dflash` (without `--dflash-tree`) for batched multi-stream throughput (`--streams 2` through `8`), where `4 x 16 = 64` rows already reach the compute knee on Radeon 8060S (`gfx1151`).
 
+Linear DFlash2 can verify requests with top-k or top-p filtering in one GPU pass. The host samples each request with its own settings and seed.
+Changing the batch size can change the logits and sampled tokens even with a fixed seed. Set `CRUCIBLE_EXACT=1` to keep verification serial.
+Requests with penalties, batches mixing host and GPU sampling, and filtered tree verification also use separate passes.
+
 ## Measured performance on Radeon 8060S (`gfx1151`)
 
 Measured on `Honkware/Muse-Glimmer-1.5-30B-exl3-SC-4.0bpw` with `Honkware/Muse-Glimmer-1.5-30B-assistant-exl3-6.0bpw` (`--profile performance`, paired A/B/B/A across 3 runs per arm on code, math, prose, and algorithm prompts, 128 output tokens per stream, 32K context):
