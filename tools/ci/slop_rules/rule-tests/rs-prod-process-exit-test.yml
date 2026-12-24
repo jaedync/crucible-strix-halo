@@ -1,0 +1,22 @@
+id: rs-prod-process-exit
+valid:
+  - |
+    pub fn ok() -> Result<(), String> {
+        Err("failed".to_string())
+    }
+  - |
+    #[cfg(test)]
+    mod tests {
+        fn child() {
+            std::process::exit(0);
+        }
+    }
+invalid:
+  - |
+    pub fn bad_full() {
+        std::process::exit(1);
+    }
+  - |
+    pub fn bad_short() {
+        process::exit(2);
+    }

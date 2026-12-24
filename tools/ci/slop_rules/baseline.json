@@ -1,0 +1,298 @@
+{
+  "version": 1,
+  "ast_grep_version": "0.51.1",
+  "config_sha256": "7dfe004b9f43388ed126fb9d2f95860972d33215d3798b7dbb03dadb90f53097",
+  "rule_hashes": {
+    "cpp-diag-ignore": "9a662c2b13a14775a5aee8054ae65926d0068131991e55908eedddec06523de8",
+    "cpp-direct-exit": "895edc1219eff4557a21cff1e037ced6376f1d1e4c5434a82e502ae264a164c2",
+    "cpp-elapsed-time-bound": "072b6a643e08c39373fc26d2f51d1b3f07d73690a9124fdccd656724e6e25c2d",
+    "cpp-empty-catch": "4b1c40129896320f5001cd27699986e10f25f620674a71f52de4c9488ac8a10b",
+    "cpp-sleep-wait": "8e35c8a25f028a4747c4cf4db7bb2c401ca7d22e340e96cd1b56f653b641dc58",
+    "cpp-unchecked-hip-call": "b76a68b6151eaca7fcfece3d9fce321ebf5ccdc9e79118813e13dec1a1122bdf",
+    "py-elapsed-time-bound": "d9b936e269c37c0b60f72d5ebe0d4c6085ba8e69756983a30cc16377097d0787",
+    "py-except-pass": "b7643f2c847a790f0f52e575f99a987555622d4c20490a3c7cba12d5f5492a5c",
+    "py-noqa": "adadfad7817e3ae52e5dda36a69e8829198070bb3d52825f00d52c2627c32888",
+    "py-sleep-wait": "a4d8186293548244897d81943e9029d2d0f63b147f2e3a81a6f1227a890e3863",
+    "py-type-ignore": "6522bc1383df329a196068fafe82cbeaca2399f0fad824e6e9bff4a2eb2a0fd4",
+    "rs-allow-attr": "0b13b7e423fe2730e5c57be2a28e41a007369ba2a35637b465a2b94fe8495b6d",
+    "rs-ast-grep-ignore": "192dd7e503ebaa3563a03db1751b35e1d55c6e725c81943a8eb97f458541c659",
+    "rs-elapsed-time-bound": "6be712446c2a475f91574f68e3fff7c96b2f1c6d85b78a7d44935b658859af14",
+    "rs-prod-process-exit": "cde11a605a373774c2c41b80f80159635b001e16def8aa59eddfd7bbf2bdbc27",
+    "rs-prod-unwrap": "4fa146b00a733fd9b4269a13807b07fd6683191d47ed7d8916c56362ff21140a",
+    "rs-sleep-wait": "9b1edbe669b432ce9968cf321b19817d9f682dbc1cb4c43a37935e2d504f5e5b",
+    "rs-unsafe-without-safety": "e43bb6c5a0a8344edda5f42c4ade852d6a34346b949c62f8d18a2b57c6880a11",
+    "sh-shellcheck-disable": "9230b92afb66ac104828b246a3f9dce9a72ba5f73b5c47adce3f6ddac620b30d"
+  },
+  "rules": {
+    "cpp-diag-ignore": {
+      "count": 1,
+      "files": {
+        "engine/exl3/host_exl3.h": 1
+      }
+    },
+    "cpp-direct-exit": {
+      "count": 52,
+      "files": {
+        "engine/engine.hip": 21,
+        "engine/exl3/prefill_linear.h": 4,
+        "engine/layers/moe_sg.h": 1,
+        "engine/layers/moe_sg_stage.h": 1,
+        "engine/layers/persistent_gdn.h": 2,
+        "engine/layers/qsa_capture.h": 5,
+        "engine/model/flashnext/model.h": 2,
+        "engine/runtime/batch_forward.h": 5,
+        "engine/runtime/draft_dense.h": 1,
+        "engine/runtime/draft_quant.h": 1,
+        "engine/runtime/dump_io.h": 1,
+        "engine/runtime/prefill_engine.inc": 7,
+        "engine/runtime/qwen4_draft_quant.h": 1
+      }
+    },
+    "cpp-elapsed-time-bound": {
+      "count": 6,
+      "files": {
+        "tests/batch_state_disk_test.cpp": 1,
+        "tests/constraint_guard_test.cpp": 3,
+        "tests/constraint_session_test.cpp": 2
+      }
+    },
+    "cpp-empty-catch": {
+      "count": 10,
+      "files": {
+        "engine/exl3/safetensors.h": 1,
+        "engine/ffi/crucible_c_api.cc": 1,
+        "engine/ffi/deepseekv41_backend.h": 1,
+        "engine/ffi/glm5next_ffi.hip": 1,
+        "engine/model/deepseekv41/expert_store.h": 1,
+        "engine/runtime/kv_write_ledger.h": 1,
+        "engine/runtime/paged_kv_coordinator.h": 1,
+        "engine/runtime/snapshot_bytes.h": 2,
+        "engine/serve/batch_session.h": 1
+      }
+    },
+    "cpp-sleep-wait": {
+      "count": 20,
+      "files": {
+        "engine/engine.hip": 1,
+        "engine/gfx1151/warmup.h": 1,
+        "engine/runtime/state_siblings.h": 1,
+        "tests/deepseekv41/test_deepseekv41_unified_kv.cc": 1,
+        "tests/formal/pd-usb4-lease/repro.cpp": 1,
+        "tests/nemochonk/test_session.cc": 2,
+        "tests/pd_wire_test.cpp": 2,
+        "tests/state_blocks_test.cpp": 2,
+        "tests/state_disk_test.cpp": 7,
+        "tests/state_siblings_test.cpp": 2
+      }
+    },
+    "cpp-unchecked-hip-call": {
+      "count": 65,
+      "files": {
+        "engine/ffi/inkling2_ffi.hip": 4,
+        "engine/ffi/muse_glimmer_ffi.hip": 3,
+        "engine/layers/ablation_inplace_device.h": 1,
+        "engine/model/deepseekv41/expert_store.h": 2,
+        "engine/model/flashnext/model.h": 2,
+        "engine/model/glm5next/gpu_model.h": 15,
+        "engine/model/glm5next/gpu_state.h": 12,
+        "engine/model/glm5next/gpu_weights.h": 6,
+        "engine/model/inkling2/gpu_arena.h": 1,
+        "engine/model/inkling2/gpu_dflash_runtime.h": 2,
+        "engine/model/inkling2/gpu_forward_graph.h": 2,
+        "engine/model/inkling2/gpu_moe_kernels.h": 1,
+        "engine/model/inkling2/gpu_slot_batch.h": 1,
+        "engine/model/muse_glimmer/gpu_arena.h": 1,
+        "engine/model/muse_glimmer/gpu_forward.h": 1,
+        "engine/model/nemochonk/dflash2_gpu.h": 8,
+        "engine/runtime/qwen4_dflash2.h": 1,
+        "engine/runtime/qwen4_draft_quant.h": 2
+      }
+    },
+    "py-elapsed-time-bound": {
+      "count": 16,
+      "files": {
+        "tests/service/test_faults.py": 2,
+        "tests/service/test_smoke.py": 1,
+        "tests/service/test_start_wait.py": 1,
+        "tests/test_swarm_soak.py": 9,
+        "tools/tests/test_prime_graders_v2.py": 2,
+        "tools/tests/test_release_perf_canary.py": 1
+      }
+    },
+    "py-except-pass": {
+      "count": 76,
+      "files": {
+        "conftest.py": 1,
+        "tests/service/svc_harness.py": 2,
+        "tests/test_gates_lease.py": 1,
+        "tests/test_resident_equivalence.py": 1,
+        "tests/test_swarm_soak.py": 6,
+        "tools/agent_soak.py": 1,
+        "tools/baseline_cache.py": 1,
+        "tools/build_dsv41_expert_sidecar.py": 5,
+        "tools/crucible_cli/diskmeasure.py": 1,
+        "tools/crucible_cli/doctor.py": 1,
+        "tools/crucible_cli/doctor_nvme.py": 5,
+        "tools/crucible_cli/doctor_storage.py": 2,
+        "tools/crucible_cli/doctor_traps.py": 2,
+        "tools/crucible_cli/host.py": 3,
+        "tools/crucible_cli/keyfile.py": 1,
+        "tools/crucible_cli/memfit.py": 1,
+        "tools/crucible_cli/runtime.py": 1,
+        "tools/crucible_cli/service.py": 1,
+        "tools/crucible_cli/settings.py": 1,
+        "tools/crucible_cli/state_root.py": 1,
+        "tools/crucible_cli/steps.py": 1,
+        "tools/crucible_cli/update.py": 6,
+        "tools/end_logits_probe.py": 4,
+        "tools/eval_qwen4_kld.py": 3,
+        "tools/fetch_qwen4_mtp_bf16.py": 1,
+        "tools/h2h_decode.py": 1,
+        "tools/leak_canary.py": 1,
+        "tools/ngram16/fetch.py": 2,
+        "tools/pre_release_gpu_gate.py": 3,
+        "tools/quantize_qwen4_mtp_exl3.py": 2,
+        "tools/qwen4_batch_gate.py": 2,
+        "tools/repro/kl_capture.py": 1,
+        "tools/resident_equivalence.py": 1,
+        "tools/service_faulttest.py": 2,
+        "tools/state_equality_gate.py": 1,
+        "tools/swarm_soak.py": 5,
+        "tools/swarm_soak_lib.py": 1,
+        "training/mtp_tune/launch.py": 1
+      }
+    },
+    "py-noqa": {
+      "count": 0,
+      "files": {}
+    },
+    "py-sleep-wait": {
+      "count": 30,
+      "files": {
+        "tests/service/test_admission.py": 1,
+        "tests/service/test_faults.py": 5,
+        "tests/test_gates_batch_pin.py": 1,
+        "tests/test_gates_cache.py": 1,
+        "tests/test_gates_cache_run.py": 1,
+        "tests/test_gates_lease.py": 1,
+        "tests/test_long_capture.py": 1,
+        "tests/test_long_gates.py": 1,
+        "tests/test_mem_floor.py": 1,
+        "tests/test_resident_equivalence.py": 1,
+        "tests/test_shared_gates.py": 3,
+        "tests/test_state_equality_gate.py": 2,
+        "tests/test_swarm_soak.py": 7,
+        "tools/exact_extend.py": 2,
+        "tools/vision_peer_stall.py": 2
+      }
+    },
+    "py-type-ignore": {
+      "count": 1,
+      "files": {
+        "tests/test_quantize_qwen4_mtp_exl3.py": 1
+      }
+    },
+    "rs-allow-attr": {
+      "count": 41,
+      "files": {
+        "rust/crucible-chat/src/deepseekv41/dsml/call_stream.rs": 1,
+        "rust/crucible-chat/src/deepseekv41/dsml/values.rs": 1,
+        "rust/crucible-chat/src/tools/output.rs": 2,
+        "rust/crucible-chat/src/tools/schema.rs": 1,
+        "rust/crucible-ffi/src/sys.rs": 1,
+        "rust/crucible-server/src/cli/hf_hub.rs": 1,
+        "rust/crucible-server/src/cli/http_fetch.rs": 2,
+        "rust/crucible-server/src/cli/memory_fit.rs": 9,
+        "rust/crucible-server/src/cli/run/config.rs": 1,
+        "rust/crucible-server/src/cli/run/launch.rs": 3,
+        "rust/crucible-server/src/cli/run/runtime.rs": 2,
+        "rust/crucible-server/src/cli/self_update.rs": 1,
+        "rust/crucible-server/src/cli/update_check.rs": 1,
+        "rust/crucible-server/src/cli/zero_config/prepare.rs": 3,
+        "rust/crucible-server/src/cli/zero_config/uma_policy.rs": 4,
+        "rust/crucible-server/src/handler.rs": 1,
+        "rust/crucible-server/src/lib.rs": 1,
+        "rust/crucible-server/src/sched/batch/command.rs": 2,
+        "rust/crucible-server/src/sched/batch_backend.rs": 1,
+        "rust/crucible-server/src/sched/link.rs": 1,
+        "rust/crucible-server/src/structured/pattern_grammar.rs": 1,
+        "rust/crucible-server/src/vision/pil/png.rs": 1
+      }
+    },
+    "rs-ast-grep-ignore": {
+      "count": 0,
+      "files": {}
+    },
+    "rs-elapsed-time-bound": {
+      "count": 26,
+      "files": {
+        "rust/crucible-chat/tests/deepseekv41.rs": 3,
+        "rust/crucible-chat/tests/drifted_calls.rs": 3,
+        "rust/crucible-chat/tests/inkling2.rs": 2,
+        "rust/crucible-chat/tests/lenient_calls.rs": 4,
+        "rust/crucible-server/src/handler/tests/choices.rs": 2,
+        "rust/crucible-server/src/sched/batch_backend.rs": 1,
+        "rust/crucible-server/src/sched/link.rs": 1,
+        "rust/crucible-server/src/sched/paths_tests.rs": 2,
+        "rust/crucible-server/src/sched/pd.rs": 4,
+        "rust/crucible-server/src/sched/regress_tests.rs": 1,
+        "rust/crucible-server/src/sched/statedisk_tests.rs": 1,
+        "rust/crucible-server/src/sched/watch_tests.rs": 1,
+        "rust/crucible-server/tests/e1_tool_tail.rs": 1
+      }
+    },
+    "rs-prod-process-exit": {
+      "count": 2,
+      "files": {
+        "rust/crucible-server/src/rpc.rs": 2
+      }
+    },
+    "rs-prod-unwrap": {
+      "count": 48,
+      "files": {
+        "rust/crucible-server/src/api.rs": 3,
+        "rust/crucible-server/src/conn.rs": 3,
+        "rust/crucible-server/src/handler.rs": 14,
+        "rust/crucible-server/src/hosts.rs": 1,
+        "rust/crucible-server/src/listener.rs": 10,
+        "rust/crucible-server/src/rpc.rs": 11,
+        "rust/crucible-server/src/sched/pd.rs": 1,
+        "rust/crucible-server/src/service.rs": 2,
+        "rust/crucible-server/src/tool_requests.rs": 3
+      }
+    },
+    "rs-sleep-wait": {
+      "count": 13,
+      "files": {
+        "rust/crucible-server/src/cli/sd_notify.rs": 1,
+        "rust/crucible-server/src/handler/tests/choices.rs": 1,
+        "rust/crucible-server/src/sched/link.rs": 1,
+        "rust/crucible-server/src/sched/paths_tests.rs": 3,
+        "rust/crucible-server/src/sched/pd.rs": 2,
+        "rust/crucible-server/src/sched/start_fuzz_tests.rs": 1,
+        "rust/crucible-server/tests/e1_tool_tail.rs": 1,
+        "rust/crucible-server/tests/e3_faults.rs": 3
+      }
+    },
+    "rs-unsafe-without-safety": {
+      "count": 16,
+      "files": {
+        "rust/crucible-server/src/cli/hf_hub.rs": 1,
+        "rust/crucible-server/src/cli/native.rs": 1,
+        "rust/crucible-server/src/cli/uma_fit/dsv41_sidecar.rs": 1,
+        "rust/crucible-server/src/cli/zero_config/state_dir.rs": 1,
+        "rust/crucible-server/src/conn.rs": 2,
+        "rust/crucible-server/src/draft_capture/canary.rs": 4,
+        "rust/crucible-server/src/draft_capture/mod.rs": 6
+      }
+    },
+    "sh-shellcheck-disable": {
+      "count": 4,
+      "files": {
+        ".ci/apt_install.sh": 1,
+        "install.sh": 2,
+        "tools/build_release_server.sh": 1
+      }
+    }
+  }
+}

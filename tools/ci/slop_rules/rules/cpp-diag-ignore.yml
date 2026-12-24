@@ -1,0 +1,25 @@
+id: cpp-diag-ignore
+language: cpp
+severity: warning
+message: "A compiler diagnostic ignore, `NOLINT`, or `ast-grep-ignore` suppresses static checks."
+note: "Fix the underlying warning or narrow the code instead of silencing the checker."
+metadata:
+  family: checker-off
+  precision: high
+  overlap: {}
+ignores:
+  - "**/third_party/**"
+rule:
+  any:
+    - kind: comment
+      regex: '(\bNOLINT|(^|[^a-zA-Z0-9_-])ast-grep-ignore\b)'
+    - kind: preproc_call
+      regex: 'diagnostic\s+ignored'
+    - kind: call_expression
+      all:
+        - has:
+            field: function
+            regex: '^_Pragma$'
+        - has:
+            field: arguments
+            regex: 'diagnostic\s+ignored'

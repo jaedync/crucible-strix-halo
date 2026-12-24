@@ -1,0 +1,25 @@
+id: rs-sleep-wait
+language: rust
+severity: hint
+message: A fixed `thread::sleep` waits for wall time instead of an event.
+note: Wait on a Condvar, channel, barrier, or poll loop with a deadline instead of sleeping for a fixed duration.
+metadata:
+  family: timing-guess
+  precision: high
+  overlap: { clippy: [] }
+rule:
+  kind: call_expression
+  all:
+    - has:
+        field: function
+        regex: '^(std::)?thread::sleep$'
+    - has:
+        field: arguments
+        regex: 'Duration::from_(secs|millis|micros|nanos|secs_f64|secs_f32)\(\s*[0-9]'
+  not:
+    inside:
+      stopBy: end
+      any:
+        - kind: loop_expression
+        - kind: while_expression
+        - kind: for_expression

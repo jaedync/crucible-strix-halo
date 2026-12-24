@@ -1,0 +1,14 @@
+id: sh-shellcheck-disable
+language: bash
+severity: warning
+message: "`# shellcheck disable=` or `ast-grep-ignore` hides lint checks in shell scripts."
+note: "Quote variables and fix the shellcheck warning directly instead of adding a disable comment."
+metadata:
+  family: checker-off
+  precision: high
+  overlap: {}
+ignores:
+  - "**/third_party/**"
+rule:
+  kind: comment
+  regex: '(#\s*shellcheck\s+disable=|(^|[^a-zA-Z0-9_-])ast-grep-ignore\b)'

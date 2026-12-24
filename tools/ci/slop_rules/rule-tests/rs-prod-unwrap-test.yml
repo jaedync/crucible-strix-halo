@@ -1,0 +1,50 @@
+id: rs-prod-unwrap
+valid:
+  - |
+    pub fn prod(v: Option<i32>) -> i32 {
+        v.expect("configured at startup")
+    }
+  - |
+    pub fn prod_try(v: Result<i32, String>) -> Result<i32, String> {
+        let x = v?;
+        Ok(x)
+    }
+  - |
+    #[cfg(test)]
+    mod tests {
+        fn helper() {
+            let _ = Some(1).unwrap();
+        }
+    }
+  - |
+    #[cfg(test)]
+    #[allow(dead_code)]
+    mod extra_tests {
+        #[test]
+        fn ok() {
+            let _ = Some(2).unwrap();
+        }
+    }
+  - |
+    #[cfg(all(feature = "foo", test))]
+    fn gated_test_helper() {
+        let _ = Some(3).unwrap();
+    }
+invalid:
+  - |
+    pub fn prod(v: Option<i32>) -> i32 {
+        v.unwrap()
+    }
+  - |
+    #[cfg(not(test))]
+    pub fn prod_only(v: Result<i32, ()>) -> i32 {
+        v.unwrap()
+    }
+  - |
+    #[cfg(test)]
+    mod tests {
+        fn ok() { let _ = Some(1).unwrap(); }
+    }
+    pub fn prod_after() -> i32 {
+        Some(4).unwrap()
+    }

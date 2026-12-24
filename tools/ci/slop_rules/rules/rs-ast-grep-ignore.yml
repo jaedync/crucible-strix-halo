@@ -1,0 +1,15 @@
+id: rs-ast-grep-ignore
+language: rust
+severity: warning
+message: "`ast-grep-ignore` hides Rust code from the slop ratchet."
+note: "Fix the underlying finding or record an approved baseline change instead of suppressing ast-grep inline."
+metadata:
+  family: checker-off
+  precision: high
+  overlap: { clippy: [] }
+rule:
+  any:
+    - kind: line_comment
+      regex: '(^|[^a-zA-Z0-9_-])ast-grep-ignore\b'
+    - kind: block_comment
+      regex: '(^|[^a-zA-Z0-9_-])ast-grep-ignore\b'

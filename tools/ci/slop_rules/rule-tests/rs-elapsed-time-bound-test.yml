@@ -1,0 +1,30 @@
+id: rs-elapsed-time-bound
+valid:
+  - |
+    let elapsed = start.elapsed();
+    assert!(elapsed > Duration::ZERO);
+  - |
+    assert!(count < 10);
+  - |
+    while !ready() {
+        assert!(start.elapsed() < Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+  - |
+    loop {
+        if done() { break; }
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+invalid:
+  - |
+    assert!(start.elapsed() < Duration::from_secs(5));
+  - |
+    assert!(t0.elapsed().as_secs() < 2);
+  - |
+    assert!(t0.elapsed().as_secs_f64() < 1.5);
+  - |
+    assert!(done && 0.1 < took && took < 4.0);
+  - |
+    assert!(input.is_empty() && start.elapsed() < Duration::from_secs(3));
+  - |
+    debug_assert!(elapsed <= std::time::Duration::from_secs(1));

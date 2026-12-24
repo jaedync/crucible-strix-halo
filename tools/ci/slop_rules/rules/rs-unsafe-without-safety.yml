@@ -1,0 +1,78 @@
+id: rs-unsafe-without-safety
+language: rust
+severity: warning
+message: "A production `unsafe` block has no `// SAFETY:` justification comment."
+note: "Add a `// SAFETY: ...` comment immediately above or inside the `unsafe` block stating the invariant that makes it sound."
+metadata:
+  family: undocumented-unsafe
+  precision: high
+  overlap: { clippy: [clippy::undocumented_unsafe_blocks] }
+ignores:
+  - "**/tests/**"
+  - "**/*_test.rs"
+  - "**/*_tests.rs"
+  - "**/*_tests/**"
+  - "**/tests.rs"
+  - "**/properties/**"
+  - "**/properties.rs"
+  - "**/*_properties.rs"
+  - "**/prop_tests/**"
+  - "**/testkit.rs"
+rule:
+  kind: unsafe_block
+  not:
+    any:
+      - has:
+          stopBy: end
+          any:
+            - { kind: line_comment, regex: 'SAFETY:' }
+            - { kind: block_comment, regex: 'SAFETY:' }
+      - follows:
+          stopBy:
+            not:
+              any:
+                - kind: line_comment
+                - kind: block_comment
+                - kind: attribute_item
+          any:
+            - { kind: line_comment, regex: 'SAFETY:' }
+            - { kind: block_comment, regex: 'SAFETY:' }
+      - inside:
+          stopBy:
+            any:
+              - kind: block
+              - kind: function_item
+          follows:
+            stopBy:
+              not:
+                any:
+                  - kind: line_comment
+                  - kind: block_comment
+                  - kind: attribute_item
+            any:
+              - { kind: line_comment, regex: 'SAFETY:' }
+              - { kind: block_comment, regex: 'SAFETY:' }
+      - inside:
+          stopBy: end
+          kind: mod_item
+          follows:
+            stopBy:
+              not:
+                any:
+                  - kind: attribute_item
+                  - kind: line_comment
+                  - kind: block_comment
+            kind: attribute_item
+            regex: '^#\[cfg\s*\(\s*(test|all\([^)]*\btest\b[^)]*\))\s*\)\]$'
+      - inside:
+          stopBy: end
+          kind: function_item
+          follows:
+            stopBy:
+              not:
+                any:
+                  - kind: attribute_item
+                  - kind: line_comment
+                  - kind: block_comment
+            kind: attribute_item
+            regex: '^#\[(test|cfg\s*\(\s*(test|all\([^)]*\btest\b[^)]*\))\s*\))\]$'

@@ -1,0 +1,70 @@
+id: rs-allow-attr
+language: rust
+severity: warning
+message: "`#[allow(...)]` or `#[expect(...)]` suppresses Rust compiler or clippy lints in production code."
+note: "Fix the underlying warning (for example, group parameters into a struct instead of allowing clippy::too_many_arguments)."
+metadata:
+  family: checker-off
+  precision: high
+  overlap: { clippy: [] }
+ignores:
+  - "**/tests/**"
+  - "**/*_test.rs"
+  - "**/*_tests.rs"
+  - "**/*_tests/**"
+  - "**/tests.rs"
+  - "**/properties/**"
+  - "**/properties.rs"
+  - "**/*_properties.rs"
+  - "**/prop_tests/**"
+  - "**/testkit.rs"
+rule:
+  any:
+    - kind: attribute_item
+      regex: '^#\[(allow|expect)\(|^#\[cfg_attr\(.+,\s*(allow|expect)\('
+    - kind: inner_attribute_item
+      regex: '^#!\[(allow|expect)\(|^#!\[cfg_attr\(.+,\s*(allow|expect)\('
+  not:
+    any:
+      - inside:
+          stopBy: end
+          kind: mod_item
+          follows:
+            stopBy:
+              not:
+                any:
+                  - kind: attribute_item
+                  - kind: line_comment
+                  - kind: block_comment
+            kind: attribute_item
+            regex: '^#\[cfg\s*\(\s*(test|all\([^)]*\btest\b[^)]*\))\s*\)\]$'
+      - inside:
+          stopBy: end
+          kind: function_item
+          follows:
+            stopBy:
+              not:
+                any:
+                  - kind: attribute_item
+                  - kind: line_comment
+                  - kind: block_comment
+            kind: attribute_item
+            regex: '^#\[(test|cfg\s*\(\s*(test|all\([^)]*\btest\b[^)]*\))\s*\))\]$'
+      - follows:
+          stopBy:
+            not:
+              any:
+                - kind: attribute_item
+                - kind: line_comment
+                - kind: block_comment
+          kind: attribute_item
+          regex: '^#\[cfg\s*\(\s*(test|all\([^)]*\btest\b[^)]*\))\s*\)\]$'
+      - precedes:
+          stopBy:
+            not:
+              any:
+                - kind: attribute_item
+                - kind: line_comment
+                - kind: block_comment
+          kind: attribute_item
+          regex: '^#\[cfg\s*\(\s*(test|all\([^)]*\btest\b[^)]*\))\s*\)\]$'

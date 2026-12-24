@@ -1,0 +1,53 @@
+id: rs-prod-process-exit
+language: rust
+severity: warning
+message: "`std::process::exit` outside binary entrypoints terminates the process without cleanup or error propagation."
+note: "Return an error or exit code to `main()` instead of calling `process::exit` from library modules."
+metadata:
+  family: process-kill
+  precision: high
+  overlap: { clippy: [clippy::exit] }
+ignores:
+  - "**/main.rs"
+  - "**/bin/**"
+  - "**/tests/**"
+  - "**/*_test.rs"
+  - "**/*_tests.rs"
+  - "**/*_tests/**"
+  - "**/tests.rs"
+  - "**/properties/**"
+  - "**/properties.rs"
+  - "**/*_properties.rs"
+  - "**/prop_tests/**"
+  - "**/testkit.rs"
+rule:
+  kind: call_expression
+  has:
+    field: function
+    regex: '^(::)?(std::)?process::exit$'
+  not:
+    any:
+      - inside:
+          stopBy: end
+          kind: mod_item
+          follows:
+            stopBy:
+              not:
+                any:
+                  - kind: attribute_item
+                  - kind: line_comment
+                  - kind: block_comment
+            kind: attribute_item
+            regex: '^#\[cfg\s*\(\s*(test|all\([^)]*\btest\b[^)]*\))\s*\)\]$'
+      - inside:
+          stopBy: end
+          kind: function_item
+          follows:
+            stopBy:
+              not:
+                any:
+                  - kind: attribute_item
+                  - kind: line_comment
+                  - kind: block_comment
+            kind: attribute_item
+            regex: '^#\[(test|cfg\s*\(\s*(test|all\([^)]*\btest\b[^)]*\))\s*\))\]$'

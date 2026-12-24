@@ -1,0 +1,18 @@
+id: rs-elapsed-time-bound
+language: rust
+severity: hint
+message: An upper bound on elapsed wall-clock time measures host load, not code correctness.
+note: Assert event order or inject a clock. A loaded CI runner breaks a wall-clock bound.
+metadata:
+  family: timing-guess
+  precision: high
+  overlap: { clippy: [] }
+rule:
+  kind: macro_invocation
+  regex: '^(debug_)?assert!\s*\([^;]*(\b[\w.]+\.elapsed\(\)(\.as_(secs|secs_f64|secs_f32|millis|micros|nanos)\(\))?|\b(elapsed|took|waited))\s*<=?'
+  not:
+    inside:
+      stopBy: end
+      any:
+        - kind: while_expression
+        - kind: loop_expression

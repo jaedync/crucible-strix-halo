@@ -1,0 +1,32 @@
+id: py-except-pass
+valid:
+  - |
+    try:
+        work()
+    except OSError as exc:
+        log(exc)
+  - |
+    try:
+        work()
+    except ValueError:
+        return None
+  - |
+    from contextlib import suppress
+    with suppress(FileNotFoundError):
+        unlink()
+invalid:
+  - |
+    try:
+        work()
+    except OSError:
+        pass
+  - |
+    try:
+        work()
+    except Exception:
+        pass  # ignored
+  - |
+    try:
+        work()
+    except KeyError:
+        ...

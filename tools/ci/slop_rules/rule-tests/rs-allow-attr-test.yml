@@ -1,0 +1,32 @@
+id: rs-allow-attr
+valid:
+  - |
+    #[derive(Debug)]
+    pub struct Config { pub x: usize }
+  - |
+    #[cfg(test)]
+    mod tests {
+        #[allow(dead_code)]
+        #[expect(clippy::result_large_err)]
+        fn helper() {}
+    }
+  - |
+    #[cfg(test)]
+    #[allow(unused_imports)]
+    mod extra {
+        #[allow(clippy::too_many_arguments)]
+        fn f() {}
+    }
+invalid:
+  - |
+    #[allow(clippy::too_many_arguments)]
+    pub fn run(a: i32, b: i32) -> i32 { a + b }
+  - |
+    #[expect(clippy::result_large_err)]
+    pub fn run_expect() {}
+  - |
+    #![allow(clippy::result_large_err)]
+    pub fn api() {}
+  - |
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn hidden() {}

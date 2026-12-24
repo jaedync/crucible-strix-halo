@@ -44,6 +44,10 @@ jobs:
           python3 -I tools/readme/readme_charts.py --check
           python3 -I tools/readme/readme_budget.py
           python3 -I tools/readme/bench_freshness.py
+      - name: Deterministic ast-grep code-slop ratchet
+        run: |
+          python3 -m pip install --no-cache-dir --quiet ast-grep-cli==0.51.1
+          CRUCIBLE_REQUIRE_AST_GREP=1 python3 -I tools/ci/slop_ratchet.py --check
       - name: Gitleaks secret scan (pinned CLI binary)
         env:
           GITLEAKS_VERSION: '8.30.1'
