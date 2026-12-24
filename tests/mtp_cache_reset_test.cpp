@@ -1,3 +1,4 @@
+#include "../engine/gfx1151/limits.h"
 #include "../engine/layers/cache_storage.h"
 #include <algorithm>
 #include <cassert>

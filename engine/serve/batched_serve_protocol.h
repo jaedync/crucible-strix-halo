@@ -1,5 +1,6 @@
 // Commands are synchronous. One frontend worker owns all request state changes.
 #pragma once
+#include "../gfx1151/limits.h"
 #include "../runtime/kv_pool_release.h"
 #include "serve_protocol.h"
 #include <optional>

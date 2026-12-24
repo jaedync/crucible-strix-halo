@@ -14,7 +14,7 @@
 #include "../runtime/prefill_checkpoints.h"
 #include "../runtime/sampling_penalty.h"
 #include "../runtime/draft_policy.h"
-#include "../serve/serve_settings.h"
+#include "../serve/serve_limits.h"
 #include "../gfx1151/runtime_memory_policy.h"
 #ifdef __HIPCC__
 #include "../runtime/batch_admission.h"

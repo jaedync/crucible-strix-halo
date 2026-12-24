@@ -90,7 +90,7 @@ ALLOWED = {
     # mirrors PrefillMoeCombineKernel while keeping the native kTopK path unchanged.
     'engine/layers/prefill_moe.h': {'wht': 8, 'scale': 21},
     'engine/layers/qsa_long.h': {'wht': 1, 'scale': 1},
-    'engine/model/flashnext/model.h': {'scale': 2, 'type': 1},
+    'engine/model/flashnext/model.h': {'scale': 2},
     # Pillar-3 standalone plugin (libcrucible_glm5next.so, zero link/header coupling to engine/exl3/):
     # owns its half-integer EXL3 K=2.5/3.5 mul1 kernels, pack reader, v0.44.10 standalone
     # prefill packing / Q2 coarse draft head / RM=1 WMMA K=6 decode kernels, and v0.44.23

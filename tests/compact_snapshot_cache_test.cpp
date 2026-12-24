@@ -1,4 +1,5 @@
 // The real cache and snapshot code must preserve pinned compact rings at every wrap boundary.
+#include "../engine/gfx1151/limits.h"
 #include "../engine/model/flashnext/geometry.h"
 #include "../engine/runtime/draft_policy.h"
 #include "../engine/model/flashnext/fixed_state.h"

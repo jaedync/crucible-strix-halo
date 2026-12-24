@@ -12,6 +12,7 @@
 #include <string>
 #include <vector>
 #include <cassert>
+#include "gfx1151/limits.h"
 #include "model/flashnext/geometry.h"
 #include "runtime/bounds.h"
 #include "runtime/retained_prefix.h"

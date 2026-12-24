@@ -1,5 +1,5 @@
 // CPU-only allocation checks. This test does not open model tensors.
-#include "../engine/exl3/static_layout.h"
+#include "../engine/model/flashnext/static_layout.h"
 #include <cassert>
 #include <iostream>
 #include <map>

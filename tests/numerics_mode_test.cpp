@@ -1,6 +1,6 @@
 // CPU checks of the master numerics switch: CRUCIBLE_EXACT=1
 // hides every numerics switch, and a bad value fails instead of keeping option B.
-#include "../engine/layers/numerics.h"
+#include "../engine/layers/qsa_numerics.h"
 #include <cassert>
 #include <cstdlib>
 #include <cstring>

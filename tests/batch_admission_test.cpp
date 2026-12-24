@@ -2,7 +2,9 @@
 // The suggestion is tried with the engine's own admission calculation, so a printed value must pass
 // AdmissionFits and the next step up must fail.
 #include "../engine/runtime/batch_admission.h"
+#include "../engine/gfx1151/limits.h"
 #include "../engine/layers/cache_storage.h"
+#include "../engine/model/flashnext/geometry.h"
 #include <algorithm>
 #include <cassert>
 #include <cctype>
@@ -498,9 +500,9 @@ void CheckFitContext() {
   // A YaRN layout (--ctx above 262,144) keeps --ctx above 262,144: a lower --ctx that still holds YaRN is used.
   {
     const uint64_t available = kAdmissionReserve + full.Serve(400000) - full.FirstSlot(524288) + kFitCacheFloor + kM;
-    const FitLayout layout = Fit(full, available, cache, 2, 524288, FitLimits{1, kFitPlainContext});
+    const FitLayout layout = Fit(full, available, cache, 2, 524288, FitLimits{1, kNativeCtx});
     assert(layout.step == FitStep::kContext && layout.streams == 1);
-    assert(layout.context > kFitPlainContext && layout.context < 524288);
+    assert(layout.context > kNativeCtx && layout.context < 524288);
     assert(FitPasses(full, available, layout, 524288));
   }
 }
@@ -511,14 +513,14 @@ void CheckFitRefused() {
   {
     // At the check, a lower --ctx frees the difference of slot 0: only a --ctx at or below 262,144 frees enough.
     const uint64_t available = kAdmissionReserve + 1 - (full.FirstSlot(524288) - full.FirstSlot(262144)) + kM;
-    const FitLayout layout = Fit(full, available, 0, 2, 524288, FitLimits{1, kFitPlainContext});
+    const FitLayout layout = Fit(full, available, 0, 2, 524288, FitLimits{1, kNativeCtx});
     assert(layout.step == FitStep::kRefused);
     assert(layout.streams == 2 && layout.context == 524288 && layout.cache_budget == 0);
     assert(Has(layout.reason, "YaRN"));
     assert(Has(layout.reason, "262,144"));
     // Without the YaRN limit the same memory fits --ctx 262,144.
     const FitLayout plain = Fit(full, available, 0, 2, 524288);
-    assert(plain.step == FitStep::kContext && plain.context == kFitPlainContext);
+    assert(plain.step == FitStep::kContext && plain.context == kNativeCtx);
   }
   // Nothing fits at all: refused, with the reason.
   {

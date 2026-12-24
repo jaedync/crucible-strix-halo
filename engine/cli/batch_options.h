@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "../runtime/bounds.h"
+#include "../gfx1151/limits.h"
 #include "../model/flashnext/geometry.h"
 
 namespace crucible {

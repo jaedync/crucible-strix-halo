@@ -17,6 +17,7 @@
 
 #include "../../exl3/decode_support.h"
 #include "../../exl3/safetensors.h"
+#include "../../gfx1151/limits.h"
 #include "../../layers/qwen4_dense_ops.h"
 #include "../../layers/qwen4_math.h"
 #include "geometry.h"

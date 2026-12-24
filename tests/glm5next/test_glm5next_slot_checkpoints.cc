@@ -1,6 +1,6 @@
 // Exercise the production region walker, leases and admission with CPU memory transfers.
 #include "../../engine/ffi/glm5next_backend.h"
-#include "../../engine/serve/glm5next_reserved_frontiers.h"
+#include "../../engine/ffi/glm5next_reserved_frontiers.h"
 #include "../../engine/runtime/sampling_penalty.h"
 
 #include <cassert>

@@ -2,6 +2,7 @@
 // local generation at the same seed, including one accepted draft and a correction.
 #include "batch_snapshot_fixture.h"
 #include "batch_mock_engine.h"
+#include "../engine/gfx1151/limits.h"
 #include "../engine/serve/batch_conversation_cache.h"
 #include "../engine/serve/pd_handoff.h"
 #include <set>

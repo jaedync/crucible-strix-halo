@@ -4,7 +4,7 @@
 #pragma once
 #include <cstring>
 
-#include "../model/flashnext/geometry.h"
+#include "../gfx1151/limits.h"
 
 namespace crucible {
 inline constexpr int kGdnVerifyOff = 0;

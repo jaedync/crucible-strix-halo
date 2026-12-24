@@ -6,11 +6,13 @@
 #include <string>
 
 #include "../exl3/row_policy.h"
+#include "../gfx1151/limits.h"
 #include "../layers/cache_storage.h"
 #include "../layers/hc_mix_hi.h"
 #include "../layers/moe_routing_config.h"
 #include "../layers/numerics.h"
 #include "../layers/persistent_decode.h"
+#include "../layers/qsa_numerics.h"
 #include "../model/flashnext/geometry.h"
 #include "fatal.h"
 #include "rope_mode.h"

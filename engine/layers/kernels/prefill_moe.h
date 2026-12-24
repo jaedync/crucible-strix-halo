@@ -1,7 +1,7 @@
 // Stable expert-major dispatch for prompt chunks. No atomics on output order.
 #pragma once
 #include "../../gfx1151/common.h"
-#include "../../model/flashnext/prefill_launch.h"
+#include "../../model/flashnext/geometry.h"
 
 namespace crucible::prefill {
 constexpr int kDispatchTile = 256;

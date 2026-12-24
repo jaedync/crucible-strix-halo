@@ -3,7 +3,7 @@
 #include "../../engine/ffi/glm5next_backend.h"
 #include "../../engine/model/glm5next/cpu_ref.h"
 #include "../../engine/model/glm5next/vision_cache.h"
-#include "../../engine/serve/glm5next_reserved_frontiers.h"
+#include "../../engine/ffi/glm5next_reserved_frontiers.h"
 
 #include <sys/stat.h>
 #include <unistd.h>

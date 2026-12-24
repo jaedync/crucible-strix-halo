@@ -8,9 +8,11 @@
 #include "../runtime/kv_pool_release.h"
 #include "../runtime/prefill_checkpoints.h"
 #include "../runtime/batch_admission.h"
+#include "../runtime/bounds.h"
+#include "../runtime/decode_policy.h"
 #include "../serve/phase_protocol.h"
 #include "../serve/serve_line.h"
-#include "../serve/serve_settings.h"
+#include "../serve/serve_limits.h"
 
 #include <algorithm>
 #include <chrono>

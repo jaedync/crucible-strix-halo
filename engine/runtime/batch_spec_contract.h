@@ -2,6 +2,7 @@
 #pragma once
 #include <set>
 #include <vector>
+#include "../gfx1151/limits.h"
 #include "../model/flashnext/geometry.h"
 #include "retained_prefix.h"
 namespace crucible {

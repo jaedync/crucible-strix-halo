@@ -1,5 +1,4 @@
-#include "../engine/layers/cache_storage.h"
-#include "../engine/layers/numerics.h"
+#include "../engine/layers/qsa_numerics.h"
 #include <algorithm>
 #include <cassert>
 #include <cstdlib>
@@ -173,6 +172,17 @@ int main() {
     Reject([&] { ResolveQsaPoolBf16(bad, false, false); });
     Reject([&] { ResolveQsaPoolBf16(bad, true, false); });
   }
+  // numerics.h checks the text without the QSA geometry. It must refuse what the resolvers refuse, in the same words.
+  const auto fault = [](auto call) -> std::string {
+    try { call(); } catch (const std::invalid_argument& e) { return e.what(); }
+    return "";
+  };
+  for (const char* text : {(const char*)nullptr, "", "0", "1", "2", "auto", "AUTO", " 1", "on", "bf16", "fp16", "fp32", "q8",
+                           "Q8", "q8 ", "q8-q4_1", "q8-q4_0", "q4_1"}) {
+    assert(fault([&] { CheckQsaPoolBf16Text(text); }) == fault([&] { (void)ResolveQsaPoolBf16(text, false, false); }));
+    assert(fault([&] { CheckQsaKvQuantText(text); }) == fault([&] { (void)ResolveQsaKvQuant(text, false); }));
+  }
+  assert(!fault([] { CheckQsaPoolBf16Text("q8"); }).empty() && !fault([] { CheckQsaKvQuantText("auto"); }).empty());
   // Regression M1: invalid CRUCIBLE_QSA_POOL_BF16 must fail even when CRUCIBLE_EXACT=1 is set.
   {
     setenv("CRUCIBLE_EXACT", "1", 1);

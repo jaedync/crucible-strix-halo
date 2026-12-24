@@ -3,6 +3,7 @@
 // pd_export / pd_claim boundary on the engine loop.
 #pragma once
 
+#include "../gfx1151/limits.h"
 #include "../layers/cache_storage.h"
 #include "snapshot_bytes.h"
 

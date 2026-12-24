@@ -6,8 +6,8 @@
 #include <string>
 #include <vector>
 
-#include "../model/flashnext/geometry.h"
-#include "hc8_layout.h"
+#include "../../exl3/hc8_layout.h"
+#include "geometry.h"
 
 namespace crucible {
 inline size_t CheckedBytesAdd(size_t a, size_t b) {

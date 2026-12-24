@@ -1,6 +1,7 @@
 // Lossless verification of unconstrained draws. Keep the original logits for fallback.
 #pragma once
 #include "../gfx1151/common.h"
+#include "../model/flashnext/geometry.h"
 #include "sampling_penalty.h"
 
 namespace crucible::sampling {
