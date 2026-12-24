@@ -447,7 +447,7 @@ inline void Network::NativeMixture(const ExpertWeights& w, int m, bool shortcut_
   } else if (UsePanels(m)) {
     auto* packed = reinterpret_cast<uint16_t*>(shortcut_panel ? a_->shortcut : a_->gpu.prepared);
     if (!shortcut_panel) HIP_OK(kernels::g64::PackInput<kWidth>(a_->shortcut, packed, m));
-    HIP_OK(kernels::g64::ProjectTiles<false>(w.down.q8, packed, a_->down, m, Tiles()));
+    HIP_OK(kernels::g64::ProjectGate<false>(w.down.q8, packed, a_->down, m));
     HIP_OK(kernels::g64::ProjectGate<false>(w.gate.q8, packed, a_->routing, m));
   } else {
     Bf(a_->routing, a_->shortcut, w.gate, m, kExperts, kWidth, false);

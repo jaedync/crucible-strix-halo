@@ -5,9 +5,9 @@ The host and HIP builds use the same forward schedule. The FFI layer manages req
 
 The default GPU path packs the GDP inputs as Q4 and the GDP outputs as Q6.
 The DSA query, key, value and output projections use Q6.
-The dense and shared FFNs and routed down projections use Q5.
+The dense and shared FFNs use Q5.
 These projections use one fitted BF16 scale per 32 weights.
-The target uses Q8 for the router, index projections and first 65,536 vocabulary rows. The remaining rows use Q6.
+The target uses Q8 for the router, routed down and up projections, index projections and first 65,536 vocabulary rows. The remaining rows use Q6.
 The draft uses Q4 for large projections and the first 16,384 vocabulary rows.
 For each remaining band of 32 IDs, the draft scores one candidate with the target weights.
 The previous committed row ranks these candidates. It uses coarse scores when the target screens that row.
