@@ -222,6 +222,16 @@ class MuseSessionBase : public SessionBackend {
 
   // batch-v1 needs the absolute position even when sampling releases the request.
   virtual Events PrefillChunk(uint64_t id, size_t& cursor) = 0;
+
+ protected:
+  template <class Request>
+  Request& PrefillRequest(std::map<uint64_t, Request>& requests, uint64_t id) const {
+    if (Poisoned()) throw Failure(CRUCIBLE_E_POISONED, "muse_glimmer session: poisoned");
+    auto it = requests.find(id);
+    if (it == requests.end()) throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "muse_glimmer session: unknown request");
+    if (it->second.prefilled) throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "muse_glimmer session: already prefilled");
+    return it->second;
+  }
 };
 
 // Pure-host prefix cache for CPU tests.
@@ -299,11 +309,7 @@ class MuseGlimmerHostSession final : public MuseSessionBase {
   }
 
   Events PrefillChunk(uint64_t id, size_t& cursor) override {
-    if (poisoned_) throw Failure(CRUCIBLE_E_POISONED, "muse_glimmer host session: poisoned");
-    auto it = requests_.find(id);
-    if (it == requests_.end()) throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "muse_glimmer host session: unknown request");
-    auto& r = it->second;
-    if (r.prefilled) throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "muse_glimmer host session: already prefilled");
+    auto& r = PrefillRequest(requests_, id);
     const double t0 = SteadyNowSeconds();
     const auto slice = r.NextPrefillChunk(info_.pass_rows);
     try {

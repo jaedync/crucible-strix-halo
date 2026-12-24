@@ -259,12 +259,7 @@ class MuseGlimmerGpuSession final : public muse_glimmer::MuseSessionBase {
   }
 
   Events PrefillChunk(uint64_t id, size_t& cursor) override {
-    if (poisoned_) throw Failure(CRUCIBLE_E_POISONED, "muse_glimmer GPU session: session is poisoned");
-    auto it = requests_.find(id);
-    if (it == requests_.end()) throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "muse_glimmer GPU session: unknown request");
-    MuseGpuRequest& r = it->second;
-    if (r.prefilled) throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "muse_glimmer GPU session: request already prefilled");
-
+    auto& r = PrefillRequest(requests_, id);
     const double t0 = muse_glimmer::SteadyNowSeconds();
     const int vocab = dw_.geom.vocab;
     const auto slice = r.NextPrefillChunk(info_.pass_rows);
