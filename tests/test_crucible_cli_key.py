@@ -283,8 +283,8 @@ class ServerCommandTest(Base):
         self.assertIn(str(s.api_key_file), script)
 
     def test_the_server_accepts_what_the_command_says(self):
-        """Every flag that the CLI passes is defined in rust/crucible-server/src/cli/options.rs."""
-        opts_rs = (ROOT / "rust/crucible-server/src/cli/options.rs").read_text()
+        """Every flag that the CLI passes is defined in rust/crucible-server/src/cli/options/."""
+        opts_rs = "".join(p.read_text() for p in sorted((ROOT / "rust/crucible-server/src/cli/options").glob("*.rs")))
         _, (_, argv) = self.command(bind="0.0.0.0")
         flags = [arg for arg in argv if arg.startswith("--")]
         self.assertIn("--api-key-file", flags)

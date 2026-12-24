@@ -88,7 +88,6 @@ FILE_LOC_CEILINGS: dict[str, int] = {
     'rust/crucible-server/src/cli/native_tokenizer.rs': 1776,
     'rust/crucible-server/src/cli/uma_fit.rs': 2315,
     'rust/crucible-server/src/sched/backend.rs': 1752,
-    'tools/crucible_cli/doctor.py': 1750,
 }
 
 FUNC_LOC_CEILINGS: dict[tuple[str, str], int] = {
@@ -134,7 +133,6 @@ FUNC_LOC_CEILINGS: dict[tuple[str, str], int] = {
     ('rust/crucible-server/src/cli/formats.rs', 'qwen4_dense_config'): 233,
     ('rust/crucible-server/src/cli/memory_fit.rs', 'deepseekv41_live_workspace_bytes'): 208,
     ('rust/crucible-server/src/cli/native_tokenizer.rs', 'load'): 221,
-    ('rust/crucible-server/src/cli/options.rs', 'actions'): 1173,
     ('rust/crucible-server/src/cli/self_update.rs', 'execute_update'): 157,
     ('rust/crucible-server/src/cli/self_update.rs', 'stage_and_swap'): 202,
     ('rust/crucible-server/src/cli/uma_fit.rs', 'check_serve_uma'): 251,
