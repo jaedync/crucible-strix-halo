@@ -108,7 +108,6 @@ FUNC_LOC_CEILINGS: dict[tuple[str, str], int] = {
     ('engine/serve/serve.h', 'Serve'): 223,
     ('engine/serve/serve_protocol.h', 'crucible::ParseServeRequest'): 157,
     ('rust/crucible-chat/src/template.rs', 'environment'): 195,
-    ('rust/crucible-server/src/api.rs', 'validate_with_recipe'): 399,
     ('rust/crucible-server/src/cli/memory_fit.rs', 'deepseekv41_live_workspace_bytes'): 208,
     ('rust/crucible-server/src/cli/native_tokenizer.rs', 'load'): 221,
     ('rust/crucible-server/src/cli/self_update.rs', 'execute_update'): 157,
@@ -124,7 +123,7 @@ FUNC_LOC_CEILINGS: dict[tuple[str, str], int] = {
 
 RUST_FAMILY_REF_CEILINGS: dict[str, int] = {
     'rust/crucible-chat/src/template.rs': 9,
-    'rust/crucible-server/src/api.rs': 1,
+    'rust/crucible-server/src/api/validate.rs': 1,
     'rust/crucible-server/src/canon.rs': 1,
     'rust/crucible-server/src/cli/catalog.rs': 10,
     'rust/crucible-server/src/cli/native.rs': 7,
