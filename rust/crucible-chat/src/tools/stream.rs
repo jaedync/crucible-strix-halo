@@ -11,7 +11,7 @@ use super::{dict_get, held_suffix, new_call_id, ToolError, ToolResult, EMPTY_DIC
 use crate::pyjson;
 use crate::pystr;
 use crate::value::{Dict, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 // hy4_stream.Hy4CallStream: a child module, so it reads the stream's private state as the Python subclass does.
@@ -32,6 +32,8 @@ enum State {
     Parameters,
     Str,
     Val,
+    /// The value of a parameter that the call already has.
+    Repeat,
     CallEnd,
 }
 
@@ -50,6 +52,8 @@ pub struct ToolCallStream {
     name: String,
     strict: bool,
     keys: HashSet<String>,
+    /// Where the raw value of each closed parameter of the current call is in the text.
+    spans: HashMap<String, (usize, usize)>,
     key: String,
     value_start: usize,
     value_sent: usize,
@@ -84,6 +88,7 @@ impl ToolCallStream {
             name: String::new(),
             strict: false,
             keys: HashSet::new(),
+            spans: HashMap::new(),
             key: String::new(),
             value_start: 0,
             value_sent: 0,
@@ -131,6 +136,7 @@ impl ToolCallStream {
                 State::Parameters => self.parameters(text, &mut deltas),
                 State::Str => self.string(text, &mut deltas),
                 State::Val => self.value(text, &mut deltas),
+                State::Repeat => self.repeat(text),
                 State::CallEnd => self.call_end(text, &mut deltas),
             };
             match step {
@@ -194,6 +200,7 @@ impl ToolCallStream {
         let schema = dict_get(&definitions[name], "parameters", &EMPTY_DICT)?;
         resolve(schema, schema, 0, &mut self.budget)?;
         self.keys.clear();
+        self.spans.clear();
         let id = new_call_id();
         self.calls.push(SentCall { id: id.clone(), name: name.to_string(), sent: String::new() });
         let mut function = Dict::new();
@@ -262,13 +269,19 @@ impl ToolCallStream {
             return Ok(false);
         };
         let key = &stripped[PARAMETER_OPEN.len()..close];
-        if key.is_empty() || key.contains(['<', '\r', '\n']) || self.keys.contains(key) {
+        let repeat = self.keys.contains(key);
+        if key.is_empty() || key.contains(['<', '\r', '\n']) || (repeat && self.strict) {
             return Err(ToolError::Stopped);
         }
-        self.keys.insert(key.to_string());
         self.key = key.to_string();
         self.pos += skip + close + 1;
         self.value_start = self.pos;
+        if repeat {
+            self.raw = None;
+            self.state = State::Repeat;
+            return Ok(true);
+        }
+        self.keys.insert(key.to_string());
         self.value_sent = 0;
         let definitions = self.definitions.clone();
         let schema = dict_get(&definitions[self.name.as_str()], "parameters", &EMPTY_DICT)?;
@@ -362,8 +375,27 @@ impl ToolCallStream {
         }
         let Some(close) = close else { return Ok(false) };
         self.send(deltas, "\"");
-        self.pos = self.value_start + close + PARAMETER_CLOSE.len();
+        self.close_value(close);
+        Ok(true)
+    }
+
+    /// The current value ends at `close` (counted from value_start): keep its place and go on after its end tag.
+    fn close_value(&mut self, close: usize) {
+        let end = self.value_start + close;
+        self.spans.insert(self.key.clone(), (self.value_start, end));
+        self.pos = end + PARAMETER_CLOSE.len();
         self.state = State::Parameters;
+    }
+
+    /// As the final parser: the same value again adds nothing, and another value for the same name is a conflict.
+    fn repeat(&mut self, text: &str) -> ToolResult<bool> {
+        let raw = &text[self.value_start..];
+        let Some(close) = self.value_end(raw)? else { return Ok(false) };
+        let (start, end) = self.spans[&self.key];
+        if raw[..close] != text[start..end] {
+            return Err(ToolError::Stopped);
+        }
+        self.close_value(close);
         Ok(true)
     }
 
@@ -388,8 +420,7 @@ impl ToolCallStream {
         let head = if self.keys.len() == 1 { "{" } else { "," };
         let piece = format!("{head}{}:{}", dumps_str(&self.key), dumps(&parsed)?);
         self.send(deltas, &piece);
-        self.pos = self.value_start + close + PARAMETER_CLOSE.len();
-        self.state = State::Parameters;
+        self.close_value(close);
         Ok(true)
     }
 

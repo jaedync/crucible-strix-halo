@@ -903,6 +903,8 @@ that is not JSON for its type (it goes out as the raw string), or a function tha
 matches `[A-Za-z0-9_-]{1,64}`). The server never drops or changes a parameter. The client checks the call against
 its own schema and sends the model the exact error. A tool with `strict: true` keeps the strict check.
 stderr then has one `crucible_tool_pass` line with the call count and the reason codes only (not an error line).
+In a Qwen call, a parameter that the model writes again with the same text counts once, and the call goes out. The line then has
+the code `duplicate_parameter`. A parameter with two different texts, or any repeat in a strict call, is a malformed call.
 Model output that is not a well-formed call comes back as content, with `tool_call_fallback: true` and a fixed reason
 code in `usage.tool_call_invalid` (for example `incomplete_call`, `parameter_tag`, `unexpected_text`,
 `duplicate_parameter`, `tool_choice`, `parallel_calls`).
