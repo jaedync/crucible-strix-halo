@@ -154,6 +154,7 @@ impl Payload {
                 .and_then(|end| thinking_boundary(generated, optional_think_start, end));
             if let Some((idx, output)) = boundary {
                 fields.insert("in_thinking".into(), Value::Int(0));
+                fields.shift_remove("thinking_dry");
                 if routed_thinking {
                     fields.insert("think_moe_end".into(), Value::Int(original_prompt_len + idx as i64));
                 }
@@ -314,6 +315,20 @@ mod tests {
         assert_eq!(super::super::lines::int_of(crossed.fields.get("in_thinking")), Some(0));
         assert_eq!(super::super::lines::int_of(crossed.fields.get("think_moe_end")), Some(3));
         assert_eq!(crossed.prompt.as_ref().unwrap().ids(), &[1, 34, 9, 35, 100, 101]);
+
+        // thinking_dry stays active while resuming inside thinking and is stripped once thinking closes.
+        let dry_fields = crate::dict! {
+            "max_tokens" => 20i64,
+            "in_thinking" => 1i64,
+            "think_end_id" => 35i64,
+            "thinking_dry" => crate::thinking_loop::thinking_dry_spec()
+        };
+        let (dry_payload, _) = Payload::prepare(dry_fields, &[1, 34]);
+        let dry_still = dry_payload.with_resumed_tokens(&[9, 10], 18, 2, None, &EngineConfig::default());
+        assert!(dry_still.fields.contains_key("thinking_dry"));
+        let dry_closed = dry_payload.with_resumed_tokens(&[9, 35, 100], 17, 2, None, &EngineConfig::default());
+        assert_eq!(super::super::lines::int_of(dry_closed.fields.get("in_thinking")), Some(0));
+        assert!(!dry_closed.fields.contains_key("thinking_dry"));
 
         // Without think_moe_top_k, crossing think_end_id clears in_thinking without adding think_moe_end.
         let plain_fields = crate::dict! {

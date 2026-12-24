@@ -90,7 +90,9 @@ impl Handler<'_> {
         follow.in_thinking = Some(false);
         // The thought is part of the prompt here, so the grammar replays no output (no constraint_from).
         follow.constraint = Some(grammar);
-        let job = self.service.backend.submit(&ids, &follow, options)?;
+        let mut opts = options.clone();
+        opts.shift_remove("thinking_dry");
+        let job = self.service.backend.submit(&ids, &follow, &opts)?;
         self.push_job(job.clone());
         loop {
             let event = self.wait_event(&job, tokens.is_empty())?;

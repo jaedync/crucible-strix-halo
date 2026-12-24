@@ -9,7 +9,7 @@ pub const PREFIXES: [&str; 3] =
     ["duplicate request field: ", "MTP cache allocation failed: ", "MTP cache initialization failed: "];
 
 /// KNOWN: the engine's fixed serve messages (sorted; generated from server/engine_messages.py v0.42.11).
-pub const KNOWN: [&str; 356] = [
+pub const KNOWN: [&str; 363] = [
     "--dflash is only supported on Qwen4 GPU builds",
     "--kv-cold-max-idle-seconds must be finite and nonnegative",
     "--kv-cold-max-idle-seconds needs idle contraction (--kv-idle-shrink-seconds above 0)",
@@ -159,10 +159,16 @@ pub const KNOWN: [&str; 356] = [
     "draft_detail must be 0 or 1",
     "draft_head must be full or 64k",
     "draft_q must be finite and in [0,1]",
+    "dry_allowed_length must be in [1, 64]",
+    "dry_base must be in [1, 4]",
+    "dry_multiplier must be in [0, 10]",
+    "dry_penalty_cap must be in [0, 64]",
+    "dry_range must be in [0, 8192]",
     "duplicate batch command field",
     "duplicate batch option",
     "duplicate constraint field",
     "duplicate serve option",
+    "duplicate thinking_dry field",
     "each batch prompt and output must fit --ctx",
     "empty logits or mismatched token mapping",
     "empty or mismatched distribution",
@@ -348,6 +354,7 @@ pub const KNOWN: [&str; 356] = [
     "unknown image field",
     "unknown request field; check the serve protocol documentation",
     "unknown serve option",
+    "unknown thinking_dry field; check the serve protocol documentation",
     "unsupported batch option",
     "unsupported raw cache layout",
     "use one prompt source; --batch-list sets the stream count",

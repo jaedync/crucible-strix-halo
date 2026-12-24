@@ -5,6 +5,18 @@ The same text is in the notes of each release on GitHub.
 
 ## Unreleased
 
+### Two-stage thinking-only loop rescue and graceful thinking-cap defaults
+
+- Added `--thinking-loop-guard on|off` (default `on`, disabled under `CRUCIBLE_EXACT=1`, reported in `GET /v1/identity`) with two thinking-only stages and zero GPU kernel changes:
+  - Stage 1 adds thinking-only DRY logit suppression (`thinking_dry`) in the shared host sampler and phase protocol (`multiplier = 0.8`, `base = 1.75`, `allowed_length = 8`, `range = 1024`, `penalty_cap = 12.0`).
+    It runs on thinking-phase families that advertise `thinking_dry: 1` (Flash-Next, Qwen 4, Mistral 5 Nano, GLM-5.3, and DeepSeek V4.1).
+    It penalizes only repeated continuation tokens inside thinking and keeps 0.000000 KL and 0.0 shortlist margin on non-repeating steps.
+    LIFO rollback preserves speculative parity across engines, and Stage 1 turns off when thinking closes.
+  - Stage 2 adds a bounded-memory server safety net (`crucible-server`) active only while thinking is open.
+    It triggers on exact cycles of 80 or more tokens, or on 70 percent or higher 16-gram duplication over 512 thinking tokens.
+    On trigger, the server writes `crucible_thinking_loop_guard` and closes thinking (`reasoning_closed_by: "loop_guard"`) so the model writes its answer.
+- Changed the default of `--thinking-answer-room` from `0` to `auto` (`max(1024, 15% of max_tokens)`). Under `CRUCIBLE_EXACT=1`, an omitted `--thinking-answer-room` resolves to `0`. Explicit `--thinking-answer-room 0` disables answer reservation.
+
 ### Mid-prefill cache checkpoints (`#347`, `#349`)
 
 - Added Anthropic `cache_control: {"type": "ephemeral"}` breakpoint mapping on `POST /v1/messages` (`system`, `tools`, and `messages` blocks) and opt-in periodic prefill checkpoints (`--prefill-checkpoint-interval N`, default `0`, multiple of `64` up to `1048576`) across all four unified paged-KV families (`Mistral 5 Nano`, `Qwen4` / `Flash-Next`, `GLM-5.3-Flash`, and `DeepSeek-V4.1-Flash`):

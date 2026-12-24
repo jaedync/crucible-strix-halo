@@ -158,7 +158,7 @@ std::string NemoReady(const EngineInfo& info, const SessionInfo& session, bool p
          (info.ablate_request ? R"("ablate_request":1,)" : "") +
          (info.router_bias ? R"("router_bias":1,)" : "") +
          (info.route_dump ? R"("route_dump":1,)" : "") +
-         R"("output_sampling":1,"tool_sampling":1,"tool_sampling_multi":1,"tool_match_len":1,)"
+         R"("output_sampling":1,"tool_sampling":1,"tool_sampling_multi":1,"tool_match_len":1,"thinking_dry":1,)"
          R"("constraint":1,"think_moe_start":1,"pause_id":1,"think_moe_top_k_max":)" + std::to_string(nemochonk::kMaxRouteK) + "," + features +
          R"(,"line_bytes":)" + std::to_string(ServeLineBytes(info.context)) +
          R"(,"model":{"arch":"nemochonk",)" + model + R"(,"hidden":)" + std::to_string(info.hidden) + "}}";

@@ -351,6 +351,7 @@ pub struct EngineConfig {
     pub tool_sampling_ready: bool,
     pub tool_sampling_multi_ready: bool,
     pub tool_match_ready: bool,
+    pub thinking_dry_ready: bool,
     pub think_moe_start_ready: bool,
     /// The engine tells apart paused requests with equal tokens by the `slot_generation` of the pause.
     pub pause_id_ready: bool,
@@ -396,6 +397,7 @@ impl Default for EngineConfig {
             tool_sampling_ready: false,
             tool_sampling_multi_ready: false,
             tool_match_ready: false,
+            thinking_dry_ready: false,
             think_moe_start_ready: false,
             pause_id_ready: false,
             router_bias_ready: false,
@@ -492,6 +494,7 @@ pub fn validate_ready_base(config: &mut EngineConfig, ready: &Value) -> SchedRes
     config.tool_sampling_ready = int_of(ready.get("tool_sampling")) == Some(1);
     config.tool_sampling_multi_ready = int_of(ready.get("tool_sampling_multi")) == Some(1);
     config.tool_match_ready = config.tool_sampling_multi_ready && int_of(ready.get("tool_match_len")) == Some(1);
+    config.thinking_dry_ready = int_of(ready.get("thinking_dry")) == Some(1);
     config.think_moe_top_k_max = match ready.get("think_moe_top_k_max") {
         None => 0,
         Some(Value::Int(n)) if (0..=MAX_THINK_MOE_TOP_K).contains(n) => *n,
@@ -1081,6 +1084,7 @@ pub struct SubmitOptions {
     pub tool_end_id: Option<Option<i64>>,
     pub tool_start_ids: Option<Option<Vec<i64>>>,
     pub tool_end_ids: Option<Option<Vec<i64>>>,
+    pub thinking_dry: Option<Value>,
 }
 
 impl SubmitOptions {
@@ -1116,6 +1120,7 @@ impl SubmitOptions {
             tool_end_id: options.get("tool_end_id").map(|v| int_of(Some(v))),
             tool_start_ids: options.get("tool_start_ids").map(seq_of),
             tool_end_ids: options.get("tool_end_ids").map(seq_of),
+            thinking_dry: some("thinking_dry"),
         }
     }
 }
@@ -1197,8 +1202,18 @@ fn phase_fields(
     if request.think_moe_alpha_norm && request.think_moe_top_k.is_none() {
         return Err(ApiError::param("think_moe_alpha_norm requires think_moe_top_k.", "think_moe_alpha_norm"));
     }
+    let marker = |explicit: Option<Option<i64>>, index: usize| {
+        explicit.unwrap_or(Some(config.markers[index])).filter(|id| (0..config.model.vocab).contains(id))
+    };
+    let end = marker(options.think_end_id, 0);
+    let want_thinking_dry = thinking
+        && options.thinking_dry.is_some()
+        && config.thinking_dry_ready
+        && config.output_sampling_ready
+        && request.top_logprobs == 0
+        && end.is_some();
     let engine_phased = config.router_bias_ready || config.route_dump_ready;
-    if !request.phased() && !engine_phased {
+    if !request.phased() && !engine_phased && !want_thinking_dry {
         return Ok((config.markers, None));
     }
     let effective_phase_prompt = request.phase_prompt.or_else(|| {
@@ -1212,13 +1227,17 @@ fn phase_fields(
             })
             .flatten()
     });
-    let marker = |explicit: Option<Option<i64>>, index: usize| {
-        explicit.unwrap_or(Some(config.markers[index])).filter(|id| (0..config.model.vocab).contains(id))
-    };
-    let end = marker(options.think_end_id, 0);
     let mut markers = config.markers;
     let mut tool_seqs: Option<(Vec<i64>, Vec<i64>)> = None;
     markers[0] = end.unwrap_or(-1);
+    if want_thinking_dry {
+        if let Some(dry) = &options.thinking_dry {
+            policy.insert("thinking_dry".into(), dry.clone());
+        }
+        if let Some(prompt) = request.penalty_prompt.or(effective_phase_prompt) {
+            policy.insert("penalty_prompt".into(), Value::Int(prompt));
+        }
+    }
     if let Some(output) = &request.output_sampling {
         if !config.output_sampling_ready {
             return Err(ApiError::param("This engine does not support output_sampling.", "output_sampling")
@@ -1451,7 +1470,11 @@ pub fn build_job(
         policy.insert("cache_tail".into(), Value::str("guard"));
     }
     let think_open = request.in_thinking.unwrap_or_else(|| {
-        options.after.is_none() && crate::response::opens_thinking(request, config.markers == GLM5NEXT_MARKER_IDS)
+        options.after.is_none()
+            && crate::response::opens_thinking(
+                request,
+                config.markers == GLM5NEXT_MARKER_IDS || config.model.arch == "nemochonk",
+            )
     });
     let (markers, tool_seqs) = phase_fields(&config, request, options, ids, think_open, &mut policy)?;
     let mut pixels = None;

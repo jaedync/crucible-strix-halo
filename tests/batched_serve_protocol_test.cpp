@@ -128,7 +128,19 @@ int main() {
   assert(ping.op == "ping" && ping.request_id == 0 && ping.request_ids.empty() && !ping.request && !ping.refusal &&
          ping.every == 0 && ping.position == 0 && ping.read && ping.job == 0);
   assert(ParseBatchCommand(R"({ "op" : "ping" })", 32).op == "ping");
+  // thinking_dry parses cleanly inside open and rejects invalid or duplicate fields.
+  const auto dry_open = ParseBatchCommand(
+      R"({"op":"open","request_id":9,"request":{"ids":[1,2],"max_tokens":4,"spec":0,"temperature":0.7,)"
+      R"("thinking_dry":{"multiplier":0.8,"base":1.75,"allowed_length":8,"range":1024,"penalty_cap":12.0},)"
+      R"("think_end_id":14,"in_thinking":1}})",
+      32);
+  assert(dry_open.request && dry_open.request->thinking_sampling.has_value());
+  assert(dry_open.request->thinking_sampling->DryActive());
+  assert(!dry_open.request->sampling.DryActive());
   for (const auto& bad : {
+    R"({"op":"open","request_id":1,"request":{"ids":[1],"spec":0,"thinking_dry":{"multiplier":-0.1},"think_end_id":14,"in_thinking":1}})",
+    R"({"op":"open","request_id":1,"request":{"ids":[1],"spec":0,"thinking_dry":{"unknown":1},"think_end_id":14,"in_thinking":1}})",
+    R"({"op":"open","request_id":1,"request":{"ids":[1],"spec":0,"thinking_dry":{"base":1.5,"base":1.5},"think_end_id":14,"in_thinking":1}})",
     R"({"op":"ping","request_id":1})",
     R"({"op":"ping","request_ids":[1]})",
     R"({"op":"ping","request":{"ids":[1,2],"max_tokens":3,"spec":0}})",

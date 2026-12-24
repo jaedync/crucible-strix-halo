@@ -885,6 +885,20 @@ fn local_reason(r: &Request, mtp: bool, sampled: bool) -> Option<&'static str> {
     None
 }
 
+fn dispatch_local_reason(
+    r: &Request,
+    mtp: bool,
+    sampled: bool,
+    fields: &crucible_chat::Dict,
+    is_continuation: bool,
+) -> Option<&'static str> {
+    if is_continuation {
+        return Some("continuation");
+    }
+    local_reason(r, mtp, sampled)
+        .or_else(|| (!sampled && fields.contains_key("thinking_dry")).then_some("sampled_disabled"))
+}
+
 #[cfg(test)]
 fn eligible(r: &Request, mtp: bool, sampled: bool) -> bool {
     local_reason(r, mtp, sampled).is_none()
@@ -894,11 +908,19 @@ fn eligible(r: &Request, mtp: bool, sampled: bool) -> bool {
 // when max_tokens > 1, even though the producer never samples a token.
 fn prepare_source(fields: &crucible_chat::Dict, ids: &[i64], spec: i64) -> (Payload, usize) {
     let mut source = fields.clone();
+    let has_thinking_dry = fields.contains_key("thinking_dry");
+    if has_thinking_dry {
+        // DRY history is empty during prompt prefill; strip thinking-only fields from the producer.
+        for key in ["thinking_dry", "in_thinking", "think_end_id"] {
+            source.shift_remove(key);
+        }
+    }
     // A producer never owns the draw. Keep seed and penalty history solely
     // on the decoder, including when a stale hit retries through prepare_job.
-    if [("temperature", 0.), ("presence_penalty", 0.), ("frequency_penalty", 0.), ("repetition_penalty", 1.)]
-        .iter()
-        .any(|(name, neutral)| crate::pyval::as_f64(fields.get(*name)).is_some_and(|v| v != *neutral))
+    if has_thinking_dry
+        || [("temperature", 0.), ("presence_penalty", 0.), ("frequency_penalty", 0.), ("repetition_penalty", 1.)]
+            .iter()
+            .any(|(name, neutral)| crate::pyval::as_f64(fields.get(*name)).is_some_and(|v| v != *neutral))
     {
         for key in [
             "seed",
@@ -1003,8 +1025,7 @@ impl Router {
         if config.admission.fenced.load(std::sync::atomic::Ordering::Acquire) {
             return Ok(());
         }
-        let reason =
-            if opts.after.is_some() { Some("continuation") } else { local_reason(r, self.mtp, config.sampled) };
+        let reason = dispatch_local_reason(r, self.mtp, config.sampled, &job.payload.fields, opts.after.is_some());
         if let Some(reason) = reason {
             self.report_local(reason);
             return Ok(());
@@ -2693,6 +2714,46 @@ open(sys.argv[0]+".received","w").write(str(fds))
             assert!(validate_payload(&text.replace("[1,2,3]", bad), false).is_err());
         }
         assert!(validate_payload(&text.replace("aaaa", "????"), false).is_err());
+    }
+
+    #[test]
+    fn thinking_dry_strips_from_pd_producer_and_requires_pd_sampled() {
+        // H1 regression: default thinking chat injects thinking_dry/in_thinking/think_end_id.
+        // prepare_source must strip them and enable pd_full_logits=1 so remote prefill stays active.
+        for temp in [0.0f64, 0.7] {
+            let fields = crate::dict! {
+                "spec" => 0i64,
+                "max_tokens" => 128i64,
+                "temperature" => temp,
+                "top_k" => 20i64,
+                "seed" => 7i64,
+                "cache_control" => "auto",
+                "pd_ticket" => "a".repeat(64),
+                "in_thinking" => 1i64,
+                "think_end_id" => 248069i64,
+                "thinking_dry" => crate::thinking_loop::thinking_dry_spec()
+            };
+            let (source, _) = prepare_source(&fields, &[1, 2, 3], 0);
+            assert!(!source.fields.contains_key("thinking_dry"));
+            assert!(!source.fields.contains_key("in_thinking"));
+            assert!(!source.fields.contains_key("think_end_id"));
+            assert!(matches!(source.fields.get("pd_full_logits"), Some(Value::Int(1))));
+            assert!(matches!(source.fields.get("temperature"), Some(Value::Float(t)) if *t == 0.0));
+            let encoded = source.prompt.as_ref().unwrap().line();
+            assert_eq!(validate_payload(encoded, false).unwrap(), 3);
+        }
+
+        // Router dispatch requires --pd-sampled when thinking_dry is present.
+        let req = crate::request::Request::new("chat", "crucible", 16, 0);
+        let mut dry_fields = crate::dict! {
+            "thinking_dry" => crate::thinking_loop::thinking_dry_spec(),
+            "in_thinking" => 1i64,
+            "think_end_id" => 248069i64
+        };
+        assert_eq!(dispatch_local_reason(&req, false, false, &dry_fields, false), Some("sampled_disabled"));
+        assert_eq!(dispatch_local_reason(&req, false, true, &dry_fields, false), None);
+        dry_fields.clear();
+        assert_eq!(dispatch_local_reason(&req, false, false, &dry_fields, false), None);
     }
     #[test]
     fn capacity_error_is_request_local_and_drains_its_boundary() {

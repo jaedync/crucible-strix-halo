@@ -2,6 +2,7 @@
 // Verifies bit-identical distributions and keyed draws against the full-vocabulary reference,
 // independent per-row fallback, phased output_sampling transitions, and multi-stream BatchSession wiring.
 #include "../engine/runtime/sampling_penalty.h"
+#include "../engine/runtime/sampling_generation.h"
 #include "batch_mock_engine.h"
 
 #include <algorithm>
@@ -464,9 +465,119 @@ void TestGroupedDraftShortlistWithProvisionalPenalties() {
   }
 }
 
+void TestDryShortlistMarginsAndCertification() {
+  std::mt19937 rng(20261223);
+  constexpr int n = 2048;
+  Options think = VendorThinking();
+  think.dry_multiplier = 0.8;
+  think.dry_base = 1.75;
+  think.dry_allowed_length = 4;
+  think.dry_range = 1024;
+  think.dry_penalty_cap = 12.0;
+  const Options answer = VendorNonThinking();  // dry_multiplier == 0
+
+  assert(CanPenaltyShortlist(think));
+  // 1-arg fallback margin includes dry_penalty_cap for callers without history.
+  assert(std::fabs(PenaltyShortlistMargin(think) - 12.0f) < 1e-6f);
+
+  PenaltyHistory hist(std::vector<int>{1, 2, 3}, 3, n);
+  for (int t : {10, 11, 12, 13, 14, 10, 11, 12}) hist.Add(t);
+  // Non-repeating step (max suffix L=3 < 4): DRY margin MUST be 0.0f!
+  assert(PenaltyShortlistMargin(think, hist) == 0.0f);
+  ShortlistRowSpecs specs{};
+  FillShortlistRowSpec(specs, 0, think, std::nullopt, false, &hist);
+  assert(specs.k[0] == 20 && specs.margin[0] == 0.0f);
+
+  // Provisional draft token 13 completes L=4 match -> row 1 margin rises to 0.8f while row 0 stays 0.0f!
+  const int draft1[] = {13};
+  FillShortlistRowSpec(specs, 1, think, std::nullopt, false, &hist, draft1);
+  assert(specs.k[1] == 20 && std::fabs(specs.margin[1] - 0.8f) < 1e-5f);
+
+  // Phase shortlist: in Phase::Thinking, reachable includes thinking_sampling (DRY) and answer (P=1.5).
+  Phases phases;
+  phases.thinking_sampling = think;
+  phases.output_sampling = answer;
+  phases.think_end_id = 7;
+  phases.in_thinking = true;
+  Options base = VendorThinking();
+  FillPhaseShortlist(specs, 2, base, phases, Phase::Thinking, &hist, draft1);
+  assert(specs.k[2] == 20 && std::fabs(specs.margin[2] - 1.5f) < 1e-5f);  // max(0.8, 1.5)
+  // After pushing 5 more repeating tokens (L=9 -> cap 12.0), Thinking margin is 12.0 (> 8.0 fallback threshold),
+  // whereas Output phase margin drops immediately back to 1.5 (DRY completely off!).
+  for (int t : {13, 14, 10, 11, 12, 13, 14, 10, 11}) hist.Add(t);
+  assert(std::fabs(PenaltyShortlistMargin(think, hist) - 12.0f) < 1e-5f);
+  FillPhaseShortlist(specs, 3, base, phases, Phase::Thinking, &hist);
+  assert(specs.margin[3] == 12.0f);
+  FillPhaseShortlist(specs, 4, base, phases, Phase::Output, &hist);
+  assert(specs.margin[4] == 1.5f);  // DRY off in Output!
+
+  // Certify exact VerifyShortlistPacket on a DRY rescue step (L=5 -> penalty 1.4 on token 14).
+  PenaltyHistory rescue(std::vector<int>{0}, 1, n);
+  for (int t : {20, 21, 22, 23, 24, 25, 20, 21, 22, 23, 24}) rescue.Add(t);  // L=5 -> token 25 penalized by 1.4
+  assert(std::fabs(rescue.DryPenalty(25, think) - 1.4f) < 1e-5f);
+  std::vector<float> logits(n, -20.f);
+  logits[25] = 8.0f;  // penalized to 6.6f
+  for (int i = 0; i < 25; ++i) logits[size_t(100 + i)] = 7.0f - float(i) * 0.05f;
+  const float margin = PenaltyShortlistMargin(think, rescue);
+  assert(std::fabs(margin - 1.4f) < 1e-5f);
+  const ShortlistPacket pkt = SimulateGpuPacket(logits, think.top_k, margin, rng);
+  const auto got = VerifyShortlistPacket(pkt, think, rescue);
+  assert(got.has_value());
+  const auto exp = PenalizedDistribution(logits, think, rescue);
+  assert(got->Ids() == exp.Ids());
+  assert(got->Probabilities() == exp.Probabilities());
+  for (uint64_t pos = 0; pos < 16; ++pos)
+    assert(got->KeyedSample(think.seed, 500 + pos) == exp.KeyedSample(think.seed, 500 + pos));
+
+  // M2 regression: solo SampledDraftPick passes exact active DryMaxPenalty as spec_opts.dry_penalty_cap
+  // (0.0 on non-repeating steps, exact active penalty on repeating steps) for both top_k > 0 and top_k == 0.
+  struct DraftMock {
+    std::vector<float> row;
+    mutable Options captured_spec{};
+    mutable float captured_margin = -1.f;
+    mutable ShortlistPacket pkt{};
+    mutable std::mt19937 rng{1234};
+    const ShortlistPacket* DraftShortlistPacket(int /*rows*/, const Options& o) {
+      captured_spec = o;
+      captured_margin = PenaltyShortlistMargin(o);
+      pkt = SimulateGpuPacket(row, o.top_k, captured_margin, rng);
+      return &pkt;
+    }
+    std::pair<std::vector<float>, std::vector<int>> DraftLogits(int /*rows*/) { return {row, {}}; }
+  };
+  DraftMock dm;
+  dm.row = logits;
+  // 1. Non-repeating history (L < 4): spec_opts.dry_penalty_cap == 0.0 and margin == 0.0f.
+  PenaltyHistory clean(std::vector<int>{0}, 1, n);
+  for (int t : {1, 2, 3, 4, 5}) clean.Add(t);
+  for (int k : {20, 0}) {
+    Options draft_o = think;
+    draft_o.top_k = k;
+    const auto [picked, raw_margin] = crucible::SampledDraftPick(dm, 1, draft_o, clean, 600);
+    assert(dm.captured_spec.dry_penalty_cap == 0.0);
+    assert(dm.captured_margin == 0.0f);
+    assert(raw_margin >= 0.f);
+    Options verify_o = draft_o;
+    if (verify_o.top_k == 0) verify_o.top_k = kShortlistMaxK;
+    assert(picked == Draw(dm.row, verify_o, clean, 600));
+  }
+  // 2. Repeating history (L = 5 -> DryMaxPenalty == 1.4f): spec_opts.dry_penalty_cap == 1.4f and exact draw!
+  for (int k : {20, 0}) {
+    Options draft_o = think;
+    draft_o.top_k = k;
+    const auto [picked, _] = crucible::SampledDraftPick(dm, 1, draft_o, rescue, 601);
+    assert(std::fabs(dm.captured_spec.dry_penalty_cap - 1.4) < 1e-5);
+    assert(std::fabs(dm.captured_margin - 1.4f) < 1e-5f);
+    Options verify_o = draft_o;
+    if (verify_o.top_k == 0) verify_o.top_k = kShortlistMaxK;
+    assert(picked == Draw(dm.row, verify_o, rescue, 601));
+  }
+}
+
 }  // namespace
 
 int main() {
+  TestDryShortlistMarginsAndCertification();
   TestEligibilityAndSpecs();
   TestBoundaryTiesAndCertification();
   TestPhasedAndRollback();
