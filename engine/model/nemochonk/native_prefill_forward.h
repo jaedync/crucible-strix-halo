@@ -2,7 +2,7 @@
 // Native lossless BF16 Huffman and MXFP8 TileProduct prefill schedule and stream overlap.
 #pragma once
 #include "kernels/native_experts.h"
-#include "kernels/native_scan.h"
+#include "kernels/native_scan_ring.h"
 
 namespace crucible::nemochonk {
 namespace native_prefill_detail {
@@ -78,7 +78,10 @@ inline void Network::RunNativeGdpScan(const RecurrentWeights& w, kernels::GdpRow
   if (!io.key && m % 128 == 0) {
     auto* panel = reinterpret_cast<uint16_t*>(a_->gpu.prepared);
     if (compact) {
-      HIP_OK(kernels::native_scan::LaunchScanPanel<true>(nullptr, m, w.params, io, panel, state));
+      // The panel path does not use the heads buffer, so the units of a head share their keys there.
+      static_assert(sizeof(Workspace::heads) >= kernels::native_scan::ScanRing::kFloats * sizeof(float));
+      static_assert(offsetof(Workspace, heads) % 128 == 0);
+      HIP_OK(kernels::native_scan::LaunchScanRing<true>(nullptr, m, w.params, io, panel, state, a_->heads));
     } else {
       HIP_OK(kernels::native_scan::LaunchScanPanel<false>(nullptr, m, w.params, io, panel, state));
     }
