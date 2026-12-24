@@ -844,7 +844,7 @@ add_custom_command(
           -Wl,--start-group
           "$<TARGET_FILE:crucible_host>"
           -Wl,--end-group
-          ${CRUCIBLE_LINK_RPATH} -pthread
+          ${CRUCIBLE_LINK_RPATH} -ldl -pthread
           -o "${TEST_MUSE_GLIMMER_GPU_PARITY_BIN}"
   DEPENDS test_muse_glimmer_gpu_parity_obj crucible_host "${TEST_MUSE_GLIMMER_GPU_PARITY_OBJ}"
   COMMENT "LINK ${TEST_MUSE_GLIMMER_GPU_PARITY_BIN}"
