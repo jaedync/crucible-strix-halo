@@ -7,6 +7,7 @@ use crate::metrics;
 use crate::pyval::{ints, monotonic};
 use crate::request::Request;
 use crate::response::{CompletionResponse, KEPT_REASONING, KEPT_TOOL_CALL};
+use crate::sched::engine_wait::deadline;
 use crate::service::Service;
 use crate::traits::JobRef;
 use crate::wire::{Adapter, Wire};
@@ -208,14 +209,19 @@ pub fn adapter_for(route: &str) -> Option<Arc<dyn Adapter>> {
 }
 
 /// Service.next_event (a static method in Python): the job's next event. idle() runs between polls while none comes;
-/// it may fail to end the wait.
-pub fn next_event(job: &dyn crate::traits::Job, timeout: f64, idle: Option<&mut dyn FnMut() -> Res<()>>) -> Res<Dict> {
+/// it may fail to end the wait. `disk_progress_at` moves the deadline while a silent engine reads the disk.
+pub fn next_event(
+    job: &dyn crate::traits::Job,
+    timeout: f64,
+    idle: Option<&mut dyn FnMut() -> Res<()>>,
+    disk_progress_at: &dyn Fn() -> f64,
+) -> Res<Dict> {
     let event = match idle {
         None => job.next_event(timeout)?,
         Some(idle) => {
-            let deadline = monotonic() + timeout;
+            let start = monotonic();
             loop {
-                let remaining = deadline - monotonic();
+                let remaining = deadline(start, timeout, disk_progress_at()) - monotonic();
                 if remaining <= 0.0 {
                     break None;
                 }
@@ -650,8 +656,11 @@ impl<'s> Handler<'s> {
     fn wait_event(&mut self, job: &JobRef, first: bool) -> Res<Dict> {
         let t = crate::tunables::get();
         let timeout = if first { t.first_event_seconds } else { t.next_event_seconds };
+        // The first event already has an hour. A later one shares the engine with a prompt that waits for the disk.
+        let backend = &self.service.backend;
+        let disk_progress_at = || if first { 0.0 } else { backend.disk_progress_at() };
         let mut idle = || self.idle();
-        let event = next_event(job.as_ref(), timeout, Some(&mut idle))?;
+        let event = next_event(job.as_ref(), timeout, Some(&mut idle), &disk_progress_at)?;
         self.check_client()?;
         // A busy queue can still leave the wire silent while the tool parser buffers arguments.
         self.keepalive(t.keepalive_seconds)?;

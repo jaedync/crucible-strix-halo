@@ -962,6 +962,9 @@ impl Backend for BatchedEngineBackend {
     fn fatal(&self) -> Value {
         self.shared.fatal().map(Value::Str).unwrap_or(Value::Null)
     }
+    fn disk_progress_at(&self) -> f64 {
+        lock(&self.shared.watch).disk_progress_at
+    }
     fn trace_since(&self, since: f64) -> Res<Value> {
         Ok(Value::List(self.shared.trace.since(since).iter().map(|e| Value::Dict(e.to_dict())).collect()))
     }
