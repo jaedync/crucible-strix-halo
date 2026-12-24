@@ -1,6 +1,6 @@
 # Run NemoChonk Nano (Mistral 5 Nano)
 
-Run `mistralai/NemoChonk-Nano-95B-A7B-Preview` (`4.41 bpw`, `64 GB` disk, `96` to `128 GB` unified memory, `1M` context, vision, MTP-5/3, and built-in `-prime`).
+Run `mistralai/NemoChonk-Nano-95B-A7B-Preview` (`4.41 bpw`, `64 GB` disk, `96` to `128 GB` unified memory, `1M` context, vision, built-in MTP-5/3, built-in `-prime`, and optional `--dflash` / `--dflash-tree`).
 
 ## 1. Install Crucible
 
@@ -82,6 +82,47 @@ hf download jaedynch/NemoChonk-Nano-95B-A7B-EXL3-full-k54 \
 
 ./crucible serve nemochonk --trunk ~/models/exl3/NemoChonk-Nano-95B-A7B-EXL3-full-k54
 ```
+
+### Optional DFlash2 drafters (`--dflash` and `--dflash-tree`, opt in)
+
+**Built-in MTP-3 (omit `--dflash`) is the recommended default.**
+On Radeon 8060S (`gfx1151`, ROCm 10.2, `full-k54`, `--profile performance`, paired A/B/B/A as of 2026-12-23), built-in MTP-3 is faster than DFlash2 on general workloads and multi-stream serving:
+
+- **Prose (`C=1`, greedy):** `83.5 tok/s` with MTP-3 vs `77.4 tok/s` with `tlwu` tree DFlash2.
+- **Coding (`C=1`, greedy):** `92.5 tok/s` with MTP-3 vs `81.7 tok/s` with `tlwu` tree DFlash2.
+- **Code edits (`C=1`, greedy):** `97.6` (`spec=3`) to `99.5` (`spec=5`) `tok/s` with MTP-3 vs `88.0 tok/s` with `tlwu` tree DFlash2.
+- **Tool calls (`C=1`, greedy):** `101.9` (`spec=3`) to `103.1` (`spec=5`) `tok/s` with MTP-3 vs `89.5 tok/s` with `tlwu` tree DFlash2.
+- **Multi-stream (`C=4`, greedy):** `159.1 tok/s` aggregate with MTP-3 vs `122.1 tok/s` aggregate with `tlwu` DFlash2.
+
+Use opt-in `--dflash` with `tlwu/NemoChonk-Nano-95B-A7B-DFlash2` for single-stream math and reasoning workloads (`+1.12 GiB` GPU memory).
+Linear `--dflash` with `tlwu` reaches `124.0 tok/s` (`+20.8%` over MTP-3 `spec=3` at `102.6 tok/s`) on stock `k=10` greedy reasoning and `105.7 tok/s` (`+15.6%` over MTP-3) on `-prime` `k=14` greedy reasoning.
+Add `--dflash-tree` with `tlwu` when you run DFlash2 on mixed coding, editing, prose, or tool-calling traffic (`--streams 1` through `8`).
+
+Crucible supports four Hugging Face DFlash2 checkpoints through one loader:
+
+| Checkpoint | Size and format | Tap mode and block attention | KV ring / slot | Guidance on Radeon 8060S |
+| --- | --- | --- | ---: | --- |
+| `tlwu/NemoChonk-Nano-95B-A7B-DFlash2` | `560M` BF16 (packed `Q4_G64`) | `readout`, causal, `conv=2` | `10.0 MiB` | Recommended opt-in `--dflash` for single-stream math and reasoning (`124.0 tok/s`); add `--dflash-tree` for mixed traffic |
+| `sh0wie/NemoChonk-Nano-95B-A7B-DFlash2-Code` | `921.7M` BF16 (packed `Q4_G64`) | `block_readout`, bidirectional, `conv=4` | `80.0 MiB` | Heavier drafter; trails built-in MTP-3 on prose, coding, tool calls, and general serving |
+| `TensorFold/NemoChonk-Nano-95B-A7B-DFlash2` | `921.7M` BF16 (packed `Q4_G64`) | `block_readout`, bidirectional, `conv=4` | `80.0 MiB` | Same `921.7M` `block_readout` architecture as `sh0wie`; trails built-in MTP-3 on prose and general serving |
+| `abliter8-ai/NemoChonk-Nano-95B-A7B-DFlash2-EXL3-8bpw` | `921.7M` EXL3 8bpw (`1.01 GiB`) | `block_readout`, bidirectional, `conv=4` | `80.0 MiB` | Heaviest drafter (`11.33 ms/round`); trails built-in MTP-3 by `18.5%` to `45.4%` |
+
+The three `921.7M` `block_readout` drafters (`sh0wie`, `TensorFold`, and `abliter8-ai`) spend more time per draft round than the `560M` `tlwu` drafter.
+On Radeon 8060S, they trail built-in MTP-3 on prose and general serving (`sh0wie` peaks at `96.5 tok/s` on greedy reasoning and `83.4 tok/s` on tool calls).
+
+Download and serve the recommended opt-in `tlwu` drafter:
+
+```sh
+hf download tlwu/NemoChonk-Nano-95B-A7B-DFlash2 --local-dir ~/models/dflash2/tlwu
+
+# Single-stream math and reasoning (linear DFlash2):
+./crucible serve nemochonk --dflash ~/models/dflash2/tlwu --streams 1
+
+# Mixed traffic with tree verification:
+./crucible serve nemochonk --dflash ~/models/dflash2/tlwu --dflash-tree --streams 1
+```
+
+DFlash2 verification is lossless against target decoding (`24/24` `CRUCIBLE_EXACT=1` parity checks pass across `tlwu`, `sh0wie`, and `abliter8-ai` in linear and tree modes).
 
 ## Technical details
 
