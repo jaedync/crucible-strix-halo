@@ -269,7 +269,13 @@ pub struct Handler<'s> {
     choice_tokens: usize,
     /// The request of this choice (n > 1).
     group: Option<Arc<choices::Group>>,
+    /// The thoughts that the server closed.
+    closed_thoughts: usize,
 }
+
+/// NemoChonk can open a thought again after a close, and each close starts a job. After this many closes, the next
+/// thought that reaches a limit ends the reply.
+const MAX_CLOSED_THOUGHTS: usize = 4;
 
 enum Outcome {
     Ended,
@@ -291,6 +297,7 @@ impl<'s> Handler<'s> {
             client_checked: monotonic(),
             choice_tokens: 0,
             group: None,
+            closed_thoughts: 0,
         }
     }
 
@@ -1017,11 +1024,9 @@ impl<'s> Handler<'s> {
         let mut prompt_count = prompt_ids.len();
         let mut first_id = 0usize;
         let mut event = first;
-        let mut closed_cap = cap;
         let loop_guard_armed =
             self.service.thinking_loop_guard_active(request) && self.service.tokenizer.has("think_close_ids");
         let mut loop_guard = loop_guard_armed.then(crate::thinking_loop::ThinkingLoopGuard::new);
-        let mut seen_thinking = self.out().thinking();
         loop {
             let token = self.service.validate_event(&event, self.out().ids.len(), prompt_count, request, first_id)?;
             let Some(token) = token else {
@@ -1047,13 +1052,13 @@ impl<'s> Handler<'s> {
                     token,
                     first_id,
                     options,
-                    closed_cap.as_ref(),
+                    cap.as_ref(),
                 )?
             } else {
                 None
             };
             match outcome {
-                Some(Outcome::Ended) => return self.end_stopped(closed_cap.as_ref(), loop_guard_armed, prompt_ids),
+                Some(Outcome::Ended) => return self.end_stopped(cap.as_ref(), loop_guard_armed, prompt_ids),
                 Some(Outcome::Continued) => {
                     job = self.wire.jobs.last().unwrap().clone();
                     prompt_count = prompt_ids.len() + self.out().ids.len();
@@ -1072,27 +1077,28 @@ impl<'s> Handler<'s> {
                 }
             }
             let now_thinking = self.out().thinking();
-            seen_thinking |= now_thinking;
-            if (seen_thinking && !now_thinking) || self.out().closed.is_some() {
-                if let Some(guard) = loop_guard.as_mut() {
-                    guard.disable();
-                }
+            if now_thinking && !was_thinking {
+                // A thought opens, and NemoChonk can open more than one. Each has its own guard.
+                loop_guard = loop_guard_armed.then(crate::thinking_loop::ThinkingLoopGuard::new);
             }
-            if closed_cap.is_some() && !now_thinking && !job.think_cap().is_null() {
+            if cap.is_some() && !now_thinking && !job.think_cap().is_null() {
                 job.clear_think_cap();
             }
             if self.out().stopped() {
-                return self.end_stopped(closed_cap.as_ref(), loop_guard_armed, prompt_ids);
+                return self.end_stopped(cap.as_ref(), loop_guard_armed, prompt_ids);
             }
             // The model ended its turn. A close after its stop token would start a second answer.
             let mut closed_now = false;
-            if let Some(c) = closed_cap.clone().filter(|_| !is_stop) {
-                if now_thinking && self.out().ids.len() as i64 == c.tokens {
+            if let Some(c) = cap.as_ref().filter(|_| !is_stop) {
+                let n = self.out().ids.len() as i64;
+                // A thought that opens after the cap is above it at once.
+                if now_thinking && n >= c.tokens {
                     closed_now = true;
+                    let c = ThinkCap { tokens: n, by: c.by };
                     match self.close_thinking(request, prompt_ids, &c, options)? {
                         None => {
                             self.log_turn(
-                                closed_cap.as_ref(),
+                                cap.as_ref(),
                                 loop_guard_armed,
                                 prompt_ids,
                                 &dict! {"finish_reason" => "length"},
@@ -1101,9 +1107,6 @@ impl<'s> Handler<'s> {
                             return self.with_output(|o, w, s| o.finish(w, s, &ev));
                         }
                         Some(prompt) => {
-                            if let Some(guard) = loop_guard.as_mut() {
-                                guard.disable();
-                            }
                             prompt_count = prompt.len();
                             job = self.wire.jobs.last().unwrap().clone();
                             first_id = self.out().ids.len();
@@ -1112,7 +1115,7 @@ impl<'s> Handler<'s> {
                 }
             }
             // Stage 2 safety net: active only while thinking is open; never intervenes outside thinking.
-            if !closed_now && !is_stop && was_thinking && now_thinking && self.out().closed.is_none() {
+            if !closed_now && !is_stop && was_thinking && now_thinking {
                 if let Some(trigger) = loop_guard.as_mut().and_then(|g| g.observe(token)) {
                     let n = self.out().ids.len() as i64;
                     let request_id = self.wire.request_id();
@@ -1127,13 +1130,12 @@ impl<'s> Handler<'s> {
                         job.clear_think_cap();
                     }
                     let loop_cap = ThinkCap { tokens: n, by: "loop_guard" };
-                    closed_cap = Some(loop_cap.clone());
                     let mut close_opts = options.clone();
                     close_opts.insert("log_turn".into(), Value::Bool(false));
                     match self.close_thinking(request, prompt_ids, &loop_cap, &close_opts)? {
                         None => {
                             self.log_turn(
-                                closed_cap.as_ref(),
+                                cap.as_ref(),
                                 loop_guard_armed,
                                 prompt_ids,
                                 &dict! {"finish_reason" => "length"},
@@ -1159,7 +1161,7 @@ impl<'s> Handler<'s> {
                 first_id = self.out().ids.len();
             }
         }
-        self.log_turn(closed_cap.as_ref(), loop_guard_armed, prompt_ids, &event);
+        self.log_turn(cap.as_ref(), loop_guard_armed, prompt_ids, &event);
         let end = end?;
         if first_id != 0 {
             event = self.opened_count(event, prompt_ids);
@@ -1352,6 +1354,12 @@ impl<'s> Handler<'s> {
     ) -> Res<Option<Vec<i64>>> {
         let service = self.service;
         let first = self.wire.jobs.last().unwrap().clone();
+        if self.closed_thoughts == MAX_CLOSED_THOUGHTS {
+            // Another close would start another job for a model that only thinks. End as at max_tokens.
+            first.cancel();
+            return Ok(None);
+        }
+        self.closed_thoughts += 1;
         let close = service.tokenizer.think_close_ids()?;
         let n = self.out().ids.len() as i64;
         let keep = (request.max_tokens - n).max(0) as usize;
