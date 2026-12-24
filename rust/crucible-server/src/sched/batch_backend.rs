@@ -211,7 +211,7 @@ pub fn plan(o: &BatchOptions) -> SchedResult<Plan> {
     if let Some(p) = o.prefill {
         add(&["--prefill", &p.to_string()]);
     }
-    let family = crate::cli::family::detect_family(Path::new(&o.checkpoint));
+    let policy = super::family_policy::SchedFamilyPolicy::from_checkpoint(Path::new(&o.checkpoint));
     let has_loop_adapter = match &o.environ {
         Some(env) => env.contains_key("CRUCIBLE_LOOP_ADAPTER"),
         None => std::env::var_os("CRUCIBLE_LOOP_ADAPTER").is_some(),
@@ -221,7 +221,7 @@ pub fn plan(o: &BatchOptions) -> SchedResult<Plan> {
     if o.conversation_cache_mib != 0
         || o.short_streams != 0
         || has_loop_adapter
-        || family == crate::cli::family::FamilyId::MuseGlimmer
+        || policy.forwards_zero_conversation_cache
     {
         add(&["--conversation-cache-mib", &o.conversation_cache_mib.to_string()]);
     }
@@ -232,7 +232,7 @@ pub fn plan(o: &BatchOptions) -> SchedResult<Plan> {
         add(&["--session-replay", "1"]);
     }
     if let Some(v) = o.slot_resume {
-        if !binary(Some(v)) || (!o.session_replay && !crate::cli::nemochonk::is_nano(Path::new(&o.checkpoint))) {
+        if !binary(Some(v)) || (!o.session_replay && !policy.allows_slot_resume_without_replay) {
             return bad("Slot resume is 0 or 1 and needs session replay.");
         }
         add(&["--slot-resume", &v.to_string()]);
@@ -261,7 +261,7 @@ pub fn plan(o: &BatchOptions) -> SchedResult<Plan> {
         return Err(SchedError::value(format!("The MTP window is 0..{}.", crate::api::MAX_MTP_WINDOW)));
     }
     // An explicit 4096 is a bounded override on Qwen4, not the engine default.
-    if family != crate::cli::family::FamilyId::Hy4 {
+    if policy.forwards_mtp_window_flag {
         add(&["--mtp-window", &o.mtp_window.to_string()]);
     }
     if let Some(dir) = &o.state_dir {
@@ -347,7 +347,8 @@ impl ReadyCheck {
         {
             return Err(SchedError::protocol("The engine did not return the selected batch protocol."));
         }
-        let nano = config.model.arch == "nemochonk";
+        let policy = config.policy();
+        let nano = policy.validates_nano_ready_layout;
         let rows = int_of(ready.get("prefill_rows"));
         if nano || config.markers == [35, 9, 2] {
             use crate::cli::nemochonk::{MAX_STREAMS, PREFILL};
@@ -368,17 +369,7 @@ impl ReadyCheck {
             }
         }
         // These plugins resolve --prefill 0 to their default grids before reporting ready.
-        let requested = match self.requested_prefill {
-            Some(0 | crate::cli::nemochonk::PREFILL) if nano => rows,
-            Some(0) if config.model.arch == "glm5_next" => Some(config.context.min(2048)),
-            Some(0) if config.model.arch == "deepseek_v41" => Some(config.context.min(4096)),
-            Some(0) if config.model.arch == "muse_glimmer" => {
-                let fast_def = config.context.min(2048);
-                let exact_def = config.context.min(256);
-                Some(rows.filter(|&r| r == fast_def || r == exact_def || r == 256 || r == 512).unwrap_or(-1))
-            }
-            other => other,
-        };
+        let requested = policy.resolve_requested_prefill(self.requested_prefill, rows, config.context);
         match rows {
             Some(rows) if (0..=4096).contains(&rows) && requested.is_none_or(|p| p == rows) => {
                 self.prefill_rows = Some(rows)
@@ -418,10 +409,7 @@ impl ReadyCheck {
 const KV_POOL_RELEASE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Select the shared-prefix admission grid and minimum shared prefix cut for a batched engine.
-/// Paged-KV Qwen4/Flash-Next and GLM-5.3 keep recurrent checkpoints in host RAM even when auto-fit
-/// sets `--conversation-cache-mib 0`, so `kv_pool_op` enables shared-prefix admission independently.
-/// NemoChonk requires `conversation_cache_mib > 0` because its host checkpoint path disables when 0.
-/// Under `CRUCIBLE_EXACT=1` (`exact_mode`), Qwen4/Flash-Next skip off-grid cuts so GDN stays exact.
+#[cfg(test)]
 pub(super) fn prefix_admission_plan(
     arch: &str,
     conversation_cache_mib: i64,
@@ -430,17 +418,13 @@ pub(super) fn prefix_admission_plan(
     prefill_rows: Option<i64>,
     exact_mode: bool,
 ) -> (Option<usize>, usize) {
-    if streams <= 1 || (conversation_cache_mib <= 0 && !kv_pool_op) {
-        return (None, 0);
-    }
-    match arch {
-        "glm5_next" => (prefill_rows.filter(|&grid| grid > 0).map(|grid| grid as usize), 0),
-        "nemochonk" if conversation_cache_mib > 0 => (Some(1), 256), // Requires host cache budget > 0.
-        // Paged Qwen4 / Flash-Next save 64-token recurrent checkpoints; keep a 256-token floor so
-        // short prompts sharing a small chat header still batch in PrefillBatch.
-        "qwen4_moe" | "qwen4_exp" | "qwen4_dense" if kv_pool_op && !exact_mode => (Some(64), 256),
-        _ => (None, 0),
-    }
+    super::family_policy::SchedFamilyPolicy::from_arch(arch).prefix_admission_plan(
+        conversation_cache_mib,
+        kv_pool_op,
+        streams,
+        prefill_rows,
+        exact_mode,
+    )
 }
 
 /// The close() of the backend, shared with the worker thread (also the serial backend's).
@@ -602,7 +586,7 @@ impl BatchedEngineBackend {
             let _ = closer.close();
             return Err(error);
         }
-        if dsv41_wants_engram_map && shared.config().model.arch == "deepseek_v41" {
+        if dsv41_wants_engram_map && shared.config().policy().requires_engram_map {
             if let Err(error) = Self::install_dsv41_engram_token_map(checkpoint, link.as_ref(), &shared) {
                 let _ = closer.close();
                 return Err(error);
@@ -617,8 +601,7 @@ impl BatchedEngineBackend {
         batch.kv_pool_op = shared.config().kv_pool_op;
         batch.kv_pool_release_op = shared.config().kv_pool_release_op;
         let exact_mode = environ.get("CRUCIBLE_EXACT").is_some_and(|v| v == "1");
-        let (prefix_grid, prefix_min_cut) = prefix_admission_plan(
-            shared.config().model.arch.as_str(),
+        let (prefix_grid, prefix_min_cut) = shared.config().policy().prefix_admission_plan(
             options.conversation_cache_mib,
             batch.kv_pool_op,
             check.streams,

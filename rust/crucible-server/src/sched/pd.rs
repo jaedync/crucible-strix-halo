@@ -54,11 +54,11 @@ fn invalid() -> io::Error {
     io::Error::other("PD control protocol failure")
 }
 fn supports_model(arch: &str, vocab: i64, layers: i64, hidden: i64) -> bool {
-    vocab == 248320 && matches!((arch, layers, hidden), ("qwen4_moe", 40, 2048) | ("qwen4_exp", 48, 2560))
+    super::family_policy::SchedFamilyPolicy::from_arch(arch).supports_pd_geometry(vocab, layers, hidden)
 }
 pub(super) fn validate_model(config: &super::backend::EngineConfig) -> SchedResult<()> {
     let m = &config.model;
-    if !config.model_reported || !supports_model(&m.arch, m.vocab, m.layers, m.hidden) {
+    if !config.model_reported || !config.policy().supports_pd_geometry(m.vocab, m.layers, m.hidden) {
         return Err(super::error::SchedError::protocol("PD requires a supported Qwen batch engine."));
     }
     Ok(())

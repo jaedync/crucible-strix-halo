@@ -420,6 +420,11 @@ impl Default for EngineConfig {
 }
 
 impl EngineConfig {
+    /// Return the typed scheduler capability policy for `self.model.arch`.
+    pub fn policy(&self) -> super::family_policy::SchedFamilyPolicy {
+        super::family_policy::SchedFamilyPolicy::from_arch(&self.model.arch)
+    }
+
     pub fn sampling_limits(&self) -> crate::traits::SamplingLimits {
         crate::traits::SamplingLimits {
             // A fallback vocabulary is not proof of a loaded family.
@@ -427,13 +432,10 @@ impl EngineConfig {
             tool_sampling: self.tool_sampling_ready,
             tool_sampling_multi: self.tool_sampling_ready && self.tool_sampling_multi_ready,
             // A positive protocol limit alone cannot give a dense or fixed-route model an MoE override.
-            think_moe_top_k_max: match self.model.arch.as_str() {
-                "qwen4_moe" | "qwen4_exp" | "glm5_next" | "inkling2_loop" | "deepseek_v41" | "nemochonk"
-                    if self.model_reported =>
-                {
-                    self.think_moe_top_k_max
-                }
-                _ => 0,
+            think_moe_top_k_max: if self.model_reported && self.policy().supports_think_moe_override {
+                self.think_moe_top_k_max
+            } else {
+                0
             },
         }
     }
@@ -508,15 +510,16 @@ pub fn validate_ready_base(config: &mut EngineConfig, ready: &Value) -> SchedRes
     if let Some(model) = ready.get("model") {
         config.model = ready_model(model, &config.stop_ids)?;
     }
+    let policy = config.policy();
     config.think_moe_start_ready = config.model_reported
-        && config.model.arch == "nemochonk"
+        && policy.supports_think_moe_start
         && matches!(ready.get("think_moe_start"), Some(Value::Int(1)));
     config.pause_id_ready = config.think_moe_start_ready && matches!(ready.get("pause_id"), Some(Value::Int(1)));
     config.router_bias_ready = config.model_reported
-        && config.model.arch == "nemochonk"
+        && policy.supports_router_bias
         && matches!(ready.get("router_bias"), Some(Value::Int(1)));
     config.route_dump_ready = config.model_reported
-        && config.model.arch == "nemochonk"
+        && policy.supports_route_dump
         && matches!(ready.get("route_dump"), Some(Value::Int(1)));
     config.has_dflash = matches!(ready.get("has_dflash"), Some(Value::Bool(true)));
     config.max_spec = match ready.get("max_spec") {
@@ -1165,8 +1168,7 @@ const MAX_TOOL_DELIMITER_TOKENS: usize = 16;
 
 /// Tekken v15 can emit an answer or a tool call directly after [/INST] or [/TOOL_RESULTS].
 fn optional_think_start(config: &EngineConfig, prompt: &[i64]) -> Option<i64> {
-    (config.model.arch == "nemochonk" && matches!(prompt.last(), Some(4 | 8)))
-        .then_some(i64::from(crucible_chat::nemochonk::THINK))
+    config.policy().optional_think_start(prompt.last().copied())
 }
 
 /// Replay only committed output in the actual continuation prompt, after any canonicalization.
@@ -1371,7 +1373,7 @@ fn phase_fields(
                 policy.insert("think_moe_start".into(), Value::Int(prompt));
             }
         }
-        if config.model.arch == "nemochonk" {
+        if config.policy().penalty_prompt_when_thinking {
             // Nano also needs the original boundary for phase routing when penalties are neutral.
             if let Some(prompt) = effective_phase_prompt {
                 policy.insert("penalty_prompt".into(), Value::Int(prompt));
@@ -1483,7 +1485,7 @@ pub fn build_job(
         options.after.is_none()
             && crate::response::opens_thinking(
                 request,
-                config.markers == GLM5NEXT_MARKER_IDS || config.model.arch == "nemochonk",
+                config.markers == GLM5NEXT_MARKER_IDS || config.policy().think_open_from_model,
             )
     });
     let (markers, tool_seqs) = phase_fields(&config, request, options, ids, think_open, &mut policy)?;
