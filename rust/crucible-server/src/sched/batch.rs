@@ -26,7 +26,7 @@ pub const SMALL_ROW_CHUNK: i64 = 8;
 
 // A short Nano tail can release the full prefill grid. Bound its extra turns by both work and elapsed time.
 const NANO_FULL_ROWS: i64 = 4096;
-pub(super) const NANO_CONTENDED_ROWS: i64 = 512;
+pub(crate) const NANO_CONTENDED_ROWS: i64 = 512;
 const NANO_TAIL_TOKENS: i64 = 512;
 const NANO_BURST_STEPS: u8 = 32;
 const NANO_BURST_SECONDS: f64 = 0.75;

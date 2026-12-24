@@ -7,6 +7,8 @@ use crate::cli::memory_fit;
 use crate::cli::startup::{Call, R};
 use crate::rope::ROPE_NATIVE_POSITIONS;
 
+mod family_golden;
+
 #[test]
 fn replay_off_and_glm_prefix_reuse_skip_tool_tail_jobs_by_default() {
     assert_eq!(extend_tool_tails(None, 0, true), Ok(false));
