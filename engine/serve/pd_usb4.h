@@ -17,6 +17,12 @@
 #include <unistd.h>
 
 namespace crucible::pd::wire {
+// What one side knows about its lanes while it holds them. Only Partial fences.
+enum class LaneLease {
+  Partial,    // bytes of this transfer can still be in a lane
+  Drained,    // the lanes are empty, but the transfer has no good result yet
+  Committed,  // the lanes are empty and both sides have the result
+};
 struct HostStreams {
   using Lanes = std::array<int, 4>;
   Lanes fd;
@@ -71,10 +77,10 @@ struct HostStreams {
   }
 
   // The same group spans transfers. No safe way exists to resynchronize
-  // partial byte streams. Any failure after acquisition fences all lanes.
+  // partial byte streams. A lease that ends as Partial fences all lanes.
   struct Lease {
     HostStreams* group;
-    bool committed = false;
+    LaneLease state = LaneLease::Partial;
     explicit Lease(HostStreams* streams) : group(streams) {
       if (group && group->busy.exchange(true)) throw std::runtime_error("USB4 streams busy");
     }
@@ -82,7 +88,7 @@ struct HostStreams {
     Lease& operator=(const Lease&) = delete;
     ~Lease() {
       if (!group) return;
-      if (!committed) group->poisoned = true;
+      if (state == LaneLease::Partial) group->poisoned = true;
       group->busy = false;
     }
   };

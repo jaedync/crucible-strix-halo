@@ -187,7 +187,7 @@ void TestDescriptorChecks() {
   for (int fd : lanes.tx) assert(fcntl(fd, F_GETFD) & FD_CLOEXEC);
   Group::Lease held(group.get());
   MustFail([&] { Group::Lease busy(group.get()); }, "busy");
-  held.committed = true;
+  held.state = w::LaneLease::Committed;
 }
 
 void TestLaneProofAndControlLoss() {
