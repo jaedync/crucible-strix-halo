@@ -2215,6 +2215,119 @@ fn prefill_checkpoint_interval_cli_validation_and_forwarding() {
 }
 
 #[test]
+fn plugin_families_skip_extend_tool_tails_by_default_and_inkling_defaults_cache_and_replay_off() {
+    use super::super::uma_fit::{HostMemory, MemoryClass};
+
+    let host_128 = HostMemory {
+        mem_total_kb: Some(125 << 20),
+        mem_available_kb: Some(120 << 20),
+        hard_cap_kb: None,
+        kfd_gfx: vec!["gfx1151".into()],
+        class: MemoryClass::Full128G,
+    };
+
+    // All plugin families with cache_tail=false keep extend_tool_tails off by default
+    // and still allow explicit --extend-tool-tails 1 when session replay is active.
+    assert_eq!(extend_tool_tails(None, 1, FamilyId::NemoChonk.caps().default_extend_tool_tails), Ok(false));
+    assert_eq!(extend_tool_tails(Some(1), 1, FamilyId::NemoChonk.caps().default_extend_tool_tails), Ok(true));
+
+    for (tag, cfg, explicit_cache) in [
+        ("dsv41", r#"{"model_type":"deepseek_v41","text_config":{"model_type":"deepseek_v41_text"}}"#, false),
+        ("glm", r#"{"model_type":"glm5_next"}"#, false),
+        ("muse", r#"{"model_type":"muse_glimmer","text_config":{"model_type":"muse_glimmer_text"}}"#, false),
+        ("inkling", r#"{"model_type":"inkling2_loop","eos_token_id":200006}"#, true),
+    ] {
+        let dir = Scratch::new(&format!("plugin-tail-{tag}"));
+        std::fs::write(dir.0.join("config.json"), cfg).unwrap();
+        let ckpt = dir.0.to_string_lossy().into_owned();
+
+        let argv = ["crucible", "--offline", "--no-state-dir", "--no-vision", &ckpt].map(String::from);
+        let prepared = super::super::zero_config::prepare_serve_with(
+            &argv,
+            None,
+            &host_128,
+            &Default::default(),
+            &Default::default(),
+        )
+        .unwrap();
+        let mut spy = SpyStartup::new(prepared.argv).with_host_memory(host_128.clone());
+        assert_eq!(main(&mut spy), Flow::Return(0), "{tag} default failed: {}", spy.stderr);
+        assert_eq!(spy.service_extend_tool_tails, Some(false), "{tag} must disable extend_tool_tails by default");
+        if tag == "inkling" {
+            assert_eq!(spy.cache_mib, Some(0), "Inkling must default conversation_cache_mib to 0");
+            assert_eq!(spy.backend_session_replay, Some(false), "Inkling must default session_replay to false");
+            assert!(
+                !spy.stderr.contains("NOTICE: the conversation cache is off"),
+                "Inkling must not emit misleading conversation_cache_notice: {}",
+                spy.stderr
+            );
+        }
+
+        // Explicit --extend-tool-tails 1 remains supported whenever a conversation cache / replay is active.
+        let mut explicit_argv =
+            vec!["crucible".into(), "--offline".into(), "--no-state-dir".into(), "--no-vision".into(), ckpt.clone()];
+        if explicit_cache {
+            explicit_argv.extend(["--conversation-cache-mib".into(), "2048".into()]);
+        }
+        explicit_argv.extend(["--extend-tool-tails".into(), "1".into()]);
+        let prepared_on = super::super::zero_config::prepare_serve_with(
+            &explicit_argv,
+            None,
+            &host_128,
+            &Default::default(),
+            &Default::default(),
+        )
+        .unwrap();
+        let mut spy_on = SpyStartup::new(prepared_on.argv).with_host_memory(host_128.clone());
+        assert_eq!(main(&mut spy_on), Flow::Return(0), "{tag} explicit --extend-tool-tails 1 failed: {}", spy_on.stderr);
+        assert_eq!(spy_on.service_extend_tool_tails, Some(true), "{tag} must honor explicit --extend-tool-tails 1");
+    }
+
+    // Inkling with --no-auto-fit also defaults conversation_cache_mib to 0 and session_replay to false.
+    let ink = Scratch::new("inkling-no-auto-fit-cache-zero");
+    std::fs::write(ink.0.join("config.json"), r#"{"model_type":"inkling2_loop","eos_token_id":200006}"#).unwrap();
+    let ink_s = ink.0.to_string_lossy().into_owned();
+    let argv = ["crucible", "--offline", "--no-state-dir", "--no-auto-fit", &ink_s].map(String::from);
+    let prepared = super::super::zero_config::prepare_serve_with(
+        &argv,
+        None,
+        &host_128,
+        &Default::default(),
+        &Default::default(),
+    )
+    .unwrap();
+    let mut spy = SpyStartup::new(prepared.argv).with_host_memory(host_128);
+    assert_eq!(main(&mut spy), Flow::Return(0), "inkling --no-auto-fit failed: {}", spy.stderr);
+    assert_eq!(spy.cache_mib, Some(0));
+    assert_eq!(spy.backend_session_replay, Some(false));
+    assert_eq!(spy.service_extend_tool_tails, Some(false));
+}
+
+#[test]
+fn direct_crucible_server_inkling_start_defaults_cache_and_replay_off() {
+    // Direct `crucible-server serve <inkling>` bypasses zero_config::prepare_serve_with
+    // and must still keep conversation_cache_mib = 0 and session_replay = false.
+    let ink = Scratch::new("direct-inkling-cache-zero");
+    std::fs::write(ink.0.join("config.json"), r#"{"model_type":"inkling2_loop","eos_token_id":200006}"#).unwrap();
+    let ink_s = ink.0.to_string_lossy().into_owned();
+    let mut spy = SpyStartup::new(vec!["crucible".into(), ink_s, "--no-update-check".into()]);
+    assert_eq!(main(&mut spy), Flow::Return(0), "direct inkling start failed: {}", spy.stderr);
+    assert_eq!(spy.cache_mib, Some(0), "direct Inkling start must not allocate phantom host cache");
+    assert_eq!(spy.backend_session_replay, Some(false), "direct Inkling start must keep session_replay off");
+    assert_eq!(spy.service_extend_tool_tails, Some(false), "direct Inkling start must keep extend_tool_tails off");
+    assert!(
+        !spy.engine_options.iter().any(|o| o == "--host-reserve-mib"),
+        "direct Inkling start must not inject --host-reserve-mib without cache: {:?}",
+        spy.engine_options
+    );
+    assert!(
+        !spy.stderr.contains("NOTICE: the conversation cache is off"),
+        "direct Inkling start must suppress conversation_cache_notice: {}",
+        spy.stderr
+    );
+}
+
+#[test]
 fn extend_tool_tails_defaults_off_on_unified_paged_kv_and_respects_overrides() {
     let qsa_cases: &[(&str, &str)] = &[
         ("qwen4_moe", r#"{"model_type":"qwen4_moe","hidden_size":2048}"#),

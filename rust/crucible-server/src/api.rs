@@ -137,9 +137,13 @@ impl Default for ServerDefaults {
     }
 }
 
+/// Near-greedy temperatures at or below this ceiling clear implicit vendor penalties (such as
+/// Qwen4 non-thinking / Flash-Next `presence_penalty = 1.5`) unless the client supplied an explicit penalty.
+pub const NEAR_GREEDY_TEMP_CEILING: f64 = 0.05;
+
 impl ServerDefaults {
     pub(crate) fn penalties(&self, temperature: f64) -> [f64; 3] {
-        if temperature == 0.0 {
+        if temperature <= NEAR_GREEDY_TEMP_CEILING {
             if let Some(explicit) = self.greedy_penalties {
                 return explicit;
             }
@@ -1219,5 +1223,55 @@ mod tests {
         };
         let req_unstructured = validate_request(&Value::Dict(body_unstructured), "chat", &unstructured).unwrap();
         assert!(req_unstructured.constraint.is_none());
+    }
+
+    #[test]
+    fn near_greedy_temperature_clears_implicit_vendor_penalties_without_affecting_explicit_or_sampled() {
+        let mut options = ValidateOptions::new("qwen4-35b-a3b");
+        options.default_thinking = false;
+        options.defaults = ServerDefaults {
+            temperature: 0.7,
+            top_k: 20,
+            top_p: 0.8,
+            min_p: 0.0,
+            presence_penalty: 1.5,
+            frequency_penalty: 0.0,
+            repetition_penalty: 1.0,
+            greedy_penalties: Some([0.0, 0.0, 1.0]),
+            ..Default::default()
+        };
+
+        let check = |body| validate_request(&Value::Dict(body), "completion", &options).unwrap();
+
+        // Exact greedy and near-greedy coding-agent temperatures clear implicit vendor presence_penalty = 1.5.
+        for temp in [0.0, 0.001, 0.01, 0.05] {
+            let req = check(crate::dict! {"prompt" => "a", "temperature" => temp});
+            assert_eq!(req.presence_penalty, 0.0, "temp={temp}");
+            assert_eq!(req.frequency_penalty, 0.0, "temp={temp}");
+            assert_eq!(req.repetition_penalty, 1.0, "temp={temp}");
+        }
+
+        // Explicit client presence_penalty at near-greedy temperature is preserved verbatim.
+        let explicit = check(crate::dict! {"prompt" => "a", "temperature" => 0.01, "presence_penalty" => 0.5});
+        assert_eq!(explicit.presence_penalty, 0.5);
+
+        // Above the near-greedy ceiling and at normal vendor temperatures, vendor presence_penalty = 1.5 applies.
+        for temp in [0.051, 0.7] {
+            let req = check(crate::dict! {"prompt" => "a", "temperature" => temp});
+            assert_eq!(req.presence_penalty, 1.5, "temp={temp}");
+        }
+        assert_eq!(check(crate::dict! {"prompt" => "a"}).presence_penalty, 1.5);
+
+        // Explicit CLI greedy penalty is still respected at near-greedy temperatures.
+        let mut cli_opts = options.clone();
+        cli_opts.defaults.temperature = 0.01;
+        cli_opts.defaults.greedy_penalties = Some([0.25, 0.0, 1.0]);
+        let cli_req =
+            validate_request(&Value::Dict(crate::dict! {"prompt" => "a"}), "completion", &cli_opts).unwrap();
+        assert_eq!(cli_req.presence_penalty, 0.25);
+        assert!(matches!(
+            cli_opts.defaults.sampling_info(false, VOCAB).get("presence_penalty"),
+            Some(Value::Float(v)) if *v == 0.25
+        ));
     }
 }

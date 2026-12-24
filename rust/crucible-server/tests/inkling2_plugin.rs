@@ -248,16 +248,18 @@ fn uma_fit_and_zero_config_enforce_96g_and_128g_inkling2_budgets() {
         slot_256k_bytes: 0,
     };
 
+    // inkling2_ffi.hip always emits cached_tokens = 0 and inkling2_backend.h ignores
+    // --conversation-cache-mib and --session-replay, so default conversation_cache_mib stays 0.
     let d128 = uma_fit::recommend_defaults(&host_128, &fp, false).unwrap();
     assert_eq!(d128.streams, 4);
     assert_eq!(d128.ctx, 262_144);
-    assert_eq!(d128.conversation_cache_mib, 9700);
+    assert_eq!(d128.conversation_cache_mib, 0);
 
     // With BF16 target KV (~10.17 GiB/stream at 256K + MTP), 96 GiB UMA selects 4 x 256K.
     let d96 = uma_fit::recommend_defaults(&host_96, &fp, false).unwrap();
     assert_eq!(d96.streams, 4);
     assert_eq!(d96.ctx, 262_144);
-    assert_eq!(d96.conversation_cache_mib, 4096);
+    assert_eq!(d96.conversation_cache_mib, 0);
 
     // Tighter 96 GB host (e.g., 37 GiB available) steps down cleanly instead of OOMing.
     let host_96_busy = HostMemory {
@@ -354,8 +356,9 @@ fn uma_fit_and_zero_config_enforce_96g_and_128g_inkling2_budgets() {
     .iter()
     .map(|s| s.to_string())
     .collect();
-    // The default Mini target workspace adds 1.02 GiB. Keep the split-context check on the same boundary.
-    let with_workspace = HostMemory { mem_available_kb: Some(38 * KIB_PER_GIB), ..host_96_busy.clone() };
+    // The default Mini target workspace adds 1.02 GiB, and Inkling keeps conversation_cache_mib = 0.
+    // Keep the split-context check on the exact boundary between 163840 (fits) and 196608 (refused).
+    let with_workspace = HostMemory { mem_available_kb: Some(36 * KIB_PER_GIB), ..host_96_busy.clone() };
     let r2m1_fit = zero_config::prepare_serve_with(&argv_r2m1_fits, None, &with_workspace, &hf, &mtp);
     assert!(
         r2m1_fit.is_ok(),
