@@ -177,6 +177,40 @@ fn a_started_reply_waits_for_a_full_compile_queue() {
     }
 }
 
+/// The choices of n > 1 are one reply. When the leader sent a token, a sibling that opens as an ordinary request waits for
+/// a full compile queue too: its 503 would end the choice that the client reads.
+#[test]
+fn a_sibling_of_a_started_choice_waits_for_a_full_compile_queue() {
+    let mut s = scripted();
+    s.clock.set(0.0);
+    s.batch.free_contexts = vec![128];
+    let request = r#"{"ids": [1, 2, 3], "max_tokens": 8, "cache_control": "auto"}"#;
+    let leader = job(request);
+    s.batch.stamp(&leader);
+    let mut entry = live(leader.clone());
+    (entry.generation, entry.slot_context, entry.ready, entry.count, entry.stepped) = (1, 128, true, 2, true);
+    s.batch.active.insert(1, entry);
+    s.batch.next_id = 5;
+    let mut parts = JobParts::new(d(request), 0.0);
+    parts.fork_of = Some(Arc::downgrade(&leader));
+    let sibling = SchedJob::from_parts(parts);
+    s.batch.siblings.push_back(sibling.clone());
+    assert!(s.batch.fork_siblings().unwrap());
+    assert_eq!(s.batch.waiting.len(), 1, "the leader decodes, so the sibling is an ordinary request");
+
+    answer_opens(&s, Answer::Refuses(BUSY));
+    s.batch.admit().unwrap();
+    let sent = events(&sibling);
+    assert!(sent.is_empty(), "the reply has output: {sent:?}");
+    assert_eq!((s.batch.waiting.len(), s.batch.free_contexts.as_slice()), (1, &[128][..]));
+    assert!(!s.sink.lines().iter().any(|line| line.contains("constraint_busy")), "each poll would write a line");
+
+    s.clock.advance(0.05);
+    answer_opens(&s, Answer::Opens);
+    s.batch.admit().unwrap();
+    assert!(s.batch.running(&sibling) && s.batch.compile_waits.is_empty());
+}
+
 /// A closed first job, its queued continuation, a decoding peer, and (blocked) a paused job that waits for pages.
 fn compiling_continuation(blocked: bool) -> (Scripted, Arc<SchedJob>) {
     let mut s = scripted();
@@ -363,6 +397,37 @@ fn siblings_of_a_leader_that_paused_in_its_answer_open_as_usual() {
     s.batch.siblings.push_back(SchedJob::from_parts(parts));
     assert!(s.batch.fork_siblings().unwrap());
     assert_eq!((s.batch.siblings.len(), s.batch.waiting.len()), (0, 1));
+}
+
+/// The engine keeps the prompt output of a leader until its first decode row. After it, a sibling is an ordinary request.
+#[test]
+fn siblings_fork_only_a_leader_at_the_end_of_its_prompt() {
+    let request = r#"{"ids": [1, 2, 3], "max_tokens": 16, "cache_control": "auto"}"#;
+    for (case, count, already, stepped, held) in [
+        ("fresh", 1, 0, false, None),
+        ("stepped", 1, 0, true, None),
+        ("second token", 2, 0, false, None),
+        ("resumed", 1, 1, false, None),
+        ("held", 1, 0, false, Some(0.0)),
+    ] {
+        let mut s = scripted();
+        s.batch.shared.config_mut().fork_op = true;
+        s.batch.free_contexts = vec![128];
+        s.batch.next_id = 5;
+        answer_opens(&s, Answer::Opens);
+        let leader = job(request);
+        let mut entry = live(leader.clone());
+        (entry.ready, entry.count, entry.already_emitted) = (true, count, already);
+        (entry.stepped, entry.held) = (stepped, held);
+        s.batch.active.insert(1, entry);
+        let mut parts = JobParts::new(d(request), 0.0);
+        parts.fork_of = Some(Arc::downgrade(&leader));
+        let sibling = SchedJob::from_parts(parts);
+        s.batch.siblings.push_back(sibling.clone());
+        assert!(s.batch.fork_siblings().unwrap(), "{case}");
+        assert_eq!(s.batch.running(&sibling), case == "fresh", "{case}");
+        assert_eq!(s.batch.waiting.len(), usize::from(case != "fresh"), "{case}");
+    }
 }
 
 /// The client and the health state name the exit of the engine, not the error that it caused in the worker.
