@@ -122,14 +122,31 @@ impl World {
         if s.chaos {
             self.disturb(&mut s);
         }
+        self.announce_returns(&s);
         let progress = s.batch.work_once();
-        if !s.batch.kept.is_empty() {
-            lock(&self.engine).slot_kept();
-        }
         self.check(&s);
         let progress = progress.unwrap_or_else(|e| panic!("seed {}: the worker failed: {e}", self.seed));
         self.read_peers(&mut s);
         progress
+    }
+
+    /// What lets the scheduler try the full pool again without the end of a lease.
+    fn announce_returns(&self, s: &State) {
+        let b = &s.batch;
+        let now = self.clock.monotonic_now();
+        let returns = |(first, _, since): &(Arc<SchedJob>, i64, f64)| {
+            now - since > b.keep_seconds || first.successor().is_none_or(|f| f.is_cancelled())
+        };
+        if b.kept.values().any(returns) {
+            lock(&self.engine).kept_slot_returns();
+        }
+        let left = |job: &Arc<SchedJob>| job.is_cancelled();
+        if b.paused.iter().any(|p| left(&p.job))
+            || b.waiting.iter().any(left)
+            || self.shared.jobs.with_items(|q| q.iter().any(left))
+        {
+            lock(&self.engine).queue_moves();
+        }
     }
 
     fn check(&self, s: &State) {

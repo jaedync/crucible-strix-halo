@@ -40,6 +40,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use world::World;
 
 const DEFAULT_SEEDS: u64 = 128;
+/// Seeds past the default ones that found a new request in a full pool.
+const OPENED_INTO_A_FULL_POOL: [u64; 2] = [189, 222];
 /// The closes of one reply (MAX_CLOSED_THOUGHTS in src/handler.rs), each with one more job, and the first job.
 const MAX_JOBS: usize = 5;
 
@@ -229,6 +231,27 @@ impl Reached {
         let blocks = run.reply.iter().flat_map(|r| &r.blocks);
         self.calls += blocks.filter(|(kind, _)| kind == "tool_use").count();
     }
+
+    /// The generator must keep reaching each part of the protocol.
+    fn check(&self, breakpoints: bool) {
+        if seeds() < DEFAULT_SEEDS {
+            return;
+        }
+        let r = self;
+        let parts = [
+            r.pauses,
+            r.paused_holds,
+            r.resumes,
+            r.forks,
+            r.appends,
+            r.refused,
+            r.peers,
+            r.closes,
+            r.calls,
+            r.most_jobs,
+        ];
+        assert!(parts.iter().all(|n| *n >= 3) && (!breakpoints || r.marked >= 3), "{self:?}");
+    }
 }
 
 fn check_reply(case: &Case, alone: &Run, busy: &Run) {
@@ -245,31 +268,31 @@ fn check_reply(case: &Case, alone: &Run, busy: &Run) {
     }
 }
 
-fn run_part(part: u64) {
+fn run_family(first: u64) {
     let mut reached = Reached::default();
-    for seed in (part..seeds()).step_by(4) {
+    let old = OPENED_INTO_A_FULL_POOL.into_iter().filter(|seed| seed % 2 == first);
+    for seed in (first..seeds()).step_by(2).chain(old) {
         let case = Case::random(seed);
         let (alone, busy) = (case.run(false, &Leaves::default()), case.run(true, &Leaves::default()));
         check_reply(&case, &alone, &busy);
         reached.add(&busy);
-        if seed % 16 == part {
+        if seed % 16 < 4 {
             let again = case.run(true, &Leaves::default());
             assert_eq!(*lock(&busy.world.link.sent), *lock(&again.world.link.sent), "seed {seed}: another order");
         }
     }
-    eprintln!("part {part}: {reached:?}");
+    eprintln!("{reached:?}");
+    reached.check(first == 0);
 }
 
 #[test]
 fn other_clients_do_not_change_a_qwen_reply() {
-    run_part(0);
-    run_part(2);
+    run_family(0);
 }
 
 #[test]
 fn other_clients_do_not_change_a_nemochonk_reply() {
-    run_part(1);
-    run_part(3);
+    run_family(1);
 }
 
 /// A client that leaves at any write or pass: the scheduler and the engine keep nothing of its request.
@@ -308,4 +331,5 @@ fn a_cache_breakpoint_depends_only_on_the_text_before_it() {
         marked += first.breakpoints.len();
     }
     eprintln!("{marked} breakpoints");
+    assert!(seeds() < DEFAULT_SEEDS || marked >= 30, "the marks no longer give breakpoints");
 }

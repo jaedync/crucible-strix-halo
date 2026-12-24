@@ -69,6 +69,8 @@ pub struct Engine {
     pub busy_forks: usize,
     /// The next pass finds the pool full.
     pub preempt: bool,
+    /// The pool paused a lease, and no page came back since then.
+    full: bool,
     pub violations: Vec<String>,
     pub counts: Counts,
     pub opens: Vec<Opened>,
@@ -95,9 +97,20 @@ impl Engine {
         self.active.is_empty()
     }
 
-    /// The scheduler keeps a slot, so its end can come later than the close of the lease.
-    pub fn slot_kept(&mut self) {
+    /// The scheduler can give a kept slot back in this pass, so its end comes later than the close of the lease.
+    pub fn kept_slot_returns(&mut self) {
         self.paused.values_mut().for_each(|p| p.kept = true);
+        self.full = false;
+    }
+
+    /// A client left, so the scheduler tries the queue again.
+    pub fn queue_moves(&mut self) {
+        self.full = false;
+    }
+
+    fn lease_ends(&mut self) {
+        self.ends += 1;
+        self.full = false;
     }
 
     fn violation(&mut self, text: String) {
@@ -125,7 +138,7 @@ impl Engine {
                 "prefill_seconds" => 0i64, "decode_seconds" => 0i64,
             }));
             self.active.remove(&id);
-            self.ends += 1;
+            self.lease_ends();
         } else if lease.pause_at == Some(lease.count) {
             lease.held = true;
             events.push(Value::Dict(dict! {"event" => "held", "request_id" => id, "slot_generation" => generation}));
@@ -206,6 +219,9 @@ impl Engine {
         let ids = ints(request.get("ids"));
         let seed = int_of(request.get("seed")).unwrap_or(0) as u64;
         let max_tokens = int_of(request.get("max_tokens")).unwrap_or(0);
+        if self.full && !self.active.is_empty() && !self.base.contains_key(&seed) {
+            self.violation(format!("new request seed {seed} opened while the pool is full"));
+        }
         self.base.entry(seed).or_insert(ids.len());
         self.check_resume(seed, &ids);
         if let Some(left) = self.pending.get_mut(&seed).filter(|left| **left > 0) {
@@ -238,6 +254,7 @@ impl Engine {
         self.check_breakpoints(seed, &ids, &breakpoints);
         self.opens.push(Opened { ids: ids.clone(), breakpoints });
         self.paused.remove(&seed);
+        self.full = false;
         self.generation += 1;
         self.active.insert(
             id,
@@ -268,6 +285,7 @@ impl Engine {
         }
         let Some(id) = self.active.iter().max_by_key(|(_, l)| l.generation).map(|(id, _)| *id) else { return };
         let Some(lease) = self.active.remove(&id) else { return };
+        self.full = true;
         self.counts.pauses += 1;
         self.counts.paused_holds += usize::from(lease.held);
         events.push(Value::Dict(dict! {
@@ -301,7 +319,7 @@ impl Engine {
             "append" => self.append(id, command.get("request"), &mut events),
             "prefill" => return self.prefill(id),
             "close" => match self.active.remove(&id) {
-                Some(_) => self.ends += 1,
+                Some(_) => self.lease_ends(),
                 None => self.violation(format!("close of request {id}, which holds no lease")),
             },
             // A draft window publishes up to four tokens, and stops at a hold or an end.
