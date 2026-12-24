@@ -273,3 +273,17 @@ fn test_silence_detail_reports_in_flight_command_without_locking_batch_and_clear
     while job.events.get_timeout(10.0).as_ref().and_then(event_name) != Some("done") {}
     assert!(wait_until(2.0, || detail().is_none()));
 }
+
+// ---- the disk progress of a silent engine (engine_wait.rs)
+
+#[test]
+fn both_backends_report_the_disk_progress_of_their_watch() {
+    use crate::traits::Backend;
+    let (batch, serial) = (ping_backend(&[]), super::serial_tests::serial(32, &[]));
+    let backends: [(&dyn Backend, _); 2] = [(&*batch, &batch.shared), (&*serial, &serial.shared)];
+    for (backend, shared) in backends {
+        assert_eq!(backend.disk_progress_at(), 0.0);
+        lock(&shared.watch).disk_progress_at = 5.0;
+        assert_eq!(backend.disk_progress_at(), 5.0);
+    }
+}

@@ -754,6 +754,9 @@ impl Backend for BackendRef {
     fn fatal(&self) -> Value {
         self.0.fatal()
     }
+    fn disk_progress_at(&self) -> f64 {
+        self.0.disk_progress_at()
+    }
     fn trace_since(&self, since: f64) -> crate::error::Res<Value> {
         self.0.trace_since(since)
     }
@@ -837,6 +840,9 @@ impl WatchTarget for NativeWatch {
     }
     fn last_event_at(&self) -> Result<f64, Fault> {
         Ok(self.backend.as_ref().ok_or_else(missing)?.last_event_at())
+    }
+    fn disk_progress_at(&self) -> Result<f64, Fault> {
+        Ok(self.backend.as_ref().ok_or_else(missing)?.disk_progress_at())
     }
     fn silence_detail(&self) -> Option<String> {
         self.backend.as_ref()?.silence_detail()
@@ -1245,6 +1251,9 @@ mod tests {
             fn pending_tokens(&self) -> i64 {
                 42
             }
+            fn disk_progress_at(&self) -> f64 {
+                7.5
+            }
             fn prom_counters(&self) -> crate::metrics_prom::CounterSnapshot {
                 crate::metrics_prom::CounterSnapshot { requests: 7, prompt_tokens: 11, ..Default::default() }
             }
@@ -1289,6 +1298,8 @@ mod tests {
         let snap = wrapped.kv_pool_snapshot().expect("BackendRef must forward kv_pool_snapshot");
         assert_eq!(snap.get("object").and_then(Value::as_str), Some("crucible.kv_pool"));
         assert_eq!(wrapped.pending_tokens(), 42, "BackendRef must forward pending_tokens");
+        assert_eq!(wrapped.disk_progress_at(), 7.5, "BackendRef must forward disk_progress_at");
+        assert_eq!(NativeWatch { backend: Some(spy), server: None }.disk_progress_at(), Ok(7.5));
         let counters = wrapped.prom_counters();
         assert_eq!(counters.requests, 7, "BackendRef must forward prom_counters");
         assert_eq!(counters.prompt_tokens, 11, "BackendRef must forward prom_counters");

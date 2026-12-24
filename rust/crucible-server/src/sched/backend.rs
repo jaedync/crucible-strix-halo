@@ -6,7 +6,7 @@ use super::clock::Clock;
 use super::error::{SchedError, SchedResult};
 use super::job::{JobParts, PixelFiles, SchedJob};
 use super::lines::{self, int_of, LineSink, Trace};
-use super::link::{EngineLink, LinkObserver};
+use super::link::LinkObserver;
 use super::slot_lru::SlotFinishReason;
 use super::sync::{lock, BoundedQueue, Event};
 use crate::error::ApiError;
@@ -592,6 +592,8 @@ impl InFlightSnapshot {
 #[derive(Clone, Debug, Default)]
 pub struct Watch {
     pub last_event_at: f64,
+    /// The last look at which a silent engine made disk progress (engine_wait.rs). 0.0: never.
+    pub disk_progress_at: f64,
     pub awaiting: bool,
     pub awaiting_since: f64,
     pub measure_gaps: bool,
@@ -964,31 +966,6 @@ impl Shared {
         self.outstanding.store(0, Ordering::Relaxed);
         self.jobs.drain();
         lock(&self.appends).clear();
-    }
-
-    /// server/backend.py: _next. The next engine event; fatal, closed or 300 s of silence end the wait.
-    pub fn next_event(&self, link: &dyn EngineLink) -> SchedResult<Value> {
-        {
-            let mut w = lock(&self.watch);
-            w.awaiting_since = self.clock.monotonic();
-            w.awaiting = true;
-        }
-        let result = (|| {
-            for _ in 0..3000 {
-                if let Some(event) = link.recv(0.1) {
-                    return Ok(event);
-                }
-                if let Some(fatal) = self.fatal() {
-                    return Err(SchedError::Protocol(fatal));
-                }
-                if self.closed.is_set() {
-                    return Err(SchedError::protocol("The engine was stopped."));
-                }
-            }
-            Err(SchedError::protocol("The engine did not respond within 300 seconds."))
-        })();
-        lock(&self.watch).awaiting = false;
-        result
     }
 
     /// server/backend.py: _stamp. Server timestamps for every turn, and one crucible_turn line when it ends.

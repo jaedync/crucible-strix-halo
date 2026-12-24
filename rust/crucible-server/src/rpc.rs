@@ -868,7 +868,7 @@ fn control_op(op: &Dict, state: &Arc<Mutex<State>>) -> Dict {
         Some("next_event") => {
             let Some(job) = get_i("job") else { return dict! {"err" => "job"} };
             let timeout = crate::pyval::as_f64(op.get("timeout")).unwrap_or(crate::tunables::get().next_event_seconds);
-            match crate::handler::next_event(&RpcJob(job), timeout, None) {
+            match crate::handler::next_event(&RpcJob(job), timeout, None, &|| 0.0) {
                 Ok(event) => dict! {"ok" => Value::Dict(event)},
                 Err(fail) => fail_reply(fail),
             }

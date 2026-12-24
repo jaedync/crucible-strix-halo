@@ -144,6 +144,10 @@ pub trait Backend: Send + Sync {
     fn fatal(&self) -> Value {
         Value::Null
     }
+    /// time.monotonic() when a silent engine last made disk progress (sched/engine_wait.rs). 0.0: never.
+    fn disk_progress_at(&self) -> f64 {
+        0.0
+    }
     /// backend.trace.since(t)
     fn trace_since(&self, _since: f64) -> Res<Value> {
         Err(crate::error::Fail::unexpected("AttributeError", "backend.trace"))
