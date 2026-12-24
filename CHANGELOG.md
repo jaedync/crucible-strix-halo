@@ -3,38 +3,36 @@
 Releases are numbered `v0.<train>.<fix>`. This file lists the newest release first.
 The same text is in the notes of each release on GitHub.
 
-## Unreleased
+## v0.57.0 (2026-12-24)
 
-### Two-stage thinking-only loop rescue and graceful thinking-cap defaults
+### Mistral 5 Nano lossless DFlash2 (`#364`), Qwen 4 and Flash Next fast paths (`#370`), two-stage thinking-only loop rescue (`#363`), mid-prefill cache checkpoints (`#362`), `GET /v1/identity` (`#359`), recurrent `n > 1` slot forking (`#353`), multi-family reliability fixes (`#351`, `#358`, `#360`, `#365`), and architecture consolidation (`#350`, `#357`, `#366`, `#367`, `#368`, `#369`)
 
-- Added `--thinking-loop-guard on|off` (default `on`, disabled under `CRUCIBLE_EXACT=1`, reported in `GET /v1/identity`) with two thinking-only stages and zero GPU kernel changes:
-  - Stage 1 adds thinking-only DRY logit suppression (`thinking_dry`) in the shared host sampler and phase protocol (`multiplier = 0.8`, `base = 1.75`, `allowed_length = 8`, `range = 1024`, `penalty_cap = 12.0`).
-    It runs on thinking-phase families that advertise `thinking_dry: 1` (Flash-Next, Qwen 4, Mistral 5 Nano, GLM-5.3, and DeepSeek V4.1).
-    It penalizes only repeated continuation tokens inside thinking and keeps 0.000000 KL and 0.0 shortlist margin on non-repeating steps.
-    LIFO rollback preserves speculative parity across engines, and Stage 1 turns off when thinking closes.
-  - Stage 2 adds a bounded-memory server safety net (`crucible-server`) active only while thinking is open.
-    It triggers on exact cycles of 80 or more tokens, or on 70 percent or higher 16-gram duplication over 512 thinking tokens.
-    On trigger, the server writes `crucible_thinking_loop_guard` and closes thinking (`reasoning_closed_by: "loop_guard"`) so the model writes its answer.
-- Changed the default of `--thinking-answer-room` from `0` to `auto` (`max(1024, 15% of max_tokens)`). Under `CRUCIBLE_EXACT=1`, an omitted `--thinking-answer-room` resolves to `0`. Explicit `--thinking-answer-room 0` disables answer reservation.
-
-### Mid-prefill cache checkpoints (`#347`, `#349`)
-
-- Added Anthropic `cache_control: {"type": "ephemeral"}` breakpoint mapping on `POST /v1/messages` (`system`, `tools`, and `messages` blocks) and opt-in periodic prefill checkpoints (`--prefill-checkpoint-interval N`, default `0`, multiple of `64` up to `1048576`) across all four unified paged-KV families (`Mistral 5 Nano`, `Qwen4` / `Flash-Next`, `GLM-5.3-Flash`, and `DeepSeek-V4.1-Flash`):
-  - Added shared pure-host planner `engine/runtime/prefill_checkpoints.h` with 64-token grid alignment, image-span clamping, tail-row guards, 16-breakpoint capping, startup host-budget warnings, and `CRUCIBLE_EXACT=1` / `cache_control: "bypass"` suppression.
-  - Resolved `cache_control: {"type": "ephemeral"}` blocks during Anthropic-to-chat conversion in `crucible-server`, verified exact prompt-prefix token equality in `native_tokenizer.rs`, and gated wire emission of `"cache_breakpoints"` on engine `ready` capability `"cache_breakpoints": true` and non-bypass requests.
-  - Added `prefill_checkpoint_interval` to `GET /v1/identity` and rejected positive intervals at startup on non-paged families, `--serial`, split non-paged QSA configs, and `CRUCIBLE_EXACT=1`.
-  - Promoted resident checkpoint hits in LRU order via shared `TouchCheckpointLru` on `Mistral 5 Nano` (`gdp_lru_`) and `Qwen4` / `Flash-Next` (`ckpt_lru_`), consolidated orphan off-grid pruning in `kv_spill_policy.h`, and triggered prune recheck on discard releases across `GLM-5.3-Flash`, `DeepSeek-V4.1-Flash`, and `Mistral 5 Nano`.
-
-### Server identity endpoint (`GET /v1/identity`) and scheduler/server reliability fixes
-
-- Added `GET /v1/identity` (`object: "crucible.identity"`, `schema_version: 1`) reporting version, git commit (with `CRUCIBLE_GIT_SHA` fallback), host and KFD `gfx` target architecture, loaded engine identity, startup load time, sanitized scalar/boolean runtime flags, and two-tier checkpoint weight digests (`weights.manifest_sha256` computed synchronously from metadata and safetensors headers, plus opt-in single-flight streaming `weights.sha256` persisted at mode `0600` via `CRUCIBLE_IDENTITY_FULL_DIGEST=1` or `?digest=full`). Enforces standard `Host` validation, API key auth, and access logging with zero filesystem path or secret leakage.
-- Fixed six server and scheduler bugs in `crucible-server`:
-  - Read `shared_prefix_tokens` (with `prefix_min_cut` floor) instead of `cache_prefix_tokens` for NemoChonk prefix admission while preserving tenant, exact, ablation, spec, and route isolation.
-  - Unified `thinking_answer_room=1 -> 2` and `shortest_close` (`think_end_id`-aware) across all close-capable families so Flash-Next preserves `</think>` over trailing `"\n\n"` in tight room.
-  - Preserved `PdRetry::Staging` payloads across failed opens (`kv_pool_busy:` / `compile_pending`) and checked `compile_waits` backoff and `loop_banks_needed()` before popping `pd_retries`.
-  - Cleared `kv_pool_blocked` and incremented `completion_epoch` when returning kept slots to `free_contexts`, and replaced the blanket `next_paused().is_some()` admission gate with per-candidate `paused_blocks_slot(slot)`.
-  - Preserved user `stop` strings alongside NemoChonk's `tool_choice: "none"` tool-token exclusion mask (`is_tool_token_mask`).
-  - Bounded `enqueue_append` (`503` at `maxsize` or duplicate `first`), enforced `WAITING_LIMIT` and admission token headroom in `serve_held` fallback with clean 503 error delivery, and preserved `entry.stepped` in `Batch::append`.
+- Added configurable lossless DFlash2 speculative drafting (`--dflash DIR` and opt-in `--dflash-tree`) for Mistral 5 Nano (`libcrucible_nemochonk.so`, `#364`):
+  - Supports all four NemoChonk DFlash2 checkpoint layouts (`readout` and `block_readout`, causal and bidirectional block attention, `conv_kernel_size` 2 and 4, BF16 and EXL3 `mul1` `K in {2,3,4,5,6,8}`) with zero tap allocations and unchanged register counts across all `649` stock kernels when `--dflash` is omitted.
+  - Combines coalesced tile-major weight packing, cooperative FlashAttention (`BlockAttnBatchKernel`), zero-copy fused `ScreenHead+TopK` (`band64` default), adaptive verify width `M_t`, batched multi-slot drafting (`C=2..8`), persistent HIP Graph replay, hybrid `--lookup`, and isolated KV ring rewind/fork/snapshot caching.
+  - On Radeon 8060S (`full-k54`, `--profile performance`, 3-round paired A/B/B/A): built-in MTP-3 stays the default and leads coding (`92.5` vs `81.7 tok/s`), tool calls (`101.9` vs `89.5 tok/s`), and multi-stream `C=4` (`159.1` vs `122.1 agg tok/s`); opt-in `tlwu` `band64` linear adaptive reaches `124.0 tok/s` (`+20.8%` vs MTP-3 `102.6 tok/s`) on `k=10` greedy reasoning and `105.7 tok/s` (`+15.6%` vs `91.4 tok/s`) on `-prime` (`k=14`) greedy reasoning.
+- Added lossless `-prime` and `--ablate` fast paths for Qwen 4 and Qwen 3.8 Flash Next (`#370`):
+  - Added `R=1` `DynK=true` `MoeSgStageKernel` specialization, Qwen 4 FP8 dynamic-`top_k` routing and shared-down combine, deterministic `(ablate, route_k, route_alpha)` `PrefillBatch` bucketing with paged-cut batch spans, safe bulk append merging (`replay == 0`) with tenant-guarded `DFlashExtend`, FP16 `pf_H_` on non-ablated `MtpWarm` passes under both request-mode and process-wide `--ablate`, and widened `-prime` prefill chunk reservations (`12,288` rows on Qwen 4, `8,192` on Flash Next).
+  - On Radeon 8060S (`--profile performance`, paired A/B/B/A, `0` spills across `1,686` Qwen 4 and `1,391` Flash Next kernels, `81/81` MoE combine ISA FMA checks clean, `59.6M` exact step logits bit-identical): Qwen 4 EXL3 `4x512` ablated `PrefillBatch` rose `+17.94%` (`2,691.3 -> 3,174.0 tok/s`), `-prime12` `PrefillBatch` rose `+25.66%` (`2,430.3 -> 3,053.8 tok/s`), Qwen 4 EXL3 `-prime12` decode rose `+3.25%` (`69.30 -> 71.55 tok/s`), Qwen 4 FP8 `-prime12` decode rose `+0.70%` (`35.14 -> 35.39 tok/s`), and Flash Next EXL3 `-prime12` decode rose `+1.44%` (`38.77 -> 39.33 tok/s`).
+- Added two-stage thinking-only loop rescue and graceful thinking-cap defaults (`#363`):
+  - Added `--thinking-loop-guard on|off` (default `on`, disabled under `CRUCIBLE_EXACT=1`, reported in `GET /v1/identity`) with zero GPU kernel changes.
+  - Stage 1 adds thinking-only DRY logit suppression (`thinking_dry`) in the shared host sampler and phase protocol (`multiplier = 0.8`, `base = 1.75`, `allowed_length = 8`, `range = 1024`, `penalty_cap = 12.0`) for Flash Next, Qwen 4, Mistral 5 Nano, GLM-5.3, and DeepSeek V4.1, keeping `0.000000` KL on non-repeating steps and turning off when thinking closes.
+  - Stage 2 adds a bounded-memory `crucible-server` safety net active only while thinking is open. It triggers on exact cycles of 80 or more tokens or 70 percent or higher 16-gram duplication over 512 thinking tokens, writes `crucible_thinking_loop_guard`, and closes thinking (`reasoning_closed_by: "loop_guard"`) so the model writes its answer.
+  - Changed the default of `--thinking-answer-room` from `0` to `auto` (`max(1024, 15% of max_tokens)`). Under `CRUCIBLE_EXACT=1`, an omitted `--thinking-answer-room` resolves to `0`. Explicit `--thinking-answer-room 0` disables answer reservation.
+- Added mid-prefill cache checkpoints and Anthropic `cache_control` breakpoints (`#362`, for `#347` and `#349`):
+  - Mapped Anthropic `cache_control: {"type": "ephemeral"}` blocks on `POST /v1/messages` (`system`, `tools`, and `messages`) and added opt-in periodic prefill checkpoints (`--prefill-checkpoint-interval N`, default `0`, multiple of `64` up to `1048576`, reported in `GET /v1/identity`) across Mistral 5 Nano, Qwen 4, Flash Next, GLM-5.3-Flash, and DeepSeek-V4.1-Flash.
+  - Added shared host planner `engine/runtime/prefill_checkpoints.h`, exact prompt-prefix token verification in `native_tokenizer.rs`, resident LRU promotion via `TouchCheckpointLru`, consolidated orphan off-grid pruning in `kv_spill_policy.h`, and `CRUCIBLE_EXACT=1` / `cache_control: "bypass"` suppression.
+- Added `GET /v1/identity` (`object: "crucible.identity"`, `schema_version: 1`) and fixed six scheduler and server bugs (`#359`):
+  - Reports version, git commit, host and KFD `gfx` architecture, loaded engine identity, startup load time, sanitized scalar runtime flags, and two-tier checkpoint digests (`weights.manifest_sha256` plus opt-in single-flight `weights.sha256` at mode `0600`) with Host validation, API key auth, and zero path or secret leakage.
+  - Fixed NemoChonk `shared_prefix_tokens` admission, unified `thinking_answer_room=1 -> 2` and `shortest_close`, preserved `PdRetry::Staging` across transient open errors, cleared `kv_pool_blocked` and incremented `completion_epoch` with per-candidate `paused_blocks_slot`, preserved user `stop` strings alongside NemoChonk `tool_choice: "none"`, and bounded `enqueue_append` and `serve_held` fallback.
+- Added single-prefill recurrent slot forking for `n > 1` requests (`#353`):
+  - Serves `n > 1` on OpenAI chat and completion routes by forking free slots from the leader after one shared prompt prefill across the shared batch session and Mistral 5 Nano, preserving arrival order, head-screen parity, prefix cuts, shared image files, and cancel propagation.
+- Fixed multi-family engine and runtime bugs (`#351`, `#358`, `#360`, `#365`):
+  - Enforced explicit IEEE-754 `fmaf()` in MoE decode combine kernels (`#360`, fixes `#356`, `200/200` bit-identical token parity on Radeon 8060S for `cache=0` vs `cache=4`, `0/28` unfused Qwen 4 and `0/35` unfused Flash Next instructions, `0` spills).
+  - Resolved seven multi-family KV, Engram, prefill, and FP16 NaN bugs (`#358`), enforced `--state-disk-gib` across all sibling identities in the paged KV spill store (`#351`), and stored `image_spans` on `Glm5NextGpuRequest` for GPU prefill checkpoints (`#365`).
+- Consolidated CLI, server, FFI, onboarding, and CI architecture (`#346`, `#348`, `#350`, `#352`, `#354`, `#355`, `#357`, `#361`, `#366`, `#367`, `#368`, `#369`):
+  - Rewrote `docs/QUICKSTART.md` and polished `./crucible setup`, unified CLI and server family policy across all seven families, decomposed `cli/run`, `cli/zero_config`, and `sched/batch` with typed `SchedFamilyPolicy`, shared the paged KV controller and coordinator across FFI backends, moved model-neutral limits and weight views out of `model/flashnext`, and added `tools/maintainability_ratchet.py`.
+  - Unified the 7-plugin release Ninja graph, enabled cross-worktree `sccache` and `zstd` `ccache`, added fail-closed domain-aware PR CI planning, and balanced the eight C++ CI shards.
 
 ## v0.56.0 (2026-12-23)
 
