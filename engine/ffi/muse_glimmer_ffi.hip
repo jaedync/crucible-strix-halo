@@ -174,7 +174,7 @@ inline int CheckGpuSampledToken(int tok) {
   return tok;
 }
 
-class MuseGlimmerGpuSession final : public SessionBackend {
+class MuseGlimmerGpuSession final : public muse_glimmer::MuseSessionBase {
  public:
   MuseGlimmerGpuSession(const crucible::muse_glimmer::MuseDeviceWeights& dw, int slots, int context,
                         int prefill_rows, int cache_mib, MuseGpuLogitView* logit_view,
@@ -258,12 +258,8 @@ class MuseGlimmerGpuSession final : public SessionBackend {
     return {ev};
   }
 
-  Events Prefill(uint64_t id, const std::vector<uint64_t>& decoders, int /*every*/,
-                 const PartCallback& /*part*/) override {
+  Events PrefillChunk(uint64_t id, size_t& cursor) override {
     if (poisoned_) throw Failure(CRUCIBLE_E_POISONED, "muse_glimmer GPU session: session is poisoned");
-    if (!decoders.empty()) {
-      throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "muse_glimmer GPU session: interleaved prefill is not supported");
-    }
     auto it = requests_.find(id);
     if (it == requests_.end()) throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "muse_glimmer GPU session: unknown request");
     MuseGpuRequest& r = it->second;
@@ -271,16 +267,15 @@ class MuseGlimmerGpuSession final : public SessionBackend {
 
     const double t0 = muse_glimmer::SteadyNowSeconds();
     const int vocab = dw_.geom.vocab;
-    std::vector<float> logits;
-    bool mutated = false;
+    const auto slice = r.NextPrefillChunk(info_.pass_rows);
+    const bool is_last = size_t(r.state.pos) + slice.size() == r.req.ids.size();
     try {
-      r.PrefillChunks(std::max(1, info_.pass_rows), [&](const auto& slice, int, bool is_last) {
-        mutated = true;
-        const auto mode = is_last ? crucible::muse_glimmer::ForwardLogitsMode::kLastRowOnly
-                                  : crucible::muse_glimmer::ForwardLogitsMode::kSkipLogits;
-        logits = ForwardAndWarm(r, slice, mode);
-      });
-      r.prefill_seconds = std::max(0.0, muse_glimmer::SteadyNowSeconds() - t0);
+      const auto mode = is_last ? crucible::muse_glimmer::ForwardLogitsMode::kLastRowOnly
+                                : crucible::muse_glimmer::ForwardLogitsMode::kSkipLogits;
+      auto logits = ForwardAndWarm(r, slice, mode);
+      r.prefill_seconds += std::max(0.0, muse_glimmer::SteadyNowSeconds() - t0);
+      cursor = size_t(r.state.pos);
+      if (!is_last) return {};
 
       if (prefix_cache_.max_bytes > 0 && r.req.cache_control != "bypass" && r.req.ids.size() >= 2) {
         const double ct0 = muse_glimmer::SteadyNowSeconds();
@@ -299,7 +294,7 @@ class MuseGlimmerGpuSession final : public SessionBackend {
       r.prefilled = true;
       return EmitSampled(r, logits.data(), vocab);
     } catch (...) {
-      if (mutated) poisoned_ = true;
+      poisoned_ = true;
       throw;
     }
   }
