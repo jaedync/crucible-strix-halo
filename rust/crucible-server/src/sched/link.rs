@@ -11,6 +11,7 @@
 //!
 //! Every send and recv happens on the one worker thread (batch_backend.py _work); pid, poll and shutdown may run on
 //! any thread.
+use super::backend::Shared;
 use super::error::{SchedError, SchedResult};
 use super::lines::{self, LineSink};
 use super::sync::{lock, BoundedQueue, Event};
@@ -21,6 +22,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 /// server/backend.py: the reader's fatal text for a line that is not one JSON value of at most 65536 characters.
 pub const INVALID_EVENT: &str = "The engine returned an invalid protocol event. Check its stderr log.";
@@ -129,11 +131,27 @@ pub fn read_events(source: &mut dyn BufRead, events: &BoundedQueue<Value>, obser
         }
     })();
     if result.is_err() {
-        observer.set_fatal(INVALID_EVENT);
+        observer.set_fatal_if_unset(INVALID_EVENT);
     }
     if !observer.is_closed() {
         observer.set_fatal_if_unset(ENGINE_STOPPED);
     }
+}
+
+/// How long a worker with a broken pipe waits for the reader to name the cause.
+const STOP_CAUSE_SECONDS: f64 = 1.0;
+
+/// Record that a worker failed, and return the stop cause for its clients. The first cause stays. After an engine exit,
+/// the write of the worker can fail before the reader sees the end of the output.
+pub(super) fn stop_cause(shared: &Shared, error: &SchedError, text: &str) -> String {
+    if matches!(error, SchedError::Os { kind: "BrokenPipeError", .. }) {
+        let deadline = Instant::now() + Duration::from_secs_f64(STOP_CAUSE_SECONDS);
+        while shared.fatal().is_none() && !shared.closed.is_set() && Instant::now() < deadline {
+            shared.closed.wait(0.002);
+        }
+    }
+    shared.set_fatal_if_unset(text);
+    shared.fatal().unwrap_or_else(|| text.to_string())
 }
 
 struct Stdin {
@@ -455,6 +473,48 @@ impl EngineLink for ScriptLink {
 
     fn join_reader(&self, _timeout: f64) -> bool {
         true
+    }
+}
+
+#[cfg(test)]
+mod stop_cause_tests {
+    use super::super::backend::Shared;
+    use super::super::testkit::scripted;
+    use super::*;
+
+    fn read(shared: &Shared, lines: &str) {
+        read_events(&mut lines.as_bytes(), &BoundedQueue::new(8), shared);
+    }
+
+    /// The write to a dead engine can fail before the reader sees the end of its output.
+    #[test]
+    fn a_broken_pipe_waits_for_the_reader() {
+        let broken = || SchedError::from(std::io::Error::from(std::io::ErrorKind::BrokenPipe));
+        let s = scripted();
+        let shared = s.batch.shared.clone();
+        let reader = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            read(&shared, "");
+        });
+        assert_eq!(stop_cause(&s.batch.shared, &broken(), "worker"), ENGINE_STOPPED);
+        reader.join().unwrap();
+        // A reader that names no cause does not stop the worker, and another error does not wait.
+        assert_eq!(stop_cause(&scripted().batch.shared, &broken(), "worker"), "worker");
+        let start = Instant::now();
+        assert_eq!(stop_cause(&scripted().batch.shared, &SchedError::protocol("x"), "worker"), "worker");
+        assert!(start.elapsed().as_secs_f64() < STOP_CAUSE_SECONDS);
+    }
+
+    #[test]
+    fn the_first_stop_cause_stays() {
+        let s = scripted();
+        read(&s.batch.shared, "not JSON\n");
+        assert_eq!(s.batch.shared.fatal().as_deref(), Some(INVALID_EVENT));
+        let s = scripted();
+        read(&s.batch.shared, "");
+        assert_eq!(s.batch.shared.fatal().as_deref(), Some(ENGINE_STOPPED));
+        read(&s.batch.shared, "not JSON\n");
+        assert_eq!(s.batch.shared.fatal().as_deref(), Some(ENGINE_STOPPED));
     }
 }
 

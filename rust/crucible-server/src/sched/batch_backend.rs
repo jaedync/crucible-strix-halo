@@ -12,7 +12,7 @@ use super::clock::{Clock, SystemClock};
 use super::error::{SchedError, SchedResult};
 use super::job::SchedJob;
 use super::lines::{self, int_of, LineSink, StderrSink};
-use super::link::{EngineLink, SubprocessLink};
+use super::link::{stop_cause, EngineLink, SubprocessLink};
 use super::memory_fit::{self, MemoryFit};
 use super::scheduler::{interleave_passes, INTERLEAVE_MIN_ROWS, MODEL_LAYERS, PASS_EVENTS};
 use super::sync::{lock, Event};
@@ -899,7 +899,7 @@ fn work(shared: &Arc<Shared>, state: &Arc<Mutex<Batch>>, closer: &Closer) {
     if let Err(error) = result {
         if !shared.closed.is_set() {
             shared.emit(&lines::worker_error_line(&error));
-            shared.set_fatal(WORKER_FAILED);
+            stop_cause(shared, &error, WORKER_FAILED);
             if let Err(close_error) = closer.close() {
                 // Python lets this escape the thread (threading.excepthook prints it); the log keeps its type.
                 shared.emit(&lines::worker_error_line(&close_error));
