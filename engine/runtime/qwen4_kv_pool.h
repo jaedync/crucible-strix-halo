@@ -45,6 +45,15 @@ class QsaKvSlabBackend {
   virtual void ExtractKvPage(int32_t pool_pid, uint8_t* dst_host) = 0;
   virtual void RestoreKvPage(int32_t pool_pid, const uint8_t* src_host) = 0;
   virtual bool SaveRecurrentCheckpoint(int slot, uint8_t* dst_host) = 0;
+  // Returns true when SaveRecurrentCheckpointAtPos can fold unfolded speculative gpend rows into
+  // the host checkpoint copy at `token_pos` without mutating live device state.
+  virtual bool SupportsPendingCheckpointFold() const noexcept { return false; }
+  // Saves the recurrent checkpoint at `token_pos`. Slabs without pending-row folding forward to
+  // SaveRecurrentCheckpoint.
+  virtual bool SaveRecurrentCheckpointAtPos(int slot, uint8_t* dst_host, size_t token_pos) {
+    (void)token_pos;
+    return SaveRecurrentCheckpoint(slot, dst_host);
+  }
   virtual void RestoreRecurrentCheckpoint(int slot, const uint8_t* src_host) = 0;
   // Copies every state outside the pages that a decode row of the slot reads: the recurrent state, the raw keys of the
   // open 4-row group and the token history. A page-boundary checkpoint has no raw keys, so it cannot serve a prompt end.
@@ -444,6 +453,14 @@ class QsaUnifiedKvController {
     return slots_[size_t(slot)].token_count;
   }
 
+  bool SupportsPendingCheckpointFold() const noexcept { return slab_.SupportsPendingCheckpointFold(); }
+
+  uint32_t PagesNeededForSlotAppend(int slot, size_t tokens) const noexcept {
+    if (!SlotActive(slot)) return std::numeric_limits<uint32_t>::max();
+    return kv_pool_->PagesNeededToAppend(slots_[size_t(slot)].pool_seq_id, tokens)
+        .value_or(std::numeric_limits<uint32_t>::max());
+  }
+
   // Non-evicting admission check for PD receive tickets before claiming the single-use ticket.
   QsaOpenResult CanAdmitRequest(int slot, size_t prompt_tokens) {
     QsaOpenResult res;
@@ -522,7 +539,7 @@ class QsaUnifiedKvController {
     if (token_pos < kKvPageTokens || (token_pos % kKvPageTokens) != 0) return;
     const size_t block_idx = (token_pos / kKvPageTokens) - 1;
     std::vector<uint8_t> payload(static_cast<size_t>(opts_.recurrent_checkpoint_bytes));
-    if (!slab_.SaveRecurrentCheckpoint(slot, payload.data())) return;
+    if (!slab_.SaveRecurrentCheckpointAtPos(slot, payload.data(), token_pos)) return;
     // Recomputing the last prompt block replaces its state, not its host cache charge.
     const auto existing = kv_pool_->GetGdpCheckpoint(entry.pool_seq_id, block_idx);
     const uint64_t cid = existing ? existing->checkpoint_id : ++next_ckpt_id_;

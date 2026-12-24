@@ -4,10 +4,15 @@
 // CPU-visible: tests/fixed_state_test.cpp.
 #pragma once
 #include <algorithm>
+#include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <stdexcept>
 #include <vector>
+#include "../../gfx1151/limits.h"
+#include "../../layers/gdn_pend.h"
 #include "geometry.h"
 
 namespace crucible {
@@ -157,5 +162,135 @@ size_t FixedStateBytes(const State& state, size_t pend_bytes) {
 template <class State>
 bool FixedStateMatches(const State& state, size_t pend_bytes, size_t expected) {
   return FixedStateBytes(state, pend_bytes) == expected;
+}
+
+// Floats per pending GDN row: normalized k[kGdnDim], conv v[kGdnDim], decay, beta (matches ops.h kPend).
+inline constexpr int kGdnPendFloats = 2 * kGdnDim + 2;
+
+inline float RoundBf16RneHost(float x) noexcept {
+  uint32_t u = 0;
+  std::memcpy(&u, &x, sizeof(u));
+  if ((u & 0x7fffffffu) > 0x7f800000u) {
+    u = (u & 0xffff0000u) | 0x00400000u;
+  } else {
+    const uint32_t lsb = (u >> 16) & 1u;
+    u = (u + 0x7fffu + lsb) & 0xffff0000u;
+  }
+  float out = 0.0f;
+  std::memcpy(&out, &u, sizeof(out));
+  return out;
+}
+
+// Validates whether an exact recurrent checkpoint at `token_pos` can be formed from live sequence
+// state with retained fields {length, committed, window_start, pending} without mutating device state.
+// Returns the number of pending GDN rows to fold (>= 0), or -1 if the state or 16-slot conv rings
+// cannot represent `token_pos`.
+inline int PendingGdnFoldRowsForCheckpoint(const std::array<size_t, 4>& retained_fields, size_t hist_size,
+                                           size_t token_pos, int max_pend_rows,
+                                           size_t page_tokens = 64u) noexcept {
+  const size_t length = retained_fields[0];
+  const size_t committed = retained_fields[1];
+  const size_t window_start = retained_fields[2];
+  const size_t pending = retained_fields[3];
+  if (page_tokens == 0 || token_pos == 0 || (token_pos % page_tokens) != 0) return -1;
+  if (hist_size != length || committed > length || window_start > committed) return -1;
+  if (length == committed) return token_pos == length ? 0 : -1;
+  if (token_pos < committed || token_pos > length) return -1;
+  const size_t fold_rows = token_pos - committed;
+  if (fold_rows > pending || max_pend_rows < 0 || fold_rows > size_t(max_pend_rows)) return -1;
+  // Both ghist and ple_ring are 16-slot rings indexed by (pos & 15) with 4-tap conv reading
+  // positions token_pos - 3 .. token_pos - 1 (slots 13, 14, 15 when token_pos % 16 == 0).
+  // Require that no row >= token_pos + 13 wrote into those rings.
+  const size_t forward_rows = (committed - window_start) + pending;
+  const size_t max_written_end =
+      forward_rows <= size_t(kMaxRows)
+          ? (window_start + forward_rows)
+          : std::max(window_start + size_t(kMaxRows), length);
+  constexpr size_t kConvRingSlots = 16;
+  constexpr size_t kConvTaps = 4;
+  constexpr size_t kSafeTailRows = kConvRingSlots - (kConvTaps - 1);  // 13
+  if (max_written_end > token_pos + kSafeTailRows) return -1;
+  return static_cast<int>(fold_rows);
+}
+
+// Folds `fold_rows` pending GDN rows from gpend into gstate inside a host copy of the fixed-state slab.
+// Matches GdnKernel (engine/layers/ops.h) half-column reduction order and optional per-row BF16 rounding
+// without mutating live device state.
+inline bool FoldFixedSlabPendingGdn(uint8_t* host_slab, size_t slab_bytes, const FixedStateSlabPlan& plan,
+                                    int fold_rows, bool round_bf16_after_row) noexcept {
+  if (fold_rows < 0 || !host_slab || plan.total_bytes > slab_bytes) return false;
+  if (fold_rows == 0) return true;
+  if ((reinterpret_cast<uintptr_t>(host_slab) % alignof(float)) != 0) return false;
+  const size_t row_bytes_all_heads = size_t(kGdnHeads) * size_t(kGdnPendFloats) * sizeof(float);
+  if (plan.pend_bytes < size_t(kMaxRows) * row_bytes_all_heads) return false;
+  const size_t pend_rows_cap = plan.pend_bytes / row_bytes_all_heads;
+  if (size_t(fold_rows) > pend_rows_cap) return false;
+  if (fold_rows > kMaxRows && pend_rows_cap < 2 * size_t(kMaxRows)) return false;
+
+  constexpr int kHalfDim = kGdnDim / 2;
+  for (const auto& entry : plan.layers) {
+    if (entry.gstate > slab_bytes || kGdnStateBytes > slab_bytes - entry.gstate) return false;
+    if (entry.gpend > slab_bytes || plan.pend_bytes > slab_bytes - entry.gpend) return false;
+    auto* const gstate_layer = reinterpret_cast<float*>(host_slab + entry.gstate);
+    const auto* const gpend_layer = reinterpret_cast<const float*>(host_slab + entry.gpend);
+    for (int h = 0; h < kGdnHeads; ++h) {
+      float* const state = gstate_layer + size_t(h) * size_t(kGdnDim) * size_t(kGdnDim);
+      for (int row = 0; row < fold_rows; ++row) {
+        const float* const pe = gpend_layer + SpanPendRow(kGdnHeads, h, row) * size_t(kGdnPendFloats);
+        const float* const k = pe;
+        const float* const v = pe + kGdnDim;
+        const float decay = pe[2 * kGdnDim];
+        const float beta = pe[2 * kGdnDim + 1];
+        float part0[kGdnDim] = {};
+        float part1[kGdnDim] = {};
+        for (int ii = 0; ii < kHalfDim; ++ii) {
+          const float ki = k[ii];
+          float* const sr = state + size_t(ii) * size_t(kGdnDim);
+          for (int j = 0; j < kGdnDim; ++j) {
+            const float s = sr[j] * decay;
+            sr[j] = s;
+            part0[j] = std::fmaf(s, ki, part0[j]);
+          }
+        }
+        for (int ii = kHalfDim; ii < kGdnDim; ++ii) {
+          const float ki = k[ii];
+          float* const sr = state + size_t(ii) * size_t(kGdnDim);
+          for (int j = 0; j < kGdnDim; ++j) {
+            const float s = sr[j] * decay;
+            sr[j] = s;
+            part1[j] = std::fmaf(s, ki, part1[j]);
+          }
+        }
+        float delta[kGdnDim];
+        for (int j = 0; j < kGdnDim; ++j) {
+          delta[j] = beta * (v[j] - (part0[j] + part1[j]));
+        }
+        for (int ii = 0; ii < kGdnDim; ++ii) {
+          const float ki = k[ii];
+          float* const sr = state + size_t(ii) * size_t(kGdnDim);
+          for (int j = 0; j < kGdnDim; ++j) {
+            sr[j] = std::fmaf(ki, delta[j], sr[j]);
+          }
+        }
+        if (round_bf16_after_row) {
+          for (size_t idx = 0; idx < size_t(kGdnDim) * size_t(kGdnDim); ++idx) {
+            state[idx] = RoundBf16RneHost(state[idx]);
+          }
+        }
+      }
+    }
+  }
+  return true;
+}
+
+template <class State>
+bool FoldSequenceSlabPendingGdn(uint8_t* host_buf, const State& state, size_t pend_bytes, int fold_rows,
+                                bool round_bf16_after_row) {
+  if (fold_rows <= 0) return fold_rows == 0;
+  std::vector<int> gdn_layers;
+  gdn_layers.reserve(state.gstate.size());
+  for (const auto& [layer, _] : state.gstate) gdn_layers.push_back(layer);
+  const FixedStateSlabPlan plan = PlanFixedStateSlab(std::move(gdn_layers), pend_bytes);
+  return FoldFixedSlabPendingGdn(host_buf, state.FixedSlabBytes(), plan, fold_rows, round_bf16_after_row);
 }
 }  // namespace crucible

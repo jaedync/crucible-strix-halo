@@ -707,6 +707,9 @@ class BatchSession {
 
   // batch_session_publish.h: token publication and the end of a request
   void PublishOutputs(const std::vector<StepOutput>& outputs, std::vector<BatchEvent>& events);
+  void MaybeSaveDecodeRecurrentCheckpoint(uint64_t id, int slot, bool spec, size_t prev_tokens,
+                                          size_t committed_tokens, size_t live_tokens);
+  void FinishTailPageBeforeRelease(uint64_t id, std::span<const int> tokens);
   bool CommitRows(uint64_t id, std::span<const int> tokens, std::optional<BatchDraftCounts>& counts,
                   std::vector<BatchEvent>& events);
   void PublishTokens(uint64_t id, std::span<const int> tokens, std::optional<BatchDraftCounts>& counts,

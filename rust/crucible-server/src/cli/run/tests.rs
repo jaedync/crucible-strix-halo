@@ -458,6 +458,7 @@ struct SpyStartup {
     vision_max_pixels: Option<i64>,
     service_has_vision: Option<bool>,
     service_max_body_mib: Option<i64>,
+    service_extend_tool_tails: Option<bool>,
     host_memory: Option<super::super::uma_fit::HostMemory>,
     home: Option<String>,
     env_extra: std::collections::HashMap<String, String>,
@@ -483,6 +484,7 @@ impl SpyStartup {
             vision_max_pixels: None,
             service_has_vision: None,
             service_max_body_mib: None,
+            service_extend_tool_tails: None,
             host_memory: None,
             home: None,
             env_extra: std::collections::HashMap::new(),
@@ -584,6 +586,9 @@ impl Startup for SpyStartup {
         self.service_has_vision = Some(matches!(call.get("vision"), Some(A::Obj("vision"))));
         if let Some(A::V(Value::Int(b))) = call.get("max_body_mib") {
             self.service_max_body_mib = Some(*b);
+        }
+        if let Some(A::V(Value::Bool(v))) = call.get("extend_tool_tails") {
+            self.service_extend_tool_tails = Some(*v);
         }
         Ok("service")
     }
@@ -2207,4 +2212,72 @@ fn prefill_checkpoint_interval_cli_validation_and_forwarding() {
         ]);
         assert_eq!(main(&mut spy_np), Flow::Exit(2), "{tag} non-paged should fail");
     }
+}
+
+#[test]
+fn extend_tool_tails_defaults_off_on_unified_paged_kv_and_respects_overrides() {
+    let qsa_cases: &[(&str, &str)] = &[
+        ("qwen4_moe", r#"{"model_type":"qwen4_moe","hidden_size":2048}"#),
+        ("qwen4_dense", r#"{"model_type":"qwen4","hidden_size":2048}"#),
+        ("flashnext", r#"{"model_type":"qwen4_exp"}"#),
+    ];
+    for &(tag, cfg) in qsa_cases {
+        let dir = Scratch::new(&format!("ext-tool-tails-{tag}"));
+        std::fs::write(dir.0.join("config.json"), cfg).unwrap();
+        let ckpt = dir.0.to_string_lossy().into_owned();
+
+        // Default unified paged KV: session replay stays on, extend_tool_tails defaults off.
+        let mut spy_default = SpyStartup::new(vec![
+            "crucible".into(), ckpt.clone(), "--no-update-check".into(), "--no-vision".into(),
+        ]);
+        assert_eq!(main(&mut spy_default), Flow::Return(0), "{tag} default failed: {}", spy_default.stderr);
+        assert_eq!(spy_default.backend_paged_kv_pool, Some(true), "{tag} expected paged KV");
+        assert_eq!(spy_default.backend_session_replay, Some(true), "{tag} expected session replay");
+        assert_eq!(
+            spy_default.service_extend_tool_tails,
+            Some(false),
+            "{tag} unified paged KV must default extend_tool_tails off"
+        );
+
+        // Explicit --extend-tool-tails 1 still works as an opt-in override on unified paged KV.
+        let mut spy_opt_in = SpyStartup::new(vec![
+            "crucible".into(), ckpt.clone(), "--no-update-check".into(), "--no-vision".into(),
+            "--extend-tool-tails".into(), "1".into(),
+        ]);
+        assert_eq!(main(&mut spy_opt_in), Flow::Return(0), "{tag} opt-in failed: {}", spy_opt_in.stderr);
+        assert_eq!(spy_opt_in.backend_paged_kv_pool, Some(true), "{tag} opt-in expected paged KV");
+        assert_eq!(
+            spy_opt_in.service_extend_tool_tails,
+            Some(true),
+            "{tag} explicit --extend-tool-tails 1 must override unified paged default"
+        );
+    }
+
+    // Unpaged QSA cache (--short-streams > 0 with --conversation-cache-mib > 0) keeps extend_tool_tails on by default.
+    let unpaged_dir = Scratch::new("ext-tool-tails-qsa-unpaged");
+    std::fs::write(unpaged_dir.0.join("config.json"), r#"{"model_type":"qwen4_moe","hidden_size":2048}"#).unwrap();
+    let ckpt = unpaged_dir.0.to_string_lossy().into_owned();
+
+    let mut spy_unpaged = SpyStartup::new(vec![
+        "crucible".into(), ckpt.clone(), "--no-update-check".into(), "--no-vision".into(),
+        "--streams".into(), "2".into(), "--short-streams".into(), "1".into(),
+        "--short-ctx".into(), "4096".into(), "--conversation-cache-mib".into(), "2048".into(),
+    ]);
+    assert_eq!(main(&mut spy_unpaged), Flow::Return(0), "unpaged default failed: {}", spy_unpaged.stderr);
+    assert_eq!(spy_unpaged.backend_paged_kv_pool, Some(false));
+    assert_eq!(spy_unpaged.backend_session_replay, Some(true));
+    assert_eq!(
+        spy_unpaged.service_extend_tool_tails,
+        Some(true),
+        "unpaged QSA cache must keep extend_tool_tails enabled by default"
+    );
+
+    let mut spy_unpaged_off = SpyStartup::new(vec![
+        "crucible".into(), ckpt, "--no-update-check".into(), "--no-vision".into(),
+        "--streams".into(), "2".into(), "--short-streams".into(), "1".into(),
+        "--short-ctx".into(), "4096".into(), "--conversation-cache-mib".into(), "2048".into(),
+        "--extend-tool-tails".into(), "0".into(),
+    ]);
+    assert_eq!(main(&mut spy_unpaged_off), Flow::Return(0), "unpaged off failed: {}", spy_unpaged_off.stderr);
+    assert_eq!(spy_unpaged_off.service_extend_tool_tails, Some(false));
 }
