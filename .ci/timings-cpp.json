@@ -76,6 +76,7 @@
     "build/tests/hybrid_lookup_test": 26.51,
     "build/tests/inkling2_gated_ablation_test": 34.12,
     "build/tests/kv_page_pool_test": 17.38,
+    "build/tests/kv_spill_store_test": 20.0,
     "build/tests/kv_spill_thermal_test": 23.05,
     "build/tests/kv_transition_test": 12.27,
     "build/tests/lane_window_test": 4.61,

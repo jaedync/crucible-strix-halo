@@ -168,6 +168,10 @@ The control handshake checks transport agreement before opening a prompt. A dist
 
 Lane proofs share a five-second deadline bounded by the transfer deadline. A wrong proof fails immediately. A stall during payload I/O can occupy the producer for up to 60 seconds even if the decoder falls back after 12 seconds without progress. An uninterruptible kernel call or final close can outlast the application timeout.
 
+The receiver checks every digest before it commits a snapshot. After that check the lanes are empty. A client that leaves during a transfer costs only its own request: the receiver refuses the commit in the signed final frame, both sides keep their lanes open, and the next request can use remote prefill. The producer logs `PD commit refused by the receiver`.
+
+If the control link fails after the digest check, the receiver keeps its lanes open. A producer that gets no signed final frame cannot know the result, so it fences its own lanes and remote prefill stops until the restart below.
+
 A lane failure fences all four streams. The producer refuses subsequent opens before computing any rows. The decoder logs the signed fence notice once and routes new work locally until restart. If the notice was lost, the producer reports the fence at the next open. A decoder whose own lanes failed also refuses new reservations, so a producer that restarted alone does no work for it. There is no TCP payload downgrade.
 
 Stop both programs and engines and close every supervisor reference. Check the driver and obtain fresh paired endpoints before restarting. The driver's README warns that the first exchange after a previous process exits can hit a receive CRC error. Verify a small transfer on fresh endpoints before accepting work. If it fails, keep local serving or restart both sides with the default TCP configuration. Never resume from a guessed byte offset.

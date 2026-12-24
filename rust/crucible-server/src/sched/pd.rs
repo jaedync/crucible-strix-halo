@@ -1348,6 +1348,8 @@ fn prepare_mode(
     })();
     if let Err(error) = prepared {
         if !fatal(&error) {
+            // A refused commit leaves the lanes open and empty. The engine then reports a failed transfer and no fence,
+            // so the decoder keeps remote prefill on.
             let status = if transport == Transport::Usb && is_fenced(&error) { FENCED } else { REFUSED };
             let _ = send(s, &status_frame(key, &nonce, &tag, status), Instant::now() + HANDSHAKE, &mut || false);
         }
@@ -1754,6 +1756,94 @@ echo '{"event":"batch_end","op":"close"}'
         assert!(matches!(job.payload.fields.get("seed"), Some(Value::Int(42))));
         assert_eq!(crate::pyval::as_f64(job.payload.fields.get("temperature")), Some(0.7));
         assert!(!job.payload.fields.contains_key("pd_ticket"));
+    }
+
+    // The commit refusal of the receiver reaches this side as a failed transfer. It must cost only one request, also
+    // when the client left and caused it.
+    #[test]
+    fn usb4_refused_commit_keeps_remote_prefill() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct Commands(Arc<AtomicBool>);
+        impl Write for Commands {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                if String::from_utf8_lossy(bytes).contains("prefill") {
+                    self.0.store(true, Ordering::Release);
+                }
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        for client_leaves in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut cfg = loopback_config(&listener);
+            cfg.transport = Transport::Usb;
+            let key = cfg.key.clone();
+            let router = Router { config: Some(cfg.clone()), ..Default::default() };
+            let started = Arc::new(AtomicBool::new(false));
+            let mut commands = Commands(started.clone());
+            let producer = std::thread::spawn(move || {
+                let mut events = br#"{"event":"opened","request_id":1}
+{"event":"batch_end","op":"open"}
+{"event":"error","request_id":1,"recoverable":true,"error":"PD transfer failed"}
+{"event":"batch_end","op":"prefill"}
+{"event":"opened","request_id":1}
+{"event":"batch_end","op":"open"}
+{"event":"batch_end","op":"prefill","cursor":3}
+{"event":"batch_end","op":"close"}
+"#
+                .as_slice();
+                let mut serve = || {
+                    let mut stream = listener.accept().unwrap().0;
+                    prepare_mode(&mut stream, &key, false, 6, &mut commands, &mut events, Transport::Usb)
+                };
+                let refused = serve().unwrap_err();
+                assert!(!is_fenced(&refused) && !fatal(&refused), "{refused}");
+                serve().unwrap();
+            });
+            let ids = [1, 2, 3];
+            let new_job = || {
+                let fields = crate::dict! {"spec"=>0,"cache_control"=>"auto","max_tokens"=>8};
+                let (payload, _) = Payload::prepare(fields, &ids);
+                SchedJob::with_prompt(super::super::job::JobParts::new(payload.fields, 0.), payload.prompt)
+            };
+            let until = Instant::now() + Duration::from_secs(5);
+            let attempt = |job: &SchedJob, gone: &mut dyn FnMut() -> bool| {
+                std::thread::scope(|scope| {
+                    let worker = scope.spawn(|| loop {
+                        if let Some(Control::Reserve { ticket, reply, .. }) = router.control() {
+                            reply.send(Some(true)).unwrap();
+                            break ticket;
+                        }
+                        assert!(Instant::now() < until);
+                        std::thread::sleep(Duration::from_millis(2));
+                    });
+                    let prepared = cfg.prepare_job(job, &ids, 0, 3, gone);
+                    (prepared, worker.join().unwrap())
+                })
+            };
+            let job = new_job();
+            let (prepared, grant) = attempt(&job, &mut || client_leaves && started.load(Ordering::Acquire));
+            if client_leaves {
+                assert!(prepared.is_err(), "a client that left gets no local prefill");
+            } else {
+                assert!(prepared.unwrap().is_none(), "a refused transfer uses local prefill");
+            }
+            assert!(matches!(router.control(), Some(Control::Cancel(ticket)) if ticket == grant));
+            assert!(router.control().is_none() && lock(&job.pd_lease).is_none());
+            assert!(!cfg.admission.fenced.load(Ordering::Acquire), "a refusal is not a fence");
+            {
+                let queue = lock(&cfg.admission.queue);
+                assert!(queue.grants.is_empty() && queue.tickets.is_empty() && queue.retry_after.is_none());
+            }
+            let next = new_job();
+            let (prepared, grant) = attempt(&next, &mut || false);
+            let ticket = prepared.unwrap().expect("the next request uses remote prefill").fields.get("pd_ticket").cloned();
+            assert_eq!(ticket.as_ref().and_then(Value::as_str), Some(grant.as_str()));
+            assert!(lock(&next.pd_lease).is_some() && !cfg.admission.fenced.load(Ordering::Acquire));
+            producer.join().unwrap();
+        }
     }
 
     #[test]

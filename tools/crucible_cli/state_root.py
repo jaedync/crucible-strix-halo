@@ -14,6 +14,8 @@ IDENTITY = re.compile(r"^[0-9a-f]{16}-[0-9a-f]{16}-[0-9a-f]{16}$")
 PAGED_DIR = "kv_pages_v1"
 PAGED_IDENTITY = re.compile(r"^[0-9a-f]{32}$")
 LEDGER = "write-ledger"
+# The ledger of the paged engines, its lock file and the staging file of a killed engine (engine/runtime/kv_write_ledger.h).
+PAGED_LEDGER = re.compile(r"write-ledger(\.lock|\.tmp\.[0-9]+)?\Z")
 # A system folder and every folder inside it.
 SYSTEM_TREES = ("/etc", "/usr", "/proc", "/sys", "/dev", "/boot", "/efi", "/bin", "/sbin", "/lib", "/lib32", "/lib64",
                 "/var/lib")
@@ -195,7 +197,7 @@ def paged_dir_problem(paged_dir, uid=None):
         except OSError:
             foreign.append(name)
             continue
-        is_ledger = name == LEDGER and stat.S_ISREG(st.st_mode)
+        is_ledger = bool(PAGED_LEDGER.match(name)) and stat.S_ISREG(st.st_mode)
         is_ident = bool(PAGED_IDENTITY.match(name)) and stat.S_ISDIR(st.st_mode)
         if not (is_ledger or is_ident):
             foreign.append(name)
