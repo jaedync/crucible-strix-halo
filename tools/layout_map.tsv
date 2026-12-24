@@ -132,6 +132,7 @@ engine/prefill_engine.inc	engine/runtime/prefill_engine.inc	runtime	Fragment ins
 engine/prefill_front_check.h	engine/runtime/prefill_front_check.h	runtime	Engine-order check for MoE prefill tiles.	
 engine/prefill_hc.h	engine/layers/prefill_hc.h	layers	Prefill HC kernels.	
 engine/prefill_interleave.h	engine/runtime/prefill_interleave.h	runtime	Decode passes between prefill layers.	
+engine/runtime/prefill_adapt.h	engine/runtime/prefill_adapt.h	runtime	Context-aware contended prefill chunk size and interleave cadence.	New file.
 engine/prefill_items.h	engine/exl3/prefill_items.h	exl3	Input-transform item arithmetic.	
 engine/prefill_launch.h	engine/model/flashnext/prefill_launch.h	model/flashnext	Prefill row schedule constants.	Could be runtime/; kernels/prefill_moe.h includes it.
 engine/prefill_linear.h	engine/exl3/prefill_linear.h	exl3	Batched EXL3 prefill plans.	

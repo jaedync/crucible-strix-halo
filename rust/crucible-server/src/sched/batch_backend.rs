@@ -89,6 +89,37 @@ pub(super) fn interleave_event_capacity(base: usize, every: i64, layers: i64) ->
     base.max(32 + PASS_EVENTS * interleave_passes(every, layers))
 }
 
+fn apply_prefix_admission(
+    batch: &mut Batch,
+    check: &ReadyCheck,
+    options: &BatchOptions,
+    shared: &Shared,
+    exact_mode: bool,
+) {
+    let (prefix_grid, prefix_min_cut) = shared.config().policy().prefix_admission_plan(
+        options.conversation_cache_mib,
+        batch.kv_pool_op,
+        check.streams,
+        check.prefill_rows,
+        exact_mode,
+    );
+    batch.prefix_grid = prefix_grid;
+    batch.prefix_min_cut = prefix_min_cut;
+}
+
+fn apply_prefill_interleave(batch: &mut Batch, check: &ReadyCheck, options: &BatchOptions, shared: &Shared) {
+    batch.prefill_interleave = if check.prefill_interleave { options.prefill_interleave } else { 0 };
+    batch.interleave_min_rows = options.interleave_min_rows;
+    if batch.prefill_interleave != 0 {
+        let mut cfg = shared.config_mut();
+        cfg.event_capacity = interleave_event_capacity(
+            cfg.event_capacity,
+            prefill_interleave_capacity_every(batch.prefill_interleave),
+            cfg.model.layers,
+        );
+    }
+}
+
 impl Default for BatchOptions {
     fn default() -> Self {
         BatchOptions {
@@ -603,31 +634,14 @@ impl BatchedEngineBackend {
         batch.kv_pool_op = shared.config().kv_pool_op;
         batch.kv_pool_release_op = shared.config().kv_pool_release_op;
         let exact_mode = environ.get("CRUCIBLE_EXACT").is_some_and(|v| v == "1");
-        let (prefix_grid, prefix_min_cut) = shared.config().policy().prefix_admission_plan(
-            options.conversation_cache_mib,
-            batch.kv_pool_op,
-            check.streams,
-            check.prefill_rows,
-            exact_mode,
-        );
-        batch.prefix_grid = prefix_grid;
-        batch.prefix_min_cut = prefix_min_cut;
+        apply_prefix_admission(&mut batch, &check, &options, &shared, exact_mode);
         batch.prefill_batch_op = check.prefill_batch;
         batch.prefill_batch_rows = check.prefill_batch_rows;
         batch.streams = check.streams;
         batch.output_timeout = options.output_timeout;
         batch.packed_op = options.packed_op.clone();
         batch.pack_enter = plan.pack_enter;
-        batch.prefill_interleave = if check.prefill_interleave { options.prefill_interleave } else { 0 };
-        batch.interleave_min_rows = options.interleave_min_rows;
-        if batch.prefill_interleave != 0 {
-            let mut cfg = shared.config_mut();
-            cfg.event_capacity = interleave_event_capacity(
-                cfg.event_capacity,
-                prefill_interleave_capacity_every(batch.prefill_interleave),
-                cfg.model.layers,
-            );
-        }
+        apply_prefill_interleave(&mut batch, &check, &options, &shared);
         batch.packed_rows = environ.get("CRUCIBLE_PACKED_ROWS").cloned().unwrap_or_default();
         batch.spec_span = spec_span_rows(environ.get("CRUCIBLE_SPEC_SPAN").map(String::as_str).unwrap_or(""));
         batch.state_disk = check.state_disk;
