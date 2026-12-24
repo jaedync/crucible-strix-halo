@@ -10,6 +10,7 @@ import inspect
 import json
 import os
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -70,7 +71,9 @@ class Machine:
 
     def run(self):
         s = settings_mod.build(self.repo, self.host, **self.settings)
-        with mock.patch.object(doctor, "release_engine", lambda repo: self.release):
+        # The disk-speed line shows a local date: UTC gives the same date in each time zone.
+        with mock.patch.object(doctor, "release_engine", lambda repo: self.release), \
+                mock.patch.object(time, "localtime", time.gmtime):
             checks = doctor.run_checks(self.host, s, **self.checks)
             fails = doctor.start_failures(self.host, s)
             record = self.t / "check.json"
@@ -83,6 +86,7 @@ class Machine:
 def healthy(t):
     m = Machine(t)
     make_snapshot(hub_of(m.host.env), "flash-next")
+    (m.host.home / ".cache").chmod(0o700)   # a umask of 0000 must not change the verdict of the state folder
     add_engine(m.repo, "flashnext")
     put(m.repo / ".venv/bin/python", "#!/bin/sh\n")
     put(m.host.proc / "sys/vm/max_map_count", "1048576\n")
@@ -278,9 +282,12 @@ class DoctorContractTest(unittest.TestCase):
     def setUpClass(cls):
         cls.golden = json.loads(GOLDEN.read_text())
         if os.environ.get("UPDATE_DOCTOR_GOLDEN"):
+            gone = [name for name in cls.golden["api"] if not hasattr(doctor, name)]
+            if gone:
+                raise AssertionError(f"doctor lost {', '.join(gone)}: put them back, or remove them from {GOLDEN.name} by hand")
             fixes = {}
             scenarios = {name: run_scenario(make, fixes) for name, make in SCENARIOS.items()}
-            api = {name: describe(name) for name in cls.golden["api"] if hasattr(doctor, name)}
+            api = {name: describe(name) for name in cls.golden["api"]}
             cls.golden = {"api": api, "fixes": dict(sorted(fixes.items())), "scenarios": scenarios}
             GOLDEN.write_text(json.dumps(cls.golden, indent=1) + "\n")
 

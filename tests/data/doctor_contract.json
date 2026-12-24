@@ -193,7 +193,7 @@
     "{\"id\": \"disk-models\", \"title\": \"Disk space for the model\", \"status\": \"pass\", \"detail\": \"the model is on the disk already\", \"blocks\": [], \"fix\": \"\"}",
     "{\"id\": \"disk-state\", \"title\": \"Disk space for the conversation cache\", \"status\": \"pass\", \"detail\": \"2000.0 GB free; limit 200 GiB\", \"blocks\": [], \"fix\": \"\"}",
     "{\"id\": \"state-dir\", \"title\": \"State folder\", \"status\": \"pass\", \"detail\": \"<HOME>/.cache/crucible/states\", \"blocks\": [], \"fix\": \"\"}",
-    "{\"id\": \"disk-speed\", \"title\": \"Disk speed of the state folder\", \"status\": \"pass\", \"detail\": \"write 3000 MB/s, read 5000 MB/s (measured 1969-12-31); at this read rate a 100K-token state (2.8 GB) in about 0.6 s\", \"blocks\": [], \"fix\": \"\"}",
+    "{\"id\": \"disk-speed\", \"title\": \"Disk speed of the state folder\", \"status\": \"pass\", \"detail\": \"write 3000 MB/s, read 5000 MB/s (measured 1970-01-01); at this read rate a 100K-token state (2.8 GB) in about 0.6 s\", \"blocks\": [], \"fix\": \"\"}",
     "{\"id\": \"nvme-health\", \"title\": \"NVMe SMART health\", \"status\": \"skip\", \"detail\": \"no readable sysfs hwmon or SMART log for nvme0\", \"blocks\": [], \"fix\": \"\"}",
     "{\"id\": \"nvme-read-rate\", \"title\": \"NVMe sequential read rate\", \"status\": \"pass\", \"detail\": \"read 6,400 MB/s (6.40 GB/s) over 128 MiB from a.safetensors (O_DIRECT)\", \"blocks\": [], \"fix\": \"\"}",
     "{\"id\": \"port\", \"title\": \"Port 8790 is free\", \"status\": \"pass\", \"detail\": \"127.0.0.1:8790\", \"blocks\": [], \"fix\": \"\"}",
@@ -213,7 +213,7 @@
     },
     "out": "bfdf932c8313"
    },
-   "text": "c09027ad9a87"
+   "text": "b8ad6fd82dbb"
   },
   "paged_model_with_release": {
    "checks": [
@@ -788,7 +788,7 @@
     "{\"id\": \"disk-models\", \"title\": \"Disk space for the model\", \"status\": \"pass\", \"detail\": \"2000.0 GB free; flash-next needs about 110 GB\", \"blocks\": [], \"fix\": \"\"}",
     "{\"id\": \"disk-state\", \"title\": \"Disk space for the conversation cache\", \"status\": \"pass\", \"detail\": \"2000.0 GB free; limit 200 GiB\", \"blocks\": [], \"fix\": \"\"}",
     "{\"id\": \"state-dir\", \"title\": \"State folder\", \"status\": \"pass\", \"detail\": \"<HOME>/.cache/crucible/states\", \"blocks\": [], \"fix\": \"\"}",
-    "{\"id\": \"disk-speed\", \"title\": \"Disk speed of the state folder\", \"status\": \"warn\", \"detail\": \"write 200 MB/s, read 450 MB/s (measured 1969-12-31); at this read rate a 100K-token state (2.8 GB) in about 6.2 s; slower than 500 MB/s write or 1000 MB/s read: turns that come back start slowly, and full write queues refuse states\", \"blocks\": [], \"fix\": \"c3adabe4ace9\"}",
+    "{\"id\": \"disk-speed\", \"title\": \"Disk speed of the state folder\", \"status\": \"warn\", \"detail\": \"write 200 MB/s, read 450 MB/s (measured 1970-01-01); at this read rate a 100K-token state (2.8 GB) in about 6.2 s; slower than 500 MB/s write or 1000 MB/s read: turns that come back start slowly, and full write queues refuse states\", \"blocks\": [], \"fix\": \"c3adabe4ace9\"}",
     "{\"id\": \"nvme-health\", \"title\": \"NVMe SMART health\", \"status\": \"warn\", \"detail\": \"nvme0 temperature 72.5 C (Composite) reaches 70 C warning threshold; nvme0 endurance 93% used (warning at 90%); nvme0 reports media errors 3; nvme0 recorded 14 min at warning temp; nvme0 recorded 2 min at critical temp; nvme0 critical warning bitmask 0x1 [nvme0 (Test NVMe 4TB): 72.5 C (Composite), 93% used, media errors 3, warning/critical temp time 14/2 min, critical warning 0x1 (nvme)]\", \"blocks\": [], \"fix\": \"1ba3a537c2f6\"}",
     "{\"id\": \"nvme-read-rate\", \"title\": \"NVMe sequential read rate\", \"status\": \"warn\", \"detail\": \"read 320 MB/s (0.32 GB/s) over 128 MiB from a.safetensors (buffered); below 1,000 MB/s (1.0 GB/s) NVMe floor\", \"blocks\": [], \"fix\": \"50c29cd6d29e\"}",
     "{\"id\": \"port\", \"title\": \"Port 8790 is free\", \"status\": \"pass\", \"detail\": \"127.0.0.1:8790\", \"blocks\": [], \"fix\": \"\"}",
@@ -814,7 +814,7 @@
     },
     "out": "b7889bac5b86"
    },
-   "text": "8420aa23d86b"
+   "text": "f95819c87423"
   },
   "smartctl": {
    "checks": [
@@ -844,7 +844,7 @@
     "{\"id\": \"disk-models\", \"title\": \"Disk space for the model\", \"status\": \"pass\", \"detail\": \"2000.0 GB free; flash-next needs about 110 GB\", \"blocks\": [], \"fix\": \"\"}",
     "{\"id\": \"disk-state\", \"title\": \"Disk space for the conversation cache\", \"status\": \"pass\", \"detail\": \"2000.0 GB free; limit 200 GiB\", \"blocks\": [], \"fix\": \"\"}",
     "{\"id\": \"state-dir\", \"title\": \"State folder\", \"status\": \"pass\", \"detail\": \"<HOME>/.cache/crucible/states\", \"blocks\": [], \"fix\": \"\"}",
-    "{\"id\": \"disk-speed\", \"title\": \"Disk speed of the state folder\", \"status\": \"warn\", \"detail\": \"write 200 MB/s, read 450 MB/s (measured 1969-12-31); at this read rate a 100K-token state (2.8 GB) in about 6.2 s; slower than 500 MB/s write or 1000 MB/s read: turns that come back start slowly, and full write queues refuse states\", \"blocks\": [], \"fix\": \"c3adabe4ace9\"}",
+    "{\"id\": \"disk-speed\", \"title\": \"Disk speed of the state folder\", \"status\": \"warn\", \"detail\": \"write 200 MB/s, read 450 MB/s (measured 1970-01-01); at this read rate a 100K-token state (2.8 GB) in about 6.2 s; slower than 500 MB/s write or 1000 MB/s read: turns that come back start slowly, and full write queues refuse states\", \"blocks\": [], \"fix\": \"c3adabe4ace9\"}",
     "{\"id\": \"nvme-health\", \"title\": \"NVMe SMART health\", \"status\": \"warn\", \"detail\": \"nvme0 temperature 72.5 C (Composite) reaches 70 C warning threshold; nvme0 SMART health status failed [nvme0 (Test NVMe 4TB): 72.5 C (Composite), 5% used, media errors 0, SMART status failed (smartctl)]\", \"blocks\": [], \"fix\": \"1ba3a537c2f6\"}",
     "{\"id\": \"nvme-read-rate\", \"title\": \"NVMe sequential read rate\", \"status\": \"warn\", \"detail\": \"read 320 MB/s (0.32 GB/s) over 128 MiB from a.safetensors (buffered); below 1,000 MB/s (1.0 GB/s) NVMe floor\", \"blocks\": [], \"fix\": \"50c29cd6d29e\"}",
     "{\"id\": \"port\", \"title\": \"Port 8790 is free\", \"status\": \"pass\", \"detail\": \"127.0.0.1:8790\", \"blocks\": [], \"fix\": \"\"}",
@@ -870,7 +870,7 @@
     },
     "out": "b7889bac5b86"
    },
-   "text": "422780a6f582"
+   "text": "27662d3e5554"
   },
   "server_runs": {
    "checks": [
@@ -1079,7 +1079,7 @@
     "{\"id\": \"acpi-profile\", \"title\": \"ACPI platform power profile\", \"status\": \"skip\", \"detail\": \"/sys/firmware/acpi/platform_profile is not exposed on this host\", \"blocks\": [], \"fix\": \"\"}",
     "{\"id\": \"disk-models\", \"title\": \"Disk space for the model\", \"status\": \"pass\", \"detail\": \"2000.0 GB free; deepseek needs about 328 GB\", \"blocks\": [], \"fix\": \"\"}",
     "{\"id\": \"state-dir\", \"title\": \"State folder\", \"status\": \"skip\", \"detail\": \"the conversation cache stays in memory (--no-state-dir)\", \"blocks\": [], \"fix\": \"\"}",
-    "{\"id\": \"disk-speed\", \"title\": \"Disk speed of the model folder\", \"status\": \"warn\", \"detail\": \"write 200 MB/s, read 450 MB/s (measured 1969-12-31); NVMe Engram streams model tables from this disk; slower than 500 MB/s write or 1000 MB/s read: turns that come back start slowly, and full write queues refuse states\", \"blocks\": [], \"fix\": \"b3e77b2e3978\"}",
+    "{\"id\": \"disk-speed\", \"title\": \"Disk speed of the model folder\", \"status\": \"warn\", \"detail\": \"write 200 MB/s, read 450 MB/s (measured 1970-01-01); NVMe Engram streams model tables from this disk; slower than 500 MB/s write or 1000 MB/s read: turns that come back start slowly, and full write queues refuse states\", \"blocks\": [], \"fix\": \"b3e77b2e3978\"}",
     "{\"id\": \"nvme-health\", \"title\": \"NVMe SMART health\", \"status\": \"skip\", \"detail\": \"/proc/mounts is not available on this host\", \"blocks\": [], \"fix\": \"\"}",
     "{\"id\": \"nvme-read-rate\", \"title\": \"NVMe sequential read rate\", \"status\": \"skip\", \"detail\": \"read-rate probe is not available on this host\", \"blocks\": [], \"fix\": \"\"}",
     "{\"id\": \"port\", \"title\": \"Port 8790 is free\", \"status\": \"pass\", \"detail\": \"127.0.0.1:8790\", \"blocks\": [], \"fix\": \"\"}",
@@ -1105,7 +1105,7 @@
     },
     "out": "f51370873e55"
    },
-   "text": "b1fa7826ebe3"
+   "text": "35dbe5ba85ee"
   },
   "damaged_release": {
    "checks": [
