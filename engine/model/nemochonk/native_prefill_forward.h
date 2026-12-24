@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Native lossless BF16 Huffman and MXFP8 TileProduct prefill schedule and stream overlap.
 #pragma once
+#include "kernels/native_scan.h"
 
 namespace crucible::nemochonk {
 namespace native_prefill_detail {
@@ -73,6 +74,15 @@ inline bool Network::UseNativeBf16(int m) const noexcept {
 inline void Network::RunNativeGdpScan(const RecurrentWeights& w, kernels::GdpRows io, int m, int layer, bool compact) {
   native_prefill_detail::EventTimer tm(native_prefill_.profile ? &native_prefill_.profile->fused_scan_ms : nullptr);
   const auto state = gpu::State(slot_->live.Data(), layer, false);
+  if (!io.key && m % 128 == 0) {
+    auto* panel = reinterpret_cast<uint16_t*>(a_->gpu.prepared);
+    if (compact) {
+      HIP_OK(kernels::native_scan::LaunchScanPanel<true>(nullptr, m, w.params, io, panel, state));
+    } else {
+      HIP_OK(kernels::native_scan::LaunchScanPanel<false>(nullptr, m, w.params, io, panel, state));
+    }
+    return;
+  }
   if (compact) HIP_OK(kernels::LaunchGdpParallel<true>(nullptr, m, w.params, io, state));
   else if (m >= kernels::gdp_detail::kScanTile) HIP_OK(kernels::LaunchGdpParallel<false>(nullptr, m, w.params, io, state));
   else HIP_OK(kernels::LaunchGdpPrefill(nullptr, m, w.params, io, state));
@@ -116,14 +126,23 @@ inline void Network::NativeRecurrent(const RecurrentWeights& w, int m, int layer
     {
       native_prefill_detail::EventTimer tm(&prof->tile_gdp_ms);
       if (compact)
-        HIP_OK((kernels::g64::MultiplyTiles<256, true, true>(
+        HIP_OK((kernels::native_scan::MultiplyTiles3Bank<true, true>(
             packed, Tiles(), reinterpret_cast<uint16_t*>(a_->expert_mid), 18432, 3072, m)));
       else
-        HIP_OK((kernels::g64::MultiplyTiles<256, true, false>(
+        HIP_OK((kernels::native_scan::MultiplyTiles3Bank<true, false>(
             packed, Tiles(), a_->expert_mid, 18432, 3072, m)));
     }
   } else {
-    HIP_OK(np::ProjectHuffmanGdpTiles(w.q, w.k, w.v, w.gate, packed, a_->expert_mid, m, Tiles(), compact));
+    HIP_OK(np::ExpandHuffman<3072>(w.q, Tiles()));
+    HIP_OK(np::ExpandHuffman<3072>(w.k, Tiles() + np::kGdpQRows * 3072));
+    HIP_OK(np::ExpandHuffman<3072>(w.v, Tiles() + np::kGdpVRowOffset * 3072));
+    HIP_OK(np::ExpandHuffman<3072>(w.gate, Tiles() + np::kGdpGateRowOffset * 3072));
+    if (compact)
+      HIP_OK((kernels::native_scan::MultiplyTiles3Bank<true, true>(
+          packed, Tiles(), reinterpret_cast<uint16_t*>(a_->expert_mid), 18432, 3072, m)));
+    else
+      HIP_OK((kernels::native_scan::MultiplyTiles3Bank<true, false>(
+          packed, Tiles(), a_->expert_mid, 18432, 3072, m)));
   }
 
   const kernels::GdpRows io{a_->expert_mid, a_->routing, a_->heads, kernels::kGdpInput,
@@ -162,7 +181,7 @@ inline void Network::NativeRecurrent(const RecurrentWeights& w, int m, int layer
   }
 
   auto* out_packed = reinterpret_cast<uint16_t*>(a_->gpu.prepared);
-  {
+  if (m % 128 != 0) {
     native_prefill_detail::EventTimer tm(prof ? &prof->pack_input_ms : nullptr);
     HIP_OK(kernels::g64::PackInput<1536>(a_->heads, out_packed, m));
   }
@@ -321,15 +340,24 @@ inline void Network::NativeAttention(const AttentionWeights& w, int m, int pos, 
     return;
   }
 
+  const bool native_attend = !exact_ && prefill_ && layer != kDsa && !fork_.Branched();
+  const bool dsa_panel = native_attend && use_mx8 && m >= native_prefill_.mx8_tile_min && m % 128 == 0;
   {
     native_prefill_detail::EventTimer tm(prof ? &prof->dsa_attend_ms : nullptr);
-    slot_->kv[layer].Attend(&a_->gpu.attention, a_->q, a_->k, a_->v, a_->iq, a_->ik, a_->iw, a_->heads,
-                            pos, m, layer == kDsa, exact_, prefill_, Tiles(),
-                            layer == kDsa ? draft_fork_ : fork_);
+    if (native_attend) {
+      slot_->kv[layer].AttendNative(&a_->gpu.attention, a_->q, a_->k, a_->v, a_->iq, a_->ik, a_->iw,
+                                    a_->heads, dsa_panel ? reinterpret_cast<uint16_t*>(a_->heads) : nullptr,
+                                    pos, m, Tiles(), 512);
+    } else {
+      slot_->kv[layer].Attend(&a_->gpu.attention, a_->q, a_->k, a_->v, a_->iq, a_->ik, a_->iw, a_->heads,
+                              pos, m, layer == kDsa, exact_, prefill_, Tiles(),
+                              layer == kDsa ? draft_fork_ : fork_);
+    }
   }
   if (use_mx8) {
     if (m >= native_prefill_.mx8_tile_min) {
-      {
+      auto* heads_packed = dsa_panel ? reinterpret_cast<uint16_t*>(a_->heads) : packed;
+      if (!dsa_panel) {
         native_prefill_detail::EventTimer tm(prof ? &prof->pack_input_ms : nullptr);
         HIP_OK((kernels::g64::PackInput<4096, true>(a_->heads, packed, m)));
       }
@@ -339,7 +367,8 @@ inline void Network::NativeAttention(const AttentionWeights& w, int m, int pos, 
       }
       {
         native_prefill_detail::EventTimer tm(prof ? &prof->tile_dsa_ms : nullptr);
-        HIP_OK(np::ProjectMx8Tiles(w.out.mx, packed, a_->update, m, Tiles(), true));
+        HIP_OK((kernels::native_scan::MultiplyTiles3Bank<true, false>(
+            heads_packed, Tiles(), a_->update, w.out.mx.n, w.out.mx.k, m)));
       }
     } else if (m > 8 && kernels::brief::DenseFits(m, 4096)) {
       HIP_OK(np::ProjectMx8Short(w.out.mx, Prepare(a_->heads, m * 4096), a_->update, m));
