@@ -640,7 +640,7 @@ class NemoServe final : public ServeBackend {
     else {
       const auto& pre_slot = Active(cmd.id, true);
       const bool contended = !cmd.ids.empty() || HasActiveDecoder(cmd.id);
-      const size_t chunk_rows = layout_.PrefillChunkRows(contended, !cmd.ids.empty());
+      const size_t chunk_rows = layout_.PrefillChunkRows(contended, !cmd.ids.empty(), int(pre_slot.cursor));
       const bool partial = pre_slot.prompt - pre_slot.cursor > chunk_rows;
       PartCallback part;
       std::vector<uint64_t> live_decoders = cmd.ids;

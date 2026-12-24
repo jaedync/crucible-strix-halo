@@ -1024,6 +1024,47 @@ void CheckUncontendedMultiSlotPrefill() {
   assert(session.Prefill(3,{},0,{}).empty() && model.banks[model.selected].end==full);
   assert(session.Prefill(3,{},0,{}).back().kind==CRUCIBLE_EVENT_DONE && model.banks[model.selected].end==full+150);
 }
+void CheckAdaptivePrefillPolicy() {
+  using crucible::AdaptiveContendedPrefillRows;
+  using crucible::AdaptivePrefillInterleave;
+  using crucible::PrefillInterleaveCapacityEvery;
+  // Solo / short-context / exact grids keep the advertised size.
+  assert(AdaptiveContendedPrefillRows(2048, 0) == 2048);
+  assert(AdaptiveContendedPrefillRows(2048, 99999) == 2048);
+  assert(AdaptiveContendedPrefillRows(2048, 100000) == 2048);
+  assert(AdaptiveContendedPrefillRows(256, 400000) == 256);
+  assert(AdaptiveContendedPrefillRows(512, 400000) == 512);
+  // Long context: 2048 * 100000 / pos, floored at 512 and aligned to 16.
+  assert(AdaptiveContendedPrefillRows(2048, 200000) == 1024);
+  assert(AdaptiveContendedPrefillRows(2048, 300000) == 672);
+  assert(AdaptiveContendedPrefillRows(2048, 400000) == 512);
+  assert(AdaptiveContendedPrefillRows(2048, 524288) == 512);
+  for (int pos : {100000, 150000, 200000, 300000, 400000, 524288}) {
+    const int rows = AdaptiveContendedPrefillRows(2048, pos);
+    assert(rows >= 512 && rows <= 2048 && rows % 16 == 0);
+  }
+  assert(AdaptivePrefillInterleave(0, 400000) == 0);
+  assert(AdaptivePrefillInterleave(1, 400000) == 1);
+  assert(AdaptivePrefillInterleave(10, 99999) == 10);
+  assert(AdaptivePrefillInterleave(10, 200000) == 5);
+  assert(AdaptivePrefillInterleave(10, 300000) == 3);
+  assert(AdaptivePrefillInterleave(10, 400000) == 2);
+  assert(AdaptivePrefillInterleave(10, 524288) == 2);
+  assert(PrefillInterleaveCapacityEvery(0) == 0);
+  assert(PrefillInterleaveCapacityEvery(1) == 1);
+  assert(PrefillInterleaveCapacityEvery(10) == 2);
+
+  const SessionInfo nano{4, 524288, 2048, 4096};
+  assert(nano.PrefillChunkRows(false, true, 400000) == 4096);
+  assert(nano.PrefillChunkRows(true, true, 0) == 2048);
+  assert(nano.PrefillChunkRows(true, true, 200000) == 1024);
+  assert(nano.PrefillChunkRows(true, true, 400000) == 512);
+  assert(nano.PrefillChunkRows(true, false, 400000) == 512);
+  const SessionInfo exact{4, 524288, 256, 256};
+  assert(exact.PrefillChunkRows(false, true, 400000) == 256);
+  assert(exact.PrefillChunkRows(true, true, 400000) == 256);
+  std::puts("NemoChonk adaptive contended prefill policy test passed");
+}
 void CheckBoundedClose() {
   struct Replay : Packed {
     bool NeedsRebase() const override { return true; }
@@ -4851,6 +4892,7 @@ int main(int argc,char** argv) {
   CheckLayerBoundaryInterleave();
   CheckPagedLayerInterleavePinning();
   CheckUncontendedMultiSlotPrefill();
+  CheckAdaptivePrefillPolicy();
   CheckBoundedClose();
   CheckLiveChoice();
   CheckSharedCache();

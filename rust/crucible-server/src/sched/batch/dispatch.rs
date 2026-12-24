@@ -8,8 +8,8 @@ use crate::sched::error::SchedResult;
 use crate::sched::job::SchedJob;
 use crate::sched::lines;
 use crate::sched::scheduler::{
-    choose_with, encoder_rows, interleave_passes, packed_mode, Action, ChooseOptions, PendingPrefill,
-    BURST_SHORT_ROWS, ENCODER_SLICE_BAND, PASS_EVENTS,
+    adaptive_contended_prefill_rows, adaptive_prefill_interleave, choose_with, encoder_rows, interleave_passes,
+    packed_mode, Action, ChooseOptions, PendingPrefill, BURST_SHORT_ROWS, ENCODER_SLICE_BAND, PASS_EVENTS,
 };
 use crate::sched::sync::lock;
 use crucible_chat::Value;
@@ -85,14 +85,23 @@ impl Batch {
         let mut rows = 0;
         if let Some(grid) = self.prefill_rows {
             // Rows 0 is the engine's small-row path, which uses kMaxRows chunks.
-            let chunk = if grid == 0 { SMALL_ROW_CHUNK } else { grid };
+            let mut chunk = if grid == 0 { SMALL_ROW_CHUNK } else { grid };
+            // NemoChonk shrinks contended layer-interleave chunks as the prefix grows.
+            // Solo prefill and exact/small grids keep the advertised size.
+            if grid > 512 && self.shared.config().policy().validates_nano_ready_layout {
+                let contended =
+                    self.active.iter().any(|(other, entry)| *other != id && entry.ready && !entry.job.is_cancelled());
+                if contended {
+                    chunk = adaptive_contended_prefill_rows(grid, prefilled);
+                }
+            }
             rows = chunk.min(total - prefilled).max(0);
         }
         let mut payload = crate::dict! {"op" => "prefill", "request_id" => id_value(id)};
         let decoders = self.interleave_decoders(id, rows)?;
         if !decoders.is_empty() {
             payload.insert("request_ids".into(), ids_value(&decoders));
-            payload.insert("every".into(), Value::Int(self.prefill_interleave));
+            payload.insert("every".into(), Value::Int(adaptive_prefill_interleave(self.prefill_interleave, prefilled)));
         }
         self.prefill_cursor = None;
         self.prefill_copied = 0;
@@ -171,13 +180,15 @@ impl Batch {
         if self.prefill_interleave == 0 || rows <= SMALL_ROW_CHUNK || rows < self.interleave_min_rows {
             return Ok(vec![]);
         }
+        let context_pos = self.active.get(&id).map(|entry| entry.prefilled).unwrap_or(0);
+        let every = adaptive_prefill_interleave(self.prefill_interleave, context_pos);
         // Multi-pass layer-boundary interleave needs queue room for every pass of this chunk.
         // Only the legacy 512-row exact/fallback Nano grid runs a single pre-chunk verify pass.
         let nano_single_pass = self.shared.config().policy().single_pass_interleave(self.prefill_rows);
         let need = if nano_single_pass {
             PASS_EVENTS
         } else {
-            PASS_EVENTS * interleave_passes(self.prefill_interleave, self.model_layers)
+            PASS_EVENTS * interleave_passes(every, self.model_layers)
         };
         let ready = self.ready()?;
         let decoders: Vec<u64> = ready

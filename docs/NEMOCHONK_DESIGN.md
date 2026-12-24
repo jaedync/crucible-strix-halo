@@ -200,8 +200,19 @@ Only committed rows appear in the logit API. An interrupted pass publishes zero 
 The draft uses the last committed row of its own slot.
 
 With multiple slots, the engine processes up to 4,096 prompt rows when no other slot decodes.
-With an active decoder, it processes up to 512 rows. Exact mode limits both sizes to 256 rows.
-An interleaved command runs one decode pass before that chunk. It never interrupts a speculative update.
+With an active decoder and layer-boundary interleave, it processes up to 2,048 rows while the prefix is below 100,000 tokens.
+Above that prefix length the contended chunk shrinks as `max(512, align16(2048 * 100000 / prefix))`, so a 200k chunk is 1,024 rows and a 400k chunk is 512 rows.
+The same prefix length tightens `--prefill-interleave N` to `max(2, N * 100000 / prefix)` when `N > 1`.
+`--prefill-interleave 0` stays off and `--prefill-interleave 1` stays 1.
+When no slot is decoding, the engine keeps the full 4,096-row cold-prefill grid.
+Exact mode limits both sizes to 256 rows and does not use layer-boundary interleave.
+A contended chunk without interleave stays capped at 512 rows.
+An interleaved command can run decode passes between layers of that chunk. It never interrupts a speculative update.
+
+Pending prefills use shortest-remaining-first between chunks.
+A warm turn with tens to a few hundred new tokens therefore runs before a cold 100k–300k prefill that is waiting for its next chunk.
+Aging still admits a long prefill after `1 + 2 * rows / rate` seconds without progress, so a huge prompt is not starved.
+The in-flight chunk still finishes before the scheduler can switch; the adaptive chunk size bounds that wait at long context.
 
 With interleaving enabled, the server can give the only active decoder extra steps when it has at most 512 tokens left.
 This applies to the default 512-row grid when all pending prompts have more than 4,096 rows left and none is a continuation.

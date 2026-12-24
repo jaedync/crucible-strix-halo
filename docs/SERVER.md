@@ -536,6 +536,9 @@ For text-only servers, the default body limit is at least 16 MiB and scales at 1
 Without `--streams`, the server uses the batch worker with one stream (`--streams 1`).
 It processes one request at a time. The remaining requests wait in a queue.
 `--streams N` (1 to 8) runs up to N requests at once.
+`--prefill-interleave LAYERS` (default 10) runs decode passes inside another request's prompt chunk.
+`0` turns that overlap off. Above a 100,000-token prefix the server may tighten the interval, and NemoChonk may shrink the contended chunk, so a long prefill does not stall decode for one to two seconds.
+Solo prefill keeps the full chunk grid. `--interleave-min-rows` (default 300) skips decode passes on shorter chunks.
 `--serial` selects the serial worker. Do not use `--serial` with `--streams`. The serial worker has a FIFO queue with a limit of 64 waiting requests.
 The batch worker refuses `draft_head` `full`, `draft_adapt` 1 and `draft_q` 0 with HTTP 400. Only `--serial` accepts them.
 A full queue returns HTTP 503.

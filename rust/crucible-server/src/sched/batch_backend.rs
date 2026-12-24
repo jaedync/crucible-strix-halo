@@ -14,7 +14,9 @@ use super::job::SchedJob;
 use super::lines::{self, int_of, LineSink, StderrSink};
 use super::link::{EngineLink, SubprocessLink};
 use super::memory_fit::{self, MemoryFit};
-use super::scheduler::{interleave_passes, INTERLEAVE_MIN_ROWS, MODEL_LAYERS, PASS_EVENTS};
+use super::scheduler::{
+    interleave_passes, prefill_interleave_capacity_every, INTERLEAVE_MIN_ROWS, MODEL_LAYERS, PASS_EVENTS,
+};
 use super::sync::{lock, Event};
 use crate::error::{ApiError, Res};
 use crate::request::{Request, MTP_WINDOW};
@@ -197,7 +199,7 @@ pub fn plan(o: &BatchOptions) -> SchedResult<Plan> {
         return bad("Use interleave minimum rows within 0..4096.");
     }
     let event_capacity = if o.prefill_interleave != 0 {
-        32 + PASS_EVENTS * interleave_passes(o.prefill_interleave, MODEL_LAYERS)
+        32 + PASS_EVENTS * interleave_passes(prefill_interleave_capacity_every(o.prefill_interleave), MODEL_LAYERS)
     } else {
         32
     };
@@ -620,8 +622,11 @@ impl BatchedEngineBackend {
         batch.interleave_min_rows = options.interleave_min_rows;
         if batch.prefill_interleave != 0 {
             let mut cfg = shared.config_mut();
-            cfg.event_capacity =
-                interleave_event_capacity(cfg.event_capacity, batch.prefill_interleave, cfg.model.layers);
+            cfg.event_capacity = interleave_event_capacity(
+                cfg.event_capacity,
+                prefill_interleave_capacity_every(batch.prefill_interleave),
+                cfg.model.layers,
+            );
         }
         batch.packed_rows = environ.get("CRUCIBLE_PACKED_ROWS").cloned().unwrap_or_default();
         batch.spec_span = spec_span_rows(environ.get("CRUCIBLE_SPEC_SPAN").map(String::as_str).unwrap_or(""));

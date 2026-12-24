@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "../runtime/constraint.h"
+#include "../runtime/prefill_adapt.h"
 #include "../runtime/tenant.h"
 #include "../runtime/state_disk_limits.h"
 #include "../runtime/sampling.h"
@@ -105,9 +106,11 @@ struct SessionInfo {
 
   // Both the session and its protocol cursor must use the contention state before verification.
   // Contended chunks without active layer-boundary interleave stay capped at 512 rows.
-  int PrefillChunkRows(bool contended, bool interleaved) const {
+  // `context_pos` is the prefix length at the start of the chunk. Solo prefill ignores it.
+  int PrefillChunkRows(bool contended, bool interleaved, int context_pos = 0) const {
     if (!contended) return full_pass_rows ? full_pass_rows : pass_rows;
-    return interleaved ? pass_rows : std::min(pass_rows, 512);
+    if (!interleaved) return std::min(pass_rows, 512);
+    return crucible::AdaptiveContendedPrefillRows(pass_rows, context_pos);
   }
   int PrefillChunkRows(bool contended) const { return PrefillChunkRows(contended, true); }
 };

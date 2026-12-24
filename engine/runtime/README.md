@@ -25,7 +25,7 @@ Rank 4 (runtime).
 - Drafts: `draft_*.h` (`draft_accept.h`: the acceptance prior), `mtp_bulk.h`.
 - Generation options: `gen_options.h` (`GenOptions`, `CliGenOptions`
   and the draft selection rules). The CLI parses them. Serve reads them.
-- Prefill scheduling: `prefill_interleave.h`, `prefill_plan_budget.h`,
+- Prefill scheduling: `prefill_interleave.h`, `prefill_adapt.h`, `prefill_plan_budget.h`,
   `prefill_prune.h`, `prefill_front_check.h`, `stage_arena.h`, `prefill_rows.h`
   (the row limits and `kPrefillAuto`).
 - Batch contracts: `batch_admission.h`, `batch_contract.h`,

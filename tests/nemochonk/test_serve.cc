@@ -128,7 +128,7 @@ class Session final : public SessionBackend {
     for (const auto& [other_id, other] : mock.active) {
       if (other_id != id && other.generated > 0) contended = true;
     }
-    const int chunk = info.PrefillChunkRows(contended, !decoders.empty());
+    const int chunk = info.PrefillChunkRows(contended, !decoders.empty(), int(slot.cursor));
     ++mock.prefills;
     if (!decoders.empty()) {
       const int passes = std::max(1, mock.multi_part);

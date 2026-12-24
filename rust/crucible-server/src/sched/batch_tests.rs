@@ -1732,6 +1732,73 @@ fn test_a_short_chunk_command_names_no_decoders() {
 }
 
 #[test]
+fn test_adaptive_interleave_and_nano_chunks_follow_prefix_length() {
+    let need = 32 + super::scheduler::PASS_EVENTS * super::scheduler::interleave_passes(2, 72);
+    let mut s = scripted();
+    s.batch.shared.config_mut().model.arch = "nemochonk".into();
+    s.batch.model_layers = 72;
+    s.batch.prefill_rows = Some(2048);
+    s.batch.prefill_interleave = 10;
+    s.batch.interleave_min_rows = 0;
+    let prompt = job_with(
+        d(&format!(r#"{{"ids": {}, "max_tokens": 8, "stop_ids": [99], "spec": 0}}"#, range_ids(300_000))),
+        need,
+    );
+    let mut prefiller = live(prompt);
+    prefiller.prefilled = 200_000;
+    prefiller.slot_context = 524_288;
+    s.batch.active.insert(1, prefiller);
+
+    let sent = Arc::new(Mutex::new(Vec::<(Dict, Option<i64>)>::new()));
+    let record = sent.clone();
+    s.batch.command_stub = Some(Box::new(move |payload: &Dict, rows| {
+        lock(&record).push((payload.clone(), rows));
+        (0.0, 0.1)
+    }));
+
+    // 0 decoders: solo estimate stays on the advertised 2048-row grid and names no decoders.
+    s.batch.prefill(1).expect("solo");
+    {
+        let sent = lock(&sent);
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].0.get("every").is_none());
+        assert_eq!(sent[0].1, Some(2048));
+    }
+
+    for decoders in 1..=8 {
+        s.batch.active.retain(|id, _| *id == 1);
+        for id in 2..=(decoders + 1) {
+            let job = job_with(d(r#"{"ids":[1],"max_tokens":16,"stop_ids":[99],"spec":0}"#), need);
+            let mut ready = live(job);
+            ready.ready = true;
+            ready.count = 1;
+            s.batch.active.insert(id, ready);
+        }
+        lock(&sent).clear();
+        s.batch.active.get_mut(&1).expect("prefiller").prefilled = 200_000;
+        s.batch.prefill(1).expect("contended");
+        let sent = lock(&sent);
+        assert_eq!(sent.len(), 1, "decoders={decoders}");
+        assert_eq!(int_of(sent[0].0.get("every")), Some(5), "decoders={decoders}");
+        assert_eq!(sent[0].1, Some(1024), "decoders={decoders}");
+        let ids = sent[0].0.get("request_ids").and_then(Value::as_list).unwrap_or_default();
+        assert_eq!(ids.len(), decoders as usize, "decoders={decoders}");
+    }
+
+    // Exact / fallback 512-row grid does not shrink.
+    s.batch.prefill_rows = Some(512);
+    s.batch.active.retain(|id, _| *id == 1 || *id == 2);
+    lock(&sent).clear();
+    s.batch.active.get_mut(&1).expect("prefiller").prefilled = 200_000;
+    s.batch.prefill(1).expect("exact-grid");
+    {
+        let sent = lock(&sent);
+        assert_eq!(sent[0].1, Some(512));
+        assert_eq!(int_of(sent[0].0.get("every")), Some(5));
+    }
+}
+
+#[test]
 fn test_the_worker_defaults_to_the_threshold_and_checks_it() {
     assert_eq!(BatchOptions::default().interleave_min_rows, super::scheduler::INTERLEAVE_MIN_ROWS);
     assert_eq!(scripted().batch.interleave_min_rows, super::scheduler::INTERLEAVE_MIN_ROWS);
