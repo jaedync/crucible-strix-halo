@@ -6734,7 +6734,83 @@ int main(int argc,char** argv) {
     session.Close(2);
     std::puts("NemoChonk multi-slot single-active depth-5 test passed");
   }
-  // 4) Issue #347 + #349 Ask #3: mid-system cache_breakpoints + periodic prefill checkpoints +
+  // 4) C2 regression: OpenFork copies donor DFlash2 KV state and fails closed on ResetDFlash when copy fails,
+  //    never leaking a previous tenant's DFlash2 KV ring into the forked child slot.
+  {
+    struct ForkDFlashModel : ForkModel {
+      bool allow_copy_dflash = true;
+      std::array<int, kMaxSlots> dflash_tag{};
+      int copy_calls = 0;
+      int reset_calls = 0;
+      bool HasDFlash() const override { return true; }
+      int DFlashMaxSpec() const override { return 15; }
+      void ResetDFlash(int slot) override {
+        ++reset_calls;
+        dflash_tag[size_t(slot)] = 0;
+      }
+      bool CopyDFlash(int dst, int src) override {
+        ++copy_calls;
+        if (!allow_copy_dflash) return false;
+        dflash_tag[size_t(dst)] = dflash_tag[size_t(src)];
+        return true;
+      }
+      void Target(std::span<const int> ids, int pos, int count) override {
+        ForkModel::Target(ids, pos, count);
+        if (dflash_tag[size_t(selected)] == 0) dflash_tag[size_t(selected)] = 100 + selected;
+      }
+    };
+    ForkDFlashModel model;
+    NemoSession session(model, 512, false, 16, true, 4);
+    // Populate slot 1 with a foreign tenant's DFlash state, then close it so slot 1 is free and dirty.
+    OpenRequest foreign;
+    foreign.ids.resize(70, 9);
+    foreign.max_tokens = 4;
+    foreign.spec = 15;
+    foreign.default_stop = false;
+    foreign.tenant[0] ^= 0x5A;
+    session.Open(10, foreign);
+    session.PrefillBatch({10});
+    const int foreign_slot = model.selected;
+    model.dflash_tag[size_t(foreign_slot)] = 999;
+
+    // Open donor on another slot and finish its prompt.
+    OpenRequest donor;
+    donor.ids.resize(70, 7);
+    donor.max_tokens = 4;
+    donor.spec = 15;
+    donor.default_stop = false;
+    session.Open(1, donor);
+    session.PrefillBatch({1});
+    const int donor_slot = model.selected;
+    model.dflash_tag[size_t(donor_slot)] = 42;
+    session.Close(10);  // Free foreign_slot (still tagged 999 in device ring).
+
+    // Fork child 2 with CopyDFlash enabled: child receives donor tag 42 (not stale foreign tag 999).
+    OpenRequest child = donor;
+    child.seed = 2;
+    const auto ev2 = session.OpenFork(2, child, 1);
+    assert(ev2.size() == 1 && ev2[0].cached_tokens == 70);
+    const int child2_slot = model.selected;
+    assert(child2_slot != donor_slot);
+    assert(model.copy_calls == 1);
+    assert(model.dflash_tag[size_t(child2_slot)] == 42);
+
+    // Fork child 3 with CopyDFlash failing: must fail closed via ResetDFlash (tag 0, zero leak!).
+    model.allow_copy_dflash = false;
+    OpenRequest child3 = donor;
+    child3.seed = 3;
+    const int resets_before = model.reset_calls;
+    const auto ev3 = session.OpenFork(3, child3, 1);
+    assert(ev3.size() == 1 && ev3[0].cached_tokens == 70);
+    const int child3_slot = model.selected;
+    assert(model.reset_calls == resets_before + 1);
+    assert(model.dflash_tag[size_t(child3_slot)] == 0);
+    session.Close(3);
+    session.Close(2);
+    session.Close(1);
+    std::puts("NemoChonk OpenFork DFlash2 copy & fail-closed reset test passed");
+  }
+  // 5) Issue #347 + #349 Ask #3: mid-system cache_breakpoints + periodic prefill checkpoints +
   //    resident gdp_lru_ promotion under burst + CRUCIBLE_EXACT=1 invariance.
   {
     struct SpanSpyMock : HotPathPagedMock {

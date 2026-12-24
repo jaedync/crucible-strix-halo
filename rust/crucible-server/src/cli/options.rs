@@ -1189,7 +1189,7 @@ fn actions() -> Vec<Action> {
             default: Arg::Bool(false),
             default_is_str: false,
             metavar: None,
-            help: Some("Verify up to 31 draft tokens in a tree. Requires --dflash (Inkling 2 with --streams 1, or Muse-Glimmer with --streams 1..8).".into()),
+            help: Some("Verify draft tokens in a tree. Requires --dflash (Inkling 2 with --streams 1, Muse-Glimmer with --streams 1..8, or NemoChonk with --streams 1..8).".into()),
             required: false,
         },
         Action {

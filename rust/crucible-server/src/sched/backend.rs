@@ -357,6 +357,8 @@ pub struct EngineConfig {
     pub pause_id_ready: bool,
     pub router_bias_ready: bool,
     pub route_dump_ready: bool,
+    pub has_dflash: bool,
+    pub max_spec: i64,
     pub think_moe_top_k_max: i64,
     pub model: ModelInfo,
     pub model_reported: bool,
@@ -402,6 +404,8 @@ impl Default for EngineConfig {
             pause_id_ready: false,
             router_bias_ready: false,
             route_dump_ready: false,
+            has_dflash: false,
+            max_spec: 0,
             think_moe_top_k_max: 0,
             model: legacy_model(),
             model_reported: false,
@@ -514,6 +518,12 @@ pub fn validate_ready_base(config: &mut EngineConfig, ready: &Value) -> SchedRes
     config.route_dump_ready = config.model_reported
         && config.model.arch == "nemochonk"
         && matches!(ready.get("route_dump"), Some(Value::Int(1)));
+    config.has_dflash = matches!(ready.get("has_dflash"), Some(Value::Bool(true)));
+    config.max_spec = match ready.get("max_spec") {
+        None => 0,
+        Some(Value::Int(n)) if (0..=super::batch::SPEC_SPAN_MAX as i64).contains(n) => *n,
+        _ => return Err(SchedError::protocol("The engine did not return a valid max_spec value.")),
+    };
     Ok(())
 }
 

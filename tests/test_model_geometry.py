@@ -23,7 +23,11 @@ SCANNED = ("engine", "kernels")
 SUFFIXES = {".h", ".hpp", ".hip", ".cu", ".inc", ".cc", ".cpp"}
 # Per-family model geometry headers (tools/layout_map.tsv). Only these files may hold named geometry literals.
 CONFIG = "engine/model/flashnext/geometry.h"
-CONFIGS = (CONFIG, "engine/model/glm5next/geometry.h")
+CONFIGS = (
+    CONFIG,
+    "engine/model/glm5next/geometry.h",
+    "engine/model/nemochonk/dflash2_geometry.h",
+)
 # One pass over string literals, character literals and comments, so "//" inside a string is not a comment.
 LEXEMES = re.compile(r'"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'|//[^\n]*|/\*.*?\*/', re.S)
 # An integer suffix (2560u, 2560ull) still counts.
@@ -205,9 +209,11 @@ class ModelGeometryRatchet(unittest.TestCase):
                 Path(tmp, cfg).write_text("constexpr int kHidden = 2560;\n")
             Path(tmp, "engine/model/flashnext/weight_validation.h").write_text("int x = 2560;\n")
             Path(tmp, "engine/model/glm5next/config.h").write_text("int y = 10240;\n")
+            Path(tmp, "engine/model/nemochonk/dflash2_pack.h").write_text("int z = 6144;\n")
             self.assertEqual(scan(Path(tmp)), {
                 "engine/model/flashnext/weight_validation.h": {"2560": 1},
                 "engine/model/glm5next/config.h": {"10240": 1},
+                "engine/model/nemochonk/dflash2_pack.h": {"6144": 1},
             })
 
 

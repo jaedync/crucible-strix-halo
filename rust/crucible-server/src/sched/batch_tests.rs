@@ -4187,3 +4187,51 @@ fn fork_slot_allows_sibling_when_paused_job_cannot_use_slot() {
     assert_eq!(*seen_fork.lock().unwrap(), Some(1), "sibling must fork leader into 2048 slot when paused job needs 8192");
     assert!(s.batch.running(&sibling));
 }
+
+#[test]
+fn nemochonk_dflash_count_rounds_validates_pass_rows_and_preserves_telemetry() {
+    let mut s = scripted();
+    {
+        let mut cfg = s.batch.shared.config_mut();
+        cfg.model.arch = "nemochonk".into();
+        cfg.model_reported = true;
+    }
+    let ready = v(
+        r#"{"event":"ready","protocol":"batch-v1","context":128,"streams":4,"slot_contexts":[128,128,128,128],"prefill_rows":16,"has_dflash":true,"max_spec":15,"model":{"arch":"nemochonk","vocab":262144,"eos":2,"layers":72,"hidden":3072}}"#,
+    );
+    let mut check = ReadyCheck {
+        streams: 4,
+        expected_contexts: vec![128; 4],
+        requested_layout: (4, 128, 0),
+        ..Default::default()
+    };
+    let mut cfg_check = EngineConfig { context: 128, stop_ids: vec![2], ..Default::default() };
+    check.validate(&mut cfg_check, &ready).unwrap();
+    *s.batch.shared.config_mut() = cfg_check;
+
+    // C=1 with spec=15: accepts pass_rows=16 and adaptive pass_rows=4, rejects 17.
+    let j1 = job(r#"{"ids":[1,2],"max_tokens":32,"spec":15}"#);
+    s.batch.stamp(&j1);
+    let mut l1 = LiveRequest::new(j1.clone());
+    l1.ready = true;
+    s.batch.active.insert(1, l1);
+    let mut toks1 = IndexMap::new();
+    toks1.insert(1, vec![10, 11, 12]);
+    assert!(s.batch.count_rounds(&toks1, "verify_step", Some(&Value::Int(16))).is_ok());
+    assert!(s.batch.count_rounds(&toks1, "verify_step", Some(&Value::Int(4))).is_ok());
+    assert!(s.batch.count_rounds(&toks1, "verify_step", Some(&Value::Int(17))).is_err());
+
+    // C=4 with spec=15 (capped to 7 proposals/slot = 8 rows/slot -> 32 total): accepts 32, rejects 33.
+    let mut toks4 = IndexMap::new();
+    toks4.insert(1, vec![10]);
+    for id in 2..=4u64 {
+        let j = job(r#"{"ids":[1,2],"max_tokens":32,"spec":15}"#);
+        s.batch.stamp(&j);
+        let mut l = LiveRequest::new(j);
+        l.ready = true;
+        s.batch.active.insert(id, l);
+        toks4.insert(id, vec![10]);
+    }
+    assert!(s.batch.count_rounds(&toks4, "verify_step", Some(&Value::Int(32))).is_ok());
+    assert!(s.batch.count_rounds(&toks4, "verify_step", Some(&Value::Int(33))).is_err());
+}
