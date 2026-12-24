@@ -18,29 +18,21 @@ fn recommend_inkling2_defaults(
     reserve_mib: i64,
 ) -> UmaDefaults {
     let cfg = ckpt.inkling2_config.clone().unwrap_or_else(|| formats::Inkling2Config::mini(true));
-    // inkling2_ffi.hip always returns cached_tokens = 0 and inkling2_backend.h ignores
-    // --conversation-cache-mib and --session-replay, so default conversation_cache_mib stays 0.
-    let candidates: &[(i64, i64, i64)] = match host.class {
-        MemoryClass::Full128G | MemoryClass::Unknown => &[
-            (4, CTX_DEFAULT.min(cfg.max_position_embeddings), 0),
-            (3, CTX_DEFAULT.min(cfg.max_position_embeddings), 0),
-            (2, CTX_DEFAULT.min(cfg.max_position_embeddings), 0),
-            (2, 131_072.min(cfg.max_position_embeddings), 0),
-            (1, 65_536.min(cfg.max_position_embeddings), 0),
-        ],
-        MemoryClass::Mid96G => &[
-            (4, CTX_DEFAULT.min(cfg.max_position_embeddings), 0),
-            (3, CTX_DEFAULT.min(cfg.max_position_embeddings), 0),
-            (2, CTX_DEFAULT.min(cfg.max_position_embeddings), 0),
-            (2, 131_072.min(cfg.max_position_embeddings), 0),
-            (1, 65_536.min(cfg.max_position_embeddings), 0),
-        ],
-        MemoryClass::Low64G | MemoryClass::Small => &[
-            (1, 65_536.min(cfg.max_position_embeddings), 0),
-            (1, 32_768.min(cfg.max_position_embeddings), 0),
-        ],
+    let cap = |ctx: i64| ctx.min(cfg.max_position_embeddings);
+    // The cache takes what a layout leaves: it never costs a stream or context.
+    let (layouts, caches): (&[(i64, i64)], &[i64]) = match host.class {
+        MemoryClass::Full128G | MemoryClass::Unknown => (
+            &[(4, cap(CTX_DEFAULT)), (3, cap(CTX_DEFAULT)), (2, cap(CTX_DEFAULT)), (2, cap(131_072)), (1, cap(65_536))],
+            &[OTHER_BATCH_CACHE_MIB, CACHE_96G_MIB, CACHE_TIGHT_MIB, 0],
+        ),
+        MemoryClass::Mid96G => (
+            &[(4, cap(CTX_DEFAULT)), (3, cap(CTX_DEFAULT)), (2, cap(CTX_DEFAULT)), (2, cap(131_072)), (1, cap(65_536))],
+            &[CACHE_96G_MIB, CACHE_TIGHT_MIB, 0],
+        ),
+        MemoryClass::Low64G | MemoryClass::Small => (&[(1, cap(65_536)), (1, cap(32_768))], &[CACHE_TIGHT_MIB, 0]),
     };
-    for &(streams, ctx, cache_mib) in candidates {
+    let candidates = layouts.iter().flat_map(|&(streams, ctx)| caches.iter().map(move |&mib| (streams, ctx, mib)));
+    for (streams, ctx, cache_mib) in candidates {
         let layout = UmaDefaults {
             class: host.class, streams, ctx, short_streams: 0, short_ctx: 0,
             conversation_cache_mib: cache_mib,

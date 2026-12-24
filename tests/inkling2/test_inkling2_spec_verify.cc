@@ -697,6 +697,7 @@ static void TestMiniPrefillGrid() {
   struct Slot {
     Inkling2Geometry geom;
     Inkling2Route route;
+    int pos = 0;
     Slot(const Inkling2Geometry& g, int) : geom(g) {}
   };
   auto req = ParseInkling2ServeRequest(
@@ -716,6 +717,21 @@ static void TestMiniPrefillGrid() {
     });
     CHECK(chunks == (k == 8 ? std::vector<int>{2048, 952} : std::vector<int>{512, 512, 1, 1975}));
     CHECK(r.state.route.top_k == 8 && !r.state.route.alpha_norm);
+
+    // A restored prefix leaves the rest of the routed rows first. The recorded rows are the key of a cold prefill.
+    Inkling2Request<Slot> restored(2, 2, req, kInkling2Mini, 4096);
+    const auto rows = restored.PromptRows();
+    restored.caching = true;
+    restored.state.pos = 600;
+    restored.kv_rows.assign(rows.begin(), rows.begin() + 600);
+    chunks.clear();
+    restored.PrefillChunks(2048, [&](const auto& ids, int offset, bool last) {
+      CHECK(restored.state.route.top_k == (offset < 1025 ? k : 8));
+      CHECK(last == (offset + ids.size() == req.ids.size()));
+      chunks.push_back(int(ids.size()));
+    });
+    CHECK(chunks == (k == 8 ? std::vector<int>{2048, 352} : std::vector<int>{425, 1975}));
+    CHECK(rows.size() == 3000 && restored.kv_rows == rows);
   }
 }
 
