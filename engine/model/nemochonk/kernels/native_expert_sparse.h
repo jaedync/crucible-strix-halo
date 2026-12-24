@@ -41,8 +41,8 @@ struct SparseWeights {
   // Another group of four waves rests in each step.
   __device__ __forceinline__ int Slot(int step) const { return (wave + 4 * step) & 15; }
 
-  // live: the 32 inputs of the step that are not zero in all rows of the tile. The weights of the others stay in
-  // memory: their address is out of range, and such a load returns zero.
+  // live: the 32 inputs of the step, in pairs that are not zero in all rows of the tile. The weights of the others
+  // stay in memory: their address is out of range, and such a load returns zero.
   __device__ __forceinline__ void Read(int step, uint32_t live) {
     const int slot = Slot(step);
     if (slot >= kSlots) return;
@@ -122,7 +122,13 @@ __attribute__((amdgpu_waves_per_eu(8))) static __global__ void __launch_bounds__
   using native_activation::Bytes;
   const Bytes mid = Bytes::At(a.mid, a.slots);
   const uint32_t strip = uint32_t(a.slots) * Bytes::kStrip;  // 64 inputs of every route.
-  const uint32_t* const live_inputs = mid.live + size_t(blockIdx.y) * Bytes::kGroups;
+  const uint32_t* const live_words = mid.live + size_t(blockIdx.y) * Bytes::kGroups;
+  // A dot product reads a pair of inputs, and its rounding can depend on the weight of an input that is zero. The
+  // weights of a pair stay in memory only if both inputs are zero in all rows.
+  auto live_inputs = [&](int step) {
+    const uint32_t pairs = (live_words[step] | live_words[step] >> 1) & 0x55555555u;
+    return pairs | pairs << 1;
+  };
   const auto input = StreamRsrc(reinterpret_cast<const uint32_t*>(mid.values), strip * (w2::kIn / Bytes::kStrip));
   const auto scales = StreamRsrc(reinterpret_cast<const uint32_t*>(mid.scales), uint32_t(a.slots) * Bytes::kGroups);
   const uint32_t input_lane = uint32_t(row0 + lane / 16) * Bytes::kStrip + lane % 16 * 2;
@@ -140,9 +146,9 @@ __attribute__((amdgpu_waves_per_eu(8))) static __global__ void __launch_bounds__
     }
   };
   float acc[kRows][kWords] = {};
-  weights.Read(0, live_inputs[0]);
+  weights.Read(0, live_inputs(0));
   weights.Decode(0, lds);
-  weights.Read(1, live_inputs[1]);
+  weights.Read(1, live_inputs(1));
   read(0);
   linear::PanelSync();
 #pragma unroll 1
@@ -153,7 +159,7 @@ __attribute__((amdgpu_waves_per_eu(8))) static __global__ void __launch_bounds__
     if (step + 1 < kSteps) {
       read(step + 1);
       weights.Decode(step + 1, lds);
-      if (step + 2 < kSteps) weights.Read(step + 2, live_inputs[step + 2]);
+      if (step + 2 < kSteps) weights.Read(step + 2, live_inputs(step + 2));
     }
     if (live > 0) {
 #pragma unroll

@@ -33,6 +33,7 @@ using fixture::Buffer;
 
 namespace {
 std::mt19937 rng(20261224);
+bool layers_ok = true;
 
 template <class T>
 void Poison(const Buffer<T>& buf) {
@@ -72,7 +73,8 @@ struct ExpertWeightsFixture {
   Buffer<const uint8_t*> table;
   std::vector<size_t> s1_off, s2_off;
 
-  ExpertWeightsFixture()
+  // dead: three of four W1 outputs have no positive weight, so inputs above zero give activations of zero there.
+  explicit ExpertWeightsFixture(bool dead = false)
       : w1_buf(size_t(kExpCount) * kWBytes),
         w2_buf(size_t(kExpCount) * kWBytes),
         s1_buf(size_t(kExpCount) * (kInner * 2 + 4096)),
@@ -86,6 +88,11 @@ struct ExpertWeightsFixture {
       std::vector<uint8_t> raw1(kWBytes), raw2(kWBytes);
       for (auto& b : raw1) b = uint8_t(rng());
       for (auto& b : raw2) b = uint8_t(rng());
+      if (dead) {
+        for (int c = 0; c < kInner; ++c)
+          if (rng() % 4)
+            for (int b = 0; b < kLatent / 2; ++b) raw1[size_t(c) * (kLatent / 2) + b] |= 0x88;
+      }
       // Convert W2 to column-major stored order.
       auto col2 = w2_test::ColumnMajor(raw2);
       std::memcpy(w1_all.data() + size_t(e) * kWBytes, raw1.data(), kWBytes);
@@ -424,6 +431,82 @@ void CheckEndToEndRows(const ExpertWeightsFixture& wf, const Buffer<uint16_t>& d
   }
   std::printf("PASS %s (bitwise + canary)\n", tag.c_str());
 }
+
+// Tiles whose stored mask of live columns differs from the stored activations.
+static __global__ void CompareLive(const Tile* tiles, uint16_t* panel, int slots, unsigned* differ) {
+  const Tile tile = tiles[blockIdx.x];
+  if (!tile.span || tile.expert == kExperts) return;
+  const auto mid = native_activation::Bytes::At(panel, slots);
+  const int c = blockIdx.y * 32 + threadIdx.x;
+  unsigned any = 0;
+  for (int r = 0; r < tile.span; ++r) any |= mid.values[(size_t(c / 64) * slots + tile.first + r) * 64 + c % 64];
+  const uint32_t word = mid.live[size_t(blockIdx.x) * native_activation::Bytes::kGroups + c / 32];
+  if ((word >> (c % 32) & 1) != (any != 0)) atomicAdd(differ, 1);
+  if (!any) atomicAdd(differ + 1, 1);
+}
+
+static __global__ void CopyWords(const uint32_t* from, uint32_t* to, size_t words) {
+  for (size_t i = size_t(blockIdx.x) * 256 + threadIdx.x; i < words; i += size_t(gridDim.x) * 256) to[i] = from[i];
+}
+
+// The layers of a prompt pass use the same buffers one after the other, and the host does not wait between them.
+// Most columns have no live row.
+void CheckLayers(const Buffer<uint16_t>& d_act, int rows) {
+  constexpr int kLayers = 8;
+  const ExpertWeightsFixture wf(true);
+  const int slots = rows * kTop, bound = TileBound<128>(slots);
+  const size_t panel = size_t(g64::PanelRows(rows)) * kLatent, words = size_t(rows) * kLatent / 2;
+  Buffer<int> d_perm(slots), d_ord(slots);
+  Buffer<Tile> d_tiles(bound);
+  Buffer<uint16_t> d_mid(size_t(slots) * kInner), d_out16(size_t(slots) * kLatent), got(panel * kLayers), want(panel);
+  Buffer<float> d_out32(size_t(slots) * kLatent), d_mix(size_t(rows) * kLatent);
+  const Buffer<float> d_w(std::vector<float>(slots, 0.25f));
+  const Buffer<uint16_t> d_gain(std::vector<uint16_t>(kLatent, format::Bfloat(1.f)));
+  const Buffer<unsigned> differ(std::vector<unsigned>(2, 0));
+  std::vector<int> h_ids(size_t(slots) * kLayers);
+  for (int& e : h_ids) e = rng() % 3 ? int(rng() % kExperts) : int(rng() % 16);
+  std::vector<float> h_down(size_t(rows) * kLatent * kLayers);
+  for (float& v : h_down) v = format::Expand(format::Bfloat(float(1 + rng() % 1024) * 0x1p-10f));
+  std::vector<uint16_t> token_rows(h_down.size());
+  std::transform(h_down.begin(), h_down.end(), token_rows.begin(), [](float v) { return format::Bfloat(v); });
+  const Buffer<int> d_ids(h_ids);
+  const Buffer<float> d_down(h_down);
+  const Buffer<uint16_t> d_rows(token_rows);
+  const auto down = [&](int layer) { return d_down.ptr + size_t(layer) * rows * kLatent; };
+  NK_CHECK(hipDeviceSynchronize());
+  for (int i = 0; i < kLayers; ++i) {
+    CopyWords<<<256, 256>>>(reinterpret_cast<const uint32_t*>(d_rows.ptr) + i * words,
+                            reinterpret_cast<uint32_t*>(d_out16.ptr), words);
+    NK_CHECK(ne::PrefillExpertsAndMixPanel(wf.table.ptr, d_ids.ptr + size_t(i) * slots, d_w.ptr, d_gain.ptr, down(i),
+                                           d_mid.ptr, d_out16.ptr, got.ptr + i * panel, d_act.ptr, d_tiles.ptr,
+                                           d_perm.ptr, d_ord.ptr, rows));
+    CompareLive<<<dim3(bound, kInner / 32), 32>>>(d_tiles.ptr, d_mid.ptr, slots, differ.ptr);
+    NK_CHECK(hipGetLastError());
+  }
+  const auto count = differ.Get();
+  const auto got_host = got.Get();
+  size_t bad = 0;
+  for (int i = 0; i < kLayers; ++i) {
+    // The stock kernels, from the same routes.
+    NK_CHECK((GroupRoutes<false, 128>(d_ids.ptr + size_t(i) * slots, slots, d_tiles.ptr, d_perm.ptr, d_ord.ptr, nullptr)));
+    auto* d_gx = reinterpret_cast<uint16_t*>(d_out32.ptr);
+    linear::GroupInput<<<(slots * (kLatent / 8) + 255) / 256, 256>>>(down(i), d_gx, d_perm.ptr, slots);
+    NK_CHECK(hipGetLastError());
+    NK_CHECK(brief::First(wf.table.ptr, d_tiles.ptr, d_gx, d_mid.ptr, d_act.ptr, slots, rows));
+    NK_CHECK(sparse::Prompt(wf.table.ptr, d_tiles.ptr, d_perm.ptr, d_mid.ptr, d_out32.ptr, slots, rows));
+    gpu::MixAndNormalize(d_mix.ptr, d_out32.ptr, d_w.ptr, d_gain.ptr, rows);
+    NK_CHECK(g64::PackInput<kLatent>(d_mix.ptr, want.ptr, rows));
+    const auto ref = want.Get();
+    size_t here = 0;
+    for (size_t j = 0; j < panel; ++j) here += ref[j] != got_host[i * panel + j];
+    if (here) std::printf("  layer %d: %zu of %zu differ\n", i, here, panel);
+    bad += here;
+  }
+  const bool ok = !bad && !count[0] && count[1];
+  std::printf("%s layers rows=%d: %zu values differ, %u masks differ, %u dead columns\n", ok ? "PASS" : "FAIL", rows, bad,
+              count[0], count[1]);
+  layers_ok &= ok;
+}
 }  // namespace
 
 int main() {
@@ -438,6 +521,8 @@ int main() {
   for (int rows : {1, 16, 31, 127, 128, 129, 257, linear::kShortPass, linear::kShortPass + 1, 4096, 5003, 8192}) {
     CheckEndToEndRows(wf, d_act, rows);
   }
+  for (int rows : {linear::kShortPass + 1, 2048, 8192}) CheckLayers(d_act, rows);
+  if (!layers_ok) return 1;
   std::puts("ALL NATIVE EXPERTS PARITY TESTS PASSED");
   return 0;
 }
