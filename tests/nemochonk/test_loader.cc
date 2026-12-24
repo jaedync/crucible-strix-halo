@@ -293,9 +293,9 @@ int main(int argc, char** argv) {
   ScalePacking<false>();
   ScalePacking<true>();
   assert(Reservation(1048576, true, false) == 68040439040ULL);
-  assert(Reservation(1048576, false, false) == 60785914560ULL);
+  assert(Reservation(1048576, false, false) == 60808622784ULL);
   assert(Reservation(1048576, true, true) == 71933318400ULL);
-  assert(Reservation(1048576, false, true) == 64678793920ULL);
+  assert(Reservation(1048576, false, true) == 64701502144ULL);
   constexpr uint64_t mib = 1ULL << 20;
   constexpr uint64_t saved=32ULL*(8*24*64*128 + 10*16896)*sizeof(float);
   constexpr uint64_t packed=32ULL*262144*sizeof(float);

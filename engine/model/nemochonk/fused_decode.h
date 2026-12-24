@@ -81,9 +81,10 @@ __device__ __forceinline__ bool Q8Range(unsigned& wave,Projection p,const float*
 template<int Rows,int Bits,int Down>
 __global__ void __launch_bounds__(k::linear::kNemoThreads) InputProjections(InputGrid p,int rows) {
   unsigned wave=blockIdx.x*k::linear::kWaves+threadIdx.x/32;
-  constexpr bool packed=Rows>6 && Bits==4 && Down==5;
+  constexpr bool is_gdp=Bits==4 && Down!=4;
+  constexpr bool packed=Rows>6 && is_gdp;
   if (LowRange<Rows,Bits,true,false,packed>(wave,p.main,p.x,rows)) return;
-  if constexpr (Bits==4 && Down==5) {
+  if constexpr (is_gdp) {
     if (Q8Range<Rows,false,true>(wave,p.index,p.raw,rows)) return;
   } else {
     if (LowRange<Rows,Bits>(wave,p.key,p.x,rows) || LowRange<Rows,Bits>(wave,p.value,p.x,rows)) return;
@@ -92,7 +93,8 @@ __global__ void __launch_bounds__(k::linear::kNemoThreads) InputProjections(Inpu
     } else if (Q8Range<Rows,true,true>(wave,p.index,p.raw,rows)) return;
   }
   if (Q8Range<Rows,true,false>(wave,p.gate,p.shortcut,rows)) return;
-  LowRange<Rows,Down,false,true>(wave,p.down,p.shortcut,rows);
+  if constexpr (Down==8) Q8Range<Rows,true,false>(wave,p.down,p.shortcut,rows);
+  else LowRange<Rows,Down,false,true>(wave,p.down,p.shortcut,rows);
 }
 
 template<class Launch> inline void DecodeWidth(int rows,Launch launch) {
@@ -115,11 +117,13 @@ template<class Launch> inline void DecodeWidth(int rows,Launch launch) {
 template<int Bits,int Down>
 inline void ProjectInput(InputGrid p,int rows) {
   DecodeWidth(rows,[&]<int R>() {
-    constexpr bool packed=R>6 && Bits==4 && Down==5;
+    constexpr bool is_gdp=Bits==4 && Down!=4;
+    constexpr bool packed=R>6 && is_gdp;
     constexpr int cols=k::g64::kLowCols<Bits,R,packed>, panel=R>=4 ? 2 : 1;
-    constexpr int index=Down==4 ? cols : Bits==4 && R<=4 ? 1 : panel;
+    constexpr int index=Down==4 ? cols : is_gdp && R<=4 ? 1 : panel;
+    constexpr int down_cols=Down==8 ? panel : k::g64::kLowCols<Down,R>;
     const int waves=(p.main.w.n+p.key.w.n+p.value.w.n)/cols+p.index.w.n/index+
-                    p.gate.w.n/panel+p.down.w.n/k::g64::kLowCols<Down,R>;
+                    p.gate.w.n/panel+p.down.w.n/down_cols;
     InputProjections<R,Bits,Down><<<waves/k::linear::kWaves,k::linear::kNemoThreads>>>(p,rows);
   });
 }
@@ -396,7 +400,7 @@ struct GdpExtras {
   __device__ void operator()(unsigned wave) const {
     if (Q8Range<1,false,true>(wave,p.index,p.raw)) return;
     if (Q8Range<1,true,false>(wave,p.gate,p.shortcut)) return;
-    LowRange<1,5,false,true>(wave,p.down,p.shortcut);
+    Q8Range<1,true,false>(wave,p.down,p.shortcut);
   }
 };
 

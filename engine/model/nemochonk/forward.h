@@ -420,7 +420,7 @@ class Network final : public Model {
 #endif
   bool SupportsPagedKv() const override { return true; }
   std::string SpillIdentityKey(bool draft) const override {
-    std::string key = "nemochonk-kv-v2|ckpt=" + checkpoint_root_ +
+    std::string key = "nemochonk-kv-v3|ckpt=" + checkpoint_root_ +
                       "|exact=" + (exact_ ? "1" : "0") +
                       "|draft=" + (draft ? "1" : "0") + "|ablate=";
     if (!ablation_active_) key += "none";
@@ -1724,7 +1724,7 @@ class Network final : public Model {
                           {w.v.q8,a_->v},{w.ik.q8,a_->ik},{next->gate.q8,a_->routing},{next->down.q8,a_->down}};
       auto project=[&] {
         if (draft) gpu::ProjectInput<4,4>(grid,m);
-        else gpu::ProjectInput<6,5>(grid,m);
+        else gpu::ProjectInput<6,8>(grid,m);
       };
       if (w.q.sidecar) {
         // The attention scratch aliases prepared. Join before either attention path.
@@ -1918,7 +1918,7 @@ class Network final : public Model {
     if (!draft && UsePanels(m)) {
       auto* packed=reinterpret_cast<uint16_t*>(shortcut_panel ? a_->shortcut : a_->gpu.prepared);
       if (!shortcut_panel) HIP_OK(kernels::g64::PackInput<kWidth>(a_->shortcut,packed,m));
-      HIP_OK(kernels::g64::ProjectTiles<false>(w.down.q8,packed,a_->down,m,Tiles()));
+      HIP_OK(kernels::g64::ProjectGate<false>(w.down.q8,packed,a_->down,m));
       HIP_OK(kernels::g64::ProjectGate<false>(w.gate.q8,packed,a_->routing,m));
     } else
 #endif

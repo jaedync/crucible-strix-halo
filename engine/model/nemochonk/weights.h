@@ -310,13 +310,13 @@ class Weights {
 #ifdef __HIPCC__
   trunk::Sidecar<Buffer> trunk_;
   using Offsets = std::unordered_map<std::string,uint64_t>;
-  // Preserve routing and index scores at eight bits. Pack the readout separately.
-  // GDP output needs a finer scale than the concatenated input.
+  // Preserve routing, routed expert down projections, and index scores at eight bits.
+  // Pack the readout separately. GDP output needs a finer scale than the concatenated input.
   static int ProjectionBits(const std::string& key,int n,int k) {
     if (key.starts_with("mtp")) return n%32==0 && k%512==0 && !key.ends_with(".gate") ? 4 : 8;
     if (!key.starts_with("layers.")) return 8;
     if (key.find(".attention.")!=std::string::npos && key.find(".indexer.")==std::string::npos) return 6;
-    if (key.ends_with(".w1") || key.ends_with(".w2") || key.ends_with(".routed_expert_down_proj")) return 5;
+    if (key.ends_with(".w1") || key.ends_with(".w2")) return 5;
     return 8;
   }
   void PackG64(const std::string& root, Layout& schema, const Index& index, const Offsets& offsets, DraftOverlay& draft) {
