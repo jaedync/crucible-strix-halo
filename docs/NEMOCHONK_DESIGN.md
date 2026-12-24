@@ -200,6 +200,7 @@ Only committed rows appear in the logit API. An interrupted pass publishes zero 
 The draft uses the last committed row of its own slot.
 
 With multiple slots, the engine processes up to 4,096 prompt rows when no other slot decodes.
+The build option `NEMOCHONK_WIDE_PREFILL` raises this limit to 8,192 rows and `NEMOCHONK_PREFILL_16K` raises it to 16,384 rows.
 With an active decoder, it processes up to 512 rows. Exact mode limits both sizes to 256 rows.
 An interleaved command runs one decode pass before that chunk. It never interrupts a speculative update.
 
