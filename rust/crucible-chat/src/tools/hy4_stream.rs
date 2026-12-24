@@ -40,7 +40,7 @@ impl ToolCallStream {
             State::Key => self.hy4_key(text, deltas),
             State::Str => self.hy4_string(text, deltas),
             State::Val => self.hy4_value(text, deltas),
-            State::CallEnd => unreachable!("the Hy4 stream has no call_end state"),
+            State::CallEnd | State::Repeat => unreachable!("the Hy4 stream has no call_end or repeat state"),
         }
     }
 
