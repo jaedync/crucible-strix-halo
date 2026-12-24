@@ -1054,6 +1054,17 @@ fn an_older_continuation_does_not_wait_for_the_kept_slot() {
     run_case(1_000_000, &MIXED, &[open, Op::Tick(1), next(0, 1), next(0, 2)], None, false);
 }
 
+/// Two continuations outgrow their short slots, and only one full slot exists. The first one has it while its grammar
+/// compiles, so the other one must not take it.
+#[test]
+fn a_continuation_does_not_take_the_slot_of_one_that_compiles() {
+    let open = |prompt| Op::Open { prompt, max_tokens: 1, pending: 0, rejected: false, dead_end: false };
+    let next = |index, extra, max_tokens, pending| Op::Continue { index, extra, max_tokens, pending };
+    let think = Op::Think { prompt: 1, cap: 1, max_tokens: 2 };
+    let ops = [open(27), open(26), Op::Tick(1), think, next(1, 6, 2, 0), next(0, 4, 3, 1)];
+    run_case(1_000_000, &MIXED, &ops, None, false);
+}
+
 /// The prompt rows that the engine ran for a request: its prefill commands less the ones that ran no row.
 fn prefills(h: &Harness) -> usize {
     h.link.ops().iter().filter(|op| *op == "prefill").count()
