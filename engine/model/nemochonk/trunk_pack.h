@@ -176,7 +176,7 @@ struct SpillIdentityParts {
 };
 
 inline std::string FormatSpillIdentityKey(const SpillIdentityParts& p) {
-  std::string key = "nemochonk-kv-v2|ckpt=" + std::string(p.ckpt) +
+  std::string key = "nemochonk-kv-v3|ckpt=" + std::string(p.ckpt) +
                     "|exact=" + (p.exact ? "1" : "0") +
                     "|draft=" + (p.draft ? "1" : "0") + "|ablate=";
   if (!p.ablate_active) key += "none";

@@ -18,12 +18,12 @@ pub const PAGE_TOKENS: u64 = 64;
 const MIB: u64 = 1 << 20;
 // The payload totals 63,283,851,710 bytes. Without --vision, the plugin skips the vision tower and loads MTP.
 // Exact mode (CRUCIBLE_EXACT=1) keeps uncompressed BF16 projections and 8-bit UE8M0 expert scales.
-// Default mode packs trunk projections to Q4/Q5/Q6/Q8 (2,964,176,256 B), keeps remaining arenas
+// Default mode packs trunk projections to Q4/Q5/Q6/Q8 (2,986,884,480 B), keeps remaining arenas
 // (48,323,761,408 B), packs lossless 2-bit UE8M0 scales into 102 x 8 MiB slabs (855,638,016 B),
 // and adds filters (4,325,376 B), tiles (113,246,208 B), and the head screen (429,023,296 B).
 // Vision (--vision) adds 3,339,231,232 bytes of BF16 tower weights plus 528 MiB dedicated workspace.
 const TEXT_AND_MTP: u64 = 59_944_695_040;
-const PACKED_TEXT_AND_MTP: u64 = 52_690_170_560;
+const PACKED_TEXT_AND_MTP: u64 = 52_712_878_784;
 // Mirrors trunk::NativePrefillReservation in engine/model/nemochonk/trunk_pack.h (1280 + 3200 = 4480 MiB).
 pub const NATIVE_PREFILL_MX8_OVERLAY: u64 = 1280 * MIB;
 pub const NATIVE_PREFILL_BF16_OVERLAY: u64 = 3200 * MIB;

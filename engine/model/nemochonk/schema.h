@@ -39,7 +39,7 @@ static constexpr int kChunk = kExactChunk;
 inline constexpr int kPrefillGrid = 16;
 static_assert(kChunk % kPrefillGrid == 0);
 inline constexpr uint64_t kResident = 59944695040ULL;
-inline constexpr uint64_t kPackedResident = 52690170560ULL;
+inline constexpr uint64_t kPackedResident = 52712878784ULL;
 inline constexpr uint64_t kTables = (kMoe + 1) * 4 * kExperts * sizeof(void*);
 inline constexpr uint64_t Aligned(uint64_t bytes) { return (bytes + 255) & ~uint64_t(255); }
 

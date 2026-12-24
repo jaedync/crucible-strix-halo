@@ -58,7 +58,6 @@ SYMBOL_BASELINE = frozenset({
     # Runtime fragments and serve use class Engine and its free helpers from engine.hip.
     'symbol: engine/runtime/conversation_snapshot.h uses Engine (engine/engine.hip)',
     'symbol: engine/runtime/spec_steps.h uses Now (engine/engine.hip)',
-    'symbol: engine/serve/batched_serve.h uses CopyRows (engine/engine.hip)',
     'symbol: engine/serve/batched_serve.h uses Engine (engine/engine.hip)',
     'symbol: engine/serve/serve.h uses Engine (engine/engine.hip)',
     # The serial serve loop calls the CLI generation loop. The serial path retires in train 20.

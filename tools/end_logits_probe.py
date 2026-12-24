@@ -40,7 +40,7 @@ import urllib.error
 import urllib.request
 
 # The cache budget must hold twice the slot checkpoint bytes, or the server turns the checkpoints (and End points) off
-# (engine/serve/batched_serve.h BatchPrefixCache): 2,048 MiB did that on Nov 5. The daily layout uses 9,700.
+# (engine/serve/batch_prefix_cache.h BatchPrefixCacheT): 2,048 MiB did that on Nov 5. The daily layout uses 9,700.
 SERVER_ARGS = ["--ctx", "65536", "--streams", "4", "--conversation-cache-mib", "6144",
                "--default-thinking", "on", "--default-max-tokens", "max", "--clamp-max-tokens",
                "--temperature", "1.0", "--top-k", "20", "--top-p", "0.95"]

@@ -315,7 +315,7 @@ class Model {
   // Unified dynamic paged KV pool hooks (implemented by Network; no-op for unit-test fakes).
   virtual bool SupportsPagedKv() const { return false; }
   virtual std::string SpillIdentityKey(bool draft) const {
-    return std::string("nemochonk-kv-v2|draft=") + (draft ? "1" : "0");
+    return std::string("nemochonk-kv-v3|draft=") + (draft ? "1" : "0");
   }
   virtual uint32_t ConfigureKvPool(uint32_t /*requested_pages*/, int /*slots*/, bool /*resume*/) { return 0; }
   virtual uint32_t ConfigureDynamicKvPool(uint32_t pages_per_segment, uint32_t initial_segments,

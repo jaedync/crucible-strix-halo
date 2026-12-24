@@ -345,10 +345,45 @@ void CheckHuffmanNarrow() {
   std::printf("PASS Huffman Narrow (4x3072) bitwise rows=16..513\n");
 }
 
+void CheckNativeMixtureDownQ8() {
+  // Verify the native_prefill=mx8 Mixture path for Q8_G64 panel routed_expert_down_proj (768x3072):
+  // ProjectTiles must reject bits=8, and ProjectGate<false> must match g64::Project<false> bitwise.
+  constexpr int kMaxRows = 513, n = 768, k = 3072;
+  std::mt19937 rng(76803072u);
+  std::vector<uint16_t> w_host(size_t(n) * k);
+  for (uint16_t& v : w_host) v = format::Bfloat((int(rng() % 2049) - 1024) * 0x1p-11f);
+  Buffer<uint16_t> dw(w_host), dscales(size_t(n) * k / 64), tile(size_t(n) * k);
+  Buffer<uint8_t> dvals(size_t(n) * k);
+  Buffer<int> bad(std::vector<int>{0});
+  g64::Matrix down{dvals.ptr, dscales.ptr, n, k, /*panel=*/true, /*bits=*/8};
+  NK_CHECK(g64::Pack<false>(dw.ptr, down, bad.ptr));
+  assert(bad.Get()[0] == 0);
+
+  Buffer<float> dx(MakeInputs(kMaxRows, k, 76803073u)), ref(size_t(kMaxRows) * n);
+  NK_CHECK(g64::Project<false>(down, dx.ptr, ref.ptr, kMaxRows, /*prefill=*/true));
+  const auto ref_host = ref.Get();
+
+  Buffer<float> out(size_t(kMaxRows + 128) * n);
+  {
+    Buffer<uint16_t> packed(size_t(g64::PanelRows(128)) * k);
+    NK_CHECK(g64::PackInput<k>(dx.ptr, packed.ptr, 128));
+    assert(g64::ProjectTiles<false>(down, packed.ptr, out.ptr, 128, tile.ptr) == hipErrorInvalidValue);
+  }
+  for (int rows : {128, 129, 256, 257, 512, 513}) {
+    Buffer<uint16_t> packed(size_t(g64::PanelRows(rows)) * k);
+    NK_CHECK(g64::PackInput<k>(dx.ptr, packed.ptr, rows));
+    Poison(out);
+    NK_CHECK(g64::ProjectGate<false>(down, packed.ptr, out.ptr, rows));
+    CheckBitwiseWithCanary(out, ref_host, size_t(rows) * n, "NativeMixtureDownQ8");
+  }
+  std::printf("PASS Q8_G64 panel Mixture down_proj (768x3072) ProjectGate bitwise rows=128..513\n");
+}
+
 }  // namespace
 
 int main() {
   CheckHuffmanSpecialBits();
+  CheckNativeMixtureDownQ8();
   // All NemoChonk MXFP8 shapes (unstriped & striped K=4096).
   for (auto [n, k, striped] : {std::tuple{256, 3072, false}, std::tuple{512, 3072, false},
                                std::tuple{4096, 3072, false}, std::tuple{12288, 3072, false},

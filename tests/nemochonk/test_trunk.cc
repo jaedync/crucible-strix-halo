@@ -215,6 +215,7 @@ int main() {
         {"/ckpt", false, false, false, false, {}, false, {}, true, "abc", trunk::NativePrefillTag(trunk::NativePrefill::kBf16), {}});
     const auto k_fp32 = trunk::FormatSpillIdentityKey(
         {"/ckpt", false, false, false, false, {}, false, {}, true, "abc", trunk::NativePrefillTag(trunk::NativePrefill::kAllFp32Gdp), {}});
+    assert(k_off.starts_with("nemochonk-kv-v3|"));
     assert(k_off.find("|native_prefill=") == std::string::npos);
     assert(k_all.find("|native_prefill=all") != std::string::npos);
     assert(k_mx8.find("|native_prefill=mx8") != std::string::npos);

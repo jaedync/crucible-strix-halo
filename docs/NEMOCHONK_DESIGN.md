@@ -3,10 +3,10 @@
 The target is [NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/tree/9cd610c3f4de49ebdaed5ca745acee74757713d6).
 This document specifies the checkpoint and the reference operations.
 The default `gfx1151` path packs projections at load time.
-GDP inputs use Q4. Dense and shared FFNs and routed down projections use Q5.
+GDP inputs use Q4. Dense and shared FFNs use Q5.
 GDP outputs and DSA query, key, value and output projections use Q6.
 Each group of 32 weights shares a signed BF16 scale fitted by least squares.
-The router, index projections and first 65,536 output IDs use `Q8_G64`. The other 196,608 output IDs use Q6 with 32 weights per scale.
+The router, routed down and up projections, index projections and first 65,536 output IDs use `Q8_G64`. The other 196,608 output IDs use Q6 with 32 weights per scale.
 Both modes keep the MXFP4 weight codes. The default path also packs the UE8M0 scales without rounding.
 W1 stores a base exponent and twelve 2-bit differences per word. W2 stores sixteen 2-bit differences from 119.
 A tagged word selects a raw block for outliers or a tag collision. Each projection reads the original exponents.
@@ -345,12 +345,12 @@ Scores and online softmax stay in FP32, and unnormalized attention probabilities
 ## UMA reservation
 
 The payload is 63,283,851,710 bytes. Vision accounts for 3,339,231,232 bytes. The text and draft tensors use 59,944,620,478 bytes before alignment.
-Default mode charges packed trunk and scale bytes (`52,690,170,560` bytes). Exact mode (`CRUCIBLE_EXACT=1`) charges uncompressed BF16 and UE8M0 bytes (`59,944,695,040` bytes).
+Default mode charges packed trunk and scale bytes (`52,712,878,784` bytes). Exact mode (`CRUCIBLE_EXACT=1`) charges uncompressed BF16 and UE8M0 bytes (`59,944,695,040` bytes).
 For one stream with capacity C, reserve these bytes:
 
 | Component | Bytes |
 |---|---:|
-| Text and MTP weights (default packed / `CRUCIBLE_EXACT=1`) | 52,690,170,560 / 59,944,695,040 |
+| Text and MTP weights (default packed / `CRUCIBLE_EXACT=1`) | 52,712,878,784 / 59,944,695,040 |
 | Four pointer arrays for each of 29 expert groups | 475,136 |
 | Eight target KV and index caches | 8 × (512 + 16 + 128 + 4) × C |
 | MTP KV and index | (1024 + 128 + 4) × C |
@@ -386,7 +386,7 @@ For N slots, add these allowances to the base:
 
 At 1,048,576 positions in one slot, the base reservation before shared buffers, suffix index, host cache, and reserve is:
 
-- Default packed (`CRUCIBLE_EXACT=0`): `64,678,793,920` bytes with vision enabled (`60,785,914,560` bytes with `--no-vision`).
+- Default packed (`CRUCIBLE_EXACT=0`): `64,701,502,144` bytes with vision enabled (`60,808,622,784` bytes with `--no-vision`).
 - Exact weights (`CRUCIBLE_EXACT=1`): `71,933,318,400` bytes with vision enabled (`68,040,439,040` bytes with `--no-vision`).
 
 The host cache has one budget for all slots. Admission checks both host and device memory before it allocates the extra slots.
