@@ -4,6 +4,8 @@
 #include "ops.h"
 #include "kernels/dsa.h"
 #include "kernels/native_attend.h"
+#include "kernels/native_gather.h"
+#include "kernels/native_select.h"
 #include "kernels/batch_decode.h"
 #include "kernels/sparse_decode.h"
 #include "kernels/sparse_prompt.h"
@@ -929,6 +931,7 @@ class Cache {
     }
     using namespace k::dsa_detail;
     namespace na = k::native_attend;
+    namespace ng = k::native_gather;
     constexpr size_t kScratchBytes = size_t(k::kGdpInput) * kWidth * sizeof(uint16_t);
     constexpr int kStreamBatch = kStreamMaxQueries, kStreamWin = kStreamWindowF16;
     constexpr int kExtMaxQ = 1024;
@@ -936,6 +939,7 @@ class Cache {
     constexpr size_t kExtScoreFloats = (sizeof(a->retained) - kExtIdsBytes) / sizeof(float);
     static_assert(kExtIdsBytes % 32 == 0 && kExtScoreFloats >= size_t(kExtMaxQ) * 16384u);
     static_assert(na::CompactWorkspaceBytes(kExtMaxQ, 2) <= sizeof(a->partials));
+    static_assert(k::native_select::kSelectContext == kPanelLimit);
 
     const bool wide = scratch != nullptr && pos >= kPanelLimit && context > kPanelLimit;
     const int first = std::max(0, kPanelStart - pos);
@@ -958,9 +962,9 @@ class Cache {
           const int sub_q = std::min(g_step, q_batch - sub);
           k::DsaBatch gb{sub_q, context, pos + r + sub, dev_page_ids_, dev_kv_segs_, dev_idx_segs_};
           if (panel_out) {
-            HIP_OK(na::LaunchGatherFp8Panel<Pow2Q>(q + size_t(r + sub) * 4096, kv_rows,
-                                                   selected_ids + size_t(sub) * count, panel_out, r + sub,
-                                                   gb, count, compact_ws, nullptr));
+            HIP_OK(ng::LaunchGatherPanel<Pow2Q>(q + size_t(r + sub) * 4096, kv_rows,
+                                                selected_ids + size_t(sub) * count, panel_out, r + sub,
+                                                gb, count, compact_ws, nullptr));
           } else {
             HIP_OK(na::LaunchGatherFp8Compact<Pow2Q>(q + size_t(r + sub) * 4096, kv_rows,
                                                      selected_ids + size_t(sub) * count, out + size_t(r + sub) * 4096,
@@ -984,6 +988,19 @@ class Cache {
 
       if (context <= k::kDsaTopK) {
         ConsecutiveIds<<<dim3((count + 255) / 256, batch.queries), 256>>>(ids_buf, count);
+      } else if (use_ext && scratch != nullptr) {
+        // No query of the batch sees a later key, so the batch ends the context.
+        namespace ns = k::native_select;
+        const k::DsaBatch seen = ns::CausalBatch(batch);
+        if (seen.context <= k::kDsaTopK) {
+          ConsecutiveIds<<<dim3((count + 255) / 256, batch.queries), 256>>>(ids_buf, count);
+        } else {
+          HIP_OK(ns::LaunchCausalScores(a->queries + r, pages_, scores_buf, batch,
+                                        reinterpret_cast<IndexPanelF16*>(scratch), !packed_keys, nullptr));
+          packed_keys = true;
+          HIP_OK(ns::LaunchSelect(scores_buf, ids_buf, seen, count, nullptr));
+        }
+        batch = seen;
       } else if (tiled && (context <= kPanelLimit || scratch != nullptr)) {
         const bool window_panel = context > kPanelLimit;
         HIP_OK(k::launch_dsa_panel_scores_f16(a->queries + r, pages_, scores_buf, batch,
@@ -1000,8 +1017,8 @@ class Cache {
 
       if (tiled) {
         if (panel_out) {
-          HIP_OK(na::LaunchGatherFp8Panel<Pow2Q>(q + size_t(r) * 4096, kv_rows, ids_buf, panel_out, r,
-                                                 batch, count, compact_ws, nullptr));
+          HIP_OK(ng::LaunchGatherPanel<Pow2Q>(q + size_t(r) * 4096, kv_rows, ids_buf, panel_out, r,
+                                              batch, count, compact_ws, nullptr));
         } else {
           HIP_OK(na::LaunchGatherFp8Compact<Pow2Q>(q + size_t(r) * 4096, kv_rows, ids_buf, out + size_t(r) * 4096,
                                                    batch, count, compact_ws, nullptr));

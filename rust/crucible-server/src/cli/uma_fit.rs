@@ -4,21 +4,35 @@
 //! checkpoint weight footprint (`model.safetensors.index.json` / `*.safetensors` + `ngram_embedding.safetensors`) to
 //! pick safe defaults for `--streams`, `--ctx`, `--short-streams`, `--short-ctx`, and `--conversation-cache-mib`
 //! whenever the user did not supply those flags explicitly.
-use super::family::{detect_family, FamilyId, KvPoolKind};
+use super::family::{
+    detect_family, FamilyId, KvPoolKind, UmaSizing, GLM_BUDGET_RECLAIM_GIB, SHARED_BUDGET_RECLAIM_GIB,
+};
 use super::formats;
 use super::memory_fit;
 use super::moe_fit::{MoeFit, MoePack};
 use super::rocm_setup;
-use super::run::{CONVERSATION_CACHE_MIB_DEFAULT, CTX_DEFAULT, HOST_RESERVE_MIB_DEFAULT};
-use crucible_chat::pyjson;
-use crucible_chat::Value;
-use sha2::{Digest, Sha256};
+use super::run::{CTX_DEFAULT, HOST_RESERVE_MIB_DEFAULT};
+use crucible_chat::{pyjson, Dict, Value};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, OpenOptions};
-use std::io::Read;
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::OpenOptionsExt;
-use std::path::{Path, PathBuf};
+use std::fs;
+use std::path::Path;
+
+mod dsv41_sidecar;
+mod ladders;
+mod startup_check;
+
+use dsv41_sidecar::dsv41_expert_sidecar_layout;
+pub(super) use dsv41_sidecar::{resolve_dsv41_expert_stream, validate_dsv41_expert_stream, Dsv41ExpertStream};
+#[cfg(test)]
+pub(super) use dsv41_sidecar::{dsv41_checkpoint_fingerprint, write_dsv41_test_sidecar, DSV41_HASH_CALLS};
+pub(super) use ladders::{qsa_cache_mib, recommend_with_run};
+pub use ladders::{
+    recommend_defaults, recommend_muse_glimmer_defaults, recommend_muse_glimmer_defaults_with_prefill,
+    DEEPSEEKV41_RESERVE_MIB_128G,
+};
+pub(super) use startup_check::{
+    check_serve_text_uma, check_serve_vision_uma, kv_floor_delta, ServeVisionCheck, VisionUmaOutcome,
+};
 
 const KIB_PER_GIB: u64 = 1024 * 1024;
 const BYTES_PER_MIB: u64 = 1 << 20;
@@ -623,419 +637,7 @@ fn deepseekv41_routed_expert_key(key: &str, cfg: &formats::DeepseekV41Config) ->
         && (rest.starts_with("ffn.experts.") || rest.starts_with("mlp.experts."))
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct Dsv41ExpertStream {
-    pub cache_mib: u64,
-    pub store_dir: PathBuf,
-    pub trace: bool,
-    /// Source-weight fingerprint verified by the Rust preflight; passed to the plugin so the
-    /// C++ store does not hash the same checkpoint shards again.
-    pub fingerprint: Option<String>,
-}
-
-/// Parse and validate the DeepSeek-V4.1 expert streaming CLI options. `--dsv41-expert-cache`
-/// omitted or 0 disables streaming; a positive value must be at least 512 MiB (matching C++).
-pub(super) fn resolve_dsv41_expert_stream(
-    cache_mib: Option<i64>,
-    store: Option<&str>,
-    trace: bool,
-    checkpoint: &Path,
-) -> Result<Option<Dsv41ExpertStream>, String> {
-    let Some(cache_mib) = cache_mib else {
-        if store.is_some() || trace {
-            return Err("--dsv41-expert-store/--dsv41-expert-trace need --dsv41-expert-cache".into());
-        }
-        return Ok(None);
-    };
-    if !(0..=1_048_576).contains(&cache_mib) {
-        return Err("--dsv41-expert-cache must be in [0,1048576] MiB".into());
-    }
-    if cache_mib == 0 {
-        if store.is_some() || trace {
-            return Err("--dsv41-expert-cache 0 disables streaming; remove --dsv41-expert-store/--dsv41-expert-trace".into());
-        }
-        return Ok(None);
-    }
-    if cache_mib < 512 {
-        return Err("--dsv41-expert-cache must be 0 or >= 512 MiB".into());
-    }
-    let store_dir = match store {
-        Some("") => return Err("--dsv41-expert-store must not be empty".into()),
-        Some(dir) => PathBuf::from(dir),
-        None => {
-            let text = checkpoint.to_string_lossy();
-            let mut end = text.len();
-            while end > 1 && text.as_bytes()[end - 1] == b'/' {
-                end -= 1;
-            }
-            PathBuf::from(format!("{}-expert-sidecar", &text[..end]))
-        }
-    };
-    Ok(Some(Dsv41ExpertStream { cache_mib: cache_mib as u64, store_dir, trace, fingerprint: None }))
-}
-
-fn hex_digest(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0xf) as usize] as char);
-    }
-    out
-}
-
-fn dsv41_file_sha256(path: &Path) -> String {
-    let Ok(mut file) = fs::File::open(path) else { return "-".into() };
-    let mut hash = Sha256::new();
-    let mut buf = vec![0u8; 1 << 20];
-    let mut off = 0i64;
-    loop {
-        match file.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                hash.update(&buf[..n]);
-                // Do not leave large source shards in the page cache while hashing for integrity.
-                let _ = unsafe {
-                    libc::posix_fadvise(file.as_raw_fd(), off, n as i64, libc::POSIX_FADV_DONTNEED)
-                };
-                off += n as i64;
-            }
-            Err(_) => return "-".into(),
-        }
-    }
-    hex_digest(&hash.finalize())
-}
-
-#[cfg(test)]
-thread_local! {
-    pub(super) static DSV41_HASH_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-/// Bind the sidecar to checkpoint metadata plus source weight content (all direct non-hidden,
-/// non-Engram `*.safetensors` shards), matching `engine/model/deepseekv41/expert_store.h` and
-/// `tools/build_dsv41_expert_sidecar.py`.
-pub(super) fn dsv41_checkpoint_fingerprint(checkpoint: &Path) -> String {
-    #[cfg(test)]
-    DSV41_HASH_CALLS.set(DSV41_HASH_CALLS.get() + 1);
-    let mut files = vec![
-        "config.json".to_string(),
-        "quantization_config.json".to_string(),
-        "model.safetensors.index.json".to_string(),
-    ];
-    if let Ok(entries) = fs::read_dir(checkpoint) {
-        let mut weights = Vec::new();
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if name.starts_with('.')
-                || !name.ends_with(".safetensors")
-                || memory_fit::is_engram_sidecar(&name)
-            {
-                continue;
-            }
-            if fs::metadata(entry.path()).map(|m| m.is_file()).unwrap_or(false) {
-                weights.push(name);
-            }
-        }
-        weights.sort();
-        files.extend(weights);
-    }
-    let mut text = String::new();
-    for name in &files {
-        text.push_str(&format!("{name}:{}\n", dsv41_file_sha256(&checkpoint.join(name))));
-    }
-    hex_digest(&Sha256::digest(text.as_bytes()))
-}
-
-fn dsv41_is_lower_hex_sha256(text: &str) -> bool {
-    text.len() == 64 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
-
-/// Worst-case working set of one MoE layer: a forward/prefill pass may select any subset of
-/// that layer's routed experts, so the arena must hold a whole layer's records.
-fn dsv41_max_layer_bytes(layer_lengths: &[Vec<u64>]) -> Result<u64, String> {
-    let mut worst = 0u64;
-    for lens in layer_lengths {
-        let sum = lens
-            .iter()
-            .try_fold(0u64, |acc, &bytes| acc.checked_add(bytes))
-            .ok_or_else(|| "DeepSeek-V4.1 expert streaming routed working set overflows".to_string())?;
-        worst = worst.max(sum);
-    }
-    Ok(worst)
-}
-
-fn dsv41_tile_dwords(k: u64) -> Option<u64> {
-    if (1..=8).contains(&k) {
-        Some(8 * k)
-    } else if k == 15 || k == 25 || k == 35 {
-        Some(4 * (2 * (k / 10) + 1))
-    } else {
-        None
-    }
-}
-
-fn parse_u64_field(text: &str, what: &str) -> Result<u64, String> {
-    if text.is_empty() || text.starts_with('-') || text.starts_with('+') {
-        return Err(format!("invalid {what} in schema"));
-    }
-    text.parse::<u64>().map_err(|_| format!("invalid {what} in schema"))
-}
-
-const DSV41_MAX_MANIFEST_BYTES: u64 = 64 << 20;
-const DSV41_MAX_EXPERT_RECORDS: u64 = 1 << 20;
-
-fn open_dsv41_sidecar_regular(path: &Path) -> std::io::Result<(fs::File, fs::Metadata)> {
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)?;
-    let meta = file.metadata()?;
-    Ok((file, meta))
-}
-
-#[derive(Debug)]
-struct Dsv41ExpertSidecarAccounting {
-    cache_bytes: u64,
-    staging_bytes: u64,
-    declared_fingerprint: String,
-}
-
-/// Fail closed when the sidecar directory, manifest or checkpoint fingerprint cannot be used.
-/// Returns the verified source-weight fingerprint for forwarding to the plugin.
-pub(super) fn validate_dsv41_expert_stream(
-    checkpoint: &Path,
-    cfg: &formats::DeepseekV41Config,
-    stream: &Dsv41ExpertStream,
-) -> Result<String, String> {
-    dsv41_expert_sidecar_accounting(checkpoint, cfg, stream).map(|a| a.declared_fingerprint)
-}
-
-/// Validate the sidecar manifest and compute its UMA cache plus the two pinned staging buffers.
-fn dsv41_expert_sidecar_accounting(
-    checkpoint: &Path,
-    cfg: &formats::DeepseekV41Config,
-    stream: &Dsv41ExpertStream,
-) -> Result<Dsv41ExpertSidecarAccounting, String> {
-    let layout = dsv41_expert_sidecar_layout(cfg, stream)?;
-    if layout.declared_fingerprint != dsv41_checkpoint_fingerprint(checkpoint) {
-        return Err(format!("{}: fingerprint does not match the checkpoint", stream.store_dir.display()));
-    }
-    Ok(layout)
-}
-
-/// Auto-fit needs only sizes. A manifest fingerprint is a claim, never a source of trust.
-/// After admission, check it against the verified digest on every subsequent layout pass.
-fn dsv41_expert_sidecar_layout(
-    cfg: &formats::DeepseekV41Config,
-    stream: &Dsv41ExpertStream,
-) -> Result<Dsv41ExpertSidecarAccounting, String> {
-    let store = &stream.store_dir;
-    let bin = store.join("experts.bin");
-    let (_, bin_meta) = open_dsv41_sidecar_regular(&bin).map_err(|e| {
-        format!(
-            "DeepSeek-V4.1 expert streaming sidecar missing {}: {e} \
-             (build it with tools/build_dsv41_expert_sidecar.py or pass --dsv41-expert-store)",
-            bin.display()
-        )
-    })?;
-    if !bin_meta.is_file() || bin_meta.len() == 0 {
-        return Err(format!("DeepSeek-V4.1 expert streaming sidecar {} is not a non-empty regular file", bin.display()));
-    }
-    let manifest = store.join("manifest.tsv");
-    let (mut manifest_file, manifest_meta) = open_dsv41_sidecar_regular(&manifest)
-        .map_err(|e| format!("DeepSeek-V4.1 expert streaming manifest unreadable {}: {e}", manifest.display()))?;
-    if !manifest_meta.is_file()
-        || manifest_meta.len() == 0
-        || manifest_meta.len() > DSV41_MAX_MANIFEST_BYTES
-    {
-        return Err(format!("DeepSeek-V4.1 expert streaming manifest has an invalid size or type: {}", manifest.display()));
-    }
-    let mut text = String::new();
-    manifest_file
-        .by_ref()
-        .take(DSV41_MAX_MANIFEST_BYTES + 1)
-        .read_to_string(&mut text)
-        .map_err(|e| format!("DeepSeek-V4.1 expert streaming manifest unreadable {}: {e}", manifest.display()))?;
-    if text.len() as u64 > DSV41_MAX_MANIFEST_BYTES {
-        return Err(format!("DeepSeek-V4.1 expert streaming manifest is too large: {}", manifest.display()));
-    }
-    let layers = cfg.num_hidden_layers.max(0) as u64;
-    let experts = cfg.n_routed_experts.max(0) as u64;
-    let hidden = cfg.hidden_size.max(0) as u64;
-    let inter = cfg.moe_intermediate_size.max(0) as u64;
-    if layers == 0 || experts == 0 || hidden == 0 || inter == 0 {
-        return Err("DeepSeek-V4.1 expert streaming needs a positive layer/expert/hidden/inter geometry".into());
-    }
-    if !hidden.is_multiple_of(128) || !inter.is_multiple_of(128) {
-        return Err("DeepSeek-V4.1 expert streaming needs hidden and inter multiples of 128".into());
-    }
-    let total_experts = layers
-        .checked_mul(experts)
-        .filter(|&n| n <= DSV41_MAX_EXPERT_RECORDS)
-        .ok_or_else(|| format!("DeepSeek-V4.1 expert streaming geometry {layers}x{experts} is too large"))?;
-    let mut meta = BTreeMap::<&str, &str>::new();
-    let mut saw_columns = false;
-    let mut rows = 0u64;
-    let mut max_record = 0u64;
-    let mut seen = vec![false; total_experts as usize];
-    let mut record_spans = Vec::with_capacity(total_experts as usize);
-    let mut layer_lengths = vec![Vec::<u64>::new(); layers as usize];
-    let in_dims = [hidden, inter, hidden];
-    let out_dims = [inter, hidden, inter];
-    for line in text.lines() {
-        let line = line.strip_suffix('\r').unwrap_or(line);
-        if line.is_empty() {
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix('#') {
-            if saw_columns {
-                return Err(format!("{}: metadata after column header", manifest.display()));
-            }
-            let rest = rest.trim_start();
-            let (key, value) =
-                rest.split_once('=').ok_or_else(|| format!("{}: bad metadata line", manifest.display()))?;
-            if meta.insert(key, value).is_some() {
-                return Err(format!("{}: duplicate metadata {key}", manifest.display()));
-            }
-            continue;
-        }
-        if !saw_columns {
-            let expect = |key: &str| {
-                meta.get(key).ok_or_else(|| format!("{}: missing metadata {key}", manifest.display()))
-            };
-            let cols = line.split('\t').collect::<Vec<_>>();
-            let expected_cols = [
-                "layer", "expert", "offset", "length", "w1_k", "w1_tiles_off", "w1_tiles_bytes",
-                "w1_in_off", "w1_in_bytes", "w1_out_off", "w1_out_bytes", "w2_k", "w2_tiles_off",
-                "w2_tiles_bytes", "w2_in_off", "w2_in_bytes", "w2_out_off", "w2_out_bytes", "w3_k",
-                "w3_tiles_off", "w3_tiles_bytes", "w3_in_off", "w3_in_bytes", "w3_out_off",
-                "w3_out_bytes", "sha256",
-            ];
-            let declared_fingerprint = *expect("checkpoint_fingerprint")?;
-            if meta.len() != 7
-                || *expect("format")? != "crucible-dsv41-expert-sidecar"
-                || *expect("version")? != "3"
-                || parse_u64_field(expect("layers")?, "layers")? != layers
-                || parse_u64_field(expect("experts")?, "experts")? != experts
-                || parse_u64_field(expect("hidden")?, "hidden")? != hidden
-                || parse_u64_field(expect("inter")?, "inter")? != inter
-                || !dsv41_is_lower_hex_sha256(declared_fingerprint)
-                || stream.fingerprint.as_deref().is_some_and(|fp| fp != declared_fingerprint)
-                || cols.as_slice() != expected_cols
-            {
-                return Err(format!("{}: metadata or column header does not match the checkpoint", manifest.display()));
-            }
-            saw_columns = true;
-            continue;
-        }
-        let f = line.split('\t').collect::<Vec<_>>();
-        if f.len() != 26 {
-            return Err(format!("{}: bad manifest row ({} fields)", manifest.display(), f.len()));
-        }
-        let layer = f[0].parse::<u64>().map_err(|_| "bad manifest layer".to_string())?;
-        let expert = f[1].parse::<u64>().map_err(|_| "bad manifest expert".to_string())?;
-        if layer >= layers || expert >= experts {
-            return Err(format!("{}: layer/expert out of range", manifest.display()));
-        }
-        let slot = (layer * experts + expert) as usize;
-        if seen[slot] {
-            return Err(format!("{}: duplicate manifest row", manifest.display()));
-        }
-        seen[slot] = true;
-        let offset = parse_u64_field(f[2], "offset")?;
-        let length = parse_u64_field(f[3], "length")?;
-        if length == 0 || offset % 4096 != 0 || length % 4096 != 0 {
-            return Err(format!("{}: unaligned manifest record", manifest.display()));
-        }
-        if offset > bin_meta.len() || length > bin_meta.len() - offset {
-            return Err(format!("{}: manifest record lies outside experts.bin", manifest.display()));
-        }
-        if !dsv41_is_lower_hex_sha256(f[25]) {
-            return Err(format!("{}: invalid record digest in manifest", manifest.display()));
-        }
-        record_spans.push((offset, offset + length));
-        layer_lengths[layer as usize].push(length);
-        let mut spans = Vec::with_capacity(9);
-        for p in 0..3usize {
-            let b = 4 + p * 7;
-            let k = parse_u64_field(f[b], "k")?;
-            let tile_dwords = dsv41_tile_dwords(k)
-                .ok_or_else(|| format!("{}: invalid EXL3 k in manifest", manifest.display()))?;
-            let tiles_off = parse_u64_field(f[b + 1], "tiles_off")?;
-            let tiles_bytes = parse_u64_field(f[b + 2], "tiles_bytes")?;
-            let in_off = parse_u64_field(f[b + 3], "in_off")?;
-            let in_bytes = parse_u64_field(f[b + 4], "in_bytes")?;
-            let out_off = parse_u64_field(f[b + 5], "out_off")?;
-            let out_bytes = parse_u64_field(f[b + 6], "out_bytes")?;
-            if tiles_off % 256 != 0 || in_off % 256 != 0 || out_off % 256 != 0 {
-                return Err(format!("{}: unaligned manifest section", manifest.display()));
-            }
-            let expected_tiles = (out_dims[p] / 16)
-                .checked_mul(in_dims[p] / 16)
-                .and_then(|v| v.checked_mul(tile_dwords))
-                .and_then(|v| v.checked_mul(4))
-                .ok_or_else(|| format!("{}: manifest section size overflow", manifest.display()))?;
-            let expected_in = in_dims[p].saturating_mul(2);
-            let expected_out = out_dims[p].saturating_mul(2);
-            if tiles_bytes != expected_tiles || in_bytes != expected_in || out_bytes != expected_out {
-                return Err(format!("{}: section size does not match manifest geometry", manifest.display()));
-            }
-            for (off, bytes) in [(tiles_off, tiles_bytes), (in_off, in_bytes), (out_off, out_bytes)] {
-                let end = off
-                    .checked_add(bytes)
-                    .filter(|end| *end <= length)
-                    .ok_or_else(|| format!("{}: manifest section lies outside record", manifest.display()))?;
-                spans.push((off, end));
-            }
-        }
-        spans.sort_unstable();
-        for pair in spans.windows(2) {
-            if pair[1].0 < pair[0].1 {
-                return Err(format!("{}: overlapping manifest sections", manifest.display()));
-            }
-        }
-        rows += 1;
-        max_record = max_record.max(length);
-    }
-    if !saw_columns {
-        return Err(format!("{}: missing manifest header", manifest.display()));
-    }
-    if rows != total_experts {
-        return Err(format!("{}: manifest has {rows} of {total_experts} experts", manifest.display()));
-    }
-    record_spans.sort_unstable();
-    for pair in record_spans.windows(2) {
-        if pair[1].0 < pair[0].1 {
-            return Err(format!("{}: overlapping manifest records", manifest.display()));
-        }
-    }
-    let worst_layer_bytes = dsv41_max_layer_bytes(&layer_lengths)?;
-    let cache_bytes = stream
-        .cache_mib
-        .checked_mul(BYTES_PER_MIB)
-        .ok_or_else(|| "DeepSeek-V4.1 expert streaming cache size overflows".to_string())?;
-    if cache_bytes < max_record {
-        return Err(format!(
-            "DeepSeek-V4.1 expert streaming cache {} MiB is smaller than the largest expert record ({max_record} bytes)",
-            stream.cache_mib
-        ));
-    }
-    if cache_bytes < worst_layer_bytes {
-        return Err(format!(
-            "DeepSeek-V4.1 expert streaming cache {} MiB is smaller than one layer's routed-expert working set ({worst_layer_bytes} bytes)",
-            stream.cache_mib
-        ));
-    }
-    let staging_bytes = max_record
-        .checked_mul(2)
-        .ok_or_else(|| "DeepSeek-V4.1 expert streaming staging size overflows".to_string())?;
-    Ok(Dsv41ExpertSidecarAccounting {
-        cache_bytes,
-        staging_bytes,
-        declared_fingerprint: meta["checkpoint_fingerprint"].to_string(),
-    })
-}
-
+#[derive(Clone, Copy)]
 struct StorageModes<'a> {
     exact: bool,
     pool: &'a str,
@@ -1044,241 +646,314 @@ struct StorageModes<'a> {
     expert_stream: Option<&'a Dsv41ExpertStream>,
 }
 
+/// The checkpoint config of a family with its own sizing model. An unreadable config gives `None`.
+#[derive(Default)]
+struct FamilyConfigs {
+    inkling2: Option<formats::Inkling2Config>,
+    muse_glimmer: Option<formats::MuseGlimmerConfig>,
+    glm5next: Option<formats::Glm5NextConfig>,
+    deepseekv41: Option<formats::DeepseekV41Config>,
+}
+
+impl FamilyConfigs {
+    fn read(sizing: UmaSizing, checkpoint: &Path) -> Self {
+        let mut out = Self::default();
+        match sizing {
+            UmaSizing::Inkling => out.inkling2 = formats::inkling2_config(checkpoint).ok(),
+            UmaSizing::MuseGlimmer => out.muse_glimmer = formats::muse_glimmer_config(checkpoint).ok(),
+            UmaSizing::Glm => out.glm5next = formats::glm5next_config(checkpoint).ok(),
+            UmaSizing::DeepseekV41 => out.deepseekv41 = formats::deepseekv41_config(checkpoint).ok(),
+            UmaSizing::Qsa | UmaSizing::DenseQsa => {}
+        }
+        out
+    }
+
+    /// State bytes of one full slot at the default context, with the stock geometry for an unreadable config.
+    fn slot_256k_bytes(&self, family: FamilyId, checkpoint: &Path, storage: SlotStorage) -> u64 {
+        let mtp = storage.window != 0;
+        match family.uma_policy().sizing {
+            UmaSizing::DeepseekV41 => match &self.deepseekv41 {
+                Some(cfg) => {
+                    memory_fit::deepseekv41_stream_bytes(cfg, CTX_DEFAULT, mtp && cfg.num_nextn_predict_layers > 0)
+                }
+                None => {
+                    let stock = formats::DeepseekV41Config::flash_41(false);
+                    memory_fit::deepseekv41_stream_bytes(&stock, CTX_DEFAULT, true)
+                }
+            },
+            UmaSizing::Glm => match &self.glm5next {
+                Some(cfg) => {
+                    memory_fit::glm5next_stream_bytes(cfg, CTX_DEFAULT, mtp && cfg.num_nextn_predict_layers > 0)
+                }
+                None => memory_fit::glm5next_stream_bytes(&formats::Glm5NextConfig::flash_53(true), CTX_DEFAULT, mtp),
+            },
+            UmaSizing::MuseGlimmer => {
+                let stock = formats::MuseGlimmerConfig::model_15_30b();
+                memory_fit::muse_glimmer_stream_bytes(self.muse_glimmer.as_ref().unwrap_or(&stock), CTX_DEFAULT)
+            }
+            UmaSizing::DenseQsa => formats::qwen4_dense_config(checkpoint)
+                .map(|cfg| storage.dense_slot_bytes(&cfg, CTX_DEFAULT, CTX_DEFAULT))
+                .unwrap_or_else(|_| storage.moe_slot_bytes(true)),
+            UmaSizing::Inkling | UmaSizing::Qsa => storage.moe_slot_bytes(family.is_qwen4()),
+        }
+    }
+}
+
+/// What the weight index and the shard files say about a checkpoint.
+#[derive(Default)]
+struct WeightScan {
+    weights_bytes: u64,
+    routed_expert_bytes: u64,
+    counted_mtp: bool,
+    counted_mtp4: bool,
+    counted_vision_k6: bool,
+    has_mtp: bool,
+    exl3: bool,
+    /// The Inkling head screen is on: look for its tensor.
+    check_inkling_head: bool,
+    inkling_exl3_head: bool,
+    pack: MoePack,
+}
+
+impl WeightScan {
+    fn read_index(
+        &mut self,
+        checkpoint: &Path,
+        sizing: UmaSizing,
+        configs: &mut FamilyConfigs,
+        window: i64,
+        modes: StorageModes<'_>,
+    ) -> Result<(), String> {
+        let Ok(text) = fs::read_to_string(checkpoint.join("model.safetensors.index.json")) else { return Ok(()) };
+        let Ok(doc) = pyjson::loads(&text) else { return Ok(()) };
+        if let Some(Value::Dict(wm)) = doc.get("weight_map") {
+            self.read_weight_map(wm, checkpoint, sizing, configs, window, modes)?;
+        }
+        if self.weights_bytes == 0 {
+            if let Some(Value::Int(total)) = doc.get("metadata").and_then(|m| m.get("total_size")) {
+                if *total > 0 {
+                    self.weights_bytes = *total as u64;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn read_weight_map(
+        &mut self,
+        wm: &Dict,
+        checkpoint: &Path,
+        sizing: UmaSizing,
+        configs: &mut FamilyConfigs,
+        window: i64,
+        modes: StorageModes<'_>,
+    ) -> Result<(), String> {
+        let is_deepseekv41 = sizing == UmaSizing::DeepseekV41;
+        // CheckpointIsNativeFp8Bf16 uses the trunk, not the optional MTP sidecar.
+        self.exl3 = wm.contains_key("model.language_model.layers.0.linear_attn.in_proj_qkv.trellis");
+        self.pack.native_fp8 =
+            !self.exl3 && wm.contains_key("model.language_model.layers.0.linear_attn.in_proj_qkv.weight");
+        self.pack.mtp_fp8 = !wm.contains_key("mtp.layers.0.self_attn.q_proj.trellis")
+            && (wm.contains_key("mtp.layers.0.self_attn.q_proj.weight")
+                || wm.contains_key("mtp.layers.0.mlp.experts.0.gate_proj.weight_scale_inv"));
+        let mut shards = BTreeMap::<&str, Vec<&str>>::new();
+        let mut rank_shards = BTreeSet::new();
+        let mut projections = 0u64;
+        for (k, v) in wm {
+            if k.starts_with("mtp.") {
+                self.has_mtp = true;
+            }
+            let Some(name) = v.as_str().filter(|name| !name.contains("..") && !name.contains('/')) else { continue };
+            if is_deepseekv41 && memory_fit::is_engram_sidecar(name) {
+                if let Some(cfg) = &configs.deepseekv41 {
+                    projections = projections.saturating_add(memory_fit::engram_projection_bytes(k, cfg));
+                }
+                continue;
+            }
+            match name {
+                "mtp.safetensors" => self.counted_mtp = true,
+                "mtp4.safetensors" => self.counted_mtp4 = true,
+                "vision_k6.safetensors" => self.counted_vision_k6 = true,
+                _ => {}
+            }
+            if self.check_inkling_head && k == INKLING_HEAD {
+                // Reserve conservatively when only the index is present during preflight.
+                self.inkling_exl3_head = inkling_screen_shape(&checkpoint.join(name)).unwrap_or(true);
+            }
+            if sizing == UmaSizing::Glm && super::glm5next_fit::is_kda_projection(k) {
+                rank_shards.insert(name);
+            }
+            let keys = shards.entry(name).or_default();
+            if is_deepseekv41 {
+                keys.push(k);
+            }
+        }
+        if let Some(cfg) = &mut configs.glm5next {
+            for name in rank_shards {
+                if let Some(rank) = super::glm5next_fit::kda_rank(&checkpoint.join(name)) {
+                    cfg.max_kda_rank = cfg.max_kda_rank.max(rank);
+                }
+            }
+        }
+        for (shard, keys) in shards {
+            self.add_shard(&checkpoint.join(shard), &keys, configs.deepseekv41.as_ref(), window, modes)?;
+        }
+        if self.weights_bytes != 0 {
+            self.weights_bytes = self.weights_bytes.saturating_add(projections);
+        }
+        Ok(())
+    }
+
+    fn add_shard(
+        &mut self,
+        path: &Path,
+        keys: &[&str],
+        deepseekv41: Option<&formats::DeepseekV41Config>,
+        window: i64,
+        modes: StorageModes<'_>,
+    ) -> Result<(), String> {
+        let mut device_bytes = None;
+        if let Some(cfg) = deepseekv41 {
+            let mtp = window != 0 && cfg.num_nextn_predict_layers > 0;
+            if let Some((total, routed)) =
+                deepseekv41_shard_bytes(path, keys, cfg, mtp, modes.vision && cfg.has_vision)
+            {
+                device_bytes = Some(total);
+                self.routed_expert_bytes = self.routed_expert_bytes.saturating_add(routed);
+            } else if modes.expert_stream.is_some() {
+                return Err(format!(
+                    "DeepSeek-V4.1 expert streaming cannot account for unreadable shard header {}",
+                    path.display()
+                ));
+            }
+        }
+        // Keep the file-size fallback for other families and incomplete or unreadable headers.
+        if let Some(bytes) = device_bytes.or_else(|| fs::metadata(path).ok().map(|m| m.len())) {
+            self.weights_bytes = self.weights_bytes.saturating_add(bytes);
+        }
+        Ok(())
+    }
+
+    /// Sum the weight files of a checkpoint whose index gives no size.
+    fn add_folder(&mut self, checkpoint: &Path, sizing: UmaSizing, vision: bool) {
+        let Ok(entries) = fs::read_dir(checkpoint) else { return };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let s = name.to_string_lossy();
+            if s.ends_with(".safetensors")
+                && !is_ple_sidecar_name(&s)
+                && !(sizing == UmaSizing::DeepseekV41 && memory_fit::is_engram_sidecar(&s))
+                && (vision || s != "vision_k6.safetensors")
+            {
+                if self.check_inkling_head && !self.inkling_exl3_head {
+                    self.inkling_exl3_head = inkling_screen_shape(&entry.path()).unwrap_or(false);
+                }
+                // Follow symlinks (HF hub snapshots symlink to ../../blobs/<oid>).
+                self.add_file(&entry.path());
+            }
+        }
+    }
+
+    /// Add the sidecars that sit outside model.safetensors.index.json.
+    fn add_unindexed_sidecars(&mut self, checkpoint: &Path, vision_k6: bool) {
+        // Standalone mtp.safetensors (DSpark drafter, ~606 MiB).
+        if !self.counted_mtp {
+            self.add_file(&checkpoint.join("mtp.safetensors"));
+        }
+        // Standalone mtp4.safetensors (official Dec 7 1207 BF16/FP8 MTP sidecar, ~912 MiB).
+        if !self.counted_mtp4 {
+            self.add_file(&checkpoint.join("mtp4.safetensors"));
+        }
+        // Standalone vision_k6.safetensors (~310 MiB).
+        if vision_k6 && !self.counted_vision_k6 {
+            self.add_file(&checkpoint.join("vision_k6.safetensors"));
+        }
+    }
+
+    fn add_file(&mut self, path: &Path) {
+        if let Ok(meta) = fs::metadata(path) {
+            self.weights_bytes = self.weights_bytes.saturating_add(meta.len());
+        }
+    }
+
+    /// Replace the exact counted safetensors device bytes (not the padded sidecar file size)
+    /// and charge the UMA cache plus both 4 KiB-padded pinned staging buffers.
+    fn charge_expert_stream(
+        &mut self,
+        cfg: Option<&formats::DeepseekV41Config>,
+        stream: &Dsv41ExpertStream,
+    ) -> Result<(), String> {
+        let cfg = cfg.ok_or_else(|| "DeepSeek-V4.1 expert streaming needs a readable config.json".to_string())?;
+        let sidecar = dsv41_expert_sidecar_layout(cfg, stream)?;
+        if self.routed_expert_bytes == 0 {
+            return Err(
+                "DeepSeek-V4.1 expert streaming found no main-layer routed-expert tensors in the checkpoint index"
+                    .into(),
+            );
+        }
+        self.weights_bytes = self
+            .weights_bytes
+            .saturating_sub(self.routed_expert_bytes)
+            .saturating_add(sidecar.cache_bytes)
+            .saturating_add(sidecar.staging_bytes);
+        Ok(())
+    }
+}
+
 fn measure_storage(
     checkpoint: &Path,
     compact: bool,
     window: i64,
-    StorageModes { exact, pool, head_screen, vision, expert_stream }: StorageModes<'_>,
+    modes: StorageModes<'_>,
     kv_layout: KvCacheLayout,
     pending_rows: u64,
 ) -> Result<(CheckpointFootprint, SlotStorage, MoePack), String> {
+    let StorageModes { exact, pool, head_screen, vision, expert_stream } = modes;
     let family = detect_family(checkpoint);
     let caps = family.caps();
-    let is_qwen4_dense = family == FamilyId::Qwen4Dense;
-    let is_qwen4 = family.is_qwen4();
-    let is_inkling2 = family == FamilyId::Inkling;
-    let inkling2_config = if is_inkling2 { formats::inkling2_config(checkpoint).ok() } else { None };
-    let is_muse_glimmer = family == FamilyId::MuseGlimmer;
-    let muse_glimmer_config = if is_muse_glimmer { formats::muse_glimmer_config(checkpoint).ok() } else { None };
-    let is_glm5next = family == FamilyId::Glm;
-    let mut glm5next_config = if is_glm5next { formats::glm5next_config(checkpoint).ok() } else { None };
-    let is_deepseekv41 = family == FamilyId::DeepseekV41;
-    let deepseekv41_config = if is_deepseekv41 { formats::deepseekv41_config(checkpoint).ok() } else { None };
+    let policy = family.uma_policy();
+    let sizing = policy.sizing;
+    let mut configs = FamilyConfigs::read(sizing, checkpoint);
     // Only families with a PLE n-gram table charge PLE sidecar bytes.
     let ple_bytes = if caps.has_ple_table { ple_sidecar_bytes(checkpoint).unwrap_or(0) } else { 0 };
-
-    let mut weights_bytes: u64 = 0;
-    let mut routed_expert_bytes: u64 = 0;
-    let mut counted_mtp = false;
-    let mut counted_mtp4 = false;
-    let mut counted_vision_k6 = false;
-    let mut has_mtp = false;
-    let mut exl3 = false;
-    let check_inkling_head = is_inkling2 && !exact && head_screen != "0";
-    let mut inkling_exl3_head = false;
-    let mut pack = MoePack::default();
-    let index_path = checkpoint.join("model.safetensors.index.json");
-    if let Ok(text) = fs::read_to_string(&index_path) {
-        if let Ok(doc) = pyjson::loads(&text) {
-            if let Some(Value::Dict(wm)) = doc.get("weight_map") {
-                // CheckpointIsNativeFp8Bf16 uses the trunk, not the optional MTP sidecar.
-                exl3 = wm.contains_key("model.language_model.layers.0.linear_attn.in_proj_qkv.trellis");
-                pack.native_fp8 =
-                    !exl3 && wm.contains_key("model.language_model.layers.0.linear_attn.in_proj_qkv.weight");
-                pack.mtp_fp8 = !wm.contains_key("mtp.layers.0.self_attn.q_proj.trellis")
-                    && (wm.contains_key("mtp.layers.0.self_attn.q_proj.weight")
-                        || wm.contains_key("mtp.layers.0.mlp.experts.0.gate_proj.weight_scale_inv"));
-                let mut shards = BTreeMap::<&str, Vec<&str>>::new();
-                let mut rank_shards = BTreeSet::new();
-                let mut projections = 0u64;
-                for (k, v) in wm {
-                    if k.starts_with("mtp.") {
-                        has_mtp = true;
-                    }
-                    if let Some(name) = v.as_str() {
-                        if !name.contains("..") && !name.contains('/') {
-                            if is_deepseekv41 && memory_fit::is_engram_sidecar(name) {
-                                if let Some(cfg) = &deepseekv41_config {
-                                    projections = projections.saturating_add(memory_fit::engram_projection_bytes(k, cfg));
-                                }
-                                continue;
-                            }
-                            if name == "mtp.safetensors" {
-                                counted_mtp = true;
-                            } else if name == "mtp4.safetensors" {
-                                counted_mtp4 = true;
-                            } else if name == "vision_k6.safetensors" {
-                                counted_vision_k6 = true;
-                            }
-                            if check_inkling_head && k == INKLING_HEAD {
-                                // Reserve conservatively when only the index is present during preflight.
-                                inkling_exl3_head = inkling_screen_shape(&checkpoint.join(name)).unwrap_or(true);
-                            }
-                            if is_glm5next && super::glm5next_fit::is_kda_projection(k) {
-                                rank_shards.insert(name);
-                            }
-                            let keys = shards.entry(name).or_default();
-                            if is_deepseekv41 {
-                                keys.push(k);
-                            }
-                        }
-                    }
-                }
-                if let Some(cfg) = &mut glm5next_config {
-                    for name in rank_shards {
-                        if let Some(rank) = super::glm5next_fit::kda_rank(&checkpoint.join(name)) {
-                            cfg.max_kda_rank = cfg.max_kda_rank.max(rank);
-                        }
-                    }
-                }
-                for (shard, keys) in shards {
-                    let path = checkpoint.join(shard);
-                    let mut device_bytes = None;
-                    if let Some(cfg) = &deepseekv41_config {
-                        let mtp = window != 0 && cfg.num_nextn_predict_layers > 0;
-                        if let Some((total, routed)) =
-                            deepseekv41_shard_bytes(&path, &keys, cfg, mtp, vision && cfg.has_vision)
-                        {
-                            device_bytes = Some(total);
-                            routed_expert_bytes = routed_expert_bytes.saturating_add(routed);
-                        } else if expert_stream.is_some() {
-                            return Err(format!(
-                                "DeepSeek-V4.1 expert streaming cannot account for unreadable shard header {}",
-                                path.display()
-                            ));
-                        }
-                    }
-                    // Keep the file-size fallback for other families and incomplete or unreadable headers.
-                    if let Some(bytes) = device_bytes.or_else(|| fs::metadata(path).ok().map(|m| m.len())) {
-                        weights_bytes = weights_bytes.saturating_add(bytes);
-                    }
-                }
-                if weights_bytes != 0 {
-                    weights_bytes = weights_bytes.saturating_add(projections);
-                }
-            }
-            if weights_bytes == 0 {
-                if let Some(Value::Int(total)) = doc.get("metadata").and_then(|m| m.get("total_size")) {
-                    if *total > 0 {
-                        weights_bytes = *total as u64;
-                    }
-                }
-            }
-        }
+    let screen_on = !exact && head_screen != "0";
+    let mut scan =
+        WeightScan { check_inkling_head: sizing == UmaSizing::Inkling && screen_on, ..WeightScan::default() };
+    scan.read_index(checkpoint, sizing, &mut configs, window, modes)?;
+    if scan.weights_bytes == 0 {
+        scan.add_folder(checkpoint, sizing, vision);
+    } else {
+        scan.add_unindexed_sidecars(checkpoint, vision && caps.kv_pool == KvPoolKind::QsaPaged);
     }
     // ResolveQsaPoolBf16: exact mode wins. Unknown formats retain a conservative FP32 budget.
-    let pool_bf16 = !exact && (pool == "1" || (matches!(pool, "" | "auto") && exl3));
-    let eff_kv = if exact || is_qwen4_dense { KvCacheLayout::Fp16 } else { kv_layout };
-    let storage = SlotStorage { pending_rows, compact, pool_bf16, window, kv_layout: eff_kv, has_mtp };
-    let slot_256k_bytes = match family {
-        FamilyId::DeepseekV41 => deepseekv41_config
-            .as_ref()
-            .map(|cfg| memory_fit::deepseekv41_stream_bytes(cfg, CTX_DEFAULT, window != 0 && cfg.num_nextn_predict_layers > 0))
-            .unwrap_or_else(|| {
-                let d = formats::DeepseekV41Config::flash_41(false);
-                memory_fit::deepseekv41_stream_bytes(&d, CTX_DEFAULT, true)
-            }),
-        FamilyId::Glm => glm5next_config
-            .as_ref()
-            .map(|cfg| memory_fit::glm5next_stream_bytes(cfg, CTX_DEFAULT, window != 0 && cfg.num_nextn_predict_layers > 0))
-            .unwrap_or_else(|| {
-                let d = formats::Glm5NextConfig::flash_53(true);
-                memory_fit::glm5next_stream_bytes(&d, CTX_DEFAULT, window != 0)
-            }),
-        FamilyId::MuseGlimmer => muse_glimmer_config
-            .as_ref()
-            .map(|cfg| memory_fit::muse_glimmer_stream_bytes(cfg, CTX_DEFAULT))
-            .unwrap_or_else(|| {
-                let d = formats::MuseGlimmerConfig::model_15_30b();
-                memory_fit::muse_glimmer_stream_bytes(&d, CTX_DEFAULT)
-            }),
-        FamilyId::Qwen4Dense => formats::qwen4_dense_config(checkpoint)
-            .map(|cfg| storage.dense_slot_bytes(&cfg, CTX_DEFAULT, CTX_DEFAULT))
-            .unwrap_or_else(|_| storage.moe_slot_bytes(true)),
-        _ => storage.moe_slot_bytes(is_qwen4),
-    };
-    if weights_bytes == 0 {
-        if let Ok(entries) = fs::read_dir(checkpoint) {
-            for entry in entries.flatten() {
-                let name = entry.file_name();
-                let s = name.to_string_lossy();
-                if s.ends_with(".safetensors")
-                    && !is_ple_sidecar_name(&s)
-                    && !(is_deepseekv41 && memory_fit::is_engram_sidecar(&s))
-                    && (vision || s != "vision_k6.safetensors")
-                {
-                    if check_inkling_head && !inkling_exl3_head {
-                        inkling_exl3_head = inkling_screen_shape(&entry.path()).unwrap_or(false);
-                    }
-                    // Follow symlinks (HF hub snapshots symlink to ../../blobs/<oid>).
-                    if let Ok(meta) = fs::metadata(entry.path()) {
-                        weights_bytes = weights_bytes.saturating_add(meta.len());
-                    }
-                }
-            }
-        }
-    } else {
-        if !counted_mtp {
-            // Standalone mtp.safetensors (DSpark drafter, ~606 MiB) sits outside model.safetensors.index.json.
-            if let Ok(meta) = fs::metadata(checkpoint.join("mtp.safetensors")) {
-                weights_bytes = weights_bytes.saturating_add(meta.len());
-            }
-        }
-        if !counted_mtp4 {
-            // Standalone mtp4.safetensors (official Dec 7 1207 BF16/FP8 MTP sidecar, ~912 MiB) sits outside index.json.
-            if let Ok(meta) = fs::metadata(checkpoint.join("mtp4.safetensors")) {
-                weights_bytes = weights_bytes.saturating_add(meta.len());
-            }
-        }
-        if vision && !counted_vision_k6 && caps.kv_pool == KvPoolKind::QsaPaged {
-            // Standalone vision_k6.safetensors (~310 MiB) sits outside model.safetensors.index.json when added as a sidecar.
-            if let Ok(meta) = fs::metadata(checkpoint.join("vision_k6.safetensors")) {
-                weights_bytes = weights_bytes.saturating_add(meta.len());
-            }
-        }
-    }
-    let head_screen_on = !exact && head_screen != "0" && exl3 && caps.kv_pool == KvPoolKind::QsaPaged && !is_qwen4_dense;
+    let pool_bf16 = !exact && (pool == "1" || (matches!(pool, "" | "auto") && scan.exl3));
+    let kv_layout = if exact || sizing == UmaSizing::DenseQsa { KvCacheLayout::Fp16 } else { kv_layout };
+    let storage = SlotStorage { pending_rows, compact, pool_bf16, window, kv_layout, has_mtp: scan.has_mtp };
+    let slot_256k_bytes = configs.slot_256k_bytes(family, checkpoint, storage);
     // Inkling stores the padded projection, not just the 200,058 valid output scores.
-    let head_screen_bytes = if inkling_exl3_head {
+    let head_screen_bytes = if scan.inkling_exl3_head {
         head_screen_total_bytes(2304, 201_088)
-    } else if head_screen_on {
-        head_screen_total_bytes(if is_qwen4 { 2048 } else { 2560 }, 248_320)
     } else {
-        0
+        let hidden = policy.qsa_head_screen_hidden.filter(|_| screen_on && scan.exl3);
+        hidden.map_or(0, |hidden| head_screen_total_bytes(hidden, 248_320))
     };
-    if is_deepseekv41 {
-        if let Some(stream) = expert_stream {
-            let cfg = deepseekv41_config
-                .as_ref()
-                .ok_or_else(|| "DeepSeek-V4.1 expert streaming needs a readable config.json".to_string())?;
-            let sidecar = dsv41_expert_sidecar_layout(cfg, stream)?;
-            if routed_expert_bytes == 0 {
-                return Err(
-                    "DeepSeek-V4.1 expert streaming found no main-layer routed-expert tensors in the checkpoint index"
-                        .into(),
-                );
-            }
-            // Replace the exact counted safetensors device bytes (not the padded sidecar file size)
-            // and charge the UMA cache plus both 4 KiB-padded pinned staging buffers.
-            weights_bytes = weights_bytes
-                .saturating_sub(routed_expert_bytes)
-                .saturating_add(sidecar.cache_bytes)
-                .saturating_add(sidecar.staging_bytes);
-        }
+    if let Some(stream) = expert_stream.filter(|_| sizing == UmaSizing::DeepseekV41) {
+        scan.charge_expert_stream(configs.deepseekv41.as_ref(), stream)?;
     }
     let footprint = CheckpointFootprint {
-        weights_bytes,
+        weights_bytes: scan.weights_bytes,
         ple_bytes,
         head_screen_bytes,
         family,
-        inkling2_config,
-        muse_glimmer_config,
-        glm5next_config,
-        deepseekv41_config,
+        inkling2_config: configs.inkling2,
+        muse_glimmer_config: configs.muse_glimmer,
+        glm5next_config: configs.glm5next,
+        deepseekv41_config: configs.deepseekv41,
         slot_256k_bytes,
         mtp_window: window,
     };
-    pack.mtp_fp8 |= counted_mtp4 || checkpoint.join("mtp4.safetensors").is_file();
+    let mut pack = scan.pack;
+    pack.mtp_fp8 |= scan.counted_mtp4 || checkpoint.join("mtp4.safetensors").is_file();
     Ok((footprint, storage, pack))
 }
 
@@ -1297,7 +972,7 @@ pub fn budget_for_family(host: &HostMemory, family: FamilyId) -> Option<u64> {
 
 /// QSA and Inkling planning, the PLE margin and final admission share one host cache allowance.
 pub fn effective_budget_bytes(host: &HostMemory) -> Option<u64> {
-    budget_for_family(host, FamilyId::Qwen4Moe)
+    budget_bytes(host, SHARED_BUDGET_RECLAIM_GIB * KIB_PER_GIB)
 }
 
 #[cfg(test)]
@@ -1380,7 +1055,7 @@ fn paged_qsa_bytes(
         }
         None => {
             let layers = if fp.family.is_qwen4() { 10 } else { 12 };
-            let dim = if fp.family == FamilyId::Qwen4Dense { 256 } else { 128 };
+            let dim = fp.family.uma_policy().qsa_indexer_dim;
             let page = qwen4_unified_kv_page_bytes(layers, dim, storage.kv_layout, storage.pool_bf16);
             (layers, dim, page)
         }
@@ -1404,7 +1079,7 @@ impl QsaLayout {
         let streams = self.streams.max(1) as u64;
         let ctx = self.ctx.clamp(1, crate::rope::ROPE_MAX_POSITIONS);
         let is_qwen4 = fp.family.is_qwen4();
-        let is_qwen4_dense = fp.family == FamilyId::Qwen4Dense;
+        let is_qwen4_dense = fp.family.uma_policy().sizing == UmaSizing::DenseQsa;
         let dense = if is_qwen4_dense { formats::qwen4_dense_config(checkpoint).ok() } else { None };
         let private = |rows| match &dense {
             Some(cfg) => {
@@ -1443,323 +1118,6 @@ impl QsaLayout {
     }
 }
 
-/// Outcome of the shared startup vision UMA check used on direct `crucible-server`, `--no-auto-fit`, and `--serial`.
-pub(super) enum VisionUmaOutcome {
-    /// Vision fits in UMA (or checkpoint has no measurable weights / host memory budget is unknown).
-    Fit,
-    /// Vision exceeds UMA while text-only fits (safe to degrade to text-only in `VisionMode::Auto`).
-    DegradeToText(String),
-    /// Vision exceeds UMA and text-only also exceeds UMA (refuse without logging text-only degradation).
-    Refuse(String),
-}
-
-pub(super) struct ServeVisionCheck<'a> {
-    pub checkpoint: &'a Path,
-    pub host: &'a HostMemory,
-    pub mtp_window: i64,
-    pub kv_cache_dtype: Option<&'a str>,
-    pub moe_base: MoeFit,
-    pub ple_host_active: bool,
-    pub static_backend: bool,
-    pub streams: i64,
-    pub ctx: i64,
-    pub short_streams: i64,
-    pub short_ctx: i64,
-    pub cache_mib: i64,
-    pub reserve_override_mib: Option<i64>,
-    pub kv_min_segments: u64,
-    pub expert_stream: Option<&'a Dsv41ExpertStream>,
-}
-
-// GLM and DeepSeek include a two-segment minimum in their layout functions. Replace it once.
-// QSA prices the selected floor directly, including a one-segment override.
-pub(super) fn kv_floor_delta(fp: &CheckpointFootprint, ctx: i64, segments: u64) -> i64 {
-    use super::glm5next_fit as glm;
-    if segments == 0 || matches!(fp.family, FamilyId::Inkling | FamilyId::MuseGlimmer | FamilyId::Hy4) {
-        return 0;
-    }
-    let ctx = ctx.max(0) as u64;
-    let pooled = |page_tokens: u64, pages: u64, default: u64, bytes: u64| {
-        let required = ctx.div_ceil(page_tokens * pages);
-        let delta = required.max(segments) as i64 - required.max(default) as i64;
-        delta.saturating_mul(i64::try_from(bytes).unwrap_or(i64::MAX))
-    };
-    if let Some(cfg) = &fp.deepseekv41_config {
-        let pages = memory_fit::DEEPSEEKV41_KV_PAGES_PER_SEGMENT;
-        return pooled(
-            memory_fit::DEEPSEEKV41_KV_PAGE_TOKENS, pages, memory_fit::DEEPSEEKV41_KV_MIN_SEGMENTS,
-            memory_fit::deepseekv41_segment_alloc_bytes(cfg, pages),
-        );
-    }
-    if let Some(cfg) = &fp.glm5next_config {
-        let pages = glm::KV_PAGES_PER_SEGMENT;
-        return pooled(glm::KV_PAGE_TOKENS, pages, glm::KV_MIN_SEGMENTS, glm::segment_alloc_bytes(cfg, pages));
-    }
-    0
-}
-
-/// Shared UMA fit check for vision-enabled startup on Qwen4, Flash-Next, GLM-5.3-Flash, and DeepSeek-V4.1-Flash.
-pub(super) fn check_serve_vision_uma(req: &ServeVisionCheck<'_>) -> VisionUmaOutcome {
-    check_serve_uma(req, true)
-}
-
-/// Shared UMA fit check for text-only startup on direct `crucible-server`, `--no-auto-fit`, and `--serial`.
-pub(super) fn check_serve_text_uma(req: &ServeVisionCheck<'_>) -> VisionUmaOutcome {
-    check_serve_uma(req, false)
-}
-
-fn check_serve_uma(req: &ServeVisionCheck<'_>, vision: bool) -> VisionUmaOutcome {
-    let (fp, storage, moe) = match measure_checkpoint_for_run(
-        req.checkpoint,
-        req.mtp_window,
-        req.kv_cache_dtype,
-        req.moe_base,
-        vision,
-        req.expert_stream,
-    ) {
-        Ok(v) => v,
-        Err(msg) => return VisionUmaOutcome::Refuse(msg),
-    };
-    if fp.weights_bytes == 0 || fp.family == FamilyId::Hy4 {
-        return VisionUmaOutcome::Fit;
-    }
-    let delta = kv_floor_delta(&fp, req.ctx, req.kv_min_segments);
-    let eff_streams = req.streams.max(1);
-    let short = req.short_streams.clamp(0, eff_streams);
-    let full = eff_streams - short;
-    let layout = if vision { "layout with vision" } else { "text-only layout" };
-    match fp.family {
-        FamilyId::Hy4 | FamilyId::NemoChonk => VisionUmaOutcome::Fit,
-        FamilyId::Inkling => {
-            // Direct and serial starts bypass the default ladder. Check the final split slots too.
-            let Some(budget) = budget_for_family(req.host, fp.family) else { return VisionUmaOutcome::Fit };
-            let Some(cfg) = &fp.inkling2_config else {
-                return VisionUmaOutcome::Refuse("Inkling 2 needs a valid config.json".into());
-            };
-            let reserve = req.reserve_override_mib.unwrap_or_else(|| reserve_mib_for_class(req.host.class));
-            let exact = std::env::var("CRUCIBLE_EXACT").as_deref() == Ok("1");
-            let layout = UmaDefaults {
-                class: req.host.class, streams: eff_streams, ctx: req.ctx, short_streams: short,
-                short_ctx: req.short_ctx, conversation_cache_mib: req.cache_mib, host_reserve_mib: reserve,
-            };
-            match layout.inkling_fit(budget, &fp, cfg, moe, exact) {
-                Ok(_) => VisionUmaOutcome::Fit,
-                Err(need) => VisionUmaOutcome::Refuse(format!(
-                    "Inkling 2 UMA memory fit refused: layout needs {:.1} GiB, exceeding {:.1} GiB budget. \
-                     Lower --streams, --ctx or --conversation-cache-mib.",
-                    need as f64 / BYTES_PER_GIB as f64, budget as f64 / BYTES_PER_GIB as f64,
-                )),
-            }
-        }
-        FamilyId::MuseGlimmer => {
-            let Some(budget) = budget_for_family(req.host, fp.family) else { return VisionUmaOutcome::Fit };
-            let Some(cfg) = &fp.muse_glimmer_config else {
-                return VisionUmaOutcome::Refuse("Muse-Glimmer needs a valid config.json".into());
-            };
-            let reserve_mib = req.reserve_override_mib.unwrap_or_else(|| reserve_mib_for_class(req.host.class));
-            let reserve_bytes = (reserve_mib.max(0) as u64).saturating_mul(BYTES_PER_MIB);
-            match memory_fit::muse_glimmer_layout_fits_uma_with_prefill(
-                budget,
-                fp.weights_bytes,
-                reserve_bytes,
-                cfg,
-                full,
-                req.ctx,
-                short,
-                req.short_ctx,
-                req.cache_mib,
-                moe.prefill.unwrap_or(0),
-                moe.dflash,
-            ) {
-                Ok(_) => VisionUmaOutcome::Fit,
-                Err(need) => VisionUmaOutcome::Refuse(format!(
-                    "Muse-Glimmer UMA memory fit refused: layout needs {:.1} GiB, exceeding {:.1} GiB {} budget. \
-                     Lower --streams, --ctx or --conversation-cache-mib.",
-                    need as f64 / BYTES_PER_GIB as f64,
-                    budget as f64 / BYTES_PER_GIB as f64,
-                    req.host.class.label(),
-                )),
-            }
-        }
-        FamilyId::DeepseekV41 => {
-            let (Some(budget), Some(ref cfg)) = (budget_for_family(req.host, fp.family), &fp.deepseekv41_config) else {
-                return VisionUmaOutcome::Fit;
-            };
-            let reserve_mib = req.reserve_override_mib.unwrap_or(DEEPSEEKV41_RESERVE_MIB_128G);
-            let reserve_bytes = (reserve_mib.max(0) as u64).saturating_mul(BYTES_PER_MIB).saturating_add_signed(delta);
-            let prefill = moe.prefill.unwrap_or(0);
-            let include_mtp = req.mtp_window != 0 && cfg.num_nextn_predict_layers > 0;
-            let Err(need) = memory_fit::deepseekv41_layout_fits_uma_with_vision(
-                budget,
-                fp.weights_bytes,
-                reserve_bytes,
-                cfg,
-                full,
-                req.ctx,
-                short,
-                req.short_ctx,
-                req.cache_mib,
-                prefill,
-                include_mtp,
-                vision,
-            ) else {
-                return VisionUmaOutcome::Fit;
-            };
-            let msg = if vision {
-                format!(
-                    "DeepSeek-V4.1 UMA memory fit refused: layout with vision needs {:.1} GiB, exceeding {:.1} GiB {} budget. \
-                     Use --no-vision or lower --prefill, --streams, --ctx or --conversation-cache-mib.",
-                    need as f64 / BYTES_PER_GIB as f64,
-                    budget as f64 / BYTES_PER_GIB as f64,
-                    req.host.class.label()
-                )
-            } else {
-                format!(
-                    "DeepSeek-V4.1 UMA memory fit refused: text-only layout needs {:.1} GiB, exceeding {:.1} GiB {} budget. \
-                     Lower --prefill, --streams, --ctx or --conversation-cache-mib.",
-                    need as f64 / BYTES_PER_GIB as f64,
-                    budget as f64 / BYTES_PER_GIB as f64,
-                    req.host.class.label()
-                )
-            };
-            if !vision {
-                return VisionUmaOutcome::Refuse(msg);
-            }
-            let (fp_txt, _, _) = match measure_checkpoint_for_run(
-                req.checkpoint,
-                req.mtp_window,
-                req.kv_cache_dtype,
-                req.moe_base,
-                false,
-                req.expert_stream,
-            ) {
-                Ok(v) => v,
-                Err(msg) => return VisionUmaOutcome::Refuse(msg),
-            };
-            if memory_fit::deepseekv41_layout_fits_uma_with_vision(
-                budget,
-                fp_txt.weights_bytes,
-                reserve_bytes,
-                cfg,
-                full,
-                req.ctx,
-                short,
-                req.short_ctx,
-                req.cache_mib,
-                prefill,
-                include_mtp,
-                false,
-            )
-            .is_ok()
-            {
-                return VisionUmaOutcome::DegradeToText(msg);
-            }
-            VisionUmaOutcome::Refuse(msg)
-        }
-        FamilyId::Glm => {
-            let (Some(budget), Some(ref cfg)) = (budget_for_family(req.host, fp.family), &fp.glm5next_config) else {
-                return VisionUmaOutcome::Fit;
-            };
-            let reserve_mib = req.reserve_override_mib.unwrap_or_else(|| reserve_mib_for_class(req.host.class));
-            let reserve_bytes = (reserve_mib.max(0) as u64).saturating_mul(BYTES_PER_MIB).saturating_add_signed(delta);
-            let run = memory_fit::GlmRun {
-                prefill: moe.prefill.unwrap_or(0),
-                mtp: req.mtp_window != 0,
-                vision,
-                ..Default::default()
-            };
-            let Err(need) = memory_fit::glm5next_layout_fits_uma(
-                budget,
-                fp.weights_bytes,
-                reserve_bytes,
-                cfg,
-                full,
-                req.ctx,
-                short,
-                req.short_ctx,
-                req.cache_mib,
-                run,
-            ) else {
-                return VisionUmaOutcome::Fit;
-            };
-            let msg = if vision {
-                format!(
-                    "GLM-5.3-Flash UMA memory fit refused: layout with vision needs {:.1} GiB, exceeding {:.1} GiB {} budget. \
-                     Use --no-vision or lower --prefill, --streams, --ctx or --conversation-cache-mib.",
-                    need as f64 / BYTES_PER_GIB as f64,
-                    budget as f64 / BYTES_PER_GIB as f64,
-                    req.host.class.label()
-                )
-            } else {
-                format!(
-                    "GLM-5.3-Flash UMA memory fit refused: text-only layout needs {:.1} GiB, exceeding {:.1} GiB {} budget. \
-                     Lower --prefill, --streams, --ctx or --conversation-cache-mib.",
-                    need as f64 / BYTES_PER_GIB as f64,
-                    budget as f64 / BYTES_PER_GIB as f64,
-                    req.host.class.label()
-                )
-            };
-            if !vision {
-                return VisionUmaOutcome::Refuse(msg);
-            }
-            let run_txt = memory_fit::GlmRun { vision: false, ..run };
-            if memory_fit::glm5next_layout_fits_uma(
-                budget,
-                fp.weights_bytes,
-                reserve_bytes,
-                cfg,
-                full,
-                req.ctx,
-                short,
-                req.short_ctx,
-                req.cache_mib,
-                run_txt,
-            )
-            .is_ok()
-            {
-                return VisionUmaOutcome::DegradeToText(msg);
-            }
-            VisionUmaOutcome::Refuse(msg)
-        }
-        FamilyId::FlashNext | FamilyId::Qwen4Moe | FamilyId::Qwen4Dense | FamilyId::Unknown => {
-            let Some(budget) = budget_for_family(req.host, fp.family) else {
-                return VisionUmaOutcome::Fit;
-            };
-            let reserve_mib = req.reserve_override_mib.unwrap_or_else(|| reserve_mib_for_class(req.host.class));
-            let qsa = QsaLayout {
-                streams: eff_streams, ctx: req.ctx, short_streams: short, short_ctx: req.short_ctx,
-                static_backend: req.static_backend, kv_min_segments: req.kv_min_segments,
-                cache_mib: req.cache_mib, reserve_mib, ple_host_active: req.ple_host_active, vision,
-            };
-            let need = qsa.budget(req.checkpoint, &fp, storage, moe);
-            if need.total() <= budget {
-                return VisionUmaOutcome::Fit;
-            }
-            let msg = need.refusal(&format!("UMA memory fit: {layout}"), budget);
-            if !vision {
-                return VisionUmaOutcome::Refuse(msg);
-            }
-            let (fp_txt, storage_txt, moe_txt) = match measure_checkpoint_for_run(
-                req.checkpoint,
-                req.mtp_window,
-                req.kv_cache_dtype,
-                req.moe_base,
-                false,
-                req.expert_stream,
-            ) {
-                Ok(v) => v,
-                Err(msg) => return VisionUmaOutcome::Refuse(msg),
-            };
-            let text = QsaLayout { vision: false, ..qsa };
-            if text.budget(req.checkpoint, &fp_txt, storage_txt, moe_txt).total() <= budget {
-                VisionUmaOutcome::DegradeToText(msg)
-            } else {
-                VisionUmaOutcome::Refuse(msg)
-            }
-        }
-    }
-}
-
 impl UmaDefaults {
     // DFlash replaces the MTP cache. Price its own buffers at the actual batch width
     // for the default ladder, explicit options, and the final server layout.
@@ -1782,158 +1140,9 @@ impl UmaDefaults {
     }
 }
 
-fn recommend_inkling2_defaults(
-    moe: MoeFit,
-    exact: bool,
-    host: &HostMemory,
-    ckpt: &CheckpointFootprint,
-    budget_bytes: u64,
-    reserve_mib: i64,
-) -> UmaDefaults {
-    let cfg = ckpt.inkling2_config.clone().unwrap_or_else(|| formats::Inkling2Config::mini(true));
-    let candidates: &[(i64, i64, i64)] = match host.class {
-        MemoryClass::Full128G | MemoryClass::Unknown => &[
-            (4, CTX_DEFAULT.min(cfg.max_position_embeddings), super::run::OTHER_BATCH_CACHE_MIB),
-            (3, CTX_DEFAULT.min(cfg.max_position_embeddings), CACHE_96G_MIB),
-            (2, CTX_DEFAULT.min(cfg.max_position_embeddings), CACHE_96G_MIB),
-            (2, 131_072.min(cfg.max_position_embeddings), CACHE_TIGHT_MIB),
-            (1, 65_536.min(cfg.max_position_embeddings), CACHE_TIGHT_MIB),
-        ],
-        MemoryClass::Mid96G => &[
-            (4, CTX_DEFAULT.min(cfg.max_position_embeddings), CACHE_96G_MIB),
-            (3, CTX_DEFAULT.min(cfg.max_position_embeddings), CACHE_96G_MIB),
-            (2, CTX_DEFAULT.min(cfg.max_position_embeddings), CACHE_96G_MIB),
-            (2, 131_072.min(cfg.max_position_embeddings), CACHE_TIGHT_MIB),
-            (1, 65_536.min(cfg.max_position_embeddings), CACHE_TIGHT_MIB),
-        ],
-        MemoryClass::Low64G | MemoryClass::Small => &[
-            (1, 65_536.min(cfg.max_position_embeddings), CACHE_TIGHT_MIB),
-            (1, 32_768.min(cfg.max_position_embeddings), CACHE_TIGHT_MIB),
-        ],
-    };
-    for &(streams, ctx, cache_mib) in candidates {
-        let layout = UmaDefaults {
-            class: host.class, streams, ctx, short_streams: 0, short_ctx: 0,
-            conversation_cache_mib: cache_mib,
-            host_reserve_mib: reserve_mib,
-        };
-        if ckpt.weights_bytes == 0 || layout.inkling_fit(budget_bytes, ckpt, &cfg, moe, exact).is_ok() {
-            return layout;
-        }
-    }
-    UmaDefaults {
-        class: host.class,
-        streams: 1,
-        ctx: 32_768.min(cfg.max_position_embeddings),
-        short_streams: 0,
-        short_ctx: 0,
-        conversation_cache_mib: 0,
-        host_reserve_mib: reserve_mib,
-    }
-}
-
-fn recommend_muse_glimmer_defaults_inner(
-    dflash: bool,
-    host: &HostMemory,
-    cfg: &formats::MuseGlimmerConfig,
-    weights_bytes: u64,
-    budget_bytes: u64,
-    reserve_mib: i64,
-    prefill_rows: i64,
-) -> UmaDefaults {
-    let candidates: &[(i64, i64, i64)] = match host.class {
-        MemoryClass::Full128G | MemoryClass::Unknown => &[
-            (4, 131_072.min(cfg.max_position_embeddings), super::run::OTHER_BATCH_CACHE_MIB),
-            (4, 65_536.min(cfg.max_position_embeddings), CACHE_96G_MIB),
-            (2, 131_072.min(cfg.max_position_embeddings), CACHE_96G_MIB),
-            (1, 131_072.min(cfg.max_position_embeddings), CACHE_TIGHT_MIB),
-        ],
-        MemoryClass::Mid96G => &[
-            (4, 65_536.min(cfg.max_position_embeddings), CACHE_96G_MIB),
-            (2, 131_072.min(cfg.max_position_embeddings), CACHE_96G_MIB),
-            (1, 65_536.min(cfg.max_position_embeddings), CACHE_TIGHT_MIB),
-        ],
-        MemoryClass::Low64G | MemoryClass::Small => &[
-            (2, 32_768.min(cfg.max_position_embeddings), CACHE_TIGHT_MIB),
-            (1, 65_536.min(cfg.max_position_embeddings), CACHE_TIGHT_MIB),
-            (1, 32_768.min(cfg.max_position_embeddings), CACHE_TIGHT_MIB),
-        ],
-    };
-    let reserve_bytes = (reserve_mib.max(0) as u64).saturating_mul(1u64 << 20);
-    for &(streams, ctx, cache_mib) in candidates {
-        if weights_bytes == 0
-            || super::memory_fit::muse_glimmer_layout_fits_uma_with_prefill(
-                budget_bytes,
-                weights_bytes,
-                reserve_bytes,
-                cfg,
-                streams,
-                ctx,
-                0,
-                0,
-                cache_mib,
-                prefill_rows,
-                dflash,
-            )
-            .is_ok()
-        {
-            return UmaDefaults {
-                class: host.class,
-                streams,
-                ctx,
-                short_streams: 0,
-                short_ctx: 0,
-                conversation_cache_mib: cache_mib,
-                host_reserve_mib: reserve_mib,
-            };
-        }
-    }
-    UmaDefaults {
-        class: host.class,
-        streams: 1,
-        ctx: 32_768.min(cfg.max_position_embeddings),
-        short_streams: 0,
-        short_ctx: 0,
-        conversation_cache_mib: 0,
-        host_reserve_mib: reserve_mib,
-    }
-}
-
-/// Recommend UMA defaults for a Muse-Glimmer checkpoint given host memory, parsed config, weight size, and prefill grid.
-pub fn recommend_muse_glimmer_defaults_with_prefill(
-    host: &HostMemory,
-    cfg: &formats::MuseGlimmerConfig,
-    weights_bytes: u64,
-    dflash: bool,
-    prefill_rows: i64,
-    reserve_override_mib: Option<i64>,
-) -> UmaDefaults {
-    let Some(budget_bytes) = effective_budget_bytes(host) else {
-        let mut defaults = full_128g_defaults(host.class, 0);
-        defaults.conversation_cache_mib = super::run::OTHER_BATCH_CACHE_MIB;
-        if let Some(r) = reserve_override_mib {
-            defaults.host_reserve_mib = r;
-        }
-        return defaults;
-    };
-    let reserve_mib = reserve_override_mib.unwrap_or_else(|| reserve_mib_for_class(host.class));
-    recommend_muse_glimmer_defaults_inner(dflash, host, cfg, weights_bytes, budget_bytes, reserve_mib, prefill_rows)
-}
-
-/// Recommend UMA defaults for a Muse-Glimmer checkpoint using the default fast prefill grid.
-pub fn recommend_muse_glimmer_defaults(
-    host: &HostMemory,
-    cfg: &formats::MuseGlimmerConfig,
-    weights_bytes: u64,
-    dflash: bool,
-    reserve_override_mib: Option<i64>,
-) -> UmaDefaults {
-    recommend_muse_glimmer_defaults_with_prefill(host, cfg, weights_bytes, dflash, 0, reserve_override_mib)
-}
-
 /// The GLM layout already includes the reserve. Do not borrow another 4 GiB from it.
 pub fn glm5next_budget_bytes(host: &HostMemory) -> Option<u64> {
-    budget_for_family(host, FamilyId::Glm)
+    budget_bytes(host, GLM_BUDGET_RECLAIM_GIB * KIB_PER_GIB)
 }
 
 // Match Glm5NextHeadQ2Bytes: one uint4 and one FP16 scale per 64 values, shared by all slots and MTP.
@@ -1947,434 +1156,14 @@ pub(super) fn glm5next_head_bytes(cfg: &formats::Glm5NextConfig, run: memory_fit
     cfg.vocab_size as u128 * (cfg.hidden_size as u128 / 64) * (16 + 2)
 }
 
-fn recommend_glm5next_defaults(
-    run: memory_fit::GlmRun,
-    host: &HostMemory,
-    ckpt: &CheckpointFootprint,
-    budget_bytes: u64,
-    reserve_mib: i64,
-) -> UmaDefaults {
-    let cfg = ckpt.glm5next_config.clone().unwrap_or_else(|| formats::Glm5NextConfig::flash_53(true));
-    let reserve_bytes = (reserve_mib as u64).saturating_mul(BYTES_PER_MIB);
-    let cap = |c: i64| c.min(cfg.max_position_embeddings);
-    // Unified dynamic paged KV pool ladder: O(1) per-slot KDA state (~77.6 MiB) + shared 215.5 MiB KV segments
-    // unlocks 8 concurrent streams on 128 GB UMA (stepping down cleanly when RAM is tighter).
-    let candidates: &[(i64, i64, i64)] = match host.class {
-        MemoryClass::Full128G | MemoryClass::Unknown => &[
-            (8, cap(CTX_DEFAULT), CACHE_TIGHT_MIB),
-            (4, cap(CTX_DEFAULT), CACHE_TIGHT_MIB),
-            (2, cap(CTX_DEFAULT), CACHE_TIGHT_MIB),
-            (1, cap(CTX_DEFAULT), 1024),
-            (1, cap(131_072), 0),
-            (1, cap(65_536), 0),
-        ],
-        MemoryClass::Mid96G => &[
-            (4, cap(CTX_DEFAULT), CACHE_TIGHT_MIB),
-            (2, cap(CTX_DEFAULT), CACHE_TIGHT_MIB),
-            (1, cap(CTX_DEFAULT), 1024),
-            (1, cap(131_072), 0),
-            (1, cap(65_536), 0),
-        ],
-        MemoryClass::Low64G | MemoryClass::Small => &[
-            (2, cap(65_536), 0),
-            (1, cap(65_536), 0),
-            (1, cap(32_768), 0),
-        ],
-    };
-    for &(streams, ctx, cache_mib) in candidates {
-        if ckpt.weights_bytes == 0
-            || memory_fit::glm5next_layout_fits_uma(
-                budget_bytes, ckpt.weights_bytes, reserve_bytes, &cfg, streams, ctx, 0, 0, cache_mib, run,
-            )
-            .is_ok()
-        {
-            return UmaDefaults {
-                class: host.class,
-                streams,
-                ctx,
-                short_streams: 0,
-                short_ctx: 0,
-                conversation_cache_mib: cache_mib,
-                host_reserve_mib: reserve_mib,
-            };
-        }
-    }
-    UmaDefaults {
-        class: host.class,
-        streams: 1,
-        ctx: cap(32_768),
-        short_streams: 0,
-        short_ctx: 0,
-        conversation_cache_mib: 0,
-        host_reserve_mib: reserve_mib,
-    }
-}
-
-/// DeepSeek-V4.1-Flash reserves 6 GiB on 128 GiB UMA (leaving 6 to 9 GiB for OS and NVMe Engram page cache)
-/// because `ngram_embedding.safetensors` (`188.833 GiB`) is streamed via `pread` and never loaded into VRAM.
-pub const DEEPSEEKV41_RESERVE_MIB_128G: i64 = 6144;
-
-fn recommend_deepseekv41_defaults(
-    host: &HostMemory,
-    ckpt: &CheckpointFootprint,
-    budget_bytes: u64,
-    prefill_rows: i64,
-    include_vision: bool,
-    reserve_override_mib: Option<i64>,
-) -> UmaDefaults {
-    let cfg = ckpt.deepseekv41_config.clone().unwrap_or_else(|| formats::DeepseekV41Config::flash_41(include_vision));
-    let reserve_mib = reserve_override_mib.unwrap_or(match host.class {
-        MemoryClass::Full128G | MemoryClass::Unknown => DEEPSEEKV41_RESERVE_MIB_128G,
-        MemoryClass::Mid96G | MemoryClass::Low64G | MemoryClass::Small => 6144,
-    });
-    let reserve_bytes = (reserve_mib as u64).saturating_mul(BYTES_PER_MIB);
-    let cap = |c: i64| c.min(cfg.max_position_embeddings);
-    let include_mtp = ckpt.mtp_window != 0 && cfg.num_nextn_predict_layers > 0;
-    // Unified dynamic paged KV pool ladder: O(1) fixed per-slot state (~3.09 MiB with DSpark) plus shared
-    // 222.50 MiB segments unlocks up to 8 concurrent streams on 128 GB UMA (4 on 96 GB, 2 on smaller hosts).
-    // Strictly decreasing pooled footprints so every fallback row is reachable.
-    let candidates: &[(i64, i64, i64)] = match host.class {
-        MemoryClass::Full128G | MemoryClass::Unknown => &[
-            (8, cap(CTX_DEFAULT), CACHE_TIGHT_MIB),
-            (8, cap(CTX_DEFAULT), 1024),
-            (8, cap(CTX_DEFAULT), 0),
-            (4, cap(CTX_DEFAULT), 0),
-            (2, cap(CTX_DEFAULT), 0),
-            (1, cap(CTX_DEFAULT), 0),
-            (1, cap(65_536), 0),
-            (1, cap(16_384), 0),
-        ],
-        MemoryClass::Mid96G => &[
-            (4, cap(CTX_DEFAULT), CACHE_TIGHT_MIB),
-            (4, cap(CTX_DEFAULT), 1024),
-            (4, cap(CTX_DEFAULT), 0),
-            (2, cap(CTX_DEFAULT), 0),
-            (1, cap(CTX_DEFAULT), 0),
-            (1, cap(65_536), 0),
-            (1, cap(16_384), 0),
-        ],
-        MemoryClass::Low64G | MemoryClass::Small => &[(2, cap(65_536), 0), (1, cap(65_536), 0), (1, cap(16_384), 0)],
-    };
-    for &(streams, ctx, cache_mib) in candidates {
-        if ckpt.weights_bytes == 0
-            || memory_fit::deepseekv41_layout_fits_uma_with_vision(
-                budget_bytes,
-                ckpt.weights_bytes,
-                reserve_bytes,
-                &cfg,
-                streams,
-                ctx,
-                0,
-                0,
-                cache_mib,
-                prefill_rows,
-                include_mtp,
-                include_vision,
-            )
-            .is_ok()
-        {
-            return UmaDefaults {
-                class: host.class,
-                streams,
-                ctx,
-                short_streams: 0,
-                short_ctx: 0,
-                conversation_cache_mib: cache_mib,
-                host_reserve_mib: reserve_mib,
-            };
-        }
-    }
-    UmaDefaults {
-        class: host.class,
-        streams: 1,
-        ctx: cap(16_384),
-        short_streams: 0,
-        short_ctx: 0,
-        conversation_cache_mib: 0,
-        host_reserve_mib: reserve_mib,
-    }
-}
-
-/// Pick safe UMA defaults for `host` and `ckpt` (respecting `ple_host` residency).
-/// Returns `None` for Hy4 checkpoints (single-slot fixed contract).
-pub fn recommend_defaults(host: &HostMemory, ckpt: &CheckpointFootprint, ple_host: bool) -> Option<UmaDefaults> {
-    let moe = MoeFit::resolve(None, None, false);
-    let vision = match ckpt.family {
-        FamilyId::DeepseekV41 => ckpt.deepseekv41_config.as_ref().is_some_and(|c| c.has_vision),
-        FamilyId::Glm => ckpt.glm5next_config.as_ref().is_some_and(|c| c.vision.is_some()),
-        FamilyId::Inkling | FamilyId::MuseGlimmer | FamilyId::Hy4 => false,
-        _ => true,
-    };
-    let run = memory_fit::GlmRun {
-        mtp: ckpt.mtp_window != 0,
-        vision,
-        ..memory_fit::GlmRun::default()
-    };
-    recommend_with_run(host, ckpt, ple_host, run, moe, None, 0)
-}
-
-// Native PD also reserves host memory for transfer buffers on the paged path.
-pub(super) fn qsa_cache_mib(paged: bool, native_pd: bool) -> i64 {
-    if paged && !native_pd { 0 } else { CONVERSATION_CACHE_MIB_DEFAULT }
-}
-
-pub(super) fn recommend_with_run(
-    host: &HostMemory,
-    ckpt: &CheckpointFootprint,
-    ple_host: bool,
-    run: memory_fit::GlmRun,
-    moe: MoeFit,
-    reserve_override_mib: Option<i64>,
-    full_cache_mib: i64,
-) -> Option<UmaDefaults> {
-    if ckpt.family == FamilyId::Hy4 {
-        return None;
-    }
-    let Some(budget_bytes) = budget_for_family(host, ckpt.family) else {
-        let mut defaults = full_128g_defaults(host.class, full_cache_mib);
-        if matches!(ckpt.family, FamilyId::DeepseekV41 | FamilyId::Glm | FamilyId::Inkling | FamilyId::MuseGlimmer) {
-            defaults.conversation_cache_mib = super::run::OTHER_BATCH_CACHE_MIB;
-        }
-        if let Some(r) = reserve_override_mib {
-            defaults.host_reserve_mib = r;
-        }
-        return Some(defaults);
-    };
-    let reserve_mib = reserve_override_mib.unwrap_or_else(|| reserve_mib_for_class(host.class));
-    match ckpt.family {
-        FamilyId::DeepseekV41 => {
-            return Some(recommend_deepseekv41_defaults(
-                host, ckpt, budget_bytes, run.prefill, run.vision, reserve_override_mib,
-            ));
-        }
-        FamilyId::Glm => {
-            return Some(recommend_glm5next_defaults(run, host, ckpt, budget_bytes, reserve_mib));
-        }
-        FamilyId::Inkling => {
-            return Some(recommend_inkling2_defaults(moe, run.exact, host, ckpt, budget_bytes, reserve_mib));
-        }
-        FamilyId::MuseGlimmer => {
-            let cfg = ckpt.muse_glimmer_config.clone().unwrap_or_else(formats::MuseGlimmerConfig::model_15_30b);
-            return Some(recommend_muse_glimmer_defaults_inner(
-                moe.dflash, host, &cfg, ckpt.weights_bytes, budget_bytes, reserve_mib, moe.prefill.unwrap_or(0),
-            ));
-        }
-        _ => {}
-    }
-    let is_qwen4 = ckpt.family.is_qwen4();
-    let is_qwen4_dense = ckpt.family == FamilyId::Qwen4Dense;
-    // Under CRUCIBLE_PLE_HOST=1, ngram_embedding.safetensors is demand-paged from disk in the OS page cache
-    // (reclaimable, already reflected in MemAvailable), not pinned GPU VRAM. Only charge ple_bytes when the
-    // table is GPU-resident (ple_host == false).
-    let ple_overhead = if ckpt.family.caps().has_ple_table && !ple_host && ckpt.ple_bytes > 0 { ckpt.ple_bytes } else { 0 };
-    let vision_scratch = if run.vision { QWEN_VISION_SCRATCH_BYTES } else { 0 };
-    let fixed_bytes = ckpt
-        .weights_bytes
-        .saturating_add(ple_overhead)
-        .saturating_add(ckpt.head_screen_bytes)
-        .saturating_add(vision_scratch)
-        .saturating_add(if is_qwen4_dense { 0 } else { moe.stage_bytes(is_qwen4) })
-        .saturating_add((reserve_mib as u64).saturating_mul(BYTES_PER_MIB));
-    let headroom = budget_bytes.saturating_sub(fixed_bytes);
-    // Choose concurrency conservatively: allow simultaneous full contexts, including the wide-stream
-    // scratch cushion. Only admission and the cache margin price the actual shared pool.
-    let slot_bytes = if ckpt.slot_256k_bytes > 0 {
-        ckpt.slot_256k_bytes
-    } else if is_qwen4 {
-        qwen4_moe_slot_256k_bytes(true)
-    } else {
-        flashnext_slot_256k_bytes(true)
-    };
-
-    // Full slots use the shared pool unless a loop adapter or native PD requires host memory.
-    let full_headroom = headroom.saturating_sub((full_cache_mib as u64) * BYTES_PER_MIB);
-    // Four dense slots also need the scratch margin, independent of the snapshot budget.
-    let four_need = slot_bytes.saturating_mul(4)
-        .saturating_add(if is_qwen4_dense { WIDE_STREAM_SCRATCH_CUSHION_BYTES } else { 0 });
-    let short_need = slot_bytes.saturating_mul(3)
-        .saturating_add((CONVERSATION_CACHE_MIB_DEFAULT as u64) * BYTES_PER_MIB);
-    match host.class {
-        MemoryClass::Full128G | MemoryClass::Unknown => {
-            // 128 GB Strix Halo: auto-fit up to 12 full 256K streams when RAM comfortably permits
-            // (with a 4 GiB runtime scratch/working-set cushion above 4 streams), keeping 4 streams as the floor
-            // whenever headroom fits 4 full slots.
-            if ckpt.weights_bytes > 0 {
-                for &streams in &[12i64, 8, 6] {
-                    let need = slot_bytes
-                        .saturating_mul(streams as u64)
-                        .saturating_add(WIDE_STREAM_SCRATCH_CUSHION_BYTES);
-                    if full_headroom >= need {
-                        return Some(UmaDefaults {
-                            class: host.class,
-                            streams,
-                            ctx: CTX_DEFAULT,
-                            short_streams: 0,
-                            short_ctx: 0,
-                            conversation_cache_mib: full_cache_mib,
-                            host_reserve_mib: reserve_mib,
-                        });
-                    }
-                }
-            }
-            if ckpt.weights_bytes == 0 || full_headroom >= four_need {
-                Some(UmaDefaults { host_reserve_mib: reserve_mib, ..full_128g_defaults(host.class, full_cache_mib) })
-            } else if headroom >= short_need {
-                // Tighter headroom on 128 GB (e.g. 80-95 GB pack with background memory pressure): 2 full + 2 short.
-                // Require 3 full-slot equivalents so static KV (2 full + 2 short 64K slots) stays inside budget.
-                Some(UmaDefaults {
-                    class: host.class,
-                    streams: 4,
-                    ctx: CTX_DEFAULT,
-                    short_streams: 2,
-                    short_ctx: 65536,
-                    conversation_cache_mib: CONVERSATION_CACHE_MIB_DEFAULT,
-                    host_reserve_mib: reserve_mib,
-                })
-            } else {
-                Some(UmaDefaults {
-                    class: host.class,
-                    streams: 2,
-                    ctx: CTX_DEFAULT,
-                    short_streams: 0,
-                    short_ctx: 0,
-                    conversation_cache_mib: full_cache_mib,
-                    host_reserve_mib: reserve_mib,
-                })
-            }
-        }
-        MemoryClass::Mid96G => {
-            // 96 GB Strix Halo: compact Qwen4 MoE packs (~20-26 GB weights, demand-paged PLE) can fit 6-8 full
-            // 256K streams; dense ~14-18 GB packs fit 4 full 256K streams; larger packs step down smoothly.
-            if is_qwen4 && !is_qwen4_dense && ckpt.weights_bytes > 0 {
-                for &streams in &[8i64, 6, 4] {
-                    let cushion = if streams > 4 { WIDE_STREAM_SCRATCH_CUSHION_BYTES } else { 0 };
-                    let need = slot_bytes.saturating_mul(streams as u64).saturating_add(cushion);
-                    if full_headroom >= need {
-                        return Some(UmaDefaults {
-                            class: host.class,
-                            streams,
-                            ctx: CTX_DEFAULT,
-                            short_streams: 0,
-                            short_ctx: 0,
-                            conversation_cache_mib: full_cache_mib,
-                            host_reserve_mib: reserve_mib,
-                        });
-                    }
-                }
-            }
-            if is_qwen4_dense && ckpt.weights_bytes > 0 && full_headroom >= four_need {
-                Some(UmaDefaults {
-                    class: host.class,
-                    streams: 4,
-                    ctx: CTX_DEFAULT,
-                    short_streams: 0,
-                    short_ctx: 0,
-                    conversation_cache_mib: full_cache_mib,
-                    host_reserve_mib: reserve_mib,
-                })
-            } else if is_qwen4 && ckpt.weights_bytes > 0 && headroom >= short_need {
-                Some(UmaDefaults {
-                    class: host.class,
-                    streams: 3,
-                    ctx: CTX_DEFAULT,
-                    short_streams: 1,
-                    short_ctx: 65536,
-                    conversation_cache_mib: CONVERSATION_CACHE_MIB_DEFAULT,
-                    host_reserve_mib: reserve_mib,
-                })
-            } else if full_headroom >= slot_bytes.saturating_mul(2) || ckpt.weights_bytes == 0 {
-                Some(UmaDefaults {
-                    class: host.class,
-                    streams: 2,
-                    ctx: CTX_DEFAULT,
-                    short_streams: 0,
-                    short_ctx: 0,
-                    conversation_cache_mib: full_cache_mib,
-                    host_reserve_mib: reserve_mib,
-                })
-            } else {
-                Some(UmaDefaults {
-                    class: host.class,
-                    streams: 2,
-                    ctx: 131072,
-                    short_streams: 1,
-                    short_ctx: 32768,
-                    conversation_cache_mib: CONVERSATION_CACHE_MIB_DEFAULT,
-                    host_reserve_mib: reserve_mib,
-                })
-            }
-        }
-        MemoryClass::Low64G | MemoryClass::Small => Some(UmaDefaults {
-            class: host.class,
-            streams: 1,
-            ctx: 32768,
-            short_streams: 0,
-            short_ctx: 0,
-            conversation_cache_mib: full_cache_mib,
-            host_reserve_mib: reserve_mib,
-        }),
-    }
-}
-
-fn full_128g_defaults(class: MemoryClass, full_cache_mib: i64) -> UmaDefaults {
-    UmaDefaults {
-        class,
-        streams: 4,
-        ctx: CTX_DEFAULT,
-        short_streams: 0,
-        short_ctx: 0,
-        conversation_cache_mib: full_cache_mib,
-        host_reserve_mib: HOST_RESERVE_MIB_DEFAULT,
-    }
-}
-
 #[cfg(test)]
-pub(super) fn write_dsv41_test_sidecar(
-    checkpoint: &Path,
-    store: &Path,
-    cfg: &formats::DeepseekV41Config,
-    cache_mib: u64,
-) -> Dsv41ExpertStream {
-    assert_eq!((cfg.hidden_size, cfg.moe_intermediate_size), (128, 128));
-    let layers = cfg.num_hidden_layers as u64;
-    let experts = cfg.n_routed_experts as u64;
-    assert!(layers > 0 && experts > 0);
-    let record_len = 8192u64;
-    let fp = dsv41_checkpoint_fingerprint(checkpoint);
-    let columns = "layer\texpert\toffset\tlength\tw1_k\tw1_tiles_off\tw1_tiles_bytes\tw1_in_off\t\
-                   w1_in_bytes\tw1_out_off\tw1_out_bytes\tw2_k\tw2_tiles_off\tw2_tiles_bytes\tw2_in_off\t\
-                   w2_in_bytes\tw2_out_off\tw2_out_bytes\tw3_k\tw3_tiles_off\tw3_tiles_bytes\tw3_in_off\t\
-                   w3_in_bytes\tw3_out_off\tw3_out_bytes\tsha256";
-    let record_digest = hex_digest(&Sha256::digest(vec![0u8; record_len as usize]));
-    let header = format!(
-        "# format=crucible-dsv41-expert-sidecar\n# version=3\n# layers={layers}\n# experts={experts}\n\
-         # hidden=128\n# inter=128\n# checkpoint_fingerprint={fp}\n{columns}\n"
-    );
-    let mut manifest = header;
-    for slot in 0..layers * experts {
-        let layer = slot / experts;
-        let expert = slot % experts;
-        let offset = slot * record_len;
-        manifest.push_str(&format!("{layer}\t{expert}\t{offset}\t{record_len}"));
-        for p in 0..3u64 {
-            let base = p * 2560;
-            manifest.push_str(&format!(
-                "\t1\t{base}\t2048\t{}\t256\t{}\t256",
-                base + 2048,
-                base + 2304
-            ));
-        }
-        manifest.push_str(&format!("\t{record_digest}\n"));
-    }
-    fs::create_dir_all(store).unwrap();
-    fs::write(store.join("manifest.tsv"), manifest).unwrap();
-    fs::write(store.join("experts.bin"), vec![0u8; (layers * experts * record_len) as usize]).unwrap();
-    Dsv41ExpertStream { cache_mib, store_dir: store.to_path_buf(), trace: false, fingerprint: None }
-}
+mod family_golden_tests;
 
 #[cfg(test)]
 mod tests {
+    use super::super::run::CONVERSATION_CACHE_MIB_DEFAULT;
     use super::*;
+    use std::path::PathBuf;
 
     use proptest::prelude::*;
 
@@ -3445,182 +2234,6 @@ mod tests {
         assert_eq!(qwen4_unified_kv_page_bytes(10, 256, KvCacheLayout::Fp16, false), 1_474_560);
         assert_eq!(qwen4_unified_kv_segment_bytes(10, 128, KvCacheLayout::Fp16, true), 346_030_080);
         assert_eq!(qwen4_unified_kv_segment_bytes(12, 128, KvCacheLayout::Fp16, true), 415_236_096);
-    }
-
-    #[test]
-    fn dsv41_expert_stream_validates_options_and_sidecar_manifest() {
-        let dir = std::env::temp_dir().join(format!("crucible-uma-dsv41-stream-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join("config.json"), r#"{"model_type":"deepseek_v41"}"#).unwrap();
-        fs::write(dir.join("model.safetensors.index.json"), r#"{"weight_map":{}}"#).unwrap();
-        let mut cfg = formats::DeepseekV41Config::flash_41(false);
-        cfg.num_hidden_layers = 1;
-        cfg.n_routed_experts = 1;
-        cfg.hidden_size = 128;
-        cfg.moe_intermediate_size = 128;
-        assert!(resolve_dsv41_expert_stream(Some(256), None, false, &dir).unwrap_err().contains(">= 512"));
-        assert!(resolve_dsv41_expert_stream(None, Some("/tmp/x"), false, &dir).is_err());
-        let trailing = resolve_dsv41_expert_stream(Some(512), None, false, Path::new("/tmp/ckpt/"))
-            .unwrap()
-            .unwrap();
-        assert_eq!(trailing.store_dir, PathBuf::from("/tmp/ckpt-expert-sidecar"));
-        let root = resolve_dsv41_expert_stream(Some(512), None, false, Path::new("/"))
-            .unwrap()
-            .unwrap();
-        assert_eq!(root.store_dir, PathBuf::from("/-expert-sidecar"));
-        let store = dir.join("sidecar");
-        let stream =
-            Dsv41ExpertStream { cache_mib: 512, store_dir: store.clone(), trace: false, fingerprint: None };
-        let missing = dsv41_expert_sidecar_accounting(&dir, &cfg, &stream).unwrap_err();
-        assert!(missing.contains("sidecar missing"), "{missing}");
-        fs::create_dir_all(&store).unwrap();
-        // 128x128 K=1: each projection is 2048 tiles + 256 in scale + 256 out scale = 2560 bytes,
-        // padded to 256-byte sections; three projections end at 7680 -> 8192-byte record.
-        let fp = dsv41_checkpoint_fingerprint(&dir);
-        assert_eq!(fp, "cea5242925331d8b54956da0e0d85bab4b3708792d2fe241b58b816be7d67d79");
-        let mut row = vec![
-            "0".to_string(),
-            "0".to_string(),
-            "0".to_string(),
-            "8192".to_string(),
-        ];
-        for p in 0..3usize {
-            let base = p * 2560;
-            row.extend([
-                "1".to_string(),
-                base.to_string(),
-                "2048".to_string(),
-                (base + 2048).to_string(),
-                "256".to_string(),
-                (base + 2304).to_string(),
-                "256".to_string(),
-            ]);
-        }
-        let header = "# format=crucible-dsv41-expert-sidecar\n# version=3\n# layers=1\n# experts=1\n\
-                      # hidden=128\n# inter=128\n";
-        let columns = "layer\texpert\toffset\tlength\tw1_k\tw1_tiles_off\tw1_tiles_bytes\tw1_in_off\t\
-                       w1_in_bytes\tw1_out_off\tw1_out_bytes\tw2_k\tw2_tiles_off\tw2_tiles_bytes\tw2_in_off\t\
-                       w2_in_bytes\tw2_out_off\tw2_out_bytes\tw3_k\tw3_tiles_off\tw3_tiles_bytes\tw3_in_off\t\
-                       w3_in_bytes\tw3_out_off\tw3_out_bytes\tsha256\n";
-        let digest = hex_digest(&Sha256::digest(vec![0u8; 8192]));
-        row.push(digest);
-        fs::write(store.join("manifest.tsv"), format!("{header}# checkpoint_fingerprint={fp}\n{columns}{}\n", row.join("\t")))
-            .unwrap();
-        fs::write(store.join("experts.bin"), vec![0u8; 8192]).unwrap();
-        let acc = dsv41_expert_sidecar_accounting(&dir, &cfg, &stream).unwrap();
-        assert_eq!(acc.cache_bytes, 512 << 20);
-        assert_eq!(acc.staging_bytes, 16_384);
-        // A wrong EXL3 width code fails closed.
-        let bad = fs::read_to_string(store.join("manifest.tsv")).unwrap().replace("\t1\t0\t2048", "\t9\t0\t2048");
-        fs::write(store.join("manifest.tsv"), bad).unwrap();
-        assert!(dsv41_expert_sidecar_accounting(&dir, &cfg, &stream).is_err());
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn dsv41_expert_sidecar_rejects_symlinks_bad_geometry_cap_and_small_cache() {
-        let dir = std::env::temp_dir().join(format!("crucible-uma-dsv41-harden-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        fs::write(
-            dir.join("config.json"),
-            r#"{"model_type":"deepseek_v41","hidden_size":128,"num_hidden_layers":1,"n_routed_experts":1,"num_experts_per_tok":1,"moe_intermediate_size":128}"#,
-        )
-        .unwrap();
-        fs::write(dir.join("model.safetensors.index.json"), r#"{"weight_map":{}}"#).unwrap();
-        let cfg = formats::deepseekv41_config(&dir).unwrap();
-        let store = dir.join("sidecar");
-        let stream = write_dsv41_test_sidecar(&dir, &store, &cfg, 512);
-        assert!(dsv41_expert_sidecar_accounting(&dir, &cfg, &stream).is_ok());
-
-        let small = Dsv41ExpertStream { cache_mib: 0, ..stream.clone() };
-        let err = dsv41_expert_sidecar_accounting(&dir, &cfg, &small).unwrap_err();
-        assert!(err.contains("smaller than the largest expert record"), "{err}");
-
-        let mut bad_hidden = cfg.clone();
-        bad_hidden.hidden_size = 130;
-        let err = dsv41_expert_sidecar_accounting(&dir, &bad_hidden, &stream).unwrap_err();
-        assert!(err.contains("multiples of 128"), "{err}");
-        let mut bad_inter = cfg.clone();
-        bad_inter.moe_intermediate_size = 96;
-        let err = dsv41_expert_sidecar_accounting(&dir, &bad_inter, &stream).unwrap_err();
-        assert!(err.contains("multiples of 128"), "{err}");
-
-        let mut huge = cfg.clone();
-        huge.num_hidden_layers = 2048;
-        huge.n_routed_experts = 1024;
-        let err = dsv41_expert_sidecar_accounting(&dir, &huge, &stream).unwrap_err();
-        assert!(err.contains("too large"), "{err}");
-
-        // O_NOFOLLOW rejects symlinked sidecar files instead of following them.
-        fs::rename(store.join("manifest.tsv"), store.join("manifest.real")).unwrap();
-        std::os::unix::fs::symlink("manifest.real", store.join("manifest.tsv")).unwrap();
-        let err = dsv41_expert_sidecar_accounting(&dir, &cfg, &stream).unwrap_err();
-        assert!(err.contains("unreadable"), "{err}");
-        fs::remove_file(store.join("manifest.tsv")).unwrap();
-        fs::rename(store.join("manifest.real"), store.join("manifest.tsv")).unwrap();
-        fs::rename(store.join("experts.bin"), store.join("experts.real")).unwrap();
-        std::os::unix::fs::symlink("experts.real", store.join("experts.bin")).unwrap();
-        let err = dsv41_expert_sidecar_accounting(&dir, &cfg, &stream).unwrap_err();
-        assert!(err.contains("sidecar missing"), "{err}");
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn dsv41_expert_sidecar_binds_source_weights_and_rejects_overlap_and_bad_digest() {
-        let dir = std::env::temp_dir().join(format!("crucible-uma-dsv41-integrity-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join("config.json"), r#"{"model_type":"deepseek_v41"}"#).unwrap();
-        fs::write(dir.join("model.safetensors.index.json"), r#"{"weight_map":{}}"#).unwrap();
-        fs::write(dir.join("model-00001.safetensors"), b"source-weights-ONE").unwrap();
-        // Hidden and Engram sidecars are excluded from the source-weight fingerprint.
-        fs::write(dir.join(".tmp.safetensors"), b"hidden-ignored").unwrap();
-        fs::write(dir.join("ngram_embedding.safetensors"), b"ignored").unwrap();
-        let fp1 = dsv41_checkpoint_fingerprint(&dir);
-        assert_eq!(fp1, "c894fbda00e502146e3c103d06707c56d2a1609f80881c8c2c6be14a08497efb");
-        // Same-length in-place edit must still invalidate the content fingerprint.
-        fs::write(dir.join("model-00001.safetensors"), b"source-weights-TWO").unwrap();
-        let fp2 = dsv41_checkpoint_fingerprint(&dir);
-        assert_ne!(fp1, fp2);
-        let mut cfg = formats::DeepseekV41Config::flash_41(false);
-        cfg.num_hidden_layers = 1;
-        cfg.n_routed_experts = 2;
-        cfg.hidden_size = 128;
-        cfg.moe_intermediate_size = 128;
-        let store = dir.join("sidecar");
-        let stream = write_dsv41_test_sidecar(&dir, &store, &cfg, 512);
-        assert!(dsv41_expert_sidecar_accounting(&dir, &cfg, &stream).is_ok());
-        let original = fs::read_to_string(store.join("manifest.tsv")).unwrap();
-        let verified = Dsv41ExpertStream { fingerprint: Some(fp2.clone()), ..stream.clone() };
-        assert!(dsv41_expert_sidecar_layout(&cfg, &verified).is_ok());
-        fs::write(store.join("manifest.tsv"), original.replace(&fp2, &fp1)).unwrap();
-        // An estimate may use the layout. Neither admission nor a verified fit may accept a stale digest.
-        assert!(dsv41_expert_sidecar_layout(&cfg, &stream).is_ok());
-        assert!(validate_dsv41_expert_stream(&dir, &cfg, &stream).is_err());
-        assert!(dsv41_expert_sidecar_layout(&cfg, &verified).is_err());
-        fs::write(store.join("manifest.tsv"), original.replace(&fp2, "bad")).unwrap();
-        assert!(dsv41_expert_sidecar_layout(&cfg, &stream).is_err());
-        let bad_digest = original.replace(&{
-            let first = original.lines().find(|l| l.starts_with("0\t0\t")).unwrap().to_string();
-            first.rsplit('\t').next().unwrap().to_string()
-        }, "deadbeef");
-        fs::write(store.join("manifest.tsv"), bad_digest).unwrap();
-        assert!(dsv41_expert_sidecar_accounting(&dir, &cfg, &stream)
-            .unwrap_err()
-            .contains("invalid record digest"));
-        let row1 = original.lines().find(|l| l.starts_with("0\t1\t")).unwrap();
-        let mut fields = row1.split('\t').collect::<Vec<_>>();
-        fields[2] = "0";
-        let aliased = original.replace(row1, &fields.join("\t"));
-        fs::write(store.join("manifest.tsv"), aliased).unwrap();
-        assert!(dsv41_expert_sidecar_accounting(&dir, &cfg, &stream)
-            .unwrap_err()
-            .contains("overlapping manifest records"));
-        let lengths = vec![vec![8192u64; 200]];
-        assert_eq!(dsv41_max_layer_bytes(&lengths).unwrap(), 200 * 8192);
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

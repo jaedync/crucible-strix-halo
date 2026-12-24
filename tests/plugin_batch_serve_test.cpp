@@ -467,6 +467,13 @@ struct PlainSession final : MockSession<ffi::SessionBackend> {
   }
 };
 
+struct MuseSession final : MockSession<ffi::muse_glimmer::MuseSessionBase> {
+  ffi::Events PrefillChunk(uint64_t id, size_t& cursor) override {
+    cursor = g_mock.opened.ids.size();
+    return {TokenOf(id)};
+  }
+};
+
 struct GlmSession final : MockSession<ffi::glm5next::Glm5NextSessionBase> {
   using MockSession::MockSession;
   ffi::Events Prefill(uint64_t id, const std::vector<uint64_t>&, int, const ffi::PartCallback&) override {
@@ -500,6 +507,7 @@ class MockEngine final : public ffi::EngineBackend {
   std::unique_ptr<ffi::SessionBackend> CreateSession(const ffi::SessionConfig& config) override {
     g_mock.slots = config.slots;
     if constexpr (family == Family::kGlm) return std::make_unique<GlmSession>(config.slots, config);
+    else if constexpr (family == Family::kMuse) return std::make_unique<MuseSession>();
     else if constexpr (family == Family::kDeepseek) return std::make_unique<DeepseekSession>();
     else return std::make_unique<PlainSession>();
   }

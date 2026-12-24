@@ -24,7 +24,9 @@ struct MoeRoute {
 };
 inline constexpr int kMaxSlots = 16;
 inline constexpr int kGdp = 32, kDsa = 8, kMoe = 28, kExactChunk = 256;
-#ifdef NEMOCHONK_WIDE_PREFILL
+#if defined(NEMOCHONK_PREFILL_16K)
+inline constexpr int kPromptRows = 16384;
+#elif defined(NEMOCHONK_WIDE_PREFILL)
 inline constexpr int kPromptRows = 8192;
 #else
 inline constexpr int kPromptRows = 4096;

@@ -58,10 +58,14 @@ class Fixture(unittest.TestCase):
             lines = [f"commit {commit}", f"dirty {dirty}", f"binary_sha256 {sha}"] + [f"{k} {v}" for k, v in values.items() if k not in drop]
             Path(str(binary) + ".build-info").write_text("\n".join(lines) + "\n")
 
-    def release_args(self, binary, out, *more):
-        self.stamp(binary)
+    def release_args(self, binary, out, *more, commit=COMMIT):
+        # A release server holds its commit (CRUCIBLE_GIT_SHA). Bytes after the end of an ELF file change nothing.
+        if Path(binary).exists() and commit.encode() not in Path(binary).read_bytes():
+            with open(binary, "ab") as f:
+                f.write(commit.encode())
+        self.stamp(binary, commit=commit)
         plugins = [arg for family in FAMILIES for arg in (f"--{family}-plugin", str(binary))]
-        return ["release", "--server-binary", str(binary), *plugins, "--tag", TAG, "--commit", COMMIT, "--out", str(out),
+        return ["release", "--server-binary", str(binary), *plugins, "--tag", TAG, "--commit", commit, "--out", str(out),
                 "--version-file", str(self.t / "VERSION"), "--install-sh", str(self.t / "install.sh"), *more]
 
 
@@ -289,9 +293,7 @@ class LibraryListTest(Fixture):
         commit = sh([git, "-C", str(src), "rev-parse", "HEAD"], env=env).stdout.strip()
         # the manifest names the real commit of the test repo
         out2 = self.t / "dist2"
-        args = self.release_args(binary, out2, "--rocm-path", str(rocm))
-        args[args.index("--commit") + 1] = commit
-        self.stamp(binary, commit=commit)
+        args = self.release_args(binary, out2, "--rocm-path", str(rocm), commit=commit)
         self.assertEqual(self.tool(*args).returncode, 0)
         home = self.t / "home"
         home.mkdir()
@@ -374,7 +376,7 @@ class BuildInfoTest(Fixture):
 
     def test_a_binary_that_changed_after_the_build_is_refused(self):
         args = self.release_args(self.binary, self.t / "dist")
-        self.binary.write_bytes(b"\x7fELF-other")
+        self.binary.write_bytes(b"\x7fELF-other" + COMMIT.encode())
         r = self.tool(*args)
         self.assertEqual(r.returncode, 2)
         self.assertIn("does not match the binary", r.stderr)
@@ -385,6 +387,17 @@ class BuildInfoTest(Fixture):
         r = self.tool(*args)
         self.assertEqual(r.returncode, 2)
         self.assertIn("another commit", r.stderr)
+
+    def test_a_server_without_its_commit_is_refused(self):
+        args = self.release_args(self.binary, self.t / "dist")
+        server = self.t / "server"
+        for data in (b"\x7fELF-not-real", b"\x7fELF-not-real" + b"b" * 40):
+            server.write_bytes(data)
+            args[args.index("--server-binary") + 1] = str(server)
+            r = self.tool(*args)
+            self.assertEqual(r.returncode, 2, r.stderr)
+            self.assertIn("CRUCIBLE_GIT_SHA", r.stderr)
+            self.assertFalse((self.t / "dist").exists())
 
     def test_a_build_of_a_dirty_tree_is_refused(self):
         args = self.release_args(self.binary, self.t / "dist")

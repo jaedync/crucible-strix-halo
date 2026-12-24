@@ -200,6 +200,7 @@ Only committed rows appear in the logit API. An interrupted pass publishes zero 
 The draft uses the last committed row of its own slot.
 
 With multiple slots, the engine processes up to 4,096 prompt rows when no other slot decodes.
+The build option `NEMOCHONK_WIDE_PREFILL` raises this limit to 8,192 rows and `NEMOCHONK_PREFILL_16K` raises it to 16,384 rows.
 With an active decoder, it processes up to 512 rows. Exact mode limits both sizes to 256 rows.
 An interleaved command runs one decode pass before that chunk. It never interrupts a speculative update.
 
@@ -341,6 +342,24 @@ In default mode (`CRUCIBLE_EXACT=0`), Pixtral self-attention uses BF16 WMMA for 
 It packs Q, K, and transposed V into recycled buffers inside the existing `528 MiB` vision scratch arena with no extra UMA allocation.
 Scores and online softmax stay in FP32, and unnormalized attention probabilities round to BF16 before the V product.
 `CRUCIBLE_EXACT=1`, other head dimensions, and images with fewer than 64 patches keep the original FP32 `VisionBidirectionalAttnKernel` path.
+
+## Optional DFlash2 drafters
+
+Built-in MTP-3 stays the default when `--dflash` is omitted.
+Pass `--dflash DIR` (with optional `--dflash-tree`) to load a 5-layer DFlash2 drafter from `engine/model/nemochonk/dflash2_kernels.hip`.
+The drafter uses `block_size=16`, `CandidateSelector` rank `256`, top-`32`, and mask ID `999`.
+Target verification stays 100% lossless (`24/24` `CRUCIBLE_EXACT=1` parity checks pass across linear and tree modes for `k=10` and `-prime` `k=14`).
+
+The loader in [dflash2_geometry.h](../engine/model/nemochonk/dflash2_geometry.h) supports two checkpoint contracts across four Hugging Face repositories:
+
+| Contract | Supported checkpoints | Geometry and taps | KV ring / slot |
+| --- | --- | --- | ---: |
+| `readout` (`560M` BF16, packed `Q4_G64`) | `tlwu/NemoChonk-Nano-95B-A7B-DFlash2` | `16Q/2KV`, `d_ff=6144`, `5x SWA-2048`, causal, `conv_kernel_size=2`, sublayers `[5, 21, 39, 57, 72]` | `10.0 MiB` |
+| `block_readout` (`921.7M` BF16 or EXL3 8bpw) | `sh0wie/NemoChonk-Nano-95B-A7B-DFlash2-Code`, `TensorFold/NemoChonk-Nano-95B-A7B-DFlash2`, `abliter8-ai/NemoChonk-Nano-95B-A7B-DFlash2-EXL3-8bpw` | `24Q/8KV`, `d_ff=12288`, `4x SWA-4096` + `1x full NoPE` (layer `4`), bidirectional, `conv_kernel_size=4`, logical blocks `[0, 10, 19, 29, 39]` -> sublayers `[2, 20, 36, 54, 72]` | `80.0 MiB` |
+
+Admission reserves `672 MiB` for shared DFlash2 workspace plus the per-slot KV ring above.
+The `921.7M` `block_readout` drafters have higher per-round draft latency and trail built-in MTP-3 on prose and general serving on Radeon 8060S.
+See [models/nemochonk.md](models/nemochonk.md#optional-dflash2-drafters---dflash-and---dflash-tree-opt-in) for measured speeds and workload recommendations.
 
 ## UMA reservation
 

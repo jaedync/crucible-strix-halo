@@ -373,6 +373,6 @@ options:
                         with code 3 when the engine stops. Needs NOTIFY_SOCKET.
   --watchdog-stall-seconds 10..600
                         With --systemd: stop feeding the systemd watchdog when the engine sent no
-                        line for this long (default 50). A hung engine is found within this time
-                        plus WatchdogSec.
+                        line and made no disk progress for this long (default 50). A hung engine
+                        is found within this time plus WatchdogSec.
   --pd-config FILE      Experimental remote prefill settings (JSON). Disabled by default.

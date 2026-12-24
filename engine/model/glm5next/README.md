@@ -13,6 +13,9 @@ Geometry, configuration parser, 128 GB UMA arena and slot-memory planner, and pu
 - `pack_reader.h`: fail-closed EXL3 `mul1` and dense BF16/F16/F32 checkpoint validator (`ValidateGlm5NextPack`) and host FP32 tensor loader (`LoadTensorF32`).
 - `gpu_mhc_kernels.h`, `gpu_kda_kernels.h`, `gpu_mla_dsa_kernels.h`, `gpu_moe_kernels.h`, `gpu_vision_kernels.h`: standalone Wave32 `gfx1151` HIP kernels for all five GLM-5.3-Flash blocks (`SCRATCH=0`).
 - `gpu_exl3_kernels.h`: Wave32 `gfx1151` EXL3 `mul1` linear dispatch reusing `engine/exl3/` (`K=2..8` and half-integer `K2.5`/`K3.5` routed experts).
+- `gpu_moe_rows.h`: routed experts of one decode pass with 5 to 32 rows. Each `K=2..4` expert matrix is read once for up to eight rows.
+- `gpu_wide_rows.h`: `K=6` projections of one decode pass with 17 to 32 rows. One pass reads the weights once for two WMMA row tiles.
+- `f16_tiles.h`: the input and weight loop of the F16 decode projections (router gate, KDA `f_a`, `g_a` and beta, MLA index). The loads of the next tiles go out before the sums of the current ones. The order of the additions is that of a loop over single tiles.
 - `gpu_state.h`: contiguous per-slot device state (KDA conv+recurrent, FP8 E4M3FN MLA latent KV, `kpool=4` DSA indexer), MTP KDA rollback buffer, and shared activation/EXL3 scratch workspace.
 - `gpu_weights.h`: 3-arena device weight allocator and validated safetensors loader (EXL3 `mul1` + dense BF16/F16/F32, split EXL3 vision `q/k/v_proj` + unquantized `qkv` fallback).
 - `gpu_model.h`: full GPU forward orchestrator (text trunk + multimodal `image_token_id` splice, 1-layer MTP speculative draft, and `glm5_next_vision` encoder).

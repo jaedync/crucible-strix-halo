@@ -842,7 +842,7 @@ impl CompletionResponse {
         }
         if self.think.enabled {
             if let Value::Dict(d) = &mut message {
-                let reasoning = if self.deepseek_dsml_id.is_some() || self.nemochonk.is_some() {
+                let reasoning = if self.preserves_reasoning_whitespace() {
                     self.think.reasoning.as_str()
                 } else {
                     crucible_chat::pystr::strip(&self.think.reasoning)
@@ -983,6 +983,14 @@ impl CompletionResponse {
             }
             self.send_json(wire, Value::Dict(body))
         }
+    }
+
+    /// Families whose chat templates replay `reasoning_content` verbatim must keep leading/trailing whitespace.
+    fn preserves_reasoning_whitespace(&self) -> bool {
+        self.deepseek_dsml_id.is_some()
+            || self.nemochonk.is_some()
+            || self.inkling.is_some()
+            || self.muse_glimmer.is_some()
     }
 
     /// The object name of a reply without a stream.
@@ -1277,5 +1285,55 @@ mod tests {
 
         req.constraint = Some(Value::Dict(dict! {"kind" => "json_object", "spec" => "{}"}));
         assert!(stop_strings(&req).is_empty());
+    }
+
+    #[test]
+    fn inkling_and_muse_glimmer_preserve_reasoning_leading_and_trailing_whitespace() {
+        let reasoning = "\n  plan step 1\n  ";
+        let cases = [
+            (
+                "inkling2",
+                format!(
+                    "<|message_model|><|content_thinking|>{reasoning}<|end_message|><|message_model|><|content_text|>answer<|content_model_end_sampling|>"
+                ),
+            ),
+            (
+                "muse_glimmer",
+                format!(
+                    "<|start|>assistant to=self<|message|>{reasoning}<|eom|><|start|>assistant to=user<|message|>answer<|eot|>"
+                ),
+            ),
+        ];
+        for (family, text) in cases {
+            let mut whole_req = Request::new("chat", "m", 16, 0);
+            whole_req.enable_thinking = true;
+            let whole = frames(&whole_req, family, &text, [0, text.len()], 1);
+            let msg = choice(&whole[0]).get("message").unwrap();
+            assert_eq!(
+                msg.get("reasoning_content").and_then(Value::as_str),
+                Some(reasoning),
+                "{family} non-streaming must preserve reasoning whitespace verbatim"
+            );
+            assert_eq!(msg.get("content").and_then(Value::as_str), Some("answer"), "{family}");
+
+            let mut stream_req = whole_req.clone();
+            stream_req.stream = true;
+            let chunks = frames(&stream_req, family, &text, [text.len() / 2, text.len()], 1);
+            let streamed_reasoning: String = chunks
+                .iter()
+                .filter_map(|c| choice(c).get("delta")?.get("reasoning_content")?.as_str())
+                .collect();
+            assert_eq!(streamed_reasoning, reasoning, "{family} streaming reasoning must match verbatim");
+        }
+
+        // Non-verbatim Qwen4/default path keeps existing strip behavior.
+        let mut qwen_req = Request::new("chat", "m", 16, 0);
+        qwen_req.enable_thinking = true;
+        let qwen_text = format!("{reasoning}</think>answer");
+        let qwen_whole = frames(&qwen_req, "qwen4", &qwen_text, [0, qwen_text.len()], 1);
+        assert_eq!(
+            choice(&qwen_whole[0]).get("message").unwrap().get("reasoning_content").and_then(Value::as_str),
+            Some("plan step 1")
+        );
     }
 }

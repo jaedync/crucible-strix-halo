@@ -118,7 +118,7 @@ class SnapshotVerifyTest(Case):
         snap = make_snapshot(self.t, "qwen4")
         (snap / "tokenizer.json").unlink()
         self.assertEqual(self.state(snap, "tokenizer.json"), "incomplete")
-        for name in ("vocab.tiktoken", "tokenizer-compat/tokenizer.json"):
+        for name in ("vocab.tiktoken", "tiktoken.model", "tokenizer-compat/tokenizer.json"):
             path = snap / name
             path.parent.mkdir(exist_ok=True)
             path.write_text("x")
@@ -127,6 +127,32 @@ class SnapshotVerifyTest(Case):
             self.assertEqual(self.state(snap), "ok")
             (snap / "config.json").write_text("{}")
             path.unlink()
+
+    def test_deepseek_accepts_compat_tokenizer_only_when_nonempty(self):
+        snap = make_snapshot(self.t, "deepseek")
+        (snap / "tokenizer.json").unlink()
+        compat = snap / "tokenizer-compat" / "tokenizer.json"
+        compat.parent.mkdir(exist_ok=True)
+
+        for model_type in ("deepseek_v41", "deepseek_v41_text"):
+            (snap / "config.json").write_text(json.dumps({"model_type": model_type, "engram_layer_ids": []}))
+            self.assertEqual(self.state(snap, "tokenizer.json"), "incomplete")
+            compat.write_text("")
+            self.assertEqual(self.state(snap, "tokenizer.json"), "incomplete")
+            compat.write_text("{}")
+            self.assertEqual(self.state(snap), "ok")
+            compat.unlink()
+
+        # DeepSeek does not accept a standalone .tiktoken vocabulary, and GLM does not accept compat JSON.
+        tiktoken = snap / "vocab.tiktoken"
+        tiktoken.write_text("x")
+        (snap / "config.json").write_text('{"model_type": "deepseek_v41", "engram_layer_ids": []}')
+        self.assertEqual(self.state(snap, "tokenizer.json"), "incomplete")
+        tiktoken.unlink()
+
+        compat.write_text("{}")
+        (snap / "config.json").write_text('{"model_type": "glm5_next"}')
+        self.assertEqual(self.state(snap, "tokenizer.json"), "incomplete")
 
     def test_deepseek_needs_its_engram_table(self):
         snap = make_snapshot(self.t, "deepseek")

@@ -302,3 +302,107 @@ fn tool_replay_the_wait_runs_idle_between_polls() {
     assert!(lines.emitted().is_empty(), "an exception from idle ends the wait before its line");
     pending.finish(&entry);
 }
+
+#[test]
+fn inkling_diverging_tool_call_triggers_zero_background_tail_stall() {
+    use crucible_server::cli::family::FamilyId;
+    use crucible_server::conn::{Conn, Headers};
+    use crucible_server::error::Res;
+    use crucible_server::handler::{Handler, Incoming};
+    use crucible_server::wire::Wire;
+    use std::sync::Mutex;
+
+    struct MemoryConn {
+        body: Vec<u8>,
+        reply: Arc<Mutex<Vec<u8>>>,
+    }
+    impl Conn for MemoryConn {
+        fn send_response(&mut self, status: u16) {
+            assert_eq!(status, 200);
+        }
+        fn send_header(&mut self, _: &str, _: &str) {}
+        fn end_headers(&mut self) -> Res<()> {
+            Ok(())
+        }
+        fn write(&mut self, data: &[u8]) -> Res<()> {
+            self.reply.lock().unwrap().extend_from_slice(data);
+            Ok(())
+        }
+        fn client_gone(&mut self) -> bool {
+            false
+        }
+        fn read_body(&mut self, _: usize) -> Res<Vec<u8>> {
+            Ok(self.body.clone())
+        }
+        fn client_address(&self) -> Option<String> {
+            None
+        }
+        fn log(&self, _: &str) {}
+        fn local_port(&self) -> u16 {
+            0
+        }
+        fn into_any(self: Box<Self>) -> Box<dyn std::any::Any> {
+            self
+        }
+    }
+
+    // Diverging Inkling tool call: prompt + generated IDs [1, 2, 3, 4] diverge from
+    // next_prompt_ids [1, 2, 3, 9, 10] after prompt_ids. With FamilyId::Inkling's default
+    // extend_tool_tails policy, no background tail-extend job runs and no follow-up wait stalls.
+    let call_text = concat!(
+        r#"<|message_model|>edit<|content_invoke_tool_json|>"#,
+        r#"{"name":"edit","args":{"path":"a.py"}}"#,
+        r#"<|end_message|><|content_model_end_sampling|>"#,
+    );
+    let mut tok = FakeTokenizer::new(PROMPT.to_vec());
+    tok.flags = vec!["inkling2"];
+    tok.has = vec!["render_prompt"];
+    tok.next = Ok(vec![1, 2, 3, 9, 10]);
+    tok.text = call_text.to_string();
+
+    let job = QueueJob::new(vec![
+        j(r#"{"event": "token", "id": 4}"#),
+        j(r#"{"event": "done", "prompt_tokens": 3, "completion_tokens": 1, "finish_reason": "stop"}"#),
+    ]);
+    let backend = Arc::new(FakeBackend::new(Value::Null).with_submit(Submit::Job(job)));
+    let opts = ServiceOptions {
+        extend_tool_tails: FamilyId::Inkling.caps().default_extend_tool_tails,
+        ..ServiceOptions::default()
+    };
+    let (s, lines) = service(backend.clone(), tok, opts);
+
+    let body = br#"{"messages":[{"role":"user","content":"Edit a.py"}],"tools":[{"type":"function","function":{"name":"edit","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}}],"max_tokens":16,"seed":42}"#.to_vec();
+    let req = Incoming {
+        command: "POST".into(),
+        path: "/v1/chat/completions".into(),
+        headers: Some(Headers::new(vec![
+            ("Content-Type".into(), "application/json".into()),
+            ("Content-Length".into(), body.len().to_string()),
+        ])),
+    };
+    let reply = Arc::new(Mutex::new(Vec::new()));
+    let wire = Wire {
+        conn: Box::new(MemoryConn { body, reply: reply.clone() }),
+        response_started: false,
+        close_connection: false,
+        last_write: 0.0,
+        jobs: vec![],
+        client_request_id: None,
+        log: lines.clone(),
+        canary: false,
+    };
+    Handler::new(&s, wire, req).dispatch_raising().unwrap();
+
+    let response = j(std::str::from_utf8(&reply.lock().unwrap()).unwrap());
+    let calls = response.get("choices").unwrap().as_list().unwrap()[0]
+        .get("message")
+        .unwrap()
+        .get("tool_calls")
+        .unwrap()
+        .as_list()
+        .unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(backend.submissions.lock().unwrap().len(), 1, "no background tail-extend job may be submitted");
+    assert!(!tool_tail::running(s.tail_extensions.as_ref(), &[1, 2, 3, 9, 10]).unwrap());
+    assert!(lines.emitted().iter().all(|l| !l.starts_with("crucible_tail_")), "{:?}", lines.emitted());
+}

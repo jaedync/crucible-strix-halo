@@ -32,6 +32,12 @@ struct DsaPanelOutputs {
   const uint16_t* q_norm_bias = nullptr;
 };
 
+// The update of a wide pass that did not write the residual streams. The next pass applies both updates.
+struct HeldUpdate {
+  const uint16_t* update = nullptr;  // BF16, [rows][3072]
+  WideFactors factors{};
+};
+
 template <unsigned K>
 inline hipError_t ProjectHuffmanTilesBf16(huffman::View view, const uint16_t* packed, uint16_t* y,
                                           int rows, int n, uint16_t* tile, bool preexpanded = false) {
@@ -175,11 +181,13 @@ __global__ void __launch_bounds__(256) NarrowPanelBf16Kernel(const uint16_t* __r
 
 // Design A: Bit-exact BF16-update/routed Wide residual kernel over packed BF16 residual streams.
 // Supports row-major FP32 output (Panel=false) and raw BF16 panel output (Panel=true, GroupRows=2 or 4).
-template <bool Two, bool Extra, bool Panel, int GroupRows = (Panel ? 2 : 1)>
+// Held is empty, or one HeldUpdate: apply the update that the pass before this one kept back, then the update of this
+// pass.
+template <bool Two, bool Extra, bool Panel, int GroupRows = (Panel ? 2 : 1), class... Held>
 __global__ void __launch_bounds__(GroupRows * 256) WideBf16Kernel(
     uint16_t* __restrict__ streams, WideRead a, WideRead b,
     const uint16_t* __restrict__ update_bf16, const uint16_t* __restrict__ extra_bf16,
-    WideFactors factors) {
+    WideFactors factors, Held... held) {
   static_assert(GroupRows >= 1 && GroupRows <= 4);
   constexpr int Threads = 256;
   constexpr int reads = Two ? 2 : 1;
@@ -190,6 +198,7 @@ __global__ void __launch_bounds__(GroupRows * 256) WideBf16Kernel(
   const size_t row = (block_row_base + size_t(rank)) * kWideWidth;
 
   float mixed[reads][count], input[3][count], update[count];
+  [[maybe_unused]] float before[count];
   __shared__ float partial[GroupRows][reads][Threads / 32];
   __shared__ uint16_t tile[GroupRows][Panel ? kPanelTileStride : 1];
 
@@ -197,6 +206,7 @@ __global__ void __launch_bounds__(GroupRows * 256) WideBf16Kernel(
   for (int i = 0; i < count; ++i) {
     const int col = tid + i * Threads;
     update[i] = LoadUpdate<true, Extra>(update_bf16, extra_bf16, row + size_t(col));
+    ((before[i] = format::Expand(held.update[row + size_t(col)])), ...);
 #pragma unroll
     for (int s = 0; s < 3; ++s) {
       input[s][i] = format::Expand(streams[3 * row + size_t(s) * kWideWidth + size_t(col)]);
@@ -208,6 +218,9 @@ __global__ void __launch_bounds__(GroupRows * 256) WideBf16Kernel(
     float sum[reads] = {};
 #pragma unroll
     for (int s = 0; s < 3; ++s) {
+      ((input[s][i] = gdp_detail::RoundBf(
+            fmaf(before[i], held.factors.values[2][s], input[s][i] * held.factors.values[3][s]))),
+       ...);
       const float x = gdp_detail::RoundBf(fmaf(update[i], factors.values[2][s], input[s][i] * factors.values[3][s]));
       streams[3 * row + size_t(s) * kWideWidth + size_t(col)] = uint16_t(__float_as_uint(x) >> 16);
 #pragma unroll
@@ -254,11 +267,28 @@ __global__ void __launch_bounds__(GroupRows * 256) WideBf16Kernel(
   }
 }
 
+// Write a held update to the streams, for a pass that cannot apply two.
+__global__ void __launch_bounds__(256) WriteHeldKernel(uint16_t* __restrict__ streams, HeldUpdate held) {
+  const size_t row = blockIdx.x;
+#pragma unroll
+  for (int col = threadIdx.x; col < kWideWidth; col += 256) {
+    const float update = format::Expand(held.update[row * kWideWidth + col]);
+#pragma unroll
+    for (int s = 0; s < 3; ++s) {
+      uint16_t* const at = streams + (3 * row + s) * kWideWidth + col;
+      const float x = gdp_detail::RoundBf(
+          fmaf(update, held.factors.values[2][s], format::Expand(*at) * held.factors.values[3][s]));
+      *at = uint16_t(__float_as_uint(x) >> 16);
+    }
+  }
+}
+
 // Designs B & C (and single-output raw panels with Prepare=false):
 // Processes GroupRows (2, 4, or 8) rows per workgroup across BlockRows (2 or 4) concurrent row warps,
 // writing full coalesced 32B / 64B / 128B panel stores with zero LDS bank conflicts.
-template <bool Bf16Write, bool Extra, bool Prepare, int GroupRows, int BlockRows>
-__global__ void __launch_bounds__(BlockRows * 256) WideSinglePanelKernel(
+// WriteStreams = false: the next pass applies this update again and writes the streams.
+template <bool Bf16Write, bool Extra, bool Prepare, int GroupRows, int BlockRows, bool WriteStreams>
+__device__ __forceinline__ void WideSinglePanelRows(
     uint16_t* __restrict__ streams, WideRead a, const void* __restrict__ update_ptr,
     const void* __restrict__ extra_ptr, WideFactors factors) {
   static_assert(GroupRows == 2 || GroupRows == 4 || GroupRows == 8);
@@ -295,7 +325,8 @@ __global__ void __launch_bounds__(BlockRows * 256) WideSinglePanelKernel(
 #pragma unroll
       for (int s = 0; s < 3; ++s) {
         const float x = gdp_detail::RoundBf(fmaf(update[i], factors.values[2][s], input[s][i] * factors.values[3][s]));
-        streams[3 * row + size_t(s) * kWideWidth + size_t(col)] = uint16_t(__float_as_uint(x) >> 16);
+        if constexpr (WriteStreams)
+          streams[3 * row + size_t(s) * kWideWidth + size_t(col)] = uint16_t(__float_as_uint(x) >> 16);
         sum = fmaf(x, factors.values[0][s], sum);
       }
       const float m = gdp_detail::RoundBf(sum);
@@ -321,6 +352,20 @@ __global__ void __launch_bounds__(BlockRows * 256) WideSinglePanelKernel(
   __syncthreads();
   FlushPanelTile<GroupRows, BlockRows * Threads>(
       tile, reinterpret_cast<uint16_t*>(a.output), block_row_base, tid + rank * Threads);
+}
+
+template <bool Bf16Write, bool Extra, bool Prepare, int GroupRows, int BlockRows>
+__global__ void __launch_bounds__(BlockRows * 256) WideSinglePanelKernel(
+    uint16_t* __restrict__ streams, WideRead a, const void* __restrict__ update_ptr,
+    const void* __restrict__ extra_ptr, WideFactors factors) {
+  WideSinglePanelRows<Bf16Write, Extra, Prepare, GroupRows, BlockRows, true>(streams, a, update_ptr, extra_ptr,
+                                                                             factors);
+}
+
+template <int GroupRows, int BlockRows>
+__global__ void __launch_bounds__(BlockRows * 256) WideHoldPanelKernel(
+    uint16_t* __restrict__ streams, WideRead a, const void* __restrict__ update_ptr, WideFactors factors) {
+  WideSinglePanelRows<true, false, true, GroupRows, BlockRows, false>(streams, a, update_ptr, nullptr, factors);
 }
 
 // Design D1: a (x) writes row-major FP32 directly, b (shortcut) writes raw BF16 panel via GroupRows LDS tile.
@@ -590,6 +635,42 @@ inline hipError_t ApplyWideSinglePanel(hipStream_t stream, int rows, uint16_t* s
     detail::WideSinglePanelKernel<Bf16Write, false, Prepare, GroupRows, BlockRows>
         <<<rows / GroupRows, dim3(256, BlockRows), 0, stream>>>(streams, a, update_ptr, nullptr, factors);
   }
+  return hipGetLastError();
+}
+
+// The prepared panel of ApplyWideSinglePanel for a pass that keeps its update back: it does not write the streams.
+// Give {update, factors} to ApplyWideTwoUpdates, or to ApplyHeld before any other pass that reads the streams.
+inline hipError_t ApplyWideHoldPanel(hipStream_t stream, int rows, uint16_t* streams, WideRead a,
+                                     const uint16_t* update, WideFactors factors) {
+  if (rows <= 0 || rows % 128 != 0 || !streams || !a.output || !a.norm || !update) return hipErrorInvalidValue;
+  detail::WideHoldPanelKernel<2, 2><<<rows / 2, dim3(256, 2), 0, stream>>>(streams, a, update, factors);
+  return hipGetLastError();
+}
+
+// ApplyWideBf16<true> after a held update.
+inline hipError_t ApplyWideTwoUpdates(hipStream_t stream, int rows, uint16_t* streams, WideRead a, WideRead b,
+                                      const uint16_t* update, const uint16_t* extra, WideFactors factors,
+                                      HeldUpdate held) {
+  if (rows <= 0 || rows % 128 != 0 || !streams || !a.output || !a.norm || (b.output && !b.norm) || !update ||
+      !held.update)
+    return hipErrorInvalidValue;
+  const auto launch = [&]<bool Two, bool Extra>() {
+    detail::WideBf16Kernel<Two, Extra, true, 2, HeldUpdate><<<rows / 2, dim3(256, 2), 0, stream>>>(
+        streams, a, b, update, extra, factors, held);
+  };
+  if (b.output) {
+    if (extra) launch.template operator()<true, true>();
+    else launch.template operator()<true, false>();
+  } else {
+    if (extra) launch.template operator()<false, true>();
+    else launch.template operator()<false, false>();
+  }
+  return hipGetLastError();
+}
+
+inline hipError_t ApplyHeld(hipStream_t stream, int rows, uint16_t* streams, HeldUpdate held) {
+  if (rows <= 0 || !streams || !held.update) return hipErrorInvalidValue;
+  detail::WriteHeldKernel<<<rows, 256, 0, stream>>>(streams, held);
   return hipGetLastError();
 }
 

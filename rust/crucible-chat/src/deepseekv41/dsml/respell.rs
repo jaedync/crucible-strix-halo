@@ -1,6 +1,6 @@
 //! DSML tags with small faults: single quotes, no quotes around true or false, and white space in a tag.
-//! respell gives a block in the template's form, with the places of its control tokens, to the parser in dsml.rs.
-use super::{
+//! respell gives a block in the template's form, with the places of its control tokens, to the parser in block.rs.
+use super::markup::{
     mark_at, skip_spaces, spaced_word, Markers, Probe, Span, BLOCK_NAMES, MARK, MARK_CLOSE, MAX_ATTR_NAME_CHARS,
 };
 use crate::pystr;

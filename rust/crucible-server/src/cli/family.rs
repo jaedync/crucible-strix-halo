@@ -53,6 +53,69 @@ pub enum VisionTemplate {
     Hy4,
 }
 
+/// Sizing model (config type and byte formulas) that prices the UMA layout of a model family.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UmaSizing {
+    /// QSA slots and pages with two fixed geometries ([`FamilyId::is_qwen4`] selects one).
+    Qsa,
+    /// QSA slots and pages with the geometry of a Qwen4 dense config. The KV cache is always FP16.
+    DenseQsa,
+    DeepseekV41,
+    Glm,
+    Inkling,
+    MuseGlimmer,
+}
+
+/// Per-family facts that `uma_fit` needs to measure, recommend and check a layout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UmaPolicy {
+    pub sizing: UmaSizing,
+    /// Auto-fit recommends streams and context. False for a fixed single-slot contract.
+    pub recommends_layout: bool,
+    /// The shared startup check prices the final layout. False when the family checks it elsewhere.
+    pub checks_startup_layout: bool,
+    /// `--kv-min-segments` changes the size of the paged pool.
+    pub has_kv_segment_floor: bool,
+    /// Hidden size of the EXL3 lm_head screen, or `None` without a QSA head screen.
+    pub qsa_head_screen_hidden: Option<u64>,
+    /// Indexer dimension of a QSA page when no checkpoint config gives it.
+    pub qsa_indexer_dim: u64,
+}
+
+/// Which position limit bounds `max_tokens: all`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PositionLimit {
+    /// The slot context itself.
+    Context,
+    /// The 1M position limit of the checkpoint.
+    MaxPositions,
+    /// The trained positions before YaRN.
+    RopeNative,
+}
+
+/// Per-family facts that `service` needs to plan a request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RequestPolicy {
+    /// Tool-call grammar of the family, or `None` for the shared form.
+    pub call_form: Option<&'static str>,
+    pub position_limit: PositionLimit,
+    /// `--rope-reserve` applies to the request.
+    pub uses_rope_reserve: bool,
+    /// The model can open a think block at each effort, also with thinking off.
+    pub always_thinks: bool,
+    /// A reply too short for a forced close gets its think end in the prompt.
+    pub closes_short_replies_in_prompt: bool,
+}
+
+impl RequestPolicy {
+    /// The policy of the family whose [`FamilyCapabilities::plugin_name`] the tokenizer flags. Both Qwen4 families
+    /// have the flag `qwen4` and one policy. A tokenizer without a flag gets the policy of [`FamilyId::Unknown`].
+    pub fn from_tokenizer_flag(flag: impl Fn(&str) -> bool) -> Self {
+        let flagged = FAMILY_CAPABILITIES.iter().find(|cap| flag(cap.plugin_name));
+        flagged.map_or(FamilyId::Unknown, |cap| cap.id).request_policy()
+    }
+}
+
 /// Verified per-family startup, memory, cache, and CLI capability metadata.
 #[derive(Clone, Copy, Debug)]
 pub struct FamilyCapabilities {
@@ -64,6 +127,8 @@ pub struct FamilyCapabilities {
     pub default_model_name: Option<&'static str>,
     pub catalog_alias: Option<&'static str>,
     pub kv_pool: KvPoolKind,
+    /// True when the family allocates and uses a host conversation / prefix cache.
+    pub supports_conversation_cache: bool,
     pub has_cache_at_zero: bool,
     pub host_reserve_without_cache: bool,
     /// True when the family's C++ serve backend accepts `--admission-reserve-mib` on its CLI.
@@ -92,6 +157,8 @@ pub struct FamilyCapabilities {
     pub default_mtp_window: i64,
     pub default_thinking: bool,
     pub default_extend_tool_tails: bool,
+    pub accepts_tiktoken_vocab: bool,
+    pub accepts_compat_tokenizer_json: bool,
     pub default_lookup: i64,
     pub default_spec: i64,
     pub max_spec: i64,
@@ -112,6 +179,7 @@ pub const FAMILY_CAPABILITIES: [FamilyCapabilities; 10] = [
         default_model_name: Some("nemochonk-nano-95b-a7b-preview"),
         catalog_alias: Some("nemochonk"),
         kv_pool: KvPoolKind::AlwaysPaged,
+        supports_conversation_cache: true,
         // nemochonk_serve.cc:122 requires cache_mib > 0 for session replay.
         has_cache_at_zero: false,
         host_reserve_without_cache: true,
@@ -136,7 +204,9 @@ pub const FAMILY_CAPABILITIES: [FamilyCapabilities; 10] = [
         inject_mtp_window: false,
         default_mtp_window: 4096,
         default_thinking: true,
-        default_extend_tool_tails: true,
+        default_extend_tool_tails: false,
+        accepts_tiktoken_vocab: false,
+        accepts_compat_tokenizer_json: false,
         default_lookup: 0,
         default_spec: 3,
         max_spec: 5,
@@ -154,6 +224,7 @@ pub const FAMILY_CAPABILITIES: [FamilyCapabilities; 10] = [
         default_model_name: Some(formats::DEEPSEEKV41_MODEL_NAME),
         catalog_alias: Some("deepseek"),
         kv_pool: KvPoolKind::AlwaysPaged,
+        supports_conversation_cache: true,
         has_cache_at_zero: true,
         host_reserve_without_cache: true,
         accepts_admission_reserve_mib: false,
@@ -177,7 +248,9 @@ pub const FAMILY_CAPABILITIES: [FamilyCapabilities; 10] = [
         inject_mtp_window: true,
         default_mtp_window: 4096,
         default_thinking: true,
-        default_extend_tool_tails: true,
+        default_extend_tool_tails: false,
+        accepts_tiktoken_vocab: false,
+        accepts_compat_tokenizer_json: true,
         default_lookup: 7,
         default_spec: 7,
         max_spec: 7,
@@ -195,6 +268,7 @@ pub const FAMILY_CAPABILITIES: [FamilyCapabilities; 10] = [
         default_model_name: Some(formats::GLM5NEXT_MODEL_NAME),
         catalog_alias: Some("glm5"),
         kv_pool: KvPoolKind::AlwaysPaged,
+        supports_conversation_cache: true,
         has_cache_at_zero: true,
         host_reserve_without_cache: true,
         accepts_admission_reserve_mib: false,
@@ -219,6 +293,8 @@ pub const FAMILY_CAPABILITIES: [FamilyCapabilities; 10] = [
         default_mtp_window: 4096,
         default_thinking: true,
         default_extend_tool_tails: false,
+        accepts_tiktoken_vocab: false,
+        accepts_compat_tokenizer_json: false,
         default_lookup: 7,
         default_spec: 7,
         max_spec: 7,
@@ -236,6 +312,8 @@ pub const FAMILY_CAPABILITIES: [FamilyCapabilities; 10] = [
         default_model_name: Some(formats::INKLING2_MODEL_NAME),
         catalog_alias: Some("inkling2"),
         kv_pool: KvPoolKind::None,
+        // inkling2_ffi.hip always returns cached_tokens = 0 and inkling2_backend.h ignores cache/replay flags.
+        supports_conversation_cache: false,
         has_cache_at_zero: false,
         host_reserve_without_cache: false,
         accepts_admission_reserve_mib: false,
@@ -259,7 +337,9 @@ pub const FAMILY_CAPABILITIES: [FamilyCapabilities; 10] = [
         inject_mtp_window: false,
         default_mtp_window: 4096,
         default_thinking: true,
-        default_extend_tool_tails: true,
+        default_extend_tool_tails: false,
+        accepts_tiktoken_vocab: false,
+        accepts_compat_tokenizer_json: false,
         default_lookup: 7,
         default_spec: 7,
         max_spec: 7,
@@ -277,6 +357,7 @@ pub const FAMILY_CAPABILITIES: [FamilyCapabilities; 10] = [
         default_model_name: Some(formats::MUSE_GLIMMER_MODEL_NAME),
         catalog_alias: Some("muse-glimmer"),
         kv_pool: KvPoolKind::None,
+        supports_conversation_cache: true,
         has_cache_at_zero: false,
         host_reserve_without_cache: false,
         accepts_admission_reserve_mib: true,
@@ -300,7 +381,9 @@ pub const FAMILY_CAPABILITIES: [FamilyCapabilities; 10] = [
         inject_mtp_window: false,
         default_mtp_window: 4096,
         default_thinking: true,
-        default_extend_tool_tails: true,
+        default_extend_tool_tails: false,
+        accepts_tiktoken_vocab: false,
+        accepts_compat_tokenizer_json: false,
         default_lookup: 7,
         default_spec: 0,
         max_spec: 0,
@@ -318,6 +401,7 @@ pub const FAMILY_CAPABILITIES: [FamilyCapabilities; 10] = [
         default_model_name: Some(formats::HY4_MODEL_NAME),
         catalog_alias: None,
         kv_pool: KvPoolKind::None,
+        supports_conversation_cache: false,
         has_cache_at_zero: false,
         host_reserve_without_cache: false,
         accepts_admission_reserve_mib: false,
@@ -342,6 +426,8 @@ pub const FAMILY_CAPABILITIES: [FamilyCapabilities; 10] = [
         default_mtp_window: 0,
         default_thinking: false,
         default_extend_tool_tails: true,
+        accepts_tiktoken_vocab: false,
+        accepts_compat_tokenizer_json: false,
         default_lookup: 7,
         default_spec: 0,
         max_spec: 0,
@@ -359,6 +445,7 @@ pub const FAMILY_CAPABILITIES: [FamilyCapabilities; 10] = [
         default_model_name: Some(formats::QWEN4_DENSE_MODEL_NAME),
         catalog_alias: None,
         kv_pool: KvPoolKind::QsaPaged,
+        supports_conversation_cache: true,
         has_cache_at_zero: true,
         host_reserve_without_cache: true,
         accepts_admission_reserve_mib: true,
@@ -383,6 +470,8 @@ pub const FAMILY_CAPABILITIES: [FamilyCapabilities; 10] = [
         default_mtp_window: 0,
         default_thinking: true,
         default_extend_tool_tails: true,
+        accepts_tiktoken_vocab: true,
+        accepts_compat_tokenizer_json: true,
         default_lookup: 7,
         default_spec: 7,
         max_spec: 7,
@@ -400,6 +489,7 @@ pub const FAMILY_CAPABILITIES: [FamilyCapabilities; 10] = [
         default_model_name: Some(formats::QWEN4_MODEL_NAME),
         catalog_alias: Some("qwen4"),
         kv_pool: KvPoolKind::QsaPaged,
+        supports_conversation_cache: true,
         has_cache_at_zero: true,
         host_reserve_without_cache: true,
         accepts_admission_reserve_mib: true,
@@ -424,6 +514,8 @@ pub const FAMILY_CAPABILITIES: [FamilyCapabilities; 10] = [
         default_mtp_window: 0,
         default_thinking: true,
         default_extend_tool_tails: true,
+        accepts_tiktoken_vocab: true,
+        accepts_compat_tokenizer_json: true,
         default_lookup: 7,
         default_spec: 7,
         max_spec: 7,
@@ -441,6 +533,7 @@ pub const FAMILY_CAPABILITIES: [FamilyCapabilities; 10] = [
         default_model_name: Some(formats::FLASHNEXT_MODEL_NAME),
         catalog_alias: Some("flash-next"),
         kv_pool: KvPoolKind::QsaPaged,
+        supports_conversation_cache: true,
         has_cache_at_zero: true,
         host_reserve_without_cache: true,
         accepts_admission_reserve_mib: true,
@@ -465,6 +558,8 @@ pub const FAMILY_CAPABILITIES: [FamilyCapabilities; 10] = [
         default_mtp_window: 4096,
         default_thinking: false,
         default_extend_tool_tails: true,
+        accepts_tiktoken_vocab: false,
+        accepts_compat_tokenizer_json: false,
         default_lookup: 7,
         default_spec: 7,
         max_spec: 7,
@@ -487,6 +582,7 @@ pub const FAMILY_CAPABILITIES: [FamilyCapabilities; 10] = [
         default_model_name: None,
         catalog_alias: None,
         kv_pool: KvPoolKind::None,
+        supports_conversation_cache: true,
         has_cache_at_zero: false,
         host_reserve_without_cache: false,
         accepts_admission_reserve_mib: true,
@@ -511,6 +607,8 @@ pub const FAMILY_CAPABILITIES: [FamilyCapabilities; 10] = [
         default_mtp_window: 4096,
         default_thinking: false,
         default_extend_tool_tails: true,
+        accepts_tiktoken_vocab: false,
+        accepts_compat_tokenizer_json: false,
         default_lookup: 7,
         default_spec: 7,
         max_spec: 7,
@@ -564,6 +662,74 @@ impl FamilyId {
         Self::Unknown
     }
 
+    /// Return the UMA sizing facts of this family.
+    pub const fn uma_policy(self) -> UmaPolicy {
+        let base = UmaPolicy {
+            sizing: UmaSizing::Qsa,
+            recommends_layout: true,
+            checks_startup_layout: true,
+            has_kv_segment_floor: true,
+            qsa_head_screen_hidden: None,
+            qsa_indexer_dim: 128,
+        };
+        match self {
+            // cli/nemochonk.rs checks the final layout.
+            Self::NemoChonk => UmaPolicy { checks_startup_layout: false, ..base },
+            Self::DeepseekV41 => UmaPolicy { sizing: UmaSizing::DeepseekV41, ..base },
+            Self::Glm => UmaPolicy { sizing: UmaSizing::Glm, ..base },
+            Self::Inkling => UmaPolicy { sizing: UmaSizing::Inkling, has_kv_segment_floor: false, ..base },
+            Self::MuseGlimmer => UmaPolicy { sizing: UmaSizing::MuseGlimmer, has_kv_segment_floor: false, ..base },
+            Self::Hy4 => UmaPolicy {
+                recommends_layout: false,
+                checks_startup_layout: false,
+                has_kv_segment_floor: false,
+                ..base
+            },
+            Self::Qwen4Dense => UmaPolicy { sizing: UmaSizing::DenseQsa, qsa_indexer_dim: 256, ..base },
+            Self::Qwen4Moe => UmaPolicy { qsa_head_screen_hidden: Some(2048), ..base },
+            Self::FlashNext => UmaPolicy { qsa_head_screen_hidden: Some(2560), ..base },
+            Self::Unknown => base,
+        }
+    }
+
+    /// Return the request planning facts of this family.
+    pub const fn request_policy(self) -> RequestPolicy {
+        let base = RequestPolicy {
+            call_form: None,
+            position_limit: PositionLimit::RopeNative,
+            uses_rope_reserve: true,
+            always_thinks: false,
+            closes_short_replies_in_prompt: false,
+        };
+        match self {
+            Self::NemoChonk => RequestPolicy {
+                call_form: Some("nemochonk"),
+                position_limit: PositionLimit::Context,
+                uses_rope_reserve: false,
+                always_thinks: true,
+                ..base
+            },
+            Self::DeepseekV41 => RequestPolicy {
+                call_form: Some("deepseekv41"),
+                position_limit: PositionLimit::MaxPositions,
+                uses_rope_reserve: false,
+                ..base
+            },
+            Self::Glm => RequestPolicy {
+                position_limit: PositionLimit::Context,
+                uses_rope_reserve: false,
+                always_thinks: true,
+                closes_short_replies_in_prompt: true,
+                ..base
+            },
+            Self::Hy4 => RequestPolicy { call_form: Some("hy4"), ..base },
+            Self::Qwen4Dense | Self::Qwen4Moe => {
+                RequestPolicy { position_limit: PositionLimit::MaxPositions, ..base }
+            }
+            Self::Inkling | Self::MuseGlimmer | Self::FlashNext | Self::Unknown => base,
+        }
+    }
+
     /// True for Qwen4 MoE and Qwen4 dense checkpoints.
     pub const fn is_qwen4(self) -> bool {
         matches!(self, Self::Qwen4Moe | Self::Qwen4Dense)
@@ -606,6 +772,11 @@ impl FamilyId {
         }
     }
 }
+
+/// Host cache allowance that QSA planning, the PLE margin and final admission share.
+pub const SHARED_BUDGET_RECLAIM_GIB: u64 = FamilyId::Qwen4Moe.caps().budget_reclaim_gib;
+/// Host cache allowance of the GLM budget.
+pub const GLM_BUDGET_RECLAIM_GIB: u64 = FamilyId::Glm.caps().budget_reclaim_gib;
 
 /// Detect the model family of `checkpoint` by parsing `config.json` (or K4-MC `config.k8.json`) once.
 ///
@@ -737,6 +908,57 @@ mod tests {
         }
     }
 
+    /// Each policy field against the family checks that uma_fit.rs had before the policy table.
+    #[test]
+    fn uma_policy_matches_the_former_family_checks() {
+        use FamilyId::*;
+        for id in FamilyId::ALL {
+            let policy = id.uma_policy();
+            let own_sizing = matches!(id, DeepseekV41 | Glm | Inkling | MuseGlimmer);
+            assert_eq!(matches!(policy.sizing, UmaSizing::Qsa | UmaSizing::DenseQsa), !own_sizing, "{id:?}");
+            assert_eq!(policy.sizing == UmaSizing::DenseQsa, id == Qwen4Dense, "{id:?}");
+            assert_eq!(policy.sizing == UmaSizing::DeepseekV41, id == DeepseekV41, "{id:?}");
+            assert_eq!(policy.sizing == UmaSizing::Glm, id == Glm, "{id:?}");
+            assert_eq!(policy.sizing == UmaSizing::Inkling, id == Inkling, "{id:?}");
+            assert_eq!(policy.sizing == UmaSizing::MuseGlimmer, id == MuseGlimmer, "{id:?}");
+            assert_eq!(policy.recommends_layout, id != Hy4, "{id:?}");
+            assert_eq!(policy.checks_startup_layout, !matches!(id, Hy4 | NemoChonk), "{id:?}");
+            assert_eq!(policy.has_kv_segment_floor, !matches!(id, Inkling | MuseGlimmer | Hy4), "{id:?}");
+            let screened = id.caps().kv_pool == KvPoolKind::QsaPaged && id != Qwen4Dense;
+            let hidden = screened.then_some(if id.is_qwen4() { 2048 } else { 2560 });
+            assert_eq!(policy.qsa_head_screen_hidden, hidden, "{id:?}");
+            assert_eq!(policy.qsa_indexer_dim, if id == Qwen4Dense { 256 } else { 128 }, "{id:?}");
+        }
+        assert_eq!((SHARED_BUDGET_RECLAIM_GIB, GLM_BUDGET_RECLAIM_GIB), (4, 0));
+    }
+
+    /// Each policy field against the tokenizer flag checks that service.rs had before the policy table.
+    #[test]
+    fn request_policy_matches_the_former_tokenizer_flags() {
+        use FamilyId::Unknown;
+        for id in FamilyId::ALL {
+            let name = id.caps().plugin_name;
+            let flag = |wanted: &str| wanted == name;
+            let policy = RequestPolicy::from_tokenizer_flag(flag);
+            assert_eq!(policy, id.request_policy(), "{id:?}");
+            let call_form = ["hy4", "nemochonk", "deepseekv41"].into_iter().find(|form| flag(form));
+            assert_eq!(policy.call_form, call_form, "{id:?}");
+            let native_slot = flag("glm5next") || flag("nemochonk");
+            let limit = if native_slot {
+                PositionLimit::Context
+            } else if flag("qwen4") || flag("deepseekv41") {
+                PositionLimit::MaxPositions
+            } else {
+                PositionLimit::RopeNative
+            };
+            assert_eq!(policy.position_limit, limit, "{id:?}");
+            assert_eq!(policy.uses_rope_reserve, !native_slot && !flag("deepseekv41"), "{id:?}");
+            assert_eq!(policy.always_thinks, native_slot, "{id:?}");
+            assert_eq!(policy.closes_short_replies_in_prompt, flag("glm5next"), "{id:?}");
+        }
+        assert_eq!(RequestPolicy::from_tokenizer_flag(|_| false), Unknown.request_policy());
+    }
+
     #[test]
     fn detect_family_matches_plugin_link_and_catalog_for_all_families() {
         let root = std::env::temp_dir().join(format!("crucible-family-detect-{}", std::process::id()));
@@ -822,5 +1044,27 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn plugin_families_without_cache_tail_disable_extend_tool_tails_by_default() {
+        for id in [
+            FamilyId::NemoChonk,
+            FamilyId::DeepseekV41,
+            FamilyId::Glm,
+            FamilyId::Inkling,
+            FamilyId::MuseGlimmer,
+        ] {
+            assert!(
+                !id.caps().default_extend_tool_tails,
+                "{id:?} emits cache_tail=false and must disable default_extend_tool_tails"
+            );
+        }
+        for id in [FamilyId::Qwen4Dense, FamilyId::Qwen4Moe, FamilyId::FlashNext] {
+            assert!(
+                id.caps().default_extend_tool_tails,
+                "{id:?} supports cache_tail=true and must keep default_extend_tool_tails enabled"
+            );
+        }
     }
 }

@@ -648,22 +648,32 @@ pub fn check_snapshot(dir: &Path) -> Result<(), String> {
     if let Err(problem) = check_weights(dir) {
         problems.push(problem);
     }
-    let qwen4 = crucible_chat::template::model_family(dir) == "qwen4";
-    let tokenizer = if qwen4 {
-        use crucible_chat::tokenizer::{find_tiktoken_vocab, find_tokenizer_json};
-        find_tiktoken_vocab(dir).or_else(|| find_tokenizer_json(dir)).is_some_and(|path| {
-            path.strip_prefix(dir).is_ok_and(|p| p.components().all(|c| matches!(c, std::path::Component::Normal(_))))
-                && nonempty(&path)
-        })
-    } else {
-        nonempty(&dir.join("tokenizer.json"))
+    let caps = super::family::detect_family(dir).caps();
+    let valid_rel_nonempty = |path: PathBuf| {
+        path.strip_prefix(dir).is_ok_and(|p| p.components().all(|c| matches!(c, std::path::Component::Normal(_))))
+            && nonempty(&path)
     };
+    let tiktoken = caps
+        .accepts_tiktoken_vocab
+        .then(|| crucible_chat::tokenizer::find_tiktoken_vocab(dir))
+        .flatten();
+    let tokenizer_path = tiktoken.or_else(|| {
+        if caps.accepts_compat_tokenizer_json {
+            crucible_chat::tokenizer::find_tokenizer_json(dir)
+        } else {
+            Some(dir.join("tokenizer.json"))
+        }
+    });
+    let tokenizer = tokenizer_path.is_some_and(valid_rel_nonempty);
     if !tokenizer {
         problems.push(
-            if qwen4 {
-                "missing tokenizer.json, tokenizer-compat/tokenizer.json or a .tiktoken vocabulary"
-            } else {
-                "missing tokenizer.json"
+            match (caps.accepts_compat_tokenizer_json, caps.accepts_tiktoken_vocab) {
+                (true, true) => {
+                    "missing tokenizer.json, tokenizer-compat/tokenizer.json, tiktoken.model or a .tiktoken vocabulary"
+                }
+                (true, false) => "missing tokenizer.json or tokenizer-compat/tokenizer.json",
+                (false, true) => "missing tokenizer.json, tiktoken.model or a .tiktoken vocabulary",
+                (false, false) => "missing tokenizer.json",
             }
             .into(),
         );
@@ -1320,7 +1330,19 @@ mod tests {
         let cfg = r#"{"model_type":"qwen4_moe","hidden_size":2048}"#;
         fs::write(snap.join("config.json"), format!("{cfg:3831}")).unwrap();
         let err = offline().unwrap_err();
-        assert!(err.contains("weight") && err.contains("tokenizer") && err.contains("--offline"), "{err}");
+        assert!(
+            err.contains("weight") && err.contains("tokenizer") && err.contains("tiktoken.model") && err.contains("--offline"),
+            "{err}"
+        );
+        // tiktoken.model alone satisfies Qwen4 tokenizer inventory, but not non-Qwen4 families.
+        fs::write(snap.join("pack.safetensors"), b"weights").unwrap();
+        fs::write(snap.join("tiktoken.model"), b"vocab").unwrap();
+        assert_eq!(offline().unwrap(), snap);
+        fs::write(snap.join("config.json"), br#"{"model_type":"glm5_next"}"#).unwrap();
+        assert!(offline().is_err());
+        fs::remove_file(snap.join("tiktoken.model")).unwrap();
+        fs::remove_file(snap.join("pack.safetensors")).unwrap();
+        fs::write(snap.join("config.json"), format!("{cfg:3831}")).unwrap();
         fs::write(snap.join("vocab.tiktoken"), b"vocab").unwrap();
         fs::write(snap.join("ngram_embedding.safetensors"), b"sidecar").unwrap();
         fs::write(snap.join("ngram_embedding-00001-of-00002.safetensors"), b"sidecar1").unwrap();
@@ -1814,5 +1836,33 @@ mod tests {
         let err_slash = available_disk_bytes(&slash_link).unwrap_err();
         assert!(err_slash.contains("broken symlink"), "err_slash={err_slash}");
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn deepseek_v41_check_snapshot_accepts_tokenizer_compat_json() {
+        let dir = std::env::temp_dir().join(format!("crucible-hf-dsv41-compat-tok-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("tokenizer-compat")).unwrap();
+        fs::write(dir.join("config.json"), r#"{"model_type":"deepseek_v41","engram_layer_ids":[]}"#).unwrap();
+        fs::write(dir.join("model.safetensors"), b"weights").unwrap();
+
+        // Missing both tokenizer.json and tokenizer-compat/tokenizer.json fails with actionable message.
+        let err = check_snapshot(&dir).unwrap_err();
+        assert!(err.contains("tokenizer-compat/tokenizer.json"), "unexpected err={err}");
+
+        // Empty tokenizer-compat/tokenizer.json still fails closed.
+        fs::write(dir.join("tokenizer-compat/tokenizer.json"), b"").unwrap();
+        assert!(!snapshot_complete(&dir));
+
+        // Non-empty tokenizer-compat/tokenizer.json passes check_snapshot for deepseek_v41.
+        fs::write(dir.join("tokenizer-compat/tokenizer.json"), b"{}").unwrap();
+        assert_eq!(check_snapshot(&dir), Ok(()));
+        assert!(snapshot_complete(&dir));
+
+        // Families without compat tokenizer support (e.g. glm5_next) still require root tokenizer.json.
+        fs::write(dir.join("config.json"), r#"{"model_type":"glm5_next"}"#).unwrap();
+        assert!(check_snapshot(&dir).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -676,7 +676,7 @@
   default: None, default_is_str: false
   metavar: Some("10..600"), choices: None
   convert: ["7" => Int(7), "-7" => Int(-7), "-0" => Int(0), "1_000" => Int(1000), "65537" => Int(65537), "1.5" => invalid int, "nan" => invalid int, "unlimited" => invalid int, "a//b/./" => invalid int, "::1" => invalid int, "fe80::1%lo" => invalid int, "" => invalid int]
-  help: Some("With --systemd: stop feeding the systemd watchdog when the engine sent no line for this long (default 50). A hung engine is found within this time plus WatchdogSec.")
+  help: Some("With --systemd: stop feeding the systemd watchdog when the engine sent no line and made no disk progress for this long (default 50). A hung engine is found within this time plus WatchdogSec.")
 [97] pd_config
   options: ["--pd-config"]
   kind: Store, required: false

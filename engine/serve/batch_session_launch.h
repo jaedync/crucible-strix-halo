@@ -24,12 +24,14 @@ typename BatchSession<E>::LaunchPlan BatchSession<E>::PlanLaunch(const Request& 
   LimitPhaseRows(state, launch);
   // Unified paged KV pool: cut on a 64-token page boundary for a shared prefix or a non-page-aligned
   // prompt tail so SaveRecurrentCheckpointAt persists a reusable GDN checkpoint before the final tail.
+  // Single-stream prefill allows tail_cut down to kKvPageTokens (64) new tokens; multi-request
+  // PrefillBatch keeps kPagedPreTailMinTokens (1024) in PlanPrefillBatchSpan.
   // Skip under CRUCIBLE_EXACT=1 so GDN materialization stays strictly on the cold anchor grid.
   if (kv_pool_ && launch.bulk && state.options.cache_control == "auto" && !NumericsExact())
     launch.Limit(PagedPrefillCut(state.cursor, launch.rows, state.options.ids.size(),
                                  state.options.shared_prefix_tokens, state.options.images,
                                  state.options.cache_breakpoints, prefill_checkpoint_interval_,
-                                 state.options.cache_control, NumericsExact()));
+                                 state.options.cache_control, NumericsExact(), kKvPageTokens));
   return launch;
 }
 

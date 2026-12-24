@@ -50,6 +50,8 @@ CRUCIBLE_PLE_HOST=1 CRUCIBLE_PLE_BF16=/path/to/ngram16/ngram_embedding_bf16.safe
 ```
 
 Use the path that the command prints for your model. The engine reads rows from the SSD during decode.
+An SSD can be slow for minutes after large writes, and one prefill chunk then takes minutes. While the engine reads 256 KiB/s or more,
+the server waits up to 1800 seconds for its next event. The server ends an engine that is silent and reads less for 300 seconds.
 Do not change or move the file while the engine runs.
 
 The Flash-Next build took 26 minutes on the test system (66 MB/s with a 100 MB/s limit).

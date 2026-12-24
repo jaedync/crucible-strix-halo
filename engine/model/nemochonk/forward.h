@@ -154,7 +154,9 @@ static_assert(kernels::g64::PanelRows(kChunk)==kChunk);
 static_assert(sizeof(gpu::Scratch::prepared)>=size_t(kChunk)*kDenseWidth*sizeof(uint16_t));
 static_assert(sizeof(gpu::Scratch::prepared)>=4*size_t(kChunk)*kWidth*sizeof(uint16_t));
 static_assert(sizeof(Workspace::mid)>=size_t(kChunk)*kDenseWidth*sizeof(uint16_t));
-static_assert(size_t(4096)*(kWidth+kChunk)<=size_t(kernels::kGdpInput)*kWidth);
+// The stock Q and O projections put their packed input behind the expanded matrix.
+inline constexpr size_t kTileWords = std::max(size_t(kernels::kGdpInput)*kWidth,size_t(4096)*(kWidth+kChunk));
+static_assert(size_t(4608+kChunk)*kWidth<=kTileWords);
 static_assert(offsetof(Workspace,mid)%16==0 && offsetof(Workspace,x)%16==0 &&
               offsetof(Workspace,shortcut)%16==0 && offsetof(Workspace,gpu)%16==0);
 static_assert(kBank + gpu::kSnapshots + sizeof(Workspace) < kWorkspaceBudget+(256ULL<<20));
@@ -364,7 +366,7 @@ class Network final : public Model {
                         kernels::dsa_detail::kStreamMaxQueries, kernels::kDsaTopK,
                         kernels::dsa_detail::kStreamWindowF16) <=
                     size_t(kernels::kGdpInput)*kWidth*sizeof(uint16_t));
-      tiles_.Allocate(size_t(kernels::kGdpInput)*kWidth*sizeof(uint16_t));
+      tiles_.Allocate(kTileWords*sizeof(uint16_t));
       Buffer prepared(sizeof(wide_));
       auto* factors=reinterpret_cast<kernels::WideFactors*>(prepared.Data());
       for (size_t i=0;i<kPattern.size();++i) {
@@ -932,6 +934,7 @@ class Network final : public Model {
     auto update_fmt=kernels::native_wide::BufFormat::kFp32;
     static_assert(kPattern.ends_with("M-"));
     const int skipped=UnreadFinalRows(m);
+    kernels::native_wide::HeldUpdate held{};  // Local: a layer pause can run another pass.
 #endif
     for (size_t i=0;i<kPattern.size();++i) {
 #ifdef NEMOCHONK_TRUNK_CAPTURE
@@ -950,7 +953,7 @@ class Network final : public Model {
       // Read the shortcut before this mixer changes the streams.
       kernels::native_wide::WideOutLayout wr{};
       if (!FuseDecode(m) || (i && kPattern[i-1]!='E' && kPattern[i-1]!='-'))
-        wr=Wide(a_->x,l.first,l.shortcut,m,i,tap_slot<0,update_fmt,pos);
+        wr=Wide(a_->x,l.first,l.shortcut,m,i,tap_slot<0,update_fmt,pos,&held);
       input_panel = (wr.x == kernels::native_wide::BufFormat::kPanelRaw);
       const bool prep_panel = (wr.x == kernels::native_wide::BufFormat::kPanelPrepared);
       if (tap_slot >= 0) dflash_gpu_->CaptureTap(a_->x, m, tap_slot, dflash_tap_row_offset_);
@@ -1009,7 +1012,7 @@ class Network final : public Model {
 #endif
     }
 #ifdef __HIPCC__
-    if (!FuseDecode(m)) (void)Wide(a_->hidden,plan_.readout,{},m,kPattern.size(),false,update_fmt,pos);
+    if (!FuseDecode(m)) (void)Wide(a_->hidden,plan_.readout,{},m,kPattern.size(),false,update_fmt,pos,&held);
     if (skipped) {
       Buffer::Copy(a_->hidden+size_t(skipped)*kWidth,a_->hidden,size_t(m)*kWidth*sizeof(float));
       m += skipped;
@@ -1278,7 +1281,7 @@ class Network final : public Model {
   bool UseNativeMx8(int m) const noexcept;
   bool UseNativeBf16(int m) const noexcept;
   void RunNativeGdpScan(const RecurrentWeights&, kernels::GdpRows, int, int, bool);
-  kernels::native_wide::WideOutLayout NativeWide(float*, WideWeights, WideWeights, int, size_t, bool, kernels::native_wide::BufFormat, int);
+  kernels::native_wide::WideOutLayout NativeWide(float*, WideWeights, WideWeights, int, size_t, bool, kernels::native_wide::BufFormat, int, kernels::native_wide::HeldUpdate*);
   void NativeRecurrent(const RecurrentWeights&, int, int, bool, kernels::native_wide::BufFormat* = nullptr, int = 0);
   void NativeAttention(const AttentionWeights&, int, int, int, kernels::native_wide::WideOutLayout = {}, kernels::native_wide::BufFormat* = nullptr);
   void NativeDense(const DenseWeights&, int, bool = false, uint16_t* = nullptr, bool = false, uint16_t* = nullptr, bool = false, kernels::native_wide::BufFormat* = nullptr);
@@ -1647,8 +1650,8 @@ class Network final : public Model {
 #ifdef __HIPCC__
   // Return output buffer formats explicitly so each consumer reads the exact layout produced.
   kernels::native_wide::WideOutLayout Wide(float* y, WideWeights r, WideWeights shortcut, int m, size_t i,
-      bool allow_panel = true, kernels::native_wide::BufFormat update_fmt = kernels::native_wide::BufFormat::kFp32, int pos = 0) {
-    return NativeWide(y, r, shortcut, m, i, allow_panel, update_fmt, pos);
+      bool allow_panel, kernels::native_wide::BufFormat update_fmt, int pos, kernels::native_wide::HeldUpdate* held) {
+    return NativeWide(y, r, shortcut, m, i, allow_panel, update_fmt, pos, held);
   }
 #else
   void Wide(float* y, WideWeights r, int m) {

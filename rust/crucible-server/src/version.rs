@@ -104,9 +104,22 @@ pub fn server_version() -> String {
     V.get_or_init(binary_version).clone()
 }
 
+/// Prefer compile-time embedded `CRUCIBLE_GIT_SHA` over a local `.git` lookup so a release binary
+/// is never shadowed by a local checkout.
+pub fn resolve_commit(embedded: Option<String>, git: Option<String>) -> Option<String> {
+    embedded.or(git)
+}
+
 pub fn server_commit() -> Value {
     static C: OnceLock<Option<String>> = OnceLock::new();
-    C.get_or_init(|| git_commit(&root()).or_else(embedded_commit)).clone().map(Value::Str).unwrap_or(Value::Null)
+    C.get_or_init(|| {
+        let embedded = embedded_commit();
+        let git = if embedded.is_none() { git_commit(&root()) } else { None };
+        resolve_commit(embedded, git)
+    })
+    .clone()
+    .map(Value::Str)
+    .unwrap_or(Value::Null)
 }
 
 #[cfg(test)]
@@ -123,5 +136,15 @@ mod tests {
         assert_eq!(valid_commit("5F1909B"), None);
         assert_eq!(valid_commit("5f1909g"), None);
         assert_eq!(valid_commit(""), None);
+    }
+
+    #[test]
+    fn resolve_commit_prefers_embedded_over_git_and_falls_back_to_git() {
+        let embedded = Some("0123456789abcdef0123456789abcdef01234567".to_string());
+        let git = Some("abcdef012".to_string());
+        assert_eq!(resolve_commit(embedded.clone(), git.clone()), embedded);
+        assert_eq!(resolve_commit(embedded.clone(), None), embedded);
+        assert_eq!(resolve_commit(None, git.clone()), git);
+        assert_eq!(resolve_commit(None, None), None);
     }
 }
