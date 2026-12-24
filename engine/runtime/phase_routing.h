@@ -9,10 +9,11 @@ namespace crucible {
 // (1,404.0 MiB <= 1,723.0 MiB PlanAttention at default launch, 3 x 4,096 grid chunks, 0 extra arena bytes)
 // and 8,192 rows on Flash-Next (0 extra arena bytes across all launches; 16,384 rows fit at default launch).
 inline constexpr int kPhaseMoePrefillRows = 512;
+inline constexpr int kPhasePrimeGridChunkRows = 4096;
 #ifdef QWEN4_MODEL_TARGET
-inline constexpr int kPhasePrimePrefillRows = 12288;
+inline constexpr int kPhasePrimePrefillRows = 3 * kPhasePrimeGridChunkRows;
 #else
-inline constexpr int kPhasePrimePrefillRows = 8192;
+inline constexpr int kPhasePrimePrefillRows = 2 * kPhasePrimeGridChunkRows;
 #endif
 inline constexpr int kPhasePrimeMaxTopK = 12;
 // Tile/PC MoE prefill kernels handle dynamic widths up to 16; reserve plain pg/pu slots up to this width
