@@ -205,19 +205,8 @@ __global__ void __launch_bounds__(256) Glm5NextExl3CoopWideK6Kernel(
       __syncthreads();
     }
     const int c0 = g * 128 + lane * 4;
-    for (int r = wave; r < M; r += 8) {
-      float v[4];
-#pragma unroll
-      for (int i = 0; i < 4; ++i) v[i] = stage[r * kPad + lane * 4 + i];
-      crucible::Wht128(v);
-      float* d = dst + static_cast<size_t>(r) * static_cast<size_t>(out_stride) + c0;
-#pragma unroll
-      for (int i = 0; i < 4; ++i) {
-        float y = v[i] * crucible::kHadNorm * __half2float(svh[c0 + i]);
-        if (bias) y += bias[c0 + i];
-        d[i] = y;
-      }
-    }
+    for (int r = wave; r < M; r += 8)
+      Glm5NextCoopOutLane(stage + r * kPad + lane * 4, svh, bias, c0, dst + static_cast<size_t>(r) * out_stride + c0);
     __syncthreads();
   }
 #endif

@@ -1379,6 +1379,17 @@ __global__ void __launch_bounds__(256) Glm5NextExl3StagDecodeWmmaK6Kernel(
 #endif
 }
 
+// Output transform of the columns c .. c + 3 of one row: one lane of the 128-point Hadamard, svh and bias.
+__device__ __forceinline__ void Glm5NextCoopOutLane(const float* s, const __half* svh, const float* bias, int c, float* d) {
+  float v[4] = {s[0], s[1], s[2], s[3]};
+  crucible::Wht128(v);
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const float y = v[i] * crucible::kHadNorm * __half2float(svh[c + i]);
+    d[i] = bias ? y + bias[c + i] : y;
+  }
+}
+
 // Persistent cooperative 8-wave same-column K=6 WMMA decode kernel (M in 5..16, I <= 4096; off under CRUCIBLE_EXACT=1).
 // All 8 waves stream one 16-column slab contiguously via b128, reaching 214-226 GB/s on large matrices and
 // replacing 60-88 GB/s StreamGemv on small-O matrices (shared.gate/up, mla.q_a, mla.kv_a). Grid: min(40, O/128). SCRATCH=0.
@@ -1473,19 +1484,8 @@ __global__ void __launch_bounds__(256) Glm5NextExl3CoopDecodeWmmaK6Kernel(
       __syncthreads();
     }
     const int c0 = g * 128 + lane * 4;
-    for (int r = wave; r < M; r += 8) {
-      float v[4];
-#pragma unroll
-      for (int i = 0; i < 4; ++i) v[i] = stage[r * kPad + lane * 4 + i];
-      crucible::Wht128(v);
-      float* d = dst + static_cast<size_t>(r) * static_cast<size_t>(out_stride) + c0;
-#pragma unroll
-      for (int i = 0; i < 4; ++i) {
-        float y = v[i] * crucible::kHadNorm * __half2float(svh[c0 + i]);
-        if (bias) y += bias[c0 + i];
-        d[i] = y;
-      }
-    }
+    for (int r = wave; r < M; r += 8)
+      Glm5NextCoopOutLane(stage + r * kPad + lane * 4, svh, bias, c0, dst + static_cast<size_t>(r) * out_stride + c0);
     __syncthreads();
   }
 #endif
