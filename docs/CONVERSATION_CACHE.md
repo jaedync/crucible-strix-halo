@@ -79,9 +79,9 @@ States with equal blocks share the block files, so the disk gets fewer bytes tha
 - One limit covers both types of folder. Thus a change between a paged model and a legacy model keeps one total.
 - When the total is above the limit, the engine removes the folders of other identities first, the folder that was used
   longest ago first. It does this at start and before each write. Only then does it remove its own oldest files.
-- A running engine locks the `.lock` file in its folder. The engine never removes a folder that another running engine
-  uses. That folder does not count against the limit of this engine. Thus two servers on one state folder use at most the
-  sum of their two limits.
+- A running engine locks its folder and the `.lock` file in it. The engine never removes a folder or a file that another
+  running engine uses. This is also true on a full disk that has no room for a new `.lock` file. That folder does not
+  count against the limit of this engine. Thus two servers on one state folder use at most the sum of their two limits.
 - The folder of a server that stops counts for the other server from its next scan. A server that has room scans at most
   once a minute.
 - Only one engine can use an identity at a time. A second server with the same model and settings on the same state folder
@@ -95,7 +95,8 @@ States with equal blocks share the block files, so the disk gets fewer bytes tha
   folder starts with `kv_pages_v1/`:
   `state_disk remove_dir dir=<folder> reason=cap bytes=<B> files=<N> newest_age_s=<S>`.
 - When a file cannot be removed, the line also gives `left_files=<N> errno=<E>`. The bytes that stay still count, so
-  the engine removes more of its own states. The engine tries that folder again after one hour.
+  the engine removes more of its own states. The engine tries that folder again after one hour. After a full disk
+  (`errno=28`) or a busy lock (`errno=11`) it tries again at its next trim.
 - When a folder cannot be read, the engine logs `state_disk walk_error dir=<folder> errno=<E>` and continues. It does
   not count or remove that folder.
 - A legacy folder of another identity also leaves when a legacy engine starts and the folder was not used for 7 days. The

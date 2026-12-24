@@ -41,8 +41,10 @@ static int Disown(int result, struct stat* info) {
   if (result == 0 && foreign_inodes.contains(info->st_ino)) info->st_uid = ::geteuid() + 1;
   return result;
 }
-// What another engine does just before the next fstat call or the next exclusive flock of this program (one time).
+// What another engine does just before the next fstat call or the next exclusive flock on a file of this program (one time).
 std::function<void()> before_fstat, before_flock;
+// What another engine does just before each flock of this program.
+std::function<void(int fd, int operation)> on_flock;
 // The errno that mkdirat or openat gives (0: the real call), what follows a mkdirat, and what follows an unlinkat.
 std::function<int(const char* name, int flags)> openat_fault;
 std::function<int(const char* name)> mkdirat_fault;
@@ -52,7 +54,10 @@ extern "C" int fstat(int fd, struct stat* info) noexcept {
   return Disown(int(::syscall(SYS_fstat, fd, info)), info);
 }
 extern "C" int flock(int fd, int operation) noexcept {
-  if (before_flock && (operation & LOCK_EX)) std::exchange(before_flock, nullptr)();
+  struct stat info{};
+  if (before_flock && (operation & LOCK_EX) && ::syscall(SYS_fstat, fd, &info) == 0 && S_ISREG(info.st_mode))
+    std::exchange(before_flock, nullptr)();
+  if (on_flock) on_flock(fd, operation);
   return int(::syscall(SYS_flock, fd, operation));
 }
 extern "C" int openat(int dir, const char* name, int flags, ...) {
@@ -677,6 +682,156 @@ void FullDiskRemovalTakesTheLock() {
   assert(!fs::exists(old) && siblings.Bytes() == 0);
 }
 
+// F1: the folder of an old engine has no .lock, and the disk is full. An engine takes the folder just after the removal finds no
+// room for a .lock. The removal takes no file from it.
+void FullDiskRemovalKeepsHeldFolder() {
+  fs::path root = NewRoot("full-held");
+  const auto start_at_full_disk = [&](const fs::path& folder, const std::function<void()>& start) {
+    fs::remove(root / folder / ".lock");
+    const auto files = Look(root).at(folder.string()).files;
+    auto siblings = Siblings(root);
+    bool started = false;
+    openat_fault = [&](const char* name, int flags) {
+      if (std::strcmp(name, ".lock") || !(flags & O_CREAT) || started) return 0;
+      started = true;
+      start();
+      return ENOSPC;
+    };
+    siblings.Trim(0, 0, 0, true);
+    openat_fault = nullptr;
+    const auto seen = Look(root).at(folder.string());
+    assert(started && seen.held && files.size() == 3 && seen.files == files && siblings.Bytes() == 0);
+  };
+  { KvPageSpillStore store(KvConfig(root, "a", 4 * kKvFile)); for (uint32_t i = 0; i < 3; ++i) assert(Write(store, i)); }
+  std::unique_ptr<KvPageSpillStore> paged;
+  start_at_full_disk(KvFolder("a"), [&] { paged = KvPageSpillStore::Open(KvConfig(root, "a", 4 * kKvFile)); });
+  std::vector<uint8_t> page(kPayload);
+  for (uint32_t i = 0; i < 3; ++i) assert(paged->TryReloadPage(Key(i), page.data(), page.size()));
+  // The slot-state store takes the same hold.
+  root = NewRoot("full-held-slots");
+  { Disk disk(SlotOptions(root, '1', 4 * kSlotFile)); for (int i = 0; i < 3; ++i) Write(disk, i); }
+  std::optional<Disk> disk;
+  start_at_full_disk(SlotFolder('1'), [&] { disk.emplace(SlotOptions(root, '1', 4 * kSlotFile)); });
+  assert(disk->Enabled() && disk->Entries() == 3);
+}
+
+// A start holds the folder and has no .lock yet, and the disk stays full. The removal gives up after a limited number of tries,
+// takes nothing and counts the files. It does not wait one hour before the next try.
+void BusyFolderStillCounts() {
+  const fs::path root = NewRoot("busy-folder");
+  const auto old = Unused(root, KvFolder("old"), 3, 5000, /*lock=*/false);
+  auto siblings = Siblings(root);
+  openat_fault = [](const char* name, int flags) { return !std::strcmp(name, ".lock") && (flags & O_CREAT) ? ENOSPC : 0; };
+  int tries = 0;
+  on_flock = [&](int, int) { assert(++tries < 5000); };
+  {
+    const StateFd start(::open(old.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+    assert(::flock(start.Get(), LOCK_EX | LOCK_NB) == 0);
+    siblings.Trim(0, 0, 0, true);
+    assert(UnheldBytes(root) == 3 * kKvFile && siblings.Bytes() == 3 * kKvFile);
+  }
+  siblings.Trim(0, 0, 0, true);  // the start failed: one file leaves
+  assert(UnheldBytes(root) == 2 * kKvFile && siblings.Bytes() == 2 * kKvFile);
+  on_flock = nullptr;
+  // A start that finds no room keeps no lock on its folder, so it stops no removal.
+  const auto hold = HoldStateIdentity([&] { return StateFd(::open(old.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC)); });
+  openat_fault = nullptr;
+  assert(!hold.Ok() && hold.error == ENOSPC);
+  const StateFd other(::open(old.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+  assert(::flock(other.Get(), LOCK_EX | LOCK_NB) == 0);
+}
+
+// F2: scans of other engines hold the lock of an unused folder (shared) at the first 20 tries of a removal. The removal waits
+// for them: the folder leaves, and the own pages stay.
+void RemovalWaitsForScans() {
+  const fs::path root = NewRoot("scan-busy");
+  { KvPageSpillStore store(KvConfig(root, "a", 4 * kKvFile)); assert(Write(store, 1) && Write(store, 2)); }
+  const auto unused = Unused(root, KvFolder("unused"), 2, 3000);
+  StateFd scan(::open((unused / ".lock").c_str(), O_RDWR | O_CLOEXEC));
+  assert(::syscall(SYS_flock, scan.Get(), LOCK_SH | LOCK_NB) == 0);
+  struct stat lock{}, info{};
+  assert(::lstat((unused / ".lock").c_str(), &lock) == 0);
+  int tries = 0;
+  on_flock = [&](int fd, int operation) {
+    if ((operation & LOCK_EX) && ::syscall(SYS_fstat, fd, &info) == 0 && info.st_ino == lock.st_ino && ++tries == 20) scan = StateFd();
+  };
+  KvPageSpillStore store(KvConfig(root, "a", 2 * kKvFile));
+  on_flock = nullptr;
+  assert(!fs::exists(unused) && store.SpilledPagesOnDisk() == 2 && UnheldBytes(root) == 0);
+}
+
+// F2: a scan that keeps the lock (a stopped process) ends the wait. The bytes of the folder still count, and the next trim tries
+// again at once.
+void EndlessScanStillCounts() {
+  const fs::path root = NewRoot("scan-endless");
+  const auto unused = Unused(root, KvFolder("unused"), 2, 3000);
+  auto siblings = Siblings(root);
+  int tries = 0;
+  on_flock = [&](int, int) { assert(++tries < 5000); };
+  {
+    const StateFd scan(::open((unused / ".lock").c_str(), O_RDWR | O_CLOEXEC));
+    assert(::syscall(SYS_flock, scan.Get(), LOCK_SH | LOCK_NB) == 0);
+    siblings.Trim(0, 0, 0, true);
+    assert(Look(root).at(KvFolder("unused").string()).files.size() == 2 && siblings.Bytes() == 2 * kKvFile);
+  }
+  on_flock = nullptr;
+  assert(siblings.Trim(0, 0, 0, true).removed == 1 && !fs::exists(unused) && siblings.Bytes() == 0);
+}
+
+// F7: two engines remove one folder, and the disk is full. The slower one counts only the files that are still there, so it
+// keeps its own pages.
+void FullDiskCountsOnlyFilesThatStay() {
+  const auto other_engine_removes = [](const fs::path& folder, int files) {
+    openat_fault = [folder, files, done = false](const char* name, int flags) mutable {
+      if (std::strcmp(name, ".lock") || !(flags & O_CREAT) || !fs::exists(folder)) return 0;
+      if (!std::exchange(done, true)) {
+        fs::remove(folder / ".lock");
+        for (int i = 0; i < files; ++i) fs::remove(folder / (std::string(63, 'a') + char('0' + i) + ".kvp"));
+      }
+      return ENOSPC;
+    };
+  };
+  for (const int removed : {2, 3, 4}) {
+    const fs::path root = NewRoot("full-count");
+    const auto folder = Unused(root, KvFolder("other"), 4, 3000);
+    auto siblings = Siblings(root);
+    other_engine_removes(folder, removed);
+    siblings.Trim(0, 0, 0, true);
+    openat_fault = nullptr;
+    // With no .lock and no room for one, this removal takes one file.
+    assert(UnheldBytes(root) == uint64_t(std::max(0, 3 - removed)) * kKvFile && siblings.Bytes() == UnheldBytes(root));
+  }
+  {
+    // The other engine removes the folder itself while this removal is between its last try for a .lock and its walk.
+    const fs::path root = NewRoot("full-count-gone");
+    const auto folder = Unused(root, KvFolder("other"), 4, 3000);
+    auto siblings = Siblings(root);
+    fs::remove(folder / ".lock");
+    int tries = 0;
+    openat_fault = [&](const char* name, int flags) {
+      if (std::strcmp(name, ".lock") || !(flags & O_CREAT)) return 0;
+      if (++tries == 3) fs::remove_all(folder);
+      return ENOSPC;
+    };
+    siblings.Trim(0, 0, 0, true);
+    openat_fault = nullptr;
+    assert(tries == 3 && siblings.Bytes() == 0);
+  }
+  const fs::path root = NewRoot("full-count-own");
+  { KvPageSpillStore store(KvConfig(root, "a", 4 * kKvFile)); assert(Write(store, 1) && Write(store, 2)); }
+  // The own folder has its .lock, so only the folder of the other engine meets the full disk.
+  const auto folder = Unused(root, KvFolder("other"), 1, 3000);
+  other_engine_removes(folder, 1);
+  const auto inner = openat_fault;
+  int own = 0;  // the first .lock of this start is its own hold
+  openat_fault = [&](const char* name, int flags) {
+    return !std::strcmp(name, ".lock") && (flags & O_CREAT) && own++ == 0 ? 0 : inner(name, flags);
+  };
+  KvPageSpillStore store(KvConfig(root, "a", 2 * kKvFile));
+  openat_fault = nullptr;
+  assert(store.SpilledPagesOnDisk() == 2 && UnheldBytes(root) == 0);
+}
+
 // The files of old identities filled the disk: a start with a new identity removes what is above the cap, then gets its
 // folder. With the others inside the cap it removes nothing and gives the reason.
 void FullDiskStartMakesRoom() {
@@ -954,7 +1109,8 @@ int main(int argc, char** argv) {
       TEST(RestartKeepsOwnPages), TEST(LiveFoldersStay), TEST(SameIdentityIsOff), TEST(StoresShareOneCap),
       TEST(AgeRuleLeavesPagedFolders), TEST(ForeignEntriesStay), TEST(UnremovableBytesCount), TEST(StartWaitsForRemoval),
       TEST(UnlinkedLockIsNoHold), TEST(FolderChangesAfterScan), TEST(SizeChangesAfterScan),
-      TEST(FullDiskRemovalTakesTheLock), TEST(FullDiskStartMakesRoom), TEST(OnlyOwnLockFilesCount), TEST(OwnFolderRules),
+      TEST(FullDiskRemovalTakesTheLock), TEST(FullDiskRemovalKeepsHeldFolder), TEST(BusyFolderStillCounts),
+      TEST(RemovalWaitsForScans), TEST(EndlessScanStillCounts), TEST(FullDiskCountsOnlyFilesThatStay), TEST(FullDiskStartMakesRoom), TEST(OnlyOwnLockFilesCount), TEST(OwnFolderRules),
       TEST(FolderVanishesAtStart), TEST(SlotStartBesideStuckFiles), TEST(ScanPeriod), TEST(ConcurrentEngines)};
 #undef TEST
   bool found = argc < 2;
