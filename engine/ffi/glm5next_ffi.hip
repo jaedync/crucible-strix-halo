@@ -447,6 +447,7 @@ struct Glm5NextGpuRequest {
   crucible::glm5next::Glm5NextAdaptiveDraftState adaptive_draft;
   glm5next::DraftFeedback draft_feedback;
   std::vector<glm5next::Glm5NextImageInput> images;
+  std::vector<ImageSpanDesc> image_spans;
   std::vector<int> image_cache_key;  // Empty when images.empty() for zero text-only overhead.
   std::vector<glm5next::Glm5NextCachedImageMeta> image_meta;
   std::vector<glm5next::Glm5NextStagedImage> staged_images;
@@ -779,6 +780,7 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
         throw Failure(CRUCIBLE_E_REFUSED, reopen_res.error);
       }
       r.pool_seq_id = new_seq_id;
+      r.image_spans = std::move(reopen_res.image_spans);
       r.State().pos = static_cast<int>(reopen_res.matched_tokens);
       r.State().mtp_warmed_pos =
           (reopen_res.matched_tokens > 0 && r.warm_mtp) ? static_cast<int>(reopen_res.matched_tokens - 1) : 0;
@@ -913,6 +915,7 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
       auto& r = requests_.try_emplace(id, id, gen, seq_id, slot_idx, eff_tenant, request, dw_.cfg, &st, mtp_enabled_)
                     .first->second;
       r.cached_tokens = static_cast<int>(open_res.matched_tokens);
+      r.image_spans = std::move(open_res.image_spans);
       if (r.cached_tokens) r.restore_seconds = glm5next::SteadyNowSeconds() - start;
       if (!images.empty()) {
         r.images = std::move(images);
