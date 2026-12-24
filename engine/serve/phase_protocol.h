@@ -53,11 +53,48 @@ inline SamplingPatch ParseSamplingPatch(st::Scanner& scanner, bool tool) {
   return patch;
 }
 
+struct DryPatch {
+  double multiplier = 0.8;
+  double base = 1.75;
+  int allowed_length = 8;
+  int range = 1024;
+  double penalty_cap = 12.0;
+  sampling::Options Apply(const sampling::Options& base_opts) const {
+    sampling::Options out = base_opts;
+    out.dry_multiplier = multiplier;
+    out.dry_base = base;
+    out.dry_allowed_length = allowed_length;
+    out.dry_range = range;
+    out.dry_penalty_cap = penalty_cap;
+    return out;
+  }
+};
+inline DryPatch ParseDryPatch(st::Scanner& scanner) {
+  DryPatch patch;
+  std::set<std::string> fields;
+  scanner.Expect('{');
+  while (!scanner.Peek('}')) {
+    const std::string key = scanner.Str();
+    if (!fields.insert(key).second) throw std::runtime_error("duplicate thinking_dry field");
+    scanner.Expect(':');
+    if (key == "multiplier") patch.multiplier = scanner.Real();
+    else if (key == "base") patch.base = scanner.Real();
+    else if (key == "allowed_length") patch.allowed_length = RequestInt(scanner);
+    else if (key == "range") patch.range = RequestInt(scanner);
+    else if (key == "penalty_cap") patch.penalty_cap = scanner.Real();
+    else throw std::runtime_error("unknown thinking_dry field; check the serve protocol documentation");
+    scanner.Separator('}');
+  }
+  scanner.Expect('}');
+  return patch;
+}
+
 class PhaseParser {
  public:
   bool Read(const std::string& key, st::Scanner& s, bool allow_moe_start = false) {
     if (key == "output_sampling") output_ = ParseSamplingPatch(s, false);
     else if (key == "tool_sampling") tool_ = ParseSamplingPatch(s, true);
+    else if (key == "thinking_dry") thinking_dry_ = ParseDryPatch(s);
     else if (key == "think_end_id") options_.think_end_id = Nonnegative(key, s);
     else if (key == "tool_start_id") options_.tool_start_id = Nonnegative(key, s);
     else if (key == "tool_end_id") options_.tool_end_id = Nonnegative(key, s);
@@ -85,6 +122,11 @@ class PhaseParser {
   void Apply(sampling::Phases& p, const sampling::Options& base, int vocab, int max_route_k,
              bool allow_multi_tool = false, bool router_bias = false) const {
     p = options_;
+    if (thinking_dry_) {
+      const sampling::Options applied = thinking_dry_->Apply(base);
+      if (auto error = applied.Error(vocab); !error.empty()) throw std::runtime_error(error);
+      if (applied.DryActive()) p.thinking_sampling = applied;
+    }
     if (output_) p.output_sampling = output_->Apply(base);
     if (tool_) p.tool_sampling = tool_->Apply(p.output_sampling ? *p.output_sampling : base);
     if (has_alpha_ && !p.think_moe_top_k) throw std::runtime_error("think_moe_alpha_norm requires think_moe_top_k");
@@ -125,6 +167,7 @@ class PhaseParser {
   }
   sampling::Phases options_;
   std::optional<SamplingPatch> output_, tool_;
+  std::optional<DryPatch> thinking_dry_;
   bool has_alpha_ = false;
 };
 

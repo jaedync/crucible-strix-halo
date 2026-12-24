@@ -1,10 +1,12 @@
 // Batch-v1 bridge for the NemoChonk plugin. The Rust frontend encodes
 // reasoning effort and tool delimiters in the prompt. Only token IDs reach the model.
 #include "backend.h"
+#include "../layers/numerics.h"
 #include "../model/nemochonk/schema.h"
 #include "../model/nemochonk/tree.h"
 #include "../model/nemochonk/vision_cache.h"
 #include "../runtime/kv_pool_release.h"
+#include "../runtime/prefill_checkpoints.h"
 #include "../runtime/batch_admission.h"
 #include "../serve/phase_protocol.h"
 #include "../serve/serve_line.h"
@@ -74,6 +76,8 @@ Settings ParseArgs(const ServeConfig& config) {
     } else if (flag == "--kv-min-segments") {
       session.kv_min_segments = ServeNumber<uint32_t>(value);
       if (session.kv_min_segments > 256) throw std::runtime_error("--kv-min-segments must be in [0,256]");
+    } else if (flag == "--prefill-checkpoint-interval") {
+      session.prefill_checkpoint_interval = ServeNumber<int>(value);
     } else if (flag == "--host-reserve-mib") {
       session.host_reserve_mib = ServeNumber<int>(value);
       CheckHostReserve(session.host_reserve_mib);
@@ -122,6 +126,11 @@ Settings ParseArgs(const ServeConfig& config) {
     }
   }
   if (!seen.contains("--streams")) throw std::runtime_error("batch-v1 requires --streams");
+  try {
+    CheckPrefillCheckpointInterval(session.prefill_checkpoint_interval, NumericsExact());
+  } catch (const std::invalid_argument& e) {
+    throw std::runtime_error(e.what());
+  }
   CheckKvColdMaxIdle(session.kv_idle_shrink_seconds, session.kv_cold_max_idle_seconds);
   if (!seen.contains("--ctx")) load.context = kContextLimit;
   if (seen.contains("--no-mtp")) load.mtp_window = 0;
@@ -155,7 +164,8 @@ std::string NemoReady(const EngineInfo& info, const SessionInfo& session, bool p
                      R"(,"layers":)" + std::to_string(info.layers);
   return R"({"event":"ready","protocol":"batch-v1","family":"nemochonk",)" + model +
          R"(,"context":)" + context + R"(,"streams":)" + std::to_string(session.slots) + R"(,"slot_contexts":[)" + contexts +
-         R"(],"prefill_rows":)" + rows + R"(,"ping":true,"kv_pool":true,)" + (paged ? R"("kv_pool_release":true,)" : "") +
+         R"(],"prefill_rows":)" + rows + R"(,"ping":true,"kv_pool":true,)" +
+         (paged ? R"("kv_pool_release":true,"cache_breakpoints":true,)" : "") +
          (append ? R"("append":true,)" : "") + (fork ? R"("fork":true,)" : "") +
          R"("cache_tail":false,"has_vision":)" +
          (info.has_vision ? "true," : "false,") +
@@ -165,7 +175,7 @@ std::string NemoReady(const EngineInfo& info, const SessionInfo& session, bool p
          (info.has_dflash ? R"("has_dflash":true,"max_spec":)" +
                                 std::to_string(info.max_spec > 0 ? info.max_spec : nemochonk::kTreeDepth) + ","
                           : "") +
-         R"("output_sampling":1,"tool_sampling":1,"tool_sampling_multi":1,"tool_match_len":1,)"
+         R"("output_sampling":1,"tool_sampling":1,"tool_sampling_multi":1,"tool_match_len":1,"thinking_dry":1,)"
          R"("constraint":1,"think_moe_start":1,"pause_id":1,"think_moe_top_k_max":)" + std::to_string(nemochonk::kMaxRouteK) + "," + features +
          R"(,"line_bytes":)" + std::to_string(ServeLineBytes(info.context)) +
          R"(,"model":{"arch":"nemochonk",)" + model + R"(,"hidden":)" + std::to_string(info.hidden) + "}}";
@@ -260,6 +270,7 @@ OpenRequest ParseRequest(std::string_view json, const EngineInfo& info) {
     else if (k == "cache_control") r.cache_control = s.Str();
     else if (k == "cache_prefix_tokens") r.cache_prefix_tokens = RequestInt(s);
     else if (k == "shared_prefix_tokens") r.shared_prefix_tokens = RequestInt(s);
+    else if (k == "cache_breakpoints") r.cache_breakpoints = ParseCacheBreakpoints(s);
     else if (k == "cache_tail") {
       const auto mode = s.Str();
       if (mode != "auto" && mode != "guard") throw std::runtime_error("cache_tail must be auto or guard");
@@ -321,6 +332,7 @@ OpenRequest ParseRequest(std::string_view json, const EngineInfo& info) {
   if (r.cache_prefix_tokens < 0 || size_t(r.cache_prefix_tokens) > r.ids.size() ||
       r.shared_prefix_tokens < 0 || size_t(r.shared_prefix_tokens) > r.ids.size())
     throw std::runtime_error("cache and shared prefixes must be inside the prompt");
+  ValidateCacheBreakpoints(r.cache_breakpoints, r.ids.size());
   const sampling::Options options{r.temperature, r.top_k, r.top_p, r.min_p, r.seed, r.presence_penalty,
                                   r.frequency_penalty, r.repetition_penalty, r.penalty_prompt};
   if (const auto error = options.Error(info.vocab); !error.empty()) throw std::runtime_error(error);

@@ -138,7 +138,7 @@ inline std::string BatchReadyLine(const BatchReadyFields& f) {
                    f.fork ? "\"fork\":true," : "", f.model.c_str(),
                    f.state_disk ? ",\"state_disk\":true,\"stage_job\":true" : "", f.ablate_request ? ",\"ablate_request\":1" : "",
                    prefill_batch_fields.c_str(),
-                   f.kv_pool ? ",\"kv_pool\":true,\"kv_pool_release\":true" : "",
+                   f.kv_pool ? ",\"kv_pool\":true,\"kv_pool_release\":true,\"cache_breakpoints\":true" : "",
                    f.loop.c_str(), f.constraint.c_str(), f.output_sampling.c_str(),
                    f.fit.empty() ? "" : (",\"fit\":" + f.fit).c_str());
 }

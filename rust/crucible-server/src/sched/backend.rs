@@ -351,6 +351,7 @@ pub struct EngineConfig {
     pub tool_sampling_ready: bool,
     pub tool_sampling_multi_ready: bool,
     pub tool_match_ready: bool,
+    pub thinking_dry_ready: bool,
     pub think_moe_start_ready: bool,
     /// The engine tells apart paused requests with equal tokens by the `slot_generation` of the pause.
     pub pause_id_ready: bool,
@@ -364,6 +365,7 @@ pub struct EngineConfig {
     pub ping_op: bool,
     pub kv_pool_op: bool,
     pub kv_pool_release_op: bool,
+    pub cache_breakpoints_op: bool,
     /// The engine holds a request at `pause_at` and takes the `append` op.
     pub append_op: bool,
     /// The engine can open a request as a copy of a slot that just ended its prompt (fork.rs).
@@ -397,6 +399,7 @@ impl Default for EngineConfig {
             tool_sampling_ready: false,
             tool_sampling_multi_ready: false,
             tool_match_ready: false,
+            thinking_dry_ready: false,
             think_moe_start_ready: false,
             pause_id_ready: false,
             router_bias_ready: false,
@@ -409,6 +412,7 @@ impl Default for EngineConfig {
             ping_op: false,
             kv_pool_op: false,
             kv_pool_release_op: false,
+            cache_breakpoints_op: false,
             append_op: false,
             fork_op: false,
         }
@@ -494,6 +498,7 @@ pub fn validate_ready_base(config: &mut EngineConfig, ready: &Value) -> SchedRes
     config.tool_sampling_ready = int_of(ready.get("tool_sampling")) == Some(1);
     config.tool_sampling_multi_ready = int_of(ready.get("tool_sampling_multi")) == Some(1);
     config.tool_match_ready = config.tool_sampling_multi_ready && int_of(ready.get("tool_match_len")) == Some(1);
+    config.thinking_dry_ready = int_of(ready.get("thinking_dry")) == Some(1);
     config.think_moe_top_k_max = match ready.get("think_moe_top_k_max") {
         None => 0,
         Some(Value::Int(n)) if (0..=MAX_THINK_MOE_TOP_K).contains(n) => *n,
@@ -1073,6 +1078,7 @@ pub fn error_event(text: &str) -> Value {
 pub struct SubmitOptions {
     pub cache_prefix_tokens: Option<Value>,
     pub shared_prefix_tokens: Option<Value>,
+    pub cache_breakpoints: Option<Value>,
     pub log_turn: bool,
     pub image_offsets: Vec<Value>,
     pub after: Option<Arc<SchedJob>>,
@@ -1088,6 +1094,7 @@ pub struct SubmitOptions {
     pub tool_end_id: Option<Option<i64>>,
     pub tool_start_ids: Option<Option<Vec<i64>>>,
     pub tool_end_ids: Option<Option<Vec<i64>>>,
+    pub thinking_dry: Option<Value>,
 }
 
 impl SubmitOptions {
@@ -1105,6 +1112,7 @@ impl SubmitOptions {
         SubmitOptions {
             cache_prefix_tokens: some("cache_prefix_tokens"),
             shared_prefix_tokens: some("shared_prefix_tokens"),
+            cache_breakpoints: some("cache_breakpoints"),
             log_turn: options.get("log_turn").is_none_or(Value::truthy),
             image_offsets: options
                 .get("image_offsets")
@@ -1122,6 +1130,7 @@ impl SubmitOptions {
             tool_end_id: options.get("tool_end_id").map(|v| int_of(Some(v))),
             tool_start_ids: options.get("tool_start_ids").map(seq_of),
             tool_end_ids: options.get("tool_end_ids").map(seq_of),
+            thinking_dry: some("thinking_dry"),
         }
     }
 }
@@ -1203,8 +1212,18 @@ fn phase_fields(
     if request.think_moe_alpha_norm && request.think_moe_top_k.is_none() {
         return Err(ApiError::param("think_moe_alpha_norm requires think_moe_top_k.", "think_moe_alpha_norm"));
     }
+    let marker = |explicit: Option<Option<i64>>, index: usize| {
+        explicit.unwrap_or(Some(config.markers[index])).filter(|id| (0..config.model.vocab).contains(id))
+    };
+    let end = marker(options.think_end_id, 0);
+    let want_thinking_dry = thinking
+        && options.thinking_dry.is_some()
+        && config.thinking_dry_ready
+        && config.output_sampling_ready
+        && request.top_logprobs == 0
+        && end.is_some();
     let engine_phased = config.router_bias_ready || config.route_dump_ready;
-    if !request.phased() && !engine_phased {
+    if !request.phased() && !engine_phased && !want_thinking_dry {
         return Ok((config.markers, None));
     }
     let effective_phase_prompt = request.phase_prompt.or_else(|| {
@@ -1218,13 +1237,17 @@ fn phase_fields(
             })
             .flatten()
     });
-    let marker = |explicit: Option<Option<i64>>, index: usize| {
-        explicit.unwrap_or(Some(config.markers[index])).filter(|id| (0..config.model.vocab).contains(id))
-    };
-    let end = marker(options.think_end_id, 0);
     let mut markers = config.markers;
     let mut tool_seqs: Option<(Vec<i64>, Vec<i64>)> = None;
     markers[0] = end.unwrap_or(-1);
+    if want_thinking_dry {
+        if let Some(dry) = &options.thinking_dry {
+            policy.insert("thinking_dry".into(), dry.clone());
+        }
+        if let Some(prompt) = request.penalty_prompt.or(effective_phase_prompt) {
+            policy.insert("penalty_prompt".into(), Value::Int(prompt));
+        }
+    }
     if let Some(output) = &request.output_sampling {
         if !config.output_sampling_ready {
             return Err(ApiError::param("This engine does not support output_sampling.", "output_sampling")
@@ -1432,6 +1455,15 @@ pub fn build_job(
     if let Some(shared_prefix) = options.shared_prefix_tokens.as_ref().filter(|v| v.truthy()) {
         policy.insert("shared_prefix_tokens".into(), shared_prefix.clone());
     }
+    if config.cache_breakpoints_op && request.cache_control != "bypass" {
+        if let Some(bps) = options
+            .cache_breakpoints
+            .as_ref()
+            .filter(|v| v.as_list().is_some_and(|list| !list.is_empty()))
+        {
+            policy.insert("cache_breakpoints".into(), bps.clone());
+        }
+    }
     if config.draft_detail && speculates {
         policy.insert("draft_detail".into(), Value::Int(1));
     }
@@ -1448,7 +1480,11 @@ pub fn build_job(
         policy.insert("cache_tail".into(), Value::str("guard"));
     }
     let think_open = request.in_thinking.unwrap_or_else(|| {
-        options.after.is_none() && crate::response::opens_thinking(request, config.markers == GLM5NEXT_MARKER_IDS)
+        options.after.is_none()
+            && crate::response::opens_thinking(
+                request,
+                config.markers == GLM5NEXT_MARKER_IDS || config.model.arch == "nemochonk",
+            )
     });
     let (markers, tool_seqs) = phase_fields(&config, request, options, ids, think_open, &mut policy)?;
     let mut pixels = None;
@@ -2038,5 +2074,48 @@ mod tests {
         for falsy in ["", "   ", "0", "false", "FALSE", "no", "off", "disabled", "2", "invalid"] {
             assert!(!log_prefix_cache_enabled(false, Some(falsy)), "{falsy}");
         }
+    }
+
+    #[test]
+    fn build_job_gates_cache_breakpoints_on_ready_cap_and_bypass() {
+        let make_shared = |cap: bool| {
+            Shared::new(
+                EngineConfig { cache_breakpoints_op: cap, ..EngineConfig::default() },
+                Arc::new(super::super::clock::SystemClock),
+                Arc::new(super::super::lines::CaptureSink::default()),
+            )
+        };
+        let mut req = Request::new("chat", "crucible", 16, 0);
+        let mut opts = SubmitOptions {
+            cache_breakpoints: Some(Value::List(vec![Value::Int(128), Value::Int(256)])),
+            ..SubmitOptions::default()
+        };
+
+        // Capability advertised + cache_control=auto -> emits cache_breakpoints.
+        let job_on = build_job(&make_shared(true), &[1, 2, 3], &req, &opts).unwrap();
+        let bps = job_on.payload.get("cache_breakpoints").and_then(Value::as_list).expect("cache_breakpoints present");
+        let vals: Vec<i64> = bps
+            .iter()
+            .filter_map(|v| match v {
+                Value::Int(n) => Some(*n),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(vals, vec![128, 256]);
+
+        // Capability NOT advertised -> omitted (backward compatible with older engines).
+        let job_off = build_job(&make_shared(false), &[1, 2, 3], &req, &opts).unwrap();
+        assert!(job_off.payload.get("cache_breakpoints").is_none());
+
+        // cache_control=bypass -> omitted even when capability is advertised.
+        req.cache_control = "bypass".into();
+        let job_bypass = build_job(&make_shared(true), &[1, 2, 3], &req, &opts).unwrap();
+        assert!(job_bypass.payload.get("cache_breakpoints").is_none());
+
+        // Empty breakpoints list -> omitted even when capability is advertised.
+        req.cache_control = "auto".into();
+        opts.cache_breakpoints = Some(Value::List(Vec::new()));
+        let job_empty = build_job(&make_shared(true), &[1, 2, 3], &req, &opts).unwrap();
+        assert!(job_empty.payload.get("cache_breakpoints").is_none());
     }
 }

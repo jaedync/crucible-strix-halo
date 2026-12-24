@@ -193,6 +193,25 @@ pub fn end_of_turn_kept_line(request_id: &Value, where_: &str, completion_tokens
     format!("crucible_end_of_turn_kept {}", dumps_log(&Value::Dict(d)))
 }
 
+/// Structured metric line emitted when Stage 2 thinking loop guard escalates to close_thinking.
+pub fn thinking_loop_guard_line(
+    request_id: &Value,
+    completion_tokens: i64,
+    period: usize,
+    repeats: usize,
+    window_dup: f64,
+) -> String {
+    let dup = if window_dup.is_finite() { (window_dup * 10_000.0).round() / 10_000.0 } else { 0.0 };
+    let d = dict! {
+        "request_id" => log_id(Some(request_id)),
+        "completion_tokens" => completion_tokens,
+        "period" => period as i64,
+        "repeats" => repeats as i64,
+        "window_dup" => dup,
+    };
+    format!("crucible_thinking_loop_guard {}", dumps_log(&Value::Dict(d)))
+}
+
 /// One tool-call retry: the reason code of the first call, the result, and the tokens that the reply does not hold.
 pub fn tool_call_retry_line(
     request_id: &Value,
@@ -287,6 +306,7 @@ mod tests {
             fallback_line(&id, 1, true, None, None, false),
             tool_pass_line(&id, true, 1, &[]),
             end_of_turn_kept_line(&id, "tool", 1, 1),
+            thinking_loop_guard_line(&id, 80, 4, 20, f64::NAN),
             engine_error_line(&id, "open", None, false, false),
         ] {
             let options = pyjson::LoadOptions { finite_only: true, ..Default::default() };

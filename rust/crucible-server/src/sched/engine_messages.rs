@@ -8,13 +8,17 @@ pub const PREFIXES: [&str; 3] =
     ["duplicate request field: ", "MTP cache allocation failed: ", "MTP cache initialization failed: "];
 
 /// server/engine_messages.py: KNOWN
-pub const KNOWN: [&str; 387] = [
+pub const KNOWN: [&str; 401] = [
     "--dflash is only supported on Qwen4 GPU builds",
     "--kv-cold-max-idle-seconds must be finite and nonnegative",
     "--kv-cold-max-idle-seconds needs idle contraction (--kv-idle-shrink-seconds above 0)",
     "--kv-idle-shrink-seconds must be finite and nonnegative",
     "--kv-min-segments must be in [0,256]",
     "--pd-native send requires --session-replay 0 or a state directory with slot resume and checkpoints disabled",
+    "--prefill-checkpoint-interval cannot be enabled under CRUCIBLE_EXACT=1",
+    "--prefill-checkpoint-interval must be 0 or a positive multiple of 64 (up to 1048576)",
+    "--prefill-checkpoint-interval requires batched paged-KV mode (--streams N)",
+    "--prefill-checkpoint-interval requires unified paged KV",
     "BindSlotLoopBanks: bank ID out of range",
     "BindSlotLoopBanks: no such stream",
     "CRUCIBLE_COMPACT_STATE must be 0 or 1",
@@ -100,6 +104,9 @@ pub const KNOWN: [&str; 387] = [
     "batched --dflash requires a single target pass",
     "cache-idle-minutes must be in [0,10080]",
     "cache-probation must be 0 or 1",
+    "cache_breakpoints entries must be nonnegative 32-bit integers",
+    "cache_breakpoints exceeds 16 entries",
+    "cache_breakpoints must be inside the prompt",
     "cache_control must be auto, bypass, or refresh",
     "cache_prefix_tokens must be inside the prompt",
     "cache_tail must be auto or guard",
@@ -157,11 +164,17 @@ pub const KNOWN: [&str; 387] = [
     "draft_detail must be 0 or 1",
     "draft_head must be full or 64k",
     "draft_q must be finite and in [0,1]",
+    "dry_allowed_length must be in [1, 64]",
+    "dry_base must be in [1, 4]",
+    "dry_multiplier must be in [0, 10]",
+    "dry_penalty_cap must be in [0, 64]",
+    "dry_range must be in [0, 8192]",
     "duplicate batch command field",
     "duplicate batch option",
     "duplicate constraint field",
     "duplicate output_sampling field",
     "duplicate serve option",
+    "duplicate thinking_dry field",
     "duplicate tool_sampling field",
     "each batch prompt and output must fit --ctx",
     "empty logits or mismatched token mapping",
@@ -377,6 +390,7 @@ pub const KNOWN: [&str; 387] = [
     "unknown output_sampling field; check the serve protocol documentation",
     "unknown request field; check the serve protocol documentation",
     "unknown serve option",
+    "unknown thinking_dry field; check the serve protocol documentation",
     "unknown tool_sampling field; check the serve protocol documentation",
     "unsupported batch option",
     "unsupported raw cache layout",
@@ -451,7 +465,7 @@ mod tests {
 
     #[test]
     fn test_known_messages_are_sorted() {
-        assert_eq!(KNOWN.len(), 387);
+        assert_eq!(KNOWN.len(), 401);
         assert!(KNOWN.windows(2).all(|w| w[0] < w[1]), "sorted for the binary search");
     }
 

@@ -906,7 +906,7 @@ class SwarmSoakFakeServerTest(unittest.TestCase):
         self.assertEqual(soak._configured_answer_room(soak.SWARM_SERVER_ARGS), 1024)
         self.assertEqual(soak._configured_answer_room("--thinking-answer-room=128"), 128)
         self.assertEqual(soak._configured_answer_room("--thinking-answer-room 0"), 0)
-        self.assertEqual(soak._configured_answer_room("--streams 3"), 0)
+        self.assertEqual(soak._configured_answer_room("--streams 3"), 1024)
         self.assertEqual(soak._configured_answer_room("--thinking-answer-room auto"), 1024)
 
         sys_msg = {"role": "system", "content": "sys"}

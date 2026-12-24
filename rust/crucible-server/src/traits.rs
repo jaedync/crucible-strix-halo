@@ -291,6 +291,11 @@ pub trait Tokenizer: Send + Sync {
     fn shared_prefix_tokens(&self, _request: &Request, _ids: &[i64]) -> Res<Value> {
         Ok(Value::Int(0))
     }
+    /// Exact grid-aligned token offsets for structural `request.cache_breakpoints` (e.g. Anthropic
+    /// `cache_control: {"type": "ephemeral"}`), verified against `ids` and capped at 16 entries.
+    fn cache_breakpoint_tokens(&self, _request: &Request, _ids: &[i64]) -> Res<Vec<i64>> {
+        Ok(Vec::new())
+    }
     /// getattr(tokenizer, "prefix_marks", None)(request, ids, shared); None without it.
     fn prefix_marks(&self, _request: &Request, _ids: &[i64], _shared: &Value) -> Res<Value> {
         Ok(Value::Null)

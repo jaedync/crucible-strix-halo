@@ -517,6 +517,7 @@ impl Startup for NativeStartup {
         o.min_thinking_tokens = kw_int(&call, "min_thinking_tokens").unwrap_or(0);
         o.stream_tool_calls = kw_bool_opt(&call, "stream_tool_calls").unwrap_or(o.stream_tool_calls);
         o.end_of_turn_guard = kw_bool_opt(&call, "end_of_turn_guard").unwrap_or(o.end_of_turn_guard);
+        o.thinking_loop_guard = kw_bool_opt(&call, "thinking_loop_guard").unwrap_or(o.thinking_loop_guard);
         o.tool_call_retry = kw_bool_opt(&call, "tool_call_retry").unwrap_or(o.tool_call_retry);
         o.max_requests_per_client = kw_int(&call, "max_requests_per_client").unwrap_or(0);
         o.vision = match kw_obj(&call, "vision") {

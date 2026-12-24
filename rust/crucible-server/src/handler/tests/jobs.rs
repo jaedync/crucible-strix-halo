@@ -134,6 +134,7 @@ impl Tokenizer for Jobs {
     fn has(&self, name: &str) -> bool {
         match name {
             "think_close_ids" => !self.close.is_empty(),
+            "think_end_id" => self.think_end.is_some(),
             "end_of_turn_text_ids" => self.family != "nemochonk",
             _ => false,
         }

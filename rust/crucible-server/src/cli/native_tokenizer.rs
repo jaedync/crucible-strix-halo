@@ -5,7 +5,7 @@ mod pieces;
 use super::native::NativeObj;
 use super::startup::{Call, Raised, A, R};
 use crate::error::{ApiError, Fail, Res};
-use crate::request::Request;
+use crate::request::{CacheBreakpoint, Request};
 use crate::sched::prefix_marks::{HeadTokenizer, PrefixMarks};
 use crate::traits::{RenderedPrompt, StreamState, Tokenizer};
 use crate::vision::{expand_pads, VisionFamily, DEEPSEEKV41_VISION, GLM5NEXT_VISION, HY4_VISION, NEMOCHONK_VISION, QWEN_VISION};
@@ -23,6 +23,10 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 
 const SHARED_SENTINEL: &str = "\u{2063}crucible-shared-prefix\u{2063}";
+const BREAKPOINT_SENTINEL: &str = "\u{2063}crucible-cache-bp-9f4e2a\u{2063}";
+const BREAKPOINT_TOOL_NAME: &str = "__crucible_bp_sentinel__";
+const PREFILL_CHECKPOINT_GRID: usize = 64;
+const MAX_CACHE_BREAKPOINTS: usize = 16;
 const FLASH_STOP_IDS: [i64; 2] = [248046, 248044];
 const QWEN4_STOP_IDS: [i64; 2] = [248046, 248044];
 const HY4_STOP_IDS: [i64; 1] = [120025];
@@ -674,6 +678,450 @@ impl NativeTokenizer {
             },
         }
     }
+
+    fn expand_prefix_images(&self, request: &Request, prefix: Vec<i64>) -> Option<Vec<i64>> {
+        if request.images.is_empty() {
+            return Some(prefix);
+        }
+        let count = count_image_placeholders(&prefix, &self.vision);
+        if count == 0 {
+            return Some(prefix);
+        }
+        if count > request.images.len() {
+            return None;
+        }
+        expand_pads(&prefix, &request.images[..count], &self.vision).ok().map(|(ids, _)| ids)
+    }
+
+    fn encode_probe_full(
+        &self,
+        request: &Request,
+        probe_msgs: &[Value],
+        probe_tools: Option<&[Value]>,
+    ) -> Option<Vec<i64>> {
+        let owned;
+        let req = match probe_tools {
+            Some(tools) => {
+                let mut r = request.clone();
+                r.tools = tools.to_vec();
+                r.render_tools = Some(tools.to_vec());
+                owned = r;
+                &owned
+            }
+            None => request,
+        };
+        let raw = self.encode_chat_ids(req, false, Some(probe_msgs)).ok()?;
+        self.expand_prefix_images(request, raw)
+    }
+
+    fn encode_prefix_before_sentinel(
+        &self,
+        request: &Request,
+        probe_msgs: &[Value],
+        probe_tools: Option<&[Value]>,
+        sentinel: &str,
+    ) -> Option<Vec<i64>> {
+        let owned;
+        let req = match probe_tools {
+            Some(tools) => {
+                let mut r = request.clone();
+                r.tools = tools.to_vec();
+                r.render_tools = Some(tools.to_vec());
+                owned = r;
+                &owned
+            }
+            None => request,
+        };
+        let raw = match &self.kind {
+            Kind::NemoChonk { tokenizer } => {
+                let segs = Self::nemochonk_segments(req, Some(probe_msgs)).ok()?;
+                let mut found: Option<(usize, usize)> = None;
+                for (i, s) in segs.iter().enumerate() {
+                    if let nemochonk::Segment::Text(t) = s {
+                        if let Some(pos) = t.find(sentinel) {
+                            if found.is_some() || t[pos + sentinel.len()..].contains(sentinel) {
+                                return None;
+                            }
+                            found = Some((i, pos));
+                        }
+                    }
+                }
+                let (idx, pos) = found?;
+                let mut prefix_segs = Vec::with_capacity(idx + 1);
+                for s in &segs[..idx] {
+                    match s {
+                        nemochonk::Segment::Control(id) => prefix_segs.push(nemochonk::Segment::Control(*id)),
+                        nemochonk::Segment::Text(t) => prefix_segs.push(nemochonk::Segment::Text(t.clone())),
+                    }
+                }
+                if let nemochonk::Segment::Text(t) = &segs[idx] {
+                    if pos > 0 {
+                        prefix_segs.push(nemochonk::Segment::Text(t[..pos].to_string()));
+                    }
+                }
+                tokenizer.encode_chat(&prefix_segs).ok().map(to_i64)?
+            }
+            Kind::Qwen4 { .. } => {
+                let segs = self.qwen4_segments(req, false, Some(probe_msgs)).ok()?;
+                let mut found: Option<(usize, usize)> = None;
+                for (i, s) in segs.iter().enumerate() {
+                    if let Some(pos) = s.text.find(sentinel) {
+                        if found.is_some() || s.text[pos + sentinel.len()..].contains(sentinel) {
+                            return None;
+                        }
+                        found = Some((i, pos));
+                    }
+                }
+                let (idx, pos) = found?;
+                let mut prefix_segs = segs[..idx].to_vec();
+                if pos > 0 {
+                    prefix_segs.push(Segment {
+                        text: segs[idx].text[..pos].to_string(),
+                        ..segs[idx].clone()
+                    });
+                }
+                if segments_have_surrogate(&prefix_segs) {
+                    return None;
+                }
+                self.qwen4_ids(req, &prefix_segs).ok()?
+            }
+            Kind::DeepseekV41 { .. } => {
+                let segs = self.deepseekv41_segments(req, false, Some(probe_msgs)).ok()?;
+                let mut found: Option<(usize, usize)> = None;
+                for (i, s) in segs.iter().enumerate() {
+                    if let Some(pos) = s.text.find(sentinel) {
+                        if found.is_some() || s.text[pos + sentinel.len()..].contains(sentinel) {
+                            return None;
+                        }
+                        found = Some((i, pos));
+                    }
+                }
+                let (idx, pos) = found?;
+                let mut prefix_segs = segs[..idx].to_vec();
+                if pos > 0 {
+                    prefix_segs.push(crucible_chat::deepseekv41::Segment {
+                        text: segs[idx].text[..pos].to_string(),
+                        allow_special: segs[idx].allow_special,
+                    });
+                }
+                if prefix_segs.iter().any(|s| has_surrogate(&s.text)) {
+                    return None;
+                }
+                self.deepseekv41_ids(req, &prefix_segs).ok()?
+            }
+            Kind::Hf { .. } => {
+                let (text, restore) = self.render_prompt_parts(req, false, Some(probe_msgs)).ok()?;
+                let pos = text.find(sentinel)?;
+                if text[pos + sentinel.len()..].contains(sentinel) {
+                    return None;
+                }
+                self.encode_pieces(&text[..pos], &restore, self.chat_cache(req)).ok()?
+            }
+        };
+        self.expand_prefix_images(request, raw)
+    }
+
+    fn resolve_cache_breakpoint(
+        &self,
+        request: &Request,
+        ids: &[i64],
+        bp: &CacheBreakpoint,
+        image_spans: &[(usize, usize)],
+    ) -> Option<i64> {
+        let lcp = |a: &[i64], b: &[i64]| a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count();
+        let verify_and_align = |prefix: &[i64]| -> Option<i64> {
+            let common = lcp(prefix, ids);
+            if common < prefix.len().saturating_sub(1) {
+                return None;
+            }
+            clamp_breakpoint_pos(common, ids.len(), image_spans)
+        };
+        match *bp {
+            CacheBreakpoint::Tool(tool_idx) => {
+                if request.tool_choice.as_str() == Some("none") {
+                    return None;
+                }
+                let tools = Self::tools_of(request);
+                if tool_idx >= tools.len() {
+                    return None;
+                }
+                let mut probe_tools = tools[..=tool_idx].to_vec();
+                probe_tools.push(Value::Dict(crate::dict! {
+                    "type" => "function",
+                    "function" => crate::dict! {
+                        "name" => BREAKPOINT_TOOL_NAME,
+                        "description" => BREAKPOINT_SENTINEL,
+                        "parameters" => crate::dict! {"type" => "object", "properties" => Dict::new()},
+                    }
+                }));
+                let mut probe_msgs = Vec::with_capacity(2);
+                if let Some(first) = request.messages.first() {
+                    let role = first.get("role").and_then(Value::as_str);
+                    if role == Some("system") || (self.deepseekv41 && role == Some("developer")) {
+                        probe_msgs.push(first.clone());
+                    }
+                }
+                probe_msgs.push(Value::Dict(crate::dict! {"role" => "user", "content" => SHARED_SENTINEL}));
+                let probe_ids = self.encode_probe_full(request, &probe_msgs, Some(&probe_tools))?;
+                let before_sentinel =
+                    self.encode_prefix_before_sentinel(request, &probe_msgs, Some(&probe_tools), BREAKPOINT_TOOL_NAME)?;
+                let common = lcp(&probe_ids, ids);
+                if common > before_sentinel.len() + 2 || before_sentinel.len().saturating_sub(common) > 32 {
+                    return None;
+                }
+                clamp_breakpoint_pos(common, ids.len(), image_spans)
+            }
+            CacheBreakpoint::MessagePart { .. } => {
+                let probe_msgs = splice_breakpoint_in_place(
+                    &request.messages,
+                    bp,
+                    matches!(self.kind, Kind::NemoChonk { .. }),
+                )?;
+                let prefix = self.encode_prefix_before_sentinel(request, &probe_msgs, None, BREAKPOINT_SENTINEL)?;
+                verify_and_align(&prefix)
+            }
+            CacheBreakpoint::Message(msg_idx) => {
+                if msg_idx >= request.messages.len() {
+                    return None;
+                }
+                if msg_idx + 1 == request.messages.len() {
+                    let prefix = self.encode_probe_full(request, &request.messages, None)?;
+                    if ids.starts_with(&prefix) {
+                        return clamp_breakpoint_pos(prefix.len(), ids.len(), image_spans);
+                    }
+                    if let Some((last, history)) = prefix.split_last() {
+                        if self.stop_ids.contains(last) && ids.starts_with(history) {
+                            return clamp_breakpoint_pos(history.len(), ids.len(), image_spans);
+                        }
+                    }
+                    return None;
+                }
+                let has_tool_calls = request.messages[msg_idx]
+                    .get("tool_calls")
+                    .and_then(Value::as_list)
+                    .is_some_and(|l| !l.is_empty());
+                if has_tool_calls {
+                    if let Some(prefix) = self.encode_probe_full(request, &request.messages[..=msg_idx], None) {
+                        if ids.starts_with(&prefix) {
+                            return clamp_breakpoint_pos(prefix.len(), ids.len(), image_spans);
+                        }
+                        if let Some((last, history)) = prefix.split_last() {
+                            if self.stop_ids.contains(last) && ids.starts_with(history) {
+                                return clamp_breakpoint_pos(history.len(), ids.len(), image_spans);
+                            }
+                        }
+                    }
+                }
+                let probe_msgs = splice_breakpoint_in_place(
+                    &request.messages,
+                    bp,
+                    matches!(self.kind, Kind::NemoChonk { .. }),
+                )?;
+                let prefix = self.encode_prefix_before_sentinel(request, &probe_msgs, None, BREAKPOINT_SENTINEL)?;
+                verify_and_align(&prefix)
+            }
+        }
+    }
+}
+
+/// Clone the full `messages` slice without truncating or synthesizing a trailing `user` turn,
+/// and splice `BREAKPOINT_SENTINEL` in place at the breakpoint target. Keeping the full
+/// conversation preserves NemoChonk parallel `tool_result` pairing and Qwen4 / DeepSeek-V4.1
+/// active tool-loop `thinking` visibility.
+fn splice_breakpoint_in_place(
+    messages: &[Value],
+    bp: &CacheBreakpoint,
+    nemochonk_tool_order: bool,
+) -> Option<Vec<Value>> {
+    match *bp {
+        CacheBreakpoint::MessagePart { msg_idx, part_idx, text_byte_end } => {
+            if msg_idx >= messages.len() {
+                return None;
+            }
+            let mut probe_msgs = messages.to_vec();
+            let Value::Dict(msg_dict) = &mut probe_msgs[msg_idx] else {
+                return None;
+            };
+            match msg_dict.get_mut("content") {
+                Some(Value::Str(s)) => {
+                    let end = text_byte_end?;
+                    if end > s.len() || !s.is_char_boundary(end) {
+                        return None;
+                    }
+                    let mut mutated = String::with_capacity(s.len() + BREAKPOINT_SENTINEL.len());
+                    mutated.push_str(&s[..end]);
+                    mutated.push_str(BREAKPOINT_SENTINEL);
+                    mutated.push_str(&s[end..]);
+                    *s = mutated;
+                }
+                Some(Value::List(parts)) => {
+                    if part_idx >= parts.len() {
+                        return None;
+                    }
+                    parts.insert(part_idx + 1, Value::Dict(crate::dict! {"type" => "text", "text" => BREAKPOINT_SENTINEL}));
+                }
+                _ => return None,
+            }
+            Some(probe_msgs)
+        }
+        CacheBreakpoint::Message(msg_idx) => {
+            if msg_idx + 1 >= messages.len() {
+                return None;
+            }
+            let has_tool_calls = messages[msg_idx]
+                .get("tool_calls")
+                .and_then(Value::as_list)
+                .is_some_and(|l| !l.is_empty());
+            let mut probe_msgs = messages.to_vec();
+            if has_tool_calls {
+                let target_idx = if nemochonk_tool_order {
+                    messages[msg_idx]
+                        .get("tool_calls")
+                        .and_then(Value::as_list)
+                        .and_then(|calls| calls.first())
+                        .and_then(|c| c.get("id"))
+                        .and_then(Value::as_str)
+                        .and_then(|first_id| {
+                            messages[msg_idx + 1..].iter().position(|m| {
+                                m.get("role").and_then(Value::as_str) == Some("tool")
+                                    && m.get("tool_call_id").and_then(Value::as_str) == Some(first_id)
+                            })
+                        })
+                        .map(|rel| msg_idx + 1 + rel)
+                        .unwrap_or(msg_idx + 1)
+                } else {
+                    msg_idx + 1
+                };
+                let Value::Dict(next_dict) = &mut probe_msgs[target_idx] else {
+                    return None;
+                };
+                match next_dict.get_mut("content") {
+                    Some(Value::Str(s)) => {
+                        let mut mutated = String::with_capacity(BREAKPOINT_SENTINEL.len() + s.len());
+                        mutated.push_str(BREAKPOINT_SENTINEL);
+                        mutated.push_str(s);
+                        *s = mutated;
+                    }
+                    Some(Value::List(parts)) => {
+                        parts.insert(0, Value::Dict(crate::dict! {"type" => "text", "text" => BREAKPOINT_SENTINEL}));
+                    }
+                    Some(slot @ Value::Null) => *slot = Value::str(BREAKPOINT_SENTINEL),
+                    None => {
+                        next_dict.insert("content".into(), Value::str(BREAKPOINT_SENTINEL));
+                    }
+                    _ => return None,
+                }
+                return Some(probe_msgs);
+            }
+            let Value::Dict(msg_dict) = &mut probe_msgs[msg_idx] else {
+                return None;
+            };
+            match msg_dict.get_mut("content") {
+                Some(Value::Str(s)) => s.push_str(BREAKPOINT_SENTINEL),
+                Some(Value::List(parts)) => {
+                    parts.push(Value::Dict(crate::dict! {"type" => "text", "text" => BREAKPOINT_SENTINEL}));
+                }
+                Some(slot @ Value::Null) => *slot = Value::str(BREAKPOINT_SENTINEL),
+                None => {
+                    msg_dict.insert("content".into(), Value::str(BREAKPOINT_SENTINEL));
+                }
+                _ => return None,
+            }
+            Some(probe_msgs)
+        }
+        CacheBreakpoint::Tool(_) => None,
+    }
+}
+
+fn count_image_placeholders(ids: &[i64], vision: &VisionFamily) -> usize {
+    if vision.pad == NEMOCHONK_VISION.pad {
+        let img_id = i64::from(crucible_chat::nemochonk::IMAGE);
+        return ids.iter().filter(|&&id| id == img_id).count();
+    }
+    if vision.start == vision.pad && vision.end == vision.pad {
+        return ids.iter().filter(|&&id| id == vision.pad).count();
+    }
+    (1..ids.len().saturating_sub(1))
+        .filter(|&i| ids[i] == vision.pad && ids[i - 1] == vision.start && ids[i + 1] == vision.end)
+        .count()
+}
+
+fn find_image_spans(
+    ids: &[i64],
+    images: &[crate::vision::VisionImage],
+    vision: &VisionFamily,
+) -> Vec<(usize, usize)> {
+    if images.is_empty() {
+        return Vec::new();
+    }
+    let mut spans = Vec::with_capacity(images.len());
+    let mut cursor = 0usize;
+    if vision.pad == NEMOCHONK_VISION.pad {
+        let img_id = i64::from(crucible_chat::nemochonk::IMAGE);
+        for img in images {
+            let h_tok = (img.height / crate::vision::NEMOCHONK_UNIT).max(1) as usize;
+            let w_tok = (img.width / crate::vision::NEMOCHONK_UNIT).max(1) as usize;
+            let len = h_tok * (w_tok + 1);
+            let Some(rel) = ids[cursor..].iter().position(|&id| id == img_id) else {
+                break;
+            };
+            let start = cursor + rel;
+            let end = (start + len).min(ids.len());
+            spans.push((start, end));
+            cursor = end;
+        }
+    } else if vision.start == vision.pad && vision.end == vision.pad {
+        for img in images {
+            let len = img.tokens().max(0) as usize;
+            let Some(rel) = ids[cursor..].iter().position(|&id| id == vision.pad) else {
+                break;
+            };
+            let start = cursor + rel;
+            let end = (start + len).min(ids.len());
+            spans.push((start, end));
+            cursor = end;
+        }
+    } else {
+        for img in images {
+            let len = img.tokens().max(0) as usize;
+            let mut found = None;
+            let mut i = cursor.max(1);
+            while i + len < ids.len() {
+                if ids[i - 1] == vision.start && ids[i] == vision.pad && ids[i + len] == vision.end {
+                    found = Some(i);
+                    break;
+                }
+                i += 1;
+            }
+            let Some(start) = found else {
+                break;
+            };
+            let end = start + len;
+            spans.push((start, end));
+            cursor = end + 1;
+        }
+    }
+    spans
+}
+
+fn clamp_breakpoint_pos(pos: usize, prompt_len: usize, image_spans: &[(usize, usize)]) -> Option<i64> {
+    if prompt_len <= PREFILL_CHECKPOINT_GRID || pos < PREFILL_CHECKPOINT_GRID {
+        return None;
+    }
+    let max_pos = prompt_len - 1;
+    let mut aligned = (pos.min(max_pos) / PREFILL_CHECKPOINT_GRID) * PREFILL_CHECKPOINT_GRID;
+    let mut moved = true;
+    while moved && aligned > 0 {
+        moved = false;
+        for &(start, end) in image_spans {
+            if start < aligned && aligned < end {
+                aligned = (start / PREFILL_CHECKPOINT_GRID) * PREFILL_CHECKPOINT_GRID;
+                moved = true;
+                break;
+            }
+        }
+    }
+    (aligned > 0 && aligned < prompt_len).then_some(aligned as i64)
 }
 
 fn restore_to_value(restore: &Restore) -> Value {
@@ -750,6 +1198,7 @@ impl Tokenizer for NativeTokenizer {
                     | "encode_images"
                     | "cache_prefix_tokens"
                     | "shared_prefix_tokens"
+                    | "cache_breakpoint_tokens"
                     | "think_end_id"
                     | "tool_start_id"
                     | "tool_end_id"
@@ -773,6 +1222,7 @@ impl Tokenizer for NativeTokenizer {
                 | "encode_images"
                 | "cache_prefix_tokens"
                 | "shared_prefix_tokens"
+                | "cache_breakpoint_tokens"
                 | "think_end_id"
                 | "tool_start_id"
                 | "tool_end_id"
@@ -1176,6 +1626,27 @@ impl Tokenizer for NativeTokenizer {
         };
         let n = if ids.len() >= prefix.len() && ids[..prefix.len()] == prefix[..] { prefix.len() as i64 } else { 0 };
         Ok(Value::Int(n))
+    }
+
+    fn cache_breakpoint_tokens(&self, request: &Request, ids: &[i64]) -> Res<Vec<i64>> {
+        if request.kind != "chat"
+            || request.cache_breakpoints.is_empty()
+            || request.cache_control == "bypass"
+            || ids.len() <= PREFILL_CHECKPOINT_GRID
+        {
+            return Ok(Vec::new());
+        }
+        let image_spans = find_image_spans(ids, &request.images, &self.vision);
+        let mut out: Vec<i64> = Vec::new();
+        for bp in &request.cache_breakpoints {
+            if let Some(tok_pos) = self.resolve_cache_breakpoint(request, ids, bp, &image_spans) {
+                out.push(tok_pos);
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        out.truncate(MAX_CACHE_BREAKPOINTS);
+        Ok(out)
     }
 
     fn prefix_marks(&self, request: &Request, ids: &[i64], shared: &Value) -> Res<Value> {
@@ -1735,5 +2206,219 @@ mod tests {
         // Edge cases: no [INST] marker, and prompt shorter than 2 tokens.
         assert_eq!(nemochonk_shared_prefix_tokens(&[1, 1001]), 0);
         assert_eq!(nemochonk_cache_prefix_tokens(&[think]), 1);
+    }
+
+    #[test]
+    fn cache_breakpoint_tokens_maps_system_part_tools_clamps_images_and_caps_at_16() {
+        let dir = make_temp_ckpt(
+            "bp-q4",
+            r#"{"model_type":"qwen4_moe","hidden_size":2048}"#,
+            &synthetic_hf_tokenizer_json(&flash_added()),
+        );
+        let tok = NativeTokenizer::load(&dir, "text").unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(tok.has("cache_breakpoint_tokens"));
+
+        // Static system prefix (~150 tokens) + dynamic system suffix + 2 tools + user message.
+        let static_sys = "alpha beta gamma delta ".repeat(35);
+        let dynamic_sys = "dynamic timestamp 2026-12-23 ".repeat(12);
+        let mut req = Request::new("chat", "qwen4-35b-a3b", 16, 0);
+        req.messages = vec![
+            Value::Dict(crate::dict! {"role" => "system", "content" => format!("{static_sys}{dynamic_sys}")}),
+            Value::Dict(crate::dict! {"role" => "user", "content" => "please run tool zero and one ".repeat(10)}),
+        ];
+        req.tools = vec![
+            Value::Dict(crate::dict! {
+                "type" => "function",
+                "function" => crate::dict! {"name" => "tool_a", "description" => "read file ".repeat(20), "parameters" => crate::dict! {"type" => "object", "properties" => Dict::new()}}
+            }),
+            Value::Dict(crate::dict! {
+                "type" => "function",
+                "function" => crate::dict! {"name" => "tool_b", "description" => "write file ".repeat(20), "parameters" => crate::dict! {"type" => "object", "properties" => Dict::new()}}
+            }),
+        ];
+        req.cache_breakpoints = vec![
+            CacheBreakpoint::MessagePart { msg_idx: 0, part_idx: 0, text_byte_end: Some(static_sys.len()) },
+            CacheBreakpoint::Tool(0),
+            CacheBreakpoint::Tool(1),
+            CacheBreakpoint::Message(0),
+        ];
+
+        let ids = tok.encode(&req).unwrap();
+        let bps = tok.cache_breakpoint_tokens(&req, &ids).unwrap();
+        assert!(!bps.is_empty(), "expected non-empty breakpoints for ids.len()={}", ids.len());
+        // Sorted, deduplicated, 64-token grid aligned, strictly inside prompt.
+        for &bp in &bps {
+            assert!(bp > 0 && (bp as usize) < ids.len());
+            assert_eq!(bp % 64, 0);
+        }
+        for pair in bps.windows(2) {
+            assert!(pair[0] < pair[1]);
+        }
+
+        // Changing dynamic_sys keeps the first (static system) breakpoint prefix byte-for-byte identical.
+        let mut req2 = req.clone();
+        req2.messages[0] = Value::Dict(
+            crate::dict! {"role" => "system", "content" => format!("{static_sys}other dynamic suffix 99999")},
+        );
+        let ids2 = tok.encode(&req2).unwrap();
+        let sys_bp = bps[0] as usize;
+        assert_eq!(&ids[..sys_bp], &ids2[..sys_bp], "static system breakpoint must match across dynamic suffix");
+
+        // Fail closed when ids do not match the prompt tokens.
+        let mut corrupted = ids.clone();
+        corrupted[0] ^= 1;
+        assert!(tok.cache_breakpoint_tokens(&req, &corrupted).unwrap().is_empty());
+
+        // Bypass skips all breakpoints.
+        let mut byp = req.clone();
+        byp.cache_control = "bypass".into();
+        assert!(tok.cache_breakpoint_tokens(&byp, &ids).unwrap().is_empty());
+
+        // Image span clamping: pos 260 inside [250, 270) clamps down to 192.
+        assert_eq!(clamp_breakpoint_pos(260, 400, &[(250, 270)]), Some(192));
+        assert_eq!(clamp_breakpoint_pos(400, 400, &[]), Some(384));
+        assert_eq!(clamp_breakpoint_pos(63, 400, &[]), None);
+
+        // Cap at 16 entries even if 20 distinct breakpoints are declared.
+        let long_sys = "word ".repeat(2000);
+        let mut many_req = Request::new("chat", "qwen4-35b-a3b", 16, 0);
+        many_req.messages = vec![
+            Value::Dict(crate::dict! {"role" => "system", "content" => long_sys.clone()}),
+            Value::Dict(crate::dict! {"role" => "user", "content" => "go"}),
+        ];
+        many_req.cache_breakpoints = (1..=20)
+            .map(|i| CacheBreakpoint::MessagePart { msg_idx: 0, part_idx: 0, text_byte_end: Some(i * 450) })
+            .collect();
+        let many_ids = tok.encode(&many_req).unwrap();
+        let many_bps = tok.cache_breakpoint_tokens(&many_req, &many_ids).unwrap();
+        assert_eq!(many_bps.len(), 16);
+    }
+
+    #[test]
+    fn cache_breakpoint_in_place_preserves_nemochonk_parallel_tool_results() {
+        // H3 part 1: NemoChonk rejects truncated parallel tool_result groups ("Incomplete tool results.").
+        // In-place sentinel splicing keeps both parallel tool_results intact and matches full prompt prefix.
+        let tools = vec![Value::Dict(crate::dict! {
+            "type" => "function",
+            "function" => crate::dict! {"name" => "read", "description" => "read file", "parameters" => crate::dict! {"type" => "object", "properties" => Dict::new()}}
+        })];
+        let messages = vec![
+            Value::Dict(crate::dict! {"role" => "user", "content" => "read two files"}),
+            Value::Dict(crate::dict! {
+                "role" => "assistant",
+                "content" => "checking both",
+                "tool_calls" => vec![
+                    Value::Dict(crate::dict! {"id" => "t1", "type" => "function", "function" => crate::dict! {"name" => "read", "arguments" => "{}"}}),
+                    Value::Dict(crate::dict! {"id" => "t2", "type" => "function", "function" => crate::dict! {"name" => "read", "arguments" => "{}"}})
+                ]
+            }),
+            Value::Dict(crate::dict! {"role" => "tool", "tool_call_id" => "t1", "content" => "result one ".repeat(30)}),
+            Value::Dict(crate::dict! {"role" => "tool", "tool_call_id" => "t2", "content" => "result two ".repeat(30)}),
+        ];
+        // Truncated probe fails in nemochonk::prompt; full in-place probe must succeed.
+        assert!(nemochonk::prompt(&messages[..=2], &tools, Some("high"), true).is_err());
+
+        let full_segs = nemochonk::prompt(&messages, &tools, Some("high"), true).expect("full prompt");
+        let probe_msgs =
+            splice_breakpoint_in_place(&messages, &CacheBreakpoint::Message(2), true).expect("in-place splice");
+        let probe_segs = nemochonk::prompt(&probe_msgs, &tools, Some("high"), true)
+            .expect("in-place parallel tool_result probe must succeed");
+        let mut found: Option<(usize, usize)> = None;
+        for (i, seg) in probe_segs.iter().enumerate() {
+            if let nemochonk::Segment::Text(t) = seg {
+                if let Some(pos) = t.find(BREAKPOINT_SENTINEL) {
+                    found = Some((i, pos));
+                    break;
+                }
+            }
+        }
+        let (idx, pos) = found.expect("sentinel present in rendered NemoChonk segments");
+        let mut prefix_segs: Vec<nemochonk::Segment> = Vec::with_capacity(idx + 1);
+        for seg in &probe_segs[..idx] {
+            match seg {
+                nemochonk::Segment::Control(id) => prefix_segs.push(nemochonk::Segment::Control(*id)),
+                nemochonk::Segment::Text(t) => prefix_segs.push(nemochonk::Segment::Text(t.clone())),
+            }
+        }
+        if let nemochonk::Segment::Text(t) = &probe_segs[idx] {
+            if pos > 0 {
+                prefix_segs.push(nemochonk::Segment::Text(t[..pos].to_string()));
+            }
+        }
+        assert_eq!(prefix_segs.as_slice(), &full_segs[..prefix_segs.len()]);
+    }
+
+    #[test]
+    fn cache_breakpoint_tokens_preserves_active_tool_loop_thinking_on_qwen4_and_deepseek() {
+        // H3 part 2: active tool loop with assistant thinking + text[ephemeral] + tool_use
+        // followed by out-of-order parallel tool_results (preserve_thinking = false).
+        let build_req = |model: &str| {
+            let mut req = Request::new("chat", model, 16, 0);
+            req.enable_thinking = true;
+            req.tools = vec![Value::Dict(crate::dict! {
+                "type" => "function",
+                "function" => crate::dict! {"name" => "read", "description" => "read file ".repeat(15), "parameters" => crate::dict! {"type" => "object", "properties" => Dict::new()}}
+            })];
+            req.messages = vec![
+                Value::Dict(crate::dict! {"role" => "user", "content" => "please inspect both files ".repeat(18)}),
+                Value::Dict(crate::dict! {
+                    "role" => "assistant",
+                    "reasoning_content" => "careful reasoning step ".repeat(30),
+                    "content" => "calling read now ".repeat(20),
+                    "tool_calls" => vec![
+                        Value::Dict(crate::dict! {"id" => "call_1", "type" => "function", "function" => crate::dict! {"name" => "read", "arguments" => "{}"}}),
+                        Value::Dict(crate::dict! {"id" => "call_2", "type" => "function", "function" => crate::dict! {"name" => "read", "arguments" => "{}"}})
+                    ]
+                }),
+                // Out-of-order parallel tool results (call_2 then call_1).
+                Value::Dict(crate::dict! {"role" => "tool", "tool_call_id" => "call_2", "content" => "file two payload ".repeat(35)}),
+                Value::Dict(crate::dict! {"role" => "tool", "tool_call_id" => "call_1", "content" => "file one payload ".repeat(35)}),
+            ];
+            let asst_text_len = "calling read now ".repeat(20).len();
+            req.cache_breakpoints = vec![
+                CacheBreakpoint::MessagePart { msg_idx: 1, part_idx: 0, text_byte_end: Some(asst_text_len) },
+                CacheBreakpoint::Message(1),
+                CacheBreakpoint::Message(2),
+            ];
+            req
+        };
+
+        // 1) Qwen4 (preserve_thinking defaults to false).
+        let q_dir = make_temp_ckpt(
+            "bp-h3-q4",
+            r#"{"model_type":"qwen4_moe","hidden_size":2048}"#,
+            &synthetic_hf_tokenizer_json(&flash_added()),
+        );
+        let q_tok = NativeTokenizer::load(&q_dir, "text").unwrap();
+        let _ = std::fs::remove_dir_all(&q_dir);
+        let q_req = build_req("qwen4-35b-a3b");
+        let q_ids = q_tok.encode(&q_req).unwrap();
+        let q_bps = q_tok.cache_breakpoint_tokens(&q_req, &q_ids).unwrap();
+        assert!(q_bps.len() >= 2, "expected assistant text/tool_use + tool_result breakpoints on Qwen4, got {q_bps:?}");
+        for &bp in &q_bps {
+            assert!(bp > 0 && (bp as usize) < q_ids.len() && bp % 64 == 0);
+        }
+
+        // 2) DeepSeek-V4.1 (preserve_thinking defaults to false).
+        let dsv_added: Vec<(&str, u32)> = crucible_chat::deepseekv41::REQUIRED_CONTROL_TOKENS
+            .iter()
+            .enumerate()
+            .map(|(i, &tok)| (tok, 1000 + i as u32))
+            .collect();
+        let d_dir = make_temp_ckpt(
+            "bp-h3-dsv41",
+            r#"{"model_type":"deepseek_v41","text_config":{"model_type":"deepseek_v41_text"}}"#,
+            &synthetic_hf_tokenizer_json(&dsv_added),
+        );
+        let d_tok = NativeTokenizer::load(&d_dir, "text").unwrap();
+        let _ = std::fs::remove_dir_all(&d_dir);
+        let d_req = build_req("deepseek-v4.1-flash");
+        let d_ids = d_tok.encode(&d_req).unwrap();
+        let d_bps = d_tok.cache_breakpoint_tokens(&d_req, &d_ids).unwrap();
+        assert!(d_bps.len() >= 2, "expected assistant text/tool_use + tool_result breakpoints on DeepSeek-V4.1, got {d_bps:?}");
+        for &bp in &d_bps {
+            assert!(bp > 0 && (bp as usize) < d_ids.len() && bp % 64 == 0);
+        }
     }
 }

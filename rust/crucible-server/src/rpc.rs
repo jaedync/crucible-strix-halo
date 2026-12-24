@@ -576,6 +576,7 @@ fn options_of(d: &Dict) -> Result<ServiceOptions, String> {
             "min_thinking_tokens" => o.min_thinking_tokens = int()?,
             "client_request_id_header" => o.client_request_id_header = v.as_str().ok_or("header")?.to_string(),
             "end_of_turn_guard" => o.end_of_turn_guard = v.truthy(),
+            "thinking_loop_guard" => o.thinking_loop_guard = v.truthy(),
             "tool_call_retry" => o.tool_call_retry = v.truthy(),
             "model_name" => o.model_name = v.as_str().unwrap_or("").to_string(),
             "model_aliases" => {

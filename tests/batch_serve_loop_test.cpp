@@ -269,12 +269,16 @@ void TestReadyLineNamesTheFork() {
   ready.append = true;
   const std::string without = crucible::BatchReadyLine(ready);
   CHECK(without.find("fork") == std::string::npos);
+  CHECK(without.find("cache_breakpoints") == std::string::npos);
   ready.fork = true;
   std::string with = crucible::BatchReadyLine(ready);
   const std::string field = R"("fork":true,)";
   const auto at = with.find(field);
   CHECK(at != std::string::npos);
   CHECK(with.erase(at, field.size()) == without);
+  ready.kv_pool = true;
+  const std::string paged = crucible::BatchReadyLine(ready);
+  CHECK(paged.find(R"("kv_pool":true,"kv_pool_release":true,"cache_breakpoints":true)") != std::string::npos);
 }
 
 void TestReadyLineMatchesTheOldCode() {

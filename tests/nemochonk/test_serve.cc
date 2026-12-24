@@ -1173,5 +1173,47 @@ int main() {
     t.Send(R"({"op":"close","request_id":1})", "close");
     CHECK(t.serve->Finish() == 0);
   }
+  // Issue #347 + #349 Ask #3: cache_breakpoints ready advertisement, request validation, and --prefill-checkpoint-interval.
+  {
+    Test t({"--ctx", "64", "--streams", "2", "--prefill-checkpoint-interval", "4096"}, /*ablate_req=*/false, /*paged=*/true);
+    CHECK(t.lines[0].at("cache_breakpoints") == "true");
+    CHECK(mock.config.prefill_checkpoint_interval == 4096);
+    t.Send(R"({"op":"open","request_id":1,"request":{"ids":[7,8,9],"max_tokens":1,"cache_breakpoints":[0,2,3]}})", "open");
+    CHECK(t.lines[0].at("event") == "\"opened\"");
+    CHECK((mock.active.at(1).request.cache_breakpoints == std::vector<int>{0, 2, 3}));
+    t.Bad(R"({"op":"open","request_id":2,"request":{"ids":[7,8],"max_tokens":1,"cache_breakpoints":[3]}})", "open", true);
+    t.Bad(R"({"op":"open","request_id":2,"request":{"ids":[7,8],"max_tokens":1,"cache_breakpoints":[-1]}})", "open", true);
+    t.Bad(R"({"op":"open","request_id":2,"request":{"ids":[7,8],"max_tokens":1,"cache_breakpoints":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}})", "open", true);
+  }
+  {
+    Test t({"--ctx", "64", "--streams", "1"}, /*ablate_req=*/false, /*paged=*/false);
+    CHECK(!t.lines[0].contains("cache_breakpoints"));
+  }
+  for (const char* bad : {"-64", "65", "1048577"}) {
+    mock = {};
+    bool threw = false;
+    try {
+      (void)StartServeBackend({"model", {"--ctx", "64", "--streams", "1", "--prefill-checkpoint-interval", bad}}, [](auto) {});
+    } catch (const ServeEnded& e) {
+      threw = (e.ExitStatus() == 2);
+    }
+    CHECK(threw);
+  }
+  {
+    setenv("CRUCIBLE_EXACT", "1", 1);
+    {
+      Test ok_zero({"--ctx", "64", "--streams", "1", "--prefill-checkpoint-interval", "0"});
+      CHECK(mock.config.prefill_checkpoint_interval == 0);
+    }
+    mock = {};
+    bool threw = false;
+    try {
+      (void)StartServeBackend({"model", {"--ctx", "64", "--streams", "1", "--prefill-checkpoint-interval", "64"}}, [](auto) {});
+    } catch (const ServeEnded& e) {
+      threw = (e.ExitStatus() == 2);
+    }
+    unsetenv("CRUCIBLE_EXACT");
+    CHECK(threw);
+  }
   std::puts("NemoChonk batch-v1 serve tests passed");
 }

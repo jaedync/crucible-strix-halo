@@ -75,6 +75,11 @@ add_executable(channel_stagger_test tests/channel_stagger_test.cpp)
 target_compile_options(channel_stagger_test PRIVATE -O2 -UNDEBUG)
 add_test(NAME channel_stagger_test COMMAND channel_stagger_test)
 
+add_executable(prefill_checkpoints_test tests/prefill_checkpoints_test.cpp)
+target_link_libraries(prefill_checkpoints_test PRIVATE crucible_host Threads::Threads)
+target_compile_options(prefill_checkpoints_test PRIVATE -O2 -UNDEBUG)
+add_test(NAME prefill_checkpoints_test COMMAND prefill_checkpoints_test)
+
 add_executable(uma_ring_test tests/uma_ring_test.cpp)
 target_link_libraries(uma_ring_test PRIVATE crucible_host Threads::Threads)
 target_compile_options(uma_ring_test PRIVATE -O2 -UNDEBUG)

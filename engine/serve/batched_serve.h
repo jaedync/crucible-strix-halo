@@ -24,6 +24,7 @@
 #ifndef QWEN4_MODEL_TARGET
 #include "../runtime/sampling_shortlist.h"
 #endif
+#include "../runtime/prefill_checkpoints.h"
 #include "../runtime/prefill_rows.h"
 #include "../switches.h"
 #include "../runtime/constraint_vocab.h"
@@ -2284,7 +2285,7 @@ class BatchSpecDecoder : public BatchMtpSlots {
           const auto& active = s.phases.Active(s.sampling, c.draft_phase);
           if (!active.HostDraw() || !sampling::CanPenaltyShortlist(active)) continue;
           specs.k[j] = uint8_t(active.top_k);
-          specs.margin[j] = sampling::PenaltyShortlistMargin(active);
+          specs.margin[j] = sampling::PenaltyShortlistMargin(active, s.penalties, c.drafts);
           any = true;
         }
         if (!any) return;
@@ -2612,10 +2613,11 @@ class BatchSpecDecoder : public BatchMtpSlots {
     if (!use_packets && !s.grammar && depth + 1 <= sampling::kShortlistMaxRows) {
       if constexpr (requires { engine_.TargetShortlistPackets(depth + 1, first, sampling::ShortlistRowSpecs{}); }) {
         sampling::ShortlistRowSpecs specs{};
-        sampling::FillShortlistRowSpec(specs, 0, o, std::nullopt, false);
+        sampling::FillShortlistRowSpec(specs, 0, o, std::nullopt, false, &s.penalties);
         bool any = specs.k[0] > 0;
         for (int r = 1; r <= depth; ++r) {
-          sampling::FillPhaseShortlist(specs, r, s.sampling, s.phases, s.phase);
+          const auto extra = std::span<const int>(p.input).subspan(1, size_t(r));
+          sampling::FillPhaseShortlist(specs, r, s.sampling, s.phases, s.phase, &s.penalties, extra);
           any |= specs.k[r] > 0;
         }
         if (any) {
@@ -2804,7 +2806,7 @@ class BatchedServeLoop {
                         settings.state_disk_max_temp_c,settings.cache_idle_minutes,settings.mtp_window,draft_blocks,settings.state_write_delay_ms,
                         settings.state_disk_ladder,settings.state_disk_fork,settings.fit,cli,
                         settings.dflash, settings.pd, settings.kv_min_segments, settings.kv_idle_shrink_seconds,
-                        settings.kv_cold_max_idle_seconds,
+                        settings.kv_cold_max_idle_seconds, settings.prefill_checkpoint_interval,
                         lora_host ? &*lora_host : nullptr))
       return status;
     loop = std::move(self);
@@ -2847,6 +2849,7 @@ class BatchedServeLoop {
             const std::vector<int>& draft_blocks, int state_write_delay_ms, bool state_disk_ladder,
             bool state_disk_fork, bool fit, bool cli, const std::string& dflash, const crucible::pd::Options& pd,
             uint32_t kv_min_segments, double kv_idle_shrink_seconds, double kv_cold_max_idle_seconds,
+            int prefill_checkpoint_interval = 0,
             const crucible::LmHeadLoraHost* lora_host = nullptr) {
   // Each slot's MTP cache holds the positions that the server's default window needs, not the context.
   int mtp_rows = crucible::MtpSlotRows(context, mtp_window);
@@ -2935,9 +2938,17 @@ class BatchedServeLoop {
     pool_opts.state_disk_write_gib_per_day = state_write_gib_per_day;
     pool_opts.state_disk_max_temp_c = state_disk_max_temp_c;
     pool_opts.state_disk_write_delay_ms = state_write_delay_ms;
+    const uint64_t checkpoint_budget_bytes = pool_opts.cache_budget_bytes;
     pool_opts.runtime_identity_key = engine.PagedSpillIdentityKey(checkpoint, vision);
     engine.ConfigurePagedKvPool(std::move(pool_opts));
     session.SetUnifiedKvPool(engine.PagedKvController());
+    session.SetPrefillCheckpointInterval(prefill_checkpoint_interval);
+    if (prefill_checkpoint_interval > 0) {
+      const std::string budget_warn = crucible::FormatPrefillCheckpointBudgetWarning(
+          kModelArch, context, prefill_checkpoint_interval, engine.RecurrentCheckpointBytes(),
+          checkpoint_budget_bytes);
+      if (!budget_warn.empty()) std::fprintf(stderr, "%s\n", budget_warn.c_str());
+    }
     std::fprintf(stderr, "unified kv pool: arch=%s page_bytes=%llu seg_bytes=%llu min_seg=%u max_seg=%u slots=%d state_dir=%s\n",
                  kModelArch, static_cast<unsigned long long>(page_bytes), static_cast<unsigned long long>(seg_bytes),
                  min_segments, max_segments, streams, state_dir.empty() ? "off" : "on");

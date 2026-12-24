@@ -56,15 +56,13 @@ jobs:
           python -m venv .venv-ci
           .venv-ci/bin/python -m pip install --upgrade pip
           .venv-ci/bin/python -m pip install -r requirements-cpu.txt
-      - name: Restore latest test timings
+      - name: Restore latest pytest timings
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: |
-            .ci/timings-tests.json
-            .ci/timings-cpp.json
-          key: ci-timings-v3-${{ github.sha }}
+          path: .ci/timings-tests.json
+          key: ci-timings-tests-v4-${{ github.sha }}
           restore-keys: |
-            ci-timings-v3-
+            ci-timings-tests-v4-
       - id: select
         env:
           EVENT: ${{ github.event_name }}
@@ -99,10 +97,10 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/ccache
-          key: ccache-constraint-v3-g++14-${{ hashFiles('Makefile', 'third_party/xgrammar/**', 'engine/runtime/constraint_*') }}-${{ github.sha }}
+          key: ccache-constraint-v4-g++14-${{ hashFiles('Makefile', 'third_party/xgrammar/**', 'engine/runtime/constraint_*') }}-${{ github.sha }}
           restore-keys: |
-            ccache-constraint-v3-g++14-${{ hashFiles('Makefile', 'third_party/xgrammar/**', 'engine/runtime/constraint_*') }}-
-            ccache-constraint-v3-g++14-
+            ccache-constraint-v4-g++14-${{ hashFiles('Makefile', 'third_party/xgrammar/**', 'engine/runtime/constraint_*') }}-
+            ccache-constraint-v4-g++14-
       - name: Build and run constraint C++ tests
         env:
           CCACHE_DIR: ${{ runner.temp }}/ccache
@@ -110,27 +108,44 @@ jobs:
           CCACHE_NOHASHDIR: 'true'
           CCACHE_BASEDIR: ${{ github.workspace }}
           CCACHE_SLOPPINESS: pch_defines,time_macros
-          CCACHE_MAXSIZE: 1G
+          CCACHE_COMPRESS: 'true'
+          CCACHE_COMPRESSLEVEL: '6'
+          CCACHE_MAXSIZE: 500M
         run: |
           mkdir -p "$CCACHE_DIR"
           ccache -z
-          targets=$(make -s print-constraint-build)
-          run_targets=$(make -s print-constraint-run)
-          # Launch the heaviest binaries first so they run in parallel with the rest from t=0.
-          ordered_run=$(python3 -c '
+          targets_raw=$(make -s print-constraint-build)
+          run_targets_raw=$(make -s print-constraint-run)
+          if [ -n "$targets_raw" ]; then mapfile -t targets <<< "$targets_raw"; else targets=(); fi
+          if [ -n "$run_targets_raw" ]; then mapfile -t run_targets <<< "$run_targets_raw"; else run_targets=(); fi
+          # Compile and launch the heaviest binaries first so they overlap with the rest from t=0.
+          ordered_build_raw=$(python3 -c '
           import sys
           prio = {"build/tests/nemochonk/test_session": 0, "build/tests/constraint_test": 1, "build/tests/constraint_hostile_test": 2}
-          print(" ".join(sorted(sys.argv[1:], key=lambda t: (prio.get(t, 10), t))))
-          ' $run_targets)
-          make -j"$(nproc)" CXX="ccache g++-14" PYTHON=python SANITIZERS="$SANITIZERS" $targets
-          bash .ci/run_cpp_shard.sh "$(nproc)" $ordered_run
+          items = sorted(sys.argv[1:], key=lambda t: (prio.get(t, 10), t))
+          if items:
+              print("\n".join(items))
+          ' "${targets[@]}")
+          ordered_run_raw=$(python3 -c '
+          import sys
+          prio = {"build/tests/nemochonk/test_session": 0, "build/tests/constraint_test": 1, "build/tests/constraint_hostile_test": 2}
+          items = sorted(sys.argv[1:], key=lambda t: (prio.get(t, 10), t))
+          if items:
+              print("\n".join(items))
+          ' "${run_targets[@]}")
+          if [ -n "$ordered_build_raw" ]; then mapfile -t ordered_build <<< "$ordered_build_raw"; else ordered_build=(); fi
+          if [ -n "$ordered_run_raw" ]; then mapfile -t ordered_run <<< "$ordered_run_raw"; else ordered_run=(); fi
+          test "${#ordered_build[@]}" -gt 0
+          test "${#ordered_run[@]}" -gt 0
+          make -j"$(nproc)" CXX="ccache g++-14" CXXFLAGS="-O2 -g1" PYTHON=python SANITIZERS="$SANITIZERS" "${ordered_build[@]}"
+          bash .ci/run_cpp_shard.sh "$(nproc)" "${ordered_run[@]}"
           ccache -s
       - name: Save ccache
         if: github.ref == 'refs/heads/main' && steps.ccache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/ccache
-          key: ccache-constraint-v3-g++14-${{ hashFiles('Makefile', 'third_party/xgrammar/**', 'engine/runtime/constraint_*') }}-${{ github.sha }}
+          key: ccache-constraint-v4-g++14-${{ hashFiles('Makefile', 'third_party/xgrammar/**', 'engine/runtime/constraint_*') }}-${{ github.sha }}
 
   cpp:
     needs: plan
@@ -148,24 +163,14 @@ jobs:
           python-version: '3.12'
       - name: Install compiler and ccache
         run: bash .ci/apt_install.sh g++-14 ccache
-      - name: Restore latest C++ timings
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            .ci/timings-tests.json
-            .ci/timings-cpp.json
-          key: ci-timings-v3-${{ github.sha }}
-          restore-keys: |
-            ci-timings-v3-
       - name: Restore ccache
         id: ccache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/ccache
-          key: ccache-cpp-s${{ matrix.shard }}-v3-g++14-${{ github.sha }}
+          key: ccache-cpp-s${{ matrix.shard }}-v4-g++14-${{ github.sha }}
           restore-keys: |
-            ccache-cpp-s${{ matrix.shard }}-v3-g++14-
-            ccache-cpp-
+            ccache-cpp-s${{ matrix.shard }}-v4-g++14-
       - name: Build and run C++ shard ${{ matrix.shard }}/${{ matrix.of }}
         env:
           CCACHE_DIR: ${{ runner.temp }}/ccache
@@ -173,53 +178,52 @@ jobs:
           CCACHE_NOHASHDIR: 'true'
           CCACHE_BASEDIR: ${{ github.workspace }}
           CCACHE_SLOPPINESS: pch_defines,time_macros
-          CCACHE_MAXSIZE: 1G
+          CCACHE_COMPRESS: 'true'
+          CCACHE_COMPRESSLEVEL: '6'
+          CCACHE_MAXSIZE: 250M
           SHARD_FILES: ${{ toJSON(matrix.files) }}
           SHARD_ID: ${{ matrix.shard }}
         run: |
           mkdir -p "$CCACHE_DIR"
           ccache -z
-          build_targets=$(python3 -c 'import json,os; print(" ".join(json.loads(os.environ["SHARD_FILES"])))')
-          make -j"$(nproc)" CXX="ccache g++-14" PYTHON=python SANITIZERS="$SANITIZERS" $build_targets
-          all_run=$(make -s print-cpp-non-constraint-run)
-          shard_run=$(python3 -c '
+          # Build heaviest TUs first so long cold compiles start at t=0 across all cores.
+          build_targets_raw=$(python3 -c '
+          import json, os
+          timings = json.load(open(".ci/timings-cpp.json")).get("files", {})
+          files = json.loads(os.environ["SHARD_FILES"])
+          files.sort(key=lambda t: (-float(timings.get(t, 0.0)), t))
+          if files:
+              print("\n".join(files))
+          ')
+          if [ -n "$build_targets_raw" ]; then mapfile -t build_targets <<< "$build_targets_raw"; else build_targets=(); fi
+          test "${#build_targets[@]}" -gt 0
+          make -j"$(nproc)" CXX="ccache g++-14" CXXFLAGS="-O2 -g1" PYTHON=python SANITIZERS="$SANITIZERS" "${build_targets[@]}"
+          all_run_raw=$(make -s print-cpp-non-constraint-run)
+          if [ -n "$all_run_raw" ]; then mapfile -t all_run <<< "$all_run_raw"; else all_run=(); fi
+          test "${#all_run[@]}" -gt 0
+          shard_run_raw=$(python3 -c '
           import json, os, sys
           shard = set(json.loads(os.environ["SHARD_FILES"]))
           timings = json.load(open(".ci/timings-cpp.json")).get("files", {})
           runnable = [t for t in sys.argv[1:] if t in shard]
           runnable.sort(key=lambda t: (-float(timings.get(t, 0.0)), t))
-          print(" ".join(runnable))
-          ' $all_run)
-          if [ -n "$shard_run" ]; then
-            CPP_JUNIT_XML="report-cpp-${SHARD_ID}.xml" bash .ci/run_cpp_shard.sh "$(nproc)" $shard_run
+          if runnable:
+              print("\n".join(runnable))
+          ' "${all_run[@]}")
+          if [ -n "$shard_run_raw" ]; then mapfile -t shard_run <<< "$shard_run_raw"; else shard_run=(); fi
+          if [ "${#shard_run[@]}" -gt 0 ]; then
+            bash .ci/run_cpp_shard.sh "$(nproc)" "${shard_run[@]}"
           fi
-          if printf '%s\n' $build_targets | grep -qx 'build/tests/draft_vocab_test'; then
-            LC_NUMERIC=C draft_start="${EPOCHREALTIME}"
+          if printf '%s\n' "${build_targets[@]}" | grep -qx 'build/tests/draft_vocab_test'; then
             build/tests/draft_vocab_test tests/data/draft/blocks65536.txt
-            LC_NUMERIC=C draft_end="${EPOCHREALTIME}"
-            python3 -I - "$draft_start" "$draft_end" "report-cpp-${SHARD_ID}-draft.xml" <<'PY'
-          import sys
-          elapsed = max(0.0, float(sys.argv[2].replace(",", ".")) - float(sys.argv[1].replace(",", ".")))
-          with open(sys.argv[3], "w", encoding="utf-8") as fh:
-              fh.write('<?xml version="1.0" encoding="UTF-8"?>\n')
-              fh.write('<testsuite name="cpp-draft">\n')
-              fh.write(f'  <testcase name="build/tests/draft_vocab_test" file="build/tests/draft_vocab_test" time="{elapsed:.3f}"/>\n')
-              fh.write('</testsuite>\n')
-          PY
           fi
           ccache -s
-      - if: github.ref == 'refs/heads/main'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: report-cpp-${{ matrix.shard }}
-          path: report-cpp-${{ matrix.shard }}*.xml
-          retention-days: 1
       - name: Save ccache
         if: github.ref == 'refs/heads/main' && steps.ccache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/ccache
-          key: ccache-cpp-s${{ matrix.shard }}-v3-g++14-${{ github.sha }}
+          key: ccache-cpp-s${{ matrix.shard }}-v4-g++14-${{ github.sha }}
 
   rust-build:
     needs: plan
@@ -297,9 +301,9 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/ccache
-          key: ccache-rust-v1-g++14-${{ github.sha }}
+          key: ccache-rust-v2-g++14-${{ github.sha }}
           restore-keys: |
-            ccache-rust-v1-g++14-
+            ccache-rust-v2-g++14-
       - name: Run Rust clippy
         env:
           CXX: g++-14
@@ -309,7 +313,9 @@ jobs:
           CCACHE_NOHASHDIR: 'true'
           CCACHE_BASEDIR: ${{ github.workspace }}
           CCACHE_SLOPPINESS: pch_defines,time_macros
-          CCACHE_MAXSIZE: 1G
+          CCACHE_COMPRESS: 'true'
+          CCACHE_COMPRESSLEVEL: '6'
+          CCACHE_MAXSIZE: 500M
         run: |
           mkdir -p "$CCACHE_DIR" "$RUNNER_TEMP/ccache-bin"
           ln -sf "$(command -v ccache)" "$RUNNER_TEMP/ccache-bin/g++-14"
@@ -364,9 +370,9 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/ccache
-          key: ccache-rust-v1-g++14-${{ github.sha }}
+          key: ccache-rust-v2-g++14-${{ github.sha }}
           restore-keys: |
-            ccache-rust-v1-g++14-
+            ccache-rust-v2-g++14-
       - name: Run Rust unit and integration tests
         env:
           CXX: g++-14
@@ -376,7 +382,9 @@ jobs:
           CCACHE_NOHASHDIR: 'true'
           CCACHE_BASEDIR: ${{ github.workspace }}
           CCACHE_SLOPPINESS: pch_defines,time_macros
-          CCACHE_MAXSIZE: 1G
+          CCACHE_COMPRESS: 'true'
+          CCACHE_COMPRESSLEVEL: '6'
+          CCACHE_MAXSIZE: 500M
         run: |
           mkdir -p "$CCACHE_DIR" "$RUNNER_TEMP/ccache-bin"
           ln -sf "$(command -v ccache)" "$RUNNER_TEMP/ccache-bin/g++-14"
@@ -405,7 +413,7 @@ jobs:
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/ccache
-          key: ccache-rust-v1-g++14-${{ github.sha }}
+          key: ccache-rust-v2-g++14-${{ github.sha }}
 
   rust-asan:
     needs: plan
@@ -436,9 +444,9 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/ccache
-          key: ccache-rust-asan-v1-g++14-${{ github.sha }}
+          key: ccache-rust-asan-v2-g++14-${{ github.sha }}
           restore-keys: |
-            ccache-rust-asan-v1-g++14-
+            ccache-rust-asan-v2-g++14-
       - name: Run Rust ASan/UBSan suite
         env:
           CXX: g++-14
@@ -448,7 +456,9 @@ jobs:
           CCACHE_NOHASHDIR: 'true'
           CCACHE_BASEDIR: ${{ github.workspace }}
           CCACHE_SLOPPINESS: pch_defines,time_macros
-          CCACHE_MAXSIZE: 1G
+          CCACHE_COMPRESS: 'true'
+          CCACHE_COMPRESSLEVEL: '6'
+          CCACHE_MAXSIZE: 500M
         run: |
           mkdir -p "$CCACHE_DIR" "$RUNNER_TEMP/ccache-bin"
           ln -sf "$(command -v ccache)" "$RUNNER_TEMP/ccache-bin/g++-14"
@@ -477,7 +487,7 @@ jobs:
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/ccache
-          key: ccache-rust-asan-v1-g++14-${{ github.sha }}
+          key: ccache-rust-asan-v2-g++14-${{ github.sha }}
 
   pytest-tests:
     needs: [plan, rust-build]
@@ -524,7 +534,9 @@ jobs:
           SHARD_ID: ${{ matrix.shard }}
         run: |
           [ -f build/crucible ] && chmod +x build/crucible
-          mapfile -t files < <(python3 -c 'import json,os; print("\n".join(json.loads(os.environ["SHARD_FILES"])))')
+          files_raw=$(python3 -c 'import json,os; files=json.loads(os.environ["SHARD_FILES"]); print("\n".join(files)) if files else None')
+          if [ -n "$files_raw" ]; then mapfile -t files <<< "$files_raw"; else files=(); fi
+          test "${#files[@]}" -gt 0
           .venv-ci/bin/python -m pytest -q -p no:cacheprovider -n auto -o junit_family=xunit1 --junitxml="report-tests-${SHARD_ID}.xml" "${files[@]}"
       - if: github.ref == 'refs/heads/main'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -610,13 +622,14 @@ jobs:
           if [ "$RUN_AFFECTED_CXX" = true ]; then
             export CXX=g++-14
           fi
-          mapfile -t files < <(python3 -c 'import json,os; print("\n".join(json.loads(os.environ["AFFECTED_FILES"])))')
+          files_raw=$(python3 -c 'import json,os; files=json.loads(os.environ["AFFECTED_FILES"]); print("\n".join(files)) if files else None')
+          if [ -n "$files_raw" ]; then mapfile -t files <<< "$files_raw"; else files=(); fi
           test "${#files[@]}" -gt 0
           .venv-ci/bin/python -m pytest -q -p no:cacheprovider -n auto "${files[@]}"
 
   timings:
     if: github.ref == 'refs/heads/main'
-    needs: [cpp, pytest-tests]
+    needs: [pytest-tests]
     runs-on: ubuntu-24.04
     timeout-minutes: 3
     steps:
@@ -628,31 +641,22 @@ jobs:
         id: timings-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: |
-            .ci/timings-tests.json
-            .ci/timings-cpp.json
-          key: ci-timings-v3-${{ github.sha }}
+          path: .ci/timings-tests.json
+          key: ci-timings-tests-v4-${{ github.sha }}
           lookup-only: true
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: report-tests-*
           path: reports/tests
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: report-cpp-*
-          path: reports/cpp
-      - name: Record per-file timings
+      - name: Record per-file pytest timings
         run: |
           node .ci/ci.mjs timings reports/tests/*/report-tests-*.xml --out .ci/timings-tests.json
-          node .ci/ci.mjs timings reports/cpp/*/report-cpp-*.xml --out .ci/timings-cpp.json
-      - name: Save latest test timings
+      - name: Save latest pytest timings
         if: github.ref == 'refs/heads/main' && steps.timings-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: |
-            .ci/timings-tests.json
-            .ci/timings-cpp.json
-          key: ci-timings-v3-${{ github.sha }}
+          path: .ci/timings-tests.json
+          key: ci-timings-tests-v4-${{ github.sha }}
 
   tests-ok:
     needs: [plan, cpp-constraint, cpp, rust-build, rust-clippy, rust-test, rust-asan, pytest-tests, misc-and-reference, affected]

@@ -516,6 +516,7 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
         return Err(m.error(&msg));
     }
     let (kv_idle_seconds, kv_cold_seconds, kv_min_segments) = args.kv_pool_controls().map_err(|msg| m.error(msg))?;
+    let prefill_checkpoint_interval = args.prefill_checkpoint_interval().map_err(|msg| m.error(msg))?;
     let family = hy4_start(m, args)?;
     let caps = family.model.caps();
     let hy4 = family.model == FamilyId::Hy4;
@@ -649,11 +650,19 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
     if args.get("interleave_min_rows").is_none() {
         args.set("interleave_min_rows", Arg::Int(INTERLEAVE_MIN_ROWS));
     }
-    let room = args.str("thinking_answer_room").unwrap_or_default();
-    let room_count = (room != "auto").then(|| decimal(&room)).flatten();
-    if room != "auto" && room_count.is_none_or(|n| n > 262144) {
-        return Err(m.error("--thinking-answer-room must be auto or a token count in [0,262144]"));
-    }
+    let exact_mode = m.s.env("CRUCIBLE_EXACT").is_some_and(|v| v.trim() == "1");
+    let room_count = match args.str("thinking_answer_room") {
+        None => exact_mode.then_some(0),
+        Some(room) if room == "auto" => None,
+        Some(room) => {
+            let n = decimal(&room);
+            if n.is_none_or(|v| v > 262144) {
+                return Err(m.error("--thinking-answer-room must be auto or a token count in [0,262144]"));
+            }
+            n
+        }
+    };
+    let thinking_loop_guard = !exact_mode && args.str("thinking_loop_guard").as_deref() == Some("on");
     let count_text = args.str("default_max_tokens").unwrap_or_default();
     let count = if count_text == MAX_ALL {
         Field::Max
@@ -794,6 +803,14 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
         return Err(m.error(
             "--kv-idle-shrink-seconds, --kv-cold-max-idle-seconds and --kv-min-segments require a paged KV pool",
         ));
+    }
+    if prefill_checkpoint_interval > 0 {
+        if !paged_pool {
+            return Err(m.error("--prefill-checkpoint-interval requires a paged KV pool"));
+        }
+        if m.s.env("CRUCIBLE_EXACT").as_deref().map(str::trim) == Some("1") {
+            return Err(m.error("--prefill-checkpoint-interval cannot be enabled under CRUCIBLE_EXACT=1"));
+        }
     }
     let short_ctx = args.int("short_ctx").unwrap_or(0);
     let streams = args.int("streams");
@@ -1074,6 +1091,9 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
     if kv_min_segments != 0 {
         engine_options.extend(["--kv-min-segments".into(), kv_min_segments.to_string()]);
     }
+    if prefill_checkpoint_interval > 0 {
+        engine_options.extend(["--prefill-checkpoint-interval".into(), prefill_checkpoint_interval.to_string()]);
+    }
     if let Some(h) = host_reserve {
         engine_options.extend(["--host-reserve-mib".into(), h.to_string()]);
     }
@@ -1304,6 +1324,7 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
         per_day,
         max_temp,
         paged_kv_pool: has_cache_at_zero,
+        prefill_checkpoint_interval,
         delay,
         cache_idle,
         mtp_window,
@@ -1325,6 +1346,7 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
         min_thinking,
         stream_tool_calls: args.str("stream_tool_calls").as_deref() == Some("on"),
         end_of_turn_guard: args.str("end_of_turn_guard").as_deref() == Some("on"),
+        thinking_loop_guard,
         tool_call_retry: args.flag("tool_call_retry"),
         max_requests_per_client: args.int("max_requests_per_client").unwrap_or(0),
         allowed_hosts,
@@ -1430,6 +1452,7 @@ struct Plan {
     per_day: Option<i64>,
     max_temp: Option<i64>,
     paged_kv_pool: bool,
+    prefill_checkpoint_interval: i64,
     delay: Option<i64>,
     cache_idle: Option<i64>,
     mtp_window: i64,
@@ -1448,6 +1471,7 @@ struct Plan {
     min_thinking: i64,
     stream_tool_calls: bool,
     end_of_turn_guard: bool,
+    thinking_loop_guard: bool,
     tool_call_retry: bool,
     max_requests_per_client: i64,
     allowed_hosts: Option<crate::hosts::Allowed>,
@@ -1496,6 +1520,7 @@ impl Plan {
             "conversation_cache_mib" => self.conversation_cache_mib,
             "session_replay" => self.session_replay != 0,
             "paged_kv_pool" => self.paged_kv_pool,
+            "prefill_checkpoint_interval" => self.prefill_checkpoint_interval,
             "lookup" => self.lookup,
             "mtp_window" => self.mtp_window,
             "packed_op" => self.packed_op.as_str(),
@@ -1511,6 +1536,7 @@ impl Plan {
             "clamp_max_tokens" => self.clamp_max_tokens,
             "stream_tool_calls" => self.stream_tool_calls,
             "end_of_turn_guard" => self.end_of_turn_guard,
+            "thinking_loop_guard" => self.thinking_loop_guard,
             "tool_call_retry" => self.tool_call_retry,
             "extend_tool_tails" => self.extend_tool_tails,
             "lenient_fields" => self.lenient_fields,
@@ -1654,6 +1680,7 @@ fn serve<S: Startup>(
         .kw("min_thinking_tokens", A::int(p.min_thinking))
         .kw("stream_tool_calls", A::bool(p.stream_tool_calls))
         .kw("end_of_turn_guard", A::bool(p.end_of_turn_guard))
+        .kw("thinking_loop_guard", A::bool(p.thinking_loop_guard))
         .kw("tool_call_retry", A::bool(p.tool_call_retry))
         .kw("max_requests_per_client", A::int(p.max_requests_per_client))
         .kw("vision", obj(&vision))
@@ -2217,6 +2244,7 @@ mod tests {
         engine_options: Vec<String>,
         updates_disabled: Option<bool>,
         answer_room: Option<i64>,
+        thinking_loop_guard: Option<bool>,
         tool_call_retry: Option<bool>,
         cache_mib: Option<i64>,
         max_temp: Option<i64>,
@@ -2241,6 +2269,7 @@ mod tests {
                 engine_options: Vec::new(),
                 updates_disabled: None,
                 answer_room: None,
+                thinking_loop_guard: None,
                 tool_call_retry: None,
                 cache_mib: None,
                 max_temp: None,
@@ -2344,6 +2373,9 @@ mod tests {
             if let Some(A::V(Value::Int(v))) = call.get("thinking_answer_room") {
                 self.answer_room = Some(*v);
             }
+            if let Some(A::V(Value::Bool(v))) = call.get("thinking_loop_guard") {
+                self.thinking_loop_guard = Some(*v);
+            }
             if let Some(A::V(Value::Bool(v))) = call.get("tool_call_retry") {
                 self.tool_call_retry = Some(*v);
             }
@@ -2398,9 +2430,24 @@ mod tests {
 
     #[test]
     fn opt_in_answer_room() {
-        assert_eq!(startup_options(&[], &[]).answer_room, Some(0));
+        assert_eq!(startup_options(&[], &[]).answer_room, None);
+        assert_eq!(startup_options(&[], &[("CRUCIBLE_EXACT", "1")]).answer_room, Some(0));
+        assert_eq!(startup_options(&["--thinking-answer-room", "0"], &[]).answer_room, Some(0));
         assert_eq!(startup_options(&["--thinking-answer-room", "128"], &[]).answer_room, Some(128));
         assert_eq!(startup_options(&["--thinking-answer-room", "auto"], &[]).answer_room, None);
+        assert_eq!(startup_options(&["--thinking-answer-room", "auto"], &[("CRUCIBLE_EXACT", "1")]).answer_room, None);
+    }
+
+    #[test]
+    fn thinking_loop_guard_defaults_and_exact_bypass() {
+        assert_eq!(startup_options(&[], &[]).thinking_loop_guard, Some(true));
+        assert_eq!(startup_options(&["--thinking-loop-guard", "off"], &[]).thinking_loop_guard, Some(false));
+        assert_eq!(startup_options(&["--thinking-loop-guard", "on"], &[]).thinking_loop_guard, Some(true));
+        assert_eq!(startup_options(&[], &[("CRUCIBLE_EXACT", "1")]).thinking_loop_guard, Some(false));
+        assert_eq!(
+            startup_options(&["--thinking-loop-guard", "on"], &[("CRUCIBLE_EXACT", "1")]).thinking_loop_guard,
+            Some(false)
+        );
     }
 
     #[test]
@@ -3803,6 +3850,7 @@ mod tests {
             per_day: None,
             max_temp: None,
             paged_kv_pool: true,
+            prefill_checkpoint_interval: 4096,
             delay: None,
             cache_idle: None,
             mtp_window: 4096,
@@ -3821,6 +3869,7 @@ mod tests {
             min_thinking: 256,
             stream_tool_calls: true,
             end_of_turn_guard: true,
+            thinking_loop_guard: true,
             tool_call_retry: false,
             max_requests_per_client: 0,
             allowed_hosts: Some(vec![("private-proxy.internal".into(), Some("8443".into()))]),
@@ -3872,5 +3921,89 @@ mod tests {
         assert!(matches!(flags.get("crucible_ablate_enabled"), Some(Value::Bool(true))));
         assert!(matches!(flags.get("crucible_nemo_trunk_enabled"), Some(Value::Bool(true))));
         assert!(matches!(flags.get("crucible_pd_config_enabled"), Some(Value::Bool(true))));
+        assert!(matches!(flags.get("prefill_checkpoint_interval"), Some(Value::Int(4096))));
+    }
+
+    #[test]
+    fn prefill_checkpoint_interval_cli_validation_and_forwarding() {
+        let paged_cases: &[(&str, &str)] = &[
+            ("qwen4_moe", r#"{"model_type":"qwen4_moe","hidden_size":2048}"#),
+            ("flashnext", r#"{"model_type":"qwen4_exp"}"#),
+            ("glm", r#"{"model_type":"glm5_next"}"#),
+            ("dsv41", r#"{"model_type":"deepseek_v41","text_config":{"model_type":"deepseek_v41_text"}}"#),
+        ];
+        for &(tag, cfg) in paged_cases {
+            let dir = Scratch::new(&format!("pf-ckpt-{tag}"));
+            std::fs::write(dir.0.join("config.json"), cfg).unwrap();
+            let ckpt = dir.0.to_string_lossy().into_owned();
+
+            // Valid positive multiple of 64 forwards --prefill-checkpoint-interval 4096 and stays paged.
+            let mut spy = SpyStartup::new(vec![
+                "crucible".into(), ckpt.clone(), "--no-update-check".into(), "--no-vision".into(),
+                "--prefill-checkpoint-interval".into(), "4096".into(),
+            ]);
+            assert_eq!(main(&mut spy), Flow::Return(0), "{tag} failed: {}", spy.stderr);
+            assert!(
+                spy.engine_options.windows(2).any(|w| w == ["--prefill-checkpoint-interval", "4096"]),
+                "{tag} missing forwarded flag: {:?}",
+                spy.engine_options
+            );
+
+            // Default (0) omits the flag.
+            let mut spy0 = SpyStartup::new(vec![
+                "crucible".into(), ckpt.clone(), "--no-update-check".into(), "--no-vision".into(),
+            ]);
+            assert_eq!(main(&mut spy0), Flow::Return(0), "{tag} default failed: {}", spy0.stderr);
+            assert!(!spy0.engine_options.iter().any(|a| a == "--prefill-checkpoint-interval"));
+
+            // Non-64 multiple fails closed.
+            let mut spy_bad = SpyStartup::new(vec![
+                "crucible".into(), ckpt.clone(), "--no-update-check".into(), "--no-vision".into(),
+                "--prefill-checkpoint-interval".into(), "100".into(),
+            ]);
+            assert_eq!(main(&mut spy_bad), Flow::Exit(2), "{tag} non-64 should fail");
+
+            // CRUCIBLE_EXACT=1 fails closed.
+            let mut spy_exact = SpyStartup::new(vec![
+                "crucible".into(), ckpt.clone(), "--no-update-check".into(), "--no-vision".into(),
+                "--prefill-checkpoint-interval".into(), "4096".into(),
+            ])
+            .with_env("CRUCIBLE_EXACT", "1");
+            assert_eq!(main(&mut spy_exact), Flow::Exit(2), "{tag} CRUCIBLE_EXACT=1 should fail");
+            assert!(spy_exact.stderr.contains("CRUCIBLE_EXACT=1"), "{}", spy_exact.stderr);
+
+            // --serial fails closed.
+            let mut spy_ser = SpyStartup::new(vec![
+                "crucible".into(), ckpt.clone(), "--no-update-check".into(), "--no-vision".into(),
+                "--serial".into(), "--prefill-checkpoint-interval".into(), "4096".into(),
+            ]);
+            assert_eq!(main(&mut spy_ser), Flow::Exit(2), "{tag} --serial should fail");
+        }
+
+        // QSA split streams (--short-streams 1) disables unified paged KV and rejects positive interval.
+        let qwen_dir = Scratch::new("pf-ckpt-qsa-split");
+        std::fs::write(qwen_dir.0.join("config.json"), r#"{"model_type":"qwen4_moe","hidden_size":2048}"#).unwrap();
+        let mut spy_split = SpyStartup::new(vec![
+            "crucible".into(), qwen_dir.0.to_string_lossy().into_owned(),
+            "--no-update-check".into(), "--no-vision".into(),
+            "--streams".into(), "2".into(), "--short-streams".into(), "1".into(),
+            "--prefill-checkpoint-interval".into(), "4096".into(),
+        ]);
+        assert_eq!(main(&mut spy_split), Flow::Exit(2), "split QSA should fail");
+
+        // Non-paged families (Inkling 2 Mini, Muse-Glimmer) reject positive interval.
+        for &(tag, cfg) in &[
+            ("inkling", r#"{"model_type":"inkling2_loop","eos_token_id":200006}"#),
+            ("muse", r#"{"model_type":"muse_glimmer","text_config":{"model_type":"muse_glimmer_text"}}"#),
+        ] {
+            let dir = Scratch::new(&format!("pf-ckpt-nonpaged-{tag}"));
+            std::fs::write(dir.0.join("config.json"), cfg).unwrap();
+            let mut spy_np = SpyStartup::new(vec![
+                "crucible".into(), dir.0.to_string_lossy().into_owned(),
+                "--no-update-check".into(), "--no-vision".into(),
+                "--prefill-checkpoint-interval".into(), "4096".into(),
+            ]);
+            assert_eq!(main(&mut spy_np), Flow::Exit(2), "{tag} non-paged should fail");
+        }
     }
 }

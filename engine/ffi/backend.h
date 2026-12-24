@@ -97,6 +97,7 @@ struct SessionConfig {
   int state_disk_write_gib_per_day = 300;  // 0 reads only, -1 removes the daily cap.
   int state_disk_max_temp_c = 0;
   int state_disk_write_delay_ms = 0;       // Optional per-page SSD write delay in ms.
+  int prefill_checkpoint_interval = 0;     // 0 => off; positive multiple of 64 => periodic prefill checkpoints.
 };
 
 struct SessionInfo {
@@ -128,6 +129,7 @@ struct OpenRequest {
   StateTenant tenant = kLocalTenant;
   std::string cache_control = "auto";
   int cache_prefix_tokens = 0, shared_prefix_tokens = 0;
+  std::vector<int> cache_breakpoints;
   int slot_context = 0;  // 0 => session default info_.context; >0 => explicit per-slot KV capacity
   int lookup = 0, lookup_min = 8;  // Optional batch-v1 prompt lookup.
   bool ablate = false;

@@ -646,6 +646,18 @@ fn actions() -> Vec<Action> {
             required: false,
         },
         Action {
+            option_strings: vec!["--prefill-checkpoint-interval".into()],
+            dest: "prefill_checkpoint_interval".into(),
+            kind: Kind::Store,
+            convert: Some(to_int),
+            choices: None,
+            default: Arg::None,
+            default_is_str: false,
+            metavar: Some("N".into()),
+            help: Some("Save one mid-prefill checkpoint every N tokens on paged KV pools (0 disables it, default 0). Must be a multiple of 64 up to 1048576. Cannot be used with CRUCIBLE_EXACT=1.".into()),
+            required: false,
+        },
+        Action {
             option_strings: vec!["--cache-idle-minutes".into()],
             dest: "cache_idle_minutes".into(),
             kind: Kind::Store,
@@ -955,10 +967,10 @@ fn actions() -> Vec<Action> {
             kind: Kind::Store,
             convert: None,
             choices: None,
-            default: Arg::Str("0".into()),
-            default_is_str: true,
+            default: Arg::None,
+            default_is_str: false,
             metavar: Some("auto|N".into()),
-            help: Some("Reserve N tokens for the answer. The default is 0 (off). Use auto for the larger of 1024 tokens and 15%% of max_tokens.".into()),
+            help: Some("Reserve N tokens for the answer. The default is auto (the larger of 1024 tokens and 15%% of max_tokens; 0 under CRUCIBLE_EXACT=1). Use 0 to disable.".into()),
             required: false,
         },
         Action {
@@ -1007,6 +1019,18 @@ fn actions() -> Vec<Action> {
             default_is_str: true,
             metavar: None,
             help: Some("An end-of-turn token (<|im_end|> or <|endoftext|>) that the model writes inside its reasoning (16 a reply) or inside an open tool call (4 a reply) is kept as text and generation goes on, as in Halogen. A model that quotes a chat template then does not end its reply there. Chat requests only (default on; off: the token ends the reply, as before).".into()),
+            required: false,
+        },
+        Action {
+            option_strings: vec!["--thinking-loop-guard".into()],
+            dest: "thinking_loop_guard".into(),
+            kind: Kind::Store,
+            convert: None,
+            choices: Some(strings(&["on", "off"])),
+            default: Arg::Str("on".into()),
+            default_is_str: true,
+            metavar: None,
+            help: Some("Guard against runaway loops inside thinking blocks only. Stage 1 suppresses repeated continuation logits while thinking stays open. Stage 2 closes thinking if a hard loop persists. Never intervenes outside thinking. Default on; forced off under CRUCIBLE_EXACT=1.".into()),
             required: false,
         },
         Action {
@@ -1328,6 +1352,14 @@ impl Args {
         }
         // Canonicalize signed zero before serializing the validated interval for the engine.
         Ok((idle.map(f64::abs), cold, segments as u64))
+    }
+    /// Validated periodic prefill checkpoint interval (0 = disabled, or positive multiple of 64 up to 1048576).
+    pub(super) fn prefill_checkpoint_interval(&self) -> Result<i64, &'static str> {
+        let interval = self.int("prefill_checkpoint_interval").unwrap_or(0);
+        if !(0..=1_048_576).contains(&interval) || interval % 64 != 0 {
+            return Err("--prefill-checkpoint-interval must be 0 or a positive multiple of 64 (up to 1048576)");
+        }
+        Ok(interval)
     }
     pub fn flag(&self, dest: &str) -> bool {
         self.get(dest).flag()
