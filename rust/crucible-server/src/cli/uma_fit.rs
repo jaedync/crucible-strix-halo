@@ -2373,6 +2373,9 @@ pub(super) fn write_dsv41_test_sidecar(
 }
 
 #[cfg(test)]
+mod family_golden_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
