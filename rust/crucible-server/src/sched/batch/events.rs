@@ -609,6 +609,7 @@ impl Batch {
         let mut ends: Vec<u64> = finished.iter().chain(dead.iter()).copied().collect();
         ends.sort_unstable();
         ends.dedup();
+        let mut paused = false;
         for event in events {
             let id = as_id(event.get("request_id")).ok_or_else(|| key_error("batch_backend.py: _publish"))?;
             let kind = str_of(&event, "event").unwrap_or_default();
@@ -620,7 +621,10 @@ impl Batch {
                 "opened" => self.publish_opened(id, &event, mono)?,
                 "token" => self.publish_token(id, event, mono)?,
                 "held" => self.entry_mut(id)?.held = Some(mono),
-                "paused" => self.publish_paused(id, mono, ends.len() as u64)?,
+                "paused" => {
+                    self.publish_paused(id, mono, ends.len() as u64)?;
+                    paused = true;
+                }
                 "error" => self.publish_error(id, &event, mono)?,
                 _ => self.publish_done(id, event, mono)?,
             }
@@ -628,6 +632,8 @@ impl Batch {
         for id in ends {
             self.release(id)?;
         }
+        // The pool took a lease with the pages of these ends already free, so it stays full until a later end.
+        self.kv_pool_blocked |= paused;
         Ok(())
     }
 
