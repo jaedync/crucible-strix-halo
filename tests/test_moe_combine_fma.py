@@ -22,14 +22,14 @@ ROOT = Path(__file__).resolve().parents[1]
 
 # Target (relative path, function name, min expected fmaf() calls in body, require fmaf before abl_ys).
 TARGETS = (
-    ("engine/layers/moe_sg_stage.h", "MoeSgStageCombineBlock", 5, True),
+    ("engine/layers/moe_sg_stage.h", "MoeSgStageCombineBlock", 10, True),
     ("engine/layers/moe_rows.h", "MoeRowsCombineKernel", 2, False),
     ("engine/layers/moe_rows.h", "MoeRowsCombineDynKernel", 2, False),
-    ("engine/layers/moe_stage.h", "MoeStageCombine", 5, False),
+    ("engine/layers/moe_stage.h", "MoeStageCombine", 5, True),
 )
 
 FMAF_CALL = re.compile(r"\b(?:std::)?fmaf\s*\(")
-ABL_YS_REF = re.compile(r"\babl_ys\b")
+ABL_YS_BRANCH = re.compile(r"\bif\s*\([^)]*\babl_ys\b")
 UNFUSED_Y_ACCUM = re.compile(r"\by\s*\[\s*\w+\s*\]\s*\+=")
 UNFUSED_H_ACCUM = re.compile(r"\bh\s*\[\s*\w+\s*\]\s*\+=\s*gs\b|\bh\.[xyzw]\s*=\s*hv\b")
 
@@ -103,13 +103,23 @@ def check_combine_body(
     if UNFUSED_H_ACCUM.search(body):
         errors.append(f"{func_name}: found unfused residual h += gs * y update (must use fmaf)")
     if require_fmaf_before_abl_ys:
-        abl_match = ABL_YS_REF.search(body)
-        if not abl_match:
-            errors.append(f"{func_name}: expected abl_ys reference in combine body")
-        elif not fmaf_matches or fmaf_matches[0].start() >= abl_match.start():
-            errors.append(
-                f"{func_name}: explicit fmaf() must precede abl_ys branch so LLVM cannot hoist multiply across CFG"
-            )
+        abl_matches = list(ABL_YS_BRANCH.finditer(body))
+        if not abl_matches:
+            errors.append(f"{func_name}: expected abl_ys branch in combine body")
+        else:
+            # Verify every abl_ys branch (including each if constexpr branch such as !DynK and DynK)
+            # has an explicit fmaf() call after the prior branch boundary and strictly before abl_ys.
+            else_starts = [m.end() for m in re.finditer(r"\belse\b\s*\{", body)]
+            prev_abl_end = 0
+            for idx, abl_match in enumerate(abl_matches):
+                branch_floor = max([prev_abl_end] + [pos for pos in else_starts if pos < abl_match.start()])
+                has_prior_fmaf = any(branch_floor <= m.start() < abl_match.start() for m in fmaf_matches)
+                if not has_prior_fmaf:
+                    errors.append(
+                        f"{func_name}: explicit fmaf() must precede abl_ys branch #{idx + 1} "
+                        "so LLVM cannot hoist multiply across CFG"
+                    )
+                prev_abl_end = abl_match.end()
     return errors
 
 
@@ -153,6 +163,15 @@ class TestMoeCombineFma(unittest.TestCase):
         )
         errs_order = check_combine_body("SyntheticOrder", bad_order, 2, require_fmaf_before_abl_ys=True)
         self.assertTrue(any("abl_ys" in e for e in errs_order), errs_order)
+
+        bad_second_branch = (
+            "{ if constexpr (!DynK) { y[0] = fmaf(wk, v[0], y[0]); if (k == kTopK && a.abl_ys) {} } "
+            "else { if (k == top_k && a.abl_ys) {} y[0] = fmaf(wk, v[0], y[0]); } }"
+        )
+        errs_second = check_combine_body(
+            "SyntheticSecondBranch", bad_second_branch, 2, require_fmaf_before_abl_ys=True
+        )
+        self.assertTrue(any("branch #2" in e for e in errs_second), errs_second)
 
     def test_extract_function_body_skips_forward_declarations(self):
         src = (

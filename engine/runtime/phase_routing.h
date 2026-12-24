@@ -5,11 +5,20 @@
 #include "../layers/moe_routing_config.h"
 
 namespace crucible {
-// Worst-case floor for top_k = 32 phase routes; prime routes (top_k <= 12) reserve at least 4,096 rows
-// inside the shared stage arena (fitting inside the attention view with zero peak arena growth).
+// Worst-case floor for top_k = 32 phase routes; prime routes (top_k <= 12) reserve 12,288 rows on Qwen4
+// (1,404.0 MiB <= 1,723.0 MiB PlanAttention at default launch, 3 x 4,096 grid chunks, 0 extra arena bytes)
+// and 8,192 rows on Flash-Next (0 extra arena bytes across all launches; 16,384 rows fit at default launch).
 inline constexpr int kPhaseMoePrefillRows = 512;
-inline constexpr int kPhasePrimePrefillRows = 4096;
+inline constexpr int kPhasePrimeGridChunkRows = 4096;
+#ifdef QWEN4_MODEL_TARGET
+inline constexpr int kPhasePrimePrefillRows = 3 * kPhasePrimeGridChunkRows;
+#else
+inline constexpr int kPhasePrimePrefillRows = 2 * kPhasePrimeGridChunkRows;
+#endif
 inline constexpr int kPhasePrimeMaxTopK = 12;
+// Tile/PC MoE prefill kernels handle dynamic widths up to 16; reserve plain pg/pu slots up to this width
+// so widths 13..16 keep max_plain >= kPrefillMoeTileRows - 1 and stay on tile/PC MoE kernels.
+inline constexpr int kPhaseTileMaxTopK = 16;
 
 // Maximum prefill rows a dynamic route width can launch inside the allocated MoE stage arena.
 // Keeps chunks aligned to `step` when at least one full step fits so GDN anchors and prefill plans reuse cleanly.

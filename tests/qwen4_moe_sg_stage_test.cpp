@@ -4,6 +4,7 @@
 // Compiles under both -DQWEN4_MODEL_TARGET=1 and Flash-Next (-UQWEN4_MODEL_TARGET).
 #include "../engine/layers/moe_b128_switch.h"
 #include "../engine/layers/moe_chunk_map.h"
+#include "../engine/layers/moe_routing_config.h"
 #include "../engine/switches.h"
 
 #include <algorithm>
@@ -388,6 +389,23 @@ void TestEligibilityAndFallbacks() {
   }
   assert(!MoeSgStageEligible(kMoeB128Stage, 2, 4, 6, 4, false, false, false, false, false, true, false));
   assert(!MoeSgStageEligible(kMoeB128Stage, 2, 4, 6, 4, false, false, false, false, false, false, true));
+
+  // qwen4-fn-02: -prime / runtime top_k override uses MoeSgStageKernel<1,...,DynK=true> at R = 1
+  // across all supported EXL3 (kr, ks) pairs (including ablated passes), and falls back cleanly at R >= 2
+  // or under debug_nonfinite / route_dump / ecount / loop_active / split-routed layers.
+  for (auto [kr, ks] : supported_k) {
+    assert(MoeSgStageEligible(kMoeB128Stage, 1, kr, ks, 4, false, false, false, false, false, false, false, kr, true));
+    assert(MoeSgStageEligible(kMoeB128Stage, 1, kr, ks, 4, false, false, false, false, true, false, false, kr, true));
+    for (int r = 2; r <= kMoeSgStageMaxR; ++r) {
+      assert(!MoeSgStageEligible(kMoeB128Stage, r, kr, ks, 4, false, false, false, false, false, false, false, kr, true));
+    }
+    const int diff_dn = kr == 5 ? 4 : 5;
+    assert(!MoeSgStageEligible(kMoeB128Stage, 1, kr, ks, 4, false, false, false, false, false, false, false, diff_dn, true));
+  }
+  assert(!MoeSgStageEligible(kMoeB128Stage, 1, 4, 6, 4, false, false, false, false, false, false, true, 4, true));
+  assert(!MoeSgStageEligible(kMoeB128Stage, 1, 4, 6, 4, false, false, true, false, false, false, false, 4, true));
+  assert(!MoeSgStageEligible(kMoeB128Stage, 1, 4, 6, 4, false, false, false, true, false, false, false, 4, true));
+  assert(!MoeSgStageEligible(kMoeB128Stage, 1, 4, 6, 4, false, false, false, false, false, true, false, 4, true));
 }
 
 void TestCombineFmaExactContract() {
@@ -452,6 +470,73 @@ void TestCombineFmaExactContract() {
   }
 }
 
+void TestDynRouteThresholdAndAlphaNormParity() {
+  // Verify the Wave32 lane-max threshold reduction (rk == need_k - 1) matches RouteSoftmaxTopKRef
+  // across top_k in {1, 4, 6, 8, 10, 12, 16, 32} and alpha_norm in {0, 1}, including exact ties.
+  std::mt19937 rng(0x44700009u);
+  std::uniform_real_distribution<float> dist(-5.0f, 5.0f);
+  constexpr int kPer = kExperts / 32;
+  for (int top_k : {1, 4, 6, 8, 10, 12, 16, 32}) {
+    for (bool alpha_norm : {false, true}) {
+      const int denom_k = alpha_norm ? kTopK : top_k;
+      const int need_k = std::max(top_k, denom_k);
+      assert(need_k >= 1 && need_k <= 32);
+      for (int trial = 0; trial < 40; ++trial) {
+        std::vector<float> lg(kExperts + 1);
+        for (int e = 0; e <= kExperts; ++e) {
+          lg[e] = (trial % 4 == 0) ? float((int(rng() % 7) - 3)) : dist(rng);  // force ties every 4th trial
+        }
+        std::vector<int> ref_ids(top_k);
+        std::vector<float> ref_wts(top_k);
+        RouteSoftmaxTopKRef(lg.data(), kExperts, top_k, kTopK, alpha_norm, ref_ids.data(), ref_wts.data());
+
+        // Emulate Wave32 MoeSgStageRouteRow<1, true>.
+        float mx[32];
+        for (int lane = 0; lane < 32; ++lane) {
+          float m = lg[lane];
+          for (int j = 1; j < kPer; ++j) m = std::fmax(m, lg[lane + 32 * j]);
+          mx[lane] = m;
+        }
+        float T = -std::numeric_limits<float>::infinity();
+        for (int lane = 0; lane < 32; ++lane) {
+          int rk = 0;
+          for (int j = 0; j < 32; ++j) rk += (mx[j] > mx[lane]) || (mx[j] == mx[lane] && j < lane);
+          if (rk == need_k - 1) T = mx[lane];
+        }
+        std::vector<float> cv;
+        std::vector<int> ci;
+        for (int j = 0; j < kPer; ++j) {
+          for (int lane = 0; lane < 32; ++lane) {
+            const float v = lg[lane + 32 * j];
+            if (v >= T) {
+              cv.push_back(v);
+              ci.push_back(lane + 32 * j);
+            }
+          }
+        }
+        assert(int(cv.size()) >= need_k);
+        std::vector<int> sel(top_k, 0);
+        std::vector<float> top(need_k, 0.f);
+        for (size_t i = 0; i < cv.size(); ++i) {
+          int rank = 0;
+          for (size_t q = 0; q < cv.size(); ++q) rank += (cv[q] > cv[i]) || (cv[q] == cv[i] && ci[q] < ci[i]);
+          if (rank < need_k) {
+            if (rank < top_k) sel[rank] = ci[i];
+            top[rank] = cv[i];
+          }
+        }
+        float sum = 0.f;
+        for (int k = 0; k < denom_k; ++k) sum += std::exp(top[k] - top[0]);
+        for (int k = 0; k < top_k; ++k) {
+          const float w = std::exp(top[k] - top[0]) / sum;
+          assert(sel[k] == ref_ids[k]);
+          assert(std::bit_cast<uint32_t>(w) == std::bit_cast<uint32_t>(ref_wts[k]));
+        }
+      }
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -461,6 +546,7 @@ int main() {
   TestWorkItemScheduleAndCombineCounters();
   TestEligibilityAndFallbacks();
   TestCombineFmaExactContract();
+  TestDynRouteThresholdAndAlphaNormParity();
   std::cout << "qwen4_moe_sg_stage_test: ok\n";
   return 0;
 }

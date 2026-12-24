@@ -21,11 +21,11 @@ void LaunchK7Sg(int mode, int kr, const LinJob* gu, const LinJob* dn, unsigned* 
   }
 }
 
-template <int R>
+template <int R, bool DynK = false>
 void LaunchK7Stage(int mode, int kr, const MoeSgStageArgs& a) {
-  if (kr == 3) MoeSgStageModeLaunch<R, 0, 3, 7>(mode, a);
-  else if (kr == 35) MoeSgStageModeLaunch<R, 0, 35, 7>(mode, a);
-  else if (kr == 4) MoeSgStageModeLaunch<R, 0, 4, 7>(mode, a);
+  if (kr == 3) MoeSgStageModeLaunch<R, 0, 3, 7, DynK>(mode, a);
+  else if (kr == 35) MoeSgStageModeLaunch<R, 0, 35, 7, DynK>(mode, a);
+  else if (kr == 4) MoeSgStageModeLaunch<R, 0, 4, 7, DynK>(mode, a);
   else {
     std::fprintf(stderr, "internal error: MoeSgStage K7 unsupported kr=%d\n", kr);
     std::abort();
@@ -68,7 +68,10 @@ void LaunchMoeSgModeK7Modular(int R, int mode, int kr, const LinJob* gu, const L
 
 void LaunchMoeSgStageModeK7Modular(int R, int mode, int kr, const MoeSgStageArgs& a) {
   switch (R) {
-    case 1: LaunchK7Stage<1>(mode, kr, a); break;
+    case 1:
+      if (a.top_k != kTopK) LaunchK7Stage<1, true>(mode, kr, a);
+      else LaunchK7Stage<1, false>(mode, kr, a);
+      break;
     case 2: LaunchK7Stage<2>(mode, kr, a); break;
     case 3: LaunchK7Stage<3>(mode, kr, a); break;
     case 4: LaunchK7Stage<4>(mode, kr, a); break;

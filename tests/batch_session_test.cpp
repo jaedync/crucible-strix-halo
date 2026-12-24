@@ -2388,15 +2388,17 @@ int main() {
     // routing ablated requests to single-slot Prefill, and keeps FP16 prefill residuals for stock passes.
     {
       // Pure policy checks across all (abl_loaded, abl_request, pass_ablated, loop_loaded, loop_request) combos.
+      // Process-wide --ablate (abl_request=false) allows FP16 residuals on non-ablated passes (MtpWarm)
+      // and homogeneous ablated PrefillBatch, while ablated passes stay FP32.
       assert(crucible::PrefillFp16ResidualAllowed(false, false, false));
       assert(crucible::PrefillFp16ResidualAllowed(true, true, false));
       assert(!crucible::PrefillFp16ResidualAllowed(true, true, true));
-      assert(!crucible::PrefillFp16ResidualAllowed(true, false, false));
+      assert(crucible::PrefillFp16ResidualAllowed(true, false, false));
       assert(!crucible::PrefillFp16ResidualAllowed(true, false, true));
       assert(crucible::PrefillBatchAllowedByAddons(false, false, false, false));
       assert(crucible::PrefillBatchAllowedByAddons(true, true, false, false));
       assert(crucible::PrefillBatchAllowedByAddons(true, true, true, true));
-      assert(!crucible::PrefillBatchAllowedByAddons(true, false, false, false));
+      assert(crucible::PrefillBatchAllowedByAddons(true, false, false, false));
       assert(!crucible::PrefillBatchAllowedByAddons(false, false, true, false));
 
       struct AblateRequestMockEngine : MockEngine {
@@ -2516,6 +2518,231 @@ int main() {
       std::fill_n(helper2.ids.begin(), common, 11);
       s.Open(3, helper2, true);
       assert(e.selected == 1);
+    }
+
+    // qwen4-fn-06: Append with replay == 0 clears from_tail so bulk prefill skips the forced 8-row head
+    // and keeps merged launches; Append with replay > 0 keeps from_tail == true and the 8-row head.
+    {
+      for (const int fake_replay : {0, 2}) {
+        MockEngine e; e.context = 512; e.prefill_rows = 64; e.launch_rows = 256;
+        crucible::BatchSession<MockEngine> s(e, 2);
+        crucible::BatchSpecHooks spec;
+        spec.check = [](const crucible::ServeRequest&) { return std::string(); };
+        spec.open = [](uint64_t, int, const crucible::ServeRequest&, size_t) {};
+        spec.extend = [](uint64_t, int, const crucible::ServeRequest&, size_t) {};
+        spec.chunk = [](uint64_t, size_t, int, bool) {};
+        spec.first = [](uint64_t, int) {};
+        spec.step = [&](uint64_t, int last, size_t, uint64_t) {
+          const int tok = (last + 1) % 16;
+          e.histories[0].push_back(last);
+          return std::vector<int>{tok};
+        };
+        spec.close = [](uint64_t) {};
+        spec.replay = [&](uint64_t) { return fake_replay; };
+        s.SetSpecHooks(spec);
+        auto first = Request(1, 6);
+        first.ids.assign(16, 1);
+        first.pause_at = 2;
+        first.spec = fake_replay > 0 ? 3 : 0;
+        s.Open(1, first, true);
+        auto ev = s.Prefill(1);
+        assert(!ev.empty() && ev[0].token);
+        std::vector<int> thought{*ev[0].token};
+        auto ev2 = fake_replay > 0 ? s.SpecStep(1) : s.Step({1});
+        assert(ev2.size() == 2 && ev2[0].token && ev2[1].held);
+        thought.push_back(*ev2[0].token);
+        auto next = first;
+        next.pause_at = 0;
+        next.max_tokens = 2;
+        next.ids.insert(next.ids.end(), thought.begin(), thought.end());
+        for (int k = 0; k < 99; ++k) next.ids.push_back((k % 12) + 1);
+        e.chunks.clear();
+        e.replays.clear();
+        const auto app = s.Append(1, next);
+        assert(app.size() == 1 && app[0].cached_tokens == 17);
+        std::vector<crucible::BatchEvent> out;
+        while (out.empty()) out = s.Prefill(1);
+        assert(!out.empty() && out[0].token);
+        if (fake_replay == 0) {
+          // 100 new rows merge in one bulk launch (-100) with no 8-row head, while preserving session-replay provenance.
+          assert((e.chunks == std::vector<int>{-100}));
+          assert(out[0].cache_tail);
+        } else {
+          // replay > 0 keeps the 8-row head (with replay == 2) and cache_tail == true.
+          assert(!e.chunks.empty() && e.chunks.front() == 8 && e.replays.front() == 2);
+          assert(out[0].cache_tail);
+        }
+      }
+    }
+
+    // H1 regression: Append with replay == 0 skips the 8-row head and merges bulk chunks while preserving all 5
+    // session-replay invariants (zero Frontier capture, zero Pre save, Grid checkpoints kept, tail_source.replayed,
+    // and done.cache_tail == true / cache_class == "replay").
+    {
+      // Probe 1: live == 64 (exact multiple of step=64 and core_rows=32), exact_resume=true, launch_rows=256.
+      MockEngine e; e.context = 512; e.prefill_rows = 64; e.launch_rows = 256;
+      crucible::BatchSession<MockEngine> s(e, 2);
+      s.SetCoreRows(32);
+      s.SetExactResume(true);
+      int frontier_captures = 0, pre_saves = 0, tail_saves = 0;
+      bool last_tail_replayed = false;
+      crucible::BatchCacheHooks ch;
+      ch.capture = [&](const crucible::ServeRequest&, size_t) { ++frontier_captures; };
+      ch.next_capture = [](const crucible::ServeRequest&, size_t at) { return ((at / 64) + 1) * 64; };
+      ch.checkpoint_save = [](int, int) {};
+      ch.checkpoint_load = [](int, int, const crucible::SlotCheckpoint&) {};
+      ch.pre_saved = [&](int, size_t) { ++pre_saves; };
+      ch.tail = [&](const crucible::ServeRequest&, std::span<const int>, int,
+                    crucible::BatchTailSource src) -> std::optional<crucible::BatchResident> {
+        ++tail_saves;
+        last_tail_replayed = src.replayed;
+        return std::nullopt;
+      };
+      s.SetCacheHooks(ch);
+      auto first = Request(1, 16);
+      first.ids.assign(60, 1);
+      first.pause_at = 5;  // live = 60 + 5 - 1 = 64
+      s.Open(1, first, true);
+      std::vector<int> thought;
+      const auto ev1 = s.Prefill(1);
+      assert(ev1.size() == 1 && ev1[0].token);
+      thought.push_back(*ev1[0].token);
+      for (int step_i = 0; step_i < 4; ++step_i) {
+        const auto evs = s.Step({1});
+        thought.push_back(*evs[0].token);
+      }
+      assert(thought.size() == 5);
+      auto next = first;
+      next.pause_at = 0;
+      next.max_tokens = 1;
+      next.ids.insert(next.ids.end(), thought.begin(), thought.end());
+      for (int k = 0; k < 80; ++k) next.ids.push_back((k % 12) + 1);
+      frontier_captures = 0;
+      pre_saves = 0;
+      tail_saves = 0;
+      e.chunks.clear();
+      const auto app = s.Append(1, next);
+      assert(app.size() == 1 && app[0].cached_tokens == 64);
+      std::vector<crucible::BatchEvent> evs;
+      while (evs.empty()) evs = s.Prefill(1);
+      // Merged bulk launch (81 rows) with no 8-row head, and zero Frontier/Pre contamination.
+      assert((e.chunks == std::vector<int>{-81}));
+      assert(frontier_captures == 0);
+      assert(pre_saves == 0);
+      assert(evs.size() == 2 && evs[1].done && evs[1].cache_tail);
+      assert(tail_saves == 1 && last_tail_replayed);
+
+      // Probe 2: multi-chunk Append (step=64, launch=64, live=17, +150 new tokens -> 2 non-final bulk chunks)
+      // must keep Grid checkpoints on both non-final chunks while skipping the 8-row head.
+      MockEngine e2; e2.context = 512; e2.prefill_rows = 64; e2.launch_rows = 64;
+      crucible::BatchSession<MockEngine> s2(e2, 2);
+      int ckpt_saves = 0;
+      crucible::BatchCacheHooks ch2;
+      ch2.checkpoint_save = [&](int, int) { ++ckpt_saves; };
+      ch2.checkpoint_load = [](int, int, const crucible::SlotCheckpoint&) {};
+      s2.SetCacheHooks(ch2);
+      auto f2 = Request(1, 8);
+      f2.ids.assign(16, 1);
+      f2.pause_at = 2;  // live = 16 + 2 - 1 = 17
+      s2.Open(1, f2, true);
+      std::vector<int> th2;
+      const auto a1 = s2.Prefill(1);
+      th2.push_back(*a1[0].token);
+      const auto a2 = s2.Step({1});
+      th2.push_back(*a2[0].token);
+      auto n2 = f2;
+      n2.pause_at = 0;
+      n2.max_tokens = 2;
+      n2.ids.insert(n2.ids.end(), th2.begin(), th2.end());
+      for (int k = 0; k < 149; ++k) n2.ids.push_back((k % 12) + 1);  // 150 new rows: 64 + 64 + 22
+      e2.chunks.clear();
+      ckpt_saves = 0;
+      const auto app2 = s2.Append(1, n2);
+      assert(app2.size() == 1 && app2[0].cached_tokens == 17);
+      assert(s2.Prefill(1).empty());  // chunk 1 (64 rows) -> Grid save #1
+      assert(ckpt_saves == 1);
+      assert(s2.Prefill(1).empty());  // chunk 2 (64 rows) -> Grid save #2
+      assert(ckpt_saves == 2);
+      const auto fin2 = s2.Prefill(1);  // chunk 3 (22 rows) -> End save #3
+      assert(fin2.size() == 1 && fin2[0].token);
+      assert((e2.chunks == std::vector<int>{-64, -64, -22}));
+    }
+
+    // qwen4-fn-03: PrefillBatch deterministic bucketing across homogeneous ablated spans, -prime
+    // (moe_top_k, moe_alpha_norm) buckets, think_moe_end boundary fallback, and LoRA/steer exclusion.
+    {
+      struct BucketMockEngine : MockEngine {
+        std::map<int, bool> stream_ablate;
+        int cur_k = crucible::kTopK;
+        bool cur_alpha = false;
+        std::vector<std::tuple<bool, int, bool, int>> calls_log;  // (all_ablated, k, alpha, total_rows)
+        bool AblateRequests() const { return true; }
+        bool LoopRequests() const { return true; }
+        int LoopMaxPasses() const { return 2; }
+        void SetStreamAblate(int slot, bool on) { stream_ablate[slot] = on; }
+        void SetStreamLoop(int, int) {}
+        void SetPhaseRouting(int k, bool alpha) {
+          cur_k = k ? k : crucible::kTopK;
+          cur_alpha = k ? (alpha && cur_k != crucible::kTopK) : false;
+        }
+        int PhaseMoePrefillRows(int width) const { return width == 12 ? 40 : 1024; }
+        std::vector<int> PrefillBatch(const std::vector<PrefillSpan>& spans) {
+          assert(spans.size() >= 2);
+          const bool abl0 = stream_ablate[spans[0].stream];
+          int total = 0;
+          for (const auto& sp : spans) {
+            assert(stream_ablate[sp.stream] == abl0);
+            total += sp.rows;
+          }
+          calls_log.emplace_back(abl0, cur_k, cur_alpha, total);
+          return MockEngine::PrefillBatch(spans);
+        }
+      };
+      BucketMockEngine e; e.context = 512; e.prefill_rows = 256; e.launch_rows = 1024;
+      crucible::BatchSession<BucketMockEngine> s(e, 12);
+
+      // 2 stock + 2 ablated + 2 prime(12, alpha=1) + 2 prime(12, alpha=0) + 1 crossing think_moe_end + 1 looped
+      auto mk = [](int tok, int len) {
+        auto r = Request(tok, 3);
+        r.ids.assign(size_t(len), tok);
+        return r;
+      };
+      auto r_s1 = mk(1, 16), r_s2 = mk(2, 16);
+      auto r_a1 = mk(3, 16), r_a2 = mk(4, 16);
+      for (auto* r : {&r_a1, &r_a2}) {
+        r->ablate = 1;
+        r->addons = crucible::AddonSet::Make({.ablate = true});
+        r->tenant = crucible::DeriveAddonTenant(r->base_tenant, r->addons);
+      }
+      auto r_p1 = mk(5, 16), r_p2 = mk(6, 16);
+      for (auto* r : {&r_p1, &r_p2}) {
+        r->think_moe_top_k = 12; r->think_moe_alpha_norm = true; r->in_thinking = true; r->think_end_id = 99;
+      }
+      auto r_q1 = mk(7, 16), r_q2 = mk(8, 16);
+      for (auto* r : {&r_q1, &r_q2}) {
+        r->think_moe_top_k = 12; r->think_moe_alpha_norm = false; r->in_thinking = true; r->think_end_id = 99;
+      }
+      auto r_cross = mk(9, 20);
+      r_cross.think_moe_top_k = 12; r_cross.think_moe_alpha_norm = true; r_cross.think_moe_end = 12;
+      r_cross.think_end_id = 99;
+      auto r_loop = mk(10, 16);
+      r_loop.loop_passes = 2;
+      r_loop.addons = crucible::AddonSet::Make({.loop_passes = 2});
+      r_loop.tenant = crucible::DeriveAddonTenant(r_loop.base_tenant, r_loop.addons);
+
+      s.Open(1, r_s1, true); s.Open(2, r_s2, true);
+      s.Open(3, r_a1, true); s.Open(4, r_a2, true);
+      s.Open(5, r_p1, true); s.Open(6, r_p2, true);
+      s.Open(7, r_q1, true); s.Open(8, r_q2, true);
+      s.Open(9, r_cross, true); s.Open(10, r_loop, true);
+
+      const auto evs = s.PrefillBatch({1, 2, 3, 4, 5, 6, 7, 8, 9, 10});
+      assert(evs.size() == 10);
+      assert(e.calls_log.size() == 4);
+      assert((e.calls_log[0] == std::tuple{false, crucible::kTopK, false, 32}));
+      assert((e.calls_log[1] == std::tuple{true, crucible::kTopK, false, 32}));
+      assert((e.calls_log[2] == std::tuple{false, 12, true, 32}));
+      assert((e.calls_log[3] == std::tuple{false, 12, false, 32}));
     }
   }
 }

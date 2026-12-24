@@ -21,11 +21,11 @@ void LaunchK8Sg(int mode, int kr, const LinJob* gu, const LinJob* dn, unsigned* 
   }
 }
 
-template <int R>
+template <int R, bool DynK = false>
 void LaunchK8Stage(int mode, int kr, const MoeSgStageArgs& a) {
-  if (kr == 4) MoeSgStageModeLaunch<R, 0, 4, 8>(mode, a);
-  else if (kr == 5) MoeSgStageModeLaunch<R, 0, 5, 8>(mode, a);
-  else if (kr == 6) MoeSgStageModeLaunch<R, 0, 6, 8>(mode, a);
+  if (kr == 4) MoeSgStageModeLaunch<R, 0, 4, 8, DynK>(mode, a);
+  else if (kr == 5) MoeSgStageModeLaunch<R, 0, 5, 8, DynK>(mode, a);
+  else if (kr == 6) MoeSgStageModeLaunch<R, 0, 6, 8, DynK>(mode, a);
   else {
     std::fprintf(stderr, "internal error: MoeSgStage K8 unsupported kr=%d\n", kr);
     std::abort();
@@ -68,7 +68,10 @@ void LaunchMoeSgModeK8Modular(int R, int mode, int kr, const LinJob* gu, const L
 
 void LaunchMoeSgStageModeK8Modular(int R, int mode, int kr, const MoeSgStageArgs& a) {
   switch (R) {
-    case 1: LaunchK8Stage<1>(mode, kr, a); break;
+    case 1:
+      if (a.top_k != kTopK) LaunchK8Stage<1, true>(mode, kr, a);
+      else LaunchK8Stage<1, false>(mode, kr, a);
+      break;
     case 2: LaunchK8Stage<2>(mode, kr, a); break;
     case 3: LaunchK8Stage<3>(mode, kr, a); break;
     case 4: LaunchK8Stage<4>(mode, kr, a); break;
