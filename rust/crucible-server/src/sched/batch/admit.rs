@@ -65,11 +65,19 @@ impl Batch {
         self.slot_for(job).filter(|&slot| !self.paused_blocks_slot(slot))
     }
 
+    /// A job without a free slot does not wait on its disk read. That wait starts again with the next free slot.
+    fn forget_slot_wait(&mut self, job: &Arc<SchedJob>) {
+        if let Some(record) = self.staging.get_mut(&job.key()) {
+            record.slot_from = None;
+        }
+    }
+
     fn try_admit_pd_retry(&mut self, job: &Arc<SchedJob>, looped_blocked: &mut bool) -> SchedResult<CandidateOutcome> {
         if self.compile_waits.get(&job.key()).is_some_and(|w| self.mono() < w.1) {
             return Ok(CandidateOutcome::Skip);
         }
         let Some(slot) = self.try_select_slot(job, looped_blocked) else {
+            self.forget_slot_wait(job);
             return Ok(CandidateOutcome::Skip);
         };
         let retry = self.pd_retries.remove(&job.key()).expect("retry is owned by the worker");
@@ -157,7 +165,9 @@ impl Batch {
         }
         if let Some(wait) = self.compile_waits.get(&job.key()).copied() {
             // A turn whose grammar compiles opens again at its time; until then a later turn may take a free slot.
-            if self.mono() < wait.1 {
+            // admit_successor opens a continuation that has a kept slot.
+            let keeps = job.after.as_ref().is_some_and(|first| self.kept.contains_key(&first.key()));
+            if keeps || self.mono() < wait.1 {
                 return Ok(CandidateOutcome::Skip);
             }
             return Ok(match self.try_select_slot(job, looped_blocked) {
@@ -166,6 +176,7 @@ impl Batch {
             });
         }
         let Some(slot) = self.try_select_slot(job, looped_blocked) else {
+            self.forget_slot_wait(job);
             return Ok(CandidateOutcome::Skip);
         };
         // Size/heat-aware slot protection: if admitting this cold/helper job would evict a hot large
@@ -397,6 +408,8 @@ impl Batch {
         })?;
         self.free_contexts.remove(index);
         let already = pj.generated_tokens.len() as i64;
+        // The siblings of a leader that paused in its prompt still wait to copy it (fork.rs).
+        let children = if already == 0 { self.fork_children(&pj.job) } else { 0 };
         let mut entry = LiveRequest::new(pj.job.clone());
         entry.already_emitted = already;
         entry.original_prompt_len = pj.original_prompt_len;
@@ -413,6 +426,9 @@ impl Batch {
         self.resuming_job = Some(pj);
         self.sync_count();
         let mut payload = crate::dict! {"op" => "open", "request_id" => id_value(id)};
+        if children != 0 {
+            payload.insert("fork_children".into(), Value::Int(children as i64));
+        }
         let prompt = resumed_payload.prompt.as_ref().filter(|_| self.command_stub.is_none());
         if prompt.is_none() {
             payload.insert("request".into(), Value::Dict((*resumed_payload).clone()));
@@ -439,6 +455,9 @@ impl Batch {
         if now - first > constraint::COMPILE_WAIT_SECONDS {
             self.deliver(&job, error_event(constraint::COMPILE_TIMEOUT))?;
             self.forget_job(&job);
+            // As in release(): a request ended, and the slot can come from a closed first job.
+            self.kv_pool_blocked = false;
+            self.completion_epoch = self.completion_epoch.saturating_add(1);
             return Ok(());
         }
         self.compile_waits.insert(job.key(), (first, now + constraint::COMPILE_POLL_SECONDS));
@@ -695,6 +714,9 @@ impl Batch {
                 return Ok(true);
             }
             if let (true, Some(follow)) = (queued, follow) {
+                if self.compile_waits.get(&follow.key()).is_some_and(|wait| now < wait.1) {
+                    continue;
+                }
                 let reserved = first.loop_banks_needed();
                 let need_banks = follow.loop_banks_needed();
                 if self.loop_pass_banks > 0 && need_banks > reserved.saturating_add(self.free_loop_banks()) {
@@ -728,9 +750,23 @@ impl Batch {
                         self.free_contexts.push(chosen);
                     }
                 }
-                return self.open_waiting(&follow, chosen, None);
+                let opened = self.open_waiting(&follow, chosen, None)?;
+                self.keep_while_compiling(first, &follow, chosen);
+                return Ok(opened);
             }
         }
         Ok(false)
+    }
+
+    /// The open of a continuation gave its slot back because the grammar compiles. Keep the slot for the next open: a full
+    /// pool stops usual admission, and the client of this reply already has its first part.
+    fn keep_while_compiling(&mut self, first: Arc<SchedJob>, follow: &Arc<SchedJob>, slot_context: i64) {
+        if !self.compile_waits.contains_key(&follow.key()) {
+            return;
+        }
+        if let Some(index) = self.free_contexts.iter().position(|context| *context == slot_context) {
+            self.free_contexts.remove(index);
+            self.kept.insert(first.key(), (first, slot_context, self.mono()));
+        }
     }
 }

@@ -707,7 +707,7 @@ impl Harness {
                 );
                 // _work: the error fails the backend and closes it; the finally block clears the worker state.
                 if !self.shared.closed.is_set() {
-                    self.shared.set_fatal(WORKER_FAILED);
+                    self.shared.set_fatal_if_unset(WORKER_FAILED);
                     self.shared.close_jobs();
                     if let Err(e) = self.link.shutdown(0.0, self.shared.sink.as_ref()) {
                         panic!("shutdown: {e}");
@@ -835,7 +835,10 @@ impl Harness {
         for job in &b.siblings {
             let leader = job.fork_of.as_ref().and_then(std::sync::Weak::upgrade).expect("a leader");
             let prefills = b.active.values().any(|e| Arc::ptr_eq(&e.job, &leader) && !e.ready);
-            assert!(prefills || b.waiting.iter().any(|j| Arc::ptr_eq(j, &leader)), "a sibling waits for nobody");
+            // A leader that paused in its prompt runs the prompt again, and its siblings copy it then.
+            let paused = b.paused.iter().any(|p| Arc::ptr_eq(&p.job, &leader) && p.generated_tokens.is_empty());
+            let waits = b.waiting.iter().any(|j| Arc::ptr_eq(j, &leader));
+            assert!(prefills || paused || waits, "a sibling waits for nobody");
         }
         // A preempted request goes first, but one that waits for its answer stops nobody.
         let stopped = b.paused.iter().any(|p| p.job.think_cap_value() != Some(p.generated_tokens.len() as i64));
