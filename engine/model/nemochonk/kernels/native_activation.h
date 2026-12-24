@@ -41,16 +41,13 @@ __device__ __forceinline__ uint32_t Peer(uint32_t v) {
 }
 
 // Activations of a prompt pass. Values: blocks of 64 columns by the rows of all routes, one byte each. Scales: 128
-// bytes for each row, one for each group of 32 columns. A value is float(code << 20) * 2^(scale - 8). Live: 128
-// words for each tile, one bit for each column that is not zero in all rows of the tile.
+// bytes for each row, one for each group of 32 columns. A value is float(code << 20) * 2^(scale - 8).
 struct Bytes {
   static constexpr int kStrip = 64, kGroup = 32, kGroups = 4096 / kGroup;
   uint8_t *values, *scales;
-  uint32_t* live;
   __device__ __forceinline__ static Bytes At(uint16_t* panel, int slots) {
     auto* const p = reinterpret_cast<uint8_t*>(panel);
-    auto* const scales = p + size_t(slots) * 4096;
-    return {p, scales, reinterpret_cast<uint32_t*>(scales + size_t(slots) * kGroups)};
+    return {p, p + size_t(slots) * 4096};
   }
 };
 
@@ -95,9 +92,9 @@ __device__ __forceinline__ bool RowFloors(uint32_t (&p)[4], uint32_t& own, int l
 }
 
 // The activation, group rounding and store of the 16 rows by 32 columns of a wave.
-// values and scales: those of row first and of the first column. live collects the codes of the two columns of a lane.
+// values and scales: those of row first and of the first column.
 __device__ __forceinline__ void StoreGroup(Bytes y, const linear::Float8 (&acc)[2], int first, int span, int lane,
-                                           const Table& table, uint32_t (&live)[2]) {
+                                           const Table& table) {
   uint32_t value[2][8], floors[4], own;
 #pragma unroll
   for (int i = 0; i < 8; ++i) {
@@ -120,7 +117,6 @@ __device__ __forceinline__ void StoreGroup(Bytes y, const linear::Float8 (&acc)[
 #pragma unroll
       for (int c = 0; c < 2; ++c) {
         const uint32_t code = Code(format::Expand(linear::RoundActivated(uint16_t(value[c][i]), biased)), inverse);
-        live[c] |= code;
         y.values[i * 128 + c * 16] = uint8_t(code);
       }
       if (!lane) y.scales[i * 2 * Bytes::kGroups] = uint8_t(scale);
@@ -143,7 +139,6 @@ __device__ __forceinline__ void StoreGroup(Bytes y, const linear::Float8 (&acc)[
       const float power = __int_as_float(max(int(__float_as_uint(x) & 0x7f800000u), floor));
       const float sum = fmaf(power, 0x1p20f, x);
       const uint32_t code = Code(fmaf(power, -0x1p20f, sum), inverse);
-      live[c] |= code;
       y.values[i * 128 + c * 16] = uint8_t(code);
     }
   }

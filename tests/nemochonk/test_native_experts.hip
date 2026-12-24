@@ -228,10 +228,7 @@ static __global__ void EpilogueKernel(const float* acc, uint16_t* expected, nati
   linear::StoreGroup(expected + (size_t(blockIdx.x) * 16 + row) * 64 + lane, v, row, span, lane, activation);
   got.values += (size_t(blockIdx.x) * 16 + row) * 64 + lane;
   got.scales += (size_t(blockIdx.x) * 16 + row) * native_activation::Bytes::kGroups;
-  uint32_t live[2] = {};
-  native_activation::StoreGroup(got, v, row, span, lane, native_activation::Table(activation), live);
-  const uint32_t low = uint32_t(__ballot(live[0] != 0)), high = uint32_t(__ballot(live[1] != 0));
-  if (t == 0) got.live[blockIdx.x] = ((low | low >> 16) & 0xffffu) | (high | high >> 16) << 16;
+  native_activation::StoreGroup(got, v, row, span, lane, native_activation::Table(activation));
 }
 
 // The decode of W2: the BF16 values of each row, two for each thread.
@@ -262,27 +259,17 @@ void CheckEpilogue(const Buffer<uint16_t>& activation) {
   for (int span : {1, 7, 16}) {
     Buffer<uint16_t> expected(kRows * 64);
     Buffer<uint8_t> values(kRows * 64), scales(kRows * kGroups);
-    Buffer<uint32_t> live(kBlocks), decoded(kRows * 16);
+    Buffer<uint32_t> decoded(kRows * 16);
     Poison(expected);
     Poison(values);
     Poison(scales);
-    EpilogueKernel<<<kBlocks, 32>>>(acc.ptr, expected.ptr, {values.ptr, scales.ptr, live.ptr}, activation.ptr, span);
+    EpilogueKernel<<<kBlocks, 32>>>(acc.ptr, expected.ptr, {values.ptr, scales.ptr}, activation.ptr, span);
     NK_CHECK(hipGetLastError());
-    DecodeKernel<<<kBlocks, 256>>>({values.ptr, scales.ptr, live.ptr}, decoded.ptr);
+    DecodeKernel<<<kBlocks, 256>>>({values.ptr, scales.ptr}, decoded.ptr);
     NK_CHECK(hipGetLastError());
     const auto e = expected.Get();
     const auto d = decoded.Get();
     const auto v = values.Get(), s = scales.Get();
-    const auto columns = live.Get();
-    for (int b = 0; b < kBlocks; ++b) {
-      uint32_t want = 0;
-      for (int i = 0; i < span * 32; ++i)
-        if (e[(size_t(b) * 16 + i / 32) * 64 + i % 32]) want |= 1u << (i % 32);
-      if (columns[b] != want) {
-        std::fprintf(stderr, "FAIL live columns span=%d block=%d: got=%08x expected=%08x\n", span, b, columns[b], want);
-        std::exit(1);
-      }
-    }
     for (size_t r = 0; r < kRows; ++r) {
       const bool live = int(r % 16) < span;
       for (size_t c = 0; c < 64; ++c) {
@@ -432,25 +419,12 @@ void CheckEndToEndRows(const ExpertWeightsFixture& wf, const Buffer<uint16_t>& d
   std::printf("PASS %s (bitwise + canary)\n", tag.c_str());
 }
 
-// Tiles whose stored mask of live columns differs from the stored activations.
-static __global__ void CompareLive(const Tile* tiles, uint16_t* panel, int slots, unsigned* differ) {
-  const Tile tile = tiles[blockIdx.x];
-  if (!tile.span || tile.expert == kExperts) return;
-  const auto mid = native_activation::Bytes::At(panel, slots);
-  const int c = blockIdx.y * 32 + threadIdx.x;
-  unsigned any = 0;
-  for (int r = 0; r < tile.span; ++r) any |= mid.values[(size_t(c / 64) * slots + tile.first + r) * 64 + c % 64];
-  const uint32_t word = mid.live[size_t(blockIdx.x) * native_activation::Bytes::kGroups + c / 32];
-  if ((word >> (c % 32) & 1) != (any != 0)) atomicAdd(differ, 1);
-  if (!any) atomicAdd(differ + 1, 1);
-}
-
 static __global__ void CopyWords(const uint32_t* from, uint32_t* to, size_t words) {
   for (size_t i = size_t(blockIdx.x) * 256 + threadIdx.x; i < words; i += size_t(gridDim.x) * 256) to[i] = from[i];
 }
 
 // The layers of a prompt pass use the same buffers one after the other, and the host does not wait between them.
-// Most columns have no live row.
+// Most columns are zero in all rows of an expert.
 void CheckLayers(const Buffer<uint16_t>& d_act, int rows) {
   constexpr int kLayers = 8;
   const ExpertWeightsFixture wf(true);
@@ -462,7 +436,6 @@ void CheckLayers(const Buffer<uint16_t>& d_act, int rows) {
   Buffer<float> d_out32(size_t(slots) * kLatent), d_mix(size_t(rows) * kLatent);
   const Buffer<float> d_w(std::vector<float>(slots, 0.25f));
   const Buffer<uint16_t> d_gain(std::vector<uint16_t>(kLatent, format::Bfloat(1.f)));
-  const Buffer<unsigned> differ(std::vector<unsigned>(2, 0));
   std::vector<int> h_ids(size_t(slots) * kLayers);
   for (int& e : h_ids) e = rng() % 3 ? int(rng() % kExperts) : int(rng() % 16);
   std::vector<float> h_down(size_t(rows) * kLatent * kLayers);
@@ -480,10 +453,7 @@ void CheckLayers(const Buffer<uint16_t>& d_act, int rows) {
     NK_CHECK(ne::PrefillExpertsAndMixPanel(wf.table.ptr, d_ids.ptr + size_t(i) * slots, d_w.ptr, d_gain.ptr, down(i),
                                            d_mid.ptr, d_out16.ptr, got.ptr + i * panel, d_act.ptr, d_tiles.ptr,
                                            d_perm.ptr, d_ord.ptr, rows));
-    CompareLive<<<dim3(bound, kInner / 32), 32>>>(d_tiles.ptr, d_mid.ptr, slots, differ.ptr);
-    NK_CHECK(hipGetLastError());
   }
-  const auto count = differ.Get();
   const auto got_host = got.Get();
   size_t bad = 0;
   for (int i = 0; i < kLayers; ++i) {
@@ -502,9 +472,8 @@ void CheckLayers(const Buffer<uint16_t>& d_act, int rows) {
     if (here) std::printf("  layer %d: %zu of %zu differ\n", i, here, panel);
     bad += here;
   }
-  const bool ok = !bad && !count[0] && count[1];
-  std::printf("%s layers rows=%d: %zu values differ, %u masks differ, %u dead columns\n", ok ? "PASS" : "FAIL", rows, bad,
-              count[0], count[1]);
+  const bool ok = !bad;
+  std::printf("%s layers rows=%d: %zu values differ\n", ok ? "PASS" : "FAIL", rows, bad);
   layers_ok &= ok;
 }
 }  // namespace

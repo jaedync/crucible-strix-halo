@@ -193,7 +193,6 @@ __device__ __forceinline__ void PairFirst(const Experts& a, int index, int part,
   }
   const native_activation::Table activation(a.activation);
   const auto mid = native_activation::Bytes::At(a.mid, a.slots);
-  uint32_t live[2] = {};
 #pragma unroll
   for (int m = 0; m < groups; ++m) {
     const int r = 16 * m + t / 16 % 2, c = first + c0;
@@ -201,12 +200,8 @@ __device__ __forceinline__ void PairFirst(const Experts& a, int index, int part,
     auto at = mid;
     at.values += (size_t(c / 64) * a.slots + tile.first + r) * 64 + c % 64;
     at.scales += size_t(tile.first + r) * native_activation::Bytes::kGroups + c / 32;
-    native_activation::StoreGroup(at, acc[m], r, span, t & 15, activation, live);
+    native_activation::StoreGroup(at, acc[m], r, span, t & 15, activation);
   }
-  const uint32_t low = uint32_t(__ballot(live[0] != 0)), high = uint32_t(__ballot(live[1] != 0));
-  if (t % 32 == 0)
-    mid.live[size_t(index) * native_activation::Bytes::kGroups + (first + c0) / 32] =
-        ((low | low >> 16) & 0xffffu) | (high | high >> 16) << 16;
 }
 
 // Tiles: 2 for the pairs, 1 for the tiles without a partner. Each launch skips the work of the other one. The waves of

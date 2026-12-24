@@ -5,7 +5,8 @@
 // takes 24,576 clocks of WMMA. Here a wave owns eight rows and visits only the pairs of inputs that are live in one
 // of them. V_DOT2_F32_BF16 adds one pair to 32 outputs of one row, and rounds as one step of
 // V_WMMA_F32_BF16_16X16X16 does. The steps stay in their order and a pair of zeros adds nothing, so every output bit
-// is that of PackedW2Bf16Kernel.
+// is that of PackedW2Bf16Kernel. The rounding can depend on the weight of a zero input, so a wave always reads both
+// weights of a pair.
 #pragma once
 
 #include "native_expert_pair.h"
@@ -39,22 +40,21 @@ struct SparseWeights {
   int wave, first, half, group;
   uint32_t raw[4], code;
 
-  // Another group of four waves rests in each step.
-  __device__ __forceinline__ int Slot(int step) const { return (wave + 4 * step) & (Waves - 1); }
+  // Waves without a slot rest. The turn spreads the decode steps of a wave: 0, 2 and 5 of 8 steps for 32 waves.
+  __device__ __forceinline__ int Slot(int step) const {
+    constexpr int kTurn = Waves == 32 ? 20 : 4;
+    return (wave + kTurn * step) & (Waves - 1);
+  }
 
-  // live: the 32 inputs of the step, in pairs that are not zero in all rows of the tile. The weights of the others
-  // stay in memory: their address is out of range, and such a load returns zero.
-  __device__ __forceinline__ void Read(int step, uint32_t live) {
+  __device__ __forceinline__ void Read(int step) {
     const int slot = Slot(step);
     if (slot >= kSlots) return;
     const int at = first + slot / 4 * 128, line = at / w2::kLineRows, column = at % w2::kLineRows;
     const uint32_t lane = half * 4 * w2::kLineBytes + group * 4;
     const uint32_t from = w2::Offset(line, step * 32 + slot % 4 * 8) + column / 2;
-    const uint32_t dead = ~(live >> (slot % 4 * 8 + half * 4));
 #pragma unroll
     for (int i = 0; i < 4; ++i)
-      raw[i] = __builtin_amdgcn_raw_buffer_load_b32(weight, (dead << (31 - i) & 0x80000000u) | (lane + i * w2::kLineBytes),
-                                                    from, kCacheDefault);
+      raw[i] = __builtin_amdgcn_raw_buffer_load_b32(weight, lane + i * w2::kLineBytes, from, kCacheDefault);
     code = __builtin_amdgcn_raw_buffer_load_b32(
         scale, group * 32, (((line * 8 + step % 8) * 32 + column / 8) * 8 + step / 16) * 4, kCacheDefault);
   }
@@ -130,14 +130,6 @@ __attribute__((amdgpu_waves_per_eu(8))) static __global__ void __launch_bounds__
   using native_activation::Bytes;
   const Bytes mid = Bytes::At(a.mid, a.slots);
   const uint32_t strip = uint32_t(a.slots) * Bytes::kStrip;  // 64 inputs of every route.
-  const uint32_t* const live_words = mid.live + size_t(blockIdx.y) * Bytes::kGroups;
-  // A dot product reads a pair of inputs, and its rounding can depend on the weight of an input that is zero. The
-  // weights of a pair stay in memory only if both inputs are zero in all rows.
-  auto live_inputs = [&](int step) {
-    const uint32_t live = live_words[step] | (kPair ? live_words[step + Bytes::kGroups] : 0u);
-    const uint32_t pairs = (live | live >> 1) & 0x55555555u;
-    return pairs | pairs << 1;
-  };
   const auto input = StreamRsrc(reinterpret_cast<const uint32_t*>(mid.values), strip * (w2::kIn / Bytes::kStrip));
   const auto scales = StreamRsrc(reinterpret_cast<const uint32_t*>(mid.scales), uint32_t(a.slots) * Bytes::kGroups);
   const uint32_t input_lane = uint32_t(row0 + lane / 16) * Bytes::kStrip + lane % 16 * 2;
@@ -155,9 +147,9 @@ __attribute__((amdgpu_waves_per_eu(8))) static __global__ void __launch_bounds__
     }
   };
   float acc[kRows][kWords] = {};
-  weights.Read(0, live_inputs(0));
+  weights.Read(0);
   weights.Decode(0, lds);
-  weights.Read(1, live_inputs(1));
+  weights.Read(1);
   read(0);
   linear::PanelSync();
 #pragma unroll 1
@@ -168,7 +160,7 @@ __attribute__((amdgpu_waves_per_eu(8))) static __global__ void __launch_bounds__
     if (step + 1 < kSteps) {
       read(step + 1);
       weights.Decode(step + 1, lds);
-      if (step + 2 < kSteps) weights.Read(step + 2, live_inputs(step + 2));
+      if (step + 2 < kSteps) weights.Read(step + 2);
     }
     if (live > 0) {
 #pragma unroll
