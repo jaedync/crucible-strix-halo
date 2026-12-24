@@ -5,7 +5,7 @@ These documents are part of the public source tree.
 | Document | Content |
 |---|---|
 | [QUICKSTART.md](QUICKSTART.md) | One-command install, interactive setup, host checks, and systemd service |
-| [models/nemochonk.md](models/nemochonk.md) | Run NemoChonk Nano (Mistral 5 Nano): install, serve, `-prime`, `--ablate`, and `full-k54` sidecar |
+| [models/nemochonk.md](models/nemochonk.md) | Run NemoChonk Nano (Mistral 5 Nano): install, serve, `-prime`, `--ablate`, `full-k54`, `--dflash`, and `--dflash-tree` |
 | [models/qwen4.md](models/qwen4.md) | Run Qwen 4 35B-A3B: packs, serve, `-prime`, and optional sidecars |
 | [models/flash-next.md](models/flash-next.md) | Run Qwen 3.8 Flash Next: packs, serve, `-prime`, `--abliterated`, and `--ngram16` |
 | [models/glm5.md](models/glm5.md) | Run GLM 5.3 Flash: packs, serve, and client test |

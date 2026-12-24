@@ -5,9 +5,11 @@
 // and exact schema_version: 1 KvPoolStatusJson contract.
 #include "../engine/gfx1151/limits.h"
 #include "../engine/layers/cache_storage.h"
+#include "../engine/model/flashnext/fixed_state.h"
 #include "../engine/runtime/ablate_request.h"
 #include "../engine/runtime/kv_page_pool.h"
 #include "../engine/runtime/qwen4_kv_pool.h"
+#include "../engine/runtime/retained_prefix.h"
 #include "../engine/serve/batch_serve_loop.h"
 #include "batch_mock_engine.h"
 
@@ -2936,12 +2938,19 @@ static void TestPagedPrefillCutAndNearEndReuse() {
   CHECK(pb.size() == 2 && engine.prefill_batch_calls == batch_before + 1);
   CHECK(engine.prefill_batch_widths.back() == 720);
   CHECK((engine.prefill_batch_predicts.back() == std::vector<bool>{false, true}));
-  // Sibling Request 4 immediately hits the 320-token shared checkpoint persisted by req3!
+  // Sibling diverging after the 320-token shared prefix hits the 320-token checkpoint persisted
+  // by PrefillBatch; a sibling diverging at the last token also hits the 384-token solo tail_cut
+  // checkpoint persisted by req3's 80-token fallback.
   ServeRequest req4 = req3;
-  req4.ids.back() = 9999;
+  req4.ids[320] = 9999;
   auto ev4 = session.Open(4, req4, true);
   CHECK(ev4.size() == 1 && ev4[0].cached_tokens == 320);
   session.Close(4);
+  ServeRequest req4_tail = req3;
+  req4_tail.ids.back() = 9999;
+  auto ev4_tail = session.Open(6, req4_tail, true);
+  CHECK(ev4_tail.size() == 1 && ev4_tail[0].cached_tokens == 384);
+  session.Close(6);
   session.Close(5);
   session.Close(3);
 }
@@ -3189,6 +3198,489 @@ static void TestResidentCheckpointLruPromotionUnderBurst() {
   ctrl.ReleaseSlot(0, 128, /*keep_in_cache=*/false);
 }
 
+// Solo multi-turn Qwen4 session adding 128..512 tokens per turn saves a recurrent checkpoint at
+// each 64-token boundary (< prompt_len with > kMaxRows tail), while multi-request PrefillBatch
+// keeps the 1024-token floor so short prompts stay batched in one launch.
+static void TestSingleStreamShortTurnTailCutAndMultiTurnReuse() {
+  QsaKvPoolOptions opts;
+  opts.max_slots = 4;
+  opts.pages_per_segment = 64;
+  opts.min_segments = 2;
+  opts.max_segments = 4;
+  opts.page_payload_bytes = opts.page_budget_bytes = 64;
+  opts.recurrent_checkpoint_bytes = 32;
+  opts.cache_budget_bytes = 64 * 32;
+  MockQsaKvSlab slab(64, 32, 4);
+  QsaUnifiedKvController ctrl(slab, opts);
+
+  MockEngine engine;
+  engine.context = 4096;
+  engine.prefill_rows = 4096;
+  BatchSession<MockEngine> session(engine, 4);
+  session.SetUnifiedKvPool(&ctrl);
+
+  // Turn 1: 300 tokens -> solo tail_cut at 256 (44 > 8 trailing rows), saves checkpoint at 256.
+  ServeRequest t1;
+  t1.ids = MakeTokens(100, 300);
+  t1.max_tokens = 2;
+  t1.spec = 0;
+  t1.cache_control = "auto";
+  auto o1 = session.Open(1, t1, true);
+  CHECK(o1.size() == 1 && o1[0].cached_tokens == 0);
+  CHECK(session.Prefill(1).empty() && session.PrefillCursor() == size_t(256));
+  CHECK(!session.Prefill(1).empty() && session.PrefillCursor() == size_t(300));
+  session.Close(1);
+
+  // Turn 2: +200 tokens (500 total) -> hits 256, cuts at 448 (52 > 8 trailing), saves checkpoint at 448.
+  ServeRequest t2 = t1;
+  t2.ids = MakeTokens(100, 500);
+  auto o2 = session.Open(2, t2, true);
+  CHECK(o2.size() == 1 && o2[0].cached_tokens == 256);
+  CHECK(session.Prefill(2).empty() && session.PrefillCursor() == size_t(448));
+  CHECK(!session.Prefill(2).empty() && session.PrefillCursor() == size_t(500));
+  session.Close(2);
+
+  // Turn 3: +300 tokens (800 total = 12*64 + 32) -> hits 448, cuts at 768 (32 > 8), saves checkpoint at 768.
+  ServeRequest t3 = t1;
+  t3.ids = MakeTokens(100, 800);
+  auto o3 = session.Open(3, t3, true);
+  CHECK(o3.size() == 1 && o3[0].cached_tokens == 448);
+  CHECK(session.Prefill(3).empty() && session.PrefillCursor() == size_t(768));
+  CHECK(!session.Prefill(3).empty() && session.PrefillCursor() == size_t(800));
+  session.Close(3);
+
+  // Turn 4: +150 tokens (950 total = 14*64 + 54) -> hits 768, cuts at 896 (54 > 8), saves checkpoint at 896.
+  ServeRequest t4 = t1;
+  t4.ids = MakeTokens(100, 950);
+  auto o4 = session.Open(4, t4, true);
+  CHECK(o4.size() == 1 && o4[0].cached_tokens == 768);
+  CHECK(session.Prefill(4).empty() && session.PrefillCursor() == size_t(896));
+  CHECK(!session.Prefill(4).empty() && session.PrefillCursor() == size_t(950));
+  session.Close(4);
+
+  // Turn 5: +10 tokens (960 total = 15*64 exact) -> hits 896, runs 64 tokens in one chunk and checkpoints 960.
+  ServeRequest t5 = t1;
+  t5.ids = MakeTokens(100, 960);
+  auto o5 = session.Open(5, t5, true);
+  CHECK(o5.size() == 1 && o5[0].cached_tokens == 896);
+  CHECK(!session.Prefill(5).empty() && session.PrefillCursor() == size_t(960));
+  session.Close(5);
+
+  // Multi-request PrefillBatch keeps the 1024-token floor so short prompts stay batched in one launch.
+  ServeRequest ba = t1;
+  ba.ids = MakeTokens(5000, 400);
+  ServeRequest bb = t1;
+  bb.ids = MakeTokens(9000, 420);
+  CHECK(session.Open(10, ba, true)[0].cached_tokens == 0);
+  CHECK(session.Open(11, bb, true)[0].cached_tokens == 0);
+  const int batch_before = engine.prefill_batch_calls;
+  auto pb = session.PrefillBatch({10, 11});
+  CHECK(pb.size() == 2 && engine.prefill_batch_calls == batch_before + 1);
+  CHECK(engine.prefill_batch_widths.back() == 820);
+  CHECK((engine.prefill_batch_predicts.back() == std::vector<bool>{true, true}));
+  session.Close(10);
+  session.Close(11);
+  std::printf("PASS TestSingleStreamShortTurnTailCutAndMultiTurnReuse\n");
+}
+
+// Bug 3: unit tests for PendingGdnFoldRowsForCheckpoint and FoldFixedSlabPendingGdn (host-side
+// pending GDN row folding in FP32 and BF16 across standard 8-row and wide 16-row SpanPendRow layouts).
+static void TestFixedSlabPendingGdnHostFoldParity() {
+  // 1. PendingGdnFoldRowsForCheckpoint boundary & safety matrix.
+  // Exact match (no pending rows): length == committed == 128.
+  CHECK(PendingGdnFoldRowsForCheckpoint({128, 128, 64, 0}, 128, 128, 8) == 0);
+  CHECK(PendingGdnFoldRowsForCheckpoint({128, 128, 128, 0}, 128, 128, 8) == 0);
+  CHECK(PendingGdnFoldRowsForCheckpoint({128, 128, 128, 8}, 128, 128, 8) == -1);  // window_start+8 overwrites ple_ring[7]
+  CHECK(PendingGdnFoldRowsForCheckpoint({130, 130, 129, 0}, 130, 128, 8) == -1);  // cannot roll back committed state
+  // Speculative crossing 125 -> 130 (R=6, committed=126, pending=5): folds 2 rows (126, 127) to reach 128.
+  CHECK(PendingGdnFoldRowsForCheckpoint({130, 126, 125, 5}, 130, 128, 8) == 2);
+  // Speculative start at 127 -> 131 (R=8, committed=128, pending=7): folds 0 rows, conv ring intact (135 <= 141).
+  CHECK(PendingGdnFoldRowsForCheckpoint({131, 128, 127, 7}, 131, 128, 8) == 0);
+  // Wide span (R=16) crossing 125 -> 135: ple_written_end = 135 <= 128 + 7 (ple_ring[7] intact) -> safe (folds 2).
+  CHECK(PendingGdnFoldRowsForCheckpoint({135, 126, 125, 15}, 135, 128, 16) == 2);
+  // Wide span (R=16) crossing 125 -> 136: position 135 overwrites ple_ring[7] (pos 119 = 128 - 9) -> MUST refuse!
+  CHECK(PendingGdnFoldRowsForCheckpoint({136, 126, 125, 15}, 136, 128, 16) == -1);
+  // Wide span (R=16) start at 127 -> 135 (fold_rows == 0): ple_written_end = 135 <= 135 -> safe!
+  CHECK(PendingGdnFoldRowsForCheckpoint({135, 128, 127, 15}, 135, 128, 16) == 0);
+  // Wide span (R=16) start at 127 -> 136 (fold_rows == 0): position 135 overwrites ple_ring[7] -> MUST refuse!
+  CHECK(PendingGdnFoldRowsForCheckpoint({136, 128, 127, 15}, 136, 128, 16) == -1);
+  // Wide span (R=16) crossing 127 -> 142: overwrites both ple_ring[7..12] and ghist[13] -> MUST refuse!
+  CHECK(PendingGdnFoldRowsForCheckpoint({142, 128, 127, 15}, 142, 128, 16) == -1);
+  // Overflow guard on retained fields -> MUST refuse cleanly without UB!
+  CHECK(PendingGdnFoldRowsForCheckpoint({130, 126, 125, std::numeric_limits<size_t>::max()}, 130, 128, 16) == -1);
+  // Out-of-range / non-aligned / hist mismatch -> MUST refuse!
+  CHECK(PendingGdnFoldRowsForCheckpoint({130, 126, 125, 5}, 130, 192, 8) == -1);
+  CHECK(PendingGdnFoldRowsForCheckpoint({130, 126, 125, 5}, 130, 64, 8) == -1);
+  CHECK(PendingGdnFoldRowsForCheckpoint({130, 126, 125, 5}, 129, 128, 8) == -1);
+  CHECK(PendingGdnFoldRowsForCheckpoint({130, 126, 125, 5}, 130, 127, 8) == -1);
+  CHECK(PendingGdnFoldRowsForCheckpoint({130, 126, 125, 5}, 130, 128, 1) == -1);  // fold_rows=2 > max_pend_rows=1
+
+  // 2. Bit-exact FP32 and BF16-rounded parity against scalar reference (both 8-row and 16-row SpanPendRow).
+  auto scalar_fold_head = [](std::vector<float>& S, const float* pe, bool round_bf16) {
+    const float* k = pe;
+    const float* v = pe + kGdnDim;
+    const float decay = pe[2 * kGdnDim];
+    const float beta = pe[2 * kGdnDim + 1];
+    for (int j = 0; j < kGdnDim; ++j) {
+      float m0 = 0.0f;
+      float m1 = 0.0f;
+      for (int ii = 0; ii < kGdnDim / 2; ++ii) {
+        S[size_t(ii) * kGdnDim + j] *= decay;
+        m0 = std::fmaf(S[size_t(ii) * kGdnDim + j], k[ii], m0);
+      }
+      for (int ii = kGdnDim / 2; ii < kGdnDim; ++ii) {
+        S[size_t(ii) * kGdnDim + j] *= decay;
+        m1 = std::fmaf(S[size_t(ii) * kGdnDim + j], k[ii], m1);
+      }
+      const float delta = beta * (v[j] - (m0 + m1));
+      for (int ii = 0; ii < kGdnDim; ++ii) {
+        S[size_t(ii) * kGdnDim + j] = std::fmaf(k[ii], delta, S[size_t(ii) * kGdnDim + j]);
+      }
+    }
+    if (round_bf16) {
+      for (float& x : S) x = RoundBf16RneHost(x);
+    }
+  };
+
+  for (const int pend_rows : {kMaxRows, 2 * kMaxRows}) {
+    const size_t pend_bytes = sizeof(float) * size_t(kGdnHeads) * size_t(pend_rows) * size_t(kGdnPendFloats);
+    const FixedStateSlabPlan plan = PlanFixedStateSlab({0}, pend_bytes);
+    for (const bool round_bf16 : {false, true}) {
+      std::vector<uint8_t> slab(plan.total_bytes, 0x5A);
+      auto* gstate = reinterpret_cast<float*>(slab.data() + plan.layers[0].gstate);
+      auto* gpend = reinterpret_cast<float*>(slab.data() + plan.layers[0].gpend);
+      std::mt19937 rng(12345u + uint32_t(pend_rows) * 17u + uint32_t(round_bf16));
+      std::uniform_real_distribution<float> dist(-0.25f, 0.25f);
+      for (size_t i = 0; i < size_t(kGdnStateFloats); ++i) gstate[i] = dist(rng);
+      for (int i = 0; i < kGdnScaleFloats; ++i) gstate[size_t(kGdnStateFloats) + i] = 1.0f;
+      const int fold_rows = pend_rows == kMaxRows ? 3 : 10;  // exercises SpanPendRow rows >= 8 in wide mode
+      for (int h = 0; h < kGdnHeads; ++h) {
+        for (int r = 0; r < pend_rows; ++r) {
+          float* pe = gpend + SpanPendRow(kGdnHeads, h, r) * size_t(kGdnPendFloats);
+          for (int i = 0; i < 2 * kGdnDim; ++i) pe[i] = dist(rng);
+          pe[2 * kGdnDim] = 0.92f + 0.001f * float(r);  // decay
+          pe[2 * kGdnDim + 1] = 0.15f + 0.01f * float(r);  // beta
+        }
+      }
+      // Snapshot ghist, gpend, ple_ring before fold to verify they stay untouched.
+      const std::vector<uint8_t> ghist_before(slab.begin() + std::ptrdiff_t(plan.layers[0].ghist),
+                                              slab.begin() + std::ptrdiff_t(plan.layers[0].ghist + kGdnHistBytes));
+      const std::vector<uint8_t> gpend_before(slab.begin() + std::ptrdiff_t(plan.layers[0].gpend),
+                                              slab.begin() + std::ptrdiff_t(plan.layers[0].gpend + pend_bytes));
+      const std::vector<uint8_t> ple_before(slab.begin() + std::ptrdiff_t(plan.ple_ring),
+                                            slab.begin() + std::ptrdiff_t(plan.ple_ring + kPleRingBytes));
+      // Build reference for heads 0 and kGdnHeads - 1.
+      std::vector<float> ref_h0(gstate, gstate + size_t(kGdnDim) * kGdnDim);
+      std::vector<float> ref_hl(gstate + size_t(kGdnHeads - 1) * kGdnDim * kGdnDim,
+                                gstate + size_t(kGdnHeads) * kGdnDim * kGdnDim);
+      for (int r = 0; r < fold_rows; ++r) {
+        scalar_fold_head(ref_h0, gpend + SpanPendRow(kGdnHeads, 0, r) * size_t(kGdnPendFloats), round_bf16);
+        scalar_fold_head(ref_hl, gpend + SpanPendRow(kGdnHeads, kGdnHeads - 1, r) * size_t(kGdnPendFloats), round_bf16);
+      }
+      CHECK(FoldFixedSlabPendingGdn(slab.data(), slab.size(), plan, fold_rows, round_bf16));
+      CHECK(std::memcmp(gstate, ref_h0.data(), ref_h0.size() * sizeof(float)) == 0);
+      CHECK(std::memcmp(gstate + size_t(kGdnHeads - 1) * kGdnDim * kGdnDim, ref_hl.data(),
+                        ref_hl.size() * sizeof(float)) == 0);
+      for (int i = 0; i < kGdnScaleFloats; ++i) CHECK(gstate[size_t(kGdnStateFloats) + i] == 1.0f);
+      CHECK(std::memcmp(slab.data() + plan.layers[0].ghist, ghist_before.data(), ghist_before.size()) == 0);
+      CHECK(std::memcmp(slab.data() + plan.layers[0].gpend, gpend_before.data(), gpend_before.size()) == 0);
+      CHECK(std::memcmp(slab.data() + plan.ple_ring, ple_before.data(), ple_before.size()) == 0);
+    }
+  }
+  // L1 defensive bounds and alignment guards for caller-built FixedStateSlabPlan inputs.
+  {
+    const size_t pend_bytes_10 = sizeof(float) * size_t(kGdnHeads) * size_t(10) * size_t(kGdnPendFloats);
+    const FixedStateSlabPlan odd_plan = PlanFixedStateSlab({0}, pend_bytes_10);
+    std::vector<uint8_t> buf(odd_plan.total_bytes, 0);
+    // Row 8 lives at SpanPendRow(kGdnHeads, kGdnHeads - 1, 8) = 2*kGdnHeads*8 - 8 > 10*kGdnHeads -> must refuse!
+    CHECK(!FoldFixedSlabPendingGdn(buf.data(), buf.size(), odd_plan, 9, false));
+    FixedStateSlabPlan bad_align = odd_plan;
+    bad_align.layers[0].gstate += 1;
+    CHECK(!FoldFixedSlabPendingGdn(buf.data(), buf.size(), bad_align, 1, false));
+  }
+  std::printf("PASS TestFixedSlabPendingGdnHostFoldParity\n");
+}
+
+// Bug 3 RED -> GREEN: multi-token speculative decode with replay > 0 crossing 64-token boundaries
+// and completing a tail page on turn end persists folded recurrent checkpoints (without mutating
+// live slot state) that Turn N+1 reuses, while respecting CRUCIBLE_EXACT=1 and cache_control=bypass.
+static void TestSpeculativeDecodeBoundaryAndTurnEndCheckpointReuse() {
+  const size_t pend_bytes = sizeof(float) * size_t(kGdnHeads) * size_t(kMaxRows) * size_t(kGdnPendFloats);
+  const FixedStateSlabPlan plan = PlanFixedStateSlab({0}, pend_bytes);
+  constexpr size_t kPageBytes = 64 * 128;
+
+  struct SlotModel {
+    RetainedPrefix retained;
+    std::vector<int> hist;
+    std::vector<uint8_t> slab;
+  };
+
+  class FoldingMockQsaKvSlab final : public QsaKvSlabBackend {
+   public:
+    FoldingMockQsaKvSlab(size_t page_bytes, const FixedStateSlabPlan& plan, int slots)
+        : page_bytes_(page_bytes), plan_(plan), slots_(size_t(slots)), bound_(size_t(slots)) {
+      for (auto& s : slots_) s.slab.assign(plan.total_bytes, 0);
+    }
+    void ConfigureDynamic(uint32_t pps, uint32_t init_s, uint32_t max_s, int max_slots) override {
+      pps_ = pps;
+      max_segs_ = max_s;
+      overflow_.assign(size_t(max_slots), std::vector<uint8_t>(page_bytes_, 0));
+      segs_.clear();
+      for (uint32_t s = 0; s < init_s; ++s) CHECK(TryAllocateKvSegment(s));
+    }
+    bool TryAllocateKvSegment(uint32_t seg_id) override {
+      if (seg_id >= max_segs_ || segs_.contains(seg_id)) return false;
+      segs_[seg_id] = std::vector<std::vector<uint8_t>>(pps_, std::vector<uint8_t>(page_bytes_, 0));
+      return true;
+    }
+    void FreeKvSegment(uint32_t seg_id) override { segs_.erase(seg_id); }
+    void BindSlotPages(int slot, std::span<const int32_t> pids, bool attach_overflow) override {
+      bound_.at(size_t(slot)).assign(pids.begin(), pids.end());
+      if (attach_overflow) bound_.at(size_t(slot)).push_back(int32_t((kQsaOverflowSegId << kQsaSegShift) | uint32_t(slot)));
+    }
+    void CopyPageRows(int32_t dst_pid, int dst_slot, int32_t src_pid, int src_slot, int count) override {
+      const size_t row_bytes = page_bytes_ / kKvPageTokens;
+      auto& d = Page(dst_pid);
+      const auto& s = Page(src_pid);
+      std::memcpy(d.data() + size_t(dst_slot) * row_bytes, s.data() + size_t(src_slot) * row_bytes,
+                  size_t(count) * row_bytes);
+    }
+    void CopyFromOverflow(int32_t dst_pid, int slot, int count) override {
+      const size_t row_bytes = page_bytes_ / kKvPageTokens;
+      std::memcpy(Page(dst_pid).data(), overflow_.at(size_t(slot)).data(), size_t(count) * row_bytes);
+    }
+    void ExtractKvPage(int32_t pid, uint8_t* dst) override { std::memcpy(dst, Page(pid).data(), page_bytes_); }
+    void RestoreKvPage(int32_t pid, const uint8_t* src) override { std::memcpy(Page(pid).data(), src, page_bytes_); }
+    bool SupportsPendingCheckpointFold() const noexcept override { return true; }
+    bool SaveRecurrentCheckpoint(int slot, uint8_t* dst) override { return SaveRecurrentCheckpointAtPos(slot, dst, 0); }
+    bool SaveRecurrentCheckpointAtPos(int slot, uint8_t* dst, size_t token_pos) override {
+      const auto& st = slots_.at(size_t(slot));
+      const int fold_rows = PendingGdnFoldRowsForCheckpoint(st.retained.Fields(), st.hist.size(), token_pos, kMaxRows);
+      if (fold_rows < 0) return false;
+      std::memcpy(dst, st.slab.data(), plan_.total_bytes);
+      if (fold_rows > 0 && !FoldFixedSlabPendingGdn(dst, plan_.total_bytes, plan_, fold_rows, false)) return false;
+      saved_positions.push_back(token_pos);
+      saved_fold_rows.push_back(fold_rows);
+      saved_slabs[token_pos].assign(dst, dst + plan_.total_bytes);
+      return true;
+    }
+    void RestoreRecurrentCheckpoint(int slot, const uint8_t* src) override {
+      auto& st = slots_.at(size_t(slot));
+      std::memcpy(st.slab.data(), src, plan_.total_bytes);
+      ++restore_calls;
+    }
+    void Synchronize() override {}
+
+    SlotModel& Slot(int slot) { return slots_.at(size_t(slot)); }
+    std::vector<size_t> saved_positions;
+    std::vector<int> saved_fold_rows;
+    std::map<size_t, std::vector<uint8_t>> saved_slabs;
+    int restore_calls = 0;
+
+   private:
+    std::vector<uint8_t>& Page(int32_t pid) {
+      return segs_.at(uint32_t(pid) / pps_).at(uint32_t(pid) % pps_);
+    }
+    size_t page_bytes_ = 0;
+    FixedStateSlabPlan plan_;
+    uint32_t pps_ = 0, max_segs_ = 0;
+    std::map<uint32_t, std::vector<std::vector<uint8_t>>> segs_;
+    std::vector<std::vector<uint8_t>> overflow_;
+    std::vector<SlotModel> slots_;
+    std::vector<std::vector<int32_t>> bound_;
+  };
+
+  FoldingMockQsaKvSlab slab(kPageBytes, plan, 2);
+
+  // Deterministic per-token pending row generator for slot 0.
+  auto fill_pend_row = [&](float* gpend, int row, int tok_seed) {
+    for (int h = 0; h < kGdnHeads; ++h) {
+      float* pe = gpend + SpanPendRow(kGdnHeads, h, row) * size_t(kGdnPendFloats);
+      for (int i = 0; i < kGdnDim; ++i) {
+        pe[i] = 0.01f * float(((tok_seed * 7 + h * 3 + i) % 19) - 9);
+        pe[kGdnDim + i] = 0.02f * float(((tok_seed * 5 + h * 11 + i) % 17) - 8);
+      }
+      pe[2 * kGdnDim] = 0.95f;
+      pe[2 * kGdnDim + 1] = 0.20f;
+    }
+  };
+
+  struct FoldingMockEngine : MockEngine {
+    FoldingMockQsaKvSlab* slab_ptr = nullptr;
+    const FixedStateSlabPlan* plan_ptr = nullptr;
+    void Reset() {
+      MockEngine::Reset();
+      auto& st = slab_ptr->Slot(selected);
+      st.retained.Reset();
+      st.hist.clear();
+      std::fill(st.slab.begin(), st.slab.end(), 0);
+    }
+    void RestorePagedPrefixState(int slot, std::span<const int> prefix) {
+      histories[slot].assign(prefix.begin(), prefix.end());
+      auto& st = slab_ptr->Slot(slot);
+      st.hist.assign(prefix.begin(), prefix.end());
+      CHECK(RetainedPrefix::FromFields({prefix.size(), prefix.size(), prefix.size(), 0}, st.retained));
+    }
+    std::vector<int> Prefill(const int* ids, int rows, const std::string& dump, bool predict,
+                             const PrefillBetween* between = nullptr, int keep = 0) {
+      auto& st = slab_ptr->Slot(selected);
+      CHECK(st.retained.Forward(rows, 0, rows).empty());
+      st.hist.insert(st.hist.end(), ids, ids + rows);
+      return MockEngine::Prefill(ids, rows, dump, predict, between, keep);
+    }
+  };
+
+  QsaKvPoolOptions opts;
+  opts.max_slots = 2;
+  opts.pages_per_segment = 16;
+  opts.min_segments = 1;
+  opts.max_segments = 1;
+  opts.page_payload_bytes = opts.page_budget_bytes = kPageBytes;
+  opts.recurrent_checkpoint_bytes = plan.total_bytes;
+  opts.cache_budget_bytes = 8 * plan.total_bytes;
+  QsaUnifiedKvController ctrl(slab, opts);
+
+  FoldingMockEngine engine;
+  engine.slab_ptr = &slab;
+  engine.plan_ptr = &plan;
+  engine.context = 512;
+  engine.prefill_rows = 512;
+
+  int step_idx = 0;
+  int current_replay = 0;
+  std::vector<int> generated;
+  std::vector<uint8_t> live_slab_before_step0_save;
+  std::vector<uint8_t> expected_128_slab;
+
+  BatchSpecHooks hooks;
+  hooks.check = [](const ServeRequest&) { return std::string{}; };
+  hooks.open = [&](uint64_t, int, const ServeRequest&, size_t) {
+    step_idx = 0;
+    current_replay = 0;
+  };
+  hooks.chunk = [](uint64_t, size_t, int, bool) {};
+  hooks.first = [&](uint64_t, int tok) { generated.push_back(tok); };
+  hooks.step = [&](uint64_t, int last, size_t, uint64_t) -> std::vector<int> {
+    // Simulates a speculative verify step on slot 0:
+    // Step 0: pos 125 -> R=6 (commit=1 -> committed=126), accepted=4 (length=130, replay=4), crosses 128!
+    // Steps 1..15: 4 accepted-span tokens each (130 -> 190, replay=3).
+    // Step 16 (final): pos 190 -> R=3 (commit=1 -> committed=191), returns [1900, 248044] (replay=1, completes 192!).
+    auto& st = slab.Slot(engine.selected);
+    const int s = step_idx++;
+    std::vector<int> emitted;
+    int R = 0;
+    if (s == 0) {
+      emitted = {1001, 1002, 1003, 1004, 1005};  // 5 tokens -> length 130, replay 4
+      R = 6;
+    } else if (s < 16) {
+      emitted = {1100 + s * 4, 1101 + s * 4, 1102 + s * 4, 1103 + s * 4};  // 4 tokens -> replay 3
+      R = 5;
+    } else {
+      emitted = {1900, 248044};  // 2 tokens -> stop at 248044; row 190 (last) and row 191 (1900) complete 192!
+      R = 3;
+    }
+    const size_t base = st.hist.size();
+    CHECK(st.retained.Forward(R, current_replay, /*commit=*/1).empty());
+    // Fold prior replay rows + row 0 (commit=1) into live gstate, then write pending rows 1..R-1 into gpend.
+    if (current_replay > 0) {
+      CHECK(FoldFixedSlabPendingGdn(st.slab.data(), st.slab.size(), plan, current_replay, false));
+    }
+    auto* gpend = reinterpret_cast<float*>(st.slab.data() + plan.layers[0].gpend);
+    fill_pend_row(gpend, 0, last);
+    CHECK(FoldFixedSlabPendingGdn(st.slab.data(), st.slab.size(), plan, 1, false));
+    for (int r = 1; r < R; ++r) {
+      const int tok = (size_t(r - 1) < emitted.size()) ? emitted[size_t(r - 1)] : (7000 + r);
+      fill_pend_row(gpend, r - 1, tok);
+    }
+    st.hist.push_back(last);
+    for (size_t i = 0; i + 1 < emitted.size(); ++i) st.hist.push_back(emitted[i]);
+    while (st.hist.size() < base + size_t(R)) st.hist.push_back(7777);
+    const size_t accepted = emitted.size() - 1;
+    CHECK(st.retained.Truncate(base + accepted + 1).empty());
+    st.hist.resize(base + accepted + 1);
+    current_replay = int(accepted);
+    if (s == 0) {
+      // Snapshot live slab BEFORE CommitRows folds a checkpoint copy at 128.
+      live_slab_before_step0_save = st.slab;
+      expected_128_slab = st.slab;
+      CHECK(FoldFixedSlabPendingGdn(expected_128_slab.data(), expected_128_slab.size(), plan, 2, false));
+    }
+    return emitted;
+  };
+  hooks.counts = [](uint64_t) { return BatchDraftCounts{4, 3, 1}; };
+  hooks.replay = [&](uint64_t) -> int { return current_replay; };
+  hooks.close = [](uint64_t) {};
+
+  BatchSession<FoldingMockEngine> session(engine, 2);
+  session.SetSpecHooks(hooks);
+  session.SetUnifiedKvPool(&ctrl);
+
+  ServeRequest turn1;
+  turn1.ids = MakeTokens(10, 125);
+  turn1.max_tokens = 128;
+  turn1.spec = 4;
+  turn1.stop_ids = {248044};
+  turn1.cache_control = "auto";
+
+  auto open1 = session.Open(1, turn1, /*deferred=*/false);
+  CHECK(!open1.empty());
+  CHECK(slab.saved_positions == std::vector<size_t>{64});
+
+  // Step 0 crosses 128 with replay == 4 -> saves folded checkpoint at 128 without mutating live slab!
+  auto step0 = session.SpecStep(1);
+  for (const auto& ev : step0) if (ev.token) generated.push_back(*ev.token);
+  CHECK(slab.saved_positions == (std::vector<size_t>{64, 128}));
+  CHECK(slab.saved_fold_rows.back() == 2);
+  CHECK(slab.Slot(0).slab == live_slab_before_step0_save);  // live device state untouched!
+  CHECK(slab.saved_slabs.at(128) == expected_128_slab);     // folded checkpoint is bit-exact!
+
+  // Finish Turn 1: final step completes 192 with replay == 1 before ReleaseSlot.
+  bool done = false;
+  while (!done) {
+    auto evs = session.SpecStep(1);
+    for (const auto& ev : evs) {
+      if (ev.token) generated.push_back(*ev.token);
+      if (ev.done) done = true;
+    }
+  }
+  CHECK(slab.saved_positions == (std::vector<size_t>{64, 128, 192}));
+  CHECK(slab.saved_fold_rows.back() == 1);
+
+  // Turn 2 repeats Turn 1's prompt + generated non-stop reply (192 tokens) + 20 new user tokens -> hits 192!
+  ServeRequest turn2 = turn1;
+  turn2.ids.insert(turn2.ids.end(), generated.begin(), generated.end() - 1);
+  CHECK(turn2.ids.size() == 192);
+  for (int i = 0; i < 20; ++i) turn2.ids.push_back(9000 + i);
+  auto open2 = session.Open(2, turn2, /*deferred=*/true);
+  CHECK(open2.size() == 1 && open2[0].cached_tokens == 192);
+  CHECK(slab.Slot(0).slab == slab.saved_slabs.at(192));
+  session.Close(2);
+
+  // cache_control="bypass" saves zero speculative checkpoints.
+  const size_t saves_before_bypass = slab.saved_positions.size();
+  ServeRequest byp = turn1;
+  byp.ids = MakeTokens(4000, 125);
+  byp.cache_control = "bypass";
+  CHECK(!session.Open(3, byp, /*deferred=*/false).empty());
+  (void)session.SpecStep(3);
+  CHECK(slab.saved_positions.size() == saves_before_bypass);
+  session.Close(3);
+
+  // CRUCIBLE_EXACT=1 skips speculative-fold boundary checkpoints.
+  setenv("CRUCIBLE_EXACT", "1", 1);
+  {
+    const size_t saves_before_exact = slab.saved_positions.size();
+    ServeRequest ex = turn1;
+    ex.ids = MakeTokens(6000, 125);
+    CHECK(!session.Open(4, ex, /*deferred=*/false).empty());
+    (void)session.SpecStep(4);
+    CHECK(slab.saved_positions.size() == saves_before_exact);
+    session.Close(4);
+  }
+  unsetenv("CRUCIBLE_EXACT");
+  std::printf("PASS TestSpeculativeDecodeBoundaryAndTurnEndCheckpointReuse\n");
+}
+
 int main() {
   TestRestoreFailureRollsBack();
   TestPartialDiskSnapshot();
@@ -3238,6 +3730,9 @@ int main() {
   TestPdAdmissionAndPromotePrefixReuse();
   TestPrefillCheckpointsBreakpointsPeriodicAndExactMode();
   TestResidentCheckpointLruPromotionUnderBurst();
+  TestSingleStreamShortTurnTailCutAndMultiTurnReuse();
+  TestFixedSlabPendingGdnHostFoldParity();
+  TestSpeculativeDecodeBoundaryAndTurnEndCheckpointReuse();
   std::printf("ALL qwen4_unified_kv_test PASSED\n");
   return 0;
 }

@@ -19,6 +19,7 @@ void BatchSession<E>::PublishOutputs(const std::vector<StepOutput>& outputs, std
     state.decode += output.elapsed;
     // Read before Publish: a request that ends in this step loses its counters at its close.
     auto counts = output.speculative ? StepCounts(output.id) : std::nullopt;
+    if (kv_pool_) FinishTailPageBeforeRelease(output.id, output.tokens);
     PublishTokens(output.id, output.tokens, counts, events);
   }
   if (!kv_pool_) return;
@@ -43,6 +44,7 @@ bool BatchSession<E>::CommitRows(uint64_t id, std::span<const int> tokens, std::
   // The tenant of a request that opened in its thought names the thought's experts. After the thought the rows run with
   // the native ones, so their blocks must not serve a prompt of that tenant.
   if (state.Route(state.phase) != state.Route(state.options.Initial())) kv_pool_->StopSharing(slot);
+  const size_t prev_tokens = kv_pool_->SlotTokenCount(slot);
   std::vector<int32_t> rows{state.last};
   rows.insert(rows.end(), tokens.begin(), tokens.end() - 1);
   const auto result = kv_pool_->CommitDecodeTokens(slot, rows);
@@ -52,9 +54,61 @@ bool BatchSession<E>::CommitRows(uint64_t id, std::span<const int> tokens, std::
     PublishPoolLimit(id, tokens, std::move(counts), events);
     return false;
   }
-  if (CanSaveRecurrentCheckpoint(id, spec) && kv_pool_->SlotTokenCount(slot) % kKvPageTokens == 0)
-    kv_pool_->SaveRecurrentCheckpointAt(slot, kv_pool_->SlotTokenCount(slot));
+  const size_t new_tokens = kv_pool_->SlotTokenCount(slot);
+  MaybeSaveDecodeRecurrentCheckpoint(id, slot, spec, prev_tokens, new_tokens, new_tokens);
   return true;
+}
+
+template <class E>
+void BatchSession<E>::MaybeSaveDecodeRecurrentCheckpoint(uint64_t id, int slot, bool spec, size_t prev_tokens,
+                                                         size_t committed_tokens, size_t live_tokens) {
+  if (!kv_pool_ || committed_tokens < kKvPageTokens) return;
+  const size_t boundary = (committed_tokens / kKvPageTokens) * kKvPageTokens;
+  if (boundary <= prev_tokens) return;
+  // Exact boundary with zero unfolded pending replay rows and live engine state at `boundary`:
+  // always safe (including CRUCIBLE_EXACT=1 and non-folding slabs).
+  if (live_tokens == boundary && CanSaveRecurrentCheckpoint(id, spec)) {
+    kv_pool_->SaveRecurrentCheckpointAt(slot, boundary);
+    return;
+  }
+  // Speculative decode crossing or landing on a 64-token boundary with unfolded gpend rows
+  // (or live state past `boundary`): fold pending rows into the host checkpoint copy when the
+  // slab supports it and exact mode is off.
+  if (!NumericsExact() && kv_pool_->SupportsPendingCheckpointFold()) {
+    kv_pool_->SaveRecurrentCheckpointAt(slot, boundary);
+  }
+}
+
+// When a finishing step completes the slot's already-allocated tail page (zero new pages needed),
+// commit those rows and save the 64-token recurrent checkpoint before ReleaseSlot frees the slot.
+template <class E>
+void BatchSession<E>::FinishTailPageBeforeRelease(uint64_t id, std::span<const int> tokens) {
+  if (!kv_pool_ || tokens.empty()) return;
+  const Request& state = *active_.at(id);
+  if (state.options.cache_control != "auto") return;
+  const int slot = state.slot;
+  const size_t prev_tokens = kv_pool_->SlotTokenCount(slot);
+  if (prev_tokens == 0 || (prev_tokens % kKvPageTokens) == 0) return;
+  const size_t boundary = ((prev_tokens / kKvPageTokens) + 1u) * kKvPageTokens;
+  const size_t need_rows = boundary - prev_tokens;
+  size_t emit_count = 0;
+  size_t count = state.count;
+  for (const int token : tokens) {
+    if (DeadEnd(state, token)) return;
+    ++emit_count;
+    if (Stops(state, token) || ++count >= size_t(state.options.max_tokens)) break;
+  }
+  if (emit_count < need_rows) return;
+  if (state.Route(state.phase) != state.Route(state.options.Initial())) kv_pool_->StopSharing(slot);
+  if (kv_pool_->PagesNeededForSlotAppend(slot, need_rows) != 0) return;
+  std::vector<int32_t> rows;
+  rows.reserve(need_rows);
+  rows.push_back(state.last);
+  for (size_t i = 0; i + 1 < need_rows; ++i) rows.push_back(tokens[i]);
+  const auto result = kv_pool_->CommitDecodeTokens(slot, rows, /*allow_preempt=*/false);
+  if (result.outcome != QsaCommitOutcome::Ok) return;
+  MaybeSaveDecodeRecurrentCheckpoint(id, slot, state.spec, prev_tokens, kv_pool_->SlotTokenCount(slot),
+                                     prev_tokens + tokens.size());
 }
 
 // Publish stops at the first stop ID or the token limit, as serial generation trims its window. The first event

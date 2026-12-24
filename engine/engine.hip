@@ -381,39 +381,39 @@ class Engine {
 
     paged_kv_slab_ = std::make_unique<QsaUnifiedKvSlab>(
         qsa_kv_layout_, qsa_pool_bf16_, ctx_,
-        [this](int slot, uint8_t* host_buf, bool restore) -> bool {
+        [this](int slot, uint8_t* host_buf, bool restore, size_t token_pos) -> bool {
           SequenceState& s = *sequences_.at(size_t(slot));
           if (restore) {
-            HIP_OK(hipMemcpy(const_cast<uint8_t*>(s.FixedSlabBase()), host_buf, s.FixedSlabBytes(),
-                             hipMemcpyHostToDevice));
-            s.gdn_lazy = false;
-            s.gdn_bf16 = false;
-            s.gdn_bf16_unknown = false;
-            return true;
-          } else {
-            // Never snapshot GDN state while speculative replay rows remain unfolded in gpend.
-            const auto rf = s.retained.Fields();
-            if (rf[0] != rf[1]) return false;
-            // Materialize lazy scale into FP32 without invoking MaterializeGdn()'s lossy FP32->BF16 pack
-            // (which would round live prefill GDN state to BF16 mid-prefill and break 0.000000 nats parity).
-            if (s.gdn_lazy) {
-              std::vector<float*> states;
-              for (const auto& [layer, state] : s.gstate) states.push_back(state);
-              prefill::LaunchGdnMaterialize(states);
-              s.gdn_lazy = false;
-            }
-            const bool was_bf16 = s.gdn_bf16;
-            EnsureGdnFp32(s);
-            HIP_OK(hipMemcpy(host_buf, s.FixedSlabBase(), s.FixedSlabBytes(), hipMemcpyDeviceToHost));
-            if (was_bf16 && gdn_state_bf16_) {
-              std::vector<float*> states;
-              for (const auto& [layer, state] : s.gstate) states.push_back(state);
-              LaunchGdnStateFp32ToBf16(states);
-              s.gdn_bf16 = true;
-              s.gdn_bf16_unknown = false;
-            }
+            HIP_OK(hipMemcpy(const_cast<uint8_t*>(s.FixedSlabBase()), host_buf, s.FixedSlabBytes(), hipMemcpyHostToDevice));
+            s.gdn_lazy = s.gdn_bf16 = s.gdn_bf16_unknown = false;
             return true;
           }
+          static_assert(kGdnPendFloats == kPend, "host pending-row fold layout must match GdnKernel");
+          if (!s.borrowed_gdn_layers.empty()) return false;
+          SettlePleSide();
+          const int fold_rows = PendingGdnFoldRowsForCheckpoint(
+              s.retained.Fields(), s.hist.size(), token_pos, SpecPendRows(SpecSpanRows()), kKvPageTokens);
+          if (fold_rows < 0) return false;
+          const auto gdn_ptrs = [&]() {
+            std::vector<float*> states;
+            states.reserve(s.gstate.size());
+            for (const auto& [layer, state] : s.gstate) states.push_back(state);
+            return states;
+          };
+          // Materialize lazy scale into FP32 without invoking MaterializeGdn()'s lossy FP32->BF16 pack.
+          if (s.gdn_lazy) {
+            prefill::LaunchGdnMaterialize(gdn_ptrs());
+            s.gdn_lazy = false;
+          }
+          const bool was_bf16 = s.gdn_bf16;
+          EnsureGdnFp32(s);
+          HIP_OK(hipMemcpy(host_buf, s.FixedSlabBase(), s.FixedSlabBytes(), hipMemcpyDeviceToHost));
+          if (was_bf16 && gdn_state_bf16_) {
+            LaunchGdnStateFp32ToBf16(gdn_ptrs());
+            s.gdn_bf16 = true;
+            s.gdn_bf16_unknown = false;
+          }
+          return FoldSequenceSlabPendingGdn(host_buf, s, SequenceState::PendBytes(), fold_rows, was_bf16);
         },
         [this](int dst_slot, int src_slot) { return CopyPagedSlotState(dst_slot, src_slot); });
     paged_kv_ctrl_ = std::make_unique<QsaUnifiedKvController>(*paged_kv_slab_, opts);

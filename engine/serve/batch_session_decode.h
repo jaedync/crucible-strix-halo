@@ -110,8 +110,12 @@ std::set<uint64_t> BatchSession<E>::CommitPending(const std::vector<uint64_t>& i
     spec_.packed({id}, {0}, {token});
     state.decode += Clock() - start;
     std::optional<BatchDraftCounts> counts;
-    if (!kv_pool_ || EndsWithin(state, {&token, 1}) || CommitRows(id, {&token, 1}, counts, events))
+    if (kv_pool_ && EndsWithin(state, {&token, 1})) {
+      FinishTailPageBeforeRelease(id, {&token, 1});
       PublishTokens(id, {&token, 1}, counts, events);
+    } else if (!kv_pool_ || CommitRows(id, {&token, 1}, counts, events)) {
+      PublishTokens(id, {&token, 1}, counts, events);
+    }
     committed.insert(id);
   }
   return committed;

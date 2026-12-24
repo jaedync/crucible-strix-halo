@@ -108,7 +108,7 @@ __global__ void __launch_bounds__(256) QsaSerializeKvPageKernel(
 
 class QsaUnifiedKvSlab final : public QsaKvSlabBackend {
  public:
-  using RecurrentHook = std::function<bool(int slot, uint8_t* host_buf, bool restore)>;
+  using RecurrentHook = std::function<bool(int slot, uint8_t* host_buf, bool restore, size_t token_pos)>;
   using SlotCopyHook = std::function<bool(int dst_slot, int src_slot)>;
 
   QsaUnifiedKvSlab(int kv_layout, bool pool_bf16, int max_context, RecurrentHook recurrent_hook,
@@ -248,12 +248,18 @@ class QsaUnifiedKvSlab final : public QsaKvSlabBackend {
     HIP_OK(hipGetLastError());
   }
 
+  bool SupportsPendingCheckpointFold() const noexcept override { return bool(recurrent_hook_); }
+
   bool SaveRecurrentCheckpoint(int slot, uint8_t* dst_host) override {
-    return recurrent_hook_ ? recurrent_hook_(slot, dst_host, /*restore=*/false) : true;
+    return SaveRecurrentCheckpointAtPos(slot, dst_host, 0);
+  }
+
+  bool SaveRecurrentCheckpointAtPos(int slot, uint8_t* dst_host, size_t token_pos) override {
+    return recurrent_hook_ ? recurrent_hook_(slot, dst_host, /*restore=*/false, token_pos) : true;
   }
 
   void RestoreRecurrentCheckpoint(int slot, const uint8_t* src_host) override {
-    if (recurrent_hook_) (void)recurrent_hook_(slot, const_cast<uint8_t*>(src_host), /*restore=*/true);
+    if (recurrent_hook_) (void)recurrent_hook_(slot, const_cast<uint8_t*>(src_host), /*restore=*/true, 0);
   }
 
   bool CopyRecurrentState(int dst_slot, int src_slot) override {
