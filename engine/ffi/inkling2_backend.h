@@ -1243,7 +1243,7 @@ class Inkling2HostServe final : public ServeBackend {
              ",\"eos\":" + std::to_string(info_.eos) + ",\"layers\":" + std::to_string(info_.layers) +
              ",\"streams\":" + std::to_string(streams_) + ",\"prefill_rows\":" + std::to_string(info_.prefill_rows) +
              ",\"slot_contexts\":" + slot_ctxs + (info_.ablate_request ? ",\"ablate_request\":1" : "") +
-             ",\"output_sampling\":1,\"tool_sampling\":1,\"thinking_dry\":1,\"think_moe_top_k_max\":" + std::to_string(max_route_k_) +
+             ",\"output_sampling\":1,\"tool_sampling\":1,\"think_moe_top_k_max\":" + std::to_string(max_route_k_) +
              ",\"ping\":true,\"cache_tail\":false,\"line_bytes\":" +
              std::to_string(kInkling2ServeLineBytes) + ",\"model\":{\"arch\":\"inkling2_loop\",\"vocab\":" +
              std::to_string(info_.vocab) + ",\"eos\":" + std::to_string(info_.eos) + ",\"layers\":" +

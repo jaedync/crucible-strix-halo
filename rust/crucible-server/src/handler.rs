@@ -922,7 +922,9 @@ impl<'s> Handler<'s> {
             options.insert("client_request_id".into(), Value::Str(crid));
         }
         let cap = service.think_cap(&request);
-        if cap.is_some() {
+        let loop_guard_armed =
+            service.thinking_loop_guard_active(&request) && service.tokenizer.has("think_close_ids");
+        if cap.is_some() || loop_guard_armed {
             options.insert("log_turn".into(), Value::Bool(false));
         }
         if !offsets.is_empty() {
@@ -1007,9 +1009,9 @@ impl<'s> Handler<'s> {
         let mut first_id = 0usize;
         let mut event = first;
         let mut closed_cap = cap;
-        let mut loop_guard = (self.service.thinking_loop_guard_active(request)
-            && self.service.tokenizer.has("think_close_ids"))
-        .then(crate::thinking_loop::ThinkingLoopGuard::new);
+        let loop_guard_armed =
+            self.service.thinking_loop_guard_active(request) && self.service.tokenizer.has("think_close_ids");
+        let mut loop_guard = loop_guard_armed.then(crate::thinking_loop::ThinkingLoopGuard::new);
         let mut seen_thinking = self.out().thinking();
         loop {
             let token = self.service.validate_event(&event, self.out().ids.len(), prompt_count, request, first_id)?;
@@ -1042,7 +1044,7 @@ impl<'s> Handler<'s> {
                 None
             };
             match outcome {
-                Some(Outcome::Ended) => return self.end_stopped(closed_cap.as_ref(), prompt_ids),
+                Some(Outcome::Ended) => return self.end_stopped(closed_cap.as_ref(), loop_guard_armed, prompt_ids),
                 Some(Outcome::Continued) => {
                     job = self.wire.jobs.last().unwrap().clone();
                     prompt_count = prompt_ids.len() + self.out().ids.len();
@@ -1071,7 +1073,7 @@ impl<'s> Handler<'s> {
                 job.clear_think_cap();
             }
             if self.out().stopped() {
-                return self.end_stopped(closed_cap.as_ref(), prompt_ids);
+                return self.end_stopped(closed_cap.as_ref(), loop_guard_armed, prompt_ids);
             }
             // The model ended its turn. A close after its stop token would start a second answer.
             let mut closed_now = false;
@@ -1080,7 +1082,12 @@ impl<'s> Handler<'s> {
                     closed_now = true;
                     match self.close_thinking(request, prompt_ids, &c, options)? {
                         None => {
-                            self.log_turn(closed_cap.as_ref(), prompt_ids, &dict! {"finish_reason" => "length"});
+                            self.log_turn(
+                                closed_cap.as_ref(),
+                                loop_guard_armed,
+                                prompt_ids,
+                                &dict! {"finish_reason" => "length"},
+                            );
                             let ev = self.opened_count(dict! {"finish_reason" => "length"}, prompt_ids);
                             return self.with_output(|o, w, s| o.finish(w, s, &ev));
                         }
@@ -1116,7 +1123,12 @@ impl<'s> Handler<'s> {
                     close_opts.insert("log_turn".into(), Value::Bool(false));
                     match self.close_thinking(request, prompt_ids, &loop_cap, &close_opts)? {
                         None => {
-                            self.log_turn(closed_cap.as_ref(), prompt_ids, &dict! {"finish_reason" => "length"});
+                            self.log_turn(
+                                closed_cap.as_ref(),
+                                loop_guard_armed,
+                                prompt_ids,
+                                &dict! {"finish_reason" => "length"},
+                            );
                             let ev = self.opened_count(dict! {"finish_reason" => "length"}, prompt_ids);
                             return self.with_output(|o, w, s| o.finish(w, s, &ev));
                         }
@@ -1138,7 +1150,7 @@ impl<'s> Handler<'s> {
                 first_id = self.out().ids.len();
             }
         }
-        self.log_turn(closed_cap.as_ref(), prompt_ids, &event);
+        self.log_turn(closed_cap.as_ref(), loop_guard_armed, prompt_ids, &event);
         let end = end?;
         if first_id != 0 {
             event = self.opened_count(event, prompt_ids);
@@ -1182,8 +1194,8 @@ impl<'s> Handler<'s> {
         Ok(Some(continuation))
     }
 
-    fn end_stopped(&mut self, cap: Option<&ThinkCap>, prompt_ids: &[i64]) -> Res<()> {
-        self.log_turn(cap, prompt_ids, &dict! {"finish_reason" => "stop"});
+    fn end_stopped(&mut self, cap: Option<&ThinkCap>, log_here: bool, prompt_ids: &[i64]) -> Res<()> {
+        self.log_turn(cap, log_here, prompt_ids, &dict! {"finish_reason" => "stop"});
         let ev = self.opened_count(dict! {"finish_reason" => "stop"}, prompt_ids);
         self.with_output(|o, w, s| o.finish(w, s, &ev))
     }
@@ -1284,8 +1296,10 @@ impl<'s> Handler<'s> {
         event
     }
 
-    fn log_turn(&self, cap: Option<&ThinkCap>, prompt_ids: &[i64], event: &Dict) {
-        let Some(_) = cap else { return };
+    fn log_turn(&self, cap: Option<&ThinkCap>, log_here: bool, prompt_ids: &[i64], event: &Dict) {
+        if cap.is_none() && !log_here {
+            return;
+        }
         let service = self.service;
         // getattr(job, "turn", None) or metrics.new_turn(): an empty turn is falsy too.
         let (first, own_turn) = match self.wire.first_turn() {

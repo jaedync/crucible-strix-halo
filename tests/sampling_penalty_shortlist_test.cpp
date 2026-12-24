@@ -2,6 +2,7 @@
 // Verifies bit-identical distributions and keyed draws against the full-vocabulary reference,
 // independent per-row fallback, phased output_sampling transitions, and multi-stream BatchSession wiring.
 #include "../engine/runtime/sampling_penalty.h"
+#include "../engine/runtime/sampling_generation.h"
 #include "batch_mock_engine.h"
 
 #include <algorithm>
@@ -527,6 +528,50 @@ void TestDryShortlistMarginsAndCertification() {
   assert(got->Probabilities() == exp.Probabilities());
   for (uint64_t pos = 0; pos < 16; ++pos)
     assert(got->KeyedSample(think.seed, 500 + pos) == exp.KeyedSample(think.seed, 500 + pos));
+
+  // M2 regression: solo SampledDraftPick passes exact active DryMaxPenalty as spec_opts.dry_penalty_cap
+  // (0.0 on non-repeating steps, exact active penalty on repeating steps) for both top_k > 0 and top_k == 0.
+  struct DraftMock {
+    std::vector<float> row;
+    mutable Options captured_spec{};
+    mutable float captured_margin = -1.f;
+    mutable ShortlistPacket pkt{};
+    mutable std::mt19937 rng{1234};
+    const ShortlistPacket* DraftShortlistPacket(int /*rows*/, const Options& o) {
+      captured_spec = o;
+      captured_margin = PenaltyShortlistMargin(o);
+      pkt = SimulateGpuPacket(row, o.top_k, captured_margin, rng);
+      return &pkt;
+    }
+    std::pair<std::vector<float>, std::vector<int>> DraftLogits(int /*rows*/) { return {row, {}}; }
+  };
+  DraftMock dm;
+  dm.row = logits;
+  // 1. Non-repeating history (L < 4): spec_opts.dry_penalty_cap == 0.0 and margin == 0.0f.
+  PenaltyHistory clean(std::vector<int>{0}, 1, n);
+  for (int t : {1, 2, 3, 4, 5}) clean.Add(t);
+  for (int k : {20, 0}) {
+    Options draft_o = think;
+    draft_o.top_k = k;
+    const auto [picked, raw_margin] = crucible::SampledDraftPick(dm, 1, draft_o, clean, 600);
+    assert(dm.captured_spec.dry_penalty_cap == 0.0);
+    assert(dm.captured_margin == 0.0f);
+    assert(raw_margin >= 0.f);
+    Options verify_o = draft_o;
+    if (verify_o.top_k == 0) verify_o.top_k = kShortlistMaxK;
+    assert(picked == Draw(dm.row, verify_o, clean, 600));
+  }
+  // 2. Repeating history (L = 5 -> DryMaxPenalty == 1.4f): spec_opts.dry_penalty_cap == 1.4f and exact draw!
+  for (int k : {20, 0}) {
+    Options draft_o = think;
+    draft_o.top_k = k;
+    const auto [picked, _] = crucible::SampledDraftPick(dm, 1, draft_o, rescue, 601);
+    assert(std::fabs(dm.captured_spec.dry_penalty_cap - 1.4) < 1e-5);
+    assert(std::fabs(dm.captured_margin - 1.4f) < 1e-5f);
+    Options verify_o = draft_o;
+    if (verify_o.top_k == 0) verify_o.top_k = kShortlistMaxK;
+    assert(picked == Draw(dm.row, verify_o, rescue, 601));
+  }
 }
 
 }  // namespace

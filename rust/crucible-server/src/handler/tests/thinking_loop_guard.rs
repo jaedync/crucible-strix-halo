@@ -237,3 +237,84 @@ fn guard_handles_tight_room_and_off_flag_cleanly() {
     assert!(!sub[0].options.contains_key("thinking_dry"));
     assert!(trace_off.logs.iter().all(|l| !l.starts_with("crucible_thinking_loop_guard ")));
 }
+
+#[test]
+fn stage2_with_room_zero_emits_exactly_one_crucible_turn_under_backend_stamping() {
+    use crate::sched::backend::{EngineConfig, Shared, SubmitOptions};
+    use crate::sched::clock::SystemClock;
+    use crate::sched::lines::CaptureSink;
+
+    // M1 regression: when thinking_answer_room is 0 (cap=None) and the loop guard is armed,
+    // the handler must pass log_turn=false on the first job so Shared::stamp never duplicates crucible_turn.
+    let mut pieces = loop_pieces(4, 80, "loop");
+    pieces.push(EOS.into());
+    let refs: Vec<&str> = pieces.iter().map(String::as_str).collect();
+
+    // Case 1: tight room (max_tokens=80) -> Stage 2 fires on token 80, first job also receives done.
+    let body_loop = json(
+        r#"{"messages":[{"role":"user","content":"Solve"}],"max_tokens":80,"enable_thinking":true,"stream":false}"#,
+    );
+    let seen_loop = Submissions::default();
+    let opt = ServiceOptions { thinking_answer_room: Some(0), thinking_loop_guard: true, ..Default::default() };
+    let trace_loop = serve_with(CHAT, &body_loop, opt.clone(), |_| {
+        Jobs::new("qwen4", &[turn(&refs[..80], "length")], &QWEN_CLOSE, false, seen_loop.clone())
+            .with_think_end("</think>")
+    });
+    assert_eq!(trace_loop.status, [200]);
+    let sub_loop = seen_loop.lock().unwrap();
+    assert_eq!(sub_loop.len(), 1);
+    assert!(
+        matches!(sub_loop[0].options.get("log_turn"), Some(Value::Bool(false))),
+        "first job must set log_turn=false when loop guard is armed: {:?}",
+        sub_loop[0].options
+    );
+    let sink = Arc::new(CaptureSink::default());
+    let shared = Shared::new(EngineConfig { context: 256, ..Default::default() }, Arc::new(SystemClock), sink.clone());
+    let sched_job = crate::sched::backend::build_job(
+        &shared,
+        &[1],
+        &sub_loop[0].request,
+        &SubmitOptions::from_dict(&sub_loop[0].options),
+    )
+    .unwrap();
+    shared.stamp(
+        &sched_job,
+        Value::Dict(dict! {
+            "event" => "done", "prompt_tokens" => 1i64, "completion_tokens" => 80i64, "finish_reason" => "length"
+        }),
+    );
+    let backend_turns = sink.lines().into_iter().filter(|l| l.starts_with("crucible_turn ")).count();
+    let handler_turns = trace_loop.logs.iter().filter(|l| l.starts_with("crucible_turn ")).count();
+    assert_eq!(backend_turns + handler_turns, 1, "backend={backend_turns} handler={handler_turns}");
+
+    // Case 2: normal completion without loop trigger under room=0 + loop_guard=on still emits exactly one turn.
+    let body_ok = json(
+        r#"{"messages":[{"role":"user","content":"Solve"}],"max_tokens":80,"enable_thinking":true,"stream":false}"#,
+    );
+    let seen_ok = Submissions::default();
+    let trace_ok = serve_with(CHAT, &body_ok, opt, |_| {
+        Jobs::new("qwen4", &[turn(&["Quick.", "</think>", "Done.", EOS], "stop")], &QWEN_CLOSE, false, seen_ok.clone())
+            .with_think_end("</think>")
+    });
+    assert_eq!(trace_ok.status, [200]);
+    let sub_ok = seen_ok.lock().unwrap();
+    assert!(matches!(sub_ok[0].options.get("log_turn"), Some(Value::Bool(false))));
+    let ok_sink = Arc::new(CaptureSink::default());
+    let ok_shared = Shared::new(EngineConfig { context: 256, ..Default::default() }, Arc::new(SystemClock), ok_sink.clone());
+    let ok_job = crate::sched::backend::build_job(
+        &ok_shared,
+        &[1],
+        &sub_ok[0].request,
+        &SubmitOptions::from_dict(&sub_ok[0].options),
+    )
+    .unwrap();
+    ok_shared.stamp(
+        &ok_job,
+        Value::Dict(dict! {
+            "event" => "done", "prompt_tokens" => 1i64, "completion_tokens" => 4i64, "finish_reason" => "stop"
+        }),
+    );
+    let ok_backend = ok_sink.lines().into_iter().filter(|l| l.starts_with("crucible_turn ")).count();
+    let ok_handler = trace_ok.logs.iter().filter(|l| l.starts_with("crucible_turn ")).count();
+    assert_eq!(ok_backend + ok_handler, 1, "backend={ok_backend} handler={ok_handler}");
+}

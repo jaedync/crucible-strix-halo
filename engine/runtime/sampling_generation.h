@@ -55,8 +55,13 @@ template <class Engine>
 std::pair<int, float> SampledDraftPick(Engine& eng, int rows, const sampling::Options& options,
                                        const sampling::PenaltyHistory& history, uint64_t position) {
   if constexpr (requires { eng.DraftShortlistPacket(rows, options); }) {
+    auto spec_opts_for = [&](const sampling::Options& base) {
+      sampling::Options spec_opts = base;
+      if (spec_opts.DryActive()) spec_opts.dry_penalty_cap = double(history.DryMaxPenalty(base));
+      return spec_opts;
+    };
     if (sampling::CanPenaltyShortlist(options)) {
-      if (const sampling::ShortlistPacket* pkt = eng.DraftShortlistPacket(rows, options)) {
+      if (const sampling::ShortlistPacket* pkt = eng.DraftShortlistPacket(rows, spec_opts_for(options))) {
         if (auto dist = sampling::VerifyShortlistPacket(*pkt, options, history))
           return {dist->KeyedSample(options.seed, position), sampling::ShortlistRawMargin(*pkt)};
       }
@@ -66,7 +71,7 @@ std::pair<int, float> SampledDraftPick(Engine& eng, int rows, const sampling::Op
       sampling::Options draft_opts = options;
       draft_opts.top_k = sampling::kShortlistMaxK;
       if (sampling::CanPenaltyShortlist(draft_opts)) {
-        if (const sampling::ShortlistPacket* pkt = eng.DraftShortlistPacket(rows, draft_opts)) {
+        if (const sampling::ShortlistPacket* pkt = eng.DraftShortlistPacket(rows, spec_opts_for(draft_opts))) {
           if (auto dist = sampling::VerifyShortlistPacket(*pkt, draft_opts, history))
             return {dist->KeyedSample(options.seed, position), sampling::ShortlistRawMargin(*pkt)};
         }

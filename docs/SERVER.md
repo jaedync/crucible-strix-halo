@@ -952,14 +952,18 @@ The thinking loop guard (`--thinking-loop-guard on`, the default) protects chat 
 It uses two stages and never modifies answer content or tool-call arguments:
 
 - Stage 1 applies thinking-only anti-cycle (DRY) logit suppression in the shared host sampler (`multiplier = 0.8`, `base = 1.75`, `allowed_length = 8`, `range = 1024`, `penalty_cap = 12.0`).
-  When a thinking suffix of 8 or more tokens matches an earlier thinking span, the sampler penalizes only the exact continuation token that would repeat the cycle.
+  It runs on thinking-phase families that advertise `thinking_dry: 1` (Flash-Next, Qwen 4, Mistral 5 Nano, GLM-5.3, and DeepSeek V4.1).
+  When a thinking suffix of 8 or more tokens matches an earlier thinking span, the sampler penalizes only the repeated continuation token.
   Non-repeating steps incur 0.000000 KL and 0.0 shortlist margin, and speculation stays bit-identical to serial decode.
   Stage 1 turns off automatically when thinking closes.
 - Stage 2 monitors thinking tokens on the server with bounded memory (512-token window).
-  If a hard periodic cycle (period 1 to 256, span 80 or more tokens, 5 repeats for periods 1 to 3 or 4 repeats for periods 4 to 256) or 16-gram duplication collapse (70 percent or higher over 512 thinking tokens) persists inside thinking, the server closes the thinking block (`reasoning_closed_by: "loop_guard"`), writes a `crucible_thinking_loop_guard` metric line to stderr, and continues generation in the answer phase.
+  It detects two severe conditions inside thinking: an exact periodic cycle or a 16-gram duplication collapse.
+  An exact cycle triggers at a span of 80 or more tokens (5 repeats for periods 1 to 3, or 4 repeats for periods 4 to 256).
+  A duplication collapse triggers at 70 percent or more duplicate 16-grams over 512 thinking tokens.
+  When Stage 2 triggers, the server closes thinking (`reasoning_closed_by: "loop_guard"`), writes `crucible_thinking_loop_guard` to stderr, and continues in the answer phase.
 - Pass `--thinking-loop-guard off` to disable both stages.
-  Under `CRUCIBLE_EXACT=1`, both stages are disabled and omitted `--thinking-answer-room` resolves to `0`.
-  `GET /v1/identity` reports `thinking_loop_guard` and `thinking_answer_room` in `runtime_flags`.
+  Under `CRUCIBLE_EXACT=1`, both stages are disabled and an omitted `--thinking-answer-room` resolves to `0`.
+  `GET /v1/identity` reports `thinking_loop_guard` and `thinking_answer_room` in `runtime_flags` (`null` for `auto`, `0` under `CRUCIBLE_EXACT=1`).
 
 The client must execute each function and send one tool result for each call ID.
 Include the assistant message and its `tool_calls` before these results.

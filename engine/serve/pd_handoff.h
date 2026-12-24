@@ -16,7 +16,8 @@ inline void CheckPairs(int spec, int window, size_t length, int mpos, bool carry
 }
 inline void Check(const ServeRequest& r, bool mtp, bool sampled = false) {
   if ((r.spec && (!mtp || r.max_tokens <= 1)) || !r.images.empty() || !r.addons.IsStock() || r.constraint || r.rope != RopeMode::Plain ||
-      r.HasSampling() || r.think_moe_top_k || (!sampled && r.sampling.HostDraw()))
+      r.output_sampling || r.tool_sampling || r.think_moe_top_k ||
+      (!sampled && (r.sampling.HostDraw() || r.thinking_sampling)))
     throw std::runtime_error("PD supports single-policy text only; sampling requires --pd-sampled and speculation requires --pd-mtp");
 }
 inline std::string Prefix(const ServeRequest& r, const ConversationSnapshot& s, int prefill, const std::string& identity) {

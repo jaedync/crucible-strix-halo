@@ -697,6 +697,7 @@ int main(int argc, char** argv) {
       CHECK(lines[0].find("\"prefill_rows\":128") != std::string::npos);
       CHECK(lines[0].find("\"output_sampling\":1") != std::string::npos);
       CHECK(lines[0].find("\"tool_sampling\":1") != std::string::npos);
+      CHECK(lines[0].find("\"thinking_dry\"") == std::string::npos);
       CHECK(lines[0].find("\"think_moe_top_k_max\":4") != std::string::npos);
       CHECK(lines[0].find("\"slot_contexts\":[32,32]") != std::string::npos);
       CHECK(lines[0].find("\"ping\":true") != std::string::npos);

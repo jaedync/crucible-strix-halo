@@ -491,4 +491,50 @@ fn thinking_dry_wire_forwarding_is_strictly_thinking_phase_and_engine_gated() {
     no_end.think_end_id = Some(None);
     let skipped = build_job(&dry_shared, &[1, 2], &think_req, &no_end).unwrap();
     assert!(!skipped.payload.contains_key("thinking_dry"));
+
+    // H3 regression: NemoChonk maps enable_thinking=false to effort=low, which can still open [THINK].
+    // Stage 1 thinking_dry must remain wired on NemoChonk low-effort chat requests.
+    let nemo_ready = pyjson::loads(
+        r#"{"event":"ready","context":128,"output_sampling":1,"tool_sampling":1,"thinking_dry":1,"model":{"arch":"nemochonk","vocab":262144,"eos":2,"layers":72,"hidden":3072}}"#,
+    )
+    .unwrap();
+    let mut nemo_cfg =
+        EngineConfig { context: 128, stop_ids: vec![2], markers: [35, 9, 2], ..EngineConfig::default() };
+    validate_ready_base(&mut nemo_cfg, &nemo_ready).unwrap();
+    assert!(nemo_cfg.thinking_dry_ready);
+    let nemo_shared = Arc::new(Shared::new(nemo_cfg, Arc::new(SystemClock), Arc::new(CaptureSink::default())));
+    let mut nemo_opts = SubmitOptions::new();
+    nemo_opts.think_end_id = Some(Some(35));
+    nemo_opts.thinking_dry = Some(dry_spec.clone());
+    let nemo_low = validate_request(&chat_body(r#", "enable_thinking": false"#), "chat", &o).unwrap();
+    let nemo_job = build_job(&nemo_shared, &[1, 3, 4], &nemo_low, &nemo_opts).unwrap();
+    e1_common::assert_py_eq(nemo_job.payload.get("thinking_dry").unwrap(), &dry_spec);
+    e1_common::assert_py_eq(nemo_job.payload.get("in_thinking").unwrap(), &Value::Int(1));
+    e1_common::assert_py_eq(nemo_job.payload.get("think_end_id").unwrap(), &Value::Int(35));
+
+    // H2 regression: Inkling2 ready does not advertise thinking_dry, so direct text and tool-call requests
+    // never receive thinking_dry.
+    let ink_ready = pyjson::loads(
+        r#"{"event":"ready","context":128,"output_sampling":1,"tool_sampling":1,"think_moe_top_k_max":4,"model":{"arch":"inkling2_loop","vocab":200064,"eos":200002,"layers":32,"hidden":2048}}"#,
+    )
+    .unwrap();
+    let mut ink_cfg = EngineConfig { context: 128, stop_ids: vec![200002], ..EngineConfig::default() };
+    validate_ready_base(&mut ink_cfg, &ink_ready).unwrap();
+    assert!(!ink_cfg.thinking_dry_ready);
+    let ink_shared = Arc::new(Shared::new(ink_cfg, Arc::new(SystemClock), Arc::new(CaptureSink::default())));
+    let mut ink_opts = SubmitOptions::new();
+    ink_opts.think_end_id = Some(Some(200010));
+    ink_opts.thinking_dry = Some(dry_spec);
+    let ink_job = build_job(&ink_shared, &[1, 2], &think_req, &ink_opts).unwrap();
+    assert!(!ink_job.payload.contains_key("thinking_dry"));
+    let ink_tool_req = validate_request(
+        &chat_body(
+            r#", "enable_thinking": true, "tools": [{"type": "function", "function": {"name": "ping"}}]"#,
+        ),
+        "chat",
+        &o,
+    )
+    .unwrap();
+    let ink_tool_job = build_job(&ink_shared, &[1, 2], &ink_tool_req, &ink_opts).unwrap();
+    assert!(!ink_tool_job.payload.contains_key("thinking_dry"));
 }

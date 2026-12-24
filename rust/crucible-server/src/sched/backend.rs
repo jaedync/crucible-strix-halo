@@ -1457,7 +1457,11 @@ pub fn build_job(
         policy.insert("cache_tail".into(), Value::str("guard"));
     }
     let think_open = request.in_thinking.unwrap_or_else(|| {
-        options.after.is_none() && crate::response::opens_thinking(request, config.markers == GLM5NEXT_MARKER_IDS)
+        options.after.is_none()
+            && crate::response::opens_thinking(
+                request,
+                config.markers == GLM5NEXT_MARKER_IDS || config.model.arch == "nemochonk",
+            )
     });
     let (markers, tool_seqs) = phase_fields(&config, request, options, ids, think_open, &mut policy)?;
     let mut pixels = None;
