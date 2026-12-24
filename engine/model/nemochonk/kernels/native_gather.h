@@ -2,9 +2,9 @@
 // Native prefill DSA gather with loads ahead of their use. Bitwise equal to GatherAttentionFp8Compact.
 //
 // That kernel loads the values of each 16-row subtile after the sums of the subtile before it: eight
-// dependent loads and 16 barriers for each 128 rows. Here, the values of all eight subtiles load during
-// the scores, the row pointers and scales load one block ahead, and a register transpose replaces the
-// LDS stage. Each operation and its order stay the same.
+// dependent loads and 16 barriers for each 128 rows. Here, the keys and values of a block load during the
+// sums of the block before it, and a register transpose replaces the LDS stage. Each rounded operation and its
+// order stay the same.
 #pragma once
 
 #include "native_attend.h"
@@ -20,9 +20,10 @@ using dsa_detail::F16x16;
 using dsa_detail::F8;
 using dsa_detail::inf;
 using dsa_detail::panel_barrier;
-using dsa_detail::unpack_e4m3_16;
+using dsa_detail::panel_peer;
 
 constexpr int kSplits = 2, kBlock = 128, kSubtiles = kBlock / 16;
+constexpr uint32_t kHalfMask = 0xbf80bf80u;  // Sign, the four low exponent bits and three mantissa bits.
 
 struct GatherStage {
   F16x16 query[16][16];
@@ -35,52 +36,145 @@ struct GatherStage {
   float peak[2][kSubtiles][20], down[2][kSubtiles];
 };
 
+extern "C" __device__ float MulZero(float, float) __asm__("llvm.amdgcn.fmul.legacy");  // 0 times anything is +0.
+
+// expf for x <= 0: the library sequence without its range check for large x.
+__device__ __forceinline__ float ExpDown(float x) {
+#pragma clang fp contract(off)
+  const float p = x * 0x1.715476p+0f, n = rintf(p);
+  const float q = fmaf(x, 0x1.4ae0bep-26f, fmaf(x, 0x1.715476p+0f, -p));
+  const float y = __builtin_amdgcn_ldexpf(__builtin_amdgcn_exp2f((p - n) + q), int(n));
+  return x < -0x1.9d1da0p+6f ? 0.f : y;
+}
+
+// Two E4M3FN bytes, each in the high byte of a half, to exact FP16 halves. The product also makes the small bytes
+// normal numbers: WMMA aligns its terms by their exponents, so subnormal halves change the last bit of some sums.
+__device__ __forceinline__ uint32_t ToHalves(uint32_t high_bytes) {
+  using Shorts = short __attribute__((ext_vector_type(2)));
+  using Halves = _Float16 __attribute__((ext_vector_type(2)));
+  const uint32_t bits = __builtin_bit_cast(uint32_t, Shorts(__builtin_bit_cast(Shorts, high_bytes) >> 1)) & kHalfMask;
+  return __builtin_bit_cast(uint32_t, Halves(__builtin_bit_cast(Halves, bits) * _Float16(256.f)));
+}
+__device__ __forceinline__ F16x16 ToHalves(DsaU32x4 raw) {
+  uint32_t words[8];
+#pragma unroll
+  for (int d = 0; d < 4; ++d) {
+    words[2 * d] = ToHalves(__builtin_amdgcn_perm(0u, raw[d], 0x010c000cu));
+    words[2 * d + 1] = ToHalves(__builtin_amdgcn_perm(0u, raw[d], 0x030c020cu));
+  }
+  return __builtin_bit_cast(F16x16, words);
+}
+
 template <int Mask>
 __device__ __forceinline__ uint32_t Peer(uint32_t x) {
   return __builtin_amdgcn_mov_dpp(x, 0x160 | Mask, 15, 15, true);
 }
 
-// Transpose 16 x 16 bytes in one half-wave. Lane l starts with row l and ends with column l.
-__device__ __forceinline__ DsaU32x4 TransposeBytes(DsaU32x4 x, int l) {
-  const bool b3 = l & 8, b2 = l & 4;
-  const uint32_t r0 = Peer<8>(b3 ? x[0] : x[2]), r1 = Peer<8>(b3 ? x[1] : x[3]);
-  x = b3 ? DsaU32x4{r0, r1, x[2], x[3]} : DsaU32x4{x[0], x[1], r0, r1};
-  const uint32_t s0 = Peer<4>(b2 ? x[0] : x[1]), s1 = Peer<4>(b2 ? x[2] : x[3]);
-  x = b2 ? DsaU32x4{s0, x[1], s1, x[3]} : DsaU32x4{x[0], s0, x[2], s1};
-  const uint32_t half = (l & 2) ? 0x03020706u : 0x05040100u, byte = (l & 1) ? 0x03070105u : 0x06020400u;
-#pragma unroll
-  for (int i = 0; i < 4; ++i) x[i] = __builtin_amdgcn_perm(Peer<2>(x[i]), x[i], half);
-#pragma unroll
-  for (int i = 0; i < 4; ++i) x[i] = __builtin_amdgcn_perm(Peer<1>(x[i]), x[i], byte);
-  return x;
+// In the lanes of the mask: mine. In the others: the value of theirs in lane ^ Mask. One operation, which the
+// compiler does not make from a select and a DPP move.
+template <int Mask>
+__device__ __forceinline__ uint32_t PeerUnless(uint32_t lanes, uint32_t theirs, uint32_t mine) {
+  static_assert(Mask == 4 || Mask == 8);
+  uint32_t out;
+  if constexpr (Mask == 8) {
+    asm("v_cndmask_b32_e64_dpp %0, %1, %2, %3 row_xmask:8 row_mask:0xf bank_mask:0xf bound_ctrl:1"
+        : "=&v"(out) : "v"(theirs), "v"(mine), "s"(lanes));
+  } else {
+    asm("v_cndmask_b32_e64_dpp %0, %1, %2, %3 row_xmask:4 row_mask:0xf bank_mask:0xf bound_ctrl:1"
+        : "=&v"(out) : "v"(theirs), "v"(mine), "s"(lanes));
+  }
+  return out;
 }
 
-// Same operations as native_attend::detail::ScoreKeysBlock. The eight loads of a half start together.
-// An empty row reads idle bytes: each byte is a finite number, and the row gets the score -inf.
-__device__ __forceinline__ void ScoreRows(GatherStage& lds, const DsaKvRow* row, const uint8_t* idle, int key, int l16,
-                                          int half) {
-  const bool valid = row != nullptr;
-  const uint8_t* bytes = valid ? row->k : idle;
-  const float s0 = valid ? row->scale[0] : 0.0f, s1 = valid ? row->scale[1] : 0.0f;
+// Transpose 16 x 16 bytes in one half-wave: lane l starts with row l and ends with column l, as FP16 halves.
+__device__ __forceinline__ F16x16 TransposeToHalves(DsaU32x4 x, int l) {
+  constexpr uint32_t b3 = 0xff00ff00u, b2 = 0xf0f0f0f0u;  // The lanes with bit 3 or bit 2.
+  x = DsaU32x4{PeerUnless<8>(~b3, x[2], x[0]), PeerUnless<8>(~b3, x[3], x[1]), PeerUnless<8>(b3, x[0], x[2]),
+               PeerUnless<8>(b3, x[1], x[3])};
+  x = DsaU32x4{PeerUnless<4>(~b2, x[1], x[0]), PeerUnless<4>(b2, x[0], x[1]), PeerUnless<4>(~b2, x[3], x[2]),
+               PeerUnless<4>(b2, x[2], x[3])};
+  const uint32_t half = (l & 2) ? 0x03020706u : 0x05040100u;
+  const uint32_t low = (l & 1) ? 0x010c050cu : 0x040c000cu, high = (l & 1) ? 0x030c070cu : 0x060c020cu;
+  uint32_t words[8];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const uint32_t y = __builtin_amdgcn_perm(Peer<2>(x[i]), x[i], half);
+    words[2 * i] = ToHalves(__builtin_amdgcn_perm(Peer<1>(y), y, low));
+    words[2 * i + 1] = ToHalves(__builtin_amdgcn_perm(Peer<1>(y), y, high));
+  }
+  return __builtin_bit_cast(F16x16, words);
+}
+
+// A global load. A flat load also waits for the LDS.
+__device__ __forceinline__ DsaU32x4 LoadBytes(const uint8_t* p) {
+  using Word4 = uint32_t __attribute__((ext_vector_type(4), aligned(4)));
+  return *(const __attribute__((address_space(1))) Word4*)p;
+}
+
+// The bytes and scales of one key row. An empty row reads idle bytes, and it gets the score -inf.
+struct KeyBytes {
+  DsaU32x4 raw[16];
+  float s0, s1;
+  bool live;
+
+  // Two halves: all 16 loads at one place need too many registers.
+  __device__ __forceinline__ void LoadHalf(const DsaKvRow* row, const uint8_t* idle, int half) {
+    const uint8_t* bytes = row ? row->k : idle;
+#pragma unroll
+    for (int i = 8 * half; i < 8 * half + 8; ++i) raw[i] = LoadBytes(bytes + 16 * i);
+  }
+  __device__ __forceinline__ void LoadScale(const DsaKvRow* row) {
+    live = row != nullptr;
+    s0 = s1 = 0.f;
+    if (live) s0 = row->scale[0], s1 = row->scale[1];
+  }
+};
+
+// Same rounded operations as native_attend::detail::ScoreKeysBlock. query_scale has the factor 1/16.
+__device__ __forceinline__ void ScoreRows(GatherStage& lds, const KeyBytes& row, int key, int l16, int half) {
   F8 acc[2] = {};
 #pragma unroll
-  for (int part = 0; part < 2; ++part) {
-    DsaU32x4 raw[8];
-#pragma unroll
-    for (int j = 0; j < 8; ++j) __builtin_memcpy(&raw[j], bytes + (8 * part + j) * 16, 16);
+  for (int part = 0; part < 2; ++part)
 #pragma unroll
     for (int j = 0; j < 8; ++j)
-      acc[part] =
-          __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(lds.query[8 * part + j][l16], unpack_e4m3_16(raw[j]), acc[part]);
-  }
+      acc[part] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(lds.query[8 * part + j][l16],
+                                                             ToHalves(row.raw[8 * part + j]), acc[part]);
 #pragma unroll
   for (int h = 0; h < 8; ++h) {
     const int head = 2 * h + half;
     const float scale = lds.query_scale[head];
-    const float d0 = (acc[0][h] == 0.0f || s0 == 0.0f) ? 0.0f : (acc[0][h] * 0.0625f) * (s0 * scale);
-    const float d1 = (acc[1][h] == 0.0f || s1 == 0.0f) ? 0.0f : (acc[1][h] * 0.0625f) * (s1 * scale);
-    lds.score[key][head] = valid ? (d0 + d1) : -inf;
+    const float d0 = MulZero(acc[0][h], row.s0 * scale), d1 = MulZero(acc[1][h], row.s1 * scale);
+    lds.score[key][head] = row.live ? (d0 + d1) : -inf;
   }
+}
+
+// native_attend::detail::OnlineSoftmaxBlock with ExpDown.
+__device__ __forceinline__ void Softmax(int t, float (&score)[kBlock][20], float (&rescale)[16], float& maximum,
+                                        float& denominator) {
+  const int head = t >> 4, lane = t & 15;
+  float peak = maximum, s[8];
+#pragma unroll
+  for (int j = 0; j < 8; ++j) s[j] = score[lane + 16 * j][head], peak = fmaxf(peak, s[j]);
+  peak = fmaxf(peak, panel_peer<8>(peak));
+  peak = fmaxf(peak, panel_peer<4>(peak));
+  peak = fmaxf(peak, panel_peer<2>(peak));
+  peak = fmaxf(peak, panel_peer<1>(peak));
+  float local = 0.0f;
+  const float origin = peak == -inf ? 0.0f : peak;
+#pragma unroll
+  for (int j = 0; j < 8; ++j) {
+    const float p = ExpDown(s[j] - origin);
+    local += p;
+    score[lane + 16 * j][head] = p;
+  }
+  local += panel_peer<8>(local);
+  local += panel_peer<4>(local);
+  local += panel_peer<2>(local);
+  local += panel_peer<1>(local);
+  const float scale = ExpDown(maximum - origin);
+  denominator = fmaf(denominator, scale, local);
+  maximum = peak;
+  if (!lane) rescale[head] = scale;
 }
 
 // The scaled FP16 weights of one head and subtile. All waves of a scale group share them.
@@ -109,19 +203,23 @@ __device__ __forceinline__ void StageWeights(GatherStage& lds, int parity, int g
   if (!head) lds.down[group][subtile] = tiny ? 0x1p-64f : 1.0f;
 }
 
-// Same operations as native_attend::detail::AccumulatePvSubtile.
+// Same rounded operations as native_attend::detail::AccumulatePvSubtile.
 __device__ __forceinline__ void AccumulateSubtile(const GatherStage& lds, const DsaU32x4& raw, int group, int subtile,
-                                                  int l16, int half, F8 (&acc)[2]) {
+                                                  int l16, int half, const F8& zero, F8 (&acc)[2]) {
   const F16x16 p = lds.weight[group][subtile][l16];
-  const float down = lds.down[group][subtile];
-  const DsaU32x4 own = TransposeBytes(raw, l16);
-  DsaU32x4 peer;
+  // One value for the wave, in an SGPR, so that two of the sums below issue together.
+  const float down = __uint_as_float(__builtin_amdgcn_readfirstlane(__float_as_uint(lds.down[group][subtile])));
+  const F16x16 values = TransposeToHalves(raw, l16);
+  uint32_t own[8], first[8], second[8];
+  __builtin_memcpy(own, &values, 32);
 #pragma unroll
-  for (int i = 0; i < 4; ++i)
-    peer[i] = __builtin_amdgcn_permlanex16(own[i], own[i], 0x76543210u, 0xfedcba98u, false, false);
-  F8 t0 = {}, t1 = {};
-  t0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(p, unpack_e4m3_16(half ? peer : own), t0);
-  t1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(p, unpack_e4m3_16(half ? own : peer), t1);
+  for (int i = 0; i < 8; ++i) {
+    const uint32_t peer = __builtin_amdgcn_permlanex16(own[i], own[i], 0x76543210u, 0xfedcba98u, true, true);
+    first[i] = half ? peer : own[i];
+    second[i] = half ? own[i] : peer;
+  }
+  const F8 t0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(p, __builtin_bit_cast(F16x16, first), zero);
+  const F8 t1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(p, __builtin_bit_cast(F16x16, second), zero);
 #pragma unroll
   for (int i = 0; i < 8; ++i) {
     const float top = lds.peak[group][subtile][2 * i + half];
@@ -140,11 +238,9 @@ static __global__ void __launch_bounds__(256)
   const int* row_ids = ids ? ids + size_t(r) * k : nullptr;
   const auto* idle = reinterpret_cast<const uint8_t*>(query);  // Readable bytes for the loads of empty rows.
   const auto load_id = [&](int pos) { return pos >= span ? -1 : row_ids ? row_ids[pos] : pos; };
-  const auto resolve = [&](int id) {
-    return dsa_detail::selected_row<false>(cache, batch.kv_segs, batch.page_ids, nullptr, id, visible, visible);
-  };
 
   native_attend::detail::NormalizeQueryHead<Pow2Scale>(query, r, t, lds.query, lds.query_scale);
+  if (!l16) lds.query_scale[t >> 4] *= 0.0625f;
   const DsaKvRow* row = nullptr;
   float scale[2] = {};
   int id = -1;
@@ -155,7 +251,7 @@ static __global__ void __launch_bounds__(256)
     lds.value_scale[parity][1][t] = scale[1];
   };
   const auto advance = [&](int next) {
-    row = resolve(id);
+    row = dsa_detail::selected_row<false>(cache, batch.kv_segs, batch.page_ids, nullptr, id, visible, visible);
     scale[0] = row ? row->scale[2] : 0.0f;
     scale[1] = row ? row->scale[3] : 0.0f;
     id = load_id(next);
@@ -168,23 +264,38 @@ static __global__ void __launch_bounds__(256)
   panel_barrier();
 
   float maximum = -inf, denominator = 0.0f;
-  F8 acc[2] = {};
+  F8 acc[2] = {}, zero;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    float z = 0.f;
+    asm("" : "+v"(z));  // Keep the zeros in registers: the compiler makes them again for each product otherwise.
+    zero[i] = z;
+  }
+  const int key = wave * 16 + l16;
+  KeyBytes keys;
+  DsaU32x4 values[kSubtiles];
+  int32_t live = 0, coming = 0;
+  const auto load_value = [&](int parity, int s) {
+    const DsaKvRow* source = lds.rows[parity][16 * s + l16];
+    values[s] = LoadBytes((source ? source->v : idle) + wave * 32 + half * 16);
+    coming |= int32_t(source != nullptr) << s;
+  };
+#pragma unroll
+  for (int s = 0; s < kSubtiles; ++s) load_value(0, s);
+  keys.LoadHalf(lds.rows[0][key], idle, 0);
+  keys.LoadHalf(lds.rows[0][key], idle, 1);
+  keys.LoadScale(lds.rows[0][key]);
   int parity = 0;
 #pragma unroll 1
   for (int base = split * kBlock; base < span; base += kBlock * kSplits, parity ^= 1) {
-    DsaU32x4 values[kSubtiles];
-    int32_t live = 0;
-#pragma unroll
-    for (int s = 0; s < kSubtiles; ++s) {
-      const DsaKvRow* source = lds.rows[parity][16 * s + l16];
-      __builtin_memcpy(&values[s], (source ? source->v : idle) + wave * 32 + half * 16, 16);
-      live |= int32_t(source != nullptr) << s;
-    }
+    live = coming;
+    coming = 0;
     if (owns_row) advance(base + 2 * kSplits * kBlock + t);
-    const int key = wave * 16 + l16;
-    ScoreRows(lds, lds.rows[parity][key], idle, key, l16, half);
+    ScoreRows(lds, keys, key, l16, half);
+    if (owns_row) publish(parity ^ 1);
     panel_barrier();
-    native_attend::detail::OnlineSoftmaxBlock(t, lds.score, lds.rescale, maximum, denominator);
+    keys.LoadHalf(lds.rows[parity ^ 1][key], idle, 0);
+    Softmax(t, lds.score, lds.rescale, maximum, denominator);
     panel_barrier();
     StageWeights(lds, parity, t >> 7, (t >> 4) & 7, l16);
     panel_barrier();
@@ -196,11 +307,13 @@ static __global__ void __launch_bounds__(256)
     }
 #pragma unroll
     for (int s = 0; s < kSubtiles; ++s) {
-      if (base + 16 * s >= span) break;
+      if (base + 16 * s >= span) break;  // Then this block is the last one.
       // An empty row needs zero values: a zero weight times an idle value still changes the last bit of a WMMA sum.
-      AccumulateSubtile(lds, values[s] & uint32_t(__builtin_amdgcn_sbfe(live, s, 1)), group, s, l16, half, acc);
+      AccumulateSubtile(lds, values[s] & uint32_t(__builtin_amdgcn_sbfe(live, s, 1)), group, s, l16, half, zero, acc);
+      load_value(parity ^ 1, s);
     }
-    if (owns_row) publish(parity ^ 1);
+    keys.LoadHalf(lds.rows[parity ^ 1][key], idle, 1);
+    keys.LoadScale(lds.rows[parity ^ 1][key]);
     panel_barrier();
   }
 
