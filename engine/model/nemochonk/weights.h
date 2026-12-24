@@ -8,13 +8,17 @@
 #include <deque>
 #include <memory>
 #include <new>
+#include <optional>
 #ifdef __HIPCC__
 #include "../../gfx1151/common.h"
 #include "kernels/gdp.h"
 #include "kernels/huffman_device.h"
 #include "kernels/g64.h"
+#include "kernels/native_prefill.h"
 #include "kernels/sparse_decode.h"
 #include "trunk_device.h"
+#else
+#include "trunk_pack.h"
 #endif
 
 namespace crucible::nemochonk {
@@ -97,17 +101,22 @@ class Buffer {
   uint8_t* ptr_ = nullptr;
 };
 
-inline uint64_t Reservation(int context, bool exact = true, bool vision = false) {
+inline uint64_t Reservation(int context, bool exact = true, bool vision = false,
+                            std::optional<trunk::NativePrefill> native_override = std::nullopt) {
   Require(context > 0 && context <= kNemoContext, "context outside 1..1048576");
   // Covers sizeof(Workspace) + kBank + gpu::kSnapshots, checked in forward.h.
   const uint64_t base = (exact ? kResident : kPackedResident) + kTables + kWorkspaceBudget + (256ULL<<20) + 262144 + 6440ULL*context;
-  const auto stock = vision ? base + kVisionResident + kVisionWorkspaceBytes : base;
+  uint64_t total = vision ? base + kVisionResident + kVisionWorkspaceBytes : base;
 #ifdef __HIPCC__
-  const auto* dir = SwitchText("CRUCIBLE_NEMO_TRUNK");
-  trunk::CheckOption(dir, exact);
-  if (dir) return trunk::Reservation(stock, trunk::Pack{});
+  const auto opt = trunk::ParseOption(SwitchText("CRUCIBLE_NEMO_TRUNK"), exact);
+  const auto mode = native_override ? *native_override : opt.native_prefill;
+  Require(!exact || mode == trunk::NativePrefill::kOff, "native prefill requires non-exact inference");
+  if (!opt.dir.empty()) total = trunk::Reservation(total, trunk::Pack{});
+  total += trunk::NativePrefillReservation(mode);
+#else
+  (void)native_override;
 #endif
-  return stock;
+  return total;
 }
 // Admission at session creation covers only allocations after engine load.
 // Unified dynamic paged KV pool shares physical pages across all 1..16 slots.
@@ -193,19 +202,43 @@ struct ScaledMatrix {
 };
 #endif
 
+struct NativeOverlayBytes {
+  uint64_t mx8_dsa = 0;
+  uint64_t mx8_dense = 0;
+  uint64_t mx8_shared = 0;
+  uint64_t mx8_indexer = 0;
+  uint64_t bf16_gdp = 0;
+  uint64_t bf16_gdp_logits = 0;
+  uint64_t bf16_routed = 0;
+  uint64_t bf16_indexer = 0;
+  uint64_t bf16_head = 0;
+  uint64_t Total() const noexcept {
+    return mx8_dsa + mx8_dense + mx8_shared + mx8_indexer + bf16_gdp + bf16_gdp_logits +
+           bf16_routed + bf16_indexer + bf16_head;
+  }
+};
+
 struct NemoCapacityError : std::runtime_error { using std::runtime_error::runtime_error; };
 class Weights {
  public:
   explicit Weights(const std::string& root, int context, bool exact=true, bool vision=false,
                    const std::string& draft_overlay={},
-                   const std::string& draft_overlay_sha256={}, bool raw_bf16=false)
+                   const std::string& draft_overlay_sha256={}, bool raw_bf16=false,
+                   std::optional<trunk::NativePrefill> native_prefill_override = std::nullopt,
+                   bool load_native_head = false)
       : exact_(exact), vision_(vision), raw_bf16_(raw_bf16) {
     Require(!raw_bf16 || exact, "raw BF16 projections require exact mode");
-    const char* trunk_dir = SwitchText("CRUCIBLE_NEMO_TRUNK");
+    const char* trunk_spec = SwitchText("CRUCIBLE_NEMO_TRUNK");
 #ifdef __HIPCC__
-    trunk::CheckOption(trunk_dir, exact_);
+    const auto trunk_opt = trunk::ParseOption(trunk_spec, exact_);
+    native_prefill_ = native_prefill_override ? *native_prefill_override : trunk_opt.native_prefill;
+    Require(!exact_ || (native_prefill_ == trunk::NativePrefill::kOff && !load_native_head),
+            "native prefill overlay requires non-exact inference");
 #else
-    Require(!trunk_dir, "CRUCIBLE_NEMO_TRUNK requires a HIP build");
+    Require(!trunk_spec, "CRUCIBLE_NEMO_TRUNK requires a HIP build");
+    Require(!native_prefill_override || *native_prefill_override == trunk::NativePrefill::kOff,
+            "native prefill requires a HIP build");
+    (void)load_native_head;
 #endif
     ValidateParams(ReadText(root + "/params.json"));
     auto schema = Schema(vision_,raw_bf16_);
@@ -229,14 +262,17 @@ class Weights {
     }
     // kResident already counts full BF16 weights plus .qscale_weight, so raw_bf16
     // (which keeps BF16 weights and drops .qscale_weight) is strictly bounded by it.
-    const auto need = Reservation(context, exact_, vision_);
+    const auto need = Reservation(context, exact_, vision_, native_prefill_override);
     DraftOverlay draft(exact_,schema,draft_overlay,draft_overlay_sha256);
     draft_overlay_sha256_ = draft.Sha256Hex();
 #ifdef __HIPCC__
     size_t available = 0, total = 0;
     HIP_OK(hipMemGetInfo(&available,&total));
     if (available < need) throw NemoCapacityError("insufficient GPU memory for this context");
-    if (trunk_dir) trunk_.Load(trunk_dir,root,schema);
+    if (!exact_ && (native_prefill_ != trunk::NativePrefill::kOff || load_native_head)) {
+      PackNativePrefill(root, schema, index, offsets, native_prefill_, load_native_head);
+    }
+    if (!trunk_opt.dir.empty()) trunk_.Load(trunk_opt.dir,root,schema);
     if (exact_) PackProjections(root,schema,index,offsets);
     else PackG64(root,schema,index,offsets,draft);
 #else
@@ -296,6 +332,10 @@ class Weights {
 #ifdef __HIPCC__
   const LinJob* Trunk(const std::string& key) const { return trunk_.Find(key); }
   const std::string& TrunkDigest() const { return trunk_.Digest(); }
+  trunk::NativePrefill NativePrefill() const noexcept { return native_prefill_; }
+  const NativeOverlayBytes& NativeBytes() const noexcept { return native_bytes_; }
+  bool HasMx8(const std::string& key) const { return scaled_.contains(key); }
+  bool HasLossless(const std::string& key) const { return lossless_.contains(key); }
   kernels::Mx8Matrix Mx8(const std::string& key) const { return scaled_.at(key).view; }
   kernels::huffman::View Lossless(const std::string& key) const { return lossless_.at(key).view; }
   kernels::GdpWeights Gdp(int layer) const { return gdp_[layer]; }
@@ -402,6 +442,68 @@ class Weights {
     Buffer::Fetch(&invalid,bad,sizeof(invalid));
     Require(!invalid,"invalid projection weight or scale");
   }
+  void PackNativePrefill(const std::string& root, const Layout& schema, const Index& index,
+                         const Offsets& offsets, trunk::NativePrefill mode, bool load_head) {
+    const bool want_mx8 = trunk::NativePrefillNeedsMx8(mode);
+    const bool want_bf16 = trunk::NativePrefillNeedsBf16(mode);
+    const size_t max_count = size_t(kDenseWidth) * kWidth;
+    Buffer source, scales, error;
+    if (want_mx8) {
+      source.Allocate(max_count * 2);
+      scales.Allocate(max_count / 8);
+      error.Allocate(sizeof(int));
+      error.Zero(sizeof(int));
+    }
+    auto read = [&](const std::string& name, void* dst) {
+      const auto& t = schema.at(name);
+      File file(root + "/" + Shard(index.at(name)));
+      file.Read(offsets.at(name), dst, t.Bytes());
+    };
+    for (const auto& [name, t] : schema) {
+      if (t.dtype != "BF16" || t.shape.size() != 2 || !name.ends_with(".weight") ||
+          schema::IsVisionTensor(name)) continue;
+      const auto key = name.substr(0, name.size() - 7);
+      const bool is_head = (key == "output");
+      if (!key.starts_with("layers.") && !(load_head && is_head)) continue;
+      const auto scale = key + ".qscale_weight";
+      const int n = int(t.shape[0]), k = int(t.shape[1]);
+      if (schema.contains(scale)) {
+        if (!want_mx8) continue;
+        std::vector<uint16_t> raw(size_t(n) * k);
+        std::vector<float> qs(raw.size() / 32);
+        read(name, raw.data());
+        read(scale, qs.data());
+        Buffer::Upload(source.Data(), raw.data(), t.Bytes());
+        Buffer::Upload(scales.Data(), qs.data(), qs.size() * sizeof(float));
+        scaled_[key].Load(reinterpret_cast<uint16_t*>(source.Data()),
+                          reinterpret_cast<float*>(scales.Data()), n, k,
+                          reinterpret_cast<int*>(error.Data()));
+        const uint64_t bytes = uint64_t(n) * uint64_t(k) + uint64_t(n) * uint64_t(k) / 32;
+        if (key.find(".indexer.") != std::string::npos) native_bytes_.mx8_indexer += bytes;
+        else if (key.find(".attention.") != std::string::npos) native_bytes_.mx8_dsa += bytes;
+        else if (key.find(".shared_experts.") != std::string::npos) native_bytes_.mx8_shared += bytes;
+        else native_bytes_.mx8_dense += bytes;
+      } else if ((want_bf16 && LosslessProjection(key, k)) || (load_head && is_head)) {
+        std::vector<uint16_t> raw(size_t(n) * k);
+        read(name, raw.data());
+        auto& slot = lossless_[key];
+        slot.Load(raw);
+        const uint64_t bytes = uint64_t(slot.view.word_count) * 4 +
+                               uint64_t(slot.view.rows) * sizeof(kernels::huffman::Row) +
+                               kernels::huffman::kTableSize * sizeof(uint32_t);
+        if (is_head) native_bytes_.bf16_head += bytes;
+        else if (key.find(".indexer.") != std::string::npos) native_bytes_.bf16_indexer += bytes;
+        else if (key.ends_with(".w_decay") || key.ends_with(".w_beta")) native_bytes_.bf16_gdp_logits += bytes;
+        else if (key.find(".attention.") != std::string::npos) native_bytes_.bf16_gdp += bytes;
+        else native_bytes_.bf16_routed += bytes;
+      }
+    }
+    if (want_mx8) {
+      int bad = 0;
+      Buffer::Fetch(&bad, error.Data(), sizeof(bad));
+      Require(!bad, "invalid native prefill MXFP8 weight or scale");
+    }
+  }
   void PackProjections(const std::string& root, Layout& schema, const Index& index,
                        const std::unordered_map<std::string,uint64_t>& offsets) {
     const size_t max_count = size_t(kDenseWidth)*kWidth;
@@ -489,6 +591,8 @@ class Weights {
   std::array<kernels::GdpWeights,kGdp> gdp_;
   std::unordered_map<std::string,ScaledMatrix> scaled_;
   std::unordered_map<std::string,LosslessMatrix> lossless_;
+  trunk::NativePrefill native_prefill_ = trunk::NativePrefill::kOff;
+  NativeOverlayBytes native_bytes_{};
 #endif
   bool CompactScales([[maybe_unused]] const std::string& key) const {
 #ifdef __HIPCC__
@@ -607,6 +711,7 @@ struct WeightPlan {
     if (!w.Exact()) {
       target_head=w.Q8("output");
       target_tail=w.Q8("output_tail");
+      if (w.HasLossless("output")) head=View("output");
     } else head=View("output");
 #else
     head=View("output");
@@ -674,17 +779,19 @@ struct WeightPlan {
   Scaled Mx(const std::string& key, int n, int k=kWidth) const {
 #ifdef __HIPCC__
     if (w_.RawBf16()) return {{},{},n,w_.Bf(key+".weight"),k};
-    if (auto* job=w_.Trunk(key)) return {{},{},n,nullptr,0,job};
+    const auto mx = w_.HasMx8(key) ? w_.Mx8(key) : kernels::Mx8Matrix{};
+    if (auto* job=w_.Trunk(key)) return {mx,{},n,nullptr,0,job};
     if (w_.Exact()) return {w_.Mx8(key),{},n};
-    return {{},w_.Q8(key),n};
+    return {mx,w_.Q8(key),n};
 #else
     return {w_.Bf(key+".weight"),w_.RawBf16() ? nullptr : w_.Float(key+".qscale_weight"),n,k};
 #endif
   }
   Plain Projection(const std::string& key) const {
 #ifdef __HIPCC__
-    if (auto* job=w_.Trunk(key)) return {{},{},job};
-    if (!w_.Exact()) return {{},w_.Q8(key)};
+    const auto ll = w_.HasLossless(key) ? w_.Lossless(key) : Lossless{};
+    if (auto* job=w_.Trunk(key)) return {ll,{},job};
+    if (!w_.Exact()) return {ll,w_.Q8(key)};
     return {View(key),{}};
 #else
     return w_.Bf(key+".weight");
@@ -701,12 +808,19 @@ struct WeightPlan {
   }
   RecurrentWeights GdpLayer(const std::string& p, int index) const {
 #ifdef __HIPCC__
+    const bool has_ll = w_.HasLossless(p+"wq");
+    const Lossless lq = has_ll ? View(p+"wq") : Lossless{};
+    const Lossless lk = has_ll ? View(p+"wk") : Lossless{};
+    const Lossless lv = has_ll ? View(p+"wv") : Lossless{};
+    const Lossless lg = has_ll ? View(p+"wo_gate") : Lossless{};
+    const Lossless ld = has_ll ? View(p+"w_decay") : Lossless{};
+    const Lossless lb = has_ll ? View(p+"w_beta") : Lossless{};
     if (auto* q=w_.Trunk(p+"wq")) {
       trunk::GdpInput input{q,w_.Trunk(p+"wk"),w_.Trunk(p+"wv"),w_.Trunk(p+"wo_gate")};
       Require(input.k && input.v && input.gate,"incomplete GDP input");
-      return {{},{},{},{},{},{},Projection(p+"wo"),w_.Gdp(index),{},w_.Q8(p+"logits"),input};
+      return {lq,lk,lv,lg,ld,lb,Projection(p+"wo"),w_.Gdp(index),{},w_.Q8(p+"logits"),input};
     }
-    if (!w_.Exact()) return {{},{},{},{},{},{},Projection(p+"wo"),w_.Gdp(index),
+    if (!w_.Exact()) return {lq,lk,lv,lg,ld,lb,Projection(p+"wo"),w_.Gdp(index),
                               w_.Q8(p+"input"),w_.Q8(p+"logits")};
 #endif
     return {View(p+"wq"),View(p+"wk"),View(p+"wv"),View(p+"wo_gate"),
@@ -722,13 +836,22 @@ struct WeightPlan {
     const auto i=p+"indexer.";
 #ifdef __HIPCC__
     const bool stacked=w_.Trunk(p+"qkv")!=nullptr;
-#else
-    constexpr bool stacked=false;
-#endif
-    return {stacked ? Mx(p+"qkv",4608) : Mx(p+"wq",4096),stacked ? Scaled{} : Mx(p+"wk",256),
-            stacked ? Scaled{} : Mx(p+"wv",256),Mx(i+"wq_b",512),Mx(p+"wo",kWidth,4096),
+    Scaled sq = stacked ? Mx(p+"qkv",4608) : Mx(p+"wq",4096);
+    Scaled sk = stacked ? Scaled{} : Mx(p+"wk",256);
+    Scaled sv = stacked ? Scaled{} : Mx(p+"wv",256);
+    if (stacked && w_.HasMx8(p+"wq")) {
+      sq.mx = w_.Mx8(p+"wq");
+      sk.mx = w_.Mx8(p+"wk"); sk.n = 256;
+      sv.mx = w_.Mx8(p+"wv"); sv.n = 256;
+    }
+    return {sq,sk,sv,Mx(i+"wq_b",512),Mx(p+"wo",kWidth,4096),
             Projection(i+"wk"),Projection(i+"weights_proj"),w_.Bf(i+"q_input_norm.weight"),
             w_.Bf(i+"q_input_norm.bias"),w_.Bf(i+"k_norm.weight"),w_.Bf(i+"k_norm.bias")};
+#else
+    return {Mx(p+"wq",4096),Mx(p+"wk",256),Mx(p+"wv",256),Mx(i+"wq_b",512),Mx(p+"wo",kWidth,4096),
+            Projection(i+"wk"),Projection(i+"weights_proj"),w_.Bf(i+"q_input_norm.weight"),
+            w_.Bf(i+"q_input_norm.bias"),w_.Bf(i+"k_norm.weight"),w_.Bf(i+"k_norm.bias")};
+#endif
   }
   const Weights& w_;
 };

@@ -1,0 +1,532 @@
+// SPDX-License-Identifier: Apache-2.0
+// Native lossless BF16 Huffman and MXFP8 TileProduct prefill schedule and stream overlap.
+#pragma once
+
+namespace crucible::nemochonk {
+namespace native_prefill_detail {
+struct EventTimer {
+  double* bucket = nullptr;
+  hipEvent_t start = nullptr, stop = nullptr;
+  explicit EventTimer(double* dst) : bucket(dst) {
+    if (!bucket) return;
+    HIP_OK(hipEventCreate(&start));
+    HIP_OK(hipEventCreate(&stop));
+    HIP_OK(hipEventRecord(start, nullptr));
+  }
+  EventTimer(const EventTimer&) = delete;
+  EventTimer& operator=(const EventTimer&) = delete;
+  ~EventTimer() {
+    if (!bucket) return;
+    HIP_OK_CLEANUP(hipEventRecord(stop, nullptr));
+    HIP_OK_CLEANUP(hipEventSynchronize(stop));
+    float ms = 0.f;
+    HIP_OK_CLEANUP(hipEventElapsedTime(&ms, start, stop));
+    *bucket += double(ms);
+    HIP_OK_CLEANUP(hipEventDestroy(start));
+    HIP_OK_CLEANUP(hipEventDestroy(stop));
+  }
+};
+
+constexpr size_t kTilesU16 = size_t(kernels::kGdpInput) * kWidth;
+constexpr size_t kGdpWoTileOffset = size_t(kernels::kGdpLogits) * kWidth;
+static_assert(kGdpWoTileOffset % 256 == 0);
+static_assert(kGdpWoTileOffset + size_t(kWidth) * 1536 <= kTilesU16);
+
+// Place DSA w.out (3072 x 4096 = 24 MiB) at the tail of Tiles() (108 MiB),
+// leaving 84 MiB at the front strictly disjoint from every Attend scratch path.
+constexpr size_t kDsaWoTileOffset = kTilesU16 - size_t(kWidth) * 4096;
+constexpr size_t kDsaFrontBytes = kDsaWoTileOffset * sizeof(uint16_t);
+static_assert(kDsaWoTileOffset % 256 == 0);
+static_assert(kernels::dsa_detail::dsa_stream_select_bytes(
+                  kernels::dsa_detail::kStreamMaxQueries, kernels::kDsaTopK,
+                  kernels::dsa_detail::kStreamWindowF16) <= kDsaFrontBytes);
+static_assert(kernels::dsa_detail::dsa_mwg_select_bytes(
+                  kernels::dsa_detail::kMwgMaxQueries, kNemoContext, kernels::kDsaTopK) <= kDsaFrontBytes);
+static_assert(kernels::dsa_panel_scratch_panels(kernels::dsa_detail::kPanelLimit, kChunk) *
+                  sizeof(kernels::dsa_detail::IndexPanelF16) <= kDsaFrontBytes);
+
+// Place MoE up (4.5 MiB), shared w1 (24 MiB), and shared w2 (24 MiB) disjointly in Tiles()
+// so sidecar_ stream can expand them concurrently with PanelExperts.
+constexpr size_t kMoeUpTileOffset = 0;
+constexpr size_t kMoeW1TileOffset = size_t(kWidth) * kLatent;
+constexpr size_t kMoeW2TileOffset = kMoeW1TileOffset + size_t(kInner) * kWidth;
+static_assert(kMoeW1TileOffset % 256 == 0 && kMoeW2TileOffset % 256 == 0);
+static_assert(kMoeW2TileOffset + size_t(kWidth) * kInner <= kTilesU16);
+}  // namespace native_prefill_detail
+
+inline bool Network::NativeScopeActive() const noexcept {
+  if (exact_ || native_prefill_.mode == trunk::NativePrefill::kOff) return false;
+  if (pass_ || verifying_ || dflash_wide_verify_ || fork_.Branched()) return false;
+  return prefill_ || native_prefill_.decode;
+}
+
+inline bool Network::UseNativeMx8(int m) const noexcept {
+  (void)m;
+  return NativeScopeActive() && trunk::NativePrefillNeedsMx8(native_prefill_.mode);
+}
+
+inline bool Network::UseNativeBf16(int m) const noexcept {
+  (void)m;
+  return NativeScopeActive() && trunk::NativePrefillNeedsBf16(native_prefill_.mode);
+}
+
+inline void Network::RunNativeGdpScan(const RecurrentWeights& w, kernels::GdpRows io, int m, int layer, bool compact) {
+  native_prefill_detail::EventTimer tm(native_prefill_.profile ? &native_prefill_.profile->fused_scan_ms : nullptr);
+  const auto state = gpu::State(slot_->live.Data(), layer, false);
+  if (compact) HIP_OK(kernels::LaunchGdpParallel<true>(nullptr, m, w.params, io, state));
+  else if (m >= kernels::gdp_detail::kScanTile) HIP_OK(kernels::LaunchGdpParallel<false>(nullptr, m, w.params, io, state));
+  else HIP_OK(kernels::LaunchGdpPrefill(nullptr, m, w.params, io, state));
+}
+
+inline void Network::NativeRecurrent(const RecurrentWeights& w, int m, int layer, bool input_panel) {
+  namespace np = kernels::native_prefill;
+  auto* prof = native_prefill_.profile;
+  Require(w.q.words && w.k.words && w.v.words && w.gate.words && w.decay.words && w.beta.words && w.out.lossless.words,
+          "native GDP BF16 Huffman weights not loaded");
+  if (m <= 8) {
+    gpu::ProjectLossless(&a_->gpu, w.q, a_->x, a_->q, m, kWidth);
+    gpu::ProjectLossless(&a_->gpu, w.k, a_->x, a_->k, m, 9216);
+    gpu::ProjectLossless(&a_->gpu, w.v, a_->x, a_->v, m, 4608);
+    gpu::ProjectLossless(&a_->gpu, w.gate, a_->x, a_->gate, m, 1536);
+    gpu::ProjectLossless(&a_->gpu, w.decay, a_->x, a_->decay, m, 24);
+    gpu::ProjectLossless(&a_->gpu, w.beta, a_->x, a_->beta, m, 72);
+    const kernels::GdpRows io{a_->q, a_->decay, a_->heads, kWidth, 24, 1536, true, a_->k, a_->v, a_->gate, a_->beta};
+    RunNativeGdpScan(w, io, m, layer, false);
+    gpu::ProjectLossless(&a_->gpu, w.out.lossless, a_->heads, a_->update, m, kWidth, 1536);
+    Ops::Round(a_->update, m * kWidth);
+    return;
+  }
+
+  const bool compact = (m % kernels::gdp_detail::kScanTile == 0) &&
+                       (native_prefill_.mode != trunk::NativePrefill::kAllFp32Gdp);
+  auto* packed = reinterpret_cast<uint16_t*>(input_panel ? a_->x : a_->gpu.prepared);
+  if (!input_panel) {
+    native_prefill_detail::EventTimer tm(prof ? &prof->pack_input_ms : nullptr);
+    HIP_OK(kernels::g64::PackInput<kWidth>(a_->x, packed, m));
+  }
+
+  if (prof) {
+    {
+      native_prefill_detail::EventTimer tm(&prof->expand_huff_ms);
+      HIP_OK(np::ExpandHuffman<3072>(w.q, Tiles()));
+      HIP_OK(np::ExpandHuffman<3072>(w.k, Tiles() + np::kGdpQRows * 3072));
+      HIP_OK(np::ExpandHuffman<3072>(w.v, Tiles() + np::kGdpVRowOffset * 3072));
+      HIP_OK(np::ExpandHuffman<3072>(w.gate, Tiles() + np::kGdpGateRowOffset * 3072));
+    }
+    {
+      native_prefill_detail::EventTimer tm(&prof->tile_gdp_ms);
+      if (compact)
+        HIP_OK((kernels::g64::MultiplyTiles<256, true, true>(
+            packed, Tiles(), reinterpret_cast<uint16_t*>(a_->expert_mid), 18432, 3072, m)));
+      else
+        HIP_OK((kernels::g64::MultiplyTiles<256, true, false>(
+            packed, Tiles(), a_->expert_mid, 18432, 3072, m)));
+    }
+  } else {
+    HIP_OK(np::ProjectHuffmanGdpTiles(w.q, w.k, w.v, w.gate, packed, a_->expert_mid, m, Tiles(), compact));
+  }
+
+  const kernels::GdpRows io{a_->expert_mid, a_->routing, a_->heads, kernels::kGdpInput,
+                            kernels::kGdpLogits, kernels::kGdpOutput, true};
+  const bool overlap_wo = ((native_prefill_.overlap_mask & 1u) != 0) && !prof;
+  uint16_t* wo_tile = Tiles() + native_prefill_detail::kGdpWoTileOffset;
+  if (overlap_wo) {
+    sidecar_.Run(
+        [&](hipStream_t s) { HIP_OK(np::ExpandHuffman<1536>(w.out.lossless, wo_tile, s)); },
+        [&] {
+          HIP_OK(np::ProjectHuffmanLogits(w.decay, w.beta, packed, a_->routing, m, Tiles()));
+          RunNativeGdpScan(w, io, m, layer, compact);
+        });
+  } else {
+    if (prof) {
+      {
+        native_prefill_detail::EventTimer tm(&prof->expand_huff_ms);
+        HIP_OK(kernels::huffman::ExpandRows(w.decay, 0, 24, Tiles(), nullptr));
+        HIP_OK(kernels::huffman::ExpandRows(w.beta, 0, 72, Tiles() + size_t(24) * 3072, nullptr));
+      }
+      {
+        native_prefill_detail::EventTimer tm(&prof->tile_gdp_ms);
+        const dim3 grid(3, (m + 63) / 64);
+        if (m % 64 == 0) np::LogitPanelBf16<true><<<grid, 64>>>(Tiles(), packed, a_->routing, m);
+        else np::LogitPanelBf16<false><<<grid, 64>>>(Tiles(), packed, a_->routing, m);
+        HIP_OK(hipGetLastError());
+      }
+    } else {
+      HIP_OK(np::ProjectHuffmanLogits(w.decay, w.beta, packed, a_->routing, m, Tiles()));
+    }
+    RunNativeGdpScan(w, io, m, layer, compact);
+    {
+      native_prefill_detail::EventTimer tm(prof ? &prof->expand_huff_ms : nullptr);
+      HIP_OK(np::ExpandHuffman<1536>(w.out.lossless, wo_tile));
+    }
+  }
+
+  auto* out_packed = reinterpret_cast<uint16_t*>(a_->gpu.prepared);
+  {
+    native_prefill_detail::EventTimer tm(prof ? &prof->pack_input_ms : nullptr);
+    HIP_OK(kernels::g64::PackInput<1536>(a_->heads, out_packed, m));
+  }
+  {
+    native_prefill_detail::EventTimer tm(prof ? &prof->tile_gdp_ms : nullptr);
+    HIP_OK((np::ProjectHuffmanTiles<1536, true>(w.out.lossless, out_packed, a_->update, m, kWidth, wo_tile, true)));
+  }
+}
+
+inline void Network::NativeAttention(const AttentionWeights& w, int m, int pos, int layer) {
+  namespace np = kernels::native_prefill;
+  auto* prof = native_prefill_.profile;
+  const bool use_mx8 = UseNativeMx8(m);
+  const bool use_bf16 = UseNativeBf16(m);
+  auto* packed = reinterpret_cast<uint16_t*>(a_->gpu.prepared);
+
+  if (use_mx8) {
+    Require(w.q.mx.values && w.k.mx.values && w.v.mx.values && w.iq.mx.values && w.out.mx.values,
+            "native DSA MXFP8 weights not loaded");
+    if (m >= native_prefill_.mx8_tile_min) {
+      if (prof) {
+        constexpr size_t query = size_t(4096) * kWidth, narrow = size_t(256) * kWidth;
+        {
+          native_prefill_detail::EventTimer tm(&prof->pack_input_ms);
+          HIP_OK((kernels::g64::PackInput<kWidth, true>(a_->x, packed, m)));
+        }
+        {
+          native_prefill_detail::EventTimer tm(&prof->expand_mx8_ms);
+          HIP_OK(np::ExpandMx8(w.q.mx, Tiles()));
+          HIP_OK(np::ExpandMx8(w.k.mx, Tiles() + query));
+          HIP_OK(np::ExpandMx8(w.v.mx, Tiles() + query + narrow));
+        }
+        {
+          native_prefill_detail::EventTimer tm(&prof->tile_dsa_ms);
+          HIP_OK(kernels::g64::MultiplyAttention(packed, Tiles(), a_->q, a_->k, a_->v, m));
+        }
+      } else {
+        HIP_OK(np::ProjectMx8Attention(w.q.mx, w.k.mx, w.v.mx, a_->x, a_->q, a_->k, a_->v, m, packed, Tiles()));
+      }
+    } else if (m > 8 && kernels::brief::DenseFits(m, kWidth)) {
+      const auto* prepared = Prepare(a_->x, m * kWidth);
+      HIP_OK(np::ProjectMx8Short(w.q.mx, prepared, a_->q, m));
+      HIP_OK(np::ProjectMx8Short(w.k.mx, prepared, a_->k, m));
+      HIP_OK(np::ProjectMx8Short(w.v.mx, prepared, a_->v, m));
+    } else {
+      const auto* prepared = Prepare(a_->x, m * kWidth);
+      HIP_OK(kernels::Mx8Project<true>(w.q.mx, prepared, a_->q, m, 4096, true, nullptr));
+      HIP_OK(kernels::Mx8Project<true>(w.k.mx, prepared, a_->k, m, 256, true, nullptr));
+      HIP_OK(kernels::Mx8Project<true>(w.v.mx, prepared, a_->v, m, 256, true, nullptr));
+    }
+  } else {
+    const auto* prepared = Prepare(a_->x, m * kWidth);
+    if (!w.q.sidecar && UsePanels(m) && w.q.q8.bits == 6 && w.k.q8.bits == 6 && w.v.q8.bits == 6) {
+      constexpr size_t query = size_t(4096) * kWidth, narrow = size_t(256) * kWidth;
+      auto* tile = Tiles();
+      auto* p = tile + query + 2 * narrow;
+      HIP_OK(kernels::g64::PackInput<kWidth>(prepared, p, m));
+      HIP_OK(kernels::g64::Expand(w.q.q8, tile));
+      HIP_OK(kernels::g64::Expand(w.k.q8, tile + query));
+      HIP_OK(kernels::g64::Expand(w.v.q8, tile + query + narrow));
+      HIP_OK(kernels::g64::MultiplyAttention(p, tile, a_->q, a_->k, a_->v, m));
+    } else if (w.q.sidecar && TrunkPanels(m)) {
+      auto* p = Tiles() + size_t(4608) * kWidth;
+      HIP_OK(kernels::g64::ProjectTrunk(*w.q.sidecar, prepared, a_->q, m, p, Tiles(), 4096, a_->k, a_->v));
+    } else if (w.q.sidecar) {
+      sidecar_.Run([&](hipStream_t s) {
+        trunk::Project(*w.q.sidecar, prepared, a_->q, m, 4096, a_->k, a_->v, DecodeProjection(m), s);
+      });
+    } else {
+      Mx(a_->q, prepared, w.q, m);
+      Mx(a_->k, prepared, w.k, m);
+      Mx(a_->v, prepared, w.v, m);
+    }
+  }
+
+  if (use_bf16 && w.ik.lossless.words) {
+    if (m > 8) {
+      {
+        native_prefill_detail::EventTimer tm(prof ? &prof->pack_input_ms : nullptr);
+        HIP_OK(kernels::g64::PackInput<kWidth>(a_->x, packed, m));
+      }
+      {
+        native_prefill_detail::EventTimer tm(prof ? &prof->expand_huff_ms : nullptr);
+        HIP_OK(np::ExpandHuffman<3072>(w.ik.lossless, Tiles()));
+      }
+      {
+        native_prefill_detail::EventTimer tm(prof ? &prof->tile_dsa_ms : nullptr);
+        HIP_OK((np::ProjectHuffmanTiles<3072, true>(w.ik.lossless, packed, a_->ik, m, 128, Tiles(), true)));
+      }
+    } else {
+      gpu::ProjectLossless(&a_->gpu, w.ik.lossless, a_->x, a_->ik, m, 128, kWidth);
+      Ops::Round(a_->ik, m * 128);
+    }
+  } else {
+    Bf(a_->ik, a_->x, w.ik, m, 128);
+  }
+  {
+    native_prefill_detail::EventTimer tm(prof ? &prof->other_ms : nullptr);
+    Norm(a_->ik, a_->ik, w.k_norm, m, 128, w.k_bias);
+  }
+
+  const int context = pos + m;
+  if (context > dsa_detail::topk) {
+    {
+      native_prefill_detail::EventTimer tm(prof ? &prof->other_ms : nullptr);
+      Norm(a_->temp, a_->x, w.q_norm, m, kWidth, w.q_bias);
+    }
+    if (use_mx8) {
+      if (m >= native_prefill_.mx8_tile_min) {
+        {
+          native_prefill_detail::EventTimer tm(prof ? &prof->pack_input_ms : nullptr);
+          HIP_OK((kernels::g64::PackInput<kWidth, true>(a_->temp, packed, m)));
+        }
+        {
+          native_prefill_detail::EventTimer tm(prof ? &prof->expand_mx8_ms : nullptr);
+          HIP_OK(np::ExpandMx8(w.iq.mx, Tiles()));
+        }
+        {
+          native_prefill_detail::EventTimer tm(prof ? &prof->tile_dsa_ms : nullptr);
+          HIP_OK(np::ProjectMx8Tiles(w.iq.mx, packed, a_->iq, m, Tiles(), true));
+        }
+      } else if (m > 8 && kernels::brief::DenseFits(m, kWidth)) {
+        HIP_OK(np::ProjectMx8Short(w.iq.mx, Prepare(a_->temp, m * kWidth), a_->iq, m));
+      } else {
+        HIP_OK(kernels::Mx8Project<true>(w.iq.mx, Prepare(a_->temp, m * kWidth), a_->iq, m, 512, true, nullptr));
+      }
+    } else {
+      Mx(a_->iq, Prepare(a_->temp, m * kWidth), w.iq, m);
+    }
+    if (use_bf16 && w.iw.lossless.words) {
+      if (m > 8) {
+        native_prefill_detail::EventTimer tm(prof ? &prof->tile_dsa_ms : nullptr);
+        HIP_OK(np::ProjectHuffmanNarrow(w.iw.lossless, a_->x, a_->iw, m, 4, Tiles()));
+      } else {
+        gpu::ProjectLossless(&a_->gpu, w.iw.lossless, a_->x, a_->iw, m, 4, kWidth);
+        Ops::Round(a_->iw, m * 4);
+      }
+    } else {
+      Bf(a_->iw, a_->x, w.iw, m, 4);
+    }
+  }
+
+  const bool overlap_wo = use_mx8 && m >= native_prefill_.mx8_tile_min &&
+                          ((native_prefill_.overlap_mask & 2u) != 0) && !prof;
+  uint16_t* wo_tile = Tiles() + native_prefill_detail::kDsaWoTileOffset;
+  if (overlap_wo) {
+    sidecar_.Run(
+        [&](hipStream_t s) { HIP_OK(np::ExpandMx8(w.out.mx, wo_tile, s)); },
+        [&] {
+          slot_->kv[layer].Attend(&a_->gpu.attention, a_->q, a_->k, a_->v, a_->iq, a_->ik, a_->iw, a_->heads,
+                                  pos, m, layer == kDsa, exact_, prefill_, Tiles(),
+                                  layer == kDsa ? draft_fork_ : fork_);
+        });
+    HIP_OK((kernels::g64::PackInput<4096, true>(a_->heads, packed, m)));
+    HIP_OK(np::ProjectMx8Tiles(w.out.mx, packed, a_->update, m, wo_tile, true));
+    return;
+  }
+
+  {
+    native_prefill_detail::EventTimer tm(prof ? &prof->dsa_attend_ms : nullptr);
+    slot_->kv[layer].Attend(&a_->gpu.attention, a_->q, a_->k, a_->v, a_->iq, a_->ik, a_->iw, a_->heads,
+                            pos, m, layer == kDsa, exact_, prefill_, Tiles(),
+                            layer == kDsa ? draft_fork_ : fork_);
+  }
+  if (use_mx8) {
+    if (m >= native_prefill_.mx8_tile_min) {
+      {
+        native_prefill_detail::EventTimer tm(prof ? &prof->pack_input_ms : nullptr);
+        HIP_OK((kernels::g64::PackInput<4096, true>(a_->heads, packed, m)));
+      }
+      {
+        native_prefill_detail::EventTimer tm(prof ? &prof->expand_mx8_ms : nullptr);
+        HIP_OK(np::ExpandMx8(w.out.mx, Tiles()));
+      }
+      {
+        native_prefill_detail::EventTimer tm(prof ? &prof->tile_dsa_ms : nullptr);
+        HIP_OK(np::ProjectMx8Tiles(w.out.mx, packed, a_->update, m, Tiles(), true));
+      }
+    } else if (m > 8 && kernels::brief::DenseFits(m, 4096)) {
+      HIP_OK(np::ProjectMx8Short(w.out.mx, Prepare(a_->heads, m * 4096), a_->update, m));
+    } else {
+      HIP_OK(kernels::Mx8Project<true>(w.out.mx, Prepare(a_->heads, m * 4096), a_->update, m, kWidth, true, nullptr));
+    }
+    return;
+  }
+  if (w.out.sidecar && TrunkPanels(m)) {
+    HIP_OK(kernels::g64::ProjectTrunk<true>(*w.out.sidecar, a_->heads, a_->update, m, packed, Tiles(), kWidth));
+    return;
+  }
+  Mx(a_->update, Prepare(a_->heads, m * 4096), w.out, m);
+}
+
+inline void Network::NativeDense(const DenseWeights& w, int m, bool w1_pre, uint16_t* tw1,
+                                 bool w2_pre, uint16_t* tw2) {
+  namespace np = kernels::native_prefill;
+  auto* prof = native_prefill_.profile;
+  Require(w.w1.mx.values && w.w2.mx.values, "native dense/shared MXFP8 weights not loaded");
+  if (m >= native_prefill_.mx8_tile_min) {
+    auto* packed = reinterpret_cast<uint16_t*>(a_->gpu.prepared);
+    auto* mid = reinterpret_cast<uint16_t*>(a_->mid);
+    uint16_t* tile1 = tw1 ? tw1 : Tiles();
+    uint16_t* tile2 = tw2 ? tw2 : Tiles();
+    if (prof) {
+      {
+        native_prefill_detail::EventTimer tm(&prof->pack_input_ms);
+        HIP_OK((kernels::g64::PackInput<kWidth, true>(a_->x, packed, m)));
+      }
+      if (!w1_pre) {
+        native_prefill_detail::EventTimer tm(&prof->expand_mx8_ms);
+        HIP_OK(np::ExpandMx8(w.w1.mx, tile1));
+      }
+      {
+        native_prefill_detail::EventTimer tm(&prof->tile_dense_ms);
+        HIP_OK((kernels::g64::MultiplyTiles<128, true>(packed, tile1, mid, w.w1.mx.n, w.w1.mx.k, m,
+                                                       a_->gpu.dense_activation)));
+      }
+      if (!w2_pre) {
+        native_prefill_detail::EventTimer tm(&prof->expand_mx8_ms);
+        HIP_OK(np::ExpandMx8(w.w2.mx, tile2));
+      }
+      {
+        native_prefill_detail::EventTimer tm(&prof->tile_dense_ms);
+        HIP_OK(kernels::g64::MultiplyPanel<true>(mid, tile2, a_->update, w.w2.mx.n, w.w2.mx.k, m));
+      }
+    } else {
+      HIP_OK(np::ProjectMx8DensePair(w.w1.mx, w.w2.mx, a_->x, a_->update, m, packed, mid, tile1, tile2,
+                                     a_->gpu.dense_activation, w1_pre, w2_pre));
+    }
+    return;
+  }
+  const auto* prepared = Prepare(a_->x, m * kWidth);
+  if (m > 8 && kernels::brief::DenseFits(m, kWidth)) {
+    HIP_OK(np::ProjectMx8Short(w.w1.mx, prepared, a_->mid, m));
+    const int count = m * w.w1.n;
+    kernels::linear::InputKernel<true><<<count / 256, 256>>>(a_->mid, a_->gpu.prepared, count, true);
+    HIP_OK(hipGetLastError());
+    HIP_OK(np::ProjectMx8Short(w.w2.mx, a_->gpu.prepared, a_->update, m));
+    return;
+  }
+  HIP_OK(kernels::Mx8Project<true>(w.w1.mx, prepared, a_->mid, m, w.w1.n, true, nullptr));
+  const int count = m * w.w1.n;
+  kernels::linear::InputKernel<true><<<count / 256, 256>>>(a_->mid, a_->gpu.prepared, count, true);
+  HIP_OK(hipGetLastError());
+  HIP_OK(kernels::Mx8Project<true>(w.w2.mx, a_->gpu.prepared, a_->update, m, kWidth, true, nullptr));
+}
+
+inline void Network::NativeMixture(const ExpertWeights& w, int m, bool shortcut_panel) {
+  namespace np = kernels::native_prefill;
+  auto* prof = native_prefill_.profile;
+  const bool use_bf16 = UseNativeBf16(m);
+  const bool use_mx8 = UseNativeMx8(m);
+
+  if (use_bf16) {
+    Require(w.gate.lossless.words && w.down.lossless.words && w.up.lossless.words,
+            "native MoE wrapper BF16 Huffman weights not loaded");
+    if (m > 8) {
+      auto* packed = reinterpret_cast<uint16_t*>(shortcut_panel ? a_->shortcut : a_->gpu.prepared);
+      if (!shortcut_panel) {
+        native_prefill_detail::EventTimer tm(prof ? &prof->pack_input_ms : nullptr);
+        HIP_OK(kernels::g64::PackInput<kWidth>(a_->shortcut, packed, m));
+      }
+      {
+        native_prefill_detail::EventTimer tm(prof ? &prof->expand_huff_ms : nullptr);
+        HIP_OK(np::ExpandHuffman<3072>(w.down.lossless, Tiles()));
+      }
+      {
+        native_prefill_detail::EventTimer tm(prof ? &prof->tile_moe_wrap_ms : nullptr);
+        HIP_OK((np::ProjectHuffmanTiles<3072, false>(w.down.lossless, packed, a_->down, m, kLatent, Tiles(), true)));
+      }
+      {
+        native_prefill_detail::EventTimer tm(prof ? &prof->expand_huff_ms : nullptr);
+        HIP_OK(np::ExpandHuffman<3072>(w.gate.lossless, Tiles()));
+      }
+      {
+        native_prefill_detail::EventTimer tm(prof ? &prof->tile_moe_wrap_ms : nullptr);
+        HIP_OK((np::ProjectHuffmanTiles<3072, false>(w.gate.lossless, packed, a_->routing, m, kExperts, Tiles(), true)));
+      }
+    } else {
+      gpu::ProjectLossless(&a_->gpu, w.gate.lossless, a_->shortcut, a_->routing, m, kExperts, kWidth);
+      gpu::ProjectLossless(&a_->gpu, w.down.lossless, a_->shortcut, a_->down, m, kLatent, kWidth);
+    }
+  } else if (UsePanels(m)) {
+    auto* packed = reinterpret_cast<uint16_t*>(shortcut_panel ? a_->shortcut : a_->gpu.prepared);
+    if (!shortcut_panel) HIP_OK(kernels::g64::PackInput<kWidth>(a_->shortcut, packed, m));
+    HIP_OK(kernels::g64::ProjectTiles<false>(w.down.q8, packed, a_->down, m, Tiles()));
+    HIP_OK(kernels::g64::ProjectGate<false>(w.gate.q8, packed, a_->routing, m));
+  } else {
+    Bf(a_->routing, a_->shortcut, w.gate, m, kExperts, kWidth, false);
+    Bf(a_->down, a_->shortcut, w.down, m, kLatent, kWidth, false);
+  }
+
+  const bool dyn = DynamicRouted(m);
+  const bool ov_up = use_bf16 && m > 8 && ((native_prefill_.overlap_mask & 4u) != 0) && !prof && !dyn;
+  const bool ov_sh = use_mx8 && m >= native_prefill_.mx8_tile_min &&
+                     ((native_prefill_.overlap_mask & 8u) != 0) && !prof && !dyn;
+  uint16_t* up_tile = Tiles() + native_prefill_detail::kMoeUpTileOffset;
+  uint16_t* w1_tile = Tiles() + native_prefill_detail::kMoeW1TileOffset;
+  uint16_t* w2_tile = Tiles() + native_prefill_detail::kMoeW2TileOffset;
+
+  auto run_experts = [&] {
+    native_prefill_detail::EventTimer tm(prof ? &prof->experts_ms : nullptr);
+    if (dyn) {
+      RoutedMixture(w, m);
+      return;
+    }
+    const float* bptr = UniformBiasPtr(w, m, false);
+    gpu::RouteAndPrepare(a_->indices, a_->weights, a_->routing, bptr, a_->down, m);
+    if (RouteDumpActive()) DumpGpuIndices(w.moe_index, m, false);
+    gpu::Experts(&a_->gpu, w.table, a_->indices, a_->down, a_->expert_mid, a_->gpu.expert_out, m,
+                 false, prefill_, false);
+    gpu::MixAndNormalize(a_->mixture, a_->gpu.expert_out, a_->weights, w.norm, m);
+  };
+
+  if (ov_up || ov_sh) {
+    sidecar_.Run(
+        [&](hipStream_t s) {
+          if (ov_up) HIP_OK(np::ExpandHuffman<768>(w.up.lossless, up_tile, s));
+          if (ov_sh) {
+            HIP_OK(np::ExpandMx8(w.shared.w1.mx, w1_tile, s));
+            HIP_OK(np::ExpandMx8(w.shared.w2.mx, w2_tile, s));
+          }
+        },
+        run_experts);
+  } else {
+    run_experts();
+  }
+
+  if (use_bf16) {
+    if (m > 8) {
+      auto* packed = reinterpret_cast<uint16_t*>(a_->gpu.prepared);
+      {
+        native_prefill_detail::EventTimer tm(prof ? &prof->pack_input_ms : nullptr);
+        HIP_OK(kernels::g64::PackInput<kLatent>(a_->mixture, packed, m));
+      }
+      if (!ov_up) {
+        native_prefill_detail::EventTimer tm(prof ? &prof->expand_huff_ms : nullptr);
+        HIP_OK(np::ExpandHuffman<768>(w.up.lossless, up_tile));
+      }
+      {
+        native_prefill_detail::EventTimer tm(prof ? &prof->tile_moe_wrap_ms : nullptr);
+        HIP_OK((np::ProjectHuffmanTiles<768, true>(w.up.lossless, packed, a_->routed, m, kWidth, up_tile, true)));
+      }
+    } else {
+      gpu::ProjectLossless(&a_->gpu, w.up.lossless, a_->mixture, a_->routed, m, kWidth, kLatent);
+      Ops::Round(a_->routed, m * kWidth);
+    }
+  } else {
+    Bf(a_->routed, a_->mixture, w.up, m, kWidth, kLatent);
+  }
+
+  if (use_mx8) {
+    NativeDense(w.shared, m, ov_sh, ov_sh ? w1_tile : nullptr, ov_sh, ov_sh ? w2_tile : nullptr);
+  } else {
+    Dense(w.shared, m);
+  }
+}
+
+inline void Network::NativeHead(const float* h, int m, bool fetch) {
+  dflash_wide_logits_ = false;
+  screened_ = false;
+  HIP_OK(kernels::huffman::Project(plan_.head, h, a_->logits, m, nullptr));
+  if (!fetch) return;
+  host_.resize(size_t(m) * kVocab);
+  Buffer::Fetch(host_.data(), a_->logits, host_.size() * sizeof(float));
+  logit_rows_ = m;
+}
+}  // namespace crucible::nemochonk
