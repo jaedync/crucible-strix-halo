@@ -127,6 +127,8 @@ pub struct FamilyCapabilities {
     pub default_model_name: Option<&'static str>,
     pub catalog_alias: Option<&'static str>,
     pub kv_pool: KvPoolKind,
+    /// True when the family allocates and uses a host conversation / prefix cache.
+    pub supports_conversation_cache: bool,
     pub has_cache_at_zero: bool,
     pub host_reserve_without_cache: bool,
     /// True when the family's C++ serve backend accepts `--admission-reserve-mib` on its CLI.
@@ -155,6 +157,8 @@ pub struct FamilyCapabilities {
     pub default_mtp_window: i64,
     pub default_thinking: bool,
     pub default_extend_tool_tails: bool,
+    pub accepts_tiktoken_vocab: bool,
+    pub accepts_compat_tokenizer_json: bool,
     pub default_lookup: i64,
     pub default_spec: i64,
     pub max_spec: i64,
@@ -175,6 +179,7 @@ pub const FAMILY_CAPABILITIES: [FamilyCapabilities; 10] = [
         default_model_name: Some("nemochonk-nano-95b-a7b-preview"),
         catalog_alias: Some("nemochonk"),
         kv_pool: KvPoolKind::AlwaysPaged,
+        supports_conversation_cache: true,
         // nemochonk_serve.cc:122 requires cache_mib > 0 for session replay.
         has_cache_at_zero: false,
         host_reserve_without_cache: true,
@@ -199,7 +204,9 @@ pub const FAMILY_CAPABILITIES: [FamilyCapabilities; 10] = [
         inject_mtp_window: false,
         default_mtp_window: 4096,
         default_thinking: true,
-        default_extend_tool_tails: true,
+        default_extend_tool_tails: false,
+        accepts_tiktoken_vocab: false,
+        accepts_compat_tokenizer_json: false,
         default_lookup: 0,
         default_spec: 3,
         max_spec: 5,
@@ -217,6 +224,7 @@ pub const FAMILY_CAPABILITIES: [FamilyCapabilities; 10] = [
         default_model_name: Some(formats::DEEPSEEKV41_MODEL_NAME),
         catalog_alias: Some("deepseek"),
         kv_pool: KvPoolKind::AlwaysPaged,
+        supports_conversation_cache: true,
         has_cache_at_zero: true,
         host_reserve_without_cache: true,
         accepts_admission_reserve_mib: false,
@@ -240,7 +248,9 @@ pub const FAMILY_CAPABILITIES: [FamilyCapabilities; 10] = [
         inject_mtp_window: true,
         default_mtp_window: 4096,
         default_thinking: true,
-        default_extend_tool_tails: true,
+        default_extend_tool_tails: false,
+        accepts_tiktoken_vocab: false,
+        accepts_compat_tokenizer_json: true,
         default_lookup: 7,
         default_spec: 7,
         max_spec: 7,
@@ -258,6 +268,7 @@ pub const FAMILY_CAPABILITIES: [FamilyCapabilities; 10] = [
         default_model_name: Some(formats::GLM5NEXT_MODEL_NAME),
         catalog_alias: Some("glm5"),
         kv_pool: KvPoolKind::AlwaysPaged,
+        supports_conversation_cache: true,
         has_cache_at_zero: true,
         host_reserve_without_cache: true,
         accepts_admission_reserve_mib: false,
@@ -282,6 +293,8 @@ pub const FAMILY_CAPABILITIES: [FamilyCapabilities; 10] = [
         default_mtp_window: 4096,
         default_thinking: true,
         default_extend_tool_tails: false,
+        accepts_tiktoken_vocab: false,
+        accepts_compat_tokenizer_json: false,
         default_lookup: 7,
         default_spec: 7,
         max_spec: 7,
@@ -299,6 +312,8 @@ pub const FAMILY_CAPABILITIES: [FamilyCapabilities; 10] = [
         default_model_name: Some(formats::INKLING2_MODEL_NAME),
         catalog_alias: Some("inkling2"),
         kv_pool: KvPoolKind::None,
+        // inkling2_ffi.hip always returns cached_tokens = 0 and inkling2_backend.h ignores cache/replay flags.
+        supports_conversation_cache: false,
         has_cache_at_zero: false,
         host_reserve_without_cache: false,
         accepts_admission_reserve_mib: false,
@@ -322,7 +337,9 @@ pub const FAMILY_CAPABILITIES: [FamilyCapabilities; 10] = [
         inject_mtp_window: false,
         default_mtp_window: 4096,
         default_thinking: true,
-        default_extend_tool_tails: true,
+        default_extend_tool_tails: false,
+        accepts_tiktoken_vocab: false,
+        accepts_compat_tokenizer_json: false,
         default_lookup: 7,
         default_spec: 7,
         max_spec: 7,
@@ -340,6 +357,7 @@ pub const FAMILY_CAPABILITIES: [FamilyCapabilities; 10] = [
         default_model_name: Some(formats::MUSE_GLIMMER_MODEL_NAME),
         catalog_alias: Some("muse-glimmer"),
         kv_pool: KvPoolKind::None,
+        supports_conversation_cache: true,
         has_cache_at_zero: false,
         host_reserve_without_cache: false,
         accepts_admission_reserve_mib: true,
@@ -363,7 +381,9 @@ pub const FAMILY_CAPABILITIES: [FamilyCapabilities; 10] = [
         inject_mtp_window: false,
         default_mtp_window: 4096,
         default_thinking: true,
-        default_extend_tool_tails: true,
+        default_extend_tool_tails: false,
+        accepts_tiktoken_vocab: false,
+        accepts_compat_tokenizer_json: false,
         default_lookup: 7,
         default_spec: 0,
         max_spec: 0,
@@ -381,6 +401,7 @@ pub const FAMILY_CAPABILITIES: [FamilyCapabilities; 10] = [
         default_model_name: Some(formats::HY4_MODEL_NAME),
         catalog_alias: None,
         kv_pool: KvPoolKind::None,
+        supports_conversation_cache: false,
         has_cache_at_zero: false,
         host_reserve_without_cache: false,
         accepts_admission_reserve_mib: false,
@@ -405,6 +426,8 @@ pub const FAMILY_CAPABILITIES: [FamilyCapabilities; 10] = [
         default_mtp_window: 0,
         default_thinking: false,
         default_extend_tool_tails: true,
+        accepts_tiktoken_vocab: false,
+        accepts_compat_tokenizer_json: false,
         default_lookup: 7,
         default_spec: 0,
         max_spec: 0,
@@ -422,6 +445,7 @@ pub const FAMILY_CAPABILITIES: [FamilyCapabilities; 10] = [
         default_model_name: Some(formats::QWEN4_DENSE_MODEL_NAME),
         catalog_alias: None,
         kv_pool: KvPoolKind::QsaPaged,
+        supports_conversation_cache: true,
         has_cache_at_zero: true,
         host_reserve_without_cache: true,
         accepts_admission_reserve_mib: true,
@@ -446,6 +470,8 @@ pub const FAMILY_CAPABILITIES: [FamilyCapabilities; 10] = [
         default_mtp_window: 0,
         default_thinking: true,
         default_extend_tool_tails: true,
+        accepts_tiktoken_vocab: true,
+        accepts_compat_tokenizer_json: true,
         default_lookup: 7,
         default_spec: 7,
         max_spec: 7,
@@ -463,6 +489,7 @@ pub const FAMILY_CAPABILITIES: [FamilyCapabilities; 10] = [
         default_model_name: Some(formats::QWEN4_MODEL_NAME),
         catalog_alias: Some("qwen4"),
         kv_pool: KvPoolKind::QsaPaged,
+        supports_conversation_cache: true,
         has_cache_at_zero: true,
         host_reserve_without_cache: true,
         accepts_admission_reserve_mib: true,
@@ -487,6 +514,8 @@ pub const FAMILY_CAPABILITIES: [FamilyCapabilities; 10] = [
         default_mtp_window: 0,
         default_thinking: true,
         default_extend_tool_tails: true,
+        accepts_tiktoken_vocab: true,
+        accepts_compat_tokenizer_json: true,
         default_lookup: 7,
         default_spec: 7,
         max_spec: 7,
@@ -504,6 +533,7 @@ pub const FAMILY_CAPABILITIES: [FamilyCapabilities; 10] = [
         default_model_name: Some(formats::FLASHNEXT_MODEL_NAME),
         catalog_alias: Some("flash-next"),
         kv_pool: KvPoolKind::QsaPaged,
+        supports_conversation_cache: true,
         has_cache_at_zero: true,
         host_reserve_without_cache: true,
         accepts_admission_reserve_mib: true,
@@ -528,6 +558,8 @@ pub const FAMILY_CAPABILITIES: [FamilyCapabilities; 10] = [
         default_mtp_window: 4096,
         default_thinking: false,
         default_extend_tool_tails: true,
+        accepts_tiktoken_vocab: false,
+        accepts_compat_tokenizer_json: false,
         default_lookup: 7,
         default_spec: 7,
         max_spec: 7,
@@ -550,6 +582,7 @@ pub const FAMILY_CAPABILITIES: [FamilyCapabilities; 10] = [
         default_model_name: None,
         catalog_alias: None,
         kv_pool: KvPoolKind::None,
+        supports_conversation_cache: true,
         has_cache_at_zero: false,
         host_reserve_without_cache: false,
         accepts_admission_reserve_mib: true,
@@ -574,6 +607,8 @@ pub const FAMILY_CAPABILITIES: [FamilyCapabilities; 10] = [
         default_mtp_window: 4096,
         default_thinking: false,
         default_extend_tool_tails: true,
+        accepts_tiktoken_vocab: false,
+        accepts_compat_tokenizer_json: false,
         default_lookup: 7,
         default_spec: 7,
         max_spec: 7,
@@ -1009,5 +1044,27 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn plugin_families_without_cache_tail_disable_extend_tool_tails_by_default() {
+        for id in [
+            FamilyId::NemoChonk,
+            FamilyId::DeepseekV41,
+            FamilyId::Glm,
+            FamilyId::Inkling,
+            FamilyId::MuseGlimmer,
+        ] {
+            assert!(
+                !id.caps().default_extend_tool_tails,
+                "{id:?} emits cache_tail=false and must disable default_extend_tool_tails"
+            );
+        }
+        for id in [FamilyId::Qwen4Dense, FamilyId::Qwen4Moe, FamilyId::FlashNext] {
+            assert!(
+                id.caps().default_extend_tool_tails,
+                "{id:?} supports cache_tail=true and must keep default_extend_tool_tails enabled"
+            );
+        }
     }
 }
