@@ -111,6 +111,7 @@
     "build/tests/nonfinite_inject_test": 3.41,
     "build/tests/numerics_mode_test": 4.47,
     "build/tests/packed_state_test": 2.14,
+    "build/tests/paged_kv_coordinator_test": 40.0,
     "build/tests/pass_rows_test": 2.07,
     "build/tests/pd_mtp_test": 54.03,
     "build/tests/pd_native_test": 74.59,
