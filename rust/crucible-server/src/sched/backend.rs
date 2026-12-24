@@ -362,7 +362,6 @@ pub struct EngineConfig {
     pub think_moe_top_k_max: i64,
     pub model: ModelInfo,
     pub model_reported: bool,
-    pub family_policy: super::family_policy::SchedFamilyPolicy,
     pub ping_op: bool,
     pub kv_pool_op: bool,
     pub kv_pool_release_op: bool,
@@ -410,7 +409,6 @@ impl Default for EngineConfig {
             think_moe_top_k_max: 0,
             model: legacy_model(),
             model_reported: false,
-            family_policy: super::family_policy::SchedFamilyPolicy::for_family(crate::cli::family::FamilyId::FlashNext),
             ping_op: false,
             kv_pool_op: false,
             kv_pool_release_op: false,
@@ -423,15 +421,8 @@ impl Default for EngineConfig {
 
 impl EngineConfig {
     /// Return the typed scheduler capability policy for `self.model.arch`.
-    /// Uses the cached `family_policy` populated on `ready`, falling back to `from_arch` if a test
-    /// mutates `self.model.arch` directly without re-running `validate_ready_base`.
     pub fn policy(&self) -> super::family_policy::SchedFamilyPolicy {
-        let resolved = crate::cli::family::FamilyId::from_engine_arch(&self.model.arch);
-        if self.family_policy.family == resolved {
-            self.family_policy
-        } else {
-            super::family_policy::SchedFamilyPolicy::for_family(resolved)
-        }
+        super::family_policy::SchedFamilyPolicy::from_arch(&self.model.arch)
     }
 
     pub fn sampling_limits(&self) -> crate::traits::SamplingLimits {
@@ -519,8 +510,7 @@ pub fn validate_ready_base(config: &mut EngineConfig, ready: &Value) -> SchedRes
     if let Some(model) = ready.get("model") {
         config.model = ready_model(model, &config.stop_ids)?;
     }
-    config.family_policy = super::family_policy::SchedFamilyPolicy::from_arch(&config.model.arch);
-    let policy = config.family_policy;
+    let policy = config.policy();
     config.think_moe_start_ready = config.model_reported
         && policy.supports_think_moe_start
         && matches!(ready.get("think_moe_start"), Some(Value::Int(1)));
