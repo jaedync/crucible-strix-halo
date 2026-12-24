@@ -31,6 +31,7 @@
 #include "../model/flashnext/geometry.h"
 #include "draft_accept.h"
 #include "dflash_tree.h"
+#include "qwen4_dflash2_window.h"
 
 #ifdef __HIPCC__
 #include "../exl3/kernels/exl3_gemv.h"
@@ -51,15 +52,11 @@ inline constexpr int kDFlashKvHeads = 2;
 inline constexpr int kDFlashHeadDim = 128;
 inline constexpr int kDFlashGqaRatio = kDFlashQHeads / kDFlashKvHeads;  // 8
 inline constexpr int kDFlashKvWidth = kDFlashKvHeads * kDFlashHeadDim;  // 256
-inline constexpr int kDFlashBlock = 8;
-inline constexpr int kDFlashProposals = kDFlashBlock - 1;  // 7
 inline constexpr int kDFlashMaxBlock = dflash::kBlockRows;
 inline constexpr int kDFlashMaxProposals = kDFlashMaxBlock - 1;  // 15
 // DFlash2 q_proj and o_proj always run fixed R = kDFlashBlock (8) rows on one stream, so they opt into the
 // single-pass 8-row fp16-staged square kernel (identical to v0.42.9) rather than two 4-row float launches.
 inline constexpr bool kDFlashSquareUseFp16R8 = true;
-inline constexpr int kDFlashWindow = 2048;
-static_assert((kDFlashWindow & (kDFlashWindow - 1)) == 0);
 inline constexpr int kDFlashTaps = 2;
 inline constexpr int kDFlashConvGroupSize = 16;
 inline constexpr int kDFlashConvGroups = kDFlashHidden / kDFlashConvGroupSize;  // 128
@@ -71,48 +68,6 @@ inline constexpr int kDFlashMaskTokenId = 248077;
 inline constexpr float kDFlashRmsEps = 1e-6f;
 inline constexpr double kDFlashRopeTheta = 10000000.0;
 inline constexpr int kDFlashRopePairs = kDFlashHeadDim / 2;  // 64
-
-// A checkpoint carries target state only. Track the contiguous suffix of draft KV actually
-// written after a resume or a slot reassignment. A gap must never expose old ring entries.
-struct DFlashWindow {
-  int end = 0;
-  int valid = 0;
-
-  int Rows(int pos) const { return end == pos ? valid : 0; }
-  void Commit(int pos, int count) {
-    valid = std::min(kDFlashWindow, Rows(pos) + count);
-    end = pos + count;
-  }
-};
-
-// Only the tail of an uninterrupted prompt can contribute to the first block.
-constexpr int DFlashPromptSkip(int pos, int rows, int prompt_end) {
-  return std::clamp(prompt_end - pos - kDFlashWindow, 0, rows);
-}
-
-struct DFlashGraphKey {
-  int slot, splits, width;
-  int block_size = kDFlashBlock;
-  bool operator==(const DFlashGraphKey&) const = default;
-};
-
-// Move each hit to the front. A miss releases only the oldest executable.
-template <class Handle>
-class DFlashGraphCache {
-  struct Entry { DFlashGraphKey key{}; Handle exec{}; };
-  std::array<Entry, 8> entries_{};
- public:
-  Handle& Get(DFlashGraphKey key) {
-    auto it = std::find_if(entries_.begin(), entries_.end(), [&](const Entry& e) { return e.key == key; });
-    if (it == entries_.end()) {
-      --it;
-      *it = Entry{key};
-    }
-    std::rotate(entries_.begin(), it, it + 1);
-    return entries_.front().exec;
-  }
-  void Clear() { entries_ = {}; }
-};
 
 struct DFlashSelection {
   std::array<int, kDFlashMaxProposals> tokens{};
@@ -1056,6 +1011,16 @@ class DFlash2Drafter {
   void Reset(int slot, int prompt_end = 0) {
     windows_.at(slot) = {};
     prompt_end_.at(slot) = prompt_end;
+  }
+  int WindowEnd(int slot) const { return windows_.at(slot).end; }
+  int WindowValid(int slot) const { return windows_.at(slot).valid; }
+  bool ExtendWindow(int slot, int prompt_end, int live) {
+    if (windows_.at(slot).CanExtend(live)) {
+      prompt_end_.at(slot) = prompt_end;
+      return true;
+    }
+    Reset(slot, prompt_end);
+    return false;
   }
   int PromptSkip(int slot, int pos, int rows) const {
     return DFlashPromptSkip(pos, rows, prompt_end_.at(slot));

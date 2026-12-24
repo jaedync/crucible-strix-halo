@@ -1,0 +1,378 @@
+usage: crucible [-h] [--version] [--update-check] [--no-update-check] [--engine ENGINE]
+                [--hy4-engram HY4_ENGRAM] [--hy4-view {k8-compact,k6-compact}] [--ctx CTX]
+                [--kv-cache-dtype {fp16,q8,q8-q4_1}] [--moe-top-k N] [--moe-alpha-norm]
+                [--dsv41-expert-cache MIB] [--dsv41-expert-store DIR] [--dsv41-expert-trace]
+                [--model-id MODEL_ID] [--model-name MODEL_NAME] [--host ADDRESS]
+                [--api-key-file PATH] [--port PORT]
+                [--streams {1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16}] [--fit {auto,off}] [--serial]
+                [--conversation-cache-mib MiB] [--prefill PREFILL] [--memory-reserve-gib 1..128]
+                [--host-reserve-mib 1024..131072] [--prompt-cache-ram-margin-gib 0..128]
+                [--admission-reserve-mib 1024..1048576] [--short-streams SHORT_STREAMS]
+                [--short-ctx SHORT_CTX] [--packed-op {verify_step,step}]
+                [--prefill-interleave LAYERS] [--interleave-min-rows ROWS]
+                [--session-replay {0,1}] [--extend-tool-tails {0,1}] [--slot-resume {0,1}]
+                [--slot-checkpoints {0,1}] [--cache-probation {0,1}]
+                [--kv-idle-shrink-seconds SECONDS] [--kv-cold-max-idle-seconds SECONDS]
+                [--kv-min-segments N] [--prefill-checkpoint-interval N]
+                [--cache-idle-minutes 0..10080] [--state-dir DIR] [--state-disk-max-temp-c N]
+                [--state-disk-gib 1..65536] [--state-disk-write-gib-per-day 0..65536|unlimited]
+                [--state-disk-write-delay-ms 0..60000] [--client-request-id-header NAME]
+                [--allowed-host HOST[:PORT]] [--lenient-fields {on,off}]
+                [--clamp-max-tokens | --no-clamp-max-tokens] [--yarn-reply-reserve 1..262144]
+                [--temperature 0..2] [--top-k N] [--top-p 0..1] [--min-p 0..1]
+                [--presence-penalty -2..2] [--frequency-penalty -2..2]
+                [--repetition-penalty 0.01..2]
+                [--output-sampling-preset {none,vendor-non-thinking}]
+                [--default-max-tokens 1..262144|max] [--max-body-mib N] [--vision | --no-vision]
+                [--vision-max-pixels VISION_MAX_PIXELS] [--vision-max-images N]
+                [--vision-max-image-mib N] [--thinking-answer-room auto|N]
+                [--min-thinking-tokens N] [--max-thinking-tokens N] [--stream-tool-calls {on,off}]
+                [--end-of-turn-guard {on,off}] [--thinking-loop-guard {on,off}]
+                [--tool-call-retry] [--max-requests-per-client 0..64] [--log-engine-errors]
+                [--log-prefix-cache] [--content-special-tokens {text,parse}] [--lookup 0..7]
+                [--mtp-window 0..262144] [--draft-capture DIR]
+                [--draft-capture-mode {counts,tokens}] [--draft-capture-max-gib 1..1024]
+                [--draft-blocks FILE] [--dflash DIR] [--dflash-tree] [--lora DIR] [--ablate PATH]
+                [--ablate-mode request|all] [--trunk DIR] [--draft-overlay PATH]
+                [--draft-overlay-sha256 HEX] [--draft-stats] [--default-thinking {on,off}]
+                [--systemd] [--watchdog-stall-seconds 10..600] [--pd-config FILE]
+                checkpoint
+
+Temporary local Crucible server (default 127.0.0.1:8790)
+
+positional arguments:
+  checkpoint
+
+options:
+  -h, --help            show this help message and exit
+  --version             show program's version number and exit
+  --update-check        Check GitHub for a newer release at startup (off by default).
+                        CRUCIBLE_UPDATE_CHECK=1 does the same.
+  --no-update-check     Do not ask GitHub for a newer release at start. CRUCIBLE_NO_UPDATE_CHECK=1
+                        does the same.
+  --engine ENGINE
+  --hy4-engram HY4_ENGRAM
+                        a K4-MC Hy4-flash pack: the folder with the kusuriya Engram tables (the
+                        engine's --engram)
+  --hy4-view {k8-compact,k6-compact}
+                        a K4-MC Hy4-flash pack: the view (default k8-compact; the engine's --view)
+  --ctx CTX             Context tokens of each slot (default 262144, the highest context without
+                        YaRN; 32768 for a Hy4-flash checkpoint). Above the native RoPE context
+                        (262144 for Flash-Next, 1048576 for Qwen4), YaRN is on. When the layout
+                        does not fit the free memory, the memory fit (--fit) can start a lower
+                        --ctx.
+  --kv-cache-dtype {fp16,q8,q8-q4_1}
+                        QSA K/V cache storage dtype (maps to CRUCIBLE_QSA_KV_QUANT): fp16
+                        (default, 2048 B/pos), q8 (inline Q8_0-g32, 1088 B/pos; recommended
+                        compressed floor for coding), or q8-q4_1 (hybrid Q8_0-g32 K + affine
+                        Q4_1-g32 V, 864 B/pos, -58% QSA KV RAM; trades V precision for maximum
+                        concurrency and context; see docs/LONG_CONTEXT.md). CRUCIBLE_EXACT=1
+                        forces fp16.
+  --moe-top-k N         Override MoE active experts per token at runtime (maps to
+                        CRUCIBLE_MOE_TOP_K; default: checkpoint native top_k). Valid range
+                        1..min(num_experts, 32).
+  --moe-alpha-norm      Enable Ebing & Glavas (arXiv:2612.13386 Eq. 4) per-token MoE alpha_norm
+                        (maps to CRUCIBLE_MOE_ALPHA_NORM=1): preserves native top-k denominator
+                        Z_k when --moe-top-k overrides active experts.
+  --dsv41-expert-cache MIB
+                        DeepSeek-V4.1-Flash runtime routed-expert streaming cache in MiB (omitted
+                        or 0: all experts resident; minimum 512). Routed experts stay in an NVMe
+                        sidecar and a bounded UMA cache holds the active working set.
+  --dsv41-expert-store DIR
+                        DeepSeek-V4.1-Flash routed-expert sidecar directory (default:
+                        <checkpoint>-expert-sidecar). Requires --dsv41-expert-cache.
+  --dsv41-expert-trace  Print one stderr line per MoE layer for DeepSeek-V4.1-Flash routed-expert
+                        streaming (hits, misses, evictions, load time). Requires --dsv41-expert-
+                        cache.
+  --model-id MODEL_ID   Model ID returned by GET /v1/models (default: the detected model name, or
+                        crucible when unknown).
+  --model-name MODEL_NAME
+  --host ADDRESS        Bind address: an IPv4 or IPv6 literal (default 127.0.0.1). An address that
+                        is not private needs --api-key-file, including 0.0.0.0, :: and IPv4-mapped
+                        addresses. A private LAN address starts without a key, with a warning. Use
+                        --allowed-host and a firewall too.
+  --api-key-file PATH   An absolute path of a file that holds the API key (one key of 32 to 256
+                        characters). Every request but GET /health then needs it: Authorization:
+                        Bearer KEY or x-api-key: KEY. The file must be a regular file of the
+                        server user with mode 0600 (exit 78 otherwise). The key is read once at
+                        start: to change it, replace the file and restart. ./crucible setup --bind
+                        ADDRESS makes the file.
+  --port PORT           Port (default 8790).
+  --streams {1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16}
+                        Batch slots (default 1). The batched stack serves every request, including
+                        speculation.
+  --fit {auto,off}      Memory fit at start of the batched server (default auto): when the layout
+                        does not fit the free memory, the engine starts with a smaller
+                        conversation cache, then fewer --streams at the same --ctx, then (with one
+                        slot) a lower --ctx, and prints one line that says why. Tokens do not
+                        change. off: a layout that does not fit stops the start (exit 4). Not with
+                        --serial.
+  --serial              Serve with the serial worker: one request at a time, in a FIFO queue. It
+                        accepts draft_head full, draft_adapt 1 and draft_q 0. Not with --streams.
+  --conversation-cache-mib MiB
+                        Host memory for conversation snapshots in MiB. Qwen4-27B, Qwen4-35B-A3B,
+                        and Flash-Next use 0 with the shared KV pool and 2048 with serial or fixed
+                        slots. NemoChonk, DeepSeek-V4.1, and GLM-5.3-Flash use a unified paged KV
+                        pool in batch mode. Set 0 to disable host snapshots. The memory fit can
+                        start a smaller cache.
+  --prefill PREFILL
+  --memory-reserve-gib 1..128
+                        Unified memory reserve in GiB kept free for the OS and host tools. Sets
+                        both the start-time admission reserve and the conversation cache host
+                        reserve unless --admission-reserve-mib or --host-reserve-mib overrides
+                        either one. Batched server only.
+  --host-reserve-mib 1024..131072
+                        Free host memory (MemAvailable less free CMA pages (CmaFree)) that each
+                        conversation cache save keeps (default 11264 with the default cache; 8192,
+                        the engine's, with an explicit --conversation-cache-mib). On a unified-
+                        memory host the GPU uses the same memory.
+  --prompt-cache-ram-margin-gib 0..128
+                        Free host RAM headroom in GiB kept for Linux page cache when SSD-streamed
+                        PLE tables (CRUCIBLE_PLE_HOST=1) are active (default 14 in crucible serve;
+                        0 disables the PLE margin guard). Respects --host-reserve-mib and
+                        --conversation-cache-mib.
+  --admission-reserve-mib 1024..1048576
+                        Free memory (the smaller of host MemAvailable less free CMA pages
+                        (CmaFree) and device free) kept at each start (default 9216 MiB: 8 GiB OS,
+                        512 MiB plans, 512 MiB host part). Batched server only. A low value leaves
+                        less memory for the OS; on a unified-memory host the GPU uses the same
+                        memory. Cache saves keep --host-reserve-mib separately.
+  --short-streams SHORT_STREAMS
+                        Batch slots that hold only --short-ctx tokens.
+  --short-ctx SHORT_CTX
+  --packed-op {verify_step,step}
+                        Batch decode with several sessions: packed verification (default
+                        verify_step) or the G6c packed step.
+  --prefill-interleave LAYERS
+                        Batch mode (default 10): decoders run one pass after every LAYERS layers
+                        of another request's prompt chunk (0 = off). Lower values cut the longest
+                        token gap and slow the prompt.
+  --interleave-min-rows ROWS
+                        Batch mode: a prompt chunk with fewer rows runs without decode passes; it
+                        ends within the decode gap (default 300; 0 = passes in every bulk chunk).
+  --session-replay {0,1}
+                        Session replay (default 1 with a conversation cache): a later turn resumes
+                        from the previous turn's decode-time state when its prompt repeats the
+                        generated tokens. Use 0 for the fresh-request path (exact reproduction of
+                        a request alone).
+  --extend-tool-tails {0,1}
+                        With session replay, this defaults to 0 for GLM-5.3-Flash and 1 for other
+                        families. After a turn with tool calls, prefill the reply as the next
+                        request renders it while the client runs its tools, so that request
+                        resumes from the end of the reply. 0 turns it off.
+  --slot-resume {0,1}   Batch serve with session replay (default 1): a turn that repeats the state
+                        still on its slot resumes there with no host restore. 0 always restores
+                        from the host cache; outputs are the same.
+  --slot-checkpoints {0,1}
+                        Batch serve with session replay (default 1): keep resume points on each
+                        slot at a turn's start, last chunk boundary and prompt end, so a turn that
+                        leaves the previous output prefills only the rest. 0 turns them off.
+  --cache-probation {0,1}
+                        Batch serve with a conversation cache (default 1): a state that no later
+                        request used (for example a one-time summary request) leaves the cache
+                        first and never takes the place of a live session's state. Outputs are the
+                        same; 0 turns it off.
+  --kv-idle-shrink-seconds SECONDS
+                        Wait this long before the paged KV pool releases unused capacity (default
+                        45 seconds). Use 0 to disable idle contraction. Memory pressure can still
+                        release segments.
+  --kv-cold-max-idle-seconds SECONDS
+                        Let idle contraction evict cached prefixes that no request used for this
+                        long, so an idle paged KV pool returns its memory to other processes
+                        (default 0: keep them until memory pressure). Needs idle contraction.
+  --kv-min-segments N   Keep at least N paged KV segments in memory (0 selects the model default,
+                        usually 2).
+  --prefill-checkpoint-interval N
+                        Save one mid-prefill checkpoint every N tokens on paged KV pools (0
+                        disables it, default 0). Must be a multiple of 64 up to 1048576. Cannot be
+                        used with CRUCIBLE_EXACT=1.
+  --cache-idle-minutes 0..10080
+                        Allow eviction from the host cache after N idle minutes. The default is 0
+                        (memory pressure or a full cache only).
+  --state-dir DIR       Use a private directory for conversation state across restarts (absolute
+                        path, mode 0700). Paged models write 64-token .kvp pages and .gdp
+                        checkpoints in kv_pages_v1/<identity>/ on prefix reuse, eviction and
+                        bounded shutdown. The default daily write limit is 300 GiB. The legacy
+                        host cache writes a small state file and 4,096-token blocks. Example:
+                        ~/.cache/crucible/states
+  --state-disk-max-temp-c N
+                        Pause new writes to --state-dir at N degrees Celsius. The default is 0
+                        (off).
+  --state-disk-gib 1..65536
+                        Largest size of the files in --state-dir (default 64 GiB).
+  --state-disk-write-gib-per-day 0..65536|unlimited
+                        Limit SSD writes to --state-dir in GiB per local day across restarts
+                        (default 300). Use 0 for read-only access or unlimited to remove the daily
+                        limit.
+  --state-disk-write-delay-ms 0..60000
+                        Tests only: each state write waits this long first (the same-second
+                        restore proof). Its states go to their own folder. Default 0.
+  --client-request-id-header NAME
+                        Name of the request header in which a gateway sends its id for the
+                        request. A valid value (1 to 64 characters of letters, digits and _ . : -)
+                        goes to the log lines as client_request_id; it is never part of a reply.
+                        It replaces CRUCIBLE_CLIENT_REQUEST_ID_HEADER. Default: X-Client-Request-
+                        Id.
+  --allowed-host HOST[:PORT]
+                        Strict mode: refuse (HTTP 403) every request whose Host header is not
+                        listed. Repeat the flag or use commas; HOST without a port matches any
+                        port; the match ignores case. It replaces CRUCIBLE_ALLOWED_HOSTS (same
+                        format). Default: any Host is accepted, which a reverse proxy needs;
+                        strict mode is the defence against DNS rebinding, so use it where a
+                        browser can reach the server, for example --allowed-host
+                        127.0.0.1,localhost,[::1].
+  --lenient-fields {on,off}
+                        on: ignore an allow-list of request fields that cannot change the tokens
+                        (user, metadata, neutral sampling values, docs/OPENAI_CLIENTS.md); every
+                        other unknown field is still refused. off: strict mode, every unknown
+                        field is refused. Default on, or CRUCIBLE_LENIENT_FIELDS (0 turns it off).
+  --clamp-max-tokens, --no-clamp-max-tokens
+                        Lower max_tokens to the context room instead of rejecting the request
+                        (default on, as ./crucible start). --no-clamp-max-tokens refuses such a
+                        request with HTTP 400.
+  --yarn-reply-reserve 1..262144
+                        YaRN servers only (--ctx above the model's native context or
+                        CRUCIBLE_ROPE_MODE=auto:F): a request is plain when its prompt plus
+                        min(max_tokens, N) - 1 fits native positions (262144 for HY4 and Flash-
+                        Next; 1048576 for NemoChonk, DeepSeek-V4.1, GLM-5.3-Flash, Inkling 2 Mini,
+                        Muse-Glimmer-1.5-30B, Qwen4-27B, and Qwen4-35B-A3B), else YaRN. The server
+                        lowers the max_tokens of a plain request to that limit; a reply that
+                        reaches it ends with finish_reason length, and the next request runs YaRN
+                        (default 32768).
+  --temperature 0..2    Override the model temperature. Use 0 for greedy decoding. A scoring
+                        request defaults to 0.
+  --top-k N             Override the model top_k up to its vocabulary size. Use 0 to disable the
+                        filter.
+  --top-p 0..1          Override the model top_p. Use 1 to disable the filter.
+  --min-p 0..1          Override the model min_p. Use 0 to disable the filter.
+  --presence-penalty -2..2
+                        Override the model presence penalty. A scoring request keeps 0.
+  --frequency-penalty -2..2
+                        Override the model frequency penalty. A scoring request keeps 0.
+  --repetition-penalty 0.01..2
+                        Override the model repetition penalty. A scoring request keeps 1.
+  --output-sampling-preset {none,vendor-non-thinking}
+                        Default output_sampling applied after </think> for thinking chat requests
+                        that send no output_sampling (default none: single-phase sampling; vendor-
+                        non-thinking: Qwen4 non-thinking values).
+  --default-max-tokens 1..262144|max
+                        Output tokens for a request that sends no max_tokens or
+                        max_completion_tokens (default max: all the context room after its
+                        prompt). A request count is not changed.
+  --max-body-mib N      Largest request body: 1..64 MiB for text-only (default at least 16 MiB),
+                        or 1..1024 MiB with vision active (default 256 MiB).
+  --vision, --no-vision
+                        Load the vision tower and accept image_url parts (base64 data: URLs).
+                        Enabled automatically when the checkpoint has a runnable vision tower and
+                        fits in UMA memory. Use --no-vision to disable image input and reclaim
+                        RAM.
+  --vision-max-pixels VISION_MAX_PIXELS
+                        Downscale larger images to this pixel count (default 2560*1440, as
+                        Halogen).
+  --vision-max-images N
+                        Most images in one request (default and limit 256).
+  --vision-max-image-mib N
+                        Largest encoded image in MiB (default 16).
+  --thinking-answer-room auto|N
+                        Reserve N tokens for the answer. The default is auto (the larger of 1024
+                        tokens and 15% of max_tokens; 0 under CRUCIBLE_EXACT=1). Use 0 to disable.
+  --min-thinking-tokens N
+                        A thinking request with no explicit thinking budget is served with
+                        thinking off when the answer room leaves fewer than N tokens before the
+                        close (default 256; 0 = never). Below it the forced close sentence is a
+                        large part of the thinking.
+  --max-thinking-tokens N
+                        Server default thinking budget. A request's own budget wins.
+  --stream-tool-calls {on,off}
+                        Stream each tool call when it closes, or as it is written with a strict
+                        grammar (default on).
+  --end-of-turn-guard {on,off}
+                        An end-of-turn token (<|im_end|> or <|endoftext|>) that the model writes
+                        inside its reasoning (16 a reply) or inside an open tool call (4 a reply)
+                        is kept as text and generation goes on, as in Halogen. A model that quotes
+                        a chat template then does not end its reply there. Chat requests only
+                        (default on; off: the token ends the reply, as before).
+  --thinking-loop-guard {on,off}
+                        Guard against runaway loops inside thinking blocks only. Stage 1
+                        suppresses repeated continuation logits while thinking stays open. Stage 2
+                        closes thinking if a hard loop persists. Never intervenes outside
+                        thinking. Default on; forced off under CRUCIBLE_EXACT=1.
+  --tool-call-retry     When a chat reply is only a malformed tool call, run its answer once more
+                        after the same reasoning, with a grammar that forces a tool call. The
+                        client gets the malformed text only when the retry fails too. A valid call
+                        costs nothing. The engine needs structured output. Off by default.
+  --max-requests-per-client 0..64
+                        Open completion requests per client address (0, the default: no limit).
+                        All loopback clients share one address.
+  --log-engine-errors   Also log the raw text of engine errors that are not known engine messages.
+                        Off by default: such a text could quote request content, so use it only to
+                        debug with your own data.
+  --log-prefix-cache    Log one stderr line per completed request with prefix-cache hit and miss
+                        counts. CRUCIBLE_LOG_PREFIX_CACHE=1 does the same. Off by default.
+  --content-special-tokens {text,parse}
+                        Special-token strings such as <|im_end|> or <tool_call> in message
+                        content, tool results, tool arguments and tool definitions: text (default)
+                        encodes them as plain text; parse makes them control tokens, as before.
+                        Only the chat template writes control tokens with text. Prompts with no
+                        such string get the same IDs in both modes.
+  --lookup 0..7         Prompt lookup depth for speculative requests. The default is 0 for
+                        NemoChonk and 7 for other models. Set 0 to disable lookup.
+  --mtp-window 0..262144
+                        MTP warm-up rows (mtp_prefix). On Qwen4 (default 0) and Flash-Next
+                        (default 4096), 0 sets an unbounded full-prompt MTP window; send "spec": 0
+                        in the request JSON to disable MTP during serving. On GLM-5.3 (default
+                        4096) and DeepSeek-V4.1, 0 disables MTP at startup. NemoChonk defaults to
+                        MTP-5 for single-slot greedy requests and MTP-3 otherwise. Set 0 to
+                        disable it. Set CRUCIBLE_EXACT=1 for byte-exact greedy runs.
+  --draft-capture DIR   Batch mode, default off (#122): write draft vocabulary data of finished
+                        turns to DIR (absolute, made 0700). Never text, request IDs or times finer
+                        than the day.
+  --draft-capture-mode {counts,tokens}
+                        counts (default): block counts of generated tokens per day and turn class,
+                        numbers only; it never writes a token ID. tokens: a token ID spool for the
+                        machine-only training pipeline; only this exact value turns it on, and it
+                        needs the user's explicit approval.
+  --draft-capture-max-gib 1..1024
+                        tokens mode: the spool size limit over all days (default 8).
+  --draft-blocks FILE   Batch mode: the draft head's 128-token vocabulary blocks (sorted unique
+                        IDs, comma-separated; default the built-in 64K head). It changes only the
+                        drafts, never an output (#122).
+  --dflash DIR          DFlash 2 draft directory for NemoChonk, Inkling 2 Mini, Muse-
+                        Glimmer-1.5-30B, and Qwen4-35B-A3B.
+  --dflash-tree         Verify draft tokens in a tree. Requires --dflash (Inkling 2 with --streams
+                        1, Muse-Glimmer with --streams 1..8, or NemoChonk with --streams 1..8).
+  --lora DIR            Startup lm_head-only PEFT LoRA adapter directory (adapter_config.json and
+                        adapter_model.safetensors, or a peft/ subdirectory).
+  --ablate PATH         Opt-in runtime abliteration sidecar file (maps to CRUCIBLE_ABLATE). Serves
+                        both the stock model and <model>-ablit (alias <model>-abliterated) in one
+                        process by default (--ablate-mode request). Off by default; never
+                        downloads sidecars.
+  --ablate-mode request|all
+                        Abliteration mode with --ablate: request (default; serves both stock and
+                        <model>-ablit per request via CRUCIBLE_ABLATE_MODE=request) or all
+                        (process-wide abliteration for every request).
+  --trunk DIR           NemoChonk full-k54 trunk directory with trunk.safetensors and
+                        trunk.safetensors.index.json (sets CRUCIBLE_NEMO_TRUNK).
+  --draft-overlay PATH  Optional NemoChonk BF16 MTP draft overlay safetensors file (17 BF16 draft-
+                        layer tensors, plus optional FP32 router_biases). Disabled in exact mode.
+  --draft-overlay-sha256 HEX
+                        Expected 64-hex SHA-256 digest for --draft-overlay (requires --draft-
+                        overlay).
+  --draft-stats         Batch mode, default off (#122; needs --draft-capture in counts mode): also
+                        write counts of draft tokens by position, turn class and rejected target
+                        token to DIR/draft-stats-DAY.json. Counts of single token IDs only; the
+                        engine merges each request before it reports.
+  --default-thinking {on,off}
+                        Thinking for chat requests that omit the switch and effort. Default on for
+                        NemoChonk, DeepSeek-V4.1, GLM-5.3-Flash, Inkling 2 Mini, Muse-
+                        Glimmer-1.5-30B, Qwen4-27B, and Qwen4-35B-A3B. Default off for HY4 and
+                        Flash-Next.
+  --systemd             Run as a systemd Type=notify service (the unit that ./crucible service
+                        install writes sets it): tell systemd when the engine is loaded and the
+                        port listens, feed the watchdog while the engine makes progress, and exit
+                        with code 3 when the engine stops. Needs NOTIFY_SOCKET.
+  --watchdog-stall-seconds 10..600
+                        With --systemd: stop feeding the systemd watchdog when the engine sent no
+                        line for this long (default 50). A hung engine is found within this time
+                        plus WatchdogSec.
+  --pd-config FILE      Experimental remote prefill settings (JSON). Disabled by default.

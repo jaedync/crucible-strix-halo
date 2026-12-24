@@ -134,16 +134,20 @@ inline MoePlan PlanMoe(const StageInputs& in) {
   const size_t end = p.xu + StageAlignUp(s * kHidden * kStageHalfBytes);
   const size_t plain_rows = in.moe_all_tile ? std::min(in.launch, kStagePlainRows) : in.launch;
   // Tile/PC kernels support dynamic top_k, so plain pg/pu buffers only cover launches below kPrefillMoeTileRows
-  // whenever moe_all_tile is true.
+  // whenever moe_all_tile is true. Reserve plain_slots up to kPhaseTileMaxTopK so width 13..16 stay on tile/PC.
   const size_t native_plain = in.phase_capacity ? plain_rows * kSlots : 0;
   const size_t prime_plain =
       in.phase_capacity ? std::min(plain_rows, size_t(kPhasePrimePrefillRows)) *
                               (std::min(in.phase_capacity, size_t(kPhasePrimeMaxTopK)) + 1)
                         : 0;
+  const size_t tile_plain =
+      (in.phase_capacity && in.moe_all_tile)
+          ? plain_rows * (std::min(in.phase_capacity, size_t(kPhaseTileMaxTopK)) + 1)
+          : 0;
   const size_t wide_plain =
       in.phase_capacity ? std::min(plain_rows, size_t(kPhaseMoePrefillRows)) * (in.phase_capacity + 1) : 0;
   const size_t stock_plain = plain_rows * stock;
-  p.plain_slots = std::max({wide_plain, prime_plain, native_plain, stock_plain});
+  p.plain_slots = std::min(s, std::max({wide_plain, tile_plain, prime_plain, native_plain, stock_plain}));
   p.pg = p.xu + StageAlignUp(p.plain_slots * kHidden * kStageHalfBytes);
   p.pu = p.pg + StageAlignUp(p.plain_slots * kMoeInter * sizeof(float));
   p.bytes = std::max(end, p.pu + StageAlignUp(p.plain_slots * kMoeInter * sizeof(float)));

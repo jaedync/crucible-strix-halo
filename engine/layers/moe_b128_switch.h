@@ -127,12 +127,14 @@ inline constexpr bool MoeB128UsesSgStage(int mode, int pass_rows) {
 // Complete eligibility check for MoeSgStageKernel<R> (pure function so CPU unit tests cover every fallback).
 // Supported (kr, ks) pairs with cache policy 4 run MoeSgStageKernel for stock and ablated passes (when abl_mlp is
 // true, MoeSgStageCombineBlock writes unablated y into abl_y_ and optional shared output into abl_ys_/wts_ before
-// AblateWriteMoe); FP8, route dump, expert count, loop adapter, or nonfinite route probe fall back cleanly.
+// AblateWriteMoe); runtime top_k overrides (moe_override = true) run MoeSgStageKernel<1,...,DynK=true> at R = 1.
+// FP8, route dump, expert count, loop adapter, or nonfinite route probe fall back cleanly.
 inline constexpr bool MoeSgStageEligible(int mode, int pass_rows, int kr, int ks, int cache, bool native_fp8_bf16,
                                          bool layer_fp8, bool route_dump, bool ecount, bool abl_mlp, bool loop_active,
-                                         bool debug_nonfinite, int kr_dn = -1) {
+                                         bool debug_nonfinite, int kr_dn = -1, bool moe_override = false) {
   (void)abl_mlp;
-  return (kr_dn < 0 || kr == kr_dn) && MoeB128UsesSgStage(mode, pass_rows) && MoeSgSupportedWidths(kr, ks) &&
+  return (kr_dn < 0 || kr == kr_dn) && (!moe_override || pass_rows == 1) &&
+         MoeB128UsesSgStage(mode, pass_rows) && MoeSgSupportedWidths(kr, ks) &&
          cache == 4 && !native_fp8_bf16 && !layer_fp8 && !route_dump && !ecount && !loop_active &&
          !debug_nonfinite;
 }

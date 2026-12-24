@@ -587,3 +587,6 @@ engine/exl3/lin_view.h	engine/exl3/lin_view.h	exl3	Device pointer view of one lo
 engine/layers/weight_views.h	engine/layers/weight_views.h	layers	Device pointer view of one hyper-connection site (Hc); it includes the linear view.	New file, from model/flashnext/model.h.
 engine/layers/qsa_numerics.h	engine/layers/qsa_numerics.h	layers	QSA storage formats that the environment selects (Flash-Next and Qwen4).	New file, from numerics.h; tests/cache_storage_test.cpp.
 engine/serve/serve_limits.h	engine/serve/serve_limits.h	serve	Serve startup limits and number parser without the Flash-Next protocol.	New file, from serve_settings.h; tests/serve_policy_test.cpp.
+engine/layers/qwen4_moe_dyn.h	engine/layers/qwen4_moe_dyn.h	layers	Dynamic-top-k FP8 and BF16-Huffman MoE routing and shared-down combine launchers for Qwen4.	Qwen4-35B-A3B -prime decode fast path; tests/moe_alpha_norm_gpu_test.hip.
+engine/runtime/qwen4_dflash2_window.h	engine/runtime/qwen4_dflash2_window.h	runtime	DFlash2 draft window state, prompt-skip arithmetic, and LRU graph cache.	Qwen4-35B-A3B DFlash2 speculative decoding; tests/qwen4_dflash2_test.cpp.
+engine/serve/prefill_batch_plan.h	engine/serve/prefill_batch_plan.h	serve	Paged prefill checkpoint cut helper and deterministic PrefillBatch bucketing plan.	Batched prefill scheduling; tests/batch_session_test.cpp.

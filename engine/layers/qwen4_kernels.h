@@ -3411,7 +3411,7 @@ inline void LaunchHcQ8Rows(const ::crucible::HcW8& q8, int M, const float* w1, c
 }
 
 // ---- Fused Shared-Expert Down (BF16 [2048, 512]) + MoE Combine (1-barrier, 256 blocks) ---------
-template <int R_MAX, bool ABLATE>
+template <int R_MAX, bool ABLATE, bool DYN_K = false>
 __global__ void __launch_bounds__(256) Fp8MoeSharedDownCombineKernel(const uint16_t* __restrict__ Wsd,
                                                                      const float* __restrict__ sh_mid,
                                                                      const float* __restrict__ routed_dn,
@@ -3419,7 +3419,8 @@ __global__ void __launch_bounds__(256) Fp8MoeSharedDownCombineKernel(const uint1
                                                                      const float* __restrict__ wts,
                                                                      const float* __restrict__ post,
                                                                      float* __restrict__ out, int ldo, int R,
-                                                                     float* __restrict__ ys = nullptr) {
+                                                                     float* __restrict__ ys = nullptr,
+                                                                     int top_k = kTopK) {
   static_assert(kMoeInter == 512);
   constexpr bool kExact = (R_MAX <= 4);
   __shared__ uint4 xs[R_MAX][128];  // 2 KB/row (R=1: 2 KB, R=8: 16 KB -> 3-4 blocks/CU)
@@ -3456,12 +3457,22 @@ __global__ void __launch_bounds__(256) Fp8MoeSharedDownCombineKernel(const uint1
     }
     const float sh_dn = WaveSum(acc[r]);
     if (lane == 0) {
-      const float* wr = wts + (size_t)r * kSlots;
-      float sum = wr[kTopK] * sh_dn;
+      float sum;
+      if constexpr (!DYN_K) {
+        const float* wr = wts + (size_t)r * kSlots;
+        sum = wr[kTopK] * sh_dn;
 #pragma unroll
-      for (int k = 0; k < kTopK; ++k) {
-        const int idx = slot_map[(size_t)r * kTopK + k];
-        sum = fmaf(wr[k], routed_dn[(size_t)idx * kHidden + d], sum);
+        for (int k = 0; k < kTopK; ++k) {
+          const int idx = slot_map[(size_t)r * kTopK + k];
+          sum = fmaf(wr[k], routed_dn[(size_t)idx * kHidden + d], sum);
+        }
+      } else {
+        const float* wr = wts + (size_t)r * (top_k + 1);
+        sum = wr[top_k] * sh_dn;
+        for (int k = 0; k < top_k; ++k) {
+          const int idx = slot_map[(size_t)r * top_k + k];
+          sum = fmaf(wr[k], routed_dn[(size_t)idx * kHidden + d], sum);
+        }
       }
       if constexpr (ABLATE) {
         out[(size_t)r * ldo + d] = sum;
@@ -3476,34 +3487,7 @@ __global__ void __launch_bounds__(256) Fp8MoeSharedDownCombineKernel(const uint1
   }
 }
 
-inline void LaunchFp8MoeSharedDownCombine(const uint16_t* Wsd, const float* sh_mid, const float* routed_dn,
-                                          const int* slot_map, const float* wts, const float* post, float* out,
-                                          int ldo, int R, bool ablate, float* ys = nullptr,
-                                          hipStream_t stream = nullptr) {
-  const int blocks = (kHidden + 7) / 8;
-  for (int r0 = 0; r0 < R; r0 += 8) {
-    const int n = (R - r0 < 8) ? (R - r0) : 8;
-    const float* sm = sh_mid + (size_t)r0 * kMoeInter;
-    const int* smap = slot_map + (size_t)r0 * kTopK;
-    const float* wr = wts + (size_t)r0 * kSlots;
-    const float* pr = post ? post + (size_t)r0 * kStreams : nullptr;
-    float* outr = out + (size_t)r0 * ldo;
-    float* ysr = ys ? ys + (size_t)r0 * kHidden : nullptr;
-    auto go = [&]<int RM>() {
-      if (ablate)
-        Fp8MoeSharedDownCombineKernel<RM, true><<<blocks, 256, 0, stream>>>(Wsd, sm, routed_dn, smap, wr, nullptr, outr,
-                                                                            ldo, n, ysr);
-      else
-        Fp8MoeSharedDownCombineKernel<RM, false><<<blocks, 256, 0, stream>>>(Wsd, sm, routed_dn, smap, wr, pr, outr,
-                                                                             ldo, n);
-    };
-    if (n == 1) go.template operator()<1>();
-    else if (n == 2) go.template operator()<2>();
-    else if (n == 3) go.template operator()<3>();
-    else if (n == 4) go.template operator()<4>();
-    else go.template operator()<8>();
-  }
-}
+// LaunchFp8MoeSharedDownCombine is defined in qwen4_moe_dyn.h (included at end of file).
 
 inline void LaunchBf16LinearView(const uint16_t* W, const ::crucible::huff_bf16::Bf16HuffmanDeviceView& huff,
                                  int O, int I, const void* x_ptr, int ldx, float* y, int ldy,
@@ -3543,11 +3527,12 @@ inline void LaunchBf16DraftLinearView(const uint16_t* W, const ::crucible::huff_
 }
 
 // ---- Fused Shared-Expert Down (BF16 Huffman-in-LDS [2048, 512], rows_per_sb = 8) + MoE Combine ---
-template <int R_MAX, bool ABLATE>
+template <int R_MAX, bool ABLATE, bool DYN_K = false>
 __global__ void __launch_bounds__(128) Bf16HuffmanSharedDownCombineKernel(
     ::crucible::huff_bf16::Bf16HuffmanDeviceView sd_huff, const float* __restrict__ sh_mid,
     const float* __restrict__ routed_dn, const int* __restrict__ slot_map, const float* __restrict__ wts,
-    const float* __restrict__ post, float* __restrict__ out, int ldo, int R, float* __restrict__ ys = nullptr) {
+    const float* __restrict__ post, float* __restrict__ out, int ldo, int R, float* __restrict__ ys = nullptr,
+    int top_k = kTopK) {
   static_assert(kMoeInter == 512);
   constexpr bool kExact = (R_MAX <= 4);
   __shared__ uint32_t lds_lut[::crucible::huff_bf16::kBf16LutEntries];
@@ -3608,12 +3593,22 @@ __global__ void __launch_bounds__(128) Bf16HuffmanSharedDownCombineKernel(
       }
       const float sh_dn = WaveSum(acc[r]);
       if (lane == 0) {
-        const float* wr = wts + static_cast<size_t>(r) * kSlots;
-        float sum = wr[kTopK] * sh_dn;
+        float sum;
+        if constexpr (!DYN_K) {
+          const float* wr = wts + static_cast<size_t>(r) * kSlots;
+          sum = wr[kTopK] * sh_dn;
 #pragma unroll
-        for (int k = 0; k < kTopK; ++k) {
-          const int idx = slot_map[static_cast<size_t>(r) * kTopK + k];
-          sum = fmaf(wr[k], routed_dn[static_cast<size_t>(idx) * kHidden + d], sum);
+          for (int k = 0; k < kTopK; ++k) {
+            const int idx = slot_map[static_cast<size_t>(r) * kTopK + k];
+            sum = fmaf(wr[k], routed_dn[static_cast<size_t>(idx) * kHidden + d], sum);
+          }
+        } else {
+          const float* wr = wts + static_cast<size_t>(r) * (top_k + 1);
+          sum = wr[top_k] * sh_dn;
+          for (int k = 0; k < top_k; ++k) {
+            const int idx = slot_map[static_cast<size_t>(r) * top_k + k];
+            sum = fmaf(wr[k], routed_dn[static_cast<size_t>(idx) * kHidden + d], sum);
+          }
         }
         if constexpr (ABLATE) {
           out[static_cast<size_t>(r) * ldo + d] = sum;
@@ -3628,39 +3623,7 @@ __global__ void __launch_bounds__(128) Bf16HuffmanSharedDownCombineKernel(
   }
 }
 
-inline void LaunchFp8MoeSharedDownCombineView(const uint16_t* Wsd,
-                                              const ::crucible::huff_bf16::Bf16HuffmanDeviceView& sd_huff,
-                                              const float* sh_mid, const float* routed_dn, const int* slot_map,
-                                              const float* wts, const float* post, float* out, int ldo, int R,
-                                              bool ablate, float* ys = nullptr, hipStream_t stream = nullptr) {
-  if (!sd_huff.Valid()) {
-    LaunchFp8MoeSharedDownCombine(Wsd, sh_mid, routed_dn, slot_map, wts, post, out, ldo, R, ablate, ys, stream);
-    return;
-  }
-  const int blocks = (sd_huff.num_superblocks + 3) / 4;
-  for (int r0 = 0; r0 < R; r0 += 8) {
-    const int n = (R - r0 < 8) ? (R - r0) : 8;
-    const float* sm = sh_mid + static_cast<size_t>(r0) * kMoeInter;
-    const int* smap = slot_map + static_cast<size_t>(r0) * kTopK;
-    const float* wr = wts + static_cast<size_t>(r0) * kSlots;
-    const float* pr = post ? post + static_cast<size_t>(r0) * kStreams : nullptr;
-    float* outr = out + static_cast<size_t>(r0) * ldo;
-    float* ysr = ys ? ys + static_cast<size_t>(r0) * kHidden : nullptr;
-    auto go = [&]<int RM>() {
-      if (ablate)
-        Bf16HuffmanSharedDownCombineKernel<RM, true><<<blocks, 128, 0, stream>>>(sd_huff, sm, routed_dn, smap, wr,
-                                                                                 nullptr, outr, ldo, n, ysr);
-      else
-        Bf16HuffmanSharedDownCombineKernel<RM, false><<<blocks, 128, 0, stream>>>(sd_huff, sm, routed_dn, smap, wr, pr,
-                                                                                  outr, ldo, n);
-    };
-    if (n == 1) go.template operator()<1>();
-    else if (n == 2) go.template operator()<2>();
-    else if (n == 3) go.template operator()<3>();
-    else if (n == 4) go.template operator()<4>();
-    else go.template operator()<8>();
-  }
-}
+// LaunchFp8MoeSharedDownCombineView is defined in qwen4_moe_dyn.h (included at end of file).
 
 // ---- Split-4 FP16 MoE Router GEMV ([257, 2048], 129 blocks vs 33 in DenseGemvKernel) -----------
 template <int R_MAX>
@@ -3769,3 +3732,5 @@ inline void LaunchF16RouterSplit4(const __half* W, int O, const float* x, int ld
 #endif  // !defined(MODULAR_SKIP_SHARED_GLOBALS)
 
 }  // namespace crucible::qwen4
+
+#include "qwen4_moe_dyn.h"

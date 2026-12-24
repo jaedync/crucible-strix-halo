@@ -290,6 +290,15 @@ static void TestDraftWindows() {
   assert(DFlashPromptSkip(0, 4096, 43008) == 4096);
   assert(DFlashPromptSkip(4096, 4096, 9000) == 2856);
   assert(DFlashPromptSkip(4096, 4096, 0) == 0);
+
+  // qwen4-fn-06: DFlashWindow::ExtendWindow preserves valid KV only when end == live and valid > 0.
+  DFlashWindow ext{};
+  assert(!ext.CanExtend(0) && !ext.CanExtend(64));
+  ext.Commit(0, 128);
+  assert(ext.CanExtend(128) && !ext.CanExtend(127) && !ext.CanExtend(129));
+  ext.Commit(128, 3000);
+  assert(ext.end == 3128 && ext.valid == kDFlashWindow);
+  assert(ext.CanExtend(3128) && !ext.CanExtend(2048));
 }
 
 static void TestDraftGraphEviction() {
