@@ -1,0 +1,663 @@
+// The shared paged KV layers with fake storage: the host checkpoint store, the segment controller and the slot-mapped
+// coordinator. Family tests cover the same code with real page layouts.
+#include "../engine/runtime/paged_kv_coordinator.h"
+
+#include <cassert>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <map>
+#include <new>
+#include <random>
+#include <set>
+#include <string>
+#include <type_traits>
+#include <unistd.h>
+#include <vector>
+
+// Counts down to one failed allocation. Negative: never fail.
+static thread_local long g_fail_after = -1;
+
+[[gnu::noinline]] void* operator new(size_t bytes) {
+  if (g_fail_after >= 0 && g_fail_after-- == 0) throw std::bad_alloc();
+  if (void* p = std::malloc(bytes ? bytes : 1)) return p;
+  throw std::bad_alloc();
+}
+[[gnu::noinline]] void operator delete(void* p) noexcept { std::free(p); }
+[[gnu::noinline]] void operator delete(void* p, size_t) noexcept { ::operator delete(p); }
+
+namespace {
+using namespace crucible;
+using nemochonk::HostPressureSample;
+namespace fs = std::filesystem;
+constexpr uint64_t kPageBytes = 256;
+constexpr size_t kGridBytes = 100;
+
+struct OffGrid {
+  std::optional<PageKey> last_full_key{};
+  size_t charge = 0;
+  int tag = 0;
+};
+using Store = HostCheckpointStore<OffGrid>;
+
+// A device whose rows hold the token of their position, so a test can compare the pages of a sequence with its text.
+struct Storage {
+  using Rows = std::array<int, kKvPageTokens>;
+  std::set<uint32_t> segments;
+  std::map<int, std::vector<int32_t>> bound;
+  std::map<int32_t, Rows> pages;
+  std::map<int, Rows> overflow;
+  bool oom = false;
+  bool throw_on_bind = false;
+  int binds = 0;
+  int overflow_copies = 0;
+  int cow_copies = 0;
+  int last_overflow_rows = 0;
+  bool synced = false;
+
+  bool TryAllocateSegment(uint32_t id) { return !oom && segments.insert(id).second; }
+  void FreeSegment(uint32_t id) {
+    assert(synced);  // The device must be idle before a segment is freed.
+    synced = false;
+    assert(segments.erase(id) == 1);
+  }
+  void Synchronize() { synced = true; }
+  void BindSlotPages(int slot, std::span<const int32_t> pages) {
+    if (throw_on_bind && !pages.empty()) throw std::runtime_error("bind failed");
+    ++binds;
+    bound[slot].assign(pages.begin(), pages.end());
+  }
+  void ExtractKvPage(int32_t pid, uint8_t* dst) { std::fill_n(dst, kPageBytes, uint8_t(pid)); }
+  void RestoreKvPage(int32_t, const uint8_t*) {}
+  // A forward pass writes through the bound table. Rows past the last bound page go to the overflow page of the slot.
+  void Forward(int slot, size_t position, std::span<const int> tokens) {
+    for (size_t i = 0; i < tokens.size(); ++i) {
+      const size_t page = (position + i) / kKvPageTokens;
+      Rows& rows = page < bound[slot].size() ? pages[bound[slot][page]] : overflow[slot];
+      rows[(position + i) % kKvPageTokens] = tokens[i];
+    }
+  }
+  bool Holds(std::span<const int32_t> table, std::span<const int> text) {
+    for (size_t i = 0; i < text.size(); ++i)
+      if (pages[table[i / kKvPageTokens]][i % kKvPageTokens] != text[i]) return false;
+    return true;
+  }
+};
+
+template <bool BindOnGrowthOnly>
+struct TestPolicy : PagedStoragePolicy<Storage> {
+  using PagedStoragePolicy::PagedStoragePolicy;
+  using OffGridEntry = OffGrid;
+  static constexpr std::string_view kBypassTag = "crucible-test-bypass-v1";
+  static constexpr std::string_view kFamilyLabel = "testfamily";
+  static constexpr bool kBindOnGrowthOnly = BindOnGrowthOnly;
+  void CopyRelocatedPage(int32_t dst, int32_t src, int rows) {
+    std::copy_n(storage_.pages[src].begin(), rows, storage_.pages[dst].begin());
+  }
+  void CopyOverflowToPage(int slot, int32_t dst, int rows) {
+    std::copy_n(storage_.overflow[slot].begin(), rows, storage_.pages[dst].begin());
+    ++storage_.overflow_copies;
+    storage_.last_overflow_rows = rows;
+  }
+  void OnDecodeCowCopy(const CowCopyDesc&) { ++storage_.cow_copies; }
+};
+static_assert(PagedKvFamilyPolicy<TestPolicy<false>>);
+static_assert(!std::is_polymorphic_v<PagedKvCoordinator<TestPolicy<false>>>);
+
+HostPressureSample Host(uint64_t available, std::optional<double> psi = {}) {
+  HostPressureSample s;
+  s.valid = true;
+  s.host_available_bytes = available;
+  s.psi_some_avg10 = psi;
+  return s;
+}
+
+template <bool BindOnGrowthOnly = false>
+struct Kv : PagedKvCoordinator<TestPolicy<BindOnGrowthOnly>> {
+  using Base = PagedKvCoordinator<TestPolicy<BindOnGrowthOnly>>;
+  Kv(Storage& storage, KvSegmentControllerConfig cfg, size_t cache_bytes = 0)
+      : Base(TestPolicy<BindOnGrowthOnly>(storage), std::move(cfg), kGridBytes, cache_bytes) {
+    this->SetHostPressureOverrideForTest(Host(uint64_t(1) << 40));
+  }
+  using Base::AdmitAndBind;
+  using Base::BypassTenant;
+  using Base::CheapClock;
+  using Base::Checkpoints;
+  using Base::NowClock;
+  // Opens a cold sequence and marks its prompt as written, as a finished prefill does.
+  bool Open(int slot, uint64_t seq, const std::vector<int>& prompt) {
+    std::string error;
+    size_t matched = 0;
+    if (!AdmitAndBind(slot, seq, seq, kLocalTenant, prompt, {}, matched, error, [] { return false; })) return false;
+    this->MarkWrittenTokens(seq, prompt.size());
+    return true;
+  }
+};
+
+KvSegmentControllerConfig Config(uint32_t pps, uint32_t min_s, uint32_t max_s, uint32_t slots) {
+  KvSegmentControllerConfig c;
+  c.pages_per_segment = pps;
+  c.min_segments = c.initial_segments = min_s;
+  c.max_segments = max_s;
+  c.max_active_sequences = slots;
+  c.page_payload_bytes = kPageBytes;
+  c.reserve_bytes = 0;
+  return c;
+}
+
+Storage WithSegments(uint32_t n) {
+  Storage s;
+  for (uint32_t i = 0; i < n; ++i) s.segments.insert(i);
+  return s;
+}
+
+std::vector<int> Tokens(size_t n, int seed) {
+  std::vector<int> t(n);
+  for (size_t i = 0; i < n; ++i) t[i] = seed * 1000 + int(i);
+  return t;
+}
+
+const auto kNoPause = [](uint64_t) { assert(!"unexpected pause"); };
+
+// ---- HostCheckpointStore ----
+
+void CheckStore(const Store& s) {
+  size_t charges = 0;
+  for (const auto& e : s.OffGrid()) charges += e.charge;
+  assert(s.OffGridBytes() == charges);
+  assert(s.GridCount() == s.GridLruSize());
+  assert(s.TotalBytes() == s.GridCount() * kGridBytes + charges);
+}
+
+void TestStoreEvictionOrder() {
+  Store s(kGridBytes, 400);
+  for (uint64_t id = 1; id <= 4; ++id) assert(s.StoreGrid(id, std::vector<uint8_t>(kGridBytes)));
+  s.TouchGrid(1);  // A resume is a use, so 2 is now the oldest.
+  assert(s.StoreGrid(5, std::vector<uint8_t>(kGridBytes)));
+  assert(s.FindGrid(1) && !s.FindGrid(2) && s.GridCount() == 4);
+
+  // A pinned payload stays, and an optional store gives up when only pinned payloads remain.
+  const uint64_t pinned[] = {3, 4, 1, 5};
+  assert(!s.StoreGrid(6, std::vector<uint8_t>(kGridBytes), pinned, /*optional=*/true));
+  assert(s.GridCount() == 4 && !s.FindGrid(6));
+  assert(s.StoreGrid(7, std::vector<uint8_t>(kGridBytes), std::span(pinned, 1)));
+  assert(s.FindGrid(3) && !s.FindGrid(4));
+  CheckStore(s);
+}
+
+void TestStoreSharesBudget() {
+  // A grid insert takes from off-grid entries above half of the budget first, and an off-grid insert the reverse.
+  Store s(kGridBytes, 400);
+  for (int i = 0; i < 3; ++i) s.InsertOffGrid({.charge = 100, .tag = i});
+  assert(s.StoreGrid(1, std::vector<uint8_t>(kGridBytes)));
+  assert(s.StoreGrid(2, std::vector<uint8_t>(kGridBytes)));
+  assert(s.OffGridCount() == 2 && s.GridCount() == 2);
+  assert(s.OffGrid().front().tag == 2 && s.OffGrid().back().tag == 1);  // the oldest entry left
+
+  const OffGrid* oldest = &s.OffGrid().back();
+  s.EvictFor(200, 400, /*prefer_evict_off_grid=*/true, {}, oldest);
+  assert(s.OffGridCount() == 2 && s.GridCount() == 0);  // half of the budget is not above half
+  s.EvictFor(300, 400, /*prefer_evict_off_grid=*/true, {}, oldest);
+  assert(s.OffGridCount() == 1 && &s.OffGrid().back() == oldest);
+  CheckStore(s);
+
+  s.RechargeOffGrid(s.OffGrid().begin(), 40);
+  assert(s.OffGridBytes() == 40);
+  CheckStore(s);
+}
+
+void TestStoreMinimumBudget() {
+  Store s(kGridBytes, 0);  // A store without a configured cache still holds four states.
+  for (uint64_t id = 1; id <= 6; ++id) assert(s.StoreGrid(id, std::vector<uint8_t>(kGridBytes)));
+  assert(s.GridCount() == 4 && s.FindGrid(3) && !s.FindGrid(2));
+}
+
+void TestStoreFuzzWithFailedAllocations() {
+  std::mt19937 rng(7);
+  Store s(kGridBytes, 1200);
+  uint64_t next = 0;
+  int failures = 0;
+  for (int step = 0; step < 20000; ++step) {
+    const uint64_t id = next ? 1 + rng() % next : 1;
+    std::vector<uint8_t> payload(kGridBytes);
+    OffGrid entry{.charge = 1 + rng() % 300, .tag = step};
+    const size_t before = s.TotalBytes();
+    try {
+      switch (rng() % 6) {
+        case 0:
+        case 1: {
+          const uint64_t cid = rng() % 4 ? ++next : id;  // Some stores replace a resident ID.
+          s.EraseGrid(cid);
+          g_fail_after = rng() % 5;
+          (void)s.StoreGrid(cid, std::move(payload));
+          g_fail_after = -1;
+          assert(s.FindGrid(cid));
+          break;
+        }
+        case 2:
+          s.EvictFor(entry.charge, 1200, /*prefer_evict_off_grid=*/false);
+          g_fail_after = rng() % 2;
+          s.InsertOffGrid(std::move(entry));
+          g_fail_after = -1;
+          break;
+        case 3: s.TouchGrid(id); break;
+        case 4: s.EraseGrid(id); break;
+        case 5:
+          if (s.OffGridCount()) {
+            auto it = std::next(s.OffGrid().begin(), long(rng() % s.OffGridCount()));
+            if (rng() % 2) s.TouchOffGrid(it);
+            else s.EraseOffGrid(it);
+          }
+          break;
+      }
+    } catch (const std::bad_alloc&) {
+      g_fail_after = -1;
+      ++failures;
+      assert(s.TotalBytes() <= before);  // A failed insert can evict, but it adds nothing.
+    }
+    CheckStore(s);
+    assert(s.TotalBytes() <= 1200);
+  }
+  assert(failures > 500);
+}
+
+// ---- KvSegmentController ----
+
+void TestBypassTenantBytes() {
+  // SHA-256 of the tag and the little-endian nonce 1, from Python hashlib. The bytes name pages, so they cannot change.
+  const auto want = ParseTenantHex("7c382bdd05009bdee9e65bb2d27b58f87d1b3b3a13f299c9056e216b7a97ae35");
+  assert(want && EphemeralBypassTenant("crucible-test-bypass-v1", 1) == *want);
+  Storage storage = WithSegments(1);
+  Kv<> kv(storage, Config(4, 1, 1, 1));
+  const auto first = kv.BypassTenant();
+  assert(first == *want && kv.BypassTenant() != first);
+}
+
+void TestExpandStopsAtCeiling() {
+  Storage storage = WithSegments(1);
+  Kv<> kv(storage, Config(8, 1, 4, 2));
+  storage.oom = true;
+  assert(!kv.EnsurePagesOrExpand(8, 0));
+  assert(kv.PressureCeiling() && kv.Pool().AllocatedSegments() == 1);
+  // In the backoff, cold pages count as room and a satisfied request does not probe again.
+  assert(!kv.NeedsLowWaterExpand(8, 0) && kv.NeedsLowWaterExpand(9, 0));
+  storage.oom = false;
+  kv.AdvanceTimeForTest(std::chrono::seconds(6));
+  assert(kv.NeedsLowWaterExpand(8, 0) && kv.EnsurePagesOrExpand(8, 0));
+  assert(!kv.PressureCeiling() && storage.segments.size() == 2);
+
+  // Host memory: the next segment (8 pages) must fit above the reserve.
+  kv.SetHostPressureOverrideForTest(Host(8 * kPageBytes - 1));
+  assert(!kv.EnsurePagesOrExpand(24, 0) && kv.Pool().AllocatedSegments() == 2);
+  kv.SetHostPressureOverrideForTest(Host(8 * kPageBytes));
+  assert(kv.EnsurePagesOrExpand(16, 0) && kv.Pool().AllocatedSegments() == 3);
+  assert(kv.ReleaseSegmentsJson(0).find("\"released_segments\":2") != std::string::npos);
+  assert(storage.segments == std::set<uint32_t>{0});
+}
+
+void TestEvictColdPagesWithoutDisk() {
+  // The coordinator only spills, so without a disk it keeps its cold pages. The segment controller can also drop them.
+  Storage storage = WithSegments(1);
+  Kv<> kv(storage, Config(8, 1, 1, 2));
+  assert(kv.Open(0, 1, Tokens(256, 1)));
+  kv.CanonicalizeCompletedBlocks(0, 1, 4);
+  kv.ReleaseSequence(0, 1, /*keep_in_cache=*/true);
+  assert(kv.Pool().Counts().cold_cached_pages == 4);
+  assert(kv.SpillColdPages(4) == 0 && kv.Pool().Counts().cold_cached_pages == 4);
+  assert(kv.EvictColdPages(8, /*stop_when_refused=*/true).evicted == 1);
+  const auto all = kv.EvictColdPages(8, /*stop_when_refused=*/false);
+  assert(all.evicted == 3 && all.enqueued == 0 && kv.Pool().Counts().cold_cached_pages == 0);
+}
+
+std::string MaskTime(std::string json) {
+  const std::string field = "\"timestamp_s\":";
+  const size_t at = json.find(field) + field.size();
+  return json.replace(at, json.find(',', at) - at, "T");
+}
+
+void TestStatusJsonBytes() {
+  Storage storage = WithSegments(1);
+  Kv<> kv(storage, Config(4, 1, 2, 3));
+  assert(kv.Open(0, 1, Tokens(65, 1)));
+  kv.SetHostPressureOverrideForTest(Host(5000));
+  KvSessionTelemetryItem item{.request_id = 9, .pool_seq_id = 1, .state = "decode", .prompt_tokens = 65,
+                              .generated_tokens = 2, .spilled_pages = 1, .age_s = 1.256};
+  const std::string head = R"({"object":"crucible.kv_pool","schema_version":1,"supported":true,)";
+  const auto tail = [](std::string page_bytes, std::string psi) {
+    return R"("timestamp_s":T,"pages":{"page_tokens":64,"page_bytes":)" + page_bytes +
+           R"(,"total_pages":4,"active_unique_pages":2,"active_shared_pages":0,"cold_cached_pages":0,)"
+           R"("probation_pages":0,"protected_pages":0,"spilling_pages":0,"free_pages":2,"evictable_pages":0},)"
+           R"("tokens":{"active_tokens":128,"cached_tokens":0,"free_tokens":128,"total_tokens":256,)"
+           R"("dedup_saved_tokens":0},"segments":{"segment_bytes":1024,"pages_per_segment":4,"allocated_segments":1,)"
+           R"("min_segments":1,"max_segments":2,"allocated_bytes":1024,"max_bytes":2048,"host_available_bytes":5000,)"
+           R"("reserve_bytes":0,"pressure_state":"normal","psi_some_avg10":)" + psi +
+           R"(,"items":[{"id":0,"state":"active","pages_total":4,"pages_active":2,"pages_shared":0,"pages_cold":0,)"
+           R"("pages_spilling":0,"pages_free":2}]},"sessions":{"active_streams":2,"max_streams":3,"paused_count":0,)"
+           R"("fifo_queue_depth":0,"items":[{"id":"req-9","state":"decode","prompt_tokens":65,"generated_tokens":2,)"
+           R"("private_pages":2,"shared_prefix_pages":0,"spilled_pages":1,"age_s":1.26,"queue_wait_s":0.0,)"
+           R"("paused_count":0}]},"spill":{"enabled":false,"state":"disabled","nvme_temp_c":null,)"
+           R"("nvme_throttle_c":0.0,"spilled_pages_on_disk":0,"spilled_bytes_on_disk":0,"written_today_bytes":0,)"
+           R"("daily_budget_bytes":322122547200,"write_rate_mb_s":0.00,"pending_bytes":0,)"
+           R"("pages_spilled_total":0,"pages_reloaded_total":0,"pages_dropped_total":0,"dropped_thermal":0,)"
+           R"("dropped_write_cap":0,"dropped_queue_full":0,"dropped_rate_limited":0},)"
+           R"("stats":{"prefix_page_hits":0,"prefix_page_misses":2,)"
+           R"("hit_rate":0.0000,"deduplicated_pages":0,"cow_copies":0,"cold_evictions":0,)"
+           R"("idle_shrink_evicted_pages":0,"pressure_shrink_evicted_pages":0,"preemptions":0,"segment_expands":0,)"
+           R"("segment_shrinks":0}})";
+  };
+  const auto check = [&](const KvTelemetryFormatOptions& format, const std::string& want) {
+    const std::string got = MaskTime(kv.StatusJson(format, {&item, 1}, 2));
+    if (got != want) std::fprintf(stderr, "got  %s\nwant %s\n", got.c_str(), want.c_str());
+    assert(got == want);
+  };
+  check({.model_name = "test-model"}, head + R"("model":"test-model",)" + tail("256", "null"));
+  check({.reported_page_bytes = 777, .psi_null_when_absent = false}, head + tail("777", "0.00"));
+  kv.SetHostPressureOverrideForTest(Host(5000, 0.42));
+  check({.psi_null_when_absent = false}, head + tail("256", "0.42"));
+  // A reading that is not a number must not reach the JSON.
+  kv.SetHostPressureOverrideForTest(Host(5000, std::numeric_limits<double>::quiet_NaN()));
+  check({}, head + tail("256", "null"));
+  check({.psi_null_when_absent = false}, head + tail("256", "0.00"));
+}
+
+void TestFixedPool() {
+  Storage storage;
+  KvSegmentControllerConfig cfg = Config(0, 1, 1, 2);
+  cfg.total_pages = 6;
+  Kv<> kv(storage, cfg);
+  assert(kv.Pool().TotalPages() == 6 && !kv.EnsurePagesOrExpand(100, 0) && storage.segments.empty());
+  assert(kv.StatusJson("", {}, 0).find("\"segment_bytes\":1536,") != std::string::npos);
+}
+
+// ---- PagedKvCoordinator ----
+
+void TestDecodeUsesCachedClock() {
+  const fs::path dir = fs::temp_directory_path() / ("paged-kv-coordinator-" + std::to_string(getpid()));
+  {
+    Storage storage = WithSegments(1);
+    auto cfg = Config(16, 1, 1, 2);
+    cfg.state_dir = dir.string();
+    cfg.state_disk_max_temp_c = 73;
+    cfg.spill_identity = "test-v1";
+    Kv<> kv(storage, cfg);
+    kv.SetNvmeTempOverrideForTest(45.0);
+    assert(kv.Open(0, 1, Tokens(60, 1)));
+    const uint64_t reads = kv.ThermalReadsForTest();
+    const uint64_t probes = nemochonk::HostPressureReader::DrmProbesOnThisThread();
+    const uint64_t day = kv.CheapClock().day_id;
+    assert(day > 20260000);
+    for (int i = 0; i < 300; ++i) {
+      assert(kv.EnsureCapacityForStep(1, 1, true, kNoPause) == PagedCommitOutcome::Ok);
+      assert(kv.CommitDecodeTokens(0, 1, std::span<const int>(&i, 1), true, true, kNoPause) == PagedCommitOutcome::Ok);
+    }
+    // ThermalReadsForTest counts each full clock, which reads the wall day and the sensor value.
+    assert(kv.ThermalReadsForTest() == reads);
+    assert(nemochonk::HostPressureReader::DrmProbesOnThisThread() == probes);
+    assert(kv.WrittenTokens(1) == 360 && storage.overflow_copies == 5);
+    // The cached clock still follows the sampler: a hot drive closes the gate without a full clock.
+    kv.SetNvmeTempOverrideForTest(90.0);
+    assert(kv.CheapClock().nvme_temp_c == 90.0 && kv.CheapClock().day_id == day);
+    kv.TickMaintenance();
+    assert(kv.ThermalReadsForTest() > reads + 1);
+    kv.ReleaseSequence(0, 1, false);
+  }
+  fs::remove_all(dir);
+}
+
+template <bool BindOnGrowthOnly>
+int BindsForDecode(int steps, bool canonicalize) {
+  Storage storage = WithSegments(1);
+  Kv<BindOnGrowthOnly> kv(storage, Config(16, 1, 1, 1));
+  assert(kv.Open(0, 1, Tokens(64, 1)));
+  const int before = storage.binds;
+  for (int i = 0; i < steps; ++i)
+    assert(kv.CommitDecodeTokens(0, 1, std::span<const int>(&i, 1), canonicalize, false, kNoPause) ==
+           PagedCommitOutcome::Ok);
+  const auto pages = kv.PageSpan(1);
+  assert(std::equal(pages.begin(), pages.end(), storage.bound[0].begin(), storage.bound[0].end()));
+  return storage.binds - before;
+}
+
+void TestBindPolicy() {
+  assert(BindsForDecode<false>(130, true) == 130);
+  assert(BindsForDecode<true>(130, true) == 3);
+}
+
+void TestCommitCrossesOnePage() {
+  Storage storage = WithSegments(1);
+  Kv<> kv(storage, Config(8, 1, 1, 1));
+  assert(kv.Open(0, 1, Tokens(60, 1)));
+  const auto run = Tokens(64, 2);
+  assert(kv.CommitDecodeTokens(0, 1, run, false, false, kNoPause) == PagedCommitOutcome::Ok);
+  assert(storage.overflow_copies == 1 && storage.last_overflow_rows == 60);
+  try {
+    (void)kv.CommitDecodeTokens(0, 1, Tokens(65, 3), false, false, kNoPause);
+    assert(!"a commit larger than the overflow page must fail");
+  } catch (const std::invalid_argument& e) {
+    assert(std::string(e.what()).starts_with("testfamily paged kv:"));
+  }
+  assert(kv.WrittenTokens(1) == 124);
+}
+
+// A block that the device did not write yet must stay private.
+void TestCanonicalizeOnlyWrittenBlocks() {
+  Storage storage = WithSegments(1);
+  Kv<> kv(storage, Config(8, 1, 1, 1));
+  std::string error;
+  size_t matched = 0;
+  assert(kv.AdmitAndBind(0, 1, 1, kLocalTenant, Tokens(192, 1), {}, matched, error, [] { return false; }));
+  kv.CanonicalizeCompletedBlocks(0, 1, 3);
+  assert(!kv.Pool().SequenceBlockKey(1, 0));
+  kv.MarkWrittenTokens(1, 130);
+  kv.MarkWrittenTokens(1, 70);  // The count never moves back.
+  kv.CanonicalizeCompletedBlocks(0, 1, 3);
+  assert(kv.Pool().SequenceBlockKey(1, 1) && !kv.Pool().SequenceBlockKey(1, 2));
+}
+
+// While a request waits in the queue and another one runs, a later request must not pass it, even if its pages fit.
+void TestAdmitKeepsFifoOrder() {
+  Storage storage = WithSegments(1);
+  Kv<> kv(storage, Config(8, 1, 1, 3));
+  assert(kv.Open(0, 1, Tokens(64, 1)));
+  SequenceRequest waiting;
+  waiting.request_id = 50;
+  waiting.prompt_tokens = Tokens(8 * 64, 5);
+  assert(kv.Admission().Submit(waiting, kv.NowClock()).status == AdmitStatus::Queued);
+  assert(!kv.Open(1, 2, Tokens(64, 2)) && storage.bound[1].empty());
+  kv.ReleaseSequence(0, 1, false);
+  assert(kv.Open(1, 2, Tokens(64, 2)));
+}
+
+void TestLifoPauseOrder() {
+  // Four sequences of 2 pages fill the pool. The oldest one grows: newer peers pause newest first, and a sequence that
+  // is itself the newest pauses itself.
+  Storage storage = WithSegments(1);
+  Kv<> kv(storage, Config(8, 1, 1, 4));
+  for (uint64_t seq = 1; seq <= 4; ++seq) assert(kv.Open(int(seq) - 1, seq, Tokens(128, int(seq))));
+  assert(kv.SequenceAdmitOrder(1) < kv.SequenceAdmitOrder(4) && kv.IsPoolTight());
+  std::vector<uint64_t> paused;
+  const auto record = [&](uint64_t victim) { paused.push_back(victim); };  // The coordinator must release the victim.
+  assert(kv.EnsureCapacityForStep(4, 1, true, record) == PagedCommitOutcome::SelfPaused);
+  assert((paused == std::vector<uint64_t>{4}) && storage.bound[3].empty() && kv.PressureCeiling());
+  assert(kv.PageSpan(4).empty() && kv.WrittenTokens(4) == 0 && kv.SequenceAdmitOrder(4) == 0);
+
+  // 3 pages promised to older peers plus one of its own need more than the 2 free pages: 3 pauses, 2 stays.
+  assert(kv.EnsureCapacityForStep(1, 1, true, record, /*extra_reserved_pages=*/3) == PagedCommitOutcome::Ok);
+  assert((paused == std::vector<uint64_t>{4, 3}) && kv.PageSpan(2).size() == 2);
+
+  // Commit takes the same order. Without preemption it reports the ceiling and changes nothing.
+  assert(kv.Open(2, 5, Tokens(256, 5)));
+  const auto run = Tokens(1, 9);
+  assert(kv.CommitDecodeTokens(0, 1, run, false, /*allow_preempt=*/false, kNoPause) ==
+         PagedCommitOutcome::SingleSessionCeiling);
+  assert(kv.SequencePoolTokenCount(1) == 128);
+  paused.clear();
+  assert(kv.CommitDecodeTokens(0, 1, run, false, true, record) == PagedCommitOutcome::Ok);
+  assert((paused == std::vector<uint64_t>{5}) && kv.PageSpan(1).size() == 3 && kv.Pool().Stats().preemptions == 3);
+
+  // A single session at the ceiling ends without a pause.
+  kv.ReleaseSequence(1, 2, false);
+  assert(kv.EnsureCapacityForStep(1, 6 * 64, true, kNoPause) == PagedCommitOutcome::SingleSessionCeiling);
+}
+
+void TestLateCloseKeepsNextOwner() {
+  Storage storage = WithSegments(1);
+  Kv<> kv(storage, Config(8, 1, 1, 1));
+  assert(kv.Open(0, 1, Tokens(64, 1)));
+  kv.PauseSequence(0, 1, true);
+  assert(kv.Open(0, 2, Tokens(64, 2)) && !storage.bound[0].empty());
+  kv.ReleaseSequence(0, 1, true);  // the late close of sequence 1
+  assert(!storage.bound[0].empty() && kv.PageSpan(2).size() == 1);
+}
+
+// A discarded page leaves the pool without a cold eviction. The checkpoint that continues it must still go.
+void TestDiscardDropsOrphanedCheckpoint() {
+  for (const bool keep : {true, false}) {
+    Storage storage = WithSegments(1);
+    Kv<> kv(storage, Config(8, 1, 1, 1));
+    assert(kv.Open(0, 1, Tokens(65, 1)));
+    kv.CanonicalizeCompletedBlocks(0, 1, 1);
+    kv.Checkpoints().InsertOffGrid({.last_full_key = kv.Pool().SequenceBlockKey(1, 0), .charge = 10});
+    kv.ReleaseSequence(0, 1, keep);
+    assert(kv.Checkpoints().OffGridCount() == (keep ? 1 : 0));
+  }
+}
+
+void TestAdmitRollsBack() {
+  Storage storage = WithSegments(1);
+  Kv<> kv(storage, Config(8, 1, 1, 2));
+  std::string error;
+  size_t matched = 0;
+  const auto prompt = Tokens(65, 1);
+  const auto expect_clean = [&] {
+    kv.Pool().CheckInvariants();
+    assert(kv.Pool().Counts().free_pages == 8 && kv.Pool().ActiveSequenceCount() == 0);
+    assert(kv.SequenceAdmitOrder(1) == 0 && kv.WrittenTokens(1) == 0);
+  };
+  storage.throw_on_bind = true;
+  try {
+    (void)kv.AdmitAndBind(0, 1, 1, kLocalTenant, prompt, {}, matched, error, [] { return true; });
+    assert(!"bind must throw");
+  } catch (const std::runtime_error&) {
+  }
+  storage.throw_on_bind = false;
+  expect_clean();
+
+  // Publish one page, so a second prompt matches it. A checkpoint that fails to restore leaves only the cached page.
+  assert(kv.Open(0, 1, prompt));
+  kv.CanonicalizeCompletedBlocks(0, 1, 1);
+  matched = 64;
+  try {
+    (void)kv.AdmitAndBind(1, 2, 2, kLocalTenant, prompt, {}, matched, error,
+                          []() -> bool { throw std::runtime_error("restore failed"); });
+    assert(!"restore must throw");
+  } catch (const std::runtime_error&) {
+  }
+  assert(storage.bound[1].empty() && kv.Pool().ActiveSequenceCount() == 1 && kv.SequenceAdmitOrder(2) == 0);
+  // The slot is free again. A lost checkpoint admits the sequence with no matched tokens.
+  assert(kv.AdmitAndBind(1, 2, 2, kLocalTenant, prompt, {}, matched, error, [] { return false; }));
+  assert(matched == 0 && kv.WrittenTokens(2) == 0);
+
+  // Refusals name the reason and leave no state.
+  matched = 0;
+  assert(!kv.AdmitAndBind(0, 77, 3, kLocalTenant, Tokens(9 * 64, 3), {}, matched, error, [] { return false; }));
+  assert(error == "testfamily: prompt exceeds unified KV pool capacity");
+  assert(!kv.AdmitAndBind(0, 77, 3, kLocalTenant, Tokens(8 * 64, 3), {}, matched, error, [] { return false; }));
+  assert(error == "kv_pool_busy: waiting for unified KV pages (req=77)" && kv.PressureCeiling());
+}
+
+// Random opens, commits, pauses, releases, shrinks and expansions. After each step the device tables of the bound slots
+// equal the pool's tables, and the segments that the storage holds are the segments that the pool counts.
+template <bool BindOnGrowthOnly>
+void FuzzCoordinator(uint32_t seed) {
+  std::mt19937 rng(seed);
+  Storage storage = WithSegments(1);
+  constexpr int kSlots = 4;
+  Kv<BindOnGrowthOnly> kv(storage, Config(8, 1, 3, kSlots));
+  std::array<uint64_t, kSlots> owner{};
+  std::array<std::vector<int>, kSlots> text;
+  uint64_t next_seq = 0;
+  int pauses = 0, expands = 0, shared = 0;
+  const auto forget = [&](uint64_t victim) {
+    ++pauses;
+    for (auto& o : owner)
+      if (o == victim) o = 0;
+  };
+  for (int step = 0; step < 6000; ++step) {
+    const int slot = int(rng() % kSlots);
+    const uint64_t seq = owner[size_t(slot)];
+    const size_t segments = storage.segments.size();
+    switch (rng() % 16) {
+      case 0:
+      case 1:
+        if (const auto prompt = Tokens(1 + rng() % 400, int(rng() % 3)); !seq && kv.Open(slot, ++next_seq, prompt)) {
+          owner[size_t(slot)] = next_seq;
+          text[size_t(slot)] = prompt;
+          storage.Forward(slot, 0, prompt);
+          kv.CanonicalizeCompletedBlocks(slot, next_seq, 1 + rng() % 6);
+        }
+        break;
+      case 2:
+        if (seq) {
+          kv.ReleaseSequence(slot, seq, rng() % 4 != 0);
+          owner[size_t(slot)] = 0;
+        }
+        break;
+      case 3: storage.oom = rng() % 3 == 0; break;
+      case 4:
+        kv.AdvanceTimeForTest(std::chrono::seconds(rng() % 60));
+        kv.TickMaintenance();
+        break;
+      case 5: (void)kv.ShrinkTailSegmentNow(false); break;
+      default:
+        if (seq) {
+          const auto run = Tokens(1 + rng() % 64, 100 + int(rng() % 5));
+          if (rng() % 2 &&
+              kv.EnsureCapacityForStep(seq, run.size(), true, forget) == PagedCommitOutcome::SelfPaused) break;
+          auto& ids = text[size_t(slot)];
+          storage.Forward(slot, ids.size(), run);
+          if (kv.CommitDecodeTokens(slot, seq, run, rng() % 2, rng() % 2, forget) == PagedCommitOutcome::Ok)
+            ids.insert(ids.end(), run.begin(), run.end());
+        }
+    }
+    expands += storage.segments.size() > segments;
+    shared += kv.Pool().ActiveSharedPageCount() > 0;
+    kv.Pool().CheckInvariants();
+    assert(storage.segments.size() == kv.Pool().AllocatedSegments());
+    for (int i = 0; i < kSlots; ++i) {
+      const auto pages = kv.PageSpan(owner[size_t(i)]);
+      assert(std::equal(pages.begin(), pages.end(), storage.bound[i].begin(), storage.bound[i].end()));
+      assert(kv.WrittenTokens(owner[size_t(i)]) == kv.SequencePoolTokenCount(owner[size_t(i)]));
+      assert(!owner[size_t(i)] || storage.Holds(pages, text[size_t(i)]));
+    }
+  }
+  assert(pauses > 50 && expands > 10 && shared > 50);
+}
+
+}  // namespace
+
+int main() {
+  TestStoreEvictionOrder();
+  TestStoreSharesBudget();
+  TestStoreMinimumBudget();
+  TestStoreFuzzWithFailedAllocations();
+  TestBypassTenantBytes();
+  TestExpandStopsAtCeiling();
+  TestEvictColdPagesWithoutDisk();
+  TestStatusJsonBytes();
+  TestFixedPool();
+  TestDecodeUsesCachedClock();
+  TestBindPolicy();
+  TestCommitCrossesOnePage();
+  TestCanonicalizeOnlyWrittenBlocks();
+  TestAdmitKeepsFifoOrder();
+  TestLifoPauseOrder();
+  TestLateCloseKeepsNextOwner();
+  TestDiscardDropsOrphanedCheckpoint();
+  TestAdmitRollsBack();
+  for (uint32_t seed = 1; seed <= 4; ++seed) {
+    FuzzCoordinator<false>(seed);
+    FuzzCoordinator<true>(seed);
+  }
+  std::puts("paged_kv_coordinator_test: all passed");
+}

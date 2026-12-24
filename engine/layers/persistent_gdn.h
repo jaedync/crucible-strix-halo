@@ -1,7 +1,8 @@
 // Persistent R=1 attention-side prototype. MoE remains a separate opaque stage.
 #pragma once
 // Serial decode only: R=1, no replay, commit 1. The launch checks the contract.
-#include "../model/flashnext/model.h"
+#include "../model/flashnext/geometry.h"
+#include "weight_views.h"
 #include "../exl3/plans.h"
 #include "../exl3/exl3_ring.h"
 #include "persistent_ops.h"

@@ -97,8 +97,9 @@ void TestStagePlanFitsNewPlainThreshold() {
   assert(m.pu >= m.pg + StageAlignUp(m.plain_slots * kMoeInter * sizeof(float)));
   assert(m.bytes >= m.pu + StageAlignUp(m.plain_slots * kMoeInter * sizeof(float)));
 
-  // Phase routing lifts -prime (k=12) chunks to >=4096 (8192 Qwen4 / 12288 Flash-Next at 16K) with 0 extra arena bytes.
-  for (const size_t launch : {size_t(4096), size_t(16512)}) {
+  // Phase routing lifts -prime (k=12) chunks to 12,288 at 16K (16,384 Flash-Next at 19,968) with 0 extra arena bytes
+  // at 8K+ launches, and reserves plain_slots up to kPhaseTileMaxTopK = 16 so width 13..16 stay on tile/PC MoE.
+  for (const size_t launch : {size_t(4096), size_t(8320), size_t(16512)}) {
     StageInputs base = in;
     base.capacity = base.launch = launch;
     StageInputs phased = base;
@@ -106,15 +107,20 @@ void TestStagePlanFitsNewPlainThreshold() {
     const AttentionPlan ap = PlanAttention(phased);
     const MoePlan mp_base = PlanMoe(base);
     const MoePlan mp = PlanMoe(phased);
+#ifdef QWEN4_MODEL_TARGET
+    if (launch >= 8192) assert(std::max(ap.bytes, mp.bytes) == std::max(ap.bytes, mp_base.bytes));
+#else
     assert(std::max(ap.bytes, mp.bytes) == std::max(ap.bytes, mp_base.bytes));
+#endif
     const int prime_rows = PhaseMoePrefillRowLimit(12, int(launch), mp.slots, mp.plain_slots, true,
                                                    kPrefillMoeTileRows, 4096);
-#ifdef QWEN4_MODEL_TARGET
-    assert(prime_rows == (launch >= 16384 ? 8192 : 4096));
-#else
-    assert(prime_rows == (launch >= 16384 ? 12288 : 4096));
-#endif
+    if (launch == 4096) assert(prime_rows == 4096);
+    else if (launch == 8320) assert(prime_rows == 8192);
+    else assert(prime_rows == 12288);
     assert(size_t(prime_rows) * 13 <= mp.slots);
+    for (int width = 13; width <= kPhaseTileMaxTopK; ++width) {
+      assert(mp.plain_slots >= size_t(kStagePlainRows) * size_t(width + 1));
+    }
   }
 }
 

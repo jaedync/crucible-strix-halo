@@ -3,6 +3,7 @@
 #pragma once
 
 #include <cstdint>
+#include "../model/flashnext/geometry.h"
 #include "ablation.h"
 #if !defined(MODULAR_BUILD) || defined(MODULAR_LAYERS_TU)
 #include "../gfx1151/common.h"

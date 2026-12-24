@@ -11,9 +11,9 @@
 #include <cstdlib>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include "../exl3/head_screen_policy.h"
 #include "../exl3/row_policy.h"
-#include "cache_storage.h"
 
 namespace crucible {
 inline bool NumericsExact() {
@@ -43,6 +43,19 @@ inline bool NumericsOn(SwitchName name) {
   throw std::invalid_argument(std::string(name.text()) + " needs 0 or 1");
 }
 
+// The text rules of the two QSA storage switches, for the startup check of every family. The resolvers in cache_storage.h
+// (Flash-Next and Qwen4) refuse the same text with the same message; tests/cache_storage_test.cpp compares them.
+inline void CheckQsaPoolBf16Text(const char* value) {
+  const std::string_view v = value ? std::string_view(value) : std::string_view{};
+  if (v.empty() || v == "auto" || v == "0" || v == "1") return;
+  throw std::invalid_argument("CRUCIBLE_QSA_POOL_BF16 must be 0, 1, or auto");
+}
+inline void CheckQsaKvQuantText(const char* value) {
+  const std::string_view v = value ? std::string_view(value) : std::string_view{};
+  if (v.empty() || v == "fp16" || v == "q8" || v == "q8-q4_1") return;
+  throw std::invalid_argument("CRUCIBLE_QSA_KV_QUANT must be fp16, q8, or q8-q4_1");
+}
+
 // Checks the text of every opt-in switch (registry kind kNumerics, default "off") once at startup. Two of them are
 // read inside function-local statics at the first long prompt, so without this a bad value would fail a request in
 // progress (and again at each later long prompt). It also checks the text in option A, where NumericsOn never
@@ -64,11 +77,11 @@ inline void ValidateNumericsSwitches() {
       continue;
     }
     if (std::string_view(info.default_value) == "auto") {
-      (void)ResolveQsaPoolBf16(v, false, false);
+      CheckQsaPoolBf16Text(v);
       continue;
     }
     if (std::string_view(info.name) == "CRUCIBLE_QSA_KV_QUANT") {
-      (void)ResolveQsaKvQuant(v, false);
+      CheckQsaKvQuantText(v);
       continue;
     }
     if (std::string_view(info.default_value) != "off") continue;
@@ -95,13 +108,14 @@ inline const char* NumericsModeText() {
                          : "B (numerics switches and approved non-bitwise defaults apply)";
 }
 
-// Runtime CRUCIBLE_QSA_POOL_BF16 resolution: "auto"/unset enables BF16 on EXL3 checkpoints and keeps FP32
-// on FP8 checkpoints; "0" forces FP32; "1" forces BF16; CRUCIBLE_EXACT=1 forces FP32 unconditionally
-// while still rejecting invalid values.
-inline bool QsaPoolBf16FromEnv(bool native_fp8_bf16) {
+// The checked text of the QSA storage switches, null when unset or in option A. qsa_numerics.h resolves it.
+inline const char* QsaPoolBf16Text() {
   ValidateNumericsSwitches();
-  const char* raw = NumericsEnv("CRUCIBLE_QSA_POOL_BF16");
-  return ResolveQsaPoolBf16(raw, NumericsExact(), native_fp8_bf16);
+  return NumericsEnv("CRUCIBLE_QSA_POOL_BF16");
+}
+inline const char* QsaKvQuantText() {
+  ValidateNumericsSwitches();
+  return NumericsEnv("CRUCIBLE_QSA_KV_QUANT");
 }
 
 // Runtime CRUCIBLE_GDN_STATE_BF16 resolution: unset enables BF16 on both Qwen4 and Flash-Next
@@ -116,14 +130,6 @@ inline bool GdnStateBf16FromEnv([[maybe_unused]] bool use_pgdn = false) {
   throw std::invalid_argument("CRUCIBLE_GDN_STATE_BF16 needs 0 or 1");
 }
 
-// Runtime CRUCIBLE_QSA_KV_QUANT resolution: "fp16"/unset keeps FP16 K/V (kvl = 0), "q8" enables inline Q8_0-g32
-// K/V (kvl = 1, 272 B/head), "q8-q4_1" enables hybrid Q8_0-g32 K + affine Q4_1-g32 V (kvl = 5, 272/160 B/head);
-// CRUCIBLE_EXACT=1 forces fp16 (0) unconditionally while still rejecting invalid values.
-inline int QsaKvLayoutFromEnv() {
-  ValidateNumericsSwitches();
-  const char* raw = NumericsEnv("CRUCIBLE_QSA_KV_QUANT");
-  return ResolveQsaKvQuant(raw, NumericsExact());
-}
 // Runtime CRUCIBLE_HEAD_SCREEN resolution: auto/unset/1 enables 2-bit EXL3 lm_head screening in numerics B,
 // 0 disables, and CRUCIBLE_EXACT=1 forces disabled unconditionally while still validating invalid values.
 inline bool HeadScreenFromEnv(bool* forced = nullptr) {

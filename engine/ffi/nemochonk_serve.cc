@@ -1,25 +1,21 @@
 // Batch-v1 bridge for the NemoChonk plugin. The Rust frontend encodes
 // reasoning effort and tool delimiters in the prompt. Only token IDs reach the model.
 #include "backend.h"
+#include "plugin_batch_serve.h"
 #include "../layers/numerics.h"
 #include "../model/nemochonk/schema.h"
 #include "../model/nemochonk/tree.h"
 #include "../model/nemochonk/vision_cache.h"
-#include "../runtime/kv_pool_release.h"
 #include "../runtime/prefill_checkpoints.h"
 #include "../runtime/batch_admission.h"
-#include "../serve/phase_protocol.h"
-#include "../serve/serve_line.h"
-#include "../serve/serve_settings.h"
+#include "../runtime/bounds.h"
+#include "../runtime/decode_policy.h"
+#include "../serve/plugin_batch_protocol.h"
+#include "../serve/serve_limits.h"
 
 #include <algorithm>
-#include <chrono>
-#include <cmath>
-#include <iomanip>
-#include <locale>
 #include <map>
 #include <set>
-#include <sstream>
 #include <utility>
 
 namespace crucible::ffi {
@@ -181,55 +177,6 @@ std::string NemoReady(const EngineInfo& info, const SessionInfo& session, bool p
          R"(,"model":{"arch":"nemochonk",)" + model + R"(,"hidden":)" + std::to_string(info.hidden) + "}}";
 }
 
-// Do not allocate a second, 64-bit copy of a million-token prompt.
-std::vector<int> Tokens(st::Scanner& s, size_t limit, int vocab) {
-  std::vector<int> tokens;
-  s.Expect('[');
-  while (!s.Peek(']')) {
-    if (tokens.size() == limit) throw std::runtime_error("too many token IDs");
-    const int token = RequestInt(s);
-    if (token < 0 || token >= vocab) throw std::runtime_error("token IDs must be in [0,vocabulary)");
-    tokens.push_back(token);
-    s.Separator(']');
-  }
-  s.Expect(']');
-  return tokens;
-}
-
-// Only echo bounded field and operation names. Never put request values in an error.
-bool ProtocolName(std::string_view text) {
-  return !text.empty() && text.size() <= 48 && text.find_first_not_of("abcdefghijklmnopqrstuvwxyz_0123456789") == text.npos;
-}
-
-ConstraintSpec ParseConstraintSpec(st::Scanner& s) {
-  ConstraintSpec spec;
-  std::set<std::string> fields;
-  s.Expect('{');
-  while (!s.Peek('}')) {
-    const auto k = s.Str();
-    if (!fields.insert(k).second) throw std::runtime_error("duplicate constraint field");
-    s.Expect(':');
-    if (k == "kind") spec.kind = s.Str();
-    else if (k == "spec") spec.spec = s.Str();
-    else if (k == "require_answer") {
-      const int v = RequestInt(s);
-      if (v != 0 && v != 1) throw std::runtime_error("constraint require_answer must be 0 or 1");
-      spec.require_answer = v == 1;
-    } else if (k == "reasoning") {
-      const int v = RequestInt(s);
-      if (v != 0 && v != 1) throw std::runtime_error("constraint reasoning must be 0 or 1");
-      spec.reasoning = (v == 1);
-    } else {
-      throw std::runtime_error("unknown constraint field; check the serve protocol documentation");
-    }
-    s.Separator('}');
-  }
-  s.Expect('}');
-  if (spec.kind != "json_schema" && spec.kind != "json_object" && spec.kind != "structural_tag")
-    throw std::runtime_error("constraint kind must be json_schema, json_object or structural_tag");
-  return spec;
-}
-
 OpenRequest ParseRequest(std::string_view json, const EngineInfo& info) {
   st::Scanner s(json, "nemochonk request", /*recover=*/true);
   OpenRequest r;
@@ -245,28 +192,16 @@ OpenRequest ParseRequest(std::string_view json, const EngineInfo& info) {
     if (!fields.insert(k).second)
       throw std::runtime_error(k == "tenant" ? "tenant must be 64 hex characters" : "duplicate request field");
     s.Expect(':');
-    if (k == "ids") r.ids = Tokens(s, info.context, info.vocab);
+    if (k == "ids") r.ids = ReadBoundedTokens(s, info.context, info.vocab);
     else if (k == "max_tokens") r.max_tokens = RequestInt(s);
     else if (k == "pause_at") {
       r.pause_at = RequestInt(s);
       if (r.pause_at < 1) throw std::runtime_error("pause_at must be positive and below max_tokens");
     } else if (k == "spec") r.spec = RequestInt(s);
     else if (k == "slot_context") r.slot_context = RequestInt(s);
-    else if (k == "stop_ids") r.stop_ids = Tokens(s, kStopLimit, info.vocab);
-    else if (k == "default_stop") {
-      if (!s.Peek('t') && !s.Peek('f')) throw std::runtime_error("default_stop must be a boolean");
-      r.default_stop = s.Peek('t');
-      s.Skip();
-    } else if (k == "temperature") r.temperature = s.Real();
-    else if (k == "top_k") r.top_k = RequestInt(s);
-    else if (k == "top_p") r.top_p = s.Real();
-    else if (k == "min_p") r.min_p = s.Real();
-    else if (k == "seed") r.seed = s.Uint();
+    else if (k == "stop_ids") r.stop_ids = ReadBoundedTokens(s, kStopLimit, info.vocab);
+    else if (k == "default_stop") r.default_stop = ReadFieldBool(s, k);
     else if (k == "pause_id") r.pause_id = s.Uint();
-    else if (k == "presence_penalty") r.presence_penalty = s.Real();
-    else if (k == "frequency_penalty") r.frequency_penalty = s.Real();
-    else if (k == "repetition_penalty") r.repetition_penalty = s.Real();
-    else if (k == "penalty_prompt") r.penalty_prompt = RequestInt(s);
     else if (k == "cache_control") r.cache_control = s.Str();
     else if (k == "cache_prefix_tokens") r.cache_prefix_tokens = RequestInt(s);
     else if (k == "shared_prefix_tokens") r.shared_prefix_tokens = RequestInt(s);
@@ -292,7 +227,7 @@ OpenRequest ParseRequest(std::string_view json, const EngineInfo& info) {
         throw std::runtime_error("ablate needs an engine started with CRUCIBLE_ABLATE_MODE=request");
       r.ablate = (v == 1);
     } else if (k == "top_logprobs") r.top_logprobs = RequestInt(s);
-    else if (k == "constraint") r.constraint = ParseConstraintSpec(s);
+    else if (k == "constraint") r.constraint = ParseConstraintSpecObj(s);
     else if (k == "constraint_from") {
       r.constraint_from = RequestInt(s);
       if (r.constraint_from < 0)
@@ -304,7 +239,8 @@ OpenRequest ParseRequest(std::string_view json, const EngineInfo& info) {
       r.images.reserve(parsed.size());
       for (auto& img : parsed)
         r.images.push_back({img.offset, img.height, img.width, std::move(img.digest), std::move(img.path)});
-    } else if (!phases.Read(k, s, /*allow_moe_start=*/true)) {
+    } else if (!ReadSamplingField(k, s, r, [&s](const std::string&) { return RequestInt(s); }) &&
+               !phases.Read(k, s, /*allow_moe_start=*/true)) {
       throw std::runtime_error("unsupported request field" + (ProtocolName(k) ? ": " + k : std::string{}));
     }
     s.Separator('}');
@@ -333,8 +269,7 @@ OpenRequest ParseRequest(std::string_view json, const EngineInfo& info) {
       r.shared_prefix_tokens < 0 || size_t(r.shared_prefix_tokens) > r.ids.size())
     throw std::runtime_error("cache and shared prefixes must be inside the prompt");
   ValidateCacheBreakpoints(r.cache_breakpoints, r.ids.size());
-  const sampling::Options options{r.temperature, r.top_k, r.top_p, r.min_p, r.seed, r.presence_penalty,
-                                  r.frequency_penalty, r.repetition_penalty, r.penalty_prompt};
+  const auto options = SamplingOptionsFromRequest(r);
   if (const auto error = options.Error(info.vocab); !error.empty()) throw std::runtime_error(error);
   phases.Apply(r.phases, options, info.vocab, nemochonk::kMaxRouteK, /*allow_multi_tool=*/true,
                /*router_bias=*/info.router_bias);
@@ -360,18 +295,15 @@ OpenRequest ParseRequest(std::string_view json, const EngineInfo& info) {
   return r;
 }
 
-struct CommandLine {
-  std::string op = "invalid";
-  uint64_t id = 0;
-  std::vector<uint64_t> ids;
-  int every = 0;
-  uint32_t target_segments = 0;
+struct CommandLine : BatchEnvelope {
+  CommandLine() { op = "invalid"; }
   uint64_t fork_from = 0;  // 0: an ordinary open
   std::optional<OpenRequest> request;
 };
 
 // fork_children tells an engine to prepare for siblings. This engine can fork any slot, so it only checks the count.
-bool ValidOpen(const CommandLine& cmd, std::set<std::string> fields, uint64_t fork_children) {
+bool ValidOpen(const CommandLine& cmd, uint64_t fork_children) {
+  auto fields = cmd.fields;
   const bool from = fields.erase("fork_from"), children = fields.erase("fork_children");
   if (from && (children || !cmd.fork_from || cmd.fork_from == cmd.id)) return false;
   if (children && (fork_children < 1 || fork_children > 15)) return false;
@@ -382,60 +314,43 @@ bool ValidOpen(const CommandLine& cmd, std::set<std::string> fields, uint64_t fo
 // when the request object precedes the op field.
 void ParseCommand(std::string_view line, const EngineInfo& info, CommandLine& cmd) try {
   if (line.size() > ServeLineBytes(info.context)) throw std::runtime_error("request exceeds the serve JSON-line limit");
-  st::Scanner s(line, "batch-v1", /*recover=*/true);
-  std::string_view request;
+  constexpr EnvelopeTexts kTexts{.duplicate = "duplicate batch field", .unknown = "unknown batch field"};
   uint64_t fork_children = 0;
-  std::set<std::string> fields;
-  s.Expect('{');
-  while (!s.Peek('}')) {
-    const auto k = s.Str();
-    if (!fields.insert(k).second) throw std::runtime_error("duplicate batch field");
-    s.Expect(':');
+  const auto& fields = cmd.fields;
+  ParseBatchEnvelope(line, kTexts, cmd, [&](const std::string& k, st::Scanner& s) {
     if (k == "op") {
-      const auto op = s.Str();
+      auto op = s.Str();
       if (!ProtocolName(op)) throw std::runtime_error("invalid operation name");
-      cmd.op = op;
-    } else if (k == "request_id") cmd.id = s.Uint();
-    else if (k == "every") cmd.every = RequestInt(s);
+      cmd.op = std::move(op);
+    } else if (k == "every") cmd.every = RequestInt(s);
     else if (k == "fork_from") cmd.fork_from = s.Uint();
     else if (k == "fork_children") fork_children = s.Uint();
     else if (k == "target_segments") cmd.target_segments = ParseKvReleaseTarget(s.Uint());
     else if (k == "request_ids") {
-      s.Expect('[');
-      while (!s.Peek(']')) {
-        const auto id = s.Uint();
-        if (!id || cmd.ids.size() == kSlots || std::ranges::find(cmd.ids, id) != cmd.ids.end())
+      cmd.ids = ReadRequestIds(s, [](const auto& ids, uint64_t id) {
+        if (!id || ids.size() == size_t(kSlots) || std::ranges::find(ids, id) != ids.end())
           throw std::runtime_error("request_ids needs up to sixteen unique positive IDs");
-        cmd.ids.push_back(id);
-        s.Separator(']');
-      }
-      s.Expect(']');
+      });
       if (cmd.ids.empty()) throw std::runtime_error("request_ids cannot be empty");
-    } else if (k == "request") {
-      const auto start = s.pos();
-      s.Skip();
-      request = line.substr(start, s.pos() - start);
-    } else throw std::runtime_error("unknown batch field");
-    s.Separator('}');
-  }
-  s.Expect('}');
-  s.Finish();
+    } else return false;
+    return true;
+  });
   if (cmd.op == "ping" || cmd.op == "shutdown" || cmd.op == "kv_pool_status") {
     if (fields.size() != 1) throw std::runtime_error(cmd.op + " takes no arguments");
   } else if (cmd.op == "kv_pool_release") {
     if (fields != std::set<std::string>{"op", "target_segments"})
       throw std::runtime_error("kv_pool_release takes only target_segments");
   } else if (cmd.op == "open") {
-    if (!ValidOpen(cmd, fields, fork_children))
+    if (!ValidOpen(cmd, fork_children))
       throw std::runtime_error("open requires a positive request_id and a request, and takes fork_from (another "
                                "request ID) or fork_children (1 to 15)");
-    cmd.request = ParseRequest(request, info);
+    cmd.request = ParseRequest(cmd.raw_request, info);
   } else if (cmd.op == "append") {
     // Without a request: decode on to max_tokens. With one: reopen the held slot in place with a longer token list.
     if (!cmd.id || (fields != std::set<std::string>{"op", "request_id"} &&
                     fields != std::set<std::string>{"op", "request_id", "request"}))
       throw std::runtime_error("append requires a positive request_id and takes only a request");
-    if (fields.contains("request")) cmd.request = ParseRequest(request, info);
+    if (fields.contains("request")) cmd.request = ParseRequest(cmd.raw_request, info);
   } else if (cmd.op == "prefill" && !cmd.ids.empty()) {
     if (!cmd.id || cmd.every < 1 || cmd.every > 47 || std::ranges::find(cmd.ids, cmd.id) != cmd.ids.end() ||
         fields != std::set<std::string>{"op", "request_id", "request_ids", "every"})
@@ -450,58 +365,6 @@ void ParseCommand(std::string_view line, const EngineInfo& info, CommandLine& cm
 } catch (const std::runtime_error& e) {
   // Only the parser and explicit engine refusals can reject an open safely.
   throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, e.what());
-}
-
-std::string EventLine(const Event& e, int context) {
-  const auto lease = R"(,"request_id":)" + std::to_string(e.request_id) +
-                     R"(,"slot_generation":)" + std::to_string(e.slot_generation);
-  // Keep this spelling identical to sched/link.rs:plain_token in the Rust host.
-  if (e.kind == CRUCIBLE_EVENT_TOKEN) {
-    if (e.logprobs.empty())
-      return R"({"event":"token")" + lease + R"(,"id":)" + std::to_string(e.token) + "}";
-    std::ostringstream out;
-    out.imbue(std::locale::classic());
-    out << std::setprecision(9) << R"({"event":"token")" << lease << R"(,"id":)" << e.token << R"(,"logprobs":[)";
-    for (size_t i = 0; i < e.logprobs.size(); ++i) {
-      const double lp = static_cast<double>(e.logprobs[i].logprob);
-      const double safe_lp = std::isfinite(lp) ? lp : 0.0;
-      if (i) out << ',';
-      out << '[' << e.logprobs[i].id << ',' << safe_lp << ']';
-    }
-    out << "]}";
-    return std::move(out).str();
-  }
-  if (e.kind == CRUCIBLE_EVENT_OPENED)
-    return R"({"event":"opened")" + lease + R"(,"slot_context":)" + std::to_string(context) +
-           R"(,"cached_tokens":)" + std::to_string(e.cached_tokens) + "}";
-  if (e.kind == CRUCIBLE_EVENT_ERROR)
-    return R"({"event":"error")" + lease + R"(,"recoverable":true,"error":)" + JsonQuote(e.message) + "}";
-  if (e.kind == kEventHeld) return R"({"event":"held")" + lease + "}";
-  if (e.kind == kEventPaused)
-    return R"({"event":"paused")" + lease + R"(,"reason":)" +
-           JsonQuote(e.message.empty() ? std::string("kv_pool_lifo") : e.message) + "}";
-
-  const auto seconds = [](double t) { return std::isfinite(t) && t > 0 ? t : 0.0; };
-  std::ostringstream out;
-  out.imbue(std::locale::classic());
-  out << std::fixed << std::setprecision(9) << std::boolalpha
-      << R"({"event":"done")" << lease << R"(,"finish_reason":)" << (e.stopped ? "\"stop\"" : "\"length\"");
-  if (e.pool_limit) out << R"(,"pool_limit":true)";
-  out << R"(,"prompt_tokens":)" << e.prompt_tokens << R"(,"completion_tokens":)" << e.completion_tokens
-      << R"(,"prefill_seconds":)" << seconds(e.prefill_seconds) << R"(,"decode_seconds":)" << seconds(e.decode_seconds)
-      << R"(,"cache_hit":)" << (e.cached_tokens > 0) << R"(,"cached_tokens":)" << e.cached_tokens
-      << R"(,"prefill_tokens":)" << e.prompt_tokens - e.cached_tokens << R"(,"cache_bytes":)" << e.cache_bytes
-      << R"(,"restore_seconds":)" << seconds(e.restore_seconds) << R"(,"capture_seconds":)" << seconds(e.capture_seconds)
-      << R"(,"slot_context":)" << context;
-  if (e.has_draft) {
-    out << R"(,"draft_proposed":)" << e.draft_proposed << R"(,"draft_accepted":)" << e.draft_accepted
-        << R"(,"spec_steps":)" << e.draft_steps;
-  }
-  if (e.constraint_counts) {
-    out << R"(,"constraint":)" << ConstraintCountsJson(*e.constraint_counts);
-  }
-  out << '}';
-  return std::move(out).str();
 }
 
 class NemoServe final : public ServeBackend {
@@ -529,8 +392,7 @@ class NemoServe final : public ServeBackend {
   }
 
   std::optional<int> Command(std::string_view line) override {
-    using Clock = std::chrono::steady_clock;
-    const auto start = Clock::now();
+    const double start = SteadyNowSeconds();
     CommandLine cmd;
     std::optional<size_t> cursor;
     std::optional<int64_t> pass_rows;
@@ -545,15 +407,9 @@ class NemoServe final : public ServeBackend {
       else if (cmd.op == "append") Append(cmd);
       else if (cmd.op == "kv_pool_status") {
         session_->TickMaintenance();
-        const std::string status = session_->KvPoolStatusJson();
-        if (!status.empty()) {
-          sink_(R"({"event":"kv_pool","data":)" + status + "}");
-        } else {
-          sink_(R"({"event":"kv_pool","data":{"object":"crucible.kv_pool","schema_version":1,"supported":false}})");
-        }
+        sink_(FormatKvPoolStatusJson(session_->KvPoolStatusJson()));
       } else if (cmd.op == "kv_pool_release") {
-        const std::string reply = session_->KvPoolReleaseJson(cmd.target_segments);
-        sink_(R"({"event":"kv_pool_release","data":)" + (reply.empty() ? std::string(kKvPoolReleaseUnsupportedJson) : reply) + "}");
+        sink_(FormatKvPoolReleaseJson(session_->KvPoolReleaseJson(cmd.target_segments)));
       } else if (cmd.op == "ping") {
         session_->TickMaintenance();
       } else pass_rows = Run(cmd, cursor);
@@ -567,14 +423,7 @@ class NemoServe final : public ServeBackend {
       exit_ = 1;  // The engine can throw after it writes to the slot.
       Error(cmd, e.what());
     }
-    std::ostringstream out;
-    out.imbue(std::locale::classic());
-    out << R"({"event":"batch_end","op":)" << JsonQuote(cmd.op);
-    if (cursor) out << R"(,"cursor":)" << *cursor;
-    if (pass_rows) out << R"(,"pass_rows":)" << *pass_rows;
-    out << R"(,"engine_s":)" << std::fixed << std::setprecision(6)
-        << std::chrono::duration<double>(Clock::now() - start).count() << '}';
-    sink_(std::move(out).str());
+    sink_(FormatBatchEndJson(cmd.op, cursor, pass_rows, SteadyNowSeconds() - start));
     if (session_->Poisoned()) exit_ = 1;
     // The C layer treats any returned status as a poisoned loop, including zero.
     if (exit_ && *exit_) return exit_;
@@ -616,7 +465,7 @@ class NemoServe final : public ServeBackend {
 
   void Error(const CommandLine& cmd, const std::string& text) {
     const bool recoverable = (cmd.op == "open" || cmd.op == "append") && !exit_ && !session_->Poisoned();
-    sink_(R"({"event":"error","error":)" + JsonQuote(text) + R"(,"recoverable":)" + (recoverable ? "true}" : "false}"));
+    sink_(FormatCommandErrorJson(text, recoverable));
   }
 
   void CheckSession() const {
@@ -638,7 +487,7 @@ class NemoServe final : public ServeBackend {
           e.cached_tokens > request.ids.size()) throw Failure(CRUCIBLE_E_ENGINE, "invalid NemoChonk slot lease");
       slots_.emplace(cmd.id, Lease(e, request));
     }
-    sink_(EventLine(e, info_.context));
+    sink_(FormatPluginEventJson(e, info_.context));
   }
 
   Slot Lease(const Event& e, const OpenRequest& request) const {
@@ -668,7 +517,7 @@ class NemoServe final : public ServeBackend {
         events.front().cached_tokens + 1 != slot.prompt + size_t(slot.generated))
       throw Failure(CRUCIBLE_E_ENGINE, "invalid NemoChonk append reply");
     slot = Lease(events.front(), *cmd.request);
-    sink_(EventLine(events.front(), info_.context));
+    sink_(FormatPluginEventJson(events.front(), info_.context));
   }
 
   bool HasActiveDecoder(uint64_t exclude_id) const {
@@ -760,7 +609,7 @@ class NemoServe final : public ServeBackend {
       if (out.done || out.error || out.paused) slots_.erase(id);  // The session already freed this request.
     }
     for (uint64_t pid : extra_paused) slots_.erase(pid);
-    for (const auto& event : events) sink_(EventLine(event, info_.context));
+    for (const auto& event : events) sink_(FormatPluginEventJson(event, info_.context));
     return rows;
   }
 

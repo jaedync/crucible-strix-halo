@@ -75,6 +75,7 @@ extern "C" int closedir(DIR* dir) {
   }
   return real(dir);
 }
+#include "../engine/gfx1151/limits.h"
 #include "../engine/runtime/state_disk.h"
 #include "support/disk_test_dir.h"
 #include <chrono>

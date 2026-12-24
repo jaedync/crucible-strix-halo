@@ -2,23 +2,27 @@
 use super::jobs::{turn, Jobs, Submissions, Turn, PROMPT};
 use super::*;
 
-const CLOSE: [&str; 3] = ["\n\nTime ", "is up.", "[/THINK]"];
+pub(super) const CLOSE: [&str; 3] = ["\n\nTime ", "is up.", "[/THINK]"];
 
-struct Run {
-    content: String,
-    reasoning: String,
-    reason: String,
-    usage: Value,
-    seen: Submissions,
+pub(super) struct Run {
+    pub content: String,
+    pub reasoning: String,
+    pub reason: String,
+    pub usage: Value,
+    pub seen: Submissions,
 }
 
-fn run_jobs(stream: bool, max_tokens: i64, room: i64, extra: &str, turns: &[Turn]) -> Run {
+pub(super) fn run_jobs(stream: bool, max_tokens: i64, room: i64, extra: &str, turns: &[Turn]) -> Run {
+    let opt = ServiceOptions { thinking_answer_room: Some(room), min_thinking_tokens: 256, ..Default::default() };
+    run_with(stream, max_tokens, opt, extra, turns)
+}
+
+pub(super) fn run_with(stream: bool, max_tokens: i64, opt: ServiceOptions, extra: &str, turns: &[Turn]) -> Run {
     let options = if stream { r#","stream_options":{"include_usage":true}"# } else { "" };
     let body = json(&format!(
         r#"{{"messages":[{{"role":"user","content":"Go"}}],"max_tokens":{max_tokens},"enable_thinking":true,"stream":{stream}{options}{extra}}}"#
     ));
     let seen = Submissions::default();
-    let opt = ServiceOptions { thinking_answer_room: Some(room), min_thinking_tokens: 256, ..Default::default() };
     let trace = serve_with(CHAT, &body, opt, |_| Jobs::new("nemochonk", turns, &CLOSE, false, seen.clone()));
     assert_eq!(trace.status, [200], "{:?} {:?}", trace.writes, trace.logs);
     let text = |v: &Value, key: &str| v.get(key).and_then(Value::as_str).unwrap_or("").to_string();
@@ -40,7 +44,7 @@ fn run_jobs(stream: bool, max_tokens: i64, room: i64, extra: &str, turns: &[Turn
     run
 }
 
-fn detail(run: &Run, key: &str) -> Option<Value> {
+pub(super) fn detail(run: &Run, key: &str) -> Option<Value> {
     run.usage.get("completion_tokens_details")?.get(key).cloned()
 }
 

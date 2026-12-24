@@ -11,6 +11,7 @@
 #include <utility>
 #include <vector>
 
+#include "../gfx1151/limits.h"
 #include "../model/flashnext/geometry.h"
 #include "../switches.h"
 #include "addon_pipeline.h"

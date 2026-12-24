@@ -1,5 +1,6 @@
 // Bulk prefill launches that merge grid chunks (prefill-moe lesson 1).
 #pragma once
+#include "../../gfx1151/limits.h"
 #include "../../layers/kernels/qsa_union_lds.h"
 #include <algorithm>
 #include <cerrno>
@@ -10,10 +11,6 @@
 #include <vector>
 
 namespace crucible {
-// Most rows in one bulk prefill launch. Every layer's GDN and QSA kernels still
-// run in kPrefillCoreRows parts; the GEMMs (MoE experts, dense projections)
-// see all rows of the launch, so each decoded expert weight serves more rows.
-constexpr int kMaxPrefillLaunchRows = 32768;
 // Rows of one GDN or QSA core part inside a launch (engine.hip kPrefillCoreRows). A merge needs a grid of whole
 // parts: the core scratch holds min(grid, parts) rows, and a launch cuts its parts from its own start.
 constexpr int kPrefillLaunchCoreRows = 2048;

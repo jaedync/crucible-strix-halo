@@ -4,6 +4,7 @@
 #include "pd_loopback.h"
 #include "batch_snapshot_fixture.h"
 #include "batch_mock_engine.h"
+#include "../engine/gfx1151/limits.h"
 #include "../engine/serve/batch_conversation_cache.h"
 #include "../engine/serve/pd_native.h"
 

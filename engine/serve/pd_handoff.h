@@ -1,6 +1,7 @@
 // Same-build, native-endian metadata and immutable KV block layout.
 #pragma once
 #include "pd_options.h"
+#include "../gfx1151/limits.h"
 #include "../runtime/state_blocks.h"
 
 namespace crucible::pd {

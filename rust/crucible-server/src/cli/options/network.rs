@@ -1,0 +1,140 @@
+//! The options of the listener and of the requests that it accepts.
+use super::{strings, to_address, to_int, to_path};
+use crate::cli::argparse::{Action, Arg, Kind};
+use crate::cli::family;
+
+/// The model name that clients see, the address, the port and the API key.
+pub(super) fn listen_actions() -> Vec<Action> {
+    vec![
+        Action {
+            option_strings: vec!["--model-id".into()],
+            dest: "model_id".into(),
+            kind: Kind::Store,
+            convert: None,
+            choices: None,
+            default: Arg::None,
+            default_is_str: false,
+            metavar: None,
+            help: Some("Model ID returned by GET /v1/models (default: the detected model name, or crucible when unknown).".into()),
+            required: false,
+        },
+        Action {
+            option_strings: vec!["--model-name".into()],
+            dest: "model_name".into(),
+            kind: Kind::Store,
+            convert: None,
+            choices: None,
+            default: Arg::Str("".into()),
+            default_is_str: true,
+            metavar: None,
+            help: None,
+            required: false,
+        },
+        Action {
+            option_strings: vec!["--host".into()],
+            dest: "host".into(),
+            kind: Kind::Store,
+            convert: Some(to_address),
+            choices: None,
+            default: Arg::Str("127.0.0.1".into()),
+            default_is_str: true,
+            metavar: Some("ADDRESS".into()),
+            help: Some("Bind address: an IPv4 or IPv6 literal (default 127.0.0.1). An address that is not private needs --api-key-file, including 0.0.0.0, :: and IPv4-mapped addresses. A private LAN address starts without a key, with a warning. Use --allowed-host and a firewall too.".into()),
+            required: false,
+        },
+        Action {
+            option_strings: vec!["--api-key-file".into()],
+            dest: "api_key_file".into(),
+            kind: Kind::Store,
+            convert: Some(to_path),
+            choices: None,
+            default: Arg::None,
+            default_is_str: false,
+            metavar: Some("PATH".into()),
+            help: Some("An absolute path of a file that holds the API key (one key of 32 to 256 characters). Every request but GET /health then needs it: Authorization: Bearer KEY or x-api-key: KEY. The file must be a regular file of the server user with mode 0600 (exit 78 otherwise). The key is read once at start: to change it, replace the file and restart. ./crucible setup --bind ADDRESS makes the file.".into()),
+            required: false,
+        },
+        Action {
+            option_strings: vec!["--port".into()],
+            dest: "port".into(),
+            kind: Kind::Store,
+            convert: Some(to_int),
+            choices: None,
+            default: Arg::Int(8790),
+            default_is_str: false,
+            metavar: None,
+            help: Some("Port (default 8790).".into()),
+            required: false,
+        },
+    ]
+}
+
+/// The request headers, the allowed hosts and the request limits.
+pub(super) fn request_actions() -> Vec<Action> {
+    vec![
+        Action {
+            option_strings: vec!["--client-request-id-header".into()],
+            dest: "client_request_id_header".into(),
+            kind: Kind::Store,
+            convert: None,
+            choices: None,
+            default: Arg::None,
+            default_is_str: false,
+            metavar: Some("NAME".into()),
+            help: Some("Name of the request header in which a gateway sends its id for the request. A valid value (1 to 64 characters of letters, digits and _ . : -) goes to the log lines as client_request_id; it is never part of a reply. It replaces CRUCIBLE_CLIENT_REQUEST_ID_HEADER. Default: X-Client-Request-Id.".into()),
+            required: false,
+        },
+        Action {
+            option_strings: vec!["--allowed-host".into()],
+            dest: "allowed_host".into(),
+            kind: Kind::Append,
+            convert: None,
+            choices: None,
+            default: Arg::List(vec![]),
+            default_is_str: false,
+            metavar: Some("HOST[:PORT]".into()),
+            help: Some("Strict mode: refuse (HTTP 403) every request whose Host header is not listed. Repeat the flag or use commas; HOST without a port matches any port; the match ignores case. It replaces CRUCIBLE_ALLOWED_HOSTS (same format). Default: any Host is accepted, which a reverse proxy needs; strict mode is the defence against DNS rebinding, so use it where a browser can reach the server, for example --allowed-host 127.0.0.1,localhost,[::1].".into()),
+            required: false,
+        },
+        Action {
+            option_strings: vec!["--lenient-fields".into()],
+            dest: "lenient_fields".into(),
+            kind: Kind::Store,
+            convert: None,
+            choices: Some(strings(&["on", "off"])),
+            default: Arg::None,
+            default_is_str: false,
+            metavar: None,
+            help: Some("on: ignore an allow-list of request fields that cannot change the tokens (user, metadata, neutral sampling values, docs/OPENAI_CLIENTS.md); every other unknown field is still refused. off: strict mode, every unknown field is refused. Default on, or CRUCIBLE_LENIENT_FIELDS (0 turns it off).".into()),
+            required: false,
+        },
+        Action {
+            option_strings: vec!["--clamp-max-tokens".into(), "--no-clamp-max-tokens".into()],
+            dest: "clamp_max_tokens".into(),
+            kind: Kind::BoolOptional,
+            convert: None,
+            choices: None,
+            default: Arg::Bool(true),
+            default_is_str: false,
+            metavar: None,
+            help: Some("Lower max_tokens to the context room instead of rejecting the request (default on, as ./crucible start). --no-clamp-max-tokens refuses such a request with HTTP 400.".into()),
+            required: false,
+        },
+        Action {
+            option_strings: vec!["--yarn-reply-reserve".into()],
+            dest: "yarn_reply_reserve".into(),
+            kind: Kind::Store,
+            convert: Some(to_int),
+            choices: None,
+            default: Arg::None,
+            default_is_str: false,
+            metavar: Some("1..262144".into()),
+            help: Some(format!(
+                "YaRN servers only (--ctx above the model's native context or CRUCIBLE_ROPE_MODE=auto:F): a request is plain when its prompt plus min(max_tokens, N) - 1 fits native positions (262144 for {}; 1048576 for {}), else YaRN. The server lowers the max_tokens of a plain request to that limit; a reply that reaches it ends with finish_reason length, and the next request runs YaRN (default 32768).",
+                family::format_family_list(|c| c.default_native_positions == 262_144),
+                family::format_family_list(|c| c.default_native_positions == 1_048_576),
+            )),
+            required: false,
+        },
+    ]
+}

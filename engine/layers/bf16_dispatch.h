@@ -3,7 +3,7 @@
 // while bulk prefill (bulk_prefill = true, R > kMaxRows) uses WMMA so solo and PrefillBatch share reduction order.
 #pragma once
 
-#include "../model/flashnext/geometry.h"
+#include "../gfx1151/limits.h"
 
 namespace crucible {
 

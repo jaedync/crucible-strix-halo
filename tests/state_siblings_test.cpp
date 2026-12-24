@@ -87,6 +87,7 @@ extern "C" int fstatat(int dir, const char* name, struct stat* info, int flags) 
   return Disown(int(::syscall(SYS_newfstatat, dir, name, info, flags)), info);
 }
 
+#include "../engine/gfx1151/limits.h"
 #include "../engine/runtime/kv_spill_io.h"
 #include "../engine/runtime/state_disk.h"
 #include "support/disk_test_dir.h"

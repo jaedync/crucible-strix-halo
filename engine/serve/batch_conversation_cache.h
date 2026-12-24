@@ -1,5 +1,6 @@
 // One device worker owns this LRU. Retention classes never weaken consumer compatibility.
 #pragma once
+#include "../gfx1151/limits.h"
 #include "../runtime/conversation_cache.h"
 #include "../runtime/conversation_admission.h"
 #include "../runtime/conversation_resume.h"

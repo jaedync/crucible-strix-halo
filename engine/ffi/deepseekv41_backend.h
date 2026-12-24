@@ -6,16 +6,11 @@
 #include <algorithm>
 #include <atomic>
 #include <bit>
-#include <charconv>
-#include <chrono>
-#include <cmath>
 #include <cstdint>
-#include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <functional>
 #include <limits>
-#include <map>
 #include <memory>
 #include <optional>
 #include <set>
@@ -27,8 +22,6 @@
 #include <vector>
 
 #include "../exl3/safetensors.h"
-#include "../layers/numerics.h"
-#include "../runtime/prefill_checkpoints.h"
 #include "../model/deepseekv41/arena_plan.h"
 #include "../model/deepseekv41/config.h"
 #include "../model/deepseekv41/cpu_ref.h"
@@ -36,19 +29,17 @@
 #include "../model/deepseekv41/geometry.h"
 #include "../model/deepseekv41/prefix_snapshot.h"
 #include "../model/deepseekv41/vision_ref.h"
-#include "../runtime/kv_pool_release.h"
 #include "../runtime/batch_admission.h"
 #include "../runtime/constraint.h"
 #include "../runtime/constraint_vocab.h"
-#include "../runtime/fatal.h"
 #include "../runtime/sampling.h"
 #include "../runtime/sampling_penalty.h"
 #include "../runtime/sha256.h"
 #include "../serve/batch_conversation_cache.h"
 #include "../serve/logprobs.h"
-#include "../serve/phase_protocol.h"
 #include "backend.h"
 #include "deepseekv41_paged_kv.h"
+#include "plugin_batch_serve.h"
 
 namespace crucible::ffi::deepseekv41 {
 
@@ -56,8 +47,10 @@ inline constexpr int kDsv41MaxServeStreams = 8;
 inline constexpr int kDsv41MaxPrefillRows = 4096;
 inline constexpr int kDsv41MaxHostSimLayers = 12;
 inline constexpr int kDsv41MaxHostSimHidden = 512;
-inline constexpr int kDsv41ServeLineBytes = 16 * 1024 * 1024;
 inline constexpr int kDsv41MaxThinkMoeTopK = crucible::deepseekv41::kDeepseekV41MaxThinkMoeTopK;
+
+using crucible::SteadyNowSeconds;
+using ffi::SamplingOptionsFromRequest;
 
 inline crucible::deepseekv41::Dsv41MoeRoute Dsv41RouteForPhase(
     const crucible::deepseekv41::DeepseekV41Config& cfg, const sampling::Phases& phases,
@@ -76,44 +69,6 @@ inline size_t Dsv41ChunkLimit(size_t grid, bool exact_mode) {
   return exact_mode ? std::min(grid, exact_limit) : grid;
 }
 
-inline double SteadyNowSeconds() noexcept {
-  using Clock = std::chrono::steady_clock;
-  return std::chrono::duration<double>(Clock::now().time_since_epoch()).count();
-}
-
-inline std::string JsonQuote(std::string_view value) {
-  std::string out = "\"";
-  out.reserve(value.size() + 2);
-  for (unsigned char c : value) {
-    if (c == '"' || c == '\\') {
-      out += '\\';
-      out += static_cast<char>(c);
-    } else if (c < 32) {
-      char escaped[7];
-      std::snprintf(escaped, sizeof(escaped), "\\u%04x", c);
-      out += escaped;
-    } else {
-      out += static_cast<char>(c);
-    }
-  }
-  out += '"';
-  return out;
-}
-
-inline int ParseStrictIntArg(std::string_view sv, int min_v, int max_v, const char* flag_name) {
-  if (sv.empty()) {
-    throw ServeEnded(CRUCIBLE_E_INVALID_ARGUMENT, 2, std::string("deepseekv41 serve: empty value for ") + flag_name);
-  }
-  int value = 0;
-  const auto res = std::from_chars(sv.data(), sv.data() + sv.size(), value);
-  if (res.ec != std::errc{} || res.ptr != sv.data() + sv.size() || value < min_v || value > max_v) {
-    throw ServeEnded(CRUCIBLE_E_INVALID_ARGUMENT, 2,
-                     std::string("deepseekv41 serve: invalid ") + flag_name + " value (expected " +
-                         std::to_string(min_v) + ".." + std::to_string(max_v) + ")");
-  }
-  return value;
-}
-
 inline crucible::deepseekv41::DeepseekV41Config LoadValidatedConfig(const std::string& dir) {
   if (!crucible::deepseekv41::IsDeepseekV41Checkpoint(dir)) {
     throw Failure(CRUCIBLE_E_CONFIG, "deepseekv41 plugin: checkpoint is not model_type \"deepseek_v41\": " + dir);
@@ -130,34 +85,8 @@ inline bool IsDsv41Eos(const crucible::deepseekv41::DeepseekV41Config& cfg, int 
   return std::find(cfg.eos_token_ids.begin(), cfg.eos_token_ids.end(), tok) != cfg.eos_token_ids.end();
 }
 
-inline crucible::sampling::Options SamplingOptionsFromRequest(const OpenRequest& req) {
-  crucible::sampling::Options o;
-  o.temperature = req.temperature;
-  o.top_k = req.top_k;
-  o.top_p = req.top_p;
-  o.min_p = req.min_p;
-  o.seed = req.seed;
-  o.presence_penalty = req.presence_penalty;
-  o.frequency_penalty = req.frequency_penalty;
-  o.repetition_penalty = req.repetition_penalty;
-  o.penalty_prompt = req.penalty_prompt;
-  return o;
-}
-
 inline sampling::Options ValidateSampling(const OpenRequest& req, int vocab, int max_route_k) {
-  const auto base = SamplingOptionsFromRequest(req);
-  if (const auto err = base.Error(vocab); !err.empty()) {
-    throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "deepseekv41 open: " + err);
-  }
-  if (const auto err = req.phases.Error(vocab, max_route_k, /*allow_multi_tool=*/true); !err.empty()) {
-    throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "deepseekv41 open: " + err);
-  }
-  if (req.phases.think_moe_end > static_cast<int64_t>(req.ids.size())) {
-    throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "deepseekv41 open: think_moe_end exceeds prompt length");
-  }
-  if (req.penalty_prompt > static_cast<int64_t>(req.ids.size())) {
-    throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "deepseekv41 open: penalty_prompt exceeds prompt length");
-  }
+  const auto base = ValidateOpenSampling(req, vocab, max_route_k, "deepseekv41 open: ", /*allow_multi_tool=*/true);
   if (req.top_logprobs < 0 || req.top_logprobs > crucible::kMaxTopLogprobs ||
       (req.top_logprobs > 0 && (req.max_tokens != 1 || req.temperature != 0))) {
     throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "top_logprobs must be 0 to 20 and needs max_tokens 1 and temperature 0");
@@ -309,42 +238,6 @@ inline std::shared_ptr<Dsv41ConstraintBundle> MakeDsv41ConstraintBundle(
   return bundle;
 }
 
-inline crucible::ConstraintSpec ParseDsv41ConstraintSpec(st::Scanner& scanner) {
-  crucible::ConstraintSpec spec;
-  std::set<std::string> fields;
-  scanner.Expect('{');
-  while (!scanner.Peek('}')) {
-    const std::string key = scanner.Str();
-    if (!fields.insert(key).second) {
-      throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "duplicate constraint field");
-    }
-    scanner.Expect(':');
-    if (key == "kind") spec.kind = scanner.Str();
-    else if (key == "spec") spec.spec = scanner.Str();
-    else if (key == "require_answer") {
-      const int64_t value = scanner.Int();
-      if (value != 0 && value != 1) {
-        throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "constraint require_answer must be 0 or 1");
-      }
-      spec.require_answer = value == 1;
-    } else if (key == "reasoning") {
-      const int64_t value = scanner.Int();
-      if (value != 0 && value != 1) {
-        throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "constraint reasoning must be 0 or 1");
-      }
-      spec.reasoning = (value == 1);
-    } else {
-      throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "unknown constraint field; check the serve protocol documentation");
-    }
-    scanner.Separator('}');
-  }
-  scanner.Expect('}');
-  if (spec.kind != "json_schema" && spec.kind != "json_object" && spec.kind != "structural_tag") {
-    throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "constraint kind must be json_schema, json_object or structural_tag");
-  }
-  return spec;
-}
-
 inline std::shared_ptr<crucible::Constraint> OpenDsv41Constraint(
     const OpenRequest& req, const crucible::deepseekv41::DeepseekV41Config& cfg,
     const std::shared_ptr<Dsv41ConstraintBundle>& bundle) {
@@ -386,24 +279,6 @@ inline std::shared_ptr<crucible::Constraint> OpenDsv41Constraint(
   return grammar;
 }
 
-inline int Dsv41ArgmaxFinite(std::span<const float> logits) {
-  if (logits.empty()) throw std::invalid_argument("empty logits or mismatched token mapping");
-  int best = -1;
-  float best_v = -std::numeric_limits<float>::infinity();
-  for (size_t i = 0; i < logits.size(); ++i) {
-    const float v = logits[i];
-    if (std::isnan(v) || v == std::numeric_limits<float>::infinity()) {
-      throw std::invalid_argument("nonfinite model logits");
-    }
-    if (std::isfinite(v) && (best < 0 || v > best_v)) {
-      best = static_cast<int>(i);
-      best_v = v;
-    }
-  }
-  if (best < 0) throw std::invalid_argument("model logits have no finite value");
-  return best;
-}
-
 struct Dsv41Sampler {
   sampling::Options base;
   sampling::PhaseState state;
@@ -433,7 +308,7 @@ struct Dsv41Sampler {
     if (opt.temperature > 0) {
       return crucible::ChooseKeyed(*grammar, logits, opt, opt.seed, req.ids.size() + emitted);
     }
-    const int greedy = Dsv41ArgmaxFinite(logits);
+    const int greedy = GreedyHostToken(logits);
     return crucible::ChooseGreedy(*grammar, greedy, [&]() {
       return std::vector<float>(logits.begin(), logits.end());
     });
@@ -2022,547 +1897,251 @@ class DeepseekV41HostEngine final : public EngineBackend {
   EngineInfo info_;
 };
 
-// Fail-closed batch-v1 JSON-line serve loop matching Crucible's plugin ABI contract.
+inline constexpr std::string_view kDsv41UnsupportedFields[] = {"ablate",  "ablate_id", "loop_passes",
+                                                               "loop_id", "lora_ids",  "steer_ids"};
+
+// The session derives its cache tenant (Dsv41PolicyTenant), so the serve passes the tenant of the request on.
+inline constexpr PluginServeCaps kDsv41ServeCaps{
+    .family = "deepseekv41",
+    .arch = "deepseek_v41",
+    .request = {.label = "deepseekv41 serve: ", .labeled_faults = true, .unsupported = kDsv41UnsupportedFields},
+    .oversized = "deepseekv41 serve: request exceeds serve JSON-line limit"};
+
+// The parser reads the request in place, so a JSON error names its byte in the command line.
+struct Dsv41Envelope : BatchEnvelope {
+  OpenRequest request;
+  std::vector<crucible::deepseekv41::Dsv41ImageInput> images;
+  std::optional<std::vector<int>> token_map;
+};
+
 // Accepts an optional EngineFactory so both libcrucible_deepseekv41_host.so and libcrucible_deepseekv41.so share it.
-class DeepseekV41HostServe final : public ServeBackend {
+class DeepseekV41HostServe final : public PluginBatchServe<DeepseekV41HostServe, Dsv41Envelope> {
  public:
   using EngineFactory = std::function<std::unique_ptr<EngineBackend>(const LoadConfig&, bool)>;
   using SlotBytesFn = std::function<uint64_t(const crucible::deepseekv41::DeepseekV41Config&, int, bool)>;
+  static constexpr const PluginServeCaps& kCaps = kDsv41ServeCaps;
 
   DeepseekV41HostServe(const ServeConfig& config, LineSink sink, EngineFactory factory = {},
                        SlotBytesFn slot_bytes_fn = {})
-      : sink_(std::move(sink)) {
+      : PluginBatchServe(std::move(sink)) {
     try {
       cfg_ = LoadValidatedConfig(config.checkpoint);
     } catch (const Failure& f) {
       throw ServeEnded(f.Status(), 1, f.what());
     }
-    int ctx = std::min(262144, cfg_.geom.max_position_embeddings);
-    int streams = 1;
-    int prefill_rows = 0;  // Resolve the omitted value after --ctx, as in UMA admission.
-    int short_streams = 0;
-    int short_ctx = 0;
-    int mtp_window = -1;
-    int64_t expert_cache_mib = 0;
-    std::string expert_store;
-    bool expert_trace = false;
-    std::string expert_fingerprint;
-    bool no_mtp = false;
-    bool enable_vision = false;
-    SessionConfig sc;
-    for (size_t i = 0; i < config.args.size(); ++i) {
-      const std::string& a = config.args[i];
-      auto need = [&](const char* f) -> std::string_view {
-        if (i + 1 >= config.args.size()) {
-          throw ServeEnded(CRUCIBLE_E_INVALID_ARGUMENT, 2, std::string("deepseekv41 serve: missing value for ") + f);
-        }
-        return config.args[++i];
-      };
-      if (a == "--ctx") ctx = ParseStrictIntArg(need("--ctx"), 1, cfg_.geom.max_position_embeddings, "--ctx");
-      else if (a == "--streams") streams = ParseStrictIntArg(need("--streams"), 1, kDsv41MaxServeStreams, "--streams");
-      else if (a == "--short-streams") short_streams = ParseStrictIntArg(need("--short-streams"), 0, kDsv41MaxServeStreams - 1, "--short-streams");
-      else if (a == "--short-ctx") short_ctx = ParseStrictIntArg(need("--short-ctx"), 1, cfg_.geom.max_position_embeddings, "--short-ctx");
-      else if (a == "--prefill") prefill_rows = ParseStrictIntArg(need("--prefill"), 0, kDsv41MaxPrefillRows, "--prefill");
-      else if (a == "--vision") enable_vision = ParseStrictIntArg(need("--vision"), 0, 1, "--vision") == 1;
-      else if (a == "--session-replay") (void)ParseStrictIntArg(need("--session-replay"), 0, 1, "--session-replay");
-      else if (a == "--slot-resume") sc.slot_resume = ParseStrictIntArg(need("--slot-resume"), 0, 1, "--slot-resume") == 1;
-      else if (a == "--slot-checkpoints") sc.slot_checkpoints = ParseStrictIntArg(need("--slot-checkpoints"), 0, 1, "--slot-checkpoints") == 1;
-      else if (a == "--cache-probation") sc.cache_probation = ParseStrictIntArg(need("--cache-probation"), 0, 1, "--cache-probation") == 1;
-      else if (a == "--cache-idle-minutes") sc.cache_idle_minutes = ParseStrictIntArg(need("--cache-idle-minutes"), 0, 10080, "--cache-idle-minutes");
-      else if (a == "--state-disk-gib") sc.state_disk_gib = ParseStrictIntArg(need("--state-disk-gib"), 1, 65536, "--state-disk-gib");
-      else if (a == "--state-disk-write-gib-per-day") sc.state_disk_write_gib_per_day = ParseServeDiskLimit(ParseDailyWriteGiB, need(a.c_str()));
-      else if (a == "--state-disk-max-temp-c") sc.state_disk_max_temp_c = ParseServeDiskLimit(ParseDiskMaxTemp, need(a.c_str()));
-      else if (a == "--state-disk-write-delay-ms") sc.state_disk_write_delay_ms = ParseStrictIntArg(need("--state-disk-write-delay-ms"), 0, 60000, "--state-disk-write-delay-ms");
-      else if (a == "--kv-idle-shrink-seconds") sc.kv_idle_shrink_seconds = ParseKvIdleShrinkSeconds(need(a.c_str()));
-      else if (a == "--kv-cold-max-idle-seconds") sc.kv_cold_max_idle_seconds = ParseKvColdMaxIdleSeconds(need(a.c_str()));
-      else if (a == "--kv-pages-per-segment" || a == "--kv-pool-pages") {
-        const int v = ParseStrictIntArg(need(a.c_str()), 1, int(crucible::deepseekv41::kDsv41KvMaxPagesPerSeg), a.c_str());
-        if (!crucible::deepseekv41::IsValidDsv41PagesPerSegment(uint32_t(v))) {
-          throw ServeEnded(CRUCIBLE_E_INVALID_ARGUMENT, 2, "deepseekv41 serve: " + a + " must be a power of two");
-        }
-        (a == "--kv-pages-per-segment" ? sc.kv_pages_per_segment : sc.kv_pool_pages) = uint32_t(v);
-      } else if (a == "--kv-min-segments" || a == "--kv-max-segments") {
-        const int v = ParseStrictIntArg(need(a.c_str()), a == "--kv-min-segments" ? 0 : 1,
-                                        int(crucible::deepseekv41::kDsv41KvMaxSegments), a.c_str());
-        (a == "--kv-min-segments" ? sc.kv_min_segments : sc.kv_max_segments) = uint32_t(v);
-      }
-      else if (a == "--prefill-checkpoint-interval") {
-        sc.prefill_checkpoint_interval =
-            ParseStrictIntArg(need("--prefill-checkpoint-interval"), 0, kMaxPrefillCheckpointInterval,
-                              "--prefill-checkpoint-interval");
-      }
-      else if (a == "--mtp-window") mtp_window = ParseStrictIntArg(need("--mtp-window"), 0, 262144, "--mtp-window");
-      else if (a == "--conversation-cache-mib") sc.cache_mib = ParseStrictIntArg(need("--conversation-cache-mib"), 0, 131072, "--conversation-cache-mib");
-      else if (a == "--host-reserve-mib") sc.host_reserve_mib = ParseStrictIntArg(need("--host-reserve-mib"), 1024, 131072, "--host-reserve-mib");
-      else if (a == "--dsv41-expert-cache") {
-        expert_cache_mib = ParseStrictIntArg(need("--dsv41-expert-cache"), 0, 1048576, "--dsv41-expert-cache");
-        if (expert_cache_mib != 0 && expert_cache_mib < 512) {
-          throw ServeEnded(CRUCIBLE_E_INVALID_ARGUMENT, 2,
-                           "deepseekv41 serve: --dsv41-expert-cache must be 0 or >= 512 MiB");
-        }
-      } else if (a == "--dsv41-expert-store") {
-        expert_store = std::string(need("--dsv41-expert-store"));
-        if (expert_store.empty()) {
-          throw ServeEnded(CRUCIBLE_E_INVALID_ARGUMENT, 2, "deepseekv41 serve: empty --dsv41-expert-store path");
-        }
-      } else if (a == "--dsv41-expert-trace") expert_trace = true;
-      else if (a == "--dsv41-expert-fingerprint") {
-        expert_fingerprint = std::string(need("--dsv41-expert-fingerprint"));
-        const bool hex = expert_fingerprint.size() == 64 &&
-                         std::all_of(expert_fingerprint.begin(), expert_fingerprint.end(), [](unsigned char c) {
-                           return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
-                         });
-        if (!hex) {
-          throw ServeEnded(CRUCIBLE_E_INVALID_ARGUMENT, 2,
-                           "deepseekv41 serve: --dsv41-expert-fingerprint must be 64 lowercase hex characters");
-        }
-      }
-      else if (a == "--state-dir") {
-        sc.state_dir = std::string(need("--state-dir"));
-        if (sc.state_dir.empty()) throw ServeEnded(CRUCIBLE_E_INVALID_ARGUMENT, 2, "deepseekv41 serve: --state-dir cannot be empty");
-      } else if (a == "--fit") (void)need(a.c_str());
-      else if (a == "--batch" || a == "--batched") continue;
-      else if (a == "--no-mtp") no_mtp = true;
-      else throw ServeEnded(CRUCIBLE_E_INVALID_ARGUMENT, 2, "deepseekv41 serve: unsupported flag " + a);
-    }
-    if (expert_cache_mib == 0 && (!expert_store.empty() || expert_trace || !expert_fingerprint.empty())) {
-      throw ServeEnded(CRUCIBLE_E_INVALID_ARGUMENT, 2,
-                       "deepseekv41 serve: --dsv41-expert-store/--dsv41-expert-trace/--dsv41-expert-fingerprint "
-                       "need --dsv41-expert-cache > 0");
-    }
-    CheckKvColdMaxIdle(sc.kv_idle_shrink_seconds, sc.kv_cold_max_idle_seconds);
-    try {
-      CheckPrefillCheckpointInterval(sc.prefill_checkpoint_interval, NumericsExact());
-    } catch (const std::invalid_argument& e) {
-      throw ServeEnded(CRUCIBLE_E_INVALID_ARGUMENT, 2, std::string("deepseekv41 serve: ") + e.what());
-    }
-    if (sc.kv_pool_pages > 0 && sc.kv_pages_per_segment > 0) {
-      throw ServeEnded(CRUCIBLE_E_INVALID_ARGUMENT, 2,
-                       "deepseekv41 serve: cannot specify both --kv-pool-pages and --kv-pages-per-segment");
-    }
-    if (sc.kv_pool_pages > 0 && (sc.kv_min_segments > 0 || sc.kv_max_segments > 0)) {
-      throw ServeEnded(
-          CRUCIBLE_E_INVALID_ARGUMENT, 2,
-          "deepseekv41 serve: --kv-min-segments/--kv-max-segments cannot be combined with --kv-pool-pages");
-    }
-    if (sc.kv_min_segments > 0 && sc.kv_max_segments > 0 && sc.kv_min_segments > sc.kv_max_segments) {
-      throw ServeEnded(CRUCIBLE_E_INVALID_ARGUMENT, 2,
-                       "deepseekv41 serve: --kv-min-segments cannot exceed --kv-max-segments");
-    }
-    if (short_streams > 0 && short_streams >= streams) {
-      throw ServeEnded(CRUCIBLE_E_INVALID_ARGUMENT, 2, "deepseekv41 serve: --short-streams must be < --streams");
-    }
-    if (short_ctx > 0 && short_streams == 0) {
-      throw ServeEnded(CRUCIBLE_E_INVALID_ARGUMENT, 2, "deepseekv41 serve: --short-ctx requires --short-streams > 0");
-    }
-    if (short_streams > 0 && (short_ctx <= 0 || short_ctx >= ctx)) {
-      throw ServeEnded(CRUCIBLE_E_INVALID_ARGUMENT, 2, "deepseekv41 serve: --short-ctx must be in 1..ctx-1");
-    }
-    if (prefill_rows <= 0) prefill_rows = std::min(crucible::deepseekv41::kDsv41DefaultPrefillRows, std::max(1, ctx));
+    PluginServeStart start = ParseFlags(config, cfg_.geom.max_position_embeddings);
+    auto& sc = start.session;
+    sc.slot_contexts = SplitSlotContexts(start, start.load.context);
+    StartEngine(
+        [&]() -> std::unique_ptr<EngineBackend> {
+          if (factory) return factory(start.load, start.vision);
+          return std::make_unique<DeepseekV41HostEngine>(start.load, start.vision);
+        },
+        sc, [](const EngineInfo&) {});
 
-    LoadConfig lc;
-    lc.checkpoint = config.checkpoint;
-    lc.context = ctx;
-    lc.prefill_rows = prefill_rows;
-    lc.mtp_window = no_mtp ? 0 : mtp_window;
-    lc.dsv41_expert_cache_mib = static_cast<uint64_t>(expert_cache_mib);
-    lc.dsv41_expert_store = expert_store;
-    lc.dsv41_expert_trace = expert_trace;
-    lc.dsv41_expert_fingerprint = expert_fingerprint;
-    try {
-      engine_ = factory ? factory(lc, enable_vision) : std::make_unique<DeepseekV41HostEngine>(lc, enable_vision);
-      sc.slots = streams;
-      sc.slot_contexts.assign(size_t(streams), ctx);
-      if (short_streams > 0) std::fill_n(sc.slot_contexts.end() - short_streams, short_streams, short_ctx);
-      session_ = engine_->CreateSession(sc);
-    } catch (const Failure& f) {
-      throw ServeEnded(f.Status(), f.Status() == CRUCIBLE_E_INVALID_ARGUMENT ? 2 : 1, f.what());
-    }
-
-    const EngineInfo ei = engine_->Info();
     const SessionInfo si = session_->Info();
-    const auto* dsv_sess = dynamic_cast<const DeepseekV41Session*>(session_.get());
-    const bool ready_vision = dsv_sess != nullptr && dsv_sess->HasVisionLoaded();
-    const bool ready_kv_pool = dsv_sess != nullptr && dsv_sess->UsesUnifiedKv();
-    if (sc.prefill_checkpoint_interval > 0 && !ready_kv_pool) {
-      throw ServeEnded(CRUCIBLE_E_INVALID_ARGUMENT, 2,
-                       "deepseekv41 serve: --prefill-checkpoint-interval requires unified paged KV");
+    const auto* session = dynamic_cast<const DeepseekV41Session*>(session_.get());
+    const bool vision = session && session->HasVisionLoaded();
+    const bool kv_pool = session && session->UsesUnifiedKv();
+    if (sc.prefill_checkpoint_interval > 0 && !kv_pool) {
+      RefuseServeStart(kCaps.family, "--prefill-checkpoint-interval requires unified paged KV");
     }
-    std::string slot_ctxs = "[";
-    for (int i = 0; i < si.slots; ++i) {
-      if (i > 0) slot_ctxs += ',';
-      slot_ctxs += std::to_string(sc.slot_contexts[size_t(i)]);
-    }
-    slot_ctxs += ']';
-    const bool include_mtp = (!no_mtp && mtp_window != 0 && cfg_.geom.num_nextn_predict_layers > 0);
+    const bool include_mtp = start.load.mtp_window != 0 && cfg_.geom.num_nextn_predict_layers > 0;
     const uint64_t slot_bytes =
         slot_bytes_fn ? slot_bytes_fn(cfg_, si.context, include_mtp)
                       : crucible::deepseekv41::PlanDeepseekV41SlotBytes(cfg_, si.context, include_mtp).total_bytes;
-    Emit(std::string(R"({"event":"ready","protocol":"batch-v1","family":"deepseekv41","vocab":)") +
-         std::to_string(ei.vocab) + R"(,"context":)" + std::to_string(si.context) + R"(,"eos":)" +
-         std::to_string(ei.eos) + R"(,"layers":)" + std::to_string(ei.layers) + R"(,"streams":)" +
-         std::to_string(si.slots) + R"(,"prefill_rows":)" + std::to_string(ei.prefill_rows) +
-         R"(,"slot_contexts":)" + slot_ctxs + R"(,"slot_bytes":)" + std::to_string(slot_bytes) +
-         R"(,"output_sampling":1,"tool_sampling":1,"tool_sampling_multi":1,"thinking_dry":1,"constraint":1,"think_moe_top_k_max":)" +
-         std::to_string(cfg_.geom.MaxRouteK()) + R"(,"has_vision":)" + (ready_vision ? "true" : "false") +
-         (ready_kv_pool ? R"(,"kv_pool":true,"kv_pool_release":true,"cache_breakpoints":true)" : "") +
-         R"(,"ping":true,"engram_token_map":true,"cache_tail":false,"prefill_interleave":false,"line_bytes":)" +
-         std::to_string(kDsv41ServeLineBytes) + R"(,"model":{"arch":"deepseek_v41","vocab":)" +
-         std::to_string(ei.vocab) + R"(,"eos":)" + std::to_string(ei.eos) + R"(,"layers":)" +
-         std::to_string(ei.layers) + R"(,"hidden":)" + std::to_string(ei.hidden) + "}}");
-  }
-
-  std::optional<int> Command(std::string_view line) override {
-    if (stopped_) return std::nullopt;
-    const double t0 = SteadyNowSeconds();
-    std::string op;
-    uint64_t req_id = 0;
-    std::vector<uint64_t> req_ids;
-    std::vector<int> token_map_ids;
-    bool has_token_map_ids = false;
-    uint32_t target_segments = 0;
-    OpenRequest open_req;
-    open_req.max_tokens = 32;
-    std::vector<crucible::deepseekv41::Dsv41ImageInput> open_images;
-    bool has_open = false;
-
-    auto read_i32 = [](int64_t v, const char* what) -> int {
-      if (v < std::numeric_limits<int>::min() || v > std::numeric_limits<int>::max()) {
-        throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, std::string("deepseekv41 serve: ") + what + " out of int32 range");
-      }
-      return static_cast<int>(v);
-    };
-    auto read_bool = [](st::Scanner& sc, const char* what) -> bool {
-      sc.Ws();
-      if (sc.Peek('t')) {
-        sc.Skip();
-        return true;
-      }
-      if (sc.Peek('f')) {
-        sc.Skip();
-        return false;
-      }
-      throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, std::string("deepseekv41 serve: ") + what + " must be a boolean");
-    };
-    std::optional<size_t> cursor;
-    auto emit_end = [&](const std::string& end_op) {
-      char sec[64];
-      std::snprintf(sec, sizeof(sec), "%.6f", std::max(0.0, SteadyNowSeconds() - t0));
-      Emit("{\"event\":\"batch_end\",\"op\":" + JsonQuote(end_op.empty() ? std::string("invalid") : end_op) +
-           (cursor ? ",\"cursor\":" + std::to_string(*cursor) : "") + ",\"engine_s\":" + sec + "}");
-    };
-
-    bool open_recoverable = false;
-    try {
-      if (line.size() > static_cast<size_t>(kDsv41ServeLineBytes)) {
-        throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "deepseekv41 serve: request exceeds serve JSON-line limit");
-      }
-      st::Scanner s(line, "batch-v1", /*recover=*/true);
-      std::set<std::string> cmd_fields;
-      s.Expect('{');
-      while (!s.Peek('}')) {
-        const std::string k = s.Str();
-        if (!cmd_fields.insert(k).second) {
-          throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "duplicate batch command field");
-        }
-        s.Expect(':');
-        if (k == "op") op = s.Str();
-        else if (k == "request_id") req_id = s.Uint();
-        else if (k == "target_segments") target_segments = ParseKvReleaseTarget(s.Uint());
-        else if (k == "request_ids") {
-          s.Expect('[');
-          while (!s.Peek(']')) {
-            req_ids.push_back(s.Uint());
-            s.Separator(']');
-          }
-          s.Expect(']');
-        } else if (k == "ids") {
-          has_token_map_ids = true;
-          const auto arr = s.IntArray();
-          token_map_ids.clear();
-          token_map_ids.reserve(arr.size());
-          for (int64_t v : arr) token_map_ids.push_back(read_i32(v, "ids"));
-        } else if (k == "request") {
-          has_open = true;
-          bool explicit_default_stop = false;
-          bool saw_tenant = false;
-          crucible::PhaseParser phases;
-          std::set<std::string> req_fields;
-          s.Expect('{');
-          while (!s.Peek('}')) {
-            const std::string rk = s.Str();
-            if (!req_fields.insert(rk).second && rk != "tenant") {
-              throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "deepseekv41 serve: duplicate request field \"" + rk + "\"");
-            }
-            s.Expect(':');
-            if (rk == "ids") {
-              const auto arr = s.IntArray();
-              open_req.ids.clear();
-              open_req.ids.reserve(arr.size());
-              for (int64_t v : arr) open_req.ids.push_back(read_i32(v, "ids"));
-            } else if (rk == "max_tokens") open_req.max_tokens = read_i32(s.Int(), "max_tokens");
-            else if (rk == "spec") open_req.spec = read_i32(s.Int(), "spec");
-            else if (rk == "slot_context") open_req.slot_context = read_i32(s.Int(), "slot_context");
-            else if (rk == "temperature") open_req.temperature = s.Real();
-            else if (rk == "top_k") open_req.top_k = read_i32(s.Int(), "top_k");
-            else if (rk == "top_p") open_req.top_p = s.Real();
-            else if (rk == "min_p") open_req.min_p = s.Real();
-            else if (rk == "presence_penalty") open_req.presence_penalty = s.Real();
-            else if (rk == "frequency_penalty") open_req.frequency_penalty = s.Real();
-            else if (rk == "repetition_penalty") open_req.repetition_penalty = s.Real();
-            else if (rk == "penalty_prompt") open_req.penalty_prompt = read_i32(s.Int(), "penalty_prompt");
-            else if (rk == "seed") open_req.seed = s.Uint();
-            else if (rk == "default_stop") {
-              open_req.default_stop = read_bool(s, "default_stop");
-              explicit_default_stop = true;
-            } else if (rk == "stop_ids") {
-              if (!explicit_default_stop) open_req.default_stop = false;
-              const auto arr = s.IntArray();
-              open_req.stop_ids.clear();
-              open_req.stop_ids.reserve(arr.size());
-              for (int64_t v : arr) open_req.stop_ids.push_back(read_i32(v, "stop_ids"));
-            } else if (rk == "cache_control") {
-              const std::string v = s.Str();
-              if (v != "auto" && v != "bypass" && v != "refresh") {
-                throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "deepseekv41 serve: invalid cache_control");
-              }
-              open_req.cache_control = v;
-            } else if (rk == "cache_tail") {
-              const std::string v = s.Str();
-              if (v != "auto" && v != "guard") {
-                throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "deepseekv41 serve: invalid cache_tail");
-              }
-            } else if (rk == "cache_prefix_tokens" || rk == "shared_prefix_tokens") {
-              const int v = read_i32(s.Int(), rk.c_str());
-              if (v < 0) throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "deepseekv41 serve: negative " + rk);
-              if (rk == "cache_prefix_tokens") open_req.cache_prefix_tokens = v;
-              else open_req.shared_prefix_tokens = v;
-            } else if (rk == "cache_breakpoints") {
-              try {
-                open_req.cache_breakpoints = ParseCacheBreakpoints(s);
-              } catch (const std::exception& e) {
-                throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, std::string("deepseekv41 serve: ") + e.what());
-              }
-            } else if (rk == "lookup") {
-              open_req.lookup = read_i32(s.Int(), "lookup");
-            } else if (rk == "lookup_min") {
-              open_req.lookup_min = read_i32(s.Int(), "lookup_min");
-            } else if (rk == "mtp_prefix" || rk == "draft_adapt" || rk == "draft_detail") {
-              (void)read_i32(s.Int(), rk.c_str());
-            } else if (rk == "draft_q") {
-              (void)s.Real();
-            } else if (rk == "draft_head" || rk == "rope") {
-              (void)s.Str();
-            } else if (rk == "tenant") {
-              if (saw_tenant || !s.Peek('"')) {
-                s.Skip();
-                throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "deepseekv41 serve: tenant must be 64 hex characters");
-              }
-              saw_tenant = true;
-              const auto tenant = crucible::ParseTenantHex(s.Str());
-              if (!tenant) {
-                throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "deepseekv41 serve: tenant must be 64 hex characters");
-              }
-              open_req.tenant = *tenant;
-            } else if (rk == "images") {
-              try {
-                open_images = crucible::deepseekv41::ParseDsv41Images(s);
-              } catch (const std::exception& e) {
-                throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, e.what());
-              }
-            } else if (phases.Read(rk, s)) {
-              // Apply the overrides after reading the base sampler.
-            } else if (rk == "top_logprobs") {
-              open_req.top_logprobs = read_i32(s.Int(), "top_logprobs");
-            } else if (rk == "constraint") {
-              open_req.constraint = ParseDsv41ConstraintSpec(s);
-            } else if (rk == "constraint_from") {
-              open_req.constraint_from = read_i32(s.Int(), "constraint_from");
-              if (open_req.constraint_from < 0) {
-                throw Failure(CRUCIBLE_E_INVALID_ARGUMENT,
-                              "constraint_from needs a constraint and must be inside the prompt");
-              }
-            } else if (rk == "ablate" || rk == "ablate_id" || rk == "loop_passes" || rk == "loop_id" ||
-                       rk == "lora_ids" || rk == "steer_ids") {
-              s.Skip();
-              throw Failure(CRUCIBLE_E_INVALID_ARGUMENT,
-                            "deepseekv41 serve: request feature \"" + rk + "\" is not supported");
-            } else {
-              throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "deepseekv41 serve: unknown request field \"" + rk + "\"");
-            }
-            s.Separator('}');
-          }
-          s.Expect('}');
-          try {
-            ValidateCacheBreakpoints(open_req.cache_breakpoints, open_req.ids.size());
-          } catch (const std::exception& e) {
-            throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, std::string("deepseekv41 serve: ") + e.what());
-          }
-          phases.Apply(open_req.phases, SamplingOptionsFromRequest(open_req), cfg_.geom.vocab_size,
-                       cfg_.geom.MaxRouteK(), /*allow_multi_tool=*/true);
-        } else {
-          s.Skip();
-        }
-        s.Separator('}');
-      }
-      s.Expect('}');
-      s.Finish();
-
-      if (op == "ping") {
-        if (session_ && !session_->Poisoned()) session_->TickMaintenance();
-        emit_end(op);
-        return std::nullopt;
-      }
-      if (op == "kv_pool_status") {
-        if (session_ && !session_->Poisoned()) session_->TickMaintenance();
-        const std::string status = session_ ? session_->KvPoolStatusJson() : std::string{};
-        Emit(R"({"event":"kv_pool","data":)" +
-             (status.empty() ? std::string(R"({"object":"crucible.kv_pool","schema_version":1,"supported":false})")
-                             : status) +
-             "}");
-        emit_end(op);
-        return std::nullopt;
-      }
-      if (op == "kv_pool_release") {
-        if (cmd_fields != std::set<std::string>{"op", "target_segments"}) {
-          throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "deepseekv41 serve: kv_pool_release takes only target_segments");
-        }
-        const std::string reply = session_ ? session_->KvPoolReleaseJson(target_segments) : std::string{};
-        Emit(R"({"event":"kv_pool_release","data":)" + (reply.empty() ? std::string(kKvPoolReleaseUnsupportedJson) : reply) + "}");
-      } else if (op == "set_engram_token_map") {
-        if (!has_token_map_ids) {
-          throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "deepseekv41 serve: set_engram_token_map requires ids");
-        }
-        auto* target = dynamic_cast<DeepseekV41Session*>(session_.get());
-        if (!target) {
-          throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "deepseekv41 serve: session does not support set_engram_token_map");
-        }
-        target->SetEngramTokenMap(std::move(token_map_ids));
-      } else if (op == "shutdown") {
-        stopped_ = true;
-        emit_end(op);
-        return std::nullopt;
-      } else if (op == "open") {
-        open_recoverable = true;
-        if (!has_open || req_id == 0) throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "deepseekv41 serve: invalid open");
-        EmitEvents(dynamic_cast<DeepseekV41Session&>(*session_).OpenWithImages(req_id, open_req,
-                                                                               std::move(open_images)));
-      } else if (op == "prefill") {
-        size_t position = 0;
-        auto events = dynamic_cast<DeepseekV41Session&>(*session_).PrefillChunk(req_id, position);
-        EmitEvents(events);
-        cursor = position;
-      } else if (op == "step") {
-        EmitEvents(session_->Step(req_ids));
-      } else if (op == "verify_step") {
-        EmitEvents(session_->VerifyStep(req_ids));
-      } else if (op == "spec_step") {
-        EmitEvents(session_->SpecStep(req_id));
-      } else if (op == "close") {
-        session_->Close(req_id);
-      } else {
-        throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "deepseekv41 serve: unknown op " + op);
-      }
-    } catch (const crucible::FatalError&) {
-      throw;
-    } catch (const std::exception& err) {
-      if (op.empty() && has_open) op = "open";
-      const bool recoverable = (open_recoverable || op == "open") && (!session_ || !session_->Poisoned());
-      Emit("{\"event\":\"error\",\"error\":" + JsonQuote(err.what()) + ",\"recoverable\":" +
-           (recoverable ? "true" : "false") + "}");
-    }
-    emit_end(op);
-    if (session_ && session_->Poisoned()) {
-      stopped_ = true;
-      return 1;
-    }
-    return std::nullopt;
+    const auto contexts = std::span<const int>(sc.slot_contexts).first(size_t(si.slots));
+    Emit(FormatReadyHead(kCaps, info_, si.context, contexts) + R"(,"slot_bytes":)" + std::to_string(slot_bytes) +
+         R"(,"output_sampling":1,"tool_sampling":1,"tool_sampling_multi":1,"thinking_dry":1,"constraint":1)" +
+         R"(,"think_moe_top_k_max":)" + std::to_string(cfg_.geom.MaxRouteK()) + R"(,"has_vision":)" +
+         (vision ? "true" : "false") +
+         (kv_pool ? R"(,"kv_pool":true,"kv_pool_release":true,"cache_breakpoints":true)" : "") +
+         R"(,"ping":true,"engram_token_map":true,"cache_tail":false,"prefill_interleave":false)" +
+         FormatReadyTail(kCaps, info_));
   }
 
   int Finish() override {
-    stopped_ = true;
-    if (session_ && !session_->Poisoned()) {
+    ended_ = true;
+    if (!session_->Poisoned()) {
       try {
         session_->Settle();
       } catch (...) {
         return 1;
       }
     }
-    return (session_ && session_->Poisoned()) ? 1 : 0;
+    return ExitStatus();
   }
 
  private:
-  void Emit(const std::string& json) {
-    if (sink_) sink_(json);
+  using Base = PluginBatchServe<DeepseekV41HostServe, Dsv41Envelope>;
+  friend Base;
+
+  static int LoadExitStatus(const Failure& f) { return f.Status() == CRUCIBLE_E_INVALID_ARGUMENT ? 2 : 1; }
+
+  static bool ParsePoolFlag(ServeArgs& args, SessionConfig& sc) {
+    if (args.Is("--kv-pages-per-segment") || args.Is("--kv-pool-pages")) {
+      const auto pages = uint32_t(args.Int(1, int(crucible::deepseekv41::kDsv41KvMaxPagesPerSeg)));
+      if (!crucible::deepseekv41::IsValidDsv41PagesPerSegment(pages)) {
+        args.Refuse(args.Flag() + " must be a power of two");
+      }
+      (args.Is("--kv-pool-pages") ? sc.kv_pool_pages : sc.kv_pages_per_segment) = pages;
+      return true;
+    }
+    if (!args.Is("--kv-max-segments")) return false;
+    sc.kv_max_segments = uint32_t(args.Int(1, int(crucible::deepseekv41::kDsv41KvMaxSegments)));
+    return true;
   }
 
-  void EmitEvents(const Events& evs) {
-    for (const Event& ev : evs) {
-      const auto id = static_cast<unsigned long long>(ev.request_id);
-      const auto gen = static_cast<unsigned long long>(ev.slot_generation);
-      if (ev.kind == CRUCIBLE_EVENT_OPENED) {
-        Emit("{\"event\":\"opened\",\"request_id\":" + std::to_string(id) +
-             ",\"slot_generation\":" + std::to_string(gen) + ",\"slot_context\":" + std::to_string(ev.slot_context) +
-             ",\"cached_tokens\":" + std::to_string(static_cast<unsigned long long>(ev.cached_tokens)) + "}");
-      } else if (ev.kind == CRUCIBLE_EVENT_TOKEN) {
-        std::string scores;
-        for (size_t i = 0; i < ev.logprobs.size(); ++i) {
-          char value[32];
-          std::snprintf(value, sizeof(value), "%.9g", static_cast<double>(ev.logprobs[i].logprob));
-          scores += (i ? "," : ",\"logprobs\":[") + ("[" + std::to_string(ev.logprobs[i].id) + "," + value + "]");
-        }
-        if (!scores.empty()) scores += "]";
-        Emit("{\"event\":\"token\",\"request_id\":" + std::to_string(id) +
-             ",\"slot_generation\":" + std::to_string(gen) + ",\"id\":" + std::to_string(ev.token) + scores + "}");
-      } else if (ev.kind == kEventPaused) {
-        Emit("{\"event\":\"paused\",\"request_id\":" + std::to_string(id) +
-             ",\"slot_generation\":" + std::to_string(gen) + ",\"reason\":" +
-             JsonQuote(ev.message.empty() ? std::string("kv_pool_lifo") : ev.message) + "}");
-      } else if (ev.kind == CRUCIBLE_EVENT_DONE) {
-        const unsigned long long pt = static_cast<unsigned long long>(ev.prompt_tokens);
-        const unsigned long long cached = static_cast<unsigned long long>(ev.cached_tokens);
-        const unsigned long long prefill_toks = pt >= cached ? (pt - cached) : 0ull;
-        char pf_s[64];
-        char dc_s[64];
-        char cache_stats[192];
-        std::snprintf(pf_s, sizeof(pf_s), "%.9f",
-                      std::isfinite(ev.prefill_seconds) ? std::max(0.0, ev.prefill_seconds) : 0.0);
-        std::snprintf(dc_s, sizeof(dc_s), "%.9f",
-                      std::isfinite(ev.decode_seconds) ? std::max(0.0, ev.decode_seconds) : 0.0);
-        std::snprintf(cache_stats, sizeof(cache_stats),
-                      ",\"cache_bytes\":%zu,\"restore_seconds\":%.9f,\"capture_seconds\":%.9f", ev.cache_bytes,
-                      std::isfinite(ev.restore_seconds) ? std::max(0.0, ev.restore_seconds) : 0.0,
-                      std::isfinite(ev.capture_seconds) ? std::max(0.0, ev.capture_seconds) : 0.0);
-        std::string extra;
-        if (ev.has_draft) {
-          extra += ",\"draft_proposed\":" + std::to_string(ev.draft_proposed) +
-                   ",\"draft_accepted\":" + std::to_string(ev.draft_accepted) +
-                   ",\"spec_steps\":" + std::to_string(ev.draft_steps);
-        }
-        if (ev.constraint_counts) {
-          extra += ",\"constraint\":" + crucible::ConstraintCountsJson(*ev.constraint_counts);
-        }
-        if (ev.pool_limit && !ev.stopped) extra += ",\"pool_limit\":true";
-        Emit("{\"event\":\"done\",\"request_id\":" + std::to_string(id) +
-             ",\"slot_generation\":" + std::to_string(gen) + ",\"prompt_tokens\":" + std::to_string(pt) +
-             ",\"completion_tokens\":" + std::to_string(ev.completion_tokens) + ",\"finish_reason\":\"" +
-             (ev.stopped ? "stop" : "length") + "\",\"prefill_seconds\":" + pf_s + ",\"decode_seconds\":" + dc_s +
-             ",\"cache_hit\":" + (cached > 0 ? "true" : "false") + ",\"cached_tokens\":" + std::to_string(cached) +
-             ",\"prefill_tokens\":" + std::to_string(prefill_toks) + cache_stats +
-             ",\"slot_context\":" + std::to_string(ev.slot_context) + extra + "}");
-      } else {
-        Emit("{\"event\":\"error\",\"request_id\":" + std::to_string(id) +
-             ",\"slot_generation\":" + std::to_string(gen) + ",\"error\":" + JsonQuote(ev.message) +
-             ",\"recoverable\":true}");
+  static bool ParseExpertFlag(ServeArgs& args, LoadConfig& lc) {
+    if (args.Is("--dsv41-expert-cache")) {
+      lc.dsv41_expert_cache_mib = uint64_t(args.Int(0, 1048576));
+      if (lc.dsv41_expert_cache_mib != 0 && lc.dsv41_expert_cache_mib < 512) {
+        args.Refuse("--dsv41-expert-cache must be 0 or >= 512 MiB");
       }
+    } else if (args.Is("--dsv41-expert-store")) {
+      lc.dsv41_expert_store = std::string(args.Value());
+      if (lc.dsv41_expert_store.empty()) args.Refuse("empty --dsv41-expert-store path");
+    } else if (args.Is("--dsv41-expert-trace")) {
+      lc.dsv41_expert_trace = true;
+    } else if (args.Is("--dsv41-expert-fingerprint")) {
+      auto& digest = lc.dsv41_expert_fingerprint = std::string(args.Value());
+      if (digest.size() != 64 || digest.find_first_not_of("0123456789abcdef") != digest.npos) {
+        args.Refuse("--dsv41-expert-fingerprint must be 64 lowercase hex characters");
+      }
+    } else {
+      return false;
+    }
+    return true;
+  }
+
+  static void CheckPoolFlags(const PluginServeStart& start) {
+    const auto& [lc, sc] = std::tie(start.load, start.session);
+    const auto refuse = [](const char* text) { RefuseServeStart(kCaps.family, text); };
+    if (lc.dsv41_expert_cache_mib == 0 &&
+        (!lc.dsv41_expert_store.empty() || lc.dsv41_expert_trace || !lc.dsv41_expert_fingerprint.empty())) {
+      refuse("--dsv41-expert-store/--dsv41-expert-trace/--dsv41-expert-fingerprint need --dsv41-expert-cache > 0");
+    }
+    CheckPagedServeStart(kCaps.family, sc);
+    if (sc.kv_pool_pages > 0 && sc.kv_pages_per_segment > 0) {
+      refuse("cannot specify both --kv-pool-pages and --kv-pages-per-segment");
+    }
+    if (sc.kv_pool_pages > 0 && (sc.kv_min_segments > 0 || sc.kv_max_segments > 0)) {
+      refuse("--kv-min-segments/--kv-max-segments cannot be combined with --kv-pool-pages");
+    }
+    if (sc.kv_max_segments > 0 && sc.kv_min_segments > sc.kv_max_segments) {
+      refuse("--kv-min-segments cannot exceed --kv-max-segments");
     }
   }
 
+  static PluginServeStart ParseFlags(const ServeConfig& config, int max_context) {
+    const CommonServeLimits limits{.max_context = max_context,
+                                   .max_streams = kDsv41MaxServeStreams,
+                                   .max_short_streams = kDsv41MaxServeStreams - 1,
+                                   .max_prefill = kDsv41MaxPrefillRows};
+    PluginServeStart start;
+    auto& lc = start.load;
+    lc.checkpoint = config.checkpoint;
+    lc.context = std::min(262144, max_context);
+    lc.prefill_rows = 0;  // Resolve the omitted value after --ctx, as in UMA admission.
+    bool no_mtp = false;
+    ServeArgs args(kCaps.family, config.args);
+    while (args.Next()) {
+      if (ParseCommonServeFlag(args, limits, start) || ParsePagedServeFlag(args, start) ||
+          ParsePoolFlag(args, start.session) || ParseExpertFlag(args, lc)) {
+        if (args.Is("--state-dir") && start.session.state_dir.empty()) args.Refuse("--state-dir cannot be empty");
+      } else if (args.Is("--fit")) {
+        (void)args.Value();
+      } else if (args.Is("--no-mtp")) {
+        no_mtp = true;
+      } else if (!args.Is("--batch")) {
+        args.Refuse("unsupported flag " + args.Flag());
+      }
+    }
+    CheckPoolFlags(start);
+    CheckShortStreams(kCaps.family, start, "< --streams");
+    CheckShortContext(kCaps.family, start, lc.context, "in 1..ctx-1");
+    if (lc.prefill_rows <= 0) {
+      lc.prefill_rows = std::min(crucible::deepseekv41::kDsv41DefaultPrefillRows, lc.context);
+    }
+    if (no_mtp) lc.mtp_window = 0;
+    start.session.slots = start.streams;
+    return start;
+  }
+
+  void ReadRequest(st::Scanner& s, Dsv41Envelope& cmd) const {
+    constexpr const auto& kDialect = kCaps.request;
+    const auto labeled = [](auto&& check) {
+      try {
+        return check();
+      } catch (const std::exception& e) {
+        RefuseOpen(kDialect.label, e.what());
+      }
+    };
+    crucible::PhaseParser phases;
+    bool explicit_default_stop = false;
+    cmd.request.max_tokens = 32;
+    ParseCommonOpenFields(s, kDialect, phases, cmd.request, [&](const std::string& key, st::Scanner&, OpenRequest& r) {
+      if (key == "slot_context") r.slot_context = ReadFieldInt(s, kDialect, key);
+      else if (key == "default_stop") {
+        r.default_stop = ReadFieldBool(s, "deepseekv41 serve: default_stop");
+        explicit_default_stop = true;
+      } else if (key == "stop_ids" && explicit_default_stop) r.stop_ids = ReadFieldIntArray(s, kDialect, key);
+      else if (key == "cache_breakpoints") r.cache_breakpoints = labeled([&] { return ParseCacheBreakpoints(s); });
+      else if (key == "images") cmd.images = crucible::deepseekv41::ParseDsv41Images(s);
+      else if (key == "top_logprobs") r.top_logprobs = ReadFieldInt(s, kDialect, key);
+      else if (key == "constraint") r.constraint = ParseConstraintSpecObj(s);
+      else if (key == "constraint_from") {
+        r.constraint_from = ReadFieldInt(s, kDialect, key);
+        if (r.constraint_from < 0) {
+          throw std::runtime_error("constraint_from needs a constraint and must be inside the prompt");
+        }
+      } else return false;
+      return true;
+    });
+    labeled([&] { ValidateCacheBreakpoints(cmd.request.cache_breakpoints, cmd.request.ids.size()); });
+    phases.Apply(cmd.request.phases, SamplingOptionsFromRequest(cmd.request), cfg_.geom.vocab_size,
+                 cfg_.geom.MaxRouteK(), /*allow_multi_tool=*/true);
+  }
+
+  void ParseCommand(std::string_view line, Dsv41Envelope& cmd) const {
+    constexpr EnvelopeTexts kTexts{.duplicate = "duplicate batch command field"};
+    ParseBatchEnvelope(line, kTexts, cmd, [&](const std::string& key, st::Scanner& s) {
+      if (key == "target_segments") cmd.target_segments = ParseKvReleaseTarget(s.Uint());
+      else if (key == "ids") cmd.token_map = ReadFieldIntArray(s, kCaps.request, key);
+      else if (key == "request") {
+        cmd.has_request = true;
+        ReadRequest(s, cmd);
+      } else return false;
+      return true;
+    });
+    if (cmd.op == "kv_pool_release" && !cmd.HasOnly({"op", "target_segments"})) {
+      RefuseOpen(kCaps.request.label, "kv_pool_release takes only target_segments");
+    }
+  }
+
+  // The session owns the slots of this family, so these three pass the request ID on.
+  Events Open(Dsv41Envelope& cmd) {
+    if (!cmd.has_request || cmd.id == 0) RefuseOpen(kCaps.request.label, "invalid open");
+    return dynamic_cast<DeepseekV41Session&>(*session_).OpenWithImages(cmd.id, cmd.request, std::move(cmd.images));
+  }
+  Events Prefill(Dsv41Envelope& cmd, std::optional<size_t>& cursor) {
+    size_t position = 0;
+    Events events = dynamic_cast<DeepseekV41Session&>(*session_).PrefillChunk(cmd.id, position);
+    cursor = position;
+    return events;
+  }
+  void Close(uint64_t id) { session_->Close(id); }
+
+  Events RunFamilyOp(Dsv41Envelope& cmd) {
+    if (cmd.op != "set_engram_token_map") return Base::RunFamilyOp(cmd);
+    if (!cmd.token_map) RefuseOpen(kCaps.request.label, "set_engram_token_map requires ids");
+    auto* session = dynamic_cast<DeepseekV41Session*>(session_.get());
+    if (!session) RefuseOpen(kCaps.request.label, "session does not support set_engram_token_map");
+    session->SetEngramTokenMap(std::move(*cmd.token_map));
+    return {};
+  }
+
   crucible::deepseekv41::DeepseekV41Config cfg_;
-  LineSink sink_;
-  std::unique_ptr<EngineBackend> engine_;
-  std::unique_ptr<SessionBackend> session_;
-  bool stopped_ = false;
 };
 
 }  // namespace crucible::ffi::deepseekv41

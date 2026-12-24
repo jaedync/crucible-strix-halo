@@ -6,8 +6,14 @@ use std::env;
 const PACKED: u64 = 32;
 const JOB_ROWS: u64 = 8;
 const PHASE_ROWS: u64 = 512;
+const PHASE_PRIME_MAX_TOP_K: u64 = 12;
+const PHASE_TILE_MAX_TOP_K: u64 = 16;
 // Additional expert plan descriptors for up to 49 layers, after shared tables and the native plan.
 const PHASE_PLAN_BYTES: u64 = 384 << 20;
+
+fn phase_prime_rows(qwen4: bool) -> u64 {
+    if qwen4 { 12_288 } else { 8_192 }
+}
 
 fn native_k(qwen4: bool) -> i64 {
     if qwen4 {
@@ -88,10 +94,11 @@ impl Stage<'_> {
             0
         };
         let sg_words = if self.native_fp8 || self.legacy { 0 } else { 8 };
+        let moe_all_tile = !self.native_fp8 && !self.exact_split && !self.unfused;
+        let plain_rows = if moe_all_tile { room.min(tile_rows - 1) } else { room };
         let view = |k: u64| {
             let slots = room * (k + 1);
-            let tiled = k == native && !self.native_fp8 && !self.exact_split && !self.unfused;
-            let plain = if tiled { room.min(tile_rows - 1) * (k + 1) } else { slots };
+            let plain = plain_rows * (k + 1);
             (slots, plain)
         };
         let bytes = |k: u64, (whole, plain): (u64, u64)| {
@@ -117,14 +124,21 @@ impl Stage<'_> {
         if !self.batch {
             return bytes(stock, view(stock)).saturating_sub(baseline);
         }
-        // Only the phase MoE view splits at 512 rows. A launch override and the native output path
-        // must still fit the original grid. Decode and dispatch tables use the full route width.
+        // Match runtime/stage_plan.h PlanMoe byte-for-byte: wide phase routes split at 512 rows,
+        // prime routes (k <= 12) reserve phase_prime_rows (12,288 Qwen4 / 8,192 Flash-Next), and
+        // tile packs reserve plain pg/pu slots up to kPhaseTileMaxTopK = 16.
         let cap = MAX_THINK_MOE_TOP_K as u64;
-        let phase = room.min(PHASE_ROWS) * (cap + 1);
+        let prime_rows = phase_prime_rows(self.qwen4);
+        let phase_wide = room.min(PHASE_ROWS) * (cap + 1);
+        let phase_prime = room.min(prime_rows) * (cap.min(PHASE_PRIME_MAX_TOP_K) + 1);
+        let phase = phase_wide.max(phase_prime);
         let (stock_all, stock_plain) = view(stock);
         let (native_all, native_plain) = view(native);
         let whole = phase.max(stock_all).max(native_all);
-        let plain = phase.max(stock_plain).max(native_plain);
+        let prime_plain = plain_rows.min(prime_rows) * (cap.min(PHASE_PRIME_MAX_TOP_K) + 1);
+        let tile_plain = if moe_all_tile { plain_rows * (cap.min(PHASE_TILE_MAX_TOP_K) + 1) } else { 0 };
+        let wide_plain = plain_rows.min(PHASE_ROWS) * (cap + 1);
+        let plain = whole.min(wide_plain.max(tile_plain).max(prime_plain).max(native_plain).max(stock_plain));
         let plans = if self.native_fp8 { 0 } else { PHASE_PLAN_BYTES };
         bytes(cap, (whole, plain)).saturating_sub(baseline) + plans
     }
@@ -160,14 +174,14 @@ mod tests {
         assert_eq!(qwen.extra(None, 8), 0);
         assert_eq!(flash.extra(None, 10), 0);
         assert_eq!(qwen.extra(None, 7), 0);
-        assert_eq!(qwen.extra(None, 9), 392_453_088);
-        assert_eq!(qwen.extra(Some(4096), 32), 5_472_677_120);
-        // A smaller K can cost more. A non-native K disables the tile path.
-        assert_eq!(flash.extra(None, 9), 637_993_984);
-        assert_eq!(flash.extra(None, 32), 8_311_777_280);
+        assert_eq!(qwen.extra(None, 9), 1_072_096);
+        assert_eq!(qwen.extra(Some(4096), 32), 3_240_783_104);
+        // Tile/PC kernels support dynamic top_k, so k=9 stays on the tile plain cap and fits in PlanAttention.
+        assert_eq!(flash.extra(None, 9), 0);
+        assert_eq!(flash.extra(None, 32), 4_937_984_000);
     }
 
-    // PlanAttention, PlanMoe and the job geometry for the launch, native and 512-row phase views.
+    // PlanAttention, PlanMoe and the job geometry for the launch, native, prime and 512-row phase views.
     #[test]
     fn only_the_phase_moe_view_uses_the_512_row_cap() {
         let flash = Stage { batch: true, ..Stage::default() };
@@ -177,23 +191,22 @@ mod tests {
             (Some(512), 1, 571_803_648, 622_633_472),
             (Some(513), 1, 571_715_320, 622_518_480),
             (Some(513), 32, 572_154_616, 623_067_600),
-            (Some(2048), 16, 542_503_936, 580_760_832),
+            (Some(2048), 16, 542_503_936, 491_457_792),
             (None, 1, 428_371_200, 432_908_288),
-            (None, 16, 2_358_406_400, 3_398_150_144),
-            (None, 32, 5_875_330_304, 8_714_430_464),
+            (None, 16, 1_208_642_816, 1_660_135_424),
+            (None, 32, 3_643_436_288, 5_340_637_184),
         ] {
             assert_eq!(qwen.extra(prefill, stock), q_bytes);
             assert_eq!(flash.extra(prefill, stock), f_bytes);
         }
-        // Even a smaller launch K can force the plain view. The native total must still fit.
-        assert_eq!(qwen.extra(None, 7), 464_678_144);
-        assert_eq!(flash.extra(None, 9), 1_200_072_704);
-        assert_eq!(Stage { native_fp8: true, ..qwen }.extra(None, 8), 49_415_424);
+        assert_eq!(qwen.extra(None, 7), 428_371_200);
+        assert_eq!(flash.extra(None, 9), 432_908_288);
+        assert_eq!(Stage { native_fp8: true, ..qwen }.extra(None, 8), 197_657_856);
         assert_eq!(Stage { mtp_fp8: true, ..qwen }.extra(None, 8), 430_338_816);
         assert_eq!(Stage { exact_split: true, ..qwen }.extra(None, 16), 2_186_833_152);
         assert_eq!(Stage { unfused: true, ..qwen }.extra(None, 16), 1_544_711_424);
-        assert_eq!(Stage { legacy: true, ..qwen }.extra(None, 16), 2_358_381_824);
-        assert_eq!(Stage { launch: Some("8192+33"), ..qwen }.extra(None, 16), 1_216_905_528);
+        assert_eq!(Stage { legacy: true, ..qwen }.extra(None, 16), 1_208_618_240);
+        assert_eq!(Stage { launch: Some("8192+33"), ..qwen }.extra(None, 16), 644_182_328);
     }
 
     #[test]
@@ -205,19 +218,33 @@ mod tests {
         assert_eq!(qwen.extra(Some(31), 16), 18_910_292);
         assert_eq!(qwen.extra(Some(1023), 16), 91_639_636);
         assert_eq!(qwen.extra(Some(1024), 16), 41_444_352);
-        assert_eq!(flash.extra(Some(2048), 16), 128_630_016);
+        assert_eq!(flash.extra(Some(2048), 16), 39_326_976);
         let joined = Stage { launch: Some("8192+33"), ..qwen };
-        assert_eq!(joined.extra(Some(2048), 16), 805_691_756);
-        assert_eq!(Stage { launch: Some("+8192"), ..qwen }.extra(None, 16), 1_921_108_992);
+        assert_eq!(joined.extra(Some(2048), 16), 232_968_556);
+        assert_eq!(Stage { launch: Some("+8192"), ..qwen }.extra(None, 16), 780_258_304);
     }
 
     #[test]
     fn storage_and_dispatch_modes_change_the_native_baseline() {
         let qwen = Stage { qwen4: true, ..Stage::default() };
         assert_eq!(Stage { native_fp8: true, ..qwen }.extra(None, 16), 1_774_933_760);
-        assert_eq!(Stage { mtp_fp8: true, ..qwen }.extra(None, 16), 1_939_263_744);
+        assert_eq!(Stage { mtp_fp8: true, ..qwen }.extra(None, 16), 789_500_160);
         assert_eq!(Stage { exact_split: true, ..qwen }.extra(None, 16), 1_767_034_624);
         assert_eq!(Stage { unfused: true, ..qwen }.extra(None, 16), 1_124_912_896);
-        assert_eq!(Stage { legacy: true, ..qwen }.extra(None, 16), 1_938_599_680);
+        assert_eq!(Stage { legacy: true, ..qwen }.extra(None, 16), 788_836_096);
+    }
+
+    #[test]
+    fn prime_stage_and_tile_cap_match_stage_plan_byte_for_byte() {
+        let qwen = Stage { qwen4: true, batch: true, ..Stage::default() };
+        let flash = Stage { batch: true, ..Stage::default() };
+        // Qwen4 default 16384+128 launch: kPhasePrimePrefillRows=12288 fits PlanAttention (1723 MiB) with 0 extra bytes
+        // on tile packs, and grows by +148,242,432 B on native_fp8 (moe_all_tile=false).
+        assert_eq!(qwen.extra(None, 8), 428_371_200);
+        assert_eq!(Stage { native_fp8: true, ..qwen }.extra(None, 8), 197_657_856);
+        // Qwen4 4096 launch: kPhaseTileMaxTopK=16 plain_slots adds +11.9 MiB (12,447,744 B) over PlanAttention.
+        assert_eq!(Stage { launch: Some("4096"), ..qwen }.extra(Some(4096), 8), 430_203_904);
+        // Flash-Next 4096 launch: kPhaseTileMaxTopK=16 fits inside PlanAttention with 0 extra stage arena bytes.
+        assert_eq!(Stage { launch: Some("4096"), ..flash }.extra(Some(4096), 10), 419_756_288);
     }
 }

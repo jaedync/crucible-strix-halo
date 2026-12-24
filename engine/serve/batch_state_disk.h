@@ -2,6 +2,7 @@
 // step before an open, the spill of host evictions, and the flush of a stopping engine. CPU only; batched_serve.h
 // does the device copies.
 #pragma once
+#include "../gfx1151/limits.h"
 #include "batch_conversation_cache.h"
 #include "../runtime/state_disk.h"
 #include "../runtime/rope_policy.h"

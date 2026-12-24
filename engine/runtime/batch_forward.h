@@ -26,6 +26,10 @@
     if (!spans.empty() && (!warmup || std::string(warmup) != "0")) WarmDeviceBuffers(spans);
   }
 
+  // The native RoPE positions. A --ctx above it is a YaRN layout (the server sets the YaRN word from --ctx), so the fit
+  // keeps --ctx above it: a lower --ctx would turn YaRN off without a word.
+  static constexpr int kFitPlainContext = kNativeCtx;
+
   // Memory stage 2 (batch_admission.h FitServeLayout): the layout that fits the free memory now. It runs once, after
   // the weights and slot 0 exist and before ConfigureServeStreams, which then checks the fitted layout again. A
   // layout that cannot be fitted is the refusal of the requested one, with the reason of the fit.
@@ -36,7 +40,7 @@
     const auto try_setting = ServeTrial(short_count, short_ctx);
     crucible::FitLimits limits;
     limits.min_streams = short_count + 1;
-    limits.floor_context = ctx_ > crucible::kFitPlainContext ? crucible::kFitPlainContext : 0;
+    limits.floor_context = ctx_ > kFitPlainContext ? kFitPlainContext : 0;
     crucible::FitLayout layout = crucible::FitServeLayout(memory, try_setting, limits);
     if (layout.step == crucible::FitStep::kRefused)
       throw crucible::AdmissionRefused(BatchAdmissionError(memory, try_setting) + "\n" + layout.reason);

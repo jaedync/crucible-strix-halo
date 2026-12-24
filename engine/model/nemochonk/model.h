@@ -191,6 +191,7 @@ class Model {
   virtual void SetAblate(bool) {}
   virtual bool HasRouterBias() const { return false; }
   virtual std::string_view RouterBiasSha256() const { return {}; }
+  virtual std::string_view NativePrefillTag() const { return {}; }
   virtual bool RouteDumpEnabled() const { return false; }
   virtual void SetDumpThinkingMask(uint64_t) {}
   virtual void BeginRouteDumpBuffer() {}

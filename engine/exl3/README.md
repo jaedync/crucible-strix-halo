@@ -5,12 +5,12 @@ Rank 1 (format). A format swap replaces this module.
 ## Interface
 
 - The EXL3 linear op (`Lin`): input transform, multi-matrix matvec and output
-  transform (`exl3.h`). The format seam is at the linear op.
+  transform (`exl3.h`), on the weight view of `lin_view.h`. The format seam is at the linear op.
 - Plans and work lists: `plans.h`, `balanced_items.h`, `decode_split.h`,
   `row_policy.h`, `front_order.h`, `lookahead.h`.
 - Dense decode schedules: `exl3_ring.h`, `ring_rows.h`.
 - Batched prefill plans: `prefill_linear.h`, `prefill_items.h`.
-- Load support: `static_layout.h`, `load_tasks.h`, `decode_support.h` and the
+- Load support: `load_tasks.h`, `decode_support.h` and the
   checkpoint container reader `safetensors.h` (from `bench/`).
 - Device-only kernels live in `kernels/` (see its charter).
 
@@ -25,7 +25,8 @@ Rank 1 (format). A format swap replaces this module.
 ## Allowed includes
 
 - `engine/gfx1151/`, `engine/exl3/kernels/` and the leaves.
-- Not `layers/`, `model/`, `runtime/`, `serve/` or `cli/`.
+- Not `layers/`, `model/`, `runtime/`, `serve/` or `cli/`. One leaf include is in the `tests/test_layering.py` baseline:
+  `exl3.h` reads the width of the residual epilogues from `engine/model/flashnext/geometry.h`.
 
 ## Switches
 

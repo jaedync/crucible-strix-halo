@@ -12,6 +12,7 @@ main's map decisions). It may only shrink: the test fails on a new violation
 and on an entry that no longer occurs. Keys use
 the target paths of tools/layout_map.tsv, so they stay valid after the move.
 """
+import functools
 import re
 import sys
 import unittest
@@ -25,11 +26,8 @@ BASELINE = frozenset({
     'kernel: engine/layers/kernels/hc_multirow.h -> engine/layers/ops.h',
     'kernel: engine/layers/kernels/prefill_gdn.h -> engine/layers/numerics.h',
     'kernel: engine/layers/kernels/prefill_gdn.h -> engine/layers/ops.h',
-    'kernel: engine/layers/kernels/prefill_moe.h -> engine/model/flashnext/prefill_launch.h',
     'kernel: engine/layers/kernels/prefill_qsa.h -> engine/layers/ops.h',
     'kernel: engine/layers/kernels/prefill_qsa_score.h -> engine/layers/qsa_long.h',
-    'upward: engine/layers/persistent_gdn.h -> engine/model/flashnext/model.h',
-    'upward: engine/layers/prefill_moe.h -> engine/model/flashnext/model.h',
 })
 
 # Top-level directories with a charter. kernels/ leaves with the layout move.
@@ -57,10 +55,6 @@ SYMBOL_BASELINE = frozenset({
     'symbol: engine/cli/prefill_bench.h uses Engine (engine/engine.hip)',
     'symbol: engine/cli/prefill_bench.h uses Now (engine/engine.hip)',
     'symbol: engine/cli/prefill_bench.h uses ParseIds (engine/engine.hip)',
-    # Same facts as the include baseline above (model structs used by layer code).
-    'symbol: engine/layers/kernels/prefill_moe.h uses kMaxPrefillLaunchRows (engine/model/flashnext/prefill_launch.h)',
-    'symbol: engine/layers/persistent_gdn.h uses Hc (engine/model/flashnext/model.h)',
-    'symbol: engine/layers/prefill_moe.h uses Lin (engine/model/flashnext/model.h)',
     # Runtime fragments and serve use class Engine and its free helpers from engine.hip.
     'symbol: engine/runtime/conversation_snapshot.h uses Engine (engine/engine.hip)',
     'symbol: engine/runtime/spec_steps.h uses Now (engine/engine.hip)',
@@ -75,6 +69,63 @@ HOW_TO_FIX_SYMBOL = (
     'A module may not use a name that only a higher module defines (tools/layout.py RANKS). '
     'Move the definition down to the lowest module that uses it. Do not add an allow-list '
     'entry for new code. Allow-list now:\n  ' + '\n  '.join(sorted(SYMBOL_BASELINE)))
+
+
+# Family independence. The include rules above accept a leaf at every rank, so model/flashnext/geometry.h passes them
+# anywhere. These two lists hold the places where that leaf still ties shared code to one family. Both may only shrink.
+FLASHNEXT = 'engine/model/flashnext/'
+EXL3_EDGE = 'engine/exl3/exl3.h -> engine/model/flashnext/geometry.h'  # the width of the residual epilogues
+# These files are in tools/state_epoch_sources.txt: their include lines are part of the state epoch hash. Remove the
+# edges together with the next epoch change.
+EPOCH_EDGES = frozenset({
+    'engine/layers/gdn_pend.h -> engine/model/flashnext/geometry.h',
+    'engine/runtime/conversation_resume.h -> engine/model/flashnext/geometry.h',
+    'engine/runtime/spec_span.h -> engine/model/flashnext/geometry.h',
+})
+# Includes from rank 0 and rank 1 (gfx1151, exl3) into any model family.
+LOW_RANK_MODEL_BASELINE = frozenset({EXL3_EDGE})
+# The translation units of the standalone plugins, and the edges through which each one still reaches model/flashnext.
+# A unit that is not here reaches none.
+STANDALONE_FAMILIES = ('inkling2', 'muse_glimmer', 'glm5next', 'deepseekv41', 'nemochonk')
+STANDALONE_BASELINE = {
+    'engine/ffi/deepseekv41_backend.cc': EPOCH_EDGES,
+    'engine/ffi/deepseekv41_ffi.hip': EPOCH_EDGES,
+    'engine/ffi/glm5next_backend.cc': EPOCH_EDGES,
+    'engine/ffi/glm5next_ffi.hip': EPOCH_EDGES | {EXL3_EDGE},
+    'engine/ffi/inkling2_ffi.hip': {EXL3_EDGE},
+    'engine/ffi/nemochonk_backend.cc': {EXL3_EDGE},
+    'engine/model/deepseekv41/deepseekv41_kernels_tu.hip': {EXL3_EDGE},
+    'engine/model/glm5next/glm5next_kernels_tu.hip': {EXL3_EDGE},
+    'engine/model/inkling2/gpu_kernels_tu.hip': {EXL3_EDGE},
+    'engine/model/muse_glimmer/muse_glimmer_kernels_tu.hip': {EXL3_EDGE},
+    'engine/model/nemochonk/dflash2_kernels.hip': {EXL3_EDGE},
+}
+
+
+@functools.cache
+def included(src):
+    text = (layout.ROOT / src).read_text(encoding='utf-8', errors='replace')
+    return tuple(layout.resolve(src, include) for include in layout.quoted_includes(text))
+
+
+def include_edges(path, tracked):
+    """The includes 'src -> dst' that PATH reaches, over every preprocessor branch."""
+    seen, stack, edges = {path}, [path], set()
+    while stack:
+        src = stack.pop()
+        for dst in included(src):
+            if dst not in tracked:
+                continue
+            edges.add((src, dst))
+            if dst not in seen:
+                seen.add(dst)
+                stack.append(dst)
+    return edges
+
+
+def standalone_units(tracked):
+    prefixes = tuple(f'engine/{d}{f}{s}' for f in STANDALONE_FAMILIES for d, s in (('ffi/', '_'), ('model/', '/')))
+    return sorted(p for p in tracked if p.startswith(prefixes) and p.endswith(('.cc', '.hip')))
 
 
 def owned_paths(tracked):
@@ -108,6 +159,47 @@ class SymbolRatchetTest(unittest.TestCase):
     def test_symbol_baseline_has_no_stale_entry(self):
         stale = sorted(SYMBOL_BASELINE - self.found)
         self.assertEqual(stale, [], 'fixed symbol uses: delete them from SYMBOL_BASELINE')
+
+
+class FamilyIndependenceTest(unittest.TestCase):
+    maxDiff = None
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tracked = layout.tracked_files()
+        cls.units = standalone_units(cls.tracked)
+        cls.reached = {}
+        for unit in cls.units:
+            edges = {f'{s} -> {d}' for s, d in include_edges(unit, cls.tracked)
+                     if d.startswith(FLASHNEXT) and not s.startswith(FLASHNEXT)}
+            if edges:
+                cls.reached[unit] = edges
+
+    def test_rank_0_and_rank_1_include_no_model_family(self):
+        lay = layout.Layout(layout.load_map())
+        found = set()
+        for path in self.tracked:
+            row = lay.row(path)
+            if row is None or not layout.is_source(path) or layout.RANKS[row.module] > layout.RANKS['exl3']:
+                continue
+            found |= {f'{path} -> {target}' for target in included(path) if target.startswith('engine/model/')}
+        self.assertEqual(sorted(found), sorted(LOW_RANK_MODEL_BASELINE),
+                         'gfx1151 and exl3 serve every family: do not include a model header; delete a fixed entry')
+
+    def test_every_standalone_family_has_units(self):
+        for family in STANDALONE_FAMILIES:
+            self.assertTrue([u for u in self.units if family in u], family)
+
+    def test_standalone_plugins_do_not_reach_flashnext(self):
+        want = {unit: sorted(edges) for unit, edges in STANDALONE_BASELINE.items()}
+        self.assertEqual({unit: sorted(edges) for unit, edges in self.reached.items()}, want,
+                         'a standalone plugin must not include model/flashnext: include gfx1151/limits.h or a '
+                         'family-neutral header; delete a fixed entry, and add none')
+
+    def test_epoch_edges_are_epoch_sources(self):
+        lines = (layout.ROOT / 'tools/state_epoch_sources.txt').read_text(encoding='utf-8').splitlines()
+        sources = {line.strip() for line in lines if line.strip() and not line.startswith('#')}
+        self.assertLessEqual({edge.split(' -> ')[0] for edge in EPOCH_EDGES}, sources)
 
 
 class OwnershipTest(unittest.TestCase):
@@ -211,6 +303,8 @@ class IncludeRuleTest(unittest.TestCase):
             (row('engine/serve/s.h', 'serve'), row('engine/runtime/x.h', 'runtime'), None),
             (row('engine/gfx1151/common.h', 'gfx1151'),
              row('engine/model/flashnext/geometry.h', 'model/flashnext'), None),
+            (row('engine/layers/ops.h', 'layers'),
+             row('engine/model/flashnext/model.h', 'model/flashnext'), 'upward'),
             (row('engine/layers/kernels/a.h', 'layers/kernels'),
              row('engine/switches.h', 'engine'), None),
             (row('engine/switches.h', 'engine'), row('engine/gfx1151/common.h', 'gfx1151'), 'leaf'),

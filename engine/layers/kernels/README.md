@@ -23,9 +23,8 @@ Device-only layer kernels (rank 2). The ledger is in
 
 - Kernel headers of the same or a lower rank (`engine/exl3/kernels/`),
   `engine/gfx1151/` and the leaves. Never host engine code.
-- Six includes of host code are in the `tests/test_layering.py` baseline
-  today (`ops.h` three times, `numerics.h`, `qsa_long.h`,
-  `prefill_launch.h`). Each fix deletes one entry.
+- Five includes of host code are in the `tests/test_layering.py` baseline
+  today (`ops.h` three times, `numerics.h`, `qsa_long.h`). Each fix deletes one entry.
 
 ## Switches
 

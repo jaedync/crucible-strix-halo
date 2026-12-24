@@ -30,42 +30,18 @@
 #include "../../exl3/row_policy.h"
 #include "weight_validation.h"
 #include "load_plan.h"
+#include "geometry.h"
+#include "static_layout.h"
 #include "../../gfx1151/warmup.h"
-#include "../../exl3/static_layout.h"
 #include "../../switches.h"
 #include "../../layers/hc_frag.h"
 #include "../../layers/hc_int8.h"
 #include "../../layers/numerics.h"
 #include "../../layers/qwen4_math.h"
+#include "../../layers/weight_views.h"
 #include "draft_chain_switch.h"
 
 namespace crucible {
-
-struct Lin {
-  int I = 0, O = 0, K = 0;
-  uint32_t* tiles = nullptr;
-  __half* suh = nullptr;
-  __half* svh = nullptr;
-  int front_s = 0;  // > 0: tiles in front order (front_order.h) for this decode split
-  uint16_t* bf16 = nullptr;  // non-null: raw BF16 [O][I] row-major weight (no Hadamard/EXL3)
-  huff_bf16::Bf16HuffmanDeviceView huff;  // valid: 0-ULP Wave32 BF16 Huffman-in-LDS weight
-  bool IsBf16() const { return bf16 != nullptr || huff.Valid(); }
-};
-
-struct Hc {
-  __half* fn = nullptr;  // [M][10240] = [down; inject] * (1 + w)
-  int M = 0;
-  float* w1 = nullptr;   // (1 + w) [10240]
-  __half* up = nullptr;  // [10240][320]
-  // Fragment-order copies for bulk prefill, or null.
-  __half* fnf = nullptr;
-  __half* upf = nullptr;
-  // CRUCIBLE_HC_WMMA=2: int8 fn and up for the WMMA decode read; fn and up then hold W' (hc_int8.h).
-  HcW8 q8;
-  // 0-ULP exact Wave32 BF16 Huffman-in-LDS copies for non-INT8 (CRUCIBLE_EXACT=1 / FP16) HC sites.
-  huff_bf16::Bf16HuffmanDeviceView fn_huff;  // [M * kStreams, kHidden]
-  huff_bf16::Bf16HuffmanDeviceView up_huff;  // [kWide, kRank] (superblocked)
-};
 
 struct Gdn {
   Lin qkv, z, out;

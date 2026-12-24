@@ -4,6 +4,7 @@
 
 #include "loop_adapter.h"
 #include "../gfx1151/common.h"
+#include "../model/flashnext/geometry.h"
 
 namespace crucible {
 

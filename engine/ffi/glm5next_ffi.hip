@@ -16,7 +16,7 @@
 #include "../layers/numerics.h"
 #include "../model/glm5next/gpu_state.h"
 #include "../model/glm5next/gpu_weights.h"
-#include "../serve/glm5next_reserved_frontiers.h"
+#include "glm5next_reserved_frontiers.h"
 #include "../runtime/batch_admission.h"
 #include "../runtime/draft_policy.h"
 #include "../runtime/prefill_checkpoints.h"

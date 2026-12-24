@@ -12,7 +12,7 @@
 #include <unistd.h>
 #include <vector>
 
-#include "../engine/exl3/static_layout.h"
+#include "../engine/model/flashnext/static_layout.h"
 #include "../engine/model/flashnext/ple_host.h"
 #include "../engine/model/flashnext/weight_validation.h"
 

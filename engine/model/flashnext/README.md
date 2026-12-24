@@ -8,7 +8,7 @@ Another model family adds `engine/model/<name>/`.
 - Named geometry and the model config (`geometry.h`, a leaf: any module may
   include it; it includes nothing).
 - Weights, tensor names and load (`model.h`), tensor checks
-  (`weight_validation.h`).
+  (`weight_validation.h`) and the metadata-only arena size (`static_layout.h`).
 - Model parts with their own rules: PLE rows on the host (`ple_host.h`), the
   MTP sidecar (`mtp_sidecar.h`), the vision encoder (`vision.h`), image
   request rules and mRoPE positions (`multimodal.h`).

@@ -91,11 +91,135 @@ inline void VerifyBase(const std::string& root) {
   for (int i=0;i<4;++i) Require(jobs[i].get()==kShardHash[i],"trunk base shard mismatch");
 }
 
-inline void CheckOption(const char* dir, bool exact) {
-  if (!dir) return;
-  Require(*dir, "empty CRUCIBLE_NEMO_TRUNK");
-  Require(!exact, "CRUCIBLE_NEMO_TRUNK requires non-exact inference");
+enum class NativePrefill : uint8_t {
+  kOff = 0,
+  kAll = 1,
+  kMx8 = 2,
+  kBf16 = 3,
+  kAllFp32Gdp = 4,
+};
+
+struct Option {
+  std::string dir;
+  NativePrefill native_prefill = NativePrefill::kOff;
+};
+
+inline constexpr std::string_view NativePrefillTag(NativePrefill mode) noexcept {
+  switch (mode) {
+    case NativePrefill::kOff: return {};
+    case NativePrefill::kAll: return "all";
+    case NativePrefill::kMx8: return "mx8";
+    case NativePrefill::kBf16: return "bf16";
+    case NativePrefill::kAllFp32Gdp: return "fp32_gdp";
+  }
+  return {};
 }
+
+inline constexpr bool NativePrefillNeedsMx8(NativePrefill mode) noexcept {
+  return mode == NativePrefill::kAll || mode == NativePrefill::kMx8 || mode == NativePrefill::kAllFp32Gdp;
+}
+
+inline constexpr bool NativePrefillNeedsBf16(NativePrefill mode) noexcept {
+  return mode == NativePrefill::kAll || mode == NativePrefill::kBf16 || mode == NativePrefill::kAllFp32Gdp;
+}
+
+inline constexpr uint64_t NativePrefillReservation(NativePrefill mode) noexcept {
+  // Exact native MXFP8 overlay is 1,271,660,544 B; BF16 Huffman GDP+routed+indexer is ~3.01 GB.
+  constexpr uint64_t kMx8Bytes = 1280ULL << 20;
+  constexpr uint64_t kBf16Bytes = 3200ULL << 20;
+  return (NativePrefillNeedsMx8(mode) ? kMx8Bytes : 0ULL) +
+         (NativePrefillNeedsBf16(mode) ? kBf16Bytes : 0ULL);
+}
+
+inline NativePrefill ParseNativePrefillValue(std::string_view opt) {
+  if (opt == "native_prefill" || opt == "native_prefill=all") return NativePrefill::kAll;
+  if (opt == "native_prefill=mx8") return NativePrefill::kMx8;
+  if (opt == "native_prefill=bf16") return NativePrefill::kBf16;
+  if (opt == "native_prefill=fp32_gdp") return NativePrefill::kAllFp32Gdp;
+  Require(false, "invalid CRUCIBLE_NEMO_TRUNK native_prefill option");
+  return NativePrefill::kOff;
+}
+
+inline Option ParseOption(const char* spec, bool exact) {
+  if (!spec) return {};
+  Require(*spec, "empty CRUCIBLE_NEMO_TRUNK");
+  Require(!exact, "CRUCIBLE_NEMO_TRUNK requires non-exact inference");
+  const std::string_view sv(spec);
+  if (sv == "native_prefill" || sv.starts_with("native_prefill=")) {
+    return {{}, ParseNativePrefillValue(sv)};
+  }
+  const size_t comma = sv.rfind(',');
+  if (comma != std::string_view::npos) {
+    const std::string_view right = sv.substr(comma + 1);
+    if (right == "native_prefill" || right.starts_with("native_prefill=")) {
+      const std::string_view left = sv.substr(0, comma);
+      Require(!left.empty(), "empty CRUCIBLE_NEMO_TRUNK directory or option");
+      return {std::string(left), ParseNativePrefillValue(right)};
+    }
+  }
+  return {std::string(sv), NativePrefill::kOff};
+}
+
+struct SpillIdentityParts {
+  std::string_view ckpt;
+  bool exact = false;
+  bool draft = false;
+  bool ablate_active = false;
+  bool ablate_req = false;
+  std::string_view ablate_sha;
+  bool bias_active = false;
+  std::string_view bias_sha;
+  bool reply_decode = false;
+  std::string_view trunk_digest;
+  std::string_view native_tag;
+  std::string_view draft_overlay_sha;
+};
+
+inline std::string FormatSpillIdentityKey(const SpillIdentityParts& p) {
+  std::string key = "nemochonk-kv-v2|ckpt=" + std::string(p.ckpt) +
+                    "|exact=" + (p.exact ? "1" : "0") +
+                    "|draft=" + (p.draft ? "1" : "0") + "|ablate=";
+  if (!p.ablate_active) key += "none";
+  else key += std::string(p.ablate_req ? "req:" : "proc:") + std::string(p.ablate_sha);
+  if (p.bias_active) key += "|router_bias=" + std::string(p.bias_sha);
+  if (!p.exact && p.reply_decode) key += "|reply=decode";
+  if (!p.trunk_digest.empty()) key += "|trunk=front-v1:" + std::string(p.trunk_digest);
+  if (!p.native_tag.empty()) key += "|native_prefill=" + std::string(p.native_tag);
+  if (p.draft && !p.draft_overlay_sha.empty()) key += "|draft_overlay=" + std::string(p.draft_overlay_sha);
+  return key;
+}
+
+inline void CheckOption(const char* dir, bool exact) { (void)ParseOption(dir, exact); }
+
+struct NativePrefillProfile {
+  double wide_ms = 0;
+  double pack_input_ms = 0;
+  double expand_mx8_ms = 0;
+  double expand_huff_ms = 0;
+  double tile_gdp_ms = 0;
+  double tile_dsa_ms = 0;
+  double tile_dense_ms = 0;
+  double tile_moe_wrap_ms = 0;
+  double fused_scan_ms = 0;
+  double dsa_attend_ms = 0;
+  double experts_ms = 0;
+  double other_ms = 0;
+  void Reset() noexcept { *this = {}; }
+  double Total() const noexcept {
+    return wide_ms + pack_input_ms + expand_mx8_ms + expand_huff_ms + tile_gdp_ms + tile_dsa_ms +
+           tile_dense_ms + tile_moe_wrap_ms + fused_scan_ms + dsa_attend_ms + experts_ms + other_ms;
+  }
+};
+
+struct NativePrefillState {
+  NativePrefill mode = NativePrefill::kOff;
+  bool decode = false;
+  // Default 0x0: sidecar expands during PanelExperts contend on UMA/L2 (+306 ms on 16K).
+  // Mask bits (bench/tuning): bit0=GDP wo/FusedScan, bit1=DSA wo/Attend, bit2=MoE up, bit3=MoE shared.
+  uint32_t overlap_mask = 0x0u;
+  int mx8_tile_min = 65;  // m <= 64 uses brief::LaunchDense (no DRAM tile expand); m >= 65 uses TileProduct
+  NativePrefillProfile* profile = nullptr;
+};
 
 struct Field {
   std::string key,dtype;

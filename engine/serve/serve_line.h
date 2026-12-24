@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstddef>
+#include <cstdio>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -16,6 +17,20 @@
 #include <unistd.h>
 
 namespace crucible {
+// A JSON string literal of value, for the lines that the serve writes.
+inline std::string JsonQuote(const std::string& value) {
+  std::string out = "\"";
+  for (const unsigned char c : value) {
+    if (c == '"' || c == '\\') { out += '\\'; out += c; }
+    else if (c < 32) {
+      char escaped[7];
+      std::snprintf(escaped, sizeof(escaped), "\\u%04x", c);
+      out += escaped;
+    } else out += c;
+  }
+  return out + '"';
+}
+
 inline constexpr size_t kServeLineFloorBytes = size_t(2) << 20;
 inline constexpr size_t kServeLineTokenBytes = 8;
 inline constexpr size_t kServeLineMarginBytes = size_t(1) << 20;

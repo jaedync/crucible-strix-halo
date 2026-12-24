@@ -89,7 +89,10 @@ void LaunchMoeSgStageModeModular(int R, int mode, int kr, int ks, const MoeSgSta
     std::abort();
   }
   switch (R) {
-    case 1: MoeSgStageModeLaunch<1, 0, 4, 6>(mode, a); break;
+    case 1:
+      if (a.top_k != kTopK) MoeSgStageModeLaunch<1, 0, 4, 6, true>(mode, a);
+      else MoeSgStageModeLaunch<1, 0, 4, 6, false>(mode, a);
+      break;
     case 2: MoeSgStageModeLaunch<2, 0, 4, 6>(mode, a); break;
     case 3: MoeSgStageModeLaunch<3, 0, 4, 6>(mode, a); break;
     case 4: MoeSgStageModeLaunch<4, 0, 4, 6>(mode, a); break;
