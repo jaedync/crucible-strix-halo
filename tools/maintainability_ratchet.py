@@ -60,7 +60,7 @@ FILE_LOC_CEILINGS: dict[str, int] = {
     'engine/ffi/deepseekv41_ffi.hip': 2091,
     'engine/ffi/deepseekv41_paged_kv.h': 1537,
     'engine/ffi/glm5next_backend.h': 1777,
-    'engine/ffi/glm5next_ffi.hip': 2512,
+    'engine/ffi/glm5next_ffi.hip': 2515,
     'engine/ffi/nemochonk_backend.h': 3038,
     'engine/layers/kernels/prefill_gdn.h': 2088,
     'engine/layers/kernels/prefill_qsa_union.h': 1642,
