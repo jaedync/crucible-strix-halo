@@ -352,7 +352,7 @@ void LedgerAddsConcurrentEngines() {
 
 // F4: two running engines share one daily limit. The completion of each write gives the count of all engines to the guard.
 void RunningEnginesShareTheDailyLimit() {
-  constexpr PoolClock kClock{0.0, 20261224, 40.0};
+  static constexpr PoolClock kClock{0.0, 20261224, 40.0};
   struct Engine {
     KvPagePool pool;
     KvPageSpillStore store;
