@@ -803,14 +803,16 @@ void FullDiskCountsOnlyFilesThatStay() {
     // With no .lock and no room for one, this removal takes one file.
     assert(UnheldBytes(root) == uint64_t(std::max(0, 3 - removed)) * kKvFile && siblings.Bytes() == UnheldBytes(root));
   }
-  {
-    // The other engine removes the folder itself while this removal is between its last try for a .lock and its walk.
+  for (const bool walk_fails : {false, true}) {
+    // The other engine removes the folder itself while this removal is between its last try for a .lock and its walk. The walk
+    // of a removed folder ends with no error (glibc) or gives ENOENT.
     const fs::path root = NewRoot("full-count-gone");
     const auto folder = Unused(root, KvFolder("other"), 4, 3000);
     auto siblings = Siblings(root);
     fs::remove(folder / ".lock");
     int tries = 0;
     openat_fault = [&](const char* name, int flags) {
+      if (walk_fails && tries == 3 && !std::strcmp(name, ".") && !fs::exists(folder)) return ENOENT;
       if (std::strcmp(name, ".lock") || !(flags & O_CREAT)) return 0;
       if (++tries == 3) fs::remove_all(folder);
       return ENOSPC;

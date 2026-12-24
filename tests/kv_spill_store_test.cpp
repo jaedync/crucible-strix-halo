@@ -60,6 +60,7 @@ extern "C" int renameat(int from, const char* old_name, int to, const char* name
 #include <memory>
 #include <random>
 #include <set>
+#include <stdexcept>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -406,6 +407,22 @@ void BusyLedgerLockDelaysTheCharge() {
   assert(Ledger(root) == Line(1, 5));
 }
 
+// A log that throws while bytes wait does not end the process at the stop.
+void LedgerStopSurvivesTheLog() {
+  const fs::path root = NewRoot("ledger-stop-log");
+  fs::create_directories(root / "kv_pages_v1");
+  const StateFd folder(::open((root / "kv_pages_v1").c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+  const StateFd lock = TakeLedgerLock(root);
+  int lines = 0;
+  {
+    KvWriteLedger ledger(folder.Get(), [&](const std::string&) { ++lines; throw std::runtime_error("log"); });
+    bool threw = false;
+    try { ledger.Charge(1, kPayload); } catch (const std::runtime_error&) { threw = true; }
+    assert(threw && lines == 1);
+  }
+  assert(lines == 2 && Ledger(root).empty());
+}
+
 // A ledger that cannot be read keeps its number: the charge waits and does not write a smaller one.
 void LedgerReadErrorKeepsTheCount() {
   const fs::path root = NewRoot("ledger-read-error");
@@ -462,7 +479,8 @@ int main(int argc, char** argv) {
       TEST(FailedReloadKeepsNewFile), TEST(ReloadDuringRenameLeavesNoPhantom), TEST(ReadErrorKeepsGoodFile),
       TEST(WrongFileLeaves), {"RandomReloadsKeepTheBooks", [] { for (uint32_t s = 1; s <= 12; ++s) RandomReloadsKeepTheBooks(s); }},
       TEST(LedgerAddsAllEngines), TEST(LedgerAddsConcurrentEngines), TEST(RunningEnginesShareTheDailyLimit), TEST(BusyLedgerLockDelaysTheCharge),
-      TEST(LedgerReadErrorKeepsTheCount), TEST(LedgerFollowsTheNewestDay), TEST(LedgerStagingNeverStays)};
+      TEST(LedgerReadErrorKeepsTheCount), TEST(LedgerFollowsTheNewestDay), TEST(LedgerStagingNeverStays),
+      TEST(LedgerStopSurvivesTheLog)};
 #undef TEST
   bool found = false;
   for (const auto& [name, test] : tests) {

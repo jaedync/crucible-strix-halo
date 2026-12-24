@@ -38,7 +38,12 @@ class KvWriteLedger {
   KvWriteLedger(int folder, std::function<void(const std::string&)> log) : folder_(folder), log_(std::move(log)) {}
   KvWriteLedger(const KvWriteLedger&) = delete;
   KvWriteLedger& operator=(const KvWriteLedger&) = delete;
-  ~KvWriteLedger() { Charge(pending_.day, 0); }  // the bytes that an error kept out of the file
+  ~KvWriteLedger() {
+    try {
+      Charge(pending_.day, 0);  // the bytes that an error kept out of the file
+    } catch (...) {  // no memory, or the log threw: the count loses these bytes, and the engine still stops cleanly
+    }
+  }
 
   // The start of an engine: the bytes of today that the file has.
   uint64_t Start(uint64_t today) {

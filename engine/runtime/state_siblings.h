@@ -401,7 +401,10 @@ class StateSiblings {
         ++folder.left_files;
       }
     }
-    if (walk) KeepRest(folder);
+    // Another engine can have removed the folder: then nothing is left. glibc ends such a walk with no error, and another
+    // C library can give ENOENT.
+    const bool gone = walk && ::fstat(at, &info) == 0 && info.st_nlink == 0;
+    if (walk && !gone) KeepRest(folder);
     return first ? first : walk;
   }
   // Opened for each use: another engine can make kv_pages_v1 after this one started.
