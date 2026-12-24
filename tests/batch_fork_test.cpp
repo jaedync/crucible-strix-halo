@@ -842,6 +842,7 @@ void TestWire() {
 
 }  // namespace
 
+#ifndef BATCH_FORK_TEST_LIBRARY  // tests/formal/sched-fork-pd/engine_rules_probe.cpp uses the fake engine only
 int main() {
   TestSiblingsEqualColdRuns();
   TestFirstTokenScoresAndExactMode();
@@ -860,3 +861,4 @@ int main() {
   TestWire();
   std::puts("batch_fork_test: all tests pass");
 }
+#endif
