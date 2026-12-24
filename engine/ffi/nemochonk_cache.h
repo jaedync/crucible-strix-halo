@@ -2,10 +2,20 @@
 #include "backend.h"
 #include "../model/nemochonk/model.h"
 #include "../model/nemochonk/vision_cache.h"
+#include "../runtime/sha256.h"
 #include <algorithm>
 #include <list>
 
 namespace crucible::nemochonk {
+inline StateTenant NemoNativePrefillTenant(const StateTenant& tenant, std::string_view tag) {
+  if (tag.empty()) return tenant;
+  static constexpr char kPrefix[] = "crucible-nemochonk-native-prefill-v1|";
+  Sha256 sha;
+  sha.Update(reinterpret_cast<const uint8_t*>(kPrefix), sizeof(kPrefix) - 1);
+  sha.Update(reinterpret_cast<const uint8_t*>(tag.data()), tag.size());
+  sha.Update(tenant.data(), tenant.size());
+  return sha.Digest();
+}
 inline std::vector<ImageInput> ToImageInputs(const std::vector<ffi::RequestImage>& src) {
   std::vector<ImageInput> out;
   out.reserve(src.size());

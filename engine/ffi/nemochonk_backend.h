@@ -1060,8 +1060,8 @@ class NemoSession final : public ffi::SessionBackend {
     // Legacy callers supplied only the closing delimiter. Fresh prompts always use native experts.
     return end ? PromptRoute{thinking, 0, end} : PromptRoute{thinking, n, n};
   }
-  static StateTenant CacheTenant(const ffi::OpenRequest& r) {
-    return r.ablate ? crucible::AblatedTenant(r.tenant) : r.tenant;
+  StateTenant CacheTenant(const ffi::OpenRequest& r) const {
+    return NemoNativePrefillTenant(r.ablate ? crucible::AblatedTenant(r.tenant) : r.tenant, model_.NativePrefillTag());
   }
   // The tenant of every page and state that depends on a row of this route. It covers the ablation,
   // any active thinking router bias sidecar digest, and the owner of the request too, because it
@@ -1074,7 +1074,7 @@ class NemoSession final : public ffi::SessionBackend {
   std::optional<StateTenant> ReplyTenant(const ffi::OpenRequest& r, const PromptRoute& route) const {
     if (!paged_ || !resume_ || !route.Routed() || !route.safe_prompt_tokens || r.cache_control == "bypass" ||
         !model_.ReusesRoutedReply()) return std::nullopt;
-    return RoutedTenant(r.tenant, route.thinking, model_.RouterBiasSha256());
+    return RoutedTenant(NemoNativePrefillTenant(r.tenant, model_.NativePrefillTag()), route.thinking, model_.RouterBiasSha256());
   }
   // Call before the rows are published.
   void NoteRoute(Slot& s, int row, bool routed) {

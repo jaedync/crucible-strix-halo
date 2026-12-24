@@ -509,6 +509,7 @@ engine/model/nemochonk/weights.h	engine/model/nemochonk/weights.h	model/nemochon
 engine/model/nemochonk/ops.h	engine/model/nemochonk/ops.h	model/nemochonk	Wide residual, normalization, router and activation operations.	Tests: tests/nemochonk/.
 engine/model/nemochonk/model.h	engine/model/nemochonk/model.h	model/nemochonk	Forward and speculative state interface.	Tests: tests/nemochonk/.
 engine/model/nemochonk/forward.h	engine/model/nemochonk/forward.h	model/nemochonk	Shared text and MTP forward schedule.	Tests: tests/nemochonk/.
+engine/model/nemochonk/native_prefill_forward.h	engine/model/nemochonk/native_prefill_forward.h	model/nemochonk	Opt-in native BF16 Huffman and MXFP8 TileProduct prefill schedule and stream overlap.	Tests: tests/nemochonk/test_native_prefill.hip.
 engine/model/nemochonk/batch_forward.h	engine/model/nemochonk/batch_forward.h	model/nemochonk	Batched draft, verification and commit across slots.	Tests: tests/nemochonk/.
 engine/model/nemochonk/batch_pass.h	engine/model/nemochonk/batch_pass.h	model/nemochonk	Row maps for packed decode and draft selection.	Tests: tests/nemochonk/.
 engine/model/nemochonk/batch_attention.h	engine/model/nemochonk/batch_attention.h	model/nemochonk	Per-row causal attention over independent KV caches.	Tests: tests/nemochonk/.
@@ -524,6 +525,7 @@ engine/model/nemochonk/kernels/sparse_decode.h	engine/model/nemochonk/kernels/sp
 engine/model/nemochonk/kernels/sparse_prompt.h	engine/model/nemochonk/kernels/sparse_prompt.h	model/nemochonk/kernels	Expert W2 prefill for few routes that skips exact zero activations.	Tests: tests/nemochonk/kernel_sparse_w2.hip.
 engine/model/nemochonk/kernels/short_prompt.h	engine/model/nemochonk/kernels/short_prompt.h	model/nemochonk/kernels	Expert W1 and dense prefill for few rows with weight reads in flight.	Tests: tests/nemochonk/kernel_batch_decode.hip and tests/nemochonk/kernel_g64.hip.
 engine/model/nemochonk/kernels/w2_layout.h	engine/model/nemochonk/kernels/w2_layout.h	model/nemochonk/kernels	Column-major expert W2 layout in the accumulation order of the dense kernel.	Tests: tests/nemochonk/kernel_sparse_w2.hip.
+engine/model/nemochonk/kernels/native_prefill.h	engine/model/nemochonk/kernels/native_prefill.h	model/nemochonk/kernels	Native lossless BF16 Huffman and MXFP8 TileProduct prefill kernels.	Tests: tests/nemochonk/test_native_prefill.hip.
 engine/model/nemochonk/fused_mixture.h	engine/model/nemochonk/fused_mixture.h	model/nemochonk	Fused expert routing, input preparation and mixture RMS normalization.	Tests: tests/nemochonk/test_ops.hip.
 engine/model/nemochonk/gpu_forward.h	engine/model/nemochonk/gpu_forward.h	model/nemochonk	GPU workspace, Huffman/MXFP8/MXFP4 dispatch, argmax, and DSA cache adapter.	Tests: tests/nemochonk/.
 engine/model/nemochonk/linear.h	engine/model/nemochonk/linear.h	model/nemochonk	CPU projection reference and HIP interface.	Tests: tests/nemochonk/.

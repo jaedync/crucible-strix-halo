@@ -337,11 +337,16 @@ class Network final : public Model {
  public:
   Network(const std::string& root, int capacity, bool vision = false,
           const std::string& draft_overlay = {}, const std::string& draft_overlay_sha256 = {},
-          bool raw_bf16 = false)
+          bool raw_bf16 = false,
+          std::optional<trunk::NativePrefill> native_prefill = std::nullopt,
+          bool load_native_head = false)
       : checkpoint_root_(root),
-        w_(root,capacity,exact_,vision,draft_overlay,draft_overlay_sha256,raw_bf16),
+        w_(root,capacity,exact_,vision,draft_overlay,draft_overlay_sha256,raw_bf16,native_prefill,load_native_head),
         plan_(w_), work_(sizeof(Workspace)),
         a_(reinterpret_cast<Workspace*>(work_.Data())), cap_(capacity) {
+#ifdef __HIPCC__
+    native_prefill_.mode = w_.NativePrefill();
+#endif
     slots_[0]=std::make_unique<SlotState>();
     Select(0);
     InitAblationArena();
@@ -417,6 +422,9 @@ class Network final : public Model {
   }
 #ifdef __HIPCC__
   const std::string& TrunkDigest() const { return w_.TrunkDigest(); }
+  std::string_view NativePrefillTag() const override { return trunk::NativePrefillTag(native_prefill_.mode); }
+  trunk::NativePrefillState& NativePrefillConfig() noexcept { return native_prefill_; }
+  const NativeOverlayBytes& NativeOverlay() const noexcept { return w_.NativeBytes(); }
 #endif
   bool SupportsPagedKv() const override { return true; }
   std::string SpillIdentityKey(bool draft) const override {
@@ -429,6 +437,7 @@ class Network final : public Model {
     if (!exact_ && !NeedsRebase()) key += "|reply=decode";
 #ifdef __HIPCC__
     if (!w_.TrunkDigest().empty()) key += "|trunk=front-v1:" + w_.TrunkDigest();
+    if (const auto tag = NativePrefillTag(); !tag.empty()) key += "|native_prefill=" + std::string(tag);
 #endif
     if (draft && !w_.DraftOverlaySha256().empty()) {
       key += "|draft_overlay=" + w_.DraftOverlaySha256();
@@ -1217,7 +1226,16 @@ class Network final : public Model {
 #ifdef __HIPCC__
   // Smaller spans keep the existing prompt and decode projections.
   bool UsePanels(int m) const { return !exact_ && m>=128; }
-  bool FuseDecode(int m) const { return !exact_ && !prefill_ && m<=gpu::kFusedRows; }
+  bool FuseDecode(int m) const { return !exact_ && !prefill_ && !native_prefill_.decode && m<=gpu::kFusedRows; }
+  bool NativeScopeActive() const noexcept;
+  bool UseNativeMx8(int m) const noexcept;
+  bool UseNativeBf16(int m) const noexcept;
+  void RunNativeGdpScan(const RecurrentWeights&, kernels::GdpRows, int, int, bool);
+  void NativeRecurrent(const RecurrentWeights&, int, int, bool);
+  void NativeAttention(const AttentionWeights&, int, int, int);
+  void NativeDense(const DenseWeights&, int, bool = false, uint16_t* = nullptr, bool = false, uint16_t* = nullptr);
+  void NativeMixture(const ExpertWeights&, int, bool);
+  void NativeHead(const float*, int, bool);
   // A shorter pass cannot amortize expanding the weights. Both paths
   // use the same ordered FP16 WMMA chain and output transform.
   bool TrunkPanels(int m) const { return !exact_ && m>=768; }
@@ -1495,6 +1513,7 @@ class Network final : public Model {
       return;
     }
     dflash_wide_logits_ = false;
+    if (!exact_ && native_prefill_.decode && plan_.head.words) return NativeHead(h, m, fetch);
     if (!exact_) {
       const auto* scores=TargetScores(h,a_->logits,m);
       gpu::SelectTarget(&a_->gpu,scores,m,selected_.data(),packets_.data(),slot_->race);
@@ -1596,7 +1615,7 @@ class Network final : public Model {
       gpu::WideDecode(a_->streams,{r.read,r.norm,y},second,write,wide_[i-1],mx,mid,m,mid_slots);
     } else if (!exact_ && i) {
       if (allow_panel && m%128==0 && i<kPattern.size() && kPattern[i]=='M' &&
-          (!plan_.layers[i].recurrent.sidecar.q || TrunkPanels(m))) {
+          (!plan_.layers[i].recurrent.sidecar.q || TrunkPanels(m) || UseNativeBf16(m))) {
         HIP_OK(kernels::ApplyWide<true>(nullptr,m,a_->packed_streams,{r.read,r.norm,y},second,write,wide_[i-1]));
         return true;
       }
@@ -1624,6 +1643,7 @@ class Network final : public Model {
 #endif
   void Recurrent(const RecurrentWeights& w, int m, int layer, [[maybe_unused]] bool input_panel) {
 #ifdef __HIPCC__
+    if (UseNativeBf16(m)) return NativeRecurrent(w, m, layer, input_panel);
     kernels::GdpRows io{};
     const bool compact=(w.sidecar.q ? TrunkPanels(m) : UsePanels(m)) && layer && !pass_ && !verifying_ &&
                        !fork_.Branched() && m%kernels::gdp_detail::kScanTile==0;
@@ -1717,6 +1737,7 @@ class Network final : public Model {
   void Attention(const AttentionWeights& w, int m, int pos, int layer,
                  [[maybe_unused]] const ExpertWeights* next=nullptr) {
 #ifdef __HIPCC__
+    if (!next && (UseNativeMx8(m) || UseNativeBf16(m))) return NativeAttention(w, m, pos, layer);
     if (next) {
       const bool draft=layer==kDsa;
       const bool routed=!draft && DynamicRouted(m);
@@ -1866,6 +1887,7 @@ class Network final : public Model {
   }
   void Dense(const DenseWeights& w, int m) {
 #ifdef __HIPCC__
+    if (UseNativeMx8(m)) return NativeDense(w, m);
     if (!exact_ && pass_ && m>=8 && w.w1.q8.bits==5 && w.w2.q8.bits==5) {
       // The shared W1 at eight rows still fits the two-column path better.
       if (m==8 && w.w1.n==kInner) Mx(a_->mid,Prepare(a_->x,m*kWidth),w.w1,m);
@@ -1915,6 +1937,7 @@ class Network final : public Model {
   }
   void Mixture(const ExpertWeights& w, int m, bool draft, [[maybe_unused]] bool shortcut_panel=false) {
 #ifdef __HIPCC__
+    if (!draft && (UseNativeBf16(m) || UseNativeMx8(m))) return NativeMixture(w, m, shortcut_panel);
     if (!draft && UsePanels(m)) {
       auto* packed=reinterpret_cast<uint16_t*>(shortcut_panel ? a_->shortcut : a_->gpu.prepared);
       if (!shortcut_panel) HIP_OK(kernels::g64::PackInput<kWidth>(a_->shortcut,packed,m));
@@ -1973,34 +1996,7 @@ class Network final : public Model {
     Buffer::Upload(a_->gpu.tokens,tokens.data(),tokens.size_bytes());
     gpu::EmbedRows<<<dim3(kWidth/256,tokens.size()),256>>>(dst,plan_.embedding,a_->gpu.tokens,streams);
   }
-  void Teach(std::span<const int> tokens, int pos, bool use_anchor) {
-    // Only the draft KV and index keys survive teacher forcing. Skip attention
-    // readout and the draft FFN, and project all committed predecessors together.
-    const int m = int(tokens.size());
-    if (!m) return;
-    if (FuseDecode(m)) {
-      if (m>1) Buffer::Upload(a_->gpu.tokens,tokens.data(),tokens.size_bytes());
-      gpu::DraftSource src{m>1 ? plan_.embedding : Embedding(tokens[0]),m>1 ? a_->gpu.tokens : nullptr,
-                           nullptr,a_->hidden,use_anchor ? slot_->Anchor() : nullptr};
-      return DecodeDraft(src,m,pos,nullptr);
-    }
-    Embed(a_->temp,tokens,1);
-    if (!override_rows_.empty())
-      gpu::ScatterEmbedOverrides(a_->temp, vision_ws_, override_rows_, override_embeds_, 1, use_anchor ? 0 : 1, m);
-    Norm(a_->temp,a_->temp,plan_.embed_norm,m);
-    if (!use_anchor) {
-      Buffer::Copy(a_->x,a_->hidden,m*kWidth*sizeof(float));
-    } else {
-      Buffer::Copy(a_->x,slot_->Anchor(),kWidth*sizeof(float));
-      if (m>1) Buffer::Copy(a_->x+kWidth,a_->hidden,(m-1)*kWidth*sizeof(float));
-    }
-    Norm(a_->x,a_->x,plan_.hidden_norm,m);
-    gpu::Concat<<<dim3(kWidth/256,m),256>>>(a_->concat,a_->temp,a_->x);
-    Mx(a_->residual,Prepare(a_->concat,m*2*kWidth),plan_.input,m);
-    Norm(a_->x,a_->residual,plan_.attention_norm,m);
-    Keys(plan_.draft_attention,Prepare(a_->x,m*kWidth),m);
-    slot_->kv[kDsa].StoreDraft(a_->k,a_->v,a_->ik,pos,m);
-  }
+  void Teach(std::span<const int> tokens, int pos, bool use_anchor);
 #endif
   void Draft(int token, const float* h, int pos) {
     Ops::Embed(a_->concat,Embedding(token),1);
@@ -2230,6 +2226,7 @@ class Network final : public Model {
   bool verifying_ = false, prefill_ = false, gdp_mapped_verify_ = false;
   gpu::VisionGpuWorkspace vision_ws_;
   trunk::Overlap sidecar_;
+  trunk::NativePrefillState native_prefill_{};
 #else
   CpuUnifiedKvSlab kv_slab_;
   Buffer scratch_;
@@ -2433,4 +2430,5 @@ class Network final : public Model {
 #ifdef __HIPCC__
 #include "batch_forward.h"
 #include "decode_forward.h"
+#include "native_prefill_forward.h"
 #endif

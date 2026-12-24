@@ -6947,4 +6947,43 @@ int main(int argc,char** argv) {
     unsetenv("CRUCIBLE_EXACT");
     std::puts("NemoChonk prefill checkpoints, LRU promotion, and exact-mode tests passed");
   }
+  {
+    // Native prefill StateTenant & SpillIdentityKey isolation: empty tag is identity; distinct tags isolate cleanly.
+    const crucible::StateTenant base{};
+    assert(NemoNativePrefillTenant(base, "") == base);
+    const auto t_all = NemoNativePrefillTenant(base, "all");
+    const auto t_fp32 = NemoNativePrefillTenant(base, "fp32_gdp");
+    const auto t_mx8 = NemoNativePrefillTenant(base, "mx8");
+    assert(t_all != base && t_fp32 != base && t_mx8 != base);
+    assert(t_all != t_fp32 && t_all != t_mx8 && t_fp32 != t_mx8);
+    const auto t_ablate = crucible::AblatedTenant(base);
+    assert(NemoNativePrefillTenant(t_ablate, "all") != t_all);
+
+    struct NativeTagMock final : HotPathPagedMock {
+      std::string tag;
+      explicit NativeTagMock(std::string t) : tag(std::move(t)) {}
+      std::string_view NativePrefillTag() const override { return tag; }
+      std::string SpillIdentityKey(bool draft) const override {
+        return Model::SpillIdentityKey(draft) + (tag.empty() ? "" : "|native_prefill=" + tag);
+      }
+    };
+    NativeTagMock m_stock(""), m_native("all");
+    assert(m_stock.SpillIdentityKey(false) != m_native.SpillIdentityKey(false));
+    NemoPagedOptions opts;
+    opts.kv_pool_pages = 32;
+    NemoSession s_stock(m_stock, 256, false, 64, true, 1, {}, opts);
+    NemoSession s_native(m_native, 256, false, 64, true, 1, {}, opts);
+    OpenRequest r;
+    r.ids.resize(70);
+    std::iota(r.ids.begin(), r.ids.end(), 10);
+    r.max_tokens = 1;
+    r.default_stop = false;
+    (void)RunTurn(s_stock, 1, r);
+    (void)RunTurn(s_native, 1, r);
+    assert(s_stock.PagePool()->PlanPrefix(base, r.ids).matched_nodes.size() == 1);
+    assert(s_stock.PagePool()->PlanPrefix(t_all, r.ids).matched_nodes.empty());
+    assert(s_native.PagePool()->PlanPrefix(t_all, r.ids).matched_nodes.size() == 1);
+    assert(s_native.PagePool()->PlanPrefix(base, r.ids).matched_nodes.empty());
+    std::puts("NemoChonk native prefill StateTenant and SpillIdentityKey isolation test passed");
+  }
 }

@@ -208,4 +208,33 @@ inline void Network::DecodeDraft(gpu::DraftSource src,int m,int pos,float* out) 
   DecodeMixture<4,true>(plan_.draft_experts,m);
   gpu::DraftResidual(a_->residual,a_->update,a_->routed,plan_.final_norm,out,nullptr,m);
 }
+
+inline void Network::Teach(std::span<const int> tokens, int pos, bool use_anchor) {
+  // Only the draft KV and index keys survive teacher forcing. Skip attention
+  // readout and the draft FFN, and project all committed predecessors together.
+  const int m = int(tokens.size());
+  if (!m) return;
+  if (FuseDecode(m)) {
+    if (m>1) Buffer::Upload(a_->gpu.tokens,tokens.data(),tokens.size_bytes());
+    gpu::DraftSource src{m>1 ? plan_.embedding : Embedding(tokens[0]),m>1 ? a_->gpu.tokens : nullptr,
+                         nullptr,a_->hidden,use_anchor ? slot_->Anchor() : nullptr};
+    return DecodeDraft(src,m,pos,nullptr);
+  }
+  Embed(a_->temp,tokens,1);
+  if (!override_rows_.empty())
+    gpu::ScatterEmbedOverrides(a_->temp, vision_ws_, override_rows_, override_embeds_, 1, use_anchor ? 0 : 1, m);
+  Norm(a_->temp,a_->temp,plan_.embed_norm,m);
+  if (!use_anchor) {
+    Buffer::Copy(a_->x,a_->hidden,m*kWidth*sizeof(float));
+  } else {
+    Buffer::Copy(a_->x,slot_->Anchor(),kWidth*sizeof(float));
+    if (m>1) Buffer::Copy(a_->x+kWidth,a_->hidden,(m-1)*kWidth*sizeof(float));
+  }
+  Norm(a_->x,a_->x,plan_.hidden_norm,m);
+  gpu::Concat<<<dim3(kWidth/256,m),256>>>(a_->concat,a_->temp,a_->x);
+  Mx(a_->residual,Prepare(a_->concat,m*2*kWidth),plan_.input,m);
+  Norm(a_->x,a_->residual,plan_.attention_norm,m);
+  Keys(plan_.draft_attention,Prepare(a_->x,m*kWidth),m);
+  slot_->kv[kDsa].StoreDraft(a_->k,a_->v,a_->ik,pos,m);
+}
 }  // namespace crucible::nemochonk
