@@ -1,0 +1,133 @@
+// SPDX-License-Identifier: Apache-2.0
+// Row selection of the native prefill DSA path: the causal score panel and the register-resident
+// select must give the same ID lists as the kernels of dsa.h, bit for bit.
+#include "kernel_fixture.h"
+#include "../../engine/model/nemochonk/kernels/native_select.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <random>
+#include <string>
+#include <vector>
+
+namespace k = crucible::nemochonk::kernels;
+namespace ns = crucible::nemochonk::kernels::native_select;
+using fixture::Buffer;
+
+namespace {
+
+constexpr int kPad = 64;
+constexpr uint8_t kCanary = 0xa5;
+
+template <class Fn>
+double MedianMs(Fn&& fn, int samples = 9) {
+  std::vector<double> t;
+  fn();
+  for (int i = 0; i < samples; ++i) {
+    NK_CHECK(hipDeviceSynchronize());
+    const auto start = std::chrono::steady_clock::now();
+    for (int j = 0; j < 4; ++j) fn();
+    NK_CHECK(hipDeviceSynchronize());
+    t.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count() / 4);
+  }
+  std::sort(t.begin(), t.end());
+  return t[t.size() / 2];
+}
+
+enum class Scores { kPlain, kTies, kSomeInvalid, kFewValid };
+
+bool CheckSelect(int queries, int context, int first, Scores kind, bool bench = false) {
+  std::mt19937 rng(100 + int(kind));
+  std::normal_distribution<float> normal;
+  std::vector<float> host(size_t(queries) * context);
+  for (float& x : host) {
+    x = normal(rng);
+    if (kind == Scores::kTies) x = std::round(x * 2.f) / 2.f;
+    if (kind == Scores::kSomeInvalid && rng() % 4 == 0) x = rng() % 2 ? NAN : -INFINITY;
+    if (kind == Scores::kFewValid && rng() % 8) x = NAN;
+  }
+  Buffer<float> scores(host);
+  Buffer<int> want(size_t(queries) * k::kDsaTopK), got(size_t(queries) * k::kDsaTopK + kPad);
+  NK_CHECK(hipMemset(got.ptr, kCanary, got.n * sizeof(int)));
+  const k::DsaBatch batch{queries, context, first};
+  NK_CHECK(k::launch_dsa_select(scores.ptr, want.ptr, batch, k::kDsaTopK, nullptr));
+  NK_CHECK(ns::LaunchSelect(scores.ptr, got.ptr, batch, k::kDsaTopK, nullptr));
+  NK_CHECK(hipDeviceSynchronize());
+  const auto a = want.Get(), b = got.Get();
+  bool ok = std::equal(a.begin(), a.end(), b.begin());
+  for (size_t i = a.size(); i < b.size(); ++i) ok &= unsigned(b[i]) == 0xa5a5a5a5u;
+  std::printf("CASE select queries=%d context=%d first=%d kind=%d IDs %s\n", queries, context, first, int(kind),
+              ok ? "identical" : "DIFFER  <-- over limit");
+  if (bench) {
+    const double old_ms = MedianMs([&] { NK_CHECK(k::launch_dsa_select(scores.ptr, want.ptr, batch, k::kDsaTopK, nullptr)); });
+    const double new_ms = MedianMs([&] { NK_CHECK(ns::LaunchSelect(scores.ptr, got.ptr, batch, k::kDsaTopK, nullptr)); });
+    std::printf("  BENCH select_ids=%.3f ms SelectRow=%.3f ms (%+.1f%%)\n", old_ms, new_ms, 100 * (new_ms / old_ms - 1));
+  }
+  return ok;
+}
+
+// The causal score panel must select the same rows as the full panel, for each batch of a pass.
+bool CheckCausalScores(int context) {
+  constexpr int kPass = 1536, kBatch = 512;
+  const int first = context - kPass;
+  std::mt19937 rng(11);
+  const auto finite = [&] {
+    const auto b = uint8_t(rng());
+    return (b & 0x7f) == 0x7f ? uint8_t(b ^ 1) : b;
+  };
+  std::vector<k::DsaIndexPage> pages((context + 63) / 64);
+  for (auto& page : pages) {
+    for (auto& row : page.k)
+      for (auto& b : row) b = finite();
+    for (float& s : page.scale) s = std::ldexp(1.f, -8 + int(rng() % 3));
+  }
+  std::vector<k::DsaIndexQuery> queries(kPass);
+  for (auto& query : queries) {
+    for (auto& row : query.q)
+      for (auto& b : row) b = finite();
+    for (float& w : query.weight) w = std::ldexp(float(int(rng() % 2001) - 1000), -20);
+  }
+  Buffer<k::DsaIndexPage> d_pages(pages);
+  Buffer<k::DsaIndexQuery> d_queries(queries);
+  Buffer<float> scores(size_t(kBatch) * context);
+  Buffer<int> ids(size_t(kBatch) * k::kDsaTopK);
+  Buffer<k::dsa_detail::IndexPanelF16> panels(k::dsa_panel_scratch_panels(context, kBatch));
+  bool ok = true;
+  std::vector<std::vector<int>> want;
+  for (const bool causal : {false, true})
+    for (int r = 0; r < kPass; r += kBatch) {
+      k::DsaBatch batch{kBatch, context, first + r};
+      if (causal) {
+        NK_CHECK(ns::LaunchCausalScores(d_queries.ptr + r, d_pages.ptr, scores.ptr, batch, panels.ptr, r == 0, nullptr));
+        batch = ns::CausalBatch(batch);
+      } else {
+        NK_CHECK(k::launch_dsa_panel_scores_f16(d_queries.ptr + r, d_pages.ptr, scores.ptr, batch, panels.ptr, r == 0, nullptr));
+      }
+      NK_CHECK(k::launch_dsa_select(scores.ptr, ids.ptr, batch, k::kDsaTopK, nullptr));
+      NK_CHECK(hipDeviceSynchronize());
+      if (causal) ok &= ids.Get() == want[size_t(r / kBatch)];
+      else want.push_back(ids.Get());
+    }
+  std::printf("CASE causal_scores context=%d passes=%d IDs %s\n", context, kPass / kBatch, ok ? "identical" : "DIFFER  <-- over limit");
+  return ok;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  const bool bench = argc > 1 && std::string(argv[1]) == "--bench";
+  bool ok = true;
+  for (int context : {8192, 5001, 3000}) ok &= CheckCausalScores(context);
+  for (const auto kind : {Scores::kPlain, Scores::kTies, Scores::kSomeInvalid, Scores::kFewValid}) {
+    ok &= CheckSelect(40, 4100, 4060, kind);
+    ok &= CheckSelect(33, 16381, 16300, kind);
+    ok &= CheckSelect(9, 32768, 32760, kind);
+    ok &= CheckSelect(70, 5000, 0, kind);
+  }
+  ok &= CheckSelect(512, 8192, 7680, Scores::kPlain, bench);
+  ok &= CheckSelect(512, 16384, 15872, Scores::kPlain, bench);
+  std::printf(ok ? "ALL SELECT CHECKS PASSED\n" : "SELECT CHECKS FAILED\n");
+  return ok ? 0 : 1;
+}
