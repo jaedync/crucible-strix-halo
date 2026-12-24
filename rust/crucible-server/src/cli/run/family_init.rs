@@ -1,7 +1,7 @@
 //! Family detection, checkpoint config inspection, and family-gated CLI flag validation for `cli::run`.
 use super::{Early, Family, Main};
 use crate::cli::argparse::Arg;
-use crate::cli::family::{detect_family, format_family_list, FamilyId};
+use crate::cli::family::{detect_family, format_family_list, FamilyId, StartupSetup};
 use crate::cli::formats;
 use crate::cli::options::{normalize_path, Args};
 use crate::cli::startup::{Flow, Startup};
@@ -44,7 +44,7 @@ pub(in crate::cli) fn validate_family_flags(family: FamilyId, args: &Args) -> Re
     if args.str("state_dir").is_some() && !caps.supports_state_dir {
         return Err(format!("--state-dir is not supported for {} checkpoints", family.display_name()));
     }
-    if family == FamilyId::Hy4 && args.int("mtp_window").is_some_and(|v| v != 0) {
+    if !family.sched_policy().forwards_mtp_window_flag && args.int("mtp_window").is_some_and(|v| v != 0) {
         return Err("--mtp-window must be 0 or omitted for Hy4-flash checkpoints (Hy4-flash has no draft head)".into());
     }
     Ok(())
@@ -100,22 +100,6 @@ fn validate_nemo_overlay_and_trunk<S: Startup>(
         args.set("trunk", Arg::Str(trunk));
     }
     Ok(())
-}
-
-fn read_family_native_positions<S: Startup>(
-    m: &mut Main<S>,
-    family_id: FamilyId,
-    ckpt: &Path,
-) -> Result<i64, Early> {
-    let default_pos = family_id.caps().default_native_positions;
-    match family_id {
-        FamilyId::DeepseekV41 => Ok(formats::deepseekv41_config(ckpt).map_err(|msg| m.error(&msg))?.max_position_embeddings),
-        FamilyId::Glm => Ok(formats::glm5next_config(ckpt).map_err(|msg| m.error(&msg))?.max_position_embeddings),
-        FamilyId::Inkling => Ok(formats::inkling2_config(ckpt).map_err(|msg| m.error(&msg))?.max_position_embeddings),
-        FamilyId::MuseGlimmer => Ok(formats::muse_glimmer_config(ckpt).map_err(|msg| m.error(&msg))?.max_position_embeddings),
-        FamilyId::Qwen4Dense => Ok(formats::qwen4_dense_config(ckpt).map_err(|msg| m.error(&msg))?.max_position_embeddings),
-        _ => Ok(default_pos),
-    }
 }
 
 fn configure_nemochonk_startup<S: Startup>(m: &mut Main<S>, args: &mut Args, ckpt: &Path) -> Result<(), Early> {
@@ -203,6 +187,7 @@ pub(super) fn hy4_start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<
     let ckpt = m.fs(&checkpoint);
     let family_id = detect_family(&ckpt);
     let caps = family_id.caps();
+    let policy = family_id.startup_policy();
     // Direct crucible-server starts bypass zero_config. Resolve omitted --mtp-window from the family table.
     if args.int("mtp_window").is_none() {
         args.set("mtp_window", Arg::Int(caps.default_mtp_window));
@@ -210,14 +195,14 @@ pub(super) fn hy4_start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<
     let k4mc = formats::is_k4mc(&ckpt);
     let engram = args.str("hy4_engram");
     let view = args.str("hy4_view");
-    if (engram.is_some() || view.is_some()) && !(k4mc && family_id == FamilyId::Hy4) {
+    if (engram.is_some() || view.is_some()) && !(k4mc && policy.accepts_pack_options) {
         return Err(
             m.error("--hy4-engram and --hy4-view are for a K4-MC pack (crucible_pack.json format hy4-exl3-mc) only")
         );
     }
-    validate_nemo_overlay_and_trunk(m, args, family_id == FamilyId::NemoChonk)?;
+    validate_nemo_overlay_and_trunk(m, args, policy.accepts_trunk_options)?;
     // Parse family-specific config.json before applying engine/name defaults.
-    let native_positions = read_family_native_positions(m, family_id, &ckpt)?;
+    let native_positions = family_id.read_max_positions(&ckpt).map_err(|msg| m.error(&msg))?;
     validate_family_flags(family_id, args).map_err(|msg| m.error(&msg))?;
     let path_text = |p: PathBuf| normalize_path(&p.to_string_lossy());
     if args.get("engine").is_none() {
@@ -229,19 +214,19 @@ pub(super) fn hy4_start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<
         }
     }
     let mut hy4_engine_options = vec![];
-    match family_id {
-        FamilyId::NemoChonk => configure_nemochonk_startup(m, args, &ckpt)?,
-        FamilyId::Inkling => {
+    match policy.setup {
+        StartupSetup::CheckedLayout => configure_nemochonk_startup(m, args, &ckpt)?,
+        StartupSetup::RoutedPrefill => {
             if let Some(rows) = args.int("prefill") {
                 let env = m.s.env("CRUCIBLE_MOE_TOP_K");
                 let k = crate::cli::moe_fit::routing_k(args.int("moe_top_k"), env.as_deref());
                 args.set("prefill", Arg::Int(crate::cli::moe_fit::inkling_prefill(rows, k)));
             }
         }
-        FamilyId::Hy4 => {
+        StartupSetup::SingleSlot => {
             hy4_engine_options = configure_hy4_startup(m, args, k4mc, engram, view)?;
         }
-        _ => {}
+        StartupSetup::Common => {}
     }
     Ok(Family { model: family_id, hy4_engine_options, native_positions })
 }
