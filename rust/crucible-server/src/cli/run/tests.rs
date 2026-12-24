@@ -455,6 +455,7 @@ struct SpyStartup {
     write_budget: Option<i64>,
     backend_log_prefix_cache: Option<bool>,
     backend_paged_kv_pool: Option<bool>,
+    tokenizer_reuses_pieces: Option<bool>,
     backend_session_replay: Option<bool>,
     vision_family: Option<String>,
     vision_max_pixels: Option<i64>,
@@ -481,6 +482,7 @@ impl SpyStartup {
             write_budget: None,
             backend_log_prefix_cache: None,
             backend_paged_kv_pool: None,
+            tokenizer_reuses_pieces: None,
             backend_session_replay: None,
             vision_family: None,
             vision_max_pixels: None,
@@ -538,7 +540,10 @@ impl Startup for SpyStartup {
     fn restore_stop(&mut self, _old: &Self::Obj) -> R<()> { Ok(()) }
     fn draft_capture(&mut self, _call: Call<Self::Obj>) -> R<Self::Obj> { Ok("cap") }
     fn capture_mode(&mut self, _capture: &Self::Obj) -> R<String> { Ok("counts".into()) }
-    fn tokenizer(&mut self, _call: Call<Self::Obj>) -> R<Self::Obj> { Ok("tok") }
+    fn tokenizer(&mut self, call: Call<Self::Obj>) -> R<Self::Obj> {
+        self.tokenizer_reuses_pieces = Some(super::super::native_tokenizer::pieces::reuse_in(&call));
+        Ok("tok")
+    }
     fn serial_backend(&mut self, call: Call<Self::Obj>) -> R<Self::Obj> { self.batched_backend(call) }
     fn batched_backend(&mut self, call: Call<Self::Obj>) -> R<Self::Obj> {
         let int = |v: Option<&A<Self::Obj>>| match v { Some(A::V(Value::Int(n))) => Some(*n), _ => None };
@@ -1872,6 +1877,39 @@ fn deepseek_and_glm_zero_cache_thread_paged_kv_pool_to_batch_backend() {
     assert_eq!(spy.cache_mib, Some(0));
     assert_eq!(spy.backend_paged_kv_pool, Some(true));
     assert_eq!(spy.backend_session_replay, Some(true));
+}
+
+#[test]
+fn the_tokenizer_reuses_pieces_where_the_engine_can_continue_a_conversation() {
+    const QWEN4: &str = r#"{"model_type":"qwen4_moe","hidden_size":2048}"#;
+    const DSV41: &str = r#"{"model_type":"deepseek_v41","text_config":{"model_type":"deepseek_v41_text"}}"#;
+    const GLM5: &str = r#"{"model_type":"glm5_next","text_config":{"model_type":"glm5_next_text"}}"#;
+    const MUSE: &str = r#"{"model_type":"muse_glimmer","text_config":{"model_type":"muse_glimmer_text"}}"#;
+    const INKLING: &str = r#"{"model_type":"inkling2_loop","eos_token_id":200006}"#;
+    let off: &[&str] = &["--conversation-cache-mib", "0"];
+    // (family, config, options, the paged pool is on without host snapshots, pieces)
+    for (tag, cfg, extra, pool_only, pieces) in [
+        ("flashnext", r#"{"model_type":"qwen4_exp"}"#, &[] as &[&str], true, true),
+        ("qwen4", QWEN4, &[], true, true),
+        ("qwen4-serial", QWEN4, &["--serial"], false, true),
+        ("qwen4-serial-off", QWEN4, &["--serial", "--conversation-cache-mib", "0"], false, false),
+        ("dsv41", DSV41, off, true, true),
+        ("glm5", GLM5, off, true, true),
+        ("muse", MUSE, &[], false, true),
+        ("muse-off", MUSE, off, false, false),
+        ("inkling", INKLING, &[], false, false),
+        ("inkling-cache", INKLING, &["--conversation-cache-mib", "2048"], false, true),
+        ("hy4", r#"{"model_type":"hy_v4_flash"}"#, &[], false, false),
+    ] {
+        let dir = Scratch::new(&format!("pieces-{tag}"));
+        std::fs::write(dir.0.join("config.json"), cfg).unwrap();
+        let mut argv = vec!["crucible".into(), dir.0.to_string_lossy().into_owned(), "--no-update-check".into()];
+        argv.extend(extra.iter().map(|s| s.to_string()));
+        let mut spy = SpyStartup::new(argv);
+        assert_eq!(main(&mut spy), Flow::Return(0), "{tag}: {}", spy.stderr);
+        assert_eq!(spy.cache_mib == Some(0) && spy.backend_paged_kv_pool == Some(true), pool_only, "{tag}");
+        assert_eq!(spy.tokenizer_reuses_pieces, Some(pieces), "{tag}");
+    }
 }
 
 #[test]
