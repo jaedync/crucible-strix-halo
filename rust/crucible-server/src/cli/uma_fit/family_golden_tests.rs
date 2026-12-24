@@ -2,7 +2,10 @@
 //!
 //! The digests come from the code before the family policy table (980af4f). To find a changed value, set
 //! `CRUCIBLE_UMA_GOLDEN_DIR` to a folder, run this test before and after the change, and compare the files.
+use super::dsv41_sidecar::hex_digest;
 use super::*;
+use sha2::{Digest, Sha256};
+use std::path::PathBuf;
 
 const GIB: u64 = BYTES_PER_GIB;
 
