@@ -130,7 +130,7 @@ void CheckSilu() {
     std::fprintf(stderr, "FAIL QuickSilu differs for %u inputs\n", bad);
     std::exit(1);
   }
-  std::printf("PASS QuickSilu bitwise parity for each finite float\n");
+  std::printf("PASS QuickSilu bitwise parity for each finite float outside (-88.73, -87.33)\n");
 }
 
 void RunParity(bool include_large) {

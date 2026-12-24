@@ -3,7 +3,8 @@
 //
 // ScanWholeHead512 gives one head to one workgroup. Then 24 workgroups run on 20 WGPs: four WGPs get two heads and
 // the others wait for them. Here a head is four units of 16 value rows, so 96 equal units share the WGPs.
-// Each value row keeps its operations and their order, so the output and the state keep their bits.
+// Each value row keeps its operations and their order, so the output and the state keep their bits. The one
+// exception is a SiLU input in (-88.73, -87.33): see QuickSilu.
 #pragma once
 
 #include "native_scan.h"
@@ -386,7 +387,8 @@ static __global__ void __launch_bounds__(128)
 
 }  // namespace ring_detail
 
-// Same contract and output bits as LaunchScanPanel. ring_memory holds ScanRing::kFloats floats.
+// Same contract as LaunchScanPanel, and the same output bits except for the SiLU range that QuickSilu names.
+// ring_memory holds ScanRing::kFloats floats.
 template <bool Compact = true>
 inline hipError_t LaunchScanRing(hipStream_t stream, int rows, GdpWeights w, GdpRows io, uint16_t* panel_out,
                                  GdpState state, float* ring_memory) {

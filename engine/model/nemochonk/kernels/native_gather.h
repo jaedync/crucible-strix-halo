@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// Native prefill DSA gather with loads ahead of their use. Bitwise equal to GatherAttentionFp8Compact.
+// Native prefill DSA gather with loads ahead of their use. The panel is bitwise equal to the one that
+// GatherAttentionFp8Compact gives.
 //
 // That kernel loads the values of each 16-row subtile after the sums of the subtile before it: eight
 // dependent loads and 16 barriers for each 128 rows. Here, the keys and values of a block load during the
