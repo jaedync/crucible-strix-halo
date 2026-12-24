@@ -890,6 +890,9 @@ pub fn format_family_list(predicate: impl Fn(&FamilyCapabilities) -> bool) -> St
 }
 
 #[cfg(test)]
+mod golden_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::HashSet;

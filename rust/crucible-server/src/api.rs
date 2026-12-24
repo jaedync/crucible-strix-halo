@@ -1,4 +1,6 @@
 //! server/api.py: validate the supported OpenAI request subset before any engine work.
+#[cfg(test)]
+mod golden_tests;
 pub(crate) mod sampling;
 use crate::ablation;
 use crate::error::ApiError;

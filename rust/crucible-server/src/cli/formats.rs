@@ -2173,6 +2173,9 @@ pub fn context_body_mib(context: i64) -> i64 {
 }
 
 #[cfg(test)]
+mod golden_tests;
+
+#[cfg(test)]
 mod tests {
     //! Mirrors the helper tests of server/tests/test_hy4_start.py (GenerationDefaultsTest, K4McStartTest's reads).
     use super::*;

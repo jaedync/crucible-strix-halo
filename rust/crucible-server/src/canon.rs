@@ -86,6 +86,12 @@ const VERIFIED: &[FamilyRecipe] = &[
     }),
 ];
 
+/// The recipe of an architecture without the checks against a running engine.
+#[cfg(test)]
+pub(crate) fn test_recipe(arch: &str) -> Option<Recipe> {
+    VERIFIED.iter().find(|(family, _)| *family == arch).map(|(_, recipe)| recipe())
+}
+
 pub(crate) fn verified(limits: &SamplingLimits, backend: &dyn Backend, tokenizer: &dyn Tokenizer) -> Option<Recipe> {
     let arch = limits.arch.as_deref()?;
     let (_, recipe) = VERIFIED.iter().find(|(family, _)| *family == arch)?;
