@@ -1,0 +1,379 @@
+{
+  "spec": "store.qnt",
+  "quint": "0.33.1",
+  "invariants": [
+    "committedPagesStay",
+    "entriesHaveFiles",
+    "filesAreCounted",
+    "capHolds",
+    "oneCompletion",
+    "successMeansRecorded",
+    "reloadIsVerified",
+    "pruneKeepsLivePages",
+    "keptCheckpointIsChecked",
+    "noOrphanStaging",
+    "stopFinishesJobs"
+  ],
+  "syncCommit": "c3cc77a",
+  "covers": [
+    {
+      "path": "engine/runtime/kv_spill_io.h",
+      "what": "KvPageSpillStore: constructor, destructor, Enqueue, DrainCompleted, HasPending, HasPage, TryReloadPage, ReloadFile, ReadVerifiedFile, RemoveDiskEntry, TouchDiskEntry, WriteVerifiedFile, RecordDiskEntryLocked, EnforceDiskCapLocked, WorkerLoop"
+    },
+    {
+      "path": "engine/runtime/kv_spill_policy.h",
+      "what": "PruneOrphanedOffGridCheckpoints, KvSpillWriter::Evicted, the order of HasPendingPage and HasPage in KvSpillWriter::Proven"
+    }
+  ],
+  "checks": [
+    {
+      "name": "code",
+      "why": "The code as it is, with read errors on good files. Every property holds.",
+      "replace": [
+        {
+          "from": "pure val READ_CAN_FAIL = false",
+          "to": "pure val READ_CAN_FAIL = true"
+        }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "faithful",
+      "why": "Finding F3. A failed reload removes the entry and the file that have the name at that time, so it can remove the page that the worker wrote after the read began.",
+      "expect": {
+        "violates": "committedPagesStay"
+      },
+      "replace": [
+        {
+          "from": "pure val FIX_REMOVE = true",
+          "to": "pure val FIX_REMOVE = false"
+        },
+        {
+          "from": "pure val FIX_READ_ERROR = true",
+          "to": "pure val FIX_READ_ERROR = false"
+        }
+      ]
+    },
+    {
+      "name": "faithful-phantom",
+      "why": "Finding F3. A failed reload removes the entry and the file that have the name at that time, so it can remove the page that the worker wrote after the read began. Between the rename and the record, the result is an entry with no file.",
+      "expect": {
+        "violates": "entriesHaveFiles"
+      },
+      "replace": [
+        {
+          "from": "pure val FIX_REMOVE = true",
+          "to": "pure val FIX_REMOVE = false"
+        },
+        {
+          "from": "pure val FIX_READ_ERROR = true",
+          "to": "pure val FIX_READ_ERROR = false"
+        }
+      ]
+    },
+    {
+      "name": "faithful-healthy-disk",
+      "why": "Finding F3 with no damaged file: the cap evicts the old copy between the lookup and the open.",
+      "replace": [
+        {
+          "from": "pure val FIX_REMOVE = true",
+          "to": "pure val FIX_REMOVE = false"
+        },
+        {
+          "from": "pure val FIX_READ_ERROR = true",
+          "to": "pure val FIX_READ_ERROR = false"
+        },
+        {
+          "from": "pure val MAX_ROT = 1 ",
+          "to": "pure val MAX_ROT = 0 "
+        }
+      ],
+      "expect": {
+        "violates": "committedPagesStay"
+      }
+    },
+    {
+      "name": "fix-f3",
+      "why": "With the fix of F3: the rename and the record are one critical section, and a failed read removes only the entry that it began with. Every property holds.",
+      "replace": [
+        {
+          "from": "pure val FIX_READ_ERROR = true",
+          "to": "pure val FIX_READ_ERROR = false"
+        }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "read-error",
+      "base": "fix-f3",
+      "why": "Finding F6. A read that fails on a good file (for example EMFILE) removes the page. The fix of F3 does not help.",
+      "replace": [
+        {
+          "from": "pure val READ_CAN_FAIL = false",
+          "to": "pure val READ_CAN_FAIL = true"
+        }
+      ],
+      "expect": {
+        "violates": "committedPagesStay"
+      }
+    },
+    {
+      "name": "fix-f6",
+      "base": "read-error",
+      "why": "With also the fix of F6: a read error removes nothing. Every property holds.",
+      "replace": [
+        {
+          "from": "pure val FIX_READ_ERROR = false",
+          "to": "pure val FIX_READ_ERROR = true"
+        }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "fix-f3-f6-wide",
+      "base": "fix-f6",
+      "why": "Both fixes with 3 keys and room for 2 files, so both parts of the LRU hold a file.",
+      "replace": [
+        {
+          "from": "pure val KEYS = Set(\"A\", \"B\")",
+          "to": "pure val KEYS = Set(\"A\", \"B\", \"C\")"
+        },
+        {
+          "from": "pure val CAP = 1 ",
+          "to": "pure val CAP = 2 "
+        }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "mutant-start-forgets-files",
+      "base": "fix-f6",
+      "mirrors": "kv_spill_io.h:1058-1064 without the map entries: a start keeps the files and does not list them",
+      "replace": [
+        {
+          "from": "up' = true, lru' = { ...q, gone: Set() },",
+          "to": "up' = true, lru' = EMPTY,"
+        }
+      ],
+      "expect": {
+        "violates": "committedPagesStay"
+      }
+    },
+    {
+      "name": "mutant-failed-reload-keeps-entry",
+      "base": "fix-f6",
+      "mirrors": "kv_spill_io.h:1174 without disk_map_.erase(it)",
+      "replace": [
+        {
+          "from": "else if (removes) drop(lru, c.key) else lru",
+          "to": "else lru"
+        }
+      ],
+      "expect": {
+        "violates": "entriesHaveFiles"
+      }
+    },
+    {
+      "name": "mutant-no-digest-check",
+      "base": "fix-f3",
+      "mirrors": "kv_spill_io.h:1240-1243 without the SHA-256 compare",
+      "replace": [
+        {
+          "from": "val verified = c.got == \"good\"",
+          "to": "val verified = c.got != \"none\""
+        }
+      ],
+      "expect": {
+        "violates": "reloadIsVerified"
+      }
+    },
+    {
+      "name": "mutant-success-without-write",
+      "base": "fix-f3",
+      "mirrors": "kv_spill_io.h:1279 with ok = true for each job",
+      "replace": [
+        {
+          "from": "done.append({ id: w.id, ok: w.ok })",
+          "to": "done.append({ id: w.id, ok: true })"
+        }
+      ],
+      "expect": {
+        "violates": "successMeansRecorded"
+      }
+    },
+    {
+      "name": "mutant-release-ignores-pending-spills",
+      "base": "fix-f3",
+      "mirrors": "qwen4_kv_pool.h:1212-1222: the controller frees each spilling page at the drain, also one whose write is still pending",
+      "replace": [
+        {
+          "from": "freed' = freed.union(done.indices().map(i => done[i].id))",
+          "to": "freed' = 1.to(nextId - 1)"
+        }
+      ],
+      "expect": {
+        "violates": "oneCompletion"
+      }
+    },
+    {
+      "name": "mutant-page-before-pending",
+      "base": "fix-f3",
+      "mirrors": "kv_spill_policy.h:45 with HasPage before HasPendingPage",
+      "replace": [
+        {
+          "from": "pure val PENDING_FIRST = true ",
+          "to": "pure val PENDING_FIRST = false "
+        }
+      ],
+      "expect": {
+        "violates": "pruneKeepsLivePages"
+      }
+    },
+    {
+      "name": "mutant-pending-ignores-write-in-progress",
+      "base": "fix-f3",
+      "mirrors": "kv_spill_io.h:837 without the writing_ test",
+      "replace": [
+        {
+          "from": "(x.pc != \"wait\" and x.pc != \"exit\" and x.key == k) or",
+          "to": "false or"
+        }
+      ],
+      "expect": {
+        "violates": "pruneKeepsLivePages"
+      }
+    },
+    {
+      "name": "mutant-no-recheck",
+      "base": "fix-f3",
+      "mirrors": "kv_spill_policy.h:46 without `prune_recheck = true`",
+      "replace": [
+        {
+          "from": "ckpt' = if (seen) \"check\" else \"none\"",
+          "to": "ckpt' = if (seen) \"clean\" else \"none\""
+        }
+      ],
+      "expect": {
+        "violates": "keptCheckpointIsChecked"
+      }
+    },
+    {
+      "name": "mutant-full-disk-leaves-staging",
+      "base": "fix-f3",
+      "mirrors": "kv_spill_io.h:1210 without unlinkat",
+      "replace": [
+        {
+          "from": "staged' = if (room) staged else staged.exclude(Set(w.key))",
+          "to": "staged' = staged"
+        }
+      ],
+      "expect": {
+        "violates": "noOrphanStaging"
+      }
+    },
+    {
+      "name": "mutant-restart-leaves-staging",
+      "base": "fix-f3",
+      "mirrors": "kv_spill_io.h:1036-1039 without unlinkat",
+      "replace": [
+        {
+          "from": "staged' = Set(),\n      up' = true, lru'",
+          "to": "staged' = staged,\n      up' = true, lru'"
+        }
+      ],
+      "expect": {
+        "violates": "noOrphanStaging"
+      }
+    },
+    {
+      "name": "mutant-record-skips-cap",
+      "base": "fix-f3",
+      "mirrors": "kv_spill_io.h:1126 without EnforceDiskCapLocked(bytes)",
+      "replace": [
+        {
+          "from": "push(enforce(drop(q, k), 1), k)",
+          "to": "push(drop(q, k), k)"
+        }
+      ],
+      "expect": {
+        "violates": "capHolds"
+      }
+    },
+    {
+      "name": "mutant-eviction-leaves-file",
+      "base": "fix-f3",
+      "mirrors": "kv_spill_io.h:1105 without unlinkat",
+      "replace": [
+        {
+          "from": "file' = KEYS.mapBy(k => if (q.gone.contains(k)) \"none\" else renamed.get(k))",
+          "to": "file' = renamed"
+        }
+      ],
+      "expect": {
+        "violates": "filesAreCounted"
+      }
+    },
+    {
+      "name": "mutant-stop-drops-queue",
+      "base": "fix-f3",
+      "mirrors": "kv_spill_io.h:1252 with `if (stop_) return`",
+      "replace": [
+        {
+          "from": "    queue.length() == 0,\n",
+          "to": ""
+        }
+      ],
+      "expect": {
+        "violates": "stopFinishesJobs"
+      }
+    },
+    {
+      "name": "traces-base",
+      "why": "The variant that makes the conformance traces: the code as it is with 3 keys, room for 2 files, and one process with no kill. The check shows that a reload can meet a rename.",
+      "replace": [
+        {
+          "from": "pure val KEYS = Set(\"A\", \"B\")",
+          "to": "pure val KEYS = Set(\"A\", \"B\", \"C\")"
+        },
+        {
+          "from": "pure val CAP = 1 ",
+          "to": "pure val CAP = 2 "
+        },
+        {
+          "from": "pure val MAX_JOBS = 3 ",
+          "to": "pure val MAX_JOBS = 6 "
+        },
+        {
+          "from": "pure val CAN_CRASH = true",
+          "to": "pure val CAN_CRASH = false"
+        },
+        {
+          "from": "pure val READ_CAN_FAIL = false",
+          "to": "pure val READ_CAN_FAIL = true"
+        }
+      ],
+      "expect": {
+        "violates": "witnessReadDuringRename"
+      }
+    }
+  ],
+  "traces": {
+    "check": "traces-base",
+    "out": "store.itf.jsonl.gz",
+    "n": 120,
+    "steps": 60,
+    "seed": "0x5eed",
+    "witnesses": [
+      "witnessReadDuringRename",
+      "witnessReadOfEvicted",
+      "witnessBadRemoved",
+      "witnessNoSpace",
+      "witnessPruneDrops",
+      "witnessPruneKeepsDisk",
+      "witnessPromoted",
+      "witnessFullMap",
+      "witnessReadError",
+      "witnessNewerFileStays"
+    ]
+  }
+}

@@ -1,0 +1,151 @@
+{
+  "spec": "ledger.qnt",
+  "quint": "0.33.1",
+  "invariants": [
+    "ledgerCountsAllWrites",
+    "noOrphanLedgerStaging",
+    "totalNeverAhead"
+  ],
+  "syncCommit": "c3cc77a",
+  "covers": [
+    {
+      "path": "engine/runtime/kv_write_ledger.h",
+      "what": "KvWriteLedger: Start, Charge, the lock file, the staging files and the bytes that wait"
+    }
+  ],
+  "checks": [
+    {
+      "name": "faithful",
+      "why": "Finding F4. Each engine writes its own count, so the last writer removes the writes of the other engine from the ledger.",
+      "expect": {
+        "violates": "ledgerCountsAllWrites"
+      },
+      "replace": [
+        {
+          "from": "pure val FIX_LEDGER = true",
+          "to": "pure val FIX_LEDGER = false"
+        }
+      ]
+    },
+    {
+      "name": "faithful-orphan",
+      "why": "Finding F5. A kill between the openat and the rename leaves write-ledger.tmp.N, and no start removes it.",
+      "expect": {
+        "violates": "noOrphanLedgerStaging"
+      },
+      "replace": [
+        {
+          "from": "pure val FIX_LEDGER = true",
+          "to": "pure val FIX_LEDGER = false"
+        }
+      ]
+    },
+    {
+      "name": "one-engine",
+      "why": "Finding F5 with one engine: after a restart the same N is taken, so one charge does not reach the ledger.",
+      "replace": [
+        {
+          "from": "pure val FIX_LEDGER = true",
+          "to": "pure val FIX_LEDGER = false"
+        },
+        {
+          "from": "pure val ENGINES = Set(\"e1\", \"e2\")",
+          "to": "pure val ENGINES = Set(\"e1\")"
+        }
+      ],
+      "expect": {
+        "violates": "ledgerCountsAllWrites"
+      }
+    },
+    {
+      "name": "fix-f4-f5",
+      "why": "The code as it is. One flock on a separate lock file covers the read, the add, the staging file and the rename. A kill can come at each step. The holder of the lock removes each orphan.",
+      "expect": "pass"
+    },
+    {
+      "name": "mutant-charge-counts-twice",
+      "base": "fix-f4-f5",
+      "mirrors": "kv_write_ledger.h Charge without pending_.bytes = 0",
+      "replace": [
+        {
+          "from": "mem: if (FIX_LEDGER) 0 else r.mem }",
+          "to": "mem: if (FIX_LEDGER) r.mem + 1 else r.mem }"
+        }
+      ],
+      "expect": {
+        "violates": "totalNeverAhead"
+      }
+    },
+    {
+      "name": "mutant-fix-without-lock",
+      "base": "fix-f4-f5",
+      "mirrors": "kv_write_ledger.h Lock without the flock result",
+      "replace": [
+        {
+          "from": "e.get(x).pc == \"idle\", holder == \"\", written < MAX_WRITES,",
+          "to": "e.get(x).pc == \"idle\", written < MAX_WRITES,"
+        }
+      ],
+      "expect": {
+        "violates": "ledgerCountsAllWrites"
+      }
+    },
+    {
+      "name": "mutant-start-keeps-orphan",
+      "base": "fix-f4-f5",
+      "mirrors": "kv_write_ledger.h Lock without RemoveStaging at a start",
+      "replace": [
+        {
+          "from": "val left = if (FIX_LEDGER and holder == \"\") Set() else staged",
+          "to": "val left = staged"
+        }
+      ],
+      "expect": {
+        "violates": "noOrphanLedgerStaging"
+      }
+    },
+    {
+      "name": "mutant-busy-lock-drops-bytes",
+      "base": "fix-f4-f5",
+      "mirrors": "kv_write_ledger.h Charge that forgets the bytes when the lock is busy",
+      "replace": [
+        {
+          "from": "{ ...e.get(x), mem: e.get(x).mem + 1 }",
+          "to": "e.get(x)"
+        }
+      ],
+      "expect": {
+        "violates": "ledgerCountsAllWrites"
+      }
+    },
+    {
+      "name": "traces-base",
+      "why": "The variant that makes the conformance traces: the code as it is with more writes and kills in one run. The check shows that a late charge happens.",
+      "replace": [
+        {
+          "from": "pure val MAX_WRITES = 3",
+          "to": "pure val MAX_WRITES = 8"
+        },
+        {
+          "from": "pure val MAX_CRASHES = 1",
+          "to": "pure val MAX_CRASHES = 3"
+        }
+      ],
+      "expect": {
+        "violates": "witnessLateCharge"
+      }
+    }
+  ],
+  "traces": {
+    "check": "traces-base",
+    "out": "ledger.itf.jsonl.gz",
+    "n": 120,
+    "steps": 30,
+    "seed": "0x5eed",
+    "witnesses": [
+      "witnessTakenName",
+      "witnessLateCharge",
+      "witnessStopCharges"
+    ]
+  }
+}

@@ -226,6 +226,8 @@ class UnifiedStateDirPolicyTest(Case):
         (sd / "kv_pages_v1" / ident / "page0.kvp").write_bytes(b"kvp" * 1024)
         (sd / "kv_pages_v1" / ident / "page0.gdp").write_bytes(b"gdp" * 512)
         (sd / "kv_pages_v1/write-ledger").write_text("20261223 4608\n")
+        (sd / "kv_pages_v1/write-ledger.lock").write_text("")
+        (sd / "kv_pages_v1/write-ledger.tmp.3").write_text("20261223 4608\n")  # a killed engine leaves it
         (sd / "write-ledger").write_text("2026-12-23 1024\n")
         (self.repo / ".crucible").mkdir(exist_ok=True)
         settings_mod.state_marker_path(self.repo).write_text(settings_mod.state_marker_text(sd))
