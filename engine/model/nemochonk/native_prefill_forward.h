@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Native lossless BF16 Huffman and MXFP8 TileProduct prefill schedule and stream overlap.
 #pragma once
+#include "kernels/native_experts.h"
 #include "kernels/native_scan.h"
 
 namespace crucible::nemochonk {
@@ -638,6 +639,7 @@ inline void Network::NativeMixture(const ExpertWeights& w, int m, bool shortcut_
   uint16_t* w1_tile = Tiles() + native_prefill_detail::kMoeW1TileOffset;
   uint16_t* w2_tile = Tiles() + native_prefill_detail::kMoeW2TileOffset;
 
+  const bool fast_bf16_experts = prefill_ && !exact_ && !dyn && use_bf16 && m > 8;
   auto run_experts = [&] {
     native_prefill_detail::EventTimer tm(prof ? &prof->experts_ms : nullptr);
     if (dyn) {
@@ -647,9 +649,18 @@ inline void Network::NativeMixture(const ExpertWeights& w, int m, bool shortcut_
     const float* bptr = UniformBiasPtr(w, m, false);
     gpu::RouteAndPrepare(a_->indices, a_->weights, a_->routing, bptr, a_->down, m);
     if (RouteDumpActive()) DumpGpuIndices(w.moe_index, m, false);
-    gpu::Experts(&a_->gpu, w.table, a_->indices, a_->down, a_->expert_mid, a_->gpu.expert_out, m,
-                 false, prefill_, false);
-    gpu::MixAndNormalize(a_->mixture, a_->gpu.expert_out, a_->weights, w.norm, m);
+    if (fast_bf16_experts) {
+      HIP_OK(kernels::native_experts::PrefillExpertsAndMixPanel(
+          w.table, a_->indices, a_->weights, w.norm, a_->down,
+          reinterpret_cast<uint16_t*>(a_->expert_mid),
+          reinterpret_cast<uint16_t*>(a_->gpu.expert_out),
+          reinterpret_cast<uint16_t*>(a_->mixture),
+          a_->gpu.activation, a_->gpu.tiles, a_->gpu.perm, a_->gpu.ordinal, m));
+    } else {
+      gpu::Experts(&a_->gpu, w.table, a_->indices, a_->down, a_->expert_mid, a_->gpu.expert_out, m,
+                   false, prefill_, false);
+      gpu::MixAndNormalize(a_->mixture, a_->gpu.expert_out, a_->weights, w.norm, m);
+    }
   };
 
   if (ov_up || ov_sh) {
@@ -668,8 +679,8 @@ inline void Network::NativeMixture(const ExpertWeights& w, int m, bool shortcut_
 
   if (use_bf16) {
     if (m > 8) {
-      auto* packed = reinterpret_cast<uint16_t*>(a_->gpu.prepared);
-      {
+      auto* packed = reinterpret_cast<uint16_t*>(fast_bf16_experts ? a_->mixture : a_->gpu.prepared);
+      if (!fast_bf16_experts) {
         native_prefill_detail::EventTimer tm(prof ? &prof->pack_input_ms : nullptr);
         HIP_OK(kernels::g64::PackInput<kLatent>(a_->mixture, packed, m));
       }
