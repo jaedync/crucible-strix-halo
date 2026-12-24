@@ -37,6 +37,13 @@ class CheckIdentityTest(unittest.TestCase):
         self.refused("commit", commit="b" * 40)
         self.refused("commit", commit=COMMIT[:9])
 
+    def test_expected_commit_must_be_40_lowercase_hex(self):
+        release_identity.check(identity(commit=COMMIT), "9.9.9", COMMIT)
+        for bad in (COMMIT[:9], "A" * 40, "g" * 40, COMMIT + "\n", "", None):
+            with self.subTest(bad=bad):
+                with self.assertRaisesRegex(release_identity.IdentityError, "commit"):
+                    release_identity.check(identity(commit=bad), "9.9.9", bad)
+
     def test_the_other_fields_are_checked(self):
         self.refused("object", object="other")
         self.refused("schema_version", schema_version=2)
