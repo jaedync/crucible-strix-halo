@@ -14,6 +14,11 @@
 
 #include "../engine/layers/moe_rows.h"
 #include "../engine/layers/prefill_moe.h"
+#ifdef QWEN4_MODEL_TARGET
+#include "../engine/layers/hc_int8.h"
+#include "../engine/layers/hc_wmma.h"
+#include "../engine/layers/qwen4_kernels.h"
+#endif
 #include "../engine/model/glm5next/gpu_moe_kernels.h"
 #include "../engine/model/inkling2/gpu_moe_kernels.h"
 
@@ -122,6 +127,142 @@ void TestQwen4OrFlashNextRouters() {
   std::printf("  [OK] Qwen4/Flash-Next decode+prefill MoE routers (kTopK=%d, 0-ULP invariance + Eq.4)\n", kTopK);
 }
 
+#ifdef QWEN4_MODEL_TARGET
+void TestQwen4Fp8DynFastPaths() {
+  using namespace crucible;
+  using namespace crucible::qwen4;
+  constexpr int R = 1;
+  std::mt19937 rng(0x4A02F8u);
+  std::normal_distribution<float> dist(0.0f, 1.5f);
+  std::vector<float> h_logits(kExperts + 1);
+  for (float& v : h_logits) v = dist(rng);
+  float hi = h_logits[0];
+  for (int e = 1; e < kExperts; ++e) hi = std::max(hi, h_logits[e]);
+  h_logits[3] = hi + 0.5f;
+  h_logits[11] = hi + 0.5f;
+
+  std::vector<uint16_t> h_wsd((size_t)kHidden * kMoeInter);
+  std::vector<float> h_sh_mid(kMoeInter), h_post(kStreams), h_H0(kWide), h_y0(kHidden, 0.f);
+  for (uint16_t& b : h_wsd) b = static_cast<uint16_t>(Bits(dist(rng) * 0.25f) >> 16);
+  for (float& v : h_sh_mid) v = dist(rng) * 0.5f;
+  for (float& v : h_post) v = dist(rng) * 0.5f;
+  for (float& v : h_H0) v = dist(rng) * 0.5f;
+
+  float* d_logits = AllocCopy(h_logits);
+  uint16_t* d_wsd = AllocCopy(h_wsd);
+  float* d_sh_mid = AllocCopy(h_sh_mid);
+  float* d_post = AllocCopy(h_post);
+
+  const int ks[] = {4, 6, 8, 10, 12, 16, 32};
+  int checked = 0;
+  for (int tk : ks) {
+    const int slots = tk + 1;
+    std::vector<float> h_routed_dn((size_t)tk * kHidden);
+    for (float& v : h_routed_dn) v = dist(rng) * 0.5f;
+    float* d_routed_dn = AllocCopy(h_routed_dn);
+
+    for (int alpha = 0; alpha <= 1; ++alpha) {
+      // Unfused reference: MoeRouteDynKernel + Fp8MoeUniqueDynKernel.
+      int* d_sel_ref = AllocZero<int>(tk);
+      float* d_wts_ref = AllocZero<float>(slots);
+      int* d_uexp_ref = AllocZero<int>(kExperts);
+      int* d_uoff_ref = AllocZero<int>(kExperts + 1);
+      int* d_urows_ref = AllocZero<int>(tk);
+      int* d_smap_ref = AllocZero<int>(tk);
+      int* d_nuni_ref = AllocZero<int>(1);
+      MoeRouteDynKernel<<<1, kExperts>>>(d_logits, d_sel_ref, d_wts_ref, tk, alpha);
+      Fp8MoeUniqueDynKernel<<<1, kExperts>>>(d_sel_ref, R, tk, d_uexp_ref, d_uoff_ref, d_urows_ref, d_smap_ref,
+                                             d_nuni_ref);
+
+      // Fused candidate: Fp8MoeRouteAndUniqueDynKernel.
+      int* d_sel_f = AllocZero<int>(tk);
+      float* d_wts_f = AllocZero<float>(slots);
+      int* d_uexp_f = AllocZero<int>(kExperts);
+      int* d_uoff_f = AllocZero<int>(kExperts + 1);
+      int* d_urows_f = AllocZero<int>(tk);
+      int* d_smap_f = AllocZero<int>(tk);
+      int* d_nuni_f = AllocZero<int>(1);
+      Fp8MoeRouteAndUniqueDynKernel<<<1, kExperts>>>(d_logits, R, tk, alpha, d_sel_f, d_wts_f, d_uexp_f, d_uoff_f,
+                                                     d_urows_f, d_smap_f, d_nuni_f);
+      HIP_OK(hipDeviceSynchronize());
+
+      const auto sel_ref = CopyBack(d_sel_ref, tk), sel_f = CopyBack(d_sel_f, tk);
+      const auto wts_ref = CopyBack(d_wts_ref, slots), wts_f = CopyBack(d_wts_f, slots);
+      const auto nuni_ref = CopyBack(d_nuni_ref, 1), nuni_f = CopyBack(d_nuni_f, 1);
+      assert(sel_ref == sel_f);
+      assert(nuni_ref[0] == nuni_f[0] && nuni_ref[0] == tk);
+      for (int i = 0; i < slots; ++i) assert(Bits(wts_ref[i]) == Bits(wts_f[i]));
+      const auto uexp_ref = CopyBack(d_uexp_ref, tk), uexp_f = CopyBack(d_uexp_f, tk);
+      const auto uoff_ref = CopyBack(d_uoff_ref, tk + 1), uoff_f = CopyBack(d_uoff_f, tk + 1);
+      const auto urows_ref = CopyBack(d_urows_ref, tk), urows_f = CopyBack(d_urows_f, tk);
+      const auto smap_ref = CopyBack(d_smap_ref, tk), smap_f = CopyBack(d_smap_f, tk);
+      assert(uexp_ref == uexp_f);
+      assert(uoff_ref == uoff_f);
+      assert(urows_ref == urows_f);
+      assert(smap_ref == smap_f);
+
+      // Shared down + combine parity: unfused (LaunchBf16Linear + Fp8MoeCombineDynKernel) vs
+      // fused LaunchFp8MoeSharedDownCombine(..., top_k=tk) for both ablate=false and ablate=true (with ys).
+      float* d_sh_dn = AllocZero<float>(kHidden);
+      LaunchBf16Linear(d_wsd, kHidden, kMoeInter, d_sh_mid, kMoeInter, d_sh_dn, kHidden, nullptr, R, false, false);
+      float* d_H_ref = AllocCopy(h_H0);
+      float* d_H_f = AllocCopy(h_H0);
+      Fp8MoeCombineDynKernel<false><<<dim3((kHidden + 255) / 256, R), 256>>>(
+          d_routed_dn, d_sh_dn, d_smap_ref, d_wts_ref, d_post, d_H_ref, kWide, R, tk);
+      LaunchFp8MoeSharedDownCombine(d_wsd, d_sh_mid, d_routed_dn, d_smap_f, d_wts_f, d_post, d_H_f, kWide, R, false,
+                                    nullptr, nullptr, tk);
+
+      float* d_y_ref = AllocCopy(h_y0);
+      float* d_y_f = AllocCopy(h_y0);
+      float* d_ys_f = AllocZero<float>(kHidden);
+      Fp8MoeCombineDynKernel<true><<<dim3((kHidden + 255) / 256, R), 256>>>(
+          d_routed_dn, d_sh_dn, d_smap_ref, d_wts_ref, nullptr, d_y_ref, kHidden, R, tk);
+      LaunchFp8MoeSharedDownCombine(d_wsd, d_sh_mid, d_routed_dn, d_smap_f, d_wts_f, nullptr, d_y_f, kHidden, R, true,
+                                    d_ys_f, nullptr, tk);
+      HIP_OK(hipDeviceSynchronize());
+
+      const auto H_ref = CopyBack(d_H_ref, kWide), H_f = CopyBack(d_H_f, kWide);
+      const auto y_ref = CopyBack(d_y_ref, kHidden), y_f = CopyBack(d_y_f, kHidden);
+      const auto sh_dn_ref = CopyBack(d_sh_dn, kHidden), ys_f = CopyBack(d_ys_f, kHidden);
+      for (int i = 0; i < kWide; ++i) assert(Bits(H_ref[i]) == Bits(H_f[i]));
+      for (int i = 0; i < kHidden; ++i) {
+        assert(Bits(y_ref[i]) == Bits(y_f[i]));
+        assert(Bits(sh_dn_ref[i]) == Bits(ys_f[i]));
+      }
+
+      HIP_OK(hipFree(d_sel_ref));
+      HIP_OK(hipFree(d_wts_ref));
+      HIP_OK(hipFree(d_uexp_ref));
+      HIP_OK(hipFree(d_uoff_ref));
+      HIP_OK(hipFree(d_urows_ref));
+      HIP_OK(hipFree(d_smap_ref));
+      HIP_OK(hipFree(d_nuni_ref));
+      HIP_OK(hipFree(d_sel_f));
+      HIP_OK(hipFree(d_wts_f));
+      HIP_OK(hipFree(d_uexp_f));
+      HIP_OK(hipFree(d_uoff_f));
+      HIP_OK(hipFree(d_urows_f));
+      HIP_OK(hipFree(d_smap_f));
+      HIP_OK(hipFree(d_nuni_f));
+      HIP_OK(hipFree(d_sh_dn));
+      HIP_OK(hipFree(d_H_ref));
+      HIP_OK(hipFree(d_H_f));
+      HIP_OK(hipFree(d_y_ref));
+      HIP_OK(hipFree(d_y_f));
+      HIP_OK(hipFree(d_ys_f));
+      ++checked;
+    }
+    HIP_OK(hipFree(d_routed_dn));
+  }
+
+  HIP_OK(hipFree(d_logits));
+  HIP_OK(hipFree(d_wsd));
+  HIP_OK(hipFree(d_sh_mid));
+  HIP_OK(hipFree(d_post));
+  std::printf("  [OK] Qwen4 FP8 Fp8MoeRouteAndUniqueDyn + SharedDownCombine<DynK=true> (%d cases, 0-ULP)\n", checked);
+}
+#endif
+
 void TestGlm5NextRouterGpu() {
   using namespace crucible::glm5next;
   constexpr int T = 8, E = 288, K = 8;
@@ -228,6 +369,9 @@ void TestInkling2RouterGpu() {
 
 int main() {
   TestQwen4OrFlashNextRouters();
+#ifdef QWEN4_MODEL_TARGET
+  TestQwen4Fp8DynFastPaths();
+#endif
   TestGlm5NextRouterGpu();
   TestInkling2RouterGpu();
   std::printf("PASS: moe_alpha_norm_gpu_test\n");

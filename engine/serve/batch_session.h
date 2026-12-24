@@ -1141,7 +1141,8 @@ class BatchSession {
     auto state = std::make_unique<Request>(id, slot, generation, request, std::move(grammar));
     state->cached = state->cursor = live;
     state->replay = state->tail_replay = replay;
-    state->from_tail = state->slot_resume = state->header_tried = true;
+    state->from_tail = (replay > 0);
+    state->slot_resume = state->header_tried = true;
     state->cold_plan = false;
     state->tail_guarded = guarded;
     state->owner = --append_owner_;
@@ -1602,11 +1603,28 @@ class BatchSession {
         throw std::invalid_argument("prefill_batch contains a duplicate or non-prefilling request");
     }
     std::vector<BatchEvent> all_events;
-    std::vector<uint64_t> batchable;
+    struct BatchKey {
+      int ablate = 0;
+      int route_k = 0;
+      bool route_alpha = false;
+      bool operator==(const BatchKey&) const = default;
+    };
+    struct BatchEntry {
+      uint64_t id = 0;
+      int rows = 0;
+      bool predict = true;
+      sampling::Phase phase = sampling::Phase::Output;
+    };
+    struct BatchBucket {
+      BatchKey key;
+      int budget = 0;
+      int total_rows = 0;
+      std::vector<BatchEntry> entries;
+    };
+    std::vector<BatchBucket> buckets;
     std::vector<uint64_t> fallback;
     constexpr size_t kShortPromptRows = 1024;
     const int prefill_budget = EngineLaunchRows(engine_);
-    int total_rows = 0;
     const bool engine_can_batch = [&]() -> bool {
       if constexpr (requires { engine_.CanPrefillBatch(); }) return engine_.CanPrefillBatch();
       else return false;
@@ -1639,21 +1657,60 @@ class BatchSession {
         if constexpr (requires { engine_.VisionSlicesBefore(engine_.ActiveSequence(), size_t{0}); }) {
           has_vision = engine_.VisionSlicesBefore(engine_.ActiveSequence(), state.options.ids.size()) > 0;
         }
-        const bool stock_addons =
-            state.options.loop_passes == 0 && state.options.ablate == 0 && state.options.addons.IsStock();
-        const bool paged_cut_free = !kv_pool_ || state.options.cache_control != "auto" || NumericsExact() ||
-            PagedPrefillCut(state.cursor, int(rem), state.options.ids.size(),
-                            state.options.shared_prefix_tokens, state.options.images,
-                            state.options.cache_breakpoints, prefill_checkpoint_interval_,
-                            state.options.cache_control, NumericsExact()) == int(rem);
-        const bool eligible = engine_can_batch && prefill_budget > 0 && stock_addons && !state.from_tail &&
-            !state.options.think_moe_top_k && paged_cut_free &&
-            !state.replay && !state.core_point && !has_vision && rem > size_t(kMaxRows) && rem <= kShortPromptRows &&
-            (!state.spec || bool(spec_.chunk_stacks)) && total_rows + int(rem) <= prefill_budget &&
-            (!cache_.capture || !cache_.next_capture || cache_.next_capture(state.options, state.cursor) >= state.options.ids.size());
+        const AddonSet addons = RequestAddons(state.options);
+        const bool addons_ok = state.options.loop_passes == 0 && !addons.HasLoop() && !addons.HasLora() &&
+                               !addons.HasSteer() && addons.ablate_id().empty();
+        const auto phase = state.PromptPhase(state.cursor);
+        const auto [route_k, route_alpha] = state.Route(phase);
+        const int route_budget = [&]() -> int {
+          if (route_k == 0 || route_k == kTopK) return prefill_budget;
+          if constexpr (requires { engine_.PhaseMoePrefillRows(route_k); }) {
+            const int cap = engine_.PhaseMoePrefillRows(route_k);
+            if (cap > 0) return std::min(prefill_budget, cap);
+          }
+          return std::min(prefill_budget, kPhaseMoePrefillRows);
+        }();
+        int span_rows = int(std::min<size_t>(rem, kShortPromptRows + 1));
+        bool predict = true;
+        bool paged_cut = false;
+        if (kv_pool_ && state.options.cache_control == "auto" && !NumericsExact()) {
+          const int max_cut_probe = int(std::min<size_t>(rem, size_t(std::max(1, route_budget))));
+          const int cut_rows = PagedPrefillCut(
+              state.cursor, max_cut_probe, state.options.ids.size(),
+              state.options.shared_prefix_tokens, state.options.images,
+              state.options.cache_breakpoints, prefill_checkpoint_interval_,
+              state.options.cache_control, NumericsExact());
+          if (cut_rows < max_cut_probe) {
+            span_rows = cut_rows;
+            predict = false;
+            paged_cut = true;
+          }
+        }
+        const bool crosses_think_end =
+            state.options.think_moe_top_k != 0 && state.options.think_moe_end > int64_t(state.cursor) &&
+            state.options.think_moe_end < int64_t(state.cursor) + int64_t(span_rows);
+        const bool eligible =
+            engine_can_batch && prefill_budget > 0 && route_budget > 0 && addons_ok && !state.from_tail &&
+            !crosses_think_end && !state.replay && !state.core_point && !has_vision &&
+            span_rows > kMaxRows && size_t(span_rows) <= kShortPromptRows &&
+            (!state.spec || bool(spec_.chunk_stacks)) &&
+            (!cache_.capture || !cache_.next_capture ||
+             cache_.next_capture(state.options, state.cursor) >= state.cursor + size_t(span_rows)) &&
+            (predict || paged_cut);
         if (eligible) {
-          batchable.push_back(id);
-          total_rows += int(rem);
+          const BatchKey key{addons.HasAblate() ? 1 : 0, route_k, route_alpha};
+          auto it = std::find_if(buckets.begin(), buckets.end(),
+                                 [&](const BatchBucket& b) { return b.key == key; });
+          if (it == buckets.end()) {
+            buckets.push_back(BatchBucket{key, route_budget, 0, {}});
+            it = std::prev(buckets.end());
+          }
+          if (it->total_rows + span_rows <= it->budget) {
+            it->entries.push_back(BatchEntry{id, span_rows, predict, phase});
+            it->total_rows += span_rows;
+          } else {
+            fallback.push_back(id);
+          }
         } else {
           fallback.push_back(id);
         }
@@ -1662,37 +1719,47 @@ class BatchSession {
     });
     all_events.insert(all_events.end(), std::make_move_iterator(phase1_events.begin()),
                       std::make_move_iterator(phase1_events.end()));
-    if (batchable.size() == 1) {
-      fallback.insert(fallback.begin(), batchable.front());
-      batchable.clear();
+    std::vector<uint64_t> singletons;
+    for (auto& bucket : buckets) {
+      if (bucket.entries.size() < 2) {
+        for (const auto& entry : bucket.entries) singletons.push_back(entry.id);
+        bucket.entries.clear();
+      }
     }
-    if (batchable.size() >= 2) {
+    if (!singletons.empty()) fallback.insert(fallback.begin(), singletons.begin(), singletons.end());
+    for (const auto& bucket : buckets) {
+      if (bucket.entries.size() < 2) continue;
       if constexpr (requires { typename E::PrefillSpan; }) {
+        // Settle any deferred prompt_ends from an earlier bucket before PrefillBatch overwrites PrefillH.
+        if (!prompt_ends_.empty()) SettlePrompt();
+        std::vector<uint64_t> partial_fallback;
         auto run_batch = [&](auto& eng) -> std::vector<BatchEvent> {
           using Span = typename std::remove_reference_t<decltype(eng)>::PrefillSpan;
           const double start = Clock();
           std::vector<Span> spans;
           std::vector<int> offsets;
-          spans.reserve(batchable.size());
-          offsets.reserve(batchable.size());
+          spans.reserve(bucket.entries.size());
+          offsets.reserve(bucket.entries.size());
           int off = 0;
-          for (uint64_t id : batchable) {
-            const Request& state = *active_.at(id);
-            const int rows = int(state.options.ids.size() - state.cursor);
-            spans.push_back(Span{state.slot, state.options.ids.data() + state.cursor, rows});
+          for (const auto& entry : bucket.entries) {
+            const Request& state = *active_.at(entry.id);
+            spans.push_back(Span{state.slot, state.options.ids.data() + state.cursor, entry.rows, entry.predict});
             offsets.push_back(off);
-            off += rows;
+            off += entry.rows;
           }
-          BindRoute(*active_.at(batchable.front()));
+          BindRoute(*active_.at(bucket.entries.front().id), bucket.entries.front().phase);
           const auto greedy = eng.PrefillBatch(spans);
-          if (greedy.size() != batchable.size()) throw std::runtime_error("engine returned wrong prefill_batch width");
-          // Sample all spans before any MTP call can reuse logits_.
-          std::vector<int> sampled(batchable.size());
-          std::vector<size_t> start_cursors(batchable.size());
-          for (size_t i = 0; i < batchable.size(); ++i) {
-            Request& state = *active_.at(batchable[i]);
+          if (greedy.size() != bucket.entries.size())
+            throw std::runtime_error("engine returned wrong prefill_batch width");
+          // Sample all predicted spans before any MTP call can reuse logits_.
+          std::vector<int> sampled(bucket.entries.size(), -1);
+          std::vector<size_t> start_cursors(bucket.entries.size());
+          for (size_t i = 0; i < bucket.entries.size(); ++i) {
+            const auto& entry = bucket.entries[i];
+            Request& state = *active_.at(entry.id);
             eng.SelectStream(state.slot);
             start_cursors[i] = state.cursor;
+            if (!entry.predict) continue;
             if (cache_.checkpoint_save && state.options.cache_control != "bypass")
               state.outputs = std::make_shared<const PromptOutputs>(PromptOutputs{
                   greedy[i], std::make_shared<const std::vector<float>>(eng.CopyLogits(1, int(i))), state.spec});
@@ -1703,24 +1770,35 @@ class BatchSession {
           int expected_decoders = 0;
           for (const auto& [aid, req] : active_)
             if (req->last >= 0) ++expected_decoders;
-          for (size_t i = 0; i < batchable.size(); ++i)
-            if (!Ends(*active_.at(batchable[i]), sampled[i])) ++expected_decoders;
+          for (size_t i = 0; i < bucket.entries.size(); ++i)
+            if (bucket.entries[i].predict && !Ends(*active_.at(bucket.entries[i].id), sampled[i]))
+              ++expected_decoders;
           std::vector<BatchEvent> events;
-          for (size_t i = 0; i < batchable.size(); ++i) {
-            const uint64_t id = batchable[i];
+          for (size_t i = 0; i < bucket.entries.size(); ++i) {
+            const auto& entry = bucket.entries[i];
+            const uint64_t id = entry.id;
             Request& state = *active_.at(id);
             eng.SelectStream(state.slot);
             const int rows = spans[i].rows;
-            const int token = sampled[i];
             state.cursor += size_t(rows);
             if (kv_pool_) {
               kv_pool_->CanonicalizeCompleted(state.slot, state.cursor);
-              if (state.cursor > 0 && state.cursor % kKvPageTokens == 0)
+              if (state.cursor > 0 && state.cursor % kKvPageTokens == 0 && (entry.predict || !NumericsExact()))
                 kv_pool_->SaveRecurrentCheckpointAt(state.slot, state.cursor);
             }
             if constexpr (requires { eng.ReleaseImageRows(eng.ActiveSequence(), size_t{0}); })
               eng.ReleaseImageRows(eng.ActiveSequence(), state.cursor);
             state.prefill += elapsed;
+            if (!entry.predict) {
+              if (state.spec && !prompt_ends_.empty()) {
+                SettlePromptInsideDevice(expected_decoders);
+                eng.SelectStream(state.slot);
+              }
+              if (state.spec) spec_.chunk_stacks(id, start_cursors[i], rows, offsets[i], false);
+              partial_fallback.push_back(id);
+              continue;
+            }
+            const int token = sampled[i];
             if (!Ends(state, token)) {
               // Defer MTP warm-up and End checkpoint until SettlePrompt, after first tokens publish (TTFT).
               prompt_ends_.push_back(PromptEnd{id, start_cursors[i], rows, true, token, offsets[i]});
@@ -1744,8 +1822,9 @@ class BatchSession {
         auto batch_events = DeviceUpdate([&]() -> std::vector<BatchEvent> { return run_batch(engine_); });
         all_events.insert(all_events.end(), std::make_move_iterator(batch_events.begin()),
                           std::make_move_iterator(batch_events.end()));
+        fallback.insert(fallback.end(), partial_fallback.begin(), partial_fallback.end());
       } else {
-        fallback.insert(fallback.begin(), batchable.begin(), batchable.end());
+        for (const auto& entry : bucket.entries) fallback.push_back(entry.id);
       }
     }
     for (uint64_t id : fallback) {

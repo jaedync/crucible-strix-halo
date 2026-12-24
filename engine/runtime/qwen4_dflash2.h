@@ -79,6 +79,7 @@ struct DFlashWindow {
   int valid = 0;
 
   int Rows(int pos) const { return end == pos ? valid : 0; }
+  bool CanExtend(int live) const { return valid > 0 && end == live; }
   void Commit(int pos, int count) {
     valid = std::min(kDFlashWindow, Rows(pos) + count);
     end = pos + count;
@@ -1056,6 +1057,17 @@ class DFlash2Drafter {
   void Reset(int slot, int prompt_end = 0) {
     windows_.at(slot) = {};
     prompt_end_.at(slot) = prompt_end;
+  }
+  int WindowEnd(int slot) const { return windows_.at(slot).end; }
+  int WindowValid(int slot) const { return windows_.at(slot).valid; }
+  void ExtendWindow(int slot, int prompt_end) { prompt_end_.at(slot) = prompt_end; }
+  bool ExtendWindow(int slot, int prompt_end, int live) {
+    if (windows_.at(slot).CanExtend(live)) {
+      prompt_end_.at(slot) = prompt_end;
+      return true;
+    }
+    Reset(slot, prompt_end);
+    return false;
   }
   int PromptSkip(int slot, int pos, int rows) const {
     return DFlashPromptSkip(pos, rows, prompt_end_.at(slot));

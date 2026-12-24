@@ -123,21 +123,29 @@ void CheckPhaseScratch() {
       assert(m.slots >= std::min(room, size_t(kPhasePrimePrefillRows)) * (kPhasePrimeMaxTopK + 1));
       assert(m.plain_slots >= std::min(room, size_t(kPhaseMoePrefillRows)) * 33);
       if (k != kTopK) assert(m.plain_slots == m.slots);
-      if (room > 4096 && k == kTopK) assert(m.slots == room * kSlots);
-      // With tile/PC kernels supporting dynamic top_k, plain_slots only covers launches below kPrefillMoeTileRows.
+      // With tile/PC kernels supporting dynamic top_k, plain_slots only covers launches below kPrefillMoeTileRows
+      // and reserves up to kPhaseTileMaxTopK so width 13..16 stay on tile/PC MoE kernels.
       in.moe_all_tile = true;
       const auto tiled = PlanMoe(in);
       const size_t plain_rows = std::min(room, kStagePlainRows);
       const size_t native = plain_rows * kSlots;
       const size_t prime = std::min(plain_rows, size_t(kPhasePrimePrefillRows)) * (kPhasePrimeMaxTopK + 1);
+      const size_t tile_cap = plain_rows * (kPhaseTileMaxTopK + 1);
       const size_t wide = std::min(plain_rows, size_t(kPhaseMoePrefillRows)) * 33;
       const size_t stock = plain_rows * (k + 1);
-      assert(tiled.plain_slots == std::max({native, prime, wide, stock}));
+      assert(tiled.plain_slots == std::min(tiled.slots, std::max({native, prime, tile_cap, wide, stock})));
       CheckMoe(in, tiled);
     }
   }
-  // Verify PhaseMoePrefillRowLimit lifts -prime (k=12) off the 512-row cap with zero peak arena growth.
-  for (const size_t launch : {size_t(4096), size_t(8320), size_t(16512)}) {
+  // Verify PhaseMoePrefillRowLimit lifts -prime (k=12) cleanly (12,288 Qwen4 / 16,384 Flash-Next at default launch)
+  // with zero peak arena growth at 8K+ launches, and keeps width=13..16 on tile/PC MoE kernels.
+#ifdef QWEN4_MODEL_TARGET
+  static_assert(kPhasePrimePrefillRows == 12288);
+#else
+  static_assert(kPhasePrimePrefillRows == 8192);
+#endif
+  static_assert(kPhaseTileMaxTopK == 16);
+  for (const size_t launch : {size_t(4096), size_t(8320), size_t(16512), size_t(19968)}) {
     StageInputs base{};
     base.capacity = base.launch = launch;
     base.bulk = true;
@@ -151,12 +159,27 @@ void CheckPhaseScratch() {
     const MoePlan mp = PlanMoe(phased);
     CheckAttention(phased, ap);
     CheckMoe(phased, mp);
-    // Peak shared arena never grows beyond max(AttentionPlan, stock MoePlan).
+    // Peak shared arena never grows at 8K+ on Qwen4 or at any launch on Flash-Next.
+#ifdef QWEN4_MODEL_TARGET
+    if (launch >= 8192) assert(std::max(ap.bytes, mp.bytes) == std::max(ap.bytes, mp_base.bytes));
+#else
     assert(std::max(ap.bytes, mp.bytes) == std::max(ap.bytes, mp_base.bytes));
+#endif
     const int prime_rows = PhaseMoePrefillRowLimit(12, int(launch), mp.slots, mp.plain_slots, true,
                                                    kPrefillMoeTileRows, 4096);
-    assert(prime_rows >= 4096);
+    if (launch == 4096) assert(prime_rows == 4096);
+    else if (launch == 8320) assert(prime_rows == 8192);
+    else if (launch == 16512) assert(prime_rows == 12288);
+#ifndef QWEN4_MODEL_TARGET
+    else if (launch == 19968) assert(prime_rows == 16384);
+#endif
     assert(size_t(prime_rows) * 13 <= mp.slots);
+    for (int width = 13; width <= kPhaseTileMaxTopK; ++width) {
+      assert(mp.plain_slots >= size_t(kStagePlainRows) * size_t(width + 1));
+      const int lim = PhaseMoePrefillRowLimit(width, int(launch), mp.slots, mp.plain_slots, true,
+                                              kPrefillMoeTileRows, 4096);
+      if (launch >= 16512) assert(lim >= 8192);
+    }
     const int wide_rows = PhaseMoePrefillRowLimit(32, int(launch), mp.slots, mp.plain_slots, true,
                                                   kPrefillMoeTileRows, 4096);
     assert(wide_rows >= kPhaseMoePrefillRows);

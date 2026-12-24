@@ -1967,6 +1967,113 @@ __global__ void __launch_bounds__(kExperts) Fp8MoeRouteAndUniqueKernel(const flo
   }
 }
 
+// Fused MoeRouteDyn + Fp8MoeUniqueDyn (1 block of kExperts=256 threads): exact dynamic top_k
+// + Eq. 4 alpha_norm routing and unique-expert grouping via warp-parallel prefix sum.
+__global__ void __launch_bounds__(kExperts) Fp8MoeRouteAndUniqueDynKernel(
+    const float* __restrict__ logits, int R, int top_k, int alpha_norm, int* __restrict__ sel,
+    float* __restrict__ wts, int* __restrict__ u_exp, int* __restrict__ u_off, int* __restrict__ u_rows,
+    int* __restrict__ slot_map, int* __restrict__ num_unique) {
+  static_assert(kExperts == 256);
+  __shared__ float lv[kExperts];
+  __shared__ float sl[kMaxRuntimeMoeTopK];
+  __shared__ int s_sel[kMaxRows * kMaxRuntimeMoeTopK];
+  __shared__ int w_cnt[8];
+  __shared__ int w_uni[8];
+
+  const int denom_k = alpha_norm ? kTopK : top_k;
+  const int need_k = top_k > denom_k ? top_k : denom_k;
+  if (R < 1 || R > kMaxRows || top_k < 1 || need_k > kMaxRuntimeMoeTopK || need_k > kExperts) __builtin_trap();
+
+  const int e = threadIdx.x;
+  const int slots = top_k + 1;
+  int my_cnt = 0;
+  for (int r = 0; r < R; ++r) {
+    const float* lg = logits + (size_t)r * (kExperts + 1);
+    const float v = lg[e];
+    if (e < need_k) sl[e] = 0.f;
+    if (e < top_k) {
+      s_sel[r * top_k + e] = 0;
+      sel[(size_t)r * top_k + e] = 0;
+    }
+    lv[e] = v;
+    __syncthreads();
+    int rank = 0;
+    for (int i = 0; i < kExperts; ++i) {
+      const float o = lv[i];
+      rank += (o > v) || (o == v && i < e);
+    }
+    if (rank < need_k) {
+      sl[rank] = v;
+      if (rank < top_k) {
+        s_sel[r * top_k + rank] = e;
+        sel[(size_t)r * top_k + rank] = e;
+        ++my_cnt;
+      }
+    }
+    __syncthreads();
+    if (e < top_k) {
+      float sum = 0.f;
+      for (int k = 0; k < denom_k; ++k) sum += __expf(sl[k] - sl[0]);
+      wts[(size_t)r * slots + e] = __expf(sl[e] - sl[0]) / sum;
+    }
+    if (e == 0) wts[(size_t)r * slots + top_k] = Sigmoid(lg[kExperts]);
+    if (r + 1 < R) __syncthreads();
+  }
+
+  const int my_uni = (my_cnt > 0) ? 1 : 0;
+  const int wave = e >> 5;
+  const int lane = e & 31;
+  int c_inc = my_cnt;
+  int u_inc = my_uni;
+#pragma unroll
+  for (int d = 1; d < 32; d <<= 1) {
+    const int nc = __shfl_up(c_inc, d, 32);
+    const int nu = __shfl_up(u_inc, d, 32);
+    if (lane >= d) {
+      c_inc += nc;
+      u_inc += nu;
+    }
+  }
+  if (lane == 31) {
+    w_cnt[wave] = c_inc;
+    w_uni[wave] = u_inc;
+  }
+  __syncthreads();
+  if (e == 0) {
+    int cs = 0, us = 0;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) {
+      const int tc = w_cnt[w], tu = w_uni[w];
+      w_cnt[w] = cs;
+      w_uni[w] = us;
+      cs += tc;
+      us += tu;
+    }
+  }
+  __syncthreads();
+  const int off = w_cnt[wave] + (c_inc - my_cnt);
+  const int uid = w_uni[wave] + (u_inc - my_uni);
+  if (my_cnt > 0) {
+    u_exp[uid] = e;
+    u_off[uid] = off;
+  }
+  if (e == kExperts - 1) {
+    u_off[uid + my_uni] = off + my_cnt;
+    num_unique[0] = uid + my_uni;
+  }
+  if (my_cnt > 0) {
+    const int total = R * top_k;
+    int pos = off;
+    for (int i = 0; i < total; ++i) {
+      if (s_sel[i] == e) {
+        u_rows[pos] = i / top_k;
+        slot_map[i] = pos;
+        ++pos;
+      }
+    }
+  }
+}
+
 // Decode 16 packed FP8 bytes ONCE via 1 KB LDS LUT and give the unscaled dot of each of the nm <= M_MAX rows (the
 // block scale goes into WaveSumScaled, as in the cnt == 1 path of Fp8MoeDecodeDownKernel).
 template <int M_MAX, int X_STRIDE>
@@ -3411,7 +3518,7 @@ inline void LaunchHcQ8Rows(const ::crucible::HcW8& q8, int M, const float* w1, c
 }
 
 // ---- Fused Shared-Expert Down (BF16 [2048, 512]) + MoE Combine (1-barrier, 256 blocks) ---------
-template <int R_MAX, bool ABLATE>
+template <int R_MAX, bool ABLATE, bool DYN_K = false>
 __global__ void __launch_bounds__(256) Fp8MoeSharedDownCombineKernel(const uint16_t* __restrict__ Wsd,
                                                                      const float* __restrict__ sh_mid,
                                                                      const float* __restrict__ routed_dn,
@@ -3419,7 +3526,8 @@ __global__ void __launch_bounds__(256) Fp8MoeSharedDownCombineKernel(const uint1
                                                                      const float* __restrict__ wts,
                                                                      const float* __restrict__ post,
                                                                      float* __restrict__ out, int ldo, int R,
-                                                                     float* __restrict__ ys = nullptr) {
+                                                                     float* __restrict__ ys = nullptr,
+                                                                     int top_k = kTopK) {
   static_assert(kMoeInter == 512);
   constexpr bool kExact = (R_MAX <= 4);
   __shared__ uint4 xs[R_MAX][128];  // 2 KB/row (R=1: 2 KB, R=8: 16 KB -> 3-4 blocks/CU)
@@ -3456,12 +3564,22 @@ __global__ void __launch_bounds__(256) Fp8MoeSharedDownCombineKernel(const uint1
     }
     const float sh_dn = WaveSum(acc[r]);
     if (lane == 0) {
-      const float* wr = wts + (size_t)r * kSlots;
-      float sum = wr[kTopK] * sh_dn;
+      float sum;
+      if constexpr (!DYN_K) {
+        const float* wr = wts + (size_t)r * kSlots;
+        sum = wr[kTopK] * sh_dn;
 #pragma unroll
-      for (int k = 0; k < kTopK; ++k) {
-        const int idx = slot_map[(size_t)r * kTopK + k];
-        sum = fmaf(wr[k], routed_dn[(size_t)idx * kHidden + d], sum);
+        for (int k = 0; k < kTopK; ++k) {
+          const int idx = slot_map[(size_t)r * kTopK + k];
+          sum = fmaf(wr[k], routed_dn[(size_t)idx * kHidden + d], sum);
+        }
+      } else {
+        const float* wr = wts + (size_t)r * (top_k + 1);
+        sum = wr[top_k] * sh_dn;
+        for (int k = 0; k < top_k; ++k) {
+          const int idx = slot_map[(size_t)r * top_k + k];
+          sum = fmaf(wr[k], routed_dn[(size_t)idx * kHidden + d], sum);
+        }
       }
       if constexpr (ABLATE) {
         out[(size_t)r * ldo + d] = sum;
@@ -3479,23 +3597,33 @@ __global__ void __launch_bounds__(256) Fp8MoeSharedDownCombineKernel(const uint1
 inline void LaunchFp8MoeSharedDownCombine(const uint16_t* Wsd, const float* sh_mid, const float* routed_dn,
                                           const int* slot_map, const float* wts, const float* post, float* out,
                                           int ldo, int R, bool ablate, float* ys = nullptr,
-                                          hipStream_t stream = nullptr) {
+                                          hipStream_t stream = nullptr, int top_k = kTopK) {
   const int blocks = (kHidden + 7) / 8;
+  const bool dyn_k = (top_k != kTopK);
   for (int r0 = 0; r0 < R; r0 += 8) {
     const int n = (R - r0 < 8) ? (R - r0) : 8;
     const float* sm = sh_mid + (size_t)r0 * kMoeInter;
-    const int* smap = slot_map + (size_t)r0 * kTopK;
-    const float* wr = wts + (size_t)r0 * kSlots;
+    const int* smap = slot_map + (size_t)r0 * top_k;
+    const float* wr = wts + (size_t)r0 * (top_k + 1);
     const float* pr = post ? post + (size_t)r0 * kStreams : nullptr;
     float* outr = out + (size_t)r0 * ldo;
     float* ysr = ys ? ys + (size_t)r0 * kHidden : nullptr;
     auto go = [&]<int RM>() {
-      if (ablate)
-        Fp8MoeSharedDownCombineKernel<RM, true><<<blocks, 256, 0, stream>>>(Wsd, sm, routed_dn, smap, wr, nullptr, outr,
-                                                                            ldo, n, ysr);
-      else
-        Fp8MoeSharedDownCombineKernel<RM, false><<<blocks, 256, 0, stream>>>(Wsd, sm, routed_dn, smap, wr, pr, outr,
-                                                                             ldo, n);
+      if (!dyn_k) {
+        if (ablate)
+          Fp8MoeSharedDownCombineKernel<RM, true, false><<<blocks, 256, 0, stream>>>(Wsd, sm, routed_dn, smap, wr,
+                                                                                     nullptr, outr, ldo, n, ysr);
+        else
+          Fp8MoeSharedDownCombineKernel<RM, false, false><<<blocks, 256, 0, stream>>>(Wsd, sm, routed_dn, smap, wr, pr,
+                                                                                      outr, ldo, n);
+      } else {
+        if (ablate)
+          Fp8MoeSharedDownCombineKernel<RM, true, true><<<blocks, 256, 0, stream>>>(Wsd, sm, routed_dn, smap, wr,
+                                                                                    nullptr, outr, ldo, n, ysr, top_k);
+        else
+          Fp8MoeSharedDownCombineKernel<RM, false, true><<<blocks, 256, 0, stream>>>(Wsd, sm, routed_dn, smap, wr, pr,
+                                                                                     outr, ldo, n, nullptr, top_k);
+      }
     };
     if (n == 1) go.template operator()<1>();
     else if (n == 2) go.template operator()<2>();
@@ -3543,11 +3671,12 @@ inline void LaunchBf16DraftLinearView(const uint16_t* W, const ::crucible::huff_
 }
 
 // ---- Fused Shared-Expert Down (BF16 Huffman-in-LDS [2048, 512], rows_per_sb = 8) + MoE Combine ---
-template <int R_MAX, bool ABLATE>
+template <int R_MAX, bool ABLATE, bool DYN_K = false>
 __global__ void __launch_bounds__(128) Bf16HuffmanSharedDownCombineKernel(
     ::crucible::huff_bf16::Bf16HuffmanDeviceView sd_huff, const float* __restrict__ sh_mid,
     const float* __restrict__ routed_dn, const int* __restrict__ slot_map, const float* __restrict__ wts,
-    const float* __restrict__ post, float* __restrict__ out, int ldo, int R, float* __restrict__ ys = nullptr) {
+    const float* __restrict__ post, float* __restrict__ out, int ldo, int R, float* __restrict__ ys = nullptr,
+    int top_k = kTopK) {
   static_assert(kMoeInter == 512);
   constexpr bool kExact = (R_MAX <= 4);
   __shared__ uint32_t lds_lut[::crucible::huff_bf16::kBf16LutEntries];
@@ -3608,12 +3737,22 @@ __global__ void __launch_bounds__(128) Bf16HuffmanSharedDownCombineKernel(
       }
       const float sh_dn = WaveSum(acc[r]);
       if (lane == 0) {
-        const float* wr = wts + static_cast<size_t>(r) * kSlots;
-        float sum = wr[kTopK] * sh_dn;
+        float sum;
+        if constexpr (!DYN_K) {
+          const float* wr = wts + static_cast<size_t>(r) * kSlots;
+          sum = wr[kTopK] * sh_dn;
 #pragma unroll
-        for (int k = 0; k < kTopK; ++k) {
-          const int idx = slot_map[static_cast<size_t>(r) * kTopK + k];
-          sum = fmaf(wr[k], routed_dn[static_cast<size_t>(idx) * kHidden + d], sum);
+          for (int k = 0; k < kTopK; ++k) {
+            const int idx = slot_map[static_cast<size_t>(r) * kTopK + k];
+            sum = fmaf(wr[k], routed_dn[static_cast<size_t>(idx) * kHidden + d], sum);
+          }
+        } else {
+          const float* wr = wts + static_cast<size_t>(r) * (top_k + 1);
+          sum = wr[top_k] * sh_dn;
+          for (int k = 0; k < top_k; ++k) {
+            const int idx = slot_map[static_cast<size_t>(r) * top_k + k];
+            sum = fmaf(wr[k], routed_dn[static_cast<size_t>(idx) * kHidden + d], sum);
+          }
         }
         if constexpr (ABLATE) {
           out[static_cast<size_t>(r) * ldo + d] = sum;
@@ -3632,27 +3771,38 @@ inline void LaunchFp8MoeSharedDownCombineView(const uint16_t* Wsd,
                                               const ::crucible::huff_bf16::Bf16HuffmanDeviceView& sd_huff,
                                               const float* sh_mid, const float* routed_dn, const int* slot_map,
                                               const float* wts, const float* post, float* out, int ldo, int R,
-                                              bool ablate, float* ys = nullptr, hipStream_t stream = nullptr) {
+                                              bool ablate, float* ys = nullptr, hipStream_t stream = nullptr,
+                                              int top_k = kTopK) {
   if (!sd_huff.Valid()) {
-    LaunchFp8MoeSharedDownCombine(Wsd, sh_mid, routed_dn, slot_map, wts, post, out, ldo, R, ablate, ys, stream);
+    LaunchFp8MoeSharedDownCombine(Wsd, sh_mid, routed_dn, slot_map, wts, post, out, ldo, R, ablate, ys, stream, top_k);
     return;
   }
   const int blocks = (sd_huff.num_superblocks + 3) / 4;
+  const bool dyn_k = (top_k != kTopK);
   for (int r0 = 0; r0 < R; r0 += 8) {
     const int n = (R - r0 < 8) ? (R - r0) : 8;
     const float* sm = sh_mid + static_cast<size_t>(r0) * kMoeInter;
-    const int* smap = slot_map + static_cast<size_t>(r0) * kTopK;
-    const float* wr = wts + static_cast<size_t>(r0) * kSlots;
+    const int* smap = slot_map + static_cast<size_t>(r0) * top_k;
+    const float* wr = wts + static_cast<size_t>(r0) * (top_k + 1);
     const float* pr = post ? post + static_cast<size_t>(r0) * kStreams : nullptr;
     float* outr = out + static_cast<size_t>(r0) * ldo;
     float* ysr = ys ? ys + static_cast<size_t>(r0) * kHidden : nullptr;
     auto go = [&]<int RM>() {
-      if (ablate)
-        Bf16HuffmanSharedDownCombineKernel<RM, true><<<blocks, 128, 0, stream>>>(sd_huff, sm, routed_dn, smap, wr,
-                                                                                 nullptr, outr, ldo, n, ysr);
-      else
-        Bf16HuffmanSharedDownCombineKernel<RM, false><<<blocks, 128, 0, stream>>>(sd_huff, sm, routed_dn, smap, wr, pr,
-                                                                                  outr, ldo, n);
+      if (!dyn_k) {
+        if (ablate)
+          Bf16HuffmanSharedDownCombineKernel<RM, true, false><<<blocks, 128, 0, stream>>>(
+              sd_huff, sm, routed_dn, smap, wr, nullptr, outr, ldo, n, ysr);
+        else
+          Bf16HuffmanSharedDownCombineKernel<RM, false, false><<<blocks, 128, 0, stream>>>(
+              sd_huff, sm, routed_dn, smap, wr, pr, outr, ldo, n);
+      } else {
+        if (ablate)
+          Bf16HuffmanSharedDownCombineKernel<RM, true, true><<<blocks, 128, 0, stream>>>(
+              sd_huff, sm, routed_dn, smap, wr, nullptr, outr, ldo, n, ysr, top_k);
+        else
+          Bf16HuffmanSharedDownCombineKernel<RM, false, true><<<blocks, 128, 0, stream>>>(
+              sd_huff, sm, routed_dn, smap, wr, pr, outr, ldo, n, nullptr, top_k);
+      }
     };
     if (n == 1) go.template operator()<1>();
     else if (n == 2) go.template operator()<2>();

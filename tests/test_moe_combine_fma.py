@@ -25,7 +25,7 @@ TARGETS = (
     ("engine/layers/moe_sg_stage.h", "MoeSgStageCombineBlock", 5, True),
     ("engine/layers/moe_rows.h", "MoeRowsCombineKernel", 2, False),
     ("engine/layers/moe_rows.h", "MoeRowsCombineDynKernel", 2, False),
-    ("engine/layers/moe_stage.h", "MoeStageCombine", 5, False),
+    ("engine/layers/moe_stage.h", "MoeStageCombine", 5, True),
 )
 
 FMAF_CALL = re.compile(r"\b(?:std::)?fmaf\s*\(")

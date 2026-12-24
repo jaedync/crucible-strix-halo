@@ -272,7 +272,7 @@ class Engine {
     if (!m_.native_fp8_bf16 && MoeSgCtlNeeded(moe_b128_)) {
       moe_sg_ctl_ = Zeros<unsigned>(MoeSgCtlWords(moe_capacity_));
       MoeSgCheckGrids(moe_b128_);  // every instance of the active mode now: a device with no room for the kernel stops at start-up, not at a first verify
-      if (moe_b128_ == kMoeB128Stage && (phase_routing_ || !MoeOverrideActive())) MoeSgStageCheckGrids();
+      if (moe_b128_ == kMoeB128Stage) MoeSgStageCheckGrids();
     }
 #ifdef QWEN4_MODEL_TARGET
     if (m_.native_fp8_bf16 || m_.mtp.L.moe.is_fp8) {
@@ -668,6 +668,7 @@ class Engine {
     dflash2_ = std::make_unique<qwen4::DFlash2Drafter>(dir, true, slots);
   }
   void DFlashStart(int slot, int prompt_end) { dflash2_->Reset(slot, prompt_end); }
+  bool DFlashExtend(int slot, int prompt_end, int live) { return dflash2_->ExtendWindow(slot, prompt_end, live); }
   bool HasDFlash2() const { return dflash2_ != nullptr; }
   void DFlashCommit(int pos0, int count, int row_offset = 0) {
     if (!dflash2_) return;
@@ -1233,6 +1234,7 @@ class Engine {
     int stream = 0;
     const int* tokens = nullptr;
     int rows = 0;
+    bool predict = true;
   };
   int PhaseMoePrefillRows(int width) const {
     if (prefill_rows_ <= 0) return 0;
@@ -2724,19 +2726,33 @@ class Engine {
       return;
     }
     if (stage) {
-      MoeStage(L, G);
-      Mark("moe_gateup");
+      if (const float* ab = AblMlp(li)) {
+        MoeStage(L, G, true, AblMoeExt(li));
+        Mark("moe_gateup");
+        AblateWriteMoe(li, ab, abl_ys_, kHidden, H_, kWide, R);
+        Mark("moe_combine");
+      } else {
+        MoeStage(L, G, false, false);
+        Mark("moe_gateup");
+      }
       return;
     }
     const bool sh_lora = loop_active_passes_ > 0 && li < kLayers && HasLoopSharedLora(loop_pass_, li);
 #ifdef QWEN4_MODEL_TARGET
-    if (L.moe.is_fp8 && !MoeOverrideActive() && !route_dump_ && !ecount_ && !sh_lora && R == 1) {
-      qwen4::Fp8MoeRouteAndUniqueKernel<<<1, kExperts>>>(rlog_, 1, sel_moe_, wts_, fp8_u_exp_, fp8_u_off_, fp8_u_rows_,
-                                                         fp8_slot_map_, fp8_num_unique_);
+#if !(CRUCIBLE_DEBUG_NONFINITE & 1)
+    if (L.moe.is_fp8 && !route_dump_ && !ecount_ && !sh_lora && R == 1) {
+      if (!MoeOverrideActive())
+        qwen4::Fp8MoeRouteAndUniqueKernel<<<1, kExperts>>>(rlog_, 1, sel_moe_, wts_, fp8_u_exp_, fp8_u_off_,
+                                                           fp8_u_rows_, fp8_slot_map_, fp8_num_unique_);
+      else
+        qwen4::Fp8MoeRouteAndUniqueDynKernel<<<1, kExperts>>>(rlog_, 1, moe_top_k_, moe_alpha_norm_ ? 1 : 0,
+                                                              sel_moe_, wts_, fp8_u_exp_, fp8_u_off_, fp8_u_rows_,
+                                                              fp8_slot_map_, fp8_num_unique_);
       Mark("moe_route");
       MoeRows(li, L, G, 1, false, true);
       return;
     }
+#endif
 #endif
     if (!MoeOverrideActive()) MoeRouteKernel<<<R, kExperts>>>(rlog_, sel_moe_, wts_);
     else MoeRouteDynKernel<<<R, kExperts>>>(rlog_, sel_moe_, wts_, moe_top_k_, moe_alpha_norm_ ? 1 : 0);
@@ -2766,8 +2782,8 @@ class Engine {
       const int max_u = std::min(R * moe_top_k_, kExperts);
       qwen4::LaunchFp8MoeDecode(L.moe.d_fp8_experts, fp8_u_exp_, fp8_u_off_, fp8_u_rows_, fp8_num_unique_, x_,
                                 fp8_moe_mid_, fp8_moe_dn_, max_u, R);
-      if (R > kMaxRows || MoeOverrideActive()) {
-        // Packed verify (R = 9..16) or runtime top_k override: shared sg+su+sd then combine.
+      if (R > kMaxRows) {
+        // Packed verify (R = 9..32): shared sg+su+sd then combine.
         if (L.moe.sg.huff.Valid() || L.moe.su.huff.Valid()) {
           qwen4::LaunchBf16LinearView(L.moe.sg.bf16, L.moe.sg.huff, kMoeInter, kHidden, x_, kHidden, fp8_sh_g_,
                                       kMoeInter, nullptr, R, false, false);
@@ -2819,11 +2835,11 @@ class Engine {
       if (const float* ab = AblMlp(li)) {
         qwen4::LaunchFp8MoeSharedDownCombineView(L.moe.sd.bf16, L.moe.sd.huff, fp8_sh_g_, fp8_moe_dn_, fp8_slot_map_,
                                                  wts_, nullptr, abl_y_, kHidden, R, true,
-                                                 AblMoeExt(li) ? abl_ys_ : nullptr);
+                                                 AblMoeExt(li) ? abl_ys_ : nullptr, nullptr, moe_top_k_);
         AblateWriteMoe(li, ab, abl_ys_, kHidden, H_, kWide, R);
       } else {
         qwen4::LaunchFp8MoeSharedDownCombineView(L.moe.sd.bf16, L.moe.sd.huff, fp8_sh_g_, fp8_moe_dn_, fp8_slot_map_,
-                                                 wts_, post_, H_, kWide, R, false);
+                                                 wts_, post_, H_, kWide, R, false, nullptr, nullptr, moe_top_k_);
       }
       Mark("moe_combine");
       return;
@@ -2883,9 +2899,9 @@ class Engine {
 #endif
   }
 
-  // Unified fused-stage stream-grid MoE for R = 1..kMoeSgStageMaxR (1..5 Flash-Next, 1..4 Qwen4; CRUCIBLE_MOE_B128=13).
+  // Unified fused-stage stream-grid MoE for R = 1..kMoeSgStageMaxR (1..5 Flash-Next, 1..4 Qwen4; CRUCIBLE_MOE_B128=13),
+  // plus R = 1 DynK = true under -prime / CRUCIBLE_MOE_TOP_K overrides.
   bool MoeSgStageOn(int li, int R, const LayerGroups& G) const {
-    if (MoeOverrideActive()) return false;
 #if CRUCIBLE_DEBUG_NONFINITE & 1
     constexpr bool kDebugNonfinite = true;
 #else
@@ -2896,7 +2912,7 @@ class Engine {
     return G.moe_uniform_k && G.kr == G.kr_dn &&
            MoeSgStageEligible(moe_b128_, R, G.kr, G.ks, G.gu.cache, m_.native_fp8_bf16, layer_fp8,
                               route_dump_ != nullptr, ecount_ != nullptr, AblMlp(li) != nullptr,
-                              loop_active_passes_ > 0, kDebugNonfinite, G.kr_dn);
+                              loop_active_passes_ > 0, kDebugNonfinite, G.kr_dn, MoeOverrideActive());
   }
 
   // Unfused stream-grid MoE (R = 2..32): requires uniform routed widths (kr == kr_dn) so split-routed layers
@@ -2910,12 +2926,16 @@ class Engine {
   void MoeSgStage(const Layer& L, const LayerGroups& G, int R, bool ablate_store_y = false, bool ablate_ext = false) {
     const MoeSgStageArgs a{G.gu.d_jobs, G.dn.d_jobs, rlog_, L.moe.d_experts,
                            ablate_store_y ? nullptr : post_, ablate_store_y ? abl_y_ : H_, moe_sg_ctl_,
-                           ablate_ext ? abl_ys_ : nullptr, ablate_ext ? wts_ : nullptr};
+                           ablate_ext ? abl_ys_ : nullptr, ablate_ext ? wts_ : nullptr,
+                           moe_top_k_, moe_alpha_norm_ ? 1 : 0};
 #ifdef MODULAR_BUILD
     LaunchMoeSgStageModeModular(R, moe_b128_, G.kr, G.ks, a);
 #else
     switch (R) {
-      case 1: MoeSgStageDispatchWidths<1>(moe_b128_, G.kr, G.ks, a); break;
+      case 1:
+        if (MoeOverrideActive()) MoeSgStageDispatchWidths<1, 0, true>(moe_b128_, G.kr, G.ks, a);
+        else MoeSgStageDispatchWidths<1, 0, false>(moe_b128_, G.kr, G.ks, a);
+        break;
       case 2: MoeSgStageDispatchWidths<2>(moe_b128_, G.kr, G.ks, a); break;
       case 3: MoeSgStageDispatchWidths<3>(moe_b128_, G.kr, G.ks, a); break;
       case 4: MoeSgStageDispatchWidths<4>(moe_b128_, G.kr, G.ks, a); break;
@@ -2932,23 +2952,25 @@ class Engine {
 #endif
   }
 
-  // The route, map, input transform and combine inside the expert launch (moe_stage.h). The route dump, the
-  // expert counts and the ablation read or replace the separate kernels' outputs, so they keep them.
+  // The route, map, input transform and combine inside the expert launch (moe_stage.h). The route dump and
+  // expert counts read separate kernels' outputs, and G.d_gu8 stays stock-sized under MoeOverrideActive().
   bool MoeStageOn(int li, int R) const {
     if (MoeOverrideActive()) return false;
 #if CRUCIBLE_DEBUG_NONFINITE & 1
     return false;  // the probes sit in MoeRouteKernel
 #endif
     const bool layer_fp8 = li == kLayers ? m_.mtp.L.moe.is_fp8 : m_.L[li].moe.is_fp8;
-    return !m_.native_fp8_bf16 && !layer_fp8 && R == 1 && !route_dump_ && !ecount_ && !AblMlp(li) &&
+    return !m_.native_fp8_bf16 && !layer_fp8 && R == 1 && !route_dump_ && !ecount_ &&
            loop_active_passes_ == 0;
   }
 
   // 8-block gate/up items (G.d_gu8). Only the cache policy of the tuned row policy (4) has instances; another
   // policy keeps the separate kernels.
-  void MoeStage(const Layer& L, const LayerGroups& G) {
+  void MoeStage(const Layer& L, const LayerGroups& G, bool ablate_store_y = false, bool ablate_ext = false) {
     const MoeStageArgs a{G.gu.d_jobs, G.d_gu8, G.n_gu8, G.dn.d_jobs, G.dn.d_items, G.dn.nitems,
-                         rlog_, L.moe.d_experts, post_, H_, moe_sync_};
+                         rlog_, L.moe.d_experts, ablate_store_y ? nullptr : post_,
+                         ablate_store_y ? abl_y_ : H_, moe_sync_,
+                         ablate_ext ? abl_ys_ : nullptr, ablate_ext ? wts_ : nullptr};
     const int grid = G.n_gu8 + G.dn.nitems;
 #ifdef MODULAR_BUILD
     LaunchMoeStageModular(G.kr, grid, MoeFusedLds(1, 0, G.gu.lds, G.dn.lds), a);
@@ -4257,7 +4279,7 @@ class Engine {
   void PleBatch(const std::vector<PrefillSpan>& spans, const std::vector<int>& offsets, const std::vector<int>& pos0s,
                 int R, float* H, int ldh);
   void PrefillBlockBatch(int li, const Layer& L, const PrefillLayer& P, const std::vector<PrefillSpan>& spans,
-                         const std::vector<int>& offsets, const std::vector<int>& pos0s, int R);
+                         const std::vector<int>& offsets, const std::vector<int>& pos0s, int R, bool all_ablated);
   bool PrefillPrunes(int R, bool predict, int keep, const std::string& dump) const;
   int PrefillFirstRow(int R, bool predict, int keep, const std::string& dump) const;
   void CheckChunk(int pos0, int R, bool predict);

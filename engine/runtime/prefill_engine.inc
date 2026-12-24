@@ -998,9 +998,11 @@ void Engine::PleBatch(const std::vector<PrefillSpan>& spans, const std::vector<i
 }
 
 void Engine::PrefillBlockBatch(int li, const Layer& L, const PrefillLayer& P, const std::vector<PrefillSpan>& spans,
-                               const std::vector<int>& offsets, const std::vector<int>& pos0s, int R) {
+                               const std::vector<int>& offsets, const std::vector<int>& pos0s, int R,
+                               bool all_ablated) {
   const int sli = StateLayer(li);
-  abl_now_ = {};
+  abl_now_ = (all_ablated && li < kLayers) ? AblPassRows{true, 0} : AblPassRows{};
+  const float* const abl_attn = AblAttn(li);
   const bool half_x = true;
   const bool h_fp16 = UseFp16PrefillH(R);
   HcRead(L.hca, R, true, pf_x_, true, PrefillH(R), PrefillHStride(R), 0, h_fp16);
@@ -1029,7 +1031,7 @@ void Engine::PrefillBlockBatch(int li, const Layer& L, const PrefillLayer& P, co
   // gdn_epi is disabled in multi-slot prefill so GDN depthwise conv never crosses span boundaries (bit-exact).
   P.input.Run(true, true, lin, false, pf_x_);
   Mark(L.attn ? "qsa_proj" : "gdn_proj");
-  const bool direct = P.output.repack && !pf_gdn_micro_;
+  const bool direct = P.output.repack && !pf_gdn_micro_ && !(abl_attn && AblAttnIn(li));
   __half* const out = direct ? P.output.repack : P.output.jobs[0].xh;
   if (L.attn) {
     const auto mark = [&](const char* n) { Mark(n); };
@@ -1081,10 +1083,14 @@ void Engine::PrefillBlockBatch(int li, const Layer& L, const PrefillLayer& P, co
   if (bf16_attn) {
     const Lin& olin = L.attn ? L.qsa.o : L.gdn.out;
     uint16_t* const wtmp = reinterpret_cast<uint16_t*>(pf_wcopy_);
-    qwen4::LaunchBf16LinearView(olin.bf16, olin.huff, kHidden, olin.I, out, olin.I, PrefillH(R), PrefillHStride(R), post_, R, true, true, nullptr, false, false, wtmp, pf_wcopy_cap_, true);
+    if (abl_attn)
+      qwen4::LaunchBf16LinearView(olin.bf16, olin.huff, kHidden, olin.I, out, olin.I, abl_y_, kHidden, nullptr, R, true, false, nullptr, false, false, wtmp, pf_wcopy_cap_, true);
+    else
+      qwen4::LaunchBf16LinearView(olin.bf16, olin.huff, kHidden, olin.I, out, olin.I, PrefillH(R), PrefillHStride(R), post_, R, true, true, nullptr, false, false, wtmp, pf_wcopy_cap_, true);
   } else
 #endif
-  P.output.Run(false, true, lin, direct);
+  (abl_attn && abl_request_ ? P.output_abl : P.output).Run(false, true, lin, direct);
+  if (abl_attn) AblateWriteAttn(li, abl_attn, P.output.jobs[0].xh, PrefillH(R), PrefillHStride(R), R);
   Mark(L.attn ? "qsa_oproj" : "gdn_oproj");
   PrefillMoeHalf(li, L, P, R, 0, half_x);
 }
@@ -1099,11 +1105,14 @@ std::vector<int> Engine::PrefillBatch(const std::vector<PrefillSpan>& spans) {
     offsets[i] = R;
     R += spans[i].rows;
   }
-  // Allow packing up to pf_launch_rows_ (>= 8192 on 4096-grid) so 12 x 384 = 4,608 runs in one single pass.
-  if (R > pf_launch_rows_) std::abort();
+  // Allow packing up to min(pf_launch_rows_, PhaseMoePrefillRows(moe_top_k_)) so both stock and -prime stay in-bounds.
+  const int max_rows = std::min(pf_launch_rows_, PhaseMoePrefillRows(moe_top_k_));
+  if (R > max_rows) std::abort();
+  const bool all_ablated = abl_y_ != nullptr && (!abl_request_ || StreamAblated(spans[0].stream));
   for (size_t i = 0; i < spans.size(); ++i) {
     SelectStream(spans[i].stream);
-    if (ActivePassLoop() > 0 || StreamAblated(spans[i].stream)) std::abort();
+    const bool span_ablated = abl_y_ != nullptr && (!abl_request_ || StreamAblated(spans[i].stream));
+    if (ActivePassLoop() > 0 || span_ablated != all_ablated) std::abort();
     EnsureGdnFp32(*sequence_);
     if (!ContextRowsFit((int)Length(), spans[i].rows, sequence_->EffectiveCapacity(0), pf_room_rows_)) std::abort();
     CheckRopeRows(sequence_->hist.size(), spans[i].rows, sequence_->rope_mode);
@@ -1116,7 +1125,7 @@ std::vector<int> Engine::PrefillBatch(const std::vector<PrefillSpan>& spans) {
     pos0s[i] = int(sequence_->hist.size());
     sequence_->hist.insert(sequence_->hist.end(), spans[i].tokens, spans[i].tokens + spans[i].rows);
   }
-  const bool h_fp16 = CanUseFp16PrefillH(R, false);
+  const bool h_fp16 = CanUseFp16PrefillH(R, all_ablated);
   InPrefillScope prefill_scope(in_prefill_, true, pf_pass_h_fp16_, h_fp16);
   const auto& plans = PrefillPlansFor(R, h_fp16);
   if (!pf_host_tokens_) pf_host_tokens_ = std::make_unique<PinnedInputBuffer<int, kMaxPrefillLaunchRows>>();
@@ -1140,7 +1149,7 @@ std::vector<int> Engine::PrefillBatch(const std::vector<PrefillSpan>& spans) {
   Mark("embed");
   loop_pass_ = 0;
   RunTrunk([&](int) { PleBatch(spans, offsets, pos0s, R, bulk_H, ldh); Mark("ple"); },
-           [&](int l) { PrefillBlockBatch(l, m_.L[l], plans.layers[l], spans, offsets, pos0s, R); },
+           [&](int l) { PrefillBlockBatch(l, m_.L[l], plans.layers[l], spans, offsets, pos0s, R, all_ablated); },
            [&]([[maybe_unused]] int l) {});
 #ifdef QWEN4_MODEL_TARGET
   if (dflash2_) {
@@ -1154,7 +1163,10 @@ std::vector<int> Engine::PrefillBatch(const std::vector<PrefillSpan>& spans) {
   last_prefill_rows_ = R;
   last_prefill_h_fp16_ = h_fp16;
   // Run final head from last span down to 0 so logits_[0..kVocab) stays intact when copied to slot i > 0.
+  bool any_predict = false;
   for (int i = int(spans.size()) - 1; i >= 0; --i) {
+    if (!spans[i].predict) continue;
+    any_predict = true;
     const int last_row = offsets[i] + spans[i].rows - 1;
     float* row_ptr = bulk_H + (size_t)last_row * ldh;
     if (h_fp16) {
@@ -1180,13 +1192,19 @@ std::vector<int> Engine::PrefillBatch(const std::vector<PrefillSpan>& spans) {
   SleepForDevice();
   Collect();
   HIP_OK(hipDeviceSynchronize());
-  std::vector<int> results(spans.size());
-  HIP_OK(hipMemcpy(results.data(), ids_, spans.size() * sizeof(int), hipMemcpyDeviceToHost));
+  std::vector<int> results(spans.size(), -1);
+  if (any_predict) {
+    std::vector<int> dev_ids(spans.size(), -1);
+    HIP_OK(hipMemcpy(dev_ids.data(), ids_, spans.size() * sizeof(int), hipMemcpyDeviceToHost));
+    for (size_t i = 0; i < spans.size(); ++i)
+      if (spans[i].predict) results[i] = dev_ids[i];
+  }
   FinishPleGather();
 #if CRUCIBLE_DEBUG_NONFINITE & 1
   RequireNoNonfiniteSites();
 #endif
-  sampling::RequireFiniteHeadIds(std::span<const int>(results));
+  for (size_t i = 0; i < spans.size(); ++i)
+    if (spans[i].predict) sampling::RequireFiniteHeadIds(std::span<const int>(&results[i], 1));
   SelectStream(spans.back().stream);
   return results;
 }
@@ -1255,8 +1273,8 @@ const Engine::MtpPrefillPlan* Engine::MtpPrefillPlanFor(int R) {
 }
 
 bool Engine::MtpWarm(const float* first, const float* rows, const int* tokens, int count, int mpos) {
-  const bool pass_ablated = abl_y_ != nullptr && (!abl_request_ || StreamAblated(ActiveStream()));
-  const bool h_fp16 = CanUseFp16PrefillH(count, pass_ablated);
+  // PrefillBlock clears abl_now_ at li >= kLayers, so MTP warm-up never writes ablation outputs.
+  const bool h_fp16 = CanUseFp16PrefillH(count, false);
   InPrefillScope prefill_scope(in_prefill_, true, pf_pass_h_fp16_, h_fp16);
   if (prefill_rows_<=0 || VerificationSpansActive() || !crucible::MtpBulkFits(count,pf_launch_rows_))
     return false;

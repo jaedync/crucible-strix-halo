@@ -1679,6 +1679,7 @@ class BatchSpecDecoder : public BatchMtpSlots {
     bool Full() const { return origin == 0 && !mtp_off && mtp_restarts == 0 && !mtp_needs_reset; }
     // Structured output: the request's grammar (shared with the session), null for a request without one.
     std::shared_ptr<crucible::Constraint> grammar;
+    crucible::StateTenant tenant = crucible::kLocalTenant;
   };
   // A closed request's MTP state, until its tail is saved or the slot opens again.
   struct Closed {
@@ -1692,6 +1693,7 @@ class BatchSpecDecoder : public BatchMtpSlots {
   // the token that follows it, so the warm-up of the new rows continues the history as one more prompt chunk.
   void Extend(uint64_t id, int slot, const crucible::ServeRequest& r, size_t live) {
     State& s = states_.at(id);
+    const bool same_tenant = (s.tenant == r.tenant);
     std::optional<Kept> kept;
     if (!s.dflash && !s.mtp_off && !s.mtp_needs_reset) {
       s.lead = 0;
@@ -1700,7 +1702,7 @@ class BatchSpecDecoder : public BatchMtpSlots {
       kept = Kept{s.mpos, s.origin, s.mtp_restarts};
     }
     held_.at(size_t(slot)).reset();
-    Open(id, slot, r, live, kept);
+    Open(id, slot, r, live, kept, true, same_tenant);
   }
   // A fork runs no prompt row, so the trunk stack that First pairs with its first token comes from the donor. The MTP
   // cache starts empty, as after a restore of the whole prompt. Drafts only: the output does not depend on it.
@@ -1710,7 +1712,7 @@ class BatchSpecDecoder : public BatchMtpSlots {
     s.have_carry = true;
   }
   void Open(uint64_t id, int slot, const crucible::ServeRequest& r, size_t cached,
-            const std::optional<Kept>& kept = std::nullopt) {
+            const std::optional<Kept>& kept = std::nullopt, bool extending = false, bool same_tenant = false) {
     State state;
     state.slot = slot; state.spec = r.spec; state.draft_q = float(r.draft_q); state.ids = r.ids; state.stops = r.stop_ids;
     state.sampling = r.sampling;
@@ -1723,6 +1725,7 @@ class BatchSpecDecoder : public BatchMtpSlots {
     state.value = r.draft_value != 0;
     state.tally.detail = r.draft_detail != 0;
     state.grammar = r.grammar;
+    state.tenant = r.tenant;
     if (r.lookup) {
       state.history = crucible::LookupIndex(r.lookup_min);
       if constexpr (requires { engine_.TokenClasses(); }) {
@@ -1734,7 +1737,10 @@ class BatchSpecDecoder : public BatchMtpSlots {
 #ifdef QWEN4_MODEL_TARGET
     if (engine_.HasDFlash2()) {
       // Checkpoints contain only the verified target. A fresh draft suffix cannot read a prior tenant's KV.
-      engine_.DFlashStart(slot, int(r.ids.size()));
+      // On a same-tenant Extend where the draft window ends right at `cached`, keep the existing DFlash2 KV.
+      if (!extending || !same_tenant || !engine_.DFlashExtend(slot, int(r.ids.size()), int(cached))) {
+        engine_.DFlashStart(slot, int(r.ids.size()));
+      }
       state.dflash = true;
       state.spec = crucible::SpanDraftDepth(r.spec, crucible::NeuralSpanRows(engine_.SpanRows()));
       state.mtp_off = true;

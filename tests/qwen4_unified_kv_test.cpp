@@ -2875,8 +2875,9 @@ static void TestPagedPrefillCutAndNearEndReuse() {
   session.Close(2);
 
   // Request 3 has shared_prefix_tokens = 320 and 80 trailing tokens (400 total <= 1024).
-  // Even if handed to PrefillBatch alongside an unrelated 400-token request, PrefillBatch must
-  // route Request 3 to fallback single-slot Prefill so it cuts at 320 and sibling Request 4 hits 320 (H1).
+  // qwen4-fn-03: PrefillBatch batches Request 3's 320-token cut span (predict = false) alongside
+  // Request 5 (400 tokens, predict = true), persists the 320-token checkpoint, and finishes
+  // Request 3's remaining 80-token tail via fallback so sibling Request 4 hits 320.
   ServeRequest req3;
   req3.ids = MakeTokens(5000, 400);
   req3.max_tokens = 2;
@@ -2893,7 +2894,9 @@ static void TestPagedPrefillCutAndNearEndReuse() {
   CHECK(ev3.size() == 1 && ev_other.size() == 1);
   const int batch_before = engine.prefill_batch_calls;
   auto pb = session.PrefillBatch({3, 5});
-  CHECK(pb.size() == 2 && engine.prefill_batch_calls == batch_before);  // req3 excluded from PrefillBatch
+  CHECK(pb.size() == 2 && engine.prefill_batch_calls == batch_before + 1);
+  CHECK(engine.prefill_batch_widths.back() == 720);
+  CHECK((engine.prefill_batch_predicts.back() == std::vector<bool>{false, true}));
   // Sibling Request 4 immediately hits the 320-token shared checkpoint persisted by req3!
   ServeRequest req4 = req3;
   req4.ids.back() = 9999;

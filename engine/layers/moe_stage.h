@@ -42,9 +42,11 @@ struct MoeStageArgs {
   int n_dn;
   const float* logits;  // [R][kExperts + 1] router logits, the shared gate last
   const ExpertPtrs* experts;
-  const float* post;    // [R][kStreams] inject gates
-  float* H;             // residual streams
+  const float* post;    // [R][kStreams] inject gates; nullptr => ablation store_y mode (writes H = abl_y_)
+  float* H;             // residual streams, or [R][kHidden] abl_y_ when post == nullptr
   unsigned* sync;       // kMoeStageWords
+  float* abl_ys = nullptr;   // optional [R][kHidden] pre-gate shared expert output (Qwen4 ablate.2)
+  float* abl_wts = nullptr;  // optional [R][kSlots] shared gate weight at [r * kSlots + kTopK] (Qwen4 ablate.2)
 };
 
 template <int R>
@@ -290,14 +292,30 @@ __device__ __forceinline__ void MoeStageCombine(const MoeStageArgs& a, int g, co
       }
 #pragma unroll
       for (int q = 0; q < kG; ++q) {
-        if (k0 + q >= kSlots) break;
+        const int k = k0 + q;
+        if (k >= kSlots) break;
         float v[4];
 #pragma unroll
         for (int i = 0; i < 4; ++i) v[i] = 0.f + raw[q][i];  // LinOutBlock's S=1 sum, signed zeros included
         Wht128Dpp(v);
+        // Explicit fmaf keeps single-rounding accumulation in the same block before the optional
+        // ablation branch so LLVM cannot hoist v_mul_f32 across the CFG edge (Issue #356 / #360).
 #pragma unroll
-        for (int i = 0; i < 4; ++i) y[i] = fmaf(wk[q], v[i] * (kHadNorm * sv[q][i]), y[i]);
+        for (int i = 0; i < 4; ++i) {
+          v[i] = v[i] * (kHadNorm * sv[q][i]);
+          y[i] = fmaf(wk[q], v[i], y[i]);
+        }
+        if (k == kTopK && a.abl_ys) {
+          float4 sv4{v[0], v[1], v[2], v[3]};
+          *reinterpret_cast<float4*>(a.abl_ys + (size_t)r * kHidden + c0) = sv4;
+          if (blk == 0 && lane == 0 && a.abl_wts) a.abl_wts[(size_t)r * kSlots + kTopK] = wk[q];
+        }
       }
+    }
+    if (!a.post) {
+      float4 out{y[0], y[1], y[2], y[3]};
+      *reinterpret_cast<float4*>(a.H + (size_t)r * kHidden + c0) = out;
+      continue;
     }
     // The residual streams and gates load after the slots (rocm10-retune): loaded with the first slots, their 20
     // VGPR stayed live through the slot groups and spilled (7.2.4 17 VGPR, 10.1 25 VGPR at the 96 VGPR cap).
