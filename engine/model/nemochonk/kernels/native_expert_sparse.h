@@ -31,15 +31,16 @@ __device__ __forceinline__ float AddPair(uint32_t weights, uint32_t values, floa
 }
 
 // The weights of one step for a wave: 32 lanes by 4 inputs by 8 stored outputs.
+template <int Waves>
 struct SparseWeights {
-  static constexpr int kSlots = 12;  // Four waves for each strip of 128 outputs. Four of 16 waves have no slot.
+  static constexpr int kSlots = 12;  // Four waves for each strip of 128 outputs. The other waves have no slot.
   __amdgpu_buffer_rsrc_t weight, scale;
   const uint32_t* codes;
   int wave, first, half, group;
   uint32_t raw[4], code;
 
   // Another group of four waves rests in each step.
-  __device__ __forceinline__ int Slot(int step) const { return (wave + 4 * step) & 15; }
+  __device__ __forceinline__ int Slot(int step) const { return (wave + 4 * step) & (Waves - 1); }
 
   // live: the 32 inputs of the step, in pairs that are not zero in all rows of the tile. The weights of the others
   // stay in memory: their address is out of range, and such a load returns zero.
@@ -98,25 +99,32 @@ struct SparseWeights {
   }
 };
 
-__attribute__((amdgpu_waves_per_eu(8))) static __global__ void __launch_bounds__(512) SparseSecondKernel(Experts a) {
+// Two adjacent tiles of an expert share the weights in one workgroup of 32 waves, a whole WGP. A last tile without a
+// partner takes a workgroup of 16 waves.
+template <int Waves>
+__attribute__((amdgpu_waves_per_eu(8))) static __global__ void __launch_bounds__(Waves * 32) SparseSecondKernel(Experts a) {
+  constexpr bool kPair = Waves == 32;
   constexpr int kRows = 8, kWords = SparseStage::kOutputs / 32, kSteps = w2::kIn / SparseStage::kInputs;
   const Tile tile = a.tiles[blockIdx.y];
   if (!tile.span) return;
   const int t = threadIdx.x, lane = t & 31, first = blockIdx.x * SparseStage::kOutputs;
   if (tile.expert == linear::kExperts) {
+    if (kPair) return;
     // Zeros for the padding routes. Nothing reads their activations.
     if (t < SparseStage::kOutputs)
       for (int i = 0; i < tile.span; ++i) a.y[size_t(a.perm[tile.first + i]) * w2::kOut + first + t] = 0;
     return;
   }
+  const int span = PairRows(a.tiles, blockIdx.y, gridDim.y);
+  if (!span || (span > 128) != kPair) return;
   __shared__ SparseStage lds;
   lds.pairs.Fill();
   linear::PanelSync();
 
   const int wave = __builtin_amdgcn_readfirstlane(t >> 5), index = 2 * linear::kExperts + tile.expert;
-  const int row0 = tile.first + wave * kRows, live = tile.span - wave * kRows;
+  const int row0 = tile.first + wave * kRows, live = span - wave * kRows;
   const auto* codes = reinterpret_cast<const uint32_t*>(a.table[index + linear::kExperts]);
-  SparseWeights weights{StreamRsrc(reinterpret_cast<const uint32_t*>(a.table[index]), w2::kBytes),
+  SparseWeights<Waves> weights{StreamRsrc(reinterpret_cast<const uint32_t*>(a.table[index]), w2::kBytes),
                         StreamRsrc(codes, w2::kScaleCodes / 4), codes, wave, first, t & 1, lane / 2, {}, 0};
   // Lanes 0 to 15 hold the 16 pairs of an even row, the others those of the next row.
   using native_activation::Bytes;
@@ -126,7 +134,8 @@ __attribute__((amdgpu_waves_per_eu(8))) static __global__ void __launch_bounds__
   // A dot product reads a pair of inputs, and its rounding can depend on the weight of an input that is zero. The
   // weights of a pair stay in memory only if both inputs are zero in all rows.
   auto live_inputs = [&](int step) {
-    const uint32_t pairs = (live_words[step] | live_words[step] >> 1) & 0x55555555u;
+    const uint32_t live = live_words[step] | (kPair ? live_words[step + Bytes::kGroups] : 0u);
+    const uint32_t pairs = (live | live >> 1) & 0x55555555u;
     return pairs | pairs << 1;
   };
   const auto input = StreamRsrc(reinterpret_cast<const uint32_t*>(mid.values), strip * (w2::kIn / Bytes::kStrip));
@@ -204,7 +213,11 @@ __attribute__((amdgpu_waves_per_eu(8))) static __global__ void __launch_bounds__
 inline hipError_t SparseSecondLaunch(const Experts& a, hipStream_t stream = nullptr) {
   const int bound = TileBound<128>(a.slots);
   if (!a.table || !a.tiles || !a.perm || !a.mid || !a.y || !bound) return hipErrorInvalidValue;
-  SparseSecondKernel<<<dim3(w2::kOut / SparseStage::kOutputs, bound), 512, 0, stream>>>(a);
+  const dim3 grid(w2::kOut / SparseStage::kOutputs, bound);
+  SparseSecondKernel<32><<<grid, 1024, 0, stream>>>(a);
+  const auto status = hipGetLastError();
+  if (status != hipSuccess) return status;
+  SparseSecondKernel<16><<<grid, 512, 0, stream>>>(a);
   return hipGetLastError();
 }
 
