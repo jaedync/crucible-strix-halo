@@ -1,7 +1,7 @@
 {
   "spec": "schedForkPd.qnt",
   "quint": "0.33.1",
-  "syncCommit": "980af4f",
+  "syncCommit": "ff653c2",
   "invariants": [
     "slotOwnership",
     "noLostJob",
@@ -166,7 +166,7 @@
     },
     {
       "name": "append",
-      "why": "Two continuations of one held job, with an admission limit that can refuse the fallback, and one pause.",
+      "why": "Two continuations of one held job, with an admission limit that the fallback passes, and one pause.",
       "replace": [
         {
           "from": "pure val CONFIG = \"pool\"",
@@ -189,28 +189,7 @@
           "to": "pure val MAX_TICKS = 0"
         }
       ],
-      "expect": "pass",
-      "invariants": [
-        "slotOwnership",
-        "noLostJob",
-        "oneEnd",
-        "noLostToken",
-        "reservationExact",
-        "isolation",
-        "forkAtPromptEnd",
-        "appendQueue",
-        "steppedMark",
-        "stopsAtCap",
-        "openFits",
-        "ticketKept",
-        "backoffKept",
-        "pausedFirst",
-        "noThrash",
-        "resumesInTime",
-        "noStuckJob",
-        "compileBudget",
-        "siblingsWait"
-      ]
+      "expect": "pass"
     },
     {
       "name": "append-timeout",
@@ -233,28 +212,7 @@
           "to": "pure val MAX_BUSY = 0"
         }
       ],
-      "expect": "pass",
-      "invariants": [
-        "slotOwnership",
-        "noLostJob",
-        "oneEnd",
-        "noLostToken",
-        "reservationExact",
-        "isolation",
-        "forkAtPromptEnd",
-        "appendQueue",
-        "steppedMark",
-        "stopsAtCap",
-        "openFits",
-        "ticketKept",
-        "backoffKept",
-        "pausedFirst",
-        "noThrash",
-        "resumesInTime",
-        "noStuckJob",
-        "compileBudget",
-        "siblingsWait"
-      ]
+      "expect": "pass"
     },
     {
       "name": "append-cancel",
@@ -277,28 +235,7 @@
           "to": "pure val MAX_TICKS = 0"
         }
       ],
-      "expect": "pass",
-      "invariants": [
-        "slotOwnership",
-        "noLostJob",
-        "oneEnd",
-        "noLostToken",
-        "reservationExact",
-        "isolation",
-        "forkAtPromptEnd",
-        "appendQueue",
-        "steppedMark",
-        "stopsAtCap",
-        "openFits",
-        "ticketKept",
-        "backoffKept",
-        "pausedFirst",
-        "noThrash",
-        "resumesInTime",
-        "noStuckJob",
-        "compileBudget",
-        "siblingsWait"
-      ]
+      "expect": "pass"
     },
     {
       "name": "kept",
@@ -959,28 +896,7 @@
           "to": "pure val MAX_PEND = 0"
         }
       ],
-      "expect": "pass",
-      "invariants": [
-        "slotOwnership",
-        "noLostJob",
-        "oneEnd",
-        "noLostToken",
-        "reservationExact",
-        "isolation",
-        "forkAtPromptEnd",
-        "appendQueue",
-        "steppedMark",
-        "stopsAtCap",
-        "openFits",
-        "ticketKept",
-        "backoffKept",
-        "pausedFirst",
-        "noThrash",
-        "resumesInTime",
-        "noStuckJob",
-        "compileBudget",
-        "siblingsWait"
-      ]
+      "expect": "pass"
     },
     {
       "name": "defect-compile-clock",
@@ -1398,8 +1314,8 @@
       }
     },
     {
-      "name": "open-answer-limit",
-      "why": "F6. The fallback of a refused append needs room under the admission limit (append.rs:80-94).",
+      "name": "defect-answer-limit",
+      "why": "F6. The fallback of a refused append or an unheld continuation needs room under the admission limit.",
       "replace": [
         {
           "from": "pure val CONFIG = \"pool\"",
@@ -1428,50 +1344,15 @@
         {
           "from": "pure val MAX_READS = 1",
           "to": "pure val MAX_READS = 0"
+        },
+        {
+          "from": "pure val FIX_ANSWER_LIMIT = 1",
+          "to": "pure val FIX_ANSWER_LIMIT = 0"
         }
       ],
       "expect": {
         "violates": "replyGoesOn"
       }
-    },
-    {
-      "name": "option-answer-limit",
-      "why": "F6 with the other decision: an answer does not need room under the admission limit.",
-      "replace": [
-        {
-          "from": "pure val CONFIG = \"pool\"",
-          "to": "pure val CONFIG = \"append\""
-        },
-        {
-          "from": "pure val MAX_CANCELS = 1",
-          "to": "pure val MAX_CANCELS = 0"
-        },
-        {
-          "from": "pure val MAX_CLEARS = 1",
-          "to": "pure val MAX_CLEARS = 0"
-        },
-        {
-          "from": "pure val MAX_BUSY = 1",
-          "to": "pure val MAX_BUSY = 0"
-        },
-        {
-          "from": "pure val MAX_PAUSES = 1",
-          "to": "pure val MAX_PAUSES = 0"
-        },
-        {
-          "from": "pure val MAX_TICKS = 1",
-          "to": "pure val MAX_TICKS = 0"
-        },
-        {
-          "from": "pure val MAX_READS = 1",
-          "to": "pure val MAX_READS = 0"
-        },
-        {
-          "from": "pure val FIX_ANSWER_LIMIT = 0",
-          "to": "pure val FIX_ANSWER_LIMIT = 1"
-        }
-      ],
-      "expect": "pass"
     },
     {
       "name": "precondition-loop-banks",
@@ -1717,8 +1598,8 @@
       }
     },
     {
-      "name": "mutant-lost-503",
-      "mirrors": "append.rs:85 serve_held cancels the answer before it delivers the 503",
+      "name": "mutant-fallback-no-pending",
+      "mirrors": "append.rs serve_held fallback does not add reserved_tokens to pending",
       "replace": [
         {
           "from": "pure val CONFIG = \"pool\"",
@@ -1749,12 +1630,12 @@
           "to": "pure val MAX_READS = 0"
         },
         {
-          "from": "\"replyCut\").deliverEnd(f).cancelJob(first).cancelJob(f)",
-          "to": "\"replyCut\").cancelJob(first).cancelJob(f).deliverEnd(f)"
+          "from": "val z = { ...y, pending: y.pending + reserved(f) }.cancelJob(first).stamp(f)",
+          "to": "val z = y.cancelJob(first).stamp(f)"
         }
       ],
       "expect": {
-        "violates": "oneEnd"
+        "violates": "reservationExact"
       }
     },
     {

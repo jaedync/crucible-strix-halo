@@ -3,9 +3,9 @@
 This folder holds a checked model of the batch scheduler of `crucible-server`. The model is `schedForkPd.qnt` (Quint). TLC
 checks each order of events inside the bounds of a check. A Rust test replays runs of the model on the real scheduler.
 
-**State:** the model follows commit `980af4f` plus the change of `waits_for_grammar` in `batch/command.rs` that came with
-this record. The first version followed v0.57.0 (`8cb5bf2`) and found six defects. Findings 1 to 5 are fixed. Finding 6 is an
-open design decision, and the code keeps its v0.57.0 behavior.
+**State:** the model follows commit `ff653c2` plus the Finding 6 continuation-limit change in `admission.rs`,
+`append.rs`, and `batch_backend.rs` that came with this record. The first version followed v0.57.0 (`8cb5bf2`) and found
+six defects. All six findings are fixed.
 
 ## Promise
 
@@ -52,9 +52,8 @@ shortest event order for each broken property.
 | `replyGoesOn` | A full compile queue or a full admission limit does not end a reply that already gave output. |
 | `continuationGoesOn` | A continuation does not wait behind the pool block of other jobs while a slot for it is free. |
 
-All checks on the code have the first 19 properties. Two properties have a smaller scope:
+All checks on the code have the first 20 properties. One property has a smaller scope:
 
-- `replyGoesOn` is not in the `append` checks and `early-resume-append`. Their small admission limit reaches finding 6.
 - `continuationGoesOn` is in `kept`, `kept-slot`, `kept-slot-timeout`, `classes`, `classes-no-hold` and `groups`. In the
   configurations `pool` and `append` a pause can take the held slot of the first job. Its answer then queues as an ordinary
   request and waits for the full pool. That is the rule of `publish_paused`, and it breaks this property.
@@ -75,7 +74,7 @@ with the fix has the same jobs and budgets and passes. The tests are in `sched/b
 | 3: a continuation loses its kept slot | medium | fixed in `#383` and `#393` | `kept-slot`, `kept-slot-timeout` | `a_compiling_continuation_keeps_its_slot` and the three tests after it |
 | 4: siblings do not wait for a paused leader | low | fixed in `#383` | `paused-leader` | `siblings_wait_for_a_leader_that_pauses_in_its_prompt` |
 | 5: a job resumes in the pass after its pause | low | fixed in `#393` | `early-resume`, `early-resume-cap`, `early-resume-append` | `an_end_in_the_pass_of_a_pause_does_not_resume_the_paused_job` |
-| 6: the admission limit ends a reply after its thought | medium | open decision | `option-answer-limit` shows the other decision | the check `open-answer-limit` |
+| 6: the admission limit ends a reply after its thought | medium | fixed with this record | `append`, `append-timeout`, `append-cancel`, `early-resume-append` | `a_refused_append_continuation_passes_the_admission_limit`, `an_unheld_continuation_passes_the_admission_limit`, `a_continuation_releases_its_over_limit_reservation_on_every_exit` |
 
 ### Finding 1: an old grammar wait ends a resumed request at once
 
@@ -142,18 +141,21 @@ and then the release added 1.
 
 Now `publish_paused` counts the ends of the same pass, and `publish` keeps the pool closed after such a pass.
 
-### Finding 6: the admission limit can end a reply after its thought (open)
+### Finding 6: the admission limit ends a reply after its thought
 
-An append that the engine refuses becomes an ordinary request. It then needs room under the limit of pending tokens
-(`serve_held`). `batch_continue` has the same limit when the slot is no longer held.
+An append that the engine refuses becomes an ordinary request. It then needed room under the limit of pending tokens
+(`serve_held`). `batch_continue` had the same limit when the slot was no longer held.
 
 1. A thought is held at its cap, and its answer is in the append queue.
 2. Other requests wait for a slot and fill the limit of pending tokens.
 3. The engine refuses the append, for example with `constraint_pending`.
-4. The client gets the thought and then status 503.
+4. The client got the thought and then status 503.
 
-The code sends this 503 on purpose. The check `open-answer-limit` keeps the event order. The check `option-answer-limit` shows
-that the answer can pass the limit and all properties hold (`FIX_ANSWER_LIMIT = 1`).
+Now the answer of an accepted request passes the pending-token and waiting-queue limits. `serve_held` puts the fallback
+continuation into `waiting` and adds its tokens to `pending`. `batch_continue` uses `Reservation::for_continuation` when
+the slot is no longer held. Ordinary new requests still stop at `Admission::limit` while the continuation waits. The
+continuation releases its exact pending tokens when it opens, cancels, or ends with an error. The check `defect-answer-limit`
+keeps the old behavior (`FIX_ANSWER_LIMIT = 0`).
 
 ### Precondition: loop banks and a pool that pauses
 
@@ -163,17 +165,17 @@ bank check to `admit_paused` before an engine gets both.
 
 ## Results
 
-All 65 checks gave the expected result (TLC, Quint 0.33.1, 2026-12-24): 27 checks of the code, 1 check of the other decision
-for finding 6, 13 checks that must break, 23 mutants and 1 survivor. The checks visited 1,280,016 distinct states.
+All 64 checks gave the expected result (TLC, Quint 0.33.1, 2026-12-24): 27 checks of the code, 13 checks that must break,
+23 mutants and 1 survivor. The checks visited 1,275,530 distinct states.
 
 | Check on the code | Distinct states | Depth | What it covers |
 |---|---|---|---|
 | `pool` | 16,629 | 60 | A group (n = 2) with a think cap, its answer and another tenant on two slots: a busy pool and one pause. |
 | `pool-timeout` | 32,918 | 63 | The same jobs with one pause. The answer can come later than the output timeout. |
 | `pool-cancel` | 5,614 | 56 | The same jobs. A client can leave at any phase. |
-| `append` | 2,894 | 49 | Two continuations of one held job, with an admission limit that can refuse the fallback, and one pause. |
-| `append-timeout` | 12,758 | 56 | The same jobs with one pause. The answer can come later than the output timeout. |
-| `append-cancel` | 4,142 | 43 | The same jobs. A client can leave at any phase, and the thought can close early. |
+| `append` | 2,872 | 49 | Two continuations of one held job, with an admission limit that the fallback passes, and one pause. |
+| `append-timeout` | 12,678 | 56 | The same jobs with one pause. The answer can come later than the output timeout. |
+| `append-cancel` | 4,098 | 43 | The same jobs. A client can leave at any phase, and the thought can close early. |
 | `kept` | 25,396 | 57 | Four jobs on three slots: a slot is kept for an answer while others decode. |
 | `classes` | 14,306 | 74 | An engine without a pool: two slot classes, one loop bank, and an answer that does not fit the small slot. |
 | `classes-no-hold` | 36,512 | 77 | The same jobs on an engine without holds: each answer takes a kept slot. |
@@ -194,7 +196,7 @@ for finding 6, 13 checks that must break, 23 mutants and 1 survivor. The checks 
 | `paused-leader` | 5,241 | 57 | F4: a leader with one sibling pauses in its prompt. |
 | `early-resume` | 11,984 | 51 | F5: a lease ends in the pass that pauses another one. |
 | `early-resume-cap` | 32,918 | 63 | F5: the same pass, and the paused job waits at its think cap until the output timeout. |
-| `early-resume-append` | 7,989 | 54 | F5: two continuations and the output timeout. |
+| `early-resume-append` | 7,932 | 54 | F5: two continuations and the output timeout. |
 
 | Check that must break | Broken property | Event order (steps) | What it shows |
 |---|---|---|---|
@@ -209,7 +211,7 @@ for finding 6, 13 checks that must break, 23 mutants and 1 survivor. The checks 
 | `half-fix-full-queue-choices` | `replyGoesOn` | 13 | A fix of F2 for the resume and the answer leaves the sibling. This is the code of commit 980af4f. |
 | `half-fix-kept-slot` | `backoffKept` | 23 | A fix of F3 without the backoff in admit_successor opens again and again without a pause. |
 | `half-fix-paused-leader` | `forkAtPromptEnd` | 27 | A fix of F4 without fork_children in the resume forks from a lease that kept no fork output. |
-| `open-answer-limit` | `replyGoesOn` | 20 | F6. The fallback of a refused append needs room under the admission limit (append.rs:80-94). |
+| `defect-answer-limit` | `replyGoesOn` | 18 | F6. The fallback of a refused append or an unheld continuation needs room under the admission limit. |
 | `precondition-loop-banks` | `openFits` | 27 | admit_paused has no loop bank check. An engine with loop banks must not pause leases. No engine of v0.57.0 has both. |
 
 | Mutant | Broken property | The code mistake that it copies |
@@ -220,7 +222,7 @@ for finding 6, 13 checks that must break, 23 mutants and 1 survivor. The checks 
 | `mutant-kept-slot-twice` | `slotOwnership` | admit.rs keep_while_compiling does not take the slot out of free_contexts |
 | `mutant-silent-timeout` | `oneEnd` | admit.rs:440 the grammar timeout forgets the job and sends no error |
 | `mutant-resume-one-token-short` | `noLostToken` | admit.rs:342 admit_paused computes one token too few for the rest of the reply |
-| `mutant-lost-503` | `oneEnd` | append.rs:85 serve_held cancels the answer before it delivers the 503 |
+| `mutant-fallback-no-pending` | `reservationExact` | append.rs serve_held fallback does not add reserved_tokens to pending |
 | `mutant-resume-forgets-tokens` | `noLostToken` | admit.rs:401 open_resumed does not set already_emitted |
 | `mutant-double-refund` | `reservationExact` | admit.rs:472-480 open_waiting returns the reservation of a job that went back to the queue |
 | `mutant-prefix-ignores-tenant` | `isolation` | prefix_admission.rs:55-63 common_rows does not compare the tenant and the mode |
@@ -316,16 +318,17 @@ real KV pool, with a fake model and no GPU. All 6 groups hold on `980af4f`. The 
 test compares the queues, the leases, the paused and kept records, the reservation, the compile and prefix waits, the PD
 retry, the disk state, and the tokens and ends of each client.
 
-The file has 226 traces in 10 configurations, with up to 100 steps: random runs, and runs to a rare state (a fork, an append,
-a lift, a pause before the first token, a second continuation, a kept slot, an answer that waits for its grammar in its kept
-slot, a full compile queue at a resume, an answer and a sibling, a pause and an end in one pass, and others). The model and
-the real worker agree after each step of all 226 traces.
+The file has 227 traces in 10 configurations, with up to 100 steps: random runs, and runs to a rare state (a fork, an append,
+a lift, a pause before the first token, a second continuation, an answer that passes the admission limit, a kept slot, an
+answer that waits for its grammar in its kept slot, a full compile queue at a resume, an answer and a sibling, a pause and
+an end in one pass, and others). The model and the real worker agree after each step of all 227 traces.
 
-`code_mutants.py` makes 18 changes of the scheduler in a copy of the tree, one at a time. 11 of them take away a part of the
-fixes of findings 1 to 5. The replay finds 16 changes. Direct tests find the other two:
+`code_mutants.py` makes 20 changes of the scheduler in a copy of the tree, one at a time. 13 of them take away a part of the
+fixes of findings 1 to 6. The replay finds 17 changes. Direct tests find the other three:
 
 - `f1-busy-pool-keeps-compile-wait`: no trace has a grammar wait that a full pool ends.
 - `fork-ignores-stepped`: this is the survivor of the model.
+- `f6-unheld-answer-hits-limit`: the over-limit witness can trigger on `serve_held` instead of `batch_continue`.
 
 ## Commands
 

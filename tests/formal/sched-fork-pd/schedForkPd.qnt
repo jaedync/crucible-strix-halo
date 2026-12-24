@@ -31,8 +31,8 @@ module schedForkPd {
   pure val FIX_PAUSED_LEADER = 2
   // F5: 1: paused_epoch counts the leases that end in the same pass, and the pool stays blocked after that pass.
   pure val FIX_PAUSE_EPOCH = 1
-  // F6, an open design decision: 1: a continuation does not need room under the admission limit.
-  pure val FIX_ANSWER_LIMIT = 0
+  // F6: 1: a continuation does not need room under the admission limit.
+  pure val FIX_ANSWER_LIMIT = 1
 
   // ---- Constants of the code (seconds) ----
   pure val COMPILE_POLL = 0      // 0.02 s, constraint.rs COMPILE_POLL_SECONDS: over after any tick (compare with <=)
@@ -1047,6 +1047,8 @@ module schedForkPd {
   val noLateFork = not(s.pc == "admit" and s.activeJob("S") and s.activeJob("L") and s.active.get(s.idOf("L")).orig != 0 and s.active.get(s.idOf("L")).count == 1)
   // F5: a lease ended in the pass of a pause, and another one still runs.
   val noPauseWithEnd = not(s.pc == "admit" and s.active.keys() != Set() and s.paused.indices().exists(i => s.paused.nth(i).epoch == s.epoch and s.epoch > 0))
+  // F6: an answer passed the admission limit and waits in the queue.
+  val noOverLimitAnswer = not(s.pending > CFG.limit and JOBS.exists(j => attr(j).after != "" and (s.waiting.has(j) or s.queue.has(j))))
   // A kept slot waits for its continuation.
   val noKept = s.kept.length() == 0
   // A leader paused before its first token.

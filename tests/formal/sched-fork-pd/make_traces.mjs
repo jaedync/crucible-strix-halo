@@ -21,7 +21,7 @@ const plans = [
 	{ name: "pool", n: 6, witnesses: ["noLateFork", "noPauseWithEnd"], budgets: { ...answers, MAX_BUSY: 0, MAX_PEND: 0 } },
 	{ name: "pool", n: 6, witnesses: ["noFullAnswer"], budgets: { ...answers, MAX_FULL: 2, MAX_PEND: 0, MAX_PAUSES: 0, MAX_BUSY: 0 } },
 	{ name: "choices", n: 12, witnesses: ["noFullSibling"], budgets: { MAX_CANCELS: 0, MAX_FULL: 2 } },
-	{ name: "append", n: 20, witnesses: ["noSecondAppend"], budgets: { ...answers, MAX_FULL: 1 } },
+	{ name: "append", n: 20, witnesses: ["noSecondAppend", "noOverLimitAnswer"], budgets: { ...answers, MAX_FULL: 1 } },
 	{ name: "kept", n: 20, steps: 100, witnesses: ["noKept"], budgets: { ...answers, MAX_PAUSES: 0, MAX_PEND: 2 } },
 	{ name: "kept", n: 6, steps: 100, witnesses: ["noKeptWait"], budgets: { ...answers, MAX_PAUSES: 0, MAX_PEND: 3 } },
 	{ name: "classes", n: 20, witnesses: ["noKept"], budgets: { ...answers, MAX_STOPS: 1 } },

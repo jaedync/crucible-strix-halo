@@ -562,7 +562,8 @@ impl Replay {
                 let sent = if action == "contAppend" {
                     enqueue_append(&shared, &follow)
                 } else {
-                    Reservation::new(&shared, follow.ids_len()).and_then(|r| enqueue(&shared, &follow, Some(r)))
+                    Reservation::for_continuation(&shared, follow.ids_len())
+                        .and_then(|r| enqueue(&shared, &follow, Some(r)))
                 };
                 match sent {
                     Ok(()) => drop(self.jobs.insert("F".into(), follow)),
