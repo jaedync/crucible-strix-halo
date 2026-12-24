@@ -35,6 +35,7 @@ RUN cmake -S . -B build/qwen4 -G Ninja -DGPU_ARCH=gfx1151 -DQWEN4_MODEL_TARGET=O
       *) ninja -C build/flashnext -j "${BUILD_JOBS}" crucible_plugin_muse_glimmer \
          && cp build/flashnext/lib/libcrucible_muse_glimmer.so /opt/crucible/lib/crucible/ ;; \
     esac \
+ && git rev-parse HEAD > .source-commit \
  && rm -rf build/qwen4 build/flashnext .git
 
 FROM ${RUST_IMAGE} AS rust-build
@@ -44,7 +45,7 @@ RUN apt-get update \
 COPY --from=engine-build /opt/crucible /opt/crucible
 WORKDIR /opt/crucible
 # Build the unified zero-Python Rust binary with static image codecs (glibc <= 2.36).
-RUN CRUCIBLE_STATIC_CODECS=1 cargo build --manifest-path rust/Cargo.toml --release -p crucible-server --bin crucible \
+RUN CRUCIBLE_GIT_SHA="$(cat .source-commit)" CRUCIBLE_STATIC_CODECS=1 cargo build --manifest-path rust/Cargo.toml --release -p crucible-server --bin crucible \
  && mkdir -p /opt/crucible/bin \
  && cp rust/target/release/crucible /opt/crucible/bin/crucible \
  && rm -rf rust/target

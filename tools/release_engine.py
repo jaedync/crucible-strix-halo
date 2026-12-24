@@ -306,6 +306,13 @@ def check_build_info(binary, info_file, commit):
     return {k: info[k] for k in ("commit", "dirty", "binary_sha256", "hipcc_version", "gpu_arch") if k in info}
 
 
+def check_server_commit(binary, commit):
+    """Refuse a server that cannot name its commit: GET /v1/identity gives null on a machine without the checkout."""
+    if commit.encode() not in Path(binary).read_bytes():
+        raise Refusal(f"The server {binary} does not hold the commit {commit[:12]}. Build it with CRUCIBLE_GIT_SHA set to this "
+                      "commit (tools/build_release_server.sh or `make release-engine`).")
+
+
 def release_manifest(args, paths):
     plugin = args.flashnext_plugin
     info = check_build_info(plugin, args.build_info or _info_path(plugin), args.commit)
@@ -358,6 +365,7 @@ def cmd_release(args):
         raise Refusal(f"{out} exists. Give a new folder.")
     paths = {"crucible": args.server_binary}
     paths.update({f"libcrucible_{f}.so": getattr(args, f"{f}_plugin") for f in FAMILIES})
+    check_server_commit(args.server_binary, args.commit)
     manifest = release_manifest(args, paths)
     # Standalone stamp and needs also run in minimal source trees without the launcher.
     sys.path.insert(0, str(ROOT / "tools"))
