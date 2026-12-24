@@ -154,7 +154,9 @@ static_assert(kernels::g64::PanelRows(kChunk)==kChunk);
 static_assert(sizeof(gpu::Scratch::prepared)>=size_t(kChunk)*kDenseWidth*sizeof(uint16_t));
 static_assert(sizeof(gpu::Scratch::prepared)>=4*size_t(kChunk)*kWidth*sizeof(uint16_t));
 static_assert(sizeof(Workspace::mid)>=size_t(kChunk)*kDenseWidth*sizeof(uint16_t));
-static_assert(size_t(4096)*(kWidth+kChunk)<=size_t(kernels::kGdpInput)*kWidth);
+// The stock Q and O projections put their packed input behind the expanded matrix.
+inline constexpr size_t kTileWords = std::max(size_t(kernels::kGdpInput)*kWidth,size_t(4096)*(kWidth+kChunk));
+static_assert(size_t(4608+kChunk)*kWidth<=kTileWords);
 static_assert(offsetof(Workspace,mid)%16==0 && offsetof(Workspace,x)%16==0 &&
               offsetof(Workspace,shortcut)%16==0 && offsetof(Workspace,gpu)%16==0);
 static_assert(kBank + gpu::kSnapshots + sizeof(Workspace) < kWorkspaceBudget+(256ULL<<20));
@@ -364,7 +366,7 @@ class Network final : public Model {
                         kernels::dsa_detail::kStreamMaxQueries, kernels::kDsaTopK,
                         kernels::dsa_detail::kStreamWindowF16) <=
                     size_t(kernels::kGdpInput)*kWidth*sizeof(uint16_t));
-      tiles_.Allocate(size_t(kernels::kGdpInput)*kWidth*sizeof(uint16_t));
+      tiles_.Allocate(kTileWords*sizeof(uint16_t));
       Buffer prepared(sizeof(wide_));
       auto* factors=reinterpret_cast<kernels::WideFactors*>(prepared.Data());
       for (size_t i=0;i<kPattern.size();++i) {

@@ -50,6 +50,21 @@ Exact mode uses the original MXFP8 and BF16 projections.
 The GPU processes up to 4,096 prompt tokens per pass in default mode and 256 in exact mode.
 The CPU reference uses 256. With multiple slots, the default GPU mode yields after 512 prompt tokens.
 
+Two CMake options raise the limit of a pass in default mode. Both are `OFF` by default.
+If both are `ON`, `NEMOCHONK_PREFILL_16K` sets the limit.
+The values are for the `full-k54` pack on a Radeon 8060S:
+
+| Option | Tokens per pass | GPU memory | Longest pass of a 16K prompt |
+|---|---|---|---|
+| none | 4,096 | base | about 1.5 s |
+| `NEMOCHONK_WIDE_PREFILL` | 8,192 | +954 MB | about 2.8 s |
+| `NEMOCHONK_PREFILL_16K` | 16,384 | +2,919 MB | about 5.4 s |
+
+When no slot decodes, a cancel or a new request waits for the end of the current pass.
+When a slot decodes, these options do not change the limit of a pass.
+`NEMOCHONK_PREFILL_16K` uses 1,965 MB more than `NEMOCHONK_WIDE_PREFILL` and makes a 16K prompt about 2.5% faster.
+Prompts of up to 8,192 tokens use one pass with both options. Use the 16K option for batch work, not for interactive serving.
+
 With one GPU slot, the server defaults to MTP-5 at temperature zero and MTP-3 at positive temperatures.
 Set `spec` to select a depth from 0 through 5.
 The verifier can check two extra alternatives at the first two steps, up to eight rows in total.
