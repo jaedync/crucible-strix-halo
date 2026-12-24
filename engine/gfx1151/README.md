@@ -5,6 +5,7 @@ Rank 0 (lowest) of the engine layers.
 ## Interface
 
 - Wave32 sums and HIP checks (`common.h`).
+- Execution limits that every family shares, and the EXL3 Hadamard norm (`limits.h`, no includes).
 - Wave32 Hadamard transforms (`wht128_dpp.h`). All lanes must participate.
 - Raw buffer descriptors, load hints and non-temporal pointer loads (`cache_hints.h`).
 - Two independent dot products with a fixed accumulation order (`dual_dot.h`).
@@ -30,8 +31,8 @@ Rank 0 (lowest) of the engine layers.
 
 ## Allowed includes
 
-- System and HIP headers, and the leaves (`engine/model/flashnext/geometry.h`,
-  `engine/switches.h`, `engine/runtime/sha256.h`).
+- System and HIP headers, and the leaves (`engine/switches.h`, `engine/runtime/fatal.h`,
+  `engine/runtime/sha256.h`). No leaf of a model family.
 - Nothing else in `engine/`. `tests/test_layering.py` checks this.
 
 ## Switches

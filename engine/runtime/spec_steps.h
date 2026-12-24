@@ -6,6 +6,7 @@
 // calls plus sync and launch latency.
 #pragma once
 
+#include "../gfx1151/limits.h"
 #include "spec_span.h"
 #include <array>
 #include <cstdio>

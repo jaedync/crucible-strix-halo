@@ -6,7 +6,7 @@
 #include "../runtime/prefill_checkpoints.h"
 #include "../runtime/state_disk_limits.h"
 #include "../switches.h"
-#include "../model/flashnext/geometry.h"
+#include "../gfx1151/limits.h"
 #include <algorithm>
 #include <cmath>
 #include <string>

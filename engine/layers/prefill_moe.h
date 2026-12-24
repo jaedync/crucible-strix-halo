@@ -1,7 +1,8 @@
 // Compact expert transforms and stable combine preserve each router slot.
 #pragma once
 #include "moe_window_policy.h"
-#include "../model/flashnext/model.h"
+#include "ops.h"
+#include "weight_views.h"
 #include "../exl3/prefill_linear.h"
 #include "kernels/prefill_moe.h"
 #include "moe_routing_config.h"

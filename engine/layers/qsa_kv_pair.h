@@ -1,5 +1,6 @@
 // Paired QSA cache addressing for decode and per-row prefill.
 #pragma once
+#include "../gfx1151/limits.h"
 #include "cache_storage.h"
 
 #if defined(__HIPCC__) || defined(__HIP__)

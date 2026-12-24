@@ -1,5 +1,6 @@
 // an incremental save (ConversationStateIO::Save with a base) gives the same bytes as a full save, and a
 // restore of it writes the same device bytes. Fake device memory, as compact_snapshot_cache_test.
+#include "../engine/gfx1151/limits.h"
 #include "../engine/model/flashnext/geometry.h"
 #include "../engine/runtime/draft_policy.h"
 #include "../engine/model/flashnext/fixed_state.h"

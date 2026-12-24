@@ -12,6 +12,7 @@
 #include <utility>
 #include <vector>
 
+#include "../gfx1151/limits.h"
 #include "../layers/cache_storage.h"
 #include "../model/flashnext/fixed_state.h"
 #include "../model/flashnext/geometry.h"

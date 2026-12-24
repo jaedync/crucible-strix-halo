@@ -15,7 +15,6 @@
 #include <sstream>
 #include <string>
 #include <stdexcept>
-#include "../model/flashnext/geometry.h"
 #include "meminfo.h"
 
 namespace crucible {
@@ -233,9 +232,6 @@ inline constexpr uint64_t kFitCacheFloor = 2048ull << 20;
 // allocator rounding, a GPU page pool or another program can take some MiB there. Only a fitted layout pays it: a
 // layout that fits keeps the exact check of the requested layout.
 inline constexpr uint64_t kFitMargin = 256ull << 20;
-// The native RoPE positions. A --ctx above it is a YaRN layout (the server sets the YaRN word from --ctx), so the fit
-// keeps --ctx above it: a lower --ctx would turn YaRN off without a word.
-inline constexpr int kFitPlainContext = kNativeCtx;
 
 enum class FitStep : uint8_t { kRequested, kCache, kStreams, kContext, kRefused };
 inline const char* FitStepName(FitStep step) {
@@ -250,7 +246,7 @@ inline const char* FitStepName(FitStep step) {
 }
 struct FitLimits {
   int min_streams = 1;    // the smallest slot count that the other options allow (--short-streams plus one)
-  int floor_context = 0;  // the fit keeps --ctx above this value (kFitPlainContext for a YaRN layout)
+  int floor_context = 0;  // the fit keeps --ctx above this value (the native context for a YaRN layout)
 };
 struct FitLayout {
   FitStep step = FitStep::kRequested;

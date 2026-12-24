@@ -45,7 +45,7 @@
 #include "../runtime/sampling_penalty.h"
 #include "../runtime/sha256.h"
 #include "../serve/batch_conversation_cache.h"
-#include "../serve/glm5next_reserved_frontiers.h"
+#include "glm5next_reserved_frontiers.h"
 #include "../serve/phase_protocol.h"
 #include "backend.h"
 

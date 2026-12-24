@@ -1,7 +1,7 @@
 // Rows one packed verify pass may hold.
 #pragma once
 
-#include "../model/flashnext/geometry.h"
+#include "../gfx1151/limits.h"
 
 namespace crucible {
 

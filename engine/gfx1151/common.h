@@ -8,10 +8,10 @@
 #include <cstdio>
 #include <cstdlib>
 
-#include "../model/flashnext/geometry.h"
 #include "../runtime/fatal.h"
 #include "cache_hints.h"
 #include "fp16_clamp.h"
+#include "limits.h"
 #include "wht128_dpp.h"
 
 // A failed HIP call: crucible::HipFailed prints the error and exits 1 (the CLI), or throws FatalError inside a C ABI

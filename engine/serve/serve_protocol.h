@@ -11,6 +11,7 @@
 #include "../runtime/addon_pipeline.h"
 #include "../runtime/rope_policy.h"
 #include "logprobs.h"
+#include "serve_line.h"
 #include "../runtime/constraint.h"
 #include "../model/flashnext/multimodal.h"
 #include <set>
@@ -310,17 +311,5 @@ inline ServeRequest ParseServeRequest(const std::string& line, int ctx, const De
   // A forced process holds one mode only, so its tenants stay (as the process-wide ablation).
   if (!rope.Forced()) request.tenant = RopeTenant(request.tenant, request.rope);
   return request;
-}
-inline std::string JsonQuote(const std::string& value) {
-  std::string out = "\"";
-  for (const unsigned char c : value) {
-    if (c == '"' || c == '\\') { out += '\\'; out += c; }
-    else if (c < 32) {
-      char escaped[7];
-      std::snprintf(escaped, sizeof(escaped), "\\u%04x", c);
-      out += escaped;
-    } else out += c;
-  }
-  return out + '"';
 }
 }  // namespace crucible

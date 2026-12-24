@@ -1,27 +1,15 @@
 // Parse resident startup switches before the model allocates device memory.
 #pragma once
+#include "serve_limits.h"
 #include "serve_protocol.h"
 #include "../runtime/draft_accept.h"
 #include "../runtime/prefill_checkpoints.h"
 #include "../runtime/rope_mode.h"
 #include <algorithm>
-#include <charconv>
 #include <span>
 #include <string_view>
 
 namespace crucible {
-inline constexpr int kServePrefillAuto = -1, kServeMaxPrefillRows = 4096;
-// The host's memory (the test host: 128 GiB), not a fit: batch startup admission checks the cache budget against free
-// memory, and serial serve keeps the 8 GiB host reserve at each save.
-inline constexpr int kServeMaxCacheMib = 131072;
-inline constexpr int kLegacyCacheMib = 2048;
-// The MemAvailable that each conversation cache save keeps free (--host-reserve-mib). The engine's own startup
-// admission keeps a separate, smaller reserve.
-inline constexpr int kServeHostReserveMib = 8192, kServeMinHostReserveMib = 1024;
-inline void CheckHostReserve(int mib) {
-  if (mib < kServeMinHostReserveMib || mib > kServeMaxCacheMib)
-    throw std::runtime_error("host-reserve-mib must be an integer in [1024,131072]");
-}
 struct ServeSettings {
   int ctx = 32768;
   int cache_mib = kLegacyCacheMib, prefill_rows = kServePrefillAuto;
@@ -36,14 +24,6 @@ struct ServeSettings {
   std::string dflash;        // optional Qwen4 DFlash2 drafter directory
   std::string lora;          // optional startup lm_head-only PEFT LoRA directory
 };
-
-template <class T> inline T ServeNumber(std::string_view value) {
-  T result{};
-  const auto parsed = std::from_chars(value.data(), value.data() + value.size(), result);
-  if (parsed.ec != std::errc{} || parsed.ptr != value.data() + value.size())
-    throw std::runtime_error("serve options must contain complete numeric values");
-  return result;
-}
 
 inline ServeSettings ParseServeSettings(std::span<const std::string_view> args) {
   if (args.size() % 2) throw std::runtime_error("serve options need a value after each switch");

@@ -7,6 +7,7 @@
 #include <string_view>
 #include <vector>
 
+#include "../gfx1151/limits.h"
 #include "../runtime/prefill_checkpoints.h"
 #include "../runtime/qwen4_kv_pool.h"
 #include "../runtime/sampling.h"

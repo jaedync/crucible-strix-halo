@@ -11,7 +11,7 @@ engine/batch_admission.h	engine/runtime/batch_admission.h	runtime	Memory admissi
 engine/batch_cli.h	engine/cli/batch_cli.h	cli	Greedy multi-stream CLI mode.	
 engine/batch_contract.h	engine/runtime/batch_contract.h	runtime	CPU checks before a stream advances its retained prefix.	
 engine/batch_conversation_cache.h	engine/serve/batch_conversation_cache.h	serve	LRU of conversation states owned by the batched serve worker.	
-engine/serve/glm5next_reserved_frontiers.h	engine/serve/glm5next_reserved_frontiers.h	serve	Slot-owned device history and bounded pinned cuts for GLM text retries and extensions.	Used by the GLM-5.3-Flash HIP serving backend.
+engine/ffi/glm5next_reserved_frontiers.h	engine/ffi/glm5next_reserved_frontiers.h	ffi	Slot-owned device history and bounded pinned cuts for GLM text retries and extensions.	Used by the GLM-5.3-Flash HIP serving backend.
 engine/batch_forward.h	engine/runtime/batch_forward.h	runtime	Fragment inside class Engine: packed multi-row forward.	
 engine/batch_inputs.h	engine/runtime/batch_inputs.h	runtime	Row input lifetime for queued device copies.	
 engine/batch_mtp_history.h	engine/serve/batch_mtp_history.h	serve	MTP history for batched serve requests.	
@@ -68,6 +68,8 @@ engine/runtime/kv_pool_release.h	engine/runtime/kv_pool_release.h	runtime	On-dem
 engine/runtime/kv_spill_budget.h	engine/runtime/kv_spill_budget.h	runtime	Daily wear cap, MB/s token bucket, bounded queue, and thermal gate for async KV spill.	Tests: tests/kv_page_pool_test.cpp.
 engine/runtime/qwen4_kv_pool.h	engine/runtime/qwen4_kv_pool.h	runtime	Qwen4 unified dynamic paged KV controller, prefix checkpoints, thermal SSD spill, LIFO pause, and kv-pool JSON.	Tests: tests/qwen4_unified_kv_test.cpp.
 engine/runtime/kv_spill_policy.h	engine/runtime/kv_spill_policy.h	runtime	Shared paged KV write-through, checkpoint, shutdown and reload policy.	Tests: tests/nemochonk/test_session.cc, tests/qwen4_unified_kv_test.cpp.
+engine/runtime/kv_segment_controller.h	engine/runtime/kv_segment_controller.h	runtime	Shared paged KV segment growth and contraction, SSD spill flow, host checkpoint store and kv-pool JSON.	Tests: tests/paged_kv_coordinator_test.cpp.
+engine/runtime/paged_kv_coordinator.h	engine/runtime/paged_kv_coordinator.h	runtime	Slot-mapped paged KV admission, decode growth, LIFO pause and release for GLM-5.3 and DeepSeek-V4.1.	Tests: tests/paged_kv_coordinator_test.cpp.
 engine/runtime/prefill_checkpoints.h	engine/runtime/prefill_checkpoints.h	runtime	Shared pure-host prefill checkpoint alignment, periodic/breakpoint planning, parser, and budget warnings.	New file (feat/prefill-checkpoints-347); tests/prefill_checkpoints_test.cpp.
 engine/runtime/kv_spill_io.h	engine/runtime/kv_spill_io.h	runtime	Bounded async SSD spill writer, SHA-256 verified page reload, and NVMe Sensor 2 thermal reader.	Tests: tests/nemochonk/test_session.cc.
 engine/runtime/kv_spill_storage.h	engine/runtime/kv_spill_storage.h	runtime	Resolve --state-dir mount, dm/md/Btrfs/ZFS/NVMe multipath topology to backing NVMe controllers.	Tests: tests/kv_spill_thermal_test.cpp.
@@ -169,7 +171,7 @@ engine/spec_steps.h	engine/runtime/spec_steps.h	runtime	Speculative step timing.
 engine/stage_arena.h	engine/runtime/stage_arena.h	runtime	Row buffer arena.	
 engine/runtime/stage_plan.h	engine/runtime/stage_plan.h	runtime	Byte plan of the prefill stage arena: which row buffers share bytes (host code, CPU-tested).	New in arena-trim; tests/stage_plan_test.cpp.
 engine/state_disk.h	engine/runtime/state_disk.h	runtime	NVMe tier for conversation states.	
-engine/static_layout.h	engine/exl3/static_layout.h	exl3	Metadata-only weight sizing.	
+engine/static_layout.h	engine/model/flashnext/static_layout.h	model/flashnext	Metadata-only weight sizing.	Sizes Flash-Next and Qwen4 checkpoint tensors by name; tests/qwen4_loader_test.cpp.
 engine/switches.h	engine/switches.h	engine	The CRUCIBLE_* switch registry. A leaf: standard library only; every switch read goes through it.	Stays at engine/ (tools/layout.py LEAVES). Any module, kernels too, may include it.
 engine/vision.h	engine/model/flashnext/vision.h	model/flashnext	Vision encoder (a model part).	
 engine/warmup.h	engine/gfx1151/warmup.h	gfx1151	Page-migration warm-up for gfx1151 queues.	
@@ -419,8 +421,8 @@ engine/model/glm5next/gpu_prefill_projection.h	engine/model/glm5next/gpu_prefill
 engine/model/glm5next/gpu_model.h	engine/model/glm5next/gpu_model.h	model/glm5next	Full GPU forward orchestrator for glm5_next text trunk, 1-layer MTP draft, and glm5_next_vision tower.	New file (feat/glm5next-phase1); tests/glm5next/test_glm5next_e2e_synthetic.hip.
 engine/model/glm5next/glm5next_kernels_tu.hip	engine/model/glm5next/glm5next_kernels_tu.hip	model/glm5next	Standalone gfx1151 translation unit for glm5_next Wave32 kernels (zero -fgpu-rdc).	New file (feat/glm5next-phase1); kernel_regs.py zero-spill gate.
 engine/ffi/glm5next_drafting.h	engine/ffi/glm5next_drafting.h	ffi	Keyed draft selection, feedback and target-only verification.	Shared by single and batched GLM verification.
-engine/ffi/glm5next_paged_kv.h	engine/ffi/glm5next_paged_kv.h	ffi	Shared unified dynamic paged KV pool, SSD spill, LIFO pause, and telemetry manager for GLM-5.3-Flash.	New file (feat/unified-kv-glm5next); tests/glm5next/test_glm5next_unified_kv.cc.
-engine/ffi/deepseekv41_paged_kv.h	engine/ffi/deepseekv41_paged_kv.h	ffi	Shared unified dynamic paged KV pool, SSD spill, LIFO pause, and telemetry manager for DeepSeek-V4.1.	New file (feat/unified-kv-deepseekv41); tests/deepseekv41/test_deepseekv41_unified_kv.cc.
+engine/ffi/glm5next_paged_kv.h	engine/ffi/glm5next_paged_kv.h	ffi	GLM-5.3-Flash policy for the shared paged KV coordinator: KDA checkpoints and prefix matching.	New file (feat/unified-kv-glm5next); tests/glm5next/test_glm5next_unified_kv.cc.
+engine/ffi/deepseekv41_paged_kv.h	engine/ffi/deepseekv41_paged_kv.h	ffi	DeepSeek-V4.1 policy for the shared paged KV coordinator: turn checkpoints, DSpark windows and prefix matching.	New file (feat/unified-kv-deepseekv41); tests/deepseekv41/test_deepseekv41_unified_kv.cc.
 engine/ffi/deepseekv41_decode_ckpt.h	engine/ffi/deepseekv41_decode_ckpt.h	ffi	Pure-host periodic 512-token decode checkpoint policy helper for DeepSeek-V4.1.	New file (feat/dsv41-periodic-decode-ckpt); tests/deepseekv41/test_deepseekv41_unified_kv.cc.
 engine/ffi/deepseekv41_gpu_paged_storage.h	engine/ffi/deepseekv41_gpu_paged_storage.h	ffi	GPU storage adapter that binds the DeepSeek-V4.1 paged KV manager to the device segment slab and paged slot states.	New file (feat/unified-kv-deepseekv41); tests/deepseekv41/test_deepseekv41_unified_kv_gpu.hip.
 engine/ffi/glm5next_backend.h	engine/ffi/glm5next_backend.h	ffi	Pure-host GLM-5.3-Flash backend skeleton for the Crucible C ABI (crucible_plugin_v1).	New file (feat/glm5next-phase1); tests/glm5next/test_glm5next_plugin_abi.cc.
@@ -578,6 +580,11 @@ engine/model/muse_glimmer/muse_glimmer_kernels_tu.hip	engine/model/muse_glimmer/
 engine/ffi/muse_glimmer_backend.h	engine/ffi/muse_glimmer_backend.h	ffi	Pure-host Muse-Glimmer backend and batch-v1 serve protocol loop.	Tests: tests/muse_glimmer/test_muse_glimmer_plugin_abi.cc.
 engine/ffi/muse_glimmer_backend.cc	engine/ffi/muse_glimmer_backend.cc	ffi	Host plugin LoadEngineBackend and StartServeBackend entry points for libcrucible_muse_glimmer_host.so.	Tests: tests/muse_glimmer/test_muse_glimmer_plugin_abi.cc.
 engine/ffi/muse_glimmer_ffi.hip	engine/ffi/muse_glimmer_ffi.hip	ffi	Real gfx1151 HIP plugin backend for libcrucible_muse_glimmer.so (linear + batched tree DFlash 2).	CMake target crucible_plugin_muse_glimmer.
+engine/gfx1151/limits.h	engine/gfx1151/limits.h	gfx1151	Model-neutral row, stream and launch limits and the EXL3 Hadamard norm.	New file; tests/test_layering.py.
+engine/exl3/lin_view.h	engine/exl3/lin_view.h	exl3	Device pointer view of one loaded linear weight (Lin).	New file, from model/flashnext/model.h.
+engine/layers/weight_views.h	engine/layers/weight_views.h	layers	Device pointer view of one hyper-connection site (Hc); it includes the linear view.	New file, from model/flashnext/model.h.
+engine/layers/qsa_numerics.h	engine/layers/qsa_numerics.h	layers	QSA storage formats that the environment selects (Flash-Next and Qwen4).	New file, from numerics.h; tests/cache_storage_test.cpp.
+engine/serve/serve_limits.h	engine/serve/serve_limits.h	serve	Serve startup limits and number parser without the Flash-Next protocol.	New file, from serve_settings.h; tests/serve_policy_test.cpp.
 engine/layers/qwen4_moe_dyn.h	engine/layers/qwen4_moe_dyn.h	layers	Dynamic-top-k FP8 and BF16-Huffman MoE routing and shared-down combine launchers for Qwen4.	Qwen4-35B-A3B -prime decode fast path; tests/moe_alpha_norm_gpu_test.hip.
 engine/runtime/qwen4_dflash2_window.h	engine/runtime/qwen4_dflash2_window.h	runtime	DFlash2 draft window state, prompt-skip arithmetic, and LRU graph cache.	Qwen4-35B-A3B DFlash2 speculative decoding; tests/qwen4_dflash2_test.cpp.
 engine/serve/prefill_batch_plan.h	engine/serve/prefill_batch_plan.h	serve	Paged prefill checkpoint cut helper and deterministic PrefillBatch bucketing plan.	Batched prefill scheduling; tests/batch_session_test.cpp.

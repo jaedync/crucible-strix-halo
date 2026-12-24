@@ -17,6 +17,7 @@
 #include <utility>
 #include <vector>
 
+#include "../engine/gfx1151/limits.h"
 #include "../engine/layers/cache_storage.h"
 #include "../engine/layers/qwen4_dense_ops.h"
 #include "../engine/model/flashnext/qwen4_dense.h"
