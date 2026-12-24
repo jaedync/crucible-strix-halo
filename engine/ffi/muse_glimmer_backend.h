@@ -203,17 +203,34 @@ struct MuseRequest {
     return t > 0.0f;
   }
 
-  template <class Fn>
-  void PrefillChunks(int chunk_rows, Fn&& fn) const {
-    const size_t total = req.ids.size();
-    const size_t start = size_t(std::min(cached_tokens, int(total) > 0 ? int(total) - 1 : 0));
-    const size_t step = chunk_rows > 0 ? size_t(chunk_rows) : (total - start);
-    for (size_t off = start; off < total; off += step) {
-      const size_t n = std::min(step, total - off);
-      const bool is_last = (off + n == total);
-      std::vector<int> slice(req.ids.begin() + std::ptrdiff_t(off), req.ids.begin() + std::ptrdiff_t(off + n));
-      fn(slice, int(off), is_last);
+  // state.pos includes restored rows and advances only on this request's forward passes.
+  std::vector<int> NextPrefillChunk(int rows) const {
+    const size_t end = std::min(req.ids.size(), size_t(state.pos) + size_t(rows));
+    return {req.ids.begin() + state.pos, req.ids.begin() + std::ptrdiff_t(end)};
+  }
+};
+
+class MuseSessionBase : public SessionBackend {
+ public:
+  Events Prefill(uint64_t id, const std::vector<uint64_t>& decoders, int, const PartCallback&) final {
+    if (!decoders.empty()) {
+      throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "muse_glimmer session: interleaved prefill is not supported");
     }
+    size_t cursor = 0;
+    return PrefillChunk(id, cursor);
+  }
+
+  // batch-v1 needs the absolute position even when sampling releases the request.
+  virtual Events PrefillChunk(uint64_t id, size_t& cursor) = 0;
+
+ protected:
+  template <class Request>
+  Request& PrefillRequest(std::map<uint64_t, Request>& requests, uint64_t id) const {
+    if (Poisoned()) throw Failure(CRUCIBLE_E_POISONED, "muse_glimmer session: poisoned");
+    auto it = requests.find(id);
+    if (it == requests.end()) throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "muse_glimmer session: unknown request");
+    if (it->second.prefilled) throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "muse_glimmer session: already prefilled");
+    return it->second;
   }
 };
 
@@ -224,7 +241,7 @@ struct HostPrefixSnapshot {
   crucible::muse_glimmer::MuseGlimmerCpuState state;
 };
 
-class MuseGlimmerHostSession final : public SessionBackend {
+class MuseGlimmerHostSession final : public MuseSessionBase {
  public:
   MuseGlimmerHostSession(const crucible::muse_glimmer::HostModelWeights& weights, int slots, int context,
                          int prefill_rows, int cache_mib, std::vector<float>* last_logits)
@@ -291,26 +308,15 @@ class MuseGlimmerHostSession final : public SessionBackend {
     return {OpenedEvent(id, gen, slot_ctx, uint64_t(r.cached_tokens))};
   }
 
-  Events Prefill(uint64_t id, const std::vector<uint64_t>& decoders, int /*every*/,
-                 const PartCallback& /*part*/) override {
-    if (poisoned_) throw Failure(CRUCIBLE_E_POISONED, "muse_glimmer host session: poisoned");
-    if (!decoders.empty()) {
-      throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "muse_glimmer host session: interleaved prefill not supported");
-    }
-    auto it = requests_.find(id);
-    if (it == requests_.end()) throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "muse_glimmer host session: unknown request");
-    auto& r = it->second;
-    if (r.prefilled) throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "muse_glimmer host session: already prefilled");
+  Events PrefillChunk(uint64_t id, size_t& cursor) override {
+    auto& r = PrefillRequest(requests_, id);
     const double t0 = SteadyNowSeconds();
-    std::vector<float> logits;
-    bool mutated = false;
+    const auto slice = r.NextPrefillChunk(info_.pass_rows);
     try {
-      r.PrefillChunks(std::max(1, info_.pass_rows), [&](const auto& slice, int, bool is_last) {
-        mutated = true;
-        logits = crucible::muse_glimmer::ForwardTokensCpu(weights_, slice, r.state, /*all_rows=*/false);
-        if (!is_last) logits.clear();
-      });
-      r.prefill_seconds = std::max(0.0, SteadyNowSeconds() - t0);
+      auto logits = crucible::muse_glimmer::ForwardTokensCpu(weights_, slice, r.state, /*all_rows=*/false);
+      r.prefill_seconds += std::max(0.0, SteadyNowSeconds() - t0);
+      cursor = size_t(r.state.pos);
+      if (cursor < r.req.ids.size()) return {};
       if (cache_enabled_ && r.req.cache_control != "bypass") {
         const double ct0 = SteadyNowSeconds();
         if (r.req.cache_control == "refresh") {
@@ -329,7 +335,7 @@ class MuseGlimmerHostSession final : public SessionBackend {
       r.prefilled = true;
       return EmitSampled(r, logits.data(), weights_.geom.vocab);
     } catch (...) {
-      if (mutated) poisoned_ = true;
+      poisoned_ = true;
       throw;
     }
   }
@@ -575,6 +581,12 @@ class MuseGlimmerHostServe final : public PluginBatchServe<MuseGlimmerHostServe>
       if (key == "images") RefuseOpen(kCaps.request.label, "image inputs are not supported in this text-only plugin");
       return false;
     })};
+  }
+  Events PrefillSession(uint64_t id, size_t, std::optional<size_t>& cursor) {
+    size_t position = 0;
+    Events events = dynamic_cast<MuseSessionBase&>(*session_).PrefillChunk(id, position);
+    cursor = position;
+    return events;
   }
   void ValidateOpen(const OpenRequest& req) const { ValidateOpenRequest(req, info_.vocab, req.slot_context); }
 };

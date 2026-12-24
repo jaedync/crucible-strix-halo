@@ -147,7 +147,7 @@ def _weight_problems(folder, config):
 def _tokenizer_problems(folder, config):
     names = [folder / "tokenizer.json"]
     if config.get("model_type") in ("qwen4", "qwen4_text", "qwen4_moe", "qwen4_moe_text"):
-        names += [folder / "tokenizer-compat/tokenizer.json", *folder.glob("*.tiktoken")]
+        names += [folder / "tokenizer-compat/tokenizer.json", folder / "tiktoken.model", *folder.glob("*.tiktoken")]
     elif config.get("model_type") in ("deepseek_v41", "deepseek_v41_text"):
         names += [folder / "tokenizer-compat/tokenizer.json"]
     return [] if any(map(has, names)) else ["tokenizer.json"]

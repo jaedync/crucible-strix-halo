@@ -17,12 +17,15 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[3]
 SCHED = Path('rust/crucible-server/src/sched')
 REPLAY = 'the_worker_follows_the_fork_pd_model'
-# Unit tests find these two. No trace has a grammar wait that a full pool ends. No reachable state of the model needs the
-# stepped check of fork.rs.
+# Unit tests find these three. No trace has a grammar wait that a full pool ends, no reachable state of the model needs the
+# stepped check of fork.rs, and the over-limit witness can trigger on serve_held instead of batch_continue.
 OTHER_TEST = {'f1-busy-pool-keeps-compile-wait': 'a_pool_wait_ends_the_compile_wait',
-              'fork-ignores-stepped': 'siblings_fork_only_a_leader_at_the_end_of_its_prompt'}
+              'fork-ignores-stepped': 'siblings_fork_only_a_leader_at_the_end_of_its_prompt',
+              'f6-unheld-answer-hits-limit': 'an_unheld_continuation_passes_the_admission_limit'}
 
-COMMAND, ADMIT, EVENTS, FORK, APPEND = 'batch/command.rs', 'batch/admit.rs', 'batch/events.rs', 'fork.rs', 'append.rs'
+COMMAND, ADMIT, EVENTS, FORK, APPEND, BATCH_BACKEND = (
+    'batch/command.rs', 'batch/admit.rs', 'batch/events.rs', 'fork.rs', 'append.rs', 'batch_backend.rs'
+)
 
 # name: (file, old text that is in one place, new text)
 MUTANTS = {
@@ -41,6 +44,8 @@ MUTANTS = {
     'f4-resume-forgets-children': (ADMIT, 'if already == 0 { self.fork_children(&pj.job) } else { 0 }', '0'),
     'f5-pause-epoch-before-ends': (EVENTS, 'self.completion_epoch.saturating_add(ended)', 'self.completion_epoch'),
     'f5-ends-open-the-full-pool': (EVENTS, 'self.kv_pool_blocked |= paused;', 'let _ = paused;'),
+    'f6-fallback-forgets-pending': (APPEND, 'self.shared.add_pending(follow.reserved_tokens());', 'let _ = follow.reserved_tokens();'),
+    'f6-unheld-answer-hits-limit': (BATCH_BACKEND, 'Reservation::for_continuation(shared, ids.len() as i64)?', 'Reservation::new(shared, ids.len() as i64)?'),
     # Other rules of the scheduler.
     'release-keeps-epoch': (EVENTS, 'self.completion_epoch = self.completion_epoch.saturating_add(1);', ''),
     'new-job-takes-paused-slot': (ADMIT, 'self.slot_for(job).filter(|&slot| !self.paused_blocks_slot(slot))', 'self.slot_for(job)'),

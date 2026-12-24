@@ -400,8 +400,6 @@ struct Tracked {
     max_tokens: i64,
     rejected: bool,
     dead_end: bool,
-    /// it was sent for a held slot, so it reserved no tokens
-    appended: bool,
 }
 
 struct Harness {
@@ -506,7 +504,7 @@ impl Harness {
         let result = batch_continue(&self.shared, &first, &ids, &request(max_tokens), &SubmitOptions::new());
         let closed = self.shared.closed.is_set() || self.shared.fatal().is_some();
         let Ok(job) = result else {
-            assert!(closed || ids.len() as i64 > self.limit - before, "the answer of a held job was refused");
+            assert!(closed || (!held && self.shared.jobs.full()), "the answer of a held job was refused");
             return None;
         };
         assert!(!closed);
@@ -521,7 +519,6 @@ impl Harness {
             max_tokens,
             rejected: false,
             dead_end: false,
-            appended: held,
         });
         Some(job)
     }
@@ -552,7 +549,7 @@ impl Harness {
         }
         let before = self.shared.pending_tokens();
         let refuse = self.shared.jobs.full()
-            || prompt > self.limit - before
+            || (after.is_none() && prompt > self.limit - before)
             || self.shared.closed.is_set()
             || self.shared.fatal().is_some();
         let options = SubmitOptions { after, think_cap, ..SubmitOptions::new() };
@@ -569,7 +566,6 @@ impl Harness {
                     max_tokens,
                     rejected,
                     dead_end,
-                    appended: false,
                 });
                 Some(job)
             }
@@ -606,7 +602,6 @@ impl Harness {
                 max_tokens,
                 rejected: false,
                 dead_end: false,
-                appended: false,
             });
         }
     }
@@ -837,10 +832,17 @@ impl Harness {
         let arriving = self.shared.jobs.with_items(|q| q.iter().map(|j| 1 + j.siblings().len()).sum::<usize>());
         let waiting = b.waiting.len() + b.siblings.len() + b.paused.len() + arriving;
         assert_eq!(load, (b.active.len(), waiting), "HTTP load");
-        // S2-F6: serve_held enforces WAITING_LIMIT and admission headroom on fallback, so pending never exceeds limit.
-        assert!(self.shared.pending_tokens() <= self.limit);
+        // FV2-F6: continuations of accepted requests may pass the pending-token and waiting-queue limits,
+        // while their tokens still count toward pending and block ordinary new requests over the limit.
+        let cont_tokens: i64 = b.waiting.iter().filter(|j| j.after.is_some()).map(|j| j.reserved_tokens()).sum::<i64>()
+            + self
+                .shared
+                .jobs
+                .with_items(|q| q.iter().filter(|j| j.after.is_some()).map(|j| j.reserved_tokens()).sum::<i64>());
+        assert!(self.shared.pending_tokens() - cont_tokens <= self.limit);
         if b.kept.is_empty() {
-            assert!(b.waiting.len() <= super::batch::WAITING_LIMIT);
+            let non_cont_waiting = b.waiting.iter().filter(|j| j.after.is_none()).count();
+            assert!(non_cont_waiting <= super::batch::WAITING_LIMIT);
         }
         assert!(b.active.len() <= self.contexts.len());
     }
@@ -962,16 +964,11 @@ impl Harness {
                     assert_eq!(int_of(terminal.get("completion_tokens")), Some(tracked.max_tokens));
                     assert_eq!(tokens.len() as i64, tracked.max_tokens);
                 }
-                _ => {
-                    let append_overflow = tracked.appended
-                        && terminal.get("error").and_then(Value::as_str)
-                            == Some("The batch request queue is full. Try again later.");
-                    assert!(
-                        self.died || tracked.rejected || append_overflow || (tracked.dead_end && tracked.max_tokens > 1),
-                        "job {} failed without a cause: {terminal:?}",
-                        tracked.tag
-                    );
-                }
+                _ => assert!(
+                    self.died || tracked.rejected || (tracked.dead_end && tracked.max_tokens > 1),
+                    "job {} failed without a cause: {terminal:?}",
+                    tracked.tag
+                ),
             }
         }
         if self.failed.is_none() {

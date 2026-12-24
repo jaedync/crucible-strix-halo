@@ -668,9 +668,11 @@ pub fn check_snapshot(dir: &Path) -> Result<(), String> {
     if !tokenizer {
         problems.push(
             match (caps.accepts_compat_tokenizer_json, caps.accepts_tiktoken_vocab) {
-                (true, true) => "missing tokenizer.json, tokenizer-compat/tokenizer.json or a .tiktoken vocabulary",
+                (true, true) => {
+                    "missing tokenizer.json, tokenizer-compat/tokenizer.json, tiktoken.model or a .tiktoken vocabulary"
+                }
                 (true, false) => "missing tokenizer.json or tokenizer-compat/tokenizer.json",
-                (false, true) => "missing tokenizer.json or a .tiktoken vocabulary",
+                (false, true) => "missing tokenizer.json, tiktoken.model or a .tiktoken vocabulary",
                 (false, false) => "missing tokenizer.json",
             }
             .into(),
@@ -1328,7 +1330,19 @@ mod tests {
         let cfg = r#"{"model_type":"qwen4_moe","hidden_size":2048}"#;
         fs::write(snap.join("config.json"), format!("{cfg:3831}")).unwrap();
         let err = offline().unwrap_err();
-        assert!(err.contains("weight") && err.contains("tokenizer") && err.contains("--offline"), "{err}");
+        assert!(
+            err.contains("weight") && err.contains("tokenizer") && err.contains("tiktoken.model") && err.contains("--offline"),
+            "{err}"
+        );
+        // tiktoken.model alone satisfies Qwen4 tokenizer inventory, but not non-Qwen4 families.
+        fs::write(snap.join("pack.safetensors"), b"weights").unwrap();
+        fs::write(snap.join("tiktoken.model"), b"vocab").unwrap();
+        assert_eq!(offline().unwrap(), snap);
+        fs::write(snap.join("config.json"), br#"{"model_type":"glm5_next"}"#).unwrap();
+        assert!(offline().is_err());
+        fs::remove_file(snap.join("tiktoken.model")).unwrap();
+        fs::remove_file(snap.join("pack.safetensors")).unwrap();
+        fs::write(snap.join("config.json"), format!("{cfg:3831}")).unwrap();
         fs::write(snap.join("vocab.tiktoken"), b"vocab").unwrap();
         fs::write(snap.join("ngram_embedding.safetensors"), b"sidecar").unwrap();
         fs::write(snap.join("ngram_embedding-00001-of-00002.safetensors"), b"sidecar1").unwrap();

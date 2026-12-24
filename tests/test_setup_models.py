@@ -118,7 +118,7 @@ class SnapshotVerifyTest(Case):
         snap = make_snapshot(self.t, "qwen4")
         (snap / "tokenizer.json").unlink()
         self.assertEqual(self.state(snap, "tokenizer.json"), "incomplete")
-        for name in ("vocab.tiktoken", "tokenizer-compat/tokenizer.json"):
+        for name in ("vocab.tiktoken", "tiktoken.model", "tokenizer-compat/tokenizer.json"):
             path = snap / name
             path.parent.mkdir(exist_ok=True)
             path.write_text("x")

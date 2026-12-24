@@ -7,8 +7,11 @@ The smoke test of a release imports check(). The file needs only the standard li
 smoke test on the test machine. Exit 1: the answer does not name the release.
 """
 import json
+import re
 import sys
 from pathlib import Path
+
+COMMIT_RE = re.compile(r"^[0-9a-f]{40}\Z")
 
 
 class IdentityError(ValueError):
@@ -17,6 +20,8 @@ class IdentityError(ValueError):
 
 def check(identity, version, commit):
     """Raise IdentityError unless the answer names this version and this full commit, with a digest of the weights."""
+    if not isinstance(commit, str) or not COMMIT_RE.match(commit):
+        raise IdentityError(f"commit is {commit!r}, not a 40-character lowercase hex SHA")
     weights = identity.get("weights") or {}
     expected = {"object": "crucible.identity", "schema_version": 1, "version": version, "commit": commit}
     for key, value in expected.items():

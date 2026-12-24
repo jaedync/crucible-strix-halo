@@ -16,15 +16,6 @@ impl Admission {
     pub(super) fn new(limit: i64) -> Self {
         Self { pending: 0, limit, building: 0, reserved: 0 }
     }
-
-    /// Reserve pending tokens directly when a held continuation falls back to the waiting queue.
-    pub(super) fn try_reserve_pending(&mut self, tokens: i64) -> bool {
-        if tokens > self.limit - self.pending - self.reserved {
-            return false;
-        }
-        self.pending += tokens;
-        true
-    }
 }
 
 pub(super) struct Reservation<'a> {
@@ -35,10 +26,22 @@ pub(super) struct Reservation<'a> {
 
 impl<'a> Reservation<'a> {
     pub fn new(shared: &'a Shared, tokens: i64) -> SchedResult<Self> {
+        Self::reserve(shared, tokens, false)
+    }
+
+    /// Reserve pending tokens for a continuation of an already-accepted request.
+    /// It may pass the pending-token limit so an in-progress reply does not end after its thought,
+    /// while its tokens still count toward `pending` and block ordinary new requests over the limit.
+    pub fn for_continuation(shared: &'a Shared, tokens: i64) -> SchedResult<Self> {
+        Self::reserve(shared, tokens, true)
+    }
+
+    fn reserve(shared: &'a Shared, tokens: i64, allow_over_limit: bool) -> SchedResult<Self> {
         let mut state = lock(&shared.admission);
-        if shared.jobs.qsize() + state.building >= shared.jobs.maxsize()
-            || tokens > state.limit - state.pending - state.reserved
-        {
+        let queue_full = shared.jobs.qsize() + state.building >= shared.jobs.maxsize();
+        let over_limit =
+            !allow_over_limit && state.pending.saturating_add(state.reserved).saturating_add(tokens) > state.limit;
+        if queue_full || over_limit {
             return Err(SchedError::Api(ApiError::status("The batch request queue is full. Try again later.", 503)));
         }
         state.building += 1;
@@ -79,7 +82,7 @@ mod tests {
 
     proptest! {
         #[test]
-        fn reservations_release_on_every_exit(ops in prop::collection::vec((0..4u8, 1..10i64), 1..200)) {
+        fn reservations_release_on_every_exit(ops in prop::collection::vec((0..5u8, 1..10i64), 1..200)) {
             let shared = scripted().batch.shared;
             lock(&shared.admission).limit = 64;
             let mut live = vec![];
@@ -89,11 +92,16 @@ mod tests {
                     0 => {
                         let reserved:i64 = live.iter().map(|r:&Reservation<'_>|r.tokens).sum();
                         let slot = Reservation::new(&shared,count);
-                        prop_assert_eq!(slot.is_ok(),pending+reserved+count<=64);
+                        prop_assert_eq!(slot.is_ok(), live.len() < shared.jobs.maxsize() && pending+reserved+count<=64);
                         if let Ok(slot)=slot {live.push(slot);}
                     }
-                    1 => {live.pop();}
-                    2 => if let Some(slot) = live.pop() {
+                    1 => {
+                        let slot = Reservation::for_continuation(&shared, count);
+                        prop_assert_eq!(slot.is_ok(), live.len() < shared.jobs.maxsize());
+                        if let Ok(slot) = slot { live.push(slot); }
+                    }
+                    2 => {live.pop();}
+                    3 => if let Some(slot) = live.pop() {
                         pending += slot.tokens;
                         slot.publish(||Ok(())).unwrap();
                     },
