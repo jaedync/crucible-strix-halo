@@ -74,6 +74,7 @@ engine/runtime/prefill_checkpoints.h	engine/runtime/prefill_checkpoints.h	runtim
 engine/runtime/kv_spill_io.h	engine/runtime/kv_spill_io.h	runtime	Bounded async SSD spill writer, SHA-256 verified page reload, and NVMe Sensor 2 thermal reader.	Tests: tests/nemochonk/test_session.cc.
 engine/runtime/kv_spill_storage.h	engine/runtime/kv_spill_storage.h	runtime	Resolve --state-dir mount, dm/md/Btrfs/ZFS/NVMe multipath topology to backing NVMe controllers.	Tests: tests/kv_spill_thermal_test.cpp.
 engine/runtime/kv_spill_zfs.h	engine/runtime/kv_spill_zfs.h	runtime	Bounded posix_spawn OpenZFS pool member enumeration for KV-spill thermal scoping.	Tests: tests/kv_spill_thermal_test.cpp.
+engine/runtime/kv_write_ledger.h	engine/runtime/kv_write_ledger.h	runtime	Daily SSD write ledger of all paged KV engines on one state folder: add and rename under write-ledger.lock.	New file: moved out of kv_spill_io.h; tests/kv_spill_store_test.cpp.
 engine/runtime/nvme_controller.h	engine/runtime/nvme_controller.h	runtime	NVMe controller sysfs identity parsing shared by spill storage resolution and hwmon thermal reader.	Tests: tests/kv_spill_thermal_test.cpp.
 engine/runtime/prefill_rows.h	engine/runtime/prefill_rows.h	runtime	Prefill row limits (moved down from engine.hip).	
 engine/draft_vocab.h	engine/runtime/draft_vocab.h	runtime	Embedded draft vocabulary selection.	

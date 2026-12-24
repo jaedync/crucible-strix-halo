@@ -498,7 +498,8 @@ void ForeignEntriesStay() {
   disown(their_file);
   Put(root / "write-ledger", 5);
   Put(root / "kv_pages_v1/write-ledger", 5);
-  Put(root / "kv_pages_v1/write-ledger.tmp.3", 5);
+  Put(root / "kv_pages_v1/write-ledger.tmp.notes", 5);
+  Put(root / "kv_pages_v1/write-ledger.tmp.3", 5);  // a killed engine left it: the next write removes it (F5)
   const auto check = [&] {
     assert(fs::is_symlink(root / KvFolder("link")) && Look(outside).at(KvFolder("target").string()).files.size() == 3);
     assert(fs::is_regular_file(root / KvFolder("file")) && fs::exists(root / "kv_pages_v1/not-an-identity"));
@@ -509,8 +510,9 @@ void ForeignEntriesStay() {
     assert(fs::exists(theirs / (std::string(63, 'a') + "0.kvp")) && fs::exists(their_file));
     assert(!fs::exists(part / (std::string(63, 'a') + "0.state")));
     // A write updates the ledgers; no removal takes them.
-    for (const char* name : {"write-ledger", "kv_pages_v1/write-ledger", "kv_pages_v1/write-ledger.tmp.3"})
+    for (const char* name : {"write-ledger", "kv_pages_v1/write-ledger", "kv_pages_v1/write-ledger.tmp.notes"})
       assert(fs::file_size(root / name) >= 5);
+    assert(!fs::exists(root / "kv_pages_v1/write-ledger.tmp.3"));
   };
   {
     KvPageSpillStore store(KvConfig(root, "own", kKvFile));

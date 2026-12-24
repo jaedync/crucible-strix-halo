@@ -6,6 +6,7 @@
 #include "batch_admission.h"
 #include "kv_page_pool.h"
 #include "kv_spill_storage.h"
+#include "kv_write_ledger.h"
 #include "sha256.h"
 #include "state_private_dir.h"
 #include "state_siblings.h"
@@ -643,6 +644,7 @@ struct CompletedSpill {
   SpillTicket aux_ticket{};
   bool succeeded = false;
   uint64_t bytes_written = 0;
+  KvDayWrites day_writes{};  // the ledger after this write: the bytes of all engines on the state folder
 };
 
 // Asynchronous bounded SSD spill writer and verified reader for 64-token KV pages and GDP checkpoints.
@@ -671,6 +673,7 @@ class KvPageSpillStore {
     kv_root_fd_ = std::move(hold.parent);
     dir_fd_ = std::move(hold.folder);
     lock_ = std::move(hold.lock);
+    ledger_.emplace(kv_root_fd_.Get(), cfg_.log);
 
     ScanExistingFiles();
     siblings_->Trim(disk_used_bytes_, 0, cfg_.max_disk_bytes, /*force=*/true);
@@ -739,26 +742,7 @@ class KvPageSpillStore {
   }
 
   // Reads the persisted daily write ledger in kv_pages_v1/write-ledger for `today_day_id`.
-  uint64_t ReadDailyLedger(uint64_t today_day_id) {
-    std::lock_guard<std::mutex> lock(ledger_mu_);
-    const int fd = ::openat(kv_root_fd_.Get(), "write-ledger", O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-    if (fd < 0) return 0;
-    StateFd owned(fd);
-    struct stat st{};
-    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != ::geteuid() ||
-        st.st_size <= 0 || st.st_size > 256) {
-      return 0;
-    }
-    std::string text(static_cast<size_t>(st.st_size), '\0');
-    if (!ReadAll(fd, reinterpret_cast<uint8_t*>(text.data()), text.size())) return 0;
-    uint64_t day = 0, bytes = 0;
-    std::istringstream iss(text);
-    if (!(iss >> day >> bytes)) return 0;
-    if (day != today_day_id) return 0;
-    ledger_day_id_ = day;
-    ledger_written_bytes_ = bytes;
-    return bytes;
-  }
+  uint64_t ReadDailyLedger(uint64_t today_day_id) { return ledger_ ? ledger_->Start(today_day_id) : 0; }
 
   // Enqueues an async write of `payload` (copied on host) for `page_id` and `key`.
   void EnqueueSpill(int32_t page_id, const PageKey& key, std::vector<uint8_t> payload, uint64_t day_id = 0,
@@ -989,28 +973,6 @@ class KvPageSpillStore {
 
   static uint32_t GetU32(const uint8_t* src) {
     return uint32_t(src[0]) | (uint32_t(src[1]) << 8) | (uint32_t(src[2]) << 16) | (uint32_t(src[3]) << 24);
-  }
-
-  void PersistDailyLedgerWrite(uint64_t day_id, uint64_t bytes) {
-    if (day_id == 0 || bytes == 0) return;
-    std::lock_guard<std::mutex> lock(ledger_mu_);
-    if (day_id > ledger_day_id_) {
-      ledger_day_id_ = day_id;
-      ledger_written_bytes_ = 0;
-    }
-    if (day_id == ledger_day_id_) {
-      ledger_written_bytes_ = KvSaturatingAdd(ledger_written_bytes_, bytes);
-    }
-    const std::string line = std::to_string(ledger_day_id_) + " " + std::to_string(ledger_written_bytes_) + "\n";
-    const uint64_t seq = tmp_seq_.fetch_add(1, std::memory_order_relaxed);
-    const std::string tmp = "write-ledger.tmp." + std::to_string(seq);
-    const int fd = ::openat(kv_root_fd_.Get(), tmp.c_str(),
-                            O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
-    if (fd < 0) return;
-    const bool ok = WriteAll(fd, reinterpret_cast<const uint8_t*>(line.data()), line.size()) && (::close(fd) == 0);
-    if (!ok || ::renameat(kv_root_fd_.Get(), tmp.c_str(), kv_root_fd_.Get(), "write-ledger") != 0) {
-      ::unlinkat(kv_root_fd_.Get(), tmp.c_str(), 0);
-    }
   }
 
   void ScanExistingFiles() {
@@ -1263,6 +1225,7 @@ class KvPageSpillStore {
         writing_gdp_ = job.is_gdp;
       }
       bool ok = false;
+      KvDayWrites day_writes;
       const uint64_t payload_bytes = job.payload.size();
       try {
         if (cfg_.write_delay_ms > 0) {
@@ -1274,7 +1237,7 @@ class KvPageSpillStore {
         ok = WriteVerifiedFile(name, magic, job.key, job.payload.data(), job.payload.size(), job.is_protected,
                                job.mtp_valid);
         if (ok) {
-          PersistDailyLedgerWrite(job.day_id, payload_bytes);
+          day_writes = ledger_->Charge(job.day_id, payload_bytes);
           RecordWriteRateSample(payload_bytes);
         }
       } catch (...) {
@@ -1282,7 +1245,8 @@ class KvPageSpillStore {
       }
       {
         std::lock_guard<std::mutex> lock(mu_);
-        completed_.push_back(CompletedSpill{job.page_id, job.is_gdp, job.aux_ticket, ok, ok ? payload_bytes : 0});
+        completed_.push_back(
+            CompletedSpill{job.page_id, job.is_gdp, job.aux_ticket, ok, ok ? payload_bytes : 0, day_writes});
         writing_ = false;
         writing_key_.reset();
       }
@@ -1296,10 +1260,7 @@ class KvPageSpillStore {
   StateFd lock_;  // the hold on dir_fd_ (HoldStateIdentity); invalid: the store is off
   std::optional<StateSiblings> siblings_;  // the constructor, then the worker thread
   std::atomic<uint64_t> tmp_seq_{1};
-
-  std::mutex ledger_mu_;
-  uint64_t ledger_day_id_ = 0;
-  uint64_t ledger_written_bytes_ = 0;
+  std::optional<KvWriteLedger> ledger_;  // in kv_root_fd_; set when the store is on
 
   struct WriteRateSample {
     std::chrono::steady_clock::time_point at;

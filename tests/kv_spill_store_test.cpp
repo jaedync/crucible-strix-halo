@@ -1,6 +1,6 @@
-// The paged KV store (engine/runtime/kv_spill_io.h) beside its worker thread:
-// a failed reload never removes a page that is good or newer.
-// Formal verification #1 found the faults F3 and F6 that these tests reproduce.
+// The paged KV store (engine/runtime/kv_spill_io.h) beside its worker thread and beside other engines on one state folder:
+// a failed reload never removes a page that is good or newer, and the daily write ledger keeps each write of each engine.
+// Formal verification #1 found the faults F3 to F6 that these tests reproduce.
 #undef _FORTIFY_SOURCE  // this file defines openat and read, which the fortified headers define too
 #include <cassert>
 #include <cerrno>
@@ -301,6 +301,158 @@ void RandomReloadsKeepTheBooks(uint32_t seed) {
   after_openat = nullptr;
 }
 
+// --- The daily write ledger (kv_pages_v1/write-ledger) ------------------------------------------------------------------
+
+std::string Ledger(const fs::path& root) {
+  std::ifstream in(root / "kv_pages_v1/write-ledger");
+  std::string line;
+  std::getline(in, line);
+  return line;
+}
+std::string Line(uint64_t day, uint64_t pages) { return std::to_string(day) + " " + std::to_string(pages * kPayload); }
+void Put(const fs::path& path, const std::string& text) { std::ofstream(path) << text; }
+size_t LedgerStaging(const fs::path& root) {
+  size_t files = 0;
+  for (const auto& item : fs::directory_iterator(root / "kv_pages_v1"))
+    files += item.path().filename().string().starts_with("write-ledger.tmp.");
+  return files;
+}
+StateFd TakeLedgerLock(const fs::path& root) {
+  StateFd lock(::open((root / "kv_pages_v1/write-ledger.lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600));
+  assert(lock.Valid() && ::flock(lock.Get(), LOCK_EX | LOCK_NB) == 0);
+  return lock;
+}
+
+// F4: engines of other identities on one state folder write in turn. The ledger holds the sum.
+void LedgerAddsAllEngines() {
+  const fs::path root = NewRoot("ledger-sum");
+  KvPageSpillStore a(Config(root, "a", 10)), b(Config(root, "b", 10));
+  assert(a.ReadDailyLedger(1) == 0 && b.ReadDailyLedger(1) == 0);
+  for (uint32_t tag = 1; tag <= 3; ++tag) assert(kPage.Write(a, tag, 1));
+  assert(kPage.Write(b, 4, 1) && Ledger(root) == Line(1, 4));
+  assert(kCheckpoint.Write(a, 5, 1) && Ledger(root) == Line(1, 5));
+  KvPageSpillStore c(Config(root, "c", 10));
+  assert(c.ReadDailyLedger(1) == 5 * kPayload);
+}
+
+// F4 with all engines at the same time.
+void LedgerAddsConcurrentEngines() {
+  constexpr uint32_t kEngines = 4, kWrites = 50;
+  const fs::path root = NewRoot("ledger-concurrent");
+  {
+    std::vector<std::unique_ptr<KvPageSpillStore>> stores;
+    for (uint32_t e = 0; e < kEngines; ++e)
+      stores.push_back(std::make_unique<KvPageSpillStore>(Config(root, std::to_string(e), 2 * kWrites)));
+    for (uint32_t tag = 0; tag < kWrites; ++tag)
+      for (auto& store : stores) kPage.Enqueue(*store, tag, 1);
+  }  // a stop writes the whole queue
+  assert(Ledger(root) == Line(1, kEngines * kWrites) && LedgerStaging(root) == 0);
+}
+
+// F4: two running engines share one daily limit. The completion of each write gives the count of all engines to the guard.
+void RunningEnginesShareTheDailyLimit() {
+  constexpr PoolClock kClock{0.0, 20261224, 40.0};
+  struct Engine {
+    KvPagePool pool;
+    KvPageSpillStore store;
+    struct Admission {
+      KvPagePool& pool;
+      void CompleteSpill(int32_t page, bool succeeded, PoolClock) { pool.CompleteSpill(page, succeeded); }
+    } admission{pool};
+    Engine(const KvPagePoolConfig& config, const fs::path& root, const std::string& id)
+        : pool(config), store(Config(root, id, 10)) {
+      pool.RestoreDailyWrittenBytes(kClock.day_id, store.ReadDailyLedger(kClock.day_id));
+    }
+    // One checkpoint write through the guard.
+    SpillDecision Write(uint32_t tag) {
+      SpillTicket ticket;
+      const auto decision = pool.TryReserveAuxiliarySpill(kPayload, kClock, ticket);
+      if (decision != SpillDecision::Enqueue) return decision;
+      store.EnqueueGdpSpill(Key(tag), Payload(tag), ticket, kClock.day_id);
+      store.Flush();
+      CompleteSpills(pool, admission, store.DrainCompleted(), kClock);
+      return decision;
+    }
+    uint64_t Pages() const { return pool.GetSpillBudget().DayWrittenBytes() / kPayload; }
+  };
+  KvPagePoolConfig config;
+  config.total_pages = 4;
+  config.spill.daily_write_cap_bytes = 4 * kPayload;
+  const fs::path root = NewRoot("daily-limit");
+  Engine a(config, root, "a"), b(config, root, "b");
+  for (uint32_t tag = 1; tag <= 3; ++tag) assert(a.Write(tag) == SpillDecision::Enqueue && a.Pages() == tag);
+  assert(b.Pages() == 0 && b.Write(4) == SpillDecision::Enqueue && b.Pages() == 4);
+  assert(b.Write(5) == SpillDecision::DropWriteCap && Ledger(root) == Line(kClock.day_id, 4));
+}
+
+// Another engine keeps the ledger lock (a stopped process). The write ends, and its bytes go to the ledger with the next
+// charge or at the stop of the engine.
+void BusyLedgerLockDelaysTheCharge() {
+  const fs::path root = NewRoot("ledger-busy");
+  auto store = std::make_unique<KvPageSpillStore>(Config(root, "engine", 10));
+  assert(kPage.Write(*store, 1, 1) && Ledger(root) == Line(1, 1));
+  {
+    const StateFd lock = TakeLedgerLock(root);
+    assert(kPage.Write(*store, 2, 1) && kPage.Write(*store, 3, 1) && Ledger(root) == Line(1, 1));
+    KvPageSpillStore other(Config(root, "other", 10));
+    assert(other.ReadDailyLedger(1) == kPayload);  // a start does not wait for ever
+  }
+  assert(kPage.Write(*store, 4, 1) && Ledger(root) == Line(1, 4));
+  {
+    const StateFd lock = TakeLedgerLock(root);
+    assert(kPage.Write(*store, 5, 1) && Ledger(root) == Line(1, 4));
+  }
+  store.reset();
+  assert(Ledger(root) == Line(1, 5));
+}
+
+// A ledger that cannot be read keeps its number: the charge waits and does not write a smaller one.
+void LedgerReadErrorKeepsTheCount() {
+  const fs::path root = NewRoot("ledger-read-error");
+  KvPageSpillStore a(Config(root, "a", 10)), b(Config(root, "b", 10));
+  assert(kPage.Write(a, 1, 1) && kPage.Write(a, 2, 1));
+  before_openat = [](std::string_view name, int) { return name == "write-ledger" ? EMFILE : 0; };
+  assert(kPage.Write(b, 3, 1));
+  before_openat = nullptr;
+  assert(Ledger(root) == Line(1, 2));
+  assert(kPage.Write(b, 4, 1) && Ledger(root) == Line(1, 4));
+}
+
+// Midnight: an engine that already writes on the new day keeps its count when a late write of the old day ends.
+void LedgerFollowsTheNewestDay() {
+  const fs::path root = NewRoot("ledger-day");
+  KvPageSpillStore a(Config(root, "a", 10)), b(Config(root, "b", 10));
+  assert(a.ReadDailyLedger(20261223) == 0 && b.ReadDailyLedger(20261223) == 0);
+  assert(kPage.Write(a, 1, 20261223) && kPage.Write(b, 2, 20261223) && Ledger(root) == Line(20261223, 2));
+  assert(kPage.Write(a, 3, 20261224) && Ledger(root) == Line(20261224, 1));
+  assert(kPage.Write(b, 4, 20261223) && Ledger(root) == Line(20261224, 1));
+  assert(kPage.Write(b, 5, 20261224) && Ledger(root) == Line(20261224, 2));
+  // A line from a clock that was ahead does not stop the count of today.
+  Put(root / "kv_pages_v1/write-ledger", Line(20991231, 7) + "\n");
+  KvPageSpillStore c(Config(root, "c", 10));
+  assert(c.ReadDailyLedger(20261224) == 0);
+  assert(kPage.Write(c, 6, 20261224) && Ledger(root) == Line(20261224, 1));
+}
+
+// F5: a kill between the open and the rename leaves a staging file. The next start removes it, and a charge never fails
+// because of one. Only the staging files of the ledger leave.
+void LedgerStagingNeverStays() {
+  const fs::path root = NewRoot("ledger-staging");
+  { KvPageSpillStore first(Config(root, "engine", 10)); }
+  const fs::path folder = root / "kv_pages_v1";
+  const auto kill_leaves = [&] { for (const char* n : {"1", "2", "77"}) Put(folder / ("write-ledger.tmp." + std::string(n)), "1 9"); };
+  kill_leaves();
+  Put(folder / "write-ledger.tmp.notes", "x");
+  {
+    KvPageSpillStore store(Config(root, "engine", 10));
+    assert(store.ReadDailyLedger(1) == 0);
+    assert(LedgerStaging(root) == 1 && fs::exists(folder / "write-ledger.tmp.notes"));
+  }
+  kill_leaves();
+  KvPageSpillStore store(Config(root, "engine", 10));
+  assert(kPage.Write(store, 1, 1) && Ledger(root) == Line(1, 1) && LedgerStaging(root) == 1);
+}
+
 }  // namespace
 
 // kv_spill_store_test NAME: one test alone.
@@ -308,7 +460,9 @@ int main(int argc, char** argv) {
 #define TEST(name) {#name, name}
   const std::pair<const char*, std::function<void()>> tests[] = {
       TEST(FailedReloadKeepsNewFile), TEST(ReloadDuringRenameLeavesNoPhantom), TEST(ReadErrorKeepsGoodFile),
-      TEST(WrongFileLeaves), {"RandomReloadsKeepTheBooks", [] { for (uint32_t s = 1; s <= 12; ++s) RandomReloadsKeepTheBooks(s); }}};
+      TEST(WrongFileLeaves), {"RandomReloadsKeepTheBooks", [] { for (uint32_t s = 1; s <= 12; ++s) RandomReloadsKeepTheBooks(s); }},
+      TEST(LedgerAddsAllEngines), TEST(LedgerAddsConcurrentEngines), TEST(RunningEnginesShareTheDailyLimit), TEST(BusyLedgerLockDelaysTheCharge),
+      TEST(LedgerReadErrorKeepsTheCount), TEST(LedgerFollowsTheNewestDay), TEST(LedgerStagingNeverStays)};
 #undef TEST
   bool found = false;
   for (const auto& [name, test] : tests) {

@@ -88,9 +88,10 @@ States with equal blocks share the block files, so the disk gets fewer bytes tha
   runs without the disk cache. It logs `state_disk off reason=locked` or `kv-pool: spill off reason=locked dir=<folder>`.
 - When other engines remove the folder of an engine at each try of its start, that engine also runs without the disk
   cache. The log line then has `reason=lock errno=2`.
-- A paged engine of v0.56.0 or earlier makes no `.lock` file. Stop it before you start a newer engine on the same state
-  folder.
-- The engine removes only the files that it writes. The two `write-ledger` files and other files stay.
+- A paged engine of v0.56.0 or earlier makes no `.lock` file. An engine of v0.57.0 or earlier does not lock its folder,
+  and it does not use `write-ledger.lock`. Stop these engines before you start a newer engine on the same state folder.
+- The engine removes only the files that it writes. The two `write-ledger` files, `write-ledger.lock` and other files stay.
+  A killed paged engine can leave a `write-ledger.tmp.<N>` file. The next write of a paged engine removes it.
 - Each removed folder gives one log line with its size, its file count and the age of its newest file. The name of a paged
   folder starts with `kv_pages_v1/`:
   `state_disk remove_dir dir=<folder> reason=cap bytes=<B> files=<N> newest_age_s=<S>`.
@@ -112,6 +113,11 @@ States with equal blocks share the block files, so the disk gets fewer bytes tha
   A refused state costs one cold prompt later. `0` makes the folder read only.
 - `--state-disk-write-gib-per-day unlimited` removes the daily write limit. The server prints a warning at startup.
   Disk capacity and queue limits still apply. The server continues to count writes.
+- Paged engines that run at the same time on one state folder share the daily limit. Each one adds its writes to the
+  ledger under `kv_pages_v1/write-ledger.lock` and then uses the total. An engine learns the writes of the others when one
+  of its own writes ends, so the total can go above the limit by the writes in progress.
+- When an engine cannot update the ledger, it logs `kv-pool: write-ledger errno=<E>` and keeps the bytes in memory. It
+  adds them with its next write or at its stop.
 - `--state-disk-max-temp-c N` pauses writes at N °C. Reads continue. The default is 0 (off).
 - The default write limit is 300 GiB x 365 = 118 TB a year. Compare it with the rating of your SSD (TBW divided by
   the warranty years). A 2 TB drive rated 1,200 TBW over 5 years allows 240 TB a year: the limit is 49% of it.

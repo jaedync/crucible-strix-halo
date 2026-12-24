@@ -1212,13 +1212,7 @@ class QsaUnifiedKvController {
   void DrainSpillCompletions() {
     if (spill_store_ && admission_) {
       auto done = spill_store_->DrainCompleted();
-      if (!done.empty()) {
-        const PoolClock clk = NowClock();
-        for (auto& c : done) {
-          if (c.is_gdp || c.page_id == kInvalidPageId) kv_pool_->CompleteAuxiliarySpill(c.aux_ticket, c.succeeded);
-          else admission_->CompleteSpill(c.page_id, c.succeeded, clk);
-        }
-      }
+      if (!done.empty()) CompleteSpills(*kv_pool_, *admission_, std::move(done), NowClock());
     }
     TryFinalizeRetiringSegment();
   }
