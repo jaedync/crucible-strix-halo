@@ -356,6 +356,7 @@ engine/ffi/crucible_plugin_v1.h	engine/ffi/crucible_plugin_v1.h	ffi	Per-family e
 engine/ffi/plugin_v1.cc	engine/ffi/plugin_v1.cc	ffi	Sole exported symbol (crucible_plugin_v1) compiled into each per-family engine shared library.	Compiled with -fvisibility=hidden.
 engine/ffi/plugin_v1.map	engine/ffi/plugin_v1.map	ffi	Linker version script exporting only crucible_plugin_v1 from per-family engine plugins.	Symbol visibility gate.
 engine/ffi/backend.h	engine/ffi/backend.h	ffi	The internal backend interface under the C layer (real engine or CPU fake).	New file (Pillar 2 M0).
+engine/ffi/plugin_batch_serve.h	engine/ffi/plugin_batch_serve.h	ffi	Batch-v1 serve loop, serve flags, slot table and event lines of the family plugins (host code).	New file; tests/plugin_batch_serve_test.cpp.
 engine/ffi/engine_ffi.hip	engine/ffi/engine_ffi.hip	ffi	The real backend: includes engine.hip and wraps BatchSession<Engine> as batched serve sets it up.	New file (Pillar 2 M0); GPU smoke against v0.42.10.
 engine/ffi/fake_backend.cc	engine/ffi/fake_backend.cc	ffi	The deterministic CPU fake backend for the C ABI and Rust tests.	New file (Pillar 2 M0).
 engine/ffi/fake_backend.h	engine/ffi/fake_backend.h	ffi	The token rule and options of the CPU fake backend.	New file (Pillar 2 M0).
@@ -585,6 +586,7 @@ engine/exl3/lin_view.h	engine/exl3/lin_view.h	exl3	Device pointer view of one lo
 engine/layers/weight_views.h	engine/layers/weight_views.h	layers	Device pointer view of one hyper-connection site (Hc); it includes the linear view.	New file, from model/flashnext/model.h.
 engine/layers/qsa_numerics.h	engine/layers/qsa_numerics.h	layers	QSA storage formats that the environment selects (Flash-Next and Qwen4).	New file, from numerics.h; tests/cache_storage_test.cpp.
 engine/serve/serve_limits.h	engine/serve/serve_limits.h	serve	Serve startup limits and number parser without the Flash-Next protocol.	New file, from serve_settings.h; tests/serve_policy_test.cpp.
+engine/serve/plugin_batch_protocol.h	engine/serve/plugin_batch_protocol.h	serve	Batch-v1 request, envelope and reply-line codec of the family plugins (host code).	New file; tests/plugin_batch_serve_test.cpp.
 engine/layers/qwen4_moe_dyn.h	engine/layers/qwen4_moe_dyn.h	layers	Dynamic-top-k FP8 and BF16-Huffman MoE routing and shared-down combine launchers for Qwen4.	Qwen4-35B-A3B -prime decode fast path; tests/moe_alpha_norm_gpu_test.hip.
 engine/runtime/qwen4_dflash2_window.h	engine/runtime/qwen4_dflash2_window.h	runtime	DFlash2 draft window state, prompt-skip arithmetic, and LRU graph cache.	Qwen4-35B-A3B DFlash2 speculative decoding; tests/qwen4_dflash2_test.cpp.
 engine/serve/prefill_batch_plan.h	engine/serve/prefill_batch_plan.h	serve	Paged prefill checkpoint cut helper and deterministic PrefillBatch bucketing plan.	Batched prefill scheduling; tests/batch_session_test.cpp.

@@ -1259,6 +1259,12 @@ target_include_directories(paged_kv_coordinator_test PRIVATE "${CMAKE_SOURCE_DIR
 target_link_libraries(paged_kv_coordinator_test PRIVATE Threads::Threads)
 add_test(NAME paged_kv_coordinator_test COMMAND paged_kv_coordinator_test)
 
+add_executable(plugin_batch_serve_test tests/plugin_batch_serve_test.cpp)
+target_compile_options(plugin_batch_serve_test PRIVATE -UNDEBUG)
+target_include_directories(plugin_batch_serve_test PRIVATE "${CMAKE_SOURCE_DIR}")
+target_link_libraries(plugin_batch_serve_test PRIVATE Threads::Threads)
+add_test(NAME plugin_batch_serve_test COMMAND plugin_batch_serve_test)
+
 add_executable(kv_spill_thermal_test tests/kv_spill_thermal_test.cpp)
 target_compile_options(kv_spill_thermal_test PRIVATE -UNDEBUG)
 target_link_libraries(kv_spill_thermal_test PRIVATE crucible_host Threads::Threads)
