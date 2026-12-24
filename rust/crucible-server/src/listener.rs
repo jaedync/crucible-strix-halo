@@ -19,8 +19,9 @@ const LARGE_BODY_TRIM_BYTES: u64 = 64 * 1024;
 const TRIM_COOLDOWN_MS: u64 = 2000;
 static LAST_TRIM_MS: AtomicU64 = AtomicU64::new(0);
 
+/// glibc ignores an empty `MALLOC_ARENA_MAX`.
 fn has_arena_env_override(arena_max: Option<&str>, glibc_tunables: Option<&str>) -> bool {
-    arena_max.is_some() || glibc_tunables.is_some_and(|v| v.contains("arena_max"))
+    arena_max.is_some_and(|v| !v.is_empty()) || glibc_tunables.is_some_and(|v| v.contains("arena_max"))
 }
 
 fn should_trim_request(
@@ -35,6 +36,14 @@ fn should_trim_request(
         || (is_post && (!response_started || (body_read && declared_len.is_none())))
 }
 
+/// The malloc arenas that all threads of the server share.
+///
+/// The tokenizer encodes the pieces of a prompt on one rayon worker per core, and each piece makes many small
+/// allocations. With 2 arenas, 32 workers wait for each other in malloc: a chat of 318K tokens took 448 ms to encode,
+/// against 110 ms with 8 arenas, 64 ms with 16 and 44 ms with 34. After six rounds of 16 long chats at the same time
+/// and a trim, the server kept 428, 469, 528 and 610 MiB.
+pub const SERVER_ARENAS: usize = 8;
+
 /// Cap glibc per-thread malloc arenas for the HTTP server before worker threads start.
 ///
 /// `Server::serve` spawns a thread per connection; glibc's default arena cap (`8 * nproc`)
@@ -48,9 +57,9 @@ pub fn configure_server_allocator() {
         let arena_s = arena_max.as_ref().map(|v| v.to_string_lossy());
         let tunables_s = tunables.as_ref().map(|v| v.to_string_lossy());
         if !has_arena_env_override(arena_s.as_deref(), tunables_s.as_deref()) {
-            // SAFETY: `mallopt(M_ARENA_MAX, 2)` is a documented glibc allocator tuning call.
+            // SAFETY: `mallopt(M_ARENA_MAX, n)` is a documented glibc allocator tuning call.
             unsafe {
-                libc::mallopt(libc::M_ARENA_MAX, 2);
+                libc::mallopt(libc::M_ARENA_MAX, SERVER_ARENAS as libc::c_int);
             }
         }
     }
@@ -464,6 +473,7 @@ mod tests {
     #[test]
     fn arena_env_override_honors_malloc_arena_max_and_glibc_tunables() {
         assert!(!has_arena_env_override(None, None));
+        assert!(!has_arena_env_override(Some(""), Some("")));
         assert!(has_arena_env_override(Some("4"), None));
         assert!(has_arena_env_override(None, Some("glibc.malloc.arena_max=4")));
         assert!(!has_arena_env_override(None, Some("glibc.malloc.mmap_threshold=131072")));
