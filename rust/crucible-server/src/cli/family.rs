@@ -58,6 +58,8 @@ pub enum VisionTemplate {
 pub struct FamilyCapabilities {
     pub id: FamilyId,
     pub plugin_name: &'static str,
+    /// Canonical engine `ready.model.arch` identifier, or `None` for [`FamilyId::Unknown`].
+    pub engine_arch: Option<&'static str>,
     pub engine_binary: &'static str,
     pub default_model_name: Option<&'static str>,
     pub catalog_alias: Option<&'static str>,
@@ -79,6 +81,12 @@ pub struct FamilyCapabilities {
     pub serial_sends_mtp_prefix: bool,
     pub supports_state_dir: bool,
     pub has_ple_table: bool,
+    /// Enable `CRUCIBLE_PLE_HOST=1` automatically when a PLE sidecar exists and env is unset.
+    pub auto_ple_host: bool,
+    /// Prefix `--vision` tower faults with the family display name in zero-config pre-flight.
+    pub prefix_vision_fault_with_family: bool,
+    /// Inject `--host-reserve-mib` even when `--conversation-cache-mib` was passed explicitly.
+    pub always_inject_host_reserve_with_cache: bool,
     pub auto_mtp_patch: bool,
     pub inject_mtp_window: bool,
     pub default_mtp_window: i64,
@@ -99,6 +107,7 @@ pub const FAMILY_CAPABILITIES: [FamilyCapabilities; 10] = [
     FamilyCapabilities {
         id: FamilyId::NemoChonk,
         plugin_name: "nemochonk",
+        engine_arch: Some("nemochonk"),
         engine_binary: "crucible-nemochonk",
         default_model_name: Some("nemochonk-nano-95b-a7b-preview"),
         catalog_alias: Some("nemochonk"),
@@ -120,6 +129,9 @@ pub const FAMILY_CAPABILITIES: [FamilyCapabilities; 10] = [
         serial_sends_mtp_prefix: false,
         supports_state_dir: true,
         has_ple_table: false,
+        auto_ple_host: false,
+        prefix_vision_fault_with_family: false,
+        always_inject_host_reserve_with_cache: false,
         auto_mtp_patch: false,
         inject_mtp_window: false,
         default_mtp_window: 4096,
@@ -137,6 +149,7 @@ pub const FAMILY_CAPABILITIES: [FamilyCapabilities; 10] = [
     FamilyCapabilities {
         id: FamilyId::DeepseekV41,
         plugin_name: "deepseekv41",
+        engine_arch: Some("deepseek_v41"),
         engine_binary: formats::DEEPSEEKV41_ENGINE_NAME,
         default_model_name: Some(formats::DEEPSEEKV41_MODEL_NAME),
         catalog_alias: Some("deepseek"),
@@ -157,6 +170,9 @@ pub const FAMILY_CAPABILITIES: [FamilyCapabilities; 10] = [
         serial_sends_mtp_prefix: false,
         supports_state_dir: true,
         has_ple_table: false,
+        auto_ple_host: false,
+        prefix_vision_fault_with_family: true,
+        always_inject_host_reserve_with_cache: true,
         auto_mtp_patch: false,
         inject_mtp_window: true,
         default_mtp_window: 4096,
@@ -174,6 +190,7 @@ pub const FAMILY_CAPABILITIES: [FamilyCapabilities; 10] = [
     FamilyCapabilities {
         id: FamilyId::Glm,
         plugin_name: "glm5next",
+        engine_arch: Some("glm5_next"),
         engine_binary: formats::GLM5NEXT_ENGINE_NAME,
         default_model_name: Some(formats::GLM5NEXT_MODEL_NAME),
         catalog_alias: Some("glm5"),
@@ -194,6 +211,9 @@ pub const FAMILY_CAPABILITIES: [FamilyCapabilities; 10] = [
         serial_sends_mtp_prefix: false,
         supports_state_dir: true,
         has_ple_table: false,
+        auto_ple_host: false,
+        prefix_vision_fault_with_family: true,
+        always_inject_host_reserve_with_cache: false,
         auto_mtp_patch: false,
         inject_mtp_window: true,
         default_mtp_window: 4096,
@@ -211,6 +231,7 @@ pub const FAMILY_CAPABILITIES: [FamilyCapabilities; 10] = [
     FamilyCapabilities {
         id: FamilyId::Inkling,
         plugin_name: "inkling2",
+        engine_arch: Some("inkling2_loop"),
         engine_binary: formats::INKLING2_ENGINE_NAME,
         default_model_name: Some(formats::INKLING2_MODEL_NAME),
         catalog_alias: Some("inkling2"),
@@ -231,6 +252,9 @@ pub const FAMILY_CAPABILITIES: [FamilyCapabilities; 10] = [
         serial_sends_mtp_prefix: false,
         supports_state_dir: false,
         has_ple_table: false,
+        auto_ple_host: false,
+        prefix_vision_fault_with_family: false,
+        always_inject_host_reserve_with_cache: false,
         auto_mtp_patch: false,
         inject_mtp_window: false,
         default_mtp_window: 4096,
@@ -248,6 +272,7 @@ pub const FAMILY_CAPABILITIES: [FamilyCapabilities; 10] = [
     FamilyCapabilities {
         id: FamilyId::MuseGlimmer,
         plugin_name: "muse_glimmer",
+        engine_arch: Some("muse_glimmer"),
         engine_binary: formats::MUSE_GLIMMER_ENGINE_NAME,
         default_model_name: Some(formats::MUSE_GLIMMER_MODEL_NAME),
         catalog_alias: Some("muse-glimmer"),
@@ -268,6 +293,9 @@ pub const FAMILY_CAPABILITIES: [FamilyCapabilities; 10] = [
         serial_sends_mtp_prefix: false,
         supports_state_dir: false,
         has_ple_table: false,
+        auto_ple_host: false,
+        prefix_vision_fault_with_family: false,
+        always_inject_host_reserve_with_cache: false,
         auto_mtp_patch: false,
         inject_mtp_window: false,
         default_mtp_window: 4096,
@@ -285,6 +313,7 @@ pub const FAMILY_CAPABILITIES: [FamilyCapabilities; 10] = [
     FamilyCapabilities {
         id: FamilyId::Hy4,
         plugin_name: "hy4",
+        engine_arch: Some("hy_v4_flash"),
         engine_binary: formats::HY4_ENGINE_NAME,
         default_model_name: Some(formats::HY4_MODEL_NAME),
         catalog_alias: None,
@@ -305,6 +334,9 @@ pub const FAMILY_CAPABILITIES: [FamilyCapabilities; 10] = [
         serial_sends_mtp_prefix: false,
         supports_state_dir: false,
         has_ple_table: false,
+        auto_ple_host: false,
+        prefix_vision_fault_with_family: false,
+        always_inject_host_reserve_with_cache: false,
         auto_mtp_patch: false,
         inject_mtp_window: false,
         default_mtp_window: 0,
@@ -322,6 +354,7 @@ pub const FAMILY_CAPABILITIES: [FamilyCapabilities; 10] = [
     FamilyCapabilities {
         id: FamilyId::Qwen4Dense,
         plugin_name: "qwen4",
+        engine_arch: Some("qwen4_dense"),
         engine_binary: formats::QWEN4_ENGINE_NAME,
         default_model_name: Some(formats::QWEN4_DENSE_MODEL_NAME),
         catalog_alias: None,
@@ -342,6 +375,9 @@ pub const FAMILY_CAPABILITIES: [FamilyCapabilities; 10] = [
         serial_sends_mtp_prefix: true,
         supports_state_dir: true,
         has_ple_table: false,
+        auto_ple_host: false,
+        prefix_vision_fault_with_family: false,
+        always_inject_host_reserve_with_cache: false,
         auto_mtp_patch: false,
         inject_mtp_window: true,
         default_mtp_window: 0,
@@ -359,6 +395,7 @@ pub const FAMILY_CAPABILITIES: [FamilyCapabilities; 10] = [
     FamilyCapabilities {
         id: FamilyId::Qwen4Moe,
         plugin_name: "qwen4",
+        engine_arch: Some("qwen4_moe"),
         engine_binary: formats::QWEN4_ENGINE_NAME,
         default_model_name: Some(formats::QWEN4_MODEL_NAME),
         catalog_alias: Some("qwen4"),
@@ -379,6 +416,9 @@ pub const FAMILY_CAPABILITIES: [FamilyCapabilities; 10] = [
         serial_sends_mtp_prefix: true,
         supports_state_dir: true,
         has_ple_table: true,
+        auto_ple_host: true,
+        prefix_vision_fault_with_family: false,
+        always_inject_host_reserve_with_cache: false,
         auto_mtp_patch: true,
         inject_mtp_window: true,
         default_mtp_window: 0,
@@ -396,6 +436,7 @@ pub const FAMILY_CAPABILITIES: [FamilyCapabilities; 10] = [
     FamilyCapabilities {
         id: FamilyId::FlashNext,
         plugin_name: "flashnext",
+        engine_arch: Some("qwen4_exp"),
         engine_binary: "crucible",
         default_model_name: Some(formats::FLASHNEXT_MODEL_NAME),
         catalog_alias: Some("flash-next"),
@@ -416,6 +457,9 @@ pub const FAMILY_CAPABILITIES: [FamilyCapabilities; 10] = [
         serial_sends_mtp_prefix: true,
         supports_state_dir: true,
         has_ple_table: true,
+        auto_ple_host: false,
+        prefix_vision_fault_with_family: false,
+        always_inject_host_reserve_with_cache: false,
         auto_mtp_patch: false,
         inject_mtp_window: true,
         default_mtp_window: 4096,
@@ -438,6 +482,7 @@ pub const FAMILY_CAPABILITIES: [FamilyCapabilities; 10] = [
     FamilyCapabilities {
         id: FamilyId::Unknown,
         plugin_name: "flashnext",
+        engine_arch: None,
         engine_binary: "crucible",
         default_model_name: None,
         catalog_alias: None,
@@ -458,6 +503,9 @@ pub const FAMILY_CAPABILITIES: [FamilyCapabilities; 10] = [
         serial_sends_mtp_prefix: true,
         supports_state_dir: false,
         has_ple_table: false,
+        auto_ple_host: false,
+        prefix_vision_fault_with_family: false,
+        always_inject_host_reserve_with_cache: false,
         auto_mtp_patch: false,
         inject_mtp_window: false,
         default_mtp_window: 4096,
@@ -504,6 +552,16 @@ impl FamilyId {
             Self::Unknown => 9,
         };
         &FAMILY_CAPABILITIES[idx]
+    }
+
+    /// Resolve an engine `ready.model.arch` string to its canonical [`FamilyId`].
+    pub fn from_engine_arch(arch: &str) -> Self {
+        for cap in &FAMILY_CAPABILITIES {
+            if cap.engine_arch == Some(arch) {
+                return cap.id;
+            }
+        }
+        Self::Unknown
     }
 
     /// True for Qwen4 MoE and Qwen4 dense checkpoints.

@@ -380,6 +380,46 @@ class CiWorkflowTests(unittest.TestCase):
         p_del = self._run_plan_pr("pull_request", deleted=("docs/ARCHITECTURE.md",))
         self.assertEqual(p_del["mode"], "full", "deleted file must force full CI")
 
+    def test_plan_pr_discovers_maintainability_ratchet_without_unnecessary_full_mode(self):
+        """Maintainability ratchet runs on engine/, rust/, tools/crucible_cli/, and self edits."""
+        # engine/ triggers full pytest (includes tests/test_maintainability_ratchet.py).
+        p_eng = self._run_plan_pr("pull_request", changed=("engine/engine.hip",))
+        self.assertEqual(p_eng["run_pytest"], "full")
+
+        # rust/ stays scoped (skips C++ and misc) while running full pytest shards.
+        p_rs = self._run_plan_pr("pull_request", changed=("rust/crucible-server/src/lib.rs",))
+        self.assertEqual(p_rs["mode"], "scoped")
+        self.assertFalse(p_rs["run_cpp"])
+        self.assertFalse(p_rs["run_misc"])
+        self.assertEqual(p_rs["run_pytest"], "full")
+
+        # tools/crucible_cli/ stays scoped (skips C++ and Rust) while running full pytest shards.
+        p_cli = self._run_plan_pr("pull_request", changed=("tools/crucible_cli/doctor.py",))
+        self.assertEqual(p_cli["mode"], "scoped")
+        self.assertFalse(p_cli["run_cpp"])
+        self.assertFalse(p_cli["run_rust"])
+        self.assertFalse(p_cli["run_misc"])
+        self.assertEqual(p_cli["run_pytest"], "full")
+
+        # Self-edits stay scoped and target tests/test_maintainability_ratchet.py directly.
+        for path in ("tools/maintainability_ratchet.py", "tests/test_maintainability_ratchet.py"):
+            p_self = self._run_plan_pr("pull_request", changed=(path,))
+            self.assertEqual(p_self["mode"], "scoped", path)
+            self.assertFalse(p_self["run_cpp"], path)
+            self.assertFalse(p_self["run_rust"], path)
+            self.assertFalse(p_self["run_misc"], path)
+            self.assertEqual(p_self["run_pytest"], "affected", path)
+            self.assertIn("tests/test_maintainability_ratchet.py", p_self["affected_tests"], path)
+
+        r_sel = subprocess.run(
+            [sys.executable, str(CI_DIR / "select_py.py"), "--changed", "tools/maintainability_ratchet.py"],
+            cwd=ROOT, capture_output=True, text=True, check=True,
+        )
+        self.assertEqual(
+            [ln.strip() for ln in r_sel.stdout.splitlines() if ln.strip()],
+            ["tests/test_maintainability_ratchet.py"],
+        )
+
     def test_plan_pr_falls_back_to_full_on_non_utf8_git_diff_path(self):
         """M2: non-UTF-8 bytes in git diff output must fail closed cleanly (return None -> full_plan), never raise."""
         mod = self._plan_mod()

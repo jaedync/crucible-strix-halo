@@ -1,6 +1,7 @@
 //! A GLM or Nano snapshot becomes visible when the producer completes a pass. Defer the
 //! consumer's open, not a slot: its ordinary cache lookup then sees the completed frontier.
 use super::batch::Batch;
+use super::family_policy::PrefixAdmissionKind;
 use super::job::SchedJob;
 use super::lines::int_of;
 use crucible_chat::Value;
@@ -79,8 +80,8 @@ impl Batch {
         let Some(grid) = self.prefix_grid else { return (0, None) };
         let Some(ids) = text(job) else { return (0, None) };
         let prefix = int_of(job.payload.fields.get("cache_prefix_tokens")).filter(|n| *n > 0);
-        let arch = self.shared.config().model.arch.clone();
-        if arch == "nemochonk" {
+        let admission = self.shared.config().policy().prefix_admission;
+        if admission == PrefixAdmissionKind::HostBoundaryOnly {
             // Only the explicit system/tools boundary is available while the producer is busy.
             // A short settings header costs less than a pass. Do not serialize unrelated prompts on it.
             let shared = int_of(job.payload.fields.get("shared_prefix_tokens")).filter(|n| *n > 0);
@@ -88,7 +89,7 @@ impl Batch {
             let cut = shared.filter(|&n| n >= floor && n as usize <= ids.len()).unwrap_or(0);
             return (cut as usize, None);
         }
-        let paged_qwen4 = grid >= 64 && matches!(arch.as_str(), "qwen4_moe" | "qwen4_exp" | "qwen4_dense");
+        let paged_qwen4 = grid >= 64 && admission == PrefixAdmissionKind::PagedQsa;
         if paged_qwen4 && job.payload.fields.get("exact").is_some_and(Value::truthy) {
             return (0, None);
         }
@@ -131,7 +132,7 @@ impl Batch {
     pub(super) fn wait_for_prefix(&mut self, job: &Arc<SchedJob>) -> bool {
         let Some(grid) = self.prefix_grid else { return false };
         if grid >= 64
-            && matches!(self.shared.config().model.arch.as_str(), "qwen4_moe" | "qwen4_exp" | "qwen4_dense")
+            && self.shared.config().policy().prefix_admission == PrefixAdmissionKind::PagedQsa
             && job.payload.fields.get("exact").is_some_and(Value::truthy)
         {
             return false;

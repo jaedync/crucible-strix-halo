@@ -1,0 +1,247 @@
+//! Family detection, checkpoint config inspection, and family-gated CLI flag validation for `cli::run`.
+use super::{Early, Family, Main};
+use crate::cli::argparse::Arg;
+use crate::cli::family::{detect_family, format_family_list, FamilyId};
+use crate::cli::formats;
+use crate::cli::options::{normalize_path, Args};
+use crate::cli::startup::{Flow, Startup};
+use std::path::{Path, PathBuf};
+
+/// Validate shared family-gated CLI flags against [`crate::cli::family::FAMILY_CAPABILITIES`].
+pub(in crate::cli) fn validate_family_flags(family: FamilyId, args: &Args) -> Result<(), String> {
+    let caps = family.caps();
+    if args.get("dflash").str().is_some() {
+        if !caps.supports_dflash {
+            let supported = format_family_list(|c| c.supports_dflash);
+            return Err(format!("--dflash is only supported for {supported} checkpoints"));
+        }
+        if caps.dflash_batch_only && args.flag("serial") {
+            return Err(format!("{} DFlash requires the batch plugin. Remove --serial.", family.display_name()));
+        }
+    }
+    if args.get("lora").str().is_some() && !caps.supports_lora {
+        return Err("--lora is only supported for Flash-Next and Qwen4 MoE checkpoints".into());
+    }
+    if (args.str("ablate").is_some() || args.str("ablate_mode").is_some()) && !caps.supports_ablate {
+        return Err(format!("--ablate is not supported for {} checkpoints", family.display_name()));
+    }
+    if (args.int("moe_top_k").is_some() || args.flag("moe_alpha_norm")) && !caps.supports_startup_moe_override {
+        return Err(format!(
+            "--moe-top-k and --moe-alpha-norm are not supported for {} checkpoints",
+            family.display_name()
+        ));
+    }
+    if let Some(dt @ ("q8" | "q8-q4_1")) = args.str("kv_cache_dtype").as_deref() {
+        if !caps.supports_kv_cache_quant {
+            return Err(format!(
+                "--kv-cache-dtype {dt} is only supported for Qwen4 MoE and Flash-Next checkpoints"
+            ));
+        }
+    }
+    if args.flag("serial") && !caps.supports_serial {
+        return Err(format!("--serial is not supported for {} checkpoints", family.display_name()));
+    }
+    if args.str("state_dir").is_some() && !caps.supports_state_dir {
+        return Err(format!("--state-dir is not supported for {} checkpoints", family.display_name()));
+    }
+    if family == FamilyId::Hy4 && args.int("mtp_window").is_some_and(|v| v != 0) {
+        return Err("--mtp-window must be 0 or omitted for Hy4-flash checkpoints (Hy4-flash has no draft head)".into());
+    }
+    Ok(())
+}
+
+/// The absolute `--trunk` directory after the checks that need no engine.
+fn check_trunk<S: Startup>(m: &mut Main<S>, raw: &str, is_nemo: bool) -> Result<String, Early> {
+    if !is_nemo {
+        return Err(m.error("--trunk is only supported for NemoChonk checkpoints"));
+    }
+    let trunk = m.expanduser(raw).map_err(Flow::Raise)?;
+    let dir = m.fs(&trunk);
+    let exact = m.s.env("CRUCIBLE_EXACT");
+    if let Some(fault) = crate::cli::nemochonk::trunk_option_fault(&trunk, &dir, exact.as_deref()) {
+        return Err(m.error(&fault));
+    }
+    Ok(normalize_path(&dir.to_string_lossy()))
+}
+
+fn validate_nemo_overlay_and_trunk<S: Startup>(
+    m: &mut Main<S>,
+    args: &mut Args,
+    is_nemo: bool,
+) -> Result<(), Early> {
+    if let Some(overlay_raw) = args.str("draft_overlay") {
+        if !is_nemo {
+            return Err(m.error("--draft-overlay is only supported for NemoChonk checkpoints"));
+        }
+        let overlay = m.expanduser(&overlay_raw).map_err(Flow::Raise)?;
+        if overlay.is_empty() || overlay.len() > 4096 || overlay.chars().any(char::is_control) {
+            return Err(m.error("--draft-overlay must be a valid file path"));
+        }
+        let overlay_fs = m.fs(&overlay);
+        if !overlay_fs.is_file() {
+            return Err(m.error(&format!("--draft-overlay must be an existing file: {}", overlay_fs.display())));
+        }
+        args.set("draft_overlay", Arg::Str(normalize_path(&overlay_fs.to_string_lossy())));
+    }
+    if let Some(sha_raw) = args.str("draft_overlay_sha256") {
+        if !is_nemo {
+            return Err(m.error("--draft-overlay-sha256 is only supported for NemoChonk checkpoints"));
+        }
+        if args.str("draft_overlay").is_none() {
+            return Err(m.error("--draft-overlay-sha256 requires --draft-overlay PATH"));
+        }
+        if sha_raw.len() != 64 || !sha_raw.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(m.error("--draft-overlay-sha256 must be 64 hexadecimal characters"));
+        }
+        args.set("draft_overlay_sha256", Arg::Str(sha_raw.to_ascii_lowercase()));
+    }
+    if let Some(raw) = args.str("trunk") {
+        let trunk = check_trunk(m, &raw, is_nemo)?;
+        args.set("trunk", Arg::Str(trunk));
+    }
+    Ok(())
+}
+
+fn read_family_native_positions<S: Startup>(
+    m: &mut Main<S>,
+    family_id: FamilyId,
+    ckpt: &Path,
+) -> Result<i64, Early> {
+    let default_pos = family_id.caps().default_native_positions;
+    match family_id {
+        FamilyId::DeepseekV41 => Ok(formats::deepseekv41_config(ckpt).map_err(|msg| m.error(&msg))?.max_position_embeddings),
+        FamilyId::Glm => Ok(formats::glm5next_config(ckpt).map_err(|msg| m.error(&msg))?.max_position_embeddings),
+        FamilyId::Inkling => Ok(formats::inkling2_config(ckpt).map_err(|msg| m.error(&msg))?.max_position_embeddings),
+        FamilyId::MuseGlimmer => Ok(formats::muse_glimmer_config(ckpt).map_err(|msg| m.error(&msg))?.max_position_embeddings),
+        FamilyId::Qwen4Dense => Ok(formats::qwen4_dense_config(ckpt).map_err(|msg| m.error(&msg))?.max_position_embeddings),
+        _ => Ok(default_pos),
+    }
+}
+
+fn configure_nemochonk_startup<S: Startup>(m: &mut Main<S>, args: &mut Args, ckpt: &Path) -> Result<(), Early> {
+    if let Some(dflash_raw) = args.str("dflash") {
+        let dflash = m.expanduser(&dflash_raw).map_err(Flow::Raise)?;
+        if dflash.is_empty() || dflash.len() > 4096 || dflash.chars().any(char::is_control) {
+            return Err(m.error("--dflash must be an existing directory"));
+        }
+        let dflash_fs = m.fs(&dflash);
+        if !dflash_fs.is_dir() {
+            return Err(m.error("--dflash must be an existing directory"));
+        }
+        args.set("dflash", Arg::Str(normalize_path(&dflash_fs.to_string_lossy())));
+    }
+    // Direct crucible-server starts bypass zero_config. Check the final options and current free memory too.
+    let meminfo = std::fs::read_to_string("/proc/meminfo").map_err(|e| m.error(&format!("/proc/meminfo: {e}")))?;
+    let host = crate::cli::nemochonk::host_from_meminfo(&meminfo).map_err(|msg| m.error(&msg))?;
+    let host = crate::cli::uma_fit::cap_host(host, Path::new("/proc"), Path::new("/sys"));
+    let layout = crate::cli::nemochonk::preflight(ckpt, args, &host).map_err(|msg| m.error(&msg))?;
+    if layout.vision_degraded {
+        m.say(formats::VISION_DEGRADED_NOTE);
+    }
+    args.set("vision", Arg::Bool(layout.vision));
+    args.set("host_reserve_mib", Arg::Int(layout.reserve));
+    args.set("ctx", Arg::Int(layout.ctx));
+    if args.int("streams").is_none() {
+        args.set("streams", Arg::Int(layout.streams));
+    }
+    if args.int("conversation_cache_mib").is_none() {
+        args.set("conversation_cache_mib", Arg::Int(crate::cli::nemochonk::DEFAULT_CACHE_MIB));
+    }
+    args.set("prefill", Arg::Int(crate::cli::nemochonk::PREFILL));
+    args.set("slot_checkpoints", Arg::None);
+    Ok(())
+}
+
+fn configure_hy4_startup<S: Startup>(
+    m: &mut Main<S>,
+    args: &Args,
+    k4mc: bool,
+    engram: Option<String>,
+    view: Option<String>,
+) -> Result<Vec<String>, Early> {
+    let mut hy4_engine_options = Vec::new();
+    if k4mc {
+        let Some(engram) = engram else {
+            return Err(m.error("a K4-MC pack has no Engram tables: give --hy4-engram <the kusuriya pack folder>"));
+        };
+        hy4_engine_options = vec![
+            "--view".into(),
+            view.unwrap_or_else(|| formats::K4MC_VIEWS[0].into()),
+            "--engram".into(),
+            engram,
+        ];
+    }
+    let set = |d: &str| !args.get(d).is_none();
+    let refused = [
+        ("--conversation-cache-mib", args.int("conversation_cache_mib").is_some_and(|v| v != 0)),
+        ("--short-streams", args.int("short_streams").is_some_and(|v| v != 0)),
+        ("--fit", set("fit")),
+        ("--memory-reserve-gib", set("memory_reserve_gib")),
+        ("--admission-reserve-mib", set("admission_reserve_mib")),
+        ("--prompt-cache-ram-margin-gib", set("prompt_cache_ram_margin_gib")),
+        ("--draft-blocks", set("draft_blocks")),
+        ("--draft-capture", set("draft_capture")),
+    ];
+    for (flag, used) in refused {
+        if used {
+            return Err(m.error(&format!(
+                "{flag} is an option of the Flash-Next engine; the Hy4-flash engine (step a) runs one slot with spec 0 and \
+                 no conversation cache"
+            )));
+        }
+    }
+    if !matches!(args.int("streams"), None | Some(1)) {
+        return Err(m.error("the Hy4-flash engine runs one slot (step a): use --streams 1"));
+    }
+    Ok(hy4_engine_options)
+}
+
+pub(super) fn hy4_start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Family, Early> {
+    m.s.set_engine_explicit(!args.get("engine").is_none());
+    let build = m.s.root().join("build/engine");
+    let checkpoint = args.str("checkpoint").unwrap_or_default();
+    let ckpt = m.fs(&checkpoint);
+    let family_id = detect_family(&ckpt);
+    let caps = family_id.caps();
+    // Direct crucible-server starts bypass zero_config. Resolve omitted --mtp-window from the family table.
+    if args.int("mtp_window").is_none() {
+        args.set("mtp_window", Arg::Int(caps.default_mtp_window));
+    }
+    let k4mc = formats::is_k4mc(&ckpt);
+    let engram = args.str("hy4_engram");
+    let view = args.str("hy4_view");
+    if (engram.is_some() || view.is_some()) && !(k4mc && family_id == FamilyId::Hy4) {
+        return Err(
+            m.error("--hy4-engram and --hy4-view are for a K4-MC pack (crucible_pack.json format hy4-exl3-mc) only")
+        );
+    }
+    validate_nemo_overlay_and_trunk(m, args, family_id == FamilyId::NemoChonk)?;
+    // Parse family-specific config.json before applying engine/name defaults.
+    let native_positions = read_family_native_positions(m, family_id, &ckpt)?;
+    validate_family_flags(family_id, args).map_err(|msg| m.error(&msg))?;
+    let path_text = |p: PathBuf| normalize_path(&p.to_string_lossy());
+    if args.get("engine").is_none() {
+        args.set("engine", Arg::Str(path_text(build.join(caps.engine_binary))));
+    }
+    if args.str("model_name").unwrap_or_default().is_empty() {
+        if let Some(default_name) = caps.default_model_name {
+            args.set("model_name", Arg::Str(default_name.into()));
+        }
+    }
+    let mut hy4_engine_options = vec![];
+    match family_id {
+        FamilyId::NemoChonk => configure_nemochonk_startup(m, args, &ckpt)?,
+        FamilyId::Inkling => {
+            if let Some(rows) = args.int("prefill") {
+                let env = m.s.env("CRUCIBLE_MOE_TOP_K");
+                let k = crate::cli::moe_fit::routing_k(args.int("moe_top_k"), env.as_deref());
+                args.set("prefill", Arg::Int(crate::cli::moe_fit::inkling_prefill(rows, k)));
+            }
+        }
+        FamilyId::Hy4 => {
+            hy4_engine_options = configure_hy4_startup(m, args, k4mc, engram, view)?;
+        }
+        _ => {}
+    }
+    Ok(Family { model: family_id, hy4_engine_options, native_positions })
+}

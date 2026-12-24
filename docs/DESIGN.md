@@ -54,6 +54,7 @@ Engine families compile as isolated shared libraries (`libcrucible_<family>.so`)
 - Family code lives in `engine/model/<family>/` (`qwen4` shares `engine/model/flashnext/` under `QWEN4_MODEL_TARGET=ON`).
 - `engine/ffi/` holds the shared C ABI (`crucible_c_api.cc`) and per-family plugin bridges.
 - New runtime switches require justification and pass the switch ratchet (`tests/test_switch_ratchet.py`).
+- Production file sizes, function lengths, Rust family checks outside `rust/crucible-server/src/cli/family.rs`, and `engine/ffi/` token clones pass the maintainability ratchet (`tests/test_maintainability_ratchet.py`). Run `python3 tools/maintainability_ratchet.py --report` to view current ceilings. Run `python3 tools/maintainability_ratchet.py --print-baselines` to update tightened ceilings after a refactor.
 - Release binaries stay portable across supported Linux distributions (`tools/m3c_link_gate.sh` enforces maximum GLIBC, GLIBCXX, and CXXABI symbols).
 
 ## 7. Real-Silicon Verification Before Shipping
