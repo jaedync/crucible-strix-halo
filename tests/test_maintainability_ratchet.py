@@ -475,7 +475,10 @@ class MaintainabilityCanaryTest(unittest.TestCase):
             with contextlib.redirect_stdout(buf):
                 rc = mr.main(["--root", str(root), "--print-baselines"])
             self.assertEqual(rc, 0)
-            self.assertIn("FILE_LOC_CEILINGS = {}", buf.getvalue())
+            self.assertIn("FILE_LOC_CEILINGS: dict[str, int] = {}", buf.getvalue())
+            self.assertIn("FUNC_LOC_CEILINGS: dict[tuple[str, str], int] = {}", buf.getvalue())
+            self.assertIn("RUST_FAMILY_REF_CEILINGS: dict[str, int] = {}", buf.getvalue())
+            self.assertIn("FFI_CLONE_PAIR_CEILINGS: dict[tuple[str, str], int] = {}", buf.getvalue())
 
             # Subprocess --report fails non-zero when a temp root does not match repo ceilings.
             proc = subprocess.run(
@@ -486,6 +489,215 @@ class MaintainabilityCanaryTest(unittest.TestCase):
             )
             self.assertEqual(proc.returncode, 1)
             self.assertIn("STALE:", proc.stdout)
+
+    def test_r1_h1_rust_cfg_test_field_variant_arm_and_if_else(self) -> None:
+        """H1: #[cfg(test)] on struct fields, enum variants, match arms, and if/else must not eat prod code."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = (
+                "pub struct State {\n"
+                "    pub a: usize,\n"
+                "    #[cfg(test)]\n"
+                "    pub b: std::collections::HashMap<String, usize>,\n"
+                "    #[cfg(test)]\n"
+                "    pub c: usize\n"
+                "}\n"
+                "pub enum Kind {\n"
+                "    Prod,\n"
+                "    #[cfg(test)]\n"
+                "    TestOnly(usize),\n"
+                "    #[cfg(test)]\n"
+                "    TestBrace { x: usize }\n"
+                "}\n"
+                "pub fn prod_after_types(x: usize) -> usize {\n"
+                "    #[cfg(test)]\n"
+                "    if x > 0 {\n"
+                "        let _ = FamilyId::Glm;\n"
+                "    } else if x == 0 {\n"
+                "        let _ = FamilyId::Hy4;\n"
+                "    } else {\n"
+                "        let _ = FamilyId::NemoChonk;\n"
+                "    }\n"
+                "    match x {\n"
+                "        #[cfg(test)]\n"
+                "        99 => { let _ = FamilyId::Inkling; 99 }\n"
+                "        #[cfg(test)]\n"
+                "        98 => 98,\n"
+                "        #[cfg(test)]\n"
+                "        Kind::TestBrace { x: 1 } => { let _ = FamilyId::Glm; 1 }\n"
+                "        _ => x + 1\n"
+                "    }\n"
+                "}\n"
+                "pub fn prod_tail() -> usize {\n"
+                + "    let _ = 1;\n" * 155
+                + "    42\n"
+                "}\n"
+            )
+            _write(root, "rust/crucible-server/src/h1.rs", src)
+            metrics = mr.scan_all(root)
+            self.assertEqual(metrics.rust_family_refs, {})
+            self.assertIn(("rust/crucible-server/src/h1.rs", "prod_after_types"), metrics.func_loc)
+            self.assertEqual(metrics.func_loc.get(("rust/crucible-server/src/h1.rs", "prod_tail")), 158)
+
+    def test_r1_h2_l2_rust_cfg_test_all_inner_space_and_trailing_comment(self) -> None:
+        """H2 + L2: all(..., test), nested not(...), #![cfg(test)], #[cfg (test)], not(test), and '} // end'."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write(
+                root,
+                "rust/crucible-server/src/h2_attrs.rs",
+                "#[cfg(not(test))]\n"
+                "pub fn prod_not_test() -> bool {\n"
+                "    FamilyId::Glm == FamilyId::Glm\n"
+                "}\n"
+                "#[cfg(any(test, feature = \"extra\"))]\n"
+                "pub fn prod_any_test() -> bool {\n"
+                "    FamilyId::Hy4 == FamilyId::Hy4\n"
+                "}\n"
+                "#[cfg(all(feature = \"foo\", test))]\n"
+                "fn test_all_second() { let _ = FamilyId::NemoChonk; }\n"
+                "#[cfg(all(test, not(target_os = \"windows\")))]\n"
+                "fn test_all_nested() { let _ = FamilyId::Inkling; }\n"
+                "#[cfg (test)]\n"
+                "mod spaced {\n"
+                "    fn t() { let _ = FamilyId::Qwen4Moe; }\n"
+                "} // end tests\n",
+            )
+            _write(
+                root,
+                "rust/crucible-server/src/h2_inner.rs",
+                "#![cfg(test)]\n"
+                "fn entire_file_test() {\n"
+                "    let _ = FamilyId::DeepseekV41;\n"
+                "}\n",
+            )
+            _write(
+                root,
+                "rust/crucible-server/src/h2_inner_mod.rs",
+                "pub fn live() -> usize { 1 }\n"
+                "mod inner_tests {\n"
+                "    #![cfg(test)]\n"
+                "    fn hidden() { let _ = FamilyId::Glm; }\n"
+                "}\n"
+                "pub fn live_after() -> usize { 2 }\n",
+            )
+            # Also verify non-server/chat Rust file with `#[cfg (test)]` strips test LOC.
+            _write(
+                root,
+                "rust/crucible-ffi/src/spaced_cfg.rs",
+                "pub fn a() {}\n"
+                "#[cfg (test)]\n"
+                "mod t {\n"
+                + "    fn x() {}\n" * 10
+                + "} // end t\n",
+            )
+            metrics = mr.scan_all(root)
+            # Only prod_not_test (2 refs) + prod_any_test (2 refs) = 4 refs; all test attrs stripped.
+            self.assertEqual(metrics.rust_family_refs.get("rust/crucible-server/src/h2_attrs.rs"), 4)
+            self.assertNotIn("rust/crucible-server/src/h2_inner.rs", metrics.rust_family_refs)
+            self.assertEqual(metrics.file_loc.get("rust/crucible-server/src/h2_inner.rs"), 0)
+            self.assertNotIn("rust/crucible-server/src/h2_inner_mod.rs", metrics.rust_family_refs)
+            self.assertIn(("rust/crucible-server/src/h2_inner_mod.rs", "live"), metrics.func_loc)
+            self.assertIn(("rust/crucible-server/src/h2_inner_mod.rs", "live_after"), metrics.func_loc)
+            self.assertNotIn(("rust/crucible-server/src/h2_inner_mod.rs", "hidden"), metrics.func_loc)
+            # L2: '} // end tests' and '} // end t' must not count as extra prod LOC.
+            self.assertEqual(metrics.file_loc.get("rust/crucible-server/src/h2_attrs.rs"), 8)
+            self.assertEqual(metrics.file_loc.get("rust/crucible-ffi/src/spaced_cfg.rs"), 1)
+
+    def test_r1_h3_m1_l1_rust_family_refs_strings_struct_arms_and_qualified(self) -> None:
+        """H3 + M1 + L1: ignore code-like raw strings, count struct arms & model_types, deduplicate qualified FamilyId."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # H3: raw strings containing ==, matches!(, .flag( must produce 0 refs and not spill over!
+            _write(
+                root,
+                "rust/crucible-server/src/h3_raw.rs",
+                'pub const DOC: &str = r#"if x == "nemochonk" || matches!("a", "qwen4") || s.flag("hy4") {}"#;\n'
+                'pub const TRIG: &str = "matches!(";\n'
+                'pub const DATA: &[&str] = &["qwen4", "glm5next", "nemochonk"];\n',
+            )
+            # M1 + L1: struct match arm, model_type literals, and qualified crate::cli::family::FamilyId::Hy4.
+            _write(
+                root,
+                "rust/crucible-server/src/m1_l1.rs",
+                "pub fn dispatch(cfg: Cfg, family: FamilyId, mt: &str) -> bool {\n"
+                "    let q = family == crate::cli::family::FamilyId::Hy4;\n"
+                "    let m = match cfg {\n"
+                '        Cfg { arch: "nemochonk", .. } => true,\n'
+                '        Cfg { arch: "glm5_next", .. } => true,\n'
+                "        _ => false,\n"
+                "    };\n"
+                '    let t = matches!(mt, "deepseek_v41" | "inkling2_loop" | "qwen4_moe" | "qwen4_exp" | "hy_v4_flash");\n'
+                "    q || m || t\n"
+                "}\n",
+            )
+            # Also verify previous match arm block body does NOT bleed into next arm pattern.
+            _write(
+                root,
+                "rust/crucible-server/src/m1_no_bleed.rs",
+                "pub fn no_bleed(x: usize) -> &'static str {\n"
+                "    match x {\n"
+                '        1 => { let _s = "nemochonk"; "qwen4" }\n'
+                '        _ => "other",\n'
+                "    }\n"
+                "}\n",
+            )
+            metrics = mr.scan_all(root)
+            self.assertNotIn("rust/crucible-server/src/h3_raw.rs", metrics.rust_family_refs)
+            self.assertNotIn("rust/crucible-server/src/m1_no_bleed.rs", metrics.rust_family_refs)
+            # 1 (qualified family == ...FamilyId::Hy4) + 2 (struct arms) + 5 (matches! model_types) = 8.
+            self.assertEqual(metrics.rust_family_refs.get("rust/crucible-server/src/m1_l1.rs"), 8)
+
+    def test_r1_h5_rust_fn_generics_with_arrow(self) -> None:
+        """H5: Rust generic Fn(...) -> Ret bounds must not break parse_rust_functions."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = (
+                "pub fn higher_order<F: Fn(usize) -> bool>(f: F) -> bool {\n"
+                + "    let _ = f(1);\n" * 155
+                + "    f(0)\n"
+                "}\n"
+            )
+            _write(root, "rust/crucible-server/src/h5.rs", src)
+            metrics = mr.scan_all(root)
+            self.assertEqual(metrics.func_loc.get(("rust/crucible-server/src/h5.rs", "higher_order")), 158)
+
+    def test_r1_h4_h6_m2_cpp_hex_dsep_alignas_ops_enum_ret_ctor_macros_fnptr(self) -> None:
+        """H4 + H6 + M2: hex digit separators, alignas struct, operator+=, enum return, is_final{}, macros, fnptr."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = (
+                "uint32_t kMask = 0xDEAD'BEEF;\n"
+                "alignas(64) struct Aligned {\n"
+                "  bool is_final;\n"
+                "  Aligned() : is_final{false} {\n"
+                + "    is_final = !is_final;\n" * 152
+                + "  }\n"
+                "  Aligned& operator+=(const Aligned& rhs) {\n"
+                + "    is_final = is_final || rhs.is_final;\n" * 151
+                + "    return *this;\n"
+                "  }\n"
+                "};\n"
+                "enum Status { Ok = 0 };\n"
+                "enum Status compute_status(int x) {\n"
+                + "  x += 1;\n" * 151
+                + "  return Ok;\n"
+                "}\n"
+                "MY_ALIGN(16) void macro_decorated(int x) {\n"
+                + "  x += 2;\n" * 151
+                + "}\n"
+                "int (*get_handler(int mode))(int) {\n"
+                + "  mode += 1;\n" * 151
+                + "  return nullptr;\n"
+                "}\n"
+            )
+            _write(root, "engine/runtime/h4_h6_m2.h", src)
+            metrics = mr.scan_all(root)
+            self.assertEqual(metrics.func_loc.get(("engine/runtime/h4_h6_m2.h", "Aligned::Aligned")), 154)
+            self.assertEqual(metrics.func_loc.get(("engine/runtime/h4_h6_m2.h", "Aligned::operator+=")), 154)
+            self.assertEqual(metrics.func_loc.get(("engine/runtime/h4_h6_m2.h", "compute_status")), 154)
+            self.assertEqual(metrics.func_loc.get(("engine/runtime/h4_h6_m2.h", "macro_decorated")), 153)
+            self.assertEqual(metrics.func_loc.get(("engine/runtime/h4_h6_m2.h", "get_handler")), 154)
 
 
 if __name__ == "__main__":

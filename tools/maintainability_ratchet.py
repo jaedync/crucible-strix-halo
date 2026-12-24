@@ -165,7 +165,7 @@ FUNC_LOC_CEILINGS: dict[tuple[str, str], int] = {
 }
 
 RUST_FAMILY_REF_CEILINGS: dict[str, int] = {
-    'rust/crucible-chat/src/template.rs': 6,
+    'rust/crucible-chat/src/template.rs': 9,
     'rust/crucible-server/src/api.rs': 1,
     'rust/crucible-server/src/canon.rs': 1,
     'rust/crucible-server/src/cli/catalog.rs': 10,
@@ -184,13 +184,15 @@ RUST_FAMILY_REF_CEILINGS: dict[str, int] = {
     'rust/crucible-server/src/response.rs': 7,
     'rust/crucible-server/src/response/retry.rs': 2,
     'rust/crucible-server/src/responses_strict.rs': 3,
-    'rust/crucible-server/src/sched/backend.rs': 7,
-    'rust/crucible-server/src/sched/batch.rs': 3,
-    'rust/crucible-server/src/sched/batch_backend.rs': 10,
-    'rust/crucible-server/src/sched/prefix_admission.rs': 1,
+    'rust/crucible-server/src/sched/backend.rs': 13,
+    'rust/crucible-server/src/sched/batch.rs': 6,
+    'rust/crucible-server/src/sched/batch_backend.rs': 12,
+    'rust/crucible-server/src/sched/pd.rs': 2,
+    'rust/crucible-server/src/sched/prefix_admission.rs': 7,
     'rust/crucible-server/src/service.rs': 15,
     'rust/crucible-server/src/structured.rs': 3,
     'rust/crucible-server/src/structured/retry.rs': 6,
+    'rust/crucible-server/src/vision/mod.rs': 1,
 }
 
 FFI_CLONE_PAIR_CEILINGS: dict[tuple[str, str], int] = {
@@ -326,7 +328,21 @@ _RUST_LEX_SIMPLE_RE = re.compile(
     r"|'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}|[^\n])|[^\\'\n])'"
 )
 _RUST_BCOM_RE = re.compile(r"/\*|\*/")
-_CFG_TEST_RE = re.compile(r"#\s*\[\s*cfg\s*\(\s*(?:test|all\s*\(\s*test\b[^)]*\))\s*\)\s*\]")
+_CFG_ATTR_START_RE = re.compile(r"#\s*(!)?\s*\[\s*cfg\s*\(")
+_RUST_IF_RE = re.compile(r"if\b")
+_RUST_ELSE_RE = re.compile(r"else\b")
+_RUST_WHERE_ITEM_RE = re.compile(
+    r"(?:pub(?:\s*\([^)]*\))?\s+)?(?:default\s+)?(?:const\s+)?(?:async\s+)?(?:unsafe\s+)?"
+    r'(?:extern\s+(?:"[^"]*"\s+)?)?(?:fn|struct|enum|trait|impl|type|union)\b'
+)
+_RUST_ALL_CFG_RE = re.compile(r"^all\s*\(([\s\S]*)\)$")
+
+
+def _blank_rust_string_keep_quotes(span: str) -> str:
+    """Blank a normal Rust string literal's interior while keeping outer quotes as literal markers."""
+    if len(span) <= 2:
+        return span
+    return '"' + _blank_preserve_nl(span[1:-1]) + '"'
 
 
 def lex_rust(text: str) -> tuple[str, str]:
@@ -345,6 +361,9 @@ def lex_rust(text: str) -> tuple[str, str]:
                 blank = " " * len(span)
                 code_parts.append(blank)
                 bare_parts.append(blank)
+            elif span[0] == '"':
+                code_parts.append(span)
+                bare_parts.append(_blank_rust_string_keep_quotes(span))
             else:
                 code_parts.append(span)
                 bare_parts.append(_blank_preserve_nl(span))
@@ -396,6 +415,11 @@ def lex_rust(text: str) -> tuple[str, str]:
             code_parts.append(span)
             bare_parts.append(_blank_preserve_nl(span))
             pos = end_pos
+        elif kind == "str":
+            span = m.group(0)
+            code_parts.append(span)
+            bare_parts.append(_blank_rust_string_keep_quotes(span))
+            pos = m.end()
         else:
             span = m.group(0)
             code_parts.append(span)
@@ -424,17 +448,116 @@ def _skip_rust_balanced(text: str, start: int, open_ch: str, close_ch: str) -> i
     return len(text)
 
 
+def _split_top_level_commas(expr: str) -> list[str]:
+    parts: list[str] = []
+    depth = 0
+    start = 0
+    for i, ch in enumerate(expr):
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth = max(0, depth - 1)
+        elif ch == "," and depth == 0:
+            parts.append(expr[start:i].strip())
+            start = i + 1
+    parts.append(expr[start:].strip())
+    return parts
+
+
+def _is_cfg_test_expr(expr: str) -> bool:
+    """Return True iff a Rust cfg(...) predicate compiles only under #[cfg(test)] (never not(test) or any(...))."""
+    s = expr.strip()
+    if s == "test":
+        return True
+    m_all = _RUST_ALL_CFG_RE.match(s)
+    if m_all:
+        return any(_is_cfg_test_expr(part) for part in _split_top_level_commas(m_all.group(1)))
+    return False
+
+
+def _consume_rust_if_else_chain(bare: str, pos: int) -> int:
+    """Consume any `else if ... { ... }` and `else { ... }` branches following an annotated `if` block."""
+    n = len(bare)
+    i = pos
+    while True:
+        j = i
+        while j < n and bare[j].isspace():
+            j += 1
+        if not _RUST_ELSE_RE.match(bare, j):
+            break
+        j += 4
+        while j < n and bare[j].isspace():
+            j += 1
+        if _RUST_IF_RE.match(bare, j):
+            j += 2
+            ep = eb = 0
+            while j < n:
+                ec = bare[j]
+                if ec == "(":
+                    ep += 1
+                elif ec == ")":
+                    ep = max(0, ep - 1)
+                elif ec == "[":
+                    eb += 1
+                elif ec == "]":
+                    eb = max(0, eb - 1)
+                elif ec == "{" and ep == 0 and eb == 0:
+                    j = _skip_rust_balanced(bare, j, "{", "}")
+                    break
+                j += 1
+            i = j
+        elif j < n and bare[j] == "{":
+            i = _skip_rust_balanced(bare, j, "{", "}")
+            break
+        else:
+            break
+    return i
+
+
 def find_rust_cfg_test_spans(bare: str) -> list[tuple[int, int]]:
-    """Find character spans [start, end) of all #[cfg(test)] items in bare (comment/string-stripped) Rust."""
+    """Find character spans [start, end) of all test-only #[cfg(...)] / #![cfg(...)] items in bare Rust."""
     n = len(bare)
     spans: list[tuple[int, int]] = []
     pos = 0
     while True:
-        m = _CFG_TEST_RE.search(bare, pos)
+        m = _CFG_ATTR_START_RE.search(bare, pos)
         if not m:
             break
         start = m.start()
-        i = m.end()
+        is_inner = bool(m.group(1))
+        close_paren_end = _skip_rust_balanced(bare, m.end() - 1, "(", ")")
+        arg = bare[m.end() : close_paren_end - 1]
+        k = close_paren_end
+        while k < n and bare[k].isspace():
+            k += 1
+        if k >= n or bare[k] != "]":
+            pos = close_paren_end
+            continue
+        attr_end = k + 1
+        if not _is_cfg_test_expr(arg):
+            pos = attr_end
+            continue
+
+        # Inner attribute `#![cfg(test)]`: applies to the enclosing block (until unmatched `}`) or EOF.
+        if is_inner:
+            depth = 0
+            i = attr_end
+            for bm in _BRACE_RE.finditer(bare, attr_end):
+                if bm.group(0) == "{":
+                    depth += 1
+                else:
+                    if depth == 0:
+                        i = bm.start()
+                        break
+                    depth -= 1
+            else:
+                i = n
+            spans.append((start, i))
+            pos = i
+            continue
+
+        # Outer attribute `#[cfg(test)]`: skip stacked attributes, then consume the annotated item.
+        i = attr_end
         while True:
             while i < n and bare[i].isspace():
                 i += 1
@@ -446,16 +569,26 @@ def find_rust_cfg_test_spans(bare: str) -> list[tuple[int, int]]:
             spans.append((start, n))
             break
         if bare[i] in ("(", "["):
-            i = _skip_rust_balanced(bare, i, bare[i], ")" if bare[i] == "(" else "]")
-            while i < n and bare[i] in (" ", "\t"):
-                i += 1
-            if i < n and bare[i] in (",", ";"):
-                i += 1
-            spans.append((start, i))
-            pos = i
-            continue
-        p_depth = 0
-        b_depth = 0
+            after_grp = _skip_rust_balanced(bare, i, bare[i], ")" if bare[i] == "(" else "]")
+            j = after_grp
+            while j < n and bare[j].isspace():
+                j += 1
+            if bare[j : j + 2] != "=>":
+                i = after_grp
+                while i < n and bare[i] in (" ", "\t"):
+                    i += 1
+                if i < n and bare[i] in (",", ";"):
+                    i += 1
+                spans.append((start, i))
+                pos = i
+                continue
+            i = j + 2
+
+        item_start = i
+        is_if = bool(_RUST_IF_RE.match(bare, item_start))
+        can_have_where = bool(_RUST_WHERE_ITEM_RE.match(bare, item_start))
+        in_where = False
+        p_depth = b_depth = a_depth = 0
         while i < n:
             c = bare[i]
             if c == "(":
@@ -467,15 +600,46 @@ def find_rust_cfg_test_spans(bare: str) -> list[tuple[int, int]]:
             elif c == "]":
                 b_depth = max(0, b_depth - 1)
             elif p_depth == 0 and b_depth == 0:
-                if c == ";":
+                if c == "<" and not is_if:
+                    a_depth += 1
+                elif c == ">" and not is_if and (i == 0 or bare[i - 1] not in ("-", "=")):
+                    a_depth = max(0, a_depth - 1)
+                elif (
+                    can_have_where
+                    and not in_where
+                    and a_depth == 0
+                    and c == "w"
+                    and bare[i : i + 5] == "where"
+                    and (i == 0 or not (bare[i - 1].isalnum() or bare[i - 1] == "_"))
+                    and (i + 5 == n or not (bare[i + 5].isalnum() or bare[i + 5] == "_"))
+                ):
+                    in_where = True
+                    i += 5
+                    continue
+                elif c == ";":
                     i += 1
                     break
-                if c == "{":
+                elif c == "," and a_depth == 0 and not in_where:
+                    i += 1
+                    break
+                elif c == "}":
+                    # Unmatched closing brace of enclosing struct/enum/match/block: stop before `}`.
+                    break
+                elif c == "{":
                     i = _skip_rust_balanced(bare, i, "{", "}")
+                    if is_if:
+                        i = _consume_rust_if_else_chain(bare, i)
+                    # Struct/enum pattern before `=>` in a match arm: continue to consume arm body.
+                    k_arm = i
+                    while k_arm < n and bare[k_arm].isspace():
+                        k_arm += 1
+                    if bare[k_arm : k_arm + 2] == "=>":
+                        i = k_arm + 2
+                        continue
                     j = i
                     while j < n and bare[j] in (" ", "\t"):
                         j += 1
-                    if j < n and bare[j] == ";":
+                    if j < n and bare[j] in (";", ","):
                         i = j + 1
                     break
             i += 1
@@ -556,7 +720,7 @@ _CPP_CS_FAST_DSEP_RE = re.compile(
     r"|(?<![A-Za-z0-9_])[0-9][0-9A-Za-z_]*'[0-9A-Za-z_']*"
     r"|'(?:\\[\s\S]|[^'\\\n])*'"
 )
-_CPP_DSEP_HINT_RE = re.compile(r"[0-9]'[0-9A-Fa-f]")
+_CPP_DSEP_HINT_RE = re.compile(r"[0-9A-Fa-f]'[0-9A-Fa-f]")
 _CPP_PP_RE = re.compile(r"^[ \t]*#[^\n\\]*(?:\\(?:\r?\n|.)[^\n\\]*)*", re.M)
 
 
@@ -693,7 +857,7 @@ def parse_rust_functions(
             while i < n and depth > 0:
                 if bare_prod[i] == "<":
                     depth += 1
-                elif bare_prod[i] == ">":
+                elif bare_prod[i] == ">" and bare_prod[i - 1] not in ("-", "="):
                     depth -= 1
                 i += 1
             while i < n and bare_prod[i].isspace():
@@ -751,6 +915,8 @@ _CPP_CONTROL = frozenset({
 _CPP_NON_FN_CALLEES = _CPP_CONTROL | frozenset({"__launch_bounds__", "__attribute__", "alignas", "noexcept"})
 _CPP_ACCESS_RE = re.compile(r"(?:public|private|protected)\s*:\s*")
 _CPP_TEMPLATE_RE = re.compile(r"template\s*<")
+_CPP_PREFIX_ATTR_RE = re.compile(r"(?:alignas|__attribute__)\s*\(")
+_CPP_TYPEDEF_RE = re.compile(r"typedef\b\s*")
 _CPP_NS_RE = re.compile(r"(?:inline\s+)?namespace\b(?:\s+([A-Za-z_][A-Za-z0-9_:]*))?\s*$")
 _CPP_EXTERN_RE = re.compile(r"extern\s*$")
 _CPP_ENUM_RE = re.compile(r"enum\b")
@@ -759,13 +925,18 @@ _CPP_TYPE_RE = re.compile(
     r"(?:struct|class|union)\b(?:\s+(?:alignas\s*\([^)]*\)|__attribute__\s*\(\([^)]*\)\)|\[\[[^\]]*\]\]))*"
     r"\s*(?:([A-Za-z_][A-Za-z0-9_:]*))?\s*(?:final\s*)?(?::[^{()]*)?$"
 )
+_CPP_OP_EQ_PREFIX_RE = re.compile(r"\boperator\s*(?:<<|>>|[+\-*/%&|^!<>]=?)?$")
 _CPP_OP_RE = re.compile(
     r"((?:[A-Za-z_][A-Za-z0-9_]*::)*operator\s*"
-    r"(?:\(\s*\)|\[\s*\]|<<=|>>=|<=|>=|==|!=|&&|\|\||->\*|->|<<|>>|\+\+|--|[+\-*/%&|^~!=<>]=?|[+\-*/%&|^~!=<>,]))\s*$"
+    r"(?:\(\s*\)|\[\s*\]|<=>|<<=|>>=|<=|>=|==|!=|&&|\|\||->\*|->|<<|>>|\+\+|--|[+\-*/%&|^~!=<>]=?|[+\-*/%&|^~!=<>,]))\s*$"
+)
+_CPP_FNPTR_RE = re.compile(
+    r"^\s*(?:[A-Za-z_][A-Za-z0-9_]*::)*[*&]\s*(?:const\s+|volatile\s+)*"
+    r"((?:[A-Za-z_][A-Za-z0-9_]*::)*[A-Za-z_][A-Za-z0-9_]*)\s*\("
 )
 _CPP_ID_RE = re.compile(r"((?:[A-Za-z_][A-Za-z0-9_]*::)*~?[A-Za-z_][A-Za-z0-9_]*)\s*$")
 _CPP_COLON_RE = re.compile(r"(?<!:):(?!:)")
-_CPP_HDR_DELIM_RE = re.compile(r"[<>()\[\]=]")
+_CPP_HDR_DELIM_RE = re.compile(r"[<>()\[\]=:-]")
 
 
 def _strip_cpp_decl_prefix(header: str, base_offset: int) -> tuple[str, int]:
@@ -773,23 +944,43 @@ def _strip_cpp_decl_prefix(header: str, base_offset: int) -> tuple[str, int]:
     offset = base_offset + (len(header) - len(stripped))
     while True:
         ma = _CPP_ACCESS_RE.match(stripped)
-        if not ma:
-            break
-        offset += ma.end()
-        stripped = stripped[ma.end() :]
-    while _CPP_TEMPLATE_RE.match(stripped):
-        lt = stripped.find("<")
-        depth = 1
-        k = lt + 1
-        while k < len(stripped) and depth > 0:
-            if stripped[k] == "<":
-                depth += 1
-            elif stripped[k] == ">":
-                depth -= 1
-            k += 1
-        rem = stripped[k:].lstrip()
-        offset += len(stripped) - len(rem)
-        stripped = rem
+        if ma:
+            offset += ma.end()
+            stripped = stripped[ma.end() :]
+            continue
+        if _CPP_TEMPLATE_RE.match(stripped):
+            lt = stripped.find("<")
+            depth = 1
+            k = lt + 1
+            while k < len(stripped) and depth > 0:
+                if stripped[k] == "<":
+                    depth += 1
+                elif stripped[k] == ">":
+                    depth -= 1
+                k += 1
+            rem = stripped[k:].lstrip()
+            offset += len(stripped) - len(rem)
+            stripped = rem
+            continue
+        if stripped.startswith("[["):
+            end_sq = _find_matching_delim(stripped, 0, "[") + 1
+            rem = stripped[end_sq:].lstrip()
+            offset += len(stripped) - len(rem)
+            stripped = rem
+            continue
+        mp = _CPP_PREFIX_ATTR_RE.match(stripped)
+        if mp:
+            end_p = _find_matching_delim(stripped, mp.end() - 1, "(") + 1
+            rem = stripped[end_p:].lstrip()
+            offset += len(stripped) - len(rem)
+            stripped = rem
+            continue
+        mt = _CPP_TYPEDEF_RE.match(stripped)
+        if mt:
+            offset += mt.end()
+            stripped = stripped[mt.end() :]
+            continue
+        break
     return stripped, offset
 
 
@@ -799,6 +990,7 @@ def _extract_cpp_fn_header(h_work: str) -> tuple[str, int, int] | None:
     p_d = a_d = b_d = 0
     pos = 0
     n = len(h_work)
+    stop_paren_collect = False
     while pos < n:
         m = _CPP_HDR_DELIM_RE.search(h_work, pos)
         if not m:
@@ -831,7 +1023,8 @@ def _extract_cpp_fn_header(h_work: str) -> tuple[str, int, int] | None:
                         depth -= 1
                     j += 1
                 end_p = j - 1
-                top_parens.append((k, end_p))
+                if not stop_paren_collect:
+                    top_parens.append((k, end_p))
                 pos = j
                 continue
             p_d += 1
@@ -841,17 +1034,45 @@ def _extract_cpp_fn_header(h_work: str) -> tuple[str, int, int] | None:
             pos = k + 1
         elif ch == "=" and p_d == 0 and a_d == 0 and b_d == 0:
             prev = h_work[:k].rstrip()
-            if not prev.endswith(("operator", "!", "<", ">", "=")) and (k + 1 >= n or h_work[k + 1] != "="):
+            if not _CPP_OP_EQ_PREFIX_RE.search(prev) and (k + 1 >= n or h_work[k + 1] != "="):
                 return None
+            pos = k + 1
+        elif ch == ":" and p_d == 0 and a_d == 0 and b_d == 0:
+            if (k == 0 or h_work[k - 1] != ":") and (k + 1 >= n or h_work[k + 1] != ":"):
+                if top_parens:
+                    stop_paren_collect = True
+            pos = k + 1
+        elif ch == "-" and p_d == 0 and a_d == 0 and b_d == 0:
+            if k + 1 < n and h_work[k + 1] == ">" and top_parens:
+                prev = h_work[:k].rstrip()
+                if not prev.endswith("operator"):
+                    stop_paren_collect = True
             pos = k + 1
         else:
             pos = k + 1
 
     if not top_parens:
         return None
-    for ps, pe in top_parens:
+
+    last_valid: tuple[str, int, int] | None = None
+    for idx, (ps, pe) in enumerate(top_parens):
+        # Stop before any `requires (...)` clause once we have already found the function header.
         before = h_work[:ps].rstrip()
-        if not before or before.endswith("]"):
+        if last_valid is not None and re.search(r"\brequires\b", h_work[last_valid[2] + 1 : ps]):
+            break
+        # Function-pointer / reference-to-function return type: `int (*get_handler(int))(int)`.
+        inner = h_work[ps + 1 : pe]
+        m_fp = _CPP_FNPTR_RE.match(inner)
+        if m_fp:
+            cand = m_fp.group(1)
+            leaf = cand.rsplit("::", 1)[-1]
+            if leaf not in _CPP_NON_FN_CALLEES:
+                eff_pe = pe
+                if idx + 1 < len(top_parens) and not h_work[pe + 1 : top_parens[idx + 1][0]].strip():
+                    eff_pe = top_parens[idx + 1][1]
+                last_valid = (cand, ps + 1 + m_fp.start(1), eff_pe)
+                continue
+        if not before or before.endswith(("]", ")")):
             continue
         b_clean = before
         if b_clean.endswith(">"):
@@ -877,8 +1098,8 @@ def _extract_cpp_fn_header(h_work: str) -> tuple[str, int, int] | None:
         leaf = cand.rsplit("::", 1)[-1]
         if leaf in _CPP_NON_FN_CALLEES:
             continue
-        return cand, cand_pos, pe
-    return None
+        last_valid = (cand, cand_pos, pe)
+    return last_valid
 
 
 def parse_cpp_functions(code: str) -> dict[str, int]:
@@ -933,7 +1154,7 @@ def parse_cpp_functions(code: str) -> dict[str, int]:
                 i = close + 1
                 stmt_start = i
                 continue
-            if _CPP_ENUM_RE.match(h_work):
+            if _CPP_ENUM_RE.match(h_work) and "(" not in _CPP_TYPE_ATTR_RE.sub("", h_work):
                 i = close + 1
                 stmt_start = i
                 continue
@@ -956,7 +1177,7 @@ def parse_cpp_functions(code: str) -> dict[str, int]:
             if colon_m:
                 tail = after_paren[colon_m.end() :].rstrip()
                 if re.search(r"[A-Za-z0-9_>]\s*$", tail) and not re.search(
-                    r"(?:\)|\}|const|override|final|noexcept)\s*$", tail
+                    r"(?:\)|\}|\b(?:const|override|final|noexcept))\s*$", tail
                 ):
                     i = close + 1
                     continue
@@ -975,11 +1196,14 @@ def parse_cpp_functions(code: str) -> dict[str, int]:
 # Check 3: Rust FamilyId / arch == / control-flow literal scatter
 # ---------------------------------------------------------------------------
 
-_FAMILY_NAMES = ("flashnext", "qwen4", "nemochonk", "glm5next", "deepseekv41", "inkling2", "muse_glimmer", "hy4")
+_FAMILY_NAMES = (
+    "flashnext", "qwen4", "nemochonk", "glm5next", "deepseekv41", "inkling2", "muse_glimmer", "hy4",
+    "glm5_next", "deepseek_v41", "inkling2_loop", "qwen4_moe", "qwen4_exp", "qwen4_dense", "hy_v4_flash",
+)
 _FAM_LIT_ALT = "|".join(_FAMILY_NAMES)
 _DIRECT_FAMILY_RE = re.compile(
-    r"(?:\b(?:arch|family)\s*[!=]=\s*)?\b(?:FamilyId|ModelFamily)::"
-    r"|\b(?:arch|family)\s*[!=]="
+    r"\b(?:arch|family)\s*[!=]=(?:\s*(?:[A-Za-z_][A-Za-z0-9_]*::)*(?:FamilyId|ModelFamily)::)?"
+    r"|\b(?:FamilyId|ModelFamily)::"
 )
 _LIT_STR_RE = re.compile(r'"(?:' + _FAM_LIT_ALT + r')"')
 _CMP_RHS_RE = re.compile(r'[!=]=\s*(?:Some\s*\(\s*)?"(?:' + _FAM_LIT_ALT + r')"')
@@ -988,12 +1212,55 @@ _LHS_ARCH_FAM_RE = re.compile(r"\b(?:arch|family)$")
 _FLAG_CALL_RE = re.compile(r'\.flag\s*\(\s*"(?:' + _FAM_LIT_ALT + r')"\s*\)')
 _MATCHES_MACRO_RE = re.compile(r"\bmatches!\s*\(")
 _ARROW_RE = re.compile(r"=>")
+_RUST_BLOCK_KW = frozenset({
+    "else", "loop", "unsafe", "async", "try", "do", "match", "if", "while", "for", "return", "break", "yield",
+})
+_RUST_TRAILING_IDENT_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)$")
 _FAMILY_FAST_HINT_RE = re.compile(
     r"FamilyId::|ModelFamily::|\b(?:arch|family)\s*[!=]=|\"(?:" + _FAM_LIT_ALT + r")\""
 )
 
 
-def count_rust_family_refs(code_prod: str, bare_prod: str) -> int:
+def _is_exact_rust_str_lit(bare_prod: str, lit_m: re.Match[str]) -> bool:
+    """Return True iff lit_m spans a standalone Rust string literal (not text inside a raw or larger string)."""
+    return bare_prod[lit_m.start()] == '"' and bare_prod[lit_m.end() - 1] == '"'
+
+
+def _find_top_level_comma(bare_prod: str, start: int, end: int) -> int:
+    p_d = b_d = br_d = 0
+    for i in range(start, end):
+        ch = bare_prod[i]
+        if ch == "(":
+            p_d += 1
+        elif ch == ")":
+            p_d = max(0, p_d - 1)
+        elif ch == "[":
+            b_d += 1
+        elif ch == "]":
+            b_d = max(0, b_d - 1)
+        elif ch == "{":
+            br_d += 1
+        elif ch == "}":
+            br_d = max(0, br_d - 1)
+        elif ch == "," and p_d == 0 and b_d == 0 and br_d == 0:
+            return i
+    return -1
+
+
+def _is_struct_pattern_brace(bare_prod: str, open_br: int) -> bool:
+    """Return True iff `{` at open_br begins a Rust struct/variant pattern (e.g. `Cfg { ... }`), not a block."""
+    before = bare_prod[max(0, open_br - 48) : open_br].rstrip()
+    if not before or before.endswith("=>"):
+        return False
+    m_id = _RUST_TRAILING_IDENT_RE.search(before)
+    return bool(m_id and m_id.group(1) not in _RUST_BLOCK_KW)
+
+
+def count_rust_family_refs(
+    code_prod: str,
+    bare_prod: str,
+    braces: dict[int, int] | None = None,
+) -> int:
     """Count production Rust family checks outside comments, strings, and #[cfg(test)]."""
     if not _FAMILY_FAST_HINT_RE.search(code_prod):
         return 0
@@ -1003,71 +1270,98 @@ def count_rust_family_refs(code_prod: str, bare_prod: str) -> int:
     counted_lits: set[int] = set()
 
     for m in _CMP_RHS_RE.finditer(code_prod):
-        prefix = code_prod[max(0, m.start() - 40) : m.start()].rstrip()
+        if bare_prod[m.start() : m.start() + 2] not in ("==", "!="):
+            continue
+        prefix = bare_prod[max(0, m.start() - 40) : m.start()].rstrip()
         if _LHS_ARCH_FAM_RE.search(prefix):
             continue
         lit_m = _LIT_STR_RE.search(code_prod, m.start(), m.end())
-        if lit_m and lit_m.start() not in counted_lits:
+        if lit_m and _is_exact_rust_str_lit(bare_prod, lit_m) and lit_m.start() not in counted_lits:
             counted_lits.add(lit_m.start())
             count += 1
 
     for m in _CMP_LHS_RE.finditer(code_prod):
+        if bare_prod[m.end() - 2 : m.end()] not in ("==", "!="):
+            continue
         lit_m = _LIT_STR_RE.search(code_prod, m.start(), m.end())
-        if lit_m and lit_m.start() not in counted_lits:
+        if lit_m and _is_exact_rust_str_lit(bare_prod, lit_m) and lit_m.start() not in counted_lits:
             counted_lits.add(lit_m.start())
             count += 1
 
-    if "matches!" in code_prod:
-        for m in _MATCHES_MACRO_RE.finditer(code_prod):
+    if "matches!" in bare_prod:
+        for m in _MATCHES_MACRO_RE.finditer(bare_prod):
             open_p = m.end() - 1
+            if bare_prod[open_p] != "(":
+                continue
             close_p = _find_matching_delim(bare_prod, open_p, "(")
-            comma = code_prod.find(",", open_p + 1, close_p)
+            if bare_prod[close_p] != ")":
+                continue
+            comma = _find_top_level_comma(bare_prod, open_p + 1, close_p)
             if comma == -1:
                 continue
             for lit_m in _LIT_STR_RE.finditer(code_prod, comma + 1, close_p):
-                if lit_m.start() not in counted_lits:
+                if _is_exact_rust_str_lit(bare_prod, lit_m) and lit_m.start() not in counted_lits:
                     counted_lits.add(lit_m.start())
                     count += 1
 
-    # Match arm patterns before `=>` (supports single-line and multi-line `|` patterns).
-    for m in _ARROW_RE.finditer(bare_prod):
-        arrow = m.start()
-        # Walk backwards in bare_prod to the start of the match arm pattern.
-        p_d = b_d = 0
-        pat_start = arrow
-        i = arrow - 1
-        while i >= 0:
-            ch = bare_prod[i]
-            if ch == ")":
-                p_d += 1
-            elif ch == "(":
-                if p_d == 0:
+    # Match arm patterns before `=>` (supports single-line, multi-line `|`, and struct patterns).
+    if "=>" in bare_prod:
+        brace_map = braces if braces is not None else _build_brace_map(bare_prod)
+        close_to_open = {v: k for k, v in brace_map.items()}
+        for m in _ARROW_RE.finditer(bare_prod):
+            arrow = m.start()
+            p_d = b_d = br_d = 0
+            pat_start = arrow
+            i = arrow - 1
+            while i >= 0:
+                ch = bare_prod[i]
+                if ch == ")":
+                    p_d += 1
+                elif ch == "(":
+                    if p_d == 0 and br_d == 0:
+                        pat_start = i + 1
+                        break
+                    p_d = max(0, p_d - 1)
+                elif ch == "]":
+                    b_d += 1
+                elif ch == "[":
+                    if b_d == 0 and br_d == 0:
+                        pat_start = i + 1
+                        break
+                    b_d = max(0, b_d - 1)
+                elif ch == "}" and p_d == 0 and b_d == 0:
+                    if br_d == 0:
+                        open_br = close_to_open.get(i)
+                        if open_br is not None and _is_struct_pattern_brace(bare_prod, open_br):
+                            br_d += 1
+                        else:
+                            pat_start = i + 1
+                            break
+                    else:
+                        br_d += 1
+                elif ch == "{" and p_d == 0 and b_d == 0:
+                    if br_d == 0:
+                        pat_start = i + 1
+                        break
+                    br_d -= 1
+                elif p_d == 0 and b_d == 0 and br_d == 0 and ch in (";", ","):
                     pat_start = i + 1
                     break
-                p_d -= 1
-            elif ch == "]":
-                b_d += 1
-            elif ch == "[":
-                if b_d == 0:
-                    pat_start = i + 1
-                    break
-                b_d -= 1
-            elif p_d == 0 and b_d == 0 and ch in ("{", "}", ";", ","):
-                pat_start = i + 1
-                break
-            pat_start = i
-            i -= 1
-        pat_bare = bare_prod[pat_start:arrow]
-        guard_m = re.search(r"\bif\b", pat_bare)
-        scan_end = pat_start + guard_m.start() if guard_m else arrow
-        for lit_m in _LIT_STR_RE.finditer(code_prod, pat_start, scan_end):
-            if lit_m.start() not in counted_lits:
-                counted_lits.add(lit_m.start())
-                count += 1
+                pat_start = i
+                i -= 1
+            pat_bare = bare_prod[pat_start:arrow]
+            guard_m = re.search(r"\bif\b", pat_bare)
+            scan_end = pat_start + guard_m.start() if guard_m else arrow
+            for lit_m in _LIT_STR_RE.finditer(code_prod, pat_start, scan_end):
+                if _is_exact_rust_str_lit(bare_prod, lit_m) and lit_m.start() not in counted_lits:
+                    counted_lits.add(lit_m.start())
+                    count += 1
 
     for m in _FLAG_CALL_RE.finditer(code_prod):
+        if bare_prod[m.start() : m.start() + 5] != ".flag" or bare_prod[m.end() - 1] != ")":
+            continue
         lit_m = _LIT_STR_RE.search(code_prod, m.start(), m.end())
-        if lit_m and lit_m.start() not in counted_lits:
+        if lit_m and _is_exact_rust_str_lit(bare_prod, lit_m) and lit_m.start() not in counted_lits:
             counted_lits.add(lit_m.start())
             count += 1
 
@@ -1192,23 +1486,24 @@ def scan_all(root: Path = ROOT, tracked: tuple[str, ...] | None = None) -> RepoM
         text = (root / rel).read_text(encoding="utf-8", errors="replace")
 
         if suffix == ".rs":
-            if not (need_rust_fn or need_rust_fam) and "cfg(" not in text:
+            if not (need_rust_fn or need_rust_fam) and "cfg" not in text:
                 if need_loc:
                     file_loc[rel] = len(text.splitlines())
                 continue
             code, bare = lex_rust(text)
-            spans = find_rust_cfg_test_spans(bare) if "cfg(" in bare else []
-            cfg_lines = _rust_cfg_test_lines(text, spans)
+            spans = find_rust_cfg_test_spans(bare) if "cfg" in bare else []
+            cfg_lines = _rust_cfg_test_lines(bare, spans)
             if need_loc:
                 file_loc[rel] = len(text.splitlines()) - len(cfg_lines)
             if need_rust_fn or need_rust_fam:
                 bare_prod = _blank_spans(bare, spans)
+                rust_braces = _build_brace_map(bare_prod)
                 if need_rust_fn:
-                    for fn_name, length in parse_rust_functions(bare_prod, cfg_lines).items():
+                    for fn_name, length in parse_rust_functions(bare_prod, cfg_lines, rust_braces).items():
                         func_loc[(rel, fn_name)] = length
                 if need_rust_fam:
                     code_prod = _blank_spans(code, spans)
-                    refs = count_rust_family_refs(code_prod, bare_prod)
+                    refs = count_rust_family_refs(code_prod, bare_prod, rust_braces)
                     if refs > 0:
                         rust_family_refs[rel] = refs
         elif suffix in CPP_SUFFIXES:
@@ -1423,11 +1718,11 @@ def format_report(
     return "\n".join(lines)
 
 
-def _format_dict(name: str, items: list[tuple[object, int]]) -> str:
+def _format_dict(name: str, type_hint: str, items: list[tuple[object, int]]) -> str:
     if not items:
-        return f"{name} = {{}}"
+        return f"{name}: {type_hint} = {{}}"
     body = "\n".join(f"    {k!r}: {v}," for k, v in items)
-    return f"{name} = {{\n{body}\n}}"
+    return f"{name}: {type_hint} = {{\n{body}\n}}"
 
 
 def format_baselines(metrics: RepoMetrics) -> str:
@@ -1436,10 +1731,10 @@ def format_baselines(metrics: RepoMetrics) -> str:
     fam_items = sorted((k, v) for k, v in metrics.rust_family_refs.items() if v > 0)
     clone_items = sorted((k, v) for k, v in metrics.ffi_clones.items() if v >= FFI_CLONE_MIN_BLOCKS)
     return "\n\n".join([
-        _format_dict("FILE_LOC_CEILINGS", file_items),
-        _format_dict("FUNC_LOC_CEILINGS", func_items),
-        _format_dict("RUST_FAMILY_REF_CEILINGS", fam_items),
-        _format_dict("FFI_CLONE_PAIR_CEILINGS", clone_items),
+        _format_dict("FILE_LOC_CEILINGS", "dict[str, int]", file_items),
+        _format_dict("FUNC_LOC_CEILINGS", "dict[tuple[str, str], int]", func_items),
+        _format_dict("RUST_FAMILY_REF_CEILINGS", "dict[str, int]", fam_items),
+        _format_dict("FFI_CLONE_PAIR_CEILINGS", "dict[tuple[str, str], int]", clone_items),
     ])
 
 
