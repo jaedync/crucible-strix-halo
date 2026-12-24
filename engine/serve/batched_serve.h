@@ -1715,17 +1715,13 @@ class BatchSpecDecoder : public BatchMtpSlots {
             const std::optional<Kept>& kept = std::nullopt, bool extending = false, bool same_tenant = false) {
     State state;
     state.slot = slot; state.spec = r.spec; state.draft_q = float(r.draft_q); state.ids = r.ids; state.stops = r.stop_ids;
-    state.sampling = r.sampling;
-    state.phases = r;
-    state.phase = r.Initial();
+    state.sampling = r.sampling; state.phases = r; state.phase = r.Initial();
     state.penalties = crucible::sampling::RequestPenalties(r.ids, r.sampling, r, kVocab);
     // The serve default (7, server/backend.py LOOKUP_DEPTH) copies up to span - 1 tokens in a solo step.
     state.copy = crucible::CopySpan(r.lookup, engine_.SpanRows());
     state.lookup = state.copy.Depth(); state.lookup_min = r.lookup_min;
-    state.value = r.draft_value != 0;
-    state.tally.detail = r.draft_detail != 0;
-    state.grammar = r.grammar;
-    state.tenant = r.tenant;
+    state.value = r.draft_value != 0; state.tally.detail = r.draft_detail != 0;
+    state.grammar = r.grammar; state.tenant = r.tenant;
     if (r.lookup) {
       state.history = crucible::LookupIndex(r.lookup_min);
       if constexpr (requires { engine_.TokenClasses(); }) {
@@ -1736,15 +1732,11 @@ class BatchSpecDecoder : public BatchMtpSlots {
     }
 #ifdef QWEN4_MODEL_TARGET
     if (engine_.HasDFlash2()) {
-      // Checkpoints contain only the verified target. A fresh draft suffix cannot read a prior tenant's KV.
-      // On a same-tenant Extend where the draft window ends right at `cached`, keep the existing DFlash2 KV.
-      if (!extending || !same_tenant || !engine_.DFlashExtend(slot, int(r.ids.size()), int(cached))) {
+      // Keep existing DFlash2 KV only on same-tenant Extend when the draft window ends right at `cached`.
+      if (!extending || !same_tenant || !engine_.DFlashExtend(slot, int(r.ids.size()), int(cached)))
         engine_.DFlashStart(slot, int(r.ids.size()));
-      }
-      state.dflash = true;
+      state.dflash = true; state.mtp_off = true; state.value = false;
       state.spec = crucible::SpanDraftDepth(r.spec, crucible::NeuralSpanRows(engine_.SpanRows()));
-      state.mtp_off = true;
-      state.value = false;
       // HTTP API defaults omitted draft_q to kDefaultDraftQ (0.30, MTP default); route default DFlash2
       // requests through the calibrated Logistic Dinkelbach verify-width selector (kDFlashDefaultDraftQ).
       if (std::fabs(r.draft_q - double(crucible::kDefaultDraftQ)) < 1e-6) {

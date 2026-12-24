@@ -116,7 +116,6 @@ FUNC_LOC_CEILINGS: dict[tuple[str, str], int] = {
     ('engine/runtime/state_disk.h', 'crucible::StateDisk::Write'): 163,
     ('engine/serve/batch_session.h', 'crucible::BatchSession::Open'): 322,
     ('engine/serve/batch_session.h', 'crucible::BatchSession::Prefill'): 360,
-    ('engine/serve/batch_session.h', 'crucible::BatchSession::PrefillBatch'): 165,
     ('engine/serve/batch_session.h', 'crucible::BatchSession::Step'): 159,
     ('engine/serve/batch_session.h', 'crucible::BatchSession::VerifyEventsBucket'): 155,
     ('engine/serve/batched_serve.h', 'BatchPrefixCache::Hooks'): 206,

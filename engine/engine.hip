@@ -2726,28 +2726,18 @@ class Engine {
       return;
     }
     if (stage) {
-      if (const float* ab = AblMlp(li)) {
-        MoeStage(L, G, true, AblMoeExt(li));
-        Mark("moe_gateup");
-        AblateWriteMoe(li, ab, abl_ys_, kHidden, H_, kWide, R);
-        Mark("moe_combine");
-      } else {
-        MoeStage(L, G, false, false);
-        Mark("moe_gateup");
-      }
+      const float* ab = AblMlp(li);
+      MoeStage(L, G, ab != nullptr, ab && AblMoeExt(li));
+      Mark("moe_gateup");
+      if (ab) { AblateWriteMoe(li, ab, abl_ys_, kHidden, H_, kWide, R); Mark("moe_combine"); }
       return;
     }
     const bool sh_lora = loop_active_passes_ > 0 && li < kLayers && HasLoopSharedLora(loop_pass_, li);
 #ifdef QWEN4_MODEL_TARGET
 #if !(CRUCIBLE_DEBUG_NONFINITE & 1)
     if (L.moe.is_fp8 && !route_dump_ && !ecount_ && !sh_lora && R == 1) {
-      if (!MoeOverrideActive())
-        qwen4::Fp8MoeRouteAndUniqueKernel<<<1, kExperts>>>(rlog_, 1, sel_moe_, wts_, fp8_u_exp_, fp8_u_off_,
-                                                           fp8_u_rows_, fp8_slot_map_, fp8_num_unique_);
-      else
-        qwen4::Fp8MoeRouteAndUniqueDynKernel<<<1, kExperts>>>(rlog_, 1, moe_top_k_, moe_alpha_norm_ ? 1 : 0,
-                                                              sel_moe_, wts_, fp8_u_exp_, fp8_u_off_, fp8_u_rows_,
-                                                              fp8_slot_map_, fp8_num_unique_);
+      qwen4::LaunchFp8MoeRouteAndUniqueSingleRow(MoeOverrideActive(), moe_top_k_, moe_alpha_norm_, rlog_, sel_moe_,
+                                                 wts_, fp8_u_exp_, fp8_u_off_, fp8_u_rows_, fp8_slot_map_, fp8_num_unique_);
       Mark("moe_route");
       MoeRows(li, L, G, 1, false, true);
       return;
@@ -2922,18 +2912,15 @@ class Engine {
   }
 
   void MoeSgStage(const Layer& L, const LayerGroups& G, int R, bool ablate_store_y = false, bool ablate_ext = false) {
-    const MoeSgStageArgs a{G.gu.d_jobs, G.dn.d_jobs, rlog_, L.moe.d_experts,
-                           ablate_store_y ? nullptr : post_, ablate_store_y ? abl_y_ : H_, moe_sg_ctl_,
-                           ablate_ext ? abl_ys_ : nullptr, ablate_ext ? wts_ : nullptr,
-                           moe_top_k_, moe_alpha_norm_ ? 1 : 0};
+    const MoeSgStageArgs a{G.gu.d_jobs, G.dn.d_jobs, rlog_, L.moe.d_experts, ablate_store_y ? nullptr : post_,
+                           ablate_store_y ? abl_y_ : H_, moe_sg_ctl_, ablate_ext ? abl_ys_ : nullptr,
+                           ablate_ext ? wts_ : nullptr, moe_top_k_, moe_alpha_norm_ ? 1 : 0};
 #ifdef MODULAR_BUILD
     LaunchMoeSgStageModeModular(R, moe_b128_, G.kr, G.ks, a);
 #else
     switch (R) {
-      case 1:
-        if (MoeOverrideActive()) MoeSgStageDispatchWidths<1, 0, true>(moe_b128_, G.kr, G.ks, a);
-        else MoeSgStageDispatchWidths<1, 0, false>(moe_b128_, G.kr, G.ks, a);
-        break;
+      case 1: MoeOverrideActive() ? MoeSgStageDispatchWidths<1, 0, true>(moe_b128_, G.kr, G.ks, a)
+                                  : MoeSgStageDispatchWidths<1, 0, false>(moe_b128_, G.kr, G.ks, a); break;
       case 2: MoeSgStageDispatchWidths<2>(moe_b128_, G.kr, G.ks, a); break;
       case 3: MoeSgStageDispatchWidths<3>(moe_b128_, G.kr, G.ks, a); break;
       case 4: MoeSgStageDispatchWidths<4>(moe_b128_, G.kr, G.ks, a); break;
@@ -2943,31 +2930,24 @@ class Engine {
       static_assert(kMoeSgStageMaxR == 5);
       case 5: MoeSgStageDispatchWidths<5>(moe_b128_, G.kr, G.ks, a); break;
 #endif
-      default:
-        std::fprintf(stderr, "internal error: MoeSgStage invalid R=%d (max %d)\n", R, kMoeSgStageMaxR);
-        std::abort();
+      default: std::fprintf(stderr, "internal error: MoeSgStage invalid R=%d (max %d)\n", R, kMoeSgStageMaxR); std::abort();
     }
 #endif
   }
 
-  // The route, map, input transform and combine inside the expert launch (moe_stage.h). The route dump and
-  // expert counts read separate kernels' outputs, and G.d_gu8 stays stock-sized under MoeOverrideActive().
+  // The route, map, input transform and combine inside the expert launch (moe_stage.h).
   bool MoeStageOn(int li, int R) const {
     if (MoeOverrideActive()) return false;
 #if CRUCIBLE_DEBUG_NONFINITE & 1
     return false;  // the probes sit in MoeRouteKernel
 #endif
     const bool layer_fp8 = li == kLayers ? m_.mtp.L.moe.is_fp8 : m_.L[li].moe.is_fp8;
-    return !m_.native_fp8_bf16 && !layer_fp8 && R == 1 && !route_dump_ && !ecount_ &&
-           loop_active_passes_ == 0;
+    return !m_.native_fp8_bf16 && !layer_fp8 && R == 1 && !route_dump_ && !ecount_ && loop_active_passes_ == 0;
   }
 
-  // 8-block gate/up items (G.d_gu8). Only the cache policy of the tuned row policy (4) has instances; another
-  // policy keeps the separate kernels.
   void MoeStage(const Layer& L, const LayerGroups& G, bool ablate_store_y = false, bool ablate_ext = false) {
-    const MoeStageArgs a{G.gu.d_jobs, G.d_gu8, G.n_gu8, G.dn.d_jobs, G.dn.d_items, G.dn.nitems,
-                         rlog_, L.moe.d_experts, ablate_store_y ? nullptr : post_,
-                         ablate_store_y ? abl_y_ : H_, moe_sync_,
+    const MoeStageArgs a{G.gu.d_jobs, G.d_gu8, G.n_gu8, G.dn.d_jobs, G.dn.d_items, G.dn.nitems, rlog_, L.moe.d_experts,
+                         ablate_store_y ? nullptr : post_, ablate_store_y ? abl_y_ : H_, moe_sync_,
                          ablate_ext ? abl_ys_ : nullptr, ablate_ext ? wts_ : nullptr};
     const int grid = G.n_gu8 + G.dn.nitems;
 #ifdef MODULAR_BUILD
