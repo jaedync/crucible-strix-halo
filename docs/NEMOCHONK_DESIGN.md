@@ -345,7 +345,8 @@ Scores and online softmax stay in FP32, and unnormalized attention probabilities
 ## Optional DFlash2 drafters
 
 Built-in MTP-3 stays the default when `--dflash` is omitted.
-When `--dflash DIR` is passed (with optional `--dflash-tree`), the plugin loads a 5-layer DFlash2 block-diffusion drafter (`block_size=16`, `CandidateSelector` rank `256`, top-`32`, mask ID `999`) compiled in `engine/model/nemochonk/dflash2_kernels.hip`.
+Pass `--dflash DIR` (with optional `--dflash-tree`) to load a 5-layer DFlash2 drafter from `engine/model/nemochonk/dflash2_kernels.hip`.
+The drafter uses `block_size=16`, `CandidateSelector` rank `256`, top-`32`, and mask ID `999`.
 Target verification stays 100% lossless (`24/24` `CRUCIBLE_EXACT=1` parity checks pass across linear and tree modes for `k=10` and `-prime` `k=14`).
 
 The loader in [dflash2_geometry.h](../engine/model/nemochonk/dflash2_geometry.h) supports two checkpoint contracts across four Hugging Face repositories:

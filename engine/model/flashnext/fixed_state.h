@@ -194,22 +194,34 @@ inline int PendingGdnFoldRowsForCheckpoint(const std::array<size_t, 4>& retained
   const size_t pending = retained_fields[3];
   if (page_tokens == 0 || token_pos == 0 || (token_pos % page_tokens) != 0) return -1;
   if (hist_size != length || committed > length || window_start > committed) return -1;
-  if (length == committed) return token_pos == length ? 0 : -1;
   if (token_pos < committed || token_pos > length) return -1;
   const size_t fold_rows = token_pos - committed;
   if (fold_rows > pending || max_pend_rows < 0 || fold_rows > size_t(max_pend_rows)) return -1;
-  // Both ghist and ple_ring are 16-slot rings indexed by (pos & 15) with 4-tap conv reading
-  // positions token_pos - 3 .. token_pos - 1 (slots 13, 14, 15 when token_pos % 16 == 0).
-  // Require that no row >= token_pos + 13 wrote into those rings.
-  const size_t forward_rows = (committed - window_start) + pending;
-  const size_t max_written_end =
+  const size_t commit_rows = committed - window_start;
+  if (pending > SIZE_MAX - commit_rows) return -1;
+  const size_t forward_rows = commit_rows + pending;
+  if (forward_rows > SIZE_MAX - window_start) return -1;
+  constexpr size_t kConvRingSlots = 16;
+  // PLE uses a dilation-3 4-tap conv (src = p - 9 + 3*t) reading 9 prior rows (token_pos - 9 ..
+  // token_pos - 1), so writing position >= token_pos + 7 overwrites slot (token_pos - 9) & 15.
+  // PleMixSpanKernel holds rows >= kMaxRows (8) in ple_side_ until SettlePleSide commits up to length.
+  constexpr size_t kPlePriorRows = 9;
+  constexpr size_t kPleSafeTailRows = kConvRingSlots - kPlePriorRows;  // 7
+  const size_t ple_written_end =
       forward_rows <= size_t(kMaxRows)
           ? (window_start + forward_rows)
           : std::max(window_start + size_t(kMaxRows), length);
-  constexpr size_t kConvRingSlots = 16;
-  constexpr size_t kConvTaps = 4;
-  constexpr size_t kSafeTailRows = kConvRingSlots - (kConvTaps - 1);  // 13
-  if (max_written_end > token_pos + kSafeTailRows) return -1;
+  if (ple_written_end > token_pos && (ple_written_end - token_pos) > kPleSafeTailRows) return -1;
+  // GDN ghist uses a dilation-1 4-tap conv reading 3 prior rows (token_pos - 3 .. token_pos - 1),
+  // so writing position >= token_pos + 13 overwrites slot (token_pos - 3) & 15.
+  // GdnSpan holds rows >= kGdnRingSafeRows (13) in gdn_side_ until SettlePleSide commits up to length.
+  constexpr size_t kGdnPriorRows = 3;
+  constexpr size_t kGdnSafeTailRows = kConvRingSlots - kGdnPriorRows;  // 13
+  const size_t ghist_written_end =
+      forward_rows <= kGdnSafeTailRows
+          ? (window_start + forward_rows)
+          : std::max(window_start + kGdnSafeTailRows, length);
+  if (ghist_written_end > token_pos && (ghist_written_end - token_pos) > kGdnSafeTailRows) return -1;
   return static_cast<int>(fold_rows);
 }
 
@@ -221,14 +233,15 @@ inline bool FoldFixedSlabPendingGdn(uint8_t* host_slab, size_t slab_bytes, const
   if (fold_rows < 0 || !host_slab || plan.total_bytes > slab_bytes) return false;
   if (fold_rows == 0) return true;
   if ((reinterpret_cast<uintptr_t>(host_slab) % alignof(float)) != 0) return false;
-  const size_t row_bytes_all_heads = size_t(kGdnHeads) * size_t(kGdnPendFloats) * sizeof(float);
-  if (plan.pend_bytes < size_t(kMaxRows) * row_bytes_all_heads) return false;
-  const size_t pend_rows_cap = plan.pend_bytes / row_bytes_all_heads;
-  if (size_t(fold_rows) > pend_rows_cap) return false;
-  if (fold_rows > kMaxRows && pend_rows_cap < 2 * size_t(kMaxRows)) return false;
+  constexpr size_t kPendEntryBytes = size_t(kGdnPendFloats) * sizeof(float);
+  const size_t max_pend_slot = SpanPendRow(kGdnHeads, kGdnHeads - 1, fold_rows - 1);
+  if (max_pend_slot >= SIZE_MAX / kPendEntryBytes) return false;
+  const size_t required_pend_bytes = (max_pend_slot + 1u) * kPendEntryBytes;
+  if (required_pend_bytes > plan.pend_bytes) return false;
 
   constexpr int kHalfDim = kGdnDim / 2;
   for (const auto& entry : plan.layers) {
+    if ((entry.gstate % alignof(float)) != 0 || (entry.gpend % alignof(float)) != 0) return false;
     if (entry.gstate > slab_bytes || kGdnStateBytes > slab_bytes - entry.gstate) return false;
     if (entry.gpend > slab_bytes || plan.pend_bytes > slab_bytes - entry.gpend) return false;
     auto* const gstate_layer = reinterpret_cast<float*>(host_slab + entry.gstate);

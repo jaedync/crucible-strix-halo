@@ -3289,15 +3289,25 @@ static void TestFixedSlabPendingGdnHostFoldParity() {
   // 1. PendingGdnFoldRowsForCheckpoint boundary & safety matrix.
   // Exact match (no pending rows): length == committed == 128.
   CHECK(PendingGdnFoldRowsForCheckpoint({128, 128, 64, 0}, 128, 128, 8) == 0);
+  CHECK(PendingGdnFoldRowsForCheckpoint({128, 128, 128, 0}, 128, 128, 8) == 0);
+  CHECK(PendingGdnFoldRowsForCheckpoint({128, 128, 128, 8}, 128, 128, 8) == -1);  // window_start+8 overwrites ple_ring[7]
   CHECK(PendingGdnFoldRowsForCheckpoint({130, 130, 129, 0}, 130, 128, 8) == -1);  // cannot roll back committed state
   // Speculative crossing 125 -> 130 (R=6, committed=126, pending=5): folds 2 rows (126, 127) to reach 128.
   CHECK(PendingGdnFoldRowsForCheckpoint({130, 126, 125, 5}, 130, 128, 8) == 2);
   // Speculative start at 127 -> 131 (R=8, committed=128, pending=7): folds 0 rows, conv ring intact (135 <= 141).
   CHECK(PendingGdnFoldRowsForCheckpoint({131, 128, 127, 7}, 131, 128, 8) == 0);
-  // Wide span (R=16) crossing 125 -> 136: max_written_end = 136 <= 141 -> safe (folds 2 rows).
-  CHECK(PendingGdnFoldRowsForCheckpoint({136, 126, 125, 15}, 136, 128, 16) == 2);
-  // Wide span (R=16) crossing 127 -> 142: position 141 overwrites slot 13 (pos 125) -> MUST refuse!
+  // Wide span (R=16) crossing 125 -> 135: ple_written_end = 135 <= 128 + 7 (ple_ring[7] intact) -> safe (folds 2).
+  CHECK(PendingGdnFoldRowsForCheckpoint({135, 126, 125, 15}, 135, 128, 16) == 2);
+  // Wide span (R=16) crossing 125 -> 136: position 135 overwrites ple_ring[7] (pos 119 = 128 - 9) -> MUST refuse!
+  CHECK(PendingGdnFoldRowsForCheckpoint({136, 126, 125, 15}, 136, 128, 16) == -1);
+  // Wide span (R=16) start at 127 -> 135 (fold_rows == 0): ple_written_end = 135 <= 135 -> safe!
+  CHECK(PendingGdnFoldRowsForCheckpoint({135, 128, 127, 15}, 135, 128, 16) == 0);
+  // Wide span (R=16) start at 127 -> 136 (fold_rows == 0): position 135 overwrites ple_ring[7] -> MUST refuse!
+  CHECK(PendingGdnFoldRowsForCheckpoint({136, 128, 127, 15}, 136, 128, 16) == -1);
+  // Wide span (R=16) crossing 127 -> 142: overwrites both ple_ring[7..12] and ghist[13] -> MUST refuse!
   CHECK(PendingGdnFoldRowsForCheckpoint({142, 128, 127, 15}, 142, 128, 16) == -1);
+  // Overflow guard on retained fields -> MUST refuse cleanly without UB!
+  CHECK(PendingGdnFoldRowsForCheckpoint({130, 126, 125, std::numeric_limits<size_t>::max()}, 130, 128, 16) == -1);
   // Out-of-range / non-aligned / hist mismatch -> MUST refuse!
   CHECK(PendingGdnFoldRowsForCheckpoint({130, 126, 125, 5}, 130, 192, 8) == -1);
   CHECK(PendingGdnFoldRowsForCheckpoint({130, 126, 125, 5}, 130, 64, 8) == -1);
@@ -3376,6 +3386,17 @@ static void TestFixedSlabPendingGdnHostFoldParity() {
       CHECK(std::memcmp(slab.data() + plan.layers[0].gpend, gpend_before.data(), gpend_before.size()) == 0);
       CHECK(std::memcmp(slab.data() + plan.ple_ring, ple_before.data(), ple_before.size()) == 0);
     }
+  }
+  // L1 defensive bounds and alignment guards for caller-built FixedStateSlabPlan inputs.
+  {
+    const size_t pend_bytes_10 = sizeof(float) * size_t(kGdnHeads) * size_t(10) * size_t(kGdnPendFloats);
+    const FixedStateSlabPlan odd_plan = PlanFixedStateSlab({0}, pend_bytes_10);
+    std::vector<uint8_t> buf(odd_plan.total_bytes, 0);
+    // Row 8 lives at SpanPendRow(kGdnHeads, kGdnHeads - 1, 8) = 2*kGdnHeads*8 - 8 > 10*kGdnHeads -> must refuse!
+    CHECK(!FoldFixedSlabPendingGdn(buf.data(), buf.size(), odd_plan, 9, false));
+    FixedStateSlabPlan bad_align = odd_plan;
+    bad_align.layers[0].gstate += 1;
+    CHECK(!FoldFixedSlabPendingGdn(buf.data(), buf.size(), bad_align, 1, false));
   }
   std::printf("PASS TestFixedSlabPendingGdnHostFoldParity\n");
 }
