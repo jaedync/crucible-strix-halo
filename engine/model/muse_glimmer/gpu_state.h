@@ -227,10 +227,12 @@ struct MusePrefixCache {
                const MuseDeviceState& st, const MuseDFlashDeviceState* df, hipStream_t stream,
                bool refresh = false) {
     if (max_bytes == 0 || prompt_tokens.empty() || st.pos != int(prompt_tokens.size())) return;
-    // Reuse or replace an existing exact cached prefix for the same tenant.
+    const MuseGlimmerDFlashGeometry* dg = (df && df->end == st.pos) ? &df->geom : nullptr;
+    const size_t need = SnapshotBytes(st.geom, st.pos, st.kv_format, dg);
+    // Reuse or replace an existing exact cached prefix for the same tenant (upgrading if DFlash state is newly present).
     for (auto it = entries.begin(); it != entries.end(); ++it) {
       if (it->tenant == tenant && it->tokens == prompt_tokens) {
-        if (!refresh) {
+        if (!refresh && (need > max_bytes || !(dg && !it->df_k))) {
           entries.splice(entries.begin(), entries, it);
           return;
         }
@@ -239,8 +241,6 @@ struct MusePrefixCache {
         break;
       }
     }
-    const MuseGlimmerDFlashGeometry* dg = (df && df->end == st.pos) ? &df->geom : nullptr;
-    const size_t need = SnapshotBytes(st.geom, st.pos, st.kv_format, dg);
     if (need > max_bytes) return;
     while (!entries.empty() && used_bytes + need > max_bytes) {
       used_bytes -= entries.back().bytes;
@@ -338,7 +338,7 @@ struct MusePrefixCache {
     const auto& g = st.geom;
     const size_t eb = KvElementBytes(st.kv_format);
     const size_t kv_row_b = size_t(g.KvDim()) * eb;
-    const int src_swa_rows = std::min(snap.pos, st.swa_cap);
+    const int src_swa_rows = std::min(snap.pos, g.sliding_window);
     const int copy_swa_rows = std::min(best_len, st.swa_cap);
     const size_t src_swa_stride = size_t(src_swa_rows) * kv_row_b;
     const size_t dst_swa_stride = size_t(st.swa_cap) * kv_row_b;

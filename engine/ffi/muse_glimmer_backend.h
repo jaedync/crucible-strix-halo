@@ -156,6 +156,8 @@ struct MuseRequest {
   int last_token = 0;
   int generated = 0;
   int cached_tokens = 0;
+  std::vector<int> kv_tokens;
+  size_t last_captured_len = 0;
   size_t cache_bytes = 0;
   double restore_seconds = 0.0;
   double capture_seconds = 0.0;
@@ -179,6 +181,16 @@ struct MuseRequest {
                                   : req.ids.size();
       for (size_t i = 0; i < n_prompt; ++i) penalties.Add(req.ids[i]);
     }
+    kv_tokens.reserve(req.ids.size());
+  }
+
+  void AppendKv(std::span<const int> tokens) {
+    kv_tokens.insert(kv_tokens.end(), tokens.begin(), tokens.end());
+  }
+
+  void AppendTreeKv(const dflash::Tree& tree, const dflash::TreePaths& paths, int last) {
+    const int depth = int(paths.depth[last]);
+    for (int j = 0; j <= depth; ++j) kv_tokens.push_back(tree.tokens[size_t(paths.key[last][j])]);
   }
 
   void Commit(int tok) {
@@ -267,40 +279,49 @@ class MuseGlimmerHostSession final : public MuseSessionBase {
     auto it = requests_.try_emplace(id, id, gen, request, weights_.geom, slot_ctx).first;
     auto& r = it->second;
 
-      if (cache_enabled_ && r.req.cache_control == "auto" && r.req.ids.size() >= 2) {
+    if (cache_enabled_ && r.req.cache_control == "auto" && r.req.ids.size() >= 2) {
       const double t0 = SteadyNowSeconds();
+      const int max_usable = std::min(int(r.req.ids.size()) - 1, slot_ctx - 1);
       auto best = cache_.end();
+      int best_len = 0;
       for (auto cit = cache_.begin(); cit != cache_.end(); ++cit) {
         if (cit->tenant != r.req.tenant) continue;
-        if (cit->tokens.size() >= r.req.ids.size() || int(cit->tokens.size()) > slot_ctx - 1) continue;
-        // Reject wrapped SWA snapshots when slot_ctx changes the ring modulus.
-        if (cit->state.swa_cap != r.state.swa_cap &&
-            cit->state.pos > std::min(cit->state.swa_cap, r.state.swa_cap)) {
-          continue;
-        }
-        if (std::equal(cit->tokens.begin(), cit->tokens.end(), r.req.ids.begin())) {
-          if (best == cache_.end() || cit->tokens.size() > best->tokens.size()) best = cit;
+        const int snap_len = int(cit->tokens.size());
+        const int lim = std::min(snap_len, max_usable);
+        int lcp = 0;
+        while (lcp < lim && cit->tokens[size_t(lcp)] == r.req.ids[size_t(lcp)]) ++lcp;
+        const bool unwrapped = cit->state.pos <= std::min(cit->state.swa_cap, r.state.swa_cap);
+        const int usable = (lcp == snap_len && (unwrapped || cit->state.swa_cap == r.state.swa_cap))
+                               ? snap_len
+                               : (unwrapped ? lcp : 0);
+        if (usable > best_len) {
+          best_len = usable;
+          best = cit;
         }
       }
-      if (best != cache_.end()) {
+      if (best != cache_.end() && best_len >= 1) {
+        cache_.splice(cache_.begin(), cache_, best);
+        const auto& snap = cache_.front();
         const auto& g = weights_.geom;
         const size_t kv = size_t(g.KvDim());
-        const int pos = best->state.pos;
-        const int swa_rows = std::min(pos, best->state.swa_cap);
+        const int pos = best_len;
+        const int swa_rows = std::min(pos, snap.state.swa_cap);
         for (int s = 0; s < g.TotalSlidingLayers(); ++s) {
-          const size_t src_off = size_t(s) * size_t(best->state.swa_cap) * kv;
+          const size_t src_off = size_t(s) * size_t(snap.state.swa_cap) * kv;
           const size_t dst_off = size_t(s) * size_t(r.state.swa_cap) * kv;
-          std::copy_n(best->state.swa_k.data() + src_off, size_t(swa_rows) * kv, r.state.swa_k.data() + dst_off);
-          std::copy_n(best->state.swa_v.data() + src_off, size_t(swa_rows) * kv, r.state.swa_v.data() + dst_off);
+          std::copy_n(snap.state.swa_k.data() + src_off, size_t(swa_rows) * kv, r.state.swa_k.data() + dst_off);
+          std::copy_n(snap.state.swa_v.data() + src_off, size_t(swa_rows) * kv, r.state.swa_v.data() + dst_off);
         }
         for (int f = 0; f < g.TotalFullLayers(); ++f) {
-          const size_t src_off = size_t(f) * size_t(best->state.max_ctx) * kv;
+          const size_t src_off = size_t(f) * size_t(snap.state.max_ctx) * kv;
           const size_t dst_off = size_t(f) * size_t(r.state.max_ctx) * kv;
-          std::copy_n(best->state.full_k.data() + src_off, size_t(pos) * kv, r.state.full_k.data() + dst_off);
-          std::copy_n(best->state.full_v.data() + src_off, size_t(pos) * kv, r.state.full_v.data() + dst_off);
+          std::copy_n(snap.state.full_k.data() + src_off, size_t(pos) * kv, r.state.full_k.data() + dst_off);
+          std::copy_n(snap.state.full_v.data() + src_off, size_t(pos) * kv, r.state.full_v.data() + dst_off);
         }
         r.state.pos = pos;
-        r.cached_tokens = int(best->tokens.size());
+        r.cached_tokens = pos;
+        r.kv_tokens.assign(r.req.ids.begin(), r.req.ids.begin() + pos);
+        r.last_captured_len = size_t(pos);
         r.restore_seconds = std::max(0.0, SteadyNowSeconds() - t0);
       }
     }
@@ -314,25 +335,13 @@ class MuseGlimmerHostSession final : public MuseSessionBase {
     const auto slice = r.NextPrefillChunk(info_.pass_rows);
     try {
       auto logits = crucible::muse_glimmer::ForwardTokensCpu(weights_, slice, r.state, /*all_rows=*/false);
+      r.AppendKv(slice);
       r.prefill_seconds += std::max(0.0, SteadyNowSeconds() - t0);
       cursor = size_t(r.state.pos);
       if (cursor < r.req.ids.size()) return {};
-      if (cache_enabled_ && r.req.cache_control != "bypass") {
-        const double ct0 = SteadyNowSeconds();
-        if (r.req.cache_control == "refresh") {
-          for (auto cit = cache_.begin(); cit != cache_.end(); ++cit) {
-            if (cit->tenant == r.req.tenant && cit->tokens == r.req.ids) {
-              cache_.erase(cit);
-              break;
-            }
-          }
-        }
-        cache_.push_front(HostPrefixSnapshot{r.req.tenant, r.req.ids, r.state});
-        if (cache_.size() > 8) cache_.pop_back();
-        r.capture_seconds = std::max(0.0, SteadyNowSeconds() - ct0);
-      }
       if (last_logits_) *last_logits_ = logits;
       r.prefilled = true;
+      CaptureSnapshot(r);
       return EmitSampled(r, logits.data(), weights_.geom.vocab);
     } catch (...) {
       poisoned_ = true;
@@ -357,6 +366,7 @@ class MuseGlimmerHostSession final : public MuseSessionBase {
         mutated = true;
         const int tok_in[1] = {r.last_token};
         auto logits = crucible::muse_glimmer::ForwardTokensCpu(weights_, tok_in, r.state, false);
+        r.kv_tokens.push_back(r.last_token);
         r.decode_seconds += std::max(0.0, SteadyNowSeconds() - t0);
         step_logits.insert(step_logits.end(), logits.begin(), logits.end());
         auto evs = EmitSampled(r, logits.data(), weights_.geom.vocab);
@@ -373,9 +383,38 @@ class MuseGlimmerHostSession final : public MuseSessionBase {
   Events VerifyStep(const std::vector<uint64_t>& ids) override { return Step(ids); }
   Events SpecStep(uint64_t id) override { return Step({id}); }
   void Settle() override {}
-  void Close(uint64_t id) override { requests_.erase(id); }
+  void Close(uint64_t id) override {
+    auto it = requests_.find(id);
+    if (it != requests_.end()) {
+      CaptureSnapshot(it->second);
+      requests_.erase(it);
+    }
+  }
 
  private:
+  void CaptureSnapshot(MuseRequest<crucible::muse_glimmer::MuseGlimmerCpuState>& r) {
+    if (!cache_enabled_ || poisoned_ || !r.prefilled || r.req.cache_control == "bypass") return;
+    if (r.kv_tokens.empty() || r.kv_tokens.size() != size_t(r.state.pos)) return;
+    if (r.kv_tokens.size() <= r.last_captured_len) return;
+    const double ct0 = SteadyNowSeconds();
+    const bool refresh = (r.req.cache_control == "refresh");
+    for (auto cit = cache_.begin(); cit != cache_.end(); ++cit) {
+      if (cit->tenant == r.req.tenant && cit->tokens == r.kv_tokens) {
+        if (!refresh) {
+          cache_.splice(cache_.begin(), cache_, cit);
+          r.last_captured_len = r.kv_tokens.size();
+          return;
+        }
+        cache_.erase(cit);
+        break;
+      }
+    }
+    cache_.push_front(HostPrefixSnapshot{r.req.tenant, r.kv_tokens, r.state});
+    if (cache_.size() > 16) cache_.pop_back();
+    r.last_captured_len = r.kv_tokens.size();
+    r.capture_seconds += std::max(0.0, SteadyNowSeconds() - ct0);
+  }
+
   static Event MakeDone(const MuseRequest<crucible::muse_glimmer::MuseGlimmerCpuState>& r, bool stopped) {
     Event done = DoneEvent(r, stopped, r.state.max_ctx);
     done.cached_tokens = uint64_t(r.cached_tokens);
@@ -387,6 +426,7 @@ class MuseGlimmerHostSession final : public MuseSessionBase {
   Events EmitSampled(MuseRequest<crucible::muse_glimmer::MuseGlimmerCpuState>& r, const float* row_logits, int vocab) {
     Events out;
     if (r.req.max_tokens <= 0) {
+      CaptureSnapshot(r);
       out.push_back(MakeDone(r, /*stopped=*/false));
       requests_.erase(r.id);
       return out;
@@ -399,6 +439,7 @@ class MuseGlimmerHostSession final : public MuseSessionBase {
     out.push_back(TokenEvent(r, tok, r.state.max_ctx));
 
     if (stopped || r.generated >= r.req.max_tokens) {
+      CaptureSnapshot(r);
       out.push_back(MakeDone(r, stopped));
       requests_.erase(r.id);
     }
