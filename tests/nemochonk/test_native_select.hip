@@ -12,6 +12,9 @@
 #include <string>
 #include <vector>
 
+#include <sys/mman.h>
+#include <unistd.h>
+
 namespace k = crucible::nemochonk::kernels;
 namespace ns = crucible::nemochonk::kernels::native_select;
 using fixture::Buffer;
@@ -34,6 +37,35 @@ double MedianMs(Fn&& fn, int samples = 9) {
   }
   std::sort(t.begin(), t.end());
   return t[t.size() / 2];
+}
+
+// The load of the select must stay inside its row. Each row ends at a page without read access, so a load
+// past the row stops the test here on the host. The ID checks cannot see such a load.
+bool CheckLoadBounds() {
+  constexpr int kMaxRow = 1030;
+  const size_t page = size_t(sysconf(_SC_PAGESIZE)), room = (kMaxRow * sizeof(float) / page + 1) * page;
+  void* map = mmap(nullptr, room + page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (map == MAP_FAILED) return false;
+  char* end = static_cast<char*>(map) + room;
+  bool ok = mprotect(end, page, PROT_NONE) == 0;
+  volatile unsigned sink = 0;  // Keeps the load of all four lanes.
+  for (int n = 1; n <= kMaxRow && ok; ++n) {
+    float* row = reinterpret_cast<float*>(end) - n;
+    for (int i = 0; i < n; ++i) row[i] = float(i + 1);
+    for (int p = 0; p < kMaxRow + 8; p += 4) {
+      const auto raw = ns::detail::LoadScores(row, p, n);
+      sink = raw[0] ^ raw[1] ^ raw[2] ^ raw[3];
+      for (int z = 0; z < 4 && p + z < n; ++z) {
+        const unsigned bits = raw[z];
+        float got;
+        __builtin_memcpy(&got, &bits, 4);
+        ok &= got == float(p + z + 1);
+      }
+    }
+  }
+  munmap(map, room + page);
+  std::printf("CASE load_bounds rows=1..%d %s\n", kMaxRow, ok ? "inside the row" : "WRONG  <-- over limit");
+  return ok;
 }
 
 enum class Scores { kPlain, kTies, kSomeInvalid, kFewValid };
@@ -102,10 +134,11 @@ bool CheckCausalScores(int context) {
       if (causal) {
         NK_CHECK(ns::LaunchCausalScores(d_queries.ptr + r, d_pages.ptr, scores.ptr, batch, panels.ptr, r == 0, nullptr));
         batch = ns::CausalBatch(batch);
+        NK_CHECK(ns::LaunchSelect(scores.ptr, ids.ptr, batch, k::kDsaTopK, nullptr));
       } else {
         NK_CHECK(k::launch_dsa_panel_scores_f16(d_queries.ptr + r, d_pages.ptr, scores.ptr, batch, panels.ptr, r == 0, nullptr));
+        NK_CHECK(k::launch_dsa_select(scores.ptr, ids.ptr, batch, k::kDsaTopK, nullptr));
       }
-      NK_CHECK(k::launch_dsa_select(scores.ptr, ids.ptr, batch, k::kDsaTopK, nullptr));
       NK_CHECK(hipDeviceSynchronize());
       if (causal) ok &= ids.Get() == want[size_t(r / kBatch)];
       else want.push_back(ids.Get());
@@ -118,11 +151,14 @@ bool CheckCausalScores(int context) {
 
 int main(int argc, char** argv) {
   const bool bench = argc > 1 && std::string(argv[1]) == "--bench";
-  bool ok = true;
+  bool ok = CheckLoadBounds();
   for (int context : {8192, 5001, 3000}) ok &= CheckCausalScores(context);
   for (const auto kind : {Scores::kPlain, Scores::kTies, Scores::kSomeInvalid, Scores::kFewValid}) {
     ok &= CheckSelect(40, 4100, 4060, kind);
     ok &= CheckSelect(33, 16381, 16300, kind);
+    // The last query sees the last score of a row whose length is not a multiple of 4.
+    ok &= CheckSelect(33, 16381, 16348, kind);
+    ok &= CheckSelect(3, 1365, 1362, kind);
     ok &= CheckSelect(9, 32768, 32760, kind);
     ok &= CheckSelect(70, 5000, 0, kind);
   }

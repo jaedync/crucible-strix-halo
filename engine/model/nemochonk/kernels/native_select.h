@@ -15,6 +15,24 @@ namespace detail {
 
 using dsa_detail::DsaU32x4;
 
+// Bits of the scores p .. p + 3 of a row with n visible scores. A row can end at the end of its buffer, so
+// the load never reads a score at or after n. Those lanes are 0.
+__host__ __device__ inline DsaU32x4 LoadScores(const float* scores, int p, int n) {
+  DsaU32x4 raw{};
+  if (p + 4 <= n) {
+    __builtin_memcpy(&raw, scores + p, 16);
+  } else {
+#pragma unroll
+    for (int z = 0; z < 3; ++z)
+      if (p + z < n) {
+        unsigned bits;
+        __builtin_memcpy(&bits, scores + p + z, 4);
+        raw[z] = bits;
+      }
+  }
+  return raw;
+}
+
 // Same winners and order as dsa_detail::select_ids. That kernel reads the score row from memory in each of
 // its five passes. Here, thread t loads scores 4 t .. 4 t + 3 of each 1,024-score block once.
 template <int Blocks>
@@ -27,10 +45,7 @@ static __global__ void __launch_bounds__(256)
   ids += size_t(r) * k;
   DsaU32x4 raw[Blocks];
 #pragma unroll
-  for (int b = 0; b < Blocks; ++b) {
-    const int p = 1024 * b + 4 * tid;
-    __builtin_memcpy(&raw[b], scores + (p < n ? p : 0), 16);
-  }
+  for (int b = 0; b < Blocks; ++b) raw[b] = LoadScores(scores, 1024 * b + 4 * tid, n);
   // One vector for each z, so that the uniform run-time index b below stays in registers.
   using Column = unsigned __attribute__((ext_vector_type(Blocks)));
   Column keys[4];
