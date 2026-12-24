@@ -25,6 +25,28 @@ engine/serve/miss_ledger.h	engine/serve/miss_ledger.h	serve	Miss ledger of batch
 engine/serve/serve_line.h	engine/serve/serve_line.h	serve	Serve JSON-line limit that follows the context, and the block line reader of both serve loops.	New file; tests/serve_line_test.cpp.
 engine/serve/state_stop.h	engine/serve/state_stop.h	serve	Stop rule of the disk tier: flush time and the stop signals that a tier engine outlives.	New file (stop-fit); tests/state_stop_test.cpp.
 engine/batched_serve.h	engine/serve/batched_serve.h	serve	Batched serve protocol loop.	
+engine/serve/batch_event.h	engine/serve/batch_event.h	serve	The event of the batched session and its done and step fields.	New file; tests/batch_session_test.cpp.
+engine/serve/batch_session_hooks.h	engine/serve/batch_session_hooks.h	serve	The hook set of the batched session: caches, disk, drafts and remote prefill.	New file; tests/batch_session_test.cpp.
+engine/serve/draft_caps.h	engine/serve/draft_caps.h	serve	The draft row caps of one shared verification pass.	New file; tests/batch_session_test.cpp.
+engine/serve/batch_session_validate.h	engine/serve/batch_session_validate.h	serve	BatchSession members: the request checks before an open.	New file; tests/batch_session_test.cpp.
+engine/serve/batch_session_open.h	engine/serve/batch_session_open.h	serve	BatchSession members: slot choice, claim, cache restore and the open report.	New file; tests/batch_session_test.cpp.
+engine/serve/batch_session_slots.h	engine/serve/batch_session_slots.h	serve	BatchSession members: append, fork, pause, end and close of a slot.	New file; tests/batch_append_test.cpp, tests/batch_fork_test.cpp.
+engine/serve/batch_session_copies.h	engine/serve/batch_session_copies.h	serve	BatchSession members: twin and prefix copies between slots.	New file; tests/batch_session_test.cpp.
+engine/serve/batch_session_launch.h	engine/serve/batch_session_launch.h	serve	BatchSession members: the plan of one prefill launch (rows, cuts and save points).	New file; tests/batch_session_test.cpp.
+engine/serve/batch_session_prefill.h	engine/serve/batch_session_prefill.h	serve	BatchSession members: one prefill chunk, alone or in a bucket.	New file; tests/prefill_join_test.cpp.
+engine/serve/batch_session_decode.h	engine/serve/batch_session_decode.h	serve	BatchSession members: decode steps and speculative verification.	New file; tests/batch_session_test.cpp.
+engine/serve/batch_session_publish.h	engine/serve/batch_session_publish.h	serve	BatchSession members: sampled tokens to events, commits and request ends.	New file; tests/batch_session_test.cpp.
+engine/serve/batch_mtp_slots.h	engine/serve/batch_mtp_slots.h	serve	Shared MTP carry buffers of the batched slots.	New file; tests/test_carry_bytes.py.
+engine/serve/batch_prefix_cache.h	engine/serve/batch_prefix_cache.h	serve	BatchPrefixCacheT: the prefix caches of batched serve (slot, host and disk).	New file; tests/test_lazy_order.py.
+engine/serve/batch_prefix_hooks.h	engine/serve/batch_prefix_hooks.h	serve	BatchPrefixCacheT members: the session hooks that reach the caches.	New file; tests/test_lazy_order.py.
+engine/serve/batch_prefix_restore.h	engine/serve/batch_prefix_restore.h	serve	BatchPrefixCacheT members: restores from the slot, host and disk tiers.	New file; tests/test_lazy_order.py.
+engine/serve/batch_prefix_save.h	engine/serve/batch_prefix_save.h	serve	BatchPrefixCacheT members: snapshots, prefill cuts and saves.	New file; tests/test_lazy_order.py.
+engine/serve/batch_prefix_disk.h	engine/serve/batch_prefix_disk.h	serve	BatchPrefixCacheT members: spill, staging and flush of the disk tier.	New file; tests/batch_state_disk_test.cpp.
+engine/serve/paged_pd_bridge.h	engine/serve/paged_pd_bridge.h	serve	PagedPdBridgeT: remote prefill hooks of the paged KV pool.	New file; tests/pd_native_test.cpp.
+engine/serve/batch_spec_decoder.h	engine/serve/batch_spec_decoder.h	serve	BatchSpecDecoderT: the MTP draft state of each batched request.	New file; tests/test_draft_stop.py, tests/test_carry_bytes.py.
+engine/serve/batch_spec_warmup.h	engine/serve/batch_spec_warmup.h	serve	BatchSpecDecoderT members: open, resume and MTP warm-up of a request.	New file; tests/test_draft_stop.py.
+engine/serve/batch_spec_propose.h	engine/serve/batch_spec_propose.h	serve	BatchSpecDecoderT members: solo and grouped draft chains.	New file; tests/test_draft_stop.py.
+engine/serve/batch_spec_accept.h	engine/serve/batch_spec_accept.h	serve	BatchSpecDecoderT members: acceptance of the verified drafts.	New file; tests/test_draft_stop.py.
 engine/batched_serve_protocol.h	engine/serve/batched_serve_protocol.h	serve	Batched serve commands.	
 engine/batched_serve_settings.h	engine/serve/batched_serve_settings.h	serve	Batched serve startup settings.	
 engine/serve/batch_serve_loop.h	engine/serve/batch_serve_loop.h	serve	The command loop, ready line and output sink of batched serve (CPU code; the CLI and the serve line share it).	New file (Pillar 2 M2); tests/batch_serve_loop_test.cpp.
