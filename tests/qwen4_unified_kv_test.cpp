@@ -996,12 +996,13 @@ void TestAppendGrowsTheHeldSlot() {
   std::printf("PASS TestAppendGrowsTheHeldSlot\n");
 }
 
-// The answer after a routed thought runs with other experts. Its pages must not serve the tenant of the thought.
-void TestARoutedAppendKeepsItsPagesPrivate() {
+// The answer after a routed thought runs with other experts. Its pages must not serve the tenant of the thought, when the
+// server closes the thought (an append) and when the model does.
+void TestTheAnswerOfARoutedThoughtKeepsItsPagesPrivate() {
   struct PooledMockEngine : MockEngine {
     void RestorePagedPrefixState(int slot, std::span<const int> prefix) { histories[slot].assign(prefix.begin(), prefix.end()); }
   };
-  for (const int experts : {0, 12}) {
+  for (const auto [experts, appended] : {std::pair(0, true), {12, true}, {0, false}, {12, false}}) {
     MockQsaKvSlab slab(64 * 128, 256, 1);
     QsaKvPoolOptions opts;
     opts.max_slots = 1;
@@ -1026,36 +1027,37 @@ void TestARoutedAppendKeepsItsPagesPrivate() {
     };
     ServeRequest first = Request(0, 100);
     first.ids = MakeTokens(10, 70);
-    first.pause_at = 3;
+    first.pause_at = appended ? 3 : 0;  // the model writes token 9 itself after 9 more tokens
     first = phases(first, true, -1);
     session.Open(1, first, true);
     auto ids = first.ids;
-    std::vector<BatchEvent> events;
-    while (events.empty()) events = session.Prefill(1);
-    for (;; events = session.Step({1})) {
-      for (const auto& event : events) if (event.token) ids.push_back(*event.token);
-      if (events.back().held) break;
-    }
-    ServeRequest next = Request(0, 100);
-    next.ids = ids;
-    next.ids.push_back(9);
-    session.Append(1, phases(next, false, int(ids.size())));
-    ids = next.ids;
-    for (events.clear(); events.empty();) events = session.Prefill(1);
-    for (;; events = session.Step({1})) {
-      for (const auto& event : events) if (event.token) ids.push_back(*event.token);
-      if (events.back().done) break;
+    const auto run = [&] {
+      std::vector<BatchEvent> events;
+      while (events.empty()) events = session.Prefill(1);
+      for (;; events = session.Step({1})) {
+        for (const auto& event : events) if (event.token) ids.push_back(*event.token);
+        if (events.back().held || events.back().done) break;
+      }
+    };
+    run();
+    if (appended) {
+      ServeRequest next = Request(0, 100);
+      next.ids = ids;
+      next.ids.push_back(9);
+      session.Append(1, phases(next, false, int(ids.size())));
+      ids = next.ids;
+      run();
     }
     // Without a route all finished blocks serve the next turn. With one, only the blocks of the prompt and the thought do.
     CHECK(ids.size() > 140);
     ServeRequest turn = Request(0, 4);
     turn.ids = ids;
     const size_t cached = session.Open(2, phases(turn, true, -1), true)[0].cached_tokens;
-    std::printf("experts %d: %zu cached\n", experts, cached);
+    std::printf("experts %d, appended %d: %zu cached\n", experts, appended, cached);
     CHECK(cached == (experts ? 64u : 128u));
     session.Close(2);
   }
-  std::printf("PASS TestARoutedAppendKeepsItsPagesPrivate\n");
+  std::printf("PASS TestTheAnswerOfARoutedThoughtKeepsItsPagesPrivate\n");
 }
 
 // 8. C1 regression: mid-prefill LIFO pause MUST NOT canonicalize unwritten or half-prefilled GPU pages.
@@ -3169,7 +3171,7 @@ int main() {
   TestKvPoolStatusJsonSchemaAndSanitization();
   TestBatchSessionAndCommandLoopUnifiedKv();
   TestAppendGrowsTheHeldSlot();
-  TestARoutedAppendKeepsItsPagesPrivate();
+  TestTheAnswerOfARoutedThoughtKeepsItsPagesPrivate();
   TestC1MidPrefillLifoPauseNeverCanonicalizesUnwrittenPages();
   TestC2ExactMultiplePromptMatchNeverCrashesPrefill();
   TestC3SpeculativeReplaySkipsRecurrentCheckpointSave();

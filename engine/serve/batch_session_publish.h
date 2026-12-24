@@ -37,9 +37,13 @@ void BatchSession<E>::PublishOutputs(const std::vector<StepOutput>& outputs, std
 template <class E>
 bool BatchSession<E>::CommitRows(uint64_t id, std::span<const int> tokens, std::optional<BatchDraftCounts>& counts,
                                  std::vector<BatchEvent>& events) {
-  const int slot = active_.at(id)->slot;
-  const bool spec = active_.at(id)->spec;
-  std::vector<int32_t> rows{active_.at(id)->last};
+  const Request& state = *active_.at(id);
+  const int slot = state.slot;
+  const bool spec = state.spec;
+  // The tenant of a request that opened in its thought names the thought's experts. After the thought the rows run with
+  // the native ones, so their blocks must not serve a prompt of that tenant.
+  if (state.Route(state.phase) != state.Route(state.options.Initial())) kv_pool_->StopSharing(slot);
+  std::vector<int32_t> rows{state.last};
   rows.insert(rows.end(), tokens.begin(), tokens.end() - 1);
   const auto result = kv_pool_->CommitDecodeTokens(slot, rows);
   ApplyPausedSlots(result.paused_slots, events);
