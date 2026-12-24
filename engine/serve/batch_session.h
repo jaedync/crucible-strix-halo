@@ -132,7 +132,7 @@ inline std::string BatchConstraintFields(const BatchEvent& event) {
 // The ready event's field: this engine takes the constraint and constraint_from request keys.
 inline std::string BatchReadyConstraintField() { return ",\"constraint\":1"; }
 inline std::string BatchReadyOutputSamplingField() {
-  return R"(,"output_sampling":1,"tool_sampling":1,"think_moe_top_k_max":32)";
+  return R"(,"output_sampling":1,"tool_sampling":1,"thinking_dry":1,"think_moe_top_k_max":32)";
 }
 
 inline bool PhaseAllowsDraftLead(const sampling::Options& base, const sampling::Phases& phases,
@@ -3572,7 +3572,7 @@ class BatchSession {
       for (int r = 0; r < rows; ++r) {
         const Request& s = *active_.at(ids[size_t(r)]);
         if (s.options.grammar || s.options.top_logprobs) continue;
-        sampling::FillShortlistRowSpec(specs, r, s.ActiveSampling(), std::nullopt, false);
+        sampling::FillShortlistRowSpec(specs, r, s.ActiveSampling(), std::nullopt, false, &s.penalties);
         any |= specs.k[r] > 0;
       }
       if (!any) return {};
@@ -3597,10 +3597,11 @@ class BatchSession {
         if (s.options.grammar || s.options.top_logprobs) continue;
         const int first = firsts[i];
         const int len = int(spans[i].tokens.size());
-        sampling::FillShortlistRowSpec(specs, first, s.ActiveSampling(), std::nullopt, false);
+        sampling::FillShortlistRowSpec(specs, first, s.ActiveSampling(), std::nullopt, false, &s.penalties);
         any |= specs.k[first] > 0;
         for (int r = 1; r < len; ++r) {
-          sampling::FillPhaseShortlist(specs, first + r, s.options.sampling, s.options, s.phase);
+          const auto extra = std::span<const int>(spans[i].tokens).subspan(1, size_t(r));
+          sampling::FillPhaseShortlist(specs, first + r, s.options.sampling, s.options, s.phase, &s.penalties, extra);
           any |= specs.k[first + r] > 0;
         }
       }

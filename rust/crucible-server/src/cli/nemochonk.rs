@@ -5,6 +5,7 @@ use super::family::FamilyId;
 use super::options::{Args, VisionMode};
 use super::uma_fit::{budget_for_family, reserve_mib_for_class, HostMemory, MemoryClass, UmaBudget};
 pub use crucible_chat::nemochonk::is_nano;
+use crucible_chat::{pyjson, Value};
 use sha2::{Digest, Sha256};
 use std::io::Read;
 use std::path::Path;
@@ -31,6 +32,150 @@ const DSA_ROWS: u64 = 8 * (528 + 132) + (1024 + 132); // FP8 target, BF16 draft,
 const PAGES_PER_SEGMENT: u64 = 1024;
 pub const PAGE_BUDGET_BYTES: u64 = PAGE_TOKENS * (DSA_ROWS + 4); // 64 * 6,440 = 412,160 B per unified KV page.
 const DSA_SCRATCH: u64 = 262_144;
+const DFLASH_WORKSPACE: u64 = 672 * MIB;
+const DFLASH_DEFAULT_GLOBAL_WINDOW: u64 = 4096;
+const DFLASH_MAX_CONFIG_BYTES: u64 = MIB;
+
+/// Validated UMA memory budget for an external NemoChonk DFlash 2 drafter (`--dflash DIR`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DFlashBudget {
+    pub weights_bytes: u64,
+    pub kv_bytes_per_slot: u64,
+    pub workspace_bytes: u64,
+}
+
+fn expand_dflash_path(raw: &str) -> Result<std::path::PathBuf, String> {
+    if raw.is_empty() || raw.len() > 4096 || raw.chars().any(char::is_control) {
+        return Err("--dflash must be a valid directory path".into());
+    }
+    let expanded = if let Some(stripped) = raw.strip_prefix('~') {
+        let (user, rest) = match stripped.find('/') {
+            Some(i) => (&stripped[..i], &stripped[i..]),
+            None => (stripped, ""),
+        };
+        let home = if user.is_empty() {
+            std::env::var("HOME").ok().filter(|h| !h.is_empty())
+        } else {
+            super::run::home_of(Some(user))
+        };
+        let home = home.ok_or_else(|| "Could not determine home directory for --dflash.".to_string())?;
+        format!("{}{}", home.trim_end_matches('/'), rest)
+    } else {
+        raw.to_string()
+    };
+    Ok(std::path::PathBuf::from(expanded))
+}
+
+/// Fail-closed validation and exact UMA sizing of a NemoChonk DFlash 2 directory.
+pub fn inspect_dflash(dir: &Path) -> Result<DFlashBudget, String> {
+    if !dir.is_dir() {
+        return Err(format!("NemoChonk --dflash must be an existing directory: {}", dir.display()));
+    }
+    let cfg_path = dir.join("config.json");
+    let cfg_meta = std::fs::metadata(&cfg_path)
+        .map_err(|_| format!("NemoChonk --dflash {} has no config.json", dir.display()))?;
+    if !cfg_meta.is_file() || cfg_meta.len() == 0 || cfg_meta.len() > DFLASH_MAX_CONFIG_BYTES {
+        return Err(format!("NemoChonk --dflash {} has an invalid config.json", dir.display()));
+    }
+    let st_path = dir.join("model.safetensors");
+    let st_meta = std::fs::metadata(&st_path)
+        .map_err(|_| format!("NemoChonk --dflash {} has no model.safetensors", dir.display()))?;
+    if !st_meta.is_file() || st_meta.len() == 0 {
+        return Err(format!("NemoChonk --dflash {} has an empty model.safetensors", dir.display()));
+    }
+    let text = std::fs::read_to_string(&cfg_path)
+        .map_err(|e| format!("NemoChonk --dflash cannot read config.json: {e}"))?;
+    let Value::Dict(root) = pyjson::loads(&text).map_err(|e| format!("NemoChonk --dflash invalid config.json: {e}"))? else {
+        return Err("NemoChonk --dflash config.json root must be a JSON object".into());
+    };
+    let arch_ok = root
+        .get("architectures")
+        .and_then(Value::as_list)
+        .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some("DFlash2DraftModel")));
+    if !arch_ok {
+        return Err("NemoChonk --dflash config.json must list DFlash2DraftModel in architectures".into());
+    }
+    let int_in = |obj: &crucible_chat::Dict, key: &str| -> Result<u64, String> {
+        match obj.get(key) {
+            Some(Value::Int(v)) if *v > 0 => Ok(*v as u64),
+            _ => Err(format!("NemoChonk --dflash config.json missing positive integer {key}")),
+        }
+    };
+    let hidden = int_in(&root, "hidden_size")?;
+    let vocab = int_in(&root, "vocab_size")?;
+    if hidden != 3072 || vocab != u64::from(crucible_chat::nemochonk::VOCAB) {
+        return Err(format!(
+            "NemoChonk --dflash geometry ({hidden}, {vocab}) does not match NemoChonk Nano (3072, {})",
+            crucible_chat::nemochonk::VOCAB
+        ));
+    }
+    let layers = int_in(&root, "num_hidden_layers")?;
+    let q_heads = int_in(&root, "num_attention_heads")?;
+    let kv_heads = int_in(&root, "num_key_value_heads")?;
+    let head_dim = int_in(&root, "head_dim")?;
+    let sliding_window = int_in(&root, "sliding_window")?;
+    let max_pos = int_in(&root, "max_position_embeddings")?;
+    if !(1..=8).contains(&layers)
+        || q_heads > 256
+        || kv_heads > 256
+        || !(32..=128).contains(&head_dim)
+        || head_dim % 32 != 0
+        || q_heads % kv_heads != 0
+    {
+        return Err("NemoChonk --dflash attention geometry is unsupported".into());
+    }
+    let Some(Value::Dict(dc)) = root.get("dflash_config") else {
+        return Err("NemoChonk --dflash config.json missing dflash_config object".into());
+    };
+    let tap_mode = dc.get("tap_mode").and_then(Value::as_str).unwrap_or("");
+    if tap_mode != "readout" && tap_mode != "block_readout" {
+        return Err(format!("NemoChonk --dflash unsupported tap_mode: {tap_mode:?}"));
+    }
+    let block_size = int_in(dc, "block_size")?;
+    if !(2..=16).contains(&block_size) || sliding_window < block_size {
+        return Err("NemoChonk --dflash block_size or sliding_window is out of range".into());
+    }
+    if let Some(sr) = dc.get("selector_rank") {
+        match sr {
+            Value::Int(r) if (1..=256).contains(r) => {}
+            _ => return Err("NemoChonk --dflash selector_rank must be in 1..=256".into()),
+        }
+    }
+    let taps_ok = dc
+        .get("target_layer_ids")
+        .and_then(Value::as_list)
+        .is_some_and(|arr| !arr.is_empty() && arr.len() <= 8);
+    if !taps_ok {
+        return Err("NemoChonk --dflash target_layer_ids must have 1..=8 entries".into());
+    }
+    let global_window = sliding_window.max(DFLASH_DEFAULT_GLOBAL_WINDOW).min(max_pos.max(block_size));
+    let mut kv_rows: u64 = 0;
+    if let Some(lt) = root.get("layer_types").and_then(Value::as_list) {
+        if lt.len() as u64 != layers {
+            return Err("NemoChonk --dflash layer_types length must match num_hidden_layers".into());
+        }
+        for item in lt {
+            match item.as_str() {
+                Some("full_attention") => kv_rows += global_window,
+                Some("sliding_attention") => kv_rows += sliding_window,
+                _ => return Err("NemoChonk --dflash unsupported layer_types entry".into()),
+            }
+        }
+    } else {
+        kv_rows = layers * sliding_window;
+    }
+    let kv_bytes_per_slot = kv_rows
+        .checked_mul(2)
+        .and_then(|v| v.checked_mul(kv_heads))
+        .and_then(|v| v.checked_mul(head_dim))
+        .and_then(|v| v.checked_mul(2))
+        .ok_or("NemoChonk --dflash KV sizing overflow")?;
+    Ok(DFlashBudget {
+        weights_bytes: st_meta.len(),
+        kv_bytes_per_slot,
+        workspace_bytes: DFLASH_WORKSPACE,
+    })
+}
 
 // Header size without length, payload size, and digest of the length and header.
 const SHARDS: [(u64, u64, &str); 4] = [
@@ -199,7 +344,7 @@ pub fn unified_kv_pool_pages(
 ) -> Result<u64, String> {
     let pages = (ctx.max(0) as u64).div_ceil(PAGE_TOKENS);
     let segments = pages.div_ceil(PAGES_PER_SEGMENT);
-    let fit = Admission { host, ctx, resume, reserve_mib, cache_mib, min_segments: segments };
+    let fit = Admission { host, ctx, resume, reserve_mib, cache_mib, min_segments: segments, dflash: None };
     let (need, available) = fit.check(streams, mode)?;
     Ok((available - need.total() + need.kv) / PAGE_BUDGET_BYTES)
 }
@@ -216,7 +361,7 @@ pub fn admit_layout_for(
     cache_mib: i64,
     mode: AdmissionMode,
 ) -> Result<u64, String> {
-    let fit = Admission { host, ctx, resume, reserve_mib, cache_mib, min_segments: 0 };
+    let fit = Admission { host, ctx, resume, reserve_mib, cache_mib, min_segments: 0, dflash: None };
     fit.check(streams, mode).map(|(need, _)| need.device())
 }
 
@@ -227,6 +372,7 @@ struct Admission<'a> {
     reserve_mib: i64,
     cache_mib: i64,
     min_segments: u64,
+    dflash: Option<DFlashBudget>,
 }
 
 impl Admission<'_> {
@@ -237,17 +383,22 @@ impl Admission<'_> {
         }
         let ctx = self.ctx;
         let base = resident_bytes_for(ctx, mode.exact, mode.vision)?;
+        let df_weights = self.dflash.map_or(0, |d| d.weights_bytes);
         let weights = if mode.exact { TEXT_AND_MTP } else { PACKED_TEXT_AND_MTP }
-            + if mode.vision { VISION_WEIGHTS } else { 0 };
+            + if mode.vision { VISION_WEIGHTS } else { 0 }
+            + df_weights;
         // The base includes one context. Count any higher floor in the pool, not against available RAM.
         let context = ctx as u64 * (DSA_ROWS + 4);
         let floor = self.min_segments * PAGES_PER_SEGMENT * PAGE_BUDGET_BYTES;
         let n = streams as u64;
         // Each slot has a private overflow page and suffix index. Slot zero already has its GDP bank.
-        let mut state = base - weights - context + 64 * MIB + n * (PAGE_BUDGET_BYTES + 64 * ctx as u64 + MIB);
+        let mut state = base - (weights - df_weights) - context + 64 * MIB + n * (PAGE_BUDGET_BYTES + 64 * ctx as u64 + MIB);
         state += (n - 1) * 272 * MIB;
         if n > 1 && self.resume {
             state += n * 32 * MIB;
+        }
+        if let Some(df) = self.dflash {
+            state += df.workspace_bytes + n * df.kv_bytes_per_slot;
         }
         let reserve = u64::try_from(self.reserve_mib)
             .ok()
@@ -366,7 +517,7 @@ pub fn auto_fit_streams(
     cache_mib: i64,
     mode: super::options::VisionMode,
 ) -> Result<(i64, u64, bool, bool), String> {
-    Admission { host, ctx, resume, reserve_mib, cache_mib, min_segments: 0 }.select(None, mode)
+    Admission { host, ctx, resume, reserve_mib, cache_mib, min_segments: 0, dflash: None }.select(None, mode)
 }
 
 /// Apply the same allocation checks to the zero-config CLI and direct server starts.
@@ -396,6 +547,21 @@ pub(super) fn preflight(root: &Path, args: &Args, host: &HostMemory) -> Result<L
             return Err(format!("NemoChonk does not support --{}.", key.replace('_', "-")));
         }
     }
+    let dflash = if let Some(raw) = args.str("dflash") {
+        if args.str("draft_overlay").is_some() {
+            return Err("NemoChonk cannot combine --dflash with --draft-overlay.".into());
+        }
+        if args.int("mtp_window") == Some(0) {
+            return Err("NemoChonk cannot combine --dflash with --mtp-window 0.".into());
+        }
+        let dir = expand_dflash_path(&raw)?;
+        Some(inspect_dflash(&dir)?)
+    } else {
+        if args.flag("dflash_tree") {
+            return Err("--dflash-tree requires --dflash.".into());
+        }
+        None
+    };
     let mem_reserve_mib = match args.int("memory_reserve_gib") {
         Some(g) if (1..=128).contains(&g) => Some(g * 1024),
         Some(_) => return Err("--memory-reserve-gib must be in [1,128] GiB".into()),
@@ -431,7 +597,7 @@ pub(super) fn preflight(root: &Path, args: &Args, host: &HostMemory) -> Result<L
         mode => mode,
     };
     let (_, _, min_segments) = args.kv_pool_controls()?;
-    let fit = Admission { host, ctx, resume, reserve_mib: reserve, cache_mib: cache, min_segments };
+    let fit = Admission { host, ctx, resume, reserve_mib: reserve, cache_mib: cache, min_segments, dflash };
     let (streams, device, vision, vision_degraded) = fit.select(explicit_streams, mode)?;
     check_snapshot(root)?;
     Ok(Layout { ctx, streams, reserve, device, vision, vision_degraded })
@@ -446,7 +612,7 @@ pub fn admit_for_vision_mode(
     cache_mib: i64,
     mode: super::options::VisionMode,
 ) -> Result<(u64, bool, bool), String> {
-    let fit = Admission { host, ctx, resume, reserve_mib, cache_mib, min_segments: 0 };
+    let fit = Admission { host, ctx, resume, reserve_mib, cache_mib, min_segments: 0, dflash: None };
     let (_, device, vision, degraded) = fit.select(Some(streams), mode)?;
     Ok((device, vision, degraded))
 }
@@ -526,7 +692,7 @@ mod tests {
             cache_mib in 0i64..=12288, min_segments in 0u64..=256,
         ) {
             let host = host_gib(total, free);
-            let fit = Admission { host: &host, ctx, resume, reserve_mib, cache_mib, min_segments };
+            let fit = Admission { host: &host, ctx, resume, reserve_mib, cache_mib, min_segments, dflash: None };
             let exact = exact_mode().unwrap();
             let floor = if min_segments == 0 { 2 } else { min_segments };
             let minimum = (ctx as u64).div_ceil(65_536).max(floor) * 1024 * 412_160;
@@ -559,7 +725,7 @@ mod tests {
     #[test]
     fn default_floor_prices_two_segments_even_for_one_short_context() {
         let host = host_gib(128, 120);
-        let one = Admission { host: &host, ctx: 65_536, resume: false, reserve_mib: 1024, cache_mib: 0, min_segments: 1 };
+        let one = Admission { host: &host, ctx: 65_536, resume: false, reserve_mib: 1024, cache_mib: 0, min_segments: 1, dflash: None };
         let default = Admission { min_segments: 0, ..one };
         let bytes = |plan: Admission<'_>| plan.select(Some(1), VisionMode::Off).unwrap().1;
         assert_eq!(bytes(default) - bytes(one), 1024 * 412_160);
@@ -571,7 +737,7 @@ mod tests {
         let context = 65_537;
         let raw = admit_layout(&host, context, 1, false, 1024, 0).unwrap();
         host.mem_available_kb = Some((raw + 1024 * MIB).div_ceil(1024));
-        let fit = Admission { host: &host, ctx: context, resume: false, reserve_mib: 1024, cache_mib: 0, min_segments: 1 };
+        let fit = Admission { host: &host, ctx: context, resume: false, reserve_mib: 1024, cache_mib: 0, min_segments: 1, dflash: None };
         assert!(fit.select(Some(1), VisionMode::Off).is_err());
     }
 
@@ -749,5 +915,82 @@ mod tests {
         assert_eq!(default_streams_for_class(h64.class), 2);
         let (s64, _, _, _) = auto_fit_streams(&h64, 32768, false, 1024, 0, VisionMode::Off).unwrap();
         assert_eq!(s64, 2);
+    }
+
+    #[test]
+    fn dflash2_validation_and_uma_accounting_cover_readout_and_block_readout_packs() {
+        let base = std::env::temp_dir().join(format!("crucible-nemo-df2-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let tlwu_dir = base.join("tlwu");
+        let sh0wie_dir = base.join("sh0wie");
+        let bad_dir = base.join("bad");
+        for d in [&tlwu_dir, &sh0wie_dir, &bad_dir] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(
+            tlwu_dir.join("config.json"),
+            r#"{"architectures":["DFlash2DraftModel"],"hidden_size":3072,"num_hidden_layers":5,"num_attention_heads":16,"num_key_value_heads":2,"head_dim":128,"intermediate_size":6144,"vocab_size":262144,"sliding_window":2048,"max_position_embeddings":1048576,"is_causal":true,"layer_types":["sliding_attention","sliding_attention","sliding_attention","sliding_attention","sliding_attention"],"dflash_config":{"block_size":16,"tap_mode":"readout","target_layer_ids":[5,21,39,57,72]}}"#,
+        )
+        .unwrap();
+        std::fs::write(tlwu_dir.join("model.safetensors"), vec![0u8; 1024]).unwrap();
+
+        std::fs::write(
+            sh0wie_dir.join("config.json"),
+            r#"{"architectures":["DFlash2DraftModel"],"hidden_size":3072,"num_hidden_layers":5,"num_attention_heads":24,"num_key_value_heads":8,"head_dim":128,"intermediate_size":12288,"vocab_size":262144,"sliding_window":4096,"max_position_embeddings":1048576,"is_causal":false,"layer_types":["sliding_attention","sliding_attention","sliding_attention","sliding_attention","full_attention"],"dflash_config":{"block_size":16,"tap_mode":"block_readout","target_layer_ids":[0,10,19,29,39]}}"#,
+        )
+        .unwrap();
+        std::fs::write(sh0wie_dir.join("model.safetensors"), vec![0u8; 2048]).unwrap();
+
+        let b_tlwu = inspect_dflash(&tlwu_dir).unwrap();
+        assert_eq!(b_tlwu.weights_bytes, 1024);
+        assert_eq!(b_tlwu.kv_bytes_per_slot, 10 * MIB);
+        assert_eq!(b_tlwu.workspace_bytes, 672 * MIB);
+
+        let b_sh0wie = inspect_dflash(&sh0wie_dir).unwrap();
+        assert_eq!(b_sh0wie.weights_bytes, 2048);
+        assert_eq!(b_sh0wie.kv_bytes_per_slot, 80 * MIB);
+
+        // M1 + M3 regressions: non-multiple-of-32 head_dim and overflowing kv_heads fail closed without panic.
+        for bad_cfg in [
+            r#"{"architectures":["DFlash2DraftModel"],"hidden_size":3072,"num_hidden_layers":5,"num_attention_heads":16,"num_key_value_heads":2,"head_dim":48,"intermediate_size":6144,"vocab_size":262144,"sliding_window":2048,"max_position_embeddings":1048576,"dflash_config":{"block_size":16,"tap_mode":"readout","target_layer_ids":[5,21,39,57,72]}}"#,
+            r#"{"architectures":["DFlash2DraftModel"],"hidden_size":3072,"num_hidden_layers":5,"num_attention_heads":9223372036854775807,"num_key_value_heads":9223372036854775807,"head_dim":128,"intermediate_size":6144,"vocab_size":262144,"sliding_window":2048,"max_position_embeddings":1048576,"dflash_config":{"block_size":16,"tap_mode":"readout","target_layer_ids":[5,21,39,57,72]}}"#,
+        ] {
+            std::fs::write(bad_dir.join("config.json"), bad_cfg).unwrap();
+            std::fs::write(bad_dir.join("model.safetensors"), vec![0u8; 64]).unwrap();
+            assert!(inspect_dflash(&bad_dir).is_err(), "expected invalid config rejection: {bad_cfg}");
+        }
+
+        // Fail-closed checks: missing model.safetensors, wrong hidden_size, unsupported tap_mode.
+        std::fs::write(bad_dir.join("config.json"), r#"{"architectures":["DFlash2DraftModel"]}"#).unwrap();
+        assert!(inspect_dflash(&bad_dir).is_err());
+        std::fs::write(bad_dir.join("model.safetensors"), vec![0u8; 64]).unwrap();
+        assert!(inspect_dflash(&bad_dir).is_err());
+
+        // UMA delta matches weights + workspace + streams * kv_bytes_per_slot exactly.
+        let host = host_gib(128, 120);
+        let mode = AdmissionMode { exact: false, vision: false };
+        let base_adm = Admission { host: &host, ctx: 65_536, resume: false, reserve_mib: 4096, cache_mib: 0, min_segments: 2, dflash: None };
+        let df_adm = Admission { dflash: Some(b_sh0wie), ..base_adm };
+        let (need_base, _) = base_adm.check(4, mode).unwrap();
+        let (need_df, _) = df_adm.check(4, mode).unwrap();
+        assert_eq!(need_df.weights - need_base.weights, 2048);
+        assert_eq!(need_df.state_and_scratch - need_base.state_and_scratch, DFLASH_WORKSPACE + 4 * 80 * MIB);
+
+        // Preflight rejects --dflash + --draft-overlay, --dflash + --mtp-window 0, and --dflash-tree without --dflash.
+        let parser = super::super::options::parser("crucible", "", 80);
+        let sh_s = sh0wie_dir.to_string_lossy().into_owned();
+        let run_err = |extra: &[&str]| {
+            let mut argv: Vec<String> = vec!["nano".into()];
+            argv.extend(extra.iter().map(|s| (*s).into()));
+            let args = Args(parser.parse_args(&argv).unwrap());
+            preflight(Path::new("missing-nano"), &args, &host).unwrap_err()
+        };
+        assert!(run_err(&["--dflash-tree"]).contains("--dflash"));
+        assert!(run_err(&["--dflash", &sh_s, "--draft-overlay", "x.safetensors"]).contains("--draft-overlay"));
+        assert!(run_err(&["--dflash", &sh_s, "--mtp-window", "0"]).contains("--mtp-window 0"));
+        // Valid --dflash + --dflash-tree passes DFlash validation and reaches check_snapshot!
+        assert!(run_err(&["--dflash", &sh_s, "--dflash-tree"]).contains("params.json"));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

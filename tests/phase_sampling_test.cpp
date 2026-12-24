@@ -490,8 +490,76 @@ void TestToolSamplingInSpans() {
   }
 }
 
+void TestThinkingDryPhaseOnly() {
+  // Parse thinking_dry via PhaseParser: active ONLY in Phase::Thinking, NEVER in Output or ToolCall.
+  const auto req = ParseServeRequest(
+      R"({"ids":[1,2],"max_tokens":4,"spec":0,"temperature":0.8,"top_k":20,"seed":77,)"
+      R"("thinking_dry":{"multiplier":0.8,"base":1.75,"allowed_length":4,"range":256,"penalty_cap":12.0},)"
+      R"("output_sampling":{"temperature":0.7},"tool_sampling":{"temperature":0.0},)"
+      R"("think_end_id":14,"tool_start_id":15,"tool_end_id":3,"in_thinking":1})",
+      64);
+  assert(req.thinking_sampling.has_value());
+  assert(req.thinking_sampling->DryActive());
+  assert(req.thinking_sampling->dry_multiplier == 0.8);
+  assert(req.thinking_sampling->dry_base == 1.75);
+  assert(req.thinking_sampling->dry_allowed_length == 4);
+  assert(req.thinking_sampling->dry_range == 256);
+  assert(req.thinking_sampling->dry_penalty_cap == 12.0);
+  assert(req.thinking_sampling->temperature == 0.8 && req.thinking_sampling->top_k == 20 &&
+         req.thinking_sampling->seed == 77);
+  // Output and ToolCall phases MUST have dry_multiplier == 0.
+  assert(!req.sampling.DryActive());
+  assert(req.output_sampling.has_value() && !req.output_sampling->DryActive());
+  assert(req.tool_sampling.has_value() && !req.tool_sampling->DryActive());
+  assert(req.Active(req.sampling, sampling::Phase::Thinking).DryActive());
+  assert(!req.Active(req.sampling, sampling::Phase::Output).DryActive());
+  assert(!req.Active(req.sampling, sampling::Phase::ToolCall).DryActive());
+
+  // Reachable drops thinking_sampling immediately once phase leaves Thinking.
+  bool saw_dry_in_think = false, saw_dry_in_output = false, saw_dry_in_tool = false;
+  req.Reachable(req.sampling, sampling::Phase::Thinking, [&](const sampling::Options& o) { saw_dry_in_think |= o.DryActive(); });
+  req.Reachable(req.sampling, sampling::Phase::Output, [&](const sampling::Options& o) { saw_dry_in_output |= o.DryActive(); });
+  req.Reachable(req.sampling, sampling::Phase::ToolCall, [&](const sampling::Options& o) { saw_dry_in_tool |= o.DryActive(); });
+  assert(saw_dry_in_think && !saw_dry_in_output && !saw_dry_in_tool);
+
+  // Validation rejections for thinking_dry.
+  Rejected(R"({"ids":[1],"thinking_dry":{"multiplier":-1},"think_end_id":14,"in_thinking":1})", "dry_multiplier");
+  Rejected(R"({"ids":[1],"thinking_dry":{"base":0.5},"think_end_id":14,"in_thinking":1})", "dry_base");
+  Rejected(R"({"ids":[1],"thinking_dry":{"allowed_length":0},"think_end_id":14,"in_thinking":1})", "dry_allowed_length");
+  Rejected(R"({"ids":[1],"thinking_dry":{"range":99999},"think_end_id":14,"in_thinking":1})", "dry_range");
+  Rejected(R"({"ids":[1],"thinking_dry":{"penalty_cap":99},"think_end_id":14,"in_thinking":1})", "dry_penalty_cap");
+  Rejected(R"({"ids":[1],"thinking_dry":{"unknown":1},"think_end_id":14,"in_thinking":1})", "unknown thinking_dry");
+  Rejected(R"({"ids":[1],"thinking_dry":{"multiplier":0.8,"multiplier":0.9},"think_end_id":14,"in_thinking":1})",
+           "duplicate thinking_dry");
+  Rejected(R"({"ids":[1],"thinking_dry":{"multiplier":0.8},"in_thinking":1})", "think_end_id");
+  Rejected(R"({"ids":[1],"max_tokens":1,"top_logprobs":2,"thinking_dry":{"multiplier":0.8},"think_end_id":14,"in_thinking":1})",
+           "top_logprobs");
+
+  // End-to-end spec=0 == spec=7 == packed16 parity with thinking_dry transitioning across </think>.
+  auto sreq = Request(7, 40);
+  sreq.think_end_id = kThinkEnd;
+  sreq.in_thinking = true;
+  sreq.sampling.temperature = 0.8;
+  sreq.sampling.top_k = 6;
+  sampling::Options td = sreq.sampling;
+  td.dry_multiplier = 1.0;
+  td.dry_base = 1.75;
+  td.dry_allowed_length = 2;
+  td.dry_range = 64;
+  td.dry_penalty_cap = 12.0;
+  sreq.thinking_sampling = td;
+  for (int seed = 1; seed <= 16; ++seed) {
+    sreq.sampling.seed = seed;
+    sreq.thinking_sampling->seed = seed;
+    const auto out0 = RunMode(sreq, 0, kMaxRows);
+    assert(out0 == RunMode(sreq, 7, kMaxRows));
+    assert(out0 == RunMode(sreq, 7, 16));
+  }
+}
+
 void TestReadyField() {
-  assert(BatchReadyOutputSamplingField() == R"(,"output_sampling":1,"tool_sampling":1,"think_moe_top_k_max":32)");
+  assert(BatchReadyOutputSamplingField() ==
+         R"(,"output_sampling":1,"tool_sampling":1,"thinking_dry":1,"think_moe_top_k_max":32)");
 }
 
 }  // namespace
@@ -499,6 +567,7 @@ void TestReadyField() {
 int main() {
   TestProtocolParsing();
   TestActiveSamplingHelper();
+  TestThinkingDryPhaseOnly();
   TestBoundaryTransitionInOneSpan();
   TestSpecInvarianceAcrossModes();
   TestPenaltyContinuityExactness();

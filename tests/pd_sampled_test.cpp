@@ -1,6 +1,9 @@
 // A remote prompt sends the unsampled final row. Check the decoder against
 // local generation at the same seed, including one accepted draft and a correction.
+#include "batch_snapshot_fixture.h"
 #include "batch_mock_engine.h"
+#include "../engine/serve/batch_conversation_cache.h"
+#include "../engine/serve/pd_handoff.h"
 #include <set>
 using namespace crucible;
 
@@ -134,4 +137,30 @@ int main() {
   CheckSampledTurn(request, draws);
   request.sampling.temperature = 0;
   CheckSampledTurn(request, draws);
+
+  // H1 regression: thinking_dry (thinking_sampling) is allowed under --pd-sampled and rejected without it,
+  // while output_sampling and tool_sampling remain rejected on PD.
+  const auto dry_req = ParseServeRequest(
+      R"({"ids":[7,7,1,2,3,6],"temperature":0.7,"spec":0,"max_tokens":3,"thinking_dry":{"multiplier":0.8,"base":1.75,"allowed_length":8,"range":1024,"penalty_cap":12.0},"think_end_id":14,"in_thinking":1})",
+      64);
+  assert(dry_req.thinking_sampling.has_value());
+  pd::Check(dry_req, /*mtp=*/false, /*sampled=*/true);
+  bool rejected_unsampled = false;
+  try { pd::Check(dry_req, /*mtp=*/false, /*sampled=*/false); } catch (const std::runtime_error&) { rejected_unsampled = true; }
+  assert(rejected_unsampled);
+
+  const auto greedy_dry_req = ParseServeRequest(
+      R"({"ids":[7,7,1,2,3,6],"temperature":0,"spec":0,"max_tokens":3,"thinking_dry":{"multiplier":0.8},"think_end_id":14,"in_thinking":1})",
+      64);
+  pd::Check(greedy_dry_req, /*mtp=*/false, /*sampled=*/true);
+  bool rejected_greedy_unsampled = false;
+  try { pd::Check(greedy_dry_req, /*mtp=*/false, /*sampled=*/false); } catch (const std::runtime_error&) { rejected_greedy_unsampled = true; }
+  assert(rejected_greedy_unsampled);
+
+  const auto out_req = ParseServeRequest(
+      R"({"ids":[7,7,1,2,3,6],"temperature":0.7,"spec":0,"max_tokens":3,"output_sampling":{"temperature":0.5},"think_end_id":14,"in_thinking":1})",
+      64);
+  bool rejected_output = false;
+  try { pd::Check(out_req, /*mtp=*/false, /*sampled=*/true); } catch (const std::runtime_error&) { rejected_output = true; }
+  assert(rejected_output);
 }

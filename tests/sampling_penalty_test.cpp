@@ -320,7 +320,240 @@ static void GeneratedHistories() {
   }
 }
 
+static Options DryOptions(double mult = 0.8, double base = 1.75, int allowed = 8, int range = 1024, double cap = 12.0) {
+  Options o;
+  o.dry_multiplier = mult;
+  o.dry_base = base;
+  o.dry_allowed_length = allowed;
+  o.dry_range = range;
+  o.dry_penalty_cap = cap;
+  return o;
+}
+
+// Reference DRY penalty computed directly from output sequence without caching.
+static float RefDryPenalty(std::span<const int> seq, int token, const Options& o) {
+  if (!o.DryActive() || o.dry_penalty_cap <= 0 || o.dry_range <= o.dry_allowed_length) return 0.f;
+  const size_t n = seq.size();
+  const size_t al = size_t(o.dry_allowed_length);
+  const size_t range = size_t(o.dry_range);
+  if (n <= al) return 0.f;
+  const size_t start = n > range ? n - range : 0;
+  int best_len = 0;
+  for (size_t j = start + al - 1; j + 1 < n; ++j) {
+    if (seq[j + 1] != token) continue;
+    size_t k = 0;
+    while (j - k >= start && seq[j - k] == seq[n - 1 - k]) {
+      ++k;
+      if (j < k) break;
+    }
+    if (int(k) >= o.dry_allowed_length && int(k) > best_len) best_len = int(k);
+  }
+  if (best_len < o.dry_allowed_length) return 0.f;
+  const double raw = o.dry_multiplier * std::pow(o.dry_base, double(best_len - o.dry_allowed_length));
+  const double clamped = std::min(o.dry_penalty_cap, raw);
+  return float(std::isfinite(clamped) ? clamped : o.dry_penalty_cap);
+}
+
+static void DryHandComputedAndRanges() {
+  // Validation ranges for DRY options.
+  const double nan = std::nan(""), inf = std::numeric_limits<double>::infinity();
+  for (const double bad : {-0.1, 10.1, nan, inf, -inf}) {
+    Options o = DryOptions(bad);
+    assert(o.Error(16) == "dry_multiplier must be in [0, 10]");
+  }
+  for (const double bad : {0.99, 4.01, nan, inf, -inf}) {
+    Options o = DryOptions(0.8, bad);
+    assert(o.Error(16) == "dry_base must be in [1, 4]");
+  }
+  for (const int bad : {0, -1, 65}) {
+    Options o = DryOptions(0.8, 1.75, bad);
+    assert(o.Error(16) == "dry_allowed_length must be in [1, 64]");
+  }
+  for (const int bad : {-1, 8193}) {
+    Options o = DryOptions(0.8, 1.75, 8, bad);
+    assert(o.Error(16) == "dry_range must be in [0, 8192]");
+  }
+  for (const double bad : {-0.1, 64.1, nan, inf, -inf}) {
+    Options o = DryOptions(0.8, 1.75, 8, 1024, bad);
+    assert(o.Error(16) == "dry_penalty_cap must be in [0, 64]");
+  }
+  Options neutral;
+  assert(!neutral.DryActive() && !neutral.Penalized() && !neutral.HostDraw() && neutral.Error(16).empty());
+  const Options dry = DryOptions(0.8, 1.75, 4, 32, 12.0);
+  assert(dry.DryActive() && !dry.BasePenalized() && dry.Penalized() && dry.HostDraw() && dry.Error(16).empty());
+
+  // Prompt tokens must never trigger DRY penalties; only output tokens match.
+  PenaltyHistory hist(std::vector<int>{1, 2, 3, 4, 5, 1, 2, 3, 4}, 9, 16);
+  std::vector<float> logits{0, 1, 2, 3, 4, 5, 6, 7, 0, 0, 0, 0, 0, 0, 0, 0};
+  std::vector<float> orig = logits;
+  hist.Apply(logits, dry);
+  assert(logits == orig);
+  assert(hist.DryMaxPenalty(dry) == 0.f);
+  assert(!hist.DryMatched(5, dry));
+
+  // Non-repeating output below allowed_length: zero penalty, 0.000000 KL, exact untouched logits.
+  for (int t : {1, 2, 3, 4, 5, 1, 2, 3}) hist.Add(t);
+  hist.Apply(logits, dry);
+  assert(logits == orig);
+  assert(hist.DryMaxPenalty(dry) == 0.f);
+
+  // Suffix [1, 2, 3, 4] of length L=4 matches earlier [1, 2, 3, 4] followed by token 5 ONLY.
+  hist.Add(4);
+  assert(hist.DryMatched(5, dry));
+  for (int t = 0; t < 16; ++t) assert(hist.DryMatched(t, dry) == (t == 5));
+  assert(std::fabs(hist.DryPenalty(5, dry) - 0.8f) < 1e-6f);
+  assert(std::fabs(hist.DryMaxPenalty(dry) - 0.8f) < 1e-6f);
+  hist.Apply(logits, dry);
+  for (int t = 0; t < 16; ++t) {
+    const float want = t == 5 ? orig[5] - 0.8f : orig[t];
+    assert(std::fabs(logits[size_t(t)] - want) < 1e-6f);
+  }
+
+  // Continuing the cycle grows penalty exponentially: L=5 -> 0.8 * 1.75 = 1.40 on token 1.
+  hist.Add(5);
+  assert(std::fabs(hist.DryPenalty(1, dry) - 1.4f) < 1e-5f);
+  // Adding a non-matching branch immediately resets DRY penalty to 0.
+  hist.Add(9);
+  assert(hist.DryMaxPenalty(dry) == 0.f);
+  // Removing token 9 restores exact L=5 penalty on token 1!
+  hist.Remove(9);
+  assert(std::fabs(hist.DryPenalty(1, dry) - 1.4f) < 1e-5f);
+
+  // Overlapping period-1 loop ("dawn" x 7 vs 9 with allowed_length=8): 7 copies untouched, 9 copies penalized.
+  const Options def_dry = DryOptions();  // mult=0.8, base=1.75, AL=8, range=1024, cap=12.0
+  PenaltyHistory dawn(std::vector<int>{0}, 1, 16);
+  for (int i = 0; i < 8; ++i) dawn.Add(7);
+  assert(dawn.DryMaxPenalty(def_dry) == 0.f);  // 8 copies -> max L=7 < 8
+  dawn.Add(7);                                  // 9th copy -> L=8 >= 8 -> penalty 0.8 on token 7
+  assert(std::fabs(dawn.DryPenalty(7, def_dry) - 0.8f) < 1e-6f);
+  for (int i = 0; i < 6; ++i) dawn.Add(7);      // L=14 -> capped at 12.0
+  assert(std::fabs(dawn.DryPenalty(7, def_dry) - 12.0f) < 1e-6f);
+
+  // Fast greedy helper PenaltiesKeepWinner: pure DRY keeps greedy winner even if seen before, unless DRY-matched.
+  assert(PenaltiesKeepWinner(def_dry, dawn, 3));   // unseen, unmatched -> keep
+  dawn.Add(3);                                     // breaks run of 7s; token 3 now has Count(3) == 1
+  assert(dawn.Count(3) == 1 && !dawn.DryMatched(3, def_dry));
+  assert(PenaltiesKeepWinner(def_dry, dawn, 3));   // pure DRY: seen token still keeps winner when not DRY-matched!
+  dawn.Remove(3);
+  assert(!PenaltiesKeepWinner(def_dry, dawn, 7));  // token 7 is DRY-matched -> must fall back!
+  assert(!PenaltiesKeepWinner(def_dry, dawn, 0));  // token 0 always falls back (all-masked sentinel)
+
+  // LIFO rollback of ProvisionalTokens and MatchAccept preserves exact sequence order.
+  {
+    ProvisionalTokens prov(hist);
+    prov.Add(1);
+    prov.Add(2);
+    prov.Add(3);
+    assert(hist.DryMatched(4, dry));
+  }
+  // After LIFO rollback, we are back at suffix ending [..., 1, 2, 3, 4, 5] -> token 1 penalized by 1.4.
+  assert(std::fabs(hist.DryPenalty(1, dry) - 1.4f) < 1e-5f);
+  assert(!hist.DryMatched(4, dry));
+}
+
+// Randomized property test: DRY penalty + Add/Remove rollback + spec > 0 == spec = 0 exact parity.
+static void DrySpecParityProperty() {
+  std::mt19937 rng(20261223);
+  constexpr int vocab = 12;
+  const std::vector<int> prompt{1, 2, 3, 4};
+
+  // 1. Random Add/Remove/Provisional sequences match naive O(W^2) reference exactly.
+  for (int trial = 0; trial < 256; ++trial) {
+    std::vector<int> seq;
+    PenaltyHistory hist(prompt, prompt.size(), vocab);
+    const Options o = DryOptions(
+        0.5 + double(rng() % 5) * 0.25,
+        (trial % 5 == 0) ? 1.0 : 1.25 + double(rng() % 4) * 0.25,
+        2 + int(rng() % 5),
+        8 + int(rng() % 24),
+        3.0 + double(rng() % 10));
+    for (int step = 0; step < 48; ++step) {
+      if (!seq.empty() && rng() % 4 == 0) {
+        hist.Remove(seq.back());
+        seq.pop_back();
+      } else {
+        // Bias toward short repeating motifs to exercise dense DRY hits and overlaps.
+        const int tok = (seq.size() >= 4 && rng() % 2 == 0) ? seq[seq.size() - 1 - (rng() % 4)] : int(rng() % vocab);
+        hist.Add(tok);
+        seq.push_back(tok);
+      }
+      float ref_max = 0.f;
+      for (int t = 0; t < vocab; ++t) {
+        const float rp = RefDryPenalty(seq, t, o);
+        ref_max = std::max(ref_max, rp);
+        assert(std::fabs(hist.DryPenalty(t, o) - rp) < 1e-5f);
+        assert(hist.DryMatched(t, o) == (rp > 0.f));
+      }
+      assert(std::fabs(hist.DryMaxPenalty(o) - ref_max) < 1e-5f);
+
+      // Verify DryMaxPenalty with provisional extra prefix matches pushing those tokens.
+      std::vector<int> extra(rng() % 5);
+      for (int& e : extra) e = int(rng() % vocab);
+      std::vector<int> ext = seq;
+      ext.insert(ext.end(), extra.begin(), extra.end());
+      float ext_max = 0.f;
+      for (int t = 0; t < vocab; ++t) ext_max = std::max(ext_max, RefDryPenalty(ext, t, o));
+      assert(std::fabs(hist.DryMaxPenalty(o, extra) - ext_max) < 1e-5f);
+
+      // Verify Apply and Draw equal Penalized copy for both greedy and sampled.
+      std::vector<float> logits(vocab);
+      for (float& x : logits) x = float(int(rng() % 80) - 40) / 8.f;
+      std::vector<float> expected = logits;
+      for (int t = 0; t < vocab; ++t) expected[size_t(t)] -= RefDryPenalty(seq, t, o);
+      std::vector<float> got = logits;
+      hist.Apply(got, o);
+      for (int t = 0; t < vocab; ++t) assert(std::fabs(got[size_t(t)] - expected[size_t(t)]) < 1e-5f);
+      assert(Draw(logits, o, hist, uint64_t(step)) == FromLogits(expected, o).Ids().front());
+    }
+  }
+
+  // 2. Speculative MatchAccept parity (depth 1, 3, 7) vs serial decoding under pure DRY and combined penalties.
+  for (const double temp : {0.0, 0.8}) {
+    for (const bool with_base : {false, true}) {
+      Options o = DryOptions(0.8, 1.75, 3, 64, 12.0);
+      o.temperature = temp;
+      o.seed = 9001;
+      if (with_base) {
+        o.presence_penalty = 0.3;
+        o.repetition_penalty = 1.1;
+      }
+      std::vector<int> serial = prompt;
+      PenaltyHistory serial_hist(prompt, prompt.size(), 16);
+      for (int i = 0; i < 60; ++i) {
+        const int tok = Draw(ModelRow(serial), o, serial_hist, serial.size());
+        serial.push_back(tok);
+        serial_hist.Add(tok);
+      }
+      for (const int depth : {1, 3, 7}) {
+        std::mt19937 drng{uint32_t(depth * 13 + int(temp * 10) + int(with_base))};
+        std::vector<int> seq = prompt;
+        PenaltyHistory hist(prompt, prompt.size(), 16);
+        while (seq.size() < serial.size()) {
+          std::vector<int> drafts;
+          for (int k = 0; k < depth; ++k) {
+            const size_t at = seq.size() + size_t(k);
+            drafts.push_back(at < serial.size() && drng() % 3 ? serial[at] : int(drng() % 16));
+          }
+          const auto verified = MatchAccept(drafts, &hist, [&](size_t row) {
+            std::vector<int> rows(seq.begin(), seq.end());
+            rows.insert(rows.end(), drafts.begin(), drafts.begin() + ptrdiff_t(row));
+            return Draw(ModelRow(rows), o, hist, rows.size());
+          });
+          for (const int tok : verified) {
+            if (seq.size() == serial.size()) break;
+            seq.push_back(tok);
+            hist.Add(tok);
+          }
+        }
+        assert(seq == serial);
+      }
+    }
+  }
+}
+
 int main() {
+  DryHandComputedAndRanges();
+  DrySpecParityProperty();
   GeneratedHistories();
   PackedGreedyPenalties();
   HandComputed();

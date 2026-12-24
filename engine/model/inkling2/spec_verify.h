@@ -263,7 +263,7 @@ SpecVerifyResult VerifyDraftRows(
     std::vector<int>& added;
     RemoveProvisionalFn& remove_fn;
     ~ProvisionalUndo() {
-      for (int tok : added) remove_fn(tok);
+      for (size_t i = added.size(); i > 0; --i) remove_fn(added[i - 1]);
     }
   } undo{provisional_added, remove_provisional};
 

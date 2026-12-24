@@ -64,6 +64,8 @@ pub struct ServiceOptions {
     pub min_thinking_tokens: i64,
     pub client_request_id_header: String,
     pub end_of_turn_guard: bool,
+    /// Two-stage thinking-only loop guard (Stage 1 DRY logit suppression + Stage 2 close_thinking safety net).
+    pub thinking_loop_guard: bool,
     /// Run a malformed call once more with a call grammar.
     pub tool_call_retry: bool,
     pub model_name: String,
@@ -95,6 +97,7 @@ impl Default for ServiceOptions {
             min_thinking_tokens: 0,
             client_request_id_header: DEFAULT_CLIENT_REQUEST_ID_HEADER.into(),
             end_of_turn_guard: true,
+            thinking_loop_guard: true,
             tool_call_retry: false,
             model_name: String::new(),
             model_aliases: vec![],
@@ -579,10 +582,30 @@ impl Service {
         )
     }
 
+    /// True when the two-stage thinking-only loop guard is active for this request.
+    /// Strictly disabled under `CRUCIBLE_EXACT=1`, `--thinking-loop-guard off`, non-chat, or closed thinking.
+    pub fn thinking_loop_guard_active(&self, request: &Request) -> bool {
+        if !self.opt.thinking_loop_guard || request.kind != "chat" || request.top_logprobs != 0 {
+            return false;
+        }
+        if std::env::var("CRUCIBLE_EXACT").ok().as_deref().map(str::trim) == Some("1") {
+            return false;
+        }
+        let always = self.tokenizer.flag("glm5next") || self.tokenizer.flag("nemochonk");
+        crate::response::opens_thinking(request, always)
+    }
+
     /// Use the same phase markers on initial submissions, continuations and tool-tail extensions.
     pub(crate) fn phase_options(&self, request: &Request, options: &mut Dict) {
         if request.phased() && self.tokenizer.has("think_end_id") {
             options.insert("think_end_id".into(), self.tokenizer.think_end_id());
+        }
+        if self.thinking_loop_guard_active(request) && self.tokenizer.has("think_end_id") {
+            let end_id = self.tokenizer.think_end_id();
+            if matches!(end_id, Value::Int(_)) {
+                options.entry("think_end_id".into()).or_insert(end_id);
+                options.insert("thinking_dry".into(), crate::thinking_loop::thinking_dry_spec());
+            }
         }
         if request.tool_sampling.is_some() {
             if self.tokenizer.has("tool_start_id") {

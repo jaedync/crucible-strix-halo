@@ -37,17 +37,47 @@ class PenaltyHistory {
   void Add(int token) {
     Mark(Checked(token), 0);
     ++count_[size_t(token)];
+    seq_.push_back(token);
+    dry_cache_valid_ = false;
   }
   // Undoes one Add: a draft row that the verify step did not keep.
   void Remove(int token) {
     if (count_[size_t(Checked(token))] == 0) throw std::invalid_argument("penalty history has no such output token");
     --count_[size_t(token)];
+    if (!seq_.empty() && seq_.back() == token) {
+      seq_.pop_back();
+    } else {
+      for (size_t i = seq_.size(); i > 0; --i) {
+        if (seq_[i - 1] == token) {
+          seq_.erase(seq_.begin() + ptrdiff_t(i - 1));
+          break;
+        }
+      }
+    }
+    dry_cache_valid_ = false;
   }
   int Count(int token) const { return count_[size_t(Checked(token))]; }
   bool InPrompt(int token) const { return flags_[size_t(Checked(token))] & kPrompt; }
   // True for a token that the prompt or the output ever held; any other token keeps its logit.
   bool Listed(int token) const {
     return token >= 0 && size_t(token) < flags_.size() && (flags_[size_t(token)] & kListed);
+  }
+  float DryPenalty(int token, const Options& o) const {
+    if (!o.DryActive() || !Active()) return 0.f;
+    EnsureDryCache(o);
+    for (const auto& [id, pen] : dry_penalties_)
+      if (id == token) return pen;
+    return 0.f;
+  }
+  bool DryMatched(int token, const Options& o) const { return DryPenalty(token, o) > 0.f; }
+  float DryMaxPenalty(const Options& o, std::span<const int> extra = {}) const {
+    if (!o.DryActive() || !Active()) return 0.f;
+    if (extra.empty()) {
+      EnsureDryCache(o);
+      return dry_max_;
+    }
+    std::vector<std::pair<int, float>> tmp;
+    return ComputeDryMatches(o, extra, tmp);
   }
   // The penalized logit of a listed token, in float. A finite logit stays finite: the
   // result is clamped to the float range, so no request's options can make a +inf (an error that stops the batch
@@ -64,12 +94,38 @@ class PenaltyHistory {
       logit -= float(o.frequency_penalty) * float(count);
       logit -= float(o.presence_penalty);
     }
+    if (o.DryActive()) logit -= DryPenalty(token, o);
     constexpr float kMax = std::numeric_limits<float>::max();
     return std::isnan(logit) ? raw : std::clamp(logit, -kMax, kMax);  // NaN only from NaN options, which Error refuses
   }
   // Penalizes a logits row in place. mapping: the row's token for each index (a draft head subset); empty is the
   // identity.
   void Apply(std::span<float> logits, const Options& o, std::span<const int> mapping = {}) const {
+    if (!o.BasePenalized() && o.DryActive()) {
+      EnsureDryCache(o);
+      if (!mapping.empty() && mapping.size() != logits.size())
+        throw std::invalid_argument("empty logits or mismatched token mapping");
+      if (dry_penalties_.empty()) return;
+      if (mapping.empty()) {
+        for (const auto& [token, pen] : dry_penalties_) {
+          if (size_t(token) >= logits.size()) throw std::invalid_argument("penalty token is outside the logits row");
+          float& x = logits[size_t(token)];
+          if (!std::isfinite(x)) continue;
+          constexpr float kMax = std::numeric_limits<float>::max();
+          const float v = x - pen;
+          x = std::isnan(v) ? x : std::clamp(v, -kMax, kMax);
+        }
+        return;
+      }
+      for (size_t i = 0; i < logits.size(); ++i) {
+        const float pen = DryPenalty(mapping[i], o);
+        if (pen == 0.f || !std::isfinite(logits[i])) continue;
+        constexpr float kMax = std::numeric_limits<float>::max();
+        const float v = logits[i] - pen;
+        logits[i] = std::isnan(v) ? logits[i] : std::clamp(v, -kMax, kMax);
+      }
+      return;
+    }
     if (mapping.empty()) {
       for (const int token : listed_) {
         if (size_t(token) >= logits.size()) throw std::invalid_argument("penalty token is outside the logits row");
@@ -84,6 +140,71 @@ class PenaltyHistory {
 
  private:
   static constexpr uint8_t kPrompt = 1, kListed = 2;
+  static float ComputeDryValue(int match_len, const Options& o) {
+    if (match_len < o.dry_allowed_length || !o.DryActive() || o.dry_penalty_cap <= 0) return 0.f;
+    const double raw = o.dry_multiplier * std::pow(o.dry_base, double(match_len - o.dry_allowed_length));
+    const double clamped = std::min(o.dry_penalty_cap, raw);
+    return !std::isfinite(clamped) ? float(o.dry_penalty_cap) : float(std::max(0.0, clamped));
+  }
+  static int DryCapLength(const Options& o) {
+    if (!o.DryActive() || o.dry_penalty_cap <= 0 || o.dry_range <= 0) return 0;
+    if (o.dry_multiplier >= o.dry_penalty_cap || o.dry_base <= 1.0) return o.dry_allowed_length;
+    const double steps = std::ceil(std::log(o.dry_penalty_cap / o.dry_multiplier) / std::log(o.dry_base));
+    const int cap_len = o.dry_allowed_length + int(std::min<double>(double(o.dry_range), std::max(0.0, steps) + 1.0));
+    return std::min(cap_len, o.dry_range);
+  }
+  float ComputeDryMatches(const Options& o, std::span<const int> extra,
+                          std::vector<std::pair<int, float>>& out) const {
+    out.clear();
+    const size_t n = seq_.size() + extra.size();
+    if (!o.DryActive() || o.dry_penalty_cap <= 0 || o.dry_allowed_length < 1 || o.dry_range <= o.dry_allowed_length)
+      return 0.f;
+    const size_t al = size_t(o.dry_allowed_length);
+    const size_t range = size_t(o.dry_range);
+    if (n <= al) return 0.f;
+    const size_t window_start = n > range ? n - range : 0;
+    const size_t first_j = window_start + al - 1;
+    if (first_j + 1 >= n) return 0.f;
+    const size_t cap_len = size_t(DryCapLength(o));
+    const auto at = [&](size_t idx) -> int { return idx < seq_.size() ? seq_[idx] : extra[idx - seq_.size()]; };
+    const int last_tok = at(n - 1);
+    const int al_tok = at(n - al);
+    float max_pen = 0.f;
+    for (size_t j = first_j; j + 1 < n; ++j) {
+      if (at(j) != last_tok) continue;
+      if (al > 1 && at(j - al + 1) != al_tok) continue;
+      const size_t max_k = std::min(cap_len, j - window_start + 1);
+      size_t k = 1;
+      while (k < max_k && at(j - k) == at(n - 1 - k)) ++k;
+      if (k < al) continue;
+      const int cont = at(j + 1);
+      const float pen = ComputeDryValue(int(k), o);
+      if (pen <= 0.f) continue;
+      max_pen = std::max(max_pen, pen);
+      bool updated = false;
+      for (auto& [id, cur] : out) {
+        if (id == cont) {
+          cur = std::max(cur, pen);
+          updated = true;
+          break;
+        }
+      }
+      if (!updated) out.emplace_back(cont, pen);
+    }
+    return max_pen;
+  }
+  void EnsureDryCache(const Options& o) const {
+    if (dry_cache_valid_ && dry_c_mult_ == o.dry_multiplier && dry_c_base_ == o.dry_base &&
+        dry_c_al_ == o.dry_allowed_length && dry_c_range_ == o.dry_range && dry_c_cap_ == o.dry_penalty_cap)
+      return;
+    dry_max_ = ComputeDryMatches(o, {}, dry_penalties_);
+    dry_c_mult_ = o.dry_multiplier;
+    dry_c_base_ = o.dry_base;
+    dry_c_al_ = o.dry_allowed_length;
+    dry_c_range_ = o.dry_range;
+    dry_c_cap_ = o.dry_penalty_cap;
+    dry_cache_valid_ = true;
+  }
   int Checked(int token) const {
     if (token < 0 || size_t(token) >= count_.size()) throw std::invalid_argument("penalty token is outside the vocabulary");
     return token;
@@ -98,6 +219,12 @@ class PenaltyHistory {
   std::vector<int32_t> count_;
   std::vector<uint8_t> flags_;
   std::vector<int> listed_;  // the listed tokens, in first-seen order
+  std::vector<int> seq_;     // generated output sequence for exact DRY suffix matching & LIFO rollback
+  mutable std::vector<std::pair<int, float>> dry_penalties_;
+  mutable float dry_max_ = 0.f;
+  mutable double dry_c_mult_ = 0.0, dry_c_base_ = 0.0, dry_c_cap_ = 0.0;
+  mutable int dry_c_al_ = 0, dry_c_range_ = 0;
+  mutable bool dry_cache_valid_ = false;
 };
 
 // The history of a request: inactive (no memory) for neutral options.
@@ -270,7 +397,10 @@ class ProvisionalTokens {
   explicit ProvisionalTokens(PenaltyHistory& history) : history_(history) {}
   ProvisionalTokens(const ProvisionalTokens&) = delete;
   ProvisionalTokens& operator=(const ProvisionalTokens&) = delete;
-  ~ProvisionalTokens() { for (const int token : added_) history_.Remove(token); }
+  ~ProvisionalTokens() {
+    // Undo in reverse (LIFO) order so DRY output sequence rollback stays exact and O(1).
+    for (size_t i = added_.size(); i > 0; --i) history_.Remove(added_[i - 1]);
+  }
   void Add(int token) {
     if (!history_.Active()) return;
     history_.Add(token);
@@ -295,7 +425,7 @@ std::vector<int> MatchAccept(std::span<const int> drafts, PenaltyHistory* histor
     size_t count = 0;
     ~MatchedPrefix() {
       if (history)
-        for (size_t i = 0; i < count; ++i) history->Remove(drafts[i]);
+        for (size_t i = count; i > 0; --i) history->Remove(drafts[i - 1]);
     }
   } prefix{history && history->Active() ? history : nullptr, drafts};
   std::vector<int> verified;
@@ -315,9 +445,12 @@ std::vector<int> MatchAccept(std::span<const int> drafts, PenaltyHistory* histor
 // The winner must be unaffected, including by earlier accepted drafts. Token 0 is also the device result
 // for an all-masked row, which must still reach Draw and report an error.
 inline bool PenaltiesKeepWinner(const Options& o, const PenaltyHistory& history, int token) {
-  return token > 0 && o.temperature == 0 && o.presence_penalty >= 0 && o.frequency_penalty >= 0 &&
-         o.repetition_penalty >= 1 && history.Active() && history.Count(token) == 0 &&
-         (o.repetition_penalty == 1 || !history.InPrompt(token));
+  if (!(token > 0 && o.temperature == 0 && o.presence_penalty >= 0 && o.frequency_penalty >= 0 &&
+        o.repetition_penalty >= 1 && o.dry_multiplier >= 0 && history.Active()))
+    return false;
+  if (o.DryActive() && history.DryMatched(token, o)) return false;
+  if (!o.BasePenalized()) return true;
+  return history.Count(token) == 0 && (o.repetition_penalty == 1 || !history.InPrompt(token));
 }
 
 // Compact per-row candidate packet produced by the GPU top-k shortlist selector.
@@ -344,7 +477,8 @@ using ShortlistPackets = std::span<const ShortlistPacket>;
 
 inline bool CanPenaltyShortlist(const Options& o) {
   return o.temperature > 0 && o.top_k > 0 && o.top_k <= kShortlistMaxK &&
-         o.presence_penalty >= 0 && o.frequency_penalty >= 0 && o.repetition_penalty >= 1;
+         o.presence_penalty >= 0 && o.frequency_penalty >= 0 && o.repetition_penalty >= 1 &&
+         o.dry_multiplier >= 0;
 }
 
 // Proposed GPU cutoff margin for non-increasing penalties. For pure presence_penalty
@@ -356,35 +490,56 @@ inline float PenaltyShortlistMargin(const Options& o) {
   float m = float(o.presence_penalty);
   if (o.frequency_penalty > 0) m += float(o.frequency_penalty) * 2.f;
   if (o.repetition_penalty > 1) m += 2.f;
-  return std::min(4.f, m);
+  m = std::min(4.f, m);
+  if (o.DryActive()) m += float(o.dry_penalty_cap);
+  return m;
+}
+
+// History-aware cutoff margin: adds 0.0f for DRY on non-repeating steps, or the exact max active
+// DRY penalty (including provisional draft tokens in `extra`) on repeating rescue steps.
+inline float PenaltyShortlistMargin(const Options& o, const PenaltyHistory& history,
+                                    std::span<const int> extra = {}) {
+  if (!CanPenaltyShortlist(o)) return 0.f;
+  float m = float(o.presence_penalty);
+  if (o.frequency_penalty > 0) m += float(o.frequency_penalty) * 2.f;
+  if (o.repetition_penalty > 1) m += 2.f;
+  m = std::min(4.f, m);
+  if (o.DryActive() && history.Active()) m += history.DryMaxPenalty(o, extra);
+  return m;
 }
 
 inline void FillShortlistRowSpec(ShortlistRowSpecs& specs, int row, const Options& active,
-                                 const std::optional<Options>& output, bool may_switch_phase) {
+                                 const std::optional<Options>& output, bool may_switch_phase,
+                                 const PenaltyHistory* history = nullptr, std::span<const int> extra = {}) {
   if (row < 0 || row >= kShortlistMaxRows) return;
   uint8_t k = 0;
   float margin = 0.f;
+  const auto margin_of = [&](const Options& o) {
+    return history ? PenaltyShortlistMargin(o, *history, extra) : PenaltyShortlistMargin(o);
+  };
   if (CanPenaltyShortlist(active)) {
     k = uint8_t(active.top_k);
-    margin = PenaltyShortlistMargin(active);
+    margin = margin_of(active);
   }
   if (may_switch_phase && output && CanPenaltyShortlist(*output)) {
     k = std::max(k, uint8_t(output->top_k));
-    margin = std::max(margin, PenaltyShortlistMargin(*output));
+    margin = std::max(margin, margin_of(*output));
   }
   specs.k[row] = k;
   specs.margin[row] = margin;
 }
 
 inline void FillPhaseShortlist(ShortlistRowSpecs& specs, int row, const Options& base,
-                              const Phases& phases, Phase phase) {
+                              const Phases& phases, Phase phase,
+                              const PenaltyHistory* history = nullptr, std::span<const int> extra = {}) {
   if (row < 0 || row >= kShortlistMaxRows) return;
   specs.k[row] = 0;
   specs.margin[row] = 0;
   phases.Reachable(base, phase, [&](const Options& o) {
     if (!CanPenaltyShortlist(o)) return;
     specs.k[row] = std::max(specs.k[row], uint8_t(o.top_k));
-    specs.margin[row] = std::max(specs.margin[row], PenaltyShortlistMargin(o));
+    const float m = history ? PenaltyShortlistMargin(o, *history, extra) : PenaltyShortlistMargin(o);
+    specs.margin[row] = std::max(specs.margin[row], m);
   });
 }
 

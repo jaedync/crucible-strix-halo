@@ -405,6 +405,17 @@ fn hy4_start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Family, Ear
     }
     match family_id {
         FamilyId::NemoChonk => {
+            if let Some(dflash_raw) = args.str("dflash") {
+                let dflash = m.expanduser(&dflash_raw).map_err(Flow::Raise)?;
+                if dflash.is_empty() || dflash.len() > 4096 || dflash.chars().any(char::is_control) {
+                    return Err(m.error("--dflash must be an existing directory"));
+                }
+                let dflash_fs = m.fs(&dflash);
+                if !dflash_fs.is_dir() {
+                    return Err(m.error("--dflash must be an existing directory"));
+                }
+                args.set("dflash", Arg::Str(normalize_path(&dflash_fs.to_string_lossy())));
+            }
             // Direct crucible-server starts bypass zero_config. Check the final options and current free memory too.
             let meminfo =
                 std::fs::read_to_string("/proc/meminfo").map_err(|e| m.error(&format!("/proc/meminfo: {e}")))?;
@@ -639,11 +650,19 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
     if args.get("interleave_min_rows").is_none() {
         args.set("interleave_min_rows", Arg::Int(INTERLEAVE_MIN_ROWS));
     }
-    let room = args.str("thinking_answer_room").unwrap_or_default();
-    let room_count = (room != "auto").then(|| decimal(&room)).flatten();
-    if room != "auto" && room_count.is_none_or(|n| n > 262144) {
-        return Err(m.error("--thinking-answer-room must be auto or a token count in [0,262144]"));
-    }
+    let exact_mode = m.s.env("CRUCIBLE_EXACT").is_some_and(|v| v.trim() == "1");
+    let room_count = match args.str("thinking_answer_room") {
+        None => exact_mode.then_some(0),
+        Some(room) if room == "auto" => None,
+        Some(room) => {
+            let n = decimal(&room);
+            if n.is_none_or(|v| v > 262144) {
+                return Err(m.error("--thinking-answer-room must be auto or a token count in [0,262144]"));
+            }
+            n
+        }
+    };
+    let thinking_loop_guard = !exact_mode && args.str("thinking_loop_guard").as_deref() == Some("on");
     let count_text = args.str("default_max_tokens").unwrap_or_default();
     let count = if count_text == MAX_ALL {
         Field::Max
@@ -799,7 +818,9 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
         let max_tree = caps.dflash_tree_max_streams;
         let ok = max_tree > 0 && args.str("dflash").is_some() && streams.is_some_and(|s| (1..=max_tree).contains(&s));
         if !ok {
-            return Err(m.error("--dflash-tree requires Inkling 2 (--streams 1) or Muse-Glimmer (--streams 1..8) with --dflash"));
+            return Err(m.error(
+                "--dflash-tree requires Inkling 2 (--streams 1), Muse-Glimmer (--streams 1..8), or NemoChonk (--streams 1..8) with --dflash",
+            ));
         }
     }
     if (short_streams != 0 || short_ctx != 0)
@@ -1325,6 +1346,7 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
         min_thinking,
         stream_tool_calls: args.str("stream_tool_calls").as_deref() == Some("on"),
         end_of_turn_guard: args.str("end_of_turn_guard").as_deref() == Some("on"),
+        thinking_loop_guard,
         tool_call_retry: args.flag("tool_call_retry"),
         max_requests_per_client: args.int("max_requests_per_client").unwrap_or(0),
         allowed_hosts,
@@ -1449,6 +1471,7 @@ struct Plan {
     min_thinking: i64,
     stream_tool_calls: bool,
     end_of_turn_guard: bool,
+    thinking_loop_guard: bool,
     tool_call_retry: bool,
     max_requests_per_client: i64,
     allowed_hosts: Option<crate::hosts::Allowed>,
@@ -1513,6 +1536,7 @@ impl Plan {
             "clamp_max_tokens" => self.clamp_max_tokens,
             "stream_tool_calls" => self.stream_tool_calls,
             "end_of_turn_guard" => self.end_of_turn_guard,
+            "thinking_loop_guard" => self.thinking_loop_guard,
             "tool_call_retry" => self.tool_call_retry,
             "extend_tool_tails" => self.extend_tool_tails,
             "lenient_fields" => self.lenient_fields,
@@ -1656,6 +1680,7 @@ fn serve<S: Startup>(
         .kw("min_thinking_tokens", A::int(p.min_thinking))
         .kw("stream_tool_calls", A::bool(p.stream_tool_calls))
         .kw("end_of_turn_guard", A::bool(p.end_of_turn_guard))
+        .kw("thinking_loop_guard", A::bool(p.thinking_loop_guard))
         .kw("tool_call_retry", A::bool(p.tool_call_retry))
         .kw("max_requests_per_client", A::int(p.max_requests_per_client))
         .kw("vision", obj(&vision))
@@ -2219,6 +2244,7 @@ mod tests {
         engine_options: Vec<String>,
         updates_disabled: Option<bool>,
         answer_room: Option<i64>,
+        thinking_loop_guard: Option<bool>,
         tool_call_retry: Option<bool>,
         cache_mib: Option<i64>,
         max_temp: Option<i64>,
@@ -2243,6 +2269,7 @@ mod tests {
                 engine_options: Vec::new(),
                 updates_disabled: None,
                 answer_room: None,
+                thinking_loop_guard: None,
                 tool_call_retry: None,
                 cache_mib: None,
                 max_temp: None,
@@ -2346,6 +2373,9 @@ mod tests {
             if let Some(A::V(Value::Int(v))) = call.get("thinking_answer_room") {
                 self.answer_room = Some(*v);
             }
+            if let Some(A::V(Value::Bool(v))) = call.get("thinking_loop_guard") {
+                self.thinking_loop_guard = Some(*v);
+            }
             if let Some(A::V(Value::Bool(v))) = call.get("tool_call_retry") {
                 self.tool_call_retry = Some(*v);
             }
@@ -2400,9 +2430,24 @@ mod tests {
 
     #[test]
     fn opt_in_answer_room() {
-        assert_eq!(startup_options(&[], &[]).answer_room, Some(0));
+        assert_eq!(startup_options(&[], &[]).answer_room, None);
+        assert_eq!(startup_options(&[], &[("CRUCIBLE_EXACT", "1")]).answer_room, Some(0));
+        assert_eq!(startup_options(&["--thinking-answer-room", "0"], &[]).answer_room, Some(0));
         assert_eq!(startup_options(&["--thinking-answer-room", "128"], &[]).answer_room, Some(128));
         assert_eq!(startup_options(&["--thinking-answer-room", "auto"], &[]).answer_room, None);
+        assert_eq!(startup_options(&["--thinking-answer-room", "auto"], &[("CRUCIBLE_EXACT", "1")]).answer_room, None);
+    }
+
+    #[test]
+    fn thinking_loop_guard_defaults_and_exact_bypass() {
+        assert_eq!(startup_options(&[], &[]).thinking_loop_guard, Some(true));
+        assert_eq!(startup_options(&["--thinking-loop-guard", "off"], &[]).thinking_loop_guard, Some(false));
+        assert_eq!(startup_options(&["--thinking-loop-guard", "on"], &[]).thinking_loop_guard, Some(true));
+        assert_eq!(startup_options(&[], &[("CRUCIBLE_EXACT", "1")]).thinking_loop_guard, Some(false));
+        assert_eq!(
+            startup_options(&["--thinking-loop-guard", "on"], &[("CRUCIBLE_EXACT", "1")]).thinking_loop_guard,
+            Some(false)
+        );
     }
 
     #[test]
@@ -3824,6 +3869,7 @@ mod tests {
             min_thinking: 256,
             stream_tool_calls: true,
             end_of_turn_guard: true,
+            thinking_loop_guard: true,
             tool_call_retry: false,
             max_requests_per_client: 0,
             allowed_hosts: Some(vec![("private-proxy.internal".into(), Some("8443".into()))]),

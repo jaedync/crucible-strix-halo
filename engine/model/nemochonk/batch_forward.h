@@ -388,4 +388,253 @@ inline void Network::DecodeBatch(std::span<const DecodeRow> rows,const AcceptRow
   CommitBatch(rows,windows);
   scope.Publish();
 }
+
+inline void Network::DecodeBatchWide(std::span<const DecodeRow> rows, const AcceptWideRows& accept) {
+  if (!dflash_gpu_) return Model::DecodeBatchWide(rows, accept);
+  const int decode_tap_off = PassRows();
+
+  // Single-stream DFlash2 (supports M = 1..16, both linear and --dflash-tree, exact and fast!).
+  if (rows.size() == 1) {
+    const auto& r = rows.front();
+    Require(r.slot >= 0 && r.slot < kMaxSlots && slots_[r.slot] && r.pos > 0 && r.pos < cap_,
+            "invalid DFlash2 slot");
+    Select(r.slot);
+    std::vector<int> input{r.token};
+    DFlashTreeFork fork{};
+    if (!r.lookup.empty()) {
+      input.insert(input.end(), r.lookup.begin(), r.lookup.end());
+    } else if (r.depth > 0 && r.pos <= cap_ - 2 && r.pos <= dflash_geom_.max_context - dflash_geom_.block_size) {
+      const int max_d = std::min({r.depth, dflash_geom_.Proposals(), cap_ - r.pos - 1});
+      if (max_d > 0) {
+        DraftDFlash2One(r.slot, r.token, r.pos, max_d, r.route.top_k, /*allow_tree=*/true, input, fork);
+      }
+    }
+    const int M = int(input.size());
+    const bool use_wide = (M > kLookupRows) || (exact_ && fork.Branched());
+    struct VerifyGuard {
+      Network& net;
+      ~VerifyGuard() {
+        net.dflash_capture_taps_ = false;
+        net.dflash_tap_row_offset_ = 0;
+        net.dflash_wide_verify_ = false;
+        net.dflash_wide_fork_ = {};
+        net.fork_ = {};
+        net.verifying_ = false;
+        net.gdp_mapped_verify_ = false;
+      }
+    } vguard{*this};
+
+    dflash_capture_taps_ = true;
+    dflash_tap_row_offset_ = decode_tap_off;
+    verifying_ = (M > 1);
+    if (use_wide) {
+      dflash_wide_verify_ = true;
+      dflash_wide_fork_ = fork;
+    } else if (fork.Branched()) {
+      fork_ = NarrowDFlashFork(fork);
+    }
+
+    struct RestoreDump {
+      Network& n;
+      uint64_t mask;
+      bool active;
+      ~RestoreDump() {
+        if (active) n.dump_thinking_mask_ = mask;
+      }
+    } dump_restore{*this, dump_thinking_mask_, route_dump_.Enabled()};
+    if (route_dump_.Enabled()) dump_thinking_mask_ = r.thinking ? ~uint64_t(0) : 0ull;
+
+    RouteDumpBufferScope dump_scope(*this, RouteDumpActive() && M > 1);
+    auto run_target = [&] { Target(input, r.pos, M); };
+    if (!r.route.NonNative()) run_target();
+    else WithRoutes({&r.route, 1}, run_target);
+
+    const int end = accept(0, 0, input, fork);
+    Require(end >= 1 && end <= M, "invalid DFlash2 committed window");
+    const int last = end - 1;
+    int8_t path_buf[dflash::kBlockRows];
+    const int depth = fork.Path(last, path_buf);
+    const int kept = depth + 1;
+    if (dump_scope.active) {
+      std::array<int, dflash::kBlockRows> committed_rows{};
+      for (int d = 0; d <= depth; ++d) committed_rows[size_t(d)] = int(path_buf[d]);
+      dump_scope.Flush(std::span<const int>(committed_rows.data(), size_t(kept)));
+    }
+    // Compact lateral accepted path rows in topological order (src >= d always).
+    float* logit_base = dflash_wide_logits_ ? Scores() : a_->logits;
+    for (int d = 1; d <= depth; ++d) {
+      const int src = int(path_buf[d]);
+      if (src == d) continue;
+      for (int j = 0; j < kDsa; ++j) slot_->kv[j].Promote(r.pos + d, r.pos + src);
+      Buffer::Copy(a_->hidden + d * kWidth, a_->hidden + src * kWidth, kWidth * sizeof(float));
+      if (screened_) Buffer::Copy(Screen()->hidden + d * kWidth, Screen()->hidden + src * kWidth, kWidth * sizeof(float));
+      Buffer::Copy(logit_base + d * kVocab, logit_base + src * kVocab, kVocab * sizeof(float));
+      if (slot_->race.temperature > 0) packets_[d] = packets_[src];
+      else selected_[d] = selected_[src];
+      host_.clear();
+    }
+    logit_rows_ = kept;
+    if (M > 1) {
+      if (use_wide) {
+        dflash2_gpu::LaunchWideGdpAccept(reinterpret_cast<float*>(slot_->live.Data()), dflash_gpu_->WideGdpSaved(),
+                                         last, fork, nullptr);
+      } else if (gdp_mapped_verify_) {
+        slot_->gdp_map.Commit(kept, last, fork_);
+      } else {
+        gpu::Accept(slot_->live.Data(), slot_->saved.Data(), kept, last, fork_);
+      }
+    }
+    if (!exact_ && slot_->prior.Data()) {
+      Buffer::Copy(slot_->prior.Data(), logit_base + depth * kVocab, kVocab * sizeof(float));
+      slot_->prior_valid = true;
+    }
+    Buffer::Copy(slot_->Anchor(), a_->hidden + depth * kWidth, kWidth * sizeof(float));
+    dflash_gpu_->CommitCapturedPath(r.slot, decode_tap_off, path_buf, kept, r.pos);
+    CheckLaunch();
+    return;
+  }
+
+  // Multi-stream batched DFlash2 (C = 2..8): ONE batched draft pass amortizes drafter & head weights by C!
+  Require(!rows.empty() && rows.size() <= kMaxSlots && metadata_.Data(), "invalid batched DFlash2 slots");
+  gpu::Windows windows{};
+  unsigned used = 0;
+  std::vector<size_t> draft_row_indices;
+  std::vector<dflash2_gpu::BatchSlotDesc> draft_descs;
+  int max_route_k = kTop;
+  draft_row_indices.reserve(rows.size());
+  draft_descs.reserve(rows.size());
+
+  for (size_t i = 0; i < rows.size(); ++i) {
+    const auto& r = rows[i];
+    Require(r.slot >= 0 && r.slot < kMaxSlots && slots_[r.slot] && !(used & (1u << r.slot)) &&
+                r.pos > 0 && r.pos < cap_,
+            "invalid batched DFlash2 slot window");
+    used |= 1u << r.slot;
+    max_route_k = std::max(max_route_k, r.route.top_k);
+    auto& w = windows[i];
+    w.input[0] = r.token;
+    w.count = 1;
+    if (!r.lookup.empty()) {
+      const int n = std::min<int>(int(r.lookup.size()), std::min(kLookupRows - 1, cap_ - r.pos - 1));
+      std::copy_n(r.lookup.begin(), n, w.input + 1);
+      w.count += n;
+    } else if (r.depth > 0 && r.pos <= cap_ - 2 && r.pos <= dflash_geom_.max_context - dflash_geom_.block_size) {
+      const int max_d = std::min({r.depth, kLookupRows - 1, dflash_geom_.Proposals(), cap_ - r.pos - 1});
+      if (max_d > 0) {
+        draft_row_indices.push_back(i);
+        draft_descs.push_back(dflash_gpu_->MakeSlotDesc(r.slot, r.token, r.pos, max_d, slots_[r.slot]->race.temperature,
+                                                        slots_[r.slot]->race.seed, DFlashSlotPrior(r.slot)));
+      }
+    }
+  }
+
+  if (!draft_descs.empty()) {
+    std::vector<dflash2_gpu::DraftLinearOut> batch_out;
+    DraftDFlash2Batch(draft_descs, max_route_k, batch_out);
+    for (size_t bi = 0; bi < draft_row_indices.size(); ++bi) {
+      auto& w = windows[draft_row_indices[bi]];
+      const int max_d = draft_descs[bi].max_d;
+      const int n = std::clamp(batch_out[bi].count, 0, std::min(max_d, kLookupRows - 1));
+      for (int j = 0; j < n; ++j) w.input[1 + j] = batch_out[bi].tokens[j];
+      w.count = 1 + n;
+    }
+  }
+
+  gpu::Pass p{};
+  for (size_t i = 0; i < rows.size(); ++i) {
+    const auto& r = rows[i];
+    auto& w = windows[i];
+    auto& s = *slots_[r.slot];
+    w.first = p.count;
+    p.verify |= w.count > 1;
+    if (exact_) MaterializeLive(s);
+    p.gdp[p.sequences++] = {reinterpret_cast<float*>(s.live.Data()), reinterpret_cast<float*>(s.saved.Data()),
+                            w.first, w.count, s.gdp_map};
+    for (int j = 0; j < w.count; ++j) {
+      for (int l = 0; l < kDsa; ++l) p.attention[l].Add(s.kv[l], r.pos + j);
+      p.Append(w.input[j], r.pos + j, s.race);
+    }
+  }
+
+  PassScope scope(pass_, logit_rows_, p, &batch_ablate_active_, &batch_stock_mask_);
+  if (ablation_active_) {
+    if (!ablate_request_mode_) {
+      batch_ablate_active_ = true;
+      batch_stock_mask_ = 0;
+    } else {
+      std::vector<bool> row_ablate;
+      row_ablate.reserve(size_t(p.count));
+      for (size_t i = 0; i < rows.size(); ++i) {
+        const bool on = slots_[rows[i].slot]->ablate;
+        for (int j = 0; j < windows[i].count; ++j) row_ablate.push_back(on);
+      }
+      batch_stock_mask_ = BuildBatchStockMask(row_ablate, batch_ablate_active_);
+    }
+  }
+  Buffer::Upload(DevicePass(), &p, sizeof(p));
+
+  struct BatchTapGuard {
+    Network& n;
+    ~BatchTapGuard() {
+      n.dflash_capture_taps_ = false;
+      n.dflash_tap_row_offset_ = 0;
+    }
+  } btguard{*this};
+  dflash_capture_taps_ = true;
+  dflash_tap_row_offset_ = decode_tap_off;
+
+  struct RestoreBatchDump {
+    Network& n;
+    uint64_t mask;
+    bool active;
+    ~RestoreBatchDump() {
+      if (active) {
+        n.dump_thinking_mask_ = mask;
+        n.dump_batch_slots_.clear();
+      }
+    }
+  } dump_guard{*this, dump_thinking_mask_, route_dump_.Enabled()};
+  if (route_dump_.Enabled()) {
+    uint64_t mask = 0;
+    dump_batch_slots_.clear();
+    dump_batch_slots_.reserve(size_t(p.count));
+    for (size_t i = 0; i < rows.size(); ++i) {
+      for (int j = 0; j < windows[i].count; ++j) {
+        const int row_idx = windows[i].first + j;
+        if (rows[i].thinking && row_idx < 64) mask |= uint64_t(1) << row_idx;
+        dump_batch_slots_.push_back(uint16_t(rows[i].slot));
+      }
+    }
+    dump_thinking_mask_ = mask;
+  }
+
+  RouteDumpBufferScope dump_scope(*this, RouteDumpActive() && p.verify);
+  auto target = [&] { Target({p.tokens, size_t(p.count)}, 0, p.count); };
+  if (std::any_of(rows.begin(), rows.end(), [](const auto& r) { return r.route.NonNative(); })) {
+    std::array<MoeRoute, gpu::kBatchRows> routes;
+    for (size_t i = 0; i < rows.size(); ++i)
+      std::fill_n(routes.begin() + windows[i].first, windows[i].count, rows[i].route);
+    WithRoutes(std::span(routes).first(p.count), target);
+  } else {
+    target();
+  }
+  for (size_t i = 0; i < rows.size(); ++i) {
+    auto& w = windows[i];
+    w.kept = accept(int(i), w.first, {w.input, size_t(w.count)}, {});
+    Require(w.kept > 0 && w.kept <= w.count, "invalid batched DFlash2 committed row count");
+  }
+  if (dump_scope.active) {
+    std::vector<int> committed_rows;
+    committed_rows.reserve(size_t(p.count));
+    for (size_t i = 0; i < rows.size(); ++i) {
+      for (int j = 0; j < windows[i].kept; ++j) committed_rows.push_back(windows[i].first + j);
+    }
+    dump_scope.Flush(committed_rows);
+  }
+  CommitBatch(rows, windows);
+  for (size_t i = 0; i < rows.size(); ++i) {
+    dflash_gpu_->CommitCapturedLinear(rows[i].slot, decode_tap_off + windows[i].first, windows[i].kept, rows[i].pos);
+  }
+  scope.Publish();
+}
 }  // namespace crucible::nemochonk

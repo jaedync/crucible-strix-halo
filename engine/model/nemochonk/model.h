@@ -41,6 +41,12 @@ inline int BatchProposeDepth(int requested, int active, bool exact) {
   return requested<cap ? requested : cap;
 }
 
+// Multi-slot DFlash2 depth per active decoder so active * (1 + depth) <= kPackedRows (32).
+inline int BatchDFlashDepth(int active) {
+  if (active <= 0 || active > 8) return 0;
+  return std::min(dflash::kBlockRows - 1, kPackedRows / active - 1);
+}
+
 // With several streams, a rejected row also costs routed expert reads.
 // Require a larger lead on deeper steps, which depend on all prior draws.
 enum class DraftAction { Discard, Last, Continue };
@@ -86,6 +92,28 @@ constexpr int NemoInterleavePasses(int every) {
 // This equals the committed length for linear windows. Only the callback
 // can sample: it owns the per-request penalties and stop rules.
 using AcceptRows = std::function<int(int index, int offset, std::span<const int> input, TreeFork fork)>;
+using DFlashTreeFork = dflash::TreeFork<dflash::kBlockRows>;
+
+// Converts a 16-row DFlash2 tree fork into the 8-row fast-mode target TreeFork, preserving Branched().
+inline constexpr TreeFork NarrowDFlashFork(DFlashTreeFork fork) noexcept {
+  TreeFork out{};
+  if (!fork.branched) return out;
+  out.branched = true;
+  for (int i = 0; i < kTreeMaxRows; ++i) out.parent[i] = fork.parent[i];
+  return out;
+}
+using AcceptWideRows = std::function<int(int index, int offset, std::span<const int> input, DFlashTreeFork fork)>;
+
+struct DFlashKvSnapshot {
+  int end = 0;
+  int valid = 0;
+  int layers = 0;
+  int kv_dim = 0;
+  std::array<int, 8> layer_rows = {};
+  std::vector<uint16_t> k;
+  std::vector<uint16_t> v;
+  size_t Bytes() const noexcept { return (k.size() + v.size()) * sizeof(uint16_t); }
+};
 
 // The model publishes new recurrent state only at Commit. Save/Rollback cover speculative GDP writes.
 class Model {
@@ -139,6 +167,26 @@ class Model {
   }
   virtual void Configure(int, bool) {}
   virtual void Select(int) {}
+  virtual void LoadDFlash(const std::string& /*dir*/, bool /*tree*/) {
+    throw std::runtime_error("NemoChonk: DFlash2 is not supported by this model");
+  }
+  virtual bool HasDFlash() const { return false; }
+  virtual int DFlashMaxSpec() const { return 0; }
+  virtual bool DFlashTreeEnabled() const { return false; }
+  virtual uint64_t DFlashKvBytesPerSlot() const { return 0; }
+  virtual size_t DFlashExpectedSnapshotBytes(int /*slot*/) const { return 0; }
+  virtual void ResetDFlash(int /*slot*/) {}
+  virtual bool CopyDFlash(int /*dst_slot*/, int /*src_slot*/) { return false; }
+  virtual bool RewindDFlash(int /*slot*/, int /*target_end*/) { return false; }
+  virtual bool SaveDFlash(int /*slot*/, DFlashKvSnapshot& /*out*/) { return false; }
+  virtual bool RestoreDFlash(int /*slot*/, const DFlashKvSnapshot& /*snap*/, int /*target_end*/) { return false; }
+  virtual void DecodeBatchWide(std::span<const DecodeRow> rows, const AcceptWideRows& accept) {
+    DecodeBatch(rows, [&](int idx, int offset, std::span<const int> input, TreeFork fork) {
+      DFlashTreeFork wide{};
+      for (int i = 0; i < kTreeMaxRows; ++i) wide.parent[i] = fork.parent[i];
+      return accept(idx, offset, input, wide);
+    });
+  }
   virtual bool AblateRequestMode() const { return false; }
   virtual void SetAblate(bool) {}
   virtual bool HasRouterBias() const { return false; }

@@ -4,6 +4,7 @@
 #include <cstdio>
 #include "../layers/numerics.h"
 #include "../model/nemochonk/model.h"
+#include "../model/nemochonk/dflash2_pack.h"
 #include "../model/nemochonk/schema.h"
 #include "../runtime/ablate_request.h"
 #include "../runtime/constraint_vocab.h"
@@ -232,8 +233,24 @@ class NemoSession final : public ffi::SessionBackend {
   // separate so the diagnostic denominator includes every target pass.
   struct SpecStats {
     int probes=0, hits=0, proposed=0, accepted=0;
-    std::array<int,kLookupRows> widths{};
+    std::array<int,dflash::kBlockRows> widths{};
   };
+  struct DFlashLineage {
+    bool valid = false;
+    bool ablate = false;
+    bool cacheable = true;
+    StateTenant tenant{};
+    RouteHistory routes;
+    std::vector<int> ids;
+    std::vector<ImageSpanDesc> images;
+  };
+  static std::vector<ImageSpanDesc> PrefixImages(const std::vector<ImageSpanDesc>& imgs, size_t len) {
+    std::vector<ImageSpanDesc> out;
+    for (const auto& img : imgs) {
+      if (img.end <= int32_t(len)) out.push_back(img);
+    }
+    return out;
+  }
   struct Slot {
     PromptRoute route{};
     int index = 0, cursor = 0, last = 0;
@@ -265,6 +282,7 @@ class NemoSession final : public ffi::SessionBackend {
     std::vector<ImageInput> images;
     std::vector<StagedImage> staged_images;
     std::vector<EncodedImageSpan> encoded_images;
+    DFlashLineage dflash_lineage;
   };
  public:
   NemoSession(Model& model, int capacity, bool draft, int cache_mib=0, bool resume=false, int slots=1,
@@ -671,7 +689,7 @@ class NemoSession final : public ffi::SessionBackend {
     ffi::OpenRequest eff = r;
     eff.tenant = CacheTenant(r);
     eff.ids.resize(route.safe_prompt_tokens);
-    std::vector<ImageSpanDesc> img_spans;
+    std::vector<ImageSpanDesc> img_spans = ToImageSpanDescs(imgs);
     StateTenant pool_tenant = eff.tenant;
     PagedMatch match{.off_grid = off_grid_ckpts_.end()};
     const auto reply_tenant = ReplyTenant(eff, route);
@@ -679,7 +697,6 @@ class NemoSession final : public ffi::SessionBackend {
     const RouteHistory* const replay = paused == paused_routes_.end() ? nullptr : &paused->routes;
     if (paged_) {
       DrainSpillCompletions();
-      img_spans = ToImageSpanDescs(imgs);
       if (eff.cache_control == "bypass") pool_tenant = EphemeralBypassTenant(generation_ + 1);
       PromoteBranchPoints(pool_tenant, reply_tenant, eff, imgs);
       // M3: check hard capacity and FIFO queue gate BEFORE touching SSD spill tier.
@@ -768,6 +785,56 @@ class NemoSession final : public ffi::SessionBackend {
       model_.SetRace(RaceFor(s));
       s.cursor = paged_ ? RestoreOpenedPagedSequence(s, match)
                         : cache_.Open(s.cache,eff,s.images);
+      if (model_.HasDFlash()) {
+        auto& lin = s.dflash_lineage;
+        const auto req_imgs = PrefixImages(s.pool_images, size_t(s.cursor));
+        const bool req_cacheable =
+            (s.request.cache_control != "bypass") && (!s.route.Routed() || s.reply_tenant.has_value());
+        bool restored = false;
+        bool saved_old = false;
+        // 1. Zero-copy in-place ring rewind when the slot already holds a superset of the cached prefix.
+        if (s.cursor > 0 && lin.valid && lin.cacheable && lin.ablate == s.request.ablate &&
+            lin.tenant == s.pool_tenant && lin.ids.size() >= size_t(s.cursor) &&
+            lin.routes.Prefix(size_t(s.cursor)) == s.routes &&
+            PrefixImages(lin.images, size_t(s.cursor)) == req_imgs &&
+            std::equal(s.request.ids.begin(), s.request.ids.begin() + s.cursor, lin.ids.begin())) {
+          if (model_.RewindDFlash(s.index, s.cursor)) {
+            lin.ids.resize(size_t(s.cursor));
+            lin.routes = s.routes;
+            lin.images = req_imgs;
+            lin.cacheable = req_cacheable;
+            restored = true;
+          }
+        }
+        // 2. Host populated-row snapshot restore for cross-prompt / multi-slot conversation cache hits.
+        if (!restored && s.cursor > 0) {
+          RememberDFlashSnap(s);
+          saved_old = true;
+          for (auto it = dflash_snaps_.rbegin(); it != dflash_snaps_.rend(); ++it) {
+            const auto& cand = it->lineage;
+            if (!cand.valid || !cand.cacheable || cand.ablate != s.request.ablate || cand.tenant != s.pool_tenant)
+              continue;
+            if (cand.ids.size() < size_t(s.cursor)) continue;
+            if (!(cand.routes.Prefix(size_t(s.cursor)) == s.routes)) continue;
+            if (PrefixImages(cand.images, size_t(s.cursor)) != req_imgs) continue;
+            if (!std::equal(s.request.ids.begin(), s.request.ids.begin() + s.cursor, cand.ids.begin())) continue;
+            if (model_.RestoreDFlash(s.index, it->snap, s.cursor)) {
+              lin = cand;
+              lin.ids.resize(size_t(s.cursor));
+              lin.routes = s.routes;
+              lin.images = req_imgs;
+              lin.cacheable = req_cacheable;
+              restored = true;
+              break;
+            }
+          }
+        }
+        if (!restored) {
+          if (!saved_old) RememberDFlashSnap(s);
+          model_.ResetDFlash(s.index);
+          s.dflash_lineage = {};
+        }
+      }
       s.progress.cached_tokens = s.cursor;
       if (s.cursor) s.progress.restore_seconds = Seconds(start);
       s.id = id;
@@ -809,6 +876,18 @@ class NemoSession final : public ffi::SessionBackend {
       if (tail) model_.CopyPageRows(tail->dst_page_id, 0, tail->src_page_id, 0, int(tail->partial_len), draft_);
       model_.BindSlotPages(s.index, PageSpan(s.pool_seq_id));
       CopyRecurrentState(s.index, donor->index);
+      if (model_.HasDFlash()) {
+        if (s.index != donor->index) RememberDFlashSnap(s);
+        if (donor->dflash_lineage.valid && donor->dflash_lineage.ids.size() == r.ids.size() &&
+            model_.CopyDFlash(s.index, donor->index)) {
+          s.dflash_lineage = donor->dflash_lineage;
+          s.dflash_lineage.cacheable =
+              (s.request.cache_control != "bypass") && (!s.route.Routed() || s.reply_tenant.has_value());
+        } else {
+          model_.ResetDFlash(s.index);
+          s.dflash_lineage = {};
+        }
+      }
       s.cursor = int(r.ids.size());
       s.progress.cached_tokens = s.cursor;
       s.progress.restore_seconds = Seconds(start);
@@ -944,7 +1023,9 @@ class NemoSession final : public ffi::SessionBackend {
     Check(r.pause_at == 0 || (r.pause_at > 0 && r.pause_at < r.max_tokens && SupportsAppend()), "invalid pause_at");
     Check(std::all_of(r.ids.begin(), r.ids.end(), Valid) &&
           std::all_of(r.stop_ids.begin(), r.stop_ids.end(), Valid), "invalid token ID");
-    Check(r.spec >= 0 && r.spec <= kTreeDepth && (!r.spec || draft_), "MTP depth must be enabled and at most five");
+    const int max_spec = model_.HasDFlash() ? model_.DFlashMaxSpec() : kTreeDepth;
+    Check(r.spec >= 0 && r.spec <= max_spec && (!r.spec || draft_ || model_.HasDFlash()),
+          model_.HasDFlash() ? "DFlash2 spec depth must be in [0,15]" : "MTP depth must be enabled and at most five");
     Admitted in{.route = PromptRouteFor(r)};
     Check(r.cache_prefix_tokens >= 0 && size_t(r.cache_prefix_tokens) <= r.ids.size() &&
           r.shared_prefix_tokens >= 0 && size_t(r.shared_prefix_tokens) <= r.ids.size(), "invalid cache prefix");
@@ -1412,6 +1493,28 @@ class NemoSession final : public ffi::SessionBackend {
       }
       s.cache.Append(chunk);
       s.cache.RememberImages(s.images, size_t(end));
+      if (model_.HasDFlash()) {
+        auto& lin = s.dflash_lineage;
+        const bool cacheable =
+            (s.request.cache_control != "bypass") && (!s.route.Routed() || s.reply_tenant.has_value());
+        if (!lin.valid && s.cursor == 0) {
+          lin.valid = true;
+          lin.ablate = s.request.ablate;
+          lin.cacheable = cacheable;
+          lin.tenant = s.pool_tenant;
+          lin.ids.clear();
+          lin.images.clear();
+        }
+        if (lin.valid && lin.ids.size() == size_t(s.cursor)) {
+          lin.ids.insert(lin.ids.end(), chunk.begin(), chunk.end());
+          lin.routes = s.routes;
+          lin.images = PrefixImages(s.pool_images, lin.ids.size());
+          lin.cacheable = lin.cacheable && cacheable;
+          if (final) RememberDFlashSnap(s);
+        } else {
+          lin.valid = false;
+        }
+      }
       s.cursor = end;
     } else if (s.request.max_tokens) model_.Readout();
     const bool grid_only = (capture_grid && grid == end) || end_planned_cut;
@@ -1441,6 +1544,7 @@ class NemoSession final : public ffi::SessionBackend {
     const size_t rebase_cap = size_t(std::min(Info().pass_rows, 512));
     if (slots_.size()>1 && model_.NeedsRebase() && s.cache.ids.size()>prompt+rebase_cap)
       s.cache.ids.resize(prompt+rebase_cap);
+    if (model_.HasDFlash()) RememberDFlashSnap(s);
     if (paged_) {
       FinishPagedRelease(s, prompt);
     } else {
@@ -1539,7 +1643,7 @@ class NemoSession final : public ffi::SessionBackend {
     if (s.request.top_logprobs) event.logprobs = TopLogprobs(model_.Logits(row),s.request.top_logprobs);
     out.push_back(std::move(event));
   }
-  static void PrintSpecStats(const Slot& s) {
+  static void PrintSpecStats(const Slot& s, bool has_dflash = false) {
     const auto& p=s.progress;
     const auto& stats=s.stats;
     std::ostringstream line;
@@ -1549,7 +1653,8 @@ class NemoSession final : public ffi::SessionBackend {
          << " accepted=" << p.draft_accepted << " steps=" << p.draft_steps
          << " lookup_probes=" << stats.probes << " lookup_steps=" << stats.hits
          << " lookup_proposed=" << stats.proposed << " lookup_accepted=" << stats.accepted << " rows=";
-    for (size_t i=0;i<stats.widths.size();++i) line << (i ? "," : "") << stats.widths[i];
+    const size_t n_widths = has_dflash ? stats.widths.size() : size_t(kLookupRows);
+    for (size_t i=0;i<n_widths;++i) line << (i ? "," : "") << stats.widths[i];
     std::fprintf(stderr,"%s\n",line.str().c_str());
   }
   void Finish(Slot& s, Events& out) {
@@ -1568,13 +1673,14 @@ class NemoSession final : public ffi::SessionBackend {
       return;
     }
     if (s.grammar) s.progress.constraint_counts = s.grammar->counts;
-    if (spec_stats_ && s.progress.has_draft) PrintSpecStats(s);
+    if (spec_stats_ && s.progress.has_draft) PrintSpecStats(s, model_.HasDFlash());
     Release(s);
     s.progress.cache_bytes = paged_ ? PagedCacheBytes() : cache_.Bytes();
     s.progress.kind = CRUCIBLE_EVENT_DONE;
     out.push_back(s.progress);
   }
-  int Accept(Slot& s, Events& out, int offset, std::span<const int> input, TreeFork fork,
+  template<class ForkT>
+  int Accept(Slot& s, Events& out, int offset, std::span<const int> input, ForkT fork,
              std::vector<int>* committed_out = nullptr) {
     if (input.size()>1) {
       s.progress.draft_proposed += int(input.size())-1;
@@ -1601,16 +1707,20 @@ class NemoSession final : public ffi::SessionBackend {
     }
     // The last emitted token is the next input, not part of this commit.
     // Append every accepted ancestor along the chosen tree path in root order.
-    int8_t path[kTreeMaxRows];
+    int8_t path[std::size(fork.parent)];
     const int depth = fork.Path(row, path);
     if (fork.Lateral(row)) {
       for (int d = 0; d <= depth; ++d) {
         s.cache.Append(input.subspan(path[d], 1));
         if (committed_out) committed_out->push_back(input[path[d]]);
+        if (model_.HasDFlash() && s.dflash_lineage.valid) s.dflash_lineage.ids.push_back(input[path[d]]);
       }
     } else {
       s.cache.Append(input.first(row + 1));
       if (committed_out) committed_out->insert(committed_out->end(), input.begin(), input.begin() + row + 1);
+      if (model_.HasDFlash() && s.dflash_lineage.valid) {
+        s.dflash_lineage.ids.insert(s.dflash_lineage.ids.end(), input.begin(), input.begin() + row + 1);
+      }
     }
     s.cursor += depth + 1;
     return row + 1;
@@ -1653,7 +1763,9 @@ class NemoSession final : public ffi::SessionBackend {
 #else
         const bool exact_batch = true;  // The CPU model keeps the exact MTP path.
 #endif
-        const int slot_depth = ids.size()==1 ? kTreeDepth : BatchDraftDepth(int(ids.size()), exact_batch);
+        const int slot_depth = model_.HasDFlash()
+            ? (ids.size() == 1 ? model_.DFlashMaxSpec() : BatchDFlashDepth(int(ids.size())))
+            : (ids.size() == 1 ? kTreeDepth : BatchDraftDepth(int(ids.size()), exact_batch));
         const int depth = verify ? std::min({s.request.spec,remaining-1,slot_depth}) : 0;
         if (verify && s.lookup && remaining>1) {
           matches[i]=s.lookup->Draft(std::min({limit,s.request.lookup,remaining-1}));
@@ -1663,12 +1775,16 @@ class NemoSession final : public ffi::SessionBackend {
                    draft_ && (s.request.spec || s.cache.live),matches[i],route,
                    s.phase.phase == sampling::Phase::Thinking};
       }
-      model_.DecodeBatch(std::span(rows).first(ids.size()),[&](int i, int offset, std::span<const int> input, TreeFork fork) {
+      auto handle_accept = [&](int i, int offset, std::span<const int> input, auto fork) {
         auto& s=*batch[i];
         const auto before=s.progress.draft_accepted;
         const int from=s.cursor;
         const int kept=Accept(s,events[i],offset,input,fork,paged_ ? &committed[i] : nullptr);
         NoteRoute(s,from,rows[i].route.NonNative());
+        if (model_.HasDFlash() && s.dflash_lineage.valid) {
+          s.dflash_lineage.routes = s.routes;
+          if (rows[i].route.NonNative() && !s.reply_tenant) s.dflash_lineage.cacheable = false;
+        }
         if (spec_stats_) {
           ++s.stats.widths.at(input.size()-1);
           if (!matches[i].empty()) {
@@ -1678,7 +1794,18 @@ class NemoSession final : public ffi::SessionBackend {
           }
         }
         return kept;
-      });
+      };
+      if (model_.HasDFlash()) {
+        model_.DecodeBatchWide(std::span(rows).first(ids.size()),
+                               [&](int i, int offset, std::span<const int> input, DFlashTreeFork fork) {
+                                 return handle_accept(i, offset, input, fork);
+                               });
+      } else {
+        model_.DecodeBatch(std::span(rows).first(ids.size()),
+                           [&](int i, int offset, std::span<const int> input, TreeFork fork) {
+                             return handle_accept(i, offset, input, fork);
+                           });
+      }
       const double seconds = Seconds(start);
       std::array<bool, kMaxSlots> done_or_paused{};
       Events extra_events;
@@ -2369,6 +2496,11 @@ class NemoSession final : public ffi::SessionBackend {
       PruneOrphanedOffGridCheckpoints();
     }
     model_.BindSlotPages(victim.index, {});
+    if (model_.HasDFlash()) {
+      RememberDFlashSnap(victim);
+      model_.ResetDFlash(victim.index);
+      victim.dflash_lineage = {};
+    }
     InvalidateLive(victim);
     victim.images.clear();
     victim.staged_images.clear();
@@ -2712,6 +2844,54 @@ class NemoSession final : public ffi::SessionBackend {
   LayerPauseState* layer_pause_ = nullptr;
   uint64_t pinned_prefill_id_ = 0;
   uint64_t pinned_prefill_pool_seq_id_ = 0;
+  struct DFlashSnapEntry {
+    DFlashLineage lineage;
+    DFlashKvSnapshot snap;
+  };
+  static constexpr size_t kMaxDFlashSnapEntryBytes = 84ULL << 20;
+  static constexpr size_t kMaxDFlashSnapTotalBytes = 192ULL << 20;
+  void RememberDFlashSnap(const Slot& s) {
+    const auto& lin = s.dflash_lineage;
+    if (!model_.HasDFlash() || !lin.valid || !lin.cacheable || lin.ids.empty()) return;
+    // Skip expensive device-to-host copies when the expected ring snapshot exceeds the per-entry cap.
+    const size_t expected_bytes = model_.DFlashExpectedSnapshotBytes(s.index);
+    if (expected_bytes > kMaxDFlashSnapEntryBytes) return;
+    // Check coverage before copying from device so redundant supersets avoid D2H traffic.
+    for (const auto& entry : dflash_snaps_) {
+      const auto& old = entry.lineage;
+      if (old.ablate == lin.ablate && old.tenant == lin.tenant && old.ids.size() >= lin.ids.size() &&
+          old.routes.Prefix(lin.ids.size()) == lin.routes &&
+          PrefixImages(old.images, lin.ids.size()) == lin.images &&
+          std::equal(lin.ids.begin(), lin.ids.end(), old.ids.begin())) {
+        return;
+      }
+    }
+    DFlashKvSnapshot snap;
+    if (!model_.SaveDFlash(s.index, snap) || snap.Bytes() > kMaxDFlashSnapEntryBytes) return;
+    // Replace any strict prefix that shares tenant, ablation, routes, and image digests.
+    for (auto it = dflash_snaps_.begin(); it != dflash_snaps_.end();) {
+      const auto& old = it->lineage;
+      const bool same_env = (old.ablate == lin.ablate && old.tenant == lin.tenant);
+      const bool is_prefix = same_env && old.ids.size() <= lin.ids.size() &&
+                             lin.routes.Prefix(old.ids.size()) == old.routes &&
+                             PrefixImages(lin.images, old.ids.size()) == old.images &&
+                             std::equal(old.ids.begin(), old.ids.end(), lin.ids.begin());
+      if (is_prefix) {
+        dflash_snap_bytes_ -= it->snap.Bytes();
+        it = dflash_snaps_.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    dflash_snap_bytes_ += snap.Bytes();
+    dflash_snaps_.push_back({lin, std::move(snap)});
+    while (dflash_snaps_.size() > 16 || dflash_snap_bytes_ > kMaxDFlashSnapTotalBytes) {
+      dflash_snap_bytes_ -= dflash_snaps_.front().snap.Bytes();
+      dflash_snaps_.pop_front();
+    }
+  }
+  std::deque<DFlashSnapEntry> dflash_snaps_;
+  size_t dflash_snap_bytes_ = 0;
   std::vector<Slot> slots_;
 };
 class NemoClaim {
@@ -2735,15 +2915,23 @@ class NemoClaim {
 template<class Network> class NemoEngine final : public ffi::EngineBackend {
  public:
   explicit NemoEngine(const ffi::LoadConfig& cfg)
-      : context_(AdmitContext(cfg.context,cfg.host_reserve_mib,cfg.vision)), reserve_mib_(cfg.host_reserve_mib),
-        draft_(cfg.mtp_window != 0),
+      : context_(AdmitContext(cfg.context,cfg.host_reserve_mib,cfg.vision,cfg.dflash_dir)),
+        reserve_mib_(cfg.host_reserve_mib),
+        draft_(cfg.dflash_dir.empty() ? cfg.mtp_window != 0 : false),
         constraints_(StartConstraintService([ckpt = cfg.checkpoint] {
           return LoadTekkenConstraintVocab(ckpt + "/tekken.json", kVocab, kEos, {kToolCalls, kArgs});
         })),
-        network_(cfg.checkpoint,context_,cfg.vision,cfg.draft_overlay,cfg.draft_overlay_sha256) {}
+        network_(cfg.checkpoint,context_,cfg.vision,cfg.draft_overlay,cfg.draft_overlay_sha256) {
+    if (!cfg.dflash_dir.empty()) {
+      if (!cfg.draft_overlay.empty())
+        throw ffi::Failure(CRUCIBLE_E_CONFIG,"NemoChonk: --dflash cannot be combined with --draft-overlay");
+      network_.LoadDFlash(cfg.dflash_dir, cfg.dflash_tree);
+    }
+  }
   ffi::EngineInfo Info() const override {
     return {kVocab,context_,kPrefillGrid,2,72,kWidth,false,network_.AblateRequestMode(),
-            network_.HasVision(),network_.HasRouterBias(),network_.RouteDumpEnabled()};
+            network_.HasVision(),network_.HasRouterBias(),network_.RouteDumpEnabled(),
+            network_.HasDFlash(),network_.DFlashMaxSpec()};
   }
   std::unique_ptr<ffi::SessionBackend> CreateSession(const ffi::SessionConfig& cfg) override {
     if (created_) throw ffi::Failure(CRUCIBLE_E_BUSY,"reload the engine before creating another session");
@@ -2771,7 +2959,9 @@ template<class Network> class NemoEngine final : public ffi::EngineBackend {
     paged_opts.state_disk_write_delay_ms = cfg.state_disk_write_delay_ms;
     paged_opts.prefill_checkpoint_interval = cfg.prefill_checkpoint_interval;
 #ifdef __HIPCC__
-    const auto need = AdditionalReservation(context_,cfg.slots,cfg.slot_resume && network_.NeedsRebase(),0);
+    const auto need =
+        AdditionalReservation(context_, cfg.slots, cfg.slot_resume && network_.NeedsRebase(), 0) +
+        (network_.HasDFlash() ? NemoDFlashExtraSlotBytes(network_.DFlashKvBytesPerSlot(), cfg.slots) : 0ULL);
     size_t available=0, total=0;
     HIP_OK(hipMemGetInfo(&available,&total));
     const uint64_t host_avail = AvailableHostMemoryForStart().value_or(0);
@@ -2825,10 +3015,15 @@ template<class Network> class NemoEngine final : public ffi::EngineBackend {
     }
   }
  private:
-  static int AdmitContext(int context, [[maybe_unused]] int reserve_mib, [[maybe_unused]] bool vision) {
+  static int AdmitContext(int context, [[maybe_unused]] int reserve_mib, [[maybe_unused]] bool vision,
+                          [[maybe_unused]] const std::string& dflash_dir = {}) {
 #ifdef __HIPCC__
     // Check the process claim first. A duplicate load must report BUSY even if memory is low.
-    if (!FitsNano(Reservation(context, NumericsExact(), vision),AvailableHostMemoryForStart().value_or(0),reserve_mib))
+    uint64_t need = Reservation(context, NumericsExact(), vision);
+    if (!dflash_dir.empty()) {
+      need += NemoDFlashReservationBytes(dflash_dir, 1);
+    }
+    if (!FitsNano(need,AvailableHostMemoryForStart().value_or(0),reserve_mib))
       throw ffi::Failure(CRUCIBLE_E_REFUSED,"NemoChonk needs more free host memory for this context");
 #endif
     return context;

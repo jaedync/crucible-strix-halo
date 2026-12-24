@@ -126,7 +126,10 @@ impl FamilyId {
                 settings.set(key, Field::Num(value));
             }
         }
-        if self == Self::NemoChonk {
+        if let Some(dflash_spec) = caps.dflash_spec.filter(|_| args.str("dflash").is_some()) {
+            settings.set("spec", Field::Num(Num::Int(dflash_spec)));
+            settings.set("max_spec", Field::Num(Num::Int(dflash_spec)));
+        } else if self == Self::NemoChonk {
             let (spec, max_spec) = match (args.int("mtp_window"), args.int("streams")) {
                 (Some(0), _) => (0, 0),
                 (_, Some(1)) => (caps.max_spec, caps.max_spec),
@@ -134,14 +137,11 @@ impl FamilyId {
             };
             settings.set("spec", Field::Num(Num::Int(spec)));
             settings.set("max_spec", Field::Num(Num::Int(max_spec)));
-        } else if let Some(dflash_spec) = caps.dflash_spec.filter(|_| args.str("dflash").is_some()) {
-            settings.set("spec", Field::Num(Num::Int(dflash_spec)));
-            settings.set("max_spec", Field::Num(Num::Int(dflash_spec)));
         } else if caps.default_spec != 7 || caps.max_spec != 7 {
             settings.set("spec", Field::Num(Num::Int(caps.default_spec)));
             settings.set("max_spec", Field::Num(Num::Int(caps.max_spec)));
         }
-        settings.sampled_spec_cap = caps.sampled_spec_cap;
+        settings.sampled_spec_cap = if args.str("dflash").is_some() { None } else { caps.sampled_spec_cap };
         settings.set("max_tokens", count);
         if self.is_qsa() {
             // A Qwen file covers thinking only. Switch stock values but keep pack-specific overrides.
@@ -453,6 +453,25 @@ mod tests {
             assert_eq!((d.temperature, d.top_p, d.min_p), (1.0, 1.0, 0.005));
             assert_eq!((d.spec, d.max_spec), (default_spec, max_spec));
         }
+        let mut df_args = Args(Default::default());
+        df_args.set("dflash", Arg::Str("/tmp/dflash2".into()));
+        let df = FamilyId::NemoChonk.defaults(&checkpoint, &df_args, Field::Max).unwrap().native();
+        assert_eq!((df.spec, df.max_spec), (15, 15));
+        assert_eq!(df.sampled_spec_cap, None);
+        // H1 regression: default temperature=1.0 HTTP request omitting spec keeps spec=15 with --dflash.
+        use crate::api::{validate_request, ValidateOptions};
+        let mut opts = ValidateOptions::new("nano");
+        opts.call_form = Some("nemochonk".into());
+        opts.defaults = df;
+        let req = validate_request(&crate::Value::Dict(crate::dict! {"prompt" => "a"}), "completion", &opts).unwrap();
+        assert_eq!(req.spec, 15);
+        let req_t1 = validate_request(
+            &crate::Value::Dict(crate::dict! {"prompt" => "a", "temperature" => 1.0}),
+            "completion",
+            &opts,
+        )
+        .unwrap();
+        assert_eq!(req_t1.spec, 15);
     }
 
     #[test]
