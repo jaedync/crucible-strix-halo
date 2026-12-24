@@ -16,6 +16,10 @@ Geometry, configuration parser, 128 GiB UMA memory planner, NVMe Engram n-gram r
 - `gpu_weights.h`: 3-arena UMA device weight allocator (`HIP_OK_CLEANUP` RAII) and streaming GPU loader for dense, EXL3 `mul1` (`K=1..8`), `wo_a.slice.{0..7}`, and optional DSpark weights.
 - `gpu_state.h`: persistent per-slot GPU KV/compressor/indexer/DSpark state, zero-replay rollback buffers, reusable workspace, and overlapped NVMe Engram `pread` prefetch worker thread.
 - `gpu_kernels.h`: Wave32 `gfx1151` HIP kernels for all DeepSeek-V4.1 operators, EXL3 `mul1` (`K=1..8`), channel-staggered `K=1..3` MoE decode GEMV, grouped WMMA prefill, and DSpark drafter stages.
+- `verify_rows.h`: expert projections for two or more rows. One task decodes each EXL3 tile once for up to six rows with a compile-time row count, so both modes keep the same bits.
+- `decode_fused.h`: one launch for the input transform, the K-split GEMV and the output transform of K=5 and K=6 projections with 1 to 6 rows. One launch can hold up to eight projections (`wq_a` with `wkv`, the eight `wo_a` groups, the shared expert pair). The bits equal the separate launches; exact mode keeps the general path.
+- `hc_decode.h`: the hyper-connection input mix with its RMS norm for four streams of 5120 values. The loads go out ten steps ahead, and the bits equal the generic kernel.
+- `prefill_f16.h`: the dense FP16 prefill projection (Engram inputs). Four waves share each input and weight tile through LDS. The order of the additions is that of one wave for each tile, so the bits are equal.
 - `gpu_model.h`: full 40-layer GPU forward, chunked prefill, overlapped NVMe Engram prefetch, DSpark proposal, and zero-replay rollback orchestrator.
 - `deepseekv41_kernels_tu.hip`: standalone `gfx1151` translation unit compiling all `deepseek_v41` kernels and GPU model entry points for `libcrucible_deepseekv41.so`.
 

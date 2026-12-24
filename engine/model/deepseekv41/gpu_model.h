@@ -28,6 +28,7 @@
 #include "fp8_linear.h"
 #include "gpu_state.h"
 #include "gpu_weights.h"
+#include "hc_decode.h"
 #include "hc_fused.h"
 #include "indexer_iu4.h"
 #include "prefill_wmma.h"
@@ -35,6 +36,9 @@
 #include "split_attention.h"
 #include "tiled_index.h"
 #include "head_screen.h"
+#include "decode_fused.h"
+#include "prefill_f16.h"
+#include "verify_rows.h"
 #include "vision_gpu.h"
 #include "wide_decode.h"
 #include "../../layers/numerics.h"
@@ -211,21 +215,6 @@ inline void RunExactRows(const Dsv41DeviceLinear& lin, const Dsv41DeviceLinear* 
   CheckLaunch("ExactRows");
 }
 
-// K splits of one decode GEMV: fill all 40 CUs / 160 SIMDs (>= 200 WGs) and keep >= 2 chunks per split so the
-// prefetch of the next chunk overlaps the present one.
-inline int DecodeSplits(int in_dim, int out_dim, int rows, size_t part_cap) {
-  const int n_blocks = out_dim >> 7, n_chunks = in_dim >> 7;
-  if (part_cap == 0 || n_blocks >= 160) return 1;
-  const int min_chunks = n_blocks <= 6 ? 1 : 2;
-  for (int cand : {20, 16, 10, 8, 5, 4, 2}) {
-    if (n_chunks % cand == 0 && n_chunks / cand >= min_chunks && n_blocks * cand <= 360 &&
-        static_cast<size_t>(cand) * static_cast<size_t>(rows) * static_cast<size_t>(out_dim) <= part_cap) {
-      return cand;
-    }
-  }
-  return 1;
-}
-
 // One EXL3 projection of 7 to 32 rows (wide_decode.h).
 inline void RunWideExl3(const Dsv41DeviceLinear& lin, const float* src, int rows, bool round_bf16, __half* xh,
                         float* part, float* dst, hipStream_t stream, size_t part_cap) {
@@ -367,6 +356,7 @@ inline void RunDeviceLinear(const Dsv41DeviceLinear& lin, const float* src, int 
     return;
   }
 
+  if (!exact_mode && RunFusedProjection(lin, src, rows, round_bf16, part_scratch, part_cap, dst, stream)) return;
   const int in_blks = rows * (lin.in_dim >> 7);
   hipLaunchKernelGGL(Dsv41Exl3InTransformKernel, dim3(static_cast<unsigned>((in_blks + 7) / 8)), dim3(256), 0, stream,
                      src, lin.in_scale, rows, lin.in_dim, xh_scratch);
@@ -377,7 +367,7 @@ inline void RunDeviceLinear(const Dsv41DeviceLinear& lin, const float* src, int 
   }
   if (can_fast) {
     const int n_blocks = lin.out_dim >> 7;
-    const int S = exact_mode ? 1 : DecodeSplits(lin.in_dim, lin.out_dim, rows, part_cap);
+    const int S = exact_mode || lin.exl3_k != 4 ? 1 : DecodeSplits(lin.in_dim, lin.out_dim, rows, part_cap);
     const int stagger = exact_mode ? 0 : 1;
     const int r_bf16 = round_bf16 ? 1 : 0;
     // The measured verify and draft shapes benefit from shared input rows. Keep
@@ -417,17 +407,11 @@ inline void RunDeviceLinear(const Dsv41DeviceLinear& lin, const float* src, int 
     }
     const dim3 grid(static_cast<unsigned>(n_blocks), static_cast<unsigned>(S));
     if (rows == 1) {
-      switch (lin.exl3_k) {
-        case 4: hipLaunchKernelGGL((Dsv41Exl3FastGemvKernel<4, 1, false>), grid, dim3(256), 0, stream, lin.tiles, lin.out_scale, xh_scratch, lin.in_dim, lin.out_dim, 1, S, stagger, r_bf16, part_scratch); break;
-        case 5: hipLaunchKernelGGL((Dsv41Exl3FastGemvKernel<5, 1, false>), grid, dim3(256), 0, stream, lin.tiles, lin.out_scale, xh_scratch, lin.in_dim, lin.out_dim, 1, S, stagger, r_bf16, part_scratch); break;
-        case 6: hipLaunchKernelGGL((Dsv41Exl3FastGemvKernel<6, 1, false>), grid, dim3(256), 0, stream, lin.tiles, lin.out_scale, xh_scratch, lin.in_dim, lin.out_dim, 1, S, stagger, r_bf16, part_scratch); break;
-      }
+      hipLaunchKernelGGL((Dsv41Exl3FastGemvKernel<4, 1, false>), grid, dim3(256), 0, stream, lin.tiles, lin.out_scale,
+                         xh_scratch, lin.in_dim, lin.out_dim, 1, S, stagger, r_bf16, part_scratch);
     } else {
-      switch (lin.exl3_k) {
-        case 4: hipLaunchKernelGGL((Dsv41Exl3FastGemvKernel<4, 6, false>), grid, dim3(256), 0, stream, lin.tiles, lin.out_scale, xh_scratch, lin.in_dim, lin.out_dim, rows, S, stagger, r_bf16, part_scratch); break;
-        case 5: hipLaunchKernelGGL((Dsv41Exl3FastGemvKernel<5, 6, false>), grid, dim3(256), 0, stream, lin.tiles, lin.out_scale, xh_scratch, lin.in_dim, lin.out_dim, rows, S, stagger, r_bf16, part_scratch); break;
-        case 6: hipLaunchKernelGGL((Dsv41Exl3FastGemvKernel<6, 6, false>), grid, dim3(256), 0, stream, lin.tiles, lin.out_scale, xh_scratch, lin.in_dim, lin.out_dim, rows, S, stagger, r_bf16, part_scratch); break;
-      }
+      hipLaunchKernelGGL((Dsv41Exl3FastGemvKernel<4, 6, false>), grid, dim3(256), 0, stream, lin.tiles, lin.out_scale,
+                         xh_scratch, lin.in_dim, lin.out_dim, rows, S, stagger, r_bf16, part_scratch);
     }
     CheckLaunch("Exl3FastGemvSplit");
     const int out_blks = rows * (lin.out_dim >> 7);
@@ -613,8 +597,13 @@ inline void RunHcMixesAndPreNormGpu(const float* streams, const float* hc_fn, co
   hipLaunchKernelGGL(Dsv41HcSinkhornFinalizeKernel, dim3(static_cast<unsigned>(rows)), dim3(32), 0, stream, hc_part,
                      hc_inv_rms, hc_scale, hc_base, rows, hc, S, sinkhorn_iters, hc_eps, out_pre, out_post, out_comb);
   CheckLaunch("HcSinkhornFinalize");
-  hipLaunchKernelGGL(Dsv41HcPreMixRmsNormKernel, dim3(static_cast<unsigned>(rows)), dim3(256), 0, stream, streams,
-                     pre_mix_in, norm_w, rows, hc, dim, norm_eps, 1, sub_in);
+  if (Dsv41HcPreMixAheadFits(hc, dim)) {
+    hipLaunchKernelGGL(Dsv41HcPreMixNormAheadKernel, dim3(static_cast<unsigned>(rows)), dim3(256), 0, stream, streams,
+                       pre_mix_in, norm_w, rows, norm_eps, 1, sub_in);
+  } else {
+    hipLaunchKernelGGL(Dsv41HcPreMixRmsNormKernel, dim3(static_cast<unsigned>(rows)), dim3(256), 0, stream, streams,
+                       pre_mix_in, norm_w, rows, hc, dim, norm_eps, 1, sub_in);
+  }
   CheckLaunch("HcPreMixRmsNorm");
 }
 
@@ -681,6 +670,7 @@ inline void RunWoAGroupsGpu(const std::vector<Dsv41DeviceLinear>& wo_a_groups, c
     RunPackedDense(wo_a_groups.front(), d_wo_a_groups, o_groups, attn_o, rows, true, xh_packed, o_mid, stream, quantize);
     return;
   }
+  if (grouped && !exact_mode && RunFusedWoA(wo_a_groups, attn_o, rows, quantize, part_scratch, part_cap, o_mid, stream)) return;
   if (quantize) {
     const int blocks = rows * (g.num_attention_heads * g.head_dim / 32);
     hipLaunchKernelGGL(Dsv41ActQuantFp8Ue8m0Kernel, dim3((blocks + 7) / 8), dim3(256), 0, stream, attn_o, blocks);
@@ -713,7 +703,7 @@ inline void RunWoAGroupsGpu(const std::vector<Dsv41DeviceLinear>& wo_a_groups, c
       const int n_blocks = o_rank >> 7;
       const int n_chunks = grp_in >> 7;
       int S = 1;
-      if (!exact_mode && part_cap > 0) {
+      if (wide && part_cap > 0) {
         for (int cand : {4, 2}) {
           if ((n_chunks % cand) == 0 && (n_chunks / cand) >= 2 &&
               static_cast<size_t>(cand) * static_cast<size_t>(o_groups) * static_cast<size_t>(rows) *
@@ -730,51 +720,25 @@ inline void RunWoAGroupsGpu(const std::vector<Dsv41DeviceLinear>& wo_a_groups, c
                    stream);
         return;
       }
-      if (S == 1) {
-        const dim3 grid(static_cast<unsigned>(n_blocks), static_cast<unsigned>(o_groups));
-        if (rows == 1) {
-          if (wo_a_exl3_k == 5) {
-            hipLaunchKernelGGL((Dsv41WoABatchedFastGemvKernel<5, 1, true>), grid, dim3(256), 0, stream, d_wo_a_groups,
-                               xh_packed, 1, o_groups, grp_in, o_rank, 1, stagger, 1, o_mid);
-          } else {
-            hipLaunchKernelGGL((Dsv41WoABatchedFastGemvKernel<6, 1, true>), grid, dim3(256), 0, stream, d_wo_a_groups,
-                               xh_packed, 1, o_groups, grp_in, o_rank, 1, stagger, 1, o_mid);
-          }
-        } else {
-          if (wo_a_exl3_k == 5) {
-            hipLaunchKernelGGL((Dsv41WoABatchedFastGemvKernel<5, 6, true>), grid, dim3(256), 0, stream, d_wo_a_groups,
-                               xh_packed, rows, o_groups, grp_in, o_rank, 1, stagger, 1, o_mid);
-          } else {
-            hipLaunchKernelGGL((Dsv41WoABatchedFastGemvKernel<6, 6, true>), grid, dim3(256), 0, stream, d_wo_a_groups,
-                               xh_packed, rows, o_groups, grp_in, o_rank, 1, stagger, 1, o_mid);
-          }
-        }
-        CheckLaunch("WoABatchedFastGemv");
-        return;
-      }
-      const dim3 grid(static_cast<unsigned>(n_blocks), static_cast<unsigned>(o_groups), static_cast<unsigned>(S));
+      const dim3 grid(static_cast<unsigned>(n_blocks), static_cast<unsigned>(o_groups));
       if (rows == 1) {
         if (wo_a_exl3_k == 5) {
-          hipLaunchKernelGGL((Dsv41WoABatchedFastGemvKernel<5, 1, false>), grid, dim3(256), 0, stream, d_wo_a_groups,
-                             xh_packed, 1, o_groups, grp_in, o_rank, S, stagger, 1, part_scratch);
+          hipLaunchKernelGGL((Dsv41WoABatchedFastGemvKernel<5, 1, true>), grid, dim3(256), 0, stream, d_wo_a_groups,
+                             xh_packed, 1, o_groups, grp_in, o_rank, 1, stagger, 1, o_mid);
         } else {
-          hipLaunchKernelGGL((Dsv41WoABatchedFastGemvKernel<6, 1, false>), grid, dim3(256), 0, stream, d_wo_a_groups,
-                             xh_packed, 1, o_groups, grp_in, o_rank, S, stagger, 1, part_scratch);
+          hipLaunchKernelGGL((Dsv41WoABatchedFastGemvKernel<6, 1, true>), grid, dim3(256), 0, stream, d_wo_a_groups,
+                             xh_packed, 1, o_groups, grp_in, o_rank, 1, stagger, 1, o_mid);
         }
       } else {
         if (wo_a_exl3_k == 5) {
-          hipLaunchKernelGGL((Dsv41WoABatchedFastGemvKernel<5, 6, false>), grid, dim3(256), 0, stream, d_wo_a_groups,
-                             xh_packed, rows, o_groups, grp_in, o_rank, S, stagger, 1, part_scratch);
+          hipLaunchKernelGGL((Dsv41WoABatchedFastGemvKernel<5, 6, true>), grid, dim3(256), 0, stream, d_wo_a_groups,
+                             xh_packed, rows, o_groups, grp_in, o_rank, 1, stagger, 1, o_mid);
         } else {
-          hipLaunchKernelGGL((Dsv41WoABatchedFastGemvKernel<6, 6, false>), grid, dim3(256), 0, stream, d_wo_a_groups,
-                             xh_packed, rows, o_groups, grp_in, o_rank, S, stagger, 1, part_scratch);
+          hipLaunchKernelGGL((Dsv41WoABatchedFastGemvKernel<6, 6, true>), grid, dim3(256), 0, stream, d_wo_a_groups,
+                             xh_packed, rows, o_groups, grp_in, o_rank, 1, stagger, 1, o_mid);
         }
       }
-      CheckLaunch("WoABatchedFastGemvSplit");
-      const int total_out_blks = o_groups * rows * n_blocks;
-      hipLaunchKernelGGL(Dsv41WoABatchedOutTransformKernel, dim3(static_cast<unsigned>((total_out_blks + 7) / 8)),
-                         dim3(256), 0, stream, d_wo_a_groups, part_scratch, rows, o_groups, o_rank, S, 1, o_mid);
-      CheckLaunch("WoABatchedOutSplit");
+      CheckLaunch("WoABatchedFastGemv");
       return;
     }
     if (!exact_mode && rows > 6 &&
@@ -912,9 +876,8 @@ inline void RunVerifyMoe(Dsv41MoeWidths widths, const Dsv41DeviceExpert* experts
                          ws.exl3_part_a, down ? nullptr : ws.exl3_part_b);
       CheckLaunch("MoeDecodeSplit");
     } else {
-      const int blocks = std::min(512, slots * (down ? 1 : 2) * (out / 128));
-      hipLaunchKernelGGL((Dsv41VerifyExpertKernel<K, false>), dim3(blocks), dim3(256), 0, stream, experts, routes,
-                         ws.moe_wmma_order, ws.moe_topk_ids, slots, ws.exl3_xh_a, xb, in, out, down, a, b);
+      hipLaunchKernelGGL(Dsv41VerifyRowsKernel<K>, dim3(std::min(512, slots * (down ? 1 : 2) * (out / 128))), dim3(256), 0,
+                         stream, experts, routes, ws.moe_wmma_order, slots, ws.exl3_xh_a, xb, in, out, down, a, b);
     }
     CheckLaunch("MoeProjection");
   };
@@ -1251,6 +1214,10 @@ inline void RunDeviceMoeSublayer(const Dsv41DeviceLinear& gate_proj, const float
                            shared_expert.w1.exl3_k == shared_expert.w3.exl3_k &&
                            (shared_expert.w1.exl3_k == 5 || shared_expert.w1.exl3_k == 6) &&
                            rows <= 6 && (H & 127) == 0 && (shared_inter & 127) == 0;
+    if (pair_fast && !exact_mode && RunFusedSwiGlu(shared_expert, sub_in, rows, g.swiglu_limit, ws.exl3_part_a,
+                                                   ws.exl3_part_a_cap, ws.shared_gate, ws.shared_up, ws.shared_out, stream)) {
+      return;
+    }
     const bool shared_draft = exact_mode && rows == 5 && shared_expert.w1.exl3_k == 6 &&
                               H == 5120 && shared_inter == 2304;
     if (pair_fast && !shared_draft) {
@@ -1260,81 +1227,34 @@ inline void RunDeviceMoeSublayer(const Dsv41DeviceLinear& gate_proj, const float
                          ws.exl3_xh_b);
       CheckLaunch("SharedPairIn");
       const int n_blocks = shared_inter >> 7;
-      const int n_chunks = H >> 7;
-      const size_t pair_cap = std::min(ws.exl3_part_a_cap, ws.exl3_part_b_cap);
-      int S = 1;
-      if (!exact_mode && pair_cap > 0) {
-        for (int cand : {8, 5, 4, 2}) {
-          if ((n_chunks % cand) == 0 && (n_chunks / cand) >= 2 && 2 * n_blocks * cand <= 360 &&
-              static_cast<size_t>(cand) * static_cast<size_t>(rows) * static_cast<size_t>(shared_inter) <= pair_cap) {
-            S = cand;
-            break;
-          }
-        }
-      }
       const int stagger = exact_mode ? 0 : 1;
-      if (S == 1) {
-        const dim3 g_pair(static_cast<unsigned>(n_blocks), 2u);
-        if (rows == 1) {
-          if (shared_expert.w1.exl3_k == 5) {
-            hipLaunchKernelGGL((Dsv41Exl3PairFastGemvKernel<5, 1, true>), g_pair, dim3(256), 0, stream,
-                               shared_expert.w1.tiles, shared_expert.w1.out_scale, ws.exl3_xh_a,
-                               shared_expert.w3.tiles, shared_expert.w3.out_scale, ws.exl3_xh_b, H, shared_inter, 1, 1,
-                               stagger, 1, ws.shared_gate, ws.shared_up);
-          } else {
-            hipLaunchKernelGGL((Dsv41Exl3PairFastGemvKernel<6, 1, true>), g_pair, dim3(256), 0, stream,
-                               shared_expert.w1.tiles, shared_expert.w1.out_scale, ws.exl3_xh_a,
-                               shared_expert.w3.tiles, shared_expert.w3.out_scale, ws.exl3_xh_b, H, shared_inter, 1, 1,
-                               stagger, 1, ws.shared_gate, ws.shared_up);
-          }
+      const dim3 g_pair(static_cast<unsigned>(n_blocks), 2u);
+      if (rows == 1) {
+        if (shared_expert.w1.exl3_k == 5) {
+          hipLaunchKernelGGL((Dsv41Exl3PairFastGemvKernel<5, 1, true>), g_pair, dim3(256), 0, stream,
+                             shared_expert.w1.tiles, shared_expert.w1.out_scale, ws.exl3_xh_a,
+                             shared_expert.w3.tiles, shared_expert.w3.out_scale, ws.exl3_xh_b, H, shared_inter, 1, 1,
+                             stagger, 1, ws.shared_gate, ws.shared_up);
         } else {
-          if (shared_expert.w1.exl3_k == 5) {
-            hipLaunchKernelGGL((Dsv41Exl3PairFastGemvKernel<5, 6, true>), g_pair, dim3(256), 0, stream,
-                               shared_expert.w1.tiles, shared_expert.w1.out_scale, ws.exl3_xh_a,
-                               shared_expert.w3.tiles, shared_expert.w3.out_scale, ws.exl3_xh_b, H, shared_inter, rows,
-                               1, stagger, 1, ws.shared_gate, ws.shared_up);
-          } else {
-            hipLaunchKernelGGL((Dsv41Exl3PairFastGemvKernel<6, 6, true>), g_pair, dim3(256), 0, stream,
-                               shared_expert.w1.tiles, shared_expert.w1.out_scale, ws.exl3_xh_a,
-                               shared_expert.w3.tiles, shared_expert.w3.out_scale, ws.exl3_xh_b, H, shared_inter, rows,
-                               1, stagger, 1, ws.shared_gate, ws.shared_up);
-          }
+          hipLaunchKernelGGL((Dsv41Exl3PairFastGemvKernel<6, 1, true>), g_pair, dim3(256), 0, stream,
+                             shared_expert.w1.tiles, shared_expert.w1.out_scale, ws.exl3_xh_a,
+                             shared_expert.w3.tiles, shared_expert.w3.out_scale, ws.exl3_xh_b, H, shared_inter, 1, 1,
+                             stagger, 1, ws.shared_gate, ws.shared_up);
         }
-        CheckLaunch("SharedPairGemv");
       } else {
-        const dim3 g_pair(static_cast<unsigned>(n_blocks), 2u, static_cast<unsigned>(S));
-        if (rows == 1) {
-          if (shared_expert.w1.exl3_k == 5) {
-            hipLaunchKernelGGL((Dsv41Exl3PairFastGemvKernel<5, 1, false>), g_pair, dim3(256), 0, stream,
-                               shared_expert.w1.tiles, shared_expert.w1.out_scale, ws.exl3_xh_a,
-                               shared_expert.w3.tiles, shared_expert.w3.out_scale, ws.exl3_xh_b, H, shared_inter, 1, S,
-                               stagger, 1, ws.exl3_part_a, ws.exl3_part_b);
-          } else {
-            hipLaunchKernelGGL((Dsv41Exl3PairFastGemvKernel<6, 1, false>), g_pair, dim3(256), 0, stream,
-                               shared_expert.w1.tiles, shared_expert.w1.out_scale, ws.exl3_xh_a,
-                               shared_expert.w3.tiles, shared_expert.w3.out_scale, ws.exl3_xh_b, H, shared_inter, 1, S,
-                               stagger, 1, ws.exl3_part_a, ws.exl3_part_b);
-          }
+        if (shared_expert.w1.exl3_k == 5) {
+          hipLaunchKernelGGL((Dsv41Exl3PairFastGemvKernel<5, 6, true>), g_pair, dim3(256), 0, stream,
+                             shared_expert.w1.tiles, shared_expert.w1.out_scale, ws.exl3_xh_a,
+                             shared_expert.w3.tiles, shared_expert.w3.out_scale, ws.exl3_xh_b, H, shared_inter, rows,
+                             1, stagger, 1, ws.shared_gate, ws.shared_up);
         } else {
-          if (shared_expert.w1.exl3_k == 5) {
-            hipLaunchKernelGGL((Dsv41Exl3PairFastGemvKernel<5, 6, false>), g_pair, dim3(256), 0, stream,
-                               shared_expert.w1.tiles, shared_expert.w1.out_scale, ws.exl3_xh_a,
-                               shared_expert.w3.tiles, shared_expert.w3.out_scale, ws.exl3_xh_b, H, shared_inter, rows,
-                               S, stagger, 1, ws.exl3_part_a, ws.exl3_part_b);
-          } else {
-            hipLaunchKernelGGL((Dsv41Exl3PairFastGemvKernel<6, 6, false>), g_pair, dim3(256), 0, stream,
-                               shared_expert.w1.tiles, shared_expert.w1.out_scale, ws.exl3_xh_a,
-                               shared_expert.w3.tiles, shared_expert.w3.out_scale, ws.exl3_xh_b, H, shared_inter, rows,
-                               S, stagger, 1, ws.exl3_part_a, ws.exl3_part_b);
-          }
+          hipLaunchKernelGGL((Dsv41Exl3PairFastGemvKernel<6, 6, true>), g_pair, dim3(256), 0, stream,
+                             shared_expert.w1.tiles, shared_expert.w1.out_scale, ws.exl3_xh_a,
+                             shared_expert.w3.tiles, shared_expert.w3.out_scale, ws.exl3_xh_b, H, shared_inter, rows,
+                             1, stagger, 1, ws.shared_gate, ws.shared_up);
         }
-        CheckLaunch("SharedPairGemvSplit");
-        const int out_blks = rows * n_blocks;
-        hipLaunchKernelGGL(Dsv41Exl3PairOutTransformKernel, dim3(static_cast<unsigned>((out_blks + 7) / 8)), dim3(256),
-                           0, stream, ws.exl3_part_a, shared_expert.w1.out_scale, ws.exl3_part_b,
-                           shared_expert.w3.out_scale, rows, shared_inter, S, 1, ws.shared_gate, ws.shared_up);
-        CheckLaunch("SharedPairOutSplit");
       }
+      CheckLaunch("SharedPairGemv");
     } else {
       RunDeviceLinear(shared_expert.w1, sub_in, rows, true, exact_mode, ws.exl3_xh_a, ws.exl3_part_a, ws.shared_gate,
                       stream, ws.exl3_part_a_cap);
@@ -2486,19 +2406,12 @@ class DeepseekV41GpuModel {
                                             g.rms_norm_eps, exact_mode, ws_.hc_part, ws_.hc_inv_rms, ws_.attn_pre,
                                             ws_.attn_post, ws_.attn_comb, ws_.sub_in, stream);
 
-        gpu_detail::RunDeviceLinear(ml.wq_a, ws_.sub_in, total_rows, true, exact_mode, ws_.exl3_xh_attn,
-                                    ws_.exl3_part_attn, ws_.qr, stream, ws_.exl3_part_attn_cap);
-        hipLaunchKernelGGL(Dsv41RmsNormKernel, dim3(static_cast<unsigned>(total_rows)), dim3(256), 0, stream, ws_.qr,
-                           ml.q_norm, total_rows, QL, g.rms_norm_eps, 1, ws_.qr);
+        RunQueryAndWindow(ml, total_rows, exact_mode, ws_.cur_win_kv, stream);
         gpu_detail::RunDeviceLinear(ml.wq_b, ws_.qr, total_rows, true, exact_mode, ws_.exl3_xh_attn, ws_.exl3_part_attn,
                                     ws_.q, stream, ws_.exl3_part_attn_cap);
         hipLaunchKernelGGL(Dsv41RopeAdjacentKernel, dim3(static_cast<unsigned>(total_rows * NH)), dim3(128), 0, stream,
                            ws_.q, ws_.rope_slide_freqs, ws_.d_positions, total_rows, NH, HD, RD, 0, 1);
 
-        gpu_detail::RunDeviceLinear(ml.wkv, ws_.sub_in, total_rows, true, exact_mode, ws_.exl3_xh_attn,
-                                    ws_.exl3_part_attn, ws_.cur_win_kv, stream, ws_.exl3_part_attn_cap);
-        hipLaunchKernelGGL(Dsv41RmsNormKernel, dim3(static_cast<unsigned>(total_rows)), dim3(256), 0, stream,
-                           ws_.cur_win_kv, ml.kv_norm, total_rows, HD, g.rms_norm_eps, 1, ws_.cur_win_kv);
         hipLaunchKernelGGL(Dsv41RopeAdjacentKernel, dim3(static_cast<unsigned>(total_rows)), dim3(128), 0, stream,
                            ws_.cur_win_kv, ws_.rope_slide_freqs, ws_.d_positions, total_rows, 1, HD, RD, 0, 1);
         if (simulate_act_quant_) {
@@ -3023,10 +2936,8 @@ class DeepseekV41GpuModel {
                                           ws_.hc_part, ws_.hc_inv_rms, ws_.attn_pre, ws_.attn_post, ws_.attn_comb,
                                           ws_.sub_in, stream);
 
-      gpu_detail::RunDeviceLinear(ml.wq_a, ws_.sub_in, B_blk, true, exact_mode, ws_.exl3_xh_attn, ws_.exl3_part_attn,
-                                  ws_.qr, stream, ws_.exl3_part_attn_cap);
-      hipLaunchKernelGGL(Dsv41RmsNormKernel, dim3(static_cast<unsigned>(B_blk)), dim3(256), 0, stream, ws_.qr,
-                         ml.q_norm, B_blk, QL, g.rms_norm_eps, 1, ws_.qr);
+      float* kv_blk = ws_.kv_bank + static_cast<size_t>(hist) * static_cast<size_t>(HD);
+      RunQueryAndWindow(ml, B_blk, exact_mode, kv_blk, stream);
       gpu_detail::RunDeviceLinear(ml.wq_b, ws_.qr, B_blk, true, exact_mode, ws_.exl3_xh_attn, ws_.exl3_part_attn, ws_.q,
                                   stream, ws_.exl3_part_attn_cap);
       hipLaunchKernelGGL(Dsv41RopeAdjacentKernel, dim3(static_cast<unsigned>(B_blk * NH)), dim3(128), 0, stream, ws_.q,
@@ -3036,11 +2947,6 @@ class DeepseekV41GpuModel {
         hipLaunchKernelGGL(Dsv41WindowRingCopyKernel, dim3(static_cast<unsigned>(hist)), dim3(256), 0, stream,
                            st.mtp_window_kv[m], p0, hist, W, HD, ws_.kv_bank, st.native, positions);
       }
-      float* kv_blk = ws_.kv_bank + static_cast<size_t>(hist) * static_cast<size_t>(HD);
-      gpu_detail::RunDeviceLinear(ml.wkv, ws_.sub_in, B_blk, true, exact_mode, ws_.exl3_xh_attn, ws_.exl3_part_attn,
-                                  kv_blk, stream, ws_.exl3_part_attn_cap);
-      hipLaunchKernelGGL(Dsv41RmsNormKernel, dim3(static_cast<unsigned>(B_blk)), dim3(256), 0, stream, kv_blk,
-                         ml.kv_norm, B_blk, HD, g.rms_norm_eps, 1, kv_blk);
       hipLaunchKernelGGL(Dsv41RopeAdjacentKernel, dim3(static_cast<unsigned>(B_blk)), dim3(128), 0, stream, kv_blk,
                          ws_.rope_slide_freqs, ws_.d_positions, B_blk, 1, HD, RD, 0, 1);
       if (simulate_act_quant_) {
@@ -3264,6 +3170,22 @@ class DeepseekV41GpuModel {
     return compress_len;
   }
 
+  // Normalized query latents (ws_.qr) and window keys of one attention layer.
+  template <class Layer>
+  void RunQueryAndWindow(const Layer& l, int rows, bool exact_mode, float* kv, hipStream_t stream) {
+    const auto& g = w_->cfg.geom;
+    if (exact_mode || !gpu_detail::RunFusedPair(l.wq_a, l.wkv, ws_.sub_in, rows, ws_.exl3_part_attn, ws_.exl3_part_attn_cap,
+                                                ws_.qr, kv, stream)) {
+      gpu_detail::RunDeviceLinear(l.wq_a, ws_.sub_in, rows, true, exact_mode, ws_.exl3_xh_attn, ws_.exl3_part_attn, ws_.qr,
+                                  stream, ws_.exl3_part_attn_cap);
+      gpu_detail::RunDeviceLinear(l.wkv, ws_.sub_in, rows, true, exact_mode, ws_.exl3_xh_attn, ws_.exl3_part_attn, kv,
+                                  stream, ws_.exl3_part_attn_cap);
+    }
+    hipLaunchKernelGGL(Dsv41RmsNormPairKernel, dim3(static_cast<unsigned>(rows), 2), dim3(256), 0, stream, ws_.qr, l.q_norm,
+                       g.q_lora_rank, kv, l.kv_norm, g.head_dim, rows, g.rms_norm_eps);
+    gpu_detail::CheckLaunch("QueryAndWindow");
+  }
+
   void RunAttentionLayerGpu(const Dsv41DeviceLayerWeights& dl, int start_pos, int seqlen, bool exact_mode,
                             Dsv41DeviceState& st, int& shared_kv_src_slot, int& shared_comp_k,
                             Dsv41VerifyRollback* rb, hipStream_t stream, int limit, int history) {
@@ -3285,15 +3207,7 @@ class DeepseekV41GpuModel {
     //    wq_b -> RoPE -> SparseAttn -> InvRoPE -> wo_a runs in strips of ws_.attn_strip_rows (<= 2048) below so
     //    ws_.q and ws_.attn_o halve at T=4096 while keeping PHASE_ATTN <= PHASE_MOE.
     if (prof_.enabled) prof_.StartGpu(stream);
-    gpu_detail::RunDeviceLinear(dl.wq_a, ws_.sub_in, seqlen, true, exact_mode, ws_.exl3_xh_attn, ws_.exl3_part_attn,
-                                ws_.qr, stream, ws_.exl3_part_attn_cap);
-    hipLaunchKernelGGL(Dsv41RmsNormKernel, dim3(static_cast<unsigned>(seqlen)), dim3(256), 0, stream, ws_.qr,
-                       dl.q_norm, seqlen, QL, g.rms_norm_eps, 1, ws_.qr);
-
-    gpu_detail::RunDeviceLinear(dl.wkv, ws_.sub_in, seqlen, true, exact_mode, ws_.exl3_xh_attn, ws_.exl3_part_attn,
-                                ws_.cur_win_kv, stream, ws_.exl3_part_attn_cap);
-    hipLaunchKernelGGL(Dsv41RmsNormKernel, dim3(static_cast<unsigned>(seqlen)), dim3(256), 0, stream, ws_.cur_win_kv,
-                       dl.kv_norm, seqlen, HD, g.rms_norm_eps, 1, ws_.cur_win_kv);
+    RunQueryAndWindow(dl, seqlen, exact_mode, ws_.cur_win_kv, stream);
     hipLaunchKernelGGL(Dsv41RopeAdjacentKernel, dim3(static_cast<unsigned>(seqlen)), dim3(128), 0, stream,
                        ws_.cur_win_kv, rope_freqs, ws_.d_positions, seqlen, 1, HD, RD, 0, 1);
     // Read the old prefix before the chunk overwrites it. Single-token
@@ -3816,19 +3730,12 @@ class DeepseekV41GpuModel {
       throw std::invalid_argument("deepseek_v41 gpu_model: RunBatchedAttentionLayerGpu exceeds attn_strip_rows");
     }
     // 1. Shared Q + window KV projections & RoPE across all total_rows.
-    gpu_detail::RunDeviceLinear(dl.wq_a, ws_.sub_in, total_rows, true, exact_mode, ws_.exl3_xh_attn,
-                                ws_.exl3_part_attn, ws_.qr, stream, ws_.exl3_part_attn_cap);
-    hipLaunchKernelGGL(Dsv41RmsNormKernel, dim3(static_cast<unsigned>(total_rows)), dim3(256), 0, stream, ws_.qr,
-                       dl.q_norm, total_rows, QL, g.rms_norm_eps, 1, ws_.qr);
+    RunQueryAndWindow(dl, total_rows, exact_mode, ws_.cur_win_kv, stream);
     gpu_detail::RunDeviceLinear(dl.wq_b, ws_.qr, total_rows, true, exact_mode, ws_.exl3_xh_attn, ws_.exl3_part_attn,
                                 ws_.q, stream, ws_.exl3_part_attn_cap);
     hipLaunchKernelGGL(Dsv41RopeAdjacentKernel, dim3(static_cast<unsigned>(total_rows * NH)), dim3(128), 0, stream,
                        ws_.q, rope_freqs, ws_.d_positions, total_rows, NH, HD, RD, 0, 1);
 
-    gpu_detail::RunDeviceLinear(dl.wkv, ws_.sub_in, total_rows, true, exact_mode, ws_.exl3_xh_attn, ws_.exl3_part_attn,
-                                ws_.cur_win_kv, stream, ws_.exl3_part_attn_cap);
-    hipLaunchKernelGGL(Dsv41RmsNormKernel, dim3(static_cast<unsigned>(total_rows)), dim3(256), 0, stream,
-                       ws_.cur_win_kv, dl.kv_norm, total_rows, HD, g.rms_norm_eps, 1, ws_.cur_win_kv);
     hipLaunchKernelGGL(Dsv41RopeAdjacentKernel, dim3(static_cast<unsigned>(total_rows)), dim3(128), 0, stream,
                        ws_.cur_win_kv, rope_freqs, ws_.d_positions, total_rows, 1, HD, RD, 0, 1);
 
