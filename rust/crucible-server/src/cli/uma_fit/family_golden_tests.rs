@@ -198,3 +198,94 @@ fn every_family_keeps_its_uma_sizes_ladders_and_startup_checks() {
     }
     assert!(changed.is_empty(), "changed UMA outputs:\n{changed}");
 }
+
+/// Sizes with the storage modes that a serve command can set, and the errors of an expert stream.
+fn mode_lines(dir: &Path) -> String {
+    let mut out = String::new();
+    let stream = resolve_dsv41_expert_stream(Some(512), None, false, dir).unwrap().unwrap();
+    for (exact, pool, head_screen) in [(true, "auto", "auto"), (false, "1", "0"), (false, "0", "1")] {
+        for expert_stream in [None, Some(&stream)] {
+            for window in [0, 4096] {
+                let modes = StorageModes { exact, pool, head_screen, vision: true, expert_stream };
+                let kv_layout = KvCacheLayout::resolve(None, None);
+                let result = match measure_storage(dir, true, window, modes, kv_layout, 8) {
+                    Ok((fp, s, pack)) => format!(
+                        "{fp:?} {:?} {} {} {} {pack:?}", s.kv_layout, s.pool_bf16, s.has_mtp, s.window
+                    ),
+                    Err(e) => format!("error {}", e.replace(&*dir.to_string_lossy(), "DIR")),
+                };
+                out += &format!("{exact} {pool} {head_screen} {} {window}: {result}\n", expert_stream.is_some());
+            }
+        }
+    }
+    out
+}
+
+/// Make the geometry of the config unreadable; the family stays readable.
+fn damage_config(dir: &Path, family: FamilyId) {
+    let path = dir.join("config.json");
+    let Ok(config) = fs::read_to_string(&path) else { return };
+    let mut bad = r#""num_hidden_layers":"bad","vocab_size":"bad""#.to_string();
+    if family != FamilyId::Qwen4Moe {
+        bad += r#","hidden_size":"bad""#;
+    }
+    let config = match family {
+        FamilyId::MuseGlimmer => config.replace(r#""text_config":{"#, &format!(r#""text_config":{{{bad},"#)),
+        FamilyId::FlashNext => config.replace(r#","hidden_size":2560"#, ""),
+        _ => config,
+    };
+    fs::write(&path, config.replacen('{', &format!("{{{bad},"), 1)).unwrap();
+    let parses = match family {
+        FamilyId::DeepseekV41 => formats::deepseekv41_config(dir).is_ok(),
+        FamilyId::Glm => formats::glm5next_config(dir).is_ok(),
+        FamilyId::Inkling => formats::inkling2_config(dir).is_ok(),
+        FamilyId::MuseGlimmer => formats::muse_glimmer_config(dir).is_ok(),
+        FamilyId::Qwen4Dense => formats::qwen4_dense_config(dir).is_ok(),
+        _ => false,
+    };
+    assert!(!parses, "{family:?}: the damaged config still parses");
+}
+
+/// (family, storage modes with a good config, all sections with an unreadable config).
+const GOLDEN_EDGE: [(FamilyId, [&str; 2]); 10] = [
+    (FamilyId::NemoChonk, ["256152105d57eb07", "6950fca7c94c3571"]),
+    (FamilyId::DeepseekV41, ["3876581e6472546f", "1ccdf4479d30ac00"]),
+    (FamilyId::Glm, ["0005942cabf8698e", "9e7d316ca06fc332"]),
+    (FamilyId::Inkling, ["33d221d109ba3642", "2c770cd1ec2ad78e"]),
+    (FamilyId::MuseGlimmer, ["54efc2ed4461ee08", "1f901e0efd22e9b6"]),
+    (FamilyId::Hy4, ["787292856641f55b", "292e44fbf2eee434"]),
+    (FamilyId::Qwen4Dense, ["0d57e982af3b2923", "357e6876d5aa4ca9"]),
+    (FamilyId::Qwen4Moe, ["6745ede80de197bd", "23536b45a0d3c402"]),
+    (FamilyId::FlashNext, ["0fcdd7488abc5726", "a684e3d653aba221"]),
+    (FamilyId::Unknown, ["be0bf26ab0d88811", "30bdae9afffc4771"]),
+];
+
+#[test]
+fn every_family_keeps_its_uma_modes_and_unreadable_config_fallbacks() {
+    assert_eq!(GOLDEN_EDGE.map(|(family, _)| family), FamilyId::ALL);
+    let mut changed = String::new();
+    for (family, golden) in GOLDEN_EDGE {
+        let mut sections = [String::new(), String::new()];
+        for (weights, exl3) in [(22, false), (70, true)] {
+            // 1 GiB apart from the other test: both tests run at the same time and name folders by size.
+            let fixture = Fixture::new(family, weights + 1, exl3);
+            let dir = fixture.0.as_path();
+            sections[0] += &format!("# {weights} GiB, exl3 {exl3}\n{}", mode_lines(dir));
+            damage_config(dir, family);
+            assert_eq!(detect_family(dir), family);
+            for lines in [mode_lines, measure_lines, ladder_lines, check_lines] {
+                sections[1] += &format!("# {weights} GiB, exl3 {exl3}\n{}", lines(dir));
+            }
+        }
+        if let Some(dir) = std::env::var_os("CRUCIBLE_UMA_GOLDEN_DIR") {
+            for (name, section) in ["modes", "damaged"].iter().zip(&sections) {
+                fs::write(Path::new(&dir).join(format!("{family:?}-{name}.txt")), section).unwrap();
+            }
+        }
+        let digests = sections.map(|text| hex_digest(&Sha256::digest(text.as_bytes()))[..16].to_string());
+        if digests.iter().ne(golden.iter()) {
+            changed += &format!("    (FamilyId::{family:?}, {digests:?}),\n");
+        }
+    }
+    assert!(changed.is_empty(), "changed UMA outputs:\n{changed}");
+}

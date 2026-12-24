@@ -709,7 +709,7 @@ struct WeightScan {
     counted_vision_k6: bool,
     has_mtp: bool,
     exl3: bool,
-    /// The Inkling head screen is on, and its tensor is not found yet.
+    /// The Inkling head screen is on: look for its tensor.
     check_inkling_head: bool,
     inkling_exl3_head: bool,
     pack: MoePack,
