@@ -1165,6 +1165,8 @@ add_custom_target(nemochonk_native_wide_gpu DEPENDS "${CMAKE_BINARY_DIR}/bin/nem
 add_custom_target(nemochonk_native_scan_gpu DEPENDS "${CMAKE_BINARY_DIR}/bin/nemochonk_native_scan_gpu")
 add_custom_target(nemochonk_native_attend_gpu DEPENDS "${CMAKE_BINARY_DIR}/bin/nemochonk_native_attend_gpu")
 add_custom_target(nemochonk_native_experts_gpu DEPENDS "${CMAKE_BINARY_DIR}/bin/nemochonk_native_experts_gpu")
+add_custom_target(nemochonk_native_select_gpu DEPENDS "${CMAKE_BINARY_DIR}/bin/nemochonk_native_select_gpu")
+add_custom_target(nemochonk_native_gather_gpu DEPENDS "${CMAKE_BINARY_DIR}/bin/nemochonk_native_gather_gpu")
 add_executable(nemochonk_huffman_test tests/nemochonk/kernel_huffman_test.cc)
 target_compile_options(nemochonk_huffman_test PRIVATE -O2)
 add_test(NAME nemochonk_huffman_test COMMAND nemochonk_huffman_test)

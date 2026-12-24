@@ -51,6 +51,7 @@ The GPU processes up to 4,096 prompt tokens per pass in default mode and 256 in 
 The CPU reference uses 256. With multiple slots, the default GPU mode yields after 512 prompt tokens.
 
 Two CMake options raise the limit of a pass in default mode. Both are `OFF` by default.
+If both are `ON`, `NEMOCHONK_PREFILL_16K` sets the limit.
 The values are for the `full-k54` pack on a Radeon 8060S:
 
 | Option | Tokens per pass | GPU memory | Longest pass of a 16K prompt |
