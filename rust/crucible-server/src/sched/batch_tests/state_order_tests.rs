@@ -710,7 +710,7 @@ fn a_continuation_releases_its_over_limit_reservation_on_every_exit() {
         s.batch.admit().unwrap(); // drains follow into waiting, sweeps peer (-6 -> 5)
         assert_eq!(s.batch.shared.pending_tokens(), 5, "{exit}");
         // Refill pending to 11 with a blocked peer that does not fit the 128-token slot.
-        let large_peer = job(&format!(r#"{{"ids": [1, 2, 3, 4, 5, 6], "max_tokens": 200}}"#));
+        let large_peer = job(r#"{"ids": [1, 2, 3, 4, 5, 6], "max_tokens": 200}"#);
         queue(&mut s, &large_peer);
         assert_eq!(s.batch.shared.pending_tokens(), 11, "{exit}");
         assert!(batch_submit(&s.batch.shared, &[9], &request(4), &SubmitOptions::new()).is_err(), "{exit}");
