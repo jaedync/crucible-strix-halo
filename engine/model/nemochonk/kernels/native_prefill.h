@@ -306,24 +306,32 @@ inline hipError_t ProjectHuffmanTiles(huffman::View view, const uint16_t* packed
 
 // Expand all four GDP input projections (Q=3072, K=9216, V=4608, gate=1536; total 18432 x 3072)
 // into one contiguous TileProduct weight buffer and run one 256-row swizzled TileProduct launch.
+inline constexpr size_t kGdpQRows = 3072;
+inline constexpr size_t kGdpKRows = 9216;
+inline constexpr size_t kGdpVRows = 4608;
+inline constexpr size_t kGdpGateRows = 1536;
+inline constexpr size_t kGdpVRowOffset = kGdpQRows + kGdpKRows;
+inline constexpr size_t kGdpGateRowOffset = kGdpVRowOffset + kGdpVRows;
+inline constexpr size_t kGdpTotalRows = kGdpGateRowOffset + kGdpGateRows;
+
 inline hipError_t ProjectHuffmanGdpTiles(huffman::View q, huffman::View k, huffman::View v,
                                          huffman::View gate, const uint16_t* packed, void* y,
                                          int rows, uint16_t* tile, bool compact) {
-  if (rows <= 0 || q.rows != 3072 || k.rows != 9216 || v.rows != 4608 || gate.rows != 1536 ||
-      !packed || !y || !tile) {
+  if (rows <= 0 || q.rows != kGdpQRows || k.rows != kGdpKRows || v.rows != kGdpVRows ||
+      gate.rows != kGdpGateRows || !packed || !y || !tile) {
     return hipErrorInvalidValue;
   }
   auto status = ExpandHuffman<3072>(q, tile);
   if (status != hipSuccess) return status;
-  status = ExpandHuffman<3072>(k, tile + size_t(3072) * 3072);
+  status = ExpandHuffman<3072>(k, tile + kGdpQRows * 3072);
   if (status != hipSuccess) return status;
-  status = ExpandHuffman<3072>(v, tile + size_t(12288) * 3072);
+  status = ExpandHuffman<3072>(v, tile + kGdpVRowOffset * 3072);
   if (status != hipSuccess) return status;
-  status = ExpandHuffman<3072>(gate, tile + size_t(16896) * 3072);
+  status = ExpandHuffman<3072>(gate, tile + kGdpGateRowOffset * 3072);
   if (status != hipSuccess) return status;
   if (compact)
-    return g64::MultiplyTiles<256, true, true>(packed, tile, reinterpret_cast<uint16_t*>(y), 18432, 3072, rows);
-  return g64::MultiplyTiles<256, true, false>(packed, tile, reinterpret_cast<float*>(y), 18432, 3072, rows);
+    return g64::MultiplyTiles<256, true, true>(packed, tile, reinterpret_cast<uint16_t*>(y), int(kGdpTotalRows), 3072, rows);
+  return g64::MultiplyTiles<256, true, false>(packed, tile, reinterpret_cast<float*>(y), int(kGdpTotalRows), 3072, rows);
 }
 
 // Reuse the packed 3072-wide BF16 GDP activation panel for native BF16 decay (24) + beta (72).

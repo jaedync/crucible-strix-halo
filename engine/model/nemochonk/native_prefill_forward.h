@@ -109,9 +109,9 @@ inline void Network::NativeRecurrent(const RecurrentWeights& w, int m, int layer
     {
       native_prefill_detail::EventTimer tm(&prof->expand_huff_ms);
       HIP_OK(np::ExpandHuffman<3072>(w.q, Tiles()));
-      HIP_OK(np::ExpandHuffman<3072>(w.k, Tiles() + size_t(3072) * 3072));
-      HIP_OK(np::ExpandHuffman<3072>(w.v, Tiles() + size_t(12288) * 3072));
-      HIP_OK(np::ExpandHuffman<3072>(w.gate, Tiles() + size_t(16896) * 3072));
+      HIP_OK(np::ExpandHuffman<3072>(w.k, Tiles() + np::kGdpQRows * 3072));
+      HIP_OK(np::ExpandHuffman<3072>(w.v, Tiles() + np::kGdpVRowOffset * 3072));
+      HIP_OK(np::ExpandHuffman<3072>(w.gate, Tiles() + np::kGdpGateRowOffset * 3072));
     }
     {
       native_prefill_detail::EventTimer tm(&prof->tile_gdp_ms);
