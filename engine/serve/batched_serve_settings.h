@@ -2,6 +2,8 @@
 #pragma once
 #include "serve_settings.h"
 #include "pd_options.h"
+#include "../layers/numerics.h"
+#include "../runtime/prefill_checkpoints.h"
 #include "../runtime/state_disk_limits.h"
 #include "../switches.h"
 #include "../model/flashnext/geometry.h"
@@ -31,6 +33,7 @@ struct BatchedServeSettings {
   uint32_t kv_min_segments=0;
   double kv_idle_shrink_seconds=45.0;
   double kv_cold_max_idle_seconds=0.0;
+  int prefill_checkpoint_interval=0;
   // The disk tier (state_disk.h): a directory inside $HOME for spilled states, empty for off, and its size limit.
   std::string state_dir;
   int state_disk_gib=64;
@@ -103,6 +106,9 @@ inline BatchedServeSettings ParseBatchedServeSettings(std::span<const std::strin
     else if (key=="--kv-min-segments") {
       result.kv_min_segments=ServeNumber<uint32_t>(value);
       if (result.kv_min_segments>256) throw std::invalid_argument("--kv-min-segments must be in [0,256]");
+    }
+    else if (key=="--prefill-checkpoint-interval") {
+      result.prefill_checkpoint_interval=ServeNumber<int>(value);
     }
     else if (key=="--admission-reserve-mib") {
       const int parsed=ServeNumber<int>(value);
@@ -218,6 +224,9 @@ inline BatchedServeSettings ParseBatchedServeSettings(std::span<const std::strin
   if (result.prefill_rows<kServePrefillAuto || result.prefill_rows>kServeMaxPrefillRows)
     throw std::invalid_argument("batch prefill rows exceed the supported range");
   const bool paged = result.short_streams == 0 && !SwitchText("CRUCIBLE_LOOP_ADAPTER");
+  CheckPrefillCheckpointInterval(result.prefill_checkpoint_interval, NumericsExact());
+  if (result.prefill_checkpoint_interval > 0 && !paged)
+    throw std::invalid_argument("--prefill-checkpoint-interval requires unified paged KV");
   if (!paged && !seen.contains("--conversation-cache-mib")) result.cache_mib=kLegacyCacheMib;
   if (result.cache_mib<0 || result.cache_mib>kServeMaxCacheMib)
     throw std::invalid_argument("batch cache budget must fit 0..131072 MiB");

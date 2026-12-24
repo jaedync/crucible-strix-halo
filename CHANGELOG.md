@@ -5,6 +5,14 @@ The same text is in the notes of each release on GitHub.
 
 ## Unreleased
 
+### Mid-prefill cache checkpoints (`#347`, `#349`)
+
+- Added Anthropic `cache_control: {"type": "ephemeral"}` breakpoint mapping on `POST /v1/messages` (`system`, `tools`, and `messages` blocks) and opt-in periodic prefill checkpoints (`--prefill-checkpoint-interval N`, default `0`, multiple of `64` up to `1048576`) across all four unified paged-KV families (`Mistral 5 Nano`, `Qwen4` / `Flash-Next`, `GLM-5.3-Flash`, and `DeepSeek-V4.1-Flash`):
+  - Added shared pure-host planner `engine/runtime/prefill_checkpoints.h` with 64-token grid alignment, image-span clamping, tail-row guards, 16-breakpoint capping, startup host-budget warnings, and `CRUCIBLE_EXACT=1` / `cache_control: "bypass"` suppression.
+  - Resolved `cache_control: {"type": "ephemeral"}` blocks during Anthropic-to-chat conversion in `crucible-server`, verified exact prompt-prefix token equality in `native_tokenizer.rs`, and gated wire emission of `"cache_breakpoints"` on engine `ready` capability `"cache_breakpoints": true` and non-bypass requests.
+  - Added `prefill_checkpoint_interval` to `GET /v1/identity` and rejected positive intervals at startup on non-paged families, `--serial`, split non-paged QSA configs, and `CRUCIBLE_EXACT=1`.
+  - Promoted resident checkpoint hits in LRU order via shared `TouchCheckpointLru` on `Mistral 5 Nano` (`gdp_lru_`) and `Qwen4` / `Flash-Next` (`ckpt_lru_`), consolidated orphan off-grid pruning in `kv_spill_policy.h`, and triggered prune recheck on discard releases across `GLM-5.3-Flash`, `DeepSeek-V4.1-Flash`, and `Mistral 5 Nano`.
+
 ### Server identity endpoint (`GET /v1/identity`) and scheduler/server reliability fixes
 
 - Added `GET /v1/identity` (`object: "crucible.identity"`, `schema_version: 1`) reporting version, git commit (with `CRUCIBLE_GIT_SHA` fallback), host and KFD `gfx` target architecture, loaded engine identity, startup load time, sanitized scalar/boolean runtime flags, and two-tier checkpoint weight digests (`weights.manifest_sha256` computed synchronously from metadata and safetensors headers, plus opt-in single-flight streaming `weights.sha256` persisted at mode `0600` via `CRUCIBLE_IDENTITY_FULL_DIGEST=1` or `?digest=full`). Enforces standard `Host` validation, API key auth, and access logging with zero filesystem path or secret leakage.

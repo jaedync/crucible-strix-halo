@@ -395,6 +395,7 @@ impl ReadyCheck {
         self.state_disk = has_state_dir && matches!(ready.get("state_disk"), Some(Value::Bool(true)));
         config.kv_pool_op = matches!(ready.get("kv_pool"), Some(Value::Bool(true)));
         config.kv_pool_release_op = matches!(ready.get("kv_pool_release"), Some(Value::Bool(true)));
+        config.cache_breakpoints_op = matches!(ready.get("cache_breakpoints"), Some(Value::Bool(true)));
         config.append_op = matches!(ready.get("append"), Some(Value::Bool(true)));
         config.fork_op = matches!(ready.get("fork"), Some(Value::Bool(true)));
         if self.state_disk || (config.kv_pool_op && has_state_dir) {
@@ -1315,5 +1316,29 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ready_check_parses_cache_breakpoints_capability() {
+        let with_cap = crucible_chat::pyjson::loads(
+            r#"{"event":"ready","protocol":"batch-v1","context":4096,"streams":1,"prefill_rows":2048,"slot_contexts":[4096],"kv_pool":true,"cache_breakpoints":true,"model":{"arch":"qwen4_moe","vocab":248320,"eos":248044,"layers":40,"hidden":2048}}"#,
+        )
+        .unwrap();
+        let without_cap = crucible_chat::pyjson::loads(
+            r#"{"event":"ready","protocol":"batch-v1","context":4096,"streams":1,"prefill_rows":2048,"slot_contexts":[4096],"kv_pool":false,"model":{"arch":"qwen4_moe","vocab":248320,"eos":248044,"layers":40,"hidden":2048}}"#,
+        )
+        .unwrap();
+        for (ready, expect_cap) in [(with_cap, true), (without_cap, false)] {
+            let mut check = ReadyCheck {
+                streams: 1,
+                requested_prefill: Some(2048),
+                expected_contexts: vec![4096],
+                requested_layout: (1, 4096, 0),
+                ..ReadyCheck::default()
+            };
+            let mut config = EngineConfig { context: 4096, stop_ids: vec![248044], ..EngineConfig::default() };
+            check.validate(&mut config, &ready).unwrap();
+            assert_eq!(config.cache_breakpoints_op, expect_cap);
+        }
     }
 }

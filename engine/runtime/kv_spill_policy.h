@@ -3,9 +3,56 @@
 
 #include "kv_spill_io.h"
 
+#include <list>
 #include <unordered_set>
 
 namespace crucible {
+
+// Moves a resident checkpoint ID to the most-recently-used end of the host LRU.
+// Supports both map<id, list::iterator> (NemoChonk, GLM-5.3, DeepSeek-V4.1) and
+// map<id, Entry{data, lru_it}> (Qwen4 / Flash-Next).
+template <class IndexMap>
+inline bool TouchCheckpointLru(std::list<uint64_t>& lru, IndexMap& index, uint64_t cid) {
+  const auto it = index.find(cid);
+  if (it == index.end()) return false;
+  if constexpr (requires { it->second.lru_it; }) {
+    lru.splice(lru.end(), lru, it->second.lru_it);
+  } else {
+    lru.splice(lru.end(), lru, it->second);
+  }
+  return true;
+}
+
+// Drops off-grid checkpoints whose last full page left both the pool and the spill tier.
+// Sets prune_recheck when a page stays alive only on disk or in flight, because disk eviction
+// does not increment pool.Stats().cold_evictions.
+template <class OffGridList>
+inline size_t PruneOrphanedOffGridCheckpoints(const KvPagePool& pool,
+                                              nemochonk::KvPageSpillStore* spill_store,
+                                              OffGridList& off_grid_ckpts,
+                                              size_t& off_grid_used_bytes,
+                                              uint64_t& pruned_at_evictions,
+                                              bool& prune_recheck) {
+  const uint64_t evictions = pool.Stats().cold_evictions;
+  if (evictions == pruned_at_evictions && !prune_recheck) return 0;
+  pruned_at_evictions = evictions;
+  prune_recheck = false;
+  size_t removed = 0;
+  for (auto it = off_grid_ckpts.begin(); it != off_grid_ckpts.end();) {
+    if (!it->last_full_key.has_value() || pool.HasPrefixKey(*it->last_full_key)) {
+      ++it;
+    } else if (spill_store &&
+               (spill_store->HasPendingPage(*it->last_full_key) || spill_store->HasPage(*it->last_full_key))) {
+      prune_recheck = true;
+      ++it;
+    } else {
+      off_grid_used_bytes -= it->charge;
+      it = off_grid_ckpts.erase(it);
+      ++removed;
+    }
+  }
+  return removed;
+}
 
 // JSON null distinguishes unlimited from read-only without overflowing signed clients.
 inline std::string DailyBudgetJson(const SpillBudgetConfig& config) {

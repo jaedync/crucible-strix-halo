@@ -271,7 +271,8 @@ The request body is an Anthropic Messages body. `rust/crucible-server/src/anthro
 | `enable_thinking`, `reasoning_effort`, `chat_template_kwargs` | the Chat template settings, including those in `extra_body` |
 | no thinking switch and no effort | the server default (`--default-thinking`) |
 | `max_tokens`, `stream`, `temperature`, `top_p`, `top_k`, `min_p`, `seed`, penalties, `stop_sequences`, `metadata`, `service_tier`, `context_management`, `cache_control`, `container` | ignored (another unknown field gets HTTP 400, because it could change the prompt) |
-| `cache_control` and `citations` on blocks and tools | ignored |
+| `cache_control: {"type":"ephemeral"}` on `system`, `tools`, and `messages` blocks | maps each breakpoint to a 64-token grid offset on `/v1/messages` (up to 16 entries; ignored by token count and for other values) |
+| `citations` on blocks and tools | ignored |
 
 Errors are the same as on the chat path, with the server's error object: an unknown model gets HTTP 404, a bad
 shape or an unknown field HTTP 400, and a body above `--max-body-mib` HTTP 413. A refusal writes one
@@ -561,6 +562,37 @@ Only text chats with `cache_control: "auto"` use or populate this cache. A resta
 
 With `--state-dir`, states also go to the disk and stay over a restart
 ([conversation cache](CONVERSATION_CACHE.md): what is written, when, and the SSD wear guard).
+
+### Mid-prefill cache checkpoints
+
+Paged-KV engines can save recurrent checkpoints during long prefills. This feature supports two controls:
+
+- **Anthropic `cache_control: {"type": "ephemeral"}` breakpoints** on `POST /v1/messages` (`system`, `tools`, and `messages` blocks).
+  The server maps each breakpoint to its exact prompt token offset and aligns it down to the 64-token page grid.
+  It clamps offsets out of image token spans, removes duplicates, sorts the offsets, and keeps at most 16 entries.
+  The server sends `"cache_breakpoints"` on `batch-v1` only when the list is nonempty, `cache_control` is not `"bypass"`, and the engine `ready` event reports `"cache_breakpoints": true`.
+- **Periodic prefill checkpoints** via `--prefill-checkpoint-interval N` (default `0`, off).
+  `N` must be `0` or a positive multiple of `64` up to `1048576`.
+  A positive interval requires a unified paged-KV engine (`Mistral 5 Nano`, `Qwen4`, `Flash-Next`, `GLM-5.3-Flash`, or `DeepSeek-V4.1-Flash`) in batched mode without static split short streams.
+  The server includes `prefill_checkpoint_interval` in `GET /v1/identity`.
+
+Exact mode (`CRUCIBLE_EXACT=1`) preserves bit-identical prefill output:
+
+- `POST /v1/messages` requests with `cache_control: {"type": "ephemeral"}` return HTTP 200, and the engine skips all mid-prefill splits and mid-prefill checkpoint saves.
+- Starting the server or engine with `--prefill-checkpoint-interval` above `0` fails at startup under `CRUCIBLE_EXACT=1`.
+
+Requests with `cache_control: "bypass"` skip mid-prefill splits and save zero checkpoints.
+Resident checkpoint hits promote their LRU entries on all four paged-KV families so shared prefixes survive mid-prefill checkpoint bursts.
+When `(ctx / interval) * checkpoint_bytes` exceeds the active host checkpoint budget, the engine writes a sizing warning to stderr at startup.
+Use `--conversation-cache-mib` to size the host checkpoint budget for your prompt length and interval:
+
+| Family | Checkpoint size | 64-token page size | Default budget (`cache_mib=0`) | 128K prompt RAM (`interval=4096 / 8192 / 16384 / 32768`) |
+| --- | --- | --- | --- | --- |
+| Mistral 5 Nano (NemoChonk) | `31,666,176 B` (`30.20 MiB`) | `411,904 B` (`402.25 KiB`) | `120.80 MiB` (4 ckpts) | `966.4 / 483.2 / 241.6 / 120.8 MiB` |
+| Qwen4-35B-A3B (`span-16` / `span-8`) | `95,026,688 B` (`90.62 MiB`) / `83.07 MiB` | `1,351,680 B` (`1,320 KiB`) | `2,048 MiB` (22 / 24 ckpts) | `2,900.0 / 1,450.0 / 725.0 / 362.5 MiB` (`span-16`) |
+| Flash-Next (`span-16` / `span-8`) | `166,036,480 B` (`158.34 MiB`) / `144.74 MiB` | `1,622,016 B` (`1,584 KiB`) | `2,048 MiB` (12 / 14 ckpts) | `5,067.0 / 2,533.5 / 1,266.8 / 633.4 MiB` (`span-16`) |
+| GLM-5.3-Flash | `81,391,616 B` (`77.62 MiB`) | `441,344 B` (`431.00 KiB`) | `512 MiB` (6 ckpts) | `2,483.9 / 1,241.9 / 621.0 / 310.5 MiB` |
+| DeepSeek-V4.1-Flash (MTP / no MTP) | `2,930,704 B` (`2.79 MiB`) / `2.60 MiB` | `56,960 B` (`55.625 KiB`) | `512 MiB` (183 MTP ckpts) | `89.4 / 44.7 / 22.4 / 11.2 MiB` |
 
 ### Several choices (`n`)
 

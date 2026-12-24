@@ -452,8 +452,10 @@ class Dsv41PagedKvManager {
         if (*committed) return;
         try {
           if (self->IsSequenceActive(seq_id)) {
+            self->prune_recheck_ = true;
             self->kv_pool_->ReleaseSequence(seq_id, /*keep_in_cache=*/false);
             self->ReclaimEvictedCheckpoints();
+            self->PruneOrphanedOffGridCheckpoints();
           }
           self->seq_admit_order_.erase(seq_id);
           self->seq_written_tokens_.erase(seq_id);
@@ -783,6 +785,7 @@ class Dsv41PagedKvManager {
 
   void PauseSequence(int slot_idx, uint64_t seq_id, bool keep_in_cache) {
     if (IsSequenceActive(seq_id)) {
+      if (!keep_in_cache) prune_recheck_ = true;
       kv_pool_->ReleaseSequence(seq_id, keep_in_cache);
       kv_pool_->RecordPreemption();
       ReclaimEvictedCheckpoints();
@@ -790,10 +793,12 @@ class Dsv41PagedKvManager {
     seq_admit_order_.erase(seq_id);
     seq_written_tokens_.erase(seq_id);
     UnbindSlot(slot_idx, seq_id);
+    if (!keep_in_cache) PruneOrphanedOffGridCheckpoints();
   }
 
   void ReleaseSequence(int slot_idx, uint64_t seq_id, bool keep_in_cache) {
     if (IsSequenceActive(seq_id)) {
+      if (!keep_in_cache) prune_recheck_ = true;
       kv_pool_->ReleaseSequence(seq_id, keep_in_cache);
       ReclaimEvictedCheckpoints();
       EnqueueProvenWriteThroughs();
@@ -1261,9 +1266,7 @@ class Dsv41PagedKvManager {
   }
 
   void TouchCheckpoint(uint64_t cid) {
-    if (auto lit = ckpt_lru_pos_.find(cid); lit != ckpt_lru_pos_.end()) {
-      ckpt_lru_.splice(ckpt_lru_.end(), ckpt_lru_, lit->second);
-    }
+    crucible::TouchCheckpointLru(ckpt_lru_, ckpt_lru_pos_, cid);
   }
 
   size_t HostCheckpointBytes() const noexcept {
@@ -1342,30 +1345,11 @@ class Dsv41PagedKvManager {
   }
 
   // Drops off-grid checkpoints whose last full page left both the pool and the spill tier.
-  // Runs only after cold evictions, and never on the per-step decode path.
+  // Runs only after cold evictions or discard releases, and never on the per-step decode path.
   void PruneOrphanedOffGridCheckpoints() {
     if (!kv_pool_) return;
-    const uint64_t evictions = kv_pool_->Stats().cold_evictions;
-    if (evictions == pruned_at_evictions_ && !prune_recheck_) return;
-    pruned_at_evictions_ = evictions;
-    prune_recheck_ = false;
-    for (auto it = off_grid_ckpts_.begin(); it != off_grid_ckpts_.end();) {
-      bool orphaned = it->last_full_key.has_value() && !kv_pool_->HasPrefixKey(*it->last_full_key);
-      if (orphaned && spill_store_) {
-        if (spill_store_->HasPendingPage(*it->last_full_key)) {
-          prune_recheck_ = true;
-          orphaned = false;
-        } else {
-          orphaned = !spill_store_->HasPage(*it->last_full_key);
-        }
-      }
-      if (orphaned) {
-        off_grid_used_bytes_ -= it->charge;
-        it = off_grid_ckpts_.erase(it);
-      } else {
-        ++it;
-      }
-    }
+    crucible::PruneOrphanedOffGridCheckpoints(*kv_pool_, spill_store_.get(), off_grid_ckpts_, off_grid_used_bytes_,
+                                              pruned_at_evictions_, prune_recheck_);
   }
 
   void ReloadSpilledPrefixPages(const StateTenant& tenant, std::span<const int> tokens,
