@@ -165,8 +165,10 @@ impl Batch {
         }
         if let Some(wait) = self.compile_waits.get(&job.key()).copied() {
             // A turn whose grammar compiles opens again at its time; until then a later turn may take a free slot.
-            // admit_successor opens a continuation that has a kept slot.
-            let keeps = job.after.as_ref().is_some_and(|first| self.kept.contains_key(&first.key()));
+            // admit_successor opens the continuation that has the kept slot: the newest one of its first job.
+            let keeps = job.after.as_ref().is_some_and(|first| {
+                self.kept.contains_key(&first.key()) && first.successor().is_some_and(|newest| Arc::ptr_eq(&newest, job))
+            });
             if keeps || self.mono() < wait.1 {
                 return Ok(CandidateOutcome::Skip);
             }
@@ -689,7 +691,8 @@ impl Batch {
     }
 
     /// server/batch_backend.py: _admit_successor. Open the continuation of a kept slot first. A cancelled
-    /// continuation, or one that never arrives within KEEP_SECONDS, frees the slot.
+    /// continuation, or one that never arrives within KEEP_SECONDS, frees the slot. A continuation whose grammar compiles
+    /// has the limit of the compile instead: one long command of a peer takes more than KEEP_SECONDS.
     fn admit_successor(&mut self) -> SchedResult<bool> {
         let now = self.mono();
         // Admitting smaller kept classes first avoids a larger kept successor taking a smaller kept slot.
@@ -701,7 +704,13 @@ impl Batch {
             let follow = first.successor();
             let gone = follow.as_ref().is_none_or(|f| f.is_cancelled());
             let queued = follow.as_ref().is_some_and(|f| self.waiting.iter().any(|j| Arc::ptr_eq(j, f)));
-            if gone || now - since > self.keep_seconds {
+            let short_of_banks = follow.as_ref().is_some_and(|f| {
+                let reserved = first.loop_banks_needed().saturating_add(self.free_loop_banks());
+                self.loop_pass_banks > 0 && f.loop_banks_needed() > reserved
+            });
+            // compile_pending ends this wait, so the client gets its error also when the pool is full.
+            let compiles = queued && follow.as_ref().is_some_and(|f| self.compile_waits.contains_key(&f.key()));
+            if gone || (now - since > self.keep_seconds && (!compiles || short_of_banks)) {
                 self.kept.shift_remove(&key);
                 self.free_contexts.push(slot_context);
                 self.kv_pool_blocked = false;
@@ -717,9 +726,7 @@ impl Batch {
                 if self.compile_waits.get(&follow.key()).is_some_and(|wait| now < wait.1) {
                     continue;
                 }
-                let reserved = first.loop_banks_needed();
-                let need_banks = follow.loop_banks_needed();
-                if self.loop_pass_banks > 0 && need_banks > reserved.saturating_add(self.free_loop_banks()) {
+                if short_of_banks {
                     continue;
                 }
                 let need = follow.ids_len() + follow.max_tokens() - 1;
@@ -762,6 +769,12 @@ impl Batch {
     /// pool stops usual admission, and the client of this reply already has its first part.
     fn keep_while_compiling(&mut self, first: Arc<SchedJob>, follow: &Arc<SchedJob>, slot_context: i64) {
         if !self.compile_waits.contains_key(&follow.key()) {
+            return;
+        }
+        if follow.is_cancelled() {
+            // The client left during the open. The slot is free, as for a continuation that is gone.
+            self.kv_pool_blocked = false;
+            self.completion_epoch = self.completion_epoch.saturating_add(1);
             return;
         }
         if let Some(index) = self.free_contexts.iter().position(|context| *context == slot_context) {

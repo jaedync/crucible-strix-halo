@@ -2,7 +2,7 @@
 //! slot that a compiling continuation lost, a paused fork leader, a stop cause that a later error replaced, and a disk
 //! read clock that outlived its slot.
 use super::*;
-use crate::sched::batch::PausedJob;
+use crate::sched::batch::{PausedJob, KEEP_SECONDS};
 use crate::sched::constraint::{COMPILE_TIMEOUT, COMPILE_WAIT_SECONDS};
 use crate::sched::job::JobParts;
 use crate::sched::link::ENGINE_STOPPED;
@@ -239,6 +239,49 @@ fn a_compiling_continuation_keeps_its_slot() {
         assert_eq!(s.batch.free_contexts, free, "blocked={blocked}");
         assert_eq!(s.batch.shared.pending_tokens(), 0, "blocked={blocked}");
     }
+}
+
+/// One command of a peer can take longer than KEEP_SECONDS. The slot then stays too, until the limit of the compile.
+#[test]
+fn a_long_command_does_not_take_the_slot_of_a_compiling_continuation() {
+    const STEP: f64 = 5.0;
+    const { assert!(STEP > KEEP_SECONDS) };
+    for blocked in [true, false] {
+        let (mut s, follow) = compiling_continuation(blocked);
+        let mut free = s.batch.free_contexts.clone();
+        s.batch.admit().unwrap();
+        for n in 1..=(COMPILE_WAIT_SECONDS / STEP) as usize {
+            s.clock.advance(STEP);
+            s.batch.admit().unwrap();
+            assert_eq!((opens(&s), s.batch.kept.len()), (n + 1, 1), "blocked={blocked}: open {n}");
+            assert_eq!(s.batch.free_contexts, free, "blocked={blocked}");
+        }
+        assert!(events(&follow).is_empty(), "blocked={blocked}");
+        s.clock.advance(STEP);
+        s.batch.admit().unwrap();
+        assert_eq!(events(&follow).iter().filter_map(error_of).collect::<Vec<_>>(), [COMPILE_TIMEOUT]);
+        free.push(128);
+        assert!(s.batch.kept.is_empty() && !s.batch.kv_pool_blocked, "blocked={blocked}");
+        assert_eq!(s.batch.free_contexts, free, "blocked={blocked}");
+    }
+}
+
+/// The client can leave while the engine answers the open. No slot stays reserved for it.
+#[test]
+fn a_continuation_that_leaves_during_its_open_keeps_no_slot() {
+    let (mut s, follow) = compiling_continuation(true);
+    let (epoch, leaves) = (s.batch.completion_epoch, follow.clone());
+    s.link.respond(move |command| {
+        leaves.cancel_job();
+        answer_open(command, Answer::Refuses(PENDING))
+    });
+    s.batch.admit().unwrap();
+    assert_eq!((opens(&s), s.batch.kept.len()), (1, 0));
+    assert_eq!(s.batch.free_contexts, [128, 128]);
+    assert!(!s.batch.kv_pool_blocked && s.batch.completion_epoch > epoch, "the other jobs can open");
+    // The same pass takes the job out of the queue.
+    assert!(s.batch.waiting.is_empty() && s.batch.compile_waits.is_empty());
+    assert_eq!(s.batch.shared.pending_tokens(), 0);
 }
 
 /// A continuation that ends during its compile gives the slot back one time.
