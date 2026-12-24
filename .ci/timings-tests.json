@@ -84,6 +84,7 @@
     "tests/test_long_capture.py": 1.508,
     "tests/test_long_gates.py": 0.763,
     "tests/test_long_probe_runtime.py": 2.603,
+    "tests/test_maintainability_ratchet.py": 1.15,
     "tests/test_mem_floor.py": 2.372,
     "tests/test_memory_warning.py": 0.602,
     "tests/test_model_geometry.py": 2.961,
