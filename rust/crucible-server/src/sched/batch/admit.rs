@@ -22,13 +22,18 @@ enum CandidateOutcome {
     Open { slot_context: Option<i64>, prepared: Option<Box<Payload>> },
 }
 
+/// The rows that a slot must hold for a turn: the last token of the reply needs none.
+fn tokens_needed(job: &SchedJob) -> i64 {
+    job.ids_len() + job.max_tokens() - 1
+}
+
 impl Batch {
     /// server/batch_backend.py: _slot_for. The engine's rule: the smallest free slot that holds the prompt and every
     /// requested token. A kept slot is already closed in the engine, so opening a regular turn that fits a smaller
     /// kept slot would make the engine lease that kept slot instead of a larger free slot. Wait for the kept slot
     /// to clear first.
     pub fn slot_for(&self, job: &SchedJob) -> Option<i64> {
-        self.slot_for_need(job.ids_len() + job.max_tokens() - 1)
+        self.slot_for_need(tokens_needed(job))
     }
 
     pub(super) fn slot_for_need(&self, need: i64) -> Option<i64> {
@@ -729,7 +734,7 @@ impl Batch {
                 if short_of_banks {
                     continue;
                 }
-                let need = follow.ids_len() + follow.max_tokens() - 1;
+                let need = tokens_needed(&follow);
                 let chosen = self
                     .free_contexts
                     .iter()
@@ -744,19 +749,20 @@ impl Batch {
                     self.completion_epoch = self.completion_epoch.saturating_add(1);
                     return Ok(true);
                 };
+                if chosen == slot_context || self.free_contexts.contains(&chosen) {
+                    self.free_contexts.push(slot_context);
+                } else {
+                    // Engine FreeSlot picks a kept slot of another class. Its continuation gets slot_context, so it must
+                    // fit there. If not, this one waits: the other can have a grammar that compiles.
+                    let other = self.kept.values_mut().find(|(other, context, _)| {
+                        *context == chosen && other.successor().is_none_or(|f| tokens_needed(&f) <= slot_context)
+                    });
+                    let Some((_, other_context, _)) = other else { continue };
+                    *other_context = slot_context;
+                    self.free_contexts.push(chosen);
+                }
                 self.kept.shift_remove(&key);
                 self.take_waiting(&follow);
-                self.free_contexts.push(slot_context);
-                if !self.free_contexts.contains(&chosen) {
-                    // Engine FreeSlot picks a kept slot of another class; swap that kept entry to slot_context.
-                    if let Some((_, (_, other_ctx, _))) = self.kept.iter_mut().find(|(_, (_, ctx, _))| *ctx == chosen) {
-                        if let Some(pos) = self.free_contexts.iter().position(|c| *c == slot_context) {
-                            self.free_contexts.remove(pos);
-                        }
-                        *other_ctx = slot_context;
-                        self.free_contexts.push(chosen);
-                    }
-                }
                 let opened = self.open_waiting(&follow, chosen, None)?;
                 self.keep_while_compiling(first, &follow, chosen);
                 return Ok(opened);

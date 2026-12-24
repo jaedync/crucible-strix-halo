@@ -1,6 +1,6 @@
 //! Event orders of the scheduler that ended, stalled or slowed a live reply: a wait clock that outlived its wait, a kept
-//! slot that a compiling continuation lost, a paused fork leader, a stop cause that a later error replaced, and a disk
-//! read clock that outlived its slot.
+//! slot that a compiling continuation lost, a paused fork leader, a stop cause that a later error replaced, a disk
+//! read clock that outlived its slot, and a pause in the pass that ended another reply.
 use super::*;
 use crate::sched::batch::{PausedJob, KEEP_SECONDS};
 use crate::sched::constraint::{COMPILE_TIMEOUT, COMPILE_WAIT_SECONDS};
@@ -446,4 +446,75 @@ fn a_restarted_disk_read_has_its_own_wait() {
     *states.lock().unwrap() = "reading";
     assert!(!s.batch.staged(&j, 0.0, true, 0, true).unwrap(), "the old wait does not end the new read");
     assert_eq!(s.batch.staging[&j.key()].slot_from, Some(100.0));
+}
+
+/// The engine publishes the ends of a pass before it takes pages for the other rows. So an end in the pass of a pause gave
+/// its pages already, and the paused job waits for a later end.
+#[test]
+fn an_end_in_the_pass_of_a_pause_does_not_resume_the_paused_job() {
+    let mut s = scripted();
+    for id in 1..=3u64 {
+        let max_tokens = if id == 1 { 1 } else { 8 };
+        let mut entry = live(job(&format!(r#"{{"ids": [1, 2, 3], "max_tokens": {max_tokens}}}"#)));
+        (entry.generation, entry.slot_context, entry.ready) = (id, 128, true);
+        s.batch.active.insert(id, entry);
+    }
+    s.batch.next_id = 4;
+    s.batch.free_contexts.clear();
+    let done = |id: u64, count: u64| {
+        v(&format!(
+            r#"{{"event":"done","request_id":{id},"slot_generation":{id},"finish_reason":"length","prompt_tokens":3,"completion_tokens":{count}}}"#
+        ))
+    };
+    let paused = v(r#"{"event":"paused","request_id":3,"slot_generation":3,"reason":"kv_pool_lifo"}"#);
+    let answer = vec![token(1, 1, 50), done(1, 1), token(2, 2, 50), paused, batch_end("step")];
+    s.link.respond(move |_| answer.clone());
+    let ids = Value::List((1..=3).map(Value::Int).collect());
+    s.batch.command(crate::dict! {"op" => "step", "request_ids" => ids}, None).expect("step");
+
+    answer_opens(&s, Answer::Opens);
+    s.batch.admit().expect("admit");
+    let paused_requests = s.batch.paused.len();
+    assert_eq!((paused_requests, s.batch.active.len()), (1, 1), "request 2 still holds the pages that request 3 needs");
+
+    s.batch.release(2).expect("release");
+    s.batch.active.insert(9, live(job(r#"{"ids": [1], "max_tokens": 4}"#)));
+    s.batch.free_contexts = vec![128];
+    s.batch.admit().expect("admit");
+    assert!(s.batch.paused.is_empty(), "a later end lets it resume");
+}
+
+/// The end of a short request in the pass of a pause frees a short slot, but no pages. A new short request must not open
+/// into the full pool, in front of the paused one.
+#[test]
+fn an_end_in_the_pass_of_a_pause_does_not_open_a_new_request() {
+    let mut s = scripted();
+    for (id, tokens, max_tokens, slot) in [(1, 3, 1, 32), (2, 3, 8, 128), (3, 64, 8, 128)] {
+        let mut entry = live(job(&format!(r#"{{"ids": {:?}, "max_tokens": {max_tokens}}}"#, vec![1; tokens])));
+        (entry.generation, entry.slot_context, entry.ready) = (id, slot, true);
+        s.batch.active.insert(id, entry);
+    }
+    s.batch.next_id = 4;
+    s.batch.free_contexts.clear();
+    let short = job(&format!(r#"{{"ids": {:?}, "max_tokens": 8}}"#, vec![1; 10]));
+    queue(&mut s, &short);
+    let done = v(
+        r#"{"event":"done","request_id":1,"slot_generation":1,"finish_reason":"length","prompt_tokens":3,"completion_tokens":1}"#,
+    );
+    let paused = v(r#"{"event":"paused","request_id":3,"slot_generation":3,"reason":"kv_pool_lifo"}"#);
+    let answer = vec![token(1, 1, 50), done, token(2, 2, 50), paused, batch_end("step")];
+    s.link.respond(move |_| answer.clone());
+    let ids = Value::List((1..=3).map(Value::Int).collect());
+    s.batch.command(crate::dict! {"op" => "step", "request_ids" => ids}, None).expect("step");
+    assert_eq!(s.batch.slot_for(&short), Some(32), "a short slot is free");
+
+    answer_opens(&s, Answer::Refuses(POOL_BUSY));
+    let opened = s.batch.admit().expect("admit");
+    assert!(!opened && !s.link.ops().contains(&"open".to_string()), "the pool is full until request 2 ends");
+    assert!(s.batch.kv_pool_blocked && s.batch.waiting.len() == 1 && s.batch.paused.len() == 1);
+
+    s.batch.release(2).expect("release");
+    answer_opens(&s, Answer::Opens);
+    s.batch.admit().expect("admit");
+    assert_eq!((s.batch.paused.len(), s.batch.waiting.len()), (0, 1), "the paused request goes first");
 }

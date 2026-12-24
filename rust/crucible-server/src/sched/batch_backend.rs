@@ -766,7 +766,7 @@ pub fn batch_submit(
 }
 
 /// BatchedEngineBackend.continue_with on the shared state.
-pub(super) fn batch_continue(
+pub fn batch_continue(
     shared: &Shared,
     job: &Arc<SchedJob>,
     ids: &[i64],
@@ -834,7 +834,7 @@ fn batch_submit_checked(
 
 /// The choices of an n > 1 request as one queue entry: one leader and its siblings (fork.rs). They have the same prompt
 /// and options.
-pub(super) fn batch_submit_choices(
+pub fn batch_submit_choices(
     shared: &Shared,
     ids: &[i64],
     requests: &[Request],

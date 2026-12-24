@@ -690,7 +690,7 @@ class BatchSession {
   HeadScreenHint PassHeadHint(const std::vector<uint64_t>& ids, HeadScreenHint hint) const;
   std::vector<bool> CheckVerify(const std::vector<uint64_t>& ids) const;
   std::vector<BatchEvent> VerifyEvents(const std::vector<uint64_t>& ids, const std::vector<bool>& speculative);
-  std::vector<BatchEvent> VerifyEventsBucket(const std::vector<uint64_t>& ids, const std::vector<bool>& speculative);
+  std::vector<StepOutput> RunVerifyBucket(const std::vector<uint64_t>& ids, const std::vector<bool>& speculative);
   std::vector<VerifySpan> ProposeSpans(const std::vector<uint64_t>& ids, const std::vector<bool>& speculative);
   std::map<uint64_t, VerifySpan> ProposeGrouped(const std::vector<uint64_t>& ids, const std::vector<int>& caps);
   std::vector<std::vector<int>> AcceptSpans(const std::vector<uint64_t>& ids, const std::vector<VerifySpan>& spans,

@@ -996,12 +996,13 @@ void TestAppendGrowsTheHeldSlot() {
   std::printf("PASS TestAppendGrowsTheHeldSlot\n");
 }
 
-// The answer after a routed thought runs with other experts. Its pages must not serve the tenant of the thought.
-void TestARoutedAppendKeepsItsPagesPrivate() {
+// The answer after a routed thought runs with other experts. Its pages must not serve the tenant of the thought, when the
+// server closes the thought (an append) and when the model does.
+void TestTheAnswerOfARoutedThoughtKeepsItsPagesPrivate() {
   struct PooledMockEngine : MockEngine {
     void RestorePagedPrefixState(int slot, std::span<const int> prefix) { histories[slot].assign(prefix.begin(), prefix.end()); }
   };
-  for (const int experts : {0, 12}) {
+  for (const auto [experts, appended] : {std::pair(0, true), {12, true}, {0, false}, {12, false}}) {
     MockQsaKvSlab slab(64 * 128, 256, 1);
     QsaKvPoolOptions opts;
     opts.max_slots = 1;
@@ -1026,36 +1027,37 @@ void TestARoutedAppendKeepsItsPagesPrivate() {
     };
     ServeRequest first = Request(0, 100);
     first.ids = MakeTokens(10, 70);
-    first.pause_at = 3;
+    first.pause_at = appended ? 3 : 0;  // the model writes token 9 itself after 9 more tokens
     first = phases(first, true, -1);
     session.Open(1, first, true);
     auto ids = first.ids;
-    std::vector<BatchEvent> events;
-    while (events.empty()) events = session.Prefill(1);
-    for (;; events = session.Step({1})) {
-      for (const auto& event : events) if (event.token) ids.push_back(*event.token);
-      if (events.back().held) break;
-    }
-    ServeRequest next = Request(0, 100);
-    next.ids = ids;
-    next.ids.push_back(9);
-    session.Append(1, phases(next, false, int(ids.size())));
-    ids = next.ids;
-    for (events.clear(); events.empty();) events = session.Prefill(1);
-    for (;; events = session.Step({1})) {
-      for (const auto& event : events) if (event.token) ids.push_back(*event.token);
-      if (events.back().done) break;
+    const auto run = [&] {
+      std::vector<BatchEvent> events;
+      while (events.empty()) events = session.Prefill(1);
+      for (;; events = session.Step({1})) {
+        for (const auto& event : events) if (event.token) ids.push_back(*event.token);
+        if (events.back().held || events.back().done) break;
+      }
+    };
+    run();
+    if (appended) {
+      ServeRequest next = Request(0, 100);
+      next.ids = ids;
+      next.ids.push_back(9);
+      session.Append(1, phases(next, false, int(ids.size())));
+      ids = next.ids;
+      run();
     }
     // Without a route all finished blocks serve the next turn. With one, only the blocks of the prompt and the thought do.
     CHECK(ids.size() > 140);
     ServeRequest turn = Request(0, 4);
     turn.ids = ids;
     const size_t cached = session.Open(2, phases(turn, true, -1), true)[0].cached_tokens;
-    std::printf("experts %d: %zu cached\n", experts, cached);
+    std::printf("experts %d, appended %d: %zu cached\n", experts, appended, cached);
     CHECK(cached == (experts ? 64u : 128u));
     session.Close(2);
   }
-  std::printf("PASS TestARoutedAppendKeepsItsPagesPrivate\n");
+  std::printf("PASS TestTheAnswerOfARoutedThoughtKeepsItsPagesPrivate\n");
 }
 
 // 8. C1 regression: mid-prefill LIFO pause MUST NOT canonicalize unwritten or half-prefilled GPU pages.
@@ -1718,6 +1720,42 @@ void TestHR21MultiBucketVerifyLifoPauseAndLR21NonFinitePsi() {
     session.Close(2);
   }
   std::printf("PASS TestHR21MultiBucketVerifyLifoPauseAndLR21NonFinitePsi\n");
+}
+
+// A request that ends in one route bucket gives its pages to the newest request of another bucket. The buckets publish
+// together, so the newest request does not pause for pages that are free at the end of the pass.
+void TestAnEndInOneBucketServesTheOthers() {
+  struct PooledMockEngine : MockEngine {
+    void RestorePagedPrefixState(int slot, std::span<const int> prefix) { histories[slot].assign(prefix.begin(), prefix.end()); }
+  };
+  MockQsaKvSlab slab(64 * 128, 256, 2);
+  QsaKvPoolOptions opts;
+  opts.max_slots = 2;
+  opts.pages_per_segment = 4;  // two pages for each prompt
+  opts.min_segments = opts.max_segments = 1;
+  opts.page_payload_bytes = opts.page_budget_bytes = 64 * 128;
+  opts.recurrent_checkpoint_bytes = 256;
+  opts.cache_budget_bytes = 16 * 256;
+  QsaUnifiedKvController ctrl(slab, opts);
+  PooledMockEngine engine;
+  engine.context = 512;
+  engine.prefill_rows = 64;
+  BatchSession<PooledMockEngine> session(engine, 2);
+  session.SetUnifiedKvPool(&ctrl);
+  ServeRequest ends = Request(0, 2);
+  ends.ids = MakeTokens(10, 128);
+  ends.think_moe_top_k = 4;  // its bucket runs after the stock one
+  ServeRequest grows = Request(0, 16);
+  grows.ids = MakeTokens(1000, 128);
+  session.Open(1, ends, /*deferred=*/false);
+  session.Open(2, grows, /*deferred=*/false);
+  const auto events = session.VerifyStep({1, 2});
+  CHECK(std::ranges::any_of(events, [](const BatchEvent& e) { return e.request_id == 1 && e.done && !e.pool_limit; }));
+  CHECK(std::ranges::any_of(events, [](const BatchEvent& e) { return e.request_id == 2 && e.token; }));
+  CHECK(std::ranges::none_of(events, [](const BatchEvent& e) { return e.paused; }));
+  CHECK(session.Active() == 1 && ctrl.SlotTokenCount(1) == 129);
+  session.Close(2);
+  std::printf("PASS TestAnEndInOneBucketServesTheOthers\n");
 }
 
 // 16. Eager async write-through for proven (shared-prefix) pages + 73.0 C thermal gate.
@@ -3169,7 +3207,7 @@ int main() {
   TestKvPoolStatusJsonSchemaAndSanitization();
   TestBatchSessionAndCommandLoopUnifiedKv();
   TestAppendGrowsTheHeldSlot();
-  TestARoutedAppendKeepsItsPagesPrivate();
+  TestTheAnswerOfARoutedThoughtKeepsItsPagesPrivate();
   TestC1MidPrefillLifoPauseNeverCanonicalizesUnwrittenPages();
   TestC2ExactMultiplePromptMatchNeverCrashesPrefill();
   TestC3SpeculativeReplaySkipsRecurrentCheckpointSave();
@@ -3178,6 +3216,7 @@ int main() {
   TestH3OpenThrowRollsBackKvPoolSlot();
   TestM2M3L1L3RefreshCeilingLruAndNullPsi();
   TestHR21MultiBucketVerifyLifoPauseAndLR21NonFinitePsi();
+  TestAnEndInOneBucketServesTheOthers();
   TestEagerWriteThroughSharedPrefixAndThermalGate();
   TestBoundedProtectedDiskCapAndRestartPersistence();
   TestDecodeCommandsDoNoHostProbes();

@@ -181,45 +181,43 @@ std::vector<bool> BatchSession<E>::CheckVerify(const std::vector<uint64_t>& ids)
   return speculative;
 }
 
+// One verify pass for each bucket. All buckets run before the first token is published, so that the pages of a request
+// that ends in one bucket serve the requests of the others.
 template <class E>
 std::vector<BatchEvent> BatchSession<E>::VerifyEvents(const std::vector<uint64_t>& ids,
                                                       const std::vector<bool>& speculative) {
   BucketPlannerOptions verify_opts = addon_bucket_options_;
   verify_opts.max_rows_per_bucket = 0;
   const auto buckets = PlanStepBuckets(ids, verify_opts);
-  if (buckets.size() <= 1) return VerifyEventsBucket(ids, speculative);
-  std::map<int, size_t> slot_to_index;
-  for (size_t i = 0; i < ids.size(); ++i) slot_to_index[active_.at(ids[i])->slot] = i;
-  std::map<uint64_t, std::vector<BatchEvent>> by_id;
-  for (const AddonBucket& bucket : buckets) {
-    std::vector<uint64_t> b_ids;
-    std::vector<bool> b_spec;
-    b_ids.reserve(bucket.slot_ids.size());
-    b_spec.reserve(bucket.slot_ids.size());
-    for (int slot : bucket.slot_ids) {
-      const size_t idx = slot_to_index.at(slot);
-      if (!active_.contains(ids[idx])) continue;
-      b_ids.push_back(ids[idx]);
-      b_spec.push_back(speculative[idx]);
+  std::vector<StepOutput> steps;
+  if (buckets.size() <= 1) {
+    steps = RunVerifyBucket(ids, speculative);
+  } else {
+    std::map<int, size_t> slot_to_index;
+    for (size_t i = 0; i < ids.size(); ++i) slot_to_index[active_.at(ids[i])->slot] = i;
+    steps.resize(ids.size());
+    for (const AddonBucket& bucket : buckets) {
+      std::vector<uint64_t> b_ids;
+      std::vector<bool> b_spec;
+      b_ids.reserve(bucket.slot_ids.size());
+      b_spec.reserve(bucket.slot_ids.size());
+      for (int slot : bucket.slot_ids) {
+        const size_t idx = slot_to_index.at(slot);
+        b_ids.push_back(ids[idx]);
+        b_spec.push_back(speculative[idx]);
+      }
+      auto part = RunVerifyBucket(b_ids, b_spec);
+      for (size_t i = 0; i < part.size(); ++i) steps[slot_to_index.at(bucket.slot_ids[i])] = std::move(part[i]);
     }
-    if (b_ids.empty()) continue;
-    auto part = VerifyEventsBucket(b_ids, b_spec);
-    for (auto& event : part) by_id[event.request_id].push_back(std::move(event));
   }
-  std::vector<BatchEvent> all_events;
-  for (uint64_t id : ids) {
-    auto it = by_id.find(id);
-    if (it == by_id.end()) continue;
-    AppendEvents(all_events, std::move(it->second));
-    by_id.erase(it);
-  }
-  for (auto& [_, rest] : by_id) AppendEvents(all_events, std::move(rest));
-  return all_events;
+  std::vector<BatchEvent> events;
+  PublishOutputs(steps, events);
+  return events;
 }
 
 template <class E>
-std::vector<BatchEvent> BatchSession<E>::VerifyEventsBucket(const std::vector<uint64_t>& ids,
-                                                            const std::vector<bool>& speculative) {
+std::vector<typename BatchSession<E>::StepOutput> BatchSession<E>::RunVerifyBucket(
+    const std::vector<uint64_t>& ids, const std::vector<bool>& speculative) {
   const double start = Clock();
   BindRoute(*active_.at(ids.front()));
   const std::vector<VerifySpan> spans = ProposeSpans(ids, speculative);
@@ -244,9 +242,7 @@ std::vector<BatchEvent> BatchSession<E>::VerifyEventsBucket(const std::vector<ui
   steps.reserve(ids.size());
   for (size_t i = 0; i < ids.size(); ++i)
     steps.push_back(StepOutput{ids[i], std::move(outputs[i]), elapsed, speculative[i]});
-  std::vector<BatchEvent> events;
-  PublishOutputs(steps, events);
-  return events;
+  return steps;
 }
 
 // The rows of one packed pass: each request's last token, then its drafts within its row cap.

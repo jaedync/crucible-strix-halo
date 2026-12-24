@@ -821,6 +821,21 @@ impl NativeTokenizer {
         self.expand_prefix_images(request, raw)
     }
 
+    /// The tokens before a mark: the shortest prompt prefix that ends at the mark or before text that the client sent
+    /// after it.
+    fn shortest_probe(&self, request: &Request, bp: &CacheBreakpoint) -> Option<Vec<i64>> {
+        let messages = &request.messages;
+        let (CacheBreakpoint::Message(msg_idx) | CacheBreakpoint::MessagePart { msg_idx, .. }) = *bp else {
+            return None;
+        };
+        let later = first_later_result(messages, msg_idx).and_then(|at| splice_sentinel_at_start(messages, at));
+        [splice_breakpoint_in_place(messages, bp), later]
+            .into_iter()
+            .flatten()
+            .filter_map(|probe| self.encode_prefix_before_sentinel(request, &probe, None, BREAKPOINT_SENTINEL))
+            .min_by_key(Vec::len)
+    }
+
     fn resolve_cache_breakpoint(
         &self,
         request: &Request,
@@ -871,15 +886,7 @@ impl NativeTokenizer {
                 }
                 clamp_breakpoint_pos(common, ids.len(), image_spans)
             }
-            CacheBreakpoint::MessagePart { .. } => {
-                let probe_msgs = splice_breakpoint_in_place(
-                    &request.messages,
-                    bp,
-                    matches!(self.kind, Kind::NemoChonk { .. }),
-                )?;
-                let prefix = self.encode_prefix_before_sentinel(request, &probe_msgs, None, BREAKPOINT_SENTINEL)?;
-                verify_and_align(&prefix)
-            }
+            CacheBreakpoint::MessagePart { .. } => verify_and_align(&self.shortest_probe(request, bp)?),
             CacheBreakpoint::Message(msg_idx) => {
                 if msg_idx >= request.messages.len() {
                     return None;
@@ -912,27 +919,52 @@ impl NativeTokenizer {
                         }
                     }
                 }
-                let probe_msgs = splice_breakpoint_in_place(
-                    &request.messages,
-                    bp,
-                    matches!(self.kind, Kind::NemoChonk { .. }),
-                )?;
-                let prefix = self.encode_prefix_before_sentinel(request, &probe_msgs, None, BREAKPOINT_SENTINEL)?;
-                verify_and_align(&prefix)
+                verify_and_align(&self.shortest_probe(request, bp)?)
             }
         }
     }
 }
 
+/// The result that renders first of those that the client sent after message msg_idx for the same calls. Most families
+/// render the results in the order of the calls, and a client can send them in another order.
+fn first_later_result(messages: &[Value], msg_idx: usize) -> Option<usize> {
+    let is_result = |m: &Value| m.get("role").and_then(Value::as_str) == Some("tool");
+    let turn = messages.get(..=msg_idx)?.iter().rposition(|m| !is_result(m))?;
+    let calls = messages[turn].get("tool_calls").and_then(Value::as_list)?;
+    let later: Vec<Option<&str>> = messages[msg_idx + 1..]
+        .iter()
+        .take_while(|m| is_result(m))
+        .map(|m| m.get("tool_call_id").and_then(Value::as_str))
+        .collect();
+    let mut called = calls.iter().filter_map(|call| call.get("id").and_then(Value::as_str));
+    called.find_map(|id| later.iter().position(|result| *result == Some(id))).map(|at| msg_idx + 1 + at)
+}
+
+/// Put the sentinel at the start of a message.
+fn splice_sentinel_at_start(messages: &[Value], msg_idx: usize) -> Option<Vec<Value>> {
+    let mut probe_msgs = messages.to_vec();
+    let Value::Dict(msg_dict) = probe_msgs.get_mut(msg_idx)? else {
+        return None;
+    };
+    match msg_dict.get_mut("content") {
+        Some(Value::Str(s)) => s.insert_str(0, BREAKPOINT_SENTINEL),
+        Some(Value::List(parts)) => {
+            parts.insert(0, Value::Dict(crate::dict! {"type" => "text", "text" => BREAKPOINT_SENTINEL}));
+        }
+        Some(slot @ Value::Null) => *slot = Value::str(BREAKPOINT_SENTINEL),
+        None => {
+            msg_dict.insert("content".into(), Value::str(BREAKPOINT_SENTINEL));
+        }
+        _ => return None,
+    }
+    Some(probe_msgs)
+}
+
 /// Clone the full `messages` slice without truncating or synthesizing a trailing `user` turn,
 /// and splice `BREAKPOINT_SENTINEL` in place at the breakpoint target. Keeping the full
 /// conversation preserves NemoChonk parallel `tool_result` pairing and Qwen4 / DeepSeek-V4.1
-/// active tool-loop `thinking` visibility.
-fn splice_breakpoint_in_place(
-    messages: &[Value],
-    bp: &CacheBreakpoint,
-    nemochonk_tool_order: bool,
-) -> Option<Vec<Value>> {
+/// active tool-loop `thinking` visibility. A mark on a turn with calls goes to the start of the next message.
+fn splice_breakpoint_in_place(messages: &[Value], bp: &CacheBreakpoint) -> Option<Vec<Value>> {
     match *bp {
         CacheBreakpoint::MessagePart { msg_idx, part_idx, text_byte_end } => {
             if msg_idx >= messages.len() {
@@ -972,47 +1004,10 @@ fn splice_breakpoint_in_place(
                 .get("tool_calls")
                 .and_then(Value::as_list)
                 .is_some_and(|l| !l.is_empty());
-            let mut probe_msgs = messages.to_vec();
             if has_tool_calls {
-                let target_idx = if nemochonk_tool_order {
-                    messages[msg_idx]
-                        .get("tool_calls")
-                        .and_then(Value::as_list)
-                        .and_then(|calls| calls.first())
-                        .and_then(|c| c.get("id"))
-                        .and_then(Value::as_str)
-                        .and_then(|first_id| {
-                            messages[msg_idx + 1..].iter().position(|m| {
-                                m.get("role").and_then(Value::as_str) == Some("tool")
-                                    && m.get("tool_call_id").and_then(Value::as_str) == Some(first_id)
-                            })
-                        })
-                        .map(|rel| msg_idx + 1 + rel)
-                        .unwrap_or(msg_idx + 1)
-                } else {
-                    msg_idx + 1
-                };
-                let Value::Dict(next_dict) = &mut probe_msgs[target_idx] else {
-                    return None;
-                };
-                match next_dict.get_mut("content") {
-                    Some(Value::Str(s)) => {
-                        let mut mutated = String::with_capacity(BREAKPOINT_SENTINEL.len() + s.len());
-                        mutated.push_str(BREAKPOINT_SENTINEL);
-                        mutated.push_str(s);
-                        *s = mutated;
-                    }
-                    Some(Value::List(parts)) => {
-                        parts.insert(0, Value::Dict(crate::dict! {"type" => "text", "text" => BREAKPOINT_SENTINEL}));
-                    }
-                    Some(slot @ Value::Null) => *slot = Value::str(BREAKPOINT_SENTINEL),
-                    None => {
-                        next_dict.insert("content".into(), Value::str(BREAKPOINT_SENTINEL));
-                    }
-                    _ => return None,
-                }
-                return Some(probe_msgs);
+                return splice_sentinel_at_start(messages, msg_idx + 1);
             }
+            let mut probe_msgs = messages.to_vec();
             let Value::Dict(msg_dict) = &mut probe_msgs[msg_idx] else {
                 return None;
             };
@@ -2321,7 +2316,7 @@ mod tests {
 
         let full_segs = nemochonk::prompt(&messages, &tools, Some("high"), true).expect("full prompt");
         let probe_msgs =
-            splice_breakpoint_in_place(&messages, &CacheBreakpoint::Message(2), true).expect("in-place splice");
+            splice_sentinel_at_start(&messages, first_later_result(&messages, 2).unwrap()).expect("in-place splice");
         let probe_segs = nemochonk::prompt(&probe_msgs, &tools, Some("high"), true)
             .expect("in-place parallel tool_result probe must succeed");
         let mut found: Option<(usize, usize)> = None;
@@ -2419,6 +2414,55 @@ mod tests {
         assert!(d_bps.len() >= 2, "expected assistant text/tool_use + tool_result breakpoints on DeepSeek-V4.1, got {d_bps:?}");
         for &bp in &d_bps {
             assert!(bp > 0 && (bp as usize) < d_ids.len() && bp % 64 == 0);
+        }
+    }
+
+    /// Both prompts have the results in call order, so a mark on the calls has one place in any order of the results. The
+    /// later user turn hides the thought, so the turn does not render as it does at the end of the history.
+    #[test]
+    fn a_mark_near_parallel_results_does_not_cover_a_result_sent_after_it() {
+        let dsv_added: Vec<(&str, u32)> =
+            crucible_chat::deepseekv41::REQUIRED_CONTROL_TOKENS.iter().zip(1000..).map(|(&tok, id)| (tok, id)).collect();
+        for (tag, config, added) in [
+            ("bp-order-q4", r#"{"model_type":"qwen4_moe","hidden_size":2048}"#, flash_added()),
+            (
+                "bp-order-dsv41",
+                r#"{"model_type":"deepseek_v41","text_config":{"model_type":"deepseek_v41_text"}}"#,
+                dsv_added,
+            ),
+        ] {
+            let dir = make_temp_ckpt(tag, config, &synthetic_hf_tokenizer_json(&added));
+            let tok = NativeTokenizer::load(&dir, "text").unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+            let marks = |order: [usize; 2], marked: usize| {
+                let call = |id: &str| {
+                    Value::Dict(crate::dict! {"id" => id, "type" => "function",
+                    "function" => crate::dict! {"name" => "read", "arguments" => "{}"}})
+                };
+                let result = |n: usize| {
+                    Value::Dict(crate::dict! {"role" => "tool", "tool_call_id" => format!("call_{n}"),
+                    "content" => format!("payload of file {n} ").repeat(20)})
+                };
+                let mut req = Request::new("chat", tag, 16, 0);
+                (req.enable_thinking, req.preserve_thinking) = (true, Some(false));
+                req.messages = vec![
+                    Value::Dict(crate::dict! {"role" => "user", "content" => "inspect both files ".repeat(8)}),
+                    Value::Dict(crate::dict! {"role" => "assistant", "reasoning_content" => "think ".repeat(20),
+                    "content" => "Reading.", "tool_calls" => vec![call("call_1"), call("call_2")]}),
+                    result(order[0]),
+                    result(order[1]),
+                    Value::Dict(crate::dict! {"role" => "user", "content" => "Continue."}),
+                ];
+                req.cache_breakpoints = vec![CacheBreakpoint::Message(marked)];
+                let ids = tok.encode(&req).unwrap();
+                (tok.cache_breakpoint_tokens(&req, &ids).unwrap(), ids)
+            };
+            let (in_order, swapped) = (marks([1, 2], 1), marks([2, 1], 1));
+            assert_eq!(in_order.1, swapped.1, "{tag}: one prompt");
+            assert_eq!(in_order.0.len(), 1, "{tag}");
+            assert_eq!(in_order.0, swapped.0, "{tag}");
+            // The prompt has result 1 first, but the client sent it after the marked result 2.
+            assert_eq!(in_order.0, marks([2, 1], 2).0, "{tag}");
         }
     }
 }

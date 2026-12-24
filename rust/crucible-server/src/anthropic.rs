@@ -443,6 +443,15 @@ fn push_text_list_breakpoints(
     }
 }
 
+/// The message of a tool result in the normalized messages.
+fn result_message(block: &Value, normalized_messages: &[Value]) -> Option<usize> {
+    let id = given(block, "tool_use_id").and_then(Value::as_str)?;
+    normalized_messages.iter().position(|m| {
+        m.get("role").and_then(Value::as_str) == Some("tool")
+            && m.get("tool_call_id").and_then(Value::as_str) == Some(id)
+    })
+}
+
 /// Extract structural `CacheBreakpoint` descriptors from a validated Anthropic `/v1/messages` body.
 /// Mirrors `chat_messages` / `user_messages` / `assistant_message` / `chat_tools` index layout exactly
 /// (including `system` prepend at message index 0 and `user_messages()` expanding `tool_result` blocks
@@ -498,19 +507,20 @@ pub fn extract_cache_breakpoints_with_messages(body: &Value, normalized_messages
                     _ => continue,
                 };
                 // Pass 1: tool_result blocks become individual tool messages first, in order.
-                for block in &raw_blocks {
-                    if !kind_is(block, "tool_result") {
-                        continue;
-                    }
-                    let tool_use_id = given(block, "tool_use_id").and_then(Value::as_str);
-                    let resolved_msg_idx = tool_use_id
-                        .and_then(|id| {
-                            normalized_messages.iter().position(|nm| {
-                                nm.get("role").and_then(Value::as_str) == Some("tool")
-                                    && nm.get("tool_call_id").and_then(Value::as_str) == Some(id)
-                            })
-                        })
-                        .unwrap_or(msg_idx);
+                let results: Vec<(&Value, usize)> = raw_blocks
+                    .iter()
+                    .filter(|block| kind_is(block, "tool_result"))
+                    .zip(msg_idx..)
+                    .map(|(block, at)| (block, result_message(block, normalized_messages).unwrap_or(at)))
+                    .collect();
+                msg_idx += results.len();
+                for (n, &(block, resolved_msg_idx)) in results.iter().enumerate() {
+                    // A result that the client sent after this one can be in front of it now. A mark then ends the prefix
+                    // before that result.
+                    let overtaken = results[n + 1..].iter().map(|r| r.1).min().filter(|first| *first < resolved_msg_idx);
+                    let mut push = |mark: CacheBreakpoint| {
+                        out.push(overtaken.map_or(mark, |first| CacheBreakpoint::Message(first.saturating_sub(1))));
+                    };
                     let is_error = given(block, "is_error").is_some_and(Value::truthy);
                     if let Some(Value::List(inner)) = given(block, "content") {
                         let has_img = inner.iter().any(|item| kind_is(item, "image"));
@@ -524,9 +534,9 @@ pub fn extract_cache_breakpoints_with_messages(body: &Value, normalized_messages
                             }
                             if is_ephemeral_cache_control(item) {
                                 if j + 1 == inner.len() {
-                                    out.push(CacheBreakpoint::Message(resolved_msg_idx));
+                                    push(CacheBreakpoint::Message(resolved_msg_idx));
                                 } else {
-                                    out.push(CacheBreakpoint::MessagePart {
+                                    push(CacheBreakpoint::MessagePart {
                                         msg_idx: resolved_msg_idx,
                                         part_idx: j + part_offset,
                                         text_byte_end: (!has_img).then_some(byte_end),
@@ -536,9 +546,8 @@ pub fn extract_cache_breakpoints_with_messages(body: &Value, normalized_messages
                         }
                     }
                     if is_ephemeral_cache_control(block) {
-                        out.push(CacheBreakpoint::Message(resolved_msg_idx));
+                        push(CacheBreakpoint::Message(resolved_msg_idx));
                     }
-                    msg_idx += 1;
                 }
                 // Pass 2: remaining text/image blocks form a single trailing user message.
                 let user_blocks: Vec<&Value> = raw_blocks.iter().filter(|b| !kind_is(b, "tool_result")).collect();
