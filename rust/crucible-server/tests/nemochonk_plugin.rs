@@ -95,9 +95,9 @@ fn admission_counts_the_draft_cache_even_when_speculation_is_off() {
         assert!(parse_exact_env(Some(OsStr::new(bad))).is_err(), "expected error for CRUCIBLE_EXACT={bad:?}");
     }
     assert_eq!(resident_bytes_for(1 << 20, true, false).unwrap(), 68_040_439_040);
-    assert_eq!(resident_bytes_for(1 << 20, false, false).unwrap(), 60_785_914_560);
+    assert_eq!(resident_bytes_for(1 << 20, false, false).unwrap(), 60_808_622_784);
     assert_eq!(resident_bytes_for(1 << 20, true, true).unwrap(), 71_933_318_400);
-    assert_eq!(resident_bytes_for(1 << 20, false, true).unwrap(), 64_678_793_920);
+    assert_eq!(resident_bytes_for(1 << 20, false, true).unwrap(), 64_701_502_144);
     assert_eq!(resident_bytes_for(2, false, false).unwrap() - resident_bytes_for(1, false, false).unwrap(), 6_440);
     assert_eq!(resident_bytes(2).unwrap() - resident_bytes(1).unwrap(), 6_440);
     for bad in [0, -1, (1 << 20) + 1, i64::MAX] {

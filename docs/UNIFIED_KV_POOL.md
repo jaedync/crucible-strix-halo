@@ -29,7 +29,7 @@ The geometry matches [NEMOCHONK_DESIGN.md](NEMOCHONK_DESIGN.md), [forward.h](../
 | Reusable DSA score reservation | `4 B / token` | 4 | 256 |
 | Total unified pool budget unit | `64 * 6,440` | 6,440 | 412,160 |
 
-Consider a 128 GB unified memory host with default packed weights (`52.69 GB` text and MTP weights, `1.25 GiB` workspace, and host reserve):
+Consider a 128 GB unified memory host with default packed weights (`52.71 GB` text and MTP weights, `1.25 GiB` workspace, and host reserve):
 
 - A `65 GiB` (`69,793,218,560` bytes) unified KV pool holds `169,335` pages at `412,160` bytes per page. This provides `10,837,440` token-positions.
 - After reserving O(1) GDP recurrent state banks and turn checkpoints, `165,000` pages use `63.34 GiB` (`63.3359 GiB`). Those pages provide `10,560,000` token-positions across all active sequences and cached prefixes.

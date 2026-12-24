@@ -50,7 +50,7 @@ inline void Network::DecodeGdp(const RecurrentWeights& w,int m,int layer,const E
   }
   // A zero-width main range leaves only logits and the optional shortcut in the stock grid.
   static_assert(trunk::kGdpStride==kernels::kGdpInput);
-  auto project=[&] { gpu::ProjectInput<4,5>(grid,m); };
+  auto project=[&] { gpu::ProjectInput<4,8>(grid,m); };
   if (w.sidecar.q && m==1) {
     w.sidecar.Launch<1>(a_->x,a_->expert_mid,nullptr,gpu::GdpExtras{grid});
   } else if (w.sidecar.q) {
