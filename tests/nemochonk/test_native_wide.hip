@@ -495,7 +495,7 @@ void RunBench8192() {
       NK_CHECK(g64::MultiplyPanel<true>(px.ptr, tw.ptr, d_out_a.ptr, n, k, rows));
     });
     const double t_bf16 = TimeKernelMs([&] {
-      NK_CHECK(nw::MultiplyPanelBf16(px.ptr, tw.ptr, d_p1.ptr, n, k, rows));
+      NK_CHECK(crucible::nemochonk::kernels::native_tile::MultiplyBf16(px.ptr, tw.ptr, d_p1.ptr, n, k, rows));
     });
     std::printf("  %-29s FP32=%.3f ms  BF16=%.3f ms  delta=%+.3f ms  (x%2d @16K = %+.1f ms)\n",
                 label, t_fp32, t_bf16, t_bf16 - t_fp32, mult16k, (t_bf16 - t_fp32) * mult16k);

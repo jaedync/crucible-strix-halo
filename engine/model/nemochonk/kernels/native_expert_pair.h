@@ -1,0 +1,215 @@
+// SPDX-License-Identifier: Apache-2.0
+// The first expert projection (W1) of a prompt pass with a table decode and bank-aware operands (gfx1151).
+//
+// Decode: a byte of two MXFP4 codes becomes two BF16 weights with one LDS load. A pass of 32 WMMAs then has 37
+// other vector operations, where the byte permutations took 115.
+// Banks: a WMMA that reads two operands from one VGPR bank takes 34 clocks, not 32. The operands of a pass
+// have one register tuple, so the accumulator, the inputs and the weights use three banks.
+// The products, their order and every output bit are those of PackedW1.
+#pragma once
+
+#include "native_activation.h"
+#include "native_experts.h"
+
+namespace crucible::nemochonk::kernels::native_experts {
+
+// Two BF16 weights for each byte of codes and each exponent of the W2 palette, 119 to 122. These
+// exponents also hold more than 99.9% of the W1 scales. Other scales take the slow path.
+struct PairWords {
+  static constexpr int kExponents = 4, kWords = kExponents * 256;
+  alignas(16) uint32_t words[kWords];
+
+  // The magnitudes 0, 0.5, 1, 1.5, 2, 3, 4 and 6 times the scale. Bit 3 of the code is the sign.
+  static constexpr uint32_t Weight(unsigned code, unsigned exponent) {
+    const unsigned c = code & 7, raise = c < 2 ? 0 : c / 2, half = c > 2 ? c & 1 : 0;
+    return (code >> 3 << 15) | (c ? (exponent + raise - 1) << 7 | half << 6 : 0);
+  }
+  constexpr PairWords() : words{} {
+    for (int i = 0; i < kWords; ++i) {
+      const unsigned exponent = unsigned(expert_scales::kBase) + i / 256;
+      words[i] = Weight(i & 15, exponent) | Weight(i >> 4 & 15, exponent) << 16;
+    }
+  }
+};
+inline constexpr PairWords kPairWords;
+static __device__ const PairWords kPairWordsDevice = kPairWords;
+
+struct PairTable {
+  static constexpr int kExponents = PairWords::kExponents, kWords = PairWords::kWords;
+  U32x4 rows[kWords / 4];
+
+  // All 128 threads of a workgroup fill the table. A barrier must follow.
+  __device__ __forceinline__ void Fill() {
+#pragma unroll
+    for (int i = threadIdx.x; i < kWords / 4; i += 128)
+      rows[i] = reinterpret_cast<const U32x4*>(kPairWordsDevice.words)[i];
+  }
+  __device__ __forceinline__ uint32_t Load(uint32_t offset) const {
+    return *reinterpret_cast<const uint32_t*>(reinterpret_cast<const char*>(rows) + offset);
+  }
+  // The word that holds byte i of codes. base is the byte offset of the 256 words of one exponent.
+  __device__ __forceinline__ uint32_t Pair(uint32_t codes, int i, uint32_t base) const {
+    return Load(((i ? codes >> (8 * i - 2) : codes << 2) & 0x3fcu) | base);
+  }
+};
+
+struct Experts {
+  ExpertTable table;
+  const Tile* tiles;
+  const int* perm;
+  const uint16_t* rows;        // BF16 inputs of each token, in token order.
+  uint16_t* mid;               // Activated BF16 values: blocks of 64 by the rows of all routes.
+  uint16_t* y;                 // BF16 outputs of each route, in the stored order of W2.
+  const uint16_t* activation;
+  int slots;
+};
+
+// The local memory of a workgroup: 20,528 bytes, so a WGP holds six workgroups. The planes of the inputs are 129
+// rows apart. The lanes of a store then use different banks, and every address is one register and a constant.
+struct PairStage {
+  static constexpr int kInputs = 3 * 129 + 128;
+  U32x4 inputs[kInputs], weights[4][128];
+  PairTable pairs;
+
+  __device__ __forceinline__ U32x4& Input(int plane, int row) { return inputs[plane * 129 + row]; }
+};
+static_assert(sizeof(PairStage) <= 21504);
+
+// The operands of the WMMAs of one pass: 16 rows or columns by the 16 inputs of two planes each. The tuple starts
+// in the bank of the accumulators. From register 1, the activations use the next bank, and from 11 and 19 both
+// weight operands use the one after the next.
+struct Operands {
+  static constexpr int kActivations = 1, kLow = 11, kHigh = 19;
+  typedef unsigned U32x32 __attribute__((ext_vector_type(32)));
+  U32x32 r;
+
+  template <int At>
+  __device__ __forceinline__ void Set(const U32x4& low, const U32x4& high) {
+    const U32x4 lo = low, hi = high;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      r[At + i] = lo[i];
+      r[At + 4 + i] = hi[i];
+    }
+  }
+  // Keep the parts together: without this the compiler gives each part its own registers.
+  __device__ __forceinline__ void Pin() { asm volatile("" : "+v"(r)); }
+  template <int At>
+  __device__ __forceinline__ linear::Short16 Get() const {
+    return __builtin_bit_cast(linear::Short16, __builtin_shufflevector(r, r, At, At + 1, At + 2, At + 3, At + 4,
+                                                                       At + 5, At + 6, At + 7));
+  }
+};
+
+template <int M>
+__device__ __forceinline__ void PairFirst(const Experts& a, const Tile& tile, PairStage& lds) {
+  constexpr int groups = M / 16, loads = (M + 31) / 32;
+  const int t = threadIdx.x, wave = t / 32, first = blockIdx.x * 128, span = tile.span;
+  const int col = first + t, c0 = wave * 32 + (t & 15);
+  const auto* codes = reinterpret_cast<const uint32_t*>(a.table[tile.expert + linear::kExperts]);
+  const auto weight = StreamRsrc(reinterpret_cast<const uint32_t*>(a.table[tile.expert]), w2::kBytes);
+  const auto input = StreamRsrc(reinterpret_cast<const uint32_t*>(a.rows),
+                                uint32_t(a.slots / linear::kTop) * (w2::kOut * 2));
+  const uint32_t weight_lane = uint32_t(col) * (w2::kOut / 2);
+  // Four lanes read 64 adjacent bytes, the 32 inputs of one row in a pass.
+  const int plane = t & 3, line = t / 4;
+  uint32_t row_lane[loads];
+#pragma unroll
+  for (int i = 0; i < loads; ++i) {
+    const int r = i * 32 + line < span ? i * 32 + line : 0;  // The products of rows past the span are not stored.
+    row_lane[i] = uint32_t(a.perm[tile.first + r]) / linear::kTop * (w2::kOut * 2) + plane * 16;
+  }
+  uint32_t words[2];
+  __builtin_memcpy(words, codes + col * 2, sizeof(words));
+  linear::Float8 acc[groups][2] = {};
+  Operands ops = {};
+  U32x4 in[loads], raw;
+  auto read = [&](int j) {
+#pragma unroll
+    for (int i = 0; i < loads; ++i) in[i] = LoadB128<0>(input, row_lane[i], j * 2);
+    raw = LoadB128<0>(weight, weight_lane, j / 2);
+  };
+  read(0);
+#pragma unroll 1
+  for (int j = 0; j < w2::kOut; j += 32) {
+    const uint32_t word = words[j >= 384];
+    const int at = j / 32 % 12;
+    if (j) linear::PanelSync();
+#pragma unroll
+    for (int i = 0; i < loads; ++i) lds.Input(plane, i * 32 + line) = in[i];
+    const uint32_t exponent = (word >> 24) - expert_scales::kBase + ((word >> (2 * at)) & 3u);
+    if (!__ballot(exponent >= PairTable::kExponents)) {
+#pragma unroll
+      for (int p = 0; p < 4; ++p) {
+        U32x4 v;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) v[i] = lds.pairs.Pair(raw[p], i, exponent * 1024);
+        lds.weights[p][t] = v;
+      }
+    } else {
+      const format::BfTable lut(expert_scales::FromWord<false>(codes, word, at));
+#pragma unroll
+      for (int p = 0; p < 4; ++p) {
+        unsigned v[4];
+        lut.Unpack(raw[p], v);
+        lds.weights[p][t] = __builtin_bit_cast(U32x4, v);
+      }
+    }
+    if (j + 32 < w2::kOut) read(j + 32);
+    linear::PanelSync();
+#pragma unroll
+    for (int p = 0; p < 4; p += 2) {
+      ops.Set<Operands::kLow>(lds.weights[p][c0], lds.weights[p + 1][c0]);
+      ops.Set<Operands::kHigh>(lds.weights[p][c0 + 16], lds.weights[p + 1][c0 + 16]);
+#pragma unroll
+      for (int m = 0; m < groups; ++m) {
+        const int row = 16 * m + (t & 15);
+        ops.Set<Operands::kActivations>(lds.Input(p, row), lds.Input(p + 1, row));
+        ops.Pin();
+        const auto v = ops.Get<Operands::kActivations>();
+        acc[m][0] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(v, ops.Get<Operands::kLow>(), acc[m][0]);
+        acc[m][1] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(v, ops.Get<Operands::kHigh>(), acc[m][1]);
+      }
+    }
+  }
+  const native_activation::Table activation(a.activation);
+#pragma unroll
+  for (int m = 0; m < groups; ++m) {
+    const int r = 16 * m + t / 16 % 2, c = first + c0;
+    if (r >= span) break;
+    native_activation::StoreGroup(a.mid + (size_t(c / 64) * a.slots + tile.first + r) * 64 + c % 64, acc[m], r, span,
+                                  t & 15, activation);
+  }
+}
+
+__attribute__((amdgpu_waves_per_eu(6))) static __global__ void __launch_bounds__(128) ExpertFirstKernel(Experts a) {
+  const Tile tile = a.tiles[blockIdx.y];
+  if (!tile.span || tile.expert == linear::kExperts) return;
+  __shared__ PairStage stage;
+  stage.pairs.Fill();
+  linear::PanelSync();
+  auto run = [&]<int M>() { PairFirst<M>(a, tile, stage); };
+  if (tile.span <= 16) run.template operator()<16>();
+  else if (tile.span <= 32) run.template operator()<32>();
+  else if (tile.span <= 48) run.template operator()<48>();
+  else if (tile.span <= 64) run.template operator()<64>();
+  else if (tile.span <= 80) run.template operator()<80>();
+  else if (tile.span <= 96) run.template operator()<96>();
+  else if (tile.span <= 112) run.template operator()<112>();
+  else run.template operator()<128>();
+}
+
+inline hipError_t ExpertFirstLaunch(const Experts& a, hipStream_t stream = nullptr) {
+  const int bound = TileBound<128>(a.slots);
+  if (!a.table || !a.tiles || !a.perm || !a.rows || !a.mid || !a.activation || !bound) return hipErrorInvalidValue;
+  ExpertFirstKernel<<<dim3(w2::kIn / 128, bound), 128, 0, stream>>>(a);
+  return hipGetLastError();
+}
+
+// BF16 inputs of the experts in token order: 12 MiB for 8,192 tokens, where one copy for each route takes 120.
+static __global__ void __launch_bounds__(256) TokenRows(const float* x, uint16_t* y, int vectors) {
+  const int i = blockIdx.x * 256 + threadIdx.x;
+  if (i < vectors) reinterpret_cast<U32x4*>(y)[i] = linear::Prepared(x + size_t(i) * 8);
+}
+
+}  // namespace crucible::nemochonk::kernels::native_experts

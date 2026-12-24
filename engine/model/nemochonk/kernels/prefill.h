@@ -9,7 +9,7 @@ struct Tile { int expert, first, count, span; };
 
 // Each active expert can leave at most Rows-1 entries unused in its last tile.
 template<int Rows=16>
-inline int TileBound(int slots) {
+constexpr int TileBound(int slots) {
   static_assert(Rows==16 || Rows==128);
 #ifdef NEMOCHONK_WIDE_PREFILL
   if (slots<1 || slots>81920) return 0;

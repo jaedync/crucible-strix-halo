@@ -4,7 +4,7 @@
 // with 0xa5 poison canaries, special IEEE edge cases, and rows 1,16,31,127,128,129,257,8192.
 #include "kernel_fixture.h"
 #include "w2_fixture.h"
-#include "../../engine/model/nemochonk/kernels/native_experts.h"
+#include "../../engine/model/nemochonk/kernels/native_expert_sparse.h"
 #include "../../engine/model/nemochonk/kernels/sparse_decode.h"
 #include "../../engine/model/nemochonk/ops.h"
 #ifndef HIP_OK
@@ -210,6 +210,55 @@ void CheckMixNormEdgeCases() {
   std::puts("PASS PrefillMixNormPanel edge cases (NaN, +/-Inf, -0.0, denormals, overflow, ties, tail padding)");
 }
 
+// The compile-time pair table holds the weights of the decoder that every other expert kernel uses.
+// The W1 epilogue on accumulators of every magnitude, with rows of zeros and rows whose peak is far below the floor.
+static __global__ void EpilogueKernel(const float* acc, uint16_t* expected, uint16_t* got,
+                                      const uint16_t* activation, int span) {
+  const int t = threadIdx.x, lane = t & 15, row = t / 16;
+  linear::Float8 v[2];
+  __builtin_memcpy(v, acc + (size_t(blockIdx.x) * 32 + t) * 16, sizeof(v));
+  const size_t at = size_t(blockIdx.x) * 16 * 64 + row * 64 + lane;
+  linear::StoreGroup(expected + at, v, row, span, lane, activation);
+  native_activation::StoreGroup(got + at, v, row, span, lane, native_activation::Table(activation));
+}
+
+void CheckEpilogue(const Buffer<uint16_t>& activation) {
+  constexpr int kBlocks = 4096;
+  std::vector<float> host(size_t(kBlocks) * 32 * 16);
+  for (int b = 0; b < kBlocks; ++b) {
+    const int low = b % 4 == 0 ? -75 : b % 4 == 1 ? -60 : -20, high = b % 4 == 0 ? -40 : 8;
+    for (int i = 0; i < 512; ++i) {
+      const int row = i % 8, exponent = low + int(rng() % unsigned(high - low + 1));
+      float v = std::ldexp(1.f + float(rng() >> 9) * 0x1p-23f, exponent);
+      if (rng() % 8 == 0) v = __builtin_bit_cast(float, (__builtin_bit_cast(uint32_t, v) & 0xffff0000u) | 0x8000u);
+      const bool zero_row = b % 3 == 0 && row == b % 8;
+      host[size_t(b) * 512 + i] = zero_row || rng() % 4 == 0 ? -v : v;
+    }
+  }
+  const Buffer<float> acc(host);
+  for (int span : {1, 7, 16}) {
+    constexpr size_t kCount = size_t(kBlocks) * 16 * 64;
+    Buffer<uint16_t> expected(kCount + 16), got(kCount + 16);
+    Poison(expected);
+    Poison(got);
+    EpilogueKernel<<<kBlocks, 32>>>(acc.ptr, expected.ptr, got.ptr, activation.ptr, span);
+    NK_CHECK(hipGetLastError());
+    CheckBitwiseWithCanary(got, expected.Get(), kCount, "epilogue");
+  }
+}
+
+void CheckPairWords() {
+  for (int i = 0; i < ne::PairWords::kWords; ++i) {
+    uint32_t v[4];
+    format::BfTable(unsigned(expert_scales::kBase + i / 256)).Unpack(uint32_t(i % 256), v);
+    if (ne::kPairWords.words[i] != v[0]) {
+      std::fprintf(stderr, "FAIL PairWords[%d]: got=0x%08x expected=0x%08x\n", i, ne::kPairWords.words[i], v[0]);
+      std::exit(1);
+    }
+  }
+  std::puts("PASS PairWords");
+}
+
 void CheckEndToEndRows(const ExpertWeightsFixture& wf, const Buffer<uint16_t>& d_act, int rows) {
   const int slots = rows * kTop;
   const int padded = g64::PanelRows(rows);
@@ -282,11 +331,14 @@ void CheckEndToEndRows(const ExpertWeightsFixture& wf, const Buffer<uint16_t>& d
 }  // namespace
 
 int main() {
+  CheckPairWords();
   CheckMixNormEdgeCases();
   ExpertWeightsFixture wf;
   Buffer<uint16_t> d_act(linear::kActivationCount);
   NK_CHECK(linear::InitActivationTable(d_act.ptr));
-  for (int rows : {1, 16, 31, 127, 128, 129, 257, 8192}) {
+  CheckEpilogue(d_act);
+  std::puts("PASS epilogue");
+  for (int rows : {1, 16, 31, 127, 128, 129, 257, linear::kShortPass, linear::kShortPass + 1, 4096, 5003, 8192}) {
     CheckEndToEndRows(wf, d_act, rows);
   }
   std::puts("ALL NATIVE EXPERTS PARITY TESTS PASSED");

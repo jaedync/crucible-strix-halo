@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Parity and microbenchmark suite for native GDP prefill scan (C) and 3-bank TileProduct (I).
+// Parity and microbenchmark suite for the native GDP prefill scan.
 #include "kernel_fixture.h"
 #include "kernel_gdp_ref.h"
 #include "../../engine/model/nemochonk/kernels/g64.h"
@@ -185,39 +185,6 @@ void RunParity(bool include_large) {
   }
 }
 
-void CheckTile3BankParity() {
-  constexpr int n = 512, k_dim = 512, max_rows = 8192;
-  std::vector<uint16_t> hx(size_t(k::g64::PanelRows(max_rows)) * k_dim), hw(size_t(n) * k_dim);
-  uint32_t s = 0x12345678u;
-  auto next_bf = [&] {
-    s = s * 1664525u + 1013904223u;
-    const float v = (int(s >> 20) - 2048) * 0x1p-11f;
-    return k::format::Bfloat(v);
-  };
-  for (auto& v : hx) v = next_bf();
-  for (auto& v : hw) v = next_bf();
-  Buffer<uint16_t> dx(hx), dw(hw);
-  Buffer<uint16_t> ref16(size_t(max_rows) * n + 256), got16(size_t(max_rows) * n + 256);
-  Buffer<float> ref32(size_t(max_rows) * n + 256), got32(size_t(max_rows) * n + 256);
-
-  for (int rows : {1, 16, 31, 127, 128, 129, 257, 512, 513, 8192}) {
-    Poison(ref16);
-    Poison(got16);
-    NK_CHECK((k::g64::MultiplyTiles<256, true, true>(dx.ptr, dw.ptr, ref16.ptr, n, k_dim, rows)));
-    NK_CHECK((ns::MultiplyTiles3Bank<true, true>(dx.ptr, dw.ptr, got16.ptr, n, k_dim, rows)));
-    NK_CHECK(hipDeviceSynchronize());
-    CheckBitwiseWithCanary(got16, ref16.Get(), size_t(rows) * n, ("Tile3Bank_bf16_r" + std::to_string(rows)).c_str());
-
-    Poison(ref32);
-    Poison(got32);
-    NK_CHECK((k::g64::MultiplyTiles<256, true, false>(dx.ptr, dw.ptr, ref32.ptr, n, k_dim, rows)));
-    NK_CHECK((ns::MultiplyTiles3Bank<true, false>(dx.ptr, dw.ptr, got32.ptr, n, k_dim, rows)));
-    NK_CHECK(hipDeviceSynchronize());
-    CheckBitwiseWithCanary(got32, ref32.Get(), size_t(rows) * n, ("Tile3Bank_fp32_r" + std::to_string(rows)).c_str());
-  }
-  std::printf("PASS TileProduct3Bank256 bitwise parity (BF16 + FP32, rows=1..8192 + canaries)\n");
-}
-
 void RunBench() {
   constexpr int rows = 8192;
   ScanTestData data(rows);
@@ -249,7 +216,6 @@ int main(int argc, char** argv) {
   for (int i = 1; i < argc; ++i) {
     if (std::string(argv[i]) == "--bench") bench = true;
   }
-  CheckTile3BankParity();
   RunParity(true);
   if (bench) RunBench();
   NK_CHECK(hipDeviceSynchronize());

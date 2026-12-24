@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Native lossless BF16 Huffman and MXFP8 TileProduct prefill schedule and stream overlap.
 #pragma once
-#include "kernels/native_experts.h"
+#include "kernels/native_expert_sparse.h"
 #include "kernels/native_scan.h"
 
 namespace crucible::nemochonk {
@@ -180,7 +180,7 @@ inline kernels::native_wide::WideOutLayout Network::NativeWide(
 }
 
 inline void Network::NativeRecurrent(const RecurrentWeights& w, int m, int layer, bool input_panel,
-                                     kernels::native_wide::BufFormat* out_fmt) {
+                                     kernels::native_wide::BufFormat* out_fmt, int skipped) {
   namespace np = kernels::native_prefill;
   namespace nw = kernels::native_wide;
   if (out_fmt) *out_fmt = nw::BufFormat::kFp32;
@@ -220,10 +220,10 @@ inline void Network::NativeRecurrent(const RecurrentWeights& w, int m, int layer
     {
       native_prefill_detail::EventTimer tm(&prof->tile_gdp_ms);
       if (compact)
-        HIP_OK((kernels::native_scan::MultiplyTiles3Bank<true, true>(
+        HIP_OK((kernels::native_tile::Launch<kernels::native_tile::Out::kBf16>(
             packed, Tiles(), reinterpret_cast<uint16_t*>(a_->expert_mid), 18432, 3072, m)));
       else
-        HIP_OK((kernels::native_scan::MultiplyTiles3Bank<true, false>(
+        HIP_OK((kernels::native_tile::Launch<kernels::native_tile::Out::kRounded>(
             packed, Tiles(), a_->expert_mid, 18432, 3072, m)));
     }
   } else {
@@ -232,10 +232,10 @@ inline void Network::NativeRecurrent(const RecurrentWeights& w, int m, int layer
     HIP_OK(np::ExpandHuffman<3072>(w.v, Tiles() + np::kGdpVRowOffset * 3072));
     HIP_OK(np::ExpandHuffman<3072>(w.gate, Tiles() + np::kGdpGateRowOffset * 3072));
     if (compact)
-      HIP_OK((kernels::native_scan::MultiplyTiles3Bank<true, true>(
+      HIP_OK((kernels::native_tile::Launch<kernels::native_tile::Out::kBf16>(
           packed, Tiles(), reinterpret_cast<uint16_t*>(a_->expert_mid), 18432, 3072, m)));
     else
-      HIP_OK((kernels::native_scan::MultiplyTiles3Bank<true, false>(
+      HIP_OK((kernels::native_tile::Launch<kernels::native_tile::Out::kRounded>(
           packed, Tiles(), a_->expert_mid, 18432, 3072, m)));
   }
 
@@ -274,10 +274,15 @@ inline void Network::NativeRecurrent(const RecurrentWeights& w, int m, int layer
     }
   }
 
+  // The state covers all rows. The first `skipped` rows (whole panels) need no output.
   auto* out_packed = reinterpret_cast<uint16_t*>(a_->gpu.prepared);
-  if (m % 128 != 0) {
+  const bool packed_heads = m % 128 == 0;
+  m -= skipped;
+  if (packed_heads) {
+    out_packed += size_t(skipped) * 1536;
+  } else {
     native_prefill_detail::EventTimer tm(prof ? &prof->pack_input_ms : nullptr);
-    HIP_OK(kernels::g64::PackInput<1536>(a_->heads, out_packed, m));
+    HIP_OK(kernels::g64::PackInput<1536>(a_->heads + size_t(skipped) * 1536, out_packed, m));
   }
   {
     native_prefill_detail::EventTimer tm(prof ? &prof->tile_gdp_ms : nullptr);
@@ -324,7 +329,7 @@ inline void Network::NativeAttention(const AttentionWeights& w, int m, int pos, 
         }
         {
           native_prefill_detail::EventTimer tm(&prof->tile_dsa_ms);
-          HIP_OK(kernels::g64::MultiplyAttention(qkv_in, Tiles(), a_->q, a_->k, a_->v, m));
+          HIP_OK(kernels::native_tile::MultiplyAttention(qkv_in, Tiles(), a_->q, a_->k, a_->v, m));
         }
       } else if (dsa_x_prep) {
         HIP_OK(nw::ProjectMx8AttentionPrepared(w.q.mx, w.k.mx, w.v.mx, dsa_x_prep, a_->q, a_->k, a_->v, m, Tiles()));
@@ -489,11 +494,11 @@ inline void Network::NativeAttention(const AttentionWeights& w, int m, int pos, 
       {
         native_prefill_detail::EventTimer tm(prof ? &prof->tile_dsa_ms : nullptr);
         if (out_fmt) {
-          HIP_OK((kernels::native_scan::MultiplyTiles3Bank<true, true>(
+          HIP_OK((kernels::native_tile::Launch<kernels::native_tile::Out::kBf16>(
               heads_packed, Tiles(), reinterpret_cast<uint16_t*>(a_->update), w.out.mx.n, w.out.mx.k, m)));
           *out_fmt = nw::BufFormat::kBf16;
         } else {
-          HIP_OK((kernels::native_scan::MultiplyTiles3Bank<true, false>(
+          HIP_OK((kernels::native_tile::Launch<kernels::native_tile::Out::kRounded>(
               heads_packed, Tiles(), a_->update, w.out.mx.n, w.out.mx.k, m)));
         }
       }
@@ -546,7 +551,7 @@ inline void Network::NativeDense(const DenseWeights& w, int m, bool w1_pre, uint
       {
         native_prefill_detail::EventTimer tm(&prof->tile_dense_ms);
         if (out_fmt) {
-          HIP_OK(nw::MultiplyPanelBf16(mid, tile2, reinterpret_cast<uint16_t*>(a_->update), w.w2.mx.n, w.w2.mx.k, m));
+          HIP_OK(kernels::native_tile::MultiplyBf16(mid, tile2, reinterpret_cast<uint16_t*>(a_->update), w.w2.mx.n, w.w2.mx.k, m));
           *out_fmt = nw::BufFormat::kBf16;
         } else {
           HIP_OK(kernels::g64::MultiplyPanel<true>(mid, tile2, a_->update, w.w2.mx.n, w.w2.mx.k, m));

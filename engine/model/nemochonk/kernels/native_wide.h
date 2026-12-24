@@ -4,6 +4,7 @@
 
 #include "gdp.h"
 #include "native_prefill.h"
+#include "native_tile.h"
 
 namespace crucible::nemochonk::kernels::native_wide {
 
@@ -31,15 +32,6 @@ struct DsaPanelOutputs {
   const uint16_t* q_norm_bias = nullptr;
 };
 
-// Row-major BF16 output variants of native TileProduct projections (bit-exact with Round=true FP32).
-inline hipError_t MultiplyPanelBf16(const uint16_t* packed, const uint16_t* tile, uint16_t* y,
-                                    int n, int k, int rows) {
-  if (rows <= 0 || !packed || !tile || !y || n <= 0 || n % 128 != 0 || k <= 0 || k % 32 != 0)
-    return hipErrorInvalidValue;
-  if (n <= 4096 && k <= 3072) return g64::MultiplyTiles<128, true, true>(packed, tile, y, n, k, rows);
-  return g64::MultiplyTiles<256, true, true>(packed, tile, y, n, k, rows);
-}
-
 template <unsigned K>
 inline hipError_t ProjectHuffmanTilesBf16(huffman::View view, const uint16_t* packed, uint16_t* y,
                                           int rows, int n, uint16_t* tile, bool preexpanded = false) {
@@ -52,7 +44,7 @@ inline hipError_t ProjectHuffmanTilesBf16(huffman::View view, const uint16_t* pa
     const auto status = native_prefill::ExpandHuffman<K>(view, tile);
     if (status != hipSuccess) return status;
   }
-  return MultiplyPanelBf16(packed, tile, y, n, int(K), rows);
+  return native_tile::MultiplyBf16(packed, tile, y, n, int(K), rows);
 }
 
 inline hipError_t ProjectMx8TilesBf16(Mx8Matrix matrix, const uint16_t* packed, uint16_t* y, int rows,
@@ -62,7 +54,7 @@ inline hipError_t ProjectMx8TilesBf16(Mx8Matrix matrix, const uint16_t* packed, 
     const auto status = native_prefill::ExpandMx8(matrix, tile);
     if (status != hipSuccess) return status;
   }
-  return MultiplyPanelBf16(packed, tile, y, matrix.n, matrix.k, rows);
+  return native_tile::MultiplyBf16(packed, tile, y, matrix.n, matrix.k, rows);
 }
 
 inline hipError_t ProjectMx8DensePairBf16(Mx8Matrix w1, Mx8Matrix w2, const float* x, uint16_t* y,
@@ -86,7 +78,7 @@ inline hipError_t ProjectMx8DensePairBf16(Mx8Matrix w1, Mx8Matrix w2, const floa
     status = native_prefill::ExpandMx8(w2, tile_w2);
     if (status != hipSuccess) return status;
   }
-  return MultiplyPanelBf16(mid, tile_w2, y, w2.n, w2.k, rows);
+  return native_tile::MultiplyBf16(mid, tile_w2, y, w2.n, w2.k, rows);
 }
 
 // Dense or Shared W1 -> W2 consuming an MX-prepared K=3072 BF16 panel directly (no PackInput).
@@ -112,7 +104,7 @@ inline hipError_t ProjectMx8DensePairPrepared(Mx8Matrix w1, Mx8Matrix w2, const 
     status = native_prefill::ExpandMx8(w2, tile_w2);
     if (status != hipSuccess) return status;
   }
-  if (out_bf16) return MultiplyPanelBf16(mid, tile_w2, reinterpret_cast<uint16_t*>(y), w2.n, w2.k, rows);
+  if (out_bf16) return native_tile::MultiplyBf16(mid, tile_w2, reinterpret_cast<uint16_t*>(y), w2.n, w2.k, rows);
   return g64::MultiplyPanel<true>(mid, tile_w2, reinterpret_cast<float*>(y), w2.n, w2.k, rows);
 }
 
@@ -131,7 +123,7 @@ inline hipError_t ProjectMx8AttentionPrepared(Mx8Matrix q, Mx8Matrix k, Mx8Matri
   if (status != hipSuccess) return status;
   status = native_prefill::ExpandMx8(v, tile + query + narrow);
   if (status != hipSuccess) return status;
-  return g64::MultiplyAttention(x_prep_panel, tile, yq, yk, yv, rows);
+  return native_tile::MultiplyAttention(x_prep_panel, tile, yq, yk, yv, rows);
 }
 
 namespace detail {

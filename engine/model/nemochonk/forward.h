@@ -777,9 +777,13 @@ class Network final : public Model {
       bool prev_cap;
       int& tap_off;
       int prev_off;
-      PrefillScope(bool& f, bool& cf, int& to, bool enable_cap)
-          : flag(f), prev(f), cap_flag(cf), prev_cap(cf), tap_off(to), prev_off(to) {
+      int& final_rows;
+      int prev_final;
+      PrefillScope(bool& f, bool& cf, int& to, bool enable_cap, int& final_ref, int final_value)
+          : flag(f), prev(f), cap_flag(cf), prev_cap(cf), tap_off(to), prev_off(to),
+            final_rows(final_ref), prev_final(final_ref) {
         flag = true;
+        final_rows = final_value;
         if (enable_cap) {
           cap_flag = true;
           tap_off = 0;
@@ -789,8 +793,10 @@ class Network final : public Model {
         flag = prev;
         cap_flag = prev_cap;
         tap_off = prev_off;
+        final_rows = prev_final;
       }
-    } scope(prefill_, dflash_capture_taps_, dflash_tap_row_offset_, dflash_gpu_ && !dflash_suppress_commit_);
+    } scope(prefill_, dflash_capture_taps_, dflash_tap_row_offset_, dflash_gpu_ && !dflash_suppress_commit_,
+            final_rows_, FinalRows(logits, mtp));
     Model::Prefill(ids,pos,logits,mtp);
     if (dflash_gpu_ && !dflash_suppress_commit_ && !ids.empty()) {
       dflash_gpu_->CommitCapturedLinear(selected_slot_, 0, int(ids.size()), pos);
@@ -924,6 +930,8 @@ class Network final : public Model {
     bool shortcut_panel=false;
 #ifdef __HIPCC__
     auto update_fmt=kernels::native_wide::BufFormat::kFp32;
+    static_assert(kPattern.ends_with("M-"));
+    const int skipped=UnreadFinalRows(m);
 #endif
     for (size_t i=0;i<kPattern.size();++i) {
 #ifdef NEMOCHONK_TRUNK_CAPTURE
@@ -932,6 +940,11 @@ class Network final : public Model {
       const auto& l = plan_.layers[i];
       bool input_panel=false;
 #ifdef __HIPCC__
+      if (skipped && i+1==kPattern.size()) {
+        // The last recurrent layer left only the rows that have a reader at the front of a_->update.
+        m -= skipped;
+        Buffer::Copy(a_->packed_streams,a_->packed_streams+size_t(skipped)*3*kWidth,size_t(m)*3*kWidth*sizeof(uint16_t));
+      }
       const int tap_slot = (dflash_gpu_ && dflash_capture_taps_) ? dflash_geom_.TapSlotForSublayer(int(i)) : -1;
       // The previous writer and both readers use the same three streams.
       // Read the shortcut before this mixer changes the streams.
@@ -974,7 +987,7 @@ class Network final : public Model {
 #endif
       switch (kPattern[i]) {
 #ifdef __HIPCC__
-        case 'M': Recurrent(l.recurrent,m,l.index,input_panel,fmt_out); break;
+        case 'M': Recurrent(l.recurrent,m,l.index,input_panel,fmt_out,i+2==kPattern.size() ? skipped : 0); break;
         case '*': Attention(l.attention,m,pos,l.index,nullptr,wr,fmt_out); break;
         case '-': Dense(l.dense,m,prep_panel,fmt_out); break;
         case 'E': Mixture(l.experts,m,false,shortcut_panel,prep_panel,fmt_out); break;
@@ -997,6 +1010,10 @@ class Network final : public Model {
     }
 #ifdef __HIPCC__
     if (!FuseDecode(m)) (void)Wide(a_->hidden,plan_.readout,{},m,kPattern.size(),false,update_fmt,pos);
+    if (skipped) {
+      Buffer::Copy(a_->hidden+size_t(skipped)*kWidth,a_->hidden,size_t(m)*kWidth*sizeof(float));
+      m += skipped;
+    }
     if (dflash_gpu_ && dflash_capture_taps_) {
       const int final_tap = dflash_geom_.TapSlotForSublayer(int(kPattern.size()));
       if (final_tap >= 0) dflash_gpu_->CaptureTap(a_->hidden, m, final_tap, dflash_tap_row_offset_);
@@ -1240,13 +1257,29 @@ class Network final : public Model {
 #ifdef __HIPCC__
   // Smaller spans keep the existing prompt and decode projections.
   bool UsePanels(int m) const { return !exact_ && m>=128; }
+  // The last rows of a prompt pass whose final hidden state has a reader: the anchor of the next pass, the
+  // logits and the context window of a loaded drafter. Zero means all rows: MTP feedback reads each of them.
+  int FinalRows(int logits, bool mtp) const {
+    if (mtp) return 0;
+    const int window = dflash_gpu_ && !dflash_suppress_commit_ ? dflash_geom_.MaxLayerWindow() : 1;
+    return std::max({1, logits, window});
+  }
+  // The leading rows of an m-row pass that need no output of the last recurrent layer and no last dense layer.
+  // Whole 128-row panels keep each layout and each kernel choice, so the other rows keep their bits.
+  int UnreadFinalRows(int m) const {
+    constexpr int panel = 128;
+    if (!prefill_ || !final_rows_ || exact_ || pass_ || verifying_ || fork_.Branched()) return 0;
+    if (!UseNativeMx8(m) || !UseNativeBf16(m)) return 0;
+    const int first = (m - std::max(final_rows_, panel)) / panel * panel;
+    return first >= m - first ? first : 0;  // The copies to the front must not overlap.
+  }
   bool FuseDecode(int m) const { return !exact_ && !prefill_ && !native_prefill_.decode && m<=gpu::kFusedRows; }
   bool NativeScopeActive() const noexcept;
   bool UseNativeMx8(int m) const noexcept;
   bool UseNativeBf16(int m) const noexcept;
   void RunNativeGdpScan(const RecurrentWeights&, kernels::GdpRows, int, int, bool);
   kernels::native_wide::WideOutLayout NativeWide(float*, WideWeights, WideWeights, int, size_t, bool, kernels::native_wide::BufFormat, int);
-  void NativeRecurrent(const RecurrentWeights&, int, int, bool, kernels::native_wide::BufFormat* = nullptr);
+  void NativeRecurrent(const RecurrentWeights&, int, int, bool, kernels::native_wide::BufFormat* = nullptr, int = 0);
   void NativeAttention(const AttentionWeights&, int, int, int, kernels::native_wide::WideOutLayout = {}, kernels::native_wide::BufFormat* = nullptr);
   void NativeDense(const DenseWeights&, int, bool = false, uint16_t* = nullptr, bool = false, uint16_t* = nullptr, bool = false, kernels::native_wide::BufFormat* = nullptr);
   void NativeMixture(const ExpertWeights&, int, bool, bool = false, kernels::native_wide::BufFormat* = nullptr);
@@ -1625,11 +1658,11 @@ class Network final : public Model {
 #endif
   void Recurrent(const RecurrentWeights& w, int m, int layer, [[maybe_unused]] bool input_panel
 #ifdef __HIPCC__
-                 , kernels::native_wide::BufFormat* out_fmt = nullptr
+                 , kernels::native_wide::BufFormat* out_fmt = nullptr, int skipped = 0
 #endif
   ) {
 #ifdef __HIPCC__
-    if (UseNativeBf16(m)) return NativeRecurrent(w, m, layer, input_panel, out_fmt);
+    if (UseNativeBf16(m)) return NativeRecurrent(w, m, layer, input_panel, out_fmt, skipped);
     kernels::GdpRows io{};
     const bool compact=(w.sidecar.q ? TrunkPanels(m) : UsePanels(m)) && layer && !pass_ && !verifying_ &&
                        !fork_.Branched() && m%kernels::gdp_detail::kScanTile==0;
@@ -2414,6 +2447,7 @@ class Network final : public Model {
   std::unique_ptr<dflash2_gpu::GpuRuntime> dflash_gpu_;
   bool dflash_capture_taps_ = false;
   int dflash_tap_row_offset_ = 0;
+  int final_rows_ = 0;  // See FinalRows. Only a prompt pass sets it.
   bool dflash_wide_verify_ = false;
   DFlashTreeFork dflash_wide_fork_{};
   bool dflash_wide_logits_ = false;
