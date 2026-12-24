@@ -1022,9 +1022,9 @@ event: message_stop\ndata: {{\"type\": \"message_stop\"}}\n\n"
                             {{"type": "image", "source": {{"type": "base64", "media_type": "image/png", "data": "{tiny_png_b64}"}}}}
                         ], "cache_control": {{"type": "ephemeral"}}}},
                         {{"type": "tool_result", "tool_use_id": "call_a", "content": [
-                            {{"type": "text", "text": "A caption"}},
+                            {{"type": "text", "text": "A caption", "cache_control": {{"type": "ephemeral"}}}},
                             {{"type": "image", "source": {{"type": "base64", "media_type": "image/png", "data": "{tiny_png_b64}"}}}}
-                        ]}}
+                        ], "cache_control": {{"type": "ephemeral"}}}}
                     ]}}
                 ]
             }}"#
@@ -1042,12 +1042,12 @@ event: message_stop\ndata: {{\"type\": \"message_stop\"}}\n\n"
         assert_eq!(
             req.cache_breakpoints,
             vec![
-                crate::request::CacheBreakpoint::MessagePart {
-                    msg_idx: 3,
-                    part_idx: 0,
-                    text_byte_end: None,
-                },
-                crate::request::CacheBreakpoint::Message(3),
+                // The client sent call_a after the marks of call_b, and it is in front of call_b now. So these marks end
+                // the prefix before call_a.
+                crate::request::CacheBreakpoint::Message(1),
+                crate::request::CacheBreakpoint::Message(1),
+                crate::request::CacheBreakpoint::MessagePart { msg_idx: 2, part_idx: 0, text_byte_end: None },
+                crate::request::CacheBreakpoint::Message(2),
             ]
         );
     }
