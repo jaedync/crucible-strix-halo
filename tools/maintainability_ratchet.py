@@ -88,7 +88,6 @@ FILE_LOC_CEILINGS: dict[str, int] = {
     'rust/crucible-server/src/cli/native_tokenizer.rs': 1776,
     'rust/crucible-server/src/cli/uma_fit.rs': 2315,
     'rust/crucible-server/src/sched/backend.rs': 1752,
-    'tools/crucible_cli/doctor.py': 1750,
 }
 
 FUNC_LOC_CEILINGS: dict[tuple[str, str], int] = {
