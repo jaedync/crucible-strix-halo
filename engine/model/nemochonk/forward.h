@@ -11,6 +11,7 @@
 #include "linear.h"
 #ifdef __HIPCC__
 #include "gpu_forward.h"
+#include "pass_wait.h"
 #include "dflash2_gpu.h"
 #include "vision_gpu.h"
 #include "kernels/head_screen.h"
@@ -865,6 +866,7 @@ class Network final : public Model {
   }
   void Synchronize() override {
 #ifdef __HIPCC__
+    pass_wait_.Sleep();
     HIP_OK(hipStreamSynchronize(0));
 #endif
   }
@@ -883,6 +885,7 @@ class Network final : public Model {
     Require(m > 0 && m <= PassRows() && pos >= 0 && pos <= cap_-m && rows >= 0 &&
             rows <= std::min(m, dflash_active_ ? dflash::kBlockRows : Workspace::kLogitRows),
             "invalid target span");
+    if (m > kernels::linear::kShortPass) pass_wait_.Expect();
 #else
     Require(m > 0 && m <= PassRows() && pos >= 0 && pos <= cap_-m && rows >= 0 &&
             rows <= std::min(m, dflash_active_ ? dflash::kBlockRows : Workspace::kLogitRows),
@@ -1541,6 +1544,7 @@ class Network final : public Model {
   }
   void Head(const float* h, int m, bool fetch=true) {
 #ifdef __HIPCC__
+    pass_wait_.Sleep();
     if (pass_) {
       dflash_wide_logits_ = false;
       return BatchHead(h,m);
@@ -2260,6 +2264,7 @@ class Network final : public Model {
   bool verifying_ = false, prefill_ = false, gdp_mapped_verify_ = false;
   gpu::VisionGpuWorkspace vision_ws_;
   trunk::Overlap sidecar_;
+  PassWait pass_wait_;
   trunk::NativePrefillState native_prefill_{};
 #else
   CpuUnifiedKvSlab kv_slab_;

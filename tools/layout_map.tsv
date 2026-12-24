@@ -603,6 +603,7 @@ engine/model/nemochonk/kernels/tiled.h	engine/model/nemochonk/kernels/tiled.h	mo
 engine/model/nemochonk/kernels/tree_layout.h	engine/model/nemochonk/kernels/tree_layout.h	model/nemochonk/kernels	Parent and depth mapping for speculative verification.	Tests: tests/nemochonk/test_tree.hip.
 engine/exl3/lin_fused.h	engine/exl3/lin_fused.h	exl3	Fused FrontTile mul1 decode and WMMA prefill.	Tests: tests/exl3_fronttile_k5_gpu_test.hip.
 engine/model/nemochonk/trunk_pack.h	engine/model/nemochonk/trunk_pack.h	model/nemochonk	Canonical Nano full-k54 sidecar layout and validation.	Tests: tests/nemochonk/test_trunk.cc.
+engine/model/nemochonk/pass_wait.h	engine/model/nemochonk/pass_wait.h	model/nemochonk	A host wait for a long prompt pass that sleeps between tests of the device.	Tests: tests/nemochonk/test_native_tile.hip.
 engine/model/nemochonk/trunk_device.h	engine/model/nemochonk/trunk_device.h	model/nemochonk	Nano projection plan, device storage and output mapping.	Tests: tests/nemochonk/test_kld.hip.
 engine/model/nemochonk/trunk_panel.h	engine/model/nemochonk/trunk_panel.h	model/nemochonk	Exact FP16 WMMA prompt panels for full-k54 trunk sidecars.	Tests: tests/nemochonk/kernel_g64.hip.
 engine/model/muse_glimmer/README.md	engine/model/muse_glimmer/README.md	model/muse_glimmer	Module charter for Meta Muse-Glimmer-1.5-30B target and DFlash 2 drafter.	Tests: tests/muse_glimmer/.

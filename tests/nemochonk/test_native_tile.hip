@@ -3,6 +3,7 @@
 // --bench also times both kernels on the shapes of a prompt pass.
 #include "kernel_fixture.h"
 #include "../../engine/model/nemochonk/kernels/native_tile.h"
+#include "../../engine/model/nemochonk/pass_wait.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -80,6 +81,26 @@ void AttentionParity() {
   std::puts("PASS attention output");
 }
 
+// The wait after a long pass sleeps, and it returns only when the device is done. Other waits return at once.
+void PassWaitCheck() {
+  constexpr int n = 4096, kk = 3072, rows = 8192;
+  Buffer<uint16_t> x(Values(size_t(rows) * kk, 1u)), w(Values(size_t(n) * kk, 2u)), y(size_t(rows) * n);
+  crucible::nemochonk::PassWait wait;
+  NK_CHECK(hipDeviceSynchronize());
+  for (int i = 0; i < 8; ++i) NK_CHECK(nt::Launch<nt::Out::kBf16>(x.ptr, w.ptr, y.ptr, n, kk, rows));
+  const long decode = wait.Sleep();
+  const bool busy = hipStreamQuery(nullptr) == hipErrorNotReady;
+  wait.Expect();
+  const long pass = wait.Sleep();
+  const bool done = hipStreamQuery(nullptr) == hipSuccess;
+  const long again = wait.Sleep();
+  if (decode || !busy || !pass || !done || again) {
+    std::fprintf(stderr, "FAIL pass wait: %ld %d %ld %d %ld\n", decode, busy, pass, done, again);
+    std::exit(1);
+  }
+  std::puts("PASS pass wait");
+}
+
 double Time(const std::function<hipError_t()>& run) {
   std::vector<double> ms;
   for (int i = 0; i < 9; ++i) {
@@ -130,6 +151,7 @@ void Bench() {
 int main(int argc, char** argv) {
   Parity();
   AttentionParity();
+  PassWaitCheck();
   if (argc > 1 && std::string(argv[1]) == "--bench") Bench();
   std::puts("ALL NATIVE TILE CHECKS PASSED");
   return 0;
