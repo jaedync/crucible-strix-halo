@@ -583,3 +583,164 @@ fn an_end_in_the_pass_of_a_pause_does_not_open_a_new_request() {
     s.batch.admit().expect("admit");
     assert_eq!((s.batch.paused.len(), s.batch.waiting.len()), (0, 1), "the paused request goes first");
 }
+
+fn held_first_and_follow(s: &mut Scripted) -> (Arc<SchedJob>, Arc<SchedJob>) {
+    let first_fields = crate::dict! {"ids" => crate::pyval::ints(&[1, 2]), "max_tokens" => 6_i64};
+    let (first_payload, _) = crate::sched::payload::Payload::prepare(first_fields, &[1, 2]);
+    let first = SchedJob::with_prompt(JobParts::new(first_payload.fields, 0.0), first_payload.prompt);
+    first.set_held(true);
+    let mut entry = live(first.clone());
+    (entry.generation, entry.slot_context, entry.ready, entry.count, entry.held) = (1, 128, true, 2, Some(0.0));
+    entry.generated_tokens = vec![10, 11];
+    s.batch.active.insert(1, entry);
+    s.batch.next_id = 5;
+
+    let follow_ids = &[1, 2, 10, 11, 99];
+    let follow_fields = crate::dict! {"ids" => crate::pyval::ints(follow_ids), "max_tokens" => 4_i64};
+    let (follow_payload, _) = crate::sched::payload::Payload::prepare(follow_fields, follow_ids);
+    let mut parts = JobParts::new(follow_payload.fields, 0.0);
+    parts.after = Some(first.clone());
+    let follow = SchedJob::with_prompt(parts, follow_payload.prompt);
+    (first, follow)
+}
+
+/// F6: a refused append falls back to the waiting queue even when pending tokens exceed the admission limit.
+#[test]
+fn a_refused_append_continuation_passes_the_admission_limit() {
+    use crate::sched::append::enqueue_append;
+    use crate::sched::batch_backend::batch_submit;
+
+    let mut s = scripted();
+    lock(&s.batch.shared.admission).limit = 10;
+    s.batch.free_contexts.clear();
+    let peer = job(r#"{"ids": [20, 21, 22, 23, 24, 25], "max_tokens": 4}"#);
+    queue(&mut s, &peer);
+    assert_eq!(s.batch.shared.pending_tokens(), 6);
+
+    let (first, follow) = held_first_and_follow(&mut s);
+    enqueue_append(&s.batch.shared, &follow).expect("append queued");
+    s.link.respond(|cmd| {
+        if cmd.get("op").and_then(Value::as_str) == Some("append") {
+            vec![
+                v(r#"{"event":"error","request_id":1,"recoverable":true,"error":"constraint_pending: compiling"}"#),
+                batch_end("append"),
+            ]
+        } else {
+            vec![batch_end(cmd.get("op").and_then(Value::as_str).unwrap_or(""))]
+        }
+    });
+
+    assert!(s.batch.serve_held().unwrap());
+    assert!(events(&follow).is_empty(), "refused append must not send 503 after the thought");
+    assert!(first.is_cancelled());
+    assert!(!follow.is_cancelled());
+    assert_eq!(s.batch.waiting.len(), 2);
+    assert_eq!(s.batch.shared.pending_tokens(), 11, "continuation tokens count toward pending");
+
+    // Ordinary new requests stay blocked while pending exceeds the limit.
+    let err = batch_submit(&s.batch.shared, &[30], &request(4), &SubmitOptions::new())
+        .err()
+        .expect("ordinary request over limit must be refused");
+    assert!(matches!(err, SchedError::Api(ref e) if e.status == 503));
+    assert_eq!(s.batch.shared.pending_tokens(), 11);
+
+    // The closed slot is kept for the continuation; once it opens, its pending tokens release.
+    answer_boundaries(&s);
+    assert!(s.batch.cancelled().unwrap());
+    assert_eq!(s.batch.kept.len(), 1);
+    answer_opens(&s, Answer::Opens);
+    assert!(s.batch.admit().unwrap());
+    assert!(s.batch.running(&follow));
+    assert_eq!(s.batch.shared.pending_tokens(), 6);
+    assert!(batch_submit(&s.batch.shared, &[30, 31, 32, 33], &request(4), &SubmitOptions::new()).is_ok());
+    assert_eq!(s.batch.shared.pending_tokens(), 10);
+}
+
+/// F6: batch_continue on an unheld slot passes the pending-token admission limit while blocking ordinary new requests.
+#[test]
+fn an_unheld_continuation_passes_the_admission_limit() {
+    use crate::sched::batch_backend::{batch_continue, batch_submit};
+
+    let s = scripted();
+    let shared = &s.batch.shared;
+    lock(&shared.admission).limit = 10;
+    let _peer = batch_submit(shared, &[20, 21, 22, 23, 24, 25], &request(4), &SubmitOptions::new()).unwrap();
+    assert_eq!(shared.pending_tokens(), 6);
+
+    let first = job(r#"{"ids": [1, 2], "max_tokens": 6}"#);
+    assert!(!first.is_held());
+    let follow = batch_continue(shared, &first, &[1, 2, 10, 11, 99], &request(4), &SubmitOptions::new())
+        .expect("continuation of an accepted request passes the pending-token limit");
+    assert!(first.is_cancelled());
+    assert!(!follow.is_cancelled());
+    assert_eq!(shared.pending_tokens(), 11);
+
+    // Ordinary new requests remain blocked by the limit while the continuation is queued.
+    let err = batch_submit(shared, &[30], &request(4), &SubmitOptions::new())
+        .err()
+        .expect("ordinary request over limit must be refused");
+    assert!(matches!(err, SchedError::Api(ref e) if e.status == 503));
+    assert_eq!(shared.pending_tokens(), 11);
+
+    // A continuation that fails validation releases its reservation cleanly without altering pending.
+    let bad = batch_continue(shared, &follow, &[], &request(4), &SubmitOptions::new());
+    assert!(bad.is_err());
+    assert_eq!(shared.pending_tokens(), 11);
+}
+
+/// F6 reservationExact: an over-limit continuation releases its exact pending tokens on open, cancel, and error.
+#[test]
+fn a_continuation_releases_its_over_limit_reservation_on_every_exit() {
+    use crate::sched::batch_backend::{batch_continue, batch_submit};
+
+    for exit in ["open", "cancel", "error"] {
+        let mut s = scripted();
+        s.clock.set(0.0);
+        s.batch.free_contexts = vec![128];
+        lock(&s.batch.shared.admission).limit = 10;
+        let peer = job(r#"{"ids": [20, 21, 22, 23, 24, 25], "max_tokens": 4}"#);
+        queue(&mut s, &peer);
+        let first = job(r#"{"ids": [1, 2], "max_tokens": 6}"#);
+        let follow = batch_continue(&s.batch.shared, &first, &[1, 2, 10, 11, 99], &request(4), &SubmitOptions::new())
+            .expect("continuation accepted over limit");
+        assert_eq!(s.batch.shared.pending_tokens(), 11, "{exit}");
+
+        // Move peer out of the way so only follow is tested on the single slot, keeping its 6 pending tokens accounted.
+        peer.cancel_job();
+        s.batch.admit().unwrap(); // drains follow into waiting, sweeps peer (-6 -> 5)
+        assert_eq!(s.batch.shared.pending_tokens(), 5, "{exit}");
+        // Refill pending to 11 with a blocked peer that does not fit the 128-token slot.
+        let large_peer = job(&format!(r#"{{"ids": [1, 2, 3, 4, 5, 6], "max_tokens": 200}}"#));
+        queue(&mut s, &large_peer);
+        assert_eq!(s.batch.shared.pending_tokens(), 11, "{exit}");
+        assert!(batch_submit(&s.batch.shared, &[9], &request(4), &SubmitOptions::new()).is_err(), "{exit}");
+
+        match exit {
+            "open" => {
+                answer_opens(&s, Answer::Opens);
+                assert!(s.batch.admit().unwrap());
+                assert!(s.batch.running(&follow));
+            }
+            "cancel" => {
+                follow.cancel_job();
+                assert!(s.batch.admit().unwrap());
+                assert!(s.batch.waiting.iter().all(|j| !Arc::ptr_eq(j, &follow)));
+            }
+            "error" => {
+                answer_opens(&s, Answer::Refuses(PENDING));
+                assert!(s.batch.admit().unwrap());
+                assert_eq!(s.batch.shared.pending_tokens(), 11, "requeued continuation keeps its reservation");
+                s.clock.advance(COMPILE_WAIT_SECONDS + 1.0);
+                assert!(s.batch.admit().unwrap());
+                assert_eq!(events(&follow).iter().filter_map(error_of).collect::<Vec<_>>(), [COMPILE_TIMEOUT]);
+            }
+            _ => unreachable!(),
+        }
+        assert_eq!(s.batch.shared.pending_tokens(), 6, "{exit}: exact refund");
+        assert!(
+            batch_submit(&s.batch.shared, &[30, 31, 32, 33], &request(4), &SubmitOptions::new()).is_ok(),
+            "{exit}: ordinary request fits again"
+        );
+        assert_eq!(s.batch.shared.pending_tokens(), 10, "{exit}");
+    }
+}
