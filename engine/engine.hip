@@ -2791,13 +2791,11 @@ class Engine {
                                       kMoeInter, nullptr, R, false, false);
           qwen4::SwigluKernel<<<((size_t)R * kMoeInter + 255) / 256, 256>>>(fp8_sh_g_, fp8_sh_u_, fp8_sh_g_,
                                                                             (size_t)R * kMoeInter);
-        } else if (R > kMaxRows) {
+        } else {
           qwen4::LaunchBf16FusedProj2Split4(L.moe.sg.bf16, kMoeInter, fp8_sh_g_, L.moe.su.bf16, kMoeInter, fp8_sh_u_,
                                             x_, kHidden, R);
           qwen4::SwigluKernel<<<((size_t)R * kMoeInter + 255) / 256, 256>>>(fp8_sh_g_, fp8_sh_u_, fp8_sh_g_,
                                                                             (size_t)R * kMoeInter);
-        } else {
-          qwen4::LaunchBf16GateUpSwiglu(L.moe.sg.bf16, L.moe.su.bf16, kMoeInter, x_, kHidden, fp8_sh_g_, kMoeInter, R);
         }
         qwen4::LaunchBf16LinearView(L.moe.sd.bf16, L.moe.sd.huff, kHidden, kMoeInter, fp8_sh_g_, kMoeInter, fp8_sh_dn_,
                                     kHidden, nullptr, R, false, false);

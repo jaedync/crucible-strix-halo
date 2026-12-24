@@ -1141,7 +1141,8 @@ class BatchSession {
     auto state = std::make_unique<Request>(id, slot, generation, request, std::move(grammar));
     state->cached = state->cursor = live;
     state->replay = state->tail_replay = replay;
-    state->from_tail = (replay > 0);
+    state->from_tail = true;
+    state->append_bulk = (replay == 0);
     state->slot_resume = state->header_tried = true;
     state->cold_plan = false;
     state->tail_guarded = guarded;
@@ -1306,7 +1307,9 @@ class BatchSession {
     // would run the decode-path kernels, which no cold prefill does (extend-dump: bitwise equal to cold at s = 4,096
     // and 8,192 without it). A tail (session replay) keeps its head: its pending GDN rows depend on the spec and
     // packing schedule, so they must not choose the path.
-    const bool head = replay || (state.from_tail && state.cursor == state.cached && !state.grid_point && !state.core_point);
+    const bool head =
+        replay || (state.from_tail && !state.append_bulk && state.cursor == state.cached && !state.grid_point &&
+                   !state.core_point);
     const bool bulk = prefill > 0 && !head;
     int rows = int(std::min<size_t>(head ? std::min(step, kMaxRows) : step, ids.size() - state.cursor));
     // a core-point resume runs grid chunks from its point (no merge: it is a tail), so its
@@ -1343,9 +1346,9 @@ class BatchSession {
       // the MTP warm-up rows; a replayed turn keeps the grid (it saves a slot checkpoint at each chunk end). With
       // decoders waiting the grid stays: a merged layer is longer, so the decode gap grows (3 x 32K, interleave 10:
       // 0.75 s against 0.65 s) and the extra passes cancel the launch gain (TTFT 27.1 s against 27.0 s).
-      if (bulk && !state.from_tail && decoders.empty() && EngineLaunchRows(engine_) > step &&
-          (!cache_.capture || cache_.next_capture)) {
-        size_t stop = cache_.capture ? cache_.next_capture(state.options, state.cursor) : SIZE_MAX;
+      if (bulk && (!state.from_tail || state.append_bulk) && decoders.empty() && EngineLaunchRows(engine_) > step &&
+          (!cache_.capture || cache_.next_capture || state.append_bulk)) {
+        size_t stop = (cache_.capture && !state.from_tail) ? cache_.next_capture(state.options, state.cursor) : SIZE_MAX;
         if (state.spec) {
           const size_t warm = DraftWarmupStart(ids.size(), state.options.mtp_prefix);
           stop = std::min(stop, PrefillWarmupStop(state.options.mtp_prefix, step, warm));
@@ -1357,7 +1360,7 @@ class BatchSession {
         // Fix B: a join that reaches over the Pre point is dropped (the plain launch above ends at the point), and no
         // launch from the point on joins: the plan without joins has no ledger off the grid.
         if (EngineJoinRows(engine_) > 0 && !(point && state.cursor >= point)) {
-          auto join = JoinLaunch(state, step, capture_cut);
+          auto join = JoinLaunch(state, step, capture_cut && !state.from_tail);
           if (!(point > state.cursor && point < state.cursor + size_t(join.rows))) {
             planned = join.rows;
             join_plan = std::move(join);
@@ -2617,7 +2620,8 @@ class BatchSession {
     const ServeRequest options;
     int last = -1;
     size_t count = 0, cursor = 0, cached = 0;
-    bool cache_shared = false, from_tail = false, slot_resume = false, tail_guarded = false, from_checkpoint = false;
+    bool cache_shared = false, from_tail = false, append_bulk = false, slot_resume = false, tail_guarded = false,
+         from_checkpoint = false;
     bool frontier_copy = false;  // the open restored a copy of another slot's Frontier point
     bool grid_point = false;  // resumed from a Grid checkpoint
     bool core_point = false;  // resumed from an End or Pre checkpoint on a core-part cut, no pending rows
@@ -3098,7 +3102,8 @@ class BatchSession {
     const int launch = EngineLaunchRows(engine_);
     const size_t raw_warm = state.spec ? DraftWarmupStart(end, request.mtp_prefix) : SIZE_MAX;
     const size_t warm = state.spec ? PrefillWarmupStop(request.mtp_prefix, step, raw_warm) : SIZE_MAX;
-    const auto next = [&](size_t at) { return cache_.capture ? cache_.next_capture(request, at) : SIZE_MAX; };
+    const bool allow_capture = cache_.capture && !state.from_tail;
+    const auto next = [&](size_t at) { return allow_capture ? cache_.next_capture(request, at) : SIZE_MAX; };
     // The stop of the plan without joins (above).
     const auto plain = [&](size_t at) { return std::min(next(at), warm); };
     PrefillJoinInput in;
@@ -3109,7 +3114,7 @@ class BatchSession {
     in.join = EngineJoinRows(engine_);
     in.first = next(state.cursor);
     in.second = in.first == SIZE_MAX ? SIZE_MAX : next(in.first);
-    in.cut = capture_cut && cache_.capture && cache_.cut_ready && cache_.cut_prepare && cache_.cut_capture &&
+    in.cut = capture_cut && allow_capture && cache_.cut_ready && cache_.cut_prepare && cache_.cut_capture &&
              cache_.cut_ready(request);
     // The same stop as `plain`: with a different one, the ledger and the cut window describe launches that the plan
     // without joins does not run.
