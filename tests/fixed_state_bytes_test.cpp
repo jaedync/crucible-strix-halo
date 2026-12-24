@@ -2,6 +2,7 @@
 // (SequenceState::FixedBytes) beside the logical total, so Kiln draws "KV cache" and "Recurrent state" as two bands.
 // This pins that number for the Flash-Next config: 36 layers of GDN state, conv ring and pending rows, then the
 // PLE ring. The start-line format string and its argument are pinned in the start-line test.
+#include "../engine/gfx1151/limits.h"
 #include "../engine/model/flashnext/fixed_state.h"
 #include <cassert>
 #include <cstddef>

@@ -515,6 +515,7 @@ fn test_engine_messages_cover_the_serve_path() {
         "engine/runtime/conversation_admission.h",
         "engine/model/flashnext/multimodal.h",
         "engine/model/flashnext/vision.h",
+        "engine/serve/serve_limits.h",
         "engine/serve/serve_settings.h",
         "engine/serve/batched_serve_settings.h",
         "engine/runtime/prefill_checkpoints.h",

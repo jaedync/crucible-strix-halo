@@ -5,6 +5,7 @@
 //   3. 64-step GDN recurrent decode precision: 100% FP32 arithmetic with BF16 state load/store vs FP32 reference,
 //      confirming small, non-divergent max abs and relative L2 error on outputs and state.
 //   4. Switch semantics for CRUCIBLE_GDN_STATE_BF16 (including CRUCIBLE_EXACT=1 override and invalid input).
+#include "../engine/gfx1151/limits.h"
 #include "../engine/layers/gdn_state_bf16.h"
 
 #include <array>

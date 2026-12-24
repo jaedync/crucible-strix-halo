@@ -18,7 +18,7 @@ Rank 7 (the same rank as `engine.hip`, because the real backend includes it).
   independently of `engine/engine.hip`.
 - `glm5next_backend.h`, `glm5next_backend.cc`, `glm5next_ffi.hip`: the GLM-5.3-Flash (`glm5_next`) per-family
   plugin backend (`libcrucible_glm5next.so` on HIP, `libcrucible_glm5next_host.so` on CPU-only hosts), linking
-  independently of `engine/engine.hip`.
+  independently of `engine/engine.hip`. `glm5next_reserved_frontiers.h` holds the resume points of each slot.
 - Serve line (`crucible_serve_start`, `crucible_serve_command`, `crucible_serve_stop`, Pillar 2 M2): the batch-v1
   loop of `crucible serve CKPT --streams N ...` in process. The arguments are the CLI arguments after `serve CKPT`;
   the sink gets the stdout lines of the CLI; start and stop give the CLI's exit status.

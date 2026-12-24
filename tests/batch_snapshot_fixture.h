@@ -1,5 +1,6 @@
 #pragma once
 // Shared CPU snapshot fixture with simulated device allocations and copy checks.
+#include "../engine/gfx1151/limits.h"
 #include "../engine/model/flashnext/geometry.h"
 #include "../engine/runtime/draft_policy.h"
 #include "../engine/model/flashnext/fixed_state.h"

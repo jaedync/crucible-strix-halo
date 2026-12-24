@@ -1,5 +1,6 @@
 // Resident requests accept a draft only when the serial target verifies it.
 #pragma once
+#include "../gfx1151/limits.h"
 #include "bounds.h"
 #include "draft_stop.h"
 #include "spec_span.h"

@@ -20,6 +20,7 @@ int hipMemcpy(void* out, const void* in, size_t n, int) { std::memcpy(out, in, n
 int hipStreamSynchronize(int) { return 0; }
 #define HIP_OK(expr) ((void)(expr))
 #define HIP_OK_CLEANUP(x) HIP_OK(x)  // the destructor form (engine/gfx1151/common.h)
+#include "../engine/gfx1151/limits.h"
 #include "../engine/runtime/state_disk.h"
 #include <chrono>
 #include <thread>

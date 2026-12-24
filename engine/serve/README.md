@@ -5,7 +5,7 @@ Rank 5 (serve).
 ## Interface
 
 - Serial JSON-line serve (`serve.h`, `serve_protocol.h`,
-  `serve_settings.h`). The parity check at `--streams 1` passed. The
+  `serve_settings.h`; `serve_limits.h` holds the limits for every family). The parity check at `--streams 1` passed. The
   server (`build/crucible serve`) now defaults to `--streams 1`; `--serial` keeps
   this path for one train. It is deleted in train 20.
 - Batched serve (`batched_serve*.h`, `batch_session.h`): one caller owns the

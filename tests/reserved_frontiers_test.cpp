@@ -1,5 +1,5 @@
 // A failed pinned allocation must leave the shared cache its entire budget.
-#include "../engine/serve/glm5next_reserved_frontiers.h"
+#include "../engine/ffi/glm5next_reserved_frontiers.h"
 
 #include <cassert>
 

@@ -1,3 +1,4 @@
+#include "../engine/gfx1151/limits.h"
 #include "../engine/layers/packed_state.h"
 #include "../engine/model/flashnext/geometry.h"
 #include <cassert>

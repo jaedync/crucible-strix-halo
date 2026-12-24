@@ -2,7 +2,7 @@
 #pragma once
 #include <stdexcept>
 #include <string>
-#include "../model/flashnext/geometry.h"
+#include "../gfx1151/limits.h"
 
 static_assert(crucible::kMaxRows == 8 && crucible::kPackedRows == 32, "the message names the limits");
 

@@ -20,7 +20,7 @@
 #include "../../engine/model/glm5next/cpu_ref.h"
 #include "../../engine/model/glm5next/gpu_model.h"
 #include "../../engine/model/glm5next/pack_reader.h"
-#include "../../engine/serve/glm5next_reserved_frontiers.h"
+#include "../../engine/ffi/glm5next_reserved_frontiers.h"
 #include "../../engine/model/glm5next/vision_ref.h"
 #include "../../engine/runtime/sha256.h"
 

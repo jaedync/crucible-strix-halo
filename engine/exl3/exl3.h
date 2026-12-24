@@ -8,6 +8,7 @@
 
 #include "kernels/exl3_gemv.h"
 #include "../gfx1151/common.h"
+#include "../model/flashnext/geometry.h"
 #include "decode_support.h"
 #include "lookahead.h"
 

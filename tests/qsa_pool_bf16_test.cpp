@@ -11,6 +11,7 @@
 //      is a near tie (s_fp32(A) - s_fp32(B) <= e(A) + e(B) for every swapped pair). Planted needles: recall 1.
 //   5. High magnitude: keys of 2^20 scale overflow FP16 but not BF16; the BF16 selection is the same as at scale 1.
 #define CRUCIBLE_QSA_POOL_BF16 1
+#include "../engine/gfx1151/limits.h"
 #include "../engine/layers/cache_storage.h"
 #include "../engine/layers/gdn_state_bf16.h"
 

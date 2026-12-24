@@ -4,7 +4,7 @@
 #include "../model/glm5next/prefix_snapshot.h"
 #include "../model/glm5next/vision_cache.h"
 #include "../runtime/conversation_resume.h"
-#include "batch_conversation_cache.h"
+#include "../serve/batch_conversation_cache.h"
 
 #include <cstring>
 #include <span>

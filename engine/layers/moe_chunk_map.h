@@ -7,6 +7,7 @@
 // one MoeRowsUniqueKernel always built, so those forwards do not change.
 #pragma once
 #include <cstddef>
+#include "../gfx1151/limits.h"
 #include "../model/flashnext/geometry.h"
 #ifdef __HIPCC__
 #define MOE_MAP_HD __host__ __device__

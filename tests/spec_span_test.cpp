@@ -1,5 +1,6 @@
 // CPU checks of the single-session verify span (spec_span.h): the CRUCIBLE_SPEC_SPAN
 // resolution, the GDN pending-row stride, the request depth map and the side rows of the PLE ring.
+#include "../engine/gfx1151/limits.h"
 #include "../engine/runtime/spec_span.h"
 #include <cassert>
 #include <iostream>

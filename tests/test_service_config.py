@@ -117,9 +117,9 @@ class RawServerDefaultsTest(unittest.TestCase):
         reserve = int(re.search(r"pub const HOST_RESERVE_MIB_DEFAULT:\s*i64\s*=\s*(\d+);", run_rs)[1])
         self.assertEqual(str(ctx), measured.SERVER_FLAGS["--ctx"])
         self.assertEqual(ctx, measured.PLAIN_CTX)  # the highest context without YaRN
-        settings = (ROOT / "engine/serve/serve_settings.h").read_text()
+        limits = (ROOT / "engine/serve/serve_limits.h").read_text()
         self.assertEqual(cache, 2048)
-        self.assertEqual(int(re.search(r"kLegacyCacheMib\s*=\s*(\d+);", settings)[1]), cache)
+        self.assertEqual(int(re.search(r"kLegacyCacheMib\s*=\s*(\d+);", limits)[1]), cache)
         self.assertEqual(str(reserve), measured.SERVER_FLAGS["--host-reserve-mib"])
 
     def test_the_service_delegates_auto_fit_and_clamp_defaults(self):

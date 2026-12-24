@@ -3,6 +3,7 @@
 // multi-token verify (R=4, 7, 8), packed verify (R=16, 32), rsLoRA scaling, non-aligned vocab/rank,
 // row-count bit-exactness, and full disk LoadLmHeadLora -> GPU upload -> kernel -> D2H path.
 #include "../engine/layers/lm_head_lora_device.h"
+#include "../engine/model/flashnext/geometry.h"
 
 #include <unistd.h>
 
