@@ -41,15 +41,19 @@ struct SparseWeights {
   // Another group of four waves rests in each step.
   __device__ __forceinline__ int Slot(int step) const { return (wave + 4 * step) & 15; }
 
-  __device__ __forceinline__ void Read(int step) {
+  // live: the 32 inputs of the step that are not zero in all rows of the tile. The weights of the others stay in
+  // memory: their address is out of range, and such a load returns zero.
+  __device__ __forceinline__ void Read(int step, uint32_t live) {
     const int slot = Slot(step);
     if (slot >= kSlots) return;
     const int at = first + slot / 4 * 128, line = at / w2::kLineRows, column = at % w2::kLineRows;
     const uint32_t lane = half * 4 * w2::kLineBytes + group * 4;
     const uint32_t from = w2::Offset(line, step * 32 + slot % 4 * 8) + column / 2;
+    const uint32_t dead = ~(live >> (slot % 4 * 8 + half * 4));
 #pragma unroll
     for (int i = 0; i < 4; ++i)
-      raw[i] = __builtin_amdgcn_raw_buffer_load_b32(weight, lane + i * w2::kLineBytes, from, kCacheDefault);
+      raw[i] = __builtin_amdgcn_raw_buffer_load_b32(weight, (dead << (31 - i) & 0x80000000u) | (lane + i * w2::kLineBytes),
+                                                    from, kCacheDefault);
     code = __builtin_amdgcn_raw_buffer_load_b32(
         scale, group * 32, (((line * 8 + step % 8) * 32 + column / 8) * 8 + step / 16) * 4, kCacheDefault);
   }
@@ -115,34 +119,41 @@ __attribute__((amdgpu_waves_per_eu(8))) static __global__ void __launch_bounds__
   SparseWeights weights{StreamRsrc(reinterpret_cast<const uint32_t*>(a.table[index]), w2::kBytes),
                         StreamRsrc(codes, w2::kScaleCodes / 4), codes, wave, first, t & 1, lane / 2, {}, 0};
   // Lanes 0 to 15 hold the 16 pairs of an even row, the others those of the next row.
-  const uint32_t strip = uint32_t(a.slots) * 128;  // 64 inputs of every route.
-  const auto input = StreamRsrc(reinterpret_cast<const uint32_t*>(a.mid), strip * (w2::kIn / 64));
-  const uint32_t input_lane = uint32_t(row0 + lane / 16) * 128 + lane % 16 * 4;
-  uint32_t keep[kRows / 2], in[kRows / 2] = {};
+  using native_activation::Bytes;
+  const Bytes mid = Bytes::At(a.mid, a.slots);
+  const uint32_t strip = uint32_t(a.slots) * Bytes::kStrip;  // 64 inputs of every route.
+  const uint32_t* const live_inputs = mid.live + size_t(blockIdx.y) * Bytes::kGroups;
+  const auto input = StreamRsrc(reinterpret_cast<const uint32_t*>(mid.values), strip * (w2::kIn / Bytes::kStrip));
+  const auto scales = StreamRsrc(reinterpret_cast<const uint32_t*>(mid.scales), uint32_t(a.slots) * Bytes::kGroups);
+  const uint32_t input_lane = uint32_t(row0 + lane / 16) * Bytes::kStrip + lane % 16 * 2;
+  const uint32_t scale_lane = uint32_t(row0 + lane / 16) * Bytes::kGroups;
+  uint32_t keep[kRows / 2], in[kRows / 2] = {}, scale[kRows / 2] = {};
 #pragma unroll
   for (int q = 0; q < kRows / 2; ++q) keep[q] = (live > 2 * q ? 0xffffu : 0) | (live > 2 * q + 1 ? 0xffff0000u : 0);
   auto read = [&](int step) {
     if (live <= 0) return;
 #pragma unroll
-    for (int q = 0; q < kRows / 2; ++q)
-      in[q] = __builtin_amdgcn_raw_buffer_load_b32(input, input_lane + q * 256, step / 2 * strip + step % 2 * 64,
-                                                   kCacheDefault);
+    for (int q = 0; q < kRows / 2; ++q) {
+      in[q] = __builtin_amdgcn_raw_buffer_load_b16(input, input_lane + q * 2 * Bytes::kStrip,
+                                                   step / 2 * strip + step % 2 * 32, kCacheDefault);
+      scale[q] = __builtin_amdgcn_raw_buffer_load_b8(scales, scale_lane + q * 2 * Bytes::kGroups, step, kCacheDefault);
+    }
   };
   float acc[kRows][kWords] = {};
-  weights.Read(0);
+  weights.Read(0, live_inputs[0]);
   weights.Decode(0, lds);
-  weights.Read(1);
+  weights.Read(1, live_inputs[1]);
   read(0);
   linear::PanelSync();
 #pragma unroll 1
   for (int step = 0; step < kSteps; ++step) {
     uint32_t now[kRows / 2], mask[kRows / 2], any = 0;
 #pragma unroll
-    for (int q = 0; q < kRows / 2; ++q) now[q] = in[q];
+    for (int q = 0; q < kRows / 2; ++q) now[q] = native_activation::DecodePair(in[q], scale[q]);
     if (step + 1 < kSteps) {
       read(step + 1);
       weights.Decode(step + 1, lds);
-      if (step + 2 < kSteps) weights.Read(step + 2);
+      if (step + 2 < kSteps) weights.Read(step + 2, live_inputs[step + 2]);
     }
     if (live > 0) {
 #pragma unroll
@@ -191,6 +202,8 @@ inline hipError_t SparseSecondLaunch(const Experts& a, hipStream_t stream = null
   return hipGetLastError();
 }
 
+// A long pass (rows > linear::kShortPass) reads its BF16 inputs in token order from the start of expert_out_bf16, then
+// W2 writes the outputs there. A short pass reads the FP32 inputs in down.
 inline hipError_t PrefillExpertsAndMixPanel(ExpertTable table, const int* ids, const float* weights,
                                             const uint16_t* gain, const float* down,
                                             uint16_t* mid_bf16, uint16_t* expert_out_bf16,
@@ -201,14 +214,10 @@ inline hipError_t PrefillExpertsAndMixPanel(ExpertTable table, const int* ids, c
       !panel_out || !activation || !tiles || !perm || !ordinal || rows < 1) {
     return hipErrorInvalidValue;
   }
-  const int slots = rows * linear::kTop, vectors = rows * (w2::kOut / 8);
+  const int slots = rows * linear::kTop;
   auto status = GroupRoutes<false, 128>(ids, slots, tiles, perm, ordinal, stream);
   if (status != hipSuccess) return status;
   if (rows > linear::kShortPass) {
-    // W1 reads the token rows from the buffer that W2 fills with the outputs.
-    TokenRows<<<(vectors + 255) / 256, 256, 0, stream>>>(down, expert_out_bf16, vectors);
-    status = hipGetLastError();
-    if (status != hipSuccess) return status;
     const Experts a{table, tiles, perm, expert_out_bf16, mid_bf16, expert_out_bf16, activation, slots};
     status = ExpertFirstLaunch(a, stream);
     if (status != hipSuccess) return status;

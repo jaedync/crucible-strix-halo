@@ -57,8 +57,8 @@ struct Experts {
   ExpertTable table;
   const Tile* tiles;
   const int* perm;
-  const uint16_t* rows;        // BF16 inputs of each token, in token order.
-  uint16_t* mid;               // Activated BF16 values: blocks of 64 by the rows of all routes.
+  const uint16_t* rows;        // BF16 inputs of each token, in token order: native_route.h writes them.
+  uint16_t* mid;               // Activations in one byte each: see native_activation::Bytes.
   uint16_t* y;                 // BF16 outputs of each route, in the stored order of W2.
   const uint16_t* activation;
   int slots;
@@ -173,13 +173,21 @@ __device__ __forceinline__ void PairFirst(const Experts& a, const Tile& tile, Pa
     }
   }
   const native_activation::Table activation(a.activation);
+  const auto mid = native_activation::Bytes::At(a.mid, a.slots);
+  uint32_t live[2] = {};
 #pragma unroll
   for (int m = 0; m < groups; ++m) {
     const int r = 16 * m + t / 16 % 2, c = first + c0;
     if (r >= span) break;
-    native_activation::StoreGroup(a.mid + (size_t(c / 64) * a.slots + tile.first + r) * 64 + c % 64, acc[m], r, span,
-                                  t & 15, activation);
+    auto at = mid;
+    at.values += (size_t(c / 64) * a.slots + tile.first + r) * 64 + c % 64;
+    at.scales += size_t(tile.first + r) * native_activation::Bytes::kGroups + c / 32;
+    native_activation::StoreGroup(at, acc[m], r, span, t & 15, activation, live);
   }
+  const uint32_t low = uint32_t(__ballot(live[0] != 0)), high = uint32_t(__ballot(live[1] != 0));
+  if (t % 32 == 0)
+    mid.live[size_t(blockIdx.y) * native_activation::Bytes::kGroups + (first + c0) / 32] =
+        ((low | low >> 16) & 0xffffu) | (high | high >> 16) << 16;
 }
 
 __attribute__((amdgpu_waves_per_eu(6))) static __global__ void __launch_bounds__(128) ExpertFirstKernel(Experts a) {
@@ -204,12 +212,6 @@ inline hipError_t ExpertFirstLaunch(const Experts& a, hipStream_t stream = nullp
   if (!a.table || !a.tiles || !a.perm || !a.rows || !a.mid || !a.activation || !bound) return hipErrorInvalidValue;
   ExpertFirstKernel<<<dim3(w2::kIn / 128, bound), 128, 0, stream>>>(a);
   return hipGetLastError();
-}
-
-// BF16 inputs of the experts in token order: 12 MiB for 8,192 tokens, where one copy for each route takes 120.
-static __global__ void __launch_bounds__(256) TokenRows(const float* x, uint16_t* y, int vectors) {
-  const int i = blockIdx.x * 256 + threadIdx.x;
-  if (i < vectors) reinterpret_cast<U32x4*>(y)[i] = linear::Prepared(x + size_t(i) * 8);
 }
 
 }  // namespace crucible::nemochonk::kernels::native_experts

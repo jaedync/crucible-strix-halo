@@ -2,6 +2,7 @@
 // Native lossless BF16 Huffman and MXFP8 TileProduct prefill schedule and stream overlap.
 #pragma once
 #include "kernels/native_expert_sparse.h"
+#include "kernels/native_route.h"
 #include "kernels/native_scan.h"
 
 namespace crucible::nemochonk {
@@ -652,13 +653,17 @@ inline void Network::NativeMixture(const ExpertWeights& w, int m, bool shortcut_
       return;
     }
     const float* bptr = UniformBiasPtr(w, m, false);
-    gpu::RouteAndPrepare(a_->indices, a_->weights, a_->routing, bptr, a_->down, m);
+    auto* const expert_out = reinterpret_cast<uint16_t*>(a_->gpu.expert_out);
+    if (fast_bf16_experts && m > kernels::linear::kShortPass) {
+      HIP_OK(kernels::native_route::Launch(a_->routing, bptr, a_->down, a_->indices, a_->weights, expert_out, m));
+    } else {
+      gpu::RouteAndPrepare(a_->indices, a_->weights, a_->routing, bptr, a_->down, m);
+    }
     if (RouteDumpActive()) DumpGpuIndices(w.moe_index, m, false);
     if (fast_bf16_experts) {
       HIP_OK(kernels::native_experts::PrefillExpertsAndMixPanel(
           w.table, a_->indices, a_->weights, w.norm, a_->down,
-          reinterpret_cast<uint16_t*>(a_->expert_mid),
-          reinterpret_cast<uint16_t*>(a_->gpu.expert_out),
+          reinterpret_cast<uint16_t*>(a_->expert_mid), expert_out,
           reinterpret_cast<uint16_t*>(a_->mixture),
           a_->gpu.activation, a_->gpu.tiles, a_->gpu.perm, a_->gpu.ordinal, m));
     } else {
