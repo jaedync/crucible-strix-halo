@@ -66,6 +66,11 @@ private:
   Config cfg_;
   std::array<int, 2> listeners_{-1, -1};
 };
+// The receiver has no use for the snapshot, for example because the client left.
+// It sends this after the digest check, so the lanes are empty on both sides.
+struct CommitRefused : std::runtime_error {
+  CommitRefused() : std::runtime_error("PD commit refused by the receiver") {}
+};
 inline Stats Send(const Config &, const std::string &, const Snapshot &);
 namespace detail {
 using WireClock = std::chrono::steady_clock;
@@ -558,6 +563,43 @@ public:
   }
   ~Verifier() { Join(true); }
 };
+// Frame 7 ends a transfer. An older producer reads the refusal as an unknown
+// value and fences, which is safe.
+constexpr uint8_t kCommitRefused = 0, kCommitAccepted = 1;
+// The receiver calls this after every digest passed.
+inline void Commit(Link &link, HostStreams::Lease &lease, Stats &stats,
+                   const CommitTransfer &commit) {
+  // The lanes are empty from here on, whatever the callback or the link does.
+  lease.state = LaneLease::Drained;
+  link.Check();
+  stats.elapsed_ms = Millis(link.start);
+  try {
+    if (commit)
+      commit(stats);
+  } catch (...) {
+    try {
+      Buffer refusal{kCommitRefused};
+      link.Put(7, refusal);
+    } catch (const std::exception &error) {
+      // The producer cannot tell this from a broken transfer, so it fences.
+      std::fprintf(stderr, "pd_commit refusal not sent: %s\n", error.what());
+    }
+    throw;
+  }
+  Buffer ack{kCommitAccepted};
+  link.Put(7, ack);
+  lease.state = LaneLease::Committed;
+}
+// The producer knows that its lanes are empty only from an authenticated frame 7.
+inline void AwaitCommit(Link &link, HostStreams::Lease &lease) {
+  const auto verdict = link.Get(7, 1);
+  if (verdict == Buffer{kCommitRefused}) {
+    lease.state = LaneLease::Drained;
+    throw CommitRefused();
+  }
+  Require(verdict == Buffer{kCommitAccepted}, "PD commit rejected");
+  lease.state = LaneLease::Committed;
+}
 inline Stats Transfer(Link &link, const Snapshot &s, bool tx,
                       const Snapshot *base, Stats stats, CommitTransfer commit) {
   WireLayout layout(s);
@@ -694,6 +736,8 @@ inline Stats Transfer(Link &link, const Snapshot &s, bool tx,
     Require(hashes.size() == 32 * layout.sizes.size(), "PD incomplete hashes");
   }
   if (delta) {
+    // A second move follows frame 10, so the lanes are in use again.
+    lease.state = LaneLease::Partial;
     if (tx) {
       skip = link.Get(10, s.blocks.size());
       Require(skip.size() == s.blocks.size(), "PD wrong delta count");
@@ -716,7 +760,7 @@ inline Stats Transfer(Link &link, const Snapshot &s, bool tx,
   }
   for (auto bytes : stats.rail_bytes) stats.wire_bytes += bytes;
   if (tx) {
-    Require(link.Get(7, 1) == Buffer{1}, "PD commit rejected");
+    AwaitCommit(link, lease);
   } else {
     auto digests = verifier.Finish();
     for (size_t i = 0; i < digests.size(); ++i)
@@ -724,15 +768,9 @@ inline Stats Transfer(Link &link, const Snapshot &s, bool tx,
                          hashes.begin() + 32 * i),
               "PD payload checksum failure");
     stats.hashes.assign(digests.begin() + 1, digests.end());
-    link.Check();
-    stats.elapsed_ms = Millis(link.start);
-    if (commit)
-      commit(stats);
-    Buffer ack{1};
-    link.Put(7, ack);
+    Commit(link, lease, stats, commit);
   }
   stats.elapsed_ms = Millis(link.start);
-  lease.committed = true;
   if (streams)
     std::fprintf(stderr, "pd_usb4 tx=%d lanes=%llu,%llu,%llu,%llu\n", int(tx),
                  (unsigned long long)stats.rail_bytes[0], (unsigned long long)stats.rail_bytes[1],
