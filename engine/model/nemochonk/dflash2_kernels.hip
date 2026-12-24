@@ -29,7 +29,6 @@ namespace {
 
 constexpr int kMaxHidden = kWidth;  // 3072 -> 12 floats per thread at 256 threads
 constexpr int kNormPer = (kMaxHidden + 255) / 256;
-using U32x4 = uint32_t __attribute__((ext_vector_type(4)));
 using B16 = short __attribute__((ext_vector_type(16)));
 using F8 = float __attribute__((ext_vector_type(8)));
 

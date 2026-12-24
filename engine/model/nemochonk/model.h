@@ -174,7 +174,7 @@ class Model {
   virtual int DFlashMaxSpec() const { return 0; }
   virtual bool DFlashTreeEnabled() const { return false; }
   virtual uint64_t DFlashKvBytesPerSlot() const { return 0; }
-  virtual uint64_t DFlashExpectedSnapshotBytes(int /*slot*/) const { return 0; }
+  virtual size_t DFlashExpectedSnapshotBytes(int /*slot*/) const { return 0; }
   virtual void ResetDFlash(int /*slot*/) {}
   virtual bool CopyDFlash(int /*dst_slot*/, int /*src_slot*/) { return false; }
   virtual bool RewindDFlash(int /*slot*/, int /*target_end*/) { return false; }

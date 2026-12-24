@@ -118,8 +118,7 @@ pub fn inspect_dflash(dir: &Path) -> Result<DFlashBudget, String> {
     if !(1..=8).contains(&layers)
         || q_heads > 256
         || kv_heads > 256
-        || head_dim < 32
-        || head_dim > 128
+        || !(32..=128).contains(&head_dim)
         || head_dim % 32 != 0
         || q_heads % kv_heads != 0
     {
