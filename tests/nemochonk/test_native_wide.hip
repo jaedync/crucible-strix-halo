@@ -446,6 +446,42 @@ void CheckAllWideFusions() {
     };
     check_d2.template operator()<2>("DesignD2.G2");
     check_d2.template operator()<4>("DesignD2.G4");
+
+    // A pass that keeps its update back, then the two ways to apply it later.
+    const auto as_panel = [](const Buffer<uint16_t>& b) { return reinterpret_cast<float*>(b.ptr); };
+    const auto poison_all = [&] {
+      reset_s();
+      for (auto* b : {&cand_xp, &cand_xr, &cand_sc}) Poison(*b);
+    };
+    WideFactors next = factors;
+    for (int s = 0; s < 3; ++s) std::swap(next.values[0][s], next.values[1][s]), next.values[2][s] *= 0.75f;
+    const nw::HeldUpdate held{d_u_bf16.ptr, factors};
+    poison_all();
+    NK_CHECK(nw::ApplyWideHoldPanel(nullptr, rows, cand_s.ptr, {d_read.ptr, d_norm.ptr, as_panel(cand_xp)}, d_u_bf16.ptr,
+                                    factors));
+    NK_CHECK(hipDeviceSynchronize());
+    CheckBitwiseWithCanary(cand_s, s_bf16, s_elems, "Hold: the streams stay");
+    if (!extra) CheckBitwiseWithCanary(cand_xp, h_ref_xp, o_elems, "Hold: panel");
+    NK_CHECK(nw::ApplyHeld(nullptr, rows, cand_s.ptr, held));
+    NK_CHECK(hipDeviceSynchronize());
+    if (!extra) CheckBitwiseWithCanary(cand_s, h_ref_s, s_elems, "ApplyHeld");
+    for (const bool pair : {false, true}) {
+      Buffer<uint16_t> want_s(s_bf16), want_x(o_elems), want_sc(o_elems);
+      const auto shortcut = [&](const Buffer<uint16_t>& b) {
+        return pair ? WideRead{d_read2.ptr, d_norm2.ptr, as_panel(b)} : WideRead{};
+      };
+      const uint16_t* more = extra ? d_u_bf16.ptr : nullptr;
+      NK_CHECK(nw::ApplyHeld(nullptr, rows, want_s.ptr, held));
+      NK_CHECK((nw::ApplyWideBf16<true, 2>(nullptr, rows, want_s.ptr, {d_read.ptr, d_norm.ptr, as_panel(want_x)},
+                                           shortcut(want_sc), d_e_bf16.ptr, more, next)));
+      poison_all();
+      NK_CHECK(nw::ApplyWideTwoUpdates(nullptr, rows, cand_s.ptr, {d_read.ptr, d_norm.ptr, as_panel(cand_xr)},
+                                       shortcut(cand_sc), d_e_bf16.ptr, more, next, held));
+      NK_CHECK(hipDeviceSynchronize());
+      CheckBitwiseWithCanary(cand_s, want_s.Get(), s_elems, "Two updates: streams");
+      CheckBitwiseWithCanary(cand_xr, want_x.Get(), o_elems, "Two updates: x");
+      if (pair) CheckBitwiseWithCanary(cand_sc, want_sc.Get(), o_elems, "Two updates: shortcut");
+    }
   };
 
   for (int rows : {128, 256, 512, 8192}) {
@@ -454,7 +490,7 @@ void CheckAllWideFusions() {
       check_bcd(rows, extra, true);
     }
   }
-  std::printf("PASS Designs B+C, D1, D2 (G2/G4/G8, extra, q_norm LayerNorm, rows=128..8192)\n");
+  std::printf("PASS Designs B+C, D1, D2 and the held updates (G2/G4/G8, extra, q_norm LayerNorm, rows=128..8192)\n");
 }
 
 void RunBench8192() {
@@ -563,6 +599,20 @@ void RunBench8192() {
     bench_bc.template operator()<4, 4>("BC G4 B4");
     bench_bc.template operator()<8, 2>("BC G8 B2");
     bench_bc.template operator()<8, 4>("BC G8 B4");
+  }
+
+  {
+    const WideRead pa{d_read.ptr, d_norm.ptr, reinterpret_cast<float*>(d_p1.ptr)};
+    const WideRead pb{d_read2.ptr, d_norm2.ptr, reinterpret_cast<float*>(d_p2.ptr)};
+    const double both = TimeKernelMs([&] {
+      NK_CHECK((nw::ApplyWideSinglePanel<true, true, 2, 2>(nullptr, rows, d_s.ptr, pa, d_u_b.ptr, nullptr, f)));
+      NK_CHECK((nw::ApplyWideBf16<true, 2>(nullptr, rows, d_s.ptr, pa, pb, d_u_b.ptr, d_e_b.ptr, f)));
+    });
+    const double held = TimeKernelMs([&] {
+      NK_CHECK(nw::ApplyWideHoldPanel(nullptr, rows, d_s.ptr, pa, d_u_b.ptr, f));
+      NK_CHECK(nw::ApplyWideTwoUpdates(nullptr, rows, d_s.ptr, pa, pb, d_u_b.ptr, d_e_b.ptr, f, {d_u_b.ptr, f}));
+    });
+    std::printf("  Two passes: %.3f ms, with a held update %.3f ms (%+.3f)\n", both, held, held - both);
   }
 
   // 4. Design D1: DSA shortcut panel (8 layers x2=16 @16K).

@@ -115,6 +115,31 @@ double MedianMs(Fn&& fn, int samples = 9) {
   return t[t.size() / 2];
 }
 
+// Each x <= 0 against expf, and each byte that is not a NaN against the conversion of native_attend.h.
+__global__ void __launch_bounds__(256) CompareShortForms(unsigned* differ) {
+  const uint32_t bits = 0x80000000u + (blockIdx.x * 256u + threadIdx.x);
+  if (bits <= 0xff800000u) {
+    const float x = __uint_as_float(bits);
+    if (__float_as_uint(ng::detail::ExpDown(x)) != __float_as_uint(expf(x))) atomicAdd(differ, 1u);
+  }
+  const uint32_t byte = threadIdx.x, word = byte * 0x01010101u;
+  if (blockIdx.x || (byte & 0x7f) == 0x7f) return;
+  const auto got = ng::detail::ToHalves(k::dsa_detail::DsaU32x4{word, word, word, word});
+  const auto want = k::dsa_detail::unpack_e4m3_16(k::dsa_detail::DsaU32x4{word, word, word, word});
+  for (int i = 0; i < 16; ++i)
+    if (float(got[i]) != float(want[i])) atomicAdd(differ + 1, 1u);
+}
+
+bool CheckShortForms() {
+  Buffer<unsigned> differ(2);
+  NK_CHECK(hipMemset(differ.ptr, 0, 2 * sizeof(unsigned)));
+  CompareShortForms<<<1u << 23, 256>>>(differ.ptr);
+  NK_CHECK(hipGetLastError());
+  const auto bad = differ.Get();
+  std::printf("EXP each x <= 0: differ=%u, BYTES: differ=%u\n", bad[0], bad[1]);
+  return !bad[0] && !bad[1];
+}
+
 bool RunCase(Problem p, bool bench) {
   // Extreme scales, an empty row, a large query and unused list entries.
   std::mt19937 rng(9);
@@ -170,7 +195,8 @@ bool RunCase(Problem p, bool bench) {
 
 int main(int argc, char** argv) {
   const bool bench = argc > 1 && std::string(argv[1]) == "--bench";
-  bool ok = RunCase(MakeProblem("first_rows", 128, 128, 0, false, 0.3f, 1), false);
+  bool ok = CheckShortForms();
+  ok &= RunCase(MakeProblem("first_rows", 128, 128, 0, false, 0.3f, 1), false);
   ok &= RunCase(MakeProblem("odd_count", 131, 3000, 1000, true, 0.3f, 2), false);
   ok &= RunCase(MakeProblem("sparse", 64, 16384, 16320, true, 0.3f, 3), false);
   ok &= RunCase(MakeProblem("long", 32, 32768, 32736, true, 30.f, 4), false);

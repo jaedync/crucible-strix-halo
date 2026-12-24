@@ -2,7 +2,7 @@
 // Native lossless BF16 Huffman and MXFP8 TileProduct prefill schedule and stream overlap.
 #pragma once
 #include "kernels/native_experts.h"
-#include "kernels/native_scan.h"
+#include "kernels/native_scan_ring.h"
 
 namespace crucible::nemochonk {
 namespace native_prefill_detail {
@@ -28,6 +28,9 @@ struct EventTimer {
     HIP_OK_CLEANUP(hipEventDestroy(stop));
   }
 };
+
+// The BF16 update of a GDP or DSA layer. It stays while the next layer writes its own to the front of the buffer.
+inline uint16_t* MixerUpdate(float* update, int m) { return reinterpret_cast<uint16_t*>(update) + size_t(m) * kWidth; }
 
 constexpr size_t kTilesU16 = size_t(kernels::kGdpInput) * kWidth;
 constexpr size_t kGdpWoTileOffset = size_t(kernels::kGdpLogits) * kWidth;
@@ -78,7 +81,10 @@ inline void Network::RunNativeGdpScan(const RecurrentWeights& w, kernels::GdpRow
   if (!io.key && m % 128 == 0) {
     auto* panel = reinterpret_cast<uint16_t*>(a_->gpu.prepared);
     if (compact) {
-      HIP_OK(kernels::native_scan::LaunchScanPanel<true>(nullptr, m, w.params, io, panel, state));
+      // The panel path does not use the heads buffer, so the units of a head share their keys there.
+      static_assert(sizeof(Workspace::heads) >= kernels::native_scan::ScanRing::kFloats * sizeof(float));
+      static_assert(offsetof(Workspace, heads) % 128 == 0);
+      HIP_OK(kernels::native_scan::LaunchScanRing<true>(nullptr, m, w.params, io, panel, state, a_->heads));
     } else {
       HIP_OK(kernels::native_scan::LaunchScanPanel<false>(nullptr, m, w.params, io, panel, state));
     }
@@ -91,7 +97,7 @@ inline void Network::RunNativeGdpScan(const RecurrentWeights& w, kernels::GdpRow
 
 inline kernels::native_wide::WideOutLayout Network::NativeWide(
     float* y, WideWeights r, WideWeights shortcut, int m, size_t i, bool allow_panel,
-    kernels::native_wide::BufFormat update_fmt, int pos) {
+    kernels::native_wide::BufFormat update_fmt, int pos, kernels::native_wide::HeldUpdate* held) {
   namespace nw = kernels::native_wide;
   static_assert(sizeof(Workspace::x) >= 2 * size_t(kChunk) * kWidth * sizeof(uint16_t));
   static_assert(sizeof(Workspace::shortcut) >= size_t(kChunk) * kWidth * sizeof(uint16_t));
@@ -124,6 +130,13 @@ inline kernels::native_wide::WideOutLayout Network::NativeWide(
                            UseNativeMx8(m) && UseNativeBf16(m) && m >= native_prefill_.mx8_tile_min &&
                            plan_.layers[i].attention.ik.lossless.words != nullptr &&
                            plan_.layers[i].attention.iw.lossless.words != nullptr;
+    const nw::HeldUpdate before = held ? std::exchange(*held, {}) : nw::HeldUpdate{};
+    const bool mixer = kPattern[i - 1] == 'M' || kPattern[i - 1] == '*';
+    const uint16_t* u_bf16 = mixer ? native_prefill_detail::MixerUpdate(a_->update, m)
+                                   : reinterpret_cast<const uint16_t*>(write.update);
+    const auto* e_bf16 = reinterpret_cast<const uint16_t*>(write.extra);
+    Require(!before.update || bf16_ok, "an FP32 update replaced the held wide update");
+    if (before.update && !gdp_panel) HIP_OK(nw::ApplyHeld(nullptr, m, a_->packed_streams, before));
     if (dsa_panel) {
       const auto& aw = plan_.layers[i].attention;
       const bool do_q_norm = (pos + m > dsa_detail::topk);
@@ -135,20 +148,33 @@ inline kernels::native_wide::WideOutLayout Network::NativeWide(
                               do_q_norm ? aw.q_norm : nullptr, do_q_norm ? aw.q_bias : nullptr};
       HIP_OK((nw::ApplyWideDsaPanels<true, 2>(
           nullptr, m, a_->packed_streams, {r.read, r.norm, nullptr}, second,
-          write.update, write.extra, wide_[i - 1], out, do_q_norm)));
+          u_bf16, e_bf16, wide_[i - 1], out, do_q_norm)));
       return {nw::BufFormat::kPanelPrepared, nw::BufFormat::kPanelRaw, true, do_q_norm};
     }
     if (prep_panel) {
-      HIP_OK((nw::ApplyWideSinglePanel<true, true, 2, 2>(
-          nullptr, m, a_->packed_streams, {r.read, r.norm, y}, write.update, write.extra, wide_[i - 1])));
+      // The next GDP pass reads and writes the streams again. It can apply this update with its own, so that this pass
+      // does not write them. The update must stay in place until then: layer i writes to the other half if its update
+      // is BF16, and over both halves if it is FP32.
+      const bool hold = held && mixer && !e_bf16 && i + 1 < kPattern.size() && kPattern[i + 1] == 'M' &&
+                        UseNativeBf16(m) && LayerAblate(i).rank == 0;
+      if (hold) {
+        HIP_OK(nw::ApplyWideHoldPanel(nullptr, m, a_->packed_streams, {r.read, r.norm, y}, u_bf16, wide_[i - 1]));
+        *held = {u_bf16, wide_[i - 1]};
+      } else {
+        HIP_OK((nw::ApplyWideSinglePanel<true, true, 2, 2>(
+            nullptr, m, a_->packed_streams, {r.read, r.norm, y}, u_bf16, e_bf16, wide_[i - 1])));
+      }
       return {nw::BufFormat::kPanelPrepared, nw::BufFormat::kFp32};
     }
     if (bf16_ok) {
-      const auto* u_bf16 = reinterpret_cast<const uint16_t*>(write.update);
-      const auto* e_bf16 = reinterpret_cast<const uint16_t*>(write.extra);
       if (gdp_panel) {
-        HIP_OK((nw::ApplyWideBf16<true, 2>(nullptr, m, a_->packed_streams, {r.read, r.norm, y}, second,
-                                           u_bf16, e_bf16, wide_[i - 1])));
+        if (before.update) {
+          HIP_OK(nw::ApplyWideTwoUpdates(nullptr, m, a_->packed_streams, {r.read, r.norm, y}, second, u_bf16, e_bf16,
+                                         wide_[i - 1], before));
+        } else {
+          HIP_OK((nw::ApplyWideBf16<true, 2>(nullptr, m, a_->packed_streams, {r.read, r.norm, y}, second, u_bf16,
+                                             e_bf16, wide_[i - 1])));
+        }
         return {nw::BufFormat::kPanelRaw, shortcut.read ? nw::BufFormat::kPanelRaw : nw::BufFormat::kFp32};
       }
       HIP_OK(nw::ApplyWideBf16<false>(nullptr, m, a_->packed_streams, {r.read, r.norm, y}, second,
@@ -283,7 +309,7 @@ inline void Network::NativeRecurrent(const RecurrentWeights& w, int m, int layer
     native_prefill_detail::EventTimer tm(prof ? &prof->tile_gdp_ms : nullptr);
     if (out_fmt) {
       HIP_OK((nw::ProjectHuffmanTilesBf16<1536>(
-          w.out.lossless, out_packed, reinterpret_cast<uint16_t*>(a_->update), m, kWidth, wo_tile, true)));
+          w.out.lossless, out_packed, native_prefill_detail::MixerUpdate(a_->update, m), m, kWidth, wo_tile, true)));
       *out_fmt = nw::BufFormat::kBf16;
     } else {
       HIP_OK((np::ProjectHuffmanTiles<1536, true>(w.out.lossless, out_packed, a_->update, m, kWidth, wo_tile, true)));
@@ -453,7 +479,8 @@ inline void Network::NativeAttention(const AttentionWeights& w, int m, int pos, 
         });
     HIP_OK((kernels::g64::PackInput<4096, true>(a_->heads, packed, m)));
     if (out_fmt) {
-      HIP_OK(nw::ProjectMx8TilesBf16(w.out.mx, packed, reinterpret_cast<uint16_t*>(a_->update), m, wo_tile, true));
+      HIP_OK(nw::ProjectMx8TilesBf16(w.out.mx, packed, native_prefill_detail::MixerUpdate(a_->update, m), m,
+                                     wo_tile, true));
       *out_fmt = nw::BufFormat::kBf16;
     } else {
       HIP_OK(np::ProjectMx8Tiles(w.out.mx, packed, a_->update, m, wo_tile, true));
@@ -490,7 +517,7 @@ inline void Network::NativeAttention(const AttentionWeights& w, int m, int pos, 
         native_prefill_detail::EventTimer tm(prof ? &prof->tile_dsa_ms : nullptr);
         if (out_fmt) {
           HIP_OK((kernels::native_scan::MultiplyTiles3Bank<true, true>(
-              heads_packed, Tiles(), reinterpret_cast<uint16_t*>(a_->update), w.out.mx.n, w.out.mx.k, m)));
+              heads_packed, Tiles(), native_prefill_detail::MixerUpdate(a_->update, m), w.out.mx.n, w.out.mx.k, m)));
           *out_fmt = nw::BufFormat::kBf16;
         } else {
           HIP_OK((kernels::native_scan::MultiplyTiles3Bank<true, false>(
