@@ -71,6 +71,12 @@ target_link_libraries(batch_fork_test PRIVATE crucible_host crucible_constraint 
 target_compile_options(batch_fork_test PRIVATE -O2 -UNDEBUG)
 add_test(NAME batch_fork_test COMMAND batch_fork_test)
 
+# Random event orders of the batched session against a reference model of each request.
+add_executable(serve_protocol_fuzz_test tests/serve_protocol_fuzz_test.cpp)
+target_link_libraries(serve_protocol_fuzz_test PRIVATE crucible_host crucible_constraint Threads::Threads)
+target_compile_options(serve_protocol_fuzz_test PRIVATE -O2 -UNDEBUG)
+add_test(NAME serve_protocol_fuzz_test COMMAND serve_protocol_fuzz_test)
+
 add_executable(channel_stagger_test tests/channel_stagger_test.cpp)
 target_compile_options(channel_stagger_test PRIVATE -O2 -UNDEBUG)
 add_test(NAME channel_stagger_test COMMAND channel_stagger_test)

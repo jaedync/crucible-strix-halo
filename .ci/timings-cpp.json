@@ -170,6 +170,7 @@
     "build/tests/serve_addon_protocol_test": 57.77,
     "build/tests/serve_line_test": 3.8,
     "build/tests/serve_policy_test": 20.35,
+    "build/tests/serve_protocol_fuzz_test": 130.0,
     "build/tests/serve_protocol_test": 20.13,
     "build/tests/served_cache_soak_test": 41.83,
     "build/tests/sleep_wait_test": 2.28,
