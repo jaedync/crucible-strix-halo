@@ -1105,7 +1105,7 @@ int main(int argc, char** argv) {
       big_done.draft_proposed = std::numeric_limits<int64_t>::max();
       big_done.draft_accepted = std::numeric_limits<int64_t>::max() - 1;
       big_done.draft_steps = std::numeric_limits<int64_t>::max();
-      const std::string json = crucible::ffi::FormatPluginEventJson(big_done, 0);
+      const std::string json = crucible::ffi::FormatPluginEventJson(big_done, big_done.slot_context);
       CHECK(json.size() > 512);
       CHECK(!json.empty() && json.back() == '}');
       CHECK(json.find("\"spec_steps\":9223372036854775807}") != std::string::npos);
