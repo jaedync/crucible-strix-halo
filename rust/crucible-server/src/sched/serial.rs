@@ -319,6 +319,9 @@ impl Backend for EngineBackend {
     fn fatal(&self) -> Value {
         self.shared.fatal().map(Value::Str).unwrap_or(Value::Null)
     }
+    fn disk_progress_at(&self) -> f64 {
+        lock(&self.shared.watch).disk_progress_at
+    }
     fn pending_tokens(&self) -> i64 {
         self.shared.pending_tokens()
     }

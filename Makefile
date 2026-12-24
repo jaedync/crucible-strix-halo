@@ -53,7 +53,7 @@ build/pd-prefill: FORCE
 	cp "$${CARGO_TARGET_DIR:-rust/target}/release/pd-prefill" $@
 build/crucible: FORCE
 	@mkdir -p $(@D)
-	CRUCIBLE_STATIC_CODECS=$(CRUCIBLE_STATIC_CODECS) cargo build --manifest-path rust/Cargo.toml --release -p crucible-server --bin crucible
+	$(if $(CRUCIBLE_GIT_SHA),CRUCIBLE_GIT_SHA=$(CRUCIBLE_GIT_SHA) )CRUCIBLE_STATIC_CODECS=$(CRUCIBLE_STATIC_CODECS) cargo build --manifest-path rust/Cargo.toml --release -p crucible-server --bin crucible
 	cp "$${CARGO_TARGET_DIR:-rust/target}/release/crucible" $@
 
 # Per-family dynamic engine plugins for local source builds (all seven catalog families).
@@ -323,6 +323,8 @@ rollback:
 # Package only the unified server and the portable plugins. RELEASE_LIBDIRS adds library search paths.
 RELEASE_TAG = v$(shell cat VERSION)
 release-engine: CRUCIBLE_STATIC_CODECS = 1
+# GET /v1/identity of an installed release has no checkout to read, so the server holds its commit.
+release-engine: CRUCIBLE_GIT_SHA = $(shell git rev-parse HEAD)
 release-engine: crucible
 	@test -z "$$(git status --porcelain --untracked-files=no)" || { echo 'release-engine: the tree has local changes. Commit them first.' >&2; exit 1; }
 	@test "$$(git rev-parse '$(RELEASE_TAG)^{commit}' 2>/dev/null)" = "$$(git rev-parse HEAD)" || { echo 'release-engine: HEAD is not the commit of tag $(RELEASE_TAG). Tag the release commit first.' >&2; exit 1; }

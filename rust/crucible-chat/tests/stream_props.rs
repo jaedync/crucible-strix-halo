@@ -232,6 +232,42 @@ fn standalone_glm_stream_keeps_a_literal_end_tag() {
     assert_eq!(pyjson::loads(args).unwrap().get("path").and_then(Value::as_str), Some("literal </tool_call> here"));
 }
 
+/// A `read` or `strict_read` call that writes `path` at the start and again at the end.
+fn call_with_two_paths(name: &str, first: &str, last: &str) -> String {
+    format!("<tool_call>\n<function={name}>\n<parameter=path>\n{first}\n</parameter>\n<parameter=flags>\n{{\"x\": 1}}\n</parameter>\n<parameter=path>\n{last}\n</parameter>\n</function>\n</tool_call>")
+}
+
+#[test]
+fn a_parameter_repeated_with_the_same_text_counts_once() {
+    for flavor in [Flavor::Checkpoint, Flavor::Qwen4] {
+        let text = call_with_two_paths("read", "a.py", "a.py");
+        let complete = run_output(flavor, false, std::slice::from_ref(&text));
+        assert_eq!(complete.reason, "tool_calls", "{flavor:?}: {:?}", complete.invalid);
+        let expected = final_arguments(&complete.message);
+        assert_eq!(expected, [r#"{"path":"a.py","flags":{"x":1}}"#], "{flavor:?}");
+        for (split, _) in text.char_indices() {
+            let pieces = [text[..split].to_string(), text[split..].to_string()];
+            let run = run_output(flavor, true, &pieces);
+            assert_eq!(run.message, complete.message, "{flavor:?} at {split}");
+            assert_eq!(run.arguments, expected, "{flavor:?} at {split}");
+        }
+    }
+}
+
+#[test]
+fn a_parameter_repeated_with_another_text_stays_a_malformed_call() {
+    for flavor in [Flavor::Checkpoint, Flavor::Qwen4] {
+        // The server cannot know which of the two values the model means, and a strict call has no repeats at all.
+        for text in [call_with_two_paths("read", "a.py", "b.py"), call_with_two_paths("strict_read", "a.py", "a.py")] {
+            for stream in [false, true] {
+                let run = run_output(flavor, stream, std::slice::from_ref(&text));
+                assert_eq!(run.invalid.as_deref(), Some("duplicate_parameter"), "{flavor:?} stream {stream}: {text}");
+                assert_ne!(run.reason, "tool_calls", "{flavor:?} stream {stream}: {text}");
+            }
+        }
+    }
+}
+
 #[test]
 fn a_cut_parameter_cannot_consume_the_next_call() {
     for flavor in [Flavor::Checkpoint, Flavor::Qwen4, Flavor::Glm5Next, Flavor::DeepseekV41] {

@@ -80,7 +80,7 @@ pub(super) fn systemd_actions() -> Vec<Action> {
             default: Arg::None,
             default_is_str: false,
             metavar: Some("10..600".into()),
-            help: Some("With --systemd: stop feeding the systemd watchdog when the engine sent no line for this long (default 50). A hung engine is found within this time plus WatchdogSec.".into()),
+            help: Some("With --systemd: stop feeding the systemd watchdog when the engine sent no line and made no disk progress for this long (default 50). A hung engine is found within this time plus WatchdogSec.".into()),
             required: false,
         },
     ]

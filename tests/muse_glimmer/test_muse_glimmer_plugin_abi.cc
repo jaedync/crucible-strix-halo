@@ -11,6 +11,8 @@
 #include <dlfcn.h>
 #include <filesystem>
 #include <fstream>
+#include <initializer_list>
+#include <iterator>
 #include <map>
 #include <string>
 #include <unistd.h>
@@ -233,12 +235,12 @@ int main(int argc, char** argv) {
 
   // Full batch-v1 serve lifecycle + prefix cache reuse + explicit image refusal.
   std::vector<std::string> lines;
-  const char* args[] = {"--streams", "2", "--ctx", "64", "--cache-mib", "64"};
+  const char* args[] = {"--streams", "2", "--ctx", "64", "--cache-mib", "64", "--prefill", "2"};
   crucible_serve_cfg_t srv_cfg{};
   srv_cfg.struct_size = sizeof(srv_cfg);
   srv_cfg.checkpoint = ckpt_str.c_str();
   srv_cfg.args = args;
-  srv_cfg.n_args = 6;
+  srv_cfg.n_args = std::size(args);
   crucible_serve_t* srv = nullptr;
   int32_t exit_code = -1;
   CHECK(vt.serve_start(&srv_cfg, LineSinkCb, &lines, &srv, &exit_code) == CRUCIBLE_OK);
@@ -250,21 +252,34 @@ int main(int argc, char** argv) {
   };
 
   send(R"({"op":"ping"})");
+  auto expect_prefill = [&](int id, size_t cursor, std::initializer_list<std::string> events = {}) {
+    const size_t before = lines.size();
+    send(R"({"op":"prefill","request_id":)" + std::to_string(id) + "}");
+    CHECK(lines.size() == before + events.size() + 1);
+    size_t i = before;
+    for (const auto& event : events) CHECK(lines.at(i++).starts_with(R"({"event":")" + event + R"(",)"));
+    CHECK(lines.back().starts_with(R"({"event":"batch_end","op":"prefill","cursor":)" +
+                                   std::to_string(cursor) + ","));
+  };
+
   // Request 1: cold prefill + 2 decode steps.
   send(R"({"op":"open","request_id":1,"request":{"ids":[1,5,9,13,17],"max_tokens":3,"temperature":0}})");
-  send(R"({"op":"prefill","request_id":1})");
+  expect_prefill(1, 2);
+  expect_prefill(1, 4);
+  expect_prefill(1, 5, {"token"});
   send(R"({"op":"step","request_ids":[1]})");
   send(R"({"op":"step","request_ids":[1]})");
 
   // Request 2: extends Request 1's exact prompt -> must hit prefix cache (cached_tokens == 5)!
   const size_t before_r2 = lines.size();
-  send(R"({"op":"open","request_id":2,"request":{"ids":[1,5,9,13,17,21],"max_tokens":2,"temperature":0}})");
+  send(R"({"op":"open","request_id":2,"request":{"ids":[1,5,9,13,17,21,25,29,33],"max_tokens":2,"temperature":0}})");
   bool saw_cache_hit = false;
   for (size_t i = before_r2; i < lines.size(); ++i) {
     if (lines[i].find("\"cached_tokens\":5") != std::string::npos) saw_cache_hit = true;
   }
   CHECK(saw_cache_hit);
-  send(R"({"op":"prefill","request_id":2})");
+  expect_prefill(2, 7);
+  expect_prefill(2, 9, {"token"});
   send(R"({"op":"close","request_id":2})");
 
   // Request 3: different tenant must NOT see Request 1's cached prefix!
@@ -288,6 +303,16 @@ int main(int argc, char** argv) {
     }
   }
   CHECK(saw_img_refusal);
+
+  // Closing a partial prefill must not cache the unfinished prompt. A one-token
+  // response releases the request during the final pass, before batch_end.
+  send(R"({"op":"open","request_id":5,"request":{"ids":[2,4,6,8],"max_tokens":1}})");
+  expect_prefill(5, 2);
+  send(R"({"op":"close","request_id":5})");
+  send(R"({"op":"open","request_id":6,"request":{"ids":[2,4,6,8,10],"max_tokens":1}})");
+  expect_prefill(6, 2);
+  expect_prefill(6, 4);
+  expect_prefill(6, 5, {"token", "done"});
 
   send(R"({"op":"shutdown"})");
   CHECK(vt.serve_stop(srv, &exit_code) == CRUCIBLE_OK);

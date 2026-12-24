@@ -37,6 +37,9 @@ Every `hipcc` recipe runs through `tools/hipcc_checked.sh`. `hipcc` exits 0 when
 
 On a clean release tag, `make release-engine` builds the Rust server and the seven portable plugins (`libcrucible_flashnext.so`, `libcrucible_qwen4.so`, `libcrucible_glm5next.so`, `libcrucible_inkling2.so`, `libcrucible_deepseekv41.so`, `libcrucible_nemochonk.so`, and `libcrucible_muse_glimmer.so`).
 The server build needs static JPEG, zlib and WebP libraries.
+It puts the commit of `HEAD` in the server (`CRUCIBLE_GIT_SHA`), so `GET /v1/identity` names the commit of an installed release. The packager refuses a server without it.
+`tools/build_release_server.sh` builds the same server in a Debian 12 container for hosts with a newer glibc.
+`tools/release_identity.py` compares the `GET /v1/identity` answer of the release server with `manifest.json`.
 The plugin build uses `tools/build_release_plugins.sh` and a container runtime.
 Pass `--cache-dir DIR` to `tools/build_release_plugins.sh` to keep the verified CMake archive and host C++ `ccache` across runs (`hipcc` remains uncached and direct).
 Pass `--families LIST` to rebuild a subset of plugins during local checks.

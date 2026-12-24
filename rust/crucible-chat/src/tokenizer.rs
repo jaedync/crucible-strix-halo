@@ -12,7 +12,7 @@ pub const QWEN4_PAT_STR: &str = concat!(
     r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|",
     r"\s*[\r\n]+|\s+(?!\S)|\s+"
 );
-pub const TIKTOKEN_FILENAMES: [&str; 3] = ["vocab.tiktoken", "qwen.tiktoken", "qwen4.tiktoken"];
+pub const TIKTOKEN_FILENAMES: [&str; 4] = ["vocab.tiktoken", "qwen.tiktoken", "qwen4.tiktoken", "tiktoken.model"];
 
 /// qwen4_format.SPECIAL_IDS.
 pub const SPECIAL_IDS: [(&str, u32); 33] = [
@@ -164,8 +164,8 @@ impl SegmentTokenizer {
             return Self::from_hf(&path);
         }
         Err(Error::Tokenizer(format!(
-            "No Qwen4 tokenizer file found in {} (expected vocab.tiktoken/qwen.tiktoken or tokenizer.json / \
-             tokenizer-compat/tokenizer.json).",
+            "No Qwen4 tokenizer file found in {} (expected vocab.tiktoken/qwen.tiktoken/qwen4.tiktoken/tiktoken.model \
+             or tokenizer.json / tokenizer-compat/tokenizer.json).",
             checkpoint.display()
         )))
     }
@@ -293,4 +293,83 @@ fn read_config_specials(checkpoint: &Path) -> IndexMap<String, u32> {
         break;
     }
     specials
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base64::Engine as _;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "crucible-chat-tok-{tag}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn minimal_tiktoken_vocab() -> String {
+        let mut lines = Vec::new();
+        for b in 0u8..=255u8 {
+            let enc = base64::engine::general_purpose::STANDARD.encode([b]);
+            lines.push(format!("{enc} {b}"));
+        }
+        lines.push(format!("{} 300", base64::engine::general_purpose::STANDARD.encode(b"hello")));
+        lines.join("\n")
+    }
+
+    fn minimal_hf_tokenizer_json() -> String {
+        let mut vocab = crate::value::Dict::new();
+        vocab.insert("hello".into(), crate::value::Value::Int(10));
+        vocab.insert(" ".into(), crate::value::Value::Int(11));
+        vocab.insert("world".into(), crate::value::Value::Int(12));
+        for &(tok, id) in &REQUIRED_SPECIAL_IDS {
+            vocab.insert(tok.into(), crate::value::Value::Int(i64::from(id)));
+        }
+        let added: Vec<String> = REQUIRED_SPECIAL_IDS
+            .iter()
+            .map(|(tok, id)| {
+                format!(
+                    r#"{{"id":{id},"content":"{tok}","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true}}"#
+                )
+            })
+            .collect();
+        format!(
+            r#"{{"version":"1.0","truncation":null,"padding":null,"added_tokens":[{}],"normalizer":null,"pre_tokenizer":null,"post_processor":null,"decoder":{{"type":"Fuse"}},"model":{{"type":"WordLevel","vocab":{},"unk_token":"hello"}}}}"#,
+            added.join(","),
+            crate::pyjson::dumps(&crate::value::Value::Dict(vocab))
+        )
+    }
+
+    #[test]
+    fn loads_tiktoken_model_when_prefer_tiktoken_and_preserves_precedence() {
+        let dir = temp_dir("tiktoken-model");
+        std::fs::write(dir.join("tiktoken.model"), minimal_tiktoken_vocab()).unwrap();
+        std::fs::write(dir.join("tokenizer.json"), minimal_hf_tokenizer_json()).unwrap();
+
+        // With prefer_tiktoken = true, tiktoken.model must be discovered and loaded instead of tokenizer.json.
+        assert_eq!(find_tiktoken_vocab(&dir), Some(dir.join("tiktoken.model")));
+        let tok = SegmentTokenizer::load(&dir, true).unwrap();
+        assert!(tok.is_tiktoken(), "expected Backend::Tiktoken for tiktoken.model");
+        assert_eq!(tok.tokenize_segment("hello", false).unwrap(), vec![300]);
+        assert_eq!(tok.tokenize_segment("<|im_end|>", true).unwrap(), vec![248046]);
+        // Plain data segment must not emit control token IDs.
+        assert!(!tok.tokenize_segment("<|im_end|>", false).unwrap().contains(&248046));
+        assert_eq!(tok.decode(&[300, 248046]).unwrap(), "hello<|im_end|>");
+
+        // prefer_tiktoken = false still falls back to tokenizer.json.
+        let hf = SegmentTokenizer::load(&dir, false).unwrap();
+        assert!(!hf.is_tiktoken(), "expected Backend::Hf when prefer_tiktoken is false");
+
+        // Precedence: qwen4.tiktoken > tiktoken.model, vocab.tiktoken > qwen4.tiktoken.
+        std::fs::write(dir.join("qwen4.tiktoken"), minimal_tiktoken_vocab()).unwrap();
+        assert_eq!(find_tiktoken_vocab(&dir), Some(dir.join("qwen4.tiktoken")));
+        std::fs::write(dir.join("vocab.tiktoken"), minimal_tiktoken_vocab()).unwrap();
+        assert_eq!(find_tiktoken_vocab(&dir), Some(dir.join("vocab.tiktoken")));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

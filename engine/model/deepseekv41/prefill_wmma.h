@@ -311,43 +311,6 @@ __global__ void __launch_bounds__(128) Dsv41DenseProjectKernel(
       rows, first, rows, nullptr, count * lin.out_dim, round, out + group * lin.out_dim, stage);
 }
 
-// Reuse one weight fragment over eight row tiles. Pack A once instead of
-// converting it for every output block, without retaining a second weight copy.
-__global__ void __launch_bounds__(128) Dsv41F16ProjectKernel(
-    const __half* __restrict__ x, const __half* __restrict__ weights, int rows, int width, int cols,
-    bool round, float* __restrict__ dst) {
-  constexpr int RM = kDsv41DenseRows / 16;
-  const int lane = threadIdx.x & 31;
-  const int wave = threadIdx.x >> 5;
-  const int col = (blockIdx.y * 4 + wave) * 32 + (lane & 15);
-  const int first = blockIdx.x * kDsv41DenseRows;
-  const auto a = StreamRsrc(reinterpret_cast<const uint32_t*>(x), rows * width * 2u);
-  const auto b = StreamRsrc(reinterpret_cast<const uint32_t*>(weights), cols * width * 2u);
-  GemmF8 acc[2][RM] = {};
-  for (int k = 0; k < width / 16; ++k) {
-    const auto b0 = GemmAFragment<false>(b, col * width * 2u, k, nullptr, 0);
-    const auto b1 = GemmAFragment<false>(b, (col + 16) * width * 2u, k, nullptr, 0);
-#pragma unroll
-    for (int r = 0; r < RM; ++r) {
-      const int row = first + 16 * r + (lane & 15);
-      const auto af = GemmAFragment<false>(a, row * 32, k, nullptr, 0, rows * 32);
-      acc[0][r] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(af, b0, acc[0][r]);
-      acc[1][r] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(af, b1, acc[1][r]);
-    }
-  }
-#pragma unroll
-  for (int r = 0; r < RM; ++r) {
-#pragma unroll
-    for (int z = 0; z < 8; ++z) {
-      const int row = first + 16 * r + 2 * z + (lane >> 4);
-      if (row >= rows) continue;
-      float* p = dst + static_cast<size_t>(row) * cols + col;
-      p[0] = round ? Dsv41RoundBf16(acc[0][r][z]) : acc[0][r][z];
-      p[16] = round ? Dsv41RoundBf16(acc[1][r][z]) : acc[1][r][z];
-    }
-  }
-}
-
 // FP32 HC projections retain the reference lane order. Share input and weight
 // loads across a small outer product instead of issuing one block per output.
 __global__ void __launch_bounds__(256) Dsv41HcTileKernel(const float* __restrict__ x,

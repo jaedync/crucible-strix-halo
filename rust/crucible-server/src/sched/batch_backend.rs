@@ -819,7 +819,11 @@ fn batch_submit_checked(
     gone: &mut dyn FnMut() -> bool,
 ) -> SchedResult<Arc<SchedJob>> {
     let request = batched_request(request)?;
-    let reservation = Reservation::new(shared, ids.len() as i64)?;
+    let reservation = if options.after.is_some() {
+        Reservation::for_continuation(shared, ids.len() as i64)?
+    } else {
+        Reservation::new(shared, ids.len() as i64)?
+    };
     let mut job = build_job(shared, ids, &request, options)?;
     if let Some(router) = &shared.pd {
         router.dispatch(&mut job, ids, &request, options, &mut || shared.closed.is_set() || gone())?;
@@ -957,6 +961,9 @@ impl Backend for BatchedEngineBackend {
     }
     fn fatal(&self) -> Value {
         self.shared.fatal().map(Value::Str).unwrap_or(Value::Null)
+    }
+    fn disk_progress_at(&self) -> f64 {
+        lock(&self.shared.watch).disk_progress_at
     }
     fn trace_since(&self, since: f64) -> Res<Value> {
         Ok(Value::List(self.shared.trace.since(since).iter().map(|e| Value::Dict(e.to_dict())).collect()))

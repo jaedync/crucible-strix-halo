@@ -249,6 +249,10 @@ pub trait WatchTarget: Send + Sync {
     fn process_state(&self) -> Result<Option<String>, Fault>;
     /// backend.last_event_at (a number)
     fn last_event_at(&self) -> Result<f64, Fault>;
+    /// When a silent engine last made disk progress (sched/engine_wait.rs). 0.0: never.
+    fn disk_progress_at(&self) -> Result<f64, Fault> {
+        Ok(0.0)
+    }
     /// Optional lock-safe diagnostic detail about the stalled engine command and active requests.
     fn silence_detail(&self) -> Option<String> {
         None
@@ -312,8 +316,9 @@ struct Inner {
 
 /// Watchdog: feeds WATCHDOG=1 each watchdog_seconds / 3 while the engine and the HTTP loop make progress.
 ///
-/// Progress of the engine: any engine line (last_event_at). A backend that sends no ping and has no command in flight
-/// also counts as alive while its process is in state R, S or D (this finds SIGSTOP, not a deadlock).
+/// Progress of the engine: any engine line (last_event_at), or the disk reads of a silent engine (disk_progress_at).
+/// A backend that sends no ping and has no command in flight also counts as alive while its process is in state R, S
+/// or D (this finds SIGSTOP, not a deadlock).
 pub struct Watchdog {
     notifier: Arc<dyn Notify>,
     target: Arc<dyn WatchTarget>,
@@ -385,7 +390,7 @@ impl Watchdog {
                 self.inner.lock().unwrap_or_else(|e| e.into_inner()).alive_at = now;
             }
         }
-        let last = self.target.last_event_at()?;
+        let last = self.target.last_event_at()?.max(self.target.disk_progress_at()?);
         let alive_at = self.inner.lock().unwrap_or_else(|e| e.into_inner()).alive_at;
         Ok(if alive_at > last { alive_at } else { last })
     }
@@ -427,10 +432,13 @@ impl Watchdog {
                     self.notifier.send("WATCHDOG=1");
                 }
                 let (busy, total) = self.target.session_counts()?;
-                self.notifier.send(&format!(
-                    "STATUS=ready: {busy} of {total} sessions busy; engine answered {} s ago",
-                    py_int(silent)
-                ));
+                let answered = self.target.last_event_at()?;
+                let engine = if self.target.disk_progress_at()? > answered {
+                    format!("engine reads the disk, answered {} s ago", py_int(now - answered))
+                } else {
+                    format!("engine answered {} s ago", py_int(silent))
+                };
+                self.notifier.send(&format!("STATUS=ready: {busy} of {total} sessions busy; {engine}"));
             }
         } else {
             let report = {
@@ -682,6 +690,7 @@ mod tests {
     struct Fake {
         fatal: Mutex<Option<String>>,
         last_event_at: Mutex<f64>,
+        disk_progress_at: Mutex<f64>,
         awaiting: AtomicBool,
         ping_op: bool,
         http_alive_at: Mutex<f64>,
@@ -705,6 +714,9 @@ mod tests {
         }
         fn last_event_at(&self) -> Result<f64, Fault> {
             Ok(*self.last_event_at.lock().unwrap())
+        }
+        fn disk_progress_at(&self) -> Result<f64, Fault> {
+            Ok(*self.disk_progress_at.lock().unwrap())
         }
         fn session_counts(&self) -> Result<(String, String), Fault> {
             Ok(("1".into(), "4".into()))
@@ -739,6 +751,7 @@ mod tests {
         let fake = Arc::new(Fake {
             fatal: Mutex::new(None),
             last_event_at: Mutex::new(1000.0),
+            disk_progress_at: Mutex::new(0.0),
             awaiting: AtomicBool::new(false),
             ping_op,
             http_alive_at: Mutex::new(1000.0),
@@ -820,6 +833,26 @@ mod tests {
         let count = r.notes.feeds();
         r.run(30, None, true);
         assert_eq!(r.notes.feeds(), count);
+    }
+
+    #[test]
+    fn a_silent_engine_that_reads_the_disk_keeps_the_feed() {
+        let r = build(false, Some("S"));
+        r.fake.awaiting.store(true, Ordering::SeqCst);
+        for _ in 0..80 {
+            *r.fake.disk_progress_at.lock().unwrap() = r.now();
+            r.run(5, None, true);
+        }
+        // 400 s without an engine line.
+        assert!(r.notes.feeds() >= 39, "{}", r.notes.feeds());
+        assert_eq!(r.notes.any("STATUS=engine silent for"), 0);
+        let last = r.notes.sent.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(last, "STATUS=ready: 1 of 4 sessions busy; engine reads the disk, answered 391 s ago");
+        // The reads stop: the feed ends after the stall, and the unit restarts.
+        let before = r.notes.feeds();
+        r.run(120, None, true);
+        assert!(r.notes.feeds() - before <= 6);
+        assert_eq!(r.notes.any("STATUS=engine silent for"), 1);
     }
 
     #[test]
@@ -923,6 +956,7 @@ mod tests {
         let fake = Arc::new(Fake {
             fatal: Mutex::new(None),
             last_event_at: Mutex::new(now),
+            disk_progress_at: Mutex::new(0.0),
             awaiting: AtomicBool::new(false),
             ping_op: false,
             http_alive_at: Mutex::new(now),
@@ -994,6 +1028,7 @@ mod tests {
             base: Fake {
                 fatal: Mutex::new(None),
                 last_event_at: Mutex::new(1000.0),
+                disk_progress_at: Mutex::new(0.0),
                 awaiting: AtomicBool::new(true),
                 ping_op: true,
                 http_alive_at: Mutex::new(1055.0),

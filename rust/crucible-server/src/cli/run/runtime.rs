@@ -451,7 +451,6 @@ pub(super) fn apply_env_and_startup_notices<S: Startup>(
     sidecars: &SidecarFlags,
 ) -> Result<PreparedProcess<S::Obj>, Flow> {
     let caps = family.model.caps();
-    let hy4 = family.model == FamilyId::Hy4;
     apply_engine_env_vars(m, args, family, mem.ctx)?;
     // REPORT C #8: the first SIGTERM or SIGINT starts the stop; later ones are ignored.
     let old_handlers = m.s.install_stop().map_err(Flow::Raise)?;
@@ -478,8 +477,8 @@ pub(super) fn apply_env_and_startup_notices<S: Startup>(
     if mem.per_day == Some(options::UNLIMITED_WRITE_GIB) {
         m.say("Warning: SSD daily write protection is disabled. Writes to --state-dir have no daily limit.");
     }
-    // The paged pool can reuse prefixes without host snapshots.
-    if !hy4 && !mode.paged_pool {
+    // The paged pool can reuse prefixes without host snapshots; cacheless families never use a host cache.
+    if caps.supports_conversation_cache && !mode.paged_pool {
         if let Some(notice) = conversation_cache_notice(mem.conversation_cache_mib) {
             m.say(&notice);
         }
