@@ -148,6 +148,45 @@ NemoDFlashHostWeights MakeTestWeights(const NemoDFlashGeometry& g, bool exl3, ui
   return w;
 }
 
+NemoDFlashHostLinear QuantizeLikeG64(const NemoDFlashHostLinear& src, bool four_bit) {
+  if (src.IsExl3() || (src.in_dim % 64) != 0 || (src.out_dim % 16) != 0) return src;
+  const int limit = four_bit ? 7 : 127;
+  NemoDFlashHostLinear q = src;
+  for (int r = 0; r < src.out_dim; ++r) {
+    for (int g = 0; g < src.in_dim; g += 64) {
+      float peak = 0.0f;
+      for (int i = 0; i < 64; ++i) {
+        const float v = NemoDFlashRoundBf16(src.dense[size_t(r) * src.in_dim + size_t(g + i)]);
+        peak = std::max(peak, std::fabs(v));
+      }
+      const float sc = NemoDFlashRoundBf16(peak / float(limit));
+      for (int i = 0; i < 64; ++i) {
+        const float v = NemoDFlashRoundBf16(src.dense[size_t(r) * src.in_dim + size_t(g + i)]);
+        const int qi = sc > 0.0f ? int(std::min(float(limit), std::max(float(-limit), std::nearbyintf(v / sc)))) : 0;
+        q.dense[size_t(r) * src.in_dim + size_t(g + i)] = NemoDFlashRoundBf16(float(qi) * sc);
+      }
+    }
+  }
+  return q;
+}
+
+NemoDFlashHostWeights QuantizeBodyLikeG64(const NemoDFlashHostWeights& src, bool four_bit) {
+  NemoDFlashHostWeights q = src;
+  q.fc = QuantizeLikeG64(src.fc, four_bit);
+  for (auto& L : q.layers) {
+    L.attn_conv_proj = QuantizeLikeG64(L.attn_conv_proj, four_bit);
+    L.mlp_conv_proj = QuantizeLikeG64(L.mlp_conv_proj, four_bit);
+    L.q_proj = QuantizeLikeG64(L.q_proj, four_bit);
+    L.k_proj = QuantizeLikeG64(L.k_proj, four_bit);
+    L.v_proj = QuantizeLikeG64(L.v_proj, four_bit);
+    L.o_proj = QuantizeLikeG64(L.o_proj, four_bit);
+    L.gate_proj = QuantizeLikeG64(L.gate_proj, four_bit);
+    L.up_proj = QuantizeLikeG64(L.up_proj, four_bit);
+    L.down_proj = QuantizeLikeG64(L.down_proj, four_bit);
+  }
+  return q;
+}
+
 void RunParityCase(const char* label, const NemoDFlashGeometry& g, bool exl3, bool exact_mode, const char* bits_env,
                    float max_abs_tol) {
   if (bits_env) {
@@ -159,6 +198,9 @@ void RunParityCase(const char* label, const NemoDFlashGeometry& g, bool exl3, bo
   setenv("CRUCIBLE_DRAFT_HEAD", exact_mode ? "q8" : "full", 1);
 
   const NemoDFlashHostWeights hw = MakeTestWeights(g, exl3, exl3 ? 303u : (g.is_causal ? 101u : 202u));
+  const bool is_q4 = (!exl3 && !exact_mode && bits_env && std::strcmp(bits_env, "4") == 0);
+  const bool is_q8 = (!exl3 && !exact_mode && bits_env && std::strcmp(bits_env, "8") == 0);
+  const NemoDFlashHostWeights cpu_hw = (is_q4 || is_q8) ? QuantizeBodyLikeG64(hw, is_q4) : hw;
   NemoDFlashCpuState cpu_st(g);
   GpuRuntime gpu;
   gpu.Init(hw, 64, exact_mode, /*tree=*/true, /*allocate_wide_gdp_saved=*/false);
@@ -169,7 +211,7 @@ void RunParityCase(const char* label, const NemoDFlashGeometry& g, bool exl3, bo
   std::vector<float> feats(size_t(n_ctx) * size_t(g.FeatureWidth()));
   for (float& x : feats) x = NemoDFlashRoundBf16(nd(rng));
 
-  CommitNemoDFlashContext(hw, feats.data(), n_ctx, 0, &cpu_st);
+  CommitNemoDFlashContext(cpu_hw, feats.data(), n_ctx, 0, &cpu_st);
 
   for (int k = 0; k < g.num_taps; ++k) {
     std::vector<float> tap(size_t(n_ctx) * size_t(g.hidden));
@@ -198,7 +240,7 @@ void RunParityCase(const char* label, const NemoDFlashGeometry& g, bool exl3, bo
     }
   }
 
-  const std::vector<float> cpu_out = DraftNemoDFlashBlock(hw, cpu_st, cpu_embeds.data(), n_ctx);
+  const std::vector<float> cpu_out = DraftNemoDFlashBlock(cpu_hw, cpu_st, cpu_embeds.data(), n_ctx);
   LaunchDraftBlock(gpu.Weights(), gpu.Slot(0), d_emb.As<uint16_t>(), anchor, n_ctx, gpu.Ws(), exact_mode, nullptr);
   CheckHip(hipDeviceSynchronize(), "DraftBlock sync");
 
@@ -789,8 +831,10 @@ void TestFastModeBranchedM8() {
   }
   int s0 = 0, s1 = 0, s2 = 0;
   fork8.HistorySlots(win_last, s0, s1, s2);
+  int q0 = 0, q1 = 0, q2 = 0;
+  TreeFork{}.HistorySlots(depth, q0, q1, q2);
   const int slots_tree[3] = {s0, s1, s2};
-  const int slots_seq[3] = {depth + 2, depth + 1, depth};
+  const int slots_seq[3] = {q0, q1, q2};
   const size_t hist_base = size_t(kernels::kGdpWindowRows) * kernels::kGdpMatrix;
   for (int k = 0; k < 3; ++k) {
     for (int c = 0; c < kernels::kGdpChannels; ++c) {
@@ -818,8 +862,8 @@ int main() {
   RunParityCase("BF16-exact-readout-causal", g_readout, false, true, "bf16", 0.07f);
   RunParityCase("BF16-exact-block-bidir-NoPE", g_block, false, true, "bf16", 0.07f);
   RunParityCase("BF16-Tiled-WMMA-block-bidir", g_block, false, false, "bf16", 0.08f);
-  RunParityCase("Q8_G64-Tiled-WMMA-block-bidir", g_block, false, false, "8", 0.15f);
-  RunParityCase("Q4_G64-Tiled-WMMA-block-bidir", g_block, false, false, "4", 0.65f);
+  RunParityCase("Q8_G64-Tiled-WMMA-block-bidir", g_block, false, false, "8", 0.08f);
+  RunParityCase("Q4_G64-Tiled-WMMA-block-bidir", g_block, false, false, "4", 0.08f);
   RunParityCase("EXL3-8bpw-exact-GEMV", g_exl3, true, true, nullptr, 0.07f);
   RunParityCase("EXL3-8bpw-WMMA", g_exl3, true, false, nullptr, 0.08f);
   TestFusedQ4ScreenTopK();
