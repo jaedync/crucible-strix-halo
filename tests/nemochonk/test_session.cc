@@ -1,4 +1,5 @@
 #include "../../engine/ffi/nemochonk_backend.h"
+#include "../../engine/model/nemochonk/trunk_pack.h"
 #include "../spill_test_helpers.h"
 
 #include <numeric>
@@ -6964,9 +6965,22 @@ int main(int argc,char** argv) {
       explicit NativeTagMock(std::string t) : tag(std::move(t)) {}
       std::string_view NativePrefillTag() const override { return tag; }
       std::string SpillIdentityKey(bool draft) const override {
-        return Model::SpillIdentityKey(draft) + (tag.empty() ? "" : "|native_prefill=" + tag);
+        return trunk::FormatSpillIdentityKey({"mock", false, draft, false, false, {}, false, {}, true, {}, tag, {}});
       }
     };
+    const auto key_off = trunk::FormatSpillIdentityKey(
+        {"/ckpt", false, false, false, false, {}, false, {}, true, "abc", trunk::NativePrefillTag(trunk::NativePrefill::kOff), {}});
+    const auto key_all = trunk::FormatSpillIdentityKey(
+        {"/ckpt", false, false, false, false, {}, false, {}, true, "abc", trunk::NativePrefillTag(trunk::NativePrefill::kAll), {}});
+    const auto key_mx8 = trunk::FormatSpillIdentityKey(
+        {"/ckpt", false, false, false, false, {}, false, {}, true, "abc", trunk::NativePrefillTag(trunk::NativePrefill::kMx8), {}});
+    const auto key_fp32 = trunk::FormatSpillIdentityKey(
+        {"/ckpt", false, false, false, false, {}, false, {}, true, "abc", trunk::NativePrefillTag(trunk::NativePrefill::kAllFp32Gdp), {}});
+    assert(key_off.find("|native_prefill=") == std::string::npos);
+    assert(key_all.find("|native_prefill=all") != std::string::npos);
+    assert(key_mx8.find("|native_prefill=mx8") != std::string::npos);
+    assert(key_fp32.find("|native_prefill=fp32_gdp") != std::string::npos);
+    assert(key_off != key_all && key_all != key_mx8 && key_all != key_fp32);
     NativeTagMock m_stock(""), m_native("all");
     assert(m_stock.SpillIdentityKey(false) != m_native.SpillIdentityKey(false));
     NemoPagedOptions opts;

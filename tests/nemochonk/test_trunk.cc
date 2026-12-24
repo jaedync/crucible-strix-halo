@@ -192,12 +192,35 @@ int main() {
     assert(fp32.dir.empty() && fp32.native_prefill == trunk::NativePrefill::kAllFp32Gdp);
     assert(trunk::NativePrefillTag(fp32.native_prefill) == "fp32_gdp");
 
+    const auto comma_dir = trunk::ParseOption("/models/a,b", false);
+    assert(comma_dir.dir == "/models/a,b" && comma_dir.native_prefill == trunk::NativePrefill::kOff);
+    const auto comma_with_opt = trunk::ParseOption("/models/a,b,native_prefill=mx8", false);
+    assert(comma_with_opt.dir == "/models/a,b" && comma_with_opt.native_prefill == trunk::NativePrefill::kMx8);
+
     Reject([]{ (void)trunk::ParseOption("pack,native_prefill", true); });
     Reject([]{ (void)trunk::ParseOption("native_prefill", true); });
     Reject([]{ (void)trunk::ParseOption(",native_prefill", false); });
-    Reject([]{ (void)trunk::ParseOption("pack,", false); });
-    Reject([]{ (void)trunk::ParseOption("pack,bogus", false); });
+    Reject([]{ (void)trunk::ParseOption("native_prefill=bogus", false); });
     Reject([]{ (void)trunk::ParseOption("pack,native_prefill=bogus", false); });
+    Reject([]{ (void)trunk::ParseOption("/models/a,b,native_prefill=bogus", false); });
+
+    // Real spill identity formatter shared with Network::SpillIdentityKey.
+    const auto k_off = trunk::FormatSpillIdentityKey(
+        {"/ckpt", false, false, false, false, {}, false, {}, true, "abc", trunk::NativePrefillTag(trunk::NativePrefill::kOff), {}});
+    const auto k_all = trunk::FormatSpillIdentityKey(
+        {"/ckpt", false, false, false, false, {}, false, {}, true, "abc", trunk::NativePrefillTag(trunk::NativePrefill::kAll), {}});
+    const auto k_mx8 = trunk::FormatSpillIdentityKey(
+        {"/ckpt", false, false, false, false, {}, false, {}, true, "abc", trunk::NativePrefillTag(trunk::NativePrefill::kMx8), {}});
+    const auto k_bf16 = trunk::FormatSpillIdentityKey(
+        {"/ckpt", false, false, false, false, {}, false, {}, true, "abc", trunk::NativePrefillTag(trunk::NativePrefill::kBf16), {}});
+    const auto k_fp32 = trunk::FormatSpillIdentityKey(
+        {"/ckpt", false, false, false, false, {}, false, {}, true, "abc", trunk::NativePrefillTag(trunk::NativePrefill::kAllFp32Gdp), {}});
+    assert(k_off.find("|native_prefill=") == std::string::npos);
+    assert(k_all.find("|native_prefill=all") != std::string::npos);
+    assert(k_mx8.find("|native_prefill=mx8") != std::string::npos);
+    assert(k_bf16.find("|native_prefill=bf16") != std::string::npos);
+    assert(k_fp32.find("|native_prefill=fp32_gdp") != std::string::npos);
+    assert(k_off != k_all && k_all != k_mx8 && k_all != k_bf16 && k_all != k_fp32);
   }
   std::cout << "PASS: 144 projections, 240 matrices, " << weights << " weights, "
             << pack.Resident() << " bytes; FrontTile, provenance and option checks\n";

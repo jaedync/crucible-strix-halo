@@ -145,17 +145,48 @@ inline Option ParseOption(const char* spec, bool exact) {
   Require(*spec, "empty CRUCIBLE_NEMO_TRUNK");
   Require(!exact, "CRUCIBLE_NEMO_TRUNK requires non-exact inference");
   const std::string_view sv(spec);
-  const size_t comma = sv.find(',');
-  if (comma == std::string_view::npos) {
-    if (sv == "native_prefill" || sv.starts_with("native_prefill=")) {
-      return {{}, ParseNativePrefillValue(sv)};
-    }
-    return {std::string(sv), NativePrefill::kOff};
+  if (sv == "native_prefill" || sv.starts_with("native_prefill=")) {
+    return {{}, ParseNativePrefillValue(sv)};
   }
-  const std::string_view left = sv.substr(0, comma);
-  const std::string_view right = sv.substr(comma + 1);
-  Require(!left.empty() && !right.empty(), "empty CRUCIBLE_NEMO_TRUNK directory or option");
-  return {std::string(left), ParseNativePrefillValue(right)};
+  const size_t comma = sv.rfind(',');
+  if (comma != std::string_view::npos) {
+    const std::string_view right = sv.substr(comma + 1);
+    if (right == "native_prefill" || right.starts_with("native_prefill=")) {
+      const std::string_view left = sv.substr(0, comma);
+      Require(!left.empty(), "empty CRUCIBLE_NEMO_TRUNK directory or option");
+      return {std::string(left), ParseNativePrefillValue(right)};
+    }
+  }
+  return {std::string(sv), NativePrefill::kOff};
+}
+
+struct SpillIdentityParts {
+  std::string_view ckpt;
+  bool exact = false;
+  bool draft = false;
+  bool ablate_active = false;
+  bool ablate_req = false;
+  std::string_view ablate_sha;
+  bool bias_active = false;
+  std::string_view bias_sha;
+  bool reply_decode = false;
+  std::string_view trunk_digest;
+  std::string_view native_tag;
+  std::string_view draft_overlay_sha;
+};
+
+inline std::string FormatSpillIdentityKey(const SpillIdentityParts& p) {
+  std::string key = "nemochonk-kv-v2|ckpt=" + std::string(p.ckpt) +
+                    "|exact=" + (p.exact ? "1" : "0") +
+                    "|draft=" + (p.draft ? "1" : "0") + "|ablate=";
+  if (!p.ablate_active) key += "none";
+  else key += std::string(p.ablate_req ? "req:" : "proc:") + std::string(p.ablate_sha);
+  if (p.bias_active) key += "|router_bias=" + std::string(p.bias_sha);
+  if (!p.exact && p.reply_decode) key += "|reply=decode";
+  if (!p.trunk_digest.empty()) key += "|trunk=front-v1:" + std::string(p.trunk_digest);
+  if (!p.native_tag.empty()) key += "|native_prefill=" + std::string(p.native_tag);
+  if (p.draft && !p.draft_overlay_sha.empty()) key += "|draft_overlay=" + std::string(p.draft_overlay_sha);
+  return key;
 }
 
 inline void CheckOption(const char* dir, bool exact) { (void)ParseOption(dir, exact); }

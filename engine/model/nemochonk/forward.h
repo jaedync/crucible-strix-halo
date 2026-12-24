@@ -427,22 +427,18 @@ class Network final : public Model {
   const NativeOverlayBytes& NativeOverlay() const noexcept { return w_.NativeBytes(); }
 #endif
   bool SupportsPagedKv() const override { return true; }
+  static std::string FormatSpillIdentityKey(const trunk::SpillIdentityParts& p) {
+    return trunk::FormatSpillIdentityKey(p);
+  }
   std::string SpillIdentityKey(bool draft) const override {
-    std::string key = "nemochonk-kv-v2|ckpt=" + checkpoint_root_ +
-                      "|exact=" + (exact_ ? "1" : "0") +
-                      "|draft=" + (draft ? "1" : "0") + "|ablate=";
-    if (!ablation_active_) key += "none";
-    else key += std::string(ablate_request_mode_ ? "req:" : "proc:") + ablation_sha256_;
-    if (router_bias_active_) key += "|router_bias=" + router_bias_sha256_;
-    if (!exact_ && !NeedsRebase()) key += "|reply=decode";
+    return FormatSpillIdentityKey({checkpoint_root_, exact_, draft, ablation_active_, ablate_request_mode_,
+        ablation_sha256_, router_bias_active_, router_bias_sha256_, !NeedsRebase(),
 #ifdef __HIPCC__
-    if (!w_.TrunkDigest().empty()) key += "|trunk=front-v1:" + w_.TrunkDigest();
-    if (const auto tag = NativePrefillTag(); !tag.empty()) key += "|native_prefill=" + std::string(tag);
+        w_.TrunkDigest(), NativePrefillTag(),
+#else
+        {}, {},
 #endif
-    if (draft && !w_.DraftOverlaySha256().empty()) {
-      key += "|draft_overlay=" + w_.DraftOverlaySha256();
-    }
-    return key;
+        w_.DraftOverlaySha256()});
   }
   uint32_t ConfigureKvPool(uint32_t requested_pages, int slots, bool resume) override {
     Require(requested_pages > 0 && slots >= 1 && slots <= kMaxSlots, "invalid KV pool config");
