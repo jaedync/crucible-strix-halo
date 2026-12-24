@@ -33,6 +33,11 @@ int main() {
   assert(ParseServeRequest(R"({"ids":[1,2],"max_tokens":1,"shared_prefix_tokens":2})", 32).shared_prefix_tokens == 2);
   Rejected(R"({"ids":[1],"shared_prefix_tokens":2})", "shared_prefix_tokens");
   Rejected(R"({"ids":[1],"shared_prefix_tokens":-1})", "shared_prefix_tokens");
+  const auto bp = ParseServeRequest(R"({"ids":[1,2,3,4],"max_tokens":1,"cache_breakpoints":[0,2,4]})", 32);
+  assert((bp.cache_breakpoints == std::vector<int>{0, 2, 4}));
+  Rejected(R"({"ids":[1,2],"max_tokens":1,"cache_breakpoints":[3]})", "cache_breakpoints");
+  Rejected(R"({"ids":[1,2],"max_tokens":1,"cache_breakpoints":[-1]})", "cache_breakpoints");
+  Rejected(R"({"ids":[1,2],"max_tokens":1,"cache_breakpoints":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]})", "cache_breakpoints");
   const auto sampled = ParseServeRequest(R"({"ids":[1],"temperature":0.7,"top_k":17,"top_p":0.9,"min_p":0.05,"seed":18446744073709551615})", 32);
   assert(sampled.sampling.temperature == 0.7 && sampled.sampling.top_k == 17);
   assert(sampled.sampling.top_p == 0.9 && sampled.sampling.min_p == 0.05);

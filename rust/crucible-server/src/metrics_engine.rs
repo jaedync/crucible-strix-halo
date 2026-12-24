@@ -9,13 +9,17 @@ pub const PREFIXES: [&str; 3] =
     ["duplicate request field: ", "MTP cache allocation failed: ", "MTP cache initialization failed: "];
 
 /// KNOWN: the engine's fixed serve messages (sorted; generated from server/engine_messages.py v0.42.11).
-pub const KNOWN: [&str; 356] = [
+pub const KNOWN: [&str; 363] = [
     "--dflash is only supported on Qwen4 GPU builds",
     "--kv-cold-max-idle-seconds must be finite and nonnegative",
     "--kv-cold-max-idle-seconds needs idle contraction (--kv-idle-shrink-seconds above 0)",
     "--kv-idle-shrink-seconds must be finite and nonnegative",
     "--kv-min-segments must be in [0,256]",
     "--pd-native send requires --session-replay 0 or a state directory with slot resume and checkpoints disabled",
+    "--prefill-checkpoint-interval cannot be enabled under CRUCIBLE_EXACT=1",
+    "--prefill-checkpoint-interval must be 0 or a positive multiple of 64 (up to 1048576)",
+    "--prefill-checkpoint-interval requires batched paged-KV mode (--streams N)",
+    "--prefill-checkpoint-interval requires unified paged KV",
     "BindSlotLoopBanks: bank ID out of range",
     "BindSlotLoopBanks: no such stream",
     "CRUCIBLE_COMPACT_STATE must be 0 or 1",
@@ -95,6 +99,9 @@ pub const KNOWN: [&str; 356] = [
     "batched --dflash requires a single target pass",
     "cache-idle-minutes must be in [0,10080]",
     "cache-probation must be 0 or 1",
+    "cache_breakpoints entries must be nonnegative 32-bit integers",
+    "cache_breakpoints exceeds 16 entries",
+    "cache_breakpoints must be inside the prompt",
     "cache_control must be auto, bypass, or refresh",
     "cache_prefix_tokens must be inside the prompt",
     "cache_tail must be auto or guard",

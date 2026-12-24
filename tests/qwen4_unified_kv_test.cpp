@@ -2970,6 +2970,183 @@ static void TestPdAdmissionAndPromotePrefixReuse() {
   ctrl.ReleaseSlot(0, 128, /*keep_in_cache=*/false);
 }
 
+static void TestPrefillCheckpointsBreakpointsPeriodicAndExactMode() {
+  // 1. PagedPrefillCut merges cache_breakpoints and periodic_interval on 64-token grid with > kMaxRows tail.
+  const std::vector<int> bps{150, 420};
+  CHECK(PagedPrefillCut(0, 500, 500, 0, {}, bps, 0, "auto", false) == 128);
+  CHECK(PagedPrefillCut(128, 372, 500, 0, {}, bps, 0, "auto", false) == 256);  // 384 - 128
+  CHECK(PagedPrefillCut(384, 116, 500, 0, {}, bps, 0, "auto", false) == 116);
+
+  // Breakpoint inside image span [250, 270) clamps down to 192.
+  ImageInput img;
+  img.offset = 250;
+  img.height = 128;
+  img.width = 160;  // End() == 270
+  const std::vector<int> img_bp{260};
+  CHECK(PagedPrefillCut(0, 320, 320, 0, std::span<const ImageInput>(&img, 1), img_bp, 0, "auto", false) == 192);
+
+  // Breakpoint within 8 rows of prompt end steps back one page.
+  const std::vector<int> tail_bp{320};
+  CHECK(PagedPrefillCut(0, 324, 324, 0, {}, tail_bp, 0, "auto", false) == 256);
+
+  // Periodic interval 128 on 400-token prompt yields cuts at 128, 256, 384.
+  CHECK(PagedPrefillCut(0, 400, 400, 0, {}, {}, 128, "auto", false) == 128);
+  CHECK(PagedPrefillCut(128, 272, 400, 0, {}, {}, 128, "auto", false) == 128);
+  CHECK(PagedPrefillCut(256, 144, 400, 0, {}, {}, 128, "auto", false) == 128);
+  CHECK(PagedPrefillCut(384, 16, 400, 0, {}, {}, 128, "auto", false) == 16);
+
+  // Exact mode and bypass suppress all cuts.
+  CHECK(PagedPrefillCut(0, 500, 500, 256, {}, bps, 128, "auto", true) == 500);
+  CHECK(PagedPrefillCut(0, 500, 500, 256, {}, bps, 128, "bypass", false) == 500);
+
+  // 2. End-to-end BatchSession + QsaUnifiedKvController: combined breakpoint + periodic checkpoints.
+  QsaKvPoolOptions opts;
+  opts.max_slots = 4;
+  opts.pages_per_segment = 64;
+  opts.min_segments = 2;
+  opts.max_segments = 4;
+  opts.page_payload_bytes = opts.page_budget_bytes = 64;
+  opts.recurrent_checkpoint_bytes = 32;
+  opts.cache_budget_bytes = 32 * 64;
+  MockQsaKvSlab slab(64, 32, 4);
+  QsaUnifiedKvController ctrl(slab, opts);
+
+  MockEngine engine;
+  engine.context = 4096;
+  engine.prefill_rows = 4096;
+  BatchSession<MockEngine> session(engine, 4);
+  session.SetUnifiedKvPool(&ctrl);
+  session.SetPrefillCheckpointInterval(128);
+
+  ServeRequest req1;
+  req1.ids = MakeTokens(1000, 400);
+  req1.max_tokens = 2;
+  req1.spec = 0;
+  req1.cache_control = "auto";
+  req1.cache_breakpoints = {70};
+  CHECK(session.Open(1, req1, true)[0].cached_tokens == 0);
+  CHECK(session.Prefill(1).empty() && session.PrefillCursor() == size_t(64));
+  CHECK(session.Prefill(1).empty() && session.PrefillCursor() == size_t(128));
+  CHECK(session.Prefill(1).empty() && session.PrefillCursor() == size_t(256));
+  CHECK(session.Prefill(1).empty() && session.PrefillCursor() == size_t(384));
+  CHECK(!session.Prefill(1).empty() && session.PrefillCursor() == size_t(400));
+  session.Close(1);
+
+  // Sibling requests diverging after 64, 128, 256, 384 each reuse the exact checkpoint.
+  uint64_t next_id = 10;
+  for (const size_t cut : {size_t(64), size_t(128), size_t(256), size_t(384)}) {
+    ServeRequest sib = req1;
+    sib.cache_breakpoints.clear();
+    sib.ids[cut] = 77777 + int(cut);
+    auto ev = session.Open(next_id, sib, true);
+    CHECK(ev.size() == 1 && ev[0].cached_tokens == cut);
+    session.Close(next_id++);
+  }
+
+  // Bypass request makes zero mid-prefill splits and zero checkpoint saves.
+  const int saves_before_bypass = slab.save_gdn_calls;
+  ServeRequest byp = req1;
+  byp.ids = MakeTokens(4000, 400);
+  byp.cache_control = "bypass";
+  CHECK(session.Open(20, byp, true)[0].cached_tokens == 0);
+  CHECK(!session.Prefill(20).empty() && session.PrefillCursor() == size_t(400));
+  CHECK(slab.save_gdn_calls == saves_before_bypass);
+  session.Close(20);
+
+  // 3. Exact mode (CRUCIBLE_EXACT=1): rejects positive interval, allows cache_breakpoints with zero
+  //    forced mid-prefill splits and zero mid-prefill SaveRecurrentCheckpointAt calls.
+  setenv("CRUCIBLE_EXACT", "1", 1);
+  {
+    bool threw = false;
+    try { session.SetPrefillCheckpointInterval(128); } catch (const std::invalid_argument&) { threw = true; }
+    CHECK(threw);
+    session.SetPrefillCheckpointInterval(0);
+
+    // Large prefill window: cache_breakpoints produces zero forced splits.
+    ServeRequest exact_wide;
+    exact_wide.ids = MakeTokens(6000, 300);
+    exact_wide.max_tokens = 2;
+    exact_wide.spec = 0;
+    exact_wide.cache_control = "auto";
+    exact_wide.cache_breakpoints = {128, 256};
+    const int saves_before_wide = slab.save_gdn_calls;
+    CHECK(session.Open(30, exact_wide, true)[0].cached_tokens == 0);
+    CHECK(!session.Prefill(30).empty() && session.PrefillCursor() == size_t(300));
+    CHECK(slab.save_gdn_calls == saves_before_wide);
+    session.Close(30);
+
+    // Chunked prefill (128-token chunks): mid-prefill boundaries at 128 and 256 make zero SaveRecurrentCheckpointAt calls.
+    MockEngine chunked_engine;
+    chunked_engine.context = 4096;
+    chunked_engine.prefill_rows = 128;
+    MockQsaKvSlab chunked_slab(64, 32, 4);
+    QsaUnifiedKvController chunked_ctrl(chunked_slab, opts);
+    BatchSession<MockEngine> chunked_session(chunked_engine, 4);
+    chunked_session.SetUnifiedKvPool(&chunked_ctrl);
+    CHECK(chunked_session.Open(31, exact_wide, true)[0].cached_tokens == 0);
+    CHECK(chunked_session.Prefill(31).empty() && chunked_session.PrefillCursor() == size_t(128));
+    CHECK(chunked_slab.save_gdn_calls == 0);
+    CHECK(chunked_session.Prefill(31).empty() && chunked_session.PrefillCursor() == size_t(256));
+    CHECK(chunked_slab.save_gdn_calls == 0);
+    CHECK(!chunked_session.Prefill(31).empty() && chunked_session.PrefillCursor() == size_t(300));
+    CHECK(chunked_slab.save_gdn_calls == 0);
+    chunked_session.Close(31);
+  }
+  unsetenv("CRUCIBLE_EXACT");
+}
+
+static void TestResidentCheckpointLruPromotionUnderBurst() {
+  // Host checkpoint store capacity = max(4, cache_budget_bytes / recurrent_checkpoint_bytes) = 4.
+  constexpr size_t kPageBytes = 64;
+  constexpr size_t kGdnBytes = 32;
+  MockQsaKvSlab slab(kPageBytes, kGdnBytes, 4);
+  QsaKvPoolOptions opts;
+  opts.max_slots = 4;
+  opts.pages_per_segment = 64;
+  opts.min_segments = 2;
+  opts.max_segments = 2;
+  opts.page_payload_bytes = kPageBytes;
+  opts.page_budget_bytes = kPageBytes;
+  opts.recurrent_checkpoint_bytes = kGdnBytes;
+  opts.cache_budget_bytes = 4 * kGdnBytes;  // cap = 4 resident checkpoints
+  QsaUnifiedKvController ctrl(slab, opts);
+
+  auto seed = [&](uint64_t id, const std::vector<int32_t>& toks) {
+    CHECK(ctrl.OpenRequest(id, 0, id, kLocalTenant, toks, {}, "auto").ok);
+    ctrl.CanonicalizeCompleted(0, toks.size());
+    ctrl.SaveRecurrentCheckpointAt(0, toks.size());
+    ctrl.ReleaseSlot(0, toks.size(), /*keep_in_cache=*/true);
+  };
+
+  const auto shared_a = MakeTokens(100, 128);
+  const auto mid_b = MakeTokens(1000, 128);
+  const auto mid_c = MakeTokens(2000, 128);
+  const auto mid_d = MakeTokens(3000, 128);
+  const auto burst_e = MakeTokens(4000, 128);
+  const auto burst_f = MakeTokens(5000, 128);
+
+  seed(1, shared_a);  // LRU: [A]
+  seed(2, mid_b);     // LRU: [A, B]
+  seed(3, mid_c);     // LRU: [A, B, C]
+  seed(4, mid_d);     // LRU: [A, B, C, D]
+
+  // Hit shared_a: must promote A to MRU -> [B, C, D, A].
+  auto hit_query = shared_a;
+  hit_query.push_back(99999);
+  const auto hit1 = ctrl.OpenRequest(5, 0, 5, kLocalTenant, hit_query, {}, "auto", 128);
+  CHECK(hit1.ok && hit1.matched_tokens == 128);
+  ctrl.ReleaseSlot(0, 128, /*keep_in_cache=*/true);
+
+  // Burst 2 new checkpoints: must evict B and C, keeping A resident.
+  seed(6, burst_e);   // evicts B -> [C, D, A, E]
+  seed(7, burst_f);   // evicts C -> [D, A, E, F]
+
+  // A must still be a resident hit (no eviction).
+  const auto hit2 = ctrl.OpenRequest(8, 0, 8, kLocalTenant, hit_query, {}, "auto", 128);
+  CHECK(hit2.ok && hit2.matched_tokens == 128);
+  ctrl.ReleaseSlot(0, 128, /*keep_in_cache=*/false);
+}
+
 int main() {
   TestRestoreFailureRollsBack();
   TestPartialDiskSnapshot();
@@ -3016,6 +3193,8 @@ int main() {
   TestBackoffSuppressesLowWaterProbesWithZeroColdPages();
   TestPagedPrefillCutAndNearEndReuse();
   TestPdAdmissionAndPromotePrefixReuse();
+  TestPrefillCheckpointsBreakpointsPeriodicAndExactMode();
+  TestResidentCheckpointLruPromotionUnderBurst();
   std::printf("ALL qwen4_unified_kv_test PASSED\n");
   return 0;
 }

@@ -646,6 +646,18 @@ fn actions() -> Vec<Action> {
             required: false,
         },
         Action {
+            option_strings: vec!["--prefill-checkpoint-interval".into()],
+            dest: "prefill_checkpoint_interval".into(),
+            kind: Kind::Store,
+            convert: Some(to_int),
+            choices: None,
+            default: Arg::None,
+            default_is_str: false,
+            metavar: Some("N".into()),
+            help: Some("Save one mid-prefill checkpoint every N tokens on paged KV pools (0 disables it, default 0). Must be a multiple of 64 up to 1048576. Cannot be used with CRUCIBLE_EXACT=1.".into()),
+            required: false,
+        },
+        Action {
             option_strings: vec!["--cache-idle-minutes".into()],
             dest: "cache_idle_minutes".into(),
             kind: Kind::Store,
@@ -1340,6 +1352,14 @@ impl Args {
         }
         // Canonicalize signed zero before serializing the validated interval for the engine.
         Ok((idle.map(f64::abs), cold, segments as u64))
+    }
+    /// Validated periodic prefill checkpoint interval (0 = disabled, or positive multiple of 64 up to 1048576).
+    pub(super) fn prefill_checkpoint_interval(&self) -> Result<i64, &'static str> {
+        let interval = self.int("prefill_checkpoint_interval").unwrap_or(0);
+        if !(0..=1_048_576).contains(&interval) || interval % 64 != 0 {
+            return Err("--prefill-checkpoint-interval must be 0 or a positive multiple of 64 (up to 1048576)");
+        }
+        Ok(interval)
     }
     pub fn flag(&self, dest: &str) -> bool {
         self.get(dest).flag()

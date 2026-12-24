@@ -20,6 +20,7 @@
 #include "../runtime/fatal.h"
 #include "../runtime/loop_pass_pool.h"
 #include "../runtime/kv_pool_release.h"
+#include "../runtime/prefill_checkpoints.h"
 #include "../runtime/qwen4_kv_pool.h"
 #include <algorithm>
 #include <array>
@@ -316,13 +317,46 @@ inline constexpr size_t kPagedSharedMinTokens = 4 * kKvPageTokens;
 inline constexpr size_t kPagedPreTailMinTokens = 1024;
 
 // Returns a smaller bulk prefill row count when unified paged KV should end a chunk on a 64-token
-// page boundary to persist a reusable GDN checkpoint (either an explicit/inferred shared prefix
-// boundary >= 256 tokens or a pre-tail page boundary on a non-page-aligned prompt with >= 1024 new
-// page-aligned tokens). Always leaves > kMaxRows (8) trailing rows so the final chunk stays on bulk
-// prefill kernels instead of flipping to small-row decode kernels, and never cuts inside an image span.
+// page boundary to persist a reusable GDN checkpoint (explicit cache_breakpoints, opt-in periodic
+// checkpoints, an explicit/inferred shared prefix boundary >= 256 tokens, or a pre-tail page
+// boundary on a non-page-aligned prompt with >= 1024 new page-aligned tokens). Always leaves
+// > kMaxRows (8) trailing rows so the final chunk stays on bulk prefill kernels instead of
+// flipping to small-row decode kernels, and never cuts inside an image span.
 inline int PagedPrefillCut(size_t cursor, int rows, size_t prompt_len, int shared_prefix_tokens,
-                           std::span<const ImageInput> images = {}) {
-  if (rows <= 0 || cursor >= prompt_len) return rows;
+                           std::span<const ImageInput> images = std::span<const ImageInput>(),
+                           std::span<const int> cache_breakpoints = std::span<const int>(),
+                           int periodic_interval = 0,
+                           std::string_view cache_control = "auto",
+                           bool exact_mode = false) {
+  if (rows <= 0 || cursor >= prompt_len || exact_mode || cache_control != "auto") return rows;
+  const size_t chunk_end = cursor + size_t(rows);
+  std::vector<ImageSpanDesc> spans;
+  spans.reserve(images.size());
+  for (const auto& img : images) {
+    if (img.offset >= 0 && img.End() > img.offset) {
+      ImageSpanDesc span;
+      span.offset = img.offset;
+      span.end = img.End();
+      spans.push_back(span);
+    }
+  }
+  PrefillCheckpointPlan plan;
+  plan.range_start = cursor;
+  plan.range_end = chunk_end;
+  plan.prompt_len = prompt_len;
+  plan.shared_prefix_tokens = shared_prefix_tokens;
+  plan.shared_min_tokens = kPagedSharedMinTokens;
+  plan.cache_breakpoints = cache_breakpoints;
+  plan.periodic_interval = periodic_interval;
+  plan.images = spans;
+  plan.min_tail_rows = size_t(kMaxRows);
+  plan.exact_mode = exact_mode;
+  plan.cache_control = cache_control;
+  plan.allow_range_end = false;
+  const auto cuts = CollectPrefillCheckpoints(plan);
+  if (!cuts.empty()) {
+    return int(cuts.front() - cursor);
+  }
   const auto straddles_image = [&](size_t pos) {
     for (const auto& img : images) {
       if (img.offset >= 0 && img.End() > img.offset && size_t(img.offset) < pos && pos < size_t(img.End()))
@@ -330,17 +364,6 @@ inline int PagedPrefillCut(size_t cursor, int rows, size_t prompt_len, int share
     }
     return false;
   };
-  const size_t chunk_end = cursor + size_t(rows);
-  if (shared_prefix_tokens >= int(kPagedSharedMinTokens)) {
-    size_t shared_cut = (size_t(shared_prefix_tokens) / kKvPageTokens) * kKvPageTokens;
-    if (prompt_len >= shared_cut && prompt_len - shared_cut <= size_t(kMaxRows)) {
-      shared_cut = shared_cut >= kKvPageTokens ? shared_cut - kKvPageTokens : 0;
-    }
-    if (shared_cut >= kPagedSharedMinTokens && shared_cut > cursor && shared_cut < chunk_end &&
-        prompt_len - shared_cut > size_t(kMaxRows) && !straddles_image(shared_cut)) {
-      return int(shared_cut - cursor);
-    }
-  }
   if (chunk_end == prompt_len && (prompt_len % kKvPageTokens) != 0) {
     size_t tail_cut = (prompt_len / kKvPageTokens) * kKvPageTokens;
     if (prompt_len - tail_cut <= size_t(kMaxRows)) {
@@ -717,6 +740,12 @@ class BatchSession {
   }
   void SetCacheHooks(BatchCacheHooks hooks) { cache_ = std::move(hooks); }
   void SetUnifiedKvPool(QsaUnifiedKvController* pool) { kv_pool_ = pool; }
+  void SetPrefillCheckpointInterval(int interval) {
+    CheckPrefillCheckpointInterval(interval, NumericsExact());
+    if (interval > 0 && !kv_pool_)
+      throw std::invalid_argument("--prefill-checkpoint-interval requires unified paged KV");
+    prefill_checkpoint_interval_ = interval;
+  }
   bool UnifiedKvPoolOn() const { return kv_pool_ != nullptr; }
   void TickMaintenance() {
     if (!kv_pool_ || poisoned_) return;
@@ -1405,8 +1434,9 @@ class BatchSession {
     // prompt tail so SaveRecurrentCheckpointAt persists a reusable GDN checkpoint before the final tail.
     // Skip under CRUCIBLE_EXACT=1 so GDN materialization stays strictly on the cold anchor grid.
     if (kv_pool_ && bulk && state.options.cache_control == "auto" && !NumericsExact()) {
-      const int cut_rows =
-          PagedPrefillCut(state.cursor, rows, ids.size(), state.options.shared_prefix_tokens, state.options.images);
+      const int cut_rows = PagedPrefillCut(
+          state.cursor, rows, ids.size(), state.options.shared_prefix_tokens, state.options.images,
+          state.options.cache_breakpoints, prefill_checkpoint_interval_, state.options.cache_control, NumericsExact());
       if (cut_rows < rows) {
         rows = cut_rows;
         joined.reset();
@@ -1514,7 +1544,7 @@ class BatchSession {
     prefill_cursor_ = state.cursor;
     if (kv_pool_) {
       kv_pool_->CanonicalizeCompleted(state.slot, state.cursor);
-      if (state.cursor > 0 && state.cursor % kKvPageTokens == 0)
+      if (state.cursor > 0 && state.cursor % kKvPageTokens == 0 && (final || !NumericsExact()))
         kv_pool_->SaveRecurrentCheckpointAt(state.slot, state.cursor);
     }
     if constexpr (requires { engine_.ReleaseImageRows(engine_.ActiveSequence(), size_t{0}); })
@@ -1613,7 +1643,9 @@ class BatchSession {
             state.options.loop_passes == 0 && state.options.ablate == 0 && state.options.addons.IsStock();
         const bool paged_cut_free = !kv_pool_ || state.options.cache_control != "auto" || NumericsExact() ||
             PagedPrefillCut(state.cursor, int(rem), state.options.ids.size(),
-                            state.options.shared_prefix_tokens, state.options.images) == int(rem);
+                            state.options.shared_prefix_tokens, state.options.images,
+                            state.options.cache_breakpoints, prefill_checkpoint_interval_,
+                            state.options.cache_control, NumericsExact()) == int(rem);
         const bool eligible = engine_can_batch && prefill_budget > 0 && stock_addons && !state.from_tail &&
             !state.options.think_moe_top_k && paged_cut_free &&
             !state.replay && !state.core_point && !has_vision && rem > size_t(kMaxRows) && rem <= kShortPromptRows &&
@@ -3655,6 +3687,7 @@ class BatchSession {
   InterleaveCheck check_;
   BatchCacheHooks cache_;
   QsaUnifiedKvController* kv_pool_ = nullptr;
+  int prefill_checkpoint_interval_ = 0;
   BatchSpecHooks spec_;
   ConstraintFactory constraint_factory_;
   std::vector<FinishedTail> tails_;

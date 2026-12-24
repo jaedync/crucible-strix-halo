@@ -123,6 +123,7 @@
     "build/tests/ple_host_test": 2.99,
     "build/tests/ple_row_codec_test": 2.83,
     "build/tests/ple_stage_rows_test": 2.28,
+    "build/tests/prefill_checkpoints_test": 12.42,
     "build/tests/prefill_front_check_test": 3.1,
     "build/tests/prefill_items_test": 3.34,
     "build/tests/prefill_join_test": 4.97,

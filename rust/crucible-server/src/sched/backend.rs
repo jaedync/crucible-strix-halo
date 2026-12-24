@@ -363,6 +363,7 @@ pub struct EngineConfig {
     pub ping_op: bool,
     pub kv_pool_op: bool,
     pub kv_pool_release_op: bool,
+    pub cache_breakpoints_op: bool,
     /// The engine holds a request at `pause_at` and takes the `append` op.
     pub append_op: bool,
     /// The engine can open a request as a copy of a slot that just ended its prompt (fork.rs).
@@ -407,6 +408,7 @@ impl Default for EngineConfig {
             ping_op: false,
             kv_pool_op: false,
             kv_pool_release_op: false,
+            cache_breakpoints_op: false,
             append_op: false,
             fork_op: false,
         }
@@ -1066,6 +1068,7 @@ pub fn error_event(text: &str) -> Value {
 pub struct SubmitOptions {
     pub cache_prefix_tokens: Option<Value>,
     pub shared_prefix_tokens: Option<Value>,
+    pub cache_breakpoints: Option<Value>,
     pub log_turn: bool,
     pub image_offsets: Vec<Value>,
     pub after: Option<Arc<SchedJob>>,
@@ -1099,6 +1102,7 @@ impl SubmitOptions {
         SubmitOptions {
             cache_prefix_tokens: some("cache_prefix_tokens"),
             shared_prefix_tokens: some("shared_prefix_tokens"),
+            cache_breakpoints: some("cache_breakpoints"),
             log_turn: options.get("log_turn").is_none_or(Value::truthy),
             image_offsets: options
                 .get("image_offsets")
@@ -1440,6 +1444,15 @@ pub fn build_job(
     }
     if let Some(shared_prefix) = options.shared_prefix_tokens.as_ref().filter(|v| v.truthy()) {
         policy.insert("shared_prefix_tokens".into(), shared_prefix.clone());
+    }
+    if config.cache_breakpoints_op && request.cache_control != "bypass" {
+        if let Some(bps) = options
+            .cache_breakpoints
+            .as_ref()
+            .filter(|v| v.as_list().is_some_and(|list| !list.is_empty()))
+        {
+            policy.insert("cache_breakpoints".into(), bps.clone());
+        }
     }
     if config.draft_detail && speculates {
         policy.insert("draft_detail".into(), Value::Int(1));
@@ -2051,5 +2064,48 @@ mod tests {
         for falsy in ["", "   ", "0", "false", "FALSE", "no", "off", "disabled", "2", "invalid"] {
             assert!(!log_prefix_cache_enabled(false, Some(falsy)), "{falsy}");
         }
+    }
+
+    #[test]
+    fn build_job_gates_cache_breakpoints_on_ready_cap_and_bypass() {
+        let make_shared = |cap: bool| {
+            Shared::new(
+                EngineConfig { cache_breakpoints_op: cap, ..EngineConfig::default() },
+                Arc::new(super::super::clock::SystemClock),
+                Arc::new(super::super::lines::CaptureSink::default()),
+            )
+        };
+        let mut req = Request::new("chat", "crucible", 16, 0);
+        let mut opts = SubmitOptions {
+            cache_breakpoints: Some(Value::List(vec![Value::Int(128), Value::Int(256)])),
+            ..SubmitOptions::default()
+        };
+
+        // Capability advertised + cache_control=auto -> emits cache_breakpoints.
+        let job_on = build_job(&make_shared(true), &[1, 2, 3], &req, &opts).unwrap();
+        let bps = job_on.payload.get("cache_breakpoints").and_then(Value::as_list).expect("cache_breakpoints present");
+        let vals: Vec<i64> = bps
+            .iter()
+            .filter_map(|v| match v {
+                Value::Int(n) => Some(*n),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(vals, vec![128, 256]);
+
+        // Capability NOT advertised -> omitted (backward compatible with older engines).
+        let job_off = build_job(&make_shared(false), &[1, 2, 3], &req, &opts).unwrap();
+        assert!(job_off.payload.get("cache_breakpoints").is_none());
+
+        // cache_control=bypass -> omitted even when capability is advertised.
+        req.cache_control = "bypass".into();
+        let job_bypass = build_job(&make_shared(true), &[1, 2, 3], &req, &opts).unwrap();
+        assert!(job_bypass.payload.get("cache_breakpoints").is_none());
+
+        // Empty breakpoints list -> omitted even when capability is advertised.
+        req.cache_control = "auto".into();
+        opts.cache_breakpoints = Some(Value::List(Vec::new()));
+        let job_empty = build_job(&make_shared(true), &[1, 2, 3], &req, &opts).unwrap();
+        assert!(job_empty.payload.get("cache_breakpoints").is_none());
     }
 }
