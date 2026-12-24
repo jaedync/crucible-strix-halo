@@ -1722,6 +1722,42 @@ void TestHR21MultiBucketVerifyLifoPauseAndLR21NonFinitePsi() {
   std::printf("PASS TestHR21MultiBucketVerifyLifoPauseAndLR21NonFinitePsi\n");
 }
 
+// A request that ends in one route bucket gives its pages to the newest request of another bucket. The buckets publish
+// together, so the newest request does not pause for pages that are free at the end of the pass.
+void TestAnEndInOneBucketServesTheOthers() {
+  struct PooledMockEngine : MockEngine {
+    void RestorePagedPrefixState(int slot, std::span<const int> prefix) { histories[slot].assign(prefix.begin(), prefix.end()); }
+  };
+  MockQsaKvSlab slab(64 * 128, 256, 2);
+  QsaKvPoolOptions opts;
+  opts.max_slots = 2;
+  opts.pages_per_segment = 4;  // two pages for each prompt
+  opts.min_segments = opts.max_segments = 1;
+  opts.page_payload_bytes = opts.page_budget_bytes = 64 * 128;
+  opts.recurrent_checkpoint_bytes = 256;
+  opts.cache_budget_bytes = 16 * 256;
+  QsaUnifiedKvController ctrl(slab, opts);
+  PooledMockEngine engine;
+  engine.context = 512;
+  engine.prefill_rows = 64;
+  BatchSession<PooledMockEngine> session(engine, 2);
+  session.SetUnifiedKvPool(&ctrl);
+  ServeRequest ends = Request(0, 2);
+  ends.ids = MakeTokens(10, 128);
+  ends.think_moe_top_k = 4;  // its bucket runs after the stock one
+  ServeRequest grows = Request(0, 16);
+  grows.ids = MakeTokens(1000, 128);
+  session.Open(1, ends, /*deferred=*/false);
+  session.Open(2, grows, /*deferred=*/false);
+  const auto events = session.VerifyStep({1, 2});
+  CHECK(std::ranges::any_of(events, [](const BatchEvent& e) { return e.request_id == 1 && e.done && !e.pool_limit; }));
+  CHECK(std::ranges::any_of(events, [](const BatchEvent& e) { return e.request_id == 2 && e.token; }));
+  CHECK(std::ranges::none_of(events, [](const BatchEvent& e) { return e.paused; }));
+  CHECK(session.Active() == 1 && ctrl.SlotTokenCount(1) == 129);
+  session.Close(2);
+  std::printf("PASS TestAnEndInOneBucketServesTheOthers\n");
+}
+
 // 16. Eager async write-through for proven (shared-prefix) pages + 73.0 C thermal gate.
 void TestEagerWriteThroughSharedPrefixAndThermalGate() {
   namespace fs = std::filesystem;
@@ -3180,6 +3216,7 @@ int main() {
   TestH3OpenThrowRollsBackKvPoolSlot();
   TestM2M3L1L3RefreshCeilingLruAndNullPsi();
   TestHR21MultiBucketVerifyLifoPauseAndLR21NonFinitePsi();
+  TestAnEndInOneBucketServesTheOthers();
   TestEagerWriteThroughSharedPrefixAndThermalGate();
   TestBoundedProtectedDiskCapAndRestartPersistence();
   TestDecodeCommandsDoNoHostProbes();
