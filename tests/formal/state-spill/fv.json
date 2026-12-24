@@ -1,0 +1,509 @@
+{
+  "spec": "siblings.qnt",
+  "quint": "0.33.1",
+  "invariants": [
+    "oneHolder",
+    "holdIsNamed",
+    "removerExcludesHolder",
+    "heldFilesStay",
+    "countedFilesExist",
+    "capInBooks",
+    "capAfterTrim",
+    "countIsExact",
+    "countNeverHigh",
+    "othersLeaveFirst",
+    "removalLeavesNothing",
+    "inodesLeft"
+  ],
+  "syncCommit": "c3cc77a",
+  "covers": [
+    {
+      "path": "engine/runtime/state_siblings.h",
+      "what": "HoldStateIdentity, StateSiblings::Hold, Scan, Remove, Trim, LockForRemoval, TakeUnusedLock, UnlinkTierFiles, ScanFolder"
+    },
+    {
+      "path": "engine/runtime/kv_spill_io.h",
+      "what": "the KvPageSpillStore constructor and the start of WriteVerifiedFile: when Trim runs and what the caller removes after it"
+    },
+    {
+      "path": "engine/runtime/state_disk.h",
+      "what": "only the hold, the scan and the trim that the StateDisk constructor and TrimOthers call in state_siblings.h; PruneOtherIdentities is outside the model"
+    }
+  ],
+  "checks": [
+    {
+      "name": "code",
+      "why": "The code as it is: two engines, and a disk that can fill at any time. Every property holds.",
+      "expect": "pass"
+    },
+    {
+      "name": "faithful",
+      "why": "Finding F1 (before the fixes). With no room for a new .lock, a removal unlinks one page file with no lock. An engine can take the folder just before.",
+      "expect": {
+        "violates": "heldFilesStay"
+      },
+      "replace": [
+        {
+          "from": "pure val FIX_FOLDER_LOCK = true",
+          "to": "pure val FIX_FOLDER_LOCK = false"
+        },
+        {
+          "from": "pure val FIX_SCAN_WAIT = true",
+          "to": "pure val FIX_SCAN_WAIT = false"
+        },
+        {
+          "from": "pure val FIX_LEFT_COUNT = true",
+          "to": "pure val FIX_LEFT_COUNT = false"
+        }
+      ]
+    },
+    {
+      "name": "disk-has-room",
+      "why": "The code before the fixes, on a disk that always has room for a new inode: every property holds for two engines.",
+      "replace": [
+        {
+          "from": "pure val FIX_FOLDER_LOCK = true",
+          "to": "pure val FIX_FOLDER_LOCK = false"
+        },
+        {
+          "from": "pure val FIX_SCAN_WAIT = true",
+          "to": "pure val FIX_SCAN_WAIT = false"
+        },
+        {
+          "from": "pure val FIX_LEFT_COUNT = true",
+          "to": "pure val FIX_LEFT_COUNT = false"
+        },
+        {
+          "from": "pure val DISK_CAN_FILL = true ",
+          "to": "pure val DISK_CAN_FILL = false "
+        }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "fix-f1",
+      "why": "With the fix of F1: the hold and the removal without a .lock both take flock on the folder. Every property holds, also on a full disk.",
+      "replace": [
+        {
+          "from": "pure val FIX_SCAN_WAIT = true",
+          "to": "pure val FIX_SCAN_WAIT = false"
+        },
+        {
+          "from": "pure val FIX_LEFT_COUNT = true",
+          "to": "pure val FIX_LEFT_COUNT = false"
+        }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "same-identity",
+      "base": "disk-has-room",
+      "why": "Two engines of one identity: at most one gets the hold.",
+      "replace": [
+        {
+          "from": "pure val ID_OF = Map(\"p1\" -> \"a\", \"p2\" -> \"b\"",
+          "to": "pure val ID_OF = Map(\"p1\" -> \"a\", \"p2\" -> \"a\""
+        },
+        {
+          "from": "pure val TARGET = Map(\"p1\" -> \"b\", \"p2\" -> \"a\"",
+          "to": "pure val TARGET = Map(\"p1\" -> \"b\", \"p2\" -> \"b\""
+        }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "two-scanners",
+      "base": "disk-has-room",
+      "why": "Finding F2. Engines a and c run, and the engine of folder b stopped. The scan of one engine makes the lock of folder b busy. The removal of the other counts folder b as held, so its bytes leave the books but stay on the disk.",
+      "replace": [
+        {
+          "from": "pure val PROCS = Set(\"p1\", \"p2\")",
+          "to": "pure val PROCS = Set(\"p1\", \"p3\")"
+        },
+        {
+          "from": "pure val IDS = Set(\"a\", \"b\")",
+          "to": "pure val IDS = Set(\"a\", \"b\", \"c\")"
+        },
+        {
+          "from": "\"p3\" -> \"a\")",
+          "to": "\"p3\" -> \"b\")"
+        }
+      ],
+      "expect": {
+        "violates": "capAfterTrim"
+      }
+    },
+    {
+      "name": "two-scanners-own-files",
+      "base": "two-scanners",
+      "why": "Finding F2, second effect: the engine then removes its own files while the files of the unused folder stay.",
+      "expect": {
+        "violates": "othersLeaveFirst"
+      }
+    },
+    {
+      "name": "fix-f2",
+      "base": "two-scanners",
+      "why": "With the fix of F2: a removal waits for the scans of other engines. Every property holds.",
+      "replace": [
+        {
+          "from": "pure val FIX_SCAN_WAIT = false",
+          "to": "pure val FIX_SCAN_WAIT = true"
+        }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "two-removers-full-disk",
+      "base": "fix-f1",
+      "why": "Finding F7, with the fixes of F1 and F2. Engines a and c both remove folder b, and the disk is full. The slower one counts files that are gone.",
+      "replace": [
+        {
+          "from": "pure val PROCS = Set(\"p1\", \"p2\")",
+          "to": "pure val PROCS = Set(\"p1\", \"p3\")"
+        },
+        {
+          "from": "pure val IDS = Set(\"a\", \"b\")",
+          "to": "pure val IDS = Set(\"a\", \"b\", \"c\")"
+        },
+        {
+          "from": "\"p3\" -> \"a\")",
+          "to": "\"p3\" -> \"b\")"
+        },
+        {
+          "from": "pure val FIX_SCAN_WAIT = false",
+          "to": "pure val FIX_SCAN_WAIT = true"
+        }
+      ],
+      "expect": {
+        "violates": "countNeverHigh"
+      }
+    },
+    {
+      "name": "fix-f1-f2-f7",
+      "base": "two-removers-full-disk",
+      "why": "With the fixes of F1, F2 and F7 together. Every property holds.",
+      "replace": [
+        {
+          "from": "pure val FIX_LEFT_COUNT = false",
+          "to": "pure val FIX_LEFT_COUNT = true"
+        }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "old-files-over-cap",
+      "base": "fix-f1",
+      "why": "Each old folder alone is over the cap (issue #344), so a hold that finds a full disk trims before it has a lock. Every property holds.",
+      "replace": [
+        {
+          "from": "nondet n = Set(1, 2).oneOf()",
+          "to": "nondet n = Set(3, 4).oneOf()"
+        }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "mutant-count-before-lock",
+      "base": "disk-has-room",
+      "mirrors": "kv_spill_io.h:675 (ScanExistingFiles) before the hold of kv_spill_io.h:662",
+      "replace": [
+        {
+          "from": "only(p, { ...r, pc: \"flock\", l: dlock.get(r.d) })",
+          "to": "only(p, { ...r, pc: \"flock\", l: dlock.get(r.d), own: files.get(r.d) })"
+        },
+        {
+          "from": "{ ...r, pc: \"flock\", l: newLock }",
+          "to": "{ ...r, pc: \"flock\", l: newLock, own: files.get(r.d) }"
+        },
+        {
+          "from": "pc: \"scan_open\", own: files.get(r.d), after: \"start\"",
+          "to": "pc: \"scan_open\", after: \"start\""
+        }
+      ],
+      "expect": {
+        "violates": "countedFilesExist"
+      }
+    },
+    {
+      "name": "mutant-hold-skips-lock-name",
+      "base": "disk-has-room",
+      "mirrors": "state_siblings.h:156 without StateLockNamed",
+      "replace": [
+        {
+          "from": "if (busy or not(named)) onlyIn(if (busy) \"\" else \"hold on an old lock\", p, again(r))",
+          "to": "if (busy) only(p, again(r))"
+        }
+      ],
+      "expect": {
+        "violates": "holdIsNamed"
+      }
+    },
+    {
+      "name": "mutant-two-holders",
+      "base": "same-identity",
+      "mirrors": "state_siblings.h:153 without the flock result",
+      "replace": [
+        {
+          "from": "if (busy or not(named)) onlyIn(if (busy) \"\" else \"hold on an old lock\", p, again(r))",
+          "to": "if (not(named)) only(p, again(r))"
+        }
+      ],
+      "expect": {
+        "violates": "oneHolder"
+      }
+    },
+    {
+      "name": "mutant-unlink-lock-after-unlock",
+      "base": "disk-has-room",
+      "mirrors": "state_siblings.h:260-262: the lock closes before unlinkat(.lock)",
+      "replace": [
+        {
+          "from": "val unlocks = false",
+          "to": "val unlocks = true"
+        }
+      ],
+      "expect": {
+        "violates": "holdIsNamed"
+      }
+    },
+    {
+      "name": "mutant-lock-test-not-kept",
+      "base": "disk-has-room",
+      "mirrors": "state_siblings.h:255-260: Remove tests the lock as Scan does and does not keep it",
+      "replace": [
+        {
+          "from": "ex' = ex.set(r.tl, p),\n",
+          "to": "ex' = ex,\n"
+        }
+      ],
+      "expect": {
+        "violates": "removerExcludesHolder"
+      }
+    },
+    {
+      "name": "mutant-remove-ignores-busy-lock",
+      "base": "disk-has-room",
+      "mirrors": "state_siblings.h TakeUnusedLock without the flock result",
+      "replace": [
+        {
+          "from": "if (busy)\n",
+          "to": "if (false)\n"
+        }
+      ],
+      "expect": {
+        "violates": "heldFilesStay"
+      }
+    },
+    {
+      "name": "mutant-scan-counts-held-folder",
+      "base": "disk-has-room",
+      "mirrors": "state_siblings.h:396 without the LOCK_SH test",
+      "replace": [
+        {
+          "from": "if (held or dlock.get(r.td) != r.tl)",
+          "to": "if (dlock.get(r.td) != r.tl)"
+        }
+      ],
+      "expect": {
+        "violates": "countIsExact"
+      }
+    },
+    {
+      "name": "mutant-trim-before-own-count",
+      "base": "disk-has-room",
+      "mirrors": "kv_spill_io.h:675-676: Trim before ScanExistingFiles, so own is 0",
+      "replace": [
+        {
+          "from": "pure def ownArg(r: Proc): int = if (r.after == \"hold\") 0 else r.own",
+          "to": "pure def ownArg(r: Proc): int = 0"
+        }
+      ],
+      "expect": {
+        "violates": "othersLeaveFirst"
+      }
+    },
+    {
+      "name": "mutant-start-keeps-own-over-cap",
+      "base": "fix-f1",
+      "mirrors": "kv_spill_io.h:678 without EnforceDiskCapLocked(0)",
+      "replace": [
+        {
+          "from": "else if (r.own + total > CAP) {",
+          "to": "else if (false) {"
+        }
+      ],
+      "expect": {
+        "violates": "capInBooks"
+      }
+    },
+    {
+      "name": "mutant-start-stays-over-cap-on-disk",
+      "base": "old-files-over-cap",
+      "mirrors": "kv_spill_io.h:678 without EnforceDiskCapLocked(0): the same mistake, seen on the disk",
+      "replace": [
+        {
+          "from": "else if (r.own + total > CAP) {",
+          "to": "else if (false) {"
+        }
+      ],
+      "expect": {
+        "violates": "capAfterTrim"
+      }
+    },
+    {
+      "name": "mutant-lock-file-left",
+      "base": "disk-has-room",
+      "mirrors": "state_siblings.h:261 without unlinkat(.lock)",
+      "replace": [
+        {
+          "from": "dlock' = dlock.set(r.td, 0),\n",
+          "to": "dlock' = dlock,\n"
+        }
+      ],
+      "expect": {
+        "violates": "removalLeavesNothing"
+      }
+    },
+    {
+      "name": "mutant-left-bytes-lost",
+      "base": "fix-f1",
+      "mirrors": "state_siblings.h:293 without `total += folder.left_bytes`",
+      "replace": [
+        {
+          "from": "{ ...endTrim(r, left), high",
+          "to": "{ ...endTrim(r, 0), high"
+        }
+      ],
+      "expect": {
+        "violates": "countIsExact"
+      }
+    },
+    {
+      "name": "mutant-remove-skips-lock-name",
+      "base": "disk-has-room",
+      "mirrors": "state_siblings.h:256 without StateLockNamed",
+      "replace": [
+        {
+          "from": "pure val PROCS = Set(\"p1\", \"p2\")",
+          "to": "pure val PROCS = Set(\"p1\", \"p2\", \"p3\")"
+        },
+        {
+          "from": "pure val IDS = Set(\"a\", \"b\")",
+          "to": "pure val IDS = Set(\"a\", \"b\", \"c\")"
+        },
+        {
+          "from": "pure val CAP = 2 ",
+          "to": "pure val CAP = 1 "
+        },
+        {
+          "from": "pure val MAX_SHOCKS = -1 ",
+          "to": "pure val MAX_SHOCKS = 0 "
+        },
+        {
+          "from": "nondet n = Set(1, 2).oneOf()",
+          "to": "nondet n = Set(2).oneOf()"
+        },
+        {
+          "from": "else if (not(named)) onlyIn(\"removal on an old lock\", p, endTrim(r, 0))",
+          "to": "else if (false) only(p, endTrim(r, 0))"
+        }
+      ],
+      "expect": {
+        "violates": "removerExcludesHolder"
+      },
+      "why": "Three engines, no kill, and one old folder shape, so that the search is short."
+    },
+    {
+      "name": "mutant-hold-skips-folder-lock",
+      "mirrors": "state_siblings.h HoldStateIdentity without the flock result of the folder",
+      "replace": [
+        {
+          "from": "if (d == 0 or (FIX_FOLDER_LOCK and folderBusy(p, d))) again(r)",
+          "to": "if (d == 0) again(r)"
+        }
+      ],
+      "expect": {
+        "violates": "heldFilesStay"
+      }
+    },
+    {
+      "name": "mutant-removal-skips-folder-lock",
+      "mirrors": "state_siblings.h LockForRemoval without the flock result of the folder",
+      "replace": [
+        {
+          "from": "if (folderBusy(p, r.td)) { ...r, pc: \"rm_lock\" } else",
+          "to": "if (false) { ...r, pc: \"rm_lock\" } else"
+        }
+      ],
+      "expect": {
+        "violates": "heldFilesStay"
+      }
+    },
+    {
+      "name": "mutant-give-up-forgets-count",
+      "base": "fix-f1-f2-f7",
+      "mirrors": "state_siblings.h Remove without the last walk of UnlinkTierFiles",
+      "replace": [
+        {
+          "from": "endTrim(r, if (linked(r.td)) files.get(r.td) else 0)",
+          "to": "endTrim(r, 0)"
+        }
+      ],
+      "expect": {
+        "violates": "countIsExact"
+      }
+    },
+    {
+      "name": "traces-base",
+      "why": "The variant that makes the conformance traces: the code as it is with three engines, a disk that can fill, and at most 3 kills or changes of the free space. The check shows that a run reaches a complete removal.",
+      "replace": [
+        {
+          "from": "pure val PROCS = Set(\"p1\", \"p2\")",
+          "to": "pure val PROCS = Set(\"p1\", \"p2\", \"p3\")"
+        },
+        {
+          "from": "pure val IDS = Set(\"a\", \"b\")",
+          "to": "pure val IDS = Set(\"a\", \"b\", \"c\")"
+        },
+        {
+          "from": "pure val MAX_SHOCKS = -1 ",
+          "to": "pure val MAX_SHOCKS = 3 "
+        },
+        {
+          "from": "nondet n = Set(1, 2).oneOf()",
+          "to": "nondet n = Set(1, 2, 3).oneOf()"
+        },
+        {
+          "from": "pure val NOTE_BRANCH = false",
+          "to": "pure val NOTE_BRANCH = true"
+        }
+      ],
+      "expect": {
+        "violates": "witnessRemoved"
+      }
+    }
+  ],
+  "traces": {
+    "check": "traces-base",
+    "out": "siblings.itf.jsonl.gz",
+    "n": 120,
+    "steps": 60,
+    "seed": "0x5eed",
+    "witnesses": [
+      "witnessFolderBusy",
+      "witnessGiveUp",
+      "witnessRemovalStopsStart",
+      "witnessRemoved",
+      "witnessBusyHold",
+      "witnessDeadFolder",
+      "witnessNewLockBesideOld",
+      "witnessHoldTrims",
+      "witnessStillFull",
+      "witnessScanBusy",
+      "witnessRemoverLostRace",
+      "witnessHoldOnOldLock",
+      "witnessRemovalOnOldLock"
+    ]
+  }
+}
