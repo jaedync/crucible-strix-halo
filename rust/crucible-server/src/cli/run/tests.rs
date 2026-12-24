@@ -2302,3 +2302,27 @@ fn plugin_families_skip_extend_tool_tails_by_default_and_inkling_defaults_cache_
     assert_eq!(spy.backend_session_replay, Some(false));
     assert_eq!(spy.service_extend_tool_tails, Some(false));
 }
+
+#[test]
+fn direct_crucible_server_inkling_start_defaults_cache_and_replay_off() {
+    // Direct `crucible-server serve <inkling>` bypasses zero_config::prepare_serve_with
+    // and must still keep conversation_cache_mib = 0 and session_replay = false.
+    let ink = Scratch::new("direct-inkling-cache-zero");
+    std::fs::write(ink.0.join("config.json"), r#"{"model_type":"inkling2_loop","eos_token_id":200006}"#).unwrap();
+    let ink_s = ink.0.to_string_lossy().into_owned();
+    let mut spy = SpyStartup::new(vec!["crucible".into(), ink_s, "--no-update-check".into()]);
+    assert_eq!(main(&mut spy), Flow::Return(0), "direct inkling start failed: {}", spy.stderr);
+    assert_eq!(spy.cache_mib, Some(0), "direct Inkling start must not allocate phantom host cache");
+    assert_eq!(spy.backend_session_replay, Some(false), "direct Inkling start must keep session_replay off");
+    assert_eq!(spy.service_extend_tool_tails, Some(false), "direct Inkling start must keep extend_tool_tails off");
+    assert!(
+        !spy.engine_options.iter().any(|o| o == "--host-reserve-mib"),
+        "direct Inkling start must not inject --host-reserve-mib without cache: {:?}",
+        spy.engine_options
+    );
+    assert!(
+        !spy.stderr.contains("NOTICE: the conversation cache is off"),
+        "direct Inkling start must suppress conversation_cache_notice: {}",
+        spy.stderr
+    );
+}

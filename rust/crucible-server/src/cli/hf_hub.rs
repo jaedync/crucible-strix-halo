@@ -653,21 +653,25 @@ pub fn check_snapshot(dir: &Path) -> Result<(), String> {
         path.strip_prefix(dir).is_ok_and(|p| p.components().all(|c| matches!(c, std::path::Component::Normal(_))))
             && nonempty(&path)
     };
-    let tokenizer = if caps.accepts_tiktoken_vocab || caps.accepts_compat_tokenizer_json {
-        use crucible_chat::tokenizer::{find_tiktoken_vocab, find_tokenizer_json};
-        let tiktoken = caps.accepts_tiktoken_vocab.then(|| find_tiktoken_vocab(dir)).flatten();
-        tiktoken.or_else(|| find_tokenizer_json(dir)).is_some_and(valid_rel_nonempty)
-    } else {
-        nonempty(&dir.join("tokenizer.json"))
-    };
+    let tiktoken = caps
+        .accepts_tiktoken_vocab
+        .then(|| crucible_chat::tokenizer::find_tiktoken_vocab(dir))
+        .flatten();
+    let tokenizer_path = tiktoken.or_else(|| {
+        if caps.accepts_compat_tokenizer_json {
+            crucible_chat::tokenizer::find_tokenizer_json(dir)
+        } else {
+            Some(dir.join("tokenizer.json"))
+        }
+    });
+    let tokenizer = tokenizer_path.is_some_and(valid_rel_nonempty);
     if !tokenizer {
         problems.push(
-            if caps.accepts_tiktoken_vocab {
-                "missing tokenizer.json, tokenizer-compat/tokenizer.json or a .tiktoken vocabulary"
-            } else if caps.accepts_compat_tokenizer_json {
-                "missing tokenizer.json or tokenizer-compat/tokenizer.json"
-            } else {
-                "missing tokenizer.json"
+            match (caps.accepts_compat_tokenizer_json, caps.accepts_tiktoken_vocab) {
+                (true, true) => "missing tokenizer.json, tokenizer-compat/tokenizer.json or a .tiktoken vocabulary",
+                (true, false) => "missing tokenizer.json or tokenizer-compat/tokenizer.json",
+                (false, true) => "missing tokenizer.json or a .tiktoken vocabulary",
+                (false, false) => "missing tokenizer.json",
             }
             .into(),
         );

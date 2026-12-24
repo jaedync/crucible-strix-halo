@@ -137,7 +137,7 @@ RUST_FAMILY_REF_CEILINGS: dict[str, int] = {
     'rust/crucible-server/src/cli/native_tokenizer.rs': 20,
     'rust/crucible-server/src/cli/nemochonk.rs': 2,
     'rust/crucible-server/src/cli/rpc_startup.rs': 7,
-    'rust/crucible-server/src/cli/run/config.rs': 2,
+    'rust/crucible-server/src/cli/run/config.rs': 1,
     'rust/crucible-server/src/cli/run/family_init.rs': 11,
     'rust/crucible-server/src/cli/run/runtime.rs': 3,
     'rust/crucible-server/src/cli/self_update.rs': 2,

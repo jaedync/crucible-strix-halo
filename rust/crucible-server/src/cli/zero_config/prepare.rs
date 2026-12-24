@@ -553,14 +553,6 @@ pub(super) fn prepare_for_backend(
         {
             inject_resolved_auto_fit(resolved, caps, &flags, &parsed, ple_host_active, &mut out, &mut notes);
         }
-    } else if flags.no_auto_fit
-        && !parsed.flag("serial")
-        && parsed.int("conversation_cache_mib").is_none()
-        && !caps.supports_conversation_cache
-        && family.uma_policy().recommends_layout
-    {
-        let insert_pos = usize::from(!out.is_empty());
-        out.splice(insert_pos..insert_pos, ["--conversation-cache-mib".into(), "0".into()]);
     }
 
     if offline_needs_no_update_check {
