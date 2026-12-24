@@ -1843,6 +1843,56 @@ static void CacheTurn(Glm5NextPagedKvManager& mgr, uint64_t id, const std::vecto
   mgr.ReleaseSequence(0, id, true);
 }
 
+// One turn whose 100 token prompt ends in an open thought. The model closes the thought at row 200 and answers up to row
+// 330. The commits follow the GPU session: the tokens of a pass are recorded first, and then its rows are committed.
+static void TestRoutedThoughtSharesNoAnswerRows() {
+  const auto tiny = MakeTinyConfig();
+  constexpr int kClose = 9;
+  constexpr size_t kPromptRows = 100, kCloseRow = 200, kRows = 330;
+  for (int think_k : {0, 1, tiny.geom.NativeTopK()}) {
+    const bool routed = think_k && think_k != tiny.geom.NativeTopK();
+    FakePagedStorage storage(tiny, 64, 1, 1, 2);
+    Glm5NextPagedKvManager mgr(tiny, storage, HostCacheOpts(64, 32ULL << 20));
+    sampling::Phases phases;
+    phases.in_thinking = true;
+    phases.think_end_id = kClose;
+    phases.think_moe_top_k = think_k;
+    const StateTenant tenant = PhaseTenant(kLocalTenant, phases);
+    SamplingState sampler({}, phases);
+    SharedRows shared;
+    auto ids = Tokens(kRows, 20);
+    ids[kCloseRow] = kClose;
+    const std::span<const int> all(ids);
+
+    CHECK(mgr.OpenSequence(0, 1, 1, tenant, all.first(kPromptRows), {}, 256, "auto", true).admitted);
+    mgr.MarkWrittenTokens(1, kPromptRows);
+    mgr.CanonicalizeCompletedBlocks(0, 1, kPromptRows / 64);
+    mgr.CaptureCheckpoint(0, 1, tenant, all.first(kPromptRows), {}, false);
+    for (size_t row = kPromptRows; row < kRows; ++row) {
+      sampler.Record(ids[row]);
+      shared.Note(sampler, tiny.geom, row);
+      if (row == kPromptRows) continue;
+      CHECK(mgr.CommitDecodeTokens(0, 1, all.subspan(row - 1, 1), shared.Cover(row), true, [](uint64_t) {}) ==
+            Glm5NextPagedKvManager::CommitOutcome::Ok);
+    }
+    const size_t written = kRows - 1;
+    mgr.CanonicalizeCompletedBlocks(0, 1, shared.Clamp(written) / 64);
+    if (shared.Cover(written)) mgr.CaptureCheckpoint(0, 1, tenant, all.first(written), {}, false);
+
+    const size_t shared_blocks = (routed ? kCloseRow : written) / 64;
+    for (size_t block = 0; block < written / 64; ++block) {
+      CHECK(mgr.Pool().HasPrefixKey(spill_test::BlockKey(all, block + 1, tenant)) == (block < shared_blocks));
+    }
+    mgr.ReleaseSequence(0, 1, true);
+    auto next = ids;
+    next.push_back(77);
+    const auto hit = mgr.OpenSequence(1, 2, 2, tenant, next, {}, 8, "auto", true);
+    CHECK(hit.admitted && hit.matched_tokens == (routed ? kPromptRows : written));
+    mgr.ReleaseSequence(1, 2, false);
+    mgr.Pool().CheckInvariants();
+  }
+}
+
 // G5: a hit on a full-grid checkpoint is a use. Every request resumes from the shared prefix, and each one also stores
 // a new checkpoint; the prefix must outlive them at the four-entry budget.
 static void TestSharedPrefixCheckpointSurvivesBurst() {
@@ -2138,6 +2188,7 @@ static void TestPrefillCheckpointsAndOrphanReleasePrune() {
 }
 
 int main() {
+  TestRoutedThoughtSharesNoAnswerRows();
   TestSharedPrefixCheckpointSurvivesBurst();
   TestOrphanedOffGridCheckpointPruning();
   TestPrefillCheckpointsAndOrphanReleasePrune();
