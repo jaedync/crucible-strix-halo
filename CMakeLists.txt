@@ -912,27 +912,31 @@ add_custom_command(
 )
 add_custom_target(crucible_plugin_glm5next DEPENDS "${CRUCIBLE_PLUGIN_GLM5NEXT_SO}")
 
-# Prefix reuse after a routed thought, on the real GLM session (built offline, run on the GPU host).
-add_hip_tu(test_glm5next_routed_thought_gpu_obj tests/glm5next/test_glm5next_routed_thought_gpu.hip TEST_GLM5NEXT_ROUTED_THOUGHT_GPU_OBJ)
-set(TEST_GLM5NEXT_ROUTED_THOUGHT_GPU_BIN "${CMAKE_BINARY_DIR}/bin/test_glm5next_routed_thought_gpu")
-add_custom_command(
-  OUTPUT "${TEST_GLM5NEXT_ROUTED_THOUGHT_GPU_BIN}"
-  COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/bin"
-  COMMAND "${HIPCC}" --offload-arch=${GPU_ARCH} --rocm-path=${ROCM_PATH}
-          "${TEST_GLM5NEXT_ROUTED_THOUGHT_GPU_OBJ}"
-          "${GLM5NEXT_FFI_OBJ}"
-          "${GLM5NEXT_KERNELS_OBJ}"
-          -Wl,--start-group
-          "$<TARGET_FILE:crucible_host>"
-          -Wl,--end-group
-          ${CRUCIBLE_LINK_RPATH} -pthread
-          -o "${TEST_GLM5NEXT_ROUTED_THOUGHT_GPU_BIN}"
-  DEPENDS test_glm5next_routed_thought_gpu_obj crucible_glm5next_ffi crucible_glm5next_kernels crucible_host
-          "${TEST_GLM5NEXT_ROUTED_THOUGHT_GPU_OBJ}" "${GLM5NEXT_FFI_OBJ}" "${GLM5NEXT_KERNELS_OBJ}"
-  COMMENT "LINK ${TEST_GLM5NEXT_ROUTED_THOUGHT_GPU_BIN}"
-  COMMAND_EXPAND_LISTS
-)
-add_custom_target(test_glm5next_routed_thought_gpu DEPENDS "${TEST_GLM5NEXT_ROUTED_THOUGHT_GPU_BIN}")
+# Prefix reuse after a routed thought and after a speculative turn end, on the real GLM session (built offline, run on
+# the GPU host).
+foreach(name routed_thought spec_checkpoint)
+  set(test "test_glm5next_${name}_gpu")
+  set(bin "${CMAKE_BINARY_DIR}/bin/${test}")
+  add_hip_tu(${test}_obj tests/glm5next/${test}.hip obj)
+  add_custom_command(
+    OUTPUT "${bin}"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/bin"
+    COMMAND "${HIPCC}" --offload-arch=${GPU_ARCH} --rocm-path=${ROCM_PATH}
+            "${obj}"
+            "${GLM5NEXT_FFI_OBJ}"
+            "${GLM5NEXT_KERNELS_OBJ}"
+            -Wl,--start-group
+            "$<TARGET_FILE:crucible_host>"
+            -Wl,--end-group
+            ${CRUCIBLE_LINK_RPATH} -pthread
+            -o "${bin}"
+    DEPENDS ${test}_obj crucible_glm5next_ffi crucible_glm5next_kernels crucible_host
+            "${obj}" "${GLM5NEXT_FFI_OBJ}" "${GLM5NEXT_KERNELS_OBJ}"
+    COMMENT "LINK ${bin}"
+    COMMAND_EXPAND_LISTS
+  )
+  add_custom_target(${test} DEPENDS "${bin}")
+endforeach()
 
 add_hip_tu(test_glm5next_vision_cache_gpu_obj tests/glm5next/test_glm5next_vision_cache_gpu.hip TEST_GLM5NEXT_VISION_CACHE_GPU_OBJ)
 set(TEST_GLM5NEXT_VISION_CACHE_GPU_BIN "${CMAKE_BINARY_DIR}/bin/test_glm5next_vision_cache_gpu")
