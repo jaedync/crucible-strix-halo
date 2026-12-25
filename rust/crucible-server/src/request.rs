@@ -153,6 +153,7 @@ pub struct Request {
     pub tool_choice: Value,
     pub parallel_tool_calls: bool,
     pub stop: Vec<String>,
+    pub ignore_eos: bool,
     pub crucible_metrics: bool,
     pub preserve_thinking: Option<bool>,
     pub thinking_budget: Option<i64>,
@@ -221,6 +222,7 @@ impl Request {
             tool_choice: Value::str("auto"),
             parallel_tool_calls: true,
             stop: vec![],
+            ignore_eos: false,
             crucible_metrics: false,
             preserve_thinking: None,
             thinking_budget: None,
@@ -387,6 +389,9 @@ impl Request {
             let bps = self.cache_breakpoints.iter().map(CacheBreakpoint::to_value).collect();
             d.insert("cache_breakpoints".into(), Value::List(bps));
         }
+        if self.ignore_eos {
+            d.insert("ignore_eos".into(), Value::Bool(true));
+        }
         Value::Dict(d)
     }
 
@@ -442,6 +447,7 @@ impl Request {
                     r.stop = crate::stop::validate_stop(Some(v)).map_err(|e| e.message)?;
                 }
                 "stop" => return Err(bad()),
+                "ignore_eos" => r.ignore_eos = boolean()?,
                 "crucible_metrics" => r.crucible_metrics = boolean()?,
                 "preserve_thinking" => r.preserve_thinking = if v.is_null() { None } else { Some(boolean()?) },
                 "thinking_budget" => r.thinking_budget = opt_int()?,

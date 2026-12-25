@@ -29,6 +29,7 @@ pub(crate) fn validate_with_recipe(
     let mut r = Request::new(kind, requested_name, 0, 0);
     let penalties = input.explicit_penalties()?;
     r.stop = crate::stop::validate_stop(body.get("stop"))?;
+    r.ignore_eos = boolean(controls.get("ignore_eos").or(Some(&Value::Bool(false))), "ignore_eos")?;
     r.ablate = ablation_mode(body, &mode, o)?;
     r.loop_passes = loop_passes(body, &mode, o)?;
     input.read_thinking(&mut r)?;
@@ -56,6 +57,9 @@ pub(crate) fn validate_with_recipe(
     input.read_think_moe(&mut r)?;
     if r.constraint.is_some() && r.top_logprobs != 0 {
         return Err(ApiError::param("logprobs is not supported with structured output.", "logprobs"));
+    }
+    if r.constraint.is_some() && r.ignore_eos {
+        return Err(ApiError::param("ignore_eos is not supported with structured output.", "ignore_eos"));
     }
     if choices > 1 {
         r.choice_seeds = choice_seeds(r.seed, choices, controls.contains_key("seed"));

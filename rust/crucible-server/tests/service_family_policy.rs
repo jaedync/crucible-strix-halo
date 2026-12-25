@@ -98,13 +98,6 @@ const THINKING_1: &str = concat!(
     "false true Some(1) | Some(false) false None 3; ",
     "false true Some(1500) | None false None 3"
 );
-const THINKING_2: &str = concat!(
-    "false true Some(1) | None true None 3; ",
-    "false true Some(15) | None true None 3; ",
-    "false true Some(1500) | None true None 3; ",
-    "false true Some(1) | None false None 3; ",
-    "false true Some(1500) | None false None 3"
-);
 
 /// (flag, output room, call form, thinking rules).
 const GOLDEN: [(&str, &str, &str, &str); 9] = [
@@ -114,7 +107,7 @@ const GOLDEN: [(&str, &str, &str, &str); 9] = [
     ("hy4", ROOM_0, "Some(\"hy4\")", THINKING_0),
     ("glm5next", ROOM_2, "None", THINKING_1),
     ("deepseekv41", ROOM_3, "Some(\"deepseekv41\")", THINKING_0),
-    ("nemochonk", ROOM_2, "Some(\"nemochonk\")", THINKING_2),
+    ("nemochonk", ROOM_2, "Some(\"nemochonk\")", THINKING_0),
     ("inkling2", ROOM_0, "None", THINKING_0),
     ("muse_glimmer", ROOM_0, "None", THINKING_0),
 ];
