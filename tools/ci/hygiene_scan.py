@@ -96,7 +96,10 @@ RULES: tuple[Rule, ...] = (
     ),
     Rule(
         "private-ipv6",
-        re.compile(r"(?<![0-9a-fA-F:])f[cd][0-9a-fA-F]{2}:[0-9a-fA-F:]*[0-9a-fA-F](?![0-9a-fA-F:/])"),
+        re.compile(
+            r"(?<![0-9a-f:])f[cd][0-9a-f]{2}:(?:[0-9a-f:]*[0-9a-f]|:)(?:/\d{1,3})?(?![0-9a-f:])",
+            re.IGNORECASE,
+        ),
         "private RFC 4193 IPv6 ULA address",
     ),
     Rule(
@@ -106,12 +109,17 @@ RULES: tuple[Rule, ...] = (
     ),
     Rule(
         "mdns-name",
-        re.compile(r"\b[a-z][a-z0-9-]{1,31}\.local\b", re.IGNORECASE),
+        re.compile(r"\b[a-z0-9][a-z0-9-]{0,62}\.local\b", re.IGNORECASE),
         "mDNS .local hostname",
     ),
     Rule(
         "email-address",
-        re.compile(r"\b[A-Za-z0-9._%+-]+@(?!example\.(?:com|org|net)\b|users\.noreply\.github\.com\b)[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"),
+        re.compile(
+            r"\b[A-Za-z0-9._%+-]+@(?!"
+            r"example\.(?:com|org|net)(?![A-Za-z0-9-]|\.[A-Za-z0-9-])"
+            r"|users\.noreply\.github\.com(?![A-Za-z0-9-]|\.[A-Za-z0-9-])"
+            r")[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"
+        ),
         "non-example email address",
     ),
 )

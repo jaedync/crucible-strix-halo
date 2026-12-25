@@ -49,13 +49,17 @@ class Fixture(unittest.TestCase):
     def tool(self, *args, **kw):
         return sh([sys.executable, "-I", str(TOOL), *args], **kw)
 
-    def stamp(self, binary, commit=COMMIT, dirty=0, sha=None, flags=None, drop=()):
+    def stamp(self, binary, commit=COMMIT, dirty=0, sha=None, flags=None, drop=(), kind=None):
         """The build-info file that the engine recipe writes next to the binary (tools/release_engine.py stamp)."""
         binary = Path(binary)
         if binary.exists():
             sha = sha or sha256_file(binary)
-            values = {**release_engine.DEFAULT_FLAGS, "hipcc_version": "HIP version: 7.2.0", **(flags or {})}
-            lines = [f"commit {commit}", f"dirty {dirty}", f"binary_sha256 {sha}"] + [f"{k} {v}" for k, v in values.items() if k not in drop]
+            lines = [f"commit {commit}", f"dirty {dirty}", f"binary_sha256 {sha}"]
+            if kind is not None:
+                lines.append(f"kind {kind}")
+            else:
+                values = {**release_engine.DEFAULT_FLAGS, "hipcc_version": "HIP version: 7.2.0", **(flags or {})}
+                lines += [f"{k} {v}" for k, v in values.items() if k not in drop]
             Path(str(binary) + ".build-info").write_text("\n".join(lines) + "\n")
 
     def release_args(self, binary, out, *more, commit=COMMIT):
@@ -82,11 +86,13 @@ class LibraryListTest(Fixture):
         r = sh([CC, *self.compiler_default, str(c), "-Wl,--no-as-needed", *flags, "-o", str(out)])
         self.assertEqual(r.returncode, 0, r.stderr)
 
-    def world(self, hip_needs="-lz", register_needs=None, with_register=True, engine_needs=()):
+    def world(self, hip_needs="-lz", register_needs=None, with_register=True, engine_needs=(), with_rpath=True):
         rocm = self.t / "rocm"
-        (rocm / "lib").mkdir(parents=True)
+        (rocm / "lib").mkdir(parents=True, exist_ok=True)
+        (rocm / ".info").mkdir(parents=True, exist_ok=True)
+        (rocm / ".info/version").write_text("10.2.0\n")
         extra = self.t / "extra"
-        extra.mkdir()
+        extra.mkdir(exist_ok=True)
         # a stand-in for libamdhip64: needs a system library, and (optionally) another ROCm library
         flags = ["-shared", "-fPIC", "-Wl,-soname,libamdhip64.so.7", hip_needs]
         if with_register:
@@ -97,8 +103,9 @@ class LibraryListTest(Fixture):
         hip = rocm / "lib/libamdhip64.so.7"
         self.cc(hip, "int hip_f(void){return 2;}", *flags)
         binary = self.t / "engine"
+        rpath_flags = [f"-Wl,-rpath,{rocm / 'lib'}"] if with_rpath else []
         self.cc(binary, "int hip_f(void); int main(void){return hip_f()>9;}", f"-L{rocm / 'lib'}", f"-l:{hip.name}",
-                "-lm", f"-Wl,-rpath,{rocm / 'lib'}", *(["-Wl,--no-as-needed", *engine_needs] if engine_needs else []))
+                "-lm", *rpath_flags, *(["-Wl,--no-as-needed", *engine_needs] if engine_needs else []))
         return binary, rocm
 
     def needs(self, binary, rocm, *more):
@@ -193,20 +200,24 @@ class LibraryListTest(Fixture):
         self.assertIn("ELF", r.stderr)
 
     def test_release_writes_two_files_that_agree(self):
-        binary, rocm = self.world()
+        binary, rocm = self.world(with_rpath=False)
         out = self.t / "dist"
         args = self.release_args(binary, out, "--rocm-path", str(rocm))
         plugin = self.t / "qwen4.so"
-        self.cc(plugin, "int q(void){return 0;}", "-shared", "-fPIC", "-lz")
+        self.cc(plugin, "int q(void){return 0;}", "-shared", "-fPIC")
+        self.stamp(plugin, commit=COMMIT, dirty=0, kind="plugin")
         args[args.index("--qwen4-plugin") + 1] = str(plugin)
         dsv41_plugin = self.t / "deepseekv41.so"
         self.cc(dsv41_plugin, "int dsv41(void){return 41;}", "-shared", "-fPIC")
+        self.stamp(dsv41_plugin, commit=COMMIT, dirty=0, kind="plugin")
         args[args.index("--deepseekv41-plugin") + 1] = str(dsv41_plugin)
         nemo_plugin = self.t / "nemochonk.so"
         self.cc(nemo_plugin, "int nemo(void){return 5;}", "-shared", "-fPIC")
+        self.stamp(nemo_plugin, commit=COMMIT, dirty=0, kind="plugin")
         args[args.index("--nemochonk-plugin") + 1] = str(nemo_plugin)
         muse_plugin = self.t / "muse_glimmer.so"
         self.cc(muse_plugin, "int muse(void){return 7;}", "-shared", "-fPIC")
+        self.stamp(muse_plugin, commit=COMMIT, dirty=0, kind="plugin")
         args[args.index("--muse_glimmer-plugin") + 1] = str(muse_plugin)
         r = self.tool(*args)
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -233,8 +244,87 @@ class LibraryListTest(Fixture):
         self.assertEqual(manifest["build_info"]["commit"], COMMIT)
         self.assertEqual(manifest["glibc_floor"], release_engine.version_floors(binary)["glibc_min"])
         self.assertIn("glibcxx_floor", manifest)
-        self.assertEqual(manifest["needs_extra"], ["libz.so.1"])
-        self.assertEqual(manifest["rocm_needs"], ["libzstd.so.1"])
+        self.assertEqual(manifest["needs_extra"], [])
+        self.assertEqual(manifest["rocm_needs"], ["libz.so.1", "libzstd.so.1"])
+
+    def test_release_refuses_dirty_missing_or_wrong_build_info_on_any_plugin_or_server(self):
+        binary, rocm = self.world(with_rpath=False)
+        plugin = self.t / "qwen4_checked.so"
+        self.cc(plugin, "int q(void){return 0;}", "-shared", "-fPIC")
+        args = self.release_args(binary, self.t / "dist_missing_qwen4", "--rocm-path", str(rocm))
+        args[args.index("--qwen4-plugin") + 1] = str(plugin)
+        # Missing qwen4 build-info must fail.
+        r = self.tool(*args)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("build-info", r.stderr)
+        # Dirty qwen4 build-info must fail.
+        self.stamp(plugin, commit=COMMIT, dirty=1, kind="plugin")
+        r = self.tool(*args)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("local changes", r.stderr)
+        # Clean qwen4 passes plugin check, then missing server build-info must fail.
+        self.stamp(plugin, commit=COMMIT, dirty=0, kind="plugin")
+        server = self.t / "server_checked"
+        shutil.copy2(binary, server)
+        args[args.index("--server-binary") + 1] = str(server)
+        r = self.tool(*args)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("build-info", r.stderr)
+        # Clean server stamp allows release to succeed.
+        self.stamp(server, commit=COMMIT, dirty=0, kind="server")
+        r = self.tool(*args)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_release_fails_closed_on_missing_rocm_version_and_supports_core_fallback(self):
+        binary, rocm = self.world(with_rpath=False)
+        (rocm / ".info/version").unlink()
+        # Missing .info/version must fail closed.
+        r = self.tool(*self.release_args(binary, self.t / "dist_no_rocm_ver", "--rocm-path", str(rocm)))
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("ROCm", r.stderr)
+        # core-10.2/.info/version fallback with wrong version must fail.
+        core_info = rocm / "core-10.2/.info"
+        core_info.mkdir(parents=True)
+        (core_info / "version").write_text("7.2.0\n")
+        r = self.tool(*self.release_args(binary, self.t / "dist_bad_core_ver", "--rocm-path", str(rocm)))
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("7.2.0", r.stderr)
+        # core-10.2/.info/version fallback with 10.2.0 passes.
+        (core_info / "version").write_text("10.2.0\n")
+        r = self.tool(*self.release_args(binary, self.t / "dist_ok_core_ver", "--rocm-path", str(rocm)))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_release_refuses_rpath_needs_extra_and_elf_ceiling_violations(self):
+        # 1. Embedded RPATH must be refused during release.
+        binary_rpath, rocm = self.world(with_rpath=True)
+        r = self.tool(*self.release_args(binary_rpath, self.t / "dist_rpath", "--rocm-path", str(rocm)))
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertRegex(r.stderr, r"RPATH|RUNPATH")
+        # 2. Non-empty needs_extra must be refused during release.
+        binary, rocm2 = self.world(with_rpath=False)
+        extra_plugin = self.t / "extra_z.so"
+        self.cc(extra_plugin, "int z(void){return 0;}", "-shared", "-fPIC", "-lz")
+        self.stamp(extra_plugin, commit=COMMIT, dirty=0, kind="plugin")
+        args = self.release_args(binary, self.t / "dist_extra", "--rocm-path", str(rocm2))
+        args[args.index("--qwen4-plugin") + 1] = str(extra_plugin)
+        r = self.tool(*args)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("libz.so.1", r.stderr)
+        # 3. Direct ceiling check for glibc > 2.36, GLIBC_PRIVATE, GLIBC_3.0, GLIBCXX > 3.4.30, CXXABI > 1.3.13.
+        release_engine.check_elf_ceilings(
+            "ok.so",
+            {"glibc_min": "2.36", "glibcxx_min": "3.4.30", "cxxabi_min": "1.3.13", "forbidden_glibc": []},
+        )
+        for bad in (
+            {"glibc_min": "2.37", "glibcxx_min": "3.4.30", "cxxabi_min": "1.3.13", "forbidden_glibc": []},
+            {"glibc_min": "2.34", "glibcxx_min": "3.4.31", "cxxabi_min": "1.3.13", "forbidden_glibc": []},
+            {"glibc_min": "2.34", "glibcxx_min": "3.4.30", "cxxabi_min": "1.3.14", "forbidden_glibc": []},
+            {"glibc_min": "2.34", "glibcxx_min": "", "cxxabi_min": "", "forbidden_glibc": ["GLIBC_PRIVATE"]},
+            {"glibc_min": "2.34", "glibcxx_min": "", "cxxabi_min": "", "forbidden_glibc": ["GLIBC_3.0"]},
+        ):
+            with self.subTest(bad=bad):
+                with self.assertRaises(release_engine.Refusal):
+                    release_engine.check_elf_ceilings("bad.so", bad)
 
     def test_release_requires_every_plugin_argument(self):
         binary, rocm = self.world()
@@ -250,7 +340,7 @@ class LibraryListTest(Fixture):
                 self.assertFalse((self.t / "dist").exists())
 
     def test_release_is_reproducible(self):
-        binary, rocm = self.world()
+        binary, rocm = self.world(with_rpath=False)
         a, b = self.t / "a", self.t / "b"
         for d in (a, b):
             self.assertEqual(self.tool(*self.release_args(binary, d, "--rocm-path", str(rocm))).returncode, 0)
@@ -276,7 +366,7 @@ class LibraryListTest(Fixture):
         return proc, sys_dir, shims
 
     def test_the_release_files_install_with_install_sh(self):
-        binary, rocm = self.world()
+        binary, rocm = self.world(with_rpath=False)
         out = self.t / "dist"
         self.assertEqual(self.tool(*self.release_args(binary, out, "--rocm-path", str(rocm))).returncode, 0)
         src = self.t / "src"
@@ -694,7 +784,11 @@ class EngineReleaseRecordTest(unittest.TestCase):
             "glibcxx_floor": "",
             "needs_extra": [],
             "rocm_needs": ["libamdhip64.so.7"],
-            "build_info": {},
+            "build_info": {
+                "commit": "c" * 40,
+                "dirty": "0",
+                "binary_sha256": members["libcrucible_flashnext.so"]["sha256"],
+            },
             "members": members,
         }
         self.write(rec)
