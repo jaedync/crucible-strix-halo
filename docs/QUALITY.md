@@ -2,25 +2,6 @@
 
 How much of the 16-bit model each weight file keeps. Speed is in [Results](RESULTS.md).
 
-## Mistral 5 Nano (NemoChonk Nano)
-
-As of `v0.58.0` (`#387`), the 28 target `layers.*.routed_expert_down_proj` matrices use `Q8_G64` panel layout instead of `Q5_G32`.
-On Radeon 8060S across `3,277` held-out tokens (`full-k54` against exact MXFP8/BF16 reference):
-
-- Overall KL divergence dropped `19.27%`.
-- Bottom-10% fork-token KL divergence dropped `18.76%`.
-- Bottom-5% fork-token KL divergence dropped `20.36%`.
-
-See [NEMOCHONK_DESIGN.md](NEMOCHONK_DESIGN.md) for the weight precision layout and numerical contract.
-
-## Other model families and abliterated sidecars
-
-- [Muse-Glimmer-1.5-30B](models/muse-glimmer.md): `CRUCIBLE_EXACT=1` `0` ULP parity and default fast-mode KL (`<= 7.98e-5`, `100%` top-1 match).
-- [GLM-5.3-Flash](models/glm5.md): EXL3 pack options (`2.60 bpw` and `91 GB` `2.32 bpw`).
-- [DeepSeek-V4.1-Flash](models/deepseek.md): EXL3 pack options (`1.68`, `1.60`, and `1.55 bpw`).
-- [Inkling-2-Mini](models/inkling2.md): native, `sage409`, and `5.10 bpw` packs and detector-gated ablation receipts.
-- [ABLITERATED.md](ABLITERATED.md): detector-gated sidecar quality and harmless-prompt KL controls.
-
 ## Qwen4-35B-A3B
 
 For Qwen4-35B-A3B (`FP8`, `EXL3 5.05 bpw`, and `EXL3 4.08 bpw`) measured against the BF16 gold reference with
