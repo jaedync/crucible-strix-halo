@@ -106,10 +106,39 @@ int main() {
   assert(PrefillLaunchSetting("8192+128", 4096) == 8192);
   assert(PrefillJoinSetting("8192+128", 4096) == 128);
   assert(PrefillJoinSetting("16384+4095", 4096) == 4095);
-  assert(PrefillJoinSetting(nullptr, 4096) == kDefaultPrefillJoinRows);
+  assert(kDefaultPrefillJoinRows == 3584);
+  assert(PrefillJoinSetting(nullptr, 4096) == 3584);
   assert(PrefillJoinSetting(nullptr, 2048) == 0 && PrefillJoinSetting(nullptr, 0) == 0);  // other grids: no join
-  assert(PrefillLaunchSetting(nullptr, 4096) + PrefillJoinSetting(nullptr, 4096) ==
-         kDefaultPrefillLaunchRows + kDefaultPrefillJoinRows);
+  assert(PrefillLaunchSetting(nullptr, 4096) + PrefillJoinSetting(nullptr, 4096) == 19968);
+  assert(PrefillRoomRows(kDefaultPrefillLaunchRows, kDefaultPrefillJoinRows) == 19968);
+  // 16.5K..19.9K prompts (including the 17,954-token 16K sweep prompt) merge into 1 default launch;
+  // 19,969 splits into 2 launches; 32K (35,863) merges into 2 launches instead of 3.
+  auto default_launches = [](size_t end) {
+    const auto points = Points(end);
+    std::vector<int> rows;
+    for (size_t at = 0; at < end;) {
+      PrefillJoinInput in;
+      in.at = at;
+      in.end = end;
+      in.step = kDefaultPrefillLaunchGrid;
+      in.launch = kDefaultPrefillLaunchRows;
+      in.join = kDefaultPrefillJoinRows;
+      in.first = After(points, at);
+      in.second = in.first == SIZE_MAX ? SIZE_MAX : After(points, in.first);
+      in.cut = true;
+      in.warm = SIZE_MAX;
+      const auto plan = PrefillJoinPlan(in);
+      assert(plan.rows > 0);
+      rows.push_back(plan.rows);
+      at += size_t(plan.rows);
+    }
+    return rows;
+  };
+  assert((default_launches(16513) == std::vector<int>{16513}));
+  assert((default_launches(17954) == std::vector<int>{17954}));
+  assert((default_launches(19968) == std::vector<int>{19968}));
+  assert((default_launches(19969) == std::vector<int>{16384, 3585}));
+  assert((default_launches(35863) == std::vector<int>{16384, 19479}));
   assert(PrefillJoinSetting("8192", 4096) == 0);
   assert(PrefillJoinSetting("4096", 4096) == 0);
   for (const char* bad : {"8192+", "8192+0", "8192+-5", "8192++5", "8192+4096", "4096+128", "32768+1", "8192+12x",

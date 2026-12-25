@@ -594,6 +594,58 @@ pub fn has_ple_sidecar(checkpoint: &Path) -> bool {
 }
 
 const INKLING_HEAD: &str = "model.llm.unembed.trellis";
+const EMBED_TOKENS_WEIGHT: &str = "model.language_model.embed_tokens.weight";
+const EMBED_TOKENS_TRELLIS: &str = "model.language_model.embed_tokens.trellis";
+const MTP_Q_PROJ_TRELLIS: &str = "mtp.layers.0.self_attn.q_proj.trellis";
+const MTP_Q_PROJ_WEIGHT: &str = "mtp.layers.0.self_attn.q_proj.weight";
+const MTP_EXPERT0_SCALE: &str = "mtp.layers.0.mlp.experts.0.gate_proj.weight_scale_inv";
+
+fn header_is_mtp_fp8(header: &Dict) -> bool {
+    !header.contains_key(MTP_Q_PROJ_TRELLIS)
+        && (header.contains_key(MTP_Q_PROJ_WEIGHT) || header.contains_key(MTP_EXPERT0_SCALE))
+}
+
+fn inspect_mtp4_sidecar(path: &Path) -> Option<bool> {
+    let (_, Value::Dict(header)) = super::mtp_fetch::read_safetensors_header(path)? else { return None };
+    Some(header_is_mtp_fp8(&header))
+}
+
+/// Extra GPU bytes beyond on-disk EXL3 `embed_tokens.trellis` when `EmbedTrellisW`
+/// (`engine/model/flashnext/model.h`) decodes trellis rows into BF16 `[vocab, hidden]`.
+/// Fallback for index-only preflight uses K=6 (`776` I16 words/row on Qwen4:
+/// `1,017,118,720 - 385,392,640 = 631,726,080` bytes = `+631.7 MB` / `+602.5 MiB`).
+pub(super) const fn embed_trellis_default_extra_bytes(hidden: u64) -> u64 {
+    const VOCAB: u64 = 248_320;
+    const DEFAULT_K: u64 = 6;
+    let groups = hidden.div_ceil(256);
+    let row_words = groups * (1 + 16 * DEFAULT_K);
+    (VOCAB * hidden * 2).saturating_sub(VOCAB * row_words * 2)
+}
+
+fn embed_trellis_extra_from_header(header: &Dict, hidden: u64) -> Option<u64> {
+    if header.contains_key(EMBED_TOKENS_WEIGHT) {
+        return Some(0);
+    }
+    let tensor = header.get(EMBED_TOKENS_TRELLIS)?;
+    if tensor.get("dtype").and_then(Value::as_str) != Some("I16") {
+        return None;
+    }
+    let Value::List(shape) = tensor.get("shape")? else { return None };
+    let [Value::Int(vocab), Value::Int(row_words)] = shape.as_slice() else { return None };
+    if *vocab <= 0 || *row_words <= 0 {
+        return None;
+    }
+    let vocab = *vocab as u64;
+    let row_words = *row_words as u64;
+    let bf16_bytes = vocab.saturating_mul(hidden).saturating_mul(2);
+    let trellis_bytes = vocab.saturating_mul(row_words).saturating_mul(2);
+    Some(bf16_bytes.saturating_sub(trellis_bytes))
+}
+
+fn embed_trellis_extra_bytes(path: &Path, hidden: u64) -> Option<u64> {
+    let (_, Value::Dict(header)) = super::mtp_fetch::read_safetensors_header(path)? else { return None };
+    embed_trellis_extra_from_header(&header, hidden)
+}
 
 // The device accepts only the Mini engine-order K6 shape. The index alone does not encode K.
 fn inkling_screen_shape(path: &Path) -> Option<bool> {
@@ -710,10 +762,15 @@ struct WeightScan {
     counted_mtp4: bool,
     counted_vision_k6: bool,
     has_mtp: bool,
+    mtp_has_trellis: bool,
     exl3: bool,
     /// The Inkling head screen is on: look for its tensor.
     check_inkling_head: bool,
     inkling_exl3_head: bool,
+    /// QSA EXL3 checkpoints decode `embed_tokens.trellis` into BF16 in GPU memory (`EmbedTrellisW`).
+    qsa_embed_hidden: Option<u64>,
+    has_embed_weight: bool,
+    embed_trellis_extra_bytes: u64,
     pack: MoePack,
 }
 
@@ -755,9 +812,9 @@ impl WeightScan {
         self.exl3 = wm.contains_key("model.language_model.layers.0.linear_attn.in_proj_qkv.trellis");
         self.pack.native_fp8 =
             !self.exl3 && wm.contains_key("model.language_model.layers.0.linear_attn.in_proj_qkv.weight");
-        self.pack.mtp_fp8 = !wm.contains_key("mtp.layers.0.self_attn.q_proj.trellis")
-            && (wm.contains_key("mtp.layers.0.self_attn.q_proj.weight")
-                || wm.contains_key("mtp.layers.0.mlp.experts.0.gate_proj.weight_scale_inv"));
+        self.mtp_has_trellis = wm.contains_key(MTP_Q_PROJ_TRELLIS);
+        self.pack.mtp_fp8 = header_is_mtp_fp8(wm);
+        self.has_embed_weight = wm.contains_key(EMBED_TOKENS_WEIGHT);
         let mut shards = BTreeMap::<&str, Vec<&str>>::new();
         let mut rank_shards = BTreeSet::new();
         let mut projections = 0u64;
@@ -781,6 +838,12 @@ impl WeightScan {
             if self.check_inkling_head && k == INKLING_HEAD {
                 // Reserve conservatively when only the index is present during preflight.
                 self.inkling_exl3_head = inkling_screen_shape(&checkpoint.join(name)).unwrap_or(true);
+            }
+            if !self.pack.native_fp8 && !self.has_embed_weight && k == EMBED_TOKENS_TRELLIS {
+                if let Some(hidden) = self.qsa_embed_hidden {
+                    self.embed_trellis_extra_bytes = embed_trellis_extra_bytes(&checkpoint.join(name), hidden)
+                        .unwrap_or_else(|| embed_trellis_default_extra_bytes(hidden));
+                }
             }
             if sizing == UmaSizing::Glm && super::glm5next_fit::is_kda_projection(k) {
                 rank_shards.insert(name);
@@ -849,6 +912,18 @@ impl WeightScan {
             {
                 if self.check_inkling_head && !self.inkling_exl3_head {
                     self.inkling_exl3_head = inkling_screen_shape(&entry.path()).unwrap_or(false);
+                }
+                if let Some(hidden) = self.qsa_embed_hidden {
+                    if !self.has_embed_weight {
+                        if let Some(extra) = embed_trellis_extra_bytes(&entry.path(), hidden) {
+                            if extra == 0 {
+                                self.has_embed_weight = true;
+                                self.embed_trellis_extra_bytes = 0;
+                            } else {
+                                self.embed_trellis_extra_bytes = extra;
+                            }
+                        }
+                    }
                 }
                 // Follow symlinks (HF hub snapshots symlink to ../../blobs/<oid>).
                 self.add_file(&entry.path());
@@ -919,13 +994,19 @@ fn measure_storage(
     // Only families with a PLE n-gram table charge PLE sidecar bytes.
     let ple_bytes = if caps.has_ple_table { ple_sidecar_bytes(checkpoint).unwrap_or(0) } else { 0 };
     let screen_on = !exact && head_screen != "0";
-    let mut scan =
-        WeightScan { check_inkling_head: sizing == UmaSizing::Inkling && screen_on, ..WeightScan::default() };
+    let mut scan = WeightScan {
+        check_inkling_head: sizing == UmaSizing::Inkling && screen_on,
+        qsa_embed_hidden: (sizing == UmaSizing::Qsa).then_some(policy.qsa_head_screen_hidden).flatten(),
+        ..WeightScan::default()
+    };
     scan.read_index(checkpoint, sizing, &mut configs, window, modes)?;
     if scan.weights_bytes == 0 {
         scan.add_folder(checkpoint, sizing, vision);
     } else {
         scan.add_unindexed_sidecars(checkpoint, vision && caps.kv_pool == KvPoolKind::QsaPaged);
+    }
+    if scan.weights_bytes != 0 && !scan.pack.native_fp8 && !scan.has_embed_weight {
+        scan.weights_bytes = scan.weights_bytes.saturating_add(scan.embed_trellis_extra_bytes);
     }
     // ResolveQsaPoolBf16: exact mode wins. Unknown formats retain a conservative FP32 budget.
     let pool_bf16 = !exact && (pool == "1" || (matches!(pool, "" | "auto") && scan.exl3));
@@ -955,7 +1036,17 @@ fn measure_storage(
         mtp_window: window,
     };
     let mut pack = scan.pack;
-    pack.mtp_fp8 |= scan.counted_mtp4 || checkpoint.join("mtp4.safetensors").is_file();
+    let mtp4_path = checkpoint.join("mtp4.safetensors");
+    if mtp4_path.is_file() {
+        // Match weight_validation.h: mtp4.safetensors replaces the full mtp.* prefix.
+        // Inspect tensor keys instead of assuming FP8 solely from the filename (turboderp uses
+        // mtp4.safetensors for EXL3 K4 trellis MTP). Fail closed only when the header cannot be parsed
+        // and the index did not already declare EXL3 MTP in mtp4.safetensors.
+        pack.mtp_fp8 = match inspect_mtp4_sidecar(&mtp4_path) {
+            Some(is_fp8) => is_fp8,
+            None => !scan.counted_mtp4 || !scan.mtp_has_trellis,
+        };
+    }
     Ok((footprint, storage, pack))
 }
 
@@ -1923,6 +2014,72 @@ mod tests {
         let after = measure_checkpoint_with(&dir, true);
         assert_eq!(after.weights_bytes, 4096 + 2048);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn turboderp_mtp4_key_inspection_and_embed_trellis_expansion() {
+        let write_header_shard = |path: &Path, header: &str| {
+            let mut data = (header.len() as u64).to_le_bytes().to_vec();
+            data.extend_from_slice(header.as_bytes());
+            fs::write(path, data).unwrap();
+        };
+
+        // 1. turboderp 4.17bpw_h5_ng8: EXL3 mtp4.safetensors + K6 embed_tokens.trellis ([248320, 776]).
+        let tmp = TempDir::new("crucible-uma-turboderp");
+        let dir = &tmp.0;
+        fs::write(dir.join("config.json"), r#"{"model_type":"qwen4_moe","hidden_size":2048}"#).unwrap();
+        let embed_hdr = r#"{"model.language_model.embed_tokens.trellis":{"dtype":"I16","shape":[248320,776]},"model.language_model.layers.0.linear_attn.in_proj_qkv.trellis":{"dtype":"I16","shape":[128,512,128]}}"#;
+        let mtp4_exl3_hdr = r#"{"mtp.layers.0.self_attn.q_proj.trellis":{"dtype":"I16","shape":[128,512,64]}}"#;
+        write_header_shard(&dir.join("model-00001.safetensors"), embed_hdr);
+        write_header_shard(&dir.join("mtp4.safetensors"), mtp4_exl3_hdr);
+        let shard1_len = fs::metadata(dir.join("model-00001.safetensors")).unwrap().len();
+        let mtp4_len = fs::metadata(dir.join("mtp4.safetensors")).unwrap().len();
+        fs::write(
+            dir.join("model.safetensors.index.json"),
+            r#"{"weight_map":{"model.language_model.embed_tokens.trellis":"model-00001.safetensors","model.language_model.layers.0.linear_attn.in_proj_qkv.trellis":"model-00001.safetensors","mtp.layers.0.self_attn.q_proj.trellis":"mtp4.safetensors"}}"#,
+        )
+        .unwrap();
+
+        let (fp, _, moe) = measure_checkpoint_for_run(dir, 0, None, MoeFit::default(), false, None).unwrap();
+        assert!(!moe.pack.native_fp8);
+        assert!(!moe.pack.mtp_fp8, "EXL3 mtp4.safetensors must not charge false FP8 MTP scratch");
+        // EmbedTrellisW expands 248320*776*2 (385,392,640 B) -> 248320*2048*2 (1,017,118,720 B): +631,726,080 B.
+        let expected_embed_extra = 248_320u64 * (2048 - 776) * 2;
+        assert_eq!(expected_embed_extra, 631_726_080);
+        assert_eq!(fp.weights_bytes, shard1_len + mtp4_len + expected_embed_extra);
+
+        // 2. Index-only preflight with missing mtp4.safetensors + missing embed shard uses index keys & K6 fallback.
+        fs::remove_file(dir.join("mtp4.safetensors")).unwrap();
+        fs::remove_file(dir.join("model-00001.safetensors")).unwrap();
+        fs::write(
+            dir.join("model.safetensors.index.json"),
+            r#"{"metadata":{"total_size":20000000000},"weight_map":{"model.language_model.embed_tokens.trellis":"model-00001.safetensors","model.language_model.layers.0.linear_attn.in_proj_qkv.trellis":"model-00001.safetensors","mtp.layers.0.self_attn.q_proj.trellis":"mtp4.safetensors"}}"#,
+        )
+        .unwrap();
+        let (fp_idx, _, moe_idx) = measure_checkpoint_for_run(dir, 0, None, MoeFit::default(), false, None).unwrap();
+        assert!(!moe_idx.pack.mtp_fp8);
+        assert_eq!(fp_idx.weights_bytes, 20_000_000_000 + expected_embed_extra);
+
+        // 3. Official Dec 7 1207 BF16/FP8 mtp4.safetensors dropped over an EXL3 index MUST set mtp_fp8 = true.
+        let mtp4_fp8_hdr = r#"{"mtp.layers.0.self_attn.q_proj.weight":{"dtype":"BF16","shape":[8192,2048]},"mtp.layers.0.mlp.experts.0.gate_proj.weight_scale_inv":{"dtype":"F32","shape":[4,16]}}"#;
+        write_header_shard(&dir.join("mtp4.safetensors"), mtp4_fp8_hdr);
+        let (_, _, moe_fp8) = measure_checkpoint_for_run(dir, 0, None, MoeFit::default(), false, None).unwrap();
+        assert!(moe_fp8.pack.mtp_fp8, "BF16/FP8 mtp4.safetensors must charge FP8 MTP scratch");
+
+        // 4. K4 embed_tokens.trellis ([248320, 520]) computes exact K4 delta; embed_tokens.weight adds 0.
+        let tmp_k4 = TempDir::new("crucible-uma-embed-k4");
+        let d4 = &tmp_k4.0;
+        fs::write(d4.join("config.json"), r#"{"model_type":"qwen4_moe","hidden_size":2048}"#).unwrap();
+        let k4_hdr = r#"{"model.language_model.embed_tokens.trellis":{"dtype":"I16","shape":[248320,520]}}"#;
+        write_header_shard(&d4.join("model.safetensors"), k4_hdr);
+        let k4_len = fs::metadata(d4.join("model.safetensors")).unwrap().len();
+        let fp_k4 = measure_checkpoint_with(d4, true);
+        assert_eq!(fp_k4.weights_bytes, k4_len + 248_320u64 * (2048 - 520) * 2);
+
+        let weight_hdr = r#"{"model.language_model.embed_tokens.weight":{"dtype":"BF16","shape":[248320,2048]},"model.language_model.embed_tokens.trellis":{"dtype":"I16","shape":[248320,776]}}"#;
+        write_header_shard(&d4.join("model.safetensors"), weight_hdr);
+        let w_len = fs::metadata(d4.join("model.safetensors")).unwrap().len();
+        assert_eq!(measure_checkpoint_with(d4, true).weights_bytes, w_len);
     }
 
     #[test]

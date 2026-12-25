@@ -66,7 +66,7 @@ impl Stage<'_> {
             }
         }
         if grid == 4096 {
-            16_384 + if self.qwen4 { 128 } else { 3584 }
+            16_384 + 3584
         } else {
             grid
         }
@@ -174,8 +174,8 @@ mod tests {
         assert_eq!(qwen.extra(None, 8), 0);
         assert_eq!(flash.extra(None, 10), 0);
         assert_eq!(qwen.extra(None, 7), 0);
-        assert_eq!(qwen.extra(None, 9), 1_072_096);
-        assert_eq!(qwen.extra(Some(4096), 32), 3_240_783_104);
+        assert_eq!(qwen.extra(None, 9), 1_295_360);
+        assert_eq!(qwen.extra(Some(4096), 32), 3_985_793_024);
         // Tile/PC kernels support dynamic top_k, so k=9 stays on the tile plain cap and fits in PlanAttention.
         assert_eq!(flash.extra(None, 9), 0);
         assert_eq!(flash.extra(None, 32), 4_937_984_000);
@@ -192,20 +192,20 @@ mod tests {
             (Some(513), 1, 571_715_320, 622_518_480),
             (Some(513), 32, 572_154_616, 623_067_600),
             (Some(2048), 16, 542_503_936, 491_457_792),
-            (None, 1, 428_371_200, 432_908_288),
-            (None, 16, 1_208_642_816, 1_660_135_424),
-            (None, 32, 3_643_436_288, 5_340_637_184),
+            (None, 1, 433_741_824, 432_908_288),
+            (None, 16, 1_444_044_800, 1_660_135_424),
+            (None, 32, 4_388_446_208, 5_340_637_184),
         ] {
             assert_eq!(qwen.extra(prefill, stock), q_bytes);
             assert_eq!(flash.extra(prefill, stock), f_bytes);
         }
-        assert_eq!(qwen.extra(None, 7), 428_371_200);
+        assert_eq!(qwen.extra(None, 7), 433_741_824);
         assert_eq!(flash.extra(None, 9), 432_908_288);
-        assert_eq!(Stage { native_fp8: true, ..qwen }.extra(None, 8), 197_657_856);
-        assert_eq!(Stage { mtp_fp8: true, ..qwen }.extra(None, 8), 430_338_816);
-        assert_eq!(Stage { exact_split: true, ..qwen }.extra(None, 16), 2_186_833_152);
-        assert_eq!(Stage { unfused: true, ..qwen }.extra(None, 16), 1_544_711_424);
-        assert_eq!(Stage { legacy: true, ..qwen }.extra(None, 16), 1_208_618_240);
+        assert_eq!(Stage { native_fp8: true, ..qwen }.extra(None, 8), 58_103_808);
+        assert_eq!(Stage { mtp_fp8: true, ..qwen }.extra(None, 8), 435_709_440);
+        assert_eq!(Stage { exact_split: true, ..qwen }.extra(None, 16), 2_560_253_952);
+        assert_eq!(Stage { unfused: true, ..qwen }.extra(None, 16), 1_794_269_184);
+        assert_eq!(Stage { legacy: true, ..qwen }.extra(None, 16), 1_444_020_224);
         assert_eq!(Stage { launch: Some("8192+33"), ..qwen }.extra(None, 16), 644_182_328);
     }
 
@@ -227,21 +227,21 @@ mod tests {
     #[test]
     fn storage_and_dispatch_modes_change_the_native_baseline() {
         let qwen = Stage { qwen4: true, ..Stage::default() };
-        assert_eq!(Stage { native_fp8: true, ..qwen }.extra(None, 16), 1_774_933_760);
-        assert_eq!(Stage { mtp_fp8: true, ..qwen }.extra(None, 16), 789_500_160);
-        assert_eq!(Stage { exact_split: true, ..qwen }.extra(None, 16), 1_767_034_624);
-        assert_eq!(Stage { unfused: true, ..qwen }.extra(None, 16), 1_124_912_896);
-        assert_eq!(Stage { legacy: true, ..qwen }.extra(None, 16), 788_836_096);
+        assert_eq!(Stage { native_fp8: true, ..qwen }.extra(None, 16), 2_145_880_064);
+        assert_eq!(Stage { mtp_fp8: true, ..qwen }.extra(None, 16), 1_021_321_728);
+        assert_eq!(Stage { exact_split: true, ..qwen }.extra(None, 16), 2_136_875_008);
+        assert_eq!(Stage { unfused: true, ..qwen }.extra(None, 16), 1_370_890_240);
+        assert_eq!(Stage { legacy: true, ..qwen }.extra(None, 16), 1_020_657_664);
     }
 
     #[test]
     fn prime_stage_and_tile_cap_match_stage_plan_byte_for_byte() {
         let qwen = Stage { qwen4: true, batch: true, ..Stage::default() };
         let flash = Stage { batch: true, ..Stage::default() };
-        // Qwen4 default 16384+128 launch: kPhasePrimePrefillRows=12288 fits PlanAttention (1723 MiB) with 0 extra bytes
-        // on tile packs, and grows by +148,242,432 B on native_fp8 (moe_all_tile=false).
-        assert_eq!(qwen.extra(None, 8), 428_371_200);
-        assert_eq!(Stage { native_fp8: true, ..qwen }.extra(None, 8), 197_657_856);
+        // Qwen4 default 16384+3584 launch (19,968 room rows): kPhasePrimePrefillRows=12288 fits PlanAttention
+        // with 0 extra stage arena bytes on tile packs, and 58,103,808 B on native_fp8 (moe_all_tile=false).
+        assert_eq!(qwen.extra(None, 8), 433_741_824);
+        assert_eq!(Stage { native_fp8: true, ..qwen }.extra(None, 8), 58_103_808);
         // Qwen4 4096 launch: kPhaseTileMaxTopK=16 plain_slots adds +11.9 MiB (12,447,744 B) over PlanAttention.
         assert_eq!(Stage { launch: Some("4096"), ..qwen }.extra(Some(4096), 8), 430_203_904);
         // Flash-Next 4096 launch: kPhaseTileMaxTopK=16 fits inside PlanAttention with 0 extra stage arena bytes.
