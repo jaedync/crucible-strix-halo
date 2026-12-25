@@ -1,0 +1,16 @@
+id: py-noqa
+language: python
+severity: warning
+message: "A blanket `# noqa` disables all lint checks on this line, or `ast-grep-ignore` hides code from the slop ratchet."
+note: "Fix the finding, or name the exact rule code (`# noqa: E402`). Do not suppress ast-grep rules inline."
+metadata:
+  family: checker-off
+  precision: high
+  overlap: { ruff: [PGH004, RUF100] }
+rule:
+  kind: comment
+  any:
+    - regex: '(^|[^a-zA-Z0-9_-])ast-grep-ignore\b'
+    - all:
+        - regex: '#\s*(ruff:\s*)?noqa\b'
+        - not: { regex: '#\s*(ruff:\s*)?noqa:\s*[A-Z]+[0-9]+' }

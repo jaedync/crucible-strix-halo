@@ -1,0 +1,18 @@
+id: py-sleep-wait
+language: python
+severity: hint
+message: A fixed sleep waits for wall time instead of an event.
+note: Wait for the event (a join, an Event, a queue, or a poll loop with a deadline). Fixed sleeps make tests slow and flaky.
+metadata:
+  family: timing-guess
+  precision: high
+  overlap: { ruff: [] }
+rule:
+  kind: call
+  all:
+    - has: { field: function, regex: '^(time\.sleep|sleep|asyncio\.sleep|anyio\.sleep|trio\.sleep|gevent\.sleep)$' }
+    - has: { field: arguments, has: { nthChild: 1, any: [{ kind: integer }, { kind: float }] } }
+  not:
+    inside:
+      stopBy: end
+      any: [{ kind: while_statement }, { kind: for_statement }]

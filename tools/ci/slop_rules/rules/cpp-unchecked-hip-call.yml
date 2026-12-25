@@ -1,0 +1,66 @@
+id: cpp-unchecked-hip-call
+language: cpp
+severity: warning
+message: "A HIP API call discards its `hipError_t` return value instead of checking it via `HIP_OK` or `HIP_OK_CLEANUP`."
+note: "Wrap runtime calls in `HIP_OK(...)` and no-throw cleanup calls in `HIP_OK_CLEANUP(...)` so device errors are logged and counted."
+metadata:
+  family: swallowed-error
+  precision: high
+  overlap: {}
+ignores:
+  - "**/tests/**"
+  - "**/bench/**"
+  - "**/third_party/**"
+rule:
+  any:
+    - kind: expression_statement
+      has:
+        kind: call_expression
+        has:
+          field: function
+          regex: '^hip[A-Z]'
+          not:
+            regex: '^(hipLaunchKernelGGL|hipExtLaunchKernelGGL|hipGetLastError|hipPeekAtLastError|hipGetErrorString|hipGetErrorName)$'
+    - kind: cast_expression
+      all:
+        - has:
+            field: type
+            regex: '^void$'
+        - has:
+            field: value
+            any:
+              - kind: call_expression
+                has:
+                  field: function
+                  regex: '^hip[A-Z]'
+                  not:
+                    regex: '^(hipGetLastError|hipPeekAtLastError)$'
+              - kind: parenthesized_expression
+                has:
+                  stopBy:
+                    not:
+                      kind: parenthesized_expression
+                  kind: call_expression
+                  has:
+                    field: function
+                    regex: '^hip[A-Z]'
+                    not:
+                      regex: '^(hipGetLastError|hipPeekAtLastError)$'
+    - kind: call_expression
+      all:
+        - has:
+            field: function
+            kind: template_function
+            regex: '^static_cast\s*<\s*void\s*>$'
+        - has:
+            field: arguments
+            has:
+              stopBy:
+                not:
+                  kind: parenthesized_expression
+              kind: call_expression
+              has:
+                field: function
+                regex: '^hip[A-Z]'
+                not:
+                  regex: '^(hipGetLastError|hipPeekAtLastError)$'

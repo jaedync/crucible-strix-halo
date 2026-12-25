@@ -1,0 +1,37 @@
+id: py-elapsed-time-bound
+valid:
+  - |
+    assert count < 10
+  - |
+    elapsed = time.monotonic() - start
+    log(elapsed)
+  - |
+    assert elapsed > 0
+  - |
+    assert 0 < elapsed
+  - |
+    self.assertLess(time.time(), deadline)
+  - |
+    while not ready():
+        assert time.monotonic() - t0 < 30.0
+        time.sleep(0.05)
+  - |
+    for _ in range(100):
+        assert elapsed < 30.0
+        if done():
+            break
+invalid:
+  - |
+    assert time.monotonic() - start < 5.0
+  - |
+    assert (time.perf_counter() - t0) <= 2.0
+  - |
+    assert took < 20
+  - |
+    assert 60 <= took <= 85
+  - |
+    self.assertLess(elapsed, 5.0)
+  - |
+    self.assertLessEqual(time.monotonic() - t0, 0.5)
+  - |
+    self.assertLess(report["summary"]["elapsed_s"], 5.0)

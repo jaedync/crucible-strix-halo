@@ -1,0 +1,56 @@
+id: rs-unsafe-without-safety
+valid:
+  - |
+    pub fn ok_above() {
+        // SAFETY: pointer is valid for the duration of the call.
+        unsafe { do_ffi(); }
+    }
+  - |
+    pub fn ok_title_case() {
+        // Safety: pointer is valid for the duration of the call.
+        unsafe { do_ffi(); }
+    }
+  - |
+    pub fn ok_stmt_above() {
+        // SAFETY: zeroed POD struct is valid for libc::stat.
+        let st: Stat = unsafe { std::mem::zeroed() };
+        let _ = st;
+    }
+  - |
+    pub fn ok_inside() {
+        unsafe {
+            // SAFETY: caller upholds alignment and non-null preconditions.
+            do_ffi();
+        }
+    }
+  - |
+    #[cfg(test)]
+    mod tests {
+        fn helper() {
+            unsafe { do_ffi(); }
+        }
+    }
+  - |
+    #[cfg(test)]
+    impl Dummy {
+        fn helper_unsafe(&self) -> i32 { unsafe { 1 } }
+    }
+  - |
+    #[cfg(any(test, feature = "test-utils"))]
+    fn shared_unsafe() -> i32 { unsafe { 1 } }
+invalid:
+  - |
+    pub fn bad_bare() {
+        unsafe { do_ffi(); }
+    }
+  - |
+    pub fn bad_let() {
+        let st: Stat = unsafe { std::mem::zeroed() };
+        let _ = st;
+    }
+  - |
+    pub fn bad_other_comment() {
+        // Zero-initialize stat buffer.
+        let st: Stat = unsafe { std::mem::zeroed() };
+        let _ = st;
+    }

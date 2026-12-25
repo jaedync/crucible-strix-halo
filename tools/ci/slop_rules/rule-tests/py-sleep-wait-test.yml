@@ -1,0 +1,22 @@
+id: py-sleep-wait
+valid:
+  - |
+    while not ready():
+        time.sleep(0.05)
+  - |
+    for _ in range(10):
+        sleep(0.1)
+  - |
+    time.sleep(delay_seconds)
+  - |
+    ev.wait(timeout=5.0)
+invalid:
+  - |
+    start_worker()
+    time.sleep(0.5)
+  - |
+    def wait():
+        sleep(2)
+  - |
+    async def run():
+        await asyncio.sleep(1.5)

@@ -1,0 +1,20 @@
+id: cpp-direct-exit
+language: cpp
+severity: warning
+message: "Direct `std::exit` in engine library code terminates the host server instead of throwing through `crucible::Fatal`."
+note: "Report fatal errors through `crucible::Fatal` / `SwitchFatal` / `LoadFatal` so C ABI callers stay alive."
+metadata:
+  family: process-kill
+  precision: high
+  overlap: {}
+ignores:
+  - "**/engine/cli/**"
+  - "**/fatal.h"
+  - "**/tests/**"
+  - "**/bench/**"
+  - "**/third_party/**"
+rule:
+  kind: call_expression
+  has:
+    field: function
+    regex: '^(std::|::)?exit$'

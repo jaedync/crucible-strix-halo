@@ -190,6 +190,10 @@ class VendoredAndWorkflowTests(unittest.TestCase):
         self.assertIn("tools/readme/readme_results.py --check", wf)
         self.assertIn("tools/readme/readme_charts.py --check", wf)
         self.assertIn("tools/readme/readme_budget.py", wf)
+        self.assertIn("tools/ci/slop_rules/requirements.txt", wf)
+        self.assertIn("--only-binary=:all:", wf)
+        self.assertIn("--require-hashes", wf)
+        self.assertIn("CRUCIBLE_REQUIRE_AST_GREP=1 python3 -I tools/ci/slop_ratchet.py --check", wf)
         self.assertIn(".gitleaks.toml", wf)
         # Regression (review A1): pinned direct gitleaks binary + SHA-256 verification, no broken action args.
         self.assertNotIn("gitleaks-action", wf)
