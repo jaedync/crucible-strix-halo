@@ -606,7 +606,7 @@ fn header_is_mtp_fp8(header: &Dict) -> bool {
 }
 
 fn inspect_mtp4_sidecar(path: &Path) -> Option<bool> {
-    let (_, header) = super::mtp_fetch::read_safetensors_header(path)?;
+    let (_, Value::Dict(header)) = super::mtp_fetch::read_safetensors_header(path)? else { return None };
     Some(header_is_mtp_fp8(&header))
 }
 
@@ -643,7 +643,7 @@ fn embed_trellis_extra_from_header(header: &Dict, hidden: u64) -> Option<u64> {
 }
 
 fn embed_trellis_extra_bytes(path: &Path, hidden: u64) -> Option<u64> {
-    let (_, header) = super::mtp_fetch::read_safetensors_header(path)?;
+    let (_, Value::Dict(header)) = super::mtp_fetch::read_safetensors_header(path)? else { return None };
     embed_trellis_extra_from_header(&header, hidden)
 }
 
