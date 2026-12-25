@@ -1510,7 +1510,6 @@ void TestH3OpenThrowRollsBackKvPoolSlot() {
   BatchSession<PooledMockEngine> session(engine, 2);
   session.SetSpecHooks(hooks);
   session.SetUnifiedKvPool(&ctrl);
-  session.SetDecodeCheckpointInterval(kKvPageTokens);
 
   ServeRequest req;
   req.ids = MakeTokens(10, 128);
@@ -3732,7 +3731,7 @@ static void TestSpeculativeDecodeBoundaryAndTurnEndCheckpointReuse() {
 }
 
 // Regression: mid-decode recurrent checkpoints must default to a 512-token stride so short and medium
-// speculative decode turns do not stall the GPU with synchronous 95 MB host copies on every 64-token page,
+// speculative decode turns do not stall the GPU with synchronous 83 to 145 MiB host copies on every 64-token page,
 // while still saving at 512-token decode boundaries and once at turn end when completing a tail page.
 static void TestDefaultDecodeCheckpointStrideSkipsIntermediatePages() {
   const size_t pend_bytes = sizeof(float) * size_t(kGdnHeads) * size_t(kMaxRows) * size_t(kGdnPendFloats);
@@ -3925,9 +3924,11 @@ static void TestDefaultDecodeCheckpointStrideSkipsIntermediatePages() {
     }
     const size_t prompt_page = (prompt_len / kKvPageTokens) * kKvPageTokens;
     CHECK(!slab.saved_positions.empty() && slab.saved_positions.front() == prompt_page);
+    CHECK(slab.saved_positions.size() <= 4u);
     bool saw_512 = false, saw_1024 = false;
     for (size_t idx = 1; idx < slab.saved_positions.size(); ++idx) {
       const size_t pos = slab.saved_positions[idx];
+      CHECK(pos > slab.saved_positions[idx - 1]);
       if (pos == 512u) saw_512 = true;
       if (pos == 1024u) saw_1024 = true;
       CHECK(pos == 512u || pos == 1024u ||
@@ -3944,6 +3945,17 @@ static void TestDefaultDecodeCheckpointStrideSkipsIntermediatePages() {
     threw = true;
   }
   CHECK(threw);
+
+  // Without unified paged KV, interval 0 succeeds and positive intervals throw invalid_argument.
+  BatchSession<StrideMockEngine> unpooled_session(engine, 1);
+  unpooled_session.SetDecodeCheckpointInterval(0);
+  bool threw_unpooled = false;
+  try {
+    unpooled_session.SetDecodeCheckpointInterval(kKvPageTokens);
+  } catch (const std::invalid_argument&) {
+    threw_unpooled = true;
+  }
+  CHECK(threw_unpooled);
   std::printf("PASS TestDefaultDecodeCheckpointStrideSkipsIntermediatePages\n");
 }
 
