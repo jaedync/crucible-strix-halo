@@ -1,6 +1,7 @@
 # Run NemoChonk Nano (Mistral 5 Nano)
 
 Run `mistralai/NemoChonk-Nano-95B-A7B-Preview` (`4.41 bpw`, `64 GB` disk, `96` to `128 GB` unified memory, `1M` context, vision, built-in MTP-5/3, built-in `-prime`, and optional `--dflash` / `--dflash-tree`).
+Default builds and `./crucible setup` use one unified configuration: the `full-k54` EXL3 trunk (`1.88 GB`), lossless `native_prefill`, and `16,384`-row prompt passes.
 
 ## 1. Install Crucible
 
@@ -29,7 +30,9 @@ To install a persistent systemd user service with saved settings instead:
 ./crucible setup --yes --model nemochonk --service yes
 ```
 
-To save `3.63 GiB` of GPU memory when you do not need image input, add `--no-vision`.
+Setup downloads both the `64 GB` checkpoint and the `1.88 GB` `full-k54` EXL3 trunk by default, and checks every file by SHA-256.
+Non-exact serving (`CRUCIBLE_EXACT=0`) enables lossless `native_prefill` (`+4,480 MiB` GPU memory) and `16,384`-row prompt passes by default.
+To save `3.77 GiB` of GPU memory when you do not need image input, add `--no-vision`.
 
 ## 3. Client model IDs and test request
 
@@ -48,15 +51,48 @@ curl -s http://127.0.0.1:8790/v1/chat/completions \
   -d '{"model":"nemochonk-nano-95b-a7b-preview","messages":[{"role":"user","content":"Reply with one word: ready."}],"max_tokens":64}'
 ```
 
-## 4. Optional sidecars
+## 4. Trunk, native prefill, and optional sidecars
 
-Setup downloads each sidecar, checks its SHA-256, and saves the choice for the server and the service:
+Setup installs the `full-k54` EXL3 trunk by default for `nemochonk`, checks its SHA-256, and saves the choice for the server and the service.
+Add `--abliterated yes` to also install the opt-in abliterated sidecar:
 
 ```sh
-./crucible setup --yes --model nemochonk --abliterated yes --nemo-trunk full-k54
+./crucible setup --yes --model nemochonk --abliterated yes
 ```
 
-To turn one off again, use `--abliterated no` or `--nemo-trunk stock`. The next two sections give the manual steps.
+To opt out of `full-k54` and use the stock trunk without the `1.88 GB` download, pass `--nemo-trunk stock`.
+To turn off the abliterated sidecar, pass `--abliterated no`.
+
+### EXL3 `full-k54` trunk (`1.88 GB`, default in setup)
+
+`full-k54` replaces the trunk projections with K5/K4 EXL3 weights in non-exact mode (`CRUCIBLE_EXACT=0`).
+It cuts KL divergence by `27%` across `12,288` tokens and trades about `8.5%` single-stream (`C=1`) decode speed.
+
+When you run `./crucible serve` directly without `./crucible setup`, download the pinned sidecar and pass `--trunk`:
+
+```sh
+hf download jaedynch/NemoChonk-Nano-95B-A7B-EXL3-full-k54 \
+  --revision 5ee92c6adbe501a6d158f3af1b174dc5d4ad2442 --local-dir ~/models/exl3/NemoChonk-Nano-95B-A7B-EXL3-full-k54
+
+./crucible serve nemochonk --trunk ~/models/exl3/NemoChonk-Nano-95B-A7B-EXL3-full-k54
+```
+
+### Lossless `native_prefill` and `16,384`-row prompt passes (default on)
+
+Non-exact mode (`CRUCIBLE_EXACT=0`) loads the lossless MXFP8 and BF16 Huffman prefill overlay (`native_prefill=all`, `+4,480 MiB`) by default for both `full-k54` and stock trunks.
+Default builds also compile with `NEMOCHONK_PREFILL_16K=ON` (`16,384` prompt rows per pass when no other slot decodes).
+On a `96 GB` or `128 GB` Strix Halo host, this unified default fits with vision enabled.
+
+To disable the `4,480 MiB` native prefill overlay on tight memory, set `CRUCIBLE_NEMO_TRUNK`:
+
+```sh
+# With the full-k54 trunk:
+CRUCIBLE_NEMO_TRUNK=~/models/exl3/NemoChonk-Nano-95B-A7B-EXL3-full-k54,native_prefill=off \
+  ./crucible serve nemochonk
+
+# With the stock trunk:
+CRUCIBLE_NEMO_TRUNK=native_prefill=off ./crucible serve nemochonk
+```
 
 ### Abliterated mode (`--ablate`, `1.03 MB`, opt in)
 
@@ -69,18 +105,6 @@ hf download OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored abliteration_edit.s
 
 ./crucible serve nemochonk \
   --ablate ~/models/ablation/nemochonk-openuncensored/abliteration_edit.safetensors
-```
-
-### Higher-quality EXL3 `full-k54` trunk sidecar (`1.88 GB`, opt in)
-
-Download the optional K5/K4 EXL3 trunk sidecar and pass its folder with `--trunk`.
-It requires default mode (`CRUCIBLE_EXACT=0`) and trades about `8.5%` single-stream (`C=1`) decode speed for higher trunk precision:
-
-```sh
-hf download jaedynch/NemoChonk-Nano-95B-A7B-EXL3-full-k54 \
-  --revision 5ee92c6adbe501a6d158f3af1b174dc5d4ad2442 --local-dir ~/models/exl3/NemoChonk-Nano-95B-A7B-EXL3-full-k54
-
-./crucible serve nemochonk --trunk ~/models/exl3/NemoChonk-Nano-95B-A7B-EXL3-full-k54
 ```
 
 ### Optional DFlash2 drafters (`--dflash` and `--dflash-tree`, opt in)

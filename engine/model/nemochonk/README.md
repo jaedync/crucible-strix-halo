@@ -20,13 +20,17 @@ Each phase can use the screen for greedy or unpenalized min-p draws.
 Penalties, sampled grammar constraints, top-k or top-p filtering, logprob requests, wide margins and batches above eight rows use the full projection.
 Both modes keep the routed experts in MXFP4.
 
-For the optional EXL3 trunk, set the `NEMO_TRUNK` environment variable (with the `CRUCIBLE_` prefix) to a directory with
-`trunk.safetensors` and `trunk.safetensors.index.json`.
+For the `full-k54` EXL3 trunk (default in `./crucible setup`; opt out with `--nemo-trunk stock`), set the `NEMO_TRUNK` environment variable (with the `CRUCIBLE_` prefix) to a directory with
+`trunk.safetensors` and `trunk.safetensors.index.json`, or pass `--trunk DIR` to `crucible serve`.
 Use the version 1 `nemochonk.exl3.mul1` pack with policy `full-k54`, beam 64 and sigma_reg 0.30.
 The HIP loader checks the base shards and sidecar digest before it makes the weights available.
 The pack has 144 logical projections and 240 matrices because each GDP input has four parts.
 GDP keys use K4. The other matrices use K5. The draft and routed experts keep their original formats.
-The sidecar requires non-exact inference. Unset the variable to use the default weights.
+The sidecar requires non-exact inference. Unset the variable to use the stock trunk weights.
+
+In non-exact mode (`CRUCIBLE_EXACT=0`), lossless `native_prefill` (`NativePrefill::kAll`, `+4,480 MiB`) is enabled by default for both `full-k54` and stock trunks.
+Append `,native_prefill=off` to a trunk directory (or set `CRUCIBLE_NEMO_TRUNK=native_prefill=off` for the stock trunk) to disable the native prefill overlay.
+Override modes `native_prefill=mx8`, `native_prefill=bf16`, and `native_prefill=fp32_gdp` remain accepted.
 
 Download the prebuilt `full-k54` sidecar (`1.88 GB`) from Hugging Face:
 
@@ -47,23 +51,24 @@ build/bin/nemochonk_trunk_pack ./raw ./full-k54
 ```
 
 Exact mode uses the original MXFP8 and BF16 projections.
-The GPU processes up to 4,096 prompt tokens per pass in default mode and 256 in exact mode.
-The CPU reference uses 256. With multiple slots, the default GPU mode yields after 512 prompt tokens.
+Default builds (`NEMOCHONK_PREFILL_16K=ON`) process up to 16,384 prompt tokens per pass in non-exact mode and 256 in exact mode.
+The CPU reference uses 256. With multiple slots, the default GPU mode yields after 512 prompt tokens while another slot decodes.
 
-Two CMake options raise the limit of a pass in default mode. Both are `OFF` by default.
+`NEMOCHONK_PREFILL_16K` is `ON` by default, and `NEMOCHONK_WIDE_PREFILL` is `OFF` by default.
+To select a smaller pass size in a source build, pass `-DNEMOCHONK_PREFILL_16K=OFF` (4,096 rows) or `-DNEMOCHONK_PREFILL_16K=OFF -DNEMOCHONK_WIDE_PREFILL=ON` (8,192 rows).
 If both are `ON`, `NEMOCHONK_PREFILL_16K` sets the limit.
-The values are for the `full-k54` pack on a Radeon 8060S:
+The values below are for the `full-k54` pack on a Radeon 8060S:
 
 | Option | Tokens per pass | GPU memory | Longest pass of a 16K prompt |
 |---|---|---|---|
-| none | 4,096 | base | about 1.5 s |
-| `NEMOCHONK_WIDE_PREFILL` | 8,192 | +954 MB | about 2.8 s |
-| `NEMOCHONK_PREFILL_16K` | 16,384 | +2,919 MB | about 5.4 s |
+| `-DNEMOCHONK_PREFILL_16K=OFF` | 4,096 | base | about 1.5 s |
+| `-DNEMOCHONK_PREFILL_16K=OFF -DNEMOCHONK_WIDE_PREFILL=ON` | 8,192 | +954 MB | about 2.8 s |
+| `NEMOCHONK_PREFILL_16K=ON` (default) | 16,384 | +2,919 MB | about 5.4 s |
 
 When no slot decodes, a cancel or a new request waits for the end of the current pass.
 When a slot decodes, these options do not change the limit of a pass.
-`NEMOCHONK_PREFILL_16K` uses 1,965 MB more than `NEMOCHONK_WIDE_PREFILL` and makes a 16K prompt about 2.5% faster.
-Prompts of up to 8,192 tokens use one pass with both options. Use the 16K option for batch work, not for interactive serving.
+`NEMOCHONK_PREFILL_16K=ON` adds 3,072 MiB to `kWorkspaceBudget` and 144.05 MiB to `kVisionWorkspaceBytes` relative to 4,096-row builds.
+Prompts of up to 16,384 tokens complete in one pass.
 
 With one GPU slot, the server defaults to MTP-5 at temperature zero and MTP-3 at positive temperatures.
 Set `spec` to select a depth from 0 through 5.

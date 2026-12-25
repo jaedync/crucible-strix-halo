@@ -381,19 +381,36 @@ class UnifiedSourceBuildTest(Case):
         self.assertFalse(hasattr(steps.Setup, "_family_build"), "steps.py must use one unified step_build")
 
     def test_source_build_builds_server_and_family_plugin_for_all_seven_families(self):
-        for alias in ALL_SEVEN:
-            family = packs.CATALOG_BY_ALIAS[alias].family
-            with self.subTest(alias=alias), tempfile.TemporaryDirectory() as tmp:
-                repo = make_repo(Path(tmp).resolve())
-                host = wire(Path(tmp).resolve(), mem_total_kb=MEM_128, gtt=GTT_128)
-                code = cli.main(["setup", "--yes", "--model", alias, "--no-disk-check"], host=host, repo=repo)
-                self.assertEqual(code, 0, f"{alias}: " + "\n".join(host.lines))
-                makes = [c for c in host.runner.calls if Path(c[0]).name == "make"]
-                self.assertEqual(len(makes), 1, f"{alias}: {makes}")
-                self.assertIn("crucible", makes[0])
-                self.assertIn(f"build/lib/libcrucible_{family}.so", makes[0])
-                self.assertTrue((repo / "build/crucible").is_file())
-                self.assertTrue((repo / f"build/lib/libcrucible_{family}.so").is_file())
+        import hashlib
+        from dataclasses import replace
+        from crucible_cli import sidecars
+        bodies = {"trunk.safetensors": b"trunk", "trunk.safetensors.index.json": b"{}", "LICENSE.md": b"terms"}
+        small_trunk = replace(
+            sidecars.TRUNK,
+            files=tuple(sidecars.PinnedFile(f.path, len(bodies[f.path]), hashlib.sha256(bodies[f.path]).hexdigest())
+                        for f in sidecars.TRUNK.files),
+        )
+
+        class TrunkHttp(FakeHttp):
+            def download(self, url, out, start=None, end=None, timeout=600, limit=None, rate=None):
+                data = bodies[url.rsplit("/", 1)[-1]]
+                out.write(data)
+                return 200, len(data)
+
+        with mock.patch.object(sidecars, "TRUNK", small_trunk):
+            for alias in ALL_SEVEN:
+                family = packs.CATALOG_BY_ALIAS[alias].family
+                with self.subTest(alias=alias), tempfile.TemporaryDirectory() as tmp:
+                    repo = make_repo(Path(tmp).resolve())
+                    host = wire(Path(tmp).resolve(), mem_total_kb=MEM_128, gtt=GTT_128, http=TrunkHttp())
+                    code = cli.main(["setup", "--yes", "--model", alias, "--no-disk-check"], host=host, repo=repo)
+                    self.assertEqual(code, 0, f"{alias}: " + "\n".join(host.lines))
+                    makes = [c for c in host.runner.calls if Path(c[0]).name == "make"]
+                    self.assertEqual(len(makes), 1, f"{alias}: {makes}")
+                    self.assertIn("crucible", makes[0])
+                    self.assertIn(f"build/lib/libcrucible_{family}.so", makes[0])
+                    self.assertTrue((repo / "build/crucible").is_file())
+                    self.assertTrue((repo / f"build/lib/libcrucible_{family}.so").is_file())
 
     def test_makefile_defines_plugin_targets_for_all_seven_families(self):
         mk = (ROOT / "Makefile").read_text()
