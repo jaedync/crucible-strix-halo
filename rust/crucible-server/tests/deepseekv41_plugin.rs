@@ -481,9 +481,9 @@ fn find_deepseekv41_host_so() -> PathBuf {
         .unwrap_or_else(|| panic!("libcrucible_deepseekv41_host.so not found under {}", build_dir.display()))
 }
 
-// Serialize live dlopen tests that spawn the C++ serve thread and xgrammar helper (posix_spawn):
-// under LD_PRELOAD=libasan.so, concurrent dlopen/pthread_create/posix_spawn can trip GCC libasan
-// ThreadRegistry::StartThread CHECK (sanitizer_thread_registry.cpp:316).
+// Serialize live dlopen tests inside the process: under GCC 14.2.0 libasan8 (LD_PRELOAD=libasan.so),
+// concurrent dlopen (__asan_register_globals) and pthread_create (GetAsanThreadContext) race on
+// GetGlobalLowLevelAllocator() (fixed in GCC 16; rust/test_sanitized.sh also passes --test-threads=1).
 static LIVE_PLUGIN_LOCK: Mutex<()> = Mutex::new(());
 
 #[test]

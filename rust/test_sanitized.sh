@@ -27,11 +27,20 @@ rm -f "$build_log" "$artifacts"
 [ "${#programs[@]}" -gt 0 ] || { echo "no test programs were built" >&2; exit 2; }
 status=0
 for program in "${programs[@]}"; do
-  echo "== $(basename "$program")"
+  base="$(basename "$program")"
+  echo "== $base"
   log="$(mktemp)"
   prog_fail=0
+  # Serialize every integration test binary that dlopens a sanitized host plugin under LD_PRELOAD=libasan.so:
+  # in Ubuntu 24.04 GCC 14.2.0 libasan8, pthread_create (GetAsanThreadContext, mu_for_thread_context) and
+  # dlopen (__asan_register_globals, mu_for_globals) both call unlocked LowLevelAllocator::Allocate on the
+  # shared GetGlobalLowLevelAllocator() singleton, corrupting AsanThreadContext (fixed in GCC 16).
+  extra=()
+  case "$base" in
+    deepseekv41_plugin-*|e3_faults-*|glm5next_plugin-*|inkling2_plugin-*|m3_plugin_serve-*|nemochonk_plugin-*|plugin_v1-*) extra=(--test-threads=1) ;;
+  esac
   if ! LD_PRELOAD="$asan" ASAN_OPTIONS=detect_leaks=1:abort_on_error=0 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
-      timeout -k 10 600 "$program" >"$log" 2>&1; then
+      timeout -k 10 600 "$program" ${extra[@]+"${extra[@]}"} >"$log" 2>&1; then
     prog_fail=1
   fi
   if grep -qE "ERROR: (Address|Leak)Sanitizer|runtime error:" "$log"; then prog_fail=1; fi
