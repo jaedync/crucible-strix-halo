@@ -600,6 +600,104 @@ inline void AwaitCommit(Link &link, HostStreams::Lease &lease) {
   Require(verdict == Buffer{kCommitAccepted}, "PD commit rejected");
   lease.state = LaneLease::Committed;
 }
+inline bool NegotiateGeometry(Link &link, const WireLayout &layout,
+                              const Snapshot &s, bool tx, const Snapshot *base,
+                              std::vector<Hash> &prior) {
+  Buffer geometry;
+  for (auto n : layout.sizes) {
+    Write32(geometry, n >> 32);
+    Write32(geometry, n);
+  }
+  // Geometry and base availability are authenticated before transfer.
+  if (tx) {
+    link.Put(5, geometry);
+    auto response = link.Get(6, 1);
+    Require(response.size() == 1, "PD missing base flag");
+    Require(response[0] <= 1, "PD invalid base flag");
+    return response[0] != 0;
+  }
+  Require(link.Get(5, geometry.size()) == geometry,
+          "PD incompatible block geometry");
+  bool delta = false;
+  if (base && !base->blocks.empty() && !s.blocks.empty()) {
+    prior = base->hashes;
+    if (prior.empty()) {
+      auto full = WireLayout(*base).Digests(link);
+      prior.assign(full.begin() + 1, full.end());
+    }
+    delta = true;
+  }
+  Buffer response{uint8_t(delta)};
+  link.Put(6, response);
+  return delta;
+}
+inline void MoveRange(Link &link, const WireLayout &layout, Verifier &verifier,
+                      const Snapshot *base, HostStreams *streams, int lanes,
+                      bool tx, const Buffer &skip, size_t predicted,
+                      size_t begin, size_t end, Stats &stats) {
+  std::array<std::vector<size_t>, 4> rail;
+  for (size_t i = begin; i < end; ++i) {
+    if (i && skip[i - 1]) {
+      Require(skip[i - 1] == 1, "PD invalid delta flag");
+      if (!tx && i > predicted)
+        verifier.Reuse(i, base->blocks[i - 1]);
+      ++stats.reused_blocks;
+      continue;
+    }
+    for (size_t j = layout.bounds[i]; j < layout.bounds[i + 1]; ++j) {
+      auto first = stats.rail_bytes.begin();
+      auto k = std::min_element(first, first + lanes) - first;
+      rail[k].push_back(j);
+      stats.rail_bytes[k] += Size(layout.leaves[j].parts);
+    }
+  }
+  auto start = WireClock::now();
+  std::exception_ptr errors[4]{};
+  std::atomic<int> first_error{-1};
+  auto work = [&](int k) {
+    try {
+      for (auto j : rail[k]) {
+        for (auto p : layout.leaves[j].parts) {
+          if (streams)
+            streams->Move(k, link.fd[0], p.data(), p.size(), tx, [&] { link.Check(); });
+          else
+            link.IO(k, p.data(), p.size(), tx);
+        }
+        if (!tx)
+          verifier.Push(j);
+      }
+    } catch (...) {
+      errors[k] = std::current_exception();
+      int none = -1;
+      first_error.compare_exchange_strong(none, k);
+      link.failed = true;
+    }
+  };
+  {
+    std::array<std::jthread, 3> others;
+    try {
+      for (int i = 1; i < lanes; ++i)
+        others[i - 1] = std::jthread(work, i);
+    } catch (...) {
+      link.failed = true;
+      throw;
+    }
+    work(0);
+    for (int i = 1; i < lanes; ++i)
+      others[i - 1].join();
+    stats.wire_ms += Millis(start);
+  }
+  if (const int k = first_error.load(); k >= 0) {
+    try {
+      std::rethrow_exception(errors[k]);
+    } catch (const HostStreams::ControlLost &) {
+      throw;
+    } catch (const std::exception &e) {
+      if (!streams) throw;
+      throw std::runtime_error("USB4 lane " + std::to_string(k) + ": " + e.what());
+    }
+  }
+}
 inline Stats Transfer(Link &link, const Snapshot &s, bool tx,
                       const Snapshot *base, Stats stats, CommitTransfer commit) {
   WireLayout layout(s);
@@ -610,34 +708,8 @@ inline Stats Transfer(Link &link, const Snapshot &s, bool tx,
         std::async(std::launch::async, [&] { return layout.Digests(link); });
   else
     verifier.Start();
-  Buffer geometry;
-  for (auto n : layout.sizes) {
-    Write32(geometry, n >> 32);
-    Write32(geometry, n);
-  }
-  // Geometry and base availability are authenticated before transfer.
-  bool delta = false;
   std::vector<Hash> prior;
-  if (tx) {
-    link.Put(5, geometry);
-    auto response = link.Get(6, 1);
-    Require(response.size() == 1, "PD missing base flag");
-    Require(response[0] <= 1, "PD invalid base flag");
-    delta = response[0] != 0;
-  } else {
-    Require(link.Get(5, geometry.size()) == geometry,
-            "PD incompatible block geometry");
-    if (base && !base->blocks.empty() && !s.blocks.empty()) {
-      prior = base->hashes;
-      if (prior.empty()) {
-        auto full = WireLayout(*base).Digests(link);
-        prior.assign(full.begin() + 1, full.end());
-      }
-      delta = true;
-    }
-    Buffer response{uint8_t(delta)};
-    link.Put(6, response);
-  }
+  const bool delta = NegotiateGeometry(link, layout, s, tx, base, prior);
   // Admit the destination and confirm geometry before touching any lane.
   auto *streams = link.c.streams.get();
   HostStreams::Lease lease(streams);
@@ -657,73 +729,10 @@ inline Stats Transfer(Link &link, const Snapshot &s, bool tx,
       ++predicted;
     }
   }
-  auto move = [&](size_t begin, size_t end) {
-    std::array<std::vector<size_t>, 4> rail;
-    for (size_t i = begin; i < end; ++i) {
-      if (i && skip[i - 1]) {
-        Require(skip[i - 1] == 1, "PD invalid delta flag");
-        if (!tx && i > predicted)
-          verifier.Reuse(i, base->blocks[i - 1]);
-        ++stats.reused_blocks;
-        continue;
-      }
-      for (size_t j = layout.bounds[i]; j < layout.bounds[i + 1]; ++j) {
-        auto first = stats.rail_bytes.begin();
-        auto k = std::min_element(first, first + lanes) - first;
-        rail[k].push_back(j);
-        stats.rail_bytes[k] += Size(layout.leaves[j].parts);
-      }
-    }
-    auto start = WireClock::now();
-    std::exception_ptr errors[4]{};
-    std::atomic<int> first_error{-1};
-    auto work = [&](int k) {
-      try {
-        for (auto j : rail[k]) {
-          for (auto p : layout.leaves[j].parts) {
-            if (streams)
-              streams->Move(k, link.fd[0], p.data(), p.size(), tx, [&] { link.Check(); });
-            else
-              link.IO(k, p.data(), p.size(), tx);
-          }
-          if (!tx)
-            verifier.Push(j);
-        }
-      } catch (...) {
-        errors[k] = std::current_exception();
-        int none = -1;
-        first_error.compare_exchange_strong(none, k);
-        link.failed = true;
-      }
-    };
-    {
-      std::array<std::jthread, 3> others;
-      try {
-        for (int i = 1; i < lanes; ++i)
-          others[i - 1] = std::jthread(work, i);
-      } catch (...) {
-        link.failed = true;
-        throw;
-      }
-      work(0);
-      for (int i = 1; i < lanes; ++i)
-        others[i - 1].join();
-      stats.wire_ms += Millis(start);
-    }
-    if (const int k = first_error.load(); k >= 0) {
-      try {
-        std::rethrow_exception(errors[k]);
-      } catch (const HostStreams::ControlLost &) {
-        throw;
-      } catch (const std::exception &e) {
-        if (!streams) throw;
-        throw std::runtime_error("USB4 lane " + std::to_string(k) + ": " + e.what());
-      }
-    }
-  };
   // First send all compulsory bytes, including all KV on a cold miss.
   // SHA and payload transfer run concurrently on both hosts.
-  move(0, delta ? 1 : layout.sizes.size());
+  MoveRange(link, layout, verifier, base, streams, lanes, tx, skip, predicted,
+            0, delta ? 1 : layout.sizes.size(), stats);
   Buffer hashes;
   if (tx) {
     auto digests = sender.get();
@@ -756,7 +765,8 @@ inline Stats Transfer(Link &link, const Snapshot &s, bool tx,
       }
       link.Put(10, skip);
     }
-    move(1, layout.sizes.size());
+    MoveRange(link, layout, verifier, base, streams, lanes, tx, skip, predicted,
+              1, layout.sizes.size(), stats);
   }
   for (auto bytes : stats.rail_bytes) stats.wire_bytes += bytes;
   if (tx) {

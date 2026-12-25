@@ -461,7 +461,7 @@ impl Input<'_> {
             o.call_form.as_deref(),
         )?;
         let hides_tools = self.nemochonk && r.is_chat() && r.tool_choice.as_str() == Some("none");
-        if constraint.is_none() && hides_tools && r.top_logprobs == 0 {
+        if constraint.is_none() && hides_tools && r.top_logprobs == 0 && !r.ignore_eos {
             return Ok(Some(crate::structured::nemochonk::forbid_tool_tokens()?));
         }
         Ok(constraint)

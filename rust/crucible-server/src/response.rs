@@ -729,7 +729,7 @@ impl CompletionResponse {
         }
         let rest = decoded[self.raw_text.len()..].to_string();
         let mut upstream = event.get("finish_reason").and_then(Value::as_str).unwrap_or("");
-        let (reasoning_tail, answer, native) = if let Some(parser) = &mut self.nemochonk {
+        let (reasoning_tail, answer, mut native) = if let Some(parser) = &mut self.nemochonk {
             let delta = parser.text(&rest);
             self.think.enabled |= !delta.reasoning.is_empty();
             self.think.reasoning.push_str(&delta.reasoning);
@@ -806,7 +806,10 @@ impl CompletionResponse {
             (reasoning + &held, answer, None)
         };
         let mut tail = self.stop_filter.feed(&answer);
-        let eos_seen = !self.request.ignore_eos && native.as_ref().is_some_and(|n| n.eos_seen);
+        if let Some(n) = native.as_mut().filter(|_| self.request.ignore_eos) {
+            n.eos_seen = false;
+        }
+        let eos_seen = native.as_ref().is_some_and(|n| n.eos_seen);
         let native_cut = upstream == "length" && native.is_some() && !eos_seen;
         let native_held = native.as_ref().map_or(0, |n| n.held.len());
         let native = match native {

@@ -382,12 +382,16 @@ The server protects itself against a bad client:
   (`0` to `7`, default `7`; minimum match 8 tokens). A speculative request then also proposes earlier prompt or
   output tokens that follow the same 8 or more tokens. Use `--lookup 0` to turn it off. The output does not change.
 - `enable_thinking`: `true` or `false`. The default comes from `--default-thinking` (`on` for Qwen4, NemoChonk, DeepSeek, GLM, Inkling and Muse Glimmer; `off` for Flash-Next and HY4).
-  On Mistral 5 Nano (NemoChonk), `enable_thinking: false` (or `--default-thinking off`) appends an empty `[THINK][/THINK]` close pair to the generation prompt so the model answers directly with zero thinking tokens.
+  On Mistral 5 Nano (NemoChonk), `enable_thinking: false` or `--default-thinking off` appends an empty `[THINK][/THINK]` pair to the generation prompt.
+  The model then answers directly with zero thinking tokens.
   Turn-2 history omits that empty pair, and `cache_prefix_tokens` strips it so multi-turn prefix caching matches the Turn-1 prompt.
   Use `reasoning_effort: "low"` without `enable_thinking: false` to keep thinking enabled at low effort.
-- `ignore_eos`: optional `true` or `false` (default `false`), accepted at top level or inside `extra_body` on `/v1/chat/completions`, `/v1/completions`, `/v1/responses`, and `/v1/messages`.
-  When `ignore_eos` is `true`, the server sends an empty `stop_ids` list to the engine so generation continues past EOS and family end-of-turn tokens until `max_tokens` (`finish_reason: "length"`), the context limit, client disconnect, or an explicit client `stop` string (`finish_reason: "stop"`).
-  Non-boolean values return HTTP 400. Combining `ignore_eos: true` with structured output (`response_format` or strict tool grammars) returns HTTP 400.
+- `ignore_eos`: optional `true` or `false` (default `false`).
+  Accepted at top level or in `extra_body` on `/v1/chat/completions`, `/v1/completions`, `/v1/responses`, and `/v1/messages`.
+  When `ignore_eos` is `true`, the server sends an empty `stop_ids` list to the engine.
+  Generation continues past EOS and family end-of-turn tokens until `max_tokens` (`finish_reason: "length"`), the context limit, or client disconnect.
+  An explicit client `stop` string still ends generation with `finish_reason: "stop"`.
+  Non-boolean values return HTTP 400. Combining `ignore_eos: true` with structured output (`response_format` or enforced tool grammars) returns HTTP 400.
 - `chat_template_kwargs`: `enable_thinking`, `preserve_thinking`, `reasoning_effort`, and the thinking budget fields.
 - `reasoning_effort`: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max`.
   The server maps `minimal` to `low`, and `high` and `max` to `xhigh`.

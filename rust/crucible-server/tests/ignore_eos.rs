@@ -273,6 +273,27 @@ fn validation_accepts_boolean_ignore_eos_and_rejects_bad_types_and_conflicts() {
     ))
     .unwrap();
     assert!(validate_request(&msg_body, "chat", &o).unwrap().ignore_eos);
+
+    // M1 regression: NemoChonk tool_choice: "none" + ignore_eos: true must skip the implicit forbid_tool_tokens
+    // mask instead of attaching it and rejecting the request with HTTP 400.
+    let mut nemo_opts = opts("nemochonk");
+    nemo_opts.structured = true;
+    nemo_opts.call_form = Some("nemochonk".into());
+    let nemo_none_ignore = validate(
+        r#"{"messages": [{"role": "user", "content": "hi"}], "tool_choice": "none", "ignore_eos": true}"#,
+        "chat",
+        &nemo_opts,
+    )
+    .unwrap();
+    assert!(nemo_none_ignore.ignore_eos);
+    assert!(nemo_none_ignore.constraint.is_none());
+    let nemo_none_default = validate(
+        r#"{"messages": [{"role": "user", "content": "hi"}], "tool_choice": "none"}"#,
+        "chat",
+        &nemo_opts,
+    )
+    .unwrap();
+    assert!(nemo_none_default.constraint.is_some());
 }
 
 #[test]
