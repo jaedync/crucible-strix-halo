@@ -14,13 +14,13 @@ import release_engine  # noqa: E402
 
 
 def test_the_version_is_0_41_0():
-    assert (ROOT / "VERSION").read_text().strip() == "0.58.0"
-    assert '#define ENGINE_BUILD_VERSION "0.58.0"' in (ROOT / "engine/cli/version.h").read_text()
-    assert re.search(r'^PIN_TAG="v0\.58\.0"$', (ROOT / "install.sh").read_text(), re.M)
+    assert (ROOT / "VERSION").read_text().strip() == "0.58.1"
+    assert '#define ENGINE_BUILD_VERSION "0.58.1"' in (ROOT / "engine/cli/version.h").read_text()
+    assert re.search(r'^PIN_TAG="v0\.58\.1"$', (ROOT / "install.sh").read_text(), re.M)
 
 
 def test_the_pin_has_its_setup_option_record_equal_to_v0_40_0():
-    record = (ROOT / "tests/data/setup_options/v0.58.0.txt").read_text()
+    record = (ROOT / "tests/data/setup_options/v0.58.1.txt").read_text()
     assert "--pack choice:3.05,4.05,4.18" in record.splitlines()
     assert "--streams int:1-16" in record.splitlines()
     assert any(line.startswith("--model choice:") for line in record.splitlines())
@@ -28,10 +28,10 @@ def test_the_pin_has_its_setup_option_record_equal_to_v0_40_0():
 
 
 def test_the_docker_build_and_guide_name_v0_41_0():
-    assert re.search(r"^ARG CRUCIBLE_VERSION=v0\.58\.0$", (ROOT / "Dockerfile").read_text(), re.M)
+    assert re.search(r"^ARG CRUCIBLE_VERSION=v0\.58\.1$", (ROOT / "Dockerfile").read_text(), re.M)
     guide = (ROOT / "docs/DOCKER.md").read_text()
-    assert re.findall(r"crucible:v\d+\.\d+\.\d+", guide) and set(re.findall(r"crucible:v\d+\.\d+\.\d+", guide)) == {"crucible:v0.58.0"}
-    assert "| `CRUCIBLE_VERSION` | `v0.58.0` |" in guide
+    assert re.findall(r"crucible:v\d+\.\d+\.\d+", guide) and set(re.findall(r"crucible:v\d+\.\d+\.\d+", guide)) == {"crucible:v0.58.1"}
+    assert "| `CRUCIBLE_VERSION` | `v0.58.1` |" in guide
 
 
 def test_the_release_engine_is_the_rocm_10_2_series():
@@ -40,7 +40,7 @@ def test_the_release_engine_is_the_rocm_10_2_series():
     assert update.bundle.ROCM_SERIES == "10.2"
     assert release_engine.FAMILIES == FAMILIES
     assert update.bundle.FAMILIES == FAMILIES
-    assert update.bundle.asset_name("v0.58.0") == "crucible-v0.58.0-linux-x86_64-gfx1151.tar.gz"
+    assert update.bundle.asset_name("v0.58.1") == "crucible-v0.58.1-linux-x86_64-gfx1151.tar.gz"
 
 
 def test_the_installer_header_names_the_10_2_build():
