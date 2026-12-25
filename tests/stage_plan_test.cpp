@@ -170,7 +170,9 @@ void CheckPhaseScratch() {
     if (launch == 4096) assert(prime_rows == 4096);
     else if (launch == 8320) assert(prime_rows == 8192);
     else if (launch == 16512) assert(prime_rows == 12288);
-#ifndef QWEN4_MODEL_TARGET
+#ifdef QWEN4_MODEL_TARGET
+    else if (launch == 19968) assert(prime_rows == 12288);
+#else
     else if (launch == 19968) assert(prime_rows == 16384);
 #endif
     assert(size_t(prime_rows) * 13 <= mp.slots);

@@ -2664,12 +2664,12 @@ class Engine {
     {
       const Group& aout = abl_attn && abl_request_ ? G.a_out_abl : G.a_out;
       if (!NumericsExact() && R > ring_rows::kRingChunkRows && R <= kPackedRows && ReadsFront(aout) &&
-          aout.jobs.size() == 1 && aout.jobs[0].K == 6 && aout.jobs[0].O % 128 == 0 && aout.jobs[0].S >= 1 &&
-          (aout.jobs[0].I / 16) % (aout.jobs[0].S * kFrontTiles) == 0 && aout.jobs[0].epi != kEpiResidualFp16) {
+          aout.jobs.size() == 1 && VerifyWmmaOutSplitWidthSupported(aout.jobs[0].K) && aout.jobs[0].O % 128 == 0 &&
+          aout.jobs[0].S >= 1 && (aout.jobs[0].I / 16) % (aout.jobs[0].S * kFrontTiles) == 0 && aout.jobs[0].epi != kEpiResidualFp16) {
 #ifdef MODULAR_BUILD
-        LaunchVerifyWmmaOutSplitK6Modular(aout.d_front, R, aout.jobs[0].O / 128, aout.jobs[0].S);
+        LaunchVerifyWmmaOutSplitModular(aout.jobs[0].K, aout.d_front, R, aout.jobs[0].O / 128, aout.jobs[0].S);
 #else
-        VerifyWmmaOutSplitK6Kernel<<<dim3(aout.jobs[0].O / 128, aout.jobs[0].S), 256>>>(aout.d_front, R);
+        LaunchVerifyWmmaOutSplit(aout.jobs[0].K, aout.d_front, R, aout.jobs[0].O / 128, aout.jobs[0].S);
 #endif
       } else {
         RunGroup(aout, false, true);
@@ -3790,7 +3790,7 @@ class Engine {
         const bool pub_mix = (R == 1);
         // HcQ8WmmaHiLo wins from R >= 7 on gfx1151 silicon (R=8: 1.12x, R=12: 1.73x, R=16: 2.01x);
         // R = 1..6 stays on LaunchHcQ8Rows (scalar VALU avoids WMMA tile waste and atomic Mid overhead).
-        if (!NumericsExact() && R >= 7 && R <= kHcWRowsMax) {
+        if (UseHcQ8WmmaHiLo(true, NumericsExact(), R)) {
           HcQ8WmmaHiLoLaunch(hc.M, hc.w1, H_, R, x_, inject ? post_ : nullptr, hcw_, hc.q8, pub_dots, pub_mix);
         } else {
           qwen4::LaunchHcQ8Rows(hc.q8, hc.M, hc.w1, H_, R, x_, inject ? post_ : nullptr, hcw_, nullptr, pub_dots,

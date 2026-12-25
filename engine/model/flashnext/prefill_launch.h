@@ -25,16 +25,12 @@ constexpr int kQsaUnionTileRows = 4;
 // was measured (a 2048-row grid keeps one chunk a launch unless the variable merges it).
 constexpr int kDefaultPrefillLaunchRows = 16384;
 // Join rows when CRUCIBLE_PF_LAUNCH_ROWS is unset (x4-tail): a cold prompt's last partial chunk
-// of up to this many rows joins the last launch ("16384+128"; the daily env pins its own value). A set value
+// of up to this many rows joins the last launch ("16384+3584"; the daily env pins its own value). A set value
 // without "+T" ("8192") has no join; "4096" turns the merge and the join off.
-#ifdef QWEN4_MODEL_TARGET
-constexpr int kDefaultPrefillJoinRows = 128;
-#else
-// Join tails up to 3,584 rows on Flash-Next (19,968 room rows, +470 MiB arena):
-// 16K cold prompts (17,943 tok) run in 1 launch and 32K (35,863 tok) in 2 launches,
-// saving an entire 60.87 GB cold routed-expert DRAM read per avoided tail launch.
+// Join tails up to 3,584 rows on both Qwen4 and Flash-Next (19,968 room rows):
+// 16K cold prompts (17,954 tok Qwen4 / 17,943 tok Flash-Next) run in 1 launch and 32K (35,863 tok)
+// in 2 launches, saving an entire cold routed-expert DRAM read per avoided tail launch.
 constexpr int kDefaultPrefillJoinRows = 3584;
-#endif
 constexpr int kDefaultPrefillLaunchGrid = 4096;
 
 // A tail of at most this many rows runs the small-row kernels alone (Engine::Prefill: fp32 x, PleMixKernel), and in
@@ -115,7 +111,7 @@ inline int PrefillLaunchSetting(const char* value, int grid) {
 }
 
 // x4-tail: the join rows of CRUCIBLE_PF_LAUNCH_ROWS="L+T": T, or 0 when the value has no "+T". Unset gives
-// kDefaultPrefillJoinRows for the grid kDefaultPrefillLaunchGrid, so the default launch is "16384+128". Only a valid
+// kDefaultPrefillJoinRows for the grid kDefaultPrefillLaunchGrid, so the default launch is "16384+3584". Only a valid
 // setting has join rows (PrefillLaunchSetting).
 inline int PrefillJoinSetting(const char* value, int grid) {
   if (!value) return grid == kDefaultPrefillLaunchGrid ? kDefaultPrefillJoinRows : 0;
