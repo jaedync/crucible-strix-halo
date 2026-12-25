@@ -28,8 +28,8 @@ The pack has 144 logical projections and 240 matrices because each GDP input has
 GDP keys use K4. The other matrices use K5. The draft and routed experts keep their original formats.
 The sidecar requires non-exact inference. Unset the variable to use the stock trunk weights.
 
-In non-exact mode (`CRUCIBLE_EXACT=0`), lossless `native_prefill` (`NativePrefill::kAll`, `+4,480 MiB`) is enabled by default for both `full-k54` and stock trunks.
-Append `,native_prefill=off` to a trunk directory (or set `CRUCIBLE_NEMO_TRUNK=native_prefill=off` for the stock trunk) to disable the native prefill overlay.
+In non-exact mode (`EXACT=0` with the `CRUCIBLE_` prefix), lossless `native_prefill` (`NativePrefill::kAll`, `+4,480 MiB`) is enabled by default for both `full-k54` and stock trunks.
+Append `,native_prefill=off` to a trunk directory (or set `NEMO_TRUNK=native_prefill=off` with the `CRUCIBLE_` prefix for the stock trunk) to disable the native prefill overlay.
 Override modes `native_prefill=mx8`, `native_prefill=bf16`, and `native_prefill=fp32_gdp` remain accepted.
 
 Download the prebuilt `full-k54` sidecar (`1.88 GB`) from Hugging Face:
