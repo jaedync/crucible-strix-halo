@@ -29,7 +29,7 @@ The same text is in the notes of each release on GitHub.
   - Added opt-in native BF16 Huffman and MXFP8 `TileProduct` prefill overlays via `CRUCIBLE_NEMO_TRUNK` `,native_prefill[=all|mx8|bf16|fp32_gdp]` (`#381`). Rust UMA preflight accounts for overlay memory, and `StateTenant` isolates cache keys.
   - Fused BF16 wide updates, E/Dense/DSA prefill panels, native GDP scan, DSA attend panels, 3-bank `TileProduct`, stored-order BF16 `W2` experts, and prefill `MixNorm` (`#385`, `#388`, `#395`).
   - Added register-based DSA top-k selection with causal index scoring, lookahead gather prefetch, and opt-in `-DNEMOCHONK_PREFILL_16K=ON` (`#403`). Added a balanced 4-wave GDP ring scan (`6.99 -> 5.48 ms` per 8,192-row panel, bitwise equal, `#405`).
-  - Added sparse expert `W2`, E4M3 activations, `UnreadFinalRows` skipping, event-based host sleep (`pass_wait.h`), and `tools/roofline_probe.py` (`#409`).
+  - Added sparse expert `W2`, E4M3 activations, `UnreadFinalRows` skipping, event-based host sleep (`pass_wait.h`), and `tools/perf/roofline_probe.py` (`#409`).
   - Three strict-quiet paired A/B/B/A rounds on Radeon 8060S (`16,384`-row pass) cut native 16K prefill `-8.1%` to `-8.3%` over `#405`. Latency dropped `5,147 -> 4,721 ms` (`3,471 tok/s`) with `3,277/3,277` identical KL rows and `0` spills.
 - **Qwen 4 checkpoint fold (`#413`):**
   - Replaced scalar `fmaf` in host pending-GDN row folding with AVX2/FMA3 vectorization and reused checkpoint buffers. Live 64K multi-turn Qwen 4 decode rose from `130` to `232 tok/s` (`288` to `358 tok/s` on full-accept replies).
@@ -42,7 +42,7 @@ The same text is in the notes of each release on GitHub.
 - **Mistral 5 Nano `Q8_G64` routed expert down-projections (`#387`):**
   - Upgraded the 28 target `layers.*.routed_expert_down_proj` matrices from `Q5_G32` to `Q8_G64` panel layout. MTP draft down-projections stay at `Q4`.
   - On Radeon 8060S (`3,277` held-out tokens): overall `full-k54` KL divergence dropped `19.27%`. Bottom-10% fork KL dropped `18.76%`, and bottom-5% fork KL dropped `20.36%`.
-  - Resident memory rose by `+22,708,224` bytes (`52,712,878,784` packed bytes), `0` kernel spills were added, and spill keys bumped to `nemochonk-kv-v3`.
+  - Resident memory rose by `+22,708,224` bytes (`52,712,878,784` packed bytes). All changed kernels added `0` spills, and spill keys bumped to `nemochonk-kv-v3`.
 - **Cross-family multi-turn cache fixes (`#404`, `#406`, `#410`, `#413`, `786f678`, `fbc04ad`):**
   - Preserved GLM-5.3-Flash speculative turn-end KDA and MTP checkpoints (`#410`) and stopped sharing prefix rows past a routed-thought close (`#406`).
   - Captured post-decode turn-end KV entries in Muse-Glimmer-1.5-30B (`#404`). Added per-tokenizer `ReplyMemory` in `crucible-server` so Muse-Glimmer and NemoChonk follow-up turns miss at most `1` prior token instead of `190` to `200` (`#413`).
@@ -59,14 +59,14 @@ The same text is in the notes of each release on GitHub.
   - Fixed named `tool_choice` resolution for Codex `namespace` tools (`#415`), bounded listener connection threads, re-armed keep-alive deadlines, and deferred `100 Continue` until post-auth admission (`#415`).
   - Aligned OpenAI Chat, OpenAI Responses, and Anthropic Messages API contracts (`#416`). Serialized `ApiError.code`, mapped HTTP `429` with `Retry-After`, and echoed `request.model` on `/v1/completions`.
   - Accepted `content: null` and `tool_calls: []`, preserved `stop_sequences` on `tool_choice: "auto"` and JSON constraints, and failed GTT probes closed when `mem_info_gtt_used` is unreadable (`#416`).
-  - **API validation note (`#416`):** `POST /v1/messages/count_tokens` now applies the same validation rules as `/v1/messages`. Unknown fields such as `container` and `context_management` now return HTTP `400` instead of being ignored.
+  - **API validation note (`#416`):** `POST /v1/messages/count_tokens` now applies the same validation rules as `/v1/messages`. Unsupported fields such as `container` and `context_management` now return HTTP `400`.
 - **Multi-family engine and PD protocol fixes (`#417`):**
   - Dispatched wide `K7`/`K8` async head GEMV and enabled Flash-Next `K3..8` draft quantization. Initialized Muse-Glimmer sampling penalties with the model vocabulary size.
   - Enforced PD MTP warmup bounds against slot MTP capacity and isolated speculative checkpoint carry on slot overwrite. Unpacked unknown-format GDN states to FP32 and deducted DeepSeek-V4.1 cache budgets from host headroom.
-  - **PD upgrade note (`#417`):** Native prefill-decode metadata bumped from `PD_META3` to `PD_META4` to bind numerics mode (`exact` / `ablate`) in the wire header. Upgrade both PD sender and receiver peers together.
+  - **PD upgrade note (`#417`):** Native prefill-decode metadata bumped from `PD_META3` to `PD_META4` to bind `numerics_exact` and `gdn_state_bf16` in the wire header. Upgrade both PD sender and receiver peers together.
 - **Formal Verification #1, #2, #3, fuzzing, and deterministic slop rules (`#383`, `#389`, `#390`, `#393`, `#399`, `#400`, `#406`, `#408`):**
   - Resolved all `7` FV1 state-spill defects (`59` TLC checks, `386` ASan/UBSan traces, `32` mutants, `#390`).
-  - Resolved `6` FV2 scheduler defects (`64` TLC checks, `227` traces, `20` mutants, `#383`, `#399`, `#400`). Resolved `2` FV3 USB4 lane-lease defects (`31` TLC checks, `138` traces, `20` mutants, `#389`, `#406`).
+  - Resolved `6` FV2 scheduler defects (`64` TLC checks, `227` traces, `20` mutants, `#383`, `#399`, `#400`). Closed FV3 USB4 lane-lease F1 (cancel fencing) and receiver-side F2 (lost frame 7 fencing) with `31` TLC checks, `138` traces, and `20` mutants (`#389`, `#406`).
   - Added seeded C++ and Rust `/v1/messages` fuzz suites (`CRUCIBLE_FUZZ_SEEDS=N`) and fixed `7` discovered bugs (`#393`).
   - Added `19` tested `ast-grep` slop rules and a per-file ratchet (`tools/ci/slop_ratchet.py`, pinned `ast-grep-cli==0.51.1` with SHA-256 hash verification in CI, `#408`).
 - **Release packaging, identity, and architecture consolidation (`#376`, `#377`, `#386`, `#398`, `#399`, `#400`, `#407`, `#411`):**
@@ -77,7 +77,7 @@ The same text is in the notes of each release on GitHub.
 
 - **Strix-Notes (`#372`, `#373`, `#374`):**
   - Kept tool calls that repeat a parameter with identical text, logging `duplicate_parameter` in `crucible_tool_pass` (`#372`). Conflicting values and strict-mode repeats stay rejected.
-  - Prevented a slow SSD from triggering an engine kill during state-disk I/O (`#373`).
+  - Prevented slow SSD reads from triggering an engine kill (`#373`).
   - Cut 320K-token chat turn preparation from `1 s` to `25 ms` with `8` malloc arenas and expanded piece caching (`#374`).
 - **Yifei Zheng (`#391`):**
   - Reported per-chunk prefill progress from Muse-Glimmer-1.5-30B to the scheduler so long prompts do not trip the 300-second watchdog. Shared prefill request validation across host and HIP backends.
@@ -85,7 +85,7 @@ The same text is in the notes of each release on GitHub.
 ### Platform Notes
 
 - **Linux 7.3 `gfx1151` GPU freeze advisory (`ROCm/amdgpu#251`, `#413`):**
-  - Linux `7.3` through `7.3.10` and `7.4` release candidates enable a second graphics pipe (`pipe1`, commit `fec62b5e1425`) on `gfx1151`. This pipe can freeze the GPU with `ring gfx_0.1.0 timeout` ([ROCm/amdgpu#251](https://github.com/ROCm/amdgpu/issues/251)).
+  - Linux `7.3` through `7.3.10` and `7.4.0` release candidates enable a second graphics pipe (`pipe1`, commit `fec62b5e1425`) on `gfx1151`. This pipe can freeze the GPU with `ring gfx_0.1.0 timeout` ([ROCm/amdgpu#251](https://github.com/ROCm/amdgpu/issues/251)).
   - Linux `7.3.11+`, Linux `7.4+`, and Linux `7.2` disable `pipe1`. `./crucible doctor` now checks kernel version and reports `PASS gfx-pipe1` or an actionable warning (`#413`).
 
 ## v0.57.0 (2026-12-24)
