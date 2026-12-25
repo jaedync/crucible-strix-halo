@@ -27,7 +27,9 @@ It has two parts:
 The request path, from HTTP to the kernels and back:
 
 1. A client sends a chat request to `build/crucible serve` (`rust/crucible-server`) on `127.0.0.1`.
-   A reverse proxy in front of the server is optional. The server itself has no authentication.
+   A reverse proxy in front of the server is optional.
+   API key authentication (`--api-key-file`, created with `./crucible api-key` and sent via `Authorization: Bearer` or `x-api-key`) is optional on loopback and private binds and required on public or wildcard binds.
+   When active, authentication applies to all routes except `GET /health`.
 2. `rust/crucible-server/src/` (`api.rs`, `messages_api.rs`, `responses_api.rs`) checks the request. `rust/crucible-chat` renders the chat template,
    tokenizes the prompt, and prepares tool requests. `rust/crucible-server/src/vision/` encodes image inputs.
 3. The Rust scheduler (`rust/crucible-server/src/sched/`) queues the request on the batched backend (the default,
