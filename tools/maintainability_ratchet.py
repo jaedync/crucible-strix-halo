@@ -80,7 +80,7 @@ FILE_LOC_CEILINGS: dict[str, int] = {
     'engine/runtime/kv_page_pool.h': 2503,
     'engine/runtime/qwen4_dflash2.h': 1748,
     'engine/runtime/state_disk.h': 2004,
-    'rust/crucible-server/src/cli/native_tokenizer.rs': 1776,
+    'rust/crucible-server/src/cli/native_tokenizer.rs': 1661,
     'rust/crucible-server/src/sched/backend.rs': 1752,
 }
 

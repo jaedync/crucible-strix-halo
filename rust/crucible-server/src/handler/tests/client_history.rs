@@ -33,7 +33,7 @@ fn null_and_empty_chat_fields_are_absent() {
         CHAT,
         plain,
         &[
-            (r#""content":"Go""#, r#""content":"Go","name":null"#),
+            (r#""content":"Go""#, r#""content":"Go","name":null,"tool_calls":[]"#),
             (
                 r#""content":"Hi""#,
                 r#""content":"Hi","refusal":null,"annotations":[],"audio":null,"function_call":null,"tool_calls":[]"#,
@@ -47,7 +47,10 @@ fn null_and_empty_chat_fields_are_absent() {
         (r#""content":"Hi""#, r#""content":"Hi","refusal":"No.""#),
         (r#""content":"Hi""#, r#""content":"Hi","audio":{"id":"a"}"#),
         (r#""content":"Hi""#, r#""content":"Hi","tool_calls":{}"#),
-        (r#""content":"Go""#, r#""content":"Go","tool_calls":[]"#),
+        (
+            r#""content":"Go""#,
+            r#""content":"Go","tool_calls":[{"id":"c","type":"function","function":{"name":"read","arguments":"{}"}}]"#,
+        ),
         (r#""content":"data""#, r#""content":"data","name":"""#),
         (r#""type":"function","function":{"name":"read","arg"#, r#""type":null,"function":{"name":"read","arg"#),
     ] {

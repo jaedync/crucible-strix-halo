@@ -271,7 +271,7 @@ The request body is an Anthropic Messages body. `rust/crucible-server/src/anthro
 | `output_config.format` `{"type":"json_schema","schema":...}` | `response_format` `json_schema` with that `schema` (no prompt text) |
 | `enable_thinking`, `reasoning_effort`, `chat_template_kwargs` | the Chat template settings, including those in `extra_body` |
 | no thinking switch and no effort | the server default (`--default-thinking`) |
-| `max_tokens`, `stream`, `temperature`, `top_p`, `top_k`, `min_p`, `seed`, penalties, `stop_sequences`, `metadata`, `service_tier`, `context_management`, `cache_control`, `container` | ignored (another unknown field gets HTTP 400, because it could change the prompt) |
+| `max_tokens`, `stream`, `temperature`, `top_p`, `top_k`, `min_p`, `seed`, penalties, `stop_sequences`, `metadata`, `service_tier`, `cache_control` | validated (generation fields) or ignored (hints) without changing the prompt; unknown fields such as `container` and `context_management` get HTTP 400 |
 | `cache_control: {"type":"ephemeral"}` on `system`, `tools`, and `messages` blocks | maps each breakpoint to a 64-token grid offset on `/v1/messages` (up to 16 entries; ignored by token count and for other values) |
 | `citations` on blocks and tools | ignored |
 
@@ -830,7 +830,7 @@ The grammar controls the format, not the accuracy of the verdict.
 - `choices` accepts 1 to 16 distinct labels. Each label has 1 to 32 ASCII letters, digits, underscores or hyphens.
   A label cannot contain the trigger or start with another label.
 - Use only these three fields. The server rejects extra fields, invalid values and nonempty `tools` lists with HTTP 400.
-  This applies even with `tool_choice: "none"`. As with JSON output, stop strings do not cut the answer short.
+  This applies even with `tool_choice: "none"`. Stop strings do not cut a `triggered_suffix` or forced-call grammar short; JSON formats and `tool_choice: "auto"` keep stop strings active.
 
 ## Tool calls
 
@@ -939,7 +939,7 @@ The reason codes of the native parsers are `incomplete_call`, `invalid_json`, `i
 `too_many_calls` and `invalid_control`. The tool policy adds codes such as `unknown_function`, `tool_choice`,
 `parallel_calls` and `schema_mismatch` (strict tools).
 The Mistral content keeps the marker spellings, for example `[TOOL_CALLS]run[ARGS]{"x":`. A `stop` string also cuts this text,
-except in a request with a grammar, where the server does not apply `stop` strings. A valid Mistral or Inkling call separates
+except in a request with a forced-call or `triggered_suffix` grammar, where the server does not apply `stop` strings. JSON formats and `tool_choice: "auto"` keep `stop` strings active. A valid Mistral or Inkling call separates
 the text before it from the text after it, so a `stop` string does not match across the call.
 The usage of `/v1/responses` and `/v1/messages` has the same two fields.
 Inkling can write prose after a call. This prose goes out when the output ends, in its order with the text of a failed group.

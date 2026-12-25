@@ -169,12 +169,13 @@ class HostPressureReader {
       if (!name.starts_with("card") || name.find('-') != std::string::npos) continue;
       const fs::path dev = it->path() / "device";
       const auto gtt_total = ReadCounter(dev / "mem_info_gtt_total");
-      const auto gtt_used = ReadCounter(dev / "mem_info_gtt_used");
-      if (!gtt_total || !gtt_used || *gtt_total == 0) continue;
+      if (!gtt_total || *gtt_total == 0) continue;
       if (best.has_value() && best->gtt_total >= *gtt_total) continue;
+      // A missing use reading must not remove a known capacity ceiling.
+      const uint64_t gtt_used = ReadCounter(dev / "mem_info_gtt_used").value_or(*gtt_total);
       GpuMemCounters g;
       g.gtt_total = *gtt_total;
-      g.gtt_used = *gtt_used;
+      g.gtt_used = gtt_used;
       // VRAM adds capacity only when its use is readable too; otherwise it would count as free.
       const auto vram_used = ReadCounter(dev / "mem_info_vram_used");
       const auto vram_total = ReadCounter(dev / "mem_info_vram_total");

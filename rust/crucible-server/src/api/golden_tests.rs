@@ -206,18 +206,18 @@ fn section(kind: &str, setup: &Setup, cases: &[(&'static str, Value)]) -> String
 }
 
 const GOLDEN: &[(&str, &str)] = &[
-    ("plain-chat", "344d019163559525"),
-    ("plain-completion", "3e84e734d766fcfb"),
-    ("nemochonk-chat", "0b249ae12ec752e2"),
-    ("nemochonk-completion", "c9d1bdb3e11bca7a"),
-    ("vendor-chat", "df327d99c8e42743"),
-    ("vendor-completion", "eeb6b810a43eab6d"),
-    ("limited-chat", "e1603044154c0145"),
-    ("limited-completion", "f6e8eb4bc79d5cb7"),
-    ("unstructured-chat", "34180e3a299bc7f2"),
-    ("unstructured-completion", "bb4c8089fe5467b3"),
-    ("nemochonk-unstructured-chat", "b8d2022806e96695"),
-    ("nemochonk-unstructured-completion", "6f94819577494597"),
+    ("plain-chat", "b8ca448bb0630f92"),
+    ("plain-completion", "cc4cbb860215bd3d"),
+    ("nemochonk-chat", "943bf36845b566b1"),
+    ("nemochonk-completion", "e1d0399b142c8389"),
+    ("vendor-chat", "e0156e8d26c0c420"),
+    ("vendor-completion", "03777538a622d7a6"),
+    ("limited-chat", "7cd967861973d6a9"),
+    ("limited-completion", "2f120e73d2b6ace0"),
+    ("unstructured-chat", "1c73a16e4931c4ad"),
+    ("unstructured-completion", "b89839528635bdbb"),
+    ("nemochonk-unstructured-chat", "c644676424ea8194"),
+    ("nemochonk-unstructured-completion", "00edd5a413ec6311"),
 ];
 
 #[test]

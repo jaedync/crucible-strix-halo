@@ -135,6 +135,8 @@ pub struct CompletionResponse {
     pub(crate) retried: Option<i64>,
     /// This reply is one choice of a reply with n > 1.
     place: Option<choices::Place>,
+    /// True when the engine ended generation due to max_tokens (distinct from streamed tool fallback).
+    upstream_truncated: bool,
 }
 
 /// A parsed reply that did not go out yet.
@@ -199,13 +201,21 @@ pub(crate) fn opens_thinking(request: &Request, glm5next: bool) -> bool {
         && should_split_thinking(request.kind == "chat", request.enable_thinking, glm5next)
 }
 
-/// A grammar decides the end of its output, so stop strings do not apply to it.
-/// The NemoChonk tool-token exclusion mask still permits free text, so user stop strings stay active.
+/// Keep stop strings active unless a forced-call or triggered_suffix grammar owns the stop boundary.
 fn stop_strings(request: &Request) -> Vec<String> {
-    if request.constraint.as_ref().is_some_and(|c| !crate::structured::nemochonk::is_tool_token_mask(c)) {
-        vec![]
-    } else {
+    let Some(constraint) = request.constraint.as_ref() else {
+        return request.stop.clone();
+    };
+    if crate::structured::nemochonk::is_tool_token_mask(constraint) {
+        return request.stop.clone();
+    }
+    let kind = constraint.get("kind").and_then(Value::as_str);
+    if matches!(kind, Some("json_object" | "json_schema"))
+        || (!request.tools.is_empty() && request.tool_choice.as_str() == Some("auto"))
+    {
         request.stop.clone()
+    } else {
+        vec![]
     }
 }
 
@@ -240,7 +250,7 @@ impl CompletionResponse {
         base.insert("id".into(), Value::Str(format!("{}{}", if chat { "chatcmpl-" } else { "cmpl-" }, uuid4_hex())));
         base.insert("object".into(), Value::str(if chat { "chat.completion.chunk" } else { "text_completion" }));
         base.insert("created".into(), Value::Int(wall_time() as i64));
-        base.insert("model".into(), Value::Str(service.opt.model.clone()));
+        base.insert("model".into(), Value::Str(request.model.clone()));
         base.insert("seed".into(), crate::pyval::IntoValue::into_value(request.seed));
         let stream = service.tokenizer.stream()?;
         let stop = stop_strings(request);
@@ -322,7 +332,12 @@ impl CompletionResponse {
             muted: false,
             retried: None,
             place: None,
+            upstream_truncated: false,
         })
+    }
+
+    fn streamed_tool_fallback(&self) -> bool {
+        self.tools.as_ref().is_some_and(|t| t.fallback && t.streamed_calls_started())
     }
 
     fn view(&self) -> OutView {
@@ -330,6 +345,8 @@ impl CompletionResponse {
             prompt_count: self.prompt_count,
             matched: if self.stop_filter.stopped { self.stop_filter.matched.clone() } else { None },
             call_sites: vec![],
+            max_tokens_truncated: Some(self.upstream_truncated),
+            streamed_tool_fallback: self.streamed_tool_fallback(),
         }
     }
 
@@ -349,11 +366,14 @@ impl CompletionResponse {
     }
 
     fn send_json(&mut self, wire: &mut Wire, body: Value) -> Res<()> {
+        let streamed_tool_fallback = self.streamed_tool_fallback();
         let reply = if let Some(sink) = self.sink.as_mut() {
             let view = OutView {
                 prompt_count: self.prompt_count,
                 matched: if self.stop_filter.stopped { self.stop_filter.matched.clone() } else { None },
                 call_sites: self.tools.as_ref().map_or(vec![], |tools| tools.call_sites().to_vec()),
+                max_tokens_truncated: Some(self.upstream_truncated),
+                streamed_tool_fallback,
             };
             sink.reply(&body, &view)
         } else {
@@ -810,6 +830,7 @@ impl CompletionResponse {
         tail.push_str(&self.stop_filter.flush());
         let full_text = format!("{}{}", self.text, tail);
         let mut reason = if self.stop_filter.stopped { "stop" } else { upstream }.to_string();
+        self.upstream_truncated = reason == "length" && !(native.is_some() && eos_seen);
         let mut deltas = vec![];
         let mut message;
         if let Some((calls, native_deltas)) = native {
@@ -828,21 +849,15 @@ impl CompletionResponse {
             deltas = native_deltas;
         } else if let Some(text) = self.reasoning_calls.clone() {
             let mut parser = self.reasoning_parser(&text)?;
-            let (m, d, r) = parser.finish(&reason).map_err(tool_fail)?;
+            (message, deltas, reason) = parser.finish(&reason).map_err(tool_fail)?;
             self.tools = Some(parser);
-            message = m;
-            deltas = d;
-            reason = r;
             if let Value::Dict(d) = &mut message {
                 d.insert("content".into(), Value::Null);
             }
         } else if let Some(tools) = self.tools.as_mut() {
             tools.feed(&tail).map_err(tool_fail)?;
             tools.stopped = self.stop_filter.stopped;
-            let (m, d, r) = tools.finish(&reason).map_err(tool_fail)?;
-            message = m;
-            deltas = d;
-            reason = r;
+            (message, deltas, reason) = tools.finish(&reason).map_err(tool_fail)?;
         } else {
             message = Value::Dict(dict! {"role" => "assistant", "content" => full_text.clone()});
         }
@@ -924,9 +939,10 @@ impl CompletionResponse {
             let invalid = self.native_invalid.or(tools.and_then(|t| t.invalid.as_deref()));
             usage.insert("tool_call_fallback".into(), Value::Bool(true));
             usage.insert("tool_call_invalid".into(), invalid.map(Value::str).unwrap_or(Value::Null));
-            // The token limit cuts a legal prefix. That is not a fault of the grammar.
+            // The token limit or a client stop string cuts a legal prefix. That is not a fault of the grammar.
             let violation = crate::structured::violation(&self.request)
                 && !native_cut
+                && !self.stop_filter.stopped
                 && !tools.is_some_and(|t| t.free_text);
             service.emit(&crate::metrics::fallback_line(
                 &request_id,
@@ -1019,7 +1035,12 @@ impl CompletionResponse {
         usage: Dict,
         timing: Option<Dict>,
     ) -> Res<()> {
-        let content = message.get("content").and_then(Value::as_str).unwrap_or("").to_string();
+        let content = if self.streamed_tool_fallback() {
+            // Omit already-streamed raw <tool_call> markup from trailing delta.content.
+            self.tools.as_ref().map_or("", |t| t.content_prefix()).to_string()
+        } else {
+            message.get("content").and_then(Value::as_str).unwrap_or("").to_string()
+        };
         let rest = py_slice_from(&content, self.displayed).to_string();
         self.content_and_calls(wire, &rest, content.len() - rest.len(), deltas, None)?;
         let last = if self.request.include_usage { None } else { timing.clone() };
@@ -1319,7 +1340,24 @@ mod tests {
         req.constraint = Some(crate::structured::nemochonk::forbid_tool_tokens().unwrap());
         assert_eq!(stop_strings(&req), vec!["END"]);
 
+        // ANTHROPIC-03: JSON format constraints and auto tool_choice preserve stop_sequences.
         req.constraint = Some(Value::Dict(dict! {"kind" => "json_object", "spec" => "{}"}));
+        assert_eq!(stop_strings(&req), vec!["END"]);
+
+        req.constraint = Some(Value::Dict(dict! {"kind" => "json_schema", "spec" => "{}"}));
+        assert_eq!(stop_strings(&req), vec!["END"]);
+
+        req.tools = vec![Value::Dict(dict! {"type" => "function", "function" => dict! {"name" => "f"}})];
+        req.tool_choice = Value::str("auto");
+        req.constraint = Some(Value::Dict(dict! {"kind" => "structural_tag", "spec" => "{}"}));
+        assert_eq!(stop_strings(&req), vec!["END"]);
+
+        // Forced tool call and triggered_suffix structural_tag grammars still suppress stop strings.
+        req.tool_choice = Value::str("required");
+        assert!(stop_strings(&req).is_empty());
+
+        req.tools.clear();
+        req.tool_choice = Value::str("auto");
         assert!(stop_strings(&req).is_empty());
     }
 

@@ -600,6 +600,16 @@ impl ToolOutput {
         )
     }
 
+    /// True when at least one tool-call delta has already been emitted to the stream.
+    pub fn streamed_calls_started(&self) -> bool {
+        self.stream.as_ref().is_some_and(|s| !s.calls.is_empty())
+    }
+
+    /// The prose content before any tool-call block.
+    pub fn content_prefix(&self) -> &str {
+        &self.content
+    }
+
     /// The message, its tool-call deltas and the finish reason. Output that does not parse as valid calls under the
     /// request's tool policy is the answer text. Err: an error that the original does not catch.
     pub fn finish(&mut self, reason: &str) -> ToolResult<(Value, Vec<Value>, String)> {
@@ -614,7 +624,7 @@ impl ToolOutput {
                 self.fallback = true;
                 self.invalid = Some(code.to_string());
                 // Deltas of a call already went out: the reason is "length", so clients do not run a cut call.
-                let started = self.stream.as_ref().is_some_and(|s| !s.calls.is_empty());
+                let started = self.streamed_calls_started();
                 let mut message = Dict::new();
                 message.insert("role".into(), Value::str("assistant"));
                 message.insert("content".into(), Value::Str(text));

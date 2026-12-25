@@ -7,7 +7,7 @@ pub struct ApiError {
     pub message: String,
     pub param: Option<String>,
     pub status: u16,
-    /// For the log only (metrics.client_error_line).
+    /// Machine-readable error code (serialized in OpenAI error bodies and logged in metrics.client_error_line).
     pub code: Option<String>,
     pub counts: Option<Value>,
     /// AuthError: "authentication_error" (the body then has the Anthropic form too).

@@ -343,7 +343,10 @@ impl Service {
         let mut map = self.client_requests.lock().unwrap();
         let open = map.get(address).copied().unwrap_or(0);
         if open >= self.opt.max_requests_per_client {
-            return Err(ApiError::status("This client has too many open requests. Try again later.", 429));
+            let mut err = ApiError::status("This client has too many open requests. Try again later.", 429)
+                .with_code("rate_limit_exceeded");
+            err.headers.push(("Retry-After".into(), "1".into()));
+            return Err(err);
         }
         map.insert(address.clone(), open + 1);
         Ok(true)

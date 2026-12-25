@@ -121,15 +121,7 @@ pub fn chat_body(body: &Value) -> R<Value> {
         }
     }
     if let Some(stops) = api.get("stop_sequences").filter(|v| !v.is_null()) {
-        if stops.as_list().is_some_and(|l| l.len() > MAX_STOP_SEQUENCES) {
-            return Err(ApiError::param("stop_sequences takes at most four strings.", "stop_sequences"));
-        }
-        if stops.as_list().is_none() || crate::stop::validate_stop(Some(stops)).is_err() {
-            return Err(ApiError::param(
-                "stop_sequences must be a list of nonempty UTF-8 strings, each at most 4096 bytes.",
-                "stop_sequences",
-            ));
-        }
+        anthropic::validate_stop_sequences(stops)?;
         result.insert("stop".into(), stops.clone());
     }
     if let Some(stream) = api.get("stream").filter(|v| !v.is_null()) {
@@ -137,14 +129,6 @@ pub fn chat_body(body: &Value) -> R<Value> {
         if matches!(stream, Value::Bool(true)) {
             // the counts of message_delta
             result.insert("stream_options".into(), Value::Dict(dict! {"include_usage" => true}));
-        }
-    }
-    if let Some(Value::Dict(thinking)) = api.get("thinking") {
-        if matches!(thinking.get("type"), Some(Value::Str(t)) if t == "enabled") {
-            if let Some(budget) = thinking.get("budget_tokens") {
-                // the chat path closes the think block there
-                crate::api::sampling::insert(&mut result, "max_thinking_tokens", budget)?;
-            }
         }
     }
     Ok(Value::Dict(result))
@@ -808,10 +792,15 @@ mod tests {
     #[test]
     fn counts_accept_generation_hints_without_changing_the_prompt() {
         let raw = base(
-            r#", "seed":5, "service_tier":"auto", "speed":"standard", "inference_geo":"us",
+            r#", "service_tier":"auto", "speed":"standard", "inference_geo":"us",
                          "workspace_id":"local", "user_profile_id":"local", "cache_control":{"type":"ephemeral"}"#,
         );
         assert!(py_eq(&anthropic::chat_body(&raw).unwrap(), &anthropic::chat_body(&base("")).unwrap()));
+        // ANTHROPIC-06: generation fields like seed are validated and forwarded without changing messages.
+        let seeded = base(r#", "seed":5"#);
+        let converted = anthropic::chat_body(&seeded).unwrap();
+        assert!(py_eq(converted.get("messages").unwrap(), anthropic::chat_body(&base("")).unwrap().get("messages").unwrap()));
+        assert!(matches!(converted.get("seed"), Some(Value::Int(5))));
     }
 
     #[test]
