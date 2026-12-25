@@ -1,0 +1,681 @@
+{
+  "spec": "pdLease.qnt",
+  "quint": "0.33.1",
+  "invariants": [
+    "lanePoisonOnlyWhenDirty",
+    "atMostOnceCommitAndClaim",
+    "creditConservation",
+    "noCancelledStaged",
+    "fenceAgreementAtQuiescence",
+    "dirtyLanesAreFenced",
+    "stagedBytesAreVerified",
+    "noPayloadOnFencedLanes",
+    "creditWithinBudget",
+    "noOrphanTicket",
+    "cancelNeverFencesRoute"
+  ],
+  "syncCommit": "980af4f",
+  "covers": [
+    {
+      "path": "engine/serve/pd_usb4.h",
+      "what": "LaneLease and HostStreams::Lease (take, the three states, fence in the destructor) and Move (a lane error, the deadline, the loss of the control link)"
+    },
+    {
+      "path": "engine/serve/pd_wire.h",
+      "what": "Transfer: frames 8, 5, 6, 9 and 7, BindStreams, the lane threads, the digest check, Commit and AwaitCommit (the commit callback, the refusal and the final frame); Listener::Receive; Send. The delta frame 10 and the MTP leaves are outside the model"
+    },
+    {
+      "path": "engine/serve/pd_native.h",
+      "what": "Receiver: ReserveTicket, Cancel, Claim, Sweep, Prepare, Loop, ErasePromise, Used; Publish and InstallExport of the producer. SkipStage is outside the model"
+    },
+    {
+      "path": "engine/serve/batch_session_open.h",
+      "what": "only the fence check in Open and ClaimPrompt"
+    },
+    {
+      "path": "engine/serve/batch_session_prefill.h",
+      "what": "only Send with its catch at the end of the prefill"
+    },
+    {
+      "path": "rust/crucible-server/src/sched/pd.rs",
+      "what": "Admission and the route fence, Permit, Lease (wait, claim, drop), submit_reserved, exchange, await_status, prepare_mode"
+    }
+  ],
+  "checks": [
+    {
+      "name": "as-is",
+      "why": "The code as it is, with every bound of the spec. The traces for the conformance test come from this variant. RARE changes only how often the simulator takes a cancel, a fault or an expiry. TLC stops at the shortest violation, which is finding F3.",
+      "replace": [
+        {
+          "from": "pure val RARE = 1 ",
+          "to": "pure val RARE = 12 "
+        }
+      ],
+      "expect": {
+        "violates": "fenceAgreementAtQuiescence"
+      }
+    },
+    {
+      "name": "no-fault",
+      "why": "The code as it is with cancels, an expiry, a replay and a reused ticket name, and with no fault: every property holds.",
+      "replace": [
+        {
+          "from": "pure val MAX_FAULTS = 1 ",
+          "to": "pure val MAX_FAULTS = 0 "
+        }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "one-fault",
+      "why": "The code as it is with one fault, an expiry and a reused ticket name: every property except the fence agreement (F3) holds.",
+      "replace": [
+        {
+          "from": "pure val MAX_REPLAYS = 1 ",
+          "to": "pure val MAX_REPLAYS = 0 "
+        }
+      ],
+      "invariants": [
+        "lanePoisonOnlyWhenDirty",
+        "atMostOnceCommitAndClaim",
+        "creditConservation",
+        "noCancelledStaged",
+        "dirtyLanesAreFenced",
+        "stagedBytesAreVerified",
+        "noPayloadOnFencedLanes",
+        "creditWithinBudget",
+        "noOrphanTicket",
+        "cancelNeverFencesRoute"
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "faults-and-replay",
+      "why": "The code as it is with one fault and one replay of a ticket.",
+      "replace": [
+        {
+          "from": "pure val MAX_SWEEPS = 1 ",
+          "to": "pure val MAX_SWEEPS = 0 "
+        },
+        {
+          "from": "pure val MAX_REUSE = 1 ",
+          "to": "pure val MAX_REUSE = 0 "
+        }
+      ],
+      "invariants": [
+        "lanePoisonOnlyWhenDirty",
+        "atMostOnceCommitAndClaim",
+        "creditConservation",
+        "noCancelledStaged",
+        "dirtyLanesAreFenced",
+        "stagedBytesAreVerified",
+        "noPayloadOnFencedLanes",
+        "creditWithinBudget",
+        "noOrphanTicket",
+        "cancelNeverFencesRoute"
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "one-host-restarts",
+      "why": "The code as it is with one fault, and one host that restarts alone and finds the old bytes in the lanes.",
+      "replace": [
+        {
+          "from": "pure val MAX_SWEEPS = 1 ",
+          "to": "pure val MAX_SWEEPS = 0 "
+        },
+        {
+          "from": "pure val MAX_REPLAYS = 1 ",
+          "to": "pure val MAX_REPLAYS = 0 "
+        },
+        {
+          "from": "pure val MAX_REUSE = 1 ",
+          "to": "pure val MAX_REUSE = 0 "
+        },
+        {
+          "from": "pure val MAX_RESTARTS = 0 ",
+          "to": "pure val MAX_RESTARTS = 1 "
+        }
+      ],
+      "invariants": [
+        "lanePoisonOnlyWhenDirty",
+        "atMostOnceCommitAndClaim",
+        "creditConservation",
+        "noCancelledStaged",
+        "dirtyLanesAreFenced",
+        "stagedBytesAreVerified",
+        "noPayloadOnFencedLanes",
+        "creditWithinBudget",
+        "noOrphanTicket",
+        "cancelNeverFencesRoute"
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "budget-one",
+      "why": "The code as it is with room for one snapshot: the refused reservation, the wait of 50 ms and the release of the delta base.",
+      "replace": [
+        {
+          "from": "pure val MAX_FAULTS = 1 ",
+          "to": "pure val MAX_FAULTS = 0 "
+        },
+        {
+          "from": "pure val BUDGET = 2 ",
+          "to": "pure val BUDGET = 1 "
+        }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "one-sided-fence",
+      "why": "Finding F3. One side ends in the lease or before it, the other side does not learn that, and only one side fences.",
+      "replace": [
+        {
+          "from": "pure val MAX_SWEEPS = 1 ",
+          "to": "pure val MAX_SWEEPS = 0 "
+        },
+        {
+          "from": "pure val MAX_REPLAYS = 1 ",
+          "to": "pure val MAX_REPLAYS = 0 "
+        },
+        {
+          "from": "pure val MAX_REUSE = 1 ",
+          "to": "pure val MAX_REUSE = 0 "
+        }
+      ],
+      "expect": {
+        "violates": "fenceAgreementAtQuiescence"
+      }
+    },
+    {
+      "name": "cancel-only",
+      "why": "The code as it is where the only event is a client that leaves. These are the bounds of finding F1, and every property holds.",
+      "replace": [
+        {
+          "from": "pure val MAX_FAULTS = 1 ",
+          "to": "pure val MAX_FAULTS = 0 "
+        },
+        {
+          "from": "pure val MAX_SWEEPS = 1 ",
+          "to": "pure val MAX_SWEEPS = 0 "
+        },
+        {
+          "from": "pure val MAX_REPLAYS = 1 ",
+          "to": "pure val MAX_REPLAYS = 0 "
+        },
+        {
+          "from": "pure val MAX_REUSE = 1 ",
+          "to": "pure val MAX_REUSE = 0 "
+        }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "d2-cancel-after-drain",
+      "base": "cancel-only",
+      "why": "Finding F1 (D2) in the code before the fix (commit 8cb5bf2). No fault at all: the client leaves after the receiver read every byte. The commit is refused, and a side fences lanes that it knows are empty.",
+      "replace": [
+        {
+          "from": "pure val FIX_DRAINED = true",
+          "to": "pure val FIX_DRAINED = false"
+        },
+        {
+          "from": "pure val FIX_REFUSAL = true",
+          "to": "pure val FIX_REFUSAL = false"
+        }
+      ],
+      "expect": {
+        "violates": "lanePoisonOnlyWhenDirty"
+      }
+    },
+    {
+      "name": "d2-route-fence",
+      "base": "d2-cancel-after-drain",
+      "why": "Finding F1 in the code before the fix, the effect: with no fault, the decoder stops remote prefill until both engines restart.",
+      "expect": {
+        "violates": "cancelNeverFencesRoute"
+      }
+    },
+    {
+      "name": "lost-ack",
+      "why": "Finding F2 in the code before the fix. No client leaves. The snapshot is committed, and frame 7 does not reach the producer. The receiver fences although every digest passed.",
+      "replace": [
+        {
+          "from": "pure val MAX_SWEEPS = 1 ",
+          "to": "pure val MAX_SWEEPS = 0 "
+        },
+        {
+          "from": "pure val MAX_REPLAYS = 1 ",
+          "to": "pure val MAX_REPLAYS = 0 "
+        },
+        {
+          "from": "pure val MAX_REUSE = 1 ",
+          "to": "pure val MAX_REUSE = 0 "
+        },
+        {
+          "from": "pure val CLIENT_LEAVES = true ",
+          "to": "pure val CLIENT_LEAVES = false "
+        },
+        {
+          "from": "pure val FIX_DRAINED = true",
+          "to": "pure val FIX_DRAINED = false"
+        },
+        {
+          "from": "pure val FIX_REFUSAL = true",
+          "to": "pure val FIX_REFUSAL = false"
+        }
+      ],
+      "expect": {
+        "violates": "lanePoisonOnlyWhenDirty"
+      }
+    },
+    {
+      "name": "fix-settle",
+      "why": "The open part of F3: the code as it is and a signed question before new work, after a transfer with no final frame and after a start. Every property holds with one fault and one restart of one host.",
+      "replace": [
+        {
+          "from": "pure val FIX_SETTLE = false",
+          "to": "pure val FIX_SETTLE = true"
+        },
+        {
+          "from": "pure val MAX_SWEEPS = 1 ",
+          "to": "pure val MAX_SWEEPS = 0 "
+        },
+        {
+          "from": "pure val MAX_REPLAYS = 1 ",
+          "to": "pure val MAX_REPLAYS = 0 "
+        },
+        {
+          "from": "pure val MAX_REUSE = 1 ",
+          "to": "pure val MAX_REUSE = 0 "
+        },
+        {
+          "from": "pure val MAX_RESTARTS = 0 ",
+          "to": "pure val MAX_RESTARTS = 1 "
+        }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "mutant-drained-after-callback",
+      "base": "cancel-only",
+      "mirrors": "The fix sets the state to Drained after done() returns, so a refused commit still fences the lanes.",
+      "replace": [
+        {
+          "from": "val poison = leased and not(drained and FIX_DRAINED)",
+          "to": "val poison = leased and not(x.q.pc == \"ack\" and FIX_DRAINED)"
+        }
+      ],
+      "expect": {
+        "violates": "lanePoisonOnlyWhenDirty"
+      }
+    },
+    {
+      "name": "mutant-commit-keeps-reservation",
+      "mirrors": "The commit callback puts the snapshot in staged_ and does not call ErasePromise (pd_native.h:400). A replay then commits the same reservation again.",
+      "replace": [
+        {
+          "from": "pure val MAX_FAULTS = 1 ",
+          "to": "pure val MAX_FAULTS = 0 "
+        },
+        {
+          "from": "pure val MAX_SWEEPS = 1 ",
+          "to": "pure val MAX_SWEEPS = 0 "
+        },
+        {
+          "from": "pure val MAX_REUSE = 1 ",
+          "to": "pure val MAX_REUSE = 0 "
+        },
+        {
+          "from": "val y = s.erasePromise(q.t, q.gen)",
+          "to": "val y = s"
+        }
+      ],
+      "expect": {
+        "violates": "atMostOnceCommitAndClaim"
+      }
+    },
+    {
+      "name": "mutant-claim-keeps-entry",
+      "base": "cancel-only",
+      "mirrors": "Claim copies the snapshot and does not erase the staged_ entry (pd_native.h:535-559), so a second open gets the same ticket.",
+      "replace": [
+        {
+          "from": "r: { ...x.r, reader: x.r.reader.set(t, ready.a), staged: x.r.staged.set(t, NO_ITEM),",
+          "to": "r: { ...x.r, reader: x.r.reader.set(t, ready.a),"
+        }
+      ],
+      "expect": {
+        "violates": "atMostOnceCommitAndClaim"
+      }
+    },
+    {
+      "name": "mutant-charge-counted-twice",
+      "base": "cancel-only",
+      "mirrors": "The second section of Prepare allocates the snapshot and does not set the charge of the reservation to 0 (pd_native.h:316-324), so one ticket uses the credit twice.",
+      "replace": [
+        {
+          "from": "promised: r.promised.setBy(q.t, c => { ...c, charge: 0 })",
+          "to": "promised: r.promised"
+        }
+      ],
+      "expect": {
+        "violates": "creditConservation"
+      }
+    },
+    {
+      "name": "mutant-credit-not-tracked",
+      "base": "cancel-only",
+      "mirrors": "Prepare moves the charge to the new snapshot and does not add it to credits_, so a live snapshot has no credit.",
+      "replace": [
+        {
+          "from": "credits: r.credits.union(Set(q.x))",
+          "to": "credits: r.credits"
+        }
+      ],
+      "expect": {
+        "violates": "creditConservation"
+      }
+    },
+    {
+      "name": "mutant-commit-without-check",
+      "base": "cancel-only",
+      "mirrors": "The commit callback puts the snapshot in staged_ without the check of the reservation (pd_native.h:401-405). This is also the wrong way to close F1.",
+      "replace": [
+        {
+          "from": "val sameCommit = r.promised.get(q.t).gen == q.gen",
+          "to": "val sameCommit = true"
+        }
+      ],
+      "expect": {
+        "violates": "noCancelledStaged"
+      }
+    },
+    {
+      "name": "mutant-commit-checks-name-only",
+      "mirrors": "The commit callback looks only for the ticket name and not for the generation. A name that is reserved again takes the bytes of the cancelled reservation.",
+      "replace": [
+        {
+          "from": "pure val MAX_FAULTS = 1 ",
+          "to": "pure val MAX_FAULTS = 0 "
+        },
+        {
+          "from": "pure val MAX_SWEEPS = 1 ",
+          "to": "pure val MAX_SWEEPS = 0 "
+        },
+        {
+          "from": "pure val MAX_REPLAYS = 1 ",
+          "to": "pure val MAX_REPLAYS = 0 "
+        },
+        {
+          "from": "val sameCommit = r.promised.get(q.t).gen == q.gen",
+          "to": "val sameCommit = r.promised.get(q.t).gen != 0"
+        }
+      ],
+      "expect": {
+        "violates": "noCancelledStaged"
+      }
+    },
+    {
+      "name": "mutant-no-refusal-frame",
+      "base": "cancel-only",
+      "mirrors": "Only half of the fix: the lease gets the state Drained, and a refused commit sends nothing. The producer cannot tell a refusal from a loss and fences alone.",
+      "replace": [
+        {
+          "from": "pure val FIX_REFUSAL = true",
+          "to": "pure val FIX_REFUSAL = false"
+        }
+      ],
+      "expect": {
+        "violates": "fenceAgreementAtQuiescence"
+      }
+    },
+    {
+      "name": "mutant-refusal-means-fenced",
+      "base": "no-fault",
+      "mirrors": "The producer reads the refusal and reports the text \"USB4 group fenced\", so the Rust side still stops remote prefill (pd.rs:1353, 1120-1123).",
+      "replace": [
+        {
+          "from": "if (n.f7.v == \"ok\") \"ready\" else \"refused\"",
+          "to": "if (n.f7.v == \"ok\") \"ready\" else \"fenced\""
+        }
+      ],
+      "expect": {
+        "violates": "cancelNeverFencesRoute"
+      }
+    },
+    {
+      "name": "mutant-receiver-never-fences",
+      "mirrors": "The destructor of Lease releases the group and does not set poisoned (pd_usb4.h:91), so old lane proofs meet the next transfer with no fence.",
+      "replace": [
+        {
+          "from": "pure val MAX_SWEEPS = 1 ",
+          "to": "pure val MAX_SWEEPS = 0 "
+        },
+        {
+          "from": "pure val MAX_REPLAYS = 1 ",
+          "to": "pure val MAX_REPLAYS = 0 "
+        },
+        {
+          "from": "pure val MAX_REUSE = 1 ",
+          "to": "pure val MAX_REUSE = 0 "
+        },
+        {
+          "from": "poisoned: y.r.poisoned or poison }",
+          "to": "poisoned: y.r.poisoned }"
+        }
+      ],
+      "expect": {
+        "violates": "dirtyLanesAreFenced"
+      }
+    },
+    {
+      "name": "mutant-no-digest-check",
+      "mirrors": "Transfer commits without the digest check of the blocks (pd_wire.h:765-769).",
+      "replace": [
+        {
+          "from": "pure val MAX_SWEEPS = 1 ",
+          "to": "pure val MAX_SWEEPS = 0 "
+        },
+        {
+          "from": "pure val MAX_REPLAYS = 1 ",
+          "to": "pure val MAX_REPLAYS = 0 "
+        },
+        {
+          "from": "pure val MAX_REUSE = 1 ",
+          "to": "pure val MAX_REUSE = 0 "
+        },
+        {
+          "from": "val passes = not(q.bad)",
+          "to": "val passes = true"
+        }
+      ],
+      "expect": {
+        "violates": "stagedBytesAreVerified"
+      }
+    },
+    {
+      "name": "mutant-bind-ignores-fence",
+      "mirrors": "BindStreams does not check poisoned (pd_wire.h:300), so a reservation from before the fence moves its payload on dirty lanes.",
+      "replace": [
+        {
+          "from": "pure val MAX_SWEEPS = 1 ",
+          "to": "pure val MAX_SWEEPS = 0 "
+        },
+        {
+          "from": "pure val MAX_REPLAYS = 1 ",
+          "to": "pure val MAX_REPLAYS = 0 "
+        },
+        {
+          "from": "pure val MAX_REUSE = 1 ",
+          "to": "pure val MAX_REUSE = 0 "
+        },
+        {
+          "from": "else if (r.poisoned) become(x.rThrow())",
+          "to": "else if (false) become(x.rThrow())"
+        }
+      ],
+      "expect": {
+        "violates": "noPayloadOnFencedLanes"
+      }
+    },
+    {
+      "name": "mutant-reserve-counts-promises-only",
+      "base": "budget-one",
+      "mirrors": "ReserveTicket adds only the open reservations and not the snapshots that are still alive (pd_native.h:247-254, 496).",
+      "replace": [
+        {
+          "from": "val held = used(x)",
+          "to": "val held = TICKETS.fold(0, (sum, u) => sum + x.r.promised.get(u).charge)"
+        }
+      ],
+      "expect": {
+        "violates": "creditWithinBudget"
+      }
+    },
+    {
+      "name": "mutant-lease-drop-is-silent",
+      "base": "cancel-only",
+      "mirrors": "Drop of the Rust Lease does not push a Cancel (pd.rs:573-583), so the reservation or the snapshot stays until its expiry.",
+      "replace": [
+        {
+          "from": "owed: d.owed.set(t, false), ctl: d.ctl.append({ op: \"cancel\", t: t })",
+          "to": "owed: d.owed.set(t, false), ctl: d.ctl"
+        }
+      ],
+      "expect": {
+        "violates": "noOrphanTicket"
+      }
+    },
+    {
+      "name": "mutant-refusal-still-fences-producer",
+      "base": "cancel-only",
+      "mirrors": "The producer reads the refusal and throws (pd_wire.h:596-599) with its lease still in the state Partial, so it fences lanes that the refusal calls empty.",
+      "replace": [
+        {
+          "from": "val fence7 = p.poisoned ",
+          "to": "val fence7 = p.poisoned or n.f7.v == \"no\" "
+        }
+      ],
+      "expect": {
+        "violates": "lanePoisonOnlyWhenDirty"
+      }
+    },
+    {
+      "name": "mutant-settle-keeps-own-flag",
+      "base": "fix-settle",
+      "mirrors": "The added question tells the producer the result, and the receiver does not take the fence of the producer.",
+      "replace": [
+        {
+          "from": "r: { ...r, poisoned: fenced, boot: false } }),",
+          "to": "r: { ...r, boot: false } }),"
+        }
+      ],
+      "expect": {
+        "violates": "fenceAgreementAtQuiescence"
+      }
+    },
+    {
+      "name": "mutant-settle-trusts-new-host",
+      "base": "fix-settle",
+      "mirrors": "A host that just started answers the question with \"nothing is open\", and the other side opens its lanes with old bytes in them.",
+      "replace": [
+        {
+          "from": "else if (r.boot) unsettled",
+          "to": "else if (r.boot) false"
+        }
+      ],
+      "expect": {
+        "violates": "dirtyLanesAreFenced"
+      }
+    },
+    {
+      "name": "survivor-no-lane-proof",
+      "base": "one-host-restarts",
+      "mirrors": "BindStreams reads each lane proof and does not compare it (pd_wire.h:321-329).",
+      "why": "The properties still hold: the digest check is a second guard and refuses the wrong bytes. The proof stops the transfer before the payload moves, and that saving is outside the properties.",
+      "invariants": [
+        "lanePoisonOnlyWhenDirty",
+        "atMostOnceCommitAndClaim",
+        "creditConservation",
+        "noCancelledStaged",
+        "dirtyLanesAreFenced",
+        "stagedBytesAreVerified",
+        "noPayloadOnFencedLanes",
+        "creditWithinBudget",
+        "noOrphanTicket",
+        "cancelNeverFencesRoute"
+      ],
+      "replace": [
+        {
+          "from": "val rOwn = u == { x: q.x, k: \"proof\" }",
+          "to": "val rOwn = true"
+        },
+        {
+          "from": "val pOwn = u == { x: p.x, k: \"proof\" }",
+          "to": "val pOwn = true"
+        }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "survivor-open-ignores-fence",
+      "mirrors": "Open on the producer does not check the fence (batch_session_open.h:10-11).",
+      "why": "The properties still hold: BindStreams checks the same flag. The check in Open saves a full prefill that cannot be sent.",
+      "invariants": [
+        "lanePoisonOnlyWhenDirty",
+        "atMostOnceCommitAndClaim",
+        "creditConservation",
+        "noCancelledStaged",
+        "dirtyLanesAreFenced",
+        "stagedBytesAreVerified",
+        "noPayloadOnFencedLanes",
+        "creditWithinBudget",
+        "noOrphanTicket",
+        "cancelNeverFencesRoute"
+      ],
+      "replace": [
+        {
+          "from": "pure val MAX_SWEEPS = 1 ",
+          "to": "pure val MAX_SWEEPS = 0 "
+        },
+        {
+          "from": "pure val MAX_REPLAYS = 1 ",
+          "to": "pure val MAX_REPLAYS = 0 "
+        },
+        {
+          "from": "val fenced = p.poisoned\n",
+          "to": "val fenced = false\n"
+        }
+      ],
+      "expect": "pass"
+    }
+  ],
+  "traces": {
+    "check": "as-is",
+    "out": "traces/pdLease.itf.jsonl.gz",
+    "n": 120,
+    "steps": 70,
+    "seed": "0x5d2",
+    "witnesses": [
+      "wClaim",
+      "wTwoClaims",
+      "wCancelBeforeLease",
+      "wCancelBeforeDrain",
+      "wLostAckOneFence",
+      "wOneSidedLease",
+      "wDamaged",
+      "wSweepPromise",
+      "wGenerationGuard",
+      "wPrepareGuard",
+      "wBackoff",
+      "wFencedOpen",
+      "wFencedReserve",
+      "wReplayRefused",
+      "wRefusedCommit",
+      "wRefusedThenClaim",
+      "wLostRefusal",
+      "wLostAckThenReserve"
+    ]
+  }
+}

@@ -97,6 +97,9 @@ impl Jobs {
     }
 
     pub(super) fn with_think_end(mut self, piece: &str) -> Self {
+        if !self.table.iter().any(|p| p == piece) {
+            self.table.push(piece.to_string());
+        }
         self.think_end = Some(self.id(piece));
         self
     }

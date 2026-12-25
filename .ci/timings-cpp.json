@@ -114,6 +114,7 @@
     "build/tests/packed_state_test": 2.14,
     "build/tests/paged_kv_coordinator_test": 40.0,
     "build/tests/pass_rows_test": 2.07,
+    "build/tests/pd_lease_test": 104.0,
     "build/tests/pd_mtp_test": 54.03,
     "build/tests/pd_native_test": 74.59,
     "build/tests/pd_sampled_test": 53.67,

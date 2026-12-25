@@ -1,0 +1,44 @@
+id: cpp-unchecked-hip-call
+valid:
+  - |
+    void ok(void* p) {
+      HIP_OK(hipFree(p));
+      HIP_OK_CLEANUP(hipDeviceSynchronize());
+    }
+  - |
+    hipError_t ok_checked(void* p) {
+      hipError_t err = hipFree(p);
+      (void)hipGetLastError();
+      static_cast<void>(hipGetLastError());
+      return err;
+    }
+  - |
+    void ok_launch(hipStream_t s) {
+      hipLaunchKernelGGL(K, dim3(1), dim3(64), 0, s);
+      hipExtLaunchKernelGGL(K, dim3(1), dim3(64), 0, s, nullptr, nullptr, 0);
+    }
+invalid:
+  - |
+    void bad_bare(void* p) {
+      hipFree(p);
+    }
+  - |
+    void bad_void_free(void* p) {
+      (void)hipFree(p);
+    }
+  - |
+    void bad_paren_void_free(void* p) {
+      (void)(hipFree(p));
+    }
+  - |
+    void bad_static_cast_void_free(void* p) {
+      static_cast<void>(hipFree(p));
+    }
+  - |
+    void bad_void_sync() {
+      (void)hipDeviceSynchronize();
+    }
+  - |
+    void bad_bare_memcpy(void* d, const void* s, size_t n) {
+      hipMemcpy(d, s, n, hipMemcpyHostToDevice);
+    }

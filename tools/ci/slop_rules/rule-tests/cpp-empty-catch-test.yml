@@ -1,0 +1,46 @@
+id: cpp-empty-catch
+valid:
+  - |
+    void f() {
+      try {
+        work();
+      } catch (const std::exception& e) {
+        log_error(e.what());
+      }
+    }
+  - |
+    void g() {
+      try {
+        work();
+      } catch (...) {
+        poisoned = true;
+        throw;
+      }
+    }
+invalid:
+  - |
+    void f() {
+      try {
+        work();
+      } catch (const std::exception&) {}
+    }
+  - |
+    void g() {
+      try {
+        work();
+      } catch (...) {
+        // silently ignored
+      }
+    }
+  - |
+    void h() {
+      try {
+        work();
+      } catch (const std::exception&) { /* comment only */ }
+    }
+  - |
+    void k() {
+      try {
+        work();
+      } catch (...) { ; }
+    }

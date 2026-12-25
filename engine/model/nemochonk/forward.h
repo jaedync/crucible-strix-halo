@@ -11,6 +11,8 @@
 #include "linear.h"
 #ifdef __HIPCC__
 #include "gpu_forward.h"
+#include "final_rows.h"
+#include "pass_wait.h"
 #include "dflash2_gpu.h"
 #include "vision_gpu.h"
 #include "kernels/head_screen.h"
@@ -499,6 +501,7 @@ class Network final : public Model {
     auto& s = *slots_[slot];
 #ifdef __HIPCC__
     MaterializeLive(s);
+    pass_wait_.Sleep();
 #endif
     Buffer::Fetch(dst_host, s.live.Data(), kBank);
     Buffer::Fetch(dst_host + kBank, s.Anchor(), kWidth * sizeof(float));
@@ -552,6 +555,7 @@ class Network final : public Model {
       host += bytes;
     };
 #ifdef __HIPCC__
+    pass_wait_.Sleep();
     for (int i = 0; i < kDsa + int(mtp); ++i) {
       s.kv[i].TransferPartialPage(page_idx, rem_tokens, i == kDsa, copy);
     }
@@ -719,6 +723,7 @@ class Network final : public Model {
     } else {
       MaterializeLive(*slot_);
     }
+    pass_wait_.Sleep();
 #endif
     copy(slot_->live.Data(),kBank);
     copy(slot_->Anchor(),(kWidth*sizeof(float)));
@@ -770,34 +775,7 @@ class Network final : public Model {
     Prefill(ids, pos, logits, mtp);
   }
 #ifdef __HIPCC__
-  void Prefill(std::span<const int> ids, int pos, int logits, bool mtp) override {
-    // Even a single appended row must use the cold prompt reduction order.
-    struct PrefillScope {
-      bool& flag;
-      bool prev;
-      bool& cap_flag;
-      bool prev_cap;
-      int& tap_off;
-      int prev_off;
-      PrefillScope(bool& f, bool& cf, int& to, bool enable_cap)
-          : flag(f), prev(f), cap_flag(cf), prev_cap(cf), tap_off(to), prev_off(to) {
-        flag = true;
-        if (enable_cap) {
-          cap_flag = true;
-          tap_off = 0;
-        }
-      }
-      ~PrefillScope() {
-        flag = prev;
-        cap_flag = prev_cap;
-        tap_off = prev_off;
-      }
-    } scope(prefill_, dflash_capture_taps_, dflash_tap_row_offset_, dflash_gpu_ && !dflash_suppress_commit_);
-    Model::Prefill(ids,pos,logits,mtp);
-    if (dflash_gpu_ && !dflash_suppress_commit_ && !ids.empty()) {
-      dflash_gpu_->CommitCapturedLinear(selected_slot_, 0, int(ids.size()), pos);
-    }
-  }
+  void Prefill(std::span<const int> ids, int pos, int logits, bool mtp) override;
   bool NeedsRebase() const override { return !exact_ && !reuse_reply_; }
   bool ReusesRoutedReply() const override { return !exact_ && reuse_reply_; }
   void SavePrompt() override {
@@ -859,6 +837,7 @@ class Network final : public Model {
   }
   void Synchronize() override {
 #ifdef __HIPCC__
+    pass_wait_.Sleep();
     HIP_OK(hipStreamSynchronize(0));
 #endif
   }
@@ -877,6 +856,7 @@ class Network final : public Model {
     Require(m > 0 && m <= PassRows() && pos >= 0 && pos <= cap_-m && rows >= 0 &&
             rows <= std::min(m, dflash_active_ ? dflash::kBlockRows : Workspace::kLogitRows),
             "invalid target span");
+    pass_wait_.Begin(m > kernels::linear::kShortPass);
 #else
     Require(m > 0 && m <= PassRows() && pos >= 0 && pos <= cap_-m && rows >= 0 &&
             rows <= std::min(m, dflash_active_ ? dflash::kBlockRows : Workspace::kLogitRows),
@@ -926,6 +906,9 @@ class Network final : public Model {
     bool shortcut_panel=false;
 #ifdef __HIPCC__
     auto update_fmt=kernels::native_wide::BufFormat::kFp32;
+    static_assert(kPattern.ends_with("M-"));
+    const int skipped=UnreadFinalRows(m);
+    kernels::native_wide::HeldUpdate held{};  // Local: a layer pause can run another pass.
 #endif
     for (size_t i=0;i<kPattern.size();++i) {
 #ifdef NEMOCHONK_TRUNK_CAPTURE
@@ -934,15 +917,20 @@ class Network final : public Model {
       const auto& l = plan_.layers[i];
       bool input_panel=false;
 #ifdef __HIPCC__
+      if (skipped && i+1==kPattern.size()) {
+        // The last recurrent layer left only the rows that have a reader at the front of a_->update.
+        m -= skipped;
+        Buffer::Copy(a_->packed_streams,a_->packed_streams+size_t(skipped)*3*kWidth,size_t(m)*3*kWidth*sizeof(uint16_t));
+      }
       const int tap_slot = (dflash_gpu_ && dflash_capture_taps_) ? dflash_geom_.TapSlotForSublayer(int(i)) : -1;
       // The previous writer and both readers use the same three streams.
       // Read the shortcut before this mixer changes the streams.
       kernels::native_wide::WideOutLayout wr{};
       if (!FuseDecode(m) || (i && kPattern[i-1]!='E' && kPattern[i-1]!='-'))
-        wr=Wide(a_->x,l.first,l.shortcut,m,i,tap_slot<0,update_fmt,pos);
+        wr=Wide(a_->x,l.first,l.shortcut,m,i,tap_slot<0,update_fmt,pos,&held);
       input_panel = (wr.x == kernels::native_wide::BufFormat::kPanelRaw);
       const bool prep_panel = (wr.x == kernels::native_wide::BufFormat::kPanelPrepared);
-      if (tap_slot >= 0) dflash_gpu_->CaptureTap(a_->x, m, tap_slot, dflash_tap_row_offset_);
+      if (tap_slot >= 0) dflash_gpu_->CaptureTap(a_->x, m, tap_slot, dflash_tap_row_offset_+final_rows::First(i,kPattern.size(),skipped));
       if (l.shortcut.read) shortcut_panel = (wr.shortcut == kernels::native_wide::BufFormat::kPanelRaw);
       if (FuseDecode(m)) {
         const auto* next=l.shortcut.read ? &plan_.layers[i+1].experts : nullptr;
@@ -976,7 +964,7 @@ class Network final : public Model {
 #endif
       switch (kPattern[i]) {
 #ifdef __HIPCC__
-        case 'M': Recurrent(l.recurrent,m,l.index,input_panel,fmt_out); break;
+        case 'M': Recurrent(l.recurrent,m,l.index,input_panel,fmt_out,i+2==kPattern.size() ? skipped : 0); break;
         case '*': Attention(l.attention,m,pos,l.index,nullptr,wr,fmt_out); break;
         case '-': Dense(l.dense,m,prep_panel,fmt_out); break;
         case 'E': Mixture(l.experts,m,false,shortcut_panel,prep_panel,fmt_out); break;
@@ -998,7 +986,11 @@ class Network final : public Model {
 #endif
     }
 #ifdef __HIPCC__
-    if (!FuseDecode(m)) (void)Wide(a_->hidden,plan_.readout,{},m,kPattern.size(),false,update_fmt,pos);
+    if (!FuseDecode(m)) (void)Wide(a_->hidden,plan_.readout,{},m,kPattern.size(),false,update_fmt,pos,&held);
+    if (skipped) {
+      Buffer::Copy(a_->hidden+size_t(skipped)*kWidth,a_->hidden,size_t(m)*kWidth*sizeof(float));
+      m += skipped;
+    }
     if (dflash_gpu_ && dflash_capture_taps_) {
       const int final_tap = dflash_geom_.TapSlotForSublayer(int(kPattern.size()));
       if (final_tap >= 0) dflash_gpu_->CaptureTap(a_->hidden, m, final_tap, dflash_tap_row_offset_);
@@ -1242,13 +1234,15 @@ class Network final : public Model {
 #ifdef __HIPCC__
   // Smaller spans keep the existing prompt and decode projections.
   bool UsePanels(int m) const { return !exact_ && m>=128; }
+  int FinalRows(int logits, bool mtp) const;
+  int UnreadFinalRows(int m) const;
   bool FuseDecode(int m) const { return !exact_ && !prefill_ && !native_prefill_.decode && m<=gpu::kFusedRows; }
   bool NativeScopeActive() const noexcept;
   bool UseNativeMx8(int m) const noexcept;
   bool UseNativeBf16(int m) const noexcept;
   void RunNativeGdpScan(const RecurrentWeights&, kernels::GdpRows, int, int, bool);
-  kernels::native_wide::WideOutLayout NativeWide(float*, WideWeights, WideWeights, int, size_t, bool, kernels::native_wide::BufFormat, int);
-  void NativeRecurrent(const RecurrentWeights&, int, int, bool, kernels::native_wide::BufFormat* = nullptr);
+  kernels::native_wide::WideOutLayout NativeWide(float*, WideWeights, WideWeights, int, size_t, bool, kernels::native_wide::BufFormat, int, kernels::native_wide::HeldUpdate*);
+  void NativeRecurrent(const RecurrentWeights&, int, int, bool, kernels::native_wide::BufFormat* = nullptr, int = 0);
   void NativeAttention(const AttentionWeights&, int, int, int, kernels::native_wide::WideOutLayout = {}, kernels::native_wide::BufFormat* = nullptr);
   void NativeDense(const DenseWeights&, int, bool = false, uint16_t* = nullptr, bool = false, uint16_t* = nullptr, bool = false, kernels::native_wide::BufFormat* = nullptr);
   void NativeMixture(const ExpertWeights&, int, bool, bool = false, kernels::native_wide::BufFormat* = nullptr);
@@ -1489,7 +1483,10 @@ class Network final : public Model {
     dflash_wide_verify_ = false;
     dflash_wide_fork_ = {};
     dflash_wide_logits_ = false;
-    guard.pause.run();
+    {
+      const PassWait<StreamEvent>::Pause rest(pass_wait_);
+      guard.pause.run();
+    }
 
     Buffer::Copy(a_->packed_streams, stash, streams_bytes);
     Buffer::Copy(a_->update, stash + streams_bytes, update_bytes);
@@ -1507,6 +1504,7 @@ class Network final : public Model {
   }
   void Head(const float* h, int m, bool fetch=true) {
 #ifdef __HIPCC__
+    pass_wait_.Sleep();
     if (pass_) {
       dflash_wide_logits_ = false;
       return BatchHead(h,m);
@@ -1616,8 +1614,8 @@ class Network final : public Model {
 #ifdef __HIPCC__
   // Return output buffer formats explicitly so each consumer reads the exact layout produced.
   kernels::native_wide::WideOutLayout Wide(float* y, WideWeights r, WideWeights shortcut, int m, size_t i,
-      bool allow_panel = true, kernels::native_wide::BufFormat update_fmt = kernels::native_wide::BufFormat::kFp32, int pos = 0) {
-    return NativeWide(y, r, shortcut, m, i, allow_panel, update_fmt, pos);
+      bool allow_panel, kernels::native_wide::BufFormat update_fmt, int pos, kernels::native_wide::HeldUpdate* held) {
+    return NativeWide(y, r, shortcut, m, i, allow_panel, update_fmt, pos, held);
   }
 #else
   void Wide(float* y, WideWeights r, int m) {
@@ -1627,11 +1625,11 @@ class Network final : public Model {
 #endif
   void Recurrent(const RecurrentWeights& w, int m, int layer, [[maybe_unused]] bool input_panel
 #ifdef __HIPCC__
-                 , kernels::native_wide::BufFormat* out_fmt = nullptr
+                 , kernels::native_wide::BufFormat* out_fmt = nullptr, int skipped = 0
 #endif
   ) {
 #ifdef __HIPCC__
-    if (UseNativeBf16(m)) return NativeRecurrent(w, m, layer, input_panel, out_fmt);
+    if (UseNativeBf16(m)) return NativeRecurrent(w, m, layer, input_panel, out_fmt, skipped);
     kernels::GdpRows io{};
     const bool compact=(w.sidecar.q ? TrunkPanels(m) : UsePanels(m)) && layer && !pass_ && !verifying_ &&
                        !fork_.Branched() && m%kernels::gdp_detail::kScanTile==0;
@@ -2226,6 +2224,7 @@ class Network final : public Model {
   bool verifying_ = false, prefill_ = false, gdp_mapped_verify_ = false;
   gpu::VisionGpuWorkspace vision_ws_;
   trunk::Overlap sidecar_;
+  PassWait<StreamEvent> pass_wait_;
   trunk::NativePrefillState native_prefill_{};
 #else
   CpuUnifiedKvSlab kv_slab_;
@@ -2416,6 +2415,7 @@ class Network final : public Model {
   std::unique_ptr<dflash2_gpu::GpuRuntime> dflash_gpu_;
   bool dflash_capture_taps_ = false;
   int dflash_tap_row_offset_ = 0;
+  int final_rows_ = 0;  // See FinalRows. Only a prompt pass sets it.
   bool dflash_wide_verify_ = false;
   DFlashTreeFork dflash_wide_fork_{};
   bool dflash_wide_logits_ = false;

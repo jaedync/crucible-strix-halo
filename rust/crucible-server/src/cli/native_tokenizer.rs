@@ -1,7 +1,7 @@
 //! Native tokenizer for `crucible-server serve`: ports `server/tokenization.py ModelTokenizer` over `crucible-chat`
 //! (`SegmentTokenizer` + `Qwen4ChatEncoder` for Qwen4, `ChatTemplate` + `ContentEncoder` + HF `Tokenizer` for
 //! Flash-Next), checking `has_surrogate` before tokenization and expanding image pads with `crate::vision::expand_pads`.
-mod pieces;
+pub(super) mod pieces;
 mod replies;
 use super::native::NativeObj;
 use super::startup::{Call, Raised, A, R};
@@ -436,9 +436,9 @@ impl NativeTokenizer {
         let deterministic = self.hf_tokenizer().is_none_or(
             |tok| matches!(tok.get_model(), ModelWrapper::BPE(bpe) if bpe.dropout.unwrap_or_default() == 0.0),
         );
-        if deterministic && (self.qwen4 || self.glm5next || self.deepseekv41) {
-            self.pieces = Some(PieceCache::default());
-        }
+        // A content encoder splits the rendered text at the control tokens and encodes each piece on its own.
+        let split = matches!(&self.kind, Kind::Hf { content: Some(_), .. });
+        self.pieces = (deterministic && (self.qwen4 || self.deepseekv41 || split)).then(PieceCache::default);
     }
 
     fn chat_cache(&self, request: &Request) -> Option<&PieceCache> {
@@ -1187,6 +1187,7 @@ impl Tokenizer for NativeTokenizer {
         {
             return false;
         }
+        // The text fallback of a checkpoint with no end token has nothing that can close a thought.
         matches!(
             name,
             "render_prompt"
@@ -1194,7 +1195,6 @@ impl Tokenizer for NativeTokenizer {
                 | "prefix_marks"
                 | "end_of_turn_text_ids"
                 | "remember_output"
-                | "think_close_ids"
                 | "encode_images"
                 | "cache_prefix_tokens"
                 | "shared_prefix_tokens"
@@ -1204,7 +1204,7 @@ impl Tokenizer for NativeTokenizer {
                 | "tool_end_id"
                 | "tool_start_ids"
                 | "tool_end_ids"
-        )
+        ) || name == "think_close_ids" && self.think_end_id.is_some()
     }
 
     fn flag(&self, name: &str) -> bool {
@@ -1716,6 +1716,10 @@ impl Tokenizer for NativeTokenizer {
 
 /// Construct a `NativeTokenizer` from `cli::run::serve`'s `Call<NativeObj>`.
 pub fn build_native_tokenizer(call: &Call<NativeObj>) -> R<Arc<dyn Tokenizer>> {
+    Ok(Arc::new(tokenizer_of(call)?))
+}
+
+fn tokenizer_of(call: &Call<NativeObj>) -> R<NativeTokenizer> {
     let checkpoint = match call.args.first() {
         Some(A::Path(p)) => p.as_str(),
         Some(A::V(Value::Str(s))) => s.as_str(),
@@ -1726,10 +1730,10 @@ pub fn build_native_tokenizer(call: &Call<NativeObj>) -> R<Arc<dyn Tokenizer>> {
         _ => "text",
     };
     let mut tok = NativeTokenizer::load(Path::new(checkpoint), mode)?;
-    if matches!(call.get("conversation_cache_mib"), Some(A::V(Value::Int(n))) if *n > 0) {
+    if pieces::reuse_in(call) {
         tok.enable_piece_cache();
     }
-    Ok(Arc::new(tok))
+    Ok(tok)
 }
 
 #[cfg(test)]
@@ -1759,6 +1763,7 @@ mod tests {
 
     mod vision;
     mod properties;
+    mod forced_close;
 
     #[test]
     fn drain_utf8_buffers_incomplete_sequences() {
@@ -1904,6 +1909,58 @@ mod tests {
             assert_eq!(tok.encode(&request).unwrap(), cold.encode(&request).unwrap());
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_paged_pool_or_host_snapshots_turn_the_piece_cache_on() {
+        let json = synthetic_hf_tokenizer_json(&flash_added());
+        let dir = make_temp_ckpt("pieces-on", r#"{"model_type":"qwen4_exp"}"#, &json);
+        for (cache_mib, pool, on) in [(0, false, false), (0, true, true), (2048, false, true), (2048, true, true)] {
+            let call = Call::new(vec![A::Path(dir.to_string_lossy().into_owned())])
+                .kw("conversation_cache_mib", A::int(cache_mib))
+                .kw("paged_kv_pool", A::bool(pool));
+            assert_eq!(tokenizer_of(&call).unwrap().pieces.is_some(), on, "{cache_mib} {pool}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A content encoder splits the rendered text at the control tokens: the piece is the text of a whole turn.
+    #[test]
+    fn every_content_encoder_reuses_the_pieces_of_auto_requests() {
+        let mut glm = GLM5NEXT_REQUIRED.to_vec();
+        glm.extend([("<|image|>", 154854), ("</think>", 154842), ("<tool_call>", 154843), ("</tool_call>", 154844)]);
+        for (model, added, open, close) in [
+            ("qwen4_exp", flash_added(), "<|im_start|>", "<|im_end|>"),
+            ("hy_v4_flash", hy4_added(), hy4_added()[0].0, hy4_added()[2].0),
+            ("glm5_next", glm, "<|user|>", "<|observation|>"),
+            ("inkling2_loop", inkling2::SPECIAL_IDS.to_vec(), inkling2::MESSAGE_USER, inkling2::END_MESSAGE),
+            ("muse_glimmer", muse_glimmer::SPECIAL_IDS.to_vec(), "<|start|>", muse_glimmer::EOM_TOKEN),
+        ] {
+            let json = synthetic_hf_tokenizer_json(&added);
+            let dir = make_temp_ckpt(&format!("warm-{model}"), &format!(r#"{{"model_type":"{model}"}}"#), &json);
+            let turns = format!("{open}{{{{ m.role }}}}\n{{{{ m.content }}}}{close}\n");
+            let template = format!("{{% for m in messages %}}{turns}{{% endfor %}}");
+            std::fs::write(dir.join("chat_template.jinja"), template).unwrap();
+            let mut tok = NativeTokenizer::load(&dir, "text").unwrap();
+            let cold = NativeTokenizer::load(&dir, "text").unwrap();
+            tok.enable_piece_cache();
+            let long = "one line of a tool result\n".repeat(20);
+            let turn = |role: &str, content: &str| Value::Dict(crate::dict! {"role" => role, "content" => content});
+            let mut request = Request::new("chat", "m", 4, 0);
+            request.messages.push(turn("user", &long));
+            for mode in ["bypass", "auto"] {
+                request.cache_control = mode.into();
+                assert_eq!(tok.encode(&request).unwrap(), cold.encode(&request).unwrap(), "{model}");
+                let state = tok.pieces.as_ref().expect(model);
+                assert_eq!(state.get(&format!("user\n{long}"), true).is_some(), mode == "auto", "{model} {mode}");
+            }
+            for tail in ["a", "a ", close, "\n", "\u{100000}"] {
+                request.messages.push(turn("assistant", tail));
+                request.messages.push(turn("user", &format!("{long}{tail}")));
+                assert_eq!(tok.encode(&request).unwrap(), cold.encode(&request).unwrap(), "{model} {tail:?}");
+            }
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[test]

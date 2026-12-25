@@ -1,0 +1,19 @@
+id: sh-shellcheck-disable
+valid:
+  - |
+    #!/usr/bin/env bash
+    # Normal shell comment
+    echo "shellcheck disable=SC2086"
+  - |
+    set -euo pipefail
+    printf '%s\n' "$var"
+invalid:
+  - |
+    # shellcheck disable=SC2086
+    echo $unquoted
+  - |
+    # shellcheck disable=SC1091
+    source /etc/os-release
+  - |
+    # ast-grep-ignore
+    echo hi

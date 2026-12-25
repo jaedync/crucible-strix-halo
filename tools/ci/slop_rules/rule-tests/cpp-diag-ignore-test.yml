@@ -1,0 +1,21 @@
+id: cpp-diag-ignore
+valid:
+  - |
+    // Normal C++ comment
+    const char* s = "NOLINT in string";
+  - |
+    #pragma once
+    _Pragma("unroll")
+    int ok() { return 1; }
+invalid:
+  - |
+    #pragma GCC diagnostic ignored "-Wunknown-pragmas"
+  - |
+    #pragma clang diagnostic ignored "-Wunused-function"
+  - |
+    _Pragma("GCC diagnostic ignored \"-Wunused-variable\"")
+  - |
+    int x = 0; // NOLINT(bugprone-narrowing-conversions)
+  - |
+    // ast-grep-ignore
+    void f() { try { g(); } catch (...) {} }

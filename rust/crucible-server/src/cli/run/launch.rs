@@ -300,7 +300,8 @@ pub(super) fn serve<S: Startup>(
     let tokenizer = m.s.tokenizer(
         Call::new(vec![A::Path(p.checkpoint.clone())])
             .kw("content_special_tokens", A::str(&p.content_special_tokens))
-            .kw("conversation_cache_mib", A::int(p.conversation_cache_mib)),
+            .kw("conversation_cache_mib", A::int(p.conversation_cache_mib))
+            .kw("paged_kv_pool", A::bool(p.paged_kv_pool)),
     )?;
     let backend = start_backend(m.s, p, held)?;
     if matches!(defaults.get("output_sampling_preset"), Field::Str(ref preset) if preset != "none")

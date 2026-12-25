@@ -1828,7 +1828,11 @@ class LegacyUpdateBridgeTest(InstallTestCase):
             "glibcxx_floor": "",
             "needs_extra": [],
             "rocm_needs": ["libamdhip64.so.7"],
-            "build_info": {},
+            "build_info": {
+                "commit": commit,
+                "dirty": "0",
+                "binary_sha256": members["libcrucible_flashnext.so"]["sha256"],
+            },
             "members": members,
         }
         (build / "engine/release.json").write_text(json.dumps(record) + "\n")

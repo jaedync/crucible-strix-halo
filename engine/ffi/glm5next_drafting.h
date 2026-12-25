@@ -7,6 +7,7 @@
 #include <array>
 #include <cmath>
 #include <iterator>
+#include <limits>
 
 namespace crucible::ffi::glm5next {
 using AdaptiveDraft = crucible::glm5next::Glm5NextAdaptiveDraftState;
@@ -131,6 +132,23 @@ struct SamplingState {
   }
 
   void Reachable(auto visit) const { phases.Reachable(base, phase, visit); }
+};
+
+// The tenant of a request that opened in a routed thought names the experts of the thought (PhaseTenant). The model can
+// close that thought itself. The rows from the close token on run with the native experts, so only the rows before it
+// may serve another prompt of the tenant, as shared blocks or as a checkpoint.
+class SharedRows {
+ public:
+  // Call after sampler.Record(token). position: the row that the token gets when a pass consumes it.
+  void Note(const SamplingState& sampler, const crucible::glm5next::Glm5NextGeometry& g, size_t position) {
+    if (sampler.Moe(g, sampler.phase) != sampler.Moe(g, sampler.phases.Initial())) end_ = std::min(end_, position);
+  }
+  // Whether every one of the first n rows can serve a prompt of the tenant.
+  bool Cover(size_t n) const { return n <= end_; }
+  size_t Clamp(size_t n) const { return std::min(n, end_); }
+
+ private:
+  size_t end_ = std::numeric_limits<size_t>::max();
 };
 
 struct TargetPlan {

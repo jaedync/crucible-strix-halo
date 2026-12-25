@@ -1,0 +1,49 @@
+id: cpp-sleep-wait
+valid:
+  - |
+    void poll() {
+      while (!ready) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      }
+    }
+  - |
+    void poll_lit() {
+      while (!ready) {
+        std::this_thread::sleep_for(1ms);
+      }
+    }
+  - |
+    void retry() {
+      for (int i = 0; i < 10; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      }
+    }
+  - |
+    void variable_delay(int ms) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+    }
+invalid:
+  - |
+    void wait_fixed() {
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+  - |
+    void wait_lit() {
+      std::this_thread::sleep_for(50ms);
+    }
+  - |
+    void wait_until() {
+      std::this_thread::sleep_until(deadline);
+    }
+  - |
+    void wait_usleep() {
+      usleep(2000);
+    }
+  - |
+    void wait_posix_sleep() {
+      ::sleep(1);
+    }
+  - |
+    void wait_nanosleep() {
+      nanosleep(&ts, nullptr);
+    }

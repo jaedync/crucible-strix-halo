@@ -88,7 +88,14 @@ def check_manifest(tag: str, tree: Path, assets: Path) -> list[str]:
                               capture_output=True, text=True, check=False)
         if proc.returncode or not SHA40_RE.fullmatch(proc.stdout.strip()):
             return [f"Public tree {tree} has no tag {tag}. Tag the release commit before uploading."]
-        bundle.verify(archive, tag, proc.stdout.strip(), published=True)
+        expected_commit = proc.stdout.strip()
+        manifest = bundle.verify(archive, tag, expected_commit, published=True)
+        build_info = manifest.get("build_info")
+        flashnext_sha = manifest["members"]["libcrucible_flashnext.so"]["sha256"]
+        if (not isinstance(build_info, dict) or build_info.get("dirty") != "0"
+                or build_info.get("commit") != expected_commit
+                or build_info.get("binary_sha256") != flashnext_sha):
+            return ["Release manifest build_info must have dirty='0', matching commit, and matching binary_sha256."]
     except (OSError, ValueError) as exc:
         return [str(exc)]
     return []

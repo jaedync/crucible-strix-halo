@@ -6,6 +6,7 @@
 //!
 //! Only a binary started with --test-rpc reaches this module.
 use super::defaults::{Field, PyDefaults};
+use super::family::VisionTemplate;
 use super::formats::Num;
 use super::ip::Ip;
 use super::memory_fit::{Holder, MemoryFit};
@@ -237,7 +238,7 @@ impl Startup for RpcStartup<'_> {
     }
     fn vision_settings(&mut self, call: Call<i64>, family: &str) -> R<i64> {
         // family=HY4_VISION, GLM5NEXT_VISION, or QWEN_VISION (server.vision), after max_pixels as in main().
-        let reference = vision_family_ref(family);
+        let template = VisionTemplate::from_name(family);
         let mut kwargs = vec![];
         for (k, v) in call.kwargs {
             if k == "checkpoint" {
@@ -246,10 +247,10 @@ impl Startup for RpcStartup<'_> {
             let after = k == "max_pixels";
             kwargs.push((k, v));
             if after {
-                kwargs.push(("family".into(), A::V(Value::Dict(dict! {"__ref__" => reference}))));
+                kwargs.push(("family".into(), A::V(Value::Dict(dict! {"__ref__" => template.python_family()}))));
             }
         }
-        kwargs.push(("reorder_tool_results".into(), A::V(Value::Bool(vision_reorder_tool_results(family)))));
+        kwargs.push(("reorder_tool_results".into(), A::V(Value::Bool(template.reorders_tool_results()))));
         self.make("VisionSettings", &Call { args: call.args, kwargs })
     }
     fn server_defaults(&mut self, defaults: &PyDefaults) -> R<i64> {
@@ -441,39 +442,4 @@ pub fn main(op: &Dict, reader: &mut BufReader<UnixStream>, writer: &mut UnixStre
         },
     };
     dict! {"done" => Value::Dict(done)}
-}
-
-fn vision_family_ref(family: &str) -> &'static str {
-    match family {
-        "hy4" => "HY4_VISION",
-        "glm5next" => "GLM5NEXT_VISION",
-        "nemochonk" => "NEMOCHONK_VISION",
-        "deepseekv41" => "DEEPSEEKV41_VISION",
-        _ => "QWEN_VISION",
-    }
-}
-
-fn vision_reorder_tool_results(family: &str) -> bool {
-    matches!(family, "qwen" | "glm5next" | "deepseekv41" | "nemochonk")
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{vision_family_ref, vision_reorder_tool_results};
-
-    #[test]
-    fn rpc_vision_family_matches_native_startup() {
-        assert_eq!(vision_family_ref("hy4"), "HY4_VISION");
-        assert_eq!(vision_family_ref("glm5next"), "GLM5NEXT_VISION");
-        assert_eq!(vision_family_ref("nemochonk"), "NEMOCHONK_VISION");
-        assert_eq!(vision_family_ref("deepseekv41"), "DEEPSEEKV41_VISION");
-        assert_eq!(vision_family_ref("qwen"), "QWEN_VISION");
-        assert_eq!(vision_family_ref("flashnext"), "QWEN_VISION");
-        assert!(vision_reorder_tool_results("qwen"));
-        assert!(vision_reorder_tool_results("glm5next"));
-        assert!(vision_reorder_tool_results("nemochonk"));
-        assert!(vision_reorder_tool_results("deepseekv41"));
-        assert!(!vision_reorder_tool_results("flashnext"));
-        assert!(!vision_reorder_tool_results("hy4"));
-    }
 }

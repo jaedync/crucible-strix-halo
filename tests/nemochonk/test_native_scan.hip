@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
-// Parity and microbenchmark suite for native GDP prefill scan (C) and 3-bank TileProduct (I).
+// Parity and microbenchmark suite for the native GDP prefill scan.
 #include "kernel_fixture.h"
 #include "kernel_gdp_ref.h"
 #include "../../engine/model/nemochonk/kernels/g64.h"
 #include "../../engine/model/nemochonk/kernels/gdp.h"
-#include "../../engine/model/nemochonk/kernels/native_scan.h"
+#include "../../engine/model/nemochonk/kernels/native_scan_ring.h"
 
 #include <algorithm>
 #include <bit>
@@ -107,6 +107,32 @@ float TimeMs(Fn&& fn, int iters = 6) {
   return times[times.size() / 2];
 }
 
+// Lanes that count bit patterns for which the short SiLU differs from gdp_detail::silu. One launch covers 2^28 floats.
+__global__ void __launch_bounds__(256) CompareSilu(uint32_t base, unsigned* differ) {
+  unsigned bad = 0;
+  for (uint32_t i = 0; i < 256; ++i) {
+    const float x = __uint_as_float(base + ((blockIdx.x * 256u + threadIdx.x) << 8 | i));
+    const float want = k::gdp_detail::silu(x);
+    // Between -88.73 and -87.33 the short form gives 0. Not a finite number: not an input of the scan.
+    if (!isfinite(x) || (x > -88.73f && x < -87.33f && fabsf(want) < 0x1p-119f)) continue;
+    bad += __float_as_uint(want) != __float_as_uint(ns::ring_detail::QuickSilu(x));
+  }
+  if (bad) atomicAdd(differ, bad);
+}
+
+void CheckSilu() {
+  Buffer<unsigned> differ(1);
+  NK_CHECK(hipMemset(differ.ptr, 0, sizeof(unsigned)));
+  for (uint32_t part = 0; part < 16; ++part) CompareSilu<<<4096, 256>>>(part << 28, differ.ptr);
+  NK_CHECK(hipGetLastError());
+  const unsigned bad = differ.Get()[0];
+  if (bad) {
+    std::fprintf(stderr, "FAIL QuickSilu differs for %u inputs\n", bad);
+    std::exit(1);
+  }
+  std::printf("PASS QuickSilu bitwise parity for each finite float outside (-88.73, -87.33)\n");
+}
+
 void RunParity(bool include_large) {
   const int max_rows = include_large ? 8192 : 257;
   ScanTestData data(max_rows);
@@ -117,6 +143,8 @@ void RunParity(bool include_large) {
   const size_t max_panel_out = size_t(k::g64::PanelRows(max_rows)) * k::kGdpOutput;
   Buffer<float> d_ref_fp32(max_fp32_out + 256), d_got_fp32(max_fp32_out + 256);
   Buffer<uint16_t> d_ref_panel(max_panel_out + 256), d_got_panel(max_panel_out + 256);
+
+  Buffer<float> d_ring(ns::ScanRing::kFloats + 256);
 
   const k::GdpWeights gw{d_conv.ptr, d_norm.ptr, d_alog.ptr, d_bias.ptr};
   auto reset_state = [&] {
@@ -129,7 +157,7 @@ void RunParity(bool include_large) {
   };
 
   std::vector<int> row_cases = {1, 16, 31, 127, 128, 129, 257};
-  if (include_large) row_cases.push_back(8192);
+  if (include_large) row_cases.insert(row_cases.end(), {384, 1024, 8192});
 
   for (int rows : row_cases) {
     const k::GdpRows ref_io{d_qkv32.ptr, d_db.ptr, d_ref_fp32.ptr, k::kGdpInput, k::kGdpLogits, k::kGdpOutput, true};
@@ -179,43 +207,29 @@ void RunParity(bool include_large) {
         CheckBitwiseWithCanary(d_got_panel, ref_panel, panel_n, plbl.c_str());
         CheckBitwiseWithCanary(d_mat, ref_mat, mat_n, (plbl + "_mat").c_str());
         CheckBitwiseWithCanary(d_hist, ref_hist, hist_n, (plbl + "_hist").c_str());
+
+        // The four-unit scan. The old bytes of the ring must not change a result.
+        reset_state();
+        Poison(d_got_panel);
+        Poison(d_ring);
+        if (compact) {
+          NK_CHECK(ns::LaunchScanRing<true>(nullptr, rows, gw, p_io, d_got_panel.ptr, {d_mat.ptr, d_hist.ptr},
+                                            d_ring.ptr));
+        } else {
+          NK_CHECK(ns::LaunchScanRing<false>(nullptr, rows, gw, p_io, d_got_panel.ptr, {d_mat.ptr, d_hist.ptr},
+                                             d_ring.ptr));
+        }
+        NK_CHECK(hipDeviceSynchronize());
+        const std::string rlbl =
+            std::string("ScanRing_") + (compact ? "compact" : "fp32in") + "_r" + std::to_string(rows);
+        CheckBitwiseWithCanary(d_got_panel, ref_panel, panel_n, rlbl.c_str());
+        CheckBitwiseWithCanary(d_mat, ref_mat, mat_n, (rlbl + "_mat").c_str());
+        CheckBitwiseWithCanary(d_hist, ref_hist, hist_n, (rlbl + "_hist").c_str());
+        CheckBitwiseWithCanary(d_ring, d_ring.Get(), ns::ScanRing::kFloats, (rlbl + "_ring").c_str());
       }
     }
     std::printf("PASS native_scan bitwise parity rows=%d (FP32 + BF16 panel + canaries)\n", rows);
   }
-}
-
-void CheckTile3BankParity() {
-  constexpr int n = 512, k_dim = 512, max_rows = 8192;
-  std::vector<uint16_t> hx(size_t(k::g64::PanelRows(max_rows)) * k_dim), hw(size_t(n) * k_dim);
-  uint32_t s = 0x12345678u;
-  auto next_bf = [&] {
-    s = s * 1664525u + 1013904223u;
-    const float v = (int(s >> 20) - 2048) * 0x1p-11f;
-    return k::format::Bfloat(v);
-  };
-  for (auto& v : hx) v = next_bf();
-  for (auto& v : hw) v = next_bf();
-  Buffer<uint16_t> dx(hx), dw(hw);
-  Buffer<uint16_t> ref16(size_t(max_rows) * n + 256), got16(size_t(max_rows) * n + 256);
-  Buffer<float> ref32(size_t(max_rows) * n + 256), got32(size_t(max_rows) * n + 256);
-
-  for (int rows : {1, 16, 31, 127, 128, 129, 257, 512, 513, 8192}) {
-    Poison(ref16);
-    Poison(got16);
-    NK_CHECK((k::g64::MultiplyTiles<256, true, true>(dx.ptr, dw.ptr, ref16.ptr, n, k_dim, rows)));
-    NK_CHECK((ns::MultiplyTiles3Bank<true, true>(dx.ptr, dw.ptr, got16.ptr, n, k_dim, rows)));
-    NK_CHECK(hipDeviceSynchronize());
-    CheckBitwiseWithCanary(got16, ref16.Get(), size_t(rows) * n, ("Tile3Bank_bf16_r" + std::to_string(rows)).c_str());
-
-    Poison(ref32);
-    Poison(got32);
-    NK_CHECK((k::g64::MultiplyTiles<256, true, false>(dx.ptr, dw.ptr, ref32.ptr, n, k_dim, rows)));
-    NK_CHECK((ns::MultiplyTiles3Bank<true, false>(dx.ptr, dw.ptr, got32.ptr, n, k_dim, rows)));
-    NK_CHECK(hipDeviceSynchronize());
-    CheckBitwiseWithCanary(got32, ref32.Get(), size_t(rows) * n, ("Tile3Bank_fp32_r" + std::to_string(rows)).c_str());
-  }
-  std::printf("PASS TileProduct3Bank256 bitwise parity (BF16 + FP32, rows=1..8192 + canaries)\n");
 }
 
 void RunBench() {
@@ -238,8 +252,14 @@ void RunBench() {
   const float cand_ms = TimeMs([&] {
     NK_CHECK(ns::LaunchScanPanel<true>(nullptr, rows, gw, panel_io, d_panel.ptr, {d_mat.ptr, d_hist.ptr}));
   });
-  std::printf("MICROBENCH GDP SCAN rows=%d: stock+pack=%.3f ms (x64=%.1f), cand=%.3f ms (x64=%.1f, delta=%+.1f ms)\n",
-              rows, stock_both, stock_both * 64.f, cand_ms, cand_ms * 64.f, (cand_ms - stock_both) * 64.f);
+  Buffer<float> d_ring(ns::ScanRing::kFloats);
+  const float ring_ms = TimeMs([&] {
+    NK_CHECK(ns::LaunchScanRing<true>(nullptr, rows, gw, panel_io, d_panel.ptr, {d_mat.ptr, d_hist.ptr}, d_ring.ptr));
+  });
+  std::printf("MICROBENCH GDP SCAN rows=%d: stock+pack=%.3f ms (x64=%.1f), cand=%.3f ms (x64=%.1f, delta=%+.1f ms), "
+              "ring=%.3f ms (x64=%.1f, delta=%+.1f ms)\n",
+              rows, stock_both, stock_both * 64.f, cand_ms, cand_ms * 64.f, (cand_ms - stock_both) * 64.f, ring_ms,
+              ring_ms * 64.f, (ring_ms - cand_ms) * 64.f);
 }
 
 }  // namespace
@@ -249,7 +269,7 @@ int main(int argc, char** argv) {
   for (int i = 1; i < argc; ++i) {
     if (std::string(argv[i]) == "--bench") bench = true;
   }
-  CheckTile3BankParity();
+  CheckSilu();
   RunParity(true);
   if (bench) RunBench();
   NK_CHECK(hipDeviceSynchronize());
