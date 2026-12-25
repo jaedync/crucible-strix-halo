@@ -14,7 +14,7 @@ use super::job::SchedJob;
 use super::lines::{self, int_of, LineSink, StderrSink};
 use super::link::{stop_cause, EngineLink, SubprocessLink};
 use super::memory_fit::{self, MemoryFit};
-use super::scheduler::{interleave_passes, INTERLEAVE_MIN_ROWS, MODEL_LAYERS, PASS_EVENTS};
+use super::scheduler::{interleave_passes, INTERLEAVE_MIN_ROWS, MODEL_LAYERS};
 use super::sync::{lock, Event};
 use crate::error::{ApiError, Res};
 use crate::request::{Request, MTP_WINDOW};
@@ -80,11 +80,20 @@ pub struct BatchOptions {
     pub timings: Option<BatchTimings>,
 }
 
-pub(super) fn interleave_event_capacity(base: usize, every: i64, layers: i64) -> usize {
+pub(super) fn interleave_event_capacity(base: usize, every: i64, layers: i64, pass_events: usize) -> usize {
     if every <= 0 {
         return base;
     }
-    base.max(32 + PASS_EVENTS * interleave_passes(every, layers))
+    base.max(32 + pass_events * interleave_passes(every, layers))
+}
+
+fn apply_interleave_event_capacity(shared: &Shared, batch: &Batch) {
+    if batch.prefill_interleave != 0 {
+        let mut cfg = shared.config_mut();
+        let layers = cfg.model.layers;
+        cfg.event_capacity =
+            interleave_event_capacity(cfg.event_capacity, batch.prefill_interleave, layers, batch.pass_event_budget());
+    }
 }
 
 impl Default for BatchOptions {
@@ -196,11 +205,12 @@ pub fn plan(o: &BatchOptions) -> SchedResult<Plan> {
     if !(0..=4096).contains(&o.interleave_min_rows) {
         return bad("Use interleave minimum rows within 0..4096.");
     }
-    let event_capacity = if o.prefill_interleave != 0 {
-        32 + PASS_EVENTS * interleave_passes(o.prefill_interleave, MODEL_LAYERS)
-    } else {
-        32
+    let spec_span_setting = match &o.environ {
+        Some(env) => env.get("CRUCIBLE_SPEC_SPAN").cloned().unwrap_or_default(),
+        None => std::env::var("CRUCIBLE_SPEC_SPAN").unwrap_or_default(),
     };
+    let pass_events = spec_span_rows(&spec_span_setting) + 1;
+    let event_capacity = interleave_event_capacity(32, o.prefill_interleave, MODEL_LAYERS, pass_events);
     if o.fit != "auto" && o.fit != "off" {
         return bad("Use the memory fit auto or off.");
     }
@@ -616,15 +626,11 @@ impl BatchedEngineBackend {
         batch.output_timeout = options.output_timeout;
         batch.packed_op = options.packed_op.clone();
         batch.pack_enter = plan.pack_enter;
-        batch.prefill_interleave = if check.prefill_interleave { options.prefill_interleave } else { 0 };
-        batch.interleave_min_rows = options.interleave_min_rows;
-        if batch.prefill_interleave != 0 {
-            let mut cfg = shared.config_mut();
-            cfg.event_capacity =
-                interleave_event_capacity(cfg.event_capacity, batch.prefill_interleave, cfg.model.layers);
-        }
         batch.packed_rows = environ.get("CRUCIBLE_PACKED_ROWS").cloned().unwrap_or_default();
         batch.spec_span = spec_span_rows(environ.get("CRUCIBLE_SPEC_SPAN").map(String::as_str).unwrap_or(""));
+        batch.prefill_interleave = if check.prefill_interleave { options.prefill_interleave } else { 0 };
+        batch.interleave_min_rows = options.interleave_min_rows;
+        apply_interleave_event_capacity(&shared, &batch);
         batch.state_disk = check.state_disk;
         batch.stage_job = check.stage_job;
         if batch.kv_pool_op {

@@ -465,6 +465,8 @@ struct SpyStartup {
     host_memory: Option<super::super::uma_fit::HostMemory>,
     home: Option<String>,
     env_extra: std::collections::HashMap<String, String>,
+    serve_error: Option<crate::cli::startup::Raised>,
+    closed_objs: Vec<&'static str>,
 }
 
 impl SpyStartup {
@@ -492,6 +494,8 @@ impl SpyStartup {
             host_memory: None,
             home: None,
             env_extra: std::collections::HashMap::new(),
+            serve_error: None,
+            closed_objs: Vec::new(),
         }
     }
 
@@ -611,9 +615,17 @@ impl Startup for SpyStartup {
     fn watch_target(&mut self, _backend: &Self::Obj, _server: &Self::Obj) -> Arc<dyn super::super::sd_notify::WatchTarget> {
         Arc::new(SpyWatch)
     }
-    fn serve_forever(&mut self, _server: &Self::Obj) -> R<()> { Ok(()) }
+    fn serve_forever(&mut self, _server: &Self::Obj) -> R<()> {
+        match self.serve_error.take() {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    }
     fn server_close(&mut self, _server: &Self::Obj) -> R<()> { Ok(()) }
-    fn close(&mut self, _obj: &Self::Obj) -> R<()> { Ok(()) }
+    fn close(&mut self, obj: &Self::Obj) -> R<()> {
+        self.closed_objs.push(*obj);
+        Ok(())
+    }
 }
 
 fn startup_options(extra: &[&str], env: &[(&str, &str)]) -> SpyStartup {
@@ -2433,4 +2445,22 @@ fn extend_tool_tails_defaults_off_on_unified_paged_kv_and_respects_overrides() {
     ]);
     assert_eq!(main(&mut spy_unpaged_off), Flow::Return(0), "unpaged off failed: {}", spy_unpaged_off.stderr);
     assert_eq!(spy_unpaged_off.service_extend_tool_tails, Some(false));
+}
+
+#[test]
+fn uma_cli_01_serve_forever_panic_exits_nonzero_and_closes_backend() {
+    let dir = Scratch::new("uma-cli-01-accept-panic");
+    std::fs::write(dir.0.join("config.json"), r#"{"model_type":"qwen4_moe","hidden_size":2048}"#).unwrap();
+    let mut spy = SpyStartup::new(vec![
+        "crucible".into(),
+        dir.0.to_string_lossy().into_owned(),
+        "--no-update-check".into(),
+    ]);
+    spy.serve_error = Some(crate::cli::startup::Raised::native(
+        "RuntimeError",
+        "the HTTP listener thread panicked",
+    ));
+    assert_eq!(main(&mut spy), Flow::Return(1), "stderr={}", spy.stderr);
+    assert!(spy.stderr.contains("the HTTP listener thread panicked"), "stderr={}", spy.stderr);
+    assert!(spy.closed_objs.contains(&"backend"), "backend must close on listener panic: {:?}", spy.closed_objs);
 }
