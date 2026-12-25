@@ -9,7 +9,7 @@ pub const PREFIXES: [&str; 3] =
     ["duplicate request field: ", "MTP cache allocation failed: ", "MTP cache initialization failed: "];
 
 /// KNOWN: the engine's fixed serve messages (sorted; generated from server/engine_messages.py v0.42.11).
-pub const KNOWN: [&str; 365] = [
+pub const KNOWN: [&str; 366] = [
     "--dflash is only supported on Qwen4 GPU builds",
     "--kv-cold-max-idle-seconds must be finite and nonnegative",
     "--kv-cold-max-idle-seconds needs idle contraction (--kv-idle-shrink-seconds above 0)",
@@ -32,6 +32,7 @@ pub const KNOWN: [&str; 365] = [
     "MTP cache is absent; restart prompt warmup before a nonzero MTP position",
     "MtpLeadWait: the lead is not the latest",
     "PD export requires single-request prefill",
+    "PD prompt MTP warmup exceeds slot MTP capacity",
     "PD prompt exceeds reserved capacity",
     "PD prompt has incompatible MTP history",
     "PD queue is disabled",
@@ -455,6 +456,10 @@ mod tests {
         assert_eq!(
             loggable(Some("engine returned wrong prefill_batch width")),
             "engine returned wrong prefill_batch width"
+        );
+        assert_eq!(
+            loggable(Some("PD prompt MTP warmup exceeds slot MTP capacity")),
+            "PD prompt MTP warmup exceeds slot MTP capacity"
         );
         let built = "context must be an integer in [1,524288] (a context above 262144 needs CRUCIBLE_ROPE_MODE=yarn:F or auto:F with 262144*F >= ctx)";
         assert_eq!(loggable(Some(built)), built);
