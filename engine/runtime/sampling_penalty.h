@@ -10,6 +10,7 @@
 #include "sampling.h"
 #include "dflash_accept.h"
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -167,9 +168,17 @@ class PenaltyHistory {
     if (first_j + 1 >= n) return 0.f;
     const size_t cap_len = size_t(DryCapLength(o));
     const auto at = [&](size_t idx) -> int { return idx < seq_.size() ? seq_[idx] : extra[idx - seq_.size()]; };
+    if (o.dry_min_distinct > 1) {
+      std::vector<int> tail;
+      for (size_t i = n - al; i < n; ++i)
+        if (std::find(tail.begin(), tail.end(), at(i)) == tail.end()) tail.push_back(at(i));
+      if (int(tail.size()) < o.dry_min_distinct) return 0.f;
+    }
     const int last_tok = at(n - 1);
     const int al_tok = at(n - al);
-    float max_pen = 0.f;
+    // The longest matches of each continuation, longest first.
+    struct Continuation { int token; std::array<int, kDryMaxMatches> length; };
+    std::vector<Continuation> seen;
     for (size_t j = first_j; j + 1 < n; ++j) {
       if (at(j) != last_tok) continue;
       if (al > 1 && at(j - al + 1) != al_tok) continue;
@@ -178,24 +187,25 @@ class PenaltyHistory {
       while (k < max_k && at(j - k) == at(n - 1 - k)) ++k;
       if (k < al) continue;
       const int cont = at(j + 1);
-      const float pen = ComputeDryValue(int(k), o);
+      auto it = std::find_if(seen.begin(), seen.end(), [&](const auto& c) { return c.token == cont; });
+      if (it == seen.end()) it = seen.insert(it, {cont, {}});
+      int length = int(k);
+      for (int& kept : it->length)
+        if (length > kept) std::swap(length, kept);
+    }
+    float max_pen = 0.f;
+    for (const auto& c : seen) {
+      const float pen = ComputeDryValue(c.length[size_t(o.dry_min_matches - 1)], o);
       if (pen <= 0.f) continue;
       max_pen = std::max(max_pen, pen);
-      bool updated = false;
-      for (auto& [id, cur] : out) {
-        if (id == cont) {
-          cur = std::max(cur, pen);
-          updated = true;
-          break;
-        }
-      }
-      if (!updated) out.emplace_back(cont, pen);
+      out.emplace_back(c.token, pen);
     }
     return max_pen;
   }
   void EnsureDryCache(const Options& o) const {
     if (dry_cache_valid_ && dry_c_mult_ == o.dry_multiplier && dry_c_base_ == o.dry_base &&
-        dry_c_al_ == o.dry_allowed_length && dry_c_range_ == o.dry_range && dry_c_cap_ == o.dry_penalty_cap)
+        dry_c_al_ == o.dry_allowed_length && dry_c_range_ == o.dry_range && dry_c_cap_ == o.dry_penalty_cap &&
+        dry_c_matches_ == o.dry_min_matches && dry_c_distinct_ == o.dry_min_distinct)
       return;
     dry_max_ = ComputeDryMatches(o, {}, dry_penalties_);
     dry_c_mult_ = o.dry_multiplier;
@@ -203,6 +213,8 @@ class PenaltyHistory {
     dry_c_al_ = o.dry_allowed_length;
     dry_c_range_ = o.dry_range;
     dry_c_cap_ = o.dry_penalty_cap;
+    dry_c_matches_ = o.dry_min_matches;
+    dry_c_distinct_ = o.dry_min_distinct;
     dry_cache_valid_ = true;
   }
   int Checked(int token) const {
@@ -223,7 +235,7 @@ class PenaltyHistory {
   mutable std::vector<std::pair<int, float>> dry_penalties_;
   mutable float dry_max_ = 0.f;
   mutable double dry_c_mult_ = 0.0, dry_c_base_ = 0.0, dry_c_cap_ = 0.0;
-  mutable int dry_c_al_ = 0, dry_c_range_ = 0;
+  mutable int dry_c_al_ = 0, dry_c_range_ = 0, dry_c_matches_ = 0, dry_c_distinct_ = 0;
   mutable bool dry_cache_valid_ = false;
 };
 

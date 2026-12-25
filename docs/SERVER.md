@@ -375,7 +375,7 @@ The server protects itself against a bad client:
 - Prompt lookup is a server setting, not a request option. The server flag `--lookup N` sets the depth
   (`0` to `7`, default `7`; minimum match 8 tokens). A speculative request then also proposes earlier prompt or
   output tokens that follow the same 8 or more tokens. Use `--lookup 0` to turn it off. The output does not change.
-- `enable_thinking`: `true` or `false`. The default comes from `--default-thinking` (`on` for Qwen4, GLM and Inkling; `off` for Flash-Next and HY4).
+- `enable_thinking`: `true` or `false`. The default comes from `--default-thinking` (`on` for Qwen4, NemoChonk, GLM, Inkling and Muse Glimmer; `off` for Flash-Next, DeepSeek and HY4).
 - `chat_template_kwargs`: `enable_thinking`, `preserve_thinking`, `reasoning_effort`, and the thinking budget fields.
 - `reasoning_effort`: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max`.
   The server maps `minimal` to `low`, and `high` and `max` to `xhigh`.
@@ -423,15 +423,18 @@ For models with a thinking end tag, the server separates the output at that tag:
 By default, the server reserves tokens for the final answer so thinking models exit thinking cleanly:
 
 - Set `--thinking-answer-room auto|N` to control the reserve. The default is `auto` (`0` under `CRUCIBLE_EXACT=1`).
-- Use `--thinking-answer-room auto` for `max(1024, 15% of max_tokens)` after clamping.
+- `auto` keeps the larger of 15% of `max_tokens` and a floor of `min(1024, max_tokens / 4)`, after clamping.
+  Thinking gets 75% or more of `max_tokens` from 8 tokens. [Thinking guards](THINKING_GUARDS.md) has the formulas, a table and the measured rates.
 - Use `--thinking-answer-room 0` to let thinking use the full token limit.
 - A thinking budget can close the block earlier: `max_thinking_tokens`, or the aliases `thinking_budget_tokens`,
   `thinking_budget`, and `thinking_token_budget` (two different values give HTTP 400).
   `--max-thinking-tokens N` sets a server default. The request value wins.
+  With `auto`, only the floor applies next to a budget. The server obeys a budget exactly up to `max_tokens` minus the floor.
 - The block closes after `max(1, max_tokens - room)` generated tokens, or after the budget if it is smaller.
   The server then writes Qwen's budget sentence, `</think>`, and two newlines. These tokens count against `max_tokens`.
 - Mistral 5 Nano (NemoChonk) uses the same reserve at each reasoning effort. The server writes the budget sentence as ordinary text
-  and then the `[/THINK]` control token. If the sentence leaves no token for the answer, the server writes only `[/THINK]`.
+  and then the `[/THINK]` control token.
+  On each family, the close text uses at most half of the tokens that remain. In a smaller room, the server writes only the end tag.
   A reserve of 1 counts as 2: the end token and one answer token. A call that the model opened in its thought stays open, because it can be the real call.
   `--min-thinking-tokens` does not apply, because low effort can also think. Use `reasoning_effort` to select the amount of thinking.
 - The engine holds the slot at the token where the block closes. The server then adds the close tokens to the same slot, so the
@@ -441,8 +444,7 @@ By default, the server reserves tokens for the final answer so thinking models e
   the engine does not report `append` (Flash-Next and Qwen4 with `CRUCIBLE_EXACT=1`), the engine refuses the append, or the close changes earlier tokens of the thought.
   Flash-Next, Qwen4 and DeepSeek V4.1 tokenize the closed thought again, so the last case can occur there.
   [Held requests](#held-requests-and-append) gives the engine operations.
-- With `--thinking-answer-room auto` and a `max_tokens` of 1025 or less, the block would close after 1 token, and the reasoning would be only Qwen's budget sentence.
-  This happens only with `--min-thinking-tokens 0` or an explicit thinking budget. See the next rule.
+- With a fixed `--thinking-answer-room N` and a `max_tokens` of `N + 1` or less, the block closes after 1 token.
 - `--min-thinking-tokens N` (default 256, range 0 to 262144) skips thinking when the room leaves too little.
   The rule applies to a chat request with thinking on and no explicit thinking budget (from the request or `--max-thinking-tokens`).
   It applies when `max_tokens - room` is below N. The server then serves the request with thinking off.
@@ -450,10 +452,12 @@ By default, the server reserves tokens for the final answer so thinking models e
   On Flash-Next and Qwen4, a skipped request also takes the non-thinking model-card sampling defaults for any field not
   set by the request or a serve flag.
   An explicit thinking budget never skips. `--thinking-answer-room 0` never skips. `--min-thinking-tokens 0` turns the rule off.
+  With `auto`, a request that itself asks for thinking never skips: a true `enable_thinking`, an effort, or an active `thinking` object.
   The limit of 256 is the point where the forced close sentence (about 25 tokens) is a large part of the thinking.
   Below it, real thinking has no room.
-- With `--thinking-answer-room auto`, a `max_tokens` below 1280 skips thinking. This includes a request with no `max_tokens` under `--default-max-tokens 128`.
-  To keep thinking, send a `max_tokens` of 1280 or more, or a thinking budget.
+- With `--thinking-answer-room auto`, a `max_tokens` of 340 or less skips thinking that only the server default turned on.
+  This includes a request with no `max_tokens` under `--default-max-tokens 128`.
+  To keep thinking, ask for it in the request, or send a `max_tokens` of 341 or more.
 - With `--default-max-tokens max` or `--clamp-max-tokens`, the rule uses the final `max_tokens`. A skip counts the prompt again with thinking off.
 - The server skips only when the request fits the context both with thinking on and with thinking off.
   Otherwise the request keeps thinking, and a prompt that does not fit gets the same HTTP 400 as before.
@@ -471,6 +475,8 @@ because the second job computes the reasoning with prefill arithmetic.
 That turn writes one `crucible_turn` line with the counts that the client sees and the first job's times,
 so a gateway joins it to its own row for the request. `think_closed_at`, `think_closed_by`, and `cont_*` fields describe the
 second job. `crucible_metrics` in the reply describes the second job.
+`forced_tokens` is the number of tokens that the server wrote for all closes, and `generated_tokens` is the rest.
+With more than one close or more than two jobs, the line has no token classes.
 Every `crucible_turn` line also carries numbers about the engine, the decode passes, the stall and the token
 classes.
 
@@ -989,16 +995,14 @@ Before the guard keeps a token in the reasoning, it checks for complete calls th
 The thinking loop guard (`--thinking-loop-guard on`, the default) protects chat requests against runaway loops inside thinking blocks only.
 It uses two stages and never modifies answer content or tool-call arguments:
 
-- Stage 1 applies thinking-only anti-cycle (DRY) logit suppression in the shared host sampler (`multiplier = 0.8`, `base = 1.75`, `allowed_length = 8`, `range = 1024`, `penalty_cap = 12.0`).
-  It runs on thinking-phase families that advertise `thinking_dry: 1` (Flash-Next, Qwen 4, Mistral 5 Nano, GLM-5.3, and DeepSeek V4.1).
-  When a thinking suffix of 8 or more tokens matches an earlier thinking span, the sampler penalizes only the repeated continuation token.
-  Non-repeating steps incur 0.000000 KL and 0.0 shortlist margin, and speculation stays bit-identical to serial decode.
-  Stage 1 turns off automatically when thinking closes.
-- Stage 2 monitors thinking tokens on the server with bounded memory (512-token window).
-  It detects two severe conditions inside thinking: an exact periodic cycle or a 16-gram duplication collapse.
-  An exact cycle triggers at a span of 80 or more tokens (5 repeats for periods 1 to 3, or 4 repeats for periods 4 to 256).
-  A duplication collapse triggers at 70 percent or more duplicate 16-grams over 512 thinking tokens.
+- Stage 1 is a repeat penalty (DRY) in the host sampler. It runs on Flash-Next, Qwen 4, Mistral 5 Nano, GLM-5.3 and DeepSeek V4.1.
+  It lowers the logit of a token that followed the same 32 or more tokens at least three times in the last 1,024 generated tokens.
+  The first three copies of a text have no penalty, and number grids and padding (fewer than 8 different tokens) have none. All other steps keep their logits, and speculation stays bit-identical to serial decode.
+  Stage 1 turns off when thinking closes.
+- Stage 2 reads the thinking tokens on the server with a 512-token window. It triggers on one of two conditions:
+  an exact cycle of 512 or more tokens (2,048 with fewer than 8 different tokens) with 4 or more copies, or 70 percent or more duplicate 16-grams in the window for 512 tokens in a row.
   When Stage 2 triggers, the server closes thinking (`reasoning_closed_by: "loop_guard"`), writes `crucible_thinking_loop_guard` to stderr, and continues in the answer phase.
+- [Thinking guards](THINKING_GUARDS.md) has the exact rules, the measured rates and the limits.
 - Pass `--thinking-loop-guard off` to disable both stages.
   Under `CRUCIBLE_EXACT=1`, both stages are disabled and an omitted `--thinking-answer-room` resolves to `0`.
   `GET /v1/identity` reports `thinking_loop_guard` and `thinking_answer_room` in `runtime_flags` (`null` for `auto`, `0` under `CRUCIBLE_EXACT=1`).

@@ -561,6 +561,8 @@ impl Service {
             || !request.enable_thinking
             || self.policy().always_thinks
             || !self.tokenizer.has("think_close_ids")
+            // Auto keeps 75% for the thinking, so a client that asked for thinking gets it at every max_tokens.
+            || (request.thinking_requested && self.opt.thinking_answer_room.is_none())
         {
             return false;
         }

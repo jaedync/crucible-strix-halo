@@ -1206,6 +1206,7 @@ impl Tokenizer for NativeTokenizer {
         {
             return false;
         }
+        // The text fallback of a checkpoint with no end token has nothing that can close a thought.
         matches!(
             name,
             "render_prompt"
@@ -1213,7 +1214,6 @@ impl Tokenizer for NativeTokenizer {
                 | "prefix_marks"
                 | "end_of_turn_text_ids"
                 | "remember_output"
-                | "think_close_ids"
                 | "encode_images"
                 | "cache_prefix_tokens"
                 | "shared_prefix_tokens"
@@ -1223,7 +1223,7 @@ impl Tokenizer for NativeTokenizer {
                 | "tool_end_id"
                 | "tool_start_ids"
                 | "tool_end_ids"
-        )
+        ) || name == "think_close_ids" && self.think_end_id.is_some()
     }
 
     fn flag(&self, name: &str) -> bool {
@@ -1781,6 +1781,7 @@ mod tests {
 
     mod vision;
     mod properties;
+    mod forced_close;
 
     #[test]
     fn drain_utf8_buffers_incomplete_sequences() {

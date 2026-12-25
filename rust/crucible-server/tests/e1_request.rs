@@ -73,6 +73,7 @@ fn request_to_value_has_the_python_field_order() {
             "supplied_sampling",
             "output_sampling",
             "supplied_output_sampling",
+            "thinking_requested",
             "in_thinking"
         ]
     );

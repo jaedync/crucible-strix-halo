@@ -10,6 +10,14 @@ pub(super) struct Run {
     pub reason: String,
     pub usage: Value,
     pub seen: Submissions,
+    pub logs: Vec<String>,
+}
+
+/// A field of the one crucible_turn line.
+pub(super) fn turn_field(run: &Run, key: &str) -> Option<Value> {
+    let lines: Vec<_> = run.logs.iter().filter_map(|line| line.strip_prefix("crucible_turn ")).collect();
+    assert_eq!(lines.len(), 1, "{:?}", run.logs);
+    json(lines[0]).get(key).filter(|v| !v.is_null()).cloned()
 }
 
 pub(super) fn run_jobs(stream: bool, max_tokens: i64, room: i64, extra: &str, turns: &[Turn]) -> Run {
@@ -26,8 +34,14 @@ pub(super) fn run_with(stream: bool, max_tokens: i64, opt: ServiceOptions, extra
     let trace = serve_with(CHAT, &body, opt, |_| Jobs::new("nemochonk", turns, &CLOSE, false, seen.clone()));
     assert_eq!(trace.status, [200], "{:?} {:?}", trace.writes, trace.logs);
     let text = |v: &Value, key: &str| v.get(key).and_then(Value::as_str).unwrap_or("").to_string();
-    let mut run =
-        Run { content: String::new(), reasoning: String::new(), reason: String::new(), usage: Value::Null, seen };
+    let mut run = Run {
+        content: String::new(),
+        reasoning: String::new(),
+        reason: String::new(),
+        usage: Value::Null,
+        seen,
+        logs: trace.logs.clone(),
+    };
     let bodies = if stream { trace.events() } else { vec![json(&trace.writes.concat())] };
     for body in bodies {
         assert!(body.get("error").is_none(), "{body:?}");
@@ -171,13 +185,15 @@ fn a_stop_token_at_the_cap_never_starts_a_second_answer() {
 #[test]
 fn a_close_keeps_its_end_token_in_each_room() {
     for (close, room, end_id, kept) in [
-        (vec![7, 8, 9], 4, None, vec![7, 8, 9]),
+        (vec![7, 8, 9], 6, None, vec![7, 8, 9]),
+        (vec![7, 8, 9], 5, None, vec![9]),
         (vec![7, 8, 9], 3, None, vec![9]),
         (vec![7, 8, 9], 0, None, vec![9]),
         // Flash-Next close ends with `</think>` (8) followed by `\n\n` (9): keep `</think>`, not `\n\n`.
         (vec![7, 8, 9], 3, Some(8), vec![8]),
         (vec![7, 8, 9], 2, Some(8), vec![8]),
-        (vec![7, 8, 9], 4, Some(8), vec![7, 8, 9]),
+        (vec![7, 8, 9], 6, Some(8), vec![7, 8, 9]),
+        (vec![7, 8, 9], 5, Some(8), vec![8]),
         (vec![9], 0, Some(9), vec![9]),
         (vec![], 0, Some(8), vec![]),
     ] {

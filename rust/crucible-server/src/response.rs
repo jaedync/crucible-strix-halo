@@ -33,7 +33,7 @@ pub fn tool_fail(error: ToolError) -> Fail {
     }
 }
 
-/// Keep the tool-call fallback fields of the chat usage in the usage of another API.
+/// Keep the tool-call fallback fields and the thinking close of the chat usage in the usage of another API.
 pub(crate) fn copy_fallback(chat_usage: &Value, usage: &mut Value) {
     let Value::Dict(usage) = usage else { return };
     for key in ["tool_call_fallback", "tool_call_invalid"] {
@@ -42,7 +42,13 @@ pub(crate) fn copy_fallback(chat_usage: &Value, usage: &mut Value) {
         }
     }
     let details = chat_usage.get("completion_tokens_details");
-    for key in ["tool_call_retried", "tool_call_discarded_tokens"] {
+    for key in [
+        "tool_call_retried",
+        "tool_call_discarded_tokens",
+        "reasoning_closed_at",
+        "reasoning_closed_by",
+        "reasoning_skipped_by",
+    ] {
         if let Some(value) = details.and_then(|d| d.get(key)) {
             usage.insert(key.into(), value.clone());
         }

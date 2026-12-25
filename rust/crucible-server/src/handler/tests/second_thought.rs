@@ -1,14 +1,13 @@
 //! NemoChonk can write [THINK] again after a close. The think cap and the loop guard hold for each thought of the reply,
 //! and a model that does not stop thinking ends after a fixed number of closes.
 use super::jobs::{turn, Turn, PROMPT};
-use super::native_close::{detail, run_jobs, run_with, Run, CLOSE};
+use super::native_close::{detail, run_jobs, run_with, turn_field, Run, CLOSE};
 use super::*;
 use proptest::prelude::*;
 
 /// The first job, and one continuation for each close that the server can write.
 const MOST_JOBS: usize = 5;
-/// thinking_loop::MIN_EXACT_SPAN
-const LOOP_SPAN: usize = 80;
+const LOOP_SPAN: usize = crate::thinking_loop::MIN_EXACT_SPAN;
 const CLOSED: &str = "\n\nTime is up.";
 
 fn words(n: usize) -> Vec<String> {
@@ -16,7 +15,7 @@ fn words(n: usize) -> Vec<String> {
 }
 
 fn looped(n: usize) -> Vec<String> {
-    (0..n).map(|i| format!("l{} ", i % 4)).collect()
+    (0..n).map(|i| format!("l{} ", i % 8)).collect()
 }
 
 fn job(head: &[&str], rest: &[String], reason: &'static str) -> Turn {
@@ -60,10 +59,10 @@ fn a_second_thought_after_the_cap_closes_at_once() {
 #[test]
 fn the_cap_stays_after_the_loop_guard_closes_a_thought() {
     for stream in [false, true] {
-        let jobs = [job(&["[THINK]"], &looped(200), "length"), job(&["[THINK]"], &words(200), "length"), answer()];
-        let run = run_jobs(stream, 250, 130, "", &jobs);
-        check(&run, 3, "Done.", "stop", "the guard at 81, then the cap at 120");
-        assert_eq!(int(&run, "reasoning_closed_at"), Some(120));
+        let jobs = [job(&["[THINK]"], &looped(700), "length"), job(&["[THINK]"], &words(200), "length"), answer()];
+        let run = run_jobs(stream, 700, 140, "", &jobs);
+        check(&run, 3, "Done.", "stop", "the guard at 513, then the cap at 560");
+        assert_eq!(int(&run, "reasoning_closed_at"), Some(560));
         assert_eq!(detail(&run, "reasoning_closed_by").unwrap().as_str(), Some("answer_room"));
     }
 }
@@ -72,14 +71,14 @@ fn the_cap_stays_after_the_loop_guard_closes_a_thought() {
 #[test]
 fn each_thought_has_a_loop_guard() {
     for stream in [false, true] {
-        let jobs = [job(&["[THINK]", "a", "[/THINK]", "[THINK]"], &looped(200), "length"), answer()];
-        let run = run_jobs(stream, 200, 0, "", &jobs);
+        let jobs = [job(&["[THINK]", "a", "[/THINK]", "[THINK]"], &looped(700), "length"), answer()];
+        let run = run_jobs(stream, 700, 0, "", &jobs);
         check(&run, 2, "Done.", "stop", "no cap");
         assert_eq!(int(&run, "reasoning_closed_at"), Some(4 + LOOP_SPAN as i64));
         assert_eq!(detail(&run, "reasoning_closed_by").unwrap().as_str(), Some("loop_guard"));
 
-        let jobs = [job(&["[THINK]"], &looped(200), "length"), job(&["[THINK]"], &looped(200), "length"), answer()];
-        let run = run_jobs(stream, 400, 0, "", &jobs);
+        let jobs = [job(&["[THINK]"], &looped(700), "length"), job(&["[THINK]"], &looped(700), "length"), answer()];
+        let run = run_jobs(stream, 1400, 0, "", &jobs);
         check(&run, 3, "Done.", "stop", "the guard closes two thoughts");
         assert_eq!(int(&run, "reasoning_closed_at"), Some(2 * (1 + LOOP_SPAN as i64) + 3));
     }
@@ -118,9 +117,9 @@ fn an_open_call_in_a_thought_runs_to_its_end() {
 #[test]
 fn a_model_that_always_thinks_again_ends() {
     for stream in [false, true] {
-        for (room, rest) in [(996, words(20)), (0, looped(200))] {
+        for (room, rest) in [(996, words(20)), (0, looped(700))] {
             let turns: Vec<_> = (0..40).map(|_| job(&["[THINK]"], &rest, "length")).collect();
-            let run = run_jobs(stream, 1000, room, "", &turns);
+            let run = run_jobs(stream, 1000 + 2000 * i64::from(room == 0), room, "", &turns);
             check(&run, MOST_JOBS, "", "length", "the last thought ends the reply");
             assert_eq!(run.reasoning.matches(CLOSED).count(), MOST_JOBS - 1);
         }
@@ -162,7 +161,10 @@ fn channel_after(channel: Channel, piece: &str, tools: bool) -> Channel {
 /// The thought ends in an exact cycle that is long enough for the guard (thinking_loop.rs, rule A).
 fn loops(thought: &[&str]) -> bool {
     (1..=thought.len() / 4).any(|period| {
-        let span = LOOP_SPAN.max(period * if period <= 3 { 5 } else { 4 });
+        let different = thought[thought.len() - period..].iter().collect::<std::collections::HashSet<_>>().len();
+        let wide = different >= crate::thinking_loop::MIN_VARIETY;
+        let span = if wide { LOOP_SPAN } else { crate::thinking_loop::MIN_NARROW_SPAN };
+        let span = span.max(period * crate::thinking_loop::MIN_REPS);
         let Some(from) = thought.len().checked_sub(span) else { return false };
         (from + period..thought.len()).all(|i| thought[i] == thought[i - period])
     })
@@ -203,7 +205,7 @@ fn permitted(jobs: &[Vec<String>], limits: &Limits) -> (Vec<String>, usize) {
             break;
         }
         let room = limits.max_tokens - out.len();
-        out.extend(CLOSE.iter().skip(if room > CLOSE.len() { 0 } else { CLOSE.len() - 1 }).take(room));
+        out.extend(CLOSE.iter().skip(if room >= 2 * CLOSE.len() { 0 } else { CLOSE.len() - 1 }).take(room));
         if out.len() == limits.max_tokens {
             break;
         }
@@ -217,7 +219,7 @@ fn script() -> impl Strategy<Value = Vec<String>> {
     let segment = prop_oneof![
         5 => control.prop_map(|piece| vec![piece.to_string()]),
         3 => (0usize..40, 1usize..30).prop_map(|(from, n)| (from..from + n).map(|i| format!("w{i} ")).collect()),
-        3 => (1usize..30, 1usize..150).prop_map(|(cycle, n)| (0..n).map(|i| format!("l{} ", i % cycle)).collect()),
+        3 => (1usize..30, 1usize..700).prop_map(|(cycle, n)| (0..n).map(|i| format!("l{} ", i % cycle)).collect()),
         1 => Just(vec![String::new()]),
     ];
     prop::collection::vec(segment, 1..9).prop_map(|parts| {
@@ -234,11 +236,12 @@ proptest! {
     #![proptest_config(ProptestConfig { cases: 192, ..Default::default() })]
 
     /// No order of thoughts, calls, loops and stops passes the cap or the guard, and the number of jobs has a limit.
+    /// Below 1,023 tokens only rule A of the guard can act.
     #[test]
     fn no_order_of_thoughts_passes_a_limit(
         jobs in prop::collection::vec(script(), MOST_JOBS + 1),
-        max_tokens in 8usize..400,
-        cap in prop::option::weighted(0.7, 1usize..200),
+        max_tokens in 8usize..1000,
+        cap in prop::option::weighted(0.6, 1usize..900),
         guard in prop::bool::weighted(0.8),
         tools in any::<bool>(),
         stream in any::<bool>(),
@@ -258,5 +261,69 @@ proptest! {
         prop_assert_eq!(sent, prompts);
         prop_assert!(matches!(run.usage.get("completion_tokens"), Some(Value::Int(n)) if *n == tokens as i64),
             "{:?}, not {} tokens", run.usage, tokens);
+    }
+}
+
+/// Tool markers in a thought are reasoning. The answer after a forced close uses output_sampling, whatever the effort is
+/// and however many thoughts came before.
+#[test]
+fn a_tool_marker_in_a_closed_thought_does_not_open_the_tool_phase() {
+    use crate::sched::backend::{build_job, EngineConfig, Shared, SubmitOptions};
+    use crate::sched::{clock::SystemClock, lines::CaptureSink};
+    let mut config = EngineConfig {
+        context: 128,
+        markers: [35, 9, 2],
+        output_sampling_ready: true,
+        tool_sampling_ready: true,
+        ..Default::default()
+    };
+    config.model.arch = "nemochonk".into();
+    let engine = Shared::new(config, Arc::new(SystemClock), Arc::new(CaptureSink::default()));
+    let prompt = [1, 3, 4];
+    for thinking in [true, false] {
+        let mut options = crate::api::ValidateOptions::new("nano");
+        options.vocab = 262_144;
+        options.call_form = Some("nemochonk".into());
+        let body = json(&format!(
+            r#"{{"messages":[{{"role":"user","content":"Go"}}],"max_tokens":32,"enable_thinking":{thinking},"output_sampling":{{"temperature":1}},"tool_sampling":{{"temperature":0}}}}"#
+        ));
+        let request = crate::api::validate_request(&body, "chat", &options).map_err(|e| e.message).unwrap();
+        let follow = crate::handler::continuation_request(&request, 8, &prompt, Some(false));
+        // [THINK] 6 [TOOL_CALLS] 7 [/THINK], and the same thought again after an answer.
+        let (thought, answer) = ([34, 6, 9, 7, 35], [50, 51]);
+        for (output, in_tool) in [
+            (thought.to_vec(), false),
+            ([&thought[..], &answer[..], &thought[..]].concat(), false),
+            ([&thought[..], &answer[..], &thought[..], &[9, 50][..]].concat(), true),
+        ] {
+            let ids = [&prompt[..], &output[..]].concat();
+            let job = build_job(&engine, &ids, &follow, &SubmitOptions::new()).unwrap();
+            assert_eq!(job.payload.contains_key("in_tool_call"), in_tool, "thinking={thinking} {output:?}");
+        }
+    }
+}
+
+/// The turn line counts the text of each close as forced, also when no job or no done event follows the close.
+#[test]
+fn the_turn_line_counts_the_text_of_every_close() {
+    let counts = |run: &Run| {
+        let int = |key: &str| turn_field(run, key).and_then(|v| crate::pyval::as_int(Some(&v)));
+        (int("think_closed_at"), int("generated_tokens"), int("forced_tokens"))
+    };
+    for stream in [false, true] {
+        let twice = [job(&["[THINK]"], &looped(700), "length"), job(&["[THINK]"], &words(200), "length"), answer()];
+        let run = run_jobs(stream, 700, 140, "", &twice);
+        let all = crate::pyval::as_int(run.usage.get("completion_tokens")).unwrap();
+        assert_eq!(counts(&run), (Some(560), Some(all - 6), Some(6)));
+
+        // The end token is the last token of the reply.
+        let run = run_jobs(stream, 5, 1, "", &[job(&["[THINK]"], &words(9), "length"), answer()]);
+        assert_eq!((run.seen.lock().unwrap().len(), run.reason.as_str()), (1, "length"));
+        assert_eq!(counts(&run), (Some(4), Some(4), Some(1)));
+
+        let stopped = [job(&["[THINK]"], &words(200), "length"), turn(&["Done. ", "STOP", "more", ""], "stop")];
+        let run = run_jobs(stream, 100, 40, r#","stop":["STOP"]"#, &stopped);
+        assert_eq!(run.content.trim(), "Done.");
+        assert_eq!(counts(&run), (Some(60), Some(62), Some(3)));
     }
 }
