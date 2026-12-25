@@ -30,7 +30,7 @@ def _has_gfx_pipe1(major, minor, patch, is_rc):
     """True for the mainline kernels that use the second gfx pipe: 7.3 to 7.3.10, and each 7.4 release candidate."""
     if (major, minor) == (7, 3):
         return patch < GFX_PIPE1_FIXED_7_3
-    return (major, minor) == (7, 4) and is_rc
+    return (major, minor) == (7, 4) and patch == 0 and is_rc
 
 
 def _gfx_pipe1_check(host, add):

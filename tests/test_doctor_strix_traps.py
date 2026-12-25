@@ -283,7 +283,7 @@ class GfxPipe1KernelTest(unittest.TestCase):
 
     def test_passes_on_kernels_with_one_gfx_pipe(self):
         for release in ("6.18.71-1-lts", "7.2.11-arch1-1", "7.2.15", "7.3.11-arch1-1", "7.3.12", "7.4.0-arch1-1",
-                        "7.4.0", "7.30.1", "7.5.0-rc1"):
+                        "7.4.0", "7.4.1-rc1", "7.30.1", "7.5.0-rc1"):
             with self.subTest(release=release):
                 row = self._row(release)
                 self.assertEqual((row.status, row.fix), ("pass", ""))
