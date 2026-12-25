@@ -129,21 +129,30 @@ inline bool Network::UseNativeBf16(int m) const noexcept {
 inline void Network::RunNativeGdpScan(const RecurrentWeights& w, kernels::GdpRows io, int m, int layer, bool compact) {
   native_prefill_detail::EventTimer tm(native_prefill_.profile ? &native_prefill_.profile->fused_scan_ms : nullptr);
   const auto state = gpu::State(slot_->live.Data(), layer, false);
-  if (!io.key && m % 128 == 0) {
-    auto* panel = reinterpret_cast<uint16_t*>(a_->gpu.prepared);
-    if (compact) {
+  switch (final_rows::SelectNativeGdpScan(m, io.key != nullptr, compact, kernels::gdp_detail::kScanTile)) {
+    case final_rows::NativeGdpScan::kRing: {
+      auto* panel = reinterpret_cast<uint16_t*>(a_->gpu.prepared);
       // The panel path does not use the heads buffer, so the units of a head share their keys there.
       static_assert(sizeof(Workspace::heads) >= kernels::native_scan::ScanRing::kFloats * sizeof(float));
       static_assert(offsetof(Workspace, heads) % 128 == 0);
       HIP_OK(kernels::native_scan::LaunchScanRing<true>(nullptr, m, w.params, io, panel, state, a_->heads));
-    } else {
-      HIP_OK(kernels::native_scan::LaunchScanPanel<false>(nullptr, m, w.params, io, panel, state));
+      return;
     }
-    return;
+    case final_rows::NativeGdpScan::kPanel: {
+      auto* panel = reinterpret_cast<uint16_t*>(a_->gpu.prepared);
+      HIP_OK(kernels::native_scan::LaunchScanPanel<false>(nullptr, m, w.params, io, panel, state));
+      return;
+    }
+    case final_rows::NativeGdpScan::kParallelCompact:
+      HIP_OK(kernels::LaunchGdpParallel<true>(nullptr, m, w.params, io, state));
+      return;
+    case final_rows::NativeGdpScan::kParallelFp32:
+      HIP_OK(kernels::LaunchGdpParallel<false>(nullptr, m, w.params, io, state));
+      return;
+    case final_rows::NativeGdpScan::kPrefill:
+      HIP_OK(kernels::LaunchGdpPrefill(nullptr, m, w.params, io, state));
+      return;
   }
-  if (compact) HIP_OK(kernels::LaunchGdpParallel<true>(nullptr, m, w.params, io, state));
-  else if (m >= kernels::gdp_detail::kScanTile) HIP_OK(kernels::LaunchGdpParallel<false>(nullptr, m, w.params, io, state));
-  else HIP_OK(kernels::LaunchGdpPrefill(nullptr, m, w.params, io, state));
 }
 
 inline kernels::native_wide::WideOutLayout Network::NativeWide(

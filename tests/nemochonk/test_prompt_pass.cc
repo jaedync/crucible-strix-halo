@@ -105,6 +105,36 @@ void TestTapsKeepTheirRows() {
   }
 }
 
+void TestNativeGdpScanDispatch() {
+  using final_rows::NativeGdpScan;
+  using final_rows::SelectNativeGdpScan;
+  // Separate-buffer FP32 I/O (io.key != nullptr, used by NativeRecurrent for m <= 8) is accepted only by
+  // LaunchGdpPrefill. Regression for m == 8 == kScanTile, which previously dispatched LaunchGdpParallel<false> and
+  // failed with hipErrorInvalidValue on 8-token follow-up prefills.
+  for (int m = 0; m <= 512; ++m) {
+    assert(SelectNativeGdpScan(m, true, false, 8) == NativeGdpScan::kPrefill);
+    // Compact (BF16) inputs must stay on a compact kernel so LaunchGdpParallel<true> fails closed on invalid I/O.
+    assert(SelectNativeGdpScan(m, true, true, 8) == NativeGdpScan::kParallelCompact);
+  }
+  assert(SelectNativeGdpScan(8, true, false, 8) == NativeGdpScan::kPrefill);
+  assert(SelectNativeGdpScan(0, false, false, 8) == NativeGdpScan::kPrefill);
+  assert(SelectNativeGdpScan(0, false, true, 8) == NativeGdpScan::kParallelCompact);
+  // Packed I/O (io.key == nullptr) uses ring/panel on positive 128-row multiples, parallel scan on compact or m >= 8,
+  // and prefill below 8 for FP32.
+  for (int m = 1; m <= 512; ++m) {
+    assert(SelectNativeGdpScan(m, false, true, 8) ==
+           (m % 128 == 0 ? NativeGdpScan::kRing : NativeGdpScan::kParallelCompact));
+    const auto fp32_kind = SelectNativeGdpScan(m, false, false, 8);
+    if (m % 128 == 0) {
+      assert(fp32_kind == NativeGdpScan::kPanel);
+    } else if (m >= 8) {
+      assert(fp32_kind == NativeGdpScan::kParallelFp32);
+    } else {
+      assert(fp32_kind == NativeGdpScan::kPrefill);
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -113,6 +143,7 @@ int main() {
   TestLayerPause();
   TestSkippedRows();
   TestTapsKeepTheirRows();
+  TestNativeGdpScanDispatch();
   std::puts("nemochonk_prompt_pass_test: PASS");
   return 0;
 }
