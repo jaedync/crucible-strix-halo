@@ -13,7 +13,6 @@ namespace detail {
 
 using crucible::LoadB128;
 using crucible::StreamRsrc;
-using crucible::U32x4;
 using linear::Float8;
 using linear::Short16;
 
@@ -53,13 +52,13 @@ __global__ void __launch_bounds__(256)
   const size_t r = idx / kVectors;
   const size_t c = idx % kVectors;
   const size_t src_idx = ((r >> 7) * size_t(kVectors) + c) * 128u + (r & 127u);
-  reinterpret_cast<U32x4*>(dst)[idx] = reinterpret_cast<const U32x4*>(panel)[src_idx];
+  reinterpret_cast<crucible::U32x4*>(dst)[idx] = reinterpret_cast<const crucible::U32x4*>(panel)[src_idx];
 }
 
 template <unsigned K, int M, native_tile::Out Kind, class Output>
 __global__ void __launch_bounds__(512)
     HuffmanBriefKernel(const uint32_t* __restrict__ words, unsigned word_bytes,
-                       const huffman::Row* __restrict__ index, const U32x4* __restrict__ table,
+                       const huffman::Row* __restrict__ index, const crucible::U32x4* __restrict__ table,
                        unsigned escape_bits, unsigned view_rows, const uint16_t* __restrict__ x_bf16,
                        Output* __restrict__ y, int rows, int n, int y_stride, int col_offset) {
   static_assert(K == 3072 || K == 1536 || K == 768);
@@ -112,14 +111,14 @@ __global__ void __launch_bounds__(512)
 
 #pragma unroll 1
   for (unsigned t = 0; t < huffman::kSlices; ++t) {
-    U32x4 low[2];
+    crucible::U32x4 low[2];
     if (valid_group && !raw) {
       low[0] = LoadB128<huffman::kCold>(data, low_base + (2u * t * 32u + lane) * 16u, 0);
       low[1] = LoadB128<huffman::kCold>(data, low_base + ((2u * t + 1u) * 32u + lane) * 16u, 0);
     }
 #pragma unroll
     for (unsigned g = 0; g < huffman::kStreams; ++g) {
-      U32x4 vec{};
+      crucible::U32x4 vec{};
       if (valid_group) {
         if (raw) {
           const unsigned col = ((g * huffman::kSlices + t) * 32u + lane) * 8u;
@@ -228,7 +227,7 @@ inline hipError_t ProjectBf16Input(huffman::View view, const uint16_t* x_bf16, O
   auto launch = [&]<int M>() {
     const dim3 grid(bx, unsigned((rows + M - 1) / M));
     detail::HuffmanBriefKernel<K, M, Kind><<<grid, 512, 0, stream>>>(
-        view.words, view.word_count * 4u, view.index, reinterpret_cast<const U32x4*>(view.table),
+        view.words, view.word_count * 4u, view.index, reinterpret_cast<const crucible::U32x4*>(view.table),
         view.escape_bits, view.rows, x_bf16, y, rows, n, y_stride, col_offset);
   };
   if (rows <= 16) launch.template operator()<16>();
