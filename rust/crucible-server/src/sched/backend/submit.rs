@@ -123,7 +123,7 @@ fn resume_phases(
     };
     let mut output = generated;
     let many_thoughts = config.policy().think_open_from_model;
-    let always_thinks = config.markers == GLM5NEXT_MARKER_IDS || many_thoughts;
+    let always_thinks = config.markers == GLM5NEXT_MARKER_IDS;
     if crate::response::should_split_thinking(request.is_chat(), request.enable_thinking, always_thinks) {
         let start = optional_think_start(config, &ids[..prompt as usize]);
         if let Some((index, tail)) = crate::sched::payload::thinking_boundary(generated, start, end) {
@@ -592,11 +592,7 @@ pub fn build_job(
     let speculates = request.spec != 0 && request.max_tokens > 1;
     let mut policy = build_policy_dict(&config, request, options, speculates);
     let think_open = request.in_thinking.unwrap_or_else(|| {
-        options.after.is_none()
-            && crate::response::opens_thinking(
-                request,
-                config.markers == GLM5NEXT_MARKER_IDS || config.policy().think_open_from_model,
-            )
+        options.after.is_none() && crate::response::opens_thinking(request, config.markers == GLM5NEXT_MARKER_IDS)
     });
     let (markers, tool_seqs) = phase_fields(&config, request, options, ids, think_open, &mut policy)?;
     let pixels = attach_request_images(shared, request, options, &mut policy)?;
@@ -604,10 +600,11 @@ pub fn build_job(
         let scoring = build_scoring_dict(&config, request, options)?;
         let bounded =
             config.bounds_think_cap && options.think_cap.is_some_and(|cap| 0 < cap && cap < request.max_tokens);
+        let stop_ids: &[i64] = if request.ignore_eos { &[] } else { &config.stop_ids };
         let mut payload = crate::dict! {
             "max_tokens" => if bounded { options.think_cap.unwrap_or(request.max_tokens) } else { request.max_tokens },
             "spec" => request.spec,
-            "stop_ids" => crate::pyval::ints(&config.stop_ids),
+            "stop_ids" => crate::pyval::ints(stop_ids),
             "temperature" => request.temperature, "top_k" => request.top_k, "top_p" => request.top_p,
             "min_p" => request.min_p, "seed" => request.seed, "cache_control" => &request.cache_control,
             "cache_prefix_tokens" => options.cache_prefix_tokens.clone().unwrap_or(Value::Int(0)),

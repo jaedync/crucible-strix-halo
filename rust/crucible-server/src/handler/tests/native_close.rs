@@ -21,7 +21,7 @@ pub(super) fn turn_field(run: &Run, key: &str) -> Option<Value> {
 }
 
 pub(super) fn run_jobs(stream: bool, max_tokens: i64, room: i64, extra: &str, turns: &[Turn]) -> Run {
-    let opt = ServiceOptions { thinking_answer_room: Some(room), min_thinking_tokens: 256, ..Default::default() };
+    let opt = ServiceOptions { thinking_answer_room: Some(room), ..Default::default() };
     run_with(stream, max_tokens, opt, extra, turns)
 }
 
@@ -262,4 +262,22 @@ fn skips_thinking_upgrades_room_1_to_2_consistently_with_think_cap() {
     req_258.enable_thinking = true;
     assert_eq!(service.think_cap(&req_258).map(|c| c.tokens), Some(256));
     assert!(!service.skips_thinking(&req_258), "258 - 2 = 256 >= 256 must keep thinking");
+}
+
+#[test]
+fn nemochonk_default_thinking_skips_below_min_thinking_tokens() {
+    let seen = Submissions::default();
+    let jobs = [turn(&["Direct answer.", ""], "stop")];
+    let body = json(r#"{"messages":[{"role":"user","content":"Go"}],"max_tokens":128,"stream":false}"#);
+    let opt = ServiceOptions {
+        default_thinking: true,
+        min_thinking_tokens: 256,
+        ..Default::default()
+    };
+    let trace = serve_with(CHAT, &body, opt, |_| Jobs::new("nemochonk", &jobs, &CLOSE, false, seen.clone()));
+    assert_eq!(trace.status, [200], "{:?}", trace.writes);
+    let reply = trace.writes.concat();
+    assert!(reply.contains(r#""reasoning_skipped_by": "min_thinking_tokens""#), "{reply}");
+    assert!(reply.contains("Direct answer."), "{reply}");
+    assert!(!seen.lock().unwrap()[0].request.enable_thinking);
 }

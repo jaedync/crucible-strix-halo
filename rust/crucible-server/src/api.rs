@@ -33,7 +33,7 @@ pub const PENALTY_FIELDS: [(&str, f64); 3] =
 pub const EFFORT_WORDS: [&str; 8] = ["off", "none", "minimal", "low", "medium", "high", "xhigh", "max"];
 
 /// REQUEST_FIELDS: the top-level fields of a chat or completion body.
-pub const REQUEST_FIELDS: [&str; 51] = [
+pub const REQUEST_FIELDS: [&str; 52] = [
     "model",
     "messages",
     "prompt",
@@ -68,6 +68,7 @@ pub const REQUEST_FIELDS: [&str; 51] = [
     "tool_choice",
     "parallel_tool_calls",
     "stop",
+    "ignore_eos",
     "crucible_metrics",
     "response_format",
     "output_sampling",

@@ -230,7 +230,7 @@ it ignores only the fields below, which cannot change the tokens.
   - `keep_alive`: the time that Ollama keeps a model loaded. Crucible keeps its model loaded.
 - Accepted only at the neutral value or `null`, because Crucible cannot apply another value:
   `typical_p` 1, `tfs_z` 1, `mirostat` 0, `dynatemp_range` 0, `xtc_probability` 0,
-  `dry_multiplier` 0, `top_n_sigma` -1, `n_probs` 0, `best_of` 1, `logit_bias` `{}`, `options` `{}`, `ignore_eos` false, `echo`
+  `dry_multiplier` 0, `top_n_sigma` -1, `n_probs` 0, `best_of` 1, `logit_bias` `{}`, `options` `{}`, `echo`
   false, `store` false, `suffix` `""`, `modalities` `["text"]`. Another value returns HTTP 400 with the field name.
   The server never changes sampling silently.
 - Accepted as a number or `null`, because each one is a setting of a sampler above that is off:

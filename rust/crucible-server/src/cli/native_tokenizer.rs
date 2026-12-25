@@ -571,7 +571,7 @@ impl NativeTokenizer {
         messages: Option<&[Value]>,
     ) -> Res<(String, Restore)> {
         if let Kind::NemoChonk { replies, .. } = &self.kind {
-            let segments = Self::nemochonk_segments(replies, request, messages)?;
+            let segments = Self::nemochonk_segments(replies, request, add_generation_prompt, messages)?;
             return Ok((nemochonk::render(&segments), BTreeMap::new()));
         }
         if self.qwen4 {
@@ -641,7 +641,7 @@ impl NativeTokenizer {
         messages: Option<&[Value]>,
     ) -> Res<Vec<i64>> {
         if let Kind::NemoChonk { tokenizer, replies } = &self.kind {
-            let segments = Self::nemochonk_segments(replies, request, messages)?;
+            let segments = Self::nemochonk_segments(replies, request, add_generation_prompt, messages)?;
             return tokenizer.encode_chat(&segments).map(to_i64).map_err(|e| map_chat_err(e, request));
         }
         if self.qwen4 {
@@ -729,7 +729,7 @@ impl NativeTokenizer {
         };
         let raw = match &self.kind {
             Kind::NemoChonk { tokenizer, replies } => {
-                let segs = Self::nemochonk_segments(replies, req, Some(probe_msgs)).ok()?;
+                let segs = Self::nemochonk_segments(replies, req, false, Some(probe_msgs)).ok()?;
                 let mut found: Option<(usize, usize)> = None;
                 for (i, s) in segs.iter().enumerate() {
                     if let nemochonk::Segment::Text(t) = s {
@@ -1224,20 +1224,19 @@ impl Tokenizer for NativeTokenizer {
     }
 
     fn decode(&self, ids: &[i64]) -> Res<String> {
-        let filtered: Vec<u32> =
-            ids.iter().filter(|id| !self.stop_ids.contains(id)).filter_map(|&id| u32::try_from(id).ok()).collect();
+        let filtered = || {
+            ids.iter().filter(|id| !self.stop_ids.contains(id)).filter_map(|&id| u32::try_from(id).ok()).collect::<Vec<_>>()
+        };
         match &self.kind {
-            Kind::NemoChonk { tokenizer, .. } => {
-                tokenizer.decode(&filtered).map_err(|e| Fail::unexpected("RuntimeError", &e.to_string()))
-            }
+            Kind::NemoChonk { tokenizer, .. } => replies::decode_nemochonk(tokenizer, ids),
             Kind::Qwen4 { segment, .. } => {
-                segment.decode(&filtered).map_err(|e| Fail::unexpected("RuntimeError", &e.to_string()))
+                segment.decode(&filtered()).map_err(|e| Fail::unexpected("RuntimeError", &e.to_string()))
             }
             Kind::DeepseekV41 { tokenizer } => {
-                tokenizer.decode(&filtered).map_err(|e| Fail::unexpected("RuntimeError", &e.to_string()))
+                tokenizer.decode(&filtered()).map_err(|e| Fail::unexpected("RuntimeError", &e.to_string()))
             }
             Kind::Hf { tokenizer, .. } => {
-                tokenizer.decode(&filtered, false).map_err(|e| Fail::unexpected("RuntimeError", &e.to_string()))
+                tokenizer.decode(&filtered(), false).map_err(|e| Fail::unexpected("RuntimeError", &e.to_string()))
             }
         }
     }

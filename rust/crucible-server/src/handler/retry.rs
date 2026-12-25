@@ -23,7 +23,7 @@ impl Handler<'_> {
     ) -> Res<Option<(Dict, Conclusion)>> {
         // At the token limit the call is cut, and no room is left for another one.
         let ended = event.get("finish_reason").and_then(Value::as_str) == Some("stop");
-        if !ended || !self.out().only_a_failed_call(end) {
+        if request.ignore_eos || !ended || !self.out().only_a_failed_call(end) {
             return Ok(None);
         }
         let service = self.service;

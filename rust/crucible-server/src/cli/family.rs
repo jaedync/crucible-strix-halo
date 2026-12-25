@@ -1036,7 +1036,7 @@ impl FamilyId {
                 call_form: Some("nemochonk"),
                 position_limit: PositionLimit::Context,
                 uses_rope_reserve: false,
-                always_thinks: true,
+                always_thinks: false,
                 ..base
             },
             Self::DeepseekV41 => RequestPolicy {
@@ -1344,7 +1344,7 @@ mod tests {
             };
             assert_eq!(policy.position_limit, limit, "{id:?}");
             assert_eq!(policy.uses_rope_reserve, !native_slot && !flag("deepseekv41"), "{id:?}");
-            assert_eq!(policy.always_thinks, native_slot, "{id:?}");
+            assert_eq!(policy.always_thinks, flag("glm5next"), "{id:?}");
             assert_eq!(policy.closes_short_replies_in_prompt, flag("glm5next"), "{id:?}");
         }
         assert_eq!(RequestPolicy::from_tokenizer_flag(|_| false), Unknown.request_policy());

@@ -264,7 +264,7 @@ fn each_thought_closes_on_its_own() {
         jobs.streams = 2;
         let usage = if stream { r#","stream_options":{"include_usage":true}"# } else { "" };
         let body = chat(&format!(r#","n":2,"seed":7,"max_tokens":12,"enable_thinking":true,"stream":{stream}{usage}"#));
-        let opt = ServiceOptions { thinking_answer_room: Some(8), min_thinking_tokens: 256, ..Default::default() };
+        let opt = ServiceOptions { thinking_answer_room: Some(8), ..Default::default() };
         let trace = serve_jobs(CHAT, &body, opt, jobs);
         assert_eq!(trace.status, [200], "{:?}", trace.writes);
         let (joined, usage) = read(CHAT, stream, 2, &trace);

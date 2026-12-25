@@ -1074,7 +1074,7 @@ impl<'s> Handler<'s> {
                     }
                 }
             };
-            let is_stop = self.service.tokenizer.is_stop(token)?;
+            let is_stop = !request.ignore_eos && self.service.tokenizer.is_stop(token)?;
             let outcome = if is_stop {
                 self.keep_end_of_turn(
                     request,
