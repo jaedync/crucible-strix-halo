@@ -11,7 +11,7 @@ This page gives the exact rule of each one, the measured rates, the limits, and 
 
 `CRUCIBLE_EXACT=1` turns off the repeat penalty and the loop guard. It also changes the default answer room to `0`.
 An explicit `--thinking-answer-room` value keeps its effect under `CRUCIBLE_EXACT=1`.
-`GET /v1/identity` reports `thinking_loop_guard` and `thinking_answer_room` in `runtime_flags`.
+`GET /v1/identity` reports `thinking_loop_guard` and `thinking_answer_room` in `effective_runtime_flags`.
 
 The three mechanisms change what a model writes. For a comparison with another engine, start the server with `CRUCIBLE_EXACT=1`.
 
@@ -65,7 +65,7 @@ The server obeys it exactly up to `M - floor(M)`. Above that line, the server cl
 For example, `max_tokens: 32000` with `budget_tokens: 31999` closes at 30,976, so 1,024 tokens remain for the answer.
 
 A fixed `--thinking-answer-room N` replaces `room(M)` and `floor(M)` with `N`, also next to a budget.
-A request with `max_tokens` of `N` or less then gets a thinking limit of 1 token.
+A request with `max_tokens` of `N + 1` or less then gets a thinking limit of 1 token.
 
 ### Short replies with thinking on by default
 
@@ -86,6 +86,8 @@ At the limit, the server writes this sentence and the end tag of the family, and
 
 > Considering the limited time by the user, I have to give the solution based on the thinking directly now.
 
+- GLM-5.3 always writes only `</think>`, with no budget sentence.
+- Flash-Next adds two newlines after `</think>`. Qwen 4, DeepSeek V4.1, and Mistral 5 Nano add no trailing newlines after their end tag.
 - The sentence is a part of `reasoning_content`. The client can see it.
 - The close text uses at most half of the tokens that remain. In a smaller room, the server writes only the end tag.
 - The close text counts in `completion_tokens`. The total stays at or below `max_tokens`.
@@ -113,7 +115,8 @@ The result is subtracted from the logit of `t` before temperature and the filter
 - The first three copies of a text have no penalty, at any length. A model can write a draft, quote it, and quote it again.
 - A repeated part of fewer than 32 tokens has no penalty, at any count. Table rows, JSON keys and test templates are typical examples.
 - A number grid, a horizontal rule or one word many times has no penalty. A wrong cell count in a grid would break the answer.
-- An exact loop with 8 or more different tokens and a period of `p` gets its first penalty after `3p + 32` tokens, and 7.5 or more after `3p + 36`.
+- An exact loop with 8 or more different tokens and a period of `p` gets its first penalty after `3p + 32` tokens.
+  The penalty reaches 7.5 or more after `3p + 36` tokens.
   For each period up to 256, this is before the loop guard acts.
 
 A step without a penalty has the same logits as a server with the feature off.

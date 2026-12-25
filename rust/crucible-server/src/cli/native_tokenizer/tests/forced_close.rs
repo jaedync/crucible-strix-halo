@@ -38,7 +38,8 @@ fn the_second_turn_starts_with_the_ids_of_a_forced_close() {
     }
 }
 
-/// The limit can fall inside a character of several tokens. The close text that follows stays complete.
+/// The limit can fall inside a character of several tokens. The close text that follows stays complete, also when the
+/// room is so small that the server writes only the end tag.
 #[test]
 fn a_close_inside_a_character_keeps_the_sentence() {
     let dir =
@@ -54,5 +55,14 @@ fn a_close_inside_a_character_keeps_the_sentence() {
         let text: String = ids.map(|id| tok.step(&state, id).unwrap()).collect();
         assert!(text.contains(crucible_chat::thinking::QWEN_BUDGET_SENTENCE), "{kept}: {text:?}");
         assert_eq!(text.starts_with('\u{96ea}'), kept == snow.len(), "{text:?}");
+
+        let state = tok.stream().unwrap();
+        let mut split = crucible_chat::thinking::ThinkSplitter::new(true, "</think>", Some(248_069));
+        for id in snow[..kept].iter().copied().chain([248_069]) {
+            split.feed(&tok.step(&state, id).unwrap(), Some(id as u32));
+        }
+        assert!(!split.thinking && split.answer.is_empty(), "{kept}: {:?}", split.answer);
+        assert_eq!(split.reasoning == "\u{96ea}", kept == snow.len(), "{kept}: {:?}", split.reasoning);
+        assert!(!split.reasoning.contains('<'), "{kept}: {:?}", split.reasoning);
     }
 }

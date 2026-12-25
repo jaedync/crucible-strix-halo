@@ -375,7 +375,7 @@ The server protects itself against a bad client:
 - Prompt lookup is a server setting, not a request option. The server flag `--lookup N` sets the depth
   (`0` to `7`, default `7`; minimum match 8 tokens). A speculative request then also proposes earlier prompt or
   output tokens that follow the same 8 or more tokens. Use `--lookup 0` to turn it off. The output does not change.
-- `enable_thinking`: `true` or `false`. The default comes from `--default-thinking` (`on` for Qwen4, NemoChonk, GLM, Inkling and Muse Glimmer; `off` for Flash-Next, DeepSeek and HY4).
+- `enable_thinking`: `true` or `false`. The default comes from `--default-thinking` (`on` for Qwen4, NemoChonk, DeepSeek, GLM, Inkling and Muse Glimmer; `off` for Flash-Next and HY4).
 - `chat_template_kwargs`: `enable_thinking`, `preserve_thinking`, `reasoning_effort`, and the thinking budget fields.
 - `reasoning_effort`: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max`.
   The server maps `minimal` to `low`, and `high` and `max` to `xhigh`.
@@ -431,7 +431,9 @@ By default, the server reserves tokens for the final answer so thinking models e
   `--max-thinking-tokens N` sets a server default. The request value wins.
   With `auto`, only the floor applies next to a budget. The server obeys a budget exactly up to `max_tokens` minus the floor.
 - The block closes after `max(1, max_tokens - room)` generated tokens, or after the budget if it is smaller.
-  The server then writes Qwen's budget sentence, `</think>`, and two newlines. These tokens count against `max_tokens`.
+  The server then writes the budget sentence and `</think>`.
+  Flash-Next adds two trailing newlines after `</think>`. Qwen4 and DeepSeek V4.1 add no trailing newlines.
+  GLM-5.3 writes only `</think>`, with no budget sentence. These tokens count against `max_tokens`.
 - Mistral 5 Nano (NemoChonk) uses the same reserve at each reasoning effort. The server writes the budget sentence as ordinary text
   and then the `[/THINK]` control token.
   On each family, the close text uses at most half of the tokens that remain. In a smaller room, the server writes only the end tag.
@@ -999,13 +1001,14 @@ It uses two stages and never modifies answer content or tool-call arguments:
   It lowers the logit of a token that followed the same 32 or more tokens at least three times in the last 1,024 generated tokens.
   The first three copies of a text have no penalty, and number grids and padding (fewer than 8 different tokens) have none. All other steps keep their logits, and speculation stays bit-identical to serial decode.
   Stage 1 turns off when thinking closes.
-- Stage 2 reads the thinking tokens on the server with a 512-token window. It triggers on one of two conditions:
-  an exact cycle of 512 or more tokens (2,048 with fewer than 8 different tokens) with 4 or more copies, or 70 percent or more duplicate 16-grams in the window for 512 tokens in a row.
+- Stage 2 reads the thinking tokens on the server with a 512-token window. It triggers on one of two conditions.
+  The first condition is an exact cycle of 4 or more copies over 512 or more tokens (2,048 with fewer than 8 different tokens).
+  The second condition is 70 percent or more duplicate 16-grams in the window for 512 tokens in a row.
   When Stage 2 triggers, the server closes thinking (`reasoning_closed_by: "loop_guard"`), writes `crucible_thinking_loop_guard` to stderr, and continues in the answer phase.
 - [Thinking guards](THINKING_GUARDS.md) has the exact rules, the measured rates and the limits.
 - Pass `--thinking-loop-guard off` to disable both stages.
   Under `CRUCIBLE_EXACT=1`, both stages are disabled and an omitted `--thinking-answer-room` resolves to `0`.
-  `GET /v1/identity` reports `thinking_loop_guard` and `thinking_answer_room` in `runtime_flags` (`null` for `auto`, `0` under `CRUCIBLE_EXACT=1`).
+  `GET /v1/identity` reports `thinking_loop_guard` and `thinking_answer_room` in `effective_runtime_flags` (`null` for `auto`, `0` under `CRUCIBLE_EXACT=1`).
 
 The client must execute each function and send one tool result for each call ID.
 Include the assistant message and its `tool_calls` before these results.

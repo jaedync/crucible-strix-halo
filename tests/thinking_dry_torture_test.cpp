@@ -79,6 +79,19 @@ void WireDefaults() {
   assert(o.dry_min_distinct == kVariety && Served(R"(,"min_distinct":2)").dry_min_distinct == 2);
 }
 
+// A direct caller can skip Options::Error(). A match count outside the table then gives no penalty and no bad read.
+void UncheckedMatchCounts() {
+  const std::vector<int> once = Words{}.Fresh(40);
+  std::vector<int> loop;
+  for (int i = 0; i < 8; ++i) Append(loop, once);
+  Options o = Served();
+  assert(Worst(loop, o) > 0.f);
+  for (const int matches : {-1, 0, kDryMaxMatches + 1, 1 << 20}) {
+    o.dry_min_matches = matches;
+    assert(!o.Error(kVocab).empty() && Worst(loop, o) == 0.f);
+  }
+}
+
 // Number grids, rules and padding have few different tokens. A wrong count in a grid breaks the answer, so the penalty
 // never acts on them. The server's loop guard ends such a run after 2,048 tokens.
 void GridsAndPadding() {
@@ -256,6 +269,7 @@ void AnswerIsNeverPenalized() {
 
 int main() {
   WireDefaults();
+  UncheckedMatchCounts();
   QuotedDrafts();
   StructuredText();
   GridsAndPadding();

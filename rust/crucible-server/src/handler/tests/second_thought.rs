@@ -316,10 +316,10 @@ fn the_turn_line_counts_the_text_of_every_close() {
         let all = crate::pyval::as_int(run.usage.get("completion_tokens")).unwrap();
         assert_eq!(counts(&run), (Some(560), Some(all - 6), Some(6)));
 
-        // The end token is the last token of the reply.
-        let run = run_jobs(stream, 5, 1, "", &[job(&["[THINK]"], &words(9), "length"), answer()]);
+        // The end token is the last token of the reply. The room is 2 tokens at least, so this needs max_tokens 2.
+        let run = run_jobs(stream, 2, 1, "", &[job(&["[THINK]"], &words(9), "length"), answer()]);
         assert_eq!((run.seen.lock().unwrap().len(), run.reason.as_str()), (1, "length"));
-        assert_eq!(counts(&run), (Some(4), Some(4), Some(1)));
+        assert_eq!(counts(&run), (Some(1), Some(1), Some(1)));
 
         let stopped = [job(&["[THINK]"], &words(200), "length"), turn(&["Done. ", "STOP", "more", ""], "stop")];
         let run = run_jobs(stream, 100, 40, r#","stop":["STOP"]"#, &stopped);

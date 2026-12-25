@@ -272,28 +272,34 @@ fn a_loop_before_a_structured_answer_keeps_the_grammar() {
 /// Inkling and Muse Glimmer have no close text. No guard acts on them, and no field reaches the engine.
 #[test]
 fn a_family_without_a_close_is_left_alone() {
-    let jobs_of = |seen: &Submissions| {
-        let words = thought("inkling2", 700, true);
-        Jobs::new("qwen4", &[words], &[], false, seen.clone())
-    };
-    let seen = Submissions::default();
-    let trace = serve(CHAT, &request(CHAT, 700, false, ""), defaults(), jobs_of(&seen));
-    let seen = seen.lock().unwrap();
-    assert_eq!(seen.len(), 1);
-    assert!(!seen[0].options.contains_key("think_cap") && !seen[0].options.contains_key("thinking_dry"));
-    assert!(!trace.writes.concat().contains("reasoning_closed_by"));
+    for (family, end_tag) in [("inkling2", "<|end_message|>"), ("muse_glimmer", "<|eom|>")] {
+        let seen = Submissions::default();
+        let words = thought(family, 700, true);
+        let jobs = Jobs::new(family, &[words], &[], false, seen.clone()).with_think_end(end_tag);
+        let trace = serve(CHAT, &request(CHAT, 700, false, ""), defaults(), jobs);
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1, "{family}");
+        assert!(
+            !seen[0].options.contains_key("think_cap") && !seen[0].options.contains_key("thinking_dry"),
+            "{family}: {:?}",
+            seen[0].options
+        );
+        assert!(!trace.writes.concat().contains("reasoning_closed_by"), "{family}");
+    }
 }
 
-/// The splitter holds text that can start an end tag. A close at that point shows it as reasoning, not in the answer.
+/// Without an end token ID, the splitter holds text that can start an end tag. A close at that point shows it as
+/// reasoning, not in the answer. With an ID, the splitter holds nothing.
 #[test]
 fn a_close_after_a_partial_end_tag_loses_no_text() {
-    for stream in [false, true] {
+    for (stream, by_id) in [(false, false), (false, true), (true, false), (true, true)] {
         for cut in ["<", "</", "</thi", "</think"] {
             let seen = Submissions::default();
             let mut pieces: Vec<String> = (0..47).map(|i| format!("w{i} ")).collect();
             pieces.extend([cut.to_string(), "more ".into()]);
             let refs: Vec<&str> = pieces.iter().map(String::as_str).collect();
-            let jobs = engine("qwen4", &[turn(&refs, "length"), answer("qwen4")], &seen);
+            let mut jobs = engine("qwen4", &[turn(&refs, "length"), answer("qwen4")], &seen);
+            jobs.think_end = jobs.think_end.filter(|_| by_id);
             // The limit is 64 - 16 = 48 tokens, so the partial tag is the last token of the thought.
             let trace = serve(CHAT, &request(CHAT, 64, stream, ""), defaults(), jobs);
             let (mut reasoning, mut content) = (String::new(), String::new());
@@ -305,8 +311,8 @@ fn a_close_after_a_partial_end_tag_loses_no_text() {
                 reasoning += part.get("reasoning_content").and_then(Value::as_str).unwrap_or("");
                 content += part.get("content").and_then(Value::as_str).unwrap_or("");
             }
-            assert!(reasoning.contains(&format!("w46 {cut}")), "{stream} {cut}: {reasoning}");
-            assert_eq!(content, "Done.", "{stream} {cut}");
+            assert!(reasoning.contains(&format!("w46 {cut}")), "{stream} {by_id} {cut}: {reasoning}");
+            assert_eq!(content, "Done.", "{stream} {by_id} {cut}");
         }
     }
 }

@@ -160,6 +160,8 @@ class PenaltyHistory {
     const size_t n = seq_.size() + extra.size();
     if (!o.DryActive() || o.dry_penalty_cap <= 0 || o.dry_allowed_length < 1 || o.dry_range <= o.dry_allowed_length)
       return 0.f;
+    // Options::Error() refuses these values on the wire. A direct caller can skip that check.
+    if (o.dry_min_matches < 1 || o.dry_min_matches > kDryMaxMatches) return 0.f;
     const size_t al = size_t(o.dry_allowed_length);
     const size_t range = size_t(o.dry_range);
     if (n <= al) return 0.f;
