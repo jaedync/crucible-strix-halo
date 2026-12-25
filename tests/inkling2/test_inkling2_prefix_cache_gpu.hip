@@ -45,12 +45,12 @@ void CheckSpread(const SuiteConfig& config, const std::vector<std::vector<int>>&
   Spread noise;
   for (size_t i = 0; i < prompts.size(); ++i) {
     const Reply &w = wide[i], &n = narrow[i];
-    noise.prefill = std::max(noise.prefill, MaxAbsDiff(n.logits.at(1), w.logits.at(1)));
+    noise.prefill = Worse(noise.prefill, MaxAbsDiff(n.logits.at(1), w.logits.at(1)));
     const auto common = std::mismatch(n.tokens.begin(), n.tokens.end(), w.tokens.begin(), w.tokens.end());
     for (const auto& [count, row] : n.logits) {
       // Row n was computed from the first n - 1 reply tokens.
       if (count > size_t(common.first - n.tokens.begin()) + 1 || !w.logits.contains(count)) continue;
-      noise.decode = std::max(noise.decode, MaxAbsDiff(row, w.logits.at(count)));
+      noise.decode = Worse(noise.decode, MaxAbsDiff(row, w.logits.at(count)));
     }
   }
   const Spread& turns = *config.spread;

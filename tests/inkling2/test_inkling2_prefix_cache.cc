@@ -8,6 +8,20 @@
 using namespace inkling2_test;
 namespace host = crucible::ffi::inkling2;
 
+// A NaN at any place in a row must reach the checks.
+static void TestMaxAbsDiff() {
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  const std::vector<float> good = {1, 2, 3};
+  for (size_t i = 0; i < good.size(); ++i) {
+    auto bad = good;
+    bad[i] = nan;
+    CHECK(std::isnan(MaxAbsDiff(bad, good)) && std::isnan(MaxAbsDiff(good, bad)));
+  }
+  CHECK(std::isnan(Worse(0, nan)) && std::isnan(Worse(nan, 1)) && Worse(1, 2) == 2 && Worse(2, 1) == 2);
+  CHECK(MaxAbsDiff(good, good) == 0 && MaxAbsDiff(good, {1, 4, 2.5f}) == 2);
+  CHECK(std::isinf(MaxAbsDiff(good, {1, 2})) && std::isinf(MaxAbsDiff({}, {})));
+}
+
 // Entry sizes, order of eviction, refresh and draft upgrades of the container alone.
 static void TestContainer() {
   using Cache = Inkling2PrefixCache<int>;
@@ -122,6 +136,7 @@ static void TestPoisonedSession(const std::string& checkpoint) {
 }
 
 int main() {
+  TestMaxAbsDiff();
   TestContainer();
   TestAblatedTenant();
   const fs::path tmp = fs::temp_directory_path() / ("inkling2_prefix_cache_" + std::to_string(::getpid()));

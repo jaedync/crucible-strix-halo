@@ -108,12 +108,14 @@ struct Reply {
   bool finished = false;
 };
 
+// The larger value. NaN is larger than each number, which std::max does not guarantee.
+inline float Worse(float a, float b) { return std::isnan(a) || a >= b ? a : b; }
+
 inline float MaxAbsDiff(const std::vector<float>& a, const std::vector<float>& b) {
   if (a.empty() || a.size() != b.size()) return std::numeric_limits<float>::infinity();
   float worst = 0.0f;
   for (size_t i = 0; i < a.size(); ++i) {
-    const float d = std::fabs(a[i] - b[i]);
-    if (!(d <= worst)) worst = d;  // Also keeps NaN.
+    worst = Worse(worst, std::fabs(a[i] - b[i]));
   }
   return worst;
 }
@@ -194,7 +196,7 @@ class Suite {
       for (const auto& [count, row] : hot.logits) {
         const auto it = cold.logits.find(count);
         if (it == cold.logits.end()) continue;
-        decode = std::max(decode, MaxAbsDiff(row, it->second));
+        decode = Worse(decode, MaxAbsDiff(row, it->second));
         ++rows;
       }
     }
@@ -206,8 +208,8 @@ class Suite {
     } else {
       CHECK(std::isfinite(prefill) && std::isfinite(decode) && hot.tokens == cold.tokens);
       if (config_.spread) {
-        config_.spread->prefill = std::max(config_.spread->prefill, prefill);
-        config_.spread->decode = std::max(config_.spread->decode, decode);
+        config_.spread->prefill = Worse(config_.spread->prefill, prefill);
+        config_.spread->decode = Worse(config_.spread->decode, decode);
       } else {
         CHECK(prefill <= config_.tolerance && decode <= config_.tolerance);
       }
