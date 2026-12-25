@@ -678,6 +678,31 @@ int main(int argc, char** argv) {
     CHECK(FindOpenedCachedTokens(kv_lines, iso_start) == 0);
     send_kv(R"({"op":"close","request_id":601})");
 
+    // MG-C1 Regression: sampling penalties (presence, frequency, repetition, and penalty_prompt continuations)
+    // must initialize RequestPenalties with vocab instead of writing into an unallocated counts_ vector.
+    const std::vector<int> pen_prompt = {1, 5, 9, 13, 17, 5, 9};
+    const std::vector<std::string> pen_cases = {
+        R"("presence_penalty":1.5)",
+        R"("frequency_penalty":1.2)",
+        R"("repetition_penalty":1.8)",
+        R"("presence_penalty":0.8,"frequency_penalty":0.6,"repetition_penalty":1.4,"penalty_prompt":0)",
+        R"("presence_penalty":0.8,"frequency_penalty":0.6,"repetition_penalty":1.4,"penalty_prompt":3)",
+    };
+    int pen_id = 700;
+    for (const auto& pen_opts : pen_cases) {
+      ++pen_id;
+      const size_t p_start = kv_lines.size();
+      send_kv(R"({"op":"open","request_id":)" + std::to_string(pen_id) + R"(,"request":{"ids":)" +
+              FormatIntArray(pen_prompt) + R"(,"max_tokens":3,"temperature":0,"stop_ids":[],)" + pen_opts +
+              R"(,"cache_control":"bypass"}})");
+      prefill_all(pen_id, pen_prompt.size());
+      send_kv(R"({"op":"step","request_ids":[)" + std::to_string(pen_id) + "]}");
+      send_kv(R"({"op":"step","request_ids":[)" + std::to_string(pen_id) + "]}");
+      const auto toks = CollectTokens(kv_lines, p_start);
+      CHECK(toks.size() == 3);
+      for (int t : toks) CHECK(t >= 0 && t < 250);
+    }
+
     send_kv(R"({"op":"shutdown"})");
     CHECK(vt.serve_stop(kv_srv, &kv_exit) == CRUCIBLE_OK);
     CHECK(kv_exit == 0);
