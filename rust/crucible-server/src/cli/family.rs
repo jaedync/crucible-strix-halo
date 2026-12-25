@@ -479,8 +479,8 @@ pub const FAMILY_CAPABILITIES: [FamilyCapabilities; 10] = [
         default_model_name: Some(formats::INKLING2_MODEL_NAME),
         catalog_alias: Some("inkling2"),
         kv_pool: KvPoolKind::None,
-        // inkling2_ffi.hip always returns cached_tokens = 0 and inkling2_backend.h ignores cache/replay flags.
-        supports_conversation_cache: false,
+        // Snapshots of whole turns (engine/model/inkling2/prefix_cache.h).
+        supports_conversation_cache: true,
         has_cache_at_zero: false,
         host_reserve_without_cache: false,
         accepts_admission_reserve_mib: false,

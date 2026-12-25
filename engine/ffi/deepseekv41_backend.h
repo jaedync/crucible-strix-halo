@@ -511,15 +511,17 @@ inline Dsv41PagedKvOptions PlanDsv41PagedKvOptions(
 
   const uint64_t seg_bytes = std::max<uint64_t>(1u, geom.SegmentAllocBytes(pps));
   const uint64_t reserve_bytes = uint64_t(std::max(1024, sc.host_reserve_mib)) << 20;
+  const uint64_t cache_budget_bytes = sc.cache_mib > 0 ? (uint64_t(sc.cache_mib) << 20) : 0u;
   const uint64_t n_slots = uint64_t(std::max(1, slots));
   const uint64_t fixed =
       n_slots * (uint64_t(geom.fixed_slot_bytes) + uint64_t(geom.rollback_bytes) + geom.page_payload_bytes) +
       geom.page_payload_bytes;
   // When DRM counters are present, gtt_used + vram_used (and bare-metal MemAvailable) already reflect any
   // hipMalloc'd expert arena, so deduct expert_arena_bytes from host_avail_bytes only when DRM counters are absent.
-  const uint64_t host_fixed = gpu_counters.has_value() ? fixed : (fixed + expert_arena_bytes);
+  const uint64_t host_fixed = (gpu_counters.has_value() ? fixed : (fixed + expert_arena_bytes)) + cache_budget_bytes;
   const uint64_t host_headroom =
-      host_avail_bytes > reserve_bytes + host_fixed ? host_avail_bytes - reserve_bytes - host_fixed : 0u;
+      (host_avail_bytes > reserve_bytes && host_avail_bytes - reserve_bytes > host_fixed)
+          ? (host_avail_bytes - reserve_bytes - host_fixed) : 0u;
   uint64_t headroom = host_headroom;
   if (gpu_counters.has_value()) {
     const uint64_t gpu_cap = gpu_counters->gtt_total + gpu_counters->vram_total;
@@ -529,18 +531,17 @@ inline Dsv41PagedKvOptions PlanDsv41PagedKvOptions(
     headroom = std::min(headroom, gpu_headroom);
   }
   const uint32_t fit_segs = uint32_t(std::min<uint64_t>(dsv::kDsv41KvMaxSegments, headroom / seg_bytes));
-  if (sc.kv_min_segments > 0 && sc.kv_min_segments > fit_segs) {
+  if (sc.kv_min_segments > 0 && sc.kv_min_segments > fit_segs)
     throw Failure(CRUCIBLE_E_REFUSED, "deepseekv41: --kv-min-segments exceeds available UMA/GTT headroom");
-  }
+  if (!pool_pages_only && fit_segs == 0)
+    throw Failure(CRUCIBLE_E_REFUSED, "deepseekv41: insufficient UMA/GTT headroom for one KV segment");
 
   uint32_t max_segs = 1u;
   if (sc.kv_max_segments > 0) max_segs = std::clamp<uint32_t>(sc.kv_max_segments, 1u, dsv::kDsv41KvMaxSegments);
   else if (!pool_pages_only) max_segs = std::max<uint32_t>(1u, fit_segs);
   uint32_t min_segs = 1u;
   if (sc.kv_min_segments > 0) min_segs = std::clamp<uint32_t>(sc.kv_min_segments, 1u, max_segs);
-  else if (!pool_pages_only) {
-    min_segs = std::min<uint32_t>(dsv::kDsv41KvDefaultMinSegments, std::min<uint32_t>(max_segs, std::max<uint32_t>(1u, fit_segs)));
-  }
+  else if (!pool_pages_only) min_segs = std::min<uint32_t>(dsv::kDsv41KvDefaultMinSegments, std::min<uint32_t>(max_segs, fit_segs));
 
   Dsv41PagedKvOptions o;
   o.pages_per_segment = pps;
@@ -549,8 +550,7 @@ inline Dsv41PagedKvOptions PlanDsv41PagedKvOptions(
   o.max_segments = max_segs;
   o.max_slots = uint32_t(n_slots);
   o.reserve_bytes = reserve_bytes;
-  o.cache_budget_bytes = sc.cache_mib > 0 ? (size_t(sc.cache_mib) << 20)
-                                          : std::max<size_t>(size_t(512) << 20, 4u * geom.checkpoint_bytes);
+  o.cache_budget_bytes = size_t(cache_budget_bytes);
   o.idle_shrink_seconds = sc.kv_idle_shrink_seconds;
   o.cold_max_idle_seconds = sc.kv_cold_max_idle_seconds;
   o.mtp_enabled = mtp_enabled;

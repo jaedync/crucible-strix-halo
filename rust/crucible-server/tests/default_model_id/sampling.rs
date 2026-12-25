@@ -323,9 +323,9 @@ fn count_and_generation_share_thinking_controls() {
         let r = validate_request(raw, "chat", &o).unwrap();
         assert!(r.enable_thinking);
         assert_eq!(r.reasoning_effort, "medium");
+        assert_eq!(r.top_k, 10);
+        assert_eq!(r.repetition_penalty, 1.2);
     }
-    assert!(count.get("top_k").is_none());
-    assert!(count.get("repeat_penalty").is_none());
 }
 
 #[test]
@@ -432,11 +432,12 @@ fn nested_thinking_affects_the_prompt_count_but_its_budget_does_not() {
     let o = options(FLASH, "", &[]);
     let count = crucible_server::anthropic::chat_body(&body).unwrap();
     let generation = messages_api::chat_body(&body).unwrap();
-    for (raw, budget) in [(&count, None), (&generation, Some(1024))] {
+    // ANTHROPIC-06: count_tokens validates thinking.budget_tokens identically to /v1/messages.
+    for raw in [&count, &generation] {
         let r = validate_request(raw, "chat", &o).unwrap();
         assert!(r.enable_thinking);
         assert_eq!(r.reasoning_effort, "low");
-        assert_eq!(r.thinking_budget, budget);
+        assert_eq!(r.thinking_budget, Some(1024));
     }
 }
 

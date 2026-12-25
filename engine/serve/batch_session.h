@@ -131,6 +131,17 @@ class BatchSession {
       throw std::invalid_argument("--prefill-checkpoint-interval requires unified paged KV");
     prefill_checkpoint_interval_ = interval;
   }
+  // Mid-decode recurrent checkpoints default to 512 tokens (8 pages) instead of every 64-token page:
+  // each 83-145 MiB host copy + GDN fold stalls GPU decode by 15-42 ms and evicts 8x more cache entries.
+  // FinishTailPageBeforeRelease still saves any completed 64-token page once at turn end.
+  static constexpr size_t kDefaultDecodeCheckpointInterval = 8 * kKvPageTokens;
+  void SetDecodeCheckpointInterval(size_t interval) {
+    if (interval != 0 && (interval % kKvPageTokens) != 0)
+      throw std::invalid_argument("decode_checkpoint_interval must be 0 or a multiple of 64");
+    if (interval > 0 && !kv_pool_)
+      throw std::invalid_argument("decode_checkpoint_interval requires unified paged KV");
+    decode_checkpoint_interval_ = interval;
+  }
   bool UnifiedKvPoolOn() const { return kv_pool_ != nullptr; }
   void TickMaintenance() {
     if (!kv_pool_ || poisoned_) return;
@@ -708,7 +719,7 @@ class BatchSession {
   // batch_session_publish.h: token publication and the end of a request
   void PublishOutputs(const std::vector<StepOutput>& outputs, std::vector<BatchEvent>& events);
   void MaybeSaveDecodeRecurrentCheckpoint(uint64_t id, int slot, bool spec, size_t prev_tokens,
-                                          size_t committed_tokens, size_t live_tokens);
+                                          size_t committed_tokens, size_t live_tokens, bool turn_end = false);
   void FinishTailPageBeforeRelease(uint64_t id, std::span<const int> tokens);
   bool CommitRows(uint64_t id, std::span<const int> tokens, std::optional<BatchDraftCounts>& counts,
                   std::vector<BatchEvent>& events);
@@ -741,6 +752,7 @@ class BatchSession {
   BatchCacheHooks cache_;
   QsaUnifiedKvController* kv_pool_ = nullptr;
   int prefill_checkpoint_interval_ = 0;
+  size_t decode_checkpoint_interval_ = kDefaultDecodeCheckpointInterval;
   BatchSpecHooks spec_;
   ConstraintFactory constraint_factory_;
   std::vector<FinishedTail> tails_;

@@ -1,6 +1,7 @@
 //! Golden prompts from mistral-common 2.0.0rc1, ChatCompletionRequest.from_openai,
 //! MistralTokenizer.encode_chat_completion, and the Nano Preview v15 tekken.json.
-use crucible_chat::nemochonk::{prompt, render, Parser, Segment, Tekken};
+use crucible_chat::nemochonk::{dropped_controls, prompt, prompt_with_replies, render, Parser, Segment, Tekken};
+use crucible_chat::reply_marks::ReplyMemory;
 use crucible_chat::tools::output::{Flavor, ToolOutput, ToolRequest};
 use crucible_chat::tools::ToolError;
 use crucible_chat::{pyjson, Value};
@@ -40,6 +41,40 @@ fn settings_before_first_user_and_no_implicit_think_open() {
     for bad in ["minimal", "medium", "xhigh", "none", "off", "100"] {
         assert!(prompt(&messages, &[], Some(bad), true).is_err());
     }
+}
+
+/// With no tools, the model can still write a call. The client gets its text without the two controls, and the next
+/// prompt must have them again: with one token less, the engine runs the whole reply again.
+#[test]
+fn a_returned_reply_keeps_the_call_controls_that_the_model_wrote() {
+    let decode = |run: &[u32]| Some(run.iter().map(|id| char::from_u32(id - 1000).unwrap()).collect::<String>());
+    let text = |s: &str| s.chars().map(|c| 1000 + c as u32).collect::<Vec<u32>>();
+    let next = |ids: &[u32], content: &str| {
+        let replies = ReplyMemory::new("");
+        if let Some(marks) = dropped_controls(ids, decode, content) {
+            replies.remember(content, marks);
+        }
+        let json =
+            r#"[{"role":"user","content":"a"},{"role":"assistant","content":"X"},{"role":"user","content":"b"}]"#;
+        let mut messages = list(json);
+        if let Value::Dict(reply) = &mut messages[1] {
+            reply.insert("content".into(), Value::str(content));
+        }
+        let all = render(&prompt_with_replies(&messages, &[], None, true, Some(&replies)).unwrap());
+        assert_eq!(render(&prompt(&messages, &[], None, true).unwrap()).matches("[ARGS]").count(), 0);
+        let (_, after) = all.split_once("[INST]a[/INST]").unwrap();
+        after.strip_suffix("</s>[INST]b[/INST]").unwrap().to_string()
+    };
+    let call = [vec![34], text("plan"), vec![35], text("I look."), vec![9], text("run"), vec![32], text("{}"), vec![2]];
+    assert_eq!(next(&call.concat(), "I look.run{}"), "I look.[TOOL_CALLS]run[ARGS]{}");
+    let args_only = [text("run"), vec![32], text("{}")].concat();
+    assert_eq!(next(&args_only, "run{}"), "run[ARGS]{}");
+    assert_eq!(next(&[vec![9], text("run")].concat(), "run"), "[TOOL_CALLS]run");
+    assert_eq!(next(&text("plain"), "plain"), "plain");
+    // Another control gives no marks: an image token in the text would need an image.
+    assert_eq!(next(&[text("a"), vec![10, 32], text("b")].concat(), "ab"), "ab");
+    // A stop string cut the content.
+    assert_eq!(dropped_controls(&args_only, decode, "ru"), None);
 }
 
 #[test]

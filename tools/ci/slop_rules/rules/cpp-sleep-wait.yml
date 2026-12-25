@@ -1,0 +1,42 @@
+id: cpp-sleep-wait
+language: cpp
+severity: hint
+message: A fixed `sleep_for`, `sleep_until`, `usleep`, `sleep`, or `nanosleep` waits for wall time instead of an event.
+note: Synchronize with a condition variable, atomic state, or bounded poll loop instead of a fixed sleep.
+metadata:
+  family: timing-guess
+  precision: high
+  overlap: {}
+ignores:
+  - "**/bench/**"
+  - "**/third_party/**"
+rule:
+  kind: call_expression
+  any:
+    - all:
+        - has:
+            field: function
+            regex: '^(std::this_thread::|this_thread::)?sleep_for$'
+        - has:
+            field: arguments
+            regex: '((seconds|milliseconds|microseconds|nanoseconds)\(\s*[0-9]|\(\s*[0-9]+(\.[0-9]+)?(ns|us|ms|s|min|h)\s*\))'
+    - has:
+        field: function
+        regex: '^(std::this_thread::|this_thread::)?sleep_until$'
+    - all:
+        - has:
+            field: function
+            regex: '^(::)?(usleep|sleep)$'
+        - has:
+            field: arguments
+            regex: '^\(\s*[0-9]'
+    - has:
+        field: function
+        regex: '^(::)?(nanosleep|clock_nanosleep)$'
+  not:
+    inside:
+      stopBy: end
+      any:
+        - kind: while_statement
+        - kind: for_statement
+        - kind: do_statement

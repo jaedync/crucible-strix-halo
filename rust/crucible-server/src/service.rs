@@ -343,7 +343,10 @@ impl Service {
         let mut map = self.client_requests.lock().unwrap();
         let open = map.get(address).copied().unwrap_or(0);
         if open >= self.opt.max_requests_per_client {
-            return Err(ApiError::status("This client has too many open requests. Try again later.", 429));
+            let mut err = ApiError::status("This client has too many open requests. Try again later.", 429)
+                .with_code("rate_limit_exceeded");
+            err.headers.push(("Retry-After".into(), "1".into()));
+            return Err(err);
         }
         map.insert(address.clone(), open + 1);
         Ok(true)
@@ -561,6 +564,8 @@ impl Service {
             || !request.enable_thinking
             || self.policy().always_thinks
             || !self.tokenizer.has("think_close_ids")
+            // Auto keeps 75% for the thinking, so a client that asked for thinking gets it at every max_tokens.
+            || (request.thinking_requested && self.opt.thinking_answer_room.is_none())
         {
             return false;
         }
@@ -589,7 +594,9 @@ impl Service {
         if request.phased() && self.tokenizer.has("think_end_id") {
             options.insert("think_end_id".into(), self.tokenizer.think_end_id());
         }
-        if self.thinking_loop_guard_active(request) && self.tokenizer.has("think_end_id") {
+        // Without a close text the guard cannot end a loop, so neither stage acts.
+        let guarded = self.thinking_loop_guard_active(request) && self.tokenizer.has("think_close_ids");
+        if guarded && self.tokenizer.has("think_end_id") {
             let end_id = self.tokenizer.think_end_id();
             if matches!(end_id, Value::Int(_)) {
                 options.entry("think_end_id".into()).or_insert(end_id);

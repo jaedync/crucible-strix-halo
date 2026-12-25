@@ -122,14 +122,21 @@ fn resume_phases(
         return Err(ApiError::new("The original prompt exceeds the continuation length."));
     };
     let mut output = generated;
-    let glm = config.markers == GLM5NEXT_MARKER_IDS;
-    if crate::response::should_split_thinking(request.is_chat(), request.enable_thinking, glm) {
+    let many_thoughts = config.policy().think_open_from_model;
+    let always_thinks = config.markers == GLM5NEXT_MARKER_IDS || many_thoughts;
+    if crate::response::should_split_thinking(request.is_chat(), request.enable_thinking, always_thinks) {
         let start = optional_think_start(config, &ids[..prompt as usize]);
         if let Some((index, tail)) = crate::sched::payload::thinking_boundary(generated, start, end) {
             if request.think_moe_top_k.is_some() || config.router_bias_ready {
                 policy.insert("think_moe_end".into(), Value::Int(prompt + index as i64));
             }
             output = tail;
+        }
+        // Tool markers in a later thought are reasoning too. The route boundary stays at the first close.
+        if many_thoughts {
+            if let Some(last) = generated.iter().rposition(|&token| token == end) {
+                output = &generated[last + 1..];
+            }
         }
     }
     crate::sched::payload::resume_tool_phase(policy, output, config.tool_match_ready);

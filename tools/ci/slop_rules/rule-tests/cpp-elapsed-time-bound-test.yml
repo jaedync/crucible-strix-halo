@@ -1,0 +1,54 @@
+id: cpp-elapsed-time-bound
+valid:
+  - |
+    void ok_poll() {
+      while (!ready) {
+        assert(MsSince(start) < 30000);
+      }
+    }
+  - |
+    void ok_count() {
+      assert(count < 10);
+    }
+  - |
+    void ok_lower() {
+      assert(elapsed > 0);
+    }
+  - |
+    void ok_member_ms(ModelState& ms) {
+      assert(ms.layers < 100);
+      assert(ms.tokens <= 1024);
+    }
+  - |
+    void ok_config_duration(std::chrono::seconds cfg_timeout) {
+      assert(std::chrono::duration_cast<std::chrono::milliseconds>(cfg_timeout).count() <= 60000);
+    }
+  - |
+    void ok_string_literal() {
+      assert(true && "took < 10ms");
+    }
+  - |
+    void ok_unrelated_comparison(bool elapsed, int timeout_ms) {
+      assert(elapsed && timeout_ms < 5000);
+    }
+invalid:
+  - |
+    void bad_helper() {
+      assert(MsSince(start) < 5);
+    }
+  - |
+    void bad_ms() {
+      assert(ms(t) < 100);
+    }
+  - |
+    void bad_waited() {
+      assert(waited < std::chrono::milliseconds(1200));
+    }
+  - |
+    void bad_duration_cast() {
+      assert(std::chrono::duration_cast<std::chrono::milliseconds>(end - start).count() <= 50);
+    }
+  - |
+    void bad_bare_ms() {
+      assert(ms < kHelperDeadlineMs + 1000);
+    }

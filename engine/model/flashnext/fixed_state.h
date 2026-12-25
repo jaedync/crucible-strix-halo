@@ -15,6 +15,10 @@
 #include "../../layers/gdn_pend.h"
 #include "geometry.h"
 
+#if defined(__x86_64__) && !defined(__HIP_DEVICE_COMPILE__) && !defined(__CUDA_ARCH__)
+#define GDN_FOLD_X86_VECTOR 1
+#endif
+
 namespace crucible {
 constexpr size_t kGdnStateBytes = sizeof(float) * (kGdnStateFloats + kGdnScaleFloats);
 constexpr size_t kGdnHistBytes = sizeof(float) * 16 * kGdnQkvWidth;
@@ -225,6 +229,66 @@ inline int PendingGdnFoldRowsForCheckpoint(const std::array<size_t, 4>& retained
   return static_cast<int>(fold_rows);
 }
 
+// Folds one pending row into the 128 x 128 state of one head: decay, the two half-column sums, the rank-1 update and
+// the optional BF16 rounding. Both functions below inline this one body, so their results have the same bits.
+[[gnu::always_inline]] inline void GdnFoldRowBody(float* state, const float* pe, bool round_bf16) noexcept {
+  constexpr int kHalfDim = kGdnDim / 2;
+  const float* const k = pe;
+  const float* const v = pe + kGdnDim;
+  const float decay = pe[2 * kGdnDim];
+  const float beta = pe[2 * kGdnDim + 1];
+  float part[2][kGdnDim] = {};
+  for (int ii = 0; ii < kGdnDim; ++ii) {
+    const float ki = k[ii];
+    float* const sr = state + size_t(ii) * size_t(kGdnDim);
+    float* const sum = part[ii / kHalfDim];
+    for (int j = 0; j < kGdnDim; ++j) {
+      const float s = sr[j] * decay;
+      sr[j] = s;
+      sum[j] = std::fmaf(s, ki, sum[j]);
+    }
+  }
+  float delta[kGdnDim];
+  for (int j = 0; j < kGdnDim; ++j) delta[j] = beta * (v[j] - (part[0][j] + part[1][j]));
+  for (int ii = 0; ii < kGdnDim; ++ii) {
+    const float ki = k[ii];
+    float* const sr = state + size_t(ii) * size_t(kGdnDim);
+    for (int j = 0; j < kGdnDim; ++j) sr[j] = std::fmaf(ki, delta[j], sr[j]);
+    if (!round_bf16) continue;
+    for (int j = 0; j < kGdnDim; ++j) sr[j] = RoundBf16RneHost(sr[j]);
+  }
+}
+
+// Selects the host code for one folded row. The engine builds for plain x86-64, where each std::fmaf is a libm call:
+// a fold of 7 rows then stops a decode step for 475 ms in place of 42 ms.
+struct GdnHostFold {
+  // Tests: off forces the plain path, so a test can compare both paths on one host.
+  static bool& UseVector() { static bool use = true; return use; }
+  static bool Vectorized() {
+#ifdef GDN_FOLD_X86_VECTOR
+    static const bool supported = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
+    return supported && UseVector();
+#else
+    return false;
+#endif
+  }
+  static void PlainRow(float* state, const float* pe, bool round_bf16) noexcept {
+    GdnFoldRowBody(state, pe, round_bf16);
+  }
+#ifdef GDN_FOLD_X86_VECTOR
+  [[gnu::target("avx2,fma")]] static void VectorRow(float* state, const float* pe, bool round_bf16) noexcept {
+    GdnFoldRowBody(state, pe, round_bf16);
+  }
+#endif
+  using RowFn = void (*)(float*, const float*, bool) noexcept;
+  static RowFn Row() {
+#ifdef GDN_FOLD_X86_VECTOR
+    if (Vectorized()) return &VectorRow;
+#endif
+    return &PlainRow;
+  }
+};
+
 // Folds `fold_rows` pending GDN rows from gpend into gstate inside a host copy of the fixed-state slab.
 // Matches GdnKernel (engine/layers/ops.h) half-column reduction order and optional per-row BF16 rounding
 // without mutating live device state.
@@ -239,7 +303,7 @@ inline bool FoldFixedSlabPendingGdn(uint8_t* host_slab, size_t slab_bytes, const
   const size_t required_pend_bytes = (max_pend_slot + 1u) * kPendEntryBytes;
   if (required_pend_bytes > plan.pend_bytes) return false;
 
-  constexpr int kHalfDim = kGdnDim / 2;
+  const GdnHostFold::RowFn fold_row = GdnHostFold::Row();
   for (const auto& entry : plan.layers) {
     if ((entry.gstate % alignof(float)) != 0 || (entry.gpend % alignof(float)) != 0) return false;
     if (entry.gstate > slab_bytes || kGdnStateBytes > slab_bytes - entry.gstate) return false;
@@ -249,47 +313,7 @@ inline bool FoldFixedSlabPendingGdn(uint8_t* host_slab, size_t slab_bytes, const
     for (int h = 0; h < kGdnHeads; ++h) {
       float* const state = gstate_layer + size_t(h) * size_t(kGdnDim) * size_t(kGdnDim);
       for (int row = 0; row < fold_rows; ++row) {
-        const float* const pe = gpend_layer + SpanPendRow(kGdnHeads, h, row) * size_t(kGdnPendFloats);
-        const float* const k = pe;
-        const float* const v = pe + kGdnDim;
-        const float decay = pe[2 * kGdnDim];
-        const float beta = pe[2 * kGdnDim + 1];
-        float part0[kGdnDim] = {};
-        float part1[kGdnDim] = {};
-        for (int ii = 0; ii < kHalfDim; ++ii) {
-          const float ki = k[ii];
-          float* const sr = state + size_t(ii) * size_t(kGdnDim);
-          for (int j = 0; j < kGdnDim; ++j) {
-            const float s = sr[j] * decay;
-            sr[j] = s;
-            part0[j] = std::fmaf(s, ki, part0[j]);
-          }
-        }
-        for (int ii = kHalfDim; ii < kGdnDim; ++ii) {
-          const float ki = k[ii];
-          float* const sr = state + size_t(ii) * size_t(kGdnDim);
-          for (int j = 0; j < kGdnDim; ++j) {
-            const float s = sr[j] * decay;
-            sr[j] = s;
-            part1[j] = std::fmaf(s, ki, part1[j]);
-          }
-        }
-        float delta[kGdnDim];
-        for (int j = 0; j < kGdnDim; ++j) {
-          delta[j] = beta * (v[j] - (part0[j] + part1[j]));
-        }
-        for (int ii = 0; ii < kGdnDim; ++ii) {
-          const float ki = k[ii];
-          float* const sr = state + size_t(ii) * size_t(kGdnDim);
-          for (int j = 0; j < kGdnDim; ++j) {
-            sr[j] = std::fmaf(ki, delta[j], sr[j]);
-          }
-        }
-        if (round_bf16_after_row) {
-          for (size_t idx = 0; idx < size_t(kGdnDim) * size_t(kGdnDim); ++idx) {
-            state[idx] = RoundBf16RneHost(state[idx]);
-          }
-        }
+        fold_row(state, gpend_layer + SpanPendRow(kGdnHeads, h, row) * size_t(kGdnPendFloats), round_bf16_after_row);
       }
     }
   }

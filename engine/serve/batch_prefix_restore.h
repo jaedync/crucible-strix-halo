@@ -223,6 +223,9 @@ size_t BatchPrefixCacheT<E>::PointCopy(const crucible::ServeRequest& r, int from
   engine_.SelectStream(target);
   SequenceState& sequence = engine_.ActiveSequence();
   SlotCheckpointIO::CopyPointTo(donor, Buffer(from, index), point, sequence);
-  if (end && mtp_ && point.outputs && point.outputs->carry) CopyCarry(Buffer(from, index), target, false);
+  if (end && mtp_ && point.outputs && point.outputs->carry) {
+    CopyCarry(Buffer(from, index), target, false);
+    mtp_->RestoredCarry(target);
+  }
   return point.hist.size();
 }

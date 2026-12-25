@@ -1,0 +1,23 @@
+id: cpp-empty-catch
+language: cpp
+severity: warning
+message: An empty or comment-only C++ catch block ignores the exception in production engine code.
+note: Handle, log, poison the session, or convert the exception to an explicit error code.
+metadata:
+  family: swallowed-error
+  precision: high
+  overlap: {}
+ignores:
+  - "**/tests/**"
+  - "**/bench/**"
+  - "**/third_party/**"
+rule:
+  kind: compound_statement
+  inside:
+    kind: catch_clause
+  not:
+    has:
+      not:
+        any:
+          - kind: comment
+          - regex: '^(\{|\}|;)$'

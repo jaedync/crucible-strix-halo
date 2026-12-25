@@ -355,5 +355,17 @@ class DoctorPatchPointTest(unittest.TestCase):
         self.assertEqual((code, naps), (doctor.EX_TEMPFAIL, [2.0, 2.0, 2.0]))
 
 
+    def test_nemochonk_defaults_to_full_k54_trunk_in_doctor(self):
+        s = settings_mod.build(self.repo, self.host, model="nemochonk")
+        self.assertEqual(s.nemo_trunk, "full-k54")
+        self.assertTrue(s.full_trunk)
+        rows = {r.id: r for r in doctor.run_checks(self.host, s)}
+        self.assertEqual(rows["nemo-trunk"].status, "skip")
+        put(self.repo / ".crucible/config.json", "{}")
+        rows = {r.id: r for r in doctor.run_checks(self.host, s)}
+        self.assertEqual(rows["nemo-trunk"].status, "fail")
+        self.assertIn("--nemo-trunk stock", rows["nemo-trunk"].fix)
+
+
 if __name__ == "__main__":
     unittest.main()

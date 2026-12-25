@@ -38,7 +38,17 @@ def test_the_docker_build_makes_unified_binary_and_plugins():
     assert "libcrucible_deepseekv41.so" in dockerfile
     assert "cp build/flashnext/lib/libcrucible_nemochonk.so /opt/crucible/lib/crucible/" in dockerfile
     assert "cp build/flashnext/lib/libcrucible_muse_glimmer.so /opt/crucible/lib/crucible/" in dockerfile
-    assert "CRUCIBLE_STATIC_CODECS=1 cargo build --manifest-path rust/Cargo.toml --release -p crucible-server --bin crucible" in dockerfile
+    assert "CRUCIBLE_STATIC_CODECS=1 cargo build --manifest-path rust/Cargo.toml --locked --release -p crucible-server --bin crucible" in dockerfile
+    assert re.search(r"apt-get install [^\n]*\bpatchelf\b", dockerfile)
+    assert "patchelf --remove-rpath" in dockerfile
+    assert "ARG ROCM_RUNTIME_PKG=amdrocm-runtime10.2" in dockerfile
+    assert 'apt-get install -y --no-install-recommends "${ROCM_RUNTIME_PKG}"' in dockerfile
+    assert 'org.opencontainers.image.description=' in dockerfile
+    assert 'org.opencontainers.image.revision="${CRUCIBLE_COMMIT}"' in dockerfile
+    assert re.search(
+        r"RUN set -eu\s*\\\s*\n\s*&& ldd /opt/crucible/bin/crucible /opt/crucible/lib/crucible/\*\.so >/dev/null\s*\\\s*\n\s*&& ! ldd /opt/crucible/bin/crucible /opt/crucible/lib/crucible/\*\.so \| grep 'not found'",
+        dockerfile,
+    )
 
 
 def test_the_docker_runtime_stage_has_no_python():

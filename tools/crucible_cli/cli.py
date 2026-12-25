@@ -139,9 +139,10 @@ def parser(repo=None):
                          "stays the default of every request. The question of "
                          "setup (Enter means no); with --yes and no --abliterated: the saved choice, else no")
     st.add_argument("--nemo-trunk", choices=(sidecars.TRUNK_STOCK, sidecars.TRUNK_FULL), default=None,
-                    help=f"the trunk weights of nemochonk. {sidecars.TRUNK_FULL}: a {sidecars.TRUNK.size / 1e9:.2f} GB download "
-                         "with higher precision, about 8.5%% slower decode of one stream. With --yes and no --nemo-trunk: "
-                         "the saved choice, else stock")
+                    help=f"the trunk weights of nemochonk. {sidecars.TRUNK_FULL} (default): a {sidecars.TRUNK.size / 1e9:.2f} GB download "
+                         "with higher precision, about 8.5%% slower decode of one stream. "
+                         f"{sidecars.TRUNK_STOCK}: opt out and use the stock trunk. With --yes and no --nemo-trunk: "
+                         f"the saved choice, else {sidecars.TRUNK_FULL}")
     st.add_argument("--download-anyway", action="store_true",
                     help="download the model also when a machine check failed (for example before the restart for the "
                          "kernel parameters). Without it, setup stops before the download, or asks")
@@ -324,7 +325,7 @@ def _ask_sidecars(args, host, repo, model):
         return
     host.out(options.TRUNK_TEXT)
     while args.nemo_trunk not in (sidecars.TRUNK_STOCK, sidecars.TRUNK_FULL):
-        args.nemo_trunk = host.prompt(options.TRUNK_QUESTION, sidecars.TRUNK_STOCK).strip().lower()
+        args.nemo_trunk = host.prompt(options.TRUNK_QUESTION, sidecars.TRUNK_FULL).strip().lower()
 
 
 def _ask_folders(args, host, probe):

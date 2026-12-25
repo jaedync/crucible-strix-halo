@@ -25,7 +25,7 @@ src=tests/inkling2/bench_inkling2.hip
 "$cc" "${flags[@]}" -I. -c "$src" -o "$OUT/new.o"
 "$cc" --offload-arch=gfx1151 --rocm-path="$ROCM_PATH" "$OUT/new.o" "$OUT/base.o" "$OUT/head.o" -o "$OUT/bench"
 cmake -S . -B "$OUT/plugin" -G Ninja -DROCM_PATH="$ROCM_PATH" -DHIPCC="$cc"
-cmake --build "$OUT/plugin" --target crucible_plugin_inkling2 inkling2_plugin_abi_test
+cmake --build "$OUT/plugin" --target crucible_plugin_inkling2 inkling2_plugin_abi_test test_inkling2_prefix_cache_gpu
 python3 tools/kernel_regs.py show "$OUT/plugin/lib/libcrucible_inkling2.so"
 ```
 
@@ -41,8 +41,16 @@ export CRUCIBLE_EXACT=1
 "$OUT/exl3_gpu"
 "$OUT/dflash_gpu"
 "$OUT/plugin/inkling2_plugin_abi_test" "$OUT/plugin/lib/libcrucible_inkling2.so" --gpu
+"$OUT/plugin/bin/test_inkling2_prefix_cache_gpu"
 "$OUT/bench" "$SCLK"
 ```
+
+`test_inkling2_prefix_cache_gpu` serves each turn from the conversation cache and again with `cache_control: "bypass"`.
+It compares all logit rows. With `CRUCIBLE_EXACT=1` they must be equal bit for bit.
+Use `--checkpoint DIR` and `--dflash DIR` to run the same check on an Inkling-2-Mini pack.
+In fast mode the kernels round differently for each pass width, so a cached and a cold turn of a real pack can differ.
+The test measures the difference of two cold runs with different passes, and allows the cached turns twice as much.
+All tokens must be equal. Two checks must be equal bit for bit in both modes: `equal passes` and `live continuation`.
 
 The second benchmark argument selects one case. The default runs all nine cases.
 Use `cold` for the four block FP cases with one call per sample.

@@ -791,7 +791,8 @@ class SetupQuestionTest(Base):
     def test_the_question_is_not_asked_when_a_flag_answers_it(self):
         host = self.host(runner=FakeSystemd(), prompt=FakePrompt())
         host.is_tty = True
-        self.setup_cli(["--service", "no"], host=host)
+        code, host, out = self.setup_cli(["--pack", "4.05", "--service", "no"], host=host)
+        self.assertEqual(code, 0, out)
         self.assertFalse([q for q in host.prompt.asked if "service" in q.lower()])
 
     def test_the_question_is_not_asked_without_a_user_manager(self):

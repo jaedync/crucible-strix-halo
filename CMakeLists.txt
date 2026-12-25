@@ -157,6 +157,14 @@ target_link_libraries(head_screen_test PRIVATE crucible_host Threads::Threads)
 target_compile_options(head_screen_test PRIVATE -O2 -UNDEBUG)
 add_test(NAME head_screen_test COMMAND head_screen_test)
 
+add_executable(draft_overlap_test tests/draft_overlap_test.cpp)
+target_compile_options(draft_overlap_test PRIVATE -O2 -UNDEBUG)
+add_test(NAME draft_overlap_test COMMAND draft_overlap_test)
+
+add_executable(draft_quant_host_test tests/draft_quant_host_test.cpp)
+target_compile_options(draft_quant_host_test PRIVATE -O2 -UNDEBUG)
+add_test(NAME draft_quant_host_test COMMAND draft_quant_host_test)
+
 # Inkling 2 Mini pure-host C++20 unit tests (pack reader, 3-arena planner, DSpark MTP oracle, plugin ABI).
 add_executable(inkling2_pack_reader_test tests/inkling2/test_inkling2_pack_reader.cc)
 target_link_libraries(inkling2_pack_reader_test PRIVATE crucible_host Threads::Threads)
@@ -185,6 +193,11 @@ target_include_directories(inkling2_dflash_test PRIVATE "${CMAKE_SOURCE_DIR}")
 target_link_libraries(inkling2_dflash_test PRIVATE crucible_host Threads::Threads)
 target_compile_options(inkling2_dflash_test PRIVATE -O2 -UNDEBUG)
 add_test(NAME inkling2_dflash_test COMMAND inkling2_dflash_test)
+
+add_executable(inkling2_prefix_cache_test tests/inkling2/test_inkling2_prefix_cache.cc)
+target_link_libraries(inkling2_prefix_cache_test PRIVATE crucible_host Threads::Threads)
+target_compile_options(inkling2_prefix_cache_test PRIVATE -O2 -UNDEBUG)
+add_test(NAME inkling2_prefix_cache_test COMMAND inkling2_prefix_cache_test)
 
 add_executable(inkling2_graph_cache_test tests/inkling2/test_inkling2_graph_cache.cc)
 target_include_directories(inkling2_graph_cache_test PRIVATE "${CMAKE_SOURCE_DIR}")
@@ -440,7 +453,7 @@ target_link_libraries(crucible_constraint PUBLIC crucible_xgr_core Threads::Thre
 separate_arguments(HIP_EXTRA_FLAGS UNIX_COMMAND "${CRUCIBLE_HIP_FLAGS}")
 set(CRUCIBLE_MODEL_DEFS "")
 option(NEMOCHONK_WIDE_PREFILL "Enable 8192-row NemoChonk prompt passes (about 1 GiB extra GPU memory)" OFF)
-option(NEMOCHONK_PREFILL_16K "Enable 16384-row NemoChonk prompt passes (1965 MB more GPU memory than 8192 rows; a cancel can wait about 5.4 s)" OFF)
+option(NEMOCHONK_PREFILL_16K "Enable 16384-row NemoChonk prompt passes (default ON; +3072 MiB workspace vs 4096 rows)" ON)
 if(NEMOCHONK_PREFILL_16K)
   add_compile_definitions(NEMOCHONK_PREFILL_16K=1)
   list(APPEND CRUCIBLE_MODEL_DEFS -DNEMOCHONK_PREFILL_16K=1)
@@ -774,6 +787,28 @@ add_custom_command(
 )
 add_custom_target(crucible_plugin_inkling2 DEPENDS "${CRUCIBLE_PLUGIN_INKLING2_SO}")
 
+add_hip_tu(test_inkling2_prefix_cache_gpu_obj tests/inkling2/test_inkling2_prefix_cache_gpu.hip
+           TEST_INKLING2_PREFIX_CACHE_GPU_OBJ)
+set(TEST_INKLING2_PREFIX_CACHE_GPU_BIN "${CMAKE_BINARY_DIR}/bin/test_inkling2_prefix_cache_gpu")
+add_custom_command(
+  OUTPUT "${TEST_INKLING2_PREFIX_CACHE_GPU_BIN}"
+  COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/bin"
+  COMMAND "${HIPCC}" --offload-arch=${GPU_ARCH} --rocm-path=${ROCM_PATH}
+          "${TEST_INKLING2_PREFIX_CACHE_GPU_OBJ}"
+          "${INKLING2_KERNELS_OBJ}"
+          "${HEAD_SCREEN_TU_OBJ}"
+          -Wl,--start-group
+          "$<TARGET_FILE:crucible_host>"
+          -Wl,--end-group
+          ${CRUCIBLE_LINK_RPATH} -pthread
+          -o "${TEST_INKLING2_PREFIX_CACHE_GPU_BIN}"
+  DEPENDS test_inkling2_prefix_cache_gpu_obj crucible_inkling2_kernels crucible_head_screen crucible_host
+          "${TEST_INKLING2_PREFIX_CACHE_GPU_OBJ}" "${INKLING2_KERNELS_OBJ}" "${HEAD_SCREEN_TU_OBJ}"
+  COMMENT "LINK ${TEST_INKLING2_PREFIX_CACHE_GPU_BIN}"
+  COMMAND_EXPAND_LISTS
+)
+add_custom_target(test_inkling2_prefix_cache_gpu DEPENDS "${TEST_INKLING2_PREFIX_CACHE_GPU_BIN}")
+
 # ---------------------------------------------------------------------------
 # 6B. Meta Muse-Glimmer-1.5-30B per-family dynamic engine plugin (Issue #266):
 #     - crucible_plugin_muse_glimmer: lib/libcrucible_muse_glimmer.so (HIP gfx1151, independent of engine.hip)
@@ -912,27 +947,31 @@ add_custom_command(
 )
 add_custom_target(crucible_plugin_glm5next DEPENDS "${CRUCIBLE_PLUGIN_GLM5NEXT_SO}")
 
-# Prefix reuse after a routed thought, on the real GLM session (built offline, run on the GPU host).
-add_hip_tu(test_glm5next_routed_thought_gpu_obj tests/glm5next/test_glm5next_routed_thought_gpu.hip TEST_GLM5NEXT_ROUTED_THOUGHT_GPU_OBJ)
-set(TEST_GLM5NEXT_ROUTED_THOUGHT_GPU_BIN "${CMAKE_BINARY_DIR}/bin/test_glm5next_routed_thought_gpu")
-add_custom_command(
-  OUTPUT "${TEST_GLM5NEXT_ROUTED_THOUGHT_GPU_BIN}"
-  COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/bin"
-  COMMAND "${HIPCC}" --offload-arch=${GPU_ARCH} --rocm-path=${ROCM_PATH}
-          "${TEST_GLM5NEXT_ROUTED_THOUGHT_GPU_OBJ}"
-          "${GLM5NEXT_FFI_OBJ}"
-          "${GLM5NEXT_KERNELS_OBJ}"
-          -Wl,--start-group
-          "$<TARGET_FILE:crucible_host>"
-          -Wl,--end-group
-          ${CRUCIBLE_LINK_RPATH} -pthread
-          -o "${TEST_GLM5NEXT_ROUTED_THOUGHT_GPU_BIN}"
-  DEPENDS test_glm5next_routed_thought_gpu_obj crucible_glm5next_ffi crucible_glm5next_kernels crucible_host
-          "${TEST_GLM5NEXT_ROUTED_THOUGHT_GPU_OBJ}" "${GLM5NEXT_FFI_OBJ}" "${GLM5NEXT_KERNELS_OBJ}"
-  COMMENT "LINK ${TEST_GLM5NEXT_ROUTED_THOUGHT_GPU_BIN}"
-  COMMAND_EXPAND_LISTS
-)
-add_custom_target(test_glm5next_routed_thought_gpu DEPENDS "${TEST_GLM5NEXT_ROUTED_THOUGHT_GPU_BIN}")
+# Prefix reuse after a routed thought and after a speculative turn end, on the real GLM session (built offline, run on
+# the GPU host).
+foreach(name routed_thought spec_checkpoint)
+  set(test "test_glm5next_${name}_gpu")
+  set(bin "${CMAKE_BINARY_DIR}/bin/${test}")
+  add_hip_tu(${test}_obj tests/glm5next/${test}.hip obj)
+  add_custom_command(
+    OUTPUT "${bin}"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/bin"
+    COMMAND "${HIPCC}" --offload-arch=${GPU_ARCH} --rocm-path=${ROCM_PATH}
+            "${obj}"
+            "${GLM5NEXT_FFI_OBJ}"
+            "${GLM5NEXT_KERNELS_OBJ}"
+            -Wl,--start-group
+            "$<TARGET_FILE:crucible_host>"
+            -Wl,--end-group
+            ${CRUCIBLE_LINK_RPATH} -pthread
+            -o "${bin}"
+    DEPENDS ${test}_obj crucible_glm5next_ffi crucible_glm5next_kernels crucible_host
+            "${obj}" "${GLM5NEXT_FFI_OBJ}" "${GLM5NEXT_KERNELS_OBJ}"
+    COMMENT "LINK ${bin}"
+    COMMAND_EXPAND_LISTS
+  )
+  add_custom_target(${test} DEPENDS "${bin}")
+endforeach()
 
 add_hip_tu(test_glm5next_vision_cache_gpu_obj tests/glm5next/test_glm5next_vision_cache_gpu.hip TEST_GLM5NEXT_VISION_CACHE_GPU_OBJ)
 set(TEST_GLM5NEXT_VISION_CACHE_GPU_BIN "${CMAKE_BINARY_DIR}/bin/test_glm5next_vision_cache_gpu")
@@ -1184,7 +1223,7 @@ set_target_properties(crucible_plugin_nemochonk_host PROPERTIES OUTPUT_NAME cruc
 add_hip_tu(nemochonk_backend engine/ffi/nemochonk_backend.cc NEMO_FORWARD -x hip)
 set(NEMO_OBJECTS "")
 set(NEMO_GPU_TESTS "")
-foreach(op IN ITEMS linear gdp dsa ops parity g64 kld batch_decode routed_grouped_moe sparse_w2 tree vision huffman native_prefill native_wide native_scan native_attend native_experts native_select native_gather)
+foreach(op IN ITEMS linear gdp dsa ops parity g64 kld batch_decode routed_grouped_moe sparse_w2 tree vision huffman native_prefill native_wide native_scan native_attend native_experts native_select native_gather native_tile)
   set(obj "")
   if(op STREQUAL "parity")
     set(obj ${NEMO_OBJECTS})
@@ -1290,7 +1329,7 @@ foreach(unit IN ITEMS rollback cache lookup unified_kv router_bias_live)
   add_custom_target(nemochonk_${unit}_gpu DEPENDS "${NEMO_CHECK}")
 endforeach()
 
-foreach(unit IN ITEMS loader ops session plugin linear gdp dsa serve ablation router_bias routed_grouped_moe trunk dflash2)
+foreach(unit IN ITEMS loader ops session plugin linear gdp dsa serve ablation router_bias routed_grouped_moe trunk dflash2 prompt_pass)
   set(check nemochonk_${unit}_test)
   add_executable(${check} tests/nemochonk/test_${unit}.cc)
   target_compile_options(${check} PRIVATE -UNDEBUG)

@@ -127,7 +127,7 @@ struct MuseGpuRequest : muse_glimmer::MuseRequest<crucible::muse_glimmer::MuseDe
   MuseGpuRequest(uint64_t req_id, uint64_t gen, OpenRequest r,
                  const crucible::muse_glimmer::MuseGlimmerGeometry& g, int ctx,
                  const crucible::muse_glimmer::MuseDFlashDeviceWeights* dflash)
-      : MuseRequest(req_id, gen, std::move(r), g, ctx, kTargetKvFormat) {
+      : MuseRequest(req_id, gen, std::move(r), g.vocab, g, ctx, kTargetKvFormat) {
     if (dflash && req.spec > 0 && ctx <= dflash->geom.max_context) {
       dflash_state.emplace(dflash->geom);
     }

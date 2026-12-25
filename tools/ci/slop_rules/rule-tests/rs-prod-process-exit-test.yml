@@ -1,0 +1,45 @@
+id: rs-prod-process-exit
+valid:
+  - |
+    pub fn ok() -> Result<(), String> {
+        Err("failed".to_string())
+    }
+  - |
+    fn exit(code: i32) -> i32 { code }
+    pub fn ok_local_fn() -> i32 {
+        exit(0)
+    }
+  - |
+    #[cfg(test)]
+    mod tests {
+        fn child() {
+            std::process::exit(0);
+        }
+    }
+  - |
+    #[cfg(test)]
+    impl Dummy {
+        fn helper_exit(&self) { std::process::exit(0); }
+    }
+  - |
+    #[cfg(any(test, feature = "test-utils"))]
+    fn shared_exit() { std::process::exit(0); }
+invalid:
+  - |
+    pub fn bad_full() {
+        std::process::exit(1);
+    }
+  - |
+    pub fn bad_short() {
+        process::exit(2);
+    }
+  - |
+    use std::process::exit;
+    pub fn bad_imported() {
+        exit(1);
+    }
+  - |
+    use std::process::{self, exit};
+    pub fn bad_grouped_import() {
+        exit(2);
+    }

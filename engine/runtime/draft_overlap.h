@@ -2,6 +2,34 @@
 // A separate head workspace lets known MTP catch-up rows run during verification.
 #pragma once
 
+#ifndef __HIPCC__
+#include "../exl3/decode_support.h"
+#endif
+
+template <int R, class GroupLike, class Launch>
+inline void DispatchAsyncHeadGemv(const GroupLike& g, Launch&& launch) {
+  const bool front = g.d_front != nullptr;
+  if (g.wide) {
+    if (front) launch.template operator()<crucible::kMaxWideDecodeK, true>();
+    else launch.template operator()<crucible::kMaxWideDecodeK, false>();
+    return;
+  }
+  if (g.has_k6) {
+    if (front) launch.template operator()<6, true>();
+    else launch.template operator()<6, false>();
+    return;
+  }
+  if (front) launch.template operator()<5, true>();
+  else launch.template operator()<5, false>();
+}
+
+template <class GroupLike, class Launch>
+inline void DispatchAsyncHeadGemvModular(int R, const GroupLike& g, Launch&& launch) {
+  launch(R, g.wide, g.has_k6, g.d_front != nullptr);
+}
+
+#ifdef __HIPCC__
+
 class AsyncHead {
  public:
   AsyncHead() {
@@ -147,10 +175,13 @@ class AsyncHead {
 
   template <int R> void Gemv(const Group& g) {
 #ifdef MODULAR_BUILD
-    LaunchLinGemvModular(R, false, true, g.d_front != nullptr, g.d_jobs, g.d_items, g.nitems, g.lds, stream_);
+    DispatchAsyncHeadGemvModular(R, g, [&](int r, bool wide, bool has_k6, bool front) {
+      LaunchLinGemvModular(r, wide, has_k6, front, g.d_jobs, g.d_items, g.nitems, g.lds, stream_);
+    });
 #else
-    if (g.d_front) LinGemvKernel<R, 6, true><<<g.nitems, 256, g.lds, stream_>>>(g.d_jobs, g.d_items, g.nitems);
-    else LinGemvKernel<R><<<g.nitems, 256, g.lds, stream_>>>(g.d_jobs, g.d_items, g.nitems);
+    DispatchAsyncHeadGemv<R>(g, [&]<int K, bool Front>() {
+      LinGemvKernel<R, K, Front><<<g.nitems, 256, g.lds, stream_>>>(g.d_jobs, g.d_items, g.nitems);
+    });
 #endif
   }
 
@@ -197,3 +228,5 @@ class AsyncHead {
   crucible::HeadScreenWorkspace screen_ws_;
   int last_R_ = 0;
 };
+
+#endif  // __HIPCC__

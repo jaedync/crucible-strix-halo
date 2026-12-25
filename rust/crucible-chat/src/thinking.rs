@@ -120,6 +120,10 @@ pub const QWEN_BUDGET_SENTENCE: &str =
     "Considering the limited time by the user, I have to give the solution based on the thinking directly now.";
 pub const ROOM_FLOOR: i64 = 1024;
 pub const ROOM_PERCENT: i64 = 15;
+/// The floor takes at most this part (1/4) of max_tokens, so a short reply keeps 75% for its thinking.
+pub const ROOM_FLOOR_PART: i64 = 4;
+/// The end token and one answer token.
+pub const ROOM_MIN: i64 = 2;
 pub const MIN_THINKING_DEFAULT: i64 = 256;
 pub const SKIPPED_BY: &str = "min_thinking_tokens";
 
@@ -130,19 +134,31 @@ pub struct ThinkCap {
     pub by: &'static str,
 }
 
-/// answer_room: tokens of max_tokens kept for the answer. None selects Halogen's policy; 0 is off.
+/// The part of the auto room that also applies next to an explicit thinking budget: min(1024, max_tokens / 4), at
+/// least 2. A client that asks for max_tokens - 1 thinking tokens still gets an answer.
+pub fn room_floor(max_tokens: i64) -> i64 {
+    (max_tokens / ROOM_FLOOR_PART).clamp(ROOM_MIN, ROOM_FLOOR)
+}
+
+/// answer_room: tokens of max_tokens kept for the answer. None is auto: the larger of room_floor and 15%; 0 is off.
 pub fn answer_room(max_tokens: i64, setting: Option<i64>) -> i64 {
     match setting {
         // i128: Python ints do not overflow (max_tokens * 15 / 100 fits in i64 again).
-        None => ROOM_FLOOR.max(((i128::from(max_tokens) * i128::from(ROOM_PERCENT)).div_euclid(100)) as i64),
+        None => {
+            room_floor(max_tokens).max(((i128::from(max_tokens) * i128::from(ROOM_PERCENT)).div_euclid(100)) as i64)
+        }
         Some(room) => room,
     }
 }
 
-/// think_cap. budget: the request's thinking budget (None or 0: none).
+/// think_cap. budget: the request's thinking budget (None or 0: none). Auto keeps only room_floor next to a budget:
+/// the 15% is a guess for a client that gave no number.
 pub fn think_cap(max_tokens: i64, budget: Option<i64>, room_setting: Option<i64>) -> Option<ThinkCap> {
     let mut cap = budget.filter(|b| *b != 0).map(|b| ThinkCap { tokens: b, by: "max_thinking_tokens" });
-    let room = answer_room(max_tokens, room_setting);
+    let room = match (room_setting, &cap) {
+        (None, Some(_)) => room_floor(max_tokens),
+        _ => answer_room(max_tokens, room_setting),
+    };
     if room > 0 {
         let limit = max_tokens.saturating_sub(room).max(1);
         if cap.as_ref().is_none_or(|c| c.tokens > limit) {
@@ -196,7 +212,48 @@ mod tests {
         assert_eq!(think_cap(4096, None, None), Some(ThinkCap { tokens: 3072, by: "answer_room" }));
         assert_eq!(think_cap(4096, Some(100), None), Some(ThinkCap { tokens: 100, by: "max_thinking_tokens" }));
         assert_eq!(think_cap(4096, None, Some(0)), None);
-        assert!(skips_thinking(1100, None, None, 256));
-        assert!(!skips_thinking(1100, Some(50), None, 256));
+        assert!(skips_thinking(340, None, None, 256));
+        assert!(!skips_thinking(341, None, None, 256));
+        assert!(!skips_thinking(340, Some(50), None, 256));
+    }
+
+    /// The rules that docs/THINKING_GUARDS.md states, on every max_tokens of a short or moderate request.
+    #[test]
+    fn auto_room_never_starves_the_thinking_or_the_answer() {
+        let mut last = 0;
+        for max in 1..=32_768i64 {
+            let room = answer_room(max, None);
+            let cap = think_cap(max, None, None).unwrap().tokens;
+            assert!(cap >= last && cap - last <= 1, "{max}: the cap grows by 0 or 1 token");
+            last = cap;
+            if max >= 8 {
+                assert_eq!(cap + room, max, "{max}");
+                assert!(cap * 4 >= max * 3, "{max}: thinking keeps 75%");
+            }
+            if max >= 3 {
+                assert!(max - cap >= 2, "{max}: the end token and one answer token fit");
+            }
+            if max >= 6_827 {
+                assert_eq!(room, max * 15 / 100, "{max}");
+            }
+        }
+        assert_eq!(answer_room(1_048_576, None), 157_286);
+    }
+
+    #[test]
+    fn auto_obeys_an_explicit_budget_up_to_the_floor() {
+        for max in 1..=32_768i64 {
+            let line = (max - room_floor(max)).max(1);
+            for budget in [1, line - 1, line].into_iter().filter(|b| *b >= 1) {
+                let want = ThinkCap { tokens: budget, by: "max_thinking_tokens" };
+                assert_eq!(think_cap(max, Some(budget), None), Some(want), "{max}, {budget}");
+            }
+            for budget in [line + 1, max - 1, max, i64::MAX].into_iter().filter(|b| *b > line) {
+                let want = ThinkCap { tokens: line, by: "answer_room" };
+                assert_eq!(think_cap(max, Some(budget), None), Some(want), "{max}, {budget}");
+            }
+        }
+        // A server that sets a fixed room keeps it next to a budget.
+        assert_eq!(think_cap(4096, Some(4000), Some(2048)), Some(ThinkCap { tokens: 2048, by: "answer_room" }));
     }
 }

@@ -110,6 +110,10 @@ fn check_fields(body: &Dict) -> Result<(), ApiError> {
         return Err(fail(format!("{first} is not supported by /v1/responses."), first));
     }
     crate::api::check_client_metadata(body)?;
+    match body.get("metadata") {
+        None | Some(Value::Null) | Some(Value::Dict(_)) => {}
+        Some(_) => return Err(fail("metadata must be an object.", "metadata")),
+    }
     for field in STATE {
         if !absent(body.get(field)) {
             return Err(fail(
@@ -518,7 +522,7 @@ impl ToolNames {
     fn new(body: &Dict) -> Self {
         let mut names = Self::default();
         let list = |key: &str| body.get(key).and_then(Value::as_list).unwrap_or_default();
-        for item in list("tools").iter().chain(list("input")).chain(body.get("tool_choice")) {
+        for item in list("tools").iter().chain(list("input")) {
             if matches!(item.get("type").and_then(Value::as_str), Some("function" | "function_call"))
                 && absent(item.get("namespace"))
             {
@@ -665,13 +669,22 @@ fn chat_tools(value: &Value, choice: Option<&Value>, names: &mut ToolNames) -> R
 }
 
 /// responses_api.chat_choice
-fn chat_choice(value: &Value) -> Result<Value, ApiError> {
+fn chat_choice(value: &Value, names: &mut ToolNames) -> Result<Value, ApiError> {
     match value {
         Value::Str(s) if matches!(s.as_str(), "auto" | "none" | "required") => Ok(value.clone()),
         Value::Dict(d)
-            if d.len() == 2 && d.contains_key("name") && d.get("type").and_then(Value::as_str) == Some("function") =>
+            if d.contains_key("name")
+                && d.get("type").and_then(Value::as_str) == Some("function")
+                && keys_within(d, &["type", "name", "namespace"]) =>
         {
-            Ok(Value::Dict(dict! {"type" => "function", "function" => dict! {"name" => or_null(d.get("name"))}}))
+            let name = if absent(d.get("namespace")) {
+                or_null(d.get("name"))
+            } else {
+                let namespace = checked_name(d.get("namespace"), "tool_choice.namespace")?;
+                let name = checked_name(d.get("name"), "tool_choice.name")?;
+                Value::Str(names.qualify(&namespace, &name))
+            };
+            Ok(Value::Dict(dict! {"type" => "function", "function" => dict! {"name" => name}}))
         }
         _ => Err(fail("tool_choice must be auto, none, required, or a function by name.", "tool_choice")),
     }
@@ -703,7 +716,7 @@ pub fn chat_body(body: &Value) -> Result<Value, ApiError> {
         result.insert("tools".into(), Value::List(tools));
     }
     if let Some(v) = body.get("tool_choice").filter(|v| !v.is_null()) {
-        result.insert("tool_choice".into(), chat_choice(v)?);
+        result.insert("tool_choice".into(), chat_choice(v, &mut names)?);
     }
     // (body.get("text") or {}).get("format"): check_fields let only a dict or None through.
     let format = body.get("text").and_then(|t| t.get("format"));
@@ -732,16 +745,14 @@ pub fn chat_body(body: &Value) -> Result<Value, ApiError> {
 
 /// responses_api.error_body
 pub fn error_body(error: &ApiError) -> Value {
-    let kind = error
-        .kind
-        .clone()
-        .unwrap_or_else(|| if error.status < 500 { "invalid_request_error" } else { "server_error" }.to_string());
+    let kind = crate::handler::openai_error_type(error);
+    let code = crate::handler::openai_error_code(error).map(Value::str).unwrap_or(Value::Null);
     Value::Dict(dict! {
         "error" => dict! {
             "message" => error.message.as_str(),
             "type" => kind,
             "param" => error.param.clone(),
-            "code" => Value::Null,
+            "code" => code,
         },
     })
 }
@@ -893,15 +904,25 @@ impl ResponsesSink {
     }
 
     /// ResponsesSink.response
-    fn response(&self, status: &str, output: Vec<Value>, counts: Option<&Value>, reason: &Value) -> Value {
+    fn response(&self, status: &str, output: Vec<Value>, counts: Option<&Value>, max_tokens_truncated: bool) -> Value {
         let (request, body) = (&self.request, &self.body);
-        let incomplete = if reason.as_str() == Some("length") {
+        let incomplete = if max_tokens_truncated {
             Value::Dict(dict! {"reason" => "max_output_tokens"})
         } else {
             Value::Null
         };
-        let effort = body.get("reasoning").and_then(|r| r.get("effort")).cloned().unwrap_or(Value::Null);
-        let metadata = body.get("metadata").filter(|v| v.truthy()).cloned().unwrap_or(Value::Dict(Dict::new()));
+        let effort = body
+            .get("reasoning")
+            .and_then(|r| r.get("effort"))
+            .filter(|v| !v.is_null())
+            .or_else(|| body.get("reasoning_effort").filter(|v| !v.is_null()))
+            .cloned()
+            .unwrap_or(Value::Null);
+        let metadata = body
+            .get("metadata")
+            .filter(|v| matches!(v, Value::Dict(_)))
+            .cloned()
+            .unwrap_or_else(|| Value::Dict(Dict::new()));
         Value::Dict(dict! {
             "id" => self.id.as_str(),
             "object" => "response",
@@ -916,7 +937,7 @@ impl ResponsesSink {
             "parallel_tool_calls" => request.parallel_tool_calls,
             "temperature" => request.temperature,
             "top_p" => request.top_p,
-            "tool_choice" => body.get("tool_choice").cloned().unwrap_or_else(|| Value::str("auto")),
+            "tool_choice" => body.get("tool_choice").filter(|v| !v.is_null()).cloned().unwrap_or_else(|| Value::str("auto")),
             "tools" => body.get("tools").filter(|v| !v.is_null()).cloned().unwrap_or_else(|| Value::List(vec![])),
             "reasoning" => dict! {"effort" => effort, "summary" => Value::Null},
             "text" => dict! {"format" => echo_format(body)},
@@ -943,9 +964,9 @@ impl ResponsesSink {
             return Ok(());
         }
         self.started = true;
-        let created = self.response("in_progress", vec![], None, &Value::Null);
+        let created = self.response("in_progress", vec![], None, false);
         self.emit(wire, "response.created", dict! {"response" => created})?;
-        let progress = self.response("in_progress", vec![], None, &Value::Null);
+        let progress = self.response("in_progress", vec![], None, false);
         self.emit(wire, "response.in_progress", dict! {"response" => progress})
     }
 
@@ -1123,13 +1144,14 @@ impl Sink for ResponsesSink {
     }
 
     /// ResponsesSink.done
-    fn done(&mut self, wire: &mut Wire, _out: &OutView) -> Res<()> {
+    fn done(&mut self, wire: &mut Wire, out: &OutView) -> Res<()> {
         self.start(wire)?;
-        let incomplete = self.reason.as_str() == Some("length");
+        let max_tokens_truncated = out.max_tokens_truncated.unwrap_or(self.reason.as_str() == Some("length"));
+        let incomplete = max_tokens_truncated || out.streamed_tool_fallback || self.reason.as_str() == Some("length");
         self.close_item(wire, incomplete)?;
         let (status, event) =
             if incomplete { ("incomplete", "response.incomplete") } else { ("completed", "response.completed") };
-        let response = self.response(status, self.items.clone(), Some(&self.counts), &self.reason);
+        let response = self.response(status, self.items.clone(), Some(&self.counts), max_tokens_truncated);
         self.emit(wire, event, dict! {"response" => response})
     }
 
@@ -1156,19 +1178,21 @@ impl Sink for ResponsesSink {
             }));
         }
         let reason = or_null(choice.get("finish_reason"));
-        let status = if reason.as_str() == Some("length") { "incomplete" } else { "completed" };
+        let max_tokens_truncated = out.max_tokens_truncated.unwrap_or(reason.as_str() == Some("length"));
+        let status = if max_tokens_truncated || reason.as_str() == Some("length") { "incomplete" } else { "completed" };
         if status == "incomplete" {
             if let Some(Value::Dict(last)) = output.last_mut() {
                 last.insert("status".into(), Value::str(status));
             }
         }
-        self.response(status, output, Some(&or_null(body.get("usage"))), &reason)
+        self.response(status, output, Some(&or_null(body.get("usage"))), max_tokens_truncated)
     }
 }
 
 /// responses_api.stream_error: an error event after the stream started, at the sink's sequence number.
 fn stream_error(wire: &mut Wire, error: &ApiError, sequence: i64) -> Res<()> {
-    let code = if error.status >= 500 { "server_error" } else { "invalid_request" };
+    let fallback = if error.status >= 500 { "server_error" } else { "invalid_request" };
+    let code = crate::handler::openai_error_code(error).unwrap_or(fallback);
     let data = dict! {
         "type" => "error",
         "code" => code,
@@ -2168,5 +2192,127 @@ mod tests {
     fn test_the_module_names_the_path() {
         assert_eq!(PATH, "/v1/responses");
         assert_eq!(crate::handler::adapter_for(PATH).map(|a| a.format_field()), Some(FORMAT_FIELD));
+    }
+
+    #[test]
+    fn test_error_body_and_stream_error_preserve_codes_and_rate_limit() {
+        let ctx = ApiError::param("too long", "max_tokens").with_code("context_length");
+        assert_eq!(
+            error_body(&ctx).get("error").and_then(|e| e.get("code")).and_then(Value::as_str),
+            Some("context_length_exceeded")
+        );
+        let kw = ApiError::param("bad keyword", "text.format").with_code("constraint_keyword");
+        assert_eq!(
+            error_body(&kw).get("error").and_then(|e| e.get("code")).and_then(Value::as_str),
+            Some("constraint_keyword")
+        );
+        let rate = ApiError::status("too many", 429);
+        let rate_err = error_body(&rate);
+        assert_eq!(rate_err.get("error").and_then(|e| e.get("type")).and_then(Value::as_str), Some("rate_limit_error"));
+        assert_eq!(
+            rate_err.get("error").and_then(|e| e.get("code")).and_then(Value::as_str),
+            Some("rate_limit_exceeded")
+        );
+        let (mut wire, out) = wire();
+        stream_error(&mut wire, &ctx, 3).expect("stream error");
+        let pairs = events(&out);
+        assert_eq!(pairs[0].1.get("code").and_then(Value::as_str), Some("context_length_exceeded"));
+    }
+
+    #[test]
+    fn test_disc06_tool_choice_null_top_level_reasoning_effort_and_metadata_validation() {
+        // Non-object metadata is rejected cleanly with 400.
+        for bad in [r#""text""#, "[1, 2]", "42", "true"] {
+            let err = refused(&format!(r#"{{"metadata": {bad}}}"#));
+            assert_eq!((err.status, err.param.as_deref()), (400, Some("metadata")), "{bad}");
+        }
+        assert!(chat_body(&body(r#"{"metadata": null}"#)).is_ok());
+
+        // tool_choice: null echoes "auto", top-level reasoning_effort echoes in reasoning.effort.
+        let raw = body(r#"{"tool_choice": null, "reasoning_effort": "high", "metadata": {"k": "v"}}"#);
+        assert!(chat_body(&raw).is_ok());
+        let mut sink = ResponsesSink::new(&request(&[]), &raw, Arc::new(AtomicI64::new(0)));
+        let chat_reply = json(
+            r#"{"choices": [{"message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 1, "completion_tokens": 1}}"#,
+        );
+        let resp = sink.reply(&chat_reply, &view());
+        assert_eq!(resp.get("tool_choice").and_then(Value::as_str), Some("auto"));
+        assert_eq!(resp.get("reasoning").and_then(|r| r.get("effort")).and_then(Value::as_str), Some("high"));
+        assert_eq!(resp.get("metadata").and_then(|m| m.get("k")).and_then(Value::as_str), Some("v"));
+    }
+
+    #[test]
+    fn ttts_h3_named_tool_choice_selects_namespaced_tool_by_qualified_name() {
+        let api = body(
+            r#"{"tools":[{"type":"namespace","name":"fs","tools":[{"type":"function","name":"read"}]}],
+            "tool_choice":{"type":"function","name":"fs__read"}}"#,
+        );
+        let tools = flat_tools(&api);
+        assert_eq!(tools.iter().map(flat_name).collect::<Vec<_>>(), ["fs__read"]);
+        let chat = chat_body(&api).expect("chat body");
+        assert_eq!(
+            dumps(chat.get("tool_choice").expect("tool_choice")),
+            r#"{"type": "function", "function": {"name": "fs__read"}}"#
+        );
+    }
+
+    #[test]
+    fn ttts_h3_named_tool_choice_accepts_explicit_namespace_and_disambiguates_collisions() {
+        let api = body(
+            r#"{"tools":[{"type":"namespace","name":"fs","tools":[{"type":"function","name":"read"}]}],
+            "tool_choice":{"type":"function","namespace":"fs","name":"read"}}"#,
+        );
+        let tools = flat_tools(&api);
+        assert_eq!(tools.iter().map(flat_name).collect::<Vec<_>>(), ["fs__read"]);
+        let chat = chat_body(&api).expect("chat body");
+        assert_eq!(
+            dumps(chat.get("tool_choice").expect("tool_choice")),
+            r#"{"type": "function", "function": {"name": "fs__read"}}"#
+        );
+
+        // When both a plain tool `a__read` and a namespaced tool `(a, read)` exist, explicit namespace
+        // resolves to the namespaced alias (`a__read__1`) while plain name resolves to `a__read`.
+        let colliding_ns = body(
+            r#"{"tools":[
+                {"type":"namespace","name":"a","tools":[{"type":"function","name":"read"}]},
+                {"type":"function","name":"a__read"}
+            ],"tool_choice":{"type":"function","namespace":"a","name":"read"}}"#,
+        );
+        let ns_tools = flat_tools(&colliding_ns);
+        let ns_chat = chat_body(&colliding_ns).expect("colliding namespace choice");
+        assert_eq!(flat_name(&ns_tools[0]), "a__read__1");
+        assert_eq!(flat_name(&ns_tools[1]), "a__read");
+        assert_eq!(
+            dumps(ns_chat.get("tool_choice").expect("tool_choice")),
+            r#"{"type": "function", "function": {"name": "a__read__1"}}"#
+        );
+
+        // Long >64-byte namespaces truncate consistently between chat_tools and chat_choice.
+        let prefix = "m".repeat(64);
+        let long_api = body(&format!(
+            r#"{{"tools":[{{"type":"namespace","name":"{prefix}","tools":[{{"type":"function","name":"read"}}]}}],
+            "tool_choice":{{"type":"function","namespace":"{prefix}","name":"read"}}}}"#
+        ));
+        let long_tools = flat_tools(&long_api);
+        let long_chat = chat_body(&long_api).expect("long namespace choice");
+        assert_eq!(
+            long_chat.get("tool_choice").and_then(|c| c.get("function")).and_then(|f| f.get("name")).and_then(Value::as_str),
+            Some(flat_name(&long_tools[0]))
+        );
+
+        // Unadvertised (namespace, name) must not collide with an advertised plain tool of the same joined name.
+        let unadvertised = body(
+            r#"{"tools":[{"type":"function","name":"fs__missing"}],
+            "tool_choice":{"type":"function","namespace":"fs","name":"missing"}}"#,
+        );
+        let chat = chat_body(&unadvertised).expect("chat body builds before validate_choice");
+        let tools = crate::tool_requests::validate_tools(chat.get("tools").unwrap()).unwrap();
+        assert!(crate::tool_requests::validate_choice(chat.get("tool_choice").unwrap(), &tools).is_err());
+
+        // Invalid namespace reports tool_choice.namespace without echoing the value.
+        let err = refused(r#"{"tool_choice":{"type":"function","namespace":"canary!","name":"read"}}"#);
+        assert_eq!(err.status, 400);
+        assert_eq!(err.param.as_deref(), Some("tool_choice.namespace"));
+        assert!(!err.message.contains("canary"));
     }
 }

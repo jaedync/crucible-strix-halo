@@ -109,6 +109,21 @@ static void Order() {
   assert(DraftQBefore(NAN, 0, NAN, 1) && DraftQBefore(-INFINITY, 0, NAN, 1));
 }
 
+// FN-02: Flash-Next and Qwen4 both support K=3..8 (matching ValidateLinear), including K7 EXL3 heads.
+static void KDispatch() {
+  for (int k = 0; k <= 10; ++k) {
+    const bool want = (k >= 3 && k <= 8);
+    assert(DraftQuantSupportedK(k) == want);
+    int dispatched = -1;
+    const bool ok = DispatchDraftQuantK(k, [&]<int K>() { dispatched = K; });
+    assert(ok == want);
+    assert(dispatched == (want ? k : -1));
+  }
+  assert(DraftQuantSupportedK(7));
+  assert(DraftQuantSupportedK(4));
+  assert(DraftQuantSupportedK(3));
+}
+
 int main() {
   Switch();
   Layout(4);
@@ -116,6 +131,7 @@ int main() {
   Quantizer(4, 0.11f);
   Quantizer(2, 0.37f);
   Order();
+  KDispatch();
   std::puts("draft_quant_host_test: ok");
   return 0;
 }

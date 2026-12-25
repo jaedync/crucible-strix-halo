@@ -1,0 +1,3 @@
+# Hash-pinned ast-grep wheel for Linux x86_64 CI (ubuntu-24.04).
+ast-grep-cli==0.51.1 \
+    --hash=sha256:f924a19765482f2ec8ce5450b053510b8fb609da4b57d19e332ad7b02584587b

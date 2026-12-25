@@ -1,9 +1,9 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 480 336" width="480" height="336" role="img" aria-label="Grouped bar chart: Single-stream decode throughput (greedy vs vendor-sampled), in tokens per second: NemoChonk (C=1) 97.5 greedy / 93.4 sampled; Qwen4-35B (C=1) 126.0 greedy / 117.5 sampled; Flash-Next (C=1) 81.1 greedy / 77.5 sampled; GLM-5.3 (C=1) 30.4 greedy / 28.4 sampled; DeepSeek-V4.1 (C=1) 33.7 greedy / 27.0 sampled. v0.53.0, Dec 22, 2026." font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif">
-<title>Grouped bar chart: Single-stream decode throughput (greedy vs vendor-sampled), in tokens per second: NemoChonk (C=1) 97.5 greedy / 93.4 sampled; Qwen4-35B (C=1) 126.0 greedy / 117.5 sampled; Flash-Next (C=1) 81.1 greedy / 77.5 sampled; GLM-5.3 (C=1) 30.4 greedy / 28.4 sampled; DeepSeek-V4.1 (C=1) 33.7 greedy / 27.0 sampled. v0.53.0, Dec 22, 2026.</title>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 480 336" width="480" height="336" role="img" aria-label="Grouped bar chart: Single-stream decode throughput (greedy vs vendor-sampled), in tokens per second: NemoChonk (C=1) 91.6 greedy / 84.9 sampled; Qwen4-35B (C=1) 126.2 greedy / 117.9 sampled; Flash-Next (C=1) 81.2 greedy / 77.7 sampled; GLM-5.3 (C=1) 30.7 greedy / 29.9 sampled; DeepSeek-V4.1 (C=1) 36.3 greedy / 27.7 sampled. v0.58.2, Dec 25, 2026." font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif">
+<title>Grouped bar chart: Single-stream decode throughput (greedy vs vendor-sampled), in tokens per second: NemoChonk (C=1) 91.6 greedy / 84.9 sampled; Qwen4-35B (C=1) 126.2 greedy / 117.9 sampled; Flash-Next (C=1) 81.2 greedy / 77.7 sampled; GLM-5.3 (C=1) 30.7 greedy / 29.9 sampled; DeepSeek-V4.1 (C=1) 36.3 greedy / 27.7 sampled. v0.58.2, Dec 25, 2026.</title>
 <rect x="0.5" y="0.5" width="479" height="335" rx="6" fill="#0d1117" stroke="#30363d"/>
 <text x="16" y="27" font-size="16" font-weight="600" fill="#e6edf3">Single-stream decode: greedy vs sampled</text>
 <text x="464" y="27" font-size="14" text-anchor="end" fill="#9198a1">tok/s</text>
-<text x="16" y="46" font-size="13.5" fill="#9198a1">v0.53.0 · Dec 22, 2026 · ROCm 10.2 · performance</text>
+<text x="16" y="46" font-size="13.5" fill="#9198a1">v0.58.2 · Dec 25, 2026 · ROCm 10.2 · performance</text>
 <rect x="16.0" y="57" width="11" height="11" rx="2" fill="#f0875a"/>
 <text x="32.0" y="67" font-size="13" fill="#e6edf3">Greedy (T=0)</text>
 <rect x="141.2" y="57" width="11" height="11" rx="2" fill="#a5b8cb"/>
@@ -17,28 +17,28 @@
 <line x1="420.0" y1="82" x2="420.0" y2="302" stroke="#21262d" stroke-width="1"/>
 <text x="420.0" y="321" font-size="13" text-anchor="middle" fill="#9198a1">150</text>
 <text x="156" y="108.5" font-size="13" font-weight="600" text-anchor="end" fill="#e6edf3">NemoChonk (C=1)</text>
-<rect x="166" y="89.5" width="165.1" height="13.0" rx="2" fill="#f0875a"/>
-<text x="337.1" y="100.3" font-size="12.5" font-weight="600" fill="#e6edf3">97.5</text>
-<rect x="166" y="105.5" width="158.1" height="13.0" rx="2" fill="#a5b8cb"/>
-<text x="330.1" y="116.3" font-size="12.5" font-weight="600" fill="#e6edf3">93.4</text>
+<rect x="166" y="89.5" width="155.1" height="13.0" rx="2" fill="#f0875a"/>
+<text x="327.1" y="100.3" font-size="12.5" font-weight="600" fill="#e6edf3">91.6</text>
+<rect x="166" y="105.5" width="143.8" height="13.0" rx="2" fill="#a5b8cb"/>
+<text x="315.8" y="116.3" font-size="12.5" font-weight="600" fill="#e6edf3">84.9</text>
 <text x="156" y="152.5" font-size="13" font-weight="600" text-anchor="end" fill="#e6edf3">Qwen4-35B (C=1)</text>
-<rect x="166" y="133.5" width="213.4" height="13.0" rx="2" fill="#f0875a"/>
-<text x="385.4" y="144.3" font-size="12.5" font-weight="600" fill="#e6edf3">126.0</text>
-<rect x="166" y="149.5" width="198.9" height="13.0" rx="2" fill="#a5b8cb"/>
-<text x="370.9" y="160.3" font-size="12.5" font-weight="600" fill="#e6edf3">117.5</text>
+<rect x="166" y="133.5" width="213.7" height="13.0" rx="2" fill="#f0875a"/>
+<text x="385.7" y="144.3" font-size="12.5" font-weight="600" fill="#e6edf3">126.2</text>
+<rect x="166" y="149.5" width="199.6" height="13.0" rx="2" fill="#a5b8cb"/>
+<text x="371.6" y="160.3" font-size="12.5" font-weight="600" fill="#e6edf3">117.9</text>
 <text x="156" y="196.5" font-size="13" font-weight="600" text-anchor="end" fill="#e6edf3">Flash-Next (C=1)</text>
-<rect x="166" y="177.5" width="137.3" height="13.0" rx="2" fill="#f0875a"/>
-<text x="309.3" y="188.3" font-size="12.5" font-weight="600" fill="#e6edf3">81.1</text>
-<rect x="166" y="193.5" width="131.2" height="13.0" rx="2" fill="#a5b8cb"/>
-<text x="303.2" y="204.3" font-size="12.5" font-weight="600" fill="#e6edf3">77.5</text>
+<rect x="166" y="177.5" width="137.4" height="13.0" rx="2" fill="#f0875a"/>
+<text x="309.4" y="188.3" font-size="12.5" font-weight="600" fill="#e6edf3">81.2</text>
+<rect x="166" y="193.5" width="131.6" height="13.0" rx="2" fill="#a5b8cb"/>
+<text x="303.6" y="204.3" font-size="12.5" font-weight="600" fill="#e6edf3">77.7</text>
 <text x="156" y="240.5" font-size="13" font-weight="600" text-anchor="end" fill="#e6edf3">GLM-5.3 (C=1)</text>
-<rect x="166" y="221.5" width="51.5" height="13.0" rx="2" fill="#f0875a"/>
-<text x="223.5" y="232.3" font-size="12.5" font-weight="600" fill="#e6edf3">30.4</text>
-<rect x="166" y="237.5" width="48.1" height="13.0" rx="2" fill="#a5b8cb"/>
-<text x="220.1" y="248.3" font-size="12.5" font-weight="600" fill="#e6edf3">28.4</text>
+<rect x="166" y="221.5" width="51.9" height="13.0" rx="2" fill="#f0875a"/>
+<text x="223.9" y="232.3" font-size="12.5" font-weight="600" fill="#e6edf3">30.7</text>
+<rect x="166" y="237.5" width="50.6" height="13.0" rx="2" fill="#a5b8cb"/>
+<text x="222.6" y="248.3" font-size="12.5" font-weight="600" fill="#e6edf3">29.9</text>
 <text x="156" y="284.5" font-size="13" font-weight="600" text-anchor="end" fill="#e6edf3">DeepSeek-V4.1 (C=1)</text>
-<rect x="166" y="265.5" width="57.0" height="13.0" rx="2" fill="#f0875a"/>
-<text x="229.0" y="276.3" font-size="12.5" font-weight="600" fill="#e6edf3">33.7</text>
-<rect x="166" y="281.5" width="45.7" height="13.0" rx="2" fill="#a5b8cb"/>
-<text x="217.7" y="292.3" font-size="12.5" font-weight="600" fill="#e6edf3">27.0</text>
+<rect x="166" y="265.5" width="61.4" height="13.0" rx="2" fill="#f0875a"/>
+<text x="233.4" y="276.3" font-size="12.5" font-weight="600" fill="#e6edf3">36.3</text>
+<rect x="166" y="281.5" width="46.8" height="13.0" rx="2" fill="#a5b8cb"/>
+<text x="218.8" y="292.3" font-size="12.5" font-weight="600" fill="#e6edf3">27.7</text>
 </svg>

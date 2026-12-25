@@ -1,0 +1,20 @@
+# Deterministic ast-grep code-slop rules for Crucible.
+# Enforced via tools/ci/slop_ratchet.py against tools/ci/slop_rules/baseline.json.
+ruleDirs:
+  - rules
+testConfigs:
+  - testDir: rule-tests
+languageGlobs:
+  cpp:
+    - "*.h"
+    - "*.hpp"
+    - "*.hh"
+    - "*.cpp"
+    - "*.cc"
+    - "*.cxx"
+    - "*.hip"
+    - "*.cuh"
+    - "*.inc"
+  bash:
+    - "*.sh"
+    - "*.bash"
