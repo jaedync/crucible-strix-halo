@@ -1603,6 +1603,33 @@ static void RunPluginTurnEndMode(const crucible_plugin_v1_t& vt, const std::stri
   CHECK(FindCachedTokensLine(lines, iso_s) == 0);
   send(R"({"op":"close","request_id":36})");
 
+  // Identical histories and keyed draws must agree within a batch, even when fast and exact logits differ.
+  if (use_dflash && !use_tree) {
+    const size_t start = lines.size();
+    for (int id : {40, 41}) {
+      send(R"({"op":"open","request_id":)" + std::to_string(id) + R"(,"request":{"ids":)" + FmtIntList(p1) +
+           R"(,"max_tokens":12,"spec":4,"temperature":0.8,"top_k":16,"top_p":0.95,"seed":42,)"
+           R"("stop_ids":[],"cache_control":"bypass"}})");
+      prefill_all(id, p1.size());
+    }
+    for (int it = 0; it < 12 && !SawDoneFor(lines, start, 40); ++it) {
+      const size_t before = lines.size();
+      send(R"({"op":"verify_step","request_ids":[40,41]})");
+      CHECK(CollectEventTokensFor(lines, before, 40) == CollectEventTokensFor(lines, before, 41));
+      CHECK(SawDoneFor(lines, before, 40) == SawDoneFor(lines, before, 41));
+    }
+    const auto tokens = CollectEventTokensFor(lines, start, 40);
+    CHECK(tokens.size() == 12 && tokens == CollectEventTokensFor(lines, start, 41));
+    CHECK(SawDoneFor(lines, start, 40) && SawDoneFor(lines, start, 41));
+    // A plain AR fallback would also produce matching tokens.
+    int verified = 0;
+    for (size_t i = start; i < lines.size(); ++i) {
+      int steps = 0;
+      if (ParseJsonIntField(lines[i], "\"spec_steps\":", steps) && steps > 0) ++verified;
+    }
+    CHECK(verified == 2);
+  }
+
   send(R"({"op":"shutdown"})");
   CHECK(vt.serve_stop(srv, &exit_code) == CRUCIBLE_OK);
   CHECK(exit_code == 0);
