@@ -27,6 +27,14 @@ fn chat_body(extra: &str) -> Value {
     pyjson::loads(&base).expect("valid test json")
 }
 
+/// A request that leaves enable_thinking to the server default. Under auto room, only this one can skip its thinking.
+fn default_thinking_body(extra: &str) -> Value {
+    let mut body = chat_body(extra);
+    let Value::Dict(fields) = &mut body else { panic!("expected an object") };
+    fields.shift_remove("enable_thinking").expect("chat_body sets it");
+    body
+}
+
 fn vendor_thinking_defaults(preset: &str) -> ServerDefaults {
     ServerDefaults {
         temperature: 1.0,
@@ -321,13 +329,15 @@ fn skipping_thinking_resolves_null_fields_again_and_keeps_explicit_values() {
     }));
     let mut o = ValidateOptions::new("crucible");
     o.defaults = defaults.clone();
+    o.default_thinking = true;
     let opts = ServiceOptions { min_thinking_tokens: 100, defaults, ..ServiceOptions::default() };
     let mut tokenizer = FakeTokenizer::new(vec![1, 2]);
     tokenizer.has = vec!["think_close_ids"];
     let backend = FakeBackend::new(Value::Int(128));
     let service = Service::new(Arc::new(backend), Arc::new(tokenizer), opts, None, None, Arc::new(StderrLog));
     for temp in ["null", "0.6"] {
-        let req = validate_request(&chat_body(&format!(r#", "temperature":{temp}, "top_p":null"#)), "chat", &o).unwrap();
+        let body = default_thinking_body(&format!(r#", "temperature":{temp}, "top_p":null"#));
+        let req = validate_request(&body, "chat", &o).unwrap();
         assert_eq!(req.output_sampling.is_some(), temp == "null");
         let (planned, _, _) = service.plan(&req).unwrap();
         assert!(!planned.enable_thinking);
@@ -344,6 +354,7 @@ fn skipped_thinking_rebases_omitted_tool_fields_without_losing_explicit_values()
         Some(Box::new(ServerDefaults { temperature: 0.3, top_p: 0.6, top_k: 12, ..Default::default() }));
     let mut opts = ValidateOptions::new("crucible");
     opts.defaults = defaults.clone();
+    opts.default_thinking = true;
     let mut tokenizer = FakeTokenizer::new(vec![1, 2]);
     tokenizer.has = vec!["think_close_ids"];
     let service = Service::new(
@@ -355,7 +366,7 @@ fn skipped_thinking_rebases_omitted_tool_fields_without_losing_explicit_values()
         Arc::new(StderrLog),
     );
     let req = validate_request(
-        &chat_body(r#", "tool_sampling": {"temperature":0.7, "top_p":null, "presence_penalty":1.5}"#),
+        &default_thinking_body(r#", "tool_sampling": {"temperature":0.7, "top_p":null, "presence_penalty":1.5}"#),
         "chat",
         &opts,
     )
@@ -373,7 +384,7 @@ fn skipped_thinking_rebases_omitted_tool_fields_without_losing_explicit_values()
 
     // A partial explicit output object still inherits the new base values. The tool inherits those in turn.
     let req = validate_request(
-        &chat_body(r#", "output_sampling": {"temperature":1.0}, "tool_sampling": {"top_k":20}"#),
+        &default_thinking_body(r#", "output_sampling": {"temperature":1.0}, "tool_sampling": {"top_k":20}"#),
         "chat",
         &opts,
     )
@@ -405,17 +416,24 @@ fn skips_thinking_clears_preset_output_sampling_but_keeps_explicit() {
     );
     let mut v_opts = ValidateOptions::new("crucible");
     v_opts.defaults = vendor_thinking_defaults("vendor-non-thinking");
-    let preset_req = validate_request(&chat_body(""), "chat", &v_opts).unwrap();
+    v_opts.default_thinking = true;
+    let preset_req = validate_request(&default_thinking_body(""), "chat", &v_opts).unwrap();
     assert!(preset_req.output_sampling.is_some() && !preset_req.supplied_output_sampling);
     let (planned, _, _) = service.plan(&preset_req).unwrap();
     assert!(!planned.enable_thinking);
     assert!(planned.output_sampling.is_none());
 
-    let explicit_req = validate_request(&chat_body(r#", "output_sampling": {"temperature": 0.2}"#), "chat", &v_opts).unwrap();
+    let explicit_body = default_thinking_body(r#", "output_sampling": {"temperature": 0.2}"#);
+    let explicit_req = validate_request(&explicit_body, "chat", &v_opts).unwrap();
     assert!(explicit_req.supplied_output_sampling);
     let (planned_explicit, _, _) = service.plan(&explicit_req).unwrap();
     assert!(!planned_explicit.enable_thinking);
     assert_eq!(planned_explicit.output_sampling.as_ref().unwrap().temperature, 0.2);
+
+    // The client asked for thinking itself, so the same small max_tokens keeps the thinking and its output sampling.
+    let asked = validate_request(&chat_body(""), "chat", &v_opts).unwrap();
+    let (planned_asked, _, _) = service.plan(&asked).unwrap();
+    assert!(planned_asked.enable_thinking && planned_asked.output_sampling.is_some());
 }
 
 #[test]

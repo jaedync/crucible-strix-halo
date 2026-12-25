@@ -15,6 +15,8 @@
 
 namespace crucible::sampling {
 
+inline constexpr int kDryMaxMatches = 4;
+
 struct Options {
   double temperature = 0;
   int top_k = 0;
@@ -32,6 +34,10 @@ struct Options {
   int dry_allowed_length = 8;
   int dry_range = 1024;
   double dry_penalty_cap = 12.0;
+  // The same token must have followed the same context this many times before it gets a penalty.
+  int dry_min_matches = 1;
+  // The last dry_allowed_length tokens need this many different IDs. Number grids and padding have fewer.
+  int dry_min_distinct = 1;
 
   bool operator==(const Options&) const = default;
   bool BasePenalized() const { return presence_penalty != 0 || frequency_penalty != 0 || repetition_penalty != 1; }
@@ -57,6 +63,8 @@ struct Options {
     if (dry_range < 0 || dry_range > 8192) return "dry_range must be in [0, 8192]";
     if (!std::isfinite(dry_penalty_cap) || dry_penalty_cap < 0 || dry_penalty_cap > 64)
       return "dry_penalty_cap must be in [0, 64]";
+    if (dry_min_matches < 1 || dry_min_matches > kDryMaxMatches) return "dry_min_matches must be in [1, 4]";
+    if (dry_min_distinct < 1 || dry_min_distinct > 64) return "dry_min_distinct must be in [1, 64]";
     return {};
   }
 };
