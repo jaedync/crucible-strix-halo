@@ -833,6 +833,8 @@ class MuseGlimmerGpuSession final : public muse_glimmer::MuseSessionBase {
             ws_, n_total, vocab, stride, seeds.data(), positions.data(), temps.data(), any_sampled, stream_.handle);
       } else {
         // Strip any LM head padding and synchronize once for the whole batch.
+        // Reserve once on first use so vector growth stays within the UMA estimate.
+        host_verify_logits_.reserve(verify_stagings_.size() * block * vocab);
         host_verify_logits_.resize(size_t(n_total) * vocab);
         const size_t width = size_t(vocab) * sizeof(float);
         HIP_OK(hipMemcpy2DAsync(host_verify_logits_.data(), width, ws_.logits, size_t(stride) * sizeof(float),

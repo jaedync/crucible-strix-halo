@@ -213,8 +213,8 @@ pub fn muse_glimmer_stream_bytes(cfg: &super::formats::MuseGlimmerConfig, ctx: i
     swa.saturating_add(full)
 }
 
-/// GPU workspace + FP16 prefill expansion tile (+ optional DFlash2 drafter weights, taps, workspace,
-/// and verify stagings) matching `engine/model/muse_glimmer/gpu_state.h` and `engine/ffi/muse_glimmer_ffi.hip`.
+/// GPU workspace and FP16 prefill expansion tile, plus optional DFlash2 weights, taps, workspace,
+/// host logits and verify stagings. Matches `engine/model/muse_glimmer/gpu_state.h` and `engine/ffi/muse_glimmer_ffi.hip`.
 pub fn muse_glimmer_workspace_bytes(
     cfg: &super::formats::MuseGlimmerConfig,
     streams: i64,
@@ -1167,6 +1167,18 @@ mod tests {
     const GIB: i64 = 1 << 30;
 
     use proptest::prelude::*;
+
+    #[test]
+    fn muse_glimmer_host_logits_use_unpadded_vocab_only_for_batched_dflash() {
+        let cfg = crate::cli::formats::MuseGlimmerConfig::model_15_30b();
+        // One extra token leaves the padded device stride unchanged, isolating the host copy.
+        let mut wider = cfg.clone();
+        wider.vocab_size += 1;
+        for (streams, dflash, rows) in [(8, false, 0), (1, true, 0), (2, true, 32), (8, true, 128), (9, true, 128)] {
+            let workspace = |c| muse_glimmer_workspace_bytes(c, streams, 2048, dflash);
+            assert_eq!(workspace(&wider) - workspace(&cfg), rows * 4);
+        }
+    }
 
     proptest! {
         #[test]

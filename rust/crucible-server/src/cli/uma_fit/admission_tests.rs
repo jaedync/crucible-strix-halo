@@ -287,13 +287,13 @@ fn muse_glimmer_auto_fit_measures_dense_and_packed_assistants() {
     };
     let file = draft.0.join("model.safetensors");
     for (dtype, bits, limit) in [
-        ("BF16", 16, 38_820_477),
-        ("F32", 16, 38_820_477),
-        ("F16", 16, 38_820_477),
-        ("BF16", 8, 36_325_695),
-        ("BF16", 6, 35_701_695),
-        ("F16", 4, 35_077_695),
-        ("BF16", 3, 34_765_695),
+        ("BF16", 16, 38_921_501),
+        ("F32", 16, 38_921_501),
+        ("F16", 16, 38_921_501),
+        ("BF16", 8, 36_426_719),
+        ("BF16", 6, 35_802_719),
+        ("F16", 4, 35_178_719),
+        ("BF16", 3, 34_866_719),
     ] {
         let f = muse_pack(&file, dtype, bits);
         prepare(limit).unwrap();
