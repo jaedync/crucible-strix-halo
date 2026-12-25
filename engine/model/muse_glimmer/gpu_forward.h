@@ -411,6 +411,7 @@ inline void EnqueueMuseForwardSingle(
   if (taps.rows && R > taps.capacity) {
     throw std::out_of_range("muse_glimmer: DFlash tap buffer capacity exceeded");
   }
+  ws.pass_wait.Begin(R >= crucible::runtime::kLongPassMinRows);
   const int pos0 = st.pos;
   int max_depth = R - 1;
   if (tree) {
@@ -513,6 +514,8 @@ inline std::vector<float> ForwardTokensGpu(
     const dflash::TreePaths* tree = nullptr, bool force_exact = false,
     MuseForwardGraphs* graphs = nullptr) {
   EnqueueMuseForwardSingle(dw, tokens, st, ws, bf16_act, stream, logits_mode, stage, taps, tree, force_exact, graphs);
+  // Sleep before sync or pageable D2H copy on long prompt passes so the CPU yields package power to the GPU.
+  ws.pass_wait.Sleep(stream);
   if (logits_mode == ForwardLogitsMode::kSkipLogits) {
     HIP_OK(hipStreamSynchronize(stream));
     return {};
@@ -649,6 +652,7 @@ inline void EnqueueMuseForwardSlots(
   if (taps.rows && R > taps.capacity) {
     throw std::out_of_range("muse_glimmer: DFlash tap buffer capacity exceeded");
   }
+  ws.pass_wait.Begin(R >= crucible::runtime::kLongPassMinRows);
   const KvFormat fmt = slots[0]->kv_format;
   SlotMeta8 meta{};
   for (int b = 0; b < B; ++b) {

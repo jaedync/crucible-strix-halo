@@ -1143,8 +1143,11 @@ inline bool RunMoeSublayerGpu(const Glm5NextGeometry& g, const Glm5NextDeviceMoe
 
   // Dense FP32 fallback (for non-EXL3 synthetic tests).
   std::vector<int> h_ids(static_cast<size_t>(T) * static_cast<size_t>(K));
-  HIP_OK(hipMemcpyAsync(h_ids.data(), ws.topk_ids, h_ids.size() * sizeof(int), hipMemcpyDeviceToHost, stream));
-  HIP_OK(hipStreamSynchronize(stream));
+  {
+    const crucible::runtime::PassWait<crucible::runtime::StreamEvent>::Pause wait_pause(ws.pass_wait, stream);
+    HIP_OK(hipMemcpyAsync(h_ids.data(), ws.topk_ids, h_ids.size() * sizeof(int), hipMemcpyDeviceToHost, stream));
+    HIP_OK(hipStreamSynchronize(stream));
+  }
   float* d_routed = nullptr;
   HIP_OK(hipMalloc(&d_routed, CheckedMul3(static_cast<size_t>(T), static_cast<size_t>(K), static_cast<size_t>(H)) *
                                   sizeof(float)));
@@ -2514,6 +2517,7 @@ inline void Glm5NextForwardTokensCoreGpu(const Glm5NextDeviceWeights& dw, const 
   const bool can_use_graph = (use_dev_pos && all_moe_exl3 && (!abl.Active() || abl.stock_mask == 0));
 #endif
   hipStream_t exec_stream = can_use_graph ? (stream ? stream : ws.EnsureGraphStream()) : stream;
+  ws.pass_wait.Begin(T >= crucible::runtime::kLongPassMinRows);
 
   if (warm_mtp && pos0 > 0 && !dw.mtp_layers.empty() && !st.mtp_mla.empty()) {
     HIP_OK(hipMemcpyAsync(ws.prev_last_hidden, st.last_hidden, static_cast<size_t>(H) * sizeof(float),
@@ -2733,6 +2737,10 @@ inline void Glm5NextForwardTokensCoreGpu(const Glm5NextDeviceWeights& dw, const 
     out_argmax->resize(static_cast<size_t>(logit_rows));
     hipLaunchKernelGGL(Glm5NextArgmaxRowsKernel, dim3(static_cast<unsigned>(logit_rows)), dim3(256), 0, exec_stream,
                        ws.logits, logit_rows, g.vocab_size, ws.d_argmax, nullptr);
+  }
+  // Sleep before pageable D2H copies so ROCr does not spin-wait on the long pass inside hipMemcpyAsync.
+  if (out_argmax || out_logits) ws.pass_wait.Sleep(exec_stream);
+  if (out_argmax) {
     HIP_OK(hipMemcpyAsync(out_argmax->data(), ws.d_argmax, out_argmax->size() * sizeof(int), hipMemcpyDeviceToHost,
                           exec_stream));
   }
@@ -2744,9 +2752,11 @@ inline void Glm5NextForwardTokensCoreGpu(const Glm5NextDeviceWeights& dw, const 
 
   if (warm_mtp && !dw.mtp_layers.empty() && !st.mtp_mla.empty()) {
     prof.Start();
+    int warmed_rows = 0;
     if (pos0 > 0 && st.mtp_warmed_pos <= pos0 - 1) {
       detail::RunMtpWarmBatchGpu(dw, st, ws.prev_last_hidden, &tokens[0], 1, pos0 - 1, ws, exec_stream);
       st.mtp_warmed_pos = pos0;
+      warmed_rows += 1;
     }
     if (T > 1) {
       const int start_t = std::max(1, st.mtp_warmed_pos - pos0 + 1);
@@ -2756,11 +2766,14 @@ inline void Glm5NextForwardTokensCoreGpu(const Glm5NextDeviceWeights& dw, const 
                                    ws.mtp_trunk_h + static_cast<size_t>(start_t - 1) * static_cast<size_t>(H),
                                    tokens.data() + start_t, n_warm, pos0 + start_t - 1, ws, exec_stream);
         st.mtp_warmed_pos = pos0 + T - 1;
+        warmed_rows += n_warm;
       }
     }
+    if (warmed_rows >= crucible::runtime::kLongPassMinRows) ws.pass_wait.Begin(true);
     prof.Stop(prof.mtp_ms);
   }
 
+  ws.pass_wait.Sleep(exec_stream);
   HIP_OK(hipStreamSynchronize(exec_stream));
   prof.Print("Forward", T, pos0);
   st.pos += T;
@@ -2812,6 +2825,7 @@ inline void Glm5NextForwardBatchedDecodeCoreGpu(const Glm5NextDeviceWeights& dw,
   if (B > ws.max_r || B > ws.max_logit_rows || B > ws.streams_f32_rows) {
     throw std::invalid_argument("glm5_next batched decode: batch size exceeds workspace limits");
   }
+  ws.pass_wait.Begin(false);
   const auto& g = dw.cfg.geom;
   for (int b = 0; b < B; ++b) {
     if (!states[static_cast<size_t>(b)] || states[static_cast<size_t>(b)]->pos + 1 > states[static_cast<size_t>(b)]->max_ctx) {
@@ -3225,6 +3239,7 @@ inline void Glm5NextForwardBatchedVerifyCoreGpu(
   if (T_tot > ws.max_r || T_tot > ws.max_logit_rows || T_tot > ws.streams_f32_rows) {
     throw std::invalid_argument("glm5_next batched verify: total rows exceed workspace limits");
   }
+  ws.pass_wait.Begin(T_tot >= crucible::runtime::kLongPassMinRows);
 
   const int H = g.hidden_size;
   const int M = g.mhc ? g.hc_mult : 1;
@@ -3763,6 +3778,9 @@ inline void Glm5NextForwardBatchedVerifyCoreGpu(
     out_argmax->resize(static_cast<size_t>(T_tot));
     hipLaunchKernelGGL(Glm5NextArgmaxRowsKernel, dim3(static_cast<unsigned>(T_tot)), dim3(256), 0, stream, ws.logits,
                        T_tot, g.vocab_size, ws.d_argmax, nullptr);
+  }
+  ws.pass_wait.Sleep(stream);
+  if (out_argmax) {
     HIP_OK(hipMemcpyAsync(out_argmax->data(), ws.d_argmax, out_argmax->size() * sizeof(int), hipMemcpyDeviceToHost,
                           stream));
   }

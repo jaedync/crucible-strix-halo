@@ -503,6 +503,7 @@ inline std::vector<float> ForwardSlotBatchGpu(
     ForwardLogitsMode logits_mode = ForwardLogitsMode::kAllRows, DFlashTapBuffer capture = {},
     crucible::FamilyAblationPass abl = {}) {
   const int n_slots = ValidateSlotBatch(dw, tokens, slots, ws, bf16_act_rounding, logits_mode, capture);
+  ws.pass_wait.Begin(false);
   if (n_slots == 1) {
     // A one-slot batch is a plain decode step.
     return ForwardTokensGpu(dw, tokens, *slots[0], ws, bf16_act_rounding, nullptr, stream, logits_mode, 0, nullptr,

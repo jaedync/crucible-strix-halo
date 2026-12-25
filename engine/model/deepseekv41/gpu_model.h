@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "../../gfx1151/common.h"
+#include "../../runtime/pass_wait.h"
 #include "../../switches.h"
 #include "cpu_ref.h"
 #include "dspark.h"
@@ -914,7 +915,8 @@ inline void RunDeviceMoeSublayer(const Dsv41DeviceLinear& gate_proj, const float
                                  float* sub_out, hipStream_t stream, Dsv41PhaseProfiler* prof = nullptr,
                                  int route_skip = 0, int denom_k = 0, int native_k = 0,
                                  const Dsv41RowMoeRouteArgs* mixed_routes = nullptr,
-                                 Dsv41ExpertStore* expert_store = nullptr, int expert_layer = -1) {
+                                 Dsv41ExpertStore* expert_store = nullptr, int expert_layer = -1,
+                                 crucible::runtime::PassWait<crucible::runtime::StreamEvent>* pass_wait = nullptr) {
   const int H = g.hidden_size;
   const int I = g.moe_intermediate_size;
   if (rows <= route_skip || topk <= 0) return;
@@ -987,8 +989,14 @@ inline void RunDeviceMoeSublayer(const Dsv41DeviceLinear& gate_proj, const float
     if (expert_store != nullptr) {
       const size_t n_ids = static_cast<size_t>(total_slots);
       std::vector<int> host_ids(n_ids);
-      HIP_OK(hipMemcpyAsync(host_ids.data(), ws.moe_topk_ids, n_ids * sizeof(int), hipMemcpyDeviceToHost, stream));
-      HIP_OK(hipStreamSynchronize(stream));
+      if (pass_wait) {
+        const crucible::runtime::PassWait<crucible::runtime::StreamEvent>::Pause wait_pause(*pass_wait, stream);
+        HIP_OK(hipMemcpyAsync(host_ids.data(), ws.moe_topk_ids, n_ids * sizeof(int), hipMemcpyDeviceToHost, stream));
+        HIP_OK(hipStreamSynchronize(stream));
+      } else {
+        HIP_OK(hipMemcpyAsync(host_ids.data(), ws.moe_topk_ids, n_ids * sizeof(int), hipMemcpyDeviceToHost, stream));
+        HIP_OK(hipStreamSynchronize(stream));
+      }
       expert_store->PrepareLayer(expert_layer, host_ids, stream);
     }
 
@@ -1004,9 +1012,16 @@ inline void RunDeviceMoeSublayer(const Dsv41DeviceLinear& gate_proj, const float
     std::vector<int> h_mixed_ids;
     if (is_mixed) {
       h_mixed_ids.resize(static_cast<size_t>(total_slots), -1);
-      HIP_OK(hipMemcpyAsync(h_mixed_ids.data(), ws.moe_topk_ids, static_cast<size_t>(total_slots) * sizeof(int),
-                            hipMemcpyDeviceToHost, stream));
-      HIP_OK(hipStreamSynchronize(stream));
+      if (pass_wait) {
+        const crucible::runtime::PassWait<crucible::runtime::StreamEvent>::Pause wait_pause(*pass_wait, stream);
+        HIP_OK(hipMemcpyAsync(h_mixed_ids.data(), ws.moe_topk_ids, static_cast<size_t>(total_slots) * sizeof(int),
+                              hipMemcpyDeviceToHost, stream));
+        HIP_OK(hipStreamSynchronize(stream));
+      } else {
+        HIP_OK(hipMemcpyAsync(h_mixed_ids.data(), ws.moe_topk_ids, static_cast<size_t>(total_slots) * sizeof(int),
+                              hipMemcpyDeviceToHost, stream));
+        HIP_OK(hipStreamSynchronize(stream));
+      }
     }
     // 2. Routed experts w1, w3 -> SwiGLU -> w2.
     if (prof) prof->StartGpu(stream);
@@ -1428,6 +1443,7 @@ class DeepseekV41GpuModel {
         (plan.begin && (end_pos > prompt_tokens || (compute_logits && end_pos != prompt_tokens)))) {
       throw std::invalid_argument("deepseek_v41 gpu_model: inconsistent prefill boundary");
     }
+    pass_wait_.Begin(seqlen >= crucible::runtime::kLongPassMinRows);
     if (end_pos > st.max_seq_len || end_pos > ws_.max_seq_len) {
       throw std::out_of_range("deepseek_v41 gpu_model: sequence exceeds max_seq_len");
     }
@@ -1557,6 +1573,7 @@ class DeepseekV41GpuModel {
     if (!compute_logits) {
       // Without a logits copy, the last layer can still use the shared workspace
       // after the session releases its lock and reports the completed cursor.
+      pass_wait_.Sleep(stream);
       HIP_OK(hipStreamSynchronize(stream));
       if (prof_ptr) {
         const double wall_ms = gpu_detail::Dsv41PhaseProfiler::NowMs() - wall_t0;
@@ -1579,6 +1596,7 @@ class DeepseekV41GpuModel {
     for (int r0 = 0; r0 < out_rows; r0 += lm_chunk) {
       const int rc = std::min(lm_chunk, out_rows - r0);
       if (!capture) ProjectHead(r0, rc, exact_mode, stream, screen_blocks);
+      pass_wait_.Sleep(stream);
       const size_t n_elems = static_cast<size_t>(rc) * static_cast<size_t>(g.vocab_size);
       HIP_OK(hipMemcpyWithStream(host_logits.data() + static_cast<size_t>(r0) * static_cast<size_t>(g.vocab_size),
                                  ws_.logits, n_elems * sizeof(float), hipMemcpyDeviceToHost, stream));
@@ -1705,6 +1723,7 @@ class DeepseekV41GpuModel {
     if (st.mtp_pos + n_rows > st.max_seq_len || st.mtp_pos + n_rows > ws_.max_seq_len) {
       throw std::out_of_range("deepseek_v41 gpu_model: DSpark UpdateKv exceeds max_seq_len");
     }
+    pass_wait_.Begin(n_rows >= crucible::runtime::kLongPassMinRows);
 
     hipLaunchKernelGGL(Dsv41SetSeqIntsKernel, dim3(static_cast<unsigned>((n_rows + 255) / 256)), dim3(256), 0, stream,
                        ws_.d_positions, n_rows, st.mtp_pos, 1, 0);
@@ -1732,6 +1751,7 @@ class DeepseekV41GpuModel {
       gpu_detail::CheckLaunch("DsparkRingWrite");
     }
     st.mtp_pos += n_rows;
+    pass_wait_.Sleep(stream);
     if (prof_.enabled) {
       HIP_OK(hipStreamSynchronize(stream));
       std::fprintf(stderr, "[DSV41_PROF] op=dspark_kv rows=%d wall=%.2f\n", n_rows,
@@ -1746,6 +1766,7 @@ class DeepseekV41GpuModel {
     if (!w_->dspark.loaded) return prop;
     const double t0 = prof_.enabled ? gpu_detail::Dsv41PhaseProfiler::NowMs() : 0.0;
     const DeepseekV41Geometry& g = w_->cfg.geom;
+    pass_wait_.Begin(false);
     const int B_blk = std::max(1, g.dspark_block_size);
     const int k_cap = (max_drafts > 0) ? std::min(max_drafts, B_blk) : B_blk;
     const int p0 = st.mtp_pos;
@@ -1899,6 +1920,7 @@ class DeepseekV41GpuModel {
     }
 
     // 0. Capture rollback snapshots and compute per-slot Engram hashes into one packed prefetch batch.
+    pass_wait_.Begin(total_rows >= crucible::runtime::kLongPassMinRows);
     const bool has_engram_tbl = !cfg.engram_layer_ids.empty() && engram_worker_.Active();
     std::vector<int64_t> all_engram_hashes;
     if (!cfg.engram_layer_ids.empty()) {
@@ -2028,7 +2050,8 @@ class DeepseekV41GpuModel {
                                        g.n_shared_experts > 0, g, gpu_detail::ScoringModeFromConfig(cfg.scoring_func),
                                        ws_.sub_in, nullptr, total_rows, exact_mode, ws_, ws_.sub_out, stream, nullptr,
                                        0, moe_denom_k, g.num_experts_per_tok,
-                                       uniform_route ? nullptr : &mixed_route_args, w_->expert_store.get(), layer_idx);
+                                       uniform_route ? nullptr : &mixed_route_args, w_->expert_store.get(), layer_idx,
+                                       &pass_wait_);
 
       hipLaunchKernelGGL(Dsv41HcPostResKernel, dim3(static_cast<unsigned>(total_rows * HC)), dim3(256), 0, stream,
                          ws_.sub_out, h_cur, ws_.ffn_post, ws_.ffn_comb, total_rows, HC, H, 1, h_nxt);
@@ -2072,6 +2095,7 @@ class DeepseekV41GpuModel {
       auto* dst_union = reinterpret_cast<float*>(ws_.post_tail_base);
       gpu_detail::RunDeviceLinear(w_->head, head_in, out_rows, /*round_bf16=*/false, exact_mode, ws_.exl3_xh_post,
                                   ws_.exl3_part_a, dst_union, stream, ws_.exl3_part_a_cap);
+      pass_wait_.Sleep(stream);
       HIP_OK(hipMemcpyWithStream(flat_logits.data(), dst_union, flat_logits.size() * sizeof(float),
                                  hipMemcpyDeviceToHost, stream));
     } else {
@@ -2087,6 +2111,7 @@ class DeepseekV41GpuModel {
                                       /*round_bf16=*/false, exact_mode, ws_.exl3_xh_post, ws_.exl3_part_a, ws_.logits,
                                       stream, ws_.exl3_part_a_cap);
         }
+        pass_wait_.Sleep(stream);
         const size_t n_elems = static_cast<size_t>(rc) * static_cast<size_t>(V);
         HIP_OK(hipMemcpyWithStream(flat_logits.data() + static_cast<size_t>(r0) * static_cast<size_t>(V), ws_.logits,
                                    n_elems * sizeof(float), hipMemcpyDeviceToHost, stream));
@@ -2261,6 +2286,7 @@ class DeepseekV41GpuModel {
     }
 
     const DeepseekV41Geometry& g = w_->cfg.geom;
+    pass_wait_.Begin(false);
     const int B_blk = std::max(1, g.dspark_block_size);
     const int V = g.vocab_size;
     const int H = g.hidden_size;
@@ -2833,7 +2859,7 @@ class DeepseekV41GpuModel {
                                        g.n_shared_experts > 0, g, gpu_detail::ScoringModeFromConfig(cfg.scoring_func),
                                        ws_.sub_in, d_img_ptr, seqlen, exact_mode, ws_, ws_.sub_out, stream, prof_ptr,
                                        route_skip, moe_denom_k, g.num_experts_per_tok, nullptr,
-                                       w_->expert_store.get(), layer_idx);
+                                       w_->expert_store.get(), layer_idx, &pass_wait_);
 
       if (prof_ptr) prof_ptr->StartGpu(stream);
       const int next_layer = layer_idx + 1;
@@ -3912,6 +3938,7 @@ class DeepseekV41GpuModel {
   const Dsv41DeviceWeights* w_ = nullptr;
   bool simulate_act_quant_ = true;
   Dsv41DeviceWorkspace ws_;
+  crucible::runtime::PassWait<crucible::runtime::StreamEvent> pass_wait_;
   EngramPrefetchWorker engram_worker_;
   gpu_detail::Dsv41PhaseProfiler prof_;
   Dsv41HeadScreen screen_;

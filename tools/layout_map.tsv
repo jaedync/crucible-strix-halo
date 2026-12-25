@@ -82,6 +82,7 @@ engine/draft_value.h	engine/runtime/draft_value.h	runtime	Value-aware draft leng
 engine/runtime/draft_accept.h	engine/runtime/draft_accept.h	runtime	Draft acceptance prior from the MTP margin (moved down from cli).	
 engine/runtime/dflash_tree.h	engine/runtime/dflash_tree.h	runtime	Shared DFlash2 and NemoChonk verification topology, ancestor paths and row compaction.	Tests: tests/dflash_tree_test.cpp.
 engine/runtime/dflash_accept.h	engine/runtime/dflash_accept.h	runtime	Shared linear and tree target verification and sparse rejection sampling.	Tests: tests/dflash_tree_test.cpp.
+engine/runtime/pass_wait.h	engine/runtime/pass_wait.h	runtime	Shared host sleep-wait for long prompt passes across all model plugins.	Leaf (tools/layout.py LEAVES); tests: tests/runtime/pass_wait_test.cc, tests/nemochonk/test_prompt_pass.cc.
 engine/runtime/dflash_lookup_greedy.h	engine/runtime/dflash_lookup_greedy.h	runtime	Greedy DFlash2 and prompt lookup decode loop shared by gen_cli.h and CPU property tests.	New file (tdlk-review M1); tests/dflash_lookup_prop_test.cpp.
 engine/runtime/draft_stop.h	engine/runtime/draft_stop.h	runtime	No draft row after a stop ID or past the token limit.	
 engine/runtime/gen_options.h	engine/runtime/gen_options.h	runtime	Generation options and draft selection rules (moved down from cli).	
@@ -613,7 +614,7 @@ engine/model/nemochonk/kernels/tree_layout.h	engine/model/nemochonk/kernels/tree
 engine/exl3/lin_fused.h	engine/exl3/lin_fused.h	exl3	Fused FrontTile mul1 decode and WMMA prefill.	Tests: tests/exl3_fronttile_k5_gpu_test.hip.
 engine/model/nemochonk/trunk_pack.h	engine/model/nemochonk/trunk_pack.h	model/nemochonk	Canonical Nano full-k54 sidecar layout and validation.	Tests: tests/nemochonk/test_trunk.cc.
 engine/model/nemochonk/final_rows.h	engine/model/nemochonk/final_rows.h	model/nemochonk	The rows of a prompt pass that the last layers do not compute.	Tests: tests/nemochonk/test_prompt_pass.cc.
-engine/model/nemochonk/pass_wait.h	engine/model/nemochonk/pass_wait.h	model/nemochonk	A host wait for a long prompt pass that sleeps between tests of the device.	Tests: tests/nemochonk/test_prompt_pass.cc, tests/nemochonk/test_native_tile.hip.
+engine/model/nemochonk/pass_wait.h	engine/model/nemochonk/pass_wait.h	model/nemochonk	Forwarding alias for engine/runtime/pass_wait.h to keep NemoChonk branches conflict-free.	Tests: tests/nemochonk/test_prompt_pass.cc, tests/nemochonk/test_native_tile.hip.
 engine/model/nemochonk/trunk_device.h	engine/model/nemochonk/trunk_device.h	model/nemochonk	Nano projection plan, device storage and output mapping.	Tests: tests/nemochonk/test_kld.hip.
 engine/model/nemochonk/trunk_panel.h	engine/model/nemochonk/trunk_panel.h	model/nemochonk	Exact FP16 WMMA prompt panels for full-k54 trunk sidecars.	Tests: tests/nemochonk/kernel_g64.hip.
 engine/model/muse_glimmer/README.md	engine/model/muse_glimmer/README.md	model/muse_glimmer	Module charter for Meta Muse-Glimmer-1.5-30B target and DFlash 2 drafter.	Tests: tests/muse_glimmer/.

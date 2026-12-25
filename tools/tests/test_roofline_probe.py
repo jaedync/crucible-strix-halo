@@ -121,15 +121,79 @@ def test_gpu_metrics_fields_and_unknown_layouts():
     raw = bytearray(rp.METRICS_SIZE)
     struct.pack_into("<HBB", raw, 0, rp.METRICS_SIZE, 3, 0)
     struct.pack_into("<2H", raw, 94, 60000, 7000)
-    struct.pack_into("<3I", raw, 124, 87500, 0, 24000)
-    struct.pack_into("<H", raw, 174, 2511)
+    struct.pack_into("<IH", raw, 112, 120500, 500)
+    struct.pack_into("<4I", raw, 120, 120500, 87500, 0, 24000)
+    struct.pack_into("<2H", raw, 174, 2511, 1100)
     struct.pack_into("<H", raw, 182, 2000)
+    struct.pack_into("<H", raw, 186, 4000)
     struct.pack_into("<5I", raw, 232, 1, 2, 3, 4, 5)
-    assert rp.parse_metrics(bytes(raw)) == dict(gfxclk=2511, gfx_w=87.5, cores_w=24.0, fclk=2000, dram_r=60000, dram_w=7000,
-                                                spl=1, fppt=2, sppt=3, thm_gfx=5)
+    got = rp.parse_metrics(bytes(raw))
+    assert got == dict(
+        gfxclk=2511, gfx_w=87.5, cores_w=24.0, fclk=2000, dram_r=60000, dram_w=7000,
+        spl=1, fppt=2, sppt=3, thm_gfx=5,
+        socket_w=120.5, apu_w=120.5, ipu_w=0.5, dgpu_w=0.0, soc_w=8.5,
+        socclk=1100, uclk=4000,
+    )
+    # Zeroed apu_mw omits derived soc_w rather than producing negative watts.
+    struct.pack_into("<I", raw, 120, 0)
+    assert rp.parse_metrics(bytes(raw))["soc_w"] is None
+    # Truncated buffer, wrong structure size, or unsupported format revision returns {}.
     assert rp.parse_metrics(bytes(raw[:100])) == {}
+    bad_size = bytearray(raw)
+    struct.pack_into("<H", bad_size, 0, 200)
+    assert rp.parse_metrics(bytes(bad_size)) == {}
     raw[2] = 2
     assert rp.parse_metrics(bytes(raw)) == {}
+
+
+def test_gpu_metrics_v3_0_power_rail_summary_and_formatting(tmp_path):
+    s1 = rp.Sample(
+        t=100, sclk=2800, ppt=120.0, temp=75.0, gfxclk=2750, gfx_w=85.0, cores_w=2.5,
+        fclk=2000, dram_r=50000, dram_w=6000, spl=10, fppt=20, sppt=30, thm_gfx=0,
+        socket_w=120.0, apu_w=120.0, ipu_w=0.0, dgpu_w=0.0, soc_w=32.5, socclk=1200, uclk=4000,
+    )
+    s2 = rp.Sample(
+        t=200, sclk=2850, ppt=121.0, temp=76.0, gfxclk=2800, gfx_w=88.0, cores_w=1.5,
+        fclk=2000, dram_r=52000, dram_w=6500, spl=15, fppt=22, sppt=30, thm_gfx=0,
+        socket_w=120.5, apu_w=120.5, ipu_w=0.0, dgpu_w=0.0, soc_w=31.0, socclk=1200, uclk=4000,
+    )
+    summary = rp.summarize([s1, s2], 100, 200)
+    assert summary["socket_w_mean"] == pytest.approx(120.25)
+    assert summary["apu_w_mean"] == pytest.approx(120.25)
+    assert summary["gfx_w_mean"] == pytest.approx(86.5)
+    assert summary["soc_w_mean"] == pytest.approx(31.75)
+    assert summary["cores_w_mean"] == pytest.approx(2.0)
+    assert summary["ipu_w_mean"] == pytest.approx(0.0)
+    # s1: 120.0 - (85.0 + 32.5 + 2.5) = 0.0; s2: 121.0 - (88.0 + 31.0 + 1.5) = 0.5 -> mean 0.25
+    assert summary["unaccounted_w_mean"] == pytest.approx(0.25)
+    assert summary["socclk_mean"] == pytest.approx(1200.0)
+    assert summary["uclk_mean"] == pytest.approx(4000.0)
+
+    # Legacy sample without soc_w/apu_w: unaccounted_w falls back to ppt - (gfx_w + cores_w).
+    legacy = rp.Sample(t=300, sclk=2800, ppt=120.0, temp=70.0, gfxclk=2750, gfx_w=86.0, cores_w=3.0)
+    assert rp.unaccounted_power_w(legacy) == pytest.approx(31.0)
+    # Fallback to socket_w when hwmon ppt is absent.
+    no_ppt = rp.Sample(t=400, sclk=2800, ppt=None, temp=70.0, gfxclk=2750, gfx_w=86.0, cores_w=3.0,
+                       socket_w=119.0, apu_w=119.0, soc_w=30.0)
+    assert rp.unaccounted_power_w(no_ppt) == pytest.approx(0.0)
+
+    summary["rep"] = 0
+    summary["len"] = 16384
+    md = rp.format_rails_table([summary])
+    assert "SoC/uncore derived (W)" in md
+    assert "| 0 | 16384 | 120.5 | 120.2 | 120.2 | 86.5 | 31.8 | 2.00 | 0.00 | 0.25 | 2000 / 4000 / 1200 |" in md
+
+    # CLI `rails` subcommand round-trip on CSV + JSON output.
+    csv_path = tmp_path / "rails.csv"
+    with open(csv_path, "w", newline="") as f:
+        w = rp.csv.writer(f)
+        w.writerow(rp.Sample._fields)
+        w.writerows([s1, s2])
+    json_out = tmp_path / "rails.json"
+    assert rp.main(["rails", str(csv_path), "--json", str(json_out)]) == 0
+    parsed = rp.json.loads(json_out.read_text())
+    assert parsed["windows"][0]["soc_w_mean"] == pytest.approx(31.75)
+    assert parsed["windows"][0]["cores_w_mean"] == pytest.approx(2.0)
 
 
 def test_telemetry_file_round_trip(tmp_path):
@@ -138,6 +202,7 @@ def test_telemetry_file_round_trip(tmp_path):
                     "5,2900,120.5,70.0,2500,88.0,2000,10,20,30,0\n6,,,,2520,90.0,2000,10,25,30,0\n")
     got = rp.load_samples(path)
     assert got[0].sclk == 2900 and got[1].sclk is None
+    assert got[0].soc_w is None and got[0].socket_w is None
     s = rp.summarize(got, 0, 10)
     assert (s["gfxclk_mean"], s["fppt"], s["spl"]) == (2510, 5, 0)
 

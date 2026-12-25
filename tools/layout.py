@@ -47,7 +47,7 @@ LEAVES = frozenset({'engine/model/flashnext/geometry.h', 'engine/model/inkling2/
                     'engine/model/glm5next/geometry.h', 'engine/model/deepseekv41/geometry.h',
                     'engine/switches.h', 'engine/runtime/sha256.h', 'engine/runtime/fatal.h',
                     'engine/runtime/meminfo.h', 'engine/runtime/dflash_tree.h',
-                    'engine/runtime/dflash_accept.h'})
+                    'engine/runtime/dflash_accept.h', 'engine/runtime/pass_wait.h'})
 INCLUDE_RE = re.compile(r'^[ \t]*#[ \t]*include[ \t]*"([^"]+)"', re.M)
 
 

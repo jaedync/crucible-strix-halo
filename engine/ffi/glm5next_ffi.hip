@@ -1795,7 +1795,10 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
     }
   }
 
-  void Settle() override { HIP_OK(hipDeviceSynchronize()); }
+  void Settle() override {
+    ws_.pass_wait.Sleep();
+    HIP_OK(hipDeviceSynchronize());
+  }
 
   void Close(uint64_t id) override {
     auto it = requests_.find(id);

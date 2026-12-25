@@ -7,6 +7,7 @@
 #include "dflash_geometry.h"
 #include "geometry.h"
 #include "gpu_arena.h"
+#include "../../runtime/pass_wait.h"
 #include "state.h"
 
 #include <hip/hip_runtime.h>
@@ -431,6 +432,7 @@ struct MuseDeviceWorkspace {
   uint64_t* sample_seeds = nullptr;
   uint64_t* sample_positions = nullptr;
   float* sample_temps = nullptr;
+  crucible::runtime::PassWait<crucible::runtime::StreamEvent> pass_wait;
 
   uint16_t* EnsureExl3Fp16Tile(size_t halves, hipStream_t stream = nullptr) {
     const size_t need = Align256(CheckedMulBytes(halves, sizeof(uint16_t)));

@@ -145,6 +145,7 @@
   std::vector<int> ForwardBatch(const std::vector<int>& tokens, const std::vector<int>& streams,
                                 const std::string& dump = "") {
     InPrefillScope decode_scope(in_prefill_, false);
+    pass_wait_.Begin(false);
     if (loop_request_ && streams.size() > 1) {
       CheckBatch(tokens, streams);
       const int mode0 = StreamLoop(streams[0]);
