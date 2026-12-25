@@ -364,7 +364,8 @@ def build(repo, host, **kw):
     paged_kv = bool(entry and entry.paged_kv)
     # All families delegate UMA auto-fit (streams, ctx) to crucible serve unless explicitly configured.
     values = {"streams": None, "ctx": None}
-    values.update(_carried(saved, saved_model(repo, saved), model, flashnext))
+    before = saved_model(repo, saved)
+    values.update(_carried(saved, before, model, flashnext))
     for key, value in kw.items():
         if value is not UNSET and value is not None:
             values[key] = value
@@ -374,6 +375,16 @@ def build(repo, host, **kw):
     _refuse_options(model, flashnext, kw)
     if model not in sidecars.ABLITERATED_MODELS:
         values["abliterated"] = False  # a saved yes of another Flash-Next pack
+    if model == sidecars.TRUNK_MODEL:
+        if kw.get("nemo_trunk") is None:
+            # Keep stock for legacy config.json files (v0.52.0..v0.54.0) that lack nemo_trunk so start/doctor never break.
+            if saved and before == sidecars.TRUNK_MODEL:
+                if saved.get("nemo_trunk") != sidecars.TRUNK_FULL:
+                    values["nemo_trunk"] = sidecars.TRUNK_STOCK
+            else:
+                values["nemo_trunk"] = sidecars.TRUNK_FULL
+    else:
+        values["nemo_trunk"] = sidecars.TRUNK_STOCK
     layout = kw.get("layout")
     if layout is not None:
         if layout not in measured.LAYOUTS:

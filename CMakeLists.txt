@@ -453,7 +453,7 @@ target_link_libraries(crucible_constraint PUBLIC crucible_xgr_core Threads::Thre
 separate_arguments(HIP_EXTRA_FLAGS UNIX_COMMAND "${CRUCIBLE_HIP_FLAGS}")
 set(CRUCIBLE_MODEL_DEFS "")
 option(NEMOCHONK_WIDE_PREFILL "Enable 8192-row NemoChonk prompt passes (about 1 GiB extra GPU memory)" OFF)
-option(NEMOCHONK_PREFILL_16K "Enable 16384-row NemoChonk prompt passes (1965 MB more GPU memory than 8192 rows; a cancel can wait about 5.4 s)" OFF)
+option(NEMOCHONK_PREFILL_16K "Enable 16384-row NemoChonk prompt passes (default ON; +3072 MiB workspace vs 4096 rows)" ON)
 if(NEMOCHONK_PREFILL_16K)
   add_compile_definitions(NEMOCHONK_PREFILL_16K=1)
   list(APPEND CRUCIBLE_MODEL_DEFS -DNEMOCHONK_PREFILL_16K=1)

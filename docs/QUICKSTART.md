@@ -100,7 +100,7 @@ Non-interactive examples:
 
 ```sh
 ./crucible setup --yes --model qwen4 --service yes
-./crucible setup --yes --model nemochonk --abliterated yes --nemo-trunk full-k54
+./crucible setup --yes --model nemochonk --abliterated yes
 ./crucible setup --yes --model none --private-runtime yes
 ```
 
@@ -109,7 +109,7 @@ Common setup options:
 - `--model ALIAS`: choose a model, or `none` to save settings without downloading weights.
 - `--service yes|no`: install or skip the systemd user service (`--yes` alone does not install it).
 - `--abliterated yes|no`: opt-in [abliterated mode](ABLITERATED.md) for `nemochonk`, `qwen4`, `qwen4-5.05`, `flash-next`, or `flash-next-96g`.
-- `--nemo-trunk full-k54`: download the `1.88 GB` higher-precision trunk for `nemochonk` ([details](models/nemochonk.md#4-optional-sidecars)).
+- `--nemo-trunk full-k54|stock`: choose the trunk for `nemochonk`. `full-k54` (`1.88 GB`, higher precision) is the default; pass `--nemo-trunk stock` to opt out ([details](models/nemochonk.md#4-trunk-native-prefill-and-optional-sidecars)).
 - `--state-dir DIR`, `--no-state-dir`: disk KV cache (defaults to `~/.cache/crucible/states` on a local SSD for paged-KV models: `nemochonk`, `qwen4`, `flash-next`, `glm5`, `deepseek`).
 - `--port N`, `--models-dir DIR`, `--download-anyway`, `--dry-run` (all seven families download to the Hugging Face cache; existing legacy `models/` Flash-Next packs stay usable).
 - Python environment: `./crucible` uses only the system Python standard library; setup creates `.venv` only for `--ngram16` or Qwen `--abliterated`.
