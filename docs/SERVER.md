@@ -576,7 +576,6 @@ With the shared paged pool or a positive `--conversation-cache-mib`, the server 
 It compares complete text segments and the special-token mode after rendering the chat template.
 It applies to Qwen4 and DeepSeek-V4.1, and in the default `text` content mode to each model with a content encoder, which
 encodes the text between control tokens on its own: Flash-Next, GLM-5.3-Flash, Muse-Glimmer and Inkling-2-Mini.
-Inkling-2-Mini has no conversation cache by default, so it needs a positive `--conversation-cache-mib`.
 Hy4 has none at all: each turn prefills the whole prompt, and the server encodes it again.
 The tokenizer keeps up to 16,384 segments in memory, with a separate 64 MiB limit for text and IDs.
 Only text chats with `cache_control: "auto"` use or populate this cache. A restart clears it.
