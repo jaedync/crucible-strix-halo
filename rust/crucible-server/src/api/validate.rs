@@ -240,20 +240,6 @@ fn completion_prompt(body: &Dict, vocab: i64) -> Result<Value, ApiError> {
     }
 }
 
-/// The type of response_format for the check of an engine without structured output. "?": not a usable type.
-fn response_format_type(body: &Dict) -> &str {
-    match body.get("response_format") {
-        None | Some(Value::Null) => "text",
-        Some(v) if !v.truthy() => "text",
-        Some(Value::Dict(d)) => match d.get("type") {
-            None => "text",
-            Some(Value::Str(s)) => s,
-            Some(_) => "?",
-        },
-        Some(_) => "?",
-    }
-}
-
 fn refuse_chat_controls(controls: &Dict, recipe: Option<&crate::canon::Recipe>) -> Result<(), ApiError> {
     for name in ["output_sampling", "tool_sampling", "think_moe_top_k", "think_moe_alpha_norm"] {
         if controls.contains_key(name) && !recipe.is_some_and(|r| r.forces(name)) {
@@ -446,9 +432,18 @@ impl Input<'_> {
         Ok(())
     }
 
-    /// The constraint of the answer. An engine without structured output refuses a format that is not text.
+    /// The constraint of the answer. An engine without structured output refuses a format that is not text,
+    /// and skips grammar checks on strict tools so they degrade cleanly to unconstrained calling.
     fn constraint(&self, r: &Request) -> Result<Option<Value>, ApiError> {
         let o = self.o;
+        if !o.structured {
+            if crate::structured::response_format(self.body.get("response_format"), &r.kind, &o.format_field)?.is_some()
+            {
+                return Err(ApiError::param("This engine has no structured output.", &o.format_field)
+                    .with_code("constraint_unsupported"));
+            }
+            return Ok(None);
+        }
         let constraint = crate::structured::constraint(
             self.body,
             &r.kind,
@@ -458,15 +453,8 @@ impl Input<'_> {
             &o.format_field,
             o.call_form.as_deref(),
         )?;
-        if constraint.is_some() && !o.structured {
-            if response_format_type(self.body) != "text" {
-                return Err(ApiError::param("This engine has no structured output.", &o.format_field)
-                    .with_code("constraint_unsupported"));
-            }
-            return Ok(None);
-        }
         let hides_tools = self.nemochonk && r.is_chat() && r.tool_choice.as_str() == Some("none");
-        if constraint.is_none() && hides_tools && o.structured && r.top_logprobs == 0 {
+        if constraint.is_none() && hides_tools && r.top_logprobs == 0 {
             return Ok(Some(crate::structured::nemochonk::forbid_tool_tokens()?));
         }
         Ok(constraint)

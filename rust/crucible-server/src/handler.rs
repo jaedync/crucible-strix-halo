@@ -61,23 +61,39 @@ pub fn protocol_error_text(code: u16) -> &'static str {
     }
 }
 
+/// OpenAI-wire error type for HTTP error envelopes.
+pub(crate) fn openai_error_type(error: &ApiError) -> &str {
+    if let Some(kind) = error.kind.as_deref() {
+        kind
+    } else if error.status == 429 {
+        "rate_limit_error"
+    } else if error.status < 500 {
+        "invalid_request_error"
+    } else {
+        "server_error"
+    }
+}
+
+/// OpenAI-wire error code: preserves ApiError.code, maps context_length -> context_length_exceeded,
+/// and supplies rate_limit_exceeded on HTTP 429 when no code is set.
+pub(crate) fn openai_error_code(error: &ApiError) -> Option<&str> {
+    match error.code.as_deref() {
+        Some("context_length") => Some("context_length_exceeded"),
+        Some(code) => Some(code),
+        None if error.status == 429 => Some("rate_limit_exceeded"),
+        None => None,
+    }
+}
+
 /// http.error_body: the OpenAI error object (with the Anthropic envelope for an AuthError).
 pub fn error_body(error: &ApiError) -> Value {
-    let kind = error.kind.clone();
-    let t = kind.clone().unwrap_or_else(|| {
-        if error.status < 500 {
-            "invalid_request_error".into()
-        } else {
-            "server_error".into()
-        }
-    });
     let inner = dict! {
         "message" => error.message.as_str(),
-        "type" => t,
+        "type" => openai_error_type(error),
         "param" => error.param.clone().map(Value::Str).unwrap_or(Value::Null),
-        "code" => Value::Null,
+        "code" => openai_error_code(error).map(Value::str).unwrap_or(Value::Null),
     };
-    if kind.is_some() {
+    if error.kind.is_some() {
         Value::Dict(dict! {"type" => "error", "error" => Value::Dict(inner)})
     } else {
         Value::Dict(dict! {"error" => Value::Dict(inner)})
@@ -452,7 +468,11 @@ impl<'s> Handler<'s> {
             self.stream_error(&error)
         } else {
             let body = self.error_body(&error);
-            let r = self.wire.send_json(error.status, &body, &error.headers);
+            let mut headers = error.headers;
+            if error.status == 429 && !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("retry-after")) {
+                headers.push(("Retry-After".into(), "1".into()));
+            }
+            let r = self.wire.send_json(error.status, &body, &headers);
             if r.is_ok() {
                 self.discard_body();
             }

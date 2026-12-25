@@ -8,6 +8,7 @@ use crucible_chat::{pyjson, qwen4};
 use std::collections::VecDeque;
 use std::sync::Mutex;
 
+mod api_contracts;
 mod choices;
 mod client_history;
 mod drifted_calls;
@@ -38,6 +39,7 @@ struct Trace {
     status: Vec<u16>,
     adapted: Vec<String>,
     content_type: Vec<String>,
+    retry_after: Vec<String>,
     writes: Vec<String>,
     times: Vec<f64>,
     logs: Vec<String>,
@@ -83,6 +85,9 @@ impl Conn for MemoryConn {
         }
         if name.eq_ignore_ascii_case("Content-Type") {
             self.record.0.lock().unwrap().content_type.push(value.to_string());
+        }
+        if name.eq_ignore_ascii_case("Retry-After") {
+            self.record.0.lock().unwrap().retry_after.push(value.to_string());
         }
     }
     fn end_headers(&mut self) -> Res<()> {

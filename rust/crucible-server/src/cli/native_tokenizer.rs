@@ -1,7 +1,9 @@
 //! Native tokenizer for `crucible-server serve`: ports `server/tokenization.py ModelTokenizer` over `crucible-chat`
 //! (`SegmentTokenizer` + `Qwen4ChatEncoder` for Qwen4, `ChatTemplate` + `ContentEncoder` + HF `Tokenizer` for
 //! Flash-Next), checking `has_surrogate` before tokenization and expanding image pads with `crate::vision::expand_pads`.
+mod breakpoints;
 pub(super) mod pieces;
+use breakpoints::{first_later_result, splice_breakpoint_in_place, splice_sentinel_at_start, BREAKPOINT_SENTINEL};
 use super::native::NativeObj;
 use super::startup::{Call, Raised, A, R};
 use crate::error::{ApiError, Fail, Res};
@@ -23,7 +25,6 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 
 const SHARED_SENTINEL: &str = "\u{2063}crucible-shared-prefix\u{2063}";
-const BREAKPOINT_SENTINEL: &str = "\u{2063}crucible-cache-bp-9f4e2a\u{2063}";
 const BREAKPOINT_TOOL_NAME: &str = "__crucible_bp_sentinel__";
 const PREFILL_CHECKPOINT_GRID: usize = 64;
 const MAX_CACHE_BREAKPOINTS: usize = 16;
@@ -821,19 +822,25 @@ impl NativeTokenizer {
         self.expand_prefix_images(request, raw)
     }
 
-    /// The tokens before a mark: the shortest prompt prefix that ends at the mark or before text that the client sent
-    /// after it.
-    fn shortest_probe(&self, request: &Request, bp: &CacheBreakpoint) -> Option<Vec<i64>> {
+    /// Verified prefix length for a message or message-part breakpoint, falling back to trailing-whitespace
+    /// trimming at message boundaries for templates that trim content (ANTHROPIC-02).
+    fn verified_breakpoint_common(&self, request: &Request, ids: &[i64], bp: &CacheBreakpoint) -> Option<usize> {
         let messages = &request.messages;
         let (CacheBreakpoint::Message(msg_idx) | CacheBreakpoint::MessagePart { msg_idx, .. }) = *bp else {
             return None;
         };
-        let later = first_later_result(messages, msg_idx).and_then(|at| splice_sentinel_at_start(messages, at));
-        [splice_breakpoint_in_place(messages, bp), later]
-            .into_iter()
-            .flatten()
-            .filter_map(|probe| self.encode_prefix_before_sentinel(request, &probe, None, BREAKPOINT_SENTINEL))
-            .min_by_key(Vec::len)
+        let verify = |probe: Vec<Value>| -> Option<usize> {
+            let prefix = self.encode_prefix_before_sentinel(request, &probe, None, BREAKPOINT_SENTINEL)?;
+            let common = prefix.iter().zip(ids.iter()).take_while(|(x, y)| x == y).count();
+            (common >= prefix.len().saturating_sub(1)).then_some(common)
+        };
+        let in_place = splice_breakpoint_in_place(messages, bp, false)
+            .and_then(&verify)
+            .or_else(|| splice_breakpoint_in_place(messages, bp, true).and_then(&verify));
+        let later = first_later_result(messages, msg_idx)
+            .and_then(|at| splice_sentinel_at_start(messages, at))
+            .and_then(&verify);
+        [in_place, later].into_iter().flatten().min()
     }
 
     fn resolve_cache_breakpoint(
@@ -844,13 +851,6 @@ impl NativeTokenizer {
         image_spans: &[(usize, usize)],
     ) -> Option<i64> {
         let lcp = |a: &[i64], b: &[i64]| a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count();
-        let verify_and_align = |prefix: &[i64]| -> Option<i64> {
-            let common = lcp(prefix, ids);
-            if common < prefix.len().saturating_sub(1) {
-                return None;
-            }
-            clamp_breakpoint_pos(common, ids.len(), image_spans)
-        };
         match *bp {
             CacheBreakpoint::Tool(tool_idx) => {
                 if request.tool_choice.as_str() == Some("none") {
@@ -860,12 +860,13 @@ impl NativeTokenizer {
                 if tool_idx >= tools.len() {
                     return None;
                 }
-                let mut probe_tools = tools[..=tool_idx].to_vec();
+                let base_tools = &tools[..=tool_idx];
+                let mut probe_tools = base_tools.to_vec();
                 probe_tools.push(Value::Dict(crate::dict! {
                     "type" => "function",
                     "function" => crate::dict! {
                         "name" => BREAKPOINT_TOOL_NAME,
-                        "description" => BREAKPOINT_SENTINEL,
+                        "description" => "",
                         "parameters" => crate::dict! {"type" => "object", "properties" => Dict::new()},
                     }
                 }));
@@ -877,16 +878,22 @@ impl NativeTokenizer {
                     }
                 }
                 probe_msgs.push(Value::Dict(crate::dict! {"role" => "user", "content" => SHARED_SENTINEL}));
+                let base_ids = self.encode_probe_full(request, &probe_msgs, Some(base_tools))?;
                 let probe_ids = self.encode_probe_full(request, &probe_msgs, Some(&probe_tools))?;
-                let before_sentinel =
-                    self.encode_prefix_before_sentinel(request, &probe_msgs, Some(&probe_tools), BREAKPOINT_TOOL_NAME)?;
-                let common = lcp(&probe_ids, ids);
-                if common > before_sentinel.len() + 2 || before_sentinel.len().saturating_sub(common) > 32 {
+                if base_ids == probe_ids {
                     return None;
                 }
-                clamp_breakpoint_pos(common, ids.len(), image_spans)
+                // Exact token end of tools[tool_idx]: neither overshoots into tools[tool_idx + 1]
+                // nor depends on sentinel wrapper token length (ANTHROPIC-01).
+                let tool_end = lcp(&base_ids, &probe_ids);
+                if tool_end == 0 || !ids.starts_with(&base_ids[..tool_end]) {
+                    return None;
+                }
+                clamp_breakpoint_pos(tool_end, ids.len(), image_spans)
             }
-            CacheBreakpoint::MessagePart { .. } => verify_and_align(&self.shortest_probe(request, bp)?),
+            CacheBreakpoint::MessagePart { .. } => {
+                clamp_breakpoint_pos(self.verified_breakpoint_common(request, ids, bp)?, ids.len(), image_spans)
+            }
             CacheBreakpoint::Message(msg_idx) => {
                 if msg_idx >= request.messages.len() {
                     return None;
@@ -919,112 +926,9 @@ impl NativeTokenizer {
                         }
                     }
                 }
-                verify_and_align(&self.shortest_probe(request, bp)?)
+                clamp_breakpoint_pos(self.verified_breakpoint_common(request, ids, bp)?, ids.len(), image_spans)
             }
         }
-    }
-}
-
-/// The result that renders first of those that the client sent after message msg_idx for the same calls. Most families
-/// render the results in the order of the calls, and a client can send them in another order.
-fn first_later_result(messages: &[Value], msg_idx: usize) -> Option<usize> {
-    let is_result = |m: &Value| m.get("role").and_then(Value::as_str) == Some("tool");
-    let turn = messages.get(..=msg_idx)?.iter().rposition(|m| !is_result(m))?;
-    let calls = messages[turn].get("tool_calls").and_then(Value::as_list)?;
-    let later: Vec<Option<&str>> = messages[msg_idx + 1..]
-        .iter()
-        .take_while(|m| is_result(m))
-        .map(|m| m.get("tool_call_id").and_then(Value::as_str))
-        .collect();
-    let mut called = calls.iter().filter_map(|call| call.get("id").and_then(Value::as_str));
-    called.find_map(|id| later.iter().position(|result| *result == Some(id))).map(|at| msg_idx + 1 + at)
-}
-
-/// Put the sentinel at the start of a message.
-fn splice_sentinel_at_start(messages: &[Value], msg_idx: usize) -> Option<Vec<Value>> {
-    let mut probe_msgs = messages.to_vec();
-    let Value::Dict(msg_dict) = probe_msgs.get_mut(msg_idx)? else {
-        return None;
-    };
-    match msg_dict.get_mut("content") {
-        Some(Value::Str(s)) => s.insert_str(0, BREAKPOINT_SENTINEL),
-        Some(Value::List(parts)) => {
-            parts.insert(0, Value::Dict(crate::dict! {"type" => "text", "text" => BREAKPOINT_SENTINEL}));
-        }
-        Some(slot @ Value::Null) => *slot = Value::str(BREAKPOINT_SENTINEL),
-        None => {
-            msg_dict.insert("content".into(), Value::str(BREAKPOINT_SENTINEL));
-        }
-        _ => return None,
-    }
-    Some(probe_msgs)
-}
-
-/// Clone the full `messages` slice without truncating or synthesizing a trailing `user` turn,
-/// and splice `BREAKPOINT_SENTINEL` in place at the breakpoint target. Keeping the full
-/// conversation preserves NemoChonk parallel `tool_result` pairing and Qwen4 / DeepSeek-V4.1
-/// active tool-loop `thinking` visibility. A mark on a turn with calls goes to the start of the next message.
-fn splice_breakpoint_in_place(messages: &[Value], bp: &CacheBreakpoint) -> Option<Vec<Value>> {
-    match *bp {
-        CacheBreakpoint::MessagePart { msg_idx, part_idx, text_byte_end } => {
-            if msg_idx >= messages.len() {
-                return None;
-            }
-            let mut probe_msgs = messages.to_vec();
-            let Value::Dict(msg_dict) = &mut probe_msgs[msg_idx] else {
-                return None;
-            };
-            match msg_dict.get_mut("content") {
-                Some(Value::Str(s)) => {
-                    let end = text_byte_end?;
-                    if end > s.len() || !s.is_char_boundary(end) {
-                        return None;
-                    }
-                    let mut mutated = String::with_capacity(s.len() + BREAKPOINT_SENTINEL.len());
-                    mutated.push_str(&s[..end]);
-                    mutated.push_str(BREAKPOINT_SENTINEL);
-                    mutated.push_str(&s[end..]);
-                    *s = mutated;
-                }
-                Some(Value::List(parts)) => {
-                    if part_idx >= parts.len() {
-                        return None;
-                    }
-                    parts.insert(part_idx + 1, Value::Dict(crate::dict! {"type" => "text", "text" => BREAKPOINT_SENTINEL}));
-                }
-                _ => return None,
-            }
-            Some(probe_msgs)
-        }
-        CacheBreakpoint::Message(msg_idx) => {
-            if msg_idx + 1 >= messages.len() {
-                return None;
-            }
-            let has_tool_calls = messages[msg_idx]
-                .get("tool_calls")
-                .and_then(Value::as_list)
-                .is_some_and(|l| !l.is_empty());
-            if has_tool_calls {
-                return splice_sentinel_at_start(messages, msg_idx + 1);
-            }
-            let mut probe_msgs = messages.to_vec();
-            let Value::Dict(msg_dict) = &mut probe_msgs[msg_idx] else {
-                return None;
-            };
-            match msg_dict.get_mut("content") {
-                Some(Value::Str(s)) => s.push_str(BREAKPOINT_SENTINEL),
-                Some(Value::List(parts)) => {
-                    parts.push(Value::Dict(crate::dict! {"type" => "text", "text" => BREAKPOINT_SENTINEL}));
-                }
-                Some(slot @ Value::Null) => *slot = Value::str(BREAKPOINT_SENTINEL),
-                None => {
-                    msg_dict.insert("content".into(), Value::str(BREAKPOINT_SENTINEL));
-                }
-                _ => return None,
-            }
-            Some(probe_msgs)
-        }
-        CacheBreakpoint::Tool(_) => None,
     }
 }
 
@@ -2519,6 +2423,126 @@ mod tests {
             assert_eq!(in_order.0, swapped.0, "{tag}");
             // The prompt has result 1 first, but the client sent it after the marked result 2.
             assert_eq!(in_order.0, marks([2, 1], 2).0, "{tag}");
+        }
+    }
+
+    #[test]
+    fn anthropic01_tool_breakpoint_does_not_overshoot_or_drop_long_wrapper() {
+        let inkling_tpl = include_str!("../../../crucible-chat/tests/fixtures/inkling2_chat_template.jinja");
+        let cases = [
+            ("bp-a01-q4", r#"{"model_type":"qwen4_moe","hidden_size":2048}"#, flash_added(), None),
+            ("bp-a01-inkling2", r#"{"model_type":"inkling2_loop"}"#, inkling2::SPECIAL_IDS.to_vec(), Some(inkling_tpl)),
+        ];
+        for (tag, config, added, tpl) in cases {
+            let dir = make_temp_ckpt(tag, config, &synthetic_hf_tokenizer_json(&added));
+            if let Some(tpl) = tpl {
+                std::fs::write(dir.join("chat_template.jinja"), tpl).unwrap();
+            }
+            let tok = NativeTokenizer::load(&dir, "text").unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+
+            let tool_a = Value::Dict(crate::dict! {
+                "type" => "function",
+                "function" => crate::dict! {
+                    "name" => "tool_a",
+                    "description" => "read file ".repeat(14),
+                    "parameters" => crate::dict! {"type" => "object", "properties" => Dict::new()},
+                }
+            });
+            let tool_b = Value::Dict(crate::dict! {
+                "type" => "function",
+                "function" => crate::dict! {
+                    "name" => "tool_b",
+                    "description" => "write file ".repeat(14),
+                    "parameters" => crate::dict! {"type" => "object", "properties" => Dict::new()},
+                }
+            });
+
+            // 1) Last tool breakpoint must NOT drop even when sentinel wrapper exceeds 32 tokens.
+            let mut req_last = Request::new("chat", tag, 16, 0);
+            req_last.messages = vec![
+                Value::Dict(crate::dict! {"role" => "system", "content" => "Be concise."}),
+                Value::Dict(crate::dict! {"role" => "user", "content" => "run tool"}),
+            ];
+            req_last.tools = vec![tool_a.clone(), tool_b.clone()];
+            req_last.cache_breakpoints = vec![CacheBreakpoint::Tool(1)];
+            let ids_two = tok.encode(&req_last).unwrap();
+            let bps_last = tok.cache_breakpoint_tokens(&req_last, &ids_two).unwrap();
+            assert_eq!(bps_last.len(), 1, "{tag}: last tool breakpoint must not drop: {bps_last:?}");
+
+            // 2) Non-last tool breakpoint Tool(0) must NOT overshoot into tool_b's wrapper.
+            // Removing tool_b must keep ids[..bp] identical for every padded system length.
+            for pad in [0usize, 16, 32, 48] {
+                let mut req_two = Request::new("chat", tag, 16, 0);
+                req_two.messages = vec![
+                    Value::Dict(crate::dict! {"role" => "system", "content" => "x".repeat(pad)}),
+                    Value::Dict(crate::dict! {"role" => "user", "content" => "run"}),
+                ];
+                req_two.tools = vec![tool_a.clone(), tool_b.clone()];
+                req_two.cache_breakpoints = vec![CacheBreakpoint::Tool(0)];
+                let ids2 = tok.encode(&req_two).unwrap();
+                let bps0 = tok.cache_breakpoint_tokens(&req_two, &ids2).unwrap();
+                assert_eq!(bps0.len(), 1, "{tag} pad={pad}: expected Tool(0) breakpoint");
+
+                let mut req_one = req_two.clone();
+                req_one.tools = vec![tool_a.clone()];
+                let ids1 = tok.encode(&req_one).unwrap();
+                let bp = bps0[0] as usize;
+                assert_eq!(
+                    &ids2[..bp],
+                    &ids1[..bp],
+                    "{tag} pad={pad}: Tool(0) breakpoint {bp} overshot past tool_a into tool_b"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn anthropic02_trailing_whitespace_does_not_drop_breakpoint_on_trimming_templates() {
+        let trim_tpl = "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content | trim }}<|im_end|>\n{% endfor %}";
+        for (tag, config, tpl) in [
+            ("bp-a02-q4", r#"{"model_type":"qwen4_moe","hidden_size":2048}"#, None),
+            ("bp-a02-flash", r#"{"model_type":"qwen3_next"}"#, Some(trim_tpl)),
+        ] {
+            let dir = make_temp_ckpt(tag, config, &synthetic_hf_tokenizer_json(&flash_added()));
+            if let Some(tpl) = tpl {
+                std::fs::write(dir.join("chat_template.jinja"), tpl).unwrap();
+            }
+            let tok = NativeTokenizer::load(&dir, "text").unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+
+            // Marked assistant message ending with >= 2 whitespace tokens ("\n\n" and "   \n\n\t")
+            // hits Qwen4 pystr::rstrip and Flash-Next |trim directly.
+            for suffix in ["\n\n", "   \n\n\t"] {
+                let reply = format!("{}{suffix}", "assistant answer body ".repeat(10));
+                let mut req = Request::new("chat", tag, 16, 0);
+                req.messages = vec![
+                    Value::Dict(crate::dict! {"role" => "user", "content" => "first question"}),
+                    Value::Dict(crate::dict! {"role" => "assistant", "content" => reply.clone()}),
+                    Value::Dict(crate::dict! {"role" => "user", "content" => "second question"}),
+                ];
+                req.cache_breakpoints = vec![CacheBreakpoint::Message(1)];
+                let ids = tok.encode(&req).unwrap();
+                let bps = tok.cache_breakpoint_tokens(&req, &ids).unwrap();
+                assert_eq!(bps.len(), 1, "{tag} suffix={suffix:?}: breakpoint dropped on trailing whitespace");
+
+                // Changing the next user message must keep ids[..bp] identical.
+                let mut req2 = req.clone();
+                req2.messages[2] = Value::Dict(crate::dict! {"role" => "user", "content" => "different followup"});
+                let ids2 = tok.encode(&req2).unwrap();
+                let bp = bps[0] as usize;
+                assert_eq!(&ids[..bp], &ids2[..bp], "{tag} suffix={suffix:?}: prefix mismatch");
+
+                // MessagePart at the trailing end of the assistant message must also survive trimming.
+                let mut part_req = req.clone();
+                part_req.cache_breakpoints = vec![CacheBreakpoint::MessagePart {
+                    msg_idx: 1,
+                    part_idx: 0,
+                    text_byte_end: Some(reply.len()),
+                }];
+                let part_bps = tok.cache_breakpoint_tokens(&part_req, &ids).unwrap();
+                assert_eq!(part_bps, bps, "{tag} suffix={suffix:?}: boundary MessagePart dropped");
+            }
         }
     }
 }
