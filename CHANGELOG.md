@@ -7,10 +7,10 @@ The same text is in the notes of each release on GitHub.
 
 ### Highlights
 
-- Cut 320K-token chat turn preparation from `1 s` to `25 ms` across six model families (`#374`). The server raises tokenizer malloc arenas to `8` and expands the piece cache.
+- Cut 320K-token chat turn preparation from `1 s` to `25 ms` (measured on Flash-Next) and extended encoded piece caching across six model families (`#374`). The server raises tokenizer malloc arenas to `8` and expands the piece cache.
 - Completed multi-turn prefix caching across all seven bundled families (`#404`, `#406`, `#410`, `#413`, `#414`). Added bit-exact Inkling-2-Mini caching, GLM-5.3 speculative turn-end checkpoints, Muse-Glimmer post-decode capture, and per-tokenizer `ReplyMemory`.
 - Accelerated GLM-5.3-Flash (`+23.6%` at `R8` MTP-3) and DeepSeek-V4.1-Flash (`+6.3%` to `+11.9%` across `R1`, `R4`, and `R8`) with fused decode and row-grouped MoE kernels (`#396`).
-- Accelerated Mistral 5 Nano native prefill to `3,471 tok/s` at 16K (`#381`, `#385`, `#388`, `#395`, `#403`, `#405`, `#409`). Upgraded routed expert down-projections to `Q8_G64` (`#387`), cutting `full-k54` KL divergence by `19.27%` (`-20.36%` on bottom-5% fork tokens).
+- Accelerated Mistral 5 Nano native prefill to `3,471 tok/s` at 16K with the opt-in `-DNEMOCHONK_PREFILL_16K=ON` source build and opt-in `native_prefill` overlay (`#381`, `#385`, `#388`, `#395`, `#403`, `#405`, `#409`). Upgraded routed expert down-projections to `Q8_G64` (`#387`), cutting `full-k54` KL divergence by `19.27%` (`-20.36%` on bottom-5% fork tokens).
 - Resolved `40+` formally verified, fuzz-discovered, API-contract, scheduler, and multi-family engine defects (`#383`, `#389`, `#390`, `#393`, `#399`, `#400`, `#406`, `#411`, `#412`, `#415`, `#416`, `#417`). Added deterministic `ast-grep` slop rules (`#408`) and Linux 7.3 `gfx1151` hang detection in `./crucible doctor` (`#413`).
 
 ### Performance

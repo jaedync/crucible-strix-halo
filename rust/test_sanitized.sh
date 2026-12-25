@@ -27,11 +27,19 @@ rm -f "$build_log" "$artifacts"
 [ "${#programs[@]}" -gt 0 ] || { echo "no test programs were built" >&2; exit 2; }
 status=0
 for program in "${programs[@]}"; do
-  echo "== $(basename "$program")"
+  base="$(basename "$program")"
+  echo "== $base"
   log="$(mktemp)"
   prog_fail=0
+  # Serialize dlopen host-plugin test binaries under LD_PRELOAD=libasan.so: on Ubuntu 24.04 GCC 14.2.0,
+  # concurrent libtest/Rayon pthread_create calls racing with dlopen + posix_spawn in deepseekv41_plugin
+  # trigger libasan ThreadRegistry::StartThread CHECK (sanitizer_thread_registry.cpp:316).
+  extra=()
+  case "$base" in
+    *_plugin-*) extra=(--test-threads=1) ;;
+  esac
   if ! LD_PRELOAD="$asan" ASAN_OPTIONS=detect_leaks=1:abort_on_error=0 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
-      timeout -k 10 600 "$program" >"$log" 2>&1; then
+      timeout -k 10 600 "$program" ${extra[@]+"${extra[@]}"} >"$log" 2>&1; then
     prog_fail=1
   fi
   if grep -qE "ERROR: (Address|Leak)Sanitizer|runtime error:" "$log"; then prog_fail=1; fi
