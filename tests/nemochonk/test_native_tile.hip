@@ -85,12 +85,12 @@ void AttentionParity() {
 void PassWaitCheck() {
   constexpr int n = 4096, kk = 3072, rows = 8192;
   Buffer<uint16_t> x(Values(size_t(rows) * kk, 1u)), w(Values(size_t(n) * kk, 2u)), y(size_t(rows) * n);
-  crucible::nemochonk::PassWait wait;
+  crucible::nemochonk::PassWait<crucible::nemochonk::StreamEvent> wait;
   NK_CHECK(hipDeviceSynchronize());
   for (int i = 0; i < 8; ++i) NK_CHECK(nt::Launch<nt::Out::kBf16>(x.ptr, w.ptr, y.ptr, n, kk, rows));
   const long decode = wait.Sleep();
   const bool busy = hipStreamQuery(nullptr) == hipErrorNotReady;
-  wait.Expect();
+  wait.Begin(true);
   const long pass = wait.Sleep();
   const bool done = hipStreamQuery(nullptr) == hipSuccess;
   const long again = wait.Sleep();

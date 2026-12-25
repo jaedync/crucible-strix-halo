@@ -69,13 +69,10 @@ inline int Network::FinalRows(int logits, bool mtp) const {
 }
 
 // The leading rows of an m-row pass that need no output of the last recurrent layer and no last dense layer.
-// Whole 128-row panels keep each layout and each kernel choice, so the other rows keep their bits.
 inline int Network::UnreadFinalRows(int m) const {
-  constexpr int panel = 128;
   if (!prefill_ || !final_rows_ || exact_ || pass_ || verifying_ || fork_.Branched()) return 0;
   if (!UseNativeMx8(m) || !UseNativeBf16(m)) return 0;
-  const int first = (m - std::max(final_rows_, panel)) / panel * panel;
-  return first >= m - first ? first : 0;  // The copies to the front must not overlap.
+  return final_rows::Skipped(m, final_rows_, native_prefill_.mx8_tile_min);
 }
 
 inline void Network::Prefill(std::span<const int> ids, int pos, int logits, bool mtp) {

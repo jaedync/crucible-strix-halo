@@ -1268,7 +1268,7 @@ foreach(unit IN ITEMS rollback cache lookup unified_kv router_bias_live)
   add_custom_target(nemochonk_${unit}_gpu DEPENDS "${NEMO_CHECK}")
 endforeach()
 
-foreach(unit IN ITEMS loader ops session plugin linear gdp dsa serve ablation router_bias routed_grouped_moe trunk dflash2)
+foreach(unit IN ITEMS loader ops session plugin linear gdp dsa serve ablation router_bias routed_grouped_moe trunk dflash2 prompt_pass)
   set(check nemochonk_${unit}_test)
   add_executable(${check} tests/nemochonk/test_${unit}.cc)
   target_compile_options(${check} PRIVATE -UNDEBUG)

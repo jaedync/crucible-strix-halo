@@ -11,6 +11,7 @@
 #include "linear.h"
 #ifdef __HIPCC__
 #include "gpu_forward.h"
+#include "final_rows.h"
 #include "pass_wait.h"
 #include "dflash2_gpu.h"
 #include "vision_gpu.h"
@@ -500,6 +501,7 @@ class Network final : public Model {
     auto& s = *slots_[slot];
 #ifdef __HIPCC__
     MaterializeLive(s);
+    pass_wait_.Sleep();
 #endif
     Buffer::Fetch(dst_host, s.live.Data(), kBank);
     Buffer::Fetch(dst_host + kBank, s.Anchor(), kWidth * sizeof(float));
@@ -553,6 +555,7 @@ class Network final : public Model {
       host += bytes;
     };
 #ifdef __HIPCC__
+    pass_wait_.Sleep();
     for (int i = 0; i < kDsa + int(mtp); ++i) {
       s.kv[i].TransferPartialPage(page_idx, rem_tokens, i == kDsa, copy);
     }
@@ -720,6 +723,7 @@ class Network final : public Model {
     } else {
       MaterializeLive(*slot_);
     }
+    pass_wait_.Sleep();
 #endif
     copy(slot_->live.Data(),kBank);
     copy(slot_->Anchor(),(kWidth*sizeof(float)));
@@ -852,7 +856,7 @@ class Network final : public Model {
     Require(m > 0 && m <= PassRows() && pos >= 0 && pos <= cap_-m && rows >= 0 &&
             rows <= std::min(m, dflash_active_ ? dflash::kBlockRows : Workspace::kLogitRows),
             "invalid target span");
-    if (m > kernels::linear::kShortPass) pass_wait_.Expect();
+    pass_wait_.Begin(m > kernels::linear::kShortPass);
 #else
     Require(m > 0 && m <= PassRows() && pos >= 0 && pos <= cap_-m && rows >= 0 &&
             rows <= std::min(m, dflash_active_ ? dflash::kBlockRows : Workspace::kLogitRows),
@@ -926,7 +930,7 @@ class Network final : public Model {
         wr=Wide(a_->x,l.first,l.shortcut,m,i,tap_slot<0,update_fmt,pos,&held);
       input_panel = (wr.x == kernels::native_wide::BufFormat::kPanelRaw);
       const bool prep_panel = (wr.x == kernels::native_wide::BufFormat::kPanelPrepared);
-      if (tap_slot >= 0) dflash_gpu_->CaptureTap(a_->x, m, tap_slot, dflash_tap_row_offset_);
+      if (tap_slot >= 0) dflash_gpu_->CaptureTap(a_->x, m, tap_slot, dflash_tap_row_offset_+final_rows::First(i,kPattern.size(),skipped));
       if (l.shortcut.read) shortcut_panel = (wr.shortcut == kernels::native_wide::BufFormat::kPanelRaw);
       if (FuseDecode(m)) {
         const auto* next=l.shortcut.read ? &plan_.layers[i+1].experts : nullptr;
@@ -1479,7 +1483,10 @@ class Network final : public Model {
     dflash_wide_verify_ = false;
     dflash_wide_fork_ = {};
     dflash_wide_logits_ = false;
-    guard.pause.run();
+    {
+      const PassWait<StreamEvent>::Pause rest(pass_wait_);
+      guard.pause.run();
+    }
 
     Buffer::Copy(a_->packed_streams, stash, streams_bytes);
     Buffer::Copy(a_->update, stash + streams_bytes, update_bytes);
@@ -2217,7 +2224,7 @@ class Network final : public Model {
   bool verifying_ = false, prefill_ = false, gdp_mapped_verify_ = false;
   gpu::VisionGpuWorkspace vision_ws_;
   trunk::Overlap sidecar_;
-  PassWait pass_wait_;
+  PassWait<StreamEvent> pass_wait_;
   trunk::NativePrefillState native_prefill_{};
 #else
   CpuUnifiedKvSlab kv_slab_;
