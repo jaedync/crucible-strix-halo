@@ -483,7 +483,7 @@ fn find_deepseekv41_host_so() -> PathBuf {
 
 // Serialize live dlopen tests inside the process: under GCC 14.2.0 libasan8 (LD_PRELOAD=libasan.so),
 // concurrent dlopen (__asan_register_globals) and pthread_create (GetAsanThreadContext) race on
-// GetGlobalLowLevelAllocator() (fixed in GCC 16; rust/test_sanitized.sh also passes --test-threads=1).
+// GetGlobalLowLevelAllocator() (fixed in GCC 15.1; rust/test_sanitized.sh also passes --test-threads=1).
 static LIVE_PLUGIN_LOCK: Mutex<()> = Mutex::new(());
 
 #[test]

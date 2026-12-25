@@ -34,7 +34,7 @@ for program in "${programs[@]}"; do
   # Serialize every integration test binary that dlopens a sanitized host plugin under LD_PRELOAD=libasan.so:
   # in Ubuntu 24.04 GCC 14.2.0 libasan8, pthread_create (GetAsanThreadContext, mu_for_thread_context) and
   # dlopen (__asan_register_globals, mu_for_globals) both call unlocked LowLevelAllocator::Allocate on the
-  # shared GetGlobalLowLevelAllocator() singleton, corrupting AsanThreadContext (fixed in GCC 16).
+  # shared GetGlobalLowLevelAllocator() singleton, corrupting AsanThreadContext (fixed in GCC 15.1).
   extra=()
   case "$base" in
     deepseekv41_plugin-*|e3_faults-*|glm5next_plugin-*|inkling2_plugin-*|m3_plugin_serve-*|nemochonk_plugin-*|plugin_v1-*) extra=(--test-threads=1) ;;
