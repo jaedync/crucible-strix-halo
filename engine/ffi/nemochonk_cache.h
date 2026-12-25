@@ -1,7 +1,9 @@
 #pragma once
 #include "backend.h"
 #include "../model/nemochonk/model.h"
+#include "../model/nemochonk/final_rows.h"
 #include "../model/nemochonk/vision_cache.h"
+#include "../runtime/prefill_checkpoints.h"
 #include "../runtime/sha256.h"
 #include <algorithm>
 #include <list>
@@ -20,6 +22,44 @@ inline std::vector<ImageInput> ToImageInputs(const std::vector<ffi::RequestImage
   std::vector<ImageInput> out;
   out.reserve(src.size());
   for (const auto& img : src) out.push_back({img.offset, img.height, img.width, img.digest, img.path});
+  return out;
+}
+
+struct PrefillSplitResult {
+  std::vector<int> split_points;
+  bool end_planned_cut = false;
+  int fused_grid_cut = 0;
+};
+
+inline PrefillSplitResult PlanPrefillSplits(int cursor, int end, int grid, bool capture_grid, bool can_fuse_grid,
+                                            size_t safe_prompt_tokens, std::span<const int> cache_breakpoints,
+                                            size_t periodic_interval, std::span<const ImageSpanDesc> pool_images,
+                                            bool exact_mode, std::string_view cache_control, int page_tokens) {
+  PrefillSplitResult out;
+  PrefillCheckpointPlan plan;
+  plan.range_start = size_t(cursor);
+  plan.range_end = size_t(end);
+  plan.prompt_len = safe_prompt_tokens;
+  plan.shared_prefix_tokens = 0;
+  plan.cache_breakpoints = cache_breakpoints;
+  plan.periodic_interval = periodic_interval;
+  plan.images = pool_images;
+  plan.min_tail_rows = 0;
+  plan.exact_mode = exact_mode;
+  plan.cache_control = cache_control;
+  plan.allow_range_end = true;
+  for (const size_t cut : CollectPrefillCheckpoints(plan)) {
+    if (cut < size_t(end)) out.split_points.push_back(int(cut));
+    else if (cut == size_t(end)) out.end_planned_cut = true;
+  }
+  if (capture_grid && grid < end) out.split_points.push_back(grid);
+  std::sort(out.split_points.begin(), out.split_points.end());
+  out.split_points.erase(std::unique(out.split_points.begin(), out.split_points.end()), out.split_points.end());
+  if (capture_grid && can_fuse_grid && !out.split_points.empty() && out.split_points.back() == grid) {
+    const int after_prior = out.split_points.size() >= 2 ? out.split_points[out.split_points.size() - 2] : cursor;
+    out.fused_grid_cut = final_rows::MidPassGridCut(after_prior, end, grid, true, page_tokens);
+    if (out.fused_grid_cut > 0) out.split_points.pop_back();
+  }
   return out;
 }
 

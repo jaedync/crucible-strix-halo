@@ -76,6 +76,11 @@ void TestSkippedRows() {
   assert(Skipped(8192, 1, 65) == 8064 && Skipped(8192, 2048, 65) == 6144 && Skipped(16384, 1, 65) == 16256);
   assert(Skipped(128, 1, 65) == 0 && Skipped(255, 1, 65) == 0 && Skipped(256, 1, 65) == 128);
   assert(Skipped(100, 2048, 65) == 0 && Skipped(1, 1, 65) == 0);
+  // Mid-pass checkpoint row must always stay in the computed tail (row mid_ckpt_row - 1 >= skipped).
+  assert(Skipped(540, 1, 65, 496) == 384);
+  assert(Skipped(540, 1, 65, 10) == 0);
+  assert(Skipped(4109, 1, 65, 4096) == 3968);
+  assert(Skipped(16384, 1, 65, 16320) == 16256);
   for (int m = 1; m <= 1200; ++m)
     for (int read : {1, 127, 128, 129, 512, 2048})
       for (int tile_min : {65, 128, 300}) {
@@ -83,6 +88,38 @@ void TestSkippedRows() {
         assert(skipped >= 0 && skipped % 128 == 0);
         assert(!skipped || (left >= read && left >= 128 && left >= tile_min && skipped >= left));
       }
+  for (int m : {129, 256, 512, 540, 581, 4109, 16384, 16397}) {
+    for (int cut : {1, 16, 64, m / 2, m - 44, m - 13, m - 1}) {
+      if (cut <= 0 || cut >= m) continue;
+      const int skipped = Skipped(m, 1, 65, cut);
+      assert(skipped >= 0 && skipped % 128 == 0);
+      assert(skipped <= cut - 1);
+      assert(!skipped || (m - skipped >= 128 && skipped >= m - skipped));
+    }
+  }
+}
+
+void TestAlignmentAndTailDispatch() {
+  using final_rows::MidPassGridCut;
+  using final_rows::UseHuffmanBrief;
+  using final_rows::UseNativePanelPath;
+  for (int m : {1, 4, 5, 7, 8, 9, 13, 16, 32, 44, 64}) {
+    assert(!UseNativePanelPath(m, 65));
+    assert(UseHuffmanBrief(m, 64) == (m > 4));
+  }
+  for (int m : {65, 127, 128, 129, 256, 512, 540, 581, 4109, 16384, 16397}) {
+    assert(UseNativePanelPath(m, 65));
+    assert(!UseHuffmanBrief(m, 64));
+  }
+  // Mid-pass 64-token grid checkpoint fusion: only fuse when grid falls strictly inside (start, end)
+  // and leaves a partial tail < 64 tokens.
+  assert(MidPassGridCut(32784, 33324, 33280, true) == 496);
+  assert(MidPassGridCut(33324, 33905, 33856, true) == 532);
+  assert(MidPassGridCut(0, 4109, 4096, true) == 4096);
+  assert(MidPassGridCut(0, 16384, 16384, true) == 0);
+  assert(MidPassGridCut(0, 13, 0, true) == 0);
+  assert(MidPassGridCut(32784, 33324, 33280, false) == 0);
+  assert(MidPassGridCut(0, 200, 128, true) == 0);  // tail 72 >= 64 -> not a grid-tail capture
 }
 
 // A drafter reads the last rows of its tap. A tap of the last sublayer gets only the rows that were not skipped.
@@ -119,19 +156,16 @@ void TestNativeGdpScanDispatch() {
   assert(SelectNativeGdpScan(8, true, false, 8) == NativeGdpScan::kPrefill);
   assert(SelectNativeGdpScan(0, false, false, 8) == NativeGdpScan::kPrefill);
   assert(SelectNativeGdpScan(0, false, true, 8) == NativeGdpScan::kParallelCompact);
-  // Packed I/O (io.key == nullptr) uses ring/panel on positive 128-row multiples, parallel scan on compact or m >= 8,
-  // and prefill below 8 for FP32.
+  // Packed I/O (io.key == nullptr) uses kRing for any positive compact row count (with compact tail for m % 8 != 0),
+  // kPanel for FP32 with m >= scan_tile (with FP32 tail for m % 8 != 0), and kPrefill below scan_tile for FP32.
   for (int m = 1; m <= 512; ++m) {
-    assert(SelectNativeGdpScan(m, false, true, 8) ==
-           (m % 128 == 0 ? NativeGdpScan::kRing : NativeGdpScan::kParallelCompact));
+    assert(SelectNativeGdpScan(m, false, true, 8) == NativeGdpScan::kRing);
     const auto fp32_kind = SelectNativeGdpScan(m, false, false, 8);
-    if (m % 128 == 0) {
-      assert(fp32_kind == NativeGdpScan::kPanel);
-    } else if (m >= 8) {
-      assert(fp32_kind == NativeGdpScan::kParallelFp32);
-    } else {
-      assert(fp32_kind == NativeGdpScan::kPrefill);
-    }
+    assert(fp32_kind == (m >= 8 ? NativeGdpScan::kPanel : NativeGdpScan::kPrefill));
+  }
+  for (int m : {540, 581, 4109, 16384, 16397}) {
+    assert(SelectNativeGdpScan(m, false, true, 8) == NativeGdpScan::kRing);
+    assert(SelectNativeGdpScan(m, false, false, 8) == NativeGdpScan::kPanel);
   }
 }
 
@@ -142,6 +176,7 @@ int main() {
   TestDecodeStepDoesNotInheritTheWait();
   TestLayerPause();
   TestSkippedRows();
+  TestAlignmentAndTailDispatch();
   TestTapsKeepTheirRows();
   TestNativeGdpScanDispatch();
   std::puts("nemochonk_prompt_pass_test: PASS");
