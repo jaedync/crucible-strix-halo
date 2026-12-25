@@ -118,7 +118,7 @@ __attribute__((amdgpu_waves_per_eu(8))) static __global__ void __launch_bounds__
   const int span = PairRows(a.tiles, blockIdx.y, gridDim.y);
   if (!span || (span > 128) != kPair) return;
   __shared__ SparseStage lds;
-  lds.pairs.Fill();
+  lds.pairs.Fill<Waves * 32>();
   linear::PanelSync();
 
   const int wave = __builtin_amdgcn_readfirstlane(t >> 5), index = 2 * linear::kExperts + tile.expert;

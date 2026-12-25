@@ -21,7 +21,9 @@ struct Table {
   __device__ __forceinline__ explicit Table(const uint16_t* activation)
       : rsrc(__builtin_amdgcn_make_buffer_rsrc(const_cast<uint16_t*>(activation), short(sizeof(uint16_t)),
                                                linear::kActivationCount, 0x11004000)) {}
-  // The activation of an accumulator that is not a NaN, after its rounding to BF16.
+  // The activation of an accumulator after its rounding to BF16. The accumulator must not be a signaling NaN with a
+  // positive sign: this rounding makes it an infinity. The loader accepts only finite weights, and a sum of finite
+  // products can become an infinity or a quiet NaN, but not a signaling one.
   __device__ __forceinline__ uint32_t operator()(float x) const {
     const uint32_t bits = __float_as_uint(x);
     return uint16_t(LoadIndexed(rsrc, int((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16), 0, 0, 0));
@@ -41,7 +43,8 @@ __device__ __forceinline__ uint32_t Peer(uint32_t v) {
 }
 
 // Activations of a prompt pass. Values: blocks of 64 columns by the rows of all routes, one byte each. Scales: 128
-// bytes for each row, one for each group of 32 columns. A value is float(code << 20) * 2^(scale - 8).
+// bytes for each row, one for each group of 32 columns. A value is float(code << 20) * 2^(scale - 8). The codes 1 to 7
+// are FP32 subnormals, so the kernels need the IEEE mode for FP32 subnormals. It is the default for gfx1151.
 struct Bytes {
   static constexpr int kStrip = 64, kGroup = 32, kGroups = 4096 / kGroup;
   uint8_t *values, *scales;

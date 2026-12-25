@@ -38,10 +38,11 @@ struct PairTable {
   static constexpr int kExponents = PairWords::kExponents, kWords = PairWords::kWords;
   U32x4 rows[kWords / 4];
 
-  // All 128 threads of a workgroup fill the table. A barrier must follow.
+  // The threads of a workgroup fill the table, and each row has one writer. A barrier must follow.
+  template <int Threads>
   __device__ __forceinline__ void Fill() {
 #pragma unroll
-    for (int i = threadIdx.x; i < kWords / 4; i += 128)
+    for (int i = threadIdx.x; i < kWords / 4; i += Threads)
       rows[i] = reinterpret_cast<const U32x4*>(kPairWordsDevice.words)[i];
   }
   __device__ __forceinline__ uint32_t Load(uint32_t offset) const {
@@ -214,7 +215,7 @@ __attribute__((amdgpu_waves_per_eu(6))) static __global__ void __launch_bounds__
   const int rows = PairRows(a.tiles, blockIdx.y, gridDim.y);
   if (!rows || (rows > 128) != (Tiles == 2)) return;
   __shared__ PairStage<Tiles> stage;
-  stage.pairs.Fill();
+  stage.pairs.template Fill<128 * Tiles>();
   linear::PanelSync();
   const int part = Tiles == 2 ? __builtin_amdgcn_readfirstlane(threadIdx.x / 128) : 0, span = rows - part * 128;
   auto run = [&]<int M>() { PairFirst<M>(a, blockIdx.y + part, part, stage); };
