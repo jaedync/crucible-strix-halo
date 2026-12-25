@@ -97,7 +97,7 @@ RULES: tuple[Rule, ...] = (
     Rule(
         "private-ipv6",
         re.compile(
-            r"(?<![0-9a-f:])f[cd][0-9a-f]{2}:(?:[0-9a-f:]*[0-9a-f]|:)(?:/\d{1,3})?(?![0-9a-f:])",
+            r"(?<![0-9a-f:])f[cd][0-9a-f]{2}:(?:[0-9a-f:]*[0-9a-f]|(?:[0-9a-f]{1,4}:)*:)(?:/\d{1,3})?(?![0-9a-f:])",
             re.IGNORECASE,
         ),
         "private RFC 4193 IPv6 ULA address",

@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Inspect ELF dependencies, record build provenance and package the unified Linux release.
 
-Run stamp begin and end around the plugin build. Release checks the FlashNext stamp,
-scans the server and all seven plugins with readelf, and writes a reproducible USTAR
-archive and SHA256SUMS to a new folder. See release --help for the required files.
+Run stamp begin and end around the server and plugin builds. Release checks the server
+and all seven plugin stamps, enforces ROCm 10.2 metadata and portable ELF ceilings with
+readelf, and writes a reproducible USTAR archive and SHA256SUMS to a new folder. See
+release --help for the required files.
 """
 import argparse
 import gzip
@@ -150,12 +151,23 @@ def _ldconfig_paths():
     return found
 
 
+def _rocm_lib_dirs(rocm):
+    dirs = [rocm / "lib", rocm / "lib64"]
+    preferred = rocm / f"core-{ROCM_SERIES}/lib"
+    if preferred.is_dir():
+        dirs.append(preferred)
+    for cand in sorted(rocm.glob("core-*/lib")):
+        if cand.is_dir() and cand != preferred:
+            dirs.append(cand)
+    return dirs
+
+
 def needs(binary, rocm_path, libdirs=(), allow_incomplete=False):
     """Walk the libraries. Returns a dict with external (name -> "the engine": the engine names it itself), rocm_external
     (name -> the ROCm libraries of the build host that need it), rocm, unresolved, floors."""
     binary = Path(binary)
     rocm = Path(rocm_path).resolve() if rocm_path else None
-    rocm_dirs = [rocm / "lib", rocm / "lib64", *(p for p in sorted(rocm.glob("core-*/lib")) if p.is_dir())] if rocm else []
+    rocm_dirs = _rocm_lib_dirs(rocm) if rocm else []
     first = [Path(p) for p in libdirs] + rocm_dirs
     system = _ldconfig_paths()
 

@@ -294,6 +294,23 @@ class LibraryListTest(Fixture):
         r = self.tool(*self.release_args(binary, self.t / "dist_ok_core_ver", "--rocm-path", str(rocm)))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
+    def test_needs_prefers_matching_core_rocm_series_over_older_core_dir(self):
+        rocm = self.t / "rocm_multi"
+        old_lib = rocm / "core-10.1/lib"
+        new_lib = rocm / "core-10.2/lib"
+        old_lib.mkdir(parents=True)
+        new_lib.mkdir(parents=True)
+        old_hip = old_lib / "libamdhip64.so.7"
+        new_hip = new_lib / "libamdhip64.so.7"
+        self.cc(old_hip, "int hip_f(void){return 1;}", "-shared", "-fPIC", "-Wl,-soname,libamdhip64.so.7", "-lz")
+        self.cc(new_hip, "int hip_f(void){return 2;}", "-shared", "-fPIC", "-Wl,-soname,libamdhip64.so.7", "-lzstd")
+        binary = self.t / "engine_multi_core"
+        self.cc(binary, "int hip_f(void); int main(void){return hip_f()>9;}", f"-L{new_lib}", f"-l:{new_hip.name}", "-lm")
+        r, data = self.needs(binary, rocm)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(data["rocm_external"], ["libzstd.so.1"])
+        self.assertNotIn("libz.so.1", data["rocm_external"])
+
     def test_release_refuses_rpath_needs_extra_and_elf_ceiling_violations(self):
         # 1. Embedded RPATH must be refused during release.
         binary_rpath, rocm = self.world(with_rpath=True)
@@ -558,6 +575,21 @@ class StampTest(Fixture):
         plugin.write_bytes(b"changed")
         with self.assertRaises(release_engine.Refusal):
             release_engine.check_build_info(plugin, info, self.head)
+
+    def test_stamp_server_cli_writes_kind_server_and_passes_check_build_info(self):
+        server = self.repo / "crucible"
+        info = Path(str(server) + ".build-info")
+        r_begin = self.tool("stamp", "begin", "--server", str(server), "--repo", str(self.repo))
+        self.assertEqual(r_begin.returncode, 0, r_begin.stderr)
+        server.write_bytes(b"server-binary")
+        r_end = self.tool("stamp", "end", "--server", str(server), "--repo", str(self.repo))
+        self.assertEqual(r_end.returncode, 0, r_end.stderr)
+        parsed = dict(line.split(" ", 1) for line in info.read_text().splitlines())
+        self.assertEqual(parsed, {"commit": self.head, "dirty": "0", "binary_sha256": sha256_file(server), "kind": "server"})
+        self.assertEqual(release_engine.check_build_info(server, info, self.head)["binary_sha256"], sha256_file(server))
+        server.write_bytes(b"tampered")
+        with self.assertRaises(release_engine.Refusal):
+            release_engine.check_build_info(server, info, self.head)
 
     def test_end_writes_commit_clean_and_the_hash_of_the_binary(self):
         self.assertEqual(self.stamp("begin").returncode, 0)

@@ -186,7 +186,8 @@ With `CRUCIBLE_SPEC_STATS=1`, the plugin writes one `spec_stats` line per comple
 Use `--streams 1` through `--streams 16`.
 When you omit `--streams`, the server auto-fits host memory up to `8` streams on `128 GB`, `4` streams on `96 GB`, and `2` streams on `64 GB`.
 Each slot uses the same context limit.
-Without `--ctx`, `--ctx` defaults to `1,048,576` tokens and does not divide by the stream count because the unified paged KV pool shares physical pages across active slots.
+Without `--ctx`, the default context is `1,048,576` tokens and does not divide by stream count.
+The unified paged KV pool shares physical pages across active slots.
 For example, these commands start multi-stream servers with the default full context or an explicit context limit:
 
 ```sh

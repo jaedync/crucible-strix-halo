@@ -199,7 +199,7 @@ def sandbox_available():
         return False
     try:
         done, output = sandbox("print(1)", "", timeout=4)
-    except RuntimeError:
+    except (RuntimeError, OSError):
         return False
     return done and output.strip() == b"1"
 

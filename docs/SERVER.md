@@ -339,10 +339,11 @@ The server protects itself against a bad client:
 - `stream`: `true` or `false`.
 - `stream_options.include_usage`: include the final SSE usage event.
 - `spec`: draft depth (`0` disables speculative drafting for the request). Bounds and defaults depend on the model family:
-  Qwen4, Flash-Next, GLM-5.3, DeepSeek-V4.1, and Inkling-2 accept `0` through `7` (default `7`);
-  NemoChonk accepts `0` through `5` (default `5` for single-stream greedy requests, `3` for sampled or multi-stream requests), `0` through `15` (default `15`) with `--dflash`, and `0` only with `--mtp-window 0`;
-  Muse-Glimmer accepts `0` only (default `0`) without `--dflash` and `0` through `15` (default `15`) with `--dflash`;
-  Hy4 accepts `0` only (default `0`, returning HTTP 400 for positive values).
+  - Qwen4, Flash-Next, GLM-5.3, DeepSeek-V4.1, and Inkling-2 accept `0` through `7` (default `7`).
+  - NemoChonk accepts `0` through `5` (default `5` single-stream greedy, `3` sampled or multi-stream).
+    With `--dflash`, NemoChonk accepts `0` through `15` (default `15`). With `--mtp-window 0`, only `0` is valid.
+  - Muse-Glimmer accepts `0` only without `--dflash`, and `0` through `15` (default `15`) with `--dflash`.
+  - Hy4 accepts `0` only (default `0`). Positive values return HTTP 400.
 - `draft_q`: the draft confidence limit from `0` through `1`, default `0.3`; `0` disables it.
 - `draft_head`: `64k` by default; use `full` for the full vocabulary. In batched serve, the server flag
   `--draft-blocks FILE` (an absolute path) replaces the built-in 64K blocks for every request: a regular file of
@@ -468,8 +469,10 @@ By default, the server reserves tokens for the final answer so thinking models e
   `reasoning_closed_by` (`answer_room`, `max_thinking_tokens`, or `loop_guard`).
 - The close position depends only on the request, so it lands on the same token with any decode mode, layout, or load.
 
-On Mistral 5 Nano (NemoChonk), Qwen 4, and Flash-Next (when `CRUCIBLE_EXACT=0`), the engine holds the slot at the close position and adds the close tokens in place with `append` (see [Held requests and append](#held-requests-and-append)).
-When a backend does not report `append` (including Qwen 4 and Flash-Next under `CRUCIBLE_EXACT=1`), refuses the append, or retokenizes earlier reasoning tokens on close, the server stops the first job and starts a second job with the prompt, the generated reasoning, and the close text.
+On Mistral 5 Nano (NemoChonk), Qwen 4, and Flash-Next (`CRUCIBLE_EXACT=0`), the engine holds the slot at close.
+It then adds the close tokens in place with `append` (see [Held requests and append](#held-requests-and-append)).
+Some cases still stop the first job and start a second job with the prompt, reasoning, and close text.
+This fallback runs when a backend lacks `append` (including Qwen 4 and Flash-Next under `CRUCIBLE_EXACT=1`), refuses `append`, or retokenizes earlier tokens.
 That fallback job restores the prompt snapshot and prefills the reasoning again (about 1 s for each 1,300 tokens). Only turns that fall back to a second job pay this cost.
 The continuation depends only on the request. It is not bit-identical to one job that decodes the forced tokens,
 because the fallback job computes the reasoning with prefill arithmetic.
