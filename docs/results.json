@@ -63,7 +63,7 @@
     "bytes": 209573
   },
   "method": {
-    "prefill": "Nonce line followed by a UTF-8 Crucible source prefix from commit 10260e8. Size includes chat framing. Divide input tokens by client TTFT. Cache bypass, spec=0, max_tokens=8.",
+    "prefill": "Nonce line followed by a UTF-8 Crucible source prefix from commit 4450205. Size includes chat framing. Divide input tokens by client TTFT. Cache bypass, spec=0, max_tokens=8.",
     "repeat16k": "One v0.44.28 16KR1 prompt (448 lines), cache bypass. Continuity only.",
     "decode": "Median of three. Exclude the first token per request. Sum individual decode times for C=1. Use first-to-last span across streams for bursts.",
     "settings": "All five families run with shipped v0.58.2 defaults (--lookup 0, --conversation-cache-mib 0): NemoChonk uses the unified default full-k54 EXL3 trunk with lossless native_prefill and 16,384-row passes, Qwen 4 and Flash Next use MTP-7, GLM 5.3 uses MTP-3 (40,960 context for 32K), and DeepSeek V4.1 uses DSpark 5 with 2,048 prefill rows. Copy T=0 reproduces an 85-line conversation_cache.h C++ block (256 tokens, explicit --lookup 7; [THINK][/THINK] closed for NemoChonk)."

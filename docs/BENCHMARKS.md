@@ -6,16 +6,19 @@ These results come from one test machine, a Framework Desktop with a Ryzen AI Ma
 The GPU is a Radeon 8060S, gfx1151, with 40 compute units.
 [Calibration](CALIBRATION.md) records the measured limits and host setup.
 
-The [README](../README.md) shows the `v0.58.2` five-family sweep (`NemoChonk Nano`, `Qwen 4 35B`, `Qwen 3.8 Flash Next`, `GLM 5.3 Flash`, and `DeepSeek V4.1 Flash`) and the `v0.58.2` verbatim copy sweep.
+The [README](../README.md) shows the `v0.58.2` five-family sweep and the `v0.58.2` verbatim copy sweep.
+The five families are `NemoChonk Nano`, `Qwen 4 35B`, `Qwen 3.8 Flash Next`, `GLM 5.3 Flash`, and `DeepSeek V4.1 Flash`.
 Compare rates only for the same prompts, pack, settings, and stream count. Some earlier tables cite commits from private development branches.
 
 ## Unified v0.58.2 sweep (five families)
 
-As of `v0.58.2` (Dec 25, 2026, commit `4450205`), we ran a unified five-family sweep on Radeon 8060S (`gfx1151`, 128 GB LPDDR5X UMA, ROCm 10.2, Linux `7.2.11-arch1-1`, performance profile: 120 W sustained, 140 W boost).
+As of `v0.58.2` (Dec 25, 2026, commit `4450205`), we ran a unified five-family sweep on Radeon 8060S (`gfx1151`, 128 GB LPDDR5X UMA, ROCm 10.2).
+The host ran Linux `7.2.11-arch1-1` in the `performance` profile (`120 W` sustained, `140 W` boost).
 All six release binaries (`crucible` and the five model plugins) matched the `v0.58.2` `manifest.json` SHA-256 hashes.
 Every decode, source-code prefill, and verbatim copy rate is the median of 3 runs (`--conversation-cache-mib 0` unless stated otherwise).
-Cold `16K` and `32K` prefill prompts use real non-repeating Crucible source code from commit `10260e8` with unique nonces and `cache_control: "bypass"` (`cached=0`).
-All five families ran with shipped `v0.58.2` defaults (`--lookup 0`): NemoChonk Nano used the unified default `full-k54` EXL3 trunk with lossless `native_prefill` and `16,384`-row passes.
+Cold `16K` and `32K` prefill prompts use real non-repeating Crucible source code from commit `4450205` with unique nonces and `cache_control: "bypass"` (`cached=0`).
+All five families ran with shipped `v0.58.2` defaults (`--lookup 0`).
+NemoChonk Nano used the unified default `full-k54` EXL3 trunk with lossless `native_prefill` and `16,384`-row passes.
 See [results.json](results.json) for full artifact hashes, corpus hashes, sampling presets, and telemetry.
 
 <p>
@@ -32,7 +35,7 @@ See [results.json](results.json) for full artifact hashes, corpus hashes, sampli
 | Model | Pack | Streams | Mode | Greedy (tok/s) | Sampled (tok/s) | Mean power (W) | Median clock (MHz) |
 |---|---|---:|---|---:|---:|---:|---:|
 | NemoChonk Nano (Mistral 5 Nano) | `full-k54` + native prefill | 1 | MTP-5/3 | 91.58 | 84.91 | 113.5 / 111.6 | 2,897 / 2,890 |
-| NemoChonk Nano (Mistral 5 Nano) | `full-k54` + native prefill | 8 | MTP-5/3 | 205.89 | 191.14 | 119.5 / 119.8 | 2,830 / 2,765 |
+| NemoChonk Nano (Mistral 5 Nano) | `full-k54` + native prefill | 8 | MTP-5/3 | 205.89 | 191.14 | 119.5 / 119.9 | 2,830 / 2,765 |
 | Qwen 4 35B | `4.08 HQ` | 1 | MTP-7 | 126.22 | 117.88 | 115.7 / 112.4 | 2,900 / 2,899 |
 | Qwen 4 35B | `4.08 HQ` | 16 | MTP-7 | 513.42 | 467.67 | 122.4 / 125.6 | 2,898 / 2,899 |
 | Qwen 3.8 Flash Next | `4.05bpw_h6_ng6` | 1 | MTP-7 | 81.15 | 77.74 | 123.2 / 121.9 | 2,899 / 2,899 |
@@ -56,6 +59,7 @@ See [results.json](results.json) for full artifact hashes, corpus hashes, sampli
 
 All five families reproduced the same deterministic 85-line `engine/runtime/conversation_cache.h` C++ block (`prompt_sha256` `7f4918e1058b`, 3-run medians).
 NemoChonk closed `[THINK][/THINK]` via `/v1/completions` token IDs (`0` reasoning tokens).
+`GLM 5.3 Flash` emitted `28` reasoning tokens before the copy; the other four families emitted `0`.
 
 | Model | Measured pack | Speculative mode | Copy `T=0` median (tok/s) | Trials (tok/s) |
 |---|---|---|---:|---|
@@ -106,6 +110,7 @@ NemoChonk `C=4` full-wall aggregate throughput was `162.45` (`T=0`) and `160.65`
 
 All five families reproduced the same deterministic 85-line `engine/runtime/conversation_cache.h` C++ block (`prompt_sha256` `7f4918e1058b`, 3-run medians).
 NemoChonk closed `[THINK][/THINK]` via `/v1/completions` token IDs (`0` reasoning tokens).
+`GLM 5.3 Flash` emitted `28` reasoning tokens before the copy; the other four families emitted `0`.
 
 | Model | Measured pack | Speculative mode | Copy `T=0` median (tok/s) | Trials (tok/s) |
 |---|---|---|---:|---|
