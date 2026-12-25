@@ -143,9 +143,9 @@ FFI_CLONE_PAIR_CEILINGS: dict[tuple[str, str], int] = {
     ('engine/ffi/glm5next_ffi.hip', 'engine/ffi/muse_glimmer_ffi.hip'): 81,
     ('engine/ffi/inkling2_backend.h', 'engine/ffi/inkling2_ffi.hip'): 116,
     ('engine/ffi/inkling2_backend.h', 'engine/ffi/muse_glimmer_backend.h'): 74,
-    ('engine/ffi/inkling2_backend.h', 'engine/ffi/muse_glimmer_ffi.hip'): 61,
+    ('engine/ffi/inkling2_backend.h', 'engine/ffi/muse_glimmer_ffi.hip'): 52,
     ('engine/ffi/inkling2_ffi.hip', 'engine/ffi/muse_glimmer_backend.h'): 46,
-    ('engine/ffi/inkling2_ffi.hip', 'engine/ffi/muse_glimmer_ffi.hip'): 248,
+    ('engine/ffi/inkling2_ffi.hip', 'engine/ffi/muse_glimmer_ffi.hip'): 239,
     ('engine/ffi/muse_glimmer_backend.h', 'engine/ffi/muse_glimmer_ffi.hip'): 60,
 }
 
