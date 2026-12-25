@@ -7,10 +7,13 @@
 // have the bits of gpu::RouteAndPrepare and TokenRows.
 #pragma once
 
-#include "../ops.h"
 #include "panel.h"
 
 namespace crucible::nemochonk::kernels::native_route {
+
+constexpr int kExperts = linear::kExperts, kTop = linear::kTop, kLatent = w2::kOut;
+
+__device__ __forceinline__ float Logistic(float x) { return 1.f / (1.f + expf(-x)); }
 
 __device__ __forceinline__ float WaveMax(float v) {
 #pragma unroll
@@ -69,7 +72,7 @@ static __global__ void __launch_bounds__(128)
   float score[kScores];
 #pragma unroll
   for (int i = 0; i < kScores; ++i) {
-    score[i] = vector_ops::Logistic(__uint_as_float(raw[i / kEach][i % kEach])) +
+    score[i] = Logistic(__uint_as_float(raw[i / kEach][i % kEach])) +
                __uint_as_float(offset[i / kEach][i % kEach]);
     if (isnan(score[i])) score[i] = -INFINITY;
   }
@@ -93,7 +96,7 @@ static __global__ void __launch_bounds__(128)
     for (int i = 0; i < kScores; ++i) score[i] = taken == unsigned(i) ? -INFINITY : score[i];
   }
   // The mixture weights do not include the bias. The sum keeps the order of the ranks.
-  const float value = lane < kTop ? vector_ops::Logistic(logits[own]) : 0.f;
+  const float value = lane < kTop ? Logistic(logits[own]) : 0.f;
   float sum = 0;
 #pragma unroll
   for (int i = 0; i < kTop; ++i)
