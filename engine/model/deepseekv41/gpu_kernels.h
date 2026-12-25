@@ -489,12 +489,8 @@ Dsv41Fp4ActQuantKernel(float* __restrict__ x, int total_elems, int block_size, i
 // 1. RMSNorm (rms_norm_eps = 1e-20)
 // ---------------------------------------------------------------------------
 
-__global__ void __launch_bounds__(256)
-Dsv41RmsNormKernel(const float* x, const float* __restrict__ w, int rows, int dim, float eps,
-                   int round_bf16, float* out) {
-  const int row = static_cast<int>(blockIdx.x);
-  if (row >= rows) return;
-  __shared__ float s_red[8];
+__device__ __forceinline__ void Dsv41RmsNormRow(const float* x, const float* w, int row, int dim, float eps,
+                                                int round_bf16, float* out, float* s_red) {
   const float* xr = x + static_cast<size_t>(row) * static_cast<size_t>(dim);
   float* yr = out + static_cast<size_t>(row) * static_cast<size_t>(dim);
   float sq = 0.0f;
@@ -508,6 +504,25 @@ Dsv41RmsNormKernel(const float* x, const float* __restrict__ w, int rows, int di
     const float v = xr[i] * rstd * w[i];
     yr[i] = round_bf16 ? Dsv41RoundBf16(v) : v;
   }
+}
+
+__global__ void __launch_bounds__(256)
+Dsv41RmsNormKernel(const float* x, const float* __restrict__ w, int rows, int dim, float eps,
+                   int round_bf16, float* out) {
+  __shared__ float s_red[8];
+  const int row = static_cast<int>(blockIdx.x);
+  if (row < rows) Dsv41RmsNormRow(x, w, row, dim, eps, round_bf16, out, s_red);
+}
+
+// Two in-place BF16 norms in one launch. Grid: (rows, 2), Block: 256.
+__global__ void __launch_bounds__(256)
+Dsv41RmsNormPairKernel(float* a, const float* __restrict__ wa, int dim_a, float* b, const float* __restrict__ wb, int dim_b,
+                       int rows, float eps) {
+  __shared__ float s_red[8];
+  const int row = static_cast<int>(blockIdx.x);
+  const bool second = blockIdx.y != 0;
+  float* x = second ? b : a;
+  if (row < rows) Dsv41RmsNormRow(x, second ? wb : wa, row, second ? dim_b : dim_a, eps, 1, x, s_red);
 }
 
 // ---------------------------------------------------------------------------
@@ -2774,48 +2789,6 @@ Dsv41Exl3PairFastGemvKernel(const uint32_t* __restrict__ tiles_a, const __half* 
   Dsv41Exl3FastGemvBody<K, R_MAX, FUSED_OUT>(is_b ? tiles_b : tiles_a, is_b ? out_scale_b : out_scale_a,
                                              is_b ? xh_b : xh_a, in_dim, out_dim, n_valid, g, s, FUSED_OUT ? 1 : S,
                                              stagger, round_bf16, out_dim, 0, is_b ? dst_b : dst_a, s_wt, s_xs);
-}
-
-// Fused pair EXL3 output transform reducing K-split partials for both w1 and w3 in 1 launch.
-__global__ void __launch_bounds__(256)
-Dsv41Exl3PairOutTransformKernel(const float* __restrict__ part_a, const __half* __restrict__ out_scale_a,
-                                const float* __restrict__ part_b, const __half* __restrict__ out_scale_b, int rows,
-                                int out_dim, int S, int round_bf16, float* __restrict__ dst_a,
-                                float* __restrict__ dst_b) {
-  const int blk_per_row = out_dim >> 7;
-  const int w = static_cast<int>(blockIdx.x) * 8 + static_cast<int>(threadIdx.x >> 5);
-  if (w >= rows * blk_per_row) return;
-  const int r = w / blk_per_row;
-  const int blk = w - r * blk_per_row;
-  const int lane = threadIdx.x & 31;
-  const int c0 = blk * 128 + lane * 4;
-  const size_t split_stride = static_cast<size_t>(rows) * static_cast<size_t>(out_dim);
-  const size_t base_off = static_cast<size_t>(r) * static_cast<size_t>(out_dim) + c0;
-
-  float acc_a[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-  float acc_b[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-  for (int s = 0; s < S; ++s) {
-    const float* pa = part_a + static_cast<size_t>(s) * split_stride + base_off;
-    const float* pb = part_b + static_cast<size_t>(s) * split_stride + base_off;
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-      acc_a[i] += pa[i];
-      acc_b[i] += pb[i];
-    }
-  }
-  __half sca[4], scb[4];
-  crucible::LinScaleLane(out_scale_a, c0, sca);
-  crucible::LinScaleLane(out_scale_b, c0, scb);
-  float va[4], vb[4];
-  crucible::LinOutLane<true>(acc_a, sca, va);
-  crucible::LinOutLane<true>(acc_b, scb, vb);
-  float* da = dst_a + base_off;
-  float* db = dst_b + base_off;
-#pragma unroll
-  for (int i = 0; i < 4; ++i) {
-    da[i] = round_bf16 ? Dsv41RoundBf16(va[i]) : va[i];
-    db[i] = round_bf16 ? Dsv41RoundBf16(vb[i]) : vb[i];
-  }
 }
 
 // Multi-row exact EXL3 mul1 GEMV supporting K=1, 15 (1.5 bpw), 2, 25, 3, 35, 4, 5, 6, 7, 8.

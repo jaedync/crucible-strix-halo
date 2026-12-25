@@ -1,0 +1,12 @@
+id: py-type-ignore
+valid:
+  - |
+    x: int = 1
+  - |
+    # normal comment about types
+    msg = "type: ignore in a string"
+invalid:
+  - |
+    x = bad_call()  # type: ignore
+  - |
+    y = bad_call()  # type: ignore[arg-type]

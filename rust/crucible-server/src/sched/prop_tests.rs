@@ -359,8 +359,11 @@ enum Op {
     /// The client leaves job index % jobs during the next worker pass, after its cancel sweep (the HTTP thread
     /// races the worker loop).
     CancelInPass(usize),
-    /// continue_job(job index % jobs, ...): the continuation, then the cancel of the first job.
-    Continue { index: usize, extra: i64, max_tokens: i64 },
+    /// continue_job(job index % jobs, ...): the continuation, then the cancel of the first job. Its grammar gets
+    /// `pending` refusals.
+    Continue { index: usize, extra: i64, max_tokens: i64, pending: i64 },
+    /// One command takes longer than KEEP_SECONDS (a large prefill on the real device).
+    LongCommand,
     /// Worker passes, TICK seconds apart.
     Tick(usize),
 }
@@ -372,7 +375,9 @@ fn op_strategy() -> impl Strategy<Value = Op> {
         1 => any::<usize>().prop_map(Op::Cancel),
         // usize::MAX: the newest job (often a continuation that the client leaves at once)
         1 => prop_oneof![any::<usize>(), Just(usize::MAX)].prop_map(Op::CancelInPass),
-        1 => (any::<usize>(), 1i64..=6, 1i64..=4).prop_map(|(index, extra, max_tokens)| Op::Continue { index, extra, max_tokens }),
+        2 => (any::<usize>(), 1i64..=6, 1i64..=4, prop_oneof![1 => Just(0i64), 1 => 1i64..=9])
+            .prop_map(|(index, extra, max_tokens, pending)| Op::Continue { index, extra, max_tokens, pending }),
+        1 => Just(Op::LongCommand),
         3 => (1i64..=20, 1i64..=5, 2i64..=9)
             .prop_map(|(prompt, cap, max_tokens)| Op::Think { prompt, cap, max_tokens }),
         3 => (any::<usize>(), 1i64..=9, 1i64..=6, prop::bool::weighted(0.8))
@@ -395,8 +400,6 @@ struct Tracked {
     max_tokens: i64,
     rejected: bool,
     dead_end: bool,
-    /// it was sent for a held slot, so it reserved no tokens
-    appended: bool,
 }
 
 struct Harness {
@@ -412,6 +415,9 @@ struct Harness {
     cancel_in_pass: Option<usize>,
     died: bool,
     failed: Option<SchedError>,
+    long_commands: usize,
+    /// the continuations that compiled with a kept slot
+    kept_compiles: HashSet<usize>,
     next_tag: i64,
 }
 
@@ -456,6 +462,8 @@ impl Harness {
             cancel_in_pass: None,
             died: false,
             failed: None,
+            long_commands: 0,
+            kept_compiles: HashSet::new(),
             next_tag: 1000,
         }
     }
@@ -496,7 +504,7 @@ impl Harness {
         let result = batch_continue(&self.shared, &first, &ids, &request(max_tokens), &SubmitOptions::new());
         let closed = self.shared.closed.is_set() || self.shared.fatal().is_some();
         let Ok(job) = result else {
-            assert!(closed || ids.len() as i64 > self.limit - before, "the answer of a held job was refused");
+            assert!(closed || (!held && self.shared.jobs.full()), "the answer of a held job was refused");
             return None;
         };
         assert!(!closed);
@@ -511,7 +519,6 @@ impl Harness {
             max_tokens,
             rejected: false,
             dead_end: false,
-            appended: held,
         });
         Some(job)
     }
@@ -542,7 +549,7 @@ impl Harness {
         }
         let before = self.shared.pending_tokens();
         let refuse = self.shared.jobs.full()
-            || prompt > self.limit - before
+            || (after.is_none() && prompt > self.limit - before)
             || self.shared.closed.is_set()
             || self.shared.fatal().is_some();
         let options = SubmitOptions { after, think_cap, ..SubmitOptions::new() };
@@ -559,7 +566,6 @@ impl Harness {
                     max_tokens,
                     rejected,
                     dead_end,
-                    appended: false,
                 });
                 Some(job)
             }
@@ -596,7 +602,6 @@ impl Harness {
                 max_tokens,
                 rejected: false,
                 dead_end: false,
-                appended: false,
             });
         }
     }
@@ -646,12 +651,19 @@ impl Harness {
                     self.round();
                 }
             }
-            Op::Continue { index, extra, max_tokens } => {
+            // Fewer than output_timeout seconds in one case.
+            Op::LongCommand if self.long_commands < 8 => {
+                self.long_commands += 1;
+                self.clock.advance(super::batch::KEEP_SECONDS + 0.5);
+                self.round();
+            }
+            Op::LongCommand => self.round(),
+            Op::Continue { index, extra, max_tokens, pending } => {
                 if !self.jobs.is_empty() {
                     let n = index % self.jobs.len();
                     let first = self.jobs[n].job.clone();
                     let prompt = (first.ids_len() + extra).min(48);
-                    if self.submit(prompt, *max_tokens, Some(first.clone()), (0, false, false)).is_some() {
+                    if self.submit(prompt, *max_tokens, Some(first.clone()), (*pending, false, false)).is_some() {
                         self.jobs[n].left = true;
                         first.cancel_job();
                     }
@@ -697,6 +709,7 @@ impl Harness {
                 }
                 self.batch.sync_count();
                 self.check_admitted();
+                self.check_compiling();
                 self.batch.schedule()
             })();
             if let Err(error) = pass {
@@ -707,7 +720,7 @@ impl Harness {
                 );
                 // _work: the error fails the backend and closes it; the finally block clears the worker state.
                 if !self.shared.closed.is_set() {
-                    self.shared.set_fatal(WORKER_FAILED);
+                    self.shared.set_fatal_if_unset(WORKER_FAILED);
                     self.shared.close_jobs();
                     if let Err(e) = self.link.shutdown(0.0, self.shared.sink.as_ref()) {
                         panic!("shutdown: {e}");
@@ -819,10 +832,17 @@ impl Harness {
         let arriving = self.shared.jobs.with_items(|q| q.iter().map(|j| 1 + j.siblings().len()).sum::<usize>());
         let waiting = b.waiting.len() + b.siblings.len() + b.paused.len() + arriving;
         assert_eq!(load, (b.active.len(), waiting), "HTTP load");
-        // S2-F6: serve_held enforces WAITING_LIMIT and admission headroom on fallback, so pending never exceeds limit.
-        assert!(self.shared.pending_tokens() <= self.limit);
+        // FV2-F6: continuations of accepted requests may pass the pending-token and waiting-queue limits,
+        // while their tokens still count toward pending and block ordinary new requests over the limit.
+        let cont_tokens: i64 = b.waiting.iter().filter(|j| j.after.is_some()).map(|j| j.reserved_tokens()).sum::<i64>()
+            + self
+                .shared
+                .jobs
+                .with_items(|q| q.iter().filter(|j| j.after.is_some()).map(|j| j.reserved_tokens()).sum::<i64>());
+        assert!(self.shared.pending_tokens() - cont_tokens <= self.limit);
         if b.kept.is_empty() {
-            assert!(b.waiting.len() <= super::batch::WAITING_LIMIT);
+            let non_cont_waiting = b.waiting.iter().filter(|j| j.after.is_none()).count();
+            assert!(non_cont_waiting <= super::batch::WAITING_LIMIT);
         }
         assert!(b.active.len() <= self.contexts.len());
     }
@@ -835,18 +855,25 @@ impl Harness {
         for job in &b.siblings {
             let leader = job.fork_of.as_ref().and_then(std::sync::Weak::upgrade).expect("a leader");
             let prefills = b.active.values().any(|e| Arc::ptr_eq(&e.job, &leader) && !e.ready);
-            assert!(prefills || b.waiting.iter().any(|j| Arc::ptr_eq(j, &leader)), "a sibling waits for nobody");
+            // A leader that paused in its prompt runs the prompt again, and its siblings copy it then.
+            let paused = b.paused.iter().any(|p| Arc::ptr_eq(&p.job, &leader) && p.generated_tokens.is_empty());
+            let waits = b.waiting.iter().any(|j| Arc::ptr_eq(j, &leader));
+            assert!(prefills || paused || waits, "a sibling waits for nobody");
         }
         // A preempted request goes first, but one that waits for its answer stops nobody.
         let stopped = b.paused.iter().any(|p| p.job.think_cap_value() != Some(p.generated_tokens.len() as i64));
-        // A kept slot waits only for a live continuation, and for KEEP_SECONDS at most.
+        // A kept slot waits only for a live continuation, for KEEP_SECONDS or for the limit of its compile at most.
         let now = self.clock.monotonic_now();
         for (first, _, since) in b.kept.values() {
-            assert!(
-                first.successor().is_some_and(|f| !f.is_cancelled()),
-                "a kept slot waits for a continuation that is gone"
-            );
-            assert!(now - since <= super::batch::KEEP_SECONDS, "a kept slot outlived KEEP_SECONDS");
+            let follow = first.successor().filter(|f| !f.is_cancelled());
+            assert!(follow.is_some(), "a kept slot waits for a continuation that is gone");
+            match follow.and_then(|f| b.compile_waits.get(&f.key())) {
+                Some((start, _)) => assert!(
+                    now - start <= constraint::COMPILE_WAIT_SECONDS + constraint::COMPILE_POLL_SECONDS,
+                    "a kept slot outlived the limit of a compile"
+                ),
+                None => assert!(now - since <= super::batch::KEEP_SECONDS, "a kept slot outlived KEEP_SECONDS"),
+            }
         }
         if !stopped && !(b.kv_pool_blocked && !b.active.is_empty()) {
             let now = self.clock.monotonic_now();
@@ -869,6 +896,21 @@ impl Harness {
                 );
             }
             assert!(self.shared.jobs.is_empty() || b.waiting.len() >= super::batch::WAITING_LIMIT);
+        }
+    }
+
+    /// A continuation that has the slot of its first job when its grammar compiles does not lose it to the clock.
+    fn check_compiling(&mut self) {
+        let b = &self.batch;
+        for job in b.waiting.iter().filter(|j| !j.is_cancelled() && b.compile_waits.contains_key(&j.key())) {
+            // The kept slot is for the newest continuation of its first job.
+            let newest = |first: &&Arc<SchedJob>| first.successor().is_some_and(|f| Arc::ptr_eq(&f, job));
+            let Some(first) = job.after.as_ref().filter(newest) else { continue };
+            if b.kept.contains_key(&first.key()) {
+                self.kept_compiles.insert(job.key());
+            } else {
+                assert!(!self.kept_compiles.contains(&job.key()), "a compiling continuation lost its slot");
+            }
         }
     }
 
@@ -922,16 +964,11 @@ impl Harness {
                     assert_eq!(int_of(terminal.get("completion_tokens")), Some(tracked.max_tokens));
                     assert_eq!(tokens.len() as i64, tracked.max_tokens);
                 }
-                _ => {
-                    let append_overflow = tracked.appended
-                        && terminal.get("error").and_then(Value::as_str)
-                            == Some("The batch request queue is full. Try again later.");
-                    assert!(
-                        self.died || tracked.rejected || append_overflow || (tracked.dead_end && tracked.max_tokens > 1),
-                        "job {} failed without a cause: {terminal:?}",
-                        tracked.tag
-                    );
-                }
+                _ => assert!(
+                    self.died || tracked.rejected || (tracked.dead_end && tracked.max_tokens > 1),
+                    "job {} failed without a cause: {terminal:?}",
+                    tracked.tag
+                ),
             }
         }
         if self.failed.is_none() {
@@ -1003,6 +1040,26 @@ proptest! {
     ) {
         run_case(limit, &MIXED, &ops, death_at, fork);
     }
+}
+
+/// Two continuations of one job, and both grammars compile. The kept slot is for the newest one, so the other one opens as
+/// a usual request.
+#[test]
+fn an_older_continuation_does_not_wait_for_the_kept_slot() {
+    let open = Op::Open { prompt: 1, max_tokens: 5, pending: 0, rejected: false, dead_end: false };
+    let next = |index, pending| Op::Continue { index, extra: 1, max_tokens: 1, pending };
+    run_case(1_000_000, &MIXED, &[open, Op::Tick(1), next(0, 1), next(0, 2)], None, false);
+}
+
+/// Two continuations outgrow their short slots, and only one full slot exists. The first one has it while its grammar
+/// compiles, so the other one must not take it.
+#[test]
+fn a_continuation_does_not_take_the_slot_of_one_that_compiles() {
+    let open = |prompt| Op::Open { prompt, max_tokens: 1, pending: 0, rejected: false, dead_end: false };
+    let next = |index, extra, max_tokens, pending| Op::Continue { index, extra, max_tokens, pending };
+    let think = Op::Think { prompt: 1, cap: 1, max_tokens: 2 };
+    let ops = [open(27), open(26), Op::Tick(1), think, next(1, 6, 2, 0), next(0, 4, 3, 1)];
+    run_case(1_000_000, &MIXED, &ops, None, false);
 }
 
 /// The prompt rows that the engine ran for a request: its prefill commands less the ones that ran no row.

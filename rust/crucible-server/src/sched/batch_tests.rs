@@ -14,6 +14,8 @@ use crucible_chat::{Dict, Value};
 use indexmap::IndexMap;
 use std::sync::{Arc, Mutex};
 
+mod state_order_tests;
+
 fn err_is_runtime<T>(r: Result<T, SchedError>) -> bool {
     matches!(r, Err(e) if e.is_runtime_error())
 }
@@ -849,7 +851,7 @@ fn nano_interleave_reserves_one_pass_per_chunk() {
     s.batch.model_layers = 72;
     s.batch.prefill_rows = Some(512);
     s.batch.interleave_min_rows = 0;
-    let decoder = job_with(d(r#"{"ids":[1],"max_tokens":16}"#), super::scheduler::PASS_EVENTS);
+    let decoder = job_with(d(r#"{"ids":[1],"max_tokens":16}"#), s.batch.pass_event_budget());
     let mut ready = live(decoder.clone());
     ready.ready = true;
     s.batch.active.insert(2, ready);
@@ -869,7 +871,7 @@ fn nano_layer_interleave_reserves_multi_pass_at_2048() {
     s.batch.prefill_rows = Some(2048);
     s.batch.prefill_interleave = 8;
     s.batch.interleave_min_rows = 256;
-    let need = super::scheduler::PASS_EVENTS * super::scheduler::interleave_passes(8, 72);
+    let need = s.batch.pass_event_budget() * super::scheduler::interleave_passes(8, 72);
     assert_eq!(super::scheduler::interleave_passes(8, 72), 9);
     let decoder = job_with(d(r#"{"ids":[1],"max_tokens":64}"#), need);
     let mut ready = live(decoder.clone());
@@ -890,7 +892,7 @@ fn nano_layer_interleave_multi_part_prunes_finished_decoder_and_switches_to_solo
     s.batch.prefill_rows = Some(2048);
     s.batch.prefill_interleave = 8;
     s.batch.interleave_min_rows = 256;
-    let cap = 32 + super::scheduler::PASS_EVENTS * super::scheduler::interleave_passes(8, 72);
+    let cap = 32 + s.batch.pass_event_budget() * super::scheduler::interleave_passes(8, 72);
     let j1 = job_with(d(r#"{"ids":[1],"max_tokens":2,"spec":5}"#), cap);
     let j2 = job_with(d(r#"{"ids":[1],"max_tokens":64,"spec":5}"#), cap);
     let pf = job_with(d(&format!(r#"{{"ids":{},"max_tokens":8}}"#, range_ids(4096))), cap);
@@ -924,17 +926,19 @@ fn nano_layer_interleave_multi_part_prunes_finished_decoder_and_switches_to_solo
 #[test]
 fn nano_event_capacity_grows_for_72_layer_interleave() {
     use super::batch_backend::interleave_event_capacity;
-    assert_eq!(interleave_event_capacity(86, 0, 72), 86);
-    // Default every=8 on 72-layer Nano: 9 passes * PASS_EVENTS (9) + 32 = 113 (> 48-layer default 86).
-    let at8 = interleave_event_capacity(86, 8, 72);
-    assert_eq!(at8, 32 + super::scheduler::PASS_EVENTS * 9);
-    assert!(at8 > 86);
+    let pass_events = super::scheduler::PASS_EVENTS;
+    let base_48 = 32 + pass_events * 6;
+    assert_eq!(interleave_event_capacity(base_48, 0, 72, pass_events), base_48);
+    // Default every=8 on 72-layer Nano: 9 passes * PASS_EVENTS (17) + 32 = 185 (> 48-layer default 134).
+    let at8 = interleave_event_capacity(base_48, 8, 72, pass_events);
+    assert_eq!(at8, 32 + pass_events * 9);
+    assert!(at8 > base_48);
     // Extreme every=1 on 72-layer Nano: 70 passes * PASS_EVENTS + 32.
-    let at1 = interleave_event_capacity(86, 1, 72);
-    assert_eq!(at1, 32 + super::scheduler::PASS_EVENTS * super::scheduler::interleave_passes(1, 72));
+    let at1 = interleave_event_capacity(base_48, 1, 72, pass_events);
+    assert_eq!(at1, 32 + pass_events * super::scheduler::interleave_passes(1, 72));
     for every in 1..=47 {
-        let cap = interleave_event_capacity(86, every, 72);
-        let need = super::scheduler::PASS_EVENTS * super::scheduler::interleave_passes(every, 72);
+        let cap = interleave_event_capacity(base_48, every, 72, pass_events);
+        let need = pass_events * super::scheduler::interleave_passes(every, 72);
         assert!(cap >= need + 32, "every={every} cap={cap} need={need}");
     }
 }
@@ -1729,73 +1733,6 @@ fn test_a_short_chunk_command_names_no_decoders() {
     let sent = lock(&sent).clone();
     assert_eq!(sent.len(), 1);
     assert!(crucible_chat::value::py_eq(&sent[0], &v(r#"{"op": "prefill", "request_id": 1}"#)), "{sent:?}");
-}
-
-#[test]
-fn test_adaptive_interleave_and_nano_chunks_follow_prefix_length() {
-    let need = 32 + super::scheduler::PASS_EVENTS * super::scheduler::interleave_passes(2, 72);
-    let mut s = scripted();
-    s.batch.shared.config_mut().model.arch = "nemochonk".into();
-    s.batch.model_layers = 72;
-    s.batch.prefill_rows = Some(2048);
-    s.batch.prefill_interleave = 10;
-    s.batch.interleave_min_rows = 0;
-    let prompt = job_with(
-        d(&format!(r#"{{"ids": {}, "max_tokens": 8, "stop_ids": [99], "spec": 0}}"#, range_ids(300_000))),
-        need,
-    );
-    let mut prefiller = live(prompt);
-    prefiller.prefilled = 200_000;
-    prefiller.slot_context = 524_288;
-    s.batch.active.insert(1, prefiller);
-
-    let sent = Arc::new(Mutex::new(Vec::<(Dict, Option<i64>)>::new()));
-    let record = sent.clone();
-    s.batch.command_stub = Some(Box::new(move |payload: &Dict, rows| {
-        lock(&record).push((payload.clone(), rows));
-        (0.0, 0.1)
-    }));
-
-    // 0 decoders: solo estimate stays on the advertised 2048-row grid and names no decoders.
-    s.batch.prefill(1).expect("solo");
-    {
-        let sent = lock(&sent);
-        assert_eq!(sent.len(), 1);
-        assert!(sent[0].0.get("every").is_none());
-        assert_eq!(sent[0].1, Some(2048));
-    }
-
-    for decoders in 1..=8 {
-        s.batch.active.retain(|id, _| *id == 1);
-        for id in 2..=(decoders + 1) {
-            let job = job_with(d(r#"{"ids":[1],"max_tokens":16,"stop_ids":[99],"spec":0}"#), need);
-            let mut ready = live(job);
-            ready.ready = true;
-            ready.count = 1;
-            s.batch.active.insert(id, ready);
-        }
-        lock(&sent).clear();
-        s.batch.active.get_mut(&1).expect("prefiller").prefilled = 200_000;
-        s.batch.prefill(1).expect("contended");
-        let sent = lock(&sent);
-        assert_eq!(sent.len(), 1, "decoders={decoders}");
-        assert_eq!(int_of(sent[0].0.get("every")), Some(5), "decoders={decoders}");
-        assert_eq!(sent[0].1, Some(1024), "decoders={decoders}");
-        let ids = sent[0].0.get("request_ids").and_then(Value::as_list).unwrap_or_default();
-        assert_eq!(ids.len(), decoders as usize, "decoders={decoders}");
-    }
-
-    // Exact / fallback 512-row grid does not shrink.
-    s.batch.prefill_rows = Some(512);
-    s.batch.active.retain(|id, _| *id == 1 || *id == 2);
-    lock(&sent).clear();
-    s.batch.active.get_mut(&1).expect("prefiller").prefilled = 200_000;
-    s.batch.prefill(1).expect("exact-grid");
-    {
-        let sent = lock(&sent);
-        assert_eq!(sent[0].1, Some(512));
-        assert_eq!(int_of(sent[0].0.get("every")), Some(5));
-    }
 }
 
 #[test]
@@ -2912,6 +2849,7 @@ fn test_lifo_pause_resume_zero_lost_or_duplicated_tokens_and_cancel_while_paused
         paused_epoch: 10,
         original_request_id: 9,
         paused_generation: 9,
+        paused_since: None,
     });
     j3.cancel_job();
     assert!(s.batch.sweep_cancelled());
@@ -2957,6 +2895,7 @@ fn test_single_session_pool_limit_and_kv_pool_status_refresh() {
         paused_epoch: 0,
         original_request_id: 7,
         paused_generation: 7,
+        paused_since: None,
     });
     s.batch.waiting.push_back(job(r#"{"ids": [8, 9], "max_tokens": 4}"#));
     s.link.respond(|_| {
@@ -3241,6 +3180,7 @@ fn test_phase2c_audit_regressions_c1_h2_m1_m4_l2() {
             paused_epoch: 1,
             original_request_id: 4,
             paused_generation: 4,
+            paused_since: None,
         });
         s.link.respond(|_| {
             vec![
@@ -3916,6 +3856,7 @@ fn routed_resume_names_its_pause() {
             paused_epoch: 1,
             original_request_id: 4,
             paused_generation: 41,
+            paused_since: None,
         });
         let seen = std::sync::Arc::new(std::sync::Mutex::new(None::<Value>));
         let sent = seen.clone();
@@ -3989,6 +3930,7 @@ fn paused_job_blocks_only_fitting_ready_slots() {
         paused_epoch: 1,
         original_request_id: 1,
         paused_generation: 1,
+        paused_since: None,
     });
     let short_wait = job(r#"{"ids":[4,5],"max_tokens":16}"#);
     s.batch.shared.add_pending(short_wait.ids_len());
@@ -4017,6 +3959,7 @@ fn paused_job_blocks_only_fitting_ready_slots() {
         paused_epoch: 1,
         original_request_id: 1,
         paused_generation: 1,
+        paused_since: None,
     });
     let wait2 = job(r#"{"ids":[4,5],"max_tokens":16}"#);
     s2.batch.shared.add_pending(wait2.ids_len());
@@ -4044,6 +3987,7 @@ fn paused_job_blocks_only_fitting_ready_slots() {
         paused_epoch: 1,
         original_request_id: 2,
         paused_generation: 1,
+        paused_since: None,
     });
     let wait3 = job(r#"{"ids":[4,5],"max_tokens":16}"#);
     s3.batch.shared.add_pending(wait3.ids_len());
@@ -4073,6 +4017,7 @@ fn admit_paused_scans_past_oversized_and_compiling_paused_heads() {
         paused_epoch: 1,
         original_request_id: 1,
         paused_generation: 1,
+        paused_since: None,
     });
     s.batch.paused.push_back(PausedJob {
         job: p_small.clone(),
@@ -4084,6 +4029,7 @@ fn admit_paused_scans_past_oversized_and_compiling_paused_heads() {
         paused_epoch: 1,
         original_request_id: 2,
         paused_generation: 2,
+        paused_since: None,
     });
     let w = job(r#"{"ids":[6,7],"max_tokens":16}"#);
     s.batch.shared.add_pending(w.ids_len());
@@ -4117,6 +4063,7 @@ fn admit_paused_scans_past_oversized_and_compiling_paused_heads() {
         paused_epoch: 1,
         original_request_id: 1,
         paused_generation: 1,
+        paused_since: None,
     });
     s2.batch.paused.push_back(PausedJob {
         job: p_ready.clone(),
@@ -4128,6 +4075,7 @@ fn admit_paused_scans_past_oversized_and_compiling_paused_heads() {
         paused_epoch: 1,
         original_request_id: 2,
         paused_generation: 2,
+        paused_since: None,
     });
     let w2 = job(r#"{"ids":[6,7],"max_tokens":16}"#);
     s2.batch.shared.add_pending(w2.ids_len());
@@ -4162,6 +4110,7 @@ fn admit_paused_scans_past_oversized_and_compiling_paused_heads() {
         paused_epoch: 2, // == completion_epoch -> blocked
         original_request_id: 2,
         paused_generation: 1,
+        paused_since: None,
     });
     s3.batch.paused.push_back(PausedJob {
         job: p_later.clone(),
@@ -4173,6 +4122,7 @@ fn admit_paused_scans_past_oversized_and_compiling_paused_heads() {
         paused_epoch: 1, // < completion_epoch, but competes for 2048 (>= 1000)
         original_request_id: 3,
         paused_generation: 2,
+        paused_since: None,
     });
     assert!(!s3.batch.admit().unwrap(), "paused[1] must not jump ahead of competing epoch-blocked paused[0]");
     assert!(!s3.batch.running(&p_later));
@@ -4188,6 +4138,7 @@ fn admit_paused_scans_past_oversized_and_compiling_paused_heads() {
         paused_epoch: 1,
         original_request_id: 4,
         paused_generation: 3,
+        paused_since: None,
     });
     s3.batch.free_contexts.push(512);
     s3.link.respond(|cmd| {
@@ -4238,6 +4189,7 @@ fn fork_slot_allows_sibling_when_paused_job_cannot_use_slot() {
         paused_epoch: 1,
         original_request_id: 9,
         paused_generation: 1,
+        paused_since: None,
     });
 
     let seen_fork = std::sync::Arc::new(std::sync::Mutex::new(None::<i64>));
@@ -4301,4 +4253,39 @@ fn nemochonk_dflash_count_rounds_validates_pass_rows_and_preserves_telemetry() {
     }
     assert!(s.batch.count_rounds(&toks4, "verify_step", Some(&Value::Int(32))).is_ok());
     assert!(s.batch.count_rounds(&toks4, "verify_step", Some(&Value::Int(33))).is_err());
+}
+
+#[test]
+fn nano_prefill_adapt_is_opt_in_and_sends_the_chunk_rows() {
+    for (setting, arch_is_nano, every, rows) in
+        [(0, true, 8, None), (512, true, 2, Some(512)), (768, true, 2, Some(768)), (512, false, 8, None)]
+    {
+        let mut s = scripted();
+        if arch_is_nano {
+            s.batch.shared.config_mut().model.arch = "nemochonk".into();
+        }
+        s.batch.model_layers = 72;
+        s.batch.prefill_rows = Some(2048);
+        s.batch.prefill_interleave = 8;
+        s.batch.interleave_min_rows = 256;
+        s.batch.prefill_adapt = setting;
+        let decoder = job_with(d(r#"{"ids":[1],"max_tokens":64}"#), 4096);
+        let prefiller = job_with(d(&format!(r#"{{"ids":{},"max_tokens":8}}"#, range_ids(4096))), 4096);
+        let mut ready = live(decoder);
+        ready.ready = true;
+        s.batch.active.insert(2, ready);
+        let mut long = live(prefiller);
+        // A prefix past the adaptive start, with prompt left to run.
+        long.prefilled = 400_000;
+        long.resumed_prompt_len = Some(500_000);
+        s.batch.active.insert(3, long);
+        assert_eq!(s.batch.adapt_floor(), if arch_is_nano { setting } else { 0 });
+        s.link.push([v(r#"{"event":"batch_end","op":"prefill","cursor":400512}"#)]);
+        s.batch.prefill(3).unwrap();
+        let sent = lock(&s.link.sent);
+        let command = v(sent.last().unwrap());
+        let command = command.as_dict().unwrap();
+        assert_eq!(int_of(command.get("every")), Some(every), "setting={setting} nano={arch_is_nano}");
+        assert_eq!(command.get("rows").and_then(|r| int_of(Some(r))), rows, "setting={setting} nano={arch_is_nano}");
+    }
 }

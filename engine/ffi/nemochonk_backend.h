@@ -734,7 +734,7 @@ class NemoSession final : public ffi::SessionBackend {
     // Choose chunk size before part() so a decoder finishing inside VerifyStep
     // cannot desynchronize NemoSession and NemoServe on this chunk.
     const bool contended = !decoders.empty() || HasActiveDecoder(id);
-    const int chunk_rows = Info().PrefillChunkRows(contended, !decoders.empty(), s.cursor);
+    const int chunk_rows = Info().PrefillChunkRows(contended, !decoders.empty(), TakeInterleaveRows());
     if (!decoders.empty()) {
       Check(every>0 && part, "interleaved prefill needs a callback and interval");
       const int end = std::min(s.cursor + chunk_rows, int(s.request.ids.size()));
@@ -1060,8 +1060,8 @@ class NemoSession final : public ffi::SessionBackend {
     // Legacy callers supplied only the closing delimiter. Fresh prompts always use native experts.
     return end ? PromptRoute{thinking, 0, end} : PromptRoute{thinking, n, n};
   }
-  static StateTenant CacheTenant(const ffi::OpenRequest& r) {
-    return r.ablate ? crucible::AblatedTenant(r.tenant) : r.tenant;
+  StateTenant CacheTenant(const ffi::OpenRequest& r) const {
+    return NemoNativePrefillTenant(r.ablate ? crucible::AblatedTenant(r.tenant) : r.tenant, model_.NativePrefillTag());
   }
   // The tenant of every page and state that depends on a row of this route. It covers the ablation,
   // any active thinking router bias sidecar digest, and the owner of the request too, because it

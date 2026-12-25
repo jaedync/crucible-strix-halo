@@ -29,7 +29,7 @@ The geometry matches [NEMOCHONK_DESIGN.md](NEMOCHONK_DESIGN.md), [forward.h](../
 | Reusable DSA score reservation | `4 B / token` | 4 | 256 |
 | Total unified pool budget unit | `64 * 6,440` | 6,440 | 412,160 |
 
-Consider a 128 GB unified memory host with default packed weights (`52.69 GB` text and MTP weights, `1.25 GiB` workspace, and host reserve):
+Consider a 128 GB unified memory host with default packed weights (`52.71 GB` text and MTP weights, `1.25 GiB` workspace, and host reserve):
 
 - A `65 GiB` (`69,793,218,560` bytes) unified KV pool holds `169,335` pages at `412,160` bytes per page. This provides `10,837,440` token-positions.
 - After reserving O(1) GDP recurrent state banks and turn checkpoints, `165,000` pages use `63.34 GiB` (`63.3359 GiB`). Those pages provide `10,560,000` token-positions across all active sequences and cached prefixes.
@@ -466,7 +466,7 @@ Dedicated segment table slot `256` (`kQsaOverflowSegId`) holds private per-slot 
   The pool expands on demand within the available memory above `--host-reserve-mib`.
   Idle contraction preserves cold prefixes. Pressure can evict them.
   Before `hipFree`, the engine moves active pages with `QsaCopyKvPageRowsKernel` and calls `hipStreamSynchronize(0)`.
-- **O(1) GDN and PLE recurrent checkpoints**: each slot keeps its fixed-size GDN (`gstate`, `ghist`, `gpend`) and `ple_ring` slab plus its bounded MTP QSA cache (`--mtp-window`). Canonical FP32 recurrent checkpoints attach to 64-token prefix-tree nodes (`SaveRecurrentCheckpointAt`) so concurrent streams and returning turns share all ancestor QSA KV pages with zero copies.
+- **O(1) GDN and PLE recurrent checkpoints**: each slot keeps its fixed-size GDN (`gstate`, `ghist`, `gpend`) and `ple_ring` slab plus its bounded MTP QSA cache (`--mtp-window`). Canonical FP32 recurrent checkpoints attach to 64-token prefix-tree nodes (`SaveRecurrentCheckpointAt`) so concurrent streams and returning turns share all ancestor QSA KV pages with zero copies. In non-exact `auto` cache mode, single-request prefill tail cuts (`> 8` trailing rows) save a checkpoint on a 64-token page boundary. Mid-decode saves every `512` tokens (`8` pages) to prevent synchronous `83` to `145 MiB` GPU-to-host stalls on every 64-token page. Unlike NemoChonk, GLM-5.3, and DeepSeek-V4.1 (which save off-grid turn-end checkpoints), Qwen4 and Flash-Next checkpoint only on 64-token boundaries. Turn end saves any newly completed 64-token tail page before slot release; turns ending mid-page leave up to `511` decode tokens for the next turn's prefill.
 - **Tenant, addon, and multimodal isolation**: prefix keys include `StateTenant` (covering abliteration, runtime addons, and RoPE mode) and multimodal image span digests, and match boundaries never split inside an image span.
 - **Interleaved prefill LIFO safety**: if an interleaved decode pass pauses the prefilling slot itself via LIFO preemption, `PrefillBetween::abort` stops the remaining trunk layers immediately before touching freed pages.
 - **Thermal-safe async SSD spill (`--state-dir`)**: `QsaUnifiedKvController` reuses `KvPageSpillStore` and `SpillBudget` with SHA-256 identity scoping, persistent write-ledger, optional fail-closed NVMe Sensor 2 guard, and batched graceful shutdown flushing.

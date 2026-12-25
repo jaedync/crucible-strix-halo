@@ -6,6 +6,7 @@
 #include "batch_admission.h"
 #include "kv_page_pool.h"
 #include "kv_spill_storage.h"
+#include "kv_write_ledger.h"
 #include "sha256.h"
 #include "state_private_dir.h"
 #include "state_siblings.h"
@@ -168,12 +169,13 @@ class HostPressureReader {
       if (!name.starts_with("card") || name.find('-') != std::string::npos) continue;
       const fs::path dev = it->path() / "device";
       const auto gtt_total = ReadCounter(dev / "mem_info_gtt_total");
-      const auto gtt_used = ReadCounter(dev / "mem_info_gtt_used");
-      if (!gtt_total || !gtt_used || *gtt_total == 0) continue;
+      if (!gtt_total || *gtt_total == 0) continue;
       if (best.has_value() && best->gtt_total >= *gtt_total) continue;
+      // A missing use reading must not remove a known capacity ceiling.
+      const uint64_t gtt_used = ReadCounter(dev / "mem_info_gtt_used").value_or(*gtt_total);
       GpuMemCounters g;
       g.gtt_total = *gtt_total;
-      g.gtt_used = *gtt_used;
+      g.gtt_used = gtt_used;
       // VRAM adds capacity only when its use is readable too; otherwise it would count as free.
       const auto vram_used = ReadCounter(dev / "mem_info_vram_used");
       const auto vram_total = ReadCounter(dev / "mem_info_vram_total");
@@ -643,6 +645,7 @@ struct CompletedSpill {
   SpillTicket aux_ticket{};
   bool succeeded = false;
   uint64_t bytes_written = 0;
+  KvDayWrites day_writes{};  // the ledger after this write: the bytes of all engines on the state folder
 };
 
 // Asynchronous bounded SSD spill writer and verified reader for 64-token KV pages and GDP checkpoints.
@@ -671,6 +674,7 @@ class KvPageSpillStore {
     kv_root_fd_ = std::move(hold.parent);
     dir_fd_ = std::move(hold.folder);
     lock_ = std::move(hold.lock);
+    ledger_.emplace(kv_root_fd_.Get(), cfg_.log);
 
     ScanExistingFiles();
     siblings_->Trim(disk_used_bytes_, 0, cfg_.max_disk_bytes, /*force=*/true);
@@ -739,26 +743,7 @@ class KvPageSpillStore {
   }
 
   // Reads the persisted daily write ledger in kv_pages_v1/write-ledger for `today_day_id`.
-  uint64_t ReadDailyLedger(uint64_t today_day_id) {
-    std::lock_guard<std::mutex> lock(ledger_mu_);
-    const int fd = ::openat(kv_root_fd_.Get(), "write-ledger", O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-    if (fd < 0) return 0;
-    StateFd owned(fd);
-    struct stat st{};
-    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != ::geteuid() ||
-        st.st_size <= 0 || st.st_size > 256) {
-      return 0;
-    }
-    std::string text(static_cast<size_t>(st.st_size), '\0');
-    if (!ReadAll(fd, reinterpret_cast<uint8_t*>(text.data()), text.size())) return 0;
-    uint64_t day = 0, bytes = 0;
-    std::istringstream iss(text);
-    if (!(iss >> day >> bytes)) return 0;
-    if (day != today_day_id) return 0;
-    ledger_day_id_ = day;
-    ledger_written_bytes_ = bytes;
-    return bytes;
-  }
+  uint64_t ReadDailyLedger(uint64_t today_day_id) { return ledger_ ? ledger_->Start(today_day_id) : 0; }
 
   // Enqueues an async write of `payload` (copied on host) for `page_id` and `key`.
   void EnqueueSpill(int32_t page_id, const PageKey& key, std::vector<uint8_t> payload, uint64_t day_id = 0,
@@ -848,40 +833,22 @@ class KvPageSpillStore {
   }
 
   // Reads and verifies a spilled KV page from SSD into `dst` (size `dst_bytes`).
-  // Corrupt or mismatched files are deleted safely and reported as a miss.
+  // A corrupt or mismatched file leaves and is a miss. An error of the system (no free file descriptor, an I/O error) is
+  // a miss too, and the file stays.
   bool TryReloadPage(const PageKey& key, uint8_t* dst, size_t dst_bytes) {
     if (!dst || dst_bytes != cfg_.page_payload_bytes) return false;
-    const std::string name = PageFileStem(key) + ".kvp";
-    {
-      std::lock_guard<std::mutex> lock(disk_mu_);
-      if (!disk_map_.contains(name)) return false;
-    }
-    const size_t total = kHeaderBytes + dst_bytes + kDigestBytes;
-    std::vector<uint8_t> buf(total);
-    if (!ReadVerifiedFile(name, kKvMagic, key, dst_bytes, buf)) {
-      RemoveDiskEntry(name);
-      return false;
-    }
+    std::vector<uint8_t> buf;
+    if (!ReloadFile(PageFileStem(key) + ".kvp", kKvMagic, key, dst_bytes, buf)) return false;
     std::memcpy(dst, buf.data() + kHeaderBytes, dst_bytes);
-    TouchDiskEntry(name);
     pages_reloaded_.fetch_add(1, std::memory_order_relaxed);
     return true;
   }
 
   bool TryReloadGdpCheckpoint(const PageKey& key, std::vector<uint8_t>& out, size_t expected_bytes) {
-    const std::string name = PageFileStem(key) + ".gdp";
-    {
-      std::lock_guard<std::mutex> lock(disk_mu_);
-      if (!disk_map_.contains(name)) return false;
-    }
-    std::vector<uint8_t> buf(kHeaderBytes + expected_bytes + kDigestBytes);
-    if (!ReadVerifiedFile(name, kGdpMagic, key, expected_bytes, buf)) {
-      RemoveDiskEntry(name);
-      return false;
-    }
+    std::vector<uint8_t> buf;
+    if (!ReloadFile(PageFileStem(key) + ".gdp", kGdpMagic, key, expected_bytes, buf)) return false;
     out.assign(buf.begin() + static_cast<std::ptrdiff_t>(kHeaderBytes),
                buf.begin() + static_cast<std::ptrdiff_t>(kHeaderBytes + expected_bytes));
-    TouchDiskEntry(name);
     return true;
   }
 
@@ -944,11 +911,13 @@ class KvPageSpillStore {
   };
 
   // mtp_valid describes the file, not its LRU place, so it lives in the list node: a promotion or a demotion moves
-  // the whole node, and only a new write (RecordDiskEntry) or the start scan sets it.
+  // the whole node, and only a new write (RecordDiskEntryLocked) or the start scan sets it. generation names one file: a
+  // later write of the same page gets a new number, so a reload that failed on the old file does not remove the new one.
   struct DiskEntry {
     std::string name;
     uint64_t bytes = 0;
     bool mtp_valid = false;
+    uint64_t generation = 0;
   };
 
   // A store that is off fails each write at once, so the pool frees the page and returns the budget ticket.
@@ -978,6 +947,7 @@ class KvPageSpillStore {
     return true;
   }
 
+  // false with errno, or with errno 0 when the file ends early.
   static bool ReadAll(int fd, uint8_t* data, size_t bytes) {
     size_t off = 0;
     while (off < bytes) {
@@ -986,7 +956,10 @@ class KvPageSpillStore {
         if (errno == EINTR) continue;
         return false;
       }
-      if (n == 0) return false;
+      if (n == 0) {
+        errno = 0;
+        return false;
+      }
       off += static_cast<size_t>(n);
     }
     return true;
@@ -1001,28 +974,6 @@ class KvPageSpillStore {
 
   static uint32_t GetU32(const uint8_t* src) {
     return uint32_t(src[0]) | (uint32_t(src[1]) << 8) | (uint32_t(src[2]) << 16) | (uint32_t(src[3]) << 24);
-  }
-
-  void PersistDailyLedgerWrite(uint64_t day_id, uint64_t bytes) {
-    if (day_id == 0 || bytes == 0) return;
-    std::lock_guard<std::mutex> lock(ledger_mu_);
-    if (day_id > ledger_day_id_) {
-      ledger_day_id_ = day_id;
-      ledger_written_bytes_ = 0;
-    }
-    if (day_id == ledger_day_id_) {
-      ledger_written_bytes_ = KvSaturatingAdd(ledger_written_bytes_, bytes);
-    }
-    const std::string line = std::to_string(ledger_day_id_) + " " + std::to_string(ledger_written_bytes_) + "\n";
-    const uint64_t seq = tmp_seq_.fetch_add(1, std::memory_order_relaxed);
-    const std::string tmp = "write-ledger.tmp." + std::to_string(seq);
-    const int fd = ::openat(kv_root_fd_.Get(), tmp.c_str(),
-                            O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
-    if (fd < 0) return;
-    const bool ok = WriteAll(fd, reinterpret_cast<const uint8_t*>(line.data()), line.size()) && (::close(fd) == 0);
-    if (!ok || ::renameat(kv_root_fd_.Get(), tmp.c_str(), kv_root_fd_.Get(), "write-ledger") != 0) {
-      ::unlinkat(kv_root_fd_.Get(), tmp.c_str(), 0);
-    }
   }
 
   void ScanExistingFiles() {
@@ -1056,11 +1007,11 @@ class KvPageSpillStore {
         ::close(fd);
       }
       if (is_protected) {
-        protected_lru_.push_back(DiskEntry{name, bytes, mtp_valid});
+        protected_lru_.push_back(DiskEntry{name, bytes, mtp_valid, ++generations_});
         disk_map_[name] = DiskMapEntry{std::prev(protected_lru_.end()), true};
         protected_used_bytes_ += bytes;
       } else {
-        probation_lru_.push_back(DiskEntry{name, bytes, mtp_valid});
+        probation_lru_.push_back(DiskEntry{name, bytes, mtp_valid, ++generations_});
         disk_map_[name] = DiskMapEntry{std::prev(probation_lru_.end()), false};
       }
       disk_used_bytes_ += bytes;
@@ -1106,31 +1057,35 @@ class KvPageSpillStore {
     }
   }
 
-  void RecordDiskEntry(const std::string& name, uint64_t bytes, bool is_protected, bool mtp_valid) {
-    std::lock_guard<std::mutex> lock(disk_mu_);
-    if (auto it = disk_map_.find(name); it != disk_map_.end()) {
-      const uint64_t old_bytes = it->second.it->bytes;
-      disk_used_bytes_ = disk_used_bytes_ >= old_bytes ? disk_used_bytes_ - old_bytes : 0;
-      if (name.ends_with(".kvp")) {
-        if (spilled_kv_pages_ > 0) --spilled_kv_pages_;
-        spilled_kv_bytes_ = spilled_kv_bytes_ >= old_bytes ? spilled_kv_bytes_ - old_bytes : 0;
-      }
-      if (it->second.is_protected) {
-        protected_used_bytes_ = protected_used_bytes_ >= old_bytes ? protected_used_bytes_ - old_bytes : 0;
-        protected_lru_.erase(it->second.it);
-      } else {
-        probation_lru_.erase(it->second.it);
-      }
-      disk_map_.erase(it);
+  void ForgetDiskEntryLocked(const std::string& name) {
+    const auto it = disk_map_.find(name);
+    if (it == disk_map_.end()) return;
+    const uint64_t old_bytes = it->second.it->bytes;
+    disk_used_bytes_ = disk_used_bytes_ >= old_bytes ? disk_used_bytes_ - old_bytes : 0;
+    if (name.ends_with(".kvp")) {
+      if (spilled_kv_pages_ > 0) --spilled_kv_pages_;
+      spilled_kv_bytes_ = spilled_kv_bytes_ >= old_bytes ? spilled_kv_bytes_ - old_bytes : 0;
     }
+    if (it->second.is_protected) {
+      protected_used_bytes_ = protected_used_bytes_ >= old_bytes ? protected_used_bytes_ - old_bytes : 0;
+      protected_lru_.erase(it->second.it);
+    } else {
+      probation_lru_.erase(it->second.it);
+    }
+    disk_map_.erase(it);
+  }
+
+  // Under the same hold of disk_mu_ as the rename of the file: no other thread sees one without the other.
+  void RecordDiskEntryLocked(const std::string& name, uint64_t bytes, bool is_protected, bool mtp_valid) {
+    ForgetDiskEntryLocked(name);
     EnforceDiskCapLocked(bytes);
     if (is_protected) {
-      protected_lru_.push_back(DiskEntry{name, bytes, mtp_valid});
+      protected_lru_.push_back(DiskEntry{name, bytes, mtp_valid, ++generations_});
       disk_map_[name] = DiskMapEntry{std::prev(protected_lru_.end()), true};
       protected_used_bytes_ += bytes;
       DemoteProtectedToCapLocked();
     } else {
-      probation_lru_.push_back(DiskEntry{name, bytes, mtp_valid});
+      probation_lru_.push_back(DiskEntry{name, bytes, mtp_valid, ++generations_});
       disk_map_[name] = DiskMapEntry{std::prev(probation_lru_.end()), false};
     }
     disk_used_bytes_ += bytes;
@@ -1156,24 +1111,31 @@ class KvPageSpillStore {
     }
   }
 
-  void RemoveDiskEntry(const std::string& name) {
+  // Removes the file that a reload found gone or wrong. Not when the worker wrote the page again since the reload began
+  // (another generation), and not when the cap evicted it (no entry: its file left with it).
+  void RemoveDiskEntry(const std::string& name, uint64_t generation) {
     std::lock_guard<std::mutex> lock(disk_mu_);
-    if (auto it = disk_map_.find(name); it != disk_map_.end()) {
-      const uint64_t old_bytes = it->second.it->bytes;
-      disk_used_bytes_ = disk_used_bytes_ >= old_bytes ? disk_used_bytes_ - old_bytes : 0;
-      if (name.ends_with(".kvp")) {
-        if (spilled_kv_pages_ > 0) --spilled_kv_pages_;
-        spilled_kv_bytes_ = spilled_kv_bytes_ >= old_bytes ? spilled_kv_bytes_ - old_bytes : 0;
-      }
-      if (it->second.is_protected) {
-        protected_used_bytes_ = protected_used_bytes_ >= old_bytes ? protected_used_bytes_ - old_bytes : 0;
-        protected_lru_.erase(it->second.it);
-      } else {
-        probation_lru_.erase(it->second.it);
-      }
-      disk_map_.erase(it);
-    }
+    const auto it = disk_map_.find(name);
+    if (it == disk_map_.end() || it->second.it->generation != generation) return;
+    ForgetDiskEntryLocked(name);
     ::unlinkat(dir_fd_.Get(), name.c_str(), 0);
+  }
+
+  // Reads the file of an entry into buf (header, payload, digest) and makes it the newest. false: a miss.
+  bool ReloadFile(const std::string& name, const char magic[8], const PageKey& key, size_t payload_bytes,
+                  std::vector<uint8_t>& buf) {
+    uint64_t generation = 0;
+    {
+      std::lock_guard<std::mutex> lock(disk_mu_);
+      const auto it = disk_map_.find(name);
+      if (it == disk_map_.end()) return false;
+      generation = it->second.it->generation;
+    }
+    buf.resize(kHeaderBytes + payload_bytes + kDigestBytes);
+    const FileState state = ReadVerifiedFile(name, magic, key, payload_bytes, buf);
+    if (state == FileState::Good) TouchDiskEntry(name);
+    if (state == FileState::GoneOrWrong) RemoveDiskEntry(name, generation);
+    return state == FileState::Good;
   }
 
   bool WriteVerifiedFile(const std::string& name, const char magic[8], const PageKey& key,
@@ -1210,37 +1172,44 @@ class KvPageSpillStore {
       ::unlinkat(dir_fd_.Get(), tmp_name.c_str(), 0);
       return false;
     }
+    std::lock_guard<std::mutex> lock(disk_mu_);
     if (::renameat(dir_fd_.Get(), tmp_name.c_str(), dir_fd_.Get(), name.c_str()) != 0) {
       ::unlinkat(dir_fd_.Get(), tmp_name.c_str(), 0);
       return false;
     }
-    RecordDiskEntry(name, total_bytes, is_protected, mtp_valid);
+    RecordDiskEntryLocked(name, total_bytes, is_protected, mtp_valid);
     return true;
   }
 
-  bool ReadVerifiedFile(const std::string& name, const char magic[8], const PageKey& expected_key,
+  // Unread: an error of the system says nothing about the file.
+  enum class FileState { Good, GoneOrWrong, Unread };
+
+  FileState ReadVerifiedFile(const std::string& name, const char magic[8], const PageKey& expected_key,
                         size_t expected_payload_bytes, std::vector<uint8_t>& buf) {
     const int fd = ::openat(dir_fd_.Get(), name.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-    if (fd < 0) return false;
+    // ELOOP: a link has the name.
+    if (fd < 0) return errno == ENOENT || errno == ELOOP ? FileState::GoneOrWrong : FileState::Unread;
     StateFd owned(fd);
     struct stat st{};
-    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != ::geteuid() ||
-        static_cast<uint64_t>(st.st_size) != buf.size()) {
-      return false;
+    if (::fstat(fd, &st) != 0) return FileState::Unread;
+    if (!S_ISREG(st.st_mode) || st.st_uid != ::geteuid() || static_cast<uint64_t>(st.st_size) != buf.size()) {
+      return FileState::GoneOrWrong;
     }
-    if (!ReadAll(fd, buf.data(), buf.size())) return false;
-    if (std::memcmp(buf.data(), magic, 8) != 0) return false;
-    if (GetU32(buf.data() + 8) != expected_payload_bytes) return false;
+    if (!ReadAll(fd, buf.data(), buf.size())) return errno ? FileState::Unread : FileState::GoneOrWrong;
+    if (std::memcmp(buf.data(), magic, 8) != 0) return FileState::GoneOrWrong;
+    if (GetU32(buf.data() + 8) != expected_payload_bytes) return FileState::GoneOrWrong;
     if (std::memcmp(buf.data() + 16, cfg_.runtime_identity.data(), 32) != 0 ||
         std::memcmp(buf.data() + 48, expected_key.tenant.data(), 32) != 0 ||
         std::memcmp(buf.data() + 80, expected_key.prefix_block_hash.data(), 32) != 0 ||
         std::memcmp(buf.data() + 112, expected_key.image_digest.data(), 32) != 0) {
-      return false;
+      return FileState::GoneOrWrong;
     }
     Sha256 sha;
     sha.Update(buf.data(), kHeaderBytes + expected_payload_bytes);
     const auto digest = sha.Digest();
-    return std::memcmp(digest.data(), buf.data() + kHeaderBytes + expected_payload_bytes, kDigestBytes) == 0;
+    return std::memcmp(digest.data(), buf.data() + kHeaderBytes + expected_payload_bytes, kDigestBytes) == 0
+               ? FileState::Good
+               : FileState::GoneOrWrong;
   }
 
   void WorkerLoop() {
@@ -1257,6 +1226,7 @@ class KvPageSpillStore {
         writing_gdp_ = job.is_gdp;
       }
       bool ok = false;
+      KvDayWrites day_writes;
       const uint64_t payload_bytes = job.payload.size();
       try {
         if (cfg_.write_delay_ms > 0) {
@@ -1268,7 +1238,7 @@ class KvPageSpillStore {
         ok = WriteVerifiedFile(name, magic, job.key, job.payload.data(), job.payload.size(), job.is_protected,
                                job.mtp_valid);
         if (ok) {
-          PersistDailyLedgerWrite(job.day_id, payload_bytes);
+          day_writes = ledger_->Charge(job.day_id, payload_bytes);
           RecordWriteRateSample(payload_bytes);
         }
       } catch (...) {
@@ -1276,7 +1246,8 @@ class KvPageSpillStore {
       }
       {
         std::lock_guard<std::mutex> lock(mu_);
-        completed_.push_back(CompletedSpill{job.page_id, job.is_gdp, job.aux_ticket, ok, ok ? payload_bytes : 0});
+        completed_.push_back(
+            CompletedSpill{job.page_id, job.is_gdp, job.aux_ticket, ok, ok ? payload_bytes : 0, day_writes});
         writing_ = false;
         writing_key_.reset();
       }
@@ -1290,10 +1261,7 @@ class KvPageSpillStore {
   StateFd lock_;  // the hold on dir_fd_ (HoldStateIdentity); invalid: the store is off
   std::optional<StateSiblings> siblings_;  // the constructor, then the worker thread
   std::atomic<uint64_t> tmp_seq_{1};
-
-  std::mutex ledger_mu_;
-  uint64_t ledger_day_id_ = 0;
-  uint64_t ledger_written_bytes_ = 0;
+  std::optional<KvWriteLedger> ledger_;  // in kv_root_fd_; set when the store is on
 
   struct WriteRateSample {
     std::chrono::steady_clock::time_point at;
@@ -1321,6 +1289,7 @@ class KvPageSpillStore {
   std::list<DiskEntry> probation_lru_;
   std::list<DiskEntry> protected_lru_;
   std::unordered_map<std::string, DiskMapEntry> disk_map_;
+  uint64_t generations_ = 0;  // DiskEntry::generation of the newest file
   uint64_t disk_used_bytes_ = 0;
   uint64_t protected_used_bytes_ = 0;
   uint64_t spilled_kv_pages_ = 0;

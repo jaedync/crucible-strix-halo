@@ -12,7 +12,7 @@ use super::engine_messages::ENGINE_REJECTED;
 use super::error::{SchedError, SchedResult};
 use super::job::SchedJob;
 use super::lines::{self, LineSink, StderrSink};
-use super::link::{EngineLink, SubprocessLink};
+use super::link::{stop_cause, EngineLink, SubprocessLink};
 use super::sync::{lock, Event};
 use crate::error::Res;
 use crate::request::Request;
@@ -219,8 +219,8 @@ pub fn serial_work(shared: &Shared, link: &dyn EngineLink) {
         shared.active_count.store(1, std::sync::atomic::Ordering::Relaxed);
         if let Err(error) = serial_run(shared, link, &job) {
             shared.emit(&lines::worker_error_line(&error));
-            shared.set_fatal(SERIAL_FAILED);
-            shared.deliver_waiting(&job, error_event(SERIAL_FAILED));
+            let cause = stop_cause(shared, &error, SERIAL_FAILED);
+            shared.deliver_waiting(&job, error_event(&cause));
         }
         shared.forget_job(&job);
         shared.active_count.store(0, std::sync::atomic::Ordering::Relaxed);
@@ -318,6 +318,9 @@ impl Backend for EngineBackend {
     }
     fn fatal(&self) -> Value {
         self.shared.fatal().map(Value::Str).unwrap_or(Value::Null)
+    }
+    fn disk_progress_at(&self) -> f64 {
+        lock(&self.shared.watch).disk_progress_at
     }
     fn pending_tokens(&self) -> i64 {
         self.shared.pending_tokens()

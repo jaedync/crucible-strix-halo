@@ -95,7 +95,7 @@ pub fn error_line(request_id: &Value, status: u16, message: &str, streamed: bool
     format!("crucible_error {}", dumps_log(&Value::Dict(d)))
 }
 
-pub const CLIENT_ERROR_REASONS: [&str; 11] = [
+pub const CLIENT_ERROR_REASONS: [&str; 21] = [
     "bad_request",
     "context_length",
     "invalid_tool_call_history",
@@ -107,6 +107,16 @@ pub const CLIENT_ERROR_REASONS: [&str; 11] = [
     "not_found",
     "too_many_requests",
     "auth",
+    "constraint_keyword",
+    "constraint_impossible",
+    "constraint_empty_branch",
+    "constraint_depth",
+    "constraint_range",
+    "constraint_limit",
+    "constraint_unsupported",
+    "output_sampling_unsupported",
+    "tool_sampling_unsupported",
+    "think_moe_top_k_unsupported",
 ];
 
 fn status_reason(status: u16) -> &'static str {
@@ -313,6 +323,27 @@ mod tests {
             let body =
                 pyjson::loads_with(line.split_once(' ').unwrap().1, options).unwrap_or_else(|_| panic!("{line}"));
             assert!(body.get("request_id").unwrap().is_null());
+        }
+    }
+
+    #[test]
+    fn client_error_line_preserves_constraint_and_unsupported_codes() {
+        for code in [
+            "constraint_keyword",
+            "constraint_impossible",
+            "constraint_empty_branch",
+            "constraint_depth",
+            "constraint_range",
+            "constraint_limit",
+            "constraint_unsupported",
+            "output_sampling_unsupported",
+            "tool_sampling_unsupported",
+            "think_moe_top_k_unsupported",
+        ] {
+            let err = ApiError::param("refused", "response_format").with_code(code);
+            let line = client_error_line(&Value::Int(7), 400, &err, false, None);
+            let body = pyjson::loads(line.strip_prefix("crucible_error ").unwrap()).unwrap();
+            assert_eq!(body.get("reason").and_then(Value::as_str), Some(code), "{line}");
         }
     }
 }

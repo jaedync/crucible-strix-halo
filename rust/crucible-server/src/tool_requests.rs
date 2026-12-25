@@ -176,9 +176,10 @@ pub fn normalize_message(
         allowed.push("tool_call_id");
         allowed.push("name");
     }
-    // Client libraries write each field of their message type: null, or an empty list of annotations.
+    // Client libraries write each field of their message type: null, or an empty list of annotations or tool_calls.
     let empty = |key: &str, value: &Value| {
-        value.is_null() || (key == "annotations" && value.as_list().is_some_and(|list| list.is_empty()))
+        value.is_null()
+            || (matches!(key, "annotations" | "tool_calls") && value.as_list().is_some_and(|list| list.is_empty()))
     };
     let mut extra: Vec<&String> =
         item.iter().filter(|(k, v)| !allowed.contains(&k.as_str()) && !empty(k, v)).map(|(k, _)| k).collect();
@@ -238,9 +239,8 @@ pub fn normalize_message(
         None | Some(Value::Null) => None,
         Some(v) => Some(history_calls(v)?),
     };
-    let has_calls = calls.as_ref().is_some_and(|c| !c.is_empty());
     let empty = match item.get("content") {
-        None | Some(Value::Null) => (role == "assistant" && has_calls) || role == "tool",
+        None | Some(Value::Null) => role == "assistant" || role == "tool",
         Some(Value::List(parts)) => role == "tool" && parts.is_empty(),
         _ => false,
     };
@@ -434,5 +434,34 @@ mod tests {
             let e = normalize(items).unwrap_err();
             prop_assert_eq!((e.status, e.param.as_deref()), (400, Some("messages")));
         }
+    }
+
+    #[test]
+    fn assistant_null_content_without_calls_and_empty_tool_calls_are_accepted() {
+        let msgs = Value::List(vec![
+            Value::Dict(dict! {"role" => "user", "content" => "hi", "tool_calls" => Vec::<Value>::new()}),
+            Value::Dict(dict! {"role" => "assistant", "content" => Value::Null, "reasoning_content" => "thinking"}),
+            Value::Dict(dict! {"role" => "user", "content" => "next"}),
+            Value::Dict(dict! {"role" => "assistant", "content" => Value::Null, "tool_calls" => Vec::<Value>::new()}),
+            Value::Dict(dict! {"role" => "user", "content" => "final"}),
+        ]);
+        let normalized = chat_messages(Some(&msgs), None, &mut vec![]).expect("valid OpenAI history");
+        assert_eq!(normalized[1].get("content").and_then(Value::as_str), Some(""));
+        assert_eq!(normalized[1].get("reasoning_content").and_then(Value::as_str), Some("thinking"));
+        assert_eq!(normalized[3].get("content").and_then(Value::as_str), Some(""));
+        assert!(normalized[0].get("tool_calls").is_none());
+        assert!(normalized[3].get("tool_calls").is_none());
+
+        // Malformed guards stay active: user content: null and non-empty user tool_calls still fail.
+        let bad_user = Value::List(vec![Value::Dict(dict! {"role" => "user", "content" => Value::Null})]);
+        assert!(chat_messages(Some(&bad_user), None, &mut vec![]).is_err());
+        let bad_calls = Value::List(vec![Value::Dict(dict! {
+            "role" => "user",
+            "content" => "hi",
+            "tool_calls" => vec![Value::Dict(dict! {
+                "id" => "c1", "type" => "function", "function" => dict! {"name" => "f", "arguments" => "{}"}
+            })]
+        })]);
+        assert!(chat_messages(Some(&bad_calls), None, &mut vec![]).is_err());
     }
 }

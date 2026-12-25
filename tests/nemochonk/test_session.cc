@@ -1,4 +1,5 @@
 #include "../../engine/ffi/nemochonk_backend.h"
+#include "../../engine/model/nemochonk/trunk_pack.h"
 #include "../spill_test_helpers.h"
 
 #include <numeric>
@@ -986,6 +987,9 @@ void CheckUncontendedMultiSlotPrefill() {
   NemoSession session(model,8192,true,0,true,4);
   const auto info = session.Info();
   assert(info.PrefillChunkRows(false)==4096 && info.PrefillChunkRows(true)==512);
+  // The scheduler's row count applies only to an interleaved chunk, and never grows it.
+  assert(info.PrefillChunkRows(true,true,512)==512 && info.PrefillChunkRows(true,true,8192)==info.pass_rows);
+  assert(info.PrefillChunkRows(true,false,768)==512 && info.PrefillChunkRows(false,false,768)==4096);
   const SessionInfo exact{4,8192,256};
   assert(exact.PrefillChunkRows(false)==256 && exact.PrefillChunkRows(true)==256);
   // 1. No active decoders: a multi-slot session must advance by full PassRows() chunks.
@@ -1023,47 +1027,6 @@ void CheckUncontendedMultiSlotPrefill() {
   session.Open(3,third);
   assert(session.Prefill(3,{},0,{}).empty() && model.banks[model.selected].end==full);
   assert(session.Prefill(3,{},0,{}).back().kind==CRUCIBLE_EVENT_DONE && model.banks[model.selected].end==full+150);
-}
-void CheckAdaptivePrefillPolicy() {
-  using crucible::AdaptiveContendedPrefillRows;
-  using crucible::AdaptivePrefillInterleave;
-  using crucible::PrefillInterleaveCapacityEvery;
-  // Solo / short-context / exact grids keep the advertised size.
-  assert(AdaptiveContendedPrefillRows(2048, 0) == 2048);
-  assert(AdaptiveContendedPrefillRows(2048, 99999) == 2048);
-  assert(AdaptiveContendedPrefillRows(2048, 100000) == 2048);
-  assert(AdaptiveContendedPrefillRows(256, 400000) == 256);
-  assert(AdaptiveContendedPrefillRows(512, 400000) == 512);
-  // Long context: 2048 * 100000 / pos, floored at 512 and aligned to 16.
-  assert(AdaptiveContendedPrefillRows(2048, 200000) == 1024);
-  assert(AdaptiveContendedPrefillRows(2048, 300000) == 672);
-  assert(AdaptiveContendedPrefillRows(2048, 400000) == 512);
-  assert(AdaptiveContendedPrefillRows(2048, 524288) == 512);
-  for (int pos : {100000, 150000, 200000, 300000, 400000, 524288}) {
-    const int rows = AdaptiveContendedPrefillRows(2048, pos);
-    assert(rows >= 512 && rows <= 2048 && rows % 16 == 0);
-  }
-  assert(AdaptivePrefillInterleave(0, 400000) == 0);
-  assert(AdaptivePrefillInterleave(1, 400000) == 1);
-  assert(AdaptivePrefillInterleave(10, 99999) == 10);
-  assert(AdaptivePrefillInterleave(10, 200000) == 5);
-  assert(AdaptivePrefillInterleave(10, 300000) == 3);
-  assert(AdaptivePrefillInterleave(10, 400000) == 2);
-  assert(AdaptivePrefillInterleave(10, 524288) == 2);
-  assert(PrefillInterleaveCapacityEvery(0) == 0);
-  assert(PrefillInterleaveCapacityEvery(1) == 1);
-  assert(PrefillInterleaveCapacityEvery(10) == 2);
-
-  const SessionInfo nano{4, 524288, 2048, 4096};
-  assert(nano.PrefillChunkRows(false, true, 400000) == 4096);
-  assert(nano.PrefillChunkRows(true, true, 0) == 2048);
-  assert(nano.PrefillChunkRows(true, true, 200000) == 1024);
-  assert(nano.PrefillChunkRows(true, true, 400000) == 512);
-  assert(nano.PrefillChunkRows(true, false, 400000) == 512);
-  const SessionInfo exact{4, 524288, 256, 256};
-  assert(exact.PrefillChunkRows(false, true, 400000) == 256);
-  assert(exact.PrefillChunkRows(true, true, 400000) == 256);
-  std::puts("NemoChonk adaptive contended prefill policy test passed");
 }
 void CheckBoundedClose() {
   struct Replay : Packed {
@@ -4892,7 +4855,6 @@ int main(int argc,char** argv) {
   CheckLayerBoundaryInterleave();
   CheckPagedLayerInterleavePinning();
   CheckUncontendedMultiSlotPrefill();
-  CheckAdaptivePrefillPolicy();
   CheckBoundedClose();
   CheckLiveChoice();
   CheckSharedCache();
@@ -6988,5 +6950,65 @@ int main(int argc,char** argv) {
     }
     unsetenv("CRUCIBLE_EXACT");
     std::puts("NemoChonk prefill checkpoints, LRU promotion, and exact-mode tests passed");
+  }
+  {
+    // Native prefill StateTenant & SpillIdentityKey isolation: empty tag is identity; distinct tags isolate cleanly.
+    const crucible::StateTenant base{};
+    assert(NemoNativePrefillTenant(base, "") == base);
+    const auto t_all = NemoNativePrefillTenant(base, "all");
+    const auto t_fp32 = NemoNativePrefillTenant(base, "fp32_gdp");
+    const auto t_mx8 = NemoNativePrefillTenant(base, "mx8");
+    assert(t_all != base && t_fp32 != base && t_mx8 != base);
+    assert(t_all != t_fp32 && t_all != t_mx8 && t_fp32 != t_mx8);
+    const auto t_ablate = crucible::AblatedTenant(base);
+    assert(NemoNativePrefillTenant(t_ablate, "all") != t_all);
+
+    struct NativeTagMock final : HotPathPagedMock {
+      std::string tag;
+      explicit NativeTagMock(std::string t) : tag(std::move(t)) {}
+      std::string_view NativePrefillTag() const override { return tag; }
+      std::string SpillIdentityKey(bool draft) const override {
+        return trunk::FormatSpillIdentityKey({"mock", false, draft, false, false, {}, false, {}, true, {}, tag, {}});
+      }
+    };
+    const auto key_off = trunk::FormatSpillIdentityKey(
+        {"/ckpt", false, false, false, false, {}, false, {}, true, "abc", trunk::NativePrefillTag(trunk::NativePrefill::kOff), {}});
+    const auto key_default_non_exact = trunk::FormatSpillIdentityKey(
+        {"/ckpt", false, false, false, false, {}, false, {}, true, "abc",
+         trunk::NativePrefillTag(trunk::ParseOption(nullptr, false).native_prefill), {}});
+    const auto key_explicit_off = trunk::FormatSpillIdentityKey(
+        {"/ckpt", false, false, false, false, {}, false, {}, true, "abc",
+         trunk::NativePrefillTag(trunk::ParseOption("native_prefill=off", false).native_prefill), {}});
+    const auto key_all = trunk::FormatSpillIdentityKey(
+        {"/ckpt", false, false, false, false, {}, false, {}, true, "abc", trunk::NativePrefillTag(trunk::NativePrefill::kAll), {}});
+    const auto key_mx8 = trunk::FormatSpillIdentityKey(
+        {"/ckpt", false, false, false, false, {}, false, {}, true, "abc", trunk::NativePrefillTag(trunk::NativePrefill::kMx8), {}});
+    const auto key_fp32 = trunk::FormatSpillIdentityKey(
+        {"/ckpt", false, false, false, false, {}, false, {}, true, "abc", trunk::NativePrefillTag(trunk::NativePrefill::kAllFp32Gdp), {}});
+    assert(key_off.find("|native_prefill=") == std::string::npos);
+    assert(key_default_non_exact == key_all);
+    assert(key_explicit_off == key_off);
+    assert(key_all.find("|native_prefill=all") != std::string::npos);
+    assert(key_mx8.find("|native_prefill=mx8") != std::string::npos);
+    assert(key_fp32.find("|native_prefill=fp32_gdp") != std::string::npos);
+    assert(key_off != key_all && key_all != key_mx8 && key_all != key_fp32);
+    NativeTagMock m_stock(""), m_native("all");
+    assert(m_stock.SpillIdentityKey(false) != m_native.SpillIdentityKey(false));
+    NemoPagedOptions opts;
+    opts.kv_pool_pages = 32;
+    NemoSession s_stock(m_stock, 256, false, 64, true, 1, {}, opts);
+    NemoSession s_native(m_native, 256, false, 64, true, 1, {}, opts);
+    OpenRequest r;
+    r.ids.resize(70);
+    std::iota(r.ids.begin(), r.ids.end(), 10);
+    r.max_tokens = 1;
+    r.default_stop = false;
+    (void)RunTurn(s_stock, 1, r);
+    (void)RunTurn(s_native, 1, r);
+    assert(s_stock.PagePool()->PlanPrefix(base, r.ids).matched_nodes.size() == 1);
+    assert(s_stock.PagePool()->PlanPrefix(t_all, r.ids).matched_nodes.empty());
+    assert(s_native.PagePool()->PlanPrefix(t_all, r.ids).matched_nodes.size() == 1);
+    assert(s_native.PagePool()->PlanPrefix(base, r.ids).matched_nodes.empty());
+    std::puts("NemoChonk native prefill StateTenant and SpillIdentityKey isolation test passed");
   }
 }

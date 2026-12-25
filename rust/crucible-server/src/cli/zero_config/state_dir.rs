@@ -1,5 +1,5 @@
 //! SSD KV-cache state directory validation, local block-device probing, and auto-cap policy.
-use crate::cli::family::{FamilyId, FAMILY_CAPABILITIES};
+use crate::cli::family::FAMILY_CAPABILITIES;
 use crate::cli::hf_hub;
 use std::ffi::CString;
 use std::os::unix::ffi::OsStrExt;
@@ -228,7 +228,7 @@ pub(super) fn local_ssd(sys: &Path, proc: &Path, dev: libc::dev_t, fs_type: i64)
 pub(super) fn suggest_state_dir(family: &str, rope: Option<&str>) -> bool {
     FAMILY_CAPABILITIES
         .iter()
-        .any(|c| c.id != FamilyId::Unknown && c.plugin_name == family && c.supports_state_dir)
+        .any(|c| c.id.is_known() && c.plugin_name == family && c.supports_state_dir)
         && !is_rope_non_plain(rope)
 }
 

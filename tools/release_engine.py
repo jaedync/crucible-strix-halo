@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Inspect ELF dependencies, record build provenance and package the unified Linux release.
 
-Run stamp begin and end around the plugin build. Release checks the FlashNext stamp,
-scans the server and all seven plugins with readelf, and writes a reproducible USTAR
-archive and SHA256SUMS to a new folder. See release --help for the required files.
+Run stamp begin and end around the server and plugin builds. Release checks the server
+and all seven plugin stamps, enforces ROCm 10.2 metadata and portable ELF ceilings with
+readelf, and writes a reproducible USTAR archive and SHA256SUMS to a new folder. See
+release --help for the required files.
 """
 import argparse
 import gzip
@@ -23,6 +24,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 ARCH = "gfx1151"
 ROCM_SERIES = "10.2"
+MAX_GLIBC = (2, 36)
+MAX_GLIBCXX = (3, 4, 30)
+MAX_CXXABI = (1, 3, 13)
 FAMILIES = ("deepseekv41", "flashnext", "glm5next", "inkling2", "muse_glimmer", "nemochonk", "qwen4")
 BASE = frozenset({"libc.so.6", "libm.so.6", "libstdc++.so.6", "libgcc_s.so.1", "libdl.so.2", "libpthread.so.0", "librt.so.1",
                   "libutil.so.1", "ld-linux-x86-64.so.2", "linux-vdso.so.1"})
@@ -85,10 +89,56 @@ def elf_info(path):
 def version_floors(path):
     text = _readelf("-V", "-W", str(path)).stdout
     out = {}
-    for key, pat in (("glibc_min", r"\bGLIBC_(\d+(?:\.\d+)+)"), ("glibcxx_min", r"\bGLIBCXX_(\d+(?:\.\d+)+)")):
+    for key, pat in (
+        ("glibc_min", r"\bGLIBC_(\d+(?:\.\d+)+)"),
+        ("glibcxx_min", r"\bGLIBCXX_(\d+(?:\.\d+)+)"),
+        ("cxxabi_min", r"\bCXXABI_(\d+(?:\.\d+)+)"),
+    ):
         found = re.findall(pat, text)
         out[key] = ".".join(str(x) for x in max(_vkey(v) for v in found)) if found else ""
+    out["forbidden_glibc"] = sorted(set(re.findall(r"\bGLIBC_(?:PRIVATE|[3-9]\.\d+)\b", text)))
     return out
+
+
+def check_elf_ceilings(label, floors):
+    """Enforce Debian 12 portable ceilings matching tools/m3c_link_gate.sh."""
+    bad_priv = floors.get("forbidden_glibc") or []
+    if bad_priv:
+        raise Refusal(f"{label} references forbidden GLIBC version(s): {', '.join(bad_priv)}.")
+    for key, limit, title in (
+        ("glibc_min", MAX_GLIBC, "GLIBC"),
+        ("glibcxx_min", MAX_GLIBCXX, "GLIBCXX"),
+        ("cxxabi_min", MAX_CXXABI, "CXXABI"),
+    ):
+        val = floors.get(key) or ""
+        if val and _vkey(val) > limit:
+            lim_s = ".".join(str(x) for x in limit)
+            raise Refusal(f"{label} requires {title} {val}, above the release ceiling {lim_s}.")
+
+
+def _find_rocm_version_file(rocm_path):
+    root = Path(rocm_path)
+    direct = root / ".info/version"
+    if direct.is_file():
+        return direct
+    series = root / f"core-{ROCM_SERIES}/.info/version"
+    if series.is_file():
+        return series
+    candidates = sorted(p for p in root.glob("core-*/.info/version") if p.is_file())
+    return candidates[-1] if candidates else None
+
+
+def check_rocm_version(rocm_path):
+    rocm_info = _find_rocm_version_file(rocm_path)
+    if rocm_info is None:
+        raise Refusal(
+            f"ROCm version metadata is missing under {rocm_path} "
+            f"(expected .info/version or core-{ROCM_SERIES}/.info/version). "
+            f"The release engine is built for ROCm {ROCM_SERIES}."
+        )
+    rocm_ver = rocm_info.read_text().strip()
+    if not re.match(re.escape(ROCM_SERIES) + r"(?:[.-]|$)", rocm_ver):
+        raise Refusal(f"ROCm in {rocm_path} is {rocm_ver}. The release engine is built for ROCm {ROCM_SERIES}.")
 
 
 def _ldconfig_paths():
@@ -101,12 +151,24 @@ def _ldconfig_paths():
     return found
 
 
+def _rocm_lib_dirs(rocm):
+    dirs = [rocm / "lib", rocm / "lib64"]
+    preferred = rocm / f"core-{ROCM_SERIES}/lib"
+    if preferred.is_dir():
+        dirs.append(preferred)
+    for cand in sorted(rocm.glob("core-*/lib")):
+        if cand.is_dir() and cand != preferred:
+            dirs.append(cand)
+    return dirs
+
+
 def needs(binary, rocm_path, libdirs=(), allow_incomplete=False):
     """Walk the libraries. Returns a dict with external (name -> "the engine": the engine names it itself), rocm_external
     (name -> the ROCm libraries of the build host that need it), rocm, unresolved, floors."""
     binary = Path(binary)
     rocm = Path(rocm_path).resolve() if rocm_path else None
-    first = [Path(p) for p in libdirs] + ([rocm / "lib", rocm / "lib64"] if rocm else [])
+    rocm_dirs = _rocm_lib_dirs(rocm) if rocm else []
+    first = [Path(p) for p in libdirs] + rocm_dirs
     system = _ldconfig_paths()
 
     def find(name, rpath):
@@ -242,7 +304,7 @@ def cmd_lib_settings(args):
 
 
 def cmd_stamp(args):
-    binary = args.plugin or args.binary
+    binary = args.plugin or args.server or args.binary
     pending = _info_path(binary, ".pending")
     _info_path(binary).unlink(missing_ok=True)
     if args.phase == "begin":
@@ -259,6 +321,8 @@ def cmd_stamp(args):
     text = f"commit {before.get('commit', 'none')}\ndirty {int(changed)}\nbinary_sha256 {_sha256(binary)}\n"
     if args.plugin:
         text += "kind plugin\n"
+    elif args.server:
+        text += "kind server\n"
     if args.hipcc is not None:  # the Makefile passes the compile settings and the compiler
         value = lambda name: getattr(args, name) if name in MAKE_FLAGS else os.environ.get(FLAG_NAMES[name], "")  # noqa: E731
         text += "".join(f"{name} {_words(value(name))}\n" for name in DEFAULT_FLAGS)
@@ -296,8 +360,8 @@ def check_build_info(binary, info_file, commit):
                       "or an old binary stayed in place). Delete the engine and run `make release-engine` again.")
     if info.get("dirty") != "0":
         raise Refusal("The engine was built from a tree with local changes. Commit them, delete the engine and build it again.")
-    # The CMake plugin build does not use the standalone Make recipe or its linker flags.
-    if info.get("kind") != "plugin" or "hipcc_version" in info or DEFAULT_FLAGS.keys() & info.keys():
+    # The CMake plugin and containerized Rust server builds do not use the standalone Make engine recipe.
+    if info.get("kind") not in ("plugin", "server") or "hipcc_version" in info or DEFAULT_FLAGS.keys() & info.keys():
         check_flags(info, info_file.name)
     if info.get("commit") != commit:
         raise Refusal(f"The engine was built from another commit ({info.get('commit', 'none')[:12]}), not {commit[:12]}. "
@@ -306,11 +370,34 @@ def check_build_info(binary, info_file, commit):
     return {k: info[k] for k in ("commit", "dirty", "binary_sha256", "hipcc_version", "gpu_arch") if k in info}
 
 
+def check_server_commit(binary, commit):
+    """Refuse a server that cannot name its commit: GET /v1/identity gives null on a machine without the checkout."""
+    if commit.encode() not in Path(binary).read_bytes():
+        raise Refusal(f"The server {binary} does not hold the commit {commit[:12]}. Build it with CRUCIBLE_GIT_SHA set to this "
+                      "commit (tools/build_release_server.sh or `make release-engine`).")
+
+
 def release_manifest(args, paths):
-    plugin = args.flashnext_plugin
-    info = check_build_info(plugin, args.build_info or _info_path(plugin), args.commit)
-    deps = [needs(path, args.rocm_path, args.libdir) for path in paths.values()]
+    info = None
+    for name, path in paths.items():
+        info_file = args.build_info if (name == "libcrucible_flashnext.so" and args.build_info) else _info_path(path)
+        checked = check_build_info(path, info_file, args.commit)
+        if name == "libcrucible_flashnext.so":
+            info = checked
+    check_rocm_version(args.rocm_path)
+    deps = []
+    for name, path in paths.items():
+        _, rpath = elf_info(path)
+        if rpath:
+            raise Refusal(f"{name} embeds RPATH/RUNPATH ({':'.join(rpath)}); strip it before release.")
+        data = needs(path, args.rocm_path, args.libdir)
+        check_elf_ceilings(name, data)
+        deps.append(data)
     direct = {name for data in deps for name in data["external"]}
+    if direct:
+        raise Refusal(
+            "Release binaries have forbidden extra shared library dependencies: " + ", ".join(sorted(direct)) + "."
+        )
     indirect = {name for data in deps for name in data["rocm_external"]}
 
     def floor(key):
@@ -350,14 +437,12 @@ def cmd_release(args):
     pin = _pin_tag(args.install_sh)
     if pin != args.tag:
         raise Refusal(f"PIN_TAG in install.sh is {pin!r}, and the tag is {args.tag}. Change PIN_TAG first, so the installer points at this release.")
-    rocm_info = Path(args.rocm_path) / ".info/version"
-    if rocm_info.is_file() and not re.match(re.escape(ROCM_SERIES) + r"(?:[.-]|$)", rocm_info.read_text().strip()):
-        raise Refusal(f"ROCm in {args.rocm_path} is {rocm_info.read_text().strip()}. The release engine is built for ROCm {ROCM_SERIES}.")
     out = Path(args.out)
     if out.exists() or out.is_symlink():
         raise Refusal(f"{out} exists. Give a new folder.")
     paths = {"crucible": args.server_binary}
     paths.update({f"libcrucible_{f}.so": getattr(args, f"{f}_plugin") for f in FAMILIES})
+    check_server_commit(args.server_binary, args.commit)
     manifest = release_manifest(args, paths)
     # Standalone stamp and needs also run in minimal source trees without the launcher.
     sys.path.insert(0, str(ROOT / "tools"))
@@ -409,6 +494,7 @@ def parser():
     target = st.add_mutually_exclusive_group(required=True)
     target.add_argument("--binary", type=Path)
     target.add_argument("--plugin", type=Path)
+    target.add_argument("--server", type=Path)
     st.add_argument("--repo", type=Path, default=ROOT)
     st.add_argument("--hipcc", help="phase end: the compiler command; with it the build-info also names the settings below")
     for name in MAKE_FLAGS:

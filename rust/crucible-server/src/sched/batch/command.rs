@@ -4,6 +4,7 @@ use crate::sched::backend::error_event;
 use crate::sched::constraint;
 use crate::sched::engine_messages::{ENGINE_REJECTED, IMAGE_FAILED};
 use crate::sched::error::{SchedError, SchedResult};
+use crate::sched::job::SchedJob;
 use crate::sched::lines::{self, int_of};
 use crate::sched::payload::Prompt;
 use crucible_chat::value::py_eq;
@@ -252,10 +253,10 @@ impl Batch {
             return Ok(());
         }
         let error = event.get("error");
-        // A pending compile or kv_pool_busy FIFO wait is not an engine error: no log line.
-        let is_kv_busy =
-            ctx.op == "open" && error.and_then(Value::as_str).is_some_and(|e| e.starts_with("kv_pool_busy:"));
-        if !(ctx.op == "open" && (constraint::pending(error.and_then(Value::as_str)) || is_kv_busy)) {
+        // A wait for a grammar or a kv_pool_busy FIFO wait is not an engine error: no log line.
+        let text = error.and_then(Value::as_str);
+        let waits = self.waits_for_grammar(ctx, text) || text.is_some_and(|e| e.starts_with("kv_pool_busy:"));
+        if ctx.op != "open" || !waits {
             let request =
                 ctx.payload.get("request_id").or(ctx.payload.get("request_ids")).cloned().unwrap_or(Value::Null);
             self.emit(&lines::engine_error_line_now(&request, ctx.op, error, is_true(event.get("recoverable"))));
@@ -372,6 +373,21 @@ impl Batch {
         Ok(())
     }
 
+    /// The engine refused an open because the grammar compiles, or because the compile queue is full. A new request gets
+    /// the 503 of a full queue. A reply that already started waits, because its client has a part of the output. That is a
+    /// paused job, a continuation, or a sibling: it opens after the first token of its leader (fork.rs).
+    fn waits_for_grammar(&self, ctx: &CommandCtx<'_>, error: Option<&str>) -> bool {
+        if constraint::pending(error) {
+            return true;
+        }
+        let queue_full = error.is_some_and(|e| e.split(':').next() == Some(constraint::BUSY_CODE));
+        let continues = |job: &SchedJob| {
+            job.after.is_some() || job.fork_of.is_some() || job.payload.fields.contains_key("constraint_from")
+        };
+        let entry = ctx.request_id.and_then(|id| self.active.get(&id));
+        queue_full && (self.resuming_job.is_some() || entry.is_some_and(|entry| continues(&entry.job)))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn handle_command_rejection(
         &mut self,
@@ -393,7 +409,7 @@ impl Batch {
         self.credit_pending_prefills(ctx.op, ctx.selected, cmd_elapsed, mono_now, true);
         let id = ctx.request_id.ok_or_else(|| key_error("batch_backend.py: payload request_id"))?;
         let error = rejection.get("error").and_then(Value::as_str);
-        if ctx.op == "open" && constraint::pending(error) {
+        if ctx.op == "open" && self.waits_for_grammar(ctx, error) {
             let entry = self.active.shift_remove(&id).ok_or_else(|| key_error("batch_backend.py: active.pop"))?;
             let resumed = self.resuming_job.take();
             self.compile_pending(entry, resumed)?;
@@ -403,6 +419,8 @@ impl Batch {
         if ctx.op == "open" && error.is_some_and(|e| e.starts_with("kv_pool_busy:")) {
             let entry = self.active.shift_remove(&id).ok_or_else(|| key_error("batch_backend.py: active.pop"))?;
             self.free_contexts.push(entry.slot_context);
+            // The engine checks the grammar before the pool, so the compile wait is over.
+            self.compile_waits.remove(&entry.job.key());
             if let Some(mut pj) = self.resuming_job.take() {
                 pj.paused_epoch = self.completion_epoch;
                 self.insert_paused(pj);
@@ -442,6 +460,10 @@ impl Batch {
             return protocol("The engine omitted a sequence lease.");
         }
         self.resuming_job = None;
+        if let Some(entry) = ctx.request_id.filter(|_| ctx.op == "open").and_then(|id| self.active.get(&id)) {
+            // A pause can make the job wait for its grammar again. That wait has its own clock.
+            self.compile_waits.remove(&entry.job.key());
+        }
         self.check_complete(
             ctx.op,
             ctx.selected,

@@ -127,6 +127,7 @@ struct DecodeProbe {
     return data;
   }
   gpu::Projection Target() { return {w,actual.ptr}; }
+  void Clear() { check(hipMemsetAsync(actual.ptr,0,actual.n*sizeof(float),0)); }
   template<bool Round> void Compare(const float* x,int rows) {
     check(kernels::g64::Project<Round>(w,x,expected.ptr,rows,false,true));
     auto ref=expected.Get(), result=actual.Get();
@@ -142,20 +143,55 @@ const float* PackWideInput(fixture::Buffer<float>& work,const float* x,int count
   return work.ptr;
 }
 
+__global__ void RunGdpExtras(gpu::GdpExtras extras) {
+  extras(blockIdx.x * kernels::linear::kWaves + threadIdx.x / 32);
+}
+
 void CheckDecodeGrids() {
   std::vector<float> input(16*4096);
   for (size_t i=0;i<input.size();++i) input[i]=RoundBf((int(i%1031)-515)*0.0017f);
   fixture::Buffer<float> src(input),work(input.size());
-  DecodeProbe q(384,kWidth,4), logits(96,kWidth,8), gate(kExperts,kWidth,8,true), down(kLatent,kWidth,5);
+  DecodeProbe q(384,kWidth,4), logits(96,kWidth,8), gate(kExperts,kWidth,8,true), down(kLatent,kWidth,8,true);
+  DecodeProbe dsa_q(384,kWidth,6), dsa_k(256,kWidth,6), dsa_v(256,kWidth,6), dsa_ik(128,kWidth,8,true);
+  DecodeProbe mtp_k(256,kWidth,4), mtp_v(256,kWidth,4), mtp_ik(128,kWidth,4), mtp_down(kLatent,kWidth,4);
   DecodeProbe shared(384,kInner,5), up(384,kLatent,8);
   for (int m=1;m<=16;++m) {
     const float *x=src.ptr, *shortcut=src.ptr+128;
     auto* packed=PackWideInput(work,x,m*4096,m);
-    gpu::ProjectInput<4,5>({packed,x,shortcut,q.Target(),{},{},logits.Target(),gate.Target(),down.Target()},m);
+    gpu::InputGrid gdp_grid{packed,x,shortcut,q.Target(),{},{},logits.Target(),gate.Target(),down.Target()};
+    q.Clear(); logits.Clear(); gate.Clear(); down.Clear();
+    gpu::ProjectInput<4,8>(gdp_grid,m);
     q.Compare<true>(x,m);
     logits.Compare<true>(x,m);
     gate.Compare<false>(shortcut,m);
     down.Compare<false>(shortcut,m);
+    if (m==1) {
+      logits.Clear(); gate.Clear(); down.Clear();
+      gpu::GdpExtras extras{gdp_grid};
+      RunGdpExtras<<<extras.Waves()/kernels::linear::kWaves,kernels::linear::kNemoThreads>>>(extras);
+      check(hipGetLastError());
+      logits.Compare<true>(x,1);
+      gate.Compare<false>(shortcut,1);
+      down.Compare<false>(shortcut,1);
+    }
+    dsa_q.Clear(); dsa_k.Clear(); dsa_v.Clear(); dsa_ik.Clear(); gate.Clear(); down.Clear();
+    gpu::ProjectInput<6,8>({x,x,shortcut,dsa_q.Target(),dsa_k.Target(),dsa_v.Target(),
+                            dsa_ik.Target(),gate.Target(),down.Target()},m);
+    dsa_q.Compare<true>(x,m);
+    dsa_k.Compare<true>(x,m);
+    dsa_v.Compare<true>(x,m);
+    dsa_ik.Compare<true>(x,m);
+    gate.Compare<false>(shortcut,m);
+    down.Compare<false>(shortcut,m);
+    q.Clear(); mtp_k.Clear(); mtp_v.Clear(); mtp_ik.Clear(); gate.Clear(); mtp_down.Clear();
+    gpu::ProjectInput<4,4>({x,x,shortcut,q.Target(),mtp_k.Target(),mtp_v.Target(),
+                            mtp_ik.Target(),gate.Target(),mtp_down.Target()},m);
+    q.Compare<true>(x,m);
+    mtp_k.Compare<true>(x,m);
+    mtp_v.Compare<true>(x,m);
+    mtp_ik.Compare<true>(x,m);
+    gate.Compare<false>(shortcut,m);
+    mtp_down.Compare<false>(shortcut,m);
     gpu::ProjectPair<5>(packed,shared.Target(),shortcut,up.Target(),m);
     shared.Compare<true>(x,m);
     up.Compare<true>(shortcut,m);

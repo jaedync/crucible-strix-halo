@@ -2,6 +2,8 @@
 //! never the decoder's batch worker. No --pd-config means no routing or prefix bookkeeping.
 use super::{backend::SubmitOptions, error::SchedResult, job::SchedJob, payload::Payload, sync::lock};
 use crate::request::Request;
+mod mtp_bounds;
+use mtp_bounds::{mtp_warmup_fits, producer_mtp_rows, router_mtp_rows};
 use crucible_chat::{pyjson, Value};
 use ring::{
     hmac,
@@ -82,6 +84,7 @@ pub(super) struct Config {
     pub(super) threshold: usize,
     pub(super) limit: usize,
     pub(super) mtp: bool,
+    mtp_rows: Option<usize>,
     sampled: bool,
 }
 
@@ -349,6 +352,7 @@ fn parse_config(text: &str, sender: bool) -> io::Result<(Config, Vec<String>)> {
             threshold,
             limit,
             mtp,
+            mtp_rows: None,
             sampled,
             bind: first(bind)?,
             peer: first(peer)?,
@@ -837,11 +841,12 @@ type History = VecDeque<(Option<Value>, Arc<[i64]>)>;
 pub(crate) struct Router {
     config: Option<Config>,
     mtp: bool,
+    mtp_rows: Option<usize>,
     // Hints only. An evicted prefix can always be recomputed by the local engine.
     recent: Mutex<History>,
     local_logs: Mutex<std::collections::HashMap<&'static str, Instant>>,
 }
-fn local_reason(r: &Request, mtp: bool, sampled: bool) -> Option<&'static str> {
+fn local_reason(r: &Request, mtp: bool, sampled: bool, prompt_rows: usize, mtp_rows: Option<usize>) -> Option<&'static str> {
     if r.constraint.is_some() {
         return Some("constraint");
     }
@@ -876,6 +881,9 @@ fn local_reason(r: &Request, mtp: bool, sampled: bool) -> Option<&'static str> {
         {
             return Some("unsupported_draft");
         }
+        if !mtp_warmup_fits(prompt_rows, r.mtp_prefix, mtp_rows) {
+            return Some("mtp_window_exceeded");
+        }
     }
     if !sampled
         && (r.temperature != 0. || r.frequency_penalty != 0. || r.presence_penalty != 0. || r.repetition_penalty != 1.)
@@ -889,19 +897,21 @@ fn dispatch_local_reason(
     r: &Request,
     mtp: bool,
     sampled: bool,
+    prompt_rows: usize,
+    mtp_rows: Option<usize>,
     fields: &crucible_chat::Dict,
     is_continuation: bool,
 ) -> Option<&'static str> {
     if is_continuation {
         return Some("continuation");
     }
-    local_reason(r, mtp, sampled)
+    local_reason(r, mtp, sampled, prompt_rows, mtp_rows)
         .or_else(|| (!sampled && fields.contains_key("thinking_dry")).then_some("sampled_disabled"))
 }
 
 #[cfg(test)]
 fn eligible(r: &Request, mtp: bool, sampled: bool) -> bool {
-    local_reason(r, mtp, sampled).is_none()
+    local_reason(r, mtp, sampled, 0, None).is_none()
 }
 
 // Keep the draft policy intact. BatchSession selects speculation only
@@ -976,6 +986,7 @@ impl Router {
     }
     pub(super) fn configure_mtp(&mut self, flag: bool, options: &[String]) {
         self.mtp = flag && !options.iter().any(|s| matches!(s.as_str(), "--dflash" | "--draft-blocks" | "--lora"));
+        self.mtp_rows = router_mtp_rows(self.mtp, options);
     }
 
     pub(super) fn remember(&self, job: &SchedJob, tail: &[i64]) {
@@ -1025,7 +1036,15 @@ impl Router {
         if config.admission.fenced.load(std::sync::atomic::Ordering::Acquire) {
             return Ok(());
         }
-        let reason = dispatch_local_reason(r, self.mtp, config.sampled, &job.payload.fields, opts.after.is_some());
+        let reason = dispatch_local_reason(
+            r,
+            self.mtp,
+            config.sampled,
+            ids.len(),
+            self.mtp_rows,
+            &job.payload.fields,
+            opts.after.is_some(),
+        );
         if let Some(reason) = reason {
             self.report_local(reason);
             return Ok(());
@@ -1065,6 +1084,12 @@ impl Router {
             return None;
         }
         let Value::Int(spec) = job.payload.fields.get("spec")? else { return None };
+        if *spec > 0 {
+            let Value::Int(mtp_prefix) = job.payload.fields.get("mtp_prefix")? else { return None };
+            if !mtp_warmup_fits(rows, *mtp_prefix, self.mtp_rows) {
+                return None;
+            }
+        }
         Some(Miss { config: config.clone(), job: job.clone(), spec: *spec, new })
     }
 }
@@ -1223,7 +1248,7 @@ fn command(input: &mut impl Write, output: &mut impl BufRead, op: &str, line: &s
         }
     }
 }
-fn validate_payload(payload: &str, mtp: bool) -> io::Result<usize> {
+fn validate_payload(payload: &str, mtp: bool, mtp_rows: Option<usize>) -> io::Result<usize> {
     let parsed = pyjson::loads(payload).map_err(|_| invalid())?;
     let ids = parsed.get("ids").and_then(Value::as_list).ok_or_else(invalid)?;
     let ticket = parsed.get("pd_ticket").and_then(Value::as_str).ok_or_else(invalid)?;
@@ -1237,7 +1262,7 @@ fn validate_payload(payload: &str, mtp: bool) -> io::Result<usize> {
             (Some(Value::Int(1..=7)), Some(Value::Int(2))) => {
                 mtp && parsed.get("draft_head").and_then(Value::as_str) == Some("64k")
                     && matches!(parsed.get("draft_adapt"), Some(Value::Int(0)))
-                    && matches!(parsed.get("mtp_prefix"), Some(Value::Int(0..=crate::api::MAX_MTP_WINDOW)))
+                    && matches!(parsed.get("mtp_prefix"), Some(Value::Int(w)) if mtp_warmup_fits(ids.len(), *w, mtp_rows))
                     && matches!(parsed.get("draft_q"),Some(Value::Float(q)) if *q>0. && *q<=1.)
             }
             _ => false,
@@ -1261,6 +1286,7 @@ fn prepare(
     prepare_mode(s, key, mtp, limit, input, output, Transport::Tcp)
 }
 
+#[cfg(test)]
 fn prepare_mode(
     s: &mut TcpStream,
     key: &hmac::Key,
@@ -1269,6 +1295,17 @@ fn prepare_mode(
     input: &mut impl Write,
     output: &mut impl BufRead,
     transport: Transport,
+) -> io::Result<()> {
+    prepare_mode_with_mtp(s, (key, transport), (mtp, None), limit, input, output)
+}
+
+fn prepare_mode_with_mtp(
+    s: &mut TcpStream,
+    (key, transport): (&hmac::Key, Transport),
+    (mtp, mtp_rows): (bool, Option<usize>),
+    limit: usize,
+    input: &mut impl Write,
+    output: &mut impl BufRead,
 ) -> io::Result<()> {
     s.set_nodelay(true)?;
     let start = Instant::now();
@@ -1303,7 +1340,7 @@ fn prepare_mode(
         if payload.contains(['\r', '\n']) {
             return Err(invalid());
         }
-        let rows = validate_payload(payload, mtp)?;
+        let rows = validate_payload(payload, mtp, mtp_rows)?;
         if rows > limit {
             return Err(bad("PD request exceeds max-rows"));
         }
@@ -1348,6 +1385,8 @@ fn prepare_mode(
     })();
     if let Err(error) = prepared {
         if !fatal(&error) {
+            // A refused commit leaves the lanes open and empty. The engine then reports a failed transfer and no fence,
+            // so the decoder keeps remote prefill on.
             let status = if transport == Transport::Usb && is_fenced(&error) { FENCED } else { REFUSED };
             let _ = send(s, &status_frame(key, &nonce, &tag, status), Instant::now() + HANDSHAKE, &mut || false);
         }
@@ -1450,7 +1489,14 @@ fn serve_request(
 ) -> io::Result<()> {
     input.until = Instant::now() + engine_budget(config.limit);
     output.get_mut().until = input.until;
-    prepare_mode(stream, &config.key, config.mtp, config.limit, input, output, config.transport)
+    prepare_mode_with_mtp(
+        stream,
+        (&config.key, config.transport),
+        (config.mtp, config.mtp_rows),
+        config.limit,
+        input,
+        output,
+    )
 }
 
 /// One engine owner, no per-request processes or temporary files.
@@ -1459,7 +1505,7 @@ pub fn producer(args: Vec<std::ffi::OsString>) -> io::Result<()> {
         .into_iter()
         .map(|s| s.into_string().map_err(|_| bad("invalid UTF-8 in pd-prefill arguments")))
         .collect::<io::Result<Vec<_>>>()?;
-    let config = parse_options(&mut args, true)?.ok_or_else(invalid)?;
+    let mut config = parse_options(&mut args, true)?.ok_or_else(invalid)?;
     let addr = config.addr;
     let listener = TcpListener::bind(addr)?;
     listener.set_nonblocking(true)?;
@@ -1481,6 +1527,9 @@ pub fn producer(args: Vec<std::ffi::OsString>) -> io::Result<()> {
     {
         return Err(bad("PD producer requires batch-v1 and a supported Qwen model"));
     }
+    let ready_ctx = super::lines::int_of(ready.get("context")).filter(|&n| n > 0).map(|n| n as usize);
+    let default_window = crate::request::default_mtp_window(number("layers") == 40) as usize;
+    config.mtp_rows = producer_mtp_rows(ready_ctx, &args[1..], default_window);
     eprintln!("pd_producer ready {addr}");
     loop {
         // accept already supplied the address. A reset in the accept queue
@@ -1754,6 +1803,94 @@ echo '{"event":"batch_end","op":"close"}'
         assert!(matches!(job.payload.fields.get("seed"), Some(Value::Int(42))));
         assert_eq!(crate::pyval::as_f64(job.payload.fields.get("temperature")), Some(0.7));
         assert!(!job.payload.fields.contains_key("pd_ticket"));
+    }
+
+    // The commit refusal of the receiver reaches this side as a failed transfer. It must cost only one request, also
+    // when the client left and caused it.
+    #[test]
+    fn usb4_refused_commit_keeps_remote_prefill() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct Commands(Arc<AtomicBool>);
+        impl Write for Commands {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                if String::from_utf8_lossy(bytes).contains("prefill") {
+                    self.0.store(true, Ordering::Release);
+                }
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        for client_leaves in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut cfg = loopback_config(&listener);
+            cfg.transport = Transport::Usb;
+            let key = cfg.key.clone();
+            let router = Router { config: Some(cfg.clone()), ..Default::default() };
+            let started = Arc::new(AtomicBool::new(false));
+            let mut commands = Commands(started.clone());
+            let producer = std::thread::spawn(move || {
+                let mut events = br#"{"event":"opened","request_id":1}
+{"event":"batch_end","op":"open"}
+{"event":"error","request_id":1,"recoverable":true,"error":"PD transfer failed"}
+{"event":"batch_end","op":"prefill"}
+{"event":"opened","request_id":1}
+{"event":"batch_end","op":"open"}
+{"event":"batch_end","op":"prefill","cursor":3}
+{"event":"batch_end","op":"close"}
+"#
+                .as_slice();
+                let mut serve = || {
+                    let mut stream = listener.accept().unwrap().0;
+                    prepare_mode(&mut stream, &key, false, 6, &mut commands, &mut events, Transport::Usb)
+                };
+                let refused = serve().unwrap_err();
+                assert!(!is_fenced(&refused) && !fatal(&refused), "{refused}");
+                serve().unwrap();
+            });
+            let ids = [1, 2, 3];
+            let new_job = || {
+                let fields = crate::dict! {"spec"=>0,"cache_control"=>"auto","max_tokens"=>8};
+                let (payload, _) = Payload::prepare(fields, &ids);
+                SchedJob::with_prompt(super::super::job::JobParts::new(payload.fields, 0.), payload.prompt)
+            };
+            let until = Instant::now() + Duration::from_secs(5);
+            let attempt = |job: &SchedJob, gone: &mut dyn FnMut() -> bool| {
+                std::thread::scope(|scope| {
+                    let worker = scope.spawn(|| loop {
+                        if let Some(Control::Reserve { ticket, reply, .. }) = router.control() {
+                            reply.send(Some(true)).unwrap();
+                            break ticket;
+                        }
+                        assert!(Instant::now() < until);
+                        std::thread::sleep(Duration::from_millis(2));
+                    });
+                    let prepared = cfg.prepare_job(job, &ids, 0, 3, gone);
+                    (prepared, worker.join().unwrap())
+                })
+            };
+            let job = new_job();
+            let (prepared, grant) = attempt(&job, &mut || client_leaves && started.load(Ordering::Acquire));
+            if client_leaves {
+                assert!(prepared.is_err(), "a client that left gets no local prefill");
+            } else {
+                assert!(prepared.unwrap().is_none(), "a refused transfer uses local prefill");
+            }
+            assert!(matches!(router.control(), Some(Control::Cancel(ticket)) if ticket == grant));
+            assert!(router.control().is_none() && lock(&job.pd_lease).is_none());
+            assert!(!cfg.admission.fenced.load(Ordering::Acquire), "a refusal is not a fence");
+            {
+                let queue = lock(&cfg.admission.queue);
+                assert!(queue.grants.is_empty() && queue.tickets.is_empty() && queue.retry_after.is_none());
+            }
+            let next = new_job();
+            let (prepared, grant) = attempt(&next, &mut || false);
+            let ticket = prepared.unwrap().expect("the next request uses remote prefill").fields.get("pd_ticket").cloned();
+            assert_eq!(ticket.as_ref().and_then(Value::as_str), Some(grant.as_str()));
+            assert!(lock(&next.pd_lease).is_some() && !cfg.admission.fenced.load(Ordering::Acquire));
+            producer.join().unwrap();
+        }
     }
 
     #[test]
@@ -2197,7 +2334,7 @@ open(sys.argv[0]+".received","w").write(str(fds))
     fn sampled_excludes_phases_constraints_and_thinking_routes() {
         let mut r = Request::new("chat", "pd", 10, 7);
         r.temperature = 0.7;
-        assert_eq!(local_reason(&r, false, true), Some("mtp_disabled"));
+        assert_eq!(local_reason(&r, false, true, 0, None), Some("mtp_disabled"));
         let law = crate::request::OutputSampling {
             temperature: 0.7,
             top_k: 20,
@@ -2208,16 +2345,16 @@ open(sys.argv[0]+".received","w").write(str(fds))
             repetition_penalty: 1.,
         };
         r.output_sampling = Some(law.clone());
-        assert_eq!(local_reason(&r, true, true), Some("output_sampling"));
+        assert_eq!(local_reason(&r, true, true, 0, None), Some("output_sampling"));
         r.output_sampling = None;
         r.tool_sampling = Some(law);
-        assert_eq!(local_reason(&r, true, true), Some("tool_sampling"));
+        assert_eq!(local_reason(&r, true, true, 0, None), Some("tool_sampling"));
         r.tool_sampling = None;
         r.constraint = Some(Value::Bool(true));
-        assert_eq!(local_reason(&r, true, true), Some("constraint"));
+        assert_eq!(local_reason(&r, true, true, 0, None), Some("constraint"));
         r.constraint = None;
         r.think_moe_top_k = Some(4);
-        assert_eq!(local_reason(&r, true, true), Some("thinking_route"));
+        assert_eq!(local_reason(&r, true, true, 0, None), Some("thinking_route"));
         let router = Router::default();
         router.report_local("mtp_disabled");
         let first = lock(&router.local_logs)["mtp_disabled"];
@@ -2226,7 +2363,7 @@ open(sys.argv[0]+".received","w").write(str(fds))
         lock(&router.local_logs).insert("mtp_disabled", Instant::now());
         router.report_local("mtp_disabled");
         assert!(lock(&router.local_logs)["mtp_disabled"] > Instant::now());
-        assert_eq!(local_reason(&Request::new("chat", "pd", 1, 7), true, true), Some("short_draft"));
+        assert_eq!(local_reason(&Request::new("chat", "pd", 1, 7), true, true, 0, None), Some("short_draft"));
     }
 
     #[test]
@@ -2284,6 +2421,7 @@ open(sys.argv[0]+".received","w").write(str(fds))
             threshold: 3,
             limit: 6,
             mtp: false,
+            mtp_rows: None,
             sampled: false,
         }
     }
@@ -2694,8 +2832,8 @@ open(sys.argv[0]+".received","w").write(str(fds))
                 "pd_ticket"=>"a".repeat(64)};
                 let (source, _) = prepare_source(&fields, &[1, 2, 3], spec);
                 let encoded = source.prompt.as_ref().unwrap().line();
-                assert_eq!(validate_payload(encoded, true).unwrap(), 3);
-                assert!(validate_payload(encoded, false).is_err());
+                assert_eq!(validate_payload(encoded, true, None).unwrap(), 3);
+                assert!(validate_payload(encoded, false, None).is_err());
                 assert!(matches!(source.fields.get("max_tokens"), Some(Value::Int(2))));
                 for (k, v) in fields.iter().filter(|(k, _)| k.as_str() != "max_tokens") {
                     assert_eq!(crate::pyval::dumps_log(v), crate::pyval::dumps_log(&source.fields[k]));
@@ -2709,11 +2847,11 @@ open(sys.argv[0]+".received","w").write(str(fds))
         assert!(!supports_model("unknown", 248320, 40, 2048));
         assert!(!supports_model("qwen4_moe", 248321, 40, 2048));
         let text = std::str::from_utf8(VALID).unwrap();
-        assert_eq!(validate_payload(text, false).unwrap(), 3);
+        assert_eq!(validate_payload(text, false, None).unwrap(), 3);
         for bad in ["[]", "[-1]", "[248320]", "[1.5]"] {
-            assert!(validate_payload(&text.replace("[1,2,3]", bad), false).is_err());
+            assert!(validate_payload(&text.replace("[1,2,3]", bad), false, None).is_err());
         }
-        assert!(validate_payload(&text.replace("aaaa", "????"), false).is_err());
+        assert!(validate_payload(&text.replace("aaaa", "????"), false, None).is_err());
     }
 
     #[test]
@@ -2740,7 +2878,7 @@ open(sys.argv[0]+".received","w").write(str(fds))
             assert!(matches!(source.fields.get("pd_full_logits"), Some(Value::Int(1))));
             assert!(matches!(source.fields.get("temperature"), Some(Value::Float(t)) if *t == 0.0));
             let encoded = source.prompt.as_ref().unwrap().line();
-            assert_eq!(validate_payload(encoded, false).unwrap(), 3);
+            assert_eq!(validate_payload(encoded, false, None).unwrap(), 3);
         }
 
         // Router dispatch requires --pd-sampled when thinking_dry is present.
@@ -2750,10 +2888,10 @@ open(sys.argv[0]+".received","w").write(str(fds))
             "in_thinking" => 1i64,
             "think_end_id" => 248069i64
         };
-        assert_eq!(dispatch_local_reason(&req, false, false, &dry_fields, false), Some("sampled_disabled"));
-        assert_eq!(dispatch_local_reason(&req, false, true, &dry_fields, false), None);
+        assert_eq!(dispatch_local_reason(&req, false, false, 3, None, &dry_fields, false), Some("sampled_disabled"));
+        assert_eq!(dispatch_local_reason(&req, false, true, 3, None, &dry_fields, false), None);
         dry_fields.clear();
-        assert_eq!(dispatch_local_reason(&req, false, false, &dry_fields, false), None);
+        assert_eq!(dispatch_local_reason(&req, false, false, 3, None, &dry_fields, false), None);
     }
     #[test]
     fn capacity_error_is_request_local_and_drains_its_boundary() {
@@ -3323,5 +3461,89 @@ open(sys.argv[0]+".received","w").write(str(fds))
                 assert_eq!(sent.matches("prefill").count(), if case == "ok" { 2 } else { 1 });
             }
         }
+    }
+
+    #[test]
+    fn mtp_window_exceeded_routes_locally_and_producer_refuses_without_poisoning() {
+        let mut router = Router::default();
+        router.configure_mtp(true, &["--ctx".into(), "262144".into(), "--mtp-window".into(), "4096".into()]);
+        assert_eq!(router.mtp_rows, Some(37_120));
+
+        let mut req = Request::new("chat", "pd", 128, 7);
+        req.mtp_prefix = 0;
+        assert_eq!(local_reason(&req, true, false, 40_000, router.mtp_rows), Some("mtp_window_exceeded"));
+        assert_eq!(local_reason(&req, true, false, 37_120, router.mtp_rows), None);
+        assert_eq!(local_reason(&req, true, false, 37_121, router.mtp_rows), Some("mtp_window_exceeded"));
+        req.mtp_prefix = 4096;
+        assert_eq!(local_reason(&req, true, false, 40_000, router.mtp_rows), None);
+        req.spec = 0;
+        req.mtp_prefix = 0;
+        assert_eq!(local_reason(&req, true, false, 40_000, router.mtp_rows), None);
+
+        // validate_payload rejects a 40K-token full-window speculative payload when mtp_rows == Some(37_120).
+        let ids_40k = vec![1i64; 40_000];
+        let fields_full = crate::dict! {
+            "spec" => 7i64,
+            "max_tokens" => 128i64,
+            "draft_head" => "64k",
+            "draft_q" => 0.3,
+            "draft_adapt" => 0i64,
+            "mtp_prefix" => 0i64,
+            "cache_control" => "auto",
+            "pd_ticket" => "a".repeat(64)
+        };
+        let (src_full, _) = prepare_source(&fields_full, &ids_40k, 7);
+        let payload_full = src_full.prompt.as_ref().unwrap().line();
+        assert!(validate_payload(payload_full, true, Some(37_120)).is_err());
+        assert_eq!(validate_payload(payload_full, true, Some(40_000)).unwrap(), 40_000);
+
+        let mut fields_bounded = fields_full.clone();
+        fields_bounded.insert("mtp_prefix".into(), Value::Int(4096));
+        let (src_bounded, _) = prepare_source(&fields_bounded, &ids_40k, 7);
+        let payload_bounded = src_bounded.prompt.as_ref().unwrap().line();
+        assert_eq!(validate_payload(payload_bounded, true, Some(37_120)).unwrap(), 40_000);
+
+        // Producer rejects oversized mtp_prefix=0 payload with non-fatal REFUSED before opening the engine,
+        // so the follow-up valid request succeeds cleanly on the same engine stream.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let key = hmac::Key::new(hmac::HMAC_SHA256, &[7; 32]);
+        let server_key = key.clone();
+        let server = std::thread::spawn(move || {
+            let mut events = br#"{"event":"opened","request_id":1}
+{"event":"batch_end","op":"open"}
+{"event":"batch_end","op":"prefill","cursor":3}
+{"event":"batch_end","op":"close"}
+"#
+            .as_slice();
+            let mut input = Vec::new();
+            let (mut s1, _) = listener.accept().unwrap();
+            let r1 = prepare_mode_with_mtp(
+                &mut s1,
+                (&server_key, Transport::Tcp),
+                (true, Some(37_120)),
+                65_536,
+                &mut input,
+                &mut events,
+            );
+            assert!(!fatal(&r1.unwrap_err()));
+            assert!(input.is_empty(), "oversized MTP warmup must be rejected before open");
+
+            let (mut s2, _) = listener.accept().unwrap();
+            prepare_mode_with_mtp(
+                &mut s2,
+                (&server_key, Transport::Tcp),
+                (true, Some(37_120)),
+                65_536,
+                &mut input,
+                &mut events,
+            )
+            .unwrap();
+            assert!(String::from_utf8_lossy(&input).contains("close"));
+        });
+        let r1 = dispatch_payload(payload_full.as_bytes(), addr, key.clone(), &mut || false);
+        assert!(!use_remote(r1, &mut || false).unwrap());
+        dispatch_payload(VALID, addr, key, &mut || false).unwrap();
+        server.join().unwrap();
     }
 }

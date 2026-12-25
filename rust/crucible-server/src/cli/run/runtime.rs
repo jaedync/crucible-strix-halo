@@ -111,22 +111,15 @@ fn build_vision_settings<S: Startup>(
     ctx: i64,
     max_pixels: Option<i64>,
 ) -> Result<S::Obj, Flow> {
-    let caps = family.model.caps();
-    let dsv_vision_pixels = if family.model == FamilyId::DeepseekV41 {
-        formats::deepseekv41_config(&m.fs(checkpoint))
-            .ok()
-            .map(|c| c.vision_family().max_pixels)
-            .unwrap_or(crate::vision::DEEPSEEKV41_VISION.max_pixels)
-    } else {
-        0
-    };
-    let (template, family_pixels) = match caps.vision_template {
-        VisionTemplate::DeepseekV41 => ("deepseekv41", dsv_vision_pixels),
-        VisionTemplate::NemoChonk => ("nemochonk", crate::vision::NEMOCHONK_VISION.max_pixels),
-        VisionTemplate::Glm5Next => ("glm5next", crate::vision::GLM5NEXT_VISION.max_pixels),
-        VisionTemplate::Hy4 => ("hy4", formats::HY4_MAX_PIXELS),
-        VisionTemplate::Qwen => ("qwen", formats::QWEN_MAX_PIXELS),
-        VisionTemplate::FlashNext | VisionTemplate::None => ("flashnext", formats::QWEN_MAX_PIXELS),
+    let template = family.model.caps().vision_template;
+    let family_pixels = match template {
+        VisionTemplate::DeepseekV41 => formats::deepseekv41_config(&m.fs(checkpoint))
+            .map_or(crate::vision::DEEPSEEKV41_VISION, |c| c.vision_family())
+            .max_pixels,
+        VisionTemplate::NemoChonk => crate::vision::NEMOCHONK_VISION.max_pixels,
+        VisionTemplate::Glm5Next => crate::vision::GLM5NEXT_VISION.max_pixels,
+        VisionTemplate::Hy4 => formats::HY4_MAX_PIXELS,
+        VisionTemplate::Qwen | VisionTemplate::FlashNext | VisionTemplate::None => formats::QWEN_MAX_PIXELS,
     };
     // The image tokens of one request must fit the context (review F2: no aggregate pixel cap otherwise).
     let mut call = Call::new(vec![])
@@ -143,10 +136,10 @@ fn build_vision_settings<S: Startup>(
                 None => formats::VISION_MAX_IMAGE_BYTES,
             }),
         );
-    if family.model == FamilyId::DeepseekV41 {
+    if template == VisionTemplate::DeepseekV41 {
         call = call.kw("checkpoint", A::str(checkpoint));
     }
-    m.s.vision_settings(call, template).map_err(Flow::Raise)
+    m.s.vision_settings(call, template.name()).map_err(Flow::Raise)
 }
 
 pub(super) fn resolve_vision_and_uma_fit<S: Startup>(
@@ -451,7 +444,6 @@ pub(super) fn apply_env_and_startup_notices<S: Startup>(
     sidecars: &SidecarFlags,
 ) -> Result<PreparedProcess<S::Obj>, Flow> {
     let caps = family.model.caps();
-    let hy4 = family.model == FamilyId::Hy4;
     apply_engine_env_vars(m, args, family, mem.ctx)?;
     // REPORT C #8: the first SIGTERM or SIGINT starts the stop; later ones are ignored.
     let old_handlers = m.s.install_stop().map_err(Flow::Raise)?;
@@ -478,8 +470,8 @@ pub(super) fn apply_env_and_startup_notices<S: Startup>(
     if mem.per_day == Some(options::UNLIMITED_WRITE_GIB) {
         m.say("Warning: SSD daily write protection is disabled. Writes to --state-dir have no daily limit.");
     }
-    // The paged pool can reuse prefixes without host snapshots.
-    if !hy4 && !mode.paged_pool {
+    // The paged pool can reuse prefixes without host snapshots; cacheless families never use a host cache.
+    if caps.supports_conversation_cache && !mode.paged_pool {
         if let Some(notice) = conversation_cache_notice(mem.conversation_cache_mib) {
             m.say(&notice);
         }

@@ -1,7 +1,10 @@
 //! Native tokenizer for `crucible-server serve`: ports `server/tokenization.py ModelTokenizer` over `crucible-chat`
 //! (`SegmentTokenizer` + `Qwen4ChatEncoder` for Qwen4, `ChatTemplate` + `ContentEncoder` + HF `Tokenizer` for
 //! Flash-Next), checking `has_surrogate` before tokenization and expanding image pads with `crate::vision::expand_pads`.
-mod pieces;
+mod breakpoints;
+pub(super) mod pieces;
+mod replies;
+use breakpoints::{first_later_result, splice_breakpoint_in_place, splice_sentinel_at_start, BREAKPOINT_SENTINEL};
 use super::native::NativeObj;
 use super::startup::{Call, Raised, A, R};
 use crate::error::{ApiError, Fail, Res};
@@ -10,6 +13,7 @@ use crate::sched::prefix_marks::{HeadTokenizer, PrefixMarks};
 use crate::traits::{RenderedPrompt, StreamState, Tokenizer};
 use crate::vision::{expand_pads, VisionFamily, DEEPSEEKV41_VISION, GLM5NEXT_VISION, HY4_VISION, NEMOCHONK_VISION, QWEN_VISION};
 use crucible_chat::content::{ContentEncoder, Restore};
+use crucible_chat::reply_marks::ReplyMemory;
 use crucible_chat::{inkling2, muse_glimmer, nemochonk};
 use crucible_chat::qwen4::{prepare_chat_inputs, template_effort, EncodeOptions, Qwen4ChatEncoder, Segment};
 use crucible_chat::surrogates::has_surrogate;
@@ -23,7 +27,6 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 
 const SHARED_SENTINEL: &str = "\u{2063}crucible-shared-prefix\u{2063}";
-const BREAKPOINT_SENTINEL: &str = "\u{2063}crucible-cache-bp-9f4e2a\u{2063}";
 const BREAKPOINT_TOOL_NAME: &str = "__crucible_bp_sentinel__";
 const PREFILL_CHECKPOINT_GRID: usize = 64;
 const MAX_CACHE_BREAKPOINTS: usize = 16;
@@ -66,7 +69,7 @@ const GLM5NEXT_REQUIRED: [(&str, u32); 5] = [
 ];
 
 enum Kind {
-    NemoChonk { tokenizer: Box<nemochonk::Tekken> },
+    NemoChonk { tokenizer: Box<nemochonk::Tekken>, replies: ReplyMemory<u32> },
     Qwen4 {
         segment: Box<SegmentTokenizer>,
         encoder: Qwen4ChatEncoder,
@@ -80,6 +83,7 @@ enum Kind {
         content: Option<Box<ContentEncoder>>,
         plain_fallback: OnceLock<Box<HfTokenizer>>,
         tokenizer_json: String,
+        muse_replies: ReplyMemory<muse_glimmer::Recipient>,
     },
 }
 
@@ -213,7 +217,7 @@ impl NativeTokenizer {
         if family == "nemochonk" {
             let tokenizer = nemochonk::Tekken::load(checkpoint).map_err(|e| Raised::native("ValueError", e.to_string()))?;
             return Ok(NativeTokenizer {
-                kind: Kind::NemoChonk { tokenizer: Box::new(tokenizer) },
+                kind: Kind::NemoChonk { tokenizer: Box::new(tokenizer), replies: replies::memory() },
                 qwen4: false,
                 hy4: false,
                 glm5next: false,
@@ -350,9 +354,8 @@ impl NativeTokenizer {
             (tokenizer.encode(tag, false).ok()?.get_ids() == [id]).then_some(i64::from(id))
         });
         let content = if content_special_tokens == "text" {
-            let stop_u32: Vec<u32> = to_u32(&stop_ids);
             Some(Box::new(
-                ContentEncoder::new(&tokenizer_json, &stop_u32)
+                ContentEncoder::new(&tokenizer_json, &to_u32(&stop_ids))
                     .map_err(|e| Raised::native("ValueError", e.to_string()))?,
             ))
         } else {
@@ -393,6 +396,7 @@ impl NativeTokenizer {
                 content,
                 plain_fallback: OnceLock::new(),
                 tokenizer_json,
+                muse_replies: replies::memory(),
             },
             qwen4: false,
             hy4,
@@ -433,9 +437,9 @@ impl NativeTokenizer {
         let deterministic = self.hf_tokenizer().is_none_or(
             |tok| matches!(tok.get_model(), ModelWrapper::BPE(bpe) if bpe.dropout.unwrap_or_default() == 0.0),
         );
-        if deterministic && (self.qwen4 || self.glm5next || self.deepseekv41) {
-            self.pieces = Some(PieceCache::default());
-        }
+        // A content encoder splits the rendered text at the control tokens and encodes each piece on its own.
+        let split = matches!(&self.kind, Kind::Hf { content: Some(_), .. });
+        self.pieces = (deterministic && (self.qwen4 || self.deepseekv41 || split)).then(PieceCache::default);
     }
 
     fn chat_cache(&self, request: &Request) -> Option<&PieceCache> {
@@ -462,16 +466,6 @@ impl NativeTokenizer {
 
     fn tools_of(request: &Request) -> &[Value] {
         request.render_tools.as_deref().unwrap_or(&request.tools)
-    }
-
-    fn nemochonk_segments(request: &Request, messages: Option<&[Value]>) -> Res<Vec<nemochonk::Segment>> {
-        let tools = if request.tool_choice.as_str() == Some("none") { &[][..] } else { Self::tools_of(request) };
-        let effort = request.effort_word.as_deref().or_else(|| {
-            if !request.enable_thinking { Some("low") } else if request.reasoning_effort == "xhigh" { None }
-            else { Some(request.reasoning_effort.as_str()) }
-        });
-        nemochonk::prompt(messages.unwrap_or(&request.messages), tools, effort, request.preserve_thinking.unwrap_or(true))
-            .map_err(|e| map_chat_err(e, request))
     }
 
     fn qwen4_segments(
@@ -576,8 +570,8 @@ impl NativeTokenizer {
         add_generation_prompt: bool,
         messages: Option<&[Value]>,
     ) -> Res<(String, Restore)> {
-        if matches!(self.kind, Kind::NemoChonk { .. }) {
-            let segments = Self::nemochonk_segments(request, messages)?;
+        if let Kind::NemoChonk { replies, .. } = &self.kind {
+            let segments = Self::nemochonk_segments(replies, request, messages)?;
             return Ok((nemochonk::render(&segments), BTreeMap::new()));
         }
         if self.qwen4 {
@@ -591,10 +585,11 @@ impl NativeTokenizer {
             return Ok((text, BTreeMap::new()));
         }
         let Kind::Hf { template, content, .. } = &self.kind else { unreachable!() };
-        let msgs = messages.unwrap_or(&request.messages);
+        // Before escape: the memory has the text that the client got.
+        let msgs = self.split_replies(messages.unwrap_or(&request.messages), request);
         let tools = Self::tools_of(request);
         let (msgs_owned, tools_owned, restore) = match content {
-            Some(c) => c.escape(msgs, tools).map_err(|e| map_chat_err(e, request))?,
+            Some(c) => c.escape(&msgs, tools).map_err(|e| map_chat_err(e, request))?,
             None => (msgs.to_vec(), tools.to_vec(), BTreeMap::new()),
         };
         let opts = RenderOptions {
@@ -624,7 +619,7 @@ impl NativeTokenizer {
             return Err("lone surrogate in prompt".into());
         }
         match &self.kind {
-            Kind::NemoChonk { tokenizer } => tokenizer.encode(text).map(to_i64).map_err(|e| e.to_string()),
+            Kind::NemoChonk { tokenizer, .. } => tokenizer.encode(text).map(to_i64).map_err(|e| e.to_string()),
             Kind::Qwen4 { segment, .. } => segment.tokenize_segment(text, true).map(to_i64).map_err(|e| e.to_string()),
             Kind::DeepseekV41 { tokenizer } => {
                 tokenizer.tokenize_segment(text, true).map(to_i64).map_err(|e| e.to_string())
@@ -645,8 +640,8 @@ impl NativeTokenizer {
         add_generation_prompt: bool,
         messages: Option<&[Value]>,
     ) -> Res<Vec<i64>> {
-        if let Kind::NemoChonk { tokenizer } = &self.kind {
-            let segments = Self::nemochonk_segments(request, messages)?;
+        if let Kind::NemoChonk { tokenizer, replies } = &self.kind {
+            let segments = Self::nemochonk_segments(replies, request, messages)?;
             return tokenizer.encode_chat(&segments).map(to_i64).map_err(|e| map_chat_err(e, request));
         }
         if self.qwen4 {
@@ -733,8 +728,8 @@ impl NativeTokenizer {
             None => request,
         };
         let raw = match &self.kind {
-            Kind::NemoChonk { tokenizer } => {
-                let segs = Self::nemochonk_segments(req, Some(probe_msgs)).ok()?;
+            Kind::NemoChonk { tokenizer, replies } => {
+                let segs = Self::nemochonk_segments(replies, req, Some(probe_msgs)).ok()?;
                 let mut found: Option<(usize, usize)> = None;
                 for (i, s) in segs.iter().enumerate() {
                     if let nemochonk::Segment::Text(t) = s {
@@ -821,6 +816,27 @@ impl NativeTokenizer {
         self.expand_prefix_images(request, raw)
     }
 
+    /// Verified prefix length for a message or message-part breakpoint, falling back to trailing-whitespace
+    /// trimming at message boundaries for templates that trim content (ANTHROPIC-02).
+    fn verified_breakpoint_common(&self, request: &Request, ids: &[i64], bp: &CacheBreakpoint) -> Option<usize> {
+        let messages = &request.messages;
+        let (CacheBreakpoint::Message(msg_idx) | CacheBreakpoint::MessagePart { msg_idx, .. }) = *bp else {
+            return None;
+        };
+        let verify = |probe: Vec<Value>| -> Option<usize> {
+            let prefix = self.encode_prefix_before_sentinel(request, &probe, None, BREAKPOINT_SENTINEL)?;
+            let common = prefix.iter().zip(ids.iter()).take_while(|(x, y)| x == y).count();
+            (common >= prefix.len().saturating_sub(1)).then_some(common)
+        };
+        let in_place = splice_breakpoint_in_place(messages, bp, false)
+            .and_then(&verify)
+            .or_else(|| splice_breakpoint_in_place(messages, bp, true).and_then(&verify));
+        let later = first_later_result(messages, msg_idx)
+            .and_then(|at| splice_sentinel_at_start(messages, at))
+            .and_then(&verify);
+        [in_place, later].into_iter().flatten().min()
+    }
+
     fn resolve_cache_breakpoint(
         &self,
         request: &Request,
@@ -829,13 +845,6 @@ impl NativeTokenizer {
         image_spans: &[(usize, usize)],
     ) -> Option<i64> {
         let lcp = |a: &[i64], b: &[i64]| a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count();
-        let verify_and_align = |prefix: &[i64]| -> Option<i64> {
-            let common = lcp(prefix, ids);
-            if common < prefix.len().saturating_sub(1) {
-                return None;
-            }
-            clamp_breakpoint_pos(common, ids.len(), image_spans)
-        };
         match *bp {
             CacheBreakpoint::Tool(tool_idx) => {
                 if request.tool_choice.as_str() == Some("none") {
@@ -845,12 +854,13 @@ impl NativeTokenizer {
                 if tool_idx >= tools.len() {
                     return None;
                 }
-                let mut probe_tools = tools[..=tool_idx].to_vec();
+                let base_tools = &tools[..=tool_idx];
+                let mut probe_tools = base_tools.to_vec();
                 probe_tools.push(Value::Dict(crate::dict! {
                     "type" => "function",
                     "function" => crate::dict! {
                         "name" => BREAKPOINT_TOOL_NAME,
-                        "description" => BREAKPOINT_SENTINEL,
+                        "description" => "",
                         "parameters" => crate::dict! {"type" => "object", "properties" => Dict::new()},
                     }
                 }));
@@ -862,23 +872,21 @@ impl NativeTokenizer {
                     }
                 }
                 probe_msgs.push(Value::Dict(crate::dict! {"role" => "user", "content" => SHARED_SENTINEL}));
+                let base_ids = self.encode_probe_full(request, &probe_msgs, Some(base_tools))?;
                 let probe_ids = self.encode_probe_full(request, &probe_msgs, Some(&probe_tools))?;
-                let before_sentinel =
-                    self.encode_prefix_before_sentinel(request, &probe_msgs, Some(&probe_tools), BREAKPOINT_TOOL_NAME)?;
-                let common = lcp(&probe_ids, ids);
-                if common > before_sentinel.len() + 2 || before_sentinel.len().saturating_sub(common) > 32 {
+                if base_ids == probe_ids {
                     return None;
                 }
-                clamp_breakpoint_pos(common, ids.len(), image_spans)
+                // Exact token end of tools[tool_idx]: neither overshoots into tools[tool_idx + 1]
+                // nor depends on sentinel wrapper token length (ANTHROPIC-01).
+                let tool_end = lcp(&base_ids, &probe_ids);
+                if tool_end == 0 || !ids.starts_with(&base_ids[..tool_end]) {
+                    return None;
+                }
+                clamp_breakpoint_pos(tool_end, ids.len(), image_spans)
             }
             CacheBreakpoint::MessagePart { .. } => {
-                let probe_msgs = splice_breakpoint_in_place(
-                    &request.messages,
-                    bp,
-                    matches!(self.kind, Kind::NemoChonk { .. }),
-                )?;
-                let prefix = self.encode_prefix_before_sentinel(request, &probe_msgs, None, BREAKPOINT_SENTINEL)?;
-                verify_and_align(&prefix)
+                clamp_breakpoint_pos(self.verified_breakpoint_common(request, ids, bp)?, ids.len(), image_spans)
             }
             CacheBreakpoint::Message(msg_idx) => {
                 if msg_idx >= request.messages.len() {
@@ -912,124 +920,9 @@ impl NativeTokenizer {
                         }
                     }
                 }
-                let probe_msgs = splice_breakpoint_in_place(
-                    &request.messages,
-                    bp,
-                    matches!(self.kind, Kind::NemoChonk { .. }),
-                )?;
-                let prefix = self.encode_prefix_before_sentinel(request, &probe_msgs, None, BREAKPOINT_SENTINEL)?;
-                verify_and_align(&prefix)
+                clamp_breakpoint_pos(self.verified_breakpoint_common(request, ids, bp)?, ids.len(), image_spans)
             }
         }
-    }
-}
-
-/// Clone the full `messages` slice without truncating or synthesizing a trailing `user` turn,
-/// and splice `BREAKPOINT_SENTINEL` in place at the breakpoint target. Keeping the full
-/// conversation preserves NemoChonk parallel `tool_result` pairing and Qwen4 / DeepSeek-V4.1
-/// active tool-loop `thinking` visibility.
-fn splice_breakpoint_in_place(
-    messages: &[Value],
-    bp: &CacheBreakpoint,
-    nemochonk_tool_order: bool,
-) -> Option<Vec<Value>> {
-    match *bp {
-        CacheBreakpoint::MessagePart { msg_idx, part_idx, text_byte_end } => {
-            if msg_idx >= messages.len() {
-                return None;
-            }
-            let mut probe_msgs = messages.to_vec();
-            let Value::Dict(msg_dict) = &mut probe_msgs[msg_idx] else {
-                return None;
-            };
-            match msg_dict.get_mut("content") {
-                Some(Value::Str(s)) => {
-                    let end = text_byte_end?;
-                    if end > s.len() || !s.is_char_boundary(end) {
-                        return None;
-                    }
-                    let mut mutated = String::with_capacity(s.len() + BREAKPOINT_SENTINEL.len());
-                    mutated.push_str(&s[..end]);
-                    mutated.push_str(BREAKPOINT_SENTINEL);
-                    mutated.push_str(&s[end..]);
-                    *s = mutated;
-                }
-                Some(Value::List(parts)) => {
-                    if part_idx >= parts.len() {
-                        return None;
-                    }
-                    parts.insert(part_idx + 1, Value::Dict(crate::dict! {"type" => "text", "text" => BREAKPOINT_SENTINEL}));
-                }
-                _ => return None,
-            }
-            Some(probe_msgs)
-        }
-        CacheBreakpoint::Message(msg_idx) => {
-            if msg_idx + 1 >= messages.len() {
-                return None;
-            }
-            let has_tool_calls = messages[msg_idx]
-                .get("tool_calls")
-                .and_then(Value::as_list)
-                .is_some_and(|l| !l.is_empty());
-            let mut probe_msgs = messages.to_vec();
-            if has_tool_calls {
-                let target_idx = if nemochonk_tool_order {
-                    messages[msg_idx]
-                        .get("tool_calls")
-                        .and_then(Value::as_list)
-                        .and_then(|calls| calls.first())
-                        .and_then(|c| c.get("id"))
-                        .and_then(Value::as_str)
-                        .and_then(|first_id| {
-                            messages[msg_idx + 1..].iter().position(|m| {
-                                m.get("role").and_then(Value::as_str) == Some("tool")
-                                    && m.get("tool_call_id").and_then(Value::as_str) == Some(first_id)
-                            })
-                        })
-                        .map(|rel| msg_idx + 1 + rel)
-                        .unwrap_or(msg_idx + 1)
-                } else {
-                    msg_idx + 1
-                };
-                let Value::Dict(next_dict) = &mut probe_msgs[target_idx] else {
-                    return None;
-                };
-                match next_dict.get_mut("content") {
-                    Some(Value::Str(s)) => {
-                        let mut mutated = String::with_capacity(BREAKPOINT_SENTINEL.len() + s.len());
-                        mutated.push_str(BREAKPOINT_SENTINEL);
-                        mutated.push_str(s);
-                        *s = mutated;
-                    }
-                    Some(Value::List(parts)) => {
-                        parts.insert(0, Value::Dict(crate::dict! {"type" => "text", "text" => BREAKPOINT_SENTINEL}));
-                    }
-                    Some(slot @ Value::Null) => *slot = Value::str(BREAKPOINT_SENTINEL),
-                    None => {
-                        next_dict.insert("content".into(), Value::str(BREAKPOINT_SENTINEL));
-                    }
-                    _ => return None,
-                }
-                return Some(probe_msgs);
-            }
-            let Value::Dict(msg_dict) = &mut probe_msgs[msg_idx] else {
-                return None;
-            };
-            match msg_dict.get_mut("content") {
-                Some(Value::Str(s)) => s.push_str(BREAKPOINT_SENTINEL),
-                Some(Value::List(parts)) => {
-                    parts.push(Value::Dict(crate::dict! {"type" => "text", "text" => BREAKPOINT_SENTINEL}));
-                }
-                Some(slot @ Value::Null) => *slot = Value::str(BREAKPOINT_SENTINEL),
-                None => {
-                    msg_dict.insert("content".into(), Value::str(BREAKPOINT_SENTINEL));
-                }
-                _ => return None,
-            }
-            Some(probe_msgs)
-        }
-        CacheBreakpoint::Tool(_) => None,
     }
 }
 
@@ -1164,7 +1057,7 @@ impl HeadTokenizer for NativeTokenizer {
                     preserve_thinking: request.preserve_thinking,
                     effort_word: request.effort_word.clone(),
                 };
-                template.render(messages, &opts).map_err(|e| e.to_string())
+                template.render(&self.split_replies(messages, request), &opts).map_err(|e| e.to_string())
             }
         }
     }
@@ -1189,20 +1082,7 @@ fn nemochonk_close_ids(encode: impl Fn(&str) -> crucible_chat::Result<Vec<u32>>)
 impl Tokenizer for NativeTokenizer {
     fn has(&self, name: &str) -> bool {
         if self.flag("nemochonk") {
-            // v15 generates its own channel markers. The raw output IDs are its history, so there is no
-            // closed_think_ids.
-            return matches!(
-                name,
-                "render_prompt"
-                    | "think_close_ids"
-                    | "encode_images"
-                    | "cache_prefix_tokens"
-                    | "shared_prefix_tokens"
-                    | "cache_breakpoint_tokens"
-                    | "think_end_id"
-                    | "tool_start_id"
-                    | "tool_end_id"
-            );
+            return replies::nemochonk_has(name);
         }
         // Inkling uses separate messages for reasoning and text. Injecting a Qwen
         // </think> continuation would put an ordinary string into its generation.
@@ -1211,6 +1091,7 @@ impl Tokenizer for NativeTokenizer {
         {
             return false;
         }
+        // The text fallback of a checkpoint with no end token has nothing that can close a thought.
         matches!(
             name,
             "render_prompt"
@@ -1218,7 +1099,6 @@ impl Tokenizer for NativeTokenizer {
                 | "prefix_marks"
                 | "end_of_turn_text_ids"
                 | "remember_output"
-                | "think_close_ids"
                 | "encode_images"
                 | "cache_prefix_tokens"
                 | "shared_prefix_tokens"
@@ -1228,7 +1108,7 @@ impl Tokenizer for NativeTokenizer {
                 | "tool_end_id"
                 | "tool_start_ids"
                 | "tool_end_ids"
-        )
+        ) || name == "think_close_ids" && self.think_end_id.is_some()
     }
 
     fn flag(&self, name: &str) -> bool {
@@ -1314,7 +1194,7 @@ impl Tokenizer for NativeTokenizer {
                 Ok(ds.step(hf, id))
             }
             DecodeState::TiktokenBytes(buf) => {
-                if let Kind::NemoChonk { tokenizer } = &self.kind {
+                if let Kind::NemoChonk { tokenizer, .. } = &self.kind {
                     if id == nemochonk::EOS {
                         return Ok(String::from_utf8_lossy(&std::mem::take(buf)).into_owned());
                     }
@@ -1347,7 +1227,7 @@ impl Tokenizer for NativeTokenizer {
         let filtered: Vec<u32> =
             ids.iter().filter(|id| !self.stop_ids.contains(id)).filter_map(|&id| u32::try_from(id).ok()).collect();
         match &self.kind {
-            Kind::NemoChonk { tokenizer } => {
+            Kind::NemoChonk { tokenizer, .. } => {
                 tokenizer.decode(&filtered).map_err(|e| Fail::unexpected("RuntimeError", &e.to_string()))
             }
             Kind::Qwen4 { segment, .. } => {
@@ -1370,7 +1250,7 @@ impl Tokenizer for NativeTokenizer {
                 .ok_or_else(|| Fail::unexpected("ValueError", "The tokenizer has no </think> token."));
         }
         let res = self.think_close.get_or_init(|| match &self.kind {
-            Kind::NemoChonk { tokenizer } => nemochonk_close_ids(|s| tokenizer.encode(s)).map_err(|e| e.to_string()),
+            Kind::NemoChonk { tokenizer, .. } => nemochonk_close_ids(|s| tokenizer.encode(s)).map_err(|e| e.to_string()),
             Kind::Qwen4 { segment, .. } => crucible_chat::thinking::close_ids(
                 |s| segment.tokenize_segment(s, false),
                 THINK_END_TAG,
@@ -1714,11 +1594,12 @@ impl Tokenizer for NativeTokenizer {
     }
 
     fn remember_output(&self, ids: &[i64], message: &Value) -> Res<()> {
+        let Some(map) = message.as_dict() else { return Ok(()) };
+        let u32_ids = to_u32(ids);
+        self.remember_marks(&u32_ids, message);
         let Kind::Hf { tokenizer, content: Some(c), .. } = &self.kind else {
             return Ok(());
         };
-        let Some(map) = message.as_dict() else { return Ok(()) };
-        let u32_ids = to_u32(ids);
         for field in ["content", "reasoning_content"] {
             if let Some(text) = map.get(field).and_then(Value::as_str) {
                 if c.has_special(text) {
@@ -1739,6 +1620,10 @@ impl Tokenizer for NativeTokenizer {
 
 /// Construct a `NativeTokenizer` from `cli::run::serve`'s `Call<NativeObj>`.
 pub fn build_native_tokenizer(call: &Call<NativeObj>) -> R<Arc<dyn Tokenizer>> {
+    Ok(Arc::new(tokenizer_of(call)?))
+}
+
+fn tokenizer_of(call: &Call<NativeObj>) -> R<NativeTokenizer> {
     let checkpoint = match call.args.first() {
         Some(A::Path(p)) => p.as_str(),
         Some(A::V(Value::Str(s))) => s.as_str(),
@@ -1749,10 +1634,10 @@ pub fn build_native_tokenizer(call: &Call<NativeObj>) -> R<Arc<dyn Tokenizer>> {
         _ => "text",
     };
     let mut tok = NativeTokenizer::load(Path::new(checkpoint), mode)?;
-    if matches!(call.get("conversation_cache_mib"), Some(A::V(Value::Int(n))) if *n > 0) {
+    if pieces::reuse_in(call) {
         tok.enable_piece_cache();
     }
-    Ok(Arc::new(tok))
+    Ok(tok)
 }
 
 #[cfg(test)]
@@ -1782,6 +1667,7 @@ mod tests {
 
     mod vision;
     mod properties;
+    mod forced_close;
 
     #[test]
     fn drain_utf8_buffers_incomplete_sequences() {
@@ -1820,7 +1706,7 @@ mod tests {
     }
 
     /// Keep the original ASCII IDs and cover all 256 bytes for Unicode round trips.
-    fn synthetic_hf_tokenizer_json(added: &[(&str, u32)]) -> String {
+    pub(super) fn synthetic_hf_tokenizer_json(added: &[(&str, u32)]) -> String {
         let mut vocab = Dict::new();
         let mut id = 0i64;
         // GPT-2 ByteLevel mapping for ASCII bytes: '\n' -> U+010A ('Ċ'), ' ' -> U+0120 ('Ġ'), 0x21..=0x7E -> self.
@@ -1888,7 +1774,7 @@ mod tests {
         crucible_chat::pyjson::dumps(&root)
     }
 
-    fn make_temp_ckpt(tag: &str, config_json: &str, tok_json: &str) -> std::path::PathBuf {
+    pub(super) fn make_temp_ckpt(tag: &str, config_json: &str, tok_json: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("crucible-nat-tok-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -1927,6 +1813,58 @@ mod tests {
             assert_eq!(tok.encode(&request).unwrap(), cold.encode(&request).unwrap());
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_paged_pool_or_host_snapshots_turn_the_piece_cache_on() {
+        let json = synthetic_hf_tokenizer_json(&flash_added());
+        let dir = make_temp_ckpt("pieces-on", r#"{"model_type":"qwen4_exp"}"#, &json);
+        for (cache_mib, pool, on) in [(0, false, false), (0, true, true), (2048, false, true), (2048, true, true)] {
+            let call = Call::new(vec![A::Path(dir.to_string_lossy().into_owned())])
+                .kw("conversation_cache_mib", A::int(cache_mib))
+                .kw("paged_kv_pool", A::bool(pool));
+            assert_eq!(tokenizer_of(&call).unwrap().pieces.is_some(), on, "{cache_mib} {pool}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A content encoder splits the rendered text at the control tokens: the piece is the text of a whole turn.
+    #[test]
+    fn every_content_encoder_reuses_the_pieces_of_auto_requests() {
+        let mut glm = GLM5NEXT_REQUIRED.to_vec();
+        glm.extend([("<|image|>", 154854), ("</think>", 154842), ("<tool_call>", 154843), ("</tool_call>", 154844)]);
+        for (model, added, open, close) in [
+            ("qwen4_exp", flash_added(), "<|im_start|>", "<|im_end|>"),
+            ("hy_v4_flash", hy4_added(), hy4_added()[0].0, hy4_added()[2].0),
+            ("glm5_next", glm, "<|user|>", "<|observation|>"),
+            ("inkling2_loop", inkling2::SPECIAL_IDS.to_vec(), inkling2::MESSAGE_USER, inkling2::END_MESSAGE),
+            ("muse_glimmer", muse_glimmer::SPECIAL_IDS.to_vec(), "<|start|>", muse_glimmer::EOM_TOKEN),
+        ] {
+            let json = synthetic_hf_tokenizer_json(&added);
+            let dir = make_temp_ckpt(&format!("warm-{model}"), &format!(r#"{{"model_type":"{model}"}}"#), &json);
+            let turns = format!("{open}{{{{ m.role }}}}\n{{{{ m.content }}}}{close}\n");
+            let template = format!("{{% for m in messages %}}{turns}{{% endfor %}}");
+            std::fs::write(dir.join("chat_template.jinja"), template).unwrap();
+            let mut tok = NativeTokenizer::load(&dir, "text").unwrap();
+            let cold = NativeTokenizer::load(&dir, "text").unwrap();
+            tok.enable_piece_cache();
+            let long = "one line of a tool result\n".repeat(20);
+            let turn = |role: &str, content: &str| Value::Dict(crate::dict! {"role" => role, "content" => content});
+            let mut request = Request::new("chat", "m", 4, 0);
+            request.messages.push(turn("user", &long));
+            for mode in ["bypass", "auto"] {
+                request.cache_control = mode.into();
+                assert_eq!(tok.encode(&request).unwrap(), cold.encode(&request).unwrap(), "{model}");
+                let state = tok.pieces.as_ref().expect(model);
+                assert_eq!(state.get(&format!("user\n{long}"), true).is_some(), mode == "auto", "{model} {mode}");
+            }
+            for tail in ["a", "a ", close, "\n", "\u{100000}"] {
+                request.messages.push(turn("assistant", tail));
+                request.messages.push(turn("user", &format!("{long}{tail}")));
+                assert_eq!(tok.encode(&request).unwrap(), cold.encode(&request).unwrap(), "{model} {tail:?}");
+            }
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[test]
@@ -2321,7 +2259,7 @@ mod tests {
 
         let full_segs = nemochonk::prompt(&messages, &tools, Some("high"), true).expect("full prompt");
         let probe_msgs =
-            splice_breakpoint_in_place(&messages, &CacheBreakpoint::Message(2), true).expect("in-place splice");
+            splice_sentinel_at_start(&messages, first_later_result(&messages, 2).unwrap()).expect("in-place splice");
         let probe_segs = nemochonk::prompt(&probe_msgs, &tools, Some("high"), true)
             .expect("in-place parallel tool_result probe must succeed");
         let mut found: Option<(usize, usize)> = None;
@@ -2419,6 +2357,175 @@ mod tests {
         assert!(d_bps.len() >= 2, "expected assistant text/tool_use + tool_result breakpoints on DeepSeek-V4.1, got {d_bps:?}");
         for &bp in &d_bps {
             assert!(bp > 0 && (bp as usize) < d_ids.len() && bp % 64 == 0);
+        }
+    }
+
+    /// Both prompts have the results in call order, so a mark on the calls has one place in any order of the results. The
+    /// later user turn hides the thought, so the turn does not render as it does at the end of the history.
+    #[test]
+    fn a_mark_near_parallel_results_does_not_cover_a_result_sent_after_it() {
+        let dsv_added: Vec<(&str, u32)> =
+            crucible_chat::deepseekv41::REQUIRED_CONTROL_TOKENS.iter().zip(1000..).map(|(&tok, id)| (tok, id)).collect();
+        for (tag, config, added) in [
+            ("bp-order-q4", r#"{"model_type":"qwen4_moe","hidden_size":2048}"#, flash_added()),
+            (
+                "bp-order-dsv41",
+                r#"{"model_type":"deepseek_v41","text_config":{"model_type":"deepseek_v41_text"}}"#,
+                dsv_added,
+            ),
+        ] {
+            let dir = make_temp_ckpt(tag, config, &synthetic_hf_tokenizer_json(&added));
+            let tok = NativeTokenizer::load(&dir, "text").unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+            let marks = |order: [usize; 2], marked: usize| {
+                let call = |id: &str| {
+                    Value::Dict(crate::dict! {"id" => id, "type" => "function",
+                    "function" => crate::dict! {"name" => "read", "arguments" => "{}"}})
+                };
+                let result = |n: usize| {
+                    Value::Dict(crate::dict! {"role" => "tool", "tool_call_id" => format!("call_{n}"),
+                    "content" => format!("payload of file {n} ").repeat(20)})
+                };
+                let mut req = Request::new("chat", tag, 16, 0);
+                (req.enable_thinking, req.preserve_thinking) = (true, Some(false));
+                req.messages = vec![
+                    Value::Dict(crate::dict! {"role" => "user", "content" => "inspect both files ".repeat(8)}),
+                    Value::Dict(crate::dict! {"role" => "assistant", "reasoning_content" => "think ".repeat(20),
+                    "content" => "Reading.", "tool_calls" => vec![call("call_1"), call("call_2")]}),
+                    result(order[0]),
+                    result(order[1]),
+                    Value::Dict(crate::dict! {"role" => "user", "content" => "Continue."}),
+                ];
+                req.cache_breakpoints = vec![CacheBreakpoint::Message(marked)];
+                let ids = tok.encode(&req).unwrap();
+                (tok.cache_breakpoint_tokens(&req, &ids).unwrap(), ids)
+            };
+            let (in_order, swapped) = (marks([1, 2], 1), marks([2, 1], 1));
+            assert_eq!(in_order.1, swapped.1, "{tag}: one prompt");
+            assert_eq!(in_order.0.len(), 1, "{tag}");
+            assert_eq!(in_order.0, swapped.0, "{tag}");
+            // The prompt has result 1 first, but the client sent it after the marked result 2.
+            assert_eq!(in_order.0, marks([2, 1], 2).0, "{tag}");
+        }
+    }
+
+    #[test]
+    fn anthropic01_tool_breakpoint_does_not_overshoot_or_drop_long_wrapper() {
+        let inkling_tpl = include_str!("../../../crucible-chat/tests/fixtures/inkling2_chat_template.jinja");
+        let cases = [
+            ("bp-a01-q4", r#"{"model_type":"qwen4_moe","hidden_size":2048}"#, flash_added(), None),
+            ("bp-a01-inkling2", r#"{"model_type":"inkling2_loop"}"#, inkling2::SPECIAL_IDS.to_vec(), Some(inkling_tpl)),
+        ];
+        for (tag, config, added, tpl) in cases {
+            let dir = make_temp_ckpt(tag, config, &synthetic_hf_tokenizer_json(&added));
+            if let Some(tpl) = tpl {
+                std::fs::write(dir.join("chat_template.jinja"), tpl).unwrap();
+            }
+            let tok = NativeTokenizer::load(&dir, "text").unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+
+            let tool_a = Value::Dict(crate::dict! {
+                "type" => "function",
+                "function" => crate::dict! {
+                    "name" => "tool_a",
+                    "description" => "read file ".repeat(14),
+                    "parameters" => crate::dict! {"type" => "object", "properties" => Dict::new()},
+                }
+            });
+            let tool_b = Value::Dict(crate::dict! {
+                "type" => "function",
+                "function" => crate::dict! {
+                    "name" => "tool_b",
+                    "description" => "write file ".repeat(14),
+                    "parameters" => crate::dict! {"type" => "object", "properties" => Dict::new()},
+                }
+            });
+
+            // 1) Last tool breakpoint must NOT drop even when sentinel wrapper exceeds 32 tokens.
+            let mut req_last = Request::new("chat", tag, 16, 0);
+            req_last.messages = vec![
+                Value::Dict(crate::dict! {"role" => "system", "content" => "Be concise."}),
+                Value::Dict(crate::dict! {"role" => "user", "content" => "run tool"}),
+            ];
+            req_last.tools = vec![tool_a.clone(), tool_b.clone()];
+            req_last.cache_breakpoints = vec![CacheBreakpoint::Tool(1)];
+            let ids_two = tok.encode(&req_last).unwrap();
+            let bps_last = tok.cache_breakpoint_tokens(&req_last, &ids_two).unwrap();
+            assert_eq!(bps_last.len(), 1, "{tag}: last tool breakpoint must not drop: {bps_last:?}");
+
+            // 2) Non-last tool breakpoint Tool(0) must NOT overshoot into tool_b's wrapper.
+            // Removing tool_b must keep ids[..bp] identical for every padded system length.
+            for pad in [0usize, 16, 32, 48] {
+                let mut req_two = Request::new("chat", tag, 16, 0);
+                req_two.messages = vec![
+                    Value::Dict(crate::dict! {"role" => "system", "content" => "x".repeat(pad)}),
+                    Value::Dict(crate::dict! {"role" => "user", "content" => "run"}),
+                ];
+                req_two.tools = vec![tool_a.clone(), tool_b.clone()];
+                req_two.cache_breakpoints = vec![CacheBreakpoint::Tool(0)];
+                let ids2 = tok.encode(&req_two).unwrap();
+                let bps0 = tok.cache_breakpoint_tokens(&req_two, &ids2).unwrap();
+                assert_eq!(bps0.len(), 1, "{tag} pad={pad}: expected Tool(0) breakpoint");
+
+                let mut req_one = req_two.clone();
+                req_one.tools = vec![tool_a.clone()];
+                let ids1 = tok.encode(&req_one).unwrap();
+                let bp = bps0[0] as usize;
+                assert_eq!(
+                    &ids2[..bp],
+                    &ids1[..bp],
+                    "{tag} pad={pad}: Tool(0) breakpoint {bp} overshot past tool_a into tool_b"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn anthropic02_trailing_whitespace_does_not_drop_breakpoint_on_trimming_templates() {
+        let trim_tpl = "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content | trim }}<|im_end|>\n{% endfor %}";
+        for (tag, config, tpl) in [
+            ("bp-a02-q4", r#"{"model_type":"qwen4_moe","hidden_size":2048}"#, None),
+            ("bp-a02-flash", r#"{"model_type":"qwen3_next"}"#, Some(trim_tpl)),
+        ] {
+            let dir = make_temp_ckpt(tag, config, &synthetic_hf_tokenizer_json(&flash_added()));
+            if let Some(tpl) = tpl {
+                std::fs::write(dir.join("chat_template.jinja"), tpl).unwrap();
+            }
+            let tok = NativeTokenizer::load(&dir, "text").unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+
+            // Marked assistant message ending with >= 2 whitespace tokens ("\n\n" and "   \n\n\t")
+            // hits Qwen4 pystr::rstrip and Flash-Next |trim directly.
+            for suffix in ["\n\n", "   \n\n\t"] {
+                let reply = format!("{}{suffix}", "assistant answer body ".repeat(10));
+                let mut req = Request::new("chat", tag, 16, 0);
+                req.messages = vec![
+                    Value::Dict(crate::dict! {"role" => "user", "content" => "first question"}),
+                    Value::Dict(crate::dict! {"role" => "assistant", "content" => reply.clone()}),
+                    Value::Dict(crate::dict! {"role" => "user", "content" => "second question"}),
+                ];
+                req.cache_breakpoints = vec![CacheBreakpoint::Message(1)];
+                let ids = tok.encode(&req).unwrap();
+                let bps = tok.cache_breakpoint_tokens(&req, &ids).unwrap();
+                assert_eq!(bps.len(), 1, "{tag} suffix={suffix:?}: breakpoint dropped on trailing whitespace");
+
+                // Changing the next user message must keep ids[..bp] identical.
+                let mut req2 = req.clone();
+                req2.messages[2] = Value::Dict(crate::dict! {"role" => "user", "content" => "different followup"});
+                let ids2 = tok.encode(&req2).unwrap();
+                let bp = bps[0] as usize;
+                assert_eq!(&ids[..bp], &ids2[..bp], "{tag} suffix={suffix:?}: prefix mismatch");
+
+                // MessagePart at the trailing end of the assistant message must also survive trimming.
+                let mut part_req = req.clone();
+                part_req.cache_breakpoints = vec![CacheBreakpoint::MessagePart {
+                    msg_idx: 1,
+                    part_idx: 0,
+                    text_byte_end: Some(reply.len()),
+                }];
+                let part_bps = tok.cache_breakpoint_tokens(&part_req, &ids).unwrap();
+                assert_eq!(part_bps, bps, "{tag} suffix={suffix:?}: boundary MessagePart dropped");
+            }
         }
     }
 }

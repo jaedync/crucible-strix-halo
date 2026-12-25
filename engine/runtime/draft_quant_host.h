@@ -132,4 +132,20 @@ DRAFTQ_HD inline int DraftQRank(const float* maxima, int n, int j, int cap) {
   return rank;
 }
 
+// EXL3 bit-widths supported by DraftQuantHead rescoring and dense-row unpacking (matches ValidateLinear).
+constexpr bool DraftQuantSupportedK(int k) { return k >= 3 && k <= 8; }
+
+template <class Fn>
+inline bool DispatchDraftQuantK(int k, Fn&& fn) {
+  switch (k) {
+    case 8: fn.template operator()<8>(); return true;
+    case 7: fn.template operator()<7>(); return true;
+    case 6: fn.template operator()<6>(); return true;
+    case 5: fn.template operator()<5>(); return true;
+    case 4: fn.template operator()<4>(); return true;
+    case 3: fn.template operator()<3>(); return true;
+    default: return false;
+  }
+}
+
 }  // namespace crucible

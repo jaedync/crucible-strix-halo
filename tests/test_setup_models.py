@@ -7,10 +7,12 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from crucible_cli_fakes import ROOT, FakePrompt, FakeRunner, NoPrompt, add_engine, hub_of, make_repo, make_snapshot, wire
+from crucible_cli_fakes import ROOT, FakeHttp, FakePrompt, FakeRunner, NoPrompt, add_engine, hub_of, make_repo, make_snapshot, wire
 
-from crucible_cli import cli, doctor, launch, machine, measured, packs, service, snapshots  # noqa: E402
+from crucible_cli import cli, doctor, launch, machine, measured, packs, service, sidecars, snapshots  # noqa: E402
 from crucible_cli import settings as settings_mod  # noqa: E402
+import hashlib
+from dataclasses import replace
 
 GIB_KB = 1024 * 1024
 HOSTS = {"64 GB": 61 * GIB_KB, "96 GB": 93 * GIB_KB, "128 GB": 125 * GIB_KB}
@@ -24,6 +26,26 @@ RUST = (ROOT / "rust/crucible-server/src/cli/catalog.rs").read_text()
 
 def gtt_for(kb):
     return machine.fit(kb).gtt_min_bytes + 1
+
+
+def _small_trunk():
+    files = {"trunk.safetensors": b"trunk weights", "trunk.safetensors.index.json": b'{"weight_map":{}}', "LICENSE.md": b"terms"}
+    return files, replace(
+        sidecars.TRUNK,
+        files=tuple(sidecars.PinnedFile(f.path, len(files[f.path]), hashlib.sha256(files[f.path]).hexdigest()) for f in sidecars.TRUNK.files),
+    )
+
+
+class _TrunkHttp(FakeHttp):
+    def __init__(self, bodies):
+        super().__init__()
+        self.bodies = bodies
+
+    def download(self, url, out, start=None, end=None, timeout=600, limit=None, rate=None):
+        name = url.rsplit("/", 1)[-1]
+        data = self.bodies[name]
+        out.write(data)
+        return 200, len(data)
 
 
 class Case(unittest.TestCase):
@@ -118,7 +140,7 @@ class SnapshotVerifyTest(Case):
         snap = make_snapshot(self.t, "qwen4")
         (snap / "tokenizer.json").unlink()
         self.assertEqual(self.state(snap, "tokenizer.json"), "incomplete")
-        for name in ("vocab.tiktoken", "tokenizer-compat/tokenizer.json"):
+        for name in ("vocab.tiktoken", "tiktoken.model", "tokenizer-compat/tokenizer.json"):
             path = snap / name
             path.parent.mkdir(exist_ok=True)
             path.write_text("x")
@@ -127,6 +149,32 @@ class SnapshotVerifyTest(Case):
             self.assertEqual(self.state(snap), "ok")
             (snap / "config.json").write_text("{}")
             path.unlink()
+
+    def test_deepseek_accepts_compat_tokenizer_only_when_nonempty(self):
+        snap = make_snapshot(self.t, "deepseek")
+        (snap / "tokenizer.json").unlink()
+        compat = snap / "tokenizer-compat" / "tokenizer.json"
+        compat.parent.mkdir(exist_ok=True)
+
+        for model_type in ("deepseek_v41", "deepseek_v41_text"):
+            (snap / "config.json").write_text(json.dumps({"model_type": model_type, "engram_layer_ids": []}))
+            self.assertEqual(self.state(snap, "tokenizer.json"), "incomplete")
+            compat.write_text("")
+            self.assertEqual(self.state(snap, "tokenizer.json"), "incomplete")
+            compat.write_text("{}")
+            self.assertEqual(self.state(snap), "ok")
+            compat.unlink()
+
+        # DeepSeek does not accept a standalone .tiktoken vocabulary, and GLM does not accept compat JSON.
+        tiktoken = snap / "vocab.tiktoken"
+        tiktoken.write_text("x")
+        (snap / "config.json").write_text('{"model_type": "deepseek_v41", "engram_layer_ids": []}')
+        self.assertEqual(self.state(snap, "tokenizer.json"), "incomplete")
+        tiktoken.unlink()
+
+        compat.write_text("{}")
+        (snap / "config.json").write_text('{"model_type": "glm5_next"}')
+        self.assertEqual(self.state(snap, "tokenizer.json"), "incomplete")
 
     def test_deepseek_needs_its_engram_table(self):
         snap = make_snapshot(self.t, "deepseek")
@@ -191,9 +239,11 @@ class SnapshotVerifyTest(Case):
 
     def test_setup_downloads_the_rest_of_a_partial_snapshot(self):
         add_engine(self.repo, *FAMILIES)
-        host = self.host()
-        make_snapshot(hub_of({"HOME": str(self.t / "home")}), "nemochonk", partial=True)
-        self.assertEqual(self.main(host, "setup", "--yes", "--model", "nemochonk"), 0, "\n".join(host.lines))
+        bodies, trunk = _small_trunk()
+        with mock.patch.object(sidecars, "TRUNK", trunk):
+            host = self.host(http=_TrunkHttp(bodies))
+            make_snapshot(hub_of({"HOME": str(self.t / "home")}), "nemochonk", partial=True)
+            self.assertEqual(self.main(host, "setup", "--yes", "--model", "nemochonk"), 0, "\n".join(host.lines))
         self.assertEqual([p[0] for p in host.runner.pulls], ["nemochonk"])
 
 
@@ -326,8 +376,10 @@ class ServerCommandTest(Case):
                 s = self.build(model=m.alias)
                 env, argv = launch.server_command(s)
                 self.assertEqual(env, {})
-                expected = [str(self.repo / "build/crucible"), "serve", str(snap), "--host", "127.0.0.1", "--port", "8790",
-                            "--allowed-host", "localhost,127.0.0.1,[::1]"]
+                expected = [str(self.repo / "build/crucible"), "serve", str(snap), "--host", "127.0.0.1", "--port", "8790"]
+                if m.alias == sidecars.TRUNK_MODEL:
+                    expected += ["--trunk", str(s.trunk_dir)]
+                expected += ["--allowed-host", "localhost,127.0.0.1,[::1]"]
                 if m.paged_kv:
                     expected += ["--state-dir", str(self.t / "home/.cache/crucible/states"), "--state-disk-gib", "200"]
                     self.assertEqual(s.state_dir, self.t / "home/.cache/crucible/states")
@@ -426,6 +478,17 @@ class SettingsModelTest(Case):
 
 
 class SetupFlowTest(Case):
+    def setUp(self):
+        super().setUp()
+        self._trunk_bodies, small_trunk = _small_trunk()
+        patcher = mock.patch.object(sidecars, "TRUNK", small_trunk)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def host(self, kb=HOSTS["128 GB"], **kw):
+        kw.setdefault("http", _TrunkHttp(self._trunk_bodies))
+        return super().host(kb, **kw)
+
     def test_yes_takes_the_first_pick_and_downloads_with_the_native_binary(self):
         for name, alias in (("64 GB", "qwen4"), ("96 GB", "nemochonk"), ("128 GB", "nemochonk")):
             with self.subTest(name=name), tempfile.TemporaryDirectory() as tmp:

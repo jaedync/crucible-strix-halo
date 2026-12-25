@@ -122,7 +122,11 @@ fn parse_suffix(s: &str) -> Result<Modifiers, SuffixError> {
 }
 
 pub(crate) fn resolve<'a>(body: &'a Dict, o: &'a ValidateOptions) -> Result<(&'a str, Modifiers), ApiError> {
-    let unknown = || ApiError::param(format!("The loaded model is {}.", o.model), "model").with_status(404);
+    let unknown = || {
+        ApiError::param(format!("The loaded model is {}.", o.model), "model")
+            .with_status(404)
+            .with_code("model_not_found")
+    };
     let name = match body.get("model") {
         None => &o.model,
         Some(Value::Str(s)) => s,

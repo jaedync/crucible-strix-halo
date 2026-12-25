@@ -514,6 +514,45 @@ static void ContinuationRoutes() {
   }
 }
 
+// Oracle: a row may serve the tenant when it ran with the experts that a cold prefill of the same tenant gives it.
+static void SharedThoughtRows() {
+  std::mt19937 rng(93);
+  int closed = 0, whole = 0;
+  for (int trial = 0; trial < 20000; ++trial) {
+    auto g = crucible::glm5next::kGlm5NextFlash;
+    if (rng() % 4 == 0) { g.native_num_experts_per_tok = 8; g.num_experts_per_tok = 16; }
+    auto phases = Phases(unsigned(trial));
+    phases.in_thinking = rng() % 4 != 0;
+    phases.in_tool_call = !phases.in_thinking && rng() % 2;
+    const std::array<int, 6> widths{0, 1, 7, 8, 12, 16};
+    phases.think_moe_top_k = widths[rng() % widths.size()];
+    phases.think_moe_alpha_norm = phases.think_moe_top_k && rng() % 2;
+    const size_t prompt = 1 + rng() % 9;
+    if (!phases.in_thinking) phases.think_moe_end = int(rng() % (prompt + 1));
+    glm::SamplingState live({}, phases);
+    const glm::SamplingState cold({}, phases);
+    glm::SharedRows shared;
+    std::vector<crucible::glm5next::Glm5NextMoeRoute> ran;
+    for (size_t row = 0; row < prompt; ++row) ran.push_back(live.Prefill(g, row, prompt, 1).moe);
+    for (int i = 0; i < 12; ++i) {
+      live.Record(int(rng() % 8));  // 3 closes the thought, 1 and 2 are the tool markers
+      shared.Note(live, g, ran.size());
+      ran.push_back(live.Route(g).moe);
+      bool same = true;
+      size_t clean = 0;
+      for (size_t row = 0; row < ran.size(); ++row) {
+        assert(shared.Cover(row) == same);
+        same = same && ran[row] == cold.Prefill(g, row, ran.size(), 1).moe;
+        clean += same;
+      }
+      assert(shared.Cover(ran.size()) == same && shared.Clamp(ran.size()) == clean);
+      closed += !same;
+      whole += same;
+    }
+  }
+  assert(closed > 10000 && whole > 10000);
+}
+
 static void ProvisionalPhases() {
   auto phases = Phases(15);
   phases.tool_sampling->temperature = 0;
@@ -606,6 +645,7 @@ int main() {
   PhasePolicies();
   MixedRoutes();
   ContinuationRoutes();
+  SharedThoughtRows();
   ProvisionalPhases();
   PhaseSerialParity();
   ScreenPolicy();

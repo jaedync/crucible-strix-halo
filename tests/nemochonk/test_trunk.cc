@@ -164,9 +164,88 @@ int main() {
   Reject([&]{ pack.ValidateIndex(pack.IndexJson(std::string(64,'z'))); });
   Reject([&]{ pack.ValidateIndex(index+" "); });
   Reject([]{ trunk::CheckOption("",false); });
+  Reject([]{ trunk::CheckOption("",true); });
   Reject([]{ trunk::CheckOption("pack",true); });
   trunk::CheckOption(nullptr,true);
+  trunk::CheckOption(nullptr,false);
   trunk::CheckOption("pack",false);
+  // Native prefill option parser and reservation bounds (default kAll for non-exact, kOff for exact).
+  {
+    const auto exact_default = trunk::ParseOption(nullptr, true);
+    assert(exact_default.dir.empty() && exact_default.native_prefill == trunk::NativePrefill::kOff);
+
+    const auto non_exact_default = trunk::ParseOption(nullptr, false);
+    assert(non_exact_default.dir.empty() && non_exact_default.native_prefill == trunk::NativePrefill::kAll);
+
+    const auto plain_dir = trunk::ParseOption("pack", false);
+    assert(plain_dir.dir == "pack" && plain_dir.native_prefill == trunk::NativePrefill::kAll);
+
+    const auto stock_off = trunk::ParseOption("native_prefill=off", false);
+    assert(stock_off.dir.empty() && stock_off.native_prefill == trunk::NativePrefill::kOff);
+    assert(trunk::NativePrefillTag(stock_off.native_prefill).empty());
+    assert(trunk::NativePrefillReservation(stock_off.native_prefill) == 0);
+
+    const auto pack_off = trunk::ParseOption("pack,native_prefill=off", false);
+    assert(pack_off.dir == "pack" && pack_off.native_prefill == trunk::NativePrefill::kOff);
+    assert(trunk::NativePrefillTag(pack_off.native_prefill).empty());
+    assert(trunk::NativePrefillReservation(pack_off.native_prefill) == 0);
+
+    const auto all = trunk::ParseOption("pack,native_prefill", false);
+    assert(all.dir == "pack" && all.native_prefill == trunk::NativePrefill::kAll);
+    assert(trunk::NativePrefillTag(all.native_prefill) == "all");
+    assert(trunk::NativePrefillNeedsMx8(all.native_prefill) && trunk::NativePrefillNeedsBf16(all.native_prefill));
+    assert(trunk::NativePrefillReservation(all.native_prefill) == ((1280ULL + 3200ULL) << 20));
+
+    const auto pack_all = trunk::ParseOption("pack,native_prefill=all", false);
+    assert(pack_all.dir == "pack" && pack_all.native_prefill == trunk::NativePrefill::kAll);
+    const auto stock_all = trunk::ParseOption("native_prefill", false);
+    assert(stock_all.dir.empty() && stock_all.native_prefill == trunk::NativePrefill::kAll);
+    const auto mx8 = trunk::ParseOption("pack,native_prefill=mx8", false);
+    assert(mx8.dir == "pack" && mx8.native_prefill == trunk::NativePrefill::kMx8);
+    assert(trunk::NativePrefillNeedsMx8(mx8.native_prefill) && !trunk::NativePrefillNeedsBf16(mx8.native_prefill));
+    const auto bf16 = trunk::ParseOption("pack,native_prefill=bf16", false);
+    assert(bf16.dir == "pack" && bf16.native_prefill == trunk::NativePrefill::kBf16);
+    assert(!trunk::NativePrefillNeedsMx8(bf16.native_prefill) && trunk::NativePrefillNeedsBf16(bf16.native_prefill));
+    const auto fp32 = trunk::ParseOption("native_prefill=fp32_gdp", false);
+    assert(fp32.dir.empty() && fp32.native_prefill == trunk::NativePrefill::kAllFp32Gdp);
+    assert(trunk::NativePrefillTag(fp32.native_prefill) == "fp32_gdp");
+
+    const auto comma_dir = trunk::ParseOption("/models/a,b", false);
+    assert(comma_dir.dir == "/models/a,b" && comma_dir.native_prefill == trunk::NativePrefill::kAll);
+    const auto comma_off = trunk::ParseOption("/models/a,b,native_prefill=off", false);
+    assert(comma_off.dir == "/models/a,b" && comma_off.native_prefill == trunk::NativePrefill::kOff);
+    const auto comma_with_opt = trunk::ParseOption("/models/a,b,native_prefill=mx8", false);
+    assert(comma_with_opt.dir == "/models/a,b" && comma_with_opt.native_prefill == trunk::NativePrefill::kMx8);
+
+    Reject([]{ (void)trunk::ParseOption("pack,native_prefill", true); });
+    Reject([]{ (void)trunk::ParseOption("native_prefill", true); });
+    Reject([]{ (void)trunk::ParseOption("native_prefill=off", true); });
+    Reject([]{ (void)trunk::ParseOption("pack,native_prefill=off", true); });
+    Reject([]{ (void)trunk::ParseOption(",native_prefill", false); });
+    Reject([]{ (void)trunk::ParseOption(",native_prefill=off", false); });
+    Reject([]{ (void)trunk::ParseOption("native_prefill=bogus", false); });
+    Reject([]{ (void)trunk::ParseOption("pack,native_prefill=bogus", false); });
+    Reject([]{ (void)trunk::ParseOption("/models/a,b,native_prefill=bogus", false); });
+
+    // Real spill identity formatter shared with Network::SpillIdentityKey.
+    const auto k_off = trunk::FormatSpillIdentityKey(
+        {"/ckpt", false, false, false, false, {}, false, {}, true, "abc", trunk::NativePrefillTag(trunk::NativePrefill::kOff), {}});
+    const auto k_all = trunk::FormatSpillIdentityKey(
+        {"/ckpt", false, false, false, false, {}, false, {}, true, "abc", trunk::NativePrefillTag(trunk::NativePrefill::kAll), {}});
+    const auto k_mx8 = trunk::FormatSpillIdentityKey(
+        {"/ckpt", false, false, false, false, {}, false, {}, true, "abc", trunk::NativePrefillTag(trunk::NativePrefill::kMx8), {}});
+    const auto k_bf16 = trunk::FormatSpillIdentityKey(
+        {"/ckpt", false, false, false, false, {}, false, {}, true, "abc", trunk::NativePrefillTag(trunk::NativePrefill::kBf16), {}});
+    const auto k_fp32 = trunk::FormatSpillIdentityKey(
+        {"/ckpt", false, false, false, false, {}, false, {}, true, "abc", trunk::NativePrefillTag(trunk::NativePrefill::kAllFp32Gdp), {}});
+    assert(k_off.starts_with("nemochonk-kv-v3|"));
+    assert(k_off.find("|native_prefill=") == std::string::npos);
+    assert(k_all.find("|native_prefill=all") != std::string::npos);
+    assert(k_mx8.find("|native_prefill=mx8") != std::string::npos);
+    assert(k_bf16.find("|native_prefill=bf16") != std::string::npos);
+    assert(k_fp32.find("|native_prefill=fp32_gdp") != std::string::npos);
+    assert(k_off != k_all && k_all != k_mx8 && k_all != k_bf16 && k_all != k_fp32);
+  }
   std::cout << "PASS: 144 projections, 240 matrices, " << weights << " weights, "
             << pack.Resident() << " bytes; FrontTile, provenance and option checks\n";
 }

@@ -274,13 +274,15 @@ options:
   --vision-max-image-mib N
                         Largest encoded image in MiB (default 16).
   --thinking-answer-room auto|N
-                        Reserve N tokens for the answer. The default is auto (the larger of 1024
-                        tokens and 15% of max_tokens; 0 under CRUCIBLE_EXACT=1). Use 0 to disable.
+                        Reserve N tokens for the answer. The default is auto: 15% of max_tokens,
+                        or max_tokens / 4 up to 1024 tokens if that is more (0 under
+                        CRUCIBLE_EXACT=1). Use 0 to disable.
   --min-thinking-tokens N
                         A thinking request with no explicit thinking budget is served with
                         thinking off when the answer room leaves fewer than N tokens before the
                         close (default 256; 0 = never). Below it the forced close sentence is a
-                        large part of the thinking.
+                        large part of the thinking. With the auto answer room, a request that asks
+                        for thinking itself keeps it.
   --max-thinking-tokens N
                         Server default thinking budget. A request's own budget wins.
   --stream-tool-calls {on,off}
@@ -373,6 +375,6 @@ options:
                         with code 3 when the engine stops. Needs NOTIFY_SOCKET.
   --watchdog-stall-seconds 10..600
                         With --systemd: stop feeding the systemd watchdog when the engine sent no
-                        line for this long (default 50). A hung engine is found within this time
-                        plus WatchdogSec.
+                        line and made no disk progress for this long (default 50). A hung engine
+                        is found within this time plus WatchdogSec.
   --pd-config FILE      Experimental remote prefill settings (JSON). Disabled by default.

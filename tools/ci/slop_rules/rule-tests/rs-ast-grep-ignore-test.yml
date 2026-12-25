@@ -1,0 +1,18 @@
+id: rs-ast-grep-ignore
+valid:
+  - |
+    // Regular Rust comment explaining an invariant.
+    let s = "ast-grep-ignore inside a string";
+  - |
+    /* Block comment without ignore directive */
+    pub fn ok() {}
+invalid:
+  - |
+    // ast-grep-ignore
+    let _ = Some(1).unwrap();
+  - |
+    // ast-grep-ignore: rs-prod-unwrap
+    let _ = Some(1).unwrap();
+  - |
+    /* ast-grep-ignore */
+    let _ = Some(1).unwrap();

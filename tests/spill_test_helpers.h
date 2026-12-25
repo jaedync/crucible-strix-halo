@@ -57,13 +57,13 @@ inline void CheckDropCounters(std::string_view json, const SpillBudgetStats& sta
   assert(count(R"("pages_dropped_total":)") == thermal + cap + queue + rate);
 }
 
-inline PageKey BlockKey(std::span<const int> tokens, size_t blocks) {
+inline PageKey BlockKey(std::span<const int> tokens, size_t blocks, const StateTenant& tenant = kLocalTenant) {
   BlockDigest hash{};
   const auto image = ComputeBlockImageDigest({}, 0, kKvPageTokens);
   for (size_t b = 0; b < blocks; ++b) {
-    hash = ComputePrefixBlockHash(kLocalTenant, hash, tokens.subspan(b * kKvPageTokens, kKvPageTokens), image);
+    hash = ComputePrefixBlockHash(tenant, hash, tokens.subspan(b * kKvPageTokens, kKvPageTokens), image);
   }
-  return {kLocalTenant, hash, image};
+  return {tenant, hash, image};
 }
 
 // Model a partial disk snapshot without relying on the controller's capture policy.

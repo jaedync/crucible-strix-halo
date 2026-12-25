@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "batch_pd_tests/fork_pd_model.rs"]
+mod fork_pd_model;
+
 #[test]
 fn stale_hint_retry_restages_disk_prefix_before_reopen() {
     use crate::sched::testkit::{job, scripted};

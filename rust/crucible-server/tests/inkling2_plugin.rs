@@ -251,13 +251,13 @@ fn uma_fit_and_zero_config_enforce_96g_and_128g_inkling2_budgets() {
     let d128 = uma_fit::recommend_defaults(&host_128, &fp, false).unwrap();
     assert_eq!(d128.streams, 4);
     assert_eq!(d128.ctx, 262_144);
-    assert_eq!(d128.conversation_cache_mib, 9700);
+    assert_eq!(d128.conversation_cache_mib, 9_700);
 
     // With BF16 target KV (~10.17 GiB/stream at 256K + MTP), 96 GiB UMA selects 4 x 256K.
     let d96 = uma_fit::recommend_defaults(&host_96, &fp, false).unwrap();
     assert_eq!(d96.streams, 4);
     assert_eq!(d96.ctx, 262_144);
-    assert_eq!(d96.conversation_cache_mib, 4096);
+    assert_eq!(d96.conversation_cache_mib, 4_096);
 
     // Tighter 96 GB host (e.g., 37 GiB available) steps down cleanly instead of OOMing.
     let host_96_busy = HostMemory {
@@ -282,7 +282,16 @@ fn uma_fit_and_zero_config_enforce_96g_and_128g_inkling2_budgets() {
         ["crucible-server", &ckpt_s, "--streams", "1", "--ctx", "1048576"].iter().map(|s| s.to_string()).collect();
     let ok_128 = zero_config::prepare_serve_with(&argv_1m, None, &host_128, &hf, &mtp).unwrap();
     assert!(!ok_128.set_ple_host);
-    assert!(zero_config::prepare_serve_with(&argv_1m, None, &host_96, &hf, &mtp).is_ok());
+    let ok_96 = zero_config::prepare_serve_with(&argv_1m, None, &host_96, &hf, &mtp).unwrap();
+    let cache_flag = |argv: &[String]| -> i64 {
+        let at = argv.iter().position(|a| a == "--conversation-cache-mib").expect("cache flag");
+        argv[at + 1].parse().unwrap()
+    };
+    assert!(cache_flag(&ok_96.argv) <= cache_flag(&ok_128.argv));
+    // A tighter host still accepts the chosen slot. Only the default cache gives way.
+    let host_1m_only = HostMemory { mem_available_kb: Some(62 * KIB_PER_GIB), ..host_96.clone() };
+    let ok_tight = zero_config::prepare_serve_with(&argv_1m, None, &host_1m_only, &hf, &mtp).unwrap();
+    assert!(cache_flag(&ok_tight.argv) < 4_096, "{:?}", ok_tight.argv);
     // A busy 96 GB host (41 GiB effective budget) cannot hold 1 x 1M.
     let err_96_1m = zero_config::prepare_serve_with(&argv_1m, None, &host_96_busy, &hf, &mtp).unwrap_err();
     assert!(err_96_1m.contains("UMA memory fit refused"), "unexpected error: {err_96_1m}");
@@ -354,8 +363,9 @@ fn uma_fit_and_zero_config_enforce_96g_and_128g_inkling2_budgets() {
     .iter()
     .map(|s| s.to_string())
     .collect();
-    // The default Mini target workspace adds 1.02 GiB. Keep the split-context check on the same boundary.
-    let with_workspace = HostMemory { mem_available_kb: Some(38 * KIB_PER_GIB), ..host_96_busy.clone() };
+    // The default Mini target workspace adds 1.02 GiB, and Inkling keeps conversation_cache_mib = 0.
+    // Keep the split-context check on the exact boundary between 163840 (fits) and 196608 (refused).
+    let with_workspace = HostMemory { mem_available_kb: Some(36 * KIB_PER_GIB), ..host_96_busy.clone() };
     let r2m1_fit = zero_config::prepare_serve_with(&argv_r2m1_fits, None, &with_workspace, &hf, &mtp);
     assert!(
         r2m1_fit.is_ok(),
@@ -641,6 +651,7 @@ fn live_batched_engine_backend_streams_tokens_through_inkling2_host_plugin() {
         short_streams: 1,
         short_ctx: 16,
         prefill: Some(16),
+        conversation_cache_mib: 64,
         sink: Some(Arc::new(CaptureSink::default())),
         environ: Some(os_environ()),
         ..BatchOptions::default()
@@ -701,6 +712,22 @@ fn live_batched_engine_backend_streams_tokens_through_inkling2_host_plugin() {
     let job_b2 = backend.submit(&long_prompt, &req_sampled, &Dict::new()).expect("submit sampled repeat");
     let (toks_b2, _) = collect(&job_b2);
     assert_eq!(toks_b, toks_b2, "keyed sampling must be deterministic across repeated runs");
+
+    // Turn 2 repeats turn 1 and its reply. The last reply token has no KV row yet, so the snapshot ends before it.
+    let mut turn2 = long_prompt.clone();
+    turn2.extend(&toks_b);
+    turn2.extend([11, 12]);
+    let job_c = backend.submit(&turn2, &req_sampled, &Dict::new()).expect("submit turn 2");
+    let (toks_c, done_c) = collect(&job_c);
+    let stored = (long_prompt.len() + toks_b.len() - 1) as i64;
+    assert_eq!(val_i64(done_c.get("cached_tokens")), Some(stored), "{done_c:?}");
+
+    // The same turn without the cache gives the same tokens.
+    let mut req_cold = req_sampled.clone();
+    req_cold.cache_control = "bypass".into();
+    let (toks_cold, done_cold) = collect(&backend.submit(&turn2, &req_cold, &Dict::new()).expect("submit cold turn 2"));
+    assert_eq!(val_i64(done_cold.get("cached_tokens")), Some(0), "{done_cold:?}");
+    assert_eq!(toks_c, toks_cold);
 
     backend.close().expect("close Inkling 2 backend");
     let _ = fs::remove_dir_all(&dir);

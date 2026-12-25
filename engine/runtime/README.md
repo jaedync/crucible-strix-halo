@@ -25,7 +25,7 @@ Rank 4 (runtime).
 - Drafts: `draft_*.h` (`draft_accept.h`: the acceptance prior), `mtp_bulk.h`.
 - Generation options: `gen_options.h` (`GenOptions`, `CliGenOptions`
   and the draft selection rules). The CLI parses them. Serve reads them.
-- Prefill scheduling: `prefill_interleave.h`, `prefill_adapt.h`, `prefill_plan_budget.h`,
+- Prefill scheduling: `prefill_interleave.h`, `prefill_plan_budget.h`,
   `prefill_prune.h`, `prefill_front_check.h`, `stage_arena.h`, `prefill_rows.h`
   (the row limits and `kPrefillAuto`).
 - Batch contracts: `batch_admission.h`, `batch_contract.h`,
@@ -34,7 +34,8 @@ Rank 4 (runtime).
 - State caches: `conversation_*.h`, `slot_checkpoints.h`,
   `snapshot_bytes.h`, `state_disk.h`, `state_root.h` (where the state folder
   can be), `state_siblings.h` (the lock, the byte count and the removal of
-  the identity folders for both disk stores), `kv_page_pool.h`, `kv_spill_budget.h` (unified 64-token paged KV
+  the identity folders for both disk stores), `kv_write_ledger.h` (the daily
+  SSD write count of all paged engines on one state folder), `kv_page_pool.h`, `kv_spill_budget.h` (unified 64-token paged KV
   pool, prefix page tree, FIFO admission, and bounded SSD spill budget).
 - `sha256.h`: a leaf. Any module may include it. It includes only the
   standard library.

@@ -130,6 +130,7 @@ impl Batch {
                     {
                         record.since = now;
                         record.wait_from = now;
+                        record.slot_from = None;
                     }
                     // Card 546: a new reply reason is progress.
                     if reply.state != "reading" || record.state != "reading" || record.reason != reply.reason {

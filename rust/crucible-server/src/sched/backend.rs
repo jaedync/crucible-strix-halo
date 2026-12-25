@@ -6,7 +6,7 @@ use super::clock::Clock;
 use super::error::{SchedError, SchedResult};
 use super::job::{JobParts, PixelFiles, SchedJob};
 use super::lines::{self, int_of, LineSink, Trace};
-use super::link::{EngineLink, LinkObserver};
+use super::link::LinkObserver;
 use super::slot_lru::SlotFinishReason;
 use super::sync::{lock, BoundedQueue, Event};
 use crate::error::ApiError;
@@ -120,7 +120,8 @@ pub const ENGINE_KEEP_SWITCHES: [&str; 56] = [
 /// Opt-in server-only env var for per-request prefix-cache hit/miss telemetry logging (`--log-prefix-cache`).
 pub const LOG_PREFIX_CACHE_ENV: &str = "CRUCIBLE_LOG_PREFIX_CACHE";
 /// server/backend.py: SERVER_ONLY_VARIABLES (+ M3 plugin/root/re-exec/identity server-only vars).
-pub const SERVER_ONLY_VARIABLES: [&str; 8] = [
+pub const SERVER_ONLY_VARIABLES: [&str; 9] = [
+    "CRUCIBLE_PREFILL_ADAPT",
     "CRUCIBLE_NO_UPDATE_CHECK",
     "CRUCIBLE_UPDATE_CHECK",
     "CRUCIBLE_CLIENT_REQUEST_ID_HEADER",
@@ -592,6 +593,8 @@ impl InFlightSnapshot {
 #[derive(Clone, Debug, Default)]
 pub struct Watch {
     pub last_event_at: f64,
+    /// The last look at which a silent engine made disk progress (engine_wait.rs). 0.0: never.
+    pub disk_progress_at: f64,
     pub awaiting: bool,
     pub awaiting_since: f64,
     pub measure_gaps: bool,
@@ -966,31 +969,6 @@ impl Shared {
         lock(&self.appends).clear();
     }
 
-    /// server/backend.py: _next. The next engine event; fatal, closed or 300 s of silence end the wait.
-    pub fn next_event(&self, link: &dyn EngineLink) -> SchedResult<Value> {
-        {
-            let mut w = lock(&self.watch);
-            w.awaiting_since = self.clock.monotonic();
-            w.awaiting = true;
-        }
-        let result = (|| {
-            for _ in 0..3000 {
-                if let Some(event) = link.recv(0.1) {
-                    return Ok(event);
-                }
-                if let Some(fatal) = self.fatal() {
-                    return Err(SchedError::Protocol(fatal));
-                }
-                if self.closed.is_set() {
-                    return Err(SchedError::protocol("The engine was stopped."));
-                }
-            }
-            Err(SchedError::protocol("The engine did not respond within 300 seconds."))
-        })();
-        lock(&self.watch).awaiting = false;
-        result
-    }
-
     /// server/backend.py: _stamp. Server timestamps for every turn, and one crucible_turn line when it ends.
     pub fn stamp(&self, job: &Arc<SchedJob>, event: Value) -> Value {
         let t = self.clock.now();
@@ -1186,14 +1164,21 @@ fn resume_phases(
         return Err(ApiError::new("The original prompt exceeds the continuation length."));
     };
     let mut output = generated;
-    let glm = config.markers == GLM5NEXT_MARKER_IDS;
-    if crate::response::should_split_thinking(request.is_chat(), request.enable_thinking, glm) {
+    let many_thoughts = config.policy().think_open_from_model;
+    let always_thinks = config.markers == GLM5NEXT_MARKER_IDS || many_thoughts;
+    if crate::response::should_split_thinking(request.is_chat(), request.enable_thinking, always_thinks) {
         let start = optional_think_start(config, &ids[..prompt as usize]);
         if let Some((index, tail)) = super::payload::thinking_boundary(generated, start, end) {
             if request.think_moe_top_k.is_some() || config.router_bias_ready {
                 policy.insert("think_moe_end".into(), Value::Int(prompt + index as i64));
             }
             output = tail;
+        }
+        // Tool markers in a later thought are reasoning too. The route boundary stays at the first close.
+        if many_thoughts {
+            if let Some(last) = generated.iter().rposition(|&token| token == end) {
+                output = &generated[last + 1..];
+            }
         }
     }
     super::payload::resume_tool_phase(policy, output, config.tool_match_ready);

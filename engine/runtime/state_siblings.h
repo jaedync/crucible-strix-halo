@@ -1,8 +1,8 @@
 // The identity folders of one state folder (--state-dir), for the two stores that share it:
 //   <root>/<identity>/              slot states and blocks (state_disk.h)
 //   <root>/kv_pages_v1/<identity>/  paged KV files (kv_spill_io.h)
-// One rule for both: a live engine holds flock(LOCK_EX) on the .lock of its folder, and the disk cap covers the engine's
-// own files plus the files of every folder that no live engine holds. An upgrade or a changed option gives a new identity,
+// One rule for both: a live engine holds flock(LOCK_EX) on its folder and on the .lock in it, and the disk cap covers the
+// engine's own files plus the files of every folder that no live engine holds. An upgrade or a changed option gives a new identity,
 // so a store that counts only its own folder leaves a full budget behind each time (issue #344).
 // Every step goes through the fd of the parent folder with O_NOFOLLOW, takes only this user's regular files, and only the
 // file names that the stores write. So a link or a foreign file in the state folder is never followed or removed.
@@ -103,10 +103,15 @@ inline StateFd MakeOwnedFolderAt(int parent, const std::string& name) {
 
 inline bool DiskFull(int error) { return error == ENOSPC || error == EDQUOT; }
 
-// The .lock of the open folder `at`: a regular file of this user. Invalid with errno: EPERM when it is another kind of
+// How often a removal or a ledger charge tries a lock that another engine holds for a moment, 1 ms apart. A count, not a
+// time, ends each wait: a stopped process with the lock never stops this engine.
+inline constexpr int kStateLockTries = 250;
+inline void WaitForStateLock() { std::this_thread::sleep_for(std::chrono::milliseconds(1)); }
+
+// The lock file `name` of the open folder `at`: a regular file of this user. Invalid with errno: EPERM when it is another kind of
 // file or another user's, ELOOP for a link, or another open error. O_NONBLOCK: a pipe or a device never waits.
-inline StateFd OpenStateLock(int at, bool make) {
-  StateFd lock(::openat(at, kStateLockName,
+inline StateFd OpenStateLock(int at, bool make, const char* name = kStateLockName) {
+  StateFd lock(::openat(at, name,
                         O_RDWR | (make ? O_CREAT : 0) | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0600));
   if (!lock.Valid()) return lock;
   struct stat info{};
@@ -137,6 +142,9 @@ struct StateIdentityHold {
 // its last use. Another engine holds the lock for a moment when it scans or removes an unused folder, so a busy lock and
 // a folder that just went away are tried again until `patience` ends (the removal of 30,000 page files, 12.4 GB, took
 // 0.3 s on ext4, so 64 GiB needs about 2 s). A lock file that a removal unlinked is no hold.
+// The flock on the folder itself comes first. It needs no new inode, so a removal can test it on a full disk where the
+// folder has no .lock (StateSiblings::LockForRemoval). It lasts while the caller or a dup keeps `folder` open; a start
+// without a hold gives it back at once.
 template <class OpenFolder>
 StateIdentityHold HoldStateIdentity(OpenFolder open_folder,
                                     std::chrono::milliseconds patience = std::chrono::seconds(5)) {
@@ -146,6 +154,9 @@ StateIdentityHold HoldStateIdentity(OpenFolder open_folder,
     hold.folder = open_folder();
     if (!hold.folder.Valid()) {
       hold.error = errno;
+    } else if (::flock(hold.folder.Get(), LOCK_EX | LOCK_NB) != 0) {
+      hold.error = errno;
+      hold.busy = hold.error == EWOULDBLOCK;
     } else {
       StateFd lock = OpenStateLock(hold.folder.Get(), /*make=*/true);
       if (!lock.Valid()) {
@@ -160,6 +171,7 @@ StateIdentityHold HoldStateIdentity(OpenFolder open_folder,
         hold.lock = std::move(lock);
         return hold;
       }
+      ::flock(hold.folder.Get(), LOCK_UN);
     }
     if ((!hold.busy && hold.error != ENOENT) || std::chrono::steady_clock::now() >= deadline) return hold;
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
@@ -206,6 +218,14 @@ class StateSiblings {
       Trim(0, 0, budget, /*force=*/true);
       hold = HoldStateIdentity(open_folder);
     }
+    if (hold.Ok()) {
+      // A dup shares the flock of the folder, so the lock lasts as long as this object, whatever fd the store keeps.
+      own_folder_ = StateFd(::fcntl(hold.folder.Get(), F_DUPFD_CLOEXEC, 0));
+      if (!own_folder_.Valid()) {
+        hold.error = errno;
+        hold.lock = StateFd();
+      }
+    }
     hold.parent = std::move(parent);
     return hold;
   }
@@ -235,36 +255,33 @@ class StateSiblings {
   // it), and only then lets the lock go. false when a live engine holds it now (it started after the scan), or when it is
   // gone (another engine on this root removed it). One log line for each folder that this call takes files from or fails
   // on: the bytes and files that really left, and with a failure the tier files that stay and the errno of the first one
-  // (review state-cap M2). A failed folder waits kRetrySeconds before the next try.
-  // Without the lock at most one file leaves, and only when a full disk has no room for a new .lock: an engine can start
-  // in the folder at any time until this call holds it. A disk that is still full then (Btrfs frees the space at its next
-  // commit) is no reason to wait.
+  // (review state-cap M2). A failed folder waits kRetrySeconds before the next try; a full disk (Btrfs frees the space at
+  // its next commit) and a lock that others keep busy are no reason to wait.
   bool Remove(Folder& folder, const char* reason) {
     const StateFd parent = Parent(folder.kind);
     const std::string base = folder.name.substr(folder.name.rfind('/') + 1);
     const StateFd at = parent.Valid() ? OpenOwnedFolderAt(parent.Get(), base) : StateFd();
     if (!at.Valid()) { folder.held = true; return false; }
-    // An engine from before the lock left no .lock: make it, so an engine of that identity cannot start meanwhile.
-    StateFd lock = OpenStateLock(at.Get(), /*make=*/true);
-    int first = lock.Valid() ? 0 : errno;  // the errno of the first failure
-    if (DiskFull(first) && !(first = UnlinkTierFiles(at.Get(), folder, 1))) {
-      lock = OpenStateLock(at.Get(), /*make=*/true);
-      first = lock.Valid() ? 0 : errno;
+    StateFd lock;
+    int first = LockForRemoval(at.Get(), folder, lock);  // the errno of the first failure
+    const bool locked = first == 0;
+    // ENOENT: another engine just removed the folder. EBUSY: a live engine has it.
+    folder.held = first == ENOENT || first == EBUSY;
+    if (!locked && !folder.held) {
+      // Nothing more leaves without the lock. Only the files that are there now count: another engine can have removed
+      // files since the scan.
+      UnlinkTierFiles(at.Get(), folder, folder.removed_files);
+      folder.held = !folder.removed_files && !folder.left_files;
     }
-    // ENOENT: another engine just removed the folder.
-    folder.held = first == ENOENT ||
-                  (lock.Valid() && (!LockUnused(lock.Get()) || !StateLockNamed(at.Get(), lock.Get())));
     if (folder.held && !folder.removed_files) return false;
     folder.cut = !folder.held;
-    if (folder.cut && lock.Valid()) {
+    if (locked) {
       first = UnlinkTierFiles(at.Get(), folder, UINT64_MAX);
       if (::unlinkat(at.Get(), kStateLockName, 0) != 0 && errno != ENOENT && !first) first = errno;
       // A foreign file keeps the folder: that is not a failure. `lock` closes after this (review state-cap L1).
       folder.gone = ::unlinkat(parent.Get(), base.c_str(), AT_REMOVEDIR) == 0;
-    } else if (folder.cut) {
-      KeepRest(folder);
     }
-    if (folder.cut && first && !DiskFull(first)) remove_after_[folder.name] = Now() + kRetrySeconds;
+    if (folder.cut && first && !DiskFull(first) && first != EWOULDBLOCK) remove_after_[folder.name] = Now() + kRetrySeconds;
     log_("state_disk remove_dir dir=" + folder.name + " reason=" + reason + " bytes=" +
          std::to_string(folder.removed_bytes) + " files=" + std::to_string(folder.removed_files) + " newest_age_s=" +
          std::to_string(std::max<int64_t>(0, int64_t(::time(nullptr)) - folder.used_ns / kSecondNs)) +
@@ -312,14 +329,43 @@ class StateSiblings {
   static int64_t ModifiedNs(const struct stat& info) {
     return int64_t(info.st_mtim.tv_sec) * kSecondNs + info.st_mtim.tv_nsec;
   }
-  // The exclusive lock of a folder that the scan found unused. The scan of another engine holds it for a moment.
-  static bool LockUnused(int lock) {
-    constexpr int kTries = 5;
-    for (int i = 0; i < kTries; ++i) {
-      if (::flock(lock, LOCK_EX | LOCK_NB) == 0) return true;
-      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  // Takes the .lock of the folder `at` that the scan found unused into `lock`. Returns 0, EBUSY (a live engine holds it),
+  // ENOENT (gone), EWOULDBLOCK (others kept a lock busy) or the errno that stopped it.
+  // An engine from before the lock left no .lock: this call makes it, so an engine of that identity cannot start meanwhile.
+  // A full disk has no room for it. Then one file leaves first, under the flock of the folder, which each start takes
+  // before its .lock (HoldStateIdentity).
+  static int LockForRemoval(int at, Folder& folder, StateFd& lock) {
+    for (int tries = kStateLockTries;; --tries) {
+      lock = OpenStateLock(at, /*make=*/true);
+      if (lock.Valid()) return TakeUnusedLock(at, lock.Get());
+      if (const int error = errno; !DiskFull(error)) return error;
+      if (::flock(at, LOCK_EX | LOCK_NB) == 0) break;
+      if (!tries) return EWOULDBLOCK;  // a start or another removal is between the two locks
+      WaitForStateLock();
     }
-    return false;
+    // An engine can have made its .lock and stopped before this flock.
+    lock = OpenStateLock(at, /*make=*/true);
+    if (!lock.Valid() && DiskFull(errno)) {
+      if (const int error = UnlinkTierFiles(at, folder, 1)) return error;
+      lock = OpenStateLock(at, /*make=*/true);
+    }
+    return lock.Valid() ? TakeUnusedLock(at, lock.Get()) : errno;
+  }
+  // The exclusive lock of an open .lock. When LOCK_SH works and LOCK_EX does not, only scans of other engines have it,
+  // each for a moment: this call waits for them. Returns 0, EBUSY, ENOENT or EWOULDBLOCK as LockForRemoval.
+  static int TakeUnusedLock(int at, int lock) {
+    constexpr int kHeldTries = 5;  // the first tries of a removal by another engine look like a hold
+    int held = 0;
+    for (int tries = kStateLockTries; ::flock(lock, LOCK_EX | LOCK_NB) != 0; --tries) {
+      if (::flock(lock, LOCK_SH | LOCK_NB) != 0) {
+        if (++held == kHeldTries) return EBUSY;
+      } else {
+        ::flock(lock, LOCK_UN);
+        if (tries <= 0) return EWOULDBLOCK;
+      }
+      WaitForStateLock();
+    }
+    return StateLockNamed(at, lock) ? 0 : ENOENT;
   }
   // Not a folder of this user, or not there: nothing of a store, and no error.
   static bool Absent(int error) {
@@ -335,25 +381,30 @@ class StateSiblings {
     folder.left_bytes = std::max(folder.left_bytes, folder.bytes - std::min(folder.bytes, folder.removed_bytes));
     folder.left_files = std::max(folder.left_files, folder.files - std::min(folder.files, folder.removed_files));
   }
-  // Unlinks the tier files in `at` until `limit` files left the folder. Returns 0, or the errno of the first failure.
+  // Unlinks the tier files in `at` until `limit` files left the folder, and counts the files that stay. Returns 0, or the
+  // errno of the first failure.
   static int UnlinkTierFiles(int at, Folder& folder, uint64_t limit) {
+    folder.left_bytes = folder.left_files = 0;
     std::vector<std::string> names;
     const int walk = StateFolderNames(at, names);
     int first = 0;
     struct stat info{};
     for (const auto& name : names) {
-      if (folder.removed_files >= limit) break;
       if (!TierFile(folder.kind, at, name, info)) continue;
-      if (::unlinkat(at, name.c_str(), 0) == 0) {
+      const bool stays = folder.removed_files >= limit;
+      if (!stays && ::unlinkat(at, name.c_str(), 0) == 0) {
         folder.removed_bytes += uint64_t(info.st_size);
         ++folder.removed_files;
-      } else if (errno != ENOENT) {
-        if (!first) first = errno;
+      } else if (stays || errno != ENOENT) {
+        if (!stays && !first) first = errno;
         folder.left_bytes += uint64_t(info.st_size);
         ++folder.left_files;
       }
     }
-    if (walk) KeepRest(folder);
+    // Another engine can have removed the folder: then nothing is left. glibc ends such a walk with no error, and another
+    // C library can give ENOENT.
+    const bool gone = walk && ::fstat(at, &info) == 0 && info.st_nlink == 0;
+    if (walk && !gone) KeepRest(folder);
     return first ? first : walk;
   }
   // Opened for each use: another engine can make kv_pages_v1 after this one started.
@@ -419,6 +470,7 @@ class StateSiblings {
   }
 
   StateFd root_;
+  StateFd own_folder_;  // keeps the flock on the own folder (Hold)
   std::string own_;
   std::function<void(const std::string&)> log_;
   double scan_seconds_;

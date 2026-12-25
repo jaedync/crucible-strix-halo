@@ -35,6 +35,8 @@ struct Reserve {
 struct Config : wire::Config {
   std::string identity;
   bool mtp = false;
+  bool numerics_exact = NumericsExact();
+  bool gdn_state_bf16 = PdDefaultGdnStateBf16();
 };
 
 inline Config LoadConfig(const Options& options) {
@@ -149,7 +151,7 @@ inline wire::Stats Publish(const Config& cfg, const ServeRequest& r, const Conve
       s.resume.replay || !s.resume.pending_tokens.empty() || logits.size()!=kVocab)
     throw std::runtime_error("PD export requires a settled text prompt");
   auto v = Views(s, head, logits);
-  const auto prefix = Prefix(r,s,prefill,cfg.identity);
+  const auto prefix = Prefix(r,s,prefill,cfg.identity,cfg.numerics_exact,cfg.gdn_state_bf16);
   const auto retained = s.retained.Fields();
   auto append = [&](const void* p, size_t n) {
     const char* bytes = static_cast<const char*>(p);
@@ -216,6 +218,8 @@ class Receiver {
   const std::shared_ptr<wire::HostStreams> streams_;
   const std::string identity_;
   const bool mtp_;
+  const bool numerics_exact_;
+  const bool gdn_state_bf16_;
   const int capacity_, prefill_, mtp_capacity_, mtp_slots_;
   const uint64_t head_;
   const std::vector<std::pair<int,int>> layout_;
@@ -329,7 +333,7 @@ class Receiver {
     req.ids=s.hist;
     req.tenant=item->tenant;
     s.bytes=SnapshotBytes(total);
-    if (Prefix(req,s,prefill_,identity_)!=std::string_view(p,left)) throw std::runtime_error("PD metadata mismatch");
+    if (Prefix(req,s,prefill_,identity_,numerics_exact_,gdn_state_bf16_)!=std::string_view(p,left)) throw std::runtime_error("PD metadata mismatch");
     return item;
   }
   std::vector<wire::Hash> CachedHashes(const std::shared_ptr<const ConversationSnapshot>& snap,
@@ -430,7 +434,9 @@ class Receiver {
  public:
   Receiver(Config cfg, const SequenceState& seq,int prefill,size_t budget, size_t rows = SIZE_MAX,
            BaseLookup base_lookup = {})
-      : streams_(cfg.streams), identity_(cfg.identity), mtp_(cfg.mtp), capacity_(int(std::min(size_t(seq.capacity), rows))),prefill_(prefill),
+      : streams_(cfg.streams), identity_(cfg.identity), mtp_(cfg.mtp),
+        numerics_exact_(cfg.numerics_exact), gdn_state_bf16_(cfg.gdn_state_bf16),
+        capacity_(int(std::min(size_t(seq.capacity), rows))),prefill_(prefill),
         mtp_capacity_(seq.mtp_capacity),mtp_slots_(seq.compact_state ? kQsaRawSlots : 0),head_(ConversationStateIO::HeadBytes(seq)),
         layout_(ConversationStateIO::Layout(seq,false)),pool_(ConversationStateIO::StatePoolBf16(seq)),
         kv_(ConversationStateIO::StateKvLayout(seq)),budget_(budget),base_lookup_(std::move(base_lookup)) {

@@ -15,10 +15,10 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "../runtime/constraint.h"
-#include "../runtime/prefill_adapt.h"
 #include "../runtime/tenant.h"
 #include "../runtime/state_disk_limits.h"
 #include "../runtime/sampling.h"
@@ -106,11 +106,11 @@ struct SessionInfo {
 
   // Both the session and its protocol cursor must use the contention state before verification.
   // Contended chunks without active layer-boundary interleave stay capped at 512 rows.
-  // `context_pos` is the prefix length at the start of the chunk. Solo prefill ignores it.
-  int PrefillChunkRows(bool contended, bool interleaved, int context_pos = 0) const {
+  // `requested` is the scheduler's row count for an interleaved chunk (0: the engine grid).
+  int PrefillChunkRows(bool contended, bool interleaved, int requested = 0) const {
     if (!contended) return full_pass_rows ? full_pass_rows : pass_rows;
     if (!interleaved) return std::min(pass_rows, 512);
-    return crucible::AdaptiveContendedPrefillRows(pass_rows, context_pos);
+    return requested > 0 ? std::min(pass_rows, requested) : pass_rows;
   }
   int PrefillChunkRows(bool contended) const { return PrefillChunkRows(contended, true); }
 };
@@ -184,6 +184,9 @@ class SessionBackend {
   // as cached.
   virtual Events OpenFork(uint64_t id, const OpenRequest& request, uint64_t /*donor*/) { return Open(id, request); }
   virtual Events Prefill(uint64_t id, const std::vector<uint64_t>& decoders, int every, const PartCallback& part) = 0;
+  // Row count of the next interleaved Prefill (0: the engine grid). An engine that ignores it must reject `rows`.
+  void SetInterleaveRows(int rows) { interleave_rows_ = rows; }
+  int TakeInterleaveRows() { return std::exchange(interleave_rows_, 0); }
   // Multi-slot short-prefill batch; default falls back to sequential single-slot Prefill calls.
   virtual Events PrefillBatch(const std::vector<uint64_t>& ids) {
     Events all;
@@ -217,6 +220,9 @@ class SessionBackend {
   virtual std::string KvPoolReleaseJson(uint32_t /*target_segments*/) { return {}; }
   // Optional periodic maintenance hook (idle segment contraction, async spill completion drain).
   virtual void TickMaintenance() {}
+
+ private:
+  int interleave_rows_ = 0;
 };
 
 class EngineBackend {

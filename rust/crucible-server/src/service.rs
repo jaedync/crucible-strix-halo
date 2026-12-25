@@ -1,5 +1,6 @@
 //! server/http.py Service: the server's settings and the request plan (prompt, fit, thinking skip, think cap).
 use crate::api::{ServerDefaults, SAMPLING_DEFAULT_FIELDS};
+use crate::cli::family::{PositionLimit, RequestPolicy};
 use crate::conn::Headers;
 use crate::error::{ApiError, Fail, Res};
 use crate::request::{Request, MTP_WINDOW};
@@ -320,20 +321,13 @@ impl Service {
         self.backend.constraint_ready()
     }
 
-    pub fn call_form(&self) -> Option<&'static str> {
-        if self.tokenizer.flag("hy4") {
-            Some("hy4")
-        } else if self.tokenizer.flag("nemochonk") {
-            Some("nemochonk")
-        } else if self.tokenizer.flag("deepseekv41") {
-            Some("deepseekv41")
-        } else {
-            None
-        }
+    /// The request planning facts of the tokenizer's family.
+    fn policy(&self) -> RequestPolicy {
+        RequestPolicy::from_tokenizer_flag(|name| self.tokenizer.flag(name))
     }
 
-    pub fn call_form_hy4(&self) -> bool {
-        self.call_form() == Some("hy4")
+    pub fn call_form(&self) -> Option<&'static str> {
+        self.policy().call_form
     }
 
     /// Service.vocab: getattr(backend, "model", LEGACY_MODEL).vocab
@@ -349,7 +343,10 @@ impl Service {
         let mut map = self.client_requests.lock().unwrap();
         let open = map.get(address).copied().unwrap_or(0);
         if open >= self.opt.max_requests_per_client {
-            return Err(ApiError::status("This client has too many open requests. Try again later.", 429));
+            let mut err = ApiError::status("This client has too many open requests. Try again later.", 429)
+                .with_code("rate_limit_exceeded");
+            err.headers.push(("Retry-After".into(), "1".into()));
+            return Err(err);
         }
         map.insert(address.clone(), open + 1);
         Ok(true)
@@ -414,9 +411,8 @@ impl Service {
     /// Service.fit
     pub fn fit(&self, request: &Request, prompt_count: i64) -> Res<Request> {
         // Native slots do not use the Flash-Next position limit or its YaRN reserve.
-        let native_slot = self.tokenizer.flag("glm5next") || self.tokenizer.flag("nemochonk");
-        let deepseekv41 = self.tokenizer.flag("deepseekv41");
-        if self.opt.rope_reserve.is_some() && !native_slot && !deepseekv41 {
+        let policy = self.policy();
+        if self.opt.rope_reserve.is_some() && policy.uses_rope_reserve {
             return self.fit_reserve(request, prompt_count);
         }
         if !(request.max_tokens_all || self.opt.clamp_max_tokens) {
@@ -425,12 +421,10 @@ impl Service {
         let context = self.context_for(request, self.context_required()?);
         let room = context - prompt_count + 1;
         if request.max_tokens_all {
-            let native = if native_slot {
-                context
-            } else if self.tokenizer.flag("qwen4") || deepseekv41 {
-                MAX_POSITION_EMBEDDINGS
-            } else {
-                crate::rope::ROPE_NATIVE_POSITIONS
+            let native = match policy.position_limit {
+                PositionLimit::Context => context,
+                PositionLimit::MaxPositions => MAX_POSITION_EMBEDDINGS,
+                PositionLimit::RopeNative => crate::rope::ROPE_NATIVE_POSITIONS,
             };
             let room = crate::rope::max_room(context, prompt_count, native);
             let mut out = request.clone();
@@ -486,7 +480,7 @@ impl Service {
         // For smaller GLM replies, close in the prompt and refit it before submission,
         // keeping the original plan if appending </think> would exceed the context limit.
         if fitted.max_tokens < 3
-            && self.tokenizer.flag("glm5next")
+            && self.policy().closes_short_replies_in_prompt
             && self.think_cap(&fitted).is_some()
             && self.fits(&ids, &fitted)
         {
@@ -568,9 +562,10 @@ impl Service {
         // GLM and NemoChonk map off to low effort and can still open a think block.
         if request.kind != "chat"
             || !request.enable_thinking
-            || self.tokenizer.flag("glm5next")
-            || self.tokenizer.flag("nemochonk")
+            || self.policy().always_thinks
             || !self.tokenizer.has("think_close_ids")
+            // Auto keeps 75% for the thinking, so a client that asked for thinking gets it at every max_tokens.
+            || (request.thinking_requested && self.opt.thinking_answer_room.is_none())
         {
             return false;
         }
@@ -591,8 +586,7 @@ impl Service {
         if std::env::var("CRUCIBLE_EXACT").ok().as_deref().map(str::trim) == Some("1") {
             return false;
         }
-        let always = self.tokenizer.flag("glm5next") || self.tokenizer.flag("nemochonk");
-        crate::response::opens_thinking(request, always)
+        crate::response::opens_thinking(request, self.policy().always_thinks)
     }
 
     /// Use the same phase markers on initial submissions, continuations and tool-tail extensions.
@@ -600,7 +594,9 @@ impl Service {
         if request.phased() && self.tokenizer.has("think_end_id") {
             options.insert("think_end_id".into(), self.tokenizer.think_end_id());
         }
-        if self.thinking_loop_guard_active(request) && self.tokenizer.has("think_end_id") {
+        // Without a close text the guard cannot end a loop, so neither stage acts.
+        let guarded = self.thinking_loop_guard_active(request) && self.tokenizer.has("think_close_ids");
+        if guarded && self.tokenizer.has("think_end_id") {
             let end_id = self.tokenizer.think_end_id();
             if matches!(end_id, Value::Int(_)) {
                 options.entry("think_end_id".into()).or_insert(end_id);
@@ -631,9 +627,7 @@ impl Service {
 
     /// Service.think_cap: where the server closes the think block, or None.
     pub fn think_cap(&self, request: &Request) -> Option<ThinkCap> {
-        // These families can think at each effort, also with thinking off.
-        let always = self.tokenizer.flag("glm5next") || self.tokenizer.flag("nemochonk");
-        if !crate::response::opens_thinking(request, always) || !self.tokenizer.has("think_close_ids") {
+        if !crate::response::opens_thinking(request, self.policy().always_thinks) || !self.tokenizer.has("think_close_ids") {
             return None;
         }
         thinking::think_cap(request.max_tokens, self.budget(request), self.effective_answer_room())

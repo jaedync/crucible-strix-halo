@@ -3,44 +3,107 @@ use super::{
     id_value, ids_value, protocol, Batch, LiveRequest, AR_DECODERS, CAP_HOLD_SECONDS, NANO_BURST_SECONDS,
     NANO_BURST_STEPS, NANO_CONTENDED_ROWS, NANO_FULL_ROWS, NANO_TAIL_TOKENS, SMALL_ROW_CHUNK,
 };
-use crate::sched::backend::{error_event, OUTPUT_TIMED_OUT};
+use crate::sched::backend::{error_event, Shared, OUTPUT_TIMED_OUT};
 use crate::sched::error::SchedResult;
 use crate::sched::job::SchedJob;
 use crate::sched::lines;
+use crate::sched::prefill_adapt;
 use crate::sched::scheduler::{
-    adaptive_contended_prefill_rows, adaptive_prefill_interleave, choose_with, encoder_rows, interleave_passes,
-    packed_mode, Action, ChooseOptions, PendingPrefill, BURST_SHORT_ROWS, ENCODER_SLICE_BAND, PASS_EVENTS,
+    choose_with, encoder_rows, interleave_passes, packed_mode, Action, ChooseOptions, PendingPrefill,
+    BURST_SHORT_ROWS, ENCODER_SLICE_BAND,
 };
 use crate::sched::sync::lock;
 use crucible_chat::Value;
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 impl Batch {
+    fn check_output_room_parts(
+        shared: &Shared,
+        job: &Arc<SchedJob>,
+        paused_since: &mut Option<f64>,
+        room: usize,
+        output_timeout: f64,
+        now: f64,
+    ) -> SchedResult<bool> {
+        let events = &job.events;
+        if events.qsize() + room <= events.maxsize() {
+            *paused_since = None;
+            return Ok(true);
+        }
+        if paused_since.is_none() {
+            *paused_since = Some(now);
+        } else if paused_since.is_some_and(|since| now - since >= output_timeout) {
+            // At least one slot stays free while paused, so the terminal error needs no network wait.
+            if !shared.try_deliver(job, error_event(OUTPUT_TIMED_OUT)) {
+                return protocol("The batch output queue exceeded its reserved capacity.");
+            }
+            job.cancel_job();
+        }
+        Ok(false)
+    }
+
+    /// Enforce output_timeout across active (including held) and LIFO-paused consumers.
+    /// Timed-out paused jobs are evicted immediately; timed-out active jobs are cancelled so the
+    /// caller closes and removes them in the same `work_once` pass.
+    pub fn expire_output_timeouts(&mut self) -> SchedResult<bool> {
+        let now = self.mono();
+        let pass_budget = self.pass_event_budget();
+        let timeout = self.output_timeout;
+        let mut expired = false;
+        for entry in self.active.values_mut() {
+            if entry.job.is_cancelled() {
+                continue;
+            }
+            let room = if Self::speculative(entry) { pass_budget } else { 3 };
+            let _ = Self::check_output_room_parts(&self.shared, &entry.job, &mut entry.paused_since, room, timeout, now)?;
+            if entry.job.is_cancelled() {
+                expired = true;
+            }
+        }
+        let mut kept = VecDeque::with_capacity(self.paused.len());
+        let mut forgot = Vec::new();
+        while let Some(mut pj) = self.paused.pop_front() {
+            if pj.job.is_cancelled() {
+                kept.push_back(pj);
+                continue;
+            }
+            let room = if Self::job_speculative(&pj.job) { pass_budget } else { 3 };
+            let _ = Self::check_output_room_parts(&self.shared, &pj.job, &mut pj.paused_since, room, timeout, now)?;
+            if pj.job.is_cancelled() {
+                forgot.push(pj.job);
+                expired = true;
+            } else {
+                kept.push_back(pj);
+            }
+        }
+        self.paused = kept;
+        if !forgot.is_empty() {
+            self.kv_pool_blocked = false;
+            for job in forgot {
+                self.forget_job(&job);
+            }
+        }
+        Ok(expired)
+    }
+
     /// server/batch_backend.py: _ready. The ready decoders with output room; a paused client that stays full for
     /// output_timeout gets the terminal error and its job is cancelled.
     pub fn ready(&mut self) -> SchedResult<Vec<u64>> {
         let mut ready = Vec::with_capacity(self.active.len());
         let now = self.mono();
+        let pass_budget = self.pass_event_budget();
+        let timeout = self.output_timeout;
         for (&id, entry) in &mut self.active {
-            if entry.job.is_cancelled() || entry.held.is_some() {
+            if entry.job.is_cancelled() {
                 continue;
             }
-            // Room for one step's tokens plus done; a speculative step can publish the engine's span (8 by default).
-            let room = if Self::speculative(entry) { self.spec_span + 1 } else { 3 };
-            let events = &entry.job.events;
-            if events.qsize() + room <= events.maxsize() {
-                entry.paused_since = None;
-                if entry.ready {
-                    ready.push(id);
-                }
-            } else if entry.paused_since.is_none() {
-                entry.paused_since = Some(now);
-            } else if entry.paused_since.is_some_and(|since| now - since >= self.output_timeout) {
-                // Two slots stay free while paused, so the terminal error needs no network wait.
-                if !self.shared.try_deliver(&entry.job, error_event(OUTPUT_TIMED_OUT)) {
-                    return protocol("The batch output queue exceeded its reserved capacity.");
-                }
-                entry.job.cancel_job();
+            // Room for one step's tokens plus done; a speculative step can publish up to pass_event_budget().
+            let room = if Self::speculative(entry) { pass_budget } else { 3 };
+            let has_room =
+                Self::check_output_room_parts(&self.shared, &entry.job, &mut entry.paused_since, room, timeout, now)?;
+            if has_room && entry.ready && entry.held.is_none() {
+                ready.push(id);
             }
         }
         Ok(ready)
@@ -50,7 +113,11 @@ impl Batch {
     pub fn pending_prefills(&self) -> Vec<PendingPrefill> {
         self.active
             .iter()
-            .filter(|(_, entry)| !entry.ready && !entry.job.is_cancelled())
+            .filter(|(_, entry)| {
+                !entry.ready
+                    && !entry.job.is_cancelled()
+                    && entry.job.events.qsize() + 2 <= entry.job.events.maxsize()
+            })
             .map(|(id, entry)| {
                 let rem = entry.effective_prompt_len() - entry.prefilled + self.encoder_rows_of(entry);
                 let init = entry.initial_prefill_rows.map_or(rem, |v| v.max(rem));
@@ -85,23 +152,19 @@ impl Batch {
         let mut rows = 0;
         if let Some(grid) = self.prefill_rows {
             // Rows 0 is the engine's small-row path, which uses kMaxRows chunks.
-            let mut chunk = if grid == 0 { SMALL_ROW_CHUNK } else { grid };
-            // NemoChonk shrinks contended layer-interleave chunks as the prefix grows.
-            // Solo prefill and exact/small grids keep the advertised size.
-            if grid > 512 && self.shared.config().policy().validates_nano_ready_layout {
-                let contended =
-                    self.active.iter().any(|(other, entry)| *other != id && entry.ready && !entry.job.is_cancelled());
-                if contended {
-                    chunk = adaptive_contended_prefill_rows(grid, prefilled);
-                }
-            }
+            let chunk = if grid == 0 { SMALL_ROW_CHUNK } else { grid };
             rows = chunk.min(total - prefilled).max(0);
         }
         let mut payload = crate::dict! {"op" => "prefill", "request_id" => id_value(id)};
         let decoders = self.interleave_decoders(id, rows)?;
         if !decoders.is_empty() {
             payload.insert("request_ids".into(), ids_value(&decoders));
-            payload.insert("every".into(), Value::Int(adaptive_prefill_interleave(self.prefill_interleave, prefilled)));
+            payload.insert("every".into(), Value::Int(self.interleave_every(prefilled)));
+            // Only an interleaved chunk can shrink: without decoders the engine keeps its own grid.
+            if let Some(cap) = self.adapted_chunk(prefilled) {
+                payload.insert("rows".into(), Value::Int(cap));
+                rows = rows.min(cap);
+            }
         }
         self.prefill_cursor = None;
         self.prefill_copied = 0;
@@ -174,21 +237,46 @@ impl Batch {
         clocks.into_iter().fold(f64::INFINITY, f64::min)
     }
 
+    /// The adaptive floor in rows, 0 when the setting is off or the family is not NemoChonk.
+    pub fn adapt_floor(&self) -> i64 {
+        if self.prefill_adapt == 0 || !self.shared.config().policy().validates_nano_ready_layout {
+            return 0;
+        }
+        self.prefill_adapt
+    }
+
+    fn interleave_every(&self, pos: i64) -> i64 {
+        match self.adapt_floor() {
+            0 => self.prefill_interleave,
+            _ => prefill_adapt::interleave_every(self.prefill_interleave, pos),
+        }
+    }
+
+    /// The smaller chunk for an interleaved prefill at prefix length `pos`, if the setting asks for one.
+    fn adapted_chunk(&self, pos: i64) -> Option<i64> {
+        let floor = self.adapt_floor();
+        let grid = self.prefill_rows?;
+        // Never below --interleave-min-rows: that would take the decoders out of the chunk.
+        let least = (self.interleave_min_rows + 127) / 128 * 128;
+        let rows = prefill_adapt::chunk_rows(grid, pos, floor).max(least).min(grid);
+        (floor != 0 && rows < grid).then_some(rows)
+    }
+
     /// server/batch_backend.py: _interleave_decoders. Ready decoders that can decode inside this chunk, each with
     /// output room for every pass of it.
     pub fn interleave_decoders(&mut self, id: u64, rows: i64) -> SchedResult<Vec<u64>> {
         if self.prefill_interleave == 0 || rows <= SMALL_ROW_CHUNK || rows < self.interleave_min_rows {
             return Ok(vec![]);
         }
-        let context_pos = self.active.get(&id).map(|entry| entry.prefilled).unwrap_or(0);
-        let every = adaptive_prefill_interleave(self.prefill_interleave, context_pos);
         // Multi-pass layer-boundary interleave needs queue room for every pass of this chunk.
         // Only the legacy 512-row exact/fallback Nano grid runs a single pre-chunk verify pass.
         let nano_single_pass = self.shared.config().policy().single_pass_interleave(self.prefill_rows);
+        let per_pass = self.pass_event_budget();
+        let every = self.interleave_every(self.active.get(&id).map_or(0, |entry| entry.prefilled));
         let need = if nano_single_pass {
-            PASS_EVENTS
+            per_pass
         } else {
-            PASS_EVENTS * interleave_passes(every, self.model_layers)
+            per_pass * interleave_passes(every, self.model_layers)
         };
         let ready = self.ready()?;
         let decoders: Vec<u64> = ready
@@ -329,7 +417,7 @@ impl Batch {
             || self.interleave_min_rows > self.prefill_rows.unwrap_or(0)
             || !self.shared.config().policy().supports_short_decoder_tail_burst
             // A decoder with a full output queue still keeps the engine on the contended grid.
-            || self.active.iter().any(|(peer, entry)| peer != id && entry.ready)
+            || self.active.iter().any(|(peer, entry)| peer != id && entry.ready && !entry.job.is_cancelled())
             || pending.iter().any(|p| p.continuation || p.remaining <= NANO_FULL_ROWS)
         {
             return false;

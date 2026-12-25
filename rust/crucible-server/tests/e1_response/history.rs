@@ -104,7 +104,8 @@ proptest! {
         let mut options = opts("test");
         options.structured = structured;
         let request = validate_request(&chat, "chat", &options);
-        if flags.iter().any(|(flag, bounded)| flag == &Some(true) && *bounded) {
+        // ANTHROPIC-04: engines without structured output skip grammar checks on strict tools.
+        if structured && flags.iter().any(|(flag, bounded)| flag == &Some(true) && *bounded) {
             let err = request.unwrap_err();
             prop_assert_eq!(err.param.as_deref(), Some("tools"));
             prop_assert_eq!(err.status, 400);

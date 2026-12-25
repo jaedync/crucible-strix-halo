@@ -1,6 +1,7 @@
 //! Mistral v15 text framing. Inputs are the server's normalized OpenAI messages.
 use super::{control, ARGS, END_THINK, EOS, IMAGE, THINK, TOOL_CALLS};
 use crate::pyjson::{self, DumpOptions};
+use crate::reply_marks::{reply_text, Marks, ReplyMemory};
 use crate::{Dict, Error, Result, Value};
 use std::collections::HashMap;
 
@@ -134,13 +135,41 @@ fn emit_call(out: &mut Vec<Segment>, call: &Value) -> Result<()> {
     Ok(())
 }
 
-/// Insert the definitions and settings only at the first user turn. The model generates its own
-/// optional [THINK] token. No assistant prefix follows [/INST] or [/TOOL_RESULTS].
+/// Emit an earlier reply with the call controls that the model wrote in it.
+fn emit_marked_reply(out: &mut Vec<Segment>, reply: &str, controls: Marks<u32>, text: &mut String) {
+    if !text.is_empty() {
+        text.push_str("\n\n");
+    }
+    let mut from = 0;
+    for (at, id) in controls {
+        text.push_str(&reply[from..at]);
+        if !text.is_empty() {
+            out.push(Text(std::mem::take(text)));
+        }
+        out.push(Control(id));
+        from = at;
+    }
+    text.push_str(&reply[from..]);
+}
+
 pub fn prompt(
     messages: &[Value],
     tools: &[Value],
     effort: Option<&str>,
     preserve_thinking: bool,
+) -> Result<Vec<Segment>> {
+    prompt_with_replies(messages, tools, effort, preserve_thinking, None)
+}
+
+/// Insert the definitions and settings only at the first user turn. The model generates its own
+/// optional [THINK] token. No assistant prefix follows [/INST] or [/TOOL_RESULTS].
+/// `replies` gives the call controls of the earlier replies.
+pub fn prompt_with_replies(
+    messages: &[Value],
+    tools: &[Value],
+    effort: Option<&str>,
+    preserve_thinking: bool,
+    replies: Option<&ReplyMemory<u32>>,
 ) -> Result<Vec<Segment>> {
     let effort = effort.unwrap_or("high");
     if !matches!(effort, "low" | "high" | "max") {
@@ -185,6 +214,16 @@ pub fn prompt(
                             }
                             out.extend([Control(THINK), Text(s.into()), Control(END_THINK)]);
                         }
+                    }
+                    let reply = replies.and_then(|replies| {
+                        let reply = reply_text(m)?;
+                        let controls = replies.find(&reply);
+                        (!controls.is_empty()).then_some((reply, controls))
+                    });
+                    if let Some((reply, controls)) = reply {
+                        emit_marked_reply(&mut out, &reply, controls, &mut text);
+                        had_content = true;
+                        continue;
                     }
                     emit_message_content(&mut out, m, &mut text, &mut had_content, role == "user")?;
                 }

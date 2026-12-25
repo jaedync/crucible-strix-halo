@@ -7,10 +7,13 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
 #include <filesystem>
 #include <fstream>
+#include <initializer_list>
+#include <iterator>
 #include <map>
 #include <string>
 #include <unistd.h>
@@ -165,6 +168,48 @@ static void LineSinkCb(const char* line, size_t len, void* ud) {
   lines->emplace_back(line, len);
 }
 
+static bool ExtractJsonInt(const std::string& line, const std::string& key, int& out) {
+  const size_t pos = line.find(key);
+  if (pos == std::string::npos) return false;
+  const char* p = line.c_str() + pos + key.size();
+  char* end = nullptr;
+  const long v = std::strtol(p, &end, 10);
+  if (end == p) return false;
+  out = int(v);
+  return true;
+}
+
+static int FindOpenedCachedTokens(const std::vector<std::string>& lines, size_t from) {
+  for (size_t i = from; i < lines.size(); ++i) {
+    if (lines[i].find("\"event\":\"opened\"") != std::string::npos) {
+      int v = -1;
+      if (ExtractJsonInt(lines[i], "\"cached_tokens\":", v)) return v;
+    }
+  }
+  return -1;
+}
+
+static std::vector<int> CollectTokens(const std::vector<std::string>& lines, size_t from) {
+  std::vector<int> toks;
+  for (size_t i = from; i < lines.size(); ++i) {
+    if (lines[i].find("\"event\":\"token\"") != std::string::npos) {
+      int id = -1;
+      if (ExtractJsonInt(lines[i], "\"id\":", id)) toks.push_back(id);
+    }
+  }
+  return toks;
+}
+
+static std::string FormatIntArray(const std::vector<int>& ids) {
+  std::string out = "[";
+  for (size_t i = 0; i < ids.size(); ++i) {
+    if (i) out += ",";
+    out += std::to_string(ids[i]);
+  }
+  out += "]";
+  return out;
+}
+
 int main(int argc, char** argv) {
   if (argc < 2) {
     std::fprintf(stderr, "usage: %s <path/to/libcrucible_muse_glimmer_host.so>\n", argv[0]);
@@ -233,12 +278,12 @@ int main(int argc, char** argv) {
 
   // Full batch-v1 serve lifecycle + prefix cache reuse + explicit image refusal.
   std::vector<std::string> lines;
-  const char* args[] = {"--streams", "2", "--ctx", "64", "--cache-mib", "64"};
+  const char* args[] = {"--streams", "2", "--ctx", "64", "--cache-mib", "64", "--prefill", "2"};
   crucible_serve_cfg_t srv_cfg{};
   srv_cfg.struct_size = sizeof(srv_cfg);
   srv_cfg.checkpoint = ckpt_str.c_str();
   srv_cfg.args = args;
-  srv_cfg.n_args = 6;
+  srv_cfg.n_args = std::size(args);
   crucible_serve_t* srv = nullptr;
   int32_t exit_code = -1;
   CHECK(vt.serve_start(&srv_cfg, LineSinkCb, &lines, &srv, &exit_code) == CRUCIBLE_OK);
@@ -250,21 +295,34 @@ int main(int argc, char** argv) {
   };
 
   send(R"({"op":"ping"})");
+  auto expect_prefill = [&](int id, size_t cursor, std::initializer_list<std::string> events = {}) {
+    const size_t before = lines.size();
+    send(R"({"op":"prefill","request_id":)" + std::to_string(id) + "}");
+    CHECK(lines.size() == before + events.size() + 1);
+    size_t i = before;
+    for (const auto& event : events) CHECK(lines.at(i++).starts_with(R"({"event":")" + event + R"(",)"));
+    CHECK(lines.back().starts_with(R"({"event":"batch_end","op":"prefill","cursor":)" +
+                                   std::to_string(cursor) + ","));
+  };
+
   // Request 1: cold prefill + 2 decode steps.
   send(R"({"op":"open","request_id":1,"request":{"ids":[1,5,9,13,17],"max_tokens":3,"temperature":0}})");
-  send(R"({"op":"prefill","request_id":1})");
+  expect_prefill(1, 2);
+  expect_prefill(1, 4);
+  expect_prefill(1, 5, {"token"});
   send(R"({"op":"step","request_ids":[1]})");
   send(R"({"op":"step","request_ids":[1]})");
 
   // Request 2: extends Request 1's exact prompt -> must hit prefix cache (cached_tokens == 5)!
   const size_t before_r2 = lines.size();
-  send(R"({"op":"open","request_id":2,"request":{"ids":[1,5,9,13,17,21],"max_tokens":2,"temperature":0}})");
+  send(R"({"op":"open","request_id":2,"request":{"ids":[1,5,9,13,17,21,25,29,33],"max_tokens":2,"temperature":0}})");
   bool saw_cache_hit = false;
   for (size_t i = before_r2; i < lines.size(); ++i) {
     if (lines[i].find("\"cached_tokens\":5") != std::string::npos) saw_cache_hit = true;
   }
   CHECK(saw_cache_hit);
-  send(R"({"op":"prefill","request_id":2})");
+  expect_prefill(2, 7);
+  expect_prefill(2, 9, {"token"});
   send(R"({"op":"close","request_id":2})");
 
   // Request 3: different tenant must NOT see Request 1's cached prefix!
@@ -288,6 +346,16 @@ int main(int argc, char** argv) {
     }
   }
   CHECK(saw_img_refusal);
+
+  // Closing a partial prefill must not cache the unfinished prompt. A one-token
+  // response releases the request during the final pass, before batch_end.
+  send(R"({"op":"open","request_id":5,"request":{"ids":[2,4,6,8],"max_tokens":1}})");
+  expect_prefill(5, 2);
+  send(R"({"op":"close","request_id":5})");
+  send(R"({"op":"open","request_id":6,"request":{"ids":[2,4,6,8,10],"max_tokens":1}})");
+  expect_prefill(6, 2);
+  expect_prefill(6, 4);
+  expect_prefill(6, 5, {"token", "done"});
 
   send(R"({"op":"shutdown"})");
   CHECK(vt.serve_stop(srv, &exit_code) == CRUCIBLE_OK);
@@ -368,6 +436,276 @@ int main(int argc, char** argv) {
     send_mix(R"({"op":"shutdown"})");
     CHECK(vt.serve_stop(mix_srv, &mix_exit) == CRUCIBLE_OK);
     CHECK(mix_exit == 0);
+  }
+
+  // C2 Regression: Post-decode turn-end KV cache capture & restore across AR, spec_step/verify_step,
+  // stop-token termination, mid-decode close, multi-turn SWA wrap-around, bypass, and tenant isolation.
+  {
+    std::vector<std::string> kv_lines;
+    const char* kv_args[] = {"--streams", "2", "--ctx", "64", "--cache-mib", "64", "--prefill", "4"};
+    crucible_serve_cfg_t kv_cfg{};
+    kv_cfg.struct_size = sizeof(kv_cfg);
+    kv_cfg.checkpoint = ckpt_str.c_str();
+    kv_cfg.args = kv_args;
+    kv_cfg.n_args = std::size(kv_args);
+    crucible_serve_t* kv_srv = nullptr;
+    int32_t kv_exit = -1;
+    CHECK(vt.serve_start(&kv_cfg, LineSinkCb, &kv_lines, &kv_srv, &kv_exit) == CRUCIBLE_OK);
+    CHECK(kv_srv != nullptr);
+
+    auto send_kv = [&](const std::string& cmd) {
+      CHECK(vt.serve_command(kv_srv, cmd.c_str(), cmd.size()) == CRUCIBLE_OK);
+    };
+    auto prefill_all = [&](int id, size_t prompt_len) {
+      for (int iter = 0; iter < 32; ++iter) {
+        const size_t before = kv_lines.size();
+        send_kv(R"({"op":"prefill","request_id":)" + std::to_string(id) + "}");
+        int cursor = -1;
+        for (size_t i = before; i < kv_lines.size(); ++i) {
+          if (kv_lines[i].find("\"event\":\"batch_end\"") != std::string::npos) {
+            ExtractJsonInt(kv_lines[i], "\"cursor\":", cursor);
+          }
+        }
+        if (cursor >= int(prompt_len)) return;
+      }
+      CHECK(false);
+    };
+
+    // Scenario A: Turn 1 AR decode (prompt len 5, max_tokens 4 -> 3 reply tokens have valid KV; 4th is unsent).
+    const std::vector<int> p1 = {1, 5, 9, 13, 17};
+    const size_t t1_start = kv_lines.size();
+    send_kv(R"({"op":"open","request_id":101,"request":{"ids":)" + FormatIntArray(p1) +
+            R"(,"max_tokens":4,"temperature":0,"stop_ids":[]}})");
+    CHECK(FindOpenedCachedTokens(kv_lines, t1_start) == 0);
+    prefill_all(101, p1.size());
+    send_kv(R"({"op":"step","request_ids":[101]})");
+    send_kv(R"({"op":"step","request_ids":[101]})");
+    send_kv(R"({"op":"step","request_ids":[101]})");
+    const auto r1_toks = CollectTokens(kv_lines, t1_start);
+    CHECK(r1_toks.size() == 4);
+
+    // Turn 2: P1 + R1 + U2 (len 11). Must hit cached_tokens == 8 (5 prompt + 3 KV-valid reply tokens, NOT 9!).
+    std::vector<int> p2 = p1;
+    p2.insert(p2.end(), r1_toks.begin(), r1_toks.end());
+    p2.push_back(41);
+    p2.push_back(43);
+    const size_t t2_start = kv_lines.size();
+    send_kv(R"({"op":"open","request_id":102,"request":{"ids":)" + FormatIntArray(p2) +
+            R"(,"max_tokens":3,"temperature":0,"stop_ids":[]}})");
+    CHECK(FindOpenedCachedTokens(kv_lines, t2_start) == 8);
+    prefill_all(102, p2.size());
+    send_kv(R"({"op":"step","request_ids":[102]})");
+    send_kv(R"({"op":"step","request_ids":[102]})");
+    const auto t2_cached_toks = CollectTokens(kv_lines, t2_start);
+    CHECK(t2_cached_toks.size() == 3);
+
+    // Turn 2 cold control (bypass): must produce identical tokens.
+    const size_t t2c_start = kv_lines.size();
+    send_kv(R"({"op":"open","request_id":103,"request":{"ids":)" + FormatIntArray(p2) +
+            R"(,"max_tokens":3,"temperature":0,"stop_ids":[],"cache_control":"bypass"}})");
+    CHECK(FindOpenedCachedTokens(kv_lines, t2c_start) == 0);
+    prefill_all(103, p2.size());
+    send_kv(R"({"op":"step","request_ids":[103]})");
+    send_kv(R"({"op":"step","request_ids":[103]})");
+    const auto t2_cold_toks = CollectTokens(kv_lines, t2c_start);
+    CHECK(t2_cached_toks == t2_cold_toks);
+
+    // Turn 3 multi-turn chain across SWA wrap-around (len(P2) + 2 = 13 > sliding_window=8):
+    // must restore 13 tokens and match cold bypass identically!
+    std::vector<int> p3 = p2;
+    p3.insert(p3.end(), t2_cached_toks.begin(), t2_cached_toks.end());
+    p3.push_back(51);
+    p3.push_back(53);
+    const size_t t3_start = kv_lines.size();
+    send_kv(R"({"op":"open","request_id":104,"request":{"ids":)" + FormatIntArray(p3) +
+            R"(,"max_tokens":2,"temperature":0,"stop_ids":[]}})");
+    CHECK(FindOpenedCachedTokens(kv_lines, t3_start) == 13);
+    prefill_all(104, p3.size());
+    send_kv(R"({"op":"step","request_ids":[104]})");
+    const auto t3_cached_toks = CollectTokens(kv_lines, t3_start);
+    CHECK(t3_cached_toks.size() == 2);
+
+    const size_t t3c_start = kv_lines.size();
+    send_kv(R"({"op":"open","request_id":105,"request":{"ids":)" + FormatIntArray(p3) +
+            R"(,"max_tokens":2,"temperature":0,"stop_ids":[],"cache_control":"bypass"}})");
+    CHECK(FindOpenedCachedTokens(kv_lines, t3c_start) == 0);
+    prefill_all(105, p3.size());
+    send_kv(R"({"op":"step","request_ids":[105]})");
+    const auto t3_cold_toks = CollectTokens(kv_lines, t3c_start);
+    CHECK(t3_cached_toks == t3_cold_toks);
+
+    // Scenario B: Turn 1 speculative decode (spec_step + verify_step) -> Turn 2 restores reply tokens!
+    const std::vector<int> sp1 = {3, 7, 11, 15, 19};
+    const size_t st1_start = kv_lines.size();
+    send_kv(R"({"op":"open","request_id":201,"request":{"ids":)" + FormatIntArray(sp1) +
+            R"(,"max_tokens":4,"spec":3,"temperature":0,"stop_ids":[]}})");
+    prefill_all(201, sp1.size());
+    send_kv(R"({"op":"spec_step","request_id":201})");
+    send_kv(R"({"op":"verify_step","request_ids":[201]})");
+    send_kv(R"({"op":"spec_step","request_id":201})");
+    const auto sr1_toks = CollectTokens(kv_lines, st1_start);
+    CHECK(sr1_toks.size() == 4);
+
+    std::vector<int> sp2 = sp1;
+    sp2.insert(sp2.end(), sr1_toks.begin(), sr1_toks.end());
+    sp2.push_back(61);
+    sp2.push_back(63);
+    const size_t st2_start = kv_lines.size();
+    send_kv(R"({"op":"open","request_id":202,"request":{"ids":)" + FormatIntArray(sp2) +
+            R"(,"max_tokens":2,"spec":3,"temperature":0,"stop_ids":[]}})");
+    CHECK(FindOpenedCachedTokens(kv_lines, st2_start) == 8);
+    prefill_all(202, sp2.size());
+    send_kv(R"({"op":"spec_step","request_id":202})");
+    const auto st2_cached = CollectTokens(kv_lines, st2_start);
+
+    const size_t st2c_start = kv_lines.size();
+    send_kv(R"({"op":"open","request_id":203,"request":{"ids":)" + FormatIntArray(sp2) +
+            R"(,"max_tokens":2,"spec":3,"temperature":0,"stop_ids":[],"cache_control":"bypass"}})");
+    prefill_all(203, sp2.size());
+    send_kv(R"({"op":"spec_step","request_id":203})");
+    const auto st2_cold = CollectTokens(kv_lines, st2c_start);
+    CHECK(st2_cached.size() == 2 && st2_cached == st2_cold);
+
+    // Scenario C: Stop-token termination (stop token sampled without running forward on it -> NOT cached!).
+    const std::vector<int> stp1 = {4, 8, 12, 16, 20};
+    const size_t probe_start = kv_lines.size();
+    send_kv(R"({"op":"open","request_id":300,"request":{"ids":)" + FormatIntArray(stp1) +
+            R"(,"max_tokens":6,"temperature":0,"stop_ids":[],"cache_control":"bypass"}})");
+    prefill_all(300, stp1.size());
+    for (int s = 0; s < 5; ++s) send_kv(R"({"op":"step","request_ids":[300]})");
+    const auto probe_toks = CollectTokens(kv_lines, probe_start);
+    CHECK(probe_toks.size() == 6);
+    int stop_tok = probe_toks[2];
+    size_t stop_count = 3;
+    for (size_t idx = 2; idx < probe_toks.size(); ++idx) {
+      bool dup = false;
+      for (size_t j = 0; j < idx; ++j) if (probe_toks[j] == probe_toks[idx]) dup = true;
+      if (!dup) {
+        stop_tok = probe_toks[idx];
+        stop_count = idx + 1;
+        break;
+      }
+    }
+
+    const size_t stop_start = kv_lines.size();
+    send_kv(R"({"op":"open","request_id":301,"request":{"ids":)" + FormatIntArray(stp1) +
+            R"(,"max_tokens":10,"temperature":0,"stop_ids":[)" +
+            std::to_string(stop_tok) + "]}}");
+    prefill_all(301, stp1.size());
+    for (size_t s = 1; s < stop_count; ++s) send_kv(R"({"op":"step","request_ids":[301]})");
+    bool saw_stop_reason = false;
+    for (size_t i = stop_start; i < kv_lines.size(); ++i) {
+      if (kv_lines[i].find("\"finish_reason\":\"stop\"") != std::string::npos) saw_stop_reason = true;
+    }
+    const auto stop_emitted = CollectTokens(kv_lines, stop_start);
+    CHECK(saw_stop_reason && stop_emitted.size() == stop_count && stop_emitted.back() == stop_tok);
+
+    std::vector<int> stp2 = stp1;
+    stp2.insert(stp2.end(), stop_emitted.begin(), stop_emitted.end());
+    stp2.push_back(71);
+    const size_t stop2_start = kv_lines.size();
+    send_kv(R"({"op":"open","request_id":302,"request":{"ids":)" + FormatIntArray(stp2) +
+            R"(,"max_tokens":2,"temperature":0,"stop_ids":[]}})");
+    // Must restore stp1.size() + (stop_emitted.size() - 1): unsent stop token NEVER enters KV!
+    CHECK(FindOpenedCachedTokens(kv_lines, stop2_start) == int(stp1.size() + stop_emitted.size() - 1));
+    prefill_all(302, stp2.size());
+    send_kv(R"({"op":"step","request_ids":[302]})");
+    const auto stop2_cached = CollectTokens(kv_lines, stop2_start);
+
+    const size_t stop2c_start = kv_lines.size();
+    send_kv(R"({"op":"open","request_id":303,"request":{"ids":)" + FormatIntArray(stp2) +
+            R"(,"max_tokens":2,"temperature":0,"stop_ids":[],"cache_control":"bypass"}})");
+    prefill_all(303, stp2.size());
+    send_kv(R"({"op":"step","request_ids":[303]})");
+    const auto stop2_cold = CollectTokens(kv_lines, stop2c_start);
+    CHECK(stop2_cached.size() == 2 && stop2_cached == stop2_cold);
+
+    // Scenario D: Explicit mid-decode close captures decoded KV-valid tokens.
+    const std::vector<int> mp1 = {6, 10, 14, 18, 22};
+    const size_t mid_start = kv_lines.size();
+    send_kv(R"({"op":"open","request_id":401,"request":{"ids":)" + FormatIntArray(mp1) +
+            R"(,"max_tokens":10,"temperature":0,"stop_ids":[]}})");
+    prefill_all(401, mp1.size());
+    send_kv(R"({"op":"step","request_ids":[401]})");
+    send_kv(R"({"op":"step","request_ids":[401]})");
+    send_kv(R"({"op":"close","request_id":401})");
+    const auto mid_toks = CollectTokens(kv_lines, mid_start);
+    CHECK(mid_toks.size() == 3);
+
+    std::vector<int> mp2 = mp1;
+    mp2.insert(mp2.end(), mid_toks.begin(), mid_toks.end());
+    mp2.push_back(81);
+    const size_t mid2_start = kv_lines.size();
+    send_kv(R"({"op":"open","request_id":402,"request":{"ids":)" + FormatIntArray(mp2) +
+            R"(,"max_tokens":2,"temperature":0,"stop_ids":[]}})");
+    CHECK(FindOpenedCachedTokens(kv_lines, mid2_start) == 7);
+    prefill_all(402, mp2.size());
+    send_kv(R"({"op":"step","request_ids":[402]})");
+    const auto mid2_cached = CollectTokens(kv_lines, mid2_start);
+
+    const size_t mid2c_start = kv_lines.size();
+    send_kv(R"({"op":"open","request_id":403,"request":{"ids":)" + FormatIntArray(mp2) +
+            R"(,"max_tokens":2,"temperature":0,"stop_ids":[],"cache_control":"bypass"}})");
+    prefill_all(403, mp2.size());
+    send_kv(R"({"op":"step","request_ids":[403]})");
+    const auto mid2_cold = CollectTokens(kv_lines, mid2c_start);
+    CHECK(mid2_cached.size() == 2 && mid2_cached == mid2_cold);
+
+    // Scenario E: cache_control="bypass" skips turn-end capture completely.
+    const std::vector<int> bp1 = {9, 13, 17, 21, 25};
+    const size_t byp_start = kv_lines.size();
+    send_kv(R"({"op":"open","request_id":501,"request":{"ids":)" + FormatIntArray(bp1) +
+            R"(,"max_tokens":3,"temperature":0,"stop_ids":[],"cache_control":"bypass"}})");
+    prefill_all(501, bp1.size());
+    send_kv(R"({"op":"step","request_ids":[501]})");
+    send_kv(R"({"op":"step","request_ids":[501]})");
+    const auto byp_toks = CollectTokens(kv_lines, byp_start);
+    CHECK(byp_toks.size() == 3);
+
+    std::vector<int> bp2 = bp1;
+    bp2.insert(bp2.end(), byp_toks.begin(), byp_toks.end());
+    bp2.push_back(91);
+    const size_t byp2_start = kv_lines.size();
+    send_kv(R"({"op":"open","request_id":502,"request":{"ids":)" + FormatIntArray(bp2) +
+            R"(,"max_tokens":1,"temperature":0}})");
+    CHECK(FindOpenedCachedTokens(kv_lines, byp2_start) == 0);
+    send_kv(R"({"op":"close","request_id":502})");
+
+    // Scenario F: Tenant isolation on turn-end snapshot (different tenant must see cached_tokens == 0).
+    const size_t iso_start = kv_lines.size();
+    send_kv(R"({"op":"open","request_id":601,"request":{"ids":)" + FormatIntArray(p2) +
+            R"(,"max_tokens":1,"temperature":0,"tenant":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}})");
+    CHECK(FindOpenedCachedTokens(kv_lines, iso_start) == 0);
+    send_kv(R"({"op":"close","request_id":601})");
+
+    // MG-C1 Regression: sampling penalties (presence, frequency, repetition, and penalty_prompt continuations)
+    // must initialize RequestPenalties with vocab instead of writing into an unallocated counts_ vector.
+    const std::vector<int> pen_prompt = {1, 5, 9, 13, 17, 5, 9};
+    const std::vector<std::string> pen_cases = {
+        R"("presence_penalty":1.5)",
+        R"("frequency_penalty":1.2)",
+        R"("repetition_penalty":1.8)",
+        R"("presence_penalty":0.8,"frequency_penalty":0.6,"repetition_penalty":1.4,"penalty_prompt":0)",
+        R"("presence_penalty":0.8,"frequency_penalty":0.6,"repetition_penalty":1.4,"penalty_prompt":3)",
+    };
+    int pen_id = 700;
+    for (const auto& pen_opts : pen_cases) {
+      ++pen_id;
+      const size_t p_start = kv_lines.size();
+      send_kv(R"({"op":"open","request_id":)" + std::to_string(pen_id) + R"(,"request":{"ids":)" +
+              FormatIntArray(pen_prompt) + R"(,"max_tokens":3,"temperature":0,"stop_ids":[],)" + pen_opts +
+              R"(,"cache_control":"bypass"}})");
+      prefill_all(pen_id, pen_prompt.size());
+      send_kv(R"({"op":"step","request_ids":[)" + std::to_string(pen_id) + "]}");
+      send_kv(R"({"op":"step","request_ids":[)" + std::to_string(pen_id) + "]}");
+      const auto toks = CollectTokens(kv_lines, p_start);
+      CHECK(toks.size() == 3);
+      for (int t : toks) CHECK(t >= 0 && t < 250);
+    }
+
+    send_kv(R"({"op":"shutdown"})");
+    CHECK(vt.serve_stop(kv_srv, &kv_exit) == CRUCIBLE_OK);
+    CHECK(kv_exit == 0);
   }
 
   fs::remove_all(tmp);

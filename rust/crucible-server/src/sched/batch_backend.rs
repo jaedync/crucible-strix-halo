@@ -12,11 +12,10 @@ use super::clock::{Clock, SystemClock};
 use super::error::{SchedError, SchedResult};
 use super::job::SchedJob;
 use super::lines::{self, int_of, LineSink, StderrSink};
-use super::link::{EngineLink, SubprocessLink};
+use super::link::{stop_cause, EngineLink, SubprocessLink};
 use super::memory_fit::{self, MemoryFit};
-use super::scheduler::{
-    interleave_passes, prefill_interleave_capacity_every, INTERLEAVE_MIN_ROWS, MODEL_LAYERS, PASS_EVENTS,
-};
+use super::prefill_adapt;
+use super::scheduler::{interleave_passes, INTERLEAVE_MIN_ROWS, MODEL_LAYERS};
 use super::sync::{lock, Event};
 use crate::error::{ApiError, Res};
 use crate::request::{Request, MTP_WINDOW};
@@ -82,41 +81,22 @@ pub struct BatchOptions {
     pub timings: Option<BatchTimings>,
 }
 
-pub(super) fn interleave_event_capacity(base: usize, every: i64, layers: i64) -> usize {
+pub(super) fn interleave_event_capacity(base: usize, every: i64, layers: i64, pass_events: usize) -> usize {
     if every <= 0 {
         return base;
     }
-    base.max(32 + PASS_EVENTS * interleave_passes(every, layers))
+    base.max(32 + pass_events * interleave_passes(every, layers))
 }
 
-fn apply_prefix_admission(
-    batch: &mut Batch,
-    check: &ReadyCheck,
-    options: &BatchOptions,
-    shared: &Shared,
-    exact_mode: bool,
-) {
-    let (prefix_grid, prefix_min_cut) = shared.config().policy().prefix_admission_plan(
-        options.conversation_cache_mib,
-        batch.kv_pool_op,
-        check.streams,
-        check.prefill_rows,
-        exact_mode,
-    );
-    batch.prefix_grid = prefix_grid;
-    batch.prefix_min_cut = prefix_min_cut;
-}
-
-fn apply_prefill_interleave(batch: &mut Batch, check: &ReadyCheck, options: &BatchOptions, shared: &Shared) {
-    batch.prefill_interleave = if check.prefill_interleave { options.prefill_interleave } else { 0 };
-    batch.interleave_min_rows = options.interleave_min_rows;
+fn apply_interleave_event_capacity(shared: &Shared, batch: &Batch) {
     if batch.prefill_interleave != 0 {
+        let every = match batch.adapt_floor() {
+            0 => batch.prefill_interleave,
+            _ => prefill_adapt::capacity_every(batch.prefill_interleave),
+        };
         let mut cfg = shared.config_mut();
-        cfg.event_capacity = interleave_event_capacity(
-            cfg.event_capacity,
-            prefill_interleave_capacity_every(batch.prefill_interleave),
-            cfg.model.layers,
-        );
+        let layers = cfg.model.layers;
+        cfg.event_capacity = interleave_event_capacity(cfg.event_capacity, every, layers, batch.pass_event_budget());
     }
 }
 
@@ -169,10 +149,28 @@ pub struct Plan {
     pub expected_contexts: Vec<i64>,
     pub event_capacity: usize,
     pub pack_enter: usize,
+    pub prefill_adapt: i64,
 }
 
 fn binary(value: Option<i64>) -> bool {
     value.is_none_or(|v| v == 0 || v == 1)
+}
+
+fn env_setting(o: &BatchOptions, name: &str) -> String {
+    match &o.environ {
+        Some(env) => env.get(name).cloned().unwrap_or_default(),
+        None => std::env::var(name).unwrap_or_default(),
+    }
+}
+
+fn prefill_adapt_setting(o: &BatchOptions) -> SchedResult<i64> {
+    match prefill_adapt::parse_floor(&env_setting(o, prefill_adapt::ENV)) {
+        Some(rows) => Ok(rows),
+        None => {
+            let text = "CRUCIBLE_PREFILL_ADAPT is 0 or a multiple of 128 rows within 512..2048.";
+            Err(SchedError::value(text))
+        }
+    }
 }
 
 /// The checks and the option list of BatchedEngineBackend.__init__, in the Python order (ValueError texts).
@@ -229,11 +227,9 @@ pub fn plan(o: &BatchOptions) -> SchedResult<Plan> {
     if !(0..=4096).contains(&o.interleave_min_rows) {
         return bad("Use interleave minimum rows within 0..4096.");
     }
-    let event_capacity = if o.prefill_interleave != 0 {
-        32 + PASS_EVENTS * interleave_passes(prefill_interleave_capacity_every(o.prefill_interleave), MODEL_LAYERS)
-    } else {
-        32
-    };
+    let prefill_adapt = prefill_adapt_setting(o)?;
+    let pass_events = spec_span_rows(&env_setting(o, "CRUCIBLE_SPEC_SPAN")) + 1;
+    let event_capacity = interleave_event_capacity(32, o.prefill_interleave, MODEL_LAYERS, pass_events);
     if o.fit != "auto" && o.fit != "off" {
         return bad("Use the memory fit auto or off.");
     }
@@ -320,6 +316,7 @@ pub fn plan(o: &BatchOptions) -> SchedResult<Plan> {
     check_lookup(o.lookup)?;
     Ok(Plan {
         engine_options: options,
+        prefill_adapt,
         expected_contexts: expected,
         event_capacity,
         pack_enter: if o.packed_op == "verify_step" { super::scheduler::PACK_ENTER } else { 3 },
@@ -634,16 +631,27 @@ impl BatchedEngineBackend {
         batch.kv_pool_op = shared.config().kv_pool_op;
         batch.kv_pool_release_op = shared.config().kv_pool_release_op;
         let exact_mode = environ.get("CRUCIBLE_EXACT").is_some_and(|v| v == "1");
-        apply_prefix_admission(&mut batch, &check, &options, &shared, exact_mode);
+        let (prefix_grid, prefix_min_cut) = shared.config().policy().prefix_admission_plan(
+            options.conversation_cache_mib,
+            batch.kv_pool_op,
+            check.streams,
+            check.prefill_rows,
+            exact_mode,
+        );
+        batch.prefix_grid = prefix_grid;
+        batch.prefix_min_cut = prefix_min_cut;
         batch.prefill_batch_op = check.prefill_batch;
         batch.prefill_batch_rows = check.prefill_batch_rows;
         batch.streams = check.streams;
         batch.output_timeout = options.output_timeout;
         batch.packed_op = options.packed_op.clone();
         batch.pack_enter = plan.pack_enter;
-        apply_prefill_interleave(&mut batch, &check, &options, &shared);
         batch.packed_rows = environ.get("CRUCIBLE_PACKED_ROWS").cloned().unwrap_or_default();
         batch.spec_span = spec_span_rows(environ.get("CRUCIBLE_SPEC_SPAN").map(String::as_str).unwrap_or(""));
+        batch.prefill_interleave = if check.prefill_interleave { options.prefill_interleave } else { 0 };
+        batch.prefill_adapt = plan.prefill_adapt;
+        batch.interleave_min_rows = options.interleave_min_rows;
+        apply_interleave_event_capacity(&shared, &batch);
         batch.state_disk = check.state_disk;
         batch.stage_job = check.stage_job;
         if batch.kv_pool_op {
@@ -785,7 +793,7 @@ pub fn batch_submit(
 }
 
 /// BatchedEngineBackend.continue_with on the shared state.
-pub(super) fn batch_continue(
+pub fn batch_continue(
     shared: &Shared,
     job: &Arc<SchedJob>,
     ids: &[i64],
@@ -838,7 +846,11 @@ fn batch_submit_checked(
     gone: &mut dyn FnMut() -> bool,
 ) -> SchedResult<Arc<SchedJob>> {
     let request = batched_request(request)?;
-    let reservation = Reservation::new(shared, ids.len() as i64)?;
+    let reservation = if options.after.is_some() {
+        Reservation::for_continuation(shared, ids.len() as i64)?
+    } else {
+        Reservation::new(shared, ids.len() as i64)?
+    };
     let mut job = build_job(shared, ids, &request, options)?;
     if let Some(router) = &shared.pd {
         router.dispatch(&mut job, ids, &request, options, &mut || shared.closed.is_set() || gone())?;
@@ -853,7 +865,7 @@ fn batch_submit_checked(
 
 /// The choices of an n > 1 request as one queue entry: one leader and its siblings (fork.rs). They have the same prompt
 /// and options.
-pub(super) fn batch_submit_choices(
+pub fn batch_submit_choices(
     shared: &Shared,
     ids: &[i64],
     requests: &[Request],
@@ -918,7 +930,7 @@ fn work(shared: &Arc<Shared>, state: &Arc<Mutex<Batch>>, closer: &Closer) {
     if let Err(error) = result {
         if !shared.closed.is_set() {
             shared.emit(&lines::worker_error_line(&error));
-            shared.set_fatal(WORKER_FAILED);
+            stop_cause(shared, &error, WORKER_FAILED);
             if let Err(close_error) = closer.close() {
                 // Python lets this escape the thread (threading.excepthook prints it); the log keeps its type.
                 shared.emit(&lines::worker_error_line(&close_error));
@@ -976,6 +988,9 @@ impl Backend for BatchedEngineBackend {
     }
     fn fatal(&self) -> Value {
         self.shared.fatal().map(Value::Str).unwrap_or(Value::Null)
+    }
+    fn disk_progress_at(&self) -> f64 {
+        lock(&self.shared.watch).disk_progress_at
     }
     fn trace_since(&self, since: f64) -> Res<Value> {
         Ok(Value::List(self.shared.trace.since(since).iter().map(|e| Value::Dict(e.to_dict())).collect()))

@@ -12,6 +12,7 @@ use crate::pyjson::{self, Duplicates, LoadOptions};
 use crate::pystr;
 use crate::value::{Dict, Value};
 use regex::Regex;
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::LazyLock;
 
@@ -208,12 +209,14 @@ pub fn parse_parameters_loop(
     };
     let first = soft.as_ref().map_or(0, |s| s.len());
     let mut arguments = Dict::new();
+    let mut raws: HashMap<&str, &str> = HashMap::new();
+    let mut repeats = false;
     while !pystr::lstrip(&body[position..]).starts_with(form.close) {
         position += body[position..].len() - pystr::lstrip(&body[position..]).len();
         let Some((parameter_end, key)) = match_at(form.parameter, body, position) else {
             return Err(malformed("expected a parameter tag or function end.", "parameter_tag"));
         };
-        if arguments.contains_key(key) {
+        if strict && raws.contains_key(key) {
             return Err(malformed("parameter names must be unique.", "duplicate_parameter"));
         }
         let mut close = Scan::Off;
@@ -229,10 +232,20 @@ pub fn parse_parameters_loop(
         let Scan::At(close) = close else {
             return Err(malformed("a parameter end tag is missing.", "incomplete_call"));
         };
-        let property = dict_get(properties, key, &EMPTY_DICT)?;
-        let value = read(&body[parameter_end..close], property, schema, b, soft.as_deref_mut(), whole)?;
-        arguments.insert(key.to_string(), value);
+        let raw = &body[parameter_end..close];
         position = close + PARAMETER_CLOSE.len();
+        if let Some(earlier) = raws.insert(key, raw) {
+            // The model can close a long call with a parameter that it already wrote. The same text again adds
+            // nothing, so the call stays valid. Two texts for one name are a conflict that only the model can solve.
+            if earlier != raw {
+                return Err(malformed("parameter names must be unique.", "duplicate_parameter"));
+            }
+            repeats = true;
+            continue;
+        }
+        let property = dict_get(properties, key, &EMPTY_DICT)?;
+        let value = read(raw, property, schema, b, soft.as_deref_mut(), whole)?;
+        arguments.insert(key.to_string(), value);
     }
     let rest = &pystr::lstrip(&body[position..])[form.close.len()..];
     if !pystr::strip(rest).is_empty() {
@@ -241,6 +254,9 @@ pub fn parse_parameters_loop(
     // A parameter that already failed also fails the object; one code per cause.
     if !matches(&Value::Dict(arguments.clone()), schema, schema, b)? && soft.as_ref().is_none_or(|s| s.len() == first) {
         unchecked(&mut soft, "schema_mismatch", "arguments do not match the advertised object schema.")?;
+    }
+    if repeats {
+        unchecked(&mut soft, "duplicate_parameter", "parameter names must be unique.")?;
     }
     call_value(new_call_id(), name, &arguments)
 }
@@ -584,6 +600,16 @@ impl ToolOutput {
         )
     }
 
+    /// True when at least one tool-call delta has already been emitted to the stream.
+    pub fn streamed_calls_started(&self) -> bool {
+        self.stream.as_ref().is_some_and(|s| !s.calls.is_empty())
+    }
+
+    /// The prose content before any tool-call block.
+    pub fn content_prefix(&self) -> &str {
+        &self.content
+    }
+
     /// The message, its tool-call deltas and the finish reason. Output that does not parse as valid calls under the
     /// request's tool policy is the answer text. Err: an error that the original does not catch.
     pub fn finish(&mut self, reason: &str) -> ToolResult<(Value, Vec<Value>, String)> {
@@ -598,7 +624,7 @@ impl ToolOutput {
                 self.fallback = true;
                 self.invalid = Some(code.to_string());
                 // Deltas of a call already went out: the reason is "length", so clients do not run a cut call.
-                let started = self.stream.as_ref().is_some_and(|s| !s.calls.is_empty());
+                let started = self.streamed_calls_started();
                 let mut message = Dict::new();
                 message.insert("role".into(), Value::str("assistant"));
                 message.insert("content".into(), Value::Str(text));

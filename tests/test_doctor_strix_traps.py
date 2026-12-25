@@ -1,4 +1,4 @@
-"""Mocked unit tests for the 6 Strix Halo host-trap preflight checks in ./crucible doctor.
+"""Mocked unit tests for the Strix Halo host-trap preflight checks in ./crucible doctor.
 
 No GPU, no sudo, no real /proc, /sys, /tmp, or /dev/shm reads.
 """
@@ -250,6 +250,51 @@ class StrixHaloHostTrapsTest(unittest.TestCase):
         res = self._run(host)["acpi-profile"]
         self.assertEqual(res.status, "pass")
         self.assertEqual(res.detail, "performance")
+
+
+class GfxPipe1KernelTest(unittest.TestCase):
+    """The gfx pipe1 hang of Linux 7.3.0 to 7.3.10 and 7.4-rc on gfx1151 (ROCm/amdgpu#251)."""
+
+    def _row(self, release, kfd_gfx=110501, **machine):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            repo = make_repo(t)
+            host = wire(t, kfd_gfx=kfd_gfx, **machine)
+            if release is not None:
+                path = host.proc / "sys/kernel/osrelease"
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(release + "\n")
+            rows = [r for r in doctor.run_checks(host, settings_mod.build(repo, host)) if r.id == "gfx-pipe1"]
+            self.assertLessEqual(len(rows), 1)
+            return rows[0] if rows else None
+
+    def test_warns_on_each_affected_kernel(self):
+        for release in ("7.3.0", "7.3.0-12-generic", "7.3-rc5", "7.3.5-arch1-1", "7.3.9-300.fc45.x86_64",
+                        "7.3.10-2-cachyos", "7.4.0-rc1", "7.4.0-rc7-1-mainline", "7.4-rc4",
+                        "7.4.0-0.rc4.260112g1a2b3c.33.fc46.x86_64"):
+            with self.subTest(release=release):
+                row = self._row(release)
+                self.assertEqual(row.status, "warn")
+                self.assertIn(release, row.detail)
+                self.assertIn("https://github.com/ROCm/amdgpu/issues/251", row.fix)
+                self.assertIn("7.3.11", row.fix)
+                self.assertIn("7.2", row.fix)
+                self.assertEqual(row.blocks, ())
+
+    def test_passes_on_kernels_with_one_gfx_pipe(self):
+        for release in ("6.18.71-1-lts", "7.2.11-arch1-1", "7.2.15", "7.3.11-arch1-1", "7.3.12", "7.4.0-arch1-1",
+                        "7.4.0", "7.4.1-rc1", "7.30.1", "7.5.0-rc1"):
+            with self.subTest(release=release):
+                row = self._row(release)
+                self.assertEqual((row.status, row.fix), ("pass", ""))
+                self.assertIn(release, row.detail)
+
+    def test_gives_no_row_without_a_gfx1151_linux_kernel(self):
+        self.assertIsNone(self._row("7.3.5", kfd_gfx=110500))
+        self.assertIsNone(self._row("7.3.5", kfd_gfx=None))
+        self.assertIsNone(self._row("7.3.5", platform="darwin"))
+        self.assertIsNone(self._row(None))
+        self.assertIsNone(self._row("custom-kernel"))
 
 
 if __name__ == "__main__":

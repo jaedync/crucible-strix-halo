@@ -9,7 +9,7 @@ pub const PREFIXES: [&str; 3] =
     ["duplicate request field: ", "MTP cache allocation failed: ", "MTP cache initialization failed: "];
 
 /// KNOWN: the engine's fixed serve messages (sorted; generated from server/engine_messages.py v0.42.11).
-pub const KNOWN: [&str; 363] = [
+pub const KNOWN: [&str; 368] = [
     "--dflash is only supported on Qwen4 GPU builds",
     "--kv-cold-max-idle-seconds must be finite and nonnegative",
     "--kv-cold-max-idle-seconds needs idle contraction (--kv-idle-shrink-seconds above 0)",
@@ -32,6 +32,7 @@ pub const KNOWN: [&str; 363] = [
     "MTP cache is absent; restart prompt warmup before a nonzero MTP position",
     "MtpLeadWait: the lead is not the latest",
     "PD export requires single-request prefill",
+    "PD prompt MTP warmup exceeds slot MTP capacity",
     "PD prompt exceeds reserved capacity",
     "PD prompt has incompatible MTP history",
     "PD queue is disabled",
@@ -144,6 +145,8 @@ pub const KNOWN: [&str; 363] = [
     "constraint_vocab: the tokenizer file is not JSON",
     "conversation-cache-exact-retry must be 0 or 1",
     "core parts need more than 8 rows",
+    "decode_checkpoint_interval must be 0 or a multiple of 64",
+    "decode_checkpoint_interval requires unified paged KV",
     "dflash requires a directory path",
     "distribution has no finite positive mass",
     "draft selection must contain comma-separated integers",
@@ -161,6 +164,8 @@ pub const KNOWN: [&str; 363] = [
     "draft_q must be finite and in [0,1]",
     "dry_allowed_length must be in [1, 64]",
     "dry_base must be in [1, 4]",
+    "dry_min_distinct must be in [1, 64]",
+    "dry_min_matches must be in [1, 4]",
     "dry_multiplier must be in [0, 10]",
     "dry_penalty_cap must be in [0, 64]",
     "dry_range must be in [0, 8192]",
@@ -453,6 +458,10 @@ mod tests {
         assert_eq!(
             loggable(Some("engine returned wrong prefill_batch width")),
             "engine returned wrong prefill_batch width"
+        );
+        assert_eq!(
+            loggable(Some("PD prompt MTP warmup exceeds slot MTP capacity")),
+            "PD prompt MTP warmup exceeds slot MTP capacity"
         );
         let built = "context must be an integer in [1,524288] (a context above 262144 needs CRUCIBLE_ROPE_MODE=yarn:F or auto:F with 262144*F >= ctx)";
         assert_eq!(loggable(Some(built)), built);

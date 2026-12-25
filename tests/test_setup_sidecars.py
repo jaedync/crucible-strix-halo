@@ -134,8 +134,11 @@ class AbliteratedModelsTest(Sidecars):
         code, host, out = self.setup("--yes", "--model", "nemochonk", "--abliterated", "yes")
         self.assertEqual(code, 0, out)
         source = sidecars.ABLATIONS["nemochonk"].source
+        trunk = sidecars.TRUNK
         self.assertEqual(host.http.downloads, [
-            f"https://huggingface.co/{source.repo}/resolve/{source.revision}/{f.path}" for f in source.files])
+            *[f"https://huggingface.co/{source.repo}/resolve/{source.revision}/{f.path}" for f in source.files],
+            *[f"https://huggingface.co/{trunk.repo}/resolve/{trunk.revision}/{f.path}" for f in trunk.files],
+        ])
         self.assertFalse((self.repo / ".venv").exists())
         file = self.data / "ablation" / source.folder / "abliteration_edit.safetensors"
         self.assertEqual(file.read_bytes(), BODY[file.name])
@@ -144,7 +147,9 @@ class AbliteratedModelsTest(Sidecars):
         self.assertEqual(argv[argv.index("--ablate") + 1], str(file))
         self.assertNotIn("--ablate-mode", argv)  # the default of the server: stock for every other request
         self.assertIn(f"--ablate {file}", self.serve())
+        self.assertIn("--trunk", self.serve())
         self.assertTrue(self.config()["abliterated"])
+        self.assertEqual(self.config()["nemo_trunk"], "full-k54")
         self.assertEqual(self.leftovers(), [])
 
     def test_each_qwen4_pack_gets_its_own_converted_file(self):
@@ -166,7 +171,13 @@ class AbliteratedModelsTest(Sidecars):
     def test_off_by_default_and_a_second_run_keeps_the_choice(self):
         for alias in ("nemochonk", "qwen4", "qwen4-5.05"):
             code, host, out = self.setup("--yes", "--model", alias)
-            self.assertEqual((code, host.http.downloads), (0, []), out)
+            want_dl = (
+                [f"https://huggingface.co/{sidecars.TRUNK.repo}/resolve/{sidecars.TRUNK.revision}/{f.path}"
+                 for f in sidecars.TRUNK.files]
+                if alias == "nemochonk"
+                else []
+            )
+            self.assertEqual((code, host.http.downloads), (0, want_dl), out)
             self.assertNotIn("--ablate", self.serve())
         self.assertEqual(self.setup("--yes", "--model", "nemochonk", "--abliterated", "yes")[0], 0)
         code, host, out = self.setup("--yes")
@@ -312,21 +323,31 @@ class TrunkTest(Sidecars):
         for flag in ("--trunk", "--ablate"):
             self.assertIn(flag, self.serve())
 
-    def test_stock_is_the_default_and_another_model_refuses_full_k54(self):
-        self.assertEqual(self.setup("--yes", "--model", "nemochonk")[0], 0)
+    def test_full_k54_is_the_default_and_another_model_refuses_full_k54(self):
+        code, host, out = self.setup("--yes", "--model", "nemochonk")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.config()["nemo_trunk"], "full-k54")
+        self.assertIn("--trunk", self.serve())
+        self.assertEqual(self.setup("--yes", "--model", "nemochonk", "--nemo-trunk", "stock")[0], 0)
+        self.assertEqual(self.config()["nemo_trunk"], "stock")
+        self.assertNotIn("--trunk", self.serve())
+        self.assertEqual(self.setup("--yes")[0], 0)
         self.assertEqual(self.config()["nemo_trunk"], "stock")
         self.assertNotIn("--trunk", self.serve())
         for alias in ("qwen4", "flash-next", "none"):
             with self.assertRaises(ValueError) as caught:
                 self.build(model=alias, nemo_trunk="full-k54")
             self.assertIn("nemochonk only", str(caught.exception))
-            self.build(model=alias, nemo_trunk="stock")
+            self.assertEqual(self.build(model=alias, nemo_trunk="stock").nemo_trunk, "stock")
         self.setup("--yes", "--model", "nemochonk", "--nemo-trunk", "full-k54")
         self.assertEqual(self.build(model="qwen4").nemo_trunk, "stock")
+        self.assertEqual(self.setup("--yes", "--model", "none")[0], 0)
+        self.assertEqual(self.config()["nemo_trunk"], "stock")
+        self.assertEqual(self.build(model="nemochonk").nemo_trunk, "full-k54")
 
     def test_the_question_is_for_nemochonk_and_repeats_until_it_has_an_answer(self):
         class Keyed(FakePrompt):
-            answers_ = ["yes", "full-k54"]
+            answers_ = ["yes", "stock"]
 
             def __call__(self, question, default=""):
                 self.asked.append(question)
@@ -335,13 +356,49 @@ class TrunkTest(Sidecars):
         code, host, out = self.ask("--model", "nemochonk", prompt=prompt)
         self.assertEqual(code, 0, out)
         self.assertEqual(prompt.asked.count(options.TRUNK_QUESTION), 2)
-        for word in ("GB", "8.5%", "27%", "Mistral 5"):
+        for word in ("default full-k54", "GB", "8.5%", "27%", "Mistral 5"):
             self.assertIn(word, out)
-        self.assertEqual(self.config()["nemo_trunk"], "full-k54")
+        self.assertEqual(self.config()["nemo_trunk"], "stock")
         prompt = FakePrompt()
         self.ask("--model", "nemochonk", prompt=prompt)
         self.assertNotIn(options.TRUNK_QUESTION, prompt.asked)
+        self.assertEqual(self.config()["nemo_trunk"], "stock")
+
+    def test_interactive_enter_selects_full_k54_default(self):
+        prompt = FakePrompt()
+        code, host, out = self.ask("--model", "nemochonk", prompt=prompt)
+        self.assertEqual(code, 0, out)
+        self.assertIn(options.TRUNK_QUESTION, prompt.asked)
         self.assertEqual(self.config()["nemo_trunk"], "full-k54")
+        self.assertIn("--trunk", self.serve())
+
+    def test_legacy_nemochonk_config_without_nemo_trunk_preserves_stock(self):
+        # Fresh install defaults to full-k54.
+        self.assertEqual(self.build(model="nemochonk").nemo_trunk, "full-k54")
+
+        # Legacy v0.52.0..v0.54.0 config.json saved {"model": "nemochonk"} without a nemo_trunk key.
+        make_snapshot(hub_of({"HOME": str(self.t / "home")}), "nemochonk")
+        (self.repo / ".crucible").mkdir(exist_ok=True)
+        (self.repo / ".crucible/config.json").write_text(json.dumps({"model": "nemochonk", "no_state_dir": True}))
+        host = self.host()
+        s = self.build(host)
+        self.assertEqual(s.nemo_trunk, "stock")
+        self.assertFalse(s.full_trunk)
+        self.assertEqual(doctor.start_failures(host, s), [])
+        self.assertEqual(doctor.for_start(host, s, check_file=self.t / "legacy-check.json"), 0)
+        _, argv = launch.server_command(s)
+        self.assertNotIn("--trunk", argv)
+
+        # Interactive setup on the legacy config still prompts with default full-k54.
+        prompt = FakePrompt()
+        code, _, out = self.ask("--model", "nemochonk", prompt=prompt)
+        self.assertEqual(code, 0, out)
+        self.assertIn(options.TRUNK_QUESTION, prompt.asked)
+        self.assertEqual(self.config()["nemo_trunk"], "full-k54")
+
+        # Switching from "none" to "nemochonk" still defaults to full-k54.
+        (self.repo / ".crucible/config.json").write_text(json.dumps({"model": "none", "nemo_trunk": "stock"}))
+        self.assertEqual(self.build(model="nemochonk").nemo_trunk, "full-k54")
 
     def test_the_doctor_names_a_missing_or_short_trunk(self):
         self.assertEqual(self.setup("--yes", "--nemo-trunk", "full-k54")[0], 0)

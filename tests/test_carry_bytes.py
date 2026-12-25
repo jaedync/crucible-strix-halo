@@ -1,11 +1,15 @@
-"""An earlier change: the carry tail of a slot checkpoint (kCarryBytes, engine/serve/batched_serve.h) must hold
-exactly one MTP carry (BatchMtpSlots::Carry). batched_serve.h compiles only on the HIP host, so this test reads the
-source: one constant sizes both, and a static_assert ties them where kCarryBytes is defined."""
+"""An earlier change: the carry tail of a slot checkpoint (kCarryBytes, engine/serve/batch_prefix_cache.h) must hold
+exactly one MTP carry (BatchMtpSlots::Carry, engine/serve/batch_mtp_slots.h). These headers compile only on the HIP
+host, so this test reads the source: one constant sizes both, and a static_assert ties them where kCarryBytes is
+defined."""
 from pathlib import Path
 import re
 import unittest
 
-SOURCE = (Path(__file__).resolve().parents[1] / "engine/serve/batched_serve.h").read_text(encoding="utf-8")
+SERVE = Path(__file__).resolve().parents[1] / "engine/serve"
+SOURCE = "\n".join((SERVE / name).read_text(encoding="utf-8") for name in
+                   ("batch_mtp_slots.h", "batch_prefix_cache.h", "batch_spec_decoder.h", "batch_spec_warmup.h",
+                    "batch_spec_propose.h", "batch_spec_accept.h"))
 
 
 class CarryBytesTest(unittest.TestCase):

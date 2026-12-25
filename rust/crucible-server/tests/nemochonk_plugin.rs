@@ -94,10 +94,10 @@ fn admission_counts_the_draft_cache_even_when_speculation_is_off() {
     for bad in ["", "2", "true", " 1", "01"] {
         assert!(parse_exact_env(Some(OsStr::new(bad))).is_err(), "expected error for CRUCIBLE_EXACT={bad:?}");
     }
-    assert_eq!(resident_bytes_for(1 << 20, true, false).unwrap(), 68_040_439_040);
-    assert_eq!(resident_bytes_for(1 << 20, false, false).unwrap(), 60_785_914_560);
-    assert_eq!(resident_bytes_for(1 << 20, true, true).unwrap(), 71_933_318_400);
-    assert_eq!(resident_bytes_for(1 << 20, false, true).unwrap(), 64_678_793_920);
+    assert_eq!(resident_bytes_for(1 << 20, true, false).unwrap(), 71_261_664_512);
+    assert_eq!(resident_bytes_for(1 << 20, false, false).unwrap(), 68_727_468_736);
+    assert_eq!(resident_bytes_for(1 << 20, true, true).unwrap(), 75_305_587_968);
+    assert_eq!(resident_bytes_for(1 << 20, false, true).unwrap(), 72_771_392_192);
     assert_eq!(resident_bytes_for(2, false, false).unwrap() - resident_bytes_for(1, false, false).unwrap(), 6_440);
     assert_eq!(resident_bytes(2).unwrap() - resident_bytes(1).unwrap(), 6_440);
     for bad in [0, -1, (1 << 20) + 1, i64::MAX] {
@@ -110,22 +110,23 @@ fn admission_counts_the_draft_cache_even_when_speculation_is_off() {
     assert!(admit(&host(128, 128), 1, i64::MAX, 0).is_err());
     assert!(admit(&host(128, 128), 1, -1, 0).is_err());
     // An explicit lower host reserve is allowed. The plugin receives this value too.
-    admit(&host(96, 65), 1 << 20, 1024, 0).unwrap();
+    admit(&host(96, 66), 1 << 20, 1024, 0).unwrap();
     let packed_text = AdmissionMode { exact: false, vision: false };
     let exact_text = AdmissionMode { exact: true, vision: false };
     let packed_vision = AdmissionMode { exact: false, vision: true };
-    // Exact mode still refuses 65 GiB free with 1 GiB reserve + 2 GiB cache; default mode fits.
-    assert!(admit_layout_for(&host(96, 65), 1 << 20, 1, false, 1024, 2048, exact_text).is_err());
-    assert!(admit_layout_for(&host(96, 65), 1 << 20, 1, false, 1024, 2048, packed_text).is_ok());
-    // Default mode with vision (+3.63 GiB) refuses 63 GiB free + 1 GiB reserve + 2 GiB cache and admits 65 GiB.
-    assert!(admit_layout_for(&host(96, 63), 1 << 20, 1, false, 1024, 2048, packed_vision).is_err());
-    assert!(admit_layout_for(&host(96, 65), 1 << 20, 1, false, 1024, 2048, packed_vision).is_ok());
+    // Exact mode still refuses 68 GiB free with 1 GiB reserve + 2 GiB cache; default mode fits.
+    assert!(admit_layout_for(&host(96, 68), 1 << 20, 1, false, 1024, 2048, exact_text).is_err());
+    assert!(admit_layout_for(&host(96, 68), 1 << 20, 1, false, 1024, 2048, packed_text).is_ok());
+    // Default mode with vision (+3.77 GiB) refuses 70 GiB free + 1 GiB reserve + 2 GiB cache and admits 72 GiB.
+    assert!(admit_layout_for(&host(96, 70), 1 << 20, 1, false, 1024, 2048, packed_vision).is_err());
+    assert!(admit_layout_for(&host(96, 72), 1 << 20, 1, false, 1024, 2048, packed_vision).is_ok());
     // Issue #143 part 3 + Unified dynamic paged KV: 8 x 212,992 on a 128 GB host (~115 GiB MemAvailable)
     // shares one pooled KV slab across streams without static per-slot KV duplication. Packed mode
-    // admits with a 55 GiB reserve while uncompressed exact mode (CRUCIBLE_EXACT=1) refuses accurately.
-    let host_128_55g = host(128, 115);
-    assert!(admit_layout_for(&host_128_55g, 212_992, 8, true, 55 * 1024, 2048, packed_text).is_ok());
-    assert!(admit_layout_for(&host_128_55g, 212_992, 8, true, 55 * 1024, 2048, exact_text).is_err());
+    // (including 16K workspace + native_prefill=all) admits with a 50 GiB reserve while uncompressed
+    // exact mode (CRUCIBLE_EXACT=1) refuses accurately.
+    let host_128_50g = host(128, 115);
+    assert!(admit_layout_for(&host_128_50g, 212_992, 8, true, 50 * 1024, 2048, packed_text).is_ok());
+    assert!(admit_layout_for(&host_128_50g, 212_992, 8, true, 50 * 1024, 2048, exact_text).is_err());
 }
 
 #[test]
@@ -162,10 +163,10 @@ fn all_slots_share_weights_and_unified_kv_pool_with_o1_peer_state() {
 #[test]
 fn admission_excludes_cma_pages_and_fails_closed_on_bad_meminfo() {
     use crucible_server::cli::nemochonk::host_from_meminfo;
-    let base = "MemTotal: 100663296 kB\nMemAvailable: 83886080 kB\n";
+    let base = "MemTotal: 100663296 kB\nMemAvailable: 88080384 kB\n";
     admit(&host_from_meminfo(base).unwrap(), 1 << 20, 16384, 0).unwrap();
     let host = host_from_meminfo(&format!("{base}CmaFree: 9437184 kB\n")).unwrap();
-    assert_eq!(host.mem_available_kb, Some(71 << 20));
+    assert_eq!(host.mem_available_kb, Some(75 << 20));
     assert!(admit(&host, 1 << 20, 16384, 0).is_err());
     for bad in ["x kB", "9 KiB", "9 kB x", "18446744073709551615 kB"] {
         assert!(host_from_meminfo(&format!("{base}CmaFree: {bad}\n")).is_err());
@@ -183,10 +184,10 @@ fn admission_credits_gpu_reclaim_pool_at_start() {
     let base = "MemTotal: 100663296 kB\nMemFree: 10485760 kB\nMemAvailable: 41943040 kB\nCached: 2097152 kB\n";
     let before = host_from_meminfo(base).unwrap();
     assert_eq!(before.mem_available_kb, Some(40 << 20));
-    assert!(admit(&before, 1 << 20, 16384, 0).is_err());
+    assert!(admit(&before, 1 << 20, 12288, 0).is_err());
     let host = host_from_meminfo(&format!("{base}GPUActive: 1024 kB\nGPUReclaim: 41943040 kB\n")).unwrap();
     assert_eq!(host.mem_available_kb, Some(80 << 20));
-    assert!(admit(&host, 1 << 20, 16384, 0).is_ok());
+    assert!(admit(&host, 1 << 20, 12288, 0).is_ok());
     // CMA is still subtracted.
     let host = host_from_meminfo(&format!("{base}CmaFree: 9437184 kB\nGPUReclaim: 41943040 kB\n")).unwrap();
     assert_eq!(host.mem_available_kb, Some(71 << 20));
@@ -488,6 +489,28 @@ fn native_chat_ids_stop_and_utf8_stream_match_tekken() {
     }
     assert_eq!(text, "[THINK]🐬[/THINK]Hello");
     assert_eq!(t.decode(&ids).unwrap(), text);
+    // A call that the model wrote with no tools: the next prompt has the same IDs, also with a cache mark on the reply.
+    let mut request = chat("").unwrap();
+    let message = |role: &str, text: &str| {
+        crucible_chat::Value::Dict(crucible_server::dict! {"role" => role, "content" => text})
+    };
+    request.messages = vec![message("user", &"Look at the log. ".repeat(40))];
+    let mut state = t.encode(&request).unwrap();
+    let ids = [21424, 9, 3745, 32, 1719, 2];
+    let content = [21424, 3745, 1719].map(|id| t.decode(&[id]).unwrap()).concat();
+    let reply = message("assistant", &content);
+    // The response calls remember_output only for a tokenizer that has it.
+    assert!(t.has("remember_output"));
+    t.remember_output(&ids, &reply).unwrap();
+    state.extend(&ids[..5]);
+    request.messages.extend([reply, message("user", "Continue.")]);
+    request.cache_breakpoints = vec![crucible_server::request::CacheBreakpoint::Message(1)];
+    let next = t.encode(&request).unwrap();
+    assert!(next.starts_with(&state), "{state:?}\n{next:?}");
+    // The engine has a checkpoint at each 64 tokens.
+    assert_eq!(t.cache_breakpoint_tokens(&request, &next).unwrap(), [(state.len() / 64 * 64) as i64]);
+    request.cache_control = "bypass".into();
+    assert!(!t.encode(&request).unwrap().contains(&9));
 }
 
 /// Uses the production batch-v1 bridge linked to the synthetic C++ backend from test_serve.cc.

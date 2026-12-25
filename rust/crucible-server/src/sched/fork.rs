@@ -3,7 +3,7 @@
 //! of the leader's slot (`fork_from`). A parked sibling holds no slot, no pages and no token reservation, so two groups
 //! cannot wait for each other. Every sibling that cannot fork opens as an ordinary request on the cached prefix.
 use super::backend::Shared;
-use super::batch::Batch;
+use super::batch::{Batch, PausedJob};
 use super::error::SchedResult;
 use super::job::SchedJob;
 use super::lines::int_of;
@@ -13,11 +13,11 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Weak};
 
 enum Leader {
-    /// It has no first token yet.
+    /// It has no first token yet: it waits, prefills, or paused in its prompt.
     Coming,
     /// Its slot is at the end of the prompt.
     Fresh(u64),
-    /// It ended, paused or decoded, or the engine cannot fork.
+    /// It ended, decoded or paused after a token, or the engine cannot fork.
     Passed,
 }
 
@@ -102,7 +102,8 @@ impl Batch {
             let fresh = entry.count == 1 && entry.already_emitted == 0 && !entry.stepped && entry.held.is_none();
             return if fresh && self.forks(&leader) { Leader::Fresh(*id) } else { Leader::Passed };
         }
-        if self.waiting.iter().any(|job| Arc::ptr_eq(job, &leader)) {
+        let in_prompt = |pj: &PausedJob| Arc::ptr_eq(&pj.job, &leader) && pj.generated_tokens.is_empty();
+        if self.waiting.iter().any(|job| Arc::ptr_eq(job, &leader)) || self.paused.iter().any(in_prompt) {
             Leader::Coming
         } else {
             Leader::Passed

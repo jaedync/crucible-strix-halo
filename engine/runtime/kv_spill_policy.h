@@ -161,6 +161,18 @@ bool WaitForAdmissionSpills(KvPagePool& pool, nemochonk::KvPageSpillStore& store
   return drained;
 }
 
+// Gives each finished write back to the pool. The ledger then raises the daily count to the count of all engines on the
+// state folder, so running engines share one daily limit.
+template<class Admission>
+void CompleteSpills(KvPagePool& pool, Admission& admission, std::vector<nemochonk::CompletedSpill> done, PoolClock clock) {
+  for (auto& spill : done) {
+    if (spill.is_gdp || spill.page_id == kInvalidPageId) pool.CompleteAuxiliarySpill(spill.aux_ticket, spill.succeeded);
+    else admission.CompleteSpill(spill.page_id, spill.succeeded, clock);
+    // After the completion: it adds the bytes of this write, which the ledger has too.
+    if (spill.day_writes.day) pool.RestoreDailyWrittenBytes(spill.day_writes.day, spill.day_writes.bytes);
+  }
+}
+
 // A slow disk must not turn a clean stop into an unbounded sweep. Finish accepted jobs, but
 // stop adding work at the first closed gate, after 1,024 pages, or after two seconds.
 template<class Enqueue, class Drain>

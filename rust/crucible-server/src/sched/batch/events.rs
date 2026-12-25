@@ -284,8 +284,13 @@ impl Batch {
     }
 
     /// server/batch_backend.py: _speculative
+    pub(super) fn job_speculative(job: &SchedJob) -> bool {
+        job.spec() > 0 && job.max_tokens() > 1
+    }
+
+    /// server/batch_backend.py: _speculative
     pub(super) fn speculative(entry: &LiveRequest) -> bool {
-        entry.job.spec() > 0 && entry.job.max_tokens() > 1
+        Self::job_speculative(&entry.job)
     }
 
     /// server/batch_backend.py: _count_rounds. One decode round per request that a step or pass served.
@@ -494,7 +499,9 @@ impl Batch {
         self.deliver(&job, stamped)
     }
 
-    fn publish_paused(&mut self, id: u64, mono: f64) -> SchedResult<()> {
+    /// ended: the leases that end in this pass. The engine publishes them before it takes pages for the other rows, so
+    /// their pages are gone too, and this job waits for a later end.
+    fn publish_paused(&mut self, id: u64, mono: f64, ended: u64) -> SchedResult<()> {
         // Mid-generation LIFO pause: keep the client SchedJob open (SSE keepalive continues)
         // and move this lease into `self.paused` for transparent FIFO resume with zero lost tokens.
         let entry = self.active.shift_remove(&id).ok_or_else(|| key_error("batch_backend.py: active.pop"))?;
@@ -506,6 +513,10 @@ impl Batch {
         self.kv_pool_blocked = true;
         // The preemption took the slot of a hold too. An answer now opens a new request with a reservation.
         entry.job.set_held(false);
+        let room = if Self::job_speculative(&entry.job) { self.pass_event_budget() } else { 3 };
+        let paused_since = entry.paused_since.or_else(|| {
+            (entry.job.events.qsize() + room > entry.job.events.maxsize()).then_some(mono)
+        });
         let orig_max = entry.already_emitted + entry.effective_max_tokens();
         let orig_id = entry.original_request_id.unwrap_or(id);
         let pj = PausedJob {
@@ -515,9 +526,10 @@ impl Batch {
             generated_tokens: entry.generated_tokens,
             paused_at: mono,
             paused_count: entry.paused_count.saturating_add(1),
-            paused_epoch: self.completion_epoch,
+            paused_epoch: self.completion_epoch.saturating_add(ended),
             original_request_id: orig_id,
             paused_generation: entry.generation,
+            paused_since,
         };
         self.insert_paused(pj);
         self.sync_count();
@@ -604,6 +616,10 @@ impl Batch {
                 entry.job.set_held(true);
             }
         }
+        let mut ends: Vec<u64> = finished.iter().chain(dead.iter()).copied().collect();
+        ends.sort_unstable();
+        ends.dedup();
+        let mut paused = false;
         for event in events {
             let id = as_id(event.get("request_id")).ok_or_else(|| key_error("batch_backend.py: _publish"))?;
             let kind = str_of(&event, "event").unwrap_or_default();
@@ -614,18 +630,29 @@ impl Batch {
             match kind {
                 "opened" => self.publish_opened(id, &event, mono)?,
                 "token" => self.publish_token(id, event, mono)?,
-                "held" => self.entry_mut(id)?.held = Some(mono),
-                "paused" => self.publish_paused(id, mono)?,
+                "held" => {
+                    let room = if Self::speculative(self.entry(id)?) { self.pass_event_budget() } else { 3 };
+                    let entry = self.entry_mut(id)?;
+                    entry.held = Some(mono);
+                    if entry.paused_since.is_none()
+                        && entry.job.events.qsize() + room > entry.job.events.maxsize()
+                    {
+                        entry.paused_since = Some(mono);
+                    }
+                }
+                "paused" => {
+                    self.publish_paused(id, mono, ends.len() as u64)?;
+                    paused = true;
+                }
                 "error" => self.publish_error(id, &event, mono)?,
                 _ => self.publish_done(id, event, mono)?,
             }
         }
-        let mut ends: Vec<u64> = finished.iter().chain(dead.iter()).copied().collect();
-        ends.sort_unstable();
-        ends.dedup();
         for id in ends {
             self.release(id)?;
         }
+        // The pool took a lease with the pages of these ends already free, so it stays full until a later end.
+        self.kv_pool_blocked |= paused;
         Ok(())
     }
 

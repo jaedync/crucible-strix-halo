@@ -7,6 +7,8 @@ use crate::cli::memory_fit;
 use crate::cli::startup::{Call, R};
 use crate::rope::ROPE_NATIVE_POSITIONS;
 
+mod family_golden;
+
 #[test]
 fn replay_off_and_glm_prefix_reuse_skip_tool_tail_jobs_by_default() {
     assert_eq!(extend_tool_tails(None, 0, true), Ok(false));
@@ -453,14 +455,18 @@ struct SpyStartup {
     write_budget: Option<i64>,
     backend_log_prefix_cache: Option<bool>,
     backend_paged_kv_pool: Option<bool>,
+    tokenizer_reuses_pieces: Option<bool>,
     backend_session_replay: Option<bool>,
     vision_family: Option<String>,
     vision_max_pixels: Option<i64>,
     service_has_vision: Option<bool>,
     service_max_body_mib: Option<i64>,
+    service_extend_tool_tails: Option<bool>,
     host_memory: Option<super::super::uma_fit::HostMemory>,
     home: Option<String>,
     env_extra: std::collections::HashMap<String, String>,
+    serve_error: Option<crate::cli::startup::Raised>,
+    closed_objs: Vec<&'static str>,
 }
 
 impl SpyStartup {
@@ -478,14 +484,18 @@ impl SpyStartup {
             write_budget: None,
             backend_log_prefix_cache: None,
             backend_paged_kv_pool: None,
+            tokenizer_reuses_pieces: None,
             backend_session_replay: None,
             vision_family: None,
             vision_max_pixels: None,
             service_has_vision: None,
             service_max_body_mib: None,
+            service_extend_tool_tails: None,
             host_memory: None,
             home: None,
             env_extra: std::collections::HashMap::new(),
+            serve_error: None,
+            closed_objs: Vec::new(),
         }
     }
 
@@ -534,7 +544,10 @@ impl Startup for SpyStartup {
     fn restore_stop(&mut self, _old: &Self::Obj) -> R<()> { Ok(()) }
     fn draft_capture(&mut self, _call: Call<Self::Obj>) -> R<Self::Obj> { Ok("cap") }
     fn capture_mode(&mut self, _capture: &Self::Obj) -> R<String> { Ok("counts".into()) }
-    fn tokenizer(&mut self, _call: Call<Self::Obj>) -> R<Self::Obj> { Ok("tok") }
+    fn tokenizer(&mut self, call: Call<Self::Obj>) -> R<Self::Obj> {
+        self.tokenizer_reuses_pieces = Some(super::super::native_tokenizer::pieces::reuse_in(&call));
+        Ok("tok")
+    }
     fn serial_backend(&mut self, call: Call<Self::Obj>) -> R<Self::Obj> { self.batched_backend(call) }
     fn batched_backend(&mut self, call: Call<Self::Obj>) -> R<Self::Obj> {
         let int = |v: Option<&A<Self::Obj>>| match v { Some(A::V(Value::Int(n))) => Some(*n), _ => None };
@@ -585,6 +598,9 @@ impl Startup for SpyStartup {
         if let Some(A::V(Value::Int(b))) = call.get("max_body_mib") {
             self.service_max_body_mib = Some(*b);
         }
+        if let Some(A::V(Value::Bool(v))) = call.get("extend_tool_tails") {
+            self.service_extend_tool_tails = Some(*v);
+        }
         Ok("service")
     }
     fn handler_for(&mut self, _service: &Self::Obj) -> R<Self::Obj> { Ok("handler") }
@@ -599,9 +615,17 @@ impl Startup for SpyStartup {
     fn watch_target(&mut self, _backend: &Self::Obj, _server: &Self::Obj) -> Arc<dyn super::super::sd_notify::WatchTarget> {
         Arc::new(SpyWatch)
     }
-    fn serve_forever(&mut self, _server: &Self::Obj) -> R<()> { Ok(()) }
+    fn serve_forever(&mut self, _server: &Self::Obj) -> R<()> {
+        match self.serve_error.take() {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    }
     fn server_close(&mut self, _server: &Self::Obj) -> R<()> { Ok(()) }
-    fn close(&mut self, _obj: &Self::Obj) -> R<()> { Ok(()) }
+    fn close(&mut self, obj: &Self::Obj) -> R<()> {
+        self.closed_objs.push(*obj);
+        Ok(())
+    }
 }
 
 fn startup_options(extra: &[&str], env: &[(&str, &str)]) -> SpyStartup {
@@ -1868,6 +1892,39 @@ fn deepseek_and_glm_zero_cache_thread_paged_kv_pool_to_batch_backend() {
 }
 
 #[test]
+fn the_tokenizer_reuses_pieces_where_the_engine_can_continue_a_conversation() {
+    const QWEN4: &str = r#"{"model_type":"qwen4_moe","hidden_size":2048}"#;
+    const DSV41: &str = r#"{"model_type":"deepseek_v41","text_config":{"model_type":"deepseek_v41_text"}}"#;
+    const GLM5: &str = r#"{"model_type":"glm5_next","text_config":{"model_type":"glm5_next_text"}}"#;
+    const MUSE: &str = r#"{"model_type":"muse_glimmer","text_config":{"model_type":"muse_glimmer_text"}}"#;
+    const INKLING: &str = r#"{"model_type":"inkling2_loop","eos_token_id":200006}"#;
+    let off: &[&str] = &["--conversation-cache-mib", "0"];
+    // (family, config, options, the paged pool is on without host snapshots, pieces)
+    for (tag, cfg, extra, pool_only, pieces) in [
+        ("flashnext", r#"{"model_type":"qwen4_exp"}"#, &[] as &[&str], true, true),
+        ("qwen4", QWEN4, &[], true, true),
+        ("qwen4-serial", QWEN4, &["--serial"], false, true),
+        ("qwen4-serial-off", QWEN4, &["--serial", "--conversation-cache-mib", "0"], false, false),
+        ("dsv41", DSV41, off, true, true),
+        ("glm5", GLM5, off, true, true),
+        ("muse", MUSE, &[], false, true),
+        ("muse-off", MUSE, off, false, false),
+        ("inkling", INKLING, &[], false, true),
+        ("inkling-off", INKLING, off, false, false),
+        ("hy4", r#"{"model_type":"hy_v4_flash"}"#, &[], false, false),
+    ] {
+        let dir = Scratch::new(&format!("pieces-{tag}"));
+        std::fs::write(dir.0.join("config.json"), cfg).unwrap();
+        let mut argv = vec!["crucible".into(), dir.0.to_string_lossy().into_owned(), "--no-update-check".into()];
+        argv.extend(extra.iter().map(|s| s.to_string()));
+        let mut spy = SpyStartup::new(argv);
+        assert_eq!(main(&mut spy), Flow::Return(0), "{tag}: {}", spy.stderr);
+        assert_eq!(spy.cache_mib == Some(0) && spy.backend_paged_kv_pool == Some(true), pool_only, "{tag}");
+        assert_eq!(spy.tokenizer_reuses_pieces, Some(pieces), "{tag}");
+    }
+}
+
+#[test]
 fn muse_glimmer_dflash_tree_caps_streams_at_8() {
     let dir = Scratch::new("mg-dflash-tree-cap");
     std::fs::write(
@@ -2207,4 +2264,187 @@ fn prefill_checkpoint_interval_cli_validation_and_forwarding() {
         ]);
         assert_eq!(main(&mut spy_np), Flow::Exit(2), "{tag} non-paged should fail");
     }
+}
+
+#[test]
+fn plugin_families_skip_extend_tool_tails_by_default_and_inkling_defaults_cache_and_replay_on() {
+    use super::super::uma_fit::{HostMemory, MemoryClass};
+
+    let host_128 = HostMemory {
+        mem_total_kb: Some(125 << 20),
+        mem_available_kb: Some(120 << 20),
+        hard_cap_kb: None,
+        kfd_gfx: vec!["gfx1151".into()],
+        class: MemoryClass::Full128G,
+    };
+
+    // All plugin families with cache_tail=false keep extend_tool_tails off by default
+    // and still allow explicit --extend-tool-tails 1 when session replay is active.
+    assert_eq!(extend_tool_tails(None, 1, FamilyId::NemoChonk.caps().default_extend_tool_tails), Ok(false));
+    assert_eq!(extend_tool_tails(Some(1), 1, FamilyId::NemoChonk.caps().default_extend_tool_tails), Ok(true));
+
+    for (tag, cfg) in [
+        ("dsv41", r#"{"model_type":"deepseek_v41","text_config":{"model_type":"deepseek_v41_text"}}"#),
+        ("glm", r#"{"model_type":"glm5_next"}"#),
+        ("muse", r#"{"model_type":"muse_glimmer","text_config":{"model_type":"muse_glimmer_text"}}"#),
+        ("inkling", r#"{"model_type":"inkling2_loop","eos_token_id":200006}"#),
+    ] {
+        let dir = Scratch::new(&format!("plugin-tail-{tag}"));
+        std::fs::write(dir.0.join("config.json"), cfg).unwrap();
+        let ckpt = dir.0.to_string_lossy().into_owned();
+
+        let argv = ["crucible", "--offline", "--no-state-dir", "--no-vision", &ckpt].map(String::from);
+        let prepared = super::super::zero_config::prepare_serve_with(
+            &argv,
+            None,
+            &host_128,
+            &Default::default(),
+            &Default::default(),
+        )
+        .unwrap();
+        let mut spy = SpyStartup::new(prepared.argv).with_host_memory(host_128.clone());
+        assert_eq!(main(&mut spy), Flow::Return(0), "{tag} default failed: {}", spy.stderr);
+        assert_eq!(spy.service_extend_tool_tails, Some(false), "{tag} must disable extend_tool_tails by default");
+        if tag == "inkling" {
+            assert_eq!(spy.cache_mib, Some(OTHER_BATCH_CACHE_MIB), "Inkling 128 GB default conversation cache");
+            assert_eq!(spy.backend_session_replay, Some(true), "a conversation cache turns session_replay on");
+        }
+
+        // Explicit --extend-tool-tails 1 remains supported whenever a conversation cache / replay is active.
+        let explicit_argv =
+            ["crucible", "--offline", "--no-state-dir", "--no-vision", &ckpt, "--extend-tool-tails", "1"]
+                .map(String::from);
+        let prepared_on = super::super::zero_config::prepare_serve_with(
+            &explicit_argv,
+            None,
+            &host_128,
+            &Default::default(),
+            &Default::default(),
+        )
+        .unwrap();
+        let mut spy_on = SpyStartup::new(prepared_on.argv).with_host_memory(host_128.clone());
+        assert_eq!(main(&mut spy_on), Flow::Return(0), "{tag} explicit --extend-tool-tails 1 failed: {}", spy_on.stderr);
+        assert_eq!(spy_on.service_extend_tool_tails, Some(true), "{tag} must honor explicit --extend-tool-tails 1");
+    }
+
+    // Inkling with --no-auto-fit has the same defaults. An explicit 0 turns the cache and session replay off.
+    let ink = Scratch::new("inkling-no-auto-fit-cache");
+    std::fs::write(ink.0.join("config.json"), r#"{"model_type":"inkling2_loop","eos_token_id":200006}"#).unwrap();
+    let ink_s = ink.0.to_string_lossy().into_owned();
+    for (explicit, mib) in [(None, OTHER_BATCH_CACHE_MIB), (Some("0"), 0)] {
+        let mut argv = ["crucible", "--offline", "--no-state-dir", "--no-auto-fit", &ink_s].map(String::from).to_vec();
+        argv.extend(explicit.iter().flat_map(|v| ["--conversation-cache-mib".to_string(), v.to_string()]));
+        let prepared = super::super::zero_config::prepare_serve_with(
+            &argv,
+            None,
+            &host_128,
+            &Default::default(),
+            &Default::default(),
+        )
+        .unwrap();
+        let mut spy = SpyStartup::new(prepared.argv).with_host_memory(host_128.clone());
+        assert_eq!(main(&mut spy), Flow::Return(0), "inkling --no-auto-fit failed: {}", spy.stderr);
+        assert_eq!(spy.cache_mib, Some(mib));
+        assert_eq!(spy.backend_session_replay, Some(mib != 0));
+        assert_eq!(spy.service_extend_tool_tails, Some(false));
+    }
+}
+
+#[test]
+fn direct_crucible_server_inkling_start_defaults_cache_and_replay_on() {
+    // Direct `crucible-server serve <inkling>` bypasses zero_config::prepare_serve_with.
+    let ink = Scratch::new("direct-inkling-cache");
+    std::fs::write(ink.0.join("config.json"), r#"{"model_type":"inkling2_loop","eos_token_id":200006}"#).unwrap();
+    let ink_s = ink.0.to_string_lossy().into_owned();
+    let mut spy = SpyStartup::new(vec!["crucible".into(), ink_s, "--no-update-check".into()]);
+    assert_eq!(main(&mut spy), Flow::Return(0), "direct inkling start failed: {}", spy.stderr);
+    assert_eq!(spy.cache_mib, Some(OTHER_BATCH_CACHE_MIB));
+    assert_eq!(spy.backend_session_replay, Some(true));
+    assert_eq!(spy.service_extend_tool_tails, Some(false), "direct Inkling start must keep extend_tool_tails off");
+}
+
+#[test]
+fn extend_tool_tails_defaults_off_on_unified_paged_kv_and_respects_overrides() {
+    let qsa_cases: &[(&str, &str)] = &[
+        ("qwen4_moe", r#"{"model_type":"qwen4_moe","hidden_size":2048}"#),
+        ("qwen4_dense", r#"{"model_type":"qwen4","hidden_size":2048}"#),
+        ("flashnext", r#"{"model_type":"qwen4_exp"}"#),
+    ];
+    for &(tag, cfg) in qsa_cases {
+        let dir = Scratch::new(&format!("ext-tool-tails-{tag}"));
+        std::fs::write(dir.0.join("config.json"), cfg).unwrap();
+        let ckpt = dir.0.to_string_lossy().into_owned();
+
+        // Default unified paged KV: session replay stays on, extend_tool_tails defaults off.
+        let mut spy_default = SpyStartup::new(vec![
+            "crucible".into(), ckpt.clone(), "--no-update-check".into(), "--no-vision".into(),
+        ]);
+        assert_eq!(main(&mut spy_default), Flow::Return(0), "{tag} default failed: {}", spy_default.stderr);
+        assert_eq!(spy_default.backend_paged_kv_pool, Some(true), "{tag} expected paged KV");
+        assert_eq!(spy_default.backend_session_replay, Some(true), "{tag} expected session replay");
+        assert_eq!(
+            spy_default.service_extend_tool_tails,
+            Some(false),
+            "{tag} unified paged KV must default extend_tool_tails off"
+        );
+
+        // Explicit --extend-tool-tails 1 still works as an opt-in override on unified paged KV.
+        let mut spy_opt_in = SpyStartup::new(vec![
+            "crucible".into(), ckpt.clone(), "--no-update-check".into(), "--no-vision".into(),
+            "--extend-tool-tails".into(), "1".into(),
+        ]);
+        assert_eq!(main(&mut spy_opt_in), Flow::Return(0), "{tag} opt-in failed: {}", spy_opt_in.stderr);
+        assert_eq!(spy_opt_in.backend_paged_kv_pool, Some(true), "{tag} opt-in expected paged KV");
+        assert_eq!(
+            spy_opt_in.service_extend_tool_tails,
+            Some(true),
+            "{tag} explicit --extend-tool-tails 1 must override unified paged default"
+        );
+    }
+
+    // Unpaged QSA cache (--short-streams > 0 with --conversation-cache-mib > 0) keeps extend_tool_tails on by default.
+    let unpaged_dir = Scratch::new("ext-tool-tails-qsa-unpaged");
+    std::fs::write(unpaged_dir.0.join("config.json"), r#"{"model_type":"qwen4_moe","hidden_size":2048}"#).unwrap();
+    let ckpt = unpaged_dir.0.to_string_lossy().into_owned();
+
+    let mut spy_unpaged = SpyStartup::new(vec![
+        "crucible".into(), ckpt.clone(), "--no-update-check".into(), "--no-vision".into(),
+        "--streams".into(), "2".into(), "--short-streams".into(), "1".into(),
+        "--short-ctx".into(), "4096".into(), "--conversation-cache-mib".into(), "2048".into(),
+    ]);
+    assert_eq!(main(&mut spy_unpaged), Flow::Return(0), "unpaged default failed: {}", spy_unpaged.stderr);
+    assert_eq!(spy_unpaged.backend_paged_kv_pool, Some(false));
+    assert_eq!(spy_unpaged.backend_session_replay, Some(true));
+    assert_eq!(
+        spy_unpaged.service_extend_tool_tails,
+        Some(true),
+        "unpaged QSA cache must keep extend_tool_tails enabled by default"
+    );
+
+    let mut spy_unpaged_off = SpyStartup::new(vec![
+        "crucible".into(), ckpt, "--no-update-check".into(), "--no-vision".into(),
+        "--streams".into(), "2".into(), "--short-streams".into(), "1".into(),
+        "--short-ctx".into(), "4096".into(), "--conversation-cache-mib".into(), "2048".into(),
+        "--extend-tool-tails".into(), "0".into(),
+    ]);
+    assert_eq!(main(&mut spy_unpaged_off), Flow::Return(0), "unpaged off failed: {}", spy_unpaged_off.stderr);
+    assert_eq!(spy_unpaged_off.service_extend_tool_tails, Some(false));
+}
+
+#[test]
+fn uma_cli_01_serve_forever_panic_exits_nonzero_and_closes_backend() {
+    let dir = Scratch::new("uma-cli-01-accept-panic");
+    std::fs::write(dir.0.join("config.json"), r#"{"model_type":"qwen4_moe","hidden_size":2048}"#).unwrap();
+    let mut spy = SpyStartup::new(vec![
+        "crucible".into(),
+        dir.0.to_string_lossy().into_owned(),
+        "--no-update-check".into(),
+    ]);
+    spy.serve_error = Some(crate::cli::startup::Raised::native(
+        "RuntimeError",
+        "the HTTP listener thread panicked",
+    ));
+    assert_eq!(main(&mut spy), Flow::Return(1), "stderr={}", spy.stderr);
+    assert!(spy.stderr.contains("the HTTP listener thread panicked"), "stderr={}", spy.stderr);
+    assert!(spy.closed_objs.contains(&"backend"), "backend must close on listener panic: {:?}", spy.closed_objs);
 }

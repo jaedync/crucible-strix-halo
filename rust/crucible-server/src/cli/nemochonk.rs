@@ -18,16 +18,22 @@ pub const PAGE_TOKENS: u64 = 64;
 const MIB: u64 = 1 << 20;
 // The payload totals 63,283,851,710 bytes. Without --vision, the plugin skips the vision tower and loads MTP.
 // Exact mode (CRUCIBLE_EXACT=1) keeps uncompressed BF16 projections and 8-bit UE8M0 expert scales.
-// Default mode packs trunk projections to Q4/Q5/Q6/Q8 (2,964,176,256 B), keeps remaining arenas
+// Default mode packs trunk projections to Q4/Q5/Q6/Q8 (2,986,884,480 B), keeps remaining arenas
 // (48,323,761,408 B), packs lossless 2-bit UE8M0 scales into 102 x 8 MiB slabs (855,638,016 B),
 // and adds filters (4,325,376 B), tiles (113,246,208 B), and the head screen (429,023,296 B).
-// Vision (--vision) adds 3,339,231,232 bytes of BF16 tower weights plus 528 MiB dedicated workspace.
+// Vision (--vision) adds 3,339,231,232 bytes of BF16 tower weights plus kVisionWorkspaceBytes
+// ((528 MiB) + (16384 - 4096) * (3072 + 1) * 4 = 704,692,224 B at NEMOCHONK_PREFILL_16K=ON).
 const TEXT_AND_MTP: u64 = 59_944_695_040;
-const PACKED_TEXT_AND_MTP: u64 = 52_690_170_560;
+const PACKED_TEXT_AND_MTP: u64 = 52_712_878_784;
+// Mirrors trunk::NativePrefillReservation in engine/model/nemochonk/trunk_pack.h (1280 + 3200 = 4480 MiB).
+pub const NATIVE_PREFILL_MX8_OVERLAY: u64 = 1280 * MIB;
+pub const NATIVE_PREFILL_BF16_OVERLAY: u64 = 3200 * MIB;
+pub const NATIVE_PREFILL_ALL_OVERLAY: u64 = NATIVE_PREFILL_MX8_OVERLAY + NATIVE_PREFILL_BF16_OVERLAY;
 pub const VISION_WEIGHTS: u64 = 3_339_231_232;
-pub const VISION_WORKSPACE: u64 = 528 * MIB;
+pub const VISION_WORKSPACE: u64 = 528 * MIB + (16_384 - 4_096) * (3_072 + 1) * 4;
 const POINTERS: u64 = 475_136;
-const WORKSPACE: u64 = 1280 * MIB; // Covers sizeof(Workspace) + kBank + gpu::kSnapshots (< 1280 MiB per forward.h:73).
+// Matches kWorkspaceBudget + (256ULL<<20) = (1024 + 3072 + 256) MiB at kPromptRows = 16384 (schema.h, weights.h:108).
+const WORKSPACE: u64 = 4352 * MIB;
 const DSA_ROWS: u64 = 8 * (528 + 132) + (1024 + 132); // FP8 target, BF16 draft, FP8 index per layer.
 const PAGES_PER_SEGMENT: u64 = 1024;
 pub const PAGE_BUDGET_BYTES: u64 = PAGE_TOKENS * (DSA_ROWS + 4); // 64 * 6,440 = 412,160 B per unified KV page.
@@ -255,14 +261,67 @@ pub fn exact_mode() -> Result<bool, String> {
     parse_exact_env(std::env::var_os("CRUCIBLE_EXACT").as_deref())
 }
 
-pub fn resident_bytes_for(ctx: i64, exact: bool, vision: bool) -> Result<u64, String> {
+fn parse_native_prefill_value(opt: &str) -> Result<u64, String> {
+    match opt {
+        "native_prefill=off" => Ok(0),
+        "native_prefill" | "native_prefill=all" | "native_prefill=fp32_gdp" => Ok(NATIVE_PREFILL_ALL_OVERLAY),
+        "native_prefill=mx8" => Ok(NATIVE_PREFILL_MX8_OVERLAY),
+        "native_prefill=bf16" => Ok(NATIVE_PREFILL_BF16_OVERLAY),
+        _ => Err("invalid CRUCIBLE_NEMO_TRUNK native_prefill option".into()),
+    }
+}
+
+/// Parse native prefill overlay reservation bytes from CRUCIBLE_NEMO_TRUNK, mirroring trunk::ParseOption.
+pub fn parse_native_prefill_overlay(spec: Option<&std::ffi::OsStr>, exact: bool) -> Result<u64, String> {
+    let Some(raw) = spec else {
+        return Ok(if exact { 0 } else { NATIVE_PREFILL_ALL_OVERLAY });
+    };
+    let sv = raw.to_str().ok_or("invalid UTF-8 in CRUCIBLE_NEMO_TRUNK")?;
+    if sv.is_empty() {
+        return Err("empty CRUCIBLE_NEMO_TRUNK".into());
+    }
+    if exact {
+        return Err("CRUCIBLE_NEMO_TRUNK requires non-exact inference".into());
+    }
+    if sv == "native_prefill" || sv.starts_with("native_prefill=") {
+        return parse_native_prefill_value(sv);
+    }
+    if let Some(comma) = sv.rfind(',') {
+        let right = &sv[comma + 1..];
+        if right == "native_prefill" || right.starts_with("native_prefill=") {
+            if comma == 0 {
+                return Err("empty CRUCIBLE_NEMO_TRUNK directory or option".into());
+            }
+            return parse_native_prefill_value(right);
+        }
+    }
+    Ok(NATIVE_PREFILL_ALL_OVERLAY)
+}
+
+pub fn native_prefill_overlay_bytes(exact: bool) -> Result<u64, String> {
+    parse_native_prefill_overlay(std::env::var_os("CRUCIBLE_NEMO_TRUNK").as_deref(), exact)
+}
+
+pub fn resident_bytes_for_with_overlay(
+    ctx: i64,
+    exact: bool,
+    vision: bool,
+    native_overlay: u64,
+) -> Result<u64, String> {
     if !(1..=MAX_CONTEXT).contains(&ctx) {
         return Err(format!("NemoChonk needs --ctx in 1..={MAX_CONTEXT}."));
     }
-    let weights = if exact { TEXT_AND_MTP } else { PACKED_TEXT_AND_MTP };
+    if exact && native_overlay != 0 {
+        return Err("CRUCIBLE_NEMO_TRUNK requires non-exact inference".into());
+    }
+    let weights = (if exact { TEXT_AND_MTP } else { PACKED_TEXT_AND_MTP }) + native_overlay;
     // The bound above keeps both operations within u64. The DSA scratch uses one f32 per position.
     let base = weights + POINTERS + WORKSPACE + DSA_SCRATCH + (DSA_ROWS + 4) * ctx as u64;
     Ok(if vision { base + VISION_WEIGHTS + VISION_WORKSPACE } else { base })
+}
+
+pub fn resident_bytes_for(ctx: i64, exact: bool, vision: bool) -> Result<u64, String> {
+    resident_bytes_for_with_overlay(ctx, exact, vision, native_prefill_overlay_bytes(exact)?)
 }
 
 pub fn resident_bytes_with_vision(ctx: i64, vision: bool) -> Result<u64, String> {
@@ -344,7 +403,7 @@ pub fn unified_kv_pool_pages(
 ) -> Result<u64, String> {
     let pages = (ctx.max(0) as u64).div_ceil(PAGE_TOKENS);
     let segments = pages.div_ceil(PAGES_PER_SEGMENT);
-    let fit = Admission { host, ctx, resume, reserve_mib, cache_mib, min_segments: segments, dflash: None };
+    let fit = Admission { host, ctx, resume, reserve_mib, cache_mib, min_segments: segments, dflash: None, native_overlay: None };
     let (need, available) = fit.check(streams, mode)?;
     Ok((available - need.total() + need.kv) / PAGE_BUDGET_BYTES)
 }
@@ -361,7 +420,7 @@ pub fn admit_layout_for(
     cache_mib: i64,
     mode: AdmissionMode,
 ) -> Result<u64, String> {
-    let fit = Admission { host, ctx, resume, reserve_mib, cache_mib, min_segments: 0, dflash: None };
+    let fit = Admission { host, ctx, resume, reserve_mib, cache_mib, min_segments: 0, dflash: None, native_overlay: None };
     fit.check(streams, mode).map(|(need, _)| need.device())
 }
 
@@ -373,6 +432,7 @@ struct Admission<'a> {
     cache_mib: i64,
     min_segments: u64,
     dflash: Option<DFlashBudget>,
+    native_overlay: Option<u64>,
 }
 
 impl Admission<'_> {
@@ -382,9 +442,14 @@ impl Admission<'_> {
             return Err("--conversation-cache-mib must be in [0,131072] MiB".into());
         }
         let ctx = self.ctx;
-        let base = resident_bytes_for(ctx, mode.exact, mode.vision)?;
+        let native_overlay = match self.native_overlay {
+            Some(v) => v,
+            None => native_prefill_overlay_bytes(mode.exact)?,
+        };
+        let base = resident_bytes_for_with_overlay(ctx, mode.exact, mode.vision, native_overlay)?;
         let df_weights = self.dflash.map_or(0, |d| d.weights_bytes);
         let weights = if mode.exact { TEXT_AND_MTP } else { PACKED_TEXT_AND_MTP }
+            + native_overlay
             + if mode.vision { VISION_WEIGHTS } else { 0 }
             + df_weights;
         // The base includes one context. Count any higher floor in the pool, not against available RAM.
@@ -517,11 +582,20 @@ pub fn auto_fit_streams(
     cache_mib: i64,
     mode: super::options::VisionMode,
 ) -> Result<(i64, u64, bool, bool), String> {
-    Admission { host, ctx, resume, reserve_mib, cache_mib, min_segments: 0, dflash: None }.select(None, mode)
+    Admission { host, ctx, resume, reserve_mib, cache_mib, min_segments: 0, dflash: None, native_overlay: None }.select(None, mode)
 }
 
 /// Apply the same allocation checks to the zero-config CLI and direct server starts.
 pub(super) fn preflight(root: &Path, args: &Args, host: &HostMemory) -> Result<Layout, String> {
+    preflight_with_trunk_env(root, args, host, std::env::var_os("CRUCIBLE_NEMO_TRUNK").as_deref())
+}
+
+fn preflight_with_trunk_env(
+    root: &Path,
+    args: &Args,
+    host: &HostMemory,
+    trunk_env: Option<&std::ffi::OsStr>,
+) -> Result<Layout, String> {
     let explicit_streams = args.int("streams");
     if let Some(s) = explicit_streams {
         check_streams(s)?;
@@ -597,7 +671,12 @@ pub(super) fn preflight(root: &Path, args: &Args, host: &HostMemory) -> Result<L
         mode => mode,
     };
     let (_, _, min_segments) = args.kv_pool_controls()?;
-    let fit = Admission { host, ctx, resume, reserve_mib: reserve, cache_mib: cache, min_segments, dflash };
+    let cli_trunk = args.str("trunk");
+    let effective_trunk = cli_trunk.as_deref().map(std::ffi::OsStr::new).or(trunk_env);
+    let native_overlay = Some(parse_native_prefill_overlay(effective_trunk, exact_mode()?)?);
+    let fit = Admission {
+        host, ctx, resume, reserve_mib: reserve, cache_mib: cache, min_segments, dflash, native_overlay,
+    };
     let (streams, device, vision, vision_degraded) = fit.select(explicit_streams, mode)?;
     check_snapshot(root)?;
     Ok(Layout { ctx, streams, reserve, device, vision, vision_degraded })
@@ -612,7 +691,7 @@ pub fn admit_for_vision_mode(
     cache_mib: i64,
     mode: super::options::VisionMode,
 ) -> Result<(u64, bool, bool), String> {
-    let fit = Admission { host, ctx, resume, reserve_mib, cache_mib, min_segments: 0, dflash: None };
+    let fit = Admission { host, ctx, resume, reserve_mib, cache_mib, min_segments: 0, dflash: None, native_overlay: None };
     let (_, device, vision, degraded) = fit.select(Some(streams), mode)?;
     Ok((device, vision, degraded))
 }
@@ -692,7 +771,7 @@ mod tests {
             cache_mib in 0i64..=12288, min_segments in 0u64..=256,
         ) {
             let host = host_gib(total, free);
-            let fit = Admission { host: &host, ctx, resume, reserve_mib, cache_mib, min_segments, dflash: None };
+            let fit = Admission { host: &host, ctx, resume, reserve_mib, cache_mib, min_segments, dflash: None, native_overlay: None };
             let exact = exact_mode().unwrap();
             let floor = if min_segments == 0 { 2 } else { min_segments };
             let minimum = (ctx as u64).div_ceil(65_536).max(floor) * 1024 * 412_160;
@@ -725,7 +804,7 @@ mod tests {
     #[test]
     fn default_floor_prices_two_segments_even_for_one_short_context() {
         let host = host_gib(128, 120);
-        let one = Admission { host: &host, ctx: 65_536, resume: false, reserve_mib: 1024, cache_mib: 0, min_segments: 1, dflash: None };
+        let one = Admission { host: &host, ctx: 65_536, resume: false, reserve_mib: 1024, cache_mib: 0, min_segments: 1, dflash: None, native_overlay: None };
         let default = Admission { min_segments: 0, ..one };
         let bytes = |plan: Admission<'_>| plan.select(Some(1), VisionMode::Off).unwrap().1;
         assert_eq!(bytes(default) - bytes(one), 1024 * 412_160);
@@ -737,7 +816,7 @@ mod tests {
         let context = 65_537;
         let raw = admit_layout(&host, context, 1, false, 1024, 0).unwrap();
         host.mem_available_kb = Some((raw + 1024 * MIB).div_ceil(1024));
-        let fit = Admission { host: &host, ctx: context, resume: false, reserve_mib: 1024, cache_mib: 0, min_segments: 1, dflash: None };
+        let fit = Admission { host: &host, ctx: context, resume: false, reserve_mib: 1024, cache_mib: 0, min_segments: 1, dflash: None, native_overlay: None };
         assert!(fit.select(Some(1), VisionMode::Off).is_err());
     }
 
@@ -767,8 +846,8 @@ mod tests {
             assert_eq!(dev - text_dev, VISION_WEIGHTS + VISION_WORKSPACE);
         }
 
-        // Tight host: text-only fits 63 GiB free + 1 GiB reserve + 2 GiB cache, but vision (+3.63 GiB) does not.
-        let tight = host_gib(96, 63);
+        // Tight host: text-only fits 70 GiB free + 1 GiB reserve + 2 GiB cache, but vision (+3.77 GiB) does not.
+        let tight = host_gib(96, 70);
         let (_, vision_auto, degraded_auto) =
             admit_for_vision_mode(&tight, MAX_CONTEXT, 1, false, 1024, DEFAULT_CACHE_MIB, VisionMode::Auto).unwrap();
         assert!(!vision_auto && degraded_auto, "Auto must degrade gracefully to text-only on tight UMA");
@@ -782,7 +861,7 @@ mod tests {
         assert!(!vision_off && !degraded_off);
 
         // Too tight even for text-only fails closed in Auto mode too.
-        let tiny = host_gib(96, 50);
+        let tiny = host_gib(96, 55);
         assert!(admit_for_vision_mode(&tiny, MAX_CONTEXT, 1, false, 1024, DEFAULT_CACHE_MIB, VisionMode::Auto).is_err());
     }
 
@@ -805,7 +884,7 @@ mod tests {
         let dir_s = dir.to_string_lossy().into_owned();
 
         // L1: explicit lower --admission-reserve-mib wins over --memory-reserve-gib.
-        let tight_for_12g = host_gib(96, 65);
+        let tight_for_12g = host_gib(96, 73);
         let args_adm = super::super::options::Args(
             parser
                 .parse_args(&[
@@ -831,10 +910,10 @@ mod tests {
         let err = preflight(&dir, &floor, &tight_for_12g).unwrap_err();
         assert!(err.contains("UMA memory fit refused"), "{err}");
         assert!(err.contains("shared KV pool (segment floor) 50.3 GiB"), "{err}");
-        assert!(err.contains("65.0 GiB budget"), "{err}");
+        assert!(err.contains("73.0 GiB budget"), "{err}");
 
         // M1: --vision-max-pixels or --max-body-mib > 64 on tight host fails UMA closed (does not degrade silently).
-        let tight_vis = host_gib(96, 63);
+        let tight_vis = host_gib(96, 70);
         for extra in [vec!["--vision-max-pixels", "1000000"], vec!["--max-body-mib", "128"]] {
             let mut raw = vec![
                 dir_s.clone(),
@@ -852,23 +931,23 @@ mod tests {
     }
 
     #[test]
-    fn unified_uma_sizing_unlocks_60gib_and_16_streams_at_1m_context_on_128gb() {
-        // 128 GB UMA host with 120 GiB free, 4 GiB reserve, 2 GiB GDP cache, packed weights.
+    fn unified_uma_sizing_unlocks_55gib_and_16_streams_at_1m_context_on_128gb() {
+        // 128 GB UMA host with 120 GiB free, 4 GiB reserve, 2 GiB GDP cache, packed weights + 16K workspace + native_prefill=all.
         let host_128 = host_gib(128, 120);
         let mode_text = AdmissionMode { exact: false, vision: false };
         let mode_vis = AdmissionMode { exact: false, vision: true };
 
-        // 1 stream text-only unlocks > 60 GiB (~10M+ token-positions).
+        // 1 stream text-only unlocks > 55 GiB (~9M+ token-positions) even with 16K workspace + lossless native_prefill ON.
         let pages_1 = unified_kv_pool_pages(&host_128, MAX_CONTEXT, 1, true, 4096, DEFAULT_CACHE_MIB, mode_text).unwrap();
         let bytes_1 = pages_1 * PAGE_BUDGET_BYTES;
-        assert!(bytes_1 >= 60 * (1u64 << 30), "expected >= 60 GiB KV pool, got {bytes_1}");
-        assert!(pages_1 * PAGE_TOKENS >= 10_000_000, "expected >= 10M token-positions, got {}", pages_1 * PAGE_TOKENS);
+        assert!(bytes_1 >= 55 * (1u64 << 30), "expected >= 55 GiB KV pool, got {bytes_1}");
+        assert!(pages_1 * PAGE_TOKENS >= 9_000_000, "expected >= 9M token-positions, got {}", pages_1 * PAGE_TOKENS);
 
         // 16 concurrent streams ALL fit at full 1M context without static per-slot KV waste!
         let pages_16 = unified_kv_pool_pages(&host_128, MAX_CONTEXT, 16, true, 4096, DEFAULT_CACHE_MIB, mode_text).unwrap();
-        assert!(pages_16 * PAGE_BUDGET_BYTES >= 55 * (1u64 << 30), "expected >= 55 GiB for 16 streams");
+        assert!(pages_16 * PAGE_BUDGET_BYTES >= 49 * (1u64 << 30), "expected >= 49 GiB for 16 streams");
         let pages_16_vis = unified_kv_pool_pages(&host_128, MAX_CONTEXT, 16, true, 4096, DEFAULT_CACHE_MIB, mode_vis).unwrap();
-        assert!(pages_16_vis * PAGE_BUDGET_BYTES >= 51 * (1u64 << 30), "expected >= 51 GiB for 16 streams + vision");
+        assert!(pages_16_vis * PAGE_BUDGET_BYTES >= 45 * (1u64 << 30), "expected >= 45 GiB for 16 streams + vision");
 
         // 17 streams is rejected cleanly.
         assert!(unified_kv_pool_pages(&host_128, MAX_CONTEXT, 17, true, 4096, DEFAULT_CACHE_MIB, mode_text).is_err());
@@ -890,8 +969,8 @@ mod tests {
         assert_eq!(s96, 4);
         assert!(v96 && !d96);
 
-        // Tight 96 GB host (63 GiB free) -> drops vision cleanly and fits multi-stream text-only!
-        let tight = host_gib(96, 63);
+        // Tight 96 GB host (70 GiB free) -> drops vision cleanly and fits multi-stream text-only!
+        let tight = host_gib(96, 70);
         let (st, _, vt, dt) =
             auto_fit_streams(&tight, MAX_CONTEXT, false, 1024, DEFAULT_CACHE_MIB, VisionMode::Auto).unwrap();
         assert!((1..=4).contains(&st));
@@ -969,7 +1048,7 @@ mod tests {
         // UMA delta matches weights + workspace + streams * kv_bytes_per_slot exactly.
         let host = host_gib(128, 120);
         let mode = AdmissionMode { exact: false, vision: false };
-        let base_adm = Admission { host: &host, ctx: 65_536, resume: false, reserve_mib: 4096, cache_mib: 0, min_segments: 2, dflash: None };
+        let base_adm = Admission { host: &host, ctx: 65_536, resume: false, reserve_mib: 4096, cache_mib: 0, min_segments: 2, dflash: None, native_overlay: None };
         let df_adm = Admission { dflash: Some(b_sh0wie), ..base_adm };
         let (need_base, _) = base_adm.check(4, mode).unwrap();
         let (need_df, _) = df_adm.check(4, mode).unwrap();
@@ -992,5 +1071,144 @@ mod tests {
         assert!(run_err(&["--dflash", &sh_s, "--dflash-tree"]).contains("params.json"));
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn workspace_and_vision_constants_match_cmake_and_cpp_headers() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let cmake = std::fs::read_to_string(root.join("CMakeLists.txt")).expect("read CMakeLists.txt");
+        let opt_line = cmake
+            .lines()
+            .find(|l| l.trim_start().starts_with("option(NEMOCHONK_PREFILL_16K "))
+            .expect("option(NEMOCHONK_PREFILL_16K ...) in CMakeLists.txt");
+        assert!(opt_line.trim_end().ends_with(" ON)"), "NEMOCHONK_PREFILL_16K must default to ON: {opt_line}");
+
+        let schema = std::fs::read_to_string(root.join("engine/model/nemochonk/schema.h")).expect("read schema.h");
+        assert!(schema.contains("inline constexpr int kPromptRows = 16384;"), "schema.h 16K kPromptRows drifted");
+        assert!(
+            schema.contains("inline constexpr auto kWorkspaceBudget = (1024ULL << 20) + (kPromptRows-4096)*256ULL*1024;"),
+            "schema.h kWorkspaceBudget formula drifted"
+        );
+        let weights = std::fs::read_to_string(root.join("engine/model/nemochonk/weights.h")).expect("read weights.h");
+        assert!(weights.contains("kWorkspaceBudget + (256ULL<<20)"), "weights.h workspace addend drifted");
+        let expected_workspace = (1024 * MIB) + (16_384 - 4_096) * 256 * 1024 + (256 * MIB);
+        assert_eq!(WORKSPACE, 4352 * MIB);
+        assert_eq!(WORKSPACE, expected_workspace);
+
+        let vis_hdr = std::fs::read_to_string(root.join("engine/model/nemochonk/vision_cache.h")).expect("read vision_cache.h");
+        assert!(
+            vis_hdr.contains("inline constexpr uint64_t kVisionWorkspaceBytes = (528ULL << 20) + (kPromptRows-4096ULL)*(kWidth+1)*4;"),
+            "vision_cache.h kVisionWorkspaceBytes formula drifted"
+        );
+        let expected_vision_ws = (528 * MIB) + (16_384 - 4_096) * (3_072 + 1) * 4;
+        assert_eq!(VISION_WORKSPACE, expected_vision_ws);
+
+        let release_sh = std::fs::read_to_string(root.join("tools/build_release_plugins.sh")).expect("read build_release_plugins.sh");
+        assert!(
+            !release_sh.contains("NEMOCHONK_PREFILL_16K=OFF"),
+            "tools/build_release_plugins.sh must not disable NEMOCHONK_PREFILL_16K"
+        );
+    }
+
+    #[test]
+    fn native_prefill_overlay_m1_repro_band() {
+        use std::ffi::OsStr;
+        // Cross-check Rust overlay constants against engine/model/nemochonk/trunk_pack.h.
+        let hdr_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../engine/model/nemochonk/trunk_pack.h");
+        let hdr = std::fs::read_to_string(&hdr_path).expect("read trunk_pack.h");
+        assert!(hdr.contains("kMx8Bytes = 1280ULL << 20"), "trunk_pack.h MX8 constant drifted");
+        assert!(hdr.contains("kBf16Bytes = 3200ULL << 20"), "trunk_pack.h BF16 constant drifted");
+        assert_eq!(NATIVE_PREFILL_MX8_OVERLAY, 1280 * MIB);
+        assert_eq!(NATIVE_PREFILL_BF16_OVERLAY, 3200 * MIB);
+        assert_eq!(NATIVE_PREFILL_ALL_OVERLAY, 4480 * MIB);
+
+        // Parser parity with trunk::ParseOption, including default kAll for non-exact and commas inside trunk directory paths.
+        assert_eq!(parse_native_prefill_overlay(None, false).unwrap(), NATIVE_PREFILL_ALL_OVERLAY);
+        assert_eq!(parse_native_prefill_overlay(None, true).unwrap(), 0);
+        assert_eq!(parse_native_prefill_overlay(Some(OsStr::new("/models/k54")), false).unwrap(), NATIVE_PREFILL_ALL_OVERLAY);
+        assert_eq!(parse_native_prefill_overlay(Some(OsStr::new("/models/a,b")), false).unwrap(), NATIVE_PREFILL_ALL_OVERLAY);
+        assert_eq!(parse_native_prefill_overlay(Some(OsStr::new("native_prefill=off")), false).unwrap(), 0);
+        assert_eq!(parse_native_prefill_overlay(Some(OsStr::new("/models/k54,native_prefill=off")), false).unwrap(), 0);
+        assert_eq!(parse_native_prefill_overlay(Some(OsStr::new("/models/a,b,native_prefill=off")), false).unwrap(), 0);
+        assert_eq!(
+            parse_native_prefill_overlay(Some(OsStr::new("/models/a,b,native_prefill")), false).unwrap(),
+            NATIVE_PREFILL_ALL_OVERLAY
+        );
+        assert_eq!(
+            parse_native_prefill_overlay(Some(OsStr::new("/models/a,b,native_prefill=mx8")), false).unwrap(),
+            NATIVE_PREFILL_MX8_OVERLAY
+        );
+        assert_eq!(
+            parse_native_prefill_overlay(Some(OsStr::new("/models/k54,native_prefill=bf16")), false).unwrap(),
+            NATIVE_PREFILL_BF16_OVERLAY
+        );
+        assert_eq!(
+            parse_native_prefill_overlay(Some(OsStr::new("native_prefill=fp32_gdp")), false).unwrap(),
+            NATIVE_PREFILL_ALL_OVERLAY
+        );
+        for bad in [
+            "",
+            ",native_prefill",
+            ",native_prefill=off",
+            "native_prefill=bogus",
+            "/models/k54,native_prefill=bogus",
+        ] {
+            assert!(parse_native_prefill_overlay(Some(OsStr::new(bad)), false).is_err(), "accepted {bad}");
+        }
+        for exact_bad in ["/models/k54", "/models/k54,native_prefill", "native_prefill=off", "/models/k54,native_prefill=off"] {
+            assert!(parse_native_prefill_overlay(Some(OsStr::new(exact_bad)), true).is_err(), "exact accepted {exact_bad}");
+        }
+
+        // resident_bytes_for_with_overlay and Admission::check add the exact overlay to weights.
+        let r0 = resident_bytes_for_with_overlay(MAX_CONTEXT, false, false, 0).unwrap();
+        let r_all = resident_bytes_for_with_overlay(MAX_CONTEXT, false, false, NATIVE_PREFILL_ALL_OVERLAY).unwrap();
+        assert_eq!(r_all - r0, NATIVE_PREFILL_ALL_OVERLAY);
+        let h128 = host_gib(128, 120);
+        let base_adm = Admission {
+            host: &h128, ctx: MAX_CONTEXT, resume: false, reserve_mib: 8192, cache_mib: 0,
+            min_segments: 0, dflash: None, native_overlay: Some(0),
+        };
+        let ov_adm = Admission { native_overlay: Some(NATIVE_PREFILL_ALL_OVERLAY), ..base_adm };
+        let mode = AdmissionMode { exact: false, vision: false };
+        let (nb, _) = base_adm.check(4, mode).unwrap();
+        let (no, _) = ov_adm.check(4, mode).unwrap();
+        assert_eq!(no.weights - nb.weights, NATIVE_PREFILL_ALL_OVERLAY);
+        assert_eq!(no.state_and_scratch, nb.state_and_scratch);
+        assert_eq!(no.total() - nb.total(), NATIVE_PREFILL_ALL_OVERLAY);
+
+        // M1 repro band: 1M ctx, 4 streams, 8 GiB reserve, 0 cache, 73 GiB free (16K workspace = 4352 MiB).
+        // With native_prefill=off: 70.85 GiB (passes admission -> hits missing params.json).
+        // With default (native_prefill=all, +4480 MiB): 75.23 GiB (must refuse UMA fit).
+        let parser = super::super::options::parser("crucible", "0.58.2", 80);
+        let argv: Vec<String> = vec![
+            "nano".into(),
+            "--ctx=1048576".into(),
+            "--streams=4".into(),
+            "--host-reserve-mib=8192".into(),
+            "--conversation-cache-mib=0".into(),
+            "--no-vision".into(),
+            "--slot-resume=0".into(),
+        ];
+        let args = Args(parser.parse_args(&argv).unwrap());
+        let host = host_gib(128, 73);
+        let err_off = preflight_with_trunk_env(
+            Path::new("missing-nano"), &args, &host, Some(OsStr::new("/models/k54,native_prefill=off")),
+        ).unwrap_err();
+        assert!(err_off.contains("params.json"), "expected admission pass with native_prefill=off, got: {err_off}");
+        let err_default = preflight_with_trunk_env(Path::new("missing-nano"), &args, &host, None).unwrap_err();
+        assert!(err_default.contains("UMA memory fit refused"), "expected UMA refusal with default overlay, got: {err_default}");
+        let err_on = preflight_with_trunk_env(
+            Path::new("missing-nano"), &args, &host, Some(OsStr::new("/models/k54")),
+        ).unwrap_err();
+        assert!(err_on.contains("UMA memory fit refused"), "expected UMA refusal with plain trunk dir, got: {err_on}");
+
+        // CLI --trunk overrides CRUCIBLE_NEMO_TRUNK env (plain trunk dir uses default native_prefill=all).
+        let mut argv_cli = argv;
+        argv_cli.push("--trunk=/models/k54".into());
+        let args_cli = Args(parser.parse_args(&argv_cli).unwrap());
+        let err_cli = preflight_with_trunk_env(
+            Path::new("missing-nano"), &args_cli, &host, Some(OsStr::new("/models/k54,native_prefill=off")),
+        ).unwrap_err();
+        assert!(err_cli.contains("UMA memory fit refused"), "expected CLI --trunk to override env opt-out, got: {err_cli}");
     }
 }

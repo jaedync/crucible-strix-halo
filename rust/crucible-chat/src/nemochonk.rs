@@ -3,8 +3,8 @@
 mod output;
 mod prompt;
 
-pub use output::{Delta, Parser};
-pub use prompt::{prompt, render, Segment};
+pub use output::{dropped_controls, Delta, Parser};
+pub use prompt::{prompt, prompt_with_replies, render, Segment};
 
 use crate::tiktoken::Tiktoken;
 use crate::{Error, Result};

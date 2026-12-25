@@ -1,6 +1,6 @@
 //! UMA fit verification, paged-KV step-down policy, and PLE page-cache RAM margin enforcement.
 use super::PreFlightFlags;
-use crate::cli::family::{FamilyId, KvPoolKind, StepDownOrder};
+use crate::cli::family::{FamilyId, KvPoolKind, StepDownOrder, UmaSizing};
 use crate::cli::memory_fit;
 use crate::cli::moe_fit::MoeFit;
 use crate::cli::options;
@@ -289,7 +289,7 @@ fn check_inkling_uma_fit(
     host: &HostMemory,
     fp: &uma_fit::CheckpointFootprint,
     moe: &MoeFit,
-    rec: &uma_fit::UmaDefaults,
+    rec: &mut uma_fit::UmaDefaults,
     flags: &PreFlightFlags,
     run: memory_fit::GlmRun,
     inject_ctx: bool,
@@ -309,7 +309,7 @@ fn check_inkling_uma_fit(
         return FitCheck::Ok;
     };
     let label = fp.family.display_name();
-    let eff = EffectiveLayout::from_flags(flags, rec, inject_ctx);
+    let mut eff = EffectiveLayout::from_flags(flags, rec, inject_ctx);
     if eff.ctx > cfg.max_position_embeddings {
         return FitCheck::HardError(format!(
             "{label} requested --ctx {} exceeds model_max_length {}",
@@ -329,7 +329,7 @@ fn check_inkling_uma_fit(
         ));
     }
     if fp.weights_bytes > 0 {
-        let layout = uma_fit::UmaDefaults {
+        let mut layout = uma_fit::UmaDefaults {
             class: host.class,
             streams: eff.streams,
             ctx: eff.ctx,
@@ -338,7 +338,19 @@ fn check_inkling_uma_fit(
             conversation_cache_mib: eff.cache_mib,
             host_reserve_mib: eff.reserve_mib,
         };
-        if let Err(need) = layout.inkling_fit(budget, fp, cfg, *moe, run.exact) {
+        let mut fit = layout.inkling_fit(budget, fp, cfg, *moe, run.exact);
+        if !flags.has_cache_mib {
+            // The user chose the slots. Only the default cache can give way to them.
+            for mib in uma_fit::SMALLER_CACHES_MIB {
+                if fit.is_err() && mib < layout.conversation_cache_mib {
+                    layout.conversation_cache_mib = mib;
+                    fit = layout.inkling_fit(budget, fp, cfg, *moe, run.exact);
+                }
+            }
+            eff.cache_mib = layout.conversation_cache_mib;
+            rec.conversation_cache_mib = layout.conversation_cache_mib;
+        }
+        if let Err(need) = fit {
             return FitCheck::HardError(eff.format_refusal(
                 label,
                 need,
@@ -393,6 +405,25 @@ fn check_muse_glimmer_uma_fit(
     FitCheck::Ok
 }
 
+/// The QSA layout was priced before this check. need is None when it could not be.
+fn check_qsa_uma_fit(
+    host: &HostMemory,
+    fp: &uma_fit::CheckpointFootprint,
+    need: Option<uma_fit::UmaBudget>,
+    vision: bool,
+) -> FitCheck {
+    if fp.weights_bytes == 0 {
+        return FitCheck::Ok;
+    }
+    match (need, uma_fit::budget_for_family(host, fp.family)) {
+        (Some(need), Some(budget)) if need.total() > budget => {
+            let mode = if vision { "layout with vision" } else { "text-only layout" };
+            FitCheck::UmaRefused(need.refusal(&format!("UMA memory fit: {mode}"), budget))
+        }
+        _ => FitCheck::Ok,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn check_family_uma_fit(
     host: &HostMemory,
@@ -406,23 +437,16 @@ pub(super) fn check_family_uma_fit(
     inject_ctx: bool,
     kv_delta: i64,
 ) -> FitCheck {
-    match fp.family {
-        FamilyId::DeepseekV41 => check_deepseek_uma_fit(host, fp, rec, flags, parsed, run, inject_ctx, kv_delta),
-        FamilyId::Glm => check_glm_uma_fit(host, fp, rec, flags, parsed, run, inject_ctx, kv_delta),
-        FamilyId::Inkling => check_inkling_uma_fit(host, fp, moe, rec, flags, run, inject_ctx),
-        FamilyId::MuseGlimmer => check_muse_glimmer_uma_fit(host, fp, moe, rec, flags, inject_ctx),
-        FamilyId::Hy4 | FamilyId::NemoChonk => FitCheck::Ok,
-        FamilyId::FlashNext | FamilyId::Qwen4Moe | FamilyId::Qwen4Dense | FamilyId::Unknown => {
-            if fp.weights_bytes > 0 {
-                if let (Some(need), Some(budget)) = (qsa, uma_fit::budget_for_family(host, fp.family)) {
-                    if need.total() > budget {
-                        let mode = if run.vision { "layout with vision" } else { "text-only layout" };
-                        return FitCheck::UmaRefused(need.refusal(&format!("UMA memory fit: {mode}"), budget));
-                    }
-                }
-            }
-            FitCheck::Ok
-        }
+    let policy = fp.family.uma_policy();
+    if !policy.checks_startup_layout {
+        return FitCheck::Ok;
+    }
+    match policy.sizing {
+        UmaSizing::DeepseekV41 => check_deepseek_uma_fit(host, fp, rec, flags, parsed, run, inject_ctx, kv_delta),
+        UmaSizing::Glm => check_glm_uma_fit(host, fp, rec, flags, parsed, run, inject_ctx, kv_delta),
+        UmaSizing::Inkling => check_inkling_uma_fit(host, fp, moe, rec, flags, run, inject_ctx),
+        UmaSizing::MuseGlimmer => check_muse_glimmer_uma_fit(host, fp, moe, rec, flags, inject_ctx),
+        UmaSizing::Qsa | UmaSizing::DenseQsa => check_qsa_uma_fit(host, fp, qsa, run.vision),
     }
 }
 

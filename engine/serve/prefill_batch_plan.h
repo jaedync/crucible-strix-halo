@@ -18,22 +18,24 @@ namespace crucible {
 // Minimum shared-prefix cut for paged KV (matches Rust prefix_admission_plan 256-token floor) so
 // tiny system headers never pay a double prefill launch or churn the host checkpoint LRU.
 inline constexpr size_t kPagedSharedMinTokens = 4 * kKvPageTokens;
-// Match PrefillBatch's kShortPromptRows ceiling (1024) so short prompts <= 1024 tokens never split
-// on tail_cut (preserving PrefillBatch batching and C=1 == C=2+ kernel parity).
+// Match PrefillBatch's kShortPromptRows ceiling (1024) for multi-request PrefillBatch so short
+// concurrent prompts <= 1024 tokens stay grouped in one launch. Single-stream PlanLaunch passes
+// kKvPageTokens (64) so short follow-up turns persist a recurrent checkpoint every turn.
 inline constexpr size_t kPagedPreTailMinTokens = 1024;
 inline constexpr size_t kPrefillBatchShortPromptRows = 1024;
 
 // Returns a smaller bulk prefill row count when unified paged KV should end a chunk on a 64-token
 // page boundary to persist a reusable GDN checkpoint (explicit cache_breakpoints, opt-in periodic
 // checkpoints, an explicit/inferred shared prefix boundary >= 256 tokens, or a pre-tail page
-// boundary on a non-page-aligned prompt with >= 1024 new page-aligned tokens). Always leaves
-// > kMaxRows (8) trailing rows so the final chunk stays on bulk prefill kernels instead of
-// flipping to small-row decode kernels, and never cuts inside an image span.
+// boundary on a non-page-aligned prompt with >= pre_tail_min_tokens new page-aligned tokens).
+// Always leaves > kMaxRows (8) trailing rows so the final chunk stays on bulk prefill kernels
+// instead of flipping to small-row decode kernels, and never cuts inside an image span.
 inline int PagedPrefillCut(size_t cursor, int rows, size_t prompt_len, int shared_prefix_tokens,
                            std::span<const ImageInput> images = std::span<const ImageInput>(),
                            std::span<const int> cache_breakpoints = std::span<const int>(),
                            int periodic_interval = 0, std::string_view cache_control = "auto",
-                           bool exact_mode = false) {
+                           bool exact_mode = false,
+                           size_t pre_tail_min_tokens = kPagedPreTailMinTokens) {
   if (rows <= 0 || cursor >= prompt_len || exact_mode || cache_control != "auto") return rows;
   const size_t chunk_end = cursor + size_t(rows);
   std::vector<ImageSpanDesc> spans;
@@ -73,7 +75,7 @@ inline int PagedPrefillCut(size_t cursor, int rows, size_t prompt_len, int share
     if (prompt_len - tail_cut <= size_t(kMaxRows)) {
       tail_cut = tail_cut >= kKvPageTokens ? tail_cut - kKvPageTokens : 0;
     }
-    if (tail_cut > cursor && tail_cut - cursor >= kPagedPreTailMinTokens &&
+    if (tail_cut > cursor && tail_cut - cursor >= pre_tail_min_tokens &&
         prompt_len - tail_cut > size_t(kMaxRows) && !straddles_image(tail_cut)) {
       return int(tail_cut - cursor);
     }

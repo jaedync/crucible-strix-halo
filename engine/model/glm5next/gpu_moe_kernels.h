@@ -3,6 +3,7 @@
 // Engineered for SCRATCH=0.
 #pragma once
 
+#include "f16_tiles.h"
 #include "geometry.h"
 #include "projection_policy.h"
 
@@ -278,9 +279,6 @@ __global__ void __launch_bounds__(128) Glm5NextLinearBiasF16LdsKernel(
     const __half* __restrict__ w_oxk, const float* __restrict__ bias_o,
     const float* __restrict__ x_txk, int T, int out_dim, int in_dim,
     float* __restrict__ out_txo) {
-  static_assert(NT_CAP == 1 || NT_CAP == 4 || NT_CAP == 8 || NT_CAP == 16);
-  constexpr int kTileK = 256;
-  constexpr int kStride4 = 65;  // 65 float4s = 260 floats -> bank-conflict-free LDS reads!
   const int t0 = static_cast<int>(blockIdx.y) * NT_CAP;
   const int tid = static_cast<int>(threadIdx.x);
   const int warp = tid >> 5;
@@ -290,41 +288,11 @@ __global__ void __launch_bounds__(128) Glm5NextLinearBiasF16LdsKernel(
   const int nt = ((t0 + NT_CAP) <= T) ? NT_CAP : (T - t0);
   const bool active = (o < out_dim);
 
-  alignas(16) __shared__ float4 s_x[NT_CAP * kStride4];  // <= 16,640 B at NT_CAP=16 -> 3 WGs/CU!
-  const uint4* r8 = active ? reinterpret_cast<const uint4*>(w_oxk + static_cast<size_t>(o) * static_cast<size_t>(in_dim))
-                           : nullptr;
-  float acc[NT_CAP];
-#pragma unroll
-  for (int i = 0; i < NT_CAP; ++i) acc[i] = 0.0f;
-
-  const int total_f4 = nt * 64;
-  for (int k0 = 0; k0 < in_dim; k0 += kTileK) {
-    for (int idx = tid; idx < total_f4; idx += 128) {
-      const int ti = idx >> 6;
-      const int c4 = idx & 63;
-      s_x[ti * kStride4 + c4] = *reinterpret_cast<const float4*>(
-          x_txk + static_cast<size_t>(t0 + ti) * static_cast<size_t>(in_dim) + static_cast<size_t>(k0 + (c4 << 2)));
-    }
-    __syncthreads();
-    if (active) {
-      const uint4 rw = r8[(k0 >> 3) + lane];
-      const float2 w01 = __half22float2(*reinterpret_cast<const __half2*>(&rw.x));
-      const float2 w23 = __half22float2(*reinterpret_cast<const __half2*>(&rw.y));
-      const float2 w45 = __half22float2(*reinterpret_cast<const __half2*>(&rw.z));
-      const float2 w67 = __half22float2(*reinterpret_cast<const __half2*>(&rw.w));
-      const int c4 = lane << 1;
-#pragma unroll
-      for (int i = 0; i < NT_CAP; ++i) {
-        if (i < nt) {
-          const float4 u0 = s_x[i * kStride4 + c4];
-          const float4 u1 = s_x[i * kStride4 + c4 + 1];
-          acc[i] = fmaf(w01.x, u0.x, fmaf(w01.y, u0.y, fmaf(w23.x, u0.z, fmaf(w23.y, u0.w, acc[i]))));
-          acc[i] = fmaf(w45.x, u1.x, fmaf(w45.y, u1.y, fmaf(w67.x, u1.z, fmaf(w67.y, u1.w, acc[i]))));
-        }
-      }
-    }
-    __syncthreads();
-  }
+  alignas(16) __shared__ float4 s_x[Glm5NextF16Tiles<NT_CAP>::kLdsVecs];
+  const __half* row = active ? w_oxk + static_cast<size_t>(o) * static_cast<size_t>(in_dim) : nullptr;
+  float acc[NT_CAP] = {};
+  Glm5NextF16Tiles<NT_CAP>::Sweep(row, x_txk + static_cast<size_t>(t0) * static_cast<size_t>(in_dim), in_dim, nt, s_x,
+                                  tid, acc);
 
   if (!active) return;
   const float b = bias_o ? bias_o[o] : 0.0f;

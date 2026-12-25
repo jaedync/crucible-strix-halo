@@ -125,7 +125,6 @@ fn resolve_systemd_and_stack_mode<S: Startup>(
     family: &Family,
 ) -> Result<StackMode, Flow> {
     let caps = family.model.caps();
-    let hy4 = family.model == FamilyId::Hy4;
     let default_thinking = args.str("default_thinking").map_or_else(|| family.model.thinking(), |s| s == "on");
     // The three service names leave the environment here, so that no later child process inherits them.
     let pid = m.s.pid();
@@ -177,13 +176,17 @@ fn resolve_systemd_and_stack_mode<S: Startup>(
     if args.get("conversation_cache_mib").is_none() {
         let cache = if qsa {
             uma_fit::qsa_cache_mib(paged_qsa, args.str("pd_config").is_some())
-        } else if hy4 || serial {
+        } else if !caps.supports_conversation_cache || serial {
             0
         } else {
             OTHER_BATCH_CACHE_MIB
         };
         args.set("conversation_cache_mib", Arg::Int(cache));
-        if !hy4 && !serial && args.get("host_reserve_mib").is_none() && args.get("memory_reserve_gib").is_none() {
+        if caps.supports_conversation_cache
+            && !serial
+            && args.get("host_reserve_mib").is_none()
+            && args.get("memory_reserve_gib").is_none()
+        {
             args.set("host_reserve_mib", Arg::Int(HOST_RESERVE_MIB_DEFAULT));
         }
     }
@@ -504,8 +507,11 @@ fn resolve_replay_and_state_dir<S: Startup>(
     }
     // User decision (Oct 4): replay is the default whenever a conversation cache exists.
     let session_replay = args.int("session_replay").unwrap_or(i64::from(has_cache));
+    // Unified paged KV has no unpaged BatchPrefixCache tail store; running tool_tail::extend
+    // prefills without saving a recurrent checkpoint and stalls Turn N+1 in tool_tail::wait.
+    let default_extend_tool_tails = caps.default_extend_tool_tails && !mode.paged_qsa;
     let extend_tool_tails =
-        extend_tool_tails(args.int("extend_tool_tails"), session_replay, caps.default_extend_tool_tails)
+        extend_tool_tails(args.int("extend_tool_tails"), session_replay, default_extend_tool_tails)
             .map_err(|msg| m.error(msg))?;
     let mut state_dir = args.str("state_dir");
     if let Some(dir) = state_dir.clone() {

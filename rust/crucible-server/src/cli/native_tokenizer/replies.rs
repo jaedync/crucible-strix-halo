@@ -1,0 +1,79 @@
+//! What the content string of a returned reply does not show, for the next prompt with this reply.
+use super::*;
+use crucible_chat::reply_marks::reply_text;
+use std::borrow::Cow;
+
+#[cfg(test)]
+mod tests;
+
+/// A probe for a cache breakpoint adds the sentinel to a reply. The memory finds the reply without it.
+pub(super) fn memory<T: Copy + PartialEq>() -> ReplyMemory<T> {
+    ReplyMemory::new(BREAKPOINT_SENTINEL)
+}
+
+/// The optional calls of the NemoChonk tokenizer. v15 generates its own channel markers. The raw output IDs are its
+/// history, so there is no closed_think_ids.
+pub(super) fn nemochonk_has(name: &str) -> bool {
+    matches!(
+        name,
+        "render_prompt"
+            | "think_close_ids"
+            | "encode_images"
+            | "cache_prefix_tokens"
+            | "shared_prefix_tokens"
+            | "cache_breakpoint_tokens"
+            | "remember_output"
+            | "think_end_id"
+            | "tool_start_id"
+            | "tool_end_id"
+    )
+}
+
+impl NativeTokenizer {
+    pub(super) fn nemochonk_segments(
+        replies: &ReplyMemory<u32>,
+        request: &Request,
+        messages: Option<&[Value]>,
+    ) -> Res<Vec<nemochonk::Segment>> {
+        let replies = (request.cache_control != "bypass").then_some(replies);
+        let tools = if request.tool_choice.as_str() == Some("none") { &[][..] } else { Self::tools_of(request) };
+        let effort = request.effort_word.as_deref().or_else(|| {
+            if !request.enable_thinking {
+                Some("low")
+            } else if request.reasoning_effort == "xhigh" {
+                None
+            } else {
+                Some(request.reasoning_effort.as_str())
+            }
+        });
+        let messages = messages.unwrap_or(&request.messages);
+        nemochonk::prompt_with_replies(messages, tools, effort, request.preserve_thinking.unwrap_or(true), replies)
+            .map_err(|e| map_chat_err(e, request))
+    }
+
+    /// The history as the model wrote it. Only Muse-Glimmer writes a reply as more than one message.
+    pub(super) fn split_replies<'a>(&self, messages: &'a [Value], request: &Request) -> Cow<'a, [Value]> {
+        match &self.kind {
+            Kind::Hf { template, muse_replies, .. } if template.muse_glimmer && request.cache_control != "bypass" => {
+                muse_glimmer::split_replies(messages, muse_replies)
+            }
+            _ => messages.into(),
+        }
+    }
+
+    /// Remember what the content string of a reply does not show, for the next prompt with this reply.
+    pub(super) fn remember_marks(&self, ids: &[u32], message: &Value) {
+        let Some(content) = reply_text(message).filter(|text| !text.is_empty()) else { return };
+        match &self.kind {
+            Kind::NemoChonk { tokenizer, replies } => {
+                let marks = nemochonk::dropped_controls(ids, |run| tokenizer.decode(run).ok(), &content);
+                marks.into_iter().for_each(|marks| replies.remember(&content, marks));
+            }
+            Kind::Hf { tokenizer, template, muse_replies, .. } if template.muse_glimmer => {
+                let marks = tokenizer.decode(ids, false).ok().and_then(|raw| muse_glimmer::reply_marks(&raw, &content));
+                marks.into_iter().for_each(|marks| muse_replies.remember(&content, marks));
+            }
+            _ => {}
+        }
+    }
+}

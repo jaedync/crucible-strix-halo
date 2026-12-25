@@ -1305,10 +1305,179 @@ void MarginCutKeepsItsBuffer() {
   assert(done.cached_tokens == 4040 && f.Logged("load 4040") && !out.empty());
 }
 
+// SCHED-CACHE-002: Tenant A (spec) -> Tenant B (non-spec) on the same slot saves an End point without carry.
+// Tenant B's follow-up speculative request with the same prompt must NOT End-resume from that carryless End point
+// (neither same-slot nor TwinCopy), and must never read Tenant A's carry. Valid spec-to-spec End resume still works.
+void CarryIsolationAcrossNonSpecEnd() {
+  const auto make_tenant = [](uint8_t byte) {
+    crucible::StateTenant t{};
+    t.fill(byte);
+    return t;
+  };
+  const auto tenant_a = make_tenant(0xAA);
+  const auto tenant_b = make_tenant(0xBB);
+
+  // Case 1: Same-slot Tenant A (spec) -> Tenant B (non-spec) -> Tenant B (spec).
+  {
+    Fixture f(1, 32, 0, 16, 0, 160);
+    int slot_carry = 0;  // 0 = zeroed, 0xAA = Tenant A, 0xBB = Tenant B
+    bool have_carry = false;
+    bool restored_carry = false;
+    std::map<std::pair<int, int>, int> ckpt_carry;
+    std::vector<int> first_seen_carry;
+    int chunk_calls = 0;
+
+    auto base_save = f.hooks.checkpoint_save;
+    auto base_load = f.hooks.checkpoint_load;
+    f.hooks.checkpoint_save = [&](int slot, int index) {
+      base_save(slot, index);
+      ckpt_carry[{slot, index}] = have_carry ? slot_carry : 0;
+    };
+    f.hooks.checkpoint_load = [&](int slot, int index, const crucible::SlotCheckpoint& point) {
+      base_load(slot, index, point);
+      restored_carry = false;
+      if (point.outputs && point.outputs->carry) {
+        slot_carry = ckpt_carry.at({slot, index});
+        restored_carry = true;
+      } else {
+        slot_carry = 0;
+      }
+    };
+    f.session.SetCacheHooks(f.hooks);
+
+    crucible::BatchSpecHooks sh;
+    sh.check = [](const ServeRequest&) { return std::string(); };
+    sh.open = [&](uint64_t, int, const ServeRequest& r, size_t cached) {
+      const bool keep = std::exchange(restored_carry, false);
+      if (keep && cached == r.ids.size()) {
+        have_carry = true;
+      } else {
+        have_carry = false;
+        slot_carry = 0;
+      }
+    };
+    sh.chunk = [&](uint64_t, size_t, int, bool) {
+      ++chunk_calls;
+      // Tag carry with the active prompt's tenant marker (ids[0]).
+      slot_carry = f.engine.histories[0].empty() ? 0 : (f.engine.histories[0][0] == 1 ? 0xAA : 0xBB);
+      have_carry = true;
+    };
+    sh.first = [&](uint64_t, int) {
+      first_seen_carry.push_back(have_carry ? slot_carry : 0);
+    };
+    sh.step = [](uint64_t, int last, size_t, uint64_t) { return std::vector<int>{(last + 1) % 16}; };
+    sh.close = [&](uint64_t) {
+      slot_carry = 0;
+      have_carry = false;
+      restored_carry = false;
+    };
+    f.session.SetSpecHooks(sh);
+
+    const auto run_spec = [&](uint64_t id, const ServeRequest& r) {
+      std::vector<int> out;
+      auto events = f.session.Open(id, r);
+      for (;;) {
+        for (const auto& ev : events) {
+          if (ev.token) out.push_back(*ev.token);
+          if (ev.done) return std::make_pair(out, ev);
+        }
+        events = f.session.SpecStep(id);
+      }
+    };
+
+    // 1) Tenant A runs speculative request (populates carry with 0xAA, closes).
+    auto req_a = Prompt(20, 1, 3);
+    req_a.spec = 7;
+    req_a.tenant = tenant_a;
+    (void)run_spec(1, req_a);
+    assert(first_seen_carry.back() == 0xAA);
+
+    // 2) Tenant B runs non-speculative request on the same slot -> saves End point with carry=false.
+    auto req_b_nonspec = Prompt(20, 5, 3);
+    req_b_nonspec.spec = 0;
+    req_b_nonspec.tenant = tenant_b;
+    const auto [b_nonspec_out, b_nonspec_done] = f.Run(2, req_b_nonspec);
+    assert(!b_nonspec_done.end_resume);
+
+    // 3) Tenant B sends speculative request with the identical prompt -> must NOT End-resume without carry!
+    auto req_b_spec = req_b_nonspec;
+    req_b_spec.spec = 7;
+    chunk_calls = 0;
+    const auto [b_spec_out, b_spec_done] = run_spec(3, req_b_spec);
+    assert(!b_spec_done.end_resume);
+    assert(b_spec_done.cached_tokens < req_b_spec.ids.size());
+    assert(chunk_calls > 0);
+    assert(first_seen_carry.back() == 0xBB);
+    assert(b_spec_out.front() == b_nonspec_out.front());
+
+    // 4) Tenant B repeats the speculative request -> now End point HAS carry=true, so End-resume succeeds!
+    chunk_calls = 0;
+    const auto [b_spec2_out, b_spec2_done] = run_spec(4, req_b_spec);
+    assert(b_spec2_done.end_resume && b_spec2_done.cached_tokens == req_b_spec.ids.size());
+    assert(chunk_calls == 0);
+    assert(first_seen_carry.back() == 0xBB);
+    assert(b_spec2_out == b_spec_out);
+  }
+
+  // Case 2: 2-slot TwinCopy must also refuse whole-prompt End copy for a speculative request when carry=false,
+  // while permitting TwinCopy when the donor End point has carry=true.
+  {
+    Fixture f(2, 32, 0, 16, 0, 160);
+    f.session.SetExactResume(true);
+    f.session.SetTwin(true);
+    crucible::BatchSpecHooks sh;
+    sh.check = [](const ServeRequest&) { return std::string(); };
+    sh.open = [](uint64_t, int, const ServeRequest&, size_t) {};
+    sh.chunk = [](uint64_t, size_t, int, bool) {};
+    sh.first = [](uint64_t, int) {};
+    sh.step = [](uint64_t, int last, size_t, uint64_t) { return std::vector<int>{(last + 1) % 16}; };
+    sh.close = [](uint64_t) {};
+    f.session.SetSpecHooks(sh);
+
+    auto non_spec = Prompt(32, 5, 3);
+    non_spec.spec = 0;
+    non_spec.tenant = tenant_b;
+    // Open two concurrent requests on slots 0 and 1 so slot 0 saves a non-spec End point while slot 1 is still open.
+    f.session.Open(10, non_spec, true);
+    auto spec_twin = non_spec;
+    spec_twin.spec = 7;
+    f.session.Open(11, spec_twin, true);
+    // Prefill and finish slot 0 (non-spec End point with carry=false).
+    auto ev10 = f.session.Prefill(10);
+    assert(!ev10.empty() && ev10.front().token);
+    // Now prefill slot 1 (speculative): TwinDonor must refuse the carryless End point on slot 0!
+    f.log.clear();
+    auto ev11 = f.session.Prefill(11);
+    assert(!ev11.empty() && ev11.front().token);
+    assert(!f.Logged("copy 32 from=0"));
+    assert(!f.Logged("end slot=1 tokens=32"));
+    f.session.Close(10);
+    f.session.Close(11);
+
+    // Now test TwinCopy when slot 0's End point IS speculative (carry=true): slot 1 MUST TwinCopy it!
+    Fixture g(2, 32, 0, 16, 0, 160);
+    g.session.SetExactResume(true);
+    g.session.SetTwin(true);
+    g.session.SetSpecHooks(sh);
+    g.session.Open(20, spec_twin, true);
+    g.session.Open(21, spec_twin, true);
+    auto ev20 = g.session.Prefill(20);
+    assert(!ev20.empty() && ev20.front().token);
+    g.log.clear();
+    auto ev21 = g.session.Prefill(21);
+    assert(!ev21.empty() && ev21.front().token);
+    assert(g.Logged("copy 32 from=0"));
+    assert(g.Logged("end slot=1 tokens=32"));
+    g.session.Close(20);
+    g.session.Close(21);
+  }
+}
+
 int main() {
   SavePoints();
   HeaderCopy();
   MarginCutKeepsItsBuffer();
+  CarryIsolationAcrossNonSpecEnd();
   ImageEndResume();
   Identical();
   ScoringAtEnd();

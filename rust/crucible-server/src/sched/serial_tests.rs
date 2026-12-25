@@ -253,6 +253,25 @@ fn test_bad_serial_handshake_stops_the_child() {
     }
 }
 
+/// The client and the health state name the exit of the engine, not the error that it caused in the worker.
+#[test]
+fn a_killed_serial_engine_keeps_its_stop_cause() {
+    let b = serial(128, &[("FAKE_CONTEXT", "128"), ("FAKE_DELAY", "0.05")]);
+    let job = b.submit_job(&[1], &request(100), &none()).expect("submit");
+    job.events.get_timeout(5.0).expect("a token");
+    let pid = b.link.pid().expect("pid");
+    // SAFETY: the child of this test.
+    unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+    let error = loop {
+        let event = job.events.get_timeout(5.0).expect("an end");
+        if let Some(error) = event.get("error").and_then(Value::as_str) {
+            break error.to_string();
+        }
+    };
+    assert_eq!(error, super::link::ENGINE_STOPPED);
+    assert_eq!(b.fatal_text().as_deref(), Some(super::link::ENGINE_STOPPED));
+}
+
 #[test]
 fn test_unexpected_serial_protocol_event_is_fatal_and_rejects_later_work() {
     let b = serial(32, &[("FAKE_ENGINE_MODE", "unexpected-event")]);

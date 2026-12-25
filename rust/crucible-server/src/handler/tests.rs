@@ -8,9 +8,11 @@ use crucible_chat::{pyjson, qwen4};
 use std::collections::VecDeque;
 use std::sync::Mutex;
 
+mod api_contracts;
 mod choices;
 mod client_history;
 mod drifted_calls;
+mod guard_torture;
 mod held;
 mod jobs;
 mod lenient_calls;
@@ -18,6 +20,7 @@ mod models;
 mod native_calls;
 mod native_close;
 mod pd;
+mod second_thought;
 mod thinking_loop_guard;
 mod tool_retry;
 
@@ -37,6 +40,7 @@ struct Trace {
     status: Vec<u16>,
     adapted: Vec<String>,
     content_type: Vec<String>,
+    retry_after: Vec<String>,
     writes: Vec<String>,
     times: Vec<f64>,
     logs: Vec<String>,
@@ -82,6 +86,9 @@ impl Conn for MemoryConn {
         }
         if name.eq_ignore_ascii_case("Content-Type") {
             self.record.0.lock().unwrap().content_type.push(value.to_string());
+        }
+        if name.eq_ignore_ascii_case("Retry-After") {
+            self.record.0.lock().unwrap().retry_after.push(value.to_string());
         }
     }
     fn end_headers(&mut self) -> Res<()> {
@@ -215,6 +222,12 @@ impl Backend for Script {
     fn output_sampling_ready(&self) -> bool {
         self.family.starts_with("phase_")
     }
+    fn disk_progress_at(&self) -> f64 {
+        match self.family {
+            "slow_disk" => monotonic(),
+            _ => 0.0,
+        }
+    }
     fn submit(&self, ids: &[i64], request: &Request, options: &Dict) -> Res<JobRef> {
         if self.family.starts_with("phase_") {
             use crate::sched::backend::{build_job, validate_ready_base, EngineConfig, Shared, SubmitOptions};
@@ -244,6 +257,10 @@ impl Backend for Script {
         let capped = self.constraint_ready() && self.pieces.len() as i64 == request.max_tokens;
         events.push_back(Value::Dict(dict! {"event" => "done", "finish_reason" => if capped { "length" } else { "stop" },
         "prompt_tokens" => ids.len(), "completion_tokens" => self.pieces.len()}));
+        if self.family == "slow_disk" {
+            // The reply has begun: the empty polls come after its first token.
+            events.swap(0, self.empty_polls);
+        }
         Ok(Arc::new(Events(Mutex::new(events))))
     }
 }
@@ -475,6 +492,41 @@ fn idle_prefill_keeps_only_open_streams_alive() {
         pieces.extend(["OK"; 100]);
         check_heartbeats(&timed(path, &Value::Dict(streaming), &pieces, 96), 2);
     }
+}
+
+#[test]
+fn a_reply_waits_while_the_engine_reads_a_slow_disk() {
+    // 394 s between two tokens, more than next_event_seconds.
+    let previous = TEST_MONOTONIC.replace(Some(0.0));
+    let trace = run(CHAT, &json(CHAT_BODY), true, &["one", " two"], "slow_disk", 394 * 4);
+    TEST_MONOTONIC.set(previous);
+    assert_eq!(trace.status, [200], "{:?}", trace.writes);
+    let reply = json(&trace.writes.concat());
+    let message = reply.get("choices").unwrap().as_list().unwrap()[0].get("message").unwrap();
+    assert_eq!(message.get("content").and_then(Value::as_str), Some("one two"));
+}
+
+#[test]
+fn a_request_without_events_ends_at_its_deadline() {
+    struct Nothing;
+    impl Job for Nothing {
+        fn next_event(&self, timeout: f64) -> Res<Option<Value>> {
+            TEST_MONOTONIC.set(Some(monotonic() + timeout));
+            Ok(None)
+        }
+        fn cancel(&self) {}
+    }
+    // The seconds that the request waits while the disk makes progress until `until`.
+    let waited = |until: f64| {
+        let previous = TEST_MONOTONIC.replace(Some(1000.0));
+        let error = next_event(&Nothing, 360.0, Some(&mut || Ok(())), &|| monotonic().min(1000.0 + until));
+        let seconds = TEST_MONOTONIC.replace(previous).unwrap() - 1000.0;
+        assert!(matches!(&error, Err(Fail::Api(e)) if e.status == 503), "{error:?}");
+        seconds
+    };
+    assert_eq!(waited(0.0), 360.0);
+    assert_eq!(waited(400.0), 760.0);
+    assert_eq!(waited(1e9), 1800.0 + 360.0);
 }
 
 #[test]

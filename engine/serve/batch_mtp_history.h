@@ -42,6 +42,16 @@ inline std::optional<MtpHeld> PdPromptHistory(const ServeRequest& r, const Conve
   if (origin < DraftWarmupStart(saved.length, r.mtp_prefix)) return std::nullopt;
   return MtpHeld{saved.length, origin};
 }
+// Prompt rows that a speculative PD warmup covers before export (DraftWarmupStart..prompt_rows).
+inline size_t PdMtpWarmupSpan(size_t prompt_rows, int mtp_prefix) {
+  return prompt_rows - DraftWarmupStart(prompt_rows, mtp_prefix);
+}
+// A speculative PD prompt must fit its MTP warmup span within the slot's MTP rows without triggering FitMtp.
+inline bool PdMtpWarmupFits(const ServeRequest& r, int mtp_rows) {
+  if (r.spec <= 0) return true;
+  if (r.ids.empty() || r.spec > 7 || r.mtp_prefix < 0 || r.mtp_prefix > 262144 || mtp_rows <= 0) return false;
+  return PdMtpWarmupSpan(r.ids.size(), r.mtp_prefix) <= size_t(mtp_rows);
+}
 // The resume record form of a held state (ConversationStateIO saves rows [0, mpos) and the carry).
 inline bool MtpResumeHeld(const ConversationResume& resume) {
   return resume.length > 0 && resume.have_carry && resume.mpos == int(resume.length) - 1 &&

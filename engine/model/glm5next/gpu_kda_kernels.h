@@ -5,6 +5,7 @@
 #pragma once
 
 #include "../../gfx1151/common.h"
+#include "f16_tiles.h"
 
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
@@ -623,9 +624,6 @@ __global__ void __launch_bounds__(128) Glm5NextKdaFgaBProjF16LdsKernel(
     const __half* __restrict__ b_w_f16, const __half* __restrict__ fa_w_f16, const __half* __restrict__ ga_w_f16,
     const float* __restrict__ x_txh, int T, int H, int nh, int f_rank, int g_rank,
     float* __restrict__ out_b_txnh, float* __restrict__ out_fa_txfr, float* __restrict__ out_ga_txgr) {
-  static_assert(NT_CAP == 1 || NT_CAP == 4 || NT_CAP == 8 || NT_CAP == 16);
-  constexpr int kTileK = 256;
-  constexpr int kStride4 = 65;
   const int t0 = static_cast<int>(blockIdx.y) * NT_CAP;
   const int tid = static_cast<int>(threadIdx.x);
   const int warp = tid >> 5;
@@ -659,40 +657,9 @@ __global__ void __launch_bounds__(128) Glm5NextKdaFgaBProjF16LdsKernel(
     }
   }
 
-  alignas(16) __shared__ float4 s_x[NT_CAP * kStride4];
-  const uint4* r8 = reinterpret_cast<const uint4*>(row);
-  float acc[NT_CAP];
-#pragma unroll
-  for (int i = 0; i < NT_CAP; ++i) acc[i] = 0.0f;
-
-  const int total_f4 = nt * 64;
-  for (int k0 = 0; k0 < H; k0 += kTileK) {
-    for (int idx = tid; idx < total_f4; idx += 128) {
-      const int ti = idx >> 6;
-      const int c4 = idx & 63;
-      s_x[ti * kStride4 + c4] = *reinterpret_cast<const float4*>(
-          x_txh + static_cast<size_t>(t0 + ti) * static_cast<size_t>(H) + static_cast<size_t>(k0 + (c4 << 2)));
-    }
-    __syncthreads();
-    if (active) {
-      const uint4 rw = r8[(k0 >> 3) + lane];
-      const float2 w01 = __half22float2(*reinterpret_cast<const __half2*>(&rw.x));
-      const float2 w23 = __half22float2(*reinterpret_cast<const __half2*>(&rw.y));
-      const float2 w45 = __half22float2(*reinterpret_cast<const __half2*>(&rw.z));
-      const float2 w67 = __half22float2(*reinterpret_cast<const __half2*>(&rw.w));
-      const int c4 = lane << 1;
-#pragma unroll
-      for (int i = 0; i < NT_CAP; ++i) {
-        if (i < nt) {
-          const float4 u0 = s_x[i * kStride4 + c4];
-          const float4 u1 = s_x[i * kStride4 + c4 + 1];
-          acc[i] = fmaf(w01.x, u0.x, fmaf(w01.y, u0.y, fmaf(w23.x, u0.z, fmaf(w23.y, u0.w, acc[i]))));
-          acc[i] = fmaf(w45.x, u1.x, fmaf(w45.y, u1.y, fmaf(w67.x, u1.z, fmaf(w67.y, u1.w, acc[i]))));
-        }
-      }
-    }
-    __syncthreads();
-  }
+  alignas(16) __shared__ float4 s_x[Glm5NextF16Tiles<NT_CAP>::kLdsVecs];
+  float acc[NT_CAP] = {};
+  Glm5NextF16Tiles<NT_CAP>::Sweep(row, x_txh + static_cast<size_t>(t0) * static_cast<size_t>(H), H, nt, s_x, tid, acc);
 
   if (!active) return;
 #pragma unroll

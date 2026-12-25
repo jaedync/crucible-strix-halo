@@ -7,6 +7,7 @@ use crate::metrics;
 use crate::pyval::{ints, monotonic};
 use crate::request::Request;
 use crate::response::{CompletionResponse, KEPT_REASONING, KEPT_TOOL_CALL};
+use crate::sched::engine_wait::deadline;
 use crate::service::Service;
 use crate::traits::JobRef;
 use crate::wire::{Adapter, Wire};
@@ -60,23 +61,39 @@ pub fn protocol_error_text(code: u16) -> &'static str {
     }
 }
 
+/// OpenAI-wire error type for HTTP error envelopes.
+pub(crate) fn openai_error_type(error: &ApiError) -> &str {
+    if let Some(kind) = error.kind.as_deref() {
+        kind
+    } else if error.status == 429 {
+        "rate_limit_error"
+    } else if error.status < 500 {
+        "invalid_request_error"
+    } else {
+        "server_error"
+    }
+}
+
+/// OpenAI-wire error code: preserves ApiError.code, maps context_length -> context_length_exceeded,
+/// and supplies rate_limit_exceeded on HTTP 429 when no code is set.
+pub(crate) fn openai_error_code(error: &ApiError) -> Option<&str> {
+    match error.code.as_deref() {
+        Some("context_length") => Some("context_length_exceeded"),
+        Some(code) => Some(code),
+        None if error.status == 429 => Some("rate_limit_exceeded"),
+        None => None,
+    }
+}
+
 /// http.error_body: the OpenAI error object (with the Anthropic envelope for an AuthError).
 pub fn error_body(error: &ApiError) -> Value {
-    let kind = error.kind.clone();
-    let t = kind.clone().unwrap_or_else(|| {
-        if error.status < 500 {
-            "invalid_request_error".into()
-        } else {
-            "server_error".into()
-        }
-    });
     let inner = dict! {
         "message" => error.message.as_str(),
-        "type" => t,
+        "type" => openai_error_type(error),
         "param" => error.param.clone().map(Value::Str).unwrap_or(Value::Null),
-        "code" => Value::Null,
+        "code" => openai_error_code(error).map(Value::str).unwrap_or(Value::Null),
     };
-    if kind.is_some() {
+    if error.kind.is_some() {
         Value::Dict(dict! {"type" => "error", "error" => Value::Dict(inner)})
     } else {
         Value::Dict(dict! {"error" => Value::Dict(inner)})
@@ -208,14 +225,19 @@ pub fn adapter_for(route: &str) -> Option<Arc<dyn Adapter>> {
 }
 
 /// Service.next_event (a static method in Python): the job's next event. idle() runs between polls while none comes;
-/// it may fail to end the wait.
-pub fn next_event(job: &dyn crate::traits::Job, timeout: f64, idle: Option<&mut dyn FnMut() -> Res<()>>) -> Res<Dict> {
+/// it may fail to end the wait. `disk_progress_at` moves the deadline while a silent engine reads the disk.
+pub fn next_event(
+    job: &dyn crate::traits::Job,
+    timeout: f64,
+    idle: Option<&mut dyn FnMut() -> Res<()>>,
+    disk_progress_at: &dyn Fn() -> f64,
+) -> Res<Dict> {
     let event = match idle {
         None => job.next_event(timeout)?,
         Some(idle) => {
-            let deadline = monotonic() + timeout;
+            let start = monotonic();
             loop {
-                let remaining = deadline - monotonic();
+                let remaining = deadline(start, timeout, disk_progress_at()) - monotonic();
                 if remaining <= 0.0 {
                     break None;
                 }
@@ -269,7 +291,15 @@ pub struct Handler<'s> {
     choice_tokens: usize,
     /// The request of this choice (n > 1).
     group: Option<Arc<choices::Group>>,
+    /// The thoughts that the server closed.
+    closed_thoughts: usize,
+    /// The tokens that the server wrote for its closes.
+    forced_tokens: usize,
 }
+
+/// NemoChonk can open a thought again after a close, and each close starts a job. After this many closes, the next
+/// thought that reaches a limit ends the reply.
+const MAX_CLOSED_THOUGHTS: usize = 4;
 
 enum Outcome {
     Ended,
@@ -291,6 +321,8 @@ impl<'s> Handler<'s> {
             client_checked: monotonic(),
             choice_tokens: 0,
             group: None,
+            closed_thoughts: 0,
+            forced_tokens: 0,
         }
     }
 
@@ -439,7 +471,11 @@ impl<'s> Handler<'s> {
             self.stream_error(&error)
         } else {
             let body = self.error_body(&error);
-            let r = self.wire.send_json(error.status, &body, &error.headers);
+            let mut headers = error.headers;
+            if error.status == 429 && !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("retry-after")) {
+                headers.push(("Retry-After".into(), "1".into()));
+            }
+            let r = self.wire.send_json(error.status, &body, &headers);
             if r.is_ok() {
                 self.discard_body();
             }
@@ -643,8 +679,11 @@ impl<'s> Handler<'s> {
     fn wait_event(&mut self, job: &JobRef, first: bool) -> Res<Dict> {
         let t = crate::tunables::get();
         let timeout = if first { t.first_event_seconds } else { t.next_event_seconds };
+        // The first event already has an hour. A later one shares the engine with a prompt that waits for the disk.
+        let backend = &self.service.backend;
+        let disk_progress_at = || if first { 0.0 } else { backend.disk_progress_at() };
         let mut idle = || self.idle();
-        let event = next_event(job.as_ref(), timeout, Some(&mut idle))?;
+        let event = next_event(job.as_ref(), timeout, Some(&mut idle), &disk_progress_at)?;
         self.check_client()?;
         // A busy queue can still leave the wire silent while the tool parser buffers arguments.
         self.keepalive(t.keepalive_seconds)?;
@@ -1017,11 +1056,9 @@ impl<'s> Handler<'s> {
         let mut prompt_count = prompt_ids.len();
         let mut first_id = 0usize;
         let mut event = first;
-        let mut closed_cap = cap;
         let loop_guard_armed =
             self.service.thinking_loop_guard_active(request) && self.service.tokenizer.has("think_close_ids");
         let mut loop_guard = loop_guard_armed.then(crate::thinking_loop::ThinkingLoopGuard::new);
-        let mut seen_thinking = self.out().thinking();
         loop {
             let token = self.service.validate_event(&event, self.out().ids.len(), prompt_count, request, first_id)?;
             let Some(token) = token else {
@@ -1047,13 +1084,13 @@ impl<'s> Handler<'s> {
                     token,
                     first_id,
                     options,
-                    closed_cap.as_ref(),
+                    cap.as_ref(),
                 )?
             } else {
                 None
             };
             match outcome {
-                Some(Outcome::Ended) => return self.end_stopped(closed_cap.as_ref(), loop_guard_armed, prompt_ids),
+                Some(Outcome::Ended) => return self.end_stopped(cap.as_ref(), loop_guard_armed, prompt_ids),
                 Some(Outcome::Continued) => {
                     job = self.wire.jobs.last().unwrap().clone();
                     prompt_count = prompt_ids.len() + self.out().ids.len();
@@ -1072,27 +1109,28 @@ impl<'s> Handler<'s> {
                 }
             }
             let now_thinking = self.out().thinking();
-            seen_thinking |= now_thinking;
-            if (seen_thinking && !now_thinking) || self.out().closed.is_some() {
-                if let Some(guard) = loop_guard.as_mut() {
-                    guard.disable();
-                }
+            if now_thinking && !was_thinking {
+                // A thought opens, and NemoChonk can open more than one. Each has its own guard.
+                loop_guard = loop_guard_armed.then(crate::thinking_loop::ThinkingLoopGuard::new);
             }
-            if closed_cap.is_some() && !now_thinking && !job.think_cap().is_null() {
+            if cap.is_some() && !now_thinking && !job.think_cap().is_null() {
                 job.clear_think_cap();
             }
             if self.out().stopped() {
-                return self.end_stopped(closed_cap.as_ref(), loop_guard_armed, prompt_ids);
+                return self.end_stopped(cap.as_ref(), loop_guard_armed, prompt_ids);
             }
             // The model ended its turn. A close after its stop token would start a second answer.
             let mut closed_now = false;
-            if let Some(c) = closed_cap.clone().filter(|_| !is_stop) {
-                if now_thinking && self.out().ids.len() as i64 == c.tokens {
+            if let Some(c) = cap.as_ref().filter(|_| !is_stop) {
+                let n = self.out().ids.len() as i64;
+                // A thought that opens after the cap is above it at once.
+                if now_thinking && n >= c.tokens {
                     closed_now = true;
+                    let c = ThinkCap { tokens: n, by: c.by };
                     match self.close_thinking(request, prompt_ids, &c, options)? {
                         None => {
                             self.log_turn(
-                                closed_cap.as_ref(),
+                                cap.as_ref(),
                                 loop_guard_armed,
                                 prompt_ids,
                                 &dict! {"finish_reason" => "length"},
@@ -1101,9 +1139,6 @@ impl<'s> Handler<'s> {
                             return self.with_output(|o, w, s| o.finish(w, s, &ev));
                         }
                         Some(prompt) => {
-                            if let Some(guard) = loop_guard.as_mut() {
-                                guard.disable();
-                            }
                             prompt_count = prompt.len();
                             job = self.wire.jobs.last().unwrap().clone();
                             first_id = self.out().ids.len();
@@ -1112,7 +1147,7 @@ impl<'s> Handler<'s> {
                 }
             }
             // Stage 2 safety net: active only while thinking is open; never intervenes outside thinking.
-            if !closed_now && !is_stop && was_thinking && now_thinking && self.out().closed.is_none() {
+            if !closed_now && !is_stop && was_thinking && now_thinking {
                 if let Some(trigger) = loop_guard.as_mut().and_then(|g| g.observe(token)) {
                     let n = self.out().ids.len() as i64;
                     let request_id = self.wire.request_id();
@@ -1127,13 +1162,12 @@ impl<'s> Handler<'s> {
                         job.clear_think_cap();
                     }
                     let loop_cap = ThinkCap { tokens: n, by: "loop_guard" };
-                    closed_cap = Some(loop_cap.clone());
                     let mut close_opts = options.clone();
                     close_opts.insert("log_turn".into(), Value::Bool(false));
                     match self.close_thinking(request, prompt_ids, &loop_cap, &close_opts)? {
                         None => {
                             self.log_turn(
-                                closed_cap.as_ref(),
+                                cap.as_ref(),
                                 loop_guard_armed,
                                 prompt_ids,
                                 &dict! {"finish_reason" => "length"},
@@ -1159,7 +1193,7 @@ impl<'s> Handler<'s> {
                 first_id = self.out().ids.len();
             }
         }
-        self.log_turn(closed_cap.as_ref(), loop_guard_armed, prompt_ids, &event);
+        self.log_turn(cap.as_ref(), loop_guard_armed, prompt_ids, &event);
         let end = end?;
         if first_id != 0 {
             event = self.opened_count(event, prompt_ids);
@@ -1316,9 +1350,20 @@ impl<'s> Handler<'s> {
             _ => (metrics::new_turn(), false),
         };
         let n = self.out().ids.len() as i64;
-        let counts = dict! {"prompt_tokens" => prompt_ids.len(), "completion_tokens" => n,
+        let mut counts = dict! {"prompt_tokens" => prompt_ids.len(), "completion_tokens" => n,
         "finish_reason" => event.get("finish_reason").cloned().unwrap_or(Value::Null)};
-        let line = if self.wire.jobs.len() == 1 {
+        if self.closed_thoughts > 0 {
+            counts.insert("forced_tokens".into(), Value::Int(self.forced_tokens as i64));
+            // The turns of the first and the last job hold all token classes only when there is no job between them.
+            let two_jobs = self.closed_thoughts == 1 && self.wire.jobs.len() == 2;
+            counts.insert("classes_known".into(), Value::Bool(two_jobs));
+        }
+        let line = if let (1, Some(closed)) = (self.wire.jobs.len(), self.out().closed.as_ref()) {
+            // The close took the last token, so no job follows it.
+            counts.insert("think_closed_at".into(), Value::Int(closed.tokens));
+            counts.insert("think_closed_by".into(), Value::str(closed.by));
+            metrics::request_line(&first, &counts, None, None, None)
+        } else if self.wire.jobs.len() == 1 {
             let done = if event.get("event").and_then(Value::as_str) == Some("done") { event } else { &counts };
             metrics::request_line(&first, done, None, None, None)
         } else if self.out().closed.is_none() {
@@ -1352,6 +1397,12 @@ impl<'s> Handler<'s> {
     ) -> Res<Option<Vec<i64>>> {
         let service = self.service;
         let first = self.wire.jobs.last().unwrap().clone();
+        if self.closed_thoughts == MAX_CLOSED_THOUGHTS {
+            // Another close would start another job for a model that only thinks. End as at max_tokens.
+            first.cancel();
+            return Ok(None);
+        }
+        self.closed_thoughts += 1;
         let close = service.tokenizer.think_close_ids()?;
         let n = self.out().ids.len() as i64;
         let keep = (request.max_tokens - n).max(0) as usize;
@@ -1365,6 +1416,7 @@ impl<'s> Handler<'s> {
             let t = *token;
             self.with_output(|o, w, s| o.token(w, s, t, Value::Null))?;
         }
+        self.forced_tokens += written.len();
         if written.len() == close.len() {
             self.output.as_mut().unwrap().closed = Some(cap.clone());
         }
@@ -1402,9 +1454,10 @@ impl<'s> Handler<'s> {
     }
 }
 
-/// When the sentence leaves no answer token in room, the end token alone still lands the thought.
+/// The close text may use half of the room. In a smaller room the end token alone lands the thought, so the reserve
+/// goes to the answer.
 fn shortest_close(mut close: Vec<i64>, room: usize, end_id: Option<i64>) -> Vec<i64> {
-    if close.len() > 1 && close.len() >= room {
+    if close.len() > 1 && close.len() * 2 > room {
         if let Some(pos) = end_id.and_then(|e| close.iter().rposition(|&id| id == e)) {
             return vec![close[pos]];
         }

@@ -157,6 +157,28 @@ class BuildTests(unittest.TestCase):
             self.assertIn("SKIP", res_c24.stdout)
             self.assertNotIn("SAME ISA", res_c24.stdout)
 
+    def test_sanitized_script_serializes_every_dlopen_rust_test(self):
+        # GCC 14.2.0 libasan8 shares GetGlobalLowLevelAllocator() unlocked between
+        # __asan::GetAsanThreadContext (pthread_create) and __asan_register_globals (dlopen).
+        # Every Rust integration test binary that dlopens a sanitized host plugin must run
+        # with --test-threads=1 inside rust/test_sanitized.sh.
+        import fnmatch
+        script = (ROOT / "rust/test_sanitized.sh").read_text()
+        match = re.search(r'^\s*([^\n#]+)\)\s*extra=\(--test-threads=1\)\s*;;', script, re.M)
+        self.assertIsNotNone(match, "rust/test_sanitized.sh must serialize dlopen test binaries with --test-threads=1")
+        patterns = [p.strip() for p in match.group(1).split("|") if p.strip()]
+        loader_re = re.compile(r"\b(?:EnginePlugin::load(?:_resident)?|PluginServeLineLink::start|libc::dlopen)\s*\(")
+        stems = set()
+        for crate_tests in sorted((ROOT / "rust").glob("*/tests")):
+            for rs in crate_tests.rglob("*.rs"):
+                if loader_re.search(rs.read_text()):
+                    rel = rs.relative_to(crate_tests)
+                    stem = rel.parts[0] if len(rel.parts) > 1 else rs.stem
+                    stems.add(stem)
+        self.assertTrue(stems, "expected at least one Rust integration test that dlopens a plugin")
+        missing = sorted(s for s in stems if not any(fnmatch.fnmatch(f"{s}-deadbeef", pat) for pat in patterns))
+        self.assertEqual(missing, [], f"dlopen Rust tests missing from rust/test_sanitized.sh --test-threads=1: {missing}")
+
 
 if __name__ == "__main__":
     unittest.main()

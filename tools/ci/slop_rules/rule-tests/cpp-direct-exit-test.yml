@@ -1,0 +1,23 @@
+id: cpp-direct-exit
+valid:
+  - |
+    void ok() {
+      crucible::Fatal("bad config");
+    }
+  - |
+    void ok_child() {
+      _exit(1);
+    }
+invalid:
+  - |
+    void bad_std() {
+      std::exit(1);
+    }
+  - |
+    void bad_global() {
+      ::exit(2);
+    }
+  - |
+    void bad_plain() {
+      exit(1);
+    }

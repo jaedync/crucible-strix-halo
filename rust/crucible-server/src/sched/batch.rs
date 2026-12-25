@@ -26,7 +26,7 @@ pub const SMALL_ROW_CHUNK: i64 = 8;
 
 // A short Nano tail can release the full prefill grid. Bound its extra turns by both work and elapsed time.
 const NANO_FULL_ROWS: i64 = 4096;
-pub(super) const NANO_CONTENDED_ROWS: i64 = 512;
+pub(crate) const NANO_CONTENDED_ROWS: i64 = 512;
 const NANO_TAIL_TOKENS: i64 = 512;
 const NANO_BURST_STEPS: u8 = 32;
 const NANO_BURST_SECONDS: f64 = 0.75;
@@ -109,6 +109,8 @@ pub struct PausedJob {
     pub original_request_id: u64,
     /// The lease that paused. The engine keeps its state history under this ID.
     pub paused_generation: u64,
+    /// Backpressure clock carried across LIFO pause/resume so output_timeout never resets.
+    pub paused_since: Option<f64>,
 }
 
 /// server/batch_backend.py: LiveRequest
@@ -328,6 +330,8 @@ pub struct Batch {
     pub packed: bool,
     pub packed_op: String,
     pub prefill_interleave: i64,
+    /// Smallest adaptive contended chunk in rows (`CRUCIBLE_PREFILL_ADAPT`). 0 is off.
+    pub prefill_adapt: i64,
     pub interleave_min_rows: i64,
     pub encoder_slice_seconds: f64,
     pub spec_span: usize,
@@ -414,6 +418,7 @@ impl Batch {
             packed: false,
             packed_op: "verify_step".into(),
             prefill_interleave: 0,
+            prefill_adapt: 0,
             interleave_min_rows: INTERLEAVE_MIN_ROWS,
             encoder_slice_seconds: ENCODER_SLICE_SECONDS,
             spec_span: PASS_ROWS as usize,
@@ -447,6 +452,11 @@ impl Batch {
 
     pub(super) fn now(&self) -> f64 {
         self.shared.clock.now()
+    }
+
+    /// Maximum events (tokens plus done) that one decode pass can publish for a request.
+    pub fn pass_event_budget(&self) -> usize {
+        self.spec_span + 1
     }
 
     fn emit(&self, line: &str) {
@@ -775,8 +785,11 @@ impl Batch {
     /// One pass of the _work loop: cancellations, admissions, one scheduled command. True when it made progress.
     pub fn work_once(&mut self) -> SchedResult<bool> {
         self.apply_pending_slot_outcomes();
+        // Enforce output_timeout on active (including held) and paused slow consumers before
+        // serving holds or closing cancelled leases so timed-out jobs leave `active` immediately.
+        let mut progress = self.expire_output_timeouts()?;
         // A cancelled request gives back its active pages before a release and before the telemetry.
-        let mut progress = self.serve_held()?;
+        progress = self.serve_held()? || progress;
         progress = self.cancelled()? || progress;
         let released = self.release_kv_pool()?;
         let requested =
@@ -800,8 +813,17 @@ impl Batch {
                 }
             }
         }
+        // Re-check after admissions (open commands advance the clock) so timed-out jobs leave
+        // `active` before `schedule()` inspects them.
+        if self.expire_output_timeouts()? {
+            progress = true;
+            progress = self.cancelled()? || progress;
+        }
         self.sync_count();
         progress = self.schedule()? || progress;
+        if self.active.values().any(|entry| entry.job.is_cancelled()) {
+            progress = self.cancelled()? || progress;
+        }
         Ok(progress)
     }
 

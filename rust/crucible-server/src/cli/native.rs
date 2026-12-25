@@ -4,6 +4,7 @@
 //! `EngineBackend` (`native_backend`), `Service`, the HTTP listener, signal handling, sd_notify, and the watchdog.
 //! Tests may override `tokenizer_factory` and `backend_factory` on `NativeStartup`.
 use super::api_key::NativeKeyGate;
+use super::family::VisionTemplate;
 use super::memory_fit::{self, Holder, MemoryFit};
 use super::sd_notify::{Fatal, Fault, LogFn, WatchTarget};
 use super::startup::{Call, Class, Raised, Startup, Stream, A, R};
@@ -11,10 +12,11 @@ use crate::draft_capture::DraftCapture;
 use crate::listener::Server;
 use crate::service::{Capture, KeyGate, Service, ServiceOptions, StderrLog};
 use crate::traits::{Backend, Tokenizer};
+use crate::vision::VisionFamily;
 use crucible_chat::Value;
 use std::collections::HashMap;
 use std::net::TcpListener;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -261,6 +263,20 @@ fn kw_str(call: &Call<NativeObj>, name: &str) -> Option<String> {
     }
 }
 
+/// The DeepSeek-V4.1 limits of the checkpoint config, with the image token ID of its tokenizer.
+fn deepseekv41_vision_family(checkpoint: Option<&str>) -> VisionFamily {
+    let checkpoint = checkpoint.map(Path::new);
+    let mut family = checkpoint
+        .and_then(|dir| super::formats::deepseekv41_config(dir).ok())
+        .map_or(crate::vision::DEEPSEEKV41_VISION, |config| config.vision_family());
+    let tokenizer = checkpoint.and_then(|dir| crucible_chat::deepseekv41::DeepseekV41Tokenizer::load(dir).ok());
+    if let Some(id) = tokenizer.and_then(|t| t.image_token_id()) {
+        let id = i64::from(id);
+        (family.start, family.pad, family.end) = (id, id, id);
+    }
+    family
+}
+
 fn kw_obj<'a>(call: &'a Call<NativeObj>, name: &str) -> Option<&'a NativeObj> {
     match call.get(name) {
         Some(A::Obj(o)) => Some(o),
@@ -432,34 +448,15 @@ impl Startup for NativeStartup {
     }
     fn vision_settings(&mut self, call: Call<NativeObj>, family: &str) -> R<NativeObj> {
         // dataclasses.asdict(VisionSettings(...)): the value that ServiceOptions.vision holds.
-        let vision_family = match family {
-            "hy4" => crate::vision::HY4_VISION,
-            "glm5next" => crate::vision::GLM5NEXT_VISION,
-            "nemochonk" => crate::vision::NEMOCHONK_VISION,
-            "deepseekv41" => {
-                let ckpt = kw_str(&call, "checkpoint");
-                let mut vf = ckpt
-                    .as_deref()
-                    .and_then(|p| super::formats::deepseekv41_config(std::path::Path::new(p)).ok())
-                    .map(|c| c.vision_family())
-                    .unwrap_or(crate::vision::DEEPSEEKV41_VISION);
-                if let Some(id) = ckpt
-                    .as_deref()
-                    .and_then(|p| crucible_chat::deepseekv41::DeepseekV41Tokenizer::load(std::path::Path::new(p)).ok())
-                    .and_then(|t| t.image_token_id())
-                {
-                    let tok_id = i64::from(id);
-                    vf.start = tok_id;
-                    vf.pad = tok_id;
-                    vf.end = tok_id;
-                }
-                vf
-            }
-            _ => crate::vision::QWEN_VISION,
+        let template = VisionTemplate::from_name(family);
+        let vision_family = if template == VisionTemplate::DeepseekV41 {
+            deepseekv41_vision_family(kw_str(&call, "checkpoint").as_deref())
+        } else {
+            template.vision_family()
         };
         let mut settings = crate::vision::VisionSettings {
             family: vision_family,
-            reorder_tool_results: matches!(family, "qwen" | "glm5next" | "deepseekv41" | "nemochonk"),
+            reorder_tool_results: template.reorders_tool_results(),
             ..crate::vision::VisionSettings::default()
         };
         if let Some(v) = kw_int(&call, "max_pixels") {
@@ -647,21 +644,12 @@ impl Startup for NativeStartup {
         let listener = s.listener.lock().unwrap_or_else(|e| e.into_inner()).take();
         let Some(listener) = listener else { return Err(Raised::native("OSError", "the server is closed")) };
         let serving = s.server.clone();
-        let handle = std::thread::spawn(move || serving.serve(listener));
+        let handle = std::thread::Builder::new()
+            .name("http-accept".into())
+            .spawn(move || serving.serve(listener))
+            .map_err(|e| os_raised(&e))?;
         *s.thread.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
-        loop {
-            if INTERRUPTED.load(Ordering::SeqCst) {
-                s.server.stop.store(true, Ordering::SeqCst);
-                join(&s);
-                return Err(Raised { class: Class::KeyboardInterrupt, ..Raised::native("KeyboardInterrupt", "") });
-            }
-            let done = s.thread.lock().map(|t| t.as_ref().is_none_or(|h| h.is_finished())).unwrap_or(true);
-            if done {
-                join(&s);
-                return Ok(());
-            }
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
+        wait_for_server_thread(&s)
     }
     fn server_close(&mut self, server: &NativeObj) -> R<()> {
         let s = server_of(server)?;
@@ -669,12 +657,12 @@ impl Startup for NativeStartup {
         if let Some(identity) = s.server.service.identity() {
             identity.stop();
         }
-        join(&s);
+        let joined = join(&s);
         if let Some(identity) = s.server.service.identity() {
             identity.stop();
         }
         s.listener.lock().unwrap_or_else(|e| e.into_inner()).take();
-        Ok(())
+        joined
     }
     fn close(&mut self, obj: &NativeObj) -> R<()> {
         match obj {
@@ -688,13 +676,34 @@ impl Startup for NativeStartup {
     }
 }
 
-fn join(s: &NativeServer) {
+fn wait_for_server_thread(s: &NativeServer) -> R<()> {
+    loop {
+        if INTERRUPTED.load(Ordering::SeqCst) {
+            s.server.stop.store(true, Ordering::SeqCst);
+            join(s)?;
+            return Err(Raised { class: Class::KeyboardInterrupt, ..Raised::native("KeyboardInterrupt", "") });
+        }
+        let done = s.thread.lock().map(|t| t.as_ref().is_none_or(|h| h.is_finished())).unwrap_or(true);
+        if done {
+            join(s)?;
+            if !s.server.stop.load(Ordering::SeqCst) {
+                return Err(Raised::native("RuntimeError", "the HTTP listener thread stopped unexpectedly"));
+            }
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+fn join(s: &NativeServer) -> R<()> {
     let handle = s.thread.lock().unwrap_or_else(|e| e.into_inner()).take();
     if let Some(h) = handle {
         if h.join().is_err() {
             crate::conn::stderr_write("server error: the HTTP listener thread panicked\n");
+            return Err(Raised::native("RuntimeError", "the HTTP listener thread panicked"));
         }
     }
+    Ok(())
 }
 
 /// The HTTP Backend of a ServeBackend.
@@ -753,6 +762,9 @@ impl Backend for BackendRef {
     }
     fn fatal(&self) -> Value {
         self.0.fatal()
+    }
+    fn disk_progress_at(&self) -> f64 {
+        self.0.disk_progress_at()
     }
     fn trace_since(&self, since: f64) -> crate::error::Res<Value> {
         self.0.trace_since(since)
@@ -837,6 +849,9 @@ impl WatchTarget for NativeWatch {
     }
     fn last_event_at(&self) -> Result<f64, Fault> {
         Ok(self.backend.as_ref().ok_or_else(missing)?.last_event_at())
+    }
+    fn disk_progress_at(&self) -> Result<f64, Fault> {
+        Ok(self.backend.as_ref().ok_or_else(missing)?.disk_progress_at())
     }
     fn silence_detail(&self) -> Option<String> {
         self.backend.as_ref()?.silence_detail()
@@ -1126,7 +1141,7 @@ mod tests {
     #[test]
     fn vision_settings_round_trips_through_vision_module() {
         let mut s = NativeStartup::new(vec!["crucible-server".into()]);
-        for family in ["qwen", "hy4", "glm5next", "deepseekv41", "flashnext"] {
+        for family in ["qwen", "hy4", "glm5next", "deepseekv41", "nemochonk", "flashnext"] {
             let mut call = Call::new(vec![]);
             call.kwargs.push(("max_pixels".into(), A::V(Value::Int(1_000_000))));
             call.kwargs.push(("max_images".into(), A::V(Value::Int(4))));
@@ -1245,6 +1260,9 @@ mod tests {
             fn pending_tokens(&self) -> i64 {
                 42
             }
+            fn disk_progress_at(&self) -> f64 {
+                7.5
+            }
             fn prom_counters(&self) -> crate::metrics_prom::CounterSnapshot {
                 crate::metrics_prom::CounterSnapshot { requests: 7, prompt_tokens: 11, ..Default::default() }
             }
@@ -1289,10 +1307,38 @@ mod tests {
         let snap = wrapped.kv_pool_snapshot().expect("BackendRef must forward kv_pool_snapshot");
         assert_eq!(snap.get("object").and_then(Value::as_str), Some("crucible.kv_pool"));
         assert_eq!(wrapped.pending_tokens(), 42, "BackendRef must forward pending_tokens");
+        assert_eq!(wrapped.disk_progress_at(), 7.5, "BackendRef must forward disk_progress_at");
+        assert_eq!(NativeWatch { backend: Some(spy), server: None }.disk_progress_at(), Ok(7.5));
         let counters = wrapped.prom_counters();
         assert_eq!(counters.requests, 7, "BackendRef must forward prom_counters");
         assert_eq!(counters.prompt_tokens, 11, "BackendRef must forward prom_counters");
         let released = wrapped.kv_pool_release(3).ok().flatten().expect("BackendRef must forward kv_pool_release");
         assert!(matches!(released.get("target_segments"), Some(Value::Int(3))));
+    }
+
+    #[test]
+    fn uma_cli_01_accept_thread_panic_propagates_as_fatal_error() {
+        let _guard = NATIVE_RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let service = Arc::new(Service::new(
+            Arc::new(FakeEngine { started: Instant::now(), stops: false }),
+            Arc::new(FakeTokenizer),
+            crate::service::ServiceOptions::default(),
+            None,
+            None,
+            Arc::new(StderrLog),
+        ));
+        let server = Server::new(service);
+        let panicked_thread = std::thread::spawn(|| panic!("simulated accept-thread panic"));
+        let native_server = NativeServer {
+            server,
+            listener: Mutex::new(None),
+            thread: Mutex::new(Some(panicked_thread)),
+            port: 0,
+        };
+        let err = wait_for_server_thread(&native_server)
+            .expect_err("accept-thread panic must propagate as fatal error instead of Ok(())");
+        assert_eq!(err.class, Class::Exception);
+        assert_eq!(err.kind, "RuntimeError");
+        assert!(err.text.contains("panicked"), "{err:?}");
     }
 }

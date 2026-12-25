@@ -53,7 +53,7 @@ build/pd-prefill: FORCE
 	cp "$${CARGO_TARGET_DIR:-rust/target}/release/pd-prefill" $@
 build/crucible: FORCE
 	@mkdir -p $(@D)
-	CRUCIBLE_STATIC_CODECS=$(CRUCIBLE_STATIC_CODECS) cargo build --manifest-path rust/Cargo.toml --release -p crucible-server --bin crucible
+	$(if $(CRUCIBLE_GIT_SHA),CRUCIBLE_GIT_SHA=$(CRUCIBLE_GIT_SHA) )CRUCIBLE_STATIC_CODECS=$(CRUCIBLE_STATIC_CODECS) cargo build --manifest-path rust/Cargo.toml --locked --release -p crucible-server --bin crucible
 	cp "$${CARGO_TARGET_DIR:-rust/target}/release/crucible" $@
 
 # Per-family dynamic engine plugins for local source builds (all seven catalog families).
@@ -322,14 +322,16 @@ rollback:
 
 # Package only the unified server and the portable plugins. RELEASE_LIBDIRS adds library search paths.
 RELEASE_TAG = v$(shell cat VERSION)
-release-engine: CRUCIBLE_STATIC_CODECS = 1
-release-engine: crucible
+release-engine:
 	@test -z "$$(git status --porcelain --untracked-files=no)" || { echo 'release-engine: the tree has local changes. Commit them first.' >&2; exit 1; }
 	@test "$$(git rev-parse '$(RELEASE_TAG)^{commit}' 2>/dev/null)" = "$$(git rev-parse HEAD)" || { echo 'release-engine: HEAD is not the commit of tag $(RELEASE_TAG). Tag the release commit first.' >&2; exit 1; }
 	@mkdir -p build/lib
-	$(ENGINE_STAMP) begin --plugin build/lib/libcrucible_flashnext.so
+	$(ENGINE_STAMP) begin --server build/crucible
+	bash tools/build_release_server.sh --out build/crucible
+	$(ENGINE_STAMP) end --server build/crucible
+	for f in $(PLUGIN_FAMILIES); do $(ENGINE_STAMP) begin --plugin "build/lib/libcrucible_$$f.so" || exit 1; done
 	GPU_ARCH=gfx1151 bash tools/build_release_plugins.sh --out build/lib --crucible-bin build/crucible
-	$(ENGINE_STAMP) end --plugin build/lib/libcrucible_flashnext.so
+	for f in $(PLUGIN_FAMILIES); do $(ENGINE_STAMP) end --plugin "build/lib/libcrucible_$$f.so" || exit 1; done
 	$(PYTHON) tools/release_engine.py release --server-binary build/crucible \
 	  $(foreach f,flashnext qwen4 glm5next inkling2 deepseekv41 nemochonk muse_glimmer,--$(f)-plugin build/lib/libcrucible_$(f).so) \
 	  --rocm-path $(ROCM_PATH) $(foreach d,$(RELEASE_LIBDIRS),--libdir $(d)) --tag $(RELEASE_TAG) --commit "$$(git rev-parse HEAD)" --out dist/release-$(RELEASE_TAG)
@@ -366,15 +368,16 @@ test-cpu: cpu-tests build/crucible
 	build/tests/draft_vocab_test tests/data/draft/blocks65536.txt
 	CXX="$(CXX)" $(PYTHON) -m pytest -q -p no:cacheprovider -n $(TEST_JOBS) tests
 	bash rust/test_sanitized.sh
-	$(PYTHON) -m pytest -q -p no:cacheprovider tools/tests/test_isa_diff.py tools/tests/test_pre_release_gpu_gate.py tools/tests/test_release_perf_canary.py
+	$(PYTHON) -m pytest -q -p no:cacheprovider tools/tests
+	$(PYTHON) -m pytest -q -p no:cacheprovider tools/bf16
 	# Own run: the ngram16 tools import their sibling modules (common, codec) by plain name.
 	$(PYTHON) -m pytest -q -p no:cacheprovider tools/ngram16
 	$(PYTHON) -m unittest discover -s bench/suite -p 'test_*.py'
-	$(PYTHON) -m pytest -q ref/test_exl3_ref.py ref/test_prefill.py ref/test_vision_ref.py
+	$(PYTHON) -m pytest -q -p no:cacheprovider ref --ignore=ref/test_quality_formats.py --ignore=ref/test_vision_hf.py
 
 # PyTorch CPU is an optional dependency. No fp64 model oracle runs here.
 test-reference:
-	$(PYTHON) -m pytest -q ref/test_quality_formats.py ref/test_vision_hf.py
+	$(PYTHON) -m pytest -q -p no:cacheprovider ref/test_quality_formats.py ref/test_vision_hf.py
 
 # The gate tool owns GPU scheduling, fresh artifacts, and the CPU oracle lock.
 test-gpu: engine

@@ -41,6 +41,20 @@ class DefinedSymbolsTest(unittest.TestCase):
         names = sym.defined_symbols(text)
         self.assertEqual(names, {'s', 'F', 'C', 'CFn'})
 
+    def test_a_member_defined_outside_its_class_template_is_not_a_symbol(self):
+        text = '''
+        template <class E> class Session { void Open(int id); std::function<void(int)> Hook(); };
+        template <class E>
+        void Session<E>::Open(int id) { Use(id); }
+        template <class E>
+        std::function<void(int)> Session<E>::Hook() { return {}; }
+        template <class E>
+        Session<E>::Session(E& engine) : engine_(engine) { }
+        template <class T> std::vector<T> Free(const std::vector<T>& v) { return v; }
+        inline std::function<void(int)> Make() { return {}; }
+        '''
+        self.assertEqual(sym.defined_symbols(text), {'Session', 'Free', 'Make'})
+
     def test_raw_strings_and_directives_are_skipped(self):
         text = 'const char* k = R"x(struct Hidden { })x";\n#if defined(A) \\\n && B\nint After = 1;\n'
         self.assertEqual(sym.defined_symbols(text), {'k', 'After'})

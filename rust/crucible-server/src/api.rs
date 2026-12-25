@@ -1,9 +1,11 @@
 //! server/api.py: validate the supported OpenAI request subset before any engine work.
+#[cfg(test)]
+mod golden_tests;
 pub(crate) mod sampling;
-use crate::ablation;
+mod validate;
+pub(crate) use self::validate::validate_with_recipe;
 use crate::error::ApiError;
-use crate::looped;
-use crate::request::{OutputSampling, Request, MAX_THINK_MOE_TOP_K, MTP_WINDOW};
+use crate::request::{OutputSampling, Request, MTP_WINDOW};
 use crucible_chat::pyjson::{self, Duplicates, LoadOptions};
 use crucible_chat::{Dict, Value};
 
@@ -137,9 +139,13 @@ impl Default for ServerDefaults {
     }
 }
 
+/// Near-greedy temperatures at or below this ceiling clear implicit vendor penalties (such as
+/// Qwen4 non-thinking / Flash-Next `presence_penalty = 1.5`) unless the client supplied an explicit penalty.
+pub const NEAR_GREEDY_TEMP_CEILING: f64 = 0.05;
+
 impl ServerDefaults {
     pub(crate) fn penalties(&self, temperature: f64) -> [f64; 3] {
-        if temperature == 0.0 {
+        if temperature <= NEAR_GREEDY_TEMP_CEILING {
             if let Some(explicit) = self.greedy_penalties {
                 return explicit;
             }
@@ -769,406 +775,6 @@ pub fn validate_request(body: &Value, kind: &str, o: &ValidateOptions) -> Result
     validate_with_recipe(body, kind, o, None).map(|(request, _)| request)
 }
 
-pub(crate) fn validate_with_recipe(
-    body: &Value,
-    kind: &str,
-    o: &ValidateOptions,
-    available: Option<&crate::canon::Recipe>,
-) -> Result<(Request, Vec<String>), ApiError> {
-    let Value::Dict(body) = body else {
-        return Err(ApiError::new("The request must be a JSON object."));
-    };
-    let mut unknown: Vec<&String> =
-        body.keys().filter(|k| !is_request_field(k) || (kind != "chat" && *k == "client_metadata")).collect();
-    if !unknown.is_empty() {
-        unknown.sort_by(|a, b| crucible_chat::surrogates::py_cmp(a, b)); // Python's str order (a lone surrogate)
-        let field = unknown[0].clone();
-        return Err(ApiError::param(
-            format!("{field} is not supported. Use temperature, top_k, top_p, min_p, and seed for sampling."),
-            &field,
-        ));
-    }
-    check_client_metadata(body)?;
-    let (requested_name, mode) = crate::modifiers::resolve(body, o)?;
-    let recipe = if mode.canon {
-        Some(available.ok_or_else(|| ApiError::param("This model has no verified prime recipe.", "model"))?)
-    } else {
-        None
-    };
-    let mut rules = mode.rules(body);
-    let controls = sampling::generation_controls(body, recipe, &mut rules)?;
-    let mut penalties = [0.0; 3];
-    for (i, (field, neutral)) in PENALTY_FIELDS.iter().enumerate() {
-        penalties[i] = penalty(&controls, field, field, *neutral)?;
-    }
-    let stop = crate::stop::validate_stop(body.get("stop"))?;
-    let mut ablate = mode.ablate;
-    if body.contains_key(ablation::REQUEST_FIELD) {
-        let ablated = boolean(body.get(ablation::REQUEST_FIELD), ablation::REQUEST_FIELD)?;
-        if ablate && !ablated {
-            return Err(ApiError::param(
-                format!("{} false and the ablated model name disagree. Use one mode.", ablation::REQUEST_FIELD),
-                ablation::REQUEST_FIELD,
-            ));
-        }
-        ablate = ablate || ablated;
-    }
-    if ablate && !o.ablate_available {
-        return Err(ApiError::param(ablation::NO_REQUEST_MODE, "model"));
-    }
-    let loop_flag = if body.contains_key(looped::REQUEST_FIELD) {
-        Some(boolean(body.get(looped::REQUEST_FIELD), looped::REQUEST_FIELD)?)
-    } else {
-        None
-    };
-    let is_looped_alias = mode.passes != 0;
-    if is_looped_alias && !o.loop_available {
-        return Err(ApiError::param(looped::NO_REQUEST_MODE, "model"));
-    }
-    if is_looped_alias && o.loop_max_passes > 0 && mode.passes > o.loop_max_passes {
-        return Err(ApiError::param("The model ID exceeds the engine loop limit.", "model"));
-    }
-    if is_looped_alias && loop_flag == Some(false) {
-        return Err(ApiError::param(
-            format!("{} false and the looped model name disagree. Use one mode.", looped::REQUEST_FIELD),
-            looped::REQUEST_FIELD,
-        ));
-    }
-    let loop_passes = if body.contains_key(looped::PASSES_FIELD) {
-        let passes = integer(body.get(looped::PASSES_FIELD), looped::PASSES_FIELD, 0, looped::MAX_LOOP_PASSES)?;
-        // The explicit -t1 ID and a one-pass body both mean stock execution.
-        let same_single_pass = mode.passes == 1 && passes == 1 && loop_flag.is_none();
-        if (is_looped_alias || loop_flag == Some(true)) && passes < looped::DEFAULT_LOOP_PASSES && !same_single_pass {
-            return Err(ApiError::param(
-                format!(
-                    "{} and the looped mode disagree. Use passes >= {} or disable looping.",
-                    looped::PASSES_FIELD,
-                    looped::DEFAULT_LOOP_PASSES
-                ),
-                looped::PASSES_FIELD,
-            ));
-        }
-        if loop_flag == Some(false) && passes >= looped::DEFAULT_LOOP_PASSES {
-            return Err(ApiError::param(
-                format!(
-                    "{} false and {} >= {} disagree. Use one mode.",
-                    looped::REQUEST_FIELD,
-                    looped::PASSES_FIELD,
-                    looped::DEFAULT_LOOP_PASSES
-                ),
-                looped::PASSES_FIELD,
-            ));
-        }
-        if passes >= looped::DEFAULT_LOOP_PASSES { passes } else { 0 }
-    } else if loop_flag == Some(true) {
-        looped::DEFAULT_LOOP_PASSES
-    } else if mode.passes >= looped::DEFAULT_LOOP_PASSES {
-        mode.passes
-    } else {
-        0
-    };
-    if loop_passes >= looped::DEFAULT_LOOP_PASSES {
-        if !o.loop_available {
-            let param = if body.contains_key(looped::PASSES_FIELD) {
-                looped::PASSES_FIELD
-            } else if body.contains_key(looped::REQUEST_FIELD) {
-                looped::REQUEST_FIELD
-            } else {
-                "model"
-            };
-            return Err(ApiError::param(looped::NO_REQUEST_MODE, param));
-        }
-        if o.loop_max_passes > 0 && loop_passes > o.loop_max_passes {
-            return Err(ApiError::param(
-                format!("{} exceeds the engine limit of {} passes.", looped::PASSES_FIELD, o.loop_max_passes),
-                looped::PASSES_FIELD,
-            ));
-        }
-        let need_banks = looped::passes_to_banks(loop_passes);
-        if o.loop_pass_banks > 0 && need_banks > o.loop_pass_banks {
-            return Err(ApiError::param(
-                format!(
-                    "{} requires {} loop pass banks, exceeding the configured pool of {}.",
-                    looped::PASSES_FIELD, need_banks, o.loop_pass_banks
-                ),
-                looped::PASSES_FIELD,
-            ));
-        }
-    }
-    let (thinking, mut effort, preserve, mut effort_word) =
-        thinking_controls_with(&controls, o.default_thinking, o.allow_numeric_reasoning_effort)?;
-    let nemochonk = o.call_form.as_deref() == Some("nemochonk");
-    if nemochonk && kind == "chat" {
-        // Generic effort normalization aliases high, xhigh and max. v15 treats high and max as
-        // distinct values, so map standard OpenAI effort words onto low, high, and max here.
-        let kwargs = controls.get("chat_template_kwargs").and_then(Value::as_dict);
-        let explicit = controls.get("reasoning_effort").and_then(Value::as_str);
-        let nested = kwargs.and_then(|d| d.get("reasoning_effort")).and_then(Value::as_str);
-        if explicit.zip(nested).is_some_and(|(a, b)| a != b) {
-            return Err(ApiError::param("The two reasoning_effort values disagree.", "reasoning_effort"));
-        }
-        let word = explicit.or(nested).unwrap_or(if thinking { "high" } else { "low" });
-        let mapped = match word {
-            "off" | "none" | "minimal" | "low" => "low",
-            "medium" | "high" => "high",
-            "xhigh" | "max" => "max",
-            _ => {
-                return Err(ApiError::param(
-                    "NemoChonk reasoning_effort must be off, none, minimal, low, medium, high, xhigh, or max.",
-                    "reasoning_effort",
-                ));
-            }
-        };
-        effort = mapped.into();
-        effort_word = Some(mapped.into());
-    }
-    let output_preset = o.defaults.output_sampling_preset.as_str();
-    let defaults = o.defaults.for_mode(thinking);
-    let supplied =
-        SAMPLING_DEFAULT_FIELDS.iter().filter(|k| controls.contains_key(**k)).map(|s| s.to_string()).collect();
-    let scoring = asks_scores(body);
-    let temp_default = if scoring { Value::Int(0) } else { Value::Float(defaults.temperature) };
-    let temperature = number(Some(get_or(&controls, "temperature", &temp_default)), "temperature", "0", "2")?;
-    if !scoring {
-        let inherited = defaults.penalties(temperature);
-        for (i, (name, _)) in PENALTY_FIELDS.iter().enumerate() {
-            if !controls.contains_key(*name) {
-                penalties[i] = inherited[i];
-            }
-        }
-    }
-    let topk_default = Value::Int(defaults.top_k.min(o.vocab));
-    let top_k = integer(Some(get_or(&controls, "top_k", &topk_default)), "top_k", 0, o.vocab)?;
-    let top_p = number(Some(get_or(&controls, "top_p", &Value::Float(defaults.top_p))), "top_p", "0", "1")?;
-    let min_p = number(Some(get_or(&controls, "min_p", &Value::Float(defaults.min_p))), "min_p", "0", "1")?;
-    let seed = match controls.get("seed") {
-        None => crate::pyval::randbits64(),
-        Some(v) => seed_integer(v)?,
-    };
-    let crucible_metrics = boolean(Some(get_or(body, "crucible_metrics", &Value::Bool(false))), "crucible_metrics")?;
-    let cache_control = match body.get("cache_control") {
-        None => "auto".to_string(),
-        Some(Value::Str(s)) if ["auto", "bypass", "refresh"].contains(&s.as_str()) => s.clone(),
-        Some(_) => return Err(ApiError::param("cache_control must be auto, bypass, or refresh.", "cache_control")),
-    };
-    let optional = |key: &str| body.get(key).filter(|v| !v.is_null());
-    let choices = match (optional("n"), o.choices) {
-        (None, _) => 1,
-        (Some(n), None) => integer(Some(n), "n", 1, 1)?,
-        (Some(n), Some(limit)) => limit.read(n)?,
-    };
-    let (count, fill) = match (optional("max_tokens"), optional("max_completion_tokens")) {
-        (Some(_), Some(_)) => {
-            return Err(ApiError::param("Use max_tokens or max_completion_tokens, not both.", "max_tokens"));
-        }
-        (Some(v), None) => (integer(Some(v), "max_tokens", 1, MAX_COUNT)?, false),
-        (None, Some(v)) => (integer(Some(v), "max_completion_tokens", 1, MAX_COUNT)?, false),
-        (None, None) => match defaults.max_tokens {
-            MaxDefault::Count(c) => (integer(Some(&Value::Int(c)), "max_tokens", 1, MAX_COUNT)?, false),
-            MaxDefault::All => (MAX_COUNT, true),
-        },
-    };
-    // At positive temperatures the extra verification rows cost more than
-    // the passes they save. Only change the fallback, not an explicit depth.
-    let spec_default = Value::Int(if temperature > 0.0 {
-        defaults.sampled_spec_cap.map_or(defaults.spec, |cap| defaults.spec.min(cap))
-    } else {
-        defaults.spec
-    });
-    let spec_value = get_or(body, "spec", &spec_default);
-    if defaults.max_spec == 0 && matches!(spec_value, Value::Int(s) if *s > 0) {
-        return Err(ApiError::param("spec: this model has no draft head. Send spec 0 or no spec.", "spec"));
-    }
-    let spec = integer(Some(spec_value), "spec", 0, defaults.max_spec)?;
-    let draft_q = number(Some(get_or(body, "draft_q", &Value::Float(0.3))), "draft_q", "0", "1")?;
-    let draft_head = match body.get("draft_head") {
-        None => "64k".to_string(),
-        Some(Value::Str(s)) if s == "full" || s == "64k" => s.clone(),
-        Some(_) => return Err(ApiError::param("draft_head must be full or 64k.", "draft_head")),
-    };
-    let mtp_prefix =
-        integer(Some(get_or(body, "mtp_prefix", &Value::Int(o.default_mtp_prefix))), "mtp_prefix", 0, MAX_MTP_WINDOW)?;
-    let draft_adapt = if body.contains_key("draft_adapt") {
-        Some(integer(body.get("draft_adapt"), "draft_adapt", 0, 1)?)
-    } else {
-        None
-    };
-    if nemochonk && draft_adapt == Some(1) {
-        return Err(ApiError::param("NemoChonk does not support adaptive drafting.", "draft_adapt"));
-    }
-    if draft_adapt == Some(1) && draft_head != "64k" {
-        return Err(ApiError::param("draft_adapt 1 requires the 64k head.", "draft_adapt"));
-    }
-    let stream = boolean(optional("stream").or(Some(&Value::Bool(false))), "stream")?;
-    let budget = thinking_budget(&controls)?;
-    if nemochonk && budget.is_some() {
-        let kwargs = controls.get("chat_template_kwargs").and_then(Value::as_dict);
-        let field = std::iter::once(&controls).chain(kwargs).find_map(|source| {
-            BUDGET_FIELDS.into_iter().find(|key| source.get(*key).is_some_and(|v| !v.is_null()))
-        }).unwrap_or("max_thinking_tokens");
-        return Err(ApiError::param("NemoChonk uses reasoning_effort instead of a thinking token limit.", field));
-    }
-    let token_ids = boolean(Some(get_or(body, "return_token_ids", &Value::Bool(false))), "return_token_ids")?;
-    let empty = Value::Dict(Dict::new());
-    let options = body.get("stream_options").filter(|v| !v.is_null()).unwrap_or(&empty);
-    let invalid_options =
-        || ApiError::param("stream_options accepts include_usage and include_obfuscation: false.", "stream_options");
-    let Value::Dict(options) = options else {
-        return Err(invalid_options());
-    };
-    if options.get("include_obfuscation").is_some_and(|v| !matches!(v, Value::Bool(false))) {
-        return Err(ApiError::param("Use include_obfuscation: false or omit it.", "stream_options"));
-    }
-    if options.keys().any(|k| !matches!(k.as_str(), "include_usage" | "include_obfuscation")) {
-        return Err(invalid_options());
-    }
-    let usage = boolean(Some(options.get("include_usage").unwrap_or(&Value::Bool(false))), "include_usage")?;
-    let mut messages = vec![];
-    let mut prompt = Value::Null;
-    let mut tools = vec![];
-    let mut choice = Value::str("auto");
-    let mut parallel = true;
-    let mut images: Vec<crate::vision::VisionImage> = vec![];
-    if kind == "chat" {
-        let tools_value = body.get("tools").filter(|v| !v.is_null()).cloned().unwrap_or(Value::List(vec![]));
-        tools = crate::tool_requests::validate_tools(&tools_value)?;
-        let choice_value = body.get("tool_choice").filter(|v| !v.is_null()).cloned().unwrap_or(Value::str("auto"));
-        choice = crate::tool_requests::validate_choice(&choice_value, &tools)?;
-        parallel = boolean(optional("parallel_tool_calls").or(Some(&Value::Bool(true))), "parallel_tool_calls")?;
-        if body.contains_key("prompt") {
-            return Err(ApiError::param("Use messages for chat requests.", "prompt"));
-        }
-        messages = crate::tool_requests::chat_messages(body.get("messages"), o.vision.as_ref(), &mut images)?;
-    } else {
-        if ["tools", "tool_choice", "parallel_tool_calls"].iter().any(|f| body.contains_key(*f)) {
-            return Err(ApiError::param("Tool fields are supported by chat completions only.", "tools"));
-        }
-        if body.contains_key("messages") {
-            return Err(ApiError::param("Use prompt for completion requests.", "messages"));
-        }
-        match body.get("prompt") {
-            Some(Value::List(items)) if !items.is_empty() => {
-                let mut ids = vec![];
-                for item in items {
-                    ids.push(Value::Int(integer(Some(item), "prompt", 0, o.vocab - 1)?));
-                }
-                prompt = Value::List(ids);
-            }
-            Some(Value::Str(s)) if !s.is_empty() => prompt = Value::Str(s.clone()),
-            _ => {
-                return Err(ApiError::param(
-                    "prompt must be nonempty text or one token-ID list. Batches are not supported.",
-                    "prompt",
-                ))
-            }
-        }
-    }
-    let top = scoring_count(body, kind, count, temperature, stream)?;
-    let mut constraint =
-        crate::structured::constraint(body, kind, &tools, &choice, parallel, &o.format_field, o.call_form.as_deref())?;
-    if constraint.is_some() && !o.structured {
-        let format_type = match body.get("response_format") {
-            None | Some(Value::Null) => "text".to_string(),
-            Some(v) if !v.truthy() => "text".to_string(),
-            Some(Value::Dict(d)) => match d.get("type") {
-                None => "text".to_string(),
-                Some(Value::Str(s)) => s.clone(),
-                Some(_) => "?".into(),
-            },
-            Some(_) => "?".into(),
-        };
-        if format_type != "text" {
-            return Err(ApiError::param("This engine has no structured output.", &o.format_field)
-                .with_code("constraint_unsupported"));
-        }
-        constraint = None;
-    }
-    if constraint.is_none()
-        && nemochonk
-        && kind == "chat"
-        && o.structured
-        && choice.as_str() == Some("none")
-        && top == 0
-    {
-        constraint = Some(crate::structured::nemochonk::forbid_tool_tokens()?);
-    }
-    if kind != "chat" {
-        for name in ["output_sampling", "tool_sampling", "think_moe_top_k", "think_moe_alpha_norm"] {
-            if controls.contains_key(name) && !recipe.is_some_and(|r| r.forces(name)) {
-                return Err(ApiError::param(format!("{name} is supported by chat completions only."), name));
-            }
-        }
-    }
-    let think_moe_top_k = controls
-        .get("think_moe_top_k")
-        .map(|v| integer(Some(v), "think_moe_top_k", 1, MAX_THINK_MOE_TOP_K))
-        .transpose()?;
-    let think_moe_alpha_norm = match controls.get("think_moe_alpha_norm") {
-        None => false,
-        Some(_) if think_moe_top_k.is_none() => {
-            return Err(ApiError::param("think_moe_alpha_norm requires think_moe_top_k.", "think_moe_alpha_norm"));
-        }
-        Some(value) => boolean(Some(value), "think_moe_alpha_norm")?,
-    };
-    if constraint.is_some() && top != 0 {
-        return Err(ApiError::param("logprobs is not supported with structured output.", "logprobs"));
-    }
-    let mut r = Request::new(kind, requested_name, count, spec);
-    r.stream = stream;
-    r.include_usage = usage;
-    r.enable_thinking = thinking;
-    r.reasoning_effort = effort;
-    r.return_token_ids = token_ids;
-    r.prompt = prompt;
-    r.messages = messages;
-    r.temperature = temperature;
-    r.top_k = top_k;
-    r.top_p = top_p;
-    r.min_p = min_p;
-    r.seed = seed;
-    if choices > 1 {
-        let supplied = controls.contains_key("seed");
-        let next = |i: u64| if supplied || i == 0 { seed.wrapping_add(i) } else { crate::pyval::randbits64() };
-        r.choice_seeds = (0..choices as u64).map(next).collect();
-    }
-    r.cache_control = cache_control;
-    r.draft_q = draft_q;
-    r.draft_head = draft_head;
-    r.mtp_prefix = mtp_prefix;
-    r.draft_adapt = draft_adapt;
-    r.render_tools = if nemochonk {
-        // Validation supplies a generic object schema for an omitted parameters field. Mistral v15
-        // renders it as {} instead. Retain the original definitions only for prompt rendering.
-        body.get("tools").and_then(Value::as_list).map(<[Value]>::to_vec)
-    } else if o.structured || !o.render_strict {
-        rendered_tools(&tools)
-    } else {
-        None
-    };
-    r.tools = tools;
-    r.tool_choice = choice;
-    r.parallel_tool_calls = parallel;
-    r.stop = stop;
-    r.crucible_metrics = crucible_metrics;
-    r.preserve_thinking = preserve;
-    r.effort_word = effort_word;
-    r.thinking_budget = budget;
-    r.images = images;
-    r.top_logprobs = top;
-    r.max_tokens_all = fill;
-    r.ablate = ablate;
-    r.loop_passes = loop_passes;
-    r.constraint = constraint;
-    r.supplied_sampling = supplied;
-    r.think_moe_top_k = think_moe_top_k;
-    r.think_moe_alpha_norm = think_moe_alpha_norm;
-    r.presence_penalty = penalties[0];
-    r.frequency_penalty = penalties[1];
-    r.repetition_penalty = penalties[2];
-    resolve_phase_sampling(&mut r, &controls, o.vocab, output_preset)?;
-    Ok((r, rules))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1219,5 +825,55 @@ mod tests {
         };
         let req_unstructured = validate_request(&Value::Dict(body_unstructured), "chat", &unstructured).unwrap();
         assert!(req_unstructured.constraint.is_none());
+    }
+
+    #[test]
+    fn near_greedy_temperature_clears_implicit_vendor_penalties_without_affecting_explicit_or_sampled() {
+        let mut options = ValidateOptions::new("qwen4-35b-a3b");
+        options.default_thinking = false;
+        options.defaults = ServerDefaults {
+            temperature: 0.7,
+            top_k: 20,
+            top_p: 0.8,
+            min_p: 0.0,
+            presence_penalty: 1.5,
+            frequency_penalty: 0.0,
+            repetition_penalty: 1.0,
+            greedy_penalties: Some([0.0, 0.0, 1.0]),
+            ..Default::default()
+        };
+
+        let check = |body| validate_request(&Value::Dict(body), "completion", &options).unwrap();
+
+        // Exact greedy and near-greedy coding-agent temperatures clear implicit vendor presence_penalty = 1.5.
+        for temp in [0.0, 0.001, 0.01, 0.05] {
+            let req = check(crate::dict! {"prompt" => "a", "temperature" => temp});
+            assert_eq!(req.presence_penalty, 0.0, "temp={temp}");
+            assert_eq!(req.frequency_penalty, 0.0, "temp={temp}");
+            assert_eq!(req.repetition_penalty, 1.0, "temp={temp}");
+        }
+
+        // Explicit client presence_penalty at near-greedy temperature is preserved verbatim.
+        let explicit = check(crate::dict! {"prompt" => "a", "temperature" => 0.01, "presence_penalty" => 0.5});
+        assert_eq!(explicit.presence_penalty, 0.5);
+
+        // Above the near-greedy ceiling and at normal vendor temperatures, vendor presence_penalty = 1.5 applies.
+        for temp in [0.051, 0.7] {
+            let req = check(crate::dict! {"prompt" => "a", "temperature" => temp});
+            assert_eq!(req.presence_penalty, 1.5, "temp={temp}");
+        }
+        assert_eq!(check(crate::dict! {"prompt" => "a"}).presence_penalty, 1.5);
+
+        // Explicit CLI greedy penalty is still respected at near-greedy temperatures.
+        let mut cli_opts = options.clone();
+        cli_opts.defaults.temperature = 0.01;
+        cli_opts.defaults.greedy_penalties = Some([0.25, 0.0, 1.0]);
+        let cli_req =
+            validate_request(&Value::Dict(crate::dict! {"prompt" => "a"}), "completion", &cli_opts).unwrap();
+        assert_eq!(cli_req.presence_penalty, 0.25);
+        assert!(matches!(
+            cli_opts.defaults.sampling_info(false, VOCAB).get("presence_penalty"),
+            Some(Value::Float(v)) if *v == 0.25
+        ));
     }
 }

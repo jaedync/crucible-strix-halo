@@ -100,7 +100,7 @@ Non-interactive examples:
 
 ```sh
 ./crucible setup --yes --model qwen4 --service yes
-./crucible setup --yes --model nemochonk --abliterated yes --nemo-trunk full-k54
+./crucible setup --yes --model nemochonk --abliterated yes
 ./crucible setup --yes --model none --private-runtime yes
 ```
 
@@ -109,7 +109,7 @@ Common setup options:
 - `--model ALIAS`: choose a model, or `none` to save settings without downloading weights.
 - `--service yes|no`: install or skip the systemd user service (`--yes` alone does not install it).
 - `--abliterated yes|no`: opt-in [abliterated mode](ABLITERATED.md) for `nemochonk`, `qwen4`, `qwen4-5.05`, `flash-next`, or `flash-next-96g`.
-- `--nemo-trunk full-k54`: download the `1.88 GB` higher-precision trunk for `nemochonk` ([details](models/nemochonk.md#4-optional-sidecars)).
+- `--nemo-trunk full-k54|stock`: choose the trunk for `nemochonk`. `full-k54` (`1.88 GB`, higher precision) is the default; pass `--nemo-trunk stock` to opt out ([details](models/nemochonk.md#4-trunk-native-prefill-and-optional-sidecars)).
 - `--state-dir DIR`, `--no-state-dir`: disk KV cache (defaults to `~/.cache/crucible/states` on a local SSD for paged-KV models: `nemochonk`, `qwen4`, `flash-next`, `glm5`, `deepseek`).
 - `--port N`, `--models-dir DIR`, `--download-anyway`, `--dry-run` (all seven families download to the Hugging Face cache; existing legacy `models/` Flash-Next packs stay usable).
 - Python environment: `./crucible` uses only the system Python standard library; setup creates `.venv` only for `--ngram16` or Qwen `--abliterated`.
@@ -167,6 +167,19 @@ amdgpu.gttsize=126976 ttm.pages_limit=32505856
 - **Manual:** Add the parameters to `/boot/loader/entries/*.conf` (systemd-boot), `GRUB_CMDLINE_LINUX_DEFAULT` in `/etc/default/grub` then `sudo grub-mkconfig -o /boot/grub/grub.cfg`, or `/etc/kernel/cmdline` then rebuild your UKI (`sudo mkinitcpio -P`). Keep existing parameters and restart.
 
 **Check (after restart):** `cat /sys/class/drm/card*/device/mem_info_gtt_total` reports about `133000000000` on a 128 GB host. Run `./crucible doctor` and confirm `PASS gtt`.
+
+### Linux 7.3 GPU freezes
+
+**Symptom:** The desktop or the GPU freezes, and `sudo dmesg` shows `ring gfx_0.1.0 timeout`.
+
+**Cause:** Linux 7.3 to 7.3.10 and the 7.4 release candidates use a second graphics pipe (`pipe1`) on `gfx1151`.
+This pipe can stop the GPU, mostly when a desktop or a game runs ([ROCm/amdgpu#251](https://github.com/ROCm/amdgpu/issues/251)).
+
+**Fix:** Install Linux 7.3.11 or later, or Linux 7.4 or later. These versions disable `pipe1`.
+If your distribution does not have one of these versions, use Linux 7.2.
+Then restart the host.
+
+**Check:** `uname -r` shows the new version, and `./crucible doctor` reports `PASS gfx-pipe1`.
 
 ## Verify with one request
 

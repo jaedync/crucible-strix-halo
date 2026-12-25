@@ -18,18 +18,11 @@ pub const PACK_ENTER: usize = 2;
 pub const PACK_EXIT: usize = 1;
 /// server/batch_scheduler.py: MODEL_LAYERS (the engine's layer count)
 pub const MODEL_LAYERS: i64 = 48;
-/// server/batch_scheduler.py: PASS_EVENTS (the most tokens plus done that one pass publishes for a request)
-pub const PASS_EVENTS: usize = 9;
+/// Default per-pass event budget (SPEC_SPAN_MAX tokens plus done = 17).
+/// Active batch workers compute `Batch::pass_event_budget()` (`spec_span + 1`).
+pub const PASS_EVENTS: usize = 17;
 /// server/batch_scheduler.py: INTERLEAVE_MIN_ROWS
 pub const INTERLEAVE_MIN_ROWS: i64 = 300;
-/// Prefix length where contended chunks and `--prefill-interleave` start to tighten.
-/// Mirrors `engine/runtime/prefill_adapt.h`.
-pub const PREFILL_ADAPT_START: i64 = 100_000;
-/// Floor for adapted contended NemoChonk chunks (16-row grid, above interleave-min-rows).
-pub const PREFILL_ADAPT_FLOOR_ROWS: i64 = 512;
-pub const PREFILL_ADAPT_GRID: i64 = 16;
-/// Tightest automatic interval. `--prefill-interleave 1` stays 1.
-pub const PREFILL_ADAPT_MIN_EVERY: i64 = 2;
 /// server/batch_scheduler.py: ENCODER_SLICE_SECONDS
 pub const ENCODER_SLICE_SECONDS: f64 = 0.076;
 /// server/batch_scheduler.py: ENCODER_SLICE_BAND
@@ -53,54 +46,6 @@ pub fn encoder_rows(slices: i64, slice_seconds: f64, rate: f64) -> i64 {
         py_round(slices.min(ENCODER_SLICES_MAX) as f64 * slice_seconds * rate)
     } else {
         0
-    }
-}
-
-/// Contended layer-interleave chunk rows. `base` is the advertised pass_rows.
-/// Exact mode and already-small grids keep `base`. Solo prefill does not call this.
-pub fn adaptive_contended_prefill_rows(base: i64, context_pos: i64) -> i64 {
-    if base <= PREFILL_ADAPT_FLOOR_ROWS || context_pos < PREFILL_ADAPT_START {
-        return base;
-    }
-    let mut rows = base.saturating_mul(PREFILL_ADAPT_START) / context_pos;
-    if rows > base {
-        rows = base;
-    }
-    if rows < PREFILL_ADAPT_FLOOR_ROWS {
-        rows = PREFILL_ADAPT_FLOOR_ROWS;
-    }
-    rows = rows / PREFILL_ADAPT_GRID * PREFILL_ADAPT_GRID;
-    if rows < PREFILL_ADAPT_FLOOR_ROWS {
-        PREFILL_ADAPT_FLOOR_ROWS
-    } else {
-        rows
-    }
-}
-
-/// Tighten `--prefill-interleave` as the prefix grows. Never coarser than `base`.
-pub fn adaptive_prefill_interleave(base: i64, context_pos: i64) -> i64 {
-    if base <= 1 || context_pos < PREFILL_ADAPT_START {
-        return base;
-    }
-    let mut every = base.saturating_mul(PREFILL_ADAPT_START) / context_pos;
-    if every > base {
-        every = base;
-    }
-    if every < PREFILL_ADAPT_MIN_EVERY {
-        PREFILL_ADAPT_MIN_EVERY
-    } else {
-        every
-    }
-}
-
-/// Event queues must hold the tightest interval the adapter may emit.
-pub fn prefill_interleave_capacity_every(base: i64) -> i64 {
-    if base <= 0 {
-        0
-    } else if base == 1 {
-        1
-    } else {
-        PREFILL_ADAPT_MIN_EVERY.min(base)
     }
 }
 
@@ -359,63 +304,6 @@ mod tests {
     }
 
     #[test]
-    fn test_adaptive_contended_rows_keep_short_context_and_exact_grids() {
-        assert_eq!(adaptive_contended_prefill_rows(2048, 0), 2048);
-        assert_eq!(adaptive_contended_prefill_rows(2048, 99_999), 2048);
-        assert_eq!(adaptive_contended_prefill_rows(2048, 100_000), 2048);
-        assert_eq!(adaptive_contended_prefill_rows(256, 400_000), 256);
-        assert_eq!(adaptive_contended_prefill_rows(512, 400_000), 512);
-        assert_eq!(adaptive_contended_prefill_rows(4096, 50_000), 4096);
-    }
-
-    #[test]
-    fn test_adaptive_contended_rows_scale_with_long_context() {
-        assert_eq!(adaptive_contended_prefill_rows(2048, 200_000), 1024);
-        assert_eq!(adaptive_contended_prefill_rows(2048, 300_000), 672);
-        assert_eq!(adaptive_contended_prefill_rows(2048, 400_000), 512);
-        assert_eq!(adaptive_contended_prefill_rows(2048, 524_288), 512);
-        for pos in [100_000, 150_000, 200_000, 300_000, 400_000, 524_288] {
-            let rows = adaptive_contended_prefill_rows(2048, pos);
-            assert!((512..=2048).contains(&rows), "pos={pos} rows={rows}");
-            assert_eq!(rows % PREFILL_ADAPT_GRID, 0, "pos={pos} rows={rows}");
-        }
-    }
-
-    #[test]
-    fn test_adaptive_interleave_tightens_only_after_100k() {
-        assert_eq!(adaptive_prefill_interleave(0, 400_000), 0);
-        assert_eq!(adaptive_prefill_interleave(1, 400_000), 1);
-        assert_eq!(adaptive_prefill_interleave(10, 0), 10);
-        assert_eq!(adaptive_prefill_interleave(10, 99_999), 10);
-        assert_eq!(adaptive_prefill_interleave(10, 100_000), 10);
-        assert_eq!(adaptive_prefill_interleave(10, 200_000), 5);
-        assert_eq!(adaptive_prefill_interleave(10, 300_000), 3);
-        assert_eq!(adaptive_prefill_interleave(10, 400_000), 2);
-        assert_eq!(adaptive_prefill_interleave(10, 524_288), 2);
-        assert_eq!(adaptive_prefill_interleave(8, 200_000), 4);
-        assert_eq!(prefill_interleave_capacity_every(0), 0);
-        assert_eq!(prefill_interleave_capacity_every(1), 1);
-        assert_eq!(prefill_interleave_capacity_every(10), 2);
-        assert_eq!(prefill_interleave_capacity_every(2), 2);
-    }
-
-    #[test]
-    fn test_short_warm_prefill_beats_a_300k_cold_prefill() {
-        let pending = [pp(1, 300_000, 0.0), pp(2, 64, 1.0), pp(3, 512, 1.1)];
-        assert_eq!(choose(1.2, &[], &pending, 0.0, 1000.0), Some(Action::Prefill(2)));
-        assert_eq!(choose(1.2, &[9], &pending, 1.1, 1000.0), Some(Action::Prefill(2)));
-    }
-
-    #[test]
-    fn test_starved_300k_prefill_still_runs() {
-        let long = pp(1, 300_000, 0.0);
-        let short = pp(2, 64, 700.0);
-        let due = AGING_FLOOR_SECONDS + AGING_FACTOR * 300_000.0 / 1000.0;
-        assert_eq!(choose(due - 0.1, &[], &[long, short], 0.0, 1000.0), Some(Action::Prefill(2)));
-        assert_eq!(choose(due + 1e-6, &[], &[long, short], 0.0, 1000.0), Some(Action::Prefill(1)));
-    }
-
-    #[test]
     fn test_encoder_rows_are_slices_times_slice_time_times_rate() {
         assert_eq!(encoder_rows(29, ENCODER_SLICE_SECONDS, 1500.0), py_round(29.0 * 0.076 * 1500.0));
         assert_eq!(encoder_rows(29, ENCODER_SLICE_SECONDS, 1500.0), 3306);
@@ -436,10 +324,7 @@ mod tests {
         assert_eq!(choose_with(10.0, &[1, 2], &short_pending, 9.6, 1000.0, fresh), Some(Action::Prefill(5)));
         assert_eq!(choose_with(11.2, &[1, 2], &short_pending, 9.6, 1000.0, fresh), Some(Action::Step(vec![1, 2])));
         let established = ChooseOptions { burst_fresh: false, ..Default::default() };
-        assert_eq!(
-            choose_with(10.0, &[1, 2], &short_pending, 9.6, 1000.0, established),
-            Some(Action::Step(vec![1, 2]))
-        );
+        assert_eq!(choose_with(10.0, &[1, 2], &short_pending, 9.6, 1000.0, established), Some(Action::Step(vec![1, 2])));
         let long_pending = [pp(5, 4096, 9.0)];
         assert_eq!(choose_with(10.0, &[1, 2], &long_pending, 9.6, 1000.0, fresh), Some(Action::Step(vec![1, 2])));
     }

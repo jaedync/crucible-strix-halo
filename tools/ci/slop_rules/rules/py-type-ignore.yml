@@ -1,0 +1,12 @@
+id: py-type-ignore
+language: python
+severity: warning
+message: "`# type: ignore` or `# pyright: ignore` disables static type checking on this line."
+note: "Fix the underlying type mismatch instead of adding a type-checker suppression comment."
+metadata:
+  family: checker-off
+  precision: high
+  overlap: { ruff: [PGH003], mypy: [warn_unused_ignores] }
+rule:
+  kind: comment
+  regex: '#\s*(type:\s*ignore|pyright:\s*ignore|mypy:\s*disable-error-code)'

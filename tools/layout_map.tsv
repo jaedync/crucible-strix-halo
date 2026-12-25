@@ -25,6 +25,28 @@ engine/serve/miss_ledger.h	engine/serve/miss_ledger.h	serve	Miss ledger of batch
 engine/serve/serve_line.h	engine/serve/serve_line.h	serve	Serve JSON-line limit that follows the context, and the block line reader of both serve loops.	New file; tests/serve_line_test.cpp.
 engine/serve/state_stop.h	engine/serve/state_stop.h	serve	Stop rule of the disk tier: flush time and the stop signals that a tier engine outlives.	New file (stop-fit); tests/state_stop_test.cpp.
 engine/batched_serve.h	engine/serve/batched_serve.h	serve	Batched serve protocol loop.	
+engine/serve/batch_event.h	engine/serve/batch_event.h	serve	The event of the batched session and its done and step fields.	New file; tests/batch_session_test.cpp.
+engine/serve/batch_session_hooks.h	engine/serve/batch_session_hooks.h	serve	The hook set of the batched session: caches, disk, drafts and remote prefill.	New file; tests/batch_session_test.cpp.
+engine/serve/draft_caps.h	engine/serve/draft_caps.h	serve	The draft row caps of one shared verification pass.	New file; tests/batch_session_test.cpp.
+engine/serve/batch_session_validate.h	engine/serve/batch_session_validate.h	serve	BatchSession members: the request checks before an open.	New file; tests/batch_session_test.cpp.
+engine/serve/batch_session_open.h	engine/serve/batch_session_open.h	serve	BatchSession members: slot choice, claim, cache restore and the open report.	New file; tests/batch_session_test.cpp.
+engine/serve/batch_session_slots.h	engine/serve/batch_session_slots.h	serve	BatchSession members: append, fork, pause, end and close of a slot.	New file; tests/batch_append_test.cpp, tests/batch_fork_test.cpp.
+engine/serve/batch_session_copies.h	engine/serve/batch_session_copies.h	serve	BatchSession members: twin and prefix copies between slots.	New file; tests/batch_session_test.cpp.
+engine/serve/batch_session_launch.h	engine/serve/batch_session_launch.h	serve	BatchSession members: the plan of one prefill launch (rows, cuts and save points).	New file; tests/batch_session_test.cpp.
+engine/serve/batch_session_prefill.h	engine/serve/batch_session_prefill.h	serve	BatchSession members: one prefill chunk, alone or in a bucket.	New file; tests/prefill_join_test.cpp.
+engine/serve/batch_session_decode.h	engine/serve/batch_session_decode.h	serve	BatchSession members: decode steps and speculative verification.	New file; tests/batch_session_test.cpp.
+engine/serve/batch_session_publish.h	engine/serve/batch_session_publish.h	serve	BatchSession members: sampled tokens to events, commits and request ends.	New file; tests/batch_session_test.cpp.
+engine/serve/batch_mtp_slots.h	engine/serve/batch_mtp_slots.h	serve	Shared MTP carry buffers of the batched slots.	New file; tests/test_carry_bytes.py.
+engine/serve/batch_prefix_cache.h	engine/serve/batch_prefix_cache.h	serve	BatchPrefixCacheT: the prefix caches of batched serve (slot, host and disk).	New file; tests/test_lazy_order.py.
+engine/serve/batch_prefix_hooks.h	engine/serve/batch_prefix_hooks.h	serve	BatchPrefixCacheT members: the session hooks that reach the caches.	New file; tests/test_lazy_order.py.
+engine/serve/batch_prefix_restore.h	engine/serve/batch_prefix_restore.h	serve	BatchPrefixCacheT members: restores from the slot, host and disk tiers.	New file; tests/test_lazy_order.py.
+engine/serve/batch_prefix_save.h	engine/serve/batch_prefix_save.h	serve	BatchPrefixCacheT members: snapshots, prefill cuts and saves.	New file; tests/test_lazy_order.py.
+engine/serve/batch_prefix_disk.h	engine/serve/batch_prefix_disk.h	serve	BatchPrefixCacheT members: spill, staging and flush of the disk tier.	New file; tests/batch_state_disk_test.cpp.
+engine/serve/paged_pd_bridge.h	engine/serve/paged_pd_bridge.h	serve	PagedPdBridgeT: remote prefill hooks of the paged KV pool.	New file; tests/pd_native_test.cpp.
+engine/serve/batch_spec_decoder.h	engine/serve/batch_spec_decoder.h	serve	BatchSpecDecoderT: the MTP draft state of each batched request.	New file; tests/test_draft_stop.py, tests/test_carry_bytes.py.
+engine/serve/batch_spec_warmup.h	engine/serve/batch_spec_warmup.h	serve	BatchSpecDecoderT members: open, resume and MTP warm-up of a request.	New file; tests/test_draft_stop.py.
+engine/serve/batch_spec_propose.h	engine/serve/batch_spec_propose.h	serve	BatchSpecDecoderT members: solo and grouped draft chains.	New file; tests/test_draft_stop.py.
+engine/serve/batch_spec_accept.h	engine/serve/batch_spec_accept.h	serve	BatchSpecDecoderT members: acceptance of the verified drafts.	New file; tests/test_draft_stop.py.
 engine/batched_serve_protocol.h	engine/serve/batched_serve_protocol.h	serve	Batched serve commands.	
 engine/batched_serve_settings.h	engine/serve/batched_serve_settings.h	serve	Batched serve startup settings.	
 engine/serve/batch_serve_loop.h	engine/serve/batch_serve_loop.h	serve	The command loop, ready line and output sink of batched serve (CPU code; the CLI and the serve line share it).	New file (Pillar 2 M2); tests/batch_serve_loop_test.cpp.
@@ -74,6 +96,7 @@ engine/runtime/prefill_checkpoints.h	engine/runtime/prefill_checkpoints.h	runtim
 engine/runtime/kv_spill_io.h	engine/runtime/kv_spill_io.h	runtime	Bounded async SSD spill writer, SHA-256 verified page reload, and NVMe Sensor 2 thermal reader.	Tests: tests/nemochonk/test_session.cc.
 engine/runtime/kv_spill_storage.h	engine/runtime/kv_spill_storage.h	runtime	Resolve --state-dir mount, dm/md/Btrfs/ZFS/NVMe multipath topology to backing NVMe controllers.	Tests: tests/kv_spill_thermal_test.cpp.
 engine/runtime/kv_spill_zfs.h	engine/runtime/kv_spill_zfs.h	runtime	Bounded posix_spawn OpenZFS pool member enumeration for KV-spill thermal scoping.	Tests: tests/kv_spill_thermal_test.cpp.
+engine/runtime/kv_write_ledger.h	engine/runtime/kv_write_ledger.h	runtime	Daily SSD write ledger of all paged KV engines on one state folder: add and rename under write-ledger.lock.	New file: moved out of kv_spill_io.h; tests/kv_spill_store_test.cpp.
 engine/runtime/nvme_controller.h	engine/runtime/nvme_controller.h	runtime	NVMe controller sysfs identity parsing shared by spill storage resolution and hwmon thermal reader.	Tests: tests/kv_spill_thermal_test.cpp.
 engine/runtime/prefill_rows.h	engine/runtime/prefill_rows.h	runtime	Prefill row limits (moved down from engine.hip).	
 engine/draft_vocab.h	engine/runtime/draft_vocab.h	runtime	Embedded draft vocabulary selection.	
@@ -132,7 +155,6 @@ engine/prefill_engine.inc	engine/runtime/prefill_engine.inc	runtime	Fragment ins
 engine/prefill_front_check.h	engine/runtime/prefill_front_check.h	runtime	Engine-order check for MoE prefill tiles.	
 engine/prefill_hc.h	engine/layers/prefill_hc.h	layers	Prefill HC kernels.	
 engine/prefill_interleave.h	engine/runtime/prefill_interleave.h	runtime	Decode passes between prefill layers.	
-engine/runtime/prefill_adapt.h	engine/runtime/prefill_adapt.h	runtime	Context-aware contended prefill chunk size and interleave cadence.	New file.
 engine/prefill_items.h	engine/exl3/prefill_items.h	exl3	Input-transform item arithmetic.	
 engine/prefill_launch.h	engine/model/flashnext/prefill_launch.h	model/flashnext	Prefill row schedule constants.	Could be runtime/; kernels/prefill_moe.h includes it.
 engine/prefill_linear.h	engine/exl3/prefill_linear.h	exl3	Batched EXL3 prefill plans.	
@@ -348,6 +370,8 @@ engine/model/inkling2/quant_embed.h	engine/model/inkling2/quant_embed.h	model/in
 engine/model/inkling2/tensors.h	engine/model/inkling2/tensors.h	model/inkling2	Inkling 2 tensor naming, strict-FP32 table, w13 de-interleave, query merge, NVFP4/MXFP8 decode.	New file (feat/inkling2-phase1); tests/inkling2/test_inkling2_pack_reader.cc.
 engine/model/inkling2/pack_reader.h	engine/model/inkling2/pack_reader.h	model/inkling2	Fail-closed Inkling 2 checkpoint validator and host F32 tensor loader.	New file (feat/inkling2-phase1); tests/inkling2/test_inkling2_pack_reader.cc.
 engine/model/inkling2/state.h	engine/model/inkling2/state.h	model/inkling2	Inkling 2 48-application KV cache, short-conv rings, and memory sizing helpers.	New file (feat/inkling2-phase1); tests/inkling2/test_inkling2_pack_reader.cc.
+engine/model/inkling2/prefix_cache.h	engine/model/inkling2/prefix_cache.h	model/inkling2	Bounded LRU cache of whole Inkling 2 turns and the packed host snapshot.	Tests: tests/inkling2/test_inkling2_prefix_cache.cc.
+engine/model/inkling2/gpu_prefix_snapshot.h	engine/model/inkling2/gpu_prefix_snapshot.h	model/inkling2	Packed device snapshot of target KV, short-conv rings, and the MTP or DFlash context.	Tests: tests/inkling2/test_inkling2_prefix_cache_gpu.hip.
 engine/model/inkling2/cpu_forward.h	engine/model/inkling2/cpu_forward.h	model/inkling2	Host FP32/BF16 reference forward pass for inkling2_loop.	New file (feat/inkling2-phase1); tests/inkling2/test_inkling2_oracle.py.
 engine/cli/main.cc	engine/cli/main.cc	cli	The main() of the CMake engine binaries: calls CrucibleCliMain (gen_cli.h under ENGINE_LIBRARY).	New file (Pillar 2 M0): the engine builds as libcrucible_engine.a.
 engine/ffi/README.md	engine/ffi/README.md	ffi	Charter of the engine C ABI module.	New file (Pillar 2 M0).
@@ -459,6 +483,13 @@ engine/model/deepseekv41/fp8_linear.h	engine/model/deepseekv41/fp8_linear.h	mode
 engine/model/deepseekv41/prefill_wmma.h	engine/model/deepseekv41/prefill_wmma.h	model/deepseekv41	Packed dense and routed projections, HC tiles and fused output transforms.	tests/deepseekv41/test_deepseekv41_gpu_parity.hip.
 engine/model/deepseekv41/moe_widths.h	engine/model/deepseekv41/moe_widths.h	model/deepseekv41	Routed expert width sets for fast decode and grouped prefill.	tests/deepseekv41/test_deepseekv41_prefill_policy.cc
 engine/model/deepseekv41/prefill_policy.h	engine/model/deepseekv41/prefill_policy.h	model/deepseekv41	Pure-host dispatch rules for packed K=5/K=6 dense prefill and the decode cache policy (aux=6).	New file (perf/dsv41-prefill-v0452); tests/deepseekv41/test_deepseekv41_prefill_policy.cc.
+engine/model/glm5next/gpu_moe_rows.h	engine/model/glm5next/gpu_moe_rows.h	model/glm5next	Routed experts of one decode pass with 5 to 32 rows: one weight read for up to eight rows that share an expert.	New file (perf/glm-deepseek-stage2); tests/glm5next/test_glm5next_decode_rows_gpu.hip.
+engine/model/glm5next/gpu_wide_rows.h	engine/model/glm5next/gpu_wide_rows.h	model/glm5next	K=6 projections of one decode pass with 17 to 32 rows: one weight read for two WMMA row tiles.	New file (perf/glm-deepseek-stage2); tests/glm5next/test_glm5next_decode_rows_gpu.hip.
+engine/model/glm5next/f16_tiles.h	engine/model/glm5next/f16_tiles.h	model/glm5next	Decode projections with F16 weights: LDS input tiles and early loads for 1 to 16 rows.	New file (perf/glm-deepseek-stage2); tests/glm5next/test_glm5next_f16_tiles_gpu.hip.
+engine/model/deepseekv41/hc_decode.h	engine/model/deepseekv41/hc_decode.h	model/deepseekv41	Hyper-connection input mix and RMS norm of decode rows with early loads.	New file (perf/glm-deepseek-stage2); tests/deepseekv41/test_deepseekv41_prefill_dense_gpu.hip.
+engine/model/deepseekv41/decode_fused.h	engine/model/deepseekv41/decode_fused.h	model/deepseekv41	EXL3 K=5 and K=6 projections of 1 to 6 rows with their input and output transforms in one launch.	New file (perf/glm-deepseek-stage2); tests/deepseekv41/test_deepseekv41_decode_fused_gpu.hip.
+engine/model/deepseekv41/prefill_f16.h	engine/model/deepseekv41/prefill_f16.h	model/deepseekv41	Dense FP16 prefill projection with shared LDS stages.	New file (perf/glm-deepseek-stage2); tests/deepseekv41/test_deepseekv41_prefill_dense_gpu.hip.
+engine/model/deepseekv41/verify_rows.h	engine/model/deepseekv41/verify_rows.h	model/deepseekv41	EXL3 expert projections that decode each weight tile once for up to six rows.	New file (perf/glm-deepseek-stage2); tests/deepseekv41/test_deepseekv41_verify_rows_gpu.hip.
 engine/model/deepseekv41/wide_decode.h	engine/model/deepseekv41/wide_decode.h	model/deepseekv41	WMMA decode projections that read each weight tile once for up to 32 rows.	New file (perf/dsv41-wide-decode); tests/deepseekv41/test_deepseekv41_wide_decode_gpu.hip.
 engine/model/deepseekv41/hc_fused_math.h	engine/model/deepseekv41/hc_fused_math.h	model/deepseekv41	Shared host/device BF16-rounded arithmetic and slot helpers for the fused HC prefill pass.	New file (perf/dsv41-prefill-v0452); tests/deepseekv41/test_deepseekv41_hc_fused_host.cc.
 engine/model/deepseekv41/hc_fused.h	engine/model/deepseekv41/hc_fused.h	model/deepseekv41	Bitwise-identical fused Hyper-Connection PostRes + Mix + PreNorm prefill kernel.	New file (perf/dsv41-prefill-v0452); tests/deepseekv41/test_deepseekv41_prefill_v0452_gpu.hip.
@@ -483,8 +514,8 @@ engine/runtime/phase_routing.h	engine/runtime/phase_routing.h	runtime	Expert job
 engine/serve/pd_handoff.h	engine/serve/pd_handoff.h	serve	Prompt snapshot metadata and KV block layout.	tests/pd_native_test.cpp
 engine/serve/pd_native.h	engine/serve/pd_native.h	serve	Native prefill export, bounded staging and single-use decoder claims.	tests/pd_native_test.cpp
 engine/serve/pd_options.h	engine/serve/pd_options.h	serve	Remote prefill engine options.	tests/batched_serve_settings_test.cpp
-engine/serve/pd_usb4.h	engine/serve/pd_usb4.h	serve	Optional USB4 host byte streams for remote prefill.	tests/pd_usb4_test.cpp
-engine/serve/pd_wire.h	engine/serve/pd_wire.h	serve	Authenticated two-path transport for full and incremental snapshots.	tests/pd_wire_test.cpp
+engine/serve/pd_usb4.h	engine/serve/pd_usb4.h	serve	Optional USB4 host byte streams for remote prefill.	tests/pd_usb4_test.cpp, tests/pd_lease_test.cpp
+engine/serve/pd_wire.h	engine/serve/pd_wire.h	serve	Authenticated two-path transport for full and incremental snapshots.	tests/pd_wire_test.cpp, tests/pd_lease_test.cpp
 engine/serve/phase_protocol.h	engine/serve/phase_protocol.h	serve	Shared phase parser, sampling inheritance and routing cache identity.	Tests: tests/tool_phase_test.cpp, tests/phase_sampling_test.cpp.
 engine/layers/moe_routing_config.h	engine/layers/moe_routing_config.h	layers	Runtime MoE top-k override (CRUCIBLE_MOE_TOP_K) and per-token alpha_norm (CRUCIBLE_MOE_ALPHA_NORM, arXiv:2612.13386 Eq. 4) parser and CPU math reference.	Tests: tests/moe_alpha_norm_test.cpp, tests/moe_alpha_norm_gpu_test.hip.
 engine/layers/hc_wmma_hilo.h	engine/layers/hc_wmma_hilo.h	layers	Fused 2-launch high+low FP16 WMMA INT8 hyper-connection read for Qwen4 R=1..16 (full FP32 precision, zero extra WMMA ops at R<=8).	Tests: tests/qwen4_2x_kernels_gpu_test.hip.
@@ -511,6 +542,7 @@ engine/model/nemochonk/weights.h	engine/model/nemochonk/weights.h	model/nemochon
 engine/model/nemochonk/ops.h	engine/model/nemochonk/ops.h	model/nemochonk	Wide residual, normalization, router and activation operations.	Tests: tests/nemochonk/.
 engine/model/nemochonk/model.h	engine/model/nemochonk/model.h	model/nemochonk	Forward and speculative state interface.	Tests: tests/nemochonk/.
 engine/model/nemochonk/forward.h	engine/model/nemochonk/forward.h	model/nemochonk	Shared text and MTP forward schedule.	Tests: tests/nemochonk/.
+engine/model/nemochonk/native_prefill_forward.h	engine/model/nemochonk/native_prefill_forward.h	model/nemochonk	Default native BF16 Huffman and MXFP8 TileProduct prefill schedule and stream overlap.	Tests: tests/nemochonk/test_native_prefill.hip.
 engine/model/nemochonk/batch_forward.h	engine/model/nemochonk/batch_forward.h	model/nemochonk	Batched draft, verification and commit across slots.	Tests: tests/nemochonk/.
 engine/model/nemochonk/batch_pass.h	engine/model/nemochonk/batch_pass.h	model/nemochonk	Row maps for packed decode and draft selection.	Tests: tests/nemochonk/.
 engine/model/nemochonk/batch_attention.h	engine/model/nemochonk/batch_attention.h	model/nemochonk	Per-row causal attention over independent KV caches.	Tests: tests/nemochonk/.
@@ -526,6 +558,16 @@ engine/model/nemochonk/kernels/sparse_decode.h	engine/model/nemochonk/kernels/sp
 engine/model/nemochonk/kernels/sparse_prompt.h	engine/model/nemochonk/kernels/sparse_prompt.h	model/nemochonk/kernels	Expert W2 prefill for few routes that skips exact zero activations.	Tests: tests/nemochonk/kernel_sparse_w2.hip.
 engine/model/nemochonk/kernels/short_prompt.h	engine/model/nemochonk/kernels/short_prompt.h	model/nemochonk/kernels	Expert W1 and dense prefill for few rows with weight reads in flight.	Tests: tests/nemochonk/kernel_batch_decode.hip and tests/nemochonk/kernel_g64.hip.
 engine/model/nemochonk/kernels/w2_layout.h	engine/model/nemochonk/kernels/w2_layout.h	model/nemochonk/kernels	Column-major expert W2 layout in the accumulation order of the dense kernel.	Tests: tests/nemochonk/kernel_sparse_w2.hip.
+engine/model/nemochonk/kernels/native_prefill.h	engine/model/nemochonk/kernels/native_prefill.h	model/nemochonk/kernels	Native lossless BF16 Huffman and MXFP8 TileProduct prefill kernels.	Tests: tests/nemochonk/test_native_prefill.hip.
+engine/model/nemochonk/kernels/native_wide.h	engine/model/nemochonk/kernels/native_wide.h	model/nemochonk/kernels	Native prefill BF16 wide residual and panel fusion kernels.	Tests: tests/nemochonk/test_native_wide.hip.
+engine/model/nemochonk/kernels/native_scan.h	engine/model/nemochonk/kernels/native_scan.h	model/nemochonk/kernels	Native prefill GDP scan kernel with direct BF16 K=1536 panel output.	Tests: tests/nemochonk/test_native_scan.hip.
+engine/model/nemochonk/kernels/native_scan_ring.h	engine/model/nemochonk/kernels/native_scan_ring.h	model/nemochonk/kernels	Balanced native prefill GDP scan: four workgroups for each head with the keys in a ring; bitwise equal to native_scan.h except for SiLU inputs in (-88.73, -87.33), which give 0.	Tests: tests/nemochonk/test_native_scan.hip.
+engine/model/nemochonk/kernels/native_attend.h	engine/model/nemochonk/kernels/native_attend.h	model/nemochonk/kernels	Native prefill DSA attend kernels with compact partials, direct BF16 K=4096 MX panel merge and power-of-two Q scaling.	Tests: tests/nemochonk/test_native_attend.hip.
+engine/model/nemochonk/kernels/native_select.h	engine/model/nemochonk/kernels/native_select.h	model/nemochonk/kernels	Native prefill DSA row selection: causal index scores and a register-resident top-k select.	Tests: tests/nemochonk/test_native_select.hip.
+engine/model/nemochonk/kernels/native_gather.h	engine/model/nemochonk/kernels/native_gather.h	model/nemochonk/kernels	Native prefill DSA gather with loads ahead of their use; its panel is bitwise equal to the native_attend.h gather.	Tests: tests/nemochonk/test_native_gather.hip.
+engine/model/nemochonk/kernels/native_experts.h	engine/model/nemochonk/kernels/native_experts.h	model/nemochonk/kernels	Native prefill expert kernels (BF16 stored-order W2 and fused MixNorm panel).	Tests: tests/nemochonk/test_native_experts.hip.
+engine/model/nemochonk/kernels/native_expert_pair.h	engine/model/nemochonk/kernels/native_expert_pair.h	model/nemochonk/kernels	First expert projection of a long pass with a pair-table decode and bank-aware operands.	Tests: tests/nemochonk/test_native_experts.hip.
+engine/model/nemochonk/kernels/native_tile.h	engine/model/nemochonk/kernels/native_tile.h	model/nemochonk/kernels	Bank-aware 256-row BF16 tile product for every native prompt projection.	Tests: tests/nemochonk/test_native_tile.hip.
 engine/model/nemochonk/fused_mixture.h	engine/model/nemochonk/fused_mixture.h	model/nemochonk	Fused expert routing, input preparation and mixture RMS normalization.	Tests: tests/nemochonk/test_ops.hip.
 engine/model/nemochonk/gpu_forward.h	engine/model/nemochonk/gpu_forward.h	model/nemochonk	GPU workspace, Huffman/MXFP8/MXFP4 dispatch, argmax, and DSA cache adapter.	Tests: tests/nemochonk/.
 engine/model/nemochonk/linear.h	engine/model/nemochonk/linear.h	model/nemochonk	CPU projection reference and HIP interface.	Tests: tests/nemochonk/.
@@ -553,6 +595,9 @@ engine/model/nemochonk/kernels/huffman.h	engine/model/nemochonk/kernels/huffman.
 engine/model/nemochonk/kernels/huffman_device.h	engine/model/nemochonk/kernels/huffman_device.h	model/nemochonk/kernels	Device Wave32 BF16 Huffman-in-LDS GEMV and row expander.	Tests: bench/nemochonk_kernels/huffman.hip.
 engine/model/nemochonk/kernels/huffman_wave.h	engine/model/nemochonk/kernels/huffman_wave.h	model/nemochonk/kernels	Wave32 BF16 Huffman bitstream lane layout helpers.	Tests: tests/nemochonk/kernel_huffman_test.cc.
 engine/model/nemochonk/kernels/mxfp8.h	engine/model/nemochonk/kernels/mxfp8.h	model/nemochonk/kernels	Packed MXFP8 trunk weight packer and R=1..4/prefill GEMM.	Tests: tests/nemochonk/kernel_mx8.hip.
+engine/model/nemochonk/kernels/native_activation.h	engine/model/nemochonk/kernels/native_activation.h	model/nemochonk/kernels	Activation, group rounding and one-byte store of the first expert projection, and its decode.	Tests: tests/nemochonk/test_native_experts.hip.
+engine/model/nemochonk/kernels/native_expert_sparse.h	engine/model/nemochonk/kernels/native_expert_sparse.h	model/nemochonk/kernels	Second expert projection of a long pass from the live input pairs, and the expert pass.	Tests: tests/nemochonk/test_native_experts.hip.
+engine/model/nemochonk/kernels/native_route.h	engine/model/nemochonk/kernels/native_route.h	model/nemochonk/kernels	Expert routes, mixture weights and BF16 expert inputs of a long pass with one wave for each row.	Tests: tests/nemochonk/test_native_experts.hip.
 engine/model/nemochonk/kernels/panel.h	engine/model/nemochonk/kernels/panel.h	model/nemochonk/kernels	128-column two-stage WMMA prefill panels for NemoChonk.	Tests: tests/nemochonk/kernel_linear.hip.
 engine/model/nemochonk/kernels/panel_layout.h	engine/model/nemochonk/kernels/panel_layout.h	model/nemochonk/kernels	Padded panel stride helpers for masked unaligned NemoChonk WMMA prefill.	Tests: tests/nemochonk/test_linear.cc.
 engine/model/nemochonk/kernels/prefill.h	engine/model/nemochonk/kernels/prefill.h	model/nemochonk/kernels	Grouped MXFP4 routed expert prefill planning and GEMM.	Tests: tests/nemochonk/kernel_linear.hip.
@@ -560,6 +605,8 @@ engine/model/nemochonk/kernels/tiled.h	engine/model/nemochonk/kernels/tiled.h	mo
 engine/model/nemochonk/kernels/tree_layout.h	engine/model/nemochonk/kernels/tree_layout.h	model/nemochonk/kernels	Parent and depth mapping for speculative verification.	Tests: tests/nemochonk/test_tree.hip.
 engine/exl3/lin_fused.h	engine/exl3/lin_fused.h	exl3	Fused FrontTile mul1 decode and WMMA prefill.	Tests: tests/exl3_fronttile_k5_gpu_test.hip.
 engine/model/nemochonk/trunk_pack.h	engine/model/nemochonk/trunk_pack.h	model/nemochonk	Canonical Nano full-k54 sidecar layout and validation.	Tests: tests/nemochonk/test_trunk.cc.
+engine/model/nemochonk/final_rows.h	engine/model/nemochonk/final_rows.h	model/nemochonk	The rows of a prompt pass that the last layers do not compute.	Tests: tests/nemochonk/test_prompt_pass.cc.
+engine/model/nemochonk/pass_wait.h	engine/model/nemochonk/pass_wait.h	model/nemochonk	A host wait for a long prompt pass that sleeps between tests of the device.	Tests: tests/nemochonk/test_prompt_pass.cc, tests/nemochonk/test_native_tile.hip.
 engine/model/nemochonk/trunk_device.h	engine/model/nemochonk/trunk_device.h	model/nemochonk	Nano projection plan, device storage and output mapping.	Tests: tests/nemochonk/test_kld.hip.
 engine/model/nemochonk/trunk_panel.h	engine/model/nemochonk/trunk_panel.h	model/nemochonk	Exact FP16 WMMA prompt panels for full-k54 trunk sidecars.	Tests: tests/nemochonk/kernel_g64.hip.
 engine/model/muse_glimmer/README.md	engine/model/muse_glimmer/README.md	model/muse_glimmer	Module charter for Meta Muse-Glimmer-1.5-30B target and DFlash 2 drafter.	Tests: tests/muse_glimmer/.

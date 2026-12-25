@@ -1,13 +1,15 @@
 """a device write to a slot ends the lazy disk reads of the slot's rows BEFORE the write is enqueued.
 
 The reader uses its own stream, the write the null stream: a write that is enqueued first can reach rows that a
-lazy read has not copied yet. The CPU tests cannot run the hooks of batched_serve.h, so this test reads the order of
-the calls in their source."""
+lazy read has not copied yet. The CPU tests cannot run the hooks of BatchPrefixCacheT (batch_prefix_*.h), so this test
+reads the order of the calls in their source."""
 import re
 import unittest
 from pathlib import Path
 
-SOURCE = (Path(__file__).resolve().parent.parent / "engine/serve/batched_serve.h").read_text()
+SERVE = Path(__file__).resolve().parent.parent / "engine/serve"
+SOURCE = "\n".join((SERVE / name).read_text() for name in
+                   ("batch_prefix_cache.h", "batch_prefix_hooks.h", "batch_prefix_restore.h"))
 
 
 def body(start):
@@ -46,8 +48,10 @@ class LazyOrderTest(unittest.TestCase):
 
     def test_overwrite_hook_ends_the_slot_reads(self):
         # review 2 MEDIUM-3: a new session that overwrites a slot from row 0 ends every lazy read of it first.
-        line = next(l for l in SOURCE.splitlines() if "hooks.overwrite = " in l)
-        self.assertIn("LazyEnd(slot)", line.split("//")[0])
+        text = "\n".join(line.split("//")[0] for line in body("hooks.overwrite = ").splitlines())
+        self.assertIn("LazyEnd(slot)", text)
+        if "mtp_->Restored(" in text:
+            self.assertLess(text.index("LazyEnd(slot)"), text.index("mtp_->Restored("))
 
     def test_limit_drops_the_lost_jobs_when_a_source_ended(self):
         # round 3 item 4: LazyLimit is in a GPU-only class, so the CPU test reads its source. A source that ended
@@ -57,12 +61,13 @@ class LazyOrderTest(unittest.TestCase):
         self.assertLess(text.index("Invalidate()"), text.index("DropLost()"))
 
     def test_frontier_copy_ends_reads_before_the_copy(self):
-        text = body("crucible::BatchRestore FrontierCopy(")
+        text = body("crucible::BatchRestore BatchPrefixCacheT<E>::FrontierCopy(")
         self.assertLess(text.index("LazyEnd(target)"), text.index("SlotCheckpointIO::CopyTo("))
 
     def test_host_restore_ends_reads_before_any_write(self):
         # Skip the default empty shared_ptr initializer in the signature.
-        signature = re.search(r"crucible::BatchRestore Restore\(const crucible::ServeRequest& r[^)]*\)", SOURCE)
+        signature = re.search(
+            r"crucible::BatchRestore BatchPrefixCacheT<E>::Restore\(const crucible::ServeRequest& r[^)]*\)", SOURCE)
         self.assertIsNotNone(signature)
         text = body(signature.group())
         self.assertLess(text.index("LazyEnd(Slot())"), text.index("ConversationStateIO::Restore("))

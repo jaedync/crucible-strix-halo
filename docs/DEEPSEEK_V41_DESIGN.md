@@ -183,11 +183,11 @@ The `tests/test_format_seam.py` allowlist stays unchanged.
 - **Plugin discovery and UMA fit:**
   - `crucible_plugin_v1.h`: `CRUCIBLE_PLUGIN_FAMILY_DEEPSEEKV41 = "deepseekv41"`.
   - `rust/crucible-chat/src/template.rs`: maps `model_type` `"deepseek_v41"` and `"deepseek_v41_text"` to family `"deepseekv41"`.
-  - `rust/crucible-server/src/cli/formats.rs`: `DeepseekV41Config`, `is_deepseekv41()`, and fail-closed `deepseekv41_config()`.
+  - `rust/crucible-server/src/cli/formats/deepseekv41.rs`: `DeepseekV41Config`, `is_deepseekv41()`, and fail-closed `deepseekv41_config()`.
   - `rust/crucible-server/src/cli/plugin_link.rs`: auto-discovers `libcrucible_deepseekv41.so` for `deepseek_v41` checkpoints.
   - `rust/crucible-server/src/cli/memory_fit.rs` and `uma_fit.rs`: mirrors `arena_plan.h` native FP4/FP8 KV accounting. It excludes SSD-streamed `1017` and `1214` Engram tables from GPU weights while charging GPU-resident `1214` projections and the 256 MiB cache budget. It picks safe 128 GiB UMA defaults from `4 x 256K` down to `1 x 16K`.
 - **Prompt encoding, DSML tool calling, and GPU execution:**
-  - `rust/crucible-chat/src/deepseekv41.rs` and `rust/crucible-chat/src/deepseekv41/dsml.rs`: renders DeepSeek-V4.1 control tokens (`<｜User｜>`, `<｜Assistant｜>`, `<｜System｜>`, `<｜latest_reminder｜>`, `<think>`, `</think>`) and numeric reasoning effort (`1..100`). It also parses spaced DSML tool calls (`<｜DSML｜ calls>`, `<｜DSML｜ invoke>`, `<｜DSML｜ parameter>`) with safe control-token boundary tokenization (`allow_special: false`).
+  - `rust/crucible-chat/src/deepseekv41.rs` and `rust/crucible-chat/src/deepseekv41/dsml/`: renders DeepSeek-V4.1 control tokens (`<｜User｜>`, `<｜Assistant｜>`, `<｜System｜>`, `<｜latest_reminder｜>`, `<think>`, `</think>`) and numeric reasoning effort (`1..100`). It also parses spaced DSML tool calls (`<｜DSML｜ calls>`, `<｜DSML｜ invoke>`, `<｜DSML｜ parameter>`) with safe control-token boundary tokenization (`allow_special: false`).
   - Recommended default sampling: `temperature = 1.0`, `top_p = 1.0`.
   - `engine/model/deepseekv41/native_kv.h`, `stream_loader.h`, `gpu_weights.h`, `gpu_state.h`, `gpu_kernels.h`, `gpu_model.h`, and `dspark.h`: implements native FP4/FP8 KV storage and bounded 64 MiB streaming shard loads. The 40-layer `gfx1151` orchestrator uses grid-strided MoE launches (`gridDim.y <= 65535`), fused `K in {1, 1.5, 2, 2.5, 3}` and asymmetric `(K_gu, K_dn)` MoE GEMV, grouped WMMA prefill, and DSpark speculative rollback.
 - **Bundled 5-plugin packaging and container build:**
