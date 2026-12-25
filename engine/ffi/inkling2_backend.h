@@ -30,8 +30,10 @@
 #include "../model/inkling2/mtp_geometry.h"
 #include "../model/inkling2/mtp_pack.h"
 #include "../model/inkling2/pack_reader.h"
+#include "../model/inkling2/prefix_cache.h"
 #include "../model/inkling2/spec_verify.h"
 #include "../model/inkling2/state.h"
+#include "../runtime/ablate_request.h"
 #include "../runtime/fatal.h"
 #include "../runtime/sampling.h"
 #include "../runtime/sampling_penalty.h"
@@ -217,6 +219,14 @@ struct Inkling2Request {
   int64_t draft_proposed = 0;
   int64_t draft_accepted = 0;
   int64_t draft_steps = 0;
+  // The tokens and routes of the live KV rows. Empty when the request does not use the prefix cache.
+  bool caching = false;
+  std::vector<crucible::inkling2::Inkling2CacheRow> kv_rows;
+  size_t captured_rows = 0;
+  size_t cached_tokens = 0;
+  size_t cache_bytes = 0;
+  double restore_seconds = 0.0;
+  double capture_seconds = 0.0;
 
   template <class... StateArgs>
   Inkling2Request(uint64_t req_id, uint64_t gen, OpenRequest r, const crucible::inkling2::Inkling2Geometry& g, int ctx,
@@ -276,14 +286,15 @@ struct Inkling2Request {
     return sampled;
   }
 
-  // A continuation can replay a routed prefix before the current (native) phase. The
-  // closing delimiter itself belongs to the native pass. Keep the stock grid when k is native.
+  // Prefills the prompt after the restored rows. A continuation can replay a routed prefix before the
+  // current (native) phase. The closing delimiter itself belongs to the native pass. Keep the stock
+  // grid when k is native.
   void PrefillChunks(int max_rows, const auto& forward) {
     const auto current = RouteFor(phase);
     const auto thinking = RouteFor(sampling::Phase::Thinking);
-    const int split = thinking.top_k == current.top_k ? 0 : req.phases.think_moe_end;
+    const int split = RoutedPrefix();
     const int length = int(req.ids.size());
-    for (int offset = 0; offset < length;) {
+    for (int offset = state.pos; offset < length;) {
       const bool prefix = offset < split;
       state.route = prefix ? thinking : current;
       const int k = state.route.top_k;
@@ -296,9 +307,65 @@ struct Inkling2Request {
         const auto first = req.ids.begin() + offset;
         forward(std::vector<int>(first, first + n), offset, offset + n == length);
       }
+      AppendRows(std::span<const int>(req.ids).subspan(size_t(offset), size_t(n)));
       offset += n;
     }
     state.route = current;
+  }
+
+  // The KV rows that a cold prefill of the prompt computes.
+  std::vector<crucible::inkling2::Inkling2CacheRow> PromptRows() const {
+    const auto current = RouteFor(phase);
+    const auto thinking = RouteFor(sampling::Phase::Thinking);
+    const size_t split = size_t(std::max(0, RoutedPrefix()));
+    std::vector<crucible::inkling2::Inkling2CacheRow> rows;
+    rows.reserve(req.ids.size());
+    for (const int token : req.ids) rows.push_back({token, rows.size() < split ? thinking : current});
+    return rows;
+  }
+
+  // Records input tokens whose rows the last pass committed. Call it before Commit moves the route.
+  void AppendRows(std::span<const int> tokens) {
+    if (!caching) return;
+    for (const int token : tokens) kv_rows.push_back({token, state.route});
+  }
+  void AppendLastToken() { AppendRows({&last_token, 1}); }
+
+  // A finished request needs its verified rows only for the next turn.
+  bool KeepsVerifiedRows(const crucible::inkling2::SpecVerifyResult& res) const { return !res.done || caching; }
+
+  // Applies one verified pass. The last token was drawn from the final row and has no row of its own.
+  void CommitVerified(const crucible::inkling2::SpecVerifyResult& res, Events& out) {
+    AppendLastToken();
+    AppendRows(std::span<const int>(res.verified_tokens).first(size_t(res.committed_rows) - 1));
+    if (res.proposed > 0) {
+      has_draft = true;
+      draft_proposed += res.proposed;
+      draft_accepted += res.accepted_drafts;
+      draft_steps += 1;
+    }
+    for (const int tok : res.verified_tokens) {
+      Commit(tok);
+      out.push_back(TokenEvent(*this, tok, state.max_ctx));
+    }
+  }
+
+  bool Stops(int tok, int eos) const {
+    return (req.default_stop && tok == eos) ||
+           std::find(req.stop_ids.begin(), req.stop_ids.end(), tok) != req.stop_ids.end();
+  }
+
+  Event Done(bool stopped) const {
+    Event done = DoneEvent(*this, stopped, state.max_ctx);
+    done.has_draft = has_draft;
+    done.draft_proposed = draft_proposed;
+    done.draft_accepted = draft_accepted;
+    done.draft_steps = draft_steps;
+    done.cached_tokens = cached_tokens;
+    done.cache_bytes = cache_bytes;
+    done.restore_seconds = restore_seconds;
+    done.capture_seconds = capture_seconds;
+    return done;
   }
 
   bool MaySwitchRoute() const {
@@ -315,12 +382,62 @@ struct Inkling2Request {
   }
 
  private:
+  int RoutedPrefix() const {
+    const bool same = RouteFor(sampling::Phase::Thinking).top_k == RouteFor(phase).top_k;
+    return same ? 0 : req.phases.think_moe_end;
+  }
+
   crucible::inkling2::Inkling2Route RouteFor(sampling::Phase p) const {
     const auto& g = state.geom;
     const int k = req.phases.RouteK(p, g.top_k, g.NativeTopK());
     // At native k, Eq. 4 and ordinary normalization use the same denominator.
     return {k, k != g.NativeTopK() && req.phases.RouteAlpha(p, g.moe_alpha_norm)};
   }
+};
+
+// The prefix cache of one session. The serve loop already gives routed and ablated requests their own tenant. The rows
+// and the tenant below keep them apart for direct session callers too.
+template <class Snapshot>
+class Inkling2SessionCache {
+ public:
+  explicit Inkling2SessionCache(int cache_mib)
+      : entries_(crucible::inkling2::CheckedMulBytes(size_t(std::max(0, cache_mib)), size_t(1) << 20)) {}
+
+  size_t UsedBytes() const noexcept { return entries_.UsedBytes(); }
+
+  // restore(snapshot) fills the empty state of r.
+  void Open(auto& r, const auto& restore) {
+    r.caching = entries_.MaxBytes() > 0 && r.req.cache_control != "bypass";
+    if (!r.caching || r.req.cache_control != "auto") return;
+    const double t0 = SteadyNowSeconds();
+    const auto prompt = r.PromptRows();
+    const Snapshot* snapshot = entries_.Find(Tenant(r), prompt);
+    if (!snapshot) return;
+    restore(*snapshot);
+    r.cached_tokens = r.captured_rows = size_t(r.state.pos);
+    r.kv_rows.assign(prompt.begin(), prompt.begin() + r.state.pos);
+    r.cache_bytes = entries_.UsedBytes();
+    r.restore_seconds = std::max(0.0, SteadyNowSeconds() - t0);
+  }
+
+  // True after a prefill or a decode pass added rows that no snapshot of this request holds.
+  static bool Wants(const auto& r) {
+    return r.caching && r.prefilled && r.kv_rows.size() == size_t(r.state.pos) && r.kv_rows.size() > r.captured_rows;
+  }
+
+  // save() returns the snapshot of the current state.
+  void Capture(auto& r, size_t snapshot_bytes, int draft_rows, const auto& save) {
+    const double t0 = SteadyNowSeconds();
+    entries_.Put(Tenant(r), r.kv_rows, snapshot_bytes, draft_rows, r.req.cache_control == "refresh", save);
+    r.captured_rows = r.kv_rows.size();
+    r.cache_bytes = entries_.UsedBytes();
+    r.capture_seconds += std::max(0.0, SteadyNowSeconds() - t0);
+  }
+
+ private:
+  static StateTenant Tenant(const auto& r) { return r.req.ablate ? AblatedTenant(r.req.tenant) : r.req.tenant; }
+
+  crucible::inkling2::Inkling2PrefixCache<Snapshot> entries_;
 };
 
 struct Inkling2HostRequest : Inkling2Request<crucible::inkling2::Inkling2State> {
@@ -333,20 +450,25 @@ struct Inkling2HostRequest : Inkling2Request<crucible::inkling2::Inkling2State> 
       mtp_state.emplace(mtp_w->geom, ctx);
     }
   }
+
+  crucible::inkling2::Inkling2MtpState* Mtp() { return mtp_state ? &*mtp_state : nullptr; }
 };
 
 class Inkling2HostSession final : public SessionBackend {
  public:
   Inkling2HostSession(const crucible::inkling2::Inkling2Weights& weights, int slots, int context,
                       std::vector<float>* last_logits,
-                      const crucible::inkling2::Inkling2MtpWeights* mtp_weights = nullptr)
-      : weights_(weights),
+                      const crucible::inkling2::Inkling2MtpWeights* mtp_weights = nullptr, int cache_mib = 0)
+      : cache_(cache_mib),
+        weights_(weights),
         mtp_weights_(mtp_weights),
         info_{slots, context, /*pass_rows=*/1},
         last_logits_(last_logits) {}
 
   SessionInfo Info() const override { return info_; }
   bool Poisoned() const override { return poisoned_; }
+
+  size_t CacheBytes() const { return cache_.UsedBytes(); }
 
   int ActiveSlotMaxContext(uint64_t id) const {
     auto it = requests_.find(id);
@@ -365,8 +487,14 @@ class Inkling2HostSession final : public SessionBackend {
       throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "inkling2 host session: duplicate request id");
     }
     const uint64_t gen = next_generation_++;
-    requests_.try_emplace(id, id, gen, request, weights_.geom, slot_ctx, mtp_weights_);
-    return {OpenedEvent(id, gen, slot_ctx, /*cached_tokens=*/0)};
+    auto& r = requests_.try_emplace(id, id, gen, request, weights_.geom, slot_ctx, mtp_weights_).first->second;
+    try {
+      cache_.Open(r, [&r](const auto& snapshot) { snapshot.Restore(r.state, r.Mtp()); });
+    } catch (...) {
+      requests_.erase(id);
+      throw;
+    }
+    return {OpenedEvent(id, gen, slot_ctx, r.cached_tokens)};
   }
 
   Events Prefill(uint64_t id, const std::vector<uint64_t>& decoders, int /*every*/,
@@ -387,26 +515,29 @@ class Inkling2HostSession final : public SessionBackend {
     try {
       mutated = true;
       std::optional<crucible::inkling2::Inkling2TapCollector> taps;
-      if (mtp_weights_ && r.mtp_state) taps.emplace(mtp_weights_->geom, int(r.req.ids.size()));
+      const int restored = r.state.pos;
+      const int fresh = int(r.req.ids.size()) - restored;
+      if (mtp_weights_ && r.mtp_state) taps.emplace(mtp_weights_->geom, fresh);
       std::vector<float> logits;
       r.PrefillChunks(int(r.req.ids.size()), [&](const auto& slice, int offset, bool last) {
         std::function<void(int, const std::vector<float>&)> on_app_cb;
         if (taps) {
           on_app_cb = [&](int app_idx, const std::vector<float>& h) {
-            taps->RecordApp(app_idx, h, offset, int(slice.size()));
+            taps->RecordApp(app_idx, h, offset - restored, int(slice.size()));
           };
         }
         auto rows = crucible::inkling2::ForwardTokens(weights_, slice, &r.state, false, on_app_cb);
         if (last) logits = std::move(rows);
       });
       if (mtp_weights_ && r.mtp_state && taps) {
-        crucible::inkling2::WarmMtpContext(*mtp_weights_, taps->Data(), int(r.req.ids.size()), &(*r.mtp_state));
+        crucible::inkling2::WarmMtpContext(*mtp_weights_, taps->Data(), fresh, &(*r.mtp_state));
       }
       r.prefill_seconds = std::max(0.0, SteadyNowSeconds() - t0);
       const int vocab = weights_.geom.unpadded_vocab;
       const float* last_row = logits.data() + logits.size() - vocab;
       last_logits_->assign(last_row, last_row + vocab);
       r.prefilled = true;
+      Capture(r);
       return EmitSampled(r, last_row, vocab);
     } catch (...) {
       if (mutated) poisoned_ = true;
@@ -439,6 +570,7 @@ class Inkling2HostSession final : public SessionBackend {
         if (mtp_weights_ && r.mtp_state && taps) {
           crucible::inkling2::WarmMtpContext(*mtp_weights_, taps->Data(), 1, &(*r.mtp_state));
         }
+        r.AppendLastToken();
         r.decode_seconds += std::max(0.0, SteadyNowSeconds() - t0);
         step_logits.insert(step_logits.end(), logits.begin(), logits.end());
         Events step_events = EmitSampled(r, logits.data(), vocab);
@@ -510,11 +642,7 @@ class Inkling2HostSession final : public SessionBackend {
       auto rem_prov = [&](int tok) {
         if (r.penalties.Active()) r.penalties.Remove(tok);
       };
-      auto is_stop = [&](int tok) -> bool {
-        const bool hit_eos = r.req.default_stop && tok == weights_.geom.eos;
-        const bool hit_id = std::find(r.req.stop_ids.begin(), r.req.stop_ids.end(), tok) != r.req.stop_ids.end();
-        return hit_eos || hit_id;
-      };
+      auto is_stop = [&](int tok) { return r.Stops(tok, weights_.geom.eos); };
       std::vector<float> tail_logits;
       const crucible::inkling2::SpecVerifyResult res = crucible::inkling2::SpeculativeStepCpu(
           weights_, mtp_weights_, r.state, &(*r.mtp_state), r.last_token, r.req.spec, remaining,
@@ -522,23 +650,9 @@ class Inkling2HostSession final : public SessionBackend {
       r.decode_seconds += std::max(0.0, SteadyNowSeconds() - t0);
       *last_logits_ = std::move(tail_logits);
 
-      if (res.proposed > 0) {
-        r.has_draft = true;
-        r.draft_proposed += res.proposed;
-        r.draft_accepted += res.accepted_drafts;
-        r.draft_steps += 1;
-      }
-
       Events out;
-      out.reserve(res.verified_tokens.size() + (res.done ? 1 : 0));
-      for (int tok : res.verified_tokens) {
-        r.Commit(tok);
-        out.push_back(TokenEvent(r, tok, r.state.max_ctx));
-      }
-      if (res.done) {
-        out.push_back(MakeDone(r, res.stopped));
-        requests_.erase(r.id);
-      }
+      r.CommitVerified(res, out);
+      if (res.done) Finish(r, res.stopped, out);
       return out;
     } catch (...) {
       if (mutated) poisoned_ = true;
@@ -548,7 +662,11 @@ class Inkling2HostSession final : public SessionBackend {
 
   void Settle() override {}
 
-  void Close(uint64_t id) override { requests_.erase(id); }
+  void Close(uint64_t id) override {
+    // The node frees the slot also when the capture throws.
+    auto node = requests_.extract(id);
+    if (!node.empty()) Capture(node.mapped());
+  }
 
  private:
   void ValidateStepIds(const std::vector<uint64_t>& ids) const {
@@ -566,38 +684,36 @@ class Inkling2HostSession final : public SessionBackend {
     }
   }
 
-  static Event MakeDone(const Inkling2HostRequest& r, bool stopped) {
-    Event done = DoneEvent(r, stopped, r.state.max_ctx);
-    done.has_draft = r.has_draft;
-    done.draft_proposed = r.draft_proposed;
-    done.draft_accepted = r.draft_accepted;
-    done.draft_steps = r.draft_steps;
-    return done;
+  void Capture(Inkling2HostRequest& r) {
+    using Snapshot = crucible::inkling2::Inkling2HostSnapshot;
+    if (poisoned_ || !cache_.Wants(r)) return;
+    const auto* mtp = r.Mtp();
+    cache_.Capture(r, Snapshot::Bytes(r.state, mtp), mtp ? mtp->pos : 0,
+                   [&] { return std::optional(Snapshot::Save(r.state, mtp)); });
+  }
+
+  void Finish(Inkling2HostRequest& r, bool stopped, Events& out) {
+    Capture(r);
+    out.push_back(r.Done(stopped));
+    requests_.erase(r.id);
   }
 
   Events EmitSampled(Inkling2HostRequest& r, const float* row_logits, int vocab) {
     Events out;
     if (r.req.max_tokens <= 0) {
-      out.push_back(MakeDone(r, /*stopped=*/false));
-      requests_.erase(r.id);
+      Finish(r, /*stopped=*/false, out);
       return out;
     }
     const uint64_t draw_pos = uint64_t(r.req.ids.size()) + uint64_t(r.generated);
     const int tok = SampleInkling2Token(row_logits, vocab, r.Active(), r.penalties, draw_pos);
     r.Commit(tok);
-    const bool hit_default_eos = r.req.default_stop && tok == weights_.geom.eos;
-    const bool hit_stop_id = std::find(r.req.stop_ids.begin(), r.req.stop_ids.end(), tok) != r.req.stop_ids.end();
-    const bool stopped = hit_default_eos || hit_stop_id;
-
     out.push_back(TokenEvent(r, tok, r.state.max_ctx));
-
-    if (stopped || r.generated >= r.req.max_tokens) {
-      out.push_back(MakeDone(r, stopped));
-      requests_.erase(r.id);
-    }
+    const bool stopped = r.Stops(tok, weights_.geom.eos);
+    if (stopped || r.generated >= r.req.max_tokens) Finish(r, stopped, out);
     return out;
   }
 
+  Inkling2SessionCache<crucible::inkling2::Inkling2HostSnapshot> cache_;
   const crucible::inkling2::Inkling2Weights& weights_;
   const crucible::inkling2::Inkling2MtpWeights* mtp_weights_ = nullptr;
   SessionInfo info_;
@@ -662,7 +778,7 @@ class Inkling2HostEngine final : public EngineBackend {
     }
     const int slots = config.slots > 0 ? config.slots : 1;
     return std::make_unique<Inkling2HostSession>(*dense_weights_, slots, info_.context, &last_logits_,
-                                                 mtp_weights_.get());
+                                                 mtp_weights_.get(), config.cache_mib);
   }
 
   void CopyLogits(int first_row, int rows, float* dst) override {
@@ -720,8 +836,12 @@ class Inkling2HostServe final : public PluginBatchServe<Inkling2HostServe> {
     start.load.checkpoint = config.checkpoint;
     ServeArgs args(kCaps.family, config.args);
     while (args.Next()) {
-      // This family ignores a flag that it does not know.
-      if (!ParseCommonServeFlag(args, kLimits, start)) ParseDraftServeFlag(args, kCaps.family, bool(factory), start);
+      if (args.Is("--conversation-cache-mib") || args.Is("--cache-mib")) {
+        start.session.cache_mib = args.Int(0, kServeMaxCacheMib);
+      } else if (!ParseCommonServeFlag(args, kLimits, start)) {
+        // This family ignores a flag that it does not know.
+        ParseDraftServeFlag(args, kCaps.family, bool(factory), start);
+      }
     }
     if (start.draft_tree && (start.draft_dir.empty() || start.streams != 1)) {
       throw ServeEnded(CRUCIBLE_E_INVALID_ARGUMENT, 2, "inkling2: --dflash-tree requires --dflash and --streams 1");

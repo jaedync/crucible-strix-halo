@@ -186,6 +186,11 @@ target_link_libraries(inkling2_dflash_test PRIVATE crucible_host Threads::Thread
 target_compile_options(inkling2_dflash_test PRIVATE -O2 -UNDEBUG)
 add_test(NAME inkling2_dflash_test COMMAND inkling2_dflash_test)
 
+add_executable(inkling2_prefix_cache_test tests/inkling2/test_inkling2_prefix_cache.cc)
+target_link_libraries(inkling2_prefix_cache_test PRIVATE crucible_host Threads::Threads)
+target_compile_options(inkling2_prefix_cache_test PRIVATE -O2 -UNDEBUG)
+add_test(NAME inkling2_prefix_cache_test COMMAND inkling2_prefix_cache_test)
+
 add_executable(inkling2_graph_cache_test tests/inkling2/test_inkling2_graph_cache.cc)
 target_include_directories(inkling2_graph_cache_test PRIVATE "${CMAKE_SOURCE_DIR}")
 target_compile_options(inkling2_graph_cache_test PRIVATE -O2 -UNDEBUG)
@@ -773,6 +778,28 @@ add_custom_command(
   COMMAND_EXPAND_LISTS
 )
 add_custom_target(crucible_plugin_inkling2 DEPENDS "${CRUCIBLE_PLUGIN_INKLING2_SO}")
+
+add_hip_tu(test_inkling2_prefix_cache_gpu_obj tests/inkling2/test_inkling2_prefix_cache_gpu.hip
+           TEST_INKLING2_PREFIX_CACHE_GPU_OBJ)
+set(TEST_INKLING2_PREFIX_CACHE_GPU_BIN "${CMAKE_BINARY_DIR}/bin/test_inkling2_prefix_cache_gpu")
+add_custom_command(
+  OUTPUT "${TEST_INKLING2_PREFIX_CACHE_GPU_BIN}"
+  COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/bin"
+  COMMAND "${HIPCC}" --offload-arch=${GPU_ARCH} --rocm-path=${ROCM_PATH}
+          "${TEST_INKLING2_PREFIX_CACHE_GPU_OBJ}"
+          "${INKLING2_KERNELS_OBJ}"
+          "${HEAD_SCREEN_TU_OBJ}"
+          -Wl,--start-group
+          "$<TARGET_FILE:crucible_host>"
+          -Wl,--end-group
+          ${CRUCIBLE_LINK_RPATH} -pthread
+          -o "${TEST_INKLING2_PREFIX_CACHE_GPU_BIN}"
+  DEPENDS test_inkling2_prefix_cache_gpu_obj crucible_inkling2_kernels crucible_head_screen crucible_host
+          "${TEST_INKLING2_PREFIX_CACHE_GPU_OBJ}" "${INKLING2_KERNELS_OBJ}" "${HEAD_SCREEN_TU_OBJ}"
+  COMMENT "LINK ${TEST_INKLING2_PREFIX_CACHE_GPU_BIN}"
+  COMMAND_EXPAND_LISTS
+)
+add_custom_target(test_inkling2_prefix_cache_gpu DEPENDS "${TEST_INKLING2_PREFIX_CACHE_GPU_BIN}")
 
 # ---------------------------------------------------------------------------
 # 6B. Meta Muse-Glimmer-1.5-30B per-family dynamic engine plugin (Issue #266):
