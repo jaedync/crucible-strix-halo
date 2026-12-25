@@ -53,6 +53,10 @@ static void TestContainer() {
   CHECK(!cache.Put(a, rows({5}), 4 * entry, 0, false, keep(50)) && cache.Size() == 3);
   CHECK(!cache.Put(a, rows({5}), 100, 0, false, [] { return std::optional<int>(); }));
   CHECK(cache.UsedBytes() == cache.Size() * entry && !cache.Find(a, rows({5, 6})));
+
+  // A refresh never leaves the old entry, also when the new snapshot does not fit.
+  CHECK(cache.Find(a, rows({1, 2, 3})) && !cache.Put(a, rows({1, 2}), 4 * entry, 0, true, keep(15)));
+  CHECK(!cache.Find(a, rows({1, 2, 3})) && cache.UsedBytes() == cache.Size() * entry);
 }
 
 // A stock and an ablated request of one tenant never share a snapshot.

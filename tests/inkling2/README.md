@@ -49,8 +49,8 @@ export CRUCIBLE_EXACT=1
 It compares all logit rows. With `CRUCIBLE_EXACT=1` they must be equal bit for bit.
 Use `--checkpoint DIR` and `--dflash DIR` to run the same check on an Inkling-2-Mini pack.
 In fast mode the kernels round differently for each pass width, so a cached and a cold turn of a real pack can differ.
-The test prints that difference next to the difference of two cold runs with different passes, and sets no limit for it.
-Two checks must be equal bit for bit in both modes: `equal passes` and `live continuation`.
+The test measures the difference of two cold runs with different passes, and allows the cached turns twice as much.
+All tokens must be equal. Two checks must be equal bit for bit in both modes: `equal passes` and `live continuation`.
 
 The second benchmark argument selects one case. The default runs all nine cases.
 Use `cold` for the four block FP cases with one call per sample.

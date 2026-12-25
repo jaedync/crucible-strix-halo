@@ -130,6 +130,9 @@ static void TestServeCacheFlag(const crucible_plugin_v1_t& p, const std::string&
     CHECK(ServeTwoTurns(p, checkpoint, {flag, "64"}) == std::pair(7, cold.second));
     CHECK(ServeTwoTurns(p, checkpoint, {flag, "0"}) == cold);
   }
+  // The Rust server also sends flags that this family does not know.
+  CHECK(ServeTwoTurns(p, checkpoint, {"--conversation-cache-mib", "64", "--session-replay", "1", "--host-reserve-mib",
+                                      "8192"}) == std::pair(7, cold.second));
 }
 
 // Compare complete host logits with fixed-route oracles. Switch the oracle weights back to
@@ -261,6 +264,9 @@ int main(int argc, char** argv) {
         {"--ctx", "-5", "--streams", "2"},
         {"--ctx", "0", "--streams", "2"},
         {"--ctx", "32abc", "--streams", "2"},
+        {"--conversation-cache-mib", "-1"},
+        {"--conversation-cache-mib", "64MiB"},
+        {"--conversation-cache-mib"},
         {"--streams", "9", "--ctx", "32"},
         {"--streams", "2", "--ctx"},
         {"--streams", "2", "--dflash"},

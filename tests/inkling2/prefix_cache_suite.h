@@ -15,6 +15,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace inkling2_test {
@@ -79,6 +80,12 @@ inline void WriteSyntheticTinyDFlash(const fs::path& dir) {
 
 enum class Draft { kNone, kMtp, kLinear, kTree };
 
+// The largest differences of a comparison.
+struct Spread {
+  float prefill = 0.0f;
+  float decode = 0.0f;
+};
+
 struct SuiteConfig {
   std::string tag;
   std::string checkpoint;
@@ -86,6 +93,7 @@ struct SuiteConfig {
   Draft draft = Draft::kNone;
   bool exact = true;  // Compare bit for bit. Otherwise use tolerance.
   float tolerance = 0.0f;
+  Spread* spread = nullptr;  // Fast mode: collect the differences here in place of the tolerance. The caller checks them.
   int context = 64;
   int prefill_rows = -1;  // -1: the engine default.
   int spec = 0;
@@ -196,7 +204,13 @@ class Suite {
     if (config_.exact) {
       CHECK(prefill == 0.0f && decode == 0.0f && hot.tokens == cold.tokens);
     } else {
-      CHECK(prefill <= config_.tolerance);
+      CHECK(std::isfinite(prefill) && std::isfinite(decode) && hot.tokens == cold.tokens);
+      if (config_.spread) {
+        config_.spread->prefill = std::max(config_.spread->prefill, prefill);
+        config_.spread->decode = std::max(config_.spread->decode, decode);
+      } else {
+        CHECK(prefill <= config_.tolerance && decode <= config_.tolerance);
+      }
     }
   }
 
@@ -247,24 +261,89 @@ inline void TestTurns(const SuiteConfig& config) {
   s.Compare("edited reply", s.Request(Join(p1, {29, 31, 37}), 4), p1.size());
 }
 
-// A restored turn end must continue as the live request does. Both run the same one-row pass, so every mode is exact.
-inline void TestLiveContinuation(const SuiteConfig& config, const std::vector<int>& prompt, int reply) {
-  Suite s(config, 1, 2048);
-  auto request = s.Request(prompt, reply + 1, "bypass");
-  request.spec = 0;
-  const Reply live = s.Run(request);
-  request.cache_control = "auto";
-  request.max_tokens = reply;
-  const Reply first = s.Run(request);
-  CHECK(std::equal(first.tokens.begin(), first.tokens.end(), live.tokens.begin()));
-  request.ids = Join(prompt, first.tokens);
-  request.max_tokens = 1;
-  const Reply restored = s.Run(request);
-  CHECK(restored.cached == request.ids.size() - 1);
-  const float diff = MaxAbsDiff(restored.logits.at(1), live.logits.at(size_t(reply) + 1));
-  std::printf("[%s] live continuation: cached=%llu/%zu max_abs_diff=%.7f\n", config.tag.c_str(),
-              (unsigned long long)restored.cached, request.ids.size(), diff);
-  CHECK(diff == 0.0f);
+// A restored turn end must continue as the live request does. Both make the same passes and then the same one-row pass, so
+// every mode is exact. The turn ends with a close, and with a stop token that ends every request in the same pass.
+inline void TestLiveContinuation(const SuiteConfig& config, const std::vector<std::vector<int>>& prompts, size_t reply,
+                                 int spec) {
+  const int width = int(prompts.size());
+  Suite s(config, width, 4096);
+  uint8_t next_tenant = 1;
+  const auto start = [&](const char* control, int passes, const std::vector<int>& stops) {
+    std::vector<uint64_t> ids;
+    for (int b = 0; b < width; ++b) {
+      auto request = s.Request(prompts[size_t(b)], 48, control);
+      request.spec = spec;
+      request.tenant.fill(next_tenant);
+      if (!stops.empty()) request.stop_ids = {stops[size_t(b)]};
+      ids.push_back(s.Open(request));
+    }
+    for (const uint64_t id : ids) s.Prefill(id);
+    for (int p = 0; p < passes && !s.At(ids[0]).finished; ++p) s.Step(ids, spec > 0);
+    return ids;
+  };
+  const auto close = [&](const std::vector<uint64_t>& ids) {
+    for (const uint64_t id : ids) s.Session().Close(id);
+  };
+  // Find the last pass that gives every request a new last token, which can then be its stop token.
+  const auto new_last = [&](uint64_t id) {
+    const auto& t = s.At(id).tokens;
+    return t.size() >= reply && std::find(t.begin(), t.end() - 1, t.back()) == t.end() - 1;
+  };
+  int passes = 0;
+  const auto probe = start("bypass", 0, {});
+  const auto has_room = [&](uint64_t id) { return s.At(id).tokens.size() < 40; };
+  for (int p = 1; std::all_of(probe.begin(), probe.end(), has_room); ++p) {
+    s.Step(probe, spec > 0);
+    if (std::all_of(probe.begin(), probe.end(), new_last)) passes = p;
+  }
+  close(probe);
+  CHECK(passes > 0);
+  if (passes == 0) return;
+
+  const auto live = start("bypass", passes, {});
+  std::vector<Reply> turn;
+  std::vector<int> stops;
+  for (const uint64_t id : live) {
+    turn.push_back(s.At(id));
+    stops.push_back(turn.back().tokens.back());
+  }
+  for (const uint64_t id : live) s.Step({id}, false);
+  close(live);  // The turns below need the slots. The replies stay.
+  for (const char* ending : {"close", "stop"}) {
+    ++next_tenant;
+    const bool stop = std::string_view(ending) == "stop";
+    const auto ids = start("auto", passes, stop ? stops : std::vector<int>{});
+    for (int b = 0; b < width; ++b) {
+      const Reply& r = s.At(ids[size_t(b)]);
+      // Equal logits after each pass show that the turn made the passes of the live request.
+      CHECK(r.finished == stop && r.tokens == turn[size_t(b)].tokens && r.logits == turn[size_t(b)].logits);
+    }
+    if (!stop) close(ids);
+    for (int b = 0; b < width; ++b) {
+      const auto& tokens = turn[size_t(b)].tokens;
+      auto request = s.Request(Join(prompts[size_t(b)], tokens), 1);
+      request.spec = spec;
+      request.tenant.fill(next_tenant);
+      const Reply restored = s.Run(request);
+      CHECK(restored.cached == request.ids.size() - 1);
+      const float diff = MaxAbsDiff(restored.logits.at(1), s.At(live[size_t(b)]).logits.at(tokens.size() + 1));
+      std::printf("[%s] live continuation, spec=%d C=%d %s: cached=%llu/%zu passes=%d draft=%lld/%lld max_abs_diff=%.7f\n",
+                  config.tag.c_str(), spec, width, ending, (unsigned long long)restored.cached, request.ids.size(),
+                  passes, (long long)s.At(ids[size_t(b)]).done.draft_accepted,
+                  (long long)s.At(ids[size_t(b)]).done.draft_proposed, diff);
+      CHECK(diff == 0.0f);
+    }
+  }
+}
+
+// Plain passes, draft passes, and both with two requests. The tree needs one stream.
+inline void TestLiveContinuations(const SuiteConfig& config, const std::vector<int>& p1, const std::vector<int>& p2,
+                                  size_t reply) {
+  for (const int spec : {0, config.spec}) {
+    if (spec == 0 || config.spec > 0) TestLiveContinuation(config, {p1}, reply, spec);
+    if (config.draft != Draft::kTree) TestLiveContinuation(config, {p1, p2}, reply, spec);
+    if (config.spec == 0) break;
+  }
 }
 
 // The convolution rows of a snapshot belong to its last token only.
@@ -448,13 +527,15 @@ inline void TestDraftChanges(const SuiteConfig& config) {
   const Reply second = s.Compare("draft after plain", s.Request(ids, 8), prompt.size() + first.tokens.size() - 1);
   auto last = s.Request(Join(ids, second.tokens, {4}), 3);
   last.spec = 0;
-  s.Compare("plain after draft", last, ids.size() + second.tokens.size() - 1);
+  const Reply third = s.Compare("plain after draft", last, ids.size() + second.tokens.size() - 1);
+  // The draft state of this snapshot ends before its target state.
+  s.Compare("draft after both", s.Request(Join(last.ids, third.tokens, {6}), 6), last.ids.size() + third.tokens.size() - 1);
 }
 
 inline void RunSuite(const SuiteConfig& config) {
   const int before = g_failures;
   TestTurns(config);
-  TestLiveContinuation(config, {3, 5, 7, 11, 13}, 6);
+  TestLiveContinuations(config, {3, 5, 7, 11, 13}, {4, 9, 14, 19, 24}, 3);
   TestExactLength(config);
   TestStopsAndCloses(config);
   TestControls(config);
