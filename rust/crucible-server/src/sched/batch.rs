@@ -109,6 +109,8 @@ pub struct PausedJob {
     pub original_request_id: u64,
     /// The lease that paused. The engine keeps its state history under this ID.
     pub paused_generation: u64,
+    /// Backpressure clock carried across LIFO pause/resume so output_timeout never resets.
+    pub paused_since: Option<f64>,
 }
 
 /// server/batch_backend.py: LiveRequest
@@ -449,6 +451,11 @@ impl Batch {
         self.shared.clock.now()
     }
 
+    /// Maximum events (tokens plus done) that one decode pass can publish for a request.
+    pub fn pass_event_budget(&self) -> usize {
+        self.spec_span + 1
+    }
+
     fn emit(&self, line: &str) {
         self.shared.emit(line);
     }
@@ -775,8 +782,11 @@ impl Batch {
     /// One pass of the _work loop: cancellations, admissions, one scheduled command. True when it made progress.
     pub fn work_once(&mut self) -> SchedResult<bool> {
         self.apply_pending_slot_outcomes();
+        // Enforce output_timeout on active (including held) and paused slow consumers before
+        // serving holds or closing cancelled leases so timed-out jobs leave `active` immediately.
+        let mut progress = self.expire_output_timeouts()?;
         // A cancelled request gives back its active pages before a release and before the telemetry.
-        let mut progress = self.serve_held()?;
+        progress = self.serve_held()? || progress;
         progress = self.cancelled()? || progress;
         let released = self.release_kv_pool()?;
         let requested =
@@ -800,8 +810,17 @@ impl Batch {
                 }
             }
         }
+        // Re-check after admissions (open commands advance the clock) so timed-out jobs leave
+        // `active` before `schedule()` inspects them.
+        if self.expire_output_timeouts()? {
+            progress = true;
+            progress = self.cancelled()? || progress;
+        }
         self.sync_count();
         progress = self.schedule()? || progress;
+        if self.active.values().any(|entry| entry.job.is_cancelled()) {
+            progress = self.cancelled()? || progress;
+        }
         Ok(progress)
     }
 

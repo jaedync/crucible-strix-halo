@@ -522,7 +522,7 @@ impl ToolNames {
     fn new(body: &Dict) -> Self {
         let mut names = Self::default();
         let list = |key: &str| body.get(key).and_then(Value::as_list).unwrap_or_default();
-        for item in list("tools").iter().chain(list("input")).chain(body.get("tool_choice")) {
+        for item in list("tools").iter().chain(list("input")) {
             if matches!(item.get("type").and_then(Value::as_str), Some("function" | "function_call"))
                 && absent(item.get("namespace"))
             {
@@ -669,13 +669,22 @@ fn chat_tools(value: &Value, choice: Option<&Value>, names: &mut ToolNames) -> R
 }
 
 /// responses_api.chat_choice
-fn chat_choice(value: &Value) -> Result<Value, ApiError> {
+fn chat_choice(value: &Value, names: &mut ToolNames) -> Result<Value, ApiError> {
     match value {
         Value::Str(s) if matches!(s.as_str(), "auto" | "none" | "required") => Ok(value.clone()),
         Value::Dict(d)
-            if d.len() == 2 && d.contains_key("name") && d.get("type").and_then(Value::as_str) == Some("function") =>
+            if d.contains_key("name")
+                && d.get("type").and_then(Value::as_str) == Some("function")
+                && keys_within(d, &["type", "name", "namespace"]) =>
         {
-            Ok(Value::Dict(dict! {"type" => "function", "function" => dict! {"name" => or_null(d.get("name"))}}))
+            let name = if absent(d.get("namespace")) {
+                or_null(d.get("name"))
+            } else {
+                let namespace = checked_name(d.get("namespace"), "tool_choice.namespace")?;
+                let name = checked_name(d.get("name"), "tool_choice.name")?;
+                Value::Str(names.qualify(&namespace, &name))
+            };
+            Ok(Value::Dict(dict! {"type" => "function", "function" => dict! {"name" => name}}))
         }
         _ => Err(fail("tool_choice must be auto, none, required, or a function by name.", "tool_choice")),
     }
@@ -707,7 +716,7 @@ pub fn chat_body(body: &Value) -> Result<Value, ApiError> {
         result.insert("tools".into(), Value::List(tools));
     }
     if let Some(v) = body.get("tool_choice").filter(|v| !v.is_null()) {
-        result.insert("tool_choice".into(), chat_choice(v)?);
+        result.insert("tool_choice".into(), chat_choice(v, &mut names)?);
     }
     // (body.get("text") or {}).get("format"): check_fields let only a dict or None through.
     let format = body.get("text").and_then(|t| t.get("format"));
@@ -2230,5 +2239,80 @@ mod tests {
         assert_eq!(resp.get("tool_choice").and_then(Value::as_str), Some("auto"));
         assert_eq!(resp.get("reasoning").and_then(|r| r.get("effort")).and_then(Value::as_str), Some("high"));
         assert_eq!(resp.get("metadata").and_then(|m| m.get("k")).and_then(Value::as_str), Some("v"));
+    }
+
+    #[test]
+    fn ttts_h3_named_tool_choice_selects_namespaced_tool_by_qualified_name() {
+        let api = body(
+            r#"{"tools":[{"type":"namespace","name":"fs","tools":[{"type":"function","name":"read"}]}],
+            "tool_choice":{"type":"function","name":"fs__read"}}"#,
+        );
+        let tools = flat_tools(&api);
+        assert_eq!(tools.iter().map(flat_name).collect::<Vec<_>>(), ["fs__read"]);
+        let chat = chat_body(&api).expect("chat body");
+        assert_eq!(
+            dumps(chat.get("tool_choice").expect("tool_choice")),
+            r#"{"type": "function", "function": {"name": "fs__read"}}"#
+        );
+    }
+
+    #[test]
+    fn ttts_h3_named_tool_choice_accepts_explicit_namespace_and_disambiguates_collisions() {
+        let api = body(
+            r#"{"tools":[{"type":"namespace","name":"fs","tools":[{"type":"function","name":"read"}]}],
+            "tool_choice":{"type":"function","namespace":"fs","name":"read"}}"#,
+        );
+        let tools = flat_tools(&api);
+        assert_eq!(tools.iter().map(flat_name).collect::<Vec<_>>(), ["fs__read"]);
+        let chat = chat_body(&api).expect("chat body");
+        assert_eq!(
+            dumps(chat.get("tool_choice").expect("tool_choice")),
+            r#"{"type": "function", "function": {"name": "fs__read"}}"#
+        );
+
+        // When both a plain tool `a__read` and a namespaced tool `(a, read)` exist, explicit namespace
+        // resolves to the namespaced alias (`a__read__1`) while plain name resolves to `a__read`.
+        let colliding_ns = body(
+            r#"{"tools":[
+                {"type":"namespace","name":"a","tools":[{"type":"function","name":"read"}]},
+                {"type":"function","name":"a__read"}
+            ],"tool_choice":{"type":"function","namespace":"a","name":"read"}}"#,
+        );
+        let ns_tools = flat_tools(&colliding_ns);
+        let ns_chat = chat_body(&colliding_ns).expect("colliding namespace choice");
+        assert_eq!(flat_name(&ns_tools[0]), "a__read__1");
+        assert_eq!(flat_name(&ns_tools[1]), "a__read");
+        assert_eq!(
+            dumps(ns_chat.get("tool_choice").expect("tool_choice")),
+            r#"{"type": "function", "function": {"name": "a__read__1"}}"#
+        );
+
+        // Long >64-byte namespaces truncate consistently between chat_tools and chat_choice.
+        let prefix = "m".repeat(64);
+        let long_api = body(&format!(
+            r#"{{"tools":[{{"type":"namespace","name":"{prefix}","tools":[{{"type":"function","name":"read"}}]}}],
+            "tool_choice":{{"type":"function","namespace":"{prefix}","name":"read"}}}}"#
+        ));
+        let long_tools = flat_tools(&long_api);
+        let long_chat = chat_body(&long_api).expect("long namespace choice");
+        assert_eq!(
+            long_chat.get("tool_choice").and_then(|c| c.get("function")).and_then(|f| f.get("name")).and_then(Value::as_str),
+            Some(flat_name(&long_tools[0]))
+        );
+
+        // Unadvertised (namespace, name) must not collide with an advertised plain tool of the same joined name.
+        let unadvertised = body(
+            r#"{"tools":[{"type":"function","name":"fs__missing"}],
+            "tool_choice":{"type":"function","namespace":"fs","name":"missing"}}"#,
+        );
+        let chat = chat_body(&unadvertised).expect("chat body builds before validate_choice");
+        let tools = crate::tool_requests::validate_tools(chat.get("tools").unwrap()).unwrap();
+        assert!(crate::tool_requests::validate_choice(chat.get("tool_choice").unwrap(), &tools).is_err());
+
+        // Invalid namespace reports tool_choice.namespace without echoing the value.
+        let err = refused(r#"{"tool_choice":{"type":"function","namespace":"canary!","name":"read"}}"#);
+        assert_eq!(err.status, 400);
+        assert_eq!(err.param.as_deref(), Some("tool_choice.namespace"));
+        assert!(!err.message.contains("canary"));
     }
 }

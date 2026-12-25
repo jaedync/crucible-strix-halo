@@ -178,6 +178,24 @@ fn anthropic03_stop_sequences_stay_active_with_auto_strict_tools_and_output_form
     let reply = json(&trace.writes.concat());
     assert_eq!(reply.get("stop_reason").and_then(Value::as_str), Some("stop_sequence"));
     assert_eq!(reply.get("stop_sequence").and_then(Value::as_str), Some("STOP"));
+
+    // 3. M2: stop_sequence cutting inside a started strict call must not log constraint_violation.
+    let cut_call_body = json(&format!(
+        r#"{{"model":"crucible","max_tokens":32,"stream":true,"thinking":{{"type":"adaptive"}},"messages":[{{"role":"user","content":"hi"}}],"tools":[{STRICT_TOOL_ANTHROPIC}],"tool_choice":{{"type":"auto"}},"stop_sequences":["\n\n"]}}"#
+    ));
+    let turns = [turn(
+        &["</think>", "<tool_call>\n<function=read>\n<parameter=path>\na.py", "\n\nmore\n</parameter>\n</function>\n</tool_call>"],
+        "stop",
+    )];
+    let engine = Jobs::new("qwen4", &turns, &[], true, Submissions::default());
+    let opt = ServiceOptions { tool_call_retry: false, stream_tool_calls: true, ..Default::default() };
+    let trace = serve_with(MESSAGES_PATH, &cut_call_body, opt, |_| engine);
+    assert_eq!(trace.status, [200], "{:?}", trace.writes);
+    assert!(
+        !trace.logs.iter().any(|l| l.contains("constraint_violation")),
+        "client stop string cutting a strict call must not log constraint_violation: {:?}",
+        trace.logs
+    );
 }
 
 #[test]

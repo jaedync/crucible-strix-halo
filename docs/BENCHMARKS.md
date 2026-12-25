@@ -15,7 +15,7 @@ As of `v0.53.0` (Dec 22, 2026, commit `10260e8`), we ran a unified five-family s
 All six release binaries (`crucible` and the five model plugins) matched the `v0.53.0` `manifest.json` SHA-256 hashes.
 Every decode, source-code prefill, and verbatim copy rate is the median of 3 runs (`--conversation-cache-mib 0` unless stated otherwise).
 Cold `16K` and `32K` prefill prompts use real non-repeating Crucible source code from commit `10260e8` with unique nonces and `cache_control: "bypass"` (`cached=0`).
-NemoChonk Nano runs with default `--lookup 7` and default MTP on 512-token prose, Python code, and math prompts (`C=1` and `C=4`) and 256-token 8-prompt bursts (`C=8`).
+NemoChonk Nano ran with explicit `--lookup 7` and default MTP on 512-token prose, Python code, and math prompts (`C=1` and `C=4`) and 256-token 8-prompt bursts (`C=8`). NemoChonk ships with default `--lookup 0`.
 See [results.json](results.json) for full artifact hashes, corpus hashes, sampling presets, and telemetry.
 
 <p>

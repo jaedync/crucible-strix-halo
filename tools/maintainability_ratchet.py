@@ -80,7 +80,7 @@ FILE_LOC_CEILINGS: dict[str, int] = {
     'engine/runtime/kv_page_pool.h': 2503,
     'engine/runtime/qwen4_dflash2.h': 1748,
     'engine/runtime/state_disk.h': 2004,
-    'rust/crucible-server/src/cli/native_tokenizer.rs': 1776,
+    'rust/crucible-server/src/cli/native_tokenizer.rs': 1661,
     'rust/crucible-server/src/sched/backend.rs': 1752,
 }
 
@@ -91,9 +91,9 @@ FUNC_LOC_CEILINGS: dict[tuple[str, str], int] = {
     ('engine/ffi/deepseekv41_ffi.hip', 'crucible::ffi::deepseekv41::DeepseekV41GpuSession::OpenWithImages'): 161,
     ('engine/ffi/deepseekv41_ffi.hip', 'crucible::ffi::deepseekv41::DeepseekV41GpuSession::SpecStepLocked'): 157,
     ('engine/ffi/deepseekv41_ffi.hip', 'crucible::ffi::deepseekv41::DeepseekV41GpuSession::VerifyStep'): 337,
-    ('engine/ffi/glm5next_ffi.hip', 'crucible::ffi::Glm5NextGpuSession::SpecStep'): 247,
+    ('engine/ffi/glm5next_ffi.hip', 'crucible::ffi::Glm5NextGpuSession::SpecStep'): 184,
     ('engine/ffi/glm5next_ffi.hip', 'crucible::ffi::Glm5NextGpuSession::Step'): 174,
-    ('engine/ffi/glm5next_ffi.hip', 'crucible::ffi::Glm5NextGpuSession::VerifyStep'): 426,
+    ('engine/ffi/glm5next_ffi.hip', 'crucible::ffi::Glm5NextGpuSession::VerifyStep'): 358,
     ('engine/ffi/inkling2_ffi.hip', 'crucible::ffi::Inkling2GpuSession::BatchedDFlashStep'): 202,
     ('engine/ffi/inkling2_ffi.hip', 'crucible::ffi::Inkling2GpuSession::SpecStep'): 168,
     ('engine/ffi/inkling2_ffi.hip', 'crucible::ffi::Inkling2GpuSession::Step'): 252,

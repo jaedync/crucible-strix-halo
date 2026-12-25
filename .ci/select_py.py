@@ -15,7 +15,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 SCAN_DIRS = ("tests", "tools", "ref", "bench/suite")
-TEST_ROOTS = ("tests", "tools/tests", "tools/ngram16", "ref", "bench/suite")
+TEST_ROOTS = ("tests", "tools/tests", "tools/bf16", "tools/ngram16", "ref", "bench/suite")
 
 
 def is_test_file(rel):

@@ -851,7 +851,7 @@ fn nano_interleave_reserves_one_pass_per_chunk() {
     s.batch.model_layers = 72;
     s.batch.prefill_rows = Some(512);
     s.batch.interleave_min_rows = 0;
-    let decoder = job_with(d(r#"{"ids":[1],"max_tokens":16}"#), super::scheduler::PASS_EVENTS);
+    let decoder = job_with(d(r#"{"ids":[1],"max_tokens":16}"#), s.batch.pass_event_budget());
     let mut ready = live(decoder.clone());
     ready.ready = true;
     s.batch.active.insert(2, ready);
@@ -871,7 +871,7 @@ fn nano_layer_interleave_reserves_multi_pass_at_2048() {
     s.batch.prefill_rows = Some(2048);
     s.batch.prefill_interleave = 8;
     s.batch.interleave_min_rows = 256;
-    let need = super::scheduler::PASS_EVENTS * super::scheduler::interleave_passes(8, 72);
+    let need = s.batch.pass_event_budget() * super::scheduler::interleave_passes(8, 72);
     assert_eq!(super::scheduler::interleave_passes(8, 72), 9);
     let decoder = job_with(d(r#"{"ids":[1],"max_tokens":64}"#), need);
     let mut ready = live(decoder.clone());
@@ -892,7 +892,7 @@ fn nano_layer_interleave_multi_part_prunes_finished_decoder_and_switches_to_solo
     s.batch.prefill_rows = Some(2048);
     s.batch.prefill_interleave = 8;
     s.batch.interleave_min_rows = 256;
-    let cap = 32 + super::scheduler::PASS_EVENTS * super::scheduler::interleave_passes(8, 72);
+    let cap = 32 + s.batch.pass_event_budget() * super::scheduler::interleave_passes(8, 72);
     let j1 = job_with(d(r#"{"ids":[1],"max_tokens":2,"spec":5}"#), cap);
     let j2 = job_with(d(r#"{"ids":[1],"max_tokens":64,"spec":5}"#), cap);
     let pf = job_with(d(&format!(r#"{{"ids":{},"max_tokens":8}}"#, range_ids(4096))), cap);
@@ -926,17 +926,19 @@ fn nano_layer_interleave_multi_part_prunes_finished_decoder_and_switches_to_solo
 #[test]
 fn nano_event_capacity_grows_for_72_layer_interleave() {
     use super::batch_backend::interleave_event_capacity;
-    assert_eq!(interleave_event_capacity(86, 0, 72), 86);
-    // Default every=8 on 72-layer Nano: 9 passes * PASS_EVENTS (9) + 32 = 113 (> 48-layer default 86).
-    let at8 = interleave_event_capacity(86, 8, 72);
-    assert_eq!(at8, 32 + super::scheduler::PASS_EVENTS * 9);
-    assert!(at8 > 86);
+    let pass_events = super::scheduler::PASS_EVENTS;
+    let base_48 = 32 + pass_events * 6;
+    assert_eq!(interleave_event_capacity(base_48, 0, 72, pass_events), base_48);
+    // Default every=8 on 72-layer Nano: 9 passes * PASS_EVENTS (17) + 32 = 185 (> 48-layer default 134).
+    let at8 = interleave_event_capacity(base_48, 8, 72, pass_events);
+    assert_eq!(at8, 32 + pass_events * 9);
+    assert!(at8 > base_48);
     // Extreme every=1 on 72-layer Nano: 70 passes * PASS_EVENTS + 32.
-    let at1 = interleave_event_capacity(86, 1, 72);
-    assert_eq!(at1, 32 + super::scheduler::PASS_EVENTS * super::scheduler::interleave_passes(1, 72));
+    let at1 = interleave_event_capacity(base_48, 1, 72, pass_events);
+    assert_eq!(at1, 32 + pass_events * super::scheduler::interleave_passes(1, 72));
     for every in 1..=47 {
-        let cap = interleave_event_capacity(86, every, 72);
-        let need = super::scheduler::PASS_EVENTS * super::scheduler::interleave_passes(every, 72);
+        let cap = interleave_event_capacity(base_48, every, 72, pass_events);
+        let need = pass_events * super::scheduler::interleave_passes(every, 72);
         assert!(cap >= need + 32, "every={every} cap={cap} need={need}");
     }
 }
@@ -2847,6 +2849,7 @@ fn test_lifo_pause_resume_zero_lost_or_duplicated_tokens_and_cancel_while_paused
         paused_epoch: 10,
         original_request_id: 9,
         paused_generation: 9,
+        paused_since: None,
     });
     j3.cancel_job();
     assert!(s.batch.sweep_cancelled());
@@ -2892,6 +2895,7 @@ fn test_single_session_pool_limit_and_kv_pool_status_refresh() {
         paused_epoch: 0,
         original_request_id: 7,
         paused_generation: 7,
+        paused_since: None,
     });
     s.batch.waiting.push_back(job(r#"{"ids": [8, 9], "max_tokens": 4}"#));
     s.link.respond(|_| {
@@ -3176,6 +3180,7 @@ fn test_phase2c_audit_regressions_c1_h2_m1_m4_l2() {
             paused_epoch: 1,
             original_request_id: 4,
             paused_generation: 4,
+            paused_since: None,
         });
         s.link.respond(|_| {
             vec![
@@ -3851,6 +3856,7 @@ fn routed_resume_names_its_pause() {
             paused_epoch: 1,
             original_request_id: 4,
             paused_generation: 41,
+            paused_since: None,
         });
         let seen = std::sync::Arc::new(std::sync::Mutex::new(None::<Value>));
         let sent = seen.clone();
@@ -3924,6 +3930,7 @@ fn paused_job_blocks_only_fitting_ready_slots() {
         paused_epoch: 1,
         original_request_id: 1,
         paused_generation: 1,
+        paused_since: None,
     });
     let short_wait = job(r#"{"ids":[4,5],"max_tokens":16}"#);
     s.batch.shared.add_pending(short_wait.ids_len());
@@ -3952,6 +3959,7 @@ fn paused_job_blocks_only_fitting_ready_slots() {
         paused_epoch: 1,
         original_request_id: 1,
         paused_generation: 1,
+        paused_since: None,
     });
     let wait2 = job(r#"{"ids":[4,5],"max_tokens":16}"#);
     s2.batch.shared.add_pending(wait2.ids_len());
@@ -3979,6 +3987,7 @@ fn paused_job_blocks_only_fitting_ready_slots() {
         paused_epoch: 1,
         original_request_id: 2,
         paused_generation: 1,
+        paused_since: None,
     });
     let wait3 = job(r#"{"ids":[4,5],"max_tokens":16}"#);
     s3.batch.shared.add_pending(wait3.ids_len());
@@ -4008,6 +4017,7 @@ fn admit_paused_scans_past_oversized_and_compiling_paused_heads() {
         paused_epoch: 1,
         original_request_id: 1,
         paused_generation: 1,
+        paused_since: None,
     });
     s.batch.paused.push_back(PausedJob {
         job: p_small.clone(),
@@ -4019,6 +4029,7 @@ fn admit_paused_scans_past_oversized_and_compiling_paused_heads() {
         paused_epoch: 1,
         original_request_id: 2,
         paused_generation: 2,
+        paused_since: None,
     });
     let w = job(r#"{"ids":[6,7],"max_tokens":16}"#);
     s.batch.shared.add_pending(w.ids_len());
@@ -4052,6 +4063,7 @@ fn admit_paused_scans_past_oversized_and_compiling_paused_heads() {
         paused_epoch: 1,
         original_request_id: 1,
         paused_generation: 1,
+        paused_since: None,
     });
     s2.batch.paused.push_back(PausedJob {
         job: p_ready.clone(),
@@ -4063,6 +4075,7 @@ fn admit_paused_scans_past_oversized_and_compiling_paused_heads() {
         paused_epoch: 1,
         original_request_id: 2,
         paused_generation: 2,
+        paused_since: None,
     });
     let w2 = job(r#"{"ids":[6,7],"max_tokens":16}"#);
     s2.batch.shared.add_pending(w2.ids_len());
@@ -4097,6 +4110,7 @@ fn admit_paused_scans_past_oversized_and_compiling_paused_heads() {
         paused_epoch: 2, // == completion_epoch -> blocked
         original_request_id: 2,
         paused_generation: 1,
+        paused_since: None,
     });
     s3.batch.paused.push_back(PausedJob {
         job: p_later.clone(),
@@ -4108,6 +4122,7 @@ fn admit_paused_scans_past_oversized_and_compiling_paused_heads() {
         paused_epoch: 1, // < completion_epoch, but competes for 2048 (>= 1000)
         original_request_id: 3,
         paused_generation: 2,
+        paused_since: None,
     });
     assert!(!s3.batch.admit().unwrap(), "paused[1] must not jump ahead of competing epoch-blocked paused[0]");
     assert!(!s3.batch.running(&p_later));
@@ -4123,6 +4138,7 @@ fn admit_paused_scans_past_oversized_and_compiling_paused_heads() {
         paused_epoch: 1,
         original_request_id: 4,
         paused_generation: 3,
+        paused_since: None,
     });
     s3.batch.free_contexts.push(512);
     s3.link.respond(|cmd| {
@@ -4173,6 +4189,7 @@ fn fork_slot_allows_sibling_when_paused_job_cannot_use_slot() {
         paused_epoch: 1,
         original_request_id: 9,
         paused_generation: 1,
+        paused_since: None,
     });
 
     let seen_fork = std::sync::Arc::new(std::sync::Mutex::new(None::<i64>));

@@ -12,6 +12,7 @@ mod api_contracts;
 mod choices;
 mod client_history;
 mod drifted_calls;
+mod guard_torture;
 mod held;
 mod jobs;
 mod lenient_calls;

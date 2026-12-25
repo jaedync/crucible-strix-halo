@@ -1,7 +1,9 @@
 """Deterministic final-answer checks. Only code tasks execute, inside a Linux sandbox."""
 
+import functools
 import json
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -188,6 +190,18 @@ def sandbox(source, stdin, timeout=4, limits=LIMITS):
             raise RuntimeError("Sandbox setup failed. Check bubblewrap, user namespaces and libseccomp.")
         output.seek(0)
         return proc.returncode == 0, output.read()
+
+
+@functools.lru_cache(maxsize=1)
+def sandbox_available():
+    """Return True when bubblewrap, user namespaces, and libseccomp can start the sandbox."""
+    if not shutil.which("bwrap"):
+        return False
+    try:
+        done, output = sandbox("print(1)", "", timeout=4)
+    except (RuntimeError, OSError):
+        return False
+    return done and output.strip() == b"1"
 
 
 def case(source, stdin, expected, timeout=4, limits=LIMITS, tokens=False):

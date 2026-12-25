@@ -274,9 +274,9 @@ writes each field of its message type into a history. The same applies to a `nul
 A message field outside this list that has a value returns HTTP 400 with the message index, the role, and the field names, for example:
 `messages[2] (assistant) has unsupported fields: foo. This role accepts: content, reasoning, reasoning_content, role, tool_calls.`
 
-The server can drop thinking from a chat request that asks for it, so do not assume that `reasoning_content` is
-present.
-It does that when thinking is on, no thinking budget is set, and the room left for thinking is small.
+The server can drop thinking that only its default turned on, so do not assume that `reasoning_content` is present.
+It does that when no thinking budget is set and the room left for thinking is small.
+With a fixed `--thinking-answer-room N`, it can also drop thinking that the request asked for.
 Detect a drop with `usage.completion_tokens_details.reasoning_skipped_by`, which is `min_thinking_tokens`.
 `docs/SERVER.md`, `--min-thinking-tokens`, gives the threshold, the exact rule, and the ways to turn it off.
 

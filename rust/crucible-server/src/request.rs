@@ -177,6 +177,8 @@ pub struct Request {
     pub output_sampling: Option<OutputSampling>,
     /// True when the client sent an explicit output_sampling dict (false when filled by a preset).
     pub supplied_output_sampling: bool,
+    /// True when the client itself turned thinking on (enable_thinking, thinking or an effort), not a server default.
+    pub thinking_requested: bool,
     pub tool_sampling: Option<OutputSampling>,
     pub think_moe_top_k: Option<i64>,
     pub think_moe_alpha_norm: bool,
@@ -240,6 +242,7 @@ impl Request {
             supplied_sampling: vec![],
             output_sampling: None,
             supplied_output_sampling: false,
+            thinking_requested: false,
             tool_sampling: None,
             think_moe_top_k: None,
             think_moe_alpha_norm: false,
@@ -363,6 +366,7 @@ impl Request {
             "supplied_sampling" => Value::List(self.supplied_sampling.iter().map(|s| Value::Str(s.clone())).collect()),
             "output_sampling" => self.output_sampling.as_ref().map(OutputSampling::to_value).unwrap_or(Value::Null),
             "supplied_output_sampling" => self.supplied_output_sampling,
+            "thinking_requested" => self.thinking_requested,
             "in_thinking" => self.in_thinking.map(Value::Bool).unwrap_or(Value::Null),
         };
         if let Some(prompt) = self.phase_prompt {
@@ -479,6 +483,7 @@ impl Request {
                 "think_moe_top_k" => r.think_moe_top_k = opt_int()?,
                 "think_moe_alpha_norm" => r.think_moe_alpha_norm = boolean()?,
                 "supplied_output_sampling" => r.supplied_output_sampling = boolean()?,
+                "thinking_requested" => r.thinking_requested = boolean()?,
                 "in_thinking" => r.in_thinking = if v.is_null() { None } else { Some(boolean()?) },
                 "choice_seeds" => {
                     r.choice_seeds = list()?
