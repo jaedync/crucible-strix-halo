@@ -426,6 +426,7 @@ impl Batch {
         entry.generated_tokens = pj.generated_tokens.clone();
         entry.paused_count = pj.paused_count;
         entry.original_request_id = Some(pj.original_request_id);
+        entry.paused_since = pj.paused_since;
         entry.admitted_at = self.mono();
         entry.slot_context = slot_context;
         pj.job.set_wire_cache_control(resumed_payload.fields.get("cache_control").and_then(Value::as_str));

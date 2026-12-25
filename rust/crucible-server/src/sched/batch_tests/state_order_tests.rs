@@ -66,6 +66,7 @@ fn paused_job(job: &Arc<SchedJob>, prompt: i64, tokens: &[i64]) -> PausedJob {
         paused_epoch: 0,
         original_request_id: 4,
         paused_generation: 4,
+        paused_since: None,
     }
 }
 
@@ -743,4 +744,268 @@ fn a_continuation_releases_its_over_limit_reservation_on_every_exit() {
         );
         assert_eq!(s.batch.shared.pending_tokens(), 10, "{exit}");
     }
+}
+
+/// ISM-02 Crash 1: a slow speculative consumer at qsize=31 that gets LIFO-paused and resumed must not
+/// run a replay prefill (which would overflow 31 + 2 > 32 with fatal SchedError::Protocol), must preserve
+/// paused_since across PausedJob, and must time out cleanly into its 1 reserved free slot.
+#[test]
+fn ism02_slow_spec_qsize31_lifo_pause_resume_does_not_overflow() {
+    use crate::sched::backend::OUTPUT_TIMED_OUT;
+
+    let mut s = scripted();
+    s.clock.set(0.0);
+    s.batch.spec_span = 16;
+    s.batch.output_timeout = 30.0;
+    s.batch.free_contexts = vec![128];
+
+    let j = job_with(d(r#"{"ids":[1,2],"max_tokens":32,"spec":15}"#), 32);
+    for tok in 10..25 {
+        assert!(j.events.put_nowait(token(1, 1, tok)).is_ok());
+    }
+    assert_eq!(j.events.qsize(), 15);
+    let mut entry = live(j.clone());
+    entry.generation = 1;
+    entry.slot_context = 128;
+    entry.ready = true;
+    entry.count = 15;
+    entry.generated_tokens = (10..25).collect();
+    s.batch.active.insert(1, entry);
+
+    // 15 + 17 <= 32 -> ready() admits one 16-token speculative step, pushing qsize to 31 (1 slot free).
+    assert_eq!(s.batch.ready().unwrap(), vec![1]);
+    let mut step_events: Vec<Value> = (25..41).map(|tok| token(1, 1, tok)).collect();
+    step_events.push(batch_end("spec_step"));
+    s.link.respond(move |_| step_events.clone());
+    s.batch.command(crate::dict! {"op" => "spec_step", "request_id" => Value::Int(1)}, None).unwrap();
+    assert_eq!(j.events.qsize(), 31);
+
+    // Next tick at t=1.0 starts output_timeout tracking (paused_since = Some(1.0)).
+    s.clock.set(1.0);
+    assert!(s.batch.ready().unwrap().is_empty());
+    assert_eq!(s.batch.active[&1].paused_since, Some(1.0));
+
+    // Before output_timeout, peer KV pressure LIFO-pauses request 1.
+    s.clock.set(5.0);
+    let pause = v(r#"{"event":"paused","request_id":1,"slot_generation":1,"reason":"kv_pool_lifo"}"#);
+    s.link.respond(move |_| vec![pause.clone(), batch_end("step")]);
+    s.batch.command(crate::dict! {"op" => "step", "request_ids" => Value::List(vec![])}, None).unwrap();
+    assert!(s.batch.active.is_empty());
+    assert_eq!(s.batch.paused.len(), 1);
+
+    // Resume request 1 at t=6.0: open_resumed succeeds, leaving it in !ready prefill state with qsize=31.
+    s.clock.set(6.0);
+    s.batch.completion_epoch += 1;
+    answer_opens(&s, Answer::Opens);
+    assert!(s.batch.admit().unwrap());
+    assert_eq!(s.batch.active.len(), 1);
+    let resumed_id = *s.batch.active.keys().next().unwrap();
+    assert!(!s.batch.active[&resumed_id].ready);
+    assert_eq!(s.batch.active[&resumed_id].paused_since, Some(1.0), "paused_since must survive PausedJob");
+
+    // Gated: pending_prefills() must exclude qsize=31 because 31 + 2 > 32 would overflow on token + done.
+    assert!(
+        s.batch.pending_prefills().is_empty(),
+        "prefill at qsize=31 must be held back so token+done cannot overflow maxsize=32"
+    );
+
+    // If a prefill were mistakenly dispatched, the engine would emit token + done and trigger fatal Protocol.
+    s.link.respond(move |cmd| match cmd.get("op").and_then(Value::as_str).unwrap_or("") {
+        "prefill" => vec![
+            token(resumed_id, resumed_id, 41),
+            v(&format!(
+                r#"{{"event":"done","request_id":{resumed_id},"slot_generation":{resumed_id},"finish_reason":"length","prompt_tokens":33,"completion_tokens":1}}"#
+            )),
+            v(r#"{"event":"batch_end","op":"prefill","cursor":33}"#),
+        ],
+        op => vec![batch_end(op)],
+    });
+    assert!(s.batch.work_once().is_ok(), "work_once must not fatally overflow output queue");
+
+    // At t=31.0 (30.0s after original paused_since=1.0), output_timeout fires and closes the job immediately.
+    s.clock.set(31.0);
+    assert!(s.batch.work_once().unwrap());
+    assert!(s.batch.active.is_empty(), "timed-out slow job must leave active in the same work_once pass");
+    assert!(j.is_cancelled());
+    let drained = events(&j);
+    assert_eq!(drained.len(), 32);
+    assert_eq!(drained.last().and_then(error_of), Some(OUTPUT_TIMED_OUT));
+}
+
+/// ISM-02 Crash 2: interleaved verify with spec_span=16 (default) must reserve 17 events/pass in both
+/// BoundedQueue capacity and interleave_decoders so 16-token verify passes never trigger fatal Protocol overflow.
+#[test]
+fn ism02_interleave_every16_wide_16token_verify_does_not_overflow() {
+    use crate::sched::batch_backend::{plan, BatchOptions};
+    use crate::sched::scheduler::{interleave_passes, MODEL_LAYERS};
+
+    let empty_env = IndexMap::new();
+    let planned = plan(&BatchOptions {
+        prefill_interleave: 16,
+        environ: Some(empty_env),
+        ..BatchOptions::default()
+    })
+    .unwrap();
+    let passes = interleave_passes(16, MODEL_LAYERS);
+    assert_eq!(passes, 3);
+    assert_eq!(
+        planned.event_capacity,
+        32 + 17 * passes,
+        "default spec_span=16 needs 17 events/pass in BoundedQueue capacity"
+    );
+
+    // With spec_span=16 and legacy undersized capacity=50 (32 + 9*2 on 40 layers), qsize=32 must NOT
+    // be interleaved because 32 + 17*2 = 66 > 50.
+    let mut undersized = scripted();
+    undersized.batch.spec_span = 16;
+    undersized.batch.model_layers = 40;
+    undersized.batch.prefill_interleave = 16;
+    undersized.batch.interleave_min_rows = 0;
+    let dec_small = job_with(d(r#"{"ids":[1],"max_tokens":100,"spec":15}"#), 50);
+    for tok in 0..32 {
+        assert!(dec_small.events.put_nowait(token(2, 2, tok)).is_ok());
+    }
+    let mut e_small = live(dec_small);
+    e_small.generation = 2;
+    e_small.ready = true;
+    undersized.batch.active.insert(2, e_small);
+    assert!(
+        undersized.batch.interleave_decoders(1, 4096).unwrap().is_empty(),
+        "undersized queue at qsize=32 must not admit two 16-token verify passes"
+    );
+
+    // With properly sized capacity (32 + 17*3 = 83), qsize=32 admits 3 full 16-token verify passes + done
+    // without overflowing; qsize=33 holds back.
+    let mut s = scripted();
+    s.batch.spec_span = 16;
+    s.batch.model_layers = MODEL_LAYERS;
+    s.batch.prefill_interleave = 16;
+    s.batch.interleave_min_rows = 0;
+    s.batch.prefill_rows = Some(4096);
+    let pf = job_with(d(&format!(r#"{{"ids":{},"max_tokens":4}}"#, range_ids(4096))), planned.event_capacity);
+    let mut pf_entry = live(pf);
+    pf_entry.generation = 1;
+    s.batch.active.insert(1, pf_entry);
+
+    let dec = job_with(d(r#"{"ids":[1],"max_tokens":48,"spec":15}"#), planned.event_capacity);
+    for tok in 0..32 {
+        assert!(dec.events.put_nowait(token(2, 2, tok)).is_ok());
+    }
+    let mut dec_entry = live(dec.clone());
+    dec_entry.generation = 2;
+    dec_entry.ready = true;
+    s.batch.active.insert(2, dec_entry);
+
+    assert_eq!(s.batch.interleave_decoders(1, 4096).unwrap(), vec![2]);
+    // 3 passes x 16 tokens + done = 49 events; 32 + 49 = 81 <= 83 (zero fatal overflow).
+    let mut wire = Vec::new();
+    for pass in 0..3 {
+        for j in 0..16 {
+            wire.push(token(2, 2, 100 + pass * 16 + j));
+        }
+        if pass == 2 {
+            wire.push(v(
+                r#"{"event":"done","request_id":2,"slot_generation":2,"finish_reason":"length","prompt_tokens":1,"completion_tokens":48}"#,
+            ));
+        }
+        wire.push(v(r#"{"event":"batch_part","op":"verify_step"}"#));
+    }
+    wire.push(v(r#"{"event":"batch_end","op":"prefill","cursor":4096}"#));
+    s.link.push(wire);
+    s.batch.prefill(1).expect("three 16-token verify passes must fit without fatal overflow");
+    assert!(!s.batch.active.contains_key(&2));
+    assert_eq!(dec.events.qsize(), 32 + 49);
+}
+
+/// ISM-02 secondary: output_timeout must fire in 1x output_timeout for both LIFO-paused consumers
+/// (without waiting for resume) and held consumers (without waiting for serve_held lift first).
+#[test]
+fn ism02_paused_and_held_slow_consumers_enforce_output_timeout() {
+    use crate::sched::backend::OUTPUT_TIMED_OUT;
+
+    // Case A: slow consumer sitting in self.paused times out at paused_since + output_timeout.
+    let mut s = scripted();
+    s.clock.set(0.0);
+    s.batch.output_timeout = 30.0;
+    let j = job_with(d(r#"{"ids":[1,2],"max_tokens":10}"#), 32);
+    for tok in 0..30 {
+        assert!(j.events.put_nowait(token(1, 1, tok)).is_ok());
+    }
+    let mut entry = live(j.clone());
+    entry.generation = 1;
+    entry.slot_context = 128;
+    entry.ready = true;
+    entry.paused_since = Some(5.0);
+    s.batch.active.insert(1, entry);
+    let pause = v(r#"{"event":"paused","request_id":1,"slot_generation":1,"reason":"kv_pool_lifo"}"#);
+    s.link.respond(move |_| vec![pause.clone(), batch_end("step")]);
+    s.batch.command(crate::dict! {"op" => "step", "request_ids" => Value::List(vec![])}, None).unwrap();
+    assert_eq!(s.batch.paused.len(), 1);
+    s.batch.free_contexts.clear(); // no free slot to resume into
+
+    s.clock.set(35.0);
+    assert!(s.batch.work_once().unwrap());
+    assert!(s.batch.paused.is_empty(), "timed-out paused job must be evicted from self.paused");
+    assert!(j.is_cancelled());
+    assert_eq!(events(&j).last().and_then(error_of), Some(OUTPUT_TIMED_OUT));
+
+    // Case B: slow consumer entering engine `held` times out in 1x output_timeout (not 2x) without lifting.
+    let mut s2 = scripted();
+    s2.clock.set(5.0);
+    s2.batch.output_timeout = 30.0;
+    let j2 = job_with(d(r#"{"ids":[1,2],"max_tokens":10,"pause_at":30}"#), 32);
+    j2.set_think_cap(Some(30));
+    for tok in 0..30 {
+        assert!(j2.events.put_nowait(token(1, 1, tok)).is_ok());
+    }
+    let mut entry2 = live(j2.clone());
+    entry2.generation = 1;
+    entry2.slot_context = 128;
+    entry2.ready = true;
+    entry2.count = 30;
+    entry2.held = Some(5.0);
+    entry2.paused_since = Some(5.0);
+    s2.batch.active.insert(1, entry2);
+    let ops = Arc::new(Mutex::new(Vec::<String>::new()));
+    let ops_ref = ops.clone();
+    s2.link.respond(move |cmd| {
+        let op = cmd.get("op").and_then(Value::as_str).unwrap_or("").to_string();
+        ops_ref.lock().unwrap().push(op.clone());
+        vec![batch_end(&op)]
+    });
+
+    s2.clock.set(35.0);
+    assert!(s2.batch.work_once().unwrap());
+    assert!(s2.batch.active.is_empty(), "timed-out held slow job must leave active immediately");
+    assert!(j2.is_cancelled());
+    assert_eq!(events(&j2).last().and_then(error_of), Some(OUTPUT_TIMED_OUT));
+    assert_eq!(*ops.lock().unwrap(), vec!["close".to_string()], "must close directly without lifting via append");
+}
+
+/// ISM-02 secondary: an active slow job that crosses output_timeout must be closed and removed from
+/// `active` inside the same `work_once` pass (never lingering until the next worker tick).
+#[test]
+fn ism02_timed_out_active_slow_job_leaves_active_in_same_work_once() {
+    use crate::sched::backend::OUTPUT_TIMED_OUT;
+
+    let mut s = scripted();
+    s.clock.set(0.0);
+    s.batch.output_timeout = 30.0;
+    let j = job_with(d(r#"{"ids":[1,2],"max_tokens":10}"#), 32);
+    for tok in 0..30 {
+        assert!(j.events.put_nowait(token(1, 1, tok)).is_ok());
+    }
+    let mut entry = live(j.clone());
+    entry.generation = 1;
+    entry.slot_context = 128;
+    entry.ready = true;
+    entry.paused_since = Some(0.0);
+    s.batch.active.insert(1, entry);
+    s.link.respond(|cmd| vec![batch_end(cmd.get("op").and_then(Value::as_str).unwrap_or(""))]);
+
+    s.clock.set(30.0);
+    assert!(s.batch.work_once().unwrap());
+    assert!(s.batch.active.is_empty(), "timed-out slow job must be removed from active in the same work_once");
+    assert_eq!(s.batch.free_contexts, vec![128]);
+    assert_eq!(events(&j).last().and_then(error_of), Some(OUTPUT_TIMED_OUT));
 }
