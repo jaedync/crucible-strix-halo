@@ -49,6 +49,7 @@ impl CompletionResponse {
 
 pub(super) fn finish(parser: &mut MuseGlimmerStreamParser, reason: &str) -> (String, String, NativeCalls) {
     let end = parser.finish(reason);
+    parser.remember_frames();
     let (answer, later) = parser.split_at_group(&end.tail_content);
     let calls = match end.malformed.first() {
         None => Ok(end.tool_calls),

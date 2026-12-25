@@ -1288,6 +1288,24 @@ mod tests {
     }
 
     #[test]
+    fn a_muse_glimmer_reply_of_two_messages_renders_as_two_messages_in_the_next_prompt() {
+        let text = "<|start|>assistant to=commentary<|message|>I read `main.rs` first. <|eom|><|start|>assistant to=user<|message|>It has one bug.\n<|eot|>";
+        for stream in [false, true] {
+            let mut request = Request::new("chat", "m", 16, 0);
+            request.stream = stream;
+            let output = frames(&request, "muse_glimmer", text, [text.len() / 2, text.len()], 1);
+            let content: String = output
+                .iter()
+                .filter_map(|c| choice(c).get(if stream { "delta" } else { "message" })?.get("content")?.as_str())
+                .collect();
+            let echo = Value::Dict(dict! {"role" => "assistant", "content" => content.as_str()});
+            let next = crucible_chat::muse_glimmer::canonicalize_messages(&[echo]).unwrap();
+            let texts: Vec<_> = next.iter().map(|m| m.get("content").and_then(Value::as_str).unwrap()).collect();
+            assert_eq!(texts, ["I read `main.rs` first. ", "It has one bug.\n"], "stream {stream}");
+        }
+    }
+
+    #[test]
     fn inkling_and_muse_glimmer_preserve_reasoning_leading_and_trailing_whitespace() {
         let reasoning = "\n  plan step 1\n  ";
         let cases = [

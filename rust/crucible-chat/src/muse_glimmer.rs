@@ -17,7 +17,9 @@ use crate::tools::{held_suffix, new_call_id};
 use crate::value::{Dict, Value};
 use crate::{Error, Result};
 use regex::Regex;
-use std::sync::LazyLock;
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, VecDeque};
+use std::sync::{LazyLock, Mutex, PoisonError};
 
 pub const MODEL_TYPE: &str = "muse_glimmer";
 pub const TEXT_MODEL_TYPE: &str = "muse_glimmer_text";
@@ -151,9 +153,14 @@ pub fn map_reasoning_effort(enable_thinking: bool, effort_word: Option<&str>, re
 }
 
 /// Return a copy of `messages` with assistant `tool_calls[].function.arguments` JSON strings parsed
-/// into `Value::Dict` objects, as required by Muse-Glimmer's `chat_template.jinja`.
+/// into `Value::Dict` objects, as required by Muse-Glimmer's `chat_template.jinja`. A reply that this process returned
+/// becomes the messages that the model wrote (see `MuseGlimmerStreamParser::remember_frames`).
 pub fn canonicalize_messages(messages: &[Value]) -> Result<Vec<Value>> {
-    messages.iter().map(canonicalize_message).collect()
+    let mut out = Vec::with_capacity(messages.len());
+    for message in messages {
+        out.extend(split_frames(canonicalize_message(message)?));
+    }
+    Ok(out)
 }
 
 fn canonicalize_message(message: &Value) -> Result<Value> {
@@ -346,6 +353,84 @@ pub fn parse_atem_invokes(payload: &str) -> std::result::Result<Vec<(String, Str
     Ok(calls)
 }
 
+/// One content message of a reply: the byte of the joined content where it starts, and its recipient.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Frame {
+    start: usize,
+    commentary: bool,
+}
+
+/// The message frames of the last replies. A chat API returns one content string, which loses them. The key is a digest,
+/// so no reply text stays here, and only a request with the exact reply finds an entry.
+#[derive(Default)]
+struct FrameMemory {
+    by_reply: HashMap<[u8; 32], Vec<Frame>>,
+    oldest: VecDeque<[u8; 32]>,
+}
+
+const MAX_FRAMED_REPLIES: usize = 4096;
+static FRAMES: LazyLock<Mutex<FrameMemory>> = LazyLock::new(Mutex::default);
+
+impl FrameMemory {
+    fn insert(&mut self, reply: &str, frames: Vec<Frame>) {
+        let key = Sha256::digest(reply).into();
+        if self.by_reply.insert(key, frames).is_some() {
+            return;
+        }
+        self.oldest.push_back(key);
+        if self.oldest.len() > MAX_FRAMED_REPLIES {
+            let key = self.oldest.pop_front().expect("one entry or more");
+            self.by_reply.remove(&key);
+        }
+    }
+
+    fn get(&self, reply: &str) -> Option<Vec<Frame>> {
+        self.by_reply.get(Sha256::digest(reply).as_slice()).cloned()
+    }
+}
+
+/// Split an assistant message that is an exact earlier reply into the messages that the model wrote.
+fn split_frames(message: Value) -> Vec<Value> {
+    let Some(map) = message.as_dict().filter(|m| m.get("role").and_then(Value::as_str) == Some("assistant")) else {
+        return vec![message];
+    };
+    let has_calls = map.get("tool_calls").and_then(Value::as_list).is_some_and(|calls| !calls.is_empty());
+    let Some(text) = map.get("content").and_then(only_text).filter(|t| !t.is_empty()) else {
+        return vec![message];
+    };
+    if has_calls || map.contains_key("recipient") {
+        return vec![message];
+    }
+    let Some(frames) = FRAMES.lock().unwrap_or_else(PoisonError::into_inner).get(text) else {
+        return vec![message];
+    };
+    let ends = frames.iter().skip(1).map(|f| f.start).chain([text.len()]);
+    let split = frames.iter().zip(ends).map(|(frame, end)| {
+        let mut part = map.clone();
+        if frame.start > 0 {
+            // The first message carries the reasoning.
+            part.shift_remove("reasoning_content");
+            part.shift_remove("reasoning");
+        }
+        part.insert("content".into(), Value::str(&text[frame.start..end]));
+        part.insert("recipient".into(), Value::str(if frame.commentary { "commentary" } else { "user" }));
+        Value::Dict(part)
+    });
+    split.collect()
+}
+
+/// The text of a content string, or of a content list with one text part.
+fn only_text(content: &Value) -> Option<&str> {
+    match content {
+        Value::Str(text) => Some(text),
+        Value::List(parts) => match parts.as_slice() {
+            [part] => part.as_dict()?.get("text")?.as_str(),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// Incremental deltas emitted by one `feed` or `feed_token` call on [`MuseGlimmerStreamParser`].
 #[derive(Clone, Debug, Default)]
 pub struct MuseGlimmerDelta {
@@ -394,6 +479,8 @@ pub struct MuseGlimmerStreamParser {
     group_text: String,
     run_at: usize,
     after_payload: bool,
+    frames: Vec<Frame>,
+    late_thought: bool,
 }
 
 impl Default for MuseGlimmerStreamParser {
@@ -418,6 +505,8 @@ impl MuseGlimmerStreamParser {
             group_text: String::new(),
             run_at: 0,
             after_payload: false,
+            frames: Vec::new(),
+            late_thought: false,
         }
     }
 
@@ -447,6 +536,21 @@ impl MuseGlimmerStreamParser {
         }
         self.pump(&mut delta);
         delta
+    }
+
+    /// Remember where each message of a finished reply starts, so that `canonicalize_messages` can render the reply that a
+    /// client sends back as the same messages. A plain `to=user` reply needs no record. The template has its own order
+    /// for reasoning and tool calls, so a reply with a late thought or a call gets no record.
+    pub fn remember_frames(&self) {
+        let bounds = self.frames.iter().map(|f| f.start).chain([self.content.len()]);
+        let empty = bounds.clone().zip(bounds.skip(1)).any(|(a, b)| a >= b);
+        let Some((last, updates)) = self.frames.split_last() else { return };
+        // The template ends each `to=user` message with <|eot|>, so only commentary can come before the last message.
+        let framed = updates.iter().all(|f| f.commentary) && (last.commentary || !updates.is_empty());
+        if empty || !framed || self.late_thought || self.group_at.is_some() || self.frames[0].start != 0 {
+            return;
+        }
+        FRAMES.lock().unwrap_or_else(PoisonError::into_inner).insert(&self.content, self.frames.clone());
     }
 
     /// Finalize the stream at generation end, flushing any buffered text and resolving `finish_reason`.
@@ -617,6 +721,13 @@ impl MuseGlimmerStreamParser {
         if after.starts_with(MESSAGE_TOKEN) {
             let recipient = rest[..lt_idx].trim().to_string();
             self.buf.drain(..prefix_len + lt_idx + MESSAGE_TOKEN.len());
+            match recipient.as_str() {
+                "self" => self.late_thought |= !self.frames.is_empty(),
+                "user" | "commentary" => {
+                    self.frames.push(Frame { start: self.content.len(), commentary: recipient == "commentary" });
+                }
+                _ => {}
+            }
             let next_state = match recipient.as_str() {
                 "self" => ParserState::Reasoning,
                 "user" | "commentary" | "" => ParserState::Content,
