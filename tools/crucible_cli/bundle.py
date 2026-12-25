@@ -73,13 +73,22 @@ def check_manifest(m, tag, commit=None, files=None):
             isinstance(n, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]*", n) for n in m[key]
         ):
             raise ValueError(f"Invalid library list: {key}.")
-    if not isinstance(m.get("build_info"), dict) or not isinstance(m.get("members"), dict) or set(m["members"]) != set(expected_files):
+    build_info = m.get("build_info")
+    members = m.get("members")
+    if not isinstance(build_info, dict) or not isinstance(members, dict) or set(members) != set(expected_files):
         plugin_count = sum(1 for n in expected_files if n != "crucible")
         raise ValueError(f"The release manifest must include build_info, the server and all {plugin_count} plugins.")
-    for name, entry in m["members"].items():
+    for name, entry in members.items():
         if (not isinstance(entry, dict) or type(entry.get("size")) is not int or entry["size"] <= 0
                 or not isinstance(entry.get("sha256"), str) or not re.fullmatch(r"[0-9a-f]{64}", entry["sha256"])):
             raise ValueError(f"Invalid size or SHA-256 for {name}.")
+    if build_info.get("dirty") != "0":
+        raise ValueError("Release manifest build_info.dirty must be '0'.")
+    if build_info.get("commit") != m["commit"]:
+        raise ValueError("Release manifest build_info.commit differs from the release manifest commit.")
+    flashnext = members.get("libcrucible_flashnext.so")
+    if flashnext is not None and build_info.get("binary_sha256") != flashnext["sha256"]:
+        raise ValueError("Release manifest build_info.binary_sha256 differs from libcrucible_flashnext.so.")
 
 
 def _copy(src, size, dst):

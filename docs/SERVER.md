@@ -24,7 +24,8 @@ Use a complete checkpoint from the [install guide](../README.md#install-and-serv
 crucible serve "$CKPT" --ctx 32768
 ```
 
-Without `--ctx`, the server uses 262144 tokens, the highest context without YaRN.
+Without `--ctx`, the default context depends on the model family: `1,048,576` tokens on NemoChonk, `32,768` tokens on Hy4, and `262,144` tokens on all other families.
+The `262,144`-token non-YaRN native RoPE ceiling applies to Flash-Next and Hy4; the other six families support `1,048,576` native positions without YaRN.
 Qwen4 and Flash-Next share prefixes in the paged KV pool. The separate host cache defaults to 0 MiB.
 With `--serial`, fixed short slots or `CRUCIBLE_LOOP_ADAPTER`, the default is 2048 MiB instead.
 Use `--conversation-cache-mib N` to set the budget explicitly.
@@ -337,7 +338,12 @@ The server protects itself against a bad client:
   Null, an empty list, or an omitted field disables text stops.
 - `stream`: `true` or `false`.
 - `stream_options.include_usage`: include the final SSE usage event.
-- `spec`: draft depth from `0` through `7`, default `7`; `0` selects serial decode.
+- `spec`: draft depth (`0` disables speculative drafting for the request). Bounds and defaults depend on the model family:
+  - Qwen4, Flash-Next, GLM-5.3, DeepSeek-V4.1, and Inkling-2 accept `0` through `7` (default `7`).
+  - NemoChonk accepts `0` through `5` (default `5` single-stream greedy, `3` sampled or multi-stream).
+    With `--dflash`, NemoChonk accepts `0` through `15` (default `15`). With `--mtp-window 0`, only `0` is valid.
+  - Muse-Glimmer accepts `0` only without `--dflash`, and `0` through `15` (default `15`) with `--dflash`.
+  - Hy4 accepts `0` only (default `0`). Positive values return HTTP 400.
 - `draft_q`: the draft confidence limit from `0` through `1`, default `0.3`; `0` disables it.
 - `draft_head`: `64k` by default; use `full` for the full vocabulary. In batched serve, the server flag
   `--draft-blocks FILE` (an absolute path) replaces the built-in 64K blocks for every request: a regular file of
@@ -463,14 +469,16 @@ By default, the server reserves tokens for the final answer so thinking models e
   `reasoning_closed_by` (`answer_room`, `max_thinking_tokens`, or `loop_guard`).
 - The close position depends only on the request, so it lands on the same token with any decode mode, layout, or load.
 
-The engine has no forced-token command. At the close, the server stops the engine job and starts a new one with the
-prompt, the generated reasoning, and the close text. The new job restores the prompt's snapshot and prefills the
-reasoning again (about 1 s for each 1,300 tokens). Only turns that reach the close pay this cost.
+On Mistral 5 Nano (NemoChonk), Qwen 4, and Flash-Next (`CRUCIBLE_EXACT=0`), the engine holds the slot at close.
+It then adds the close tokens in place with `append` (see [Held requests and append](#held-requests-and-append)).
+Some cases still stop the first job and start a second job with the prompt, reasoning, and close text.
+This fallback runs when a backend lacks `append` (including Qwen 4 and Flash-Next under `CRUCIBLE_EXACT=1`), refuses `append`, or retokenizes earlier tokens.
+That fallback job restores the prompt snapshot and prefills the reasoning again (about 1 s for each 1,300 tokens). Only turns that fall back to a second job pay this cost.
 The continuation depends only on the request. It is not bit-identical to one job that decodes the forced tokens,
-because the second job computes the reasoning with prefill arithmetic.
+because the fallback job computes the reasoning with prefill arithmetic.
 That turn writes one `crucible_turn` line with the counts that the client sees and the first job's times,
 so a gateway joins it to its own row for the request. `think_closed_at`, `think_closed_by`, and `cont_*` fields describe the
-second job. `crucible_metrics` in the reply describes the second job.
+continuation phase. `crucible_metrics` in the reply describes the continuation phase.
 Every `crucible_turn` line also carries numbers about the engine, the decode passes, the stall and the token
 classes.
 
@@ -533,9 +541,9 @@ A YaRN server (`--ctx` above 262144, or `CRUCIBLE_ROPE_MODE=auto:2|auto:4`) has 
 The default body limit is 256 MiB when vision is active (`--max-body-mib` accepts 1 to 1024 MiB).
 For text-only servers, the default body limit is at least 16 MiB and scales at 16 bytes per `--ctx` token up to 64 MiB (`--max-body-mib` accepts 1 to 64 MiB; HTTP 413 above it).
 
-Without `--streams`, the server uses the batch worker with one stream (`--streams 1`).
-It processes one request at a time. The remaining requests wait in a queue.
-`--streams N` (1 to 8) runs up to N requests at once.
+`--streams N` accepts `1` to `16` and runs up to `N` requests at once.
+When you omit `--streams`, direct server starts use the batch worker with one stream (`--streams 1`) on most families, processing one request at a time while other requests wait in a queue.
+On NemoChonk (Mistral 5 Nano) and under zero-config `crucible serve`, omitting `--streams` auto-fits host memory (on NemoChonk: up to `8` on `128 GB`, `4` on `96 GB`, and `2` on `64 GB`).
 `--serial` selects the serial worker. Do not use `--serial` with `--streams`. The serial worker has a FIFO queue with a limit of 64 waiting requests.
 The batch worker refuses `draft_head` `full`, `draft_adapt` 1 and `draft_q` 0 with HTTP 400. Only `--serial` accepts them.
 A full queue returns HTTP 503.
@@ -1001,7 +1009,7 @@ It uses two stages and never modifies answer content or tool-call arguments:
   When Stage 2 triggers, the server closes thinking (`reasoning_closed_by: "loop_guard"`), writes `crucible_thinking_loop_guard` to stderr, and continues in the answer phase.
 - Pass `--thinking-loop-guard off` to disable both stages.
   Under `CRUCIBLE_EXACT=1`, both stages are disabled and an omitted `--thinking-answer-room` resolves to `0`.
-  `GET /v1/identity` reports `thinking_loop_guard` and `thinking_answer_room` in `runtime_flags` (`null` for `auto`, `0` under `CRUCIBLE_EXACT=1`).
+  `GET /v1/identity` reports `thinking_loop_guard` and `thinking_answer_room` in `effective_runtime_flags` (`null` for `auto`, `0` under `CRUCIBLE_EXACT=1`).
 
 The client must execute each function and send one tool result for each call ID.
 Include the assistant message and its `tool_calls` before these results.

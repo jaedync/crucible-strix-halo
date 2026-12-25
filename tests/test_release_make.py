@@ -86,7 +86,7 @@ class MakeTargetTest(unittest.TestCase):
         r = self.dry("ROCM_PATH=/opt/rocm-x")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("tools/release_engine.py release", r.stdout)
-        self.assertIn("CRUCIBLE_STATIC_CODECS=1 cargo build", r.stdout)
+        self.assertIn("bash tools/build_release_server.sh --out build/crucible", r.stdout)
         self.assertIn("GPU_ARCH=gfx1151 bash tools/build_release_plugins.sh", r.stdout)
         self.assertIn("--server-binary build/crucible", r.stdout)
         for family in FAMILIES:
@@ -94,6 +94,23 @@ class MakeTargetTest(unittest.TestCase):
         self.assertIn("--rocm-path /opt/rocm-x", r.stdout)
         self.assertIn("--tag v" + (ROOT / "VERSION").read_text().strip(), r.stdout)
         self.assertIn("--out dist/", r.stdout)
+
+    def test_release_engine_checks_clean_tree_and_tag_before_building_and_locks_cargo(self):
+        r = self.dry()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        out = r.stdout
+        clean_pos = out.index("git status --porcelain")
+        tag_pos = out.index("git rev-parse")
+        server_pos = out.index("tools/build_release_server.sh")
+        plugin_pos = out.index("tools/build_release_plugins.sh")
+        self.assertLess(clean_pos, server_pos, "clean-tree check must precede server build")
+        self.assertLess(tag_pos, server_pos, "tag check must precede server build")
+        self.assertLess(server_pos, plugin_pos, "server build must precede plugin build")
+        self.assertNotIn("cargo build", out, "release-engine must build crucible in container via build_release_server.sh")
+        self.assertIn("stamp begin --server build/crucible", out)
+        self.assertIn("stamp end --server build/crucible", out)
+        local = subprocess.run(["make", "-n", "crucible"], cwd=ROOT, capture_output=True, text=True, check=True)
+        self.assertIn("--locked", local.stdout)
 
     def test_target_is_in_help_and_phony(self):
         text = (ROOT / "Makefile").read_text()

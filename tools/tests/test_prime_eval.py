@@ -4,7 +4,6 @@ import base64
 import json
 import pickle
 import random
-import shutil
 import sys
 import threading
 import zlib
@@ -143,7 +142,7 @@ def test_verdict():
     assert not grade.verify({"kind": "tool", "gold": []}, {"finish_reason": "stop", "content": "[]"})
 
 
-@pytest.mark.skipif(not shutil.which("bwrap"), reason="Linux bubblewrap required")
+@pytest.mark.skipif(not grade.sandbox_available(), reason="Linux bubblewrap userns sandbox required")
 def test_code_sandbox():
     t = {"kind": "code", "gold": [{"input": "2", "output": "4"}, {"input": "5", "output": "10"}]}
 

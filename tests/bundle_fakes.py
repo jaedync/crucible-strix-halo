@@ -27,10 +27,16 @@ def bundle_source(families):
 
 def write_bundle(folder, tag, commit, server=b"server", *, change=None, plugins=PLUGINS, **fields):
     payload = {"crucible": server, **{name: name.encode() for name in plugins}}
+    members = {k: {"sha256": hashlib.sha256(v).hexdigest(), "size": len(v)} for k, v in payload.items()}
+    build_info = {
+        "commit": commit,
+        "dirty": "0",
+        "binary_sha256": members["libcrucible_flashnext.so"]["sha256"],
+    }
     manifest = {
         "schema_version": 2, "tag": tag, "commit": commit, "arch": "gfx1151", "rocm_series": "10.2",
-        "glibc_floor": "2.1", "glibcxx_floor": "3.4", "needs_extra": [], "rocm_needs": [], "build_info": {},
-        "members": {k: {"sha256": hashlib.sha256(v).hexdigest(), "size": len(v)} for k, v in payload.items()},
+        "glibc_floor": "2.1", "glibcxx_floor": "3.4", "needs_extra": [], "rocm_needs": [], "build_info": build_info,
+        "members": members,
         **fields,
     }
     entries = [(tarfile.TarInfo(k), v) for k, v in sorted(payload.items())]

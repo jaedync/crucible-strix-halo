@@ -1,7 +1,6 @@
 """CPU-only contract tests for the v2 graders and the episode runner."""
 
 import json
-import shutil
 import sys
 import time
 from pathlib import Path
@@ -14,7 +13,7 @@ import prime_grade as grade
 import prime_if as rules
 import prime_math as closed
 
-needs_sandbox = pytest.mark.skipif(not shutil.which("bwrap"), reason="Linux bubblewrap required")
+needs_sandbox = pytest.mark.skipif(not grade.sandbox_available(), reason="Linux bubblewrap userns sandbox required")
 
 
 @pytest.mark.parametrize(
