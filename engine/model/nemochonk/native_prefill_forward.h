@@ -60,6 +60,59 @@ static_assert(kMoeW1TileOffset % 256 == 0 && kMoeW2TileOffset % 256 == 0);
 static_assert(kMoeW2TileOffset + size_t(kWidth) * kInner <= kTilesU16);
 }  // namespace native_prefill_detail
 
+// The last rows of a prompt pass whose final hidden state has a reader: the anchor of the next pass, the
+// logits and the context window of a loaded drafter. Zero means all rows: MTP feedback reads each of them.
+inline int Network::FinalRows(int logits, bool mtp) const {
+  if (mtp) return 0;
+  const int window = dflash_gpu_ && !dflash_suppress_commit_ ? dflash_geom_.MaxLayerWindow() : 1;
+  return std::max({1, logits, window});
+}
+
+// The leading rows of an m-row pass that need no output of the last recurrent layer and no last dense layer.
+// Whole 128-row panels keep each layout and each kernel choice, so the other rows keep their bits.
+inline int Network::UnreadFinalRows(int m) const {
+  constexpr int panel = 128;
+  if (!prefill_ || !final_rows_ || exact_ || pass_ || verifying_ || fork_.Branched()) return 0;
+  if (!UseNativeMx8(m) || !UseNativeBf16(m)) return 0;
+  const int first = (m - std::max(final_rows_, panel)) / panel * panel;
+  return first >= m - first ? first : 0;  // The copies to the front must not overlap.
+}
+
+inline void Network::Prefill(std::span<const int> ids, int pos, int logits, bool mtp) {
+  // Even a single appended row must use the cold prompt reduction order.
+  struct PrefillScope {
+    bool& flag;
+    bool prev;
+    bool& cap_flag;
+    bool prev_cap;
+    int& tap_off;
+    int prev_off;
+    int& final_rows;
+    int prev_final;
+    PrefillScope(bool& f, bool& cf, int& to, bool enable_cap, int& final_ref, int final_value)
+        : flag(f), prev(f), cap_flag(cf), prev_cap(cf), tap_off(to), prev_off(to),
+          final_rows(final_ref), prev_final(final_ref) {
+      flag = true;
+      final_rows = final_value;
+      if (enable_cap) {
+        cap_flag = true;
+        tap_off = 0;
+      }
+    }
+    ~PrefillScope() {
+      flag = prev;
+      cap_flag = prev_cap;
+      tap_off = prev_off;
+      final_rows = prev_final;
+    }
+  } scope(prefill_, dflash_capture_taps_, dflash_tap_row_offset_, dflash_gpu_ && !dflash_suppress_commit_,
+          final_rows_, FinalRows(logits, mtp));
+  Model::Prefill(ids,pos,logits,mtp);
+  if (dflash_gpu_ && !dflash_suppress_commit_ && !ids.empty()) {
+    dflash_gpu_->CommitCapturedLinear(selected_slot_, 0, int(ids.size()), pos);
+  }
+}
+
 inline bool Network::NativeScopeActive() const noexcept {
   if (exact_ || native_prefill_.mode == trunk::NativePrefill::kOff) return false;
   if (pass_ || verifying_ || dflash_wide_verify_ || fork_.Branched()) return false;

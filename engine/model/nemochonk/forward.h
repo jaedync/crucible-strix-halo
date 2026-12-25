@@ -771,40 +771,7 @@ class Network final : public Model {
     Prefill(ids, pos, logits, mtp);
   }
 #ifdef __HIPCC__
-  void Prefill(std::span<const int> ids, int pos, int logits, bool mtp) override {
-    // Even a single appended row must use the cold prompt reduction order.
-    struct PrefillScope {
-      bool& flag;
-      bool prev;
-      bool& cap_flag;
-      bool prev_cap;
-      int& tap_off;
-      int prev_off;
-      int& final_rows;
-      int prev_final;
-      PrefillScope(bool& f, bool& cf, int& to, bool enable_cap, int& final_ref, int final_value)
-          : flag(f), prev(f), cap_flag(cf), prev_cap(cf), tap_off(to), prev_off(to),
-            final_rows(final_ref), prev_final(final_ref) {
-        flag = true;
-        final_rows = final_value;
-        if (enable_cap) {
-          cap_flag = true;
-          tap_off = 0;
-        }
-      }
-      ~PrefillScope() {
-        flag = prev;
-        cap_flag = prev_cap;
-        tap_off = prev_off;
-        final_rows = prev_final;
-      }
-    } scope(prefill_, dflash_capture_taps_, dflash_tap_row_offset_, dflash_gpu_ && !dflash_suppress_commit_,
-            final_rows_, FinalRows(logits, mtp));
-    Model::Prefill(ids,pos,logits,mtp);
-    if (dflash_gpu_ && !dflash_suppress_commit_ && !ids.empty()) {
-      dflash_gpu_->CommitCapturedLinear(selected_slot_, 0, int(ids.size()), pos);
-    }
-  }
+  void Prefill(std::span<const int> ids, int pos, int logits, bool mtp) override;
   bool NeedsRebase() const override { return !exact_ && !reuse_reply_; }
   bool ReusesRoutedReply() const override { return !exact_ && reuse_reply_; }
   void SavePrompt() override {
@@ -1263,22 +1230,8 @@ class Network final : public Model {
 #ifdef __HIPCC__
   // Smaller spans keep the existing prompt and decode projections.
   bool UsePanels(int m) const { return !exact_ && m>=128; }
-  // The last rows of a prompt pass whose final hidden state has a reader: the anchor of the next pass, the
-  // logits and the context window of a loaded drafter. Zero means all rows: MTP feedback reads each of them.
-  int FinalRows(int logits, bool mtp) const {
-    if (mtp) return 0;
-    const int window = dflash_gpu_ && !dflash_suppress_commit_ ? dflash_geom_.MaxLayerWindow() : 1;
-    return std::max({1, logits, window});
-  }
-  // The leading rows of an m-row pass that need no output of the last recurrent layer and no last dense layer.
-  // Whole 128-row panels keep each layout and each kernel choice, so the other rows keep their bits.
-  int UnreadFinalRows(int m) const {
-    constexpr int panel = 128;
-    if (!prefill_ || !final_rows_ || exact_ || pass_ || verifying_ || fork_.Branched()) return 0;
-    if (!UseNativeMx8(m) || !UseNativeBf16(m)) return 0;
-    const int first = (m - std::max(final_rows_, panel)) / panel * panel;
-    return first >= m - first ? first : 0;  // The copies to the front must not overlap.
-  }
+  int FinalRows(int logits, bool mtp) const;
+  int UnreadFinalRows(int m) const;
   bool FuseDecode(int m) const { return !exact_ && !prefill_ && !native_prefill_.decode && m<=gpu::kFusedRows; }
   bool NativeScopeActive() const noexcept;
   bool UseNativeMx8(int m) const noexcept;
