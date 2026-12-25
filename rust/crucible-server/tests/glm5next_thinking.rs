@@ -24,7 +24,7 @@ fn glm5next_caps_every_open_block_without_changing_effort() {
     );
     let options = opts("glm-5.3-flash");
     for effort in ["off", "low"] {
-        for (limit, expected) in [(3, 1), (64, 1), (1024, 1), (1279, 255), (1280, 256)] {
+        for (limit, expected) in [(3, 1), (64, 48), (1024, 768), (1279, 960), (1280, 960)] {
             let body = format!(
                 r#"{{"messages":[{{"role":"user","content":"hi"}}],"reasoning_effort":"{effort}","max_tokens":{limit}}}"#
             );
@@ -46,7 +46,7 @@ fn glm5next_caps_every_open_block_without_changing_effort() {
     .unwrap();
     let fitted = s.fit(&off, 2818).unwrap();
     assert_eq!(fitted.max_tokens, 1279);
-    assert_eq!(s.think_cap(&fitted).unwrap().tokens, 255);
+    assert_eq!(s.think_cap(&fitted).unwrap().tokens, 960);
     s.opt.thinking_answer_room = Some(1);
     assert_eq!(s.think_cap(&fitted).unwrap().tokens, 1277);
     let completion = validate(r#"{"prompt":[42]}"#, "completion", &options).unwrap();
@@ -119,7 +119,11 @@ impl Backend for Script {
 }
 
 fn tokenizer() -> Arc<NativeTokenizer> {
-    let dir = std::env::temp_dir().join(format!("glm-plan-{}", std::process::id()));
+    load_tokenizer("glm-plan", |json| json)
+}
+
+fn load_tokenizer(name: &str, edit: impl Fn(String) -> String) -> Arc<NativeTokenizer> {
+    let dir = std::env::temp_dir().join(format!("{name}-{}", std::process::id()));
     std::fs::create_dir(&dir).unwrap();
     std::fs::write(dir.join("config.json"), r#"{"model_type":"glm5_next"}"#).unwrap();
     std::fs::write(
@@ -127,15 +131,30 @@ fn tokenizer() -> Arc<NativeTokenizer> {
         "{{ reasoning_effort }}{% if add_generation_prompt %}<think>{% endif %}",
     )
     .unwrap();
-    std::fs::write(dir.join("tokenizer.json"), r#"{"model":{"type":"WordLevel","unk_token":"unknown","vocab":{
+    std::fs::write(dir.join("tokenizer.json"), edit(r#"{"model":{"type":"WordLevel","unk_token":"unknown","vocab":{
         "unknown":0,"plan":1,"OK":2,"low":3,"<|endoftext|>":154820,"<|user|>":154827,"<|observation|>":154829,
         "<|begin_of_image|>":154830,"<|end_of_image|>":154831,"<|image|>":154854,"<think>":154841,"</think>":154842}},
         "added_tokens":[{"id":154841,"content":"<think>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true},
-        {"id":154842,"content":"</think>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true}]}"#).unwrap();
+        {"id":154842,"content":"</think>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true}]}"#.into())).unwrap();
     let tok = NativeTokenizer::load(&dir, "parse").unwrap();
     std::fs::remove_dir_all(dir).unwrap();
     assert!(tok.flag("glm5next"));
     Arc::new(tok)
+}
+
+/// v0.57.0 armed the forced close here by default, and the reply then failed with HTTP 500 at the limit.
+#[test]
+fn a_checkpoint_with_no_end_token_never_arms_the_forced_close() {
+    let tok = load_tokenizer("glm-no-end", |json| {
+        json.replace(r#","</think>":154842"#, "").replace(r#""content":"</think>""#, r#""content":"<other>""#)
+    });
+    assert!(tok.think_end_id().is_null());
+    assert!(!tok.has("think_close_ids"));
+    let backend = Arc::new(FakeBackend::new(Value::Int(4096)));
+    let s = Service::new(backend, tok, ServiceOptions::default(), None, None, Arc::new(Lines::default()));
+    let body = r#"{"messages":[{"role":"user","content":"hi"}],"max_tokens":2048}"#;
+    let request = validate(body, "chat", &opts("glm-5.3-flash")).unwrap();
+    assert_eq!(s.think_cap(&request), None);
 }
 
 #[test]

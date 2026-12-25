@@ -109,9 +109,9 @@ def ablation_text(alias):
 
 # --nemo-trunk: docs/models/nemochonk.md.
 TRUNK_TEXT = (
-    "NemoChonk trunk weights (default stock; docs/models/nemochonk.md):\n"
+    "NemoChonk trunk weights (default full-k54; docs/models/nemochonk.md):\n"
     f"  full-k54: {sidecars.TRUNK.size / 1e9:.2f} GB ({sidecars.TRUNK.repo}@{sidecars.TRUNK.revision[:7]},\n"
     f"  {sidecars.TRUNK.license}).\n"
     "  Trade-off: 27% lower KL (12,288 tokens), ~8.5% slower 1-stream decode."
 )
-TRUNK_QUESTION = "Trunk weights (stock or full-k54)"
+TRUNK_QUESTION = "Trunk weights (full-k54 or stock)"

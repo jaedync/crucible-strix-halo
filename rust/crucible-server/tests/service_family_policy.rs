@@ -86,24 +86,24 @@ const ROOM_3: &str = concat!(
 );
 const THINKING_0: &str = concat!(
     "true true Some(1) | None false Some(\"min_thinking_tokens\") 3; ",
-    "true true Some(1) | None false Some(\"min_thinking_tokens\") 3; ",
-    "false true Some(976) | None true None 3; ",
+    "true true Some(15) | None false Some(\"min_thinking_tokens\") 3; ",
+    "false true Some(1500) | None true None 3; ",
     "false false None | None false None 3; ",
     "false false None | None false None 3"
 );
 const THINKING_1: &str = concat!(
     "false true Some(1) | Some(false) true None 3; ",
-    "false true Some(1) | None true None 3; ",
-    "false true Some(976) | None true None 3; ",
+    "false true Some(15) | None true None 3; ",
+    "false true Some(1500) | None true None 3; ",
     "false true Some(1) | Some(false) false None 3; ",
-    "false true Some(976) | None false None 3"
+    "false true Some(1500) | None false None 3"
 );
 const THINKING_2: &str = concat!(
     "false true Some(1) | None true None 3; ",
-    "false true Some(1) | None true None 3; ",
-    "false true Some(976) | None true None 3; ",
+    "false true Some(15) | None true None 3; ",
+    "false true Some(1500) | None true None 3; ",
     "false true Some(1) | None false None 3; ",
-    "false true Some(976) | None false None 3"
+    "false true Some(1500) | None false None 3"
 );
 
 /// (flag, output room, call form, thinking rules).

@@ -123,6 +123,10 @@ pub struct OutView {
     pub matched: Option<String>,
     /// Where each call of a whole reply stands in its text (byte offsets). A call without a site follows the text.
     pub call_sites: Vec<usize>,
+    /// Whether max_tokens actually ended generation (None lets unit tests infer from finish_reason).
+    pub max_tokens_truncated: Option<bool>,
+    /// True when constrained streamed tool calls fell back after at least one call delta went out.
+    pub streamed_tool_fallback: bool,
 }
 
 impl OutView {

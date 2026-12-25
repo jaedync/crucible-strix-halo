@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Native lossless BF16 Huffman and MXFP8 TileProduct prefill schedule and stream overlap.
 #pragma once
-#include "kernels/native_experts.h"
+#include "kernels/native_expert_sparse.h"
+#include "kernels/native_route.h"
 #include "kernels/native_scan_ring.h"
 
 namespace crucible::nemochonk {
@@ -59,6 +60,56 @@ static_assert(kMoeW1TileOffset % 256 == 0 && kMoeW2TileOffset % 256 == 0);
 static_assert(kMoeW2TileOffset + size_t(kWidth) * kInner <= kTilesU16);
 }  // namespace native_prefill_detail
 
+// The last rows of a prompt pass whose final hidden state has a reader: the anchor of the next pass, the
+// logits and the context window of a loaded drafter. Zero means all rows: MTP feedback reads each of them.
+inline int Network::FinalRows(int logits, bool mtp) const {
+  if (mtp) return 0;
+  const int window = dflash_gpu_ && !dflash_suppress_commit_ ? dflash_geom_.MaxLayerWindow() : 1;
+  return std::max({1, logits, window});
+}
+
+// The leading rows of an m-row pass that need no output of the last recurrent layer and no last dense layer.
+inline int Network::UnreadFinalRows(int m) const {
+  if (!prefill_ || !final_rows_ || exact_ || pass_ || verifying_ || fork_.Branched()) return 0;
+  if (!UseNativeMx8(m) || !UseNativeBf16(m)) return 0;
+  return final_rows::Skipped(m, final_rows_, native_prefill_.mx8_tile_min);
+}
+
+inline void Network::Prefill(std::span<const int> ids, int pos, int logits, bool mtp) {
+  // Even a single appended row must use the cold prompt reduction order.
+  struct PrefillScope {
+    bool& flag;
+    bool prev;
+    bool& cap_flag;
+    bool prev_cap;
+    int& tap_off;
+    int prev_off;
+    int& final_rows;
+    int prev_final;
+    PrefillScope(bool& f, bool& cf, int& to, bool enable_cap, int& final_ref, int final_value)
+        : flag(f), prev(f), cap_flag(cf), prev_cap(cf), tap_off(to), prev_off(to),
+          final_rows(final_ref), prev_final(final_ref) {
+      flag = true;
+      final_rows = final_value;
+      if (enable_cap) {
+        cap_flag = true;
+        tap_off = 0;
+      }
+    }
+    ~PrefillScope() {
+      flag = prev;
+      cap_flag = prev_cap;
+      tap_off = prev_off;
+      final_rows = prev_final;
+    }
+  } scope(prefill_, dflash_capture_taps_, dflash_tap_row_offset_, dflash_gpu_ && !dflash_suppress_commit_,
+          final_rows_, FinalRows(logits, mtp));
+  Model::Prefill(ids,pos,logits,mtp);
+  if (dflash_gpu_ && !dflash_suppress_commit_ && !ids.empty()) {
+    dflash_gpu_->CommitCapturedLinear(selected_slot_, 0, int(ids.size()), pos);
+  }
+}
+
 inline bool Network::NativeScopeActive() const noexcept {
   if (exact_ || native_prefill_.mode == trunk::NativePrefill::kOff) return false;
   if (pass_ || verifying_ || dflash_wide_verify_ || fork_.Branched()) return false;
@@ -78,21 +129,30 @@ inline bool Network::UseNativeBf16(int m) const noexcept {
 inline void Network::RunNativeGdpScan(const RecurrentWeights& w, kernels::GdpRows io, int m, int layer, bool compact) {
   native_prefill_detail::EventTimer tm(native_prefill_.profile ? &native_prefill_.profile->fused_scan_ms : nullptr);
   const auto state = gpu::State(slot_->live.Data(), layer, false);
-  if (!io.key && m % 128 == 0) {
-    auto* panel = reinterpret_cast<uint16_t*>(a_->gpu.prepared);
-    if (compact) {
+  switch (final_rows::SelectNativeGdpScan(m, io.key != nullptr, compact, kernels::gdp_detail::kScanTile)) {
+    case final_rows::NativeGdpScan::kRing: {
+      auto* panel = reinterpret_cast<uint16_t*>(a_->gpu.prepared);
       // The panel path does not use the heads buffer, so the units of a head share their keys there.
       static_assert(sizeof(Workspace::heads) >= kernels::native_scan::ScanRing::kFloats * sizeof(float));
       static_assert(offsetof(Workspace, heads) % 128 == 0);
       HIP_OK(kernels::native_scan::LaunchScanRing<true>(nullptr, m, w.params, io, panel, state, a_->heads));
-    } else {
-      HIP_OK(kernels::native_scan::LaunchScanPanel<false>(nullptr, m, w.params, io, panel, state));
+      return;
     }
-    return;
+    case final_rows::NativeGdpScan::kPanel: {
+      auto* panel = reinterpret_cast<uint16_t*>(a_->gpu.prepared);
+      HIP_OK(kernels::native_scan::LaunchScanPanel<false>(nullptr, m, w.params, io, panel, state));
+      return;
+    }
+    case final_rows::NativeGdpScan::kParallelCompact:
+      HIP_OK(kernels::LaunchGdpParallel<true>(nullptr, m, w.params, io, state));
+      return;
+    case final_rows::NativeGdpScan::kParallelFp32:
+      HIP_OK(kernels::LaunchGdpParallel<false>(nullptr, m, w.params, io, state));
+      return;
+    case final_rows::NativeGdpScan::kPrefill:
+      HIP_OK(kernels::LaunchGdpPrefill(nullptr, m, w.params, io, state));
+      return;
   }
-  if (compact) HIP_OK(kernels::LaunchGdpParallel<true>(nullptr, m, w.params, io, state));
-  else if (m >= kernels::gdp_detail::kScanTile) HIP_OK(kernels::LaunchGdpParallel<false>(nullptr, m, w.params, io, state));
-  else HIP_OK(kernels::LaunchGdpPrefill(nullptr, m, w.params, io, state));
 }
 
 inline kernels::native_wide::WideOutLayout Network::NativeWide(
@@ -206,7 +266,7 @@ inline kernels::native_wide::WideOutLayout Network::NativeWide(
 }
 
 inline void Network::NativeRecurrent(const RecurrentWeights& w, int m, int layer, bool input_panel,
-                                     kernels::native_wide::BufFormat* out_fmt) {
+                                     kernels::native_wide::BufFormat* out_fmt, int skipped) {
   namespace np = kernels::native_prefill;
   namespace nw = kernels::native_wide;
   if (out_fmt) *out_fmt = nw::BufFormat::kFp32;
@@ -246,10 +306,10 @@ inline void Network::NativeRecurrent(const RecurrentWeights& w, int m, int layer
     {
       native_prefill_detail::EventTimer tm(&prof->tile_gdp_ms);
       if (compact)
-        HIP_OK((kernels::native_scan::MultiplyTiles3Bank<true, true>(
+        HIP_OK((kernels::native_tile::Launch<kernels::native_tile::Out::kBf16>(
             packed, Tiles(), reinterpret_cast<uint16_t*>(a_->expert_mid), 18432, 3072, m)));
       else
-        HIP_OK((kernels::native_scan::MultiplyTiles3Bank<true, false>(
+        HIP_OK((kernels::native_tile::Launch<kernels::native_tile::Out::kRounded>(
             packed, Tiles(), a_->expert_mid, 18432, 3072, m)));
     }
   } else {
@@ -258,10 +318,10 @@ inline void Network::NativeRecurrent(const RecurrentWeights& w, int m, int layer
     HIP_OK(np::ExpandHuffman<3072>(w.v, Tiles() + np::kGdpVRowOffset * 3072));
     HIP_OK(np::ExpandHuffman<3072>(w.gate, Tiles() + np::kGdpGateRowOffset * 3072));
     if (compact)
-      HIP_OK((kernels::native_scan::MultiplyTiles3Bank<true, true>(
+      HIP_OK((kernels::native_tile::Launch<kernels::native_tile::Out::kBf16>(
           packed, Tiles(), reinterpret_cast<uint16_t*>(a_->expert_mid), 18432, 3072, m)));
     else
-      HIP_OK((kernels::native_scan::MultiplyTiles3Bank<true, false>(
+      HIP_OK((kernels::native_tile::Launch<kernels::native_tile::Out::kRounded>(
           packed, Tiles(), a_->expert_mid, 18432, 3072, m)));
   }
 
@@ -300,10 +360,15 @@ inline void Network::NativeRecurrent(const RecurrentWeights& w, int m, int layer
     }
   }
 
+  // The state covers all rows. The first `skipped` rows (whole panels) need no output.
   auto* out_packed = reinterpret_cast<uint16_t*>(a_->gpu.prepared);
-  if (m % 128 != 0) {
+  const bool packed_heads = m % 128 == 0;
+  m -= skipped;
+  if (packed_heads) {
+    out_packed += size_t(skipped) * 1536;
+  } else {
     native_prefill_detail::EventTimer tm(prof ? &prof->pack_input_ms : nullptr);
-    HIP_OK(kernels::g64::PackInput<1536>(a_->heads, out_packed, m));
+    HIP_OK(kernels::g64::PackInput<1536>(a_->heads + size_t(skipped) * 1536, out_packed, m));
   }
   {
     native_prefill_detail::EventTimer tm(prof ? &prof->tile_gdp_ms : nullptr);
@@ -350,7 +415,7 @@ inline void Network::NativeAttention(const AttentionWeights& w, int m, int pos, 
         }
         {
           native_prefill_detail::EventTimer tm(&prof->tile_dsa_ms);
-          HIP_OK(kernels::g64::MultiplyAttention(qkv_in, Tiles(), a_->q, a_->k, a_->v, m));
+          HIP_OK(kernels::native_tile::MultiplyAttention(qkv_in, Tiles(), a_->q, a_->k, a_->v, m));
         }
       } else if (dsa_x_prep) {
         HIP_OK(nw::ProjectMx8AttentionPrepared(w.q.mx, w.k.mx, w.v.mx, dsa_x_prep, a_->q, a_->k, a_->v, m, Tiles()));
@@ -516,11 +581,11 @@ inline void Network::NativeAttention(const AttentionWeights& w, int m, int pos, 
       {
         native_prefill_detail::EventTimer tm(prof ? &prof->tile_dsa_ms : nullptr);
         if (out_fmt) {
-          HIP_OK((kernels::native_scan::MultiplyTiles3Bank<true, true>(
+          HIP_OK((kernels::native_tile::Launch<kernels::native_tile::Out::kBf16>(
               heads_packed, Tiles(), native_prefill_detail::MixerUpdate(a_->update, m), w.out.mx.n, w.out.mx.k, m)));
           *out_fmt = nw::BufFormat::kBf16;
         } else {
-          HIP_OK((kernels::native_scan::MultiplyTiles3Bank<true, false>(
+          HIP_OK((kernels::native_tile::Launch<kernels::native_tile::Out::kRounded>(
               heads_packed, Tiles(), a_->update, w.out.mx.n, w.out.mx.k, m)));
         }
       }
@@ -573,7 +638,7 @@ inline void Network::NativeDense(const DenseWeights& w, int m, bool w1_pre, uint
       {
         native_prefill_detail::EventTimer tm(&prof->tile_dense_ms);
         if (out_fmt) {
-          HIP_OK(nw::MultiplyPanelBf16(mid, tile2, reinterpret_cast<uint16_t*>(a_->update), w.w2.mx.n, w.w2.mx.k, m));
+          HIP_OK(kernels::native_tile::MultiplyBf16(mid, tile2, reinterpret_cast<uint16_t*>(a_->update), w.w2.mx.n, w.w2.mx.k, m));
           *out_fmt = nw::BufFormat::kBf16;
         } else {
           HIP_OK(kernels::g64::MultiplyPanel<true>(mid, tile2, a_->update, w.w2.mx.n, w.w2.mx.k, m));
@@ -674,13 +739,17 @@ inline void Network::NativeMixture(const ExpertWeights& w, int m, bool shortcut_
       return;
     }
     const float* bptr = UniformBiasPtr(w, m, false);
-    gpu::RouteAndPrepare(a_->indices, a_->weights, a_->routing, bptr, a_->down, m);
+    auto* const expert_out = reinterpret_cast<uint16_t*>(a_->gpu.expert_out);
+    if (fast_bf16_experts && m > kernels::linear::kShortPass) {
+      HIP_OK(kernels::native_route::Launch(a_->routing, bptr, a_->down, a_->indices, a_->weights, expert_out, m));
+    } else {
+      gpu::RouteAndPrepare(a_->indices, a_->weights, a_->routing, bptr, a_->down, m);
+    }
     if (RouteDumpActive()) DumpGpuIndices(w.moe_index, m, false);
     if (fast_bf16_experts) {
       HIP_OK(kernels::native_experts::PrefillExpertsAndMixPanel(
           w.table, a_->indices, a_->weights, w.norm, a_->down,
-          reinterpret_cast<uint16_t*>(a_->expert_mid),
-          reinterpret_cast<uint16_t*>(a_->gpu.expert_out),
+          reinterpret_cast<uint16_t*>(a_->expert_mid), expert_out,
           reinterpret_cast<uint16_t*>(a_->mixture),
           a_->gpu.activation, a_->gpu.tiles, a_->gpu.perm, a_->gpu.ordinal, m));
     } else {

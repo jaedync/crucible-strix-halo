@@ -132,6 +132,7 @@ inline constexpr uint64_t NativePrefillReservation(NativePrefill mode) noexcept 
 }
 
 inline NativePrefill ParseNativePrefillValue(std::string_view opt) {
+  if (opt == "native_prefill=off") return NativePrefill::kOff;
   if (opt == "native_prefill" || opt == "native_prefill=all") return NativePrefill::kAll;
   if (opt == "native_prefill=mx8") return NativePrefill::kMx8;
   if (opt == "native_prefill=bf16") return NativePrefill::kBf16;
@@ -141,7 +142,7 @@ inline NativePrefill ParseNativePrefillValue(std::string_view opt) {
 }
 
 inline Option ParseOption(const char* spec, bool exact) {
-  if (!spec) return {};
+  if (!spec) return {{}, exact ? NativePrefill::kOff : NativePrefill::kAll};
   Require(*spec, "empty CRUCIBLE_NEMO_TRUNK");
   Require(!exact, "CRUCIBLE_NEMO_TRUNK requires non-exact inference");
   const std::string_view sv(spec);
@@ -157,7 +158,7 @@ inline Option ParseOption(const char* spec, bool exact) {
       return {std::string(left), ParseNativePrefillValue(right)};
     }
   }
-  return {std::string(sv), NativePrefill::kOff};
+  return {std::string(sv), NativePrefill::kAll};
 }
 
 struct SpillIdentityParts {

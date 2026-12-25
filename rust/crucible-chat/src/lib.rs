@@ -15,6 +15,7 @@ mod properties;
 pub mod pyjson;
 pub mod pystr;
 pub mod qwen4;
+pub mod reply_marks;
 pub mod surrogates;
 pub mod template;
 pub mod thinking;

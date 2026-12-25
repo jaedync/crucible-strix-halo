@@ -55,15 +55,17 @@ bool BatchSession<E>::CommitRows(uint64_t id, std::span<const int> tokens, std::
     return false;
   }
   const size_t new_tokens = kv_pool_->SlotTokenCount(slot);
-  MaybeSaveDecodeRecurrentCheckpoint(id, slot, spec, prev_tokens, new_tokens, new_tokens);
+  MaybeSaveDecodeRecurrentCheckpoint(id, slot, spec, prev_tokens, new_tokens, new_tokens, /*turn_end=*/false);
   return true;
 }
 
 template <class E>
 void BatchSession<E>::MaybeSaveDecodeRecurrentCheckpoint(uint64_t id, int slot, bool spec, size_t prev_tokens,
-                                                         size_t committed_tokens, size_t live_tokens) {
+                                                         size_t committed_tokens, size_t live_tokens, bool turn_end) {
   if (!kv_pool_ || committed_tokens < kKvPageTokens) return;
-  const size_t boundary = (committed_tokens / kKvPageTokens) * kKvPageTokens;
+  const size_t stride = turn_end ? kKvPageTokens : decode_checkpoint_interval_;
+  if (stride == 0) return;
+  const size_t boundary = (committed_tokens / stride) * stride;
   if (boundary <= prev_tokens) return;
   // Exact boundary with zero unfolded pending replay rows and live engine state at `boundary`:
   // always safe (including CRUCIBLE_EXACT=1 and non-folding slabs).
@@ -71,7 +73,7 @@ void BatchSession<E>::MaybeSaveDecodeRecurrentCheckpoint(uint64_t id, int slot, 
     kv_pool_->SaveRecurrentCheckpointAt(slot, boundary);
     return;
   }
-  // Speculative decode crossing or landing on a 64-token boundary with unfolded gpend rows
+  // Speculative decode crossing or landing on a checkpoint boundary with unfolded gpend rows
   // (or live state past `boundary`): fold pending rows into the host checkpoint copy when the
   // slab supports it and exact mode is off.
   if (!NumericsExact() && kv_pool_->SupportsPendingCheckpointFold()) {
@@ -108,7 +110,7 @@ void BatchSession<E>::FinishTailPageBeforeRelease(uint64_t id, std::span<const i
   const auto result = kv_pool_->CommitDecodeTokens(slot, rows, /*allow_preempt=*/false);
   if (result.outcome != QsaCommitOutcome::Ok) return;
   MaybeSaveDecodeRecurrentCheckpoint(id, slot, state.spec, prev_tokens, kv_pool_->SlotTokenCount(slot),
-                                     prev_tokens + tokens.size());
+                                     prev_tokens + tokens.size(), /*turn_end=*/true);
 }
 
 // Publish stops at the first stop ID or the token limit, as serial generation trims its window. The first event

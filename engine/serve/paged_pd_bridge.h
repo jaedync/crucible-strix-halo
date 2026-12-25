@@ -86,7 +86,11 @@ class PagedPdBridgeT {
       } catch (const std::exception& ex) {
         throw crucible::RecoverableOpenError(ex.what());
       }
-      if (r.spec && !mtp_) throw crucible::RecoverableOpenError("PD speculation requires native MTP");
+      if (r.spec) {
+        if (!mtp_) throw crucible::RecoverableOpenError("PD speculation requires native MTP");
+        if (!crucible::PdMtpWarmupFits(r, engine_.StreamMtpRows(0)) || !mtp_->CanPairPd(0, r))
+          throw crucible::RecoverableOpenError("PD prompt MTP warmup exceeds slot MTP capacity");
+      }
       if (receiver_) {
         auto item = receiver_->Claim(r);
         if (!item) return {};

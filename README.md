@@ -2,15 +2,15 @@
 
 A native C++/HIP and Rust inference engine for AMD Strix Halo (`gfx1151`), serving Mistral 5 Nano and four other MoE families.
 
-| Model | Pack (bold = measured and default) | 16K prefill | 1 stream (T=0 / Normal T)<br>real-world use (tok/s) | Copy (T=0)\*<br>benchmaxxed to compare (tok/s) | Multi-stream (T=0 / Normal T)<br>aggregate tok/s |
+| Model | Pack (bold = measured; default unless noted) | 16K prefill | 1 stream (T=0 / Normal T)<br>real-world use (tok/s) | Copy (T=0)\*<br>benchmaxxed to compare (tok/s) | Multi-stream (T=0 / Normal T)<br>aggregate tok/s |
 |---|---|---:|---:|---:|---:|
-| **[NemoChonk Nano (Mistral 5 Nano)](docs/models/nemochonk.md)**<br>MTP-5/3 · `v0.53.0` | **`4.41 bpw`** (`MXFP4` + `Q4/Q5/Q6`) (vision)<br>96 to 128 GB · 1M ctx | **2,529** | **97.5 / 93.4** | **133.0**<br>`--lookup 7` | **221.0 / 218.5**<br>8 streams |
-| **[Qwen 4 35B](docs/models/qwen4.md)**<br>MTP-7 · `v0.53.0` | EXL3 **`4.08 HQ`**, `4.5`, `5.05 bpw`<br>64 to 128 GB · 1M ctx | **4,629** | **126.0 / 117.5** | **298.0**<br>`--lookup 7` | **509.5 / 464.7**<br>16 streams |
-| **[Qwen 3.8 Flash Next](docs/models/flash-next.md)**<br>MTP-7 · `v0.53.0` | EXL3 `3.05`, **`4.05`**, `4.18 bpw`<br>96 to 128 GB · 524K ctx | **2,352** | **81.1 / 77.5** | **155.8**<br>`--lookup 7` | **173.2 / 164.6**<br>8 streams |
-| **[GLM 5.3 Flash](docs/models/glm5.md)**<br>MTP-3 · `v0.53.0` | EXL3 **`91 GB` (`2.32 bpw`)** (vision)<br>128 GB · 1M ctx | **689** | **30.4 / 28.4** | **62.4**<br>`--lookup 7` | **47.9 / 46.7**<br>4 streams |
-| **[DeepSeek V4.1 Flash](docs/models/deepseek.md)**<br>DSpark 5 · `v0.53.0` | EXL3 `1.68`, **`1.60`**, `1.55 bpw` (vision)<br>128 GB + 189 GiB NVMe · 1M ctx | **1,102** | **33.7 / 27.0** | **53.7**<br>`--lookup 7` | **83.4 / 73.5**<br>8 streams |
+| **[NemoChonk Nano (Mistral 5 Nano)](docs/models/nemochonk.md)**<br>MTP-5/3 · `v0.58.2` | **`full-k54`** + lossless native prefill (vision)<br>96 to 128 GB · 1M ctx | **3,472** | **91.6 / 84.9** | **135.8**<br>`--lookup 7` | **205.9 / 191.1**<br>8 streams |
+| **[Qwen 4 35B](docs/models/qwen4.md)**<br>MTP-7 · `v0.58.2` | EXL3 **`4.08 HQ`**, `4.5`, `5.05 bpw`<br>64 to 128 GB · 1M ctx | **4,673** | **126.2 / 117.9** | **365.4**<br>`--lookup 7` | **513.4 / 467.7**<br>16 streams |
+| **[Qwen 3.8 Flash Next](docs/models/flash-next.md)**<br>MTP-7 · `v0.58.2` | EXL3 `3.05`, **`4.05`**, `4.18 bpw`<br>96 to 128 GB · 524K ctx | **2,367** | **81.2 / 77.7** | **196.6**<br>`--lookup 7` | **177.3 / 170.7**<br>8 streams |
+| **[GLM 5.3 Flash](docs/models/glm5.md)**<br>MTP-3 · `v0.58.2` | EXL3 `2.60 bpw` (default `glm5`), **`91 GB` (`2.32 bpw`, `glm5-91g`)** (vision)<br>128 GB · 1M ctx | **762** | **30.7 / 29.9** | **63.6**<br>`--lookup 7` | **48.7 / 47.4**<br>4 streams |
+| **[DeepSeek V4.1 Flash](docs/models/deepseek.md)**<br>DSpark 5 · `v0.58.2` | EXL3 `1.68`, **`1.60`**, `1.55 bpw` (vision)<br>128 GB + 189 GiB NVMe · 1M ctx | **1,136** | **36.3 / 27.7** | **59.3**<br>`--lookup 7` | **84.0 / 72.7**<br>8 streams |
 
-*\* Copy on `v0.53.0`. See [Inkling-2-Mini](docs/models/inkling2.md), [Muse-Glimmer-1.5-30B](docs/models/muse-glimmer.md), and [Benchmarks](docs/BENCHMARKS.md) for full sweeps.*
+*\* Copy on `v0.58.2`. See [Inkling-2-Mini](docs/models/inkling2.md), [Muse-Glimmer-1.5-30B](docs/models/muse-glimmer.md), and [Benchmarks](docs/BENCHMARKS.md) for full sweeps.*
 
 ## Install and serve
 
@@ -32,7 +32,7 @@ curl -fsSL https://raw.githubusercontent.com/jaedync/crucible-strix-halo/main/in
 
 <!-- results:start clone -->
 ```sh
-git clone --branch v0.57.0 https://github.com/jaedync/crucible-strix-halo.git
+git clone --branch v0.58.2 https://github.com/jaedync/crucible-strix-halo.git
 cd crucible-strix-halo
 ./crucible setup
 ```
@@ -62,15 +62,15 @@ See [Benchmarks](docs/BENCHMARKS.md) for prompts, sampling presets, power, and G
 
 <!-- results:start sweep -->
 <p>
-<picture><source media="(prefers-color-scheme: dark)" srcset="docs/img/sweep-decode-c1-dark.svg"><img src="docs/img/sweep-decode-c1-light.svg" width="412" alt="Grouped bar chart: Single-stream decode throughput (greedy vs vendor-sampled), in tokens per second: NemoChonk (C=1) 97.5 greedy / 93.4 sampled; Qwen4-35B (C=1) 126.0 greedy / 117.5 sampled; Flash-Next (C=1) 81.1 greedy / 77.5 sampled; GLM-5.3 (C=1) 30.4 greedy / 28.4 sampled; DeepSeek-V4.1 (C=1) 33.7 greedy / 27.0 sampled. v0.53.0, Dec 22, 2026."></picture>
-<picture><source media="(prefers-color-scheme: dark)" srcset="docs/img/sweep-decode-batch-dark.svg"><img src="docs/img/sweep-decode-batch-light.svg" width="412" alt="Grouped bar chart: Multi-stream decode throughput (greedy vs vendor-sampled), in tokens per second: NemoChonk (C=8) 221.0 greedy / 218.5 sampled; Qwen4-35B (C=16) 509.5 greedy / 464.7 sampled; Flash-Next (C=8) 173.2 greedy / 164.6 sampled; GLM-5.3 (C=4) 47.9 greedy / 46.7 sampled; DeepSeek-V4.1 (C=8) 83.4 greedy / 73.5 sampled. v0.53.0, Dec 22, 2026."></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="docs/img/sweep-decode-c1-dark.svg"><img src="docs/img/sweep-decode-c1-light.svg" width="412" alt="Grouped bar chart: Single-stream decode throughput (greedy vs vendor-sampled), in tokens per second: NemoChonk (C=1) 91.6 greedy / 84.9 sampled; Qwen4-35B (C=1) 126.2 greedy / 117.9 sampled; Flash-Next (C=1) 81.2 greedy / 77.7 sampled; GLM-5.3 (C=1) 30.7 greedy / 29.9 sampled; DeepSeek-V4.1 (C=1) 36.3 greedy / 27.7 sampled. v0.58.2, Dec 25, 2026."></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="docs/img/sweep-decode-batch-dark.svg"><img src="docs/img/sweep-decode-batch-light.svg" width="412" alt="Grouped bar chart: Multi-stream decode throughput (greedy vs vendor-sampled), in tokens per second: NemoChonk (C=8) 205.9 greedy / 191.1 sampled; Qwen4-35B (C=16) 513.4 greedy / 467.7 sampled; Flash-Next (C=8) 177.3 greedy / 170.7 sampled; GLM-5.3 (C=4) 48.7 greedy / 47.4 sampled; DeepSeek-V4.1 (C=8) 84.0 greedy / 72.7 sampled. v0.58.2, Dec 25, 2026."></picture>
 </p>
 
 <p>
-<picture><source media="(prefers-color-scheme: dark)" srcset="docs/img/sweep-prefill-16k-dark.svg"><img src="docs/img/sweep-prefill-16k-light.svg" width="412" alt="Bar chart: Cold 16K prefill throughput across five model families, in tokens per second: NemoChonk 4.41 2,529; Qwen4-35B 4.08 4,629; Flash-Next 4.05 2,352; GLM-5.3 91 GB 689; DeepSeek-V4.1 1.60 1,102. v0.53.0, Dec 22, 2026."></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="docs/img/sweep-prefill-16k-dark.svg"><img src="docs/img/sweep-prefill-16k-light.svg" width="412" alt="Bar chart: Cold 16K prefill throughput across five model families, in tokens per second: NemoChonk full-k54 3,472; Qwen4-35B 4.08 4,673; Flash-Next 4.05 2,367; GLM-5.3 91 GB 762; DeepSeek-V4.1 1.60 1,136. v0.58.2, Dec 25, 2026."></picture>
 </p>
 
-<sub>As of v0.53.0 (Dec 22, 2026): Radeon 8060S, ROCm 10.2, performance profile.</sub>
+<sub>As of v0.58.2 (Dec 25, 2026): Radeon 8060S, ROCm 10.2, performance profile.</sub>
 <!-- results:end sweep -->
 
 Charts follow the 1 to 5 table order above.

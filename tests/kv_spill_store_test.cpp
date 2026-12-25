@@ -470,6 +470,50 @@ void LedgerStagingNeverStays() {
   assert(kPage.Write(store, 1, 1) && Ledger(root) == Line(1, 1) && LedgerStaging(root) == 1);
 }
 
+// XCONST-010: when mem_info_gtt_total > 0 is readable and mem_info_gtt_used is missing or unreadable,
+// ProbeDrm must fail GTT closed (gtt_used = gtt_total) instead of skipping the card to nullopt.
+void ProbeDrmFailsClosedWhenGttUsedIsUnreadable() {
+  using nemochonk::GpuMemHasRoomForSegment;
+  using nemochonk::HostPressureReader;
+  using nemochonk::HostPressureSample;
+  const fs::path drm = NewRoot("drm-fail-closed");
+  assert(!HostPressureReader::ProbeDrm(drm).has_value());
+  fs::create_directories(drm / "card0/device");
+  fs::create_directories(drm / "card1/device");
+  constexpr uint64_t kLargeGtt = 100ULL << 30;
+  constexpr uint64_t kSmallGtt = 1ULL << 30;
+  Put(drm / "card0/device/mem_info_gtt_total", std::to_string(kLargeGtt) + "\n");
+  Put(drm / "card1/device/mem_info_gtt_total", std::to_string(kSmallGtt) + "\n");
+  Put(drm / "card1/device/mem_info_gtt_used", "0\n");
+
+  // Missing gtt_used on the largest-GTT card must fail closed instead of falling back to card1 or nullopt.
+  const auto missing = HostPressureReader::ProbeDrm(drm);
+  assert(missing.has_value());
+  assert(missing->gtt_total == kLargeGtt && missing->gtt_used == kLargeGtt);
+  HostPressureSample sample;
+  sample.gpu = missing;
+  assert(!GpuMemHasRoomForSegment(sample, 0, 1ULL << 30, 0));
+
+  // Unparseable gtt_used must also fail closed.
+  Put(drm / "card0/device/mem_info_gtt_used", "corrupt\n");
+  const auto corrupt = HostPressureReader::ProbeDrm(drm);
+  assert(corrupt.has_value());
+  assert(corrupt->gtt_total == kLargeGtt && corrupt->gtt_used == kLargeGtt);
+  sample.gpu = corrupt;
+  assert(!GpuMemHasRoomForSegment(sample, 0, 1ULL << 30, 0));
+
+  // Readable VRAM counters still apply while GTT remains closed.
+  Put(drm / "card0/device/mem_info_vram_total", std::to_string(16ULL << 30) + "\n");
+  Put(drm / "card0/device/mem_info_vram_used", std::to_string(4ULL << 30) + "\n");
+  const auto with_vram = HostPressureReader::ProbeDrm(drm);
+  assert(with_vram.has_value());
+  assert(with_vram->gtt_total == kLargeGtt && with_vram->gtt_used == kLargeGtt);
+  assert(with_vram->vram_total == (16ULL << 30) && with_vram->vram_used == (4ULL << 30));
+  sample.gpu = with_vram;
+  assert(GpuMemHasRoomForSegment(sample, 0, 4ULL << 30, 4ULL << 30));
+  assert(!GpuMemHasRoomForSegment(sample, 0, 10ULL << 30, 4ULL << 30));
+}
+
 }  // namespace
 
 // kv_spill_store_test NAME: one test alone.
@@ -480,7 +524,7 @@ int main(int argc, char** argv) {
       TEST(WrongFileLeaves), {"RandomReloadsKeepTheBooks", [] { for (uint32_t s = 1; s <= 12; ++s) RandomReloadsKeepTheBooks(s); }},
       TEST(LedgerAddsAllEngines), TEST(LedgerAddsConcurrentEngines), TEST(RunningEnginesShareTheDailyLimit), TEST(BusyLedgerLockDelaysTheCharge),
       TEST(LedgerReadErrorKeepsTheCount), TEST(LedgerFollowsTheNewestDay), TEST(LedgerStagingNeverStays),
-      TEST(LedgerStopSurvivesTheLog)};
+      TEST(LedgerStopSurvivesTheLog), TEST(ProbeDrmFailsClosedWhenGttUsedIsUnreadable)};
 #undef TEST
   bool found = false;
   for (const auto& [name, test] : tests) {

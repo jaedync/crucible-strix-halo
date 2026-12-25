@@ -401,17 +401,16 @@ class Engine {
             return states;
           };
           // Materialize lazy scale into FP32 without invoking MaterializeGdn()'s lossy FP32->BF16 pack.
+          const bool was_bf16 = s.gdn_bf16;
+          EnsureGdnFp32(s);
           if (s.gdn_lazy) {
             prefill::LaunchGdnMaterialize(gdn_ptrs());
             s.gdn_lazy = false;
           }
-          const bool was_bf16 = s.gdn_bf16;
-          EnsureGdnFp32(s);
           HIP_OK(hipMemcpy(host_buf, s.FixedSlabBase(), s.FixedSlabBytes(), hipMemcpyDeviceToHost));
           if (was_bf16 && gdn_state_bf16_) {
             LaunchGdnStateFp32ToBf16(gdn_ptrs());
-            s.gdn_bf16 = true;
-            s.gdn_bf16_unknown = false;
+            s.gdn_bf16 = true; s.gdn_bf16_unknown = false;
           }
           return FoldSequenceSlabPendingGdn(host_buf, s, SequenceState::PendBytes(), fold_rows, was_bf16);
         },
@@ -885,27 +884,26 @@ class Engine {
   // have left the lazy form, prefill_gdn.h). Once per request; a no-op kernel for heads whose scale is 1.
   // When CRUCIBLE_GDN_STATE_BF16=1, also packs the materialized state into tight BF16 once before decode/verify.
   void MaterializeGdn(SequenceState& s) {
+    if (NeedGdnMaterializeFp32Unpack(gdn_state_bf16_, s.gdn_bf16, s.gdn_bf16_unknown)) EnsureGdnFp32(s);
     if (s.gdn_lazy) {
       std::vector<float*> states;
       for (const auto& [layer, state] : s.gstate) states.push_back(state);
       prefill::LaunchGdnMaterialize(states);
       s.gdn_lazy = false;
     }
-    if (gdn_state_bf16_ && (!s.gdn_bf16 || s.gdn_bf16_unknown)) {
+    if (NeedGdnPackToBf16(gdn_state_bf16_, s.gdn_bf16, s.gdn_bf16_unknown)) {
       std::vector<float*> states;
       for (const auto& [layer, state] : s.gstate) states.push_back(state);
       LaunchGdnStateFp32ToBf16(states);
-      s.gdn_bf16 = true;
-      s.gdn_bf16_unknown = false;
+      s.gdn_bf16 = true; s.gdn_bf16_unknown = false;
     }
   }
   void EnsureGdnFp32(SequenceState& s) {
-    if (!s.gdn_bf16 && !(gdn_state_bf16_ && s.gdn_bf16_unknown)) return;
+    if (!NeedGdnUnpackToFp32(s.gdn_bf16, s.gdn_bf16_unknown)) return;
     std::vector<float*> states;
     for (const auto& [layer, state] : s.gstate) states.push_back(state);
     LaunchGdnStateBf16ToFp32(states);
-    s.gdn_bf16 = false;
-    s.gdn_bf16_unknown = false;
+    s.gdn_bf16 = false; s.gdn_bf16_unknown = false;
   }
 
   // Runs rows tokens[0..R) at positions pos0..pos0+R-1; returns greedy ids.

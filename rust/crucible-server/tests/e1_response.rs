@@ -387,7 +387,7 @@ fn cache_cached_usage_and_invalid_counts() {
     }
 }
 
-/// server/tests/test_structured.py::StopStringTests::test_stop_strings_skip_constrained_answers (the constraint is set by hand: the Rust validation refuses response_format, see e1_api)
+/// ANTHROPIC-03: JSON format constraints preserve stop strings; forced structural_tag grammars skip them.
 #[test]
 fn structured_stop_strings_skip_constrained_answers() {
     let (s, _) = service(FakeBackend::new(Value::Null), FakeTokenizer::new(vec![]), named("crucible"));
@@ -395,9 +395,13 @@ fn structured_stop_strings_skip_constrained_answers() {
     let r = validate(body, "chat", &opts("crucible")).unwrap();
     let mut plain = CompletionResponse::new(&s, &r, &[1], None).unwrap();
     assert_eq!(plain.stop_filter.feed("a}b"), "a");
-    let mut c = r.clone();
-    c.constraint = Some(j(r#"{"kind": "json_object", "spec": ""}"#));
-    let mut constrained = CompletionResponse::new(&s, &c, &[1], None).unwrap();
+    let mut json_fmt = r.clone();
+    json_fmt.constraint = Some(j(r#"{"kind": "json_object", "spec": ""}"#));
+    let mut json_resp = CompletionResponse::new(&s, &json_fmt, &[1], None).unwrap();
+    assert_eq!(json_resp.stop_filter.feed("a}b"), "a");
+    let mut forced = r.clone();
+    forced.constraint = Some(j(r#"{"kind": "structural_tag", "spec": "{}"}"#));
+    let mut constrained = CompletionResponse::new(&s, &forced, &[1], None).unwrap();
     assert_eq!(constrained.stop_filter.feed("a}b"), "a}b");
 }
 

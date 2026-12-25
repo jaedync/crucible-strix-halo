@@ -1,16 +1,18 @@
 # Zero-Python container image of Crucible for gfx1151, built from a pinned release tag.
 # The image holds no model. Mount a supported checkpoint as a volume (docs/DOCKER.md).
-ARG CRUCIBLE_VERSION=v0.57.0
+ARG CRUCIBLE_VERSION=v0.58.2
+ARG CRUCIBLE_COMMIT=""
 ARG ROCM_IMAGE=docker.io/rocm/dev-ubuntu-24.04:10.2.0-full
 ARG RUNTIME_IMAGE=docker.io/library/ubuntu:24.04
 ARG RUST_IMAGE=docker.io/library/rust:1.91-slim-bookworm
+ARG ROCM_RUNTIME_PKG=amdrocm-runtime10.2
 
 FROM ${ROCM_IMAGE} AS engine-build
 ARG CRUCIBLE_VERSION
 ARG CRUCIBLE_REPO=https://github.com/jaedync/crucible-strix-halo.git
 ARG BUILD_JOBS=1
 RUN apt-get update \
- && apt-get install -y --no-install-recommends git make cmake ninja-build python3 ca-certificates amdrocm-llvm-dev \
+ && apt-get install -y --no-install-recommends git make cmake ninja-build python3 ca-certificates amdrocm-llvm-dev patchelf \
  && rm -rf /var/lib/apt/lists/*
 RUN git clone --depth 1 --branch "${CRUCIBLE_VERSION}" "${CRUCIBLE_REPO}" /opt/crucible
 WORKDIR /opt/crucible
@@ -35,6 +37,7 @@ RUN cmake -S . -B build/qwen4 -G Ninja -DGPU_ARCH=gfx1151 -DQWEN4_MODEL_TARGET=O
       *) ninja -C build/flashnext -j "${BUILD_JOBS}" crucible_plugin_muse_glimmer \
          && cp build/flashnext/lib/libcrucible_muse_glimmer.so /opt/crucible/lib/crucible/ ;; \
     esac \
+ && patchelf --remove-rpath /opt/crucible/lib/crucible/*.so \
  && git rev-parse HEAD > .source-commit \
  && rm -rf build/qwen4 build/flashnext .git
 
@@ -45,23 +48,27 @@ RUN apt-get update \
 COPY --from=engine-build /opt/crucible /opt/crucible
 WORKDIR /opt/crucible
 # Build the unified zero-Python Rust binary with static image codecs (glibc <= 2.36).
-RUN CRUCIBLE_GIT_SHA="$(cat .source-commit)" CRUCIBLE_STATIC_CODECS=1 cargo build --manifest-path rust/Cargo.toml --release -p crucible-server --bin crucible \
+RUN CRUCIBLE_GIT_SHA="$(cat .source-commit)" CRUCIBLE_STATIC_CODECS=1 cargo build --manifest-path rust/Cargo.toml --locked --release -p crucible-server --bin crucible \
  && mkdir -p /opt/crucible/bin \
  && cp rust/target/release/crucible /opt/crucible/bin/crucible \
  && rm -rf rust/target
 
 # The runtime stage holds only the HIP runtime: the -full ROCm image carries the SDK for every GPU target (22.6 GB).
 # ROCm 10.x installs to /opt/rocm/core-<x.y> without a loader entry, and the plugins carry no RPATH
-# (-fno-rtlib-add-rpath), so link /opt/rocm/lib and /opt/rocm/.info to it (what `crucible setup --check` reads) and
+# (patchelf --remove-rpath), so link /opt/rocm/lib and /opt/rocm/.info to it (what `crucible setup --check` reads) and
 # register /opt/rocm/lib with ldconfig. AMD's repository is HTTPS: enable it after ca-certificates.
 FROM ${RUNTIME_IMAGE}
+ARG ROCM_RUNTIME_PKG
+ARG CRUCIBLE_VERSION
+ARG CRUCIBLE_COMMIT
 COPY --from=engine-build /etc/apt/keyrings/amdrocm.gpg /etc/apt/keyrings/amdrocm.gpg
 COPY --from=engine-build /etc/apt/sources.list.d/rocm.list /tmp/rocm.list
-RUN apt-get update \
+RUN set -eu \
+ && apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates \
  && mv /tmp/rocm.list /etc/apt/sources.list.d/rocm.list \
  && apt-get update \
- && apt-get install -y --no-install-recommends amdrocm-runtime \
+ && apt-get install -y --no-install-recommends "${ROCM_RUNTIME_PKG}" \
  && rm -rf /var/lib/apt/lists/* \
  && hip="$(find /opt/rocm -name 'libamdhip64.so.[0-9]*' -print -quit)" \
  && test -n "${hip}" \
@@ -71,16 +78,19 @@ RUN apt-get update \
  && echo /opt/rocm/lib > /etc/ld.so.conf.d/rocm.conf \
  && ldconfig
 ENV ROCM_PATH=/opt/rocm
-ARG CRUCIBLE_VERSION
 LABEL org.opencontainers.image.title="crucible" \
       org.opencontainers.image.version="${CRUCIBLE_VERSION}" \
       org.opencontainers.image.source="https://github.com/jaedync/crucible-strix-halo" \
-      org.opencontainers.image.licenses="Apache-2.0"
+      org.opencontainers.image.licenses="Apache-2.0" \
+      org.opencontainers.image.description="Crucible inference runtime for AMD Strix Halo (gfx1151) on ROCm 10.2" \
+      org.opencontainers.image.revision="${CRUCIBLE_COMMIT}"
 COPY --from=rust-build /opt/crucible/bin/crucible /opt/crucible/bin/crucible
 COPY --from=engine-build /opt/crucible/lib/crucible /opt/crucible/lib/crucible
 COPY --from=engine-build /opt/crucible/VERSION /opt/crucible/VERSION
 # Fail the build if the binary or a plugin has an unresolved library (v0.44.7: libamdhip64.so.7 not found).
-RUN ! ldd /opt/crucible/bin/crucible /opt/crucible/lib/crucible/*.so | grep 'not found'
+RUN set -eu \
+ && ldd /opt/crucible/bin/crucible /opt/crucible/lib/crucible/*.so >/dev/null \
+ && ! ldd /opt/crucible/bin/crucible /opt/crucible/lib/crucible/*.so | grep 'not found'
 WORKDIR /opt/crucible
 ENV CRUCIBLE_NO_UPDATE_CHECK=1
 # The n-gram table stays in host memory, as in the documented run line (-e CRUCIBLE_PLE_HOST=1).

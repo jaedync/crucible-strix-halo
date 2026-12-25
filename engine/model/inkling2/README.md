@@ -10,6 +10,8 @@ Geometry, pack validation, quantized embedding codec, state sizing, CPU referenc
 - `tensors.h`: canonical tensor naming, strict-FP32 table, `+1` attention-residual query offset, `w13` de-interleave, cross-pass query merge, and NVFP4/MXFP8 expert dequantization.
 - `pack_reader.h`: fail-closed validation of `kExl3Mul1`, `kUpstreamBlockFp`, and `kDenseBf16` checkpoints plus `F16`/`BF16`/`F32` host loading.
 - `state.h`: `48`-application KV cache, `48 x 4` short-convolution ring buffers, and memory sizing helpers.
+- `prefix_cache.h`: LRU cache of whole turns, keyed by tenant, tokens and expert route, and the packed host snapshot. See [conversation cache](#conversation-cache).
+- `gpu_prefix_snapshot.h`: packed device snapshot of the target KV, the short-convolution rings, and the MTP or DFlash 2 context. It copies only and has no kernels.
 - `cpu_forward.h`: exact host `FP32`/`BF16` reference forward pass matching upstream `transformers` `Inkling2LoopForCausalLM`.
 - `arena_plan.h`: pure-host 3-arena byte planner (Arena 0 per-layer MoE, Arena 1 attention + unembed, Arena 2 embed + small FP32) and EXL3 tile repack helper.
 - `gpu_arena.h`: 3-arena HIP device allocator and weight uploader (`Inkling2DeviceWeights`).
@@ -30,6 +32,19 @@ Geometry, pack validation, quantized embedding codec, state sizing, CPU referenc
 - `dflash_cpu_forward.h`: host FP32 DFlash 2 oracle (context commit, bidirectional block draft with grouped 2-tap convolutions, top-K candidates, after-correction selector lattice, greedy and sampled walks, lossless verify law).
 - `gpu_dflash_kernels.h`: `gfx1151` wave32 DFlash 2 drafter kernels (BF16 linear, RMSNorm, grouped conv, fused conv + add + norm, q/k norm + RoPE, ring KV write, bidirectional sliding-window attention, two-stage top-K, selector lattice, path walk).
 - `spec_verify.h`: pure-host DSpark MTP tap collector, bit-exact KV/ShortConv rollback journal, and exact keyed-match speculative verify (`VerifyDraftRows`, `SpeculativeStepCpu`).
+
+## Conversation cache
+
+`--conversation-cache-mib N` keeps up to `N` MiB of conversation snapshots. `0` stores nothing.
+
+- **Capture.** A session saves the state after prefill, at the end of a turn, and when a client closes a request during decode.
+  A row belongs to the snapshot after its token went through the target. The last sampled token of a reply has no row yet.
+- **Restore.** The short-convolution rings hold three rows, and the sliding KV rings hold 1,024. A snapshot is therefore usable
+  only at its own length. The new prompt must repeat all its rows and have at least one more token.
+- **Key.** The tenant, the token IDs and the expert route of each row. Stock and ablated requests have different tenants.
+- **Drafts.** The snapshot includes the MTP or DFlash 2 context when the request has one. A snapshot without it leaves the
+  draft context empty, and the next pass warms it from the new tokens.
+- **Size.** About 165 MiB for each snapshot plus 32 KiB for each token (BF16 target KV). The oldest snapshot goes first.
 
 ## Target head screening
 

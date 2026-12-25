@@ -2,7 +2,8 @@
 
 The target is [NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/tree/9cd610c3f4de49ebdaed5ca745acee74757713d6).
 This document specifies the checkpoint and the reference operations.
-The default `gfx1151` path packs projections at load time.
+The default `gfx1151` path packs projections at load time and also loads the lossless `native_prefill` overlay (`NativePrefill::kAll`, `+4,480 MiB`) in non-exact mode (`CRUCIBLE_EXACT=0`).
+Pass `CRUCIBLE_NEMO_TRUNK=native_prefill=off` (or `CRUCIBLE_NEMO_TRUNK=<dir>,native_prefill=off` with a `full-k54` trunk) to disable the native prefill overlay.
 GDP inputs use Q4. Dense and shared FFNs use Q5.
 GDP outputs and DSA query, key, value and output projections use Q6.
 Each group of 32 weights shares a signed BF16 scale fitted by least squares.
@@ -33,7 +34,7 @@ The loader checks each name, type, dimension and byte interval. The index cannot
 The server and direct plugin both require the pinned `params.json` bytes. Changing the MTP norm strategy changes inference without changing any tensor shape.
 Each data block starts at byte `8 + header_length`. The transfer buffer holds at most 64 MiB.
 The loader opens one shard at a time. With `--no-vision`, it checks the vision tensors and skips their payloads.
-By default, `crucible serve` loads the `3,339,231,232`-byte BF16 vision tower and reserves a `528 MiB` GPU scratch arena.
+By default, `crucible serve` loads the `3,339,231,232`-byte BF16 vision tower and reserves a `704,692,224`-byte (`672.05 MiB`) GPU scratch arena at the default `16,384`-row pass size.
 When UMA memory cannot fit the tower, automatic startup disables vision with a one-line notice and serves text-only. Pass `--vision` to require vision or `--no-vision` to reclaim RAM.
 It injects projected `[N_img, 3072]` embeddings at `[IMG]` (`10`) positions before the three residual embedding copies. The plugin ABI stays at v1.
 
@@ -183,13 +184,16 @@ With `CRUCIBLE_SPEC_STATS=1`, the plugin writes one `spec_stats` line per comple
 
 ## Concurrent decode
 
-Use `--streams 1` to `--streams 8`. The default is one stream.
-Each slot has the same capacity. Without `--ctx`, divide 1,048,576 by the stream count and round down.
-For example, these configurations allocate the same number of KV positions:
+Use `--streams 1` through `--streams 16`.
+When you omit `--streams`, the server auto-fits host memory up to `8` streams on `128 GB`, `4` streams on `96 GB`, and `2` streams on `64 GB`.
+Each slot uses the same context limit.
+Without `--ctx`, the default context is `1,048,576` tokens and does not divide by stream count.
+The unified paged KV pool shares physical pages across active slots.
+For example, these commands start multi-stream servers with the default full context or an explicit context limit:
 
 ```sh
+crucible serve "$CHECKPOINT" --streams 8
 crucible serve "$CHECKPOINT" --streams 4 --ctx 262144
-crucible serve "$CHECKPOINT" --streams 8 --ctx 131072
 ```
 
 Each slot has independent GDP, target KV, draft KV, index, anchor and sampling state.
@@ -199,8 +203,8 @@ W1 and W2 share a permutation of all routes. Grouping does not change the order 
 Only committed rows appear in the logit API. An interrupted pass publishes zero rows.
 The draft uses the last committed row of its own slot.
 
-With multiple slots, the engine processes up to 4,096 prompt rows when no other slot decodes.
-The build option `NEMOCHONK_WIDE_PREFILL` raises this limit to 8,192 rows and `NEMOCHONK_PREFILL_16K` raises it to 16,384 rows.
+With multiple slots, default builds (`NEMOCHONK_PREFILL_16K=ON`) process up to 16,384 prompt rows when no other slot decodes.
+Configure with `-DNEMOCHONK_PREFILL_16K=OFF` for 4,096 rows, or `-DNEMOCHONK_PREFILL_16K=OFF -DNEMOCHONK_WIDE_PREFILL=ON` for 8,192 rows.
 With an active decoder, it processes up to 512 rows. Exact mode limits both sizes to 256 rows.
 An interleaved command runs one decode pass before that chunk. It never interrupts a speculative update.
 
@@ -330,7 +334,7 @@ End a complete assistant turn with EOS 2. Reserve 10/12/13 for `[IMG]`, `[IMG_BR
 
 ## Vision
 
-`crucible serve` loads the 30-layer Pixtral vision tower by default (`hidden=2048`, 16 heads, `intermediate=6144` SwiGLU, `patch=14`, `max_image_size=1540`, `spatial_merge_size=2`). Pass `--no-vision` to skip the tower and save `3.63 GiB` of UMA memory. `--vision` remains accepted as an explicit requirement.
+`crucible serve` loads the 30-layer Pixtral vision tower by default (`hidden=2048`, 16 heads, `intermediate=6144` SwiGLU, `patch=14`, `max_image_size=1540`, `spatial_merge_size=2`). Pass `--no-vision` to skip the tower and save `3.77 GiB` of UMA memory at the default `16,384`-row pass size. `--vision` remains accepted as an explicit requirement.
 The tower uses 2D interleaved RoPE (`theta=10000`), `ln_pre` and `pre_mm_projector_norm` RMSNorm (`eps=1e-5`), a channel-major `2x2` `patch_merger`, and a 2-layer GELU-tanh `vision_language_adapter`.
 Each image resizes to `(h_tok * 28, w_tok * 28)` with `1 <= h_tok, w_tok <= 55`.
 In the prompt, the image expands as `([10] * w_tok + [12]) * h_tok`, and the final `12` becomes `13`.
@@ -339,7 +343,7 @@ Prefix cache entries and live slot resume track `(offset, end, height, width, sh
 Follow-up turns reuse cached image KV without running the vision tower again, while distinct same-size images miss cleanly.
 
 In default mode (`CRUCIBLE_EXACT=0`), Pixtral self-attention uses BF16 WMMA for head dimension 128 when an image has at least 64 patches.
-It packs Q, K, and transposed V into recycled buffers inside the existing `528 MiB` vision scratch arena with no extra UMA allocation.
+It packs Q, K, and transposed V into recycled buffers inside the existing `672 MiB` (`704,692,224`-byte) vision scratch arena with no extra UMA allocation.
 Scores and online softmax stay in FP32, and unnormalized attention probabilities round to BF16 before the V product.
 `CRUCIBLE_EXACT=1`, other head dimensions, and images with fewer than 64 patches keep the original FP32 `VisionBidirectionalAttnKernel` path.
 
@@ -364,22 +368,23 @@ See [models/nemochonk.md](models/nemochonk.md#optional-dflash2-drafters---dflash
 ## UMA reservation
 
 The payload is 63,283,851,710 bytes. Vision accounts for 3,339,231,232 bytes. The text and draft tensors use 59,944,620,478 bytes before alignment.
-Default mode charges packed trunk and scale bytes (`52,712,878,784` bytes). Exact mode (`CRUCIBLE_EXACT=1`) charges uncompressed BF16 and UE8M0 bytes (`59,944,695,040` bytes).
+Default mode charges packed trunk and scale bytes (`52,712,878,784` bytes) plus the lossless `native_prefill` overlay (`4,697,620,480` bytes; `0` with `native_prefill=off`). Exact mode (`CRUCIBLE_EXACT=1`) charges uncompressed BF16 and UE8M0 bytes (`59,944,695,040` bytes).
 For one stream with capacity C, reserve these bytes:
 
 | Component | Bytes |
 |---|---:|
 | Text and MTP weights (default packed / `CRUCIBLE_EXACT=1`) | 52,712,878,784 / 59,944,695,040 |
+| Lossless `native_prefill` overlay (default on in non-exact mode; `0` with `native_prefill=off` or `CRUCIBLE_EXACT=1`) | 4,697,620,480 |
 | Four pointer arrays for each of 29 expert groups | 475,136 |
 | Eight target KV and index caches | 8 × (512 + 16 + 128 + 4) × C |
 | MTP KV and index | (1024 + 128 + 4) × C |
 | Reusable DSA workspace | 262,144 + 4 × C |
-| Fixed allowance for workspace, GDP bank, and snapshot bank (`1,280 MiB`) | 1,342,177,280 |
-| Vision tower and scratch arena (default on; omit with `--no-vision`: `3,339,231,232` + `528 MiB`) | 3,892,879,360 |
+| Fixed allowance for workspace, GDP bank, and snapshot bank (`4,352 MiB` with default `NEMOCHONK_PREFILL_16K=ON`) | 4,563,402,752 |
+| Vision tower and scratch arena (default on; omit with `--no-vision`: `3,339,231,232` + `704,692,224` at 16K rows) | 4,043,923,456 |
 | Host snapshot prefix cache (default `--conversation-cache-mib 2048`) | 2,147,483,648 |
 
 Each live GDP bank uses 31,653,888 bytes. Eight rollback positions use 212.625 MiB per slot, including the shared history rows.
-The single-slot GPU path uses up to 4,096 rows per prompt pass. The exact path uses 256.
+The single-slot GPU path uses up to 16,384 rows per prompt pass in default builds (`NEMOCHONK_PREFILL_16K=ON`). The exact path uses 256.
 For complete 128-row panels, the residual kernel can write the GDP input and the expert shortcut directly in BF16 panel layout.
 The GDP and expert projections use the layout that the residual kernel produced.
 Each GDP head keeps its state in registers. The waves filter, update and gate successive tiles in the same launch.
@@ -396,17 +401,20 @@ A short prompt pass has few rows for each weight, so its speed depends on the we
 A pass of more than 1,024 rows uses only the wide expert kernels.
 Each kernel applies the operations of the wide kernel in the same order, so the logits have the same bits for every split of a prompt.
 
-For N slots, add these allowances to the base:
+All `1` to `16` slots share one unified paged KV pool of `max(6440 × C bytes, segment_floor)`.
+For `N` slots, add these allowances to the base:
 
-- `(N - 1) × (6440 × C bytes + 272 MiB)` for the other caches, live banks, verification states and prior logits.
-- 64 MiB for shared buffers.
+- `(N - 1) × 272 MiB` for live GDP banks, eight verification states, draft anchors, prior logits, and per-slot page tables.
+- `64 MiB` for shared buffers.
+- `N × 412,160 bytes` for per-slot private overflow pages (Rust admission).
 - `N × (64 × C bytes + 1 MiB)` for suffix indexes.
-- 32 MiB per slot only when N exceeds one, resume is on, and `CRUCIBLE_NEMO_REUSE_REPLY=0` needs prompt banks for tail recomputation (omitted by default and under `CRUCIBLE_EXACT=1`).
+- `32 MiB` per slot when `N` exceeds `1`, resume is on, and `CRUCIBLE_NEMO_REUSE_REPLY=0` needs prompt banks for tail recomputation (omitted by default and under `CRUCIBLE_EXACT=1`).
 
 At 1,048,576 positions in one slot, the base reservation before shared buffers, suffix index, host cache, and reserve is:
 
-- Default packed (`CRUCIBLE_EXACT=0`): `64,701,502,144` bytes with vision enabled (`60,808,622,784` bytes with `--no-vision`).
-- Exact weights (`CRUCIBLE_EXACT=1`): `71,933,318,400` bytes with vision enabled (`68,040,439,040` bytes with `--no-vision`).
+- Default packed with `native_prefill=all` (`CRUCIBLE_EXACT=0`, `NEMOCHONK_PREFILL_16K=ON`): `72,771,392,192` bytes with vision enabled (`68,727,468,736` bytes with `--no-vision`).
+- Default packed with `native_prefill=off` (`CRUCIBLE_EXACT=0`, `NEMOCHONK_PREFILL_16K=ON`): `68,073,771,712` bytes with vision enabled (`64,029,848,256` bytes with `--no-vision`).
+- Exact weights (`CRUCIBLE_EXACT=1`, `NEMOCHONK_PREFILL_16K=ON`): `75,305,587,968` bytes with vision enabled (`71,261,664,512` bytes with `--no-vision`).
 
 The host cache has one budget for all slots. Admission checks both host and device memory before it allocates the extra slots.
 These are reservations, not measured free memory.

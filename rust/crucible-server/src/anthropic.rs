@@ -10,8 +10,8 @@ use crucible_chat::pyjson::{self, DumpOptions};
 use crucible_chat::{Dict, Value};
 
 /// IGNORED: known Anthropic fields that do not change this server's prompt. They are accepted so that a client can
-/// send its generation body as it is. Any other field is refused, because it could change the prompt.
-pub const IGNORED: [&str; 19] = [
+/// send its generation body as it is. Aligned with /v1/messages (container and context_management are refused).
+pub const IGNORED: [&str; 17] = [
     "seed",
     "speed",
     "inference_geo",
@@ -25,9 +25,7 @@ pub const IGNORED: [&str; 19] = [
     "stop_sequences",
     "metadata",
     "service_tier",
-    "context_management",
     "cache_control",
-    "container",
     "crucible_ablate",
     "crucible_loop",
     "crucible_loop_passes",
@@ -398,7 +396,12 @@ fn thinking_switch(value: &Value, body: &mut Dict) -> R<()> {
     {
         return fail_at("Use type, display for active thinking, and budget_tokens for enabled thinking.", "thinking");
     }
-    // the budget limits output, not the prompt
+    if enabled {
+        if let Some(budget) = thinking.get("budget_tokens").filter(|v| !v.is_null()) {
+            crate::api::integer(Some(budget), "max_thinking_tokens", 1, crate::api::MAX_COUNT)?;
+            crate::api::sampling::insert(body, "max_thinking_tokens", budget)?;
+        }
+    }
     body.insert("enable_thinking".into(), Value::Bool(!str_is(thinking.get("type"), "disabled")));
     Ok(())
 }
@@ -612,14 +615,43 @@ pub fn extract_cache_breakpoints_with_messages(body: &Value, normalized_messages
     out
 }
 
+/// Validate Anthropic stop_sequences (at most 4 nonempty UTF-8 strings).
+pub(crate) fn validate_stop_sequences(stops: &Value) -> R<()> {
+    if stops.as_list().is_some_and(|l| l.len() > crate::messages_api::MAX_STOP_SEQUENCES) {
+        return Err(ApiError::param("stop_sequences takes at most four strings.", "stop_sequences"));
+    }
+    if stops.as_list().is_none() || crate::stop::validate_stop(Some(stops)).is_err() {
+        return Err(ApiError::param(
+            "stop_sequences must be a list of nonempty UTF-8 strings, each at most 4096 bytes.",
+            "stop_sequences",
+        ));
+    }
+    Ok(())
+}
+
 /// chat_body(body): the server's chat request body for one Anthropic Messages body. validate_request checks the
-/// result.
+/// result, including generation controls and thinking budgets.
 pub fn chat_body(body: &Value) -> R<Value> {
     let Value::Dict(body) = body else {
         return Err(ApiError::new("The request must be a JSON object."));
     };
     let mut result = chat_dict(body)?;
-    crate::api::sampling::copy_prompt_controls(body, &mut result)?;
+    if let Some(max_tokens) = body.get("max_tokens").filter(|v| !v.is_null()) {
+        result.insert("max_tokens".into(), max_tokens.clone());
+    }
+    crate::api::sampling::copy_controls(body, &mut result)?;
+    for name in ["crucible_ablate", "crucible_loop", "crucible_loop_passes"] {
+        if let Some(value) = body.get(name).filter(|v| !v.is_null()) {
+            result.insert(name.into(), value.clone());
+        }
+    }
+    if let Some(stops) = body.get("stop_sequences").filter(|v| !v.is_null()) {
+        validate_stop_sequences(stops)?;
+        result.insert("stop".into(), stops.clone());
+    }
+    if let Some(stream) = body.get("stream").filter(|v| !v.is_null()) {
+        result.insert("stream".into(), stream.clone());
+    }
     Ok(Value::Dict(result))
 }
 
@@ -838,13 +870,19 @@ mod tests {
 
     #[test]
     fn effort_and_ignored_fields() {
+        // ANTHROPIC-06: metadata/service hints are ignored; generation controls are forwarded for validation;
+        // container and context_management are refused to match /v1/messages.
         let body = convert(&format!(
-            r#"{{"messages": {USER}, "output_config": {{"effort": "max"}}, "max_tokens": 4096, "stream": false, "temperature": 0.7, "top_p": 0.9, "metadata": {{"user_id": "u"}}, "container": "c", "context_management": {{}}}}"#
+            r#"{{"messages": {USER}, "output_config": {{"effort": "max"}}, "max_tokens": 4096, "stream": false, "temperature": 0.7, "top_p": 0.9, "metadata": {{"user_id": "u"}}}}"#
         ));
-        assert_eq!(
-            pyjson::dumps(&body),
-            r#"{"messages": [{"role": "user", "content": [{"type": "text", "text": "Hello"}]}], "reasoning_effort": "max"}"#
-        );
+        assert!(body.get("metadata").is_none());
+        assert_eq!(body.k("reasoning_effort").as_str(), Some("max"));
+        assert!(matches!(body.k("max_tokens"), Value::Int(4096)));
+        assert!(matches!(body.k("stream"), Value::Bool(false)));
+        for field in ["container", "context_management"] {
+            let (_, param) = refused(&format!(r#"{{"messages": {USER}, "{field}": {{}}}}"#));
+            assert_eq!(param.as_deref(), Some(field));
+        }
     }
 
     #[test]

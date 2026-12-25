@@ -33,7 +33,7 @@ pub fn tool_fail(error: ToolError) -> Fail {
     }
 }
 
-/// Keep the tool-call fallback fields of the chat usage in the usage of another API.
+/// Keep the tool-call fallback fields and the thinking close of the chat usage in the usage of another API.
 pub(crate) fn copy_fallback(chat_usage: &Value, usage: &mut Value) {
     let Value::Dict(usage) = usage else { return };
     for key in ["tool_call_fallback", "tool_call_invalid"] {
@@ -42,7 +42,13 @@ pub(crate) fn copy_fallback(chat_usage: &Value, usage: &mut Value) {
         }
     }
     let details = chat_usage.get("completion_tokens_details");
-    for key in ["tool_call_retried", "tool_call_discarded_tokens"] {
+    for key in [
+        "tool_call_retried",
+        "tool_call_discarded_tokens",
+        "reasoning_closed_at",
+        "reasoning_closed_by",
+        "reasoning_skipped_by",
+    ] {
         if let Some(value) = details.and_then(|d| d.get(key)) {
             usage.insert(key.into(), value.clone());
         }
@@ -129,6 +135,8 @@ pub struct CompletionResponse {
     pub(crate) retried: Option<i64>,
     /// This reply is one choice of a reply with n > 1.
     place: Option<choices::Place>,
+    /// True when the engine ended generation due to max_tokens (distinct from streamed tool fallback).
+    upstream_truncated: bool,
 }
 
 /// A parsed reply that did not go out yet.
@@ -193,13 +201,21 @@ pub(crate) fn opens_thinking(request: &Request, glm5next: bool) -> bool {
         && should_split_thinking(request.kind == "chat", request.enable_thinking, glm5next)
 }
 
-/// A grammar decides the end of its output, so stop strings do not apply to it.
-/// The NemoChonk tool-token exclusion mask still permits free text, so user stop strings stay active.
+/// Keep stop strings active unless a forced-call or triggered_suffix grammar owns the stop boundary.
 fn stop_strings(request: &Request) -> Vec<String> {
-    if request.constraint.as_ref().is_some_and(|c| !crate::structured::nemochonk::is_tool_token_mask(c)) {
-        vec![]
-    } else {
+    let Some(constraint) = request.constraint.as_ref() else {
+        return request.stop.clone();
+    };
+    if crate::structured::nemochonk::is_tool_token_mask(constraint) {
+        return request.stop.clone();
+    }
+    let kind = constraint.get("kind").and_then(Value::as_str);
+    if matches!(kind, Some("json_object" | "json_schema"))
+        || (!request.tools.is_empty() && request.tool_choice.as_str() == Some("auto"))
+    {
         request.stop.clone()
+    } else {
+        vec![]
     }
 }
 
@@ -234,7 +250,7 @@ impl CompletionResponse {
         base.insert("id".into(), Value::Str(format!("{}{}", if chat { "chatcmpl-" } else { "cmpl-" }, uuid4_hex())));
         base.insert("object".into(), Value::str(if chat { "chat.completion.chunk" } else { "text_completion" }));
         base.insert("created".into(), Value::Int(wall_time() as i64));
-        base.insert("model".into(), Value::Str(service.opt.model.clone()));
+        base.insert("model".into(), Value::Str(request.model.clone()));
         base.insert("seed".into(), crate::pyval::IntoValue::into_value(request.seed));
         let stream = service.tokenizer.stream()?;
         let stop = stop_strings(request);
@@ -316,7 +332,12 @@ impl CompletionResponse {
             muted: false,
             retried: None,
             place: None,
+            upstream_truncated: false,
         })
+    }
+
+    fn streamed_tool_fallback(&self) -> bool {
+        self.tools.as_ref().is_some_and(|t| t.fallback && t.streamed_calls_started())
     }
 
     fn view(&self) -> OutView {
@@ -324,6 +345,8 @@ impl CompletionResponse {
             prompt_count: self.prompt_count,
             matched: if self.stop_filter.stopped { self.stop_filter.matched.clone() } else { None },
             call_sites: vec![],
+            max_tokens_truncated: Some(self.upstream_truncated),
+            streamed_tool_fallback: self.streamed_tool_fallback(),
         }
     }
 
@@ -343,11 +366,14 @@ impl CompletionResponse {
     }
 
     fn send_json(&mut self, wire: &mut Wire, body: Value) -> Res<()> {
+        let streamed_tool_fallback = self.streamed_tool_fallback();
         let reply = if let Some(sink) = self.sink.as_mut() {
             let view = OutView {
                 prompt_count: self.prompt_count,
                 matched: if self.stop_filter.stopped { self.stop_filter.matched.clone() } else { None },
                 call_sites: self.tools.as_ref().map_or(vec![], |tools| tools.call_sites().to_vec()),
+                max_tokens_truncated: Some(self.upstream_truncated),
+                streamed_tool_fallback,
             };
             sink.reply(&body, &view)
         } else {
@@ -804,6 +830,7 @@ impl CompletionResponse {
         tail.push_str(&self.stop_filter.flush());
         let full_text = format!("{}{}", self.text, tail);
         let mut reason = if self.stop_filter.stopped { "stop" } else { upstream }.to_string();
+        self.upstream_truncated = reason == "length" && !(native.is_some() && eos_seen);
         let mut deltas = vec![];
         let mut message;
         if let Some((calls, native_deltas)) = native {
@@ -822,21 +849,15 @@ impl CompletionResponse {
             deltas = native_deltas;
         } else if let Some(text) = self.reasoning_calls.clone() {
             let mut parser = self.reasoning_parser(&text)?;
-            let (m, d, r) = parser.finish(&reason).map_err(tool_fail)?;
+            (message, deltas, reason) = parser.finish(&reason).map_err(tool_fail)?;
             self.tools = Some(parser);
-            message = m;
-            deltas = d;
-            reason = r;
             if let Value::Dict(d) = &mut message {
                 d.insert("content".into(), Value::Null);
             }
         } else if let Some(tools) = self.tools.as_mut() {
             tools.feed(&tail).map_err(tool_fail)?;
             tools.stopped = self.stop_filter.stopped;
-            let (m, d, r) = tools.finish(&reason).map_err(tool_fail)?;
-            message = m;
-            deltas = d;
-            reason = r;
+            (message, deltas, reason) = tools.finish(&reason).map_err(tool_fail)?;
         } else {
             message = Value::Dict(dict! {"role" => "assistant", "content" => full_text.clone()});
         }
@@ -857,7 +878,9 @@ impl CompletionResponse {
     pub(crate) fn deliver(&mut self, wire: &mut Wire, service: &Service, event: &Dict, end: Conclusion) -> Res<()> {
         let Conclusion { message, deltas, reason, reasoning_tail, full_text, native_cut, .. } = end;
         self.message = Some(message.clone());
-        if self.request.kind == "chat" && service.tokenizer.has("remember_output") {
+        // A bypass leaves no state that a later prompt can match.
+        let reusable = self.request.kind == "chat" && self.request.cache_control != "bypass";
+        if reusable && service.tokenizer.has("remember_output") {
             service.tokenizer.remember_output(&self.ids, &message)?;
         }
         let n = self.ids.len() as i64;
@@ -916,9 +939,10 @@ impl CompletionResponse {
             let invalid = self.native_invalid.or(tools.and_then(|t| t.invalid.as_deref()));
             usage.insert("tool_call_fallback".into(), Value::Bool(true));
             usage.insert("tool_call_invalid".into(), invalid.map(Value::str).unwrap_or(Value::Null));
-            // The token limit cuts a legal prefix. That is not a fault of the grammar.
+            // The token limit or a client stop string cuts a legal prefix. That is not a fault of the grammar.
             let violation = crate::structured::violation(&self.request)
                 && !native_cut
+                && !self.stop_filter.stopped
                 && !tools.is_some_and(|t| t.free_text);
             service.emit(&crate::metrics::fallback_line(
                 &request_id,
@@ -1011,7 +1035,12 @@ impl CompletionResponse {
         usage: Dict,
         timing: Option<Dict>,
     ) -> Res<()> {
-        let content = message.get("content").and_then(Value::as_str).unwrap_or("").to_string();
+        let content = if self.streamed_tool_fallback() {
+            // Omit already-streamed raw <tool_call> markup from trailing delta.content.
+            self.tools.as_ref().map_or("", |t| t.content_prefix()).to_string()
+        } else {
+            message.get("content").and_then(Value::as_str).unwrap_or("").to_string()
+        };
         let rest = py_slice_from(&content, self.displayed).to_string();
         self.content_and_calls(wire, &rest, content.len() - rest.len(), deltas, None)?;
         let last = if self.request.include_usage { None } else { timing.clone() };
@@ -1083,6 +1112,7 @@ mod tests {
         family: &'static str,
         text: String,
         cuts: [usize; 3],
+        remembered: std::sync::atomic::AtomicUsize,
     }
     impl Backend for Pieces {
         fn submit(&self, _: &[i64], _: &Request, _: &Dict) -> Res<JobRef> {
@@ -1091,8 +1121,12 @@ mod tests {
     }
 
     impl Tokenizer for Pieces {
-        fn has(&self, _: &str) -> bool {
-            false
+        fn has(&self, name: &str) -> bool {
+            name == "remember_output"
+        }
+        fn remember_output(&self, _: &[i64], _: &Value) -> Res<()> {
+            self.remembered.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(())
         }
         fn flag(&self, name: &str) -> bool {
             name == self.family
@@ -1122,10 +1156,22 @@ mod tests {
     }
 
     fn frames(request: &Request, family: &'static str, text: &str, offsets: [usize; 2], last_id: i64) -> Vec<Value> {
+        replay(request, family, text, offsets, last_id).0
+    }
+
+    /// The frames of the response, and how many replies the tokenizer got to remember.
+    fn replay(
+        request: &Request,
+        family: &'static str,
+        text: &str,
+        offsets: [usize; 2],
+        last_id: i64,
+    ) -> (Vec<Value>, usize) {
         let [a, b] = offsets.map(|offset| text.floor_char_boundary(offset % (text.len() + 1)));
-        let pieces = Arc::new(Pieces { family, text: text.into(), cuts: [0, a.min(b), a.max(b)] });
+        let pieces =
+            Arc::new(Pieces { family, text: text.into(), cuts: [0, a.min(b), a.max(b)], remembered: 0.into() });
         let log = Arc::new(StderrLog);
-        let service = Service::new(pieces.clone(), pieces, Default::default(), None, None, log.clone());
+        let service = Service::new(pieces.clone(), pieces.clone(), Default::default(), None, None, log.clone());
         let mut wire = Wire {
             conn: Box::new(Capture(vec![])),
             response_started: false,
@@ -1145,13 +1191,24 @@ mod tests {
         }
         response.finish(&mut wire, &service, &dict! {"finish_reason" => "length"}).unwrap();
         assert!(wire.close_connection);
+        let remembered = pieces.remembered.load(std::sync::atomic::Ordering::Relaxed);
         let raw = wire.conn.into_any().downcast::<Capture>().unwrap().0;
         let body = String::from_utf8(raw).unwrap();
         if !request.stream {
-            return vec![pyjson::loads(&body).unwrap()];
+            return (vec![pyjson::loads(&body).unwrap()], remembered);
         }
-        let data = body.strip_suffix("data: [DONE]\n\n").unwrap();
-        data.split_terminator("\n\n").map(|s| pyjson::loads(s.strip_prefix("data: ").unwrap()).unwrap()).collect()
+        let data = body.strip_suffix("data: [DONE]\n\n").unwrap().split_terminator("\n\n");
+        (data.map(|s| pyjson::loads(s.strip_prefix("data: ").unwrap()).unwrap()).collect(), remembered)
+    }
+
+    #[test]
+    fn a_bypass_reply_is_not_remembered() {
+        for (cache_control, count) in [("auto", 1), ("refresh", 1), ("bypass", 0)] {
+            let mut request = Request::new("chat", "m", 16, 0);
+            request.cache_control = cache_control.into();
+            let text = "<|start|>assistant to=user<|message|>Done.<|eot|>";
+            assert_eq!(replay(&request, "muse_glimmer", text, [3, 9], 1).1, count, "{cache_control}");
+        }
     }
 
     proptest! {
@@ -1283,8 +1340,42 @@ mod tests {
         req.constraint = Some(crate::structured::nemochonk::forbid_tool_tokens().unwrap());
         assert_eq!(stop_strings(&req), vec!["END"]);
 
+        // ANTHROPIC-03: JSON format constraints and auto tool_choice preserve stop_sequences.
         req.constraint = Some(Value::Dict(dict! {"kind" => "json_object", "spec" => "{}"}));
+        assert_eq!(stop_strings(&req), vec!["END"]);
+
+        req.constraint = Some(Value::Dict(dict! {"kind" => "json_schema", "spec" => "{}"}));
+        assert_eq!(stop_strings(&req), vec!["END"]);
+
+        req.tools = vec![Value::Dict(dict! {"type" => "function", "function" => dict! {"name" => "f"}})];
+        req.tool_choice = Value::str("auto");
+        req.constraint = Some(Value::Dict(dict! {"kind" => "structural_tag", "spec" => "{}"}));
+        assert_eq!(stop_strings(&req), vec!["END"]);
+
+        // Forced tool call and triggered_suffix structural_tag grammars still suppress stop strings.
+        req.tool_choice = Value::str("required");
         assert!(stop_strings(&req).is_empty());
+
+        req.tools.clear();
+        req.tool_choice = Value::str("auto");
+        assert!(stop_strings(&req).is_empty());
+    }
+
+    #[test]
+    fn a_muse_glimmer_reply_gives_the_content_that_its_messages_mark() {
+        let text = "<|start|>assistant to=commentary<|message|>I read `main.rs` first. <|eom|><|start|>assistant to=user<|message|>It has one bug.\n<|eot|>";
+        for stream in [false, true] {
+            let mut request = Request::new("chat", "m", 16, 0);
+            request.stream = stream;
+            let output = frames(&request, "muse_glimmer", text, [text.len() / 2, text.len()], 1);
+            let content: String = output
+                .iter()
+                .filter_map(|c| choice(c).get(if stream { "delta" } else { "message" })?.get("content")?.as_str())
+                .collect();
+            let marks = crucible_chat::muse_glimmer::reply_marks(text, &content).expect("the content of the reply");
+            let starts: Vec<_> = marks.iter().map(|(at, _)| &content[*at..]).collect();
+            assert_eq!(starts, ["I read `main.rs` first. It has one bug.\n", "It has one bug.\n"], "stream {stream}");
+        }
     }
 
     #[test]

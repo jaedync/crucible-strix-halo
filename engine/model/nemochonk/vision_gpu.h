@@ -405,7 +405,7 @@ __global__ void __launch_bounds__(256) ScatterEmbedOverridesKernel(
 }  // namespace vision_detail
 
 // Dedicated aliased GPU scratch arena allocated only when --vision 1 is active.
-// Exact size fits within kVisionWorkspaceBytes (528 MiB).
+// Exact size fits within kVisionWorkspaceBytes (528 MiB at 4K rows / 672 MiB at 16K rows).
 struct VisionGpuWorkspace {
   Buffer arena;
   float* x = nullptr;            // [12100, 2048] = 99.1 MB

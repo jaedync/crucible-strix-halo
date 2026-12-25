@@ -382,6 +382,8 @@ pub struct TcpConn {
     /// The request's version ("" or "HTTP/0.9" change the head output).
     pub request_version: String,
     pub close_connection: bool,
+    /// True when an authorized POST request asked for `Expect: 100-continue` and no final response was sent yet.
+    pub pending_continue: bool,
     pub log_line: Box<dyn Fn(&str) + Send>,
     /// The request line pieces for log_request: (command, path, version).
     pub log_parts: (Option<String>, Option<String>, Option<String>),
@@ -404,6 +406,7 @@ impl TcpConn {
             head_buffer: vec![],
             request_version: "HTTP/0.9".into(),
             close_connection: true,
+            pending_continue: false,
             log_line,
             log_parts: (None, None, None),
         })
@@ -461,6 +464,7 @@ fn gone(e: &io::Error) -> Fail {
 
 impl Conn for TcpConn {
     fn send_response(&mut self, code: u16) {
+        self.pending_continue = false;
         self.log_request(code);
         if self.request_version != "HTTP/0.9" {
             self.head_buffer.extend(format!("{PROTOCOL_VERSION} {code} {}\r\n", phrase(code)).bytes());
@@ -524,6 +528,10 @@ impl Conn for TcpConn {
     }
 
     fn read_body(&mut self, n: usize) -> Result<Vec<u8>, Fail> {
+        if self.pending_continue {
+            self.pending_continue = false;
+            self.stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").map_err(|e| gone(&e))?;
+        }
         let mut out = Vec::with_capacity(n.min(1 << 20));
         let mut limited = (&mut self.reader).take(n as u64);
         limited.read_to_end(&mut out).map_err(|e| gone(&e))?;

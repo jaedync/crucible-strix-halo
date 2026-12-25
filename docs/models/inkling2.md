@@ -34,6 +34,9 @@ To install a persistent systemd user service with saved settings instead:
 ./crucible setup --yes --model inkling2 --service yes
 ```
 
+The server keeps finished turns in memory, so a later turn computes only its new tokens.
+Set the limit with `--conversation-cache-mib N`, or use `0` to turn it off.
+
 Add `--dflash <drafter_dir>` to enable DFlash2 parallel block-diffusion drafting (`incoai/Inkling-2-Mini-DFlash2`).
 
 ## 3. Client model ID and test request

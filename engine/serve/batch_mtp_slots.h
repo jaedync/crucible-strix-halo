@@ -13,6 +13,12 @@ struct BatchMtpSlots {
   virtual ~BatchMtpSlots() = default;
   virtual float* Stacks(int slot) = 0;
   virtual float* Carry(int slot) = 0;
+  // Whether `slot` currently holds a live, request-populated MTP carry row safe to save into a checkpoint.
+  virtual bool HasCarry(int slot) const { return false; }
+  // Marks `slot`'s carry buffer as restored from a validated End checkpoint for the upcoming Open.
+  virtual void RestoredCarry(int slot) {}
+  // Pre-device check that `slot` can pair and export a speculative PD prompt without restarting MTP.
+  virtual bool CanPairPd(int slot, const crucible::ServeRequest& r) const { return r.spec <= 0; }
   // A host restore or a checkpoint wrote the slot. `held`: the MTP history that the restore wrote (none: target only).
   virtual void Restored(int slot, std::optional<crucible::MtpHeld> held) = 0;
   // The prefilling request on `slot` after prompt row `cursor`: its MTP history, when it is the whole prefix.

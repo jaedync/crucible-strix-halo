@@ -1057,9 +1057,43 @@ static void TestSessionPoolPlan() {
                                                           (8192ULL << 20) + fixed + 10 * seg + seg / 2, "id");
   CHECK(o.pages_per_segment == 4096u && o.max_segments == 10u && o.min_segments == 2u && o.initial_segments == 2u);
   CHECK(o.spill_identity == "id" && o.tier == KvPrecisionTier::kNativeFp4Fp8 && o.mtp_enabled);
-  // No headroom without explicit min_segments still leaves one segment; explicit min_segments fails closed.
-  o = crucible::ffi::deepseekv41::PlanDsv41PagedKvOptions(sc, geom, 2, true, KvPrecisionTier::kNativeFp4Fp8, 0);
-  CHECK(o.max_segments == 1u && o.min_segments == 1u);
+  // DSV41-2: cache_mib == 0 keeps cache_budget_bytes == 0 (matching Rust memory_fit.rs), and zero headroom
+  // without pool_pages_only must fail closed with CRUCIBLE_E_REFUSED instead of silently clamping to 1 segment.
+  CHECK(o.cache_budget_bytes == 0u);
+  bool zero_headroom_refused = false;
+  try {
+    (void)crucible::ffi::deepseekv41::PlanDsv41PagedKvOptions(sc, geom, 2, true, KvPrecisionTier::kNativeFp4Fp8, 0);
+  } catch (const Failure& f) {
+    zero_headroom_refused = (f.Status() == CRUCIBLE_E_REFUSED);
+  }
+  CHECK(zero_headroom_refused);
+  // Explicit cache_mib must be deducted from host_headroom before computing fit_segs, and refuse when fit_segs == 0.
+  {
+    crucible::ffi::SessionConfig sc_cache;
+    sc_cache.kv_pages_per_segment = 4096;
+    sc_cache.host_reserve_mib = 8192;
+    sc_cache.cache_mib = 2048;
+    const uint64_t cache_bytes = uint64_t(sc_cache.cache_mib) << 20;
+    const uint64_t avail_with_cache = (8192ULL << 20) + fixed + cache_bytes + 4 * seg + seg / 2;
+    auto o_cache = crucible::ffi::deepseekv41::PlanDsv41PagedKvOptions(
+        sc_cache, geom, 2, true, KvPrecisionTier::kNativeFp4Fp8, avail_with_cache);
+    CHECK(o_cache.cache_budget_bytes == cache_bytes);
+    CHECK(o_cache.max_segments == 4u);
+    bool cache_exhausted_refused = false;
+    try {
+      (void)crucible::ffi::deepseekv41::PlanDsv41PagedKvOptions(
+          sc_cache, geom, 2, true, KvPrecisionTier::kNativeFp4Fp8, (8192ULL << 20) + fixed + cache_bytes + seg / 2);
+    } catch (const Failure& f) {
+      cache_exhausted_refused = (f.Status() == CRUCIBLE_E_REFUSED);
+    }
+    CHECK(cache_exhausted_refused);
+    // pool_pages_only (explicit kv_pool_pages without kv_pages_per_segment) still permits 1 fixed segment.
+    crucible::ffi::SessionConfig sc_pool;
+    sc_pool.kv_pool_pages = 512;
+    auto o_pool = crucible::ffi::deepseekv41::PlanDsv41PagedKvOptions(
+        sc_pool, geom, 2, true, KvPrecisionTier::kNativeFp4Fp8, 0);
+    CHECK(o_pool.max_segments == 1u && o_pool.min_segments == 1u && o_pool.cache_budget_bytes == 0u);
+  }
   sc.kv_pages_per_segment = 3000;
   sc.kv_min_segments = 3;
   sc.kv_max_segments = 5;

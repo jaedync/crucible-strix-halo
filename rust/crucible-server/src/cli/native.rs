@@ -644,21 +644,12 @@ impl Startup for NativeStartup {
         let listener = s.listener.lock().unwrap_or_else(|e| e.into_inner()).take();
         let Some(listener) = listener else { return Err(Raised::native("OSError", "the server is closed")) };
         let serving = s.server.clone();
-        let handle = std::thread::spawn(move || serving.serve(listener));
+        let handle = std::thread::Builder::new()
+            .name("http-accept".into())
+            .spawn(move || serving.serve(listener))
+            .map_err(|e| os_raised(&e))?;
         *s.thread.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
-        loop {
-            if INTERRUPTED.load(Ordering::SeqCst) {
-                s.server.stop.store(true, Ordering::SeqCst);
-                join(&s);
-                return Err(Raised { class: Class::KeyboardInterrupt, ..Raised::native("KeyboardInterrupt", "") });
-            }
-            let done = s.thread.lock().map(|t| t.as_ref().is_none_or(|h| h.is_finished())).unwrap_or(true);
-            if done {
-                join(&s);
-                return Ok(());
-            }
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
+        wait_for_server_thread(&s)
     }
     fn server_close(&mut self, server: &NativeObj) -> R<()> {
         let s = server_of(server)?;
@@ -666,12 +657,12 @@ impl Startup for NativeStartup {
         if let Some(identity) = s.server.service.identity() {
             identity.stop();
         }
-        join(&s);
+        let joined = join(&s);
         if let Some(identity) = s.server.service.identity() {
             identity.stop();
         }
         s.listener.lock().unwrap_or_else(|e| e.into_inner()).take();
-        Ok(())
+        joined
     }
     fn close(&mut self, obj: &NativeObj) -> R<()> {
         match obj {
@@ -685,13 +676,34 @@ impl Startup for NativeStartup {
     }
 }
 
-fn join(s: &NativeServer) {
+fn wait_for_server_thread(s: &NativeServer) -> R<()> {
+    loop {
+        if INTERRUPTED.load(Ordering::SeqCst) {
+            s.server.stop.store(true, Ordering::SeqCst);
+            join(s)?;
+            return Err(Raised { class: Class::KeyboardInterrupt, ..Raised::native("KeyboardInterrupt", "") });
+        }
+        let done = s.thread.lock().map(|t| t.as_ref().is_none_or(|h| h.is_finished())).unwrap_or(true);
+        if done {
+            join(s)?;
+            if !s.server.stop.load(Ordering::SeqCst) {
+                return Err(Raised::native("RuntimeError", "the HTTP listener thread stopped unexpectedly"));
+            }
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+fn join(s: &NativeServer) -> R<()> {
     let handle = s.thread.lock().unwrap_or_else(|e| e.into_inner()).take();
     if let Some(h) = handle {
         if h.join().is_err() {
             crate::conn::stderr_write("server error: the HTTP listener thread panicked\n");
+            return Err(Raised::native("RuntimeError", "the HTTP listener thread panicked"));
         }
     }
+    Ok(())
 }
 
 /// The HTTP Backend of a ServeBackend.
@@ -1302,5 +1314,31 @@ mod tests {
         assert_eq!(counters.prompt_tokens, 11, "BackendRef must forward prom_counters");
         let released = wrapped.kv_pool_release(3).ok().flatten().expect("BackendRef must forward kv_pool_release");
         assert!(matches!(released.get("target_segments"), Some(Value::Int(3))));
+    }
+
+    #[test]
+    fn uma_cli_01_accept_thread_panic_propagates_as_fatal_error() {
+        let _guard = NATIVE_RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let service = Arc::new(Service::new(
+            Arc::new(FakeEngine { started: Instant::now(), stops: false }),
+            Arc::new(FakeTokenizer),
+            crate::service::ServiceOptions::default(),
+            None,
+            None,
+            Arc::new(StderrLog),
+        ));
+        let server = Server::new(service);
+        let panicked_thread = std::thread::spawn(|| panic!("simulated accept-thread panic"));
+        let native_server = NativeServer {
+            server,
+            listener: Mutex::new(None),
+            thread: Mutex::new(Some(panicked_thread)),
+            port: 0,
+        };
+        let err = wait_for_server_thread(&native_server)
+            .expect_err("accept-thread panic must propagate as fatal error instead of Ok(())");
+        assert_eq!(err.class, Class::Exception);
+        assert_eq!(err.kind, "RuntimeError");
+        assert!(err.text.contains("panicked"), "{err:?}");
     }
 }

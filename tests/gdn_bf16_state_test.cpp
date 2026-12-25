@@ -415,6 +415,26 @@ void TestSerialChunkVerifyReplayBitwiseInvariance() {
   assert(s_vr == s_serial);
 }
 
+// Q4-01: EnsureGdnFp32 and MaterializeGdn must unpack BF16-tagged snapshots even when gdn_state_bf16_ is false.
+void TestGdnStateTransitionPredicates() {
+  for (bool gdn_state_bf16 : {false, true}) {
+    for (bool gdn_bf16 : {false, true}) {
+      for (bool gdn_bf16_unknown : {false, true}) {
+        const bool want_unpack = gdn_bf16 || gdn_bf16_unknown;
+        assert(NeedGdnUnpackToFp32(gdn_bf16, gdn_bf16_unknown) == want_unpack);
+        assert(NeedGdnMaterializeFp32Unpack(gdn_state_bf16, gdn_bf16, gdn_bf16_unknown) ==
+               (!gdn_state_bf16 && want_unpack));
+        assert(NeedGdnPackToBf16(gdn_state_bf16, gdn_bf16, gdn_bf16_unknown) ==
+               (gdn_state_bf16 && (!gdn_bf16 || gdn_bf16_unknown)));
+      }
+    }
+  }
+  // Exact regression case: FP32 mode (gdn_state_bf16=false) after restoring a snapshot (gdn_bf16_unknown=true).
+  assert(NeedGdnUnpackToFp32(false, true));
+  assert(NeedGdnMaterializeFp32Unpack(false, false, true));
+  assert(!NeedGdnPackToBf16(false, false, true));
+}
+
 }  // namespace
 
 int main() {
@@ -424,6 +444,7 @@ int main() {
   Test64StepRecurrencePrecision();
   TestSwitchSemantics();
   TestSerialChunkVerifyReplayBitwiseInvariance();
+  TestGdnStateTransitionPredicates();
   std::cout << "gdn_bf16_state_test: ok\n";
   return 0;
 }

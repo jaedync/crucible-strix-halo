@@ -55,6 +55,8 @@ const WIDE_STREAM_SCRATCH_CUSHION_BYTES: u64 = 4 * BYTES_PER_GIB;
 pub const QWEN_VISION_SCRATCH_BYTES: u64 = 448 * BYTES_PER_MIB;
 const CACHE_96G_MIB: i64 = 4096;
 const CACHE_TIGHT_MIB: i64 = 2048;
+/// Smaller default conversation caches for a layout that does not fit with the first choice.
+pub(super) const SMALLER_CACHES_MIB: [i64; 3] = [CACHE_96G_MIB, CACHE_TIGHT_MIB, 0];
 
 /// Device footprint (2-bit front-ordered table + scales + workspace) of the EXL3 lm_head screen
 /// matching `engine/exl3/head_screen_policy.h::HeadScreenTotalBytes`.

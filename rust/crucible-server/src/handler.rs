@@ -61,23 +61,39 @@ pub fn protocol_error_text(code: u16) -> &'static str {
     }
 }
 
+/// OpenAI-wire error type for HTTP error envelopes.
+pub(crate) fn openai_error_type(error: &ApiError) -> &str {
+    if let Some(kind) = error.kind.as_deref() {
+        kind
+    } else if error.status == 429 {
+        "rate_limit_error"
+    } else if error.status < 500 {
+        "invalid_request_error"
+    } else {
+        "server_error"
+    }
+}
+
+/// OpenAI-wire error code: preserves ApiError.code, maps context_length -> context_length_exceeded,
+/// and supplies rate_limit_exceeded on HTTP 429 when no code is set.
+pub(crate) fn openai_error_code(error: &ApiError) -> Option<&str> {
+    match error.code.as_deref() {
+        Some("context_length") => Some("context_length_exceeded"),
+        Some(code) => Some(code),
+        None if error.status == 429 => Some("rate_limit_exceeded"),
+        None => None,
+    }
+}
+
 /// http.error_body: the OpenAI error object (with the Anthropic envelope for an AuthError).
 pub fn error_body(error: &ApiError) -> Value {
-    let kind = error.kind.clone();
-    let t = kind.clone().unwrap_or_else(|| {
-        if error.status < 500 {
-            "invalid_request_error".into()
-        } else {
-            "server_error".into()
-        }
-    });
     let inner = dict! {
         "message" => error.message.as_str(),
-        "type" => t,
+        "type" => openai_error_type(error),
         "param" => error.param.clone().map(Value::Str).unwrap_or(Value::Null),
-        "code" => Value::Null,
+        "code" => openai_error_code(error).map(Value::str).unwrap_or(Value::Null),
     };
-    if kind.is_some() {
+    if error.kind.is_some() {
         Value::Dict(dict! {"type" => "error", "error" => Value::Dict(inner)})
     } else {
         Value::Dict(dict! {"error" => Value::Dict(inner)})
@@ -277,6 +293,8 @@ pub struct Handler<'s> {
     group: Option<Arc<choices::Group>>,
     /// The thoughts that the server closed.
     closed_thoughts: usize,
+    /// The tokens that the server wrote for its closes.
+    forced_tokens: usize,
 }
 
 /// NemoChonk can open a thought again after a close, and each close starts a job. After this many closes, the next
@@ -304,6 +322,7 @@ impl<'s> Handler<'s> {
             choice_tokens: 0,
             group: None,
             closed_thoughts: 0,
+            forced_tokens: 0,
         }
     }
 
@@ -452,7 +471,11 @@ impl<'s> Handler<'s> {
             self.stream_error(&error)
         } else {
             let body = self.error_body(&error);
-            let r = self.wire.send_json(error.status, &body, &error.headers);
+            let mut headers = error.headers;
+            if error.status == 429 && !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("retry-after")) {
+                headers.push(("Retry-After".into(), "1".into()));
+            }
+            let r = self.wire.send_json(error.status, &body, &headers);
             if r.is_ok() {
                 self.discard_body();
             }
@@ -1327,9 +1350,20 @@ impl<'s> Handler<'s> {
             _ => (metrics::new_turn(), false),
         };
         let n = self.out().ids.len() as i64;
-        let counts = dict! {"prompt_tokens" => prompt_ids.len(), "completion_tokens" => n,
+        let mut counts = dict! {"prompt_tokens" => prompt_ids.len(), "completion_tokens" => n,
         "finish_reason" => event.get("finish_reason").cloned().unwrap_or(Value::Null)};
-        let line = if self.wire.jobs.len() == 1 {
+        if self.closed_thoughts > 0 {
+            counts.insert("forced_tokens".into(), Value::Int(self.forced_tokens as i64));
+            // The turns of the first and the last job hold all token classes only when there is no job between them.
+            let two_jobs = self.closed_thoughts == 1 && self.wire.jobs.len() == 2;
+            counts.insert("classes_known".into(), Value::Bool(two_jobs));
+        }
+        let line = if let (1, Some(closed)) = (self.wire.jobs.len(), self.out().closed.as_ref()) {
+            // The close took the last token, so no job follows it.
+            counts.insert("think_closed_at".into(), Value::Int(closed.tokens));
+            counts.insert("think_closed_by".into(), Value::str(closed.by));
+            metrics::request_line(&first, &counts, None, None, None)
+        } else if self.wire.jobs.len() == 1 {
             let done = if event.get("event").and_then(Value::as_str) == Some("done") { event } else { &counts };
             metrics::request_line(&first, done, None, None, None)
         } else if self.out().closed.is_none() {
@@ -1382,6 +1416,7 @@ impl<'s> Handler<'s> {
             let t = *token;
             self.with_output(|o, w, s| o.token(w, s, t, Value::Null))?;
         }
+        self.forced_tokens += written.len();
         if written.len() == close.len() {
             self.output.as_mut().unwrap().closed = Some(cap.clone());
         }
@@ -1419,9 +1454,10 @@ impl<'s> Handler<'s> {
     }
 }
 
-/// When the sentence leaves no answer token in room, the end token alone still lands the thought.
+/// The close text may use half of the room. In a smaller room the end token alone lands the thought, so the reserve
+/// goes to the answer.
 fn shortest_close(mut close: Vec<i64>, room: usize, end_id: Option<i64>) -> Vec<i64> {
-    if close.len() > 1 && close.len() >= room {
+    if close.len() > 1 && close.len() * 2 > room {
         if let Some(pos) = end_id.and_then(|e| close.iter().rposition(|&id| id == e)) {
             return vec![close[pos]];
         }

@@ -169,18 +169,13 @@ struct MuseRequest {
   int64_t draft_steps = 0;
 
   template <class... StateArgs>
-  MuseRequest(uint64_t req_id, uint64_t gen, OpenRequest r, StateArgs&&... args)
+  MuseRequest(uint64_t req_id, uint64_t gen, OpenRequest r, int vocab, StateArgs&&... args)
       : id(req_id),
         slot_generation(gen),
         req(std::move(r)),
         sampling_opts(SamplingOptionsFromRequest(req)),
+        penalties(sampling::RequestPenalties(req.ids, sampling_opts, vocab)),
         state(std::forward<StateArgs>(args)...) {
-    if (sampling_opts.Penalized()) {
-      const size_t n_prompt = req.penalty_prompt >= 0
-                                  ? std::min(size_t(req.penalty_prompt), req.ids.size())
-                                  : req.ids.size();
-      for (size_t i = 0; i < n_prompt; ++i) penalties.Add(req.ids[i]);
-    }
     kv_tokens.reserve(req.ids.size());
   }
 
@@ -276,7 +271,7 @@ class MuseGlimmerHostSession final : public MuseSessionBase {
       throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "muse_glimmer host session: duplicate request id");
     }
     const uint64_t gen = next_generation_++;
-    auto it = requests_.try_emplace(id, id, gen, request, weights_.geom, slot_ctx).first;
+    auto it = requests_.try_emplace(id, id, gen, request, weights_.geom.vocab, weights_.geom, slot_ctx).first;
     auto& r = it->second;
 
     if (cache_enabled_ && r.req.cache_control == "auto" && r.req.ids.size() >= 2) {

@@ -6970,6 +6970,12 @@ int main(int argc,char** argv) {
     };
     const auto key_off = trunk::FormatSpillIdentityKey(
         {"/ckpt", false, false, false, false, {}, false, {}, true, "abc", trunk::NativePrefillTag(trunk::NativePrefill::kOff), {}});
+    const auto key_default_non_exact = trunk::FormatSpillIdentityKey(
+        {"/ckpt", false, false, false, false, {}, false, {}, true, "abc",
+         trunk::NativePrefillTag(trunk::ParseOption(nullptr, false).native_prefill), {}});
+    const auto key_explicit_off = trunk::FormatSpillIdentityKey(
+        {"/ckpt", false, false, false, false, {}, false, {}, true, "abc",
+         trunk::NativePrefillTag(trunk::ParseOption("native_prefill=off", false).native_prefill), {}});
     const auto key_all = trunk::FormatSpillIdentityKey(
         {"/ckpt", false, false, false, false, {}, false, {}, true, "abc", trunk::NativePrefillTag(trunk::NativePrefill::kAll), {}});
     const auto key_mx8 = trunk::FormatSpillIdentityKey(
@@ -6977,6 +6983,8 @@ int main(int argc,char** argv) {
     const auto key_fp32 = trunk::FormatSpillIdentityKey(
         {"/ckpt", false, false, false, false, {}, false, {}, true, "abc", trunk::NativePrefillTag(trunk::NativePrefill::kAllFp32Gdp), {}});
     assert(key_off.find("|native_prefill=") == std::string::npos);
+    assert(key_default_non_exact == key_all);
+    assert(key_explicit_off == key_off);
     assert(key_all.find("|native_prefill=all") != std::string::npos);
     assert(key_mx8.find("|native_prefill=mx8") != std::string::npos);
     assert(key_fp32.find("|native_prefill=fp32_gdp") != std::string::npos);

@@ -152,6 +152,9 @@ bool BatchSession<E>::PointFits(const ServeRequest& request, std::span<const int
   // must hold bulk rows only: a prompt of 8 rows or fewer, or one that ended in a small-row tail, ran those rows
   // with the small-row kernels, which a longer cold prompt runs as bulk rows.
   const size_t at = point.hist.size();
+  // Whole-prompt End resume for a speculative request requires the prompt's MTP carry.
+  if (at == key.size() && request.spec > 0 && request.max_tokens > 1 && !(point.outputs && point.outputs->carry))
+    return false;
   // a core point (bulk rows, no head) that leaves 8 rows or fewer
   // before the end of the cold plan's bulk rows would run them with the small-row kernels where cold runs bulk
   // rows. The point is refused; the next older point or the host cache serves.

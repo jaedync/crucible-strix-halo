@@ -1,11 +1,10 @@
 //! Stage 1 DRY anti-cycle specification and Stage 2 thinking-only runaway loop guard.
 //!
 //! Both stages operate only while the model is inside a thinking block and never intervene
-//! in answer content or tool-call arguments. Thresholds were calibrated on all 353 real traces
-//! in dev-prime-k14.jsonl (210 passing, 66 wrong, 77 capped) for 0 false positives on all
-//! 210 passing traces, including self-recovering loops (ifbench-267: span 60, dup16 0.497),
-//! prompt-requested repeats (ifbench-3: 7 copies), ASCII grids (smt_2025-22: span 49), and
-//! acrostic drafting (ifbench-205: dup16 0.437).
+//! in answer content or tool-call arguments. A false close ends good reasoning for ever, and a late
+//! close costs a few hundred tokens of a loop that has no end. So the limits stay far above the text
+//! that repeats for a reason: number grids, test templates, a draft that the model quotes and checks.
+//! docs/THINKING_GUARDS.md has the rules and the measured rates.
 
 use crucible_chat::Value;
 use std::collections::HashMap;
@@ -13,7 +12,7 @@ use std::collections::HashMap;
 /// Stage 1 thinking-only DRY logit suppression defaults.
 pub const DRY_MULTIPLIER: f64 = 0.8;
 pub const DRY_BASE: f64 = 1.75;
-pub const DRY_ALLOWED_LENGTH: i64 = 8;
+pub const DRY_ALLOWED_LENGTH: i64 = 32;
 pub const DRY_RANGE: i64 = 1024;
 pub const DRY_PENALTY_CAP: f64 = 12.0;
 
@@ -36,14 +35,18 @@ pub const MAX_PERIOD: usize = 256;
 pub const NGRAM_LEN: usize = 16;
 /// Number of overlapping `NGRAM_LEN`-grams inside a full `WINDOW`.
 pub const WINDOW_NGRAMS: usize = WINDOW - NGRAM_LEN + 1;
-/// Minimum total contiguous looped span required for Rule A (clears ifbench-267 span=60 with +20 margin).
-pub const MIN_EXACT_SPAN: usize = 80;
-/// Minimum full repeats for short periods `p in 1..=3`.
-pub const MIN_SHORT_PERIOD_REPS: usize = 5;
-/// Minimum full repeats for periods `p in 4..=256`.
-pub const MIN_LONG_PERIOD_REPS: usize = 4;
-/// Minimum duplicate 16-gram percentage over `WINDOW` for Rule B (`70%`, +20.3pp above max passing trace).
+/// Minimum total contiguous looped span required for Rule A.
+pub const MIN_EXACT_SPAN: usize = 512;
+/// Text with fewer different tokens is narrow: a number grid, a rule, padding. It repeats for a reason far more often.
+pub const MIN_VARIETY: usize = 8;
+/// Rule A's span for a narrow cycle. A 30 x 30 grid of zeros (1,800 tokens) stays below it.
+pub const MIN_NARROW_SPAN: usize = 2048;
+/// Minimum full repeats for Rule A (decides for periods above 128).
+pub const MIN_REPS: usize = 4;
+/// Minimum duplicate 16-gram percentage over `WINDOW` for Rule B.
 pub const DUP_THRESHOLD_PERCENT: usize = 70;
+/// Rule B needs this many tokens in a row above the threshold. Four checks of one draft pass 70% for a short time.
+pub const DUP_SUSTAIN: usize = 512;
 
 /// Details of a confirmed runaway thinking loop for structured metrics (`crucible_thinking_loop_guard`).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -66,6 +69,8 @@ pub struct ThinkingLoopGuard {
     match_run: [u16; MAX_PERIOD + 1],
     ngram_ring: [u128; WINDOW_NGRAMS],
     ngram_counts: HashMap<u128, u16>,
+    /// Tokens in a row with the window above `DUP_THRESHOLD_PERCENT`.
+    dup_run: usize,
     disabled: bool,
 }
 
@@ -83,6 +88,7 @@ impl ThinkingLoopGuard {
             match_run: [0; MAX_PERIOD + 1],
             ngram_ring: [0; WINDOW_NGRAMS],
             ngram_counts: HashMap::with_capacity(WINDOW_NGRAMS),
+            dup_run: 0,
             disabled: false,
         }
     }
@@ -134,7 +140,9 @@ impl ThinkingLoopGuard {
         // Rule B: bounded rolling 16-gram duplication over the last 512 thinking tokens.
         if n + 1 >= NGRAM_LEN {
             let ng_idx = n + 1 - NGRAM_LEN;
-            let hash = hash_ngram(&self.ring, ng_idx);
+            // A narrow 16-gram counts as new text, so a table of zeros is no collapse.
+            let narrow = is_narrow((ng_idx..=n).map(|i| self.ring[i % WINDOW]));
+            let hash = if narrow { ng_idx as u128 } else { hash_ngram(&self.ring, ng_idx) };
             let slot = ng_idx % WINDOW_NGRAMS;
             if ng_idx >= WINDOW_NGRAMS {
                 let evicted = self.ngram_ring[slot];
@@ -152,12 +160,20 @@ impl ThinkingLoopGuard {
 
         self.count = n + 1;
 
+        // Every cycle with a sufficient span covers the last MAX_PERIOD tokens, so they decide for each period.
+        let mut need = None;
         for p in 1..=max_p {
             let run = self.match_run[p] as usize;
             let span = run + p;
-            let min_reps = if p <= 3 { MIN_SHORT_PERIOD_REPS } else { MIN_LONG_PERIOD_REPS };
             let reps = span / p;
-            if span >= MIN_EXACT_SPAN && reps >= min_reps {
+            if span < MIN_EXACT_SPAN || reps < MIN_REPS {
+                continue;
+            }
+            let need = *need.get_or_insert_with(|| {
+                let narrow = is_narrow((self.count - MAX_PERIOD..self.count).map(|i| self.ring[i % WINDOW]));
+                if narrow { MIN_NARROW_SPAN } else { MIN_EXACT_SPAN }
+            });
+            if span >= need {
                 let window_dup = self.window_dup();
                 self.disabled = true;
                 return Some(LoopTrigger { period: p, repeats: reps, window_dup });
@@ -166,7 +182,8 @@ impl ThinkingLoopGuard {
 
         if self.count >= WINDOW {
             let dup = WINDOW_NGRAMS.saturating_sub(self.ngram_counts.len());
-            if dup * 100 >= DUP_THRESHOLD_PERCENT * WINDOW_NGRAMS {
+            self.dup_run = if dup * 100 >= DUP_THRESHOLD_PERCENT * WINDOW_NGRAMS { self.dup_run + 1 } else { 0 };
+            if self.dup_run >= DUP_SUSTAIN {
                 let window_dup = dup as f64 / WINDOW_NGRAMS as f64;
                 self.disabled = true;
                 return Some(LoopTrigger { period: 0, repeats: 0, window_dup });
@@ -175,6 +192,22 @@ impl ThinkingLoopGuard {
 
         None
     }
+}
+
+/// Fewer than MIN_VARIETY different tokens.
+fn is_narrow(tokens: impl Iterator<Item = i64>) -> bool {
+    let mut seen = [0; MIN_VARIETY];
+    let mut count = 0;
+    for token in tokens {
+        if !seen[..count].contains(&token) {
+            seen[count] = token;
+            count += 1;
+            if count == MIN_VARIETY {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// Deterministic 128-bit hash of the `NGRAM_LEN`-token slice ending at `start + NGRAM_LEN - 1` in `ring`.
@@ -199,82 +232,125 @@ mod tests {
     use proptest::prelude::*;
 
     fn feed_all(guard: &mut ThinkingLoopGuard, tokens: &[i64]) -> Option<(usize, LoopTrigger)> {
-        for (i, &tok) in tokens.iter().enumerate() {
-            if let Some(t) = guard.observe(tok) {
-                return Some((i + 1, t));
-            }
-        }
-        None
+        tokens.iter().enumerate().find_map(|(i, &tok)| guard.observe(tok).map(|t| (i + 1, t)))
+    }
+
+    fn fires(tokens: &[i64]) -> Option<(usize, LoopTrigger)> {
+        feed_all(&mut ThinkingLoopGuard::new(), tokens)
+    }
+
+    fn cycle(period: usize, count: usize) -> Vec<i64> {
+        (0..count).map(|i| 1000 + (i % period) as i64).collect()
+    }
+
+    /// New tokens that no other part of a test uses.
+    fn fresh(next: &mut i64, count: usize) -> Vec<i64> {
+        (0..count)
+            .map(|_| {
+                *next += 1;
+                100_000 + *next
+            })
+            .collect()
+    }
+
+    fn need(period: usize) -> usize {
+        let span = if period < MIN_VARIETY { MIN_NARROW_SPAN } else { MIN_EXACT_SPAN };
+        span.max(period * MIN_REPS)
     }
 
     #[test]
-    fn exact_periods_trigger_at_calibrated_span_boundaries() {
-        // Period 1: 79 copies do not trigger; 80th triggers with p=1, reps=80.
-        let mut g1 = ThinkingLoopGuard::new();
-        assert!(feed_all(&mut g1, &vec![42; 79]).is_none());
-        let trig = g1.observe(42).expect("80th repeat of period 1 must trigger");
-        assert_eq!((trig.period, trig.repeats), (1, 80));
-
-        // Period 2, 3, 4, 16, 64, 256 all trigger once span >= 80 and reps >= min_reps.
-        for p in [2usize, 3, 4, 16, 64, 256] {
-            let mut g = ThinkingLoopGuard::new();
-            let min_reps = if p <= 3 { MIN_SHORT_PERIOD_REPS } else { MIN_LONG_PERIOD_REPS };
-            let need_span = MIN_EXACT_SPAN.max(p * min_reps);
-            let cycle: Vec<i64> = (1000..1000 + p as i64).collect();
-            let mut stream = Vec::with_capacity(need_span + p);
-            for i in 0..need_span + p {
-                stream.push(cycle[i % p]);
-            }
-            let (at, trig) = feed_all(&mut g, &stream).unwrap_or_else(|| panic!("period {p} did not trigger"));
-            assert_eq!(at, need_span, "period {p}");
-            assert_eq!(trig.period, p, "period {p}");
-            assert_eq!(trig.repeats, need_span / p, "period {p}");
+    fn every_exact_period_triggers_at_its_bound_and_not_before() {
+        for p in 1..=MAX_PERIOD {
+            assert_eq!(fires(&cycle(p, need(p) - 1)), None, "period {p}");
+            let (at, trig) = fires(&cycle(p, need(p))).unwrap_or_else(|| panic!("period {p} did not trigger"));
+            assert_eq!((at, trig.period, trig.repeats), (need(p), p, need(p) / p));
         }
     }
 
     #[test]
-    fn real_trace_benign_patterns_do_not_false_trigger() {
-        // ifbench-3: prompt asked for "dawn" 7 times.
-        let mut g = ThinkingLoopGuard::new();
-        assert!(feed_all(&mut g, &[77; 7]).is_none());
-
-        // smt_2025-22: 4-row ASCII grid (p=12, reps=4, span=49).
-        let mut g = ThinkingLoopGuard::new();
-        let grid: Vec<i64> = (0..49).map(|i| 200 + (i % 12) as i64).collect();
-        assert!(feed_all(&mut g, &grid).is_none());
-
-        // ifbench-267: self-recovering p=4 (span=60) and p=3 (span=60) loops separated by fresh reasoning.
-        let mut g = ThinkingLoopGuard::new();
-        let mut seq: Vec<i64> = (0..200).collect();
-        for i in 0..60 {
-            seq.push(5000 + (i % 4) as i64);
+    fn text_that_repeats_for_a_reason_does_not_trigger() {
+        let mut n = 0;
+        let mut cases: Vec<(&str, Vec<i64>)> = vec![];
+        // "0 0 0 ... 0\n", 15 rows of 15 cells: a start state of a dynamic program or a cellular automaton.
+        let mut grid = fresh(&mut n, 600);
+        for _ in 0..15 {
+            (0..15).for_each(|_| grid.extend([48, 32]));
+            *grid.last_mut().unwrap() = 10;
         }
-        seq.extend(200..400);
-        for i in 0..60 {
-            seq.push(6000 + (i % 3) as i64);
+        grid.extend(fresh(&mut n, 600));
+        cases.push(("zero grid", grid));
+        // The largest grid of the ARC tasks, and the same grid as a table with row numbers.
+        let (mut arc, mut table) = (vec![], vec![]);
+        for _ in 0..30 {
+            (0..30).for_each(|_| arc.extend([48, 32]));
+            *arc.last_mut().unwrap() = 10;
+            table.push(124);
+            table.extend(fresh(&mut n, 1));
+            (0..30).for_each(|_| table.extend([124, 48]));
+            table.push(10);
         }
-        seq.extend(400..700);
-        assert!(feed_all(&mut g, &seq).is_none());
+        cases.push(("30 x 30 zero grid", arc));
+        cases.push(("numbered zero table", table));
+        // The prompt asks for one word 200 times and the model writes it in its thought ("word" and a space).
+        let mut word = fresh(&mut n, 50);
+        (0..200).for_each(|_| word.extend([77, 32]));
+        word.extend(fresh(&mut n, 700));
+        cases.push(("requested repeats", word));
+        // A 100-token draft that the model quotes 12 times, each time with a short remark.
+        let draft = fresh(&mut n, 100);
+        let mut quotes = vec![];
+        for _ in 0..12 {
+            quotes.extend(&draft);
+            quotes.extend(fresh(&mut n, 3));
+        }
+        cases.push(("quoted draft", quotes));
+        // 80 unit tests from one template: 30 equal tokens and 3 new ones each.
+        let template = fresh(&mut n, 30);
+        let mut tests = vec![];
+        for _ in 0..80 {
+            tests.extend(&template);
+            tests.extend(fresh(&mut n, 3));
+        }
+        cases.push(("test template", tests));
+        // A draft that the model writes four times in a row with no remark, then goes on.
+        let poem = fresh(&mut n, 125);
+        let mut copies: Vec<i64> = (0..4).flat_map(|_| poem.clone()).collect();
+        copies.extend(fresh(&mut n, 800));
+        cases.push(("four copies", copies));
+        for (name, tokens) in cases {
+            assert_eq!(fires(&tokens), None, "{name}");
+        }
     }
 
     #[test]
-    fn drifting_sentence_loop_triggers_rule_b_rolling_ngram_collapse() {
-        // Each 65-token block has a changing counter followed by 4x a 16-token core (span 64 < 80),
-        // so Rule A never fires while rolling 16-gram duplication hits ~74% >= 70% over 512 tokens.
-        let mut g = ThinkingLoopGuard::new();
+    fn a_loop_with_a_changing_counter_triggers_after_a_sustained_collapse() {
+        // Each block has a new counter and then 4 copies of a 16-token core, so no exact cycle is longer than 64 tokens.
         let mut seq = Vec::new();
-        for step in 0..12 {
+        for step in 0..40 {
             seq.push(90_000 + step);
-            for _ in 0..4 {
-                for k in 0..16 {
-                    seq.push(100 + k);
-                }
-            }
+            (0..4).for_each(|_| seq.extend(100..116));
         }
-        let (at, trig) = feed_all(&mut g, &seq).expect("drifting loop must trigger Rule B");
-        assert!(at >= WINDOW, "Rule B must wait for full 512-token window, fired at {at}");
+        let (at, trig) = fires(&seq).expect("a drifting loop must trigger Rule B");
+        assert!((WINDOW + DUP_SUSTAIN - 1..=WINDOW + DUP_SUSTAIN + 100).contains(&at), "{at}");
         assert_eq!((trig.period, trig.repeats), (0, 0));
         assert!(trig.window_dup >= 0.70, "dup={}", trig.window_dup);
+        // The same loop that ends before the limit, two times, with new reasoning between: no trigger.
+        let mut n = 0;
+        let ends = at - 64; // the window stays above 70% for a few tokens of new text
+        let mut recovered = seq[..ends].to_vec();
+        recovered.extend(fresh(&mut n, WINDOW));
+        recovered.extend(&seq[..ends]);
+        assert_eq!(fires(&recovered), None);
+    }
+
+    #[test]
+    fn stage_one_meets_every_exact_loop_before_stage_two() {
+        // tests/thinking_dry_torture_test.cpp proves 3p + 36 on the engine's sampler. The engine's min_matches is 3.
+        for p in MIN_VARIETY..=MAX_PERIOD {
+            let full_penalty = 3 * p + DRY_ALLOWED_LENGTH as usize + 5;
+            assert!(full_penalty < need(p), "period {p}");
+            assert!(full_penalty <= DRY_RANGE as usize, "period {p}");
+        }
     }
 
     #[test]
@@ -282,75 +358,68 @@ mod tests {
         let mut g = ThinkingLoopGuard::new();
         g.disable();
         assert!(g.is_disabled());
-        assert!(feed_all(&mut g, &vec![5; 1000]).is_none());
+        assert!(feed_all(&mut g, &[5; 5000]).is_none());
 
         let mut g2 = ThinkingLoopGuard::new();
-        assert!(feed_all(&mut g2, &vec![5; 80]).is_some());
+        assert!(feed_all(&mut g2, &[5; MIN_NARROW_SPAN]).is_some());
         assert!(g2.is_disabled());
-        assert!(feed_all(&mut g2, &vec![5; 1000]).is_none());
+        assert!(feed_all(&mut g2, &[5; 5000]).is_none());
+    }
+
+    /// Duplicate 16-grams of the last WINDOW tokens, counted again from the text. A narrow one never counts.
+    fn duplicates(tokens: &[i64]) -> usize {
+        let window = &tokens[tokens.len() - WINDOW..];
+        let wide = |g: &&[i64]| g.iter().collect::<std::collections::HashSet<_>>().len() >= MIN_VARIETY;
+        let grams: Vec<&[i64]> = window.windows(NGRAM_LEN).filter(wide).collect();
+        grams.len() - grams.iter().collect::<std::collections::HashSet<_>>().len()
     }
 
     proptest! {
+        #![proptest_config(ProptestConfig::with_cases(64))]
+
+        /// Random mixes of loops, near loops and new text. Each trigger is checked against the tokens themselves.
         #[test]
-        fn bounded_memory_determinism_and_disable_permanence(
-            tokens in prop::collection::vec(0i64..64, 0..1400),
-            disable_at in 0usize..1400,
+        fn a_trigger_is_always_a_real_loop(
+            parts in prop::collection::vec((1usize..300, 1usize..700, 0usize..60), 1..6),
         ) {
-            let mut g1 = ThinkingLoopGuard::new();
-            let mut g2 = ThinkingLoopGuard::new();
-            let mut fired = false;
-            for &tok in &tokens {
-                let r1 = g1.observe(tok);
-                let r2 = g2.observe(tok);
-                prop_assert_eq!(r1, r2);
-                prop_assert!(g1.unique_ngrams() <= WINDOW_NGRAMS);
-                if fired {
-                    prop_assert!(r1.is_none());
-                }
-                if r1.is_some() {
-                    fired = true;
-                    prop_assert!(g1.is_disabled());
+            let (mut tokens, mut n) = (vec![], 0);
+            for (period, count, noise) in parts {
+                for (i, tok) in cycle(period, count).into_iter().enumerate() {
+                    let new = noise > 0 && i % (noise + 1) == noise;
+                    tokens.push(if new { fresh(&mut n, 1)[0] } else { tok });
                 }
             }
-
-            let mut g3 = ThinkingLoopGuard::new();
-            for (i, &tok) in tokens.iter().enumerate() {
-                if i == disable_at {
-                    g3.disable();
+            let mut g = ThinkingLoopGuard::new();
+            let found = feed_all(&mut g, &tokens);
+            prop_assert!(g.unique_ngrams() <= WINDOW_NGRAMS);
+            if let Some((at, trig)) = found {
+                let seen = &tokens[..at];
+                if trig.period > 0 {
+                    let p = trig.period;
+                    prop_assert!(trig.repeats >= MIN_REPS);
+                    let span = &seen[at - need(p)..];
+                    prop_assert!(span.iter().zip(&span[p..]).all(|(a, b)| a == b));
+                } else {
+                    for back in [0, DUP_SUSTAIN / 2, DUP_SUSTAIN - 1] {
+                        prop_assert!(duplicates(&seen[..at - back]) * 100 >= DUP_THRESHOLD_PERCENT * WINDOW_NGRAMS);
+                    }
                 }
-                let r = g3.observe(tok);
-                if i >= disable_at {
-                    prop_assert!(r.is_none());
-                }
-                prop_assert!(g3.unique_ngrams() <= WINDOW_NGRAMS);
             }
         }
 
         #[test]
-        fn non_repeating_stream_never_triggers(len in 0usize..1500, offset in 0i64..100_000) {
+        fn a_loop_after_any_text_triggers_within_its_bound(
+            before in prop::collection::vec(0i64..64, 0..600),
+            period in 1usize..=MAX_PERIOD,
+        ) {
             let mut g = ThinkingLoopGuard::new();
-            for i in 0..len {
-                prop_assert!(g.observe(offset + i as i64).is_none());
-            }
-        }
-
-        #[test]
-        fn arbitrary_periodic_stream_always_triggers_in_bounded_tokens(period in 1usize..=256) {
-            let mut g = ThinkingLoopGuard::new();
-            let min_reps = if period <= 3 { MIN_SHORT_PERIOD_REPS } else { MIN_LONG_PERIOD_REPS };
-            let bound = MIN_EXACT_SPAN.max(period * min_reps);
-            let mut triggered_at = None;
-            for i in 0..bound {
-                if g.observe(10_000 + (i % period) as i64).is_some() {
-                    triggered_at = Some(i + 1);
-                    break;
+            for &tok in &before {
+                if g.observe(tok).is_some() {
+                    return Ok(());
                 }
             }
-            if bound < WINDOW {
-                prop_assert_eq!(triggered_at, Some(bound));
-            } else {
-                prop_assert!(triggered_at.is_some_and(|at| at <= bound));
-            }
+            let at = feed_all(&mut g, &cycle(period, need(period))).map(|(at, _)| at);
+            prop_assert!(at.is_some_and(|at| at <= need(period)));
         }
     }
 }

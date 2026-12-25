@@ -4,7 +4,6 @@ import itertools
 import json
 import random
 import re
-import shutil
 import sys
 import threading
 import types
@@ -17,9 +16,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import prime_data as data
 import prime_data_v2 as v2
 import prime_eval as cli
+import prime_grade as grade
 from test_prime_graders_v2 import box_task
 
-needs_sandbox = pytest.mark.skipif(not shutil.which("bwrap"), reason="Linux bubblewrap required")
+needs_sandbox = pytest.mark.skipif(not grade.sandbox_available(), reason="Linux bubblewrap userns sandbox required")
 needs_panel = pytest.mark.skipif(
     not (data.CACHE / "manifest-v2.json").exists(), reason="Run prime_eval.py prepare --panel v2"
 )

@@ -59,6 +59,7 @@ void BatchSpecDecoderT<E>::Open(uint64_t id, int slot, const crucible::ServeRequ
 #endif
   state.mtp_start = DraftWarmupStart(r.ids.size(), r.mtp_prefix);
   const auto held = std::exchange(held_.at(size_t(slot)), std::nullopt);
+  const bool restored_carry = std::exchange(restored_carry_.at(size_t(slot)), false);
   closed_.at(size_t(slot)).reset();
   if (kept) {
     state.mpos = kept->mpos;
@@ -80,9 +81,15 @@ void BatchSpecDecoderT<E>::Open(uint64_t id, int slot, const crucible::ServeRequ
     state.mpos = held->Mpos();
     state.have_carry = true;
     state.continued = true;
+  } else if (restored_carry && cached == r.ids.size()) {
+    // Whole-prompt End checkpoint resume: checkpoint_load / PointCopy already restored carry_[slot].
+    if (cached) engine_.ResetMtp();
+    state.origin = std::max(cached, state.mtp_start);
+    state.have_carry = true;
   } else {
     // A restored target-only prefix starts a fresh MTP warm-up, as RunGen does after a restore.
     if (cached) engine_.ResetMtp();
+    Zero(carry_[slot], kWide);
     state.origin = std::max(cached, state.mtp_start);
   }
   state.cached = cached;

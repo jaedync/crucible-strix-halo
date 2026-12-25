@@ -197,7 +197,8 @@ fn reasoning_alias_non_string_reasoning_names_field_and_index() {
 #[test]
 fn reasoning_alias_unsupported_fields_name_fields_sorted_and_index() {
     check_cm(r#"[{"role": "user", "content": "a"}, {"role": "assistant", "content": "b"}, {"role": "assistant", "content": "c", "zeta": 1, "foo": 2}]"#, Err(("messages[2] (assistant) has unsupported fields: foo, zeta. This role accepts: content, reasoning, reasoning_content, role, tool_calls.", Some("messages"), 400)));
-    check_cm(r#"[{"role": "user", "content": "a", "tool_calls": []}]"#, Err(("messages[0] (user) has unsupported fields: tool_calls. This role accepts: content, reasoning, reasoning_content, role.", Some("messages"), 400)));
+    // DISC-05: empty tool_calls: [] counts as absent; non-empty tool_calls on non-assistant still fails.
+    check_cm(r#"[{"role": "user", "content": "a", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "f", "arguments": "{}"}}]}]"#, Err(("messages[0] (user) has unsupported fields: tool_calls. This role accepts: content, reasoning, reasoning_content, role.", Some("messages"), 400)));
 }
 
 /// server/tests/test_reasoning_alias.py::ReasoningAliasTests::test_unsupported_field_with_unknown_role_omits_the_role
