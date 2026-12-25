@@ -376,10 +376,13 @@ def build(repo, host, **kw):
     if model not in sidecars.ABLITERATED_MODELS:
         values["abliterated"] = False  # a saved yes of another Flash-Next pack
     if model == sidecars.TRUNK_MODEL:
-        if kw.get("nemo_trunk") is None and not (
-            before == sidecars.TRUNK_MODEL and saved.get("nemo_trunk") in (sidecars.TRUNK_STOCK, sidecars.TRUNK_FULL)
-        ):
-            values["nemo_trunk"] = sidecars.TRUNK_FULL
+        if kw.get("nemo_trunk") is None:
+            # Keep stock for legacy config.json files (v0.52.0..v0.54.0) that lack nemo_trunk so start/doctor never break.
+            if saved and before == sidecars.TRUNK_MODEL:
+                if saved.get("nemo_trunk") != sidecars.TRUNK_FULL:
+                    values["nemo_trunk"] = sidecars.TRUNK_STOCK
+            else:
+                values["nemo_trunk"] = sidecars.TRUNK_FULL
     else:
         values["nemo_trunk"] = sidecars.TRUNK_STOCK
     layout = kw.get("layout")

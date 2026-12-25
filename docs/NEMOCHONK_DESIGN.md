@@ -204,7 +204,7 @@ Only committed rows appear in the logit API. An interrupted pass publishes zero 
 The draft uses the last committed row of its own slot.
 
 With multiple slots, default builds (`NEMOCHONK_PREFILL_16K=ON`) process up to 16,384 prompt rows when no other slot decodes.
-Configure with `-DNEMOCHONK_PREFILL_16K=OFF` for 4,096 rows, or add `-DNEMOCHONK_WIDE_PREFILL=ON` for 8,192 rows.
+Configure with `-DNEMOCHONK_PREFILL_16K=OFF` for 4,096 rows, or `-DNEMOCHONK_PREFILL_16K=OFF -DNEMOCHONK_WIDE_PREFILL=ON` for 8,192 rows.
 With an active decoder, it processes up to 512 rows. Exact mode limits both sizes to 256 rows.
 An interleaved command runs one decode pass before that chunk. It never interrupts a speculative update.
 
@@ -343,7 +343,7 @@ Prefix cache entries and live slot resume track `(offset, end, height, width, sh
 Follow-up turns reuse cached image KV without running the vision tower again, while distinct same-size images miss cleanly.
 
 In default mode (`CRUCIBLE_EXACT=0`), Pixtral self-attention uses BF16 WMMA for head dimension 128 when an image has at least 64 patches.
-It packs Q, K, and transposed V into recycled buffers inside the existing `528 MiB` vision scratch arena with no extra UMA allocation.
+It packs Q, K, and transposed V into recycled buffers inside the existing `672 MiB` (`704,692,224`-byte) vision scratch arena with no extra UMA allocation.
 Scores and online softmax stay in FP32, and unnormalized attention probabilities round to BF16 before the V product.
 `CRUCIBLE_EXACT=1`, other head dimensions, and images with fewer than 64 patches keep the original FP32 `VisionBidirectionalAttnKernel` path.
 

@@ -542,7 +542,7 @@ engine/model/nemochonk/weights.h	engine/model/nemochonk/weights.h	model/nemochon
 engine/model/nemochonk/ops.h	engine/model/nemochonk/ops.h	model/nemochonk	Wide residual, normalization, router and activation operations.	Tests: tests/nemochonk/.
 engine/model/nemochonk/model.h	engine/model/nemochonk/model.h	model/nemochonk	Forward and speculative state interface.	Tests: tests/nemochonk/.
 engine/model/nemochonk/forward.h	engine/model/nemochonk/forward.h	model/nemochonk	Shared text and MTP forward schedule.	Tests: tests/nemochonk/.
-engine/model/nemochonk/native_prefill_forward.h	engine/model/nemochonk/native_prefill_forward.h	model/nemochonk	Opt-in native BF16 Huffman and MXFP8 TileProduct prefill schedule and stream overlap.	Tests: tests/nemochonk/test_native_prefill.hip.
+engine/model/nemochonk/native_prefill_forward.h	engine/model/nemochonk/native_prefill_forward.h	model/nemochonk	Default native BF16 Huffman and MXFP8 TileProduct prefill schedule and stream overlap.	Tests: tests/nemochonk/test_native_prefill.hip.
 engine/model/nemochonk/batch_forward.h	engine/model/nemochonk/batch_forward.h	model/nemochonk	Batched draft, verification and commit across slots.	Tests: tests/nemochonk/.
 engine/model/nemochonk/batch_pass.h	engine/model/nemochonk/batch_pass.h	model/nemochonk	Row maps for packed decode and draft selection.	Tests: tests/nemochonk/.
 engine/model/nemochonk/batch_attention.h	engine/model/nemochonk/batch_attention.h	model/nemochonk	Per-row causal attention over independent KV caches.	Tests: tests/nemochonk/.

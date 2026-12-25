@@ -372,6 +372,34 @@ class TrunkTest(Sidecars):
         self.assertEqual(self.config()["nemo_trunk"], "full-k54")
         self.assertIn("--trunk", self.serve())
 
+    def test_legacy_nemochonk_config_without_nemo_trunk_preserves_stock(self):
+        # Fresh install defaults to full-k54.
+        self.assertEqual(self.build(model="nemochonk").nemo_trunk, "full-k54")
+
+        # Legacy v0.52.0..v0.54.0 config.json saved {"model": "nemochonk"} without a nemo_trunk key.
+        make_snapshot(hub_of({"HOME": str(self.t / "home")}), "nemochonk")
+        (self.repo / ".crucible").mkdir(exist_ok=True)
+        (self.repo / ".crucible/config.json").write_text(json.dumps({"model": "nemochonk", "no_state_dir": True}))
+        host = self.host()
+        s = self.build(host)
+        self.assertEqual(s.nemo_trunk, "stock")
+        self.assertFalse(s.full_trunk)
+        self.assertEqual(doctor.start_failures(host, s), [])
+        self.assertEqual(doctor.for_start(host, s, check_file=self.t / "legacy-check.json"), 0)
+        _, argv = launch.server_command(s)
+        self.assertNotIn("--trunk", argv)
+
+        # Interactive setup on the legacy config still prompts with default full-k54.
+        prompt = FakePrompt()
+        code, _, out = self.ask("--model", "nemochonk", prompt=prompt)
+        self.assertEqual(code, 0, out)
+        self.assertIn(options.TRUNK_QUESTION, prompt.asked)
+        self.assertEqual(self.config()["nemo_trunk"], "full-k54")
+
+        # Switching from "none" to "nemochonk" still defaults to full-k54.
+        (self.repo / ".crucible/config.json").write_text(json.dumps({"model": "none", "nemo_trunk": "stock"}))
+        self.assertEqual(self.build(model="nemochonk").nemo_trunk, "full-k54")
+
     def test_the_doctor_names_a_missing_or_short_trunk(self):
         self.assertEqual(self.setup("--yes", "--nemo-trunk", "full-k54")[0], 0)
         host = self.host()

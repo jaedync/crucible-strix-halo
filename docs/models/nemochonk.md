@@ -86,13 +86,17 @@ On a `96 GB` or `128 GB` Strix Halo host, this unified default fits with vision 
 To disable the `4,480 MiB` native prefill overlay on tight memory, set `CRUCIBLE_NEMO_TRUNK`:
 
 ```sh
-# With the full-k54 trunk:
+# With the full-k54 trunk (omit --trunk):
 CRUCIBLE_NEMO_TRUNK=~/models/exl3/NemoChonk-Nano-95B-A7B-EXL3-full-k54,native_prefill=off \
   ./crucible serve nemochonk
 
 # With the stock trunk:
 CRUCIBLE_NEMO_TRUNK=native_prefill=off ./crucible serve nemochonk
 ```
+
+CLI `--trunk` overrides `CRUCIBLE_NEMO_TRUNK`, so `.crucible/serve.sh` and `crucible-server.service` ignore `CRUCIBLE_NEMO_TRUNK` when `full-k54` is saved.
+To use `native_prefill=off` with setup or the service, switch to `--nemo-trunk stock` first and set `CRUCIBLE_NEMO_TRUNK=native_prefill=off`.
+To combine `full-k54` with `native_prefill=off`, run `./crucible serve nemochonk` without `--trunk` and pass `CRUCIBLE_NEMO_TRUNK=<dir>,native_prefill=off`.
 
 ### Abliterated mode (`--ablate`, `1.03 MB`, opt in)
 
