@@ -9,7 +9,7 @@ pub const PREFIXES: [&str; 3] =
     ["duplicate request field: ", "MTP cache allocation failed: ", "MTP cache initialization failed: "];
 
 /// KNOWN: the engine's fixed serve messages (sorted; generated from server/engine_messages.py v0.42.11).
-pub const KNOWN: [&str; 366] = [
+pub const KNOWN: [&str; 368] = [
     "--dflash is only supported on Qwen4 GPU builds",
     "--kv-cold-max-idle-seconds must be finite and nonnegative",
     "--kv-cold-max-idle-seconds needs idle contraction (--kv-idle-shrink-seconds above 0)",
@@ -145,6 +145,8 @@ pub const KNOWN: [&str; 366] = [
     "constraint_vocab: the tokenizer file is not JSON",
     "conversation-cache-exact-retry must be 0 or 1",
     "core parts need more than 8 rows",
+    "decode_checkpoint_interval must be 0 or a multiple of 64",
+    "decode_checkpoint_interval requires unified paged KV",
     "dflash requires a directory path",
     "distribution has no finite positive mass",
     "draft selection must contain comma-separated integers",

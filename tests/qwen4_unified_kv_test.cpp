@@ -1021,6 +1021,7 @@ void TestTheAnswerOfARoutedThoughtKeepsItsPagesPrivate() {
     engine.prefill_rows = 64;
     BatchSession<PooledMockEngine> session(engine, 1);
     session.SetUnifiedKvPool(&ctrl);
+    session.SetDecodeCheckpointInterval(kKvPageTokens);
     const auto phases = [&](ServeRequest request, bool thinking, int end) {
       request.think_moe_top_k = experts;
       request.in_thinking = thinking;
@@ -1224,6 +1225,7 @@ void TestC3SpeculativeReplaySkipsRecurrentCheckpointSave() {
   BatchSession<PooledMockEngine> session(engine, 2);
   session.SetSpecHooks(hooks);
   session.SetUnifiedKvPool(&ctrl);
+  session.SetDecodeCheckpointInterval(kKvPageTokens);
 
   ServeRequest req;
   req.ids = MakeTokens(10, 62);  // 62 tokens; 2 accepted tokens in SpecStep land right on 64!
@@ -1508,6 +1510,7 @@ void TestH3OpenThrowRollsBackKvPoolSlot() {
   BatchSession<PooledMockEngine> session(engine, 2);
   session.SetSpecHooks(hooks);
   session.SetUnifiedKvPool(&ctrl);
+  session.SetDecodeCheckpointInterval(kKvPageTokens);
 
   ServeRequest req;
   req.ids = MakeTokens(10, 128);
@@ -3660,6 +3663,7 @@ static void TestSpeculativeDecodeBoundaryAndTurnEndCheckpointReuse() {
   BatchSession<FoldingMockEngine> session(engine, 2);
   session.SetSpecHooks(hooks);
   session.SetUnifiedKvPool(&ctrl);
+  session.SetDecodeCheckpointInterval(kKvPageTokens);
 
   ServeRequest turn1;
   turn1.ids = MakeTokens(10, 125);
@@ -3727,6 +3731,222 @@ static void TestSpeculativeDecodeBoundaryAndTurnEndCheckpointReuse() {
   std::printf("PASS TestSpeculativeDecodeBoundaryAndTurnEndCheckpointReuse\n");
 }
 
+// Regression: mid-decode recurrent checkpoints must default to a 512-token stride so short and medium
+// speculative decode turns do not stall the GPU with synchronous 95 MB host copies on every 64-token page,
+// while still saving at 512-token decode boundaries and once at turn end when completing a tail page.
+static void TestDefaultDecodeCheckpointStrideSkipsIntermediatePages() {
+  const size_t pend_bytes = sizeof(float) * size_t(kGdnHeads) * size_t(kMaxRows) * size_t(kGdnPendFloats);
+  const FixedStateSlabPlan plan = PlanFixedStateSlab({0}, pend_bytes);
+  constexpr size_t kPageBytes = 64 * 128;
+
+  struct SlotModel {
+    RetainedPrefix retained;
+    std::vector<int> hist;
+    std::vector<uint8_t> slab;
+  };
+  class CountingFoldSlab final : public QsaKvSlabBackend {
+   public:
+    CountingFoldSlab(size_t page_bytes, const FixedStateSlabPlan& plan)
+        : page_bytes_(page_bytes), plan_(plan), slot_{{}, {}, std::vector<uint8_t>(plan.total_bytes, 0)} {}
+    void ConfigureDynamic(uint32_t pps, uint32_t init_s, uint32_t max_s, int max_slots) override {
+      pps_ = pps;
+      max_segs_ = max_s;
+      overflow_.assign(size_t(max_slots), std::vector<uint8_t>(page_bytes_, 0));
+      segs_.clear();
+      for (uint32_t s = 0; s < init_s; ++s) CHECK(TryAllocateKvSegment(s));
+    }
+    bool TryAllocateKvSegment(uint32_t seg_id) override {
+      if (seg_id >= max_segs_ || segs_.contains(seg_id)) return false;
+      segs_[seg_id] = std::vector<std::vector<uint8_t>>(pps_, std::vector<uint8_t>(page_bytes_, 0));
+      return true;
+    }
+    void FreeKvSegment(uint32_t seg_id) override { segs_.erase(seg_id); }
+    void BindSlotPages(int, std::span<const int32_t>, bool) override {}
+    void CopyPageRows(int32_t, int, int32_t, int, int) override {}
+    void CopyFromOverflow(int32_t, int, int) override {}
+    void ExtractKvPage(int32_t, uint8_t* dst) override { std::memset(dst, 0, page_bytes_); }
+    void RestoreKvPage(int32_t, const uint8_t*) override {}
+    bool SupportsPendingCheckpointFold() const noexcept override { return true; }
+    bool SaveRecurrentCheckpoint(int, uint8_t* dst) override { return SaveRecurrentCheckpointAtPos(0, dst, 0); }
+    bool SaveRecurrentCheckpointAtPos(int, uint8_t* dst, size_t token_pos) override {
+      const int fold_rows = PendingGdnFoldRowsForCheckpoint(slot_.retained.Fields(), slot_.hist.size(), token_pos, kMaxRows);
+      if (fold_rows < 0) return false;
+      std::memcpy(dst, slot_.slab.data(), plan_.total_bytes);
+      saved_positions.push_back(token_pos);
+      return true;
+    }
+    void RestoreRecurrentCheckpoint(int, const uint8_t*) override {}
+    void Synchronize() override {}
+    SlotModel slot_;
+    std::vector<size_t> saved_positions;
+   private:
+    size_t page_bytes_ = 0;
+    FixedStateSlabPlan plan_;
+    uint32_t pps_ = 0, max_segs_ = 0;
+    std::map<uint32_t, std::vector<std::vector<uint8_t>>> segs_;
+    std::vector<std::vector<uint8_t>> overflow_;
+  };
+
+  CountingFoldSlab slab(kPageBytes, plan);
+  struct StrideMockEngine : MockEngine {
+    CountingFoldSlab* slab_ptr = nullptr;
+    void Reset() {
+      MockEngine::Reset();
+      slab_ptr->slot_.retained.Reset();
+      slab_ptr->slot_.hist.clear();
+    }
+    void RestorePagedPrefixState(int slot, std::span<const int> prefix) {
+      histories[slot].assign(prefix.begin(), prefix.end());
+      slab_ptr->slot_.hist.assign(prefix.begin(), prefix.end());
+      CHECK(RetainedPrefix::FromFields({prefix.size(), prefix.size(), prefix.size(), 0}, slab_ptr->slot_.retained));
+    }
+    std::vector<int> Prefill(const int* ids, int rows, const std::string& dump, bool predict,
+                             const PrefillBetween* between = nullptr, int keep = 0) {
+      CHECK(slab_ptr->slot_.retained.Forward(rows, 0, rows).empty());
+      slab_ptr->slot_.hist.insert(slab_ptr->slot_.hist.end(), ids, ids + rows);
+      return MockEngine::Prefill(ids, rows, dump, predict, between, keep);
+    }
+  };
+
+  QsaKvPoolOptions opts;
+  opts.max_slots = 1;
+  opts.pages_per_segment = 64;
+  opts.min_segments = 1;
+  opts.max_segments = 1;
+  opts.page_payload_bytes = opts.page_budget_bytes = kPageBytes;
+  opts.recurrent_checkpoint_bytes = plan.total_bytes;
+  opts.cache_budget_bytes = 32 * plan.total_bytes;
+  QsaUnifiedKvController ctrl(slab, opts);
+
+  StrideMockEngine engine;
+  engine.slab_ptr = &slab;
+  engine.context = 2048;
+  engine.prefill_rows = 512;
+
+  int current_replay = 0;
+  int step_num = 0;
+  BatchSpecHooks hooks;
+  hooks.check = [](const ServeRequest&) { return std::string{}; };
+  hooks.open = [&](uint64_t, int, const ServeRequest&, size_t) { current_replay = 0; step_num = 0; };
+  hooks.chunk = [](uint64_t, size_t, int, bool) {};
+  hooks.first = [](uint64_t, int) {};
+  hooks.step = [&](uint64_t, int last, size_t, uint64_t) -> std::vector<int> {
+    // 4 tokens/step from 74 until base == 574, then final step emits 2 tokens ending in EOS to complete tail page 576.
+    ++step_num;
+    const size_t base = slab.slot_.hist.size();
+    const bool finishing = (base >= 574);
+    const std::vector<int> emitted = finishing ? std::vector<int>{998, 248044}
+                                               : std::vector<int>{2000 + step_num * 4, 2001 + step_num * 4,
+                                                                  2002 + step_num * 4, 2003 + step_num * 4};
+    const int R = int(emitted.size()) + 1;
+    CHECK(slab.slot_.retained.Forward(R, current_replay, /*commit=*/1).empty());
+    slab.slot_.hist.push_back(last);
+    for (size_t i = 0; i + 1 < emitted.size(); ++i) slab.slot_.hist.push_back(emitted[i]);
+    while (slab.slot_.hist.size() < base + size_t(R)) slab.slot_.hist.push_back(7777);
+    const size_t accepted = emitted.size() - 1;
+    CHECK(slab.slot_.retained.Truncate(base + accepted + 1).empty());
+    slab.slot_.hist.resize(base + accepted + 1);
+    current_replay = int(accepted);
+    return emitted;
+  };
+  hooks.counts = [](uint64_t) { return BatchDraftCounts{4, 3, 1}; };
+  hooks.replay = [&](uint64_t) -> int { return current_replay; };
+  hooks.close = [](uint64_t) {};
+
+  BatchSession<StrideMockEngine> session(engine, 1);
+  session.SetSpecHooks(hooks);
+  session.SetUnifiedKvPool(&ctrl);
+
+  ServeRequest req;
+  req.ids = MakeTokens(10, 74);  // 64+10 (>8 tail): prefill saves 64; decode skips 128..448, saves 512, turn-end 576
+  req.max_tokens = 600;
+  req.spec = 4;
+  req.stop_ids = {248044};
+  req.cache_control = "auto";
+  CHECK(!session.Open(1, req, /*deferred=*/false).empty());
+  bool done = false;
+  while (!done) {
+    for (const auto& ev : session.SpecStep(1)) if (ev.done) done = true;
+  }
+  CHECK(slab.saved_positions == (std::vector<size_t>{64, 512, 576}));
+
+  // SetDecodeCheckpointInterval(0) disables mid-decode saves (skips 512) while still saving at turn end (576).
+  slab.saved_positions.clear();
+  session.SetDecodeCheckpointInterval(0);
+  ServeRequest req2 = req;
+  req2.ids = MakeTokens(5000, 74);
+  CHECK(!session.Open(2, req2, /*deferred=*/false).empty());
+  done = false;
+  while (!done) {
+    for (const auto& ev : session.SpecStep(2)) if (ev.done) done = true;
+  }
+  CHECK(slab.saved_positions == (std::vector<size_t>{64, 576}));
+
+  // Property check: randomized speculative step widths (1..7 tokens/step) crossing 512 and 1024
+  // under default stride must save ONLY at prompt boundary, 512, 1024, and optional turn-end page.
+  session.SetDecodeCheckpointInterval(BatchSession<StrideMockEngine>::kDefaultDecodeCheckpointInterval);
+  uint64_t rng = 0x5120640123456789ull;
+  for (int trial = 0; trial < 8; ++trial) {
+    slab.saved_positions.clear();
+    const size_t prompt_len = 74 + size_t(trial * 7);
+    const size_t target_end = 1090 + size_t(trial * 13);
+    hooks.step = [&](uint64_t, int last, size_t, uint64_t) -> std::vector<int> {
+      ++step_num;
+      const size_t base = slab.slot_.hist.size();
+      rng = rng * 6364136223846793005ull + 1442695040888963407ull;
+      const size_t width = 1u + size_t((rng >> 33) % 7u);
+      std::vector<int> emitted;
+      if (base + width >= target_end) {
+        const size_t rem = std::min<size_t>(7u, target_end > base ? (target_end - base) : 1u);
+        for (size_t i = 0; i + 1 < rem; ++i) emitted.push_back(3000 + step_num * 8 + int(i));
+        emitted.push_back(248044);
+      } else {
+        for (size_t i = 0; i < width; ++i) emitted.push_back(3000 + step_num * 8 + int(i));
+      }
+      const int R = int(emitted.size()) + 1;
+      CHECK(slab.slot_.retained.Forward(R, current_replay, /*commit=*/1).empty());
+      slab.slot_.hist.push_back(last);
+      for (size_t i = 0; i + 1 < emitted.size(); ++i) slab.slot_.hist.push_back(emitted[i]);
+      while (slab.slot_.hist.size() < base + size_t(R)) slab.slot_.hist.push_back(7777);
+      const size_t accepted = emitted.size() - 1;
+      CHECK(slab.slot_.retained.Truncate(base + accepted + 1).empty());
+      slab.slot_.hist.resize(base + accepted + 1);
+      current_replay = int(accepted);
+      return emitted;
+    };
+    session.SetSpecHooks(hooks);
+    ServeRequest preq = req;
+    preq.ids = MakeTokens(10000 + trial * 2000, prompt_len);
+    preq.max_tokens = 1200;
+    CHECK(!session.Open(uint64_t(10 + trial), preq, /*deferred=*/false).empty());
+    bool pdone = false;
+    while (!pdone) {
+      for (const auto& ev : session.SpecStep(uint64_t(10 + trial))) if (ev.done) pdone = true;
+    }
+    const size_t prompt_page = (prompt_len / kKvPageTokens) * kKvPageTokens;
+    CHECK(!slab.saved_positions.empty() && slab.saved_positions.front() == prompt_page);
+    bool saw_512 = false, saw_1024 = false;
+    for (size_t idx = 1; idx < slab.saved_positions.size(); ++idx) {
+      const size_t pos = slab.saved_positions[idx];
+      if (pos == 512u) saw_512 = true;
+      if (pos == 1024u) saw_1024 = true;
+      CHECK(pos == 512u || pos == 1024u ||
+            (idx + 1 == slab.saved_positions.size() && pos > 1024u && (pos % kKvPageTokens) == 0));
+    }
+    CHECK(saw_512 && saw_1024);
+  }
+
+  // Non-multiple of 64 must throw invalid_argument.
+  bool threw = false;
+  try {
+    session.SetDecodeCheckpointInterval(65);
+  } catch (const std::invalid_argument&) {
+    threw = true;
+  }
+  CHECK(threw);
+  std::printf("PASS TestDefaultDecodeCheckpointStrideSkipsIntermediatePages\n");
+}
+
 int main() {
   TestRestoreFailureRollsBack();
   TestPartialDiskSnapshot();
@@ -3789,6 +4009,7 @@ int main() {
   TestFixedSlabPendingGdnHostFoldParity();
   GdnHostFold::UseVector() = true;
   TestSpeculativeDecodeBoundaryAndTurnEndCheckpointReuse();
+  TestDefaultDecodeCheckpointStrideSkipsIntermediatePages();
   std::printf("ALL qwen4_unified_kv_test PASSED\n");
   return 0;
 }
