@@ -168,9 +168,13 @@ def template_args(name):
 # Kernels with one caller in a prompt pass: name -> (stage, bucket).
 SINGLE = {
     "ScanWholeHead512": ("gdp_scan", "scan"),
+    "ScanUnits": ("gdp_scan", "scan"),
     "LogitPanelBf16": ("gdp_logits", "tile"),
     "PackedW1": ("moe_w1", "experts"),
     "PackedW2Bf16Kernel": ("moe_w2", "experts"),
+    "ExpertFirstKernel": ("moe_w1", "experts"),
+    "SparseSecondKernel": ("moe_w2", "experts"),
+    "RouteRows": ("moe_route", "experts"),
     "PrefillMixNormPanelKernel": ("moe_mix", "experts"),
     "GroupInput": ("moe_group", "experts"),
     "ExpandHuffmanTile": ("expand_huffman", "expand"),
@@ -193,6 +197,16 @@ BY_PRODUCER = {"gdp_scan": ("gdp_out", 1536), "moe_mix": ("moe_up", 768), "dense
 FIXED_FLOP = {  # for each row: 10 routes of 768 x 4096, and the 96 logits of the GDP scan
     "moe_w1": 2 * 10 * 768 * 4096, "moe_w2": 2 * 10 * 768 * 4096, "gdp_logits": 2 * 96 * 3072,
 }
+# One launch for the pairs of tiles and one for the single tiles share the rows of a layer. Each gets half of the FLOP,
+# so the total of the stage is right.
+LAUNCHES = {"ExpertFirstKernel": 2, "SparseSecondKernel": 2}
+
+
+def product_rows(name):
+    """Rows of one TileProduct workgroup. native_tile::TileProduct has 256, and its first argument is the output kind."""
+    if "256" in name or "native_tile::TileProduct" in name:
+        return 256
+    return int(template_args(name)[0])
 
 
 def classify(dispatches, rows):
@@ -201,8 +215,7 @@ def classify(dispatches, rows):
     for d in dispatches:
         kernel = short_name(d.name)
         if kernel.startswith("TileProduct"):
-            tile_rows = 256 if "256" in kernel else int(template_args(d.name)[0])
-            columns = d.grid // d.wg * tile_rows // rows * 128
+            columns = d.grid // d.wg * product_rows(d.name) // rows * 128
             stage, k = BY_COLUMNS.get(columns, (None, 0))
             if columns == 3072:
                 stage, k = BY_PRODUCER.get(producer, ("tile_3072", 0))
@@ -211,7 +224,7 @@ def classify(dispatches, rows):
             out.append(Stage(d, kernel, stage or f"tile_{columns}", "tile", 2 * rows * columns * k))
         elif kernel in SINGLE:
             stage, bucket = SINGLE[kernel]
-            out.append(Stage(d, kernel, stage, bucket, FIXED_FLOP.get(stage, 0) * rows))
+            out.append(Stage(d, kernel, stage, bucket, FIXED_FLOP.get(stage, 0) * rows // LAUNCHES.get(kernel, 1)))
         else:
             stage, bucket = next(((s, b) for p, s, b in FAMILIES if p.search(kernel)), (kernel, "other"))
             out.append(Stage(d, kernel, stage, bucket))

@@ -65,6 +65,29 @@ def test_stages_of_the_shared_tile_kernel_follow_their_producer():
     assert got[10].flop == 2 * rows * 3072 * 12288
 
 
+def test_stages_of_the_native_tile_and_expert_kernels():
+    rows = 8192
+    tile = f"void {NS}native_tile::TileProduct<({NS}native_tile::Out)2, false, unsigned short>(unsigned short const*)"
+    qkv = f"void {NS}native_tile::TileProduct<({NS}native_tile::Out)3, false, float>(unsigned short const*)"
+    scan = f"void {NS}native_scan::ring_detail::ScanUnits<true>(int)"
+    first = [f"void {NS}native_experts::ExpertFirstKernel<{n}>({NS}native_experts::Experts)" for n in (2, 1)]
+    second = [f"void {NS}native_experts::SparseSecondKernel<{n}>({NS}native_experts::Experts)" for n in (32, 16)]
+    run = [
+        dispatch(tile, 32 * 144, 256), dispatch(scan, 96, 128), dispatch(tile, 32 * 24, 256),
+        dispatch(qkv, 32 * 36, 256), dispatch(tile, 32 * 24, 256),
+        dispatch(f"{NS}native_route::RouteRows(float const*)", 64, 128),
+        *(dispatch(name, 1000, 256) for name in first + second),
+        dispatch(MIX, 1024, 256), dispatch(tile, 32 * 24, 256),
+    ]
+    got = rp.classify(run, rows)
+    assert [s.stage for s in got] == ["gdp_in", "gdp_scan", "gdp_out", "dsa_qkv", "dsa_out", "moe_route", "moe_w1",
+                                      "moe_w1", "moe_w2", "moe_w2", "moe_mix", "moe_up"]
+    assert got[0].flop == 2 * rows * 18432 * 3072
+    routed = 2 * rows * 10 * 768 * 4096
+    assert sum(s.flop for s in got if s.stage == "moe_w1") == routed
+    assert sum(s.flop for s in got if s.stage == "moe_w2") == routed
+
+
 def test_unknown_kernel_keeps_its_time_in_other():
     s = rp.classify([dispatch("void foo::Bar<3>(int)", 4, 64)], 8192)[0]
     assert (s.stage, s.bucket, s.flop) == ("Bar", "other", 0)
