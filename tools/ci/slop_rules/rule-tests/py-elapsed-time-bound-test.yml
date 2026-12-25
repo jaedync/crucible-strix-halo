@@ -11,6 +11,15 @@ valid:
     assert 0 < elapsed
   - |
     self.assertLess(time.time(), deadline)
+  - |
+    while not ready():
+        assert time.monotonic() - t0 < 30.0
+        time.sleep(0.05)
+  - |
+    for _ in range(100):
+        assert elapsed < 30.0
+        if done():
+            break
 invalid:
   - |
     assert time.monotonic() - start < 5.0

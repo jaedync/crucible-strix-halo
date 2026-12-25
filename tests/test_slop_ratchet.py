@@ -105,6 +105,76 @@ class SlopRatchetLogicTests(unittest.TestCase):
         self.assertIn("b.py:7: pass", regressions[0])
         self.assertEqual(improvements, ["rs-prod-unwrap: 3 -> 1 (-2)"])
 
+    def test_net_zero_cross_file_shift_fails_ratchet_and_update(self) -> None:
+        baseline = {
+            "config_sha256": "cfg1",
+            "rule_hashes": {"py-except-pass": "h1"},
+            "rules": {"py-except-pass": {"count": 2, "files": {"a.py": 2}}},
+        }
+        rules = {"py-except-pass": sr.RuleMeta("py-except-pass", "python", "f", "h1", Path("r.yml"))}
+        # Net total stays 2, but b.py gained 1 new site while a.py dropped 1 -> must fail!
+        scan_shift = sr.ScanData(
+            counts={"py-except-pass": 2},
+            files={"py-except-pass": {"a.py": 1, "b.py": 1}},
+            sites={"py-except-pass": [sr.Site("a.py", 4, "pass"), sr.Site("b.py", 9, "pass")]},
+        )
+        regressions, improvements = sr.check_counts(scan_shift, baseline)
+        self.assertEqual(len(regressions), 1)
+        self.assertIn("b.py:9: pass", regressions[0])
+        self.assertEqual(improvements, [])
+        self.assertTrue(sr.validate_update_allowed("cfg1", rules, scan_shift, baseline, allow_increase=False))
+        self.assertEqual(sr.validate_update_allowed("cfg1", rules, scan_shift, baseline, allow_increase=True), [])
+
+    def test_new_rule_with_nonzero_sites_requires_allow_increase(self) -> None:
+        rules = {
+            "r1": sr.RuleMeta("r1", "python", "f", "h1", Path("r1.yml")),
+            "r_new": sr.RuleMeta("r_new", "python", "f", "h2", Path("r_new.yml")),
+        }
+        existing = {
+            "config_sha256": "cfg1",
+            "rule_hashes": {"r1": "h1"},
+            "rules": {"r1": {"count": 0, "files": {}}},
+        }
+        scan_nz = sr.ScanData(
+            counts={"r1": 0, "r_new": 3},
+            files={"r1": {}, "r_new": {"x.py": 3}},
+            sites={"r1": [], "r_new": []},
+        )
+        self.assertTrue(sr.validate_update_allowed("cfg1", rules, scan_nz, existing, allow_increase=False))
+        self.assertEqual(sr.validate_update_allowed("cfg1", rules, scan_nz, existing, allow_increase=True), [])
+
+    def test_explicit_ast_grep_bin_resolves_bare_name_and_rejects_broken_override(self) -> None:
+        with mock.patch.dict(os.environ, {"AST_GREP_BIN": "/no/such/ast-grep-binary"}):
+            with self.assertRaisesRegex(RuntimeError, "AST_GREP_BIN"):
+                sr.find_ast_grep()
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                rc = sr.main(["--check", "--allow-missing"])
+            self.assertEqual(rc, 2)
+            self.assertIn("AST_GREP_BIN", err.getvalue())
+
+        with mock.patch.dict(os.environ, {"AST_GREP_BIN": "ast-grep"}):
+            with mock.patch.object(sr.shutil, "which", return_value="/mock/bin/ast-grep"):
+                with mock.patch.object(sr, "_probe_ast_grep_binary", return_value=("/mock/bin/ast-grep", "0.51.1")):
+                    self.assertEqual(sr.find_ast_grep(), ("/mock/bin/ast-grep", "0.51.1"))
+
+    def test_scan_repository_accepts_exit_1_with_json_matches_from_error_severity_rule(self) -> None:
+        payload = json.dumps({"ruleId": "r1", "file": "a.py", "range": {"start": {"line": 2}}, "text": "pass"}) + "\n"
+        fake = subprocess.CompletedProcess(args=["ast-grep"], returncode=1, stdout=payload, stderr="")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            with mock.patch.object(sr.subprocess, "run", return_value=fake):
+                scan = sr.scan_repository("/bin/ast-grep", root / "sgconfig.yml", root, {"r1"}, tracked_only=False)
+            self.assertEqual(scan.counts["r1"], 1)
+            self.assertEqual(scan.files["r1"], {"a.py": 1})
+
+        fake_crash = subprocess.CompletedProcess(args=["ast-grep"], returncode=1, stdout="", stderr="config error")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            with mock.patch.object(sr.subprocess, "run", return_value=fake_crash):
+                with self.assertRaisesRegex(RuntimeError, "ast-grep scan failed"):
+                    sr.scan_repository("/bin/ast-grep", root / "sgconfig.yml", root, {"r1"}, tracked_only=False)
+
     def test_update_guard_refuses_increase_or_edit_without_flag_and_allows_drop(self) -> None:
         rules = {"r1": sr.RuleMeta("r1", "python", "f", "h1", Path("r1.yml"))}
         existing = {

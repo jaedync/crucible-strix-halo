@@ -6,6 +6,11 @@ valid:
         unsafe { do_ffi(); }
     }
   - |
+    pub fn ok_title_case() {
+        // Safety: pointer is valid for the duration of the call.
+        unsafe { do_ffi(); }
+    }
+  - |
     pub fn ok_stmt_above() {
         // SAFETY: zeroed POD struct is valid for libc::stat.
         let st: Stat = unsafe { std::mem::zeroed() };
@@ -25,6 +30,14 @@ valid:
             unsafe { do_ffi(); }
         }
     }
+  - |
+    #[cfg(test)]
+    impl Dummy {
+        fn helper_unsafe(&self) -> i32 { unsafe { 1 } }
+    }
+  - |
+    #[cfg(any(test, feature = "test-utils"))]
+    fn shared_unsafe() -> i32 { unsafe { 1 } }
 invalid:
   - |
     pub fn bad_bare() {

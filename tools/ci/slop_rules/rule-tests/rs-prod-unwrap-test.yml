@@ -18,6 +18,14 @@ valid:
     }
   - |
     #[cfg(test)]
+    impl Dummy {
+        fn helper(&self) -> i32 { Some(1).unwrap() }
+    }
+  - |
+    #[cfg(any(test, feature = "test-utils"))]
+    fn shared_test_helper() -> i32 { Some(1).unwrap() }
+  - |
+    #[cfg(test)]
     #[allow(dead_code)]
     mod extra_tests {
         #[test]

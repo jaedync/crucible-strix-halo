@@ -9,10 +9,11 @@ metadata:
   overlap: { clippy: [] }
 rule:
   kind: macro_invocation
-  regex: '^(debug_)?assert!\s*\([^;]*(\b[\w.]+\.elapsed\(\)(\.as_(secs|secs_f64|secs_f32|millis|micros|nanos)\(\))?|\b(elapsed|took|waited))\s*<=?'
+  regex: '^(debug_)?assert!\s*\([^;,"]*(\b[\w.]+\.elapsed\(\)(\.as_(secs|secs_f64|secs_f32|millis|micros|nanos)\(\))?|\b(elapsed|took|waited))\s*<=?'
   not:
     inside:
       stopBy: end
       any:
         - kind: while_expression
         - kind: loop_expression
+        - kind: for_expression

@@ -22,14 +22,28 @@ ignores:
   - "**/testkit.rs"
 rule:
   kind: call_expression
-  has:
-    field: function
-    regex: '^(::)?(std::)?process::exit$'
+  any:
+    - has:
+        field: function
+        regex: '^(::)?(std::)?process::exit$'
+    - all:
+        - has:
+            field: function
+            regex: '^exit$'
+        - inside:
+            stopBy: end
+            kind: source_file
+            has:
+              stopBy: end
+              kind: use_declaration
+              regex: 'process::(\{[^}]*\bexit\b|exit\b|\*)'
   not:
     any:
       - inside:
           stopBy: end
-          kind: mod_item
+          any:
+            - kind: mod_item
+            - kind: impl_item
           follows:
             stopBy:
               not:
@@ -38,7 +52,7 @@ rule:
                   - kind: line_comment
                   - kind: block_comment
             kind: attribute_item
-            regex: '^#\[cfg\s*\(\s*(test|all\([^)]*\btest\b[^)]*\))\s*\)\]$'
+            regex: '^#\[cfg\s*\(\s*(test|(all|any)\([^)]*\btest\b[^)]*\))\s*\)\]$'
       - inside:
           stopBy: end
           kind: function_item
@@ -50,4 +64,4 @@ rule:
                   - kind: line_comment
                   - kind: block_comment
             kind: attribute_item
-            regex: '^#\[(test|cfg\s*\(\s*(test|all\([^)]*\btest\b[^)]*\))\s*\))\]$'
+            regex: '^#\[(([\w:]+::)?test|cfg\s*\(\s*(test|(all|any)\([^)]*\btest\b[^)]*\))\s*\))\]$'

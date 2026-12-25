@@ -24,3 +24,9 @@ rule:
                 - { kind: parenthesized_expression, regex: '^\(\s*(time\.)?(monotonic|perf_counter|time)\(\)\s*-' }
                 - { kind: identifier, regex: '^(elapsed|took|waited|elapsed_s|elapsed_ms)$' }
                 - { kind: subscript, regex: '\[["''](elapsed|elapsed_s|elapsed_ms|took|waited)["'']\]$' }
+  not:
+    inside:
+      stopBy: end
+      any:
+        - kind: while_statement
+        - kind: for_statement

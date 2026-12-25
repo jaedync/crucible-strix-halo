@@ -11,14 +11,28 @@ ignores:
   - "**/bench/**"
   - "**/third_party/**"
 rule:
-  kind: call_expression
+  kind: binary_expression
   all:
     - has:
-        field: function
-        regex: '^assert$'
+        field: operator
+        regex: '^<=?$'
     - has:
-        field: arguments
-        regex: '(\b(MsSince|ElapsedMs|ms|elapsed|took|waited)\b[^<>=;]*|duration_cast<[^>]+>\([^)]*\)(\.count\(\))?)\s*<=?'
+        field: left
+        any:
+          - kind: identifier
+            regex: '^(ms|elapsed|took|waited|elapsed_ms|elapsed_us|elapsed_s)$'
+          - kind: call_expression
+            has:
+              field: function
+              regex: '^(MsSince|ElapsedMs|ms)$'
+          - kind: call_expression
+            regex: 'duration_cast<[^>]+>\([^)]*-[^)]*\)'
+    - inside:
+        stopBy: end
+        kind: call_expression
+        has:
+          field: function
+          regex: '^assert$'
   not:
     inside:
       stopBy: end

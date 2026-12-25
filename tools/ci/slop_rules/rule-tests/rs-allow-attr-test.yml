@@ -4,12 +4,30 @@ valid:
     #[derive(Debug)]
     pub struct Config { pub x: usize }
   - |
+    #[test]
+    #[allow(clippy::float_cmp)]
+    fn standalone_test_with_allow() { assert_eq!(1.0, 1.0); }
+  - |
+    #[allow(clippy::float_cmp)]
+    #[test]
+    fn standalone_test_allow_before_test() { assert_eq!(1.0, 1.0); }
+  - |
     #[cfg(test)]
     mod tests {
         #[allow(dead_code)]
         #[expect(clippy::result_large_err)]
         fn helper() {}
     }
+  - |
+    #[cfg(test)]
+    impl Dummy {
+        #[allow(dead_code)]
+        fn helper(&self) {}
+    }
+  - |
+    #[cfg(any(test, feature = "test-utils"))]
+    #[allow(dead_code)]
+    fn shared_test_helper() {}
   - |
     #[cfg(test)]
     #[allow(unused_imports)]

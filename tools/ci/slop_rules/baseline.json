@@ -5,22 +5,22 @@
   "rule_hashes": {
     "cpp-diag-ignore": "9a662c2b13a14775a5aee8054ae65926d0068131991e55908eedddec06523de8",
     "cpp-direct-exit": "895edc1219eff4557a21cff1e037ced6376f1d1e4c5434a82e502ae264a164c2",
-    "cpp-elapsed-time-bound": "072b6a643e08c39373fc26d2f51d1b3f07d73690a9124fdccd656724e6e25c2d",
+    "cpp-elapsed-time-bound": "bcf52e024ffc34a5bd111842985f8c24044f8980f306c47fe20f34abe83f9369",
     "cpp-empty-catch": "4b1c40129896320f5001cd27699986e10f25f620674a71f52de4c9488ac8a10b",
     "cpp-sleep-wait": "8e35c8a25f028a4747c4cf4db7bb2c401ca7d22e340e96cd1b56f653b641dc58",
-    "cpp-unchecked-hip-call": "b76a68b6151eaca7fcfece3d9fce321ebf5ccdc9e79118813e13dec1a1122bdf",
-    "py-elapsed-time-bound": "d9b936e269c37c0b60f72d5ebe0d4c6085ba8e69756983a30cc16377097d0787",
+    "cpp-unchecked-hip-call": "f55c0ffa1fb842e9b03614d42e96b67b208f6c7a89e32c73adf9d8a71e3ccfcc",
+    "py-elapsed-time-bound": "9867f0b1635dab9126bc09d496a94747cc815009ef0e370bb79676bd44f504f3",
     "py-except-pass": "b7643f2c847a790f0f52e575f99a987555622d4c20490a3c7cba12d5f5492a5c",
     "py-noqa": "adadfad7817e3ae52e5dda36a69e8829198070bb3d52825f00d52c2627c32888",
     "py-sleep-wait": "a4d8186293548244897d81943e9029d2d0f63b147f2e3a81a6f1227a890e3863",
     "py-type-ignore": "6522bc1383df329a196068fafe82cbeaca2399f0fad824e6e9bff4a2eb2a0fd4",
-    "rs-allow-attr": "0b13b7e423fe2730e5c57be2a28e41a007369ba2a35637b465a2b94fe8495b6d",
+    "rs-allow-attr": "d5a0a601f2be25e7f793d11e6bb4ebc410cee96069c59b9986ab1f04f5858319",
     "rs-ast-grep-ignore": "192dd7e503ebaa3563a03db1751b35e1d55c6e725c81943a8eb97f458541c659",
-    "rs-elapsed-time-bound": "6be712446c2a475f91574f68e3fff7c96b2f1c6d85b78a7d44935b658859af14",
-    "rs-prod-process-exit": "cde11a605a373774c2c41b80f80159635b001e16def8aa59eddfd7bbf2bdbc27",
-    "rs-prod-unwrap": "4fa146b00a733fd9b4269a13807b07fd6683191d47ed7d8916c56362ff21140a",
+    "rs-elapsed-time-bound": "de68b40047e416d03aeb201a83c634ea4f7c0fe35f0d578069e087af98bb61e3",
+    "rs-prod-process-exit": "852feb80fd85d1531218b61eea30d90dd8000e89b6755730f30bec652c8e856d",
+    "rs-prod-unwrap": "02f7419000acbbee1d39d32ac71d13541c8fa78cebfa1600e6e35e759c13d9be",
     "rs-sleep-wait": "9b1edbe669b432ce9968cf321b19817d9f682dbc1cb4c43a37935e2d504f5e5b",
-    "rs-unsafe-without-safety": "e43bb6c5a0a8344edda5f42c4ade852d6a34346b949c62f8d18a2b57c6880a11",
+    "rs-unsafe-without-safety": "3b609e37da06efbda4e6cb2daed4bd1b8115f27a3faf602622d93dce6f08946f",
     "sh-shellcheck-disable": "9230b92afb66ac104828b246a3f9dce9a72ba5f73b5c47adce3f6ddac620b30d"
   },
   "rules": {
@@ -109,12 +109,12 @@
       }
     },
     "py-elapsed-time-bound": {
-      "count": 16,
+      "count": 14,
       "files": {
         "tests/service/test_faults.py": 2,
         "tests/service/test_smoke.py": 1,
         "tests/service/test_start_wait.py": 1,
-        "tests/test_swarm_soak.py": 9,
+        "tests/test_swarm_soak.py": 7,
         "tools/tests/test_prime_graders_v2.py": 2,
         "tools/tests/test_release_perf_canary.py": 1
       }
@@ -224,17 +224,16 @@
       "files": {}
     },
     "rs-elapsed-time-bound": {
-      "count": 26,
+      "count": 19,
       "files": {
         "rust/crucible-chat/tests/deepseekv41.rs": 3,
-        "rust/crucible-chat/tests/drifted_calls.rs": 3,
         "rust/crucible-chat/tests/inkling2.rs": 2,
-        "rust/crucible-chat/tests/lenient_calls.rs": 4,
-        "rust/crucible-server/src/handler/tests/choices.rs": 2,
+        "rust/crucible-chat/tests/lenient_calls.rs": 2,
+        "rust/crucible-server/src/handler/tests/choices.rs": 1,
         "rust/crucible-server/src/sched/batch_backend.rs": 1,
         "rust/crucible-server/src/sched/link.rs": 1,
         "rust/crucible-server/src/sched/paths_tests.rs": 2,
-        "rust/crucible-server/src/sched/pd.rs": 4,
+        "rust/crucible-server/src/sched/pd.rs": 3,
         "rust/crucible-server/src/sched/regress_tests.rs": 1,
         "rust/crucible-server/src/sched/statedisk_tests.rs": 1,
         "rust/crucible-server/src/sched/watch_tests.rs": 1,

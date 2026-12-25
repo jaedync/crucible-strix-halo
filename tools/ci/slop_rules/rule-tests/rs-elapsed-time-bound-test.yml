@@ -6,9 +6,18 @@ valid:
   - |
     assert!(count < 10);
   - |
+    assert!(ok, "request took < 5s");
+  - |
+    assert!(ok, "elapsed <= expected");
+  - |
     while !ready() {
         assert!(start.elapsed() < Duration::from_secs(5));
         std::thread::sleep(Duration::from_millis(5));
+    }
+  - |
+    for _ in 0..100 {
+        if ok { break; }
+        assert!(start.elapsed() < Duration::from_secs(5));
     }
   - |
     loop {

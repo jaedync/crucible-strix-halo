@@ -97,11 +97,32 @@ def load_rules(rules_dir: Path) -> tuple[str, dict[str, RuleMeta]]:
     return sha256_file(sgconfig), rules
 
 
+def _probe_ast_grep_binary(cand: str) -> tuple[str, str] | None:
+    if not os.path.isfile(cand) or not os.access(cand, os.X_OK):
+        return None
+    proc = subprocess.run(
+        [cand, "--version"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    out = (proc.stdout or proc.stderr).strip()
+    if proc.returncode == 0 and "ast-grep" in out.lower():
+        version = out.split()[-1] if out.split() else "unknown"
+        return cand, version
+    return None
+
+
 def find_ast_grep() -> tuple[str, str] | None:
-    candidates: list[str] = []
-    env_bin = os.environ.get("AST_GREP_BIN")
+    env_bin = os.environ.get("AST_GREP_BIN", "").strip()
     if env_bin:
-        candidates.append(env_bin)
+        resolved = env_bin if os.sep in env_bin else (shutil.which(env_bin) or "")
+        probed = _probe_ast_grep_binary(resolved) if resolved else None
+        if probed is None:
+            raise RuntimeError(f"AST_GREP_BIN={env_bin!r} is not a working ast-grep binary")
+        return probed
+
+    candidates: list[str] = []
     for name in ("ast-grep", "sg"):
         found = shutil.which(name)
         if found:
@@ -112,19 +133,12 @@ def find_ast_grep() -> tuple[str, str] | None:
 
     seen: set[str] = set()
     for cand in candidates:
-        if cand in seen or not os.path.isfile(cand) or not os.access(cand, os.X_OK):
+        if cand in seen:
             continue
         seen.add(cand)
-        proc = subprocess.run(
-            [cand, "--version"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        out = (proc.stdout or proc.stderr).strip()
-        if proc.returncode == 0 and "ast-grep" in out.lower():
-            version = out.split()[-1] if out.split() else "unknown"
-            return cand, version
+        probed = _probe_ast_grep_binary(cand)
+        if probed is not None:
+            return probed
     return None
 
 
@@ -189,7 +203,9 @@ def scan_repository(
         text=True,
         check=False,
     )
-    if proc.returncode != 0:
+    raw_lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
+    # ast-grep scan exits 0 when no error-severity rule matched, and 1 when an error-severity rule matched.
+    if proc.returncode not in (0, 1) or (proc.returncode == 1 and not raw_lines):
         detail = (proc.stderr or proc.stdout).strip()
         raise RuntimeError(f"ast-grep scan failed (exit {proc.returncode}): {detail}")
 
@@ -197,10 +213,7 @@ def scan_repository(
     files: dict[str, dict[str, int]] = {rid: {} for rid in sorted(rule_ids)}
     sites: dict[str, list[Site]] = {rid: [] for rid in sorted(rule_ids)}
 
-    for raw_line in proc.stdout.splitlines():
-        line = raw_line.strip()
-        if not line:
-            continue
+    for line in raw_lines:
         try:
             item = json.loads(line)
         except json.JSONDecodeError as exc:
@@ -271,8 +284,13 @@ def check_counts(
             continue
         base_entry = recorded_rules[rid]
         base_count = int(base_entry.get("count", 0))
+        base_files = base_entry.get("files", {})
         cur_count = scan.counts[rid]
-        if cur_count > base_count:
+        cur_files = scan.files[rid]
+        risen_files = [
+            rel for rel, cnt in cur_files.items() if cnt > int(base_files.get(rel, 0))
+        ]
+        if cur_count > base_count or risen_files:
             regressions.append(_format_regression(rid, base_count, cur_count, base_entry, scan))
         elif cur_count < base_count:
             improvements.append(f"{rid}: {base_count} -> {cur_count} (-{base_count - cur_count})")
@@ -347,11 +365,23 @@ def validate_update_allowed(
     for rid, cur_count in sorted(scan.counts.items()):
         if rid in old_rules:
             old_count = int(old_rules[rid].get("count", 0))
-            if cur_count > old_count:
+            old_files = old_rules[rid].get("files", {})
+            risen = [
+                f"{rel} ({int(old_files.get(rel, 0))}->{cnt})"
+                for rel, cnt in scan.files[rid].items()
+                if cnt > int(old_files.get(rel, 0))
+            ]
+            if cur_count > old_count or risen:
+                detail = ", ".join(risen[:5]) if risen else f"{old_count}->{cur_count}"
                 blocks.append(
-                    f"rule {rid!r} increased {old_count} -> {cur_count} "
+                    f"rule {rid!r} increased ({old_count} -> {cur_count}; files: {detail}) "
                     "(fix the new sites or pass --allow-increase with a reason)"
                 )
+        elif cur_count > 0:
+            blocks.append(
+                f"new rule {rid!r} introduces {cur_count} nonzero baseline sites "
+                "(pass --allow-increase to record the initial count)"
+            )
     return blocks
 
 
@@ -405,7 +435,11 @@ def main(argv: list[str] | None = None) -> int:
     rules_dir = args.rules_dir or (args.root / "tools/ci/slop_rules")
     baseline_path = args.baseline or (rules_dir / "baseline.json")
 
-    found = find_ast_grep()
+    try:
+        found = find_ast_grep()
+    except RuntimeError as exc:
+        print(f"ERROR slop_ratchet: {exc}", file=sys.stderr)
+        return 2
     if found is None:
         return _require_or_skip_missing(args.allow_missing)
     sg_bin, sg_version = found

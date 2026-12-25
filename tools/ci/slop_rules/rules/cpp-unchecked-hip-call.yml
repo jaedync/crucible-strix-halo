@@ -20,13 +20,47 @@ rule:
           field: function
           regex: '^hip[A-Z]'
           not:
-            regex: '^(hipLaunchKernelGGL|hipGetLastError|hipPeekAtLastError|hipGetErrorString|hipGetErrorName)$'
+            regex: '^(hipLaunchKernelGGL|hipExtLaunchKernelGGL|hipGetLastError|hipPeekAtLastError|hipGetErrorString|hipGetErrorName)$'
     - kind: cast_expression
-      regex: '^\(\s*void\s*\)'
-      has:
-        kind: call_expression
-        has:
-          field: function
-          regex: '^hip[A-Z]'
-          not:
-            regex: '^(hipGetLastError|hipPeekAtLastError)$'
+      all:
+        - has:
+            field: type
+            regex: '^void$'
+        - has:
+            field: value
+            any:
+              - kind: call_expression
+                has:
+                  field: function
+                  regex: '^hip[A-Z]'
+                  not:
+                    regex: '^(hipGetLastError|hipPeekAtLastError)$'
+              - kind: parenthesized_expression
+                has:
+                  stopBy:
+                    not:
+                      kind: parenthesized_expression
+                  kind: call_expression
+                  has:
+                    field: function
+                    regex: '^hip[A-Z]'
+                    not:
+                      regex: '^(hipGetLastError|hipPeekAtLastError)$'
+    - kind: call_expression
+      all:
+        - has:
+            field: function
+            kind: template_function
+            regex: '^static_cast\s*<\s*void\s*>$'
+        - has:
+            field: arguments
+            has:
+              stopBy:
+                not:
+                  kind: parenthesized_expression
+              kind: call_expression
+              has:
+                field: function
+                regex: '^hip[A-Z]'
+                not:
+                  regex: '^(hipGetLastError|hipPeekAtLastError)$'
