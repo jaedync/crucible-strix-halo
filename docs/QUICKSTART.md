@@ -168,6 +168,19 @@ amdgpu.gttsize=126976 ttm.pages_limit=32505856
 
 **Check (after restart):** `cat /sys/class/drm/card*/device/mem_info_gtt_total` reports about `133000000000` on a 128 GB host. Run `./crucible doctor` and confirm `PASS gtt`.
 
+### Linux 7.3 GPU freezes
+
+**Symptom:** The desktop or the GPU freezes, and `sudo dmesg` shows `ring gfx_0.1.0 timeout`.
+
+**Cause:** Linux 7.3 to 7.3.10 and the 7.4 release candidates use a second graphics pipe (`pipe1`) on `gfx1151`.
+This pipe can stop the GPU, mostly when a desktop or a game runs ([ROCm/amdgpu#251](https://github.com/ROCm/amdgpu/issues/251)).
+
+**Fix:** Install Linux 7.3.11 or later, or Linux 7.4 or later. These versions disable `pipe1`.
+If your distribution does not have one of these versions, use Linux 7.2.
+Then restart the host.
+
+**Check:** `uname -r` shows the new version, and `./crucible doctor` reports `PASS gfx-pipe1`.
+
 ## Verify with one request
 
 ```sh

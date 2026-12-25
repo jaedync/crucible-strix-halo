@@ -12,11 +12,13 @@
 //! - Tool calls: ATEM XML `<atem:function_calls><atem:invoke name="..."><atem:parameter name="...">...</atem:parameter></atem:invoke></atem:function_calls>`.
 use crate::pyjson::{self, DumpOptions, Duplicates, LoadOptions};
 use crate::pystr;
+use crate::reply_marks::{reply_text, Marks, ReplyMemory};
 use crate::tools::output::tool_calls_delta;
 use crate::tools::{held_suffix, new_call_id};
 use crate::value::{Dict, Value};
 use crate::{Error, Result};
 use regex::Regex;
+use std::borrow::Cow;
 use std::sync::LazyLock;
 
 pub const MODEL_TYPE: &str = "muse_glimmer";
@@ -346,6 +348,55 @@ pub fn parse_atem_invokes(payload: &str) -> std::result::Result<Vec<(String, Str
     Ok(calls)
 }
 
+/// The recipient of a content message that the model wrote. A mark of this type starts a message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Recipient {
+    Commentary,
+    User,
+}
+
+/// The messages of the earlier replies in the history. A chat API returns the messages of one reply as one content
+/// string, so an assistant message that is an exact earlier reply becomes the messages that the model wrote.
+pub fn split_replies<'a>(messages: &'a [Value], replies: &ReplyMemory<Recipient>) -> Cow<'a, [Value]> {
+    let split: Vec<Option<Vec<Value>>> = messages.iter().map(|message| split_reply(message, replies)).collect();
+    if split.iter().all(Option::is_none) {
+        return messages.into();
+    }
+    messages.iter().zip(split).flat_map(|(message, parts)| parts.unwrap_or_else(|| vec![message.clone()])).collect()
+}
+
+fn split_reply(message: &Value, replies: &ReplyMemory<Recipient>) -> Option<Vec<Value>> {
+    let map = message.as_dict().filter(|map| !map.contains_key("recipient"))?;
+    let text = reply_text(message)?;
+    let marks = replies.find(&text);
+    if marks.is_empty() {
+        return None;
+    }
+    let ends = marks.iter().skip(1).map(|(at, _)| *at).chain([text.len()]);
+    let parts = marks.iter().zip(ends).map(|(&(start, recipient), end)| {
+        let mut part = map.clone();
+        if start > 0 {
+            // The first message carries the reasoning.
+            part.shift_remove("reasoning_content");
+            part.shift_remove("reasoning");
+        }
+        part.insert("content".into(), Value::str(&text[start..end]));
+        let recipient = if recipient == Recipient::Commentary { "commentary" } else { "user" };
+        part.insert("recipient".into(), Value::str(recipient));
+        Value::Dict(part)
+    });
+    Some(parts.collect())
+}
+
+/// The messages of a finished reply without calls, from its generated text. None if the client got another content,
+/// for example because of a stop string.
+pub fn reply_marks(generated: &str, content: &str) -> Option<Marks<Recipient>> {
+    let mut parser = MuseGlimmerStreamParser::new();
+    let _ = parser.feed(generated);
+    let _ = parser.finish("stop");
+    (parser.content == content).then(|| parser.marks())
+}
+
 /// Incremental deltas emitted by one `feed` or `feed_token` call on [`MuseGlimmerStreamParser`].
 #[derive(Clone, Debug, Default)]
 pub struct MuseGlimmerDelta {
@@ -394,6 +445,8 @@ pub struct MuseGlimmerStreamParser {
     group_text: String,
     run_at: usize,
     after_payload: bool,
+    messages: Marks<Recipient>,
+    late_thought: bool,
 }
 
 impl Default for MuseGlimmerStreamParser {
@@ -418,6 +471,8 @@ impl MuseGlimmerStreamParser {
             group_text: String::new(),
             run_at: 0,
             after_payload: false,
+            messages: Marks::new(),
+            late_thought: false,
         }
     }
 
@@ -447,6 +502,22 @@ impl MuseGlimmerStreamParser {
         }
         self.pump(&mut delta);
         delta
+    }
+
+    /// Where each message of a finished reply starts. Empty if one `to=user` message gives the same prompt, or if the
+    /// template cannot give these messages: it has its own order for reasoning and calls, and it ends each `to=user`
+    /// message with <|eot|>, so only commentary can come before the last message.
+    fn marks(&self) -> Marks<Recipient> {
+        let ends = self.messages.iter().skip(1).map(|(at, _)| *at).chain([self.content.len()]);
+        let no_empty = self.messages.iter().zip(ends).all(|((start, _), end)| *start < end);
+        let Some((last, updates)) = self.messages.split_last() else { return Marks::new() };
+        let updates_only = updates.iter().all(|(_, recipient)| *recipient == Recipient::Commentary);
+        let plain = updates.is_empty() && last.1 == Recipient::User;
+        let from_start = self.messages[0].0 == 0;
+        if plain || !(updates_only && no_empty && from_start) || self.late_thought || self.group_at.is_some() {
+            return Marks::new();
+        }
+        self.messages.clone()
     }
 
     /// Finalize the stream at generation end, flushing any buffered text and resolving `finish_reason`.
@@ -617,6 +688,12 @@ impl MuseGlimmerStreamParser {
         if after.starts_with(MESSAGE_TOKEN) {
             let recipient = rest[..lt_idx].trim().to_string();
             self.buf.drain(..prefix_len + lt_idx + MESSAGE_TOKEN.len());
+            match recipient.as_str() {
+                "self" => self.late_thought |= !self.messages.is_empty(),
+                "user" => self.messages.push((self.content.len(), Recipient::User)),
+                "commentary" => self.messages.push((self.content.len(), Recipient::Commentary)),
+                _ => {}
+            }
             let next_state = match recipient.as_str() {
                 "self" => ParserState::Reasoning,
                 "user" | "commentary" | "" => ParserState::Content,
