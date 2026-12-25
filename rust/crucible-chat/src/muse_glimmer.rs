@@ -12,14 +12,14 @@
 //! - Tool calls: ATEM XML `<atem:function_calls><atem:invoke name="..."><atem:parameter name="...">...</atem:parameter></atem:invoke></atem:function_calls>`.
 use crate::pyjson::{self, DumpOptions, Duplicates, LoadOptions};
 use crate::pystr;
+use crate::reply_marks::{reply_text, Marks, ReplyMemory};
 use crate::tools::output::tool_calls_delta;
 use crate::tools::{held_suffix, new_call_id};
 use crate::value::{Dict, Value};
 use crate::{Error, Result};
 use regex::Regex;
-use sha2::{Digest, Sha256};
-use std::collections::{HashMap, VecDeque};
-use std::sync::{LazyLock, Mutex, PoisonError};
+use std::borrow::Cow;
+use std::sync::LazyLock;
 
 pub const MODEL_TYPE: &str = "muse_glimmer";
 pub const TEXT_MODEL_TYPE: &str = "muse_glimmer_text";
@@ -153,14 +153,9 @@ pub fn map_reasoning_effort(enable_thinking: bool, effort_word: Option<&str>, re
 }
 
 /// Return a copy of `messages` with assistant `tool_calls[].function.arguments` JSON strings parsed
-/// into `Value::Dict` objects, as required by Muse-Glimmer's `chat_template.jinja`. A reply that this process returned
-/// becomes the messages that the model wrote (see `MuseGlimmerStreamParser::remember_frames`).
+/// into `Value::Dict` objects, as required by Muse-Glimmer's `chat_template.jinja`.
 pub fn canonicalize_messages(messages: &[Value]) -> Result<Vec<Value>> {
-    let mut out = Vec::with_capacity(messages.len());
-    for message in messages {
-        out.extend(split_frames(canonicalize_message(message)?));
-    }
-    Ok(out)
+    messages.iter().map(canonicalize_message).collect()
 }
 
 fn canonicalize_message(message: &Value) -> Result<Value> {
@@ -353,82 +348,53 @@ pub fn parse_atem_invokes(payload: &str) -> std::result::Result<Vec<(String, Str
     Ok(calls)
 }
 
-/// One content message of a reply: the byte of the joined content where it starts, and its recipient.
+/// The recipient of a content message that the model wrote. A mark of this type starts a message.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Frame {
-    start: usize,
-    commentary: bool,
+pub enum Recipient {
+    Commentary,
+    User,
 }
 
-/// The message frames of the last replies. A chat API returns one content string, which loses them. The key is a digest,
-/// so no reply text stays here, and only a request with the exact reply finds an entry.
-#[derive(Default)]
-struct FrameMemory {
-    by_reply: HashMap<[u8; 32], Vec<Frame>>,
-    oldest: VecDeque<[u8; 32]>,
+/// The messages of the earlier replies in the history. A chat API returns the messages of one reply as one content
+/// string, so an assistant message that is an exact earlier reply becomes the messages that the model wrote.
+pub fn split_replies<'a>(messages: &'a [Value], replies: &ReplyMemory<Recipient>) -> Cow<'a, [Value]> {
+    let split: Vec<Option<Vec<Value>>> = messages.iter().map(|message| split_reply(message, replies)).collect();
+    if split.iter().all(Option::is_none) {
+        return messages.into();
+    }
+    messages.iter().zip(split).flat_map(|(message, parts)| parts.unwrap_or_else(|| vec![message.clone()])).collect()
 }
 
-const MAX_FRAMED_REPLIES: usize = 4096;
-static FRAMES: LazyLock<Mutex<FrameMemory>> = LazyLock::new(Mutex::default);
-
-impl FrameMemory {
-    fn insert(&mut self, reply: &str, frames: Vec<Frame>) {
-        let key = Sha256::digest(reply).into();
-        if self.by_reply.insert(key, frames).is_some() {
-            return;
-        }
-        self.oldest.push_back(key);
-        if self.oldest.len() > MAX_FRAMED_REPLIES {
-            let key = self.oldest.pop_front().expect("one entry or more");
-            self.by_reply.remove(&key);
-        }
+fn split_reply(message: &Value, replies: &ReplyMemory<Recipient>) -> Option<Vec<Value>> {
+    let map = message.as_dict().filter(|map| !map.contains_key("recipient"))?;
+    let text = reply_text(message)?;
+    let marks = replies.find(&text);
+    if marks.is_empty() {
+        return None;
     }
-
-    fn get(&self, reply: &str) -> Option<Vec<Frame>> {
-        self.by_reply.get(Sha256::digest(reply).as_slice()).cloned()
-    }
-}
-
-/// Split an assistant message that is an exact earlier reply into the messages that the model wrote.
-fn split_frames(message: Value) -> Vec<Value> {
-    let Some(map) = message.as_dict().filter(|m| m.get("role").and_then(Value::as_str) == Some("assistant")) else {
-        return vec![message];
-    };
-    let has_calls = map.get("tool_calls").and_then(Value::as_list).is_some_and(|calls| !calls.is_empty());
-    let Some(text) = map.get("content").and_then(only_text).filter(|t| !t.is_empty()) else {
-        return vec![message];
-    };
-    if has_calls || map.contains_key("recipient") {
-        return vec![message];
-    }
-    let Some(frames) = FRAMES.lock().unwrap_or_else(PoisonError::into_inner).get(text) else {
-        return vec![message];
-    };
-    let ends = frames.iter().skip(1).map(|f| f.start).chain([text.len()]);
-    let split = frames.iter().zip(ends).map(|(frame, end)| {
+    let ends = marks.iter().skip(1).map(|(at, _)| *at).chain([text.len()]);
+    let parts = marks.iter().zip(ends).map(|(&(start, recipient), end)| {
         let mut part = map.clone();
-        if frame.start > 0 {
+        if start > 0 {
             // The first message carries the reasoning.
             part.shift_remove("reasoning_content");
             part.shift_remove("reasoning");
         }
-        part.insert("content".into(), Value::str(&text[frame.start..end]));
-        part.insert("recipient".into(), Value::str(if frame.commentary { "commentary" } else { "user" }));
+        part.insert("content".into(), Value::str(&text[start..end]));
+        let recipient = if recipient == Recipient::Commentary { "commentary" } else { "user" };
+        part.insert("recipient".into(), Value::str(recipient));
         Value::Dict(part)
     });
-    split.collect()
+    Some(parts.collect())
 }
 
-/// The text of a content string, or of a content list with one text part.
-fn only_text(content: &Value) -> Option<&str> {
-    match content {
-        Value::Str(text) => Some(text),
-        Value::List(parts) => match parts.as_slice() {
-            [part] => part.as_dict()?.get("text")?.as_str(),
-            _ => None,
-        },
-        _ => None,
-    }
+/// The messages of a finished reply without calls, from its generated text. None if the client got another content,
+/// for example because of a stop string.
+pub fn reply_marks(generated: &str, content: &str) -> Option<Marks<Recipient>> {
+    let mut parser = MuseGlimmerStreamParser::new();
+    let _ = parser.feed(generated);
+    let _ = parser.finish("stop");
+    (parser.content == content).then(|| parser.marks())
 }
 
 /// Incremental deltas emitted by one `feed` or `feed_token` call on [`MuseGlimmerStreamParser`].
@@ -479,7 +445,7 @@ pub struct MuseGlimmerStreamParser {
     group_text: String,
     run_at: usize,
     after_payload: bool,
-    frames: Vec<Frame>,
+    messages: Marks<Recipient>,
     late_thought: bool,
 }
 
@@ -505,7 +471,7 @@ impl MuseGlimmerStreamParser {
             group_text: String::new(),
             run_at: 0,
             after_payload: false,
-            frames: Vec::new(),
+            messages: Marks::new(),
             late_thought: false,
         }
     }
@@ -538,19 +504,20 @@ impl MuseGlimmerStreamParser {
         delta
     }
 
-    /// Remember where each message of a finished reply starts, so that `canonicalize_messages` can render the reply that a
-    /// client sends back as the same messages. A plain `to=user` reply needs no record. The template has its own order
-    /// for reasoning and tool calls, so a reply with a late thought or a call gets no record.
-    pub fn remember_frames(&self) {
-        let bounds = self.frames.iter().map(|f| f.start).chain([self.content.len()]);
-        let empty = bounds.clone().zip(bounds.skip(1)).any(|(a, b)| a >= b);
-        let Some((last, updates)) = self.frames.split_last() else { return };
-        // The template ends each `to=user` message with <|eot|>, so only commentary can come before the last message.
-        let framed = updates.iter().all(|f| f.commentary) && (last.commentary || !updates.is_empty());
-        if empty || !framed || self.late_thought || self.group_at.is_some() || self.frames[0].start != 0 {
-            return;
+    /// Where each message of a finished reply starts. Empty if one `to=user` message gives the same prompt, or if the
+    /// template cannot give these messages: it has its own order for reasoning and calls, and it ends each `to=user`
+    /// message with <|eot|>, so only commentary can come before the last message.
+    fn marks(&self) -> Marks<Recipient> {
+        let ends = self.messages.iter().skip(1).map(|(at, _)| *at).chain([self.content.len()]);
+        let no_empty = self.messages.iter().zip(ends).all(|((start, _), end)| *start < end);
+        let Some((last, updates)) = self.messages.split_last() else { return Marks::new() };
+        let updates_only = updates.iter().all(|(_, recipient)| *recipient == Recipient::Commentary);
+        let plain = updates.is_empty() && last.1 == Recipient::User;
+        let from_start = self.messages[0].0 == 0;
+        if plain || !(updates_only && no_empty && from_start) || self.late_thought || self.group_at.is_some() {
+            return Marks::new();
         }
-        FRAMES.lock().unwrap_or_else(PoisonError::into_inner).insert(&self.content, self.frames.clone());
+        self.messages.clone()
     }
 
     /// Finalize the stream at generation end, flushing any buffered text and resolving `finish_reason`.
@@ -722,10 +689,9 @@ impl MuseGlimmerStreamParser {
             let recipient = rest[..lt_idx].trim().to_string();
             self.buf.drain(..prefix_len + lt_idx + MESSAGE_TOKEN.len());
             match recipient.as_str() {
-                "self" => self.late_thought |= !self.frames.is_empty(),
-                "user" | "commentary" => {
-                    self.frames.push(Frame { start: self.content.len(), commentary: recipient == "commentary" });
-                }
+                "self" => self.late_thought |= !self.messages.is_empty(),
+                "user" => self.messages.push((self.content.len(), Recipient::User)),
+                "commentary" => self.messages.push((self.content.len(), Recipient::Commentary)),
                 _ => {}
             }
             let next_state = match recipient.as_str() {

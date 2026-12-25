@@ -119,7 +119,7 @@ fn add_image(req: &mut Request, family: VisionFamily, h: i64, w: i64) {
 // reserved single-byte ranks (1000..1255) to check control boundaries independently of merges.
 fn nano_ids(req: &Request) -> Vec<i64> {
     let mut ids = vec![];
-    for segment in NativeTokenizer::nemochonk_segments(req, None).unwrap() {
+    for segment in NativeTokenizer::nemochonk_segments(&ReplyMemory::new(""), req, None).unwrap() {
         match segment {
             nemochonk::Segment::Control(id) => ids.push(i64::from(id)),
             nemochonk::Segment::Text(s) => ids.extend(s.bytes().map(|b| 1000 + i64::from(b))),

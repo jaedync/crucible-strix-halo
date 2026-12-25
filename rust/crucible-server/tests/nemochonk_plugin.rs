@@ -488,6 +488,26 @@ fn native_chat_ids_stop_and_utf8_stream_match_tekken() {
     }
     assert_eq!(text, "[THINK]🐬[/THINK]Hello");
     assert_eq!(t.decode(&ids).unwrap(), text);
+    // A call that the model wrote with no tools: the next prompt has the same IDs, also with a cache mark on the reply.
+    let mut request = chat("").unwrap();
+    let message = |role: &str, text: &str| {
+        crucible_chat::Value::Dict(crucible_server::dict! {"role" => role, "content" => text})
+    };
+    request.messages = vec![message("user", &"Look at the log. ".repeat(40))];
+    let mut state = t.encode(&request).unwrap();
+    let ids = [21424, 9, 3745, 32, 1719, 2];
+    let content = [21424, 3745, 1719].map(|id| t.decode(&[id]).unwrap()).concat();
+    let reply = message("assistant", &content);
+    t.remember_output(&ids, &reply).unwrap();
+    state.extend(&ids[..5]);
+    request.messages.extend([reply, message("user", "Continue.")]);
+    request.cache_breakpoints = vec![crucible_server::request::CacheBreakpoint::Message(1)];
+    let next = t.encode(&request).unwrap();
+    assert!(next.starts_with(&state), "{state:?}\n{next:?}");
+    // The engine has a checkpoint at each 64 tokens.
+    assert_eq!(t.cache_breakpoint_tokens(&request, &next).unwrap(), [(state.len() / 64 * 64) as i64]);
+    request.cache_control = "bypass".into();
+    assert!(!t.encode(&request).unwrap().contains(&9));
 }
 
 /// Uses the production batch-v1 bridge linked to the synthetic C++ backend from test_serve.cc.
