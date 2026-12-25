@@ -1,7 +1,7 @@
 // Standalone GPU parity and tile-boundary test for Qwen4 wide-verify (R = 17..32) kernels:
 //   1. HcQ8Wmma32Launch (KS=8 Dots + Mid + MT=1 Mix) vs LaunchHcQ8Rows + row invariance across R=17..32
 //   2. VerifyWmmaK6FrontKernel<2> vs PrefillGemmOutKernel<2, 2, true, true, true> (bitwise exact)
-//   3. VerifyWmmaOutSplitK6Kernel vs LinRingRowsDyn32Kernel<true> (store + residual, done-counter reuse, tail OOB)
+//   3. VerifyWmmaOutSplitKernel<K> (K=5..8) vs LinRingRowsDyn32Kernel/LinRingRowsWideKernel (store + residual, done-counter reuse, tail OOB)
 //   4. DenseRowsDyn32Kernel vs DenseRowsKernel<16, 1> (bitwise exact on O=257 and O=10240, zero tail OOB)
 // Build:
 //   hipcc -DQWEN4_MODEL_TARGET=1 --offload-arch=gfx1151 -O3 -std=c++20 -I. \

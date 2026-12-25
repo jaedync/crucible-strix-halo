@@ -187,7 +187,7 @@ const PREFLIGHT: &[(&str, &str)] = &[
     ("MuseGlimmer", "684d2402cb83c4fc"),
     ("Hy4", "27833f6531502543"),
     ("Qwen4Dense", "2c339d170e90f00d"),
-    ("Qwen4Moe", "71fe2fa26d925be0"),
+    ("Qwen4Moe", "ab3b23e6abcbf0b8"),
     ("FlashNext", "7dc26f8ed4087097"),
     ("Unknown", "5446a567585ffbd7"),
 ];
