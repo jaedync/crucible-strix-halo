@@ -6,6 +6,7 @@
 #include "kernels/native_attend.h"
 #include "kernels/native_gather.h"
 #include "kernels/native_select.h"
+#include "kernels/native_select_stream.h"
 #include "kernels/batch_decode.h"
 #include "kernels/sparse_decode.h"
 #include "kernels/sparse_prompt.h"
@@ -933,15 +934,18 @@ class Cache {
     namespace na = k::native_attend;
     namespace ng = k::native_gather;
     constexpr size_t kScratchBytes = size_t(k::kGdpInput) * kWidth * sizeof(uint16_t);
-    constexpr int kStreamBatch = kStreamMaxQueries, kStreamWin = kStreamWindowF16;
+    constexpr int kStreamBatch = k::native_select_stream::kFilteredMaxQueries;
+    constexpr int kStreamWin = k::native_select_stream::kFilteredWindowF16;
     constexpr int kExtMaxQ = 1024;
     constexpr size_t kExtIdsBytes = size_t(kExtMaxQ) * k::kDsaTopK * sizeof(int);
     constexpr size_t kExtScoreFloats = (sizeof(a->retained) - kExtIdsBytes) / sizeof(float);
     static_assert(kExtIdsBytes % 32 == 0 && kExtScoreFloats >= size_t(kExtMaxQ) * 16384u);
     static_assert(na::CompactWorkspaceBytes(kExtMaxQ, 2) <= sizeof(a->partials));
     static_assert(k::native_select::kSelectContext == kPanelLimit);
+    static_assert(k::native_select_stream::FilteredStreamScratchBytes(kStreamBatch, k::kDsaTopK, kStreamWin) <=
+                  kScratchBytes);
 
-    const bool wide = scratch != nullptr && pos >= kPanelLimit && context > kPanelLimit;
+    const bool wide = scratch != nullptr && pos >= kStreamWindowF16 && context > kStreamWindowF16;
     const int first = std::max(0, kPanelStart - pos);
     auto* retained_f16 = reinterpret_cast<IndexPanelF16*>(a->retained);
     auto* compact_ws = reinterpret_cast<na::CompactPartial*>(a->partials);
@@ -953,9 +957,9 @@ class Cache {
         const int q_batch = std::min(kStreamBatch, m - r);
         k::DsaBatch sb{q_batch, context, pos + r, dev_page_ids_, dev_kv_segs_, dev_idx_segs_};
         int* selected_ids = nullptr;
-        HIP_OK(k::launch_dsa_panel_select_f16(a->queries + r, pages_, sb, count,
-                                              reinterpret_cast<IndexPanelF16*>(a->scores), !packed_keys,
-                                              scratch, kScratchBytes, &selected_ids, nullptr, kStreamWin, retained_f16));
+        HIP_OK(k::native_select_stream::LaunchPanelSelectFilteredF16(
+            a->queries + r, pages_, sb, count, reinterpret_cast<IndexPanelF16*>(a->scores), !packed_keys,
+            scratch, kScratchBytes, &selected_ids, nullptr, kStreamWin, retained_f16));
         packed_keys = true;
         const int g_step = std::min(q_batch, std::min(kExtMaxQ, std::max(256, max_queries)));
         for (int sub = 0; sub < q_batch; sub += g_step) {
@@ -995,8 +999,9 @@ class Cache {
         if (seen.context <= k::kDsaTopK) {
           ConsecutiveIds<<<dim3((count + 255) / 256, batch.queries), 256>>>(ids_buf, count);
         } else {
-          HIP_OK(ns::LaunchCausalScores(a->queries + r, pages_, scores_buf, batch,
-                                        reinterpret_cast<IndexPanelF16*>(scratch), !packed_keys, nullptr));
+          HIP_OK(k::native_select_stream::LaunchCausalScoresTiled(
+              a->queries + r, pages_, scores_buf, batch, reinterpret_cast<IndexPanelF16*>(scratch),
+              !packed_keys, nullptr));
           packed_keys = true;
           HIP_OK(ns::LaunchSelect(scores_buf, ids_buf, seen, count, nullptr));
         }
@@ -1032,6 +1037,9 @@ class Cache {
                                                      nullptr)));
       }
       r += batch.queries;
+    }
+    if (panel_out && (m & 127) != 0) {
+      HIP_OK(na::LaunchZeroAttendPanelTail(panel_out, m, nullptr));
     }
   }
  private:

@@ -156,8 +156,8 @@ void RunParity(bool include_large) {
                        hipMemcpyHostToDevice));
   };
 
-  std::vector<int> row_cases = {1, 16, 31, 127, 128, 129, 257};
-  if (include_large) row_cases.insert(row_cases.end(), {384, 1024, 8192});
+  std::vector<int> row_cases = {1, 7, 8, 9, 13, 16, 31, 44, 65, 127, 128, 129, 257};
+  if (include_large) row_cases.insert(row_cases.end(), {384, 540, 1024, 4109, 8192});
 
   for (int rows : row_cases) {
     const k::GdpRows ref_io{d_qkv32.ptr, d_db.ptr, d_ref_fp32.ptr, k::kGdpInput, k::kGdpLogits, k::kGdpOutput, true};
@@ -180,55 +180,97 @@ void RunParity(bool include_large) {
     const size_t mat_n = data.init.matrix.size();
     const size_t hist_n = data.init.history.size();
 
-    reset_state();
-    Poison(d_got_fp32);
-    const k::GdpRows got_io{d_qkv32.ptr, d_db.ptr, d_got_fp32.ptr, k::kGdpInput, k::kGdpLogits, k::kGdpOutput, true};
-    NK_CHECK(ns::LaunchScanFp32<false>(nullptr, rows, gw, got_io, {d_mat.ptr, d_hist.ptr}));
-    NK_CHECK(hipDeviceSynchronize());
-    const std::string lbl = "ScanWholeHead512_fp32_r" + std::to_string(rows);
-    CheckBitwiseWithCanary(d_got_fp32, ref_fp32, fp32_n, lbl.c_str());
-    CheckBitwiseWithCanary(d_mat, ref_mat, mat_n, (lbl + "_mat").c_str());
-    CheckBitwiseWithCanary(d_hist, ref_hist, hist_n, (lbl + "_hist").c_str());
+    for (bool compact : {false, true}) {
+      reset_state();
+      Poison(d_got_fp32);
+      const k::GdpRows got_io{compact ? reinterpret_cast<const float*>(d_qkv16.ptr) : d_qkv32.ptr,
+                              d_db.ptr, d_got_fp32.ptr, k::kGdpInput, k::kGdpLogits, k::kGdpOutput, true};
+      if (compact) NK_CHECK(ns::LaunchScanFp32<true>(nullptr, rows, gw, got_io, {d_mat.ptr, d_hist.ptr}));
+      else NK_CHECK(ns::LaunchScanFp32<false>(nullptr, rows, gw, got_io, {d_mat.ptr, d_hist.ptr}));
+      NK_CHECK(hipDeviceSynchronize());
+      const std::string lbl = std::string("ScanFp32_") + (compact ? "compact" : "fp32in") + "_r" + std::to_string(rows);
+      CheckBitwiseWithCanary(d_got_fp32, ref_fp32, fp32_n, lbl.c_str());
+      CheckBitwiseWithCanary(d_mat, ref_mat, mat_n, (lbl + "_mat").c_str());
+      CheckBitwiseWithCanary(d_hist, ref_hist, hist_n, (lbl + "_hist").c_str());
 
-    if (rows % 8 == 0) {
-      for (bool compact : {false, true}) {
-        reset_state();
-        Poison(d_got_panel);
-        const k::GdpRows p_io{compact ? reinterpret_cast<const float*>(d_qkv16.ptr) : d_qkv32.ptr,
-                              d_db.ptr, nullptr, k::kGdpInput, k::kGdpLogits, k::kGdpOutput, true};
-        if (compact) {
-          NK_CHECK(ns::LaunchScanPanel<true>(nullptr, rows, gw, p_io, d_got_panel.ptr, {d_mat.ptr, d_hist.ptr}));
-        } else {
-          NK_CHECK(ns::LaunchScanPanel<false>(nullptr, rows, gw, p_io, d_got_panel.ptr, {d_mat.ptr, d_hist.ptr}));
-        }
-        NK_CHECK(hipDeviceSynchronize());
-        const std::string plbl = std::string("ScanWholeHead512_") + (compact ? "compact" : "fp32in") +
-                                 "_panel_r" + std::to_string(rows);
-        CheckBitwiseWithCanary(d_got_panel, ref_panel, panel_n, plbl.c_str());
-        CheckBitwiseWithCanary(d_mat, ref_mat, mat_n, (plbl + "_mat").c_str());
-        CheckBitwiseWithCanary(d_hist, ref_hist, hist_n, (plbl + "_hist").c_str());
-
-        // The four-unit scan. The old bytes of the ring must not change a result.
-        reset_state();
-        Poison(d_got_panel);
-        Poison(d_ring);
-        if (compact) {
-          NK_CHECK(ns::LaunchScanRing<true>(nullptr, rows, gw, p_io, d_got_panel.ptr, {d_mat.ptr, d_hist.ptr},
-                                            d_ring.ptr));
-        } else {
-          NK_CHECK(ns::LaunchScanRing<false>(nullptr, rows, gw, p_io, d_got_panel.ptr, {d_mat.ptr, d_hist.ptr},
-                                             d_ring.ptr));
-        }
-        NK_CHECK(hipDeviceSynchronize());
-        const std::string rlbl =
-            std::string("ScanRing_") + (compact ? "compact" : "fp32in") + "_r" + std::to_string(rows);
-        CheckBitwiseWithCanary(d_got_panel, ref_panel, panel_n, rlbl.c_str());
-        CheckBitwiseWithCanary(d_mat, ref_mat, mat_n, (rlbl + "_mat").c_str());
-        CheckBitwiseWithCanary(d_hist, ref_hist, hist_n, (rlbl + "_hist").c_str());
-        CheckBitwiseWithCanary(d_ring, d_ring.Get(), ns::ScanRing::kFloats, (rlbl + "_ring").c_str());
+      reset_state();
+      Poison(d_got_panel);
+      const k::GdpRows p_io{compact ? reinterpret_cast<const float*>(d_qkv16.ptr) : d_qkv32.ptr,
+                            d_db.ptr, nullptr, k::kGdpInput, k::kGdpLogits, k::kGdpOutput, true};
+      if (compact) {
+        NK_CHECK(ns::LaunchScanPanel<true>(nullptr, rows, gw, p_io, d_got_panel.ptr, {d_mat.ptr, d_hist.ptr}));
+      } else {
+        NK_CHECK(ns::LaunchScanPanel<false>(nullptr, rows, gw, p_io, d_got_panel.ptr, {d_mat.ptr, d_hist.ptr}));
       }
+      NK_CHECK(hipDeviceSynchronize());
+      const std::string plbl = std::string("ScanWholeHead512_") + (compact ? "compact" : "fp32in") +
+                               "_panel_r" + std::to_string(rows);
+      CheckBitwiseWithCanary(d_got_panel, ref_panel, panel_n, plbl.c_str());
+      CheckBitwiseWithCanary(d_mat, ref_mat, mat_n, (plbl + "_mat").c_str());
+      CheckBitwiseWithCanary(d_hist, ref_hist, hist_n, (plbl + "_hist").c_str());
+
+      // The four-unit scan (with tail scan + panel tail zeroing for unaligned rows).
+      reset_state();
+      Poison(d_got_panel);
+      Poison(d_ring);
+      if (compact) {
+        NK_CHECK(ns::LaunchScanRing<true>(nullptr, rows, gw, p_io, d_got_panel.ptr, {d_mat.ptr, d_hist.ptr},
+                                          d_ring.ptr));
+      } else {
+        NK_CHECK(ns::LaunchScanRing<false>(nullptr, rows, gw, p_io, d_got_panel.ptr, {d_mat.ptr, d_hist.ptr},
+                                           d_ring.ptr));
+      }
+      NK_CHECK(hipDeviceSynchronize());
+      const std::string rlbl =
+          std::string("ScanRing_") + (compact ? "compact" : "fp32in") + "_r" + std::to_string(rows);
+      CheckBitwiseWithCanary(d_got_panel, ref_panel, panel_n, rlbl.c_str());
+      CheckBitwiseWithCanary(d_mat, ref_mat, mat_n, (rlbl + "_mat").c_str());
+      CheckBitwiseWithCanary(d_hist, ref_hist, hist_n, (rlbl + "_hist").c_str());
+      CheckBitwiseWithCanary(d_ring, d_ring.Get(), ns::ScanRing::kFloats, (rlbl + "_ring").c_str());
     }
-    std::printf("PASS native_scan bitwise parity rows=%d (FP32 + BF16 panel + canaries)\n", rows);
+    std::printf("PASS native_scan bitwise parity rows=%d (FP32 + BF16 panel + ring + canaries)\n", rows);
+  }
+
+  // Mid-pass split parity: two-segment ScanRing with row_base (both aligned cut=496 and unaligned cut=499 on rows=540).
+  if (include_large) {
+    constexpr int rows = 540;
+    const size_t panel_n = size_t(k::g64::PanelRows(rows)) * k::kGdpOutput;
+    const size_t mat_n = data.init.matrix.size();
+    const size_t hist_n = data.init.history.size();
+    const k::GdpRows p_io{reinterpret_cast<const float*>(d_qkv16.ptr), d_db.ptr, nullptr,
+                          k::kGdpInput, k::kGdpLogits, k::kGdpOutput, true};
+    reset_state();
+    Poison(d_ref_panel);
+    NK_CHECK(ns::LaunchScanRing<true>(nullptr, rows, gw, p_io, d_ref_panel.ptr, {d_mat.ptr, d_hist.ptr}, d_ring.ptr));
+    NK_CHECK(hipDeviceSynchronize());
+    const auto full_panel = d_ref_panel.Get();
+    const auto full_mat = d_mat.Get();
+    const auto full_hist = d_hist.Get();
+
+    for (int cut : {496, 499}) {
+      reset_state();
+      NK_CHECK(ns::LaunchScanRing<true>(nullptr, cut, gw, p_io, d_got_panel.ptr, {d_mat.ptr, d_hist.ptr}, d_ring.ptr));
+      NK_CHECK(hipDeviceSynchronize());
+      const auto ref_mid_mat = d_mat.Get();
+      const auto ref_mid_hist = d_hist.Get();
+
+      reset_state();
+      Poison(d_got_panel);
+      NK_CHECK(ns::LaunchScanRing<true>(nullptr, cut, gw, p_io, d_got_panel.ptr, {d_mat.ptr, d_hist.ptr},
+                                        d_ring.ptr, 0, false));
+      NK_CHECK(hipDeviceSynchronize());
+      CheckBitwiseWithCanary(d_mat, ref_mid_mat, mat_n, "MidSplit_mid_mat");
+      CheckBitwiseWithCanary(d_hist, ref_mid_hist, hist_n, "MidSplit_mid_hist");
+
+      const auto tail_io = ns::detail::AdvanceGdpIo<true>(p_io, cut);
+      NK_CHECK(ns::LaunchScanRing<true>(nullptr, rows - cut, gw, tail_io, d_got_panel.ptr, {d_mat.ptr, d_hist.ptr},
+                                        d_ring.ptr, cut, true));
+      NK_CHECK(hipDeviceSynchronize());
+      CheckBitwiseWithCanary(d_got_panel, full_panel, panel_n, "MidSplit_panel");
+      CheckBitwiseWithCanary(d_mat, full_mat, mat_n, "MidSplit_final_mat");
+      CheckBitwiseWithCanary(d_hist, full_hist, hist_n, "MidSplit_final_hist");
+      std::printf("PASS native_scan mid-pass split bitwise parity rows=%d cut=%d\n", rows, cut);
+    }
   }
 }
 

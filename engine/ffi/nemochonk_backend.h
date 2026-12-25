@@ -4,6 +4,7 @@
 #include <cstdio>
 #include "../layers/numerics.h"
 #include "../model/nemochonk/model.h"
+#include "../model/nemochonk/final_rows.h"
 #include "../model/nemochonk/dflash2_pack.h"
 #include "../model/nemochonk/schema.h"
 #include "../runtime/ablate_request.h"
@@ -1200,28 +1201,11 @@ class NemoSession final : public ffi::SessionBackend {
     const bool capture_grid = paged_ && s.cache.host && !exact_mode && grid > s.cursor &&
         (precedes(int(s.route.safe_prompt_tokens)) || precedes(s.request.cache_prefix_tokens) ||
          precedes(s.request.shared_prefix_tokens)) && ClampCachedTokens(grid, s.images) == grid;
-    std::vector<int> split_points;
-    bool end_planned_cut = false;
+    PrefillSplitResult splits;
     if (paged_ && s.cache.host && !exact_mode && s.request.cache_control != "bypass" && s.cursor < end) {
-      PrefillCheckpointPlan plan;
-      plan.range_start = size_t(s.cursor);
-      plan.range_end = size_t(end);
-      plan.prompt_len = s.route.safe_prompt_tokens;
-      plan.shared_prefix_tokens = 0;
-      plan.cache_breakpoints = s.request.cache_breakpoints;
-      plan.periodic_interval = prefill_checkpoint_interval_;
-      plan.images = s.pool_images;
-      plan.min_tail_rows = 0;
-      plan.exact_mode = exact_mode;
-      plan.cache_control = s.request.cache_control;
-      plan.allow_range_end = true;
-      for (const size_t cut : CollectPrefillCheckpoints(plan)) {
-        if (cut < size_t(end)) split_points.push_back(int(cut));
-        else if (cut == size_t(end)) end_planned_cut = true;
-      }
-      if (capture_grid && grid < end) split_points.push_back(grid);
-      std::sort(split_points.begin(), split_points.end());
-      split_points.erase(std::unique(split_points.begin(), split_points.end()), split_points.end());
+      splits = PlanPrefillSplits(s.cursor, end, grid, capture_grid, !layer_pause_ && model_.SupportsMidPassCheckpoint(),
+                                 s.route.safe_prompt_tokens, s.request.cache_breakpoints, prefill_checkpoint_interval_,
+                                 s.pool_images, exact_mode, s.request.cache_control, int(kKvPageTokens));
     }
     if (s.cursor<end) {
       auto chunk = prompt.subspan(s.cursor,end-s.cursor);
@@ -1281,16 +1265,26 @@ class NemoSession final : public ffi::SessionBackend {
         }
       };
       int span_cursor = s.cursor;
-      for (const int cut : split_points) {
-        const auto sub = prompt.subspan(size_t(span_cursor), size_t(cut - span_cursor));
-        run_span(sub, span_cursor, 0);
+      for (const int cut : splits.split_points) {
+        run_span(prompt.subspan(size_t(span_cursor), size_t(cut - span_cursor)), span_cursor, 0);
         // Recurrent state belongs to the exact row. Capture before later rows change it.
         const auto cap_start = Clock::now();
         CapturePagedCheckpoint(s, prompt.first(size_t(cut)), s.images, s.request.cache_control == "refresh", true);
         s.progress.capture_seconds += Seconds(cap_start);
         span_cursor = cut;
       }
-      run_span(prompt.subspan(size_t(span_cursor), size_t(end - span_cursor)), span_cursor, want_logits);
+      const auto tail_span = prompt.subspan(size_t(span_cursor), size_t(end - span_cursor));
+      if (splits.fused_grid_cut > 0) {
+        model_.WithMidPassCheckpoint(splits.fused_grid_cut, [&] {
+          run_span(tail_span, span_cursor, want_logits);
+          const auto cap_start = Clock::now();
+          CapturePagedCheckpoint(s, prompt.first(size_t(grid)), s.images, s.request.cache_control == "refresh", true,
+                                 /*use_mid_pass=*/true);
+          s.progress.capture_seconds += Seconds(cap_start);
+        });
+      } else {
+        run_span(tail_span, span_cursor, want_logits);
+      }
       if (!s.images.empty()) {
         for (size_t i = 0; i < s.images.size(); ++i) {
           if (end >= s.images[i].End() && !s.encoded_images[i].embeds.empty()) {
@@ -1325,7 +1319,7 @@ class NemoSession final : public ffi::SessionBackend {
       }
       s.cursor = end;
     } else if (s.request.max_tokens) model_.Readout();
-    const bool grid_only = (capture_grid && grid == end) || end_planned_cut;
+    const bool grid_only = (capture_grid && grid == end) || splits.end_planned_cut;
     const bool branch = !exact_mode && (end == s.request.cache_prefix_tokens || end == s.request.shared_prefix_tokens);
     if (s.cache.host && (grid_only || final || branch || size_t(end) == s.route.safe_prompt_tokens)) {
       auto start = Clock::now();
@@ -2147,7 +2141,7 @@ class NemoSession final : public ffi::SessionBackend {
     }
   }
   void CapturePagedCheckpoint(Slot& s, std::span<const int> ids, const std::vector<ImageInput>& imgs, bool refresh,
-                              bool branch_point = false) {
+                              bool branch_point = false, bool use_mid_pass = false) {
     if (!s.pool_seq_opened || ids.empty()) return;
     if (s.route.Routed() && !s.reply_tenant && ids.size() > s.route.safe_prompt_tokens) return;
     const auto routes = s.routes.Prefix(ids.size());
@@ -2163,7 +2157,8 @@ class NemoSession final : public ffi::SessionBackend {
       const auto existing = kv_pool_->GetGdpCheckpoint(s.pool_seq_id, block_idx);
       if (existing.has_value() && !refresh && Checkpoints().FindGrid(existing->checkpoint_id)) return;
       std::vector<uint8_t> gdp(kNemoGdpCheckpointBytes);
-      model_.ExtractGdpCheckpoint(s.index, gdp.data());
+      if (use_mid_pass) model_.ExtractMidPassCheckpoint(s.index, gdp.data());
+      else model_.ExtractGdpCheckpoint(s.index, gdp.data());
       const uint64_t cid = Checkpoints().NextGridId();
       if (kv_pool_->AttachGdpCheckpoint(s.pool_seq_id, block_idx, cid)) {
         if (existing.has_value()) Checkpoints().EraseGrid(existing->checkpoint_id);
