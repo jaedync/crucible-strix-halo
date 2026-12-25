@@ -17,6 +17,7 @@ fails closed to full CI.
 from __future__ import annotations
 
 import argparse
+import ast
 import fnmatch
 import functools
 import json
@@ -68,8 +69,16 @@ SUBPROCESS_OR_SHARED_PY_PATTERNS = (
     "tests/fake_*.py",
 )
 
-RUST_PARITY_TEST = "tests/test_api_key_command.py"
-RUST_PARITY_EXTRA_PATHS = frozenset({"crucible", RUST_PARITY_TEST})
+RUST_PARITY_TESTS = frozenset({
+    "tests/test_api_key_command.py",
+    "tests/test_cli_policy_unification.py",
+})
+RUST_PARITY_EXTRA_PATHS = frozenset({"crucible"}) | RUST_PARITY_TESTS
+LIVE_CRUCIBLE_BIN_PATHS = frozenset({
+    "build/crucible",
+    "rust/target/debug/crucible",
+    "rust/target/release/crucible",
+})
 
 CPP_TEST_SUFFIXES = (".cpp", ".cc", ".c", ".h", ".hpp", ".hip", ".cuh", ".inc")
 
@@ -201,6 +210,50 @@ def rust_external_file_refs(root: Path) -> frozenset[str]:
     return frozenset(refs)
 
 
+def _references_live_crucible_binary(path: Path) -> bool:
+    """Return True when a test module constructs ROOT / 'build/crucible' (or rust/target crucible)."""
+    try:
+        tree = ast.parse(path.read_text(encoding="utf-8", errors="replace"), filename=str(path))
+    except SyntaxError:
+        return False
+    for node in ast.walk(tree):
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
+            if (
+                isinstance(node.left, ast.Name)
+                and node.left.id == "ROOT"
+                and isinstance(node.right, ast.Constant)
+                and isinstance(node.right.value, str)
+                and node.right.value in LIVE_CRUCIBLE_BIN_PATHS
+            ):
+                return True
+            if (
+                isinstance(node.left, ast.BinOp)
+                and isinstance(node.left.op, ast.Div)
+                and isinstance(node.left.left, ast.Name)
+                and node.left.left.id == "ROOT"
+                and isinstance(node.left.right, ast.Constant)
+                and node.left.right.value == "build"
+                and isinstance(node.right, ast.Constant)
+                and node.right.value == "crucible"
+            ):
+                return True
+    return False
+
+
+@functools.lru_cache(maxsize=4)
+def rust_parity_tests(root: Path) -> frozenset[str]:
+    """Return every Python test under tests/ that executes the compiled build/crucible binary."""
+    tests = set(RUST_PARITY_TESTS)
+    tests_dir = root / "tests"
+    if tests_dir.is_dir():
+        for path in sorted(tests_dir.rglob("test_*.py")):
+            if "__pycache__" in path.parts:
+                continue
+            if _references_live_crucible_binary(path):
+                tests.add(path.relative_to(root).as_posix())
+    return frozenset(tests)
+
+
 def _needs_cxx_compiler(root: Path, test_files: set[str]) -> bool:
     for rel in test_files:
         p = root / rel
@@ -233,6 +286,8 @@ def plan_pr(root: Path, event: str, entries: list[dict[str, str]] | None) -> dic
 
     changed_paths = [e["path"] for e in entries]
     rust_refs = rust_external_file_refs(root)
+    parity_tests = rust_parity_tests(root)
+    parity_extra_paths = RUST_PARITY_EXTRA_PATHS | parity_tests
     graph_cache: list[tuple[set[str], dict[str, set[str]]]] = []
 
     def get_graph() -> tuple[set[str], dict[str, set[str]]]:
@@ -262,14 +317,14 @@ def plan_pr(root: Path, event: str, entries: list[dict[str, str]] | None) -> dic
         reasons.append(why)
 
     def reaches_rust_parity(rel: str) -> bool:
-        if rel in RUST_PARITY_EXTRA_PATHS:
+        if rel in parity_extra_paths:
             return True
         if not rel.endswith(".py"):
             return False
         known, rev = get_graph()
         if rel not in known:
             return False
-        return RUST_PARITY_TEST in select_py.reachable_tests_from((rel,), rev)
+        return bool(parity_tests & select_py.reachable_tests_from((rel,), rev))
 
     for rel in changed_paths:
         if rel in rust_refs:
@@ -354,7 +409,7 @@ def plan_pr(root: Path, event: str, entries: list[dict[str, str]] | None) -> dic
                     continue
                 py_tests = {t for t in reached if t.startswith("tests/")}
                 misc_tests = {t for t in reached if not t.startswith("tests/")}
-                if RUST_PARITY_TEST in py_tests:
+                if parity_tests & py_tests:
                     run_rust_build = True
                 if py_tests:
                     add_affected(py_tests, f"py:{rel}")

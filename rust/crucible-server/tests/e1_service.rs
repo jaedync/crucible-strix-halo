@@ -382,7 +382,7 @@ fn server_defaults_the_think_cap_sees_the_final_count() {
             r#"{"kind": "chat", "model": "crucible", "max_tokens": 2048, "spec": 7, "stream": false, "include_usage": false, "enable_thinking": true, "reasoning_effort": "xhigh", "return_token_ids": false, "prompt": null, "messages": [{"role": "user", "content": "Hi", "reasoning_content": ""}], "temperature": 0.0, "top_k": 0, "top_p": 1.0, "min_p": 0.0, "seed": 14871525533254777803, "draft_q": 0.3, "draft_head": "64k", "mtp_prefix": 4096, "draft_adapt": null, "cache_control": "auto", "tools": [], "tool_choice": "auto", "parallel_tool_calls": true, "stop": [], "crucible_metrics": false, "preserve_thinking": null, "thinking_budget": null, "images": [], "top_logprobs": 0, "max_tokens_all": false, "thinking_skipped_by": null, "ablate": false, "constraint": null, "render_tools": null, "effort_word": null, "rope_clamped_from": 0, "rope_mode": null, "presence_penalty": 0.0, "frequency_penalty": 0.0, "repetition_penalty": 1.0, "penalty_prompt": null, "supplied_sampling": []}"#,
             true,
         );
-        assert_eq!(s.think_cap(&planned).map(|c| (c.tokens, c.by)), Some((1024, "answer_room")));
+        assert_eq!(s.think_cap(&planned).map(|c| (c.tokens, c.by)), Some((1536, "answer_room")));
     }
 }
 
@@ -443,7 +443,7 @@ fn server_defaults_a_small_context_leaves_the_answer_room_rule_unchanged() {
             r#"{"kind": "chat", "model": "crucible", "max_tokens": 40, "spec": 7, "stream": false, "include_usage": false, "enable_thinking": true, "reasoning_effort": "xhigh", "return_token_ids": false, "prompt": null, "messages": [{"role": "user", "content": "Hi", "reasoning_content": ""}], "temperature": 0.0, "top_k": 0, "top_p": 1.0, "min_p": 0.0, "seed": 17154039659412494232, "draft_q": 0.3, "draft_head": "64k", "mtp_prefix": 4096, "draft_adapt": null, "cache_control": "auto", "tools": [], "tool_choice": "auto", "parallel_tool_calls": true, "stop": [], "crucible_metrics": false, "preserve_thinking": null, "thinking_budget": null, "images": [], "top_logprobs": 0, "max_tokens_all": false, "thinking_skipped_by": null, "ablate": false, "constraint": null, "render_tools": null, "effort_word": null, "rope_clamped_from": 0, "rope_mode": null, "presence_penalty": 0.0, "frequency_penalty": 0.0, "repetition_penalty": 1.0, "penalty_prompt": null, "supplied_sampling": []}"#,
             true,
         );
-        assert_eq!(s.think_cap(&planned).map(|c| (c.tokens, c.by)), Some((1, "answer_room")));
+        assert_eq!(s.think_cap(&planned).map(|c| (c.tokens, c.by)), Some((30, "answer_room")));
     }
 }
 
@@ -2041,9 +2041,10 @@ fn qwen4_max_room_uses_the_qwen4_native_positions() {
 #[test]
 fn min_thinking_the_rule_on_the_close_limit() {
     assert!(crucible_chat::thinking::skips_thinking(256, None, None, 256));
-    assert!(crucible_chat::thinking::skips_thinking(1100, None, None, 256));
-    assert!(crucible_chat::thinking::skips_thinking(1279, None, None, 256));
-    assert!(!crucible_chat::thinking::skips_thinking(1280, None, None, 256));
+    assert!(crucible_chat::thinking::skips_thinking(340, None, None, 256));
+    assert!(!crucible_chat::thinking::skips_thinking(341, None, None, 256));
+    assert!(crucible_chat::thinking::skips_thinking(1279, None, Some(1024), 256));
+    assert!(!crucible_chat::thinking::skips_thinking(1280, None, Some(1024), 256));
     assert!(crucible_chat::thinking::skips_thinking(10, None, Some(5), 256));
 }
 
@@ -2064,16 +2065,23 @@ fn think_budget_cap() {
     );
     assert_eq!(
         crucible_chat::thinking::think_cap(2048, None, None).map(|c| (c.tokens, c.by)),
-        Some((1024, "answer_room"))
+        Some((1536, "answer_room"))
     );
-    assert_eq!(crucible_chat::thinking::think_cap(256, None, None).map(|c| (c.tokens, c.by)), Some((1, "answer_room")));
+    assert_eq!(
+        crucible_chat::thinking::think_cap(256, None, None).map(|c| (c.tokens, c.by)),
+        Some((192, "answer_room"))
+    );
     assert_eq!(
         crucible_chat::thinking::think_cap(32768, Some(500), None).map(|c| (c.tokens, c.by)),
         Some((500, "max_thinking_tokens"))
     );
     assert_eq!(
         crucible_chat::thinking::think_cap(32768, Some(30000), None).map(|c| (c.tokens, c.by)),
-        Some((27853, "answer_room"))
+        Some((30000, "max_thinking_tokens"))
+    );
+    assert_eq!(
+        crucible_chat::thinking::think_cap(32768, Some(32000), None).map(|c| (c.tokens, c.by)),
+        Some((31744, "answer_room"))
     );
     assert_eq!(crucible_chat::thinking::think_cap(32768, None, Some(0)).map(|c| (c.tokens, c.by)), None);
     assert_eq!(
@@ -2203,7 +2211,7 @@ fn min_thinking_an_explicit_request_budget() {
             r#"{"kind": "chat", "model": "crucible", "max_tokens": 256, "spec": 7, "stream": false, "include_usage": false, "enable_thinking": true, "reasoning_effort": "xhigh", "return_token_ids": false, "prompt": null, "messages": [{"role": "user", "content": "Hi", "reasoning_content": ""}], "temperature": 0.0, "top_k": 0, "top_p": 1.0, "min_p": 0.0, "seed": 7, "draft_q": 0.3, "draft_head": "64k", "mtp_prefix": 4096, "draft_adapt": null, "cache_control": "auto", "tools": [], "tool_choice": "auto", "parallel_tool_calls": true, "stop": [], "crucible_metrics": false, "preserve_thinking": null, "thinking_budget": 100, "images": [], "top_logprobs": 0, "max_tokens_all": false, "thinking_skipped_by": null, "ablate": false, "constraint": null, "render_tools": null, "effort_word": null, "rope_clamped_from": 0, "rope_mode": null, "presence_penalty": 0.0, "frequency_penalty": 0.0, "repetition_penalty": 1.0, "penalty_prompt": null, "supplied_sampling": []}"#,
             false,
         );
-        assert_eq!(s.think_cap(&planned).map(|c| (c.tokens, c.by)), Some((1, "answer_room")));
+        assert_eq!(s.think_cap(&planned).map(|c| (c.tokens, c.by)), Some((100, "max_thinking_tokens")));
     }
     {
         let (s, _) = service(
@@ -2225,7 +2233,7 @@ fn min_thinking_an_explicit_request_budget() {
             r#"{"kind": "chat", "model": "crucible", "max_tokens": 256, "spec": 7, "stream": false, "include_usage": false, "enable_thinking": true, "reasoning_effort": "xhigh", "return_token_ids": false, "prompt": null, "messages": [{"role": "user", "content": "Hi", "reasoning_content": ""}], "temperature": 0.0, "top_k": 0, "top_p": 1.0, "min_p": 0.0, "seed": 7, "draft_q": 0.3, "draft_head": "64k", "mtp_prefix": 4096, "draft_adapt": null, "cache_control": "auto", "tools": [], "tool_choice": "auto", "parallel_tool_calls": true, "stop": [], "crucible_metrics": false, "preserve_thinking": null, "thinking_budget": 100, "images": [], "top_logprobs": 0, "max_tokens_all": false, "thinking_skipped_by": null, "ablate": false, "constraint": null, "render_tools": null, "effort_word": null, "rope_clamped_from": 0, "rope_mode": null, "presence_penalty": 0.0, "frequency_penalty": 0.0, "repetition_penalty": 1.0, "penalty_prompt": null, "supplied_sampling": []}"#,
             false,
         );
-        assert_eq!(s.think_cap(&planned).map(|c| (c.tokens, c.by)), Some((1, "answer_room")));
+        assert_eq!(s.think_cap(&planned).map(|c| (c.tokens, c.by)), Some((100, "max_thinking_tokens")));
     }
 }
 
@@ -2252,7 +2260,7 @@ fn min_thinking_a_server_thinking_budget() {
             r#"{"kind": "chat", "model": "crucible", "max_tokens": 256, "spec": 7, "stream": false, "include_usage": false, "enable_thinking": true, "reasoning_effort": "xhigh", "return_token_ids": false, "prompt": null, "messages": [{"role": "user", "content": "Hi", "reasoning_content": ""}], "temperature": 0.0, "top_k": 0, "top_p": 1.0, "min_p": 0.0, "seed": 7, "draft_q": 0.3, "draft_head": "64k", "mtp_prefix": 4096, "draft_adapt": null, "cache_control": "auto", "tools": [], "tool_choice": "auto", "parallel_tool_calls": true, "stop": [], "crucible_metrics": false, "preserve_thinking": null, "thinking_budget": null, "images": [], "top_logprobs": 0, "max_tokens_all": false, "thinking_skipped_by": null, "ablate": false, "constraint": null, "render_tools": null, "effort_word": null, "rope_clamped_from": 0, "rope_mode": null, "presence_penalty": 0.0, "frequency_penalty": 0.0, "repetition_penalty": 1.0, "penalty_prompt": null, "supplied_sampling": []}"#,
             false,
         );
-        assert_eq!(s.think_cap(&planned).map(|c| (c.tokens, c.by)), Some((1, "answer_room")));
+        assert_eq!(s.think_cap(&planned).map(|c| (c.tokens, c.by)), Some((100, "max_thinking_tokens")));
     }
     {
         let (s, _) = service(
@@ -2274,7 +2282,7 @@ fn min_thinking_a_server_thinking_budget() {
             r#"{"kind": "chat", "model": "crucible", "max_tokens": 256, "spec": 7, "stream": false, "include_usage": false, "enable_thinking": true, "reasoning_effort": "xhigh", "return_token_ids": false, "prompt": null, "messages": [{"role": "user", "content": "Hi", "reasoning_content": ""}], "temperature": 0.0, "top_k": 0, "top_p": 1.0, "min_p": 0.0, "seed": 7, "draft_q": 0.3, "draft_head": "64k", "mtp_prefix": 4096, "draft_adapt": null, "cache_control": "auto", "tools": [], "tool_choice": "auto", "parallel_tool_calls": true, "stop": [], "crucible_metrics": false, "preserve_thinking": null, "thinking_budget": null, "images": [], "top_logprobs": 0, "max_tokens_all": false, "thinking_skipped_by": null, "ablate": false, "constraint": null, "render_tools": null, "effort_word": null, "rope_clamped_from": 0, "rope_mode": null, "presence_penalty": 0.0, "frequency_penalty": 0.0, "repetition_penalty": 1.0, "penalty_prompt": null, "supplied_sampling": []}"#,
             false,
         );
-        assert_eq!(s.think_cap(&planned).map(|c| (c.tokens, c.by)), Some((1, "answer_room")));
+        assert_eq!(s.think_cap(&planned).map(|c| (c.tokens, c.by)), Some((100, "max_thinking_tokens")));
     }
 }
 
@@ -2354,6 +2362,7 @@ fn min_thinking_max_decides_with_the_context_room() {
                     ..Default::default()
                 },
                 min_thinking_tokens: 256,
+                thinking_answer_room: Some(1024),
                 ..ServiceOptions::default()
             },
         );
@@ -2416,6 +2425,7 @@ fn min_thinking_max_with_a_large_room_keeps_thinking() {
                     ..Default::default()
                 },
                 min_thinking_tokens: 256,
+                thinking_answer_room: Some(1024),
                 ..ServiceOptions::default()
             },
         );
@@ -2478,6 +2488,7 @@ fn min_thinking_max_at_the_edge_uses_the_thinking_on_room() {
                     ..Default::default()
                 },
                 min_thinking_tokens: 256,
+                thinking_answer_room: Some(1024),
                 ..ServiceOptions::default()
             },
         );
@@ -2526,7 +2537,12 @@ fn min_thinking_clamp_decides_with_the_clamped_count() {
                 t.flags = vec![];
                 t
             },
-            ServiceOptions { clamp_max_tokens: true, min_thinking_tokens: 256, ..ServiceOptions::default() },
+            ServiceOptions {
+                clamp_max_tokens: true,
+                min_thinking_tokens: 256,
+                thinking_answer_room: Some(1024),
+                ..ServiceOptions::default()
+            },
         );
         let r = validate(r#"{"model": "crucible", "messages": [{"role": "user", "content": "Hi"}], "enable_thinking": true, "max_tokens": 32768}"#, "chat", &{ let mut o = opts("crucible"); o.defaults = ServerDefaults { temperature: 0.0, top_k: 0, top_p: 1.0, min_p: 0.0, max_tokens: MaxDefault::Count(128), spec: 7, max_spec: 7, presence_penalty: 0.0, non_thinking: None, ..Default::default() }; o }).unwrap();
         let (planned, ids, _) = s.plan(&r).unwrap();
@@ -2553,7 +2569,7 @@ fn min_thinking_both_fit_skips() {
                 t.flags = vec![];
                 t
             },
-            ServiceOptions { min_thinking_tokens: 256, ..ServiceOptions::default() },
+            ServiceOptions { min_thinking_tokens: 256, thinking_answer_room: Some(1024), ..ServiceOptions::default() },
         );
         let r = validate(r#"{"model": "crucible", "messages": [{"role": "user", "content": "Hi"}], "enable_thinking": true, "max_tokens": 256}"#, "chat", &{ let mut o = opts("crucible"); o.defaults = ServerDefaults { temperature: 0.0, top_k: 0, top_p: 1.0, min_p: 0.0, max_tokens: MaxDefault::Count(128), spec: 7, max_spec: 7, presence_penalty: 0.0, non_thinking: None, ..Default::default() }; o }).unwrap();
         let (planned, ids, _) = s.plan(&r).unwrap();
@@ -2580,7 +2596,7 @@ fn min_thinking_only_the_thinking_off_plan_overflows_keeps_thinking() {
                 t.flags = vec![];
                 t
             },
-            ServiceOptions { min_thinking_tokens: 256, ..ServiceOptions::default() },
+            ServiceOptions { min_thinking_tokens: 256, thinking_answer_room: Some(1024), ..ServiceOptions::default() },
         );
         let r = validate(r#"{"model": "crucible", "messages": [{"role": "user", "content": "Hi"}], "enable_thinking": true, "max_tokens": 256}"#, "chat", &{ let mut o = opts("crucible"); o.defaults = ServerDefaults { temperature: 0.0, top_k: 0, top_p: 1.0, min_p: 0.0, max_tokens: MaxDefault::Count(128), spec: 7, max_spec: 7, presence_penalty: 0.0, non_thinking: None, ..Default::default() }; o }).unwrap();
         let (planned, ids, _) = s.plan(&r).unwrap();
@@ -2607,7 +2623,7 @@ fn min_thinking_the_thinking_on_plan_overflows_keeps_the_old_refusal() {
                 t.flags = vec![];
                 t
             },
-            ServiceOptions { min_thinking_tokens: 256, ..ServiceOptions::default() },
+            ServiceOptions { min_thinking_tokens: 256, thinking_answer_room: Some(1024), ..ServiceOptions::default() },
         );
         let r = validate(r#"{"model": "crucible", "messages": [{"role": "user", "content": "Hi"}], "enable_thinking": true, "max_tokens": 256, "seed": 7}"#, "chat", &{ let mut o = opts("crucible"); o.defaults = ServerDefaults { temperature: 0.0, top_k: 0, top_p: 1.0, min_p: 0.0, max_tokens: MaxDefault::Count(128), spec: 7, max_spec: 7, presence_penalty: 0.0, non_thinking: None, ..Default::default() }; o }).unwrap();
         let (planned, ids, _) = s.plan(&r).unwrap();
@@ -2629,7 +2645,7 @@ fn min_thinking_the_thinking_on_plan_overflows_keeps_the_old_refusal() {
                 t.flags = vec![];
                 t
             },
-            ServiceOptions { min_thinking_tokens: 0, ..ServiceOptions::default() },
+            ServiceOptions { min_thinking_tokens: 0, thinking_answer_room: Some(1024), ..ServiceOptions::default() },
         );
         let r = validate(r#"{"model": "crucible", "messages": [{"role": "user", "content": "Hi"}], "enable_thinking": true, "max_tokens": 256, "seed": 7}"#, "chat", &{ let mut o = opts("crucible"); o.defaults = ServerDefaults { temperature: 0.0, top_k: 0, top_p: 1.0, min_p: 0.0, max_tokens: MaxDefault::Count(128), spec: 7, max_spec: 7, presence_penalty: 0.0, non_thinking: None, ..Default::default() }; o }).unwrap();
         let (planned, ids, _) = s.plan(&r).unwrap();
@@ -2732,6 +2748,7 @@ fn min_thinking_max_where_only_the_off_plan_overflows() {
                     ..Default::default()
                 },
                 min_thinking_tokens: 256,
+                thinking_answer_room: Some(1024),
                 ..ServiceOptions::default()
             },
         );
@@ -2805,6 +2822,7 @@ fn qwen4_vendor_a_skipped_request_takes_the_non_thinking_defaults() {
                     ..Default::default()
                 },
                 min_thinking_tokens: 256,
+                thinking_answer_room: Some(1024),
                 ..ServiceOptions::default()
             },
         );
@@ -2853,6 +2871,7 @@ fn qwen4_vendor_a_skipped_request_takes_the_non_thinking_defaults() {
                     ..Default::default()
                 },
                 min_thinking_tokens: 256,
+                thinking_answer_room: Some(1024),
                 ..ServiceOptions::default()
             },
         );

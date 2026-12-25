@@ -3,6 +3,7 @@
 use super::{control, ARGS, END_THINK, EOS, SPECIALS, THINK, TOOL_CALLS};
 use crate::glm5next::{json_end_strict, JsonScan};
 use crate::pyjson::{self, LoadOptions};
+use crate::reply_marks::Marks;
 use crate::tools::{call_object::call_object, new_call_id, output, schema, CallForms};
 use crate::{Dict, Value};
 use std::borrow::Cow;
@@ -74,6 +75,22 @@ fn before_control(id: u32, raw: &str) -> &str {
         None if id == EOS => raw,
         None => &raw[..raw.len() - raw.trim_start_matches('\u{FFFD}').len()],
     }
+}
+
+/// The call controls in the answer of a reply without calls. When no tool is available, the parser gives the text of a
+/// call as content and drops [TOOL_CALLS] and [ARGS]. None if the client got another content.
+pub fn dropped_controls(ids: &[u32], decode: impl Fn(&[u32]) -> Option<String>, content: &str) -> Option<Marks<u32>> {
+    let answer = ids.iter().rposition(|id| *id == END_THINK).map_or(0, |at| at + 1);
+    let (mut text, mut marks, mut known) = (String::new(), Marks::new(), true);
+    for run in ids[answer..].chunk_by(|a, b| *a >= SPECIALS && *b >= SPECIALS) {
+        match run[0] {
+            EOS => break,
+            id @ (TOOL_CALLS | ARGS) => marks.push((text.len(), id)),
+            id if id < SPECIALS => known = false,
+            _ => text.push_str(&decode(run)?),
+        }
+    }
+    (text == content).then(|| if known { marks } else { Marks::new() })
 }
 
 fn strict_json(raw: &str) -> Result<Value, &'static str> {

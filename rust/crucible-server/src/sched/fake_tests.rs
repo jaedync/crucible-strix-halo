@@ -191,7 +191,7 @@ fn run_pair(b: &Started, decode_tokens: i64) -> (Vec<i64>, Vec<i64>) {
 fn test_passes_publish_inside_the_chunk() {
     let scratch = Scratch::new();
     let b = interleave_start(&scratch, &[]);
-    assert_eq!(b.shared.config().event_capacity, 32 + 9 * 6);
+    assert_eq!(b.shared.config().event_capacity, 32 + super::scheduler::PASS_EVENTS * 6);
     let (decoded, prompted) = run_pair(&b, 30);
     assert_eq!(decoded, range(2, 32));
     assert_eq!(prompted, vec![40, 41]);

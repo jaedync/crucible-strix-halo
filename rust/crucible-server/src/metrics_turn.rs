@@ -400,7 +400,14 @@ pub fn request_line(first: &Dict, event: &Dict, cont: Option<(&Dict, &ThinkCap, 
             event.insert("cache_class_unknown".into(), Value::Bool(true));
             // Its last step counters (note_token) stand in for the done event's.
             let draft = turn_draft(&[(first, first.get("draft_live"))]);
-            return turn_line(Some(&summary), &event, draft.as_ref(), Some(&load));
+            let line = turn_line(Some(&summary), &event, draft.as_ref(), Some(&load));
+            let mut extra = Dict::new();
+            if event.contains_key("think_closed_at") {
+                extra.insert("think_closed_at".into(), get(&event, "think_closed_at"));
+                extra.insert("think_closed_by".into(), get(&event, "think_closed_by"));
+                extra.extend(written_counts(&event));
+            }
+            return if extra.is_empty() { line } else { merge_line(&line, extra).unwrap_or(line) };
         }
         let done = Value::Dict(event.clone());
         let draft = turn_draft(&[(first, Some(&done))]);
@@ -436,7 +443,16 @@ pub fn request_line(first: &Dict, event: &Dict, cont: Option<(&Dict, &ThinkCap, 
     extra.insert("cont_ms".into(), cont_ms);
     // completion_tokens is what the client got: the first job's tokens, the close text that the server wrote at once,
     // and the continuation's tokens. decode_s spans the whole turn, so the engine's rate is generated_tokens / decode_s.
-    if let (Some(Value::Int(total)), Some(after_close @ Value::Int(_))) =
+    let written = written_counts(event);
+    if let (Some(Value::Int(total)), Some(Value::Int(forced))) =
+        (event.get("completion_tokens"), written.get("forced_tokens"))
+    {
+        // The handler counted the text of each close. A reply can have more than one.
+        if event.get("classes_known").is_some_and(Value::truthy) {
+            extra.extend(closed_classes(first, cont_turn, closed.tokens, *forced, *total));
+        }
+        extra.extend(written);
+    } else if let (Some(Value::Int(total)), Some(after_close @ Value::Int(_))) =
         (event.get("completion_tokens"), cont_event.get("completion_tokens"))
     {
         if let Ok(Value::Int(generated)) = add(&Value::Int(closed.tokens), after_close) {
@@ -448,6 +464,16 @@ pub fn request_line(first: &Dict, event: &Dict, cont: Option<(&Dict, &ThinkCap, 
         }
     }
     merge_line(&line, extra).unwrap_or(line)
+}
+
+/// generated_tokens and forced_tokens from the handler's own count of the text that it wrote; empty without the count.
+fn written_counts(event: &Dict) -> Dict {
+    match (event.get("completion_tokens"), event.get("forced_tokens")) {
+        (Some(Value::Int(total)), Some(Value::Int(forced))) if (0..=*total).contains(forced) => crate::dict! {
+            "generated_tokens" => total - forced, "forced_tokens" => *forced
+        },
+        _ => Dict::new(),
+    }
 }
 
 /// json.loads(line.split(" ", 1)[1]) | extra, dumped again; None when Python raises TypeError or ValueError.
@@ -513,6 +539,23 @@ mod tests {
             prop_assert_eq!(crate::pyval::as_f64(summary.get("prefill_s")), Some(work));
             prop_assert_eq!(crate::pyval::as_f64(summary.get("between_chunks_s")), Some(now - work));
             prop_assert_eq!(crate::pyval::as_int(Some(&chunk_rows(&turn))), Some(rows));
+        }
+    }
+
+    /// The last job of a longer reply knows nothing about the jobs before it.
+    #[test]
+    fn the_handler_count_of_forced_tokens_wins_and_classes_need_two_jobs() {
+        let first = dict! {"think_tokens" => 10};
+        let cont = dict! {"tool_tokens" => 0, "answer_tokens" => 5};
+        let closed = ThinkCap { tokens: 10, by: "loop_guard" };
+        for known in [true, false] {
+            let event = dict! {"completion_tokens" => 18, "forced_tokens" => 3, "classes_known" => known};
+            let line = request_line(&first, &event, Some((&cont, &closed, &dict! {"completion_tokens" => 2})));
+            let v = pyjson::loads(line.strip_prefix("crucible_turn ").unwrap()).unwrap();
+            let int = |key: &str| crate::pyval::as_int(v.get(key));
+            assert_eq!((int("generated_tokens"), int("forced_tokens")), (Some(15), Some(3)));
+            let classes = (int("think_tokens"), int("answer_tokens"));
+            assert_eq!(classes, if known { (Some(13), Some(5)) } else { (None, None) });
         }
     }
 

@@ -4,7 +4,8 @@
 // with 0xa5 poison canaries, special IEEE edge cases, and rows 1,16,31,127,128,129,257,8192.
 #include "kernel_fixture.h"
 #include "w2_fixture.h"
-#include "../../engine/model/nemochonk/kernels/native_experts.h"
+#include "../../engine/model/nemochonk/kernels/native_expert_sparse.h"
+#include "../../engine/model/nemochonk/kernels/native_route.h"
 #include "../../engine/model/nemochonk/kernels/sparse_decode.h"
 #include "../../engine/model/nemochonk/ops.h"
 #ifndef HIP_OK
@@ -20,6 +21,7 @@ namespace crucible::nemochonk::gpu { namespace k = kernels; }
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <random>
 #include <string>
 #include <vector>
@@ -31,6 +33,7 @@ using fixture::Buffer;
 
 namespace {
 std::mt19937 rng(20261224);
+bool layers_ok = true;
 
 template <class T>
 void Poison(const Buffer<T>& buf) {
@@ -70,7 +73,8 @@ struct ExpertWeightsFixture {
   Buffer<const uint8_t*> table;
   std::vector<size_t> s1_off, s2_off;
 
-  ExpertWeightsFixture()
+  // dead: three of four W1 outputs have no positive weight, so inputs above zero give activations of zero there.
+  explicit ExpertWeightsFixture(bool dead = false)
       : w1_buf(size_t(kExpCount) * kWBytes),
         w2_buf(size_t(kExpCount) * kWBytes),
         s1_buf(size_t(kExpCount) * (kInner * 2 + 4096)),
@@ -84,6 +88,11 @@ struct ExpertWeightsFixture {
       std::vector<uint8_t> raw1(kWBytes), raw2(kWBytes);
       for (auto& b : raw1) b = uint8_t(rng());
       for (auto& b : raw2) b = uint8_t(rng());
+      if (dead) {
+        for (int c = 0; c < kInner; ++c)
+          if (rng() % 4)
+            for (int b = 0; b < kLatent / 2; ++b) raw1[size_t(c) * (kLatent / 2) + b] |= 0x88;
+      }
       // Convert W2 to column-major stored order.
       auto col2 = w2_test::ColumnMajor(raw2);
       std::memcpy(w1_all.data() + size_t(e) * kWBytes, raw1.data(), kWBytes);
@@ -210,6 +219,131 @@ void CheckMixNormEdgeCases() {
   std::puts("PASS PrefillMixNormPanel edge cases (NaN, +/-Inf, -0.0, denormals, overflow, ties, tail padding)");
 }
 
+// The W1 epilogue on accumulators of every magnitude, with rows of zeros and rows whose peak is far below the floor.
+static __global__ void EpilogueKernel(const float* acc, uint16_t* expected, native_activation::Bytes got,
+                                      const uint16_t* activation, int span) {
+  const int t = threadIdx.x, lane = t & 15, row = t / 16;
+  linear::Float8 v[2];
+  __builtin_memcpy(v, acc + (size_t(blockIdx.x) * 32 + t) * 16, sizeof(v));
+  linear::StoreGroup(expected + (size_t(blockIdx.x) * 16 + row) * 64 + lane, v, row, span, lane, activation);
+  got.values += (size_t(blockIdx.x) * 16 + row) * 64 + lane;
+  got.scales += (size_t(blockIdx.x) * 16 + row) * native_activation::Bytes::kGroups;
+  native_activation::StoreGroup(got, v, row, span, lane, native_activation::Table(activation));
+}
+
+// The decode of W2: the BF16 values of each row, two for each thread.
+static __global__ void DecodeKernel(native_activation::Bytes y, uint32_t* values) {
+  const size_t row = size_t(blockIdx.x) * 16 + threadIdx.x / 16;
+  const uint32_t codes = reinterpret_cast<const uint16_t*>(y.values)[row * 32 + threadIdx.x % 16];
+  values[row * 16 + threadIdx.x % 16] =
+      native_activation::DecodePair(codes, y.scales[row * native_activation::Bytes::kGroups]);
+}
+
+void CheckEpilogue(const Buffer<uint16_t>& activation) {
+  constexpr int kBlocks = 4096;
+  std::vector<float> host(size_t(kBlocks) * 32 * 16);
+  for (int b = 0; b < kBlocks; ++b) {
+    const int low = b % 4 == 0 ? -75 : b % 4 == 1 ? -60 : b % 4 == 2 ? -20 : 0;
+    const int high = b % 4 == 0 ? -40 : b % 4 == 3 ? b % 100 : 8;
+    for (int i = 0; i < 512; ++i) {
+      const int row = i % 8, exponent = low + int(rng() % unsigned(high - low + 1));
+      float v = std::ldexp(1.f + float(rng() >> 9) * 0x1p-23f, exponent);
+      if (rng() % 8 == 0) v = __builtin_bit_cast(float, (__builtin_bit_cast(uint32_t, v) & 0xffff0000u) | 0x8000u);
+      const bool zero_row = b % 3 == 0 && row == b % 8;
+      host[size_t(b) * 512 + i] = zero_row || rng() % 4 == 0 ? -v : v;
+    }
+  }
+  const Buffer<float> acc(host);
+  constexpr size_t kRows = size_t(kBlocks) * 16;
+  constexpr int kGroups = native_activation::Bytes::kGroups;
+  for (int span : {1, 7, 16}) {
+    Buffer<uint16_t> expected(kRows * 64);
+    Buffer<uint8_t> values(kRows * 64), scales(kRows * kGroups);
+    Buffer<uint32_t> decoded(kRows * 16);
+    Poison(expected);
+    Poison(values);
+    Poison(scales);
+    EpilogueKernel<<<kBlocks, 32>>>(acc.ptr, expected.ptr, {values.ptr, scales.ptr}, activation.ptr, span);
+    NK_CHECK(hipGetLastError());
+    DecodeKernel<<<kBlocks, 256>>>({values.ptr, scales.ptr}, decoded.ptr);
+    NK_CHECK(hipGetLastError());
+    const auto e = expected.Get();
+    const auto d = decoded.Get();
+    const auto v = values.Get(), s = scales.Get();
+    for (size_t r = 0; r < kRows; ++r) {
+      const bool live = int(r % 16) < span;
+      for (size_t c = 0; c < 64; ++c) {
+        const uint8_t code = v[r * 64 + c];
+        const bool same = live && c < 32 ? uint16_t(d[r * 16 + c / 2] >> (c % 2 * 16)) == e[r * 64 + c] : code == 0xa5;
+        if (!same) {
+          std::fprintf(stderr, "FAIL epilogue span=%d row=%zu column=%zu: code=%02x scale=%02x expected=%04x\n", span, r, c,
+                       code, s[r * kGroups], e[r * 64 + c]);
+          std::exit(1);
+        }
+      }
+      for (int g = live ? 1 : 0; g < kGroups; ++g)
+        if (s[r * kGroups + g] != 0xa5) {
+          std::fprintf(stderr, "FAIL epilogue scale span=%d row=%zu group=%d\n", span, r, g);
+          std::exit(1);
+        }
+    }
+  }
+}
+
+// The compile-time pair table holds the weights of the decoder that every other expert kernel uses.
+void CheckPairWords() {
+  for (int i = 0; i < ne::PairWords::kWords; ++i) {
+    uint32_t v[4];
+    format::BfTable(unsigned(expert_scales::kBase + i / 256)).Unpack(uint32_t(i % 256), v);
+    if (ne::kPairWords.words[i] != v[0]) {
+      std::fprintf(stderr, "FAIL PairWords[%d]: got=0x%08x expected=0x%08x\n", i, ne::kPairWords.words[i], v[0]);
+      std::exit(1);
+    }
+  }
+  std::puts("PASS PairWords");
+}
+
+// Routes, weights and inputs against gpu::RouteAndPrepare: ties in and across blocks, NaN, infinite scores and rows
+// without a finite score.
+void CheckRoutes(int rows) {
+  std::vector<float> h_logits(size_t(rows) * kExperts), h_bias(kExperts), h_down(size_t(rows) * kLatent);
+  constexpr float kInf = std::numeric_limits<float>::infinity(), kNan = std::numeric_limits<float>::quiet_NaN();
+  for (int e = 0; e < kExperts; ++e) h_bias[e] = e % 5 ? (int(rng() % 2001) - 1000) * 1e-4f : 0.f;
+  for (int r = 0; r < rows; ++r)
+    for (int e = 0; e < kExperts; ++e) {
+      float& v = h_logits[size_t(r) * kExperts + e];
+      if (r % 8 == 1) v = float(rng() % 3) - 1.f;
+      else if (r % 8 == 2) v = 0.f;
+      else if (r % 8 == 3) v = kNan;
+      else if (r % 8 == 4) v = rng() % 40 ? kNan : float(rng() % 5);
+      else if (r % 8 == 5) v = rng() % 3 ? -kInf : rng() % 2 ? kInf : 200.f;
+      else v = (int(rng() % 200001) - 100000) * 1e-4f;
+    }
+  for (float& v : h_down) v = std::ldexp(float(int(rng() % 65536) - 32768), -int(rng() % 24));
+  for (int c = 0; c < 64; ++c) h_down[c] = 0.f;
+  Buffer<float> logits(h_logits), bias(h_bias), stock_down(h_down), down(h_down);
+  const size_t slots = size_t(rows) * kTop;
+  Buffer<int> ref_ids(slots), ids(slots + 64);
+  Buffer<float> ref_weights(slots), weights(slots + 64);
+  Buffer<uint16_t> inputs(h_down.size() + 512);
+  Poison(ids);
+  Poison(weights);
+  Poison(inputs);
+  gpu::RouteAndPrepare(ref_ids.ptr, ref_weights.ptr, logits.ptr, bias.ptr, stock_down.ptr, rows);
+  NK_CHECK(native_route::Launch(logits.ptr, bias.ptr, down.ptr, ids.ptr, weights.ptr, inputs.ptr, rows));
+  CheckBitwiseWithCanary(ids, ref_ids.Get(), slots, "RouteRows.ids");
+  CheckBitwiseWithCanary(weights, ref_weights.Get(), slots, "RouteRows.weights");
+  const auto prepared = stock_down.Get();
+  std::vector<uint16_t> want(prepared.size());
+  for (size_t i = 0; i < want.size(); ++i) {
+    const auto bits = std::bit_cast<uint32_t>(prepared[i]);
+    NK_CHECK(bits & 0xffff ? hipErrorUnknown : hipSuccess);
+    want[i] = uint16_t(bits >> 16);
+  }
+  CheckBitwiseWithCanary(inputs, want, want.size(), "RouteRows.inputs");
+  std::printf("PASS RouteRows rows=%d (bitwise + canary)\n", rows);
+}
+
 void CheckEndToEndRows(const ExpertWeightsFixture& wf, const Buffer<uint16_t>& d_act, int rows) {
   const int slots = rows * kTop;
   const int padded = g64::PanelRows(rows);
@@ -262,6 +396,11 @@ void CheckEndToEndRows(const ExpertWeightsFixture& wf, const Buffer<uint16_t>& d
   Buffer<uint16_t> got_panel(size_t(padded) * kLatent + 512);
   Poison(d_out16);
   Poison(got_panel);
+  if (rows > linear::kShortPass) {
+    std::vector<uint16_t> token_rows(h_down.size());
+    std::transform(h_down.begin(), h_down.end(), token_rows.begin(), [](float v) { return format::Bfloat(v); });
+    NK_CHECK(hipMemcpy(d_out16.ptr, token_rows.data(), token_rows.size() * sizeof(uint16_t), hipMemcpyHostToDevice));
+  }
   NK_CHECK(ne::PrefillExpertsAndMixPanel(wf.table.ptr, d_ids.ptr, d_w.ptr, d_gain.ptr, d_down.ptr,
                                          d_mid.ptr, d_out16.ptr, got_panel.ptr, d_act.ptr,
                                          d_tiles.ptr, d_perm.ptr, d_ord.ptr, rows));
@@ -279,16 +418,80 @@ void CheckEndToEndRows(const ExpertWeightsFixture& wf, const Buffer<uint16_t>& d
   }
   std::printf("PASS %s (bitwise + canary)\n", tag.c_str());
 }
+
+static __global__ void CopyWords(const uint32_t* from, uint32_t* to, size_t words) {
+  for (size_t i = size_t(blockIdx.x) * 256 + threadIdx.x; i < words; i += size_t(gridDim.x) * 256) to[i] = from[i];
+}
+
+// The layers of a prompt pass use the same buffers one after the other, and the host does not wait between them.
+// Most columns are zero in all rows of an expert.
+void CheckLayers(const Buffer<uint16_t>& d_act, int rows) {
+  constexpr int kLayers = 8;
+  const ExpertWeightsFixture wf(true);
+  const int slots = rows * kTop, bound = TileBound<128>(slots);
+  const size_t panel = size_t(g64::PanelRows(rows)) * kLatent, words = size_t(rows) * kLatent / 2;
+  Buffer<int> d_perm(slots), d_ord(slots);
+  Buffer<Tile> d_tiles(bound);
+  Buffer<uint16_t> d_mid(size_t(slots) * kInner), d_out16(size_t(slots) * kLatent), got(panel * kLayers), want(panel);
+  Buffer<float> d_out32(size_t(slots) * kLatent), d_mix(size_t(rows) * kLatent);
+  const Buffer<float> d_w(std::vector<float>(slots, 0.25f));
+  const Buffer<uint16_t> d_gain(std::vector<uint16_t>(kLatent, format::Bfloat(1.f)));
+  std::vector<int> h_ids(size_t(slots) * kLayers);
+  for (int& e : h_ids) e = rng() % 3 ? int(rng() % kExperts) : int(rng() % 16);
+  std::vector<float> h_down(size_t(rows) * kLatent * kLayers);
+  for (float& v : h_down) v = format::Expand(format::Bfloat(float(1 + rng() % 1024) * 0x1p-10f));
+  std::vector<uint16_t> token_rows(h_down.size());
+  std::transform(h_down.begin(), h_down.end(), token_rows.begin(), [](float v) { return format::Bfloat(v); });
+  const Buffer<int> d_ids(h_ids);
+  const Buffer<float> d_down(h_down);
+  const Buffer<uint16_t> d_rows(token_rows);
+  const auto down = [&](int layer) { return d_down.ptr + size_t(layer) * rows * kLatent; };
+  NK_CHECK(hipDeviceSynchronize());
+  for (int i = 0; i < kLayers; ++i) {
+    CopyWords<<<256, 256>>>(reinterpret_cast<const uint32_t*>(d_rows.ptr) + i * words,
+                            reinterpret_cast<uint32_t*>(d_out16.ptr), words);
+    NK_CHECK(ne::PrefillExpertsAndMixPanel(wf.table.ptr, d_ids.ptr + size_t(i) * slots, d_w.ptr, d_gain.ptr, down(i),
+                                           d_mid.ptr, d_out16.ptr, got.ptr + i * panel, d_act.ptr, d_tiles.ptr,
+                                           d_perm.ptr, d_ord.ptr, rows));
+  }
+  const auto got_host = got.Get();
+  size_t bad = 0;
+  for (int i = 0; i < kLayers; ++i) {
+    // The stock kernels, from the same routes.
+    NK_CHECK((GroupRoutes<false, 128>(d_ids.ptr + size_t(i) * slots, slots, d_tiles.ptr, d_perm.ptr, d_ord.ptr, nullptr)));
+    auto* d_gx = reinterpret_cast<uint16_t*>(d_out32.ptr);
+    linear::GroupInput<<<(slots * (kLatent / 8) + 255) / 256, 256>>>(down(i), d_gx, d_perm.ptr, slots);
+    NK_CHECK(hipGetLastError());
+    NK_CHECK(brief::First(wf.table.ptr, d_tiles.ptr, d_gx, d_mid.ptr, d_act.ptr, slots, rows));
+    NK_CHECK(sparse::Prompt(wf.table.ptr, d_tiles.ptr, d_perm.ptr, d_mid.ptr, d_out32.ptr, slots, rows));
+    gpu::MixAndNormalize(d_mix.ptr, d_out32.ptr, d_w.ptr, d_gain.ptr, rows);
+    NK_CHECK(g64::PackInput<kLatent>(d_mix.ptr, want.ptr, rows));
+    const auto ref = want.Get();
+    size_t here = 0;
+    for (size_t j = 0; j < panel; ++j) here += ref[j] != got_host[i * panel + j];
+    if (here) std::printf("  layer %d: %zu of %zu differ\n", i, here, panel);
+    bad += here;
+  }
+  const bool ok = !bad;
+  std::printf("%s layers rows=%d: %zu values differ\n", ok ? "PASS" : "FAIL", rows, bad);
+  layers_ok &= ok;
+}
 }  // namespace
 
 int main() {
+  CheckPairWords();
   CheckMixNormEdgeCases();
   ExpertWeightsFixture wf;
   Buffer<uint16_t> d_act(linear::kActivationCount);
   NK_CHECK(linear::InitActivationTable(d_act.ptr));
-  for (int rows : {1, 16, 31, 127, 128, 129, 257, 8192}) {
+  CheckEpilogue(d_act);
+  std::puts("PASS epilogue");
+  for (int rows : {1, 5, 128, 1030}) CheckRoutes(rows);
+  for (int rows : {1, 16, 31, 127, 128, 129, 257, linear::kShortPass, linear::kShortPass + 1, 4096, 5003, 8192}) {
     CheckEndToEndRows(wf, d_act, rows);
   }
+  for (int rows : {linear::kShortPass + 1, 2048, 8192}) CheckLayers(d_act, rows);
+  if (!layers_ok) return 1;
   std::puts("ALL NATIVE EXPERTS PARITY TESTS PASSED");
   return 0;
 }

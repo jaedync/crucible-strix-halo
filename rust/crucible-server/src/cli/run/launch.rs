@@ -370,11 +370,10 @@ pub(super) fn run_and_cleanup<S: Startup>(
     if let Some(w) = &held.watchdog {
         w.stop();
     }
-    if let Some(server) = &held.server {
-        if let Err(e) = m.s.server_close(server) {
-            return Ok(Flow::Raise(e));
-        }
-    }
+    let server_closed = match &held.server {
+        Some(server) => m.s.server_close(server),
+        None => Ok(()),
+    };
     // The capture writes its last sums before the engine stops, and the engine stops even if that fails.
     let capture_closed = match &capture {
         Some(c) => m.s.close(c),
@@ -385,6 +384,9 @@ pub(super) fn run_and_cleanup<S: Startup>(
             return Ok(Flow::Raise(e));
         }
         notifier.close();
+    }
+    if let Err(e) = server_closed {
+        return Ok(Flow::Raise(e));
     }
     if let Err(e) = capture_closed {
         return Ok(Flow::Raise(e));

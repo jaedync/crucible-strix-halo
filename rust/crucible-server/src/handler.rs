@@ -277,6 +277,8 @@ pub struct Handler<'s> {
     group: Option<Arc<choices::Group>>,
     /// The thoughts that the server closed.
     closed_thoughts: usize,
+    /// The tokens that the server wrote for its closes.
+    forced_tokens: usize,
 }
 
 /// NemoChonk can open a thought again after a close, and each close starts a job. After this many closes, the next
@@ -304,6 +306,7 @@ impl<'s> Handler<'s> {
             choice_tokens: 0,
             group: None,
             closed_thoughts: 0,
+            forced_tokens: 0,
         }
     }
 
@@ -1327,9 +1330,20 @@ impl<'s> Handler<'s> {
             _ => (metrics::new_turn(), false),
         };
         let n = self.out().ids.len() as i64;
-        let counts = dict! {"prompt_tokens" => prompt_ids.len(), "completion_tokens" => n,
+        let mut counts = dict! {"prompt_tokens" => prompt_ids.len(), "completion_tokens" => n,
         "finish_reason" => event.get("finish_reason").cloned().unwrap_or(Value::Null)};
-        let line = if self.wire.jobs.len() == 1 {
+        if self.closed_thoughts > 0 {
+            counts.insert("forced_tokens".into(), Value::Int(self.forced_tokens as i64));
+            // The turns of the first and the last job hold all token classes only when there is no job between them.
+            let two_jobs = self.closed_thoughts == 1 && self.wire.jobs.len() == 2;
+            counts.insert("classes_known".into(), Value::Bool(two_jobs));
+        }
+        let line = if let (1, Some(closed)) = (self.wire.jobs.len(), self.out().closed.as_ref()) {
+            // The close took the last token, so no job follows it.
+            counts.insert("think_closed_at".into(), Value::Int(closed.tokens));
+            counts.insert("think_closed_by".into(), Value::str(closed.by));
+            metrics::request_line(&first, &counts, None, None, None)
+        } else if self.wire.jobs.len() == 1 {
             let done = if event.get("event").and_then(Value::as_str) == Some("done") { event } else { &counts };
             metrics::request_line(&first, done, None, None, None)
         } else if self.out().closed.is_none() {
@@ -1382,6 +1396,7 @@ impl<'s> Handler<'s> {
             let t = *token;
             self.with_output(|o, w, s| o.token(w, s, t, Value::Null))?;
         }
+        self.forced_tokens += written.len();
         if written.len() == close.len() {
             self.output.as_mut().unwrap().closed = Some(cap.clone());
         }
@@ -1419,9 +1434,10 @@ impl<'s> Handler<'s> {
     }
 }
 
-/// When the sentence leaves no answer token in room, the end token alone still lands the thought.
+/// The close text may use half of the room. In a smaller room the end token alone lands the thought, so the reserve
+/// goes to the answer.
 fn shortest_close(mut close: Vec<i64>, room: usize, end_id: Option<i64>) -> Vec<i64> {
-    if close.len() > 1 && close.len() >= room {
+    if close.len() > 1 && close.len() * 2 > room {
         if let Some(pos) = end_id.and_then(|e| close.iter().rposition(|&id| id == e)) {
             return vec![close[pos]];
         }

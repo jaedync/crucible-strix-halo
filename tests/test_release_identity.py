@@ -72,12 +72,14 @@ class BuildServerTest(unittest.TestCase):
             self.assertEqual(self.run_it(*args, "--dry-run").returncode, 2, args)
 
     def test_make_release_engine_passes_the_commit(self):
-        head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, capture_output=True, text=True, check=True).stdout.strip()
         release = subprocess.run(["make", "-n", "release-engine"], cwd=ROOT, capture_output=True, text=True)
-        self.assertIn(f"CRUCIBLE_GIT_SHA={head} CRUCIBLE_STATIC_CODECS=1 cargo build", release.stdout)
+        self.assertEqual(release.returncode, 0, release.stderr)
+        self.assertIn("bash tools/build_release_server.sh --out build/crucible", release.stdout)
+        self.assertLess(release.stdout.index("git status --porcelain"), release.stdout.index("build_release_server.sh"))
         env = {key: value for key, value in os.environ.items() if key != "CRUCIBLE_GIT_SHA"}
         local = subprocess.run(["make", "-n", "crucible"], cwd=ROOT, capture_output=True, text=True, env=env)
         self.assertNotIn("CRUCIBLE_GIT_SHA", local.stdout)
+        self.assertIn("--locked", local.stdout)
 
     def test_the_source_image_passes_the_commit(self):
         dockerfile = (ROOT / "Dockerfile").read_text()

@@ -56,9 +56,14 @@ inline SamplingPatch ParseSamplingPatch(st::Scanner& scanner, bool tool) {
 struct DryPatch {
   double multiplier = 0.8;
   double base = 1.75;
-  int allowed_length = 8;
+  int allowed_length = 32;
   int range = 1024;
   double penalty_cap = 12.0;
+  // Three copies of a text are a draft and its checks; a fourth is a loop. A server that does not send the field gets
+  // the same rule, so a server and an engine of different releases still work together.
+  int min_matches = 3;
+  // A grid of zeros repeats for a reason, and a wrong cell count breaks the answer.
+  int min_distinct = 8;
   sampling::Options Apply(const sampling::Options& base_opts) const {
     sampling::Options out = base_opts;
     out.dry_multiplier = multiplier;
@@ -66,6 +71,8 @@ struct DryPatch {
     out.dry_allowed_length = allowed_length;
     out.dry_range = range;
     out.dry_penalty_cap = penalty_cap;
+    out.dry_min_matches = min_matches;
+    out.dry_min_distinct = min_distinct;
     return out;
   }
 };
@@ -82,6 +89,8 @@ inline DryPatch ParseDryPatch(st::Scanner& scanner) {
     else if (key == "allowed_length") patch.allowed_length = RequestInt(scanner);
     else if (key == "range") patch.range = RequestInt(scanner);
     else if (key == "penalty_cap") patch.penalty_cap = scanner.Real();
+    else if (key == "min_matches") patch.min_matches = RequestInt(scanner);
+    else if (key == "min_distinct") patch.min_distinct = RequestInt(scanner);
     else throw std::runtime_error("unknown thinking_dry field; check the serve protocol documentation");
     scanner.Separator('}');
   }

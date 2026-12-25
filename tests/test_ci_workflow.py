@@ -308,15 +308,16 @@ class CiWorkflowTests(unittest.TestCase):
         # tools/isa_diff.py also reaches tools/tests/test_isa_diff.py in misc-and-reference.
         self.assertTrue(self._run_plan_pr("pull_request", changed=("tools/isa_diff.py",))["run_misc"])
 
-        # 5c. H1: CLI modules & fakes reachable from tests/test_api_key_command.py MUST enable run_rust_build=True.
+        # 5c. H1 + T-07: CLI modules, fakes, and live binary tests referencing ROOT / "build/crucible" MUST enable run_rust_build=True.
         for parity_path in (
             "tools/crucible_cli/api_key_cmd.py",
             "tools/crucible_cli/commands.py",
             "tests/crucible_cli_fakes.py",
             "tests/test_api_key_command.py",
+            "tests/test_cli_policy_unification.py",
         ):
             p_par = self._run_plan_pr("pull_request", changed=(parity_path,))
-            self.assertTrue(p_par["run_rust_build"], f"{parity_path} must enable run_rust_build for RustCommandTest")
+            self.assertTrue(p_par["run_rust_build"], f"{parity_path} must enable run_rust_build for live binary tests")
 
         # 5d. H2: Non-.py fixtures under bench/suite/ must still run Python tests (e.g. test_resident_capture/test_shared_gates).
         for fixture_path in ("bench/suite/kl/manifest.json", "bench/suite/kl/code-1024.ids"):
@@ -787,6 +788,73 @@ class CiWorkflowTests(unittest.TestCase):
             calls = log.read_text() if log.exists() else ""
             self.assertIn("build/tests/build_only_helper", calls)
             self.assertNotIn("run_cpp_shard", calls, f"run_cpp_shard.sh was invoked for empty runnable list: {calls}")
+
+    def test_every_test_referencing_compiled_crucible_binary_enables_rust_build(self):
+        """Guard (T-07): any tests/**/test_*.py executing the compiled crucible binary must trigger run_rust_build=True."""
+        mod = self._plan_mod()
+        matched = []
+        for path in sorted((ROOT / "tests").rglob("test_*.py")):
+            if "__pycache__" in path.parts:
+                continue
+            if mod._references_live_crucible_binary(path):
+                rel = path.relative_to(ROOT).as_posix()
+                matched.append(rel)
+                plan = self._run_plan_pr("pull_request", changed=(rel,))
+                self.assertTrue(plan["run_rust_build"], f"{rel} executes build/crucible but plan_pr set run_rust_build=False")
+        self.assertIn("tests/test_api_key_command.py", matched)
+        self.assertIn("tests/test_cli_policy_unification.py", matched)
+
+    def test_cpu_workflow_and_makefile_discover_every_test_under_select_py_test_roots(self):
+        """Guard (PKG-03 / T-08): every test_*.py under select_py.TEST_ROOTS must be discovered by cpu.yml and Makefile."""
+        import importlib.util
+        import yaml
+
+        spec = importlib.util.spec_from_file_location("ci_select_py", CI_DIR / "select_py.py")
+        sel = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(sel)
+
+        self.assertIn("tools/bf16", sel.TEST_ROOTS)
+
+        doc = yaml.safe_load(WORKFLOW.read_text())
+        misc_run = next(
+            s["run"] for s in doc["jobs"]["misc-and-reference"]["steps"]
+            if "Run tools, bench, and reference tests" in str(s.get("name", ""))
+        )
+        makefile_text = (ROOT / "Makefile").read_text()
+
+        # Directory discovery must cover tools/tests, tools/bf16, tools/ngram16, bench/suite, and ref (including ref/bf16).
+        for req in ("tools/tests", "tools/bf16", "tools/ngram16", "bench/suite", "pytest -q -p no:cacheprovider ref"):
+            self.assertIn(req, misc_run, f"cpu.yml misc-and-reference missing directory discovery for {req}")
+            self.assertIn(req, makefile_text, f"Makefile missing directory discovery for {req}")
+        self.assertNotIn("tools/tests/test_isa_diff.py", misc_run, "cpu.yml must not hardcode a subset of tools/tests/")
+        self.assertNotIn("tools/tests/test_isa_diff.py", makefile_text, "Makefile must not hardcode a subset of tools/tests/")
+        self.assertNotIn("ref/test_exl3_ref.py", misc_run, "cpu.yml must not hardcode a subset of ref/")
+        self.assertNotIn("ref/test_exl3_ref.py", makefile_text, "Makefile must not hardcode a subset of ref/")
+
+        # Verify every test_*.py under select_py.TEST_ROOTS outside tests/ maps to one of the discovered misc roots.
+        misc_roots = tuple(r for r in sel.TEST_ROOTS if r != "tests")
+        discovered = set()
+        for sub in misc_roots:
+            for p in sorted((ROOT / sub).rglob("test_*.py")):
+                if "__pycache__" not in p.parts:
+                    discovered.add(p.relative_to(ROOT).as_posix())
+        for must_exist in (
+            "tools/tests/test_colab_nemochonk_mtp.py",
+            "tools/tests/test_prime_eval.py",
+            "tools/tests/test_prime_eval_v2.py",
+            "tools/tests/test_prime_graders_v2.py",
+            "tools/tests/test_route_bias_fit.py",
+            "tools/bf16/test_score_kl.py",
+            "ref/test_loop_adapter_ref.py",
+            "ref/bf16/test_bands.py",
+            "ref/bf16/test_forward.py",
+            "ref/bf16/test_io.py",
+            "ref/bf16/test_plan.py",
+            "ref/bf16/test_tokens.py",
+        ):
+            self.assertIn(must_exist, discovered)
+            plan = self._run_plan_pr("pull_request", changed=(must_exist,))
+            self.assertTrue(plan["run_misc"], f"{must_exist} did not enable run_misc in plan_pr")
 
 
 if __name__ == "__main__":

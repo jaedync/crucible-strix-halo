@@ -299,6 +299,9 @@ impl Input<'_> {
     fn read_thinking(&self, r: &mut Request) -> Result<(), ApiError> {
         (r.enable_thinking, r.reasoning_effort, r.preserve_thinking, r.effort_word) =
             thinking_controls_with(self.controls, self.o.default_thinking, self.o.allow_numeric_reasoning_effort)?;
+        // With a server default of off, thinking is on only when a client field turned it on.
+        r.thinking_requested =
+            r.enable_thinking && thinking_controls_with(self.controls, false, self.o.allow_numeric_reasoning_effort)?.0;
         if self.nemochonk && r.is_chat() {
             let effort = self.nemochonk_effort(r.enable_thinking)?;
             r.reasoning_effort = effort.into();

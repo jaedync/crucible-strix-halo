@@ -9,6 +9,7 @@ use crucible_chat::muse_glimmer::{
     UNTERMINATED_CALL,
 };
 use crucible_chat::pyjson;
+use crucible_chat::reply_marks::ReplyMemory;
 use crucible_chat::template::{model_family, ChatTemplate, RenderOptions};
 use crucible_chat::value::{Dict, Value};
 use crucible_chat::Error;
@@ -412,5 +413,73 @@ proptest! {
         let whole = run_chunked(&sample, &[sample.len().max(1)]);
         let chunked = run_chunked(&sample, &splits);
         prop_assert_eq!(whole, chunked);
+    }
+}
+
+/// A reply of two messages (commentary, then the answer) reaches the client as one content string. The next prompt must
+/// render both messages again: with one `to=user` message, the first reply token differs and the engine runs the whole
+/// reply again.
+#[test]
+fn a_returned_reply_keeps_the_message_frames_that_the_model_wrote() {
+    let template = muse_template();
+    let options = RenderOptions { enable_thinking: false, add_generation_prompt: true, ..RenderOptions::default() };
+    let user = |text: &str| json_val(&format!(r#"{{"role":"user","content":"{text}"}}"#));
+    let first = template.render(&[user("Look at the log.")], &options).unwrap();
+    let cases = [
+        " to=commentary<|message|>I check the log first.<|eom|><|start|>assistant to=user<|message|>The log is empty.<|eot|>",
+        " to=commentary<|message|>Only an update.<|eot|>",
+        " to=commentary<|message|>One.<|eom|><|start|>assistant to=commentary<|message|>Two.<|eom|><|start|>assistant to=user<|message|>Três.<|eot|>",
+        " to=self<|message|>Plan.<|eom|><|start|>assistant to=commentary<|message|>First update.<|eom|><|start|>assistant to=user<|message|>Last answer.<|eot|>",
+        " to=user<|message|>One plain answer.<|eot|>",
+    ];
+    for raw in cases {
+        let mut parser = MuseGlimmerStreamParser::new();
+        let _ = parser.feed(raw);
+        let reply = parser.finish("stop");
+        let replies = ReplyMemory::new("");
+        replies.remember(&reply.content, muse_glimmer::reply_marks(raw, &reply.content).unwrap());
+        let mut message = json_val(r#"{"role":"assistant"}"#).as_dict().unwrap().clone();
+        message.insert("content".into(), Value::Str(reply.content.clone()));
+        if !reply.reasoning_content.is_empty() {
+            message.insert("reasoning_content".into(), Value::Str(reply.reasoning_content.clone()));
+        }
+        let history = [user("Look at the log."), Value::Dict(message), user("Continue.")];
+        let next = template.render(&muse_glimmer::split_replies(&history, &replies), &options).unwrap();
+        // The template closes a commentary message with <|eom|>. The stop token of the reply never enters the KV state.
+        let written = format!("{first}{}", raw.strip_suffix("<|eot|>").unwrap());
+        assert!(next.starts_with(&written), "{raw}\n{next}");
+    }
+}
+
+#[test]
+fn only_an_exact_reply_without_calls_splits() {
+    let raw = " to=commentary<|message|>Alpha update.<|eom|><|start|>assistant to=user<|message|>Beta answer.<|eot|>";
+    let replies = ReplyMemory::new("");
+    replies.remember("Alpha update.Beta answer.", muse_glimmer::reply_marks(raw, "Alpha update.Beta answer.").unwrap());
+    let split = |json: &str| muse_glimmer::split_replies(&[json_val(json)], &replies).len();
+    assert_eq!(split(r#"{"role":"assistant","content":"Alpha update.Beta answer."}"#), 2);
+    for kind in ["text", "input_text", "output_text"] {
+        let json = r#"{"role":"assistant","content":[{"type":"KIND","text":"Alpha update."},{"type":"KIND","text":"Beta answer."}]}"#;
+        assert_eq!(split(&json.replace("KIND", kind)), 2);
+    }
+    // The template renders only the text parts.
+    assert_eq!(split(r#"{"role":"assistant","content":[{"type":"image","text":"Alpha update.Beta answer."}]}"#), 1);
+    assert_eq!(split(r#"{"role":"assistant","content":"Alpha update. Beta answer."}"#), 1);
+    assert_eq!(split(r#"{"role":"user","content":"Alpha update.Beta answer."}"#), 1);
+    assert_eq!(split(r#"{"role":"assistant","recipient":"user","content":"Alpha update.Beta answer."}"#), 1);
+    let call = r#"{"role":"assistant","content":"Alpha update.Beta answer.","tool_calls":[{"id":"c","type":"function","function":{"name":"f","arguments":"{}"}}]}"#;
+    assert_eq!(split(call), 1);
+    // A stop string cut the content.
+    assert_eq!(muse_glimmer::reply_marks(raw, "Alpha update."), None);
+    assert_eq!(muse_glimmer::reply_marks(" to=user<|message|>Plain.<|eot|>", "Plain."), Some(vec![]));
+
+    // The template has its own order for reasoning and calls and ends each to=user message with <|eot|>, so a reply
+    // with a late thought, a call or an early to=user message keeps one message.
+    for raw in [
+        " to=user<|message|>Gamma.<|eom|><|start|>assistant to=user<|message|>Delta.<|eot|>",
+        " to=commentary<|message|>Gamma.<|eom|><|start|>assistant to=self<|message|>late<|eom|><|start|>assistant to=user<|message|>Delta.<|eot|>",
+        " to=commentary<|message|>Gamma.<|eom|><|start|>assistant to=user<|message|>Delta.<|eom|><|start|>assistant to=f<|message|><atem:function_calls>\n<atem:invoke name=\"f\">\n</atem:invoke>\n</atem:function_calls><|eot|>",
+    ] {
+        assert_eq!(muse_glimmer::reply_marks(raw, "Gamma.Delta."), Some(vec![]), "{raw}");
     }
 }

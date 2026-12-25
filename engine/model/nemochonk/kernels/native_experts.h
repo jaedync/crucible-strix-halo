@@ -367,28 +367,4 @@ inline hipError_t PrefillMixNormPanelLaunch(const uint16_t* x, const float* weig
   return hipGetLastError();
 }
 
-inline hipError_t PrefillExpertsAndMixPanel(ExpertTable table, const int* ids, const float* weights,
-                                            const uint16_t* gain, const float* down,
-                                            uint16_t* mid_bf16, uint16_t* expert_out_bf16,
-                                            uint16_t* panel_out, const uint16_t* activation,
-                                            Tile* tiles, int* perm, int* ordinal, int rows,
-                                            hipStream_t stream = nullptr) {
-  if (!table || !ids || !weights || !gain || !down || !mid_bf16 || !expert_out_bf16 ||
-      !panel_out || !activation || !tiles || !perm || !ordinal || rows < 1) {
-    return hipErrorInvalidValue;
-  }
-  const int slots = rows * linear::kTop;
-  auto status = GroupRoutes<false, 128>(ids, slots, tiles, perm, ordinal, stream);
-  if (status != hipSuccess) return status;
-  const int gblocks = (slots * (w2::kOut / 8) + 255) / 256;
-  linear::GroupInput<<<gblocks, 256, 0, stream>>>(down, expert_out_bf16, perm, slots);
-  status = hipGetLastError();
-  if (status != hipSuccess) return status;
-  status = brief::First(table, tiles, expert_out_bf16, mid_bf16, activation, slots, rows);
-  if (status != hipSuccess) return status;
-  status = PromptW2Bf16Launch(table, tiles, perm, mid_bf16, expert_out_bf16, slots, rows, stream);
-  if (status != hipSuccess) return status;
-  return PrefillMixNormPanelLaunch(expert_out_bf16, weights, gain, panel_out, rows, stream);
-}
-
 }  // namespace crucible::nemochonk::kernels::native_experts
