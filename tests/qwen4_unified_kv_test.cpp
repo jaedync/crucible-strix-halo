@@ -137,6 +137,7 @@ class MockQsaKvSlab final : public QsaKvSlabBackend {
       return false;
     }
     const auto& g = slot_gdn_.at(size_t(slot));
+    last_save_target_byte = dst_host[0];
     std::memcpy(dst_host, g.data(), gdn_bytes_);
     ++save_gdn_calls;
     return true;
@@ -190,6 +191,7 @@ class MockQsaKvSlab final : public QsaKvSlabBackend {
   bool fail_state_copy = false, refuse_state_copy = false;
   size_t bind_bytes = 0;
   bool refuse_next_save_gdn_ = false;
+  int last_save_target_byte = -1;  // the first byte of the save target before the copy
   bool synced_since_last_copy_ = true;
   int alloc_calls = 0, free_calls = 0, bind_calls = 0, copy_calls = 0, overflow_promote_calls = 0;
   int extract_calls = 0, restore_calls = 0, save_gdn_calls = 0, restore_gdn_calls = 0, sync_calls = 0;
@@ -3198,6 +3200,50 @@ static void TestResidentCheckpointLruPromotionUnderBurst() {
   ctrl.ReleaseSlot(0, 128, /*keep_in_cache=*/false);
 }
 
+// A real recurrent checkpoint has 95 MB. When the store is full, a save writes into the buffer of the checkpoint that
+// the last save evicted: a new zeroed buffer costs about 23,000 page faults in the middle of a decode step.
+static void TestFullCheckpointStoreReusesEvictedBuffers() {
+  constexpr size_t kPageBytes = 64;
+  constexpr size_t kGdnBytes = 4096;
+  MockQsaKvSlab slab(kPageBytes, kGdnBytes, 1);
+  QsaKvPoolOptions opts;
+  opts.max_slots = 1;
+  opts.pages_per_segment = 64;
+  opts.min_segments = opts.max_segments = 1;
+  opts.page_payload_bytes = opts.page_budget_bytes = kPageBytes;
+  opts.recurrent_checkpoint_bytes = kGdnBytes;
+  opts.cache_budget_bytes = 4 * kGdnBytes;  // 4 resident checkpoints
+  QsaUnifiedKvController ctrl(slab, opts);
+
+  constexpr int kPages = 12;
+  const auto tokens = MakeTokens(100, kPages * int(kKvPageTokens));
+  CHECK(ctrl.OpenRequest(1, 0, 1, kLocalTenant, tokens, {}, "auto").ok);
+  ctrl.CanonicalizeCompleted(0, tokens.size());
+  std::vector<std::vector<uint8_t>> saved;
+  for (int page = 1; page <= kPages; ++page) {
+    slab.StampGdn(0, uint8_t(page));
+    saved.push_back(slab.ReadGdn(0));
+    ctrl.SaveRecurrentCheckpointAt(0, size_t(page) * kKvPageTokens);
+    // Saves 1 to 4 fill the store and save 5 makes the first eviction. From save 6 the buffer is the evicted one, which
+    // still has the bytes of the checkpoint that was 5 saves older.
+    CHECK(slab.last_save_target_byte == (page >= 6 ? page - 5 : 0));
+  }
+  CHECK(ctrl.CheckpointStoreSizeForTest() == 4 && ctrl.CheckpointLruSizeForTest() == 4);
+  ctrl.ReleaseSlot(0, tokens.size(), /*keep_in_cache=*/true);
+
+  // The reused buffers hold the state of their own page.
+  for (int page = kPages - 3; page <= kPages; ++page) {
+    auto query = std::vector<int32_t>(tokens.begin(), tokens.begin() + page * int(kKvPageTokens));
+    query.push_back(99999);
+    const auto hit = ctrl.OpenRequest(uint64_t(10 + page), 0, uint64_t(10 + page), kLocalTenant, query, {}, "auto",
+                                      size_t(page) * kKvPageTokens);
+    CHECK(hit.ok && hit.matched_tokens == size_t(page) * kKvPageTokens);
+    CHECK(slab.ReadGdn(0) == saved[size_t(page) - 1]);
+    ctrl.ReleaseSlot(0, hit.matched_tokens, /*keep_in_cache=*/true);
+  }
+  std::printf("PASS TestFullCheckpointStoreReusesEvictedBuffers\n");
+}
+
 // Solo multi-turn Qwen4 session adding 128..512 tokens per turn saves a recurrent checkpoint at
 // each 64-token boundary (< prompt_len with > kMaxRows tail), while multi-request PrefillBatch
 // keeps the 1024-token floor so short prompts stay batched in one launch.
@@ -3731,7 +3777,17 @@ int main() {
   TestPrefillCheckpointsBreakpointsPeriodicAndExactMode();
   TestResidentCheckpointLruPromotionUnderBurst();
   TestSingleStreamShortTurnTailCutAndMultiTurnReuse();
+  TestFullCheckpointStoreReusesEvictedBuffers();
+  // A host with FMA3 and AVX2 uses the vector path. The plain path calls libm for each element: 475 ms for 7 rows of a
+  // full slab in place of 42 ms, in the middle of a decode step.
+#if defined(__x86_64__)
+  CHECK(GdnHostFold::Vectorized() == (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma")));
+#endif
   TestFixedSlabPendingGdnHostFoldParity();
+  GdnHostFold::UseVector() = false;
+  CHECK(!GdnHostFold::Vectorized());
+  TestFixedSlabPendingGdnHostFoldParity();
+  GdnHostFold::UseVector() = true;
   TestSpeculativeDecodeBoundaryAndTurnEndCheckpointReuse();
   std::printf("ALL qwen4_unified_kv_test PASSED\n");
   return 0;

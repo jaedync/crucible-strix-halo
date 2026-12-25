@@ -37,11 +37,11 @@ fn detail(usage: &Value, key: &str) -> Option<Value> {
 
 #[test]
 fn stage2_closes_runaway_qwen_thinking_loop_and_delivers_answer() {
-    let mut first_pieces = loop_pieces(4, 100, "loop");
+    let mut first_pieces = loop_pieces(8, 600, "loop");
     first_pieces.push(EOS.into());
     let refs: Vec<&str> = first_pieces.iter().map(String::as_str).collect();
     // Continuation repeats the exact same loop in the answer to prove Stage 2 never re-triggers outside thinking.
-    let mut answer_pieces = loop_pieces(4, 96, "ans");
+    let mut answer_pieces = loop_pieces(8, 96, "ans");
     answer_pieces.push(EOS.into());
     let ans_refs: Vec<&str> = answer_pieces.iter().map(String::as_str).collect();
     let jobs = [turn(&refs, "stop"), turn(&ans_refs, "stop")];
@@ -49,7 +49,7 @@ fn stage2_closes_runaway_qwen_thinking_loop_and_delivers_answer() {
     for stream in [false, true] {
         let stream_opts = if stream { r#","stream_options":{"include_usage":true}"# } else { "" };
         let body = json(&format!(
-            r#"{{"messages":[{{"role":"user","content":"Solve"}}],"max_tokens":300,"enable_thinking":true,"stream":{stream}{stream_opts}}}"#
+            r#"{{"messages":[{{"role":"user","content":"Solve"}}],"max_tokens":900,"enable_thinking":true,"stream":{stream}{stream_opts}}}"#
         ));
         let seen = Submissions::default();
         // Room 0 exercises Stage 2 even when budget answer_room is disabled.
@@ -65,8 +65,11 @@ fn stage2_closes_runaway_qwen_thinking_loop_and_delivers_answer() {
         let (content, _reasoning, reason, usage) = reply_parts(stream, &trace);
         assert_eq!(reason, "stop");
         assert!(content.starts_with("ans0 ans1 ans2 ans3"), "content={content:?}");
-        assert_eq!(detail(&usage, "reasoning_closed_by").and_then(|v| v.as_str().map(str::to_string)), Some("loop_guard".into()));
-        assert!(matches!(detail(&usage, "reasoning_closed_at"), Some(Value::Int(80))), "{usage:?}");
+        assert_eq!(
+            detail(&usage, "reasoning_closed_by").and_then(|v| v.as_str().map(str::to_string)),
+            Some("loop_guard".into())
+        );
+        assert!(matches!(detail(&usage, "reasoning_closed_at"), Some(Value::Int(512))), "{usage:?}");
 
         // Exactly two jobs: initial thinking job carried thinking_dry, continuation job stripped it.
         let sub = seen.lock().unwrap();
@@ -81,9 +84,9 @@ fn stage2_closes_runaway_qwen_thinking_loop_and_delivers_answer() {
         let guard_logs: Vec<_> = trace.logs.iter().filter(|l| l.starts_with("crucible_thinking_loop_guard ")).collect();
         assert_eq!(guard_logs.len(), 1, "{:?}", trace.logs);
         let rec = pyjson::loads(guard_logs[0].strip_prefix("crucible_thinking_loop_guard ").unwrap()).unwrap();
-        assert!(matches!(rec.get("completion_tokens"), Some(Value::Int(80))), "{rec:?}");
-        assert!(matches!(rec.get("period"), Some(Value::Int(4))), "{rec:?}");
-        assert!(matches!(rec.get("repeats"), Some(Value::Int(20))), "{rec:?}");
+        assert!(matches!(rec.get("completion_tokens"), Some(Value::Int(512))), "{rec:?}");
+        assert!(matches!(rec.get("period"), Some(Value::Int(8))), "{rec:?}");
+        assert!(matches!(rec.get("repeats"), Some(Value::Int(64))), "{rec:?}");
         let turn_logs: Vec<_> = trace.logs.iter().filter(|l| l.starts_with("crucible_turn ")).collect();
         assert_eq!(turn_logs.len(), 1, "{:?}", trace.logs);
         assert!(turn_logs[0].contains(r#""think_closed_by": "loop_guard""#), "{}", turn_logs[0]);
@@ -93,7 +96,7 @@ fn stage2_closes_runaway_qwen_thinking_loop_and_delivers_answer() {
 #[test]
 fn stage2_closes_runaway_nemochonk_thinking_loop_and_delivers_answer() {
     let mut first_pieces = vec!["[THINK]".to_string()];
-    first_pieces.extend(loop_pieces(4, 100, "loop"));
+    first_pieces.extend(loop_pieces(8, 600, "loop"));
     first_pieces.push(String::new());
     let refs: Vec<&str> = first_pieces.iter().map(String::as_str).collect();
     let jobs = [turn(&refs, "stop"), turn(&["Final answer.", ""], "stop")];
@@ -101,7 +104,7 @@ fn stage2_closes_runaway_nemochonk_thinking_loop_and_delivers_answer() {
     for stream in [false, true] {
         let stream_opts = if stream { r#","stream_options":{"include_usage":true}"# } else { "" };
         let body = json(&format!(
-            r#"{{"messages":[{{"role":"user","content":"Solve"}}],"max_tokens":300,"enable_thinking":true,"stream":{stream}{stream_opts}}}"#
+            r#"{{"messages":[{{"role":"user","content":"Solve"}}],"max_tokens":900,"enable_thinking":true,"stream":{stream}{stream_opts}}}"#
         ));
         let seen = Submissions::default();
         let opt = ServiceOptions {
@@ -115,9 +118,12 @@ fn stage2_closes_runaway_nemochonk_thinking_loop_and_delivers_answer() {
         assert_eq!(trace.status, [200], "{:?} {:?}", trace.writes, trace.logs);
         let (content, _reasoning, reason, usage) = reply_parts(stream, &trace);
         assert_eq!((content.as_str(), reason.as_str()), ("Final answer.", "stop"));
-        assert_eq!(detail(&usage, "reasoning_closed_by").and_then(|v| v.as_str().map(str::to_string)), Some("loop_guard".into()));
-        // [THINK] marker is token 1 (skipped by guard), then 80 looped tokens -> closed at 81.
-        assert!(matches!(detail(&usage, "reasoning_closed_at"), Some(Value::Int(81))), "{usage:?}");
+        assert_eq!(
+            detail(&usage, "reasoning_closed_by").and_then(|v| v.as_str().map(str::to_string)),
+            Some("loop_guard".into())
+        );
+        // [THINK] marker is token 1 (skipped by guard), then 512 looped tokens -> closed at 513.
+        assert!(matches!(detail(&usage, "reasoning_closed_at"), Some(Value::Int(513))), "{usage:?}");
         assert_eq!(seen.lock().unwrap().len(), 2);
         assert_eq!(
             trace.logs.iter().filter(|l| l.starts_with("crucible_thinking_loop_guard ")).count(),
@@ -128,15 +134,15 @@ fn stage2_closes_runaway_nemochonk_thinking_loop_and_delivers_answer() {
 
 #[test]
 fn guard_never_intervenes_in_answer_content_or_tool_arguments() {
-    // 1. Identical 120-token period-4 repeating loop in final answer content after </think>.
+    // 1. Identical 600-token period-8 repeating loop in final answer content after </think>.
     let mut pieces = vec!["Brief thought.".to_string(), "</think>".to_string()];
-    pieces.extend(loop_pieces(4, 120, "ans"));
+    pieces.extend(loop_pieces(8, 600, "ans"));
     pieces.push(EOS.into());
     let refs: Vec<&str> = pieces.iter().map(String::as_str).collect();
     let jobs = [turn(&refs, "stop")];
 
     let body = json(
-        r#"{"messages":[{"role":"user","content":"Repeat"}],"max_tokens":300,"enable_thinking":true,"stream":false}"#,
+        r#"{"messages":[{"role":"user","content":"Repeat"}],"max_tokens":900,"enable_thinking":true,"stream":false}"#,
     );
     let seen = Submissions::default();
     let opt = ServiceOptions { thinking_answer_room: Some(0), thinking_loop_guard: true, ..Default::default() };
@@ -146,18 +152,18 @@ fn guard_never_intervenes_in_answer_content_or_tool_arguments() {
     assert_eq!(trace.status, [200]);
     let (content, reasoning, reason, usage) = reply_parts(false, &trace);
     assert_eq!((reasoning.as_str(), reason.as_str()), ("Brief thought.", "stop"));
-    assert_eq!(content, loop_pieces(4, 120, "ans").concat());
+    assert_eq!(content, loop_pieces(8, 600, "ans").concat());
     assert!(detail(&usage, "reasoning_closed_by").is_none());
     assert_eq!(seen.lock().unwrap().len(), 1);
     assert!(trace.logs.iter().all(|l| !l.starts_with("crucible_thinking_loop_guard ")));
 
-    // 2. Identical 120-token repeating loop inside answer when enable_thinking=false (no thinking_dry sent either!).
-    let mut direct_pieces = loop_pieces(4, 120, "ans");
+    // 2. Identical 600-token repeating loop inside answer when enable_thinking=false (no thinking_dry sent either!).
+    let mut direct_pieces = loop_pieces(8, 600, "ans");
     direct_pieces.push(EOS.into());
     let direct_refs: Vec<&str> = direct_pieces.iter().map(String::as_str).collect();
     let direct_jobs = [turn(&direct_refs, "stop")];
     let direct_body = json(
-        r#"{"messages":[{"role":"user","content":"Repeat"}],"max_tokens":300,"enable_thinking":false,"stream":false}"#,
+        r#"{"messages":[{"role":"user","content":"Repeat"}],"max_tokens":900,"enable_thinking":false,"stream":false}"#,
     );
     let seen_direct = Submissions::default();
     let trace_direct = serve_with(CHAT, &direct_body, opt.clone(), |_| {
@@ -168,19 +174,19 @@ fn guard_never_intervenes_in_answer_content_or_tool_arguments() {
     assert!(!seen_direct.lock().unwrap()[0].options.contains_key("thinking_dry"));
     assert!(trace_direct.logs.iter().all(|l| !l.starts_with("crucible_thinking_loop_guard ")));
 
-    // 3. Identical 120-token repeating loop inside tool-call arguments after </think>.
+    // 3. Identical 600-token repeating loop inside tool-call arguments after </think>.
     let mut tool_pieces = vec![
         "Call tool.".to_string(),
         "</think>".to_string(),
         "<tool_call>\n<function=echo>\n<parameter=text>".to_string(),
     ];
-    tool_pieces.extend(loop_pieces(4, 120, "arg"));
+    tool_pieces.extend(loop_pieces(8, 600, "arg"));
     tool_pieces.push("</parameter>\n</function>\n</tool_call>".to_string());
     tool_pieces.push(EOS.into());
     let tool_refs: Vec<&str> = tool_pieces.iter().map(String::as_str).collect();
     let tool_jobs = [turn(&tool_refs, "stop")];
     let tool_body = json(
-        r#"{"messages":[{"role":"user","content":"Call"}],"max_tokens":300,"enable_thinking":true,"stream":false,"tools":[{"type":"function","function":{"name":"echo","parameters":{"type":"object","properties":{"text":{"type":"string"}}}}}]}"#,
+        r#"{"messages":[{"role":"user","content":"Call"}],"max_tokens":900,"enable_thinking":true,"stream":false,"tools":[{"type":"function","function":{"name":"echo","parameters":{"type":"object","properties":{"text":{"type":"string"}}}}}]}"#,
     );
     let seen_tool = Submissions::default();
     let trace_tool = serve_with(CHAT, &tool_body, opt, |_| {
@@ -194,18 +200,18 @@ fn guard_never_intervenes_in_answer_content_or_tool_arguments() {
 
 #[test]
 fn guard_handles_tight_room_and_off_flag_cleanly() {
-    let mut pieces = loop_pieces(4, 100, "loop");
+    let mut pieces = loop_pieces(8, 600, "loop");
     pieces.push(EOS.into());
     let refs: Vec<&str> = pieces.iter().map(String::as_str).collect();
 
-    // 1. max_tokens == 80 -> loop triggers at token 80 with room == 0 -> finishes cleanly with length, no panic.
+    // 1. max_tokens == 512 -> loop triggers at token 512 with room == 0 -> finishes cleanly with length, no panic.
     let body_tight = json(
-        r#"{"messages":[{"role":"user","content":"Solve"}],"max_tokens":80,"enable_thinking":true,"stream":false}"#,
+        r#"{"messages":[{"role":"user","content":"Solve"}],"max_tokens":512,"enable_thinking":true,"stream":false}"#,
     );
     let seen_tight = Submissions::default();
     let opt_on = ServiceOptions { thinking_answer_room: Some(0), thinking_loop_guard: true, ..Default::default() };
     let trace_tight = serve_with(CHAT, &body_tight, opt_on, |_| {
-        Jobs::new("qwen4", &[turn(&refs[..80], "length")], &QWEN_CLOSE, false, seen_tight.clone())
+        Jobs::new("qwen4", &[turn(&refs[..512], "length")], &QWEN_CLOSE, false, seen_tight.clone())
             .with_think_end("</think>")
     });
     assert_eq!(trace_tight.status, [200], "{:?} {:?}", trace_tight.writes, trace_tight.logs);
@@ -219,7 +225,7 @@ fn guard_handles_tight_room_and_off_flag_cleanly() {
 
     // 2. --thinking-loop-guard off disables both Stage 1 (thinking_dry) and Stage 2 (close_thinking).
     let body_off = json(
-        r#"{"messages":[{"role":"user","content":"Solve"}],"max_tokens":200,"enable_thinking":true,"stream":false}"#,
+        r#"{"messages":[{"role":"user","content":"Solve"}],"max_tokens":700,"enable_thinking":true,"stream":false}"#,
     );
     let seen_off = Submissions::default();
     let opt_off = ServiceOptions {
@@ -246,18 +252,18 @@ fn stage2_with_room_zero_emits_exactly_one_crucible_turn_under_backend_stamping(
 
     // M1 regression: when thinking_answer_room is 0 (cap=None) and the loop guard is armed,
     // the handler must pass log_turn=false on the first job so Shared::stamp never duplicates crucible_turn.
-    let mut pieces = loop_pieces(4, 80, "loop");
+    let mut pieces = loop_pieces(8, 512, "loop");
     pieces.push(EOS.into());
     let refs: Vec<&str> = pieces.iter().map(String::as_str).collect();
 
-    // Case 1: tight room (max_tokens=80) -> Stage 2 fires on token 80, first job also receives done.
+    // Case 1: tight room (max_tokens=512) -> Stage 2 fires on token 512, first job also receives done.
     let body_loop = json(
-        r#"{"messages":[{"role":"user","content":"Solve"}],"max_tokens":80,"enable_thinking":true,"stream":false}"#,
+        r#"{"messages":[{"role":"user","content":"Solve"}],"max_tokens":512,"enable_thinking":true,"stream":false}"#,
     );
     let seen_loop = Submissions::default();
     let opt = ServiceOptions { thinking_answer_room: Some(0), thinking_loop_guard: true, ..Default::default() };
     let trace_loop = serve_with(CHAT, &body_loop, opt.clone(), |_| {
-        Jobs::new("qwen4", &[turn(&refs[..80], "length")], &QWEN_CLOSE, false, seen_loop.clone())
+        Jobs::new("qwen4", &[turn(&refs[..512], "length")], &QWEN_CLOSE, false, seen_loop.clone())
             .with_think_end("</think>")
     });
     assert_eq!(trace_loop.status, [200]);
@@ -269,7 +275,7 @@ fn stage2_with_room_zero_emits_exactly_one_crucible_turn_under_backend_stamping(
         sub_loop[0].options
     );
     let sink = Arc::new(CaptureSink::default());
-    let shared = Shared::new(EngineConfig { context: 256, ..Default::default() }, Arc::new(SystemClock), sink.clone());
+    let shared = Shared::new(EngineConfig { context: 1024, ..Default::default() }, Arc::new(SystemClock), sink.clone());
     let sched_job = crate::sched::backend::build_job(
         &shared,
         &[1],
@@ -280,7 +286,7 @@ fn stage2_with_room_zero_emits_exactly_one_crucible_turn_under_backend_stamping(
     shared.stamp(
         &sched_job,
         Value::Dict(dict! {
-            "event" => "done", "prompt_tokens" => 1i64, "completion_tokens" => 80i64, "finish_reason" => "length"
+            "event" => "done", "prompt_tokens" => 1i64, "completion_tokens" => 512i64, "finish_reason" => "length"
         }),
     );
     let backend_turns = sink.lines().into_iter().filter(|l| l.starts_with("crucible_turn ")).count();
@@ -289,7 +295,7 @@ fn stage2_with_room_zero_emits_exactly_one_crucible_turn_under_backend_stamping(
 
     // Case 2: normal completion without loop trigger under room=0 + loop_guard=on still emits exactly one turn.
     let body_ok = json(
-        r#"{"messages":[{"role":"user","content":"Solve"}],"max_tokens":80,"enable_thinking":true,"stream":false}"#,
+        r#"{"messages":[{"role":"user","content":"Solve"}],"max_tokens":512,"enable_thinking":true,"stream":false}"#,
     );
     let seen_ok = Submissions::default();
     let trace_ok = serve_with(CHAT, &body_ok, opt, |_| {
@@ -300,7 +306,8 @@ fn stage2_with_room_zero_emits_exactly_one_crucible_turn_under_backend_stamping(
     let sub_ok = seen_ok.lock().unwrap();
     assert!(matches!(sub_ok[0].options.get("log_turn"), Some(Value::Bool(false))));
     let ok_sink = Arc::new(CaptureSink::default());
-    let ok_shared = Shared::new(EngineConfig { context: 256, ..Default::default() }, Arc::new(SystemClock), ok_sink.clone());
+    let ok_shared =
+        Shared::new(EngineConfig { context: 1024, ..Default::default() }, Arc::new(SystemClock), ok_sink.clone());
     let ok_job = crate::sched::backend::build_job(
         &ok_shared,
         &[1],

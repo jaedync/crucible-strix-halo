@@ -25,6 +25,14 @@ def damage(case):
             manifest["members"][item.name][case] = 1 if case == "size" else "0" * 64
         elif case == "bad schema":
             manifest["schema_version"] = 1
+        elif case == "dirty build_info":
+            manifest["build_info"]["dirty"] = "1"
+        elif case == "build_info commit":
+            manifest["build_info"]["commit"] = "f" * 40 if manifest["commit"] != "f" * 40 else "e" * 40
+        elif case == "build_info sha256":
+            manifest["build_info"]["binary_sha256"] = "0" * 64
+        elif case == "empty build_info":
+            manifest["build_info"] = {}
         elif case == "extra":
             entries.append((tarfile.TarInfo("other"), b"extra"))
         elif case in ("symlink", "hardlink"):
@@ -44,7 +52,8 @@ class BundleTest(unittest.TestCase):
         env = ish.Env(self)
         world = World(self)
         before = snapshot(world.dir)
-        for case in ("missing", "duplicate", "unlisted", "sha256", "size", "bad schema", "extra", "symlink",
+        for case in ("missing", "duplicate", "unlisted", "sha256", "size", "bad schema", "dirty build_info",
+                     "build_info commit", "build_info sha256", "empty build_info", "extra", "symlink",
                      "hardlink", "../escaped", "lib/../crucible", "/absolute"):
             with self.subTest(case=case):
                 env.make_release(change=damage(case))

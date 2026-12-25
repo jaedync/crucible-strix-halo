@@ -174,3 +174,19 @@ def test_gate_requires_exactly_two_regular_files(tmp_path):
         path.symlink_to(moved)
         assert version_gate.check_manifest("v0.34.0", repo, assets)
         moved.replace(path)
+
+
+@pytest.mark.parametrize("label,mutate,want", [
+    ("dirty build_info", lambda m: m["build_info"].update(dirty="1"), "dirty"),
+    ("missing dirty", lambda m: m["build_info"].pop("dirty", None), "dirty"),
+    ("mismatched build_info commit", lambda m: m["build_info"].update(commit="0" * 40), "commit"),
+    ("mismatched build_info binary_sha256", lambda m: m["build_info"].update(binary_sha256="0" * 64), "binary_sha256"),
+    ("empty build_info", lambda m: m["build_info"].clear(), "dirty"),
+])
+def test_manifest_rejects_dirty_or_mismatched_build_info(tmp_path, label, mutate, want):
+    repo, commit = make_tagged_repo(tmp_path / "pub", "v0.34.0")
+    assets = tmp_path / "dist"
+    assets.mkdir()
+    write_bundle(assets, "v0.34.0", commit, change=lambda _entries, m: mutate(m))
+    problems = version_gate.check_manifest("v0.34.0", repo, assets)
+    assert problems and any(want in p for p in problems), (label, problems)

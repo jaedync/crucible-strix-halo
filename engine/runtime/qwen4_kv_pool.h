@@ -538,8 +538,14 @@ class QsaUnifiedKvController {
     if (!entry.active || entry.cache_control != "auto" || opts_.recurrent_checkpoint_bytes == 0) return;
     if (token_pos < kKvPageTokens || (token_pos % kKvPageTokens) != 0) return;
     const size_t block_idx = (token_pos / kKvPageTokens) - 1;
-    std::vector<uint8_t> payload(static_cast<size_t>(opts_.recurrent_checkpoint_bytes));
-    if (!slab_.SaveRecurrentCheckpointAtPos(slot, payload.data(), token_pos)) return;
+    // The save writes every byte, so it can use the buffer of an evicted checkpoint. A new buffer of 95 MB costs its
+    // zero fill and page faults, about 45 ms, inside a decode step.
+    std::vector<uint8_t> payload = std::exchange(spare_ckpt_, {});
+    payload.resize(static_cast<size_t>(opts_.recurrent_checkpoint_bytes));
+    if (!slab_.SaveRecurrentCheckpointAtPos(slot, payload.data(), token_pos)) {
+      spare_ckpt_ = std::move(payload);
+      return;
+    }
     // Recomputing the last prompt block replaces its state, not its host cache charge.
     const auto existing = kv_pool_->GetGdpCheckpoint(entry.pool_seq_id, block_idx);
     const uint64_t cid = existing ? existing->checkpoint_id : ++next_ckpt_id_;
@@ -948,12 +954,15 @@ class QsaUnifiedKvController {
     const size_t cap = std::max<size_t>(4, static_cast<size_t>(opts_.cache_budget_bytes) / ckpt_bytes);
     if (const auto existing = ckpt_store_.find(cid); existing != ckpt_store_.end()) {
       ckpt_lru_.erase(existing->second.lru_it);
+      spare_ckpt_ = std::move(existing->second.data);
       ckpt_store_.erase(existing);
     }
     while (ckpt_store_.size() >= cap && !ckpt_lru_.empty()) {
       const uint64_t oldest = ckpt_lru_.front();
       ckpt_lru_.pop_front();
-      ckpt_store_.erase(oldest);
+      const auto evicted = ckpt_store_.find(oldest);
+      spare_ckpt_ = std::move(evicted->second.data);
+      ckpt_store_.erase(evicted);
     }
     ckpt_lru_.push_back(cid);
     ckpt_store_.emplace(cid, CkptEntry{std::move(payload), std::prev(ckpt_lru_.end())});
@@ -1263,6 +1272,7 @@ class QsaUnifiedKvController {
   uint64_t next_ckpt_id_ = 0;
   std::unordered_map<uint64_t, CkptEntry> ckpt_store_;
   std::list<uint64_t> ckpt_lru_;
+  std::vector<uint8_t> spare_ckpt_;  // at most one evicted buffer, for the next save
 };
 
 }  // namespace crucible

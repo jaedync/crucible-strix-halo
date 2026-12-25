@@ -15,7 +15,7 @@ pub(super) fn reply_actions() -> Vec<Action> {
             default: Arg::None,
             default_is_str: false,
             metavar: Some("auto|N".into()),
-            help: Some("Reserve N tokens for the answer. The default is auto (the larger of 1024 tokens and 15%% of max_tokens; 0 under CRUCIBLE_EXACT=1). Use 0 to disable.".into()),
+            help: Some("Reserve N tokens for the answer. The default is auto: 15%% of max_tokens, or max_tokens / 4 up to 1024 tokens if that is more (0 under CRUCIBLE_EXACT=1). Use 0 to disable.".into()),
             required: false,
         },
         Action {
@@ -27,7 +27,7 @@ pub(super) fn reply_actions() -> Vec<Action> {
             default: Arg::Int(256),
             default_is_str: false,
             metavar: Some("N".into()),
-            help: Some("A thinking request with no explicit thinking budget is served with thinking off when the answer room leaves fewer than N tokens before the close (default 256; 0 = never). Below it the forced close sentence is a large part of the thinking.".into()),
+            help: Some("A thinking request with no explicit thinking budget is served with thinking off when the answer room leaves fewer than N tokens before the close (default 256; 0 = never). Below it the forced close sentence is a large part of the thinking. With the auto answer room, a request that asks for thinking itself keeps it.".into()),
             required: false,
         },
         Action {
