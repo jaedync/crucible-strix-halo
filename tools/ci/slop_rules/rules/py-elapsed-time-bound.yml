@@ -1,0 +1,32 @@
+id: py-elapsed-time-bound
+language: python
+severity: hint
+message: An upper bound on elapsed wall-clock time measures host load, not code correctness.
+note: Assert event order or inject a clock. A loaded CI runner breaks a wall-clock bound.
+metadata:
+  family: timing-guess
+  precision: high
+  overlap: { ruff: [] }
+rule:
+  any:
+    - kind: comparison_operator
+      regex: '((time\.)?(monotonic|perf_counter|time)\(\)\s*-[^<>=]+|\b(elapsed|took|waited|elapsed_s|elapsed_ms)\b)\s*<=?'
+      inside: { stopBy: end, kind: assert_statement }
+    - kind: call
+      all:
+        - has: { field: function, regex: '\.(assertLess|assertLessEqual)$' }
+        - has:
+            field: arguments
+            has:
+              nthChild: 1
+              any:
+                - { kind: binary_operator, regex: '^(time\.)?(monotonic|perf_counter|time)\(\)\s*-' }
+                - { kind: parenthesized_expression, regex: '^\(\s*(time\.)?(monotonic|perf_counter|time)\(\)\s*-' }
+                - { kind: identifier, regex: '^(elapsed|took|waited|elapsed_s|elapsed_ms)$' }
+                - { kind: subscript, regex: '\[["''](elapsed|elapsed_s|elapsed_ms|took|waited)["'']\]$' }
+  not:
+    inside:
+      stopBy: end
+      any:
+        - kind: while_statement
+        - kind: for_statement

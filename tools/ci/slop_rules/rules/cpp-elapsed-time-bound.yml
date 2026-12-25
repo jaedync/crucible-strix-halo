@@ -1,0 +1,42 @@
+id: cpp-elapsed-time-bound
+language: cpp
+severity: hint
+message: An upper bound on elapsed wall-clock time measures host load, not code correctness.
+note: Assert event order or inject a clock instead of asserting a tight wall-clock upper bound.
+metadata:
+  family: timing-guess
+  precision: high
+  overlap: {}
+ignores:
+  - "**/bench/**"
+  - "**/third_party/**"
+rule:
+  kind: binary_expression
+  all:
+    - has:
+        field: operator
+        regex: '^<=?$'
+    - has:
+        field: left
+        any:
+          - kind: identifier
+            regex: '^(ms|elapsed|took|waited|elapsed_ms|elapsed_us|elapsed_s)$'
+          - kind: call_expression
+            has:
+              field: function
+              regex: '^(MsSince|ElapsedMs|ms)$'
+          - kind: call_expression
+            regex: 'duration_cast<[^>]+>\([^)]*-[^)]*\)'
+    - inside:
+        stopBy: end
+        kind: call_expression
+        has:
+          field: function
+          regex: '^assert$'
+  not:
+    inside:
+      stopBy: end
+      any:
+        - kind: while_statement
+        - kind: for_statement
+        - kind: do_statement

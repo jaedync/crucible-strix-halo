@@ -4,6 +4,7 @@
 //! `EngineBackend` (`native_backend`), `Service`, the HTTP listener, signal handling, sd_notify, and the watchdog.
 //! Tests may override `tokenizer_factory` and `backend_factory` on `NativeStartup`.
 use super::api_key::NativeKeyGate;
+use super::family::VisionTemplate;
 use super::memory_fit::{self, Holder, MemoryFit};
 use super::sd_notify::{Fatal, Fault, LogFn, WatchTarget};
 use super::startup::{Call, Class, Raised, Startup, Stream, A, R};
@@ -11,10 +12,11 @@ use crate::draft_capture::DraftCapture;
 use crate::listener::Server;
 use crate::service::{Capture, KeyGate, Service, ServiceOptions, StderrLog};
 use crate::traits::{Backend, Tokenizer};
+use crate::vision::VisionFamily;
 use crucible_chat::Value;
 use std::collections::HashMap;
 use std::net::TcpListener;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -261,6 +263,20 @@ fn kw_str(call: &Call<NativeObj>, name: &str) -> Option<String> {
     }
 }
 
+/// The DeepSeek-V4.1 limits of the checkpoint config, with the image token ID of its tokenizer.
+fn deepseekv41_vision_family(checkpoint: Option<&str>) -> VisionFamily {
+    let checkpoint = checkpoint.map(Path::new);
+    let mut family = checkpoint
+        .and_then(|dir| super::formats::deepseekv41_config(dir).ok())
+        .map_or(crate::vision::DEEPSEEKV41_VISION, |config| config.vision_family());
+    let tokenizer = checkpoint.and_then(|dir| crucible_chat::deepseekv41::DeepseekV41Tokenizer::load(dir).ok());
+    if let Some(id) = tokenizer.and_then(|t| t.image_token_id()) {
+        let id = i64::from(id);
+        (family.start, family.pad, family.end) = (id, id, id);
+    }
+    family
+}
+
 fn kw_obj<'a>(call: &'a Call<NativeObj>, name: &str) -> Option<&'a NativeObj> {
     match call.get(name) {
         Some(A::Obj(o)) => Some(o),
@@ -432,34 +448,15 @@ impl Startup for NativeStartup {
     }
     fn vision_settings(&mut self, call: Call<NativeObj>, family: &str) -> R<NativeObj> {
         // dataclasses.asdict(VisionSettings(...)): the value that ServiceOptions.vision holds.
-        let vision_family = match family {
-            "hy4" => crate::vision::HY4_VISION,
-            "glm5next" => crate::vision::GLM5NEXT_VISION,
-            "nemochonk" => crate::vision::NEMOCHONK_VISION,
-            "deepseekv41" => {
-                let ckpt = kw_str(&call, "checkpoint");
-                let mut vf = ckpt
-                    .as_deref()
-                    .and_then(|p| super::formats::deepseekv41_config(std::path::Path::new(p)).ok())
-                    .map(|c| c.vision_family())
-                    .unwrap_or(crate::vision::DEEPSEEKV41_VISION);
-                if let Some(id) = ckpt
-                    .as_deref()
-                    .and_then(|p| crucible_chat::deepseekv41::DeepseekV41Tokenizer::load(std::path::Path::new(p)).ok())
-                    .and_then(|t| t.image_token_id())
-                {
-                    let tok_id = i64::from(id);
-                    vf.start = tok_id;
-                    vf.pad = tok_id;
-                    vf.end = tok_id;
-                }
-                vf
-            }
-            _ => crate::vision::QWEN_VISION,
+        let template = VisionTemplate::from_name(family);
+        let vision_family = if template == VisionTemplate::DeepseekV41 {
+            deepseekv41_vision_family(kw_str(&call, "checkpoint").as_deref())
+        } else {
+            template.vision_family()
         };
         let mut settings = crate::vision::VisionSettings {
             family: vision_family,
-            reorder_tool_results: matches!(family, "qwen" | "glm5next" | "deepseekv41" | "nemochonk"),
+            reorder_tool_results: template.reorders_tool_results(),
             ..crate::vision::VisionSettings::default()
         };
         if let Some(v) = kw_int(&call, "max_pixels") {
@@ -1132,7 +1129,7 @@ mod tests {
     #[test]
     fn vision_settings_round_trips_through_vision_module() {
         let mut s = NativeStartup::new(vec!["crucible-server".into()]);
-        for family in ["qwen", "hy4", "glm5next", "deepseekv41", "flashnext"] {
+        for family in ["qwen", "hy4", "glm5next", "deepseekv41", "nemochonk", "flashnext"] {
             let mut call = Call::new(vec![]);
             call.kwargs.push(("max_pixels".into(), A::V(Value::Int(1_000_000))));
             call.kwargs.push(("max_images".into(), A::V(Value::Int(4))));

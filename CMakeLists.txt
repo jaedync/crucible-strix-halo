@@ -445,6 +445,11 @@ target_link_libraries(crucible_constraint PUBLIC crucible_xgr_core Threads::Thre
 separate_arguments(HIP_EXTRA_FLAGS UNIX_COMMAND "${CRUCIBLE_HIP_FLAGS}")
 set(CRUCIBLE_MODEL_DEFS "")
 option(NEMOCHONK_WIDE_PREFILL "Enable 8192-row NemoChonk prompt passes (about 1 GiB extra GPU memory)" OFF)
+option(NEMOCHONK_PREFILL_16K "Enable 16384-row NemoChonk prompt passes (1965 MB more GPU memory than 8192 rows; a cancel can wait about 5.4 s)" OFF)
+if(NEMOCHONK_PREFILL_16K)
+  add_compile_definitions(NEMOCHONK_PREFILL_16K=1)
+  list(APPEND CRUCIBLE_MODEL_DEFS -DNEMOCHONK_PREFILL_16K=1)
+endif()
 if(NEMOCHONK_WIDE_PREFILL)
   add_compile_definitions(NEMOCHONK_WIDE_PREFILL=1)
   list(APPEND CRUCIBLE_MODEL_DEFS -DNEMOCHONK_WIDE_PREFILL=1)
@@ -866,7 +871,7 @@ add_custom_command(
           -Wl,--start-group
           "$<TARGET_FILE:crucible_host>"
           -Wl,--end-group
-          ${CRUCIBLE_LINK_RPATH} -pthread
+          ${CRUCIBLE_LINK_RPATH} -ldl -pthread
           -o "${TEST_MUSE_GLIMMER_GPU_PARITY_BIN}"
   DEPENDS test_muse_glimmer_gpu_parity_obj crucible_host "${TEST_MUSE_GLIMMER_GPU_PARITY_OBJ}"
   COMMENT "LINK ${TEST_MUSE_GLIMMER_GPU_PARITY_BIN}"
@@ -933,6 +938,32 @@ add_custom_command(
   COMMAND_EXPAND_LISTS
 )
 add_custom_target(crucible_plugin_glm5next DEPENDS "${CRUCIBLE_PLUGIN_GLM5NEXT_SO}")
+
+# Prefix reuse after a routed thought and after a speculative turn end, on the real GLM session (built offline, run on
+# the GPU host).
+foreach(name routed_thought spec_checkpoint)
+  set(test "test_glm5next_${name}_gpu")
+  set(bin "${CMAKE_BINARY_DIR}/bin/${test}")
+  add_hip_tu(${test}_obj tests/glm5next/${test}.hip obj)
+  add_custom_command(
+    OUTPUT "${bin}"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/bin"
+    COMMAND "${HIPCC}" --offload-arch=${GPU_ARCH} --rocm-path=${ROCM_PATH}
+            "${obj}"
+            "${GLM5NEXT_FFI_OBJ}"
+            "${GLM5NEXT_KERNELS_OBJ}"
+            -Wl,--start-group
+            "$<TARGET_FILE:crucible_host>"
+            -Wl,--end-group
+            ${CRUCIBLE_LINK_RPATH} -pthread
+            -o "${bin}"
+    DEPENDS ${test}_obj crucible_glm5next_ffi crucible_glm5next_kernels crucible_host
+            "${obj}" "${GLM5NEXT_FFI_OBJ}" "${GLM5NEXT_KERNELS_OBJ}"
+    COMMENT "LINK ${bin}"
+    COMMAND_EXPAND_LISTS
+  )
+  add_custom_target(${test} DEPENDS "${bin}")
+endforeach()
 
 add_hip_tu(test_glm5next_vision_cache_gpu_obj tests/glm5next/test_glm5next_vision_cache_gpu.hip TEST_GLM5NEXT_VISION_CACHE_GPU_OBJ)
 set(TEST_GLM5NEXT_VISION_CACHE_GPU_BIN "${CMAKE_BINARY_DIR}/bin/test_glm5next_vision_cache_gpu")
@@ -1184,7 +1215,7 @@ set_target_properties(crucible_plugin_nemochonk_host PROPERTIES OUTPUT_NAME cruc
 add_hip_tu(nemochonk_backend engine/ffi/nemochonk_backend.cc NEMO_FORWARD -x hip)
 set(NEMO_OBJECTS "")
 set(NEMO_GPU_TESTS "")
-foreach(op IN ITEMS linear gdp dsa ops parity g64 kld batch_decode routed_grouped_moe sparse_w2 tree vision huffman native_prefill native_wide native_scan native_attend native_experts)
+foreach(op IN ITEMS linear gdp dsa ops parity g64 kld batch_decode routed_grouped_moe sparse_w2 tree vision huffman native_prefill native_wide native_scan native_attend native_experts native_select native_gather native_tile)
   set(obj "")
   if(op STREQUAL "parity")
     set(obj ${NEMO_OBJECTS})
@@ -1225,6 +1256,8 @@ add_custom_target(nemochonk_native_wide_gpu DEPENDS "${CMAKE_BINARY_DIR}/bin/nem
 add_custom_target(nemochonk_native_scan_gpu DEPENDS "${CMAKE_BINARY_DIR}/bin/nemochonk_native_scan_gpu")
 add_custom_target(nemochonk_native_attend_gpu DEPENDS "${CMAKE_BINARY_DIR}/bin/nemochonk_native_attend_gpu")
 add_custom_target(nemochonk_native_experts_gpu DEPENDS "${CMAKE_BINARY_DIR}/bin/nemochonk_native_experts_gpu")
+add_custom_target(nemochonk_native_select_gpu DEPENDS "${CMAKE_BINARY_DIR}/bin/nemochonk_native_select_gpu")
+add_custom_target(nemochonk_native_gather_gpu DEPENDS "${CMAKE_BINARY_DIR}/bin/nemochonk_native_gather_gpu")
 add_executable(nemochonk_huffman_test tests/nemochonk/kernel_huffman_test.cc)
 target_compile_options(nemochonk_huffman_test PRIVATE -O2)
 add_test(NAME nemochonk_huffman_test COMMAND nemochonk_huffman_test)
@@ -1288,7 +1321,7 @@ foreach(unit IN ITEMS rollback cache lookup unified_kv router_bias_live)
   add_custom_target(nemochonk_${unit}_gpu DEPENDS "${NEMO_CHECK}")
 endforeach()
 
-foreach(unit IN ITEMS loader ops session plugin linear gdp dsa serve ablation router_bias routed_grouped_moe trunk dflash2)
+foreach(unit IN ITEMS loader ops session plugin linear gdp dsa serve ablation router_bias routed_grouped_moe trunk dflash2 prompt_pass)
   set(check nemochonk_${unit}_test)
   add_executable(${check} tests/nemochonk/test_${unit}.cc)
   target_compile_options(${check} PRIVATE -UNDEBUG)

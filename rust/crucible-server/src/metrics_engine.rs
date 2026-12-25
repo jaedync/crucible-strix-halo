@@ -9,7 +9,7 @@ pub const PREFIXES: [&str; 3] =
     ["duplicate request field: ", "MTP cache allocation failed: ", "MTP cache initialization failed: "];
 
 /// KNOWN: the engine's fixed serve messages (sorted; generated from server/engine_messages.py v0.42.11).
-pub const KNOWN: [&str; 363] = [
+pub const KNOWN: [&str; 365] = [
     "--dflash is only supported on Qwen4 GPU builds",
     "--kv-cold-max-idle-seconds must be finite and nonnegative",
     "--kv-cold-max-idle-seconds needs idle contraction (--kv-idle-shrink-seconds above 0)",
@@ -161,6 +161,8 @@ pub const KNOWN: [&str; 363] = [
     "draft_q must be finite and in [0,1]",
     "dry_allowed_length must be in [1, 64]",
     "dry_base must be in [1, 4]",
+    "dry_min_distinct must be in [1, 64]",
+    "dry_min_matches must be in [1, 4]",
     "dry_multiplier must be in [0, 10]",
     "dry_penalty_cap must be in [0, 64]",
     "dry_range must be in [0, 8192]",

@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Native prefill GDP scan kernel (Design C + pure-DPP interleaved recurrence)
-// and bank-aware 256-row BF16 TileProduct (Design I, 32/32 three-bank WMMAs).
+// Native prefill GDP scan kernel (Design C + pure-DPP interleaved recurrence).
 #pragma once
 
 #include "g64.h"
@@ -278,116 +277,6 @@ inline hipError_t LaunchScanFp32(hipStream_t stream, int rows, GdpWeights w, Gdp
     io.output += size_t(full) * io.output_stride;
   }
   return LaunchGdpPrefill(stream, rows - full, w, io, state);
-}
-
-// Design I: bank-aware 256-row BF16 TileProduct copy (32/32 WMMAs at 3 distinct VGPR banks (3,0,1),
-// 212 VGPRs, 0 spills, 0 occupancy loss). Leaves stock g64::TileProduct untouched.
-namespace tile3b_detail {
-using U32x9 = unsigned __attribute__((ext_vector_type(9)));
-
-__device__ __forceinline__ linear::Short16 JoinShiftLead(const U32x4 (&plane)[4][128], int row, int p) {
-  const U32x4 lo = plane[p][row];
-  const U32x4 hi = plane[p + 1][row];
-  U32x9 wide = {0u, lo[0], lo[1], lo[2], lo[3], hi[0], hi[1], hi[2], hi[3]};
-  asm volatile("" : "+v"(wide));
-  unsigned words[8] = {wide[1], wide[2], wide[3], wide[4], wide[5], wide[6], wide[7], wide[8]};
-  return __builtin_bit_cast(linear::Short16, words);
-}
-
-__device__ __forceinline__ linear::Short16 JoinShiftTrail(const U32x4 (&plane)[4][128], int row, int p) {
-  const U32x4 lo = plane[p][row];
-  const U32x4 hi = plane[p + 1][row];
-  U32x9 wide = {lo[0], lo[1], lo[2], lo[3], hi[0], hi[1], hi[2], hi[3], 0u};
-  asm volatile("" : "+v"(wide));
-  unsigned words[8] = {wide[0], wide[1], wide[2], wide[3], wide[4], wide[5], wide[6], wide[7]};
-  return __builtin_bit_cast(linear::Short16, words);
-}
-
-template <bool Round, bool Compact, bool Partial, class Output>
-static __global__ void __launch_bounds__(256)
-    TileProduct3Bank256(const uint16_t* __restrict__ x, const uint16_t* __restrict__ w,
-                        Output* __restrict__ y, int n, int k, int rows) {
-  using namespace linear;
-  constexpr int Rows = 256, group = 2;
-  __shared__ U32x4 a[2][4][128], b[4][128];
-  const auto [cx, ry] = g64::ProductTile<Rows, Partial>(blockIdx.x, n / 128, rows);
-  const int t = threadIdx.x, lane = t & 31;
-  const int r0 = (t / 64) * 64, c0 = ((t / 32) & 1) * 64 + (lane & 15);
-  const auto* in = reinterpret_cast<const uint32_t*>(x + size_t(ry) * Rows * k);
-  const auto x0 = StreamRsrc(in, 128 * k * 2);
-  const auto x1 = StreamRsrc(in + 128 * k / 2, Partial && ry * Rows + 128 >= rows ? 0 : 128 * k * 2);
-  const auto wt = StreamRsrc(reinterpret_cast<const uint32_t*>(w + size_t(cx) * 128 * k), 128 * k * 2);
-  U32x4 ra[4], rb[group];
-  auto read = [&](int j) {
-#pragma unroll
-    for (int i = 0; i < 4; ++i)
-      ra[i] = LoadB128<0>(i < group ? x0 : x1, (j * 512 + i % group * Rows + t) * 16, 0);
-#pragma unroll
-    for (int i = 0; i < group; ++i) rb[i] = LoadB128<0>(wt, (j * 512 + i * Rows + t) * 16, 0);
-  };
-  Float8 acc[4][4] = {};
-  read(0);
-#pragma unroll 1
-  for (int j = 0; j < k / 32; ++j) {
-    PanelSync();
-#pragma unroll
-    for (int i = 0; i < 4; ++i) a[i / group][(t + i * Rows) % 512 / 128][t % 128] = ra[i];
-#pragma unroll
-    for (int i = 0; i < group; ++i) b[(t + i * Rows) / 128][t % 128] = rb[i];
-    read(j + 1);
-    PanelSync();
-#pragma unroll
-    for (int p = 0; p < 4; p += 2) {
-      Short16 bb[4];
-#pragma unroll
-      for (int h = 0; h < 4; ++h) bb[h] = Join(b, c0 + 16 * h, p);
-#pragma unroll
-      for (int i = 0; i < 4; ++i) {
-        const auto aa = (i & 1) ? JoinShiftTrail(a[r0 / 128], r0 % 128 + 16 * i + (lane & 15), p)
-                                : JoinShiftLead(a[r0 / 128], r0 % 128 + 16 * i + (lane & 15), p);
-#pragma unroll
-        for (int h = 0; h < 4; ++h)
-          acc[i][h] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(aa, bb[h], acc[i][h]);
-      }
-    }
-  }
-  if constexpr (Compact) {
-    static_assert(Round && std::is_same_v<Output, uint16_t>);
-#pragma unroll
-    for (int i = 0; i < 32; ++i) {
-      const int r = ry * Rows + r0 + 2 * i + (lane >> 4);
-      if (Partial && r >= rows) continue;
-#pragma unroll
-      for (int h = 0; h < 4; ++h)
-        y[size_t(r) * n + cx * 128 + c0 + h * 16] = format::Bfloat(acc[i / 8][h][i % 8]);
-    }
-  } else {
-    float* dst = y + cx * 128;
-#pragma unroll
-    for (int i = 0; i < 32; ++i) {
-      const int r = ry * Rows + r0 + 2 * i + (lane >> 4);
-      if (Partial && r >= rows) continue;
-#pragma unroll
-      for (int h = 0; h < 4; ++h) {
-        const float v = acc[i / 8][h][i % 8];
-        dst[size_t(r) * n + c0 + h * 16] = Round ? format::Expand(format::Bfloat(v)) : v;
-      }
-    }
-  }
-}
-}  // namespace tile3b_detail
-
-template <bool Round, bool Compact = false, class Output>
-inline hipError_t MultiplyTiles3Bank(const uint16_t* x, const uint16_t* w, Output* y,
-                                     int n, int k, int rows) {
-  if (rows <= 0 || n <= 0 || (n % 128) != 0 || k <= 0 || (k % 32) != 0 || !x || !w || !y)
-    return hipErrorInvalidValue;
-  const int blocks = ((rows + 255) / 256) * (n / 128);
-  if (rows % 512 == 0)
-    tile3b_detail::TileProduct3Bank256<Round, Compact, false><<<blocks, 256>>>(x, w, y, n, k, 0);
-  else
-    tile3b_detail::TileProduct3Bank256<Round, Compact, true><<<blocks, 256>>>(x, w, y, n, k, rows);
-  return hipGetLastError();
 }
 
 }  // namespace crucible::nemochonk::kernels::native_scan

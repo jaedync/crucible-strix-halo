@@ -433,6 +433,16 @@ mod tests {
         assert_eq!(manual_resumed.fields.get("cache_control").and_then(Value::as_str), Some("refresh"));
     }
 
+    /// Phases::Next in engine/runtime/sampling.h for the NemoChonk marker IDs: (in_thinking, in_tool_call).
+    fn live_phase((thinking, tool): (bool, bool), token: i64) -> (bool, bool) {
+        match token {
+            35 if thinking => (false, false),
+            9 if !thinking => (false, true),
+            2 if !thinking => (false, false),
+            _ => (thinking, tool),
+        }
+    }
+
     proptest! {
         #[test]
         fn compact_line_and_length_match_pyjson(ids in prop::collection::vec(any::<i64>(),0..512), spec in ".{0,128}") {
@@ -446,6 +456,29 @@ mod tests {
             prop_assert_eq!(prompt.line(), expected.as_str());
             prop_assert!(prompt.expanded.get().is_none());
             prop_assert_eq!(dumps_line(&Value::Dict(payload.clone()),false).unwrap(),expected);
+        }
+
+        /// A paused reply must equal an uninterrupted one. The live engine also enters the tool phase at a tool marker in
+        /// a later NemoChonk thought, so a resume must not correct that phase.
+        #[test]
+        fn a_resume_has_the_phase_of_the_live_engine(
+            tail in prop::collection::vec(prop::sample::select(vec![34i64, 35, 9, 2, 100]), 0..24),
+        ) {
+            let fields = crate::dict! {
+                "in_thinking" => 1i64, "think_end_id" => 35i64, "tool_start_id" => 9i64, "tool_end_id" => 2i64,
+                "output_sampling" => crate::dict! {"temperature" => 0.6},
+                "tool_sampling" => crate::dict! {"temperature" => 0.0}
+            };
+            let (payload, _) = Payload::prepare(fields, &[1, 3, 4]);
+            let config = EngineConfig::default();
+            let generated = [&[34][..], &tail[..]].concat();
+            let mut live = (true, false);
+            for (i, &token) in generated.iter().enumerate() {
+                live = live_phase(live, token);
+                let resumed = payload.with_resumed_tokens(&generated[..=i], 20, 3, Some(34), &config);
+                let flag = |key: &str| int_of(resumed.fields.get(key)) == Some(1);
+                prop_assert_eq!((flag("in_thinking"), flag("in_tool_call")), live, "{:?}", &generated[..=i]);
+            }
         }
     }
 }

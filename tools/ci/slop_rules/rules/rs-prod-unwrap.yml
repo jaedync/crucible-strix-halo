@@ -1,0 +1,50 @@
+id: rs-prod-unwrap
+language: rust
+severity: warning
+message: "`.unwrap()` in production Rust panics on None or Err."
+note: "Propagate with `?`, return a structured error, or use `.expect(\"invariant\")` with an explicit reason."
+metadata:
+  family: panic-in-prod
+  precision: high
+  overlap: { clippy: [clippy::unwrap_used] }
+ignores:
+  - "**/tests/**"
+  - "**/*_test.rs"
+  - "**/*_tests.rs"
+  - "**/*_tests/**"
+  - "**/tests.rs"
+  - "**/properties/**"
+  - "**/properties.rs"
+  - "**/*_properties.rs"
+  - "**/prop_tests/**"
+  - "**/testkit.rs"
+rule:
+  pattern: $X.unwrap()
+  not:
+    any:
+      - inside:
+          stopBy: end
+          any:
+            - kind: mod_item
+            - kind: impl_item
+          follows:
+            stopBy:
+              not:
+                any:
+                  - kind: attribute_item
+                  - kind: line_comment
+                  - kind: block_comment
+            kind: attribute_item
+            regex: '^#\[cfg\s*\(\s*(test|(all|any)\([^)]*\btest\b[^)]*\))\s*\)\]$'
+      - inside:
+          stopBy: end
+          kind: function_item
+          follows:
+            stopBy:
+              not:
+                any:
+                  - kind: attribute_item
+                  - kind: line_comment
+                  - kind: block_comment
+            kind: attribute_item
+            regex: '^#\[(([\w:]+::)?test|cfg\s*\(\s*(test|(all|any)\([^)]*\btest\b[^)]*\))\s*\))\]$'

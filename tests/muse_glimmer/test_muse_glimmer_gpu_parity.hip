@@ -14,6 +14,7 @@
 #endif
 
 #include "../../engine/exl3/host_exl3.h"
+#include "../../engine/ffi/crucible_plugin_v1.h"
 #include "../../engine/model/muse_glimmer/cpu_forward.h"
 #include "../../engine/model/muse_glimmer/dflash_cpu_forward.h"
 #include "../../engine/model/muse_glimmer/family.h"
@@ -23,7 +24,9 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <dlfcn.h>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -976,19 +979,527 @@ static void RunSuite(const fs::path& base, bool exl3_target, bool exl3_draft, bo
     }
   }
 
+  // 12. C2 Regression: Post-decode turn-end KV capture + restore parity (AR + 31-node DFlash2 Tree,
+  //     crossing SWA wrap-around > sliding_window=8, exact 0.0000000 in exact mode!).
+  {
+    MusePrefixCache turn_cache(64ull * 1024ull * 1024ull);
+    const std::vector<int> p1 = {5, 16, 27, 38, 49, 60};
+    MuseDeviceState ar_t1(g, 64, kv_fmt);
+    MuseDFlashDeviceState ar_df1(dg);
+    auto ar_l = ForwardTokensGpu(dw, p1, ar_t1, ws, false, stream,
+                                 ForwardLogitsMode::kLastRowOnly, nullptr, gcap, nullptr, force_exact);
+    CommitDFlashContextGpu(*gpu_dfw, gcap.rows, int(p1.size()), 0, ar_df1, df_ws, stream, force_exact);
+    int cur_tok = ArgMaxRow(ar_l.data(), g.vocab);
+    std::vector<int> ar_kv_toks = p1;
+    // 5 AR decode steps -> ar_t1.pos reaches 11 (> sliding_window=8); final sampled cur_tok is NOT fed to KV!
+    for (int s = 0; s < 5; ++s) {
+      int one[1] = {cur_tok};
+      ar_l = ForwardTokensGpu(dw, one, ar_t1, ws, false, stream,
+                              ForwardLogitsMode::kLastRowOnly, nullptr, gcap, nullptr, force_exact);
+      CommitDFlashContextGpu(*gpu_dfw, gcap.rows, 1, ar_t1.pos - 1, ar_df1, df_ws, stream, force_exact);
+      ar_kv_toks.push_back(cur_tok);
+      cur_tok = ArgMaxRow(ar_l.data(), g.vocab);
+    }
+    CHECK(ar_t1.pos == 11 && int(ar_kv_toks.size()) == 11 && ar_df1.end == 11);
+    turn_cache.Capture(tenant, ar_kv_toks, ar_t1, &ar_df1, stream);
+    HIP_OK(hipStreamSynchronize(stream));
+
+    std::vector<int> ar_p2 = ar_kv_toks;
+    ar_p2.push_back(cur_tok);
+    ar_p2.push_back(41);
+    ar_p2.push_back(43);
+    MuseDeviceState ar_t2(g, 64, kv_fmt), ar_cold(g, 64, kv_fmt);
+    MuseDFlashDeviceState ar_df2(dg), ar_cold_df(dg);
+    const int r_ar = turn_cache.RestoreBestPrefix(tenant, ar_p2, ar_t2, &ar_df2, stream);
+    HIP_OK(hipStreamSynchronize(stream));
+    CHECK(r_ar == 11 && ar_t2.pos == 11 && ar_df2.end == 11);
+    const std::vector<int> ar_suf = {cur_tok, 41, 43};
+    const auto ar_t2_logits = ForwardTokensGpu(dw, ar_suf, ar_t2, ws, false, stream,
+                                               ForwardLogitsMode::kLastRowOnly, nullptr, gcap, nullptr, force_exact);
+    CommitDFlashContextGpu(*gpu_dfw, gcap.rows, int(ar_suf.size()), ar_t2.pos - int(ar_suf.size()),
+                           ar_df2, df_ws, stream, force_exact);
+    const auto ar_cold_logits = ForwardTokensGpu(dw, ar_p2, ar_cold, ws, false, stream,
+                                                 ForwardLogitsMode::kLastRowOnly, nullptr, gcap, nullptr, force_exact);
+    CommitDFlashContextGpu(*gpu_dfw, gcap.rows, int(ar_p2.size()), 0, ar_cold_df, df_ws, stream, force_exact);
+    // Also verify bit-exact KV capture/restore parity against the same prefill+decode schedule (0.0000000 in ALL modes).
+    const auto ar_same_logits = ForwardTokensGpu(dw, ar_suf, ar_t1, ws, false, stream,
+                                                 ForwardLogitsMode::kLastRowOnly, nullptr, {}, nullptr, force_exact);
+    const float diff_ar_same = MaxAbsDiff(ar_t2_logits, ar_same_logits);
+    const float diff_ar_turn2 = MaxAbsDiff(ar_t2_logits, ar_cold_logits);
+    std::printf("[%s] Check 12a AR post-decode turn-end restore(11 > swa=8) exact_kv=%.7f vs_cold_prefill=%.7f\n",
+                tag, diff_ar_same, diff_ar_turn2);
+    CHECK(diff_ar_same == 0.0f);
+    if (force_exact) CHECK(diff_ar_turn2 == 0.0f);
+    else CHECK(diff_ar_turn2 < 2.5e-2f);
+    if (force_exact) {
+      DFlashProposeOptions dopt{};
+      dopt.max_tokens = dg.Proposals();
+      const int t2_anc = ArgMaxRow(ar_t2_logits.data(), g.vocab);
+      const auto p_cached = ProposeDFlashBlockGpu(*gpu_dfw, dw, &ws, ar_df2, df_ws, t2_anc, ar_t2.pos, dopt, stream, true);
+      const auto p_cold = ProposeDFlashBlockGpu(*gpu_dfw, dw, &ws, ar_cold_df, df_ws, t2_anc, ar_cold.pos, dopt, stream, true);
+      CHECK(p_cached == p_cold);
+    }
+
+    // 12b. Post-decode DFlash2 31-node Tree commit-on-done + turn-end capture & restore parity.
+    const std::vector<int> tp1(prompt.begin(), prompt.begin() + 10);
+    MuseDeviceState tr_t1(g, 64, kv_fmt);
+    MuseDFlashDeviceState tr_df1(dg);
+    const auto tr_pl = ForwardTokensGpu(dw, tp1, tr_t1, ws, false, stream,
+                                        ForwardLogitsMode::kLastRowOnly, nullptr, gcap, nullptr, force_exact);
+    CommitDFlashContextGpu(*gpu_dfw, gcap.rows, int(tp1.size()), 0, tr_df1, df_ws, stream, force_exact);
+    const int tr_anc = ArgMaxRow(tr_pl.data(), g.vocab);
+    std::vector<int> tr_cands;
+    DFlashProposeOptions topt{};
+    topt.max_tokens = dg.Proposals();
+    topt.cand_ids = &tr_cands;
+    const auto tr_drafts = ProposeDFlashBlockGpu(*gpu_dfw, dw, &ws, tr_df1, df_ws, tr_anc,
+                                                 tr_t1.pos, topt, stream, force_exact);
+    const auto tr_tree = crucible::dflash::Plan(tr_anc, tr_drafts, tr_cands, dg.selector_top_k);
+    const auto tr_paths = crucible::dflash::Layout(tr_tree);
+    MuseVerifyStaging tr_stage(g, crucible::dflash::kTreeRows, kv_fmt);
+    const auto tr_logits = ForwardTokensGpu(dw, tr_tree.Inputs(), tr_t1, ws, false, stream,
+                                            ForwardLogitsMode::kAllRows, &tr_stage, gcap, &tr_paths, force_exact);
+    std::vector<int> tr_walk_toks;
+    const int tr_last = crucible::dflash::Walk(
+        tr_tree,
+        [&](int row, int) { return ArgMaxRow(tr_logits.data() + size_t(row) * g.vocab, g.vocab); },
+        [&](int tok, bool) {
+          tr_walk_toks.push_back(tok);
+          return int(tr_walk_toks.size()) >= 16;
+        });
+    const int tr_commit = int(tr_paths.depth[tr_last]) + 1;
+    CompactTreeGpu(tr_t1, tr_stage, gcap, 0, tr_paths, tr_last, stream);
+    CommitVerifyPrefixGpu(tr_t1, tr_stage, tr_commit, stream);
+    CommitDFlashContextGpu(*gpu_dfw, gcap.rows, tr_commit, tr_t1.pos - tr_commit, tr_df1, df_ws, stream, force_exact);
+    std::vector<int> tr_kv_toks = tp1;
+    for (int j = 0; j < tr_commit; ++j) tr_kv_toks.push_back(tr_tree.tokens[size_t(tr_paths.key[tr_last][j])]);
+    CHECK(int(tr_kv_toks.size()) == tr_t1.pos && tr_df1.end == tr_t1.pos);
+    turn_cache.Capture(tenant, tr_kv_toks, tr_t1, &tr_df1, stream);
+    HIP_OK(hipStreamSynchronize(stream));
+
+    std::vector<int> tp2 = tr_kv_toks;
+    tp2.push_back(tr_walk_toks.back());
+    tp2.push_back(61);
+    tp2.push_back(63);
+    MuseDeviceState tr_t2(g, 64, kv_fmt), tr_cold(g, 64, kv_fmt);
+    MuseDFlashDeviceState tr_df2(dg), tr_cold_df(dg);
+    const int r_tr = turn_cache.RestoreBestPrefix(tenant, tp2, tr_t2, &tr_df2, stream);
+    HIP_OK(hipStreamSynchronize(stream));
+    CHECK(r_tr == int(tr_kv_toks.size()) && r_tr > int(tp1.size()) && tr_df2.end == r_tr);
+    const std::vector<int> tr_suf = {tr_walk_toks.back(), 61, 63};
+    const auto tr_t2_logits = ForwardTokensGpu(dw, tr_suf, tr_t2, ws, false, stream,
+                                               ForwardLogitsMode::kLastRowOnly, nullptr, gcap, nullptr, force_exact);
+    CommitDFlashContextGpu(*gpu_dfw, gcap.rows, int(tr_suf.size()), tr_t2.pos - int(tr_suf.size()),
+                           tr_df2, df_ws, stream, force_exact);
+    const auto tr_cold_logits = ForwardTokensGpu(dw, tp2, tr_cold, ws, false, stream,
+                                                 ForwardLogitsMode::kLastRowOnly, nullptr, gcap, nullptr, force_exact);
+    CommitDFlashContextGpu(*gpu_dfw, gcap.rows, int(tp2.size()), 0, tr_cold_df, df_ws, stream, force_exact);
+    const float diff_tr_turn2 = MaxAbsDiff(tr_t2_logits, tr_cold_logits);
+    std::printf("[%s] Check 12b DFlash2 tree post-decode turn-end restore(%d > 10) max_abs_diff = %.7f\n",
+                tag, r_tr, diff_tr_turn2);
+    if (force_exact) CHECK(diff_tr_turn2 == 0.0f);
+    else CHECK(diff_tr_turn2 < 2.5e-2f);
+    if (force_exact) {
+      DFlashProposeOptions dopt{};
+      dopt.max_tokens = dg.Proposals();
+      const int t2_anc = ArgMaxRow(tr_t2_logits.data(), g.vocab);
+      const auto p_cached = ProposeDFlashBlockGpu(*gpu_dfw, dw, &ws, tr_df2, df_ws, t2_anc, tr_t2.pos, dopt, stream, true);
+      const auto p_cold = ProposeDFlashBlockGpu(*gpu_dfw, dw, &ws, tr_cold_df, df_ws, t2_anc, tr_cold.pos, dopt, stream, true);
+      CHECK(p_cached == p_cold);
+    }
+  }
+
   HIP_OK(hipStreamDestroy(stream));
 }
 
-int main() {
+static void PluginLineSink(const char* line, size_t len, void* ud) {
+  static_cast<std::vector<std::string>*>(ud)->emplace_back(line, len);
+}
+
+static bool ParseJsonIntField(const std::string& line, const std::string& key, int& out) {
+  const size_t pos = line.find(key);
+  if (pos == std::string::npos) return false;
+  const char* p = line.c_str() + pos + key.size();
+  char* end = nullptr;
+  const long v = std::strtol(p, &end, 10);
+  if (end == p) return false;
+  out = int(v);
+  return true;
+}
+
+static std::string FmtIntList(const std::vector<int>& ids) {
+  std::string out = "[";
+  for (size_t i = 0; i < ids.size(); ++i) {
+    if (i) out += ",";
+    out += std::to_string(ids[i]);
+  }
+  out += "]";
+  return out;
+}
+
+static int FindCachedTokensLine(const std::vector<std::string>& lines, size_t from) {
+  for (size_t i = from; i < lines.size(); ++i) {
+    if (lines[i].find("\"event\":\"opened\"") != std::string::npos) {
+      int v = -1;
+      if (ParseJsonIntField(lines[i], "\"cached_tokens\":", v)) return v;
+    }
+  }
+  return -1;
+}
+
+static std::vector<int> CollectEventTokensFor(const std::vector<std::string>& lines, size_t from, int req_id) {
+  const std::string req_pat = "\"request_id\":" + std::to_string(req_id) + ",";
+  std::vector<int> toks;
+  for (size_t i = from; i < lines.size(); ++i) {
+    if (lines[i].find("\"event\":\"token\"") != std::string::npos &&
+        lines[i].find(req_pat) != std::string::npos) {
+      int id = -1;
+      if (ParseJsonIntField(lines[i], "\"id\":", id)) toks.push_back(id);
+    }
+  }
+  return toks;
+}
+
+static bool SawDoneFor(const std::vector<std::string>& lines, size_t from, int req_id) {
+  const std::string req_pat = "\"request_id\":" + std::to_string(req_id) + ",";
+  for (size_t i = from; i < lines.size(); ++i) {
+    if (lines[i].find("\"event\":\"done\"") != std::string::npos &&
+        lines[i].find(req_pat) != std::string::npos) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static void RunPluginTurnEndMode(const crucible_plugin_v1_t& vt, const std::string& tdir,
+                                 const std::string& ddir, bool use_dflash, bool use_tree, bool exact) {
+  setenv("CRUCIBLE_EXACT", exact ? "1" : "0", 1);
+  const char* mode_tag = use_dflash ? (use_tree ? "TREE" : "LINEAR") : "AR";
+  std::vector<std::string> lines;
+  std::vector<const char*> args = {"--streams", "2", "--ctx", "64", "--cache-mib", "64", "--prefill", "4"};
+  if (use_dflash) {
+    args.push_back("--dflash");
+    args.push_back(ddir.c_str());
+    if (use_tree) args.push_back("--dflash-tree");
+  }
+  crucible_serve_cfg_t cfg{};
+  cfg.struct_size = sizeof(cfg);
+  cfg.checkpoint = tdir.c_str();
+  cfg.args = args.data();
+  cfg.n_args = args.size();
+  crucible_serve_t* srv = nullptr;
+  int32_t exit_code = -1;
+  CHECK(vt.serve_start(&cfg, PluginLineSink, &lines, &srv, &exit_code) == CRUCIBLE_OK);
+  if (!srv) return;
+
+  auto send = [&](const std::string& cmd) {
+    CHECK(vt.serve_command(srv, cmd.c_str(), cmd.size()) == CRUCIBLE_OK);
+  };
+  auto prefill_all = [&](int id, size_t plen) {
+    for (int it = 0; it < 32; ++it) {
+      const size_t b = lines.size();
+      send(R"({"op":"prefill","request_id":)" + std::to_string(id) + "}");
+      int cur = -1;
+      for (size_t i = b; i < lines.size(); ++i) {
+        if (lines[i].find("\"event\":\"batch_end\"") != std::string::npos) {
+          ParseJsonIntField(lines[i], "\"cursor\":", cur);
+        }
+      }
+      if (cur >= int(plen)) return;
+    }
+    CHECK(false);
+  };
+  auto decode_until_done = [&](int id, bool spec_op) {
+    for (int it = 0; it < 32; ++it) {
+      if (SawDoneFor(lines, 0, id)) return;
+      if (spec_op) send(R"({"op":"spec_step","request_id":)" + std::to_string(id) + "}");
+      else send(R"({"op":"step","request_ids":[)" + std::to_string(id) + "]}");
+    }
+    CHECK(SawDoneFor(lines, 0, id));
+  };
+
+  const int spec_v = use_dflash ? 4 : 0;
+  // 1. Single-slot Turn 1 -> Turn 2 crossing SWA wrap-around (len 6 + 4 KV-valid reply tokens = 10 > swa=8).
+  const std::vector<int> p1 = {1, 5, 9, 13, 17, 21};
+  const size_t t1_s = lines.size();
+  send(R"({"op":"open","request_id":1,"request":{"ids":)" + FmtIntList(p1) +
+       R"(,"max_tokens":5,"spec":)" + std::to_string(spec_v) + R"(,"temperature":0,"stop_ids":[]}})");
+  CHECK(FindCachedTokensLine(lines, t1_s) == 0);
+  prefill_all(1, p1.size());
+  decode_until_done(1, use_dflash);
+  const auto r1 = CollectEventTokensFor(lines, t1_s, 1);
+  CHECK(r1.size() == 5);
+
+  std::vector<int> p2 = p1;
+  p2.insert(p2.end(), r1.begin(), r1.end());
+  p2.push_back(41);
+  p2.push_back(43);
+  const size_t t2_s = lines.size();
+  send(R"({"op":"open","request_id":2,"request":{"ids":)" + FmtIntList(p2) +
+       R"(,"max_tokens":3,"spec":)" + std::to_string(spec_v) + R"(,"temperature":0,"stop_ids":[]}})");
+  const int hit_t2 = FindCachedTokensLine(lines, t2_s);
+  CHECK(hit_t2 == 10);
+  prefill_all(2, p2.size());
+  decode_until_done(2, use_dflash);
+  const auto t2_cached = CollectEventTokensFor(lines, t2_s, 2);
+
+  const size_t t2c_s = lines.size();
+  send(R"({"op":"open","request_id":3,"request":{"ids":)" + FmtIntList(p2) +
+       R"(,"max_tokens":3,"spec":)" + std::to_string(spec_v) +
+       R"(,"temperature":0,"stop_ids":[],"cache_control":"bypass"}})");
+  CHECK(FindCachedTokensLine(lines, t2c_s) == 0);
+  prefill_all(3, p2.size());
+  decode_until_done(3, use_dflash);
+  const auto t2_cold = CollectEventTokensFor(lines, t2c_s, 3);
+  CHECK(t2_cached.size() == 3 && t2_cold.size() == 3);
+  if (exact) {
+    CHECK(t2_cached == t2_cold);
+  } else {
+    // Fast dense BF16-WMMA prefill vs FP32-GEMV decode can flip near-tied random-weight argmax (~0.0117 logit diff);
+    // verify repeated cache restore of the same turn-end snapshot is 100% deterministic.
+    const size_t t2r_s = lines.size();
+    send(R"({"op":"open","request_id":4,"request":{"ids":)" + FmtIntList(p2) +
+         R"(,"max_tokens":3,"spec":)" + std::to_string(spec_v) + R"(,"temperature":0,"stop_ids":[]}})");
+    CHECK(FindCachedTokensLine(lines, t2r_s) == 10);
+    prefill_all(4, p2.size());
+    decode_until_done(4, use_dflash);
+    const auto t2_repeat = CollectEventTokensFor(lines, t2r_s, 4);
+    CHECK(t2_cached == t2_repeat);
+  }
+
+  // 2. Stop-token termination: pick first non-repeating token at idx >= 2 so stop_ids triggers predictably,
+  //    and verify unsent stop token is NEVER cached.
+  const std::vector<int> sp1 = {2, 6, 10, 14, 18, 22};
+  const size_t sp_probe = lines.size();
+  send(R"({"op":"open","request_id":10,"request":{"ids":)" + FmtIntList(sp1) +
+       R"(,"max_tokens":6,"spec":)" + std::to_string(spec_v) +
+       R"(,"temperature":0,"stop_ids":[],"cache_control":"bypass"}})");
+  prefill_all(10, sp1.size());
+  decode_until_done(10, use_dflash);
+  const auto sp_toks = CollectEventTokensFor(lines, sp_probe, 10);
+  CHECK(sp_toks.size() == 6);
+  int sp_stop_tok = sp_toks[3];
+  size_t sp_stop_count = 4;
+  for (size_t idx = 2; idx < sp_toks.size(); ++idx) {
+    bool dup = false;
+    for (size_t j = 0; j < idx; ++j) if (sp_toks[j] == sp_toks[idx]) dup = true;
+    if (!dup) {
+      sp_stop_tok = sp_toks[idx];
+      sp_stop_count = idx + 1;
+      break;
+    }
+  }
+
+  const size_t sp_run = lines.size();
+  send(R"({"op":"open","request_id":11,"request":{"ids":)" + FmtIntList(sp1) +
+       R"(,"max_tokens":10,"spec":)" + std::to_string(spec_v) + R"(,"temperature":0,"stop_ids":[)" +
+       std::to_string(sp_stop_tok) + "]}}");
+  prefill_all(11, sp1.size());
+  decode_until_done(11, use_dflash);
+  const auto sp_emitted = CollectEventTokensFor(lines, sp_run, 11);
+  CHECK(sp_emitted.size() == sp_stop_count && sp_emitted.back() == sp_stop_tok);
+
+  std::vector<int> sp2 = sp1;
+  sp2.insert(sp2.end(), sp_emitted.begin(), sp_emitted.end());
+  sp2.push_back(71);
+  const size_t sp2_s = lines.size();
+  send(R"({"op":"open","request_id":12,"request":{"ids":)" + FmtIntList(sp2) +
+       R"(,"max_tokens":2,"spec":)" + std::to_string(spec_v) + R"(,"temperature":0,"stop_ids":[]}})");
+  CHECK(FindCachedTokensLine(lines, sp2_s) == int(sp1.size() + sp_emitted.size() - 1));
+  prefill_all(12, sp2.size());
+  decode_until_done(12, use_dflash);
+  const auto sp2_cached = CollectEventTokensFor(lines, sp2_s, 12);
+
+  const size_t sp2c_s = lines.size();
+  send(R"({"op":"open","request_id":13,"request":{"ids":)" + FmtIntList(sp2) +
+       R"(,"max_tokens":2,"spec":)" + std::to_string(spec_v) +
+       R"(,"temperature":0,"stop_ids":[],"cache_control":"bypass"}})");
+  prefill_all(13, sp2.size());
+  decode_until_done(13, use_dflash);
+  const auto sp2_cold = CollectEventTokensFor(lines, sp2c_s, 13);
+  CHECK(sp2_cached.size() == 2 && sp2_cold.size() == 2);
+  if (exact) CHECK(sp2_cached == sp2_cold);
+
+  // 3. Batched C=2 decode (step + verify_step) with both slots finishing -> both turn-end snapshots captured!
+  const std::vector<int> bp_a = {3, 8, 13, 18, 23};
+  const std::vector<int> bp_b = {4, 9, 14, 19, 24};
+  const size_t ba_s = lines.size();
+  send(R"({"op":"open","request_id":20,"request":{"ids":)" + FmtIntList(bp_a) +
+       R"(,"max_tokens":4,"spec":)" + std::to_string(spec_v) + R"(,"temperature":0,"stop_ids":[]}})");
+  send(R"({"op":"open","request_id":21,"request":{"ids":)" + FmtIntList(bp_b) +
+       R"(,"max_tokens":4,"spec":)" + std::to_string(spec_v) + R"(,"temperature":0,"stop_ids":[]}})");
+  prefill_all(20, bp_a.size());
+  prefill_all(21, bp_b.size());
+  for (int it = 0; it < 16; ++it) {
+    const bool da = SawDoneFor(lines, ba_s, 20), db = SawDoneFor(lines, ba_s, 21);
+    if (da && db) break;
+    std::string id_list = (!da && !db) ? "[20,21]" : (!da ? "[20]" : "[21]");
+    if (it == 0) send(R"({"op":"step","request_ids":)" + id_list + "}");
+    else if (use_dflash) send(R"({"op":"verify_step","request_ids":)" + id_list + "}");
+    else send(R"({"op":"step","request_ids":)" + id_list + "}");
+  }
+  const auto br_a = CollectEventTokensFor(lines, ba_s, 20);
+  const auto br_b = CollectEventTokensFor(lines, ba_s, 21);
+  CHECK(br_a.size() == 4 && br_b.size() == 4);
+
+  for (int idx = 0; idx < 2; ++idx) {
+    std::vector<int> bp2 = (idx == 0) ? bp_a : bp_b;
+    const auto& br = (idx == 0) ? br_a : br_b;
+    bp2.insert(bp2.end(), br.begin(), br.end());
+    bp2.push_back(91);
+    const int rid = 22 + idx * 2;
+    const size_t s0 = lines.size();
+    send(R"({"op":"open","request_id":)" + std::to_string(rid) + R"(,"request":{"ids":)" + FmtIntList(bp2) +
+         R"(,"max_tokens":2,"spec":)" + std::to_string(spec_v) + R"(,"temperature":0,"stop_ids":[]}})");
+    CHECK(FindCachedTokensLine(lines, s0) == 8);
+    prefill_all(rid, bp2.size());
+    decode_until_done(rid, use_dflash);
+    const auto got_c = CollectEventTokensFor(lines, s0, rid);
+
+    const size_t sc = lines.size();
+    send(R"({"op":"open","request_id":)" + std::to_string(rid + 1) + R"(,"request":{"ids":)" + FmtIntList(bp2) +
+         R"(,"max_tokens":2,"spec":)" + std::to_string(spec_v) +
+         R"(,"temperature":0,"stop_ids":[],"cache_control":"bypass"}})");
+    prefill_all(rid + 1, bp2.size());
+    decode_until_done(rid + 1, use_dflash);
+    const auto got_cold = CollectEventTokensFor(lines, sc, rid + 1);
+    CHECK(got_c.size() == 2 && got_cold.size() == 2);
+    if (exact) CHECK(got_c == got_cold);
+  }
+
+  // 3b. Batched C=2 AR step where BOTH slots finish directly inside Step() (exercises ScatterPendingTaps +
+  //     FlushPendingDraft before turn-end capture when DFlash2 is active!).
+  const std::vector<int> ba2_a = {5, 11, 17, 23, 29};
+  const std::vector<int> ba2_b = {6, 12, 18, 24, 30};
+  const size_t ba2_s = lines.size();
+  send(R"({"op":"open","request_id":26,"request":{"ids":)" + FmtIntList(ba2_a) +
+       R"(,"max_tokens":2,"spec":)" + std::to_string(spec_v) + R"(,"temperature":0,"stop_ids":[]}})");
+  send(R"({"op":"open","request_id":27,"request":{"ids":)" + FmtIntList(ba2_b) +
+       R"(,"max_tokens":2,"spec":)" + std::to_string(spec_v) + R"(,"temperature":0,"stop_ids":[]}})");
+  prefill_all(26, ba2_a.size());
+  prefill_all(27, ba2_b.size());
+  send(R"({"op":"step","request_ids":[26,27]})");
+  const auto ba2_ra = CollectEventTokensFor(lines, ba2_s, 26);
+  const auto ba2_rb = CollectEventTokensFor(lines, ba2_s, 27);
+  CHECK(ba2_ra.size() == 2 && ba2_rb.size() == 2);
+  std::vector<int> ba2_p2 = ba2_a;
+  ba2_p2.insert(ba2_p2.end(), ba2_ra.begin(), ba2_ra.end());
+  ba2_p2.push_back(93);
+  const size_t ba2_chk = lines.size();
+  send(R"({"op":"open","request_id":28,"request":{"ids":)" + FmtIntList(ba2_p2) +
+       R"(,"max_tokens":1,"spec":)" + std::to_string(spec_v) + R"(,"temperature":0,"stop_ids":[]}})");
+  CHECK(FindCachedTokensLine(lines, ba2_chk) == 6);
+  send(R"({"op":"close","request_id":28})");
+
+  // 4. Mid-decode explicit close captures KV-valid tokens; partial-prefill close, bypass, and tenant isolation do NOT.
+  const std::vector<int> mp = {7, 11, 15, 19, 23};
+  const size_t m_s = lines.size();
+  send(R"({"op":"open","request_id":30,"request":{"ids":)" + FmtIntList(mp) +
+       R"(,"max_tokens":10,"spec":)" + std::to_string(spec_v) + R"(,"temperature":0}})");
+  prefill_all(30, mp.size());
+  send(R"({"op":"step","request_ids":[30]})");
+  send(R"({"op":"close","request_id":30})");
+  const auto mr = CollectEventTokensFor(lines, m_s, 30);
+  CHECK(mr.size() == 2);
+  std::vector<int> mp2 = mp;
+  mp2.insert(mp2.end(), mr.begin(), mr.end());
+  mp2.push_back(99);
+  const size_t m2_s = lines.size();
+  send(R"({"op":"open","request_id":31,"request":{"ids":)" + FmtIntList(mp2) +
+       R"(,"max_tokens":1,"spec":)" + std::to_string(spec_v) + R"(,"temperature":0}})");
+  CHECK(FindCachedTokensLine(lines, m2_s) == 6);
+  send(R"({"op":"close","request_id":31})");
+
+  // Partial prefill close (no capture).
+  send(R"({"op":"open","request_id":32,"request":{"ids":[8,12,16,20,24,28],"max_tokens":2,"spec":)" +
+       std::to_string(spec_v) + R"(,"temperature":0}})");
+  send(R"({"op":"prefill","request_id":32})");  // only 4 of 6 tokens prefilled
+  send(R"({"op":"close","request_id":32})");
+  const size_t p33_s = lines.size();
+  send(R"({"op":"open","request_id":33,"request":{"ids":[8,12,16,20,24,28,32],"max_tokens":1,"spec":)" +
+       std::to_string(spec_v) + R"(,"temperature":0}})");
+  CHECK(FindCachedTokensLine(lines, p33_s) == 0);
+  send(R"({"op":"close","request_id":33})");
+
+  // Bypass turn-end (no capture) & tenant isolation.
+  const std::vector<int> byp = {15, 25, 35, 45, 55};
+  const size_t b_s = lines.size();
+  send(R"({"op":"open","request_id":34,"request":{"ids":)" + FmtIntList(byp) +
+       R"(,"max_tokens":3,"spec":)" + std::to_string(spec_v) + R"(,"temperature":0,"cache_control":"bypass"}})");
+  prefill_all(34, byp.size());
+  decode_until_done(34, use_dflash);
+  const auto br_byp = CollectEventTokensFor(lines, b_s, 34);
+  std::vector<int> byp2 = byp;
+  byp2.insert(byp2.end(), br_byp.begin(), br_byp.end());
+  byp2.push_back(65);
+  const size_t b2_s = lines.size();
+  send(R"({"op":"open","request_id":35,"request":{"ids":)" + FmtIntList(byp2) +
+       R"(,"max_tokens":1,"spec":)" + std::to_string(spec_v) + R"(,"temperature":0}})");
+  CHECK(FindCachedTokensLine(lines, b2_s) == 0);
+  send(R"({"op":"close","request_id":35})");
+
+  const size_t iso_s = lines.size();
+  send(R"({"op":"open","request_id":36,"request":{"ids":)" + FmtIntList(p2) +
+       R"(,"max_tokens":1,"spec":)" + std::to_string(spec_v) +
+       R"(,"temperature":0,"tenant":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"}})");
+  CHECK(FindCachedTokensLine(lines, iso_s) == 0);
+  send(R"({"op":"close","request_id":36})");
+
+  send(R"({"op":"shutdown"})");
+  CHECK(vt.serve_stop(srv, &exit_code) == CRUCIBLE_OK);
+  CHECK(exit_code == 0);
+  std::printf("[PLUGIN-%s-%s] Check 13 GPU plugin turn-end KV cache (AR/Spec/Batch/Stop/Close/Bypass/Tenant) OK\n",
+              mode_tag, exact ? "EXACT" : "FAST");
+}
+
+static void RunPluginTurnEndSuite(const fs::path& base, const std::string& plugin_path) {
+  void* handle = dlopen(plugin_path.c_str(), RTLD_NOW | RTLD_LOCAL);
+  if (!handle) {
+    std::fprintf(stderr, "FAIL dlopen(%s): %s\n", plugin_path.c_str(), dlerror());
+    ++g_failures;
+    return;
+  }
+  auto entry = reinterpret_cast<crucible_plugin_v1_fn>(dlsym(handle, CRUCIBLE_PLUGIN_ENTRY_SYMBOL));
+  CHECK(entry != nullptr);
+  if (entry) {
+    crucible_plugin_v1_t vt{};
+    vt.struct_size = sizeof(vt);
+    CHECK(entry(&vt) == CRUCIBLE_OK);
+    const fs::path tdir = base / "plugin_target_dense";
+    const fs::path ddir = base / "plugin_draft_dense";
+    WriteTinyTarget(tdir, false);
+    WriteTinyDFlash(ddir, false);
+    for (bool exact : {true, false}) {
+      RunPluginTurnEndMode(vt, tdir.string(), ddir.string(), false, false, exact);
+      RunPluginTurnEndMode(vt, tdir.string(), ddir.string(), true, false, exact);
+      RunPluginTurnEndMode(vt, tdir.string(), ddir.string(), true, true, exact);
+    }
+    unsetenv("CRUCIBLE_EXACT");
+  }
+  dlclose(handle);
+}
+
+int main(int argc, char** argv) {
   const fs::path tmp = fs::temp_directory_path() / ("muse_glimmer_gpu_parity_" + std::to_string(getpid()));
   RunSuite(tmp, /*exl3_target=*/false, /*exl3_draft=*/false, /*force_exact=*/true);
   RunSuite(tmp, /*exl3_target=*/false, /*exl3_draft=*/false, /*force_exact=*/false);
   RunSuite(tmp, /*exl3_target=*/true, /*exl3_draft=*/true, /*force_exact=*/true);
   RunSuite(tmp, /*exl3_target=*/true, /*exl3_draft=*/true, /*force_exact=*/false);
+
+  std::string plugin_path;
+  if (argc >= 2 && argv[1] && argv[1][0] != '\0') {
+    plugin_path = argv[1];
+  } else {
+    const fs::path auto_so = fs::path(argv[0]).parent_path().parent_path() / "lib/libcrucible_muse_glimmer.so";
+    if (fs::exists(auto_so)) plugin_path = auto_so.string();
+  }
+  if (!plugin_path.empty()) {
+    RunPluginTurnEndSuite(tmp, plugin_path);
+  }
   fs::remove_all(tmp);
 
   if (g_failures == 0) {
-    std::printf("PASS: test_muse_glimmer_gpu_parity (all 4 suites passed)\n");
+    std::printf("PASS: test_muse_glimmer_gpu_parity (all suites passed)\n");
     return 0;
   }
   std::fprintf(stderr, "FAIL: %d failures in test_muse_glimmer_gpu_parity\n", g_failures);

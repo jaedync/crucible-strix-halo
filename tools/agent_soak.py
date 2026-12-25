@@ -204,8 +204,8 @@ def next_messages(reply, result, keep_reasoning=True):
 
 
 def request_body(model, messages, tools, args):
-    # With thinking on, max_tokens is Pi's 32768: a small max_tokens makes the answer room (max(1024, 15%)) close
-    # the think block after one token. A thinking budget bounds the turn instead (Crucible and Halogen field).
+    # With thinking on, max_tokens is Pi's 32768: with a small max_tokens the answer room closes the
+    # think block early. A thinking budget bounds the turn instead (Crucible and Halogen field).
     default = 32768 if args.thinking == "on" else 384
     body = dict(model=model, messages=messages, tools=tools, max_tokens=args.max_tokens or default, temperature=0,
                 seed=7, stream=True, stream_options=dict(include_usage=True))

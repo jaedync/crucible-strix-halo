@@ -7,6 +7,7 @@
 //     output_multiplier + final_logit_softcapping, prefill == serial decode, 31-node tree == serial
 //   - DFlash2 EXL3 & dense pack validation, context commit, block draft, candidate selector,
 //     and tree speculative verification matching serial greedy target output.
+#include "../../engine/ffi/muse_glimmer_backend.h"
 #include "../../engine/model/muse_glimmer/cpu_forward.h"
 #include "../../engine/model/muse_glimmer/dflash_cpu_forward.h"
 #include "../../engine/model/muse_glimmer/forward_graph_cache.h"
@@ -706,6 +707,102 @@ void TestFrontSplitsAndGraphCache() {
          cache.stats().invalidations == 2);
 }
 
+void TestHostSessionTurnEndKvCache(const fs::path& root) {
+  const auto g = kMuseGlimmerTiny;
+  const fs::path dir = CreateSyntheticTargetPack(root / "session_turn_end_dense", g, /*exl3=*/false, 4242);
+  crucible::ffi::LoadConfig lcfg{};
+  lcfg.checkpoint = dir.string();
+  lcfg.context = 64;
+  lcfg.prefill_rows = 4;
+  crucible::ffi::muse_glimmer::MuseGlimmerHostEngine eng(lcfg);
+  crucible::ffi::SessionConfig scfg{};
+  scfg.slots = 2;
+  scfg.cache_mib = 64;
+  auto sess = eng.CreateSession(scfg);
+  auto& ms = dynamic_cast<crucible::ffi::muse_glimmer::MuseSessionBase&>(*sess);
+
+  auto prefill_done = [&](uint64_t id, size_t len) {
+    crucible::ffi::Events evs;
+    size_t cursor = 0;
+    while (cursor < len) {
+      auto sub = ms.PrefillChunk(id, cursor);
+      evs.insert(evs.end(), sub.begin(), sub.end());
+    }
+    return evs;
+  };
+  auto copy_last_logits = [&]() {
+    assert(eng.LogitRows() == 1);
+    std::vector<float> out(size_t(g.vocab));
+    eng.CopyLogits(0, 1, out.data());
+    return out;
+  };
+
+  // Turn 1: prompt len 6 + 5 generated tokens -> KV valid for 6 + 4 = 10 > sliding_window(8)!
+  crucible::ffi::OpenRequest r1;
+  r1.ids = {1, 7, 13, 19, 25, 31};
+  r1.max_tokens = 5;
+  r1.temperature = 0.0;
+  r1.default_stop = false;
+  auto o1 = sess->Open(1, r1);
+  assert(o1.size() == 1 && o1[0].cached_tokens == 0);
+  std::vector<int> gen1;
+  for (const auto& ev : prefill_done(1, r1.ids.size())) {
+    if (ev.kind == CRUCIBLE_EVENT_TOKEN) gen1.push_back(ev.token);
+  }
+  for (int s = 0; s < 4; ++s) {
+    for (const auto& ev : sess->Step({1})) {
+      if (ev.kind == CRUCIBLE_EVENT_TOKEN) gen1.push_back(ev.token);
+    }
+  }
+  assert(gen1.size() == 5);
+
+  // Turn 2: P1 + R1 + U2 -> restores 10 KV-valid tokens (across SWA wrap-around) and matches cold logits 0.0f!
+  crucible::ffi::OpenRequest r2;
+  r2.ids = r1.ids;
+  r2.ids.insert(r2.ids.end(), gen1.begin(), gen1.end());
+  r2.ids.push_back(77);
+  r2.ids.push_back(88);
+  r2.max_tokens = 2;
+  r2.temperature = 0.0;
+  auto o2 = sess->Open(2, r2);
+  assert(o2.size() == 1 && o2[0].cached_tokens == 10);
+  (void)prefill_done(2, r2.ids.size());
+  const auto cached_logits = copy_last_logits();
+  sess->Close(2);
+
+  crucible::ffi::OpenRequest r2_cold = r2;
+  r2_cold.cache_control = "bypass";
+  auto o2c = sess->Open(3, r2_cold);
+  assert(o2c.size() == 1 && o2c[0].cached_tokens == 0);
+  (void)prefill_done(3, r2_cold.ids.size());
+  const auto cold_logits = copy_last_logits();
+  sess->Close(3);
+  assert(MaxAbsDiff(cached_logits, cold_logits) == 0.0f);
+
+  // Tenant isolation check.
+  crucible::ffi::OpenRequest r2_other = r2;
+  r2_other.tenant[0] = 0xAB;
+  auto o_iso = sess->Open(4, r2_other);
+  assert(o_iso.size() == 1 && o_iso[0].cached_tokens == 0);
+  sess->Close(4);
+
+  // Partial prefill close must NOT capture into cache.
+  crucible::ffi::OpenRequest r_part;
+  r_part.ids = {2, 4, 6, 8, 10, 12};
+  r_part.max_tokens = 2;
+  (void)sess->Open(5, r_part);
+  size_t c5 = 0;
+  (void)ms.PrefillChunk(5, c5);
+  assert(c5 == 4);
+  sess->Close(5);
+
+  crucible::ffi::OpenRequest r_part2 = r_part;
+  r_part2.ids.push_back(14);
+  auto o_p2 = sess->Open(6, r_part2);
+  assert(o_p2.size() == 1 && o_p2[0].cached_tokens == 0);
+  sess->Close(6);
+}
+
 }  // namespace
 
 int main() {
@@ -715,6 +812,7 @@ int main() {
   TestFrontSplitsAndGraphCache();
   TestTargetMathAndPrefillVsDecode(root);
   TestDFlash2AndSpecVerify(root);
+  TestHostSessionTurnEndKvCache(root);
   fs::remove_all(root);
   std::puts("muse_glimmer CPU geometry, EXL3/dense pack, forward math, tree, and DFlash2 tests passed");
   return 0;

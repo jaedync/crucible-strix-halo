@@ -1,0 +1,21 @@
+id: py-noqa
+valid:
+  - |
+    import mod  # noqa: E402
+  - |
+    except Exception as exc:  # noqa: BLE001
+        handle(exc)
+  - |
+    # normal comment
+    s = "# ast-grep-ignore in string"
+invalid:
+  - |
+    import mod  # noqa
+  - |
+    x = 1  # noqa: not-a-code
+  - |
+    # ast-grep-ignore
+    time.sleep(1)
+  - |
+    # ast-grep-ignore: py-sleep-wait
+    time.sleep(1)

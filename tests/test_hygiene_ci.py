@@ -94,6 +94,40 @@ class HygieneScanTests(unittest.TestCase):
             self.assertIn("ts-net", rules)
             self.assertIn("private-ipv6", rules)
 
+    def test_pkg07_regex_bypasses_are_caught_without_false_positives(self):
+        """Regression (PKG-07): catch uppercase/CIDR/trailing-:: ULAs, suffix-spoofed emails, and short/digit .local hosts."""
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            (t / "ula_upper.txt").write_text("addr = " + "FD7A:" + "115C:A1E0::1\n")
+            (t / "ula_cidr.txt").write_text("net = " + "fd00:" + ":1/64\n")
+            (t / "ula_bare.txt").write_text("net = " + "fd00:" + ":\n")
+            (t / "ula_multi_bare.txt").write_text("net = " + "fd7a:" + "115c:a1e0::\n")
+            (t / "ula_multi_cidr48.txt").write_text("net = " + "fd7a:" + "115c:a1e0::/48\n")
+            (t / "ula_multi_cidr32.txt").write_text("net = " + "fc00:" + "1234::/32\n")
+            (t / "ula_two_hextet.txt").write_text("net = " + "fd12:" + "3456::\n")
+            (t / "ula_url_bracket.txt").write_text("url = http://[" + "fd7a:" + "115c:a1e0::]:8790\n")
+            (t / "email_spoof.txt").write_text("mail = user" + chr(64) + "example.com.evil.org\n")
+            (t / "email_noreply_spoof.txt").write_text("mail = dev" + chr(64) + "users.noreply.github.com.evil.org\n")
+            (t / "email_ok_period.txt").write_text("Contact user" + chr(64) + "example.com. Thanks.\n")
+            (t / "mdns_digit.txt").write_text("host = http://" + "1box" + ".local:8080\n")
+            (t / "mdns_onechar.txt").write_text("host = http://" + "a" + ".local:8080\n")
+
+            res = hygiene_scan.scan_repo(t, allow_path=None, vendored_path=None, ancestry=False)
+            by_file = {(f["path"], f["rule"]) for f in res["findings"]}
+            self.assertIn(("ula_upper.txt", "private-ipv6"), by_file)
+            self.assertIn(("ula_cidr.txt", "private-ipv6"), by_file)
+            self.assertIn(("ula_bare.txt", "private-ipv6"), by_file)
+            self.assertIn(("ula_multi_bare.txt", "private-ipv6"), by_file)
+            self.assertIn(("ula_multi_cidr48.txt", "private-ipv6"), by_file)
+            self.assertIn(("ula_multi_cidr32.txt", "private-ipv6"), by_file)
+            self.assertIn(("ula_two_hextet.txt", "private-ipv6"), by_file)
+            self.assertIn(("ula_url_bracket.txt", "private-ipv6"), by_file)
+            self.assertIn(("email_spoof.txt", "email-address"), by_file)
+            self.assertIn(("email_noreply_spoof.txt", "email-address"), by_file)
+            self.assertNotIn(("email_ok_period.txt", "email-address"), by_file)
+            self.assertIn(("mdns_digit.txt", "mdns-name"), by_file)
+            self.assertIn(("mdns_onechar.txt", "mdns-name"), by_file)
+
     @staticmethod
     def _is_shallow_repo(repo: Path) -> bool:
         proc = subprocess.run(
@@ -190,6 +224,10 @@ class VendoredAndWorkflowTests(unittest.TestCase):
         self.assertIn("tools/readme/readme_results.py --check", wf)
         self.assertIn("tools/readme/readme_charts.py --check", wf)
         self.assertIn("tools/readme/readme_budget.py", wf)
+        self.assertIn("tools/ci/slop_rules/requirements.txt", wf)
+        self.assertIn("--only-binary=:all:", wf)
+        self.assertIn("--require-hashes", wf)
+        self.assertIn("CRUCIBLE_REQUIRE_AST_GREP=1 python3 -I tools/ci/slop_ratchet.py --check", wf)
         self.assertIn(".gitleaks.toml", wf)
         # Regression (review A1): pinned direct gitleaks binary + SHA-256 verification, no broken action args.
         self.assertNotIn("gitleaks-action", wf)

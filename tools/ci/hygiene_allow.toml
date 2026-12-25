@@ -94,3 +94,17 @@ rule = "home-path"
 globs = ["tools/m3c_distro_matrix.sh"]
 match = '/home/bazzite'
 reason = "Ephemeral container tmpfs home path in immutable-rootfs smoke test script"
+
+[[allow]]
+rule = "private-ipv6"
+globs = [
+  "CHANGELOG.md",
+  "SECURITY.md",
+  "docs/REMOTE_ACCESS.md",
+  "docs/SERVER.md",
+  "rust/crucible-server/src/cli/api_key.rs",
+  "rust/crucible-server/src/cli/ip.rs",
+  "tools/crucible_cli/keyfile.py",
+]
+match = 'fc00::/7'
+reason = "RFC 4193 IPv6 ULA CIDR range definition for private-network API key policy and docs"

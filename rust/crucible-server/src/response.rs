@@ -33,7 +33,7 @@ pub fn tool_fail(error: ToolError) -> Fail {
     }
 }
 
-/// Keep the tool-call fallback fields of the chat usage in the usage of another API.
+/// Keep the tool-call fallback fields and the thinking close of the chat usage in the usage of another API.
 pub(crate) fn copy_fallback(chat_usage: &Value, usage: &mut Value) {
     let Value::Dict(usage) = usage else { return };
     for key in ["tool_call_fallback", "tool_call_invalid"] {
@@ -42,7 +42,13 @@ pub(crate) fn copy_fallback(chat_usage: &Value, usage: &mut Value) {
         }
     }
     let details = chat_usage.get("completion_tokens_details");
-    for key in ["tool_call_retried", "tool_call_discarded_tokens"] {
+    for key in [
+        "tool_call_retried",
+        "tool_call_discarded_tokens",
+        "reasoning_closed_at",
+        "reasoning_closed_by",
+        "reasoning_skipped_by",
+    ] {
         if let Some(value) = details.and_then(|d| d.get(key)) {
             usage.insert(key.into(), value.clone());
         }
@@ -857,7 +863,9 @@ impl CompletionResponse {
     pub(crate) fn deliver(&mut self, wire: &mut Wire, service: &Service, event: &Dict, end: Conclusion) -> Res<()> {
         let Conclusion { message, deltas, reason, reasoning_tail, full_text, native_cut, .. } = end;
         self.message = Some(message.clone());
-        if self.request.kind == "chat" && service.tokenizer.has("remember_output") {
+        // A bypass leaves no state that a later prompt can match.
+        let reusable = self.request.kind == "chat" && self.request.cache_control != "bypass";
+        if reusable && service.tokenizer.has("remember_output") {
             service.tokenizer.remember_output(&self.ids, &message)?;
         }
         let n = self.ids.len() as i64;
@@ -1083,6 +1091,7 @@ mod tests {
         family: &'static str,
         text: String,
         cuts: [usize; 3],
+        remembered: std::sync::atomic::AtomicUsize,
     }
     impl Backend for Pieces {
         fn submit(&self, _: &[i64], _: &Request, _: &Dict) -> Res<JobRef> {
@@ -1091,8 +1100,12 @@ mod tests {
     }
 
     impl Tokenizer for Pieces {
-        fn has(&self, _: &str) -> bool {
-            false
+        fn has(&self, name: &str) -> bool {
+            name == "remember_output"
+        }
+        fn remember_output(&self, _: &[i64], _: &Value) -> Res<()> {
+            self.remembered.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(())
         }
         fn flag(&self, name: &str) -> bool {
             name == self.family
@@ -1122,10 +1135,22 @@ mod tests {
     }
 
     fn frames(request: &Request, family: &'static str, text: &str, offsets: [usize; 2], last_id: i64) -> Vec<Value> {
+        replay(request, family, text, offsets, last_id).0
+    }
+
+    /// The frames of the response, and how many replies the tokenizer got to remember.
+    fn replay(
+        request: &Request,
+        family: &'static str,
+        text: &str,
+        offsets: [usize; 2],
+        last_id: i64,
+    ) -> (Vec<Value>, usize) {
         let [a, b] = offsets.map(|offset| text.floor_char_boundary(offset % (text.len() + 1)));
-        let pieces = Arc::new(Pieces { family, text: text.into(), cuts: [0, a.min(b), a.max(b)] });
+        let pieces =
+            Arc::new(Pieces { family, text: text.into(), cuts: [0, a.min(b), a.max(b)], remembered: 0.into() });
         let log = Arc::new(StderrLog);
-        let service = Service::new(pieces.clone(), pieces, Default::default(), None, None, log.clone());
+        let service = Service::new(pieces.clone(), pieces.clone(), Default::default(), None, None, log.clone());
         let mut wire = Wire {
             conn: Box::new(Capture(vec![])),
             response_started: false,
@@ -1145,13 +1170,24 @@ mod tests {
         }
         response.finish(&mut wire, &service, &dict! {"finish_reason" => "length"}).unwrap();
         assert!(wire.close_connection);
+        let remembered = pieces.remembered.load(std::sync::atomic::Ordering::Relaxed);
         let raw = wire.conn.into_any().downcast::<Capture>().unwrap().0;
         let body = String::from_utf8(raw).unwrap();
         if !request.stream {
-            return vec![pyjson::loads(&body).unwrap()];
+            return (vec![pyjson::loads(&body).unwrap()], remembered);
         }
-        let data = body.strip_suffix("data: [DONE]\n\n").unwrap();
-        data.split_terminator("\n\n").map(|s| pyjson::loads(s.strip_prefix("data: ").unwrap()).unwrap()).collect()
+        let data = body.strip_suffix("data: [DONE]\n\n").unwrap().split_terminator("\n\n");
+        (data.map(|s| pyjson::loads(s.strip_prefix("data: ").unwrap()).unwrap()).collect(), remembered)
+    }
+
+    #[test]
+    fn a_bypass_reply_is_not_remembered() {
+        for (cache_control, count) in [("auto", 1), ("refresh", 1), ("bypass", 0)] {
+            let mut request = Request::new("chat", "m", 16, 0);
+            request.cache_control = cache_control.into();
+            let text = "<|start|>assistant to=user<|message|>Done.<|eot|>";
+            assert_eq!(replay(&request, "muse_glimmer", text, [3, 9], 1).1, count, "{cache_control}");
+        }
     }
 
     proptest! {
@@ -1285,6 +1321,23 @@ mod tests {
 
         req.constraint = Some(Value::Dict(dict! {"kind" => "json_object", "spec" => "{}"}));
         assert!(stop_strings(&req).is_empty());
+    }
+
+    #[test]
+    fn a_muse_glimmer_reply_gives_the_content_that_its_messages_mark() {
+        let text = "<|start|>assistant to=commentary<|message|>I read `main.rs` first. <|eom|><|start|>assistant to=user<|message|>It has one bug.\n<|eot|>";
+        for stream in [false, true] {
+            let mut request = Request::new("chat", "m", 16, 0);
+            request.stream = stream;
+            let output = frames(&request, "muse_glimmer", text, [text.len() / 2, text.len()], 1);
+            let content: String = output
+                .iter()
+                .filter_map(|c| choice(c).get(if stream { "delta" } else { "message" })?.get("content")?.as_str())
+                .collect();
+            let marks = crucible_chat::muse_glimmer::reply_marks(text, &content).expect("the content of the reply");
+            let starts: Vec<_> = marks.iter().map(|(at, _)| &content[*at..]).collect();
+            assert_eq!(starts, ["I read `main.rs` first. It has one bug.\n", "It has one bug.\n"], "stream {stream}");
+        }
     }
 
     #[test]

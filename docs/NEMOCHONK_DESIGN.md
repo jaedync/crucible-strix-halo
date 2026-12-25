@@ -183,13 +183,16 @@ With `CRUCIBLE_SPEC_STATS=1`, the plugin writes one `spec_stats` line per comple
 
 ## Concurrent decode
 
-Use `--streams 1` to `--streams 8`. The default is one stream.
-Each slot has the same capacity. Without `--ctx`, divide 1,048,576 by the stream count and round down.
-For example, these configurations allocate the same number of KV positions:
+Use `--streams 1` through `--streams 16`.
+When you omit `--streams`, the server auto-fits host memory up to `8` streams on `128 GB`, `4` streams on `96 GB`, and `2` streams on `64 GB`.
+Each slot uses the same context limit.
+Without `--ctx`, the default context is `1,048,576` tokens and does not divide by stream count.
+The unified paged KV pool shares physical pages across active slots.
+For example, these commands start multi-stream servers with the default full context or an explicit context limit:
 
 ```sh
+crucible serve "$CHECKPOINT" --streams 8
 crucible serve "$CHECKPOINT" --streams 4 --ctx 262144
-crucible serve "$CHECKPOINT" --streams 8 --ctx 131072
 ```
 
 Each slot has independent GDP, target KV, draft KV, index, anchor and sampling state.
@@ -200,6 +203,7 @@ Only committed rows appear in the logit API. An interrupted pass publishes zero 
 The draft uses the last committed row of its own slot.
 
 With multiple slots, the engine processes up to 4,096 prompt rows when no other slot decodes.
+The build option `NEMOCHONK_WIDE_PREFILL` raises this limit to 8,192 rows and `NEMOCHONK_PREFILL_16K` raises it to 16,384 rows.
 With an active decoder, it processes up to 512 rows. Exact mode limits both sizes to 256 rows.
 An interleaved command runs one decode pass before that chunk. It never interrupts a speculative update.
 
@@ -395,12 +399,14 @@ A short prompt pass has few rows for each weight, so its speed depends on the we
 A pass of more than 1,024 rows uses only the wide expert kernels.
 Each kernel applies the operations of the wide kernel in the same order, so the logits have the same bits for every split of a prompt.
 
-For N slots, add these allowances to the base:
+All `1` to `16` slots share one unified paged KV pool of `max(6440 × C bytes, segment_floor)`.
+For `N` slots, add these allowances to the base:
 
-- `(N - 1) × (6440 × C bytes + 272 MiB)` for the other caches, live banks, verification states and prior logits.
-- 64 MiB for shared buffers.
+- `(N - 1) × 272 MiB` for live GDP banks, eight verification states, draft anchors, prior logits, and per-slot page tables.
+- `64 MiB` for shared buffers.
+- `N × 412,160 bytes` for per-slot private overflow pages (Rust admission).
 - `N × (64 × C bytes + 1 MiB)` for suffix indexes.
-- 32 MiB per slot only when N exceeds one, resume is on, and `CRUCIBLE_NEMO_REUSE_REPLY=0` needs prompt banks for tail recomputation (omitted by default and under `CRUCIBLE_EXACT=1`).
+- `32 MiB` per slot when `N` exceeds `1`, resume is on, and `CRUCIBLE_NEMO_REUSE_REPLY=0` needs prompt banks for tail recomputation (omitted by default and under `CRUCIBLE_EXACT=1`).
 
 At 1,048,576 positions in one slot, the base reservation before shared buffers, suffix index, host cache, and reserve is:
 
