@@ -123,7 +123,9 @@ std::optional<std::pair<int, int>> BatchSession<E>::TwinDonor(const Request& sta
     const auto best = checkpoints_.Best(from, key, request.tenant, [&](const SlotCheckpoint& point) {
       return point.addons == addons && point.cold &&
              (point.kind == CheckpointKind::End || point.kind == CheckpointKind::Pre) &&
-             point.replay == 0 && PointFits(request, key, point);
+             point.replay == 0 &&
+             !(point.hist.size() == key.size() && state.spec && !(point.outputs && point.outputs->carry)) &&
+             PointFits(request, key, point);
     });
     if (best && checkpoints_.At(from, *best).hist.size() > longest)
       donor = {from, *best}, longest = checkpoints_.At(from, *best).hist.size();
@@ -148,7 +150,8 @@ bool BatchSession<E>::TwinCopy(Request& state) {
   const size_t tokens = cache_.point_copy(state.options, from, index, point);
   engine_.SelectStream(state.slot);
   if (!tokens) return false;
-  if (tokens != point.hist.size() || (tokens == length && !ResumesWhole(point)))
+  if (tokens != point.hist.size() ||
+      (tokens == length && (!ResumesWhole(point) || (state.spec && !point.outputs->carry))))
     throw std::logic_error("a twin copy must restore the donor point");
   state.cached = state.cursor = tokens;
   state.from_checkpoint = true;

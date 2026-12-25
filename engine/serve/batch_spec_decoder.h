@@ -98,6 +98,8 @@ class BatchSpecDecoderT : public BatchMtpSlots {
         std::fprintf(stderr, "spec_catchup id=%llu packed_rows=%d flushes=%d resumed_steps=%d resumed_proposed=%d "
                      "resumed_accepted=%d\n", static_cast<unsigned long long>(id), s.packed_rows, s.flushes,
                      s.resumed_steps, s.resumed_proposed, s.resumed_accepted);
+      Zero(carry_[s.slot], kWide);
+      restored_carry_.at(size_t(s.slot)) = false;
       states_.erase(id);
     };
     hooks.commit = [this](uint64_t id, int last) { return Commit(states_.at(id), last); };
@@ -148,9 +150,24 @@ class BatchSpecDecoderT : public BatchMtpSlots {
   }
   float* Stacks(int slot) override { return stk_.at(size_t(slot)); }
   float* Carry(int slot) override { return carry_.at(size_t(slot)); }
+  bool HasCarry(int slot) const override {
+    for (const auto& [id, s] : states_)
+      if (s.slot == slot) return !s.dflash && s.have_carry;
+    return false;
+  }
+  void RestoredCarry(int slot) override { restored_carry_.at(size_t(slot)) = true; }
+  bool CanPairPd(int slot, const crucible::ServeRequest& r) const override {
+    if (r.spec <= 0) return true;
+#ifdef QWEN4_MODEL_TARGET
+    if (engine_.HasDFlash2()) return false;
+#endif
+    return crucible::PdMtpWarmupFits(r, engine_.StreamMtpRows(slot));
+  }
   void Restored(int slot, std::optional<crucible::MtpHeld> held) override {
     held_.at(size_t(slot)) = held;
     closed_.at(size_t(slot)).reset();
+    restored_carry_.at(size_t(slot)) = false;
+    if (!held) Zero(carry_[slot], kWide);
   }
   std::optional<crucible::MtpHeld> Live(int slot, size_t cursor) const override {
     for (const auto& [id, s] : states_)
@@ -273,6 +290,9 @@ class BatchSpecDecoderT : public BatchMtpSlots {
   void Copy(float* dst, const float* src, size_t count) {
     HIP_OK(hipMemcpyAsync(dst, src, count * sizeof(float), hipMemcpyDeviceToDevice, 0));
   }
+  void Zero(float* dst, size_t count) {
+    HIP_OK(hipMemsetAsync(dst, 0, count * sizeof(float), 0));
+  }
   // The trunk stacks [row, row + count) of the last pass go to rows [dst_row, dst_row + count) of dst.
   void CopyTrunk(float* dst, int dst_row, int row, int count) {
     Copy(dst + size_t(dst_row) * kWide, engine_.H() + size_t(row) * kWide, size_t(count) * kWide);
@@ -281,7 +301,8 @@ class BatchSpecDecoderT : public BatchMtpSlots {
     Emit(s, std::span<const int>(&token, 1));
     if (s.dflash) return;
     // Pending trunk stacks pair with the exact tokens that follow them.
-    Copy(stk_[s.slot], carry_[s.slot], kWide);
+    if (s.have_carry) Copy(stk_[s.slot], carry_[s.slot], kWide);
+    else Zero(stk_[s.slot], kWide);
     s.ctoks.clear();
     s.replay = 0;
   }
@@ -522,6 +543,7 @@ class BatchSpecDecoderT : public BatchMtpSlots {
   // For each slot: the MTP history that its MTP cache and carry hold, and a closed request's pending pairs.
   std::array<std::optional<crucible::MtpHeld>, kMaxStreams> held_{};
   std::array<std::optional<Closed>, kMaxStreams> closed_{};
+  std::array<bool, kMaxStreams> restored_carry_{};
   std::map<uint64_t, State> states_;
   std::vector<uint64_t> settle_;
 #ifdef QWEN4_MODEL_TARGET

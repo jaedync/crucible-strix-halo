@@ -40,7 +40,10 @@ crucible::BatchCacheHooks BatchPrefixCacheT<E>::Hooks() {
       return Resume(r, resident);
     };
     hooks.release = [this](int slot, bool resumed) { Release(slot, resumed); };
-    hooks.overwrite = [this](int slot) { LazyEnd(slot); };
+    hooks.overwrite = [this](int slot) {
+      LazyEnd(slot);
+      if (mtp_) mtp_->Restored(slot, std::nullopt);
+    };
   }
   hooks.key = [](const crucible::ServeRequest& r, std::span<const int> tokens) { return Key(r, tokens); };
   if (disk_)
@@ -93,7 +96,11 @@ crucible::BatchCacheHooks::PdRestore BatchPrefixCacheT<E>::ClaimPd(const crucibl
     throw crucible::RecoverableOpenError("PD requires a ticket and receiver refresh");
   try { crucible::pd::Check(r, pd_.mtp, pd_.sampled); }
   catch (const std::exception& ex) { throw crucible::RecoverableOpenError(ex.what()); }
-  if (r.spec && !mtp_) throw crucible::RecoverableOpenError("PD speculation requires native MTP");
+  if (r.spec) {
+    if (!mtp_) throw crucible::RecoverableOpenError("PD speculation requires native MTP");
+    if (!crucible::PdMtpWarmupFits(r, engine_.StreamMtpRows(0)) || !mtp_->CanPairPd(0, r))
+      throw crucible::RecoverableOpenError("PD prompt MTP warmup exceeds slot MTP capacity");
+  }
   if (receiver_) {
     auto item = receiver_->Claim(r);
     if (!item) return {};
@@ -164,7 +171,10 @@ void BatchPrefixCacheT<E>::InstallCheckpointHooks(crucible::BatchCacheHooks& hoo
     SlotCheckpointIO::Save(engine_.ActiveSequence(), Buffer(slot, index));
     // Fix A: the slot's MTP carry (the last prompt row's trunk stack at a prompt end); a point keeps it only
     // when its request warmed it (PromptOutputs::carry).
-    if (mtp_) CopyCarry(Buffer(slot, index), slot, true);
+    if (mtp_) {
+      if (mtp_->HasCarry(slot)) CopyCarry(Buffer(slot, index), slot, true);
+      else ZeroCarry(Buffer(slot, index));
+    }
   };
   if (cut_) hooks.cut_save = [this](int slot, int index) { CutSave(Buffer(slot, index)); };
   hooks.checkpoint_load = [this](int slot, int index, const crucible::SlotCheckpoint& point) {
@@ -177,7 +187,10 @@ void BatchPrefixCacheT<E>::InstallCheckpointHooks(crucible::BatchCacheHooks& hoo
     // stream: they end first, for the rows from the point's settled length up.
     LazyLimit(slot, point.hist.size() > size_t(std::max(point.replay, 0)) ? point.hist.size() - size_t(std::max(point.replay, 0)) : 0);
     SlotCheckpointIO::Restore(engine_.ActiveSequence(), Buffer(slot, index), point);
-    if (mtp_ && point.outputs && point.outputs->carry) CopyCarry(Buffer(slot, index), slot, false);
+    if (mtp_ && point.outputs && point.outputs->carry) {
+      CopyCarry(Buffer(slot, index), slot, false);
+      mtp_->RestoredCarry(slot);
+    }
     bases_.Limit(slot, point.hist.size(), point.replay);  // an earlier change
     // A Frontier hit copies nothing from the host: it keeps the session live. The point's key marks
     // what a host hit at the point would mark, and the session's shorter entries (LOW-4: no prompt key here).
