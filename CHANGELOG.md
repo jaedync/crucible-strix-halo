@@ -3,6 +3,25 @@
 Releases are numbered `v0.<train>.<fix>`. This file lists the newest release first.
 The same text is in the notes of each release on GitHub.
 
+## v0.58.1 (2026-12-25)
+
+### Highlights
+
+- Fixed a `v0.58.0` decode throughput regression on `Qwen 4 35B` (`+8.4%` at `C=16`) and `Qwen 3.8 Flash Next` (`+8.6%` at `C=8`, `#424`).
+
+### Fixes
+
+- **Unified KV mid-decode recurrent checkpoint stride (`#424`):**
+  - Changed `BatchSession` mid-decode recurrent checkpoint capture on `Qwen 4` and `Flash Next` from every `64` tokens to every `512` tokens (`8` pages).
+  - Synchronous `83 MiB` (`Qwen 4`) and `145 MiB` (`Flash Next`) GDN copies stalled GPU decode by `15` to `42 ms` every `64` tokens.
+  - Those frequent saves also churned `8x` more cache RAM during long replies.
+  - Prompt-end prefill checkpoints and turn-end 64-token tail page saves (`FinishTailPageBeforeRelease`) stay active.
+  - Measured on Radeon 8060S (`gfx1151`, ROCm 10.2, `performance` profile, `auto` cache): `Qwen 4` `C=16` greedy rose from `474.66` to `513.55–515.25 tok/s` (`+8.4%`, above `v0.53.0` `509.47`).
+  - `Qwen 4` `C=16` sampled rose from `438.64` to `467.47–467.52 tok/s` (`+6.6%`).
+  - `Qwen 4` `C=1` greedy rose from `122.87` to `125.28–125.98 tok/s` (`+2.5%`), and `C=1` sampled rose from `115.09` to `122.41–122.81 tok/s` (`+6.5%`).
+  - `Flash Next` `C=8` greedy rose from `165.26` to `178.66–180.41 tok/s` (`+8.6%`, above `v0.53.0` `173.23`), and `C=1` greedy rose from `78.37` to `80.97–81.29 tok/s` (`+3.5%`).
+  - On a 5-turn `18.6K`-token `Qwen 4` follow-up chat (`256`-token replies), prefix cache hit rates held at `93.2%–93.8%` with `0.419–0.487 s` TTFT and `114.1–122.6 tok/s` decode.
+
 ## v0.58.0 (2026-12-25)
 
 ### Highlights
