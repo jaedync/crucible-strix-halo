@@ -56,7 +56,7 @@ pub fn neutral_value(field: &str) -> Option<Value> {
         "mirostat" | "dynatemp_range" | "xtc_probability" | "dry_multiplier" | "n_probs" => Value::Int(0),
         "top_n_sigma" => Value::Int(-1),
         "logit_bias" | "options" => Value::Dict(Dict::new()),
-        "ignore_eos" | "echo" | "store" => Value::Bool(false),
+        "echo" | "store" => Value::Bool(false),
         "suffix" => Value::str(""),
         "modalities" => Value::List(vec![Value::str("text")]),
         _ => return None,

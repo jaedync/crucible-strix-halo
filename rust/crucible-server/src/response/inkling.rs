@@ -7,7 +7,10 @@ use crucible_chat::inkling2::{Inkling2StreamParser, END_MESSAGE, UNTERMINATED_CA
 
 impl CompletionResponse {
     pub(super) fn inkling_token(&mut self, wire: &mut Wire, token: i64, raw: &str) -> Res<()> {
-        let (reasoning, text) = self.inkling_feed(u32::try_from(token).ok(), raw);
+        let id = u32::try_from(token)
+            .ok()
+            .filter(|&id| !(self.request.ignore_eos && id == crucible_chat::inkling2::EOS_TOKEN_ID));
+        let (reasoning, text) = self.inkling_feed(id, raw);
         let mut id = Some(token);
         if !reasoning.is_empty() {
             self.reasoning_tokens += 1;

@@ -86,6 +86,10 @@ engine/runtime/dflash_lookup_greedy.h	engine/runtime/dflash_lookup_greedy.h	runt
 engine/runtime/draft_stop.h	engine/runtime/draft_stop.h	runtime	No draft row after a stop ID or past the token limit.	
 engine/runtime/gen_options.h	engine/runtime/gen_options.h	runtime	Generation options and draft selection rules (moved down from cli).	
 engine/runtime/kv_page_pool.h	engine/runtime/kv_page_pool.h	runtime	Unified dynamic 64-token paged KV pool, refcounted prefix tree, and strict FIFO admission controller.	Tests: tests/kv_page_pool_test.cpp.
+engine/runtime/kv_page_pool_types.h	engine/runtime/kv_page_pool_types.h	runtime	Value types, geometry constants, and prefix-hash helpers for KvPagePool.	New file (ddd-step5); tests/kv_page_pool_test.cpp.
+engine/runtime/kv_page_pool_segments.h	engine/runtime/kv_page_pool_segments.h	runtime	KvPagePool members: dynamic segment expansion, idle cold expiration, tail retirement, and relocation.	New file (ddd-step5); tests/kv_page_pool_test.cpp.
+engine/runtime/kv_page_pool_invariants.h	engine/runtime/kv_page_pool_invariants.h	runtime	KvPagePool members: exhaustive invariant verification for unit tests and fuzzing.	New file (ddd-step5); tests/kv_page_pool_test.cpp.
+engine/runtime/kv_page_pool_admission.h	engine/runtime/kv_page_pool_admission.h	runtime	FifoAdmissionController: strict FIFO admission and LIFO preemption over KvPagePool.	New file (ddd-step5); tests/kv_page_pool_test.cpp.
 engine/runtime/kv_pool_release.h	engine/runtime/kv_pool_release.h	runtime	On-demand release of paged KV tail segments and its JSON reply.	Tests: tests/qwen4_unified_kv_test.cpp.
 engine/runtime/kv_spill_budget.h	engine/runtime/kv_spill_budget.h	runtime	Daily wear cap, MB/s token bucket, bounded queue, and thermal gate for async KV spill.	Tests: tests/kv_page_pool_test.cpp.
 engine/runtime/qwen4_kv_pool.h	engine/runtime/qwen4_kv_pool.h	runtime	Qwen4 unified dynamic paged KV controller, prefix checkpoints, thermal SSD spill, LIFO pause, and kv-pool JSON.	Tests: tests/qwen4_unified_kv_test.cpp.
@@ -194,6 +198,9 @@ engine/spec_steps.h	engine/runtime/spec_steps.h	runtime	Speculative step timing.
 engine/stage_arena.h	engine/runtime/stage_arena.h	runtime	Row buffer arena.	
 engine/runtime/stage_plan.h	engine/runtime/stage_plan.h	runtime	Byte plan of the prefill stage arena: which row buffers share bytes (host code, CPU-tested).	New in arena-trim; tests/stage_plan_test.cpp.
 engine/state_disk.h	engine/runtime/state_disk.h	runtime	NVMe tier for conversation states.	
+engine/runtime/state_disk_types.h	engine/runtime/state_disk_types.h	runtime	Identity, options, NVMe thermal probe, and aligned direct I/O helpers for StateDisk.	New file (ddd-step5); tests/state_disk_test.cpp.
+engine/runtime/state_disk_index.h	engine/runtime/state_disk_index.h	runtime	StateDisk members: directory setup, index rebuild, eviction, branch ladder, and pruning.	New file (ddd-step5); tests/state_disk_test.cpp.
+engine/runtime/state_disk_io.h	engine/runtime/state_disk_io.h	runtime	StateDisk members: writer loop, block and state writes, thermal gate, reader loop, and verified reads.	New file (ddd-step5); tests/state_disk_test.cpp.
 engine/static_layout.h	engine/model/flashnext/static_layout.h	model/flashnext	Metadata-only weight sizing.	Sizes Flash-Next and Qwen4 checkpoint tensors by name; tests/qwen4_loader_test.cpp.
 engine/switches.h	engine/switches.h	engine	The CRUCIBLE_* switch registry. A leaf: standard library only; every switch read goes through it.	Stays at engine/ (tools/layout.py LEAVES). Any module, kernels too, may include it.
 engine/vision.h	engine/model/flashnext/vision.h	model/flashnext	Vision encoder (a model part).	

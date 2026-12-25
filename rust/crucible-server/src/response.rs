@@ -282,7 +282,7 @@ impl CompletionResponse {
         let parse_nemochonk_tools = tools.is_some() && request.tool_choice.as_str() != Some("none");
         let nemochonk = (chat && service.tokenizer.flag("nemochonk"))
             .then(|| crucible_chat::nemochonk::Parser::with_tools(parse_nemochonk_tools))
-            .map(|parser| Box::new(parser.with_forms(call_forms(request))));
+            .map(|parser| Box::new(parser.with_ignore_eos(request.ignore_eos).with_forms(call_forms(request))));
         let mut think = ThinkSplitter::new(opens_thinking(request, glm5next), think_end, end_id);
         if inkling.is_some() || muse_glimmer.is_some() || nemochonk.is_some() {
             // The model generates its own opening marker. Do not start in the Qwen reasoning channel.
@@ -729,7 +729,7 @@ impl CompletionResponse {
         }
         let rest = decoded[self.raw_text.len()..].to_string();
         let mut upstream = event.get("finish_reason").and_then(Value::as_str).unwrap_or("");
-        let (reasoning_tail, answer, native) = if let Some(parser) = &mut self.nemochonk {
+        let (reasoning_tail, answer, mut native) = if let Some(parser) = &mut self.nemochonk {
             let delta = parser.text(&rest);
             self.think.enabled |= !delta.reasoning.is_empty();
             self.think.reasoning.push_str(&delta.reasoning);
@@ -806,6 +806,9 @@ impl CompletionResponse {
             (reasoning + &held, answer, None)
         };
         let mut tail = self.stop_filter.feed(&answer);
+        if let Some(n) = native.as_mut().filter(|_| self.request.ignore_eos) {
+            n.eos_seen = false;
+        }
         let eos_seen = native.as_ref().is_some_and(|n| n.eos_seen);
         let native_cut = upstream == "length" && native.is_some() && !eos_seen;
         let native_held = native.as_ref().map_or(0, |n| n.held.len());
