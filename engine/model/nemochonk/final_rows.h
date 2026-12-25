@@ -18,22 +18,33 @@ enum class NativeGdpScan : uint8_t {
 
 // Select the recurrent scan kernel for native prefill. Compact (BF16) inputs must stay on a compact kernel so
 // LaunchGdpParallel<true> rejects invalid row counts or separate-buffer I/O rather than reading BF16 as FP32.
-// For FP32 inputs, separate-buffer I/O (io.key != nullptr, used for m <= 8) is accepted only by LaunchGdpPrefill;
-// LaunchScanRing and LaunchScanPanel handle packed I/O for any positive row count (with tail scan for m % 8 != 0).
+// For FP32 inputs, separate-buffer I/O (io.key != nullptr, used for m <= 4) is accepted only by LaunchGdpPrefill;
+// LaunchScanRing and LaunchScanPanel handle packed I/O for any positive row count (including 1..7 mid-pass tails).
 constexpr NativeGdpScan SelectNativeGdpScan(int m, bool separate_io, bool compact, int scan_tile = 8) noexcept {
+  (void)scan_tile;
   if (compact) {
     return (!separate_io && m > 0) ? NativeGdpScan::kRing : NativeGdpScan::kParallelCompact;
   }
   if (separate_io) return NativeGdpScan::kPrefill;
-  if (m >= scan_tile) return NativeGdpScan::kPanel;
+  if (m > 0) return NativeGdpScan::kPanel;
   return NativeGdpScan::kPrefill;
 }
 
 // Native prefill panel fusions apply to any m >= tile_min (not only multiples of 128).
 constexpr bool UseNativePanelPath(int m, int tile_min) noexcept { return m >= tile_min; }
 
-// Single-pass fused Huffman-to-WMMA short-prompt path avoids expanding full BF16 weights into DRAM for m = 5..brief_max.
-constexpr bool UseHuffmanBrief(int m, int brief_max = 64) noexcept { return m > 4 && m <= brief_max; }
+// Guard NativeWide GDP panel output so non-native Recurrent (which only reads panels when use_panels is true)
+// never receives transposed BF16 panel bytes for m = 65..127 (for example in native_prefill=mx8 mode).
+constexpr bool UseGdpWidePanel(int m, bool bf16_ok, bool panel_ok, bool use_native_bf16, bool use_panels) noexcept {
+  return (bf16_ok && panel_ok && (use_native_bf16 || use_panels)) || (m > 0 && m % 128 == 0);
+}
+
+inline constexpr int kHuffmanBriefMax = 64;
+
+// Single-pass fused Huffman-to-WMMA short-prompt path avoids expanding full BF16 weights into DRAM for m = 5..64.
+constexpr bool UseHuffmanBrief(int m, int brief_max = kHuffmanBriefMax) noexcept {
+  return m > 4 && m <= std::min(kHuffmanBriefMax, brief_max);
+}
 
 // Fuse a trailing 64-token page-grid checkpoint inside one prefill pass when grid lies strictly inside
 // (span_start, span_end) and leaves fewer than page_tokens tail rows. Returns the 1-based row count

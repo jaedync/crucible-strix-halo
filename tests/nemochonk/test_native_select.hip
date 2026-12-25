@@ -148,7 +148,7 @@ bool CheckCausalScores(int context) {
   return ok;
 }
 
-enum class StreamCase { kRandom, kHeavyTies, kForceOverflow, kZeroWeights };
+enum class StreamCase { kRandom, kHeavyTies, kForceOverflow, kForceOverflowReverse, kZeroWeights };
 
 bool CheckFilteredStreamCase(int queries, int context, int first, StreamCase kind, bool bench = false) {
   namespace nss = crucible::nemochonk::kernels::native_select_stream;
@@ -157,6 +157,7 @@ bool CheckFilteredStreamCase(int queries, int context, int first, StreamCase kin
     const auto b = uint8_t(rng());
     return (b & 0x7f) == 0x7f ? uint8_t(b ^ 1) : b;
   };
+  const int num_wins = (context + k::dsa_detail::kStreamWindowF16 - 1) / k::dsa_detail::kStreamWindowF16;
   std::vector<k::DsaIndexPage> pages((context + 63) / 64);
   for (size_t pi = 0; pi < pages.size(); ++pi) {
     auto& page = pages[pi];
@@ -165,10 +166,13 @@ bool CheckFilteredStreamCase(int queries, int context, int first, StreamCase kin
       for (int d = 0; d < 128; ++d) {
         if (kind == StreamCase::kHeavyTies) page.k[s][d] = uint8_t(((d + s) % 3) ? 0x38 : 0x30);
         else if (kind == StreamCase::kForceOverflow) page.k[s][d] = uint8_t(0x38);
+        else if (kind == StreamCase::kForceOverflowReverse) page.k[s][d] = uint8_t((d == 0 && (s & 1)) ? 0x39 : 0x38);
         else page.k[s][d] = finite();
       }
       if (kind == StreamCase::kHeavyTies) page.scale[s] = 1.0f;
       else if (kind == StreamCase::kForceOverflow) page.scale[s] = std::ldexp(1.f, win * 3 - 8);
+      else if (kind == StreamCase::kForceOverflowReverse)
+        page.scale[s] = std::ldexp(1.f, (num_wins - 1 - win) * 3 - 8);
       else page.scale[s] = std::ldexp(1.f, -8 + int(rng() % 4));
     }
   }
@@ -176,12 +180,14 @@ bool CheckFilteredStreamCase(int queries, int context, int first, StreamCase kin
   for (auto& query : q_host) {
     for (auto& row : query.q)
       for (auto& b : row) {
-        if (kind == StreamCase::kHeavyTies || kind == StreamCase::kForceOverflow) b = uint8_t(0x38);
+        if (kind == StreamCase::kHeavyTies || kind == StreamCase::kForceOverflow ||
+            kind == StreamCase::kForceOverflowReverse)
+          b = uint8_t(0x38);
         else b = finite();
       }
     for (float& w : query.weight) {
       if (kind == StreamCase::kZeroWeights) w = 0.0f;
-      else if (kind == StreamCase::kForceOverflow) w = 1.0f;
+      else if (kind == StreamCase::kForceOverflow || kind == StreamCase::kForceOverflowReverse) w = 1.0f;
       else w = std::ldexp(float(int(rng() % 2001) - 1000), -18);
     }
   }
@@ -239,6 +245,69 @@ bool CheckFilteredStreamCase(int queries, int context, int first, StreamCase kin
   return ok;
 }
 
+bool CheckRetainedPackOnEmptyScan() {
+  namespace nss = crucible::nemochonk::kernels::native_select_stream;
+  constexpr int context = 33324;
+  constexpr int queries = 13;
+  std::mt19937 rng(913);
+  const auto finite = [&] {
+    const auto b = uint8_t(rng());
+    return (b & 0x7f) == 0x7f ? uint8_t(b ^ 1) : b;
+  };
+  std::vector<k::DsaIndexPage> pages((context + 63) / 64);
+  for (auto& page : pages) {
+    for (int s = 0; s < 64; ++s) {
+      for (int d = 0; d < 128; ++d) page.k[s][d] = finite();
+      page.scale[s] = std::ldexp(1.f, -8 + int(rng() % 4));
+    }
+  }
+  std::vector<k::DsaIndexQuery> q_host(queries);
+  for (auto& query : q_host) {
+    for (auto& row : query.q)
+      for (auto& b : row) b = finite();
+    for (float& w : query.weight) w = std::ldexp(float(int(rng() % 2001) - 1000), -18);
+  }
+  Buffer<k::DsaIndexPage> d_pages(pages);
+  Buffer<k::DsaIndexQuery> d_queries(q_host);
+  const int win = k::dsa_detail::kStreamWindowF16;
+  const size_t panel_count = k::dsa_panel_scratch_panels(context, queries, win);
+  const size_t retain_panels = size_t(k::dsa_detail::kRetainedKeysF16 / 16);
+  Buffer<k::dsa_detail::IndexPanelF16> d_panels(panel_count);
+  Buffer<k::dsa_detail::IndexPanelF16> d_ret_ref(retain_panels), d_ret_cand(retain_panels);
+  NK_CHECK(hipMemset(d_ret_ref.ptr, 0xa5, retain_panels * sizeof(k::dsa_detail::IndexPanelF16)));
+  NK_CHECK(hipMemset(d_ret_cand.ptr, 0xa5, retain_panels * sizeof(k::dsa_detail::IndexPanelF16)));
+  const size_t scratch_bytes = nss::FilteredStreamScratchBytes(queries, k::kDsaTopK, win);
+  Buffer<uint8_t> d_ref_scratch(scratch_bytes), d_cand_scratch(scratch_bytes);
+  NK_CHECK(hipMemset(d_ref_scratch.ptr, 0, scratch_bytes));
+  NK_CHECK(hipMemset(d_cand_scratch.ptr, 0, scratch_bytes));
+
+  // Step 1: scan_end == 0 (queries=1, first=-1) with pack_keys=true must still populate retained keys.
+  const k::DsaBatch empty_batch{1, context, -1};
+  int* ref_ids_ptr = nullptr;
+  int* cand_ids_ptr = nullptr;
+  NK_CHECK(k::launch_dsa_panel_select_f16(d_queries.ptr, d_pages.ptr, empty_batch, k::kDsaTopK, d_panels.ptr, true,
+                                          d_ref_scratch.ptr, scratch_bytes, &ref_ids_ptr, nullptr, win,
+                                          d_ret_ref.ptr));
+  NK_CHECK(nss::LaunchPanelSelectFilteredF16(d_queries.ptr, d_pages.ptr, empty_batch, k::kDsaTopK, d_panels.ptr, true,
+                                             d_cand_scratch.ptr, scratch_bytes, &cand_ids_ptr, nullptr, win,
+                                             d_ret_cand.ptr));
+  // Step 2: reuse retained keys with pack_keys=false and compare output IDs bitwise.
+  const k::DsaBatch next_batch{queries, context, 32784};
+  NK_CHECK(k::launch_dsa_panel_select_f16(d_queries.ptr, d_pages.ptr, next_batch, k::kDsaTopK, d_panels.ptr, false,
+                                          d_ref_scratch.ptr, scratch_bytes, &ref_ids_ptr, nullptr, win,
+                                          d_ret_ref.ptr));
+  NK_CHECK(nss::LaunchPanelSelectFilteredF16(d_queries.ptr, d_pages.ptr, next_batch, k::kDsaTopK, d_panels.ptr, false,
+                                             d_cand_scratch.ptr, scratch_bytes, &cand_ids_ptr, nullptr, win,
+                                             d_ret_cand.ptr));
+  NK_CHECK(hipDeviceSynchronize());
+  std::vector<int> ref_ids(size_t(queries) * k::kDsaTopK), cand_ids(size_t(queries) * k::kDsaTopK);
+  NK_CHECK(hipMemcpy(ref_ids.data(), ref_ids_ptr, ref_ids.size() * sizeof(int), hipMemcpyDeviceToHost));
+  NK_CHECK(hipMemcpy(cand_ids.data(), cand_ids_ptr, cand_ids.size() * sizeof(int), hipMemcpyDeviceToHost));
+  const bool ok = (ref_ids == cand_ids);
+  std::printf("CASE retained_pack_empty_scan ctx=%d IDs %s\n", context, ok ? "identical" : "DIFFER  <-- over limit");
+  return ok;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -257,16 +326,18 @@ int main(int argc, char** argv) {
   ok &= CheckSelect(512, 8192, 7680, Scores::kPlain, bench);
   ok &= CheckSelect(512, 16384, 15872, Scores::kPlain, bench);
   for (const auto kind : {StreamCase::kRandom, StreamCase::kHeavyTies, StreamCase::kForceOverflow,
-                          StreamCase::kZeroWeights}) {
+                          StreamCase::kForceOverflowReverse, StreamCase::kZeroWeights}) {
     ok &= CheckFilteredStreamCase(13, 33324, 32784, kind);
     ok &= CheckFilteredStreamCase(44, 49152, 49108, kind);
     ok &= CheckFilteredStreamCase(129, 65536, 65407, kind);
   }
+  ok &= CheckRetainedPackOnEmptyScan();
   ok &= CheckFilteredStreamCase(1, 32769, 32768, StreamCase::kRandom);
   ok &= CheckFilteredStreamCase(512, 32768, 32256, StreamCase::kRandom, bench);
   ok &= CheckFilteredStreamCase(512, 65536, 65024, StreamCase::kRandom, bench);
   ok &= CheckFilteredStreamCase(512, 131072, 130560, StreamCase::kRandom, bench);
   ok &= CheckFilteredStreamCase(129, 98304, 98175, StreamCase::kForceOverflow);
+  ok &= CheckFilteredStreamCase(129, 98304, 98175, StreamCase::kForceOverflowReverse);
   std::printf(ok ? "ALL SELECT CHECKS PASSED\n" : "SELECT CHECKS FAILED\n");
   return ok ? 0 : 1;
 }

@@ -101,16 +101,29 @@ void TestSkippedRows() {
 
 void TestAlignmentAndTailDispatch() {
   using final_rows::MidPassGridCut;
+  using final_rows::UseGdpWidePanel;
   using final_rows::UseHuffmanBrief;
   using final_rows::UseNativePanelPath;
   for (int m : {1, 4, 5, 7, 8, 9, 13, 16, 32, 44, 64}) {
     assert(!UseNativePanelPath(m, 65));
     assert(UseHuffmanBrief(m, 64) == (m > 4));
   }
-  for (int m : {65, 127, 128, 129, 256, 512, 540, 581, 4109, 16384, 16397}) {
+  for (int m : {65, 100, 127, 128, 129, 256, 512, 540, 581, 4109, 16384, 16397}) {
     assert(UseNativePanelPath(m, 65));
     assert(!UseHuffmanBrief(m, 64));
+    assert(!UseHuffmanBrief(m, 128));  // clamped to kHuffmanBriefMax=64 even if mx8_tile_min > 65
   }
+  // H1 regression: native_prefill=mx8 (use_native_bf16=false) must NOT enable GDP wide panel for m=65..127
+  // because non-native Recurrent only reads panels when UsePanels(m) (m >= 128).
+  for (int m = 65; m < 128; ++m) {
+    assert(!UseGdpWidePanel(m, true, true, /*use_native_bf16=*/false, /*use_panels=*/false));
+    assert(UseGdpWidePanel(m, true, true, /*use_native_bf16=*/true, /*use_panels=*/false));
+  }
+  for (int m : {128, 129, 256, 540}) {
+    assert(UseGdpWidePanel(m, true, true, /*use_native_bf16=*/false, /*use_panels=*/true));
+    assert(UseGdpWidePanel(m, false, false, /*use_native_bf16=*/false, /*use_panels=*/true) == (m % 128 == 0));
+  }
+  assert(!UseGdpWidePanel(0, false, false, false, false));
   // Mid-pass 64-token grid checkpoint fusion: only fuse when grid falls strictly inside (start, end)
   // and leaves a partial tail < 64 tokens.
   assert(MidPassGridCut(32784, 33324, 33280, true) == 496);
@@ -156,12 +169,11 @@ void TestNativeGdpScanDispatch() {
   assert(SelectNativeGdpScan(8, true, false, 8) == NativeGdpScan::kPrefill);
   assert(SelectNativeGdpScan(0, false, false, 8) == NativeGdpScan::kPrefill);
   assert(SelectNativeGdpScan(0, false, true, 8) == NativeGdpScan::kParallelCompact);
-  // Packed I/O (io.key == nullptr) uses kRing for any positive compact row count (with compact tail for m % 8 != 0),
-  // kPanel for FP32 with m >= scan_tile (with FP32 tail for m % 8 != 0), and kPrefill below scan_tile for FP32.
+  // Packed I/O (io.key == nullptr) uses kRing for any positive compact row count and kPanel for any positive FP32
+  // row count (including 1..7-row mid-pass tails in native_prefill=fp32_gdp, H2 regression).
   for (int m = 1; m <= 512; ++m) {
     assert(SelectNativeGdpScan(m, false, true, 8) == NativeGdpScan::kRing);
-    const auto fp32_kind = SelectNativeGdpScan(m, false, false, 8);
-    assert(fp32_kind == (m >= 8 ? NativeGdpScan::kPanel : NativeGdpScan::kPrefill));
+    assert(SelectNativeGdpScan(m, false, false, 8) == NativeGdpScan::kPanel);
   }
   for (int m : {540, 581, 4109, 16384, 16397}) {
     assert(SelectNativeGdpScan(m, false, true, 8) == NativeGdpScan::kRing);

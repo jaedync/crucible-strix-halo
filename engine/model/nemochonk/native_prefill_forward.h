@@ -78,6 +78,7 @@ inline bool Network::SupportsMidPassCheckpoint() const {
 
 inline void Network::SetMidPassCheckpointRow(int row) {
   mid_ckpt_.row = row > 0 ? row : 0;
+  mid_ckpt_.valid = false;
 }
 
 inline void Network::ExtractMidPassCheckpoint(int slot, uint8_t* dst_host) {
@@ -268,7 +269,8 @@ inline kernels::native_wide::WideOutLayout Network::NativeWide(
     const bool bf16_ok = (update_fmt == nw::BufFormat::kBf16) && !pass_ && m > gpu::kMaxVerify &&
                          write.ablate.rank == 0;
     const bool panel_ok = final_rows::UseNativePanelPath(m, native_prefill_.mx8_tile_min);
-    const bool gdp_panel = allow_panel && ((bf16_ok && panel_ok) || m % 128 == 0) &&
+    const bool gdp_panel = allow_panel &&
+                           final_rows::UseGdpWidePanel(m, bf16_ok, panel_ok, UseNativeBf16(m), UsePanels(m)) &&
                            i < kPattern.size() && kPattern[i] == 'M' &&
                            (!plan_.layers[i].recurrent.sidecar.q || TrunkPanels(m) || UseNativeBf16(m));
     const bool prep_panel = bf16_ok && allow_panel && panel_ok && i < kPattern.size() &&
@@ -435,7 +437,8 @@ inline void Network::NativeRecurrent(const RecurrentWeights& w, int m, int layer
   }
 
   const bool compact = (native_prefill_.mode != trunk::NativePrefill::kAllFp32Gdp);
-  if (!input_panel && skipped == 0 && final_rows::UseHuffmanBrief(m, native_prefill_.mx8_tile_min - 1)) {
+  if (!input_panel && skipped == 0 &&
+      final_rows::UseHuffmanBrief(m, std::min(64, native_prefill_.mx8_tile_min - 1))) {
     NativeRecurrentBrief(w, m, layer, compact, out_fmt);
     return;
   }
@@ -604,7 +607,7 @@ inline void Network::NativeAttention(const AttentionWeights& w, int m, int pos, 
     }
   }
 
-  const bool huff_brief = final_rows::UseHuffmanBrief(m, native_prefill_.mx8_tile_min - 1);
+  const bool huff_brief = final_rows::UseHuffmanBrief(m, std::min(64, native_prefill_.mx8_tile_min - 1));
   if (use_bf16 && w.ik.lossless.words) {
     if (huff_brief && !dsa_x_raw) {
       HIP_OK(kernels::native_huffman_brief::PackRowMajorBf16(a_->x, packed, size_t(m) * kWidth));
@@ -835,7 +838,7 @@ inline void Network::NativeMixture(const ExpertWeights& w, int m, bool shortcut_
   const bool use_bf16 = UseNativeBf16(m);
   const bool use_mx8 = UseNativeMx8(m);
   const bool both_bf16 = (out_fmt != nullptr) && use_bf16 && m > 8 && use_mx8 && m >= native_prefill_.mx8_tile_min;
-  const bool huff_brief = final_rows::UseHuffmanBrief(m, native_prefill_.mx8_tile_min - 1);
+  const bool huff_brief = final_rows::UseHuffmanBrief(m, std::min(64, native_prefill_.mx8_tile_min - 1));
 
   if (use_bf16) {
     Require(w.gate.lossless.words && w.down.lossless.words && w.up.lossless.words,

@@ -907,7 +907,8 @@ inline hipError_t LaunchPanelSelectFilteredF16(const DsaIndexQuery* query, const
   if (scan_end <= 0) {
     dsa_detail::select_window_merge<<<batch.queries, 256, 0, stream>>>(
         win_scores, width, 0, 0, true, batch, k, kept_keys, kept_ids, meta);
-    return hipGetLastError();
+    const auto status = hipGetLastError();
+    if (status != hipSuccess || pack_limit <= 0) return status;
   }
 
   // Pack all retained keys (once per Attend pass) + queries (once per batch) in a single launch when retained.
@@ -918,13 +919,15 @@ inline hipError_t LaunchPanelSelectFilteredF16(const DsaIndexQuery* query, const
   if (retained != nullptr && pack_limit > 0) {
     const int retain_end = std::min(batch.context, dsa_detail::kRetainedKeysF16);
     const int key_tiles = pack_keys ? (retain_end + 15) / 16 : 0;
-    if (key_tiles + queries > 0) {
-      dsa_detail::PackIndexPanelsF16<<<key_tiles + queries, 128, 0, stream>>>(
+    const int q_blocks = scan_end > 0 ? queries : 0;
+    if (key_tiles + q_blocks > 0) {
+      dsa_detail::PackIndexPanelsF16<<<key_tiles + q_blocks, 128, 0, stream>>>(
           query, pages, retained, packed_queries, batch, key_tiles, 0, retain_end);
       const auto status = hipGetLastError();
       if (status != hipSuccess) return status;
-      packed_q = true;
+      if (q_blocks) packed_q = true;
     }
+    if (scan_end <= 0) return hipSuccess;
   }
 
   // Recent-first window order when keys are retained: initialize cutoff from the most recent window
