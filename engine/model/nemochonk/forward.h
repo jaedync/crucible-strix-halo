@@ -512,13 +512,17 @@ class Network final : public Model {
 #ifdef __HIPCC__
     s.gdp_map.Reset();
     s.prior_valid = false;
-    verifying_ = false;
-    gdp_mapped_verify_ = false;
+    verifying_ = gdp_mapped_verify_ = mid_ckpt_.valid = false;
 #endif
     Buffer::Upload(s.live.Data(), src_host, kBank);
     Buffer::Upload(s.Anchor(), src_host + kBank, kWidth * sizeof(float));
     logit_rows_ = 0;
   }
+#ifdef __HIPCC__
+  bool SupportsMidPassCheckpoint() const override;
+  void SetMidPassCheckpointRow(int row) override;
+  void ExtractMidPassCheckpoint(int slot, uint8_t* dst_host) override;
+#endif
   bool CopyGdpState(int dst_slot, int src_slot) override {
     Require(dst_slot >= 0 && dst_slot < configured_slots_ && src_slot >= 0 && src_slot < configured_slots_ &&
             dst_slot != src_slot && slots_[dst_slot] && slots_[src_slot], "invalid GDP copy");
@@ -528,8 +532,7 @@ class Network final : public Model {
     MaterializeLive(src);
     dst.gdp_map.Reset();
     dst.prior_valid = false;
-    verifying_ = false;
-    gdp_mapped_verify_ = false;
+    verifying_ = gdp_mapped_verify_ = mid_ckpt_.valid = false;
 #endif
     Buffer::Copy(dst.live.Data(), src.live.Data(), kBank);
     Buffer::Copy(dst.Anchor(), src.Anchor(), kWidth * sizeof(float));
@@ -573,6 +576,9 @@ class Network final : public Model {
   }
   void Select(int i) override {
     Require(i>=0 && i<kMaxSlots && slots_[i],"invalid model slot");
+#ifdef __HIPCC__
+    if (selected_slot_ != i) mid_ckpt_.valid = false;
+#endif
     slot_=slots_[i].get();
     selected_slot_=i;
   }
@@ -694,8 +700,7 @@ class Network final : public Model {
 #ifdef __HIPCC__
     slot_->gdp_map.Reset();
     slot_->prior_valid = false;
-    verifying_ = false;
-    gdp_mapped_verify_ = false;
+    verifying_ = gdp_mapped_verify_ = mid_ckpt_.valid = false;
     if (dflash_gpu_) dflash_gpu_->ResetSlot(selected_slot_);
 #else
     if (dflash_active_ && slot_->dflash_cpu) slot_->dflash_cpu->Reset();
@@ -784,38 +789,12 @@ class Network final : public Model {
     Buffer::Copy(PromptBank(),slot_->live.Data(),kBank);
     Buffer::Copy(PromptBank()+kBank,slot_->Anchor(),(kWidth*sizeof(float)));
   }
-  void FinishTail(std::span<const int> ids, int pos, bool mtp) override {
-    if (exact_ || reuse_reply_) return;
-    // WMMA prefill and GEMV decode round differently. The old KV rows
-    // are immutable. Recompute only committed output rows in prompt order.
-    struct SuppressDump {
-      bool& flag;
-      bool prev;
-      bool& df_flag;
-      bool df_prev;
-      SuppressDump(bool& f, bool& df) : flag(f), prev(f), df_flag(df), df_prev(df) {
-        flag = true;
-        df_flag = true;
-      }
-      ~SuppressDump() {
-        flag = prev;
-        df_flag = df_prev;
-      }
-    } suppress{dump_suppressed_, dflash_suppress_commit_};
-    Buffer::Copy(slot_->live.Data(),PromptBank(),kBank);
-    slot_->gdp_map.Reset();
-    Buffer::Copy(slot_->Anchor(),PromptBank()+kBank,(kWidth*sizeof(float)));
-    while (!ids.empty()) {
-      const auto part = ids.first(std::min(ids.size(),size_t(PassRows())));
-      Prefill(part,pos,0,mtp);
-      pos += int(part.size());
-      ids = ids.subspan(part.size());
-    }
-  }
+  void FinishTail(std::span<const int> ids, int pos, bool mtp) override;
 #endif
   void Save() override {
 #ifdef __HIPCC__
     verifying_ = true;
+    mid_ckpt_.valid = false;
 #else
     Buffer::Copy(slot_->saved.Data(),slot_->live.Data(),kBank);
 #endif
@@ -851,6 +830,7 @@ class Network final : public Model {
     if (route_dump_.Enabled()) dump_tokens_ = tokens;
     int m = int(tokens.size());
 #ifdef __HIPCC__
+    mid_ckpt_.valid = false;
     if (pass_) Require(m>0 && m<=gpu::kBatchRows && rows==m,"invalid packed target");
     else
     Require(m > 0 && m <= PassRows() && pos >= 0 && pos <= cap_-m && rows >= 0 &&
@@ -991,6 +971,7 @@ class Network final : public Model {
       Buffer::Copy(a_->hidden+size_t(skipped)*kWidth,a_->hidden,size_t(m)*kWidth*sizeof(float));
       m += skipped;
     }
+    SaveMidPassAnchor(m);
     if (dflash_gpu_ && dflash_capture_taps_) {
       const int final_tap = dflash_geom_.TapSlotForSublayer(int(kPattern.size()));
       if (final_tap >= 0) dflash_gpu_->CaptureTap(a_->hidden, m, final_tap, dflash_tap_row_offset_);
@@ -1240,8 +1221,10 @@ class Network final : public Model {
   bool NativeScopeActive() const noexcept;
   bool UseNativeMx8(int m) const noexcept;
   bool UseNativeBf16(int m) const noexcept;
-  void RunNativeGdpScan(const RecurrentWeights&, kernels::GdpRows, int, int, bool);
+  void RunNativeGdpScan(const RecurrentWeights&, kernels::GdpRows, int, int, bool, bool = true);
+  void SaveMidPassAnchor(int m);
   kernels::native_wide::WideOutLayout NativeWide(float*, WideWeights, WideWeights, int, size_t, bool, kernels::native_wide::BufFormat, int, kernels::native_wide::HeldUpdate*);
+  void NativeRecurrentBrief(const RecurrentWeights&, int, int, bool, kernels::native_wide::BufFormat*);
   void NativeRecurrent(const RecurrentWeights&, int, int, bool, kernels::native_wide::BufFormat* = nullptr, int = 0);
   void NativeAttention(const AttentionWeights&, int, int, int, kernels::native_wide::WideOutLayout = {}, kernels::native_wide::BufFormat* = nullptr);
   void NativeDense(const DenseWeights&, int, bool = false, uint16_t* = nullptr, bool = false, uint16_t* = nullptr, bool = false, kernels::native_wide::BufFormat* = nullptr);
@@ -1442,6 +1425,7 @@ class Network final : public Model {
       bool df_wide;
       DFlashTreeFork df_fork;
       bool df_wide_logits;
+      MidCkptState mid_ckpt;
       ~PauseGuard() {
         net.slot_ = slot;
         net.selected_slot_ = selected_slot;
@@ -1461,11 +1445,12 @@ class Network final : public Model {
         net.dflash_wide_verify_ = df_wide;
         net.dflash_wide_fork_ = df_fork;
         net.dflash_wide_logits_ = df_wide_logits;
+        net.mid_ckpt_ = mid_ckpt;
       }
     } guard{*this, slot_, selected_slot_, prefill_, ActiveRoutes(), Pause(), override_rows_, override_embeds_,
             dump_tokens_, dump_thinking_mask_, std::move(dump_batch_slots_), dump_buffering_, dump_suppressed_,
             std::move(dump_buffer_), dflash_capture_taps_, dflash_tap_row_offset_, dflash_wide_verify_,
-            dflash_wide_fork_, dflash_wide_logits_};
+            dflash_wide_fork_, dflash_wide_logits_, mid_ckpt_};
 
     prefill_ = false;
     SetActiveRoutes({});
@@ -1483,6 +1468,7 @@ class Network final : public Model {
     dflash_wide_verify_ = false;
     dflash_wide_fork_ = {};
     dflash_wide_logits_ = false;
+    mid_ckpt_ = {};
     {
       const PassWait<StreamEvent>::Pause rest(pass_wait_);
       guard.pause.run();
@@ -2222,6 +2208,7 @@ class Network final : public Model {
   TreeFork fork_{}, draft_fork_{};
   bool compacted_=false;
   bool verifying_ = false, prefill_ = false, gdp_mapped_verify_ = false;
+  struct MidCkptState { int row = 0; bool valid = false; } mid_ckpt_{};
   gpu::VisionGpuWorkspace vision_ws_;
   trunk::Overlap sidecar_;
   PassWait<StreamEvent> pass_wait_;
