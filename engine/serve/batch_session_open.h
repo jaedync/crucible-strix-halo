@@ -270,7 +270,9 @@ BatchRestore BatchSession<E>::RestorePoint(Request& owned, int point) {
                      saved.replay == 0 && BulkResumes(saved.hist.size(), owned.options.ids.size());
   BatchRestore hit{saved.hist.size(), false, saved.replay, true, false, saved.guarded};
   // Fix A: the End point of this prompt (Best gives a point of the prompt's length only then).
-  if (saved.hist.size() == owned.options.ids.size() && ResumesWhole(saved)) owned.end_outputs = saved.outputs;
+  if (saved.hist.size() == owned.options.ids.size() && ResumesWhole(saved) &&
+      (!owned.spec || saved.outputs->carry))
+    owned.end_outputs = saved.outputs;
   return hit;
 }
 

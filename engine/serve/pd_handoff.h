@@ -2,6 +2,8 @@
 #pragma once
 #include "pd_options.h"
 #include "../gfx1151/limits.h"
+#include "../layers/gdn_state_bf16.h"
+#include "../layers/numerics.h"
 #include "../runtime/state_blocks.h"
 
 namespace crucible::pd {
@@ -21,13 +23,19 @@ inline void Check(const ServeRequest& r, bool mtp, bool sampled = false) {
       (!sampled && (r.sampling.HostDraw() || r.thinking_sampling)))
     throw std::runtime_error("PD supports single-policy text only; sampling requires --pd-sampled and speculation requires --pd-mtp");
 }
-inline std::string Prefix(const ServeRequest& r, const ConversationSnapshot& s, int prefill, const std::string& identity) {
+inline bool PdDefaultGdnStateBf16() {
+  return GdnStateBf16On(NumericsOn("CRUCIBLE_PERSISTENT_GDN"));
+}
+inline std::string Prefix(const ServeRequest& r, const ConversationSnapshot& s, int prefill, const std::string& identity,
+                          bool numerics_exact = NumericsExact(), bool gdn_state_bf16 = PdDefaultGdnStateBf16()) {
   // Version the binary metadata layout independently of the release number.
-  std::string out = "PD_META3" + identity;
+  std::string out = "PD_META4" + identity;
   const auto word = [&](uint64_t value) { out.append(reinterpret_cast<const char*>(&value), sizeof(value)); };
   word(kLayers);
   word(kVocab);
   word(prefill);
+  word(numerics_exact);
+  word(gdn_state_bf16);
   word(s.qsa_pool_bf16);
   word(s.kv_layout);
   word(s.bytes.size());

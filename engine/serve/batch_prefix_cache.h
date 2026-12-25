@@ -226,6 +226,10 @@ class BatchPrefixCacheT {
                           save ? static_cast<const void*>(carry) : static_cast<const void*>(kept), kCarryBytes,
                           hipMemcpyDeviceToDevice, 0));
   }
+  void ZeroCarry(SlotCheckpointIO::Buffer& buffer) {
+    uint8_t* const kept = buffer.device + buffer.bytes - kCarryBytes;
+    HIP_OK(hipMemsetAsync(kept, 0, kCarryBytes, 0));
+  }
   static size_t CheckpointBytes(E& engine, int streams, size_t budget) {
     const size_t total = BufferBytes(engine) * size_t(streams) * crucible::kSlotCheckpoints + LogitsBytes(streams);
     if (total * 2 > budget) {

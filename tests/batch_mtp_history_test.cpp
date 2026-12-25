@@ -180,6 +180,20 @@ static void Resend() {
   }
 }
 
+// SCHED-PD-001: speculative PD prompts whose warmup span exceeds the slot's MTP rows must be refused up front.
+static void PdWarmupBounds() {
+  const int mtp_rows = MtpSlotRows(262144, 4096);  // 37,120 rows
+  assert(mtp_rows == 37120);
+  assert(PdMtpWarmupSpan(40000, 0) == 40000);
+  assert(PdMtpWarmupSpan(40000, 4096) == 4096);
+  assert(!PdMtpWarmupFits(Request(40000, 7, 16, 0), mtp_rows));
+  assert(PdMtpWarmupFits(Request(40000, 7, 16, 4096), mtp_rows));
+  assert(PdMtpWarmupFits(Request(37120, 7, 16, 0), mtp_rows));
+  assert(!PdMtpWarmupFits(Request(37121, 7, 16, 0), mtp_rows));
+  assert(PdMtpWarmupFits(Request(40000, 0, 16, 0), mtp_rows));
+  assert(!PdMtpWarmupFits(Request(1024, 7, 16, 0), 0));
+}
+
 int main() {
   Keys();
   Limits();
@@ -188,6 +202,7 @@ int main() {
   TailFlush();
   Frontiers();
   Cache();
+  PdWarmupBounds();
   std::puts("batch_mtp_history_test: ok");
   return 0;
 }

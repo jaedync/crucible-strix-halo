@@ -8,7 +8,7 @@ pub const PREFIXES: [&str; 3] =
     ["duplicate request field: ", "MTP cache allocation failed: ", "MTP cache initialization failed: "];
 
 /// server/engine_messages.py: KNOWN
-pub const KNOWN: [&str; 403] = [
+pub const KNOWN: [&str; 404] = [
     "--dflash is only supported on Qwen4 GPU builds",
     "--kv-cold-max-idle-seconds must be finite and nonnegative",
     "--kv-cold-max-idle-seconds needs idle contraction (--kv-idle-shrink-seconds above 0)",
@@ -31,6 +31,7 @@ pub const KNOWN: [&str; 403] = [
     "MTP cache is absent; restart prompt warmup before a nonzero MTP position",
     "MtpLeadWait: the lead is not the latest",
     "PD export requires single-request prefill",
+    "PD prompt MTP warmup exceeds slot MTP capacity",
     "PD prompt exceeds reserved capacity",
     "PD prompt has incompatible MTP history",
     "PD queue is disabled",
@@ -467,13 +468,17 @@ mod tests {
 
     #[test]
     fn test_known_messages_are_sorted() {
-        assert_eq!(KNOWN.len(), 403);
+        assert_eq!(KNOWN.len(), 404);
         assert!(KNOWN.windows(2).all(|w| w[0] < w[1]), "sorted for the binary search");
     }
 
     #[test]
     fn loggable_keeps_fixed_texts_only() {
         assert_eq!(loggable(Some("all sequence slots are in use")), "all sequence slots are in use");
+        assert_eq!(
+            loggable(Some("PD prompt MTP warmup exceeds slot MTP capacity")),
+            "PD prompt MTP warmup exceeds slot MTP capacity"
+        );
         assert_eq!(loggable(Some("duplicate request field: max_tokens")), "duplicate request field: max_tokens");
         assert_eq!(loggable(Some("duplicate request field: 248044")), "other");
         assert_eq!(loggable(Some("duplicate request field: ")), "other");

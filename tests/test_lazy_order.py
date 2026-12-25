@@ -48,8 +48,10 @@ class LazyOrderTest(unittest.TestCase):
 
     def test_overwrite_hook_ends_the_slot_reads(self):
         # review 2 MEDIUM-3: a new session that overwrites a slot from row 0 ends every lazy read of it first.
-        line = next(l for l in SOURCE.splitlines() if "hooks.overwrite = " in l)
-        self.assertIn("LazyEnd(slot)", line.split("//")[0])
+        text = "\n".join(line.split("//")[0] for line in body("hooks.overwrite = ").splitlines())
+        self.assertIn("LazyEnd(slot)", text)
+        if "mtp_->Restored(" in text:
+            self.assertLess(text.index("LazyEnd(slot)"), text.index("mtp_->Restored("))
 
     def test_limit_drops_the_lost_jobs_when_a_source_ended(self):
         # round 3 item 4: LazyLimit is in a GPU-only class, so the CPU test reads its source. A source that ended

@@ -803,6 +803,93 @@ void TestHostSessionTurnEndKvCache(const fs::path& root) {
   sess->Close(6);
 }
 
+// MG-C1 Regression: penalized requests (presence_penalty, frequency_penalty, repetition_penalty)
+// must match sampling::RequestPenalties + sampling::Draw for both prompt and continuation tokens.
+void TestHostSessionSamplingPenalties(const fs::path& root) {
+  const auto g = kMuseGlimmerTiny;
+  const fs::path ckpt = CreateSyntheticTargetPack(root / "penalties_target", g, /*exl3=*/false, 5150);
+  st::Checkpoint ck(ckpt.string());
+  const HostModelWeights w = LoadHostModelWeights(ck, g);
+  crucible::ffi::LoadConfig lcfg{};
+  lcfg.checkpoint = ckpt.string();
+  lcfg.context = 64;
+  lcfg.prefill_rows = 4;
+  crucible::ffi::muse_glimmer::MuseGlimmerHostEngine eng(lcfg);
+  crucible::ffi::SessionConfig sc;
+  sc.slots = 1;
+  sc.cache_mib = 0;
+  auto sess = eng.CreateSession(sc);
+  auto& ms = dynamic_cast<crucible::ffi::muse_glimmer::MuseSessionBase&>(*sess);
+
+  const std::vector<int> prompt = {3, 7, 11, 15, 7, 11};
+  struct Case {
+    double presence;
+    double frequency;
+    double repetition;
+    int penalty_prompt;
+  };
+  const Case cases[] = {
+      {1.5, 0.0, 1.0, -1},
+      {0.0, 1.2, 1.0, -1},
+      {0.0, 0.0, 1.8, -1},
+      {1.0, 0.5, 1.5, 0},   // output-only penalties (prompt tokens excluded)
+      {1.0, 0.5, 1.5, 3},   // continuation: first 3 prompt tokens are prompt, tail 3 are prior output
+  };
+
+  uint64_t rid = 1;
+  for (const auto& c : cases) {
+    crucible::ffi::OpenRequest req;
+    req.ids = prompt;
+    req.max_tokens = 4;
+    req.temperature = 0.0;
+    req.presence_penalty = c.presence;
+    req.frequency_penalty = c.frequency;
+    req.repetition_penalty = c.repetition;
+    req.penalty_prompt = c.penalty_prompt;
+    req.default_stop = false;
+    req.cache_control = "bypass";
+
+    (void)sess->Open(rid, req);
+    std::vector<int> got;
+    size_t cursor = 0;
+    while (cursor < prompt.size()) {
+      for (const auto& ev : ms.PrefillChunk(rid, cursor)) {
+        if (ev.kind == CRUCIBLE_EVENT_TOKEN) got.push_back(ev.token);
+      }
+    }
+    for (int s = 0; s < 3; ++s) {
+      for (const auto& ev : sess->Step({rid})) {
+        if (ev.kind == CRUCIBLE_EVENT_TOKEN) got.push_back(ev.token);
+      }
+    }
+    assert(got.size() == 4);
+
+    // Independent reference using ForwardTokensCpu + RequestPenalties + sampling::Draw.
+    crucible::sampling::Options opts;
+    opts.temperature = 0.0;
+    opts.presence_penalty = c.presence;
+    opts.frequency_penalty = c.frequency;
+    opts.repetition_penalty = c.repetition;
+    opts.penalty_prompt = c.penalty_prompt;
+    auto pen = crucible::sampling::RequestPenalties(prompt, opts, g.vocab);
+    MuseGlimmerCpuState st(g, 64);
+    std::vector<int> want;
+    auto logits = ForwardTokensCpu(w, prompt, st);
+    int tok = crucible::sampling::Draw(logits, opts, pen, prompt.size());
+    want.push_back(tok);
+    pen.Add(tok);
+    for (int s = 0; s < 3; ++s) {
+      const int one[1] = {tok};
+      logits = ForwardTokensCpu(w, one, st);
+      tok = crucible::sampling::Draw(logits, opts, pen, prompt.size() + size_t(s + 1));
+      want.push_back(tok);
+      pen.Add(tok);
+    }
+    assert(got == want);
+    ++rid;
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -813,6 +900,7 @@ int main() {
   TestTargetMathAndPrefillVsDecode(root);
   TestDFlash2AndSpecVerify(root);
   TestHostSessionTurnEndKvCache(root);
+  TestHostSessionSamplingPenalties(root);
   fs::remove_all(root);
   std::puts("muse_glimmer CPU geometry, EXL3/dense pack, forward math, tree, and DFlash2 tests passed");
   return 0;

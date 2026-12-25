@@ -157,6 +157,14 @@ target_link_libraries(head_screen_test PRIVATE crucible_host Threads::Threads)
 target_compile_options(head_screen_test PRIVATE -O2 -UNDEBUG)
 add_test(NAME head_screen_test COMMAND head_screen_test)
 
+add_executable(draft_overlap_test tests/draft_overlap_test.cpp)
+target_compile_options(draft_overlap_test PRIVATE -O2 -UNDEBUG)
+add_test(NAME draft_overlap_test COMMAND draft_overlap_test)
+
+add_executable(draft_quant_host_test tests/draft_quant_host_test.cpp)
+target_compile_options(draft_quant_host_test PRIVATE -O2 -UNDEBUG)
+add_test(NAME draft_quant_host_test COMMAND draft_quant_host_test)
+
 # Inkling 2 Mini pure-host C++20 unit tests (pack reader, 3-arena planner, DSpark MTP oracle, plugin ABI).
 add_executable(inkling2_pack_reader_test tests/inkling2/test_inkling2_pack_reader.cc)
 target_link_libraries(inkling2_pack_reader_test PRIVATE crucible_host Threads::Threads)

@@ -6,6 +6,7 @@
 #include "batch_mock_engine.h"
 #include "../engine/gfx1151/limits.h"
 #include "../engine/serve/batch_conversation_cache.h"
+#include "../engine/serve/batch_mtp_history.h"
 #include "../engine/serve/pd_native.h"
 
 static void TestLayoutAndIdentityMismatch(pd::Receiver& listener, pd::Config config,
@@ -50,16 +51,82 @@ static void TestLayoutAndIdentityMismatch(pd::Receiver& listener, pd::Config con
   append(snapshot.retained.Fields());
   append(int(48));
   append(std::array<int, 5>{});
-  auto prefix = pd::Prefix(request, snapshot, 4096, config.identity);
-  assert(prefix.starts_with("PD_META3"));
-  prefix[7] = '2';
+  auto prefix = pd::Prefix(request, snapshot, 4096, config.identity, config.numerics_exact, config.gdn_state_bf16);
+  assert(prefix.starts_with("PD_META4"));
+  prefix[7] = '3';
   view.header.insert(view.header.end(), prefix.begin(), prefix.end());
   const auto send = [&] { pd::wire::Send(config, request.pd_ticket, view); };
   reject(send, mismatch);
+  // Q4-01: mismatched NumericsExact() or gdn_state_bf16_ must fail closed with PD metadata mismatch.
+  {
+    auto exact_cfg = config;
+    exact_cfg.numerics_exact = !config.numerics_exact;
+    reject([&] { pd::Publish(exact_cfg, request, snapshot, head, 4096, 48, logits); }, mismatch);
+    auto bf16_cfg = config;
+    bf16_cfg.gdn_state_bf16 = !config.gdn_state_bf16;
+    reject([&] { pd::Publish(bf16_cfg, request, snapshot, head, 4096, 48, logits); }, mismatch);
+  }
   view.header.resize(7);
   reject(send, "pd_receive refused: truncated PD metadata\n");
   config.identity[0] = 'b';
   reject([&] { pd::Publish(config, request, snapshot, head, 4096, 48, logits); }, mismatch);
+}
+
+// SCHED-PD-001: a 40K-token speculative PD request with mtp_prefix=0 on a 37,120-row MTP slot must fail
+// with RecoverableOpenError before DeviceUpdate, leaving the session unpoisoned for subsequent PD requests.
+static void TestPdMtpWarmupExceedsSlotRowsRecoverable() {
+  const int mtp_rows = MtpSlotRows(262144, 4096);  // 37,120
+  MockEngine engine;
+  engine.context = 65536;
+  engine.prefill_rows = 4096;
+  BatchSession<MockEngine> session(engine, 1);
+  BatchSpecHooks sh;
+  sh.check = [](const ServeRequest&) { return std::string(); };
+  sh.open = [](uint64_t, int, const ServeRequest&, size_t) {};
+  sh.chunk = [](uint64_t, size_t, int, bool) {};
+  sh.first = [](uint64_t, int) {};
+  sh.step = [](uint64_t, int last, size_t, uint64_t) { return std::vector<int>{(last + 1) % 16}; };
+  sh.close = [](uint64_t) {};
+  session.SetSpecHooks(sh);
+
+  bool exported = false;
+  BatchCacheHooks ch;
+  ch.pd_claim = [mtp_rows](const ServeRequest& r) -> BatchCacheHooks::PdRestore {
+    if (r.spec && !PdMtpWarmupFits(r, mtp_rows))
+      throw RecoverableOpenError("PD prompt MTP warmup exceeds slot MTP capacity");
+    return {};
+  };
+  ch.pd_export = [&](uint64_t, const ServeRequest&, int, std::vector<float>) {
+    exported = true;
+    return [] {};
+  };
+  session.SetCacheHooks(ch);
+
+  ServeRequest big;
+  big.ids.assign(40000, 1);
+  big.max_tokens = 2;
+  big.spec = 7;
+  big.mtp_prefix = 0;
+  big.pd_ticket = std::string(64, 'a');
+  bool got_recoverable = false;
+  try {
+    (void)session.Open(1, big, true);
+  } catch (const RecoverableOpenError&) {
+    got_recoverable = true;
+  }
+  assert(got_recoverable);
+  assert(!session.Poisoned());
+  assert(engine.calls == 0);
+
+  // Follow-up valid PD request (mtp_prefix=4096 <= 37,120) must succeed on the same unpoisoned producer.
+  ServeRequest ok = big;
+  ok.ids.assign(4096, 2);
+  ok.mtp_prefix = 4096;
+  ok.pd_ticket = std::string(64, 'b');
+  (void)session.Open(2, ok, true);
+  assert(session.Prefill(2).empty());
+  assert(exported && !session.Poisoned());
+  session.Close(2);
 }
 
 static void GeneratedReservations(pd::Receiver& receiver, size_t rows, size_t charge) {
@@ -1369,5 +1436,6 @@ int main() {
     assert(restore_called);
     session.Close(3);
   }
+  TestPdMtpWarmupExceedsSlotRowsRecoverable();
   std::puts("PASS native loopback, updated recurrence, rejected tenant, prompt, duplicate claims, cache base lookup, paged KV round-trip, and busy-pool PD retry");
 }

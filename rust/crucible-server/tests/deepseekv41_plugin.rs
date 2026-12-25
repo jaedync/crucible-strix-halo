@@ -481,8 +481,14 @@ fn find_deepseekv41_host_so() -> PathBuf {
         .unwrap_or_else(|| panic!("libcrucible_deepseekv41_host.so not found under {}", build_dir.display()))
 }
 
+// Serialize live dlopen tests that spawn the C++ serve thread and xgrammar helper (posix_spawn):
+// under LD_PRELOAD=libasan.so, concurrent dlopen/pthread_create/posix_spawn can trip GCC libasan
+// ThreadRegistry::StartThread CHECK (sanitizer_thread_registry.cpp:316).
+static LIVE_PLUGIN_LOCK: Mutex<()> = Mutex::new(());
+
 #[test]
 fn deepseekv41_live_dlopen_plugin_serve_line_link() {
+    let _live_guard = LIVE_PLUGIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let so = find_deepseekv41_host_so();
     let ckpt = scratch("live");
     fs::write(ckpt.join("config.json"), tiny_deepseek_v41_config_json()).unwrap();
@@ -649,6 +655,7 @@ fn check_triggered_suffix(link: &PluginServeLineLink, tokens: &[String]) {
 
 #[test]
 fn deepseekv41_live_dlopen_logprobs_xgrammar_and_multitoken_tool_sampling() {
+    let _live_guard = LIVE_PLUGIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let so = find_deepseekv41_host_so();
     let ckpt = scratch("live-canon-full");
     let config = tiny_deepseek_v41_config_json().replace(r#""eos_token_id": 1"#, r#""eos_token_id": [1, 7]"#);
@@ -1052,6 +1059,7 @@ fn write_tiny_weighted_deepseekv41_ckpt(dir: &Path) {
 
 #[test]
 fn deepseekv41_live_dlopen_prefix_cache_reuse_and_telemetry() {
+    let _live_guard = LIVE_PLUGIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let so = find_deepseekv41_host_so();
     let ckpt = scratch("live-cache");
     write_tiny_weighted_deepseekv41_ckpt(&ckpt);
@@ -2925,6 +2933,7 @@ fn deepseekv41_vision_config_and_uma_fit() {
 
 #[test]
 fn deepseekv41_live_multimodal_openai_anthropic_and_prefix_cache() {
+    let _live_guard = LIVE_PLUGIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let so = find_deepseekv41_host_so();
     let ckpt = scratch("live-vision");
     write_tiny_weighted_deepseekv41_vision_ckpt(&ckpt);
