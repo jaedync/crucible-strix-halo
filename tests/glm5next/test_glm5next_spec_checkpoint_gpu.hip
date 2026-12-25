@@ -3,7 +3,8 @@
 // after its 1 + n kept rows, so that the next turn resumes from the last consumed token:
 //   - the turn stops with n == 0, 0 < n < k and n == k, or ends at max_tokens (always n == k).
 //   - alone (SpecStep), beside a peer that goes on, and beside a peer that ends in the same pass (VerifyStep).
-// The resumed logits match a cold session, and in exact mode they are the logits after the same turn without drafts.
+// The resumed logits match a cold session. In exact mode the next turn is the same as after two other ways to the same
+// state: a turn without drafts, and a longer turn that the client closed there between two passes.
 // A bypass turn keeps nothing, and a turn whose routed thought closed keeps no row behind the close token.
 #include "gpu_session_fixture.h"
 
@@ -13,7 +14,7 @@
 
 namespace {
 
-constexpr int kNewTokens = 64;
+constexpr int kNewTokens = 48;
 // Decoded rows and prefill chunks round differently, as after a turn without drafts.
 constexpr float kRowTolerance = 0.03f;
 
@@ -28,6 +29,7 @@ struct Turn {
 struct End {
   OpenRequest request;
   int drafts = 0, accepted = 0;
+  bool next_page = false;  // the last pass writes rows of two pages
   const char* Kind() const {
     if (!request.stop_ids.size()) return "max_tokens";
     return accepted == drafts ? "stop, all accepted" : accepted ? "stop, some accepted" : "stop, none accepted";
@@ -46,8 +48,9 @@ Session NewSession(EngineBackend& eng, int cache_mib) {
   return eng.CreateSession(config);
 }
 
-// Runs the requests side by side. VerifyStep takes SpecStep when one request is left.
-std::vector<Turn> Run(EngineBackend& eng, SessionBackend& session, const Requests& requests) {
+// Runs the requests side by side. VerifyStep takes SpecStep when one request is left. close_at: close each request
+// after the pass that gives it this many tokens.
+std::vector<Turn> Run(EngineBackend& eng, SessionBackend& session, const Requests& requests, size_t close_at = SIZE_MAX) {
   static uint64_t next_id = 0;
   auto& glm = dynamic_cast<Glm5NextSessionBase&>(session);
   std::map<uint64_t, Turn> turns;
@@ -75,6 +78,9 @@ std::vector<Turn> Run(EngineBackend& eng, SessionBackend& session, const Request
   }
   while (!live.empty()) {
     for (const auto& [id, n] : ingest(glm.VerifyStep(std::vector(live)))) turns.at(id).calls.push_back(n);
+    for (uint64_t id : std::vector(live)) {
+      if (turns.at(id).tokens.size() >= close_at) glm.Close(id), std::erase(live, id);
+    }
   }
   std::vector<Turn> out;
   for (uint64_t id : ids) out.push_back(std::move(turns.at(id)));
@@ -101,7 +107,7 @@ OpenRequest FirstTurn(int seed, int spec, int lookup) {
   request.seed = uint64_t(seed);
   request.spec = spec;
   request.lookup = lookup;
-  request.lookup_min = 2;
+  request.lookup_min = 1;
   return request;
 }
 
@@ -114,7 +120,7 @@ OpenRequest NextTurn(const OpenRequest& first, const Turn& finished) {
   OpenRequest next = first;
   next.ids.insert(next.ids.end(), finished.tokens.begin(), finished.tokens.end());
   for (int token : {11, 12, 13, 14, 15}) next.ids.push_back(token);
-  next.max_tokens = 16;
+  next.max_tokens = 40;
   next.stop_ids.clear();
   next.cache_control = "auto";
   return next;
@@ -126,45 +132,52 @@ float MaxDiff(const Turn& a, const Turn& b) {
   return diff;
 }
 
-// The ends that a stop token or max_tokens can force on the passes of a turn, from row min_tokens on. run gives the turn
-// of a request. The drafts of a pass are the difference between a turn that stops there and one that stops a pass before.
-std::vector<End> FindEnds(const OpenRequest& request, const std::function<Turn(const OpenRequest&)>& run, int min_tokens = 0) {
+// Visits the ends that a stop token or max_tokens can force on the passes of a turn, from row min_tokens on. run gives the
+// turn of a request, and want picks the passes by their number of tokens and next_page. The drafts of a pass are the difference between
+// a turn that stops there and one that stops a pass before.
+void VisitEnds(const OpenRequest& request, const std::function<Turn(const OpenRequest&)>& run, int min_tokens,
+               const std::function<bool(int, bool)>& want, const std::function<void(End)>& visit) {
   const Turn whole = run(request);
-  std::vector<End> ends;
-  std::optional<Turn> before;
   size_t end = whole.tokens.size();
   for (int n : whole.calls) end -= size_t(n);
-  for (size_t c = 0; c + 1 < whole.calls.size(); ++c) {
-    const int emitted = whole.calls[c];
-    end += size_t(emitted);
-    if (emitted > 1 && int(end) > min_tokens) {
-      ends.push_back({request, emitted - 1, emitted - 1});
-      ends.back().request.max_tokens = int(end);
-    }
-    const auto last = whole.tokens.begin() + std::ptrdiff_t(end) - 1;
-    if (std::find(whole.tokens.begin(), last, *last) != last) {
-      before.reset();
-      continue;
-    }
+  // The turn that stops on the token before position n, unless that token came earlier too.
+  const auto stop_at = [&](size_t n) -> std::optional<std::pair<OpenRequest, Turn>> {
+    const auto last = whole.tokens.begin() + std::ptrdiff_t(n) - 1;
+    if (std::find(whole.tokens.begin(), last, *last) != last) return std::nullopt;
     OpenRequest stopping = request;
     stopping.stop_ids = {*last};
     Turn turn = run(stopping);
     CHECK(turn.done.stopped && std::equal(turn.tokens.begin(), turn.tokens.end(), whole.tokens.begin(), last + 1));
-    if (before && int(end) > min_tokens && turn.calls.size() == before->calls.size() + 1) {
-      const int drafts = int(turn.done.draft_proposed - before->done.draft_proposed);
-      if (drafts > 0) ends.push_back({std::move(stopping), drafts, turn.calls.back() - 1});
+    return std::pair(std::move(stopping), std::move(turn));
+  };
+  for (size_t c = 0; c + 1 < whole.calls.size(); ++c) {
+    const int emitted = whole.calls[c];
+    const size_t before = end;
+    end += size_t(emitted);
+    const size_t row = request.ids.size() + end - 2;  // the last row that the pass keeps
+    const bool next_page = row / 64 != (row + 1 - size_t(emitted)) / 64;
+    if (c == 0 || int(end) <= min_tokens || !want(emitted, next_page)) continue;
+    if (emitted > 1) {
+      OpenRequest shorter = request;
+      shorter.max_tokens = int(end);
+      visit({std::move(shorter), emitted - 1, emitted - 1, next_page});
     }
-    before = std::move(turn);
+    const auto previous = stop_at(before);
+    auto last = previous ? stop_at(end) : std::nullopt;
+    if (!last || last->second.calls.size() != previous->second.calls.size() + 1) continue;
+    const int drafts = int(last->second.done.draft_proposed - previous->second.done.draft_proposed);
+    if (drafts > 0) visit({std::move(last->first), drafts, last->second.calls.back() - 1, next_page});
   }
-  return ends;
 }
 
 struct Coverage {
   std::map<std::string, int> kinds;
   int next_page = 0;  // turns whose last pass wrote rows of two pages
+  int copied = 0;     // turns whose last pass had more drafts than spec allows, so they came from the prompt lookup
+  int closed = 0;     // turns compared with a closed one
   float cold_diff = 0;
   void Print(const char* name) const {
-    std::printf("%s: next_page=%d cold_diff=%.3g", name, next_page, double(cold_diff));
+    std::printf("%s: next_page=%d copied=%d closed=%d cold_diff=%.3g", name, next_page, copied, closed, double(cold_diff));
     for (const auto& [kind, count] : kinds) std::printf(" [%s: %d]", kind.c_str(), count);
     std::printf("\n");
   }
@@ -172,14 +185,31 @@ struct Coverage {
 
 // The turn of finished ended. Its next turn must resume from every consumed token, with the state of a turn without drafts.
 // session has the finished turn. The turn to compare with runs in cold_session.
-void CheckResume(EngineBackend& eng, SessionBackend& session, SessionBackend& cold_session, const char* kind,
-                 const OpenRequest& first, const Turn& finished, Coverage& coverage) {
+void CheckResume(EngineBackend& eng, SessionBackend& session, SessionBackend& cold_session, const End& end,
+                 const Turn& finished, Coverage& coverage) {
+  const OpenRequest& first = end.request;
+  const char* kind = end.Kind();
   const OpenRequest next = NextTurn(first, finished);
   const uint64_t whole = first.ids.size() + finished.tokens.size() - 1;  // no pass consumes the last token
   const Turn warm = Run(eng, session, {next})[0], cold = RunCold(eng, cold_session, {next});
   const auto plain_session = NewSession(eng, 32);
   const Turn plain = Run(eng, *plain_session, {WithoutDrafts(first)})[0];
   const Turn plain_next = Run(eng, *plain_session, {WithoutDrafts(next)})[0];
+  OpenRequest longer = first;
+  longer.stop_ids.clear();
+  longer.max_tokens += 16;
+  const auto closed_session = NewSession(eng, 32);
+  const Turn closed = Run(eng, *closed_session, {longer}, finished.tokens.size())[0];
+  if (closed.tokens == finished.tokens) {
+    const Turn after = Run(eng, *closed_session, {next})[0];
+    CHECK(after.cached == whole);
+    // MTP rows change only the drafts, so compare the draft counts too. Small differences in the rows can stay hidden.
+    if (crucible::NumericsExact()) {
+      CHECK(warm.prefill_logits == after.prefill_logits && warm.tokens == after.tokens && warm.calls == after.calls);
+      CHECK(warm.done.draft_proposed == after.done.draft_proposed && warm.done.draft_accepted == after.done.draft_accepted);
+    }
+    ++coverage.closed;
+  }
   const float diff = MaxDiff(warm, cold);
   const bool same_state = warm.prefill_logits == plain_next.prefill_logits && warm.tokens == plain_next.tokens;
   const bool ok = warm.cached == whole && plain_next.cached == whole && finished.tokens == plain.tokens &&
@@ -192,7 +222,8 @@ void CheckResume(EngineBackend& eng, SessionBackend& session, SessionBackend& co
   }
   coverage.cold_diff = std::max(coverage.cold_diff, diff);
   ++coverage.kinds[kind];
-  coverage.next_page += (whole - 1) / 64 != (whole - uint64_t(finished.calls.back())) / 64;
+  coverage.copied += end.drafts > first.spec;
+  coverage.next_page += end.next_page;
 }
 
 OpenRequest Peer(OpenRequest request) {
@@ -203,40 +234,54 @@ OpenRequest Peer(OpenRequest request) {
 void CheckEnds(EngineBackend& eng, int spec, int lookup) {
   constexpr int kPerKind = 2, kSeeds = 40;
   const std::array kinds{"stop, none accepted", "stop, some accepted", "stop, all accepted", "max_tokens"};
-  const size_t expected = spec > 1 || lookup > 1 ? kinds.size() : kinds.size() - 1;  // k == 1 has no part
   Coverage alone, beside, together;
   const auto cold = NewSession(eng, 32);
-  const auto full = [&](const Coverage& c) {
-    return c.kinds.size() >= expected && std::ranges::all_of(c.kinds, [](const auto& k) { return k.second >= kPerKind; });
+  const auto missing = [&](Coverage& c, const char* kind) { return c.kinds[kind] < kPerKind; };
+  const auto wanted = [&](Coverage& c) {
+    return [&](int emitted, bool next_page) {
+      if (next_page && c.next_page == 0) return true;
+      if (emitted == 1) return missing(c, kinds[0]);
+      return missing(c, kinds[1]) || missing(c, kinds[2]) || missing(c, kinds[3]);
+    };
+  };
+  const auto useful = [&](Coverage& c, const End& end) {
+    return missing(c, end.Kind()) || (end.next_page && c.next_page == 0);
+  };
+  const auto full = [&](Coverage& c) {
+    return c.next_page > 0 && std::ranges::none_of(kinds, [&](const char* k) { return missing(c, k); });
   };
   for (int seed = 1; seed <= kSeeds && !(full(alone) && full(beside)); ++seed) {
     const OpenRequest first = FirstTurn(seed, spec, lookup);
     OpenRequest longer = Peer(FirstTurn(seed + 1000, spec, lookup));
     longer.max_tokens = kNewTokens + 16;
-    for (const End& end : FindEnds(first, [&](const auto& r) { return RunCold(eng, *cold, {r}); })) {
-      if (alone.kinds[end.Kind()] >= kPerKind) continue;
+    const auto solo = [&](const OpenRequest& r) { return RunCold(eng, *cold, {r}); };
+    if (!full(alone)) VisitEnds(first, solo, 0, wanted(alone), [&](const End& end) {
+      if (!useful(alone, end)) return;
       const auto session = NewSession(eng, 32);
       const Turn turn = Run(eng, *session, {end.request})[0];
-      CheckResume(eng, *session, *cold, end.Kind(), end.request, turn, alone);
+      CheckResume(eng, *session, *cold, end, turn, alone);
       const auto twins_session = NewSession(eng, 32);
       const Requests twins{end.request, Peer(end.request)};
       const auto pair = Run(eng, *twins_session, twins);
-      for (size_t i = 0; i < 2; ++i) CheckResume(eng, *twins_session, *cold, end.Kind(), twins[i], pair[i], together);
-    }
-    const auto with_peer = [&](const auto& r) { return RunCold(eng, *cold, {r, longer}); };
-    for (const End& end : FindEnds(first, with_peer)) {
-      if (beside.kinds[end.Kind()] >= kPerKind) continue;
+      for (size_t i = 0; i < 2; ++i) {
+        CheckResume(eng, *twins_session, *cold, {twins[i], end.drafts, end.accepted, end.next_page}, pair[i], together);
+      }
+    });
+    const auto with_peer = [&](const OpenRequest& r) { return RunCold(eng, *cold, {r, longer}); };
+    if (!full(beside)) VisitEnds(first, with_peer, 0, wanted(beside), [&](const End& end) {
+      if (!useful(beside, end)) return;
       const auto session = NewSession(eng, 32);
       const auto pair = Run(eng, *session, {end.request, longer});
       CHECK(pair[0].calls.size() < pair[1].calls.size());
-      CheckResume(eng, *session, *cold, end.Kind(), end.request, pair[0], beside);
+      CheckResume(eng, *session, *cold, end, pair[0], beside);
       Coverage peer;
-      CheckResume(eng, *session, *cold, "peer", longer, pair[1], peer);
-    }
+      CheckResume(eng, *session, *cold, {longer}, pair[1], peer);
+    });
   }
   std::printf("spec=%d lookup=%d\n", spec, lookup);
   alone.Print("  alone"), beside.Print("  beside a longer turn"), together.Print("  two ends in one pass");
-  CHECK(full(alone) && full(beside));
+  CHECK(full(alone) && full(beside) && alone.closed > 0 && beside.closed > 0);
+  CHECK((alone.copied > 0 && beside.copied > 0) == (lookup > spec));
 }
 
 void CheckKeepsNothing(EngineBackend& eng) {
@@ -276,8 +321,8 @@ void CheckClosedThought(EngineBackend& eng) {
     const auto close = open.tokens.begin() + kClose;
     if (std::find(open.tokens.begin(), close, *close) != close) continue;
     first.phases.think_end_id = *close;
-    for (const End& end : FindEnds(first, run, kClose + 2)) {
-      if (++checked > 4) break;
+    VisitEnds(first, run, kClose + 2, [&](int, bool) { return checked < 4; }, [&](const End& end) {
+      if (++checked > 4) return;
       for (const auto& turns : {Requests{end.request}, Requests{end.request, Peer(end.request)}}) {
         const auto session = NewSession(eng, 32);
         const auto finished = Run(eng, *session, turns);
@@ -288,7 +333,7 @@ void CheckClosedThought(EngineBackend& eng) {
           CHECK(warm.cached > 0 && warm.cached <= limit && MaxDiff(warm, cold) < kRowTolerance);
         }
       }
-    }
+    });
   }
   std::printf("closed thought: %d ends\n", std::min(checked, 4));
   CHECK(checked >= 4);
@@ -313,8 +358,8 @@ int main() {
     load.prefill_rows = 32;
     load.mtp_window = 16;
     const auto eng = LoadEngineBackend(load);
-    CheckEnds(*eng, /*spec=*/3, /*lookup=*/7);
     CheckEnds(*eng, /*spec=*/3, /*lookup=*/0);
+    CheckEnds(*eng, /*spec=*/1, /*lookup=*/7);
     CheckKeepsNothing(*eng);
     CheckDefaultBudget(*eng);
     CheckClosedThought(*eng);
