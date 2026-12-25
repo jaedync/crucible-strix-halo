@@ -110,7 +110,6 @@ NemoChonk `C=4` full-wall aggregate throughput was `162.45` (`T=0`) and `160.65`
 
 All five families reproduced the same deterministic 85-line `engine/runtime/conversation_cache.h` C++ block (`prompt_sha256` `7f4918e1058b`, 3-run medians).
 NemoChonk closed `[THINK][/THINK]` via `/v1/completions` token IDs (`0` reasoning tokens).
-`GLM 5.3 Flash` emitted `28` reasoning tokens before the copy; the other four families emitted `0`.
 
 | Model | Measured pack | Speculative mode | Copy `T=0` median (tok/s) | Trials (tok/s) |
 |---|---|---|---:|---|
