@@ -1178,20 +1178,7 @@ fn nemochonk_close_ids(encode: impl Fn(&str) -> crucible_chat::Result<Vec<u32>>)
 impl Tokenizer for NativeTokenizer {
     fn has(&self, name: &str) -> bool {
         if self.flag("nemochonk") {
-            // v15 generates its own channel markers. The raw output IDs are its history, so there is no
-            // closed_think_ids.
-            return matches!(
-                name,
-                "render_prompt"
-                    | "think_close_ids"
-                    | "encode_images"
-                    | "cache_prefix_tokens"
-                    | "shared_prefix_tokens"
-                    | "cache_breakpoint_tokens"
-                    | "think_end_id"
-                    | "tool_start_id"
-                    | "tool_end_id"
-            );
+            return replies::nemochonk_has(name);
         }
         // Inkling uses separate messages for reasoning and text. Injecting a Qwen
         // </think> continuation would put an ordinary string into its generation.

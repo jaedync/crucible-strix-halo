@@ -11,6 +11,24 @@ pub(super) fn memory<T: Copy + PartialEq>() -> ReplyMemory<T> {
     ReplyMemory::new(BREAKPOINT_SENTINEL)
 }
 
+/// The optional calls of the NemoChonk tokenizer. v15 generates its own channel markers. The raw output IDs are its
+/// history, so there is no closed_think_ids.
+pub(super) fn nemochonk_has(name: &str) -> bool {
+    matches!(
+        name,
+        "render_prompt"
+            | "think_close_ids"
+            | "encode_images"
+            | "cache_prefix_tokens"
+            | "shared_prefix_tokens"
+            | "cache_breakpoint_tokens"
+            | "remember_output"
+            | "think_end_id"
+            | "tool_start_id"
+            | "tool_end_id"
+    )
+}
+
 impl NativeTokenizer {
     pub(super) fn nemochonk_segments(
         replies: &ReplyMemory<u32>,

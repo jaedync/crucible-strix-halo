@@ -498,6 +498,8 @@ fn native_chat_ids_stop_and_utf8_stream_match_tekken() {
     let ids = [21424, 9, 3745, 32, 1719, 2];
     let content = [21424, 3745, 1719].map(|id| t.decode(&[id]).unwrap()).concat();
     let reply = message("assistant", &content);
+    // The response calls remember_output only for a tokenizer that has it.
+    assert!(t.has("remember_output"));
     t.remember_output(&ids, &reply).unwrap();
     state.extend(&ids[..5]);
     request.messages.extend([reply, message("user", "Continue.")]);

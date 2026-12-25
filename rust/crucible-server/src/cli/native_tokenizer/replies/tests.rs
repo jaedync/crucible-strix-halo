@@ -101,3 +101,10 @@ fn a_cache_mark_on_a_muse_reply_of_two_messages_resolves() {
         assert_eq!(tok.cache_breakpoint_tokens(&request, &ids).unwrap(), [on_grid as i64]);
     }
 }
+
+/// The response calls remember_output only for a tokenizer that has it.
+#[test]
+fn each_family_with_reply_marks_has_remember_output() {
+    assert!(nemochonk_has("remember_output"));
+    assert!(muse("has").has("remember_output"));
+}
