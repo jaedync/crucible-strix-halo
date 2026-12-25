@@ -3,6 +3,22 @@
 Releases are numbered `v0.<train>.<fix>`. This file lists the newest release first.
 The same text is in the notes of each release on GitHub.
 
+## v0.58.2 (2026-12-25)
+
+### Highlights
+
+- Unified the default NemoChonk Nano setup into one configuration: 16,384-row prompt passes, lossless native prefill weights, and the `full-k54` EXL3 trunk (`#428`).
+
+### Changes
+
+- **Unified NemoChonk defaults (`#428`):**
+  - Enabled `NEMOCHONK_PREFILL_16K=ON` by default in `CMakeLists.txt`, so shipped and default builds process up to `16,384` prompt rows per pass (`3,471 tok/s` at 16K on Radeon 8060S).
+  - Enabled lossless `native_prefill` (`NativePrefill::kAll`, native `MXFP8` and bit-exact `BF16` Huffman prefill weights, `+4,480 MiB`) by default in non-exact mode (`CRUCIBLE_EXACT=0`).
+  - Added explicit `native_prefill=off` opt-out (`CRUCIBLE_NEMO_TRUNK=native_prefill=off` or `<dir>,native_prefill=off`) and kept `CRUCIBLE_EXACT=1` fail-closed.
+  - Aligned Rust UMA preflight (`WORKSPACE = 4,352 MiB`, `VISION_WORKSPACE = 704,692,224` bytes) with C++ `kWorkspaceBudget` and `kVisionWorkspaceBytes`, guarded by a header cross-check test.
+  - Changed `./crucible setup --model nemochonk` to default `--nemo-trunk` to `full-k54` (`1.88 GB` EXL3 `K5`/`K4` trunk sidecar), with `--nemo-trunk stock` as the opt-out.
+  - Preserved `stock` trunk on legacy `v0.52.0` to `v0.54.0` `.crucible/config.json` files that lack a `nemo_trunk` key so existing installs keep starting cleanly.
+
 ## v0.58.1 (2026-12-25)
 
 ### Highlights
