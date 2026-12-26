@@ -241,6 +241,8 @@ int main(int argc, char** argv) {
   CHECK(lines[0].find(R"("output_sampling":1,)") != std::string::npos);
   CHECK(lines[0].find(R"("tool_sampling":1,)") != std::string::npos);
   CHECK(lines[0].find(R"("tool_sampling_multi":1,)") != std::string::npos);
+  CHECK(lines[0].find(R"("tool_match_len":1,)") != std::string::npos);
+  CHECK(lines[0].find(R"("thinking_tool_markers":1,)") != std::string::npos);
   CHECK(lines[0].find(R"("constraint":1,)") != std::string::npos);
   CHECK(lines[0].find(R"("think_moe_top_k_max":8,)") != std::string::npos);
 
@@ -260,7 +262,10 @@ int main(int argc, char** argv) {
                                    R"("tool_sampling":{},"tool_start_ids":[1,2],"tool_end_ids":[1,2])",
                                    R"("tool_sampling":{},"tool_start_ids":[],"tool_end_ids":[1,2])",
                                    R"("tool_sampling":{},"tool_start_id":1,"tool_start_ids":[1,2],"tool_end_ids":[3,4])",
-                                   R"("tool_sampling":{"min_p":2},"tool_start_id":1,"tool_end_id":2)"}) {
+                                   R"("tool_sampling":{"min_p":2},"tool_start_id":1,"tool_end_id":2)",
+                                   R"("tool_sampling":{},"tool_start_ids":[6,7,8],"tool_end_ids":[9,7,8],"tool_match_len":3)",
+                                   R"("think_end_id":5,"in_thinking":1,"tool_start_ids":[6,7,8],"tool_match_len":2)",
+                                   R"("tool_start_ids":[6,7,8],"tool_start_closes_thinking":1)"}) {
     const size_t before = lines.size();
     send_cmd(R"({"op":"open","request_id":10,"request":{"ids":[3],)" + fields + "}}");
     CHECK(lines.size() == before + 2 && lines[before].find(R"("event":"error")") != std::string::npos &&
@@ -271,6 +276,9 @@ int main(int argc, char** argv) {
                                    R"("think_moe_top_k":4,"think_moe_alpha_norm":false,"think_moe_end":1)",
                                    R"("think_moe_top_k":8,"think_end_id":5,"in_thinking":1)",
                                    R"("tool_sampling":{},"tool_start_id":6,"tool_end_id":7,"in_tool_call":1)",
+                                   R"("tool_sampling":{},"tool_start_ids":[6,7,8],"tool_end_ids":[9,7,8],"tool_match_len":2)",
+                                   R"("think_end_id":5,"in_thinking":1,"thinking_dry":{},"tool_start_ids":[6,7,8],)"
+                                   R"("tool_start_closes_thinking":1,"tool_match_len":2)",
                                    R"("tool_sampling":{"top_p":0.5},"tool_start_ids":[6,7,8],"tool_end_ids":[9,7,8],)"
                                    R"("output_sampling":{"top_k":2},"temperature":0.8,"think_end_id":5,"in_thinking":1)",
                                    R"("tool_sampling":{"top_p":0.5},"tool_start_id":6,"tool_end_id":7,)"

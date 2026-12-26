@@ -92,6 +92,9 @@ struct Phases {
   bool think_moe_alpha_norm = false;
   int tool_match_len = 0;
   int64_t think_moe_start = -1;
+  // Rules of the family's reply parser. Without them, only think_end_id ends a thought and only the tool end ends a call.
+  // 1: a tool start in an open thought ends the thought. 2: a thinking end in a call shows that it was a rehearsal.
+  bool tool_start_closes_thinking = false, think_end_closes_tool = false;
 
   std::span<const int> ToolStartSeq() const {
     if (!tool_start_ids.empty()) return tool_start_ids;
@@ -104,17 +107,19 @@ struct Phases {
     return {};
   }
   bool HasMultiTokenToolDelimiters() const { return !tool_start_ids.empty() || !tool_end_ids.empty(); }
+  // The tool delimiter that can end this phase, or none.
+  std::span<const int> NextDelimiter(Phase p) const {
+    if (p == Phase::ToolCall) return ToolEndSeq();
+    const bool opens = p == Phase::Thinking ? tool_start_closes_thinking : tool_sampling.has_value();
+    return opens ? ToolStartSeq() : std::span<const int>{};
+  }
 
   Phase Initial() const {
     return in_thinking ? Phase::Thinking : in_tool_call ? Phase::ToolCall : Phase::Output;
   }
   PhaseState InitialState() const { return {Initial(), static_cast<uint8_t>(tool_match_len)}; }
-  Phase Next(Phase p, int token) const {
-    if (token < 0) return p;
-    if (p == Phase::Thinking) return token == think_end_id ? Phase::Output : p;
-    if (p == Phase::ToolCall) return token == tool_end_id ? Phase::Output : p;
-    return tool_sampling && token == tool_start_id ? Phase::ToolCall : p;
-  }
+  // For single-token delimiters, which have no match to carry.
+  Phase Next(Phase p, int token) const { return Step({p, 0}, token).phase; }
   // Allocation-free KMP advance over a short delimiter sequence (<= kMaxToolDelimiterTokens).
   static uint8_t AdvanceMatch(std::span<const int> pat, uint8_t matched, int token) {
     if (pat.empty()) return 0;
@@ -135,20 +140,15 @@ struct Phases {
   }
   PhaseState Step(PhaseState s, int token) const {
     if (token < 0) return s;
-    if (s.phase == Phase::Thinking) {
-      return token == think_end_id ? PhaseState{Phase::Output, 0} : PhaseState{Phase::Thinking, 0};
-    }
-    if (s.phase == Phase::ToolCall) {
-      const auto pat = ToolEndSeq();
-      if (pat.empty()) return {Phase::ToolCall, 0};
-      const uint8_t m = AdvanceMatch(pat, s.match_len, token);
-      return m == pat.size() ? PhaseState{Phase::Output, 0} : PhaseState{Phase::ToolCall, m};
-    }
-    if (!tool_sampling) return {Phase::Output, 0};
-    const auto pat = ToolStartSeq();
-    if (pat.empty()) return {Phase::Output, 0};
+    const bool in_tool = s.phase == Phase::ToolCall;
+    if (token == think_end_id && (s.phase == Phase::Thinking || (in_tool && think_end_closes_tool)))
+      return {Phase::Output, 0};
+    const auto pat = NextDelimiter(s.phase);
+    if (pat.empty()) return {s.phase, 0};
     const uint8_t m = AdvanceMatch(pat, s.match_len, token);
-    return m == pat.size() ? PhaseState{Phase::ToolCall, 0} : PhaseState{Phase::Output, m};
+    if (m < pat.size()) return {s.phase, m};
+    // Without tool settings, a call has the output settings.
+    return {!in_tool && tool_sampling ? Phase::ToolCall : Phase::Output, 0};
   }
   const Options& Active(const Options& base, Phase p) const {
     if (p == Phase::Thinking && thinking_sampling) return *thinking_sampling;
@@ -174,11 +174,20 @@ struct Phases {
   bool RouteAlpha(Phase p, bool stock) const {
     return think_moe_top_k ? p == Phase::Thinking && think_moe_alpha_norm : stock;
   }
-  // A forward pass has one router. The row that predicts the close token still uses the thinking router;
+  // A tool start that can end at drafts[i]. The committed tokens before the drafts can hold its first part.
+  bool CompletesDelimiter(std::span<const int> pat, std::span<const int> drafts, size_t i) const {
+    const size_t seen = std::min(i + 1, pat.size());
+    return seen && std::equal(pat.end() - ptrdiff_t(seen), pat.end(), drafts.begin() + ptrdiff_t(i + 1 - seen));
+  }
+  // A forward pass has one router. The row that predicts the token that ends the thought still uses the thinking router;
   // the next pass consumes that token under native routing. A rejected close does not change the cursor.
   void LimitDrafts(std::vector<int>& drafts, Phase phase, int native, std::vector<int>& buckets) const {
-    if (phase == Phase::Thinking && think_moe_top_k && think_moe_top_k != native)
-      drafts.erase(std::find(drafts.begin(), drafts.end(), think_end_id), drafts.end());
+    if (phase == Phase::Thinking && think_moe_top_k && think_moe_top_k != native) {
+      const auto pat = NextDelimiter(phase);
+      size_t keep = 0;
+      while (keep < drafts.size() && drafts[keep] != think_end_id && !CompletesDelimiter(pat, drafts, keep)) ++keep;
+      drafts.resize(keep);
+    }
     // Only value chains have a margin bucket for each retained draft.
     if (buckets.size() > drafts.size()) buckets.resize(drafts.size());
   }
@@ -218,9 +227,13 @@ struct Phases {
     }
     if (in_tool_call && (!tool_sampling || in_thinking)) return "invalid in_tool_call phase";
     // A resume can split a delimiter. A full match must already have advanced the phase.
-    if (tool_match_len && (!tool_sampling || in_thinking || tool_match_len < 0 ||
-        size_t(tool_match_len) >= (in_tool_call ? ToolEndSeq() : ToolStartSeq()).size()))
+    if (tool_match_len && (tool_match_len < 0 || size_t(tool_match_len) >= NextDelimiter(Initial()).size()))
       return "invalid tool delimiter prefix length";
+    if (tool_start_closes_thinking || think_end_closes_tool) {
+      const auto start = ToolStartSeq();
+      if (think_end_id < 0 || start.empty() || std::find(start.begin(), start.end(), think_end_id) != start.end())
+        return "thinking tool markers require think_end_id and a tool start without it";
+    }
     if (think_moe_top_k < 0 || think_moe_top_k > std::min(32, max_route_k))
       return "think_moe_top_k exceeds the model routing limit";
     if (!think_moe_top_k && think_moe_alpha_norm) return "think_moe_alpha_norm requires think_moe_top_k";

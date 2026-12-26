@@ -7,7 +7,7 @@ use crate::request::{OutputSampling, Request};
 use crate::sched::error::{SchedError, SchedResult};
 use crate::sched::job::{JobParts, PixelFiles, SchedJob};
 use crate::sched::lines::{self, int_of};
-use crate::sched::payload::Payload;
+use crate::sched::payload::{self, Payload, Thought};
 use crucible_chat::pyjson::{self, DumpOptions};
 use crucible_chat::{Dict, Value};
 use std::sync::Arc;
@@ -110,11 +110,13 @@ fn optional_think_start(config: &EngineConfig, prompt: &[i64]) -> Option<i64> {
 }
 
 /// Replay only committed output in the actual continuation prompt, after any canonicalization.
-/// The close token itself is the first row with native routing. Ignore tool tags before that token.
+/// The token that ends the thought is the first row with native routing. A tool tag before it is text, except in a family
+/// where a call ends the thought (thinking_tool_markers).
 fn resume_phases(
     request: &Request,
     phase_prompt: Option<i64>,
     ids: &[i64],
+    thinking: bool,
     end: i64,
     config: &EngineConfig,
     policy: &mut Dict,
@@ -123,26 +125,68 @@ fn resume_phases(
     let Some(generated) = usize::try_from(prompt).ok().and_then(|n| ids.get(n..)) else {
         return Err(ApiError::new("The original prompt exceeds the continuation length."));
     };
-    let mut output = generated;
+    let (mut in_tool, mut output) = (false, generated);
     let many_thoughts = config.policy().think_open_from_model;
     let always_thinks = config.markers == GLM5NEXT_MARKER_IDS;
     if crate::response::should_split_thinking(request.is_chat(), request.enable_thinking, always_thinks) {
         let start = optional_think_start(config, &ids[..prompt as usize]);
-        if let Some((index, tail)) = crate::sched::payload::thinking_boundary(generated, start, end) {
-            if request.think_moe_top_k.is_some() || config.router_bias_ready {
-                policy.insert("think_moe_end".into(), Value::Int(prompt + index as i64));
+        match payload::replay_thought(policy, generated, start, end) {
+            Thought::Open { matched } if thinking => payload::set_tool_match(policy, matched, config.tool_match_ready),
+            Thought::Ended { index, in_tool: call, output: tail } if !thinking => {
+                if request.think_moe_top_k.is_some() || config.router_bias_ready {
+                    policy.insert("think_moe_end".into(), Value::Int(prompt + index as i64));
+                }
+                (in_tool, output) = (call, tail);
             }
-            output = tail;
+            _ => {}
         }
-        // Tool markers in a later thought are reasoning too. The route boundary stays at the first close.
+        // Tool markers in a later thought are reasoning too. The route boundary stays at the end of the first thought.
         if many_thoughts {
             if let Some(last) = generated.iter().rposition(|&token| token == end) {
-                output = &generated[last + 1..];
+                (in_tool, output) = (false, &generated[last + 1..]);
             }
         }
     }
-    crate::sched::payload::resume_tool_phase(policy, output, config.tool_match_ready);
+    if !thinking {
+        payload::resume_after_thought(policy, in_tool, output, config.tool_match_ready);
+    }
     Ok(())
+}
+
+/// Tell the engine how the reply parser of the family reads tool markers in a thought. The loop penalty and the routing
+/// of the thought then end where its text ends.
+fn thinking_tool_markers(
+    config: &EngineConfig,
+    request: &Request,
+    options: &SubmitOptions,
+    end: Option<i64>,
+    policy: &mut Dict,
+) {
+    let family = config.policy();
+    let start_closes = family.tool_start_closes_thinking && request.offers_tools();
+    let end_closes = family.think_end_closes_tool && policy.contains_key("tool_sampling");
+    let Some(end) = end.filter(|_| config.thinking_tool_markers_ready && (start_closes || end_closes)) else { return };
+    // With tool_sampling, both delimiters are already in the request.
+    let sent = payload::tool_delimiter(policy, "tool_start");
+    let many = options.tool_start_ids.clone().flatten().filter(|_| config.tool_sampling_multi_ready);
+    let start = sent
+        .clone()
+        .or(many)
+        .or_else(|| resolve_marker(config, options.tool_start_id, 1).map(|id| vec![id]))
+        .filter(|ids| (1..=MAX_TOOL_DELIMITER_TOKENS).contains(&ids.len()))
+        .filter(|ids| ids.iter().all(|id| (0..config.model.vocab).contains(id) && *id != end));
+    let Some(start) = start else { return };
+    if sent.is_none() {
+        match start[..] {
+            [id] => policy.insert("tool_start_id".into(), Value::Int(id)),
+            _ => policy.insert("tool_start_ids".into(), crate::pyval::ints(&start)),
+        };
+    }
+    for (key, on) in [("tool_start_closes_thinking", start_closes), ("think_end_closes_tool", end_closes)] {
+        if on {
+            policy.insert(key.into(), Value::Int(1));
+        }
+    }
 }
 
 type ToolSeqPair = (Vec<i64>, Vec<i64>);
@@ -324,8 +368,9 @@ fn phase_fields(
         };
         return Err(ApiError::param(format!("This model has no think-end token for {field}."), field));
     }
+    thinking_tool_markers(config, request, options, end, policy);
+    resume_phases(request, effective_phase_prompt, ids, thinking, markers[0], config, policy)?;
     if !thinking {
-        resume_phases(request, effective_phase_prompt, ids, markers[0], config, policy)?;
         if request.think_moe_top_k.is_none()
             && config.router_bias_ready
             && config.think_moe_start_ready

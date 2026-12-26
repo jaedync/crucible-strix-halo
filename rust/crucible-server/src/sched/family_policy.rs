@@ -132,6 +132,23 @@ mod tests {
         }
     }
 
+    /// The parsers in crucible-chat: nemochonk/output.rs and deepseekv41/dsml/prose.rs end an open thought at a tool start.
+    /// The others read a thought up to its end tag (thinking.rs) or the end of its message (inkling2.rs). Some of them
+    /// also accept a call at the end of an open thought (CompletionResponse::calls_from_reasoning), but only the end of
+    /// the reply shows that it is a call and not a quote.
+    #[test]
+    fn only_two_reply_parsers_end_a_thought_at_a_tool_start() {
+        for family in FamilyId::ALL {
+            let policy = SchedFamilyPolicy::for_family(family);
+            let expected = match family {
+                FamilyId::NemoChonk => (true, true),
+                FamilyId::DeepseekV41 => (true, false),
+                _ => (false, false),
+            };
+            assert_eq!((policy.tool_start_closes_thinking, policy.think_end_closes_tool), expected, "{family:?}");
+        }
+    }
+
     #[test]
     fn capability_flags_match_contract_for_all_ten_families() {
         // Flash-Next

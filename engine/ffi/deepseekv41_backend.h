@@ -1951,7 +1951,8 @@ class DeepseekV41HostServe final : public PluginBatchServe<DeepseekV41HostServe,
                       : crucible::deepseekv41::PlanDeepseekV41SlotBytes(cfg_, si.context, include_mtp).total_bytes;
     const auto contexts = std::span<const int>(sc.slot_contexts).first(size_t(si.slots));
     Emit(FormatReadyHead(kCaps, info_, si.context, contexts) + R"(,"slot_bytes":)" + std::to_string(slot_bytes) +
-         R"(,"output_sampling":1,"tool_sampling":1,"tool_sampling_multi":1,"thinking_dry":1,"constraint":1)" +
+         R"(,"output_sampling":1,"tool_sampling":1,"tool_sampling_multi":1,"tool_match_len":1,"thinking_dry":1)" +
+         R"(,"thinking_tool_markers":1,"constraint":1)" +
          R"(,"think_moe_top_k_max":)" + std::to_string(cfg_.geom.MaxRouteK()) + R"(,"has_vision":)" +
          (vision ? "true" : "false") +
          (kv_pool ? R"(,"kv_pool":true,"kv_pool_release":true,"cache_breakpoints":true)" : "") +

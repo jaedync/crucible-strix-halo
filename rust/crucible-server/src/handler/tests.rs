@@ -458,6 +458,16 @@ fn chat_passes_only_the_requested_phase_markers_to_the_scheduler() {
         (r#""think_moe_top_k":16"#, vec![("think_end_id", 99)]),
         (r#""output_sampling":{}"#, vec![("think_end_id", 99)]),
         (r#""temperature":0"#, vec![]),
+        // A call can end an open thought, so a request with phases and tools needs the tool markers.
+        (
+            r#""output_sampling":{},"tools":[{"type":"function","function":{"name":"ping"}}]"#,
+            vec![("think_end_id", 99), ("tool_start_id", 101), ("tool_end_id", 102)],
+        ),
+        (
+            r#""output_sampling":{},"tool_choice":"none","tools":[{"type":"function","function":{"name":"ping"}}]"#,
+            vec![("think_end_id", 99)],
+        ),
+        (r#""temperature":0,"tools":[{"type":"function","function":{"name":"ping"}}]"#, vec![]),
     ] {
         let body = json(&format!(r#"{{"messages":[{{"role":"user","content":"test"}}],{controls}}}"#));
         let trace = run(CHAT, &body, true, &["OK"], "phase_test", 0);

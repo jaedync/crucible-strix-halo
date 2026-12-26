@@ -1724,11 +1724,14 @@ class NemoSession final : public ffi::SessionBackend {
     // After a restart the pages are on disk but the histories are gone. Try the usual ones: every reasoning span in
     // these tokens was generated on this route. Its first routed row is [THINK] itself when the model generated it,
     // as after the server's template, or the next row when [THINK] ended the prompt.
+    const auto ends_thought = [&](int id) {
+      return id == r.phases.think_end_id || (r.phases.tool_start_closes_thinking && id == r.phases.tool_start_id);
+    };
     for (const int offset : {0, 1}) {
       RouteHistory usual{reply_tenant, {}};
       for (size_t i = 0; i < r.ids.size(); ++i) {
         if (r.ids[i] == kThinkStart) usual.Note(int(i) + offset, true);
-        else if (r.ids[i] == r.phases.think_end_id && usual.RoutedAt(int(i))) usual.Note(int(i), false);
+        else if (ends_thought(r.ids[i]) && usual.RoutedAt(int(i))) usual.Note(int(i), false);
       }
       if (usual.Routed()) known.push_back(std::move(usual));
     }

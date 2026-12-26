@@ -288,9 +288,8 @@ impl CompletionResponse {
                 None => parser,
             })
         });
-        let parse_nemochonk_tools = tools.is_some() && request.tool_choice.as_str() != Some("none");
         let nemochonk = (chat && service.tokenizer.flag("nemochonk"))
-            .then(|| crucible_chat::nemochonk::Parser::with_tools(parse_nemochonk_tools))
+            .then(|| crucible_chat::nemochonk::Parser::with_tools(request.offers_tools()))
             .map(|parser| Box::new(parser.with_ignore_eos(request.ignore_eos).with_forms(call_forms(request))));
         let mut think = ThinkSplitter::new(opens_thinking(request, glm5next), think_end, end_id);
         if flavor == Flavor::DeepseekV41 {

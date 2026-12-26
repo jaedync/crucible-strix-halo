@@ -265,6 +265,11 @@ impl Request {
         self.kind == "chat"
     }
 
+    /// The reply parser reads calls. With `tool_choice` none, a call marker is text.
+    pub(crate) fn offers_tools(&self) -> bool {
+        self.is_chat() && !self.tools.is_empty() && self.tool_choice.as_str() != Some("none")
+    }
+
     pub(crate) fn phased(&self) -> bool {
         self.output_sampling.is_some() || self.tool_sampling.is_some() || self.think_moe_top_k.is_some()
     }

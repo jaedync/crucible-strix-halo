@@ -2336,11 +2336,11 @@ struct RoutedModel : HotPathPagedMock {
     const uint32_t mode = route.top_k + 64u * route.alpha_norm + 128u * ablate + 256u * route.bias;
     return (state ^ (mode * 1000003u + token)) * 16777619u;
   }
-  static auto Head(uint32_t state, bool close) {
+  static auto Head(uint32_t state, bool close, int close_token = kThinkEnd) {
     std::array<float, 40> scores{};
     scores[0] = float(state >> 16);
     scores[1] = float(state & 65535);
-    scores[close ? kThinkEnd : 10 + state % 20] = 65536;
+    scores[close ? close_token : 10 + state % 20] = 65536;
     return scores;
   }
   void Readout() override {
@@ -3043,6 +3043,7 @@ struct ProvenanceModel : RoutedModel {
   // for one page.
   bool text_by_position = false;
   int think_at = -1;  // the row where the model generates [THINK] itself, as the chat template expects
+  int close_token = kThinkEnd;  // the token at close_at
 
   bool ReusesRoutedReply() const override { return reuse && !rebase; }
   void SetAblate(bool value) override { slot_ablate[selected] = value; }
@@ -3092,7 +3093,7 @@ struct ProvenanceModel : RoutedModel {
   }
   auto Scores(int node, int end) const {
     const uint32_t hash = text_by_position ? uint32_t(end) * 16777619u : rows[node].hash;
-    return Head(hash, end == close_at || (close_by_hash && hash % 11 == 0));
+    return Head(hash, end == close_at || (close_by_hash && hash % 11 == 0), close_token);
   }
   int Next(int node, int end) const {
     const auto scores = Scores(node, end);
@@ -3455,8 +3456,8 @@ static void CheckPausesWithEqualTokens(bool cancel_first, bool swap) {
 }
 
 // A restart loses the histories. The lookup must find a reply whose [THINK] the model generated, as the server's
-// template expects, and one whose [THINK] ended the prompt.
-static void CheckRestartFindsReply(bool generated) {
+// template expects, and one whose [THINK] ended the prompt. A tool call can end the thought (tool_start_closes_thinking).
+static void CheckRestartFindsReply(bool generated, int close_token) {
   namespace fs = std::filesystem;
   const auto dir = fs::temp_directory_path() / ("nemo-routed-restart-" + std::to_string(::getpid()));
   NemoPagedOptions opts;
@@ -3467,13 +3468,16 @@ static void CheckRestartFindsReply(bool generated) {
   auto r = RoutedPrompt(100, 14);
   r.ids.back() = generated ? kEndInst : kThinkStart;
   if (generated) model.think_at = 100;
+  model.close_token = close_token;
+  r.phases.tool_start_id = kToolCalls;
+  r.phases.tool_start_closes_thinking = true;
   r.max_tokens = 450;
   int cached = -1;
   {
     NemoSession session(model, 1024, false, 384, true, 1, {}, opts);
     session.SetNvmeTempOverrideForTest(40);
     AppendTurn(r, ProvenTurn(session, model, r, &cached), 5, 3000);
-    assert((r.ids[100] == kThinkStart) == generated && r.ids[200] == kThinkEnd);
+    assert((r.ids[100] == kThinkStart) == generated && r.ids[200] == close_token);
     while (session.PagePool()->Counts().cold_cached_pages) {
       session.SpillColdPages(8);
       session.FlushSpills();
@@ -3727,7 +3731,8 @@ static void CheckRoutedReplies() {
     for (auto peer : {PausedPeer::None, PausedPeer::Evict, PausedPeer::NativePrompt})
       CheckRoutedReplyPause(close_after, peer);
   for (bool cancel : {false, true}) for (bool swap : {false, true}) CheckPausesWithEqualTokens(cancel, swap);
-  for (bool generated : {false, true}) CheckRestartFindsReply(generated);
+  for (bool generated : {false, true})
+    for (int close_token : {kThinkEnd, kToolCalls}) CheckRestartFindsReply(generated, close_token);
   for (int cache_mib : {128, 256}) CheckLosingStateStaysOnDisk(cache_mib);
   CheckRoutedReplySpill();
   for (uint32_t seed : {1u, 2u, 3u}) CheckRandomRoutedReplies(seed, false, 1500);

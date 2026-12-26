@@ -503,6 +503,34 @@ fn tokens(pieces: &[(&str, bool)], stream: bool, upstream: &str) -> (String, Vec
     (content, arguments.map(String::from).collect())
 }
 
+/// The engine follows these rules when it selects the sampling of a call (SchedFamilyPolicy in crucible-server): a block
+/// ends an open thought, and a real </think> in the arguments is text.
+#[test]
+fn a_deepseek_call_in_an_open_thought_keeps_a_think_end_in_its_arguments() {
+    const CONTROL: u32 = 7;
+    const THINK_END: u32 = 8;
+    let block = ["<", "｜DSML｜", " calls", ">\n<", "｜DSML｜", " invoke name=\"read\">\n<", "｜DSML｜",
+        " parameter name=\"path\" string=\"true\">a", "</think>", "b</", "｜DSML｜", " parameter>\n</", "｜DSML｜",
+        " invoke>\n</", "｜DSML｜", " calls>"];
+    let mut out = ToolOutput::new(Flavor::DeepseekV41, request(), false, false).unwrap();
+    let mut think = ThinkSplitter::new(true, "</think>", Some(THINK_END));
+    for piece in ["I read it. "].iter().chain(&block) {
+        let id = match *piece {
+            "｜DSML｜" => CONTROL,
+            "</think>" => THINK_END,
+            _ => 1,
+        };
+        let (_, answer) = out.deepseek_token(&mut think, piece, Some(id), CONTROL, false);
+        out.feed(&answer).unwrap();
+    }
+    assert!(!think.thinking);
+    let (message, _, _) = out.finish("stop").unwrap();
+    let calls = message.get("tool_calls").and_then(Value::as_list).unwrap_or_default();
+    let arguments: Vec<_> = calls.iter().map(|c| c.get("function").unwrap().get("arguments").unwrap()).collect();
+    assert_eq!(arguments.len(), 1, "{:?}", out.invalid);
+    assert_eq!(arguments[0].as_str(), Some(r#"{"path":"a</think>b"}"#));
+}
+
 fn token_run(text: &str, real: bool, upstream: &str) -> (String, Vec<String>) {
     let mut parts = Vec::new();
     for (i, part) in text.split("｜DSML｜").enumerate() {

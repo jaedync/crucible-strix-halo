@@ -737,7 +737,11 @@ A Chat Completions request can change sampling after reasoning and inside tool c
 The initial sampler applies during reasoning. The next token after the reasoning close uses `output_sampling`.
 With reasoning off, output sampling starts at the first token.
 A tool start in output selects `tool_sampling` for the next token. Each tool end restores output sampling.
-Tool markers inside reasoning leave the phase unchanged.
+In most families, tool markers inside reasoning leave the phase unchanged, because the model can quote them there.
+Mistral 5 Nano and DeepSeek-V4.1 can call a tool from an open thought.
+If the request offers tools, a tool start in the reasoning of these two families ends the reasoning.
+The call then uses `tool_sampling`, or `output_sampling` if the request has no `tool_sampling`.
+In Mistral 5 Nano, a `[/THINK]` after a tool start shows that the call was only a rehearsal, and output sampling continues.
 
 Both objects accept `temperature`, `top_k`, `top_p`, `min_p`, `presence_penalty`, `frequency_penalty` and `repetition_penalty`.
 Output inherits omitted fields from the request. Tool calls inherit them from output. All phases use the same seed and penalty history.
@@ -760,6 +764,8 @@ The `think_moe_end` prefix length excludes the closing token. The worker uses th
 Continuation jobs can start inside a tool call with `in_tool_call: 1`.
 On plugins that advertise `tool_match_len: 1`, a resumed job can continue a partial delimiter.
 The request field `tool_match_len` gives the number of matched tokens in the current start or end sequence.
+On plugins that advertise `thinking_tool_markers: 1`, the server sends the two rules for tool markers in reasoning.
+With `tool_start_closes_thinking: 1`, a tool start ends the reasoning. With `think_end_closes_tool: 1`, `think_end_id` ends a tool call.
 
 Mistral 5 Nano uses `[/THINK]` (35), `[TOOL_CALLS]` (9) and `</s>` (2) as its phase delimiters.
 The model can skip `[THINK]` after a user message or tool result.
