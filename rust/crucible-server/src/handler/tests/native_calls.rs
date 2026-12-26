@@ -118,6 +118,37 @@ impl Backend for Inkling {
     }
 }
 
+#[test]
+#[ignore = "set NEMOCHONK_CHECKPOINT to a Nano Preview directory with params.json and tekken.json"]
+fn cut_tekken_scalar_stays_in_the_last_reasoning_item() {
+    use crate::cli::native_tokenizer::NativeTokenizer;
+    struct Cut;
+    impl Backend for Cut {
+        fn submit(&self, ids: &[i64], _: &Request, _: &Dict) -> Res<JobRef> {
+            // A, [THINK], then the first byte of a three-byte character. Only decode can flush that byte.
+            Ok(events([1065, i64::from(THINK), 1226], ids.len(), "length"))
+        }
+    }
+    let root = std::path::PathBuf::from(std::env::var_os("NEMOCHONK_CHECKPOINT").unwrap());
+    let tok = Arc::new(NativeTokenizer::load(&root, "text").unwrap());
+    for stream in [true, false] {
+        let body = json(&format!(r#"{{"input":"Go","reasoning":{{"effort":"high"}},"stream":{stream}}}"#));
+        let trace =
+            serve_pair(RESPONSES_PATH, &body, Default::default(), Default::default(), Arc::new(Cut), tok.clone());
+        assert_eq!(trace.status, [200], "{:?}", trace.writes);
+        let wire = if stream {
+            trace.events().last().unwrap().get("response").unwrap().clone()
+        } else {
+            json(&trace.writes.concat())
+        };
+        let items = wire.get("output").unwrap().as_list().unwrap();
+        assert_eq!(string(&items[0], "type"), "message");
+        assert_eq!(string(&items[1], "type"), "reasoning");
+        assert_eq!(string(&items[1], "status"), "incomplete");
+        assert_eq!(string(&items[1].get("content").unwrap().as_list().unwrap()[0], "text"), "\u{fffd}");
+    }
+}
+
 /// Nano with a call grammar.
 struct Strict(Nano);
 

@@ -1115,7 +1115,7 @@ impl<'s> Handler<'s> {
                 }
                 None => {}
             }
-            let was_thinking = self.out().thinking();
+            let was_thinking = self.out().continues_thought(token);
             let crucible_t = event.get("crucible_t").cloned().unwrap_or(Value::Null);
             self.with_output(|o, w, s| o.token(w, s, token, crucible_t))?;
             if request.top_logprobs != 0 {
