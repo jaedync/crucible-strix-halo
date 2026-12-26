@@ -67,6 +67,7 @@ pub struct SchedJob {
     pub events: BoundedQueue<Value>,
     pub cancelled: Event,
     pub turn: Mutex<Dict>,
+    pub(super) muse: Option<Box<Mutex<crate::metrics_load::muse::Counter>>>,
     /// A think-cap continuation names the job whose end state it resumes (job.after).
     pub after: Option<Arc<SchedJob>>,
     /// That job names it (job.successor). Weak: the continuation holds its first job, not the other way round. A
@@ -98,6 +99,7 @@ pub struct SchedJob {
 
 /// Options of a new job (the dataclass fields that a caller sets).
 pub struct JobParts {
+    pub(super) muse_chat: bool,
     pub payload: Dict,
     pub capacity: usize,
     pub turn: Dict,
@@ -114,6 +116,7 @@ pub struct JobParts {
 impl JobParts {
     pub fn new(payload: Dict, now: f64) -> JobParts {
         JobParts {
+            muse_chat: false,
             payload,
             capacity: 32,
             turn: lines::new_turn_at(Value::Null, now),
@@ -134,14 +137,19 @@ impl SchedJob {
         Self::with_prompt(parts, None)
     }
 
-    pub(super) fn with_prompt(parts: JobParts, prompt: Option<Prompt>) -> Arc<SchedJob> {
+    pub(super) fn with_prompt(mut parts: JobParts, prompt: Option<Prompt>) -> Arc<SchedJob> {
         let tool_match = lines::int_of(parts.payload.get("tool_match_len")).unwrap_or(0) as usize;
         let confidence = (lines::int_of(parts.payload.get("crucible_confidence")) == Some(1)).then(Box::default);
+        let muse = parts.muse_chat.then(|| {
+            let counter = crate::metrics_load::muse::Counter::new(&mut parts.turn);
+            Box::new(Mutex::new(counter))
+        });
         let job = Arc::new(SchedJob {
             confidence,
             payload: Payload { fields: parts.payload, prompt },
             events: BoundedQueue::new(parts.capacity),
             cancelled: Event::new(),
+            muse,
             turn: Mutex::new(parts.turn),
             after: parts.after,
             successor: Mutex::new(None),

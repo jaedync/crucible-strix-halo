@@ -43,6 +43,8 @@ mod lines_tests;
 #[cfg(test)]
 mod more_tests;
 #[cfg(test)]
+mod muse_accounting_tests;
+#[cfg(test)]
 mod paths_tests;
 #[cfg(test)]
 mod payload_tests;
