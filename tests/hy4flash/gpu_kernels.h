@@ -4,7 +4,7 @@
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 
-#include "../../exl3/kernels/codebook.h"
+#include "../../engine/exl3/kernels/codebook.h"
 
 namespace crucible::hy4flash::gpu {
 

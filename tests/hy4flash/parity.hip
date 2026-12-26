@@ -1,7 +1,7 @@
 #include <hip/hip_runtime.h>
 
 #include "tiny.h"
-#include "../../engine/model/hy4flash/gpu_kernels.h"
+#include "gpu_kernels.h"
 
 #include <iostream>
 

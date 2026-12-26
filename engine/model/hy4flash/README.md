@@ -8,7 +8,7 @@ This rank 3 module contains the Phase 1 vertical slice. See the [design and tens
 - `compressed_indexer.h` selects complete groups and the local causal tail. It also expands latent KV rows for the CPU oracle.
 - `latent_moe.h` runs dense or EXL3 projections. The shared expert uses the full width.
 - `forward_ref.h` advances one token at a time. `dfly2.h` reads the accepted prefix and verifies proposals with the target.
-- `gpu_kernels.h` contains the independent HIP operators for the synthetic tests.
+- `tests/hy4flash/gpu_kernels.h` contains the independent HIP operators for the synthetic tests.
 
 The CMake targets are `hy4flash_inspect`, `hy4flash_schema_test`, `hy4flash_weights_test`, `hy4flash_forward_test` and `hy4flash_parity`.
 The inspector operates on a checkpoint directory. The tests use synthetic payloads. Server registration belongs to Phase 2.

@@ -661,6 +661,5 @@ engine/model/hy4flash/compressed_indexer.h	engine/model/hy4flash/compressed_inde
 engine/model/hy4flash/ihc.h	engine/model/hy4flash/ihc.h	model/hy4flash	Identity hyper-connections and Engram mixing.	Hy4.1 Flash; tests/hy4flash/.
 engine/model/hy4flash/forward_ref.h	engine/model/hy4flash/forward_ref.h	model/hy4flash	Text reference for exact row order.	Hy4.1 Flash; tests/hy4flash/.
 engine/model/hy4flash/dfly2.h	engine/model/hy4flash/dfly2.h	model/hy4flash	Causal draft block, logit correction and target verification.	Hy4.1 Flash; tests/hy4flash/.
-engine/model/hy4flash/gpu_kernels.h	engine/model/hy4flash/gpu_kernels.h	model/hy4flash	HIP operator parity on gfx1151.	Hy4.1 Flash; tests/hy4flash/.
 engine/cli/hy4flash_inspect.cc	engine/cli/hy4flash_inspect.cc	cli	Hy4.1 pack and sidecar inspection.	Hy4.1 Flash; tests/hy4flash/.
 engine/layers/engram_hash.h	engine/layers/engram_hash.h	layers	Shared PCG64 and prime generation for Engram.	Hy4.1 Flash; tests/hy4flash/.
