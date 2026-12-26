@@ -163,6 +163,7 @@ impl Drop for KvPoolReleaseWaiter {
 /// The state that the HTTP threads, the worker, the reader and the watchdog share (the EngineBackend attributes
 /// that more than one thread reads).
 pub struct Shared {
+    pub(crate) muse_pieces: std::sync::OnceLock<crate::metrics_load::muse::Pieces>,
     pub(in crate::sched) pd: Option<Box<crate::sched::pd::Router>>,
     /// The EngineConfig; the start fills it from the ready event before any other thread reads it.
     pub config: std::sync::RwLock<EngineConfig>,
@@ -207,6 +208,7 @@ impl Shared {
         // Keep the decimal-million budget for smaller contexts.
         let pending_limit = config.context.clamp(1_000_000, 1_048_576);
         Shared {
+            muse_pieces: Default::default(),
             pd: None,
             config: std::sync::RwLock::new(config),
             closed: Event::new(),
@@ -456,6 +458,18 @@ impl Shared {
         lock(&self.appends).clear();
     }
 
+    pub(crate) fn init_muse_accounting(&self, decode: &dyn Fn(i64) -> String) {
+        use crucible_chat::muse_glimmer::{EOM_TOKEN_ID, EOT_TOKEN_ID, MESSAGE_TOKEN_ID};
+        // Both native backends set these via family_markers before accepting jobs.
+        let (markers, vocab) = {
+            let config = self.config();
+            (config.markers, config.model.vocab)
+        };
+        if markers == [EOM_TOKEN_ID, MESSAGE_TOKEN_ID, EOT_TOKEN_ID].map(i64::from) {
+            self.muse_pieces.get_or_init(|| crate::metrics_load::muse::Pieces::new(vocab, decode));
+        }
+    }
+
     /// server/backend.py: _stamp. Server timestamps for every turn, and one crucible_turn line when it ends.
     pub fn stamp(&self, job: &Arc<SchedJob>, event: Value) -> Value {
         let t = self.clock.now();
@@ -474,7 +488,9 @@ impl Shared {
                     }
                 }
                 if let Some(id) = int_of(event.get("id")) {
-                    if let Some((ref start_seq, ref end_seq)) = job.tool_seqs {
+                    if let (Some(counter), Some(pieces)) = (&job.muse, self.muse_pieces.get()) {
+                        lock(counter).token(&mut turn, id, pieces);
+                    } else if let Some((ref start_seq, ref end_seq)) = job.tool_seqs {
                         let mut matched = lock(&job.tool_match);
                         lines::count_token_seqs(&mut turn, id, job.markers[0], start_seq, end_seq, &mut matched);
                     } else {
