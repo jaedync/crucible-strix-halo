@@ -30,6 +30,7 @@ pub mod metrics_prom;
 pub mod metrics_py;
 pub mod metrics_turn;
 mod modifiers;
+pub mod pro;
 pub mod pyval;
 pub mod request;
 pub mod response;
